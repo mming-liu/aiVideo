@@ -77,4 +77,20 @@
 - `tools/workspace_size_audit.py thresholds --json`：`duplicate_large_files ok=true (count=0)`、`core_code_size ok=true`；仍红仅 `tmp_stale_dirs`（51 个 `.tmp/codex_*` ACL 拒绝空目录，需管理员，见 `docs/repo-hygiene/README.md` §3.1）。
 - `tools/run_tests_grouped.py --fast`：189 passed。
 - 受影响套件：`tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen`、`tests/step04_merge/test_bgm_ducking.py` 全绿。
+- 全量 8 组（离线、零模型；`step04` 组因合并运行时子进程假死，拆成 `step04_merge` 与 `enhancements` 单独跑）：
+
+| 组 | 结果 |
+|---|---|
+| step01 | 3,495 passed / 175 skipped，0 failed |
+| shared | 1,348 / 1 skipped，0 failed |
+| step02a | 218 / 4 skipped，0 failed |
+| step02b | 205 / 4 skipped，0 failed |
+| step03 | 124，0 failed |
+| step04_merge | 105 / 2 skipped，0 failed |
+| enhancements | 331，0 failed |
+| tools_text_integration | 421 / 1 skipped，0 failed |
+| rest | 53，0 failed |
+
+合计 **6,299 passed / 0 failed**（跳过项为外部语料、正式稿缺失等显式声明项）。
+- 门禁：`workspace_size_audit.py gates` 的 `hygiene/ruff/duplicate_large_files/core_code_size` 全绿；仍红仅 `tmp_stale_dirs`（51 个 ACL 拒绝空目录，需管理员）。
 - 指纹：`RULE_SOURCE_FINGERPRINT=4fba3d45a6851f41`（未变）；`PROMPT_SOURCE_FINGERPRINT=d4b00c5de503ec5a`（仅诊断字段；门禁 commit 内保留原审计值，属历史字段语义）。
