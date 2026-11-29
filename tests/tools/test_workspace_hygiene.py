@@ -344,3 +344,20 @@ def test_tools_ratchet_skips_gitignored_local_but_catches_untracked(tmp_path):
     assert bad_res["ok"] is False
     assert "tools_top_py_ratchet" in bad_res["violations"]
 
+
+def test_hardlinked_large_files_are_not_duplicates(tmp_path):
+    """硬链接共享 inode，不是重复副本（2026-11-29 O14-prep）."""
+    import os
+
+    root = _make_root(tmp_path)
+    first = root / "hl_a.bin"
+    first.write_bytes(b"h" * 4096)
+    second = root / "hl_b.bin"
+    try:
+        os.link(first, second)
+    except OSError:
+        pytest.skip("当前文件系统不支持硬链接")
+    report = audit.check_thresholds(root, stale_days=14, dup_min_bytes=1024)
+    dup = next(c for c in report["checks"] if c["id"] == "duplicate_large_files")
+    assert dup["ok"] is True and dup["count"] == 0
+    assert report["ok"] is True

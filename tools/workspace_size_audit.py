@@ -272,16 +272,27 @@ def check_thresholds(root: Path, *, stale_days: int = STALE_DAYS,
     for size, paths in sorted(by_size.items(), reverse=True):
         if len(paths) < 2:
             continue
-        groups: dict[str, list[str]] = defaultdict(list)
+        groups: dict[str, list[tuple[str, tuple[int, int] | None]]] = defaultdict(list)
         for path in paths:
             digest = _sha256_file(path)
-            if digest:
-                groups[digest].append(_rel(path, root))
+            if not digest:
+                continue
+            try:
+                st = path.stat()
+                # 硬链接共享同一 inode：目录项数 ≠ 真实副本数（2026-11-29 O14-prep）。
+                inode: tuple[int, int] | None = ((int(st.st_dev), int(st.st_ino))
+                                                 if st.st_ino else None)
+            except OSError:
+                inode = None
+            groups[digest].append((_rel(path, root), inode))
         for digest, members in groups.items():
-            if len(members) > 1:
+            distinct = {inode if inode is not None else ("path", rel)
+                        for rel, inode in members}
+            if len(distinct) > 1:
                 duplicates.append({"bytes": size, "sha256": digest[:16],
-                                   "paths": sorted(members)[:6],
-                                   "count": len(members)})
+                                   "paths": sorted(rel for rel, _ in members)[:6],
+                                   "count": len(distinct),
+                                   "entries": len(members)})
     duplicates.sort(key=lambda item: item["bytes"], reverse=True)
     checks.append({"id": "duplicate_large_files", "ok": not duplicates,
                    "min_bytes": dup_min_bytes, "count": len(duplicates),

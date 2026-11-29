@@ -137,11 +137,14 @@ def _no_external_transport():
 #
 # 下面在**会话开始**时做两件事：回收「非本进程且进程已退出」的 PID 目录；截断超限日志。
 #
-# ⚠️ 为什么**不**把 attempt 的 `frozen/assets/font_serif` 改成硬链接（曾评估）：
-# 每个 attempt 一份 24 MB 字体副本确实是单目录体量的主要来源，但**冻结副本必须与来源
-# 相互独立**——`shared/enhancement_io.py:763` 记录其 sha256、`:894` 再读回复核，
-# `attempts/<case>/frozen/` 的「来源变了它不变」正是任务包不可变语义的前提。改成硬链接
-# 等于让冻结副本随来源一起变，静默破坏该语义。**故不做**（登记为待办，需独立裁决）。
+# 关于 attempt 的 `frozen/assets/*`（2026-11-29 O14-prep 实测复测）：
+# `tools/motion_lab.py:_freeze_assets()` 已把素材硬链接到
+# `%TEMP%/aivideo_asset_cache` 的一次性缓存（跨盘/不支持硬链接才回退复制），冻结
+# 副本仍由 `shared/enhancement_io.py` 记录并复核 sha256；缓存由夹具一次性生成、
+# 之后只读。故「每 attempt 一份 24 MB 字体」已不成立：实测单轮
+# `motion_revise_<pid>` 的**表观** 1.44 GB 中唯一 inode 仅约 45 MB（69 个字体
+# 硬链接占绝大多数），真实增量来自渲染产物而不是字体。重复大文件判定已改为按
+# inode 去重（`tools/workspace_size_audit.py`），不再把硬链接误报成副本。
 #: 测试侧按 PID 命名的隔离根前缀（见 tests/enhancements/test_motion_*.py）。
 _STALE_TMP_PREFIXES = ("motion_revise_", "motion_cli_", "motion_fixtures_")
 
