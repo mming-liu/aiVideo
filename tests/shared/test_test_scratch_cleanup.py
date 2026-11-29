@@ -466,3 +466,25 @@ def test_apply_rejects_file_tracked_after_freeze_in_repo_subdir(tmp_path):
     assert receipt["status"] == "partial_failed"
     assert any(row["reason"] == "candidate_now_tracked" for row in receipt["failed"])
     assert old.exists(), "审批后转跟踪的候选不得删除"
+
+
+def test_manifest_excludes_walk_error_candidate(tmp_path, monkeypatch):
+    d = _make_dir(tmp_path, "denied", age_sec=1.0, files=1)
+
+    def _bad_walk(path, *, followlinks=False, onerror=None):
+        if onerror is not None:
+            onerror(PermissionError("denied"))
+        return iter(())
+
+    monkeypatch.setattr(ts.os, "walk", _bad_walk)
+    discovery = {
+        "root": str(tmp_path), "t2_ttl_hours": 168.0,
+        "tiers": {"T0": [], "T1": [{
+            "path": str(d), "relpath": "denied", "tier": "T1",
+            "category": "regenerable_cache", "reason": "cache_attribute",
+            "is_dir": True, "size_bytes": 1024, "files": 1, "newest_mtime": 0.0,
+        }], "T2": [], "T3": []},
+    }
+    manifest = ts.build_cleanup_manifest(discovery, allow_tiers=("T1",), action="recycle")
+    assert manifest["candidates"] == [], "读目录失败的候选不得进入可执行清单"
+    assert manifest["unfrozen"][0]["reason"] == "unreadable_members"
