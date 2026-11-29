@@ -101,6 +101,16 @@ def _asset_concurrency() -> int:
     return max(1, int(os.getenv("STEP02A_CONCURRENCY", "3") or "3"))
 
 
+def _normalized_path(path: str | None) -> str | None:
+    """统一把 resolver 返回的路径规范化；不可解析时返回 None（视为未核准）."""
+    if not path:
+        return None
+    try:
+        return str(Path(path).resolve())
+    except OSError:
+        return None
+
+
 def _scene_generation_plan(bank, ident: str, views: list[str], *,
                            force: bool) -> tuple[dict[str, str], list[str]]:
     """逐视图决策：已是当前画风核准图的视图复用，其余才生成.
@@ -111,7 +121,8 @@ def _scene_generation_plan(bank, ident: str, views: list[str], *,
     """
     resolved = bank.resolve_scene(ident)
     approved = dict(resolved.get("images") or {}) if resolved.get("ok") else {}
-    approved = {v: p for v, p in approved.items() if v in views}
+    approved = {v: _normalized_path(p) for v, p in approved.items() if v in views}
+    approved = {v: p for v, p in approved.items() if p}
     missing = list(views) if force else [v for v in views if not approved.get(v)]
     return approved, missing
 
@@ -121,7 +132,7 @@ def _prop_generation_plan(bank, ident: str) -> str | None:
     resolved = bank.resolve_prop(ident)
     if not resolved.get("ok"):
         return None
-    return (resolved.get("images") or {}).get("image")
+    return _normalized_path((resolved.get("images") or {}).get("image"))
 
 
 async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids: set | None = None,
