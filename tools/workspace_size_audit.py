@@ -448,8 +448,8 @@ def _build_cli() -> StandardCliTool:
                     help="同时盘点系统 %%TEMP%%/pytest-of-<user>")
     ap.add_argument("--max-tools-py", type=int, default=55,
                     help="tools/ 顶层 .py 棘轮上限（默认 55）")
-    ap.add_argument("--max-docs-root-md", type=int, default=37,
-                    help="docs/ 根目录受控 .md 棘轮上限（默认 37）")
+    ap.add_argument("--max-docs-root-md", type=int, default=4,
+                    help="docs/ 根目录受控 .md 棘轮上限（默认 4）")
     ap.add_argument("--stamp", default=_dt.date.today().isoformat(),
                     help="报告文件名日期戳，默认今天（YYYY-MM-DD）")
     return cli

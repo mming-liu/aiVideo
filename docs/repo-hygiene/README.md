@@ -48,13 +48,14 @@
 
 ---
 
-## 3. H3 主工作区只读干跑清单摘要（`T2` 过期窗口 `168h` / 7 天）
+## 3. H3 主工作区只读干跑清单与获批执行记录（`T2` 过期窗口 `168h` / 7 天）
 
 - 发现报告：[h0_discovery.json](runs/20261129_0812/h0_discovery.json)
 - 冻结清单：[h3_dryrun_manifest.json](runs/20261129_0812/h3_dryrun_manifest.json)
 - 清单 SHA-256：`569a72df8216252054db9e68cfdd10506503dc1f3577f9b9c1b8b2e660f4f0fd`
 - 保护快照：`3,194` 文件 / `989,153,712` 字节（`output/` + `.env.content` + `.env.keys` + `KICKOFF.json`，`unreadable=0`，`snapshot_sha256=6a085efa9a1edaf67a261d04569e55adbe9fa6dd26316c888adbe204499846a6`）
 - 本轮工作根 `.tmp/repo-hygiene/20261129_0812` 已纳入 `T0` 排除统计。
+- **获批执行回执**：[h3_apply_receipt.json](runs/20261129_0812/h3_apply_receipt.json)（`--mode recycle` 全部进入系统回收站；`removed=48`，`freed_bytes=45,609,969`，`skipped=0`，`failed=[]`；执行后 `IntegrityGuard.verify` `ok=True`，`unchanged_count=3,194`）。另已按 `git worktree remove --force` 安全移除 `T3` 中遗留旧 worktree `.tmp/repo-hygiene/20261128_2233/worktree`（其 diff 均已被本包完全覆盖，目录移入系统回收站）。
 
 | 级别 | 判定 | 对象数 | 体积 | 文件数 | 典型路径与处置 |
 |---|---|---:|---:|---:|---|
@@ -65,9 +66,9 @@
 
 ---
 
-## 4. H4 `docs/` 根目录 67 份文档分类裁决清单（待审批执行归档）
+## 4. H4 `docs/` 根目录 67 份文档分类裁决与归档完成台账（保守方案已执行）
 
-当前主工作区 `docs/*.md` 共 **67** 份（其中 **37** 份为 Git 跟踪文件，**30** 份受 `.gitignore` `/docs/*` 忽略）。按“根目录仅保留现役长期规范/索引及当前入口强引用文档，其余历史单次计划、执行记录与排查报告迁入 `docs/archive/` 并更新 `docs/archive/README.md` 索引”原则裁决如下：
+原主工作区 `docs/*.md` 共 **67** 份（其中 **37** 份为 Git 跟踪文件，**30** 份受 `.gitignore` `/docs/*` 忽略）。按获批保守方案执行后，根目录受控 `.md` 由 **37 降至 4**（棘轮上限 `docs_root_md_ratchet = 4`），主工作区根目录总数由 **67 降至 9**；其余 **58** 份（33 跟踪 + 25 本地忽略）已迁入 `docs/archive/` 并登记于 [docs/archive/README.md](../archive/README.md)。
 
 ### 4.1 建议保留在 `docs/` 根目录（现役规范 / 入口直接引用，共 2–8 份）
 

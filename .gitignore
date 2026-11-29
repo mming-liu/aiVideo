@@ -199,14 +199,7 @@ tools/motion_runtime/.browsers/
 !/docs/archive/
 !docs/step01-ten-run-problem-report-2026-09-27.md
 !docs/step01-ten-run-report-2026-09-28-p1p6-retest.md
-# 2026-10-30（R06/R03/R05/R08）：本包交付记录。
-!docs/step01-r06-r03-r05-r08-closeout-2026-10-30.md
-!docs/s14-run-order-2026-11-01.md
-!docs/s14-s15-run-record-2026-11-01.md
-!docs/shot01-motion-revision-candidate-2026-11-01.md
-!docs/step01-motion-governance-plan-2026-11-01.md
-!docs/step03-zero-call-check-2026-11-01.md
-!docs/shot01-patch-application-2026-11-01.md
+# 2026-10-30（R06/R03/R05/R08）：本包交付记录（已归档至 docs/archive/）。
 !docs/step02a-frame-contract/
 # 2026-11-28：离线优化计划（O0–O6）取证记录，逐包一份基线/收口记录
 !/docs/offline-optimization/
@@ -262,9 +255,8 @@ output_step01_*/
 # 2026-11-10（R5）：并发/FFmpeg 超时回归（干净检出可复现）
 # 2026-11-11（Step01 S01–S05）：审计上下文补齐、影子裁决、内容身份与关联检查的
 # 离线回归——沿用逐条放行，不放开整个目录。
-# 2026-11-11：S01 内容与裁决基线（交付物）。
-!docs/step01-s01-audit-baseline-2026-11-11.md
-# 2026-11-12：S06 有限对照报告（交付物）。
+# 2026-11-11：S01 内容与裁决基线（已归档至 docs/archive/）。
+# 2026-11-12：S06 有限对照报告（保留于根目录）。
 !docs/step01-s06-contract-ab-2026-11-12.md
 # 2026-11-12（Step01 S07）：重复文本 / 景别矛盾 / 道具与状态链的确定性检查回归。
 
@@ -315,22 +307,9 @@ start_studio.bat
 .dsh/
 # 2026-11-18 M4：送审前预审门/注入幂等
 # 2026-11-18 T1/T3：PAUSED 暂停态、resume 从 checkpoint 续跑、修复轮指针自动消费
-!docs/studio-ui-x5-20261117.md
 !docs/aivideo_medium_long_term_plan.md
 
-# 2026-11-19 第 1 包（离线卫生整改）：新增用例与交付记录逐条放行。
-!docs/pkg1-offline-hygiene-20261119.md
-
-# 2026-11-19 S00–S10（step01 main.py 拆分）：门面契约与静态守卫用例
-!docs/step01-main-split-20261119.md
-
-# 2026-11-19 复核 P2-4：分组跑测工具的旧报告隔离用例
-!docs/step01-planning-failure-corpus-2026-11-21.md
-
-# 2026-11-21 S02：Step01 计划修订离线回放工具（tools/replay_plan_revision.py）的单测入库
-
 # 2026-11-27 下游安全出片基础包（S01–S07）：交付账本与自足测试逐条放行
-!docs/downstream-safe-delivery-2026-11-27.md
 !/docs/downstream-safe-delivery-evidence/
 !/docs/downstream-safe-delivery-evidence/**
 .archive/
@@ -355,4 +334,31 @@ tests_local/
 # 2026-11-29：文件治理专题规范与运行台账精确放行
 !/docs/repo-hygiene/
 !/docs/repo-hygiene/**
+
+# 2026-11-29 H4：原根目录本地忽略的历史单次文档迁入 docs/archive/ 后继续保持本地忽略，不入版本库
+docs/archive/aiVideo-enhancement-delivery-2026-10-03.md
+docs/archive/aivideo_governance_plan-1.md
+docs/archive/aivideo_governance_plan-3.md
+docs/archive/aivideo_p3_split-wiring-2026-10-24.md
+docs/archive/awesome-ai-motion-adoption-plan-2026-10-02.md
+docs/archive/awesome-ai-motion-research.md
+docs/archive/github-enhancement-implementation-plan-2026-10-03.md
+docs/archive/github-enhancement-report-2026-10-03.md
+docs/archive/github-enhancement-research-2026-10-03.md
+docs/archive/kiro-pending-log.md
+docs/archive/p01-p04-step01-calibration-2026-11-10.md
+docs/archive/production-chapter001-p02-p05-2026-10-31.md
+docs/archive/step01-delivery-execution-record-2026-10-27.md
+docs/archive/step01-delivery-execution-record-2026-10-28.md
+docs/archive/step01-long-term-delivery-plan-2026-10-27.md
+docs/archive/step01-plan-revision-work-package-2026-10-01.md
+docs/archive/step01_realtime_run_failure_20261114.md
+docs/archive/step03-external-comparison-2026-10-03.md
+docs/archive/u0-u5-closeout-2026-11-10.md
+docs/archive/u1-u5-delivery-2026-11-09.md
+docs/archive/u6-audit-and-adoption-plan-2026-11-10.md
+docs/archive/video-observability-audit-2026-10-31.md
+docs/archive/video-reroll-github-research-2026-10-03.md
+docs/archive/video-reroll-implementation-plan-2026-10-03.md
+docs/archive/video-reroll-reduction-report-2026-10-03.md
 

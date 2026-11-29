@@ -11,7 +11,7 @@
 
 分类规则：只被历史文档引用、不被代码、测试或规则文件（AGENTS / CLAUDE / README）
 引用的脚本移到这里；任何地方都没有引用的脚本直接删除（git 历史可取回）。
-分类表见 [docs/tools-inventory-20261121.md](../../docs/tools-inventory-20261121.md)。
+分类表见 [docs/archive/tools-inventory-20261121.md](../../docs/archive/tools-inventory-20261121.md)。
 
 | 原路径 | 现路径 | 用途（来自引用文档） |
 |---|---|---|
