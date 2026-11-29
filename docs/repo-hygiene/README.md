@@ -62,7 +62,17 @@
 | **T0** | 绝对保护区（物理跳过） | 17 | 1,570,606,353 B | 14,948 | `output/`、`.git/`、`baselines/`、`.dsh/`、`.p1a_exp/`、`docs/`、`tests_local/`、`.env*`、`.claude/`（含 junction/reparse）、本包工作根 `20261129_0812`（交付后已回收） |
 | **T1** | 可再生运行缓存（进清单） | 47 | 42,266,595 B | 1,301 | 各目录 `__pycache__`、`.pytest_cache` |
 | **T2** | 过期运行产物 `>=168h`（进清单） | 1 | 3,343,374 B | 35 | `.tmp/step01_plan_corpus_20261121`（172.16h） |
-| **T3** | 人工待裁决（**不入自动清单**） | 117 | 2,409,183,690 B | 7,748 | 46 项 `<168h` 近期临时物（含 `.pytest_tmp/motion_revise_6908` 1.44 GB、`.tmp/s45_s52` 等）；51 项 ACL 权限拒绝目录（`.tmp/codex_*`）；18 项未知归属忽略项（含 `锦衣夜行_77119小说.txt`、`.archive`、`.pytest_bt_m06`）；1 项旧 `S01–S08` 已注册 worktree `.tmp/repo-hygiene/20261128_2233/worktree`（须人工确认后走 `git worktree remove`）；1 项未跟踪未知项 |
+| **T3** | 人工待裁决（**不入自动清单**） | 117 | 2,409,183,690 B | 7,748 | 46 项 `<168h` 近期临时物（含 `.pytest_tmp/motion_revise_6908` 1.44 GB、`.tmp/s45_s52` 等）；51 项 ACL 权限拒绝目录（`.tmp/codex_*`）；18 项未知归属忽略项（含 `锦衣夜行_77119小说.txt`、`.archive`、`.pytest_bt_m06`）；1 项旧 `S01–S08` 已注册 worktree `.tmp/repo-hygiene/20261128_2233/worktree`（须人工确认后走 `git worktree remove`）；1 项未跟踪未知项。交付后追加清理见 §3.1 |
+
+### 3.1 交付后追加清理（2026-11-29 10:50，T1 + `.pytest_tmp`）
+
+用户批准「合并完成后按照当前要求做下清理」后，对 T1 可再生缓存与 `.pytest_tmp` 测试暂存执行第二轮清单绑定回收：
+
+- 清单 SHA-256：`864477862f37395a810896bba5d5e54f58a9ad6ea4c565e235bdef0ca8f23633`；回执：[h3b_apply_receipt.json](runs/20261129_1050/h3b_apply_receipt.json)（清单含 3,194 条保护快照、约 1.3 MB，按前例不入库；其 SHA-256 记录在回执中）。
+- 结果：`status=completed`，`removed=61`，`failed=0`，`freed_bytes=8,948,819,579`（T1 48 项 `32,235,406` B + `.pytest_tmp` 13 项 `8,916,584,173` B，全部进入系统回收站），结束复核 `IntegrityGuard.verify ok=True`、`unchanged_count=3,194`。
+- 备注：`.pytest_tmp/锦衣夜行`（0 B 测试目录）因 PowerShell 重定向按 GBK 解码把目录名写成 `U+FFFD`，清单路径失配被记为 `absent`；该目录随后人工删除，`.pytest_tmp` 已整体移除。
+- 现状：`workspace_size_audit.py gates` 的 `duplicate_large_files` 已归零、`core_code_size` 由 `52.4 MB` 降至 `20.96 MB`；仍红项仅 `tmp_stale_dirs`——51 个 `.tmp/codex_*` 空目录（`0 B`、约 58 天）被 ACL 拒绝访问（`icacls` 无法读取，当前用户非管理员），无法在不取得所有权的情况下删除。需管理员执行 `takeown /f .tmp\codex_* /r /d y` 与 `icacls .tmp\codex_* /reset` 后再删除，或由管理员会话重跑本清单。
+- 说明：回收站中的 `8.95 GB` 在清空回收站后才真正释放磁盘；`.tmp/offline-closure-r1`（并行会话工作目录）与未知归属项（小说输入、`.archive`、`.pytest_bt_m06` 等）均未触碰。
 
 ---
 

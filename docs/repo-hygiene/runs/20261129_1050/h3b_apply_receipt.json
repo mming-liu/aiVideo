@@ -1,0 +1,453 @@
+{
+  "schema": "workspace.cleanup.receipt/1",
+  "started_at": "2026-11-29T10:52:54",
+  "manifest_path": "C:\\myFloders\\git\\aiVideo\\docs\\repo-hygiene\\runs\\20261129_1050\\h3b_manifest.json",
+  "manifest_sha256": "864477862f37395a810896bba5d5e54f58a9ad6ea4c565e235bdef0ca8f23633",
+  "mode": "recycle",
+  "archive_out": "",
+  "status": "completed",
+  "items": [
+    {
+      "id": "T1-0001",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\step01_script_gen\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 10372319
+    },
+    {
+      "id": "T1-0002",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\shared\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 3350446
+    },
+    {
+      "id": "T1-0003",
+      "path": "C:\\myFloders\\git\\aiVideo\\step01_script_gen\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 3045555
+    },
+    {
+      "id": "T1-0004",
+      "path": "C:\\myFloders\\git\\aiVideo\\shared\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 3001778
+    },
+    {
+      "id": "T1-0005",
+      "path": "C:\\myFloders\\git\\aiVideo\\tools\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 1510837
+    },
+    {
+      "id": "T1-0006",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\enhancements\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 1241889
+    },
+    {
+      "id": "T1-0007",
+      "path": "C:\\myFloders\\git\\aiVideo\\step01_script_gen\\orchestrator\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 964761
+    },
+    {
+      "id": "T1-0008",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\step02a_frame_gen\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 913692
+    },
+    {
+      "id": "T1-0009",
+      "path": "C:\\myFloders\\git\\aiVideo\\step01_script_gen\\constraints\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 849399
+    },
+    {
+      "id": "T1-0010",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\tools\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 776312
+    },
+    {
+      "id": "T1-0011",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\step01_script_gen\\constraints\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 513684
+    },
+    {
+      "id": "T1-0012",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\step02b_video_gen\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 469244
+    },
+    {
+      "id": "T1-0013",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\step04_merge\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 400405
+    },
+    {
+      "id": "T1-0014",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\integration\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 390857
+    },
+    {
+      "id": "T1-0015",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\_text_gen\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 390505
+    },
+    {
+      "id": "T1-0016",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\step02_video_gen\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 372391
+    },
+    {
+      "id": "T1-0017",
+      "path": "C:\\myFloders\\git\\aiVideo\\step02_video_gen\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 340846
+    },
+    {
+      "id": "T1-0018",
+      "path": "C:\\myFloders\\git\\aiVideo\\_video_gen\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 313519
+    },
+    {
+      "id": "T1-0019",
+      "path": "C:\\myFloders\\git\\aiVideo\\step04_merge\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 304650
+    },
+    {
+      "id": "T1-0020",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\step03_tts_audio\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 244376
+    },
+    {
+      "id": "T1-0021",
+      "path": "C:\\myFloders\\git\\aiVideo\\tts\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 236741
+    },
+    {
+      "id": "T1-0022",
+      "path": "C:\\myFloders\\git\\aiVideo\\_text_gen\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 221755
+    },
+    {
+      "id": "T1-0023",
+      "path": "C:\\myFloders\\git\\aiVideo\\shared\\motion_render\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 217475
+    },
+    {
+      "id": "T1-0024",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_cache",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 193160
+    },
+    {
+      "id": "T1-0025",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 181591
+    },
+    {
+      "id": "T1-0026",
+      "path": "C:\\myFloders\\git\\aiVideo\\step02a_frame_gen\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 168790
+    },
+    {
+      "id": "T1-0027",
+      "path": "C:\\myFloders\\git\\aiVideo\\shared\\vimax_bridge_parts\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 155280
+    },
+    {
+      "id": "T1-0028",
+      "path": "C:\\myFloders\\git\\aiVideo\\_image_gen\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 121754
+    },
+    {
+      "id": "T1-0029",
+      "path": "C:\\myFloders\\git\\aiVideo\\step03_tts_audio\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 121269
+    },
+    {
+      "id": "T1-0030",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\tts\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 102272
+    },
+    {
+      "id": "T1-0031",
+      "path": "C:\\myFloders\\git\\aiVideo\\shared\\screen_cards\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 96348
+    },
+    {
+      "id": "T1-0032",
+      "path": "C:\\myFloders\\git\\aiVideo\\step02_video_gen\\parts\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 93812
+    },
+    {
+      "id": "T1-0033",
+      "path": "C:\\myFloders\\git\\aiVideo\\step02b_video_gen\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 92182
+    },
+    {
+      "id": "T1-0034",
+      "path": "C:\\myFloders\\git\\aiVideo\\step01_script_gen\\prompt_semantic\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 73758
+    },
+    {
+      "id": "T1-0035",
+      "path": "C:\\myFloders\\git\\aiVideo\\step03_tts_audio\\parts\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 60533
+    },
+    {
+      "id": "T1-0036",
+      "path": "C:\\myFloders\\git\\aiVideo\\step04_merge\\parts\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 49157
+    },
+    {
+      "id": "T1-0037",
+      "path": "C:\\myFloders\\git\\aiVideo\\step04_merge\\backends\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 47139
+    },
+    {
+      "id": "T1-0038",
+      "path": "C:\\myFloders\\git\\aiVideo\\vimax\\interfaces\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 38273
+    },
+    {
+      "id": "T1-0039",
+      "path": "C:\\myFloders\\git\\aiVideo\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 33871
+    },
+    {
+      "id": "T1-0040",
+      "path": "C:\\myFloders\\git\\aiVideo\\tools\\enhancement_workers\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 31545
+    },
+    {
+      "id": "T1-0041",
+      "path": "C:\\myFloders\\git\\aiVideo\\.ruff_cache",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 31022
+    },
+    {
+      "id": "T1-0042",
+      "path": "C:\\myFloders\\git\\aiVideo\\shared\\utils\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 28158
+    },
+    {
+      "id": "T1-0043",
+      "path": "C:\\myFloders\\git\\aiVideo\\vimax\\agents\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 21262
+    },
+    {
+      "id": "T1-0044",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\_video_gen\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 20309
+    },
+    {
+      "id": "T1-0045",
+      "path": "C:\\myFloders\\git\\aiVideo\\tests\\support\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 11648
+    },
+    {
+      "id": "T1-0046",
+      "path": "C:\\myFloders\\git\\aiVideo\\.aiVideo\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 9948
+    },
+    {
+      "id": "T1-0047",
+      "path": "C:\\myFloders\\git\\aiVideo\\vimax\\utils\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 8748
+    },
+    {
+      "id": "T1-0048",
+      "path": "C:\\myFloders\\git\\aiVideo\\vimax\\__pycache__",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 141
+    },
+    {
+      "id": "T3-0001",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_tmp\\motion_revise_23212",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 1443171649
+    },
+    {
+      "id": "T3-0002",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_tmp\\motion_revise_29188",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 1443171649
+    },
+    {
+      "id": "T3-0003",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_tmp\\motion_revise_29412",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 1443171649
+    },
+    {
+      "id": "T3-0004",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_tmp\\motion_revise_34024",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 1443171649
+    },
+    {
+      "id": "T3-0005",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_tmp\\motion_revise_36496",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 1443171649
+    },
+    {
+      "id": "T3-0006",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_tmp\\motion_revise_6908",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 1443171291
+    },
+    {
+      "id": "T3-0007",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_tmp\\motion_fixtures_23212",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 42925775
+    },
+    {
+      "id": "T3-0008",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_tmp\\motion_fixtures_29188",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 42925775
+    },
+    {
+      "id": "T3-0009",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_tmp\\motion_fixtures_29412",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 42925775
+    },
+    {
+      "id": "T3-0010",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_tmp\\motion_fixtures_34024",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 42925775
+    },
+    {
+      "id": "T3-0011",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_tmp\\motion_fixtures_36496",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 42925775
+    },
+    {
+      "id": "T3-0012",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_tmp\\motion_fixtures_6908",
+      "status": "done",
+      "method": "recycled",
+      "size_bytes": 42925762
+    },
+    {
+      "id": "T3-0013",
+      "path": "C:\\myFloders\\git\\aiVideo\\.pytest_tmp\\����ҹ��",
+      "status": "done",
+      "method": "absent",
+      "size_bytes": 0
+    }
+  ],
+  "removed": 61,
+  "freed_bytes": 8948819579,
+  "skipped": 0,
+  "failed": [],
+  "protection_verify": {
+    "schema": "workspace.integrity_verify/1",
+    "ok": true,
+    "unchanged_count": 3194,
+    "changed": [],
+    "added": [],
+    "removed": [],
+    "unreadable": [],
+    "snapshot_sha256": "6a085efa9a1edaf67a261d04569e55adbe9fa6dd26316c888adbe204499846a6"
+  },
+  "finished_at": "2026-11-29T10:53:07"
+}
