@@ -83,7 +83,7 @@
 | 组 | tests | skipped | xfailed | passed | failed |
 |---|---:|---:|---:|---:|---:|
 | step01 | 3,495 | 174 | 1 | 3,320 | 0 |
-| shared | 1,362 | 1 | 0 | 1,361 | 0 |
+| shared | 1,369 | 1 | 0 | 1,368 | 0 |
 | step02a | 218 | 4 | 0 | 214 | 0 |
 | step02b | 205 | 4 | 0 | 201 | 0 |
 | step03 | 124 | 0 | 0 | 124 | 0 |
@@ -91,7 +91,7 @@
 | tools_text_integration | 421 | 1 | 0 | 420 | 0 |
 | rest | 53 | 0 | 0 | 53 | 0 |
 
-合计（8 组）：**6,127 passed / 186 skipped / 1 xfailed / 0 failed**（`step01` 的 175 个 skip 中含 1 个 xfailed；`step04` 组已合并 enhancements）。本轮多次整组运行出现 pytest 临时根被外部删除、step01 子进程探针偶发挂起等环境抖动；把 `TMP/TEMP` 隔离到新建目录后按组复跑，step01/step04/tools 均以同一入口通过（3,320 / 434 / 420）。跳过项为外部语料、正式稿缺失等显式声明项。
+合计（8 组）：**6,134 passed / 186 skipped / 1 xfailed / 0 failed**（`step01` 的 175 个 skip 中含 1 个 xfailed；`step04` 组已合并 enhancements）。本轮 `step01` 与 `tools_text_integration` 复跑时先遇到环境性临时根/子进程抖动；改用平铺的独立 `TMP/TEMP` 后两组均以同一入口通过（3,320 / 420）。跳过项为外部语料、正式稿缺失等显式声明项。
 - 门禁：`workspace_size_audit.py gates` 的 `hygiene/ruff/duplicate_large_files/core_code_size` 全绿；仍红仅 `tmp_stale_dirs`（51 个 ACL 拒绝目录（内容未知），需管理员）。
 - 指纹：`RULE_SOURCE_FINGERPRINT=4fba3d45a6851f41`（未变）；`PROMPT_SOURCE_FINGERPRINT=d4b00c5de503ec5a`（仅诊断字段；门禁 commit 内保留原审计值，属历史字段语义）。
 
@@ -107,3 +107,16 @@
 - **文档更正**：O14 回滚范围改为“8 份门禁已备份、实际改 12 文件、快照 zip 与发布台账未备份、无事务临时备份，不声称完整恢复”；回归表按 tests/skipped/passed 分列（8 组 + enhancements 合计 6,113 passed / 186 skipped / 0 failed）；`docs/repo-hygiene/README.md` 将 ACL 拒绝目录改为“内容未知、须重新盘点审批”，8.95 GB 标注为表观字节、硬链接与回收站使真实释放远小于此。
 - **补充 P1-A/P1-B（复核追加）**：`asset_gen.py` 不再凭文件存在复用旧图，改为 `_scene_reuse_ready`/`_prop_reuse_ready`（文件 >5 KB 且 resolver 核准，场景要求 wide 视图核准）；`step02a --plan-only` 的 `scene_assets`/`prop_assets` 改由 `_plan_scene_prop_assets()` 消费 resolver，旧图计待生成并带原因。提交 `ea35d31`；剩余消费点（`vimax_bridge` 道具、`prompt_builder` r2v）改用 resolver 返回的图片路径（`ff045e2`）。
 - **回归**：受影响套件 `tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen`、`tests/step04_merge/test_bgm_ducking.py` → **全量 8 组合计 6,127 passed / 186 skipped / 1 xfailed / 0 failed**；`--fast` 191 passed；`ruff_gate` / `hygiene` 绿；`gates` 仅 `tmp_stale_dirs`（51 个 ACL 目录）红。
+
+## 8. 复核整改（第三轮，2026-11-29）
+
+- **清理成员身份（P1）**：`_member_identity()` 给 `os.walk` 增加 `onerror` 收集；列目录被拒绝时错误进入 `unreadable`、摘要保持为空，不再把拒绝访问目录当成“有效空目录”。
+- **清单根与 Git 保护（P1）**：`_manifest_base_root()` 取包含扫描根的 Git 仓库根（`rev-parse --show-toplevel`）；`_git_tracked_set()` 支持仓库子目录并按前缀返回相对路径。`--root .tmp/pool` 冻结后即使执行端从仓库根取跟踪集合，也能识别审批后被 `git add` 的候选并以 `candidate_now_tracked` 拒收。
+- **逐图生成/复用/登记（P1×2 + P2）**：`asset_gen` 改为 `_scene_generation_plan()` / `_prop_generation_plan()` 逐视图决策：
+  - 只生成 `resolve_scene()` 未核准的视图；已有 near/side 不再因生成 wide 而被一并 `source="generated"` 盖章（`set_assets(stamp_views=...)` 限定本轮生成视图）；
+  - 复用/派生使用 resolver 返回的**实际路径**（核准 `A.png` 就登记 `A.png`，不再回写默认 `wide.png`）；
+  - wide 已核准但 near/side 缺失时继续补齐，不再 `continue` 整个场景；
+  - 全部视图已核准时零生成。
+- **迁移声明身份（P1）**：runbook 的逐图声明强制 `path` + `sha256`；应用脚本校验路径位于 global 内、文件存在、摘要与声明一致，写入 `*_sha256`、`*_style_source=explicit_migration`、操作者与依据；摘要不匹配即拒写。
+- **验证**：受影响套件 `tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen` → **1,939 passed / 6 skipped**；迁移脚本在正式库副本上实跑：篡改摘要被拒、正确摘要盖章后 `resolve_scene` 只返回 wide、`resolve_prop` 通过、`skip` 视图保持 legacy。全量回归结果见 §6。
+- **提交**：`d04508d`（清理）、`8064f67`（逐图生成）、`96c483f`（迁移声明摘要）。
