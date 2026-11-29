@@ -22,6 +22,7 @@ bank → registry）：
 
 from copy import deepcopy
 from pathlib import Path
+from typing import Iterable
 
 from shared.character_bank import (
     ASSET_CONTRACT_VERSION,
@@ -427,22 +428,25 @@ class SceneAssetsBank:
         )
 
     def set_assets(self, identifier: str, assets: dict, *, source: str = "reuse",
-                   style: str | None = None) -> None:
+                   style: str | None = None,
+                   stamp_views: "Iterable[str] | None" = None) -> None:
         """写入场景资产图路径；**只有 source="generated" 才盖图片来源标记**.
 
         `source="reuse"`（默认）只更新路径/描述——复用旧图不得补造画风来源；
-        `source="generated"` 表示本轮确实按当前画风生成了这些图，写入
-        `*_image_video_style` 与图片级合同版本；迁移脚本另走显式迁移路径。
+        `source="generated"` 表示本轮确实按当前画风生成了这些图。`stamp_views`
+        限定**本轮真正生成**的视图（缺省=assets 里的全部键）：只生成 wide 时
+        不得把盘上已有的 near/side 一并盖章。
         """
         scene = self._data["scenes"].get(identifier)
         if not isinstance(scene, dict):
             return
+        stampable = set(assets) if stamp_views is None else set(stamp_views)
         for key in _IMAGE_KEYS:
             if key not in assets:
                 continue
             scene[f"{key}_image"] = assets[key].get("path", "")
             scene[f"{key}_image_desc"] = assets[key].get("description", "")
-            if source == "generated":
+            if source == "generated" and key in stampable:
                 _stamp_generated_image(scene, key, style=style)
 
 

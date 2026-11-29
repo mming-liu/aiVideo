@@ -101,43 +101,41 @@ def _asset_concurrency() -> int:
     return max(1, int(os.getenv("STEP02A_CONCURRENCY", "3") or "3"))
 
 
-def _scene_reuse_ready(bank, ident: str, wide_path: Path) -> bool:
-    """复用场景大图的前提：文件存在且**wide 视图本身**已按当前画风核准.
+def _scene_generation_plan(bank, ident: str, views: list[str], *,
+                           force: bool) -> tuple[dict[str, str], list[str]]:
+    """逐视图决策：已是当前画风核准图的视图复用，其余才生成.
 
-    只看 `wide_path.exists()` 会把旧画风/无来源标记的残留图当成“已生成”，
-    既跳过重建，又可能把旧图当成当前画风继续消费；只看 `resolve_scene().ok`
-    也不够——near 已核准时 ok=True，但 wide 仍可能是遗留图。
+    返回 `(approved, missing)`；`approved` 的值取 resolver 返回的**实际路径**，
+    复用与 near/side 派生都以它为准，绝不回落到默认 `wide.png`——否则会出现
+    “核准的是 A.png、登记/使用的是遗留 B.png”。
     """
-    if not (wide_path.exists() and wide_path.stat().st_size > 5 * 1024):
-        return False
     resolved = bank.resolve_scene(ident)
-    return bool((resolved.get("images") or {}).get("wide"))
+    approved = dict(resolved.get("images") or {}) if resolved.get("ok") else {}
+    approved = {v: p for v, p in approved.items() if v in views}
+    missing = list(views) if force else [v for v in views if not approved.get(v)]
+    return approved, missing
 
 
-def _prop_reuse_ready(bank, ident: str, prop_path: Path) -> bool:
-    """复用道具图的前提：文件存在且图片已按当前画风核准."""
-    if not (prop_path.exists() and prop_path.stat().st_size > 5 * 1024):
-        return False
+def _prop_generation_plan(bank, ident: str) -> str | None:
+    """道具复用路径：只返回 resolver 核准的实际图片路径；未核准返回 None."""
     resolved = bank.resolve_prop(ident)
-    return bool((resolved.get("images") or {}).get("image"))
+    if not resolved.get("ok"):
+        return None
+    return (resolved.get("images") or {}).get("image")
 
 
 async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids: set | None = None,
                            concurrency: int | None = None,
                            only_identifiers: "set | None" = None) -> int:
-    """为场景资产库中缺图的场景生成大场景图 + 近景功能场景图.
+    """为场景资产库生成**缺失或未核准**的视图（wide / near / side）.
 
-    Args:
-        image_adapter: 图片生成适配器（横屏专用，见调用方）
-        force: 忽略缓存强制重生成
-        hallucinated_ids: audit 识别的幻觉 prop/scene 集合 → 这些直接跳过不调 4.5
-        concurrency: 场景级并发数（2026-09-12；None=读 STEP02A_CONCURRENCY，默认 3）。
-            每场景一个独立协程（wide→near→side 场景内串行：near/side 以 wide 为
-            参考图），信号量限流；bank 收尾单次保存，并行任务不各自 save
-            （防并发写坏 JSON）。
+    逐视图决策：`resolve_scene()` 已核准的视图直接复用，其余才生成；生成成功后
+    只给本轮真正生成的视图盖来源标记（`stamp_views`），不会把盘上已有的
+    near/side 一并“洗白”。复用时使用 resolver 返回的实际路径，不再回写默认
+    `wide.png`。
 
     Returns:
-        int: 成功生成/复用的场景资产数
+        int: 完成（复用或生成）的场景数
     """
     hallucinated_ids = hallucinated_ids or set()
     if not ASSET_GEN_ENABLED:
@@ -157,110 +155,96 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
     from vimax.agents.scene_assets_generator import SceneAssetsGenerator, scene_assets_from_bank
     gen = SceneAssetsGenerator(image_generator=image_adapter)
 
+    views = ["wide"] + (["near", "side"] if SCENE_NEAR_SHOT_ENABLED else [])
     total = 0
-    pending: list[str] = []
+    pending: list[tuple[str, list[str], dict[str, str]]] = []
     identifiers = bank.get_all_identifiers()
     if only_identifiers is not None:
-        # S13B：--shots 子集只生成目标镜头引用的场景，不连带全章
         identifiers = [i for i in identifiers if i in only_identifiers]
     for ident in identifiers:
-        # v6.40 08-22：audit 识别的幻觉 scene 直接跳过（不调 4.5 重生成）
         if ident in hallucinated_ids:
             logger.info(f"[ASSET] 场景 {ident}: 幻觉条目，跳过不补生成")
             continue
         entry = bank.get_scene(ident)
         if not entry:
             continue
-        scene_dir = bank.get_asset_dir(ident)
-        wide_path = scene_dir / "wide.png"
-
-        # 复用旧图前必须过图片来源判据（且要求 wide 视图本身已核准）：
-        # 遗留/异画风图片不得因“文件存在”被复用。
-        if not force and _scene_reuse_ready(bank, ident, wide_path):
-            # 已入库大场景图直接复用（生成时已过内容质检），不再每轮复检——
-            # 省掉每轮对全部场景资产跑视觉 QC 的 API 开销，也避免 QC 抖动导致
-            # 已接受的图被反复判 critical、每轮删图重生成烧额度。
-            # 需要重审时用 --force 或删掉 wide.png 再跑。
-            bank.set_assets(ident, {
-                "wide": {"path": str(wide_path.resolve()),
-                         "description": f"{ident} 大场景建立镜头参考图"},
-            })
+        approved, missing = _scene_generation_plan(bank, ident, views, force=force)
+        if not missing:
             total += 1
-            logger.info(f"[ASSET] 场景 {ident}: 大场景图已存在，复用")
+            logger.info(f"[ASSET] 场景 {ident}: 已核准视图全部复用（{','.join(views)}）")
             continue
-        pending.append(ident)
+        pending.append((ident, missing, approved))
 
     sem = asyncio.Semaphore(concurrency)
-    logger.info(f"[ASSET] 场景资产并发数: {concurrency}（待生成 {len(pending)} 个）")
+    logger.info(f"[ASSET] 场景资产并发数: {concurrency}（待生成 {len(pending)} 个，视图级）")
 
-    async def _scene_task(ident: str):
-        """单场景任务：wide→near→side 场景内串行，返回 assets dict 或 None."""
+    async def _scene_task(ident: str, missing: list[str], approved: dict[str, str]):
+        """单场景任务：只生成 missing 视图；返回 (assets, generated_views)."""
         async with sem:
             entry = bank.get_scene(ident)
             scene = scene_assets_from_bank(entry)
             scene_dir = bank.get_asset_dir(ident)
             scene_dir.mkdir(parents=True, exist_ok=True)
-            wide_path = scene_dir / "wide.png"
+            assets: dict[str, dict] = {}
+            generated: list[str] = []
 
-            # v6.40 08-23：跳过视觉 QC——专用 wide prompt 已 4 次强约束"不得出现任何
-            # 人物/身影/人影/轮廓或人形"，且专用横屏适配器关闭了幻觉锁图。
-            # 当时的视觉 QC 模型（ds-vision-skill，已删除）对 2560x1440 大场景空镜误判率高（详见 git 历史）。
-            try:
-                img_out = await gen.generate_wide(scene, save_path=str(wide_path))
-                if not _save_image(img_out, wide_path):
-                    logger.warn(f"[ASSET] 场景 {ident} 大场景图生成失败，跳过该场景")
+            wide_path = Path(approved["wide"]) if "wide" in approved else scene_dir / "wide.png"
+            if "wide" in missing:
+                try:
+                    img_out = await gen.generate_wide(scene, save_path=str(wide_path))
+                    if not _save_image(img_out, wide_path):
+                        logger.warn(f"[ASSET] 场景 {ident} 大场景图生成失败，跳过该场景")
+                        return None
+                    assets["wide"] = {"path": str(wide_path.resolve()),
+                                      "description": f"{ident} 大场景建立镜头参考图"}
+                    generated.append("wide")
+                    logger.info(f"[ASSET] 场景 {ident} 大场景图 -> {wide_path}")
+                except Exception as e:
+                    logger.warn(f"[ASSET] 场景 {ident} 大场景图生成异常: {e}，跳过")
                     return None
-                logger.info(f"[ASSET] 场景 {ident} 大场景图 -> {wide_path}")
-            except Exception as e:
-                logger.warn(f"[ASSET] 场景 {ident} 大场景图生成异常: {e}，跳过")
+            elif not wide_path.is_file():
+                logger.warn(f"[ASSET] 场景 {ident} 已核准 wide 路径缺失: {wide_path}")
                 return None
 
-            assets = {
-                "wide": {"path": str(wide_path.resolve()),
-                         "description": f"{ident} 大场景建立镜头参考图"},
-            }
-
-            # 近景功能场景图（可选，从大场景派生）
-            near_path = scene_dir / "near.png"
-            if SCENE_NEAR_SHOT_ENABLED and (not near_path.exists() or force):
+            near_path = Path(approved["near"]) if "near" in approved else scene_dir / "near.png"
+            if "near" in missing:
                 try:
                     img_out = await gen.generate_near(scene, str(wide_path), save_path=str(near_path))
                     if img_out is not None and _save_image(img_out, near_path):
                         assets["near"] = {"path": str(near_path.resolve()),
                                           "description": f"{ident} 近景功能场景参考图"}
+                        generated.append("near")
                         logger.info(f"[ASSET] 场景 {ident} 近景功能场景图 -> {near_path}")
                 except Exception as e:
                     logger.warn(f"[ASSET] 场景 {ident} 近景图生成异常: {e}（保留大场景图）")
-            elif near_path.exists():
-                assets["near"] = {"path": str(near_path.resolve()),
-                                  "description": f"{ident} 近景功能场景参考图"}
 
-            # v6.23：侧面全景图（可选，从大场景派生，多视图）
-            side_path = scene_dir / "side.png"
-            if SCENE_NEAR_SHOT_ENABLED and (not side_path.exists() or force):
+            side_path = Path(approved["side"]) if "side" in approved else scene_dir / "side.png"
+            if "side" in missing:
                 try:
                     img_out = await gen.generate_side(scene, str(wide_path), save_path=str(side_path))
                     if img_out is not None and _save_image(img_out, side_path):
                         assets["side"] = {"path": str(side_path.resolve()),
                                           "description": f"{ident} 侧面全景参考图"}
+                        generated.append("side")
                         logger.info(f"[ASSET] 场景 {ident} 侧面全景图 -> {side_path}")
                 except Exception as e:
                     logger.warn(f"[ASSET] 场景 {ident} 侧面全景图生成异常: {e}（保留大场景图）")
-            elif side_path.exists():
-                assets["side"] = {"path": str(side_path.resolve()),
-                                  "description": f"{ident} 侧面全景参考图"}
 
-            return assets
+            return assets, generated
 
     results = await asyncio.gather(
-        *(_scene_task(ident) for ident in pending), return_exceptions=True)
-    for ident, res in zip(pending, results):
+        *(_scene_task(ident, missing, approved) for ident, missing, approved in pending),
+        return_exceptions=True)
+    for (ident, _missing, _approved), res in zip(pending, results):
         if isinstance(res, BaseException):
             logger.error(f"[ASSET] 场景 {ident} 资产生成失败（不中断整轮）: {res}")
             continue
         if not res:
             continue
-        bank.set_assets(ident, res, source="generated")
+        assets, generated = res
+        if not assets:
+            continue
+        bank.set_assets(ident, assets, source="generated", stamp_views=generated)
         total += 1
     bank.save()  # 收尾单次保存（并行任务不各自 save，防并发写坏 JSON）
 
@@ -317,15 +301,11 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
         prop_dir = bank.get_asset_dir(ident)
         prop_path = prop_dir / "prop.png"
 
-        if not force and _prop_reuse_ready(bank, ident, prop_path):
-            # 已入库道具图直接复用（生成时已过内容质检），不再每轮复检——
-            # 省掉每轮对全部道具跑视觉 QC 的 API 开销，也避免 QC 抖动导致
-            # 已接受的图被反复判 critical、每轮删图重生成烧额度。
-            # 需要重审时用 --force 或删掉 prop.png 再跑。
-            bank.set_asset(ident, {"path": str(prop_path.resolve()),
-                                   "description": f"{ident} 道具资产参考图"})
+        approved = _prop_generation_plan(bank, ident)
+        if not force and approved:
+            # 已核准的道具图直接复用；不写库、不盖章，避免把未核准默认图洗白。
             total += 1
-            logger.info(f"[ASSET] 道具 {ident}: 资产图已存在，复用")
+            logger.info(f"[ASSET] 道具 {ident}: 已核准资产图复用")
             continue
         pending.append(ident)
 
