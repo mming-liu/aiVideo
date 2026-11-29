@@ -32,7 +32,7 @@ def _scene_bank(tmp_path: Path, *, style: str | None = None, with_image: bool = 
     if with_image:
         img = bank.get_asset_dir(ident) / "wide.png"
         img.parent.mkdir(parents=True, exist_ok=True)
-        img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 6144)
     return bank
 
 
@@ -48,7 +48,7 @@ def _prop_bank(tmp_path: Path, *, style: str | None = None, with_image: bool = T
     if with_image:
         img = bank.get_asset_dir(ident) / "prop.png"
         img.parent.mkdir(parents=True, exist_ok=True)
-        img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+        img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 6144)
     return bank
 
 
@@ -168,7 +168,7 @@ def test_prop_generation_stamps_only_on_generated(tmp_path, monkeypatch):
     bank.register_prop({"identifier": "示例道具甲"}, 1)
     img = bank.get_asset_dir("示例道具甲") / "prop.png"
     img.parent.mkdir(parents=True, exist_ok=True)
-    img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    img.write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 6144)
     bank.set_asset("示例道具甲", {"path": str(img.resolve()), "description": "复用"})
     assert "image_video_style" not in bank.get_prop("示例道具甲")
     assert bank.resolve_prop("示例道具甲")["ok"] is False
@@ -225,3 +225,99 @@ def test_space_object_ref_collection_rejects_foreign_style_image(tmp_path, monke
     bank.save()
     shot = {"index": 2, "ff_desc": "示例道具甲停在岸边", "location": "示例场景甲"}
     assert _collect_space_object_refs(shot) == []
+
+def test_asset_gen_reuse_requires_approved_view(tmp_path, monkeypatch):
+    from step02a_frame_gen.asset_gen import _prop_reuse_ready, _scene_reuse_ready
+
+    monkeypatch.setenv("VIDEO_STYLE", "gufeng")
+    legacy = _scene_bank(tmp_path / "legacy", style=None)
+    legacy.load(read_only=True)
+    legacy_wide = legacy.get_asset_dir("示例场景甲") / "wide.png"
+    assert _scene_reuse_ready(legacy, "示例场景甲", legacy_wide) is False
+
+    approved = _scene_bank(tmp_path / "approved", style="gufeng")
+    approved.load(read_only=True)
+    approved_wide = approved.get_asset_dir("示例场景甲") / "wide.png"
+    assert _scene_reuse_ready(approved, "示例场景甲", approved_wide) is True
+
+    # near 已核准、wide 是遗留图：resolve 整体 ok，但 wide 不得复用
+    mixed = ab.SceneAssetsBank(tmp_path / "mixed" / "scenes_bank")
+    _write_json(mixed._bank_path, {"scenes": {"示例场景甲": {
+        "near_image_video_style": "gufeng",
+        "near_image_asset_contract_version": ab.ASSET_CONTRACT_VERSION,
+    }}, "meta": {"last_updated_chapter": 1, "total_scenes": 1}})
+    mixed_dir = mixed.get_asset_dir("示例场景甲")
+    mixed_dir.mkdir(parents=True)
+    for name in ("wide.png", "near.png"):
+        (mixed_dir / name).write_bytes(b"\x89PNG\r\n\x1a\n" + b"x" * 6144)
+    mixed.load(read_only=True)
+    assert mixed.resolve_scene("示例场景甲")["ok"] is True
+    assert _scene_reuse_ready(mixed, "示例场景甲", mixed_dir / "wide.png") is False
+
+    prop_legacy = _prop_bank(tmp_path / "prop_legacy", style=None)
+    prop_legacy.load(read_only=True)
+    assert _prop_reuse_ready(prop_legacy, "示例道具甲",
+                             prop_legacy.get_asset_dir("示例道具甲") / "prop.png") is False
+    prop_ok = _prop_bank(tmp_path / "prop_ok", style="gufeng")
+    prop_ok.load(read_only=True)
+    assert _prop_reuse_ready(prop_ok, "示例道具甲",
+                             prop_ok.get_asset_dir("示例道具甲") / "prop.png") is True
+
+
+def test_plan_only_counts_legacy_images_as_pending(tmp_path, monkeypatch):
+    from step02a_frame_gen.main import _plan_scene_prop_assets
+
+    monkeypatch.setenv("VIDEO_STYLE", "gufeng")
+    sbank = _scene_bank(tmp_path / "global", style=None)
+    sbank.load(read_only=True)
+    pbank = _prop_bank(tmp_path / "global", style=None)
+    pbank.load(read_only=True)
+    scenes, props = _plan_scene_prop_assets(
+        {"scenes": {"示例场景甲"}, "props": {"示例道具甲"}},
+        sbank, pbank, scene_views=["wide"])
+    assert scenes[0]["to_generate"] == ["wide"]
+    assert scenes[0]["reasons"]["wide"] == "legacy_unstamped"
+    assert props[0]["to_generate"] == 1
+    assert props[0]["reason"] == "legacy_unstamped"
+
+
+def test_plan_only_counts_approved_images_as_cached(tmp_path, monkeypatch):
+    from step02a_frame_gen.main import _plan_scene_prop_assets
+
+    monkeypatch.setenv("VIDEO_STYLE", "gufeng")
+    sbank = _scene_bank(tmp_path / "global", style="gufeng")
+    sbank.load(read_only=True)
+    pbank = _prop_bank(tmp_path / "global", style="gufeng")
+    pbank.load(read_only=True)
+    scenes, props = _plan_scene_prop_assets(
+        {"scenes": {"示例场景甲"}, "props": {"示例道具甲"}},
+        sbank, pbank, scene_views=["wide"])
+    assert scenes[0]["to_generate"] == [] and scenes[0]["reasons"] == {}
+    assert props[0]["to_generate"] == 0 and props[0]["reason"] == ""
+
+
+def test_plan_only_reports_mismatch_and_missing_reasons(tmp_path, monkeypatch):
+    from step02a_frame_gen.main import _plan_scene_prop_assets
+
+    monkeypatch.setenv("VIDEO_STYLE", "gufeng")
+    wrong = _scene_bank(tmp_path / "wrong", style="anime")
+    wrong.load(read_only=True)
+    missing = ab.SceneAssetsBank(tmp_path / "missing" / "scenes_bank")
+    _write_json(missing._bank_path, {"scenes": {"示例场景甲": {"wide_desc": "无图"}},
+                                     "meta": {"last_updated_chapter": 1, "total_scenes": 1}})
+    missing.load(read_only=True)
+    prop_missing = ab.PropAssetsBank(tmp_path / "missing" / "props_bank")
+    _write_json(prop_missing._bank_path, {"props": {"示例道具甲": {"appearance": "无图"}},
+                                          "meta": {"last_updated_chapter": 1, "total_props": 1}})
+    prop_missing.load(read_only=True)
+
+    scenes, _ = _plan_scene_prop_assets({"scenes": {"示例场景甲"}, "props": set()},
+                                        wrong, prop_missing, scene_views=["wide"])
+    assert scenes[0]["to_generate"] == ["wide"]
+    assert scenes[0]["reasons"]["wide"] == "style_mismatch"
+
+    scenes, props = _plan_scene_prop_assets({"scenes": {"示例场景甲"}, "props": {"示例道具甲"}},
+                                            missing, prop_missing, scene_views=["wide"])
+    assert scenes[0]["reasons"]["wide"] == "missing"
+    assert props[0]["to_generate"] == 1
+    assert props[0]["reason"] in ("asset_missing", "missing")

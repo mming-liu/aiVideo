@@ -430,11 +430,53 @@ def _report_image_budget() -> dict:
         return {"enabled": False, "error": str(exc)[:300]}
 
 
+def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
+                            scene_views: list[str]) -> tuple[list[dict], list[dict]]:
+    """plan-only 的场景/道具计划：只把当前画风**已核准**的图片算作已有.
+
+    旧实现只看 `wide.png` / `prop.png` 是否存在，切画风后会把盘上旧图算成
+    cached、把待生成量报成 0。这里与消费端同源：逐图走
+    `resolve_scene()` / `resolve_prop()`；文件存在但标记缺失/异画风时仍计入
+    待生成，并在 `reasons` / `reason` 里标出 `legacy_unstamped` /
+    `style_mismatch` / `missing`。
+    """
+    scene_plan: list[dict] = []
+    for sid in sorted(scoped.get("scenes") or ()):
+        scene_dir = sbank.get_asset_dir(sid)
+        resolved = sbank.resolve_scene(sid)
+        approved = set((resolved.get("images") or {})) if resolved.get("ok") else set()
+        rejected = {str(row.get("view")): str(row.get("reason") or "")
+                    for row in (resolved.get("rejected") or []) if isinstance(row, dict)}
+        to_generate: list[str] = []
+        reasons: dict[str, str] = {}
+        for view in scene_views:
+            if view in approved:
+                continue
+            to_generate.append(view)
+            if (scene_dir / (view + ".png")).is_file():
+                reasons[view] = rejected.get(view) or "unapproved"
+            else:
+                reasons[view] = "missing"
+        scene_plan.append({"scene": sid, "to_generate": to_generate, "reasons": reasons})
+
+    prop_plan: list[dict] = []
+    for pid in sorted(scoped.get("props") or ()):
+        resolved = pbank.resolve_prop(pid)
+        image = (resolved.get("images") or {}).get("image") if resolved.get("ok") else None
+        if image:
+            prop_plan.append({"prop": pid, "to_generate": 0, "reason": ""})
+            continue
+        has_file = (pbank.get_asset_dir(pid) / "prop.png").is_file()
+        reason = str(resolved.get("reason") or ("unapproved" if has_file else "missing"))
+        prop_plan.append({"prop": pid, "to_generate": 1, "reason": reason})
+    return scene_plan, prop_plan
+
+
 def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
                       scope: dict | None = None) -> dict:
     """零网络账单预检：列出本次会生成多少张肖像/场景/道具/分镜帧.
 
-    计数口径：肖像/场景/道具按文件存在性；分镜帧按“文件存在 + 内容哈希匹配”
+    计数口径：场景/道具按逐图画风判据（`resolve_scene`/`resolve_prop`），肖像按文件存在性；分镜帧按“文件存在 + 内容哈希匹配”
     判断（与生成器缓存判据一致），哈希不匹配的旧帧计为 generate；
     **锁保帧**（.lock_frame 且原图可读）计为 locked——真实运行零 POST
     （U7 收口：防覆写护栏保证哈希失配/--force 不重画锁保原图）。参考图超
@@ -481,19 +523,11 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
     scoped = _scoped_asset_identifiers(script, units)
     sbank = SceneAssetsBank()
     sbank.load(read_only=True)
-    scene_plan = []
-    for sid in sorted(scoped["scenes"]):
-        scene_dir = sbank.get_asset_dir(sid)
-        views = ["wide"] + (["near", "side"] if SCENE_NEAR_SHOT_ENABLED else [])
-        scene_plan.append({"scene": sid,
-                           "to_generate": [v for v in views
-                                           if not (scene_dir / (v + ".png")).is_file()]})
     pbank = PropAssetsBank()
     pbank.load(read_only=True)
-    prop_plan = []
-    for pid in sorted(scoped["props"]):
-        exists = (pbank.get_asset_dir(pid) / "prop.png").is_file()
-        prop_plan.append({"prop": pid, "to_generate": 0 if exists else 1})
+    views = ["wide"] + (["near", "side"] if SCENE_NEAR_SHOT_ENABLED else [])
+    scene_plan, prop_plan = _plan_scene_prop_assets(
+        scoped, sbank, pbank, scene_views=views)
 
     frame_plan = []
     # 哈希必须用与生成链相同的完整角色表；characters 变量按 --shots 过滤过，

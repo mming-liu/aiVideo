@@ -101,6 +101,27 @@ def _asset_concurrency() -> int:
     return max(1, int(os.getenv("STEP02A_CONCURRENCY", "3") or "3"))
 
 
+def _scene_reuse_ready(bank, ident: str, wide_path: Path) -> bool:
+    """复用场景大图的前提：文件存在且**wide 视图本身**已按当前画风核准.
+
+    只看 `wide_path.exists()` 会把旧画风/无来源标记的残留图当成“已生成”，
+    既跳过重建，又可能把旧图当成当前画风继续消费；只看 `resolve_scene().ok`
+    也不够——near 已核准时 ok=True，但 wide 仍可能是遗留图。
+    """
+    if not (wide_path.exists() and wide_path.stat().st_size > 5 * 1024):
+        return False
+    resolved = bank.resolve_scene(ident)
+    return bool((resolved.get("images") or {}).get("wide"))
+
+
+def _prop_reuse_ready(bank, ident: str, prop_path: Path) -> bool:
+    """复用道具图的前提：文件存在且图片已按当前画风核准."""
+    if not (prop_path.exists() and prop_path.stat().st_size > 5 * 1024):
+        return False
+    resolved = bank.resolve_prop(ident)
+    return bool((resolved.get("images") or {}).get("image"))
+
+
 async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids: set | None = None,
                            concurrency: int | None = None,
                            only_identifiers: "set | None" = None) -> int:
@@ -153,10 +174,9 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
         scene_dir = bank.get_asset_dir(ident)
         wide_path = scene_dir / "wide.png"
 
-        # 复用旧图前必须过图片来源判据：遗留/异画风图片不得因“文件存在”被复用，
-        # 否则会绕过 registry 隔离继续进入下游参考图。
-        reuse_ok = bank.resolve_scene(ident).get("ok")
-        if not force and reuse_ok and wide_path.exists() and wide_path.stat().st_size > 5 * 1024:
+        # 复用旧图前必须过图片来源判据（且要求 wide 视图本身已核准）：
+        # 遗留/异画风图片不得因“文件存在”被复用。
+        if not force and _scene_reuse_ready(bank, ident, wide_path):
             # 已入库大场景图直接复用（生成时已过内容质检），不再每轮复检——
             # 省掉每轮对全部场景资产跑视觉 QC 的 API 开销，也避免 QC 抖动导致
             # 已接受的图被反复判 critical、每轮删图重生成烧额度。
@@ -297,8 +317,7 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
         prop_dir = bank.get_asset_dir(ident)
         prop_path = prop_dir / "prop.png"
 
-        reuse_ok = bank.resolve_prop(ident).get("ok")
-        if not force and reuse_ok and prop_path.exists() and prop_path.stat().st_size > 5 * 1024:
+        if not force and _prop_reuse_ready(bank, ident, prop_path):
             # 已入库道具图直接复用（生成时已过内容质检），不再每轮复检——
             # 省掉每轮对全部道具跑视觉 QC 的 API 开销，也避免 QC 抖动导致
             # 已接受的图被反复判 critical、每轮删图重生成烧额度。
