@@ -21,7 +21,7 @@ def _write_json(path: Path, payload) -> None:
 
 
 def _scene_bank(tmp_path: Path, *, style: str | None = None, with_image: bool = True,
-                ident: str = "照月湾小舟") -> ab.SceneAssetsBank:
+                ident: str = "示例场景甲") -> ab.SceneAssetsBank:
     bank = ab.SceneAssetsBank(tmp_path / "scenes_bank")
     entry = {"identifier": ident, "wide_desc": "河湾小船"}
     if style is not None:
@@ -95,7 +95,7 @@ def test_legacy_scene_is_rejected_and_not_in_registry(tmp_path, monkeypatch):
     monkeypatch.setenv("VIDEO_STYLE", "gufeng")
     bank = _scene_bank(tmp_path, style=None)
     bank.load(read_only=True)
-    resolved = bank.resolve_scene("照月湾小舟")
+    resolved = bank.resolve_scene("示例场景甲")
     assert resolved["ok"] is False and resolved["reason"] == "legacy_unstamped"
     assert bank.get_all_assets_as_registry() == {}
 
@@ -104,10 +104,10 @@ def test_matching_scene_is_usable_and_in_registry(tmp_path, monkeypatch):
     monkeypatch.setenv("VIDEO_STYLE", "gufeng")
     bank = _scene_bank(tmp_path, style="gufeng")
     bank.load(read_only=True)
-    resolved = bank.resolve_scene("照月湾小舟")
+    resolved = bank.resolve_scene("示例场景甲")
     assert resolved["ok"] is True and resolved["reason"] == ""
     registry = bank.get_all_assets_as_registry()
-    assert "照月湾小舟" in registry and registry["照月湾小舟"]["wide"]["path"]
+    assert "示例场景甲" in registry and registry["示例场景甲"]["wide"]["path"]
 
 
 def test_mismatched_prop_is_rejected_unless_strict_disabled(tmp_path, monkeypatch):
@@ -130,7 +130,7 @@ def test_unknown_current_style_never_passes(tmp_path, monkeypatch):
     monkeypatch.setenv("ASSET_STYLE_STRICT", "0")
     bank = _scene_bank(tmp_path, style="gufeng")
     bank.load(read_only=True)
-    resolved = bank.resolve_scene("照月湾小舟", style="")
+    resolved = bank.resolve_scene("示例场景甲", style="")
     assert resolved["ok"] is False and resolved["reason"] == "style_unknown"
     assert bank.get_all_assets_as_registry(style="") == {}
 
