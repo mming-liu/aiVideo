@@ -532,6 +532,113 @@ def _inspect_entry(path: Path, *, cap: int = _SIZE_SCAN_FILE_CAP) -> dict[str, A
             "error": walk_errors[0] if walk_errors else ""}
 
 
+#: 成员身份冻结的规模上限；超过即视为“信息不完整”，不得进入自动清单。
+_MEMBER_SCAN_CAP = 200_000
+
+
+def _member_identity(target: Path) -> dict[str, Any]:
+    """冻结候选的成员身份：相对路径 + 字节数 + mtime_ns + 内容 SHA-256.
+
+    硬链接按 inode 只读一次（内容相同），但**每个目录项**仍计入身份摘要——
+    因此“同大小替换”“冻结后改内容/改时间”“新增成员”都会改变摘要。
+    返回 `unreadable` / `reparse` / `too_many_members` 非空时，摘要置空，
+    调用方必须拒绝执行（信息不完整不得删除）。
+    """
+    target = Path(target)
+    result: dict[str, Any] = {
+        "digest": "", "files": 0, "bytes": 0, "newest_mtime": 0.0,
+        "unreadable": [], "reparse": False, "too_many_members": False,
+    }
+    try:
+        st = os.lstat(target)
+    except OSError as exc:
+        result["unreadable"] = [str(exc)]
+        return result
+    if is_reparse_or_link(target):
+        result["reparse"] = True
+        return result
+    if not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
+        result["unreadable"] = ["not_a_regular_file_or_directory"]
+        return result
+
+    hasher = hashlib.sha256()
+    digest_cache: dict[tuple[int, int], str] = {}
+    members: list[tuple[str, Path]] = []
+    if stat.S_ISREG(st.st_mode):
+        members.append((target.name, target))
+    else:
+        for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+            here = Path(dirpath)
+            kept: list[str] = []
+            for dname in dirnames:
+                if is_reparse_or_link(here / dname):
+                    result["reparse"] = True
+                    continue
+                kept.append(dname)
+            dirnames[:] = kept
+            for fname in filenames:
+                fpath = here / fname
+                if is_reparse_or_link(fpath):
+                    result["reparse"] = True
+                    continue
+                members.append((fpath.relative_to(target).as_posix(), fpath))
+                if len(members) > _MEMBER_SCAN_CAP:
+                    result["too_many_members"] = True
+                    return result
+    members.sort(key=lambda item: item[0])
+
+    files = 0
+    total = 0
+    newest = 0.0
+    for rel, path in members:
+        try:
+            fst = os.stat(path)
+            key = (int(fst.st_dev), int(fst.st_ino))
+            digest = digest_cache.get(key)
+            if digest is None:
+                digest, error = _sha256_file_checked(path)
+                if digest is None:
+                    result["unreadable"].append(str(error or rel))
+                    continue
+                digest_cache[key] = digest
+        except OSError as exc:
+            result["unreadable"].append("%s: %s" % (rel, exc))
+            continue
+        files += 1
+        total += int(fst.st_size)
+        newest = max(newest, float(fst.st_mtime))
+        hasher.update(rel.encode("utf-8"))
+        hasher.update(b"\0")
+        hasher.update(str(int(fst.st_size)).encode("ascii"))
+        hasher.update(b"\0")
+        hasher.update(str(int(fst.st_mtime_ns)).encode("ascii"))
+        hasher.update(b"\0")
+        hasher.update(digest.encode("ascii"))
+        hasher.update(b"\n")
+
+    result["files"] = files
+    result["bytes"] = total
+    result["newest_mtime"] = newest
+    if not result["unreadable"] and not result["reparse"] and not result["too_many_members"]:
+        result["digest"] = hasher.hexdigest()
+    return result
+
+
+def _manifest_action(manifest: dict[str, Any]) -> str:
+    """清单绑定的执行方式；缺失/不唯一/非法都拒绝执行."""
+    action = str(manifest.get("action") or "").strip().lower()
+    if not action:
+        actions = {str(c.get("action") or "").strip().lower()
+                   for c in manifest.get("candidates") or []}
+        actions.discard("")
+        if len(actions) != 1:
+            raise ValueError("清单 action 缺失或不唯一，拒绝执行（须重新冻结清单）")
+        action = actions.pop()
+    if action not in ("recycle", "permanent", "archive"):
+        raise ValueError("清单 action 非法：%r" % action)
+    return action
+
+
 def _git_output(root: Path, *args: str) -> tuple[bool, bytes]:
     try:
         proc = subprocess.run(
@@ -1263,10 +1370,28 @@ def build_cleanup_manifest(
     """从 H0 发现结果冻结可审批清单（`workspace.cleanup/1`），绑定 SHA-256."""
     allowed = tuple(t for t in allow_tiers if t in ("T1", "T2"))
     selected: list[dict[str, Any]] = []
+    unfrozen: list[dict[str, Any]] = []
     tiers = discovery.get("tiers") or {}
     for tier in allowed:
         for idx, row in enumerate(tiers.get(tier) or [], 1):
             p = Path(row["path"])
+            identity = _member_identity(p)
+            problem = ""
+            if identity["reparse"]:
+                problem = "contains_reparse_or_link"
+            elif identity["unreadable"]:
+                problem = "unreadable_members"
+            elif identity["too_many_members"]:
+                problem = "too_many_members"
+            elif not identity["digest"]:
+                problem = "identity_unavailable"
+            if problem:
+                # 信息不完整不得进入自动清单：留痕并交给人工重新盘点。
+                unfrozen.append({
+                    "relpath": row["relpath"], "path": str(p), "tier": tier,
+                    "reason": problem, "detail": (identity["unreadable"] or [])[:3],
+                })
+                continue
             selected.append({
                 "id": f"{tier}-{idx:04d}",
                 "path": str(p),
@@ -1275,9 +1400,10 @@ def build_cleanup_manifest(
                 "category": row["category"],
                 "reason": row["reason"],
                 "is_dir": bool(row["is_dir"]),
-                "size_bytes": int(row["size_bytes"]),
-                "files": int(row["files"]),
-                "newest_mtime": float(row["newest_mtime"]),
+                "size_bytes": int(identity["bytes"]),
+                "files": int(identity["files"]),
+                "newest_mtime": float(identity["newest_mtime"]),
+                "members_digest": identity["digest"],
                 "action": action,
             })
     manifest: dict[str, Any] = {
@@ -1285,6 +1411,7 @@ def build_cleanup_manifest(
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "root": str(discovery["root"]),
         "allow_tiers": list(allowed),
+        "action": action,
         "t2_ttl_hours": float(discovery.get("t2_ttl_hours", DEFAULT_T2_TTL_HOURS)),
         "t0_excluded": [
             {"relpath": r["relpath"], "reason": r["reason"], "bytes": r["size_bytes"]}
@@ -1295,11 +1422,13 @@ def build_cleanup_manifest(
              "bytes": r["size_bytes"], "files": r["files"]}
             for r in (tiers.get("T3") or [])
         ],
+        "unfrozen": unfrozen,
         "candidates": selected,
         "summary": {
             "candidate_count": len(selected),
             "candidate_bytes": sum(c["size_bytes"] for c in selected),
             "candidate_files": sum(c["files"] for c in selected),
+            "unfrozen_count": len(unfrozen),
             "t0_count": len(tiers.get("T0") or []),
             "t3_count": len(tiers.get("T3") or []),
         },
@@ -1351,9 +1480,14 @@ def apply_cleanup_manifest(
         )
     if mode not in ("recycle", "permanent", "archive"):
         raise ValueError("不支持的清理模式: %s" % mode)
+    manifest_action = _manifest_action(manifest)
+    if mode != manifest_action:
+        raise ValueError(
+            "执行方式与清单不符（清单 action=%s，请求 mode=%s）：改变清理方式必须重新冻结清单"
+            % (manifest_action, mode))
     root_p = Path(manifest["root"]).resolve()
     archive_zip: Path | None = None
-    if mode == "archive":
+    if manifest_action == "archive":
         if archive_out is None:
             raise ValueError("mode='archive' 必须提供 --archive-out")
         archive_zip = Path(archive_out).resolve()
@@ -1364,6 +1498,7 @@ def apply_cleanup_manifest(
     spec = resolve_protected_spec(root_p)
     protected_paths = spec["protected_paths"]
     secondary_wts = set(spec["secondary_worktrees"])
+    tracked = _git_tracked_set(root_p)
     receipt_path = Path(receipt_out).resolve() if receipt_out is not None else None
 
     done_ids: set[str] = set()
@@ -1382,7 +1517,7 @@ def apply_cleanup_manifest(
         "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "manifest_path": str(Path(manifest_path).resolve()),
         "manifest_sha256": actual_sha,
-        "mode": mode,
+        "mode": manifest_action,
         "archive_out": str(archive_zip) if archive_zip is not None else "",
         "status": "in_progress",
         "items": [],
@@ -1398,7 +1533,7 @@ def apply_cleanup_manifest(
             receipt_path.parent.mkdir(parents=True, exist_ok=True)
             atomic_dump_json(receipt_path, receipt, ensure_ascii=False, indent=2)
 
-    permanent = mode in ("permanent", "archive")
+    permanent = manifest_action in ("permanent", "archive")
     zf = zipfile.ZipFile(archive_zip, "a", compression=zipfile.ZIP_DEFLATED) if archive_zip else None
     try:
         for cand in manifest.get("candidates") or []:
@@ -1433,11 +1568,34 @@ def apply_cleanup_manifest(
                 _flush_receipt()
                 continue
             if target.exists():
-                cur_info = _inspect_entry(target)
-                if (cur_info["files"] != int(cand["files"])
-                        or cur_info["size_bytes"] != int(cand["size_bytes"])):
+                rel = str(cand.get("relpath") or "")
+                reject_reason = ""
+                if rel and any(t == rel or t.startswith(rel.rstrip("/") + "/")
+                               for t in tracked):
+                    reject_reason = "candidate_now_tracked"
+                elif target.name == ".git" or (target / ".git").exists():
+                    reject_reason = "candidate_contains_git"
+                else:
+                    expected_digest = str(cand.get("members_digest") or "")
+                    if not expected_digest:
+                        reject_reason = "manifest_missing_member_digest"
+                    else:
+                        cur_identity = _member_identity(target)
+                        if cur_identity["reparse"]:
+                            reject_reason = "candidate_reparse"
+                        elif cur_identity["unreadable"]:
+                            reject_reason = "candidate_unreadable"
+                        elif cur_identity["too_many_members"]:
+                            reject_reason = "candidate_too_many_members"
+                        elif not cur_identity["digest"]:
+                            reject_reason = "candidate_identity_unavailable"
+                        elif (cur_identity["digest"] != expected_digest
+                              or cur_identity["files"] != int(cand.get("files") or 0)
+                              or cur_identity["bytes"] != int(cand.get("size_bytes") or 0)):
+                            reject_reason = "mutated_since_manifest"
+                if reject_reason:
                     row = {"id": cid, "path": str(target), "status": "failed",
-                           "reason": "mutated_since_manifest"}
+                           "reason": reject_reason}
                     receipt["items"].append(row)
                     receipt["failed"].append(row)
                     _flush_receipt()

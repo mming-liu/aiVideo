@@ -140,7 +140,7 @@ def test_tool_dry_run_rejects_legacy_apply_and_runs_manifest_flow(tmp_path):
 
     # 1) 默认只读 dry-run + 冻结清单
     rc = tool.main(["--root", str(root), "--keep-latest", "1",
-                    "--protect", str(prot),
+                    "--protect", str(prot), "--permanent",
                     "--manifest-out", str(manifest_path),
                     "--json-out", str(report_path)])
     assert rc == 0
@@ -171,6 +171,7 @@ def test_tool_dry_run_rejects_legacy_apply_and_runs_manifest_flow(tmp_path):
     assert new.exists(), "保留窗口内的 basetemp 不得被删除"
     receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
     assert receipt["status"] == "completed"
+    assert receipt["mode"] == "permanent"
     assert receipt["removed"] == 1
     assert receipt["protection_verify"]["ok"] is True
 
@@ -184,7 +185,7 @@ def test_tool_pid_roots_keep_active_via_manifest(tmp_path, monkeypatch):
     monkeypatch.setattr(ts, "pid_is_alive", lambda pid: pid == 222)
 
     assert tool.main(["--root", str(root), "--keep-latest", "0",
-                      "--manifest-out", str(manifest_path)]) == 0
+                      "--manifest-out", str(manifest_path), "--permanent"]) == 0
     sha = json.loads(manifest_path.read_text(encoding="utf-8"))["manifest_sha256"]
     assert tool.main(["--apply", "--manifest", str(manifest_path),
                       "--expect-sha256", sha, "--permanent"]) == 0
@@ -205,7 +206,7 @@ def test_manifest_tamper_archive_resume_and_post_freeze_guard(tmp_path):
     archive_zip = tmp_path / "backup.zip"
 
     rc = tool.main(["--discover", "--workspace-root", str(ws),
-                    "--t2-ttl-hours", "168",
+                    "--t2-ttl-hours", "168", "--mode", "archive",
                     "--manifest-out", str(manifest_path)])
     assert rc == 0
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
@@ -340,3 +341,83 @@ def test_unreadable_temp_dir_goes_to_t3_never_t2(tmp_path, monkeypatch):
     assert any(r["relpath"] == ".tmp/locked_dir" and r["category"] == "unreadable_access_denied" for r in t3)
 
 
+
+def _freeze_ws_manifest(ws: Path, tmp_path: Path, *extra: str) -> tuple[Path, str]:
+    manifest_path = tmp_path / "manifest.json"
+    rc = tool.main(["--discover", "--workspace-root", str(ws),
+                    "--t2-ttl-hours", "168",
+                    "--manifest-out", str(manifest_path), *extra])
+    assert rc == 0
+    payload = json.loads(manifest_path.read_text(encoding="utf-8"))
+    return manifest_path, payload["manifest_sha256"]
+
+
+def _ws_with_cache(tmp_path: Path) -> tuple[Path, Path]:
+    ws = tmp_path / "ws"
+    (ws / ".git").mkdir(parents=True)
+    (ws / "output").mkdir()
+    cache = _make_dir(ws, "__pycache__", age_sec=1.0, files=1)
+    return ws, cache
+
+
+def test_apply_mode_must_match_frozen_manifest(tmp_path):
+    ws, cache = _ws_with_cache(tmp_path)
+    manifest_path, sha = _freeze_ws_manifest(ws, tmp_path)
+    with pytest.raises(ValueError, match="执行方式与清单不符"):
+        ts.apply_cleanup_manifest(manifest_path, expect_sha256=sha, mode="permanent")
+    assert cache.exists(), "方式不符时不得删除任何内容"
+
+
+def test_apply_rejects_same_size_content_change(tmp_path):
+    ws, cache = _ws_with_cache(tmp_path)
+    manifest_path, sha = _freeze_ws_manifest(ws, tmp_path)
+    target = cache / "f0.bin"
+    st = os.stat(target)
+    target.write_bytes(b"y" * st.st_size)          # 同大小、不同内容
+    os.utime(target, ns=(st.st_atime_ns, st.st_mtime_ns))  # 连时间也还原
+    receipt = ts.apply_cleanup_manifest(manifest_path, expect_sha256=sha,
+                                        receipt_out=tmp_path / "r.json")
+    assert receipt["status"] == "partial_failed"
+    assert any(row["reason"] == "mutated_since_manifest" for row in receipt["failed"])
+    assert cache.exists()
+
+
+def test_apply_rejects_touch_only_change(tmp_path):
+    ws, cache = _ws_with_cache(tmp_path)
+    manifest_path, sha = _freeze_ws_manifest(ws, tmp_path)
+    os.utime(cache / "f0.bin", None)                # 只改时间
+    receipt = ts.apply_cleanup_manifest(manifest_path, expect_sha256=sha)
+    assert receipt["status"] == "partial_failed"
+    assert any(row["reason"] == "mutated_since_manifest" for row in receipt["failed"])
+    assert cache.exists()
+
+
+def test_apply_rejects_candidate_now_tracked(tmp_path, monkeypatch):
+    ws, cache = _ws_with_cache(tmp_path)
+    manifest_path, sha = _freeze_ws_manifest(ws, tmp_path)
+    monkeypatch.setattr(ts, "_git_tracked_set", lambda root: {"__pycache__/f0.bin"})
+    receipt = ts.apply_cleanup_manifest(manifest_path, expect_sha256=sha)
+    assert receipt["status"] == "partial_failed"
+    assert any(row["reason"] == "candidate_now_tracked" for row in receipt["failed"])
+    assert cache.exists()
+
+
+def test_manifest_excludes_unfrozen_candidates(tmp_path, monkeypatch):
+    d = _make_dir(tmp_path, "locked", age_sec=1.0, files=1)
+    monkeypatch.setattr(ts, "_member_identity", lambda p: {
+        "digest": "", "files": 0, "bytes": 0, "newest_mtime": 0.0,
+        "unreadable": ["PermissionError: denied"], "reparse": False,
+        "too_many_members": False,
+    })
+    discovery = {
+        "root": str(tmp_path), "t2_ttl_hours": 168.0,
+        "tiers": {"T0": [], "T1": [{
+            "path": str(d), "relpath": "locked", "tier": "T1",
+            "category": "regenerable_cache", "reason": "cache_attribute",
+            "is_dir": True, "size_bytes": 1024, "files": 1, "newest_mtime": 0.0,
+        }], "T2": [], "T3": []},
+    }
+    manifest = ts.build_cleanup_manifest(discovery, allow_tiers=("T1",), action="recycle")
+    assert manifest["candidates"] == []
+    assert manifest["unfrozen"][0]["reason"] == "unreadable_members"
+    assert manifest["action"] == "recycle"

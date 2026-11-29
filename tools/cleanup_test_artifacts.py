@@ -32,6 +32,7 @@ from shared.test_scratch import (  # noqa: E402
     DEFAULT_T2_TTL_HOURS,
     IntegrityGuard,
     SCHEMA_CLEANUP_MANIFEST,
+    _member_identity,
     apply_cleanup_manifest,
     build_cleanup_manifest,
     compute_manifest_sha256,
@@ -118,6 +119,7 @@ def _manifest_from_scratch_report(report: dict, *, base_root: Path,
                                   action: str = "recycle") -> dict:
     """把 `--root` 扫描报告冻结为统一的 `workspace.cleanup/1` 清单."""
     selected = []
+    unfrozen = []
     idx = 0
     for section in report.get("roots") or []:
         for item in _iter_candidates(section):
@@ -127,6 +129,21 @@ def _manifest_from_scratch_report(report: dict, *, base_root: Path,
                 rel = p.resolve().relative_to(base_root.resolve()).as_posix()
             except (ValueError, OSError):
                 rel = str(p)
+            identity = _member_identity(p)
+            problem = ""
+            if identity["reparse"]:
+                problem = "contains_reparse_or_link"
+            elif identity["unreadable"]:
+                problem = "unreadable_members"
+            elif identity["too_many_members"]:
+                problem = "too_many_members"
+            elif not identity["digest"]:
+                problem = "identity_unavailable"
+            if problem:
+                unfrozen.append({"relpath": rel, "path": str(p.resolve()),
+                                 "reason": problem,
+                                 "detail": (identity["unreadable"] or [])[:3]})
+                continue
             selected.append({
                 "id": f"T2-{idx:04d}",
                 "path": str(p.resolve()),
@@ -135,9 +152,10 @@ def _manifest_from_scratch_report(report: dict, *, base_root: Path,
                 "category": str(item.get("kind") or "scratch"),
                 "reason": str(item.get("reason") or "scratch_reap"),
                 "is_dir": p.is_dir(),
-                "size_bytes": int(item.get("size_bytes") or 0),
-                "files": int(item.get("files") or 0),
-                "newest_mtime": float(item.get("mtime") or 0.0),
+                "size_bytes": int(identity["bytes"]),
+                "files": int(identity["files"]),
+                "newest_mtime": float(identity["newest_mtime"]),
+                "members_digest": identity["digest"],
                 "action": action,
             })
     prot_snap = (
@@ -149,14 +167,17 @@ def _manifest_from_scratch_report(report: dict, *, base_root: Path,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "root": str(base_root.resolve()),
         "allow_tiers": ["T2"],
+        "action": action,
         "t2_ttl_hours": float(report.get("keep_hours") or 0.0),
         "t0_excluded": [],
         "t3_manual": [],
+        "unfrozen": unfrozen,
         "candidates": selected,
         "summary": {
             "candidate_count": len(selected),
             "candidate_bytes": sum(c["size_bytes"] for c in selected),
             "candidate_files": sum(c["files"] for c in selected),
+            "unfrozen_count": len(unfrozen),
             "t0_count": 0,
             "t3_count": 0,
         },
