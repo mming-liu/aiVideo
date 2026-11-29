@@ -651,7 +651,9 @@ def _collect_prop_asset_refs(shot: dict, limit: int = 2,
                                 f"该帧威胁源不可见，丢弃参图防完整渲染")
 
         for pid, _ in kept:
-            img = pbank.get_asset_image(pid)
+            # 消费 resolver 的裁决结果，不再直接取图（防止未来绕过逐图判据）
+            resolved = pbank.resolve_prop(pid)
+            img = (resolved.get("images") or {}).get("image") if resolved.get("ok") else None
             if img and Path(img).exists() and img not in refs:
                 refs.append(img)
                 _bridge_log(f"  [bridge] 镜头{shot.get('index','?')}: 首帧参考图=道具 {pid} {Path(img).name}")

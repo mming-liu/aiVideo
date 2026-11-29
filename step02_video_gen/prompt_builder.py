@@ -1988,7 +1988,7 @@ def _collect_r2v_references(shot: dict, characters: list | None = None,
                 _log_r2v_collect(
                     f"  道具「{pid}」画风判据未通过（{resolved.get('reason')}），跳过")
                 continue
-            img = pbank.get_asset_image(pid)
+            img = (resolved.get("images") or {}).get("image")
             if not img:
                 continue
             entry = pbank.get_prop(pid) or {}
