@@ -69,10 +69,10 @@
 用户批准「合并完成后按照当前要求做下清理」后，对 T1 可再生缓存与 `.pytest_tmp` 测试暂存执行第二轮清单绑定回收：
 
 - 清单 SHA-256：`864477862f37395a810896bba5d5e54f58a9ad6ea4c565e235bdef0ca8f23633`；回执：[h3b_apply_receipt.json](runs/20261129_1050/h3b_apply_receipt.json)（清单含 3,194 条保护快照、约 1.3 MB，按前例不入库；其 SHA-256 记录在回执中）。
-- 结果：`status=completed`，`removed=61`，`failed=0`，`freed_bytes=8,948,819,579`（T1 48 项 `32,235,406` B + `.pytest_tmp` 13 项 `8,916,584,173` B，全部进入系统回收站），结束复核 `IntegrityGuard.verify ok=True`、`unchanged_count=3,194`。
-- 备注：`.pytest_tmp/锦衣夜行`（0 B 测试目录）因 PowerShell 重定向按 GBK 解码把目录名写成 `U+FFFD`，清单路径失配被记为 `absent`；该目录随后人工删除，`.pytest_tmp` 已整体移除。
-- 现状：`workspace_size_audit.py gates` 的 `duplicate_large_files` 已归零、`core_code_size` 由 `52.4 MB` 降至 `20.96 MB`；仍红项仅 `tmp_stale_dirs`——51 个 `.tmp/codex_*` 空目录（`0 B`、约 58 天）被 ACL 拒绝访问（`icacls` 无法读取，当前用户非管理员），无法在不取得所有权的情况下删除。需管理员执行 `takeown /f .tmp\codex_* /r /d y` 与 `icacls .tmp\codex_* /reset` 后再删除，或由管理员会话重跑本清单。
-- 说明：回收站中的 `8.95 GB` 在清空回收站后才真正释放磁盘；`.tmp/offline-closure-r1`（并行会话工作目录）与未知归属项（小说输入、`.archive`、`.pytest_bt_m06` 等）均未触碰。
+- 结果：`status=completed`，`removed=61`，`failed=0`，`freed_bytes=8,948,819,579`（T1 48 项 `32,235,406` B + `.pytest_tmp` 13 项 `8,916,584,173` B，全部进入系统回收站）。该值是**清单表观字节**：硬链接共享同一份数据、回收站保留期间也不释放磁盘，真实释放量远小于此（见本条末）。结束复核 `IntegrityGuard.verify ok=True`、`unchanged_count=3,194`。
+- 备注：`.pytest_tmp/锦衣夜行`（清单中记为 `0 B` 测试目录）因 PowerShell 重定向按 GBK 解码把目录名写成 `U+FFFD`，清单路径失配被记为 `absent`；该目录随后人工删除，`.pytest_tmp` 已整体移除。
+- 现状：`workspace_size_audit.py gates` 的 `duplicate_large_files` 已归零、`core_code_size` 由 `52.4 MB` 降至 `20.96 MB`；仍红项仅 `tmp_stale_dirs`——51 个 `.tmp/codex_*` 目录被 ACL 拒绝访问（`icacls` 无法读取），**内容未知**，不能称为空目录、也不能沿用旧删除结论。恢复读取权限后必须重新盘点、重新冻结清单并经人工审批；本轮不执行批量取得所有权或删除。
+- 说明：本节 `8.95 GB` 是**表观字节**，不是可释放磁盘量——字体等文件是硬链接（同一 inode 被多条目录项引用），且回收站保留期间数据仍在盘上；清空回收站也不等于释放 8.95 GB。`.tmp/offline-closure-r1`（并行会话工作目录）与未知归属项（小说输入、`.archive`、`.pytest_bt_m06` 等）均未触碰。
 
 ---
 

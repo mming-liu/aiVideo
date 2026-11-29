@@ -14,12 +14,12 @@
 ## 2. S01 场景/道具库画风隔离
 
 - **装载边界**：`SceneAssetsBank.load(read_only=...)` / `PropAssetsBank.load(read_only=...)` 复用角色库 `_bank_load`：只读不建目录、缺失返回空库 + `load_state="missing"`、损坏/非法结构抛 `BankLoadError`；默认写路径保持历史容错与建目录语义。
-- **条目标记**：新建场景/道具条目在 `register_scene` / `register_prop` 时盖 `video_style`（当前 `VIDEO_STYLE`）+ `asset_contract_version=2`；**历史条目一律不回填**（缺标记 ⇒ `legacy_unstamped`）。
-- **判据复用**：`resolve_scene()` / `resolve_prop()` 复用 `shared.character_bank.resolve_style_state()` 与 `style_strict()`；`style_mismatch` / `legacy_unstamped` 默认拒收，`ASSET_STYLE_STRICT=0` 降级放行但返回 `strict=False` 与原因；`style_unknown` / 合同版本过高 / 结构非法任何开关都不放行。
-- **注入面收口**：`get_all_assets_as_registry(*, style=...)` 只返回可复用条目；`step02_video_gen/prompt_builder.py`（场景/道具 registry 与 r2v 场景/道具参考图收集）与 `shared/vimax_bridge.py` 道具参考图收集均加同一判据；`step02a_frame_gen/main.py` 预检改只读装载。`step01_script_gen/asset_extractor.py` 只取文本描述，不加画风门槛（不改变提取语义）。
-- **迁移候选**：`tools/migrate_asset_style.py --scan-scene-prop --global-dir <book>/global --target-style gufeng [--out x.json]` 只读扫描并输出 `scene_prop_style_scan/1` 候选（当前标记/判定/是否有图/建议标记），**不写正式库**。
-- **正式库现状（只读扫描，2026-11-29）**：`output/锦衣夜行/global` 的 2 个场景 + 6 个道具全部为 `legacy_unstamped`（场景 `照月湾荷塘` 有图；道具 `油纸伞`/`酒壶` 有图），候选报告见 `.tmp/o14_scene_prop_scan.json`。写入正式库仍需按 S10 §7 人工逐资产声明来源与操作者；未迁移期间这些资产不会进入 prompt（隔离生效，属预期）。
-- **回归**：`tests/shared/test_scene_prop_style_isolation.py`（10 项：只读装载、损坏、legacy/mismatch/unknown、`STRICT=0`、新条目盖章不回填、扫描只读）；`tests/tools/test_migrate_asset_style.py` 增加 CLI 扫描用例。
+- **图片来源标记（逐图）**：`register_scene` / `register_prop` 只写文本描述与目标字段，**不再**给条目盖 `video_style`——注册文本不能证明目录里遗留图片的来源。图片来源标记（场景 `wide_image_video_style` 等、道具 `image_video_style` + 图片级合同版本）只能由 `set_assets(source="generated")` / `set_asset(source="generated")`（成功生成）或显式迁移写入；复用路径默认 `source="reuse"`，不得改写标记。
+- **判据复用**：`resolve_scene()` / `resolve_prop()` **逐图**复用 `resolve_style_state()` 与 `style_strict()`；`legacy_unstamped` / `style_mismatch` 默认拒收，`ASSET_STYLE_STRICT=0` 降级放行但返回 `strict=False` 与原因；`style_unknown` / 合同版本过高 / 结构非法任何开关都不放行；条目级 `video_style` 不参与放行。
+- **注入面收口**：`get_all_assets_as_registry(*, style=...)` 只返回通过逐图判据的图片；`step02_video_gen/prompt_builder.py`（registry + r2v 场景/道具参考图）、`shared/vimax_bridge.py` 道具参考图、`shared/vimax_bridge_parts/contract_and_refs.py` 的场景收集与空间物体收集均改走 `resolve_scene/resolve_prop` + `load(read_only=True)`；`step02a_frame_gen/main.py` 预检只读。`asset_gen` 复用旧图前先过判据，不通过则重新生成并在成功后盖章；`step01_script_gen/asset_extractor.py` 仍只取文本描述。
+- **迁移候选**：`tools/migrate_asset_style.py --scan-scene-prop --global-dir <book>/global --target-style gufeng [--out x.json]` 逐图扫描（缺 `*_image_video_style` ⇒ `legacy_unstamped`），输出每图建议标记，**不写正式库**。
+- **正式库现状（只读扫描 v2，2026-11-29）**：`output/锦衣夜行/global` 共 2 场景 / 6 道具：场景 **1 项待迁移**（`照月湾荷塘`：wide/near/side 均 `legacy_unstamped`）、1 项无图；道具 **3 项待迁移**（`油纸伞`/`酒壶`/`钓杆`）、3 项无图。候选报告见 `.tmp/o14_scene_prop_scan_v2.json`。写入正式库仍需人工逐图声明来源与操作者；未迁移期间这些图片不进入 prompt（隔离生效，属预期）。
+- **回归**：`tests/shared/test_scene_prop_style_isolation.py`（13 项：只读装载、损坏、逐图 legacy/mismatch/unknown、`STRICT=0`、注册不伪造来源、生成/复用标记差异、两个消费入口最小反例、扫描只读）；`tests/tools/test_migrate_asset_style.py` 增加逐图扫描用例。
 
 ## 3. S02 BGM 配置收口（`shared/env_guard.py`）
 
@@ -68,29 +68,29 @@
 | `script_result.json` | 未变（sha1 `50b2047a…`） | 未变（sha1 `74c943df…`） |
 
 - **变更面**：两章合计 **12 个文件**（每章 4 份门禁 + `snapshots/step01_previous.zip` + `step01_publish_journal.json`），无新增/删除；刷新后保护快照 **607 文件 / 324,994,909 B**（`snapshot_sha256=66ebc17e…`），`IntegrityGuard.verify` 报 `changed=12`、`added=[]`、`removed=[]`。
-- **回滚**：`.tmp/o14_backup_20261129_115314/chapter_00N/` 原位覆盖即可（`backup_manifest.json` 含逐文件 sha256）。
+- **回滚**：`.tmp/o14_backup_20261129_115314/chapter_00N/` 备份了 **8 份门禁文件**（含 sha 清单）；刷新实际改动 **12 个文件**——每章多出的 `snapshots/step01_previous.zip` 与 `step01_publish_journal.json` **未备份**，工具也没有持久化的事务临时备份。因此“原位覆盖 8 份门禁”可恢复门禁判定，但**不能声称具备完整恢复到刷新前 12 文件状态的能力**；`step01_previous.zip` 内含旧门禁文本，可作辅助证据，但恢复不了旧发布台账。
 
 ## 6. 验证与证据
 
 - `tools/ruff_gate.py`：`rc=0`（`F401: 189, F811: 12`）。
 - `tools/workspace_size_audit.py hygiene --json`：`ok=true`（`tools 55/55`、`docs 1/1`、散落/临时/文档链接全绿）。
-- `tools/workspace_size_audit.py thresholds --json`：`duplicate_large_files ok=true (count=0)`、`core_code_size ok=true`；仍红仅 `tmp_stale_dirs`（51 个 `.tmp/codex_*` ACL 拒绝空目录，需管理员，见 `docs/repo-hygiene/README.md` §3.1）。
+- `tools/workspace_size_audit.py thresholds --json`：`duplicate_large_files ok=true (count=0)`、`core_code_size ok=true`；仍红仅 `tmp_stale_dirs`（51 个 `.tmp/codex_*` ACL 拒绝目录（内容未知），需管理员，见 `docs/repo-hygiene/README.md` §3.1）。
 - `tools/run_tests_grouped.py --fast`：189 passed。
 - 受影响套件：`tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen`、`tests/step04_merge/test_bgm_ducking.py` 全绿。
 - 全量 8 组（离线、零模型；`step04` 组因合并运行时子进程假死，拆成 `step04_merge` 与 `enhancements` 单独跑）：
 
-| 组 | 结果 |
-|---|---|
-| step01 | 3,495 passed / 175 skipped，0 failed |
-| shared | 1,348 / 1 skipped，0 failed |
-| step02a | 218 / 4 skipped，0 failed |
-| step02b | 205 / 4 skipped，0 failed |
-| step03 | 124，0 failed |
-| step04_merge | 105 / 2 skipped，0 failed |
-| enhancements | 331，0 failed |
-| tools_text_integration | 421 / 1 skipped，0 failed |
-| rest | 53，0 failed |
+| 组 | tests | skipped | passed | failed |
+|---|---:|---:|---:|---:|
+| step01 | 3,495 | 175（含 1 xfailed） | 3,320 | 0 |
+| shared | 1,348 | 1 | 1,347 | 0 |
+| step02a | 218 | 4 | 214 | 0 |
+| step02b | 205 | 4 | 201 | 0 |
+| step03 | 124 | 0 | 124 | 0 |
+| step04_merge | 105 | 2 | 103 | 0 |
+| enhancements | — | — | 331 | 0 |
+| tools_text_integration | 421 | 1 | 420 | 0 |
+| rest | 53 | 0 | 53 | 0 |
 
-合计 **6,299 passed / 0 failed**（跳过项为外部语料、正式稿缺失等显式声明项）。
-- 门禁：`workspace_size_audit.py gates` 的 `hygiene/ruff/duplicate_large_files/core_code_size` 全绿；仍红仅 `tmp_stale_dirs`（51 个 ACL 拒绝空目录，需管理员）。
+合计（8 组 XML + enhancements）：**6,113 passed / 186 skipped（含 1 xfailed）/ 0 failed**。此前“6,299 passed”把含跳过项的 tests 总数误写成 passed，已更正；跳过项为外部语料、正式稿缺失等显式声明项。
+- 门禁：`workspace_size_audit.py gates` 的 `hygiene/ruff/duplicate_large_files/core_code_size` 全绿；仍红仅 `tmp_stale_dirs`（51 个 ACL 拒绝目录（内容未知），需管理员）。
 - 指纹：`RULE_SOURCE_FINGERPRINT=4fba3d45a6851f41`（未变）；`PROMPT_SOURCE_FINGERPRINT=d4b00c5de503ec5a`（仅诊断字段；门禁 commit 内保留原审计值，属历史字段语义）。
