@@ -197,8 +197,6 @@ tools/motion_runtime/.browsers/
 # 目录一旦放行，其内文件不再被它匹配），否则归档在 git 眼里等于删除
 # （2026-09-28 复核指出：普通 `git add docs/archive` 会被忽略规则挡下）。
 !/docs/archive/
-!docs/step01-ten-run-problem-report-2026-09-27.md
-!docs/step01-ten-run-report-2026-09-28-p1p6-retest.md
 # 2026-10-30（R06/R03/R05/R08）：本包交付记录（已归档至 docs/archive/）。
 !docs/step02a-frame-contract/
 # 2026-11-28：离线优化计划（O0–O6）取证记录，逐包一份基线/收口记录
@@ -256,8 +254,7 @@ output_step01_*/
 # 2026-11-11（Step01 S01–S05）：审计上下文补齐、影子裁决、内容身份与关联检查的
 # 离线回归——沿用逐条放行，不放开整个目录。
 # 2026-11-11：S01 内容与裁决基线（已归档至 docs/archive/）。
-# 2026-11-12：S06 有限对照报告（保留于根目录）。
-!docs/step01-s06-contract-ab-2026-11-12.md
+# 2026-11-12：S06 有限对照报告（已按 H4 最小保留方案归档至 docs/archive/）。
 # 2026-11-12（Step01 S07）：重复文本 / 景别矛盾 / 道具与状态链的确定性检查回归。
 
 # [contract/step01-layered-execution] S01/S02：执行合同离线单测与三个受控样本族。
@@ -361,4 +358,8 @@ docs/archive/video-observability-audit-2026-10-31.md
 docs/archive/video-reroll-github-research-2026-10-03.md
 docs/archive/video-reroll-implementation-plan-2026-10-03.md
 docs/archive/video-reroll-reduction-report-2026-10-03.md
+docs/archive/aiVideo-screen-hybrid-plan-2026-10-04.md
+docs/archive/aiVideo-step01-planning-closure-2026-10-04.md
+docs/archive/aivideo_step01_outline-governance-v9-2026-10-24.md
+docs/archive/step01-plan-carrier-contract-2026-09-30.md
 

@@ -13,10 +13,10 @@
 > ⚠️ **时效与权威顺序（2026-10-01 核实）**：本文件正文的 P1–P26 停在 08-20 前后，之后只追加了
 > 09-13～09-15 的四节事故记录——**晚于 09-15 的问题治理不在本文**。当前最新、最权威的问题记录在 `docs/`：
 >
-> - [step01-plan-carrier-contract-2026-09-30.md](docs/step01-plan-carrier-contract-2026-09-30.md)（计划契约：实现、取证与未决问题；12 轮复核）
-> - [step01-ten-run-report-2026-09-28-p1p6-retest.md](docs/step01-ten-run-report-2026-09-28-p1p6-retest.md)（P1–P6 实施后的十次复测）
-> - [step01-ten-run-problem-report-2026-09-27.md](docs/step01-ten-run-problem-report-2026-09-27.md)（十次连跑问题报告 P1–P13）
-> - [docs/archive/](docs/archive)（09-19～09-27 的 26 份专题留档：temporal writers / convergence fixes / plan 契约 / prop 状态 / 审计台账 / 角色分工）
+> - [step01-plan-carrier-contract-2026-09-30.md](docs/archive/step01-plan-carrier-contract-2026-09-30.md)（计划契约：实现、取证与未决问题；12 轮复核）
+> - [step01-ten-run-report-2026-09-28-p1p6-retest.md](docs/archive/step01-ten-run-report-2026-09-28-p1p6-retest.md)（P1–P6 实施后的十次复测）
+> - [step01-ten-run-problem-report-2026-09-27.md](docs/archive/step01-ten-run-problem-report-2026-09-27.md)（十次连跑问题报告 P1–P13）
+> - [docs/archive/](docs/archive)（历史专题归档目录；原 09-19～09-30 与已结项阶段报告均统一迁入）
 >
 > 本文下面的 P1–P26 仍是有用的**历史根因档案**（图片模型能力边界、锚点系统、校验器自误报、
 > KF 时序、拆镜与索引、硬修复幂等），可按根因查；但**不要**据它判断"当前还有什么问题"。

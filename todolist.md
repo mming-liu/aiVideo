@@ -14,7 +14,7 @@
 >    `~/.claude/projects/C--myFloders-git-aiVideo/memory/`（此前只查了仓库 / `git ls-files memory` / 用户级 `~/.claude/memory` 三处，
 >    所以误判为缺失）。需要细节时按该路径找，或查 [docs/](docs) 与 [docs/archive/](docs/archive)。
 > ② 08-29 之后 step01 的治理（BEST-GUARD、质量门、时序契约、**计划层契约**）不在本文，
->    见 [docs/step01-plan-carrier-contract-2026-09-30.md](docs/step01-plan-carrier-contract-2026-09-30.md) 等三份报告；
+>    见 [docs/archive/step01-plan-carrier-contract-2026-09-30.md](docs/archive/step01-plan-carrier-contract-2026-09-30.md) 等三份报告；
 >    下面的「0.」条是 09-30 之后的实际卡点。
 
 ---

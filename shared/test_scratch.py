@@ -1478,7 +1478,7 @@ def check_repo_hygiene(
     root: Path | str,
     *,
     max_tools_py: int = 55,
-    max_docs_root_md: int = 4,
+    max_docs_root_md: int = 1,
 ) -> dict[str, Any]:
     """H2 防文件膨胀硬门禁（只读、确定性）：散落文件、棘轮数量上限、文档断链检查."""
     root_p = Path(root).resolve()

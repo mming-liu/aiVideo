@@ -66,9 +66,9 @@
 
 ---
 
-## 4. H4 `docs/` 根目录 67 份文档分类裁决与归档完成台账（保守方案已执行）
+## 4. H4 `docs/` 根目录 67 份文档分类裁决与归档完成台账（最小保留方案已执行）
 
-原主工作区 `docs/*.md` 共 **67** 份（其中 **37** 份为 Git 跟踪文件，**30** 份受 `.gitignore` `/docs/*` 忽略）。按获批保守方案执行后，根目录受控 `.md` 由 **37 降至 4**（棘轮上限 `docs_root_md_ratchet = 4`），主工作区根目录总数由 **67 降至 9**；其余 **58** 份（33 跟踪 + 25 本地忽略）已迁入 `docs/archive/` 并登记于 [docs/archive/README.md](../archive/README.md)。
+原主工作区 `docs/*.md` 共 **67** 份（其中 **37** 份为 Git 跟踪文件，**30** 份受 `.gitignore` `/docs/*` 忽略）。按用户指定**最小保留方案**执行后，根目录受控 `.md` 由 **37 降至 1**（棘轮上限 `docs_root_md_ratchet = 1`），主工作区根目录总数由 **67 降至 2**（仅留 [aivideo_medium_long_term_plan.md](../aivideo_medium_long_term_plan.md) 与本地总纲 `docs/aiVideo-enhancement-master-plan-2026-10-03.md`）；其余 **65** 份（36 跟踪 + 29 本地忽略）均已迁入 `docs/archive/` 并登记于 [docs/archive/README.md](../archive/README.md)（[problems.md](../../problems.md)、[todolist.md](../../todolist.md) 及总规划内部链接已同步更新，指纹覆盖源码注释保留原路径并通过索引映射）。
 
 ### 4.1 建议保留在 `docs/` 根目录（现役规范 / 入口直接引用，共 2–8 份）
 
