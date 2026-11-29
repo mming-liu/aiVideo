@@ -282,3 +282,28 @@ def test_discover_temp_does_not_inherit_enclosing_git_repo(tmp_path):
     report = discover_workspace_candidates(nested)
     assert any(r["relpath"] == "stray_file.dat" for r in report["tiers"]["T3"])
 
+
+def test_tools_ratchet_skips_gitignored_local_but_catches_untracked(tmp_path):
+    import subprocess
+    from shared.test_scratch import check_repo_hygiene
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.email", "t@example.com"], check=True)
+    subprocess.run(["git", "-C", str(repo), "config", "user.name", "t"], check=True)
+    (repo / ".gitignore").write_text("tools/local_helper.py\n", encoding="utf-8")
+    (repo / "tools").mkdir()
+    (repo / "tools" / "tracked_tool.py").write_text("x = 1\n", encoding="utf-8")
+    (repo / "tools" / "local_helper.py").write_text("x = 2\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(repo), "add", ".gitignore", "tools/tracked_tool.py"], check=True)
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "-m", "init"], check=True)
+
+    ok_res = check_repo_hygiene(repo, max_tools_py=1)
+    assert ok_res["ok"] is True
+
+    (repo / "tools" / "stray_new.py").write_text("x = 3\n", encoding="utf-8")
+    bad_res = check_repo_hygiene(repo, max_tools_py=1)
+    assert bad_res["ok"] is False
+    assert "tools_top_py_ratchet" in bad_res["violations"]
+

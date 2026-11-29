@@ -1483,6 +1483,7 @@ def check_repo_hygiene(
     """H2 防文件膨胀硬门禁（只读、确定性）：散落文件、棘轮数量上限、文档断链检查."""
     root_p = Path(root).resolve()
     tracked = _git_tracked_set(root_p)
+    git_ok, _untracked_git, ignored_git = _git_status_sets(root_p)
     checks: list[dict[str, Any]] = []
 
     # 1) 仓库根目录散落临时物 / 日期一次性脚本
@@ -1494,10 +1495,16 @@ def check_repo_hygiene(
             root_stray.append(p.name)
     checks.append({"id": "root_stray_files", "ok": not root_stray, "items": root_stray})
 
-    # 2) tools/ 顶层 .py 数量棘轮与散落日期脚本
+    # 2) tools/ 顶层 .py 数量棘轮与散落日期脚本（不把 .gitignore 显式忽略的本地 helper 计入受控增量）
     tools_dir = root_p / "tools"
-    tools_py = sorted(p.name for p in tools_dir.glob("*.py")
-                      if p.is_file() and p.name != "__init__.py") if tools_dir.is_dir() else []
+    ignored_tools = {
+        r.split("/", 1)[1] for r in ignored_git
+        if r.startswith("tools/") and "/" not in r[len("tools/"):]
+    } if (git_ok and tracked) else set()
+    tools_py = sorted(
+        p.name for p in tools_dir.glob("*.py")
+        if p.is_file() and p.name != "__init__.py" and p.name not in ignored_tools
+    ) if tools_dir.is_dir() else []
     tools_dated = [n for n in tools_py if _DATED_ADHOC_PY_RE.match(n)]
     tools_stray = sorted(p.name for p in tools_dir.iterdir()
                          if p.is_file() and p.name.endswith(_STRAY_SUFFIXES)) if tools_dir.is_dir() else []
