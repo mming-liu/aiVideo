@@ -96,6 +96,7 @@ _STYLE_REASON_TEXT = {
     "unsupported_contract": "资产合同版本高于本代码支持版本",
     "invalid_structure": "资产字段类型非法",
     "no_portraits": "没有肖像",
+    "anchor_file_missing": "已登记的锚点文件不存在",
     "not_found": "角色/锚点不存在",
 }
 
@@ -214,6 +215,9 @@ def filter_portraits_by_style(
     return allowed, rejected
 
 
+_PORTRAIT_REGISTRY_METADATA = ("description", "note", "caption", "label")
+
+
 def filter_portrait_registry(
     registry: dict,
     *,
@@ -245,13 +249,29 @@ def filter_portrait_registry(
         if bank is not None and hasattr(bank, "resolve_portraits"):
             resolved = bank.resolve_portraits(ident, style=style)
             reason = str(resolved.get("reason") or "")
-            if not resolved.get("ok") and reason in ("style_mismatch", "legacy_unstamped"):
-                rejected_rows.append({"identifier": str(ident), "view": "", "reason": reason})
+            # `not_found` 是"该角色未登记进 Bank"，仍按逐视图判据处理；其余
+            # 任何 not-ok（style_unknown、合同版本不支持、字段非法、加载异常等）
+            # 都必须整条剔除，不能只拦两个画风原因后继续放行。
+            if not resolved.get("ok") and reason != "not_found":
+                rejected_rows.append({"identifier": str(ident), "view": "",
+                                      "reason": reason or "bank_rejected"})
                 continue
             if resolved.get("ok"):
                 bank_views = resolved.get("portraits") or {}
-                effective = ({k: v for k, v in views.items() if k in bank_views}
-                             or dict(bank_views))
+                merged: dict = {}
+                for view, record in bank_views.items():
+                    # Bank 已核准的 path/画风/合同版本是唯一权威；旧派生注册表
+                    # 只能补描述性元数据，不能把旧画风路径重新放进来。
+                    item = dict(record) if isinstance(record, dict) else {
+                        "path": str(record or "")}
+                    old = views.get(view)
+                    if isinstance(old, dict):
+                        for key in _PORTRAIT_REGISTRY_METADATA:
+                            value = old.get(key)
+                            if value is not None and key not in item:
+                                item[key] = value
+                    merged[view] = item
+                effective = merged
         filtered, rejected = filter_portraits_by_style(
             effective, current=current, epoch=epoch)
         rejected_rows.extend({"identifier": str(ident), **row} for row in rejected)
@@ -888,8 +908,17 @@ class StyleBank:
         """
         current, epoch = self.style_context(style)
         strict = style_strict()
-        path = str(self._data.get("style_anchor_image") or "")
-        if not path or not Path(path).exists():
+        configured = str(self._data.get("style_anchor_image") or "").strip()
+        if configured:
+            # 显式登记过锚点就以登记路径为准；文件丢失要明确失败，不能
+            # 静默回退到同目录可能残留的旧 style_anchor.png 并套用新画风标签。
+            if not Path(configured).exists():
+                return {"ok": False, "reason": "anchor_file_missing", "path": None,
+                        "candidate": configured, "video_style": current,
+                        "epoch": epoch, "strict": strict,
+                        "message": style_reason_text("anchor_file_missing")}
+            path = configured
+        else:
             default = self._dir / "style_anchor.png"
             path = str(default.resolve()) if default.exists() else ""
         if not path:

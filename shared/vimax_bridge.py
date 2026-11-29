@@ -29,7 +29,7 @@ from vimax.interfaces import (
     ShotDescription,
 )
 
-from shared.character_bank import CharacterBank, StyleBank
+from shared.character_bank import CharacterBank, StyleBank, _PORTRAIT_REGISTRY_METADATA
 from shared.paths import (
     shot_work_dir,
     FIRST_FRAME_FILENAME,
@@ -806,7 +806,7 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
 
 
 #: 旧派生注册表可补充的**非路径/非身份**字段；Bank 放行后其余字段一律以 Bank 为准。
-_PORTRAIT_REGISTRY_METADATA = ("description", "note", "caption", "label")
+#: 与 `shared.character_bank._PORTRAIT_REGISTRY_METADATA` 同一份，直接复用。
 
 
 def resolve_character_portrait_assets(

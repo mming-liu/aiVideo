@@ -251,6 +251,36 @@ def test_precheck_blocks_on_corrupt_character_bank(tmp_path, monkeypatch):
     assert codes["asset_bank_load_error"]["reason"] == "invalid_json"
 
 
+def test_precheck_blocks_on_corrupt_style_bank(tmp_path, monkeypatch):
+    """StyleBank 损坏与 CharacterBank 损坏同样阻断，且不得报成锚点缺失."""
+    from step02a_frame_gen.execution_plan import check_pre_shot_asset_gate
+
+    _set_style(monkeypatch, "gufeng")
+    _env(tmp_path, monkeypatch, bank=None, registry=None, with_anchor=True)
+    (tmp_path / "global" / "style_bank" / "style_bank.json").write_text(
+        "{broken", encoding="utf-8")
+    gate = check_pre_shot_asset_gate(_script("甲"), only_indices={1}, frames={"ff"})
+    assert gate["status"] == "blocked"
+    codes = {issue.get("code"): issue for issue in gate["issues"]}
+    assert codes["asset_bank_load_error"]["reason"] == "invalid_json"
+    assert "style_anchor_missing" not in codes
+
+
+def test_precheck_reports_style_unknown_as_rejection_not_missing(
+        tmp_path, monkeypatch):
+    """画风未知是拒收原因，不能伪装成“全局 style_anchor.png 缺失”."""
+    from step02a_frame_gen.execution_plan import check_pre_shot_asset_gate
+
+    monkeypatch.delenv("VIDEO_STYLE", raising=False)
+    monkeypatch.setattr("shared.character_bank.current_video_style", lambda: "")
+    _env(tmp_path, monkeypatch, bank=None, registry=None,
+         style_payload={"video_style": "gufeng"}, with_anchor=True)
+    gate = check_pre_shot_asset_gate(_script("甲"), only_indices={1}, frames={"ff"})
+    codes = {issue.get("code"): issue for issue in gate["issues"]}
+    assert codes["style_anchor_rejected"]["reason"] == "style_unknown"
+    assert "style_anchor_missing" not in codes
+
+
 def test_precheck_is_read_only_when_bank_dir_is_absent(tmp_path, monkeypatch):
     from step02a_frame_gen.execution_plan import check_pre_shot_asset_gate
 

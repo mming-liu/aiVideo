@@ -7,7 +7,6 @@ ops 应用与修订反馈。父模块当前值在调用点经 `_pv`/`_pc` 读取
 """
 from __future__ import annotations
 
-from __future__ import annotations
 import json
 import re
 

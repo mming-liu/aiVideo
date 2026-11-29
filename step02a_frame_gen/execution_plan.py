@@ -940,6 +940,7 @@ def check_pre_shot_asset_gate(
 
     style_anchor = _resolve_style_anchor_path()
     anchor_reason = "not_found"
+    style_bank_load_error: dict | None = None
     if not style_anchor:
         try:
             _sb = StyleBank()
@@ -947,6 +948,13 @@ def check_pre_shot_asset_gate(
             anchor_reason = str(_sb.get_anchor_for_style().get("reason") or "not_found")
         except BankLoadError as _exc:
             anchor_reason = f"bank_{_exc.reason}"
+            style_bank_load_error = {
+                "code": "asset_bank_load_error",
+                "severity": "reject",
+                "reason": _exc.reason,
+                "path": _exc.path,
+                "message": str(_exc),
+            }
     bank_load_error: dict | None = None
     try:
         reg, bank, bank_dir = _load_portrait_stores_readonly()
@@ -1005,12 +1013,15 @@ def check_pre_shot_asset_gate(
     issues: list[dict] = []
     if bank_load_error:
         issues.append(bank_load_error)
-    if not style_anchor:
-        # 拒收原因透传：画风不符/历史资产不能伪装成“图片不存在”。
-        _style_rejected = anchor_reason in ("style_mismatch", "legacy_unstamped")
+    if style_bank_load_error:
+        issues.append(style_bank_load_error)
+    if not style_anchor and not style_bank_load_error:
+        # 拒收原因透传：除“确实没有锚点”外，画风不符、历史资产、画风未知、
+        # 字段/合同非法都不能伪装成“全局 style_anchor.png 缺失”。
+        _style_rejected = bool(anchor_reason) and anchor_reason != "not_found"
         issues.append({
             "code": "style_anchor_rejected" if _style_rejected else "style_anchor_missing",
-            "severity": "warn",
+            "severity": "reject" if _style_rejected else "warn",
             "reason": anchor_reason,
             "path": str(style_bank_dir() / "style_anchor.png"),
             "message": (
@@ -1028,7 +1039,8 @@ def check_pre_shot_asset_gate(
             "character": item["character"],
             "message": f"镜头 {item['shot_index']} 出镜角色「{item['character']}」肖像不可用（{item['reason']}）",
         })
-    status = "blocked" if (missing_portraits or bank_load_error) else "ok"
+    status = "blocked" if (missing_portraits or bank_load_error
+                           or style_bank_load_error) else "ok"
     return {
         "status": status,
         "style_anchor": style_anchor,

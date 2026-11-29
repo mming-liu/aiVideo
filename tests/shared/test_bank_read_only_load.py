@@ -142,6 +142,27 @@ def test_style_bank_queries_are_pure_reads(tmp_path, monkeypatch):
     assert path.read_bytes() == before_bytes
 
 
+def test_explicit_missing_anchor_does_not_fall_back_to_default(tmp_path, monkeypatch):
+    """显式登记的新锚点被删时不得静默回退同目录旧 style_anchor.png."""
+    monkeypatch.setenv("VIDEO_STYLE", "gufeng")
+    bank_dir = tmp_path / "sb"
+    bank_dir.mkdir(parents=True, exist_ok=True)
+    missing = bank_dir / "new_anchor.png"
+    (bank_dir / "style_anchor.png").write_bytes(b"stale-png")
+    _write(bank_dir / "style_bank.json", {
+        "is_locked": True,
+        "style_anchor_image": str(missing),
+        "video_style": "gufeng",
+    })
+    bank = cb.StyleBank(bank_dir)
+    bank.load(read_only=True)
+    result = bank.get_anchor_for_style()
+    assert result["ok"] is False
+    assert result["reason"] == "anchor_file_missing"
+    assert result["path"] is None
+    assert result["candidate"] == str(missing)
+
+
 # ---------------------------------------------------------------------------
 # 默认装载保持历史容错（并仍会建目录），避免改变生产写路径
 # ---------------------------------------------------------------------------
@@ -180,6 +201,44 @@ def test_filter_portrait_registry_uses_bank_guard(tmp_path, monkeypatch):
     reasons = {(row["identifier"], row["reason"]) for row in rejected}
     assert ("阿动", "style_mismatch") in reasons
     assert ("未登记但带标记", "style_mismatch") in reasons
+
+
+def test_filter_portrait_registry_uses_bank_path_over_registry(tmp_path, monkeypatch):
+    """Bank 放行后路径以 Bank 为唯一权威，旧注册表同名视图不能顶替."""
+    monkeypatch.setenv("VIDEO_STYLE", "gufeng")
+    bank_dir = tmp_path / "cb"
+    _write(bank_dir / "characters_bank.json", {
+        "characters": {"阿古": _char("阿古", style="gufeng",
+                                     path="bank/gufeng.png")},
+        "meta": {"style_stamp": {"video_style": "gufeng"}},
+    })
+    bank = cb.CharacterBank(bank_dir)
+    bank.load(read_only=True)
+    registry = {
+        "阿古": {"front": {"path": "stale/anime.png", "video_style": "gufeng",
+                           "description": "旧缓存描述"}},
+    }
+    allowed, _rejected = cb.filter_portrait_registry(registry, bank=bank)
+    assert allowed["阿古"]["front"]["path"] == "bank/gufeng.png"
+    assert allowed["阿古"]["front"]["description"] == "旧缓存描述"
+
+
+def test_filter_portrait_registry_rejects_every_non_not_found_bank_reason(
+        tmp_path, monkeypatch):
+    """style_unknown 等 not-ok 原因必须整条剔除，不能只拦两个画风原因."""
+    monkeypatch.delenv("VIDEO_STYLE", raising=False)
+    monkeypatch.setattr(cb, "current_video_style", lambda: "")
+    bank_dir = tmp_path / "cb"
+    _write(bank_dir / "characters_bank.json", {
+        "characters": {"阿古": _char("阿古", style="gufeng")},
+        "meta": {"style_stamp": {"video_style": "gufeng"}},
+    })
+    bank = cb.CharacterBank(bank_dir)
+    bank.load(read_only=True)
+    registry = {"阿古": {"front": {"path": "a.png", "video_style": "gufeng"}}}
+    allowed, rejected = cb.filter_portrait_registry(registry, bank=bank)
+    assert allowed == {}
+    assert rejected and rejected[0]["reason"] == "style_unknown"
 
 
 def test_filter_portrait_registry_without_bank_filters_views(monkeypatch):

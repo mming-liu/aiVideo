@@ -1,11 +1,11 @@
 # -*- coding: utf-8 -*-
-"""
-from __future__ import annotations
-S07: `step02_video_gen.submit_poll` 的 frozen 职责（2026-11-28 拆分）.
+"""S07: `step02_video_gen.submit_poll` 的 frozen 职责（2026-11-28 拆分）.
 
 父模块保留提交/轮询主编排与运行状态；本模块在调用点读取父模块当前值，
 导入期不回导父模块，保证父模块上的 monkeypatch 仍然生效。
 """
+from __future__ import annotations
+
 from pathlib import Path
 import os
 import json

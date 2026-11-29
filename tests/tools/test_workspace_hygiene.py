@@ -8,6 +8,7 @@
 """
 from __future__ import annotations
 
+import ast
 import json
 import shutil
 import subprocess
@@ -78,6 +79,42 @@ def test_tracked_python_files_have_no_crlf():
         if path.is_file() and b"\r\n" in path.read_bytes():
             offenders.append(rel)
     assert offenders == [], "以下跟踪的 .py 还有 CRLF 残留：%s" % offenders[:10]
+
+
+def test_split_modules_future_imports_are_effective():
+    """拆分子模块的 `from __future__` 必须在 docstring 之后且只有一行.
+
+    2026-11-28 拆分曾把 future import 写进模块 docstring（frozen.py）或重复
+    两行（outline_structure/ops/feedback）；文本合法但 future 不生效，属于
+    只在注解求值/语法边缘暴露的机械缺陷。
+    """
+    required = {
+        (_ROOT / "step02_video_gen/parts/frozen.py").resolve(),
+        (_ROOT / "step01_script_gen/orchestrator/outline_structure.py").resolve(),
+        (_ROOT / "step01_script_gen/orchestrator/outline_ops.py").resolve(),
+        (_ROOT / "step01_script_gen/orchestrator/outline_feedback.py").resolve(),
+    }
+    modules = sorted({
+        *( _ROOT / "step01_script_gen/orchestrator").glob("outline_*.py"),
+        *(_ROOT / "step02_video_gen/parts").glob("*.py"),
+        *(_ROOT / "step03_tts_audio/parts").glob("*.py"),
+        *(_ROOT / "step04_merge/parts").glob("*.py"),
+    })
+    for path in modules:
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+        indices = [
+            i for i, node in enumerate(tree.body)
+            if isinstance(node, ast.ImportFrom) and node.module == "__future__"
+        ]
+        rel = path.relative_to(_ROOT)
+        if path.resolve() in required:
+            assert indices, "%s 缺少 from __future__ import annotations" % rel
+        assert len(indices) <= 1, "%s 重复 from __future__ import" % rel
+        if indices:
+            expected = 1 if ast.get_docstring(tree) is not None else 0
+            assert indices[0] == expected, (
+                "%s 的 future import 不在 docstring 之后（实际 body 索引 %d）"
+                % (rel, indices[0]))
 
 
 # ---------------------------------------------------------------------------
