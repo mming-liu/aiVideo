@@ -203,9 +203,20 @@ python tools\migrate_asset_style.py --scan-scene-prop `
 | 道具 | `酒壶` | image |
 | 道具 | `钓杆` | image |
 
-### 2.3 填写逐图声明
+### 2.3 填写逐图声明（绑定路径与 SHA-256）
 
-把下面模板存成 `.tmp\scene_prop_declaration_$Stamp.json`，**逐图**填写 `basis`；只声明你确认可用的图，未确认的写 `"action": "skip"`（保持 legacy，后续会重新生成，不会被当成当前画风消费）。
+先取得候选图片的实际路径与摘要，**对人看过的那张图**取值：
+
+```powershell
+Get-ChildItem "$GlobalDir\scenes_bank\照月湾荷塘" -Filter *.png |
+  Get-FileHash -Algorithm SHA256 | Format-Table Path,Hash -AutoSize
+Get-ChildItem "$GlobalDir\props_bank\油纸伞","$GlobalDir\props_bank\酒壶","$GlobalDir\props_bank\钓杆" -Filter *.png -ErrorAction SilentlyContinue |
+  Get-FileHash -Algorithm SHA256 | Format-Table Path,Hash -AutoSize
+```
+
+把模板存成 `.tmp\scene_prop_declaration_$Stamp.json`。`stamp` 必须同时给 `path` 与
+`sha256`，脚本写入前会重新计算摘要，不匹配即拒写；`skip` 不需要路径。只声明你
+确认可用的图，未确认的保持 `skip`（后续重新生成，不会被当成当前画风消费）。
 
 ```json
 {
@@ -218,33 +229,66 @@ python tools\migrate_asset_style.py --scan-scene-prop `
       "kind": "scene",
       "identifier": "照月湾荷塘",
       "images": {
-        "wide": {"action": "stamp", "basis": "复核为古风真人可用"},
-        "near": {"action": "stamp", "basis": "复核为古风真人可用"},
+        "wide": {
+          "action": "stamp",
+          "path": "C:\\myFloders\\git\\aiVideo\\output\\锦衣夜行\\global\\scenes_bank\\照月湾荷塘\\wide.png",
+          "sha256": "<用 Get-FileHash 得到的 64 位摘要>",
+          "basis": "复核为古风真人可用"
+        },
+        "near": {"action": "skip", "basis": "未确认/需重生成"},
         "side": {"action": "skip", "basis": "未确认/需重生成"}
       }
     },
     {
       "kind": "prop",
       "identifier": "油纸伞",
-      "images": {"image": {"action": "stamp", "basis": "复核为古风真人可用"}}
+      "images": {
+        "image": {
+          "action": "stamp",
+          "path": "C:\\myFloders\\git\\aiVideo\\output\\锦衣夜行\\global\\props_bank\\油纸伞\\prop.png",
+          "sha256": "<用 Get-FileHash 得到的 64 位摘要>",
+          "basis": "复核为古风真人可用"
+        }
+      }
     }
   ]
 }
 ```
 
-### 2.4 应用声明（带备份、原子写）
+### 2.4 应用声明（校验路径/摘要、备份、原子写）
 
 把脚本存成 `.tmp\apply_scene_prop_declaration_$Stamp.py` 后执行 `--dry-run` 预览，再正式执行：
 
 ```python
-# .tmp/apply_scene_prop_declaration_<stamp>.py
-import argparse, json, os, shutil
+import argparse, hashlib, json, os, shutil
 from pathlib import Path
 
 CONTRACT_VERSION = 2
 
+
 def prefix(view: str) -> str:
     return view if view == "image" else f"{view}_image"
+
+
+def sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as fh:
+        for chunk in iter(lambda: fh.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def declared_path(raw: str, root: Path) -> Path:
+    p = Path(raw).expanduser()
+    if not p.is_absolute():
+        p = root / p
+    p = p.resolve()
+    try:
+        p.relative_to(root)
+    except ValueError:
+        raise SystemExit(f"声明路径不在 global 目录内: {p}")
+    return p
+
 
 def main() -> int:
     ap = argparse.ArgumentParser()
@@ -254,7 +298,7 @@ def main() -> int:
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
-    root = Path(args.global_dir)
+    root = Path(args.global_dir).resolve()
     decl = json.loads(Path(args.declaration).read_text(encoding="utf-8"))
     target = str(decl.get("target_style") or "").strip()
     operator = str(decl.get("operator") or "").strip()
@@ -282,17 +326,31 @@ def main() -> int:
         if not isinstance(entry, dict):
             raise SystemExit(f"{kind} {ident} 不存在")
         for view, spec in (asset.get("images") or {}).items():
-            action = str((spec or {}).get("action") or "")
+            spec = spec or {}
+            action = str(spec.get("action") or "")
             if action == "skip":
                 continue
             if action != "stamp":
                 raise SystemExit(f"{kind} {ident} {view}: action 只能是 stamp/skip")
+            raw_path = str(spec.get("path") or "").strip()
+            expected = str(spec.get("sha256") or "").strip().lower()
+            if not raw_path or not expected:
+                raise SystemExit(f"{kind} {ident} {view}: stamp 必须提供 path 与 sha256")
+            image_path = declared_path(raw_path, root)
+            if not image_path.is_file():
+                raise SystemExit(f"图片不存在: {image_path}")
+            actual = sha256_file(image_path)
+            if actual != expected:
+                raise SystemExit(
+                    f"图片摘要不匹配: {image_path} 期望 {expected} 实际 {actual}")
             p = prefix(view)
+            entry[p] = str(image_path)
+            entry[f"{p}_sha256"] = actual
             entry[f"{p}_video_style"] = target
             entry[f"{p}_asset_contract_version"] = CONTRACT_VERSION
-            entry[f"{p}_image_style_source"] = "explicit_migration"
-            entry[f"{p}_image_style_declared_by"] = operator
-            entry[f"{p}_image_style_basis"] = str((spec or {}).get("basis") or decl.get("basis") or "")
+            entry[f"{p}_style_source"] = "explicit_migration"
+            entry[f"{p}_style_declared_by"] = operator
+            entry[f"{p}_style_basis"] = str(spec.get("basis") or decl.get("basis") or "")
             changes.append(f"{kind}:{ident}:{view}")
 
     print("planned:", json.dumps(changes, ensure_ascii=False))
@@ -309,6 +367,7 @@ def main() -> int:
     print(f"stamped {len(changes)} image(s); backup={backup}")
     return 0
 
+
 if __name__ == "__main__":
     raise SystemExit(main())
 ```
@@ -319,7 +378,7 @@ if __name__ == "__main__":
 $Decl  = ".tmp\scene_prop_declaration_$Stamp.json"
 $Apply = ".tmp\apply_scene_prop_declaration_$Stamp.py"
 
-# 1) 预览，不写任何文件
+# 1) 预览：校验路径/摘要，不写任何文件
 python $Apply --global-dir $GlobalDir --declaration $Decl `
   --backup-dir ".tmp\asset_migration_$Stamp\pre_apply" --dry-run
 
@@ -328,7 +387,9 @@ python $Apply --global-dir $GlobalDir --declaration $Decl `
   --backup-dir ".tmp\asset_migration_$Stamp\pre_apply"
 ```
 
-> 脚本只改元数据，不动 `wide.png`/`near.png`/`side.png`/`prop.png`；重写 JSON 会统一缩进，原格式以备份为准。
+> 脚本只改元数据与 `*_image` 路径，不动图片文件；`*_image_sha256` 记录人工核对的
+> 那张图，后续若图片被替换，摘要字段可用于追查。重写 JSON 会统一缩进，原格式以
+> 备份为准。
 
 ### 2.5 验证
 
@@ -348,6 +409,12 @@ python -c "import json;from shared.assets_bank import SceneAssetsBank,PropAssets
 ```
 
 期望：已 stamp 的资产 `ok=True`；`skip` 的仍 `legacy_unstamped`（计划里仍会重新生成，属预期）。
+
+再核对登记的路径与人工看的图一致：
+
+```powershell
+python -c "import json,sys;d=json.load(open(sys.argv[1],encoding='utf-8'));e=d['scenes']['照月湾荷塘'];print(e.get('wide_image'));print(e.get('wide_image_sha256'))" "$GlobalDir\scenes_bank\scenes_bank.json"
+```
 
 ### 2.6 回滚
 
