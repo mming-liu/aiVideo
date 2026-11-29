@@ -351,3 +351,8 @@ start_studio.bat
 # 本地作品词/未审阅测试统一隔离在 tests_local/：不入库，也不被 pytest 默认收集
 # （pytest.ini 的 testpaths = tests）。
 tests_local/
+
+# 2026-11-29：文件治理专题规范与运行台账精确放行
+!/docs/repo-hygiene/
+!/docs/repo-hygiene/**
+

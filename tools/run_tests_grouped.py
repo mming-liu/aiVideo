@@ -41,7 +41,7 @@ GROUPS: dict[str, tuple[str, ...]] = {
 }
 
 #: 不是测试目标的直接子项（夹具、缓存、辅助文件）。
-_NOT_TARGETS = {"fixtures", "__pycache__", "conftest.py", "__init__.py",
+_NOT_TARGETS = {"fixtures", "support", "__pycache__", "conftest.py", "__init__.py",
                 "verification_helpers.py", "_content_binding.py"}
 
 GROUP_TIMEOUT_SEC = 3600

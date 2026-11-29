@@ -84,30 +84,57 @@ def test_a_production_write_inside_the_probe_is_detected(tmp_path):
         _prod_log.write_text("".join(_lines[:-1]), encoding="utf-8")
 
 
-def test_external_transport_is_blocked_and_the_control_group_recovers():
-    """探针只许离线：非回环 `connect` 直接抛；**撤掉注入**后恢复正常（对照组）."""
+def test_external_transport_is_blocked_and_the_control_group_recovers(monkeypatch):
+    """探针只许离线：非回环 `connect` 直接抛；**撤掉注入**后通过受控替身恢复调用（对照组）."""
+    from tests.support.factory import ControlledTestFactory
+
+    surrogate = ControlledTestFactory.install_socket_surrogate(monkeypatch)
     with pytest.raises(ProbeIsolationError):
         with block_external_transport():
             socket.socket().connect(("93.184.216.34", 80))
-    # 回环放行（本地桩服务照常）：连不上是 `ConnectionRefused`，不是隔离错误
+    assert surrogate.calls == [], "阻断期不得穿透到底层传输"
+
+    # 回环放行（本地桩服务照常到达受控替身）
     with block_external_transport():
         _s = socket.socket()
         _s.settimeout(0.3)
         try:
             _s.connect(("127.0.0.1", 1))
-        except OSError as _exc:
-            assert not isinstance(_exc, ProbeIsolationError), _exc
         finally:
             _s.close()
-    # 对照组：撤掉注入 ⇒ 不再是隔离错误（联网成功或普通网络错误都算"恢复"）
+    assert surrogate.calls == [("127.0.0.1", 1)]
+
+    # 对照组：撤掉阻断注入 ⇒ 经受控替身恢复调用（零真实外网连接）
     _s2 = socket.socket()
     _s2.settimeout(0.3)
     try:
         _s2.connect(("93.184.216.34", 80))
-    except OSError as _exc:
-        assert not isinstance(_exc, ProbeIsolationError), "对照组仍被拦着"
     finally:
         _s2.close()
+    assert surrogate.calls == [("127.0.0.1", 1), ("93.184.216.34", 80)]
+
+
+def test_conftest_pytest_configure_blocks_external_transport_before_tests():
+    """初始化期阻断：导入 tests.conftest 并调用 pytest_configure 后即拦下非回环连接."""
+    _script = textwrap.dedent('''
+        import socket, sys
+        sys.path.insert(0, r"{root}")
+        import tests.conftest as cf
+        from tools.probe_isolation import ProbeIsolationError
+        cf.pytest_configure(None)
+        try:
+            try:
+                socket.socket().connect(("93.184.216.34", 80))
+                raise AssertionError("初始化期未阻断外网连接")
+            except ProbeIsolationError:
+                print("BLOCKED_AT_INIT")
+        finally:
+            cf.pytest_unconfigure(None)
+    ''').format(root=str(_ROOT))
+    _r = subprocess.run([sys.executable, "-c", _script], capture_output=True, text=True,
+                        encoding="utf-8", errors="replace", cwd=str(_ROOT))
+    assert _r.returncode == 0, (_r.stdout[-300:], _r.stderr[-300:])
+    assert "BLOCKED_AT_INIT" in _r.stdout
 
 
 def test_a_fresh_process_importing_main_binds_the_isolated_log(tmp_path):

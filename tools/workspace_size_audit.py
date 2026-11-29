@@ -14,7 +14,6 @@
 """
 from __future__ import annotations
 
-import argparse
 import datetime as _dt
 import hashlib
 import json
@@ -27,6 +26,13 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
+
+from shared.json_io import ReportWriter, StandardCliTool  # noqa: E402
+from shared.test_scratch import (  # noqa: E402
+    DEFAULT_T2_TTL_HOURS,
+    check_repo_hygiene,
+    discover_workspace_candidates,
+)
 
 #: 膨胀源分类（B1–B5）——路径前缀/片段 → 类别。
 B1_PREFIXES = tuple("output_step01_%s_20261105" % s for s in (
@@ -347,26 +353,162 @@ def _markdown(report: dict) -> str:
     return "\n".join(out)
 
 
-def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(description=__doc__)
+def _discovery_markdown(report: dict) -> str:
+    summary = report.get("summary") or {}
+    out = [
+        "# 工作区动态临时物盘点（只读）",
+        "",
+        "- 根目录：`%s`" % report.get("root"),
+        "- T2 过期窗口：**%.1f 小时**" % float(report.get("t2_ttl_hours", DEFAULT_T2_TTL_HOURS)),
+        "",
+        "| 分级 | 对象数 | 体积 | 文件数 | 样例前缀 |",
+        "|---|---:|---:|---:|---|",
+    ]
+    for tier in ("T0", "T1", "T2", "T3"):
+        row = summary.get(tier) or {}
+        samples = ", ".join(f"`{s}`" for s in (row.get("sample_prefixes") or [])[:3]) or "—"
+        out.append("| %s | %d | %s | %d | %s |" % (
+            tier, int(row.get("count") or 0), _human(int(row.get("bytes") or 0)),
+            int(row.get("files") or 0), samples,
+        ))
+    out.append("")
+    return "\n".join(out)
+
+
+def _hygiene_markdown(report: dict) -> str:
+    rows = []
+    for chk in report.get("checks") or []:
+        detail = chk.get("count", len(chk.get("items") or []))
+        rows.append((chk.get("id"), "PASS" if chk.get("ok") else "FAIL", detail))
+    lines = [
+        "# 仓库文件防膨胀门禁（只读）",
+        "",
+        "- 根目录：`%s`" % report.get("root"),
+        "- 总结论：**%s**" % ("PASS" if report.get("ok") else "FAIL"),
+        "",
+        *ReportWriter.markdown_table(("检查项", "状态", "读数/异常数"), rows,
+                                     align=("---", "---", "---:")),
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _run_gates(root: Path, *, max_tools_py: int, max_docs_root_md: int,
+               stale_days: int, core_limit_mb: float) -> dict:
+    """汇总验证门禁组：仓库卫生 + 水位巡检 + ruff_gate（只读）."""
+    hygiene = check_repo_hygiene(root, max_tools_py=max_tools_py,
+                                 max_docs_root_md=max_docs_root_md)
+    thresholds = check_thresholds(root, stale_days=stale_days,
+                                  core_limit_bytes=int(core_limit_mb * 1024 * 1024))
+    from tools import ruff_gate
+    try:
+        current = ruff_gate.to_counter(ruff_gate.run_ruff())
+        added, _removed = ruff_gate.compare(current, ruff_gate.load_baseline())
+        ruff_ok = not added
+        ruff_detail = {"ok": ruff_ok, "added": len(added)}
+    except Exception as exc:
+        ruff_ok = False
+        ruff_detail = {"ok": False, "error": str(exc)}
+    overall = bool(hygiene["ok"] and thresholds["ok"] and ruff_ok)
+    return {
+        "schema": "workspace.gates/1",
+        "root": str(root),
+        "ok": overall,
+        "hygiene": hygiene,
+        "thresholds": thresholds,
+        "ruff_gate": ruff_detail,
+    }
+
+
+def _build_cli() -> StandardCliTool:
+    cli = StandardCliTool(name="workspace_size_audit", description=__doc__)
+    ap = cli.parser
     ap.add_argument("--root", default=".", help="项目根（默认当前目录）")
     ap.add_argument("--out-dir", default="docs/step01-layered-execution/artifacts",
                     help="报告输出目录（默认 docs/.../artifacts）")
     ap.add_argument("--no-write", action="store_true", help="只打印 JSON，不写报告")
-    # 2026-11-28 O13：只读水位巡检（不删任何文件，只给清理建议）
     ap.add_argument("--check-thresholds", action="store_true",
                     help="只读阈值巡检：核心代码体积/过期 .tmp 目录/重复大文件/snapshots 堆积"
                          "；有越界项退出码 1")
+    ap.add_argument("--discover-temp", action="store_true",
+                    help="H0 动态只读临时物发现（T0–T3 分类，不写死临时文件名）")
+    ap.add_argument("--check-hygiene", action="store_true",
+                    help="H2 防文件膨胀与卫生硬门禁（只读；违规退出码 1）")
+    ap.add_argument("--gates", action="store_true",
+                    help="汇总运行卫生/水位/ruff 门禁（只读）")
     ap.add_argument("--stale-days", type=int, default=STALE_DAYS,
                     help="`.tmp/` 子目录超过多少天算过期（默认 %d）" % STALE_DAYS)
     ap.add_argument("--core-limit-mb", type=float, default=CORE_RED_LINE_MB,
                     help="核心代码区红线（MB，默认 %.0f）" % CORE_RED_LINE_MB)
-    # 报告名里的日期戳**不再写死**：写死会让第二天重跑覆盖同一份文件、
-    # 让"最新体检"变成"某一天的体检"，也让回归无法断言产出文件名。
+    ap.add_argument("--t2-ttl-hours", type=float, default=DEFAULT_T2_TTL_HOURS,
+                    help="T2 过期运行产物保留窗口（小时，默认 %.0f）" % DEFAULT_T2_TTL_HOURS)
+    ap.add_argument("--exclude-root", action="append", default=None,
+                    help="盘点时排除的受保护目录/活动 worktree（可重复）")
+    ap.add_argument("--include-system-temp", action="store_true",
+                    help="同时盘点系统 %%TEMP%%/pytest-of-<user>")
+    ap.add_argument("--max-tools-py", type=int, default=55,
+                    help="tools/ 顶层 .py 棘轮上限（默认 55）")
+    ap.add_argument("--max-docs-root-md", type=int, default=37,
+                    help="docs/ 根目录受控 .md 棘轮上限（默认 37）")
     ap.add_argument("--stamp", default=_dt.date.today().isoformat(),
                     help="报告文件名日期戳，默认今天（YYYY-MM-DD）")
-    args = ap.parse_args(argv)
+    return cli
+
+
+_SUBCOMMAND_ALIASES = {
+    "audit": [],
+    "thresholds": ["--check-thresholds"],
+    "discover": ["--discover-temp"],
+    "hygiene": ["--check-hygiene"],
+    "gates": ["--gates"],
+}
+
+
+def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    if raw_argv and raw_argv[0] == "cleanup":
+        from tools import cleanup_test_artifacts
+        return cleanup_test_artifacts.main(raw_argv[1:])
+    if raw_argv and raw_argv[0] in _SUBCOMMAND_ALIASES:
+        raw_argv = _SUBCOMMAND_ALIASES[raw_argv[0]] + raw_argv[1:]
+
+    cli = _build_cli()
+    args = cli.parser.parse_args(raw_argv)
     root = Path(args.root).resolve()
+    fmt = "markdown" if args.markdown else "json"
+    dry_run = bool(args.dry_run or args.no_write)
+
+    if args.discover_temp:
+        report = discover_workspace_candidates(
+            root,
+            t2_ttl_hours=float(args.t2_ttl_hours),
+            exclude_roots=args.exclude_root,
+            include_system_pytest_tmp=bool(args.include_system_temp),
+        )
+        ReportWriter.emit(report, fmt=fmt, markdown_fn=_discovery_markdown,
+                          output_path=args.output, dry_run=dry_run)
+        return 0
+
+    if args.check_hygiene:
+        report = check_repo_hygiene(
+            root,
+            max_tools_py=int(args.max_tools_py),
+            max_docs_root_md=int(args.max_docs_root_md),
+        )
+        ReportWriter.emit(report, fmt=fmt, markdown_fn=_hygiene_markdown,
+                          output_path=args.output, dry_run=dry_run)
+        return 0 if report["ok"] else 1
+
+    if args.gates:
+        report = _run_gates(
+            root, max_tools_py=int(args.max_tools_py),
+            max_docs_root_md=int(args.max_docs_root_md),
+            stale_days=max(0, int(args.stale_days)),
+            core_limit_mb=float(args.core_limit_mb),
+        )
+        ReportWriter.emit(report, fmt="json", output_path=args.output, dry_run=dry_run)
+        return 0 if report["ok"] else 1
+
     if args.check_thresholds:
         report = check_thresholds(root, stale_days=max(0, int(args.stale_days)),
                                   core_limit_bytes=int(args.core_limit_mb * 1024 * 1024))
@@ -374,9 +516,10 @@ def main(argv: list[str] | None = None) -> int:
         for item in report["suggestions"]:
             print("[建议] %s" % item)
         return 0 if report["ok"] else 1
+
     report = audit(root)
     payload = json.dumps(report, ensure_ascii=False, indent=1)
-    if args.no_write:
+    if args.no_write or args.dry_run:
         print(payload)
         return 0
     out_dir = Path(args.out_dir)
@@ -384,10 +527,10 @@ def main(argv: list[str] | None = None) -> int:
         out_dir = _ROOT / out_dir
     out_dir.mkdir(parents=True, exist_ok=True)
     stamp = args.stamp
-    (out_dir / ("workspace-size-audit-%s.json" % stamp)).write_text(
-        payload, encoding="utf-8")
-    (out_dir / ("workspace-size-audit-%s.md" % stamp)).write_text(
-        _markdown(report), encoding="utf-8")
+    ReportWriter.write_json(out_dir / ("workspace-size-audit-%s.json" % stamp),
+                            report, indent=1)
+    ReportWriter.write_markdown(out_dir / ("workspace-size-audit-%s.md" % stamp),
+                                _markdown(report))
     print("total: %s / %d files" % (_human(report["total"]["bytes"]),
                                     report["total"]["files"]))
     print("report: %s" % (out_dir / ("workspace-size-audit-%s.md" % stamp)))

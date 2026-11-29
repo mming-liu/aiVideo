@@ -21,11 +21,20 @@
 """
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import json
 import os
+import re
 import shutil
+import stat
+import subprocess
 import time
+import uuid
+import zipfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any, Iterable
 
 #: 测试侧按 PID 命名的隔离根前缀（见 tests/enhancements/test_motion_*.py）。
 STALE_TMP_PREFIXES = ("motion_revise_", "motion_cli_", "motion_fixtures_")
@@ -334,16 +343,21 @@ def remove_tree(path, *, permanent: bool) -> tuple[bool, str]:
     """删除一个目录树；返回 `(ok, method_or_reason)`.
 
     `permanent=False` 走回收站（可逆）；不可用时**不**回退到永久删除。
-    任何异常都返回失败，由调用方保留现场。
+    任何异常都返回失败，由调用方保留现场。遇 symlink/junction/reparse 直接拒收。
     """
     target = Path(path)
+    if is_reparse_or_link(target):
+        return False, "reparse_or_symlink_refused"
     if not target.exists():
         return True, "absent"
     if not permanent:
         return (True, "recycled") if send_to_recycle(target) else (
             False, "recycle_unavailable")
     try:
-        shutil.rmtree(target, ignore_errors=True)
+        if target.is_file():
+            target.unlink()
+        else:
+            shutil.rmtree(target, ignore_errors=True)
         return (not target.exists()), "removed"
     except BaseException as exc:                      # noqa: BLE001 - 守卫可能抛 SystemExit
         return False, "remove_failed: %s" % exc
@@ -359,3 +373,1200 @@ def plan_to_dict(plan: dict) -> dict:
         else:
             out[key] = value
     return out
+
+
+# ---------------------------------------------------------------------------
+# H0 / H1 / H2 / H3：统一生命周期、完整性守卫、动态盘点、清单绑定清理与卫生门禁
+# ---------------------------------------------------------------------------
+DEFAULT_T2_TTL_HOURS = 168.0  # 7 天（2026-11-29 H3 口径）
+SCHEMA_SCRATCH_META = "workspace.scratch_meta/1"
+SCHEMA_TEMP_PRUNE = "workspace.temp_prune/1"
+SCHEMA_INTEGRITY_SNAPSHOT = "workspace.integrity/1"
+SCHEMA_INTEGRITY_VERIFY = "workspace.integrity_verify/1"
+SCHEMA_TEMP_DISCOVERY = "workspace.temp_discovery/1"
+SCHEMA_CLEANUP_MANIFEST = "workspace.cleanup/1"
+SCHEMA_CLEANUP_RECEIPT = "workspace.cleanup.receipt/1"
+SCHEMA_REPO_HYGIENE = "workspace.hygiene/1"
+
+#: 不可自动清理的受保护根/相对前缀（T0 基础集；动态解析再叠加 git/worktree/env）。
+_STATIC_T0_NAMES = (
+    ".git",
+    "baselines",
+    ".dsh",
+    ".p1a_exp",
+    "docs",
+    "tests_local",
+    "references",
+    "reference_skills",
+    "skills",
+    "tools/motion_runtime/node_modules",
+    "tools/motion_runtime/.browsers",
+    ".venv",
+    "venv",
+    ".conda",
+)
+_CREDENTIAL_FILENAMES = (".env", ".env.content", ".mcp.json", "KICKOFF.json", "skills-lock.json")
+_CREDENTIAL_PREFIXES = (".env.keys",)
+
+#: T1 纯可再生运行缓存目录/后缀（按属性动态识别，不写死具体任务名）。
+_CACHE_DIR_NAMES = frozenset({"__pycache__", ".pytest_cache", ".ruff_cache", ".mypy_cache", ".hypothesis"})
+_CACHE_DIR_SUFFIXES = (".egg-info",)
+_CACHE_FILE_SUFFIXES = (".pyc", ".pyo")
+
+#: T2 已知测试/运行临时根或临时产物属性特征（不写死单次运行文件夹名）。
+_TEMP_ROOT_NAMES = frozenset({".pytest_tmp", ".tmp"})
+_TEMP_FILE_SUFFIXES = (".log", ".xml", ".tmp", ".bak", ".orig", ".rej")
+
+#: H2 防膨胀核心代码目录（不得出现未跟踪残留临时文件）。
+_CORE_CODE_DIRS = (
+    "shared", "step01_script_gen", "step02a_frame_gen", "step02b_video_gen",
+    "step02_video_gen", "step03_tts_audio", "step04_merge", "tts", "vimax",
+    "_text_gen", "_image_gen", "_video_gen", "tests",
+)
+_STRAY_SUFFIXES = (".tmp", ".bak", ".log", ".xml", ".orig", ".rej")
+_DATED_ADHOC_PY_RE = re.compile(r".*_20\d{6}\.py$|.*_20\d{2}_\d{2}_\d{2}\.py$")
+_REPARSE_ATTR = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x0400)
+
+
+def is_reparse_or_link(path: Path) -> bool:
+    """判断路径是否为 symlink / Windows junction / reparse point（绝不穿透或删除）."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return False
+    if stat.S_ISLNK(st.st_mode):
+        return True
+    attrs = getattr(st, "st_file_attributes", 0)
+    return bool(attrs & _REPARSE_ATTR)
+
+
+def _within(path: Path, parent: Path) -> bool:
+    try:
+        path.resolve().relative_to(parent.resolve())
+        return True
+    except (ValueError, OSError):
+        return False
+
+
+def _rel_posix(path: Path, root: Path) -> str:
+    try:
+        return path.resolve().relative_to(root.resolve()).as_posix()
+    except (ValueError, OSError):
+        try:
+            return path.relative_to(root).as_posix()
+        except ValueError:
+            return path.as_posix()
+
+
+def _sha256_file_checked(path: Path) -> tuple[str | None, dict[str, str] | None]:
+    """流式计算文件 SHA-256；读不动返回结构化错误而非吞掉."""
+    digest = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                digest.update(chunk)
+        return digest.hexdigest(), None
+    except OSError as exc:
+        return None, {"path": str(path), "kind": "file",
+                      "error": "%s: %s" % (type(exc).__name__, exc)}
+
+
+def _inspect_entry(path: Path, *, cap: int = _SIZE_SCAN_FILE_CAP) -> dict[str, Any]:
+    """统计文件或目录树的字节数、文件数、最新内容 mtime、不可读标记及是否含 reparse point."""
+    try:
+        st = os.lstat(path)
+    except OSError as exc:
+        return {"size_bytes": 0, "files": 0, "newest_mtime": 0.0,
+                "has_reparse": False, "is_dir": False, "unreadable": True,
+                "error": str(exc)}
+    if is_reparse_or_link(path):
+        return {"size_bytes": 0, "files": 0, "newest_mtime": float(st.st_mtime),
+                "has_reparse": True, "is_dir": path.is_dir(), "unreadable": False,
+                "error": ""}
+    if not stat.S_ISDIR(st.st_mode):
+        return {"size_bytes": int(st.st_size), "files": 1,
+                "newest_mtime": float(st.st_mtime), "has_reparse": False,
+                "is_dir": False, "unreadable": False, "error": ""}
+    total = 0
+    files_count = 0
+    newest = 0.0
+    has_reparse = False
+    walk_errors: list[str] = []
+
+    def _on_err(exc: OSError) -> None:
+        walk_errors.append(str(exc))
+
+    for dirpath, dirnames, filenames in os.walk(path, followlinks=False, onerror=_on_err):
+        here = Path(dirpath)
+        kept_dirs = []
+        for dname in dirnames:
+            dpath = here / dname
+            if is_reparse_or_link(dpath):
+                has_reparse = True
+                continue
+            kept_dirs.append(dname)
+        dirnames[:] = kept_dirs
+        for fname in filenames:
+            fpath = here / fname
+            if is_reparse_or_link(fpath):
+                has_reparse = True
+                continue
+            try:
+                fst = os.lstat(fpath)
+            except OSError as exc:
+                walk_errors.append(str(exc))
+                continue
+            total += int(fst.st_size)
+            files_count += 1
+            newest = max(newest, float(fst.st_mtime))
+            if files_count >= cap:
+                return {"size_bytes": total, "files": files_count,
+                        "newest_mtime": newest or float(st.st_mtime),
+                        "has_reparse": has_reparse, "is_dir": True,
+                        "unreadable": bool(walk_errors),
+                        "error": walk_errors[0] if walk_errors else ""}
+    return {"size_bytes": total, "files": files_count,
+            "newest_mtime": newest or float(st.st_mtime),
+            "has_reparse": has_reparse, "is_dir": True,
+            "unreadable": bool(walk_errors),
+            "error": walk_errors[0] if walk_errors else ""}
+
+
+def _git_output(root: Path, *args: str) -> tuple[bool, bytes]:
+    try:
+        proc = subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True, check=True, timeout=60,
+        )
+        return True, proc.stdout
+    except (OSError, subprocess.SubprocessError):
+        return False, b""
+
+
+def _is_git_repo_root(root: Path) -> bool:
+    """仅当 `root` 自身为 Git 仓库/worktree 根时返回 True，避免嵌套目录误继承外层 `.gitignore`."""
+    try:
+        resolved = Path(root).resolve()
+    except OSError:
+        return False
+    if not (resolved / ".git").exists():
+        return False
+    ok, out = _git_output(resolved, "rev-parse", "--show-toplevel")
+    if not ok:
+        return False
+    try:
+        return Path(out.decode("utf-8", "replace").strip()).resolve() == resolved
+    except OSError:
+        return False
+
+
+def _git_tracked_set(root: Path) -> set[str]:
+    if not _is_git_repo_root(root):
+        return set()
+    ok, out = _git_output(root, "ls-files", "-z")
+    if not ok:
+        return set()
+    return {p for p in out.decode("utf-8", "replace").split("\0") if p}
+
+
+def _git_status_sets(root: Path) -> tuple[bool, set[str], set[str]]:
+    """返回 `(ok, untracked_relpaths, ignored_relpaths)`（不修改工作区）."""
+    if not _is_git_repo_root(root):
+        return False, set(), set()
+    ok, out = _git_output(root, "status", "--ignored", "--porcelain=v1", "-z")
+    if not ok:
+        return False, set(), set()
+    untracked: set[str] = set()
+    ignored: set[str] = set()
+    entries = out.decode("utf-8", "replace").split("\0")
+    idx = 0
+    while idx < len(entries):
+        rec = entries[idx]
+        idx += 1
+        if len(rec) < 4:
+            continue
+        code, path_str = rec[:2], rec[3:].rstrip("/")
+        if code and code[0] in ("R", "C"):
+            idx += 1
+        if code == "??":
+            untracked.add(path_str)
+        elif code == "!!":
+            ignored.add(path_str)
+    return True, untracked, ignored
+
+
+def _git_worktree_paths(root: Path) -> list[Path]:
+    if not _is_git_repo_root(root):
+        return []
+    ok, out = _git_output(root, "worktree", "list", "--porcelain")
+    if not ok:
+        return []
+    paths: list[Path] = []
+    for line in out.decode("utf-8", "replace").splitlines():
+        if line.startswith("worktree "):
+            paths.append(Path(line[len("worktree "):].strip()).resolve())
+    return paths
+
+
+def _read_env_output_base(root: Path) -> Path:
+    """在不污染进程环境变量的前提下解析目标仓库的生效 `OUTPUT_BASE`."""
+    root = Path(root).resolve()
+    raw = ""
+    env_file = root / ".env.content"
+    if env_file.is_file():
+        try:
+            for line in env_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                k, v = stripped.split("=", 1)
+                if k.strip() == "OUTPUT_BASE":
+                    raw = v.strip().strip('"').strip("'")
+        except OSError:
+            pass
+    if not raw:
+        env_raw = os.environ.get("OUTPUT_BASE", "").strip()
+        if env_raw:
+            cand = Path(env_raw)
+            cand = (cand if cand.is_absolute() else root / cand).resolve()
+            if _within(cand, root) or root == Path(__file__).resolve().parent.parent.resolve():
+                return cand
+        return (root / "output").resolve()
+    p = Path(raw)
+    return (p if p.is_absolute() else root / p).resolve()
+
+
+class WorkspaceTempManager:
+    """受控临时目录生命周期管理器（H1：统一隔离根、作用域回收、失败留痕、TTL 清理）.
+
+    约定：事务型原子交换临时文件（`shared/json_io.py` 的 `<target>.tmp`）必须与目标
+    同卷同目录以保证 `os.replace` 原子性，不迁入本管理根。
+    """
+
+    DEFAULT_SUBDIR = ".tmp/managed"
+    META_FILENAME = ".scratch_meta.json"
+    DEFAULT_TTL_HOURS = DEFAULT_T2_TTL_HOURS
+
+    def __init__(self, root: Path | str | None = None,
+                 *, default_ttl_hours: float = DEFAULT_TTL_HOURS) -> None:
+        base = Path(root) if root is not None else (
+            Path(__file__).resolve().parent.parent / self.DEFAULT_SUBDIR)
+        self.root = base.resolve()
+        self.default_ttl_hours = float(default_ttl_hours)
+
+    def _meta_path(self, run_dir: Path) -> Path:
+        return run_dir / self.META_FILENAME
+
+    def allocate(self, label: str, *, run_id: str | None = None,
+                 ttl_hours: float | None = None,
+                 keep_on_failure: bool = True) -> Path:
+        """在受控临时根下申请一个带运行身份与元数据的新临时目录."""
+        safe_label = re.sub(r"[^A-Za-z0-9._-]+", "_", str(label or "run")).strip("_") or "run"
+        rid = str(run_id or f"{time.strftime('%Y%m%d_%H%M%S')}_{uuid.uuid4().hex[:6]}")
+        run_dir = self.root / f"{safe_label}_{rid}_{os.getpid()}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        meta = {
+            "schema": SCHEMA_SCRATCH_META,
+            "run_id": rid,
+            "label": safe_label,
+            "pid": os.getpid(),
+            "created_at": time.time(),
+            "ttl_hours": float(self.default_ttl_hours if ttl_hours is None else ttl_hours),
+            "keep_on_failure": bool(keep_on_failure),
+            "status": "active",
+        }
+        from shared.json_io import atomic_dump_json
+        atomic_dump_json(self._meta_path(run_dir), meta, ensure_ascii=False, indent=2)
+        return run_dir
+
+    @contextlib.contextmanager
+    def scoped(self, label: str, *, run_id: str | None = None,
+               ttl_hours: float | None = None, keep_on_failure: bool = True,
+               keep: bool = False):
+        """上下文管理：正常退出自动回收；异常退出按 `keep_on_failure` 保留排障或回收."""
+        run_dir = self.allocate(label, run_id=run_id, ttl_hours=ttl_hours,
+                                keep_on_failure=keep_on_failure)
+        failed = False
+        try:
+            yield run_dir
+        except BaseException as exc:
+            failed = True
+            if keep_on_failure:
+                self._mark_failed(run_dir, exc)
+            else:
+                self._cleanup_dir(run_dir, keep=keep)
+            raise
+        if not failed:
+            self._cleanup_dir(run_dir, keep=keep)
+
+    def _mark_failed(self, run_dir: Path, exc: BaseException) -> None:
+        meta_path = self._meta_path(run_dir)
+        from shared.json_io import atomic_dump_json, safe_read_json
+        meta, _ = safe_read_json(meta_path, expected_type=dict, default={})
+        if not isinstance(meta, dict):
+            meta = {"schema": SCHEMA_SCRATCH_META}
+        meta.update({
+            "status": "failed",
+            "error_type": type(exc).__name__,
+            "failed_at": time.time(),
+        })
+        try:
+            atomic_dump_json(meta_path, meta, ensure_ascii=False, indent=2)
+        except OSError:
+            pass
+
+    @staticmethod
+    def _cleanup_dir(run_dir: Path, *, keep: bool) -> None:
+        if keep or has_keep_marker(run_dir) or is_reparse_or_link(run_dir):
+            return
+        remove_tree(run_dir, permanent=True)
+
+    def prune_expired(self, *, ttl_hours: float | None = None,
+                      dry_run: bool = True, now: float | None = None) -> dict[str, Any]:
+        """按 TTL 清理过期临时运行目录；默认 `dry_run=True` 只盘点不删除."""
+        now_ts = float(time.time() if now is None else now)
+        reap: list[dict[str, Any]] = []
+        keep: list[dict[str, Any]] = []
+        active: list[dict[str, Any]] = []
+        if not self.root.is_dir():
+            return {"schema": SCHEMA_TEMP_PRUNE, "root": str(self.root), "dry_run": bool(dry_run),
+                    "reap": [], "keep": [], "active": [], "removed": 0, "freed_bytes": 0, "failed": []}
+        from shared.json_io import safe_read_json
+        for child in sorted(self.root.iterdir()):
+            if is_reparse_or_link(child):
+                keep.append({"path": str(child), "reason": "reparse_or_symlink"})
+                continue
+            if not child.is_dir():
+                continue
+            if has_keep_marker(child):
+                keep.append({"path": str(child), "reason": "keep_sentinel"})
+                continue
+            meta, _ = safe_read_json(self._meta_path(child), expected_type=dict, default=None)
+            pid = int(meta["pid"]) if isinstance(meta, dict) and isinstance(meta.get("pid"), int) else None
+            if pid is not None and (pid == os.getpid() or pid_is_alive(pid)):
+                active.append({"path": str(child), "pid": pid, "reason": "alive"})
+                continue
+            info = _inspect_entry(child)
+            if info["has_reparse"]:
+                keep.append({"path": str(child), "reason": "reparse_descendant"})
+                continue
+            effective_ttl = float(ttl_hours) if ttl_hours is not None else float(
+                meta.get("ttl_hours", self.default_ttl_hours) if isinstance(meta, dict) else self.default_ttl_hours
+            )
+            age_sec = max(0.0, now_ts - float(info["newest_mtime"] or 0.0))
+            row = {"path": str(child), "size_bytes": info["size_bytes"], "files": info["files"],
+                   "age_hours": round(age_sec / 3600.0, 2), "ttl_hours": effective_ttl}
+            if age_sec >= effective_ttl * 3600.0:
+                reap.append(row)
+            else:
+                keep.append({**row, "reason": "within_ttl"})
+        removed = 0
+        freed = 0
+        failed: list[dict[str, str]] = []
+        if not dry_run:
+            for item in reap:
+                ok, reason = remove_tree(item["path"], permanent=True)
+                if ok:
+                    removed += 1
+                    freed += int(item["size_bytes"])
+                else:
+                    failed.append({"path": item["path"], "reason": reason})
+        return {
+            "schema": SCHEMA_TEMP_PRUNE,
+            "root": str(self.root),
+            "dry_run": bool(dry_run),
+            "reap": reap,
+            "keep": keep,
+            "active": active,
+            "removed": removed,
+            "freed_bytes": freed,
+            "failed": failed,
+        }
+
+
+class IntegrityGuard:
+    """完整性保护快照与核验器（H1 + H3 清理前后保护区零变动双检）."""
+
+    @staticmethod
+    def _entry_key(path: Path, base_root: Path | None) -> str:
+        if base_root is not None and _within(path, base_root):
+            return _rel_posix(path, base_root)
+        return str(path.resolve())
+
+    @classmethod
+    def snapshot(cls, targets: Iterable[Path | str], *,
+                 exclude: Iterable[Path | str] | None = None,
+                 base_root: Path | str | None = None) -> dict[str, Any]:
+        """冻结给定文件/目录集合的逐文件 SHA-256、大小与 mtime."""
+        root_p = Path(base_root).resolve() if base_root is not None else None
+        excluded = [Path(e).resolve() for e in (exclude or ())]
+        entries: dict[str, dict[str, Any]] = {}
+        unreadable: list[dict[str, str]] = []
+        recorded_roots: list[str] = []
+
+        def _is_excluded(p: Path) -> bool:
+            return any(_within(p, ex) for ex in excluded)
+
+        def _record_file(fpath: Path) -> None:
+            if _is_excluded(fpath) or is_reparse_or_link(fpath):
+                return
+            key = cls._entry_key(fpath, root_p)
+            digest, err = _sha256_file_checked(fpath)
+            if err is not None:
+                unreadable.append(err)
+                return
+            try:
+                st = os.lstat(fpath)
+                entries[key] = {"path": str(fpath.resolve()), "size": int(st.st_size),
+                                "mtime": float(st.st_mtime), "sha256": digest}
+            except OSError as exc:
+                unreadable.append({"path": str(fpath), "kind": "file",
+                                   "error": "%s: %s" % (type(exc).__name__, exc)})
+
+        for raw in targets:
+            target = Path(raw)
+            if is_reparse_or_link(target) or _is_excluded(target):
+                continue
+            try:
+                exists = target.exists()
+            except OSError as exc:
+                unreadable.append({"path": str(target), "kind": "path",
+                                   "error": "%s: %s" % (type(exc).__name__, exc)})
+                continue
+            if not exists:
+                continue
+            if target.is_file():
+                _record_file(target)
+                continue
+            if target.is_dir():
+                recorded_roots.append(cls._entry_key(target, root_p))
+                for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+                    here = Path(dirpath)
+                    dirnames[:] = sorted(
+                        d for d in dirnames
+                        if not is_reparse_or_link(here / d) and not _is_excluded(here / d)
+                    )
+                    for fname in sorted(filenames):
+                        _record_file(here / fname)
+        canonical = json.dumps(entries, sort_keys=True, ensure_ascii=False).encode("utf-8")
+        return {
+            "schema": SCHEMA_INTEGRITY_SNAPSHOT,
+            "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "base_root": str(root_p) if root_p is not None else "",
+            "roots": sorted(set(recorded_roots)),
+            "exclude": [str(e) for e in excluded],
+            "file_count": len(entries),
+            "total_bytes": sum(int(v["size"]) for v in entries.values()),
+            "entries": entries,
+            "unreadable": unreadable,
+            "snapshot_sha256": hashlib.sha256(canonical).hexdigest(),
+        }
+
+    @staticmethod
+    def save(snapshot_data: dict[str, Any], out_path: Path | str) -> Path:
+        from shared.json_io import atomic_dump_json
+        target = Path(out_path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        atomic_dump_json(target, snapshot_data, ensure_ascii=False, indent=2)
+        return target
+
+    @classmethod
+    def verify(cls, snapshot_or_path: dict[str, Any] | Path | str,
+               *, base_root: Path | str | None = None) -> dict[str, Any]:
+        """核验当前磁盘状态是否与冻结快照一致；任何缺失/新增/篡改/不可读均判 `ok=False`."""
+        if isinstance(snapshot_or_path, (str, Path)):
+            from shared.json_io import safe_read_json
+            snap, warnings = safe_read_json(snapshot_or_path, expected_type=dict, default=None)
+            if snap is None:
+                return {"schema": SCHEMA_INTEGRITY_VERIFY, "ok": False,
+                        "error": "; ".join(warnings) or "快照不可读",
+                        "unchanged_count": 0, "changed": [], "added": [],
+                        "removed": [], "unreadable": []}
+        else:
+            snap = snapshot_or_path
+        root_str = str(snap.get("base_root") or "")
+        root_p = Path(base_root).resolve() if base_root is not None else (
+            Path(root_str).resolve() if root_str else None)
+        old_entries: dict[str, dict[str, Any]] = dict(snap.get("entries") or {})
+        targets: list[Path] = []
+        for r in snap.get("roots") or []:
+            rp = Path(r)
+            targets.append(rp if rp.is_absolute() or root_p is None else (root_p / rp))
+        for k, meta in old_entries.items():
+            p = Path(meta.get("path") or k)
+            if not p.is_absolute() and root_p is not None:
+                p = root_p / p
+            if not any(_within(p, t) for t in targets):
+                targets.append(p)
+        current = cls.snapshot(targets, exclude=snap.get("exclude") or (), base_root=root_p)
+        cur_entries = current["entries"]
+        unreadable = list(snap.get("unreadable") or []) + list(current.get("unreadable") or [])
+        unreadable_paths = {u["path"] for u in unreadable if isinstance(u, dict) and "path" in u}
+        changed: list[dict[str, Any]] = []
+        removed: list[str] = []
+        added: list[str] = []
+        unchanged = 0
+        for key, old_meta in sorted(old_entries.items()):
+            old_path = str(old_meta.get("path") or "")
+            if old_path in unreadable_paths:
+                continue
+            cur_meta = cur_entries.get(key)
+            if cur_meta is None:
+                removed.append(key)
+            elif cur_meta["sha256"] != old_meta["sha256"]:
+                changed.append({"key": key, "old_sha256": old_meta["sha256"],
+                                "new_sha256": cur_meta["sha256"]})
+            else:
+                unchanged += 1
+        for key in sorted(cur_entries):
+            if key not in old_entries:
+                added.append(key)
+        ok = not (changed or added or removed or unreadable)
+        return {
+            "schema": SCHEMA_INTEGRITY_VERIFY,
+            "ok": ok,
+            "unchanged_count": unchanged,
+            "changed": changed,
+            "added": added,
+            "removed": removed,
+            "unreadable": unreadable,
+            "snapshot_sha256": snap.get("snapshot_sha256", ""),
+        }
+
+
+def resolve_protected_spec(root: Path, *, extra_protected: Iterable[Path | str] | None = None,
+                           exclude_roots: Iterable[Path | str] | None = None) -> dict[str, Any]:
+    """动态解析工作区 T0 绝对保护集合与活动 worktree 信息（不写死临时文件名）."""
+    root = Path(root).resolve()
+    protected: list[Path] = []
+    for rel in _STATIC_T0_NAMES:
+        p = (root / rel).resolve()
+        if p.exists():
+            protected.append(p)
+    out_base = _read_env_output_base(root)
+    if out_base.exists():
+        protected.append(out_base)
+    default_out = (root / "output").resolve()
+    if default_out.exists() and default_out != out_base:
+        protected.append(default_out)
+    for fname in _CREDENTIAL_FILENAMES:
+        p = (root / fname).resolve()
+        if p.exists():
+            protected.append(p)
+    for child in root.iterdir() if root.is_dir() else ():
+        if child.name.startswith(_CREDENTIAL_PREFIXES):
+            protected.append(child.resolve())
+    excluded = [Path(x).resolve() for x in (exclude_roots or ())]
+    for item in extra_protected or ():
+        p = Path(item).resolve()
+        if p.exists():
+            protected.append(p)
+    worktrees = _git_worktree_paths(root)
+    secondary_worktrees = [
+        wt for wt in worktrees
+        if wt != root and not any(_within(wt, ex) for ex in excluded) and _within(wt, root)
+    ]
+    for ex in excluded:
+        if ex.exists():
+            protected.append(ex)
+    return {
+        "root": root,
+        "output_base": out_base,
+        "protected_paths": sorted(set(protected), key=str),
+        "excluded_roots": sorted(set(excluded), key=str),
+        "secondary_worktrees": sorted(set(secondary_worktrees), key=str),
+    }
+
+
+def _contains_protected_or_reparse(path: Path, protected_paths: list[Path]) -> tuple[bool, str]:
+    """检查候选子树内部是否夹带受保护子项、`.keep`/`KEEP` 或 symlink/junction."""
+    resolved = path.resolve()
+    for prot in protected_paths:
+        if resolved == prot or _within(resolved, prot):
+            return True, "protected_path"
+        if _within(prot, resolved):
+            return True, "contains_protected_descendant"
+    if is_reparse_or_link(path):
+        return True, "reparse_or_symlink"
+    if path.is_dir():
+        if has_keep_marker(path):
+            return True, "keep_sentinel"
+        seen = 0
+        for dirpath, dirnames, filenames in os.walk(path, followlinks=False):
+            here = Path(dirpath)
+            if any(name in KEEP_MARKERS for name in filenames):
+                return True, "keep_sentinel_descendant"
+            for dname in dirnames:
+                if is_reparse_or_link(here / dname):
+                    return True, "reparse_descendant"
+            for fname in filenames:
+                if is_reparse_or_link(here / fname):
+                    return True, "reparse_descendant"
+                seen += 1
+                if seen >= _SIZE_SCAN_FILE_CAP:
+                    return False, ""
+    return False, ""
+
+
+def _is_cache_entry(path: Path) -> bool:
+    name = path.name
+    if path.is_dir():
+        return name in _CACHE_DIR_NAMES or any(name.endswith(s) for s in _CACHE_DIR_SUFFIXES)
+    return name.endswith(_CACHE_FILE_SUFFIXES)
+
+
+def _is_temp_runtime_entry(path: Path, rel: str, *, in_temp_root: bool,
+                           ignored_roots: set[str]) -> tuple[bool, str]:
+    """按属性动态判断是否为运行临时产物（不硬编码任何任务/小说名）."""
+    name = path.name
+    if path.is_dir():
+        parsed = parse_pid_root(name)
+        if parsed is not None:
+            _prefix, pid = parsed
+            if pid == os.getpid() or pid_is_alive(pid):
+                return False, "active_pid"
+            return True, "exited_pid_scratch"
+        if (path / WorkspaceTempManager.META_FILENAME).is_file():
+            return True, "managed_scratch"
+        if name.startswith("pytest-"):
+            return True, "pytest_session_scratch"
+        info = _inspect_entry(path)
+        if info["files"] == 0 and (in_temp_root or rel in ignored_roots):
+            return True, "empty_ignored_dir"
+        if in_temp_root:
+            return True, "ignored_temp_subdir"
+        return False, "mixed_or_unknown_dir"
+    if in_temp_root or name.endswith(_TEMP_FILE_SUFFIXES):
+        return True, "temp_artifact_file"
+    return False, "unknown_file"
+
+
+def discover_workspace_candidates(
+    root: Path | str,
+    *,
+    t2_ttl_hours: float = DEFAULT_T2_TTL_HOURS,
+    extra_protected: Iterable[Path | str] | None = None,
+    exclude_roots: Iterable[Path | str] | None = None,
+    include_system_pytest_tmp: bool = False,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """H0/H3 动态盘点：不硬编码临时文件名，结合 Git 状态与文件系统特征输出 T0–T3 分级."""
+    root_p = Path(root).resolve()
+    now_ts = float(time.time() if now is None else now)
+    ttl_sec = max(0.0, float(t2_ttl_hours)) * 3600.0
+    spec = resolve_protected_spec(root_p, extra_protected=extra_protected,
+                                  exclude_roots=exclude_roots)
+    protected_paths = spec["protected_paths"]
+    secondary_wts = set(spec["secondary_worktrees"])
+    tracked = _git_tracked_set(root_p)
+    git_status_ok, untracked_git, ignored_git = _git_status_sets(root_p)
+
+    items: dict[str, list[dict[str, Any]]] = {"T0": [], "T1": [], "T2": [], "T3": []}
+    source_stats = {
+        "git_tracked": {"files": len(tracked)},
+        "git_ignored": {"entries": len(ignored_git)},
+        "git_untracked": {"entries": len(untracked_git)},
+    }
+
+    def _add_item(tier: str, path: Path, *, category: str, reason: str,
+                  source: str, info: dict[str, Any] | None = None,
+                  cap: int = _SIZE_SCAN_FILE_CAP) -> None:
+        meta = info if info is not None else _inspect_entry(path, cap=cap)
+        rel = _rel_posix(path, root_p)
+        age_hours = round(max(0.0, now_ts - meta["newest_mtime"]) / 3600.0, 2) if meta["newest_mtime"] else 0.0
+        items[tier].append({
+            "path": str(path.resolve()),
+            "relpath": rel,
+            "tier": tier,
+            "category": category,
+            "reason": reason,
+            "source": source,
+            "is_dir": bool(meta["is_dir"]),
+            "size_bytes": int(meta["size_bytes"]),
+            "files": int(meta["files"]),
+            "newest_mtime": float(meta["newest_mtime"]),
+            "age_hours": age_hours,
+        })
+
+    # 记录 T0 保护根摘要（重型依赖/仓库元数据仅做轻量上限采样，避免盘点卡顿）
+    for prot in protected_paths:
+        if any(_within(prot, ex) for ex in spec["excluded_roots"]):
+            reason = "active_worktree_or_excluded"
+        elif prot == spec["output_base"] or prot == (root_p / "output").resolve():
+            reason = "production_output"
+        elif prot.name in _CREDENTIAL_FILENAMES or prot.name.startswith(_CREDENTIAL_PREFIXES):
+            reason = "credentials_or_config"
+        else:
+            reason = "protected_evidence_or_runtime"
+        t0_cap = 5000 if prot.name in (".git", "node_modules", ".browsers", ".venv", "venv", ".conda") else _SIZE_SCAN_FILE_CAP
+        _add_item("T0", prot, category="protected", reason=reason, source="policy", cap=t0_cap)
+
+    visited: set[Path] = set()
+
+    def _classify_node(node: Path, *, source: str, in_temp_root: bool = False) -> None:
+        resolved = node.resolve()
+        if resolved in visited:
+            return
+        if any(resolved == p or _within(resolved, p) for p in protected_paths):
+            return
+        if resolved in secondary_wts:
+            visited.add(resolved)
+            _add_item("T3", resolved, category="registered_worktree",
+                      reason="superseded_registered_git_worktree_requires_manual_git_worktree_remove",
+                      source=source)
+            return
+        contains_secondary_wt = any(_within(wt, resolved) for wt in secondary_wts)
+        bad_prot, prot_reason = _contains_protected_or_reparse(resolved, protected_paths)
+        if bad_prot and prot_reason in ("protected_path", "reparse_or_symlink", "reparse_descendant",
+                                         "keep_sentinel", "keep_sentinel_descendant"):
+            visited.add(resolved)
+            _add_item("T0", resolved, category="protected_guard", reason=prot_reason, source=source)
+            return
+        if _is_cache_entry(resolved) and not bad_prot and not contains_secondary_wt:
+            visited.add(resolved)
+            _add_item("T1", resolved, category="regenerable_cache", reason="cache_attribute", source=source)
+            return
+        if resolved.is_dir() and (resolved.name in _TEMP_ROOT_NAMES or bad_prot or contains_secondary_wt):
+            # 递归展开 .tmp / .pytest_tmp 或含受保护后代/工作树的容器，避免误删有效子项
+            try:
+                children = sorted(resolved.iterdir())
+            except OSError:
+                return
+            for child in children:
+                _classify_node(child, source=source,
+                               in_temp_root=in_temp_root or (resolved.name in _TEMP_ROOT_NAMES))
+            return
+        is_temp, temp_reason = _is_temp_runtime_entry(
+            resolved, _rel_posix(resolved, root_p),
+            in_temp_root=in_temp_root, ignored_roots=ignored_git,
+        )
+        if temp_reason == "active_pid":
+            visited.add(resolved)
+            _add_item("T0", resolved, category="active_process_scratch", reason="live_pid", source=source)
+            return
+        info = _inspect_entry(resolved)
+        visited.add(resolved)
+        if info.get("unreadable"):
+            _add_item("T3", resolved, category="unreadable_access_denied",
+                      reason="unreadable_or_permission_denied", source=source, info=info)
+            return
+        if source == "git_ignored" and is_temp and not bad_prot and not info["has_reparse"]:
+            age = max(0.0, now_ts - float(info["newest_mtime"] or 0.0))
+            if age >= ttl_sec:
+                _add_item("T2", resolved, category="expired_runtime_artifact",
+                          reason=temp_reason, source=source, info=info)
+                return
+            _add_item("T3", resolved, category="recent_temp_artifact",
+                      reason=f"within_ttl_{t2_ttl_hours}h:{temp_reason}", source=source, info=info)
+            return
+        _add_item("T3", resolved,
+                  category="untracked_unknown" if source == "git_untracked" else "ignored_unknown",
+                  reason=temp_reason if not bad_prot else prot_reason,
+                  source=source, info=info)
+
+    # 1) 扫描 Git 标记的 ignored 与 untracked 入口（非有效 git 仓库退化为按目录属性扫描顶层）
+    if git_status_ok:
+        for rel in sorted(ignored_git):
+            _classify_node(root_p / rel, source="git_ignored")
+        for rel in sorted(untracked_git):
+            _classify_node(root_p / rel, source="git_untracked")
+    else:
+        for child in sorted(root_p.iterdir()) if root_p.is_dir() else ():
+            src = "git_ignored" if child.name in _TEMP_ROOT_NAMES else "git_untracked"
+            _classify_node(child, source=src, in_temp_root=child.name in _TEMP_ROOT_NAMES)
+
+    # 2) 动态扫描工作区内隐藏的再生缓存（即使尚未在 git status 顶层展开）
+    for dirpath, dirnames, filenames in os.walk(root_p, followlinks=False):
+        here = Path(dirpath)
+        kept = []
+        for dname in sorted(dirnames):
+            dpath = here / dname
+            res = dpath.resolve()
+            if res in visited or any(res == p or _within(res, p) for p in protected_paths) or res in secondary_wts:
+                continue
+            if is_reparse_or_link(dpath):
+                continue
+            if _is_cache_entry(dpath):
+                bad_prot, _ = _contains_protected_or_reparse(dpath, protected_paths)
+                if not bad_prot:
+                    visited.add(res)
+                    _add_item("T1", dpath, category="regenerable_cache",
+                              reason="cache_attribute", source="fs_scan")
+                    continue
+            kept.append(dname)
+        dirnames[:] = kept
+        for fname in sorted(filenames):
+            fpath = here / fname
+            res = fpath.resolve()
+            if res in visited or any(_within(res, p) for p in protected_paths):
+                continue
+            if _is_cache_entry(fpath) and _rel_posix(fpath, root_p) not in tracked:
+                visited.add(res)
+                _add_item("T1", fpath, category="regenerable_cache",
+                          reason="cache_attribute", source="fs_scan")
+
+    # 3) 可选扫描系统 %TEMP%/pytest-of-<user>
+    if include_system_pytest_tmp:
+        try:
+            import getpass
+            import tempfile
+            sys_base = Path(tempfile.gettempdir()) / f"pytest-of-{getpass.getuser()}"
+            if sys_base.is_dir():
+                plan = plan_pytest_tmp_reap(sys_base, min_age_sec=ttl_sec,
+                                            keep_latest=DEFAULT_KEEP_LATEST,
+                                            now=now_ts, measure=True)
+                for cand in plan.get("reap") or []:
+                    _add_item("T2", cand.path, category="system_pytest_tmp",
+                              reason="expired_system_pytest_tmp", source="system_temp")
+        except Exception:
+            pass
+
+    summary = {}
+    for tier in ("T0", "T1", "T2", "T3"):
+        rows = sorted(items[tier], key=lambda x: x["size_bytes"], reverse=True)
+        items[tier] = rows
+        mtimes = [r["newest_mtime"] for r in rows if r["newest_mtime"]]
+        summary[tier] = {
+            "count": len(rows),
+            "bytes": sum(r["size_bytes"] for r in rows),
+            "files": sum(r["files"] for r in rows),
+            "oldest_mtime": min(mtimes) if mtimes else 0.0,
+            "newest_mtime": max(mtimes) if mtimes else 0.0,
+            "sample_prefixes": [r["relpath"] for r in rows[:5]],
+        }
+    return {
+        "schema": SCHEMA_TEMP_DISCOVERY,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "root": str(root_p),
+        "t2_ttl_hours": float(t2_ttl_hours),
+        "source_stats": source_stats,
+        "summary": summary,
+        "tiers": items,
+        "secondary_worktrees": [str(p) for p in spec["secondary_worktrees"]],
+    }
+
+
+def compute_manifest_sha256(manifest: dict[str, Any]) -> str:
+    """计算清理清单的确定性 SHA-256（忽略 `manifest_sha256` 字段本身）."""
+    body = {k: v for k, v in manifest.items() if k != "manifest_sha256"}
+    canonical = json.dumps(body, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(canonical).hexdigest()
+
+
+def build_cleanup_manifest(
+    discovery: dict[str, Any],
+    *,
+    allow_tiers: tuple[str, ...] = ("T1", "T2"),
+    protection_snapshot: dict[str, Any] | None = None,
+    action: str = "recycle",
+) -> dict[str, Any]:
+    """从 H0 发现结果冻结可审批清单（`workspace.cleanup/1`），绑定 SHA-256."""
+    allowed = tuple(t for t in allow_tiers if t in ("T1", "T2"))
+    selected: list[dict[str, Any]] = []
+    tiers = discovery.get("tiers") or {}
+    for tier in allowed:
+        for idx, row in enumerate(tiers.get(tier) or [], 1):
+            p = Path(row["path"])
+            selected.append({
+                "id": f"{tier}-{idx:04d}",
+                "path": str(p),
+                "relpath": row["relpath"],
+                "tier": tier,
+                "category": row["category"],
+                "reason": row["reason"],
+                "is_dir": bool(row["is_dir"]),
+                "size_bytes": int(row["size_bytes"]),
+                "files": int(row["files"]),
+                "newest_mtime": float(row["newest_mtime"]),
+                "action": action,
+            })
+    manifest: dict[str, Any] = {
+        "schema": SCHEMA_CLEANUP_MANIFEST,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "root": str(discovery["root"]),
+        "allow_tiers": list(allowed),
+        "t2_ttl_hours": float(discovery.get("t2_ttl_hours", DEFAULT_T2_TTL_HOURS)),
+        "t0_excluded": [
+            {"relpath": r["relpath"], "reason": r["reason"], "bytes": r["size_bytes"]}
+            for r in (tiers.get("T0") or [])
+        ],
+        "t3_manual": [
+            {"relpath": r["relpath"], "category": r["category"], "reason": r["reason"],
+             "bytes": r["size_bytes"], "files": r["files"]}
+            for r in (tiers.get("T3") or [])
+        ],
+        "candidates": selected,
+        "summary": {
+            "candidate_count": len(selected),
+            "candidate_bytes": sum(c["size_bytes"] for c in selected),
+            "candidate_files": sum(c["files"] for c in selected),
+            "t0_count": len(tiers.get("T0") or []),
+            "t3_count": len(tiers.get("T3") or []),
+        },
+        "protection_snapshot": protection_snapshot,
+    }
+    manifest["manifest_sha256"] = compute_manifest_sha256(manifest)
+    return manifest
+
+
+def _archive_item_to_zip(zf: zipfile.ZipFile, target: Path, rel_prefix: str) -> None:
+    if target.is_file():
+        zf.write(target, arcname=rel_prefix)
+        return
+    wrote_any = False
+    for dirpath, _dirnames, filenames in os.walk(target, followlinks=False):
+        here = Path(dirpath)
+        for fname in sorted(filenames):
+            fpath = here / fname
+            if is_reparse_or_link(fpath):
+                continue
+            arc = f"{rel_prefix}/{fpath.relative_to(target).as_posix()}"
+            zf.write(fpath, arcname=arc)
+            wrote_any = True
+    if not wrote_any:
+        zf.writestr(rel_prefix.rstrip("/") + "/", b"")
+
+
+def apply_cleanup_manifest(
+    manifest_path: Path | str,
+    *,
+    expect_sha256: str,
+    mode: str = "recycle",
+    archive_out: Path | str | None = None,
+    receipt_out: Path | str | None = None,
+    resume: bool = False,
+) -> dict[str, Any]:
+    """按经审批清单与期望 SHA-256 绑定执行清理，支持原子回执与中断续跑."""
+    from shared.json_io import atomic_dump_json, safe_read_json
+    if not str(expect_sha256 or "").strip():
+        raise ValueError("必须提供 --expect-sha256 以绑定已审批清单")
+    manifest, warnings = safe_read_json(manifest_path, expected_type=dict, default=None)
+    if manifest is None or manifest.get("schema") != SCHEMA_CLEANUP_MANIFEST:
+        raise ValueError("无效的清理清单: %s" % ("; ".join(warnings) or manifest_path))
+    actual_sha = compute_manifest_sha256(manifest)
+    if actual_sha != str(expect_sha256).strip() or manifest.get("manifest_sha256") != actual_sha:
+        raise ValueError(
+            "清单 SHA-256 不匹配（期望 %s，实际 %s，清单内 %s）"
+            % (expect_sha256, actual_sha, manifest.get("manifest_sha256"))
+        )
+    if mode not in ("recycle", "permanent", "archive"):
+        raise ValueError("不支持的清理模式: %s" % mode)
+    root_p = Path(manifest["root"]).resolve()
+    archive_zip: Path | None = None
+    if mode == "archive":
+        if archive_out is None:
+            raise ValueError("mode='archive' 必须提供 --archive-out")
+        archive_zip = Path(archive_out).resolve()
+        if _within(archive_zip, root_p):
+            raise ValueError("归档压缩包必须落在目标仓库根之外: %s" % archive_zip)
+        archive_zip.parent.mkdir(parents=True, exist_ok=True)
+
+    spec = resolve_protected_spec(root_p)
+    protected_paths = spec["protected_paths"]
+    secondary_wts = set(spec["secondary_worktrees"])
+    receipt_path = Path(receipt_out).resolve() if receipt_out is not None else None
+
+    done_ids: set[str] = set()
+    prior_items: dict[str, dict[str, Any]] = {}
+    if resume and receipt_path is not None and receipt_path.is_file():
+        prev, _ = safe_read_json(receipt_path, expected_type=dict, default=None)
+        if isinstance(prev, dict) and prev.get("manifest_sha256") == actual_sha:
+            for row in prev.get("items") or []:
+                if isinstance(row, dict) and row.get("id"):
+                    prior_items[row["id"]] = row
+                    if row.get("status") == "done":
+                        done_ids.add(row["id"])
+
+    receipt: dict[str, Any] = {
+        "schema": SCHEMA_CLEANUP_RECEIPT,
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "manifest_path": str(Path(manifest_path).resolve()),
+        "manifest_sha256": actual_sha,
+        "mode": mode,
+        "archive_out": str(archive_zip) if archive_zip is not None else "",
+        "status": "in_progress",
+        "items": [],
+        "removed": 0,
+        "freed_bytes": 0,
+        "skipped": 0,
+        "failed": [],
+        "protection_verify": None,
+    }
+
+    def _flush_receipt() -> None:
+        if receipt_path is not None:
+            receipt_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_dump_json(receipt_path, receipt, ensure_ascii=False, indent=2)
+
+    permanent = mode in ("permanent", "archive")
+    zf = zipfile.ZipFile(archive_zip, "a", compression=zipfile.ZIP_DEFLATED) if archive_zip else None
+    try:
+        for cand in manifest.get("candidates") or []:
+            cid = str(cand["id"])
+            if cid in done_ids:
+                prev_row = dict(prior_items[cid])
+                prev_row["resumed_skip"] = True
+                receipt["items"].append(prev_row)
+                receipt["skipped"] += 1
+                continue
+            target = Path(cand["path"])
+            if not _within(target, root_p):
+                row = {"id": cid, "path": str(target), "status": "failed",
+                       "reason": "outside_manifest_root"}
+                receipt["items"].append(row)
+                receipt["failed"].append(row)
+                _flush_receipt()
+                continue
+            if target.resolve() in secondary_wts:
+                row = {"id": cid, "path": str(target), "status": "failed",
+                       "reason": "registered_worktree_refused"}
+                receipt["items"].append(row)
+                receipt["failed"].append(row)
+                _flush_receipt()
+                continue
+            bad_prot, prot_reason = _contains_protected_or_reparse(target, protected_paths)
+            if bad_prot:
+                row = {"id": cid, "path": str(target), "status": "failed",
+                       "reason": f"protected_guard:{prot_reason}"}
+                receipt["items"].append(row)
+                receipt["failed"].append(row)
+                _flush_receipt()
+                continue
+            if target.exists():
+                cur_info = _inspect_entry(target)
+                if (cur_info["files"] != int(cand["files"])
+                        or cur_info["size_bytes"] != int(cand["size_bytes"])):
+                    row = {"id": cid, "path": str(target), "status": "failed",
+                           "reason": "mutated_since_manifest"}
+                    receipt["items"].append(row)
+                    receipt["failed"].append(row)
+                    _flush_receipt()
+                    continue
+                if zf is not None:
+                    _archive_item_to_zip(zf, target, cand["relpath"])
+            ok, method = remove_tree(target, permanent=permanent)
+            if ok:
+                row = {"id": cid, "path": str(target), "status": "done",
+                       "method": method, "size_bytes": int(cand["size_bytes"])}
+                receipt["items"].append(row)
+                receipt["removed"] += 1
+                receipt["freed_bytes"] += int(cand["size_bytes"])
+            else:
+                row = {"id": cid, "path": str(target), "status": "failed",
+                       "reason": method}
+                receipt["items"].append(row)
+                receipt["failed"].append(row)
+            _flush_receipt()
+    finally:
+        if zf is not None:
+            zf.close()
+
+    prot_snap = manifest.get("protection_snapshot")
+    if isinstance(prot_snap, dict):
+        receipt["protection_verify"] = IntegrityGuard.verify(prot_snap, base_root=root_p)
+    receipt["finished_at"] = time.strftime("%Y-%m-%dT%H:%M:%S")
+    prot_ok = (receipt["protection_verify"] or {}).get("ok", True)
+    receipt["status"] = "completed" if (not receipt["failed"] and prot_ok) else "partial_failed"
+    _flush_receipt()
+    return receipt
+
+
+_MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
+
+
+def check_repo_hygiene(
+    root: Path | str,
+    *,
+    max_tools_py: int = 55,
+    max_docs_root_md: int = 37,
+) -> dict[str, Any]:
+    """H2 防文件膨胀硬门禁（只读、确定性）：散落文件、棘轮数量上限、文档断链检查."""
+    root_p = Path(root).resolve()
+    tracked = _git_tracked_set(root_p)
+    checks: list[dict[str, Any]] = []
+
+    # 1) 仓库根目录散落临时物 / 日期一次性脚本
+    root_stray = []
+    for p in sorted(root_p.iterdir()) if root_p.is_dir() else ():
+        if not p.is_file():
+            continue
+        if p.name.endswith(_STRAY_SUFFIXES) or _DATED_ADHOC_PY_RE.match(p.name):
+            root_stray.append(p.name)
+    checks.append({"id": "root_stray_files", "ok": not root_stray, "items": root_stray})
+
+    # 2) tools/ 顶层 .py 数量棘轮与散落日期脚本
+    tools_dir = root_p / "tools"
+    tools_py = sorted(p.name for p in tools_dir.glob("*.py")
+                      if p.is_file() and p.name != "__init__.py") if tools_dir.is_dir() else []
+    tools_dated = [n for n in tools_py if _DATED_ADHOC_PY_RE.match(n)]
+    tools_stray = sorted(p.name for p in tools_dir.iterdir()
+                         if p.is_file() and p.name.endswith(_STRAY_SUFFIXES)) if tools_dir.is_dir() else []
+    checks.append({
+        "id": "tools_top_py_ratchet",
+        "ok": len(tools_py) <= max_tools_py and not tools_dated and not tools_stray,
+        "count": len(tools_py),
+        "limit": max_tools_py,
+        "dated_scripts": tools_dated,
+        "stray_files": tools_stray,
+    })
+
+    # 3) docs/ 根目录受控 .md 数量棘轮（不把未跟踪历史文档误算成新增受控文件）
+    docs_dir = root_p / "docs"
+    if tracked:
+        docs_root_md = sorted(
+            r.split("/", 1)[1] for r in tracked
+            if r.startswith("docs/") and "/" not in r[len("docs/"):] and r.endswith(".md")
+        )
+    elif docs_dir.is_dir():
+        docs_root_md = sorted(p.name for p in docs_dir.glob("*.md") if p.is_file())
+    else:
+        docs_root_md = []
+    docs_stray = sorted(p.name for p in docs_dir.iterdir()
+                        if p.is_file() and p.name.endswith(_STRAY_SUFFIXES)) if docs_dir.is_dir() else []
+    checks.append({
+        "id": "docs_root_md_ratchet",
+        "ok": len(docs_root_md) <= max_docs_root_md and not docs_stray,
+        "count": len(docs_root_md),
+        "limit": max_docs_root_md,
+        "stray_files": docs_stray,
+    })
+
+    # 4) 核心源码目录下禁止散落临时后缀文件
+    core_stray: list[str] = []
+    for sub in _CORE_CODE_DIRS:
+        sub_p = root_p / sub
+        if not sub_p.is_dir():
+            continue
+        for dirpath, dirnames, filenames in os.walk(sub_p, followlinks=False):
+            dirnames[:] = [d for d in dirnames if d not in ("__pycache__", "node_modules", ".browsers")]
+            here = Path(dirpath)
+            for fname in filenames:
+                if fname.endswith((".tmp", ".bak", ".orig", ".rej")):
+                    core_stray.append(_rel_posix(here / fname, root_p))
+    checks.append({"id": "core_dir_stray_temp", "ok": not core_stray, "items": sorted(core_stray)[:20]})
+
+    # 5) 治理文档相对链接完整性
+    broken_links: list[dict[str, str]] = []
+    for rel_doc in ("tools/archive/README.md", "docs/repo-hygiene/README.md", "CLAUDE.md"):
+        doc_p = root_p / rel_doc
+        if not doc_p.is_file():
+            continue
+        txt = doc_p.read_text(encoding="utf-8", errors="replace")
+        for m in _MD_LINK_RE.finditer(txt):
+            target_raw = m.group(1).split("#", 1)[0].strip()
+            if not target_raw or "://" in target_raw or target_raw.startswith("#"):
+                continue
+            resolved = (doc_p.parent / target_raw).resolve()
+            if not resolved.exists():
+                broken_links.append({"doc": rel_doc, "link": target_raw})
+    checks.append({"id": "governance_doc_links", "ok": not broken_links, "items": broken_links})
+
+    violations = [c["id"] for c in checks if not c["ok"]]
+    return {
+        "schema": SCHEMA_REPO_HYGIENE,
+        "root": str(root_p),
+        "ok": not violations,
+        "violations": violations,
+        "checks": checks,
+    }
+

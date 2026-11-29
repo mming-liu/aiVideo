@@ -172,3 +172,113 @@ def test_gitignore_has_no_tests_allowlist():
         "tests/ 逐文件白名单必须清零"
     assert "tests/*" not in lines, "tests/ 内容必须默认入库"
     assert "tests_local/" in lines, "本地测试隔离目录必须被忽略"
+
+
+# ---------------------------------------------------------------------------
+# 5) H0/H1/H2 防文件膨胀门禁与共用底座回归
+# ---------------------------------------------------------------------------
+def test_repo_passes_anti_bloat_hygiene_gate():
+    from shared.test_scratch import check_repo_hygiene
+
+    res = check_repo_hygiene(_ROOT)
+    assert res["schema"] == "workspace.hygiene/1"
+    assert res["ok"] is True, res
+    assert audit.main(["hygiene", "--root", str(_ROOT), "--json"]) == 0
+
+
+def test_anti_bloat_gate_catches_stray_dated_scripts_and_temp_files(tmp_path):
+    from shared.test_scratch import check_repo_hygiene
+
+    (tmp_path / "tools").mkdir()
+    (tmp_path / "tools" / "good.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "tools" / "adhoc_20261129.py").write_text("x = 1\n", encoding="utf-8")
+    (tmp_path / "shared").mkdir()
+    (tmp_path / "shared" / "leak.tmp").write_text("bad", encoding="utf-8")
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.md").write_text("# a\n", encoding="utf-8")
+    (tmp_path / "docs" / "b.md").write_text("# b\n", encoding="utf-8")
+
+    res = check_repo_hygiene(tmp_path, max_tools_py=1, max_docs_root_md=1)
+    assert res["ok"] is False
+    assert set(res["violations"]) >= {
+        "tools_top_py_ratchet", "docs_root_md_ratchet", "core_dir_stray_temp"
+    }
+    assert audit.main(["--root", str(tmp_path), "--check-hygiene",
+                       "--max-tools-py", "1", "--max-docs-root-md", "1"]) == 1
+
+
+def test_discover_temp_cli_is_readonly_and_classifies_tiers(tmp_path, capsys):
+    import os
+    import time
+
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "output").mkdir()
+    (ws / "output" / "final.json").write_text("keep", encoding="utf-8")
+    (ws / "__pycache__").mkdir()
+    (ws / "__pycache__" / "a.pyc").write_bytes(b"pyc")
+    old = ws / ".tmp" / "stale_dir"
+    old.mkdir(parents=True)
+    (old / "run.log").write_text("log", encoding="utf-8")
+    ancient = time.time() - 200 * 3600
+    os.utime(old / "run.log", (ancient, ancient))
+    os.utime(old, (ancient, ancient))
+    (ws / "stray_unknown.dat").write_bytes(b"123")
+
+    assert audit.main(["discover", "--root", str(ws), "--t2-ttl-hours", "168",
+                       "--no-write"]) == 0
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["schema"] == "workspace.temp_discovery/1"
+    assert payload["summary"]["T0"]["count"] >= 1
+    assert payload["summary"]["T1"]["count"] >= 1
+    assert payload["summary"]["T2"]["count"] == 1
+    assert any(r["relpath"] == "stray_unknown.dat" for r in payload["tiers"]["T3"])
+    assert (ws / "output" / "final.json").exists()
+    assert (old / "run.log").exists()
+
+
+def test_shared_cli_kit_report_writer_and_jsonl_tolerance(tmp_path):
+    from shared.json_io import ReportWriter, StandardCliTool, safe_read_jsonl
+
+    jl = tmp_path / "events.jsonl"
+    jl.write_text('{"ok": 1}\n{bad-json}\n[1, 2]\n{"ok": 2}\n', encoding="utf-8")
+    rows, warns, stats = safe_read_jsonl(jl)
+    assert len(rows) == 2 and stats["corrupted"] == 1 and stats["non_object"] == 1
+    assert len(warns) == 2
+
+    out_json = tmp_path / "out.json"
+    ReportWriter.emit({"a": 1}, fmt="json", output_path=out_json, dry_run=True)
+    assert not out_json.exists(), "dry_run=True 不得落盘"
+    ReportWriter.emit({"a": 1}, fmt="json", output_path=out_json, dry_run=False)
+    assert json.loads(out_json.read_text(encoding="utf-8")) == {"a": 1}
+
+    cli = StandardCliTool(name="demo", description="demo")
+    cli.add_subcommand("ping", handler=lambda args: 0)
+    assert cli.run(["ping", "--json"]) == 0
+
+
+def test_controlled_test_factory_creates_isolated_neutral_artifacts(tmp_path, controlled_factory):
+    ch = controlled_factory.isolated_chapter(tmp_path)
+    assert (ch / "script_result.json").is_file()
+    assert (ch / "step01_quality.json").is_file()
+    png = controlled_factory.tiny_png(ch / "images" / "f.png")
+    wav = controlled_factory.tiny_wav(ch / "audio" / "a.wav")
+    bank = controlled_factory.temp_assets_bank(tmp_path)
+    assert png.stat().st_size > 0 and wav.stat().st_size > 0 and bank.is_file()
+
+
+def test_discover_temp_does_not_inherit_enclosing_git_repo(tmp_path):
+    import subprocess
+    from shared.test_scratch import discover_workspace_candidates
+
+    parent = tmp_path / "parent_repo"
+    parent.mkdir()
+    subprocess.run(["git", "-C", str(parent), "init", "-q"], check=True)
+    (parent / ".gitignore").write_text("/.tmp/\n", encoding="utf-8")
+    nested = parent / ".tmp" / "isolated_ws"
+    nested.mkdir(parents=True)
+    (nested / "stray_file.dat").write_bytes(b"1234")
+
+    report = discover_workspace_candidates(nested)
+    assert any(r["relpath"] == "stray_file.dat" for r in report["tiers"]["T3"])
+

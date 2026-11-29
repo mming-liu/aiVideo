@@ -1,27 +1,21 @@
 # -*- coding: utf-8 -*-
-"""会话外清理测试临时产物（默认 dry-run，只扫描不删除）.
-
-`tests/conftest.py` 在**会话开始**回收遗留根；本工具用于**会话外**彻底清盘
-（例如一天跑完多轮后），或排查「为什么 `.pytest_tmp` 又大了」。
+"""会话外安全清理入口（默认只读 dry-run；执行删除必须绑定经审批清单与 SHA-256）.
 
 用法：
-    python tools/cleanup_test_artifacts.py                    # 只扫描，输出报告
-    python tools/cleanup_test_artifacts.py --apply            # 移入系统回收站（可逆）
-    python tools/cleanup_test_artifacts.py --apply --permanent  # 直接删除（释放磁盘）
-    python tools/cleanup_test_artifacts.py --keep-hours 24 --keep-latest 2
-    python tools/cleanup_test_artifacts.py --root .pytest_tmp --json-out report.json
+    python tools/cleanup_test_artifacts.py --discover --t2-ttl-hours 168
+    python tools/cleanup_test_artifacts.py --discover --manifest-out manifest.json
+    python tools/cleanup_test_artifacts.py --apply --manifest manifest.json --expect-sha256 <sha> [--permanent] [--receipt-out receipt.json]
+    python tools/cleanup_test_artifacts.py --apply --manifest manifest.json --expect-sha256 <sha> --mode archive --archive-out /outside/backup.zip
 
 安全边界：
-- 只处理已知测试根（项目 `.pytest_tmp`、`%TEMP%/pytest-of-<user>`）；
-- 活进程/当前进程的 PID 根永远保留；每个前缀保留最近 N 个；
-- 候选必须早于 `--keep-hours`（默认 6 小时）；
-- 默认 `--apply` 走回收站（可逆）；`--permanent` 才直接删除；
-- 任何删除失败都保留现场并写进报告。
+- 默认只读扫描，绝不修改或删除任何文件；
+- 禁止无清单的 `--apply` / `--apply --permanent`（直接拒收，退出码 2）；
+- T0（正式产物、凭据、Git 跟踪源码、长期证据、活动 worktree、`.keep` 保护树、链接/reparse）物理跳过；
+- T3（归属不明未跟踪/混合项）绝不自动列入清理，只输出人工裁决列表；
+- 清理前后自动执行 `IntegrityGuard` 保护区零变动核验并写原子续跑回执。
 """
 from __future__ import annotations
 
-import argparse
-import json
 import os
 import sys
 import time
@@ -31,14 +25,22 @@ _ROOT = Path(__file__).resolve().parents[1]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
+from shared.json_io import ReportWriter, StandardCliTool  # noqa: E402
 from shared.test_scratch import (  # noqa: E402
     DEFAULT_KEEP_LATEST,
     DEFAULT_MIN_AGE_SEC,
+    DEFAULT_T2_TTL_HOURS,
+    IntegrityGuard,
+    SCHEMA_CLEANUP_MANIFEST,
+    apply_cleanup_manifest,
+    build_cleanup_manifest,
+    compute_manifest_sha256,
+    discover_workspace_candidates,
     plan_basetemp_reap,
     plan_pid_reap,
     plan_pytest_tmp_reap,
     plan_to_dict,
-    remove_tree,
+    resolve_protected_spec,
 )
 
 
@@ -111,33 +113,69 @@ def build_report(*, roots: list[Path], keep_hours: float, keep_latest: int,
     }
 
 
-def apply_report(report: dict, *, permanent: bool) -> dict:
-    """按报告回收；返回 `{"removed": n, "freed_bytes": x, "failed": [...]}`."""
-    removed = 0
-    freed = 0
-    failed: list[dict] = []
+def _manifest_from_scratch_report(report: dict, *, base_root: Path,
+                                  protect_paths: list[Path] | None = None,
+                                  action: str = "recycle") -> dict:
+    """把 `--root` 扫描报告冻结为统一的 `workspace.cleanup/1` 清单."""
+    selected = []
+    idx = 0
     for section in report.get("roots") or []:
         for item in _iter_candidates(section):
-            path = Path(str(item.get("path") or ""))
-            ok, method = remove_tree(path, permanent=permanent)
-            if ok:
-                removed += 1
-                freed += int(item.get("size_bytes") or 0)
-            else:
-                failed.append({"path": str(path), "reason": method})
-    return {"removed": removed, "freed_bytes": freed, "failed": failed}
+            idx += 1
+            p = Path(str(item.get("path") or ""))
+            try:
+                rel = p.resolve().relative_to(base_root.resolve()).as_posix()
+            except (ValueError, OSError):
+                rel = str(p)
+            selected.append({
+                "id": f"T2-{idx:04d}",
+                "path": str(p.resolve()),
+                "relpath": rel,
+                "tier": "T2",
+                "category": str(item.get("kind") or "scratch"),
+                "reason": str(item.get("reason") or "scratch_reap"),
+                "is_dir": p.is_dir(),
+                "size_bytes": int(item.get("size_bytes") or 0),
+                "files": int(item.get("files") or 0),
+                "newest_mtime": float(item.get("mtime") or 0.0),
+                "action": action,
+            })
+    prot_snap = (
+        IntegrityGuard.snapshot(protect_paths, base_root=base_root)
+        if protect_paths else None
+    )
+    manifest = {
+        "schema": SCHEMA_CLEANUP_MANIFEST,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "root": str(base_root.resolve()),
+        "allow_tiers": ["T2"],
+        "t2_ttl_hours": float(report.get("keep_hours") or 0.0),
+        "t0_excluded": [],
+        "t3_manual": [],
+        "candidates": selected,
+        "summary": {
+            "candidate_count": len(selected),
+            "candidate_bytes": sum(c["size_bytes"] for c in selected),
+            "candidate_files": sum(c["files"] for c in selected),
+            "t0_count": 0,
+            "t3_count": 0,
+        },
+        "protection_snapshot": prot_snap,
+    }
+    manifest["manifest_sha256"] = compute_manifest_sha256(manifest)
+    return manifest
 
 
 def _human(n: int) -> str:
     value = float(n)
     for unit in ("B", "KB", "MB", "GB", "TB"):
         if value < 1024 or unit == "TB":
-            return "%.1f %s" % (value, unit)
+            return "%.1f %s" % (value, unit) if unit != "B" else "%d B" % n
         value /= 1024
     return "%.1f TB" % value
 
 
-def _print_report(report: dict, result: dict | None, *, permanent: bool) -> None:
+def _print_report(report: dict) -> None:
     print("测试临时产物清理报告（%s）" % report["generated_at"])
     print("保留策略：最近 %d 个/前缀；早于 %s 小时才回收"
           % (report["keep_latest"], report["keep_hours"]))
@@ -148,16 +186,14 @@ def _print_report(report: dict, result: dict | None, *, permanent: bool) -> None
             continue
         print("  [根] %s" % root)
         if "pid_roots" in section:
-            for label, key in (("PID 根", "pid_roots"),
-                               ("basetemp", "basetemps")):
+            for label, key in (("PID 根", "pid_roots"), ("basetemp", "basetemps")):
                 plan = section.get(key) or {}
                 for item in plan.get("reap") or []:
                     print("    可回收 %-8s %10s %6d 文件  %s"
                           % (label, _human(item.get("size_bytes") or 0),
                              item.get("files") or 0, item.get("path")))
                 for item in plan.get("active") or []:
-                    print("    保留   %-8s（活动进程）%s"
-                          % (label, item.get("path")))
+                    print("    保留   %-8s（活动进程）%s" % (label, item.get("path")))
         else:
             for item in section.get("reap") or []:
                 print("    可回收 %-8s %10s %6d 文件  %s"
@@ -165,57 +201,182 @@ def _print_report(report: dict, result: dict | None, *, permanent: bool) -> None
                          item.get("files") or 0, item.get("path")))
     summary = report["summary"]
     print("候选：%d 个根 / %s / %d 文件"
-          % (summary["candidate_roots"],
-             _human(summary["candidate_bytes"]),
+          % (summary["candidate_roots"], _human(summary["candidate_bytes"]),
              summary["candidate_files"]))
-    if result is not None:
-        print("已回收：%d 个根 / %s（%s）"
-              % (result["removed"], _human(result["freed_bytes"]),
-                 "永久删除" if permanent else "移入回收站"))
-        for item in result["failed"][:10]:
-            print("  失败：%s（%s）" % (item["path"], item["reason"]))
-    else:
-        print("dry-run：未删除任何文件；确认后加 --apply（默认回收站）"
-              "或 --apply --permanent（直接释放磁盘）")
+    print("dry-run：未删除任何文件；需先 --manifest-out 冻结清单，经确认后再 "
+          "--apply --manifest <path> --expect-sha256 <sha>")
 
 
-def main(argv=None) -> int:
-    parser = argparse.ArgumentParser(
-        description="清理测试临时产物（默认 dry-run）")
+def _build_cli() -> StandardCliTool:
+    cli = StandardCliTool(name="cleanup_test_artifacts",
+                          description="安全清理工具（默认只读；--apply 强制绑定清单与 SHA-256）")
+    parser = cli.parser
+    parser.add_argument("--discover", action="store_true",
+                        help="使用 H0/H3 动态发现引擎全盘扫描（不写死临时文件名）")
+    parser.add_argument("--workspace-root", default=str(_ROOT),
+                        help="工作区根目录（默认当前仓库根）")
     parser.add_argument("--root", action="append", default=None,
                         help="测试临时根；可重复（默认 .pytest_tmp + pytest-of-<user>）")
     parser.add_argument("--keep-hours", type=float, default=DEFAULT_MIN_AGE_SEC / 3600,
-                        help="只回收早于 N 小时的候选（默认 6）")
+                        help="只回收早于 N 小时的测试根候选（默认 6）")
+    parser.add_argument("--t2-ttl-hours", type=float, default=DEFAULT_T2_TTL_HOURS,
+                        help="动态发现模式下的 T2 过期窗口（小时，默认 168 = 7 天）")
     parser.add_argument("--keep-latest", type=int, default=DEFAULT_KEEP_LATEST,
                         help="每个前缀保留最近 N 个（默认 2）")
     parser.add_argument("--exclude", action="append", default=None,
                         help="必须保留的路径（可重复；如本轮 --basetemp）")
+    parser.add_argument("--exclude-root", action="append", default=None,
+                        help="动态盘点排除的活动 worktree / 保护根（可重复）")
+    parser.add_argument("--include-system-temp", action="store_true",
+                        help="动态盘点时一并扫描系统 %%TEMP%%/pytest-of-<user>")
+    parser.add_argument("--allow-tiers", default="T1,T2",
+                        help="冻结清单允许纳入的级别（仅限 T1,T2 子集，默认 T1,T2）")
+    parser.add_argument("--protect", action="append", default=None,
+                        help="额外纳入 IntegrityGuard 快照保护的文件/目录")
+    parser.add_argument("--manifest-out", default=None,
+                        help="冻结 workspace.cleanup/1 审批清单到指定 JSON 路径")
     parser.add_argument("--apply", action="store_true",
-                        help="执行回收（默认只扫描）")
+                        help="按已审批清单执行清理（必须同时提供 --manifest 与 --expect-sha256）")
+    parser.add_argument("--manifest", default=None,
+                        help="经审批的 workspace.cleanup/1 清单文件路径")
+    parser.add_argument("--expect-sha256", default=None,
+                        help="经审批清单的 SHA-256 摘要（防清单被篡改或串包）")
+    parser.add_argument("--mode", choices=("recycle", "permanent", "archive"), default=None,
+                        help="执行模式：recycle（回收站）/ permanent / archive（先外置压缩）")
     parser.add_argument("--permanent", action="store_true",
-                        help="直接删除；不设则移入系统回收站")
+                        help="直接删除（等同 --mode permanent）")
+    parser.add_argument("--archive-out", default=None,
+                        help="归档模式下仓库外 zip 路径")
+    parser.add_argument("--receipt-out", default=None,
+                        help="清理回执与恢复断点 JSON 路径")
+    parser.add_argument("--resume", action="store_true",
+                        help="从 --receipt-out 断点恢复未完成清理")
     parser.add_argument("--json-out", default=None,
-                        help="把报告写到指定 JSON 路径")
-    args = parser.parse_args(argv)
+                        help="把只读扫描报告写到指定 JSON 路径")
+    return cli
+
+
+def _handle_apply(args) -> int:
+    if not args.manifest or not str(args.expect_sha256 or "").strip():
+        msg = ("拒绝执行：--apply（含 --apply --permanent）必须绑定 "
+               "--manifest <path> 与 --expect-sha256 <sha256>；旧式无清单直接删除入口已禁用。")
+        if args.json:
+            sys.stdout.write(ReportWriter.to_json(
+                StandardCliTool.error_payload("ManifestRequired", msg)))
+        else:
+            sys.stderr.write(msg + "\n")
+        return StandardCliTool.EXIT_USAGE_OR_ERROR
+    mode = args.mode or ("archive" if args.archive_out else (
+        "permanent" if args.permanent else "recycle"))
+    try:
+        receipt = apply_cleanup_manifest(
+            args.manifest,
+            expect_sha256=args.expect_sha256,
+            mode=mode,
+            archive_out=args.archive_out,
+            receipt_out=args.receipt_out,
+            resume=bool(args.resume),
+        )
+    except ValueError as exc:
+        if args.json:
+            sys.stdout.write(ReportWriter.to_json(
+                StandardCliTool.error_payload("ManifestRejected", str(exc))))
+        else:
+            sys.stderr.write(f"清单校验拒绝：{exc}\n")
+        return StandardCliTool.EXIT_USAGE_OR_ERROR
+    out_target = args.output or args.json_out
+    if out_target:
+        ReportWriter.write_json(out_target, receipt)
+    if args.json:
+        sys.stdout.write(ReportWriter.to_json(receipt))
+    else:
+        print("清理状态：%s | 已回收：%d | 释放：%s | 跳过：%d | 失败：%d"
+              % (receipt["status"], receipt["removed"],
+                 _human(receipt["freed_bytes"]), receipt["skipped"],
+                 len(receipt["failed"])))
+    return 0 if receipt["status"] == "completed" else 1
+
+
+def main(argv=None) -> int:
+    cli = _build_cli()
+    args = cli.parser.parse_args(argv)
+    if args.apply:
+        return _handle_apply(args)
+
+    ws_root = Path(args.workspace_root).resolve()
+    allow_tiers = tuple(t.strip().upper() for t in str(args.allow_tiers).split(",") if t.strip())
+    if any(t not in ("T1", "T2") for t in allow_tiers):
+        sys.stderr.write("拒绝：--allow-tiers 仅允许 T1/T2，T0 与 T3 禁止自动纳入清理清单\n")
+        return StandardCliTool.EXIT_USAGE_OR_ERROR
+
+    if args.discover:
+        discovery = discover_workspace_candidates(
+            ws_root,
+            t2_ttl_hours=float(args.t2_ttl_hours),
+            extra_protected=args.protect,
+            exclude_roots=args.exclude_root,
+            include_system_pytest_tmp=bool(args.include_system_temp),
+        )
+        spec = resolve_protected_spec(ws_root, extra_protected=args.protect,
+                                      exclude_roots=args.exclude_root)
+        # 为防止超大 runtime_deps/baselines 遍历过慢，保护快照聚焦核心正式产物与凭据
+        snap_targets = [
+            p for p in spec["protected_paths"]
+            if p.name in (".env", ".env.content", "KICKOFF.json", "output")
+            or p.name.startswith(".env.keys")
+            or p == spec["output_base"]
+        ] + [Path(p) for p in (args.protect or ())]
+        prot_snap = IntegrityGuard.snapshot(snap_targets, base_root=ws_root)
+        manifest = build_cleanup_manifest(
+            discovery, allow_tiers=allow_tiers or ("T1", "T2"),
+            protection_snapshot=prot_snap,
+            action=args.mode or ("permanent" if args.permanent else "recycle"),
+        )
+        if args.manifest_out:
+            ReportWriter.write_json(args.manifest_out, manifest)
+        out_target = args.output or args.json_out
+        if out_target:
+            ReportWriter.write_json(out_target, discovery)
+        if args.json or not args.manifest_out:
+            sys.stdout.write(ReportWriter.to_json(manifest if args.manifest_out else discovery))
+        else:
+            s = manifest["summary"]
+            print("已冻结清理清单：%s | sha256=%s | 候选 %d 项（%s / %d 文件）| T0排除=%d | T3待裁决=%d"
+                  % (args.manifest_out, manifest["manifest_sha256"],
+                     s["candidate_count"], _human(s["candidate_bytes"]),
+                     s["candidate_files"], s["t0_count"], s["t3_count"]))
+        return 0
 
     roots = [Path(p) for p in (args.root or _default_roots())]
     exclude = {Path(p).resolve() for p in (args.exclude or [])}
     report = build_report(roots=roots, keep_hours=args.keep_hours,
                           keep_latest=args.keep_latest, exclude=exclude)
-    result = apply_report(report, permanent=args.permanent) if args.apply else None
-    report["apply"] = bool(args.apply)
-    report["permanent"] = bool(args.permanent)
-    report["result"] = result
-    if args.json_out:
-        out = Path(args.json_out)
-        out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n",
-                       encoding="utf-8")
-    _print_report(report, result, permanent=args.permanent)
-    if result is not None and result["failed"]:
-        return 1
+    report["apply"] = False
+    report["permanent"] = False
+    report["result"] = None
+    if args.manifest_out:
+        base_root = roots[0].parent if len(roots) == 1 else ws_root
+        protect = [Path(p) for p in (args.protect or ())]
+        if not protect and exclude:
+            protect = sorted(exclude)
+        manifest = _manifest_from_scratch_report(
+            report, base_root=base_root, protect_paths=protect,
+            action=args.mode or ("permanent" if args.permanent else "recycle"),
+        )
+        ReportWriter.write_json(args.manifest_out, manifest)
+        report["manifest_out"] = str(args.manifest_out)
+        report["manifest_sha256"] = manifest["manifest_sha256"]
+
+    out_target = args.output or args.json_out
+    if out_target:
+        ReportWriter.write_json(out_target, report)
+    if args.json:
+        sys.stdout.write(ReportWriter.to_json(report))
+    else:
+        _print_report(report)
     return 0
 
 
 if __name__ == "__main__":
     raise SystemExit(main())
+

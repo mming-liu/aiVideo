@@ -32,3 +32,13 @@
     git show f952bab2:tools/archive/build_m02_u6_candidate.py
     git show f952bab2:tools/archive/apply_738fa_audit_patch.py
     git show f952bab2:tools/archive/apply_final_audit_patch.py
+
+## 2026-11-29 H2 工具收敛归档
+
+经全仓代码、测试、`tests_local/` 与规则文件引用盘点，确认仅在历史文档中引用、无任何代码/测试消费的一次性脚本迁入本目录（受控 `tools/` 顶层 `.py` 57 → 55，同步更新 `tools/ruff_baseline.json`）：
+
+| 原路径 | 现路径 | 用途（来自引用文档） |
+|---|---|---|
+| `tools/build_s08_report.py` | `tools/archive/build_s08_report.py` | S08 离线收益评阅产物一次性生成 |
+| `tools/frame_source_table.py` | `tools/archive/frame_source_table.py` | S02–S06 帧资产来源一次性制表 |
+

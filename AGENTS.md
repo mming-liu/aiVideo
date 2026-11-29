@@ -130,6 +130,13 @@ Codex 收到执行反馈后独立核对上述交付映射，合理调整原规�
 - Lint 统一用 `ruff check`（随 default venv 装在 PATH 上），不为跑检查新建 `$env:TEMP` 临时 venv 安装工具。PowerShell 里不要用 `&` 调用运算符拼绝对路径执行命令：`&` 开头、`$env:...` 前缀与 `>`/`2>` 重定向各自都会触发额外授权，直接写命令名即可。
 - Shell 命令必须自足：不依赖上一条命令残留的变量（`$j`、`$_`），不用 `(...)` 包住管道再取 `.Count` 等属性，也不做 `$x = ...` 再 `$x | ...` 的两步式操作。这类写法既无法被权限规则匹配（每次都要人工授权），在无状态 shell 里还可能因变量为空而得出“零匹配”的假结论。中间结果需要复用时落盘到 `.tmp/`，再按路径读取。
 
+### 文件与运行产物治理
+
+- **先复用、后扩展、最后才新建**：新增工具脚本、通用 helper、夹具或专题文档前，先检索四大既有通用底座——临时生命周期与完整性校验/清理（`shared/test_scratch.py`：`WorkspaceTempManager`、`IntegrityGuard`）、CLI 与原子报告写盘（`shared/json_io.py`：`StandardCliTool`、`ReportWriter`、`safe_read_jsonl`）、隔离与外网阻断（`tools/probe_isolation.py`）、受控测试夹具（`tests/support/factory.py`：`ControlledTestFactory`）。能通过加方法、加子命令（挂载到 `tools/workspace_size_audit.py` / `tools/chapter_pipeline_report.py` 等现役入口）或加参数解决的，**禁止新建顶层文件**。
+- **禁止散落一次性文件与野生临时目录**：严禁在仓库根目录、`tools/` 根目录或 `docs/` 根目录新建带日期后缀或任务编号后缀的一次性脚本与单次排查文档；历史报告按专题子目录或 `docs/archive/`、`tools/archive/` 归档并登记索引。所有测试与离线脚本产生的临时目录必须通过 `WorkspaceTempManager` 或 `pytest` 受控沙箱申请路径（事务型 `<path>.tmp` 原子替换仍保持与目标同目录，不迁入统一临时根）。
+- **零硬编码清理与审批闭环（T0–T3）**：清理候选必须由动态扫描 + 属性分类产生（`tools/workspace_size_audit.py --discover-temp`），严禁写死具体临时文件名。`T0` 保护区（`output/`、`.git`、Git 跟踪文件、凭据、`baselines/`、`.dsh/`、`.p1a_exp/`、`docs/`、`tests_local/`、运行时依赖、活动 worktree、`.keep`/`KEEP` 树及链接/reparse）物理跳过；`T3` 归属不明项留待人工裁决；任何真实删除必须先 `--manifest-out` 冻结 `workspace.cleanup/1` 清单与保护快照，经人工批准后再以 `--apply --manifest --expect-sha256` 执行并核对前后完整性。
+- **防膨胀棘轮门禁**：交付前必须通过 `tools/workspace_size_audit.py --check-hygiene` 与 `tests/tools/test_workspace_hygiene.py`，确保存量上限只降不增、无散落临时文件及文档断链。详情与现役工具分组索引见 [文件与运行产物治理规范](docs/repo-hygiene/README.md)。
+
 ### 内容无关性与夹具
 
 适用于所有阶段的生产逻辑、提示模板、验收、修订、测试构造器、核验桩、对照实验和运行器。小说与章节由用户输入决定，**特定作品、章节及其现场产物不得成为通用功能的运行前提**。
@@ -158,6 +165,7 @@ Codex 收到执行反馈后独立核对上述交付映射，合理调整原规�
 | 视频抽卡、Step03/04及开源增强 | 涉及视频请求/恢复/修订、语音接口、合并、动效、媒体检查或字幕对齐时，先读 [完整执行计划](docs/aiVideo-enhancement-master-plan-2026-10-03.md)，按适用工作包设计、实施与复核；具体选型、依赖、分支和验收由该计划统一维护。源码能力与离线接线证据不代表真实模型收益；执行遵守本文件的授权规则。 |
 | 通道、模型与有效配置 | `_text_gen/`、`_image_gen/`、`_video_gen/`、`tts/` 内的 `__init__.py`、`service.py`、`config.py` 及 provider；配置文件只作来源之一 |
 | 章节与输出路径 | `shared/chapter_reader.py`、`shared/paths.py`、`shared/run_scope.py` |
+| 文件与运行产物治理 | [文件与运行产物治理规范](docs/repo-hygiene/README.md)、[CLAUDE.md 执行条款](CLAUDE.md#文件治理的执行与交付)；生命周期与清理引擎见 `shared/test_scratch.py`，CLI/报告骨架见 `shared/json_io.py`，巡检与门禁见 `tools/workspace_size_audit.py`，清单清理入口见 `tools/cleanup_test_artifacts.py`，测试夹具见 `tests/support/factory.py` |
 | 实施规则 | [CLAUDE.md](CLAUDE.md) 的职责、工作准则与工作包执行章节 |
 | 历史记忆归档（**非现状依据**） | [docs/memory-archive/README.md](docs/memory-archive/README.md)：2026-11-14 从 `.workbuddy/memory/` 与 `~/.claude/projects/C--myFloders-git-aiVideo/memory/` 全量收录的历史原文，附 [MANIFEST.md](docs/memory-archive/MANIFEST.md) 逐文件清单。用户已判定绝大部分过时/不正确，**只供历史检索**，不得据此判断当前实现、配置或授权 |
 | 问题史、待办与取证 | [problems.md](problems.md)、[todolist.md](todolist.md)、`docs/`、`docs/archive/`；真实运行先找对应日志和冻结产物 |

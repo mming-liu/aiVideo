@@ -398,5 +398,8 @@ def isolated_probe(*, label: str = "probe", root=None, block_transport: bool = T
             _note(_pending, _msg)
 
 
-__all__ = ["ENV_KEYS", "ProbeHandle", "ProbeIsolationError", "block_external_transport",
-           "isolated_probe", "production_digest", "protected_dirs", "protected_paths"]
+from shared.test_scratch import IntegrityGuard
+
+__all__ = ["ENV_KEYS", "IntegrityGuard", "ProbeHandle", "ProbeIsolationError",
+           "block_external_transport", "isolated_probe", "production_digest",
+           "protected_dirs", "protected_paths"]

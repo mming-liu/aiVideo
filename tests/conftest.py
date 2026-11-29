@@ -74,22 +74,45 @@ def _audit_channel_off_by_default(monkeypatch):
     monkeypatch.delenv("STEP01_SEND_BUDGET_FILE", raising=False)
 
 
+_INIT_TRANSPORT_GUARD = None
+
+
+def pytest_configure(config):
+    """在测试收集与模块导入期之前就开启进程外传输阻断（零真实外部网络调用）."""
+    global _INIT_TRANSPORT_GUARD
+    if _INIT_TRANSPORT_GUARD is None:
+        from tools.probe_isolation import block_external_transport
+
+        cm = block_external_transport()
+        cm.__enter__()
+        _INIT_TRANSPORT_GUARD = cm
+
+
+def pytest_unconfigure(config):
+    """会话结束时清理初始化期外网传输阻断上下文."""
+    global _INIT_TRANSPORT_GUARD
+    cm = _INIT_TRANSPORT_GUARD
+    _INIT_TRANSPORT_GUARD = None
+    if cm is not None:
+        cm.__exit__(None, None, None)
+
+
+@pytest.fixture(scope="session")
+def controlled_factory():
+    """H1 受控测试夹具与传输替身工厂（session 级只读句柄）."""
+    from tests.support.factory import ControlledTestFactory
+
+    return ControlledTestFactory
+
+
 @pytest.fixture(autouse=True)
-def _no_external_transport(request):
+def _no_external_transport():
     """**离线护栏**：任何用例都不许发起进程外传输（2026-10-08 事故后补的机制）.
 
-    事故形态：新写的提交链用例漏调 `_chapter` / `_fake_audit`，`_commit_step01_outputs`
-    于是**真的**去调了审计模型（3 次真实调用、2 次成功），并把日志追加进了正式章节目录。
-    「忘了打桩」不能靠人记住——非回环地址的 `connect` 直接抛（真模型调用要走授权流程，
-    不走用例）。判据**单源**在 `tools.probe_isolation.block_external_transport`。
-
-    ⚠️ **`tests/test_probe_isolation.py` 例外**：那个文件**就是**在验证这套机制，
-    它的对照组必须在撤掉注入之后**真的发得出去**一次外部 `connect`——否则"对照组恢复"
-    这条断言永远为假（实测：加护栏后该用例转红，正是这个原因）。
+    非回环地址的 `connect` 与非本地 HTTP 目标直接抛（判据单源在
+    `tools.probe_isolation.block_external_transport`）。对照组测试一律改用受控
+    传输替身，不豁免任何测试文件的真实外网连接。
     """
-    if str(getattr(request.node, "fspath", "")).endswith("test_probe_isolation.py"):
-        yield
-        return
     from tools.probe_isolation import block_external_transport
     with block_external_transport():
         yield

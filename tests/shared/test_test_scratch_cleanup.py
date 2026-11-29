@@ -27,9 +27,11 @@ import cleanup_test_artifacts as tool  # noqa: E402
 def _make_dir(root: Path, name: str, *, age_sec: float, files: int = 2) -> Path:
     path = root / name
     path.mkdir(parents=True)
-    for i in range(files):
-        (path / ("f%d.bin" % i)).write_bytes(b"x" * 1024)
     stamp = time.time() - age_sec
+    for i in range(files):
+        f = path / ("f%d.bin" % i)
+        f.write_bytes(b"x" * 1024)
+        os.utime(f, (stamp, stamp))
     os.utime(path, (stamp, stamp))
     return path
 
@@ -125,38 +127,216 @@ def test_keep_sentinel_protects_dead_pid_root(tmp_path, monkeypatch):
     assert [item.path.name for item in plan["keep"]] == ["motion_revise_111"]
 
 
-def test_tool_dry_run_then_apply(tmp_path):
+def test_tool_dry_run_rejects_legacy_apply_and_runs_manifest_flow(tmp_path):
     root = tmp_path / "pytest_tmp"
     root.mkdir()
     old = _make_dir(root, "run_old", age_sec=10 * 3600)
     new = _make_dir(root, "run_new", age_sec=60)
+    prot = tmp_path / "protected_doc.txt"
+    prot.write_text("keep-exact", encoding="utf-8")
     report_path = tmp_path / "report.json"
+    manifest_path = tmp_path / "manifest.json"
+    receipt_path = tmp_path / "receipt.json"
 
+    # 1) 默认只读 dry-run + 冻结清单
     rc = tool.main(["--root", str(root), "--keep-latest", "1",
+                    "--protect", str(prot),
+                    "--manifest-out", str(manifest_path),
                     "--json-out", str(report_path)])
     assert rc == 0
     assert old.exists(), "dry-run 不得删除任何文件"
     report = json.loads(report_path.read_text(encoding="utf-8"))
     assert report["summary"]["candidate_roots"] == 1
     assert report["summary"]["candidate_files"] >= 2
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    sha = manifest["manifest_sha256"]
+    assert sha and manifest["schema"] == "workspace.cleanup/1"
 
-    rc = tool.main(["--root", str(root), "--keep-latest", "1",
-                    "--apply", "--permanent", "--json-out", str(report_path)])
+    # 2) 旧式不带 --manifest 的 --apply --permanent 必须被拒收
+    assert tool.main(["--root", str(root), "--keep-latest", "1",
+                      "--apply", "--permanent"]) == 2
+    assert old.exists(), "无清单的 --apply --permanent 必须拒收且不删文件"
+
+    # 3) 错误 SHA-256 必须被拒收
+    assert tool.main(["--apply", "--manifest", str(manifest_path),
+                      "--expect-sha256", "0" * 64, "--permanent"]) == 2
+    assert old.exists(), "SHA-256 失配不得删除任何文件"
+
+    # 4) 合法清单绑定执行 + 回执 + 保护核验
+    rc = tool.main(["--apply", "--manifest", str(manifest_path),
+                    "--expect-sha256", sha, "--permanent",
+                    "--receipt-out", str(receipt_path)])
     assert rc == 0
     assert not old.exists()
     assert new.exists(), "保留窗口内的 basetemp 不得被删除"
-    report = json.loads(report_path.read_text(encoding="utf-8"))
-    assert report["result"]["removed"] == 1
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert receipt["status"] == "completed"
+    assert receipt["removed"] == 1
+    assert receipt["protection_verify"]["ok"] is True
 
 
-def test_tool_pid_roots_keep_active(tmp_path, monkeypatch):
+def test_tool_pid_roots_keep_active_via_manifest(tmp_path, monkeypatch):
     root = tmp_path / "pytest_tmp"
     root.mkdir()
     old = _make_dir(root, "motion_revise_111", age_sec=10 * 3600)
     live = _make_dir(root, "motion_revise_222", age_sec=10 * 3600)
+    manifest_path = tmp_path / "pid_manifest.json"
     monkeypatch.setattr(ts, "pid_is_alive", lambda pid: pid == 222)
-    rc = tool.main(["--root", str(root), "--keep-latest", "0",
-                    "--apply", "--permanent"])
-    assert rc == 0
+
+    assert tool.main(["--root", str(root), "--keep-latest", "0",
+                      "--manifest-out", str(manifest_path)]) == 0
+    sha = json.loads(manifest_path.read_text(encoding="utf-8"))["manifest_sha256"]
+    assert tool.main(["--apply", "--manifest", str(manifest_path),
+                      "--expect-sha256", sha, "--permanent"]) == 0
     assert not old.exists()
     assert live.exists()
+
+
+def test_manifest_tamper_archive_resume_and_post_freeze_guard(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / ".git").mkdir(parents=True)
+    (ws / "output").mkdir()
+    (ws / "output" / "final.json").write_text("prod", encoding="utf-8")
+    t1_cache = _make_dir(ws, "__pycache__", age_sec=1.0, files=1)
+    t2_old = _make_dir(ws / ".tmp", "old_job", age_sec=200 * 3600, files=2)
+    t2_protected_later = _make_dir(ws / ".tmp", "later_keep", age_sec=200 * 3600, files=1)
+    manifest_path = tmp_path / "ws_manifest.json"
+    receipt_path = tmp_path / "ws_receipt.json"
+    archive_zip = tmp_path / "backup.zip"
+
+    rc = tool.main(["--discover", "--workspace-root", str(ws),
+                    "--t2-ttl-hours", "168",
+                    "--manifest-out", str(manifest_path)])
+    assert rc == 0
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    sha = manifest["manifest_sha256"]
+    relpaths = {c["relpath"] for c in manifest["candidates"]}
+    assert "__pycache__" in relpaths
+    assert ".tmp/old_job" in relpaths
+    assert ".tmp/later_keep" in relpaths
+
+    # 归档路径不得落在工作区内部
+    with pytest.raises(ValueError, match="仓库根之外"):
+        ts.apply_cleanup_manifest(manifest_path, expect_sha256=sha,
+                                  mode="archive", archive_out=ws / "inside.zip")
+
+    # 篡改清单后即使传旧 sha 也拒收
+    tampered = tmp_path / "tampered.json"
+    bad = dict(manifest)
+    bad["allow_tiers"] = ["T0"]
+    tampered.write_text(json.dumps(bad), encoding="utf-8")
+    with pytest.raises(ValueError, match="SHA-256"):
+        ts.apply_cleanup_manifest(tampered, expect_sha256=sha, mode="permanent")
+
+    # 清单冻结后被加了 .keep 哨兵的目录在执行期必须被守卫拦下
+    (t2_protected_later / ".keep").write_text("stay", encoding="utf-8")
+    # 预写一个模拟中断回执（假设 __pycache__ 已完成，测 --resume 跳过）
+    cache_cid = next(c["id"] for c in manifest["candidates"] if c["relpath"] == "__pycache__")
+    receipt_path.write_text(json.dumps({
+        "schema": ts.SCHEMA_CLEANUP_RECEIPT,
+        "manifest_sha256": sha,
+        "items": [{"id": cache_cid, "path": str(t1_cache), "status": "done", "size_bytes": 1024}],
+    }), encoding="utf-8")
+
+    rc2 = tool.main(["--apply", "--manifest", str(manifest_path),
+                     "--expect-sha256", sha, "--mode", "archive",
+                     "--archive-out", str(archive_zip),
+                     "--receipt-out", str(receipt_path), "--resume"])
+    # later_keep 被护栏拒收 → 状态 partial_failed (rc=1)
+    assert rc2 == 1
+    assert t1_cache.exists(), "resume 应跳过回执中已完成的项"
+    assert not t2_old.exists(), "未保护的过期 T2 应归档并删除"
+    assert t2_protected_later.exists(), "冻结后加 .keep 的目录绝不能删"
+    assert archive_zip.is_file()
+    import zipfile
+    with zipfile.ZipFile(archive_zip, "r") as zf:
+        assert any(".tmp/old_job" in n for n in zf.namelist())
+    rec = json.loads(receipt_path.read_text(encoding="utf-8"))
+    assert rec["protection_verify"]["ok"] is True
+    assert rec["skipped"] == 1
+
+
+def test_workspace_temp_manager_lifecycle_and_integrity_guard(tmp_path):
+    mgr = ts.WorkspaceTempManager(tmp_path / "managed", default_ttl_hours=1.0)
+    with mgr.scoped("ok_job") as work:
+        (work / "tmp.txt").write_text("ok", encoding="utf-8")
+        assert (work / ts.WorkspaceTempManager.META_FILENAME).is_file()
+    assert not work.exists(), "正常退出必须自动回收"
+
+    kept_dir = None
+    with pytest.raises(RuntimeError, match="boom"):
+        with mgr.scoped("fail_job", keep_on_failure=True) as work:
+            kept_dir = work
+            (work / "diag.txt").write_text("keep-me", encoding="utf-8")
+            raise RuntimeError("boom")
+    assert kept_dir is not None and kept_dir.exists()
+    meta = json.loads((kept_dir / ts.WorkspaceTempManager.META_FILENAME).read_text(encoding="utf-8"))
+    assert meta["status"] == "failed" and meta["error_type"] == "RuntimeError"
+
+    # 修改 mtime 模拟过期（注意：测试进程本身是活 PID，这里写死一个死 PID 测试 prune）
+    meta["pid"] = 4000000
+    (kept_dir / ts.WorkspaceTempManager.META_FILENAME).write_text(json.dumps(meta), encoding="utf-8")
+    old_ts = time.time() - 5 * 3600
+    for p in kept_dir.rglob("*"):
+        os.utime(p, (old_ts, old_ts))
+    os.utime(kept_dir, (old_ts, old_ts))
+    dry = mgr.prune_expired(ttl_hours=1.0, dry_run=True)
+    assert len(dry["reap"]) == 1 and kept_dir.exists()
+    applied = mgr.prune_expired(ttl_hours=1.0, dry_run=False)
+    assert applied["removed"] == 1 and not kept_dir.exists()
+
+    # IntegrityGuard 校验正常 / 篡改 / 新增 / 删除
+    prot = tmp_path / "prot"
+    prot.mkdir()
+    f1 = prot / "a.json"
+    f1.write_text('{"v": 1}', encoding="utf-8")
+    snap = ts.IntegrityGuard.snapshot([prot], base_root=tmp_path)
+    assert ts.IntegrityGuard.verify(snap, base_root=tmp_path)["ok"] is True
+    f1.write_text('{"v": 2}', encoding="utf-8")
+    (prot / "extra.json").write_text("x", encoding="utf-8")
+    res = ts.IntegrityGuard.verify(snap, base_root=tmp_path)
+    assert res["ok"] is False
+    assert len(res["changed"]) == 1 and len(res["added"]) == 1
+
+
+def test_reparse_point_is_refused_by_remove_tree(tmp_path, monkeypatch):
+    import stat
+    from types import SimpleNamespace
+
+    target = _make_dir(tmp_path, "junction_like", age_sec=100)
+    real_lstat = os.lstat
+
+    def _fake_lstat(p, *args, **kwargs):
+        res = real_lstat(p, *args, **kwargs)
+        if Path(p).resolve() == target.resolve():
+            return SimpleNamespace(
+                st_mode=res.st_mode, st_size=res.st_size, st_mtime=res.st_mtime,
+                st_file_attributes=stat.FILE_ATTRIBUTE_REPARSE_POINT,
+            )
+        return res
+
+    monkeypatch.setattr(os, "lstat", _fake_lstat)
+    ok, reason = ts.remove_tree(target, permanent=True)
+    assert not ok and reason == "reparse_or_symlink_refused"
+    assert (target / "f0.bin").exists()
+
+
+def test_unreadable_temp_dir_goes_to_t3_never_t2(tmp_path, monkeypatch):
+    ws = tmp_path / "ws"
+    stale = _make_dir(ws / ".tmp", "locked_dir", age_sec=200 * 3600, files=1)
+    real_inspect = ts._inspect_entry
+
+    def _fake_inspect(path, *, cap=ts._SIZE_SCAN_FILE_CAP):
+        info = real_inspect(path, cap=cap)
+        if Path(path).resolve() == stale.resolve():
+            info["unreadable"] = True
+            info["error"] = "PermissionError: denied"
+        return info
+
+    monkeypatch.setattr(ts, "_inspect_entry", _fake_inspect)
+    disc = ts.discover_workspace_candidates(ws, t2_ttl_hours=168.0)
+    assert disc["summary"]["T2"]["count"] == 0
+    t3 = disc["tiers"]["T3"]
+    assert any(r["relpath"] == ".tmp/locked_dir" and r["category"] == "unreadable_access_denied" for r in t3)
+
+

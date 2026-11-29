@@ -44,43 +44,21 @@ _PAID_EVENTS = frozenset({"request_sent", "http_attempt", "video_submit",
 _FAILURE_MARKERS = ("failed", "error", "timeout", "blocked", "rejected", "exhausted")
 
 
+from shared.json_io import safe_read_json, safe_read_jsonl
+
 # ---------------------------------------------------------------------------
-# 读取原语（全部容错）
+# 读取原语（全部容错，复用 shared.json_io 单源）
 # ---------------------------------------------------------------------------
 def _load_json(path: Path, warnings: list[str]) -> dict | None:
-    if not path.is_file():
-        return None
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
-        warnings.append("%s 不可读: %s" % (path.name, exc))
-        return None
-    return data if isinstance(data, dict) else None
+    data, warns = safe_read_json(path, expected_type=dict, default=None)
+    warnings.extend(w for w in warns if "顶层不是预期类型" not in w)
+    return data
 
 
 def _read_jsonl(path: Path, warnings: list[str]) -> list[dict]:
     """逐行容错解析：坏行计入 warnings 并跳过，其余行保留."""
-    if not path.is_file():
-        return []
-    rows: list[dict] = []
-    try:
-        text = path.read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        warnings.append("%s 不可读: %s" % (path.name, exc))
-        return []
-    for lineno, line in enumerate(text.splitlines(), 1):
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            row = json.loads(line)
-        except json.JSONDecodeError:
-            warnings.append("%s:%d JSONL 行损坏，已跳过" % (path.name, lineno))
-            continue
-        if isinstance(row, dict):
-            rows.append(row)
-        else:
-            warnings.append("%s:%d 不是 JSON 对象，已跳过" % (path.name, lineno))
+    rows, warns, _stats = safe_read_jsonl(path, require_dict=True)
+    warnings.extend(warns)
     return rows
 
 

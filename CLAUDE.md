@@ -36,6 +36,15 @@ Claude 负责 aiVideo 的实施、测试、运行与交付。目标与授权以�
 - 涉及视听内容或真实生成时，按 [视听设计与生成前核对](AGENTS.md#视听设计与生成前核对)检查主张、声音、首尾状态、连续性及模型能力。
 - 正确性与身份约束按契约执行；审美和启发式规则按已确认等级使用，调整判据须有判别证据。
 
+## 文件治理的执行与交付
+
+遵循 [AGENTS.md「文件与运行产物治理」](AGENTS.md#文件与运行产物治理) 与 [文件治理规范](docs/repo-hygiene/README.md)：
+
+1. 开工前先检索 `shared/test_scratch.py`、`shared/json_io.py`、`tools/workspace_size_audit.py`、`tests/support/factory.py` 与现役子命令组；确需新增文件时在交付记录中说明职责、已检索位置及不能复用的原因。
+2. 测试与离线工具在导入产品包前必须完成目录隔离与外网阻断（`tests/conftest.py` 初始化期阻断与 `tools/probe_isolation.py`），不得豁免真实外网连接。
+3. 清理历史资料前先跑 `--discover-temp` / `--manifest-out` 只读出单并由 `IntegrityGuard` 冻结保护快照；经用户明确审批具体清单后方可执行 `--apply --manifest --expect-sha256` 并输出可恢复回执与事后复核。
+4. 交付前运行 `python tools/workspace_size_audit.py --check-hygiene`、`python tools/ruff_gate.py` 与受影响门禁测试，如实分账「规范与工具完成 / 干跑清点完成 / 实际清理完成」。
+
 ## 工作包执行与阶段交付
 
 开工时用一句话固定总完成判据，写明最终产物、必要验收和交付位置，并沿用计划的模块 ID。同时把工作拆成可核验的**待办清单**（按交付物与依赖拆分，每项写明完成判据），开工前建好、执行中逐项勾销；未完成条目不得用阶段汇报代替继续执行。维护一份简短持续记录，包含总目标、当前模块、剩余模块、授权与预算、下一动作及证据位置；每次反馈或上下文交接后从该记录继续。用户明确变更目标时再调整总目标。

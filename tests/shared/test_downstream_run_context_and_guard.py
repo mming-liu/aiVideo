@@ -164,9 +164,11 @@ def test_module_level_helpers_are_noops_without_guard():
 
 def test_image_generation_fails_closed_before_http(monkeypatch):
     monkeypatch.setenv("VOLCENGINE_API_KEY", "fake-key")
+    from _image_gen import volcengine_provider as vp
     from _image_gen.models import ImageGenerationRequest
     from _image_gen.volcengine_provider import VolcengineImageService
 
+    monkeypatch.setattr(vp, "VOLCENGINE_API_KEY", "fake-key")
     service = VolcengineImageService()
     req = ImageGenerationRequest(prompt="a frame", size="1440x2560", shot_index=1)
     guard = outbound_guard.OutboundGuard(phase_logical={"image_gen": 0})
