@@ -17,6 +17,7 @@
 - **图片来源标记（逐图）**：`register_scene` / `register_prop` 只写文本描述与目标字段，**不再**给条目盖 `video_style`——注册文本不能证明目录里遗留图片的来源。图片来源标记（场景 `wide_image_video_style` 等、道具 `image_video_style` + 图片级合同版本）只能由 `set_assets(source="generated")` / `set_asset(source="generated")`（成功生成）或显式迁移写入；复用路径默认 `source="reuse"`，不得改写标记。
 - **判据复用**：`resolve_scene()` / `resolve_prop()` **逐图**复用 `resolve_style_state()` 与 `style_strict()`；`legacy_unstamped` / `style_mismatch` 默认拒收，`ASSET_STYLE_STRICT=0` 降级放行但返回 `strict=False` 与原因；`style_unknown` / 合同版本过高 / 结构非法任何开关都不放行；条目级 `video_style` 不参与放行。
 - **注入面收口**：`get_all_assets_as_registry(*, style=...)` 只返回通过逐图判据的图片；`step02_video_gen/prompt_builder.py`（registry + r2v 场景/道具参考图）、`shared/vimax_bridge.py` 道具参考图、`shared/vimax_bridge_parts/contract_and_refs.py` 的场景收集与空间物体收集均改走 `resolve_scene/resolve_prop` + `load(read_only=True)`；`step02a_frame_gen/main.py` 预检只读。`asset_gen` 复用旧图前先过判据，不通过则重新生成并在成功后盖章；`step01_script_gen/asset_extractor.py` 仍只取文本描述。
+- **复用与预检同源**：`asset_gen` 复用 `wide.png`/`prop.png` 前必须 `resolve_scene`/`resolve_prop` 通过；场景还要求 **wide 视图本身**已核准（near-only 核准不得放行遗留 wide）。`--plan-only` 的 `scene_assets`/`prop_assets` 改由同一 resolver 生成：旧图计入 `to_generate`，并在 `reasons`/`reason` 标出 `legacy_unstamped`/`style_mismatch`/`missing`。
 - **迁移候选**：`tools/migrate_asset_style.py --scan-scene-prop --global-dir <book>/global --target-style gufeng [--out x.json]` 逐图扫描（缺 `*_image_video_style` ⇒ `legacy_unstamped`），输出每图建议标记，**不写正式库**。
 - **正式库现状（只读扫描 v2，2026-11-29）**：`output/锦衣夜行/global` 共 2 场景 / 6 道具：场景 **1 项待迁移**（`照月湾荷塘`：wide/near/side 均 `legacy_unstamped`）、1 项无图；道具 **3 项待迁移**（`油纸伞`/`酒壶`/`钓杆`）、3 项无图。候选报告见 `.tmp/o14_scene_prop_scan_v2.json`。写入正式库仍需人工逐图声明来源与操作者；未迁移期间这些图片不进入 prompt（隔离生效，属预期）。
 - **回归**：`tests/shared/test_scene_prop_style_isolation.py`（13 项：只读装载、损坏、逐图 legacy/mismatch/unknown、`STRICT=0`、注册不伪造来源、生成/复用标记差异、两个消费入口最小反例、扫描只读）；`tests/tools/test_migrate_asset_style.py` 增加逐图扫描用例。
@@ -82,7 +83,7 @@
 | 组 | tests | skipped | xfailed | passed | failed |
 |---|---:|---:|---:|---:|---:|
 | step01 | 3,495 | 174 | 1 | 3,320 | 0 |
-| shared | 1,358 | 1 | 0 | 1,357 | 0 |
+| shared | 1,362 | 1 | 0 | 1,361 | 0 |
 | step02a | 218 | 4 | 0 | 214 | 0 |
 | step02b | 205 | 4 | 0 | 201 | 0 |
 | step03 | 124 | 0 | 0 | 124 | 0 |
@@ -90,7 +91,7 @@
 | tools_text_integration | 421 | 1 | 0 | 420 | 0 |
 | rest | 53 | 0 | 0 | 53 | 0 |
 
-合计（8 组）：**6,123 passed / 186 skipped / 1 xfailed / 0 failed**（`step01` 的 175 个 skip 中含 1 个 xfailed；`step04` 组已合并 enhancements）。此前“6,299 passed”把含跳过项的 tests 总数误写成 passed，已更正；跳过项为外部语料、正式稿缺失等显式声明项。
+合计（8 组）：**6,127 passed / 186 skipped / 1 xfailed / 0 failed**（`step01` 的 175 个 skip 中含 1 个 xfailed；`step04` 组已合并 enhancements）。本轮多次整组运行出现 pytest 临时根被外部删除、step01 子进程探针偶发挂起等环境抖动；把 `TMP/TEMP` 隔离到新建目录后按组复跑，step01/step04/tools 均以同一入口通过（3,320 / 434 / 420）。跳过项为外部语料、正式稿缺失等显式声明项。
 - 门禁：`workspace_size_audit.py gates` 的 `hygiene/ruff/duplicate_large_files/core_code_size` 全绿；仍红仅 `tmp_stale_dirs`（51 个 ACL 拒绝目录（内容未知），需管理员）。
 - 指纹：`RULE_SOURCE_FINGERPRINT=4fba3d45a6851f41`（未变）；`PROMPT_SOURCE_FINGERPRINT=d4b00c5de503ec5a`（仅诊断字段；门禁 commit 内保留原审计值，属历史字段语义）。
 
@@ -104,4 +105,5 @@
 - **迁移候选 v2（逐图、只读）**：场景 2 项（待迁移 1：`照月湾荷塘` wide/near/side；无图 1）；道具 6 项（待迁移 3：`油纸伞`/`酒壶`/`钓杆`；无图 3）。报告 `.tmp/o14_scene_prop_scan_v2.json`，未写任何资产库。
 - **清理候选 v2（只读）**：`--discover` 报告 `.tmp/o14_cleanup_candidates_v2.json`：T1 19 项（5.0 MB）、T2 0、T3 122 项（888 MB）。未冻结批准清单、未删除任何内容。
 - **文档更正**：O14 回滚范围改为“8 份门禁已备份、实际改 12 文件、快照 zip 与发布台账未备份、无事务临时备份，不声称完整恢复”；回归表按 tests/skipped/passed 分列（8 组 + enhancements 合计 6,113 passed / 186 skipped / 0 failed）；`docs/repo-hygiene/README.md` 将 ACL 拒绝目录改为“内容未知、须重新盘点审批”，8.95 GB 标注为表观字节、硬链接与回收站使真实释放远小于此。
-- **回归**：受影响套件 `tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen`、`tests/step04_merge/test_bgm_ducking.py` → **全量 8 组合计 6,123 passed / 186 skipped / 1 xfailed / 0 failed**；`--fast` 191 passed；`ruff_gate` / `hygiene` 绿；`gates` 仅 `tmp_stale_dirs`（51 个 ACL 目录）红。
+- **补充 P1-A/P1-B（复核追加）**：`asset_gen.py` 不再凭文件存在复用旧图，改为 `_scene_reuse_ready`/`_prop_reuse_ready`（文件 >5 KB 且 resolver 核准，场景要求 wide 视图核准）；`step02a --plan-only` 的 `scene_assets`/`prop_assets` 改由 `_plan_scene_prop_assets()` 消费 resolver，旧图计待生成并带原因。提交 `ea35d31`；剩余消费点（`vimax_bridge` 道具、`prompt_builder` r2v）改用 resolver 返回的图片路径（`ff045e2`）。
+- **回归**：受影响套件 `tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen`、`tests/step04_merge/test_bgm_ducking.py` → **全量 8 组合计 6,127 passed / 186 skipped / 1 xfailed / 0 failed**；`--fast` 191 passed；`ruff_gate` / `hygiene` 绿；`gates` 仅 `tmp_stale_dirs`（51 个 ACL 目录）红。
