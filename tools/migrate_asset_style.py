@@ -70,10 +70,13 @@ from shared.character_bank import (  # noqa: E402
     CharacterBank,
     StyleBank,
     normalize_video_style,
+    resolve_style_state,
 )
+from shared.assets_bank import PropAssetsBank, SceneAssetsBank  # noqa: E402
 from shared.json_io import atomic_dump_json  # noqa: E402
 
 SCHEMA = "asset_style_migration/1"
+SCENE_PROP_SCAN_SCHEMA = "scene_prop_style_scan/1"
 _VIEWS = ("front", "base", "side", "back", "face")
 _HEX_LEN = 64
 _OPS_TS = lambda: datetime.now().isoformat(timespec="seconds")  # noqa: E731
@@ -282,6 +285,78 @@ def _load_source_banks(source: dict) -> tuple[dict, dict | None, Path, Path | No
         except BankLoadError as exc:
             raise MigrationError("invalid_source_bank", str(exc)) from exc
     return copy.deepcopy(cb_data), copy.deepcopy(sb_data), cb_path.parent, sb_dir
+
+
+def scan_scene_prop_candidates(global_dir: str | Path, *, target_style: str,
+                               operator: str = "",
+                               basis: dict | None = None) -> dict:
+    """扫描场景/道具库的画风标记，产出迁移候选（**只读**，不写正式库）.
+
+    源目录布局：`<global_dir>/scenes_bank/scenes_bank.json` 与
+    `<global_dir>/props_bank/props_bank.json`。每条输出当前标记、画风判定
+    （`ok` / `style_mismatch` / `legacy_unstamped`）、是否已有资产图，以及
+    建议标记（`target_style` + `asset_contract_version`）。写入正式库必须另行
+    人工声明来源与操作者后走既有迁移候选流程，本函数不落盘任何资产库。
+    """
+    target = normalize_video_style(target_style)
+    if not target:
+        raise MigrationError("invalid_target_style", "target_style 不能为空")
+    root = Path(global_dir).expanduser()
+    if not root.is_absolute():
+        root = _REPO_ROOT / root
+    root = root.resolve()
+    if not root.is_dir():
+        raise MigrationError("source_not_found", f"global 目录不存在: {root}")
+
+    report: dict = {
+        "schema": SCENE_PROP_SCAN_SCHEMA,
+        "generated_at": _OPS_TS(),
+        "operator": str(operator or ""),
+        "basis": dict(basis or {}),
+        "target_style": target,
+        "source_root": str(root),
+        "banks": {},
+        "summary": {},
+    }
+    for label, bank_cls, subdir in (
+        ("scenes", SceneAssetsBank, "scenes_bank"),
+        ("props", PropAssetsBank, "props_bank"),
+    ):
+        bank = bank_cls(root / subdir)
+        try:
+            data = bank.load(read_only=True)
+        except BankLoadError as exc:
+            raise MigrationError("invalid_source_bank", str(exc)) from exc
+        entries = data.get("scenes") or data.get("props") or {}
+        rows: list[dict] = []
+        for ident in sorted(entries):
+            entry = entries.get(ident)
+            current = normalize_video_style((entry or {}).get("video_style"))
+            state = resolve_style_state(current, current=target, epoch="")
+            if label == "scenes":
+                has_asset = any((bank.get_wide_image(ident),
+                                 bank.get_near_image(ident),
+                                 bank.get_side_image(ident)))
+            else:
+                has_asset = bool(bank.get_asset_image(ident))
+            rows.append({
+                "identifier": ident,
+                "current_video_style": current,
+                "state": state,
+                "has_asset": has_asset,
+                "candidate": None if state == "ok" else {
+                    "video_style": target,
+                    "asset_contract_version": ASSET_CONTRACT_VERSION,
+                    "requires_operator_declaration": True,
+                },
+            })
+        report["banks"][label] = rows
+        report["summary"][label] = {
+            "total": len(rows),
+            "ok": sum(1 for r in rows if r["state"] == "ok"),
+            "pending": sum(1 for r in rows if r["candidate"]),
+        }
+    return report
 
 
 def _assert_candidate_root(candidate_root: Path, cb_dir: Path, sb_dir: Path | None) -> None:
@@ -550,17 +625,53 @@ def apply_migration(manifest_path: str | Path, candidate_root: str | Path,
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="按显式声明生成旧资产画风迁移候选（不写正式资产库）")
-    parser.add_argument("--manifest", required=True, help="迁移声明 JSON 路径")
-    parser.add_argument("--candidate-root", required=True,
+    parser.add_argument("--manifest", help="迁移声明 JSON 路径")
+    parser.add_argument("--candidate-root",
                         help="隔离候选根（不得位于源资产库或 output/ 内）")
     parser.add_argument("--dry-run", action="store_true",
                         help="只校验并打印差异，不写候选")
+    parser.add_argument("--scan-scene-prop", action="store_true",
+                        help="只扫描场景/道具库的画风标记并产出候选报告（不写正式库）")
+    parser.add_argument("--global-dir", default=None,
+                        help="配合 --scan-scene-prop：本书 global 目录（含 scenes_bank/props_bank）")
+    parser.add_argument("--target-style", default="", help="配合 --scan-scene-prop：目标画风")
+    parser.add_argument("--out", default=None,
+                        help="配合 --scan-scene-prop：候选报告输出 JSON（不得落在 global 目录内）")
     parser.add_argument("--json", action="store_true", help="输出 JSON 摘要")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
+    if args.scan_scene_prop:
+        if not args.global_dir or not str(args.target_style or "").strip():
+            print("[migrate_asset_style] --scan-scene-prop 需要 --global-dir 与 --target-style")
+            return 2
+        try:
+            result = scan_scene_prop_candidates(
+                args.global_dir, target_style=args.target_style)
+        except MigrationError as exc:
+            print(json.dumps(exc.to_dict(), ensure_ascii=False) if args.json
+                  else f"[migrate_asset_style] 拒绝：{exc}")
+            return 2
+        if args.out:
+            out_path = Path(args.out).expanduser()
+            if not out_path.is_absolute():
+                out_path = _REPO_ROOT / out_path
+            out_path = out_path.resolve()
+            source_root = Path(result["source_root"])
+            if _inside(out_path, source_root):
+                print("[migrate_asset_style] 拒绝：候选报告不得写进 global 源目录")
+                return 2
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            atomic_dump_json(out_path, result, ensure_ascii=False, indent=2)
+        print(json.dumps(result["summary"], ensure_ascii=False) if args.json
+              else "[migrate_asset_style] scan -> " + json.dumps(
+                  result["summary"], ensure_ascii=False))
+        return 0
+    if not args.manifest or not args.candidate_root:
+        print("[migrate_asset_style] 需要 --manifest 与 --candidate-root（或 --scan-scene-prop）")
+        return 2
     try:
         result = apply_migration(args.manifest, args.candidate_root,
                                  dry_run=args.dry_run)

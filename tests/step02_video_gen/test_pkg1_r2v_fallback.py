@@ -22,7 +22,7 @@ class _SceneBank:
     def __init__(self, wide):
         self._wide = wide
 
-    def load(self):
+    def load(self, read_only=False):
         pass
 
     def get_all_identifiers(self):
@@ -37,9 +37,12 @@ class _SceneBank:
     def get_near_image(self, sid):
         return None
 
+    def resolve_scene(self, sid, *, style=None):
+        return {"ok": True, "reason": "", "images": {"wide": self._wide}}
+
 
 class _PropBank:
-    def load(self):
+    def load(self, read_only=False):
         pass
 
     def get_all_identifiers(self):

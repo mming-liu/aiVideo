@@ -51,7 +51,7 @@ def _stub_collection_env(monkeypatch, tmp_path, chars, registry):
     monkeypatch.setattr(rc, "get_ref_limit", lambda model=None: 3)
 
     class _EmptyPropBank:
-        def load(self):
+        def load(self, read_only=False):
             return None
 
         def get_all_identifiers(self):

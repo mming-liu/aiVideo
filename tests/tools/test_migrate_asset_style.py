@@ -248,3 +248,22 @@ def test_style_bank_candidate_is_loadable(tmp_path):
     resolved = sb.get_anchor_for_style("gufeng")
     assert resolved["ok"] is True
     assert resolved["path"]
+
+def test_cli_scan_scene_prop_candidates(tmp_path, capsys, monkeypatch):
+    monkeypatch.setenv("VIDEO_STYLE", "gufeng")
+    global_dir = tmp_path / "global"
+    scenes = global_dir / "scenes_bank"
+    scenes.mkdir(parents=True)
+    (scenes / "scenes_bank.json").write_text(
+        json.dumps({"scenes": {"照月湾小舟": {"wide_desc": "河湾小船"}}}), encoding="utf-8")
+    out = tmp_path / "scan.json"
+    rc = mas.main(["--scan-scene-prop", "--global-dir", str(global_dir),
+                   "--target-style", "gufeng", "--out", str(out), "--json"])
+    assert rc == 0
+    payload = json.loads(out.read_text(encoding="utf-8"))
+    assert payload["summary"]["scenes"] == {"total": 1, "ok": 0, "pending": 1}
+    assert payload["banks"]["scenes"][0]["candidate"]["video_style"] == "gufeng"
+    # 源库一个字节都不改
+    assert json.loads((scenes / "scenes_bank.json").read_text(encoding="utf-8")) == {
+        "scenes": {"照月湾小舟": {"wide_desc": "河湾小船"}}}
+    capsys.readouterr()

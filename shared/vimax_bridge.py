@@ -575,7 +575,7 @@ def _collect_prop_asset_refs(shot: dict, limit: int = 2,
     try:
         from shared.assets_bank import PropAssetsBank
         pbank = PropAssetsBank()
-        pbank.load()
+        pbank.load(read_only=True)
         if frame_desc is not None:
             search_text = frame_desc
         else:
@@ -594,6 +594,9 @@ def _collect_prop_asset_refs(shot: dict, limit: int = 2,
         hits: list[tuple[str, str]] = []
         for pid in pbank.get_all_identifiers():
             if not pid:
+                continue
+            # 2026-11-29 O9 扩展：道具参考图必须过画风判据（旧画风/无标记不注入）
+            if not pbank.resolve_prop(pid).get("ok"):
                 continue
             entry = pbank.get_prop(pid) or {}
             if _is_space_object_prop(entry):

@@ -83,9 +83,13 @@ def test_g1c_prop_synonym_fishing_rod_matches(tmp_path, monkeypatch):
 
     prop_img = _png(tmp_path / "props_bank" / "钓杆" / "prop.png")
     (tmp_path / "props_bank" / "props_bank.json").write_text(
-        json.dumps({"props": {"钓杆": {"category": "渔具", "consistent_terms": ["钓杆"], "image": str(prop_img)}}}, ensure_ascii=False),
+        json.dumps({"props": {"钓杆": {"category": "渔具", "consistent_terms": ["钓杆"],
+                                      "image": str(prop_img), "video_style": "gufeng",
+                                      "asset_contract_version": 2}}},
+                   ensure_ascii=False),
         encoding="utf-8",
     )
+    monkeypatch.setenv("VIDEO_STYLE", "gufeng")
     monkeypatch.setattr("shared.paths.props_bank_dir", lambda: tmp_path / "props_bank")
     refs = vb._collect_prop_asset_refs(
         {"index": 3, "ff_desc": "甲左手握钓竿垂湖面。", "location": "水湾"},

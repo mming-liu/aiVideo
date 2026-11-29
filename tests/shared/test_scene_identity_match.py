@@ -108,7 +108,7 @@ class _FakeSceneBank:
         self._entries = entries
         self._images = images
 
-    def load(self):
+    def load(self, read_only=False):
         return None
 
     def get_all_identifiers(self):

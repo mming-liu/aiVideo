@@ -20,9 +20,63 @@ bank → registry）：
     <identifier>/prop.png     ← 道具资产图（棚拍白底）
 """
 
-import json
 from copy import deepcopy
 from pathlib import Path
+
+from shared.character_bank import (
+    ASSET_CONTRACT_VERSION,
+    BankLoadError,
+    _bank_load,
+    _contract_problem,
+    current_video_style,
+    normalize_video_style,
+    resolve_style_state,
+    style_reason_text,
+    style_strict,
+)
+
+#: 场景/道具条目的画风判据文案（角色库文案里的“角色/锚点”不适用于资产图）.
+_ASSET_REASON_TEXT = {
+    "not_found": "场景/道具不存在",
+    "asset_missing": "资产图不存在",
+}
+
+
+def _reason_text(reason: str) -> str:
+    return _ASSET_REASON_TEXT.get(str(reason)) or style_reason_text(reason)
+
+
+def _entry_style_usable(entry, *, current: str, strict: bool) -> tuple[bool, str]:
+    """场景/道具条目能否在当前画风下复用（与角色库同一 `resolve_style_state`）.
+
+    返回 `(usable, reason)`：`reason=""` = 带标记且一致；`style_mismatch` /
+    `legacy_unstamped` 在 `strict=False` 下降级为可用但仍返回原因；
+    `style_unknown` / `unsupported_contract` / `invalid_structure` 任何开关都不放行。
+    """
+    if not normalize_video_style(current):
+        return False, "style_unknown"
+    if not isinstance(entry, dict):
+        return False, "invalid_structure"
+    problem = _contract_problem(entry)
+    if problem:
+        return False, problem
+    state = resolve_style_state(entry.get("video_style"), current=current, epoch="")
+    if state == "ok":
+        return True, ""
+    return (not strict), state
+
+
+def _stamp_new_entry(entry: dict) -> None:
+    """给**新建**的场景/道具条目盖画风标记；历史条目一律不回填.
+
+    当前画风读不到时留空（缺标记 ⇒ `legacy_unstamped`），不写伪造来源。
+    """
+    style = current_video_style()
+    if not style:
+        return
+    entry.setdefault("video_style", style)
+    entry.setdefault("asset_contract_version", ASSET_CONTRACT_VERSION)
+
 
 
 def _book_global_dir() -> Path:
@@ -117,6 +171,26 @@ _EMPTY_SCENES: dict = {
 }
 
 
+def _validate_scenes_payload(payload) -> dict:
+    """场景库结构校验；非法时抛 `BankLoadError(invalid_structure)`."""
+    if not isinstance(payload, dict):
+        raise BankLoadError("scenes_bank.json", "invalid_structure", "顶层必须是对象")
+    scenes = payload.get("scenes", {})
+    if not isinstance(scenes, dict):
+        raise BankLoadError("scenes_bank.json", "invalid_structure", "scenes 必须是对象")
+    for ident, entry in scenes.items():
+        if not isinstance(entry, dict):
+            raise BankLoadError("scenes_bank.json", "invalid_structure",
+                                f"场景 {ident!r} 的条目必须是对象")
+    meta = payload.get("meta", {})
+    if not isinstance(meta, dict):
+        raise BankLoadError("scenes_bank.json", "invalid_structure", "meta 必须是对象")
+    loaded = dict(payload)
+    loaded["scenes"] = scenes
+    loaded.setdefault("meta", {"last_updated_chapter": 0, "total_scenes": 0})
+    return loaded
+
+
 class SceneAssetsBank:
     """跨章节场景资产（大场景 + 近景）持久化."""
 
@@ -128,24 +202,25 @@ class SceneAssetsBank:
             self._bank_dir = scenes_bank_dir()
         self._bank_path = self._bank_dir / "scenes_bank.json"
         self._data: dict = deepcopy(_EMPTY_SCENES)
+        #: 最近一次 `load()` 的结果：`unloaded` / `ok` / `missing` / 结构化失败原因
+        self.load_state: str = "unloaded"
 
     # -- 读写 ----------------------------------------------------------------
 
-    def load(self) -> dict:
-        """从磁盘加载 bank，不存在则返回空结构."""
-        if self._bank_path.exists():
-            try:
-                with open(self._bank_path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                loaded.setdefault("scenes", {})
-                loaded.setdefault("meta", {"last_updated_chapter": 0, "total_scenes": 0})
-                self._data = loaded
-            except (json.JSONDecodeError, OSError) as e:
-                print(f"[bank] 场景资产库读取失败，使用空库: {e}")
-                self._data = deepcopy(_EMPTY_SCENES)
-        else:
-            self._data = deepcopy(_EMPTY_SCENES)
-        self._bank_dir.mkdir(parents=True, exist_ok=True)
+    def load(self, *, read_only: bool = False) -> dict:
+        """从磁盘加载场景库；不存在返回空结构.
+
+        `read_only=True`：查询/预检专用——**不建目录、不保存、不盖章**；文件缺失
+        返回空库并把 `load_state` 置为 `"missing"`；JSON 损坏、结构非法或不可读
+        抛 `BankLoadError`（带 `reason`），不静默降级。
+        默认 `read_only=False` 保持历史容错与目录创建语义。
+        """
+        result = _bank_load(self._bank_path, read_only=read_only,
+                            validator=_validate_scenes_payload, empty=_EMPTY_SCENES)
+        self._data = result["data"]
+        self.load_state = result["state"]
+        if not read_only:
+            self._bank_dir.mkdir(parents=True, exist_ok=True)
         return self._data
 
     def save(self) -> None:
@@ -218,20 +293,54 @@ class SceneAssetsBank:
             return str(default.resolve())
         return None
 
-    def get_all_assets_as_registry(self) -> dict:
-        """导出 ViMax 兼容的 scene_assets_registry dict.
+    def resolve_scene(self, identifier: str, *, style: str | None = None) -> dict:
+        """按画风解析场景资产是否可复用；返回 `{ok, reason, video_style, strict, images}`.
+
+        判据与角色库同源：`legacy_unstamped` / `style_mismatch` 默认拒收；
+        `ASSET_STYLE_STRICT=0` 时降级放行但返回 `strict=False` 与原因；
+        `style_unknown` / 合同版本过高 / 结构非法任何开关都不放行。
+        """
+        current = normalize_video_style(style) if style is not None else current_video_style()
+        strict = style_strict()
+        base = {"identifier": identifier, "video_style": current, "strict": strict}
+        scene = self.get_scene(identifier)
+        if not scene:
+            return {**base, "ok": False, "reason": "not_found",
+                    "message": _reason_text("not_found"), "images": {}}
+        usable, reason = _entry_style_usable(scene, current=current, strict=strict)
+        if not usable:
+            return {**base, "ok": False, "reason": reason,
+                    "message": _reason_text(reason), "images": {}}
+        images = {
+            "wide": self.get_wide_image(identifier),
+            "near": self.get_near_image(identifier),
+            "side": self.get_side_image(identifier),
+        }
+        images = {k: v for k, v in images.items() if v}
+        return {**base, "ok": True, "reason": reason,
+                "message": _reason_text(reason) if reason else "", "images": images}
+
+    def get_all_assets_as_registry(self, *, style: str | None = None) -> dict:
+        """导出 ViMax 兼容的 scene_assets_registry dict（只含当前画风可复用的场景）.
 
         格式: {identifier: {wide: {path, description}, near: {path, description}}}
-        只包含已有资产图的场景.
+        只包含已有资产图、且画风判据通过的场景；`style` 缺省读 `VIDEO_STYLE`，
+        读不到时返回空表（明确失败，不把来源不明的资产注入 prompt）。
         """
+        current = normalize_video_style(style) if style is not None else current_video_style()
+        strict = style_strict()
         registry = {}
-        for ident, scene in self._data.get("scenes", {}).items():
+        for ident in sorted(self._data.get("scenes", {})):
+            scene = self._data["scenes"].get(ident)
+            usable, _reason = _entry_style_usable(scene, current=current, strict=strict)
+            if not usable or not isinstance(scene, dict):
+                continue
             assets = {}
-            for key, fname, label in (
-                ("wide", "wide.png", "大场景建立镜头"),
-                ("near", "near.png", "近景功能场景"),
+            for key, label, getter in (
+                ("wide", "大场景建立镜头", self.get_wide_image),
+                ("near", "近景功能场景", self.get_near_image),
             ):
-                p = scene.get(f"{key}_image", "")
+                p = getter(ident)
                 if p and Path(p).exists():
                     assets[key] = {"path": p, "description": f"{ident} {label}参考图"}
             if assets:
@@ -268,6 +377,8 @@ class SceneAssetsBank:
             entry["consistent_terms"] = list(entry.get("consistent_terms", []) or [])
             # v6.23：资产编号（S01/S02... 按注册顺序自动分配，与中文名双轨）
             entry.setdefault("asset_id", _next_asset_id(self._data["scenes"], "S"))
+            # 2026-11-29 O9 扩展：新建条目盖画风标记（历史条目不回填）
+            _stamp_new_entry(entry)
             self._data["scenes"][ident] = entry
 
         self._data["meta"]["last_updated_chapter"] = max(
@@ -299,6 +410,26 @@ _EMPTY_PROPS: dict = {
     "meta": {"last_updated_chapter": 0, "total_props": 0},
 }
 
+
+def _validate_props_payload(payload) -> dict:
+    """道具库结构校验；非法时抛 `BankLoadError(invalid_structure)`."""
+    if not isinstance(payload, dict):
+        raise BankLoadError("props_bank.json", "invalid_structure", "顶层必须是对象")
+    props = payload.get("props", {})
+    if not isinstance(props, dict):
+        raise BankLoadError("props_bank.json", "invalid_structure", "props 必须是对象")
+    for ident, entry in props.items():
+        if not isinstance(entry, dict):
+            raise BankLoadError("props_bank.json", "invalid_structure",
+                                f"道具 {ident!r} 的条目必须是对象")
+    meta = payload.get("meta", {})
+    if not isinstance(meta, dict):
+        raise BankLoadError("props_bank.json", "invalid_structure", "meta 必须是对象")
+    loaded = dict(payload)
+    loaded["props"] = props
+    loaded.setdefault("meta", {"last_updated_chapter": 0, "total_props": 0})
+    return loaded
+
 # 别名去重时忽略的泛化词：单字类名/纯描述词（刀/利刃/寒光/车/船…）太泛，
 # 不能作为「两件道具是同一件」的依据——否则 牛车 会误并入 马车。
 _ALIAS_GENERIC_TERMS = frozenset({
@@ -318,24 +449,25 @@ class PropAssetsBank:
             self._bank_dir = props_bank_dir()
         self._bank_path = self._bank_dir / "props_bank.json"
         self._data: dict = deepcopy(_EMPTY_PROPS)
+        #: 最近一次 `load()` 的结果：`unloaded` / `ok` / `missing` / 结构化失败原因
+        self.load_state: str = "unloaded"
 
     # -- 读写 ----------------------------------------------------------------
 
-    def load(self) -> dict:
-        """从磁盘加载 bank，不存在则返回空结构."""
-        if self._bank_path.exists():
-            try:
-                with open(self._bank_path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
-                loaded.setdefault("props", {})
-                loaded.setdefault("meta", {"last_updated_chapter": 0, "total_props": 0})
-                self._data = loaded
-            except (json.JSONDecodeError, OSError) as e:
-                print(f"[bank] 道具资产库读取失败，使用空库: {e}")
-                self._data = deepcopy(_EMPTY_PROPS)
-        else:
-            self._data = deepcopy(_EMPTY_PROPS)
-        self._bank_dir.mkdir(parents=True, exist_ok=True)
+    def load(self, *, read_only: bool = False) -> dict:
+        """从磁盘加载道具库；不存在返回空结构.
+
+        `read_only=True`：查询/预检专用——**不建目录、不保存、不盖章**；文件缺失
+        返回空库并把 `load_state` 置为 `"missing"`；JSON 损坏、结构非法或不可读
+        抛 `BankLoadError`（带 `reason`），不静默降级。
+        默认 `read_only=False` 保持历史容错与目录创建语义。
+        """
+        result = _bank_load(self._bank_path, read_only=read_only,
+                            validator=_validate_props_payload, empty=_EMPTY_PROPS)
+        self._data = result["data"]
+        self.load_state = result["state"]
+        if not read_only:
+            self._bank_dir.mkdir(parents=True, exist_ok=True)
         return self._data
 
     def save(self) -> None:
@@ -382,15 +514,42 @@ class PropAssetsBank:
             return str(default.resolve())
         return None
 
-    def get_all_assets_as_registry(self) -> dict:
-        """导出 prop_assets_registry dict.
+    def resolve_prop(self, identifier: str, *, style: str | None = None) -> dict:
+        """按画风解析道具资产是否可复用；返回 `{ok, reason, video_style, strict, images}`.
 
-        格式: {identifier: {path, description}}
-        只包含已有资产图的道具.
+        判据与场景/角色库同源；`ASSET_STYLE_STRICT=0` 时降级放行但如实返回原因。
         """
+        current = normalize_video_style(style) if style is not None else current_video_style()
+        strict = style_strict()
+        base = {"identifier": identifier, "video_style": current, "strict": strict}
+        prop = self.get_prop(identifier)
+        if not prop:
+            return {**base, "ok": False, "reason": "not_found",
+                    "message": _reason_text("not_found"), "images": {}}
+        usable, reason = _entry_style_usable(prop, current=current, strict=strict)
+        if not usable:
+            return {**base, "ok": False, "reason": reason,
+                    "message": _reason_text(reason), "images": {}}
+        image = self.get_asset_image(identifier)
+        images = {"image": image} if image else {}
+        return {**base, "ok": True, "reason": reason,
+                "message": _reason_text(reason) if reason else "", "images": images}
+
+    def get_all_assets_as_registry(self, *, style: str | None = None) -> dict:
+        """导出 prop_assets_registry dict（只含当前画风可复用的道具）.
+
+        格式: {identifier: {path, description}}；`style` 缺省读 `VIDEO_STYLE`，
+        读不到时返回空表（明确失败，不把来源不明的资产注入 prompt）。
+        """
+        current = normalize_video_style(style) if style is not None else current_video_style()
+        strict = style_strict()
         registry = {}
-        for ident, prop in self._data.get("props", {}).items():
-            p = prop.get("image", "")
+        for ident in sorted(self._data.get("props", {})):
+            prop = self._data["props"].get(ident)
+            usable, _reason = _entry_style_usable(prop, current=current, strict=strict)
+            if not usable or not isinstance(prop, dict):
+                continue
+            p = self.get_asset_image(ident)
             if p and Path(p).exists():
                 registry[ident] = {"path": p, "description": f"{ident} 道具资产参考图"}
         return registry
@@ -470,6 +629,8 @@ class PropAssetsBank:
             entry["consistent_terms"] = list(entry.get("consistent_terms", []) or [])
             # v6.23：道具编号（P01/P02... 按注册顺序自动分配）
             entry.setdefault("asset_id", _next_asset_id(self._data["props"], "P"))
+            # 2026-11-29 O9 扩展：新建条目盖画风标记（历史条目不回填）
+            _stamp_new_entry(entry)
             self._data["props"][ident] = entry
 
         self._data["meta"]["last_updated_chapter"] = max(

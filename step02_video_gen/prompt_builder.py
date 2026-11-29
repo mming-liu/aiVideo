@@ -299,7 +299,7 @@ def _load_scene_assets_registry() -> dict:
     try:
         from shared.assets_bank import SceneAssetsBank
         bank = SceneAssetsBank()
-        bank.load()
+        bank.load(read_only=True)
         reg = bank.get_all_assets_as_registry()
         return reg if isinstance(reg, dict) else {}
     except Exception:
@@ -315,7 +315,7 @@ def _load_prop_assets_registry() -> dict:
     try:
         from shared.assets_bank import PropAssetsBank
         bank = PropAssetsBank()
-        bank.load()
+        bank.load(read_only=True)
         reg = bank.get_all_assets_as_registry()
         return reg if isinstance(reg, dict) else {}
     except Exception:
@@ -1832,7 +1832,7 @@ def _collect_r2v_references(shot: dict, characters: list | None = None,
             from shared.assets_bank import SceneAssetsBank
             from shared.scene_identity import resolve_scene_identity
             sbank = SceneAssetsBank()
-            sbank.load()
+            sbank.load(read_only=True)
             entries = {}
             for sid in sbank.get_all_identifiers():
                 if sid:
@@ -1847,16 +1847,24 @@ def _collect_r2v_references(shot: dict, characters: list | None = None,
             )
             if match.ok:
                 sid = match.scene_id
-                wide = sbank.get_wide_image(sid)
-                near = sbank.get_near_image(sid)
-                if wide:
-                    scene_refs.append(wide)
-                elif near:
-                    scene_refs.append(near)
-                _log_r2v_collect(
-                    f"  场景「{sid}」匹配(location='{loc[:30]}') → "
-                    f"{Path(wide or near).name}（{match.reason}）"
-                )
+                # 2026-11-29 O9 扩展：场景资产图也必须过画风判据，旧画风/无标记
+                # 资产不得经“场景身份匹配”重新注入 prompt。
+                resolved = sbank.resolve_scene(sid)
+                if not resolved.get("ok"):
+                    _log_r2v_collect(
+                        "  场景参考跳过（画风判据 %s）: %s"
+                        % (resolved.get("reason"), sid))
+                else:
+                    wide = sbank.get_wide_image(sid)
+                    near = sbank.get_near_image(sid)
+                    if wide:
+                        scene_refs.append(wide)
+                    elif near:
+                        scene_refs.append(near)
+                    _log_r2v_collect(
+                        f"  场景「{sid}」匹配(location='{loc[:30]}') → "
+                        f"{Path(wide or near).name}（{match.reason}）"
+                    )
             else:
                 _log_r2v_collect(
                     "  场景参考跳过（%s）: %s"
@@ -1929,7 +1937,7 @@ def _collect_r2v_references(shot: dict, characters: list | None = None,
     try:
         from shared.assets_bank import PropAssetsBank
         pbank = PropAssetsBank()
-        pbank.load()
+        pbank.load(read_only=True)
         # ---- 先收集所有命中 (pid, hit)，再过滤别名嵌套/重复 ----
         # 同一件道具不得注入两件参考图：匕首同时命中「刺客弯刀」「刺客匕首」时
         # （后者的「寒光匕首」是更具体别名），只保留命中词最长的那件。
@@ -1974,6 +1982,12 @@ def _collect_r2v_references(shot: dict, characters: list | None = None,
             kept.append((pid, hit))
 
         for pid, _ in kept:
+            # 2026-11-29 O9 扩展：道具资产图按画风判据过滤（旧画风/无标记不注入）
+            resolved = pbank.resolve_prop(pid)
+            if not resolved.get("ok"):
+                _log_r2v_collect(
+                    f"  道具「{pid}」画风判据未通过（{resolved.get('reason')}），跳过")
+                continue
             img = pbank.get_asset_image(pid)
             if not img:
                 continue

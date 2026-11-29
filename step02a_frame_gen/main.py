@@ -278,7 +278,7 @@ def _scoped_asset_identifiers(script: dict, units: list[dict]) -> dict:
 
     scene_ids: set = set()
     sbank = SceneAssetsBank()
-    sbank.load()
+    sbank.load(read_only=True)
     for sid in sbank.get_all_identifiers():
         for unit in units:
             loc = str(unit.get("location") or unit.get("scene") or "")
@@ -288,7 +288,7 @@ def _scoped_asset_identifiers(script: dict, units: list[dict]) -> dict:
 
     prop_ids: set = set()
     pbank = PropAssetsBank()
-    pbank.load()
+    pbank.load(read_only=True)
     text = json.dumps(units, ensure_ascii=False)
     prop_assets = script.get("prop_assets") if isinstance(script, dict) else {}
     for pid in pbank.get_all_identifiers():
@@ -480,7 +480,7 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
 
     scoped = _scoped_asset_identifiers(script, units)
     sbank = SceneAssetsBank()
-    sbank.load()
+    sbank.load(read_only=True)
     scene_plan = []
     for sid in sorted(scoped["scenes"]):
         scene_dir = sbank.get_asset_dir(sid)
@@ -489,7 +489,7 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
                            "to_generate": [v for v in views
                                            if not (scene_dir / (v + ".png")).is_file()]})
     pbank = PropAssetsBank()
-    pbank.load()
+    pbank.load(read_only=True)
     prop_plan = []
     for pid in sorted(scoped["props"]):
         exists = (pbank.get_asset_dir(pid) / "prop.png").is_file()
