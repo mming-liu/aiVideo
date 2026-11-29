@@ -94,3 +94,15 @@
 合计（8 组 XML + enhancements）：**6,113 passed / 186 skipped（含 1 xfailed）/ 0 failed**。此前“6,299 passed”把含跳过项的 tests 总数误写成 passed，已更正；跳过项为外部语料、正式稿缺失等显式声明项。
 - 门禁：`workspace_size_audit.py gates` 的 `hygiene/ruff/duplicate_large_files/core_code_size` 全绿；仍红仅 `tmp_stale_dirs`（51 个 ACL 拒绝目录（内容未知），需管理员）。
 - 指纹：`RULE_SOURCE_FINGERPRINT=4fba3d45a6851f41`（未变）；`PROMPT_SOURCE_FINGERPRINT=d4b00c5de503ec5a`（仅诊断字段；门禁 commit 内保留原审计值，属历史字段语义）。
+
+## 7. 复核整改（2026-11-29 第二轮）
+
+复核确认 O14 产物未损坏（两章状态、规则指纹、607 文件保护摘要均符合记录），不回退；补齐以下边界后再谈历史清理与正式资产迁移。
+
+- **清理执行方式绑定（P1）**：`apply_cleanup_manifest` 从清单读取 `action`，与请求 `mode` 不一致即拒绝（清单写 `recycle` 不能被 `--permanent` 执行）；改变方式必须重新冻结清单。`task` 清单与 `--root` 报告清单都写入顶层 `action`。
+- **删除前成员级复核（P1）**：清单冻结每个候选的成员摘要（相对路径 + 字节数 + `mtime_ns` + 内容 SHA-256，按 inode 缓存硬链接只读一次）；执行前重新计算并比较，同时拒绝不可读、reparse、缺失摘要、执行期新增 Git 跟踪、含 `.git` 的候选。信息不完整一律不删。
+- **资产逐图来源（P1）**：`register_scene` / `register_prop` 不再给条目盖 `video_style`（注册文本不能证明遗留图片出身）；图片来源标记（场景 `wide_image_video_style` 等、道具 `image_video_style` + 图片合同版本）只能由 `set_assets/set_asset(source="generated")`（成功生成）或显式迁移写入，复用路径不改写。`resolve_scene/resolve_prop` 逐图判定；`shared/vimax_bridge_parts/contract_and_refs.py` 的场景收集与空间物体收集、`prompt_builder` 全部改走 resolver + `load(read_only=True)`；`asset_gen` 复用旧图前先过判据，不通过则重新生成。已用“gufeng 当前、anime 标记”最小反例验证两个入口均返回空。
+- **迁移候选 v2（逐图、只读）**：场景 2 项（待迁移 1：`照月湾荷塘` wide/near/side；无图 1）；道具 6 项（待迁移 3：`油纸伞`/`酒壶`/`钓杆`；无图 3）。报告 `.tmp/o14_scene_prop_scan_v2.json`，未写任何资产库。
+- **清理候选 v2（只读）**：`--discover` 报告 `.tmp/o14_cleanup_candidates_v2.json`：T1 19 项（5.0 MB）、T2 0、T3 122 项（888 MB）。未冻结批准清单、未删除任何内容。
+- **文档更正**：O14 回滚范围改为“8 份门禁已备份、实际改 12 文件、快照 zip 与发布台账未备份、无事务临时备份，不声称完整恢复”；回归表按 tests/skipped/passed 分列（8 组 + enhancements 合计 6,113 passed / 186 skipped / 0 failed）；`docs/repo-hygiene/README.md` 将 ACL 拒绝目录改为“内容未知、须重新盘点审批”，8.95 GB 标注为表观字节、硬链接与回收站使真实释放远小于此。
+- **回归**：受影响套件 `tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen`、`tests/step04_merge/test_bgm_ducking.py` → **1,944 passed / 6 skipped**；`--fast` 189 passed；`ruff_gate` / `hygiene` 绿；`gates` 仅 `tmp_stale_dirs`（51 个 ACL 目录）红。
