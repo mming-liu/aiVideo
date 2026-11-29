@@ -75,7 +75,7 @@
 - `tools/ruff_gate.py`：`rc=0`（`F401: 189, F811: 12`）。
 - `tools/workspace_size_audit.py hygiene --json`：`ok=true`（`tools 55/55`、`docs 1/1`、散落/临时/文档链接全绿）。
 - `tools/workspace_size_audit.py thresholds --json`：`duplicate_large_files ok=true (count=0)`、`core_code_size ok=true`；仍红仅 `tmp_stale_dirs`（51 个 `.tmp/codex_*` ACL 拒绝目录（内容未知），需管理员，见 `docs/repo-hygiene/README.md` §3.1）。
-- `tools/run_tests_grouped.py --fast`：189 passed。
+- `tools/run_tests_grouped.py --fast`：191 passed。
 - 受影响套件：`tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen`、`tests/step04_merge/test_bgm_ducking.py` 全绿。
 - 全量 8 组（离线、零模型；`step04` 组因合并运行时子进程假死，拆成 `step04_merge` 与 `enhancements` 单独跑）：
 
@@ -104,4 +104,4 @@
 - **迁移候选 v2（逐图、只读）**：场景 2 项（待迁移 1：`照月湾荷塘` wide/near/side；无图 1）；道具 6 项（待迁移 3：`油纸伞`/`酒壶`/`钓杆`；无图 3）。报告 `.tmp/o14_scene_prop_scan_v2.json`，未写任何资产库。
 - **清理候选 v2（只读）**：`--discover` 报告 `.tmp/o14_cleanup_candidates_v2.json`：T1 19 项（5.0 MB）、T2 0、T3 122 项（888 MB）。未冻结批准清单、未删除任何内容。
 - **文档更正**：O14 回滚范围改为“8 份门禁已备份、实际改 12 文件、快照 zip 与发布台账未备份、无事务临时备份，不声称完整恢复”；回归表按 tests/skipped/passed 分列（8 组 + enhancements 合计 6,113 passed / 186 skipped / 0 failed）；`docs/repo-hygiene/README.md` 将 ACL 拒绝目录改为“内容未知、须重新盘点审批”，8.95 GB 标注为表观字节、硬链接与回收站使真实释放远小于此。
-- **回归**：受影响套件 `tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen`、`tests/step04_merge/test_bgm_ducking.py` → **全量 8 组合计 6,123 passed / 186 skipped / 1 xfailed / 0 failed**；`--fast` 189 passed；`ruff_gate` / `hygiene` 绿；`gates` 仅 `tmp_stale_dirs`（51 个 ACL 目录）红。
+- **回归**：受影响套件 `tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen`、`tests/step04_merge/test_bgm_ducking.py` → **全量 8 组合计 6,123 passed / 186 skipped / 1 xfailed / 0 failed**；`--fast` 191 passed；`ruff_gate` / `hygiene` 绿；`gates` 仅 `tmp_stale_dirs`（51 个 ACL 目录）红。
