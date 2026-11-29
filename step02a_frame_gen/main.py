@@ -13,6 +13,7 @@
     python step02a_frame_gen/main.py --shots 3 --frames ff,kf0  # 首帧+第0个关键帧
 """
 from __future__ import annotations
+from shared.log_utils import resolve_log_file
 import sys
 from pathlib import Path
 
@@ -80,7 +81,7 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
         from step02a_frame_gen.execution_plan import validate_plan_identity
         _plan_issues = validate_plan_identity(visual_plan, script, scope=scope)
         if _plan_issues:
-            logger = get_logger(chapter_dir() / "step02a.log", console_level="INFO")
+            logger = get_logger(resolve_log_file("step02a.log"), console_level="INFO")
             logger.error(f"[PLAN] 画面计划重验失败，拒绝发送生成: {_plan_issues[:3]}")
             raise SystemExit(2)
         # M05（2026-11-12 复核 P2）：身份通过还不够——计划内部的最终提示与参考摘要
@@ -99,7 +100,7 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
                                    frames=frames, script=script)
         )
         if _plan_problems:
-            logger = get_logger(chapter_dir() / "step02a.log", console_level="INFO")
+            logger = get_logger(resolve_log_file("step02a.log"), console_level="INFO")
             logger.error("[PLAN] 计划执行参数/变化范围/覆盖范围未通过，拒绝发送生成: "
                          f"{_plan_problems[:3]}")
             raise SystemExit(2)
@@ -787,7 +788,7 @@ def main(ctx=None):
             policies=_policies))
 
     logger = (_ConsoleLogger() if args.plan_only
-              else get_logger(chapter_dir() / "step02a.log", console_level="INFO"))
+              else get_logger(resolve_log_file("step02a.log"), console_level="INFO"))
     logger.info(f"[INFO] {scope_log_line(scope)}")
     # 缺 step01 产物时说清楚是**哪一章**缺、该跑什么命令：裸 FileNotFoundError 会被
     # 当成"路径写错"，与真正的原因——该章还没跑出 COMMITTED 的 script_result.json——无关。

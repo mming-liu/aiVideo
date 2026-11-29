@@ -19,6 +19,7 @@ save（防并发写坏 JSON）。并发数与帧图共用 STEP02A_CONCURRENCY �
 """
 from __future__ import annotations
 
+from shared.log_utils import resolve_log_file
 import asyncio
 import os
 import sys
@@ -152,9 +153,8 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
     if not ASSET_GEN_ENABLED:
         return 0
 
-    from shared.paths import chapter_dir
     from shared.tee_logger import get_logger
-    logger = get_logger(chapter_dir() / "step02a.log", console_level="INFO")
+    logger = get_logger(resolve_log_file("step02a.log"), console_level="INFO")
 
     if concurrency is None:
         concurrency = _asset_concurrency()
@@ -282,9 +282,8 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
     if not ASSET_GEN_ENABLED:
         return 0
 
-    from shared.paths import chapter_dir
     from shared.tee_logger import get_logger
-    logger = get_logger(chapter_dir() / "step02a.log", console_level="INFO")
+    logger = get_logger(resolve_log_file("step02a.log"), console_level="INFO")
 
     if concurrency is None:
         concurrency = _asset_concurrency()
@@ -405,17 +404,15 @@ async def gen_all_assets(force: bool = False, concurrency: int | None = None,
             _audit = audit_orphan_props(_bank, current_chapter=_chapter,
                                         current_script=_script, orphan_window=3)
             _hallucinated = set(_audit.get("hallucinated_now", []))
-            from shared.paths import chapter_dir
             from shared.tee_logger import get_logger
-            logger = get_logger(chapter_dir() / "step02a.log", console_level="INFO")
+            logger = get_logger(resolve_log_file("step02a.log"), console_level="INFO")
             logger.info(f"[ASSET] audit 识别 hallucinated_now={len(_hallucinated)} 个: "
                         f"{sorted(_hallucinated)[:8]}{'...' if len(_hallucinated) > 8 else ''}")
     except Exception as _e:
         # v6.40 08-23：失败原因必须可见（之前 pass 静默吞 NameError 导致幻觉 prop 漏拦活虾等 8 章）
-        from shared.paths import chapter_dir
         from shared.tee_logger import get_logger
         try:
-            logger = get_logger(chapter_dir() / "step02a.log", console_level="INFO")
+            logger = get_logger(resolve_log_file("step02a.log"), console_level="INFO")
             logger.warn(f"[ASSET] audit_orphan_props 失败，幻觉 prop 拦截失效: {_e!r}")
         except Exception:
             print(f"[ASSET][WARN] audit_orphan_props 失败，幻觉 prop 拦截失效: {_e!r}")
@@ -443,8 +440,7 @@ async def gen_all_assets(force: bool = False, concurrency: int | None = None,
                                     concurrency=concurrency,
                                     only_identifiers=_props)
 
-    from shared.paths import chapter_dir
     from shared.tee_logger import get_logger
-    logger = get_logger(chapter_dir() / "step02a.log", console_level="INFO")
+    logger = get_logger(resolve_log_file("step02a.log"), console_level="INFO")
     logger.info(f"[ASSET] 资产图生成完成：场景 {n_scenes} 个 / 道具 {n_props} 个")
     return {"scenes": n_scenes, "props": n_props}

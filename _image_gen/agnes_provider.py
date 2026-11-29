@@ -13,6 +13,7 @@ POST {AGNES_BASE_URL}/v1/images/generations，OpenAI images generations 格式.
 - 不需要 tags: ["img2img"]
 """
 
+from shared.log_utils import resolve_log_file
 import base64
 import os
 import re
@@ -121,8 +122,7 @@ class AgnesImageService(ImageGenerationService):
         else:
             try:
                 from shared.tee_logger import get_logger
-                from shared.paths import chapter_dir
-                __vl = get_logger(chapter_dir() / "step02.log", console_level="INFO")
+                __vl = get_logger(resolve_log_file("step02.log"), console_level="INFO")
                 def _verbose_write(msg):
                     __vl.verbose(msg)
             except Exception:

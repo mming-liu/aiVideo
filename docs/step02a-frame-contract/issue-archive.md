@@ -190,3 +190,28 @@
 ### 提交说明
 - 本次提交只包含本包改动的文件。工作树中他人暂存的改动（如 `shared/paths.py`、`tools/output_index/`、`docs/repo-hygiene/`）未纳入。
 - `master` 本地比远端多一个他人提交 `fb45624`（资产页）。推送 `master` 时会一并推送该提交。
+
+---
+
+## G. 修复记录（2026-11-30）
+
+### A5 隔离日志写入（已修复代码路径，复现结论需更正）
+- **更正**：此前认为隔离预检会写正式 `step02.log`。本次复现（隔离 `OUTPUT_BASE` 下 `--plan-only`，前后比对正式日志大小与修改时间）未观察到写入，`chapter_dir()` 与 `resolve_log_file()` 在隔离环境下都指向副本。
+- **已确认的根因**：7 处直接写 `chapter_dir()/stepXX.log` 的调用绕过了 `resolve_log_file()`，因此不受 `isolated_log_context()` 约束（`style_prefix.py`、`_image_gen/agnes_provider.py`、`step02a_frame_gen/asset_gen.py`（5 处）、`step02a_frame_gen/main.py`、`step02b_video_gen/main.py`）。已统一改走 `resolve_log_file`，生产行为不变（无上下文时仍落章目录）。
+- **未解释的写入**：正式 `step02.log` 在 `2026-11-30 00:04–00:07` 有 `[bridge]` 记录（镜头 2/6/7 的参考图选择）。这些消息经 `resolve_log_file` 写入，说明当时是**未隔离**的真实运行，发起方未知。需由执行者确认该时段的运行记录；本次不能归因于隔离预检。
+- **验证**：`tests/shared/test_log_routing.py`（静态扫描无残留直接写入 + 隔离上下文重定向）。
+
+### S05 说话人归属误判（已修复）
+- **根因**：`_resolve_speaker` 在唯一出现一个已知姓名时直接判为说话人，即使该姓名只是背景、原因或前一动作中的人物。
+- **实测案例**：d02 的归属片段为「随着听香的惊叫……有人……扬声问道：」，`听香的惊叫` 中的「叫」被误当成言语动词，把背景人物判为说话人，与计划声明的说话人冲突。
+- **修复**：唯一姓名必须紧接言语动词（至多 4 个非标点、非助词字符），否则返回 `unresolved`，交独立内容核验。助词（的、得、地、了、着、过）与标点阻断匹配。
+- **验证**：`tests/step01_script_gen/test_lightweight_speaker_binding.py`（6 项，匿名角色）。只读复跑未修改的正式计划视图经 `compile_reallocated_plan` 编译，结果 `compiled=True`、无问题（需提供 `voice_speakers`，且仅限视图中存在的台词 uid）。N1/N2 候选视图同样编译通过。
+
+### S04 候选（部分完成）
+- 已完成：候选视图（N1/N2 文本与来源）经 `compile_reallocated_plan` 编译通过（只读，未写文件）。
+- 未完成：`candidate_edit` 的受验证计划身份迁移、`verify_candidate_delivery` 回放、`build_speech_units` 对 N1/N2 的单元验证、以及隔离候选文件产出。此前候选脚本是手工清空 `plan_id` 后重绑，不符合计划要求，**不应作为交付物**。
+
+### 未完成
+- **SC1 Step01 提示与 schema 接线**：未做。
+- **B4 真实语义审计**：未执行，需获授权的执行端通道。
+- **SC4 刷新入口**：函数仍在工作树中，未提交（`tools/production_context.py` 含他人未提交改动）。

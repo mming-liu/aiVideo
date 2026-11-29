@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+from shared.log_utils import resolve_log_file
 import os
 import re
 from dataclasses import dataclass
@@ -496,8 +497,7 @@ def sanitize_prompt(prompt: str, verbose: bool = False) -> str:
     if verbose and out != prompt:
         from shared.tee_logger import get_logger
         try:
-            from shared.paths import chapter_dir
-            get_logger(chapter_dir() / "step02.log").verbose(
+            get_logger(resolve_log_file("step02.log")).verbose(
                 f"  [合规] prompt 已替换敏感词"
             )
         except Exception as _degrade_exc:

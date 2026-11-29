@@ -209,8 +209,24 @@ def _resolve_speaker(paragraph, quote, characters):
     if any(mark in owner for mark in _CONJUNCTION):
         return (uniq[0], owner, "ok") if len(uniq) == 1 else ("", owner, "ambiguous")
     if len(uniq) == 1:
-        return uniq[0], owner, "ok"
+        # 唯一姓名只有紧接言语动词（「甲低声道：」）时才算主体；背景、原因或前一动作里的人物
+        # 不能仅因唯一出现就成为说话人——那是 unresolved，交内容核验，不自动换说话人。
+        if _name_bound_to_speech(uniq[0], owner):
+            return uniq[0], owner, "ok"
+        return "", owner, "unresolved"
     return "", owner, "ambiguous" if uniq else "unresolved"
+
+
+_SPEECH_VERB_RE = "[道说问喊叫骂答应]"
+# 姓名与言语动词之间不得含结构/动态助词（「听香的惊叫」「甲了一声道」中的「的/了」说明
+# 后面的词是名词或别的动作，不是甲本人发言），也不得跨标点。
+_NOT_BETWEEN_RE = "[^的得地了着过，。！？；：,.!?;:“”\"…\\n]{0,4}"
+
+
+def _name_bound_to_speech(name, owner):
+    """姓名后紧接（至多 4 个非标点字符）言语动词，才视为该名字是发言主体."""
+    pattern = re.escape(name) + _NOT_BETWEEN_RE + _SPEECH_VERB_RE
+    return re.search(pattern, owner) is not None
 
 
 def _closed_at(paragraph, end):

@@ -1,0 +1,50 @@
+"""S05：引语说话人归属（匿名角色，纯离线）。
+
+三类对照：合法绑定（姓名紧接言语动词）、背景人物不得仅因唯一出现而成为说话人、
+多名并列仍为 ambiguous。不写任何当前小说的人物或句子。
+"""
+from step01_script_gen import lightweight_voice_repair as lvr
+
+CHARS = ["赵一", "钱二"]
+
+
+def _resolve(paragraph):
+    quote = lvr._quote_span(paragraph, paragraph.index("“"))
+    assert quote is not None, paragraph
+    return lvr._resolve_speaker(paragraph, quote, CHARS)
+
+
+def test_name_directly_before_speech_verb_is_speaker():
+    speaker, _basis, status = _resolve("赵一低声道：“我来迟了。”")
+    assert (speaker, status) == ("赵一", "ok")
+
+
+def test_background_name_is_not_speaker_when_unbound_to_verb():
+    paragraph = "钱二的身影在船尾一闪，有人低声道：“快走。”"
+    speaker, _basis, status = _resolve(paragraph)
+    assert status == "unresolved"
+    assert speaker == ""
+
+
+def test_name_with_particle_before_noun_verb_is_not_speaker():
+    # 「随着赵一的惊叫……有人……问道」：唯一姓名后接「的惊叫」，不是赵一发言
+    paragraph = "随着赵一的惊叫，有人拎着灯笼走了出来，扬声问道：“公子，出了什么事？”"
+    speaker, _basis, status = _resolve(paragraph)
+    assert speaker != "赵一"
+    assert status != "ok"
+
+
+def test_unbound_name_never_turns_into_automatic_speaker_change():
+    # 计划声明 赵一 说话；原文只有背景中的 钱二，不得据此判定归属冲突
+    speaker, _basis, status = _resolve("钱二站在一旁，有人惊叫：“救命！”")
+    assert status != "ok" or speaker != "钱二"
+
+
+def test_two_names_joined_stay_ambiguous():
+    speaker, _basis, status = _resolve("赵一和钱二道：“走吧。”")
+    assert status == "ambiguous" and speaker == ""
+
+
+def test_addressee_pattern_still_takes_left_side_as_speaker():
+    speaker, _basis, status = _resolve("赵一对钱二说：“听我一言。”")
+    assert (speaker, status) == ("赵一", "ok")

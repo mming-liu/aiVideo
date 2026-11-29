@@ -25,6 +25,8 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+from shared.log_utils import resolve_log_file
+
 # 添加项目根目录到 Python 路径
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_PROJECT_ROOT))
@@ -236,7 +238,6 @@ async def _process_one_shot_skip_frames(
       一次尝试至多一个生成 POST）。
     """
     from shared.tee_logger import get_logger
-    from shared.paths import chapter_dir
 
     idx = shot["index"]
     # 模型输入（帧图片）始终来自生产/指定 shots 目录——候选模式**只读**它
@@ -255,7 +256,7 @@ async def _process_one_shot_skip_frames(
     else:
         shot_dir = frames_dir
         video_path = shot_dir / SHOT_VIDEO_FILENAME
-        logger = get_logger(chapter_dir() / "step02b.log", console_level="INFO")
+        logger = get_logger(resolve_log_file("step02b.log"), console_level="INFO")
         _clip_dst = clip_file(idx)
 
     # S02/S03：按单镜解析后的策略定素材（必需项缺失即失败），再判缓存。
