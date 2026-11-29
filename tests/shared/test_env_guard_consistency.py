@@ -305,3 +305,53 @@ def test_print_effective_config_check_is_clean_on_current_env():
     report = json.loads(proc.stdout[start:])
     assert report["consistency_ok"] is True
     assert report["consistency_issues"] == []
+
+# --------------------------------------------------------------------------
+# 9) BGM 配置收口（O14-prep）
+# --------------------------------------------------------------------------
+def test_bgm_enabled_without_path_is_error():
+    issues = validate_config_consistency(env(MERGE_BGM_ENABLED="1"))
+    assert codes(issues) == ["BGM_ENABLED_WITHOUT_PATH"]
+    assert issues[0].severity == "error"
+
+
+def test_bgm_duck_above_base_is_error():
+    issues = validate_config_consistency(
+        env(MERGE_BGM_BASE_GAIN_DB="-26", MERGE_BGM_DUCK_GAIN_DB="-16"))
+    assert codes(issues) == ["BGM_GAIN_ORDER"]
+
+
+def test_bgm_negative_and_non_numeric_are_errors():
+    for key, value in (("MERGE_BGM_FADE_IN_SEC", "-1"),
+                       ("MERGE_BGM_ATTACK_SEC", "nan"),
+                       ("MERGE_BGM_RELEASE_SEC", "abc")):
+        issues = validate_config_consistency(env(**{key: value}))
+        assert codes(issues) == ["BGM_INVALID_NUMERIC"], key
+
+
+def test_bgm_enabled_missing_file_is_warning(tmp_path):
+    issues = validate_config_consistency(
+        env(MERGE_BGM_ENABLED="1", MERGE_BGM_PATH=str(tmp_path / "absent.wav")))
+    assert codes(issues) == ["BGM_PATH_MISSING"]
+    assert issues[0].severity == "warning"
+
+
+def test_bgm_disabled_with_path_is_warning(tmp_path):
+    issues = validate_config_consistency(
+        env(MERGE_BGM_ENABLED="0", MERGE_BGM_PATH=str(tmp_path / "bgm.wav")))
+    assert codes(issues) == ["BGM_DISABLED_WITH_PATH"]
+    assert issues[0].severity == "warning"
+
+
+def test_bgm_clean_when_enabled_with_existing_file(tmp_path):
+    bgm = tmp_path / "bgm.wav"
+    bgm.write_bytes(b"RIFF")
+    assert validate_config_consistency(
+        env(MERGE_BGM_ENABLED="1", MERGE_BGM_PATH=str(bgm))) == []
+
+
+def test_bgm_rule_is_stage_scoped():
+    bad = env(MERGE_BGM_ENABLED="1")
+    assert validate_config_consistency(bad, stage="step01") == []
+    assert codes(validate_config_consistency(bad, stage="step04")) == \
+        ["BGM_ENABLED_WITHOUT_PATH"]

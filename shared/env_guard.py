@@ -157,6 +157,11 @@ _RULE_STAGES: dict[str, frozenset[str]] = {
     "INVALID_NUMERIC_CONFIG": frozenset({"step01", "step02a", "step02b", "step03", "step04"}),
     "IMAGE_REFS_BELOW_MULTI": frozenset({"step02a"}),
     "STYLE_LABEL_MISMATCH": frozenset({"step01", "step02a", "step02b", "step04"}),
+    "BGM_ENABLED_WITHOUT_PATH": frozenset({"step04"}),
+    "BGM_GAIN_ORDER": frozenset({"step04"}),
+    "BGM_INVALID_NUMERIC": frozenset({"step04"}),
+    "BGM_PATH_MISSING": frozenset({"step04"}),
+    "BGM_DISABLED_WITH_PATH": frozenset({"step04"}),
 }
 
 
@@ -437,6 +442,98 @@ def _check_style(env: Mapping[str, str]) -> list[ConfigIssue]:
         "同步修改 RENDER_STYLE，或确认 RENDER_STYLE 只是展示文案")]
 
 
+_BGM_NUMERIC_KEYS = (
+    "MERGE_BGM_BASE_GAIN_DB",
+    "MERGE_BGM_DUCK_GAIN_DB",
+    "MERGE_BGM_FADE_IN_SEC",
+    "MERGE_BGM_FADE_OUT_SEC",
+    "MERGE_BGM_ATTACK_SEC",
+    "MERGE_BGM_RELEASE_SEC",
+)
+
+
+def _check_bgm(env: Mapping[str, str]) -> list[ConfigIssue]:
+    """BGM 配置收口（2026-11-28 O8 的配置面）：开关/路径/增益必须自洽.
+
+    `shared.config.bgm_config()` 与 `step04_merge.bgm_mix.BgmConfig` 仍是唯一
+    执行判据（渲染前 `require_file=True` 硬失败）；这里只把“进 step04 前就能
+    确定性发现”的矛盾变成可见问题，不改变渲染语义。
+    """
+    from shared.config import (
+        MERGE_BGM_ATTACK_SEC,
+        MERGE_BGM_BASE_GAIN_DB,
+        MERGE_BGM_DUCK_GAIN_DB,
+        MERGE_BGM_FADE_IN_SEC,
+        MERGE_BGM_FADE_OUT_SEC,
+        MERGE_BGM_RELEASE_SEC,
+    )
+
+    issues: list[ConfigIssue] = []
+    enabled = _is_truthy(env.get("MERGE_BGM_ENABLED", "0"))
+    path = str(env.get("MERGE_BGM_PATH") or "").strip()
+    if enabled and not path:
+        issues.append(ConfigIssue(
+            "error", "BGM_ENABLED_WITHOUT_PATH",
+            ("MERGE_BGM_ENABLED", "MERGE_BGM_PATH"),
+            "MERGE_BGM_ENABLED=1 但 MERGE_BGM_PATH 为空：step04 会在编码前硬失败"
+            "（bgm_missing），整章成片无法产出",
+            "填写 BGM 文件路径，或关闭 MERGE_BGM_ENABLED"))
+
+    defaults = {
+        "MERGE_BGM_BASE_GAIN_DB": MERGE_BGM_BASE_GAIN_DB,
+        "MERGE_BGM_DUCK_GAIN_DB": MERGE_BGM_DUCK_GAIN_DB,
+        "MERGE_BGM_FADE_IN_SEC": MERGE_BGM_FADE_IN_SEC,
+        "MERGE_BGM_FADE_OUT_SEC": MERGE_BGM_FADE_OUT_SEC,
+        "MERGE_BGM_ATTACK_SEC": MERGE_BGM_ATTACK_SEC,
+        "MERGE_BGM_RELEASE_SEC": MERGE_BGM_RELEASE_SEC,
+    }
+    values: dict[str, float] = {}
+    for key in _BGM_NUMERIC_KEYS:
+        present, value = _read_number(env, key)
+        if not present:
+            values[key] = float(defaults[key])
+            continue
+        if value is None:
+            issues.append(ConfigIssue(
+                "error", "BGM_INVALID_NUMERIC", (key,),
+                f"{key}={env.get(key)!r} 不是合法有限数字：bgm_config() 会抛错",
+                "改成有限数字，或删除该行使用代码默认值"))
+            continue
+        if value < 0 and key not in ("MERGE_BGM_BASE_GAIN_DB", "MERGE_BGM_DUCK_GAIN_DB"):
+            issues.append(ConfigIssue(
+                "error", "BGM_INVALID_NUMERIC", (key,),
+                f"{key}={value:g} 不能为负：bgm_config() 会抛错",
+                "改成 >= 0 的数值"))
+            continue
+        values[key] = value
+
+    base = values.get("MERGE_BGM_BASE_GAIN_DB")
+    duck = values.get("MERGE_BGM_DUCK_GAIN_DB")
+    if base is not None and duck is not None and duck > base:
+        issues.append(ConfigIssue(
+            "error", "BGM_GAIN_ORDER",
+            ("MERGE_BGM_DUCK_GAIN_DB", "MERGE_BGM_BASE_GAIN_DB"),
+            f"MERGE_BGM_DUCK_GAIN_DB({duck:g}) 必须 <= MERGE_BGM_BASE_GAIN_DB({base:g})："
+            "当前配置下“压低声”反而比常态更响",
+            "把 duck 增益调到 <= base 增益"))
+
+    if path:
+        exists = Path(path).expanduser().exists()
+        if enabled and not exists:
+            issues.append(ConfigIssue(
+                "warning", "BGM_PATH_MISSING", ("MERGE_BGM_PATH",),
+                f"MERGE_BGM_PATH={path!r} 文件不存在：step04 渲染前会硬失败（bgm_missing）",
+                "改成存在的文件，或关闭 MERGE_BGM_ENABLED"))
+        elif not enabled:
+            issues.append(ConfigIssue(
+                "warning", "BGM_DISABLED_WITH_PATH",
+                ("MERGE_BGM_ENABLED", "MERGE_BGM_PATH"),
+                "MERGE_BGM_ENABLED=0 但配置了 BGM 路径：当前不会混入 BGM，"
+                "配置残留容易让人误以为已启用",
+                "确认是否漏开 MERGE_BGM_ENABLED，或清掉 MERGE_BGM_PATH"))
+    return issues
+
+
 _CHECKS = (
     _check_video_voice,
     _check_r2v,
@@ -446,6 +543,7 @@ _CHECKS = (
     _check_numeric,
     _check_image_refs,
     _check_style,
+    _check_bgm,
 )
 
 

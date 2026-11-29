@@ -335,7 +335,10 @@ REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
     "step02a": ("IMAGE_PROVIDER", "QC_PROVIDER", "QC_MAX_ATTEMPTS"),
     "step02b": ("VIDEO_PROVIDER", "VIDEO_REFERENCE_MODE"),
     "step03": ("TTS_PROVIDER",),
-    "step04": ("MERGE_AUDIO_MODE",),
+    "step04": ("MERGE_AUDIO_MODE", "MERGE_BGM_ENABLED", "MERGE_BGM_PATH",
+               "MERGE_BGM_BASE_GAIN_DB", "MERGE_BGM_DUCK_GAIN_DB",
+               "MERGE_BGM_FADE_IN_SEC", "MERGE_BGM_FADE_OUT_SEC",
+               "MERGE_BGM_ATTACK_SEC", "MERGE_BGM_RELEASE_SEC"),
 }
 REQUIRED_KEYS["all"] = tuple(dict.fromkeys(k for v in REQUIRED_KEYS.values() for k in v))
 
