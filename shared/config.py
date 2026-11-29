@@ -676,12 +676,40 @@ MERGE_AUDIO_LOUDNORM = os.getenv("MERGE_AUDIO_LOUDNORM", "1")
 MERGE_BGM_ENABLED = os.getenv("MERGE_BGM_ENABLED", "0").strip().lower() in (
     "1", "true", "yes", "on")
 MERGE_BGM_PATH = os.getenv("MERGE_BGM_PATH", "").strip()
-MERGE_BGM_BASE_GAIN_DB = float(os.getenv("MERGE_BGM_BASE_GAIN_DB", "-16.0"))
-MERGE_BGM_DUCK_GAIN_DB = float(os.getenv("MERGE_BGM_DUCK_GAIN_DB", "-26.0"))
-MERGE_BGM_FADE_IN_SEC = float(os.getenv("MERGE_BGM_FADE_IN_SEC", "1.0"))
-MERGE_BGM_FADE_OUT_SEC = float(os.getenv("MERGE_BGM_FADE_OUT_SEC", "2.0"))
-MERGE_BGM_ATTACK_SEC = float(os.getenv("MERGE_BGM_ATTACK_SEC", "0.15"))
-MERGE_BGM_RELEASE_SEC = float(os.getenv("MERGE_BGM_RELEASE_SEC", "0.35"))
+
+
+def _parse_bgm_float(name: str, raw: str | None, default: float) -> float:
+    """导入期**安全**解析 BGM 数值：非法值回落默认并记录错误，绝不在此抛异常.
+
+    导入期抛 `ValueError` 会让 `import shared.config` 直接把
+    `print_effective_config --check`、Step04 预检等入口一起打崩，报错信息也
+    丢失键名。真正判错放在 `bgm_config()`（显式 ValueError）与
+    `env_guard._check_bgm`（结构化 `BGM_INVALID_NUMERIC`）。
+    读取用显式 `os.getenv("<字面量键>", ...)`，保持 `print_effective_config`
+    的静态读取点扫描可识别。
+    """
+    if raw is None or not str(raw).strip():
+        return default
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        BGM_ENV_PARSE_ERRORS[name] = "%s=%r 不是合法数字" % (name, raw)
+        return default
+
+
+BGM_ENV_PARSE_ERRORS: dict[str, str] = {}
+MERGE_BGM_BASE_GAIN_DB = _parse_bgm_float(
+    "MERGE_BGM_BASE_GAIN_DB", os.getenv("MERGE_BGM_BASE_GAIN_DB", "-16.0"), -16.0)
+MERGE_BGM_DUCK_GAIN_DB = _parse_bgm_float(
+    "MERGE_BGM_DUCK_GAIN_DB", os.getenv("MERGE_BGM_DUCK_GAIN_DB", "-26.0"), -26.0)
+MERGE_BGM_FADE_IN_SEC = _parse_bgm_float(
+    "MERGE_BGM_FADE_IN_SEC", os.getenv("MERGE_BGM_FADE_IN_SEC", "1.0"), 1.0)
+MERGE_BGM_FADE_OUT_SEC = _parse_bgm_float(
+    "MERGE_BGM_FADE_OUT_SEC", os.getenv("MERGE_BGM_FADE_OUT_SEC", "2.0"), 2.0)
+MERGE_BGM_ATTACK_SEC = _parse_bgm_float(
+    "MERGE_BGM_ATTACK_SEC", os.getenv("MERGE_BGM_ATTACK_SEC", "0.15"), 0.15)
+MERGE_BGM_RELEASE_SEC = _parse_bgm_float(
+    "MERGE_BGM_RELEASE_SEC", os.getenv("MERGE_BGM_RELEASE_SEC", "0.35"), 0.35)
 
 
 def bgm_config() -> dict:
@@ -692,6 +720,9 @@ def bgm_config() -> dict:
     - 全部增益/淡入淡出/attack/release 有限且非负（增益为负值才正常，故只要求有限）；
     - `MERGE_BGM_PATH` 非空且文件存在（由调用方在真正渲染前再核一次，这里只核非空）。
     """
+    if BGM_ENV_PARSE_ERRORS:
+        raise ValueError("BGM 配置含非数字环境变量：%s"
+                         % "；".join(BGM_ENV_PARSE_ERRORS.values()))
     cfg = {
         "enabled": bool(MERGE_BGM_ENABLED),
         "path": MERGE_BGM_PATH,

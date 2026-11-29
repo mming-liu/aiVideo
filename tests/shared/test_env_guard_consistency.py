@@ -10,6 +10,7 @@
 from __future__ import annotations
 
 import json
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -355,3 +356,37 @@ def test_bgm_rule_is_stage_scoped():
     assert validate_config_consistency(bad, stage="step01") == []
     assert codes(validate_config_consistency(bad, stage="step04")) == \
         ["BGM_ENABLED_WITHOUT_PATH"]
+
+
+def _run_with_env(args: list[str], overrides: dict[str, str]) -> subprocess.CompletedProcess:
+    env2 = os.environ.copy()
+    env2.update(overrides)
+    env2["PYTHONIOENCODING"] = "utf-8"
+    return subprocess.run([sys.executable, *args], cwd=_ROOT, env=env2,
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=180)
+
+
+def test_bgm_invalid_numeric_reports_issue_without_import_crash():
+    proc = _run_with_env(
+        [str(_ROOT / "tools" / "print_effective_config.py"),
+         "--stage", "step04", "--check"],
+        {"MERGE_BGM_BASE_GAIN_DB": "abc"})
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 2, combined[-2000:]
+    assert "BGM_INVALID_NUMERIC" in combined
+    assert "MERGE_BGM_BASE_GAIN_DB" in combined
+    assert "Traceback" not in combined, "导入期裸 float() 会让预检直接崩掉"
+
+
+def test_bgm_import_survives_invalid_numeric_and_config_reports_key():
+    env = {"MERGE_BGM_DUCK_GAIN_DB": "abc"}
+    imported = _run_with_env(["-c", "import shared.config as c; print('imported')"], env)
+    assert imported.returncode == 0, imported.stdout + imported.stderr
+    assert "imported" in imported.stdout
+
+    called = _run_with_env(["-c", "import shared.config as c; c.bgm_config()"], env)
+    combined = called.stdout + called.stderr
+    assert called.returncode != 0
+    assert "MERGE_BGM_DUCK_GAIN_DB" in combined
+    assert "不是合法数字" in combined
