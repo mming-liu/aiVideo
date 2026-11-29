@@ -54,3 +54,20 @@ def test_load_report_plan_accepts_unversioned_legacy_outline(tmp_path):
                                ensure_ascii=False), encoding="utf-8")
     got = load_report_plan(tmp_path, _script())
     assert got["narration_lines"][0]["text"] == "旧"
+
+
+@pytest.mark.parametrize("schema", [
+    "step01.plan_cache.v99",
+    "step01.plan_cache.v3",
+    "step01.plan_cache.v2-typo",
+])
+def test_load_report_plan_rejects_unknown_schema_instead_of_downgrading(
+        tmp_path, schema):
+    """任何非空 schema（未知/未来/拼错）都必须拒绝，不能当无版本旧格式放行."""
+    path = tmp_path / "chapter_outline.cache.json"
+    path.write_text(json.dumps({
+        "schema": schema,
+        "outline": {"narration_lines": [{"text": "不应被放行"}]},
+    }, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(PlanCacheError):
+        load_report_plan(tmp_path, _script())

@@ -31,8 +31,7 @@ def _tier_policy() -> str:
 
 def load_report_plan(ch: Path, script: dict, plan_dir=None) -> dict:
     """声音报告与 Step03 共用 v2 缓存校验；无缓存时只接受稿内计划."""
-    from shared.plan_cache import (FILENAME, SCHEMA, PlanCacheError,
-                                   load_plan_cache)
+    from shared.plan_cache import FILENAME, PlanCacheError, load_plan_cache
     revision = str(script.get("script_revision") or "") or compute_script_revision(script)
     scope = {"book_name": script.get("book_name"), "chapter": script.get("chapter_index")}
     base = Path(plan_dir) if plan_dir else Path(ch)
@@ -48,7 +47,10 @@ def load_report_plan(ch: Path, script: dict, plan_dir=None) -> dict:
             except (OSError, ValueError):
                 raise exc
             legacy = payload.get("outline") if isinstance(payload, dict) else None
-            is_legacy = isinstance(payload, dict) and payload.get("schema") != SCHEMA
+            # 只对**完全没有版本号**的旧格式做兼容读取；任何非空 schema
+            # （v2 身份不符、v3/未来/拼错版本号）都必须拒绝，不能降级放行。
+            is_legacy = (isinstance(payload, dict)
+                         and not str(payload.get("schema") or "").strip())
             if is_legacy and isinstance(legacy, dict) and legacy:
                 print("[WARN] 计划缓存未带身份绑定（按旧格式读取，身份未核）: %s (%s)"
                       % (path, exc), flush=True)

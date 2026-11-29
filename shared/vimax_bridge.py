@@ -805,6 +805,10 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
 
 
 
+#: 旧派生注册表可补充的**非路径/非身份**字段；Bank 放行后其余字段一律以 Bank 为准。
+_PORTRAIT_REGISTRY_METADATA = ("description", "note", "caption", "label")
+
+
 def resolve_character_portrait_assets(
     role: str,
     *,
@@ -972,13 +976,18 @@ def resolve_character_portrait_assets(
         else:
             merged: dict[str, dict] = {}
             for vk, rec in bank_portraits.items():
+                # Bank 已放行该视图：`path`/`video_style`/`asset_contract_version`
+                # 必须以 Bank 记录为唯一权威。旧 `character_portraits_registry.json`
+                # 可能是上一版画风的缓存，只能补描述性元数据，不能覆盖路径或身份；
+                # 否则旧动漫路径会顶掉 Bank 已核准的新画风路径，甚至被贴上 Bank 的
+                # `video_style` 标签后进入请求。
+                item = dict(rec)
                 existing = view_entries.get(vk)
-                item = dict(existing) if isinstance(existing, dict) else {}
-                if not str(item.get("path") or "").strip():
-                    item = dict(rec)
-                for key in ("video_style", "asset_contract_version"):
-                    if key in rec and key not in item:
-                        item[key] = rec[key]
+                if isinstance(existing, dict):
+                    for key in _PORTRAIT_REGISTRY_METADATA:
+                        value = existing.get(key)
+                        if value is not None and key not in item:
+                            item[key] = value
                 merged[vk] = item
             view_entries = merged
     elif view_entries:

@@ -143,6 +143,32 @@ def test_precheck_rejects_legacy_unstamped_assets_by_default(tmp_path, monkeypat
     assert "style_anchor_rejected" in codes
 
 
+def test_bank_approved_path_wins_over_stale_registry_path(tmp_path, monkeypatch):
+    """Bank 放行后路径以 Bank 为唯一权威，旧派生注册表不得用旧画风路径顶替.
+
+    反例：Bank 已核准古风 `base.png`，但工作目录残留旧注册表指向动漫
+    `old.png`（无画风字段）。旧实现只在注册表缺 path 时才用 Bank，结果旧动漫
+    路径进入请求，还会被贴上 Bank 的 `video_style=gufeng` 标签。
+    """
+    from shared import vimax_bridge as vb
+
+    _set_style(monkeypatch, "gufeng")
+    bank_front = _png(tmp_path / "global" / "characters_bank" / "阿古" / "base.png")
+    old_front = _png(tmp_path / "stale" / "阿古" / "old.png")
+    _env(tmp_path, monkeypatch,
+         bank={"characters": {"阿古": _char("阿古", style="gufeng", front=bank_front)},
+               "meta": {"style_stamp": {"video_style": "gufeng"}}},
+         registry={"阿古": {"front": {"path": str(old_front),
+                                      "description": "旧缓存描述"},
+                            "base": {"path": str(old_front)}}})
+
+    got = vb.resolve_character_portrait_assets("阿古")
+    assert got["selected_path"] == str(bank_front)
+    assert got["resolved_views"]["front"] == str(bank_front)
+    assert got["resolved_views"]["base"] == str(bank_front)
+    assert got["approved"] is True and got["readable"] is True
+
+
 # ---------------------------------------------------------------------------
 # 参考图收集：与预检同一判据
 # ---------------------------------------------------------------------------

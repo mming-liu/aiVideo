@@ -16,6 +16,12 @@ _options = None
 if __name__ == "__main__":
     from step04_merge.cli import parse_bootstrap as _bootstrap_scope
     _options = _bootstrap_scope()
+    # 直跑脚本时 Python 只把本文件注册为 `__main__`，不会注册
+    # `step04_merge.main`。拆分后的 `step04_merge.parts.*` 在调用点用
+    # importlib.import_module("step04_merge.main") 读取 `_logger` / `_AUDIO_MODE`
+    # 等运行状态；若不先登记别名，会二次导入出另一份模块对象，候选日志与运行
+    # 状态分裂（日志甚至回落到默认正式章）。必须在任何 parts 导入之前登记。
+    sys.modules.setdefault("step04_merge.main", sys.modules[__name__])
 
 from dotenv import load_dotenv
 load_dotenv(_PROJECT_ROOT / ".env.content")
