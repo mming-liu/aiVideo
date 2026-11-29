@@ -187,7 +187,7 @@ def test_formal_output_root_is_refused(workdir):
     inputs = _inputs("a", workdir)
     with pytest.raises(tool.PreviewError) as excinfo:
         tool.build_plan_preview(
-            inputs["plan_path"], inputs["novel_path"], _ROOT / "output" / "video",
+            inputs["plan_path"], inputs["novel_path"], _ROOT / "output",
             expected_plan_digest=inputs["digest"],
             expected_novel_digest=inputs["novel_digest"], font_path=FONT)
     assert excinfo.value.code == "work_root_in_formal_output"

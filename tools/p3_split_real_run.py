@@ -67,13 +67,13 @@ M_SYSTEM_PROMPT = ("你是严格的事实拆分完整性判定器。只判断子
                    "只输出约定的 JSON，不要解释。")
 
 PRODUCTION_ARTIFACTS = (
-    ROOT / "output" / "video" / _chapter_rel(1)
+    ROOT / "output" / _chapter_rel(1)
     / "chapter_outline.cache.json",
-    ROOT / "output" / "video" / _chapter_rel(1)
+    ROOT / "output" / _chapter_rel(1)
     / "step01_commit.json",
-    ROOT / "output" / "video" / _chapter_rel(2)
+    ROOT / "output" / _chapter_rel(2)
     / "chapter_outline.cache.json",
-    ROOT / "output" / "video" / _chapter_rel(2)
+    ROOT / "output" / _chapter_rel(2)
     / "step01_commit.json",
 )
 

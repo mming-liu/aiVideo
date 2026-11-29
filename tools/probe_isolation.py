@@ -7,7 +7,7 @@
 `OUTPUT_BASE`/tmp 路径），没有设 `STEP01_LOG_PATH`——于是 `step01_script_gen.main`
 导入时那条模块级 `get_logger(step01_log_file())` 绑到了**产线**日志，
 `create_service` 的 `[INFO] agent_plan 通道：prompt 剖面按模型解析…` 直接落进
-`output/video/锦衣夜行/part_01_杀青州/chapter_001/step01.log`。靠 §77 参照快照的
+`output/锦衣夜行/part_01_杀青州/chapter_001/step01.log`。靠 §77 参照快照的
 `artifacts.sha256` 逐字节比对才发现——**事后截断 + 补记忆都不是隔离**。
 
 ## 这个模块做什么

@@ -208,7 +208,7 @@ def _upstream_status() -> str:
     try:
         from shared.config import BOOK_INDEX, BOOK_NAME, NOVEL_CHAPTER, NOVEL_NAME
         from shared.quality_gate import QualityGateError, require_step01_upstream
-        chapter = (ROOT / "output" / "video" / NOVEL_NAME
+        chapter = (ROOT / "output" / NOVEL_NAME
                    / f"part_{BOOK_INDEX:02d}_{BOOK_NAME}"
                    / f"chapter_{NOVEL_CHAPTER:03d}")
         # v6.111（审核 P2-6）：同 `require_step01_upstream`（两道门），

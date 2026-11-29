@@ -250,7 +250,7 @@ def resolve_out_paths(script_path: Path, official_script: Path,
 def main(argv=None) -> int:
     args = _parse_args(argv)
     root = ROOT
-    chapter_dir = (root / "output" / "video" / NOVEL_NAME
+    chapter_dir = (root / "output" / NOVEL_NAME
                    / f"part_{BOOK_INDEX:02d}_{BOOK_NAME}"
                    / f"chapter_{NOVEL_CHAPTER:03d}")
     official_script = chapter_dir / "script_result.json"

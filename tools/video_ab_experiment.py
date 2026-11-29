@@ -90,7 +90,7 @@ BLOCKED_SHOT_IDS = ("1", "2", "5", "7")
 
 def chapter_path() -> Path:
     from shared.config import BOOK_INDEX, BOOK_NAME, NOVEL_CHAPTER, NOVEL_NAME
-    return (ROOT / "output" / "video" / NOVEL_NAME
+    return (ROOT / "output" / NOVEL_NAME
             / f"part_{BOOK_INDEX:02d}_{BOOK_NAME}" / f"chapter_{NOVEL_CHAPTER:03d}")
 
 

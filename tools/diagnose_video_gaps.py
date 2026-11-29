@@ -18,7 +18,7 @@
   unknown              材料不足
 
 用法：
-  python tools/diagnose_video_gaps.py --chapter-dir output/video/<book>/<part>/chapter_001
+  python tools/diagnose_video_gaps.py --chapter-dir output/<novel>/<part>/chapter_001
 """
 from __future__ import annotations
 

@@ -53,7 +53,7 @@ def test_diagnostic_run_never_writes_the_official_audit_file(tmp_path, monkeypat
     """
     import json as _json
 
-    official_dir = (tmp_path / "output" / "video" / rfa.NOVEL_NAME
+    official_dir = (tmp_path / "output" / rfa.NOVEL_NAME
                     / f"part_{rfa.BOOK_INDEX:02d}_{rfa.BOOK_NAME}"
                     / f"chapter_{rfa.NOVEL_CHAPTER:03d}")
     official_dir.mkdir(parents=True)

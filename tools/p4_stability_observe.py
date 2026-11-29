@@ -85,13 +85,13 @@ _STOP_BY_STATUS = {"call_failed": STOP_CALL, "deadline_exhausted": STOP_CALL}
 GATE_ALLOWED = {"verify_record_missing"}
 
 PRODUCTION_ARTIFACTS = (
-    ROOT / "output" / "video" / _chapter_rel(1)
+    ROOT / "output" / _chapter_rel(1)
     / "chapter_outline.cache.json",
-    ROOT / "output" / "video" / _chapter_rel(1)
+    ROOT / "output" / _chapter_rel(1)
     / "step01_commit.json",
-    ROOT / "output" / "video" / _chapter_rel(2)
+    ROOT / "output" / _chapter_rel(2)
     / "chapter_outline.cache.json",
-    ROOT / "output" / "video" / _chapter_rel(2)
+    ROOT / "output" / _chapter_rel(2)
     / "step01_commit.json",
 )
 

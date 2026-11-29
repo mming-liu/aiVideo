@@ -1,7 +1,7 @@
 """shared.paths - 输出目录统一计算（全流水线唯一路径来源）
 
 层级对应小说自身结构「小说 → 部 → 章」（如《锦衣夜行》第一部 杀青州 第002章）:
-  {OUTPUT_BASE}/                              默认 ./output/video
+  {OUTPUT_BASE}/                              默认 ./output（与 .env.content 生效值一致；output/video 已退役）
   └── {NOVEL_NAME}/                           小说级，如 锦衣夜行
       ├── global/                             全书跨部/跨章共享（角色形象、风格锚点在此，跨部统一）
       │   ├── characters_bank/                角色注册表 + 肖像
@@ -35,8 +35,13 @@ load_dotenv(_PROJECT_ROOT / ".env.keys")
 MAX_SNAPSHOTS_PER_CHAPTER = max(1, int(os.getenv("SNAPSHOTS_KEEP", "20")))
 
 
+#: 未设置 OUTPUT_BASE 时的默认输出根。与 .env.content 的生效值保持一致；
+#: `output/video` 已于 2026-11-01 退役，不得再作为默认根（G4 防回退，见 tests/tools/test_output_layout.py）。
+DEFAULT_OUTPUT_BASE_REL = "./output"
+
+
 def _output_base() -> Path:
-    raw = os.getenv("OUTPUT_BASE", "./output/video")
+    raw = os.getenv("OUTPUT_BASE", DEFAULT_OUTPUT_BASE_REL)
     p = Path(raw)
     return p if p.is_absolute() else _PROJECT_ROOT / p
 
@@ -338,12 +343,12 @@ ENHANCEMENT_BASELINE_DIRNAME = "_baseline"
 
 
 def default_output_base() -> Path:
-    """**不读 env** 的默认输出根：``<项目根>/output/video``.
+    """**不读 env** 的默认输出根：``<项目根>/output``（正式产物根，不是 output/video）.
 
     用于"核对正式产物"这类**必须锚在仓库上**的场景——`OUTPUT_BASE` 是测试隔离手段，
     隔离之后那里没有正式产物，拿隔离根去核"产物有没有被改动"只会一路跳过。
     """
-    return _PROJECT_ROOT / "output" / "video"
+    return _PROJECT_ROOT / "output"
 
 
 def enhancement_root(base: Path | None = None) -> Path:

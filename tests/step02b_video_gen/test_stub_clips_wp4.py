@@ -41,7 +41,7 @@ def _formal_script() -> dict:
             pytest.skip("WP4_FORMAL_SCRIPT 指向的文件不存在：%s" % p)
         return json.loads(p.read_text(encoding="utf-8"))
 
-    # 正式树在仓库根的 output/（output/video 已于 11-01 退役，别按 paths 默认根取）
+    # 正式树在仓库根的 output/（output/video 已于 11-01 退役；paths 默认根即 output/）
     root = _ROOT / "output"
     hits = sorted(root.glob("*/part_*/chapter_*/script_result.json"))
     if len(hits) != 1:

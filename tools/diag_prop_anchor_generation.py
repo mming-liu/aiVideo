@@ -53,7 +53,7 @@ _OFFICIAL_NAMES = ("script_result.json", "step01_audit.json", "step01_quality.js
 
 
 def _chapter_dir() -> Path:
-    return (ROOT / "output" / "video" / NOVEL_NAME
+    return (ROOT / "output" / NOVEL_NAME
             / f"part_{BOOK_INDEX:02d}_{BOOK_NAME}"
             / f"chapter_{NOVEL_CHAPTER:03d}")
 
