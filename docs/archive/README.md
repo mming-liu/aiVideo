@@ -9,17 +9,19 @@
 - **本地忽略（1 份，`AGENTS.md` 长期增强入口）**：
   `aiVideo-enhancement-master-plan-2026-10-03.md`（内部相关专题链接已同步指向 `archive/...`）。
 
-## 2. 源码/冻结证据中的历史原路径对照（不改指纹覆盖源码注释与冻结记录）
+## 2. 源码/冻结证据中的历史原路径对照（保留原路径作为溯源标签）
+
+统一保留历史原路径而不逐处改写：`RULE_SOURCE_FINGERPRINT` 的 AST 归一化只免疫 `#` 注释，docstring 与字符串字面量仍计入指纹，改写可能让已采纳章节的旧报告失效；冻结证据改写会破坏其自身完整性。本节承接这些原路径与归档位置的对照（同类历史引用不止下表，按同一口径处理）。
 
 | 源码 / 记录中的历史原路径 | 当前归档位置 | 备注 |
 |---|---|---|
-| `docs/step01-ten-run-problem-report-2026-09-27.md` | `docs/archive/step01-ten-run-problem-report-2026-09-27.md` | `problems.md` 链接已更新；`final_audit.py` 注释保留原路径以维持 `RULE_SOURCE_FINGERPRINT` |
+| `docs/step01-ten-run-problem-report-2026-09-27.md` | `docs/archive/step01-ten-run-problem-report-2026-09-27.md` | `problems.md` 链接已更新；`final_audit.py` 注释保留原路径作为溯源标签 |
 | `docs/step01-ten-run-report-2026-09-28-p1p6-retest.md` | `docs/archive/step01-ten-run-report-2026-09-28-p1p6-retest.md` | `problems.md` 链接已更新；目录内复测相互引用直接指向同级文件名 |
 | `docs/step01-s06-contract-ab-2026-11-12.md` | `docs/archive/step01-s06-contract-ab-2026-11-12.md` | `tools/build_step01_call_index.py` / `artifacts/m01/call_index.json` 保留原溯源标签 |
 | `docs/step01-plan-carrier-contract-2026-09-30.md` | `docs/archive/step01-plan-carrier-contract-2026-09-30.md` | `problems.md` 与 `todolist.md` 链接已更新 |
 | `docs/aiVideo-screen-hybrid-plan-2026-10-04.md` | `docs/archive/aiVideo-screen-hybrid-plan-2026-10-04.md` | `aiVideo-enhancement-master-plan-2026-10-03.md` 链接已更新 |
 | `docs/aiVideo-step01-planning-closure-2026-10-04.md` | `docs/archive/aiVideo-step01-planning-closure-2026-10-04.md` | `aiVideo-enhancement-master-plan-2026-10-03.md` 链接已更新 |
-| `docs/aivideo_step01_outline-governance-v9-2026-10-24.md` | `docs/archive/aivideo_step01_outline-governance-v9-2026-10-24.md` | `shared/fact_split.py` 注释保留原路径以维持 `RULE_SOURCE_FINGERPRINT` |
+| `docs/aivideo_step01_outline-governance-v9-2026-10-24.md` | `docs/archive/aivideo_step01_outline-governance-v9-2026-10-24.md` | `shared/fact_split.py` 注释保留原路径作为溯源标签 |
 
 ## 3. 2026-11-29 H4 归档清单（36 份 Git 跟踪 + 29 份本地忽略 = 65 份）
 

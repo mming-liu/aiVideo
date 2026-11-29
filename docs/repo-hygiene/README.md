@@ -54,41 +54,42 @@
 - 冻结清单：[h3_dryrun_manifest.json](runs/20261129_0812/h3_dryrun_manifest.json)
 - 清单 SHA-256：`569a72df8216252054db9e68cfdd10506503dc1f3577f9b9c1b8b2e660f4f0fd`
 - 保护快照：`3,194` 文件 / `989,153,712` 字节（`output/` + `.env.content` + `.env.keys` + `KICKOFF.json`，`unreadable=0`，`snapshot_sha256=6a085efa9a1edaf67a261d04569e55adbe9fa6dd26316c888adbe204499846a6`）
-- 本轮工作根 `.tmp/repo-hygiene/20261129_0812` 已纳入 `T0` 排除统计。
+- 本轮工作根 `.tmp/repo-hygiene/20261129_0812` 已纳入 `T0` 排除统计；交付前按同一清单机制回收（工作根 `3,039,236` B + 扫描临时文件 `.tmp/gates_main.json` `6,530` B，`--mode recycle`，结束复核 `IntegrityGuard.verify ok=True`）。工作根内由测试合成的 KEEP 夹具首次被保护规则拒绝（[h4_workroot_receipt_attempt1.json](runs/20261129_0812/h4_workroot_receipt_attempt1.json)），按测试临时子树清除后重跑完成（[h4_workroot_receipt.json](runs/20261129_0812/h4_workroot_receipt.json)）；过程清单含 3,194 条保护快照（约 1.3 MB），未入库以免重复快照体积，其 SHA-256 记录在回执中。
 - **获批执行回执**：[h3_apply_receipt.json](runs/20261129_0812/h3_apply_receipt.json)（`--mode recycle` 全部进入系统回收站；`removed=48`，`freed_bytes=45,609,969`，`skipped=0`，`failed=[]`；执行后 `IntegrityGuard.verify` `ok=True`，`unchanged_count=3,194`）。另已按 `git worktree remove --force` 安全移除 `T3` 中遗留旧 worktree `.tmp/repo-hygiene/20261128_2233/worktree`（其 diff 均已被本包完全覆盖，目录移入系统回收站）。
 
 | 级别 | 判定 | 对象数 | 体积 | 文件数 | 典型路径与处置 |
 |---|---|---:|---:|---:|---|
-| **T0** | 绝对保护区（物理跳过） | 17 | 1,570,606,353 B | 14,948 | `output/`、`.git/`、`baselines/`、`.dsh/`、`.p1a_exp/`、`docs/`、`tests_local/`、`.env*`、`.claude/`（含 junction/reparse）、本包工作根 `20261129_0812` |
+| **T0** | 绝对保护区（物理跳过） | 17 | 1,570,606,353 B | 14,948 | `output/`、`.git/`、`baselines/`、`.dsh/`、`.p1a_exp/`、`docs/`、`tests_local/`、`.env*`、`.claude/`（含 junction/reparse）、本包工作根 `20261129_0812`（交付后已回收） |
 | **T1** | 可再生运行缓存（进清单） | 47 | 42,266,595 B | 1,301 | 各目录 `__pycache__`、`.pytest_cache` |
 | **T2** | 过期运行产物 `>=168h`（进清单） | 1 | 3,343,374 B | 35 | `.tmp/step01_plan_corpus_20261121`（172.16h） |
 | **T3** | 人工待裁决（**不入自动清单**） | 117 | 2,409,183,690 B | 7,748 | 46 项 `<168h` 近期临时物（含 `.pytest_tmp/motion_revise_6908` 1.44 GB、`.tmp/s45_s52` 等）；51 项 ACL 权限拒绝目录（`.tmp/codex_*`）；18 项未知归属忽略项（含 `锦衣夜行_77119小说.txt`、`.archive`、`.pytest_bt_m06`）；1 项旧 `S01–S08` 已注册 worktree `.tmp/repo-hygiene/20261128_2233/worktree`（须人工确认后走 `git worktree remove`）；1 项未跟踪未知项 |
 
 ---
 
-## 4. H4 `docs/` 根目录 67 份文档分类裁决与归档完成台账（最小保留方案已执行）
+## 4. H4 `docs/` 根目录 67 份文档归档完成台账（最小保留方案已执行）
 
-原主工作区 `docs/*.md` 共 **67** 份（其中 **37** 份为 Git 跟踪文件，**30** 份受 `.gitignore` `/docs/*` 忽略）。按用户指定**最小保留方案**执行后，根目录受控 `.md` 由 **37 降至 1**（棘轮上限 `docs_root_md_ratchet = 1`），主工作区根目录总数由 **67 降至 2**（仅留 [aivideo_medium_long_term_plan.md](../aivideo_medium_long_term_plan.md) 与本地总纲 `docs/aiVideo-enhancement-master-plan-2026-10-03.md`）；其余 **65** 份（36 跟踪 + 29 本地忽略）均已迁入 `docs/archive/` 并登记于 [docs/archive/README.md](../archive/README.md)（[problems.md](../../problems.md)、[todolist.md](../../todolist.md) 及总规划内部链接已同步更新，指纹覆盖源码注释保留原路径并通过索引映射）。
+原主工作区 `docs/*.md` 共 **67** 份（其中 **37** 份为 Git 跟踪文件，**30** 份受 `.gitignore` `/docs/*` 忽略）。按用户指定**最小保留方案**执行后：
 
-### 4.1 建议保留在 `docs/` 根目录（现役规范 / 入口直接引用，共 2–8 份）
+- 根目录实际保留 **2** 份：Git 跟踪的 [aivideo_medium_long_term_plan.md](../aivideo_medium_long_term_plan.md)（受 `docs_root_md_ratchet = 1` 守卫）与本地忽略的 `aiVideo-enhancement-master-plan-2026-10-03.md`（`AGENTS.md`「按任务查阅」长期增强入口，内部专题链接已改指 `archive/...`）。
+- 其余 **65** 份（36 跟踪 + 29 本地忽略）已全部迁入 [`docs/archive/`](../archive/README.md)，逐文件名清单见 [docs/archive/README.md §3](../archive/README.md)。
+- [problems.md](../../problems.md)、[todolist.md](../../todolist.md) 中指向原根路径的链接已更新；`final_audit.py`、`shared/fact_split.py` 等源码注释与 `docs/step01-layered-execution/artifacts/m01/call_index.json` 等冻结产物保留历史原路径作为溯源标签，对照关系见 [docs/archive/README.md §2](../archive/README.md)。
+- `.gitignore` 已删除 7 条归档文档对应的逐条放行规则（「计划边界」四份、十次跑批两份、S06 有限对照一份），并显式保持 29 份本地忽略文档在 `docs/archive/` 下继续忽略（不入库、不污染 `git status`）。
+- 执行前的保守方案分类（9 份保留 / 58 份归档）已被本方案取代，仅作为决策历史留在提交记录中；现行事实以本节与 archive 索引为准。
 
-| 文件名 | Git 状态 | 引用来源 | 保留理由 |
-|---|---|---|---|
-| `aivideo_medium_long_term_plan.md` | TRACKED | — | 无日期后缀的中长期架构演进总规划 |
-| `aiVideo-enhancement-master-plan-2026-10-03.md` | IGNORED | `AGENTS.md` | `AGENTS.md`「按任务查阅」直接链接的增强总计划（建议保留原位或迁移后同步更新 `AGENTS.md`） |
-| `step01-ten-run-problem-report-2026-09-27.md` | TRACKED | `problems.md`、`final_audit.py` | 被现役源码注释与 `problems.md` 直接引用（若迁入 `docs/archive/` 需同步更新 `problems.md` 链接） |
-| `step01-ten-run-report-2026-09-28-p1p6-retest.md` | TRACKED | `problems.md` | 被 `problems.md` 链接引用（同上） |
-| `step01-s06-contract-ab-2026-11-12.md` | TRACKED | `tools/build_step01_call_index.py` | 工具注释直接引用原路径（同上） |
-| `step01-plan-carrier-contract-2026-09-30.md` | IGNORED | `problems.md`、`todolist.md` | 被现役待办与问题清单链接引用（同上） |
-| `aiVideo-screen-hybrid-plan-2026-10-04.md` | IGNORED | `presentation_contract.py`、`screen_cards/__init__.py` | 源码注释引用（若归档仅更新源码注释或索引映射即可） |
-| `aiVideo-step01-planning-closure-2026-10-04.md` | IGNORED | `presentation_contract.py`、`outline_structure.py` | 源码注释引用（同上） |
-| `aivideo_step01_outline-governance-v9-2026-10-24.md` | IGNORED | `shared/fact_split.py`、`test_fact_split.py` | 源码与测试注释引用（同上） |
 
-> 最小保留方案：根目录保留 `aivideo_medium_long_term_plan.md` 与 `aiVideo-enhancement-master-plan-2026-10-03.md`（2 份），其余 65 份迁入 `docs/archive/` 并同步更新 `problems.md` / `todolist.md` 链接与 `docs/archive/README.md` 对照表；保守方案：保留上述全部 9 份有直接引用或无日期总纲，归档其余 58 份。
+### 4.1 最终保留（2 份）
 
-### 4.2 建议迁入 `docs/archive/`（共 58 份无代码/规则引用历史单次文档，按 Git 状态分组）
+| 文件名 | Git 状态 | 保留理由 |
+|---|---|---|
+| `aivideo_medium_long_term_plan.md` | TRACKED | 无日期后缀的中长期架构演进总规划 |
+| `aiVideo-enhancement-master-plan-2026-10-03.md` | IGNORED（本地） | `AGENTS.md`「按任务查阅」直接链接的增强总计划；内部专题链接已改指 `docs/archive/` |
 
-- **Git 跟踪（33 份，迁入 `docs/archive/` 后同步删除 `.gitignore` 中对应单行放行规则）**：
-  `downstream-safe-delivery-2026-11-27.md`、`pkg1-offline-hygiene-20261119.md`、`s14-b-fixes-20261123.md`、`s14-cmp-result-20261122.md`、`s14-exec-20261122.md`、`s14-longfix-20261124.md`、`s14-lw20-real-run-20261123.md`、`s14-lw20b-real-run-20261123.md`、`s14-mainline-continuation-20261123.md`、`s14-offline-acceptance-20261123.md`、`s14-run-order-2026-11-01.md`、`s14-s15-run-record-2026-11-01.md`、`s14-scope-fix-20261122.md`、`s14-slim-joint-20261122.md`、`s19-s25-ch2-completion-20261125.md`、`s26-s34-unified-production-20261125.md`、`s35-s42-delivery-20261126.md`、`s43-cleanup-inventory-20261126.md`、`s44-review-closeout-20261126.md`、`s45-s52-completion-20261126.md`、`shot01-motion-revision-candidate-2026-11-01.md`、`shot01-patch-application-2026-11-01.md`、`slim-20261121.md`、`step01-constraint-slim-candidates-20261121.md`、`step01-main-split-20261119.md`、`step01-motion-governance-plan-2026-11-01.md`、`step01-planning-failure-corpus-2026-11-21.md`、`step01-r06-r03-r05-r08-closeout-2026-10-30.md`、`step01-s01-audit-baseline-2026-11-11.md`、`step03-zero-call-check-2026-11-01.md`、`studio-ui-x5-20261117.md`、`tests-inventory-20261122.md`、`tools-inventory-20261121.md`。
-- **本地忽略（25 份无引用历史文档，按人工批准迁入 `docs/archive/` 并决定是否入库或留本地）**：
-  `aiVideo-enhancement-delivery-2026-10-03.md`、`aivideo_governance_plan-1.md`、`aivideo_governance_plan-3.md`、`aivideo_p3_split-wiring-2026-10-24.md`、`awesome-ai-motion-adoption-plan-2026-10-02.md`、`awesome-ai-motion-research.md`、`github-enhancement-implementation-plan-2026-10-03.md`、`github-enhancement-report-2026-10-03.md`、`github-enhancement-research-2026-10-03.md`、`kiro-pending-log.md`、`p01-p04-step01-calibration-2026-11-10.md`、`production-chapter001-p02-p05-2026-10-31.md`、`step01-delivery-execution-record-2026-10-27.md`、`step01-delivery-execution-record-2026-10-28.md`、`step01-long-term-delivery-plan-2026-10-27.md`、`step01-plan-revision-work-package-2026-10-01.md`、`step01_realtime_run_failure_20261114.md`、`step03-external-comparison-2026-10-03.md`、`u0-u5-closeout-2026-11-10.md`、`u1-u5-delivery-2026-11-09.md`、`u6-audit-and-adoption-plan-2026-11-10.md`、`video-observability-audit-2026-10-31.md`、`video-reroll-github-research-2026-10-03.md`、`video-reroll-implementation-plan-2026-10-03.md`、`video-reroll-reduction-report-2026-10-03.md`。
+> `docs_root_md_ratchet` 只统计 Git 跟踪的根目录 `.md`，因此上限为 `1`；本地忽略的总纲不改变棘轮读数，但仍在盘面上保留。
+
+### 4.2 归档明细（65 份）
+
+逐文件名清单、两批迁移顺序与 `.gitignore` 本地忽略登记见 [docs/archive/README.md](../archive/README.md) §3；源码/冻结证据仍引用历史原路径的对照表见同文 §2。
+
+### 4.3 执行前的保守方案分类（已被最小保留方案取代）
+
+执行前曾按「9 份保留 / 58 份归档」分类（保留 9 份含直接引用或无日期总纲的文档）。该分类仅作为决策历史保留在提交记录与 H3/H4 评审往来中，不再作为现行口径；任何新的根目录文档增量都受 `docs_root_md_ratchet = 1` 约束。
