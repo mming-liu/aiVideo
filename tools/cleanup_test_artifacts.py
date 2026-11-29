@@ -114,6 +114,27 @@ def build_report(*, roots: list[Path], keep_hours: float, keep_latest: int,
     }
 
 
+def _manifest_base_root(scan_root: Path) -> Path:
+    """清单根取**包含扫描根的 Git 仓库根**，而不是扫描根的父目录.
+
+    `--root .tmp/pool` 时若把父目录 `.tmp` 当清单根，执行端的
+    `_git_tracked_set(.tmp)` 会因 `.tmp` 自身不是仓库根而拿不到跟踪集合，
+    审批后被 `git add` 的文件就漏拦了。扫描根不在仓库内才退回父目录。
+    """
+    from shared.test_scratch import git_toplevel
+
+    resolved = Path(scan_root).resolve()
+    top = git_toplevel(resolved)
+    if top is not None:
+        try:
+            resolved.relative_to(top)
+        except ValueError:
+            pass
+        else:
+            return top
+    return resolved.parent
+
+
 def _manifest_from_scratch_report(report: dict, *, base_root: Path,
                                   protect_paths: list[Path] | None = None,
                                   action: str = "recycle") -> dict:
@@ -376,7 +397,7 @@ def main(argv=None) -> int:
     report["permanent"] = False
     report["result"] = None
     if args.manifest_out:
-        base_root = roots[0].parent if len(roots) == 1 else ws_root
+        base_root = _manifest_base_root(roots[0]) if len(roots) == 1 else ws_root
         protect = [Path(p) for p in (args.protect or ())]
         if not protect and exclude:
             protect = sorted(exclude)

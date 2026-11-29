@@ -567,7 +567,13 @@ def _member_identity(target: Path) -> dict[str, Any]:
     if stat.S_ISREG(st.st_mode):
         members.append((target.name, target))
     else:
-        for dirpath, dirnames, filenames in os.walk(target, followlinks=False):
+        walk_errors: list[str] = []
+
+        def _on_walk_error(exc: OSError) -> None:
+            walk_errors.append("%s: %s" % (type(exc).__name__, exc))
+
+        for dirpath, dirnames, filenames in os.walk(
+                target, followlinks=False, onerror=_on_walk_error):
             here = Path(dirpath)
             kept: list[str] = []
             for dname in dirnames:
@@ -585,6 +591,10 @@ def _member_identity(target: Path) -> dict[str, Any]:
                 if len(members) > _MEMBER_SCAN_CAP:
                     result["too_many_members"] = True
                     return result
+        # os.walk 默认吞掉列目录错误；必须显式收集，否则拒绝访问的目录会被
+        # 当成“空目录”，产出有效空摘要并绕过“信息不完整拒删”。
+        if walk_errors:
+            result["unreadable"].extend(walk_errors)
     members.sort(key=lambda item: item[0])
 
     files = 0
@@ -667,13 +677,44 @@ def _is_git_repo_root(root: Path) -> bool:
         return False
 
 
+def git_toplevel(root: Path) -> Path | None:
+    """返回包含 `root` 的 Git 仓库/worktree 根；不在仓库内则 None.\n\n    用 `git rev-parse --show-toplevel` 而不是只检查 `root/.git`：清理清单\n    可能从仓库子目录（如 `.tmp/pool`）冻结，保护检查必须仍然生效。\n    """
+    try:
+        resolved = Path(root).resolve()
+    except OSError:
+        return None
+    ok, out = _git_output(resolved, "rev-parse", "--show-toplevel")
+    if not ok:
+        return None
+    try:
+        top = Path(out.decode("utf-8", "replace").strip()).resolve()
+    except OSError:
+        return None
+    return top
+
+
 def _git_tracked_set(root: Path) -> set[str]:
-    if not _is_git_repo_root(root):
+    """返回 `root` 下（含子目录）已跟踪文件的相对路径集合.\n\n    先从 `root` 找仓库根，再按 `root` 相对仓库根的前缀过滤，保证\n    `--root` 指向仓库子目录时不会得到空集合。\n    """
+    try:
+        resolved = Path(root).resolve()
+    except OSError:
         return set()
-    ok, out = _git_output(root, "ls-files", "-z")
+    top = git_toplevel(resolved)
+    if top is None:
+        return set()
+    ok, out = _git_output(top, "ls-files", "-z")
     if not ok:
         return set()
-    return {p for p in out.decode("utf-8", "replace").split("\0") if p}
+    tracked = {p for p in out.decode("utf-8", "replace").split("\0") if p}
+    try:
+        rel = resolved.relative_to(top)
+    except ValueError:
+        return set()
+    prefix = rel.as_posix().rstrip("/")
+    if not prefix or prefix == ".":
+        return tracked
+    prefix += "/"
+    return {p[len(prefix):] for p in tracked if p.startswith(prefix)}
 
 
 def _git_status_sets(root: Path) -> tuple[bool, set[str], set[str]]:

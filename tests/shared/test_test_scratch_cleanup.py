@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import time
 from pathlib import Path
@@ -421,3 +422,47 @@ def test_manifest_excludes_unfrozen_candidates(tmp_path, monkeypatch):
     assert manifest["candidates"] == []
     assert manifest["unfrozen"][0]["reason"] == "unreadable_members"
     assert manifest["action"] == "recycle"
+
+
+def test_member_identity_marks_walk_error_unreadable(tmp_path, monkeypatch):
+    d = _make_dir(tmp_path, "walk_denied", age_sec=1.0, files=1)
+
+    def _bad_walk(path, *, followlinks=False, onerror=None):
+        if onerror is not None:
+            onerror(PermissionError("denied"))
+        return iter(())
+
+    monkeypatch.setattr(ts.os, "walk", _bad_walk)
+    info = ts._member_identity(d)
+    assert info["digest"] == "", "列目录失败不能返回有效空摘要"
+    assert info["unreadable"], "读取拒绝必须进入 unreadable"
+
+
+def test_scratch_manifest_uses_git_toplevel_root(tmp_path):
+    repo = tmp_path / "repo"
+    sub = repo / ".tmp" / "pool"
+    sub.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    assert tool._manifest_base_root(sub) == repo.resolve()
+
+
+def test_apply_rejects_file_tracked_after_freeze_in_repo_subdir(tmp_path):
+    repo = tmp_path / "repo"
+    sub = repo / ".tmp" / "pool"
+    sub.mkdir(parents=True)
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    old = _make_dir(sub, "run_old", age_sec=10 * 3600, files=1)
+    manifest_path = tmp_path / "manifest.json"
+    rc = tool.main(["--root", str(sub), "--keep-latest", "0",
+                    "--manifest-out", str(manifest_path)])
+    assert rc == 0
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert Path(manifest["root"]) == repo.resolve()
+    sha = manifest["manifest_sha256"]
+
+    subprocess.run(["git", "-C", str(repo), "add", "-f", ".tmp/pool/run_old/f0.bin"],
+                   check=True)
+    receipt = ts.apply_cleanup_manifest(manifest_path, expect_sha256=sha, mode="recycle")
+    assert receipt["status"] == "partial_failed"
+    assert any(row["reason"] == "candidate_now_tracked" for row in receipt["failed"])
+    assert old.exists(), "审批后转跟踪的候选不得删除"
