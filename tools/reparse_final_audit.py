@@ -4,7 +4,7 @@
 不再自动选择任何章节，避免无参数时误选当前正式章。
 
 输出默认写入隔离候选 `.tmp/reparse_final_audit/<路径哈希>/step01_audit.json`，输入文件只读。
-`--out` 可指定其他候选路径，但不得与输入相同。正式产物的更新须走既有提交机制
+`--out` 可指定候选根（`.tmp/reparse_final_audit`）之下的路径，解析后越界即拒绝。正式产物的更新须走既有提交机制
 （`step01_commit` 摘要保护），本工具不提供原位写回。
 """
 from __future__ import annotations
@@ -39,6 +39,24 @@ def default_out(target: Path) -> Path:
     return CANDIDATE_ROOT / digest / "step01_audit.json"
 
 
+def checked_out(out: Path, target: Path) -> Path:
+    """解析输出路径并校验边界：必须严格位于隔离候选根之下，且不得等于输入。
+
+    解析后再判断（跟随 `..` 与符号链接），因此无法借相对路径逃逸到正式树。
+    """
+    cand_root = CANDIDATE_ROOT.resolve()
+    resolved = out.resolve()
+    if resolved == target.resolve():
+        raise SystemExit("--out 不得与输入审计文件相同（输入只读）")
+    if resolved == cand_root:
+        raise SystemExit("--out 必须是候选根下的文件，不能是候选根本身")
+    try:
+        resolved.relative_to(cand_root)
+    except ValueError:
+        raise SystemExit("--out 必须位于隔离候选根 %s 之下，拒绝写入：%s" % (cand_root, resolved)) from None
+    return resolved
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--path", default="", help="step01_audit.json 路径（只读输入）")
@@ -49,9 +67,7 @@ def main(argv: list[str] | None = None) -> int:
     path = resolve_target(args.path, args.chapter_dir)
     if not path.is_file():
         raise SystemExit("审计文件不存在: %s" % path)
-    out = Path(args.out) if args.out else default_out(path)
-    if out.resolve() == path.resolve():
-        raise SystemExit("--out 不得与输入审计文件相同（输入只读）")
+    out = checked_out(Path(args.out) if args.out else default_out(path), path)
 
     payload = json.loads(path.read_text(encoding="utf-8"))
     parsed, status = _parse_issues_with_status(payload.get("raw_response", ""))
