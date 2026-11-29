@@ -79,19 +79,19 @@
 - 受影响套件：`tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen`、`tests/step04_merge/test_bgm_ducking.py` 全绿。
 - 全量 8 组（离线、零模型；`step04` 组因合并运行时子进程假死，拆成 `step04_merge` 与 `enhancements` 单独跑）：
 
-| 组 | tests | skipped | passed | failed |
-|---|---:|---:|---:|---:|
-| step01 | 3,495 | 175（含 1 xfailed） | 3,320 | 0 |
-| shared | 1,348 | 1 | 1,347 | 0 |
-| step02a | 218 | 4 | 214 | 0 |
-| step02b | 205 | 4 | 201 | 0 |
-| step03 | 124 | 0 | 124 | 0 |
-| step04_merge | 105 | 2 | 103 | 0 |
-| enhancements | — | — | 331 | 0 |
-| tools_text_integration | 421 | 1 | 420 | 0 |
-| rest | 53 | 0 | 53 | 0 |
+| 组 | tests | skipped | xfailed | passed | failed |
+|---|---:|---:|---:|---:|---:|
+| step01 | 3,495 | 174 | 1 | 3,320 | 0 |
+| shared | 1,348 | 1 | 0 | 1,347 | 0 |
+| step02a | 218 | 4 | 0 | 214 | 0 |
+| step02b | 205 | 4 | 0 | 201 | 0 |
+| step03 | 124 | 0 | 0 | 124 | 0 |
+| step04_merge | 105 | 2 | 0 | 103 | 0 |
+| enhancements | — | — | — | 331 | 0 |
+| tools_text_integration | 421 | 1 | 0 | 420 | 0 |
+| rest | 53 | 0 | 0 | 53 | 0 |
 
-合计（8 组 XML + enhancements）：**6,113 passed / 186 skipped（含 1 xfailed）/ 0 failed**。此前“6,299 passed”把含跳过项的 tests 总数误写成 passed，已更正；跳过项为外部语料、正式稿缺失等显式声明项。
+合计（8 组 XML + enhancements）：**6,113 passed / 186 skipped / 1 xfailed / 0 failed**。此前“6,299 passed”把含跳过项的 tests 总数误写成 passed，已更正；跳过项为外部语料、正式稿缺失等显式声明项。
 - 门禁：`workspace_size_audit.py gates` 的 `hygiene/ruff/duplicate_large_files/core_code_size` 全绿；仍红仅 `tmp_stale_dirs`（51 个 ACL 拒绝目录（内容未知），需管理员）。
 - 指纹：`RULE_SOURCE_FINGERPRINT=4fba3d45a6851f41`（未变）；`PROMPT_SOURCE_FINGERPRINT=d4b00c5de503ec5a`（仅诊断字段；门禁 commit 内保留原审计值，属历史字段语义）。
 
