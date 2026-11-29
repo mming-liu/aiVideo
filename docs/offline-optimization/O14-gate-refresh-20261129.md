@@ -82,16 +82,15 @@
 | 组 | tests | skipped | xfailed | passed | failed |
 |---|---:|---:|---:|---:|---:|
 | step01 | 3,495 | 174 | 1 | 3,320 | 0 |
-| shared | 1,348 | 1 | 0 | 1,347 | 0 |
+| shared | 1,358 | 1 | 0 | 1,357 | 0 |
 | step02a | 218 | 4 | 0 | 214 | 0 |
 | step02b | 205 | 4 | 0 | 201 | 0 |
 | step03 | 124 | 0 | 0 | 124 | 0 |
-| step04_merge | 105 | 2 | 0 | 103 | 0 |
-| enhancements | — | — | — | 331 | 0 |
+| step04（step04_merge + enhancements） | 436 | 2 | 0 | 434 | 0 |
 | tools_text_integration | 421 | 1 | 0 | 420 | 0 |
 | rest | 53 | 0 | 0 | 53 | 0 |
 
-合计（8 组 XML + enhancements）：**6,113 passed / 186 skipped / 1 xfailed / 0 failed**。此前“6,299 passed”把含跳过项的 tests 总数误写成 passed，已更正；跳过项为外部语料、正式稿缺失等显式声明项。
+合计（8 组）：**6,123 passed / 186 skipped / 1 xfailed / 0 failed**（`step01` 的 175 个 skip 中含 1 个 xfailed；`step04` 组已合并 enhancements）。此前“6,299 passed”把含跳过项的 tests 总数误写成 passed，已更正；跳过项为外部语料、正式稿缺失等显式声明项。
 - 门禁：`workspace_size_audit.py gates` 的 `hygiene/ruff/duplicate_large_files/core_code_size` 全绿；仍红仅 `tmp_stale_dirs`（51 个 ACL 拒绝目录（内容未知），需管理员）。
 - 指纹：`RULE_SOURCE_FINGERPRINT=4fba3d45a6851f41`（未变）；`PROMPT_SOURCE_FINGERPRINT=d4b00c5de503ec5a`（仅诊断字段；门禁 commit 内保留原审计值，属历史字段语义）。
 
@@ -105,4 +104,4 @@
 - **迁移候选 v2（逐图、只读）**：场景 2 项（待迁移 1：`照月湾荷塘` wide/near/side；无图 1）；道具 6 项（待迁移 3：`油纸伞`/`酒壶`/`钓杆`；无图 3）。报告 `.tmp/o14_scene_prop_scan_v2.json`，未写任何资产库。
 - **清理候选 v2（只读）**：`--discover` 报告 `.tmp/o14_cleanup_candidates_v2.json`：T1 19 项（5.0 MB）、T2 0、T3 122 项（888 MB）。未冻结批准清单、未删除任何内容。
 - **文档更正**：O14 回滚范围改为“8 份门禁已备份、实际改 12 文件、快照 zip 与发布台账未备份、无事务临时备份，不声称完整恢复”；回归表按 tests/skipped/passed 分列（8 组 + enhancements 合计 6,113 passed / 186 skipped / 0 failed）；`docs/repo-hygiene/README.md` 将 ACL 拒绝目录改为“内容未知、须重新盘点审批”，8.95 GB 标注为表观字节、硬链接与回收站使真实释放远小于此。
-- **回归**：受影响套件 `tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen`、`tests/step04_merge/test_bgm_ducking.py` → **1,944 passed / 6 skipped**；`--fast` 189 passed；`ruff_gate` / `hygiene` 绿；`gates` 仅 `tmp_stale_dirs`（51 个 ACL 目录）红。
+- **回归**：受影响套件 `tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen`、`tests/step04_merge/test_bgm_ducking.py` → **全量 8 组合计 6,123 passed / 186 skipped / 1 xfailed / 0 failed**；`--fast` 189 passed；`ruff_gate` / `hygiene` 绿；`gates` 仅 `tmp_stale_dirs`（51 个 ACL 目录）红。
