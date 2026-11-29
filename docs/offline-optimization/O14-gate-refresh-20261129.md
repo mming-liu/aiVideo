@@ -83,7 +83,7 @@
 | 组 | tests | skipped | xfailed | passed | failed |
 |---|---:|---:|---:|---:|---:|
 | step01 | 3,495 | 174 | 1 | 3,320 | 0 |
-| shared | 1,369 | 1 | 0 | 1,368 | 0 |
+| shared | 1,370 | 1 | 0 | 1,369 | 0 |
 | step02a | 218 | 4 | 0 | 214 | 0 |
 | step02b | 205 | 4 | 0 | 201 | 0 |
 | step03 | 124 | 0 | 0 | 124 | 0 |
@@ -91,7 +91,7 @@
 | tools_text_integration | 421 | 1 | 0 | 420 | 0 |
 | rest | 53 | 0 | 0 | 53 | 0 |
 
-合计（8 组）：**6,134 passed / 186 skipped / 1 xfailed / 0 failed**（`step01` 的 175 个 skip 中含 1 个 xfailed；`step04` 组已合并 enhancements）。本轮 `step01` 与 `tools_text_integration` 复跑时先遇到环境性临时根/子进程抖动；改用平铺的独立 `TMP/TEMP` 后两组均以同一入口通过（3,320 / 420）。跳过项为外部语料、正式稿缺失等显式声明项。
+合计（8 组）：**6,135 passed / 186 skipped / 1 xfailed / 0 failed**（`step01` 的 175 个 skip 中含 1 个 xfailed；`step04` 组已合并 enhancements）。本轮 `step01`、`shared`、`tools_text_integration` 复跑时先遇到环境性临时根/子进程抖动（`shared` 一次 checkpoint 排序 flake，单测复跑通过）；改用平铺的独立 `TMP/TEMP` 后两组均以同一入口通过（3,320 / 420）。跳过项为外部语料、正式稿缺失等显式声明项。
 - 门禁：`workspace_size_audit.py gates` 的 `hygiene/ruff/duplicate_large_files/core_code_size` 全绿；仍红仅 `tmp_stale_dirs`（51 个 ACL 拒绝目录（内容未知），需管理员）。
 - 指纹：`RULE_SOURCE_FINGERPRINT=4fba3d45a6851f41`（未变）；`PROMPT_SOURCE_FINGERPRINT=d4b00c5de503ec5a`（仅诊断字段；门禁 commit 内保留原审计值，属历史字段语义）。
 
@@ -117,6 +117,8 @@
   - 复用/派生使用 resolver 返回的**实际路径**（核准 `A.png` 就登记 `A.png`，不再回写默认 `wide.png`）；
   - wide 已核准但 near/side 缺失时继续补齐，不再 `continue` 整个场景；
   - 全部视图已核准时零生成。
-- **迁移声明身份（P1）**：runbook 的逐图声明强制 `path` + `sha256`；应用脚本校验路径位于 global 内、文件存在、摘要与声明一致，写入 `*_sha256`、`*_style_source=explicit_migration`、操作者与依据；摘要不匹配即拒写。
+- **迁移声明身份（P1）**：runbook 的逐图声明强制 `path` + `sha256`（64 位十六进制）；应用脚本校验路径位于 global 内、文件存在、摘要格式与声明一致，写入 `*_sha256`、`*_style_source=explicit_migration`、操作者与依据；格式/摘要不符或文件缺失即拒写。
+- **路径规范化**：`_scene_generation_plan()` / `_prop_generation_plan()` 把 resolver 路径规范化为绝对路径；不可解析即视为未核准，避免相对路径或默认路径回退。
+- **清理清单拒删**：新增单测证明 `_member_identity()` 的 walk 错误候选会进入 `unfrozen`，无法进入可执行清单。
 - **验证**：受影响套件 `tests/shared`、`tests/tools`、`tests/step02_video_gen`、`tests/step02a_frame_gen` → **1,939 passed / 6 skipped**；迁移脚本在正式库副本上实跑：篡改摘要被拒、正确摘要盖章后 `resolve_scene` 只返回 wide、`resolve_prop` 通过、`skip` 视图保持 legacy。全量回归结果见 §6。
 - **提交**：`d04508d`（清理）、`8064f67`（逐图生成）、`96c483f`（迁移声明摘要）。
