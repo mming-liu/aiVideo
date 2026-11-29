@@ -486,3 +486,134 @@ def strip_polluted_char_anchor_block(desc: str) -> str:
     return desc.split(CHAR_ANCHOR_BLOCK_MARKER, 1)[0].rstrip("。！？，,;；")
 
 
+
+
+# ---------------------------------------------------------------------------
+# 景别（SC1–SC3）：显式 shot_scale、向后兼容解析、实体相容校验、9:16 构图模板
+# ---------------------------------------------------------------------------
+# 历史脚本没有 shot_scale 字段：解析只读 prompt / visual_desc 头部的 [景别] 标签，
+# 都没有时默认 medium。解析结果只用于校验与 QC 豁免；**模板注入只对显式写了
+# shot_scale 的镜头生效**——否则历史镜头的提示词会变，帧哈希失效、全章重出图。
+
+SHOT_SCALES = ("wide", "medium_long", "medium", "close_up", "extreme_close_up")
+
+#: 帧头 [景别] 标签 → 枚举（只认完整标签，「大特写」不会被「特写」截断）
+SHOT_SCALE_LABELS = {
+    "远景": "wide", "全景": "wide", "大远景": "wide",
+    "中远景": "medium_long",
+    "中景": "medium", "中近景": "medium", "近景": "medium",
+    "特写": "close_up",
+    "大特写": "extreme_close_up",
+}
+
+#: 大尺度实体/全身/完整空间词：特写镜头命中即冲突（SC2 阻断）
+SCALE_ENTITY_WORDS = ("船", "舟", "马", "车", "全身", "仰卧", "躺", "奔跑",
+                      "大厅", "院落", "河面", "岸线", "街道")
+#: 仅微表情词（远景镜里只有这些而无环境主体时给 warning）
+SCALE_MICRO_WORDS = ("眼神微动", "瞳孔", "嘴角微扬", "睫毛")
+
+#: SC3：9:16 竖屏构图锚点（只在显式 shot_scale 时注入）
+SHOT_SCALE_9x16_TEMPLATES = {
+    # 只给占比与景别幅度；不写画幅比例（以实际生成请求为准），也不无条件要求载具入画：
+    # 「若输入含载具或建筑」才适用，不增加输入没有的物体。
+    "wide": "【构图·远景/全景】人物占画幅高度约20%–30%；若输入含载具或建筑，完整入画、不裁切；"
+            "主体偏画面下部，保留大面积环境。",
+    "medium_long": "【构图·中远景】若输入含全身或载具，完整入画；人物占画幅高度约35%–45%，"
+                   "保留周边环境。",
+    "medium": "【构图·中景】腰部以上占画幅约50%–60%，清晰交代手持道具与交互。",
+    "close_up": "【构图·特写】胸肩以上人脸或局部手部/道具占画幅约65%–80%，浅景深。",
+    "extreme_close_up": "【构图·大特写】局部细节占画幅约80%以上，浅景深。",
+}
+
+
+def _bracket_label(text) -> str:
+    """文本开头 `[标签]` 的标签文字；没有则空串。"""
+    import re
+    m = re.match(r"^\s*\[([^\]\n]{1,8})\]", str(text or ""))
+    return m.group(1).strip() if m else ""
+
+
+def explicit_shot_scale(shot: dict) -> Optional[str]:
+    """显式 shot_scale（合法枚举）；缺失或非法返回 None。"""
+    if not isinstance(shot, dict):
+        return None
+    raw = shot.get("shot_scale")
+    return raw if isinstance(raw, str) and raw in SHOT_SCALES else None
+
+
+def resolve_shot_scale(shot: dict) -> str:
+    """确定性景别解析（向后兼容）：显式字段 → prompt 头 → visual_desc 头 → medium。
+
+    不改写旧文件；非法 shot_scale 视同缺失（由 shot_scale_problems 报出）。
+    """
+    explicit = explicit_shot_scale(shot)
+    if explicit:
+        return explicit
+    if isinstance(shot, dict):
+        for field in ("prompt", "visual_desc"):
+            label = _bracket_label(shot.get(field))
+            if label in SHOT_SCALE_LABELS:
+                return SHOT_SCALE_LABELS[label]
+    return "medium"
+
+
+def shot_scale_problems(shot: dict) -> list[dict]:
+    """shot_scale 字段本身的合法性（非法枚举 → error SHOT_SCALE_INVALID）。"""
+    if not isinstance(shot, dict) or "shot_scale" not in shot:
+        return []
+    if explicit_shot_scale(shot) is None:
+        return [{"code": "SHOT_SCALE_INVALID", "severity": "error",
+                 "shot": shot.get("index"), "field": "shot_scale",
+                 "detail": "shot_scale=%r 不在枚举 %s 内" % (shot.get("shot_scale"), SHOT_SCALES)}]
+    return []
+
+
+def scale_entity_issues(shot: dict) -> list[dict]:
+    """SC2：景别与实体的确定性提示（非阻断）。
+
+    - SCALE_ENTITY_CONFLICT（review）：特写/大特写镜头的描述里出现大尺度或全身词。
+      子串命中会误判，只用于人工或评阅复核，不阻断出图。
+    - SCALE_MICRO_WIDE（warning）：远景镜头只有微表情词、没有环境主体。
+    检查文本取 prompt、visual_desc、ff_desc（含历史镜头的 [特写] 头）。
+    """
+    if not isinstance(shot, dict):
+        return []
+    scale = resolve_shot_scale(shot)
+    text = " ".join(str(shot.get(f) or "") for f in ("prompt", "visual_desc", "ff_desc"))
+    issues: list[dict] = []
+    if scale in ("close_up", "extreme_close_up"):
+        hits = [w for w in SCALE_ENTITY_WORDS if w in text]
+        if hits:
+            # 词表子串命中只是评阅提示（如「握住船舷的手部特写」「背景不出现街道」会误中），
+            # 不作为阻断依据；阻断只限非法枚举（SHOT_SCALE_INVALID）。
+            issues.append({"code": "SCALE_ENTITY_CONFLICT", "severity": "review",
+                           "shot": shot.get("index"), "field": "prompt/ff_desc",
+                           "scale": scale, "terms": hits,
+                           "detail": "%s 镜头描述含大尺度/全身词 %s；请改中远景或拆镜"
+                                     % (scale, "、".join(hits))})
+    if scale == "wide":
+        micro = any(w in text for w in SCALE_MICRO_WORDS)
+        env = any(w in text for w in SCALE_ENTITY_WORDS)
+        if micro and not env:
+            issues.append({"code": "SCALE_MICRO_WIDE", "severity": "warning",
+                           "shot": shot.get("index"), "field": "prompt/ff_desc",
+                           "scale": scale,
+                           "detail": "远景镜头仅含微表情词，建议改中近景或拆镜"})
+    return issues
+
+
+def scale_plan_issues(shots) -> list[dict]:
+    """整章 shots 的景别校验汇总（字段合法性 + 实体相容）。"""
+    out: list[dict] = []
+    for shot in shots or []:
+        out.extend(shot_scale_problems(shot))
+        out.extend(scale_entity_issues(shot))
+    return out
+
+
+def shot_scale_template_block(shot: dict) -> str:
+    """SC3：显式 shot_scale 的镜头返回 9:16 构图锚点；其余返回空串（保护历史哈希）。"""
+    scale = explicit_shot_scale(shot)
+    if not scale:
+        return ""
+    return SHOT_SCALE_9x16_TEMPLATES.get(scale, "")

@@ -630,10 +630,15 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
     except Exception as exc:  # noqa: BLE001
         pre_shot_asset_gate = {"status": "error", "error": str(exc)[:500]}
 
+    from shared.frame_spec import scale_plan_issues as _scale_plan_issues
+    _scale_issues = [i for i in _scale_plan_issues(script.get("shots") or [])
+                     if not only_indices or i.get("shot") in only_indices]
     return {
         "schema": "step02a.plan/1",
         "model_sends": 0,
         "shots": sorted(int(u.get("index", 0)) for u in units),
+        # 景别校验（SC2）：预演与实跑使用同一判据；只有非法枚举为 error
+        "scale_issues": _scale_issues,
         "frames_requested": sorted(frames) if frames is not None else "default",
         "portraits": portraits,
         "scene_assets": scene_plan,
@@ -851,6 +856,12 @@ def main(ctx=None):
     _visual_plan = build_visual_plan(
         _script_for_qa, scope=scope, only_indices=only_indices, frames=frames)
     _plan_issues = validate_plan_identity(_visual_plan, _script_for_qa, scope=scope)
+    # SC2：景别与实体相容（0 LLM）；只阻断本次请求范围内的 error（如 SCALE_ENTITY_CONFLICT）
+    from shared.frame_spec import scale_plan_issues
+    _scale_errors = [i for i in scale_plan_issues(_script_for_qa.get("shots") or [])
+                     if i.get("severity") == "error"
+                     and (not only_indices or i.get("shot") in only_indices)]
+    _plan_issues = list(_plan_issues or []) + _scale_errors
     if _plan_issues:
         logger.error(f"[PLAN] 画面计划阻塞，拒绝发送生成: {_plan_issues[:5]}")
         raise SystemExit(2)

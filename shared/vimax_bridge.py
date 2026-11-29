@@ -2555,6 +2555,11 @@ def _inject_frame_spec_and_closeup(desc: str, shot: dict, characters: list | Non
         directive = _closeup_directive(shot, frame_kind, kf_index)
         if directive:
             text = f"{text.rstrip('。')}。{directive}"
+    # SC3：只对显式 shot_scale 的镜头注入 9:16 构图锚点（历史镜头不变，哈希不失效）
+    from shared.frame_spec import shot_scale_template_block
+    block = shot_scale_template_block(shot)
+    if block and block not in text:
+        text = f"{text.rstrip('。')}。{block}"
     return text
 
 
