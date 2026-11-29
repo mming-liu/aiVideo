@@ -153,7 +153,10 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
         scene_dir = bank.get_asset_dir(ident)
         wide_path = scene_dir / "wide.png"
 
-        if not force and wide_path.exists() and wide_path.stat().st_size > 5 * 1024:
+        # 复用旧图前必须过图片来源判据：遗留/异画风图片不得因“文件存在”被复用，
+        # 否则会绕过 registry 隔离继续进入下游参考图。
+        reuse_ok = bank.resolve_scene(ident).get("ok")
+        if not force and reuse_ok and wide_path.exists() and wide_path.stat().st_size > 5 * 1024:
             # 已入库大场景图直接复用（生成时已过内容质检），不再每轮复检——
             # 省掉每轮对全部场景资产跑视觉 QC 的 API 开销，也避免 QC 抖动导致
             # 已接受的图被反复判 critical、每轮删图重生成烧额度。
@@ -237,7 +240,7 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
             continue
         if not res:
             continue
-        bank.set_assets(ident, res)
+        bank.set_assets(ident, res, source="generated")
         total += 1
     bank.save()  # 收尾单次保存（并行任务不各自 save，防并发写坏 JSON）
 
@@ -294,7 +297,8 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
         prop_dir = bank.get_asset_dir(ident)
         prop_path = prop_dir / "prop.png"
 
-        if not force and prop_path.exists() and prop_path.stat().st_size > 5 * 1024:
+        reuse_ok = bank.resolve_prop(ident).get("ok")
+        if not force and reuse_ok and prop_path.exists() and prop_path.stat().st_size > 5 * 1024:
             # 已入库道具图直接复用（生成时已过内容质检），不再每轮复检——
             # 省掉每轮对全部道具跑视觉 QC 的 API 开销，也避免 QC 抖动导致
             # 已接受的图被反复判 critical、每轮删图重生成烧额度。
@@ -350,7 +354,7 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
             continue
         if not res:
             continue
-        bank.set_asset(ident, res)
+        bank.set_asset(ident, res, source="generated")
         total += 1
     bank.save()  # 收尾单次保存（并行任务不各自 save，防并发写坏 JSON）
 

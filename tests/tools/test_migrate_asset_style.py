@@ -255,15 +255,18 @@ def test_cli_scan_scene_prop_candidates(tmp_path, capsys, monkeypatch):
     scenes = global_dir / "scenes_bank"
     scenes.mkdir(parents=True)
     (scenes / "scenes_bank.json").write_text(
-        json.dumps({"scenes": {"示例场景甲": {"wide_desc": "河湾小船"}}}), encoding="utf-8")
+        json.dumps({"scenes": {"示例场景甲": {"wide_desc": "示例描述"}}}), encoding="utf-8")
+    (scenes / "示例场景甲").mkdir()
+    (scenes / "示例场景甲" / "wide.png").write_bytes(b"png")
     out = tmp_path / "scan.json"
     rc = mas.main(["--scan-scene-prop", "--global-dir", str(global_dir),
                    "--target-style", "gufeng", "--out", str(out), "--json"])
     assert rc == 0
     payload = json.loads(out.read_text(encoding="utf-8"))
-    assert payload["summary"]["scenes"] == {"total": 1, "ok": 0, "pending": 1}
-    assert payload["banks"]["scenes"][0]["candidate"]["video_style"] == "gufeng"
+    assert payload["summary"]["scenes"] == {"total": 1, "ok": 0, "pending": 1, "no_asset": 0}
+    assert payload["banks"]["scenes"][0]["images"]["wide"]["state"] == "legacy_unstamped"
+    assert payload["banks"]["scenes"][0]["candidate"]["images"]["wide"]["video_style"] == "gufeng"
     # 源库一个字节都不改
     assert json.loads((scenes / "scenes_bank.json").read_text(encoding="utf-8")) == {
-        "scenes": {"示例场景甲": {"wide_desc": "河湾小船"}}}
+        "scenes": {"示例场景甲": {"wide_desc": "示例描述"}}}
     capsys.readouterr()

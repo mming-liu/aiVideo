@@ -66,16 +66,48 @@ def _entry_style_usable(entry, *, current: str, strict: bool) -> tuple[bool, str
     return (not strict), state
 
 
-def _stamp_new_entry(entry: dict) -> None:
-    """给**新建**的场景/道具条目盖画风标记；历史条目一律不回填.
+_IMAGE_KEYS = ("wide", "near", "side")
 
-    当前画风读不到时留空（缺标记 ⇒ `legacy_unstamped`），不写伪造来源。
+
+def _image_field_prefix(key: str) -> str:
+    """图片来源字段前缀：场景 `wide_image_*`；道具 `image_*`（key 本身已含 image）."""
+    return key if key == "image" else f"{key}_image"
+
+
+def image_style_record(entry: dict, key: str) -> dict:
+    """条目内某张图的**来源标记**记录（不读条目级 video_style）.
+
+    图片标记只能来自成功生成（`set_assets(source="generated")`）或显式迁移；
+    注册文本描述时盖的“目标画风”不能证明目录里遗留图片的来源。
+    缺字段时**不写入**对应键，让 `_contract_problem` 按“无标记/无版本”处理，
+    而不是伪造一个 `None` 版本被判成结构非法。
     """
-    style = current_video_style()
-    if not style:
+    if not isinstance(entry, dict):
+        return {}
+    prefix = _image_field_prefix(key)
+    record: dict = {}
+    style_key = f"{prefix}_video_style"
+    version_key = f"{prefix}_asset_contract_version"
+    if style_key in entry:
+        record["video_style"] = entry.get(style_key)
+    if version_key in entry:
+        record["asset_contract_version"] = entry.get(version_key)
+    return record
+
+
+def _image_state(entry: dict, key: str, *, current: str, strict: bool) -> tuple[bool, str]:
+    return _entry_style_usable(image_style_record(entry, key),
+                               current=current, strict=strict)
+
+
+def _stamp_generated_image(entry: dict, key: str, *, style: str | None) -> None:
+    """只在**成功生成**后给图片盖来源标记；复用/迁移路径不得调用."""
+    target = normalize_video_style(style) if style is not None else current_video_style()
+    if not target:
         return
-    entry.setdefault("video_style", style)
-    entry.setdefault("asset_contract_version", ASSET_CONTRACT_VERSION)
+    prefix = _image_field_prefix(key)
+    entry[f"{prefix}_video_style"] = target
+    entry[f"{prefix}_asset_contract_version"] = ASSET_CONTRACT_VERSION
 
 
 
@@ -294,8 +326,10 @@ class SceneAssetsBank:
         return None
 
     def resolve_scene(self, identifier: str, *, style: str | None = None) -> dict:
-        """按画风解析场景资产是否可复用；返回 `{ok, reason, video_style, strict, images}`.
+        """按画风解析场景资产是否可复用；返回 `{ok, reason, video_style, strict, images, rejected}`.
 
+        **逐图判定**：条目的 `video_style` 只是目标画风，不能证明目录里遗留图片的
+        来源；每张图必须有 `*_image_video_style`（只能由成功生成或显式迁移写入）。
         判据与角色库同源：`legacy_unstamped` / `style_mismatch` 默认拒收；
         `ASSET_STYLE_STRICT=0` 时降级放行但返回 `strict=False` 与原因；
         `style_unknown` / 合同版本过高 / 结构非法任何开关都不放行。
@@ -306,41 +340,50 @@ class SceneAssetsBank:
         scene = self.get_scene(identifier)
         if not scene:
             return {**base, "ok": False, "reason": "not_found",
-                    "message": _reason_text("not_found"), "images": {}}
-        usable, reason = _entry_style_usable(scene, current=current, strict=strict)
-        if not usable:
+                    "message": _reason_text("not_found"), "images": {}, "rejected": []}
+        if not isinstance(scene, dict):
+            return {**base, "ok": False, "reason": "invalid_structure",
+                    "message": _reason_text("invalid_structure"), "images": {},
+                    "rejected": []}
+        getters = {"wide": self.get_wide_image, "near": self.get_near_image,
+                   "side": self.get_side_image}
+        images: dict[str, str] = {}
+        rejected: list[dict] = []
+        for key in _IMAGE_KEYS:
+            path = getters[key](identifier)
+            if not path:
+                continue
+            usable, reason = _image_state(scene, key, current=current, strict=strict)
+            if not usable:
+                rejected.append({"view": key, "reason": reason})
+                continue
+            images[key] = path
+        if not images:
+            reason = rejected[0]["reason"] if rejected else "asset_missing"
             return {**base, "ok": False, "reason": reason,
-                    "message": _reason_text(reason), "images": {}}
-        images = {
-            "wide": self.get_wide_image(identifier),
-            "near": self.get_near_image(identifier),
-            "side": self.get_side_image(identifier),
-        }
-        images = {k: v for k, v in images.items() if v}
+                    "message": _reason_text(reason), "images": {},
+                    "rejected": rejected}
+        reason = rejected[0]["reason"] if rejected else ""
         return {**base, "ok": True, "reason": reason,
-                "message": _reason_text(reason) if reason else "", "images": images}
+                "message": _reason_text(reason) if reason else "",
+                "images": images, "rejected": rejected}
 
     def get_all_assets_as_registry(self, *, style: str | None = None) -> dict:
-        """导出 ViMax 兼容的 scene_assets_registry dict（只含当前画风可复用的场景）.
+        """导出 ViMax 兼容的 scene_assets_registry dict（只含画风可复用的图片）.
 
         格式: {identifier: {wide: {path, description}, near: {path, description}}}
-        只包含已有资产图、且画风判据通过的场景；`style` 缺省读 `VIDEO_STYLE`，
-        读不到时返回空表（明确失败，不把来源不明的资产注入 prompt）。
+        每张图都要过来源判据；`style` 缺省读 `VIDEO_STYLE`，读不到时返回空表
+        （明确失败，不把来源不明的资产注入 prompt）。
         """
         current = normalize_video_style(style) if style is not None else current_video_style()
-        strict = style_strict()
         registry = {}
         for ident in sorted(self._data.get("scenes", {})):
-            scene = self._data["scenes"].get(ident)
-            usable, _reason = _entry_style_usable(scene, current=current, strict=strict)
-            if not usable or not isinstance(scene, dict):
+            resolved = self.resolve_scene(ident, style=current)
+            if not resolved.get("ok"):
                 continue
             assets = {}
-            for key, label, getter in (
-                ("wide", "大场景建立镜头", self.get_wide_image),
-                ("near", "近景功能场景", self.get_near_image),
-            ):
-                p = getter(ident)
+            for key, label in (("wide", "大场景建立镜头"), ("near", "近景功能场景")):
+                p = (resolved.get("images") or {}).get(key)
                 if p and Path(p).exists():
                     assets[key] = {"path": p, "description": f"{ident} {label}参考图"}
             if assets:
@@ -377,28 +420,30 @@ class SceneAssetsBank:
             entry["consistent_terms"] = list(entry.get("consistent_terms", []) or [])
             # v6.23：资产编号（S01/S02... 按注册顺序自动分配，与中文名双轨）
             entry.setdefault("asset_id", _next_asset_id(self._data["scenes"], "S"))
-            # 2026-11-29 O9 扩展：新建条目盖画风标记（历史条目不回填）
-            _stamp_new_entry(entry)
             self._data["scenes"][ident] = entry
 
         self._data["meta"]["last_updated_chapter"] = max(
             self._data["meta"]["last_updated_chapter"], chapter_num
         )
 
-    def set_assets(self, identifier: str, assets: dict) -> None:
-        """设置场景资产图数据.
+    def set_assets(self, identifier: str, assets: dict, *, source: str = "reuse",
+                   style: str | None = None) -> None:
+        """写入场景资产图路径；**只有 source="generated" 才盖图片来源标记**.
 
-        assets 格式: {wide: {path, description}, near: {path, description}}
-
-        注意：写独立字段 wide_image_desc/near_image_desc，绝不覆盖
-        wide_desc/near_desc（LLM 提取的场景描述，供 asset_gen/r2v 参考图使用）。
+        `source="reuse"`（默认）只更新路径/描述——复用旧图不得补造画风来源；
+        `source="generated"` 表示本轮确实按当前画风生成了这些图，写入
+        `*_image_video_style` 与图片级合同版本；迁移脚本另走显式迁移路径。
         """
         scene = self._data["scenes"].get(identifier)
-        if scene:
-            for key in ("wide", "near"):
-                if key in assets:
-                    scene[f"{key}_image"] = assets[key].get("path", "")
-                    scene[f"{key}_image_desc"] = assets[key].get("description", "")
+        if not isinstance(scene, dict):
+            return
+        for key in _IMAGE_KEYS:
+            if key not in assets:
+                continue
+            scene[f"{key}_image"] = assets[key].get("path", "")
+            scene[f"{key}_image_desc"] = assets[key].get("description", "")
+            if source == "generated":
+                _stamp_generated_image(scene, key, style=style)
 
 
 # ---------------------------------------------------------------------------
@@ -517,7 +562,9 @@ class PropAssetsBank:
     def resolve_prop(self, identifier: str, *, style: str | None = None) -> dict:
         """按画风解析道具资产是否可复用；返回 `{ok, reason, video_style, strict, images}`.
 
-        判据与场景/角色库同源；`ASSET_STYLE_STRICT=0` 时降级放行但如实返回原因。
+        **逐图判定**：只认 `image_video_style`（成功生成或显式迁移写入），
+        条目级 `video_style` 只是目标画风。`ASSET_STYLE_STRICT=0` 时降级放行但
+        如实返回原因；`style_unknown` / 结构非法任何开关都不放行。
         """
         current = normalize_video_style(style) if style is not None else current_video_style()
         strict = style_strict()
@@ -525,31 +572,39 @@ class PropAssetsBank:
         prop = self.get_prop(identifier)
         if not prop:
             return {**base, "ok": False, "reason": "not_found",
-                    "message": _reason_text("not_found"), "images": {}}
-        usable, reason = _entry_style_usable(prop, current=current, strict=strict)
+                    "message": _reason_text("not_found"), "images": {}, "rejected": []}
+        if not isinstance(prop, dict):
+            return {**base, "ok": False, "reason": "invalid_structure",
+                    "message": _reason_text("invalid_structure"), "images": {},
+                    "rejected": []}
+        image = self.get_asset_image(identifier)
+        if not image:
+            return {**base, "ok": False, "reason": "asset_missing",
+                    "message": _reason_text("asset_missing"), "images": {},
+                    "rejected": []}
+        usable, reason = _image_state(prop, "image", current=current, strict=strict)
         if not usable:
             return {**base, "ok": False, "reason": reason,
-                    "message": _reason_text(reason), "images": {}}
-        image = self.get_asset_image(identifier)
-        images = {"image": image} if image else {}
+                    "message": _reason_text(reason), "images": {},
+                    "rejected": [{"view": "image", "reason": reason}]}
         return {**base, "ok": True, "reason": reason,
-                "message": _reason_text(reason) if reason else "", "images": images}
+                "message": _reason_text(reason) if reason else "",
+                "images": {"image": image},
+                "rejected": ([{"view": "image", "reason": reason}] if reason else [])}
 
     def get_all_assets_as_registry(self, *, style: str | None = None) -> dict:
-        """导出 prop_assets_registry dict（只含当前画风可复用的道具）.
+        """导出 prop_assets_registry dict（只含画风可复用的图片）.
 
         格式: {identifier: {path, description}}；`style` 缺省读 `VIDEO_STYLE`，
         读不到时返回空表（明确失败，不把来源不明的资产注入 prompt）。
         """
         current = normalize_video_style(style) if style is not None else current_video_style()
-        strict = style_strict()
         registry = {}
         for ident in sorted(self._data.get("props", {})):
-            prop = self._data["props"].get(ident)
-            usable, _reason = _entry_style_usable(prop, current=current, strict=strict)
-            if not usable or not isinstance(prop, dict):
+            resolved = self.resolve_prop(ident, style=current)
+            if not resolved.get("ok"):
                 continue
-            p = self.get_asset_image(ident)
+            p = (resolved.get("images") or {}).get("image")
             if p and Path(p).exists():
                 registry[ident] = {"path": p, "description": f"{ident} 道具资产参考图"}
         return registry
@@ -629,20 +684,22 @@ class PropAssetsBank:
             entry["consistent_terms"] = list(entry.get("consistent_terms", []) or [])
             # v6.23：道具编号（P01/P02... 按注册顺序自动分配）
             entry.setdefault("asset_id", _next_asset_id(self._data["props"], "P"))
-            # 2026-11-29 O9 扩展：新建条目盖画风标记（历史条目不回填）
-            _stamp_new_entry(entry)
             self._data["props"][ident] = entry
 
         self._data["meta"]["last_updated_chapter"] = max(
             self._data["meta"]["last_updated_chapter"], chapter_num
         )
 
-    def set_asset(self, identifier: str, asset: dict) -> None:
-        """设置道具资产图数据.
+    def set_asset(self, identifier: str, asset: dict, *, source: str = "reuse",
+                  style: str | None = None) -> None:
+        """设置道具资产图；**只有 source="generated" 才盖图片来源标记**.
 
-        asset 格式: {path, description}
+        `source="reuse"`（默认）只更新路径/描述；复用旧图不得补造画风来源。
         """
         prop = self._data["props"].get(identifier)
-        if prop:
-            prop["image"] = asset.get("path", "")
-            prop["image_desc"] = asset.get("description", "")
+        if not isinstance(prop, dict):
+            return
+        prop["image"] = asset.get("path", "")
+        prop["image_desc"] = asset.get("description", "")
+        if source == "generated":
+            _stamp_generated_image(prop, "image", style=style)

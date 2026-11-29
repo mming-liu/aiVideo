@@ -1855,8 +1855,8 @@ def _collect_r2v_references(shot: dict, characters: list | None = None,
                         "  场景参考跳过（画风判据 %s）: %s"
                         % (resolved.get("reason"), sid))
                 else:
-                    wide = sbank.get_wide_image(sid)
-                    near = sbank.get_near_image(sid)
+                    wide = (resolved.get("images") or {}).get("wide")
+                    near = (resolved.get("images") or {}).get("near")
                     if wide:
                         scene_refs.append(wide)
                     elif near:

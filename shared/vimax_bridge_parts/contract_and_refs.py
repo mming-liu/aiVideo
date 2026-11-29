@@ -541,7 +541,7 @@ def _collect_scene_asset_refs(shot: dict) -> list[str]:
         from shared.assets_bank import SceneAssetsBank
         from shared.scene_identity import resolve_scene_identity
         sbank = SceneAssetsBank()
-        sbank.load()
+        sbank.load(read_only=True)
         entries = {}
         for sid in sbank.get_all_identifiers():
             if sid:
@@ -565,8 +565,16 @@ def _collect_scene_asset_refs(shot: dict) -> list[str]:
                    "; ".join(match.diagnostics)))
             return []
         sid = match.scene_id
-        wide = sbank.get_wide_image(sid)
-        near = sbank.get_near_image(sid)
+        # 2026-11-29 复核 P1：场景参考图必须过逐图来源判据（与 registry 同源），
+        # 不得按 scene_identity 命中后直接取图。
+        resolved = sbank.resolve_scene(sid)
+        if not resolved.get("ok"):
+            _proxy__bridge_log(
+                "  [bridge] 镜头%s 场景参考跳过（画风判据 %s）: %s"
+                % (shot.get("index", "?"), resolved.get("reason"), sid))
+            return []
+        wide = (resolved.get("images") or {}).get("wide")
+        near = (resolved.get("images") or {}).get("near")
         # 时间段判定：夜间 → near；黄昏/白天 → wide；默认 near（含正确物体尺寸）
         probe = " ".join([shot.get("ff_desc", ""), shot.get("motion_desc", ""),
                           shot.get("lf_desc", ""), shot.get("prompt", "")])
@@ -613,7 +621,7 @@ def _collect_space_object_refs(shot: dict) -> list[str]:
     try:
         from shared.assets_bank import PropAssetsBank
         pbank = PropAssetsBank()
-        pbank.load()
+        pbank.load(read_only=True)
         search_text = " ".join([
             shot.get("ff_desc", "").strip() or "",
             shot.get("motion_desc", "").strip() or shot.get("prompt", ""),
@@ -630,7 +638,13 @@ def _collect_space_object_refs(shot: dict) -> list[str]:
             match_sources = [pid] + list(entry.get("consistent_terms", []) or [])
             if not any(src and (src in search_text or src in loc) for src in match_sources):
                 continue
-            img = pbank.get_asset_image(pid)
+            resolved = pbank.resolve_prop(pid)
+            if not resolved.get("ok"):
+                _proxy__bridge_log(
+                    "  [bridge] 空间物体 %s 跳过（画风判据 %s）"
+                    % (pid, resolved.get("reason")))
+                continue
+            img = (resolved.get("images") or {}).get("image")
             if img and Path(img).exists() and img not in refs:
                 refs.append(img)
                 _proxy__bridge_log(f"  [bridge] 镜头{shot.get('index','?')}: 首帧参考图=空间物体 {pid} {Path(img).name}")

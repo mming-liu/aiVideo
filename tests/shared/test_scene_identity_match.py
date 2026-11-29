@@ -123,6 +123,13 @@ class _FakeSceneBank:
     def get_near_image(self, sid):
         return self._images.get((sid, "near"))
 
+    def resolve_scene(self, sid, *, style=None):
+        images = {view: self._images.get((sid, view))
+                  for view in ("wide", "near", "side")}
+        images = {k: v for k, v in images.items() if v}
+        return {"ok": bool(images), "reason": "" if images else "asset_missing",
+                "images": images}
+
 
 def _png(path: Path):
     from PIL import Image

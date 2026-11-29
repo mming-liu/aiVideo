@@ -72,7 +72,7 @@ from shared.character_bank import (  # noqa: E402
     normalize_video_style,
     resolve_style_state,
 )
-from shared.assets_bank import PropAssetsBank, SceneAssetsBank  # noqa: E402
+from shared.assets_bank import PropAssetsBank, SceneAssetsBank, image_style_record  # noqa: E402
 from shared.json_io import atomic_dump_json  # noqa: E402
 
 SCHEMA = "asset_style_migration/1"
@@ -290,13 +290,13 @@ def _load_source_banks(source: dict) -> tuple[dict, dict | None, Path, Path | No
 def scan_scene_prop_candidates(global_dir: str | Path, *, target_style: str,
                                operator: str = "",
                                basis: dict | None = None) -> dict:
-    """扫描场景/道具库的画风标记，产出迁移候选（**只读**，不写正式库）.
+    """扫描场景/道具库的**逐图来源标记**，产出迁移候选（只读，不写正式库）.
 
     源目录布局：`<global_dir>/scenes_bank/scenes_bank.json` 与
-    `<global_dir>/props_bank/props_bank.json`。每条输出当前标记、画风判定
-    （`ok` / `style_mismatch` / `legacy_unstamped`）、是否已有资产图，以及
-    建议标记（`target_style` + `asset_contract_version`）。写入正式库必须另行
-    人工声明来源与操作者后走既有迁移候选流程，本函数不落盘任何资产库。
+    `<global_dir>/props_bank/props_bank.json`。判定只看每张图的
+    `*_image_video_style`（成功生成或显式迁移写入）；条目级 `video_style`
+    只是目标画风，不能证明遗留图片来源。写入正式库必须另行人工声明来源与
+    操作者后走既有迁移候选流程，本函数不落盘任何资产库。
     """
     target = normalize_video_style(target_style)
     if not target:
@@ -330,23 +330,45 @@ def scan_scene_prop_candidates(global_dir: str | Path, *, target_style: str,
         entries = data.get("scenes") or data.get("props") or {}
         rows: list[dict] = []
         for ident in sorted(entries):
-            entry = entries.get(ident)
-            current = normalize_video_style((entry or {}).get("video_style"))
-            state = resolve_style_state(current, current=target, epoch="")
+            entry = entries.get(ident) or {}
             if label == "scenes":
-                has_asset = any((bank.get_wide_image(ident),
-                                 bank.get_near_image(ident),
-                                 bank.get_side_image(ident)))
+                getters = (("wide", bank.get_wide_image),
+                           ("near", bank.get_near_image),
+                           ("side", bank.get_side_image))
             else:
-                has_asset = bool(bank.get_asset_image(ident))
+                getters = (("image", bank.get_asset_image),)
+            images: dict = {}
+            pending: dict = {}
+            for key, getter in getters:
+                path = getter(ident)
+                if not path:
+                    continue
+                record = image_style_record(entry, key)
+                current = normalize_video_style(record.get("video_style"))
+                state = resolve_style_state(current, current=target, epoch="")
+                images[key] = {
+                    "path": str(path),
+                    "current_video_style": current,
+                    "state": state,
+                }
+                if state != "ok":
+                    pending[key] = {
+                        "video_style": target,
+                        "asset_contract_version": ASSET_CONTRACT_VERSION,
+                        "requires_operator_declaration": True,
+                    }
+            if not images:
+                state = "no_asset"
+            elif pending:
+                state = "pending"
+            else:
+                state = "ok"
             rows.append({
                 "identifier": ident,
-                "current_video_style": current,
                 "state": state,
-                "has_asset": has_asset,
-                "candidate": None if state == "ok" else {
-                    "video_style": target,
-                    "asset_contract_version": ASSET_CONTRACT_VERSION,
+                "images": images,
+                "candidate": None if not pending else {
+                    "images": pending,
                     "requires_operator_declaration": True,
                 },
             })
@@ -354,7 +376,8 @@ def scan_scene_prop_candidates(global_dir: str | Path, *, target_style: str,
         report["summary"][label] = {
             "total": len(rows),
             "ok": sum(1 for r in rows if r["state"] == "ok"),
-            "pending": sum(1 for r in rows if r["candidate"]),
+            "pending": sum(1 for r in rows if r["state"] == "pending"),
+            "no_asset": sum(1 for r in rows if r["state"] == "no_asset"),
         }
     return report
 
