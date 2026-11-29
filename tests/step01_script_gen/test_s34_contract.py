@@ -184,3 +184,14 @@ def test_shot_design_result_has_explicit_mapping(monkeypatch):
     assert out["replacements"][0]["mapping"]["parent_index"] == "2"
     assert out["replacements"][0]["mapping"]["children"] == [2.5, 2.75]
     assert out["replacements"][0]["mapping"]["plan_refs_inherited"] is True
+
+
+def test_unified_key_changes_with_lightweight_prompt(monkeypatch):
+    """S03：只改选句提示模板必须改变统一缓存键，不能被旧缓存直接命中."""
+    from step01_script_gen import unified_plan as up
+    import step01_script_gen.lightweight_plan as lw
+
+    before = up._unified_key("原文", "lightweight", "m")
+    monkeypatch.setattr(lw, "LIGHTWEIGHT_PROMPT", lw.LIGHTWEIGHT_PROMPT + "\n（改动）")
+    after = up._unified_key("原文", "lightweight", "m")
+    assert before != after

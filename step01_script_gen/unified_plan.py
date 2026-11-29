@@ -1,16 +1,14 @@
 # -*- coding: utf-8 -*-
 """共同规划入口（S27/S29，2026-11-25）.
 
-`generate_unified_outline_result()` 是新的生产入口：它把两种计划来源收进**同一份
-结果合同**，并让统一验收、内容核验、缓存身份和下游消费只认这一份结果。
+`generate_unified_outline_result()` 是生产入口：它把计划来源收进**同一份结果合同**，
+并让统一验收、内容核验、缓存身份和下游消费只认这一份结果。
 
-两种来源：
+当前唯一来源是 `lightweight`（紧凑事件/节拍 + 显式声音归属 + 声画承载）。生成后接
+`VerificationController`，核验通过才把计划块标为 `verified`。`legacy` 来源已于 S46 取消，
+配置为 `legacy` 时显式拒收。
 
-- `lightweight`（统一模式默认）：紧凑事件/节拍 + 显式声音归属 + 声画承载；
-  生成后接原版的 `VerificationController`，核验通过才把计划块标为 `verified`。
-- `legacy`：原版完整规划（因果、人物动机、情绪弧线、资产需求、核验记录）。
-
-本模块**不复制**两套生成器：来源仍由 `lightweight_plan` / `outline` 产出；这里只做
+本模块**不复制**生成器：来源仍由 `lightweight_plan` / `outline` 产出；这里只做
 共同合同、核验接线、身份检查和结果归一。模型决定内容与声画承载；编号、引用、
 声音单位与时间读数仍由既有投影/估时入口派生。
 """
@@ -49,7 +47,7 @@ def _unified_key(novel_text: str, source: str, model) -> str:
     from _text_gen.config import TextGenCfg
     from shared.config import duration_band, voice_allocation_limits
     from shared.content_verification import DEFAULT_RULE_VERSION
-    from step01_script_gen.lightweight_plan import CONTRACT_VERSION
+    from step01_script_gen.lightweight_plan import CONTRACT_VERSION, LIGHTWEIGHT_PROMPT
     from step01_script_gen.outline import VERIFY_RULE_VERSION
     from step01_script_gen.plan_coherence import VERSION as COHERENCE_VERSION
     payload = {
@@ -60,6 +58,8 @@ def _unified_key(novel_text: str, source: str, model) -> str:
         "duration_band": duration_band(),
         "voice_limits": voice_allocation_limits(),
         "lightweight_contract": CONTRACT_VERSION,
+        "lightweight_prompt_sha256": hashlib.sha256(
+            LIGHTWEIGHT_PROMPT.encode("utf-8")).hexdigest(),
         "verify_rule_version": VERIFY_RULE_VERSION,
         "verification_default_rule": DEFAULT_RULE_VERSION,
         "coherence_version": COHERENCE_VERSION,

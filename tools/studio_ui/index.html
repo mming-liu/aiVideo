@@ -248,6 +248,31 @@
     return div;
   }
 
+  // 字幕 / 旁白单元格（仅展示层）：比较时忽略首尾空白及开头的「旁白：」「旁白:」标签；
+  // 正文相同只显示一份且标签一次；正文不同分别标明「字幕」「旁白」；不做模糊去重。
+  function stripNarrationLabel(value) {
+    return String(value === null || value === undefined ? "" : value)
+      .trim().replace(/^旁白[:：]\s*/, "").trim();
+  }
+
+  function subtitleNarrationCell(subtitle, narration) {
+    var sub = String(subtitle === null || subtitle === undefined ? "" : subtitle).trim();
+    var nar = stripNarrationLabel(narration);
+    var subBody = stripNarrationLabel(sub);
+    if (!sub && !nar) return [h("div", { class: "cell muted", text: "—" })];
+    if (sub && nar && subBody === nar) {
+      return [h("div", { class: "cell muted", text: "旁白：" + nar })];
+    }
+    var nodes = [];
+    if (sub) nodes.push(cellText(nar ? "字幕：" + sub : sub));
+    if (nar) {
+      var attrs = { class: "cell muted", text: "旁白：" + nar };
+      if (sub) attrs.style = "margin-top:4px";
+      nodes.push(h("div", attrs));
+    }
+    return nodes;
+  }
+
   // 角色布局：把结构化数据翻成人话，视图里不出现 JSON
   function layoutText(layout) {
     if (!layout || typeof layout !== "object") return "—";
@@ -318,10 +343,7 @@
       var tr = h("tr", {});
       tr.appendChild(h("td", {}, [h("b", { class: "idx", text: "#" + shot.index })]));
       tr.appendChild(h("td", { text: shot.duration ? shot.duration + "s" : "—" }));
-      tr.appendChild(h("td", {}, [
-        shot.subtitle ? cellText(shot.subtitle) : h("div", { class: "cell muted", text: "—" }),
-        shot.narration ? h("div", { class: "cell muted", style: "margin-top:4px", text: "旁白：" + shot.narration }) : null
-      ]));
+      tr.appendChild(h("td", {}, subtitleNarrationCell(shot.subtitle, shot.narration)));
       tr.appendChild(h("td", {}, [cellText(shot.fields.camera_movement)]));
       tr.appendChild(h("td", {}, [cellText(shot.fields.ff_desc)]));
       tr.appendChild(h("td", {}, [cellText(shot.fields.lf_desc)]));

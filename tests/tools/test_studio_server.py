@@ -682,3 +682,48 @@ def test_index_html_references_review_endpoints(http_server):
     assert "/api/system/config_health" in body
     assert "/shots_review" in body
     assert "审片" in body
+
+
+# ---------------------------------------------------------------------------
+# 8) 审片页字幕/旁白单元格去重（仅展示层；用 node 执行页面中的真实函数）
+# ---------------------------------------------------------------------------
+def test_subtitle_narration_cell_dedupes_in_page(tmp_path):
+    import json as _json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("环境无 node，无法执行审片页前端函数；未运行本项断言")
+    html = (Path(__file__).resolve().parents[2] / "tools" / "studio_ui" / "index.html")
+    text = html.read_text(encoding="utf-8")
+    start = text.index("  function stripNarrationLabel")
+    end = text.index("  // 角色布局")
+    cases = [
+        ["这儿是A。", "旁白：这儿是A。", ["旁白：这儿是A。"]],          # 单前缀，正文同
+        ["旁白：这儿是A。", "旁白：这儿是A。", ["旁白：这儿是A。"]],    # 双前缀，不得叠成“旁白：旁白：”
+        ["这儿是A。", "这儿是A。", ["旁白：这儿是A。"]],               # 无前缀，正文同
+        ["", "", ["—"]],                                              # 空字段
+        ["对白内容", "", ["对白内容"]],                               # 只有字幕
+        ["", "旁白：旁白文", ["旁白：旁白文"]],                       # 只有旁白且自带前缀
+        ["张三：你好", "这儿是A。", ["字幕：张三：你好", "旁白：这儿是A。"]],  # 内容不同：分别标明
+        ["他说旁白内容", "他说旁白内容", ["旁白：他说旁白内容"]],     # 正文中的“旁白”二字不删
+    ]
+    script = (
+        text[start:end]
+        + "\nfunction h(tag, attrs, children) { return {tag: tag, attrs: attrs || {}, children: children || []}; }\n"
+        + "function cellText(value) { return {tag: 'div', attrs: {class: 'cell', text: String(value)}, children: []}; }\n"
+        + "var cases = " + _json.dumps([[c[0], c[1]] for c in cases], ensure_ascii=False) + ";\n"
+        + "var out = cases.map(function (c) {\n"
+        + "  return subtitleNarrationCell(c[0], c[1]).map(function (n) { return n.attrs.text; });\n"
+        + "});\n"
+        + "console.log(JSON.stringify(out));\n"
+    )
+    script_path = tmp_path / "cell_check.js"
+    script_path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([node, str(script_path)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    got = _json.loads(proc.stdout)
+    for case, actual in zip(cases, got):
+        assert actual == case[2], (case[0], case[1], actual)
