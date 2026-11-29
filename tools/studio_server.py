@@ -16,7 +16,8 @@
 3. **状态不污染章节目录顶层**：审校锁定状态写
    <chapter>/_production/ui_review_state.json，任何写操作前先备份到
    <chapter>/_production/ui_backups/<timestamp>/。
-4. **只监听回环地址**，且 /media 只允许读本 chapter 目录内的文件。
+4. **只监听回环地址**，且 /media 只允许读本 chapter 目录与全局资产库
+   （`global/scenes_bank`、`props_bank`、`characters_bank`）内的文件。
 
 用法::
 
@@ -44,6 +45,7 @@ if str(ROOT) not in sys.path:            # 供 python tools/studio_server.py 直
 UI_DIR = Path(__file__).resolve().parent / "studio_ui"
 STATE_SCHEMA = "studio.review_state/1"
 OVERVIEW_SCHEMA = "studio.overview/1"
+ASSETS_SCHEMA = "studio.assets/1"
 MAX_BODY_BYTES = 1 << 20                  # 1 MiB：只收 JSON 小补丁
 MEDIA_SUFFIXES = frozenset({
     ".png", ".jpg", ".jpeg", ".webp", ".gif", ".svg",
@@ -61,6 +63,15 @@ def _now() -> str:
 
 def _stamp() -> str:
     return datetime.now().strftime("%Y%m%d_%H%M%S")
+
+
+def _is_within(path: Path, root: Path) -> bool:
+    """`path` 是否位于 `root` 内（两侧都已 resolve；不依赖字符串前缀比较）."""
+    try:
+        path.relative_to(root)
+        return True
+    except ValueError:
+        return False
 
 
 class StudioError(RuntimeError):
@@ -399,6 +410,8 @@ class Studio:
             "media": self._media_index(),
             "steps": self._steps(gate),
             "keep": state["keep"],
+            # 资产页轮询签名：只 stat 三个资产库，不把图片记录塞进每 5 秒的 overview
+            "asset_digest": self.asset_digest(),
         }
 
     def _gate_summary(self) -> dict:
@@ -883,6 +896,305 @@ class Studio:
                 "unit_count": len(rows),
                 "chars_total": sum(r["chars"] for r in rows), "model_sends": 0}
 
+    # ------------------------------------------- 资产图（场景/道具/人物）
+    def _chapter_scope(self) -> int:
+        """当前打开的章号：优先采纳凭据 `scope.chapter`，其次目录名解析."""
+        scope = self.receipt.get("scope") if isinstance(self.receipt, dict) else None
+        try:
+            number = int((scope or {}).get("chapter"))
+        except (TypeError, ValueError):
+            number = 0
+        return number or self.chapter_number()
+
+    @staticmethod
+    def _chapter_range(entry: dict) -> tuple[int, int]:
+        """条目登记的起止章号（缺失/非法按 0 处理；不猜、不补造）."""
+        def _as_int(value) -> int:
+            try:
+                return int(value or 0)
+            except (TypeError, ValueError):
+                return 0
+
+        first = _as_int(entry.get("first_chapter"))
+        last = _as_int(entry.get("last_chapter"))
+        if first and last and last < first:
+            first, last = last, first
+        return first, last or first
+
+    @staticmethod
+    def _image_record(path: str, *, usable: bool, reason: str) -> dict:
+        """一张资产图的展示记录：路径、是否存在、画风判据结果（只读）."""
+        target = Path(str(path))
+        exists = target.is_file()
+        return {"path": str(target), "url": "/media?path=" + str(target),
+                "exists": exists,
+                "bytes": target.stat().st_size if exists else 0,
+                "usable": bool(usable and exists), "reason": str(reason or "")}
+
+    @staticmethod
+    def _asset_sort_key(entry: dict, fallback: str = "") -> tuple:
+        """按资产编号排序（S01/P01/C01…）；无编号的排后面，再按名称."""
+        asset_id = str(entry.get("asset_id") or "")
+        name = str(entry.get("identifier") or fallback)
+        return (0 if asset_id else 1, asset_id, name)
+
+    @staticmethod
+    def _asset_message(resolved: dict) -> str:
+        """条目级原因文案：优先用 bank 自己给的 message，`ok` 不伪装成原因."""
+        from shared.character_bank import style_reason_text
+
+        message = str(resolved.get("message") or "")
+        if message:
+            return message
+        reason = str(resolved.get("reason") or "")
+        return "" if reason in ("", "ok") else style_reason_text(reason)
+
+    def _scene_images(self, bank, identifier: str, resolved: dict) -> dict:
+        """场景三视图（wide/near/side）；可复用与否直接取 bank 的逐图判定."""
+        usable = {str(p) for p in (resolved.get("images") or {}).values()}
+        reasons = {str(item.get("view")): str(item.get("reason") or "")
+                   for item in (resolved.get("rejected") or []) if isinstance(item, dict)}
+        images = {}
+        for view, getter in (("wide", bank.get_wide_image),
+                             ("near", bank.get_near_image),
+                             ("side", bank.get_side_image)):
+            path = getter(identifier)
+            if not path:
+                continue
+            images[view] = self._image_record(
+                path, usable=str(path) in usable, reason=reasons.get(view, ""))
+        return images
+
+    def _character_portraits(self, entry: dict, resolved: dict) -> dict:
+        """人物肖像：同一路径的多视图（如 front/base）合并到首条并记 aliases."""
+        usable = {str(rec.get("path")) for rec in (resolved.get("portraits") or {}).values()
+                  if isinstance(rec, dict) and rec.get("path")}
+        reasons = {str(item.get("view")): str(item.get("reason") or "")
+                   for item in (resolved.get("rejected") or []) if isinstance(item, dict)}
+        portraits: dict = {}
+        first_view_by_path: dict = {}
+        for view, record in (entry.get("portraits") or {}).items():
+            if not isinstance(record, dict) or not record.get("path"):
+                continue
+            key, path = str(view), str(record["path"])
+            if path in first_view_by_path:
+                portraits[first_view_by_path[path]]["aliases"].append(key)
+                continue
+            item = self._image_record(path, usable=path in usable,
+                                      reason=reasons.get(key, ""))
+            item["aliases"] = []
+            portraits[key] = item
+            first_view_by_path[path] = key
+        return portraits
+
+    def asset_bank_roots(self) -> list[Path]:
+        """全局资产库目录（`/media` 白名单与资产页共用这一来源）."""
+        from shared.paths import characters_bank_dir, props_bank_dir, scenes_bank_dir
+
+        roots: list[Path] = []
+        for factory in (scenes_bank_dir, props_bank_dir, characters_bank_dir):
+            try:
+                roots.append(factory().resolve())
+            except Exception:  # noqa: BLE001 - 配置不可用时只是不放行额外目录
+                continue
+        return roots
+
+    def asset_digest(self) -> dict:
+        """资产库变更指纹（只 stat，不解析 JSON）：让页面轮询能感知新图/新条目.
+
+        资产页的数据不塞进 `overview`（图片记录较大），但轮询只在 overview
+        签名变化时重绘；这里用库文件与库目录的 stat 作为廉价签名。
+        """
+        from shared.paths import characters_bank_dir, props_bank_dir, scenes_bank_dir
+
+        banks = (("scenes", scenes_bank_dir, "scenes_bank.json"),
+                 ("props", props_bank_dir, "props_bank.json"),
+                 ("characters", characters_bank_dir, "characters_bank.json"))
+        digest: dict = {}
+        for key, factory, filename in banks:
+            item = {"dir": "", "dir_mtime_ns": 0, "file_mtime_ns": 0, "file_size": 0}
+            try:
+                root = factory()
+            except Exception:  # noqa: BLE001
+                digest[key] = item
+                continue
+            item["dir"] = str(root)
+            try:
+                item["dir_mtime_ns"] = root.stat().st_mtime_ns
+            except OSError:
+                pass
+            try:
+                stat = (root / filename).stat()
+                item["file_mtime_ns"] = stat.st_mtime_ns
+                item["file_size"] = stat.st_size
+            except OSError:
+                pass
+            digest[key] = item
+        return digest
+
+    def asset_banks(self) -> dict:
+        """场景/道具（按章节区间）与人物（全局）资产图清单：**只读**.
+
+        复用三个 bank 的装载与逐图画风判据（`resolve_scene` / `resolve_prop` /
+        `resolve_portraits`），不在这里重写判据；库文件损坏时按库分别报错，
+        不因为一个人物库坏掉就吞掉场景/道具。
+        """
+        from shared.assets_bank import PropAssetsBank, SceneAssetsBank
+        from shared.character_bank import (BankLoadError, CharacterBank,
+                                           current_video_style, style_strict)
+
+        chapter = self._chapter_scope()
+        banks = {"scenes": "unloaded", "props": "unloaded", "characters": "unloaded"}
+        errors: list[dict] = []
+        scenes: list[dict] = []
+        props: list[dict] = []
+        characters: list[dict] = []
+
+        try:
+            scene_bank = SceneAssetsBank()
+            scene_bank.load(read_only=True)
+            banks["scenes"] = scene_bank.load_state
+            scene_entries = [(ident, scene_bank.get_scene(ident) or {})
+                             for ident in scene_bank.get_all_identifiers()]
+            for ident, entry in sorted(
+                    scene_entries,
+                    key=lambda pair: self._asset_sort_key(pair[1], pair[0])):
+                resolved = scene_bank.resolve_scene(ident)
+                first, last = self._chapter_range(entry)
+                images = self._scene_images(scene_bank, ident, resolved)
+                scenes.append({
+                    "kind": "scene",
+                    "identifier": ident,
+                    "asset_id": str(entry.get("asset_id") or ""),
+                    "location": str(entry.get("location") or ""),
+                    "time_of_day": str(entry.get("time_of_day") or ""),
+                    "first_chapter": first, "last_chapter": last,
+                    "in_chapter": bool(chapter) and bool(first) and first <= chapter <= last,
+                    "images": images,
+                    "ok": bool(resolved.get("ok")),
+                    "reason": str(resolved.get("reason") or ""),
+                    "message": self._asset_message(resolved),
+                })
+        except BankLoadError as exc:
+            banks["scenes"] = exc.reason
+            errors.append({"bank": "scenes", **exc.to_dict()})
+
+        try:
+            prop_bank = PropAssetsBank()
+            prop_bank.load(read_only=True)
+            banks["props"] = prop_bank.load_state
+            prop_entries = [(ident, prop_bank.get_prop(ident) or {})
+                            for ident in prop_bank.get_all_identifiers()]
+            for ident, entry in sorted(
+                    prop_entries,
+                    key=lambda pair: self._asset_sort_key(pair[1], pair[0])):
+                resolved = prop_bank.resolve_prop(ident)
+                first, last = self._chapter_range(entry)
+                images = {}
+                path = prop_bank.get_asset_image(ident)
+                if path:
+                    usable = str(path) in {str(p) for p in
+                                           (resolved.get("images") or {}).values()}
+                    reasons = {str(item.get("view")): str(item.get("reason") or "")
+                               for item in (resolved.get("rejected") or [])
+                               if isinstance(item, dict)}
+                    images["image"] = self._image_record(
+                        path, usable=usable, reason=reasons.get("image", ""))
+                props.append({
+                    "kind": "prop",
+                    "identifier": ident,
+                    "asset_id": str(entry.get("asset_id") or ""),
+                    "appearance": str(entry.get("appearance") or ""),
+                    "first_chapter": first, "last_chapter": last,
+                    "in_chapter": bool(chapter) and bool(first) and first <= chapter <= last,
+                    "images": images,
+                    "ok": bool(resolved.get("ok")),
+                    "reason": str(resolved.get("reason") or ""),
+                    "message": self._asset_message(resolved),
+                })
+        except BankLoadError as exc:
+            banks["props"] = exc.reason
+            errors.append({"bank": "props", **exc.to_dict()})
+
+        try:
+            character_bank = CharacterBank()
+            character_bank.load(read_only=True)
+            banks["characters"] = character_bank.load_state
+            character_entries = [(ident, character_bank.get_character(ident) or {})
+                                 for ident in character_bank.get_all_identifiers()]
+            for ident, entry in sorted(
+                    character_entries,
+                    key=lambda pair: self._asset_sort_key(pair[1], pair[0])):
+                resolved = character_bank.resolve_portraits(ident)
+                first, last = self._chapter_range(entry)
+                characters.append({
+                    "kind": "character",
+                    "identifier": ident,
+                    "asset_id": str(entry.get("asset_id") or ""),
+                    "first_chapter": first, "last_chapter": last,
+                    "in_chapter": bool(chapter) and bool(first) and first <= chapter <= last,
+                    "portraits": self._character_portraits(entry, resolved),
+                    "ok": bool(resolved.get("ok")),
+                    "reason": str(resolved.get("reason") or ""),
+                    "message": self._asset_message(resolved),
+                })
+        except BankLoadError as exc:
+            banks["characters"] = exc.reason
+            errors.append({"bank": "characters", **exc.to_dict()})
+
+        try:
+            script = self.script()
+        except Exception:  # noqa: BLE001 - 剧本不可读不阻断资产浏览，如实留空
+            script = {}
+        script_refs = {}
+        for key in ("scenes", "props", "characters"):
+            value = script.get(key) if isinstance(script, dict) else None
+            script_refs[key] = len(value) if isinstance(value, list) else 0
+
+        def _images_of(rows: list[dict], key: str) -> list[dict]:
+            out = []
+            for row in rows:
+                out.extend((row.get(key) or {}).values())
+            return out
+
+        images = (_images_of(scenes, "images") + _images_of(props, "images")
+                  + _images_of(characters, "portraits"))
+        scope = self.receipt.get("scope") if isinstance(self.receipt, dict) else {}
+        return {
+            "ok": True,
+            "schema": ASSETS_SCHEMA,
+            "read_only": True,
+            "provider_calls": 0,
+            "chapter": {"number": chapter, "path": str(self.chapter),
+                        "novel": (scope or {}).get("novel"),
+                        "book_index": (scope or {}).get("book_index"),
+                        "book_name": (scope or {}).get("book_name"),
+                        "chapter": (scope or {}).get("chapter")},
+            "style": {"current": current_video_style(), "strict": style_strict()},
+            "banks": banks,
+            "errors": errors,
+            "script_refs": script_refs,
+            "scenes": scenes,
+            "props": props,
+            "characters": characters,
+            "counts": {
+                "scenes": len(scenes),
+                "scenes_in_chapter": sum(1 for row in scenes if row["in_chapter"]),
+                "scenes_with_images": sum(1 for row in scenes if row["images"]),
+                "props": len(props),
+                "props_in_chapter": sum(1 for row in props if row["in_chapter"]),
+                "props_with_images": sum(1 for row in props if row["images"]),
+                "characters": len(characters),
+                "characters_in_chapter": sum(1 for row in characters if row["in_chapter"]),
+                "characters_with_portraits": sum(1 for row in characters
+                                                 if row["portraits"]),
+                "images": len(images),
+                "usable_images": sum(1 for rec in images if rec.get("usable")),
+            },
+            "note": ("场景/道具按资产库登记的 first_chapter..last_chapter 归章；"
+                     "人物肖像是全书共享的全局资产。逐图画风判据与生成链同源。"),
+        }
+
     def _bill_freshness(self, bill: dict) -> dict:
         """账单是否仍适用于当前稿：章节 / revision / 策略 / request_key（2026-11-18）."""
         from shared.quality_gate import compute_script_revision
@@ -1229,6 +1541,8 @@ class StudioHandler(BaseHTTPRequestHandler):
                 return self._json(200, self.studio.checkpoints())
             if parsed.path == "/api/system/config_health":
                 return self._json(200, self.studio.config_health())
+            if parsed.path == "/api/assets":
+                return self._json(200, self.studio.asset_banks())
             if parsed.path.startswith("/api/chapter/"):
                 return self._chapter_api(parsed.path)
             if parsed.path == "/media":
@@ -1326,10 +1640,11 @@ class StudioHandler(BaseHTTPRequestHandler):
         if not raw or not path.is_absolute():
             raise StudioError("media_path_invalid", "path 必须是绝对路径")
         resolved = path.resolve()
-        try:
-            resolved.relative_to(self.studio.chapter)
-        except ValueError:
-            raise StudioError("media_forbidden", "只允许读取本 chapter 目录内的文件", 403)
+        allowed = [self.studio.chapter.resolve()] + self.studio.asset_bank_roots()
+        if not any(_is_within(resolved, root) for root in allowed):
+            raise StudioError("media_forbidden",
+                              "只允许读取本 chapter 目录或全局资产库"
+                              "（scenes_bank/props_bank/characters_bank）内的文件", 403)
         if resolved.suffix.lower() not in MEDIA_SUFFIXES:
             raise StudioError("media_type_forbidden",
                               "不支持的类型：%s" % resolved.suffix, 403)

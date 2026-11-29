@@ -77,6 +77,21 @@
   .frame img{width:100%;height:auto;border-radius:8px;background:#000;display:block;cursor:zoom-in}
   .frame .ph{height:150px;display:flex;align-items:center;justify-content:center;color:var(--muted);
     border:1px dashed var(--line);border-radius:8px;font-size:12px}
+  .assets{display:grid;grid-template-columns:repeat(auto-fill,minmax(250px,1fr));gap:12px}
+  .asset{background:var(--panel-2);border:1px solid var(--line);border-radius:10px;padding:10px;
+    display:flex;flex-direction:column;gap:8px}
+  .asset .head{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+  .asset .head b{font-size:13px}
+  .asset .meta{font-size:12px;color:var(--muted);overflow-wrap:anywhere;display:-webkit-box;
+    -webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
+  .asset .thumbs{display:grid;grid-template-columns:repeat(auto-fit,minmax(88px,1fr));gap:6px}
+  .asset .thumb{position:relative}
+  .asset .thumb img{width:100%;height:96px;object-fit:cover;border-radius:6px;background:#000;
+    display:block;cursor:zoom-in}
+  .asset .thumb .t{position:absolute;left:4px;bottom:4px;font-size:10px;line-height:1.4;
+    color:#dbe4ee;background:rgba(0,0,0,.6);border-radius:4px;padding:0 5px;pointer-events:none}
+  .asset .thumb .ph{height:96px;display:flex;align-items:center;justify-content:center;
+    color:var(--muted);border:1px dashed var(--line);border-radius:6px;font-size:11px}
   .hash{font-family:ui-monospace,Consolas,monospace;font-size:11px;color:var(--muted);overflow-wrap:anywhere}
   details{margin-top:8px}
   summary{cursor:pointer;color:var(--muted);font-size:12px}
@@ -123,6 +138,7 @@
                 auto: true, sig: null };
   var TABS = [
     { id: "step01", label: "01 分镜" },
+    { id: "assets", label: "资产" },
     { id: "step02a", label: "02a 首尾帧" },
     { id: "step02b", label: "02b 视频" },
     { id: "step03", label: "03 语音" },
@@ -220,14 +236,19 @@
     var byId = {};
     (ov.steps || []).forEach(function (s) { byId[s.id] = s; });
     TABS.forEach(function (t) {
-      var step = byId[t.id] || {};
+      var step = byId[t.id] || null;
       var btn = h("button", {
         type: "button",
         "aria-selected": String(state.tab === t.id),
-        title: step.detail || "",
-        onclick: function () { state.tab = t.id; render(); }
+        title: step ? (step.detail || "") : "",
+        onclick: function () {
+          state.tab = t.id;
+          try { history.replaceState(null, "", "#" + t.id); } catch (e) { /* file:// 下忽略 */ }
+          render();
+        }
       }, [
-        h("span", { class: "dot" + (step.available ? "" : " off") }),
+        // 只有阶段步骤才显示可用性圆点；资产/审片/费用这类视图不冒充步骤状态
+        step ? h("span", { class: "dot" + (step.available ? "" : " off") }) : null,
         t.label
       ]);
       nav.appendChild(btn);
@@ -509,6 +530,172 @@
         })
       ]));
       view.appendChild(card);
+    });
+  }
+
+  // ---------------------------------------------------------------- 资产
+  // 场景/道具按资产库登记的章节区间归章；人物肖像是全书共享的全局资产。
+  // 图片一律走 /media?path=...（服务端白名单只放行本 chapter 与三个全局资产库）。
+  var ASSET_VIEW_LABELS = {
+    wide: "大场景", near: "近景", side: "侧面", image: "道具图",
+    front: "正面全身", base: "全身", face: "面部", back: "背面"
+  };
+
+  function assetChapterText(row) {
+    if (!row.first_chapter) return "章号未知";
+    var last = row.last_chapter || row.first_chapter;
+    return last === row.first_chapter
+      ? "第 " + row.first_chapter + " 章"
+      : "第 " + row.first_chapter + "–" + last + " 章";
+  }
+
+  // 卡片状态只看逐图判据（服务端与生成链同源），不在这里重新解释画风。
+  function assetStatus(row, key) {
+    var images = row[key] || {};
+    var views = Object.keys(images);
+    if (!views.length) return { cls: "warn", text: "无资产图" };
+    var bad = views.filter(function (view) { return !images[view].usable; });
+    if (!bad.length) return { cls: "ok", text: "画风一致" };
+    var reason = images[bad[0]].reason || row.reason || "";
+    var text;
+    if (reason === "style_unknown") text = "画风未设";
+    else if (reason === "legacy_unstamped") text = "旧图无画风标记";
+    else if (reason === "style_mismatch") text = "画风不一致";
+    else if (reason === "unsupported_contract") text = "资产合同版本过高";
+    else text = reason || "不可复用";
+    return { cls: "warn", text: text + " " + bad.length + "/" + views.length };
+  }
+
+  function assetCard(row, key) {
+    var images = row[key] || {};
+    var views = Object.keys(images);
+    var status = assetStatus(row, key);
+    var card = h("div", { class: "asset" });
+    var head = h("div", { class: "head" }, [
+      h("b", { text: row.identifier || "?" }),
+      row.asset_id ? h("span", { class: "idx", text: row.asset_id }) : null,
+      h("div", { class: "spacer" }),
+      row.kind === "character"
+        ? h("span", { class: "badge", text: row.in_chapter ? "全局 · 本章出镜" : "全局" })
+        : h("span", { class: "badge", text: assetChapterText(row) }),
+      h("span", { class: "badge " + status.cls, text: status.text })
+    ]);
+    card.appendChild(head);
+    var meta = row.kind === "scene"
+      ? [row.location, row.time_of_day].filter(Boolean).join(" · ")
+      : (row.kind === "prop" ? (row.appearance || "") : "");
+    if (meta) card.appendChild(h("div", { class: "meta", text: meta, title: meta }));
+
+    var thumbs = h("div", { class: "thumbs" });
+    if (!views.length) {
+      thumbs.appendChild(h("div", { class: "ph", text: "无资产图" }));
+    }
+    views.forEach(function (view) {
+      var img = images[view];
+      var label = ASSET_VIEW_LABELS[view] || view;
+      var box = h("div", { class: "thumb" });
+      if (img.exists) {
+        var el = h("img", {
+          src: mediaUrl(img.path), alt: label, loading: "lazy",
+          title: label + (img.usable ? "" : "（" + (img.reason || "不可复用") + "）")
+        });
+        el.addEventListener("click", function () { window.open(mediaUrl(img.path), "_blank"); });
+        box.appendChild(el);
+      } else {
+        box.appendChild(h("div", { class: "ph", text: "文件缺失" }));
+      }
+      box.appendChild(h("span", { class: "t", text: label + (img.usable ? "" : "·旧") }));
+      thumbs.appendChild(box);
+    });
+    card.appendChild(thumbs);
+    return card;
+  }
+
+  function assetSection(title, sub, rows, key) {
+    var section = h("div", { class: "card" }, [
+      h("div", { class: "card-head" }, [
+        h("h3", { text: title }),
+        h("span", { class: "sub", text: sub })
+      ])
+    ]);
+    if (!rows.length) {
+      section.appendChild(h("div", { class: "sub", text: "（本章没有登记条目）" }));
+      return section;
+    }
+    var grid = h("div", { class: "assets" });
+    rows.forEach(function (row) { grid.appendChild(assetCard(row, key)); });
+    section.appendChild(grid);
+    return section;
+  }
+
+  function renderAssets() {
+    var view = document.getElementById("view");
+    view.textContent = "";
+    api("/api/assets").then(function (res) {
+      var c = res.counts || {};
+      var chapter = (res.chapter || {}).number;
+      var style = res.style || {};
+      var refs = res.script_refs || {};
+      view.appendChild(h("div", { class: "card" }, [
+        h("div", { class: "card-head" }, [
+          h("h3", { text: "资产图 · 第 " + (chapter || "?") + " 章" }),
+          h("span", { class: "badge", text: "画风 " + (style.current || "未设置")
+            + (style.current ? (style.strict ? " · 严格" : " · 宽松") : "") }),
+          h("div", { class: "spacer" }),
+          h("span", { class: "sub", text: "只读 · 0 模型调用" })
+        ]),
+        h("div", { class: "sub", text:
+          "场景 " + (c.scenes || 0) + "（本章 " + (c.scenes_in_chapter || 0)
+          + " · 有图 " + (c.scenes_with_images || 0) + "）"
+          + " · 道具 " + (c.props || 0) + "（本章 " + (c.props_in_chapter || 0)
+          + " · 有图 " + (c.props_with_images || 0) + "）"
+          + " · 人物 " + (c.characters || 0) + "（本章出镜 " + (c.characters_in_chapter || 0)
+          + " · 有肖像 " + (c.characters_with_portraits || 0) + "）"
+          + " · 图片 " + (c.images || 0) + " 张（画风可用 " + (c.usable_images || 0) + "）" }),
+        h("div", { class: "sub", text: "本章剧本引用：场景 " + (refs.scenes || 0)
+          + " · 道具 " + (refs.props || 0) + " · 人物 " + (refs.characters || 0) }),
+        h("div", { class: "sub", text: res.note || "" })
+      ]));
+      if ((res.errors || []).length) {
+        view.appendChild(h("div", { class: "card" }, [
+          h("h3", { text: "资产库读取失败（其余库照常展示）" }),
+          h("div", { class: "list" }, (res.errors || []).map(function (err) {
+            return h("div", { class: "item" }, [
+              h("span", { class: "n", text: err.bank || "?" }),
+              h("span", { class: "p", text: (err.reason || "") + " · " + (err.path || "") }),
+              h("span", { class: "p", text: err.message || "" })
+            ]);
+          }))
+        ]));
+      }
+      var scenes = res.scenes || [];
+      var props = res.props || [];
+      var characters = res.characters || [];
+      var inChapter = function (row) { return !!row.in_chapter; };
+      view.appendChild(assetSection(
+        "本章场景", "第 " + chapter + " 章登记的建立镜头 / 近景功能场景（画面禁止人物）",
+        scenes.filter(inChapter), "images"));
+      view.appendChild(assetSection(
+        "本章道具", "第 " + chapter + " 章登记的棚拍白底道具图",
+        props.filter(inChapter), "images"));
+      var others = scenes.filter(function (row) { return !row.in_chapter; })
+        .concat(props.filter(function (row) { return !row.in_chapter; }));
+      if (others.length) {
+        var grid = h("div", { class: "assets", style: "margin-top:10px" });
+        others.forEach(function (row) { grid.appendChild(assetCard(row, "images")); });
+        view.appendChild(h("div", { class: "card" }, [
+          h("details", {}, [
+            h("summary", { text: "其它章节登记的场景/道具（" + others.length + "）" }),
+            grid
+          ])
+        ]));
+      }
+      view.appendChild(assetSection(
+        "全局人物图", "characters_bank 全书共享：人物形象跨章复用，不随章节重置",
+        characters, "portraits"));
+    }).catch(function (err) {
+      view.textContent = "";
+      view.appendChild(emptyBox("资产视图加载失败：" + err.message));
     });
   }
 
@@ -836,6 +1023,7 @@
     var ov = state.overview;
     if (!ov) return;
     if (state.tab === "step01") renderStep01(ov);
+    else if (state.tab === "assets") renderAssets();
     else if (state.tab === "step02a") renderStep02a(ov);
     else if (state.tab === "step02b") renderVideoTable();
     else if (state.tab === "step03") renderVoiceTable();
@@ -1224,6 +1412,14 @@
     toast(state.auto ? "自动刷新已开启（每 5 秒）" : "自动刷新已关闭");
   });
   setInterval(autopoll, 5000);
+
+  // 深链：#assets / #review … 直接打开对应标签（刷新后仍停在当前页）
+  (function initTabFromHash() {
+    var wanted = String(location.hash || "").replace(/^#/, "");
+    if (!wanted) return;
+    var known = TABS.some(function (t) { return t.id === wanted; });
+    if (known) state.tab = wanted;
+  })();
 
   refresh({ force: true });
 })();

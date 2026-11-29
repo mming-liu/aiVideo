@@ -7,7 +7,8 @@
 3. 「标记重抽」先备份再移除图与哈希；
 4. 锁定镜头拒绝补丁（409），锁定状态落在 _production/ui_review_state.json；
 5. 补丁落盘：备份 -> 写四份门禁 + 脚本（门禁重建用桩，验证的是本模块的写入顺序）；
-6. HTTP 层：overview / 首页 / media Range(206) / 越界 media(403)。
+6. HTTP 层：overview / 首页 / media Range(206) / 越界 media(403)；
+7. 资产页：场景/道具按 first/last_chapter 归章、人物全局；/media 只放行三个资产库。
 """
 from __future__ import annotations
 
@@ -727,3 +728,266 @@ def test_subtitle_narration_cell_dedupes_in_page(tmp_path):
     got = _json.loads(proc.stdout)
     for case, actual in zip(cases, got):
         assert actual == case[2], (case[0], case[1], actual)
+
+
+# ---------------------------------------------------------------------------
+# 9) 资产页：场景/道具按章节区间、人物全局；/media 只放行三个资产库
+# ---------------------------------------------------------------------------
+_PNG = b"\x89PNG\r\n\x1a\n" + b"0" * 32
+
+
+def _write_png(path: Path) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(_PNG)
+    return path
+
+
+def _seed_banks(style: str = "anime") -> dict:
+    """在临时 output 根下写三个资产库（一个本章场景、一个后章场景、道具、人物）."""
+    from shared.paths import characters_bank_dir, props_bank_dir, scenes_bank_dir
+
+    scenes = scenes_bank_dir()
+    wide = _write_png(scenes / "水湾" / "wide.png")
+    near = _write_png(scenes / "水湾" / "near.png")
+    scene_bank = {
+        "scenes": {
+            "水湾": {
+                "identifier": "水湾", "asset_id": "S01", "location": "水湾",
+                "time_of_day": "黄昏", "first_chapter": 1, "last_chapter": 1,
+                "wide_image": str(wide), "wide_image_desc": "大场景",
+                "wide_image_video_style": style, "wide_image_asset_contract_version": 2,
+                "near_image": str(near), "near_image_desc": "近景",
+                "near_image_video_style": style, "near_image_asset_contract_version": 2,
+            },
+            "后山": {"identifier": "后山", "asset_id": "S02",
+                     "first_chapter": 2, "last_chapter": 2},
+        },
+        "meta": {"last_updated_chapter": 2, "total_scenes": 2},
+    }
+    (scenes / "scenes_bank.json").write_text(
+        json.dumps(scene_bank, ensure_ascii=False), encoding="utf-8")
+
+    props = props_bank_dir()
+    prop_png = _write_png(props / "油纸伞" / "prop.png")
+    prop_bank = {
+        "props": {
+            "油纸伞": {
+                "identifier": "油纸伞", "asset_id": "P01", "appearance": "红纸竹骨",
+                "first_chapter": 1, "last_chapter": 1,
+                "image": str(prop_png),
+                "image_video_style": style, "image_asset_contract_version": 2,
+            },
+        },
+        "meta": {"last_updated_chapter": 1, "total_props": 1},
+    }
+    (props / "props_bank.json").write_text(
+        json.dumps(prop_bank, ensure_ascii=False), encoding="utf-8")
+
+    chars = characters_bank_dir()
+    base = _write_png(chars / "甲" / "base.png")
+    face = _write_png(chars / "甲" / "face.png")
+    stamped = {"video_style": style, "asset_contract_version": 2}
+
+    def _portrait(path: Path, desc: str) -> dict:
+        return {"path": str(path), "description": desc, **stamped}
+
+    character_bank = {
+        "characters": {
+            "甲": {
+                "identifier": "甲", "asset_id": "C01",
+                "first_chapter": 2, "last_chapter": 2,
+                "portraits": {"front": _portrait(base, "正面"),
+                              "base": _portrait(base, "全身"),
+                              "face": _portrait(face, "面部")},
+            },
+        },
+        "meta": {"last_updated_chapter": 2},
+    }
+    (chars / "characters_bank.json").write_text(
+        json.dumps(character_bank, ensure_ascii=False), encoding="utf-8")
+    return {"wide": wide, "near": near, "prop": prop_png, "base": base, "face": face}
+
+
+def test_asset_banks_groups_chapter_assets_and_global_characters(studio, monkeypatch):
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    files = _seed_banks("anime")
+    payload = studio.asset_banks()
+
+    assert payload["ok"] is True and payload["schema"] == ss.ASSETS_SCHEMA
+    assert payload["read_only"] is True and payload["provider_calls"] == 0
+    assert payload["style"] == {"current": "anime", "strict": True}
+    assert payload["banks"] == {"scenes": "ok", "props": "ok", "characters": "ok"}
+    assert payload["errors"] == []
+
+    scenes = {row["asset_id"]: row for row in payload["scenes"]}
+    assert set(scenes) == {"S01", "S02"}
+    assert scenes["S01"]["kind"] == "scene" and scenes["S01"]["in_chapter"] is True
+    assert scenes["S02"]["in_chapter"] is False
+    assert scenes["S02"]["images"] == {}
+    wide = scenes["S01"]["images"]["wide"]
+    assert Path(wide["path"]) == files["wide"] and wide["exists"] is True
+    assert wide["usable"] is True and wide["reason"] == ""
+    assert wide["url"] == "/media?path=" + str(files["wide"])
+
+    prop = payload["props"][0]
+    assert prop["kind"] == "prop" and prop["in_chapter"] is True
+    assert prop["images"]["image"]["usable"] is True
+
+    char = payload["characters"][0]
+    assert char["kind"] == "character" and char["in_chapter"] is False
+    # 同一路径的 front/base 合并成一条，另一视图进 aliases（不重复展示同一张图）
+    assert list(char["portraits"]) == ["front", "face"]
+    assert char["portraits"]["front"]["aliases"] == ["base"]
+    assert char["portraits"]["front"]["usable"] is True
+    assert Path(char["portraits"]["face"]["path"]) == files["face"]
+
+    counts = payload["counts"]
+    assert counts["scenes"] == 2 and counts["scenes_in_chapter"] == 1
+    assert counts["props"] == 1 and counts["props_in_chapter"] == 1
+    assert counts["characters"] == 1 and counts["characters_with_portraits"] == 1
+    assert counts["images"] == 5 and counts["usable_images"] == 5
+    assert payload["script_refs"] == {"scenes": 0, "props": 0, "characters": 0}
+
+    # overview 只带 stat 指纹，图片记录留在 /api/assets
+    digest = studio.overview()["asset_digest"]
+    assert set(digest) == {"scenes", "props", "characters"}
+    assert digest["scenes"]["file_size"] > 0
+
+
+def test_asset_banks_flags_unstamped_images(studio, monkeypatch):
+    """旧图缺画风标记时照常展示路径，但逐图 usable=False 并给出原因（不静默放行）."""
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    from shared.paths import scenes_bank_dir
+
+    scenes = scenes_bank_dir()
+    image = _write_png(scenes / "水湾" / "wide.png")
+    bank = {"scenes": {"水湾": {"identifier": "水湾", "first_chapter": 1,
+                                "last_chapter": 1, "wide_image": str(image)}},
+            "meta": {"last_updated_chapter": 1, "total_scenes": 1}}
+    (scenes / "scenes_bank.json").write_text(
+        json.dumps(bank, ensure_ascii=False), encoding="utf-8")
+
+    row = studio.asset_banks()["scenes"][0]
+    assert row["images"]["wide"]["exists"] is True
+    assert row["images"]["wide"]["usable"] is False
+    assert row["images"]["wide"]["reason"] == "legacy_unstamped"
+    assert row["ok"] is False and row["reason"] == "legacy_unstamped"
+
+
+def test_asset_banks_reports_corrupt_bank_without_hiding_others(studio):
+    from shared.paths import props_bank_dir, scenes_bank_dir
+
+    scenes = scenes_bank_dir()
+    scenes.mkdir(parents=True, exist_ok=True)
+    (scenes / "scenes_bank.json").write_text(
+        json.dumps({"scenes": {"水湾": {"identifier": "水湾", "first_chapter": 1,
+                                        "last_chapter": 1}}, "meta": {}},
+                   ensure_ascii=False), encoding="utf-8")
+    props = props_bank_dir()
+    props.mkdir(parents=True, exist_ok=True)
+    (props / "props_bank.json").write_text("{not json", encoding="utf-8")
+
+    payload = studio.asset_banks()
+    assert payload["ok"] is True
+    assert payload["banks"]["scenes"] == "ok"
+    assert payload["banks"]["props"] == "invalid_json"
+    assert len(payload["scenes"]) == 1 and payload["props"] == []
+    assert [err["bank"] for err in payload["errors"]] == ["props"]
+    assert payload["errors"][0]["reason"] == "invalid_json"
+
+
+def test_asset_banks_missing_libraries_are_read_only(studio):
+    from shared.paths import global_dir
+
+    payload = studio.asset_banks()
+    assert payload["banks"] == {"scenes": "missing", "props": "missing",
+                                "characters": "missing"}
+    assert payload["counts"]["images"] == 0
+    # 只读装载不得顺手建目录（否则一次浏览就会在工作树里留下空库）
+    assert not global_dir().exists()
+
+
+def test_http_assets_endpoint_and_media_bank_roots(http_server, monkeypatch):
+    base, studio = http_server
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    files = _seed_banks("anime")
+
+    with _get(base + "/api/assets") as res:
+        assert res.status == 200
+        payload = json.loads(res.read().decode("utf-8"))
+    assert payload["schema"] == ss.ASSETS_SCHEMA and payload["ok"] is True
+
+    url = base + "/media?path=" + urllib.parse.quote(str(files["wide"]))
+    with _get(url) as res:
+        assert res.status == 200
+        assert res.read() == _PNG
+
+    # 三个资产库之外（哪怕同在 global/ 下）仍拒收
+    from shared.paths import global_dir
+
+    novel_dir = global_dir().parent
+    for outside in (novel_dir / "secret.png",
+                    global_dir() / "style_bank" / "anchor.png"):
+        _write_png(outside)
+        with pytest.raises(urllib.error.HTTPError) as exc:
+            _get(base + "/media?path=" + urllib.parse.quote(str(outside)))
+        assert exc.value.code == 403
+
+
+def test_index_html_has_assets_tab():
+    html = (Path(__file__).resolve().parents[2] / "tools" / "studio_ui" / "index.html")
+    text = html.read_text(encoding="utf-8")
+    for token in ("/api/assets", "本章场景", "本章道具", "全局人物图"):
+        assert token in text
+
+
+def test_asset_badges_in_page(tmp_path):
+    """资产卡片的章节/画风文案：直接执行页面里的真实函数（不重写一份规则）."""
+    import json as _json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if not node:
+        pytest.skip("环境无 node，无法执行资产页前端函数；未运行本项断言")
+    html = (Path(__file__).resolve().parents[2] / "tools" / "studio_ui" / "index.html")
+    text = html.read_text(encoding="utf-8")
+    start = text.index("  function assetChapterText")
+    end = text.index("  function assetCard")
+    cases = [
+        [{"first_chapter": 1, "last_chapter": 1}, "第 1 章"],
+        [{"first_chapter": 1, "last_chapter": 3}, "第 1–3 章"],
+        [{}, "章号未知"],
+    ]
+    statuses = [
+        [{"images": {}}, "warn", "无资产图"],
+        [{"images": {"wide": {"usable": True}}}, "ok", "画风一致"],
+        [{"images": {"wide": {"usable": True},
+                     "near": {"usable": False, "reason": "legacy_unstamped"}}},
+         "warn", "旧图无画风标记 1/2"],
+        [{"images": {"wide": {"usable": False, "reason": "style_mismatch"}}},
+         "warn", "画风不一致 1/1"],
+        [{"images": {"face": {"usable": False, "reason": "style_unknown"}}},
+         "warn", "画风未设 1/1"],
+    ]
+    script = (
+        text[start:end]
+        + "\nvar chapters = " + _json.dumps([c[0] for c in cases], ensure_ascii=False) + ";\n"
+        + "var statuses = " + _json.dumps([c[0] for c in statuses], ensure_ascii=False) + ";\n"
+        + "console.log(JSON.stringify({\n"
+        + "  chapters: chapters.map(function (row) { return assetChapterText(row); }),\n"
+        + "  statuses: statuses.map(function (row) { return assetStatus(row, 'images'); })\n"
+        + "}));\n"
+    )
+    script_path = tmp_path / "asset_badges.js"
+    script_path.write_text(script, encoding="utf-8")
+    proc = subprocess.run([node, str(script_path)], capture_output=True, text=True,
+                          encoding="utf-8", timeout=30)
+    assert proc.returncode == 0, proc.stderr
+    got = _json.loads(proc.stdout)
+    for case, actual in zip(cases, got["chapters"]):
+        assert actual == case[1], (case[0], actual)
+    for case, actual in zip(statuses, got["statuses"]):
+        assert actual == {"cls": case[1], "text": case[2]}, (case[0], actual)
+
+
