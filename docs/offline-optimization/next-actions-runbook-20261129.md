@@ -260,7 +260,7 @@ Get-ChildItem "$GlobalDir\props_bank\油纸伞","$GlobalDir\props_bank\酒壶","
 把脚本存成 `.tmp\apply_scene_prop_declaration_$Stamp.py` 后执行 `--dry-run` 预览，再正式执行：
 
 ```python
-import argparse, hashlib, json, os, shutil
+import argparse, hashlib, json, os, re, shutil
 from pathlib import Path
 
 CONTRACT_VERSION = 2
@@ -336,6 +336,8 @@ def main() -> int:
             expected = str(spec.get("sha256") or "").strip().lower()
             if not raw_path or not expected:
                 raise SystemExit(f"{kind} {ident} {view}: stamp 必须提供 path 与 sha256")
+            if not re.fullmatch(r"[0-9a-f]{64}", expected):
+                raise SystemExit(f"{kind} {ident} {view}: sha256 必须是 64 位十六进制")
             image_path = declared_path(raw_path, root)
             if not image_path.is_file():
                 raise SystemExit(f"图片不存在: {image_path}")
