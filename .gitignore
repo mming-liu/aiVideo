@@ -361,3 +361,6 @@ docs/archive/aiVideo-step01-planning-closure-2026-10-04.md
 docs/archive/aivideo_step01_outline-governance-v9-2026-10-24.md
 docs/archive/step01-plan-carrier-contract-2026-09-30.md
 
+#baselines 下的 Python 缓存不随基线入库（上方 !baselines/** 会重新放行，故此处后置覆盖）
+baselines/**/__pycache__/
+baselines/**/*.pyc
