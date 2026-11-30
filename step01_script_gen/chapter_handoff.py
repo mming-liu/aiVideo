@@ -1,0 +1,136 @@
+# -*- coding: utf-8 -*-
+"""跨章状态交接（计划阶段 3）：章末持久状态导出 + 下一章入场确定性校验（零模型调用）.
+
+导出（`export_handoff`，第 N 章正式采纳后）：
+  - `characters`：章末在 lf 布局中出现的角色；`alive=False` 当其 pose/states 写明死亡
+    （气息全无、已死、尸身…）；`persistent_states`/`carried_props` 取自章末 lf。
+  - `lost_props`：全章出现过、正文中被写成「落水/脱手/掉落…」、且章末 lf 不再持有的道具。
+  - `scene_tail`：章末镜头的地点与在场角色。
+
+入场校验（`check_entry`，第 N+1 章）：
+  1. 已故角色在开篇首帧 ff 中在场 ⇒ 拒收（除非开篇写明回忆/闪回/倒叙）；
+  2. 已失落道具出现在开篇首帧 ff 的持有列表中 ⇒ 拒收（除非开篇写明重新拾回）；
+  3. 开篇无时间跳跃/转场标记，且地点与上一章 scene_tail 不同 ⇒ 拒收。
+  正例放行：回忆/闪回中的已故角色、显式时间跳跃后的地点变化、重新拾回的道具。
+"""
+from __future__ import annotations
+
+from step01_script_gen.continuity_semantics import TIME_JUMP_MARKERS
+
+HANDOFF_SCHEMA = "step01.chapter_handoff/1"
+DEATH_MARKERS = ("气息全无", "已死", "死去", "身亡", "尸身", "尸体", "尸首", "断气")
+FLASHBACK_MARKERS = ("回忆", "闪回", "倒叙", "往事")
+RELEASE_MARKERS = ("落水", "脱手", "滑落", "掉落", "坠入", "沉入", "丢失", "失落", "落入水中")
+REACQUIRE_MARKERS = ("拾起", "捡起", "捡回", "拾回", "找回", "夺回", "重新拿起", "重新拾起")
+
+
+def _shots(script: dict) -> list:
+    return [s for s in (script or {}).get("shots") or [] if isinstance(s, dict)]
+
+
+def _layout(shot: dict, frame: str) -> list:
+    layouts = shot.get("frame_layouts") or {}
+    bucket = layouts.get(frame)
+    return [e for e in bucket or [] if isinstance(e, dict)] if isinstance(bucket, list) else []
+
+
+def _shot_text(shot: dict) -> str:
+    parts = [shot.get("motion_desc"), shot.get("ff_desc"), shot.get("lf_desc"), shot.get("prompt")]
+    parts += [k.get("desc") for k in shot.get("keyframes") or [] if isinstance(k, dict)]
+    return " ".join(str(p or "") for p in parts)
+
+
+def _clauses(text: str) -> list:
+    out, buf = [], ""
+    for ch in text:
+        if ch in "，。；！？\n":
+            if buf.strip():
+                out.append(buf.strip())
+            buf = ""
+        else:
+            buf += ch
+    if buf.strip():
+        out.append(buf.strip())
+    return out
+
+
+def _is_dead(entry: dict) -> bool:
+    blob = " ".join([str(entry.get("pose") or "")] + [str(s) for s in entry.get("states") or []])
+    return any(m in blob for m in DEATH_MARKERS)
+
+
+def export_handoff(script: dict, *, chapter_index: int, revision: str,
+                   rule_fingerprint: str) -> dict:
+    """从已采纳的整章脚本导出章末持久状态（纯函数，不写盘）."""
+    shots = _shots(script)
+    if not shots:
+        raise ValueError("script has no shots")
+    last = shots[-1]
+    lf = _layout(last, "lf")
+    characters = {}
+    for e in lf:
+        name = str(e.get("name") or "").strip()
+        if not name:
+            continue
+        characters[name] = {
+            "alive": not _is_dead(e),
+            "persistent_states": [str(s) for s in e.get("states") or []],
+            "carried_props": [str(p) for p in e.get("props") or []],
+            "pose": str(e.get("pose") or ""),
+        }
+    held_at_end = {p for c in characters.values() for p in c["carried_props"]}
+    all_props = set()
+    for shot in shots:
+        for frame in ("ff", "lf"):
+            for e in _layout(shot, frame):
+                all_props.update(str(p) for p in e.get("props") or [] if str(p).strip())
+    release_clauses = [c for shot in shots for c in _clauses(_shot_text(shot))]
+    lost = sorted(p for p in all_props
+                  if p not in held_at_end and any(p in c and any(m in c for m in RELEASE_MARKERS)
+                                                  for c in release_clauses))
+    return {
+        "schema": HANDOFF_SCHEMA,
+        "chapter_index": int(chapter_index),
+        "script_revision": revision,
+        "rule_source_fingerprint": rule_fingerprint,
+        "characters": characters,
+        "lost_props": lost,
+        "scene_tail": {
+            "location": str(last.get("location") or last.get("scene") or ""),
+            "present": [str(e.get("name")) for e in lf if e.get("on_screen") is not False],
+        },
+    }
+
+
+def check_entry(handoff: dict, script: dict) -> list:
+    """第 N+1 章开篇的确定性入场校验。返回问题列表，空表示通过."""
+    if not isinstance(handoff, dict) or handoff.get("schema") != HANDOFF_SCHEMA:
+        return ["handoff state missing or wrong schema"]
+    shots = _shots(script)
+    if not shots:
+        return ["next chapter has no shots"]
+    first = shots[0]
+    text = _shot_text(first)
+    flashback = any(m in text for m in FLASHBACK_MARKERS)
+    jump = any(m in text for m in TIME_JUMP_MARKERS)
+    reacquired = any(m in text for m in REACQUIRE_MARKERS)
+    dead = {n for n, c in (handoff.get("characters") or {}).items() if not c.get("alive", True)}
+    lost = set(handoff.get("lost_props") or [])
+    problems = []
+    ff = _layout(first, "ff")
+    if not flashback:
+        for e in ff:
+            name = str(e.get("name") or "")
+            if name in dead and e.get("on_screen") is not False:
+                problems.append("已故角色 %s 在开篇首帧在场，且开篇无回忆/闪回标记" % name)
+    if not reacquired:
+        for e in ff:
+            for prop in e.get("props") or []:
+                if str(prop) in lost:
+                    problems.append("已失落道具 %s 出现在开篇首帧持有列表（%s）" % (
+                        prop, e.get("name")))
+    tail = (handoff.get("scene_tail") or {}).get("location") or ""
+    here = str(first.get("location") or first.get("scene") or "")
+    if not jump and tail and here and tail != here:
+        problems.append("开篇地点「%s」与上一章章末「%s」不同，且无时间跳跃/转场标记" % (here, tail))
+    return problems

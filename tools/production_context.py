@@ -974,6 +974,41 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
             "written": ["script_result.json"] + list(REFRESH_ARTIFACTS), "model_sends": 0}
 
 
+# ---------------------------------------------------------------------------
+# 跨章状态交接（计划阶段 3）：章末导出与入场校验（零模型调用）
+# ---------------------------------------------------------------------------
+HANDOFF_FILENAME = "chapter_handoff_state.json"
+
+
+def export_handoff_formal(receipt: dict) -> dict:
+    """从正式章（已采纳）导出章末持久状态到 `chapter_handoff_state.json`（原子写）."""
+    from shared.json_io import atomic_dump_json
+    from shared.quality_gate import ensure_script_revision
+    from step01_script_gen.chapter_handoff import export_handoff
+    ch = Path(receipt["formal_chapter"])
+    script = json.loads((ch / "script_result.json").read_text(encoding="utf-8"))
+    quality = json.loads((ch / "step01_quality.json").read_text(encoding="utf-8"))
+    chapter_index = int((receipt.get("scope") or {}).get("chapter") or 0)
+    handoff = export_handoff(script, chapter_index=chapter_index,
+                             revision=ensure_script_revision(script),
+                             rule_fingerprint=str(quality.get("rule_source_fingerprint") or ""))
+    atomic_dump_json(ch / HANDOFF_FILENAME, handoff, ensure_ascii=False, indent=2)
+    return {"schema": "production.handoff_export/1", "ok": True,
+            "path": str(ch / HANDOFF_FILENAME), "lost_props": handoff["lost_props"],
+            "dead": [n for n, c in handoff["characters"].items() if not c["alive"]],
+            "scene_tail": handoff["scene_tail"], "model_sends": 0}
+
+
+def check_handoff_entry(receipt: dict, handoff_path) -> dict:
+    """只读：用上一章的交接状态校验本章（下一章）开篇，不写任何文件."""
+    from step01_script_gen.chapter_handoff import check_entry
+    handoff = json.loads(Path(handoff_path).read_text(encoding="utf-8"))
+    ch = Path(receipt["formal_chapter"])
+    script = json.loads((ch / "script_result.json").read_text(encoding="utf-8"))
+    problems = check_entry(handoff, script)
+    return {"schema": "production.handoff_check/1", "ok": not problems,
+            "formal_chapter": str(ch), "problems": problems, "model_sends": 0}
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="从 step01 采纳凭据建立后续运行上下文")
     ap.add_argument("--receipt", required=True, help="step01_adoption.json 路径")
@@ -989,6 +1024,10 @@ def main(argv=None) -> int:
                     help="零模型调用重签 step01 门禁（重建 quality/audit/commit/adoption）")
     ap.add_argument("--print-refresh", action="store_true",
                     help="配合 --refresh-gate：只把四份产物 JSON 打到 stdout，由上层落盘")
+    ap.add_argument("--export-handoff", action="store_true",
+                    help="导出本正式章的章末持久状态 chapter_handoff_state.json（零模型调用）")
+    ap.add_argument("--check-handoff", default=None, metavar="HANDOFF_JSON",
+                    help="只读：用上一章交接状态校验本章开篇（零模型调用，不写文件）")
     ap.add_argument("--adopt-candidate", default=None, metavar="DIR",
                     help="台账采纳：把通过镜头台账校验的隔离候选目录正式采纳到本章（备份→原子替换→回读）")
     ap.add_argument("--novel-file", default=None,
@@ -1020,6 +1059,13 @@ def main(argv=None) -> int:
             if got != args.expect_chapter:
                 raise ContextError("chapter_request_mismatch",
                                    "请求第 %d 章，凭据是第 %d 章" % (args.expect_chapter, got))
+        if args.export_handoff:
+            _print_json(export_handoff_formal(receipt))
+            return 0
+        if args.check_handoff:
+            result = check_handoff_entry(receipt, args.check_handoff)
+            _print_json(result)
+            return 0
         if args.adopt_candidate:
             result = adopt_ledger_candidate(receipt, args.adopt_candidate, novel_file=args.novel_file)
             _print_json(result)

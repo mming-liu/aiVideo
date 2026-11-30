@@ -1,0 +1,109 @@
+# -*- coding: utf-8 -*-
+"""计划阶段 3：跨章状态交接（导出 + 入场确定性校验，零模型调用，匿名合成样本）。
+
+正例：章末状态正确导出；承接的下一章通过校验；回忆里的已故角色、显式时间跳跃后的地点变化、
+      重新拾回的道具均放行。
+反例：已故角色在开篇首帧在场；已失落道具被持有；无标记的地点跳变；schema 错误。
+"""
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from step01_script_gen.chapter_handoff import check_entry, export_handoff  # noqa: E402
+
+
+def _e(name, *, on=True, pose="站立", props=None, states=None):
+    return {"name": name, "on_screen": on, "pose": pose, "props": list(props or []),
+            "states": list(states or []), "support": {}, "position": "画中", "gaze_target": "画下"}
+
+
+def _shot(index, *, location, ff, lf, motion="前2秒：甲乙对峙", ff_desc="甲乙对峙", lf_desc="甲退后"):
+    return {"index": index, "location": location, "motion_desc": motion, "ff_desc": ff_desc,
+            "lf_desc": lf_desc, "prompt": "", "keyframes": [],
+            "frame_layouts": {"ff": ff, "lf": lf, "kfs": []}}
+
+
+def _chapter_one():
+    s1 = _shot(1, location="湾", ff=[_e("甲", props=["步摇"]), _e("乙")],
+               lf=[_e("甲", props=["步摇"]), _e("乙")])
+    s2 = _shot(2, location="湾", ff=[_e("甲"), _e("乙", props=["寒刃"])],
+               lf=[_e("甲", pose="仰卧", states=["气息全无"], props=[]),
+                   _e("乙", props=["寒刃"], states=["持刃"])],
+               motion="前2秒：步摇被甩落水中；2-4秒：甲倒地",
+               ff_desc="甲乙对峙", lf_desc="甲倒地，乙持寒刃")
+    return {"shots": [s1, s2]}
+
+
+def _handoff():
+    return export_handoff(_chapter_one(), chapter_index=1, revision="rev1", rule_fingerprint="fp1")
+
+
+# ---------------------------------------------------------------------------
+# 导出
+# ---------------------------------------------------------------------------
+def test_export_records_death_props_and_scene_tail_positive():
+    h = _handoff()
+    assert h["characters"]["甲"]["alive"] is False
+    assert h["characters"]["乙"]["alive"] is True
+    assert h["characters"]["乙"]["carried_props"] == ["寒刃"]
+    assert "步摇" in h["lost_props"] and "寒刃" not in h["lost_props"]
+    assert h["scene_tail"]["location"] == "湾"
+
+
+def test_export_rejects_empty_script_negative():
+    try:
+        export_handoff({"shots": []}, chapter_index=1, revision="r", rule_fingerprint="f")
+    except ValueError:
+        return
+    raise AssertionError("empty script must be rejected")
+
+
+# ---------------------------------------------------------------------------
+# 入场校验
+# ---------------------------------------------------------------------------
+def test_entry_continuing_chapter_passes_positive():
+    nxt = {"shots": [_shot(1, location="湾", ff=[_e("乙", props=["寒刃"])], lf=[_e("乙")])]}
+    assert check_entry(_handoff(), nxt) == []
+
+
+def test_entry_dead_character_on_screen_rejected_negative():
+    nxt = {"shots": [_shot(1, location="湾", ff=[_e("甲"), _e("乙")], lf=[_e("乙")])]}
+    problems = check_entry(_handoff(), nxt)
+    assert any("已故角色 甲" in p for p in problems)
+
+
+def test_entry_dead_character_in_flashback_allowed_positive():
+    nxt = {"shots": [_shot(1, location="湾", ff=[_e("甲")], lf=[_e("甲")],
+                           ff_desc="回忆中甲仍站立", motion="回忆里甲持刀")]}
+    assert not [p for p in check_entry(_handoff(), nxt) if "已故角色" in p]
+
+
+def test_entry_lost_prop_reappears_rejected_negative():
+    nxt = {"shots": [_shot(1, location="湾", ff=[_e("乙", props=["步摇"])], lf=[_e("乙")])]}
+    assert any("已失落道具 步摇" in p for p in check_entry(_handoff(), nxt))
+
+
+def test_entry_lost_prop_reacquired_allowed_positive():
+    nxt = {"shots": [_shot(1, location="湾", ff=[_e("乙", props=["步摇"])], lf=[_e("乙")],
+                           motion="乙弯腰拾起步摇")]}
+    assert not [p for p in check_entry(_handoff(), nxt) if "失落" in p]
+
+
+def test_entry_location_jump_without_marker_rejected_negative():
+    nxt = {"shots": [_shot(1, location="城门", ff=[_e("乙")], lf=[_e("乙")])]}
+    assert any("地点" in p for p in check_entry(_handoff(), nxt))
+
+
+def test_entry_location_jump_with_time_marker_allowed_positive():
+    nxt = {"shots": [_shot(1, location="城门", ff=[_e("乙")], lf=[_e("乙")],
+                           ff_desc="次日清晨，乙进城")]}
+    assert not [p for p in check_entry(_handoff(), nxt) if "地点" in p]
+
+
+def test_entry_wrong_schema_rejected_negative():
+    assert check_entry({"schema": "other"}, _chapter_one()) == ["handoff state missing or wrong schema"]
