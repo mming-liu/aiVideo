@@ -99,6 +99,13 @@ def _write_cache(path, key: str, plan: dict) -> str:
         return "%s: %s" % (type(exc).__name__, exc)
 
 
+def _with_kind(meter: dict, kind: str) -> dict:
+    """核验计量字典附上失败类别：`record`（核验未完成/协议错误）、`content`（核验完成但内容未过）、`ok`。"""
+    out = dict(meter or {})
+    out["verdict_kind"] = kind
+    return out
+
+
 def _attach_verification(plan, novel_text, *, model=None, deadline_monotonic=None,
                          verify=None, max_verifications=None):
     """轻量计划 → 原版 `VerificationController` → 记录 + 统一验收.
@@ -145,18 +152,103 @@ def _attach_verification(plan, novel_text, *, model=None, deadline_monotonic=Non
             problems = [{"code": str((record or {}).get("code") or "verification_failed"),
                          "path": "plan_verification",
                          "reason": str((record or {}).get("error") or "内容核验未通过")}]
-        return None, problems, controller.as_dict()
+        return None, problems, _with_kind(controller.as_dict(), "record")
 
     candidate = copy.deepcopy(plan)
     candidate["plan_verification"] = record
     block = candidate.get("lightweight_plan")
     if not isinstance(block, dict):
         return None, [{"code": "unified_identity_missing", "path": "lightweight_plan",
-                       "reason": "统一入口要求轻量计划身份块"}], controller.as_dict()
+                       "reason": "统一入口要求轻量计划身份块"}], _with_kind(controller.as_dict(), "record")
     # 不在身份块里写 `verified`：该块参与内容摘要，把核验状态写进去会让记录绑定
     # 摘要与候选摘要不一致。核验是否成立由 `plan_verification` 记录本身证明。
     problems = list(plan_acceptance_problems(candidate, novel_text) or [])
-    return (candidate if not problems else None), problems, controller.as_dict()
+    return (candidate if not problems else None), problems, _with_kind(
+        controller.as_dict(), "ok" if not problems else "content")
+
+
+#: 内容核验未通过时最多修订的轮数（每轮 1 次定向修订 + 1 次同源再核验）。
+MAX_REVISION_ROUNDS = 2
+
+
+class _RevisionBudget:
+    """`revise_plan_once` 所需的最小预算视图：只提供剩余时间与绝对截止（额度由核验控制器另计）。"""
+
+    def __init__(self, deadline_at):
+        self.deadline_at = deadline_at
+
+    def remaining_sec(self) -> float:
+        import time
+        if self.deadline_at is None:
+            return 300.0
+        return max(1.0, float(self.deadline_at) - time.monotonic())
+
+
+def _verdict_kind(meter, verified) -> str:
+    if verified is not None:
+        return "ok"
+    if isinstance(meter, dict) and meter.get("verdict_kind"):
+        return str(meter["verdict_kind"])
+    return "record"
+
+
+def _verify_with_revision(plan, novel_text, *, model=None, deadline_monotonic=None,
+                          verify=None, max_verifications=None, result=None,
+                          max_rounds: int = MAX_REVISION_ROUNDS, revise=None, attach=None):
+    """核验 → （仅内容未过时）有界定向修订 → 再核验。返回 `(verified, problems, meter)`。
+
+    - `record` 类失败（核验未完成/协议错误）：**0 次修订**，直接返回。
+    - `content` 类失败（核验完成、内容 verdict 未过）：最多 `max_rounds` 轮；每轮 1 次
+      `revise_plan_once`（只喂未通过项）+ 1 次同源再核验。
+    - 早停：修订未应用、修订后摘要不变、未通过项数不减、再核验转为 `record`、或超过截止。
+    - 逐轮记录写入 `result["revision_rounds"]`，失败时保留真实原因，不覆盖正式产物。
+    """
+    import time
+    from step01_script_gen.outline import revise_plan_once
+    from shared.content_verification import plan_digest_of
+    attach = attach or _attach_verification
+    revise = revise or revise_plan_once
+    rounds: list = []
+    if result is not None:
+        result["revision_rounds"] = rounds
+    kw = dict(model=model, deadline_monotonic=deadline_monotonic, verify=verify,
+              max_verifications=max_verifications)
+    verified, problems, meter = attach(plan, novel_text, **kw)
+    if verified is not None or _verdict_kind(meter, verified) != "content":
+        return verified, problems, meter
+    budget = _RevisionBudget(deadline_monotonic)
+    cur, cur_problems = plan, list(problems)
+    for number in range(1, max_rounds + 1):
+        rec = {"round": number, "problems_in": len(cur_problems)}
+        rounds.append(rec)
+        if deadline_monotonic is not None and time.monotonic() >= float(deadline_monotonic):
+            rec["stop"] = "deadline"
+            return None, cur_problems, meter
+        before_digest = plan_digest_of(cur)
+        out = revise(cur, cur_problems, budget, [], novel_text=novel_text, model=model)
+        rec["revise_kind"] = (out or {}).get("kind")
+        if (out or {}).get("kind") != "applied" or not isinstance((out or {}).get("plan"), dict):
+            rec["stop"] = "revise_not_applied"
+            return None, cur_problems, meter
+        new_plan = out["plan"]
+        if plan_digest_of(new_plan) == before_digest:
+            rec["stop"] = "no_change"
+            return None, cur_problems, meter
+        verified, new_problems, meter = attach(new_plan, novel_text, **kw)
+        rec["problems_out"] = len(new_problems or [])
+        rec["verdict_kind"] = _verdict_kind(meter, verified)
+        if verified is not None:
+            rec["stop"] = "verified"
+            return verified, new_problems, meter
+        if rec["verdict_kind"] != "content":
+            rec["stop"] = "record_failed"
+            return None, new_problems, meter
+        if len(new_problems or []) >= len(cur_problems):
+            rec["stop"] = "no_progress"
+            return None, new_problems, meter
+        cur, cur_problems = new_plan, list(new_problems or [])
+    rounds[-1]["stop"] = "max_rounds"
+    return None, cur_problems, meter
 
 
 def generate_unified_outline_result(
@@ -204,9 +296,9 @@ def generate_unified_outline_result(
 
     plan = result["plan"]
     if not isinstance(plan.get("plan_verification"), dict) or not plan.get("plan_verification"):
-        verified, problems, meter = _attach_verification(
+        verified, problems, meter = _verify_with_revision(
             plan, novel_text, model=model, deadline_monotonic=deadline,
-            verify=verify, max_verifications=max_verifications)
+            verify=verify, max_verifications=max_verifications, result=result)
         result["verification"] = meter
         if verified is None:
             result["plan"] = plan
