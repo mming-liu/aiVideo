@@ -91,7 +91,69 @@ def build_candidate(plan: dict, source_script: dict, edit_spec: dict) -> tuple[d
     if "hook" in edit_spec:
         result["hook"] = deepcopy(edit_spec["hook"])
     result.pop("timeline", None)
+    if "plan_migration" in edit_spec:
+        new_id, problems = _plan_migration(plan, source_script, edit_spec["plan_migration"], targets)
+        if problems:
+            return {}, problems
+        # 迁移通过：候选改为对新计划作声明；旧修订号不得带到新候选，由后续重算生成新修订号
+        result["plan_id"] = new_id
+        result.pop("script_revision", None)
     return result, []
+
+
+def _plan_migration(plan, source_script, migration, targets) -> tuple[str, list[dict]]:
+    """受验证的计划身份迁移（显式声明才启用；缺省时 build_candidate 保持原行为）.
+
+    返回 `(new_plan_id, problems)`。全部校验通过才返回新身份：
+      1. 声明本身合法，且源脚本的 `plan_id` 与声明的 `source_plan_id` 一致；
+      2. 源脚本携带的旧计划（`chapter_outline`）摘要与 `source_plan_sha256` 一致，
+         且旧计划的身份与 `plan_id` 一致——声明必须对应真实的旧计划；
+      3. 新计划的身份非空；
+      4. 每个镜头的 `plan_refs` 存在，且节拍、台词编号都落在**新**计划的范围内（不悬空）。
+    """
+    from step01_script_gen.plan_feasibility import coerce_ref_index, plan_identity
+
+    def bad(code, path, detail):
+        return "", [{"code": code, "field_path": path, "detail": detail}]
+
+    if not isinstance(migration, dict):
+        return bad("invalid_plan_migration", "plan_migration", "Expected object")
+    src_digest = migration.get("source_plan_sha256")
+    src_id = migration.get("source_plan_id")
+    if not isinstance(src_digest, str) or len(src_digest) != 64 or not isinstance(src_id, str) or not src_id.strip():
+        return bad("invalid_plan_migration", "plan_migration", "Missing source_plan_sha256 or source_plan_id")
+    if str(source_script.get("plan_id") or "") != src_id:
+        return bad("plan_migration_source_id_mismatch", "plan_migration.source_plan_id",
+                   "源脚本 plan_id 与声明不一致")
+    old_plan = source_script.get("chapter_outline")
+    if not isinstance(old_plan, dict) or object_digest(old_plan) != src_digest:
+        return bad("plan_migration_source_digest_mismatch", "plan_migration.source_plan_sha256",
+                   "源脚本携带的旧计划摘要与声明不符")
+    if plan_identity(old_plan) != src_id:
+        return bad("plan_migration_identity_mismatch", "plan_migration.source_plan_id",
+                   "旧计划的身份与源脚本 plan_id 不符")
+    new_id = plan_identity(plan)
+    if not new_id:
+        return bad("plan_identity_empty", "chapter_outline", "新计划身份为空，拒绝迁移")
+    beats = plan.get("shot_beats") or []
+    lines = plan.get("dialogue_lines") or []
+    problems = []
+    for n, shot in enumerate(targets):
+        refs = shot.get("plan_refs")
+        path = f"shots[{n}].plan_refs"
+        if not isinstance(refs, dict):
+            problems.append({"code": "plan_refs_missing", "field_path": path,
+                             "detail": "迁移要求每个镜头都有 plan_refs 声明"})
+            continue
+        for key, tag, limit in (("beats", "B", len(beats)), ("lines", "D", len(lines))):
+            for raw in refs.get(key) or []:
+                idx = coerce_ref_index(raw, tag)
+                if idx is None or idx < 1 or idx > limit:
+                    problems.append({"code": "plan_refs_out_of_range", "field_path": f"{path}.{key}",
+                                     "detail": f"{raw!r} 不在新计划范围内（共 {limit} 项）"})
+    if problems:
+        return "", problems
+    return new_id, []
 
 
 def finalize_candidate(candidate, finalize, strip_runtime):
