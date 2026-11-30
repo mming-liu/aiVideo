@@ -79,6 +79,24 @@ def test_addressee_left_subject_must_be_in_same_clause():
         assert speaker != "赵一", paragraph
 
 
+def test_omitted_subject_after_comma_inherits_previous_clause_speaker():
+    # 正例回归：「赵一皱眉，对钱二说道」是常见的省略主语句，前一分句主语仍应归属到赵一
+    speaker, _basis, status = _resolve("赵一皱眉，对钱二说道：“走吧。”")
+    assert (speaker, status) == ("赵一", "ok")
+
+
+def test_two_names_before_addressee_stay_ambiguous_even_after_comma():
+    speaker, _basis, status = _resolve("赵一和钱二相视一笑，对孙三说道：“开始吧。”")
+    assert (speaker, status) == ("", "ambiguous")
+
+
+def test_intermediate_non_cast_subject_does_not_inherit_speaker():
+    # 「店小二，对钱二」：紧挨标点的主语是店小二（非角色），不得继承更前面的赵一
+    speaker, _basis, status = _resolve("赵一推门而出，店小二，对钱二喊道：“留步！”")
+    assert status != "ok"
+    assert speaker != "赵一"
+
+
 def test_same_clause_subject_with_addressee_still_binds():
     speaker, _basis, status = _resolve("赵一朝钱二问道：“好了吗？”")
     assert (speaker, status) == ("赵一", "ok")
