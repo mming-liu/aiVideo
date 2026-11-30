@@ -1,0 +1,182 @@
+# -*- coding: utf-8 -*-
+"""台账采纳入口（计划阶段 2）：拒收判定、备份/恢复、拒收时零写入、回读失败自动恢复。
+
+全部使用匿名合成样本与 tmp_path 沙箱，零模型调用，不触碰真实 output/。
+"""
+from __future__ import annotations
+
+import copy
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from shared.quality_gate import ensure_script_revision  # noqa: E402
+from shared.shot_ledger import build_ledger  # noqa: E402
+from tools import production_context as pc  # noqa: E402
+
+FP = "fp-adopt-test-01"
+
+
+def _script():
+    return {"shots": [
+        {"index": i, "prompt": "镜%d动作" % i, "ff_desc": "首%d" % i, "lf_desc": "尾%d" % i,
+         "duration_sec": 5.0}
+        for i in (1, 2, 3)
+    ]}
+
+
+def _good(script=None, issues=None):
+    script = script or _script()
+    ledger = build_ledger(script, issues or [], rule_fingerprint=FP, audit_run="run-1")
+    quality = {"status": "PASS", "blocking": [], "rule_source_fingerprint": FP,
+               "script_revision": ensure_script_revision(script), "rule_version": "t"}
+    audit = {"status": "ok", "issues": [], "rule_source_fingerprint": FP,
+             "audit_scope": "final_after_deterministic_fixes", "shot_ledger": ledger}
+    return script, quality, audit
+
+
+# ---------------------------------------------------------------------------
+# 拒收判定（纯函数）
+# ---------------------------------------------------------------------------
+def test_candidate_clean_ledger_is_accepted_positive():
+    script, quality, audit = _good()
+    assert pc.check_candidate_for_adoption(script, quality, audit) == []
+
+
+def test_candidate_with_open_block_is_rejected_negative():
+    script, quality, audit = _good(issues=[{"severity": "visual_risk", "shot_id": 2, "code": "x"}])
+    problems = pc.check_candidate_for_adoption(script, quality, audit)
+    assert any("shot 2 is BLOCK" in p for p in problems)
+
+
+def test_candidate_with_hash_mismatch_is_rejected_negative():
+    script, quality, audit = _good()
+    tampered = copy.deepcopy(script)
+    tampered["shots"][0]["prompt"] = "偷改"
+    problems = pc.check_candidate_for_adoption(tampered, quality, audit)
+    assert any("content changed without re-audit" in p for p in problems)
+
+
+def test_candidate_with_failed_deterministic_gate_is_rejected_negative():
+    script, quality, audit = _good()
+    quality["status"] = "BLOCK"
+    quality["blocking"] = ["frame_presence_gap"]
+    problems = pc.check_candidate_for_adoption(script, quality, audit)
+    assert any("deterministic gate not PASS" in p for p in problems)
+
+
+def test_candidate_without_ledger_is_rejected_negative():
+    script, quality, audit = _good()
+    audit.pop("shot_ledger")
+    assert any("no shot ledger" in p for p in pc.check_candidate_for_adoption(script, quality, audit))
+
+
+def test_candidate_with_audit_not_ok_is_rejected_negative():
+    script, quality, audit = _good()
+    audit["status"] = "request_failed"
+    assert any("not ok" in p for p in pc.check_candidate_for_adoption(script, quality, audit))
+
+
+def test_candidate_with_revision_mismatch_is_rejected_negative():
+    script, quality, audit = _good()
+    quality["script_revision"] = "0" * 64
+    assert any("revision differs" in p for p in pc.check_candidate_for_adoption(script, quality, audit))
+
+
+def test_candidate_with_fingerprint_mismatch_is_rejected_negative():
+    script, quality, audit = _good()
+    audit["rule_source_fingerprint"] = "other"
+    assert any("fingerprint" in p for p in pc.check_candidate_for_adoption(script, quality, audit))
+
+
+# ---------------------------------------------------------------------------
+# 备份 / 恢复
+# ---------------------------------------------------------------------------
+def _formal_chapter(root: Path) -> Path:
+    ch = root / "novel" / "part_01" / "chapter_001"
+    ch.mkdir(parents=True)
+    for name in pc.ADOPT_BACKUP_FILES:
+        if name != "step01_publish_journal.json":
+            (ch / name).write_text("原始 %s\n" % name, encoding="utf-8")
+    # 入口会解析采纳凭据 JSON，测试夹具必须是合法 JSON
+    (ch / "step01_adoption.json").write_text(
+        json.dumps({"script_revision": "old", "formal_sha256": {}}, ensure_ascii=False), encoding="utf-8")
+    return ch
+
+
+def test_backup_then_restore_roundtrip_positive(tmp_path):
+    ch = _formal_chapter(tmp_path)
+    original = {p.name: p.read_bytes() for p in ch.iterdir() if p.is_file()}
+    backup = pc.backup_formal_chapter(ch, ch / "snapshots")
+    assert (backup / "backup_manifest.json").is_file()
+    for name in original:
+        (ch / name).write_text("被改坏\n", encoding="utf-8")
+    restored = pc.restore_formal_chapter(ch, backup)
+    assert "script_result.json" in restored
+    for name, data in original.items():
+        assert (ch / name).read_bytes() == data
+
+
+def test_restore_rejects_tampered_backup_negative(tmp_path):
+    ch = _formal_chapter(tmp_path)
+    backup = pc.backup_formal_chapter(ch, ch / "snapshots")
+    (backup / "script_result.json").write_text("坏备份", encoding="utf-8")
+    with pytest.raises(pc.ContextError, match="摘要不符"):
+        pc.restore_formal_chapter(ch, backup)
+
+
+# ---------------------------------------------------------------------------
+# 入口：拒收时零写入；回读失败时自动恢复
+# ---------------------------------------------------------------------------
+def _candidate(root: Path, script, audit) -> Path:
+    cand = root / "cand" / "novel" / "part_01" / "chapter_001"
+    cand.mkdir(parents=True)
+    (cand / "script_result.json").write_text(json.dumps(script, ensure_ascii=False), encoding="utf-8")
+    (cand / "step01_audit.json").write_text(json.dumps(audit, ensure_ascii=False), encoding="utf-8")
+    return cand
+
+
+def _receipt(ch: Path) -> dict:
+    return {"formal_chapter": str(ch), "script_revision": "old", "formal_sha256": {}}
+
+
+def test_rejected_candidate_writes_nothing_negative(tmp_path, monkeypatch):
+    ch = _formal_chapter(tmp_path)
+    before = {p.name: p.read_bytes() for p in ch.iterdir() if p.is_file()}
+    script, quality, audit = _good(issues=[{"severity": "visual_risk", "shot_id": 1, "code": "x"}])
+    cand = _candidate(tmp_path, script, audit)
+    monkeypatch.setattr(pc, "recompute_step01_quality", lambda receipt, **kw: quality)
+    with pytest.raises(pc.ContextError) as info:
+        pc.adopt_ledger_candidate(_receipt(ch), cand)
+    assert info.value.code == "ledger_adopt_rejected"
+    assert {p.name: p.read_bytes() for p in ch.iterdir() if p.is_file()} == before
+    assert not (ch / "snapshots").exists()  # 拒收发生在备份之前
+
+
+def test_readback_failure_restores_formal_chapter_negative(tmp_path, monkeypatch):
+    ch = _formal_chapter(tmp_path)
+    before = {p.name: p.read_bytes() for p in ch.iterdir() if p.is_file()}
+    script, quality, audit = _good()
+    cand = _candidate(tmp_path, script, audit)
+    monkeypatch.setattr(pc, "recompute_step01_quality", lambda receipt, **kw: quality)
+
+    def fake_publish(receipt, files, *, script_payload=None, label=""):
+        # 模拟发布成功但正式产物与门禁不一致：写入新稿，门禁回读必然失败
+        (ch / "script_result.json").write_text(json.dumps(script_payload, ensure_ascii=False), encoding="utf-8")
+        for name, text in files.items():
+            (ch / name).write_text(text, encoding="utf-8")
+        return list(files)
+
+    monkeypatch.setattr(pc, "apply_refreshed_gate", fake_publish)
+    with pytest.raises(pc.ContextError) as info:
+        pc.adopt_ledger_candidate(_receipt(ch), cand)
+    assert info.value.code == "ledger_adopt_readback_failed"
+    assert "已从备份恢复" in str(info.value)
+    assert {p.name: p.read_bytes() for p in ch.iterdir() if p.is_file() and p.parent == ch} == \
+        {k: v for k, v in before.items()}

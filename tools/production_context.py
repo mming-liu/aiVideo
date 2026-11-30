@@ -812,6 +812,168 @@ def apply_shot_patch(script: dict, patch: dict, shot_index: int) -> tuple:
     return after, {"shot_index": int(shot_index), "changed_fields": sorted(changes)}
 
 
+# ---------------------------------------------------------------------------
+# 台账采纳（计划阶段 2 · 跨章节通用的正式采纳入口，不借用单镜补丁通道）
+# ---------------------------------------------------------------------------
+# 只接受「镜头级台账」审计（`step01_audit.json` 含 `shot_ledger`）。拒收条件：
+#   · 审计 status 不是 ok / 缺台账；
+#   · 台账校验未通过（任一镜哈希不符、任一镜 BLOCK、整章级 blocking、镜头增删、指纹不符）；
+#   · 确定性质量门重算结果不是 PASS 或仍有 blocking；
+#   · 质量门 revision 与稿件重算 revision 不一致；
+#   · 审计/质量门指纹不一致；审计仍含 blocking 条目。
+# 通过后：备份正式产物 → 经 `PublishTransaction`（`apply_refreshed_gate`）原子替换 →
+# 回读 `require_semantic_gate` 与提交清单核验；回读失败则从备份恢复。
+ADOPT_SCHEMA = "production.ledger_adopt/1"
+ADOPT_BACKUP_FILES = ("script_result.json", "chapter_outline.cache.json",
+                      "step01_adoption.json", "step01_commit.json",
+                      "step01_quality.json", "step01_audit.json",
+                      "step01_publish_journal.json")
+
+
+def check_candidate_for_adoption(script: dict, quality: dict, audit: dict) -> list:
+    """采纳前拒收判定（纯函数，零模型调用）。返回问题列表，空表示可采纳."""
+    from shared.quality_gate import ensure_script_revision
+    from shared.shot_ledger import verify_ledger
+    problems: list = []
+    if not isinstance(audit, dict):
+        return ["semantic audit missing"]
+    if str(audit.get("status") or "").strip().lower() != "ok":
+        problems.append("semantic audit status is %r, not ok" % audit.get("status"))
+    ledger = audit.get("shot_ledger")
+    if ledger is None:
+        problems.append("semantic audit carries no shot ledger")
+    else:
+        problems += verify_ledger(
+            ledger, script, rule_fingerprint=str(quality.get("rule_source_fingerprint") or ""))
+    if str(quality.get("status") or "") != "PASS" or quality.get("blocking"):
+        problems.append("deterministic gate not PASS (status=%r blocking=%r)"
+                        % (quality.get("status"), quality.get("blocking")))
+    if str(quality.get("script_revision") or "") != ensure_script_revision(script):
+        problems.append("quality revision differs from recomputed script revision")
+    q_fp = str(quality.get("rule_source_fingerprint") or "")
+    if str(audit.get("rule_source_fingerprint") or "") != q_fp:
+        problems.append("audit fingerprint %r differs from quality fingerprint %r"
+                        % (audit.get("rule_source_fingerprint"), q_fp))
+    blocking_sev = ("hard", "visual_risk", "blocking")
+    open_items = [i for i in (audit.get("issues") or [])
+                  if str((i or {}).get("severity") or "").strip() in blocking_sev]
+    if open_items:
+        problems.append("semantic audit still lists %d blocking item(s)" % len(open_items))
+    return problems
+
+
+def backup_formal_chapter(ch: Path, backup_root: Path) -> Path:
+    """复制正式章的关键产物到带时间戳的备份目录，并写摘要清单（先于任何写入）."""
+    from shared.json_io import atomic_dump_json
+    stamp = _now().replace(":", "").replace("+", "_")
+    dest = Path(backup_root) / ("ledger_adopt_%s" % stamp)
+    dest.mkdir(parents=True, exist_ok=False)
+    import shutil
+    present = []
+    for name in ADOPT_BACKUP_FILES:
+        src = ch / name
+        if src.is_file():
+            shutil.copy2(src, dest / name)
+            present.append(name)
+    atomic_dump_json(dest / "backup_manifest.json", {
+        "schema": ADOPT_SCHEMA + ".backup", "chapter_dir": str(ch), "at": _now(),
+        "files": {n: _sha256_file(dest / n) for n in present}}, ensure_ascii=False, indent=2)
+    return dest
+
+
+def restore_formal_chapter(ch: Path, backup_dir: Path) -> list:
+    """从备份恢复正式章；逐文件核对摘要，任一不符即抛 ContextError."""
+    import shutil
+    manifest = json.loads((Path(backup_dir) / "backup_manifest.json").read_text(encoding="utf-8"))
+    for name, digest in (manifest.get("files") or {}).items():
+        shutil.copy2(Path(backup_dir) / name, ch / name)
+        if _sha256_file(ch / name) != digest:
+            raise ContextError("ledger_adopt_restore_mismatch", "恢复后摘要不符：%s" % name)
+    return sorted((manifest.get("files") or {}).keys())
+
+
+def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
+                           backup_root=None) -> dict:
+    """把通过台账校验的隔离候选正式采纳到 `receipt` 所指的正式章."""
+    import copy
+    from shared.json_io import atomic_dump_json
+    from shared.quality_gate import (build_step01_commit_manifest, ensure_script_revision,
+                                     require_semantic_gate, verify_step01_commit_manifest)
+    ch = Path(receipt["formal_chapter"])
+    cand = Path(candidate_dir).resolve()
+    script = json.loads((cand / "script_result.json").read_text(encoding="utf-8"))
+    audit = json.loads((cand / "step01_audit.json").read_text(encoding="utf-8"))
+    cand_receipt = copy.deepcopy(receipt)
+    cand_receipt["formal_chapter"] = str(cand)
+    cand_receipt["output_base_override"] = str(cand.parents[2])
+    quality = recompute_step01_quality(cand_receipt)
+    problems = check_candidate_for_adoption(script, quality, audit)
+    if problems:
+        raise ContextError("ledger_adopt_rejected",
+                           "候选未通过台账采纳校验：%s" % "; ".join(problems[:5]),
+                           problems=problems[:10])
+    backup = backup_formal_chapter(ch, backup_root or (ch / "snapshots"))
+    revision = ensure_script_revision(script, force=True)
+    staging = _staging_root() / _chapter_rel(ch)
+    staging.mkdir(parents=True, exist_ok=True)
+    atomic_dump_json(staging / "script_result.json", script, ensure_ascii=False, indent=2)
+    q_fp = str(quality.get("rule_source_fingerprint") or "")
+    out_audit = dict(audit)
+    out_audit["rule_source_fingerprint"] = q_fp
+    out_audit["duration_band"] = quality.get("duration_band")
+    out_audit["reverified_by"] = ADOPT_SCHEMA
+    out_audit["reverified_at"] = _now()
+    atomic_dump_json(staging / "step01_quality.json", quality, ensure_ascii=False, indent=2)
+    atomic_dump_json(staging / "step01_audit.json", out_audit, ensure_ascii=False, indent=2)
+    prev_manifest = {}
+    try:
+        prev_manifest = json.loads((ch / "step01_commit.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        prev_manifest = {}
+    manifest = build_step01_commit_manifest(
+        run_id=str(prev_manifest.get("run_id") or ""), created_at=_now(), revision=revision,
+        rule_source_fingerprint=q_fp, rule_version=str(quality.get("rule_version") or ""),
+        audit_scope=str(out_audit.get("audit_scope") or ""), chapter_dir=staging,
+        status="COMMITTED", blocking=[], detail="ledger adopt (stage-2 shot ledger)",
+        prompt_source_fingerprint=str(prev_manifest.get("prompt_source_fingerprint") or ""),
+        audit_status="ok")
+    atomic_dump_json(staging / "step01_commit.json", manifest, ensure_ascii=False, indent=2)
+    adoption = json.loads((ch / "step01_adoption.json").read_text(encoding="utf-8"))
+    adoption["script_revision"] = revision
+    formal = dict(adoption.get("formal_sha256") or {})
+    # 采纳凭据自身不入哈希（它在哈希算完后才生成），口径与单镜补丁一致
+    for name in ("script_result.json", "step01_quality.json",
+                 "step01_audit.json", "step01_commit.json"):
+        formal[name] = _sha256_file(staging / name)
+    adoption["formal_sha256"] = formal
+    adoption["gate_refresh"] = {
+        "schema": ADOPT_SCHEMA, "at": _now(), "from_fingerprint": None,
+        "to_fingerprint": q_fp, "script_sha256": _sha256_file(staging / "script_result.json"),
+        "script_revision": revision, "duration_band": quality.get("duration_band"),
+        "backup": str(backup), "model_sends": 0,
+    }
+    atomic_dump_json(staging / "step01_adoption.json", adoption, ensure_ascii=False, indent=2)
+    files = {name: (staging / name).read_text(encoding="utf-8") for name in REFRESH_ARTIFACTS}
+    apply_refreshed_gate(receipt, files, script_payload=script, label="ledger_adopt")
+    try:
+        # 回读 1：正式产物摘要与采纳凭据一致
+        published = json.loads((ch / "step01_adoption.json").read_text(encoding="utf-8"))
+        for name, digest in (published.get("formal_sha256") or {}).items():
+            if _sha256_file(ch / name) != digest:
+                raise ContextError("ledger_adopt_readback_failed", "摘要不符：%s" % name)
+        # 回读 2：门禁与提交清单
+        formal_script = json.loads((ch / "script_result.json").read_text(encoding="utf-8"))
+        require_semantic_gate(ch / "step01_quality.json", ch / "step01_audit.json", formal_script)
+        verify_step01_commit_manifest(ch, formal_script)
+    except Exception as exc:
+        restored = restore_formal_chapter(ch, backup)
+        raise ContextError("ledger_adopt_readback_failed",
+                           "正式回读失败，已从备份恢复（%d 个文件）：%s" % (len(restored), exc)) from exc
+    return {"schema": ADOPT_SCHEMA, "ok": True, "formal_chapter": str(ch),
+            "script_revision": revision, "backup": str(backup),
+            "written": ["script_result.json"] + list(REFRESH_ARTIFACTS), "model_sends": 0}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="从 step01 采纳凭据建立后续运行上下文")
     ap.add_argument("--receipt", required=True, help="step01_adoption.json 路径")
@@ -827,6 +989,8 @@ def main(argv=None) -> int:
                     help="零模型调用重签 step01 门禁（重建 quality/audit/commit/adoption）")
     ap.add_argument("--print-refresh", action="store_true",
                     help="配合 --refresh-gate：只把四份产物 JSON 打到 stdout，由上层落盘")
+    ap.add_argument("--adopt-candidate", default=None, metavar="DIR",
+                    help="台账采纳：把通过镜头台账校验的隔离候选目录正式采纳到本章（备份→原子替换→回读）")
     ap.add_argument("--novel-file", default=None,
                     help="重签时读取的原文文件（默认沿用 step01 入口的默认小说路径）")
     ap.add_argument("--apply-shot-patch", default=None, metavar="PATCH",
@@ -856,6 +1020,10 @@ def main(argv=None) -> int:
             if got != args.expect_chapter:
                 raise ContextError("chapter_request_mismatch",
                                    "请求第 %d 章，凭据是第 %d 章" % (args.expect_chapter, got))
+        if args.adopt_candidate:
+            result = adopt_ledger_candidate(receipt, args.adopt_candidate, novel_file=args.novel_file)
+            _print_json(result)
+            return 0
         if args.apply_shot_patch:
             if args.shot is None:
                 raise ContextError("shot_patch_shot_missing", "--apply-shot-patch 需要 --shot")
