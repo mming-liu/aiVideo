@@ -213,3 +213,101 @@ def test_audit_effort_env_is_honored_and_restored(tmp_path, monkeypatch):
     _payload = _json.loads((tmp_path / "out.json").read_text(encoding="utf-8"))
     assert _payload["audit_reasoning_effort"] == "none"
     assert (tmp_path / "frozen.audit.none.json").exists() is False  # 显式 --out 优先
+
+
+# ---------------------------------------------------------------------------
+# `--ledger`：候选审计产物（台账采纳链路，2026-12-01）
+# ---------------------------------------------------------------------------
+def _candidate_script_dir(tmp_path):
+    import json as _json
+    cand = tmp_path / "cand" / "novel" / "part_01" / "chapter_001"
+    cand.mkdir(parents=True)
+    script = {"shots": [{"index": 1, "prompt": "p1"},
+                        {"index": 2, "prompt": "p2"}]}
+    (cand / "script_result.json").write_text(
+        _json.dumps(script, ensure_ascii=False), encoding="utf-8")
+    return cand
+
+
+def test_parse_args_ledger_flag_positive():
+    _args = rfa._parse_args(["--ledger", "--script", "x.json", "--out", "y.json"])
+    assert _args.ledger is True
+
+
+def test_attach_ledger_registers_pass_and_block_positive(monkeypatch):
+    import shared.shot_ledger as sl
+    monkeypatch.setattr(sl, "current_semantic_identity",
+                        lambda: {"audit_prompt_version": "v1",
+                                 "audit_sources": {"a.py": "d"}})
+    script = {"shots": [{"index": 1, "prompt": "p1"},
+                        {"index": 2, "prompt": "p2"}]}
+    payload = {"status": "ok",
+               "issues": [{"severity": "visual_risk", "shot_id": "2", "code": "x"}]}
+    rfa.attach_audit_ledger(payload, script)
+    ledger = payload["shot_ledger"]
+    assert ledger["schema"] == sl.LEDGER_SCHEMA
+    assert ledger["shots"]["1"]["status"] == "PASS"
+    assert ledger["shots"]["2"]["status"] == "BLOCK"
+    assert ledger["semantic_hash"] and ledger["context_hash"]
+    assert payload["ledger_problems"] == ["shot 2 is BLOCK"]
+
+
+def test_ledger_mode_writes_candidate_audit_without_diagnostic_markers_positive(
+        tmp_path, monkeypatch):
+    """台账模式：复用生产审计函数，产物不含诊断标记/raw_response，带可采纳台账。"""
+    import json as _json
+    import shared.shot_ledger as sl
+    import step01_script_gen.orchestrator.final_audit as fa
+
+    monkeypatch.setattr(rfa, "ROOT", tmp_path)
+    monkeypatch.setattr(rfa, "_read_raw_chapter", lambda *a, **k: "原文")
+    monkeypatch.setattr(rfa, "_final_audit_focus", lambda *a, **k: [])
+    monkeypatch.setattr(sl, "current_semantic_identity",
+                        lambda: {"audit_prompt_version": "v1",
+                                 "audit_sources": {"a.py": "d"}})
+    cand = _candidate_script_dir(tmp_path)
+    seen = {}
+
+    def _fake_run(script_, novel, plan, *, model=None, focus=None, run_id=""):
+        seen["run_id"] = run_id
+        return {"status": "ok", "issues": [],
+                "input_revision": "rev-cand",
+                "rule_source_fingerprint": rfa.RULE_SOURCE_FINGERPRINT,
+                "audit_scope": rfa.STEP01_AUDIT_SCOPE,
+                "audit_prompt_version": "v1", "usage": {"output_tokens": 1}}
+
+    monkeypatch.setattr(fa, "_run_final_semantic_audit", _fake_run)
+    out = cand / "step01_audit.json"
+    rc = rfa.main(["--script", str(cand / "script_result.json"),
+                   "--out", str(out), "--ledger"])
+    assert rc == 0
+    payload = _json.loads(out.read_text(encoding="utf-8"))
+    assert seen["run_id"] == "run_step01_final_audit"
+    assert "diagnostic" not in payload and "raw_response" not in payload
+    assert payload["status"] == "ok"
+    assert payload["shot_ledger"]["shots"]["1"]["status"] == "PASS"
+    assert payload["shot_ledger"]["shots"]["2"]["status"] == "PASS"
+    assert payload["ledger_problems"] == []
+
+
+def test_ledger_mode_fail_closed_guards_negative(tmp_path, monkeypatch, capsys):
+    """正式稿 / 缺 --out / --out 不同目录 / 多次运行 → 全部在模型调用前拒收。"""
+    monkeypatch.setattr(rfa, "ROOT", tmp_path)
+    cand = _candidate_script_dir(tmp_path)
+    _sp = str(cand / "script_result.json")
+
+    assert rfa.main(["--ledger"]) == 2
+    assert "ledger_mode_requires_candidate" in capsys.readouterr().out
+
+    assert rfa.main(["--script", _sp, "--ledger"]) == 2
+    assert "ledger_mode_requires_out" in capsys.readouterr().out
+
+    _elsewhere = tmp_path / "elsewhere" / "step01_audit.json"
+    assert rfa.main(["--script", _sp, "--out", str(_elsewhere), "--ledger"]) == 2
+    assert "ledger_mode_out_not_beside_script" in capsys.readouterr().out
+
+    assert rfa.main(["--script", _sp, "--out", str(cand / "step01_audit.json"),
+                     "--ledger", "--repeat", "2"]) == 2
+    assert "ledger_mode_single_run" in capsys.readouterr().out
+    assert not (cand / "step01_audit.json").exists()
+

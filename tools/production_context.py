@@ -493,7 +493,7 @@ def build_refreshed_gate(receipt: dict, *, novel_file: "str | None" = None) -> d
     _root, staging, script = staged
     ch = Path(receipt["formal_chapter"])
     quality = recompute_step01_quality(receipt, novel_file=novel_file, staged=staged)
-    from shared.quality_gate import (QualityGateError, build_step01_commit_manifest,
+    from shared.quality_gate import (build_step01_commit_manifest,
                                      ensure_script_revision, sha1_file)
     revision = ensure_script_revision(script)
     if quality.get("status") != "PASS" or quality.get("blocking"):
@@ -830,6 +830,20 @@ ADOPT_BACKUP_FILES = ("script_result.json", "chapter_outline.cache.json",
                       "step01_publish_journal.json")
 
 
+def _candidate_output_base(candidate_dir) -> str:
+    """候选目录的 output 根：候选必须落在 `<output_base>/<novel>/<part>/<chapter>`.
+
+    质量门重算需要临时根与正式章同构（`_chapter_rel`）；层级不足时直接拒收，
+    不靠 IndexError 或猜测目录。
+    """
+    cand = Path(candidate_dir).resolve()
+    if len(cand.parents) < 3:
+        raise ContextError("candidate_layout_invalid",
+                           "候选目录层级不足（期望 <base>/<novel>/<part>/<chapter>）：%s"
+                           % cand)
+    return str(cand.parents[2])
+
+
 def check_candidate_for_adoption(script: dict, quality: dict, audit: dict) -> list:
     """采纳前拒收判定（纯函数，零模型调用）。返回问题列表，空表示可采纳."""
     from shared.quality_gate import ensure_script_revision
@@ -861,6 +875,56 @@ def check_candidate_for_adoption(script: dict, quality: dict, audit: dict) -> li
     if open_items:
         problems.append("semantic audit still lists %d blocking item(s)" % len(open_items))
     return problems
+
+
+PRECHECK_SCHEMA = "production.ledger_adopt_precheck/1"
+
+
+def precheck_adoption_candidate(receipt: dict, candidate_dir, *, novel_file=None) -> dict:
+    """只读预检：候选当前是否满足台账采纳条件（零模型、正式章零写入）.
+
+    判据与 ``--adopt-candidate`` **同源**：质量门重算走
+    :func:`recompute_step01_quality`，拒收判定走 :func:`check_candidate_for_adoption`。
+    预检只负责把"采纳会被拒"提前暴露在写正式产物之前；它不产生任何正式写入，
+    也不改变候选目录。
+    """
+    import copy
+
+    ch = Path(receipt["formal_chapter"])
+    cand = Path(candidate_dir).resolve()
+    script = json.loads((cand / "script_result.json").read_text(encoding="utf-8"))
+    audit = json.loads((cand / "step01_audit.json").read_text(encoding="utf-8"))
+    cand_receipt = copy.deepcopy(receipt)
+    cand_receipt["formal_chapter"] = str(cand)
+    cand_receipt["output_base_override"] = _candidate_output_base(cand)
+    quality = recompute_step01_quality(cand_receipt, novel_file=novel_file)
+    problems = check_candidate_for_adoption(script, quality, audit)
+    ledger = audit.get("shot_ledger") if isinstance(audit, dict) else None
+    blocking_sev = ("hard", "visual_risk", "blocking")
+    blocking = [i for i in ((audit.get("issues") or []) if isinstance(audit, dict) else [])
+                if str((i or {}).get("severity") or "").strip() in blocking_sev]
+    from shared.quality_gate import ensure_script_revision
+    return {
+        "schema": PRECHECK_SCHEMA,
+        "ok": not problems,
+        "formal_chapter": str(ch),
+        "candidate": str(cand),
+        "script_revision": ensure_script_revision(script),
+        "quality": {k: quality.get(k) for k in ("status", "blocking",
+                                                "rule_source_fingerprint",
+                                                "script_revision")},
+        "audit": {
+            "status": audit.get("status") if isinstance(audit, dict) else None,
+            "has_shot_ledger": isinstance(ledger, dict),
+            "semantic_hash": (ledger or {}).get("semantic_hash")
+            if isinstance(ledger, dict) else None,
+            "has_context_hash": bool((ledger or {}).get("context_hash"))
+            if isinstance(ledger, dict) else False,
+            "blocking_issue_count": len(blocking),
+        },
+        "problems": problems,
+        "model_sends": 0,
+    }
 
 
 def backup_formal_chapter(ch: Path, backup_root: Path) -> Path:
@@ -906,7 +970,7 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
     audit = json.loads((cand / "step01_audit.json").read_text(encoding="utf-8"))
     cand_receipt = copy.deepcopy(receipt)
     cand_receipt["formal_chapter"] = str(cand)
-    cand_receipt["output_base_override"] = str(cand.parents[2])
+    cand_receipt["output_base_override"] = _candidate_output_base(cand)
     quality = recompute_step01_quality(cand_receipt, novel_file=novel_file)
     problems = check_candidate_for_adoption(script, quality, audit)
     if problems:
@@ -1049,6 +1113,8 @@ def main(argv=None) -> int:
                     help="只读：用上一章交接状态校验本章开篇（零模型调用，不写文件）")
     ap.add_argument("--adopt-candidate", default=None, metavar="DIR",
                     help="台账采纳：把通过镜头台账校验的隔离候选目录正式采纳到本章（备份→原子替换→回读）")
+    ap.add_argument("--precheck-candidate", default=None, metavar="DIR",
+                    help="只读预检：候选是否满足台账采纳条件（零模型；判据与 --adopt-candidate 同源）")
     ap.add_argument("--novel-file", default=None,
                     help="重签时读取的原文文件（默认沿用 step01 入口的默认小说路径）")
     ap.add_argument("--apply-shot-patch", default=None, metavar="PATCH",
@@ -1085,6 +1151,11 @@ def main(argv=None) -> int:
             result = check_handoff_entry(receipt, args.check_handoff)
             _print_json(result)
             return 0
+        if args.precheck_candidate:
+            result = precheck_adoption_candidate(receipt, args.precheck_candidate,
+                                                 novel_file=args.novel_file)
+            _print_json(result)
+            return 0 if result.get("ok") else 1
         if args.adopt_candidate:
             result = adopt_ledger_candidate(receipt, args.adopt_candidate, novel_file=args.novel_file)
             _print_json(result)

@@ -32,6 +32,25 @@ final semantic audit 由 `step01_script_gen/main.py::_commit_step01_outputs()`
 终稿 → 提交点 BLOCK。现在默认写 `diag/` 子目录（glob 非递归 → 彻底隔离）。
 ⚠️ `--out` 仍可指向任何位置，所以生产侧另有一道「非分镜稿不得进候选池」的护栏
 （`step01_script_gen.main._non_script_snapshot_reason`）——两层都要在。
+
+## `--ledger`：候选审计产物（台账采纳链路，2026-12-01）
+
+    python tools/run_step01_final_audit.py \
+        --script <候选目录>/script_result.json \
+        --out <候选目录>/step01_audit.json --ledger
+
+调用**生产同一个** `_run_final_semantic_audit`（同一请求、同一预审门与预算），
+再按 `shared/shot_ledger.py` 构建镜头级台账（章级 `context_hash` +
+**审计侧**语义身份，与生成/修复提示词解耦）。产物供
+`tools/production_context.py --precheck-candidate` / `--adopt-candidate` 消费，
+替代此前每轮在 `.tmp` 手搓的"审计→建台账"脚本。
+
+硬约束（fail-closed）：
+  · 只允许非正式稿（正式产物必须由生产提交点生成）；
+  · 必须显式 `--out`，且与 `--script` 同目录（候选审计必须贴着候选稿）；
+  · 只跑一次（`--repeat` > 1 / `--compare` 不适用于台账模式）；
+  · 台账模式关闭影子裁决落盘（`STEP01_AUDIT_ADJUDICATION=0`），
+    避免在正式章目录留下诊断文件。
 """
 from __future__ import annotations
 
@@ -182,6 +201,56 @@ def repair_target_report(payload: dict, script: dict) -> list:
     return _audit_repair_target_problems(payload, _shots_by_id)
 
 
+# ---------------------------------------------------------------------------
+# `--ledger`：候选审计产物（台账采纳链路）
+# ---------------------------------------------------------------------------
+def attach_audit_ledger(payload: dict, script: dict) -> dict:
+    """为审计 payload 构建镜头级台账（章级上下文身份 + 审计侧语义身份）.
+
+    复用 `shared/shot_ledger.py` 的同一实现（`build_ledger` / `verify_ledger`）：
+    台账只在**审计口径**变化时失效，生成/修复提示词变化不影响它
+    （见 `shot_ledger.SEMANTIC_AUDIT_SOURCES`）。
+    """
+    from shared.shot_ledger import (build_ledger, current_semantic_identity,
+                                    verify_ledger)
+    identity = current_semantic_identity()
+    ledger = build_ledger(script, payload.get("issues") or [],
+                          rule_fingerprint=RULE_SOURCE_FINGERPRINT,
+                          audit_run="run_step01_final_audit",
+                          semantic_identity=identity)
+    payload["shot_ledger"] = ledger
+    payload["ledger_problems"] = verify_ledger(
+        ledger, script, rule_fingerprint=RULE_SOURCE_FINGERPRINT,
+        semantic_identity=identity)
+    return payload
+
+
+def _run_ledger_audit(out_path: Path, novel_text: str, plan: dict, script: dict,
+                      audit_focus, run_id: str) -> dict:
+    """跑一次**生产同源**的 final audit，并落成候选审计产物（含台账）.
+
+    直接复用 `orchestrator.final_audit._run_final_semantic_audit`（与生产提交点
+    同一请求、同一预审门、同一预算口径），不再复制一份请求拼装。
+    影子裁决落盘关闭：台账模式的产物在候选目录，不应往正式章目录写诊断文件。
+    """
+    from step01_script_gen.orchestrator.final_audit import _run_final_semantic_audit
+
+    _prev = os.environ.get("STEP01_AUDIT_ADJUDICATION")
+    os.environ["STEP01_AUDIT_ADJUDICATION"] = "0"
+    try:
+        payload = _run_final_semantic_audit(script, novel_text, plan, model=None,
+                                            focus=audit_focus, run_id=run_id)
+    finally:
+        if _prev is None:
+            os.environ.pop("STEP01_AUDIT_ADJUDICATION", None)
+        else:
+            os.environ["STEP01_AUDIT_ADJUDICATION"] = _prev
+    if str(payload.get("status") or "").strip().lower() == "ok":
+        attach_audit_ledger(payload, script)
+    atomic_dump_json(out_path, payload, ensure_ascii=False, indent=2)
+    return payload
+
+
 def _parse_args(argv=None) -> argparse.Namespace:
     _p = argparse.ArgumentParser(
         description="Step01 final semantic audit（生产补审计 / 安全诊断两用）")
@@ -202,6 +271,10 @@ def _parse_args(argv=None) -> argparse.Namespace:
                     help="审计思考档位（none/minimal/low/medium/high/，仅本次运行；"
                          "不设 = 沿用 provider 全局 DEEPSEEK_REASONING_EFFORT）。"
                          "用于「固定输入 × 不同 effort × 重复运行」的稳定性实验")
+    _p.add_argument("--ledger", action="store_true",
+                    help="候选审计产物模式：构建镜头级台账（章级 context_hash + 审计侧"
+                         "语义身份），供 production_context --precheck-candidate / "
+                         "--adopt-candidate 消费。只允许非正式稿 + 显式 --out 同目录")
     return _p.parse_args(argv)
 
 
@@ -260,6 +333,27 @@ def main(argv=None) -> int:
     # 会互相覆盖（同一 revision 多次运行本来就会重名）。
     # v6.124.2：默认位置统一走 `diag_out_base()`（`diag/` 子目录）——两条分支
     # 各写一遍路径正是「改一处漏一处」的温床。
+    ledger_mode = bool(getattr(args, "ledger", False))
+    if ledger_mode:
+        # 候选审计产物的三条硬约束必须在**任何模型调用/写盘之前**拒收
+        def _reject(code: str, message: str) -> int:
+            print(json.dumps({"schema": "step01.final_audit.rejected/1",
+                              "ok": False, "code": code, "message": message},
+                             ensure_ascii=False))
+            return 2
+
+        if script_path.resolve() == official_script.resolve():
+            return _reject("ledger_mode_requires_candidate",
+                           "--ledger 只允许非正式稿（正式产物必须由生产提交点生成）")
+        if not args.out:
+            return _reject("ledger_mode_requires_out",
+                           "--ledger 必须显式 --out <候选目录>/step01_audit.json")
+        if Path(args.out).resolve().parent != script_path.resolve().parent:
+            return _reject("ledger_mode_out_not_beside_script",
+                           "--ledger 的 --out 必须与 --script 同目录（候选审计贴着候选稿）")
+        if args.repeat != 1 or args.compare:
+            return _reject("ledger_mode_single_run",
+                           "--ledger 只跑一次（--repeat/--compare 不适用于台账模式）")
     _out_arg = args.out
     if not _out_arg and args.effort and script_path.resolve() != official_script.resolve():
         _out_arg = str(diag_out_base(script_path, args.effort))
@@ -284,7 +378,7 @@ def main(argv=None) -> int:
         "audit_scope": STEP01_AUDIT_SCOPE,
         "script_path": str(script_path),
     }
-    if not is_official:
+    if not is_official and not ledger_mode:
         # 诊断标记（机器可读）：与生产审计产物区分，避免被当成正式结论复用
         metadata.update({
             "diagnostic": True,
@@ -301,6 +395,29 @@ def main(argv=None) -> int:
     _effort_used = (os.getenv("AUDIT_REASONING_EFFORT") or "").strip() or "(provider 默认)"
     metadata["audit_reasoning_effort"] = _effort_used
     try:
+        if ledger_mode:
+            payload = _run_ledger_audit(out_base, novel_text, plan, script,
+                                        audit_focus, run_id="run_step01_final_audit")
+            _blocked = [k for k, v in
+                        ((payload.get("shot_ledger") or {}).get("shots") or {}).items()
+                        if str((v or {}).get("status") or "") != "PASS"]
+            _problems = list(payload.get("ledger_problems") or [])
+            print(json.dumps({
+                "path": str(out_base),
+                "status": payload.get("status"),
+                "issues": len(payload.get("issues") or []),
+                "blocking": _count_blocking(payload.get("issues") or []),
+                "blocked_shots": _blocked,
+                "ledger_problems": _problems,
+                "revision": payload.get("input_revision"),
+                "prompt_version": payload.get("audit_prompt_version"),
+                "effort": _effort_used,
+                "usage": payload.get("usage") or {},
+                "error": payload.get("error") or "",
+            }, ensure_ascii=False))
+            _ok = (str(payload.get("status") or "").strip().lower() == "ok"
+                   and not _problems and not _blocked)
+            return 0 if _ok else 2
         results = _run_audits(_out_paths, novel_text, plan, script, metadata,
                               audit_focus)
     finally:

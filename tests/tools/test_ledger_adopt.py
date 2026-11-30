@@ -224,3 +224,72 @@ def test_novel_file_is_passed_to_candidate_recompute_positive(tmp_path, monkeypa
     with pytest.raises(pc.ContextError):
         pc.adopt_ledger_candidate(_receipt(ch), cand, novel_file="/novel/custom.txt")
     assert seen.get("novel_file") == "/novel/custom.txt"
+
+
+# ---------------------------------------------------------------------------
+# --precheck-candidate：只读预检（判据与 --adopt-candidate 同源）
+# ---------------------------------------------------------------------------
+def test_precheck_clean_candidate_passes_positive(tmp_path, monkeypatch):
+    ch = _formal_chapter(tmp_path)
+    script, quality, audit = _good()
+    cand = _candidate(tmp_path, script, audit)
+    monkeypatch.setattr(pc, "recompute_step01_quality", lambda receipt, **kw: quality)
+    result = pc.precheck_adoption_candidate(_receipt(ch), cand)
+    assert result["schema"] == pc.PRECHECK_SCHEMA
+    assert result["ok"] is True
+    assert result["problems"] == []
+    assert result["audit"]["has_shot_ledger"] is True
+    assert result["audit"]["semantic_hash"] == audit["shot_ledger"]["semantic_hash"]
+    assert result["audit"]["blocking_issue_count"] == 0
+    assert result["model_sends"] == 0
+
+
+def test_precheck_blocked_candidate_is_rejected_negative(tmp_path, monkeypatch):
+    ch = _formal_chapter(tmp_path)
+    script, quality, audit = _good(
+        issues=[{"severity": "visual_risk", "shot_id": 2, "code": "x"}])
+    audit["issues"] = [{"severity": "visual_risk", "shot_id": 2, "code": "x"}]
+    cand = _candidate(tmp_path, script, audit)
+    monkeypatch.setattr(pc, "recompute_step01_quality", lambda receipt, **kw: quality)
+    result = pc.precheck_adoption_candidate(_receipt(ch), cand)
+    assert result["ok"] is False
+    assert any("shot 2 is BLOCK" in p for p in result["problems"])
+    assert result["audit"]["blocking_issue_count"] == 1
+
+
+def test_precheck_writes_nothing_positive(tmp_path, monkeypatch):
+    """预检必须正式章零写入、候选目录零写入（它只读）。"""
+    ch = _formal_chapter(tmp_path)
+    script, quality, audit = _good()
+    cand = _candidate(tmp_path, script, audit)
+    monkeypatch.setattr(pc, "recompute_step01_quality", lambda receipt, **kw: quality)
+    before_formal = {p.name: p.read_bytes() for p in ch.iterdir() if p.is_file()}
+    before_cand = {p.name: p.read_bytes() for p in cand.iterdir() if p.is_file()}
+    pc.precheck_adoption_candidate(_receipt(ch), cand)
+    assert {p.name: p.read_bytes() for p in ch.iterdir() if p.is_file()} == before_formal
+    assert {p.name: p.read_bytes() for p in cand.iterdir() if p.is_file()} == before_cand
+    assert not (ch / "snapshots").exists()
+
+
+def test_precheck_entry_exit_code_matches_verdict(tmp_path, monkeypatch):
+    """入口：通过返回 0，拒收返回 1（与 adopt 的 2=环境/凭据错误区分）。"""
+    ch = _formal_chapter(tmp_path)
+    receipt = {"schema": pc.RECEIPT_SCHEMA, "status": "adopted_and_verified",
+               "formal_chapter": str(ch), "output_base_override": str(ch.parent),
+               "script_revision": "old", "scope": {"chapter": 1},
+               "formal_sha256": {"script_result.json": "x"}}
+    monkeypatch.setattr(pc, "load_receipt", lambda p: dict(receipt))
+    receipt_path = str(ch / "step01_adoption.json")
+
+    script, quality, audit = _good()
+    cand = _candidate(tmp_path, script, audit)
+    monkeypatch.setattr(pc, "recompute_step01_quality", lambda receipt, **kw: quality)
+    assert pc.main(["--receipt", receipt_path, "--precheck-candidate", str(cand)]) == 0
+
+    blocked_script, blocked_quality, blocked_audit = _good(
+        issues=[{"severity": "hard", "shot_id": 1, "code": "y"}])
+    blocked_cand = _candidate(tmp_path / "blocked", blocked_script, blocked_audit)
+    monkeypatch.setattr(pc, "recompute_step01_quality",
+                        lambda receipt, **kw: blocked_quality)
+    assert pc.main(["--receipt", receipt_path,
+                    "--precheck-candidate", str(blocked_cand)]) == 1
