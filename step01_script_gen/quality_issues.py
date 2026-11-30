@@ -142,7 +142,7 @@ _STEP01_VIMAX_BRIDGE_SYMBOLS = (
 def _module_ast_digest(module_path) -> bytes:
     """整文件 **AST 归一化**摘要：免疫注释、空行、CRLF/LF 与行尾空白差异.
 
-    保留 `ast.dump(include_attributes=False)` 里的一切逻辑结构、常量、正则与词表；
+    保留规范 AST（`_canonical_ast_text`）里的一切逻辑结构、常量、正则与词表；
     **docstring 属于字符串字面量，会被保留**（保守口径：改文档字符串也算判定源码变了）。
     文件缺失/不可解析返回固定标记（删除即变更），不静默沿用旧值；
     标记不含路径，保证同一内容在不同机器/目录下算出同一摘要。
@@ -157,7 +157,33 @@ def _module_ast_digest(module_path) -> bytes:
         tree = ast.parse(source)
     except (OSError, SyntaxError, UnicodeDecodeError):
         return b"<unreadable>"
-    return hashlib.sha256(ast.dump(tree, include_attributes=False).encode("utf-8")).digest()
+    return hashlib.sha256(_canonical_ast_text(tree).encode("utf-8")).digest()
+
+
+def _canonical_ast_text(node) -> str:
+    """跨 Python 版本稳定的 AST 规范文本（2026-11-30 方案 A）.
+
+    不用 `ast.dump`：其输出随解释器版本变化（3.13 起省略默认空字段），同一棵代码树在
+    3.11 / 3.12 / 3.14 下会得到不同指纹。这里统一：节点类名 + 非空字段（字段值为 None 或
+    空列表时省略；`Constant` 字面量总是输出，含 None），字面量带类型名。金值测试
+    `tests/step01_script_gen/test_rule_fingerprint_canonical.py` 锁定跨版本一致的结果。
+    """
+    import ast
+
+    if isinstance(node, ast.Constant):
+        # 字面量必须总是输出（包括 None）：通用的“跳过 None 字段”会把 `Constant(None)` 抹成 `(Constant)`
+        return f"Constant:{type(node.value).__name__}:{node.value!r}"
+    if isinstance(node, ast.AST):
+        parts = [type(node).__name__]
+        for field in node._fields:
+            value = getattr(node, field, None)
+            if value is None or value == []:
+                continue
+            parts.append(f"{field}={_canonical_ast_text(value)}")
+        return "(" + ",".join(parts) + ")"
+    if isinstance(node, list):
+        return "[" + ",".join(_canonical_ast_text(x) for x in node) + "]"
+    return f"{type(node).__name__}:{node!r}"
 
 
 def _module_symbol_digest(module_path, names) -> bytes:
