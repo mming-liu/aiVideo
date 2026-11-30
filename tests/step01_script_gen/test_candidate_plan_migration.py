@@ -126,6 +126,18 @@ def test_missing_plan_refs_is_rejected_under_migration():
     assert problems[0]["code"] == "plan_refs_missing"
 
 
+def test_non_list_plan_refs_container_returns_structured_error():
+    """审计反例：plan_refs.beats 为整数或字符串时必须返回结构化错误，不得抛 TypeError 或逐字符误解析。"""
+    old_plan, source = _old_script()
+    new_plan = _new_plan()
+    for bad_beats in (1, "B1"):
+        spec = _spec(new_plan, source, migration=_valid_migration(old_plan))
+        spec["shots"][0]["target"]["plan_refs"]["beats"] = bad_beats
+        candidate, problems = build_candidate(new_plan, source, spec)
+        assert candidate == {}, bad_beats
+        assert problems[0]["code"] == "plan_refs_invalid_type", bad_beats
+
+
 def test_malformed_declaration_is_rejected():
     old_plan, source = _old_script()
     new_plan = _new_plan()

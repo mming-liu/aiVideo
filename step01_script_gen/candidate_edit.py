@@ -146,7 +146,15 @@ def _plan_migration(plan, source_script, migration, targets) -> tuple[str, list[
                              "detail": "迁移要求每个镜头都有 plan_refs 声明"})
             continue
         for key, tag, limit in (("beats", "B", len(beats)), ("lines", "D", len(lines))):
-            for raw in refs.get(key) or []:
+            items = refs.get(key)
+            if items is None:
+                continue
+            if not isinstance(items, list):
+                # 容器类型必须是列表：整数会直接迭代失败，字符串会被逐字符误解析
+                problems.append({"code": "plan_refs_invalid_type", "field_path": f"{path}.{key}",
+                                 "detail": f"期望列表，实际为 {type(items).__name__}"})
+                continue
+            for raw in items:
                 idx = coerce_ref_index(raw, tag)
                 if idx is None or idx < 1 or idx > limit:
                     problems.append({"code": "plan_refs_out_of_range", "field_path": f"{path}.{key}",
