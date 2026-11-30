@@ -515,7 +515,17 @@ def build_refreshed_gate(receipt: dict, *, novel_file: "str | None" = None) -> d
     if str(audit.get("status") or "").strip().lower() != "ok":
         raise ContextError("refresh_audit_not_ok",
                            "原审计结论不是 ok，不能离线重签：status=%r" % audit.get("status"))
-    if str(audit.get("input_revision") or "") != revision:
+    ledger = audit.get("shot_ledger")
+    if ledger is not None:
+        # 计划阶段 2：镜头级台账校验（与 require_semantic_gate 同口径）
+        from shared.shot_ledger import verify_ledger
+        problems = verify_ledger(
+            ledger, script, rule_fingerprint=str(quality.get("rule_source_fingerprint") or ""))
+        if problems:
+            raise ContextError("refresh_audit_ledger_rejected",
+                               "镜头台账未通过，不能离线重签：%s" % "; ".join(problems[:5]),
+                               problems=problems[:10])
+    elif str(audit.get("input_revision") or "") != revision:
         raise ContextError("refresh_audit_revision_mismatch",
                            "原审计 input_revision 与当前 revision 不一致",
                            audit=str(audit.get("input_revision") or ""), current=revision)

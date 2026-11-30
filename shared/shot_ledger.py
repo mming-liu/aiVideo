@@ -1,0 +1,192 @@
+# -*- coding: utf-8 -*-
+"""镜头级审计台账（计划阶段 2：按镜头内容哈希锁定 + 增量复审）。
+
+问题：每改 1 镜就要整章重审，未改动镜头会因模型波动冒出新的 visual_risk，
+整章审计的修订号永远对不上，循环不收敛。
+
+机制（纯计算，零模型调用，本模块不发请求、不写盘）：
+  1. `build_ledger`：整章审计结束后，按每镜规范内容哈希登记 PASS / BLOCK；
+     整章级（无 shot_id）的 blocking 单独记在 `global_blocking`。
+  2. `plan_incremental`：修改后对比哈希，决定送审集合 = 改动镜 ∪ 仍为 BLOCK 的镜
+     ∪ 它们的紧邻前后镜（保证跨镜衔接仍受检）；其余未改动且 PASS 的镜直接锁定沿用。
+  3. `merge_incremental`：只采纳送审镜的 issues，锁定镜的任何新波动一律丢弃，
+     产出新台账。
+  4. `verify_ledger`：门禁校验。以下任一成立即拒收：
+     - 台账哈希与当前稿件不符（已通过的镜被偷改而未复审）；
+     - 任一镜不是 PASS（未闭合 blocking）；
+     - 存在整章级 blocking；
+     - 镜头增删（台账与稿件的镜头集合不同）；
+     - 规则指纹与当前门禁不一致。
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+
+LEDGER_SCHEMA = "step01.shot_audit_ledger/1"
+BLOCKING_SEVERITIES = ("hard", "visual_risk", "blocking")
+HOOK_KEY = "hook"
+
+
+def shot_hash(shot: dict) -> str:
+    """镜头的规范内容哈希：键排序、紧凑 JSON；任何字段改动都会改变哈希。"""
+    text = json.dumps(shot, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _norm_key(value) -> str:
+    text = str(value if value is not None else "").strip()
+    return str(int(text)) if text.isdigit() else text
+
+
+def _script_entries(script: dict) -> dict:
+    """稿件中全部需要登记的条目：`{key: shot_dict}`，hook（若存在）使用 HOOK_KEY。"""
+    out: dict = {}
+    hook = script.get("hook")
+    if isinstance(hook, dict):
+        out[HOOK_KEY] = hook
+    for shot in script.get("shots") or []:
+        if isinstance(shot, dict):
+            out[_norm_key(shot.get("index"))] = shot
+    return out
+
+
+def _is_blocking(issue: dict) -> bool:
+    return str((issue or {}).get("severity") or "").strip() in BLOCKING_SEVERITIES
+
+
+def _issue_key(issue: dict):
+    raw = (issue or {}).get("shot_id")
+    if raw is None or str(raw).strip() == "":
+        return None
+    return _norm_key(raw)
+
+
+def _global_summary(issue: dict) -> dict:
+    return {"code": issue.get("code"), "severity": issue.get("severity"),
+            "message": str(issue.get("message") or "")[:200]}
+
+
+def _blocking_by_key(issues: list, keys: set | None = None):
+    """blocking 条目按镜头分组；`keys` 非空时只采纳这些镜头（增量合并用）。"""
+    by_key: dict = {}
+    global_open: list = []
+    for issue in issues or []:
+        if not isinstance(issue, dict) or not _is_blocking(issue):
+            continue
+        key = _issue_key(issue)
+        if key is None:
+            global_open.append(_global_summary(issue))
+        elif keys is None or key in keys:
+            by_key.setdefault(key, []).append(_global_summary(issue))
+    return by_key, global_open
+
+
+def build_ledger(script: dict, issues: list, *, rule_fingerprint: str,
+                 audit_run: str = "") -> dict:
+    """整章审计后生成台账（每镜 PASS/BLOCK + 整章级 blocking）。"""
+    blocked, global_open = _blocking_by_key(issues)
+    shots = {}
+    for key, shot in _script_entries(script).items():
+        shots[key] = {
+            "shot_hash": shot_hash(shot),
+            "status": "BLOCK" if key in blocked else "PASS",
+            "open_blocking": blocked.get(key, []),
+            "audit_run": audit_run,
+        }
+    return {"schema": LEDGER_SCHEMA, "rule_source_fingerprint": rule_fingerprint,
+            "shots": shots, "global_blocking": global_open, "audit_run": audit_run}
+
+
+def _neighbors(key: str, present: set) -> set:
+    if key == HOOK_KEY or not key.lstrip("-").isdigit():
+        return set()
+    n = int(key)
+    return {str(x) for x in (n - 1, n + 1) if str(x) in present}
+
+
+def plan_incremental(ledger: dict, script: dict) -> dict:
+    """决定本轮送审集合。返回 {to_audit, locked, changed, blocked, removed, global_open}。"""
+    current = {k: shot_hash(v) for k, v in _script_entries(script).items()}
+    recorded = (ledger or {}).get("shots") or {}
+    changed = {k for k, h in current.items()
+               if k not in recorded or recorded[k].get("shot_hash") != h}
+    blocked = {k for k in current
+               if k in recorded and recorded[k].get("status") == "BLOCK"}
+    seeds = changed | blocked
+    to_audit = set(seeds)
+    for key in seeds:
+        to_audit |= _neighbors(key, set(current))
+    if (ledger or {}).get("global_blocking"):
+        to_audit |= set(current)  # 整章级 blocking 没有镜头归属，只能整章重判
+    locked = {k for k in current
+              if k not in to_audit and recorded.get(k, {}).get("status") == "PASS"
+              and recorded[k].get("shot_hash") == current[k]}
+    removed = set(recorded) - set(current)
+    return {"to_audit": sorted(to_audit, key=_sort_key),
+            "locked": sorted(locked, key=_sort_key),
+            "changed": sorted(changed, key=_sort_key),
+            "blocked": sorted(blocked, key=_sort_key),
+            "removed": sorted(removed, key=_sort_key),
+            "global_open": list((ledger or {}).get("global_blocking") or [])}
+
+
+def _sort_key(key: str):
+    return (0, int(key)) if key.lstrip("-").isdigit() else (1, key)
+
+
+def merge_incremental(ledger: dict, script: dict, issues: list, to_audit,
+                      *, rule_fingerprint: str, audit_run: str = "") -> dict:
+    """合并增量复审：送审镜采纳新结论，锁定镜沿用原台账，其余新波动丢弃。"""
+    scope = {_norm_key(k) for k in to_audit}
+    plan = plan_incremental(ledger, script)
+    locked = set(plan["locked"])
+    blocked, global_open = _blocking_by_key(issues, keys=scope)
+    recorded = (ledger or {}).get("shots") or {}
+    shots = {}
+    for key, shot in _script_entries(script).items():
+        h = shot_hash(shot)
+        if key in locked:
+            shots[key] = dict(recorded[key])
+            continue
+        if key not in scope:
+            raise ValueError("shot %s is neither locked nor in audit scope" % key)
+        shots[key] = {"shot_hash": h,
+                      "status": "BLOCK" if key in blocked else "PASS",
+                      "open_blocking": blocked.get(key, []),
+                      "audit_run": audit_run}
+    # 整章级 blocking：只要本轮送审覆盖了整章（scope 为全部镜头）才以本轮为准，
+    # 否则沿用台账中已有的整章 blocking（它不属于任何单镜，不能因局部复审被静默清掉）。
+    if scope >= set(_script_entries(script)):
+        new_global = global_open
+    else:
+        new_global = list((ledger or {}).get("global_blocking") or [])
+        new_global += [g for g in global_open if g not in new_global]
+    return {"schema": LEDGER_SCHEMA, "rule_source_fingerprint": rule_fingerprint,
+            "shots": shots, "global_blocking": new_global, "audit_run": audit_run}
+
+
+def verify_ledger(ledger: dict, script: dict, *, rule_fingerprint: str | None = None) -> list:
+    """门禁校验。返回问题列表，空列表表示放行。"""
+    problems: list = []
+    if not isinstance(ledger, dict) or ledger.get("schema") != LEDGER_SCHEMA:
+        return ["shot ledger missing or wrong schema"]
+    if rule_fingerprint is not None and ledger.get("rule_source_fingerprint") != rule_fingerprint:
+        problems.append("ledger rule fingerprint %s != gate %s" % (
+            ledger.get("rule_source_fingerprint"), rule_fingerprint))
+    if ledger.get("global_blocking"):
+        problems.append("ledger has %d whole-chapter blocking item(s)" % len(ledger["global_blocking"]))
+    recorded = ledger.get("shots") or {}
+    current = _script_entries(script)
+    for key in sorted(set(recorded) - set(current), key=_sort_key):
+        problems.append("shot %s recorded in ledger but missing from script" % key)
+    for key, shot in sorted(current.items(), key=lambda kv: _sort_key(kv[0])):
+        entry = recorded.get(key)
+        if entry is None:
+            problems.append("shot %s not in ledger" % key)
+            continue
+        if entry.get("shot_hash") != shot_hash(shot):
+            problems.append("shot %s content changed without re-audit" % key)
+        if entry.get("status") != "PASS":
+            problems.append("shot %s is %s" % (key, entry.get("status")))
+    return problems

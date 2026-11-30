@@ -549,7 +549,18 @@ def require_semantic_gate(quality_path: Path, audit_path: Path, script: dict,
         raise QualityGateError(
             f"{stage} semantic audit is not ok: status={audit.get('status') or 'missing'}"
         )
-    if str(audit.get("input_revision") or "").strip() != revision:
+    ledger = audit.get("shot_ledger")
+    if ledger is not None:
+        # 计划阶段 2：镜头级台账替代整章修订号（未改动镜头按内容哈希锁定沿用）。
+        # 台账拒收：镜头被偷改未复审 / 有未闭合 blocking / 整章 blocking / 镜头增删 / 指纹不符。
+        from shared.shot_ledger import verify_ledger
+        problems = verify_ledger(
+            ledger, script,
+            rule_fingerprint=str(quality.get("rule_source_fingerprint") or "").strip())
+        if problems:
+            raise QualityGateError(
+                f"{stage} shot ledger rejected: " + "; ".join(problems[:5]))
+    elif str(audit.get("input_revision") or "").strip() != revision:
         raise QualityGateError(
             f"{stage} semantic audit is stale: audit={audit.get('input_revision') or 'missing'} current={revision}"
         )
