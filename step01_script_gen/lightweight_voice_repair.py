@@ -201,7 +201,10 @@ def _resolve_speaker(paragraph, quote, characters):
     for mark in _ADDRESSEE:
         j = owner.find(mark)
         if j > 0:
-            left = list(dict.fromkeys(_names_in(owner[:j], characters)))
+            # 主语只能取自**同一分句**：介词之前最近的逗号/分号之后的文本。
+            # 否则「赵一推门而出，店小二对钱二喊道」会把赵一当成「对钱二」的说话人（跨分句拾取）。
+            clause_start = max(owner.rfind(p, 0, j) for p in "，,;；") + 1
+            left = list(dict.fromkeys(_names_in(owner[clause_start:j], characters)))
             if len(left) == 1:
                 # 「甲对乙说」「甲朝乙喊」：言语动词必须紧接受话介词，中间不跨标点；
                 # 「甲朝窗外望去，门外有人问道」中的「问道」与「朝」之间隔着标点，不算甲的发言。

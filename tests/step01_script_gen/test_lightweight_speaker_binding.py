@@ -67,6 +67,23 @@ def test_motion_preposition_is_not_addressee_for_speaker():
     assert speaker != "赵一"
 
 
+def test_addressee_left_subject_must_be_in_same_clause():
+    # 复审反例：主语在前一分句，介词所在的是另一个人的分句——不得把前分句的角色判为说话人
+    for paragraph in (
+        "赵一推门而出，店小二对钱二喊道：“客官留步！”",
+        "赵一朝窗外摆手，旁人对钱二说道：“走。”",
+        "赵一看了看天，路人向钱二问道：“几时了？”",
+    ):
+        speaker, _basis, status = _resolve(paragraph)
+        assert status != "ok", paragraph
+        assert speaker != "赵一", paragraph
+
+
+def test_same_clause_subject_with_addressee_still_binds():
+    speaker, _basis, status = _resolve("赵一朝钱二问道：“好了吗？”")
+    assert (speaker, status) == ("赵一", "ok")
+
+
 def test_addressee_pattern_still_takes_left_side_as_speaker():
     speaker, _basis, status = _resolve("赵一对钱二说：“听我一言。”")
     assert (speaker, status) == ("赵一", "ok")
