@@ -936,12 +936,6 @@
   "count": 1
  },
  {
-  "path": "tools/production_context.py",
-  "code": "F401",
-  "name": "shared.quality_gate.QualityGateError",
-  "count": 1
- },
- {
   "path": "tools/run_step01_from_verified_plan.py",
   "code": "F401",
   "name": "shared.send_cap.is_hook_request",
