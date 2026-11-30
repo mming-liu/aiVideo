@@ -5632,7 +5632,10 @@ def dump_plan_unavailable(chapter_dir, *, code: str, detail: str = "", plan=None
 #: 不登记在这里的话，它会掉进"拿基线过生成前门"那一支，被 `plan_contract_invalid` 顶替
 #: ——终局归因反了（真实的身份失效只剩在修订历史里），与 §7.2 的分账口径相违。
 OUTLINE_CALL_FAILURE_CODES = ("call_failed", "illegal_response", "outline_invalid",
-                              "invalid_target")
+                              "invalid_target",
+                              # 内容核验未通过是大纲侧的真实终局（模型对事实/声音的判定）：
+                              # 生成前确定性入口不做这项核验，结论不同是预期内的，不属于"判据不一致"。
+                              "verification_failed")
 
 
 def apply_plan_transforms(plan, rep: dict, *, novel_text: str = "") -> dict:
