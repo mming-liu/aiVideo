@@ -833,7 +833,7 @@ ADOPT_BACKUP_FILES = ("script_result.json", "chapter_outline.cache.json",
 def check_candidate_for_adoption(script: dict, quality: dict, audit: dict) -> list:
     """采纳前拒收判定（纯函数，零模型调用）。返回问题列表，空表示可采纳."""
     from shared.quality_gate import ensure_script_revision
-    from shared.shot_ledger import verify_ledger
+    from shared.shot_ledger import current_semantic_identity, verify_ledger
     problems: list = []
     if not isinstance(audit, dict):
         return ["semantic audit missing"]
@@ -844,7 +844,8 @@ def check_candidate_for_adoption(script: dict, quality: dict, audit: dict) -> li
         problems.append("semantic audit carries no shot ledger")
     else:
         problems += verify_ledger(
-            ledger, script, rule_fingerprint=str(quality.get("rule_source_fingerprint") or ""))
+            ledger, script, rule_fingerprint=str(quality.get("rule_source_fingerprint") or ""),
+            semantic_identity=current_semantic_identity())
     if str(quality.get("status") or "") != "PASS" or quality.get("blocking"):
         problems.append("deterministic gate not PASS (status=%r blocking=%r)"
                         % (quality.get("status"), quality.get("blocking")))
@@ -985,7 +986,9 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
         raise ContextError("ledger_adopt_readback_failed",
                            "正式回读失败，已在事务内回滚：%s" % exc) from exc
     txn.commit()
-    return {"schema": ADOPT_SCHEMA, "ok": True, "formal_chapter": str(ch),
+    # 正式采纳后自动导出章末交接状态（批次 2：章末持久状态随采纳落盘）
+    handoff = export_handoff_formal(receipt)
+    return {"schema": ADOPT_SCHEMA, "ok": True, "formal_chapter": str(ch), "handoff": handoff,
             "script_revision": revision, "backup": str(backup),
             "written": ["script_result.json"] + list(REFRESH_ARTIFACTS), "model_sends": 0}
 

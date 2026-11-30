@@ -14,7 +14,9 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from step01_script_gen.chapter_handoff import check_entry, export_handoff  # noqa: E402
+from step01_script_gen.chapter_handoff import (  # noqa: E402
+    check_entry, check_entry_detailed, export_handoff,
+)
 
 
 def _e(name, *, on=True, pose="站立", props=None, states=None):
@@ -94,9 +96,13 @@ def test_entry_lost_prop_reacquired_allowed_positive():
     assert not [p for p in check_entry(_handoff(), nxt) if "失落" in p]
 
 
-def test_entry_location_jump_without_marker_rejected_negative():
+def test_entry_location_jump_without_marker_is_advisory_not_hard_negative():
+    # 跨章新建场：告警，不硬拦（批次 2 复核口径）
     nxt = {"shots": [_shot(1, location="城门", ff=[_e("乙")], lf=[_e("乙")])]}
-    assert any("地点" in p for p in check_entry(_handoff(), nxt))
+    assert not [p for p in check_entry(_handoff(), nxt) if "地点" in p]
+    detailed = check_entry_detailed(_handoff(), nxt)
+    assert [d for d in detailed if d["code"] == "cross_chapter_location_unverified"
+            and d["severity"] == "advisory"]
 
 
 def test_entry_location_jump_with_time_marker_allowed_positive():

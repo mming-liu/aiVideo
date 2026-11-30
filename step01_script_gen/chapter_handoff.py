@@ -122,24 +122,34 @@ def export_handoff(script: dict, *, chapter_index: int, revision: str,
     }
 
 
-def check_entry(handoff: dict, script: dict) -> list:
-    """第 N+1 章开篇的确定性入场校验。返回问题列表，空表示通过."""
+def _issue(code: str, severity: str, message: str) -> dict:
+    return {"code": code, "severity": severity, "message": message}
+
+
+def check_entry_detailed(handoff: dict, script: dict) -> list:
+    """第 N+1 章开篇校验，返回结构化问题 `{code, severity, message}`。
+
+    severity：
+      · hard（硬拦截）：已故角色以活人样子在开篇在场（尸身连续入镜不算）；已失落道具被持有
+        且开篇未点名拾回；schema / 无镜头等结构错误。
+      · advisory（仅告警）：跨章地点与上一章章末不同、开篇无时间跳跃或转场标记。跨章新建场
+        或连续性证据不足，不能据此硬拦（同一章内的无依据跳变由镜间检查负责，不在此模块）。
+    """
     if not isinstance(handoff, dict) or handoff.get("schema") != HANDOFF_SCHEMA:
-        return ["handoff state missing or wrong schema"]
+        return [_issue("handoff_schema", "hard", "handoff state missing or wrong schema")]
     shots = _shots(script)
     if not shots:
-        return ["next chapter has no shots"]
+        return [_issue("no_shots", "hard", "next chapter has no shots")]
     first = shots[0]
     text = _shot_text(first)
     flashback = any(m in text for m in FLASHBACK_MARKERS)
     jump = any(m in text for m in TIME_JUMP_MARKERS)
-    # review P7：重新拾回只豁免**被点名的那件道具**（同一子句内出现道具名与拾回词）
+    dead = {n for n, c in (handoff.get("characters") or {}).items() if not c.get("alive", True)}
     lost = set(handoff.get("lost_props") or [])
+    # 重新拾回只豁免**被点名的那件道具**（同一子句内出现道具名与拾回词）
     clauses = _clauses(text)
     reacquired = {p for p in lost if any(p in c and any(m in c for m in REACQUIRE_MARKERS)
                                          for c in clauses)}
-    dead = {n for n, c in (handoff.get("characters") or {}).items() if not c.get("alive", True)}
-    lost = set(handoff.get("lost_props") or [])
     problems = []
     ff = _layout(first, "ff")
     if not flashback:
@@ -147,14 +157,26 @@ def check_entry(handoff: dict, script: dict) -> list:
             name = str(e.get("name") or "")
             # 尸身连续入镜是连续性正确；只有写成活着的样子才是穿帮
             if name in dead and e.get("on_screen") is not False and not _is_dead(e):
-                problems.append("已故角色 %s 在开篇首帧在场，且开篇无回忆/闪回标记" % name)
+                problems.append(_issue(
+                    "dead_on_screen", "hard",
+                    "已故角色 %s 在开篇首帧以活人样子在场，且开篇无回忆/闪回标记" % name))
     for e in ff:
         for prop in e.get("props") or []:
             if str(prop) in lost and str(prop) not in reacquired:
-                    problems.append("已失落道具 %s 出现在开篇首帧持有列表（%s）" % (
-                        prop, e.get("name")))
+                problems.append(_issue(
+                    "lost_prop_reappears", "hard",
+                    "已失落道具 %s 出现在开篇首帧持有列表（%s）" % (prop, e.get("name"))))
     tail = (handoff.get("scene_tail") or {}).get("location") or ""
     here = str(first.get("location") or first.get("scene") or "")
     if not jump and tail and here and tail != here:
-        problems.append("开篇地点「%s」与上一章章末「%s」不同，且无时间跳跃/转场标记" % (here, tail))
+        problems.append(_issue(
+            "cross_chapter_location_unverified", "advisory",
+            "开篇地点「%s」与上一章章末「%s」不同，且无时间跳跃/转场标记；"
+            "跨章新建场记为告警，不硬拦" % (here, tail)))
     return problems
+
+
+def check_entry(handoff: dict, script: dict) -> list:
+    """兼容接口：只返回**硬拦截**问题的文案（告警不进入此列表）。"""
+    return [p["message"] for p in check_entry_detailed(handoff, script)
+            if p["severity"] == "hard"]

@@ -553,10 +553,11 @@ def require_semantic_gate(quality_path: Path, audit_path: Path, script: dict,
     if ledger is not None:
         # 计划阶段 2：镜头级台账替代整章修订号（未改动镜头按内容哈希锁定沿用）。
         # 台账拒收：镜头被偷改未复审 / 有未闭合 blocking / 整章 blocking / 镜头增删 / 指纹不符。
-        from shared.shot_ledger import verify_ledger
+        from shared.shot_ledger import current_semantic_identity, verify_ledger
         problems = verify_ledger(
             ledger, script,
-            rule_fingerprint=str(quality.get("rule_source_fingerprint") or "").strip())
+            rule_fingerprint=str(quality.get("rule_source_fingerprint") or "").strip(),
+            semantic_identity=current_semantic_identity())
         if problems:
             raise QualityGateError(
                 f"{stage} shot ledger rejected: " + "; ".join(problems[:5]))

@@ -38,6 +38,19 @@ def shot_hash(shot: dict) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+def current_semantic_identity() -> dict:
+    """语义判定身份：审计提示词版本 + 提示词源指纹。口径（提示词/判据语义）一变即变。"""
+    from step01_script_gen.audit import audit_prompt_version
+    from step01_script_gen.quality_issues import PROMPT_SOURCE_FINGERPRINT
+    return {"audit_prompt_version": str(audit_prompt_version()),
+            "prompt_source_fingerprint": str(PROMPT_SOURCE_FINGERPRINT)}
+
+
+def semantic_hash(identity: dict) -> str:
+    text = json.dumps(identity or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def _norm_key(value) -> str:
     text = str(value if value is not None else "").strip()
     return str(int(text)) if text.isdigit() else text
@@ -94,7 +107,7 @@ def _blocking_by_key(issues: list, keys: set | None = None):
 
 
 def build_ledger(script: dict, issues: list, *, rule_fingerprint: str,
-                 audit_run: str = "") -> dict:
+                 audit_run: str = "", semantic_identity: dict | None = None) -> dict:
     """整章审计后生成台账（每镜 PASS/BLOCK + 整章级 blocking）。"""
     blocked, global_open = _blocking_by_key(issues)
     shots = {}
@@ -107,6 +120,7 @@ def build_ledger(script: dict, issues: list, *, rule_fingerprint: str,
         }
     return {"schema": LEDGER_SCHEMA, "rule_source_fingerprint": rule_fingerprint,
             "context_hash": context_hash(script),
+            "semantic_hash": semantic_hash(semantic_identity) if semantic_identity is not None else None,
             "shots": shots, "global_blocking": global_open, "audit_run": audit_run}
 
 
@@ -117,7 +131,7 @@ def _neighbors(key: str, present: set) -> set:
     return {str(x) for x in (n - 1, n + 1) if str(x) in present}
 
 
-def plan_incremental(ledger: dict, script: dict) -> dict:
+def plan_incremental(ledger: dict, script: dict, *, semantic_identity: dict | None = None) -> dict:
     """决定本轮送审集合。返回 {to_audit, locked, changed, blocked, removed, global_open}。"""
     current = {k: shot_hash(v) for k, v in _script_entries(script).items()}
     recorded = (ledger or {}).get("shots") or {}
@@ -130,8 +144,10 @@ def plan_incremental(ledger: dict, script: dict) -> dict:
     for key in seeds:
         to_audit |= _neighbors(key, set(current))
     context_changed = (ledger or {}).get("context_hash") != context_hash(script)
-    if context_changed:
-        to_audit = set(current)  # 章级上下文变化：所有镜头的审计前提都已改变，整章重审
+    semantic_changed = (semantic_identity is not None and
+                        (ledger or {}).get("semantic_hash") != semantic_hash(semantic_identity))
+    if context_changed or semantic_changed:
+        to_audit = set(current)  # 章级上下文或语义判定口径变化：整章重审
     if (ledger or {}).get("global_blocking"):
         to_audit |= set(current)  # 整章级 blocking 没有镜头归属，只能整章重判
     locked = {k for k in current
@@ -144,6 +160,7 @@ def plan_incremental(ledger: dict, script: dict) -> dict:
             "blocked": sorted(blocked, key=_sort_key),
             "removed": sorted(removed, key=_sort_key),
             "context_changed": context_changed,
+            "semantic_changed": semantic_changed,
             "global_open": list((ledger or {}).get("global_blocking") or [])}
 
 
@@ -152,13 +169,14 @@ def _sort_key(key: str):
 
 
 def merge_incremental(ledger: dict, script: dict, issues: list, to_audit,
-                      *, rule_fingerprint: str, audit_run: str = "") -> dict:
+                      *, rule_fingerprint: str, audit_run: str = "",
+                      semantic_identity: dict | None = None) -> dict:
     """合并增量复审：送审镜采纳新结论，锁定镜沿用原台账，其余新波动丢弃。"""
     scope = {_norm_key(k) for k in to_audit}
-    plan = plan_incremental(ledger, script)
+    plan = plan_incremental(ledger, script, semantic_identity=semantic_identity)
     all_keys = set(_script_entries(script))
-    if plan["context_changed"] and not scope >= all_keys:
-        raise ValueError("chapter context changed: incremental merge must cover the whole chapter")
+    if (plan["context_changed"] or plan["semantic_changed"]) and not scope >= all_keys:
+        raise ValueError("chapter context or semantic identity changed: merge must cover the whole chapter")
     locked = set(plan["locked"])
     blocked, global_open = _blocking_by_key(issues, keys=scope)
     recorded = (ledger or {}).get("shots") or {}
@@ -183,10 +201,12 @@ def merge_incremental(ledger: dict, script: dict, issues: list, to_audit,
         new_global += [g for g in global_open if g not in new_global]
     return {"schema": LEDGER_SCHEMA, "rule_source_fingerprint": rule_fingerprint,
             "context_hash": context_hash(script),
+            "semantic_hash": semantic_hash(semantic_identity) if semantic_identity is not None else None,
             "shots": shots, "global_blocking": new_global, "audit_run": audit_run}
 
 
-def verify_ledger(ledger: dict, script: dict, *, rule_fingerprint: str | None = None) -> list:
+def verify_ledger(ledger: dict, script: dict, *, rule_fingerprint: str | None = None,
+                  semantic_identity: dict | None = None) -> list:
     """门禁校验。返回问题列表，空列表表示放行。"""
     problems: list = []
     if not isinstance(ledger, dict) or ledger.get("schema") != LEDGER_SCHEMA:
@@ -194,6 +214,11 @@ def verify_ledger(ledger: dict, script: dict, *, rule_fingerprint: str | None = 
     if rule_fingerprint is not None and ledger.get("rule_source_fingerprint") != rule_fingerprint:
         problems.append("ledger rule fingerprint %s != gate %s" % (
             ledger.get("rule_source_fingerprint"), rule_fingerprint))
+    if semantic_identity is not None:
+        if not ledger.get("semantic_hash"):
+            problems.append("ledger has no semantic judging identity")
+        elif ledger.get("semantic_hash") != semantic_hash(semantic_identity):
+            problems.append("semantic judging identity (prompt/criteria) changed since audit")
     if not ledger.get("context_hash"):
         problems.append("ledger has no chapter context identity")
     elif ledger.get("context_hash") != context_hash(script):

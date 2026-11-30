@@ -31,9 +31,19 @@ def _script():
     ]}
 
 
+SEM = {"audit_prompt_version": "test-v1", "prompt_source_fingerprint": "sem-test-01"}
+
+
+@pytest.fixture(autouse=True)
+def _fixed_semantic_identity(monkeypatch):
+    import shared.shot_ledger as sl
+    monkeypatch.setattr(sl, "current_semantic_identity", lambda: SEM)
+
+
 def _good(script=None, issues=None):
     script = script or _script()
-    ledger = build_ledger(script, issues or [], rule_fingerprint=FP, audit_run="run-1")
+    ledger = build_ledger(script, issues or [], rule_fingerprint=FP, audit_run="run-1",
+                          semantic_identity=SEM)
     quality = {"status": "PASS", "blocking": [], "rule_source_fingerprint": FP,
                "script_revision": ensure_script_revision(script), "rule_version": "t"}
     audit = {"status": "ok", "issues": [], "rule_source_fingerprint": FP,

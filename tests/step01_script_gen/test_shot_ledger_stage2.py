@@ -39,10 +39,14 @@ def _block(shot_id, code="x", sev="visual_risk"):
     return {"code": code, "severity": sev, "shot_id": shot_id, "message": "m"}
 
 
-def _baseline(script=None, issues=None, fp=FP):
+SEM = {"audit_prompt_version": "test-v1", "prompt_source_fingerprint": "sem-test-01"}
+
+
+def _baseline(script=None, issues=None, fp=FP, sem=None):
     script = script or _script()
     issues = [] if issues is None else issues
-    return script, build_ledger(script, issues, rule_fingerprint=fp, audit_run="run-1")
+    return script, build_ledger(script, issues, rule_fingerprint=fp, audit_run="run-1",
+                                semantic_identity=sem)
 
 
 # ---------------------------------------------------------------------------
@@ -171,6 +175,8 @@ def test_merge_full_scope_clears_whole_chapter_blocking_when_resolved_positive()
 # ---------------------------------------------------------------------------
 @pytest.fixture
 def gate_env(monkeypatch):
+    import shared.shot_ledger as sl
+    monkeypatch.setattr(sl, "current_semantic_identity", lambda: SEM)
     monkeypatch.setattr(qg, "_require_duration_band", lambda record, stage: None)
     state = {}
 
@@ -188,7 +194,7 @@ def gate_env(monkeypatch):
 
 
 def test_gate_accepts_ledger_audit_with_unchanged_revision_positive(gate_env):
-    script, ledger = _baseline(fp=REAL_FP)
+    script, ledger = _baseline(fp=REAL_FP, sem=SEM)
     gate_env["rev"] = "rev-current"
     gate_env["audit"] = {"status": "ok", "issues": [], "audit_scope": "final",
                          "rule_source_fingerprint": REAL_FP, "shot_ledger": ledger,
@@ -198,7 +204,7 @@ def test_gate_accepts_ledger_audit_with_unchanged_revision_positive(gate_env):
 
 
 def test_gate_rejects_ledger_with_tampered_shot_negative(gate_env):
-    script, ledger = _baseline(fp=REAL_FP)
+    script, ledger = _baseline(fp=REAL_FP, sem=SEM)
     tampered = copy.deepcopy(script)
     tampered["shots"][0]["prompt"] = "偷改"
     gate_env["rev"] = "rev-current"
@@ -268,3 +274,34 @@ def test_derived_field_change_does_not_invalidate_context_positive():
     edited["total_duration"] = 99.0
     edited["timeline"] = [{"index": 1, "start": 0.0, "end": 9.0}]
     assert verify_ledger(ledger, edited, rule_fingerprint=FP) == []
+
+# ---------------------------------------------------------------------------
+# 批次 2（语义判定身份）：提示词/判据口径变化必须整章重审；确定性变化不影响语义台账
+# ---------------------------------------------------------------------------
+def test_semantic_identity_change_invalidates_ledger_negative():
+    script, ledger = _baseline(sem=SEM)
+    changed = {"audit_prompt_version": "test-v2", "prompt_source_fingerprint": "sem-test-02"}
+    problems = verify_ledger(ledger, script, rule_fingerprint=FP, semantic_identity=changed)
+    assert any("semantic judging identity" in p for p in problems)
+
+
+def test_semantic_identity_change_forces_full_rerun_positive():
+    script, ledger = _baseline(sem=SEM)
+    changed = {"audit_prompt_version": "test-v2", "prompt_source_fingerprint": "sem-test-02"}
+    plan = plan_incremental(ledger, script, semantic_identity=changed)
+    assert plan["semantic_changed"] is True
+    assert plan["to_audit"] == ["1", "2", "3", "4", "5"]
+
+
+def test_unchanged_semantic_identity_keeps_incremental_plan_positive():
+    script, ledger = _baseline(sem=SEM)
+    plan = plan_incremental(ledger, script, semantic_identity=SEM)
+    assert plan["semantic_changed"] is False
+    assert plan["to_audit"] == []
+    assert verify_ledger(ledger, script, rule_fingerprint=FP, semantic_identity=SEM) == []
+
+
+def test_ledger_without_semantic_identity_is_rejected_negative():
+    script, ledger = _baseline(sem=None)
+    problems = verify_ledger(ledger, script, rule_fingerprint=FP, semantic_identity=SEM)
+    assert any("no semantic judging identity" in p for p in problems)
