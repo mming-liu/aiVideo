@@ -718,8 +718,34 @@ def _git_tracked_state(root: Path) -> tuple[bool, set[str]]:
     prefix = rel.as_posix().rstrip("/")
     if not prefix or prefix == ".":
         return True, tracked
-    prefix += "/"
-    return True, {p[len(prefix):] for p in tracked if p.startswith(prefix)}
+    return True, _tracked_under(tracked, prefix, case_insensitive=os.name == "nt")
+
+
+def _tracked_under(tracked: set[str], prefix: str, *, case_insensitive: bool) -> set[str]:
+    """按**路径段**筛出位于 `prefix` 之下的跟踪文件，返回相对 `prefix` 的路径（保留原始大小写）。
+
+    段级比较避免字符串前缀的误伤；`case_insensitive` 对应 Windows：调用方传入的子目录大小写
+    可能与 Git 索引记录不同，此时仍须命中。
+    """
+    fold = (lambda s: s.lower()) if case_insensitive else (lambda s: s)
+    want = [fold(s) for s in prefix.split("/") if s]
+    out: set[str] = set()
+    for path in tracked:
+        parts = path.split("/")
+        if len(parts) > len(want) and [fold(s) for s in parts[:len(want)]] == want:
+            out.add("/".join(parts[len(want):]))
+    return out
+
+
+def _candidate_relpath(target: Path, root: Path) -> str:
+    """删除目标相对 `root` 的规范比较路径；无法派生（越界、即根目录本身）返回空串。"""
+    try:
+        rel = target.resolve().relative_to(root.resolve()).as_posix()
+    except (OSError, ValueError):
+        return ""
+    if rel in ("", "."):
+        return ""
+    return _norm_rel_for_compare(rel)
 
 
 def _git_tracked_set(root: Path) -> set[str]:
@@ -1630,9 +1656,12 @@ def apply_cleanup_manifest(
                 _flush_receipt()
                 continue
             if target.exists():
-                rel = _norm_rel_for_compare(str(cand.get("relpath") or ""))
+                # 相对路径从真实删除目标派生，不信任清单字段（清单可能缺失或与 path 不一致）
+                rel = _candidate_relpath(target, root_p)
                 reject_reason = ""
-                if rel and any(
+                if not rel:
+                    reject_reason = "candidate_relpath_unresolved"
+                elif any(
                         _norm_rel_for_compare(t) == rel
                         or _norm_rel_for_compare(t).startswith(rel + "/")
                         for t in tracked):

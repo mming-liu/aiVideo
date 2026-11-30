@@ -420,6 +420,23 @@ def test_tracked_state_reports_unreadable_ls_files(tmp_path, monkeypatch):
     assert ts._git_tracked_state(tmp_path) == (False, set())
 
 
+def test_tracked_under_matches_by_segment_and_folds_case_when_asked():
+    tracked = {"SubDir/a.py", "subdirx/b.py", "other/c.py"}
+    # 段级：subdirx 不是 subdir 的子路径，不得误伤
+    assert ts._tracked_under(tracked, "subdir", case_insensitive=True) == {"a.py"}
+    assert ts._tracked_under(tracked, "subdir", case_insensitive=False) == set()
+    assert ts._tracked_under(tracked, "SubDir", case_insensitive=False) == {"a.py"}
+
+
+def test_candidate_relpath_derives_from_target_not_manifest(tmp_path):
+    root = tmp_path / "repo"
+    (root / "Sub").mkdir(parents=True)
+    target = root / "Sub" / "F.bin"
+    assert ts._candidate_relpath(target, root) == ts._norm_rel_for_compare("Sub/F.bin")
+    assert ts._candidate_relpath(root, root) == ""          # 根目录本身：不得作为候选
+    assert ts._candidate_relpath(tmp_path / "outside.bin", root) == ""
+
+
 def test_relpath_comparison_normalizes_separators_and_case():
     """清单 relpath 的 Windows 反斜杠与大小写差异，不得绕过“已跟踪”比较。"""
     assert ts._norm_rel_for_compare("__pycache__\\F0.bin", case_insensitive=True) == "__pycache__/f0.bin"
