@@ -133,7 +133,14 @@ def _prop_generation_plan(bank, ident: str) -> str | None:
     resolved = bank.resolve_prop(ident)
     if not resolved.get("ok"):
         return None
-    return _normalized_path((resolved.get("images") or {}).get("image"))
+    norm = _normalized_path((resolved.get("images") or {}).get("image"))
+    if not norm:
+        return None
+    # resolve_prop 只判断 exists()：截断成 0 字节的核准图不得被当作有效资产复用
+    p = Path(norm)
+    if not p.is_file() or p.stat().st_size <= 0:
+        return None
+    return norm
 
 
 async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids: set | None = None,
