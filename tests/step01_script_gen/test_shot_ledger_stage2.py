@@ -305,3 +305,23 @@ def test_ledger_without_semantic_identity_is_rejected_negative():
     script, ledger = _baseline(sem=None)
     problems = verify_ledger(ledger, script, rule_fingerprint=FP, semantic_identity=SEM)
     assert any("no semantic judging identity" in p for p in problems)
+
+# ---------------------------------------------------------------------------
+# 批次 2 复核：语义身份只绑定审计提示词，不得与生成/修复提示词耦合
+# ---------------------------------------------------------------------------
+def test_semantic_identity_is_audit_only_positive():
+    from shared import shot_ledger as sl
+    ident = sl.current_semantic_identity()
+    assert "prompt_source_fingerprint" not in ident
+    assert set(ident["audit_sources"]) == set(sl.SEMANTIC_AUDIT_SOURCES)
+
+
+def test_generation_prompt_sources_are_not_semantic_inputs_negative():
+    from shared import shot_ledger as sl
+    generation_files = {
+        "step01_script_gen/prompts.py", "step01_script_gen/outline.py", "step01_script_gen/main.py",
+    }
+    assert not generation_files & set(sl.SEMANTIC_AUDIT_SOURCES)
+    assert not any(s.startswith("step01_script_gen/prompts/") for s in sl.SEMANTIC_AUDIT_SOURCES)
+    assert not any(s.startswith("step01_script_gen/orchestrator/") and not s.endswith("final_audit.py")
+                   for s in sl.SEMANTIC_AUDIT_SOURCES)

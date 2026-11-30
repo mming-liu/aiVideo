@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from pathlib import Path
 
 LEDGER_SCHEMA = "step01.shot_audit_ledger/1"
 BLOCKING_SEVERITIES = ("hard", "visual_risk", "blocking")
@@ -38,12 +39,20 @@ def shot_hash(shot: dict) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
+# 语义判定身份只绑定**审计**侧：审计系统提示词与构建、定向项（final_audit）。
+# 不得使用 quality_issues.PROMPT_SOURCE_FINGERPRINT：它按字节覆盖 prompts.py / outline.py /
+# main.py / orchestrator/* / prompts/*，即生成与修复提示词，改它会误伤已审台账。
+SEMANTIC_AUDIT_SOURCES = ("step01_script_gen/audit.py",
+                          "step01_script_gen/orchestrator/final_audit.py")
+
+
 def current_semantic_identity() -> dict:
-    """语义判定身份：审计提示词版本 + 提示词源指纹。口径（提示词/判据语义）一变即变。"""
+    """语义判定身份：审计提示词版本 + 审计源文件（AST 归一化）摘要。审计口径变即变。"""
     from step01_script_gen.audit import audit_prompt_version
-    from step01_script_gen.quality_issues import PROMPT_SOURCE_FINGERPRINT
-    return {"audit_prompt_version": str(audit_prompt_version()),
-            "prompt_source_fingerprint": str(PROMPT_SOURCE_FINGERPRINT)}
+    from step01_script_gen.quality_issues import _module_ast_digest
+    root = Path(__file__).resolve().parent.parent
+    digests = {rel: _module_ast_digest(root / rel).hex() for rel in SEMANTIC_AUDIT_SOURCES}
+    return {"audit_prompt_version": str(audit_prompt_version()), "audit_sources": digests}
 
 
 def semantic_hash(identity: dict) -> str:
