@@ -403,6 +403,21 @@ def test_apply_rejects_candidate_now_tracked(tmp_path, monkeypatch):
     assert cache.exists()
 
 
+def test_apply_refuses_tracked_candidate_even_when_manifest_relpath_is_blank(tmp_path, monkeypatch):
+    """端到端：清单 relpath 被清空（sha 已按篡改后内容重算）时，仍须依据真实路径拒删已跟踪文件。"""
+    ws, cache = _ws_with_cache(tmp_path)
+    manifest_path, _sha = _freeze_ws_manifest(ws, tmp_path)
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    for cand in manifest["candidates"]:
+        cand["relpath"] = ""
+    manifest["manifest_sha256"] = ts.compute_manifest_sha256(manifest)
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    monkeypatch.setattr(ts, "_git_tracked_state", lambda root: (True, {"__pycache__/f0.bin"}))
+    receipt = ts.apply_cleanup_manifest(manifest_path, expect_sha256=manifest["manifest_sha256"])
+    assert any(row["reason"] == "candidate_now_tracked" for row in receipt["failed"])
+    assert cache.exists()
+
+
 def test_apply_fails_closed_when_tracked_set_unreadable(tmp_path, monkeypatch):
     """复核 P1：git ls-files 失败时不得把“跟踪集合为空”当作放行条件。"""
     ws, cache = _ws_with_cache(tmp_path)
@@ -418,6 +433,10 @@ def test_tracked_state_reports_unreadable_ls_files(tmp_path, monkeypatch):
     monkeypatch.setattr(ts, "git_toplevel", lambda root: tmp_path)
     monkeypatch.setattr(ts, "_git_output", lambda root, *args: (False, b""))
     assert ts._git_tracked_state(tmp_path) == (False, set())
+
+
+def test_tracked_under_normalises_backslash_prefix():
+    assert ts._tracked_under({"SubDir/nested/a.py"}, "SubDir\\nested", case_insensitive=True) == {"a.py"}
 
 
 def test_tracked_under_matches_by_segment_and_folds_case_when_asked():

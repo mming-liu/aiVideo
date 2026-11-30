@@ -728,7 +728,7 @@ def _tracked_under(tracked: set[str], prefix: str, *, case_insensitive: bool) ->
     可能与 Git 索引记录不同，此时仍须命中。
     """
     fold = (lambda s: s.lower()) if case_insensitive else (lambda s: s)
-    want = [fold(s) for s in prefix.split("/") if s]
+    want = [fold(s) for s in prefix.replace("\\", "/").split("/") if s]
     out: set[str] = set()
     for path in tracked:
         parts = path.split("/")
