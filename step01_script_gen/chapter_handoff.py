@@ -34,6 +34,15 @@ def _layout(shot: dict, frame: str) -> list:
     return [e for e in bucket or [] if isinstance(e, dict)] if isinstance(bucket, list) else []
 
 
+def _all_frame_entries(shot: dict) -> list:
+    """镜内全部帧的布局条目（ff、各 kf、lf），按时间顺序，每帧一个列表。"""
+    layouts = shot.get("frame_layouts") or {}
+    frames = [layouts.get("ff")]
+    frames += [k for k in (layouts.get("kfs") or []) if isinstance(k, list)]
+    frames.append(layouts.get("lf"))
+    return [[e for e in f if isinstance(e, dict)] for f in frames if isinstance(f, list)]
+
+
 def _shot_text(shot: dict) -> str:
     parts = [shot.get("motion_desc"), shot.get("ff_desc"), shot.get("lf_desc"), shot.get("prompt")]
     parts += [k.get("desc") for k in shot.get("keyframes") or [] if isinstance(k, dict)]
@@ -66,19 +75,30 @@ def export_handoff(script: dict, *, chapter_index: int, revision: str,
     if not shots:
         raise ValueError("script has no shots")
     last = shots[-1]
-    lf = _layout(last, "lf")
+    # review P6：全章扫描。死亡一经出现即记为已故（回忆/闪回另行放行）；持久状态与持有道具取
+    # 该角色最后一次出现的帧，不再只看末镜 lf（否则前镜已死的角色会被遗忘）。
+    last_seen: dict = {}
+    ever_dead: set = set()
+    for shot in shots:
+        for frame in _all_frame_entries(shot):
+            for e in frame:
+                name = str(e.get("name") or "").strip()
+                if not name:
+                    continue
+                if _is_dead(e):
+                    ever_dead.add(name)
+                if e.get("on_screen") is not False:
+                    last_seen[name] = e
     characters = {}
-    for e in lf:
-        name = str(e.get("name") or "").strip()
-        if not name:
-            continue
+    for name, e in last_seen.items():
         characters[name] = {
-            "alive": not _is_dead(e),
+            "alive": name not in ever_dead,
             "persistent_states": [str(s) for s in e.get("states") or []],
             "carried_props": [str(p) for p in e.get("props") or []],
             "pose": str(e.get("pose") or ""),
         }
     held_at_end = {p for c in characters.values() for p in c["carried_props"]}
+    lf = _layout(last, "lf")
     all_props = set()
     for shot in shots:
         for frame in ("ff", "lf"):
@@ -113,7 +133,11 @@ def check_entry(handoff: dict, script: dict) -> list:
     text = _shot_text(first)
     flashback = any(m in text for m in FLASHBACK_MARKERS)
     jump = any(m in text for m in TIME_JUMP_MARKERS)
-    reacquired = any(m in text for m in REACQUIRE_MARKERS)
+    # review P7：重新拾回只豁免**被点名的那件道具**（同一子句内出现道具名与拾回词）
+    lost = set(handoff.get("lost_props") or [])
+    clauses = _clauses(text)
+    reacquired = {p for p in lost if any(p in c and any(m in c for m in REACQUIRE_MARKERS)
+                                         for c in clauses)}
     dead = {n for n, c in (handoff.get("characters") or {}).items() if not c.get("alive", True)}
     lost = set(handoff.get("lost_props") or [])
     problems = []
@@ -121,12 +145,12 @@ def check_entry(handoff: dict, script: dict) -> list:
     if not flashback:
         for e in ff:
             name = str(e.get("name") or "")
-            if name in dead and e.get("on_screen") is not False:
+            # 尸身连续入镜是连续性正确；只有写成活着的样子才是穿帮
+            if name in dead and e.get("on_screen") is not False and not _is_dead(e):
                 problems.append("已故角色 %s 在开篇首帧在场，且开篇无回忆/闪回标记" % name)
-    if not reacquired:
-        for e in ff:
-            for prop in e.get("props") or []:
-                if str(prop) in lost:
+    for e in ff:
+        for prop in e.get("props") or []:
+            if str(prop) in lost and str(prop) not in reacquired:
                     problems.append("已失落道具 %s 出现在开篇首帧持有列表（%s）" % (
                         prop, e.get("name")))
     tail = (handoff.get("scene_tail") or {}).get("location") or ""

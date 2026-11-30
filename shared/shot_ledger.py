@@ -26,6 +26,10 @@ import json
 LEDGER_SCHEMA = "step01.shot_audit_ledger/1"
 BLOCKING_SEVERITIES = ("hard", "visual_risk", "blocking")
 HOOK_KEY = "hook"
+# 章级上下文 = 顶层除镜头与派生字段外的全部内容（角色、道具、场景、大纲、风格…）。
+# 派生字段（总时长、时间线、修订号）随镜头变化，不计入，避免单镜改时长就让整章失效。
+CONTEXT_EXCLUDED = frozenset({"shots", "hook", "script_revision", "shot_count",
+                              "total_duration", "total_effective_duration", "timeline"})
 
 
 def shot_hash(shot: dict) -> str:
@@ -37,6 +41,13 @@ def shot_hash(shot: dict) -> str:
 def _norm_key(value) -> str:
     text = str(value if value is not None else "").strip()
     return str(int(text)) if text.isdigit() else text
+
+
+def context_hash(script: dict) -> str:
+    """章级上下文身份：任一非派生顶层字段变化（角色、大纲、道具…）都改变此哈希。"""
+    ctx = {k: v for k, v in (script or {}).items() if k not in CONTEXT_EXCLUDED}
+    text = json.dumps(ctx, ensure_ascii=False, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def _script_entries(script: dict) -> dict:
@@ -95,6 +106,7 @@ def build_ledger(script: dict, issues: list, *, rule_fingerprint: str,
             "audit_run": audit_run,
         }
     return {"schema": LEDGER_SCHEMA, "rule_source_fingerprint": rule_fingerprint,
+            "context_hash": context_hash(script),
             "shots": shots, "global_blocking": global_open, "audit_run": audit_run}
 
 
@@ -117,6 +129,9 @@ def plan_incremental(ledger: dict, script: dict) -> dict:
     to_audit = set(seeds)
     for key in seeds:
         to_audit |= _neighbors(key, set(current))
+    context_changed = (ledger or {}).get("context_hash") != context_hash(script)
+    if context_changed:
+        to_audit = set(current)  # 章级上下文变化：所有镜头的审计前提都已改变，整章重审
     if (ledger or {}).get("global_blocking"):
         to_audit |= set(current)  # 整章级 blocking 没有镜头归属，只能整章重判
     locked = {k for k in current
@@ -128,6 +143,7 @@ def plan_incremental(ledger: dict, script: dict) -> dict:
             "changed": sorted(changed, key=_sort_key),
             "blocked": sorted(blocked, key=_sort_key),
             "removed": sorted(removed, key=_sort_key),
+            "context_changed": context_changed,
             "global_open": list((ledger or {}).get("global_blocking") or [])}
 
 
@@ -140,6 +156,9 @@ def merge_incremental(ledger: dict, script: dict, issues: list, to_audit,
     """合并增量复审：送审镜采纳新结论，锁定镜沿用原台账，其余新波动丢弃。"""
     scope = {_norm_key(k) for k in to_audit}
     plan = plan_incremental(ledger, script)
+    all_keys = set(_script_entries(script))
+    if plan["context_changed"] and not scope >= all_keys:
+        raise ValueError("chapter context changed: incremental merge must cover the whole chapter")
     locked = set(plan["locked"])
     blocked, global_open = _blocking_by_key(issues, keys=scope)
     recorded = (ledger or {}).get("shots") or {}
@@ -163,6 +182,7 @@ def merge_incremental(ledger: dict, script: dict, issues: list, to_audit,
         new_global = list((ledger or {}).get("global_blocking") or [])
         new_global += [g for g in global_open if g not in new_global]
     return {"schema": LEDGER_SCHEMA, "rule_source_fingerprint": rule_fingerprint,
+            "context_hash": context_hash(script),
             "shots": shots, "global_blocking": new_global, "audit_run": audit_run}
 
 
@@ -174,6 +194,10 @@ def verify_ledger(ledger: dict, script: dict, *, rule_fingerprint: str | None = 
     if rule_fingerprint is not None and ledger.get("rule_source_fingerprint") != rule_fingerprint:
         problems.append("ledger rule fingerprint %s != gate %s" % (
             ledger.get("rule_source_fingerprint"), rule_fingerprint))
+    if not ledger.get("context_hash"):
+        problems.append("ledger has no chapter context identity")
+    elif ledger.get("context_hash") != context_hash(script):
+        problems.append("chapter context (characters/outline/assets) changed since audit")
     if ledger.get("global_blocking"):
         problems.append("ledger has %d whole-chapter blocking item(s)" % len(ledger["global_blocking"]))
     recorded = ledger.get("shots") or {}

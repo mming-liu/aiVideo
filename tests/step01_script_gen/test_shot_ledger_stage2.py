@@ -221,3 +221,50 @@ def test_revision_hash_is_stable_per_shot():
     shot = {"index": 1, "prompt": "同一内容"}
     assert shot_hash(shot) == shot_hash(dict(reversed(list(shot.items()))))
     assert shot_hash(shot) != shot_hash({"index": 1, "prompt": "不同内容"})
+
+
+# ---------------------------------------------------------------------------
+# 复审修正（P1-1）：章级上下文身份（角色、大纲等）变化必须使台账失效
+# ---------------------------------------------------------------------------
+def _ctx_script():
+    s = _script()
+    s["characters"] = [{"name": "甲", "state": "左臂受伤"}]
+    s["chapter_outline"] = {"climax": "刺杀"}
+    return s
+
+
+def test_context_change_invalidates_ledger_negative():
+    script = _ctx_script()
+    ledger = build_ledger(script, [], rule_fingerprint=FP, audit_run="run-1")
+    edited = copy.deepcopy(script)
+    edited["characters"][0]["state"] = "完好无伤"  # 镜头不动，角色状态改了
+    problems = verify_ledger(ledger, edited, rule_fingerprint=FP)
+    assert any("chapter context" in p for p in problems)
+
+
+def test_context_change_forces_full_rerun_and_blocks_partial_merge_negative():
+    script = _ctx_script()
+    ledger = build_ledger(script, [], rule_fingerprint=FP, audit_run="run-1")
+    edited = copy.deepcopy(script)
+    edited["chapter_outline"]["climax"] = "改写"
+    plan = plan_incremental(ledger, edited)
+    assert plan["context_changed"] is True
+    assert plan["to_audit"] == ["1", "2", "3", "4", "5"]
+    with pytest.raises(ValueError, match="whole chapter"):
+        merge_incremental(ledger, edited, [], ["1", "2"], rule_fingerprint=FP, audit_run="run-2")
+
+
+def test_ledger_without_context_identity_is_rejected_negative():
+    script = _ctx_script()
+    ledger = build_ledger(script, [], rule_fingerprint=FP, audit_run="run-1")
+    ledger.pop("context_hash")
+    assert any("no chapter context identity" in p for p in verify_ledger(ledger, script, rule_fingerprint=FP))
+
+
+def test_derived_field_change_does_not_invalidate_context_positive():
+    script = _ctx_script()
+    ledger = build_ledger(script, [], rule_fingerprint=FP, audit_run="run-1")
+    edited = copy.deepcopy(script)
+    edited["total_duration"] = 99.0
+    edited["timeline"] = [{"index": 1, "start": 0.0, "end": 9.0}]
+    assert verify_ledger(ledger, edited, rule_fingerprint=FP) == []

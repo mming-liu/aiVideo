@@ -159,24 +159,58 @@ def test_rejected_candidate_writes_nothing_negative(tmp_path, monkeypatch):
     assert not (ch / "snapshots").exists()  # 拒收发生在备份之前
 
 
-def test_readback_failure_restores_formal_chapter_negative(tmp_path, monkeypatch):
+def test_readback_failure_rolls_back_inside_transaction_negative(tmp_path, monkeypatch):
     ch = _formal_chapter(tmp_path)
     before = {p.name: p.read_bytes() for p in ch.iterdir() if p.is_file()}
     script, quality, audit = _good()
     cand = _candidate(tmp_path, script, audit)
     monkeypatch.setattr(pc, "recompute_step01_quality", lambda receipt, **kw: quality)
-
-    def fake_publish(receipt, files, *, script_payload=None, label=""):
-        # 模拟发布成功但正式产物与门禁不一致：写入新稿，门禁回读必然失败
-        (ch / "script_result.json").write_text(json.dumps(script_payload, ensure_ascii=False), encoding="utf-8")
-        for name, text in files.items():
-            (ch / name).write_text(text, encoding="utf-8")
-        return list(files)
-
-    monkeypatch.setattr(pc, "apply_refreshed_gate", fake_publish)
+    # 回读阶段门禁必然失败（测试夹具的正式产物不是合法门禁件）：事务必须在发布锁内回滚
     with pytest.raises(pc.ContextError) as info:
         pc.adopt_ledger_candidate(_receipt(ch), cand)
     assert info.value.code == "ledger_adopt_readback_failed"
-    assert "已从备份恢复" in str(info.value)
-    assert {p.name: p.read_bytes() for p in ch.iterdir() if p.is_file() and p.parent == ch} == \
-        {k: v for k, v in before.items()}
+    assert "已在事务内回滚" in str(info.value)
+    # 回滚保留 journal（state=rolled_back）是设计行为；被保护的正式产物必须逐字节恢复
+    protected = {k: v for k, v in before.items() if k in pc.ADOPT_BACKUP_FILES}
+    now = {p.name: p.read_bytes() for p in ch.iterdir() if p.is_file() and p.name in protected}
+    assert now == protected
+    assert not (ch / "step01_adoption.json.tmp").exists()
+
+
+def test_publish_lock_is_held_during_readback_positive(tmp_path, monkeypatch):
+    from shared.publish_txn import PublishError, PublishTransaction
+    import shared.quality_gate as qg
+    ch = _formal_chapter(tmp_path)
+    script, quality, audit = _good()
+    cand = _candidate(tmp_path, script, audit)
+    monkeypatch.setattr(pc, "recompute_step01_quality", lambda receipt, **kw: quality)
+    seen = {}
+
+    def probing_gate(*args, **kwargs):
+        try:
+            PublishTransaction(ch, label="intruder").begin()
+            seen["intruder"] = "got lock"
+        except PublishError as exc:
+            seen["intruder"] = "blocked: %s" % exc
+        raise qg.QualityGateError("probe stop")
+
+    monkeypatch.setattr(qg, "require_semantic_gate", probing_gate)
+    with pytest.raises(pc.ContextError):
+        pc.adopt_ledger_candidate(_receipt(ch), cand)
+    assert seen["intruder"].startswith("blocked:")
+
+
+def test_novel_file_is_passed_to_candidate_recompute_positive(tmp_path, monkeypatch):
+    ch = _formal_chapter(tmp_path)
+    script, quality, audit = _good(issues=[{"severity": "visual_risk", "shot_id": 1, "code": "x"}])
+    cand = _candidate(tmp_path, script, audit)
+    seen = {}
+
+    def fake_recompute(receipt, **kwargs):
+        seen.update(kwargs)
+        return quality
+
+    monkeypatch.setattr(pc, "recompute_step01_quality", fake_recompute)
+    with pytest.raises(pc.ContextError):
+        pc.adopt_ledger_candidate(_receipt(ch), cand, novel_file="/novel/custom.txt")
+    assert seen.get("novel_file") == "/novel/custom.txt"

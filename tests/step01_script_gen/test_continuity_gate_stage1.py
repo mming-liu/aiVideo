@@ -212,3 +212,32 @@ def test_new_codes_registered_and_have_repair_mapping():
     for code in _NEW:
         assert code in CROSS_FIELD_CODES
         assert code in _REPAIR_CODE_FIELDS
+
+
+# ---------------------------------------------------------------------------
+# 复审修正（P2-3）：否定与水下位置不得误判
+# ---------------------------------------------------------------------------
+def test_weapon_state_negation_is_not_possession_negative():
+    shot = _shot(
+        ff=[_entry("甲")], lf=[_entry("甲", states=["未持刀"], props=[])],
+        kfs=[[_entry("甲")]], kf_descs=["甲举步"],
+    )
+    assert not [i for i in _codes(shot) if i.code == "weapon_state_prop_gap"]
+
+
+def test_support_below_boat_is_not_boat_pose_negative():
+    shot = _shot(
+        ff=[_entry("甲")], lf=[_entry("甲")],
+        kfs=[[_entry("甲", pose="船头下方潜泳", support=WATER)]],
+        kf_descs=["甲潜泳"],
+    )
+    assert not [i for i in _codes(shot) if i.code == "support_pose_conflict"]
+
+
+def test_real_boat_pose_still_flagged_after_exclusion_positive():
+    shot = _shot(
+        ff=[_entry("甲")], lf=[_entry("甲")],
+        kfs=[[_entry("甲", pose="船头踞蹲", support=WATER)]],
+        kf_descs=["甲踞蹲"],
+    )
+    assert [i for i in _codes(shot) if i.code == "support_pose_conflict"]

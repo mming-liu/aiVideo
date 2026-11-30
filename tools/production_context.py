@@ -906,7 +906,7 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
     cand_receipt = copy.deepcopy(receipt)
     cand_receipt["formal_chapter"] = str(cand)
     cand_receipt["output_base_override"] = str(cand.parents[2])
-    quality = recompute_step01_quality(cand_receipt)
+    quality = recompute_step01_quality(cand_receipt, novel_file=novel_file)
     problems = check_candidate_for_adoption(script, quality, audit)
     if problems:
         raise ContextError("ledger_adopt_rejected",
@@ -954,8 +954,18 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
     }
     atomic_dump_json(staging / "step01_adoption.json", adoption, ensure_ascii=False, indent=2)
     files = {name: (staging / name).read_text(encoding="utf-8") for name in REFRESH_ARTIFACTS}
-    apply_refreshed_gate(receipt, files, script_payload=script, label="ledger_adopt")
+    from shared.publish_txn import PublishError, PublishTransaction
+    txn = PublishTransaction(ch, expected_old=str(receipt.get("script_revision") or "") or None,
+                             label=ADOPT_SCHEMA)
+    txn.begin()  # 持发布锁：回读与提交之间，其他发布者不能插入
     try:
+        # 备份副本必须与正式原件逐文件一致；不一致在写入前即拒绝
+        for name in txn.existing:
+            if _sha256_file(txn.backup_dir / name) != _sha256_file(ch / name):
+                raise ContextError("ledger_adopt_backup_mismatch", "事务备份与原件不符：%s" % name)
+        atomic_dump_json(ch / "script_result.json", script, ensure_ascii=False, indent=2)
+        for name in REFRESH_ARTIFACTS:
+            (ch / name).write_text(files[name], encoding="utf-8")
         # 回读 1：正式产物摘要与采纳凭据一致
         published = json.loads((ch / "step01_adoption.json").read_text(encoding="utf-8"))
         for name, digest in (published.get("formal_sha256") or {}).items():
@@ -966,9 +976,15 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
         require_semantic_gate(ch / "step01_quality.json", ch / "step01_audit.json", formal_script)
         verify_step01_commit_manifest(ch, formal_script)
     except Exception as exc:
-        restored = restore_formal_chapter(ch, backup)
+        try:
+            txn.rollback("ledger_adopt 回读失败: %s" % exc)
+        except PublishError as rb_exc:
+            raise ContextError("ledger_adopt_rollback_failed",
+                               "回读失败且回滚不完整（锁保留，需 recover_pending）：%s；%s"
+                               % (exc, rb_exc)) from exc
         raise ContextError("ledger_adopt_readback_failed",
-                           "正式回读失败，已从备份恢复（%d 个文件）：%s" % (len(restored), exc)) from exc
+                           "正式回读失败，已在事务内回滚：%s" % exc) from exc
+    txn.commit()
     return {"schema": ADOPT_SCHEMA, "ok": True, "formal_chapter": str(ch),
             "script_revision": revision, "backup": str(backup),
             "written": ["script_result.json"] + list(REFRESH_ARTIFACTS), "model_sends": 0}

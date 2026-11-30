@@ -107,3 +107,30 @@ def test_entry_location_jump_with_time_marker_allowed_positive():
 
 def test_entry_wrong_schema_rejected_negative():
     assert check_entry({"schema": "other"}, _chapter_one()) == ["handoff state missing or wrong schema"]
+
+
+# ---------------------------------------------------------------------------
+# 复审修正（P6、P7）
+# ---------------------------------------------------------------------------
+def test_export_keeps_character_dead_earlier_in_chapter_positive():
+    # 甲在第 1 镜已死，末镜只拍乙：导出仍必须记为已故
+    s1 = _shot(1, location="湾", ff=[_e("甲")], lf=[_e("甲", pose="仰卧", states=["气息全无"])])
+    s2 = _shot(2, location="湾", ff=[_e("乙")], lf=[_e("乙")])
+    h = export_handoff({"shots": [s1, s2]}, chapter_index=1, revision="r", rule_fingerprint="f")
+    assert h["characters"]["甲"]["alive"] is False
+    nxt = {"shots": [_shot(1, location="湾", ff=[_e("甲")], lf=[_e("甲")])]}
+    assert any("已故角色 甲" in p for p in check_entry(h, nxt))
+
+
+def test_corpse_in_continuity_is_allowed_positive():
+    # 已故角色以尸身状态连续入镜：连续性正确，不拒收
+    corpse = _e("甲", pose="车帘后仰卧，心口插刃，气息全无", states=["气息全无"])
+    nxt = {"shots": [_shot(1, location="湾", ff=[corpse, _e("乙")], lf=[_e("乙")])]}
+    assert not [p for p in check_entry(_handoff(), nxt) if "已故角色" in p]
+
+
+def test_reacquire_exempts_only_named_prop_negative():
+    # 「乙拾起石子」不能豁免首帧持有的步摇（同一子句未点名步摇）
+    nxt = {"shots": [_shot(1, location="湾", ff=[_e("乙", props=["步摇"])], lf=[_e("乙")],
+                           motion="乙拾起石子")]}
+    assert any("已失落道具 步摇" in p for p in check_entry(_handoff(), nxt))

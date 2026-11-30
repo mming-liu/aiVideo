@@ -815,6 +815,26 @@ def _sandwich_prop_issues(shot: dict, shot_id) -> list[Issue]:
     return issues
 
 
+# 否定前缀：「未持刀」「没有握刃」不是持有状态（review P2-3）
+_NEGATION_PREFIX = ("未", "无", "不", "没有", "没", "并未", "尚未", "未曾", "不曾")
+# 水下位置词：「船头下方潜泳」中的「船头」不是船上位置（review P2-3）
+_BELOW_BOAT_PHRASES = ("船头下方", "船舷下方", "船侧下方", "船下", "船底", "水下")
+
+
+def _asserted_weapon_state(text: str) -> bool:
+    """状态句是否断言持有武器（武器词前 3 字内无否定前缀）。"""
+    for marker in _WEAPON_STATE_MARKERS:
+        start = 0
+        while True:
+            i = text.find(marker, start)
+            if i < 0:
+                break
+            prefix = text[max(0, i - 3):i]
+            if not any(prefix.endswith(n) for n in _NEGATION_PREFIX):
+                return True
+            start = i + 1
+    return False
+
 def _is_weapon_name(prop: str) -> bool:
     return any(ch in prop for ch in _WEAPON_NAME_CHARS)
 
@@ -825,8 +845,7 @@ def _weapon_state_prop_issues(shot: dict, shot_id) -> list[Issue]:
         for entry in frame_entries(shot, frame_id):
             name = _entry_name(entry)
             states = [str(s).strip() for s in (entry.get("states") or []) if str(s).strip()]
-            marker = next((s for s in states
-                           if any(m in s for m in _WEAPON_STATE_MARKERS)), None)
+            marker = next((s for s in states if _asserted_weapon_state(s)), None)
             if marker is None:
                 continue
             props = [str(p).strip() for p in (entry.get("props") or []) if str(p).strip()]
@@ -848,7 +867,10 @@ def _support_pose_issues(shot: dict, shot_id) -> list[Issue]:
     for frame_id in frame_ids(shot):
         for entry in frame_entries(shot, frame_id):
             pose = str(entry.get("pose") or "")
-            if not any(m in pose for m in _BOAT_POSE_MARKERS):
+            pose_on_boat = pose
+            for phrase in _BELOW_BOAT_PHRASES:
+                pose_on_boat = pose_on_boat.replace(phrase, "")
+            if not any(m in pose_on_boat for m in _BOAT_POSE_MARKERS):
                 continue
             support = entry.get("support")
             if not isinstance(support, dict):
