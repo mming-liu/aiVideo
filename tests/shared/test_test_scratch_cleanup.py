@@ -396,11 +396,35 @@ def test_apply_rejects_touch_only_change(tmp_path):
 def test_apply_rejects_candidate_now_tracked(tmp_path, monkeypatch):
     ws, cache = _ws_with_cache(tmp_path)
     manifest_path, sha = _freeze_ws_manifest(ws, tmp_path)
-    monkeypatch.setattr(ts, "_git_tracked_set", lambda root: {"__pycache__/f0.bin"})
+    monkeypatch.setattr(ts, "_git_tracked_state", lambda root: (True, {"__pycache__/f0.bin"}))
     receipt = ts.apply_cleanup_manifest(manifest_path, expect_sha256=sha)
     assert receipt["status"] == "partial_failed"
     assert any(row["reason"] == "candidate_now_tracked" for row in receipt["failed"])
     assert cache.exists()
+
+
+def test_apply_fails_closed_when_tracked_set_unreadable(tmp_path, monkeypatch):
+    """复核 P1：git ls-files 失败时不得把“跟踪集合为空”当作放行条件。"""
+    ws, cache = _ws_with_cache(tmp_path)
+    manifest_path, sha = _freeze_ws_manifest(ws, tmp_path)
+    monkeypatch.setattr(ts, "_git_tracked_state", lambda root: (False, set()))
+    with pytest.raises(RuntimeError, match="fail-closed"):
+        ts.apply_cleanup_manifest(manifest_path, expect_sha256=sha)
+    assert cache.exists(), "跟踪集合不可读时不得删除任何候选"
+
+
+def test_tracked_state_reports_unreadable_ls_files(tmp_path, monkeypatch):
+    """`git ls-files` 失败必须返回 ok=False（不能退化为空集合 ok=True）。"""
+    monkeypatch.setattr(ts, "git_toplevel", lambda root: tmp_path)
+    monkeypatch.setattr(ts, "_git_output", lambda root, *args: (False, b""))
+    assert ts._git_tracked_state(tmp_path) == (False, set())
+
+
+def test_relpath_comparison_normalizes_separators_and_case():
+    """清单 relpath 的 Windows 反斜杠与大小写差异，不得绕过“已跟踪”比较。"""
+    assert ts._norm_rel_for_compare("__pycache__\\F0.bin", case_insensitive=True) == "__pycache__/f0.bin"
+    assert ts._norm_rel_for_compare("/.tmp/pool/", case_insensitive=False) == ".tmp/pool"
+    assert ts._norm_rel_for_compare("__pycache__\\F0.bin", case_insensitive=False) == "__pycache__/F0.bin"
 
 
 def test_manifest_excludes_unfrozen_candidates(tmp_path, monkeypatch):

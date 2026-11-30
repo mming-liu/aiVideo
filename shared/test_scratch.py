@@ -693,28 +693,46 @@ def git_toplevel(root: Path) -> Path | None:
     return top
 
 
-def _git_tracked_set(root: Path) -> set[str]:
-    """返回 `root` 下（含子目录）已跟踪文件的相对路径集合.\n\n    先从 `root` 找仓库根，再按 `root` 相对仓库根的前缀过滤，保证\n    `--root` 指向仓库子目录时不会得到空集合。\n    """
+def _git_tracked_state(root: Path) -> tuple[bool, set[str]]:
+    """返回 `(ok, tracked)`：`root` 所在仓库的跟踪文件（相对 `root`）。
+
+    `ok=False` 表示 `root` 位于 Git 仓库内，但跟踪集合读取失败（`ls-files` 报错、路径无法
+    相对化）。此时调用方**不得**把空集合当作"没有受控文件"——清理入口必须 fail-closed。
+    不在 Git 仓库内时 `ok=True` 且集合为空（合法情形）。
+    """
     try:
         resolved = Path(root).resolve()
     except OSError:
-        return set()
+        return False, set()
     top = git_toplevel(resolved)
     if top is None:
-        return set()
+        return True, set()
     ok, out = _git_output(top, "ls-files", "-z")
     if not ok:
-        return set()
+        return False, set()
     tracked = {p for p in out.decode("utf-8", "replace").split("\0") if p}
     try:
         rel = resolved.relative_to(top)
     except ValueError:
-        return set()
+        return False, set()
     prefix = rel.as_posix().rstrip("/")
     if not prefix or prefix == ".":
-        return tracked
+        return True, tracked
     prefix += "/"
-    return {p[len(prefix):] for p in tracked if p.startswith(prefix)}
+    return True, {p[len(prefix):] for p in tracked if p.startswith(prefix)}
+
+
+def _git_tracked_set(root: Path) -> set[str]:
+    """返回 `root` 下（含子目录）已跟踪文件的相对路径集合（仅用于盘点；清理请用 `_git_tracked_state`）."""
+    return _git_tracked_state(root)[1]
+
+
+def _norm_rel_for_compare(rel: str, case_insensitive: bool | None = None) -> str:
+    """相对路径比较口径：统一为 POSIX 斜杠、去首尾斜杠；Windows（默认）下忽略大小写。"""
+    if case_insensitive is None:
+        case_insensitive = os.name == "nt"
+    norm = rel.replace("\\", "/").strip("/")
+    return norm.lower() if case_insensitive else norm
 
 
 def _git_status_sets(root: Path) -> tuple[bool, set[str], set[str]]:
@@ -1539,7 +1557,10 @@ def apply_cleanup_manifest(
     spec = resolve_protected_spec(root_p)
     protected_paths = spec["protected_paths"]
     secondary_wts = set(spec["secondary_worktrees"])
-    tracked = _git_tracked_set(root_p)
+    tracked_ok, tracked = _git_tracked_state(root_p)
+    if not tracked_ok:
+        # fail-closed：无法确认哪些文件受 Git 跟踪时，拒绝任何删除
+        raise RuntimeError("Git 跟踪集合读取失败，拒绝执行清理（fail-closed）")
     receipt_path = Path(receipt_out).resolve() if receipt_out is not None else None
 
     done_ids: set[str] = set()
@@ -1609,10 +1630,12 @@ def apply_cleanup_manifest(
                 _flush_receipt()
                 continue
             if target.exists():
-                rel = str(cand.get("relpath") or "")
+                rel = _norm_rel_for_compare(str(cand.get("relpath") or ""))
                 reject_reason = ""
-                if rel and any(t == rel or t.startswith(rel.rstrip("/") + "/")
-                               for t in tracked):
+                if rel and any(
+                        _norm_rel_for_compare(t) == rel
+                        or _norm_rel_for_compare(t).startswith(rel + "/")
+                        for t in tracked):
                     reject_reason = "candidate_now_tracked"
                 elif target.name == ".git" or (target / ".git").exists():
                     reject_reason = "candidate_contains_git"
