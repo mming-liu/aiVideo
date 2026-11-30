@@ -11,6 +11,8 @@ from __future__ import annotations
 
 import os
 
+import pytest
+
 if os.name == "nt":
     from _pytest import pathlib as _pytest_pathlib
     import _pytest.tmpdir as _pytest_tmpdir
@@ -64,3 +66,18 @@ if os.name == "nt":
         return path
 
     _tempfile.mkdtemp = _mkdtemp
+
+
+@pytest.fixture(autouse=True)
+def _restore_process_log_context():
+    """每个用例结束后恢复进程级日志落点（`shared.log_utils`）。
+
+    候选模式入口会调用 `set_log_context()` 设置全局落点，遇到 `SystemExit` 时不复位；
+    同一进程内后续用例会读到残留路径（如 `test_run_context` / `test_log_routing` 的失败）。
+    生产进程随退出清空，无需改业务代码；这里只把测试隔离做完整。
+    """
+    from shared import log_utils
+
+    before = log_utils.current_log_dir()
+    yield
+    log_utils.set_log_context(before)
