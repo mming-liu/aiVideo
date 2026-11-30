@@ -2,7 +2,7 @@
 """production_context - 从 step01 采纳凭据建立后续阶段的运行上下文（P02 单源）.
 
 **为什么需要它**：正式章节目录在 `output/<小说>/part_NN_<部>/chapter_NNN`，而
-`.env.content` 的 `OUTPUT_BASE` 默认是 `./output/video`；`DURATION_*` 在
+`.env.content` 的 `OUTPUT_BASE` 默认是 `./output`；`DURATION_*` 在
 `shared/config.py` 里是 **import 期求值**的常量，`shared/quality_gate.py` 又用
 它们核 `step01_commit.json` 里的 `duration_band`。两者任一不一致，下游阶段会在
 `_require_duration_band` 处被判 `duration_band mismatch`——而错误信息只会说
@@ -944,6 +944,47 @@ def main(argv=None) -> int:
 
     _print_json(result)
     return 0
+
+
+def refresh_isolated_quality(chapter_dir) -> dict:
+    """SC4：隔离副本内**重算**确定性质量门（零模型调用；只允许 `.tmp/` 下的章节）。
+
+    正式 `output/` 下的章节一律拒绝。采纳凭据在副本内改写到隔离路径后，按当前规则
+    真实重算 quality 报告；只有 PASS 且无 blocking 才写回副本的 step01_quality.json。
+    不改写审计、commit、采纳凭据的修订号，也不把旧报告的修订号直接改掉。
+    """
+    import copy
+    import json
+    from shared.json_io import atomic_dump_json
+    ch = Path(chapter_dir).resolve()
+    iso_root = (Path(__file__).resolve().parent.parent / ".tmp").resolve()
+    try:
+        ch.relative_to(iso_root)
+    except ValueError:
+        raise ContextError("isolated_refresh_outside_tmp",
+                           "只允许刷新 .tmp/ 隔离副本，拒绝：%s" % ch) from None
+    receipt_path = ch / "step01_adoption.json"
+    if not receipt_path.is_file():
+        raise ContextError("isolated_receipt_missing", "副本缺少采纳凭据：%s" % receipt_path)
+    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    base = ch.parents[2]  # <base>/<小说>/<部>/<章>
+    try:
+        base.relative_to(iso_root)
+    except ValueError:
+        raise ContextError("isolated_base_outside_tmp", "输出根不在 .tmp/ 下：%s" % base) from None
+    iso_receipt = copy.deepcopy(receipt)
+    iso_receipt["formal_chapter"] = str(ch)
+    iso_receipt["output_base_override"] = str(base)
+    quality = recompute_step01_quality(iso_receipt)
+    if quality.get("status") != "PASS" or quality.get("blocking"):
+        raise ContextError(
+            "isolated_quality_blocked",
+            "副本确定性质量门未通过（status=%s blocking=%s）" % (
+                quality.get("status"), quality.get("blocking")),
+            categories=quality.get("blocking_categories") or [])
+    atomic_dump_json(ch / "step01_quality.json", quality, ensure_ascii=False, indent=2)
+    return {"ok": True, "chapter": str(ch), "status": quality.get("status"),
+            "script_revision": quality.get("script_revision"), "model_sends": 0}
 
 
 if __name__ == "__main__":
