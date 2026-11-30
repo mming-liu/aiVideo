@@ -966,7 +966,14 @@ def refresh_isolated_quality(chapter_dir) -> dict:
     receipt_path = ch / "step01_adoption.json"
     if not receipt_path.is_file():
         raise ContextError("isolated_receipt_missing", "副本缺少采纳凭据：%s" % receipt_path)
-    receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    try:
+        receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ContextError("isolated_receipt_corrupt", "副本采纳凭据无法读取/解析：%s" % exc) from None
+    if not isinstance(receipt, dict):
+        raise ContextError("isolated_receipt_corrupt", "副本采纳凭据不是 JSON 对象")
+    if len(ch.parents) < 3:
+        raise ContextError("isolated_base_outside_tmp", "副本路径层级不足：%s" % ch)
     base = ch.parents[2]  # <base>/<小说>/<部>/<章>
     try:
         base.relative_to(iso_root)
