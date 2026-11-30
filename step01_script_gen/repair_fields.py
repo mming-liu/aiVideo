@@ -184,6 +184,11 @@ _REPAIR_CODE_FIELDS: dict = {
     # 同帧其它叶子、其他帧、旁白与角色身份都不在授权内（总计划 §2.3「禁止顺带修改」）。
     "frame_presence_consistency": (),
     "prop_possession_consistency": (),
+    # 计划阶段 1（确定性连续性门禁）：issue 自带精确叶子路径，与上两条同口径，留空。
+    "frame_presence_gap": (),
+    "prop_sandwich_gap": (),
+    "weapon_state_prop_gap": (),
+    "support_pose_conflict": (),
     # 「对应 frame 的 pose；必要时对应 desc」（总计划 §2.3 授权表）。
     "frame_stage_pose_consistency": ("lf_desc",),
     # motion_desc 与相关 KF；LF 结果事实、旁白、无关事件不在授权内。

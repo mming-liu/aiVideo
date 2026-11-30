@@ -694,6 +694,184 @@ def _camera_conflict_issues(shot: dict, shot_id) -> list[Issue]:
 # ---------------------------------------------------------------------------
 # 入口
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
+# 5–7. 确定性连续性门禁（计划阶段 1，零模型调用）
+# ---------------------------------------------------------------------------
+# 三条都只在**结构关系高置信**时命中：正例（合法入场/离场、拾取/脱手、潜伏水中）
+# 必须放行；开放语义（「似乎」「心神不定」）仍交 final audit。
+#
+# 5. frame_presence_gap / prop_sandwich_gap（三明治空洞）
+#    同一角色（或同一道具的持有者）在 ff 与 lf 都在场，中间某个 kf 却整条缺失；
+#    镜内任何动作子句都没有写明它离场/入场/被遮挡/拾取/脱手，判为空洞。
+#    正例保护：中途入场（ff 无）、中途离场（lf 无）、有过渡词的动作都不判。
+_SANDWICH_TRANSIT_WORDS = (
+    "走出", "离开", "退场", "没入", "入水", "潜回", "移出", "走入", "进入", "入场",
+    "出水", "移入", "显露", "重新出现", "遮挡", "遮住", "被挡", "昏迷", "倒下", "抬走",
+)
+_SANDWICH_PROP_TRANSFER_WORDS = (
+    "拾起", "捡起", "拔出", "拔下", "抽出", "取出", "夺过", "夺回", "递给", "交给",
+    "丢下", "扔下", "摔落", "抛出", "脱手", "滑落", "掉落", "坠入", "沉入", "放下",
+    "插入", "插进", "刺入", "刺中", "拿起",
+)
+# 6. weapon_state_prop_gap：states 写了「插刃/持刃」这类持久武器状态，同帧 props
+#    却没有任何武器名（道具与状态不一致）。武器名只认构词里带刃/剑/刀/匕/枪/矛的词。
+_WEAPON_STATE_MARKERS = ("插刃", "持刃", "握刃", "持刀", "握刀", "持剑", "握剑", "持匕", "握匕")
+_WEAPON_NAME_CHARS = ("刃", "剑", "刀", "匕", "枪", "矛")
+# 7. support_pose_conflict：pose 落在船上位置（船头/船舷/船梢/船板/甲板），
+#    support 却是水面下/水中/水湾。「潜伏水中」这类纯水中姿态不判。
+_BOAT_POSE_MARKERS = ("船头", "船舷", "船梢", "船板", "甲板")
+_WATER_SUPPORT_MARKERS = ("水面下", "水下", "水中")
+
+
+def _entry_name(entry: dict) -> str:
+    return _norm_name(entry.get("name"))
+
+
+def _name_in_frame_entries(entries: list[dict], name: str) -> dict | None:
+    for entry in entries:
+        if _entry_name(entry) == name:
+            return entry
+    return None
+
+
+def _shot_clauses(shot: dict) -> list[str]:
+    texts = [str(shot.get("motion_desc") or "")]
+    texts += [frame_text(shot, fid) for fid in frame_ids(shot)]
+    out: list[str] = []
+    for text in texts:
+        out.extend(_clauses(text))
+    return out
+
+
+def _has_transit_clause(clauses: list[str], name: str, words: tuple) -> bool:
+    return any(name and name in c and any(w in c for w in words) for c in clauses)
+
+
+def _sandwich_issues(shot: dict, shot_id) -> list[Issue]:
+    kf_ids = [fid for fid in frame_ids(shot) if fid.startswith("kf")]
+    if not kf_ids:
+        return []
+    ff_entries = frame_entries(shot, "ff")
+    lf_entries = frame_entries(shot, "lf")
+    clauses = _shot_clauses(shot)
+    issues: list[Issue] = []
+    for ff_entry in ff_entries:
+        name = _entry_name(ff_entry)
+        if not name or ff_entry.get("on_screen") is False:
+            continue
+        lf_entry = _name_in_frame_entries(lf_entries, name)
+        if lf_entry is None or lf_entry.get("on_screen") is False:
+            continue  # 中途离场：ff 在、lf 不在，属于合法退场
+        for fid in kf_ids:
+            kf_entries = frame_entries(shot, fid)
+            kf_entry = _name_in_frame_entries(kf_entries, name)
+            if kf_entry is not None and kf_entry.get("on_screen") is not False:
+                continue
+            if _has_transit_clause(clauses, name, _SANDWICH_TRANSIT_WORDS):
+                continue
+            issues.append(Issue(
+                code="frame_presence_gap", severity="visual_risk",
+                message=(f"{name} 在 ff 与 lf 都在场，但 {fid} 布局中缺失，"
+                         f"且镜内没有离场或遮挡的过渡描述（三明治空洞）"),
+                shot_id=shot_id, frame_id=fid, entity_id=name,
+                field_path=_layout_field_path(fid, "on_screen"),
+                evidence=f"ff/lf 均有 {name}，{fid} 缺失", repairable=True,
+            ))
+    return issues
+
+
+def _sandwich_prop_issues(shot: dict, shot_id) -> list[Issue]:
+    kf_ids = [fid for fid in frame_ids(shot) if fid.startswith("kf")]
+    if not kf_ids:
+        return []
+    ff_entries = frame_entries(shot, "ff")
+    lf_entries = frame_entries(shot, "lf")
+    clauses = _shot_clauses(shot)
+    issues: list[Issue] = []
+    for ff_entry in ff_entries:
+        name = _entry_name(ff_entry)
+        lf_entry = _name_in_frame_entries(lf_entries, name)
+        if not name or lf_entry is None:
+            continue
+        both = [p for p in (ff_entry.get("props") or []) if p in (lf_entry.get("props") or [])]
+        for prop in both:
+            prop = str(prop).strip()
+            if not prop or _has_transit_clause(clauses, prop, _SANDWICH_PROP_TRANSFER_WORDS):
+                continue
+            for fid in kf_ids:
+                kf_entry = _name_in_frame_entries(frame_entries(shot, fid), name)
+                if kf_entry is None or kf_entry.get("on_screen") is False:
+                    continue  # 角色整条缺失由 frame_presence_gap 负责
+                if prop in [str(p).strip() for p in (kf_entry.get("props") or [])]:
+                    continue
+                issues.append(Issue(
+                    code="prop_sandwich_gap", severity="visual_risk",
+                    message=(f"{name} 在 ff 与 lf 都持有 {prop}，但 {fid} 布局中丢失该道具，"
+                             f"且镜内没有拾取、脱手或夺取的描述（道具三明治空洞）"),
+                    shot_id=shot_id, frame_id=fid, entity_id=name,
+                    field_path=_layout_field_path(fid, "props"),
+                    evidence=f"ff/lf 均持有 {prop}，{fid} 缺失", repairable=True,
+                ))
+    return issues
+
+
+def _is_weapon_name(prop: str) -> bool:
+    return any(ch in prop for ch in _WEAPON_NAME_CHARS)
+
+
+def _weapon_state_prop_issues(shot: dict, shot_id) -> list[Issue]:
+    issues: list[Issue] = []
+    for frame_id in frame_ids(shot):
+        for entry in frame_entries(shot, frame_id):
+            name = _entry_name(entry)
+            states = [str(s).strip() for s in (entry.get("states") or []) if str(s).strip()]
+            marker = next((s for s in states
+                           if any(m in s for m in _WEAPON_STATE_MARKERS)), None)
+            if marker is None:
+                continue
+            props = [str(p).strip() for p in (entry.get("props") or []) if str(p).strip()]
+            if any(_is_weapon_name(p) for p in props):
+                continue
+            issues.append(Issue(
+                code="weapon_state_prop_gap", severity="visual_risk",
+                message=(f"{frame_id} 中 {name} 的状态写「{marker}」，"
+                         f"但同帧 props 没有对应武器"),
+                shot_id=shot_id, frame_id=frame_id, entity_id=name,
+                field_path=_layout_field_path(frame_id, "props"),
+                evidence=marker, repairable=True,
+            ))
+    return issues
+
+
+def _support_pose_issues(shot: dict, shot_id) -> list[Issue]:
+    issues: list[Issue] = []
+    for frame_id in frame_ids(shot):
+        for entry in frame_entries(shot, frame_id):
+            pose = str(entry.get("pose") or "")
+            if not any(m in pose for m in _BOAT_POSE_MARKERS):
+                continue
+            support = entry.get("support")
+            if not isinstance(support, dict):
+                continue
+            surface = str(support.get("surface") or "")
+            kind = str(support.get("kind") or "")
+            sid = str(support.get("id") or "")
+            on_water = (any(m in surface or m in kind for m in _WATER_SUPPORT_MARKERS)
+                        or sid.startswith("water"))
+            if not on_water:
+                continue
+            name = _entry_name(entry)
+            issues.append(Issue(
+                code="support_pose_conflict", severity="visual_risk",
+                message=(f"{frame_id} 中 {name} 的 pose「{pose}」位于船上，"
+                         f"但 support 是水面（{sid or surface}）"),
+                shot_id=shot_id, frame_id=frame_id, entity_id=name,
+                field_path=_layout_field_path(frame_id, "support"),
+                evidence=pose, repairable=True,
+            ))
+    return issues
+
+
 CROSS_FIELD_CODES = (
     "frame_presence_consistency",
     "prop_possession_consistency",
@@ -704,6 +882,10 @@ CROSS_FIELD_CODES = (
     "cross_shot_lighting_conflict",
     "adjacent_state_break",
     "intra_shot_camera_conflict",
+    "frame_presence_gap",
+    "prop_sandwich_gap",
+    "weapon_state_prop_gap",
+    "support_pose_conflict",
 )
 
 CHECKS = (
@@ -713,6 +895,10 @@ CHECKS = (
     _result_action_issues,
     _weapon_hand_issues,
     _camera_conflict_issues,
+    _sandwich_issues,
+    _sandwich_prop_issues,
+    _weapon_state_prop_issues,
+    _support_pose_issues,
 )
 
 
