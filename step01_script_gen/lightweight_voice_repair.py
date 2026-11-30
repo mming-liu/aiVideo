@@ -203,11 +203,18 @@ def _resolve_speaker(paragraph, quote, characters):
         if j > 0:
             left = list(dict.fromkeys(_names_in(owner[:j], characters)))
             if len(left) == 1:
-                return left[0], owner, "ok"
+                # 「甲对乙说」「甲朝乙喊」：言语动词必须紧接受话介词，中间不跨标点；
+                # 「甲朝窗外望去，门外有人问道」中的「问道」与「朝」之间隔着标点，不算甲的发言。
+                if re.search(re.escape(mark) + _NOT_BETWEEN_RE + _SPEECH_VERB_RE, owner[j:]):
+                    return left[0], owner, "ok"
+                return "", owner, "unresolved"
             return "", owner, "ambiguous" if left else "unresolved"
     uniq = list(dict.fromkeys(_names_in(owner, characters)))
     if any(mark in owner for mark in _CONJUNCTION):
-        return (uniq[0], owner, "ok") if len(uniq) == 1 else ("", owner, "ambiguous")
+        # 背景连词（「随着甲和丫鬟的惊叫」）不构成发言证据：唯一姓名同样必须紧接言语动词
+        if len(uniq) == 1 and _name_bound_to_speech(uniq[0], owner):
+            return uniq[0], owner, "ok"
+        return "", owner, ("ambiguous" if len(uniq) > 1 else "unresolved")
     if len(uniq) == 1:
         # 唯一姓名只有紧接言语动词（「甲低声道：」）时才算主体；背景、原因或前一动作里的人物
         # 不能仅因唯一出现就成为说话人——那是 unresolved，交内容核验，不自动换说话人。

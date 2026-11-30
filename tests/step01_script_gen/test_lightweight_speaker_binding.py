@@ -40,9 +40,24 @@ def test_unbound_name_never_turns_into_automatic_speaker_change():
     assert status != "ok" or speaker != "钱二"
 
 
+def test_background_conjunction_with_single_known_name_is_not_speaker():
+    # 复核反例：连词背景 + 唯一已知角色，但姓名后没有言语动词 ⇒ 不得因连词分支直接判为说话人
+    paragraph = "随着赵一和丫鬟的惊叫，有人问道：“谁在那里？”"
+    speaker, _basis, status = _resolve(paragraph)
+    assert status != "ok"
+    assert speaker != "赵一"
+
+
 def test_two_names_joined_stay_ambiguous():
     speaker, _basis, status = _resolve("赵一和钱二道：“走吧。”")
     assert status == "ambiguous" and speaker == ""
+
+
+def test_motion_preposition_is_not_addressee_for_speaker():
+    # 复核反例：「朝」作为动作介词（朝窗外望去）后接他人的发言，不得把赵一判为说话人
+    speaker, _basis, status = _resolve("赵一朝窗外望去，门外有人问道：“谁？”")
+    assert status != "ok"
+    assert speaker != "赵一"
 
 
 def test_addressee_pattern_still_takes_left_side_as_speaker():
