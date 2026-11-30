@@ -53,6 +53,13 @@ def test_two_names_joined_stay_ambiguous():
     assert status == "ambiguous" and speaker == ""
 
 
+def test_second_preposition_later_in_sentence_does_not_bind_speaker():
+    # 审计反例：首个「朝」是动作，后文再次出现「朝他问道」——不得因后半句的介词把赵一判为说话人
+    speaker, _basis, status = _resolve("赵一朝窗外望去，旁人朝他问道：“谁？”")
+    assert status != "ok"
+    assert speaker != "赵一"
+
+
 def test_motion_preposition_is_not_addressee_for_speaker():
     # 复核反例：「朝」作为动作介词（朝窗外望去）后接他人的发言，不得把赵一判为说话人
     speaker, _basis, status = _resolve("赵一朝窗外望去，门外有人问道：“谁？”")

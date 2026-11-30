@@ -205,7 +205,8 @@ def _resolve_speaker(paragraph, quote, characters):
             if len(left) == 1:
                 # 「甲对乙说」「甲朝乙喊」：言语动词必须紧接受话介词，中间不跨标点；
                 # 「甲朝窗外望去，门外有人问道」中的「问道」与「朝」之间隔着标点，不算甲的发言。
-                if re.search(re.escape(mark) + _NOT_BETWEEN_RE + _SPEECH_VERB_RE, owner[j:]):
+                # match 而非 search：言语动词必须从**当前**介词起连续出现，不得跨到后文再次出现的介词
+                if re.match(re.escape(mark) + _NOT_BETWEEN_RE + _SPEECH_VERB_RE, owner[j:]):
                     return left[0], owner, "ok"
                 return "", owner, "unresolved"
             return "", owner, "ambiguous" if left else "unresolved"
