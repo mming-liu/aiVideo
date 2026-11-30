@@ -11,11 +11,13 @@
 - 默认只读扫描，绝不修改或删除任何文件；
 - 禁止无清单的 `--apply` / `--apply --permanent`（直接拒收，退出码 2）；
 - T0（正式产物、凭据、Git 跟踪源码、长期证据、活动 worktree、`.keep` 保护树、链接/reparse）物理跳过；
-- T3（归属不明未跟踪/混合项）绝不自动列入清理，只输出人工裁决列表；
+- T3（归属不明未跟踪/混合项）绝不自动列入清理，只输出人工裁决列表；经
+  `--t3-approve-file` 逐项人工批准后可入清单（仍须 `--apply` 绑定清单 SHA-256 才执行）；
 - 清理前后自动执行 `IntegrityGuard` 保护区零变动核验并写原子续跑回执。
 """
 from __future__ import annotations
 
+import json
 import os
 import sys
 import time
@@ -249,6 +251,22 @@ def _print_report(report: dict) -> None:
           "--apply --manifest <path> --expect-sha256 <sha>")
 
 
+def _load_t3_approvals(path) -> list:
+    """读人工裁决的 T3 批准清单（JSON 字符串数组）.
+
+    缺省 = 无批准；格式错误/不可读一律 fail-closed（抛 ValueError，由调用方拒收）。
+    """
+    if not path:
+        return []
+    try:
+        raw = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ValueError("T3 批准清单不可读：%s" % exc) from exc
+    if not isinstance(raw, list) or not all(isinstance(x, str) for x in raw):
+        raise ValueError("T3 批准清单必须是 JSON 字符串数组：%s" % path)
+    return raw
+
+
 def _build_cli() -> StandardCliTool:
     cli = StandardCliTool(name="cleanup_test_artifacts",
                           description="安全清理工具（默认只读；--apply 强制绑定清单与 SHA-256）")
@@ -277,6 +295,9 @@ def _build_cli() -> StandardCliTool:
                         help="额外纳入 IntegrityGuard 快照保护的文件/目录")
     parser.add_argument("--manifest-out", default=None,
                         help="冻结 workspace.cleanup/1 审批清单到指定 JSON 路径")
+    parser.add_argument("--t3-approve-file", default=None,
+                        help="人工裁决批准的 T3 项清单（JSON 字符串数组，relpath 必须精确"
+                             "匹配冻结发现；仅在冻结清单时生效，执行仍需 --apply 绑定清单 SHA-256）")
     parser.add_argument("--apply", action="store_true",
                         help="按已审批清单执行清理（必须同时提供 --manifest 与 --expect-sha256）")
     parser.add_argument("--manifest", default=None,
@@ -369,11 +390,17 @@ def main(argv=None) -> int:
             or p == spec["output_base"]
         ] + [Path(p) for p in (args.protect or ())]
         prot_snap = IntegrityGuard.snapshot(snap_targets, base_root=ws_root)
-        manifest = build_cleanup_manifest(
-            discovery, allow_tiers=allow_tiers or ("T1", "T2"),
-            protection_snapshot=prot_snap,
-            action=args.mode or ("permanent" if args.permanent else "recycle"),
-        )
+        try:
+            approved_t3 = _load_t3_approvals(args.t3_approve_file)
+            manifest = build_cleanup_manifest(
+                discovery, allow_tiers=allow_tiers or ("T1", "T2"),
+                approved_t3_relpaths=approved_t3,
+                protection_snapshot=prot_snap,
+                action=args.mode or ("permanent" if args.permanent else "recycle"),
+            )
+        except ValueError as exc:
+            sys.stderr.write("拒绝冻结清单：%s\n" % exc)
+            return StandardCliTool.EXIT_USAGE_OR_ERROR
         if args.manifest_out:
             ReportWriter.write_json(args.manifest_out, manifest)
         out_target = args.output or args.json_out
@@ -387,6 +414,9 @@ def main(argv=None) -> int:
                   % (args.manifest_out, manifest["manifest_sha256"],
                      s["candidate_count"], _human(s["candidate_bytes"]),
                      s["candidate_files"], s["t0_count"], s["t3_count"]))
+            if s.get("approved_t3_count"):
+                print("已按人工裁决纳入 T3：%d 项（清单内 approved_t3 记录精确 relpath）"
+                      % s["approved_t3_count"])
         return 0
 
     roots = [Path(p) for p in (args.root or _default_roots())]

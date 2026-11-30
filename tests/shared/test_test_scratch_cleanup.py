@@ -258,6 +258,78 @@ def test_manifest_tamper_archive_resume_and_post_freeze_guard(tmp_path):
     assert rec["skipped"] == 1
 
 
+def test_build_cleanup_manifest_requires_explicit_t3_approval(tmp_path):
+    """T3 默认不入清单；只有逐项人工批准、且命中冻结发现的 relpath 才入清单."""
+    ws = tmp_path / "ws"
+    (ws / ".git").mkdir(parents=True)
+    (ws / "output").mkdir()
+    _make_dir(ws, "__pycache__", age_sec=10.0)
+    _make_dir(ws / ".tmp", "recent_job", age_sec=2 * 3600, files=2)
+    disc = ts.discover_workspace_candidates(ws, t2_ttl_hours=168.0)
+
+    m0 = ts.build_cleanup_manifest(disc)
+    assert all(c["tier"] != "T3" for c in m0["candidates"])
+    assert m0["approved_t3"] == []
+
+    m1 = ts.build_cleanup_manifest(disc, approved_t3_relpaths=[".tmp/recent_job"])
+    t3 = [c for c in m1["candidates"] if c["tier"] == "T3"]
+    assert [c["relpath"] for c in t3] == [".tmp/recent_job"]
+    assert m1["approved_t3"] == [".tmp/recent_job"]
+    assert m1["summary"]["approved_t3_count"] == 1
+    assert m1["manifest_sha256"] != m0["manifest_sha256"]
+
+    with pytest.raises(ValueError, match="不在冻结发现"):
+        ts.build_cleanup_manifest(disc, approved_t3_relpaths=[".tmp/not_discovered"])
+    with pytest.raises(ValueError, match="重复"):
+        ts.build_cleanup_manifest(
+            disc, approved_t3_relpaths=[".tmp/recent_job", ".tmp/recent_job"])
+
+
+def test_cleanup_tool_t3_approve_file_flow(tmp_path):
+    """CLI：--t3-approve-file 冻结进清单 → 绑定 SHA 后按清单回收（含 T3 项）."""
+    ws = tmp_path / "ws"
+    (ws / ".git").mkdir(parents=True)
+    (ws / "output").mkdir()
+    cache = _make_dir(ws, "__pycache__", age_sec=10.0)
+    recent = _make_dir(ws / ".tmp", "recent_job", age_sec=2 * 3600, files=2)
+    approve = tmp_path / "t3_approve.json"
+    approve.write_text(json.dumps([".tmp/recent_job"]), encoding="utf-8")
+    manifest_path = tmp_path / "t3_manifest.json"
+
+    rc = tool.main(["--discover", "--workspace-root", str(ws),
+                    "--t3-approve-file", str(approve), "--mode", "permanent",
+                    "--manifest-out", str(manifest_path)])
+    assert rc == 0
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    relpaths = {c["relpath"] for c in manifest["candidates"]}
+    assert ".tmp/recent_job" in relpaths and "__pycache__" in relpaths
+    assert manifest["approved_t3"] == [".tmp/recent_job"]
+
+    rc2 = tool.main(["--apply", "--manifest", str(manifest_path),
+                     "--expect-sha256", manifest["manifest_sha256"],
+                     "--mode", "permanent"])
+    assert rc2 == 0
+    assert not recent.exists()
+    assert not cache.exists()
+
+
+def test_cleanup_tool_t3_approve_file_rejects_bad_input(tmp_path):
+    ws = tmp_path / "ws"
+    (ws / ".git").mkdir(parents=True)
+    (ws / "output").mkdir()
+    bad = tmp_path / "bad.json"
+    bad.write_text("not-a-json-list", encoding="utf-8")
+    assert tool.main(["--discover", "--workspace-root", str(ws),
+                      "--t3-approve-file", str(bad),
+                      "--manifest-out", str(tmp_path / "m.json")]) == 2
+    unknown = tmp_path / "unknown.json"
+    unknown.write_text(json.dumps([".tmp/definitely_not_there"]), encoding="utf-8")
+    assert tool.main(["--discover", "--workspace-root", str(ws),
+                      "--t3-approve-file", str(unknown),
+                      "--manifest-out", str(tmp_path / "m2.json")]) == 2
+    assert not (tmp_path / "m2.json").exists()
+
+
 def test_workspace_temp_manager_lifecycle_and_integrity_guard(tmp_path):
     mgr = ts.WorkspaceTempManager(tmp_path / "managed", default_ttl_hours=1.0)
     with mgr.scoped("ok_job") as work:

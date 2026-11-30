@@ -1449,53 +1449,86 @@ def build_cleanup_manifest(
     discovery: dict[str, Any],
     *,
     allow_tiers: tuple[str, ...] = ("T1", "T2"),
+    approved_t3_relpaths: "list[str] | None" = None,
     protection_snapshot: dict[str, Any] | None = None,
     action: str = "recycle",
 ) -> dict[str, Any]:
-    """从 H0 发现结果冻结可审批清单（`workspace.cleanup/1`），绑定 SHA-256."""
+    """从 H0 发现结果冻结可审批清单（`workspace.cleanup/1`），绑定 SHA-256.
+
+    `approved_t3_relpaths`：**人工裁决后**逐项批准的 T3 relpath 列表。
+    T3 默认绝不进入自动清单；只有这里点名、且能在**同一份冻结发现**里精确匹配到
+    的项才会入清单——匹配不到或不可读即 fail-closed（防止把盘面变化后的新路径
+    冒充旧批准，或把 ACL 不可读项盲删）。
+    """
     allowed = tuple(t for t in allow_tiers if t in ("T1", "T2"))
     selected: list[dict[str, Any]] = []
     unfrozen: list[dict[str, Any]] = []
     tiers = discovery.get("tiers") or {}
+
+    def _freeze(tier: str, idx: int, row: dict[str, Any]) -> dict[str, Any] | None:
+        p = Path(row["path"])
+        identity = _member_identity(p)
+        problem = ""
+        if identity["reparse"]:
+            problem = "contains_reparse_or_link"
+        elif identity["unreadable"]:
+            problem = "unreadable_members"
+        elif identity["too_many_members"]:
+            problem = "too_many_members"
+        elif not identity["digest"]:
+            problem = "identity_unavailable"
+        if problem:
+            # 信息不完整不得进入自动清单：留痕并交给人工重新盘点。
+            unfrozen.append({
+                "relpath": row["relpath"], "path": str(p), "tier": tier,
+                "reason": problem, "detail": (identity["unreadable"] or [])[:3],
+            })
+            return None
+        return {
+            "id": f"{tier}-{idx:04d}",
+            "path": str(p),
+            "relpath": row["relpath"],
+            "tier": tier,
+            "category": row["category"],
+            "reason": row["reason"],
+            "is_dir": bool(row["is_dir"]),
+            "size_bytes": int(identity["bytes"]),
+            "files": int(identity["files"]),
+            "newest_mtime": float(identity["newest_mtime"]),
+            "members_digest": identity["digest"],
+            "action": action,
+        }
+
     for tier in allowed:
         for idx, row in enumerate(tiers.get(tier) or [], 1):
-            p = Path(row["path"])
-            identity = _member_identity(p)
-            problem = ""
-            if identity["reparse"]:
-                problem = "contains_reparse_or_link"
-            elif identity["unreadable"]:
-                problem = "unreadable_members"
-            elif identity["too_many_members"]:
-                problem = "too_many_members"
-            elif not identity["digest"]:
-                problem = "identity_unavailable"
-            if problem:
-                # 信息不完整不得进入自动清单：留痕并交给人工重新盘点。
-                unfrozen.append({
-                    "relpath": row["relpath"], "path": str(p), "tier": tier,
-                    "reason": problem, "detail": (identity["unreadable"] or [])[:3],
-                })
-                continue
-            selected.append({
-                "id": f"{tier}-{idx:04d}",
-                "path": str(p),
-                "relpath": row["relpath"],
-                "tier": tier,
-                "category": row["category"],
-                "reason": row["reason"],
-                "is_dir": bool(row["is_dir"]),
-                "size_bytes": int(identity["bytes"]),
-                "files": int(identity["files"]),
-                "newest_mtime": float(identity["newest_mtime"]),
-                "members_digest": identity["digest"],
-                "action": action,
-            })
+            entry = _freeze(tier, idx, row)
+            if entry is not None:
+                selected.append(entry)
+    approved_t3: list[str] = []
+    seen: set[str] = set()
+    for raw in approved_t3_relpaths or []:
+        rel = str(raw or "").strip().replace("\\", "/")
+        if not rel:
+            raise ValueError("approved_t3_relpaths 含空 relpath")
+        if rel in seen:
+            raise ValueError("approved T3 relpath 重复：%s" % rel)
+        seen.add(rel)
+        row = next((r for r in (tiers.get("T3") or [])
+                    if str(r.get("relpath") or "").replace("\\", "/") == rel), None)
+        if row is None:
+            raise ValueError("T3 批准项不在冻结发现中（拒绝把未知路径当已批准）：%s" % rel)
+        if str(row.get("category") or "") == "unreadable_access_denied":
+            raise ValueError("T3 批准项不可读（ACL 拒绝），无法冻结成员身份：%s" % rel)
+        entry = _freeze("T3", len(approved_t3) + 1, row)
+        if entry is not None:
+            selected.append(entry)
+            approved_t3.append(rel)
     manifest: dict[str, Any] = {
         "schema": SCHEMA_CLEANUP_MANIFEST,
         "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "root": str(discovery["root"]),
         "allow_tiers": list(allowed),
+        "approved_t3": approved_t3,
         "action": action,
         "t2_ttl_hours": float(discovery.get("t2_ttl_hours", DEFAULT_T2_TTL_HOURS)),
         "t0_excluded": [
@@ -1513,6 +1546,7 @@ def build_cleanup_manifest(
             "candidate_count": len(selected),
             "candidate_bytes": sum(c["size_bytes"] for c in selected),
             "candidate_files": sum(c["files"] for c in selected),
+            "approved_t3_count": len(approved_t3),
             "unfrozen_count": len(unfrozen),
             "t0_count": len(tiers.get("T0") or []),
             "t3_count": len(tiers.get("T3") or []),
