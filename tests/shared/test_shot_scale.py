@@ -10,7 +10,7 @@ from shared import frame_spec as fs
 
 # 历史第 6 镜（未写 shot_scale）的 prompt 头，字面量内嵌，不依赖正式产物
 LEGACY_SHOT6_PROMPT = (
-    "[特写][杨旭: 青年男子，弱冠之年，面如冠玉，身着素白色轻袍] "
+    "[特写][甲某: 青年男子，弱冠之年，面如冠玉，身着素白色轻袍] "
     "夜色水湾，敞口小舟船头，素白轻袍青年公子仰卧，心口衣料暗红洇痕，钓竿在手。"
 )
 LEGACY_SHOT6_FF = "公子仰卧，左手握钓竿，眼中惊恐"
@@ -135,8 +135,8 @@ def test_each_explicit_scale_has_a_template():
 
 def _spec_shot(scale_fields: dict) -> dict:
     shot = {
-        "index": 6, "ff_desc": "杨旭斜倚船中", "prompt": "中远景船中人物",
-        "frame_layouts": {"ff": [{"name": "杨旭", "on_screen": True,
+        "index": 6, "ff_desc": "甲某斜倚船中", "prompt": "中远景船中人物",
+        "frame_layouts": {"ff": [{"name": "甲某", "on_screen": True,
                                   "position": "船中", "pose": "斜倚",
                                   "gaze_target": "水面浮标", "props": []}]},
     }
