@@ -164,6 +164,25 @@ def test_root_compliance_accepts_every_novel_directory(tmp_path):
     assert violations == ["样本小说C"]
 
 
+def test_unreadable_directory_is_reported_not_crashing(tmp_path, monkeypatch):
+    """复核 P2：ACL 拒绝目录不能让合规检查整体崩溃，应记为违规条目。"""
+    base = tmp_path / "out"
+    _build(base)
+    locked = base / "受限目录"
+    locked.mkdir()
+    real_iterdir = Path.iterdir
+
+    def guarded(self):
+        if self == locked:
+            raise PermissionError("denied (test)")
+        return real_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", guarded)
+    violations, _ = oi.root_compliance(base)
+    assert "受限目录" in violations
+    assert oi.is_novel_dir(locked) is False
+
+
 def test_experiment_shot_frame_is_not_labelled_original(tmp_path):
     """实验区内的 vimax_working/shots 帧必须归为候选/实验，不能冒充正式原图。"""
     root = tmp_path / NOVEL

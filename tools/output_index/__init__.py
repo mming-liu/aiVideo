@@ -70,9 +70,13 @@ def is_novel_dir(path: Path) -> bool:
     """合法小说目录：含 `global/` 或 `part_*/` 子目录。不以“当前 NOVEL_NAME”作为唯一合法作品。"""
     if not path.is_dir():
         return False
-    if (path / "global").is_dir():
-        return True
-    return any(c.is_dir() and c.name.startswith("part_") for c in path.iterdir())
+    try:
+        if (path / "global").is_dir():
+            return True
+        return any(c.is_dir() and c.name.startswith("part_") for c in path.iterdir())
+    except OSError:
+        # ACL 拒绝等不可读目录：不能判为小说目录，交给合规检查记为违规，而不是中断整个索引
+        return False
 
 
 def root_compliance(base: Path) -> tuple[list[str], list[tuple[str, str]]]:
