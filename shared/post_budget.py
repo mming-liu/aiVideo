@@ -70,6 +70,15 @@ class PostBudgetExhausted(RuntimeError):
     """预算/额度已耗尽：调用方必须在发送前停止."""
 
 
+#: 账本替换遇 Windows 文件占用（PermissionError）时的重试次数与退避基数（秒）。
+_REPLACE_RETRIES = 8
+_REPLACE_BACKOFF_SEC = 0.25
+
+
+class PostBudgetWriteError(RuntimeError):
+    """账本写盘在重试后仍失败：调用方必须显式处理（发送前 fail-closed，发送后明确告警）。"""
+
+
 class PostBudgetConfigError(PostBudgetExhausted):
     """**显式**预算配置无效（不是"没配置"）：不得当成关闭门禁.
 
@@ -272,7 +281,19 @@ def _write(path: Path, data: dict) -> None:
     data.setdefault("pending", 0)
     tmp = path.with_suffix(path.suffix + ".tmp")
     tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    os.replace(tmp, path)
+    # Windows 上 Google Drive 等同步进程可能瞬时占用文件句柄，os.replace 会 PermissionError。
+    # 短退避重试；仍失败则显式抛出 PostBudgetWriteError，不静默吞掉。
+    last_exc: Exception | None = None
+    for attempt in range(_REPLACE_RETRIES):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError as exc:
+            last_exc = exc
+            time.sleep(_REPLACE_BACKOFF_SEC * (attempt + 1))
+    raise PostBudgetWriteError(
+        "预算账本写入失败（%d 次重试后仍被占用）: %s；账本保持旧内容: %s"
+        % (_REPLACE_RETRIES, last_exc, path))
 
 
 @contextlib.contextmanager
