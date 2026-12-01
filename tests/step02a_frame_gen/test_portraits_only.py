@@ -319,6 +319,68 @@ def test_portraits_only_real_run_fails_closed_without_anchor(isolated, tmp_path,
     assert calls == {"build": 0, "assets": 0, "frames": 0}, "锚图缺失时不得发起任何生成"
 
 
+def test_assets_only_requires_explicit_asset_ids_negative(isolated, tmp_path, monkeypatch):
+    m = _run_main(monkeypatch, ["--assets-only", "--chapter", "1", "--book", "1",
+                                "--book-name", "第一部"], _script_file(tmp_path), tmp_path / "work")
+    with pytest.raises(SystemExit) as exc:
+        m.main()
+    assert exc.value.code == 2
+
+
+def test_assets_only_refuses_unknown_names_without_generating_negative(isolated, tmp_path, monkeypatch):
+    m = _run_main(monkeypatch, ["--assets-only", "--asset-ids", "不存在的道具",
+                                "--chapter", "1", "--book", "1", "--book-name", "第一部"],
+                  _script_file(tmp_path), tmp_path / "work")
+    monkeypatch.setattr(m, "_scoped_asset_identifiers",
+                        lambda script, units: {"scenes": {"场甲"}, "props": {"道甲"}})
+    import step02a_frame_gen.asset_gen as ag
+    calls = []
+    builds = []
+
+    async def fake_build(*a, **k):
+        builds.append(1)
+
+    async def fake_assets(**kwargs):
+        calls.append(kwargs)
+        return {}
+
+    # 建库也会发起肖像请求：这里必须替换，防止测试路径触发真实生图。
+    monkeypatch.setattr(m, "build_working_dir", fake_build)
+    monkeypatch.setattr(ag, "gen_all_assets", fake_assets)
+    with pytest.raises(SystemExit) as exc:
+        m.main()
+    assert exc.value.code == 2 and calls == []
+
+
+def test_assets_only_generates_exactly_the_listed_assets_positive(isolated, tmp_path, monkeypatch):
+    m = _run_main(monkeypatch, ["--assets-only", "--asset-ids", "场甲,道甲",
+                                "--chapter", "1", "--book", "1", "--book-name", "第一部"],
+                  _script_file(tmp_path), tmp_path / "work")
+    monkeypatch.setattr(m, "_scoped_asset_identifiers",
+                        lambda script, units: {"scenes": {"场甲", "场乙"}, "props": {"道甲"}})
+    calls = {"build": 0, "frames": 0, "assets": []}
+
+    async def fake_build(*a, **k):
+        calls["build"] += 1
+
+    async def fake_frames(*a, **k):
+        calls["frames"] += 1
+        return {}
+
+    async def fake_assets(**kwargs):
+        calls["assets"].append(kwargs["only_identifiers"])
+        return {"scenes": 1, "props": 1}
+
+    import step02a_frame_gen.asset_gen as ag
+    monkeypatch.setattr(m, "build_working_dir", fake_build)
+    monkeypatch.setattr(m, "gen_all_frames", fake_frames)
+    monkeypatch.setattr(ag, "gen_all_assets", fake_assets)
+    m.main()
+    assert calls["build"] == 0, "资产模式不建库，不触发肖像请求"
+    assert calls["frames"] == 0, "资产模式不生成分镜帧"
+    assert calls["assets"] == [{"scenes": {"场甲"}, "props": {"道甲"}}], "只生成列出的资产"
+
+
 def test_portraits_only_real_run_fails_closed_on_portrait_gap(isolated, tmp_path, monkeypatch):
     _write_portrait_bank(isolated)
     _write_anchor(isolated)

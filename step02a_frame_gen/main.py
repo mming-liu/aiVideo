@@ -787,6 +787,10 @@ def main(ctx=None):
     parser.add_argument("--portraits-only", action="store_true",
                         help="只建角色肖像（缺失或 legacy_unstamped 的视图）；不生成场景、道具与分镜帧。"
                              "已按当前画风盖章的肖像不重复生成。可与 --plan-only 组合")
+    parser.add_argument("--assets-only", action="store_true",
+                        help="只生成显式列出的场景/道具资产（--asset-ids），不生成分镜帧")
+    parser.add_argument("--asset-ids", default="",
+                        help="--assets-only 的资产名（逗号分隔，须为本章场景或道具）")
     parser.add_argument("--plan-out", default=None,
                         help="把候选 visual_plan.json 写到显式路径（plan-only 与真实入口共用）")
     parser.add_argument("--verify-only", action="store_true",
@@ -801,6 +805,10 @@ def main(ctx=None):
     args = parser.parse_args()
     if args.portraits_only and (args.frames or args.all_frames):
         parser.error("--portraits-only 只建肖像，不能与 --frames / --all-frames 同用")
+    if args.assets_only and (args.portraits_only or args.frames or args.all_frames or args.shots):
+        parser.error("--assets-only 不能与 --portraits-only / --frames / --all-frames / --shots 同用")
+    if args.assets_only and not str(args.asset_ids or "").strip():
+        parser.error("--assets-only 必须用 --asset-ids 显式列出资产名")
 
     # 运行范围必须在 script_file()/chapter_dir() 之前生效（本入口的章级路径全部惰性解析）
     scope = apply_scope(args.chapter, args.book, args.book_name)
@@ -942,14 +950,15 @@ def main(ctx=None):
         _guard = _apply_portrait_batch_limits()
         logger.info(f"[PORTRAITS-ONLY] 批次护栏: fallback=无, post_cap={_guard['post_cap']}")
 
-    # 确保 working dir 结构
-    asyncio.run(build_working_dir(
-        script_path, work_dir,
-        ImageGeneratorAiVideoAdapter(),
-        force_first_frame=False,
-        skip_frames=True,  # 只设置目录结构，不生成帧
-        only_indices=only_indices,   # S13B：子集运行只补目标镜头的角色肖像
-    ))
+    # 确保 working dir 结构（资产模式不建库：建库会为缺失肖像发起生图请求，超出显式范围）
+    if not args.assets_only:
+        asyncio.run(build_working_dir(
+            script_path, work_dir,
+            ImageGeneratorAiVideoAdapter(),
+            force_first_frame=False,
+            skip_frames=True,  # 只设置目录结构，不生成帧
+            only_indices=only_indices,   # S13B：子集运行只补目标镜头的角色肖像
+        ))
 
     # --portraits-only：肖像建库即止。门禁只看肖像与锚图；仍有缺口则非零退出，
     # 不进入场景/道具/分镜帧这些后续付费阶段。
@@ -966,6 +975,28 @@ def main(ctx=None):
                          f"issues={(_po_gate.get('issues') or [])[:3]}")
             raise SystemExit(1)
         logger.info("[PORTRAITS-ONLY] 肖像已就位；已跳过场景、道具与分镜帧")
+        return
+
+    # --assets-only：只生成显式列出的场景/道具；名称必须属于本章，未知名称直接拒绝。
+    if args.assets_only:
+        requested = [s.strip() for s in str(args.asset_ids).split(",") if s.strip()]
+        all_units = ([_script_for_qa["hook"]] if isinstance(_script_for_qa.get("hook"), dict) else []) \
+            + [s for s in (_script_for_qa.get("shots") or []) if isinstance(s, dict)]
+        known = _scoped_asset_identifiers(_script_for_qa, all_units)
+        known_scenes = set(known.get("scenes") or ())
+        known_props = set(known.get("props") or ())
+        unknown = [n for n in requested if n not in known_scenes and n not in known_props]
+        if unknown:
+            logger.error(f"[ASSETS-ONLY] 以下名称不属于本章场景或道具，拒绝执行: {unknown}")
+            raise SystemExit(2)
+        scoped_assets = {"scenes": {n for n in requested if n in known_scenes},
+                         "props": {n for n in requested if n in known_props}}
+        logger.info(f"[ASSETS-ONLY] 生成范围: 场景 {sorted(scoped_assets['scenes'])} / "
+                    f"道具 {sorted(scoped_assets['props'])}")
+        from step02a_frame_gen.asset_gen import gen_all_assets as _gen_assets
+        asset_result = asyncio.run(_gen_assets(force=args.force, concurrency=args.concurrency,
+                                               only_identifiers=scoped_assets))
+        logger.info(f"[ASSETS-ONLY] 完成: 场景{asset_result.get('scenes', 0)} / 道具{asset_result.get('props', 0)}")
         return
 
     # v7: 场景/道具资产图生成（大场景/近景/道具白底图，供 r2v 一致性参考）
