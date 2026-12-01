@@ -558,11 +558,14 @@ def build_refreshed_gate(receipt: dict, *, novel_file: "str | None" = None) -> d
         # 计划阶段 2：镜头级台账校验（与 require_semantic_gate 同口径）。
         # 规则指纹变化时，台账逐镜结论来自原审计（上面已要求无 blocking、语义身份与章级上下文
         # 仍须一致），因此只把台账的规则指纹同步为本次重算的指纹；其余校验全部照常执行。
-        from shared.shot_ledger import verify_ledger
+        from shared.shot_ledger import current_semantic_identity, verify_ledger
         new_fp = str(quality.get("rule_source_fingerprint") or "")
         restamped = dict(ledger)
         restamped["rule_source_fingerprint"] = new_fp
-        problems = verify_ledger(restamped, script, rule_fingerprint=new_fp)
+        # 发布前必须与严格校验同口径：语义判定身份（提示词/判据）缺失或过期即拒收，
+        # 不能先发布、再被后续 verify 拒绝。
+        problems = verify_ledger(restamped, script, rule_fingerprint=new_fp,
+                                 semantic_identity=current_semantic_identity())
         if problems:
             raise ContextError("refresh_audit_ledger_rejected",
                                "镜头台账未通过，不能离线重签：%s" % "; ".join(problems[:5]),

@@ -369,12 +369,20 @@ def test_diff_cli_exit_codes(tmp_path, clean_env, capsys):
     assert dg.main(["--receipt", str(receipt_path), "--json", "--require-safe"]) == 1
 
 
-def _ledger_chapter(tmp_path, *, block_shot: bool):
-    """已采纳章目录，台账以**旧规则指纹**生成（模拟规则源扩大后的离线重签场景）。"""
+def _ledger_chapter(tmp_path, *, block_shot: bool, semantic: str = "current"):
+    """已采纳章目录，台账以**旧规则指纹**生成（模拟规则源扩大后的离线重签场景）。
+
+    semantic：current=语义身份与当前一致；stale=语义身份已过期；missing=台账无语义身份。
+    """
     from shared.shot_ledger import build_ledger, current_semantic_identity
     ch, script, quality = _write_chapter(tmp_path)
+    identity = current_semantic_identity()
+    if semantic == "stale":
+        identity = dict(identity, audit_prompt_version="stale-identity-for-test")
     ledger = build_ledger(script, [], rule_fingerprint="c005b881b88defcb", audit_run="t",
-                          semantic_identity=current_semantic_identity())
+                          semantic_identity=identity)
+    if semantic == "missing":
+        ledger["semantic_hash"] = None
     if block_shot:
         ledger["shots"]["1"]["status"] = "BLOCK"
     audit = json.loads((ch / "step01_audit.json").read_text(encoding="utf-8"))
@@ -398,6 +406,23 @@ def test_refresh_restamps_ledger_fingerprint_when_verdicts_are_clean_positive(tm
     staged = tmp_path / "stage" / "novel" / "part_01_book" / "chapter_001"
     staged_audit = json.loads((staged / "step01_audit.json").read_text(encoding="utf-8"))
     assert staged_audit["shot_ledger"]["rule_source_fingerprint"] == fp
+
+
+@pytest.mark.parametrize("semantic", ["stale", "missing"])
+def test_refresh_refuses_stale_or_missing_semantic_identity_before_publish_negative(
+        tmp_path, clean_env, monkeypatch, semantic):
+    """语义身份过期或缺失：重签在发布前拒收，正式产物逐字节不变。"""
+    from tools import production_context as pc
+    monkeypatch.setenv("PRODUCTION_CONTEXT_STAGING", str(tmp_path / "stage"))
+    ch, script, quality = _ledger_chapter(tmp_path, block_shot=False, semantic=semantic)
+    before = {p.name: p.read_bytes() for p in ch.iterdir() if p.is_file()}
+    receipt = _receipt(ch, script)
+    clean_env.setattr(pc, "recompute_step01_quality", lambda *a, **k: dict(quality))
+    with pytest.raises(pc.ContextError) as exc:
+        pc.build_refreshed_gate(receipt)
+    assert exc.value.code == "refresh_audit_ledger_rejected"
+    after = {p.name: p.read_bytes() for p in ch.iterdir() if p.is_file()}
+    assert after == before, "拒收前不得改动正式产物"
 
 
 def test_refresh_refuses_ledger_with_open_shot_negative(tmp_path, clean_env, monkeypatch):
