@@ -88,7 +88,8 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOK_INDEX", "1")
     monkeypatch.setenv("BOOK_NAME", "第一部")
     # 真实运行路径会写入批次护栏环境变量：登记原值，测试结束后还原。
-    for key in ("VOLCENGINE_IMAGE_NO_FALLBACK", "VOLCENGINE_IMAGE_MAX_POSTS"):
+    for key in ("VOLCENGINE_IMAGE_NO_FALLBACK", "VOLCENGINE_IMAGE_MAX_POSTS",
+                "VOLCENGINE_IMAGE_MAX_ATTEMPTS", "STEP02A_FAIL_FAST"):
         monkeypatch.setenv(key, "x")
         monkeypatch.delenv(key)
     return out

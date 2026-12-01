@@ -109,7 +109,8 @@ class _FakeHttp:
         return _Resp(200, content=self.image_bytes)
 
 
-_BATCH_ENV_KEYS = ("VOLCENGINE_IMAGE_NO_FALLBACK", "VOLCENGINE_IMAGE_MAX_POSTS")
+_BATCH_ENV_KEYS = ("VOLCENGINE_IMAGE_NO_FALLBACK", "VOLCENGINE_IMAGE_MAX_POSTS",
+                   "VOLCENGINE_IMAGE_MAX_ATTEMPTS", "STEP02A_FAIL_FAST")
 
 
 def _isolate_batch_env(monkeypatch) -> None:
@@ -261,6 +262,33 @@ def test_plan_count_matches_real_posts_when_base_missing(env, tmp_path, monkeypa
     assert len(http.posts) == len(planned["杨旭"]) == 4
 
 
+def test_stamped_character_missing_only_side_generates_side_only_positive(env, tmp_path, monkeypatch):
+    _anchor(env)
+    bank_dir = _setup_bank(env, {"杨旭": (("base", "back", "face"), True)})
+    before = {v: _sha(bank_dir / "杨旭" / ("%s.png" % v)) for v in ("base", "back", "face")}
+    script_path = _script(tmp_path, ["杨旭"])
+    http = _FakeHttp()
+    _run_build(monkeypatch, script_path, tmp_path / "work", http)
+    assert len(http.posts) == 1, "只缺侧面：只生成 side"
+    assert {v: _sha(bank_dir / "杨旭" / ("%s.png" % v)) for v in before} == before
+    recs = _bank_json(bank_dir)["characters"]["杨旭"]["portraits"]
+    assert sorted(v for v in recs if v in VIEWS) == sorted(VIEWS)
+
+
+def test_base_success_then_side_failure_never_mixes_old_side_negative(env, tmp_path, monkeypatch):
+    """基础图重生成成功、侧面失败：旧侧面不得被登记或盖新画风章，且原样留在磁盘上。"""
+    _anchor(env)
+    bank_dir = _setup_bank(env, {"听香": (VIEWS, False)})
+    legacy_side = _sha(bank_dir / "听香" / "side.png")
+    script_path = _script(tmp_path, ["听香"])
+    http = _FakeHttp(fail_post_numbers=[2])          # 第 2 次 POST = 侧面
+    _run_build(monkeypatch, script_path, tmp_path / "work", http)
+    recs = _bank_json(bank_dir)["characters"]["听香"]["portraits"]
+    assert "side" not in recs, "失败的侧面不得登记"
+    assert recs["base"]["video_style"] == "gufeng", "新基础图按当前画风登记"
+    assert _sha(bank_dir / "听香" / "side.png") == legacy_side, "旧侧面原样保留、未被覆盖或盖章"
+
+
 # ---------------------------------------------------------------------------
 # 失败后的资产状态：面部失败时，旧图保留、不登记，其余新视图登记且已盖章
 # ---------------------------------------------------------------------------
@@ -312,8 +340,46 @@ def test_portrait_batch_guard_and_plan_share_one_definition(env, monkeypatch):
     _isolate_batch_env(monkeypatch)
     plan = _portrait_batch_plan()
     assert plan["fallback_models"] == [] and plan["post_cap"] == PORTRAIT_BATCH_POST_CAP == 8
+    assert plan["max_attempts"] == 1 and plan["fail_fast"] is True
     guard = _apply_portrait_batch_limits()
-    assert guard == {"fallback_models": [], "post_cap": 8}
+    assert guard == {"fallback_models": [], "post_cap": 8, "max_attempts": 1, "fail_fast": True}
     import os
     assert os.environ["VOLCENGINE_IMAGE_NO_FALLBACK"] == "1"
     assert os.environ["VOLCENGINE_IMAGE_MAX_POSTS"] == "8"
+    assert os.environ["VOLCENGINE_IMAGE_MAX_ATTEMPTS"] == "1"
+    assert os.environ["STEP02A_FAIL_FAST"] == "1"
+
+
+def test_single_attempt_does_not_retry_server_error_positive(env, tmp_path, monkeypatch):
+    """MAX_ATTEMPTS=1：5xx 不会在同一次生成内再次 POST（重试不另开额度）。"""
+    import time
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    monkeypatch.setenv("VOLCENGINE_IMAGE_MAX_ATTEMPTS", "1")
+    _anchor(env)
+    _setup_bank(env, {"听香": (VIEWS, False)})
+    script = _script(tmp_path, ["听香"])
+    http = _FakeHttp()
+    original_post = http.post
+
+    def server_error_first(url, json=None, headers=None, timeout=None):
+        resp = original_post(url, json=json, headers=headers, timeout=timeout)
+        if len(http.posts) == 1:
+            return _Resp(500, text="upstream busy")
+        return resp
+
+    http.post = server_error_first
+    _run_build(monkeypatch, script, tmp_path / "work", http)
+    # 基础图失败即跳过该角色（不再派生侧/背/面），且 5xx 未在同一次生成内重试：恰好 1 次 POST。
+    assert len(http.posts) == 1, "5xx 后不得在同一次生成内重试，也不得派生其余视图"
+
+
+def test_fail_fast_aborts_batch_on_first_view_failure_negative(env, tmp_path, monkeypatch):
+    """STEP02A_FAIL_FAST=1：第一张失败即中止整批，后续角色不发请求。"""
+    _anchor(env)
+    _setup_bank(env, {"听香": (VIEWS, False), "张十三": (VIEWS, False)})
+    monkeypatch.setenv("STEP02A_FAIL_FAST", "1")
+    script = _script(tmp_path, ["听香", "张十三"])
+    http = _FakeHttp(fail_post_numbers=[1])
+    with pytest.raises(Exception):
+        _run_build(monkeypatch, script, tmp_path / "work", http)
+    assert len(http.posts) == 1, "首个失败后不得继续请求其他视图或角色"

@@ -481,19 +481,23 @@ def _portrait_batch_plan() -> dict:
     """肖像批次将使用的生图参数（预演展示与实跑护栏共用同一口径）."""
     from shared.config import IMAGE_PROVIDER, VOLCENGINE_T2I_MODEL
     return {"image_provider": IMAGE_PROVIDER, "primary_model": VOLCENGINE_T2I_MODEL,
-            "fallback_models": [], "post_cap": PORTRAIT_BATCH_POST_CAP}
+            "fallback_models": [], "post_cap": PORTRAIT_BATCH_POST_CAP,
+            "max_attempts": 1, "fail_fast": True}
 
 
 def _apply_portrait_batch_limits() -> dict:
-    """实跑护栏（进程内）：禁用回退模型；本进程 POST 总数（含重试）不超过批次上限."""
+    """实跑护栏（进程内）：禁用回退模型；单次生成只尝试一次（重试不另开额度）；
+    本进程 POST 总数（含失败）不超过批次上限；任一视图失败即中止整批（不静默跳过）。"""
     os.environ["VOLCENGINE_IMAGE_NO_FALLBACK"] = "1"
+    os.environ["VOLCENGINE_IMAGE_MAX_ATTEMPTS"] = "1"
+    os.environ["STEP02A_FAIL_FAST"] = "1"
     try:
         current = int(os.getenv("VOLCENGINE_IMAGE_MAX_POSTS", "0") or "0")
     except ValueError:
         current = 0
     cap = PORTRAIT_BATCH_POST_CAP if current <= 0 else min(current, PORTRAIT_BATCH_POST_CAP)
     os.environ["VOLCENGINE_IMAGE_MAX_POSTS"] = str(cap)
-    return {"fallback_models": [], "post_cap": cap}
+    return {"fallback_models": [], "post_cap": cap, "max_attempts": 1, "fail_fast": True}
 
 
 def _portrait_anchor_problem() -> str:
