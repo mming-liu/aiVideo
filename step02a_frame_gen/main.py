@@ -809,6 +809,8 @@ def main(ctx=None):
         parser.error("--assets-only 不能与 --portraits-only / --frames / --all-frames / --shots 同用")
     if args.assets_only and not str(args.asset_ids or "").strip():
         parser.error("--assets-only 必须用 --asset-ids 显式列出资产名")
+    if args.assets_only and args.plan_only:
+        parser.error("--assets-only 与 --plan-only 不能同用（预演不生成资产）")
 
     # 运行范围必须在 script_file()/chapter_dir() 之前生效（本入口的章级路径全部惰性解析）
     scope = apply_scope(args.chapter, args.book, args.book_name)
@@ -989,6 +991,10 @@ def main(ctx=None):
         if unknown:
             logger.error(f"[ASSETS-ONLY] 以下名称不属于本章场景或道具，拒绝执行: {unknown}")
             raise SystemExit(2)
+        anchor_problem = _portrait_anchor_problem()
+        if anchor_problem:
+            logger.error(f"[ASSETS-ONLY] {anchor_problem}")
+            raise SystemExit(1)
         scoped_assets = {"scenes": {n for n in requested if n in known_scenes},
                          "props": {n for n in requested if n in known_props}}
         logger.info(f"[ASSETS-ONLY] 生成范围: 场景 {sorted(scoped_assets['scenes'])} / "

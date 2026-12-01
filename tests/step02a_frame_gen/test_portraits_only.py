@@ -352,6 +352,36 @@ def test_assets_only_refuses_unknown_names_without_generating_negative(isolated,
     assert exc.value.code == 2 and calls == []
 
 
+def test_assets_only_and_plan_only_are_mutually_exclusive_negative(isolated, tmp_path, monkeypatch):
+    m = _run_main(monkeypatch, ["--assets-only", "--plan-only", "--asset-ids", "场甲",
+                                "--chapter", "1", "--book", "1", "--book-name", "第一部"],
+                  _script_file(tmp_path), tmp_path / "work")
+    with pytest.raises(SystemExit) as exc:
+        m.main()
+    assert exc.value.code == 2
+
+
+def test_assets_only_refuses_without_style_anchor_negative(isolated, tmp_path, monkeypatch):
+    import shared.vimax_bridge as vb
+    import step02a_frame_gen.asset_gen as ag
+    m = _run_main(monkeypatch, ["--assets-only", "--asset-ids", "场甲",
+                                "--chapter", "1", "--book", "1", "--book-name", "第一部"],
+                  _script_file(tmp_path), tmp_path / "work")
+    monkeypatch.setattr(m, "_scoped_asset_identifiers",
+                        lambda script, units: {"scenes": {"场甲"}, "props": set()})
+    monkeypatch.setattr(vb, "_resolve_style_anchor_path", lambda: None)
+    calls = []
+
+    async def fake_assets(**kwargs):
+        calls.append(kwargs)
+        return {}
+
+    monkeypatch.setattr(ag, "gen_all_assets", fake_assets)
+    with pytest.raises(SystemExit) as exc:
+        m.main()
+    assert exc.value.code == 1 and calls == [], "锚图不可用时不得生成资产"
+
+
 def test_assets_only_generates_exactly_the_listed_assets_positive(isolated, tmp_path, monkeypatch):
     m = _run_main(monkeypatch, ["--assets-only", "--asset-ids", "场甲,道甲",
                                 "--chapter", "1", "--book", "1", "--book-name", "第一部"],
@@ -375,6 +405,8 @@ def test_assets_only_generates_exactly_the_listed_assets_positive(isolated, tmp_
     monkeypatch.setattr(m, "build_working_dir", fake_build)
     monkeypatch.setattr(m, "gen_all_frames", fake_frames)
     monkeypatch.setattr(ag, "gen_all_assets", fake_assets)
+    # 锚图判据本身由反例与 test_portraits_only 其他用例覆盖；这里只验证范围。
+    monkeypatch.setattr(m, "_portrait_anchor_problem", lambda: "")
     m.main()
     assert calls["build"] == 0, "资产模式不建库，不触发肖像请求"
     assert calls["frames"] == 0, "资产模式不生成分镜帧"
