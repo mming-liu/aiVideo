@@ -90,9 +90,16 @@ def test_entry_lost_prop_reappears_rejected_negative():
     assert any("已失落道具 步摇" in p for p in check_entry(_handoff(), nxt))
 
 
-def test_entry_lost_prop_reacquired_allowed_positive():
+def test_entry_lost_prop_reacquired_later_in_motion_is_rejected_negative():
+    """拾回只在后续动作中发生、首帧已持有：不能证明首帧持有合法，须拦截（批次 2.4）。"""
     nxt = {"shots": [_shot(1, location="湾", ff=[_e("乙", props=["步摇"])], lf=[_e("乙")],
                            motion="乙弯腰拾起步摇")]}
+    assert any("已失落道具 步摇" in p for p in check_entry(_handoff(), nxt))
+
+
+def test_entry_lost_prop_reacquired_in_opening_frame_allowed_positive():
+    nxt = {"shots": [_shot(1, location="湾", ff=[_e("乙", props=["步摇"])], lf=[_e("乙")],
+                           ff_desc="乙已拾起步摇")]}
     assert not [p for p in check_entry(_handoff(), nxt) if "失落" in p]
 
 

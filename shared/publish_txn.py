@@ -38,9 +38,13 @@ LOCK_STALE_SEC = 600
 PREVIOUS_BACKUP_SCHEMA = "step01.previous_backup.v1"
 
 #: 发布事务覆盖的固定正式文件组（6 个）：三份正式产物 + 计划缓存 + 提交清单 + 采纳凭据。
+#: 章末交接状态（与正式脚本同批发布；字面名与 step01_script_gen.chapter_handoff 一致）。
+CHAPTER_HANDOFF_FILENAME = "chapter_handoff_state.json"
+#: 旧版上一版备份 zip 的 manifest 不含该项：校验时缺省视为「当时不存在」，不当作损坏。
+LEGACY_OPTIONAL_PUBLISH_FILES = frozenset({CHAPTER_HANDOFF_FILENAME})
 PUBLISH_FILES = (tuple(STEP01_ARTIFACT_FILES)
                  + ("chapter_outline.cache.json", "step01_commit.json",
-                    "step01_adoption.json"))
+                    "step01_adoption.json", CHAPTER_HANDOFF_FILENAME))
 
 
 class PublishError(RuntimeError):
@@ -555,6 +559,8 @@ def verify_previous_backup(zip_path: Path) -> dict:
             for name in PUBLISH_FILES:
                 entry = files.get(name)
                 if not isinstance(entry, dict):
+                    if name in LEGACY_OPTIONAL_PUBLISH_FILES and name not in names:
+                        continue
                     raise PublishError("上一版备份缺文件声明: %s" % name)
                 if entry.get("exists"):
                     if name not in names:

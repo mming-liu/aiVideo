@@ -175,7 +175,9 @@ def test_commit_creates_verified_previous_zip_and_rotates_backups(tmp_path):
     assert manifest["previous_revision"] == "rev-v1"
     assert manifest["scope"]["novel"] == "匿名作品"
     assert manifest["effective_config"]["DURATION_MAX_SEC"] == 90
-    assert all(manifest["files"][name]["exists"] for name in pt.PUBLISH_FILES)
+    # 交接文件是可选成员（夹具未播种）；其余发布文件必须全部在 manifest 中存在
+    assert all(manifest["files"][name]["exists"] for name in pt.PUBLISH_FILES
+               if name not in pt.LEGACY_OPTIONAL_PUBLISH_FILES)
     with zipfile.ZipFile(zpath, "r") as zf:
         assert zf.read("script_result.json") == old_script_bytes
     assert not list(tmp_path.glob("_publish_backup_*"))

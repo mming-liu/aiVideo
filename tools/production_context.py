@@ -450,7 +450,36 @@ def _stage_chapter(receipt: dict) -> tuple[Path, Path, dict]:
     plan_cache_src = ch / "chapter_outline.cache.json"
     if plan_cache_src.is_file():
         (staging / "chapter_outline.cache.json").write_bytes(plan_cache_src.read_bytes())
+    _stage_prior_handoff(receipt, ch, root)
     return root, staging, script
+
+
+def _formal_prior_source(formal_chapter) -> "str | None":
+    """候选校验时的前章来源：正式章的前一章目录（候选目录下没有前章）."""
+    from step01_script_gen.chapter_handoff import prior_chapter_dir
+    prior = prior_chapter_dir(Path(formal_chapter))
+    return str(prior) if prior is not None else None
+
+
+def _stage_prior_handoff(receipt: dict, ch: Path, root: Path) -> None:
+    """第 2 章起：把前章正式交接与提交清单复制到暂存根的同构位置，使门禁能核对前章身份.
+
+    前章来源：候选预检/采纳时由调用方经 ``prior_source_dir`` 指定**正式**前章（候选目录下
+    没有前章）；否则取本章目录同级的前章。前章文件真实缺失时不复制，门禁自然 fail-closed。
+    """
+    from step01_script_gen.chapter_handoff import (FORMAL_COMMIT_FILENAME, HANDOFF_FILENAME,
+                                                   prior_chapter_dir)
+    target_prior = prior_chapter_dir(ch)
+    if target_prior is None:
+        return
+    source_prior = Path(receipt["prior_source_dir"]) if receipt.get("prior_source_dir") \
+        else target_prior
+    staged_prior = root / _chapter_rel(target_prior)
+    for name in (HANDOFF_FILENAME, FORMAL_COMMIT_FILENAME):
+        src = source_prior / name
+        if src.is_file():
+            staged_prior.mkdir(parents=True, exist_ok=True)
+            (staged_prior / name).write_bytes(src.read_bytes())
 
 
 def recompute_step01_quality(receipt: dict, *, novel_file: "str | None" = None,
@@ -897,6 +926,7 @@ def precheck_adoption_candidate(receipt: dict, candidate_dir, *, novel_file=None
     cand_receipt = copy.deepcopy(receipt)
     cand_receipt["formal_chapter"] = str(cand)
     cand_receipt["output_base_override"] = _candidate_output_base(cand)
+    cand_receipt["prior_source_dir"] = _formal_prior_source(ch)
     quality = recompute_step01_quality(cand_receipt, novel_file=novel_file)
     problems = check_candidate_for_adoption(script, quality, audit)
     ledger = audit.get("shot_ledger") if isinstance(audit, dict) else None
@@ -971,6 +1001,7 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
     cand_receipt = copy.deepcopy(receipt)
     cand_receipt["formal_chapter"] = str(cand)
     cand_receipt["output_base_override"] = _candidate_output_base(cand)
+    cand_receipt["prior_source_dir"] = _formal_prior_source(ch)
     quality = recompute_step01_quality(cand_receipt, novel_file=novel_file)
     problems = check_candidate_for_adoption(script, quality, audit)
     if problems:
@@ -1003,6 +1034,12 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
         prompt_source_fingerprint=str(prev_manifest.get("prompt_source_fingerprint") or ""),
         audit_status="ok")
     atomic_dump_json(staging / "step01_commit.json", manifest, ensure_ascii=False, indent=2)
+    # 章末交接与采纳的新脚本同批发布（同一事务、同一修订号），不再采纳后单独导出。
+    from step01_script_gen.chapter_handoff import export_handoff as _export_handoff
+    handoff_obj = _export_handoff(
+        script, chapter_index=int((receipt.get("scope") or {}).get("chapter") or 0),
+        revision=revision, rule_fingerprint=q_fp)
+    atomic_dump_json(staging / HANDOFF_FILENAME, handoff_obj, ensure_ascii=False, indent=2)
     adoption = json.loads((ch / "step01_adoption.json").read_text(encoding="utf-8"))
     adoption["script_revision"] = revision
     formal = dict(adoption.get("formal_sha256") or {})
@@ -1018,7 +1055,8 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
         "backup": str(backup), "model_sends": 0,
     }
     atomic_dump_json(staging / "step01_adoption.json", adoption, ensure_ascii=False, indent=2)
-    files = {name: (staging / name).read_text(encoding="utf-8") for name in REFRESH_ARTIFACTS}
+    files = {name: (staging / name).read_text(encoding="utf-8")
+             for name in REFRESH_ARTIFACTS + (HANDOFF_FILENAME,)}
     from shared.publish_txn import PublishError, PublishTransaction
     txn = PublishTransaction(ch, expected_old=str(receipt.get("script_revision") or "") or None,
                              label=ADOPT_SCHEMA)
@@ -1029,7 +1067,7 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
             if _sha256_file(txn.backup_dir / name) != _sha256_file(ch / name):
                 raise ContextError("ledger_adopt_backup_mismatch", "事务备份与原件不符：%s" % name)
         atomic_dump_json(ch / "script_result.json", script, ensure_ascii=False, indent=2)
-        for name in REFRESH_ARTIFACTS:
+        for name in REFRESH_ARTIFACTS + (HANDOFF_FILENAME,):
             (ch / name).write_text(files[name], encoding="utf-8")
         # 回读 1：正式产物摘要与采纳凭据一致
         published = json.loads((ch / "step01_adoption.json").read_text(encoding="utf-8"))
@@ -1040,6 +1078,9 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
         formal_script = json.loads((ch / "script_result.json").read_text(encoding="utf-8"))
         require_semantic_gate(ch / "step01_quality.json", ch / "step01_audit.json", formal_script)
         verify_step01_commit_manifest(ch, formal_script)
+        # 回读 3：章末交接与本次采纳的修订号一致
+        if json.loads((ch / HANDOFF_FILENAME).read_text(encoding="utf-8")) != handoff_obj:
+            raise ContextError("ledger_adopt_readback_failed", "章末交接回读与暂存不符")
     except Exception as exc:
         try:
             txn.rollback("ledger_adopt 回读失败: %s" % exc)
@@ -1050,11 +1091,10 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
         raise ContextError("ledger_adopt_readback_failed",
                            "正式回读失败，已在事务内回滚：%s" % exc) from exc
     txn.commit()
-    # 正式采纳后自动导出章末交接状态（批次 2：章末持久状态随采纳落盘）
-    handoff = export_handoff_formal(receipt)
-    return {"schema": ADOPT_SCHEMA, "ok": True, "formal_chapter": str(ch), "handoff": handoff,
+    return {"schema": ADOPT_SCHEMA, "ok": True, "formal_chapter": str(ch), "handoff": handoff_obj,
             "script_revision": revision, "backup": str(backup),
-            "written": ["script_result.json"] + list(REFRESH_ARTIFACTS), "model_sends": 0}
+            "written": ["script_result.json"] + list(REFRESH_ARTIFACTS) + [HANDOFF_FILENAME],
+            "model_sends": 0}
 
 
 # ---------------------------------------------------------------------------

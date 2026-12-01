@@ -1119,7 +1119,16 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                          ensure_ascii=False, indent=2)
         atomic_dump_json(_mrt.CHAPTER_DIR / "step01_quality.json", quality,
                          ensure_ascii=False, indent=2)
-        atomic_dump_json(_mrt.OUTPUT_FILE, _msc._strip_runtime_fields(script),
+        _committed_script = _msc._strip_runtime_fields(script)
+        atomic_dump_json(_mrt.OUTPUT_FILE, _committed_script,
+                         ensure_ascii=False, indent=2)
+        # 章末交接与正式脚本同批发布（同一事务、同一修订号）：下一章只认与本次提交一致的交接。
+        from step01_script_gen.chapter_handoff import HANDOFF_FILENAME as _HANDOFF_FILE
+        from step01_script_gen.chapter_handoff import export_handoff as _export_handoff
+        _handoff_obj = _export_handoff(
+            _committed_script, chapter_index=int(_mrt.NOVEL_CHAPTER),
+            revision=revision, rule_fingerprint=_mrt.RULE_SOURCE_FINGERPRINT)
+        atomic_dump_json(_mrt.CHAPTER_DIR / _HANDOFF_FILE, _handoff_obj,
                          ensure_ascii=False, indent=2)
         # S44/P1：必需计划缓存与三件套同事务发布；失败则回滚提交。
         _plan_for_cache = plan if isinstance(plan, dict) and plan else script.get("chapter_outline")
@@ -1153,6 +1162,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         summary["adoption"] = _sync_adoption_receipt(revision, run_id)
         verify_step01_commit_manifest(_mrt.CHAPTER_DIR, committed_script, stage="step01",
                                       expected_chapter=_mrt.NOVEL_CHAPTER)
+        if json.loads((_mrt.CHAPTER_DIR / _HANDOFF_FILE).read_text(encoding="utf-8")) != _handoff_obj:
+            raise RuntimeError("章末交接回读与提交内容不符")
     except Exception as exc:
         try:
             _restored = _txn.rollback("发布失败: %s" % exc)

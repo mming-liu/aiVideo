@@ -67,9 +67,30 @@ def _clauses(text: str) -> list:
     return out
 
 
+NEGATION_TOKENS = ("未", "尚未", "并未", "并无", "没有", "没", "并非", "并不", "不", "非", "无")
+
+
+def _affirmed(text: str, markers) -> bool:
+    """任一标记以**肯定**形式出现：标记前紧邻的短窗口内不得有否定词（未/尚未/没有/不…）。
+
+    「尚未死去」「未能拾回玉佩」不算肯定；「已死」「拾回玉佩」算肯定。
+    """
+    for marker in markers:
+        start = 0
+        while True:
+            i = text.find(marker, start)
+            if i < 0:
+                break
+            window = text[max(0, i - 4):i]
+            if not any(token in window for token in NEGATION_TOKENS):
+                return True
+            start = i + len(marker)
+    return False
+
+
 def _is_dead(entry: dict) -> bool:
     blob = " ".join([str(entry.get("pose") or "")] + [str(s) for s in entry.get("states") or []])
-    return any(m in blob for m in DEATH_MARKERS)
+    return _affirmed(blob, DEATH_MARKERS)
 
 
 def export_handoff(script: dict, *, chapter_index: int, revision: str,
@@ -150,10 +171,11 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
     jump = any(m in text for m in TIME_JUMP_MARKERS)
     dead = {n for n, c in (handoff.get("characters") or {}).items() if not c.get("alive", True)}
     lost = set(handoff.get("lost_props") or [])
-    # 重新拾回只豁免**被点名的那件道具**（同一子句内出现道具名与拾回词）
-    clauses = _clauses(text)
-    reacquired = {p for p in lost if any(p in c and any(m in c for m in REACQUIRE_MARKERS)
-                                         for c in clauses)}
+    # 重新拾回只豁免：① 开篇首帧描述（ff_desc）里**肯定**点名该道具并写明拾回；
+    # 后续动作/尾帧才拾回不能证明首帧已经持有，不计入。
+    ff_clauses = _clauses(str(first.get("ff_desc") or ""))
+    reacquired = {p for p in lost if any(p in c and _affirmed(c, REACQUIRE_MARKERS)
+                                         for c in ff_clauses)}
     problems = []
     ff = _layout(first, "ff")
     if not flashback:
@@ -206,22 +228,54 @@ def prior_chapter_dir(chapter_dir) -> "Path | None":
     return Path(chapter_dir).parent / ("chapter_%03d" % (n - 1))
 
 
-def load_prior_handoff(chapter_dir) -> dict:
-    """读取前章交接状态。返回 {status: first_chapter|loaded|missing, handoff, prior_dir}.
+FORMAL_COMMIT_FILENAME = "step01_commit.json"
 
-    第一章无前章（first_chapter）；前章存在但缺交接文件或无法解析 → missing（调用方须 fail-closed）。
+
+def _prior_identity_problem(handoff: dict, prior: Path, expected_index: int) -> str:
+    """身份核对：章号必须是前一章；前章有正式提交清单时，修订号必须与之一致。
+
+    前章不存在提交清单（例如仅携带交接的隔离包）时只能核章号，由调用方的冻结摘要负责来源。
+    """
+    if not isinstance(handoff.get("chapter_index"), int) or isinstance(handoff.get("chapter_index"), bool):
+        return "交接未声明章号"
+    if handoff["chapter_index"] != expected_index:
+        return "交接章号 %s 与前一章 %d 不符" % (handoff["chapter_index"], expected_index)
+    commit_path = prior / FORMAL_COMMIT_FILENAME
+    if not commit_path.is_file():
+        return ""
+    try:
+        commit = json.loads(commit_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return "前章提交清单不可读"
+    if not isinstance(commit, dict) or commit.get("status") != "COMMITTED":
+        return "前章提交清单未处于 COMMITTED"
+    if str(handoff.get("script_revision") or "") != str(commit.get("script_revision") or ""):
+        return "交接修订号与前章正式提交的修订号不符（交接可能来自旧版本）"
+    return ""
+
+
+def load_prior_handoff(chapter_dir) -> dict:
+    """读取前章交接状态。返回 {status, handoff, prior_dir, reason}.
+
+    · first_chapter：第一章无前章；
+    · loaded：交接存在且身份核对通过；
+    · missing：交接缺失或不可读（fail-closed）；
+    · mismatch：交接存在但不属于前一章（章号错、修订号与前章正式提交不符等，fail-closed）。
     """
     prior = prior_chapter_dir(chapter_dir)
     if prior is None:
-        return {"status": "first_chapter", "handoff": None, "prior_dir": None}
+        return {"status": "first_chapter", "handoff": None, "prior_dir": None, "reason": ""}
     path = prior / HANDOFF_FILENAME
     try:
         handoff = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return {"status": "missing", "handoff": None, "prior_dir": str(prior)}
+        return {"status": "missing", "handoff": None, "prior_dir": str(prior), "reason": ""}
     if not isinstance(handoff, dict) or handoff.get("schema") != HANDOFF_SCHEMA:
-        return {"status": "missing", "handoff": None, "prior_dir": str(prior)}
-    return {"status": "loaded", "handoff": handoff, "prior_dir": str(prior)}
+        return {"status": "missing", "handoff": None, "prior_dir": str(prior), "reason": ""}
+    problem = _prior_identity_problem(handoff, prior, chapter_index_of(chapter_dir) - 1)
+    if problem:
+        return {"status": "mismatch", "handoff": None, "prior_dir": str(prior), "reason": problem}
+    return {"status": "loaded", "handoff": handoff, "prior_dir": str(prior), "reason": ""}
 
 
 def handoff_has_facts(handoff) -> bool:
@@ -261,6 +315,9 @@ def handoff_gate_problems(script: dict, chapter_dir) -> list:
     if info["status"] == "missing":
         return [_issue("handoff_prior_missing", "visual_risk",
                        "前章交接状态缺失或不可读（%s）：本章无法校验跨章入场" % info["prior_dir"])]
+    if info["status"] == "mismatch":
+        return [_issue("handoff_prior_mismatch", "visual_risk",
+                       "前章交接不属于前一章（%s）：%s" % (info["prior_dir"], info["reason"]))]
     out = []
     for p in check_entry_detailed(info["handoff"], script):
         if p["severity"] == "hard":
