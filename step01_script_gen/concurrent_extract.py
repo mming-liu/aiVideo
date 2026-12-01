@@ -134,10 +134,16 @@ def extract_all_concurrent(
         """**结构化**大纲结果（S46 唯一统一入口：紧凑规划＋独立内容核验）."""
         from step01_script_gen.outline import _outline_result_skeleton
         try:
+            from step01_script_gen.chapter_handoff import handoff_has_facts, load_prior_handoff
+            from shared.paths import chapter_dir as _current_chapter_dir
+            _prior = load_prior_handoff(_current_chapter_dir())
+            # 只有携带事实的前章交接才注入；空交接保持请求与缓存键逐字节不变
+            _facts = _prior["handoff"] if handoff_has_facts(_prior["handoff"]) else None
             return generate_unified_outline_result(
                 novel_text, model=model, cache_path=outline_cache_path,
                 deadline_monotonic=outline_deadline_monotonic,
-                run_deadline_at=outline_deadline_monotonic)
+                run_deadline_at=outline_deadline_monotonic,
+                prior_handoff=_facts)
         except Exception as exc:                       # noqa: BLE001
             _log("[ERROR] 大纲预提取异常: %s: %s" % (type(exc).__name__, exc))
             _res = _outline_result_skeleton()

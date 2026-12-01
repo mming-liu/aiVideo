@@ -1318,3 +1318,9 @@ if __name__ == "__main__":
         _mrt._logger.console_silent = False
         _mrt._logger.error(f"[FATAL] {_fatal_summary(sys.exc_info()[1], tb)}")
         sys.exit(1)
+
+
+def run_final_semantic_audit(script, novel_text, plan, **kwargs):
+    """台账增量与工具入口复用的终审入口（orchestrator 仅允许在本模块导入）。"""
+    from step01_script_gen.orchestrator.final_audit import _run_final_semantic_audit
+    return _run_final_semantic_audit(script, novel_text, plan, **kwargs)

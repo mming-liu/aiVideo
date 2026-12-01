@@ -43,7 +43,7 @@ def unified_cache_path(cache_path) -> Path | None:
     return None if cache_path is None else Path(cache_path).with_name(UNIFIED_CACHE_NAME)
 
 
-def _unified_key(novel_text: str, source: str, model) -> str:
+def _unified_key(novel_text: str, source: str, model, prior_handoff=None) -> str:
     from _text_gen.config import TextGenCfg
     from shared.config import duration_band, voice_allocation_limits
     from shared.content_verification import DEFAULT_RULE_VERSION
@@ -64,6 +64,10 @@ def _unified_key(novel_text: str, source: str, model) -> str:
         "verification_default_rule": DEFAULT_RULE_VERSION,
         "coherence_version": COHERENCE_VERSION,
     }
+    if prior_handoff:
+        # 前章交接参与身份：注入内容变化时缓存必须失效，不能命中无约束的旧计划
+        payload["prior_handoff_sha256"] = hashlib.sha256(
+            json.dumps(prior_handoff, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
     return hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True)
                           .encode("utf-8")).hexdigest()
 
@@ -255,6 +259,7 @@ def generate_unified_outline_result(
     novel_text: str, model=None, cache_path=None, *, source: str | None = None,
     deadline_monotonic=None, run_deadline_at=None, verify=None,
     max_verifications: int | None = None,
+    prior_handoff: dict | None = None,
 ) -> dict:
     """唯一 Step01 规划入口；返回沿用 `generate_outline_result` 的结构化结果.
 
@@ -271,7 +276,7 @@ def generate_unified_outline_result(
         generate_lightweight_outline_result)
     from step01_script_gen.outline import _fail, _outline_result_skeleton
     path = unified_cache_path(cache_path)
-    key = _unified_key(novel_text, source, model)
+    key = _unified_key(novel_text, source, model, prior_handoff)
     if path is not None:
         hit = _read_cache(path, key, novel_text)
         if hit is not None:
@@ -287,7 +292,8 @@ def generate_unified_outline_result(
 
     result = generate_lightweight_outline_result(
         novel_text, model=model, cache_path=cache_path,
-        deadline_monotonic=deadline, run_deadline_at=deadline)
+        deadline_monotonic=deadline, run_deadline_at=deadline,
+        prior_handoff=prior_handoff)
     result["plan_source"] = "lightweight"
     result["unified_contract"] = UNIFIED_CONTRACT_VERSION
     result["cache"]["unified_key"] = key

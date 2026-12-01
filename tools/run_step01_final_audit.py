@@ -233,7 +233,7 @@ def _run_ledger_audit(out_path: Path, novel_text: str, plan: dict, script: dict,
     同一请求、同一预审门、同一预算口径），不再复制一份请求拼装。
     影子裁决落盘关闭：台账模式的产物在候选目录，不应往正式章目录写诊断文件。
     """
-    from step01_script_gen.orchestrator.final_audit import _run_final_semantic_audit
+    from step01_script_gen.main import run_final_semantic_audit as _run_final_semantic_audit
 
     _prev = os.environ.get("STEP01_AUDIT_ADJUDICATION")
     os.environ["STEP01_AUDIT_ADJUDICATION"] = "0"
@@ -247,6 +247,71 @@ def _run_ledger_audit(out_path: Path, novel_text: str, plan: dict, script: dict,
             os.environ["STEP01_AUDIT_ADJUDICATION"] = _prev
     if str(payload.get("status") or "").strip().lower() == "ok":
         attach_audit_ledger(payload, script)
+    atomic_dump_json(out_path, payload, ensure_ascii=False, indent=2)
+    return payload
+
+
+def _issue_in_scope(issue: dict, scope: set) -> bool:
+    """整章级问题（无镜头号）总是保留；镜头级问题只保留送审范围内的。"""
+    raw = issue.get("shot_id")
+    if raw is None or str(raw).strip() == "":
+        return True
+    text = str(raw).strip()
+    return (str(int(text)) if text.isdigit() else text) in scope
+
+
+def _run_incremental_ledger_audit(out_path: Path, novel_text: str, plan: dict, script: dict,
+                                  audit_focus, run_id: str, *, base_audit_path) -> dict:
+    """台账增量复审：基线台账 + 只送审改动镜、仍为 BLOCK 的镜及其紧邻镜。
+
+    · 送审范围为空：不调用模型，沿用基线问题并重写台账；
+    · 否则只调用一次生产同源审计，只采纳送审范围内的问题与台账结论；
+    · 章级上下文或语义判定身份变化：计划自动扩为整章，合并拒绝部分范围。
+    """
+    from shared.shot_ledger import (current_semantic_identity, merge_incremental,
+                                    plan_incremental, verify_ledger)
+    from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT as FP
+    base = json.loads(Path(base_audit_path).read_text(encoding="utf-8"))
+    base_ledger = base.get("shot_ledger")
+    if not isinstance(base_ledger, dict):
+        raise SystemExit("ABORT: 基线审计不含 shot_ledger，不能做增量")
+    identity = current_semantic_identity()
+    inc = plan_incremental(base_ledger, script, semantic_identity=identity)
+    scope = set(inc["to_audit"])
+    if scope:
+        from step01_script_gen.main import run_final_semantic_audit as _run_final_semantic_audit
+        _prev = os.environ.get("STEP01_AUDIT_ADJUDICATION")
+        os.environ["STEP01_AUDIT_ADJUDICATION"] = "0"
+        try:
+            payload = _run_final_semantic_audit(script, novel_text, plan, model=None,
+                                                focus=audit_focus, run_id=run_id)
+        finally:
+            if _prev is None:
+                os.environ.pop("STEP01_AUDIT_ADJUDICATION", None)
+            else:
+                os.environ["STEP01_AUDIT_ADJUDICATION"] = _prev
+        if str(payload.get("status") or "").strip().lower() != "ok":
+            atomic_dump_json(out_path, payload, ensure_ascii=False, indent=2)
+            return payload
+        issues = list(payload.get("issues") or [])
+    else:
+        payload = dict(base)
+        issues = list(base.get("issues") or [])
+    merged = merge_incremental(base_ledger, script, issues, scope, rule_fingerprint=FP,
+                               audit_run=run_id, semantic_identity=identity)
+    kept = [i for i in issues if (not scope) or _issue_in_scope(i, scope)]
+    payload = dict(payload)
+    payload["issues"] = kept
+    payload["shot_ledger"] = merged
+    payload["rule_source_fingerprint"] = FP
+    payload["audit_scope"] = "final_after_deterministic_fixes"
+    payload["incremental"] = {"to_audit": inc["to_audit"], "locked": inc["locked"],
+                              "context_changed": inc["context_changed"],
+                              "semantic_changed": inc["semantic_changed"],
+                              "model_call": bool(scope),
+                              "dropped_issue_count": len(issues) - len(kept)}
+    payload["ledger_problems"] = verify_ledger(merged, script, rule_fingerprint=FP,
+                                               semantic_identity=identity)
     atomic_dump_json(out_path, payload, ensure_ascii=False, indent=2)
     return payload
 
@@ -271,6 +336,8 @@ def _parse_args(argv=None) -> argparse.Namespace:
                     help="审计思考档位（none/minimal/low/medium/high/，仅本次运行；"
                          "不设 = 沿用 provider 全局 DEEPSEEK_REASONING_EFFORT）。"
                          "用于「固定输入 × 不同 effort × 重复运行」的稳定性实验")
+    _p.add_argument("--base-audit", default=None, metavar="PATH",
+                    help="配合 --ledger：基线审计（含 shot_ledger），只送审改动镜与紧邻镜，其余按台账锁定")
     _p.add_argument("--ledger", action="store_true",
                     help="候选审计产物模式：构建镜头级台账（章级 context_hash + 审计侧"
                          "语义身份），供 production_context --precheck-candidate / "
@@ -396,8 +463,13 @@ def main(argv=None) -> int:
     metadata["audit_reasoning_effort"] = _effort_used
     try:
         if ledger_mode:
-            payload = _run_ledger_audit(out_base, novel_text, plan, script,
-                                        audit_focus, run_id="run_step01_final_audit")
+            if args.base_audit:
+                payload = _run_incremental_ledger_audit(
+                    out_base, novel_text, plan, script, audit_focus,
+                    run_id="run_step01_final_audit", base_audit_path=args.base_audit)
+            else:
+                payload = _run_ledger_audit(out_base, novel_text, plan, script,
+                                            audit_focus, run_id="run_step01_final_audit")
             _blocked = [k for k, v in
                         ((payload.get("shot_ledger") or {}).get("shots") or {}).items()
                         if str((v or {}).get("status") or "") != "PASS"]

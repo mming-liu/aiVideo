@@ -15,6 +15,10 @@
 """
 from __future__ import annotations
 
+import json
+import re
+from pathlib import Path
+
 from step01_script_gen.continuity_semantics import TIME_JUMP_MARKERS
 
 HANDOFF_SCHEMA = "step01.chapter_handoff/1"
@@ -180,3 +184,87 @@ def check_entry(handoff: dict, script: dict) -> list:
     """兼容接口：只返回**硬拦截**问题的文案（告警不进入此列表）。"""
     return [p["message"] for p in check_entry_detailed(handoff, script)
             if p["severity"] == "hard"]
+
+
+# ---------------------------------------------------------------------------
+# 交接链：前章解析、读取、生成注入、门禁问题（批次 · 主链接线）
+# ---------------------------------------------------------------------------
+HANDOFF_FILENAME = "chapter_handoff_state.json"
+_CHAPTER_DIR_RE = re.compile(r"^chapter_(\d{3})$")
+
+
+def chapter_index_of(chapter_dir) -> "int | None":
+    m = _CHAPTER_DIR_RE.match(Path(chapter_dir).name)
+    return int(m.group(1)) if m else None
+
+
+def prior_chapter_dir(chapter_dir) -> "Path | None":
+    """同一部分内的前一章目录；第一章（或无法解析章号）返回 None。"""
+    n = chapter_index_of(chapter_dir)
+    if n is None or n <= 1:
+        return None
+    return Path(chapter_dir).parent / ("chapter_%03d" % (n - 1))
+
+
+def load_prior_handoff(chapter_dir) -> dict:
+    """读取前章交接状态。返回 {status: first_chapter|loaded|missing, handoff, prior_dir}.
+
+    第一章无前章（first_chapter）；前章存在但缺交接文件或无法解析 → missing（调用方须 fail-closed）。
+    """
+    prior = prior_chapter_dir(chapter_dir)
+    if prior is None:
+        return {"status": "first_chapter", "handoff": None, "prior_dir": None}
+    path = prior / HANDOFF_FILENAME
+    try:
+        handoff = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {"status": "missing", "handoff": None, "prior_dir": str(prior)}
+    if not isinstance(handoff, dict) or handoff.get("schema") != HANDOFF_SCHEMA:
+        return {"status": "missing", "handoff": None, "prior_dir": str(prior)}
+    return {"status": "loaded", "handoff": handoff, "prior_dir": str(prior)}
+
+
+def handoff_has_facts(handoff) -> bool:
+    """交接是否携带需要约束后续规划的事实（角色、失落道具或章末地点）。"""
+    if not isinstance(handoff, dict):
+        return False
+    return bool(handoff.get("characters") or handoff.get("lost_props")
+                or (handoff.get("scene_tail") or {}).get("location"))
+
+
+def handoff_prompt_block(handoff: dict) -> str:
+    """生成提示词中的只读前章事实块（无前章时调用方不注入）。"""
+    lines = ["# 前章已确立事实（只读约束，不得与之矛盾；如需改变须在原文中有明确的时间跳跃或转场）"]
+    for name, info in sorted((handoff.get("characters") or {}).items()):
+        state = "已故（尸身）" if not info.get("alive", True) else "在世"
+        props = "、".join(info.get("carried_props") or []) or "无"
+        lines.append("- %s：%s；章末持有：%s" % (name, state, props))
+    lost = handoff.get("lost_props") or []
+    if lost:
+        lines.append("- 前章已失落、不得无故复现的道具：%s" % "、".join(lost))
+    tail = (handoff.get("scene_tail") or {}).get("location")
+    if tail:
+        lines.append("- 章末场景：%s" % tail)
+    return "\n".join(lines) + "\n"
+
+
+def handoff_gate_problems(script: dict, chapter_dir) -> list:
+    """门禁用：返回 `{code, severity, message}` 列表。
+
+    · 第一章：无问题；
+    · 前章交接缺失/不可读：visual_risk `handoff_prior_missing`（fail-closed，不静默放行）；
+    · 其余按 check_entry_detailed：hard → visual_risk `handoff_entry_conflict`；advisory → advisory。
+    """
+    info = load_prior_handoff(chapter_dir)
+    if info["status"] == "first_chapter":
+        return []
+    if info["status"] == "missing":
+        return [_issue("handoff_prior_missing", "visual_risk",
+                       "前章交接状态缺失或不可读（%s）：本章无法校验跨章入场" % info["prior_dir"])]
+    out = []
+    for p in check_entry_detailed(info["handoff"], script):
+        if p["severity"] == "hard":
+            out.append(_issue("handoff_entry_conflict", "visual_risk", p["message"]))
+        else:
+            out.append(_issue(p["code"], "advisory", p["message"]))
+    return out
