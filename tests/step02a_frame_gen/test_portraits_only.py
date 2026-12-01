@@ -79,6 +79,8 @@ def _write_anchor(out_root: Path, *, locked: bool = True) -> Path:
 def isolated(tmp_path, monkeypatch):
     """所有输出根、画风与章节作用域都指向 tmp，不触碰生产 output/。"""
     monkeypatch.setenv("VOLCENGINE_API_KEY", "test-key")  # 干净检出无 .env.keys
+    import _image_gen.volcengine_provider as _vp
+    monkeypatch.setattr(_vp, "VOLCENGINE_API_KEY", "test-key")
     out = tmp_path / "out"
     monkeypatch.setenv("OUTPUT_BASE", str(out))
     monkeypatch.setenv("NOVEL_NAME", NOVEL)

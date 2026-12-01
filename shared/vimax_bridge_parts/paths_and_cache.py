@@ -259,47 +259,53 @@ async def _generate_missing_portraits(
                 continue
 
         # Step 2-4: 侧/背/面（只补不可用视图，基于当前基础图）
+        # 登记放在 finally：快停或异常抛出时，已经落盘的新视图（如刚画好的基础图）也要写回库，
+        # 避免花钱生成的结果丢失后重跑；produced 只含可用视图 + 本次新生成的视图，不会混入旧派生图。
         view_specs = (
             ("side", "generate_side_portrait", "侧面全身肖像"),
             ("back", "generate_back_portrait", "背面全身肖像"),
             ("face", "generate_face_closeup", "面部特写肖像（锁脸防变脸）"),
         )
-        for view, method, label in view_specs:
-            if view in produced:
-                continue
-            new_p = portrait_dir / ("%s.new.png" % view)
-            _bridge_log(f"  [bank] 基于基础图生成 {identifier} {label} ...")
-            try:
-                img_out = await getattr(portrait_gen, method)(
-                    char_in_scene, base_image_path=str(base_path),
-                    save_path=str(new_p),
-                )
-                if not (_save_portrait_output(img_out, new_p) and new_p.is_file()):
-                    raise RuntimeError("生成器未返回可保存的图像")
-                _install_portrait(new_p, portrait_dir / ("%s.png" % view))
-                produced[view] = {"path": str((portrait_dir / ("%s.png" % view)).resolve()),
-                                  "description": f"{identifier} {label}"}
-                _bridge_log(f"  [bank] {identifier} {label} -> {portrait_dir / ('%s.png' % view)}")
-            except Exception as e:
-                new_p.unlink(missing_ok=True)
-                _bridge_log(f"  [bank] {identifier} {label}生成失败: {e}")
-                if _fail_fast:
-                    raise
-
-        if not produced:
-            continue
-        # 注册到 bank：只写入当前可用 + 本次新生成的视图；拒收的旧图不进入记录。
-        if not bank.has_character(identifier):
-            bank.register_character(
-                identifier=identifier,
-                static_features=char.get("static_features", ""),
-                dynamic_features=char.get("dynamic_features", ""),
-                chapter_num=chapter_idx,
-            )
-        bank.set_portraits(identifier, _registry_entry(produced))
-        bank.save()
-        registry[identifier] = _registry_entry(produced)
+        try:
+            for view, method, label in view_specs:
+                if view in produced:
+                    continue
+                new_p = portrait_dir / ("%s.new.png" % view)
+                _bridge_log(f"  [bank] 基于基础图生成 {identifier} {label} ...")
+                try:
+                    img_out = await getattr(portrait_gen, method)(
+                        char_in_scene, base_image_path=str(base_path),
+                        save_path=str(new_p),
+                    )
+                    if not (_save_portrait_output(img_out, new_p) and new_p.is_file()):
+                        raise RuntimeError("生成器未返回可保存的图像")
+                    _install_portrait(new_p, portrait_dir / ("%s.png" % view))
+                    produced[view] = {"path": str((portrait_dir / ("%s.png" % view)).resolve()),
+                                      "description": f"{identifier} {label}"}
+                    _bridge_log(f"  [bank] {identifier} {label} -> {portrait_dir / ('%s.png' % view)}")
+                except Exception as e:
+                    new_p.unlink(missing_ok=True)
+                    _bridge_log(f"  [bank] {identifier} {label}生成失败: {e}")
+                    if _fail_fast:
+                        raise
+        finally:
+            if produced:
+                _commit_produced(bank, identifier, char, produced, chapter_idx)
+                registry[identifier] = _registry_entry(produced)
     return registry
+
+
+def _commit_produced(bank, identifier: str, char: dict, produced: dict, chapter_idx: int) -> None:
+    """把本次可用视图（含新生成）写回角色库。只接收 produced，拒收的旧图不进入记录。"""
+    if not bank.has_character(identifier):
+        bank.register_character(
+            identifier=identifier,
+            static_features=char.get("static_features", ""),
+            dynamic_features=char.get("dynamic_features", ""),
+            chapter_num=chapter_idx,
+        )
+    bank.set_portraits(identifier, _registry_entry(produced))
+    bank.save()
 
 
 def _validate_frame(path: str, min_kb: float = 5) -> bool:

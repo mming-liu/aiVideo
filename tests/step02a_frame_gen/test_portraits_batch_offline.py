@@ -375,6 +375,24 @@ def test_single_attempt_does_not_retry_server_error_positive(env, tmp_path, monk
     assert len(http.posts) == 1, "5xx 后不得在同一次生成内重试，也不得派生其余视图"
 
 
+def test_fail_fast_keeps_fresh_base_and_drops_old_side_positive(env, tmp_path, monkeypatch):
+    """快停 + 第 2 张（侧面）失败：已花钱画好的新基础图必须写回库（不浪费 POST），
+    旧侧面不得被登记，也不得出现新基础图 + 旧派生图混装。"""
+    _anchor(env)
+    bank_dir = _setup_bank(env, {"角色乙": (VIEWS, False)})
+    legacy_side = _sha(bank_dir / "角色乙" / "side.png")
+    script_path = _script(tmp_path, ["角色乙"])
+    monkeypatch.setenv("STEP02A_FAIL_FAST", "1")
+    http = _FakeHttp(fail_post_numbers=[2])          # 第 2 次 POST = 侧面
+    with pytest.raises(Exception):
+        _run_build(monkeypatch, script_path, tmp_path / "work", http)
+    assert len(http.posts) == 2, "快停后不得继续请求其余视图"
+    recs = _bank_json(bank_dir)["characters"]["角色乙"]["portraits"]
+    assert recs["base"]["video_style"] == "gufeng", "新基础图必须随快停一并登记"
+    assert "side" not in recs and "back" not in recs and "face" not in recs
+    assert _sha(bank_dir / "角色乙" / "side.png") == legacy_side
+
+
 def test_fail_fast_aborts_batch_on_first_view_failure_negative(env, tmp_path, monkeypatch):
     """STEP02A_FAIL_FAST=1：第一张失败即中止整批，后续角色不发请求。"""
     _anchor(env)
