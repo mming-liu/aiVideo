@@ -667,6 +667,14 @@ def build_shot_patch_gate(receipt: dict, new_script: dict, *, patch_meta: dict,
     staging = root / _chapter_rel(ch, receipt.get("output_base_override"))
     staging.mkdir(parents=True, exist_ok=True)
     _stage_prior_handoff(receipt, ch, root)
+    # 镜头台账章节：补丁会改变被锁定镜头的内容哈希，离线改写会绕过“内容变化必须复审”。
+    # 台账章节只能经增量审计（阶段 2）+ --adopt-candidate 正式采纳。
+    _formal_audit = _json.loads((ch / "step01_audit.json").read_text(encoding="utf-8"))
+    if _formal_audit.get("shot_ledger") is not None:
+        raise ContextError(
+            "shot_patch_ledger_requires_audit",
+            "正式章带镜头台账（shot_ledger），单镜补丁不能离线重签；"
+            "请对该镜做增量语义审计，再经 --adopt-candidate 正式采纳")
 
     previous_base = os.environ.get("OUTPUT_BASE")
     os.environ["OUTPUT_BASE"] = str(root)
@@ -681,7 +689,8 @@ def build_shot_patch_gate(receipt: dict, new_script: dict, *, patch_meta: dict,
         else:
             os.environ["OUTPUT_BASE"] = previous_base
 
-    from shared.quality_gate import build_step01_commit_manifest, ensure_script_revision
+    from shared.quality_gate import (build_step01_commit_manifest, ensure_script_revision,
+                                     require_semantic_gate)
     revision = ensure_script_revision(new_script, force=True)
     if quality.get("status") != "PASS" or quality.get("blocking"):
         raise ContextError(
@@ -720,6 +729,9 @@ def build_shot_patch_gate(receipt: dict, new_script: dict, *, patch_meta: dict,
     from shared.json_io import atomic_dump_json
     atomic_dump_json(staging / "step01_quality.json", quality, ensure_ascii=False, indent=2)
     atomic_dump_json(staging / "step01_audit.json", audit, ensure_ascii=False, indent=2)
+    # 暂存产物同样过正式语义门禁（dry-run 也执行），避免“离线通过、写入即拒”的假绿。
+    require_semantic_gate(staging / "step01_quality.json", staging / "step01_audit.json",
+                          new_script, stage="shot_patch")
 
     previous_manifest = {}
     try:
@@ -1431,6 +1443,8 @@ def main(argv=None) -> int:
                 return 0
             written = apply_refreshed_gate(
                 receipt, files, script_payload=new_script, label="shot_patch")
+            # 修订号已变：章末交接必须同步重导，否则下一章会报 handoff_prior_mismatch。
+            handoff_export = export_handoff_formal(receipt)
             record_dir = ch / "_production" / "shot_patches"
             record_dir.mkdir(parents=True, exist_ok=True)
             stamp = _now().replace(":", "").replace("+", "_")
@@ -1443,6 +1457,7 @@ def main(argv=None) -> int:
                             "formal_sha256": adoption.get("formal_sha256") or {}})
             print(json.dumps({"schema": "production.shot_patch/1", "ok": True,
                               "written": written, "revision": revision,
+                              "handoff": handoff_export.get("path"),
                               "meta": patch_meta, "model_sends": 0}, ensure_ascii=False))
 
         refreshed = None

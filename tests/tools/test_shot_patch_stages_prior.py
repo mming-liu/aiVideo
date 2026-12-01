@@ -45,3 +45,26 @@ def test_build_shot_patch_gate_stages_prior_handoff(tmp_path, monkeypatch):
     ch_arg, root_arg = calls[0]
     assert Path(ch_arg) == ch
     assert Path(root_arg).resolve() == stage_root.resolve()
+
+
+def test_build_shot_patch_gate_refuses_ledger_chapter_negative(tmp_path, monkeypatch):
+    """反例：正式章带 shot_ledger 时，单镜补丁必须在写入前拒收，不得离线改写台账。"""
+    from tools import production_context as pc
+
+    monkeypatch.setenv("PRODUCTION_CONTEXT_STAGING", str(tmp_path / "stage"))
+    ch = tmp_path / "formal" / "novel" / "part" / "chapter_001"
+    ch.mkdir(parents=True)
+    (ch / "step01_audit.json").write_text(
+        json.dumps({"status": "ok", "shot_ledger": {"schema": "step01.shot_audit_ledger/1"}}),
+        encoding="utf-8")
+    receipt = {
+        "formal_chapter": str(ch),
+        "scope": {"novel": "novel", "book_index": 1, "book_name": "book", "chapter": 1},
+    }
+    monkeypatch.setattr(pc, "apply_context", lambda _r: None)
+    monkeypatch.setattr(pc, "_stage_prior_handoff", lambda *a, **k: None)
+
+    with pytest.raises(pc.ContextError) as exc:
+        pc.build_shot_patch_gate(receipt, {"chapter": 1, "shots": []},
+                                 patch_meta={"shot_index": 4})
+    assert exc.value.payload().get("code") == "shot_patch_ledger_requires_audit"
