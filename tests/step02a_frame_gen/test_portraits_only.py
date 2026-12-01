@@ -382,6 +382,25 @@ def test_assets_only_refuses_without_style_anchor_negative(isolated, tmp_path, m
     assert exc.value.code == 1 and calls == [], "锚图不可用时不得生成资产"
 
 
+def test_assets_only_fails_when_requested_asset_not_on_disk_negative(isolated, tmp_path, monkeypatch):
+    """生成函数即使返回成功计数，请求的资产未真实落盘时必须非零退出（不静默 exit 0）。"""
+    import step02a_frame_gen.asset_gen as ag
+    m = _run_main(monkeypatch, ["--assets-only", "--asset-ids", "场甲,道甲",
+                                "--chapter", "1", "--book", "1", "--book-name", "第一部"],
+                  _script_file(tmp_path), tmp_path / "work")
+    monkeypatch.setattr(m, "_scoped_asset_identifiers",
+                        lambda script, units: {"scenes": {"场甲"}, "props": {"道甲"}})
+    monkeypatch.setattr(m, "_portrait_anchor_problem", lambda: "")
+
+    async def fake_assets(**kwargs):
+        return {"scenes": 1, "props": 1}      # 计数谎报：磁盘上并没有文件
+
+    monkeypatch.setattr(ag, "gen_all_assets", fake_assets)
+    with pytest.raises(SystemExit) as exc:
+        m.main()
+    assert exc.value.code == 1, "请求的资产缺失时必须非零退出"
+
+
 def test_assets_only_generates_exactly_the_listed_assets_positive(isolated, tmp_path, monkeypatch):
     m = _run_main(monkeypatch, ["--assets-only", "--asset-ids", "场甲,道甲",
                                 "--chapter", "1", "--book", "1", "--book-name", "第一部"],
@@ -399,6 +418,18 @@ def test_assets_only_generates_exactly_the_listed_assets_positive(isolated, tmp_
 
     async def fake_assets(**kwargs):
         calls["assets"].append(kwargs["only_identifiers"])
+        # 桩也要真实落盘：资产模式以文件为准核对请求的资产。
+        from PIL import Image
+        from shared.assets_bank import PropAssetsBank, SceneAssetsBank
+        for sid in kwargs["only_identifiers"]["scenes"]:
+            for view in ("wide", "near", "side"):
+                p = SceneAssetsBank().get_asset_dir(sid) / ("%s.png" % view)
+                p.parent.mkdir(parents=True, exist_ok=True)
+                Image.new("RGB", (8, 8), (1, 2, 3)).save(p)
+        for pid in kwargs["only_identifiers"]["props"]:
+            p = PropAssetsBank().get_asset_dir(pid) / "prop.png"
+            p.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (8, 8), (1, 2, 3)).save(p)
         return {"scenes": 1, "props": 1}
 
     import step02a_frame_gen.asset_gen as ag

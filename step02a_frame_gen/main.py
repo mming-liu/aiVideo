@@ -999,10 +999,27 @@ def main(ctx=None):
                          "props": {n for n in requested if n in known_props}}
         logger.info(f"[ASSETS-ONLY] 生成范围: 场景 {sorted(scoped_assets['scenes'])} / "
                     f"道具 {sorted(scoped_assets['props'])}")
+        # 默认护栏：未显式设置时锁单次尝试、整批快停、禁用回退（与 --portraits-only 同口径）。
+        os.environ.setdefault("VOLCENGINE_IMAGE_NO_FALLBACK", "1")
+        os.environ.setdefault("VOLCENGINE_IMAGE_MAX_ATTEMPTS", "1")
+        os.environ.setdefault("STEP02A_FAIL_FAST", "1")
         from step02a_frame_gen.asset_gen import gen_all_assets as _gen_assets
         asset_result = asyncio.run(_gen_assets(force=args.force, concurrency=args.concurrency,
                                                only_identifiers=scoped_assets))
         logger.info(f"[ASSETS-ONLY] 完成: 场景{asset_result.get('scenes', 0)} / 道具{asset_result.get('props', 0)}")
+        # 落盘核对：以文件为准，不信任返回计数；请求的场景视图与道具图缺任何一个即失败。
+        from shared.assets_bank import PropAssetsBank, SceneAssetsBank
+        from shared.config import SCENE_NEAR_SHOT_ENABLED
+        _sbank = SceneAssetsBank()
+        _pbank = PropAssetsBank()
+        _views = ["wide"] + (["near", "side"] if SCENE_NEAR_SHOT_ENABLED else [])
+        _missing = [f"场景 {sid} {v}.png" for sid in sorted(scoped_assets["scenes"]) for v in _views
+                    if not (_sbank.get_asset_dir(sid) / f"{v}.png").is_file()]
+        _missing += [f"道具 {pid} prop.png" for pid in sorted(scoped_assets["props"])
+                     if not (_pbank.get_asset_dir(pid) / "prop.png").is_file()]
+        if _missing:
+            logger.error(f"[ASSETS-ONLY] 请求的资产未全部落盘，按失败退出: {_missing}")
+            raise SystemExit(1)
         return
 
     # v7: 场景/道具资产图生成（大场景/近景/道具白底图，供 r2v 一致性参考）
