@@ -252,12 +252,16 @@ def _run_ledger_audit(out_path: Path, novel_text: str, plan: dict, script: dict,
 
 
 def _issue_in_scope(issue: dict, scope: set) -> bool:
-    """整章级问题（无镜头号）总是保留；镜头级问题只保留送审范围内的。"""
-    raw = issue.get("shot_id")
-    if raw is None or str(raw).strip() == "":
+    """整章级问题（无任何镜头关联）总是保留；否则只要主镜头或任一修复目标落在送审范围内即保留。
+
+    与 `shared.shot_ledger` 的关联口径一致：钩子统一为 HOOK_KEY，修复目标按
+    `repair_targets` 计入，不能因为主镜头被锁定就丢掉会改动送审镜的问题。
+    """
+    from shared.shot_ledger import issue_keys
+    keys = issue_keys(issue)
+    if not keys:
         return True
-    text = str(raw).strip()
-    return (str(int(text)) if text.isdigit() else text) in scope
+    return bool(keys & scope)
 
 
 def _run_incremental_ledger_audit(out_path: Path, novel_text: str, plan: dict, script: dict,

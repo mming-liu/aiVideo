@@ -107,3 +107,66 @@ def test_failed_model_call_is_not_merged_negative(tmp_path, monkeypatch):
     assert out["status"] == "request_failed"
     assert "shot_ledger" not in out or out.get("shot_ledger") != "merged"
     assert "incremental" not in out
+
+def _hook_script():
+    script = _script()
+    script["hook"] = {"index": 0, "prompt": "钩子原文", "ff_desc": "钩子首", "lf_desc": "钩子尾",
+                      "duration_sec": 3.0}
+    return script
+
+
+def test_hook_hard_issue_with_protocol_id_zero_is_not_dropped_negative(tmp_path, monkeypatch):
+    """钩子在审计协议里是 shot_id "0"，台账里是 hook：必须按同一身份保留并阻断。"""
+    script = _hook_script()
+    base = _base_audit(tmp_path, script)
+    edited = copy.deepcopy(script)
+    edited["hook"]["prompt"] = "改动后的钩子"
+    fresh = [{"shot_id": "0", "severity": "hard", "code": "hook_bad", "message": "钩子硬伤"}]
+    calls = _fake_audit(monkeypatch, fresh)
+    out = rfa._run_incremental_ledger_audit(tmp_path / "out.json", "原文", {}, edited, [],
+                                            "t", base_audit_path=base)
+    assert len(calls) == 1
+    assert [i["code"] for i in out["issues"]] == ["hook_bad"], "钩子 hard 问题不得被丢弃"
+    assert out["shot_ledger"]["shots"]["hook"]["status"] == "BLOCK"
+    assert out["ledger_problems"], "存在 BLOCK 镜头时门禁必须拒收"
+
+
+def test_issue_on_locked_shot_with_repair_target_in_scope_is_kept_negative(tmp_path, monkeypatch):
+    """锁定镜 4 的问题，修复目标落在改动镜 2 上：不能被当成锁定镜波动丢弃。"""
+    script = _script()
+    base = _base_audit(tmp_path, script)
+    edited = copy.deepcopy(script)
+    edited["shots"][1]["prompt"] = "改动的镜2"
+    fresh = [{"shot_id": 4, "severity": "hard", "code": "cross_shot", "message": "跨镜冲突",
+              "repair_targets": [{"shot_id": "2", "field_path": "motion_desc"}]}]
+    _fake_audit(monkeypatch, fresh)
+    out = rfa._run_incremental_ledger_audit(tmp_path / "out.json", "原文", {}, edited, [],
+                                            "t", base_audit_path=base)
+    assert [i["code"] for i in out["issues"]] == ["cross_shot"]
+    assert out["shot_ledger"]["shots"]["4"]["status"] == "BLOCK", "锁定镜被关联阻断后不得沿用 PASS"
+    assert out["ledger_problems"]
+
+
+def test_locked_shot_issue_with_repair_target_only_on_locked_is_dropped_positive(tmp_path, monkeypatch):
+    """正例：锁定镜 4 的波动，修复目标也只在锁定镜内，正常丢弃并保留 PASS 基线。"""
+    script = _script()
+    base = _base_audit(tmp_path, script)
+    edited = copy.deepcopy(script)
+    edited["shots"][1]["prompt"] = "改动的镜2"
+    fresh = [{"shot_id": 4, "severity": "advisory", "code": "wobble", "message": "波动",
+              "repair_targets": [{"shot_id": "4", "field_path": "motion_desc"}]}]
+    _fake_audit(monkeypatch, fresh)
+    out = rfa._run_incremental_ledger_audit(tmp_path / "out.json", "原文", {}, edited, [],
+                                            "t", base_audit_path=base)
+    assert out["issues"] == []
+    assert out["incremental"]["dropped_issue_count"] == 1
+    assert out["shot_ledger"]["shots"]["4"]["status"] == "PASS"
+
+
+def test_hook_issue_id_zero_is_in_scope_helper_positive():
+    from shared.shot_ledger import audit_key, issue_keys
+    assert audit_key("0") == "hook" and audit_key("hook") == "hook" and audit_key(3) == "3"
+    assert issue_keys({"shot_id": "0"}) == {"hook"}
+    assert issue_keys({"shot_id": None, "repair_targets": []}) == set()
+    assert rfa._issue_in_scope({"shot_id": "0"}, {"hook"}) is True
+    assert rfa._issue_in_scope({"shot_id": 4}, {"hook", "1"}) is False

@@ -88,11 +88,34 @@ def _is_blocking(issue: dict) -> bool:
     return str((issue or {}).get("severity") or "").strip() in BLOCKING_SEVERITIES
 
 
+def audit_key(value) -> str:
+    """审计协议与台账的统一键：钩子在协议里是 shot_id "0"，台账里是 HOOK_KEY。"""
+    text = str(value if value is not None else "").strip()
+    if text in ("0", HOOK_KEY):
+        return HOOK_KEY
+    return _norm_key(text)
+
+
 def _issue_key(issue: dict):
     raw = (issue or {}).get("shot_id")
     if raw is None or str(raw).strip() == "":
         return None
-    return _norm_key(raw)
+    return audit_key(raw)
+
+
+def issue_keys(issue: dict) -> set:
+    """问题关联的全部镜头键：主 shot_id、修复目标 repair_targets、related_shot_ids 的并集。"""
+    keys: set = set()
+    primary = _issue_key(issue)
+    if primary is not None:
+        keys.add(primary)
+    for target in (issue or {}).get("repair_targets") or []:
+        if isinstance(target, dict) and str(target.get("shot_id") or "").strip():
+            keys.add(audit_key(target["shot_id"]))
+    for raw in (issue or {}).get("related_shot_ids") or []:
+        if str(raw or "").strip():
+            keys.add(audit_key(raw))
+    return keys
 
 
 def _global_summary(issue: dict) -> dict:
@@ -111,6 +134,29 @@ def _blocking_by_key(issues: list, keys: set | None = None):
         if key is None:
             global_open.append(_global_summary(issue))
         elif keys is None or key in keys:
+            by_key.setdefault(key, []).append(_global_summary(issue))
+    return by_key, global_open
+
+
+def _blocking_by_scope(issues: list, scope: set):
+    """增量合并用：与送审范围有关联（主镜头或修复目标）的 blocking 问题才采纳。
+
+    问题归属于其主镜头；主镜头不在送审范围内（锁定镜）时仍挂在它上面，使该镜变为 BLOCK，
+    而不是因为问题的修复目标落在送审镜上就被静默丢弃。无任何镜头归属的整章级问题单独返回。
+    """
+    by_key: dict = {}
+    global_open: list = []
+    for issue in issues or []:
+        if not isinstance(issue, dict) or not _is_blocking(issue):
+            continue
+        keys = issue_keys(issue)
+        if not keys:
+            global_open.append(_global_summary(issue))
+            continue
+        if not (keys & scope):
+            continue
+        primary = _issue_key(issue)
+        for key in ({primary} if primary is not None else (keys & scope)):
             by_key.setdefault(key, []).append(_global_summary(issue))
     return by_key, global_open
 
@@ -181,21 +227,23 @@ def merge_incremental(ledger: dict, script: dict, issues: list, to_audit,
                       *, rule_fingerprint: str, audit_run: str = "",
                       semantic_identity: dict | None = None) -> dict:
     """合并增量复审：送审镜采纳新结论，锁定镜沿用原台账，其余新波动丢弃。"""
-    scope = {_norm_key(k) for k in to_audit}
+    scope = {audit_key(k) for k in to_audit}
     plan = plan_incremental(ledger, script, semantic_identity=semantic_identity)
     all_keys = set(_script_entries(script))
     if (plan["context_changed"] or plan["semantic_changed"]) and not scope >= all_keys:
         raise ValueError("chapter context or semantic identity changed: merge must cover the whole chapter")
     locked = set(plan["locked"])
-    blocked, global_open = _blocking_by_key(issues, keys=scope)
+    blocked, global_open = _blocking_by_scope(issues, scope)
+    # 锁定镜若被送审问题关联为阻断，按 BLOCK 记录并进入下一轮重审，不得沿用 PASS。
+    scope_eff = scope | set(blocked)
     recorded = (ledger or {}).get("shots") or {}
     shots = {}
     for key, shot in _script_entries(script).items():
         h = shot_hash(shot)
-        if key in locked:
+        if key in locked and key not in blocked:
             shots[key] = dict(recorded[key])
             continue
-        if key not in scope:
+        if key not in scope_eff:
             raise ValueError("shot %s is neither locked nor in audit scope" % key)
         shots[key] = {"shot_hash": h,
                       "status": "BLOCK" if key in blocked else "PASS",
