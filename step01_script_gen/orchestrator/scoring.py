@@ -344,6 +344,16 @@ def _quality_rank(score: float, quality: dict | None) -> tuple:
     return (structural_bad, integrity_bad, risks, -float(score or 0))
 
 
+def _handoff_chapter_dir():
+    """交接门禁读取**调用时**的章目录（按当前 OUTPUT_BASE/小说/部/章 解析）。
+
+    不用 `_mrt.CHAPTER_DIR`：它在运行时模块首次导入时固定；隔离重算切换到暂存根后，
+    同一进程里的门禁会核对到前一次导入时的目录（前章身份错读）。
+    """
+    from shared.paths import chapter_dir as _current_chapter_dir
+    return _current_chapter_dir()
+
+
 def _build_step01_quality_gate(script: dict, novel_text: str) -> dict:
     """构造确定性质量门报告（**不落盘**）——唯一提交点的 staged 产物之一."""
     if novel_text:
@@ -357,7 +367,7 @@ def _build_step01_quality_gate(script: dict, novel_text: str) -> dict:
     from step01_script_gen.quality_issues import Issue
     issues = list(issues) + [
         Issue(code=d["code"], severity=d["severity"], message=d["message"])
-        for d in handoff_gate_problems(script, _mrt.CHAPTER_DIR)
+        for d in handoff_gate_problems(script, _handoff_chapter_dir())
     ]
     hard = [i.to_dict() for i in issues if i.severity == "hard"]
     visual = [i.to_dict() for i in issues if i.severity == "visual_risk"]

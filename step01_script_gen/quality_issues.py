@@ -64,6 +64,10 @@ def _compute_rule_source_fingerprint() -> str:
         # v6.112：约束框架的版本索引——决定「哪些约束在跑、跑的是哪一版」，
         # 与下面的 constraints/ 目录同为判定实现。
         root / "rules_index.py",
+        # 跨章交接门禁（前章身份、否定与拾回时序）与台账身份/增量关联口径决定 blocking，
+        # 改动后旧报告必须失效：纳入闭包。
+        root / "chapter_handoff.py",
+        project / "shared" / "shot_ledger.py",
         project / "shared" / "motion_segments.py",
         project / "shared" / "quality_gate.py",
         project / "shared" / "semantic_barrier.py",

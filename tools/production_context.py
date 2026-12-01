@@ -399,8 +399,17 @@ def _staging_root() -> Path:
     return Path(tempfile.mkdtemp(prefix="pc_stage_"))
 
 
-def _chapter_rel(chapter_dir: Path) -> Path:
-    """章目录相对 output 根的路径（暂存时保持同构，便于逐文件核对）."""
+def _chapter_rel(chapter_dir: Path, output_base=None) -> Path:
+    """章目录相对**输出根**的路径（暂存时保持同构，质量门按 OUTPUT_BASE 读取同一位置）.
+
+    输出根由收据的 ``output_base_override`` 给出（正式章与候选各自的根），不依赖目录名
+    是否叫 ``output``；给了根但章目录不在其下时，才退回旧的字面量推断。
+    """
+    if output_base is not None:
+        try:
+            return Path(chapter_dir).resolve().relative_to(Path(output_base).resolve())
+        except ValueError:
+            pass
     parts = list(Path(chapter_dir).parts)
     try:
         i = parts.index("output")
@@ -444,7 +453,7 @@ def _stage_chapter(receipt: dict) -> tuple[Path, Path, dict]:
     script = _json.loads(script_path.read_text(encoding="utf-8"))
 
     root = _staging_root()
-    staging = root / _chapter_rel(ch)
+    staging = root / _chapter_rel(ch, receipt.get("output_base_override"))
     staging.mkdir(parents=True, exist_ok=True)
     (staging / "script_result.json").write_bytes(script_path.read_bytes())
     plan_cache_src = ch / "chapter_outline.cache.json"
@@ -474,7 +483,7 @@ def _stage_prior_handoff(receipt: dict, ch: Path, root: Path) -> None:
         return
     source_prior = Path(receipt["prior_source_dir"]) if receipt.get("prior_source_dir") \
         else target_prior
-    staged_prior = root / _chapter_rel(target_prior)
+    staged_prior = root / _chapter_rel(target_prior, receipt.get("output_base_override"))
     for name in (HANDOFF_FILENAME, FORMAL_COMMIT_FILENAME):
         src = source_prior / name
         if src.is_file():
@@ -546,14 +555,19 @@ def build_refreshed_gate(receipt: dict, *, novel_file: "str | None" = None) -> d
                            "原审计结论不是 ok，不能离线重签：status=%r" % audit.get("status"))
     ledger = audit.get("shot_ledger")
     if ledger is not None:
-        # 计划阶段 2：镜头级台账校验（与 require_semantic_gate 同口径）
+        # 计划阶段 2：镜头级台账校验（与 require_semantic_gate 同口径）。
+        # 规则指纹变化时，台账逐镜结论来自原审计（上面已要求无 blocking、语义身份与章级上下文
+        # 仍须一致），因此只把台账的规则指纹同步为本次重算的指纹；其余校验全部照常执行。
         from shared.shot_ledger import verify_ledger
-        problems = verify_ledger(
-            ledger, script, rule_fingerprint=str(quality.get("rule_source_fingerprint") or ""))
+        new_fp = str(quality.get("rule_source_fingerprint") or "")
+        restamped = dict(ledger)
+        restamped["rule_source_fingerprint"] = new_fp
+        problems = verify_ledger(restamped, script, rule_fingerprint=new_fp)
         if problems:
             raise ContextError("refresh_audit_ledger_rejected",
                                "镜头台账未通过，不能离线重签：%s" % "; ".join(problems[:5]),
                                problems=problems[:10])
+        ledger = restamped
     elif str(audit.get("input_revision") or "") != revision:
         raise ContextError("refresh_audit_revision_mismatch",
                            "原审计 input_revision 与当前 revision 不一致",
@@ -571,6 +585,8 @@ def build_refreshed_gate(receipt: dict, *, novel_file: "str | None" = None) -> d
     previous_fp = str(quality.get("rule_source_fingerprint") or "")
     old_audit_fp = str(audit.get("rule_source_fingerprint") or "")
     audit["rule_source_fingerprint"] = previous_fp
+    if ledger is not None:
+        audit["shot_ledger"] = ledger
     audit["duration_band"] = quality.get("duration_band")
     audit["reverified_from_fingerprint"] = old_audit_fp
     audit["reverified_at"] = _now()
@@ -645,7 +661,7 @@ def build_shot_patch_gate(receipt: dict, new_script: dict, *, patch_meta: dict,
     apply_context(receipt)
     ch = Path(receipt["formal_chapter"])
     root = _staging_root()
-    staging = root / _chapter_rel(ch)
+    staging = root / _chapter_rel(ch, receipt.get("output_base_override"))
     staging.mkdir(parents=True, exist_ok=True)
 
     previous_base = os.environ.get("OUTPUT_BASE")
@@ -1010,7 +1026,7 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
                            problems=problems[:10])
     backup = backup_formal_chapter(ch, backup_root or (ch / "snapshots"))
     revision = ensure_script_revision(script, force=True)
-    staging = _staging_root() / _chapter_rel(ch)
+    staging = _staging_root() / _chapter_rel(ch, receipt.get("output_base_override"))
     staging.mkdir(parents=True, exist_ok=True)
     atomic_dump_json(staging / "script_result.json", script, ensure_ascii=False, indent=2)
     q_fp = str(quality.get("rule_source_fingerprint") or "")

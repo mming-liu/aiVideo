@@ -367,3 +367,45 @@ def test_diff_cli_exit_codes(tmp_path, clean_env, capsys):
         quality, hard=[_issue()], hard_count=1, status="BLOCK", blocking=True))
     assert dg.main(["--receipt", str(receipt_path), "--json"]) == 0
     assert dg.main(["--receipt", str(receipt_path), "--json", "--require-safe"]) == 1
+
+
+def _ledger_chapter(tmp_path, *, block_shot: bool):
+    """已采纳章目录，台账以**旧规则指纹**生成（模拟规则源扩大后的离线重签场景）。"""
+    from shared.shot_ledger import build_ledger, current_semantic_identity
+    ch, script, quality = _write_chapter(tmp_path)
+    ledger = build_ledger(script, [], rule_fingerprint="c005b881b88defcb", audit_run="t",
+                          semantic_identity=current_semantic_identity())
+    if block_shot:
+        ledger["shots"]["1"]["status"] = "BLOCK"
+    audit = json.loads((ch / "step01_audit.json").read_text(encoding="utf-8"))
+    audit["shot_ledger"] = ledger
+    (ch / "step01_audit.json").write_text(json.dumps(audit, ensure_ascii=False), encoding="utf-8")
+    (ch / "step01_adoption.json").write_text(json.dumps({
+        "schema": "step01.formal_adoption/1", "script_revision": script["script_revision"],
+        "formal_sha256": {}, "effective_config": {}}, ensure_ascii=False), encoding="utf-8")
+    _rebuild_manifest(ch, script)
+    return ch, script, quality
+
+
+def test_refresh_restamps_ledger_fingerprint_when_verdicts_are_clean_positive(tmp_path, clean_env, monkeypatch):
+    from tools import production_context as pc
+    from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT as fp
+    monkeypatch.setenv("PRODUCTION_CONTEXT_STAGING", str(tmp_path / "stage"))
+    ch, script, quality = _ledger_chapter(tmp_path, block_shot=False)
+    receipt = _receipt(ch, script)
+    clean_env.setattr(pc, "recompute_step01_quality", lambda *a, **k: dict(quality))
+    pc.build_refreshed_gate(receipt)
+    staged = tmp_path / "stage" / "novel" / "part_01_book" / "chapter_001"
+    staged_audit = json.loads((staged / "step01_audit.json").read_text(encoding="utf-8"))
+    assert staged_audit["shot_ledger"]["rule_source_fingerprint"] == fp
+
+
+def test_refresh_refuses_ledger_with_open_shot_negative(tmp_path, clean_env, monkeypatch):
+    from tools import production_context as pc
+    monkeypatch.setenv("PRODUCTION_CONTEXT_STAGING", str(tmp_path / "stage"))
+    ch, script, quality = _ledger_chapter(tmp_path, block_shot=True)
+    receipt = _receipt(ch, script)
+    clean_env.setattr(pc, "recompute_step01_quality", lambda *a, **k: dict(quality))
+    with pytest.raises(pc.ContextError) as exc:
+        pc.build_refreshed_gate(receipt)
+    assert exc.value.code == "refresh_audit_ledger_rejected"
