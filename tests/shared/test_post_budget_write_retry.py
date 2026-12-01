@@ -44,6 +44,25 @@ def test_write_retries_transient_permission_error_positive(tmp_path, monkeypatch
     assert json.loads(path.read_text(encoding="utf-8"))["used"] == 4
 
 
+def test_exhausted_retries_leave_no_tmp_file_negative(tmp_path, monkeypatch):
+    path = _ledger(tmp_path, used=3)
+    real_replace = pb.os.replace
+
+    def always_locked(src, dst):
+        if Path(dst) == path:
+            raise PermissionError("持续占用")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(pb.os, "replace", always_locked)
+    monkeypatch.setattr(pb.time, "sleep", lambda s: None)
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["used"] = 99
+    with pytest.raises(pb.PostBudgetWriteError):
+        pb._write(path, data)
+    leftovers = [p.name for p in tmp_path.iterdir() if p.name.endswith(".tmp")]
+    assert leftovers == [], "重试耗尽后不得残留 .tmp"
+
+
 def test_write_fails_explicitly_and_keeps_old_ledger_negative(tmp_path, monkeypatch):
     path = _ledger(tmp_path, used=3)
     before = path.read_bytes()

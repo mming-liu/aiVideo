@@ -280,17 +280,22 @@ def _write(path: Path, data: dict) -> None:
     data.setdefault("outcomes", _empty_outcomes())
     data.setdefault("pending", 0)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
-    # Windows 上 Google Drive 等同步进程可能瞬时占用文件句柄，os.replace 会 PermissionError。
-    # 短退避重试；仍失败则显式抛出 PostBudgetWriteError，不静默吞掉。
+    payload = json.dumps(data, ensure_ascii=False, indent=1)
+    # Windows 上 Google Drive 等同步进程可能瞬时占用文件句柄：临时文件写入与替换都纳入短退避重试；
+    # 仍失败则清理残留的 .tmp 并显式抛出 PostBudgetWriteError，不静默吞掉。
     last_exc: Exception | None = None
     for attempt in range(_REPLACE_RETRIES):
         try:
+            tmp.write_text(payload, encoding="utf-8")
             os.replace(tmp, path)
             return
         except PermissionError as exc:
             last_exc = exc
             time.sleep(_REPLACE_BACKOFF_SEC * (attempt + 1))
+    try:
+        tmp.unlink(missing_ok=True)
+    except OSError:
+        pass
     raise PostBudgetWriteError(
         "预算账本写入失败（%d 次重试后仍被占用）: %s；账本保持旧内容: %s"
         % (_REPLACE_RETRIES, last_exc, path))
