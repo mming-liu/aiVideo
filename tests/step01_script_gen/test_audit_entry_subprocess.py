@@ -20,6 +20,13 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 PACKAGE = ROOT / "tests/step01_script_gen/fixtures/step01_audit_min/audit_package.json"
 ENTRY = ROOT / "tools/audit_frozen_candidate.py"
+PRIOR_HANDOFF_REL = "tests/step01_script_gen/fixtures/step01_audit_min/prior_handoff.json"
+
+
+def _prior_handoff_decl() -> dict:
+    """第 2 章包内声明：摘要由夹具文件现算，测试不手填。"""
+    raw = (ROOT / PRIOR_HANDOFF_REL).read_bytes()
+    return {"file": PRIOR_HANDOFF_REL, "sha256": hashlib.sha256(raw).hexdigest()}
 
 # R01（2026-10-30）：基础用例改用**仓库内自足夹具**，不再依赖 .p1a_exp 现场包。
 # 夹具缺失属**依赖错误**，必须明确失败而不是 skip。
@@ -544,13 +551,63 @@ def test_production_output_root_is_refused(tmp_path, package):
     assert not (ROOT / "output" / "audit_should_not_write").exists()
 
 
+def _chapter_two_with_prior(data):
+    data["scope"]["chapter"] = 2
+    data["prior_handoff"] = _prior_handoff_decl()
+
+
 def test_scope_chapter_is_honoured(tmp_path, package):
-    def chapter_two(data):
-        data["scope"]["chapter"] = 2
-    proc, payload, sends, out, _ = _run(tmp_path, package, "ok", mutate=chapter_two)
+    proc, payload, sends, out, _ = _run(tmp_path, package, "ok", mutate=_chapter_two_with_prior)
     assert proc.returncode == 0, (proc.stdout[-800:], proc.stderr[-800:])
     assert str(payload["chapter_dir"]).endswith("chapter_002"), payload["chapter_dir"]
     assert package["scope"]["chapter"] == 1, "原包范围不得被测试反例污染"
+    staged = Path(payload["chapter_dir"]).parent / "chapter_001" / "chapter_handoff_state.json"
+    assert staged.is_file() and str(out) in str(staged), "前章交接必须落入隔离根的前章目录"
+    assert staged.read_bytes() == (ROOT / PRIOR_HANDOFF_REL).read_bytes()
+
+
+def test_chapter_two_without_prior_handoff_is_refused_before_send(tmp_path, package):
+    def chapter_two_only(data):
+        data["scope"]["chapter"] = 2
+    proc, payload, sends, out, _ = _run(tmp_path, package, "ok", mutate=chapter_two_only)
+    assert proc.returncode == 2 and payload["code"] == "prior_handoff_invalid", payload
+    assert sends == 0
+
+
+def test_prior_handoff_sha_mismatch_is_refused_before_send(tmp_path, package):
+    def wrong_sha(data):
+        _chapter_two_with_prior(data)
+        data["prior_handoff"]["sha256"] = "0" * 64
+    proc, payload, sends, out, _ = _run(tmp_path, package, "ok", mutate=wrong_sha)
+    assert proc.returncode == 2 and payload["code"] == "prior_handoff_invalid", payload
+    assert sends == 0
+
+
+def test_prior_handoff_conflict_is_blocked_by_gate(tmp_path, package):
+    """前章已死的角色在本章仍在镜头中在世出场 ⇒ 交接门禁 hard/visual 拦截提交。"""
+    prior = tmp_path / "prior_dead.json"
+    prior.write_text(json.dumps({
+        "schema": "step01.chapter_handoff/1", "chapter_index": 1,
+        "characters": {"甲": {"alive": False, "carried_props": []}},
+        "lost_props": [], "scene_tail": {"location": ""}}, ensure_ascii=False), encoding="utf-8")
+
+    def conflicting(data):
+        data["scope"]["chapter"] = 2
+        data["prior_handoff"] = {"file": str(prior),
+                                 "sha256": hashlib.sha256(prior.read_bytes()).hexdigest()}
+    proc, payload, sends, out, _ = _run(tmp_path, package, "ok", mutate=conflicting)
+    assert proc.returncode == 2 and payload["code"] == "handoff_conflict", payload
+    assert "甲" in payload["detail"], payload
+    assert payload["conflicts"] == ["handoff_entry_conflict"], payload
+    assert sends == 0, "确定性交接冲突必须在发送前拒收"
+
+
+def test_chapter_one_must_not_declare_prior_handoff(tmp_path, package):
+    def chapter_one_with_prior(data):
+        data["prior_handoff"] = _prior_handoff_decl()
+    proc, payload, sends, out, _ = _run(tmp_path, package, "ok", mutate=chapter_one_with_prior)
+    assert proc.returncode == 2 and payload["code"] == "prior_handoff_invalid", payload
+    assert sends == 0
 
 
 def test_foreign_output_env_is_overridden(tmp_path, package):

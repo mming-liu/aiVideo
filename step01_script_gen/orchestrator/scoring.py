@@ -352,6 +352,13 @@ def _build_step01_quality_gate(script: dict, novel_text: str) -> dict:
         script, _QUALITY_BLOCKING_CATEGORIES, _VIDEO_ONLY_CATEGORIES,
         checklist_runner=_mrt._run_prompt_checklist,
     )
+    # 跨章交接门禁：第 1 章无前章直接返回空；前章交接缺失/损坏 fail-closed（visual_risk）。
+    from step01_script_gen.chapter_handoff import handoff_gate_problems
+    from step01_script_gen.quality_issues import Issue
+    issues = list(issues) + [
+        Issue(code=d["code"], severity=d["severity"], message=d["message"])
+        for d in handoff_gate_problems(script, _mrt.CHAPTER_DIR)
+    ]
     hard = [i.to_dict() for i in issues if i.severity == "hard"]
     visual = [i.to_dict() for i in issues if i.severity == "visual_risk"]
     video_advisory = [i.to_dict() for i in issues if i.severity == "video_advisory"]

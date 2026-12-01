@@ -190,6 +190,19 @@ def _validate_scope(scope) -> str:
     return ""
 
 
+def _validate_prior_handoff(root: Path, pkg: dict, chapter: int):
+    """第 2 章起必须在包内显式声明前章交接（file + sha256，与冻结包其余文件同口径）；
+    第 1 章不存在前章，声明即拒收。返回 (已核摘要的路径或 None, 错误信息)."""
+    decl = pkg.get("prior_handoff")
+    if chapter <= 1:
+        if decl is not None:
+            return None, "第 1 章不存在前章，不得声明 prior_handoff"
+        return None, ""
+    if not isinstance(decl, dict):
+        return None, "第 %d 章必须在包内显式声明 prior_handoff（file + sha256）" % chapter
+    return _check_file(root, decl.get("file"), decl.get("sha256"), "前章交接")
+
+
 def _validate_out_root(out_root: Path, repo_root: Path) -> str:
     """创建**之前**校验：不得落在正式产物目录、不得复用已有目录."""
     try:
@@ -288,7 +301,7 @@ def _authorization_binding(pkg: dict, *, revision: str) -> dict:
     contract = pkg.get("audit_contract") if isinstance(pkg.get("audit_contract"), dict) else {}
     obj = pkg.get("object") if isinstance(pkg.get("object"), dict) else {}
     channel = pkg.get("audit_channel") if isinstance(pkg.get("audit_channel"), dict) else {}
-    return {
+    binding = {
         "schema": "step01.audit_authorization.binding/1",
         "candidate_sha256": obj.get("candidate_sha256"),
         "revision": revision,
@@ -306,6 +319,10 @@ def _authorization_binding(pkg: dict, *, revision: str) -> dict:
         # 当前值算，「未授权(0)」与「授权后(1)」会得到两个摘要，人工比对必然出错。
         "max_sends": MAX_SENDS,
     }
+    # 声明了前章交接时，其摘要进入绑定：提交门禁读它，换前章即视为换对象，旧授权不得沿用。
+    if isinstance(pkg.get("prior_handoff"), dict):
+        binding["prior_handoff_sha256"] = pkg["prior_handoff"].get("sha256")
+    return binding
 
 
 def _make_authorization(pkg: dict, *, revision: str, out_root: Path):
@@ -641,6 +658,9 @@ def main(argv=None) -> int:
     err = _validate_scope(scope)
     if err:
         return _refuse("scope_invalid", err)
+    prior_path, err = _validate_prior_handoff(root, pkg, int(str(scope["chapter"]).strip()))
+    if err:
+        return _refuse("prior_handoff_invalid", err, would_send=0)
     channel = dict(pkg.get("audit_channel") or {})
     if not channel.get("provider") or not channel.get("model"):
         return _refuse("audit_channel_missing",
@@ -730,6 +750,23 @@ def main(argv=None) -> int:
         if path and out_root.resolve() not in path.resolve().parents:
             return _refuse("isolation_failed", "%s 不在隔离根内: %s" % (label, path))
 
+    if prior_path is not None:
+        # 前章交接落到隔离根内的前章目录（只允许这一个文件），落盘后复核摘要与结构；
+        # 任何一步不符都在发送前拒收，不沿用生产 output 里的前章。
+        from step01_script_gen.chapter_handoff import (
+            HANDOFF_FILENAME, load_prior_handoff, prior_chapter_dir)
+        prior_dir = prior_chapter_dir(chapter_dir)
+        if out_root.resolve() not in prior_dir.resolve().parents:
+            return _refuse("isolation_failed", "前章目录不在隔离根内: %s" % prior_dir)
+        prior_dir.mkdir(parents=True, exist_ok=True)
+        staged = prior_dir / HANDOFF_FILENAME
+        staged.write_bytes(prior_path.read_bytes())
+        if _sha256(staged) != str(pkg["prior_handoff"]["sha256"]):
+            return _refuse("prior_handoff_invalid", "前章交接落盘后摘要不符", would_send=0)
+        if load_prior_handoff(chapter_dir)["status"] != "loaded":
+            return _refuse("prior_handoff_invalid",
+                           "前章交接不是合法的 step01.chapter_handoff/1 状态", would_send=0)
+
     candidate = json.loads(resolved_files["候选"].read_text(encoding="utf-8-sig"))
     novel_text = resolved_files["原文"].read_text(encoding="utf-8-sig")
     plan = candidate.get("chapter_outline")
@@ -752,6 +789,16 @@ def main(argv=None) -> int:
     err = _validate_rule_identity(pkg)
     if err:
         return _refuse("rule_identity_mismatch", err, would_send=0)
+    if prior_path is not None:
+        # 确定性前置：候选与前章交接的硬冲突（死者在镜头中在世出场等）不依赖模型，
+        # 发送前拒收，省下一次审计调用；提交门禁仍会在提交点再核一次。
+        from step01_script_gen.chapter_handoff import handoff_gate_problems
+        conflicts = [p for p in handoff_gate_problems(projected, chapter_dir)
+                     if p["severity"] == "visual_risk"]
+        if conflicts:
+            return _refuse("handoff_conflict",
+                           "; ".join(p["message"] for p in conflicts)[:800],
+                           conflicts=[p["code"] for p in conflicts], would_send=0)
 
     # ---- 授权绑定：对象 + 规则 + 通道 + 时长口径 + 发送开关 + 上限 ----
     try:
