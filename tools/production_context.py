@@ -1158,9 +1158,87 @@ def inspect_revoice_diff(receipt: dict, other_script_path) -> dict:
             "revoice_candidates": voice, "model_sends": 0}
 
 
+# ---------------------------------------------------------------------------
+# 只读诊断（由 .tmp 临时脚本迁入；零模型调用；不写文件）
+# ---------------------------------------------------------------------------
+def inspect_channel() -> dict:
+    """只读：核对文本核验通道的生效配置（不发请求、不输出任何密钥）."""
+    import os
+    import shared.config  # noqa: F401  加载 .env.content 进环境
+    from _text_gen import agent_plan_provider as ap
+    from _text_gen import config as tcfg
+    base = tcfg.AGENT_PLAN_TEXT_BASE_URL
+    return {"schema": "production.inspect_channel/1", "base_url": base,
+            "endpoint": base.rstrip("/") + "/chat/completions",
+            "subscription": bool(ap.is_subscription_endpoint(base)),
+            "model": tcfg.AGENT_PLAN_TEXT_MODEL,
+            "max_tokens": tcfg.CONTENT_VERIFY_MAX_TOKENS,
+            "audit_provider_env": os.environ.get("AUDIT_TEXT_PROVIDER"),
+            "repair_provider_env": os.environ.get("REPAIR_TEXT_PROVIDER"),
+            "model_sends": 0}
+
+
+def inspect_novel(receipt: dict, *, keywords=None, head=None, novel_file=None) -> dict:
+    """只读：查看本章原文的开头几行，或含指定关键词的原文行（按章号读取，不依赖写死章节）."""
+    chapter = int((receipt.get("scope") or {}).get("chapter") or 1)
+    text = _read_novel_text(chapter, novel_file)
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    out = {"schema": "production.inspect_novel/1", "chapter": chapter,
+           "line_count": len(lines), "model_sends": 0}
+    if head:
+        out["head"] = lines[:int(head)]
+    if keywords:
+        out["matches"] = [{"line_no": i, "text": ln} for i, ln in enumerate(lines)
+                          if any(k in ln for k in keywords)]
+    return out
+
+
+def scan_cross_field(root) -> dict:
+    """只读：遍历目录下所有 script_result.json，统计跨字段确定性检查的命中（零模型调用）."""
+    from collections import Counter
+    from step01_script_gen.cross_field_checks import cross_field_issues
+    totals: Counter = Counter()
+    scripts = []
+    for path in sorted(Path(root).rglob("script_result.json")):
+        try:
+            script = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if not isinstance(script, dict) or not script.get("shots"):
+            continue
+        issues, failures = cross_field_issues(script)
+        hits = Counter(i.code for i in issues)
+        totals.update(hits)
+        scripts.append({"path": str(path), "shots": len(script["shots"]),
+                        "hits": dict(hits), "failures": len(failures)})
+    return {"schema": "production.scan_cross_field/1", "root": str(Path(root)),
+            "scripts": scripts, "totals": dict(totals), "model_sends": 0}
+
+
+def plan_ledger(script_path, ledger_path) -> dict:
+    """只读：按台账计算增量送审集合（不调用模型、不写台账）."""
+    from shared.shot_ledger import plan_incremental
+    script = json.loads(Path(script_path).read_text(encoding="utf-8"))
+    ledger = json.loads(Path(ledger_path).read_text(encoding="utf-8"))
+    plan = plan_incremental(ledger, script)
+    return {"schema": "production.ledger_plan/1", **plan, "model_sends": 0}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="从 step01 采纳凭据建立后续运行上下文")
-    ap.add_argument("--receipt", required=True, help="step01_adoption.json 路径")
+    ap.add_argument("--receipt", default=None, help="step01_adoption.json 路径（章节类命令必填）")
+    ap.add_argument("--check-channel", action="store_true",
+                    help="只读：核对文本核验通道的生效配置（不发请求、不输出密钥）")
+    ap.add_argument("--novel-lines", default=None, metavar="K1,K2",
+                    help="只读：列出本章原文中含任一关键词的行（配合 --receipt）")
+    ap.add_argument("--novel-head", type=int, default=None, metavar="N",
+                    help="只读：列出本章原文前 N 行（配合 --receipt）")
+    ap.add_argument("--scan-cross-field", default=None, metavar="ROOT",
+                    help="只读：遍历 ROOT 下所有 script_result.json 统计跨字段命中")
+    ap.add_argument("--ledger-plan", default=None, metavar="SCRIPT",
+                    help="只读：按 --ledger-file 台账计算增量送审集合")
+    ap.add_argument("--ledger-file", default=None, metavar="LEDGER",
+                    help="配合 --ledger-plan：台账 JSON 路径")
     ap.add_argument("--write-record", action="store_true", help="写运行记录（默认路径见 --record-out）")
     ap.add_argument("--record-out", default=None, help="运行记录路径（默认 <正式章>/_production/run_context.json）")
     ap.add_argument("--phase", action="append", default=None, metavar="ID=STATE",
@@ -1211,7 +1289,32 @@ def main(argv=None) -> int:
         raw = raw[:cut] + ["--run"]
     args = ap.parse_args(raw)
 
+    # 不需要章节凭据的只读诊断：在加载 receipt 之前分派
+    if args.check_channel:
+        _print_json(inspect_channel())
+        return 0
+    if args.scan_cross_field:
+        _print_json(scan_cross_field(args.scan_cross_field))
+        return 0
+    if args.ledger_plan:
+        if not args.ledger_file:
+            _print_json({"schema": "production.error/1", "ok": False,
+                         "error": {"code": "ledger_file_missing", "message": "--ledger-plan 需要 --ledger-file"}})
+            return 2
+        _print_json(plan_ledger(args.ledger_plan, args.ledger_file))
+        return 0
+    if args.novel_lines or args.novel_head:
+        if not args.receipt:
+            _print_json({"schema": "production.error/1", "ok": False,
+                         "error": {"code": "receipt_required", "message": "--novel-lines/--novel-head 需要 --receipt"}})
+            return 2
+        kws = [k.strip() for k in args.novel_lines.split(",") if k.strip()] if args.novel_lines else None
+        _print_json(inspect_novel(load_receipt(args.receipt), keywords=kws,
+                                  head=args.novel_head, novel_file=args.novel_file))
+        return 0
     try:
+        if not args.receipt:
+            raise ContextError("receipt_required", "该命令需要 --receipt（step01_adoption.json）")
         receipt = load_receipt(args.receipt)
         env_plan = context_env(receipt)
         unknown = sorted(k for k in (receipt.get("effective_config") or {}) if k not in CONFIG_KEYS)
