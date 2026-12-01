@@ -177,7 +177,7 @@ PRODUCT_ACCEPTANCE_SCHEMA = "step02a.product_acceptance/2"
 
 def build_image_product_quality(script: dict, work_dir: Path, *,
                                  only_indices=None, require_keyframes=None,
-                                 media_policy=None) -> dict:
+                                 media_policy=None, requested_frames=None) -> dict:
     """Validate actual Step02a frame products, bound QC, and admission separately.
 
     S05: qc_rejected, qc_not_run, qc_call_failed, or qc_stale blocks admission
@@ -203,6 +203,11 @@ def build_image_product_quality(script: dict, work_dir: Path, *,
     from shared.video_media_plan import active_media_policy, required_frames
     policy = media_policy or active_media_policy()
     need = required_frames(policy)
+    if requested_frames is not None:
+        # 小样/分批运行：只验收本次请求生成的帧（kf0/kf1… 统一为 kf），未请求的帧不作缺失。
+        requested_kinds = {("kf" if str(f).startswith("kf") else str(f))
+                           for f in requested_frames}
+        need = {k for k in need if k in requested_kinds}
     characters = list(script.get("characters") or [])
 
     missing = []
@@ -378,11 +383,12 @@ def build_image_product_quality(script: dict, work_dir: Path, *,
 
 def write_image_product_quality(script: dict, work_dir: Path, *,
                                  only_indices=None, require_keyframes=None,
-                                 media_policy=None) -> dict:
+                                 media_policy=None, requested_frames=None) -> dict:
     """构建并原子写入正式 ``step02a_quality.json``（原入口，签名不变）."""
     payload = build_image_product_quality(
         script, work_dir, only_indices=only_indices,
-        require_keyframes=require_keyframes, media_policy=media_policy)
+        require_keyframes=require_keyframes, media_policy=media_policy,
+        requested_frames=requested_frames)
     atomic_dump_json(chapter_dir() / "step02a_quality.json", payload,
                      ensure_ascii=False, indent=2)
     return payload

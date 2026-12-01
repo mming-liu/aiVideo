@@ -1055,7 +1055,8 @@ def main(ctx=None):
         _pq = write_image_product_quality(
             _script_final, work_dir, only_indices=only_indices,
             require_keyframes=any(f.startswith("kf") for f in _effective_frames),
-            media_policy=_policy)
+            media_policy=_policy,
+            requested_frames=frames)
         logger.info(f"[IMAGE-PRODUCT] status={_pq.get('status')} missing={len(_pq.get('missing') or [])}")
         if _pq.get("status") != "PASS":
             # S22-4：缺帧/不可解码默认非零退出，不能"报告 BLOCK 但 exit 0"。
