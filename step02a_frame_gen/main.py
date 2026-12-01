@@ -473,6 +473,29 @@ def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
     return scene_plan, prop_plan
 
 
+# 肖像批次的 POST 上限（含重试）。总预算仍由跨进程账本 step02a_image_budget.json 约束。
+PORTRAIT_BATCH_POST_CAP = 8
+
+
+def _portrait_batch_plan() -> dict:
+    """肖像批次将使用的生图参数（预演展示与实跑护栏共用同一口径）."""
+    from shared.config import IMAGE_PROVIDER, VOLCENGINE_T2I_MODEL
+    return {"image_provider": IMAGE_PROVIDER, "primary_model": VOLCENGINE_T2I_MODEL,
+            "fallback_models": [], "post_cap": PORTRAIT_BATCH_POST_CAP}
+
+
+def _apply_portrait_batch_limits() -> dict:
+    """实跑护栏（进程内）：禁用回退模型；本进程 POST 总数（含重试）不超过批次上限."""
+    os.environ["VOLCENGINE_IMAGE_NO_FALLBACK"] = "1"
+    try:
+        current = int(os.getenv("VOLCENGINE_IMAGE_MAX_POSTS", "0") or "0")
+    except ValueError:
+        current = 0
+    cap = PORTRAIT_BATCH_POST_CAP if current <= 0 else min(current, PORTRAIT_BATCH_POST_CAP)
+    os.environ["VOLCENGINE_IMAGE_MAX_POSTS"] = str(cap)
+    return {"fallback_models": [], "post_cap": cap}
+
+
 def _portrait_anchor_problem() -> str:
     """肖像建库前的画风锚图前置判据（fail-closed）：缺锚图、画风不符或未锁定一律拒绝。
 
@@ -535,6 +558,10 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
             path = str((allowed.get(view) or {}).get("path") or "")
             if path and Path(path).is_file():
                 have.add(view)
+        # 与真实执行同一规则（paths_and_cache._generate_missing_portraits）：
+        # 基础图不可用时，侧/背/面全部按新基础图重做，已有视图不保留。
+        if "base" not in have:
+            have = set()
         portraits.append({"character": ident,
                           "cached": sorted(have),
                           "to_generate": [v for v in ("base", "side", "back", "face")
@@ -663,6 +690,7 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
         "schema": "step02a.plan/1",
         "mode": "portraits_only" if portraits_only else "full",
         "anchor_problem": _portrait_anchor_problem() if portraits_only else None,
+        "image_batch": _portrait_batch_plan() if portraits_only else None,
         "model_sends": 0,
         "shots": sorted(int(u.get("index", 0)) for u in units),
         # 景别校验（SC2）：预演与实跑使用同一判据；只有非法枚举为 error
@@ -907,6 +935,8 @@ def main(ctx=None):
         if _anchor_problem:
             logger.error(f"[PORTRAITS-ONLY] {_anchor_problem}")
             raise SystemExit(1)
+        _guard = _apply_portrait_batch_limits()
+        logger.info(f"[PORTRAITS-ONLY] 批次护栏: fallback=无, post_cap={_guard['post_cap']}")
 
     # 确保 working dir 结构
     asyncio.run(build_working_dir(

@@ -14,6 +14,7 @@ import fnmatch
 import json
 import os
 import re
+import time
 from collections import OrderedDict
 from pathlib import Path
 from vimax.interfaces import (
@@ -106,23 +107,75 @@ __all__ = [
 ]
 
 
+_PORTRAIT_VIEWS = ("base", "side", "back", "face")
+
+
+def _usable_portrait_views(bank, identifier: str) -> tuple[dict, list[str]]:
+    """当前画风下可直接复用的肖像视图，以及库里存在但被判据拒收的视图名.
+
+    可用 = 画风判据通过且文件存在。被拒收的视图只用于日志与重生成决策，
+    绝不因此给旧图补盖章（盖章只发生在新生成的图上，见 `set_portraits`）。
+    """
+    resolved = bank.resolve_portraits(identifier) if hasattr(bank, "resolve_portraits") else {}
+    usable: dict = {}
+    for view, record in dict(resolved.get("portraits") or {}).items():
+        if view not in _PORTRAIT_VIEWS or not isinstance(record, dict):
+            continue
+        path = str(record.get("path") or "")
+        if path and Path(path).is_file():
+            usable[view] = dict(record)
+    stale = sorted({str(r.get("view")) for r in (resolved.get("rejected") or [])
+                    if isinstance(r, dict) and r.get("view") in _PORTRAIT_VIEWS}
+                   - set(usable))
+    return usable, stale
+
+
+def _registry_entry(portraits: dict) -> dict:
+    """ViMax 兼容的注册表项：保留 base，并给出旧字段名 front 作为别名."""
+    entry = dict(portraits)
+    if "base" in entry:
+        entry.setdefault("front", entry["base"])
+    return entry
+
+
+def _save_portrait_output(img_out, path: Path) -> bool:
+    if hasattr(img_out, "data") and hasattr(img_out.data, "save"):
+        img_out.data.save(str(path))
+        return True
+    if hasattr(img_out, "save"):
+        img_out.save(str(path))
+        return True
+    return False
+
+
+def _install_portrait(new_path: Path, final_path: Path) -> None:
+    """用新生成的图替换正式视图。旧图先移入 legacy_backup/（不删除），再原子替换."""
+    if final_path.exists():
+        backup_dir = final_path.parent / "legacy_backup"
+        backup_dir.mkdir(parents=True, exist_ok=True)
+        os.replace(final_path, backup_dir / (
+            "%s.%d%s" % (final_path.stem, time.time_ns(), final_path.suffix)))
+    os.replace(new_path, final_path)
+
+
 async def _generate_missing_portraits(
     characters: list[dict],
     bank: CharacterBank,
     image_adapter,
     chapter_idx: int,
 ) -> dict:
-    """用 CharacterPortraitsGenerator 为新角色生成前/侧/背面肖像.
+    """为角色补齐前/侧/背/面肖像（逐视图，只补缺口）.
 
-    已有肖像的角色直接复用，新角色生成后注册到 bank.
-    返回 ViMax 兼容的 character_portraits_registry dict.
-
-    肖像生成需要横屏白底纯角色图（不加风格前缀），与首帧视频的竖屏+前缀不同。
-    因此创建专用 portrait_adapter：横屏尺寸 + 跳过风格前缀/合规清洗。
+    判据与 `--plan-only` 预演共用 `_usable_portrait_views`：
+    - 当前画风下可用的视图原样保留，不重画、不改盖章；
+    - 缺失、未盖章（legacy_unstamped）或画风不符（style_mismatch）的视图重新生成，
+      旧图移入 `portrait_dir/legacy_backup/`，不删除；
+    - 基础图需要重生成时，侧/背/面一并按新基础图重做（同源身份）；
+    - 单视图失败只影响该视图：未生成的旧图不会被登记进库。
+    返回 ViMax 兼容的 character_portraits_registry（只含当前可用视图）。
     """
     from vimax.agents.character_portraits_generator import CharacterPortraitsGenerator
     from shared.vimax_adapters import ImageGeneratorAiVideoAdapter
-
     # 肖像专用适配器：9:16 竖屏全身（与分镜帧同画幅，脸占画面高度更大）、
     # 不加风格前缀（风格由生成器按 VIDEO_STYLE 注入）、不替换敏感词（英文 prompt）。
     # 2026-08-22 升级 1440x2560（= 3,686,400 像素）满足 Seedream 4.5 像素下限 3686400
@@ -134,46 +187,21 @@ async def _generate_missing_portraits(
     portrait_gen = CharacterPortraitsGenerator(image_generator=portrait_adapter)
     # 按量试跑：一次失败即中止整批（默认关闭，保持历史"逐视角继续"行为）。
     _fail_fast = os.getenv("STEP02A_FAIL_FAST", "0").strip() == "1"
-    registry = {}  # 注掉的代码保持不变
-
+    registry = {}
     for char in characters:
         identifier = char.get("identifier", "")
         if not identifier:
             continue
+        usable, stale = _usable_portrait_views(bank, identifier)
+        if stale:
+            _bridge_log(f"  [bank] 角色 {identifier} 的视图 {stale} 未通过当前画风判据，将重新生成")
+        if all(view in usable for view in _PORTRAIT_VIEWS):
+            registry[identifier] = _registry_entry(usable)
+            _bridge_log(f"  [bank] 复用角色 {identifier} 的已有肖像（{len(usable)} 视图）")
+            bank.update_character_chapter(identifier, chapter_idx)
+            bank.update_dynamic_features(identifier, char.get("dynamic_features", ""))
+            continue
 
-        # 已有肖像且图片文件存在 → 直接复用
-        if bank.has_character(identifier):
-            entry = bank.get_character(identifier)
-            resolved = (bank.resolve_portraits(identifier)
-                        if hasattr(bank, "resolve_portraits") else None)
-            if isinstance(resolved, dict):
-                reason = str(resolved.get("reason") or "")
-                if not resolved.get("ok") and reason in ("style_mismatch",
-                                                         "legacy_unstamped"):
-                    # 2026-11-28 S02：画风不符/历史无标记的旧肖像不得复用，也不得
-                    # 借“重建 portraits”把旧图片补盖成当前画风。需要新画风资产时
-                    # 走显式迁移或重新登记，不在查询/复用链里自动改来源。
-                    _bridge_log(
-                        f"  [bank] 角色 {identifier} 的已有肖像被画风判据拒收（{reason}），"
-                        "本次不纳入参考注册表")
-                    continue
-                portraits = dict(resolved.get("portraits") or {})
-            else:
-                portraits = (entry or {}).get("portraits") or {}
-            if portraits:
-                # 检查实际文件是否存在（bank 有记录但旧图片已删除时需重生成）
-                front_p = portraits.get("front", {}).get("path", "") \
-                    or portraits.get("base", {}).get("path", "")
-                if front_p and Path(front_p).exists():
-                    registry[identifier] = portraits
-                    _bridge_log(f"  [bank] 复用角色 {identifier} 的已有肖像")
-                    bank.update_character_chapter(identifier, chapter_idx)
-                    bank.update_dynamic_features(identifier, char.get("dynamic_features", ""))
-                    continue
-                else:
-                    _bridge_log(f"  [bank] 角色 {identifier} 肖像文件不存在，重新生成...")
-
-        # 新角色 → 生成肖像
         char_in_scene = CharacterInScene(
             idx=0,
             identifier_in_scene=identifier,
@@ -181,14 +209,14 @@ async def _generate_missing_portraits(
             static_features=char.get("static_features", ""),
             dynamic_features=char.get("dynamic_features", ""),
         )
-
         portrait_dir = bank.get_portrait_dir(identifier)
         portrait_dir.mkdir(parents=True, exist_ok=True)
-
-        # === 基础图优先策略 ===
-        # Step 1: 生成基础全景图（front = base），锁定核心特征并传入无人物画风参考锚点
+        produced = dict(usable)
         base_path = portrait_dir / "base.png"
-        if not base_path.exists():
+
+        # Step 1: 基础全景图。基础图不可用时，侧/背/面全部按新基础图重做。
+        if "base" not in usable:
+            produced = {}
             style_ref = _proxy__resolve_style_anchor_path()
             if style_ref:
                 _sa_sc = Path(style_ref).with_name(f"{Path(style_ref).stem}_hallucination.json")
@@ -207,113 +235,60 @@ async def _generate_missing_portraits(
                 + (f"（画风参考={Path(style_ref).name}）" if style_ref else "")
                 + " ..."
             )
+            base_new = portrait_dir / "base.new.png"
             try:
                 img_out = await portrait_gen.generate_base_portrait(
                     char_in_scene,
                     style="",
-                    save_path=str(base_path),
+                    save_path=str(base_new),
                     style_reference_path=style_ref,
                 )
-                if hasattr(img_out, "data") and hasattr(img_out.data, "save"):
-                    img_out.data.save(str(base_path))
-                elif hasattr(img_out, "save"):
-                    img_out.save(str(base_path))
-                else:
+                if not (_save_portrait_output(img_out, base_new) and base_new.is_file()):
                     _bridge_log(f"  [bank] {identifier} 基础全景图: 未知返回类型 {type(img_out)}")
+                    base_new.unlink(missing_ok=True)
                     continue
+                _install_portrait(base_new, base_path)
+                produced["base"] = {"path": str(base_path.resolve()),
+                                    "description": f"{identifier} 基础全景肖像（参考源）"}
                 _bridge_log(f"  [bank] {identifier} 基础全景图 -> {base_path}")
             except Exception as e:
+                base_new.unlink(missing_ok=True)
                 _bridge_log(f"  [bank] {identifier} 基础全景图生成失败: {e}")
                 if _fail_fast:
                     raise
                 continue
 
-        # Step 2: 基于基础图生成侧面照
-        side_path = portrait_dir / "side.png"
-        if not side_path.exists() and base_path.exists():
-            _bridge_log(f"  [bank] 基于基础图生成 {identifier} 侧面肖像 ...")
+        # Step 2-4: 侧/背/面（只补不可用视图，基于当前基础图）
+        view_specs = (
+            ("side", "generate_side_portrait", "侧面全身肖像"),
+            ("back", "generate_back_portrait", "背面全身肖像"),
+            ("face", "generate_face_closeup", "面部特写肖像（锁脸防变脸）"),
+        )
+        for view, method, label in view_specs:
+            if view in produced:
+                continue
+            new_p = portrait_dir / ("%s.new.png" % view)
+            _bridge_log(f"  [bank] 基于基础图生成 {identifier} {label} ...")
             try:
-                img_out = await portrait_gen.generate_side_portrait(
+                img_out = await getattr(portrait_gen, method)(
                     char_in_scene, base_image_path=str(base_path),
-                    save_path=str(side_path),
+                    save_path=str(new_p),
                 )
-                if hasattr(img_out, "data") and hasattr(img_out.data, "save"):
-                    img_out.data.save(str(side_path))
-                elif hasattr(img_out, "save"):
-                    img_out.save(str(side_path))
-                _bridge_log(f"  [bank] {identifier} 侧面肖像 -> {side_path}")
+                if not (_save_portrait_output(img_out, new_p) and new_p.is_file()):
+                    raise RuntimeError("生成器未返回可保存的图像")
+                _install_portrait(new_p, portrait_dir / ("%s.png" % view))
+                produced[view] = {"path": str((portrait_dir / ("%s.png" % view)).resolve()),
+                                  "description": f"{identifier} {label}"}
+                _bridge_log(f"  [bank] {identifier} {label} -> {portrait_dir / ('%s.png' % view)}")
             except Exception as e:
-                _bridge_log(f"  [bank] {identifier} 侧面肖像生成失败: {e}")
+                new_p.unlink(missing_ok=True)
+                _bridge_log(f"  [bank] {identifier} {label}生成失败: {e}")
                 if _fail_fast:
                     raise
 
-        # Step 3: 基于基础图生成背面照
-        back_path = portrait_dir / "back.png"
-        if not back_path.exists() and base_path.exists():
-            _bridge_log(f"  [bank] 基于基础图生成 {identifier} 背面肖像 ...")
-            try:
-                img_out = await portrait_gen.generate_back_portrait(
-                    char_in_scene, base_image_path=str(base_path),
-                    save_path=str(back_path),
-                )
-                if hasattr(img_out, "data") and hasattr(img_out.data, "save"):
-                    img_out.data.save(str(back_path))
-                elif hasattr(img_out, "save"):
-                    img_out.save(str(back_path))
-                _bridge_log(f"  [bank] {identifier} 背面肖像 -> {back_path}")
-            except Exception as e:
-                _bridge_log(f"  [bank] {identifier} 背面肖像生成失败: {e}")
-                if _fail_fast:
-                    raise
-
-        # Step 4: 基于基础图生成独立高清面部特写（组合参考图法，锁脸防变脸）
-        # 面部是"变脸"重灾区——三视图 + 单独面部特写同时输入，模型优先锁面部特征。
-        face_path = portrait_dir / "face.png"
-        if not face_path.exists() and base_path.exists():
-            _bridge_log(f"  [bank] 基于基础图生成 {identifier} 面部特写肖像 ...")
-            try:
-                img_out = await portrait_gen.generate_face_closeup(
-                    char_in_scene, base_image_path=str(base_path),
-                    save_path=str(face_path),
-                )
-                if hasattr(img_out, "data") and hasattr(img_out.data, "save"):
-                    img_out.data.save(str(face_path))
-                elif hasattr(img_out, "save"):
-                    img_out.save(str(face_path))
-                _bridge_log(f"  [bank] {identifier} 面部特写肖像 -> {face_path}")
-            except Exception as e:
-                _bridge_log(f"  [bank] {identifier} 面部特写肖像生成失败: {e}")
-                if _fail_fast:
-                    raise
-
-        # 构建 portraits dict（兼容旧 front 字段名）
-        portraits = {}
-        if base_path.exists():
-            portraits["front"] = {
-                "path": str(base_path.resolve()),
-                "description": f"{identifier} 基础全景肖像（参考源）",
-            }
-            portraits["base"] = {
-                "path": str(base_path.resolve()),
-                "description": f"{identifier} 基础全景肖像",
-            }
-        if side_path.exists():
-            portraits["side"] = {
-                "path": str(side_path.resolve()),
-                "description": f"{identifier} 侧面全身肖像",
-            }
-        if back_path.exists():
-            portraits["back"] = {
-                "path": str(back_path.resolve()),
-                "description": f"{identifier} 背面全身肖像",
-            }
-        if face_path.exists():
-            portraits["face"] = {
-                "path": str(face_path.resolve()),
-                "description": f"{identifier} 面部特写肖像（锁脸防变脸）",
-            }
-
-        # 注册到 bank
+        if not produced:
+            continue
+        # 注册到 bank：只写入当前可用 + 本次新生成的视图；拒收的旧图不进入记录。
         if not bank.has_character(identifier):
             bank.register_character(
                 identifier=identifier,
@@ -321,12 +296,11 @@ async def _generate_missing_portraits(
                 dynamic_features=char.get("dynamic_features", ""),
                 chapter_num=chapter_idx,
             )
-        bank.set_portraits(identifier, portraits)
+        bank.set_portraits(identifier, _registry_entry(produced))
         bank.save()
-        if portraits:
-            registry[identifier] = portraits
-
+        registry[identifier] = _registry_entry(produced)
     return registry
+
 
 def _validate_frame(path: str, min_kb: float = 5) -> bool:
     """校验生成的帧图片文件是否有效（文件大小 > min_kb KB）."""

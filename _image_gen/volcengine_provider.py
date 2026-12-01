@@ -135,9 +135,12 @@ class VolcengineImageService(ImageGenerationService):
             )
         # 简写必须落到明确端点；尤其 doubao-seedream-5-0-lite 不得被当成
         # 不带 lite 的正式端点发送。
+        # VOLCENGINE_IMAGE_NO_FALLBACK=1：整批只用主模型（403/限速不切换其他模型）。
+        _no_fallback = os.getenv("VOLCENGINE_IMAGE_NO_FALLBACK", "0").strip() == "1"
+        _fallbacks = [] if _no_fallback else VOLCENGINE_T2I_FALLBACK_MODELS
         self._model_queue: list[str] = [
             canonical_image_model_id(VOLCENGINE_T2I_MODEL)
-        ] + [canonical_image_model_id(m) for m in VOLCENGINE_T2I_FALLBACK_MODELS]
+        ] + [canonical_image_model_id(m) for m in _fallbacks]
         self._base_url = VOLCENGINE_BASE_URL.rstrip("/")
         # 单 key 限速（RPM 单源 shared/config.py）
         rpm = max(VOLCENGINE_IMAGE_RPM, 1)
