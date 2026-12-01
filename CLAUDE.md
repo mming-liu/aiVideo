@@ -40,7 +40,7 @@ Claude 负责 aiVideo 的实施、测试、运行与交付。目标与授权以�
 
 遵循 [AGENTS.md「文件与运行产物治理」](AGENTS.md#文件与运行产物治理) 与 [文件治理规范](docs/repo-hygiene/README.md)：
 
-1. 开工前先检索 `shared/test_scratch.py`、`shared/json_io.py`、`tools/workspace_size_audit.py`、`tests/support/factory.py` 与现役子命令组；确需新增文件时在交付记录中说明职责、已检索位置及不能复用的原因。
+1. 开工前先检索 `shared/test_scratch.py`、`shared/json_io.py`、`tools/workspace_size_audit.py`、`tests/support/factory.py` 与现役子命令组；同类操作优先复用现役入口（`tools/production_context.py` 等），不得每次新建 `.tmp` 临时脚本（同 AGENTS「临时脚本不得替代工具」）。确需新增文件时在交付记录中说明职责、已检索位置及不能复用的原因。
 2. 测试与离线工具在导入产品包前必须完成目录隔离与外网阻断（`tests/conftest.py` 初始化期阻断与 `tools/probe_isolation.py`），不得豁免真实外网连接。
 3. 清理历史资料前先跑 `--discover-temp` / `--manifest-out` 只读出单并由 `IntegrityGuard` 冻结保护快照；经用户明确审批具体清单后方可执行 `--apply --manifest --expect-sha256` 并输出可恢复回执与事后复核。
 4. 交付前运行 `python tools/workspace_size_audit.py --check-hygiene`、`python tools/ruff_gate.py` 与受影响门禁测试，如实分账「规范与工具完成 / 干跑清点完成 / 实际清理完成」。

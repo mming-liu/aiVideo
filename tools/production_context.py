@@ -1092,6 +1092,72 @@ def check_handoff_entry(receipt: dict, handoff_path) -> dict:
     return {"schema": "production.handoff_check/1", "ok": not problems,
             "formal_chapter": str(ch), "problems": problems, "model_sends": 0}
 
+# ---------------------------------------------------------------------------
+# 只读检视（复用本入口；零模型调用；不写任何文件）
+# ---------------------------------------------------------------------------
+INSPECT_DEFAULT_FIELDS = ("narration_segment", "subtitle", "prompt", "ff_desc",
+                          "lf_desc", "motion_desc", "duration_sec")
+INSPECT_VOICE_KEYS = ("narration_segment", "subtitle")
+
+
+def _shots_by_index(script: dict) -> dict:
+    out = {}
+    for s in script.get("shots") or []:
+        if not isinstance(s, dict):
+            continue
+        try:
+            out[int(s.get("index"))] = s
+        except (TypeError, ValueError):
+            continue
+    return out
+
+
+def _formal_json(receipt: dict, name: str):
+    return json.loads((Path(receipt["formal_chapter"]) / name).read_text(encoding="utf-8"))
+
+
+def inspect_shot_fields(receipt: dict, shot: int, fields=None) -> dict:
+    """只读：查看正式章第 shot 镜的指定字段（缺省为常用文案字段）."""
+    shots = _shots_by_index(_formal_json(receipt, "script_result.json"))
+    if int(shot) not in shots:
+        raise ContextError("inspect_shot_missing", "正式章不存在第 %s 镜" % shot)
+    keys = tuple(fields) if fields else INSPECT_DEFAULT_FIELDS
+    s = shots[int(shot)]
+    return {"schema": "production.inspect_shot/1", "shot": int(shot),
+            "fields": {k: s.get(k) for k in keys}, "model_sends": 0}
+
+
+def inspect_audit_issues(receipt: dict, shot=None, severity=None) -> dict:
+    """只读：列出正式审计问题，可按镜头号与严重度筛选."""
+    audit = _formal_json(receipt, "step01_audit.json")
+    rows = []
+    for i in audit.get("issues") or []:
+        if not isinstance(i, dict):
+            continue
+        if shot is not None and str(i.get("shot_id")) != str(shot):
+            continue
+        if severity and str(i.get("severity")) != str(severity):
+            continue
+        rows.append({"shot_id": i.get("shot_id"), "severity": i.get("severity"),
+                     "code": i.get("code"), "field_path": i.get("field_path"),
+                     "message": str(i.get("message") or "")})
+    return {"schema": "production.inspect_audit/1", "count": len(rows),
+            "issues": rows, "model_sends": 0}
+
+
+def inspect_revoice_diff(receipt: dict, other_script_path) -> dict:
+    """只读：与另一份脚本比较，列出发声文本（旁白/台词/字幕）变化的候选镜头."""
+    formal = _shots_by_index(_formal_json(receipt, "script_result.json"))
+    other_script = json.loads(Path(other_script_path).read_text(encoding="utf-8"))
+    other = _shots_by_index(other_script)
+    voice = [n for n in sorted(set(formal) & set(other))
+             if any(formal[n].get(k) != other[n].get(k) for k in INSPECT_VOICE_KEYS)]
+    return {"schema": "production.inspect_revoice/1",
+            "formal_shots": len(formal), "other_shots": len(other),
+            "only_in_one_side": sorted(set(formal) ^ set(other)),
+            "revoice_candidates": voice, "model_sends": 0}
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description="从 step01 采纳凭据建立后续运行上下文")
     ap.add_argument("--receipt", required=True, help="step01_adoption.json 路径")
@@ -1113,6 +1179,16 @@ def main(argv=None) -> int:
                     help="只读：用上一章交接状态校验本章开篇（零模型调用，不写文件）")
     ap.add_argument("--adopt-candidate", default=None, metavar="DIR",
                     help="台账采纳：把通过镜头台账校验的隔离候选目录正式采纳到本章（备份→原子替换→回读）")
+    ap.add_argument("--inspect-shot", type=int, default=None, metavar="N",
+                    help="只读：查看正式章第 N 镜字段（配合 --inspect-fields，逗号分隔）")
+    ap.add_argument("--inspect-fields", default=None, metavar="F1,F2",
+                    help="配合 --inspect-shot：要查看的字段名")
+    ap.add_argument("--inspect-audit", action="store_true",
+                    help="只读：列出正式审计问题（可配合 --shot、--severity 筛选）")
+    ap.add_argument("--severity", default=None,
+                    help="配合 --inspect-audit：按严重度筛选（如 visual_risk、advisory）")
+    ap.add_argument("--inspect-revoice", default=None, metavar="SCRIPT",
+                    help="只读：与另一份脚本比较，列出发声文本变化的重配音候选镜头")
     ap.add_argument("--precheck-candidate", default=None, metavar="DIR",
                     help="只读预检：候选是否满足台账采纳条件（零模型；判据与 --adopt-candidate 同源）")
     ap.add_argument("--novel-file", default=None,
@@ -1150,6 +1226,16 @@ def main(argv=None) -> int:
         if args.check_handoff:
             result = check_handoff_entry(receipt, args.check_handoff)
             _print_json(result)
+            return 0
+        if args.inspect_shot is not None:
+            fields = [f.strip() for f in args.inspect_fields.split(",")] if args.inspect_fields else None
+            _print_json(inspect_shot_fields(receipt, args.inspect_shot, fields))
+            return 0
+        if args.inspect_audit:
+            _print_json(inspect_audit_issues(receipt, shot=args.shot, severity=args.severity))
+            return 0
+        if args.inspect_revoice:
+            _print_json(inspect_revoice_diff(receipt, args.inspect_revoice))
             return 0
         if args.precheck_candidate:
             result = precheck_adoption_candidate(receipt, args.precheck_candidate,
