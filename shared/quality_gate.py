@@ -1010,6 +1010,15 @@ def _validate_step02a_qc_binding(
         )
     outputs = report.get("outputs") or {}
     scope = report.get("scope") or {}
+    if scope.get("partial_frames") is True:
+        raise QualityGateError(
+            "step02a 局部帧验收（仅覆盖 %s，策略 %s 要求 %s）禁止直接放行；"
+            "请补齐帧后执行零调用全帧验收（--verify-only）"
+            % ((scope.get("requirements") or {}).get("frames"), scope.get("media_policy"),
+               scope.get("required_frames")))
+    from shared.video_media_plan import active_media_policy, required_frames as _policy_frames
+    _policy = str(scope.get("media_policy") or report.get("media_policy") or active_media_policy())
+    _policies = scope.get("policies") if isinstance(scope.get("policies"), dict) else {}
     reqs = scope.get("requirements") or {}
     is_per_shot_req = any(str(k).lstrip("-").isdigit() for k in reqs) if isinstance(reqs, dict) else False
 
@@ -1032,7 +1041,12 @@ def _validate_step02a_qc_binding(
         if not isinstance(qc_states, dict):
             raise QualityGateError(f"step02a shot {shot_id} missing qc_states binding")
         shot_req = reqs.get(str(shot_id), {}) if is_per_shot_req else (reqs if isinstance(reqs, dict) else {})
-        needed_frames = list(shot_req.get("frames") or (["ff"] if row.get("ff") else []))
+        # 覆盖判据 = 策略要求的帧 ∪ 报告声明的帧：报告把需求收窄也不能少验策略要求的帧。
+        _declared = set(shot_req.get("frames") or (["ff"] if row.get("ff") else []))
+        # 逐镜策略优先（报告可带 scope.policies：混合策略子集）；否则用报告的单一策略。
+        _shot_policy = str(_policies.get(str(shot_id)) or _policy)
+        _policy_need = set(_policy_frames(_shot_policy)) & {"ff", "lf"}
+        needed_frames = [fk for fk in ("ff", "lf") if fk in (_declared | _policy_need)]
         shot_obj = units_by_id.get(str(shot_id))
         for fk in needed_frames:
             if fk not in ("ff", "lf"):

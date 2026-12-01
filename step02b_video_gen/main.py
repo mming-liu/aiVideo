@@ -1164,6 +1164,11 @@ def _assert_step02a_scope(report: dict, only_indices, script: dict, *,
                                          resolve_shot_media_policy)
 
     scope = (report or {}).get("scope") or {}
+    if scope.get("partial_frames") is True:
+        raise QualityGateError(
+            "step02a 局部帧验收（仅覆盖 %s）禁止直接放行 Step02b；"
+            "请补齐帧后执行零调用全帧验收（--verify-only）"
+            % ((scope.get("requirements") or {}).get("frames"),))
     _policy_source = (policy_source or active_media_policy_source()).strip().lower()
     wanted = set(only_indices) if only_indices is not None else None
     if wanted is None:

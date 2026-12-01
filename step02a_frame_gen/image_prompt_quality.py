@@ -203,6 +203,7 @@ def build_image_product_quality(script: dict, work_dir: Path, *,
     from shared.video_media_plan import active_media_policy, required_frames
     policy = media_policy or active_media_policy()
     need = required_frames(policy)
+    full_need = set(need)
     if requested_frames is not None:
         # 小样/分批运行：只验收本次请求生成的帧（kf0/kf1… 统一为 kf），未请求的帧不作缺失。
         requested_kinds = {("kf" if str(f).startswith("kf") else str(f))
@@ -375,7 +376,10 @@ def build_image_product_quality(script: dict, work_dir: Path, *,
                   "keyframes_required": bool(require_keyframes),
                   "media_policy": policy,
                   "requirements": {"frames": list(need),
-                                   "keyframes": bool(require_keyframes)}},
+                                   "keyframes": bool(require_keyframes)},
+                  # 局部帧验收（小样/分批）：下游放行必须看到 partial_frames=False 才算全帧。
+                  "partial_frames": set(need) != full_need,
+                  "required_frames": sorted(full_need)},
     }
     attach_gate_metadata(payload, script, stage="step02a.product_acceptance")
     return payload
