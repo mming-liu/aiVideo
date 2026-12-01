@@ -939,7 +939,8 @@ def check_pre_shot_asset_gate(
     } - _GENERIC_CROWD_ROLES
 
     style_anchor = _resolve_style_anchor_path()
-    anchor_reason = "not_found"
+    # 找到可用锚图时原因必须是 ok；只有确实找不到时才保留 not_found（否则报告误导）。
+    anchor_reason = "ok" if style_anchor else "not_found"
     style_bank_load_error: dict | None = None
     if not style_anchor:
         try:

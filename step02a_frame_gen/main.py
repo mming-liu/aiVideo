@@ -473,8 +473,27 @@ def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
     return scene_plan, prop_plan
 
 
+def _portrait_anchor_problem() -> str:
+    """肖像建库前的画风锚图前置判据（fail-closed）：缺锚图、画风不符或未锁定一律拒绝。
+
+    返回空串表示可以生成；否则返回拒绝原因。只读：不建目录、不盖章。
+    """
+    from shared.character_bank import BankLoadError, StyleBank
+    from shared.vimax_bridge import _resolve_style_anchor_path
+    if not _resolve_style_anchor_path():
+        return "当前画风的锚图不可用（style_anchor.png 缺失、画风不符或损坏），拒绝生成肖像"
+    bank = StyleBank()
+    try:
+        bank.load(read_only=True)
+    except BankLoadError as exc:
+        return f"风格库不可读（{exc.reason}），拒绝生成肖像"
+    if not bank.is_locked():
+        return "画风锚图未锁定（style_bank.json 的 is_locked 不为 true），拒绝生成肖像"
+    return ""
+
+
 def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
-                      scope: dict | None = None) -> dict:
+                      scope: dict | None = None, *, portraits_only: bool = False) -> dict:
     """零网络账单预检：列出本次会生成多少张肖像/场景/道具/分镜帧.
 
     计数口径：场景/道具按逐图画风判据（`resolve_scene`/`resolve_prop`），肖像按文件存在性；分镜帧按“文件存在 + 内容哈希匹配”
@@ -527,14 +546,18 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
     pbank = PropAssetsBank()
     pbank.load(read_only=True)
     views = ["wide"] + (["near", "side"] if SCENE_NEAR_SHOT_ENABLED else [])
-    scene_plan, prop_plan = _plan_scene_prop_assets(
-        scoped, sbank, pbank, scene_views=views)
+    if portraits_only:
+        # --portraits-only：场景/道具/分镜帧不进入计划，计数与写入清单都不包含它们。
+        scene_plan, prop_plan = [], []
+    else:
+        scene_plan, prop_plan = _plan_scene_prop_assets(
+            scoped, sbank, pbank, scene_views=views)
 
     frame_plan = []
     # 哈希必须用与生成链相同的完整角色表；characters 变量按 --shots 过滤过，
     # 只用于肖像计划，不能拿来做帧哈希。
     _hash_characters = list(script.get("characters") or [])
-    for unit in units:
+    for unit in ([] if portraits_only else units):
         idx = int(unit.get("index", 0))
         shot_dir = Path(work_dir) / "shots" / str(idx)
         row = {"shot": idx}
@@ -579,16 +602,18 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
                         str(_sd / "shot_description.json")])
     _writes.extend([str(work_dir / "character_portraits_registry.json"),
                     str(work_dir / "characters.json"),
-                    str(_chapter_dir() / "step02a_quality.json"),
-                    str(_chapter_dir() / "step02a_prompt_quality.json"),
                     str(_chapter_dir() / "step02a.log")])
+    if not portraits_only:
+        # 产品验收与提示词质量报告只在完整运行（含帧）时写出。
+        _writes.extend([str(_chapter_dir() / "step02a_quality.json"),
+                        str(_chapter_dir() / "step02a_prompt_quality.json")])
     # S04：预检输出**组装阶段**文本（与生成共用 compose_frame_prompt）；
     # 适配器之后还会追加参考图说明/锁图指令，不能宣称这是最终发送文本。
     assembled_prompts: dict = {}
     prompt_problems: list = []
     try:
         from shared.vimax_bridge import compose_frame_prompt
-        for _u in units:
+        for _u in ([] if portraits_only else units):
             _idx = int(_u.get("index", 0))
             _entry: dict = {}
             for _kind, _field in (("first_frame", "ff"), ("last_frame", "lf")):
@@ -636,6 +661,8 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
                      if not only_indices or i.get("shot") in only_indices]
     return {
         "schema": "step02a.plan/1",
+        "mode": "portraits_only" if portraits_only else "full",
+        "anchor_problem": _portrait_anchor_problem() if portraits_only else None,
         "model_sends": 0,
         "shots": sorted(int(u.get("index", 0)) for u in units),
         # 景别校验（SC2）：预演与实跑使用同一判据；只有非法枚举为 error
@@ -725,6 +752,9 @@ def main(ctx=None):
     parser.add_argument("--plan-only", action="store_true",
                         help="零网络账单预检：只打印本次将生成的肖像/场景/道具/帧张数，"
                              "不发任何生成请求")
+    parser.add_argument("--portraits-only", action="store_true",
+                        help="只建角色肖像（缺失或 legacy_unstamped 的视图）；不生成场景、道具与分镜帧。"
+                             "已按当前画风盖章的肖像不重复生成。可与 --plan-only 组合")
     parser.add_argument("--plan-out", default=None,
                         help="把候选 visual_plan.json 写到显式路径（plan-only 与真实入口共用）")
     parser.add_argument("--verify-only", action="store_true",
@@ -737,6 +767,8 @@ def main(ctx=None):
                         help="--verify-only 的逐镜策略，如 1:auto,2:first_only")
     add_scope_arguments(parser)
     args = parser.parse_args()
+    if args.portraits_only and (args.frames or args.all_frames):
+        parser.error("--portraits-only 只建肖像，不能与 --frames / --all-frames 同用")
 
     # 运行范围必须在 script_file()/chapter_dir() 之前生效（本入口的章级路径全部惰性解析）
     scope = apply_scope(args.chapter, args.book, args.book_name)
@@ -828,7 +860,7 @@ def main(ctx=None):
         with open(script_path, "r", encoding="utf-8") as _sf_plan:
             _script_plan = json.load(_sf_plan)
         _report = _plan_only_report(_script_plan, work_dir, only_indices, frames,
-                                    scope=scope)
+                                    scope=scope, portraits_only=args.portraits_only)
         print(json.dumps(_report, ensure_ascii=False, indent=2))
         if args.plan_out:
             from step02a_frame_gen.execution_plan import write_visual_plan
@@ -870,6 +902,12 @@ def main(ctx=None):
     logger.info(f"[PLAN] visual_plan: {_plan_path} status={_visual_plan.get('status')} "
                 f"frames={len(_visual_plan.get('frames') or [])}")
 
+    if args.portraits_only:
+        _anchor_problem = _portrait_anchor_problem()
+        if _anchor_problem:
+            logger.error(f"[PORTRAITS-ONLY] {_anchor_problem}")
+            raise SystemExit(1)
+
     # 确保 working dir 结构
     asyncio.run(build_working_dir(
         script_path, work_dir,
@@ -878,6 +916,23 @@ def main(ctx=None):
         skip_frames=True,  # 只设置目录结构，不生成帧
         only_indices=only_indices,   # S13B：子集运行只补目标镜头的角色肖像
     ))
+
+    # --portraits-only：肖像建库即止。门禁只看肖像与锚图；仍有缺口则非零退出，
+    # 不进入场景/道具/分镜帧这些后续付费阶段。
+    if args.portraits_only:
+        from step02a_frame_gen.execution_plan import check_pre_shot_asset_gate
+        _po_gate = check_pre_shot_asset_gate(
+            _script_for_qa, only_indices=only_indices, frames=frames)
+        logger.info(f"[PORTRAITS-ONLY] gate={_po_gate.get('status')} "
+                    f"style_anchor_reason={_po_gate.get('style_anchor_reason')} "
+                    f"missing={len(_po_gate.get('missing_portraits') or [])}")
+        if _po_gate.get("status") != "ok":
+            logger.error(f"[PORTRAITS-ONLY] 肖像仍有缺口，未进入场景/道具/分镜帧: "
+                         f"{(_po_gate.get('missing_portraits') or [])[:5]} "
+                         f"issues={(_po_gate.get('issues') or [])[:3]}")
+            raise SystemExit(1)
+        logger.info("[PORTRAITS-ONLY] 肖像已就位；已跳过场景、道具与分镜帧")
+        return
 
     # v7: 场景/道具资产图生成（大场景/近景/道具白底图，供 r2v 一致性参考）
     # 资产图是横屏参考，独立于竖屏帧；在帧生成前跑，保证 r2v 参考图就绪
