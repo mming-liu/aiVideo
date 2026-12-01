@@ -22,7 +22,7 @@ if str(_ROOT) not in sys.path:
 
 NOVEL = "测试小说"
 VIEWS = ("base", "side", "back", "face")
-TOKEN = {"杨旭": "杨旭专属特征Q1", "听香": "听香专属特征Q2", "张十三": "张十三专属特征Q3"}
+TOKEN = {"角色甲": "角色甲专属特征Q1", "角色乙": "角色乙专属特征Q2", "角色丙": "角色丙专属特征Q3"}
 LEGACY_COLOR = (200, 30, 30)
 
 
@@ -122,6 +122,8 @@ def _isolate_batch_env(monkeypatch) -> None:
 
 @pytest.fixture()
 def env(tmp_path, monkeypatch):
+    # 干净检出没有 .env.keys：测试用占位密钥，实际请求全部由假的 HTTP 层接管。
+    monkeypatch.setenv("VOLCENGINE_API_KEY", "test-key")
     out = tmp_path / "out"
     monkeypatch.setenv("OUTPUT_BASE", str(out))
     monkeypatch.setenv("NOVEL_NAME", NOVEL)
@@ -189,41 +191,41 @@ def _backups(portrait_dir: Path) -> list[str]:
 
 
 # ---------------------------------------------------------------------------
-# 正例：未盖章的两个角色整组重生成；已盖章的杨旭零生成
+# 正例：未盖章的两个角色整组重生成；已盖章的角色甲零生成
 # ---------------------------------------------------------------------------
 def test_legacy_characters_are_regenerated_and_stamped_character_untouched(
         env, tmp_path, monkeypatch):
     _anchor(env)
-    bank_dir = _setup_bank(env, {"杨旭": (VIEWS, True), "听香": (VIEWS, False),
-                                 "张十三": (VIEWS, False)})
-    before_yang = {v: _sha(bank_dir / "杨旭" / ("%s.png" % v)) for v in VIEWS}
+    bank_dir = _setup_bank(env, {"角色甲": (VIEWS, True), "角色乙": (VIEWS, False),
+                                 "角色丙": (VIEWS, False)})
+    before_yang = {v: _sha(bank_dir / "角色甲" / ("%s.png" % v)) for v in VIEWS}
     legacy = {n: {v: _sha(bank_dir / n / ("%s.png" % v)) for v in VIEWS}
-              for n in ("听香", "张十三")}
-    script = _script(tmp_path, ["杨旭", "听香", "张十三"])
+              for n in ("角色乙", "角色丙")}
+    script = _script(tmp_path, ["角色甲", "角色乙", "角色丙"])
     http = _FakeHttp()
     _run_build(monkeypatch, script, tmp_path / "work", http)
 
     prompts = [p["prompt"] for p in http.posts]
-    assert len(http.posts) == 8, "听香 4 视图 + 张十三 4 视图，杨旭零生成"
-    assert not [p for p in prompts if TOKEN["杨旭"] in p], "杨旭不得出现在任何生成请求中"
-    # 生成按角色顺序进行：每个角色的 4 次请求连续发出（听香在前、张十三在后）。
+    assert len(http.posts) == 8, "角色乙 4 视图 + 角色丙 4 视图，角色甲零生成"
+    assert not [p for p in prompts if TOKEN["角色甲"] in p], "角色甲不得出现在任何生成请求中"
+    # 生成按角色顺序进行：每个角色的 4 次请求连续发出（角色乙在前、角色丙在后）。
     # 侧/背/面的文本是通用描述，角色归属依据调用分组而不是文本标记。
     group_listen, group_zhang = prompts[0:4], prompts[4:8]
-    assert TOKEN["听香"] in group_listen[0] and TOKEN["张十三"] in group_zhang[0]
-    assert not [p for p in group_listen if TOKEN["张十三"] in p]
-    assert not [p for p in group_zhang if TOKEN["听香"] in p]
+    assert TOKEN["角色乙"] in group_listen[0] and TOKEN["角色丙"] in group_zhang[0]
+    assert not [p for p in group_listen if TOKEN["角色丙"] in p]
+    assert not [p for p in group_zhang if TOKEN["角色乙"] in p]
 
     bank = _bank_json(bank_dir)["characters"]
-    for name in ("听香", "张十三"):
+    for name in ("角色乙", "角色丙"):
         recs = bank[name]["portraits"]
         assert sorted(v for v in recs if v in VIEWS) == sorted(VIEWS)
         for v in VIEWS:
             assert recs[v]["video_style"] == "gufeng"
             assert _sha(bank_dir / name / ("%s.png" % v)) != legacy[name][v], "旧图必须被替换"
         assert len(_backups(bank_dir / name)) == 4, "旧图移入 legacy_backup，不删除"
-    assert {v: _sha(bank_dir / "杨旭" / ("%s.png" % v)) for v in VIEWS} == before_yang
-    assert _backups(bank_dir / "杨旭") == []
-    assert not (bank_dir / "杨旭" / "base.new.png").exists()
+    assert {v: _sha(bank_dir / "角色甲" / ("%s.png" % v)) for v in VIEWS} == before_yang
+    assert _backups(bank_dir / "角色甲") == []
+    assert not (bank_dir / "角色甲" / "base.new.png").exists()
 
 
 # ---------------------------------------------------------------------------
@@ -231,17 +233,17 @@ def test_legacy_characters_are_regenerated_and_stamped_character_untouched(
 # ---------------------------------------------------------------------------
 def test_only_missing_views_are_generated_when_base_is_usable(env, tmp_path, monkeypatch):
     _anchor(env)
-    bank_dir = _setup_bank(env, {"杨旭": (("base", "side"), True)})
-    before = {v: _sha(bank_dir / "杨旭" / ("%s.png" % v)) for v in ("base", "side")}
-    script = _script(tmp_path, ["杨旭"])
+    bank_dir = _setup_bank(env, {"角色甲": (("base", "side"), True)})
+    before = {v: _sha(bank_dir / "角色甲" / ("%s.png" % v)) for v in ("base", "side")}
+    script = _script(tmp_path, ["角色甲"])
     http = _FakeHttp()
     _run_build(monkeypatch, script, tmp_path / "work", http)
 
     assert len(http.posts) == 2, "只补 back 与 face"
-    assert {v: _sha(bank_dir / "杨旭" / ("%s.png" % v)) for v in ("base", "side")} == before
-    recs = _bank_json(bank_dir)["characters"]["杨旭"]["portraits"]
+    assert {v: _sha(bank_dir / "角色甲" / ("%s.png" % v)) for v in ("base", "side")} == before
+    recs = _bank_json(bank_dir)["characters"]["角色甲"]["portraits"]
     assert sorted(v for v in recs if v in VIEWS) == sorted(VIEWS)
-    assert _backups(bank_dir / "杨旭") == [], "可用视图不得被移动或替换"
+    assert _backups(bank_dir / "角色甲") == [], "可用视图不得被移动或替换"
 
 
 # ---------------------------------------------------------------------------
@@ -250,43 +252,43 @@ def test_only_missing_views_are_generated_when_base_is_usable(env, tmp_path, mon
 def test_plan_count_matches_real_posts_when_base_missing(env, tmp_path, monkeypatch):
     from step02a_frame_gen.main import _plan_only_report
     _anchor(env)
-    _setup_bank(env, {"杨旭": (("side",), True)})
-    script_path = _script(tmp_path, ["杨旭"])
+    _setup_bank(env, {"角色甲": (("side",), True)})
+    script_path = _script(tmp_path, ["角色甲"])
     report = _plan_only_report(json.loads(script_path.read_text(encoding="utf-8")),
                                tmp_path / "work", None, None, scope=None,
                                portraits_only=True)
     planned = {p["character"]: p["to_generate"] for p in report["portraits"]}
-    assert planned["杨旭"] == list(VIEWS), "预演必须与真实规则一致：基础图缺失即整组重做"
+    assert planned["角色甲"] == list(VIEWS), "预演必须与真实规则一致：基础图缺失即整组重做"
     http = _FakeHttp()
     _run_build(monkeypatch, script_path, tmp_path / "work", http)
-    assert len(http.posts) == len(planned["杨旭"]) == 4
+    assert len(http.posts) == len(planned["角色甲"]) == 4
 
 
 def test_stamped_character_missing_only_side_generates_side_only_positive(env, tmp_path, monkeypatch):
     _anchor(env)
-    bank_dir = _setup_bank(env, {"杨旭": (("base", "back", "face"), True)})
-    before = {v: _sha(bank_dir / "杨旭" / ("%s.png" % v)) for v in ("base", "back", "face")}
-    script_path = _script(tmp_path, ["杨旭"])
+    bank_dir = _setup_bank(env, {"角色甲": (("base", "back", "face"), True)})
+    before = {v: _sha(bank_dir / "角色甲" / ("%s.png" % v)) for v in ("base", "back", "face")}
+    script_path = _script(tmp_path, ["角色甲"])
     http = _FakeHttp()
     _run_build(monkeypatch, script_path, tmp_path / "work", http)
     assert len(http.posts) == 1, "只缺侧面：只生成 side"
-    assert {v: _sha(bank_dir / "杨旭" / ("%s.png" % v)) for v in before} == before
-    recs = _bank_json(bank_dir)["characters"]["杨旭"]["portraits"]
+    assert {v: _sha(bank_dir / "角色甲" / ("%s.png" % v)) for v in before} == before
+    recs = _bank_json(bank_dir)["characters"]["角色甲"]["portraits"]
     assert sorted(v for v in recs if v in VIEWS) == sorted(VIEWS)
 
 
 def test_base_success_then_side_failure_never_mixes_old_side_negative(env, tmp_path, monkeypatch):
     """基础图重生成成功、侧面失败：旧侧面不得被登记或盖新画风章，且原样留在磁盘上。"""
     _anchor(env)
-    bank_dir = _setup_bank(env, {"听香": (VIEWS, False)})
-    legacy_side = _sha(bank_dir / "听香" / "side.png")
-    script_path = _script(tmp_path, ["听香"])
+    bank_dir = _setup_bank(env, {"角色乙": (VIEWS, False)})
+    legacy_side = _sha(bank_dir / "角色乙" / "side.png")
+    script_path = _script(tmp_path, ["角色乙"])
     http = _FakeHttp(fail_post_numbers=[2])          # 第 2 次 POST = 侧面
     _run_build(monkeypatch, script_path, tmp_path / "work", http)
-    recs = _bank_json(bank_dir)["characters"]["听香"]["portraits"]
+    recs = _bank_json(bank_dir)["characters"]["角色乙"]["portraits"]
     assert "side" not in recs, "失败的侧面不得登记"
     assert recs["base"]["video_style"] == "gufeng", "新基础图按当前画风登记"
-    assert _sha(bank_dir / "听香" / "side.png") == legacy_side, "旧侧面原样保留、未被覆盖或盖章"
+    assert _sha(bank_dir / "角色乙" / "side.png") == legacy_side, "旧侧面原样保留、未被覆盖或盖章"
 
 
 # ---------------------------------------------------------------------------
@@ -294,18 +296,18 @@ def test_base_success_then_side_failure_never_mixes_old_side_negative(env, tmp_p
 # ---------------------------------------------------------------------------
 def test_failed_view_keeps_legacy_file_and_is_not_registered(env, tmp_path, monkeypatch):
     _anchor(env)
-    bank_dir = _setup_bank(env, {"听香": (VIEWS, False)})
-    face_before = _sha(bank_dir / "听香" / "face.png")
-    script = _script(tmp_path, ["听香"])
+    bank_dir = _setup_bank(env, {"角色乙": (VIEWS, False)})
+    face_before = _sha(bank_dir / "角色乙" / "face.png")
+    script = _script(tmp_path, ["角色乙"])
     http = _FakeHttp(fail_post_numbers=[4])          # 第 4 次 POST = 面部特写
     _run_build(monkeypatch, script, tmp_path / "work", http)
 
     assert len(http.posts) == 4
-    recs = _bank_json(bank_dir)["characters"]["听香"]["portraits"]
+    recs = _bank_json(bank_dir)["characters"]["角色乙"]["portraits"]
     assert sorted(v for v in recs if v in VIEWS) == ["back", "base", "side"]
     assert all(recs[v]["video_style"] == "gufeng" for v in ("base", "side", "back"))
     assert "face" not in recs, "失败视图不得登记为当前画风资产"
-    assert _sha(bank_dir / "听香" / "face.png") == face_before, "失败时旧 face 原样保留"
+    assert _sha(bank_dir / "角色乙" / "face.png") == face_before, "失败时旧 face 原样保留"
 
 
 # ---------------------------------------------------------------------------
@@ -313,9 +315,9 @@ def test_failed_view_keeps_legacy_file_and_is_not_registered(env, tmp_path, monk
 # ---------------------------------------------------------------------------
 def test_post_cap_limits_total_posts_including_failures(env, tmp_path, monkeypatch):
     _anchor(env)
-    _setup_bank(env, {"听香": (VIEWS, False), "张十三": (VIEWS, False)})
+    _setup_bank(env, {"角色乙": (VIEWS, False), "角色丙": (VIEWS, False)})
     monkeypatch.setenv("VOLCENGINE_IMAGE_MAX_POSTS", "3")
-    script = _script(tmp_path, ["听香", "张十三"])
+    script = _script(tmp_path, ["角色乙", "角色丙"])
     http = _FakeHttp()
     _run_build(monkeypatch, script, tmp_path / "work", http)
     assert len(http.posts) == 3, "上限 3：第 4 次起必须在发送前拒绝"
@@ -356,8 +358,8 @@ def test_single_attempt_does_not_retry_server_error_positive(env, tmp_path, monk
     monkeypatch.setattr(time, "sleep", lambda s: None)
     monkeypatch.setenv("VOLCENGINE_IMAGE_MAX_ATTEMPTS", "1")
     _anchor(env)
-    _setup_bank(env, {"听香": (VIEWS, False)})
-    script = _script(tmp_path, ["听香"])
+    _setup_bank(env, {"角色乙": (VIEWS, False)})
+    script = _script(tmp_path, ["角色乙"])
     http = _FakeHttp()
     original_post = http.post
 
@@ -376,9 +378,9 @@ def test_single_attempt_does_not_retry_server_error_positive(env, tmp_path, monk
 def test_fail_fast_aborts_batch_on_first_view_failure_negative(env, tmp_path, monkeypatch):
     """STEP02A_FAIL_FAST=1：第一张失败即中止整批，后续角色不发请求。"""
     _anchor(env)
-    _setup_bank(env, {"听香": (VIEWS, False), "张十三": (VIEWS, False)})
+    _setup_bank(env, {"角色乙": (VIEWS, False), "角色丙": (VIEWS, False)})
     monkeypatch.setenv("STEP02A_FAIL_FAST", "1")
-    script = _script(tmp_path, ["听香", "张十三"])
+    script = _script(tmp_path, ["角色乙", "角色丙"])
     http = _FakeHttp(fail_post_numbers=[1])
     with pytest.raises(Exception):
         _run_build(monkeypatch, script, tmp_path / "work", http)

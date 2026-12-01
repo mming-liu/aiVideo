@@ -42,8 +42,8 @@ def _character(name: str, base_dir: Path, *, stamped: bool) -> dict:
     return char
 
 
-def _write_portrait_bank(out_root: Path, *, stamped=("杨旭",),
-                         legacy=("听香", "张十三")) -> None:
+def _write_portrait_bank(out_root: Path, *, stamped=("角色甲",),
+                         legacy=("角色乙", "角色丙")) -> None:
     bank_dir = out_root / NOVEL / "global" / "characters_bank"
     base = bank_dir
     chars = {}
@@ -78,6 +78,7 @@ def _write_anchor(out_root: Path, *, locked: bool = True) -> Path:
 @pytest.fixture()
 def isolated(tmp_path, monkeypatch):
     """所有输出根、画风与章节作用域都指向 tmp，不触碰生产 output/。"""
+    monkeypatch.setenv("VOLCENGINE_API_KEY", "test-key")  # 干净检出无 .env.keys
     out = tmp_path / "out"
     monkeypatch.setenv("OUTPUT_BASE", str(out))
     monkeypatch.setenv("NOVEL_NAME", NOVEL)
@@ -97,10 +98,10 @@ def isolated(tmp_path, monkeypatch):
 
 def _script() -> dict:
     return {
-        "characters": [{"identifier": "杨旭"}, {"identifier": "听香"},
-                       {"identifier": "张十三"}],
-        "shots": [{"index": 1, "ff_desc": "杨旭立于船头", "lf_desc": "听香撑伞",
-                   "main_subject": "杨旭", "prompt": "杨旭立于船头"}],
+        "characters": [{"identifier": "角色甲"}, {"identifier": "角色乙"},
+                       {"identifier": "角色丙"}],
+        "shots": [{"index": 1, "ff_desc": "角色甲立于船头", "lf_desc": "角色乙撑伞",
+                   "main_subject": "角色甲", "prompt": "角色甲立于船头"}],
         "hook": None,
     }
 
@@ -163,9 +164,9 @@ def test_portraits_only_plan_counts_only_missing_or_legacy_portraits(isolated, m
     assert report["mode"] == "portraits_only"
     assert report["anchor_problem"] in (None, "")
     to_gen = {p["character"]: p["to_generate"] for p in report["portraits"]}
-    assert to_gen["杨旭"] == [], "已盖章肖像不得重复生成"
-    assert sorted(to_gen["听香"]) == sorted(VIEWS)
-    assert sorted(to_gen["张十三"]) == sorted(VIEWS)
+    assert to_gen["角色甲"] == [], "已盖章肖像不得重复生成"
+    assert sorted(to_gen["角色乙"]) == sorted(VIEWS)
+    assert sorted(to_gen["角色丙"]) == sorted(VIEWS)
     assert report["scene_assets"] == [] and report["prop_assets"] == []
     assert report["shot_frames"] == []
     t = report["totals"]
