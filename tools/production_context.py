@@ -666,6 +666,7 @@ def build_shot_patch_gate(receipt: dict, new_script: dict, *, patch_meta: dict,
     root = _staging_root()
     staging = root / _chapter_rel(ch, receipt.get("output_base_override"))
     staging.mkdir(parents=True, exist_ok=True)
+    _stage_prior_handoff(receipt, ch, root)
 
     previous_base = os.environ.get("OUTPUT_BASE")
     os.environ["OUTPUT_BASE"] = str(root)
