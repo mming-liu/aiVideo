@@ -185,6 +185,14 @@ def _auto_register() -> None:
     except ImportError:
         pass
 
+    # Qwen-Audio-3.1 TTS（非实时 HTTP，2026-12 接入；与 dashscope_qwen3 并存）
+    try:
+        from . import dashscope_qwen31 as _q31
+        register("dashscope_qwen31", _q31.DashScopeQwen31TTSProvider)
+        register_capabilities("dashscope_qwen31", _q31.declared_capabilities())
+    except ImportError:
+        pass
+
     # Qwen3-TTS-12Hz-1.7B-CustomVoice 本地隔离客户端（默认零真实调用）
     try:
         from . import qwen3_local as _ql
