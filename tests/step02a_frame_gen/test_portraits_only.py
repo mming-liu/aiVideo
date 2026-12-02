@@ -470,3 +470,45 @@ def test_portraits_only_real_run_fails_closed_on_portrait_gap(isolated, tmp_path
         m.main()
     assert exc.value.code == 1
     assert calls["assets"] == 0 and calls["frames"] == 0
+
+
+def test_assets_only_requires_every_requested_view_negative(isolated, tmp_path, monkeypatch):
+    """反例：场景只有 wide 合格、near/side 为未盖章旧图时，核对必须逐视图报缺失并非零退出。"""
+    m = _run_main(monkeypatch, ["--assets-only", "--asset-ids", "场甲",
+                                "--chapter", "1", "--book", "1", "--book-name", "第一部"],
+                  _script_file(tmp_path), tmp_path / "work")
+    monkeypatch.setattr(m, "_scoped_asset_identifiers",
+                        lambda script, units: {"scenes": {"场甲"}, "props": set()})
+
+    async def fake_build(*a, **k):
+        return None
+
+    async def fake_frames(*a, **k):
+        return {}
+
+    async def fake_assets(**kwargs):
+        from PIL import Image
+        from shared.assets_bank import SceneAssetsBank
+        bank = SceneAssetsBank()
+        bank.load()
+        bank._data.setdefault("scenes", {}).setdefault("场甲", {"identifier": "场甲"})
+        paths = {}
+        for view in ("wide", "near", "side"):
+            p = bank.get_asset_dir("场甲") / ("%s.png" % view)
+            p.parent.mkdir(parents=True, exist_ok=True)
+            Image.new("RGB", (8, 8), (1, 2, 3)).save(p)
+            paths[view] = str(p.resolve())
+        # 只为 wide 盖当前画风标记；near/side 文件存在但未盖章（旧图）。
+        bank.set_assets("场甲", {"wide": {"path": paths["wide"], "description": "wide 桩"}},
+                        source="generated")
+        bank.save()
+        return {"scenes": 1, "props": 0}
+
+    import step02a_frame_gen.asset_gen as ag
+    monkeypatch.setattr(m, "build_working_dir", fake_build)
+    monkeypatch.setattr(m, "gen_all_frames", fake_frames)
+    monkeypatch.setattr(ag, "gen_all_assets", fake_assets)
+    monkeypatch.setattr(m, "_portrait_anchor_problem", lambda: "")
+    with pytest.raises(SystemExit) as exc:
+        m.main()
+    assert exc.value.code == 1

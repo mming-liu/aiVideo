@@ -1016,12 +1016,17 @@ def main(ctx=None):
         _pbank.load(read_only=True)
         _views = ["wide"] + (["near", "side"] if SCENE_NEAR_SHOT_ENABLED else [])
         # 核对按**当前画风**解析：旧画风遗留的图片（标记不符）不得充当本次生成结果。
-        _missing = [f"场景 {sid} {v}.png" for sid in sorted(scoped_assets["scenes"]) for v in _views
-                    if not (_sbank.get_asset_dir(sid) / f"{v}.png").is_file()
-                    or not _sbank.resolve_scene(sid).get("ok")]
-        _missing += [f"道具 {pid} prop.png" for pid in sorted(scoped_assets["props"])
-                     if not (_pbank.get_asset_dir(pid) / "prop.png").is_file()
-                     or not _pbank.resolve_prop(pid).get("ok")]
+        # 逐视图核对：必须在当前画风下可用（resolver 返回的 images 中），且路径真实存在。
+        # 只要有一个合格视图不足以代表整个场景；未通过的视图逐个列出。
+        _missing = []
+        for sid in sorted(scoped_assets["scenes"]):
+            _images = (_sbank.resolve_scene(sid).get("images") or {})
+            _missing += [f"场景 {sid} {v}.png" for v in _views
+                         if not (_images.get(v) and Path(_images[v]).is_file())]
+        for pid in sorted(scoped_assets["props"]):
+            _image = (_pbank.resolve_prop(pid).get("images") or {}).get("image")
+            if not (_image and Path(_image).is_file()):
+                _missing.append(f"道具 {pid} prop.png")
         if _missing:
             logger.error(f"[ASSETS-ONLY] 请求的资产未全部落盘，按失败退出: {_missing}")
             raise SystemExit(1)

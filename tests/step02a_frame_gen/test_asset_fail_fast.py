@@ -55,3 +55,46 @@ def test_fail_fast_stops_unstarted_prop_tasks_negative(prop_env, monkeypatch):
     assert len(calls) == 1, "快停后不得再对未开始的道具发起生图"
     assert ag._FAIL_FAST_TRIP, "首个失败必须记入快停标志，供整批按失败结束"
     ag._FAIL_FAST_TRIP.clear()
+
+
+def test_fail_fast_stops_after_scene_view_failure_negative(prop_env, monkeypatch):
+    """反例（复核 #5）：场景 A 的近景失败后，快停必须触发，场景 B 不得再发起任何视图请求。"""
+    import vimax.agents.scene_assets_generator as sag
+    import step02a_frame_gen.asset_gen as ag
+    from shared.assets_bank import SceneAssetsBank
+
+    bank = SceneAssetsBank()
+    bank.load()
+    for ident in ("场甲", "场乙"):
+        bank._data.setdefault("scenes", {})[ident] = {"identifier": ident, "description": "匿名场景"}
+    bank.save()
+
+    calls: list[str] = []
+
+    class _Gen:
+        def __init__(self, image_generator=None):
+            pass
+
+        async def generate_wide(self, scene, save_path=None):
+            calls.append("wide")
+            from PIL import Image
+            Image.new("RGB", (8, 8), (1, 2, 3)).save(save_path)
+            return Image.open(save_path)
+
+        async def generate_near(self, scene, wide, save_path=None):
+            calls.append("near")
+            raise RuntimeError("替身：近景失败")
+
+        async def generate_side(self, scene, wide, save_path=None):
+            calls.append("side")
+            return None
+
+    monkeypatch.setattr(sag, "SceneAssetsGenerator", _Gen)
+    monkeypatch.setattr(sag, "scene_assets_from_bank", lambda entry: entry or {})
+    ag._FAIL_FAST_TRIP.clear()
+    asyncio.run(ag.gen_scene_assets(None, concurrency=1))
+
+    assert calls.count("wide") == 1, "场景 B 不得在快停后开始（不得再请求大场景图）"
+    assert "side" not in calls, "近景失败后不得继续请求侧景"
+    assert ag._FAIL_FAST_TRIP, "近景失败必须记入快停标志"
+    ag._FAIL_FAST_TRIP.clear()

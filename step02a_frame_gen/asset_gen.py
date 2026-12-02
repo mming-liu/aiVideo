@@ -250,7 +250,7 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
                 return None
 
             near_path = Path(approved["near"]) if "near" in approved else scene_dir / "near.png"
-            if "near" in missing:
+            if "near" in missing and not (_fail_fast_enabled() and _FAIL_FAST_TRIP):
                 try:
                     img_out = await gen.generate_near(scene, str(wide_path), save_path=str(near_path))
                     if img_out is not None and _save_image(img_out, near_path):
@@ -261,8 +261,10 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
                 except Exception as e:
                     logger.warn(f"[ASSET] 场景 {ident} 近景图生成异常: {e}（保留大场景图）")
 
+            if "near" in missing and "near" not in assets and _fail_fast_enabled():
+                _fail_fast_trip(f"场景 {ident} 近景")
             side_path = Path(approved["side"]) if "side" in approved else scene_dir / "side.png"
-            if "side" in missing:
+            if "side" in missing and not (_fail_fast_enabled() and _FAIL_FAST_TRIP):
                 try:
                     img_out = await gen.generate_side(scene, str(wide_path), save_path=str(side_path))
                     if img_out is not None and _save_image(img_out, side_path):
@@ -273,6 +275,8 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
                 except Exception as e:
                     logger.warn(f"[ASSET] 场景 {ident} 侧面全景图生成异常: {e}（保留大场景图）")
 
+            if "side" in missing and "side" not in assets and _fail_fast_enabled():
+                _fail_fast_trip(f"场景 {ident} 侧景")
             return assets, generated
 
     async def _scene_guard(ident: str, missing: list[str], approved: dict[str, str]):
