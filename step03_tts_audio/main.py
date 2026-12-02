@@ -235,6 +235,17 @@ def _run_candidate(*, candidate_root, attempt_id, experiment_id, scope, revision
         return artifacts
 
 
+def _duration_audit_dir(candidate_root, chapter_dir=None):
+    """时长审计（step03_duration_audit.json）的落点：候选模式只能落在候选根内.
+
+    候选运行的产物/日志/注册表全部隔离在候选根；审计也是候选产物，不得写入正式章目录。
+    正式运行（无候选根）才落在章目录。
+    """
+    if candidate_root is not None:
+        return Path(candidate_root) / "plan"
+    return Path(chapter_dir if chapter_dir is not None else CHAPTER_DIR)
+
+
 def _write_duration_audit(*, script: dict, gen_script: dict, plan: dict | None,
                           scope: dict, revision: str, provider: str,
                           target_dir, audio_mode: str = "",
@@ -684,7 +695,7 @@ def main(options=None, ctx=None):
             script=script, gen_script=gen_script,
             plan=_plan_for_script(gen_script, scope=scope, script_revision=revision),
             scope=scope, revision=revision, provider=tts_config.PROVIDER,
-            target_dir=CHAPTER_DIR, audio_mode=policy.effective_merge_mode,
+            target_dir=_duration_audit_dir(candidate_root), audio_mode=policy.effective_merge_mode,
             units=None, only_indices=only_indices)
     except Exception as _pre_audit_exc:  # noqa: BLE001 - 预审计失败不阻断合成
         _logger.warn("[WARN] 合成前时长审计写入失败: %s" % _pre_audit_exc)
@@ -776,7 +787,7 @@ def main(options=None, ctx=None):
             script=script, gen_script=gen_script,
             plan=_plan_for_script(gen_script, scope=scope, script_revision=revision),
             scope=scope, revision=revision, provider=tts_config.PROVIDER,
-            target_dir=CHAPTER_DIR, audio_mode=policy.effective_merge_mode,
+            target_dir=_duration_audit_dir(candidate_root), audio_mode=policy.effective_merge_mode,
             only_indices=only_indices)
     except Exception as _audit_exc:  # noqa: BLE001 - 审计失败不掩盖已生成音轨
         _logger.warn("[WARN] step03_duration_audit.json 写入失败（Step02b 将无实测下限）: %s"
