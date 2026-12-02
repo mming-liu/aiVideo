@@ -181,3 +181,15 @@ def test_promote_rolls_back_when_write_fails_negative(tmp_path, monkeypatch):
         mas.promote_prop_candidate(cand, paths["global"], confirm=True)
     assert exc.value.reason == "promote_failed"
     assert _sha(paths["pb"]) == before, "写入失败后正式库必须还原到声明前状态"
+
+
+def test_apply_digests_the_image_downstream_actually_uses_negative(tmp_path):
+    """反例：道具条目 image 指向另一张图时，摘要必须核对该实际图片，不能只核对 prop.png。"""
+    alt = tmp_path / "alt_prop.png"
+    alt.write_bytes(b"\x89PNG\r\n\x1a\n" + b"a" * 6144)
+    paths = _setup(tmp_path, entry_extra={"image": str(alt)})
+    # 清单声明的是默认 prop.png 的摘要；下游实际消费的是 alt，二者不符必须拒收。
+    manifest = _manifest(paths, image_sha=_sha(paths["image"]))
+    with pytest.raises(mas.MigrationError) as exc:
+        mas.apply_migration(_write_manifest(tmp_path, manifest), tmp_path / "cand")
+    assert exc.value.reason == "source_digest_mismatch"

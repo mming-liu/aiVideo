@@ -421,15 +421,30 @@ def test_assets_only_generates_exactly_the_listed_assets_positive(isolated, tmp_
         # 桩也要真实落盘：资产模式以文件为准核对请求的资产。
         from PIL import Image
         from shared.assets_bank import PropAssetsBank, SceneAssetsBank
+        # 与生产路径一致：生成后经 set_assets / set_asset(source="generated") 盖当前画风标记。
+        scene_bank = SceneAssetsBank()
+        scene_bank.load()
         for sid in kwargs["only_identifiers"]["scenes"]:
+            # 夹具条目：生产环境由上游资产抽取建立；桩只负责落盘与盖章。
+            scene_bank._data.setdefault("scenes", {}).setdefault(sid, {"identifier": sid})
+            views = {}
             for view in ("wide", "near", "side"):
-                p = SceneAssetsBank().get_asset_dir(sid) / ("%s.png" % view)
+                p = scene_bank.get_asset_dir(sid) / ("%s.png" % view)
                 p.parent.mkdir(parents=True, exist_ok=True)
                 Image.new("RGB", (8, 8), (1, 2, 3)).save(p)
+                views[view] = {"path": str(p.resolve()), "description": "%s 桩" % view}
+            scene_bank.set_assets(sid, views, source="generated")
+        scene_bank.save()
+        prop_bank = PropAssetsBank()
+        prop_bank.load()
         for pid in kwargs["only_identifiers"]["props"]:
-            p = PropAssetsBank().get_asset_dir(pid) / "prop.png"
+            prop_bank._data.setdefault("props", {}).setdefault(pid, {"identifier": pid})
+            p = prop_bank.get_asset_dir(pid) / "prop.png"
             p.parent.mkdir(parents=True, exist_ok=True)
             Image.new("RGB", (8, 8), (1, 2, 3)).save(p)
+            prop_bank.set_asset(pid, {"path": str(p.resolve()), "description": "道具桩"},
+                                source="generated")
+        prop_bank.save()
         return {"scenes": 1, "props": 1}
 
     import step02a_frame_gen.asset_gen as ag

@@ -281,6 +281,11 @@ def _run_incremental_ledger_audit(out_path: Path, novel_text: str, plan: dict, s
         raise SystemExit("ABORT: 基线审计不含 shot_ledger，不能做增量")
     identity = current_semantic_identity()
     inc = plan_incremental(base_ledger, script, semantic_identity=identity)
+    # 删除镜头会改变章节的叙事结构：若仍按基线沿用问题，删除前后相邻镜的因果与承接不再被复审。
+    # 拒收并要求整章重审，不静默零调用沿用基线。
+    if inc.get("removed"):
+        raise SystemExit("ABORT: 相对基线删除了镜头 %s，增量复审无法覆盖因果承接，请整章重审"
+                         % inc["removed"])
     scope = set(inc["to_audit"])
     if scope:
         from step01_script_gen.main import run_final_semantic_audit as _run_final_semantic_audit

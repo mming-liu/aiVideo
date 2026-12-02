@@ -1011,12 +1011,17 @@ def main(ctx=None):
         from shared.assets_bank import PropAssetsBank, SceneAssetsBank
         from shared.config import SCENE_NEAR_SHOT_ENABLED
         _sbank = SceneAssetsBank()
+        _sbank.load(read_only=True)  # resolve_* 依赖已加载的条目，未加载会把已落盘资产误判为 not_found
         _pbank = PropAssetsBank()
+        _pbank.load(read_only=True)
         _views = ["wide"] + (["near", "side"] if SCENE_NEAR_SHOT_ENABLED else [])
+        # 核对按**当前画风**解析：旧画风遗留的图片（标记不符）不得充当本次生成结果。
         _missing = [f"场景 {sid} {v}.png" for sid in sorted(scoped_assets["scenes"]) for v in _views
-                    if not (_sbank.get_asset_dir(sid) / f"{v}.png").is_file()]
+                    if not (_sbank.get_asset_dir(sid) / f"{v}.png").is_file()
+                    or not _sbank.resolve_scene(sid).get("ok")]
         _missing += [f"道具 {pid} prop.png" for pid in sorted(scoped_assets["props"])
-                     if not (_pbank.get_asset_dir(pid) / "prop.png").is_file()]
+                     if not (_pbank.get_asset_dir(pid) / "prop.png").is_file()
+                     or not _pbank.resolve_prop(pid).get("ok")]
         if _missing:
             logger.error(f"[ASSETS-ONLY] 请求的资产未全部落盘，按失败退出: {_missing}")
             raise SystemExit(1)

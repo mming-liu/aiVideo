@@ -562,7 +562,10 @@ def _apply_prop_assets(props_data: dict, assets: list[dict], *, target: str,
         entry = props.get(ident)
         if not isinstance(entry, dict):
             raise MigrationError("asset_not_found", f"道具 {ident} 不在道具库中")
-        image = props_dir / ident / "prop.png"
+        # 与下游消费同一解析口径（条目 image 优先，其次默认 prop.png），摘要核对的是实际会被用到的文件。
+        # 与 PropAssetsBank.get_asset_image 同口径：条目 image 存在则用它，否则退回 <道具>/prop.png。
+        declared = str(entry.get("image") or "")
+        image = Path(declared) if declared and Path(declared).is_file() else props_dir / ident / "prop.png"
         if not image.is_file():
             raise MigrationError("source_missing", f"道具 {ident} 的图片不存在: {image}")
         actual = sha256_file(image)

@@ -112,6 +112,28 @@ def _normalized_path(path: str | None) -> str | None:
         return None
 
 
+_FAIL_FAST_TRIP: list[str] = []
+
+
+def _fail_fast_enabled() -> bool:
+    """STEP02A_FAIL_FAST=1：资产任务首个失败后，不再启动未开始的任务（不发新的生图请求）。"""
+    return os.getenv("STEP02A_FAIL_FAST", "0").strip() == "1"
+
+
+def _fail_fast_trip(label: str) -> None:
+    """记录首个失败；后续未开始的资产任务检查此标志后跳过。"""
+    if not _FAIL_FAST_TRIP:
+        _FAIL_FAST_TRIP.append(label)
+
+
+def _qc_attempts() -> int:
+    """道具 QC critical 重生上限：VOLCENGINE_IMAGE_MAX_ATTEMPTS=1 时只生成一次（重生即一次付费 POST）。"""
+    if os.getenv("VOLCENGINE_IMAGE_MAX_ATTEMPTS", "0").strip() == "1":
+        return 1
+    from shared.constants import ASSET_GEN_ATTEMPTS
+    return ASSET_GEN_ATTEMPTS
+
+
 def _scene_generation_plan(bank, ident: str, views: list[str], *,
                            force: bool) -> tuple[dict[str, str], list[str]]:
     """逐视图决策：已是当前画风核准图的视图复用，其余才生成.
@@ -199,6 +221,9 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
     async def _scene_task(ident: str, missing: list[str], approved: dict[str, str]):
         """单场景任务：只生成 missing 视图；返回 (assets, generated_views)."""
         async with sem:
+            if _fail_fast_enabled() and _FAIL_FAST_TRIP:
+                logger.warn(f"[ASSET] 场景 {ident} 快停：已有资产失败，跳过未开始任务")
+                return None
             entry = bank.get_scene(ident)
             scene = scene_assets_from_bank(entry)
             scene_dir = bank.get_asset_dir(ident)
@@ -250,8 +275,19 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
 
             return assets, generated
 
+    async def _scene_guard(ident: str, missing: list[str], approved: dict[str, str]):
+        try:
+            res = await _scene_task(ident, missing, approved)
+        except Exception:
+            if _fail_fast_enabled():
+                _fail_fast_trip(f"场景 {ident}")
+            raise
+        if res is None and _fail_fast_enabled():
+            _fail_fast_trip(f"场景 {ident}")
+        return res
+
     results = await asyncio.gather(
-        *(_scene_task(ident, missing, approved) for ident, missing, approved in pending),
+        *(_scene_guard(ident, missing, approved) for ident, missing, approved in pending),
         return_exceptions=True)
     for (ident, _missing, _approved), res in zip(pending, results):
         if isinstance(res, BaseException):
@@ -332,6 +368,9 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
     async def _prop_task(ident: str):
         """单道具任务：生成 + QC critical 重试（道具内串行），成功返回 assets / 失败 None."""
         async with sem:
+            if _fail_fast_enabled() and _FAIL_FAST_TRIP:
+                logger.warn(f"[ASSET] 道具 {ident} 快停：已有资产失败，跳过未开始任务")
+                return None
             entry = bank.get_prop(ident)
             prop = prop_from_bank(entry)
             prop_dir = bank.get_asset_dir(ident)
@@ -339,10 +378,10 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
             prop_path = prop_dir / "prop.png"
 
             # 生成白底资产图（B8 修复：QC critical 时重试最多 2 次）
-            from shared.constants import ASSET_GEN_ATTEMPTS
-            for _attempt in range(1, 1 + ASSET_GEN_ATTEMPTS):
+            _attempts = _qc_attempts()
+            for _attempt in range(1, 1 + _attempts):
                 logger.info(f"[ASSET] 生成道具 {ident} 白底资产图"
-                            f"{f'（重试 {_attempt}/{ASSET_GEN_ATTEMPTS}）' if _attempt > 1 else ''} ...")
+                            f"{f'（重试 {_attempt}/{_attempts}）' if _attempt > 1 else ''} ...")
                 try:
                     img_out = await gen.generate_prop(prop, save_path=str(prop_path))
                     if not _save_image(img_out, prop_path):
@@ -362,8 +401,19 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
                     return None
             return None
 
+    async def _prop_guard(ident: str):
+        try:
+            res = await _prop_task(ident)
+        except Exception:
+            if _fail_fast_enabled():
+                _fail_fast_trip(f"道具 {ident}")
+            raise
+        if res is None and _fail_fast_enabled():
+            _fail_fast_trip(f"道具 {ident}")
+        return res
+
     results = await asyncio.gather(
-        *(_prop_task(ident) for ident in pending), return_exceptions=True)
+        *(_prop_guard(ident) for ident in pending), return_exceptions=True)
     for ident, res in zip(pending, results):
         if isinstance(res, BaseException):
             logger.error(f"[ASSET] 道具 {ident} 资产生成失败（不中断整轮）: {res}")
@@ -438,6 +488,7 @@ async def gen_all_assets(force: bool = False, concurrency: int | None = None,
 
     _scenes = (only_identifiers or {}).get("scenes") if only_identifiers is not None else None
     _props = (only_identifiers or {}).get("props") if only_identifiers is not None else None
+    _FAIL_FAST_TRIP.clear()
     n_scenes = await gen_scene_assets(asset_adapter, force=force,
                                       hallucinated_ids=_hallucinated,
                                       concurrency=concurrency,
@@ -446,6 +497,10 @@ async def gen_all_assets(force: bool = False, concurrency: int | None = None,
                                     hallucinated_ids=_hallucinated,
                                     concurrency=concurrency,
                                     only_identifiers=_props)
+    if _FAIL_FAST_TRIP:
+        # 成功的资产已在各自阶段保存；快停后整批按失败结束，不静默沿用部分结果。
+        raise RuntimeError("资产生成失败（STEP02A_FAIL_FAST=1，已停止后续任务）：首个失败为 %s"
+                           % _FAIL_FAST_TRIP[0])
 
     from shared.tee_logger import get_logger
     logger = get_logger(resolve_log_file("step02a.log"), console_level="INFO")

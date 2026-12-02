@@ -170,3 +170,16 @@ def test_hook_issue_id_zero_is_in_scope_helper_positive():
     assert issue_keys({"shot_id": None, "repair_targets": []}) == set()
     assert rfa._issue_in_scope({"shot_id": "0"}, {"hook"}) is True
     assert rfa._issue_in_scope({"shot_id": 4}, {"hook", "1"}) is False
+
+
+def test_removed_shot_is_rejected_without_sending_negative(tmp_path, monkeypatch):
+    """反例：相对基线删除镜头时，增量复审必须拒收，不得零调用沿用基线问题。"""
+    script = _script()
+    base = _base_audit(tmp_path, script)
+    shrunk = copy.deepcopy(script)
+    shrunk["shots"] = [s for s in shrunk["shots"] if s["index"] != 4]
+    calls = _fake_audit(monkeypatch, [])
+    with pytest.raises(SystemExit, match="删除了镜头"):
+        rfa._run_incremental_ledger_audit(tmp_path / "out.json", "原文", {}, shrunk, [],
+                                          "t", base_audit_path=base)
+    assert calls == []
