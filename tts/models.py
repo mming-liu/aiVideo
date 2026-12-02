@@ -146,7 +146,7 @@ class SpeechUnit:
         """按本单元的身份构造请求（**逐段**调用：text 是该段的正文）."""
         return TTSRequest(
             text=text, model=self.model_id, rate=self.rate,
-            volume=int(self.volume) if self.volume is not None else 0,
+            volume=int(self.volume) if self.volume is not None else None,
             format=self.format, sample_rate=self.sample_rate,
             voice_id=self.speaker, speaker=self.speaker,
             model_revision=self.model_revision, instruction=self.instruction,

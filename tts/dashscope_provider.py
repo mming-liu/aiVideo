@@ -53,14 +53,12 @@ class DashScopeSDKProvider(TTSServiceInterface):
 
         for idx, model in enumerate(model_queue):
             try:
-                response = SpeechSynthesizer.call(
-                    model=model,
-                    text=req.text,
-                    format=req.format,
-                    sample_rate=req.sample_rate,
-                    volume=req.volume,
-                    rate=req.rate,
-                )
+                sdk_kwargs = dict(model=model, text=req.text, format=req.format,
+                                  sample_rate=req.sample_rate, rate=req.rate)
+                # 音量 None = 未指定：不下发，交给服务端默认值；显式 0 照常下发
+                if req.volume is not None:
+                    sdk_kwargs["volume"] = req.volume
+                response = SpeechSynthesizer.call(**sdk_kwargs)
 
                 resp_dict = response.get_response()
                 status = resp_dict.get("status_code", -1)
@@ -133,10 +131,11 @@ class DashScopeHttpProvider(TTSServiceInterface):
                 "parameters": {
                     "format": req.format,
                     "sample_rate": req.sample_rate,
-                    "volume": req.volume,
                     "speech_rate": int((req.rate - 1.0) * 500),  # SDK rate → REST speech_rate
                 },
             }
+            if req.volume is not None:  # 未指定不下发（见 SDK 路径注释）
+                payload["parameters"]["volume"] = req.volume
 
             try:
                 res = requests.post(

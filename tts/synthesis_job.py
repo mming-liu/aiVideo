@@ -830,7 +830,9 @@ def synthesize_unit(unit: SpeechUnit | dict, candidate_context: TtsCandidateCont
             seg_out = seg_dir / ("seg_%02d.%s" % (seg.index, ext))
             req = unit.as_request(text=seg.text)
             req.rate = float(applied["rate"]) if applied["rate"] is not None else unit.rate
-            req.volume = int(applied["volume"]) if applied["volume"] is not None else 0
+            # 未指定音量保持 None（"未指定"），不得兜底成 0（0 是显式静音值）；
+            # provider 自行决定"未指定"时是否下发、以及下发什么。
+            req.volume = int(applied["volume"]) if applied["volume"] is not None else None
             req.instruction = str(applied["instruction"] or "")
             _outbound_guard.charge_attempt("tts")
             result = provider.synthesize(req, output=str(seg_out))

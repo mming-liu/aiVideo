@@ -87,8 +87,14 @@ def declared_capabilities() -> ProviderCapabilities:
 class DashScopeQwen31TTSProvider(TTSServiceInterface):
     """Qwen-Audio-3.1 TTS（HTTP）。"""
 
+    PROVIDER_NAME = PROVIDER_NAME
+
     def __init__(self, model: str = "") -> None:
         self.model = str(model or os.getenv("DASHSCOPE_QWEN31_TTS_MODEL", DEFAULT_MODEL)).strip()
+
+    def capabilities(self) -> ProviderCapabilities:
+        """实例能力查询：与 provider_capabilities(name) 返回同一份静态声明（服务接口契约）."""
+        return declared_capabilities()
 
     def synthesize(self, req: TTSRequest, output: Optional[str] = None) -> TTSServiceResult:
         text = str(req.text or "")
@@ -148,9 +154,10 @@ class DashScopeQwen31TTSProvider(TTSServiceInterface):
             return TTSFailureResult(error="返回音频为空", code="empty_audio", field_path="provider")
         out = str(Path(output or config.OUTPUT_PATH).with_suffix(".wav"))
         self._save_audio(audio_bytes, out)
-        applied = {"rate": req.rate is not None and bool(payload["input"].get("rate")),
-                   "volume": req.volume is not None and bool(payload["input"].get("volume")),
-                   "instruction": bool(payload["input"].get("instruction")),
+        # "是否下发"以请求体为准：显式 0 也是下发，不能用真值判断
+        applied = {"rate": "rate" in payload["input"],
+                   "volume": "volume" in payload["input"],
+                   "instruction": "instruction" in payload["input"],
                    "requested_rate": req.rate, "requested_volume": req.volume}
         return TTSSuccessResult(audio_bytes=audio_bytes, save_path=out, actual_format="wav",
                                 actual_sample_rate=int(req.sample_rate or 24000), applied=applied)

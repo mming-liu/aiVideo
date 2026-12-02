@@ -109,3 +109,61 @@ def test_http_error_is_a_failure_not_a_fallback(env, tmp_path):
                 lambda *a, **k: _Resp(404, {"code": "InvalidParameter", "message": "Model not exist."}))
     res = q31.DashScopeQwen31TTSProvider().synthesize(_req(), str(tmp_path / "a.mp3"))
     assert isinstance(res, TTSFailureResult) and res.code == "http_error"
+
+
+# ---------------------------------------------------------------- 复核修复：音量语义与实例能力（真实路径）
+
+def _wav_bytes(seconds: float = 0.5, rate: int = 24000) -> bytes:
+    import io
+    import wave
+    buf = io.BytesIO()
+    with wave.open(buf, "wb") as w:
+        w.setnchannels(1)
+        w.setsampwidth(2)
+        w.setframerate(rate)
+        w.writeframes(b"\0\0" * int(seconds * rate))
+    return buf.getvalue()
+
+
+def test_provider_instance_reports_its_own_capabilities():
+    from tts.service import provider_capabilities
+    inst = q31.DashScopeQwen31TTSProvider()
+    assert inst.capabilities().provider == "dashscope_qwen31"
+    assert provider_capabilities(inst, name="dashscope_qwen31").provider == "dashscope_qwen31"
+
+
+@pytest.mark.parametrize("volume", [None, 0, 50])
+def test_volume_semantics_through_real_unit_path(env, tmp_path, volume):
+    """dialogue_speech_unit → synthesize_unit → provider：None 不下发，0 与 50 按值下发，身份一致。"""
+    import json
+    from shared.audio_identity import identity_path
+    from step03_tts_audio.shot_tts import dialogue_speech_unit
+    from tts.synthesis_job import synthesize_unit
+
+    voice = {"voice_profile_id": "vp-test", "model_id": "qwen-audio-3.1-tts-flash",
+             "speaker": VOICE, "mapping_version": "v1", "legacy_voice": None}
+    unit = dialogue_speech_unit({"index": 5, "narration_segment": "你好。"},
+                                scope={"chapter": 1}, script_revision="rev-test",
+                                voice=voice, provider_name="dashscope_qwen31",
+                                text="你好。", strict=False)
+    unit.volume = volume
+    unit.format = "wav"
+    unit.sample_rate = 24000
+    seen = {}
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        seen["input"] = json["input"]
+        return _Resp(200, {"output": {"audio": {"url": "https://cdn.example/x.wav"}}})
+
+    env.setattr(q31.requests, "post", fake_post)
+    env.setattr(q31.requests, "get", lambda *_a, **_k: _Resp(200, content=_wav_bytes()))
+    out = tmp_path / "shot_5.wav"
+    synthesize_unit(unit, provider=q31.DashScopeQwen31TTSProvider(), output_path=out)
+
+    if volume is None:
+        assert "volume" not in seen["input"], "未指定音量不得下发（否则会变成真实音量值）"
+    else:
+        assert seen["input"]["volume"] == volume, "显式音量必须按值下发（含 0）"
+    ident = json.loads(identity_path(out).read_text(encoding="utf-8"))
+    assert ident["volume"] == volume
+    assert ident["volume_applied"] is (volume is not None)
