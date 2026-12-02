@@ -174,11 +174,20 @@ def validate_manifest(manifest: dict) -> dict:
         if not _is_hex(pb_sha):
             raise MigrationError("invalid_manifest",
                                  "source.props_bank_sha256 必须是 64 位十六进制")
+    sc_path = None
+    sc_sha = ""
+    if source.get("scenes_bank"):
+        sc_path = _resolve_repo_path(source.get("scenes_bank"), "source.scenes_bank")
+        sc_sha = str(source.get("scenes_bank_sha256") or "")
+        if not _is_hex(sc_sha):
+            raise MigrationError("invalid_manifest",
+                                 "source.scenes_bank_sha256 必须是 64 位十六进制")
     assets = manifest.get("assets")
     if not isinstance(assets, list) or not assets:
         raise MigrationError("invalid_manifest", "assets 必须是非空数组")
     seen_characters: set[str] = set()
     seen_props: set[str] = set()
+    seen_scenes: set[str] = set()
     declared: list[dict] = []
     for index, asset in enumerate(assets):
         if not isinstance(asset, dict):
@@ -217,8 +226,24 @@ def validate_manifest(manifest: dict) -> dict:
                         "invalid_manifest",
                         f"assets[{index}].image_sha256.{view} 必须是 64 位十六进制")
                 image_digests[view] = digest
+            replace_raw = asset.get("replace_from")
+            replace_from: dict[str, str] = {}
+            if replace_raw is not None:
+                if not isinstance(replace_raw, dict) or not replace_raw:
+                    raise MigrationError("invalid_manifest",
+                                         f"assets[{index}].replace_from 必须是视图到路径的对象")
+                for view, rel in replace_raw.items():
+                    if view not in normalized_views:
+                        raise MigrationError("invalid_manifest",
+                                             f"assets[{index}].replace_from 视图 {view!r} 未声明")
+                    replace_from[view] = _require_text(rel, f"assets[{index}].replace_from.{view}")
+                if set(replace_from) != set(normalized_views):
+                    # 部分替换会让同一角色的视图来自不同批次，画风无法证明一致，只允许整体替换。
+                    raise MigrationError("invalid_manifest",
+                                         f"assets[{index}].replace_from 必须覆盖全部声明视图（不得部分替换）")
             declared.append({"kind": "character", "identifier": identifier,
                              "views": normalized_views, "image_sha256": image_digests,
+                             "replace_from": replace_from,
                              "basis": asset_basis})
         elif kind == "style_anchor":
             digest = str(asset.get("sha256") or "")
@@ -242,6 +267,30 @@ def validate_manifest(manifest: dict) -> dict:
                                      "声明了 prop 资产但 source.props_bank 为空")
             declared.append({"kind": "prop", "identifier": identifier,
                              "image_sha256": digest, "basis": asset_basis})
+        elif kind == "scene":
+            identifier = _require_text(asset.get("identifier"),
+                                       f"assets[{index}].identifier")
+            if identifier in seen_scenes:
+                raise MigrationError("invalid_manifest", f"场景 {identifier} 重复声明")
+            seen_scenes.add(identifier)
+            digests = asset.get("image_sha256")
+            if not isinstance(digests, dict) or not digests:
+                raise MigrationError("invalid_manifest",
+                                     f"assets[{index}].image_sha256 必须是视图到摘要的对象")
+            image_digests = {}
+            for view, digest in digests.items():
+                if view not in _SCENE_VIEWS:
+                    raise MigrationError("invalid_manifest",
+                                         f"assets[{index}].image_sha256 视图 {view!r} 不支持")
+                if not _is_hex(str(digest)):
+                    raise MigrationError("invalid_manifest",
+                                         f"assets[{index}].image_sha256.{view} 必须是 64 位十六进制")
+                image_digests[view] = str(digest)
+            if sc_path is None:
+                raise MigrationError("invalid_manifest",
+                                     "声明了 scene 资产但 source.scenes_bank 为空")
+            declared.append({"kind": "scene", "identifier": identifier,
+                             "image_sha256": image_digests, "basis": asset_basis})
         else:
             raise MigrationError("invalid_manifest", f"未知资产类型 {kind!r}")
     return {"schema": SCHEMA, "operator": operator, "basis": basis,
@@ -251,7 +300,9 @@ def validate_manifest(manifest: dict) -> dict:
                        "style_bank": str(sb_path) if sb_path else "",
                        "style_bank_sha256": sb_sha,
                        "props_bank": str(pb_path) if pb_path else "",
-                       "props_bank_sha256": pb_sha},
+                       "props_bank_sha256": pb_sha,
+                       "scenes_bank": str(sc_path) if sc_path else "",
+                       "scenes_bank_sha256": sc_sha},
             "assets": declared}
 
 
@@ -431,8 +482,10 @@ def _apply_character_assets(cb_data: dict, assets: list[dict], *, target: str,
         entry = characters.get(identifier)
         if not isinstance(entry, dict):
             raise MigrationError("unknown_asset", f"角色不存在: {identifier}")
+        replace_from = asset.get("replace_from") or {}
+        replacing = bool(replace_from)  # 整体替换：旧标签属于旧图，允许被目标画风覆盖
         entry_style = normalize_video_style(entry.get("video_style"))
-        if entry_style and entry_style != target:
+        if entry_style and entry_style != target and not replacing:
             raise MigrationError(
                 "tag_conflict",
                 f"角色 {identifier} 已有角色级标签 {entry_style}，与目标 {target} 冲突")
@@ -444,20 +497,35 @@ def _apply_character_assets(cb_data: dict, assets: list[dict], *, target: str,
             if not isinstance(record, dict):
                 raise MigrationError("unknown_view",
                                      f"角色 {identifier} 缺少视图 {view}")
-            path_text = str(record.get("path") or "").strip()
-            if not path_text:
-                raise MigrationError("unknown_view",
-                                     f"角色 {identifier} 的 {view} 没有路径")
-            image_path = Path(path_text)
-            if not image_path.is_absolute():
-                image_path = cb_dir / image_path
-            image_path = image_path.resolve()
-            if not _inside(image_path, cb_dir):
-                raise MigrationError(
-                    "path_escape",
-                    f"角色 {identifier} 的 {view} 图片不在资产库内: {image_path}")
-            if not image_path.is_file():
-                raise MigrationError("image_missing", str(image_path))
+            if replacing:
+                # 引用替换：条目改指向声明的替换图（须位于资产库内），旧路径留痕。
+                rel = Path(replace_from[view])
+                image_path = (rel if rel.is_absolute() else cb_dir / rel).resolve()
+                if not _inside(image_path, cb_dir):
+                    raise MigrationError(
+                        "path_escape", f"角色 {identifier} 的替换图不在资产库内: {image_path}")
+                if not image_path.is_file():
+                    raise MigrationError("image_missing", str(image_path))
+                previous_path = str(record.get("path") or "")
+                previous_style = normalize_video_style(record.get("video_style"))
+                record["path"] = str(image_path)
+            else:
+                path_text = str(record.get("path") or "").strip()
+                if not path_text:
+                    raise MigrationError("unknown_view",
+                                         f"角色 {identifier} 的 {view} 没有路径")
+                image_path = Path(path_text)
+                if not image_path.is_absolute():
+                    image_path = cb_dir / image_path
+                image_path = image_path.resolve()
+                if not _inside(image_path, cb_dir):
+                    raise MigrationError(
+                        "path_escape",
+                        f"角色 {identifier} 的 {view} 图片不在资产库内: {image_path}")
+                if not image_path.is_file():
+                    raise MigrationError("image_missing", str(image_path))
+                previous_path = ""
+                previous_style = normalize_video_style(record.get("video_style"))
             actual = sha256_file(image_path)
             expected = asset["image_sha256"][view]
             if actual != expected:
@@ -465,8 +533,8 @@ def _apply_character_assets(cb_data: dict, assets: list[dict], *, target: str,
                     "image_digest_mismatch",
                     f"角色 {identifier}/{view} 摘要不符"
                     f"（声明 {expected[:12]}…，实际 {actual[:12]}…）")
-            existing = normalize_video_style(record.get("video_style"))
-            if existing and existing != target:
+            existing = previous_style
+            if existing and existing != target and not replacing:
                 raise MigrationError(
                     "tag_conflict",
                     f"角色 {identifier}/{view} 已有标签 {existing}，与目标 {target} 冲突")
@@ -479,7 +547,16 @@ def _apply_character_assets(cb_data: dict, assets: list[dict], *, target: str,
             applied.append({"kind": "character", "identifier": identifier,
                             "view": view, "image_sha256": actual,
                             "previous_style": existing or "",
+                            "previous_path": previous_path,
+                            "replaced": replacing,
                             "target_style": target})
+        if replacing:
+            # 整体替换完成：角色级标签与旧图脱钩，改由本次声明的新图承载。
+            entry["video_style"] = target
+            entry["asset_contract_version"] = ASSET_CONTRACT_VERSION
+            entry["style_source"] = "explicit_migration"
+            entry["style_declared_by"] = operator
+            entry["style_declared_at"] = stamp
         for view, record in portraits.items():
             if view in asset["views"]:
                 continue
@@ -526,6 +603,9 @@ def _apply_anchor_asset(sb_data: dict, sb_dir: Path, asset: dict, *, target: str
 
 
 PROP_BANK_REL = "props_bank/props_bank.json"
+SCENE_BANK_REL = "scenes_bank/scenes_bank.json"
+CHARACTER_BANK_REL = "characters_bank/characters_bank.json"
+_SCENE_VIEWS = ("wide", "near", "side")
 PROMOTION_SCHEMA = "asset_style_promotion/1"
 
 
@@ -590,12 +670,78 @@ def _apply_prop_assets(props_data: dict, assets: list[dict], *, target: str,
     return applied, []
 
 
-def promote_prop_candidate(candidate_root: str | Path, global_dir: str | Path,
-                           *, confirm: bool) -> dict:
-    """把已校验的道具候选写入正式道具库：备份在前、回读在后，失败整体还原.
+def _load_source_scenes(source: dict) -> tuple[dict | None, Path | None]:
+    """读取场景库（只读）并核对摘要；清单未声明场景库时返回 (None, None)."""
+    if not source.get("scenes_bank"):
+        return None, None
+    sc_path = Path(source["scenes_bank"])
+    _verify_source_file(sc_path, source["scenes_bank_sha256"], "scenes_bank")
+    bank = SceneAssetsBank(str(sc_path.parent))
+    try:
+        data = bank.load(read_only=True)
+    except BankLoadError as exc:
+        raise MigrationError("invalid_source_bank", str(exc)) from exc
+    return copy.deepcopy(data), sc_path.parent
 
-    前提：正式道具库的摘要必须仍等于声明时的摘要（自声明后被改动即拒绝）；
+
+def _apply_scene_assets(scenes_data: dict, assets: list[dict], *, target: str,
+                        operator: str, basis: str, scenes_dir: Path,
+                        stamp: str) -> list[dict]:
+    """场景视图图片的显式迁移：逐视图核对摘要，拒绝画风标签冲突，写入视图级来源标记.
+
+    视图路径与下游消费同源（SceneAssetsBank.get_*_image）；只改条目里的
+    `<视图>_image_video_style` / `<视图>_image_asset_contract_version`，图片文件只读。
+    """
+    scenes = scenes_data.get("scenes")
+    if not isinstance(scenes, dict):
+        raise MigrationError("invalid_source_bank", "场景库缺少 scenes 对象")
+    bank = SceneAssetsBank(str(scenes_dir))
+    bank.load(read_only=True)
+    getters = {"wide": bank.get_wide_image, "near": bank.get_near_image,
+               "side": bank.get_side_image}
+    applied: list[dict] = []
+    for asset in assets:
+        if asset["kind"] != "scene":
+            continue
+        ident = asset["identifier"]
+        entry = scenes.get(ident)
+        if not isinstance(entry, dict):
+            raise MigrationError("asset_not_found", f"场景 {ident} 不在场景库中")
+        for view, expected in asset["image_sha256"].items():
+            resolved = getters[view](ident)
+            if not resolved or not Path(resolved).is_file():
+                raise MigrationError("source_missing", f"场景 {ident} 的 {view} 图不存在")
+            actual = sha256_file(resolved)
+            if actual != expected:
+                raise MigrationError(
+                    "source_digest_mismatch",
+                    f"场景 {ident} {view} 图摘要不符（声明 {expected[:12]}…，实际 {actual[:12]}…）")
+            style_key = f"{view}_image_video_style"
+            version_key = f"{view}_image_asset_contract_version"
+            existing = str(entry.get(style_key) or "").strip()
+            if existing and normalize_video_style(existing) != target:
+                raise MigrationError(
+                    "style_conflict",
+                    f"场景 {ident} {view} 图已带画风标记 {existing!r}，与目标 {target!r} 冲突，拒绝覆盖")
+            if existing == target and int(entry.get(version_key) or 0) == ASSET_CONTRACT_VERSION:
+                applied.append({"kind": "scene", "identifier": ident, "view": view,
+                                "state": "already_stamped", "sha256": actual})
+                continue
+            entry[style_key] = target
+            entry[version_key] = ASSET_CONTRACT_VERSION
+            applied.append({"kind": "scene", "identifier": ident, "view": view,
+                            "state": "migrated", "sha256": actual, "operator": operator,
+                            "basis": basis, "stamp": stamp})
+    return applied
+
+
+def _promote_bank(candidate_root: str | Path, global_dir: str | Path, *, confirm: bool,
+                  bank_rel: str, source_key: str, label: str) -> dict:
+    """把已校验的候选库写入正式库：备份在前、回读在后，失败整体还原（道具/场景共用）.
+
+    前提：正式库的摘要必须仍等于声明时的摘要（自声明后被改动即拒绝）；
     写入前后各核对一次摘要；任一步失败都用备份还原并再次核对。
+    bank_rel：候选内相对路径（如 props_bank/props_bank.json）；source_key：回执 source 中的库路径键。
     """
     if not confirm:
         raise MigrationError("confirm_required", "正式写入必须显式传 --confirm-formal-write")
@@ -606,29 +752,30 @@ def promote_prop_candidate(candidate_root: str | Path, global_dir: str | Path,
         raise MigrationError("candidate_invalid", f"候选回执不可读: {exc}") from exc
     if not isinstance(receipt, dict) or receipt.get("status") != "complete":
         raise MigrationError("candidate_invalid", "候选回执状态不是 complete")
-    recorded = (receipt.get("output_sha256") or {}).get(PROP_BANK_REL)
-    cand_file = cand / PROP_BANK_REL
+    recorded = (receipt.get("output_sha256") or {}).get(bank_rel)
+    cand_file = cand / bank_rel
     if not recorded or not cand_file.is_file() or sha256_file(cand_file) != recorded:
-        raise MigrationError("candidate_invalid", "候选道具库缺失或摘要与回执不符")
+        raise MigrationError("candidate_invalid", f"候选{label}库缺失或摘要与回执不符")
     source = receipt.get("source") or {}
-    formal_file = Path(str(source.get("props_bank") or "")).resolve()
-    declared = str(source.get("props_bank_sha256") or "")
-    expected_formal = (Path(global_dir).expanduser().resolve() / "props_bank" / "props_bank.json")
+    formal_file = Path(str(source.get(source_key) or "")).resolve()
+    declared = str(source.get(source_key + "_sha256") or "")
+    bank_dirname, bank_filename = bank_rel.split("/", 1)
+    expected_formal = (Path(global_dir).expanduser().resolve() / bank_dirname / bank_filename)
     if formal_file != expected_formal:
         raise MigrationError("formal_mismatch",
                              f"候选来源 {formal_file} 与指定的正式道具库 {expected_formal} 不一致")
     if not formal_file.is_file():
-        raise MigrationError("source_missing", f"正式道具库不存在: {formal_file}")
+        raise MigrationError("source_missing", f"正式{label}库不存在: {formal_file}")
     if sha256_file(formal_file) != declared:
-        raise MigrationError("formal_changed", "正式道具库自声明后已变化，拒绝覆盖")
+        raise MigrationError("formal_changed", f"正式{label}库自声明后已变化，拒绝覆盖")
     stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
     backup_dir = formal_file.parent / "_migration_backup" / stamp
     backup_dir.mkdir(parents=True, exist_ok=False)
-    backup_file = backup_dir / "props_bank.json"
+    backup_file = backup_dir / formal_file.name
     shutil.copyfile(formal_file, backup_file)
     if sha256_file(backup_file) != declared:
         raise MigrationError("backup_failed", "备份摘要与声明不符，未写入正式库")
-    tmp_file = formal_file.with_name("props_bank.json.promote-tmp")
+    tmp_file = formal_file.with_name(formal_file.name + ".promote-tmp")
     try:
         shutil.copyfile(cand_file, tmp_file)
         os.replace(tmp_file, formal_file)
@@ -636,7 +783,7 @@ def promote_prop_candidate(candidate_root: str | Path, global_dir: str | Path,
             raise MigrationError("promote_readback_failed", "写入后回读摘要与候选不符")
     except Exception as exc:
         tmp_file.unlink(missing_ok=True)
-        restore_tmp = formal_file.with_name("props_bank.json.restore-tmp")
+        restore_tmp = formal_file.with_name(formal_file.name + ".restore-tmp")
         shutil.copyfile(backup_file, restore_tmp)
         os.replace(restore_tmp, formal_file)
         if sha256_file(formal_file) != declared:
@@ -651,11 +798,33 @@ def promote_prop_candidate(candidate_root: str | Path, global_dir: str | Path,
     return result
 
 
+def promote_prop_candidate(candidate_root: str | Path, global_dir: str | Path,
+                           *, confirm: bool) -> dict:
+    """把已校验的道具候选写入正式道具库（见 `_promote_bank`）."""
+    return _promote_bank(candidate_root, global_dir, confirm=confirm,
+                         bank_rel=PROP_BANK_REL, source_key="props_bank", label="道具")
+
+
+def promote_character_candidate(candidate_root: str | Path, global_dir: str | Path,
+                                *, confirm: bool) -> dict:
+    """把已校验的角色候选写入正式角色库（见 `_promote_bank`）."""
+    return _promote_bank(candidate_root, global_dir, confirm=confirm,
+                         bank_rel=CHARACTER_BANK_REL, source_key="characters_bank", label="角色")
+
+
+def promote_scene_candidate(candidate_root: str | Path, global_dir: str | Path,
+                            *, confirm: bool) -> dict:
+    """把已校验的场景候选写入正式场景库（见 `_promote_bank`）."""
+    return _promote_bank(candidate_root, global_dir, confirm=confirm,
+                         bank_rel=SCENE_BANK_REL, source_key="scenes_bank", label="场景")
+
+
 def _candidate_digest(candidate_root: Path) -> dict:
     result = {}
     for rel in ("characters_bank/characters_bank.json",
                 "style_bank/style_bank.json",
-                PROP_BANK_REL):
+                PROP_BANK_REL,
+                SCENE_BANK_REL):
         path = candidate_root / rel
         if path.is_file():
             result[rel] = sha256_file(path)
@@ -697,9 +866,12 @@ def apply_migration(manifest_path: str | Path, candidate_root: str | Path,
     candidate = candidate.resolve()
     cb_data, sb_data, cb_dir, sb_dir = _load_source_banks(manifest["source"])
     pb_data, pb_dir = _load_source_props(manifest["source"])
+    sc_data, sc_dir = _load_source_scenes(manifest["source"])
     _assert_candidate_root(candidate, cb_dir, sb_dir)
     if pb_dir is not None and _inside(candidate, pb_dir):
         raise MigrationError("path_escape", "候选目录不得位于道具库内")
+    if sc_dir is not None and _inside(candidate, sc_dir):
+        raise MigrationError("path_escape", "候选目录不得位于场景库内")
     if candidate.exists():
         existing = _already_applied(candidate, digest)
         if existing is not None:
@@ -734,6 +906,11 @@ def apply_migration(manifest_path: str | Path, candidate_root: str | Path,
             operator=manifest["operator"], basis=manifest["basis"],
             props_dir=pb_dir, stamp=stamp)
         applied.extend(prop_applied)
+    if sc_data is not None:
+        applied.extend(_apply_scene_assets(
+            sc_data, assets, target=manifest["target_style"],
+            operator=manifest["operator"], basis=manifest["basis"],
+            scenes_dir=sc_dir, stamp=stamp))
 
     receipt = {
         "schema": "asset_style_migration_receipt/1",
@@ -779,10 +956,13 @@ def apply_migration(manifest_path: str | Path, candidate_root: str | Path,
         if pb_data is not None:
             (tmp_dir / "props_bank").mkdir(parents=True)
             atomic_dump_json(tmp_dir / PROP_BANK_REL, pb_data, ensure_ascii=False, indent=2)
+        if sc_data is not None:
+            (tmp_dir / "scenes_bank").mkdir(parents=True)
+            atomic_dump_json(tmp_dir / SCENE_BANK_REL, sc_data, ensure_ascii=False, indent=2)
         output_sha = {
             rel: sha256_file(tmp_dir / rel)
             for rel in ("characters_bank/characters_bank.json",
-                        "style_bank/style_bank.json", PROP_BANK_REL)
+                        "style_bank/style_bank.json", PROP_BANK_REL, SCENE_BANK_REL)
             if (tmp_dir / rel).is_file()
         }
         receipt["output_sha256"] = output_sha
@@ -804,6 +984,8 @@ def apply_migration(manifest_path: str | Path, candidate_root: str | Path,
         probe.load(read_only=True)
         if pb_data is not None:
             PropAssetsBank(str(candidate / "props_bank")).load(read_only=True)
+        if sc_data is not None:
+            SceneAssetsBank(str(candidate / "scenes_bank")).load(read_only=True)
     except BankLoadError as exc:
         shutil.rmtree(candidate, ignore_errors=True)
         raise MigrationError("invalid_candidate", str(exc)) from exc
@@ -829,6 +1011,10 @@ def _build_parser() -> argparse.ArgumentParser:
                         help="配合 --scan-scene-prop：候选报告输出 JSON（不得落在 global 目录内）")
     parser.add_argument("--promote-candidate", default=None,
                         help="把已校验的道具候选写入正式道具库（需 --global-dir 与 --confirm-formal-write）")
+    parser.add_argument("--promote-character-candidate", default=None,
+                        help="把已校验的角色候选写入正式角色库（需 --global-dir 与 --confirm-formal-write）")
+    parser.add_argument("--promote-scene-candidate", default=None,
+                        help="把已校验的场景候选写入正式场景库（需 --global-dir 与 --confirm-formal-write）")
     parser.add_argument("--confirm-formal-write", action="store_true",
                         help="显式确认正式写入（与 --promote-candidate 同用）")
     parser.add_argument("--json", action="store_true", help="输出 JSON 摘要")
@@ -863,20 +1049,28 @@ def main(argv: list[str] | None = None) -> int:
               else "[migrate_asset_style] scan -> " + json.dumps(
                   result["summary"], ensure_ascii=False))
         return 0
-    if args.promote_candidate:
+    promote_target = (args.promote_candidate or args.promote_scene_candidate
+                      or args.promote_character_candidate)
+    if promote_target:
         if not args.global_dir:
-            print("[migrate_asset_style] --promote-candidate 需要 --global-dir")
+            print("[migrate_asset_style] 提升候选需要 --global-dir")
             return 2
+        if args.promote_scene_candidate:
+            promoter = promote_scene_candidate
+        elif args.promote_character_candidate:
+            promoter = promote_character_candidate
+        else:
+            promoter = promote_prop_candidate
         try:
-            promoted = promote_prop_candidate(args.promote_candidate, args.global_dir,
-                                              confirm=bool(args.confirm_formal_write))
+            promoted = promoter(promote_target, args.global_dir,
+                                confirm=bool(args.confirm_formal_write))
         except MigrationError as exc:
             print(json.dumps(exc.to_dict(), ensure_ascii=False) if args.json
                   else f"[migrate_asset_style] 拒绝：{exc}")
             return 2 if exc.reason in ("confirm_required", "formal_mismatch",
                                        "candidate_invalid") else 1
         print(json.dumps(promoted, ensure_ascii=False) if args.json
-              else "[migrate_asset_style] 已写入正式道具库，备份: " + promoted["backup_file"])
+              else "[migrate_asset_style] 已写入正式库，备份: " + promoted["backup_file"])
         return 0
     if not args.manifest or not args.candidate_root:
         print("[migrate_asset_style] 需要 --manifest 与 --candidate-root（或 --scan-scene-prop）")
