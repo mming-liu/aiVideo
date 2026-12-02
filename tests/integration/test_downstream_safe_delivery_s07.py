@@ -165,6 +165,11 @@ raise SystemExit(code)
 _STEP04_SCRIPT = r"""
 import sys
 sys.path.insert(0, %(repo)r)
+# 与 step03 子进程同一提供方注册：绑定期望的 provider 由能力表推导（未注册即 fail-closed）
+from tts import service as tts_service
+from tests.step03_tts_audio._tts_stub import StubProvider
+tts_service.register_capabilities("step03_stub_provider",
+                                  StubProvider(dur_per_char=0.34, max_dur=4.0).capabilities())
 from step04_merge import main as stage_main
 raise SystemExit(stage_main.main())
 """

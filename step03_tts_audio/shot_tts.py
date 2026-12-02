@@ -66,6 +66,7 @@ from step03_tts_audio.parts.speakers import (  # noqa: F401
 from step03_tts_audio.parts.units import (  # noqa: F401
     build_speech_units, check_voice_uniqueness,
 )
+from step03_tts_audio.parts.speakers import registry_txn  # noqa: F401
 
 
 def _tts_cache_sig(text: str, voice_config: dict) -> str:
@@ -338,15 +339,17 @@ def _prepare_shot_unit(shot: dict, *, output_dir: Path, voice_registry, characte
     name = str(caps.provider or configured)   # 与真正拿去合成的 provider 一致
     registry = voice_registry if voice_registry is not None else get_registry()
     role = canonical_character_role(role, characters)
-    voice = (role_voices or {}).get(role)
-    if voice is None:
-        tier = _tier_for_standalone(role, script or {"characters": characters},
-                                    plan, registry)
-        voice = resolve_voice(registry, role_id=role, provider_name=name, caps=caps,
-                              gender=gender, age_range=age, tier=tier)
-    unit = dialogue_speech_unit(shot, scope=scope, script_revision=script_revision,
-                                voice=voice, provider_name=name, text=text,
-                                strict=candidate_context is not None, voice_role=role)
+    # 单镜无预分配时即时分配：与构造单元放在同一事务里，单元不成立则新绑定不落盘
+    with registry_txn(registry):
+        voice = (role_voices or {}).get(role)
+        if voice is None:
+            tier = _tier_for_standalone(role, script or {"characters": characters},
+                                        plan, registry)
+            voice = resolve_voice(registry, role_id=role, provider_name=name, caps=caps,
+                                  gender=gender, age_range=age, tier=tier)
+        unit = dialogue_speech_unit(shot, scope=scope, script_revision=script_revision,
+                                    voice=voice, provider_name=name, text=text,
+                                    strict=candidate_context is not None, voice_role=role)
     if candidate_context is not None:
         output_path = candidate_context.for_unit(unit.unit_id, unit.format)
     else:
@@ -524,9 +527,13 @@ def gen_all_shot_tts(script: dict, output_dir: Path,
     _caps = provider_capabilities(provider, name=str(getattr(provider, "PROVIDER_NAME", "")
                                                     or tts_config.PROVIDER))
     try:
+        # 先把全章单元（对白 + 旁白）完整构建一次：build_speech_units 在注册表事务内，
+        # 任一单元不合法即整章拒收，绑定不落盘；全部通过后分配结果才被本次生成采用。
+        _name = str(_caps.provider or tts_config.PROVIDER)
+        build_speech_units(script, scope=scope, script_revision=revision,
+                           registry=voice_registry, provider_name=_name, plan=_plan)
         role_voices = plan_role_voices(script, _plan, registry=voice_registry,
-                                       provider_name=str(_caps.provider or tts_config.PROVIDER),
-                                       caps=_caps)
+                                       provider_name=_name, caps=_caps)
     except SynthesisError as exc:
         # 声线池满/非法 speaker：整章显式失败，绝不逐镜静默退回旁白或撞音
         print(f"[ERROR] 声线分配失败（{getattr(exc, 'code', 'voice')}）: {exc}")
@@ -686,8 +693,9 @@ def gen_narration_tts(script: dict, output_dir: Path, provider=None, *,
         if _norm != NARRATOR_ROLE:
             _counts.setdefault(_norm, {"units": 0})["units"] += 1
     try:
-        _role_voices = plan_role_voices(script, plan, registry=registry,
-                                        provider_name=name, caps=caps, roles=_counts)
+        with registry_txn(registry):
+            _role_voices = plan_role_voices(script, plan, registry=registry,
+                                            provider_name=name, caps=caps, roles=_counts)
     except SynthesisError as exc:
         print(f"[ERROR] 旁白声线分配失败（{getattr(exc, 'code', 'voice')}）: {exc}")
         raise

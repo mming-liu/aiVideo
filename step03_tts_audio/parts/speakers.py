@@ -10,6 +10,7 @@ from tts.config import config as tts_config
 from tts.pronunciation_lexicon import apply_tts_text
 from tts.voice_registry import (NARRATOR_ROLE, NARRATOR_VOICE, UNIQUE_VOICE_TIERS,
                                 VOICE_TIER_EXTRA, VOICE_TIER_PRIMARY,
+                                VoiceBindingConflictError,
                                 VoicePoolExhaustedError, declared_voice_tier,
                                 is_shared_tier, normalize_voice_tier, get_registry)
 from tts.synthesis_job import (SpeechUnit,
@@ -92,11 +93,15 @@ def resolve_shot_speaker(shot: dict, raw_for_speaker: str, characters: List[dict
     # 只认**明确前缀**（X道：/X说：…）：`detect_speaker` 会把"以角色名开头的普通叙述"
     # 也当成发言，那既会误判旧稿，也会跟结构化 speaker 造出假的 speaker_conflict。
     from shared.dialogue import speaker_prefix
+    # Validate the inventory before interpreting either structured or legacy names.
+    _pc("canonical_character_role", "", characters)
     detected = speaker_prefix(raw_for_speaker, characters)
     if entries:
         name = str(entries[0].get("speaker") or "").strip()
         if name:
-            known = {str(c.get("identifier") or "") for c in (characters or [])}
+            name = _pc("canonical_character_role", name, characters)
+            known = {str(c.get("identifier", c.get("name")) or "")
+                     for c in (characters or [])}
             if not known:
                 raise SynthesisError(
                     "characters_missing",
@@ -427,6 +432,10 @@ def plan_role_voices(script: dict, plan: dict | None = None, *,
         try:
             voice = _pc("resolve_voice", registry, role_id=role, provider_name=name, caps=caps,
                                   gender=gender, age_range=age, tier=tier, avoid=avoid)
+        except VoiceBindingConflictError as exc:
+            raise SynthesisError(
+                "voice_binding_conflict", str(exc), field_path="voice",
+                detail={"role": exc.role, "voice": exc.voice}) from exc
         except VoicePoolExhaustedError as exc:
             raise SynthesisError(
                 "voice_pool_exhausted",
@@ -440,12 +449,17 @@ def plan_role_voices(script: dict, plan: dict | None = None, *,
         planned[role] = voice
     return planned
 
+def registry_txn(registry):
+    """注册表整批事务；替身注册表（无 transaction 接口）退化为空上下文."""
+    from contextlib import nullcontext
+    return registry.transaction() if hasattr(registry, "transaction") else nullcontext()
+
 def _voice_key(voice: dict | None) -> str:
     """声线身份（旧池=model_id；新模型=speaker）；空值返回 ""。"""
     if not isinstance(voice, dict):
         return ""
-    return str(voice.get("voice_profile_id") or voice.get("speaker")
-               or voice.get("model_id") or "")
+    return str(voice.get("speaker") or voice.get("model_id")
+               or voice.get("voice_profile_id") or "")
 
 def _tier_for_standalone(role: str, script: dict, plan: dict | None,
                          registry) -> str:
@@ -456,22 +470,13 @@ def _tier_for_standalone(role: str, script: dict, plan: dict | None,
 
 def canonical_character_role(role: str, characters) -> str:
     """把称呼/别名归一为 characters 表的规范 identifier（如存在）."""
-    name = str(role or "").strip()
-    if not name:
-        return ""
-    for c in characters or []:
-        if not isinstance(c, dict):
-            continue
-        ident = str(c.get("identifier") or c.get("name") or "").strip()
-        if not ident:
-            continue
-        aliases = c.get("aliases") or []
-        if name == ident or name in {str(a) for a in aliases}:
-            return ident
-        amap = c.get("alias_map")
-        if isinstance(amap, dict) and str(amap.get(name) or "") == ident:
-            return ident
-    return name
+    from shared.dialogue import canonical_character_name
+    try:
+        return canonical_character_name(str(role or "").strip(), characters,
+                                        allow_unknown=True)
+    except ValueError as exc:
+        raise SynthesisError("speaker_ambiguous", str(exc),
+                             field_path="characters") from exc
 
 def dialogue_speech_unit(shot: dict, *, scope: dict, script_revision: str,
                          voice: dict, provider_name: str, text: str,

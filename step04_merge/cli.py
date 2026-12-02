@@ -46,6 +46,8 @@ class BootstrapOptions:
     subtitle_timings: Path | None = None
     video_candidates: Path | None = None
     audio_candidates: Path | None = None
+    #: 对白/旁白声音身份的**绑定来源**（显式路径）：候选音轨必须给出候选根内的注册表
+    voice_registry: Path | None = None
     #: --shots 子集试合并（不放进 ENHANCEMENT_FLAGS：无候选根也能直接单跑）
     shots: str | None = None
     #: --dry-run：只构建/校验时间线与字幕计划，不编码、不写正式成片/SRT。
@@ -98,6 +100,9 @@ def build_parser(description: str = "") -> argparse.ArgumentParser:
                         help="video_candidates.v1 清单（按稳定身份取片，不按镜号猜路径）")
     parser.add_argument("--audio-candidates", type=Path, default=None, metavar="FILE",
                         help="audio_candidates.v1 清单（含 audio_identity.v2 富身份）")
+    parser.add_argument("--voice-registry", type=Path, default=None, metavar="FILE",
+                        help="音轨声音身份核对的绑定来源注册表。候选音轨（--audio-candidates）"
+                             "必须给出候选根内的 voice_registry.json；不给则用正式注册表")
     parser.add_argument("--shots", default=None, metavar="SPEC",
                         help="只试合并指定镜头（逗号分隔/区间，如 1,3-5）。输出写 "
                              "final_shots_<tag>.mp4，不覆盖正式 final.mp4；不给则整章合并")
@@ -119,6 +124,12 @@ def parse_bootstrap(argv=None) -> BootstrapOptions:
             "增强参数 "
             + "、".join(f"--{name.replace('_', '-')}" for name in requested)
             + " 必须与 --candidate-root DIR 一起给出（候选隔离；无增强参数才走旧合法路径）")
+
+    if args.audio_candidates is not None and args.voice_registry is None:
+        parser.error("--audio-candidates 需要 --voice-registry 指明候选音轨的声音绑定来源"
+                     "（候选根内的 voice_registry.json，不借用正式注册表）")
+    if args.voice_registry is not None and args.audio_candidates is None:
+        parser.error("--voice-registry 只用于候选音轨身份核对，须与 --audio-candidates 一起给出")
 
     if getattr(args, "shots", None):
         from shared.shot_selector import parse_shot_selector
@@ -146,6 +157,7 @@ def parse_bootstrap(argv=None) -> BootstrapOptions:
         subtitle_timings=args.subtitle_timings,
         video_candidates=args.video_candidates,
         audio_candidates=args.audio_candidates,
+        voice_registry=args.voice_registry,
         shots=getattr(args, "shots", None),
         dry_run=bool(getattr(args, "dry_run", False)),
         argv=tuple(sys.argv[1:] if argv is None else argv),

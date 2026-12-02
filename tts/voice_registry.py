@@ -7,7 +7,8 @@ import json
 import hashlib
 import os
 import threading
-from datetime import datetime
+from contextlib import contextmanager
+from copy import deepcopy
 from pathlib import Path
 from typing import Optional
 from dotenv import load_dotenv
@@ -202,6 +203,7 @@ class _LegacyVoicePool:
         Returns:
             音色配置字典
         """
+        self._require_confirmed()
         if not character_name:
             # 无角色名，返回旁白音色
             return NARRATOR_VOICE.copy()
@@ -337,29 +339,67 @@ class IllegalSpeakerError(ValueError):
                 "speaker": self.speaker, "legal_speakers": list(self.legal)}
 
 
+class VoiceCommitUnconfirmedError(RuntimeError):
+    """写盘后状态未确认：替换可能已生效，但回读失败或磁盘内容无法判定.
+
+    内存此时不再代表已确认状态；调用方必须先 `load()` 以磁盘实际内容恢复，
+    注册表在恢复前拒绝任何新的写入。
+    """
+
+    code = "voice_commit_unconfirmed"
+
+    def __init__(self, message: str):
+        super().__init__(message)
+        self.field_path = "voice_registry"
+
+
+class VoiceBindingConflictError(RuntimeError):
+    """已有绑定与本次请求冲突（如已有共享音色正撞上同镜角色）；显式拒收，不自动换声."""
+
+    code = "voice_binding_conflict"
+
+    def __init__(self, message: str, *, role: str = "", voice: str = ""):
+        super().__init__(message)
+        self.role = role
+        self.voice = voice
+        self.field_path = "voice"
+
+
 def default_profiles() -> dict:
     return {}
 
 
 def _as_profiles(raw) -> dict:
     if not isinstance(raw, dict):
-        return {}
+        raise ValueError("profiles: expected object")
     out: dict = {}
     for work, roles in raw.items():
-        if not isinstance(roles, dict):
-            continue
-        out[str(work)] = {str(r): dict(v) for r, v in roles.items() if isinstance(v, dict)}
+        if not isinstance(work, str) or not work.strip() or not isinstance(roles, dict):
+            raise ValueError("profiles: expected nonempty work and role object")
+        out[work] = {}
+        for role, rec in roles.items():
+            if not isinstance(role, str) or not role.strip() or not isinstance(rec, dict):
+                raise ValueError("profiles: invalid role record")
+            for field, expected in (("role_id", role), ("work_id", work)):
+                if rec.get(field) != expected:
+                    raise ValueError("profiles[%s][%s].%s: identity mismatch" % (work, role, field))
+            for field in ("provider", "voice_profile_id", "speaker", "mapping_version"):
+                if not isinstance(rec.get(field), str):
+                    raise ValueError("profiles[%s][%s].%s: expected string" % (work, role, field))
+            out[work][role] = dict(rec)
     return out
 
 
 def _as_buckets(raw) -> dict:
-    """`{work: {bucket: value}}`；形状不对的分支丢弃（读旧文件即空）。"""
+    """`{work: {bucket: value}}`; malformed bindings must not be discarded."""
     if not isinstance(raw, dict):
-        return {}
+        raise ValueError("shared_buckets: expected object")
     out: dict = {}
     for work, buckets in raw.items():
         if not isinstance(buckets, dict):
-            continue
+            raise ValueError("shared_buckets: expected bucket object")
+        if any(not isinstance(v, str) or not v.strip() for v in buckets.values()):
+            raise ValueError("shared_buckets: expected nonempty voice identities")
         clean = {str(k): str(v) for k, v in buckets.items() if str(v or "").strip()}
         if clean:
             out[str(work)] = clean
@@ -369,16 +409,16 @@ def _as_buckets(raw) -> dict:
 def _as_tiers(raw) -> dict:
     """`{work: {role: {"tier","reason","source"}}}`；非法等级不猜、直接丢。"""
     if not isinstance(raw, dict):
-        return {}
+        raise ValueError("role_tiers: expected object")
     out: dict = {}
     for work, roles in raw.items():
         if not isinstance(roles, dict):
-            continue
+            raise ValueError("role_tiers: expected role object")
         clean = {}
         for role, rec in roles.items():
             tier = normalize_voice_tier(rec.get("tier") if isinstance(rec, dict) else rec)
             if not tier:
-                continue
+                raise ValueError("role_tiers: invalid tier for %r" % role)
             base = dict(rec) if isinstance(rec, dict) else {}
             base["tier"] = tier
             clean[str(role)] = base
@@ -410,53 +450,129 @@ class VoiceRegistry(_LegacyVoicePool):
         self.work_id = str(work_id or "")
         # #19 修复 2026-08-14：get_voice 的 mapping 写入 + 落盘与并发读竞态加锁
         self._lock = threading.RLock()
+        self._confirmed_bytes = None
+        self._confirmed_state = self._state()
+        #: 写盘后状态未确认（回读失败等）：只允许 load() 以磁盘状态恢复
+        self._unconfirmed = False
+        #: 整批分配事务：深度>0 时 save() 只记脏，事务结束才一次落盘
+        self._txn_depth = 0
+        self._txn_dirty = False
         self.load()
 
     def load(self) -> None:
-        """从 JSON 文件加载注册表.
-
-        #19 修复 2026-08-14：加载失败不再只 WARN 后留空注册表（会导致音色
-        全部重分配、跨章节声音漂移）——保留内存中已加载的 mapping，并把损坏
-        文件备份为 .corrupt-<时间戳>，避免反复读坏文件；下次生成用备份恢复。
-        """
-        if not self.registry_path.exists():
-            return
-        try:
-            with open(self.registry_path, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if not isinstance(data, dict):
-                    raise ValueError(f"注册表根节点类型错误: {type(data).__name__}")
-                self.mapping = data.get("mapping", {}) or {}
-                self.used_voice_ids = set(data.get("used_voice_ids", []) or [])
-                self.profiles = _as_profiles(data.get(PROFILES_FIELD))
-                self.shared_voice_ids = {str(x) for x in
-                                         (data.get(SHARED_VOICE_IDS_FIELD) or []) if str(x)}
-                self.shared_buckets = _as_buckets(data.get(SHARED_BUCKETS_FIELD))
-                self.role_tiers = _as_tiers(data.get(ROLE_TIERS_FIELD))
-        except Exception as e:
-            if self.mapping:
-                # 已有内存态（重载场景）：保留现役分配，不整体漂移
-                print(f"[ERROR] 加载音色注册表失败，保留当前内存分配: {e}")
-                return
-            backup = self.registry_path.with_name(
-                self.registry_path.name + f".corrupt-{datetime.now().strftime('%Y%m%d%H%M%S')}"
-            )
+        """Validate a complete snapshot before installing it; never rebuild corrupt data."""
+        with self._lock:
             try:
-                os.replace(self.registry_path, backup)
-                print(f"[ERROR] 音色注册表损坏（{e}），已备份到 {backup}，将重建新注册表")
-            except OSError:
-                print(f"[ERROR] 音色注册表损坏且备份失败（{e}），将重建新注册表")
-            self.mapping = {}
-            self.used_voice_ids = set()
-            self.profiles = {}
-            self.shared_voice_ids = set()
-            self.shared_buckets = {}
-            self.role_tiers = {}
+                raw = self.registry_path.read_bytes()
+            except FileNotFoundError:
+                if self._confirmed_bytes is not None or self._unconfirmed:
+                    raise ValueError("voice_registry_missing: previously loaded or unconfirmed registry disappeared")
+                return
+            data = json.loads(raw)
+            if not isinstance(data, dict):
+                raise ValueError("voice_registry: expected object")
+            mapping = data.get("mapping", {})
+            if not isinstance(mapping, dict):
+                raise ValueError("mapping: expected object")
+            for role, voice in mapping.items():
+                if (not isinstance(role, str) or not role.strip()
+                        or not isinstance(voice, dict)
+                        or not isinstance(voice.get("id"), str) or not voice["id"].strip()):
+                    raise ValueError("mapping: invalid role/voice binding %r" % role)
+            for field in ("used_voice_ids", SHARED_VOICE_IDS_FIELD):
+                values = data.get(field, [])
+                if not isinstance(values, list) or any(
+                        not isinstance(v, str) or not v.strip() for v in values):
+                    raise ValueError("%s: expected voice id list" % field)
+            state = dict(mapping=mapping,
+                         used_voice_ids=set(data.get("used_voice_ids", []))
+                         | {v["id"] for v in mapping.values()},
+                         profiles=_as_profiles(data.get(PROFILES_FIELD, {})),
+                         shared_voice_ids=set(data.get(SHARED_VOICE_IDS_FIELD, [])),
+                         shared_buckets=_as_buckets(data.get(SHARED_BUCKETS_FIELD, {})),
+                         role_tiers=_as_tiers(data.get(ROLE_TIERS_FIELD, {})))
+            self._restore_state(state)
+            self._confirmed_bytes = raw
+            self._confirmed_state = self._state()
+            self._unconfirmed = False
+
+    def _state(self) -> dict:
+        return deepcopy({key: getattr(self, key) for key in (
+            "mapping", "used_voice_ids", "profiles", "shared_voice_ids",
+            "shared_buckets", "role_tiers")})
+
+    def _restore_state(self, state: dict) -> None:
+        for key, value in deepcopy(state).items():
+            setattr(self, key, value)
+
+    def binding_of(self, role_id: str, *, work_id: Optional[str] = None) -> dict:
+        """角色**当前**的绑定身份（只读：不分配、不写盘）；未绑定返回 {}.
+
+        消费侧（Step04）用它核对音轨边车记录的声音身份是否仍是当前绑定。
+        """
+        self._require_confirmed()
+        role = str(role_id or "").strip()
+        if not role:
+            return {}
+        work = self._work_of(work_id)
+        rec = (self.profiles.get(work) or {}).get(role)
+        if rec:
+            return {"provider": str(rec.get("provider") or ""),
+                    "voice_profile_id": str(rec.get("voice_profile_id") or ""),
+                    "speaker": str(rec.get("speaker") or ""),
+                    "mapping_version": str(rec.get("mapping_version") or "")}
+        vid = str((self.mapping.get(role) or {}).get("id") or "")
+        if vid:
+            # 与 `resolve_voice` 旧池分支一致：voice_profile_id = legacy-<音色 id>
+            return {"provider": "", "voice_profile_id": "legacy-%s" % vid,
+                    "speaker": "", "mapping_version": ""}
+        return {}
+
+    def _require_confirmed(self) -> None:
+        """读和写共用的门：提交未确认时，内存状态不能再被任何绑定消费。"""
+        if self._unconfirmed:
+            raise VoiceCommitUnconfirmedError(
+                "注册表写盘状态未确认，须先 load() 以磁盘实际内容恢复")
+
+    @contextmanager
+    def transaction(self):
+        """整批分配事务：候选状态在内存中完成，全部通过后才一次落盘.
+
+        任一步抛错则内存回到事务开始时的状态，磁盘不被触碰；成功则只写一次。
+        """
+        with self._lock:
+            if self._unconfirmed:
+                raise VoiceCommitUnconfirmedError(
+                    "注册表写盘状态未确认，须先 load() 以磁盘实际内容恢复")
+            if self._txn_depth:
+                yield self
+                return
+            snapshot = self._state()
+            self._txn_depth = 1
+            self._txn_dirty = False
+            try:
+                yield self
+            except BaseException:
+                self._txn_depth = 0
+                self._txn_dirty = False
+                self._restore_state(snapshot)
+                raise
+            self._txn_depth = 0
+            dirty, self._txn_dirty = self._txn_dirty, False
+            if dirty:
+                self._flush()
 
     def save(self) -> None:
-        """保存注册表到 JSON 文件（#19 修复：先写临时文件再原子替换）."""
-        self.registry_path.parent.mkdir(parents=True, exist_ok=True)
-        tmp_path = self.registry_path.with_name(self.registry_path.name + ".tmp")
+        """事务内只记脏；事务外立即按原子方式落盘（拒收陈旧写入者）."""
+        if self._unconfirmed:
+            raise VoiceCommitUnconfirmedError(
+                "注册表写盘状态未确认，须先 load() 以磁盘实际内容恢复")
+        if self._txn_depth:
+            self._txn_dirty = True
+            return
+        self._flush()
+
+    def _payload(self) -> dict:
         payload = {
             "mapping": self.mapping,
             "used_voice_ids": list(self.used_voice_ids),
@@ -469,9 +585,59 @@ class VoiceRegistry(_LegacyVoicePool):
             payload[SHARED_BUCKETS_FIELD] = self.shared_buckets
         if self.role_tiers:
             payload[ROLE_TIERS_FIELD] = self.role_tiers
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(payload, f, ensure_ascii=False, indent=2)
-        os.replace(tmp_path, self.registry_path)
+        return payload
+
+    def _settle_failed_write(self, exc: BaseException) -> None:
+        """写盘异常后按磁盘实际内容判定：未变 ⇒ 返回（调用方回滚并抛原异常）；
+        已变或无法读取 ⇒ 提交未确认，必须重新装载."""
+        try:
+            disk = self.registry_path.read_bytes()
+        except FileNotFoundError:
+            disk = None
+        except OSError:
+            disk = object()          # 不可读：无法确认，按未确认处理
+        if disk == self._confirmed_bytes:
+            return
+        self._unconfirmed = True
+        raise VoiceCommitUnconfirmedError(
+            "写盘异常后磁盘内容已变化或不可读（%s），提交未确认：请 load() 以磁盘状态恢复"
+            % type(exc).__name__) from exc
+
+    def _flush(self) -> None:
+        """原子写盘：持文件锁、核对读取基线、替换后回读确认；失败保留基线."""
+        from shared.enhancement_io import AttemptLock
+        from shared.json_io import atomic_dump_json
+        self.registry_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = self._payload()
+        with self._lock:
+            try:
+                with AttemptLock(self.registry_path.with_name(self.registry_path.name + ".lock"),
+                                 purpose="voice binding"):
+                    try:
+                        current = self.registry_path.read_bytes()
+                    except FileNotFoundError:
+                        current = None
+                    if current != self._confirmed_bytes:
+                        raise ValueError("voice_registry_changed: reload before assigning voices")
+                    try:
+                        atomic_dump_json(self.registry_path, payload, ensure_ascii=False, indent=2)
+                    except Exception as exc:
+                        self._settle_failed_write(exc)
+                        raise
+                    try:
+                        raw = self.registry_path.read_bytes()
+                    except Exception as exc:
+                        self._unconfirmed = True
+                        raise VoiceCommitUnconfirmedError(
+                            "替换后回读失败，提交未确认：请 load() 以磁盘状态恢复") from exc
+                    self._confirmed_bytes = raw
+                    self._confirmed_state = self._state()
+            except VoiceCommitUnconfirmedError:
+                raise
+            except Exception:
+                if not self._unconfirmed:
+                    self._restore_state(self._confirmed_state)
+                raise
 
     # ---- 新 profile：按作品 + 角色稳定分配（§T1） --------------------------
 
@@ -547,6 +713,9 @@ class VoiceRegistry(_LegacyVoicePool):
         """旁白先占一个 speaker，使角色分配时天然避开旁白声线."""
         bucket = self._in_work(work)
         if NARRATOR_ROLE in bucket:
+            self._validate_profile(bucket[NARRATOR_ROLE], work=work, role=NARRATOR_ROLE,
+                                   provider=provider, legal=legal_sorted,
+                                   mapping_version=mapping_version)
             return
         used = self._used_speakers(work, exclude_role=NARRATOR_ROLE)
         free = [x for x in legal_sorted if x not in used]
@@ -570,6 +739,27 @@ class VoiceRegistry(_LegacyVoicePool):
         }
         self.save()
 
+    def _validate_profile(self, rec: dict, *, work: str, role: str, provider: str,
+                          legal=(), mapping_version: str = "",
+                          speaker: Optional[str] = None, voice_profile_id: str = "") -> None:
+        """Validate persisted and requested identity before returning any bound voice."""
+        expected = {"work_id": work, "role_id": role, "provider": provider,
+                    "schema_version": PROFILE_SCHEMA}
+        if mapping_version:
+            expected["mapping_version"] = mapping_version
+        if speaker is not None:
+            expected["speaker"] = speaker
+        if voice_profile_id:
+            expected["voice_profile_id"] = voice_profile_id
+        for field, value in expected.items():
+            if rec.get(field) != value:
+                raise IllegalSpeakerError(
+                    "角色 %r 已绑定 %s=%r，与请求 %r 不符" % (role, field, rec.get(field), value),
+                    provider=provider, speaker=rec.get("speaker", ""), legal=legal)
+        if not str(rec.get("voice_profile_id") or "").strip():
+            raise IllegalSpeakerError("角色 %r 缺 voice_profile_id" % role, provider=provider)
+        self.validate_speaker(rec.get("speaker", ""), provider=provider, legal=legal)
+
     def profile_for(self, role_id: str, *, provider: str, legal_speakers=(),
                     work_id: Optional[str] = None, mapping_version: str = "",
                     speaker: Optional[str] = None, voice_profile_id: str = "",
@@ -584,33 +774,28 @@ class VoiceRegistry(_LegacyVoicePool):
         - **不读旧 `mapping`**（不自动迁移旧人物），**不回退统一默认声线**。
         """
         work = self._work_of(work_id)
+        self._require_confirmed()
         role = str(role_id or "").strip()
         if not role:
             raise ValueError("profile_for 需要 role_id（角色/单元标识），收到空值")
         legal_sorted = sorted({str(x) for x in (legal_speakers or ())})
         with self._lock:
+            existing = (self.profiles.get(work) or {}).get(role)
+            if existing:
+                self._validate_profile(existing, work=work, role=role, provider=provider,
+                                       legal=legal_sorted, mapping_version=mapping_version,
+                                       speaker=speaker, voice_profile_id=voice_profile_id)
+            elif speaker is not None:
+                self.validate_speaker(speaker, provider=provider, legal=legal_sorted)
             if role != NARRATOR_ROLE:
                 # 旁白先占坑：角色分配时 used 已含旁白 speaker，天然避开。
                 self._ensure_narrator_profile(work, provider, legal_sorted,
                                               mapping_version)
             bucket = self._in_work(work)
-            existing = bucket.get(role)
             if existing:
-                self.validate_speaker(str(existing.get("speaker") or ""),
-                                      provider=provider, legal=legal_sorted)
-                if mapping_version and str(existing.get("mapping_version") or "") != str(mapping_version):
-                    raise IllegalSpeakerError(
-                        "角色 %r 的 profile 映射版本 %r 与本次 %r 不符——"
-                        "换映射口径请显式重建 profile"
-                        % (role, existing.get("mapping_version"), mapping_version),
-                        provider=provider, speaker=str(existing.get("speaker") or ""),
-                        legal=legal_sorted)
-                if voice_profile_id and str(existing.get("voice_profile_id") or "") != str(voice_profile_id):
-                    raise IllegalSpeakerError(
-                        "角色 %r 已绑定 voice_profile_id=%r，与本次请求 %r 不符"
-                        % (role, existing.get("voice_profile_id"), voice_profile_id),
-                        provider=provider, speaker=str(existing.get("speaker") or ""),
-                        legal=legal_sorted)
+                if existing.get("speaker") in self._used_speakers(work, exclude_role=role):
+                    raise IllegalSpeakerError("角色 %r 的独占 speaker 与其他角色冲突" % role,
+                                              provider=provider, speaker=existing["speaker"])
                 return dict(existing)
 
             chosen = str(speaker or "").strip()
@@ -657,6 +842,7 @@ class VoiceRegistry(_LegacyVoicePool):
 
     def role_tier(self, role_id: str, *, work_id: Optional[str] = None) -> dict:
         """该角色**已记录**的分级（历史优先用于跨章稳定）；没有返回 {}。"""
+        self._require_confirmed()
         work = self._work_of(work_id)
         rec = (self.role_tiers.get(work) or {}).get(str(role_id or "").strip())
         return dict(rec) if isinstance(rec, dict) else {}
@@ -665,6 +851,7 @@ class VoiceRegistry(_LegacyVoicePool):
                          reason: str = "", source: str = "",
                          replace: bool = False) -> dict:
         """记录角色分级（默认同一角色只写一次；`replace=True` 用于显式声明覆盖）."""
+        self._require_confirmed()
         role = str(role_id or "").strip()
         norm = normalize_voice_tier(tier)
         if not role or not norm:
@@ -693,6 +880,7 @@ class VoiceRegistry(_LegacyVoicePool):
         由调用方按发言/出镜重叠算出。桶内已有音色且不在 `avoid` 里就直接复用，
         这是"龙套共用一条声线"的正常情形。
         """
+        self._require_confirmed()
         role = str(role_id or "").strip()
         if not role:
             raise ValueError("get_shared_voice 需要角色标识，收到空值")
@@ -704,6 +892,11 @@ class VoiceRegistry(_LegacyVoicePool):
         with self._lock:
             if role in self.mapping:
                 existing = dict(self.mapping[role])
+                if str(existing.get("id") or "") in set(avoid or ()):
+                    # 已绑定的共享音色与本次同镜角色撞上：拒收，不静默换声
+                    raise VoiceBindingConflictError(
+                        "龙套角色 %r 已绑定音色 %s，与本次同镜/同场角色冲突（拒绝自动换声）"
+                        % (role, existing["id"]), role=role, voice=str(existing["id"]))
                 if str(existing.get("id") or ""):
                     self.shared_voice_ids.add(str(existing["id"]))
                 return existing
@@ -742,6 +935,7 @@ class VoiceRegistry(_LegacyVoicePool):
                            gender: str = None, age_range: str = None,
                            avoid: tuple = (), tier: str = "") -> dict:
         """新模型（有独立 speaker）的共享 profile：桶内共享，不撞独占角色/旁白."""
+        self._require_confirmed()
         role = str(role_id or "").strip()
         if not role:
             raise ValueError("shared_profile_for 需要 role_id，收到空值")
@@ -749,14 +943,19 @@ class VoiceRegistry(_LegacyVoicePool):
         legal_sorted = sorted({str(x) for x in (legal_speakers or ())})
         key = self._bucket_key(gender, age_range)
         with self._lock:
+            existing = (self.profiles.get(work) or {}).get(role)
+            if existing:
+                self._validate_profile(existing, work=work, role=role, provider=provider,
+                                       legal=legal_sorted, mapping_version=mapping_version)
+                blocked = set(avoid or ()) | self._unique_used_speakers(work, exclude_role=role)
+                if existing.get("speaker") and existing["speaker"] in blocked:
+                    raise IllegalSpeakerError("角色 %r 的共享 speaker 与本次独占/同镜角色冲突" % role,
+                                              provider=provider, speaker=existing["speaker"])
             if role != NARRATOR_ROLE:
                 self._ensure_narrator_profile(work, provider, legal_sorted,
                                               mapping_version)
             bucket = self._in_work(work)
-            existing = bucket.get(role)
             if existing:
-                self.validate_speaker(str(existing.get("speaker") or ""),
-                                      provider=provider, legal=legal_sorted)
                 return dict(existing)
             blocked = set(avoid or ())
             bucket_value = str((self.shared_buckets.get(work) or {}).get(key) or "")
@@ -795,9 +994,9 @@ class VoiceRegistry(_LegacyVoicePool):
             return dict(rec)
 
 
-# 全局单例（#19 修复：加锁防并发创建两个实例导致分配分裂）
-_registry_instance: Optional[VoiceRegistry] = None
-_registry_by_path: dict = {}
+# 实例缓存（#19 修复：加锁防并发创建两个实例导致分配分裂）。
+# 键 = (注册表路径, work_id)：同一路径下不同作品不得复用同一实例的 work 归属。
+_registry_cache: dict = {}
 _registry_lock = threading.Lock()
 
 
@@ -813,30 +1012,39 @@ def get_registry(registry_path=None, *, work_id: str = "") -> VoiceRegistry:
     返回绑定该路径的实例（按路径缓存）——候选/实验运行绝不能经由本函数隐式写生产
     `global/voice_registry.json`（§T4）。两者都没有才用生产单例。
     """
-    global _registry_instance
     raw = registry_path or os.getenv("TTS_VOICE_REGISTRY_PATH", "").strip()
-    if raw:
-        key = str(Path(raw))
-        with _registry_lock:
-            inst = _registry_by_path.get(key)
-            if inst is None:
-                inst = VoiceRegistry(Path(raw), work_id=work_id)
-                _registry_by_path[key] = inst
-            return inst
-    if _registry_instance is None:
-        with _registry_lock:
-            if _registry_instance is None:
-                _registry_instance = VoiceRegistry(work_id=work_id)
-    return _registry_instance
+    # 键必须是**解析后的真实路径**：默认路径随 NOVEL_NAME/OUTPUT_BASE 变化，
+    # 不能把它记成空字符串，否则切换作品会复用指向旧作品的实例。
+    path = Path(raw) if raw else production_registry_path()
+    key = (str(path), str(work_id or ""))
+    with _registry_lock:
+        inst = _registry_cache.get(key)
+        if inst is None:
+            inst = VoiceRegistry(path, work_id=work_id)
+            _registry_cache[key] = inst
+        return inst
+
+
+def _default_registry_path() -> Path:
+    from shared.paths import global_dir
+    return global_dir() / "voice_registry.json"
+
+
+def production_registry_path() -> Path:
+    """正式注册表的**唯一**解析规则：显式 `TTS_VOICE_REGISTRY_PATH`，否则全书默认路径.
+
+    `get_registry()` 与 Step04 的正式音轨核对共用它，两边不会对不上。
+    候选运行不使用本函数（候选绑定必须显式给出候选根内的路径）。
+    """
+    raw = os.getenv("TTS_VOICE_REGISTRY_PATH", "").strip()
+    return Path(raw) if raw else _default_registry_path()
 
 
 def reset_registry_cache() -> None:
-    """清掉实例缓存（测试/工具在同一进程里切换候选根时必须调它）.
+    """清掉实例缓存（测试/工具在同一进程里切换候选根或作品时必须调它）.
 
     不清的话，`get_registry()` 会把上一次解析出的实例继续返回给新候选根——
     实验分配就会写进**上一个**根（甚至生产注册表）。
     """
-    global _registry_instance
     with _registry_lock:
-        _registry_by_path.clear()
-        _registry_instance = None
+        _registry_cache.clear()

@@ -4,6 +4,8 @@
 父模块保留同步/异步合成循环与缓存；本模块只放说话人/声线与单元构造，
 被调用方替换的函数在调用点经 `_pc` 解析，导入期不回导父模块。
 """
+from contextlib import nullcontext
+
 from tts.config import config as tts_config
 from tts.voice_registry import (NARRATOR_ROLE, is_shared_tier, normalize_voice_tier, get_registry)
 from shared.narration_voice import narration_role
@@ -28,6 +30,24 @@ def build_speech_units(script: dict, *, scope: dict | None = None,
                        provider_name: str = "", only_indices=None,
                        full_shots: list | None = None,
                        plan: dict | None = None) -> list:
+    """整章 → `SpeechUnit` 列表；整章分配在注册表事务内完成（全部通过才落盘）.
+
+    任一镜头校验失败即整章拒收，本批新建的音色/分级绑定不写入磁盘。
+    """
+    registry = registry if registry is not None else get_registry()
+    txn = registry.transaction() if hasattr(registry, "transaction") else nullcontext()
+    with txn:
+        return _build_speech_units_body(
+            script, scope=scope, script_revision=script_revision, registry=registry,
+            provider_name=provider_name, only_indices=only_indices,
+            full_shots=full_shots, plan=plan)
+
+
+def _build_speech_units_body(script: dict, *, scope: dict | None = None,
+                             script_revision: str = "", registry=None,
+                             provider_name: str = "", only_indices=None,
+                             full_shots: list | None = None,
+                             plan: dict | None = None) -> list:
     """整章 → `SpeechUnit` 列表（对白 + 旁白）——`plan` / `--plan-only` 与生成共用.
 
     只做**规划**：不实例化 provider、不调用模型（能力用登记表读数）。
@@ -136,8 +156,8 @@ def check_voice_uniqueness(units, registry, characters) -> dict:
             role = NARRATOR_ROLE
         if role and role != NARRATOR_ROLE:
             role = _pc("canonical_character_role", role, characters)
-        voice = str(getattr(u, "voice_profile_id", "") or
-                    getattr(u, "model_id", "") or getattr(u, "speaker", "") or "")
+        voice = str(getattr(u, "speaker", "") or getattr(u, "model_id", "") or
+                    getattr(u, "voice_profile_id", "") or "")
         if not role or not voice:
             continue
         tier = normalize_voice_tier(getattr(u, "voice_tier", ""))

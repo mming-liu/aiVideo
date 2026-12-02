@@ -29,9 +29,95 @@ class _ParentLogger:
 _logger = _ParentLogger()
 
 
+def _lazy_binding(voice_binding):
+    """显式给出的绑定来源原样使用；未给出（正式音轨）时首次需要才装载正式注册表."""
+    box = {"b": voice_binding}
+
+    def _get():
+        if box["b"] is None:
+            box["b"] = voice_binding_source(candidate=False)
+        return box["b"]
+    return _get
+
+
+def voice_binding_source(*, registry_path=None, candidate: bool) -> dict:
+    """声音身份的**绑定来源**（显式，不读进程环境）.
+
+    - `candidate=True`：候选音轨，绑定只能来自候选根内的注册表（`registry_path` 必填）；
+    - `candidate=False`：正式音轨，绑定来自正式注册表（默认路径）。
+    注册表只读装载（不分配、不写盘）；期望的 provider 与映射版本由当前配置按生成侧
+    同一规则推导，旧池（Sambert）绑定没有自带 provider/映射版本记录，只能靠它核对。
+    """
+    from pathlib import Path as _P
+    from tts.config import config as tts_config
+    from tts.service import provider_capabilities
+    from tts.voice_registry import VoiceRegistry, production_registry_path
+    if candidate and registry_path is None:
+        raise ValueError("候选音轨的绑定来源必须显式给出候选根内的注册表路径")
+    path = _P(registry_path) if registry_path is not None else production_registry_path()
+    name = str(tts_config.PROVIDER)
+    caps = provider_capabilities(name, name=name)
+    return {
+        "registry": VoiceRegistry(path),
+        "source": "candidate" if candidate else "in_place",
+        "registry_path": str(path),
+        "provider": str(caps.provider or name),
+        "mapping_version": str(getattr(tts_config, "MAPPING_VERSION", "v1") or "v1"),
+    }
+
+
+def voice_binding_problem(ident: dict, role: str, binding: dict) -> str:
+    """音轨边车的声音身份与**绑定来源**中的当前绑定是否完整一致（只读）。'' 表示一致.
+
+    核对：来源（候选/正式）、说话人、voice_profile_id、speaker、provider 与映射版本
+    （同时对当前配置推导的期望值与绑定记录）。任何一项不符都拒收，旧音轨不复用。
+    """
+    if not role:
+        return "无法从正文/计划确定说话人"
+    if str(ident.get("voice_role") or "") != str(role):
+        return "边车说话人 %r ≠ 当前说话人 %r" % (ident.get("voice_role"), role)
+    if str(ident.get("source") or "") != binding["source"]:
+        return "音轨来源 %r ≠ 绑定来源 %r" % (ident.get("source"), binding["source"])
+    bound = binding["registry"].binding_of(role)
+    if not bound:
+        return "角色 %s 在绑定来源 %s 中没有声音绑定" % (role, binding["registry_path"])
+    for field in ("voice_profile_id", "speaker"):
+        if str(ident.get(field) or "") != str(bound.get(field) or ""):
+            return "%s 已变更（音轨 %r ≠ 当前 %r）" % (field, ident.get(field), bound.get(field))
+    expected = (("provider", binding["provider"]),
+                ("mapping_version", binding["mapping_version"]))
+    for field, want in expected:
+        got = str(ident.get(field) or "")
+        if got != want:
+            return "%s 与当前配置不符（音轨 %r ≠ 期望 %r）" % (field, got, want)
+        if bound.get(field) and str(bound[field]) != want:
+            return "%s 与绑定记录不符（记录 %r ≠ 期望 %r）" % (field, bound[field], want)
+    return ""
+
+
+def _expected_dialogue_role(shot: dict, plan, characters) -> tuple:
+    """对白轨的期望说话人 → `(role, problem)`，与生成侧**同一入口**（不另写规则）.
+
+    生成侧的口径是 `_dialogue_speech`（取对白文本与说话人原文）加
+    `resolve_shot_speaker`（条目/前缀、成员校验、冲突拒收）。这里直接调用它们；
+    任何生成侧会拒收的情形都返回 `(None, <错误码>)`。
+    """
+    from step03_tts_audio.parts.speakers import (_dialogue_speech, canonical_character_role,
+                                                 resolve_shot_speaker)
+    from tts.synthesis_job import SynthesisError
+    try:
+        raw, text = _dialogue_speech(shot, plan, characters)
+        if raw is None or not text:
+            return None, "no_dialogue_expected"
+        role = resolve_shot_speaker(shot, raw, characters, plan)["role"]
+        return canonical_character_role(role, characters), ""
+    except SynthesisError as exc:
+        return None, str(exc.code)
+
+
 def _collect_shot_tts_paths(valid_shots, clips, script, resolve=None, plan=None,
                            *, overflow_policy="fail",
-                           tolerance_sec=0.15):
+                           tolerance_sec=0.15, voice_binding=None):
   """tts_mix：逐镜对白轨的收集 + **消费侧身份核对**（返回与 `valid_shots` 等长的路径表）.
 
   三处显式失败（都不静默降级）：音轨超出实际视频时长、缺音轨、音轨与当前文本不符。
@@ -47,6 +133,7 @@ def _collect_shot_tts_paths(valid_shots, clips, script, resolve=None, plan=None,
     shot_needs_dialogue_track as _needs_dialogue_track)
   from shared.audio_identity import verify_text_signature as _vts
   from step01_script_gen.plan_feasibility import shot_voice_parts as _svp
+  _binding_of = _lazy_binding(voice_binding)
   _plan = plan if isinstance(plan, dict) and plan else (
     script.get("chapter_outline") if isinstance(script, dict) else None)
   _plan = _plan if isinstance(_plan, dict) else None
@@ -101,6 +188,28 @@ def _collect_shot_tts_paths(valid_shots, clips, script, resolve=None, plan=None,
           "计划重选/改稿后旧音轨会顶着同一个文件名——请重跑 step03，"
           "或删掉该音轨后重跑。"
         )
+      # 声音身份核对（S05）：边车记录的 voice_role / profile / speaker / 映射版本必须仍是
+      # 当前绑定。没有边车（历史产物）只告警，与文本核对的口径一致。
+      from shared.audio_identity import IdentityCorruptError, read_identity_checked
+      _binding = _binding_of()
+      try:
+        _d_ident = read_identity_checked(_tp)
+      except IdentityCorruptError as exc:
+        raise RuntimeError(
+          f"shot {s.get('index')} 的 TTS 音轨身份边车已损坏（{exc}），无法核对声音身份。"
+          "请删除该音轨与边车后重跑 step03。") from exc
+      if _d_ident is None and _binding["source"] == "candidate":
+        raise RuntimeError(
+          f"shot {s.get('index')} 的候选 TTS 音轨缺少身份边车，无法核对声音身份（候选音轨必须有边车）。")
+      if _d_ident is not None:
+        _d_role, _d_reason = _expected_dialogue_role(s, _plan, script.get("characters") or [])
+        _d_why = _d_reason and ("生成侧拒收该镜对白（%s）" % _d_reason) or \
+          voice_binding_problem(_d_ident, _d_role, _binding)
+        if _d_why:
+          raise RuntimeError(
+            f"shot {s.get('index')} 的 TTS 音轨声音身份与当前绑定不符（{_d_why}）。"
+            "绑定已改动或来源不符，旧音轨不能复用——请重跑 step03 重新生成该镜对白。"
+          )
       if _why == "missing":
         _logger.warn(f"[WARN] shot {s.get('index')} 的 TTS 音轨没有签名边车，"
                      "无法确认是否对应当前文本（历史产物）")
@@ -130,7 +239,8 @@ def _collect_shot_tts_paths(valid_shots, clips, script, resolve=None, plan=None,
   return tts_paths
 
 def _collect_narration_tracks(script, valid_shots, clip_windows, resolve=None,
-                              identities=None, only_indices=None, plan=None):
+                              identities=None, only_indices=None, plan=None,
+                              voice_binding=None):
     """图外旁白 → 合并落点表 `[{path, index, start, end, dur, n_shots}]`.
 
     **落点单源**：`voice_units`（与候选层/终稿层/提交层的生成验收同一判据——
@@ -142,6 +252,7 @@ def _collect_narration_tracks(script, valid_shots, clip_windows, resolve=None,
                                                     layout_voice_entries,
                                                     voice_units)
     from tts.voice_registry import NARRATOR_VOICE
+    _binding_of = _lazy_binding(voice_binding)
     plan = plan if isinstance(plan, dict) and plan else script.get("chapter_outline")
     plan = plan if isinstance(plan, dict) else {}
     # S22-5：与 step03 同源——开启声音改编时，step04 的旁白文本/签名必须读改编层，
@@ -280,12 +391,28 @@ def _collect_narration_tracks(script, valid_shots, clip_windows, resolve=None,
         # 的同一记录**为准（占用/播放/核验三者消费同一份）；只有生产轨道才回退旧
         # `.voice` signature——否则合法的新 profile 旁白会被旧口径无条件拒收。
         _ident = dict((identities or {}).get(_k) or {})
+        from shared.audio_identity import IdentityCorruptError, read_identity_checked
+        try:
+          _side = read_identity_checked(_p)
+        except IdentityCorruptError as exc:
+          raise RuntimeError("旁白 N%d 身份边车已损坏（%s），无法核对声音身份，必须重新生成音轨"
+                             % (_k, exc)) from exc
         if "voice_role" in entries[_k - 1]:
-            from shared.audio_identity import read_identity as _read_ident
             if not _ident:
-                _ident = _read_ident(_p) or {}
+                _ident = dict(_side or {})
             if _ident.get("voice_role") != _roles[_k - 1]:
                 raise RuntimeError("旁白 N%d voice_role 身份不符或缺失，必须重新生成音轨" % _k)
+        if str(_roles[_k - 1]).strip().lower() != "narrator" and (
+                "voice_role" in entries[_k - 1]
+                or (voice_binding is not None and voice_binding.get("source") == "candidate")):
+            _binding_n = _binding_of()
+            _b_ident = _ident or dict(_side or {})
+            if not _b_ident:
+                raise RuntimeError("旁白 N%d 缺少身份边车，无法核对声音身份，必须重新生成音轨" % _k)
+            _b_why = voice_binding_problem(_b_ident, _roles[_k - 1], _binding_n)
+            if _b_why:
+                raise RuntimeError("旁白 N%d 声音身份与当前绑定不符（%s），必须重新生成音轨"
+                                   % (_k, _b_why))
         if _ident:
             from shared.audio_identity import sha256_text as _sha_text
             from shared.audio_identity import verify_identity as _verify_ident

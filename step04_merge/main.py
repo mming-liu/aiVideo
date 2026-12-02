@@ -167,7 +167,7 @@ _TTS_BASE_GAIN = 0.6
 # S06（2026-11-28）：拆分后兼容 re-export（父模块名字/调用点保持不变）
 # ---------------------------------------------------------------------------
 from step04_merge.parts.track_collector import (  # noqa: F401
-    _collect_narration_tracks, _collect_shot_tts_paths,
+    _collect_narration_tracks, _collect_shot_tts_paths, voice_binding_source,
     _narration_subset_decision, _resolve_dialogue_path, _resolve_narration_path,
 )
 from step04_merge.parts.timeline import (  # noqa: F401
@@ -768,6 +768,11 @@ def _run_merge(options, attempt, publish_lock=None):
 
   # 4.1 S05/M1：先按实测配音时长与**策略**决定每镜怎么处理时长倒挂，再建时间线。
   # 术语：provisional（时间线）/ cut（硬切）/ clip（片段）保持既有含义。
+  # 声音身份的绑定来源（显式）：候选音轨只认候选根内注册表；正式音轨在需要核对时才惰性取正式注册表
+  _voice_binding = None
+  if getattr(options, "audio_candidates", None) is not None:
+    _voice_binding = voice_binding_source(
+        registry_path=getattr(options, "voice_registry", None), candidate=True)
   tts_paths = None
   tts_identities = {}
   _audio_fit = None
@@ -776,7 +781,7 @@ def _run_merge(options, attempt, publish_lock=None):
   if _AUDIO_MODE == "tts_mix":
     tts_paths = _collect_shot_tts_paths(
         valid_shots, clips, script, resolve=audio_resolve, plan=plan,
-        overflow_policy=_AUDIO_OVERFLOW_POLICY)
+        overflow_policy=_AUDIO_OVERFLOW_POLICY, voice_binding=_voice_binding)
     if candidates is not None:
       tts_identities = {str(_s.get("index", 0)):
                         dict(candidates.dialogue_identity.get(int(_s.get("index", 0))) or {})
@@ -856,7 +861,7 @@ def _run_merge(options, attempt, publish_lock=None):
   narration_tracks = _collect_narration_tracks(
       script, valid_shots, clip_windows, resolve=audio_resolve,
       identities=(candidates.narration_identity if candidates is not None else None),
-      only_indices=only_indices, plan=plan)
+      only_indices=only_indices, plan=plan, voice_binding=_voice_binding)
   narration_identities = {}
   if narration_tracks and candidates is not None:
     narration_identities = {str(t["index"]): dict(

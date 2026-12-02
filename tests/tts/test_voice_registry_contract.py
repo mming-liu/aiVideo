@@ -93,6 +93,46 @@ def _chars(*names):
     return [{"identifier": n} for n in names]
 
 
+@pytest.mark.parametrize("speaker,prefix", [("小舟", "林舟"), ("林舟", "小舟")])
+def test_explicit_alias_resolves_at_dialogue_entry(monkeypatch, speaker, prefix):
+    _entries(monkeypatch, [{"kind": "dialogue", "index": 1, "speaker": speaker}])
+    characters = [{"identifier": "林舟", "aliases": ["小舟"]}]
+    assert shot_tts.resolve_shot_speaker(
+        {"index": 1}, prefix + "道：请进。", characters, {"dummy": True}
+    ) == {"role": "林舟", "source": "entry"}
+
+
+def test_ambiguous_alias_cannot_pick_first_character():
+    from tts.synthesis_job import SynthesisError
+    characters = [{"identifier": "林舟", "aliases": ["店主"]},
+                  {"identifier": "苏禾", "aliases": ["店主"]}]
+    with pytest.raises(SynthesisError, match="ambiguous|歧义"):
+        shot_tts.canonical_character_role("店主", characters)
+
+
+@pytest.mark.parametrize("changed", [{"provider": "other"}, {"speaker": "spk-c"}])
+def test_bound_profile_rejects_conflicting_request_without_writes(tmp_path, changed):
+    path = tmp_path / "registry.json"
+    reg = VoiceRegistry(path, work_id="work-a")
+    request = dict(provider="provider-a", legal_speakers=("spk-a", "spk-b", "spk-c"),
+                   mapping_version="v1", speaker="spk-b")
+    reg.profile_for("role-a", **request)
+    before = path.read_bytes()
+    with pytest.raises(IllegalSpeakerError):
+        reg.profile_for("role-a", **(request | changed))
+    assert path.read_bytes() == before
+
+
+def test_corrupt_registry_is_preserved_and_not_rebuilt(tmp_path):
+    path = tmp_path / "registry.json"
+    path.write_bytes(b'{"mapping":')
+    before = path.read_bytes()
+    with pytest.raises(ValueError):
+        VoiceRegistry(path)
+    assert path.read_bytes() == before
+    assert list(tmp_path.iterdir()) == [path]
+
+
 def test_single_entry_speaker_wins(monkeypatch):
     _entries(monkeypatch, [{"kind": "dialogue", "index": 1, "speaker": "甲"}])
     got = shot_tts.resolve_shot_speaker({"index": 1}, "一句台词", _chars("甲", "乙"),

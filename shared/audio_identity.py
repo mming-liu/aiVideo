@@ -236,6 +236,29 @@ def write_identity(audio_path, payload: dict) -> Path:
     return target
 
 
+class IdentityCorruptError(ValueError):
+    """身份边车存在但读不出或不是合法对象：必须拒收，不能当作“历史缺失”放行."""
+
+
+def read_identity_checked(audio_path) -> dict | None:
+    """消费侧严格读取：边车**不存在**返回 None（合法历史缺失）；存在但损坏抛
+    :class:`IdentityCorruptError`。"""
+    p = identity_path(audio_path)
+    if not p.exists():
+        return None
+    try:
+        raw = p.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise IdentityCorruptError("身份边车不可读：%s（%s）" % (p.name, exc)) from exc
+    try:
+        data = json.loads(raw)
+    except Exception as exc:
+        raise IdentityCorruptError("身份边车 JSON 损坏：%s（%s）" % (p.name, exc)) from exc
+    if not isinstance(data, dict):
+        raise IdentityCorruptError("身份边车顶层不是对象：%s" % p.name)
+    return data
+
+
 def read_identity(audio_path) -> dict | None:
     """消费侧：读 v2 侧车；**不存在/读不动返回 None**（不猜、不造身份）."""
     p = identity_path(audio_path)

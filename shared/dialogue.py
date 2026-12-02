@@ -63,15 +63,12 @@ def strip_speaker_prefix(narration: str,
     text = (narration or "").strip()
     if not text:
         return ""
-    speaker = detect_speaker(text, characters)
-    if speaker:
-        m = re.match(r"^" + re.escape(speaker) + r".*?[:：]", text)
-        if m:
-            return text[m.end():].strip()
-    for pattern in _SPEAKER_PATTERNS:
-        m = re.match(pattern, text)
-        if m:
-            return text[m.end():].strip()
+    # 与身份解析（speaker_prefix）同一规则：只剥离**合法发言前缀**（完整角色名 + 言语动词 + 冒号）。
+    # 不再回退宽松的 detect_speaker / _SPEAKER_PATTERNS——那会把「甲想到一句话：……」的
+    # 叙述标签当成发言剥掉，只留下后半句，而身份入口又判它无说话人。
+    explicit = _speaker_prefix_match(text, characters)
+    if explicit:
+        return text[explicit[1]:].strip()
     return text
 
 
@@ -133,6 +130,66 @@ _SPEECH_TAIL = (r"(?:[低轻冷沉颤扬怒笑急缓朗慢]*声?)?"
                 r"(?:道|说|问|答|喊|叫|叹|喝|骂|曰)(?:道|说)?[：:]")
 
 
+def is_narrator_identity(name) -> bool:
+    """旁白保留身份的唯一判定（大小写不敏感）：角色表与旁白合同共用这一处。
+
+    `narrator` / `Narrator` / `NARRATOR` 都指叙述者，不能是真实人物的规范名或别名。
+    """
+    return str(name or "").strip().casefold() == "narrator"
+
+
+def character_name_map(characters) -> dict[str, str]:
+    """Map exact input names/declared aliases to unique character identifiers.
+
+    Never merge characters by suffix or similarity. Invalid or ambiguous inventories
+    fail before allocating voices; a duplicate identifier is ambiguous too.
+    """
+    names: dict[str, str] = {}
+    identifiers: set[str] = set()
+    for character in characters or []:
+        if not isinstance(character, dict):
+            raise ValueError("characters: expected character objects")
+        ident = character.get("identifier", character.get("name"))
+        if not isinstance(ident, str) or not ident.strip() or ident != ident.strip():
+            raise ValueError("characters.identifier: expected nonempty exact name")
+        if ident in identifiers:
+            raise ValueError("characters: ambiguous duplicate identifier %r" % ident)
+        identifiers.add(ident)
+        aliases = character.get("aliases") or []
+        alias_map = character.get("alias_map") or {}
+        if not isinstance(aliases, list) or not isinstance(alias_map, dict):
+            raise ValueError("characters.aliases/alias_map: expected list/object")
+        if any(target != ident for target in alias_map.values()):
+            raise ValueError("characters.alias_map: target must be identifier %r" % ident)
+        for name in [ident, *aliases, *alias_map]:
+            if not isinstance(name, str) or not name.strip() or name != name.strip():
+                raise ValueError("characters.aliases: expected nonempty exact names")
+            if is_narrator_identity(name):
+                raise ValueError("characters: %r 是旁白保留身份，不能用于真实人物" % name)
+            if name in names and names[name] != ident:
+                raise ValueError("characters: ambiguous alias %r" % name)
+            names[name] = ident
+    return names
+
+
+def canonical_character_name(name: str, characters, *, allow_unknown=False) -> str:
+    names = character_name_map(characters)
+    if name in names:
+        return names[name]
+    if allow_unknown:
+        return name
+    raise ValueError("characters: unknown role %r" % name)
+
+
+def _speaker_prefix_match(text: str, characters):
+    names = character_name_map(characters)
+    for name in sorted(names, key=lambda value: (-len(value), value)):
+        match = re.match("^" + re.escape(name) + _SPEECH_TAIL, text)
+        if match:
+            return names[name], match.end()
+    return None
+
+
 def speaker_prefix(text: str, characters: Optional[List[dict]] = None) -> Optional[str]:
     """只有**明确的说话人前缀**才算数（TTS 身份入口专用）.
 
@@ -150,14 +207,8 @@ def speaker_prefix(text: str, characters: Optional[List[dict]] = None) -> Option
     s = (text or "").strip()
     if not s:
         return None
-    names = {str(c.get("identifier") or "").strip()
-             for c in (characters or []) if str(c.get("identifier") or "").strip()}
-    if not names:
-        return None
-    for cid in sorted(names, key=len, reverse=True):
-        if re.match("^" + re.escape(cid) + _SPEECH_TAIL, s):
-            return cid
-    return None
+    match = _speaker_prefix_match(s, characters)
+    return match[0] if match else None
 
 
 __all__ = ["has_dialogue", "detect_speaker", "strip_speaker_prefix", "speaker_prefix"]

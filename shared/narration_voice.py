@@ -13,11 +13,15 @@ def narration_role(entry: dict, characters: list | None = None) -> str:
     role = entry["voice_role"]
     if not isinstance(role, str) or not role.strip() or role != role.strip():
         raise ValueError("narration.voice_role: expected a nonempty exact role name")
-    if role != "narrator" and characters is not None:
-        matches = [c for c in characters if isinstance(c, dict)
-                   and c.get("identifier", c.get("name")) == role]
-        if len(matches) != 1:
-            raise ValueError("narration.voice_role: unknown or ambiguous role %r" % role)
+    from shared.dialogue import canonical_character_name, is_narrator_identity
+    if is_narrator_identity(role):
+        return "narrator"          # 任何大小写的旁白保留身份统一为叙述者合同值
+    if characters is not None:
+        try:
+            role = canonical_character_name(role, characters)
+        except ValueError as exc:
+            raise ValueError("narration.voice_role: unknown or ambiguous role %r: %s"
+                             % (role, exc)) from exc
     return role
 
 

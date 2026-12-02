@@ -14,6 +14,12 @@ def plan(role="甲"):
                                  "fact_refs": [], "voice_role": role}], "hook_spoken": []}
 
 
+def tc_binding_source(registry_path):
+    """显式绑定来源（正式来源）：测试不依赖进程环境变量。"""
+    from step04_merge.parts import track_collector as _tc
+    return _tc.voice_binding_source(registry_path=registry_path, candidate=False)
+
+
 def script(role="甲"):
     return {"chapter_outline": plan(role), "characters": [{"name": "甲"}],
             "shots": [{"index": 7, "duration_sec": 8, "narration_segment": "我还要等。",
@@ -86,6 +92,16 @@ def test_role_audio_identity_reaches_merge_and_rejects_wrong_role(monkeypatch, t
     from tts.synthesis_job import synthesize_unit
     provider = StubProvider()
     register_capabilities(provider.PROVIDER_NAME, provider.capabilities())
+    # 期望的提供方由当前配置推导：测试把当前提供方设为桩，与身份一致
+    from tts.config import config as _cfg
+    monkeypatch.setattr(_cfg, "PROVIDER", provider.PROVIDER_NAME)
+    # 生产中边车身份必然对应一个真实绑定：先在临时注册表里绑定 甲 → 与该身份一致的声线
+    from tts import voice_registry as _vreg
+    monkeypatch.setenv("TTS_VOICE_REGISTRY_PATH", str(tmp_path / "reg.json"))
+    _vreg.reset_registry_cache()
+    _vreg.get_registry().profile_for(
+        "甲", provider=provider.PROVIDER_NAME, legal_speakers=("stub-role-0", "stub-role-a"),
+        mapping_version="v1", speaker="stub-role-a", voice_profile_id="role-a")
     unit = SpeechUnit(unit_id="narration-N1", kind="narration", text="我还要等。",
                       scope={"chapter": 1}, script_revision="test-role-revision", source_index=1,
                       voice_profile_id="role-a", provider=provider.PROVIDER_NAME,
@@ -96,15 +112,18 @@ def test_role_audio_identity_reaches_merge_and_rejects_wrong_role(monkeypatch, t
     ident = read_identity(result.path)
     assert ident["voice_role"] == "甲"
     s = script()
+    _vbind = tc_binding_source(tmp_path / "reg.json")
     tracks = merge._collect_narration_tracks(s, s["shots"], [(0, 8)],
-        resolve=lambda kind, index: Path(result.path), identities={1: ident})
+        resolve=lambda kind, index: Path(result.path), identities={1: ident},
+        voice_binding=_vbind)
     assert len(tracks) == 1
     s["characters"].append({"identifier": "乙"})
     s["chapter_outline"]["narration_lines"][0]["voice_role"] = "乙"
     monkeypatch.setenv("NARRATION_ALLOW_STALE", "1")
     with pytest.raises(RuntimeError, match="voice_role"):
         merge._collect_narration_tracks(s, s["shots"], [(0, 8)],
-            resolve=lambda kind, index: Path(result.path), identities={1: ident})
+            resolve=lambda kind, index: Path(result.path), identities={1: ident},
+            voice_binding=_vbind)
 
 
 def test_unknown_and_ambiguous_role_rejected():
@@ -191,3 +210,91 @@ def test_blood_omission_is_not_explicit_disappearance(middle, should_warn):
              {"t_sec": 1, "desc": "甲脸颊有血迹"}, {"t_sec": 3, "desc": middle}]}
     result = _check_kf_temporal_consistency([s])
     assert any("血状态回退" in x for x in result["warnings"]) == should_warn
+
+
+# ---------------------------------------------------------------- S05：旁白消费侧的绑定核对（入口级）
+
+def _narration_identity(path, role, *, binding, source="in_place", text="我还要等。"):
+    import hashlib
+    from shared.audio_identity import build_identity, write_identity
+    path.write_bytes(b"\0" * 20000)
+    payload = build_identity(
+        unit_id="narration-N1", scope={"chapter": 1, "book_index": 1},
+        script_revision="r", text=text, provider=binding["provider"], model_id="m",
+        model_revision="", voice_profile_id=binding["_vp"], speaker=binding["_speaker"],
+        mapping_version=binding["mapping_version"], instruction="", language="zh", rate=None,
+        rate_applied=False, volume=None, volume_applied=False, format="wav", sample_rate=24000,
+        artifact_path=path, artifact_hash=hashlib.sha256(b"\0" * 20000).hexdigest(),
+        artifact_bytes=20000, request_key="k",
+        extra={"voice_role": role, "source": source})
+    write_identity(path, payload)
+    return payload
+
+
+def _narration_case(tmp_path, monkeypatch, *, source="in_place"):
+    from pathlib import Path as _P
+    from shared.audio_identity import read_identity_checked
+    from step04_merge import main as merge
+    from step04_merge.parts import track_collector as tc
+    from tts.voice_registry import VoiceRegistry
+    monkeypatch.setattr(tc, "get_media_duration", lambda p: 8.0)
+    reg_path = tmp_path / ("cand" if source == "candidate" else "global") / "voice_registry.json"
+    binding = tc.voice_binding_source(registry_path=reg_path, candidate=(source == "candidate"))
+    rec = binding["registry"].profile_for(
+        "甲", provider=binding["provider"], legal_speakers=("s1", "s2", "s3"),
+        mapping_version=binding["mapping_version"])
+    binding["_vp"], binding["_speaker"] = rec["voice_profile_id"], rec["speaker"]
+    track = tmp_path / "narr_N1.wav"
+    _narration_identity(track, "甲", binding=binding, source=source)
+    s = script()
+    ident = read_identity_checked(track)
+
+    def run(**kw):
+        return merge._collect_narration_tracks(
+            s, s["shots"], [(0, 8)], resolve=lambda kind, index: _P(track),
+            identities={1: ident}, voice_binding=binding, **kw)
+    return run, binding, track
+
+
+def test_narration_track_with_current_binding_is_accepted(tmp_path, monkeypatch):
+    run, _, _ = _narration_case(tmp_path, monkeypatch)
+    assert len(run()) == 1
+
+
+def test_narration_track_rejects_changed_binding(tmp_path, monkeypatch):
+    run, binding, track = _narration_case(tmp_path, monkeypatch)
+    other = "s3" if binding["_speaker"] != "s3" else "s2"
+    _narration_identity(track, "甲", binding=dict(binding, _speaker=other))
+    from shared.audio_identity import read_identity_checked
+    ident = read_identity_checked(track)
+    from step04_merge import main as merge
+    s = script()
+    with pytest.raises(RuntimeError, match="声音身份与当前绑定不符"):
+        merge._collect_narration_tracks(s, s["shots"], [(0, 8)],
+            resolve=lambda kind, index: track, identities={1: ident}, voice_binding=binding)
+
+
+def test_narration_corrupt_sidecar_is_rejected(tmp_path, monkeypatch):
+    from shared.audio_identity import identity_path
+    run, _, track = _narration_case(tmp_path, monkeypatch)
+    identity_path(track).write_text("{broken", encoding="utf-8")
+    from step04_merge import main as merge
+    s = script()
+    with pytest.raises(RuntimeError, match="已损坏"):
+        merge._collect_narration_tracks(s, s["shots"], [(0, 8)],
+            resolve=lambda kind, index: track, voice_binding=None)
+
+
+def test_candidate_narration_is_bound_to_candidate_source(tmp_path, monkeypatch):
+    run, binding, track = _narration_case(tmp_path, monkeypatch, source="candidate")
+    assert len(run()) == 1
+    from step04_merge.parts import track_collector as tc
+    prod = tc.voice_binding_source(registry_path=tmp_path / "global" / "voice_registry.json",
+                                   candidate=False)
+    from step04_merge import main as merge
+    from shared.audio_identity import read_identity_checked
+    s = script()
+    with pytest.raises(RuntimeError, match="来源"):
+        merge._collect_narration_tracks(s, s["shots"], [(0, 8)],
+            resolve=lambda kind, index: track, identities={1: read_identity_checked(track)},
+            voice_binding=prod)
