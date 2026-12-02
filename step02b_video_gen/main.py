@@ -379,9 +379,14 @@ def production_snapshot(chapter: int | None = None) -> dict:
                     out[str(p)] = _eio.sha256_file(p)
                 except OSError as exc:
                     out[str(p)] = f"unreadable:{type(exc).__name__}"
+    from shared import post_budget as _pb
+    budget_ledgers = set(_pb.ledger_file_names())
     ch = Path(_chapter_dir(chapter))
     if ch.is_dir():
         for p in sorted(ch.iterdir()):
+            # 预算账本是请求计数记账（acquire/record），不是产物；排除后不掩盖产物改动
+            if p.name in budget_ledgers:
+                continue
             if p.is_file() and p.suffix.lower() in (".log", ".json", ".mp4", ".srt"):
                 try:
                     out[str(p)] = _eio.sha256_file(p)

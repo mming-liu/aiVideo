@@ -62,6 +62,22 @@ from shared.log_utils import verbose_write
 _verbose_write = partial(verbose_write, log_file="step02b.log")
 
 
+def _record_video_budget(outcome: str, task_id: str = "", model_id: str = "",
+                         status_code: int | None = None) -> None:
+    """回写一次**已发出**视频请求的终局分类（结清 acquire 留下的 pending）.
+
+    只在结果已确定时调用：成功（clip 已下载）、额度拒绝、传输异常。
+    账本回写失败不改变生成结果，但必须可见，账本保持 pending 待人工核对。
+    """
+    try:
+        from shared import post_budget
+        post_budget.record("video", outcome, request_id=task_id or None,
+                           provider="volcengine", model_id=model_id or "",
+                           status_code=status_code)
+    except Exception as exc:  # 记账失败不得吞掉生成结果，但必须打印出来
+        _verbose_write(f"  [BUDGET] 视频结果 {outcome} 回写账本失败（账本保持 pending，需人工核对）: {exc}")
+
+
 def _capability_revision(model: str) -> str:
     """能力注册表条目的指纹（进 prepared/content key；能力变化 ⇒ 请求失效）。"""
     import dataclasses
@@ -734,6 +750,8 @@ class VolcengineVideoService(VideoGenerationService):
                 timeout=180,
             )
         except requests.exceptions.RequestException as e:
+            _record_video_budget("transport_failed", prepared.request_id,
+                                 prepared.model_id)
             raise VideoSubmissionError(
                 SUBMIT_UNKNOWN,
                 f"提交网络异常（不知是否已建任务，禁止自行重发）: {e}") from e
@@ -742,6 +760,8 @@ class VolcengineVideoService(VideoGenerationService):
                        f"body={resp.text[:500]}")
         if resp.status_code == 403 and post_budget.is_quota_error(resp.text):
             post_budget.mark_quota_exhausted("video", resp.text[:300])
+            _record_video_budget("account_quota_refused", prepared.request_id,
+                                 prepared.model_id, status_code=403)
             _verbose_write("  [BUDGET] 上游 403 额度耗尽，已写入熔断标记；本批停止后续提交")
         task_id = classify_post_response(resp, provider="volcengine")
         _verbose_write(f"  [镜头{prepared.parameters.get('clip_index', '')}] "
@@ -924,7 +944,11 @@ class VolcengineVideoService(VideoGenerationService):
                     )
                 if obs.usage:
                     _verbose_write(f"  [镜头{req.clip_index}] 计费信息: {obs.usage}")
-                return self._download(req, video_url)
+                downloaded = self._download(req, video_url)
+                if downloaded.success:
+                    # 成片已落地才算 generated_ok；下载失败不猜分类，保持 pending 待核对
+                    _record_video_budget("generated_ok", task_id)
+                return downloaded
 
             if obs.status in (OBS_FAILED, OBS_EXPIRED):
                 msg = obs.error or obs.raw_status

@@ -658,6 +658,11 @@ def reset(kind=None) -> None:
                 pass
 
 
+def ledger_file_names() -> tuple:
+    """章目录下预算账本的默认文件名（只读）：隔离快照据此排除预算记账写入."""
+    return tuple(default_name for _env_file, _env_total, default_name in _KINDS.values())
+
+
 def is_quota_error(text) -> bool:
     """判断上游错误是否明确表示账户额度/配额耗尽."""
     lowered = str(text or "").lower()
