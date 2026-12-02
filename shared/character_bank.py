@@ -800,7 +800,9 @@ class CharacterBank:
                 rec["asset_contract_version"] = ASSET_CONTRACT_VERSION
                 stamped[view] = rec
             char["portraits"] = stamped
-            if style and not normalize_video_style(char.get("video_style")):
+            if style:
+                # 显式写入的新肖像整体替换 portraits，角色级画风必须同步覆盖旧值，
+                # 否则 resolve_portraits 会按残留的旧角色级标记整体拒收新视图。
                 char["video_style"] = style
             self._touched.add(str(char.get("identifier") or identifier))
 

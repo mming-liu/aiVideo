@@ -186,3 +186,21 @@ def test_style_anchor_is_isolated_by_style(tmp_path, gufeng_style):
 
     # 公开的旧入口同样不再返回跨画风锚点
     assert bank.get_anchor_path() == resolved["path"]
+
+
+def test_set_portraits_restamps_character_level_style(tmp_path):
+    """反例：角色级旧 gufeng 标记不得阻止 anime 新肖像通过解析（set_portraits 须整体覆盖画风）."""
+    from shared.character_bank import CharacterBank
+
+    bank = CharacterBank(tmp_path / "cb")
+    bank.load()
+    bank.register_character("杨", "s", "d", 1, video_style="gufeng")
+    bank.set_portraits("杨", {"front": {"path": "old.png"}}, video_style="gufeng")
+    # 新画风重抽：角色级标记必须被覆盖为 anime，而不是沿用 gufeng
+    bank.set_portraits("杨", {"front": {"path": "new.png"}}, video_style="anime")
+
+    assert bank.get_character("杨")["video_style"] == "anime"
+    ok = bank.resolve_portraits("杨", style="anime")
+    assert ok["ok"] is True and set(ok["portraits"]) == {"front"}
+    # 旧 gufeng 读取仍按画风隔离拒收
+    assert bank.resolve_portraits("杨", style="gufeng")["reason"] == "style_mismatch"
