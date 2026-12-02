@@ -976,6 +976,14 @@ class StyleBank:
 
     # -- 修改 ----------------------------------------------------------------
 
+    def reset_anchor(self) -> None:
+        """清空内存中的风格库（含风格纪元），供换画风重锁锚点前调用；不落盘.
+
+        旧纪元若保留在 `meta.style_stamp` 中，新锚点会被 `ensure_style_stamp`
+        沿用旧画风，导致刚锁定的锚点立即判为 style_mismatch。
+        """
+        self._data = copy.deepcopy(_EMPTY_STYLE)
+
     def lock(
         self,
         anchor_image_path: str,

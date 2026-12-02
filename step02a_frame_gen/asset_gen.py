@@ -510,3 +510,87 @@ async def gen_all_assets(force: bool = False, concurrency: int | None = None,
     logger = get_logger(resolve_log_file("step02a.log"), console_level="INFO")
     logger.info(f"[ASSET] 资产图生成完成：场景 {n_scenes} 个 / 道具 {n_props} 个")
     return {"scenes": n_scenes, "props": n_props}
+
+
+# ---------------------------------------------------------------------------
+# 全局风格锚点（纯空镜，只生成 1 张）
+# ---------------------------------------------------------------------------
+
+STYLE_ANCHOR_DEFAULT_PROMPT = "无人物的古风自然环境空镜：远山、水面与岸边植物，柔和自然光线，构图开阔"
+_STYLE_ANCHOR_EMPTY_SUFFIX = "画面中没有任何人物、人影、人形剪影或身体局部，无文字、字幕、水印或地名牌匾。"
+
+
+async def gen_style_anchor_only(scene_prompt: "str | None" = None, *, plan_only: bool = False) -> dict:
+    """只生成全局风格锚点（纯空镜，1 次图片请求），并锁入当前画风的 style_bank.
+
+    顺序：生成候选 → 空镜质检（critical 即拒收，风格库不动）→ 备份旧 style_bank
+    → 清空旧画风纪元 → 锁定。任何一步失败都保留原风格库。
+    plan_only=True 只返回报告：不发请求、不写盘。
+    """
+    from datetime import datetime
+    from shutil import copytree, ignore_patterns
+    from shared.character_bank import StyleBank, current_video_style
+    from shared.paths import style_bank_dir
+    from shared.vimax_adapters import ImageGeneratorAiVideoAdapter
+
+    prompt_base = (scene_prompt or STYLE_ANCHOR_DEFAULT_PROMPT).strip()
+    if not prompt_base:
+        raise ValueError("风格锚点 prompt 不能为空")
+    video_style = current_video_style()
+    if not video_style:
+        raise RuntimeError("无法读取 VIDEO_STYLE，拒绝生成风格锚点")
+
+    sdir = style_bank_dir()
+    bank = StyleBank(sdir)
+    bank.load(read_only=True)
+    ts = datetime.now().strftime("%Y%m%dT%H%M%S")
+    candidate = sdir / "_candidates" / f"style_anchor_{video_style}_{ts}.png"
+    backup = sdir.parent / f"_backup_style_bank_{ts}"
+    full_prompt = f"{prompt_base}。{_STYLE_ANCHOR_EMPTY_SUFFIX}"
+    report = {
+        "schema": "step02a.style_anchor_only/1",
+        "video_style": video_style,
+        "prompt": full_prompt,
+        "planned_posts": 1,
+        "current_anchor": {
+            "locked": bank.is_locked(),
+            "video_style": bank._data.get("video_style"),
+            "anchor_kind": bank._data.get("anchor_kind"),
+            "path": str(sdir / "style_anchor.png"),
+        },
+        "candidate": str(candidate),
+        "backup_dir": str(backup),
+        "plan_only": bool(plan_only),
+    }
+    if plan_only:
+        return report
+
+    # 1) 生成候选（唯一一次图片请求；MAX_POSTS/MAX_ATTEMPTS 由 provider 层执行）
+    adapter = ImageGeneratorAiVideoAdapter(enable_hallucination_lock=False)
+    img = await adapter.generate_single_image(full_prompt)
+    if not _save_image(img, candidate):
+        raise RuntimeError(f"风格锚点候选图保存失败: {candidate}")
+
+    # 2) 空镜质检：critical 拒收，风格库保持原样
+    critical = await _qc_asset_image(candidate, "风格锚点", prompt_base[:120], empty_scene=True)
+    report["qc_critical"] = bool(critical)
+    if critical:
+        raise RuntimeError(f"风格锚点空镜质检未通过（critical），风格库未改动；候选: {candidate}")
+
+    # 3) 备份旧风格库（仅复制，不删除），再清空纪元并锁定新锚点
+    if sdir.exists():
+        copytree(sdir, backup, ignore=ignore_patterns("_candidates", "_backup_style_bank_*"))
+    bank.load()
+    bank.reset_anchor()
+    chapter = int(os.getenv("NOVEL_CHAPTER", "1") or "1")
+    if not bank.lock(str(candidate), chapter, anchor_kind="empty_scene",
+                     allow_characters=False, expected_persons=0, video_style=video_style):
+        raise RuntimeError(f"风格锚点锁定失败；旧风格库已备份于 {backup}")
+
+    report["anchor"] = {
+        "path": bank._data.get("style_anchor_image"),
+        "anchor_kind": bank._data.get("anchor_kind"),
+        "video_style": bank._data.get("video_style"),
+        "sha256": bank._data.get("anchor_sha256"),
+    }
+    return report

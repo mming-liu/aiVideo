@@ -801,8 +801,18 @@ def main(ctx=None):
                         help="--verify-only 的镜头范围（默认 1,2）")
     parser.add_argument("--verify-policies", default="1:auto,2:first_only",
                         help="--verify-only 的逐镜策略，如 1:auto,2:first_only")
+    parser.add_argument("--style-anchor-only", action="store_true",
+                        help="只生成 1 张全局风格锚点（纯空镜，无人物）并锁入当前画风的 style_bank；"
+                             "备份旧 style_bank 后替换。可与 --plan-only 组合（零请求预演）")
+    parser.add_argument("--anchor-prompt", default=None,
+                        help="--style-anchor-only 的环境描述（不含人物）；缺省用通用空镜描述")
     add_scope_arguments(parser)
     args = parser.parse_args()
+    if args.style_anchor_only and (args.portraits_only or args.assets_only or args.verify_only
+                                   or args.recheck_failed_qc or args.frames or args.all_frames
+                                   or args.shots):
+        parser.error("--style-anchor-only 只生成锚点，不能与 --portraits-only / --assets-only / "
+                     "--verify-only / --recheck-failed-qc / --frames / --all-frames / --shots 同用")
     if args.portraits_only and (args.frames or args.all_frames):
         parser.error("--portraits-only 只建肖像，不能与 --frames / --all-frames 同用")
     if args.assets_only and (args.portraits_only or args.frames or args.all_frames or args.shots):
@@ -818,6 +828,13 @@ def main(ctx=None):
     # 2026-11-28 O1：跨键配置一致性预检（默认只记录；CONFIG_GUARD_STRICT=1 时 error 阻断）
     from shared.env_guard import assert_config_consistent
     assert_config_consistent(stage="step02a")
+
+    if args.style_anchor_only:
+        from step02a_frame_gen.asset_gen import gen_style_anchor_only
+        anchor_report = asyncio.run(gen_style_anchor_only(args.anchor_prompt,
+                                                          plan_only=args.plan_only))
+        print(json.dumps(anchor_report, ensure_ascii=False, indent=2))
+        return
 
     # plan-only 的日志隔离由 `_plan_only_log_isolated` 从进入 `main()` 起覆盖：
     # 不在这里按 `is None` 条件设置，避免继承到正式目录的旧上下文。
