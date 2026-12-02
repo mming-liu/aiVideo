@@ -1,4 +1,4 @@
-"""Ownership survives projections and is enforced before paid work/consumption."""
+﻿"""Ownership survives projections and is enforced before paid work/consumption."""
 import copy
 import pytest
 
@@ -236,7 +236,6 @@ def _narration_case(tmp_path, monkeypatch, *, source="in_place"):
     from shared.audio_identity import read_identity_checked
     from step04_merge import main as merge
     from step04_merge.parts import track_collector as tc
-    from tts.voice_registry import VoiceRegistry
     monkeypatch.setattr(tc, "get_media_duration", lambda p: 8.0)
     reg_path = tmp_path / ("cand" if source == "candidate" else "global") / "voice_registry.json"
     binding = tc.voice_binding_source(registry_path=reg_path, candidate=(source == "candidate"))
@@ -298,3 +297,70 @@ def test_candidate_narration_is_bound_to_candidate_source(tmp_path, monkeypatch)
         merge._collect_narration_tracks(s, s["shots"], [(0, 8)],
             resolve=lambda kind, index: track, identities={1: read_identity_checked(track)},
             voice_binding=prod)
+
+
+def _plain_narrator_case(tmp_path, *, source, binding_source, sidecar_text="我还要等。"):
+    """普通旁白（无 voice_role）的入口用例：边车来源与绑定来源可分别指定。"""
+    import hashlib
+    from pathlib import Path as _P
+    from shared.audio_identity import build_identity, write_identity
+    from step04_merge import main as merge
+    from step04_merge.parts import track_collector as tc
+    from tts.voice_registry import NARRATOR_ROLE
+    cand = binding_source == "candidate"
+    reg_path = tmp_path / ("cand" if cand else "global") / "voice_registry.json"
+    binding = tc.voice_binding_source(registry_path=reg_path, candidate=cand)
+    rec = binding["registry"].profile_for(
+        NARRATOR_ROLE, provider=binding["provider"], legal_speakers=("s1", "s2", "s3"),
+        mapping_version=binding["mapping_version"])
+    track = tmp_path / ("plain_%s.wav" % source)
+    track.write_bytes(b"\0" * 20000)
+    write_identity(track, build_identity(
+        unit_id="narration-N1", scope={"chapter": 1, "book_index": 1}, script_revision="r",
+        text=sidecar_text, provider=binding["provider"], model_id="m", model_revision="",
+        voice_profile_id=rec["voice_profile_id"], speaker=rec["speaker"],
+        mapping_version=binding["mapping_version"], instruction="", language="zh", rate=None,
+        rate_applied=False, volume=None, volume_applied=False, format="wav", sample_rate=24000,
+        artifact_path=track, artifact_hash=hashlib.sha256(b"\0" * 20000).hexdigest(),
+        artifact_bytes=20000, request_key="k", extra={"source": source}))
+    s = script()
+    s["chapter_outline"]["narration_lines"][0].pop("voice_role")
+    from unittest import mock
+    with mock.patch.object(tc, "get_media_duration", lambda p: 8.0):
+        return merge._collect_narration_tracks(
+            s, s["shots"], [(0, 8)], resolve=lambda kind, index: _P(track), voice_binding=binding)
+
+
+def test_plain_narrator_source_mismatch_is_rejected(tmp_path, monkeypatch):
+    """普通旁白也必须通过来源与当前绑定检查（修复：不再排除 narrator）。"""
+    monkeypatch.setenv("NARRATION_ALLOW_STALE", "0")
+    with pytest.raises(RuntimeError, match="来源"):
+        _plain_narrator_case(tmp_path, source="in_place", binding_source="candidate")
+
+
+def test_plain_narrator_matching_source_is_accepted(tmp_path):
+    assert len(_plain_narrator_case(tmp_path, source="candidate", binding_source="candidate")) == 1
+    assert len(_plain_narrator_case(tmp_path / "p", source="in_place",
+                                    binding_source="production")) == 1
+
+
+def test_narration_text_from_sidecar_is_checked_without_manifest(tmp_path):
+    """无清单时磁盘边车的正文也必须与当前旁白一致（修复：不再只查旧签名）。"""
+    with pytest.raises(RuntimeError, match="与当前计划不符"):
+        _plain_narrator_case(tmp_path, source="in_place", binding_source="production",
+                             sidecar_text="旧的话。")
+
+
+def test_manifest_and_sidecar_speaker_conflict_is_rejected(tmp_path, monkeypatch):
+    """清单（候选身份）与磁盘边车的说话人、来源不一致：即使其余字段相同也拒收。"""
+    from shared.audio_identity import read_identity_checked
+    from step04_merge import main as merge
+    monkeypatch.setenv("NARRATION_ALLOW_STALE", "0")
+    run, binding, track = _narration_case(tmp_path, monkeypatch, source="in_place")
+    side = read_identity_checked(track)
+    manifest = dict(side, voice_role="乙", source="candidate")
+    s = script()
+    with pytest.raises(RuntimeError, match="清单身份与磁盘边车不一致"):
+        merge._collect_narration_tracks(s, s["shots"], [(0, 8)],
+            resolve=lambda kind, index: track, identities={1: manifest},
+            voice_binding=binding)

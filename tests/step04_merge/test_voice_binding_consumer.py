@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """Step04 消费侧声音身份核对（离线，入口级）.
 
 经 `_collect_shot_tts_paths` 实际收集：写入真实身份边车（build_identity/write_identity），
@@ -88,7 +88,7 @@ def test_changed_binding_rejects_old_track(prod):
 
 def test_unknown_speaker_is_rejected_like_generation(prod):
     """正文说话人不在角色表：生成侧会拒收，消费侧也必须拒收（不得靠历史绑定放行）。"""
-    _track(prod["track"], text="一句台词。", role="丙", speaker=prod["rec"]["speaker"],
+    _track(prod["track"], text="丙道：一句台词。", role="丙", speaker=prod["rec"]["speaker"],
            voice_profile_id=prod["rec"]["voice_profile_id"],
            provider=prod["binding"]["provider"], mapping=prod["binding"]["mapping_version"])
     with pytest.raises(RuntimeError, match="生成侧拒收"):
@@ -188,3 +188,18 @@ def test_consumer_speaker_rule_is_the_generation_entry(monkeypatch):
     shot = {"index": 1, "narration_segment": "甲道：一句台词。", "duration_sec": 4.0}
     role, reason = tc._expected_dialogue_role(shot, {"dummy": True}, CHARS)
     assert role is None and reason == "speaker_unknown"
+
+
+def test_dialogue_sidecar_text_must_match_current_line(prod):
+    """v2 边车记录的是旧台词：不得因缺少旧 .voice 签名而放行（修复：正文摘要核对）。"""
+    _track(prod["track"], text="old words", role="甲", speaker=prod["rec"]["speaker"],
+           voice_profile_id=prod["rec"]["voice_profile_id"],
+           provider=prod["binding"]["provider"], mapping=prod["binding"]["mapping_version"])
+    with pytest.raises(RuntimeError, match="正文与当前对白不符"):
+        _collect(prod["track"], "甲道：new words", prod["binding"])
+
+
+def test_dialogue_media_replaced_after_sidecar_is_rejected(prod):
+    prod["track"].write_bytes(b"\1" * 20000)
+    with pytest.raises(RuntimeError, match="与身份侧车不一致"):
+        _collect(prod["track"], "甲道：一句台词。", prod["binding"])

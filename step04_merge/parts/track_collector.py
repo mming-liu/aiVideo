@@ -72,10 +72,17 @@ def voice_binding_problem(ident: dict, role: str, binding: dict) -> str:
     核对：来源（候选/正式）、说话人、voice_profile_id、speaker、provider 与映射版本
     （同时对当前配置推导的期望值与绑定记录）。任何一项不符都拒收，旧音轨不复用。
     """
+    from tts.voice_registry import NARRATOR_ROLE
     if not role:
         return "无法从正文/计划确定说话人"
-    if str(ident.get("voice_role") or "") != str(role):
+    got_role = str(ident.get("voice_role") or "")
+    if role == NARRATOR_ROLE:
+        # 普通旁白的边车不写 voice_role（或写旁白保留身份）；角色旁白必须逐字一致
+        if got_role not in ("", NARRATOR_ROLE):
+            return "边车说话人 %r ≠ 旁白" % got_role
+    elif got_role != str(role):
         return "边车说话人 %r ≠ 当前说话人 %r" % (ident.get("voice_role"), role)
+    # 来源检查覆盖所有声音类型（对白、角色旁白、普通旁白）
     if str(ident.get("source") or "") != binding["source"]:
         return "音轨来源 %r ≠ 绑定来源 %r" % (ident.get("source"), binding["source"])
     bound = binding["registry"].binding_of(role)
@@ -202,6 +209,24 @@ def _collect_shot_tts_paths(valid_shots, clips, script, resolve=None, plan=None,
         raise RuntimeError(
           f"shot {s.get('index')} 的候选 TTS 音轨缺少身份边车，无法核对声音身份（候选音轨必须有边车）。")
       if _d_ident is not None:
+        # v2 边车是正文与媒体的权威记录：不得因缺少旧 .voice 签名而跳过。
+        # 1) 当前对白必须与边车记录的正文摘要一致（旧台词拒收）；
+        # 2) 媒体必须仍是边车记录的那一份（artifact_hash，完整身份校验）。
+        from shared.audio_identity import sha256_text as _sha_text
+        from shared.audio_identity import verify_identity as _verify_d
+        if not _expect:
+          raise RuntimeError(
+            f"shot {s.get('index')} 的 TTS 音轨有身份边车，但当前镜头没有对白正文（旧产物）。"
+            "请删除该音轨与边车后重跑 step03。")
+        if str(_d_ident.get("text_hash") or "") != _sha_text(_expect):
+          raise RuntimeError(
+            f"shot {s.get('index')} 的 TTS 音轨正文与当前对白不符（边车记录的正文已过期）。"
+            "请重跑 step03 重新生成该镜对白。")
+        _m_why = _verify_d(_tp, _d_ident)
+        if _m_why:
+          raise RuntimeError(
+            f"shot {s.get('index')} 的 TTS 音轨与身份侧车不一致（{_m_why}）。"
+            "请重跑 step03 重新生成该镜对白。")
         _d_role, _d_reason = _expected_dialogue_role(s, _plan, script.get("characters") or [])
         _d_why = _d_reason and ("生成侧拒收该镜对白（%s）" % _d_reason) or \
           voice_binding_problem(_d_ident, _d_role, _binding)
@@ -251,7 +276,8 @@ def _collect_narration_tracks(script, valid_shots, clip_windows, resolve=None,
     from step01_script_gen.plan_feasibility import (broadcast_narration_entries,
                                                     layout_voice_entries,
                                                     voice_units)
-    from tts.voice_registry import NARRATOR_VOICE
+    from tts.voice_registry import NARRATOR_ROLE, NARRATOR_VOICE
+    from shared.audio_identity import identity_conflict
     _binding_of = _lazy_binding(voice_binding)
     plan = plan if isinstance(plan, dict) and plan else script.get("chapter_outline")
     plan = plan if isinstance(plan, dict) else {}
@@ -390,26 +416,37 @@ def _collect_narration_tracks(script, valid_shots, clip_windows, resolve=None,
         # 2026-10-03 复核 P1-8：候选来源（--audio-candidates）下，身份以**候选 manifest
         # 的同一记录**为准（占用/播放/核验三者消费同一份）；只有生产轨道才回退旧
         # `.voice` signature——否则合法的新 profile 旁白会被旧口径无条件拒收。
-        _ident = dict((identities or {}).get(_k) or {})
+        _m_ident = dict((identities or {}).get(_k) or {})
         from shared.audio_identity import IdentityCorruptError, read_identity_checked
         try:
           _side = read_identity_checked(_p)
         except IdentityCorruptError as exc:
           raise RuntimeError("旁白 N%d 身份边车已损坏（%s），无法核对声音身份，必须重新生成音轨"
                              % (_k, exc)) from exc
+        if _m_ident and _side is not None:
+          # 清单（候选身份）与磁盘边车必须是同一份身份：说话人、来源及其余给出的字段都比
+          _c_why = identity_conflict(_m_ident, _side)
+          if _c_why:
+            raise RuntimeError("旁白 N%d 清单身份与磁盘边车不一致（%s），必须重新生成音轨"
+                               % (_k, _c_why))
+        # 核对以磁盘边车为准（实际播放的是它）；只有磁盘没有边车时才用清单身份
+        if _side is None and voice_binding is not None and voice_binding.get("source") == "candidate":
+          raise RuntimeError("旁白 N%d 候选音轨缺少磁盘身份边车，无法核对，必须重新生成音轨" % _k)
+        _ident = dict(_side) if _side is not None else _m_ident
+        _role_k = str(_roles[_k - 1])
+        _is_narr = _role_k.strip().lower() == "narrator"
         if "voice_role" in entries[_k - 1]:
-            if not _ident:
-                _ident = dict(_side or {})
-            if _ident.get("voice_role") != _roles[_k - 1]:
+            _got_role = str(_ident.get("voice_role") or "")
+            _want_role = NARRATOR_ROLE if _is_narr else _role_k
+            _got_norm = NARRATOR_ROLE if _got_role.strip().lower() == "narrator" else _got_role
+            if not _ident or _got_norm != _want_role:
                 raise RuntimeError("旁白 N%d voice_role 身份不符或缺失，必须重新生成音轨" % _k)
-        if str(_roles[_k - 1]).strip().lower() != "narrator" and (
-                "voice_role" in entries[_k - 1]
-                or (voice_binding is not None and voice_binding.get("source") == "candidate")):
-            _binding_n = _binding_of()
-            _b_ident = _ident or dict(_side or {})
-            if not _b_ident:
+        if _ident or (voice_binding is not None and voice_binding.get("source") == "candidate"):
+            # 所有声音类型（对白、角色旁白、普通旁白）都核对来源与当前绑定
+            if not _ident:
                 raise RuntimeError("旁白 N%d 缺少身份边车，无法核对声音身份，必须重新生成音轨" % _k)
-            _b_why = voice_binding_problem(_b_ident, _roles[_k - 1], _binding_n)
+            _b_role = NARRATOR_ROLE if _is_narr else _role_k
+            _b_why = voice_binding_problem(_ident, _b_role, _binding_of())
             if _b_why:
                 raise RuntimeError("旁白 N%d 声音身份与当前绑定不符（%s），必须重新生成音轨"
                                    % (_k, _b_why))

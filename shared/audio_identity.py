@@ -400,6 +400,27 @@ def load_audio_candidates(path) -> dict:
     return out
 
 
+#: 清单身份与磁盘边车必须一致的字段（清单里出现的字段都比；说话人与来源始终比）
+_CONFLICT_FIELDS = ("unit_id", "voice_role", "source", "request_key", "text_hash", "provider",
+                    "model_id", "voice_profile_id", "speaker", "mapping_version", "artifact_hash")
+_ALWAYS_CONFLICT_FIELDS = ("voice_role", "source")
+
+
+def identity_conflict(manifest: dict, sidecar: dict) -> str:
+    """清单身份与磁盘边车是否冲突：'' 表示一致，否则返回第一处冲突字段.
+
+    说话人（voice_role）与来源（source）**总是**比较；其余字段只在清单给出时比较。
+    """
+    for field in _CONFLICT_FIELDS:
+        if field not in manifest and field not in _ALWAYS_CONFLICT_FIELDS:
+            continue
+        want = str(manifest.get(field) or "")
+        got = str(sidecar.get(field) or "")
+        if want != got:
+            return "%s：清单 %r ≠ 边车 %r" % (field, want, got)
+    return ""
+
+
 def expectation_for(unit_id: str, candidates: dict) -> dict:
     """从 `load_audio_candidates` 的结果取该 `unit_id` 的期望身份（缺席即失败）."""
     entry = candidates.get(str(unit_id))

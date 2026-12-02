@@ -522,6 +522,9 @@ class VoiceRegistry(_LegacyVoicePool):
                     "speaker": str(rec.get("speaker") or ""),
                     "mapping_version": str(rec.get("mapping_version") or "")}
         vid = str((self.mapping.get(role) or {}).get("id") or "")
+        if not vid and role == NARRATOR_ROLE:
+            # 旧池旁白固定使用旁白专用音色（与 resolve_voice 旧池分支一致）
+            vid = str(NARRATOR_VOICE["id"])
         if vid:
             # 与 `resolve_voice` 旧池分支一致：voice_profile_id = legacy-<音色 id>
             return {"provider": "", "voice_profile_id": "legacy-%s" % vid,
