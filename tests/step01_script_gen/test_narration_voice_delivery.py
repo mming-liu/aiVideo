@@ -364,3 +364,19 @@ def test_manifest_and_sidecar_speaker_conflict_is_rejected(tmp_path, monkeypatch
         merge._collect_narration_tracks(s, s["shots"], [(0, 8)],
             resolve=lambda kind, index: track, identities={1: manifest},
             voice_binding=binding)
+
+def test_empty_object_narration_sidecar_is_rejected(tmp_path, monkeypatch):
+    """普通旁白边车为 {}：必须拒收，不能退回旧签名放行。"""
+    from shared.audio_identity import identity_path
+    from step04_merge import main as merge
+    from step04_merge.parts import track_collector as tc
+    from pathlib import Path as _P
+    monkeypatch.setattr(tc, "get_media_duration", lambda p: 8.0)
+    track = tmp_path / "empty_N1.wav"
+    track.write_bytes(b"\0" * 20000)
+    identity_path(track).write_text("{}", encoding="utf-8")
+    s = script()
+    s["chapter_outline"]["narration_lines"][0].pop("voice_role")
+    with pytest.raises(RuntimeError, match="已损坏"):
+        merge._collect_narration_tracks(s, s["shots"], [(0, 8)],
+            resolve=lambda kind, index: _P(track), voice_binding=None)

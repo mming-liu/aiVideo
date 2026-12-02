@@ -781,7 +781,8 @@ def _run_merge(options, attempt, publish_lock=None):
   if _AUDIO_MODE == "tts_mix":
     tts_paths = _collect_shot_tts_paths(
         valid_shots, clips, script, resolve=audio_resolve, plan=plan,
-        overflow_policy=_AUDIO_OVERFLOW_POLICY, voice_binding=_voice_binding)
+        overflow_policy=_AUDIO_OVERFLOW_POLICY, voice_binding=_voice_binding,
+        identities=(candidates.dialogue_identity if candidates is not None else None))
     if candidates is not None:
       tts_identities = {str(_s.get("index", 0)):
                         dict(candidates.dialogue_identity.get(int(_s.get("index", 0))) or {})

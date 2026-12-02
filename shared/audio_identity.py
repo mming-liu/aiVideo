@@ -254,8 +254,9 @@ def read_identity_checked(audio_path) -> dict | None:
         data = json.loads(raw)
     except Exception as exc:
         raise IdentityCorruptError("身份边车 JSON 损坏：%s（%s）" % (p.name, exc)) from exc
-    if not isinstance(data, dict):
-        raise IdentityCorruptError("身份边车顶层不是对象：%s" % p.name)
+    # 空对象 {} 同样视为损坏：它在真值判断里等同于“没有边车”，会绕过绑定与媒体核对
+    if not isinstance(data, dict) or not data:
+        raise IdentityCorruptError("身份边车顶层不是非空对象：%s" % p.name)
     return data
 
 

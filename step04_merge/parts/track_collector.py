@@ -124,7 +124,7 @@ def _expected_dialogue_role(shot: dict, plan, characters) -> tuple:
 
 def _collect_shot_tts_paths(valid_shots, clips, script, resolve=None, plan=None,
                            *, overflow_policy="fail",
-                           tolerance_sec=0.15, voice_binding=None):
+                           tolerance_sec=0.15, voice_binding=None, identities=None):
   """tts_mix：逐镜对白轨的收集 + **消费侧身份核对**（返回与 `valid_shots` 等长的路径表）.
 
   三处显式失败（都不静默降级）：音轨超出实际视频时长、缺音轨、音轨与当前文本不符。
@@ -209,6 +209,15 @@ def _collect_shot_tts_paths(valid_shots, clips, script, resolve=None, plan=None,
         raise RuntimeError(
           f"shot {s.get('index')} 的候选 TTS 音轨缺少身份边车，无法核对声音身份（候选音轨必须有边车）。")
       if _d_ident is not None:
+        # 候选清单（--audio-candidates）给出的同一镜身份必须与磁盘边车是同一份（与旁白同口径）
+        from shared.audio_identity import identity_conflict as _id_conflict
+        _m_ident = dict((identities or {}).get(int(s.get("index", 0) or 0)) or {})
+        if _m_ident:
+          _c_why = _id_conflict(_m_ident, _d_ident)
+          if _c_why:
+            raise RuntimeError(
+              f"shot {s.get('index')} 的候选清单身份与磁盘边车不一致（{_c_why}）。"
+              "请重跑 step03 重新生成该镜对白。")
         # v2 边车是正文与媒体的权威记录：不得因缺少旧 .voice 签名而跳过。
         # 1) 当前对白必须与边车记录的正文摘要一致（旧台词拒收）；
         # 2) 媒体必须仍是边车记录的那一份（artifact_hash，完整身份校验）。

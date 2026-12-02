@@ -51,14 +51,14 @@ def _track(path, *, text, role, speaker, voice_profile_id, provider, mapping,
     return path
 
 
-def _collect(track, shot_text, binding, *, characters=CHARS):
+def _collect(track, shot_text, binding, *, characters=CHARS, identities=None):
     shot = {"index": 1, "narration_segment": shot_text, "duration_sec": 4.0}
     script = {"characters": characters, "shots": [shot]}
     clip = track.parent / "clip.mp4"
     clip.write_bytes(b"\0")
     return tc._collect_shot_tts_paths([shot], [clip], script,
                                       resolve=lambda kind, index: track, plan=None,
-                                      voice_binding=binding)
+                                      voice_binding=binding, identities=identities)
 
 
 @pytest.fixture
@@ -203,3 +203,17 @@ def test_dialogue_media_replaced_after_sidecar_is_rejected(prod):
     prod["track"].write_bytes(b"\1" * 20000)
     with pytest.raises(RuntimeError, match="与身份侧车不一致"):
         _collect(prod["track"], "甲道：一句台词。", prod["binding"])
+
+def test_empty_object_sidecar_is_rejected_not_treated_as_missing(prod):
+    """边车内容为 {}：不能被当作“没有边车”而绕过绑定与媒体核对。"""
+    identity_path(prod["track"]).write_text("{}", encoding="utf-8")
+    with pytest.raises(RuntimeError, match="已损坏"):
+        _collect(prod["track"], "甲道：一句台词。", prod["binding"])
+
+
+def test_dialogue_manifest_and_sidecar_conflict_is_rejected(prod):
+    """候选清单给出的同一镜身份与磁盘边车说话人不一致：拒收（与旁白同口径）。"""
+    manifest = dict(read_identity_checked(prod["track"]), voice_role="乙")
+    with pytest.raises(RuntimeError, match="候选清单身份与磁盘边车不一致"):
+        _collect(prod["track"], "甲道：一句台词。", prod["binding"],
+                 identities={1: manifest})
