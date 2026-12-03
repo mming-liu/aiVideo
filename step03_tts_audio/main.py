@@ -330,6 +330,10 @@ def _write_duration_audit(*, script: dict, gen_script: dict, plan: dict | None,
             return ""
 
     rows: list[dict] = []
+    # S05：发声语义/窗口/引用与单元构造**同一入口**（精确文本绑定，不猜）。
+    from shared.speech_execution import resolve_speech_execution
+    from step03_tts_audio.parts.units import speech_binding_for_text
+    _execution = resolve_speech_execution(script, plan=plan) if plan else {}
     for unit in units:
         idx = int(getattr(unit, "source_index", 0) or 0)
         is_narration = str(getattr(unit, "kind", "")) == "narration"
@@ -357,6 +361,10 @@ def _write_duration_audit(*, script: dict, gen_script: dict, plan: dict | None,
         measured, why = (_probe_duration(str(path)) if path.is_file()
                          else (None, "audio_missing"))
         text = str(getattr(unit, "text", "") or "")
+        binding = speech_binding_for_text(
+            _execution, shot_index=(None if is_narration else idx),
+            kind=("narration" if is_narration else "dialogue"), text=text)
+        speech_window = getattr(unit, "speech_window", None)
         rows.append({
             "unit_id": unit.unit_id,
             "kind": ("narration" if is_narration else "tts_dialogue"),
@@ -372,6 +380,12 @@ def _write_duration_audit(*, script: dict, gen_script: dict, plan: dict | None,
             "measurement": ("ffprobe" if measured is not None else why),
             "audio_path": str(path) if path.is_file() else "",
             "audio_sha256": _sha256(path) if path.is_file() else "",
+            # S05：窗口回验的输入（镜头局部窗口 + 声音引用/语义）
+            "speech_window": (list(speech_window)
+                              if isinstance(speech_window, (list, tuple)) else None),
+            "voice_ref": str(binding.get("voice_ref") or ""),
+            "voice_delivery": str(getattr(unit, "voice_delivery", "") or
+                                  binding.get("voice_delivery") or ""),
         })
     audit = build_duration_audit(rows, script=gen_script, scope=scope,
                                  script_revision=revision, audio_mode=audio_mode,
@@ -390,6 +404,15 @@ def _write_duration_audit(*, script: dict, gen_script: dict, plan: dict | None,
                     audit["summary"]["overflow_shot_count"],
                     len(audit["summary"].get("overflow_narrations") or []),
                     audit["summary"]["max_overflow_sec"], target))
+    if audit.get("speech_overflow"):
+        # S05：实测超出镜头局部发声窗口 ⇒ 明确记账（不截音、不自动加速）。
+        # Step04 按同一判据拒收并带结构化字段退回生产者；这里先让运行可见。
+        _logger.warn(
+            "[STEP03-SPEECH] 实测超出镜头局部发声窗口 %d 条：%s（不截音、不加速；"
+            "请回 Step01 改台词/停顿或拆镜）"
+            % (len(audit["speech_overflow"]),
+               [r.get("voice_ref") or r.get("unit_id")
+                for r in audit["speech_overflow"]]))
     if signal_counts:
         _logger.info("[STEP03-SIGNAL] signal_qc=%s" % signal_counts)
     return audit

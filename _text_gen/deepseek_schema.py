@@ -267,10 +267,84 @@ _PLAN_REFS = {
     "additionalProperties": False,
 }
 
+# v7（S03 发声契约 `speech_execution.v1`）：镜头发声窗口与占嘴区间。
+# **可选**——旧入口/旧缓存保持可读；"出声镜头必须带窗口"由代码门判
+# （`shared.speech_execution.resolve_speech_execution`），不靠 schema 必填。
+_SPEECH_WINDOW = {
+    "type": "object",
+    "properties": {
+        "voice_ref": {
+            "type": "string",
+            "description": "声音引用 D<n>/N<n>（「生成执行契约」第七节的逐声音编号）",
+        },
+        "text_span": {
+            "type": "array",
+            "items": {"type": "integer"},
+            "minItems": 2,
+            "maxItems": 2,
+            "description": "**这条声音文本内**的 code point 半开区间 [start, end)，不是 narration_segment 里的位置",
+        },
+        "start_sec": {"type": "number", "minimum": 0,
+                      "description": "镜头局部起始秒（半开区间左端）"},
+        "end_sec": {"type": "number", "minimum": 0,
+                    "description": "镜头局部结束秒（半开区间右端，必须晚于 start_sec）"},
+        "speaker_visibility": {
+            "type": "string",
+            "enum": ["on_screen", "off_screen", "unknown"],
+            "description": "这条声音的说话人在本镜画内/画外",
+        },
+        "mouth_visibility": {
+            "type": "string",
+            "enum": ["visible", "obscured", "out_of_frame", "unknown"],
+            "description": "本镜里说话人嘴部是否可见",
+        },
+        "sync_requirement": {
+            "type": "string",
+            "enum": ["none", "performance", "precise"],
+            "description": "口型同步要求；心声/旁白必须是 none",
+        },
+    },
+    "required": ["voice_ref", "text_span", "start_sec", "end_sec",
+                 "speaker_visibility", "mouth_visibility", "sync_requirement"],
+    "additionalProperties": False,
+}
+
+_SPEECH_MOUTH_BLOCK = {
+    "type": "object",
+    "properties": {
+        "actor": {"type": "string", "description": "不能实际说话的角色名（与 characters 一致）"},
+        "start_sec": {"type": "number", "minimum": 0},
+        "end_sec": {"type": "number", "minimum": 0},
+        "reason": {"type": "string", "description": "占嘴动作依据（饮水/进食/吹奏…）"},
+    },
+    "required": ["actor", "start_sec", "end_sec", "reason"],
+    "additionalProperties": False,
+}
+
+_SPEECH_SHOT = {
+    "type": "object",
+    "properties": {
+        "windows": {
+            "type": "array",
+            "items": _SPEECH_WINDOW,
+            "description": "本镜的开口区间（出声镜头必填；无声音给空数组）",
+        },
+        "mouth_blocks": {
+            "type": "array",
+            "items": _SPEECH_MOUTH_BLOCK,
+            "description": "本镜里角色不能实际说话的区间（无占嘴动作给空数组）",
+        },
+    },
+    "required": ["windows", "mouth_blocks"],
+    "additionalProperties": False,
+}
+
 _SHOT = {
     "type": "object",
     "properties": {
         "index": {"type": "integer"},
+        # S03：发声契约（可选；出声镜头由代码门要求带 windows）
+        "speech": _SPEECH_SHOT,
         "plan_refs": _PLAN_REFS,
         "narration_segment": {
             "type": "string",

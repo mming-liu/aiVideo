@@ -17,7 +17,11 @@
   （2026-11-13 S03 目标关系）；
 - ``offscreen_speaker_visible``：声音单元标为画外，说话人却出现在可见布局
   （``frame_layouts`` / ``visual_plan.visible_characters``），且没有合法的口型分离
-  豁免；
+  豁免；脚本声明 ``speech_execution.v1`` 后，豁免只读结构（``speaker_visibility`` /
+  ``voice_delivery`` / ``mouth_visibility``），**不再**用提示文本里的「心声/OS」字样；
+  ``speech_visibility_contradiction``：单元自称画外，窗口却声明 ``on_screen``；
+- ``speech_execution.v1`` 的结构问题（字段缺失/窗口重叠/占嘴冲突/文本覆盖/语义矛盾）
+  由 ``shared.speech_execution`` 判定，这里只逐条透传成 finding（``advisory`` 不升级）；
 - ``listener_reaction_missing``：存在画外声源时，画内听者没有任何可见反应证据
   （ff/lf 布局变化或动作/描述中的可见反应）；
 - ``audio_window_overflow``：独立 TTS/旁白的实测时长超过单元窗口或镜头可用窗口；
@@ -37,6 +41,10 @@ import copy
 import re
 from typing import Any
 
+#: 发声/口型契约（`speech_execution.v1`）的码**单源**在它的 `SEVERITY` 表——
+#: 本模块只登记，不另造一套码名。
+from shared.speech_execution import SEVERITY as _SPEECH_SEVERITY
+
 #: 检查器版本（写入 ``binding.checks`` / 候选 manifest）。
 CHECKER_VERSION = "execution_semantics.v1"
 
@@ -45,11 +53,13 @@ KNOWN_CODES = frozenset({
     "causal_gap",
     "time_ellipsis_lost",
     "offscreen_speaker_visible",
+    # S03：计划声音单元自称画外，而结构化发声窗口声明说话人在画内（两份声明矛盾）
+    "speech_visibility_contradiction",
     "listener_reaction_missing",
     "audio_window_overflow",
     "audio_window_overflow_planned",
     "native_dialogue_unverified",
-})
+}) | frozenset(_SPEECH_SEVERITY)
 
 #: 时间推进标记（通用语言层，不含任何作品/角色名）。
 DEFAULT_TEMPORAL_MARKERS = (
@@ -910,8 +920,67 @@ def _visible_names(script: dict, shot: dict | None) -> set[str]:
 
 
 def _lipsync_disabled(shot: dict) -> bool:
+    """旧稿的**提示文本**口型豁免（「心声/不对口型/OS/画外音」字样）.
+
+    仅供**没有**结构化 `speech` 块的旧稿使用：契约一旦声明，豁免必须读结构
+    （`speaker_visibility` / `voice_delivery` / `sync_requirement`），文本措辞不能
+    覆盖结构冲突（见 `_structured_offscreen_verdict`）。
+    """
     text = _shot_fields(shot).lower()
     return any(cue.lower() in text for cue in DEFAULT_LIPSYNC_DISABLED_CUES)
+
+
+def _has_speech_block(script: dict) -> bool:
+    """脚本是否已声明结构化 `speech` 块（任一镜有对象即算，空 windows 也算声明）."""
+    return any(isinstance(shot.get("speech"), dict) for shot in _iter_shots(script))
+
+
+def _structured_windows(script: dict) -> dict:
+    """结构化发声窗口 → `{镜头序号: [窗口…]}`；旧稿没有该结构 ⇒ 空表.
+
+    只复用 `resolve_speech_execution` 这一条入口（与 Step01 门、Step02 请求同一份
+    读数），不在这里重算判据。
+    """
+    if not _has_speech_block(script):
+        return {}
+    from shared.speech_execution import resolve_speech_execution
+    execution = resolve_speech_execution(script, plan=_outline(script))
+    return {index: list(entry.get("windows") or [])
+            for index, entry in (execution.get("shots") or {}).items()}
+
+
+def _structured_offscreen_verdict(windows: list) -> str:
+    """结构化窗口对「画外声音、说话人却可见」的裁决：`"exempt"` / `"contradiction"` / `"conflict"`.
+
+    调用前提：计划/声音单元**自称画外**（`_unit_is_offscreen`），而布局里能看到说话人。
+    只看结构，不看提示文本：
+
+    - **没有窗口**：契约已声明却证明不了"这条声音是画外/不要求口型" ⇒ `conflict`；
+    - `voice_delivery` 是 `inner_monologue` / `narration`：本就不要求嘴部运动 ⇒ 豁免；
+    - `speaker_visibility=off_screen`：结构也声明说话人在画外（口型分离合法）⇒ 豁免；
+    - `mouth_visibility` 是 `obscured` / `out_of_frame`：嘴不可见，画外发声与可见人物
+      可以并存 ⇒ 豁免；
+    - `speaker_visibility=on_screen`：**两份声明互相矛盾**（单元说画外、窗口说画内）
+      ⇒ `contradiction`，不能当成豁免静默放行；
+    - 其余（`spoken` + 嘴可见 + 画内/未知）⇒ `conflict`。
+
+    注意 `sync_requirement=none` **不是**本门的豁免依据：`spoken` + 人在画内 + 嘴可见却
+    标 `none` 是降级声明，已由 `speech_sync_none_for_visible_speaker`（advisory）单独报告；
+    拿它豁免画外门等于用同一个降级声明绕过另一条判据。
+    """
+    from shared import speech_execution as se
+    if not windows:
+        return "conflict"
+    for window in windows:
+        if window.get("voice_delivery") in (se.DELIVERY_INNER, se.DELIVERY_NARRATION):
+            return "exempt"
+        if window.get("speaker_visibility") == se.SPEAKER_OFF_SCREEN:
+            return "exempt"
+        if window.get("mouth_visibility") in (se.MOUTH_OBSCURED, se.MOUTH_OUT_OF_FRAME):
+            return "exempt"
+        if window.get("speaker_visibility") == se.SPEAKER_ON_SCREEN:
+            return "contradiction"
+    return "conflict"
 
 
 def _check_offscreen(script: dict) -> list[dict]:
@@ -920,6 +989,8 @@ def _check_offscreen(script: dict) -> list[dict]:
     if not isinstance(units, list):
         return []
     shots = {s.get("index"): s for s in _iter_shots(script)}
+    declared = _has_speech_block(script)
+    structured = _structured_windows(script) if declared else {}
     findings: list[dict] = []
     for i, unit in enumerate(units):
         if not isinstance(unit, dict):
@@ -943,6 +1014,38 @@ def _check_offscreen(script: dict) -> list[dict]:
                 shot_index=unit.get("shot_index"), visible=sorted(visible),
             ))
             continue
+        if declared:
+            # 契约已声明：豁免只读结构，不再用提示文本里的「心声/不对口型/OS/画外音」字样。
+            windows = [w for w in structured.get(unit.get("shot_index"), [])
+                       if _text(w.get("speaker")) == speaker]
+            verdict = _structured_offscreen_verdict(windows)
+            if verdict == "exempt":
+                continue
+            if verdict == "contradiction":
+                # 单元自称画外、窗口声明 on_screen：两份声明互相矛盾，不能静默放行。
+                findings.append(_issue(
+                    "speech_visibility_contradiction",
+                    f"shots[{unit.get('shot_index')}].speech.windows",
+                    f"声音单元把 {speaker!r} 标为画外，但结构化发声窗口声明"
+                    "speaker_visibility=on_screen——两份声明矛盾，须由生产者统一",
+                    family="speech_execution", speaker=speaker,
+                    shot_index=unit.get("shot_index"),
+                    voice_refs=[str(w.get("voice_ref") or "") for w in windows],
+                    visible=sorted(visible),
+                ))
+                continue
+            findings.append(_issue(
+                "offscreen_speaker_visible",
+                f"shots[{unit.get('shot_index')}].frame_layouts",
+                f"画外声音的说话人 {speaker!r} 出现在可见布局中，且结构化发声窗口"
+                "（speaker_visibility/voice_delivery/sync_requirement）没有口型分离依据",
+                family="offscreen_voice", speaker=speaker,
+                shot_index=unit.get("shot_index"), visible=sorted(visible),
+                basis="speech_structure",
+                windows=len(windows),
+            ))
+            continue
+        # 旧稿（没有 speech 结构）：保持原行为，文本字样仍可豁免。
         if _lipsync_disabled(shot or {}):
             continue
         findings.append(_issue(
@@ -1123,6 +1226,43 @@ def _check_audio(script: dict) -> list[dict]:
 # 公共入口
 # ---------------------------------------------------------------------------
 
+def _check_speech(script: dict) -> list[dict]:
+    """发声/口型契约（`speech_execution.v1`）→ 既有 finding 形状（S03）.
+
+    判据**单源**在 `shared.speech_execution.resolve_speech_execution`：这里只做
+    "问题记录 → finding" 的形状转换（`code`/`path`/`message`/`family` + 原字段），
+    不重算结构、区间或占嘴冲突。
+
+    旧稿（计划未声明契约）**不产生记录**：`legacy_unclassified` 是"未分类"，不是
+    "校验失败"——把"没声明"写成 advisory 会让每一份历史稿都多一条噪声，也会把
+    "不推断"变成"默认推断"。
+
+    严重度**逐条透传**（`advisory` 保持 advisory，不按 reject 形状硬编码）：规划风险
+    （如可见说话人把同步要求标 `none`）只在报告层出现，不升级为阻断。
+    """
+    from shared import speech_execution as se
+    execution = se.resolve_speech_execution(script, plan=_outline(script))
+    if str(execution.get("status") or "") in (se.STATUS_LEGACY, se.STATUS_MISSING):
+        return []
+    findings: list[dict] = []
+    for problem in execution.get("problems") or []:
+        if not isinstance(problem, dict):
+            continue
+        code = str(problem.get("code") or "")
+        if not code:
+            continue
+        # `severity` 不放进 **fields，避免与 `_issue` 的默认值混在一起；
+        # 其余字段（shot_index / voice_ref / overlap…）原样带上。
+        fields = {k: v for k, v in problem.items()
+                  if k not in ("code", "path", "reason", "family", "severity")}
+        findings.append(_issue(
+            code, str(problem.get("path") or ""),
+            str(problem.get("reason") or code),
+            family="speech_execution",
+            severity=str(problem.get("severity") or "reject"), **fields))
+    return findings
+
+
 def check_script_semantics(script: dict) -> list[dict]:
     """对一份（可含执行候选合并结果的）稿件运行全部语义检查."""
     if not isinstance(script, dict):
@@ -1132,6 +1272,7 @@ def check_script_semantics(script: dict) -> list[dict]:
     findings.extend(_check_causal_and_time(script))
     findings.extend(_check_offscreen(script))
     findings.extend(_check_audio(script))
+    findings.extend(_check_speech(script))
     return _dedupe(findings)
 
 

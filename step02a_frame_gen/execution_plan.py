@@ -646,6 +646,17 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
                                 or any(s["status"] == "blocked" for s in shot_entries))
         else "planned",
     }
+    # S04：把发声契约的帧要求并入计划（首帧口型起始/闭口、占嘴区间）；旧稿
+    # status != resolved 时该函数原样返回，计划字段零变化。
+    from shared import speech_execution as _speech
+    from shared.speech_request import execution_digest as _execution_digest
+    _execution = _speech.resolve_speech_execution(planned)
+    attach_speech_frame_requirements(plan, _execution)
+    if str(_execution.get("status") or "") == _speech.STATUS_RESOLVED:
+        plan["speech_execution"] = {
+            "status": _execution.get("status"),
+            "digest": _execution_digest(_execution),
+        }
     plan["unverified"] = _unverified_items(plan)
     return plan
 
@@ -1168,9 +1179,128 @@ def check_pre_shot_asset_gate(
     }
 
 
+# ---------------------------------------------------------------------------
+# S04：发声执行契约 → 帧要求（首帧口型起始/闭口状态）
+# ---------------------------------------------------------------------------
+
+def speech_frame_requirements(shot: dict, execution: dict, *,
+                              frame_labels: set | None = None) -> list[str]:
+    """纯函数：该镜发声契约对**帧**的要求（只读 `resolve_speech_execution` 读数）.
+
+    - `spoken` + 嘴部可见且窗口从 0 开始 ⇒ 首帧应体现对应口型起始状态；
+    - 窗口起点 > 0 ⇒ 首帧不得提前张口（体现占嘴/闭口状态）；
+    - `inner_monologue` / `narration` ⇒ 画内人物不因此张口，不加口型要求；
+    - 占嘴区间原样列出，用于首帧闭口状态；
+    - 未计划首帧 / 帧身份失配 ⇒ 只标「缺口」，不伪造要求（`attach_*` 负责帧身份）。
+
+    `frame_labels` 给定时是该镜计划里实际存在的帧标签集合（如 `{"ff", "lf"}`）；
+    `None` 表示调用方未提供帧清单（按首帧存在处理）。
+    """
+    from shared import speech_execution as se
+
+    if not isinstance(execution, dict) \
+            or str(execution.get("status") or "") != se.STATUS_RESOLVED:
+        return []
+    idx = (shot or {}).get("index")
+    shots = execution.get("shots") or {}
+    entry = shots.get(idx) or shots.get(str(idx)) or {}
+    windows = sorted((w for w in (entry.get("windows") or []) if isinstance(w, dict)),
+                     key=lambda w: (float(w.get("start_sec") or 0),
+                                    float(w.get("end_sec") or 0),
+                                    str(w.get("voice_ref") or "")))
+    blocks = sorted((b for b in (entry.get("mouth_blocks") or []) if isinstance(b, dict)),
+                    key=lambda b: (float(b.get("start_sec") or 0),
+                                   float(b.get("end_sec") or 0),
+                                   str(b.get("actor") or "")))
+    if not windows and not blocks:
+        return []
+    labels = None if frame_labels is None else {str(x) for x in frame_labels}
+    if labels is not None and "ff" not in labels:
+        return ["缺口：本镜未计划首帧，发声起点无法与首帧对齐；不伪造口型要求"]
+
+    lines: list[str] = []
+    for block in blocks:
+        start = float(block["start_sec"])
+        end = float(block["end_sec"])
+        if start <= 0.0 < end:
+            lines.append("首帧（0.00s）：%s 处于占嘴状态（%s），保持闭口"
+                         % (block.get("actor") or "（未知）",
+                            block.get("reason") or "动作占嘴"))
+
+    for window in windows:
+        delivery = str(window.get("voice_delivery") or "")
+        mouth = str(window.get("mouth_visibility") or "")
+        who = str(window.get("speaker") or "").strip() or "（旁白）"
+        ref = str(window.get("voice_ref") or "")
+        start = float(window["start_sec"])
+        end = float(window["end_sec"])
+        if delivery == se.DELIVERY_SPOKEN and mouth == se.MOUTH_VISIBLE:
+            if start > 0.0:
+                reasons = [str(b.get("reason") or "动作占嘴") for b in blocks
+                           if str(b.get("actor") or "") == who
+                           and float(b["start_sec"]) < start < float(b["end_sec"])]
+                state = "；".join(reasons) or "尚未到开口时刻"
+                lines.append(
+                    "首帧（0.00s）：%s 不得提前张口（%s），到 %.2f–%.2fs 才开口说 %s"
+                    % (who, state, start, end, ref))
+            else:
+                lines.append(
+                    "首帧（0.00s）：%s 应处于开口起始状态（%s，口型起始，不提前说完文本）"
+                    % (who, ref))
+        elif delivery in (se.DELIVERY_INNER, se.DELIVERY_NARRATION):
+            lines.append("首帧：画内人物不因 %s 张口（%s），不加口型要求" % (ref, delivery))
+        elif delivery == se.DELIVERY_SPOKEN and mouth != se.MOUTH_VISIBLE:
+            lines.append("首帧：%s 嘴部 %s，不做口型要求（%s）"
+                         % (who, mouth or "未知", ref))
+    return list(dict.fromkeys(lines))
+
+
+def attach_speech_frame_requirements(plan: dict, execution: dict) -> dict:
+    """把发声帧要求写进画面计划（**原地**，只在契约 resolved 时）.
+
+    无契约（legacy/missing/invalid）⇒ 一个字段都不加，旧计划逐字不变。
+    """
+    from shared import speech_execution as se
+
+    if not isinstance(plan, dict) or not isinstance(execution, dict) \
+            or str(execution.get("status") or "") != se.STATUS_RESOLVED:
+        return plan
+    for entry in plan.get("shots") or []:
+        if not isinstance(entry, dict):
+            continue
+        idx = entry.get("shot_index")
+        unit = ((entry.get("execution") or {}).get("unit"))
+        if not isinstance(unit, dict):
+            unit = {"index": idx}
+        frames = [f for f in (entry.get("frames") or []) if isinstance(f, dict)]
+        labels = {str(f.get("frame") or "") for f in frames}
+        requirements = speech_frame_requirements(unit, execution, frame_labels=labels)
+        gaps: list[str] = []
+        for frame in frames:
+            if str(frame.get("shot_index")) != str(idx):
+                gaps.append("帧身份失配：%s 属于镜 %s，与计划条目镜 %s 不一致"
+                            % (frame.get("frame_id"), frame.get("shot_index"), idx))
+                continue
+            frame_id = str(frame.get("frame_id") or "")
+            if frame_id and not frame_id.startswith("shot-%s:" % idx):
+                gaps.append("帧身份失配：%s 的 frame_id 不属于镜 %s" % (frame_id, idx))
+        if gaps:
+            # 帧身份失配时只标缺口，不把要求绑到可能错误的帧上。
+            entry["speech_frame_gaps"] = gaps
+        elif requirements:
+            entry["speech_requirements"] = requirements
+            # 首帧是口型起始/闭口状态的承担者：同一条要求挂到 ff 帧条目，
+            # 生成侧按帧读取时不必再从镜头级备注反查。
+            for frame in frames:
+                if str(frame.get("frame") or "") == "ff":
+                    frame["speech_requirements"] = list(requirements)
+    return plan
+
+
 __all__ = [
     "VISUAL_PLAN_SCHEMA", "VISUAL_PLAN_STAGE", "VISUAL_ALLOWED_CHANGES",
     "VisualPlanError", "build_visual_plan", "validate_plan_identity",
     "write_visual_plan", "verify_frame_observations", "apply_frame_observations",
-    "check_pre_shot_asset_gate",
+    "check_pre_shot_asset_gate", "speech_frame_requirements",
+    "attach_speech_frame_requirements",
 ]

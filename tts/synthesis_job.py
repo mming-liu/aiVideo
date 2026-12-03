@@ -287,6 +287,14 @@ def request_key_for(unit: SpeechUnit, *, applied: dict | None = None,
     tts_text = str(getattr(unit, "tts_text", "") or "")
     if tts_text and tts_text != str(unit.text):
         payload["tts_text"] = tts_text
+    # S05：发声语义与镜头局部窗口改变「这条声音该怎么播」——语义变则 key 变。
+    # 旧单元两字段为空/None ⇒ 不写进 payload，既有 request_key 逐字不变。
+    delivery = str(getattr(unit, "voice_delivery", "") or "")
+    if delivery:
+        payload["voice_delivery"] = delivery
+    window = getattr(unit, "speech_window", None)
+    if window is not None:
+        payload["speech_window"] = [float(window[0]), float(window[1])]
     return sha256_text(_canonical(payload))
 
 
@@ -883,6 +891,12 @@ def synthesize_unit(unit: SpeechUnit | dict, candidate_context: TtsCandidateCont
             artifact_bytes=target.stat().st_size, request_key=request_key,
             kind=unit.kind, segments=segs,
             extra={**({"voice_role": unit.voice_role} if unit.voice_role else {}),
+                   # S05：语义与窗口随身份落盘（消费侧不必再按文本猜播放安排）
+                   **({"voice_delivery": unit.voice_delivery}
+                      if getattr(unit, "voice_delivery", "") else {}),
+                   **({"speech_window": [float(unit.speech_window[0]),
+                                         float(unit.speech_window[1])]}
+                      if getattr(unit, "speech_window", None) else {}),
                    "locator": unit.source_locator,
                    "shot_id": (unit.source_locator or None),
                    "source_span": list(unit.source_span) if unit.source_span else None,

@@ -121,7 +121,7 @@ def build_frozen_for_shot(*, shot, script, video_adapter, frame_paths, mode,
                         characters=script.get("characters", []),
                         continuity_ref_image=continuity_ref_image, mode=mode,
                         retry_attempt=_read_qc_retry_state(shot_dir)["count"] if shot_dir is not None else 0,
-                        media_policy=media_policy,
+                        media_policy=media_policy, script=script,
                         **({"ref_sheet_dir": ref_sheet_dir} if ref_sheet_dir is not None else {}))
     if prepared is not None:
         provider = str(getattr(prepared, "provider", "") or provider or "")
@@ -444,6 +444,16 @@ def _get_shot_hash(shot: dict, script: dict, shot_dir: Path | None = None, *,
         _normalize(shot.get("ff_desc", "")),
         _normalize(shot.get("lf_desc", "")),
     ]
+    # S04：发声执行摘要进入缓存身份。`_build_prompt` / 精简 prompt 都不含发声块
+    # （块在 `_make_request` 追加），只哈希提示会漏掉窗口/口型/占嘴变化；这里补
+    # 同一份确定性摘要。旧稿 status != resolved ⇒ 空串，不改变旧 hash。
+    if isinstance(script, dict):
+        from shared import speech_execution as _speech
+        from shared.speech_request import shot_speech_digest as _shot_speech_digest
+        _speech_execution = _speech.resolve_speech_execution(script)
+        _speech_digest = _shot_speech_digest(_speech_execution, shot.get("index"))
+        if _speech_digest:
+            key_parts.append(f"speech_execution={_speech_digest}")
     # S01：策略只在非 auto 时进入 hash——auto 保持旧 hash（避免全量重生成），
     # 切换策略必然换 hash，旧视频不会因"素材文件没变"被复用。
     if _policy != "auto":

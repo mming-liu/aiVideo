@@ -11,6 +11,15 @@
 所有时长冲突都返回**受影响的 unit_id 与 shot_index**。改词/换说话人/改内容属于
 Step01，不在这里静默改写。
 
+**S05 发声窗口回验**：单元带 `speech_window`（镜头局部 `(start, end)`，来自
+`shared.speech_execution`）时，按窗口核 `speech_window_sec` 与 `speech_status`
+（`fit` / `overflow` / `not_measured`）。只有 `measurement` 是实测（`ffprobe`/
+`decode`）**且**边车身份核验通过（`audio_identity.v2` 的 `artifact_hash` 与盘上
+媒体一致）才判 `fit`/`overflow`；没有实测或身份未核验一律 `not_measured`——
+**不得**用估时冒充真实结论。实测超窗由 :func:`raise_speech_overflow` 抛
+:class:`SpeechWindowOverflow`（带 `voice_ref`/`actual_sec`/`window_sec`/`overflow_sec`），
+**不截音、不自动加速**。
+
 本模块不调用任何 TTS/媒体 provider；``measure_units`` 只探测调用方给出的本地
 音频文件（ffprobe）。plan-only 与真实生成共用 ``build_voice_preparation``。
 """
@@ -26,6 +35,160 @@ SCHEMA = "voice_preparation.v1"
 NO_AUDIO_CONFIRMATION = "no_audio_required_confirmed_at_prepare"
 
 _KINDS = ("tts_dialogue", "narration", "native_dialogue")
+
+#: S05：镜头局部发声窗口的回验状态。只有**实测**（ffprobe/解码）且边车身份核验
+#: 通过才判 `fit`/`overflow`；否则一律 `not_measured`——不用估时冒充真实结论。
+SPEECH_FIT = "fit"
+SPEECH_OVERFLOW = "overflow"
+SPEECH_NOT_MEASURED = "not_measured"
+SPEECH_STATUSES = (SPEECH_FIT, SPEECH_OVERFLOW, SPEECH_NOT_MEASURED)
+
+#: 只有这些 `measurement` 值算「实测」；估时/未探测不是实测证据。
+MEASURED_KINDS = ("ffprobe", "decode")
+
+#: 超窗记录/错误的统一码（报告层直接透传，不从文案反推）。
+CODE_SPEECH_WINDOW_OVERFLOW = "speech_window_overflow"
+
+
+class SpeechWindowOverflow(RuntimeError):
+    """实测声音放不进镜头局部发声窗口（**不截音、不自动加速**）.
+
+    这是回给**生产者**（Step01 内容修订/拆镜）的结构化错误：带声音引用、实测
+    秒数、窗口秒数与超出秒数。Step04 不得用 atrim/atempo 私自消化这条超窗。
+    """
+
+    code = CODE_SPEECH_WINDOW_OVERFLOW
+
+    def __init__(self, *, actual_sec: float, window_sec: float, overflow_sec: float,
+                 voice_ref: str = "", unit_id: str = "", shot_index=None,
+                 where: str = ""):
+        self.voice_ref = str(voice_ref or "")
+        self.unit_id = str(unit_id or "")
+        self.shot_index = shot_index
+        self.actual_sec = float(actual_sec)
+        self.window_sec = float(window_sec)
+        self.overflow_sec = float(overflow_sec)
+        self.where = str(where or "")
+        super().__init__(
+            "%s实测 %.3fs 放不进发声窗口 %.3fs（超出 %.3fs）——不截音、不自动加速；"
+            "请改台词/停顿或拆镜（声音引用 %s%s）"
+            % (("%s " % self.where) if self.where else "", self.actual_sec,
+               self.window_sec, self.overflow_sec,
+               self.voice_ref or "?", ("（%s）" % self.unit_id) if self.unit_id else ""))
+
+    def payload(self) -> dict:
+        return {"code": self.code, "voice_ref": self.voice_ref,
+                "unit_id": self.unit_id, "shot_index": self.shot_index,
+                "actual_sec": round(self.actual_sec, 6),
+                "window_sec": round(self.window_sec, 6),
+                "overflow_sec": round(self.overflow_sec, 6)}
+
+
+def _finite_window(value) -> tuple | None:
+    """镜头局部窗口 `(start, end)` → 有限正区间；不合法返回 None（不猜）."""
+    if not isinstance(value, (list, tuple)) or len(value) < 2:
+        return None
+    start, end = _number(value[0]), _number(value[1])
+    if start is None or end is None or start < 0 or end <= start:
+        return None
+    return (start, end)
+
+
+def _identity_verified(unit: dict) -> bool:
+    """边车身份核验：侧车存在且结构合法，`artifact_hash` 与本次音频摘要一致.
+
+    这是「实测值能否当真实结论」的门：缺边车/摘要不符/结构不全都返回 False，
+    由调用方记 `not_measured`——**不**用实测值直接判超窗。
+    """
+    path = _text(unit.get("audio_path"))
+    if not path or not Path(path).is_file():
+        return False
+    try:
+        from shared.audio_identity import identity_problems, read_identity
+        ident = read_identity(path)
+        if not isinstance(ident, dict) or identity_problems(ident):
+            return False
+    except Exception:  # noqa: BLE001 - 读不到身份就是没核验，不是通过
+        return False
+    digest = _text(unit.get("audio_sha256")) or _sha256_file(path) or ""
+    if not digest:
+        return False
+    return str(ident.get("artifact_hash") or "") == digest
+
+
+def speech_window_record(unit: dict) -> dict:
+    """单个声音单元的窗口回验记录（`speech_window_sec` / `speech_status` 等）.
+
+    口径：有窗口才产出记录；`fit`/`overflow` 只认「实测 + 边车身份核验通过」，
+    其余（未实测、估时、身份未核验）一律 `not_measured`。超窗时附
+    `speech_overflow`（voice_ref/actual_sec/window_sec/overflow_sec）。
+    """
+    if not isinstance(unit, dict):
+        return {}
+    window = _finite_window(unit.get("speech_window"))
+    if window is None:
+        return {}
+    start, end = window
+    room = round(end - start, 6)
+    measurement = _text(unit.get("measurement"))
+    actual = _number(unit.get("actual_sec"))
+    measured = (actual is not None and measurement in MEASURED_KINDS
+                and _text(unit.get("state")) == "confirmed")
+    record = {
+        "speech_window": [round(start, 6), round(end, 6)],
+        "speech_window_sec": room,
+        "speech_measurement": measurement or "not_measured",
+    }
+    identity_ok = _identity_verified(unit) if measured else False
+    record["identity_verified"] = identity_ok
+    if not measured or not identity_ok:
+        record["speech_status"] = SPEECH_NOT_MEASURED
+        record["speech_status_reason"] = (
+            "identity_unverified" if measured else (measurement or "not_measured"))
+        return record
+    overflow = round(float(actual) - room, 6)
+    record["speech_actual_sec"] = round(float(actual), 6)
+    if overflow > 1e-6:
+        record["speech_status"] = SPEECH_OVERFLOW
+        record["speech_overflow"] = {
+            "code": CODE_SPEECH_WINDOW_OVERFLOW,
+            "voice_ref": _text(unit.get("voice_ref")) or _text(unit.get("unit_id")),
+            "unit_id": _text(unit.get("unit_id")),
+            "shot_index": unit.get("shot_index"),
+            "actual_sec": round(float(actual), 6),
+            "window_sec": room,
+            "overflow_sec": overflow,
+        }
+    else:
+        record["speech_status"] = SPEECH_FIT
+    return record
+
+
+def speech_overflow_records(report: dict) -> list:
+    """报告里所有**实测超窗**记录（`speech_overflow` 原样返回，不重新推算）."""
+    out: list = []
+    for unit in (report or {}).get("units") or []:
+        if not isinstance(unit, dict):
+            continue
+        record = unit.get("speech_overflow")
+        if isinstance(record, dict):
+            out.append(dict(record))
+    return out
+
+
+def raise_speech_overflow(report: dict, *, where: str = "") -> None:
+    """实测超窗 ⇒ 抛出 :class:`SpeechWindowOverflow`（无超窗则静默返回）."""
+    records = speech_overflow_records(report)
+    if not records:
+        return
+    first = records[0]
+    raise SpeechWindowOverflow(
+        actual_sec=first.get("actual_sec") or 0.0,
+        window_sec=first.get("window_sec") or 0.0,
+        overflow_sec=first.get("overflow_sec") or 0.0,
+        voice_ref=str(first.get("voice_ref") or ""),
+        unit_id=str(first.get("unit_id") or ""),
+        shot_index=first.get("shot_index"), where=where)
 
 
 def _text(value: Any) -> str:
@@ -208,6 +371,12 @@ def build_voice_preparation(script: dict, *, scope: dict, windows: dict | None =
                 "source": scope.get("source") if isinstance(scope, dict) else None,
             },
         }
+        # S05：发声语义与镜头局部窗口随单元携带；有窗口时按窗口回验（实测+身份
+        # 核验才判 fit/overflow，其余 not_measured）。
+        for _key in ("speech_window", "voice_delivery", "voice_ref"):
+            if _key in raw:
+                unit[_key] = raw[_key]
+        unit.update(speech_window_record(unit))
         units.append(unit)
         by_shot.setdefault(shot_index, []).append(unit)
         conflicts.extend(_unit_identity_issues(raw, script, dialogue, narration, known))
@@ -368,7 +537,7 @@ def build_duration_audit(units: list, *, script: dict, scope: dict | None = None
         if overflow is not None and overflow > 1e-9:
             overflow_units.append(str(unit.get("unit_id")))
         base = max([v for v in (planned_dur, need, declared) if v is not None] or [0.0])
-        units_out.append({
+        row = {
             "unit_id": unit.get("unit_id"),
             "kind": unit.get("kind"),
             "shot_index": shot_key,
@@ -385,7 +554,11 @@ def build_duration_audit(units: list, *, script: dict, scope: dict | None = None
             "measurement": unit.get("measurement"),
             "audio_path": unit.get("audio_path") or "",
             "audio_sha256": unit.get("audio_sha256") or "",
-        })
+        }
+        # S05：有镜头局部发声窗口时按窗口回验（实测+身份核验才判 fit/overflow）
+        speech = speech_window_record(unit)
+        row.update(speech)
+        units_out.append(row)
         if is_narration:
             # 一条旁白音轨可能跨多个镜头：只按**整段承载窗口**对账，
             # 不折进任何单镜的 audio_need，避免把跨镜声音误判成某镜超窗。
@@ -434,6 +607,13 @@ def build_duration_audit(units: list, *, script: dict, scope: dict | None = None
         entry["recommended_shot_dur"] = round(float(base), 3)
     max_overflow = max([u["overflow_sec"] for u in units_out
                         if u.get("overflow_sec") is not None] or [0.0])
+    # S05：发声窗口回验汇总（只统计**有窗口**的单元；not_measured 不等于通过）
+    speech_overflow_units = sorted(str(u.get("unit_id")) for u in units_out
+                                   if u.get("speech_status") == SPEECH_OVERFLOW)
+    speech_fit_units = sorted(str(u.get("unit_id")) for u in units_out
+                              if u.get("speech_status") == SPEECH_FIT)
+    speech_not_measured_units = sorted(str(u.get("unit_id")) for u in units_out
+                                       if u.get("speech_status") == SPEECH_NOT_MEASURED)
     return {
         "schema": DURATION_AUDIT_SCHEMA,
         "source": "step03.speech_units",
@@ -444,6 +624,7 @@ def build_duration_audit(units: list, *, script: dict, scope: dict | None = None
         "units": units_out,
         "shots": shots_out,
         "narrations": narrations_out,
+        "speech_overflow": speech_overflow_records({"units": units_out}),
         "summary": {
             "unit_count": len(units_out),
             "measured_units": measured_count,
@@ -458,6 +639,12 @@ def build_duration_audit(units: list, *, script: dict, scope: dict | None = None
                 1 for e in shots_out.values()
                 if (e.get("declared_overflow_sec") or 0) > 1e-9),
             "max_overflow_sec": round(float(max_overflow), 6),
+            # S05：发声窗口回验（fit/overflow/not_measured 分别记账）
+            "speech_window_units": (len(speech_fit_units) + len(speech_overflow_units)
+                                    + len(speech_not_measured_units)),
+            "speech_fit_units": speech_fit_units,
+            "speech_overflow_units": speech_overflow_units,
+            "speech_not_measured_units": speech_not_measured_units,
         },
         "provider_calls": 0,
     }
@@ -479,11 +666,18 @@ def measure_units(report: dict, audio_paths: dict) -> dict:
             unit["verified"] = False
             unit["state"] = "prepared"
             unit["measurement"] = error
+            unit.update(speech_window_record(unit))
             continue
         unit["actual_sec"] = duration
         unit["verified"] = True
         unit["state"] = "confirmed"
         unit["measurement"] = "ffprobe"
+        # S05：实测 + 边车身份核验通过才判 fit/overflow；否则 not_measured。
+        unit.update(speech_window_record(unit))
+    for unit in updated.get("units") or []:
+        if isinstance(unit, dict):
+            unit.update(speech_window_record(unit))
+    updated["speech_overflow"] = speech_overflow_records(updated)
     updated["unverified"] = [u["unit_id"] for u in updated.get("units") or []
                              if not u.get("verified")]
     return updated
@@ -507,6 +701,9 @@ def feedback_for_conflicts(report: dict) -> list[dict]:
 
 __all__ = [
     "DURATION_AUDIT_SCHEMA", "SCHEMA", "NO_AUDIO_CONFIRMATION",
+    "SPEECH_FIT", "SPEECH_OVERFLOW", "SPEECH_NOT_MEASURED", "SPEECH_STATUSES",
+    "MEASURED_KINDS", "CODE_SPEECH_WINDOW_OVERFLOW", "SpeechWindowOverflow",
+    "speech_window_record", "speech_overflow_records", "raise_speech_overflow",
     "build_duration_audit", "build_voice_preparation", "measure_units",
     "feedback_for_conflicts",
 ]

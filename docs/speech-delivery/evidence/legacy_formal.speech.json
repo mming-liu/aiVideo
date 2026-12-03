@@ -1,0 +1,155 @@
+{
+  "schema": "voice_unit_report.speech.v1",
+  "scope": {
+    "chapter": 1,
+    "book_index": 1,
+    "book_name": "杀青州"
+  },
+  "script_revision": "6cb60fa932aeb62e1b3db97185e4ac0c460eb0e048ca5f7b6682237ac160f514",
+  "plan_source": "script.chapter_outline",
+  "speech_execution": {
+    "schema": "speech_execution.v1",
+    "status": "legacy_unclassified",
+    "voice_count": 4,
+    "window_count": 0,
+    "measured_refs": [],
+    "rejects": [],
+    "advisory": [
+      {
+        "code": "speech_contract_missing",
+        "path": "plan",
+        "reason": "计划未声明 speech_execution 契约：按旧稿消费（不推断心声、不宣称同步）",
+        "severity": "advisory",
+        "family": "speech_execution",
+        "legacy": true
+      }
+    ],
+    "planned_advisory": [],
+    "resolved": {
+      "schema": "speech_execution.v1",
+      "version": 1,
+      "status": "legacy_unclassified",
+      "voices": {
+        "D1": {
+          "voice_ref": "D1",
+          "kind": "dialogue",
+          "text": "香唇吹彻梅花曲，我愿身为碧玉箫",
+          "speaker": "杨旭",
+          "voice_delivery": "",
+          "unit_uid": "",
+          "spans": []
+        },
+        "D2": {
+          "voice_ref": "D2",
+          "kind": "dialogue",
+          "text": "啊……啊……救命啊……",
+          "speaker": "听香",
+          "voice_delivery": "",
+          "unit_uid": "",
+          "spans": []
+        },
+        "D3": {
+          "voice_ref": "D3",
+          "kind": "dialogue",
+          "text": "凶手是谁，如何刺杀了公子，快说！",
+          "speaker": "张十三",
+          "voice_delivery": "",
+          "unit_uid": "",
+          "spans": []
+        },
+        "D4": {
+          "voice_ref": "D4",
+          "kind": "dialogue",
+          "text": "公子爷吃醉了酒，险些跌落水中，所以惊得听香姑娘尖叫起来。",
+          "speaker": "张十三",
+          "voice_delivery": "",
+          "unit_uid": "",
+          "spans": []
+        }
+      },
+      "shots": {
+        "1": {
+          "duration_sec": 6.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "2": {
+          "duration_sec": 5.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "3": {
+          "duration_sec": 6.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "4": {
+          "duration_sec": 5.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "5": {
+          "duration_sec": 6.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "6": {
+          "duration_sec": 5.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "7": {
+          "duration_sec": 5.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "8": {
+          "duration_sec": 5.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "9": {
+          "duration_sec": 5.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "10": {
+          "duration_sec": 5.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "11": {
+          "duration_sec": 6.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "12": {
+          "duration_sec": 6.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "13": {
+          "duration_sec": 6.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "14": {
+          "duration_sec": 5.0,
+          "windows": [],
+          "mouth_blocks": []
+        }
+      },
+      "problems": [
+        {
+          "code": "speech_contract_missing",
+          "path": "plan",
+          "reason": "计划未声明 speech_execution 契约：按旧稿消费（不推断心声、不宣称同步）",
+          "severity": "advisory",
+          "family": "speech_execution",
+          "legacy": true
+        }
+      ]
+    }
+  },
+  "provider_calls": 0
+}

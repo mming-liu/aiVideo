@@ -280,6 +280,9 @@ class AgentPlanVideoService(VideoGenerationService):
         from shared.model_caps import _model_prompt_cap
         from shared.video_prompt_system import (SystemCameraError, apply_system_camera,
                                                 split_reference_block)
+        from shared.speech_request import (
+            split_prompt_block as _split_speech_block,
+        )
 
         cap_len = _model_prompt_cap(model)
         text = str(req.prompt or "")
@@ -287,14 +290,19 @@ class AgentPlanVideoService(VideoGenerationService):
         camera = str(req.camera_movement or "").strip()
         reserve = len(f"运镜：{camera}\n") if camera else 0
         if cap_len:
+            # S04：发声执行块是不可截断尾块（与 volcengine 同源）。
+            body, speech_block = _split_speech_block(text)
             # S06：参考图清单块整块保留（与 volcengine 同源），预算不足明确阻断。
-            body, ref_block = split_reference_block(text)
-            budget = cap_len - reserve - len(ref_block) - 20
+            body, ref_block = split_reference_block(body)
+            budget = cap_len - reserve - len(ref_block) - len(speech_block) - 20
             if budget < 80:
+                _code = ("prompt_speech_block_over_budget" if speech_block
+                         else "prompt_ref_block_over_budget")
                 raise VideoCapabilityError(
-                    "prompt_ref_block_over_budget",
-                    f"参考图清单块占 {len(ref_block)} 字符，正文可用预算仅 {budget}"
-                    f"（模型上限 {cap_len}）；禁止丢图号或截断后发送",
+                    _code,
+                    f"发声块 {len(speech_block)} + 参考清单块 {len(ref_block)} 字符，"
+                    f"正文可用预算仅 {budget}（模型上限 {cap_len}）；"
+                    "禁止截断必要发声约束或丢图号后发送",
                     field_path="prompt")
             from .volcengine_provider import _seedance_compress_prompt
             ref_tags = re.findall(r"@\S+", body)
@@ -315,7 +323,7 @@ class AgentPlanVideoService(VideoGenerationService):
                                       "from_chars": len(body), "to_chars": target_body,
                                       "model_cap": cap_len})
                 body = body[:target_body]
-            text = body + ref_block
+            text = body + ref_block + speech_block
         result = apply_system_camera(text, camera, max_chars=cap_len, existing=[])
         if result["problems"]:
             problem = result["problems"][0]

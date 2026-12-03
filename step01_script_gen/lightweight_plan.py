@@ -113,9 +113,15 @@ LIGHTWEIGHT_SCHEMA = {
                                            "enum": ["none", "dialogue", "narration"]},
                             "voice_text": {"type": "string"},
                             "speaker": {"type": "string"},
+                            # S03：这条声音在故事世界里怎么被听见（对白/旁白默认值见提示；
+                            # inner_monologue 必须由本计划显式声明，不能由下游推断）。
+                            "voice_delivery": {
+                                "type": "string",
+                                "enum": ["spoken", "inner_monologue", "narration"],
+                            },
                         },
                         "required": ["text", "purpose", "source", "voice_kind",
-                                     "voice_text", "speaker"],
+                                     "voice_text", "speaker", "voice_delivery"],
                         "additionalProperties": False}},
                 },
                 "required": ["summary", "beats"], "additionalProperties": False}},
@@ -151,6 +157,11 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
    - `voice_text`：有声音时，**逐字**取自原文、一字不改的那句话（台词只取引号里说出口的
      内容，不带「某某道：」）；没有声音时给空串；
    - `speaker`：台词的说话人（原文里是谁说的）；旁白与纯画面给空串。
+   - `voice_delivery`：这条声音在故事世界里怎么被听见。默认值：`dialogue` → `spoken`
+     （人物真的说出口，在场者能听见）；`narration` → `narration`（叙述旁白，画面人物
+     不因它张口）。**只有 `source` 原文明确是心想/暗忖/内心（或已获改编授权）时**才可写
+     `inner_monologue`（只有观众听见的心声），并把那句依据放进 `source`；**不得把说出口
+     的对白降级成心声**；`voice_kind=none` 时填 `spoken`（该值不生效）。
    一条声音只放在**一条**节拍上；同一句原话不要放两次。单条声音要能在一个镜头里说完
    （约 {cap:g} 秒以内；太长就选原文里更短的完整一句）。
    **选句须能脱离前文独立成立**：原文可查，不等于摘出后仍看得懂。依据**实际播放顺序**核对
@@ -243,6 +254,16 @@ def answer_problems(answer) -> list:
             if _vk == "dialogue" and not _s(_b.get("speaker")):
                 _p.append(_rec("lightweight_speaker_missing", _bp + ".speaker",
                                "台词必须给说话人"))
+            # S03：`voice_delivery` 是**新字段**。旧缓存/旧回答没有它不伪造（保持可读）；
+            # 给了就必须是合法枚举——非法值不能静默退默认。
+            _vd = _b.get("voice_delivery")
+            if _vd is not None and (
+                    not isinstance(_vd, str)
+                    or _vd not in ("spoken", "inner_monologue", "narration")):
+                _p.append(_rec("lightweight_voice_delivery_invalid",
+                               _bp + ".voice_delivery",
+                               "voice_delivery 只能是 spoken/inner_monologue/narration"
+                               "（现在 %r）" % (_vd,)))
             if _vk != "none" and _vt:
                 if _vt in _seen_voice:
                     _p.append(_rec("lightweight_voice_duplicate", _bp + ".voice_text",
@@ -383,6 +404,83 @@ def build_view(answer) -> dict:
     return _view
 
 
+#: `voice_delivery` 的默认值：对白默认说出口、旁白默认叙述旁白。
+#: `inner_monologue` **必须由本计划显式声明**（下游不推断、不降级）。
+VOICE_DELIVERY_DEFAULTS = {"dialogue": "spoken", "narration": "narration"}
+
+
+def _answer_deliveries(answer) -> dict:
+    """回答里逐声音声明的语义 → `{(kind, echo_text): voice_delivery}`（旧格式空表）."""
+    out: dict = {}
+    for _ev in answer.get("events") or []:
+        if not isinstance(_ev, dict):
+            continue
+        for _b in _ev.get("beats") or []:
+            if not isinstance(_b, dict):
+                continue
+            _vk = _s(_b.get("voice_kind"))
+            kind = {"dialogue": "dialogue", "narration": "narration"}.get(_vk)
+            text = _s(_b.get("voice_text"))
+            delivery = _b.get("voice_delivery")
+            if not kind or not text or delivery is None:
+                continue
+            out[(kind, text)] = delivery
+    return out
+
+
+def _speech_deliveries(plan, answer) -> tuple:
+    """逐声音语义 → `(deliveries, unit_uids, problems)`（S03 计划契约块）.
+
+    与 `plan_feasibility.plan_voice_entries(plan)` 按 **(kind, 精确 echo_text 相等)**
+    唯一匹配——编号由代码派生，不按文本相似度猜关系。匹配不上（0 条或多条）⇒ 计划
+    问题（fail-closed）：声音单元的身份无法定位，**不能**静默退默认、也不能把语义
+    挂到另一条声音上。
+
+    回答里完全没有 `voice_delivery`（旧缓存/旧回答）⇒ 返回空表，计划不凭空产生
+    `speech` 契约块（旧稿保持旧消费）。
+    """
+    declared = _answer_deliveries(answer)
+    if not declared:
+        return {}, {}, []
+    from step01_script_gen.plan_feasibility import plan_voice_entries
+    index: dict = {}
+    for _e in plan_voice_entries(plan):
+        index.setdefault((str(_e.get("kind") or ""),
+                          str(_e.get("text") or "")), []).append(_e)
+    deliveries: dict = {}
+    uids: dict = {}
+    problems: list = []
+    for _unit in plan.get("voice_units") or []:
+        if not isinstance(_unit, dict):
+            continue
+        kind = ("dialogue" if _unit.get("source_kind") == "novel_speech"
+                else "narration")
+        text = str(_unit.get("echo_text") or "")
+        delivery = declared.get((kind, text))
+        if delivery is None:
+            continue
+        hits = index.get((kind, text)) or []
+        if len(hits) != 1:
+            _default = VOICE_DELIVERY_DEFAULTS[kind]
+            problems.append(_rec(
+                "lightweight_voice_delivery_unmatched", "",
+                "声音 %r（%s）在计划里找不到唯一对应条目（匹配 %d 条）：voice_delivery=%r%s"
+                % (text[:20], kind, len(hits), delivery,
+                   "" if delivery == _default else
+                   "；该语义不是默认值（%s），不能静默退默认" % _default)))
+            continue
+        _ref = str(hits[0].get("id") or "")
+        if not _ref:
+            problems.append(_rec(
+                "lightweight_voice_delivery_unmatched", "",
+                "声音 %r（%s）匹配到的计划条目没有声音编号（%r）"
+                % (text[:20], kind, hits[0].get("id"))))
+            continue
+        deliveries[_ref] = delivery
+        uids[_ref] = str(_unit.get("unit_uid") or "")
+    return deliveries, uids, problems
+
+
 def build_plan(answer, novel_text: str) -> tuple:
     """回答 → 可消费的 `chapter_outline`；返回 `(plan | None, problems)`.
 
@@ -421,6 +519,14 @@ def build_plan(answer, novel_text: str) -> tuple:
     _plan["lightweight_plan"] = {"contract_version": CONTRACT_VERSION,
                                  "novel_digest": _novel_digest(novel_text),
                                  "content_verification": "not_run"}
+    # S03：逐声音语义写进计划契约块（`speech_execution.v1`）。旧回答没有
+    # `voice_delivery` ⇒ `_speech_deliveries` 返回空表，计划不凭空产生新字段。
+    _deliveries, _unit_uids, _delivery_problems = _speech_deliveries(_plan, answer)
+    if _delivery_problems:
+        return None, _delivery_problems
+    if _deliveries:
+        from shared.speech_execution import write_plan_deliveries
+        write_plan_deliveries(_plan, _deliveries, unit_uids=_unit_uids)
     _plan = mark_plan(_plan)
     from step01_script_gen.plan_feasibility import evaluate_plan
     try:

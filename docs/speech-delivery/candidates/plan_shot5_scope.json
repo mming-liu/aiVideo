@@ -1,0 +1,39 @@
+{
+  "main_events": [
+    "杨旭饮酒后低吟诗句"
+  ],
+  "required_facts": [
+    "杨旭念出诗句｜原文证据：“香唇吹彻梅花曲，我愿身为碧玉箫”｜承载：B1/台词1"
+  ],
+  "shot_beats": [
+    "节拍：杨旭半躺船头，先饮酒后低吟诗句｜本镜信息目的：以诗句写其风流自得｜原文依据：杨旭道：“香唇吹彻梅花曲，我愿身为碧玉箫”｜载体：台词1"
+  ],
+  "dialogue_lines": [
+    "香唇吹彻梅花曲，我愿身为碧玉箫"
+  ],
+  "narration_lines": [],
+  "hook_spoken": [],
+  "lightweight_plan": {
+    "contract_version": "lightweight_outline.v1"
+  },
+  "voice_units": [
+    {
+      "unit_uid": "d01",
+      "source_kind": "novel_speech",
+      "speaker": "杨旭",
+      "echo_text": "香唇吹彻梅花曲，我愿身为碧玉箫",
+      "voice_delivery": "spoken",
+      "declared_by": "speech_delivery_candidate_20261204"
+    }
+  ],
+  "speech": {
+    "schema": "speech_execution.v1",
+    "version": 1,
+    "voices": {
+      "D1": {
+        "voice_delivery": "spoken",
+        "unit_uid": "d01"
+      }
+    }
+  }
+}

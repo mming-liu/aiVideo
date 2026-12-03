@@ -58,6 +58,9 @@ class VideoGenerationRequest:
     ref_binding: Optional[dict] = None
     #: S03（逐镜策略透传）：本镜解析后的合法素材策略（auto/first_last/first_only/reference）。
     media_policy: Optional[str] = None
+    #: S04（发声执行身份）：本镜 `speech_execution.v1` 的确定性摘要与状态。
+    #: 只在契约 resolved 时非空；进入冻结请求 requirements，旧稿不改变身份。
+    speech_execution: Optional[dict] = None
 
     def __post_init__(self):
         if self.extra_keyframe_paths is None:

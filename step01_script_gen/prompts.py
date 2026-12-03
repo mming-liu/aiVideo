@@ -901,7 +901,69 @@ def render_execution_contract(plan) -> str:
     _timing = render_voice_timing(plan)
     if _timing:
         parts.append(_timing)
+    _speech = render_speech_contract(plan)
+    if _speech:
+        parts.append(_speech)
     return "\n".join(parts)
+
+
+def render_speech_contract(plan) -> str:
+    """执行契约「七、发声与口型」：逐声音语义 + 逐镜 `speech` 结构要求（S03）.
+
+    只传递**结构要求与已定语义**：逐镜时间窗这里不给（镜头尚未生成），
+    `start_sec`/`end_sec` 由生成模型按本镜动作与时长分配，代码门在终稿层核
+    （`shared.speech_execution.gate_problems`）。措辞从短，不复述第一节的逐字规则、
+    也不复述第六节的估时读数。
+    """
+    from step01_script_gen.plan_feasibility import plan_voice_entries
+    from step01_script_gen.lightweight_plan import dialogue_speakers
+    from shared import speech_execution as se
+    # 旧计划（未声明 `speech_execution.v1`）不渲染本节：给旧稿列"默认语义"等于伪造
+    # 一个它没有声明过的契约，也会诱导模型只写半个块（plan 侧仍 legacy）。
+    if not se.plan_declares_contract(plan):
+        return ""
+    entries = plan_voice_entries(plan)
+    if not entries:
+        return ""
+    declared, _problems = se.plan_deliveries(plan)
+    speakers = dialogue_speakers(plan)
+    rows: list = []
+    for _e in entries:
+        _ref = str(_e.get("id") or "")
+        _kind = str(_e.get("kind") or "")
+        _text = str(_e.get("text") or "")
+        _explicit = declared.get(_ref)
+        _delivery = _explicit or ("spoken" if _kind == "dialogue" else "narration")
+        _who = speakers.get(_text) or str(_e.get("speaker") or "")
+        if not _who:
+            _who = "旁白" if _kind == "narration" else "（说话人未声明）"
+        _label = {"spoken": "说出口", "inner_monologue": "心声（不张口）",
+                  "narration": "叙述旁白（画面人物不因它张口）"}.get(_delivery, _delivery)
+        rows.append("- %s｜%s｜%s（%s%s）｜播出文本：“%s”"
+                    % (_ref, _who, _delivery, _label,
+                       "" if _explicit else "，按默认", _text))
+    out = ["七、发声与口型（每镜写 `speech` 字段；本块只定结构与语义，时间窗由你按本镜时间轴分配）：",
+           "逐声音语义（`voice_delivery` 是故事世界里怎么被听见，不得改写；未声明按默认，"
+           "心声必须由计划显式声明）："]
+    out += rows
+    out += [
+        "- 出声镜头必须写 `speech.windows[]`，每条："
+        "`{\"voice_ref\": \"D1\", \"text_span\": [0, 4], \"start_sec\": 3.0, \"end_sec\": 8.0, "
+        "\"speaker_visibility\": \"on_screen\", \"mouth_visibility\": \"visible\", "
+        "\"sync_requirement\": \"performance\"}`。`text_span` 是**这条声音文本内**的 "
+        "code point 半开区间（整条从 0 起，同一声音的窗口不重不漏覆盖全文）；"
+        "`start_sec`/`end_sec` 是本镜内的秒数（半开区间，必须落在 `duration_sec` 内）。",
+        "- 占嘴动作（饮水/进食/吹奏等）必须写 `speech.mouth_blocks[]`："
+        "`{\"actor\": \"角色名\", \"start_sec\": 0.0, \"end_sec\": 2.0, \"reason\": \"饮水\"}`；"
+        "同一角色的占嘴区间不得与本人 `spoken` 窗口重叠（反打/遮挡/标画外都不豁免）。",
+        "- 顺序**先…再…**：要同时表达就拆镜——**先**静默动作镜（写 `mouth_blocks`、无 "
+        "`windows`），**再**开口对白镜（写 `windows`、无占嘴）；不要在同一镜里边占嘴边满时长说话。",
+        "- `inner_monologue` / `narration` 的 `sync_requirement` 必须写 `none`；"
+        "`spoken` 且人在画内、嘴可见时写 `performance`（需要精准口型才写 `precise`）。",
+        "- 逐镜窗口这里不给：镜头尚未生成，开口秒数由你按本镜动作与时长自行分配；"
+        "台词仍须逐字落在承载它的镜头里。",
+    ]
+    return "\n".join(out)
 
 
 def render_voice_timing(plan) -> str:

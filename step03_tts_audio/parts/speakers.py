@@ -480,7 +480,9 @@ def canonical_character_role(role: str, characters) -> str:
 
 def dialogue_speech_unit(shot: dict, *, scope: dict, script_revision: str,
                          voice: dict, provider_name: str, text: str,
-                         strict: bool = True, voice_role: str = "") -> SpeechUnit:
+                         strict: bool = True, voice_role: str = "",
+                         voice_delivery: str = "",
+                         speech_window: Optional[tuple] = None) -> SpeechUnit:
     """单镜对白 → `SpeechUnit`（身份字段一次给全；缺字段由 normalize_unit 报）."""
     idx = int((shot or {}).get("index", 0) or 0)
     legacy = voice.get("legacy_voice")
@@ -502,13 +504,15 @@ def dialogue_speech_unit(shot: dict, *, scope: dict, script_revision: str,
         mapping_version=str(voice.get("mapping_version") or ""),
         params_strict=bool(strict), legacy_voice_signature=dict(legacy) if legacy else None,
         voice_tier=str(voice.get("tier") or ""),
+        voice_delivery=str(voice_delivery or ""),
+        speech_window=tuple(speech_window) if speech_window is not None else None,
     )
     return unit
 
 def narration_speech_unit(entry_index: int, *, text: str, scope: dict,
                           script_revision: str, voice: dict, provider_name: str,
                           window: Optional[tuple], strict: bool = True,
-                          voice_role: str = "") -> SpeechUnit:
+                          voice_role: str = "", voice_delivery: str = "") -> SpeechUnit:
     """一条图外旁白 → `SpeechUnit`（一个 N 编号一个音频；跨镜连续播放由窗口给足）."""
     legacy = voice.get("legacy_voice")
     return SpeechUnit(
@@ -529,6 +533,10 @@ def narration_speech_unit(entry_index: int, *, text: str, scope: dict,
         mapping_version=str(voice.get("mapping_version") or ""),
         params_strict=bool(strict), legacy_voice_signature=dict(legacy) if legacy else None,
         voice_tier=str(voice.get("tier") or ""),
+        voice_delivery=str(voice_delivery or ""),
+        # 旁白一条音轨跨多镜：镜头局部窗口不能代表整条旁白，保持 None（整段播放
+        # 落点由 `planned_window` 给足，Step04 旁白轨按它排）。
+        speech_window=None,
     )
 
 def _window_of(shot: dict) -> Optional[tuple]:
