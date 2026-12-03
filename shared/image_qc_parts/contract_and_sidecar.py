@@ -1,0 +1,700 @@
+"""图片 QC 契约与 sidecar：版本/指纹、请求快照、身份、状态机与 sidecar 读写.
+
+本模块由 shared/image_qc.py 拆分而来（Q04 无破坏性模块化）。对外符号统一经
+shared.image_qc facade 重新导出；测试仍在 facade 上 monkeypatch，因此本模块内
+对可打桩符号（frame_identity/read_sidecar/qc_state/QC_* 常量）的读取一律走
+`facade` 动态解析，禁止模块级 from-import 绑死。
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+
+from shared.image_qc_parts._facade import facade
+
+
+@dataclass
+class QcIssue:
+    """质检检出的单条问题."""
+
+    category: str
+    description: str
+    severity: str  # "critical" | "warning"
+
+
+@dataclass
+class QcResult:
+    """单图质检结果."""
+
+    has_hallucination: bool
+    issues: list[QcIssue] = field(default_factory=list)
+    ok: bool = False  # False=质检本身失败（超时/无路由/解析失败），非图片问题
+    raw_result: str = ""
+    error: str = ""
+    # v6.53 三层架构产出（第 1/2 层），sidecar 与尝试日志消费
+    person_count: int | None = None
+    answers: dict | None = None
+    # v6.54.1：L1 grounding 原始实体条目（{label, desc, bbox}，bbox 归一 0-1000），
+    # build_repair_plan 据此选 bbox 调 _doodle_refine_first_frame 做局部修复
+    entities: list[dict] | None = None
+    # v6.55 D 方案窄化 B 留痕：high 类关键断言跨 attempt 答案翻转点列表
+    # （[{q, prev, got}]）。**双向留痕**（答对→答错 和 答错→答对 都记）——
+    # 答错→答对让审计看出"上轮 critical 是不是噪声"，对回退式分析更全。
+    # 不进入 build_repair_plan 决策，仅留痕供 qc_log 审计。理论翻转率 <10%，
+    # 出现意味着模型状态异常而非 VLM 噪声
+    unstable_flips: list | None = None
+
+
+# ============================================================================
+# sidecar
+# ============================================================================
+
+def sidecar_path(frame_path: Path) -> Path:
+    """sidecar 路径：<frame_stem>_hallucination.json（与 submit_poll 消费契约一致）."""
+    p = Path(frame_path)
+    return p.with_name(p.stem + "_hallucination.json")
+
+
+# ---------------------------------------------------------------------------
+# QC 生命周期（U4）：结果必须绑定**实际检查过的那张图**
+# ---------------------------------------------------------------------------
+#: 统一状态。下游只认这六个值，has_hallucination 仅作兼容字段。
+QC_STATUSES = ("qc_passed", "qc_rejected", "qc_call_failed", "qc_not_run", "qc_stale", "qc_incomplete")
+
+#: 「结果有效且已终局」——不需要重跑。
+_SETTLED = ("qc_passed", "qc_rejected")
+
+
+def _sha256_file(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
+def frame_identity(frame_path: str | Path) -> dict:
+    """图片身份：内容摘要负责身份，mtime 只作诊断信息."""
+    p = Path(frame_path)
+    try:
+        st = p.stat()
+    except OSError:
+        return {"path": str(p), "exists": False, "sha256": "", "bytes": 0,
+                "mtime": None}
+    return {"path": str(p), "exists": True, "sha256": _sha256_file(p),
+            "bytes": st.st_size,
+            "mtime": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime))}
+
+
+def read_sidecar(frame_path: str | Path) -> dict | None:
+    try:
+        data = json.loads(sidecar_path(Path(frame_path)).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+QC_CONTRACT_VERSION = 3
+QC_PROMPT_VERSION = "2026-11-27.f2"
+REQUEST_SNAPSHOT_SCHEMA = 1
+
+
+def current_qc_rule_version() -> str:
+    """Canonical QC rule & prompt version governing admission validity."""
+    sem = os.getenv("QC_SEMANTICS_CRITICAL", "0").strip()
+    tol = os.getenv("QC_PERSON_TOLERANCE", "0").strip()
+    wc = "1" if facade.QC_WRITE_CRITICAL else "0"
+    return f"c{QC_CONTRACT_VERSION}|p:{facade.QC_PROMPT_VERSION}|sem:{sem}|tol:{tol}|wc:{wc}"
+
+
+def _canon_json(value) -> str:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def request_snapshot_path(frame_path: str | Path) -> Path:
+    """Generation request snapshot sidecar path: <frame_stem>_request.json."""
+    p = Path(frame_path)
+    return p.with_name(p.stem + "_request.json")
+
+
+def normalize_effective_refs(
+    refs: list | None = None,
+    ref_details: list[dict] | None = None,
+) -> list[dict]:
+    """Normalize effective reference assets preserving exact submission order."""
+    if isinstance(ref_details, list) and ref_details:
+        out: list[dict] = []
+        for entry in ref_details:
+            if not isinstance(entry, dict):
+                continue
+            rp = str(entry.get("path") or "").strip()
+            if not rp:
+                continue
+            sha = str(entry.get("sha256") or "").strip() or None
+            if sha is None and Path(rp).is_file():
+                sha = _sha256_file(Path(rp)) or None
+            out.append({
+                "path": rp,
+                "sha256": sha,
+                "kind": str(entry.get("kind") or "ref"),
+                "entity": str(entry.get("entity") or ""),
+            })
+        return out
+    out = []
+    for raw in (refs or []):
+        rp = str(raw or "").strip()
+        if not rp:
+            continue
+        sha = _sha256_file(Path(rp)) if Path(rp).is_file() else None
+        kind = "ref"
+        entity = ""
+        try:
+            from shared.ref_compose import ref_identity
+            ident = ref_identity(rp)
+            kind = str(ident.get("kind") or "ref")
+            entity = str(ident.get("entity") or "")
+        except Exception:
+            pass
+        out.append({
+            "path": rp,
+            "sha256": sha or None,
+            "kind": kind,
+            "entity": entity,
+        })
+    return out
+
+
+def compute_request_snapshot_digests(
+    shot_id,
+    frame_kind: str,
+    kf_index: int | None,
+    prompt: str,
+    effective_refs: list[dict],
+) -> dict[str, str]:
+    """Compute independent prompt_sha256, refs_digest, and request_digest."""
+    prompt_sha = hashlib.sha256(str(prompt or "").encode("utf-8")).hexdigest()
+    norm_refs = [
+        {
+            "path": str(r.get("path") or ""),
+            "sha256": str(r.get("sha256") or "") or None,
+            "kind": str(r.get("kind") or "ref"),
+            "entity": str(r.get("entity") or ""),
+        }
+        for r in (effective_refs or [])
+        if isinstance(r, dict)
+    ]
+    refs_digest = hashlib.sha256(_canon_json(norm_refs).encode("utf-8")).hexdigest()
+    req_digest = hashlib.sha256(_canon_json({
+        "schema": REQUEST_SNAPSHOT_SCHEMA,
+        "shot_id": shot_id,
+        "frame_kind": str(frame_kind or ""),
+        "kf_index": kf_index,
+        "prompt_sha256": prompt_sha,
+        "refs_digest": refs_digest,
+    }).encode("utf-8")).hexdigest()
+    return {
+        "prompt_sha256": prompt_sha,
+        "refs_digest": refs_digest,
+        "request_digest": req_digest,
+    }
+
+
+def write_frame_request_snapshot(
+    frame_path: str | Path,
+    *,
+    shot: dict | None,
+    frame_kind: str,
+    prompt: str,
+    refs: list | None = None,
+    kf_index: int | None = None,
+    model_id: str = "",
+    provider: str = "",
+    operation_id: str = "",
+    ref_details: list[dict] | None = None,
+    extra: dict | None = None,
+) -> Path:
+    """Persist actual generation request + effective references atomically beside the frame."""
+    p = Path(frame_path)
+    snap_path = request_snapshot_path(p)
+    shot_id = shot.get("index") if isinstance(shot, dict) else None
+    eff_refs = normalize_effective_refs(refs, ref_details=ref_details)
+    digests = compute_request_snapshot_digests(shot_id, frame_kind, kf_index, prompt, eff_refs)
+    payload = {
+        "schema_version": REQUEST_SNAPSHOT_SCHEMA,
+        "shot_id": shot_id,
+        "frame_kind": frame_kind,
+        "kf_index": kf_index,
+        "prompt": str(prompt or ""),
+        "effective_refs": eff_refs,
+        "prompt_sha256": digests["prompt_sha256"],
+        "refs_digest": digests["refs_digest"],
+        "request_digest": digests["request_digest"],
+        "model_id": str(model_id or ""),
+        "provider": str(provider or ""),
+        "operation_id": str(operation_id or ""),
+        "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            payload.setdefault(k, v)
+    snap_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = snap_path.with_name(snap_path.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as _f:
+            _f.write(json.dumps(payload, ensure_ascii=False, indent=2))
+        os.replace(tmp, snap_path)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+    return snap_path
+
+
+def read_frame_request_snapshot(frame_path: str | Path) -> dict | None:
+    try:
+        data = json.loads(request_snapshot_path(Path(frame_path)).read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def verify_frame_request_snapshot(
+    frame_path: str | Path,
+    *,
+    shot_id=None,
+    frame_kind: str = "",
+    kf_index: int | None = None,
+    verify_refs: bool = True,
+) -> dict:
+    """Independently load and verify the on-disk request snapshot digest & integrity."""
+    snap_path = request_snapshot_path(Path(frame_path))
+    if not snap_path.is_file():
+        return {"ok": False, "reason": "request_snapshot_missing", "data": None}
+    try:
+        data = json.loads(snap_path.read_text(encoding="utf-8"))
+    except Exception:
+        return {"ok": False, "reason": "request_snapshot_corrupt", "data": None}
+    if not isinstance(data, dict):
+        return {"ok": False, "reason": "request_snapshot_corrupt", "data": None}
+    if "prompt" not in data or not isinstance(data.get("effective_refs"), list):
+        return {"ok": False, "reason": "request_snapshot_incomplete", "data": data}
+    if shot_id is not None and data.get("shot_id") != shot_id:
+        return {"ok": False, "reason": "request_snapshot_shot_mismatch", "data": data}
+    if frame_kind and str(data.get("frame_kind") or "") != frame_kind:
+        return {"ok": False, "reason": "request_snapshot_frame_mismatch", "data": data}
+    if frame_kind == "keyframe" and kf_index is not None and data.get("kf_index") != kf_index:
+        return {"ok": False, "reason": "request_snapshot_kf_mismatch", "data": data}
+
+    recomputed = compute_request_snapshot_digests(
+        data.get("shot_id"),
+        str(data.get("frame_kind") or ""),
+        data.get("kf_index"),
+        str(data.get("prompt") or ""),
+        data.get("effective_refs") or [],
+    )
+    if (
+        str(data.get("prompt_sha256") or "") != recomputed["prompt_sha256"]
+        or str(data.get("refs_digest") or "") != recomputed["refs_digest"]
+        or str(data.get("request_digest") or "") != recomputed["request_digest"]
+    ):
+        return {"ok": False, "reason": "request_snapshot_tampered", "data": data}
+    if verify_refs:
+        for ref_entry in (data.get("effective_refs") or []):
+            if not isinstance(ref_entry, dict):
+                continue
+            rp = str(ref_entry.get("path") or "").strip()
+            expected_ref_sha = str(ref_entry.get("sha256") or "").strip()
+            if not rp or not expected_ref_sha:
+                continue
+            ref_path = Path(rp)
+            if not ref_path.is_file():
+                return {
+                    "ok": False,
+                    "reason": "request_ref_missing",
+                    "ref_path": rp,
+                    "data": data,
+                }
+            actual_ref_sha = _sha256_file(ref_path)
+            if actual_ref_sha != expected_ref_sha:
+                return {
+                    "ok": False,
+                    "reason": "request_ref_changed",
+                    "ref_path": rp,
+                    "expected_sha256": expected_ref_sha,
+                    "actual_sha256": actual_ref_sha,
+                    "data": data,
+                }
+    return {
+        "ok": True,
+        "reason": "",
+        "data": data,
+        **recomputed,
+    }
+
+
+def frame_qc_contract_digest(
+    shot: dict | None,
+    frame_kind: str,
+    characters: list | None = None,
+    kf_index: int | None = None,
+    *,
+    spatial_context: dict | None = None,
+) -> str:
+    """Compute a deterministic content contract digest for (shot, frame_kind, kf_index)."""
+    if not isinstance(shot, dict):
+        return ""
+
+    base_desc = ""
+    if frame_kind == "first_frame":
+        base_desc = str(shot.get("ff_desc") or "").strip()
+    elif frame_kind == "last_frame":
+        base_desc = str(shot.get("lf_desc") or "").strip()
+    elif frame_kind == "keyframe" and kf_index is not None:
+        kfs = shot.get("keyframes") or []
+        if 0 <= kf_index < len(kfs) and isinstance(kfs[kf_index], dict):
+            base_desc = str(kfs[kf_index].get("desc") or "").strip()
+
+    raw_kws = shot.get("core_keywords") or []
+    if isinstance(raw_kws, list):
+        norm_kws = [str(k).strip() for k in raw_kws if str(k or "").strip()]
+    else:
+        norm_kws = [str(raw_kws).strip()] if str(raw_kws or "").strip() else []
+
+    entities_sig = []
+    text_spec_sig: dict = {
+        "mode": "conservative",
+        "allowed_texts": [],
+        "unconstrained_carriers": [],
+    }
+    try:
+        from shared.prompt_facts import extract_frame_text_spec, project_frame_facts
+        proj = project_frame_facts(shot, frame_kind, characters, kf_index=kf_index)
+        for ent in (proj.get("entities") or []):
+            entities_sig.append({
+                "name": ent.get("name"),
+                "character_id": ent.get("character_id"),
+                "identity": ent.get("identity"),
+                "dynamic_bank": ent.get("dynamic_bank"),
+                "current": ent.get("current"),
+            })
+        ts = extract_frame_text_spec(shot, frame_kind, kf_index=kf_index)
+        text_spec_sig = {
+            "mode": str(ts.get("mode") or "conservative"),
+            "allowed_texts": list(ts.get("allowed_texts") or []),
+            "unconstrained_carriers": list(ts.get("unconstrained_carriers") or []),
+        }
+    except Exception:
+        entities_sig = []
+
+    empty_flag = False
+    try:
+        from shared.style_prefix import is_empty_scene
+        empty_flag = bool(is_empty_scene(shot, characters or []))
+    except Exception:
+        empty_flag = False
+
+    payload = {
+        "v": QC_CONTRACT_VERSION,
+        "shot_index": shot.get("index"),
+        "frame_kind": frame_kind,
+        "kf_index": kf_index,
+        "scene": str(shot.get("scene") or "").strip(),
+        "location": str(shot.get("location") or "").strip(),
+        "main_subject": str(shot.get("main_subject") or "").strip(),
+        "core_keywords": norm_kws,
+        "empty_scene": empty_flag,
+        "frame_text_spec": text_spec_sig,
+        "base_desc": base_desc,
+        "entities": entities_sig,
+    }
+    # S05：空间事实与尺寸锚点纳入指纹。仅在存在空间字段/空间上下文时加入，
+    # 旧格式镜头的指纹保持不变（不会因引入本功能全部失效）。
+    from shared.spatial_contract import frame_spatial_facts
+    spatial = frame_spatial_facts(shot, frame_kind, kf_index)
+    if spatial:
+        payload["spatial_facts"] = spatial
+    # 尺寸行只对带空间字段的镜头入指纹：旧格式镜头的文本匹配尺寸不参与指纹，
+    # 否则写侧与读侧是否带上下文不同就会误判失效（旧记录会被冒充无效）。
+    from shared.spatial_contract import _has_spatial_fields
+    if spatial_context is not None and _has_spatial_fields(shot):
+        from shared.spatial_contract import SpatialBindingError
+        from shared.vimax_bridge import _inject_object_size_anchor
+        if frame_kind == "first_frame":
+            fid = "ff"
+        elif frame_kind == "last_frame":
+            fid = "lf"
+        elif frame_kind == "keyframe" and kf_index is not None:
+            fid = f"kf{kf_index}"
+        else:
+            fid = None
+        try:
+            size = (_inject_object_size_anchor(shot, "", spatial_context=spatial_context,
+                                               frame_id=fid) or "").strip("。")
+        except SpatialBindingError as exc:
+            # 绑定非法时把错误本身写进指纹：旧验收必然失效，不会把错误当作无尺寸通过
+            size = f"BINDING_ERROR:{exc}"
+        if size:
+            payload["size_anchor"] = size
+        # 本帧实际绑定空间的参考策略（required / preferred / text_only）入指纹：
+        # 策略变化决定是否必须带参考图，旧的无参考记录因此失效。只取本帧绑定的空间，
+        # 全章其他无关空间的改动不影响本帧。
+        from shared.spatial_contract import bound_space_specs
+        try:
+            policy = [[s["space_id"], s["reference"]]
+                      for s in bound_space_specs(shot, spatial_context, fid)]
+        except SpatialBindingError as exc:
+            policy = f"BINDING_ERROR:{exc}"
+        if policy:
+            payload["reference_policy"] = policy
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def build_qc_frame_meta(
+    shot: dict | None,
+    frame_kind: str,
+    characters: list | None = None,
+    kf_index: int | None = None,
+    *,
+    frame_path: str | Path | None = None,
+    request_snapshot: dict | None = None,
+    spatial_context: dict | None = None,
+) -> dict:
+    """Build canonical triple-binding frame metadata stored in QC sidecars."""
+    shot_id = shot.get("index") if isinstance(shot, dict) else None
+    meta: dict = {
+        "shot_id": shot_id,
+        "frame_kind": frame_kind,
+        "kf_index": kf_index,
+        "rule_version": QC_CONTRACT_VERSION,
+        "qc_rule_version": current_qc_rule_version(),
+        "contract_digest": frame_qc_contract_digest(
+            shot, frame_kind, characters, kf_index=kf_index,
+            spatial_context=spatial_context,
+        ),
+    }
+    if request_snapshot is not None:
+        if isinstance(request_snapshot, dict):
+            recomputed = compute_request_snapshot_digests(
+                shot_id, frame_kind, kf_index,
+                str(request_snapshot.get("prompt") or ""),
+                normalize_effective_refs(
+                    request_snapshot.get("effective_refs") or request_snapshot.get("refs") or []
+                ),
+            )
+            meta.update(recomputed)
+    elif frame_path is not None:
+        ver = verify_frame_request_snapshot(
+            frame_path, shot_id=shot_id, frame_kind=frame_kind, kf_index=kf_index,
+        )
+        if ver.get("ok"):
+            meta["request_digest"] = ver["request_digest"]
+            meta["prompt_sha256"] = ver["prompt_sha256"]
+            meta["refs_digest"] = ver["refs_digest"]
+    return meta
+
+
+def _call_qc_state_compat(frame_path: str | Path, expected_frame: dict | None) -> dict:
+    try:
+        return facade.qc_state(frame_path, expected_frame=expected_frame)
+    except TypeError:
+        return facade.qc_state(frame_path)
+
+
+def qc_state(
+    frame_path: str | Path,
+    *,
+    expected_frame: dict | None = None,
+    require_request_snapshot: bool = False,
+) -> dict:
+    """当前图片的 QC 状态（**三元组绑定**判定结果是否属于这张图、该合同与该生成请求）."""
+    image = facade.frame_identity(frame_path)
+    if not image["exists"]:
+        return {"status": "qc_not_run", "reason": "image_missing",
+                "image": image, "data": None}
+    data = facade.read_sidecar(frame_path)
+    if data is None:
+        return {"status": "qc_not_run", "reason": "no_sidecar",
+                "image": image, "data": None}
+    bound = (data.get("image") or {}) if isinstance(data.get("image"), dict) else {}
+    if not bound.get("sha256"):
+        return {"status": "qc_stale", "reason": "legacy_unbound",
+                "image": image, "data": data}
+    if bound.get("sha256") != image["sha256"]:
+        return {"status": "qc_stale", "reason": "image_changed",
+                "image": image, "data": data}
+    status = str(data.get("status") or "")
+    if status not in QC_STATUSES:
+        return {"status": "qc_stale", "reason": "status_missing",
+                "image": image, "data": data}
+    verdict_detail = str(data.get("verdict_detail") or "")
+    if status == "qc_passed" and verdict_detail == "critical_reject":
+        return {"status": "qc_stale", "reason": "verdict_inconsistent",
+                "image": image, "data": data}
+    if isinstance(expected_frame, dict) and expected_frame:
+        bound_frame = data.get("frame") if isinstance(data.get("frame"), dict) else {}
+        if not bound_frame:
+            return {"status": "qc_stale", "reason": "frame_contract_unbound",
+                    "image": image, "data": data}
+        for key in ("shot_id", "frame_kind", "kf_index", "rule_version", "qc_rule_version", "contract_digest"):
+            if key not in expected_frame:
+                continue
+            exp_val = expected_frame.get(key)
+            if exp_val is None and key != "kf_index":
+                continue
+            if bound_frame.get(key) != exp_val:
+                return {"status": "qc_stale", "reason": f"frame_{key}_mismatch",
+                        "image": image, "data": data}
+    else:
+        bound_frame = data.get("frame") if isinstance(data.get("frame"), dict) else {}
+
+    need_req = bool(require_request_snapshot) or (
+        isinstance(expected_frame, dict) and bool(expected_frame.get("request_digest"))
+    )
+    if need_req and status != "qc_call_failed":
+        exp_sid = expected_frame.get("shot_id") if isinstance(expected_frame, dict) else bound_frame.get("shot_id")
+        exp_fk = str((expected_frame or bound_frame).get("frame_kind") or "")
+        exp_kfi = (expected_frame or bound_frame).get("kf_index")
+        snap_ver = verify_frame_request_snapshot(
+            frame_path, shot_id=exp_sid, frame_kind=exp_fk, kf_index=exp_kfi,
+        )
+        if not snap_ver.get("ok"):
+            snap_reason = str(snap_ver.get("reason") or "request_snapshot_missing")
+            snap_status = "qc_stale" if snap_reason == "request_ref_changed" else "qc_incomplete"
+            return {"status": snap_status, "reason": snap_reason,
+                    "image": image, "data": data}
+        for rkey in ("request_digest", "prompt_sha256", "refs_digest"):
+            bound_rval = str(bound_frame.get(rkey) or "")
+            if not bound_rval:
+                return {"status": "qc_incomplete", "reason": f"frame_{rkey}_unbound",
+                        "image": image, "data": data}
+            if bound_rval != str(snap_ver.get(rkey) or ""):
+                return {"status": "qc_stale", "reason": f"frame_{rkey}_mismatch",
+                        "image": image, "data": data}
+            if isinstance(expected_frame, dict) and expected_frame.get(rkey):
+                if str(expected_frame.get(rkey)) != bound_rval:
+                    return {"status": "qc_stale", "reason": f"expected_{rkey}_mismatch",
+                            "image": image, "data": data}
+
+    return {"status": status, "reason": "", "image": image, "data": data}
+
+
+def should_run_qc(frame_path: Path, *, expected_frame: dict | None = None) -> bool:
+    """是否需要对该帧执行质检：总开关开启 + 结果未绑定到当前图片与契约."""
+    if not facade.QC_ENABLED:
+        return False
+    state = _call_qc_state_compat(frame_path, expected_frame)
+    return state["status"] not in _SETTLED
+
+
+def _emit_qc_event(status: str, frame_path, image: dict, **fields) -> None:
+    from shared import request_events
+    try:
+        request_events.emit(status, kind="image_qc",
+                            frame={"path": str(frame_path),
+                                   "sha256": image.get("sha256", ""),
+                                   "bytes": image.get("bytes", 0)},
+                            **fields)
+    except Exception as _degrade_exc:
+        from shared.degrade import note_degraded as _note_degraded
+        _note_degraded("shared/image_qc.py:_emit_qc_event", _degrade_exc)
+
+
+def write_sidecar(frame_path: Path, result: QcResult, *,
+                  pre_digest: str | None = None,
+                  frame_meta: dict | None = None,
+                  status: str | None = None) -> Path:
+    """写质检 sidecar（兼容旧字段，新增身份/状态/历史）.
+
+    - 写回前**再次**核对图片摘要：与 QC 开始前不同 → 结果记为 qc_stale，
+      不给新图生成有效 PASS；
+    - 调用失败（ok=False）写 qc_call_failed，并保留旧结果的摘要历史；
+    - 原子落盘：写失败不破坏旧 sidecar。
+    """
+    sc = sidecar_path(frame_path)
+    image = facade.frame_identity(frame_path)
+    final_status = status
+    reason = ""
+    if pre_digest and image.get("sha256") and pre_digest != image["sha256"]:
+        final_status = "qc_stale"
+        reason = "image_replaced_during_qc"
+    if final_status is None:
+        if not result.ok:
+            final_status = "qc_call_failed"
+        elif result.has_hallucination:
+            final_status = "qc_rejected"
+        else:
+            final_status = "qc_passed"
+
+    previous = facade.read_sidecar(frame_path)
+    history: list = []
+    if isinstance(previous, dict):
+        history = list(previous.get("history") or [])[-4:]
+        prev_image = previous.get("image") or {}
+        history.append({
+            "status": previous.get("status") or (
+                "qc_passed" if previous.get("has_hallucination") is False else "qc_rejected"),
+            "sha256": prev_image.get("sha256", ""),
+            "at": previous.get("at", ""),
+        })
+
+    issues_data = []
+    for i in result.issues:
+        severity = i.severity
+        if not facade.QC_WRITE_CRITICAL and severity == "critical":
+            severity = "warning"
+        issues_data.append({
+            "category": i.category,
+            "description": i.description,
+            "severity": severity,
+        })
+    if final_status == "qc_rejected":
+        verdict_detail = "critical_reject"
+    elif final_status == "qc_passed":
+        verdict_detail = "warning_only_pass" if issues_data else "clean_pass"
+    else:
+        verdict_detail = final_status
+    data = {
+        # 兼容字段（submit_poll 旧读法仍可读）
+        "has_hallucination": bool(result.has_hallucination),
+        "issues": issues_data,
+        # v2 身份/状态
+        "schema_version": 2,
+        "status": final_status,
+        "verdict_detail": verdict_detail,
+        "status_reason": reason,
+        "image": image,
+        "frame": frame_meta or {},
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "error": str(result.error or "")[:500],
+        "person_count": getattr(result, "person_count", None),
+        "answers": getattr(result, "answers", None),
+        "history": history[-5:],
+    }
+    sc.parent.mkdir(parents=True, exist_ok=True)
+    tmp = sc.with_name(sc.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as _f:
+            _f.write(json.dumps(data, ensure_ascii=False, indent=2))
+        os.replace(tmp, sc)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+    _emit_qc_event(final_status, frame_path, image,
+                   reason=reason or str(result.error or "")[:120],
+                   issues=len(issues_data))
+    return sc

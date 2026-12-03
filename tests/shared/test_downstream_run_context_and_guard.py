@@ -210,7 +210,9 @@ def test_vision_qc_fails_closed_before_http(tmp_path, monkeypatch):
     ("_video_gen/volcengine_provider.py", "video_gen", 'charge_attempt("video_gen")'),
     ("_video_gen/agent_plan_provider.py", "video_gen", 'charge_attempt("video_gen")'),
     ("tts/synthesis_job.py", "tts", 'charge_attempt("tts")'),
-    ("shared/image_qc.py", "vision_qc", 'charge_attempt("vision_qc")'),
+    # Q04：vision QC 实现已拆到 shared/image_qc_parts/vlm_client.py（image_qc.py 为
+    # facade）；断言仍指向**真实发送边界**所在文件，保持"发送前必须登记/记账"的保护强度。
+    ("shared/image_qc_parts/vlm_client.py", "vision_qc", 'charge_attempt("vision_qc")'),
     ("_image_gen/volcengine_provider.py", "image_gen", 'charge_attempt("image_gen")'),
 ])
 def test_send_boundaries_are_wired_to_the_guard(relative, phase, marker):
