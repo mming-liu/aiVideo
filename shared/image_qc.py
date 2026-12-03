@@ -17,19 +17,29 @@ Q04 模块化拆分（无破坏性，2026-12）：本文件保留为薄 facade�
 
 - `contract_and_sidecar`：QcIssue/QcResult、契约版本与指纹、请求快照、图片身份、
   qc_state 状态机、sidecar 读写；
-- `vlm_client`：OpenCode Go 视觉通道、受管会话/HTTP 重试、grounding 实体检测、
-  图片 data URL 与二值问答传输；
+- `vlm_client`：OpenCode Go 视觉通道（单图/多图 data URL）、受管会话/HTTP 重试、
+  grounding 实体检测、二值问答传输；
 - `prompting`：build_qc_prompt、parse_verdict、第 3 层语义 QC 入口；
 - `legacy_rules`：人数/角色复制/动作对账、claim 检查、修复计划、targeted questions；
-- `deterministic_probes`：bbox 几何校验与局部修复选区选择器（零模型纯函数）。
+- `deterministic_probes`：bbox 几何校验与局部修复选区选择器（零模型纯函数）；
+- `compare_v2`：`QC_IMAGE_MODE=compare_v2` 的单次多图对比画布、严格 JSON 判定解析
+  与单次调用入口（legacy 默认路径不受影响）。
+
+Q05 模式开关：`QC_IMAGE_MODE`（默认 `legacy`）。`legacy` = 基线三层单图路径，
+行为与指纹与 bc24b15 逐字节一致；`compare_v2` = 参考图/上游基准帧/待检帧拼成
+一张对比画布后**单次** VLM 调用判定（取代 legacy 的 3 次单图调用）。模式标识写入
+`current_qc_rule_version()`，跨模式旧 sidecar 自动判 qc_stale。未知取值显式
+`ok=False`，不静默回退。
 
 monkeypatch 兼容：tests 仍按名桩化 facade 属性（maybe_qc_sync / _semantic_qc /
-_detect_entities / _ask_yes_no / _opencode_vision_chat / _get_qc_session / should_run_qc /
-write_sidecar / qc_state / frame_identity / read_sidecar / read_frame_request_snapshot /
-build_targeted_questions / build_qc_prompt / build_repair_plan / _ark_image_data_url /
-QC_ENABLED / QC_WRITE_CRITICAL / QC_PROMPT_VERSION / _PERSON_TOLERANCE / os.replace /
-time.sleep 等）。parts 内部对可打桩符号一律经 image_qc_parts._facade 在调用时动态解析，
-禁止模块级 from-import 绑死，否则桩不会生效。
+_detect_entities / _ask_yes_no / _opencode_vision_chat / _opencode_vision_chat_multi /
+_get_qc_session / should_run_qc / write_sidecar / qc_state / frame_identity /
+read_sidecar / read_frame_request_snapshot / build_targeted_questions /
+build_qc_prompt / build_repair_plan / _ark_image_data_url / compare_v2_qc /
+compose_qc_comparison_sheet / QC_ENABLED / QC_WRITE_CRITICAL / QC_PROMPT_VERSION /
+QC_IMAGE_MODE / _PERSON_TOLERANCE / os.replace / time.sleep 等）。parts 内部对
+可打桩符号一律经 image_qc_parts._facade 在调用时动态解析，禁止模块级 from-import
+绑死，否则桩不会生效。
 """
 
 from __future__ import annotations
@@ -77,7 +87,8 @@ def qc_provider() -> str:
 from shared.image_qc_parts.contract_and_sidecar import (  # noqa: F401
     QcIssue, QcResult, sidecar_path, QC_STATUSES, _SETTLED, _sha256_file,
     frame_identity, read_sidecar, QC_CONTRACT_VERSION, QC_PROMPT_VERSION,
-    REQUEST_SNAPSHOT_SCHEMA, current_qc_rule_version, _canon_json,
+    REQUEST_SNAPSHOT_SCHEMA, current_qc_rule_version, QC_IMAGE_MODES,
+    qc_image_mode, _canon_json,
     request_snapshot_path, normalize_effective_refs,
     compute_request_snapshot_digests, write_frame_request_snapshot,
     read_frame_request_snapshot, verify_frame_request_snapshot,
@@ -116,8 +127,14 @@ from shared.image_qc_parts.vlm_client import (  # noqa: F401
     _QC_HTTP_ATTEMPTS_LOCK, _QC_HTTP_ATTEMPTS, reset_qc_http_attempts,
     get_qc_http_attempts, _qc_max_http_attempts, _get_qc_session,
     _mark_qc_session_dirty, _qc_http_retries, _qc_retry_after,
-    _opencode_vision_chat, _vision_chat, _parse_entity_array,
-    _detect_entities, _ark_image_data_url, _ask_yes_no,
+    _opencode_vision_chat, _opencode_vision_chat_multi, _vision_chat,
+    _parse_entity_array, _detect_entities, _ark_image_data_url, _ask_yes_no,
+)
+
+from shared.image_qc_parts.compare_v2 import (  # noqa: F401
+    SHEET_MAX_SIDE, SHEET_TARGET_BORDER_COLOR, SHEET_TMP_PREFIX,
+    DEFAULT_LABEL_TARGET, compose_qc_comparison_sheet,
+    build_compare_v2_prompt, parse_compare_v2_verdict, compare_v2_qc,
 )
 
 # 出站账本接线已随实现迁到 `image_qc_parts/vlm_client.py` 的 `_opencode_vision_chat`
@@ -141,9 +158,14 @@ def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
     任一层调用失败 → ok=False（不写成 clean）。QC_PROVIDER=off → 跳过；
     其余取值（旧的 auto / ark / router）→ ok=False 显式失败。
 
+    Q05 模式路由：`QC_IMAGE_MODE` 默认 legacy → 走上面三层路径（代码路径与结果
+    不变）；compare_v2 → 1 次多图对比调用（见 image_qc_parts/compare_v2.py）；
+    未知取值 → ok=False 显式失败（不静默回退 legacy）。
+
     prompt: 实际生成图片的最终生成 prompt（将作为预期内容拼入 build_qc_prompt
     的质检指令与 JSON 输出协议中）；None 时由 build_qc_prompt 自动读取磁盘快照
-    或 shot["ff_desc_final"]/["lf_desc_final"]）。
+    或 shot["ff_desc_final"]/["lf_desc_final"]）。compare_v2 下作为精简规格的
+    生成提示词节选注入对比判定 prompt。
 
     v6.55 D 方案：第 2 层判定走 _claim_severity 纯函数。
     - reliability 标由 build_claim_checks 出口打定（生成期一次完成）
@@ -166,6 +188,25 @@ def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
         _run_qc = should_run_qc(frame_path)
     if not _run_qc:
         return QcResult(has_hallucination=False, issues=[], ok=True, raw_result="", error="skipped")
+
+    # Q05：QC_IMAGE_MODE 路由（放在 should_run_qc 守卫之后：已结算缓存仍零调用跳过）。
+    # 未知取值先于 provider 显式失败，不静默回退 legacy；compare_v2 的 provider
+    # 门控与下方 legacy 路径同序同语义（off=跳过、旧渠道=ok=False）。
+    _mode = qc_image_mode()
+    if _mode not in QC_IMAGE_MODES:
+        return QcResult(has_hallucination=False, issues=[], ok=False, raw_result="",
+                        error=f"QC_IMAGE_MODE={_mode!r} 不受支持（只支持 legacy / compare_v2）")
+    if _mode == "compare_v2":
+        _provider = qc_provider()
+        if _provider == "off":
+            return QcResult(has_hallucination=False, issues=[], ok=True, raw_result="",
+                            error="QC_PROVIDER=off")
+        if _provider not in QC_PROVIDERS:
+            return QcResult(has_hallucination=False, issues=[], ok=False, raw_result="",
+                            error=f"QC_PROVIDER={_provider!r} 不受支持（只支持 opencode / off）")
+        return compare_v2_qc(frame_path, shot, frame_kind, characters, empty_scene,
+                             prompt, kf_index, spatial_context)
+
     provider = qc_provider()
     if provider == "off":
         return QcResult(has_hallucination=False, issues=[], ok=True, raw_result="",

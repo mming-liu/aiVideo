@@ -130,14 +130,37 @@ def _opencode_vision_chat(frame_path: str | Path, prompt: str) -> str:
     2026-11-14 Step B：429/5xx/瞬态 SSL 断开按 `QC_VISION_HTTP_RETRIES`
     （默认 2）退避重试，优先遵循 `Retry-After`，否则 2s → 5s。客户端/鉴权
     错误（400/401/403/404…）**不重试**——那不是瞬态故障。
+
+    Q05：单图请求委托 `_opencode_vision_chat_multi`（多图通道的 N=1 特例），
+    请求体内容、重试与出站账本与拆分前保持同一协议。
     """
+    return _opencode_vision_chat_multi([frame_path], prompt)
+
+
+def _opencode_vision_chat_multi(frame_paths, prompt: str) -> str:
+    """OpenCode Go 多图视觉通道：同一请求内依次放 N 张图（Q05 compare_v2 复用）.
+
+    - 与单图路径共用受管会话、429/5xx/SSL 受控重试、出站账本与事件协议；
+    - ``messages.content`` = N 个 image_url 块 + 末尾 text 块；N=1 时与拆分前
+      单图请求体完全一致（`_opencode_vision_chat` 委托本函数保证）；
+    - 图片先全部编码为 data URL 再发送（编码失败发生在任何发送记账之前）。
+    """
+    paths = [Path(p) for p in (frame_paths or [])]
+    if not paths:
+        raise RuntimeError("opencode 视觉质检未收到图片路径")
     base = (os.getenv("AGENT_PLAN_TEXT_BASE_URL")
             or os.getenv("AGENT_PLAN_BASE_URL") or "").rstrip("/")
     key = os.getenv("AGENT_PLAN_API_KEY") or ""
     if not base or not key:
         raise RuntimeError(
             "opencode 视觉质检未配置：需要 AGENT_PLAN_TEXT_BASE_URL + AGENT_PLAN_API_KEY")
-    data_url = facade._ark_image_data_url(frame_path)
+    content: list[dict] = [
+        {"type": "image_url", "image_url": {"url": facade._ark_image_data_url(p)}}
+        for p in paths
+    ]
+    content.append({"type": "text", "text": prompt})
+    frame_path = (str(paths[0]) if len(paths) == 1
+                  else ",".join(str(p) for p in paths))
     retries = _qc_http_retries()
     last_err = ""
     # 2026-11-28 O3：一次视觉 QC = 一次逻辑调用；底层尝试在每次发送前单独记账。
@@ -182,10 +205,7 @@ def _opencode_vision_chat(frame_path: str | Path, prompt: str) -> str:
                 headers=headers,
                 json={
                     "model": QC_OPENCODE_MODEL,
-                    "messages": [{"role": "user", "content": [
-                        {"type": "image_url", "image_url": {"url": data_url}},
-                        {"type": "text", "text": prompt},
-                    ]}],
+                    "messages": [{"role": "user", "content": content}],
                     "temperature": 0,
                     "max_tokens": _ARK_MAX_TOKENS,
                     "reasoning_effort": "none",
@@ -194,10 +214,10 @@ def _opencode_vision_chat(frame_path: str | Path, prompt: str) -> str:
             )
             if resp.status_code == 200:
                 data = resp.json()
-                content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
-                if not content:
+                inner = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+                if not inner:
                     raise RuntimeError("opencode 返回空内容")
-                return content
+                return inner
             last_err = f"opencode {resp.status_code}: {resp.text[:200]}"
             if resp.status_code not in _QC_HTTP_RETRY_STATUS or attempt >= retries:
                 raise RuntimeError(last_err)

@@ -1,0 +1,621 @@
+# -*- coding: utf-8 -*-
+"""Q05：图片 QC `QC_IMAGE_MODE=compare_v2` 单次多图对比模式（全桩化 VLM，零真实调用）.
+
+覆盖验收点：
+- compare_v2 每次 maybe_qc_sync 严格 1 次 VLM 调用（legacy 同场景 3 次，降耗 66%）；
+- 对比画布尺寸/长边上限、参考与 TARGET 区域、TARGET 高亮边框、无临时文件泄漏；
+- scale_and_space_match / text_watermark_clean / 人数不符 → critical；
+- 非法 JSON / 字段缺失 / 类型非法 → ok=False 且 sidecar 非 qc_passed（qc_call_failed）；
+- legacy 通过 sidecar 切 compare_v2 → qc_state == qc_stale；切回 legacy 指纹与基线公式
+  逐字节一致；
+- 未知 QC_IMAGE_MODE → ok=False 且零 VLM 调用。
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+from pathlib import Path
+
+import pytest
+from PIL import Image
+
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+from shared import image_qc as iq  # noqa: E402
+
+_W, _H = 120, 90
+
+
+# ============================================================================
+# 夹具
+# ============================================================================
+
+def _png(path: Path, color=(120, 90, 60), size=(320, 240)) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", size, color).save(path)
+    return path
+
+
+def _chars() -> list[dict]:
+    return [
+        {"identifier": "甲", "static_features": "青衣", "dynamic_features": "持桨"},
+        {"identifier": "乙", "static_features": "白衣"},
+    ]
+
+
+def _shot(index: int = 2) -> dict:
+    return {
+        "index": index,
+        "scene": "湖面",
+        "main_subject": "甲",
+        "ff_desc": "甲站在船头，右手持桨。",
+        "lf_desc": "甲蹲在船尾。",
+        "core_keywords": ["船", "桨"],
+        "frame_layouts": {
+            "ff": [
+                {"name": "甲", "on_screen": True, "position": "画左",
+                 "props": ["桨"], "gaze_target": "画右"},
+                {"name": "乙", "on_screen": False, "position": "画外"},
+            ],
+            "lf": [{"name": "甲", "on_screen": True, "position": "船尾"}],
+            "kfs": [],
+        },
+        "char_layout": [{"name": "甲", "position": "画左"}],
+    }
+
+
+def _frame(tmp_path: Path, index: int = 2, kind: str = "first_frame") -> Path:
+    filename = "first_frame.png" if kind == "first_frame" else "last_frame.png"
+    return _png(tmp_path / "shots" / str(index) / filename)
+
+
+def _pass_payload(person_count: int = 1) -> dict:
+    return {
+        "person_count_target": person_count,
+        "identity_match": {"pass": True, "reason": ""},
+        "scale_and_space_match": {"pass": True, "reason": ""},
+        "action_and_props_match": {"pass": True, "reason": ""},
+        "text_watermark_clean": {"pass": True, "reason": ""},
+        "anatomy_severe_defect": {"pass": True, "reason": ""},
+    }
+
+
+def _pass_json(person_count: int = 1) -> str:
+    return json.dumps(_pass_payload(person_count), ensure_ascii=False)
+
+
+def _set_compare_mode(monkeypatch) -> None:
+    monkeypatch.setenv("QC_PROVIDER", "opencode")
+    monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
+    # 本机 .env 可能设了 QC_PERSON_TOLERANCE=1（见 test_frame_prompt_v652 同款处理）；
+    # 人数断言用例显式钉 0，避免读数随环境漂移。
+    monkeypatch.setattr(iq, "_PERSON_TOLERANCE", 0)
+
+
+def _sheet_leftovers() -> list[Path]:
+    return sorted(Path(tempfile.gettempdir()).glob(iq.SHEET_TMP_PREFIX + "*"))
+
+
+def _clean_sheet_leftovers() -> None:
+    for path in _sheet_leftovers():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def _count_near(img: Image.Image, color, tolerance: int = 45) -> int:
+    raw = img.tobytes()
+    hits = 0
+    for idx in range(0, len(raw), 3):
+        if (abs(raw[idx] - color[0]) <= tolerance
+                and abs(raw[idx + 1] - color[1]) <= tolerance
+                and abs(raw[idx + 2] - color[2]) <= tolerance):
+            hits += 1
+    return hits
+
+
+# ============================================================================
+# 1) 单次调用：compare_v2 = 1 次 vs legacy = 3 次
+# ============================================================================
+
+def test_compare_v2_uses_one_vlm_call_while_legacy_uses_three(tmp_path, monkeypatch):
+    """compare_v2 严格 1 次 VLM；同场景 legacy 走满 3 层单图调用。"""
+    monkeypatch.setenv("QC_PROVIDER", "opencode")
+    monkeypatch.setattr(iq, "QC_ENABLED", True)
+    _clean_sheet_leftovers()
+    shot = _shot(2)
+    chars = _chars()
+
+    # ── compare_v2：带参考图+上游基准帧，1 次调用 ──
+    monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
+    frame_cmp = _frame(tmp_path, 2)
+    ref_color = (20, 180, 60)
+    prev_color = (210, 190, 30)
+    ref = _png(tmp_path / "ref_char.png", ref_color, (120, 160))
+    _png(tmp_path / "shots" / "1" / "last_frame.png", prev_color, (140, 120))
+    iq.write_frame_request_snapshot(
+        frame_cmp, shot=shot, frame_kind="first_frame",
+        prompt="[中景] 甲站在船头，右手持桨。", refs=[str(ref)])
+
+    cmp_calls: list[dict] = []
+
+    def _cmp_chat(path, prompt):
+        sheet_path = Path(path)
+        assert sheet_path.is_file(), "对比画布必须在 VLM 调用时存在"
+        with Image.open(sheet_path) as sheet:
+            img = sheet.convert("RGB")
+            cmp_calls.append({
+                "path": str(sheet_path),
+                "prompt": prompt,
+                "size": img.size,
+                "ref_pixels": _count_near(img, ref_color),
+                "prev_pixels": _count_near(img, prev_color),
+                "border_pixels": _count_near(img, iq.SHEET_TARGET_BORDER_COLOR),
+            })
+        return _pass_json(1)
+
+    monkeypatch.setattr(iq, "_opencode_vision_chat", _cmp_chat)
+    res_cmp = iq.maybe_qc_sync(frame_cmp, shot, "first_frame", chars)
+    assert res_cmp.ok is True
+    assert res_cmp.has_hallucination is False
+    assert res_cmp.person_count == 1
+    assert len(cmp_calls) == 1, f"compare_v2 必须严格 1 次 VLM 调用，实际 {len(cmp_calls)}"
+    call = cmp_calls[0]
+    assert max(call["size"]) <= iq.SHEET_MAX_SIDE
+    # 对比图含参考区（请求快照 effective_refs）与上游基准帧（上镜 lf）
+    assert call["ref_pixels"] > 200, call
+    assert call["prev_pixels"] > 200, call
+    assert call["border_pixels"] > 200, call
+    # 判定 prompt 含严格 JSON 协议与忽略口径
+    for marker in ("TARGET", "person_count_target", "identity_match",
+                   "scale_and_space_match", "text_watermark_clean", "忽略"):
+        assert marker in call["prompt"], marker
+    assert "甲" in call["prompt"] and "乙" in call["prompt"]
+    # 画布用完即删：无临时文件残留
+    assert not Path(call["path"]).exists()
+    assert _sheet_leftovers() == []
+
+    # ── legacy 同场景：3 次单图调用（语义 / 实体 / 二值问答）──
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
+    frame_legacy = _frame(tmp_path, 2, kind="last_frame")
+    legacy_calls: list[str] = []
+
+    def _legacy_chat(path, prompt):
+        legacy_calls.append(prompt)
+        if "Detect every distinct person" in prompt:
+            return json.dumps(
+                [{"label": "person", "desc": "person in dark robe",
+                  "bbox": [10, 20, 300, 400]}], ensure_ascii=False)
+        if "Answer these questions about the image" in prompt:
+            numbered = [ln for ln in prompt.splitlines()
+                        if ln.strip() and ln.strip()[0].isdigit()]
+            return "\n".join(f"{i}: yes" for i in range(1, len(numbered) + 1))
+        return '{"has_hallucination": false, "has_unwanted_text": false, "issues": []}'
+
+    monkeypatch.setattr(iq, "_opencode_vision_chat", _legacy_chat)
+    res_legacy = iq.maybe_qc_sync(frame_legacy, shot, "last_frame", chars)
+    assert res_legacy.ok is True
+    assert len(legacy_calls) == 3, f"legacy 应 3 次单图调用，实际 {len(legacy_calls)}"
+    assert len(cmp_calls) == 1
+    assert len(legacy_calls) == 3 * len(cmp_calls)
+
+
+# ============================================================================
+# 2) critical 映射：scale / 文字水印 / 人数不符
+# ============================================================================
+
+@pytest.mark.parametrize("field,reason", [
+    ("identity_match", "TARGET 角色发色与参考图明显不一致"),
+    ("scale_and_space_match", "载具明显缩水，船体比例畸变"),
+    ("action_and_props_match", "应持桨却双手空着，动作与规格不符"),
+    ("text_watermark_clean", "天空出现非剧情书法标题"),
+    ("anatomy_severe_defect", "手臂结构明显错乱融合"),
+])
+def test_compare_v2_failed_check_maps_to_critical_issue(tmp_path, monkeypatch, field, reason):
+    _set_compare_mode(monkeypatch)
+    payload = _pass_payload(1)
+    payload[field] = {"pass": False, "reason": reason}
+    monkeypatch.setattr(iq, "_opencode_vision_chat",
+                        lambda path, prompt: json.dumps(payload, ensure_ascii=False))
+    frame = _frame(tmp_path)
+    res = iq.maybe_qc_sync(frame, _shot(), "first_frame", _chars())
+
+    assert res.ok is True
+    assert res.has_hallucination is True
+    critical = [i for i in res.issues if i.severity == "critical"]
+    assert critical, res.issues
+    assert any(field in i.description and reason in i.description for i in critical)
+    assert not _sheet_leftovers()
+
+
+def test_compare_v2_person_count_mismatch_is_critical(tmp_path, monkeypatch):
+    """人数断言由代码确定性比对（期望 1 人，模型报告 4 人 → critical extra_person）。"""
+    _set_compare_mode(monkeypatch)
+    monkeypatch.setattr(iq, "_opencode_vision_chat",
+                        lambda path, prompt: _pass_json(person_count=4))
+    frame = _frame(tmp_path)
+    res = iq.maybe_qc_sync(frame, _shot(), "first_frame", _chars())
+
+    assert res.ok is True
+    assert res.has_hallucination is True
+    counts = [i for i in res.issues if i.category == "extra_person"]
+    assert counts and counts[0].severity == "critical"
+    assert "4" in counts[0].description and "1" in counts[0].description
+
+
+def test_compare_v2_clean_pass_has_no_issues(tmp_path, monkeypatch):
+    _set_compare_mode(monkeypatch)
+    monkeypatch.setattr(iq, "_opencode_vision_chat",
+                        lambda path, prompt: _pass_json(1))
+    frame = _frame(tmp_path)
+    shot = _shot()
+    chars = _chars()
+    res = iq.maybe_qc_sync(frame, shot, "first_frame", chars)
+    assert res.ok is True
+    assert res.has_hallucination is False
+    assert res.issues == []
+    assert res.person_count == 1
+
+    # compare_v2 通过结果走真实 sidecar 入口 → qc_passed，且与 compare_v2 指纹绑定
+    meta = iq.build_qc_frame_meta(shot, "first_frame", chars, frame_path=frame)
+    assert meta["qc_rule_version"].endswith("|mode:compare_v2")
+    iq.write_sidecar(frame, res, frame_meta=meta)
+    state = iq.qc_state(frame, expected_frame=meta)
+    assert state["status"] == "qc_passed"
+    assert iq.should_run_qc(frame, expected_frame=meta) is False
+
+
+def test_parse_compare_v2_verdict_accepts_fenced_json_and_checks_count(monkeypatch):
+    """模型偶尔返回 ```json 围栏：有效 JSON 仍应被接受；人数不符由代码判 critical。"""
+    monkeypatch.setattr(iq, "_PERSON_TOLERANCE", 0)
+    fenced = "```json\n" + _pass_json(person_count=2) + "\n```"
+    ok = iq.parse_compare_v2_verdict(fenced, expected_count=2)
+    assert ok.ok is True
+    assert ok.has_hallucination is False
+    assert ok.person_count == 2
+
+    mismatch = iq.parse_compare_v2_verdict(fenced, expected_count=3)
+    assert mismatch.ok is True
+    assert mismatch.has_hallucination is True
+    assert any(i.category == "extra_person" and i.severity == "critical"
+               for i in mismatch.issues)
+
+
+def test_compare_v2_last_frame_uses_same_shot_first_frame_as_prev(tmp_path, monkeypatch):
+    """lf 的「上游基准帧」必须是本镜 ff（存在才加），验证其确实进入对比画布。"""
+    _set_compare_mode(monkeypatch)
+    ff_color = (20, 180, 60)
+    _png(tmp_path / "shots" / "2" / "first_frame.png", ff_color, (140, 160))
+    frame_lf = _frame(tmp_path, 2, kind="last_frame")
+    captured: dict = {}
+
+    def _chat(path, prompt):
+        with Image.open(path) as sheet:
+            img = sheet.convert("RGB")
+            captured["ff_pixels"] = _count_near(img, ff_color)
+        return _pass_json(1)
+
+    monkeypatch.setattr(iq, "_opencode_vision_chat", _chat)
+    res = iq.maybe_qc_sync(frame_lf, _shot(2), "last_frame", _chars())
+    assert res.ok is True
+    assert captured["ff_pixels"] > 200, captured
+    assert not _sheet_leftovers()
+
+
+def test_compare_v2_empty_scene_expects_zero_persons(tmp_path, monkeypatch):
+    """空镜：期望人数 0；模型报告 1 人 → critical（不因空镜规格缺失而放行）。"""
+    _set_compare_mode(monkeypatch)
+    monkeypatch.setattr(iq, "_opencode_vision_chat",
+                        lambda path, prompt: _pass_json(person_count=1))
+    frame = _frame(tmp_path)
+    res = iq.maybe_qc_sync(frame, _shot(), "first_frame", _chars(), empty_scene=True)
+    assert res.ok is True
+    assert res.has_hallucination is True
+    assert any(i.category == "extra_person" for i in res.issues)
+
+    monkeypatch.setattr(iq, "_opencode_vision_chat",
+                        lambda path, prompt: _pass_json(person_count=0))
+    frame2 = _png(tmp_path / "shots" / "5" / "first_frame.png", (100, 100, 100), (64, 64))
+    res_clean = iq.maybe_qc_sync(frame2, _shot(5), "first_frame", _chars(), empty_scene=True)
+    assert res_clean.ok is True
+    assert res_clean.has_hallucination is False
+
+
+# ============================================================================
+# 3) 解析失败 → ok=False，且绝不写 qc_passed sidecar
+# ============================================================================
+
+def _bad_payloads() -> list[str]:
+    missing_field = _pass_payload(1)
+    missing_field.pop("anatomy_severe_defect")
+    bad_type = _pass_payload(1)
+    bad_type["identity_match"] = {"pass": "yes", "reason": ""}
+    bad_count = _pass_payload(1)
+    bad_count["person_count_target"] = "两位"
+    return [
+        "这不是 JSON",
+        json.dumps(missing_field, ensure_ascii=False),
+        json.dumps(bad_type, ensure_ascii=False),
+        json.dumps(bad_count, ensure_ascii=False),
+    ]
+
+
+@pytest.mark.parametrize("bad_raw", _bad_payloads())
+def test_compare_v2_parse_failure_is_explicit_failure_and_never_passed(
+        tmp_path, monkeypatch, bad_raw):
+    _set_compare_mode(monkeypatch)
+    monkeypatch.setattr(iq, "_opencode_vision_chat", lambda path, prompt: bad_raw)
+    frame = _frame(tmp_path)
+    shot = _shot()
+    chars = _chars()
+
+    res = iq.maybe_qc_sync(frame, shot, "first_frame", chars)
+    assert res.ok is False
+    assert res.has_hallucination is False
+    assert "compare_v2" in res.error
+
+    # 走真实 sidecar 入口：失败结果只能落 qc_call_failed，不得冒充 qc_passed
+    meta = iq.build_qc_frame_meta(shot, "first_frame", chars, frame_path=frame)
+    iq.write_sidecar(frame, res, frame_meta=meta)
+    state = iq.qc_state(frame, expected_frame=meta)
+    assert state["status"] == "qc_call_failed"
+    assert state["status"] != "qc_passed"
+    assert iq.should_run_qc(frame, expected_frame=meta) is True
+    assert not _sheet_leftovers()
+
+
+def test_compare_v2_vlm_exception_is_soft_failure_without_leak(tmp_path, monkeypatch):
+    _set_compare_mode(monkeypatch)
+    captured: list[str] = []
+
+    def _boom(path, prompt):
+        captured.append(str(path))
+        raise RuntimeError("socket closed")
+
+    monkeypatch.setattr(iq, "_opencode_vision_chat", _boom)
+    frame = _frame(tmp_path)
+    res = iq.maybe_qc_sync(frame, _shot(), "first_frame", _chars())
+
+    assert res.ok is False
+    assert "compare_v2" in res.error and "socket closed" in res.error
+    assert captured and not Path(captured[0]).exists()
+    assert not _sheet_leftovers()
+
+
+def test_compare_v2_does_not_fall_back_to_legacy_layers(tmp_path, monkeypatch):
+    """compare_v2 成功路径不得再触 legacy 三层（_semantic_qc/_detect_entities/_ask_yes_no）。"""
+    _set_compare_mode(monkeypatch)
+
+    def _legacy_layer_called(*args, **kwargs):
+        raise AssertionError("compare_v2 不得调用 legacy 三层")
+
+    monkeypatch.setattr(iq, "_semantic_qc", _legacy_layer_called)
+    monkeypatch.setattr(iq, "_detect_entities", _legacy_layer_called)
+    monkeypatch.setattr(iq, "_ask_yes_no", _legacy_layer_called)
+    monkeypatch.setattr(iq, "_opencode_vision_chat", lambda path, prompt: _pass_json(1))
+
+    frame = _frame(tmp_path)
+    res = iq.maybe_qc_sync(frame, _shot(), "first_frame", _chars())
+    assert res.ok is True and res.has_hallucination is False
+
+
+# ============================================================================
+# 4) 模式切换 → qc_state stale；legacy 指纹逐字节不变
+# ============================================================================
+
+def test_mode_switch_invalidates_sidecar_both_ways(tmp_path, monkeypatch):
+    monkeypatch.setenv("QC_PROVIDER", "opencode")
+    monkeypatch.delenv("QC_IMAGE_MODE", raising=False)
+
+    legacy_fp = iq.current_qc_rule_version()
+    sem = os.getenv("QC_SEMANTICS_CRITICAL", "0").strip()
+    tol = os.getenv("QC_PERSON_TOLERANCE", "0").strip()
+    wc = "1" if iq.QC_WRITE_CRITICAL else "0"
+    assert legacy_fp == (
+        f"c{iq.QC_CONTRACT_VERSION}|p:{iq.QC_PROMPT_VERSION}|"
+        f"sem:{sem}|tol:{tol}|wc:{wc}"), "legacy 指纹必须与基线公式逐字节一致"
+    assert "mode:" not in legacy_fp
+    assert iq.qc_image_mode() == "legacy"
+
+    shot = _shot()
+    chars = _chars()
+    frame = _frame(tmp_path)
+    meta_legacy = iq.build_qc_frame_meta(shot, "first_frame", chars, frame_path=frame)
+    assert meta_legacy["qc_rule_version"] == legacy_fp
+    iq.write_sidecar(frame, iq.QcResult(has_hallucination=False, issues=[], ok=True),
+                     frame_meta=meta_legacy)
+    assert iq.qc_state(frame, expected_frame=meta_legacy)["status"] == "qc_passed"
+
+    # 切到 compare_v2：指纹带模式标识，旧通过 sidecar 必须 qc_stale
+    monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
+    cmp_fp = iq.current_qc_rule_version()
+    assert cmp_fp == legacy_fp + "|mode:compare_v2"
+    meta_cmp = iq.build_qc_frame_meta(shot, "first_frame", chars, frame_path=frame)
+    assert meta_cmp["qc_rule_version"] == cmp_fp
+    assert meta_cmp["qc_rule_version"] != meta_legacy["qc_rule_version"]
+    state = iq.qc_state(frame, expected_frame=meta_cmp)
+    assert state["status"] == "qc_stale"
+    assert state["reason"] == "frame_qc_rule_version_mismatch"
+    assert iq.should_run_qc(frame, expected_frame=meta_cmp) is True
+
+    # 切回 legacy：指纹恢复基线值，旧通过 sidecar 重新有效（不冒充、不误废）
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
+    assert iq.current_qc_rule_version() == legacy_fp
+    assert iq.qc_state(frame, expected_frame=meta_legacy)["status"] == "qc_passed"
+    assert iq.qc_state(frame, expected_frame=meta_cmp)["status"] == "qc_stale"
+
+
+# ============================================================================
+# 5) 未知模式 / provider 门控
+# ============================================================================
+
+def test_unknown_image_mode_fails_explicitly_without_vlm_call(tmp_path, monkeypatch):
+    monkeypatch.setenv("QC_PROVIDER", "opencode")
+    monkeypatch.setenv("QC_IMAGE_MODE", "compare_v3")
+    calls: list[int] = []
+    monkeypatch.setattr(iq, "_opencode_vision_chat",
+                        lambda *a, **k: calls.append(1) or _pass_json(1))
+    frame = _frame(tmp_path)
+    res = iq.maybe_qc_sync(frame, _shot(), "first_frame", _chars())
+
+    assert res.ok is False
+    assert "QC_IMAGE_MODE" in res.error and "compare_v3" in res.error
+    assert calls == []
+    assert not _sheet_leftovers()
+
+
+def test_compare_v2_honours_provider_off(tmp_path, monkeypatch):
+    monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
+    monkeypatch.setenv("QC_PROVIDER", "off")
+    monkeypatch.setattr(iq, "_opencode_vision_chat",
+                        lambda *a, **k: (_ for _ in ()).throw(AssertionError("不得调用")))
+    frame = _frame(tmp_path)
+    res = iq.maybe_qc_sync(frame, _shot(), "first_frame", _chars())
+    assert res.ok is True
+    assert res.error == "QC_PROVIDER=off"
+
+
+# ============================================================================
+# 6) 对比画布构造：尺寸/长边/标签/边框/缺图容忍/无泄漏
+# ============================================================================
+
+def test_compose_sheet_panels_target_border_and_labels(tmp_path):
+    _clean_sheet_leftovers()
+    target_color = (200, 30, 30)
+    ref1_color = (20, 180, 60)
+    ref2_color = (30, 40, 200)
+    prev_color = (210, 190, 30)
+    target = _png(tmp_path / "shots" / "2" / "first_frame.png", target_color, (400, 300))
+    ref1 = _png(tmp_path / "ref1.png", ref1_color, (100, 150))
+    ref2 = _png(tmp_path / "ref2.png", ref2_color, (150, 100))
+    prev = _png(tmp_path / "shots" / "1" / "last_frame.png", prev_color, (120, 160))
+
+    sheet_path = iq.compose_qc_comparison_sheet(
+        target, ref_paths=[str(ref1), str(ref2)], prev_frame_path=prev,
+        labels=["参考甲", "参考乙", "上游基准", "TARGET"])
+    try:
+        assert sheet_path.is_file()
+        with Image.open(sheet_path) as sheet:
+            img = sheet.convert("RGB")
+            assert max(img.size) <= iq.SHEET_MAX_SIDE
+            # 四个来源各成一格（参考区 + 上游 + TARGET）
+            for color in (ref1_color, ref2_color, prev_color, target_color):
+                assert _count_near(img, color) > 200, color
+            # TARGET 高亮边框
+            assert _count_near(img, iq.SHEET_TARGET_BORDER_COLOR) > 200
+            # 顶部标签文字有墨迹（近黑像素）
+            band = img.crop((0, 0, img.width, min(44, img.height)))
+            band_raw = band.tobytes()
+            dark = sum(1 for idx in range(0, len(band_raw), 3)
+                       if max(band_raw[idx], band_raw[idx + 1], band_raw[idx + 2]) < 100)
+            assert dark > 100, f"标签区文字墨迹过少: {dark}"
+    finally:
+        sheet_path.unlink(missing_ok=True)
+    assert not sheet_path.exists()
+    assert _sheet_leftovers() == []
+
+
+def test_compose_sheet_clamps_long_side_for_large_frame(tmp_path):
+    huge = _png(tmp_path / "huge.png", (10, 120, 90), (3000, 2000))
+    sheet_path = iq.compose_qc_comparison_sheet(huge)
+    try:
+        with Image.open(sheet_path) as sheet:
+            assert max(sheet.size) <= iq.SHEET_MAX_SIDE
+            assert min(sheet.size) > 1
+    finally:
+        sheet_path.unlink(missing_ok=True)
+
+
+def test_compose_sheet_tolerates_missing_refs(tmp_path):
+    target = _png(tmp_path / "target.png", (120, 90, 60), (320, 240))
+    sheet_path = iq.compose_qc_comparison_sheet(
+        target,
+        ref_paths=[str(tmp_path / "missing_ref.png")],
+        prev_frame_path=tmp_path / "missing_prev.png")
+    try:
+        assert sheet_path.is_file()
+        with Image.open(sheet_path) as sheet:
+            assert max(sheet.size) <= iq.SHEET_MAX_SIDE
+    finally:
+        sheet_path.unlink(missing_ok=True)
+
+
+# ============================================================================
+# 7) 视觉通道多图 data URL 能力（单图请求协议不变）
+# ============================================================================
+
+class _OkVisionSession:
+    """记录 post 请求的受管会话替身（零网络）."""
+
+    def __init__(self, calls: list):
+        self.calls = calls
+
+    def post(self, url, **kwargs):
+        self.calls.append({"url": url, "kwargs": kwargs})
+
+        class _Resp:
+            status_code = 200
+            headers = {}
+            text = ""
+
+            def json(self):
+                return {"choices": [{"message": {"content": "OK"}}]}
+
+            def close(self):
+                pass
+
+        return _Resp()
+
+    def close(self):
+        pass
+
+
+def _patch_vision_transport(monkeypatch):
+    monkeypatch.setenv("AGENT_PLAN_TEXT_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("AGENT_PLAN_API_KEY", "test-key")
+    monkeypatch.setenv("QC_VISION_HTTP_RETRIES", "0")
+    calls: list[dict] = []
+    monkeypatch.setattr(iq, "_get_qc_session", lambda: _OkVisionSession(calls))
+    monkeypatch.setattr(
+        iq, "_ark_image_data_url",
+        lambda path: "data:image/jpeg;base64," + Path(path).name)
+    return calls
+
+
+def _content_of(call: dict) -> list[dict]:
+    return call["kwargs"]["json"]["messages"][0]["content"]
+
+
+def test_multi_image_channel_sends_n_images_in_one_request(monkeypatch):
+    calls = _patch_vision_transport(monkeypatch)
+    out = iq._opencode_vision_chat_multi(["a.png", "b.png", "c.png"], "多图对比提示")
+
+    assert out == "OK"
+    assert len(calls) == 1, "多图必须在同一请求内发送（1 次逻辑调用）"
+    content = _content_of(calls[0])
+    assert [c["type"] for c in content] == ["image_url", "image_url", "image_url", "text"]
+    assert [c["image_url"]["url"] for c in content[:3]] == [
+        "data:image/jpeg;base64,a.png",
+        "data:image/jpeg;base64,b.png",
+        "data:image/jpeg;base64,c.png",
+    ]
+    assert content[-1]["text"] == "多图对比提示"
+
+
+def test_single_image_channel_protocol_keeps_one_image_block(monkeypatch):
+    """单图入口委托多图通道后，请求体仍是「1 个 image_url + 1 个 text」（行为不变）."""
+    calls = _patch_vision_transport(monkeypatch)
+    out = iq._opencode_vision_chat("only.png", "单图提示")
+
+    assert out == "OK"
+    assert len(calls) == 1
+    content = _content_of(calls[0])
+    assert [c["type"] for c in content] == ["image_url", "text"]
+    assert content[0]["image_url"]["url"] == "data:image/jpeg;base64,only.png"
+    assert content[1]["text"] == "单图提示"
+
