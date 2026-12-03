@@ -3996,6 +3996,47 @@ async def _gen_keyframes_async(
 # 单独镜头帧生成（供 submit_ poll. py 调用）
 # ---------------------------------------------------------------------------
 
+def _precheck_generated_frames(ff_path, lf_path, *, shot_index=None) -> dict | None:
+    """Q01（2026-12-03）：首尾帧生成后的 0 元雷同预检（只读、不阻断）.
+
+    此前 ff/lf 雷同要拖到 Step02b 提交视频前才由 ``shared.frame_precheck``
+    发现；这里在 Step02a 生成完两帧后立刻复用**同一判据**（阈值与告警结构
+    单一权威在 ``shared.frame_precheck``，不另立一套），把
+    ``near_duplicate_ff_lf``（结构相关高、但像素差已过 MAD 门槛）提前暴露在
+    诊断字段与 step02 日志里。是否改用 ``first_only`` / 重做动作差由人工或
+    上游策略决定；本函数**不抛异常、不改生成流程**。
+
+    Returns:
+        预检结果 dict（含 ``warnings``/``structure``）或 ``None``（缺帧/不可用）。
+    """
+    if not ff_path or not lf_path:
+        return None
+    from pathlib import Path as _Path
+
+    if not _Path(ff_path).is_file() or not _Path(lf_path).is_file():
+        return None
+    try:
+        from shared import frame_precheck as _fpc
+        result = _fpc.precheck_pair(ff_path, lf_path)
+    except Exception as exc:  # noqa: BLE001 - 预检失败=未验证，不阻断出图
+        try:
+            from shared.degrade import note_degraded as _note_degraded
+            _note_degraded("shared/vimax_bridge.py:_precheck_generated_frames", exc)
+        except Exception:
+            pass
+        return {"verdict": "unavailable", "error": f"{type(exc).__name__}: {exc}"}
+    near = [w for w in (result.get("warnings") or [])
+            if isinstance(w, dict) and w.get("code") == "near_duplicate_ff_lf"]
+    if near:
+        _bridge_log(
+            "  [Shot %s] 首尾帧预检：结构雷同 corr=%s（recommended_mode=%s）"
+            % (shot_index, near[0].get("corr"), near[0].get("recommended_mode")))
+    elif result.get("verdict") == "blocked":
+        _bridge_log("  [Shot %s] 首尾帧预检 blocked: %s"
+                    % (shot_index, result.get("code")))
+    return result
+
+
 async def gen_shot_frames(
     shot: dict,
     shots_dir: Path,
@@ -4112,6 +4153,16 @@ async def gen_shot_frames(
     else:
         lf_path_str = None
     ff_["lf_path"] = lf_path_str
+
+    # Q01（2026-12-03）：首尾帧刚生成完就做 0 元雷同预检（只读、不阻断既有流程）。
+    # 诊断字段随返回值给上层；Step02b 提交前仍会按同一判据预检并记账，这里只是
+    # 把可见时间点提前到 Step02a，避免"生成完才发现首尾帧几乎静止"的返工。
+    _ff_for_precheck = (ff_["ff_path"]
+                        or (str(ff_path) if ff_path.is_file() else None))
+    _frame_precheck = _precheck_generated_frames(
+        _ff_for_precheck, ff_["lf_path"], shot_index=idx)
+    if _frame_precheck is not None:
+        ff_["frame_precheck"] = _frame_precheck
 
     # 中间关键帧 generation（多关键帧叙事模式）
     # 模式B时跳过中间关键帧生成（已用尾帧接续替代关键帧锚定）

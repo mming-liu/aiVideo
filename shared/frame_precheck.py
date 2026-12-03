@@ -12,6 +12,15 @@
   可能是几乎静止的首尾帧；是否可接受由评审决定，不在代码层硬拒）；
 - 尺寸不同 → warning（图片模型/后处理可能改过画幅，差异仍可比较）。
 
+Q01（2026-12-03）补充：MAD 只量"灰度差多少"，量不出"两张图是不是同一个构图"。
+局部微调 3%–5% 的像素时 MAD 可 > 0.01 被放行，但结构几乎相同（首尾帧雷同）。
+新增纯确定性 :func:`structure_correlation`（32×32 灰度皮尔逊相关）：
+
+- ``comparable=False``：纯色/无方差图像（如全黑背景）或解码失败——**不据此宣称雷同**；
+- ``corr ≥ NEAR_DUPLICATE_CORR_THRESHOLD``（默认 0.94，``FRAME_PRECHECK_CORR_THRESHOLD``
+  可覆盖）→ 追加 warning ``near_duplicate_ff_lf`` + ``recommended_mode="first_only"``。
+  这是**建议**而非硬拦：是否改模式/重做动作差由人工或上游策略决定。
+
 账本结构：``step02b_frame_precheck.v1``，按镜头号记录 ff/lf 指纹、差异度、
 verdict、检查时间与脚本 revision；重复检查追加到该镜 `attempts`（最多保留
 ``MAX_ATTEMPTS_PER_SHOT`` 条），不覆盖历史。
@@ -26,6 +35,10 @@ from pathlib import Path
 
 SCHEMA = "step02b_frame_precheck.v1"
 LOW_DIFF_THRESHOLD = 0.01
+#: 结构相关达到该值视为"几乎同一构图"（首尾帧雷同）——默认值未用真实生成片
+#: 校准，只产 warning；env ``FRAME_PRECHECK_CORR_THRESHOLD`` 可覆盖。
+NEAR_DUPLICATE_CORR_THRESHOLD = 0.94
+_CORR_THRESHOLD_ENV = "FRAME_PRECHECK_CORR_THRESHOLD"
 MAX_ATTEMPTS_PER_SHOT = 10
 _SAMPLE_SIZE = (32, 32)
 
@@ -60,10 +73,71 @@ def fingerprint(path) -> dict:
     return data
 
 
-def _gray_samples(path):
+def _gray_samples(path, size=None):
     from PIL import Image
     with Image.open(path) as im:
-        return list(im.convert("L").resize(_SAMPLE_SIZE).tobytes())
+        return list(im.convert("L").resize(tuple(size or _SAMPLE_SIZE)).tobytes())
+
+
+def near_duplicate_corr_threshold() -> float:
+    """近雷同结构相关阈值（``FRAME_PRECHECK_CORR_THRESHOLD`` 覆盖，运行期读取）."""
+    raw = os.getenv(_CORR_THRESHOLD_ENV, "").strip()
+    if not raw:
+        return NEAR_DUPLICATE_CORR_THRESHOLD
+    try:
+        return float(raw)
+    except ValueError:
+        return NEAR_DUPLICATE_CORR_THRESHOLD
+
+
+def structure_correlation(path_a, path_b, size=(32, 32)) -> dict:
+    """两张图的 32×32 灰度**皮尔逊结构相关**（纯本地、确定性、0 费用）.
+
+    与 :func:`difference` 的区别：MAD 对"整帧重绘/换景"不敏感（黑 vs 彩色也能
+    到 0.5 左右），而相关系数量的是**结构走向是否一致**——局部微调 3%–5% 像素
+    时 corr 仍接近 1，正是"首尾帧雷同"要抓的情形。
+
+    返回 ``{"corr", "luma_similarity", "comparable", "reason", "sample_size"}``：
+
+    - ``comparable=True`` 时才可据 ``corr`` 判雷同；
+    - 纯色/无方差图像（全黑、纯白背景）或解码失败 ⇒ ``comparable=False``，
+      不给 ``corr``（不误报、不除零）；
+    - 本函数**不抛异常**：调用方（预检/视频探针）按"不可比较"处理即可。
+    """
+    sample = [int(size[0]), int(size[1])]
+    out: dict = {"corr": None, "luma_similarity": None, "comparable": False,
+                 "reason": "", "sample_size": sample}
+    try:
+        import PIL  # noqa: F401 - 可用性探测（缺失时按不可比较记账，不抛栈）
+    except Exception as exc:  # noqa: BLE001
+        out["reason"] = f"pillow_unavailable:{type(exc).__name__}"
+        return out
+    try:
+        left = _gray_samples(path_a, sample)
+        right = _gray_samples(path_b, sample)
+    except Exception as exc:  # noqa: BLE001 - 损坏/缺失图片=不可比较
+        out["reason"] = f"decode_failed:{type(exc).__name__}"
+        return out
+    total = len(left)
+    if total == 0 or total != len(right):
+        out["reason"] = "sample_size_mismatch"
+        return out
+    mean_a = sum(left) / float(total)
+    mean_b = sum(right) / float(total)
+    var_a = sum((x - mean_a) ** 2 for x in left)
+    var_b = sum((y - mean_b) ** 2 for y in right)
+    out["luma_similarity"] = round(
+        max(0.0, 1.0 - sum(abs(x - y) for x, y in zip(left, right))
+            / (255.0 * total)), 4)
+    if var_a <= 1e-6 or var_b <= 1e-6:
+        out["reason"] = "structure_flat"
+        return out
+    cov = sum((x - mean_a) * (y - mean_b) for x, y in zip(left, right))
+    corr = cov / ((var_a ** 0.5) * (var_b ** 0.5))
+    out["comparable"] = True
+    out["corr"] = round(float(corr), 4)
+    out["reason"] = "structure_corr"
+    return out
 
 
 def difference(ff_path, lf_path) -> dict:
@@ -96,6 +170,7 @@ def precheck_pair(ff_path, lf_path) -> dict:
             problems.append({"code": f"{label}_unreadable",
                              "message": f"{label}帧不可读: {item['error']}"})
     diff = {}
+    correlation: dict = {}
     if not problems:
         try:
             diff = difference(ff["path"], lf["path"])
@@ -123,6 +198,29 @@ def precheck_pair(ff_path, lf_path) -> dict:
                                "是否接受由评审决定）" % (value, LOW_DIFF_THRESHOLD),
                     "pixel_diff": value,
                 })
+            # Q01：像素差 > 门槛但结构几乎相同 = 局部微调冒充动作差。
+            # 与 MAD 判据互补：MAD 抓"整体没动"，corr 抓"只改了一小块/换色不换构图"。
+            # 判据按计划取 comparable && corr >= threshold（**即使** MAD 已超过门槛），
+            # 阈值未校准，只产 warning，不改变 verdict。
+            correlation = structure_correlation(ff["path"], lf["path"])
+            corr = correlation.get("corr")
+            threshold = near_duplicate_corr_threshold()
+            if (correlation.get("comparable") and isinstance(corr, (int, float))
+                    and corr >= threshold):
+                warnings.append({
+                    "code": "near_duplicate_ff_lf",
+                    "message": ("首尾帧结构相关 %.4f ≥ %.4f（灰度差 %.4f，门槛 %.4f）"
+                                "——两张图结构几乎相同（疑似只做了局部微调/换色不换"
+                                "构图），建议改用 first_only 或重做动作差"
+                                % (corr, threshold,
+                                   value if isinstance(value, (int, float)) else -1.0,
+                                   LOW_DIFF_THRESHOLD)),
+                    "corr": corr,
+                    "luma_similarity": correlation.get("luma_similarity"),
+                    "threshold": threshold,
+                    "pixel_diff": value,
+                    "recommended_mode": "first_only",
+                })
     return {
         "verdict": "blocked" if problems else "ready",
         "code": problems[0]["code"] if problems else "ok",
@@ -131,6 +229,7 @@ def precheck_pair(ff_path, lf_path) -> dict:
         "ff": ff,
         "lf": lf,
         "difference": diff,
+        "structure": correlation,
     }
 
 
@@ -184,5 +283,7 @@ def record(path, entry: dict) -> dict:
     return data
 
 
-__all__ = ["LOW_DIFF_THRESHOLD", "SCHEMA", "difference", "fingerprint",
-           "load_ledger", "precheck_pair", "precheck_shot", "record", "sha256_file"]
+__all__ = ["LOW_DIFF_THRESHOLD", "NEAR_DUPLICATE_CORR_THRESHOLD", "SCHEMA",
+           "difference", "fingerprint", "load_ledger", "near_duplicate_corr_threshold",
+           "precheck_pair", "precheck_shot", "record", "sha256_file",
+           "structure_correlation"]
