@@ -94,7 +94,8 @@ def fix_streaming_wav_header(audio_bytes: bytes) -> bytes:
     if total < 12 or audio_bytes[:4] != b"RIFF" or audio_bytes[8:12] != b"WAVE":
         return audio_bytes
     buf = bytearray(audio_bytes)
-    if int.from_bytes(buf[4:8], "little") > total - 8:
+    riff_declared = int.from_bytes(buf[4:8], "little")
+    if riff_declared == 0 or riff_declared > total - 8:
         buf[4:8] = (total - 8).to_bytes(4, "little")
     pos = 12
     while pos + 8 <= total:
@@ -102,7 +103,8 @@ def fix_streaming_wav_header(audio_bytes: bytes) -> bytes:
         size = int.from_bytes(buf[pos + 4:pos + 8], "little")
         if chunk_id == b"data":
             available = total - (pos + 8)
-            if size > available:
+            # 0 也是占位（流式写头时未回填）；仅当 data 之后有实际音频字节时才回填。
+            if size > available or (size == 0 and available > 0):
                 buf[pos + 4:pos + 8] = available.to_bytes(4, "little")
             break
         pos += 8 + size + (size & 1)
@@ -178,6 +180,7 @@ class DashScopeQwen31TTSProvider(TTSServiceInterface):
         if not audio_bytes:
             return TTSFailureResult(error="返回音频为空", code="empty_audio", field_path="provider")
         out = str(Path(output or config.OUTPUT_PATH).with_suffix(".wav"))
+        audio_bytes = fix_streaming_wav_header(audio_bytes)
         self._save_audio(audio_bytes, out)
         # "是否下发"以请求体为准：显式 0 也是下发，不能用真值判断
         applied = {"rate": "rate" in payload["input"],

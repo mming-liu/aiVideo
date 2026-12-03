@@ -64,3 +64,40 @@ def test_save_audio_writes_fixed_wav(tmp_path):
     with wave.open(str(out), "rb") as w:
         assert w.getnframes() == len(pcm) // 2
     assert written[44:] == pcm
+
+def test_zero_length_placeholders_are_backfilled():
+    pcm = b"\x03\x00" * 200
+    raw = _streaming_wav(pcm, riff_placeholder=0, data_placeholder=0)
+
+    fixed = q31.fix_streaming_wav_header(raw)
+
+    assert fixed[4:8] == (len(fixed) - 8).to_bytes(4, "little")
+    assert fixed[40:44] == len(pcm).to_bytes(4, "little")
+    with wave.open(io.BytesIO(fixed), "rb") as w:
+        assert w.getnframes() == len(pcm) // 2
+
+
+def test_synthesize_returns_the_same_bytes_as_written(tmp_path, monkeypatch):
+    pcm = b"\x04\x00" * 64
+    raw = _streaming_wav(pcm, riff_placeholder=0xFFFFFF7F, data_placeholder=0x7FFFFFBF)
+
+    class _Resp:
+        def __init__(self, status=200, payload=None, content=b""):
+            self.status_code, self._payload, self.content = status, payload or {}, content
+            self.text = str(self._payload)
+
+        def json(self):
+            return self._payload
+
+    from tts.models import TTSRequest, TTSSuccessResult
+    monkeypatch.setenv("BAILIAN_WORKSPACE_ID", "ws-test-0001")
+    monkeypatch.setattr(q31.config, "API_KEY", "test-key", raising=False)
+    monkeypatch.setattr(q31.requests, "post", lambda *a, **k: _Resp(
+        200, {"output": {"audio": {"url": "https://cdn.example/a.wav"}}}))
+    monkeypatch.setattr(q31.requests, "get", lambda *a, **k: _Resp(200, content=raw))
+    req = TTSRequest(text="你好。", model="qwen-audio-3.1-tts-flash", speaker="xunanchuan_v3.1",
+                     rate=0.92, volume=50, sample_rate=24000)
+    res = q31.DashScopeQwen31TTSProvider().synthesize(req, str(tmp_path / "line.mp3"))
+    assert isinstance(res, TTSSuccessResult)
+    assert res.audio_bytes == open(res.save_path, "rb").read()
+    assert res.audio_bytes[44:] == pcm
