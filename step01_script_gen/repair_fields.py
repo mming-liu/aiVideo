@@ -250,6 +250,26 @@ _REPAIR_CODE_FIELDS: dict = {
     # 成对模式**只**认那些条目。留一条 `keyframes.*.desc` 这样的通配映射，等于给
     # 「没有成对目标的同一 code」保留一个更宽的授权面，只会静默放宽——与「宁可
     # 拒绝一次合法修复」相反。推不出字段路径时按既有口径：该目标本轮不进定向修复。
+    #
+    # ---- Q07（2026-12-03）：Step01 确定性后置检查增强 S1-1 ~ S1-5 ----
+    # 口径不变：「宁窄勿宽、结构化精确路径优先」；每条只登记能**消除该问题**的
+    # 最窄字段面，不顺手放宽到 motion/prompt/frame_layouts 或结构列表。
+    #
+    # S1-1 人声载体声明与台词正文矛盾：两侧都可能写错（audio_cue 声明错 / 台词
+    # 残留），方向须由原文判定，故两侧都授；不改 subtitle/时间轴。
+    "audio_cue_narration_mismatch": ("audio_cue", "narration_segment"),
+    # S1-2 同镜首尾帧文本雷同：只授权两个帧描述，motion_desc/prompt/布局不在此面。
+    "ff_lf_near_duplicate": ("ff_desc", "lf_desc"),
+    # S1-3 台词估时超镜长：只授权 duration（duration_sec 是派生字段，由 timecode
+    # 统一回写；拉长镜长/缩台词二选一由模型决定，不改别的时间字段）。
+    "speech_duration_over_shot_duration": ("duration",),
+    # S1-4 画外角色名泄漏：只授权出现名字的那三个视觉字段；frame_layouts/角色表
+    # 不在授权面（是否补登记属于「与该角色确实出镜」的另一侧，走人审/整镜 regen）。
+    "offscreen_character_name_leak": ("ff_desc", "lf_desc", "prompt"),
+    # S1-5 是 advisory（旧格式兼容提示），**不授权修复**：登记面是
+    # spatial_contract/scene_objects（身份与尺寸事实），属内容生产者，不在字段修复内。
+    "support_id_unregistered": (),
+    "scene_object_size_missing": (),
 }
 
 # ---------------------------------------------------------------------------
