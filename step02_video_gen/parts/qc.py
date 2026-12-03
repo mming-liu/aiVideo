@@ -75,6 +75,13 @@ def _qc_video_product_result(video_path: Path, shot_idx: int, expected_duration:
 
     S06/V3：**先跑 0 元 FFmpeg 硬探针**（黑场/静帧/残缺/首帧偏离），再按配置决定
     是否调昂贵的视觉 QC。探针判 critical 时直接判失败（不花任何模型调用）。
+
+    Q06：``VIDEO_QC_ENABLED=1`` 时视觉 QC 按 ``VIDEO_QC_MODE`` 路由——
+    ``legacy_3x3``（默认，输出保持原样）走 :func:`qc_video_file_result`；
+    ``contact_sheet`` 走 :func:`qc_video_contact_sheet_result`（1 次 VLM），且只有
+    真测到 clean 才 ``measured_pass``，未测到/调用失败/非法 JSON 一律 ``soft_allowed``
+    （报告层映射 unverified），critical 才 ``failed``；未知模式记 unavailable 并同样
+    落 soft_allowed（不静默回退、不冒充通过）。
     """
     from shared.tee_logger import get_logger
     from shared.log_utils import resolve_log_file
@@ -136,24 +143,83 @@ def _qc_video_product_result(video_path: Path, shot_idx: int, expected_duration:
             logger.verbose(f"  [Shot {shot_idx}] 0 元媒体探针异常（不阻断）: {probe_exc}")
             checks.append({"name": "media_probe", "status": "unavailable"})
 
+        # ---- 视觉内容 QC：按 VIDEO_QC_MODE 路由（legacy_3x3 默认行为不变） ----
+        # Q06：contact_sheet = 抽 3 帧拼 1 张图 + 单次 VLM，成本 9→1；未知模式
+        # 显式 unavailable（不静默回退 legacy、不冒充通过）。
+        visual_mode = None
+        visual_status = None
         if _pv("VIDEO_QC_ENABLED"):
             try:
-                from step02_video_gen.video_qc import qc_video_file_result
-                vis = qc_video_file_result(video_path, shot_idx, shot=shot, characters=characters)
-                checks.append({"name": "visual", "status": vis.status,
-                               "measured": vis.measured, "reason": vis.reason})
-                if vis.status == "critical":
-                    logger.warn(f"  [Shot {shot_idx}] 视频 QC 视觉检测发现问题")
-                    return _VideoProductQc("failed", reason="视觉 critical", checks=checks,
-                                           media_probe=(probe_result.to_dict()
-                                                        if probe_result is not None else None),
-                                           media_issues=media_issues)
-            except Exception as e:
-                logger.verbose(f"  [Shot {shot_idx}] 视频视觉 QC 异常（不阻断）: {e}")
+                from step02_video_gen.video_qc import (
+                    VALID_VIDEO_QC_MODES, video_qc_mode,
+                )
+            except Exception as e:  # 与旧行为一致：模块导入失败=visual unavailable
+                logger.verbose(f"  [Shot {shot_idx}] 视频视觉 QC 依赖不可用（不阻断）: {e}")
+                visual_status = "unavailable"
                 checks.append({"name": "visual", "status": "unavailable"})
+            else:
+                visual_mode = video_qc_mode()
+                if visual_mode not in VALID_VIDEO_QC_MODES:
+                    logger.warn(
+                        "  [Shot %s] 未知 VIDEO_QC_MODE=%r（合法值 %s），视觉 QC 记未验证"
+                        % (shot_idx, visual_mode, "/".join(VALID_VIDEO_QC_MODES)))
+                    visual_status = "unavailable"
+                    checks.append({"name": "visual", "status": "unavailable",
+                                   "mode": visual_mode,
+                                   "reason": "未知 VIDEO_QC_MODE，不冒充通过"})
+                else:
+                    try:
+                        if visual_mode == "legacy_3x3":
+                            from step02_video_gen.video_qc import qc_video_file_result
+                            vis = qc_video_file_result(video_path, shot_idx, shot=shot,
+                                                       characters=characters)
+                            # legacy 输出保持原样（不加额外字段），避免改变既有判据链
+                            checks.append({"name": "visual", "status": vis.status,
+                                           "measured": vis.measured, "reason": vis.reason})
+                        else:
+                            from step02_video_gen.video_qc import (
+                                qc_video_contact_sheet_result,
+                            )
+                            vis = qc_video_contact_sheet_result(
+                                video_path, shot_idx, shot=shot, characters=characters,
+                                first_frame_path=_first_frame_reference(
+                                    shot_idx, frozen_request),
+                                last_frame_path=_last_frame_reference(
+                                    shot_idx, frozen_request))
+                            checks.append({"name": "visual", "status": vis.status,
+                                           "mode": visual_mode,
+                                           "measured": vis.measured, "reason": vis.reason,
+                                           "issues": [dict(i) for i in (vis.issues or [])]})
+                        visual_status = vis.status
+                        if vis.status == "critical":
+                            logger.warn(f"  [Shot {shot_idx}] 视频 QC 视觉检测发现问题"
+                                        f"（mode={visual_mode}）")
+                            return _VideoProductQc(
+                                "failed", reason="视觉 critical", checks=checks,
+                                media_probe=(probe_result.to_dict()
+                                             if probe_result is not None else None),
+                                media_issues=media_issues)
+                    except Exception as e:  # noqa: BLE001 - 视觉异常=未验证，不阻断
+                        logger.verbose(
+                            f"  [Shot {shot_idx}] 视频视觉 QC 异常（不阻断）: {e}")
+                        visual_status = "unavailable"
+                        unavailable_check = {"name": "visual", "status": "unavailable"}
+                        if visual_mode != "legacy_3x3":   # legacy 字段面保持原样
+                            unavailable_check["mode"] = visual_mode
+                        checks.append(unavailable_check)
         measured = all(c.get("status") in ("pass",) for c in checks if c.get("name") == "duration")
+        # legacy_3x3 保持旧语义（视觉未测到不影响 measured_pass）；contact_sheet/
+        # 未知模式要求**真测到且全过**才能 measured_pass，否则落 soft_allowed，
+        # 由 _record_candidate_qc 映射成 unverified（绝不冒充 PASS）。
+        strict_visual = visual_mode is not None and visual_mode != "legacy_3x3"
+        if strict_visual and visual_status not in ("clean", "pass"):
+            measured = False
+            soft_reason = "视觉 QC（%s）未真测过: %s" % (
+                visual_mode, visual_status or "unavailable")
+        else:
+            soft_reason = "时长未测得（软通过）"
         return _VideoProductQc("measured_pass" if measured else "soft_allowed",
-                               reason=None if measured else "时长未测得（软通过）",
+                               reason=None if measured else soft_reason,
                                checks=checks,
                                media_probe=(probe_result.to_dict()
                                             if probe_result is not None else None),
@@ -217,27 +283,29 @@ def _frozen_attr(frozen, name, default=None):
         return frozen.get(name, default)
     return getattr(frozen, name, default)
 
-def _last_frame_reference(shot_idx: int, frozen_request=None) -> Path | None:
-    """本镜**实际下发**了 last_frame 时才返回可比对的尾帧路径，否则 None。
+def _frame_reference(shot_idx: int, frozen_request, *, role: str,
+                     media_modes: tuple, required_key: str,
+                     path_fn) -> Path | None:
+    """按"**实际下发事实**优先"取本镜输入参考帧；无法确认实际下发 ⇒ None.
 
-    末帧到达只有 first_last 模式（视频真的收到尾帧参考）才有判据意义；
-    first_only/reference/text 下若仍拿输入尾帧去比，会把"没下发"误判成"末帧偏离"。
+    调用方（Q02 末帧探针 / Q06 contact sheet）只应在视频**真的收到该参考帧**
+    时拿它做比对/说明；未下发的素材不得被说成"应对齐的参考"。
 
     来源优先级（高 → 低）：
-    1. ``frozen_request.references`` 里 ``role == "last_frame"`` 的绑定路径：
-       冻结请求按 prepared 的**实际素材**逐项记录（``build_frozen_request(
-       prepared=...)``），是"实际发了什么"的权威事实，能直接区分四种模式；
-    2. ``frozen_request.media_mode == "first_last"``（由最终 role 派生的冗余标签，
+    1. ``frozen_request.references`` 里 ``role`` 命中的绑定路径：冻结请求按
+       prepared 的**实际素材**逐项记录（``build_frozen_request(prepared=...)``），
+       是"实际发了什么"的权威事实，能直接区分 first_last/first_only/reference/text；
+    2. ``frozen_request.media_mode ∈ media_modes``（由最终 role 派生的冗余标签，
        ``verify_prepared_frozen`` 保证两者自洽）；绑定列表缺失/路径被清理时取该镜
-       输入尾帧 ``shots/<idx>/last_frame.png``；
+       ``shots/<idx>/<文件名>`` 输入帧；
     3. 无冻结请求的旧调用点/离线入口：按 ``resolve_shot_media_policy`` +
-       ``required_frames`` 推导，只有策略要求 lf 时才测；策略不可解析 ⇒ 不测。
+       ``required_frames`` 推导，只有策略要求该帧时才取；策略不可解析 ⇒ 不取。
 
-    任一来源都无法确认"确实下发了 last_frame" ⇒ None（宁缺勿误报）。
+    任一来源都无法确认"确实下发了该参考" ⇒ None（宁缺勿误报）。
     """
     if frozen_request is not None:
         for ref in list(_frozen_attr(frozen_request, "references", None) or []):
-            if str(_frozen_attr(ref, "role", "") or "") != "last_frame":
+            if str(_frozen_attr(ref, "role", "") or "") != role:
                 continue
             raw_path = _frozen_attr(ref, "path", None)
             if raw_path:
@@ -245,17 +313,41 @@ def _last_frame_reference(shot_idx: int, frozen_request=None) -> Path | None:
                 if path.is_file():
                     return path
             break  # 命中 role 但源文件已清理：回退 shots 目录同名输入帧
-        if str(_frozen_attr(frozen_request, "media_mode", "") or "") == "first_last":
-            return _last_frame_of(shot_idx)
+        if str(_frozen_attr(frozen_request, "media_mode", "") or "") in media_modes:
+            return path_fn(shot_idx)
         return None
     try:
         from shared.video_media_plan import required_frames, resolve_shot_media_policy
         policy = resolve_shot_media_policy(shot_idx)
-        if "lf" in required_frames(policy):
-            return _last_frame_of(shot_idx)
-    except Exception:  # noqa: BLE001 - 策略不可解析=未验证，退回不测
+        if required_key in required_frames(policy):
+            return path_fn(shot_idx)
+    except Exception:  # noqa: BLE001 - 策略不可解析=未验证，退回不取
         return None
     return None
+
+def _last_frame_reference(shot_idx: int, frozen_request=None) -> Path | None:
+    """Q02：本镜**实际下发**了 last_frame 时才返回末帧路径（否则 None）.
+
+    末帧到达只有 first_last 模式（视频真的收到尾帧参考）才有判据意义；
+    first_only/reference/text 下若仍拿输入尾帧去比，会把"没下发"误判成
+    "末帧偏离"。来源优先级见 :func:`_frame_reference`。
+    """
+    return _frame_reference(
+        shot_idx, frozen_request, role="last_frame",
+        media_modes=("first_last",), required_key="lf",
+        path_fn=_last_frame_of)
+
+def _first_frame_reference(shot_idx: int, frozen_request=None) -> Path | None:
+    """Q06：本镜**实际下发**了 first_frame 时才返回首帧路径（否则 None）.
+
+    contact sheet 的 REF_FF 用它作"视频开头应对齐"的说明：r2v/text 模式没有
+    first_frame 参考，不把磁盘上恰好存在的首帧说成已下发参考。来源优先级同
+    :func:`_frame_reference`。
+    """
+    return _frame_reference(
+        shot_idx, frozen_request, role="first_frame",
+        media_modes=("first_last", "first"), required_key="ff",
+        path_fn=_first_frame_of)
 
 def _report_to_dict(report) -> dict:
     return {"media_status": report.media_status, "semantic_status": report.semantic_status,
@@ -298,11 +390,16 @@ def _qc_coverage(qc, media_status: str) -> tuple:
     if "visual" not in checks:
         return media_coverage, [], "not_applicable"
     visual = checks["visual"]
+    # Q06：contact_sheet/未知模式的覆盖标签按实际检查形态记，不冒充 legacy 三帧。
+    visual_check = next((c for c in (qc.checks or [])
+                         if str(c.get("name")) == "visual"), {})
+    visual_tag = str(visual_check.get("mode") or "")
+    coverage_name = visual_tag if visual_tag and visual_tag != "legacy_3x3" else "three_frames"
     if visual in ("clean", "pass"):
-        return media_coverage, ["three_frames"], rd.STATUS_PASS
+        return media_coverage, [coverage_name], rd.STATUS_PASS
     if visual in ("critical", "fail"):
-        return media_coverage, ["three_frames"], rd.STATUS_FAIL
-    return media_coverage, ["three_frames"], rd.STATUS_UNKNOWN
+        return media_coverage, [coverage_name], rd.STATUS_FAIL
+    return media_coverage, [coverage_name], rd.STATUS_UNKNOWN
 
 def _record_candidate_qc(shot_dir: Path, candidate_context, *, qc, shot_idx, shot_hash,
                          frozen_request, video_path: Path) -> str:

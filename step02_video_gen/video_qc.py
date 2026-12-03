@@ -12,7 +12,9 @@
 """
 from __future__ import annotations
 
+import json
 import os
+import re
 import subprocess
 import tempfile
 from dataclasses import dataclass, field
@@ -53,6 +55,56 @@ LAST_FRAME_MIN_CORR_ENV = "VIDEO_LAST_FRAME_MIN_CORR"
 LAST_FRAME_CRITICAL_CORR_ENV = "VIDEO_LAST_FRAME_CRITICAL_CORR"
 LAST_FRAME_WARN_CORR_DEFAULT = 0.25
 LAST_FRAME_CRITICAL_CORR_DEFAULT = -0.10
+
+
+# ===========================================================================
+# Q06：视频内容 QC 模式（VIDEO_QC_MODE）
+# ---------------------------------------------------------------------------
+# - ``legacy_3x3``（默认）：保持既有行为——抽首/中/尾 3 帧，各 1 次 maybe_qc_sync
+#   （底层 3 次/帧 VLM），单条视频约 9 次视觉调用；**本包不改其任何输出**。
+# - ``contact_sheet``：抽 T=15%/50%/85% 三帧 + 首尾参考帧拼成 1 张 2×3 对比图，
+#   只发 **1 次** VLM 请求，由模型按 4 项结构化 JSON 判定跨时间连贯性/变形。
+# 未知取值由编排层记 unavailable（不静默回退、不冒充通过）。
+VIDEO_QC_MODE_ENV = "VIDEO_QC_MODE"
+VIDEO_QC_MODE_LEGACY = "legacy_3x3"
+VIDEO_QC_MODE_CONTACT_SHEET = "contact_sheet"
+VALID_VIDEO_QC_MODES = (VIDEO_QC_MODE_LEGACY, VIDEO_QC_MODE_CONTACT_SHEET)
+#: contact_sheet 抽帧时间比例（中段最易暴露主体消失/道具变形）。
+CONTACT_SHEET_RATIOS = (0.15, 0.50, 0.85)
+#: 网格列数（行数由格子数决定；首尾参考帧齐备时最多 5 格 = 2 行）。
+CONTACT_SHEET_MAX_COLS = 3
+
+#: 4 项检查的 (JSON 键, 中文语义)；键名是 VLM 契约，不得按作品内容变化。
+_CONTACT_SHEET_CHECK_ITEMS = (
+    ("first_last_continuity", "首尾衔接漂移"),
+    ("subject_presence", "人物/主体中途消失或复制"),
+    ("prop_vehicle_morph", "关键道具/载具中途严重变形"),
+    ("text_watermark", "非剧情字幕/水印/乱字"),
+)
+#: 检查项 → 结构化 issue code（供报告层按证据类型分类，不从文案猜）。
+_CONTACT_SHEET_ISSUE_CODES = {
+    "first_last_continuity": "video_first_last_drift",
+    "subject_presence": "video_subject_inconsistent",
+    "prop_vehicle_morph": "video_prop_morph",
+    "text_watermark": "video_watermark",
+}
+
+#: contact_sheet 单格尺寸/样式（纯本地 Pillow；长边总宽受最大列宽约束）。
+_CONTACT_SHEET_CELL_H = 240
+_CONTACT_SHEET_CELL_MIN_W = 160
+_CONTACT_SHEET_CELL_MAX_W = 480
+_CONTACT_SHEET_LABEL_H = 26
+_CONTACT_SHEET_PAD = 6
+
+
+def video_qc_mode() -> str:
+    """Read ``VIDEO_QC_MODE``（运行期读取；默认 legacy_3x3）.
+
+    未知/空值原样（小写去空白）返回，由编排层显式判 unavailable——不在此处
+    静默回退 legacy，避免"配错开关却跑旧路径"的假通过。
+    """
+    raw = str(os.getenv(VIDEO_QC_MODE_ENV, VIDEO_QC_MODE_LEGACY) or "").strip().lower()
+    return raw or VIDEO_QC_MODE_LEGACY
 
 
 # ===========================================================================
@@ -487,6 +539,147 @@ def _extract_frame(video_path: Path, out_dir: Path, ratio: float, tag: str) -> P
         return None
 
 
+# ---------------------------------------------------------------------------
+# Q06：Contact Sheet 拼图（纯本地 FFmpeg + Pillow，0 模型调用）
+# ---------------------------------------------------------------------------
+
+def _contact_sheet_labels(ratios=CONTACT_SHEET_RATIOS, *,
+                          has_first_ref: bool = False,
+                          has_last_ref: bool = False) -> list[str]:
+    """按 2×3 网格顺序生成格子标签（REF_FF / T=xx% / REF_LF）.
+
+    首尾参考帧只在**确实存在**时加格子，因此缺参考图时不会留下空标签；
+    时间点标签由 ratios 派生，不写死 15/50/85（默认值与计划一致）。
+    """
+    labels: list[str] = []
+    if has_first_ref:
+        labels.append("REF_FF")
+    for ratio in ratios:
+        labels.append("T=%d%%" % int(round(float(ratio) * 100)))
+    if has_last_ref:
+        labels.append("REF_LF")
+    return labels
+
+
+def _compose_contact_sheet(entries: list[tuple[str, Path]], out_path: Path) -> None:
+    """把 ``(标签, 图片路径)`` 按 2×3 网格拼成 JPEG；不可解码的格子被跳过.
+
+    每格顶部深色标签条 + 居中缩放帧；格子宽度按首个可用帧的宽高比派生
+    （竖屏/横屏都不裁切内容），任一帧解码失败只丢该格，不中断整张拼图。
+    """
+    from PIL import Image, ImageDraw, ImageFont, ImageOps
+
+    loaded: list[tuple[str, "Image.Image"]] = []
+    for label, path in entries:
+        try:
+            loaded.append((label, Image.open(path).convert("RGB")))
+        except Exception:  # noqa: BLE001 - 单格坏图=跳过，不让整张拼图失败
+            continue
+    if not loaded:
+        raise RuntimeError("contact sheet 无可用帧（全部不可解码）")
+    width, height = loaded[0][1].size
+    cell_h = _CONTACT_SHEET_CELL_H
+    cell_w = (int(round(cell_h * (width / float(height))))
+              if width > 0 and height > 0 else _CONTACT_SHEET_CELL_MIN_W)
+    cell_w = max(_CONTACT_SHEET_CELL_MIN_W, min(_CONTACT_SHEET_CELL_MAX_W, cell_w))
+    cols = min(CONTACT_SHEET_MAX_COLS, len(loaded))
+    rows = (len(loaded) + cols - 1) // cols
+    try:
+        font = ImageFont.load_default(size=16)
+    except TypeError:  # Pillow < 10.1 不支持 size 参数
+        font = ImageFont.load_default()
+    pad, label_h = _CONTACT_SHEET_PAD, _CONTACT_SHEET_LABEL_H
+    sheet = Image.new(
+        "RGB",
+        (pad + cols * (cell_w + pad), pad + rows * (cell_h + label_h + pad)),
+        (18, 18, 18),
+    )
+    draw = ImageDraw.Draw(sheet)
+    for index, (label, image) in enumerate(loaded):
+        row, col = divmod(index, cols)
+        x = pad + col * (cell_w + pad)
+        y = pad + row * (cell_h + label_h + pad)
+        draw.rectangle([x, y, x + cell_w, y + label_h], fill=(40, 40, 40))
+        draw.text((x + 6, y + 4), label, fill=(255, 255, 255), font=font)
+        fitted = ImageOps.contain(image, (cell_w, cell_h))
+        sheet.paste(fitted, (x + (cell_w - fitted.width) // 2,
+                             y + label_h + (cell_h - fitted.height) // 2))
+        try:
+            image.close()
+        except Exception:  # noqa: BLE001 - 关闭失败不影响已粘贴的画布
+            pass
+    sheet.save(out_path, "JPEG", quality=88)
+
+
+def build_video_contact_sheet(video_path: Path, *,
+                              first_frame_path: Path | None = None,
+                              last_frame_path: Path | None = None,
+                              ratios: tuple = CONTACT_SHEET_RATIOS) -> Path:
+    """用 FFmpeg 抽帧 + Pillow 拼一张 2×3 Contact Sheet（**0 模型调用**）.
+
+    Args:
+        video_path: 已下载的视频产物。
+        first_frame_path / last_frame_path: 本镜输入首/尾帧（存在才加 REF_FF /
+            REF_LF 格）；first_only/reference/text 可不传。
+        ratios: 时间点比例（默认 T=15%/50%/85%）。
+
+    Returns:
+        拼图临时文件路径（调用方负责 ``unlink``；本模块的
+        :func:`qc_video_contact_sheet_result` 在 finally 清理）。
+
+    Raises:
+        RuntimeError: ffmpeg/Pillow 不可用，或三帧全部抽帧失败（**不返回空图
+        冒充成功**）。单张参考图坏只丢对应格子。
+
+    复用 :func:`_find_ffmpeg` 与 :func:`_extract_frame`（不重复实现工具定位/
+    时长探测）；抽帧目录与输出图都落在系统临时目录，不写生产 ``output/``。
+    """
+    video_path = Path(video_path)
+    try:
+        import PIL  # noqa: F401 - 可用性探测（缺失按不可用记账）
+    except Exception as exc:  # noqa: BLE001
+        raise RuntimeError("Pillow 不可用: %s" % exc) from exc
+    if not _find_ffmpeg():
+        raise RuntimeError("ffmpeg 不可用")
+    try:
+        ratios = tuple(float(ratio) for ratio in ratios)
+    except (TypeError, ValueError) as exc:
+        raise RuntimeError("非法 ratios: %s" % exc) from exc
+    first_ref = Path(first_frame_path) if first_frame_path else None
+    last_ref = Path(last_frame_path) if last_frame_path else None
+    entries: list[tuple[str, Path]] = []
+    labels = _contact_sheet_labels(
+        ratios,
+        has_first_ref=bool(first_ref and first_ref.is_file()),
+        has_last_ref=bool(last_ref and last_ref.is_file()),
+    )
+    sheet_fd, sheet_name = tempfile.mkstemp(prefix="video_qc_contact_", suffix=".jpg")
+    os.close(sheet_fd)
+    sheet_path = Path(sheet_name)
+    try:
+        with tempfile.TemporaryDirectory(prefix="video_qc_sheet_frames_") as frames_td:
+            frames_dir = Path(frames_td)
+            time_labels = [label for label in labels if label.startswith("T=")]
+            extracted: list[tuple[str, Path]] = []
+            for ratio, label in zip(ratios, time_labels):
+                frame = _extract_frame(video_path, frames_dir, float(ratio),
+                                       "cs%02d" % int(round(float(ratio) * 100)))
+                if frame is not None:
+                    extracted.append((label, frame))
+            if not extracted:
+                raise RuntimeError("抽帧全部失败（ffmpeg/媒体不可用）")
+            if "REF_FF" in labels:
+                entries.append(("REF_FF", first_ref))
+            entries.extend(extracted)
+            if "REF_LF" in labels:
+                entries.append(("REF_LF", last_ref))
+            _compose_contact_sheet(entries, sheet_path)
+        return sheet_path
+    except Exception:
+        sheet_path.unlink(missing_ok=True)
+        raise
+
+
 def qc_video_file(video_path: Path, shot_idx: int,
                   shot: dict | None = None,
                   characters: list | None = None) -> bool:
@@ -601,3 +794,224 @@ def qc_video_file_result(video_path: Path, shot_idx: int,
                                  reason=None if not failures else f"{failures} 帧未验证")
     except Exception as exc:  # 依赖缺失/环境异常：如实 unverified，不误杀
         return VideoQcResult(STATUS_UNAVAILABLE, measured=False, reason=f"质检不可用: {exc}")
+
+
+# ---------------------------------------------------------------------------
+# Q06：单次 Contact Sheet VLM 质检（VIDEO_QC_MODE=contact_sheet）
+# ---------------------------------------------------------------------------
+
+def _contact_sheet_character_names(shot: dict | None,
+                                   characters: list | None = None) -> str:
+    """本镜应出现角色名单：复用 ``shared.image_qc._shot_characters``（单一权威）.
+
+    动态解析以便 Q04 facade/桩化兼容；image_qc 不可用时退回 shot 字段，绝不
+    因此阻断 contact sheet（名单缺失只降低提示精度，不改变判据）。
+    """
+    try:
+        import importlib
+        image_qc = importlib.import_module("shared.image_qc")
+        resolve = getattr(image_qc, "_shot_characters", None)
+        if callable(resolve):
+            return str(resolve(dict(shot or {}), list(characters or [])))
+    except Exception:  # noqa: BLE001 - 名单缺失=降级提示，不改裁决
+        pass
+    names: list[str] = []
+    main_subject = str((shot or {}).get("main_subject") or "").strip()
+    if main_subject:
+        names.append(main_subject)
+    return "、".join(names) if names else "未知"
+
+
+def _contact_sheet_text_policy(shot: dict | None) -> list[str]:
+    """本镜首/尾帧允许文字清单：复用 ``shared.prompt_facts.extract_frame_text_spec``.
+
+    返回去重后的允许文字；清单为空表示"画面不应出现字幕/水印文字"。解析失败
+    按空清单处理（不猜允许项，宁可让 VLM 报问题由上层复核）。
+    """
+    try:
+        from shared.prompt_facts import extract_frame_text_spec
+    except Exception:  # noqa: BLE001
+        return []
+    allowed: list[str] = []
+    for frame_kind in ("first_frame", "last_frame"):
+        try:
+            spec = extract_frame_text_spec(dict(shot or {}), frame_kind) or {}
+        except Exception:  # noqa: BLE001 - 单帧规格缺失不影响另一帧
+            continue
+        for item in spec.get("allowed_texts") or []:
+            text = ""
+            if isinstance(item, dict):
+                text = str(item.get("exact_text") or item.get("text") or "")
+            elif isinstance(item, str):
+                text = item
+            if text.strip():
+                allowed.append(text.strip())
+    return list(dict.fromkeys(allowed))
+
+
+def build_contact_sheet_prompt(shot: dict | None = None,
+                               characters: list | None = None, *,
+                               has_first_ref: bool = False,
+                               has_last_ref: bool = False,
+                               ratios=CONTACT_SHEET_RATIOS) -> str:
+    """构造 contact_sheet 单次 VLM 检查的提示词（内容无关性：名单/文字来自输入）.
+
+    与 legacy ``maybe_qc_sync`` 的逐帧 prompt 不同：这里要求模型**横向对比**
+    多个时间点（并排图鉴伪更稳），只输出 4 项严格 JSON；显式要求忽略画风差异、
+    手指细节与正常运镜，避免把模型重绘误判成 critical。
+    """
+    main_subject = str((shot or {}).get("main_subject") or "").strip() or "（未提供，按画面判断）"
+    names = _contact_sheet_character_names(shot, characters)
+    allowed = _contact_sheet_text_policy(shot)
+    allowed_line = ("仅允许出现文字：%s" % "、".join(allowed[:6])) if allowed else \
+        "画面不应出现字幕、水印或乱码文字（无剧情允许文字）"
+    time_points = "/".join("T=%d%%" % int(round(float(r) * 100)) for r in ratios)
+    ref_parts = []
+    if has_first_ref:
+        ref_parts.append("REF_FF=输入首帧参考（视频开头应对齐它）")
+    if has_last_ref:
+        ref_parts.append("REF_LF=输入尾帧参考（视频结尾应到达它）")
+    ref_line = "；".join(ref_parts) if ref_parts else "本拼图不含首尾参考帧"
+    return "\n".join([
+        "你是视频质检员。这是一张由同一段视频抽帧拼成的 2×3 网格对比图，"
+        "每格顶部有标签：%s；%s。" % (time_points, ref_line),
+        "本镜主体：%s" % main_subject,
+        "应出现角色：%s" % names,
+        "文字策略：%s" % allowed_line,
+        "请横向对比各时间点，只检查以下 4 项（忽略画风差异、轻微手指/细节问题"
+        "和镜头正常运动）：",
+        "1. first_last_continuity：开头与结尾是否同一场景/主体/动作方向连续；",
+        "2. subject_presence：应出现人物/主体是否中途消失、凭空复制或换成别人；",
+        "3. prop_vehicle_morph：关键道具/载具是否中途严重缩水、变形或结构崩坏；",
+        "4. text_watermark：是否出现清单之外的非剧情字幕、水印或乱码文字。",
+        "只输出严格 JSON（不要解释、不要 markdown 代码块）：",
+        '{"first_last_continuity": {"pass": true, "reason": ""}, '
+        '"subject_presence": {"pass": true, "reason": ""}, '
+        '"prop_vehicle_morph": {"pass": true, "reason": ""}, '
+        '"text_watermark": {"pass": true, "reason": ""}}',
+        "任一检查不通过时 pass=false，并在 reason 用一句中文说明看到的具体问题。",
+    ])
+
+
+def parse_contact_sheet_verdict(text: str) -> dict:
+    """严格解析 contact_sheet 的 4 项 JSON 裁决.
+
+    任何缺失检查项、``pass`` 非布尔、无 JSON/非法 JSON、空响应都抛
+    :class:`ValueError`——调用方据此记 unverified（**绝不把解析失败当成通过**）。
+    容忍模型在 JSON 前后附带少量文本（``re.search`` 取首个对象）。
+    """
+    raw = str(text or "").strip()
+    if not raw:
+        raise ValueError("VLM 返回空内容")
+    match = re.search(r"\{.*\}", raw, re.S)
+    if not match:
+        raise ValueError("响应中没有 JSON 对象")
+    try:
+        data = json.loads(match.group(0))
+    except Exception as exc:  # noqa: BLE001
+        raise ValueError("JSON 解析失败: %s" % exc) from exc
+    if not isinstance(data, dict):
+        raise ValueError("JSON 顶层不是对象")
+    verdict: dict = {}
+    for item, _label in _CONTACT_SHEET_CHECK_ITEMS:
+        entry = data.get(item)
+        if not isinstance(entry, dict):
+            raise ValueError("缺少检查项 %s" % item)
+        passed = entry.get("pass")
+        if not isinstance(passed, bool):
+            raise ValueError("检查项 %s 的 pass 不是布尔值" % item)
+        verdict[item] = {"pass": passed,
+                         "reason": str(entry.get("reason") or "").strip()}
+    return verdict
+
+
+def _contact_sheet_visual_chat(sheet_path: Path, prompt: str) -> str:
+    """经 ``shared.image_qc`` 视觉通道发**一次**请求（动态解析，便于桩化）.
+
+    优先 ``_vision_chat``（检测/问答共用传输层），其次 ``_opencode_vision_chat``；
+    动态 import + getattr 保证 Q04 拆分后的 facade 与测试 monkeypatch 都生效。
+    通道缺失/调用异常向上抛，由调用方记 unverified。
+    """
+    import importlib
+    image_qc = importlib.import_module("shared.image_qc")
+    for name in ("_vision_chat", "_opencode_vision_chat"):
+        fn = getattr(image_qc, name, None)
+        if callable(fn):
+            return fn(sheet_path, prompt)
+    raise RuntimeError("shared.image_qc 未暴露视觉通道（_vision_chat/_opencode_vision_chat）")
+
+
+def qc_video_contact_sheet_result(video_path: Path, shot_idx: int, *,
+                                  shot: dict | None = None,
+                                  characters: list | None = None,
+                                  first_frame_path: Path | None = None,
+                                  last_frame_path: Path | None = None) -> VideoQcResult:
+    """contact_sheet 模式：抽 3 帧拼 1 张图，发 **1 次** VLM，判 4 项（0 元前置）.
+
+    只在 ``VIDEO_QC_ENABLED=1`` 且 0 元硬探针未判 critical 时由
+    ``parts/qc._qc_video_product_result`` 路由进来；本函数不读启用开关
+    （路由/判据单源在编排层）。
+
+    成本：FFmpeg 抽 3 帧 + Pillow 拼 1 张 + **1 次** VLM（legacy 三帧各 1 次
+    maybe_qc_sync=9 次）。三态严格：
+
+    - 4 项任一 ``pass=False`` ⇒ ``STATUS_CRITICAL`` + ``measured=True``（issues 带
+      item/code/reason，供报告层按证据类型分类）；
+    - 4 项全过 ⇒ ``STATUS_CLEAN`` + ``measured=True``；
+    - ffmpeg/Pillow 不可用 ⇒ ``STATUS_UNAVAILABLE``，拼图/抽帧失败、VLM 异常、
+      非法 JSON/字段缺失 ⇒ ``STATUS_UNVERIFIED``，二者 ``measured=False``
+      ——**绝不冒充通过**（消费方只有 ``measured=True`` 且 ``STATUS_CLEAN`` 才可
+      视为内容合格）。
+
+    拼图临时文件在 finally 删除，不落生产目录。
+    """
+    try:
+        import PIL  # noqa: F401 - 依赖可用性探测
+    except Exception as exc:  # noqa: BLE001 - 缺 Pillow=工具不可用
+        return VideoQcResult(STATUS_UNAVAILABLE, measured=False,
+                             reason="Pillow 不可用: %s" % exc)
+    if not _find_ffmpeg():
+        return VideoQcResult(STATUS_UNAVAILABLE, measured=False, reason="ffmpeg 不可用")
+    first_ref = Path(first_frame_path) if first_frame_path else None
+    last_ref = Path(last_frame_path) if last_frame_path else None
+    try:
+        sheet_path = build_video_contact_sheet(
+            video_path, first_frame_path=first_ref, last_frame_path=last_ref)
+    except Exception as exc:  # noqa: BLE001 - 抽帧/拼图失败=未验证，不误杀
+        return VideoQcResult(STATUS_UNVERIFIED, measured=False,
+                             reason="contact sheet 生成失败（未验证）: %s" % exc)
+    try:
+        prompt = build_contact_sheet_prompt(
+            shot, characters,
+            has_first_ref=bool(first_ref and first_ref.is_file()),
+            has_last_ref=bool(last_ref and last_ref.is_file()))
+        try:
+            raw = _contact_sheet_visual_chat(sheet_path, prompt)
+        except Exception as exc:  # noqa: BLE001 - 视觉通道失败=未验证
+            return VideoQcResult(STATUS_UNVERIFIED, measured=False,
+                                 reason="视觉通道异常（未验证）: %s" % exc)
+        try:
+            verdict = parse_contact_sheet_verdict(raw)
+        except Exception as exc:  # noqa: BLE001 - 解析失败=未验证
+            return VideoQcResult(STATUS_UNVERIFIED, measured=False,
+                                 reason="VLM 结果不可解析（未验证）: %s" % exc)
+        issues = []
+        for item, label in _CONTACT_SHEET_CHECK_ITEMS:
+            entry = verdict[item]
+            if entry["pass"]:
+                continue
+            issues.append({"item": item,
+                           "code": _CONTACT_SHEET_ISSUE_CODES[item],
+                           "severity": "critical",
+                           "message": entry["reason"] or label})
+        if issues:
+            return VideoQcResult(STATUS_CRITICAL, measured=True,
+                                 frames_checked=["contact_sheet"], issues=issues,
+                                 reason="contact sheet 检出 critical 视觉问题")
+        return VideoQcResult(STATUS_CLEAN, measured=True,
+                             frames_checked=["contact_sheet"], reason=None)
+    finally:
+        try:
+            Path(sheet_path).unlink(missing_ok=True)
+        except OSError:
+            pass
