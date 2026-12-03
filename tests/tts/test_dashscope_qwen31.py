@@ -98,7 +98,8 @@ def test_success_writes_wav_and_reports_applied(env, tmp_path):
         _req(instruction="语气慵懒"), str(tmp_path / "shot_5.mp3"))
     assert isinstance(res, TTSSuccessResult)
     assert res.save_path.endswith("shot_5.wav")
-    assert (tmp_path / "shot_5.wav").read_bytes() == b"RIFFxxxxWAVE"
+    # 伪 WAV 的 RIFF 长度字段非法（超过实际字节数），落盘前回填为真实长度 4；音频字节不变。
+    assert (tmp_path / "shot_5.wav").read_bytes() == b"RIFF\x04\x00\x00\x00WAVE"
     assert seen["url"].startswith("https://ws-test-0001.cn-beijing.maas.aliyuncs.com/")
     assert seen["json"]["input"]["instruction"] == "语气慵懒"
     assert res.applied["instruction"] is True

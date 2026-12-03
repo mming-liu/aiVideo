@@ -84,6 +84,31 @@ def declared_capabilities() -> ProviderCapabilities:
     )
 
 
+def fix_streaming_wav_header(audio_bytes: bytes) -> bytes:
+    """回填流式 WAV 头中超过实际长度的 RIFF / data 占位长度。
+
+    流式合成返回的头常写入 0xFFFFFFxx 之类的占位值。仅当声明长度大于实际字节数时
+    改为真实长度；只改头部长度字段，不改音频数据。非 WAV 或长度合法的输入原样返回。
+    """
+    total = len(audio_bytes)
+    if total < 12 or audio_bytes[:4] != b"RIFF" or audio_bytes[8:12] != b"WAVE":
+        return audio_bytes
+    buf = bytearray(audio_bytes)
+    if int.from_bytes(buf[4:8], "little") > total - 8:
+        buf[4:8] = (total - 8).to_bytes(4, "little")
+    pos = 12
+    while pos + 8 <= total:
+        chunk_id = bytes(buf[pos:pos + 4])
+        size = int.from_bytes(buf[pos + 4:pos + 8], "little")
+        if chunk_id == b"data":
+            available = total - (pos + 8)
+            if size > available:
+                buf[pos + 4:pos + 8] = available.to_bytes(4, "little")
+            break
+        pos += 8 + size + (size & 1)
+    return bytes(buf)
+
+
 class DashScopeQwen31TTSProvider(TTSServiceInterface):
     """Qwen-Audio-3.1 TTS（HTTP）。"""
 
@@ -166,4 +191,4 @@ class DashScopeQwen31TTSProvider(TTSServiceInterface):
     def _save_audio(audio_bytes: bytes, path: str) -> None:
         p = Path(path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_bytes(audio_bytes)
+        p.write_bytes(fix_streaming_wav_header(audio_bytes))
