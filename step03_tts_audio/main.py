@@ -246,6 +246,39 @@ def _duration_audit_dir(candidate_root, chapter_dir=None):
     return Path(chapter_dir if chapter_dir is not None else CHAPTER_DIR)
 
 
+def _attach_signal_qc(audit: dict, rows: list[dict]) -> dict:
+    """Q03：给审计里**已存在音频**的单元行挂只读信号体检 `signal_qc`.
+
+    只读行内 ``audio_path``（候选 attempt / 桩产物 / 正式产物同口径）；探测异常按
+    ``unavailable`` 记账并继续，绝不阻断审计写出与既有判定，也不吞成 ``ok``。
+    返回 ``{status: 单元数}`` 计数，供调用方日志汇总。
+    """
+    from step03_tts_audio.audio_signal_qc import probe_audio_signal, unavailable_record
+
+    units = {str(u.get("unit_id")): u for u in (audit.get("units") or [])
+             if isinstance(u, dict)}
+    counts: dict[str, int] = {}
+    for row in rows or []:
+        path_text = str(row.get("audio_path") or "")
+        unit = units.get(str(row.get("unit_id")))
+        if unit is None or not path_text:
+            continue
+        path = Path(path_text)
+        try:
+            record = probe_audio_signal(path)
+            if not isinstance(record, dict):
+                record = unavailable_record(path, code="probe_not_dict",
+                                            message="信号体检返回了非对象结果")
+        except Exception as exc:  # noqa: BLE001 - 体检异常不得阻断审计
+            record = unavailable_record(
+                path, code="probe_exception",
+                message="%s: %s" % (type(exc).__name__, str(exc)[:300]))
+        unit["signal_qc"] = record
+        status = str(record.get("status") or "unavailable")
+        counts[status] = counts.get(status, 0) + 1
+    return counts
+
+
 def _write_duration_audit(*, script: dict, gen_script: dict, plan: dict | None,
                           scope: dict, revision: str, provider: str,
                           target_dir, audio_mode: str = "",
@@ -259,6 +292,10 @@ def _write_duration_audit(*, script: dict, gen_script: dict, plan: dict | None,
     ``state=prepared``（不冒充超窗证据）。``audio_paths`` 给定时按单元 id 取**本次实际
     产物**路径（候选 attempt / 桩产物），不再假定正式 `audio_file()`——候选音频不在
     章目录。旁白只按**真实承载镜头与整段窗口**登记：N 序号是音轨编号，不是镜头号。
+
+    Q03：审计落盘前为每个**已存在音频**的单元行挂只读 ``signal_qc``（纯 FFmpeg
+    空音/削波/首尾死寂体检）；原有 audit 合同字段不变，体检异常只记
+    ``unavailable``，不影响审计写出与既有判定。
     """
     from shared.json_io import atomic_dump_json
     from shared.paths import audio_file, narration_audio_file
@@ -339,6 +376,11 @@ def _write_duration_audit(*, script: dict, gen_script: dict, plan: dict | None,
     audit = build_duration_audit(rows, script=gen_script, scope=scope,
                                  script_revision=revision, audio_mode=audio_mode,
                                  provider=provider)
+    try:
+        signal_counts = _attach_signal_qc(audit, rows)
+    except Exception as _signal_exc:  # noqa: BLE001 - 审计合同优先，体检失败只记账
+        signal_counts = {}
+        _logger.warn("[WARN] signal_qc 挂载失败（审计继续写出）: %s" % _signal_exc)
     target = Path(target_dir) / "step03_duration_audit.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     atomic_dump_json(target, audit, ensure_ascii=False, indent=2)
@@ -348,6 +390,8 @@ def _write_duration_audit(*, script: dict, gen_script: dict, plan: dict | None,
                     audit["summary"]["overflow_shot_count"],
                     len(audit["summary"].get("overflow_narrations") or []),
                     audit["summary"]["max_overflow_sec"], target))
+    if signal_counts:
+        _logger.info("[STEP03-SIGNAL] signal_qc=%s" % signal_counts)
     return audit
 
 
