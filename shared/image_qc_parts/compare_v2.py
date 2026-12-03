@@ -27,7 +27,11 @@ from pathlib import Path
 from PIL import Image, ImageDraw
 
 from shared.image_qc_parts._facade import facade
-from shared.image_qc_parts.contract_and_sidecar import QcIssue, QcResult
+from shared.image_qc_parts.contract_and_sidecar import (
+    QcIssue,
+    QcResult,
+    _compare_inputs_digest,
+)
 
 # ── 对比画布参数（纯本地 Pillow，0 费用）────────────────────────────────
 SHEET_MAX_SIDE = 1536          # 对比图长边上限（与 VLM 输入成本/可读性平衡）
@@ -508,6 +512,37 @@ def _resolve_prev_frame(frame_path, shot: dict | None, frame_kind: str) -> Path 
     return candidate if candidate.is_file() else None
 
 
+def _comparison_inputs(ref_paths, prev_frame_path) -> list[dict]:
+    """实际进入对比画布的**附加输入**身份（参考图 + 上游基准帧）.
+
+    目标帧本身已由 sidecar 的 ``image.sha256`` 绑定，这里登记会改变"对比证据"
+    的其余输入：Q05 审阅 P2 —— 上游基准帧不在 ``effective_refs`` 时，换掉它
+    也必须让旧 ``qc_passed`` 失效，因此把这些输入的身份+字节摘要写进 sidecar。
+    不存在的路径直接跳过（与画布构造口径一致：缺失的格子不会进入画布）。
+    """
+    items: list[dict] = []
+    seen: set[str] = set()
+    batches = (("reference", list(ref_paths or [])),
+               ("upstream", [prev_frame_path] if prev_frame_path else []))
+    for role, raw_paths in batches:
+        for raw in raw_paths:
+            path = Path(raw)
+            try:
+                if not path.is_file():
+                    continue
+                key = str(path.resolve())
+            except OSError:
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            sha = facade._sha256_file(path)
+            if not sha:
+                continue
+            items.append({"role": role, "path": str(path), "sha256": sha})
+    return items
+
+
 def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
                   characters: list | None = None, empty_scene: bool = False,
                   prompt: str | None = None, kf_index: int | None = None,
@@ -519,6 +554,7 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
     """
     sheet_path: Path | None = None
     expected: int | None = None
+    compare_inputs: list[dict] = []
     try:
         reference_lines = _frame_reference_lines(
             shot, frame_kind, characters, kf_index, spatial_context)
@@ -530,20 +566,32 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
         if generation_prompt:
             reference_lines.append(
                 "实际生成提示词（节选）：" + generation_prompt[:800])
+        # Q05 审阅 P2：先把实际送入画布的输入固定下来，随结果写进 sidecar，
+        # 供 qc_state 在回读时核对"对比证据"是否已变化（上游帧不在 effective_refs
+        # 时同样要被绑定）。
+        ref_paths = _collect_snapshot_refs(frame_path)
+        prev_frame = _resolve_prev_frame(frame_path, shot, frame_kind)
+        compare_inputs = _comparison_inputs(ref_paths, prev_frame)
         sheet_path = compose_qc_comparison_sheet(
             frame_path,
-            ref_paths=_collect_snapshot_refs(frame_path),
-            prev_frame_path=_resolve_prev_frame(frame_path, shot, frame_kind),
+            ref_paths=ref_paths,
+            prev_frame_path=prev_frame,
         )
         vlm_prompt = build_compare_v2_prompt(reference_lines, expected_count=expected)
         raw = facade._opencode_vision_chat(sheet_path, vlm_prompt)
     except Exception as exc:  # 调用/图片处理失败：软失败，不冒充通过
-        return QcResult(has_hallucination=False, issues=[], ok=False, raw_result="",
-                        error=f"compare_v2 QC 调用失败: {exc}")
+        failed = QcResult(has_hallucination=False, issues=[], ok=False, raw_result="",
+                          error=f"compare_v2 QC 调用失败: {exc}")
+        failed.compare_inputs = compare_inputs or None
+        return failed
     finally:
         if sheet_path is not None:
             try:
                 Path(sheet_path).unlink(missing_ok=True)
             except Exception:
                 pass
-    return parse_compare_v2_verdict(raw, expected_count=expected)
+    result = parse_compare_v2_verdict(raw, expected_count=expected)
+    result.compare_inputs = compare_inputs or None
+    result.compare_inputs_digest = (
+        _compare_inputs_digest(compare_inputs) if compare_inputs else "")
+    return result

@@ -48,6 +48,13 @@ class QcResult:
     # 不进入 build_repair_plan 决策，仅留痕供 qc_log 审计。理论翻转率 <10%，
     # 出现意味着模型状态异常而非 VLM 噪声
     unstable_flips: list | None = None
+    # Q05 审阅 P2（二审）：compare_v2 实际送入对比画布的**附加输入**身份
+    # （参考图/上游基准帧，不含已被 image.sha256 绑定的目标帧）。上游帧不在
+    # effective_refs 时也必须随 sidecar 绑定，否则换掉它仍会被当成 qc_passed。
+    # 由 compare_v2_qc 填充、生产写入路径（vimax_bridge._maybe_qc_frame）合并进
+    # frame meta；legacy 结果恒为 None，不改变旧 sidecar 语义。
+    compare_inputs: list[dict] | None = None
+    compare_inputs_digest: str = ""
 
 
 # ============================================================================
@@ -526,6 +533,59 @@ def build_qc_frame_meta(
     return meta
 
 
+def _compare_inputs_digest(items) -> str:
+    """对比输入清单的规范摘要（role/path/sha256，顺序敏感；纯确定性）."""
+    import hashlib
+
+    normalized = []
+    for entry in items or []:
+        if not isinstance(entry, dict):
+            continue
+        normalized.append({
+            "role": str(entry.get("role") or ""),
+            "path": str(entry.get("path") or ""),
+            "sha256": str(entry.get("sha256") or ""),
+        })
+    return hashlib.sha256(_canon_json(normalized).encode("utf-8")).hexdigest()
+
+
+def _verify_compare_inputs(bound_frame: dict) -> str:
+    """compare_v2 sidecar 的对比输入是否仍与磁盘一致；返回 stale reason 或 "".
+
+    只校验**显式声明了** ``compare_inputs`` 的 sidecar（legacy 结果无该字段，
+    既有语义不变）。overview：
+
+    - 字段缺失/结构非法 → ``compare_inputs_unbound``（无法证明对比证据没变）；
+    - 清单与 ``compare_inputs_digest`` 不符 → ``compare_inputs_tampered``；
+    - 任一输入文件缺失 → ``compare_input_missing``；
+    - 任一输入字节变化 → ``compare_input_changed``（Q05 审阅 P2 的核心反例：
+      上游基准帧不在 effective_refs 时，换掉它必须让旧 qc_passed 失效）。
+    """
+    items = (bound_frame or {}).get("compare_inputs")
+    if not isinstance(items, list) or not items:
+        return ""
+    normalized: list[dict] = []
+    for entry in items:
+        if not isinstance(entry, dict):
+            return "compare_inputs_unbound"
+        path = str(entry.get("path") or "")
+        sha = str(entry.get("sha256") or "")
+        if not path or not sha:
+            return "compare_inputs_unbound"
+        normalized.append({"role": str(entry.get("role") or ""),
+                           "path": path, "sha256": sha})
+    stored_digest = str((bound_frame or {}).get("compare_inputs_digest") or "")
+    if stored_digest and stored_digest != _compare_inputs_digest(normalized):
+        return "compare_inputs_tampered"
+    for entry in normalized:
+        path = Path(entry["path"])
+        if not path.is_file():
+            return "compare_input_missing"
+        if _sha256_file(path) != entry["sha256"]:
+            return "compare_input_changed"
+    return ""
+
+
 def _call_qc_state_compat(frame_path: str | Path, expected_frame: dict | None) -> dict:
     try:
         return facade.qc_state(frame_path, expected_frame=expected_frame)
@@ -563,6 +623,14 @@ def qc_state(
     if status == "qc_passed" and verdict_detail == "critical_reject":
         return {"status": "qc_stale", "reason": "verdict_inconsistent",
                 "image": image, "data": data}
+    # Q05 审阅 P2：compare_v2 的对比证据（参考图/上游基准帧）必须仍与磁盘一致。
+    # 只对已结算结论生效（qc_call_failed 本来就会被重跑）；legacy sidecar 无该字段。
+    bound_frame = data.get("frame") if isinstance(data.get("frame"), dict) else {}
+    if status in _SETTLED:
+        _compare_reason = _verify_compare_inputs(bound_frame)
+        if _compare_reason:
+            return {"status": "qc_stale", "reason": _compare_reason,
+                    "image": image, "data": data}
     if isinstance(expected_frame, dict) and expected_frame:
         bound_frame = data.get("frame") if isinstance(data.get("frame"), dict) else {}
         if not bound_frame:
