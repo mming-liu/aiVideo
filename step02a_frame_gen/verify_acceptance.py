@@ -76,6 +76,7 @@ def _verify_shot(
     *,
     shot: dict | None = None,
     characters: list | None = None,
+    spatial_context: dict | None = None,
 ) -> list[str]:
     from shared.image_qc import build_qc_frame_meta
 
@@ -94,7 +95,8 @@ def _verify_shot(
         if not _is_locked(shot_dir, role):
             problems.append("shot %s %s not locked" % (idx, role))
         exp = (
-            build_qc_frame_meta(shot, role, characters, frame_path=shot_dir / (
+            build_qc_frame_meta(shot, role, characters, spatial_context=spatial_context,
+                                frame_path=shot_dir / (
                 "first_frame.png" if role == "first_frame" else "last_frame.png"
             ))
             if isinstance(shot, dict) else None
@@ -226,6 +228,8 @@ def run_verify_only(script_path: Path, work_dir: Path, *,
         if isinstance(s, dict) and s.get("index") is not None:
             units_by_idx[int(s["index"])] = s
     characters = list(script.get("characters") or [])
+    from shared.spatial_contract import build_spatial_context as _bsc
+    spatial_context = _bsc(script)
 
     payloads: dict[int, dict] = {}
     problems: list[str] = []
@@ -236,6 +240,7 @@ def run_verify_only(script_path: Path, work_dir: Path, *,
         payloads[idx] = payload
         problems.extend(_verify_shot(
             payload, idx, work_dir, shot=units_by_idx.get(idx), characters=characters,
+            spatial_context=spatial_context,
         ))
     if problems:
         print(json.dumps({"ok": False, "code": "verify_failed",
@@ -302,6 +307,8 @@ def recheck_failed_qc(
     work_dir = Path(work_dir)
     script = json.loads(script_path.read_text(encoding="utf-8"))
     chars = list(script.get("characters") or [])
+    from shared.spatial_contract import build_spatial_context as _bsc
+    spatial_context = _bsc(script)
     units: list[dict] = []
     if isinstance(script.get("hook"), dict):
         units.append(script["hook"])
@@ -341,7 +348,8 @@ def recheck_failed_qc(
         for fkind, kf_i, fpath in candidates:
             if not fpath.is_file():
                 continue
-            meta = build_qc_frame_meta(shot, fkind, chars, kf_index=kf_i, frame_path=fpath)
+            meta = build_qc_frame_meta(shot, fkind, chars, kf_index=kf_i, frame_path=fpath,
+                                       spatial_context=spatial_context)
             before = qc_state(fpath, expected_frame=meta)
             if str(before.get("status") or "") not in target_statuses:
                 counts["skipped"] += 1

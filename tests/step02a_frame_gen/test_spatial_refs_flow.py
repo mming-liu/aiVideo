@@ -194,3 +194,20 @@ def test_three_preferred_spaces_keep_both_portraits_at_the_keyframe_boundary(mon
     # 上限 3 下肖像上限为 1：肖像必须存活，且优先于可选空间图
     assert any("p0.png" in p for p in sent), sent
     assert len(sent) == 3, sent
+
+
+def test_plan_and_generation_send_the_same_keyframe_refs(monkeypatch, tmp_path):
+    """执行计划预检的关键帧参考，必须与生成端实际发给适配器的列表逐项一致。"""
+    import step02a_frame_gen.execution_plan as ep
+    boat = _png(tmp_path / "boat.png", (0, 0, 200))
+    _fake_prop_bank(monkeypatch, {"甲载具": boat})
+    shot = _kf_shot([_entry("甲", space="V1")])
+    script = _script("preferred")
+    ctx = build_spatial_context(script)
+    calls = _run_kf(monkeypatch, tmp_path, script, shot, portraits_count=3)
+    assert calls, "生成端必须到达适配器边界"
+    monkeypatch.setattr(vb, "shot_work_dir", lambda idx: tmp_path / "work" / str(idx))
+    planned = ep._frame_refs(shot, [], "kf", kf_index=0, spatial_context=ctx,
+                             planned_frames={"kf"})
+    assert [e["path"] for e in planned] == calls[0]
+    assert boat in calls[0]

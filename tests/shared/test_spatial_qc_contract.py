@@ -129,3 +129,42 @@ def test_upstream_first_frame_change_invalidates_dependent_last_frame_refs(tmp_p
                                              qc.normalize_effective_refs([str(ff)]))
     assert d1["refs_digest"] != d2["refs_digest"]
     assert d1["request_digest"] != d2["request_digest"]
+
+
+def _sized_shot_and_ctx(width):
+    """镜头只靠空间绑定取尺寸（文本不点名载具），载具宽度是唯一变量。"""
+    from shared.spatial_contract import build_spatial_context
+    script = {
+        "scene_objects": {"物体甲": {"category": "船", "subtype": "型", "length_m": 6.0,
+                                    "width_m": width}},
+        "spatial_contract": {"version": 1, "spaces": [
+            {"id": "V", "name": "甲", "scene_object": "物体甲",
+             "regions": [{"id": "R1", "name": "一"}]}]},
+    }
+    shot = {"index": 4, "location": "湖面", "scene": "", "main_subject": "甲",
+            "ff_desc": "甲站在船头", "lf_desc": "", "core_keywords": [],
+            "frame_layouts": {"ff": [_e("A", region="R1")], "lf": [], "kfs": []}, "keyframes": []}
+    return shot, build_spatial_context(script)
+
+
+def test_real_sidecar_written_with_old_vehicle_size_is_stale_after_size_change(tmp_path):
+    """真实写侧（write_sidecar）记下旧尺寸的 QC 记录；仅改载具宽度后，真实读侧（qc_state）必须判 qc_stale。"""
+    from shared.image_qc import QcResult, build_qc_frame_meta, qc_state, write_sidecar
+    frame = tmp_path / "first_frame.png"
+    from PIL import Image
+    Image.new("RGB", (64, 64), (90, 90, 90)).save(frame)
+    shot, ctx_old = _sized_shot_and_ctx(1.5)
+    meta_written = build_qc_frame_meta(shot, "first_frame", [], frame_path=frame,
+                                       spatial_context=ctx_old)
+    write_sidecar(frame, QcResult(has_hallucination=False, ok=True), frame_meta=meta_written)
+
+    # 正对照：同一尺寸下旧记录仍有效
+    same = build_qc_frame_meta(shot, "first_frame", [], frame_path=frame, spatial_context=ctx_old)
+    assert qc_state(frame, expected_frame=same)["status"] == "qc_passed"
+
+    # 负例：只改载具宽度（镜头与帧完全不变）
+    _shot2, ctx_new = _sized_shot_and_ctx(1.9)
+    changed = build_qc_frame_meta(shot, "first_frame", [], frame_path=frame, spatial_context=ctx_new)
+    state = qc_state(frame, expected_frame=changed)
+    assert state["status"] == "qc_stale", state
+    assert state["status"] != "qc_passed"

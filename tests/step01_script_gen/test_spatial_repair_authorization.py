@@ -95,3 +95,20 @@ def test_replay_reports_through_the_structured_checker():
         revised, blocking_categories=set(), video_only_categories=set(),
         checklist_runner=lambda s: {"results": {}})
     assert any(i.code == "spatial_transition_missing" and i.severity == "hard" for i in issues)
+
+
+def test_keyframe_coverage_leaves_are_authorized_for_coverage_codes():
+    """关键帧取景 frame_coverage.kfs[i] 必须可被修订：否则关键帧取景错误无法修复。"""
+    shot = {"index": 1, "frame_layouts": {"ff": [_e("A")], "lf": [], "kfs": [[_e("A")]]},
+            "keyframes": [{"desc": "甲抬手"}],
+            "frame_coverage": {"kfs": [{"coverage": "partial", "space_id": "V",
+                                        "included_regions": ["R1"],
+                                        "excluded_regions": ["R2"]}]}}
+    for code in ("spatial_coverage_region_unknown", "spatial_coverage_contradiction",
+                 "spatial_offscreen_in_full_frame"):
+        paths = _writable(shot, code)
+        assert "frame_coverage.kfs.0.space_id" in paths or \
+            "frame_coverage.kfs.0.excluded_regions" in paths or \
+            "frame_coverage.kfs.0.coverage" in paths, (code, paths)
+    paths = _writable(shot, "spatial_coverage_region_unknown")
+    assert "frame_coverage.kfs.0.excluded_regions" in paths, paths

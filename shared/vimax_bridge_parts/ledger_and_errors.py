@@ -132,6 +132,7 @@ def _resolve_ledger_qc_verdict(
     qc_critical: bool,
     qc_last=None,
     kf_index: int | None = None,
+    spatial_context: dict | None = None,
 ) -> tuple[str, str, str]:
     """Derive (defect_class, qc_verdict, detail) from authoritative qc_state()."""
     if qc_last is not None and not getattr(qc_last, "ok", True):
@@ -140,6 +141,7 @@ def _resolve_ledger_qc_verdict(
         from shared.image_qc import build_qc_frame_meta, qc_state
         meta = build_qc_frame_meta(
             shot, frame_kind, characters, kf_index=kf_index, frame_path=frame_path,
+            spatial_context=spatial_context,
         )
         state = qc_state(Path(frame_path), expected_frame=meta)
         status = str(state.get("status") or "")

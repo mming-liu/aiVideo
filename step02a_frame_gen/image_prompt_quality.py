@@ -230,11 +230,15 @@ def build_image_product_quality(script: dict, work_dir: Path, *,
             names = ()
         return any((shot_dir_obj / nm).exists() for nm in names)
 
+    from shared.spatial_contract import build_spatial_context as _bsc
+    spatial_context = _bsc(script)
+
     def _check_frame_qc(
         shot_obj: dict, frame_path: Path, frame_kind: str, kf_index: int | None = None,
     ) -> dict:
         meta = build_qc_frame_meta(
             shot_obj, frame_kind, characters, kf_index=kf_index, frame_path=frame_path,
+            spatial_context=spatial_context,
         )
         st = qc_state(frame_path, expected_frame=meta, require_request_snapshot=True)
         status_val = str(st.get("status") or "qc_not_run")

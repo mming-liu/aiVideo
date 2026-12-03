@@ -1026,6 +1026,8 @@ def _validate_step02a_qc_binding(
 
     units_by_id: dict[str, dict] = {}
     characters: list = []
+    from shared.spatial_contract import build_spatial_context as _bsc
+    spatial_context = _bsc(script) if isinstance(script, dict) else None
     if isinstance(script, dict):
         characters = list(script.get("characters") or [])
         if isinstance(script.get("hook"), dict):
@@ -1064,7 +1066,8 @@ def _validate_step02a_qc_binding(
                     raise QualityGateError(f"step02a shot {shot_id} {fk} output missing: {fpath}")
                 long_kind = "first_frame" if fk == "ff" else "last_frame"
                 expected_frame = (
-                    build_qc_frame_meta(shot_obj, long_kind, characters, frame_path=fpath)
+                    build_qc_frame_meta(shot_obj, long_kind, characters, frame_path=fpath,
+                                                    spatial_context=spatial_context)
                     if isinstance(shot_obj, dict) else slot_qc.get("frame")
                 )
                 disk_qc = qc_state(
@@ -1092,7 +1095,8 @@ def _validate_step02a_qc_binding(
                     except (IndexError, ValueError):
                         kf_i = None
                     expected_frame = (
-                        build_qc_frame_meta(shot_obj, "keyframe", characters, kf_index=kf_i, frame_path=kf_path)
+                        build_qc_frame_meta(shot_obj, "keyframe", characters, kf_index=kf_i, frame_path=kf_path,
+                                                       spatial_context=spatial_context)
                         if isinstance(shot_obj, dict) else k_qc.get("frame")
                     )
                     disk_qc = qc_state(

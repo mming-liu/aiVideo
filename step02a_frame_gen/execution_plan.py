@@ -208,11 +208,58 @@ def _frame_prompt(
         return "", str(exc)[:500]
 
 
+def _keyframe_plan_refs(unit: dict, characters: list[dict], kf_index: int | None,
+                        spatial_context: dict | None,
+                        planned_frames: set[str] | None = None) -> list[dict]:
+    """关键帧参考清单：与生成端共用 keyframe_base_refs / assemble_keyframe_refs。
+
+    首帧/尾帧路径：本次计划要生成的帧视为存在（生成端先于关键帧生成它们）；
+    未计划的帧只在磁盘上已存在时才纳入，与生成端的存在性判断一致。
+    """
+    from shared.paths import FIRST_FRAME_FILENAME, LAST_FRAME_FILENAME
+    from shared.ref_compose import active_image_ref_limit
+    from shared.vimax_bridge import (_collect_scene_asset_refs, _frame_spec_closeup,
+                                     assemble_keyframe_refs, keyframe_base_refs,
+                                     shot_work_dir)
+
+    idx = unit.get("index", 0)
+    shot_dir = shot_work_dir(idx)
+    ff = shot_dir / FIRST_FRAME_FILENAME
+    lf = shot_dir / LAST_FRAME_FILENAME
+    ff_planned = planned_frames is None or "ff" in planned_frames
+    lf_planned = planned_frames is None or "lf" in planned_frames
+    ff_path = str(ff) if (ff_planned or ff.is_file()) else None
+    lf_path = str(lf) if (lf_planned or lf.is_file()) else None
+    ref_limit = active_image_ref_limit()
+    base, portraits, props = keyframe_base_refs(
+        unit, characters, ff_image_path=ff_path, ref_limit=ref_limit, ff_planned=ff_planned)
+    kfs = unit.get("keyframes") or []
+    kf = (kfs[kf_index] if kf_index is not None and 0 <= kf_index < len(kfs)
+          and isinstance(kfs[kf_index], dict) else {})
+    paths = assemble_keyframe_refs(
+        unit, characters, kf_index,
+        base_refs=base or None, portrait_refs=portraits or None, prop_refs=props or None,
+        ff_image_path=ff_path, lf_image_path=lf_path,
+        scene_alt_refs=_collect_scene_asset_refs(unit),
+        kf_desc_raw=str(kf.get("desc") or "").strip(), kf_stage=kf.get("stage"),
+        closeup=_frame_spec_closeup(unit, "keyframe", kf_index),
+        spatial_context=spatial_context, ref_limit=ref_limit,
+    )
+    return _ref_entries(list(paths or []))
+
+
 def _frame_refs(
     unit: dict, characters: list[dict], kind: str, kf_index: int | None = None,
-    *, spatial_context: dict | None = None,
+    *, spatial_context: dict | None = None, planned_frames: set[str] | None = None,
 ) -> list[dict]:
-    """画面计划里的参考图清单（**只读**：不拼图、不写报告）."""
+    """画面计划里的参考图清单（**只读**：不拼图、不写报告）.
+
+    关键帧（kf）与生成端共用 `keyframe_base_refs` / `assemble_keyframe_refs`，
+    计划看到的列表即发送给适配器的列表（同一磁盘状态下）。
+    """
+    if kind == "kf":
+        return _keyframe_plan_refs(unit, characters, kf_index, spatial_context, planned_frames)
+
     from shared.paths import FIRST_FRAME_FILENAME
     from shared.vimax_bridge import _collect_frame_refs_for_shot, shot_work_dir
     from shared.ref_compose import active_image_ref_limit, fit_refs
@@ -350,7 +397,8 @@ def _preflight_unit(unit: dict, characters: list[dict], frames: set[str] | None,
 def _frame_entry(unit: dict, characters: list[dict], kind: str, model: str,
                  *, frame_label: str | None = None,
                  kf_index: int | None = None,
-                 spatial_context: dict | None = None) -> dict:
+                 spatial_context: dict | None = None,
+                 planned_frames: set[str] | None = None) -> dict:
     idx = unit.get("index", 0)
     label = frame_label or kind
     prompt, prompt_error = _frame_prompt(unit, characters, kind, kf_index=kf_index,
@@ -358,7 +406,7 @@ def _frame_entry(unit: dict, characters: list[dict], kind: str, model: str,
     from shared.spatial_contract import SpatialBindingError
     binding_error: str | None = None
     try:
-        refs = _frame_refs(unit, characters, kind, kf_index=kf_index,
+        refs = _frame_refs(unit, characters, kind, kf_index=kf_index, planned_frames=planned_frames,
                            spatial_context=spatial_context)
     except SpatialBindingError as exc:
         # 空间绑定非法或必需参考缺失：该帧阻断，不得以空参考继续进入 ready
@@ -540,7 +588,7 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
                     frame = _frame_entry(
                         unit, chars, "kf", model,
                         frame_label=f"kf{i}", kf_index=i,
-                        spatial_context=spatial_context,
+                        spatial_context=spatial_context, planned_frames=frames,
                     )
                     frame.update({"moment": "key_moment",
                                   "responsibility": f"关键帧 {i}: {_text(kf.get('desc')) or '关键状态'}"})
@@ -548,7 +596,7 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
                     all_frames.append(frame)
                 continue
             frame = _frame_entry(unit, chars, kind, model,
-                                 spatial_context=spatial_context)
+                                 spatial_context=spatial_context, planned_frames=frames)
             if shot_issues and entry["status"] == "blocked":
                 frame["status"] = "blocked"
             entry["frames"].append(frame)

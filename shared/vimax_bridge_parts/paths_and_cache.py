@@ -324,7 +324,8 @@ def _validate_frame(path: str, min_kb: float = 5) -> bool:
 async def _maybe_qc_frame(shot: dict, frame_path: str | None, frame_kind: str,
                           characters: list | None = None, empty_scene: bool = False,
                           prompt: str | None = None, variation: str = "",
-                          kf_index: int | None = None) -> bool:
+                          kf_index: int | None = None, *,
+                          spatial_context: dict | None = None) -> bool:
     """帧生成后执行视觉质检（软失败，不阻断流水线）.
 
     通过 shared/image_qc.py（OpenCode Go 视觉通道）对帧图做内容质检；
@@ -363,10 +364,11 @@ async def _maybe_qc_frame(shot: dict, frame_path: str | None, frame_kind: str,
         pre_digest = pre.get("sha256") or None
         frame_meta = build_qc_frame_meta(
             shot, frame_kind, characters, kf_index=kf_index, frame_path=frame_path,
+            spatial_context=spatial_context,
         )
         result = await asyncio.to_thread(
             maybe_qc_sync, frame_path, shot, frame_kind, characters, empty_scene, prompt,
-            kf_index,
+            kf_index, spatial_context=spatial_context,
         )
         # v6.54.1：完整结果暂存——QC critical 分支据此构建局部修复计划
         try:
@@ -920,7 +922,8 @@ async def _doodle_refine_first_frame(
         return None
 
 async def _accept_doodle_refinement(refined, target, shot, frame_kind, characters,
-                                    empty_scene, prompt=None, kf_index=None):
+                                    empty_scene, prompt=None, kf_index=None, *,
+                                    spatial_context=None):
     """二修候选的准入：QC 通过才覆盖原图，未知/跳过 QC 一律保留原图.
 
     P0-6：旧路径把带 8px 红框的候选直接 replace 覆盖已过 QC 的原图，既不复检
@@ -956,7 +959,8 @@ async def _accept_doodle_refinement(refined, target, shot, frame_kind, character
     probe.pop("_qc_last", None)
     critical = await _proxy__maybe_qc_frame(
         probe, str(candidate), frame_kind, characters, empty_scene,
-        prompt=prompt + "；不得保留红框、标注线或编辑标记", kf_index=kf_index)
+        prompt=prompt + "；不得保留红框、标注线或编辑标记", kf_index=kf_index,
+        spatial_context=spatial_context)
     result = probe.get("_qc_last")
     if critical or not getattr(result, "ok", False) or getattr(result, "error", "") == "skipped":
         return False
@@ -981,6 +985,7 @@ async def _accept_doodle_refinement(refined, target, shot, frame_kind, character
         )
         frame_meta = build_qc_frame_meta(
             shot, frame_kind, characters, kf_index=kf_index, frame_path=target,
+            spatial_context=spatial_context,
         )
         write_sidecar(target, result, frame_meta=frame_meta)
     except Exception:

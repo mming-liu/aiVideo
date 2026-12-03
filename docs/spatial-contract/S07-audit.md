@@ -40,14 +40,18 @@
 |---|---|---|
 | 1. 合法局部取景、遮挡、人物离场、时间跳跃可通过 | 通过 | `test_spatial_contract.py` 中的合法路径用例；`test_spatial_repair_authorization.py::test_legal_local_framing_revision_passes_replay` |
 | 2. 有结构化证据的连戏矛盾被拒收，并指出角色、空间、帧位与字段 | 通过 | `test_collect_structured_issues_reports_spatial_finding_with_location`；`test_silently_removing_a_same_space_person_is_rejected_on_replay` |
-| 3. 空间规格与参考进入实际发送请求，预检与实跑一致 | **部分通过** | 执行计划携带上下文快照并复算 digest；尺寸与空间参考进入关键帧请求边界测试。**未完成**：执行计划的关键帧参考仍由另一条组装路径生成，与生成端的最终参考列表不完全相同 |
+| 3. 空间规格与参考进入实际发送请求，预检与实跑一致 | 通过 | 关键帧参考由 `keyframe_base_refs` 与 `assemble_keyframe_refs` 统一组装，执行计划与生成端共用；`test_plan_and_generation_send_the_same_keyframe_refs` 逐项比对计划列表与适配器实际收到的列表 |
 | 4. 候选运行不读正式章补缺，不改正式产物 | 通过 | `test_s07_candidate_isolation.py`；本次未写入 `output/` |
-| 5. 契约、参考或图片变化后旧验收失效 | 通过 | `test_spatial_qc_contract.py`：契约指纹变化、旧记录判为 `qc_stale`（`frame_contract_digest_mismatch`）、上游首帧字节变化使尾帧参考摘要变化 |
+| 5. 契约、参考或图片变化后旧验收失效 | 通过 | `test_spatial_qc_contract.py`：契约指纹变化；仅改载具宽度，经真实写侧 `write_sidecar` 写入的记录被真实读侧 `qc_state` 判为 `qc_stale`（正对照仍为 `qc_passed`）；上游首帧字节变化使尾帧参考摘要变化 |
 
-第 3 条未完全通过。这是一个已知的遗留问题，本轮没有修复。
+判据 3 与判据 5 已在后续修订中闭合（见 4）。
 
 ## 5. 已知限制
 
-- QC 的空间尺寸锚点只在能传入空间上下文的调用点生效。生成链路中的 `_maybe_qc_frame` 仍未线程化，因此其 QC 指纹不含尺寸行；这一侧会保守地判为失效，而不会误判为有效。
+- QC 指纹的尺寸行只对带空间字段的镜头生效。旧格式镜头的文本匹配尺寸不入指纹，因此改动旧镜头的 `scene_objects` 尺寸不会使其旧 QC 记录失效；这是为避免写侧与读侧是否带上下文不同而误判，代价是旧镜头的尺寸变化不触发重验。
 - 空间问句只来自镜头自身的空间字段，不包括尺寸判断。
 - 修订授权为空间 code 增加了帧叶子与取景、转移、连续关系的授权；空间登记（`spatial_contract.spaces`）与参考策略不授权，仍由内容生产者修改。
+
+## 6. 候选范围说明
+
+第 5 镜候选只用于 S07 离线隔离样本，不得采纳。它没有写 rame_coverage，也没有声明画外在场的角色（听香），因此不代表完整的第 5 镜空间事实。

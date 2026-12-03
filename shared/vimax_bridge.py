@@ -2914,7 +2914,7 @@ async def _gen_first_frame_async(
             if ff_hash_path.exists():
                 saved_hash = ff_hash_path.read_text(encoding="utf-8").strip()
                 if saved_hash == current_hash and _validate_frame(str(ff_path)):
-                    if await _maybe_qc_frame(shot, str(ff_path), "first_frame", characters, empty_scene):
+                    if await _maybe_qc_frame(shot, str(ff_path), "first_frame", characters, empty_scene, spatial_context=spatial_context):
                         if _del_frame_unless_protected(
                                 shot, ff_path, ff_hash_path, "首帧", idx, logger,
                                 "first_frame"):
@@ -2926,7 +2926,7 @@ async def _gen_first_frame_async(
                     logger.verbose(f"  [FRAME] 首帧 shot_{idx} 哈希不匹配或缓存无效，重新生成")
             elif script_mtime is not None and ff_path.stat().st_mtime >= script_mtime:
                 if _validate_frame(str(ff_path)):
-                    if await _maybe_qc_frame(shot, str(ff_path), "first_frame", characters, empty_scene):
+                    if await _maybe_qc_frame(shot, str(ff_path), "first_frame", characters, empty_scene, spatial_context=spatial_context):
                         if _del_frame_unless_protected(
                                 shot, ff_path, ff_hash_path, "首帧", idx, logger,
                                 "first_frame"):
@@ -2935,7 +2935,7 @@ async def _gen_first_frame_async(
                     else:
                         return str(ff_path)
             elif script_mtime is None and _validate_frame(str(ff_path)):
-                if await _maybe_qc_frame(shot, str(ff_path), "first_frame", characters, empty_scene):
+                if await _maybe_qc_frame(shot, str(ff_path), "first_frame", characters, empty_scene, spatial_context=spatial_context):
                     if _del_frame_unless_protected(
                             shot, ff_path, ff_hash_path, "首帧", idx, logger,
                             "first_frame"):
@@ -3004,12 +3004,13 @@ async def _gen_first_frame_async(
             ff_hash_path.write_text(current_hash, encoding="utf-8")
             _cx = _shot_complexity_label(shot, characters, "first_frame")
             qc_critical = await _maybe_qc_frame(shot, str(ff_path), "first_frame", characters, empty_scene,
-                                                 variation=attempt_variation)
+                                                 variation=attempt_variation, spatial_context=spatial_context)
             _qc_last = shot.get("_qc_last")
             _df_cls, _qc_verdict, _qc_detail = _resolve_ledger_qc_verdict(
                 ff_path, shot, "first_frame", characters,
                 qc_critical=qc_critical, qc_last=_qc_last,
-            )
+             spatial_context=spatial_context,
+)
             if _df_cls == FAILURE_QC_DISPUTE:
                 shot["_last_failure_class"] = FAILURE_QC_DISPUTE
                 _emit_stage4_ledger(
@@ -3043,7 +3044,8 @@ async def _gen_first_frame_async(
                     _, _rep_v, _rep_d = _resolve_ledger_qc_verdict(
                         ff_path, shot, "first_frame", characters,
                         qc_critical=False, qc_last=shot.get("_qc_last"),
-                    )
+                     spatial_context=spatial_context,
+)
                     from shared.image_qc import frame_identity as _fi
                     _emit_stage4_ledger(
                         shot, "first_frame", attempt + 1,
@@ -3092,7 +3094,7 @@ async def _gen_first_frame_async(
                     str(doodle_tmp), idx,
                 )
                 if await _accept_doodle_refinement(refined, ff_path, shot, "first_frame",
-                                                  characters, empty_scene, ff_desc_full):
+                                                  characters, empty_scene, ff_desc_full, spatial_context=spatial_context):
                     _bridge_log(f"  [DOODLE] shot{idx} 区域编辑成功覆盖首帧 (phrase={doodle_cfg['phrase']})")
                 else:
                     _bridge_log(f"  [DOODLE] shot{idx} 区域编辑失败，保留原图")
@@ -3227,7 +3229,7 @@ async def _gen_last_frame_async(
             if lf_hash_path.exists():
                 saved_hash = lf_hash_path.read_text(encoding="utf-8").strip()
                 if saved_hash == current_hash and _validate_frame(str(lf_path)):
-                    if await _maybe_qc_frame(shot, str(lf_path), "last_frame", characters, empty_scene):
+                    if await _maybe_qc_frame(shot, str(lf_path), "last_frame", characters, empty_scene, spatial_context=spatial_context):
                         if _del_frame_unless_protected(
                                 shot, lf_path, lf_hash_path, "尾帧", idx, logger,
                                 "last_frame"):
@@ -3239,7 +3241,7 @@ async def _gen_last_frame_async(
                     logger.verbose(f"  [FRAME] 尾帧 shot_{idx} 哈希不匹配或缓存无效，重新生成")
             elif script_mtime is not None and lf_path.stat().st_mtime >= script_mtime:
                 if _validate_frame(str(lf_path)):
-                    if await _maybe_qc_frame(shot, str(lf_path), "last_frame", characters, empty_scene):
+                    if await _maybe_qc_frame(shot, str(lf_path), "last_frame", characters, empty_scene, spatial_context=spatial_context):
                         if _del_frame_unless_protected(
                                 shot, lf_path, lf_hash_path, "尾帧", idx, logger,
                                 "last_frame"):
@@ -3249,7 +3251,7 @@ async def _gen_last_frame_async(
                         return str(lf_path)
             elif script_mtime is None and _validate_frame(str(lf_path)):
                 if _validate_frame(str(lf_path)):
-                    if await _maybe_qc_frame(shot, str(lf_path), "last_frame", characters, empty_scene):
+                    if await _maybe_qc_frame(shot, str(lf_path), "last_frame", characters, empty_scene, spatial_context=spatial_context):
                         if _del_frame_unless_protected(
                                 shot, lf_path, lf_hash_path, "尾帧", idx, logger,
                                 "last_frame"):
@@ -3325,12 +3327,13 @@ async def _gen_last_frame_async(
             lf_hash_path.write_text(current_hash, encoding="utf-8")
             _cx = _shot_complexity_label(shot, characters, "last_frame")
             qc_critical = await _maybe_qc_frame(shot, str(lf_path), "last_frame", characters, empty_scene,
-                                                 variation=attempt_variation)
+                                                 variation=attempt_variation, spatial_context=spatial_context)
             _qc_last = shot.get("_qc_last")
             _df_cls, _qc_verdict, _qc_detail = _resolve_ledger_qc_verdict(
                 lf_path, shot, "last_frame", characters,
                 qc_critical=qc_critical, qc_last=_qc_last,
-            )
+             spatial_context=spatial_context,
+)
             if _df_cls == FAILURE_QC_DISPUTE:
                 shot["_last_failure_class"] = FAILURE_QC_DISPUTE
                 _emit_stage4_ledger(
@@ -3364,7 +3367,8 @@ async def _gen_last_frame_async(
                     _, _rep_v, _rep_d = _resolve_ledger_qc_verdict(
                         lf_path, shot, "last_frame", characters,
                         qc_critical=False, qc_last=shot.get("_qc_last"),
-                    )
+                     spatial_context=spatial_context,
+)
                     from shared.image_qc import frame_identity as _fi
                     _emit_stage4_ledger(
                         shot, "last_frame", attempt + 1,
@@ -3525,6 +3529,76 @@ def _compose_kf_refs(base_refs: list, *, kf_desc_raw: str, ff_desc: str,
     return refs
 
 
+def keyframe_base_refs(shot: dict, characters: list | None, *, ff_image_path,
+                       ref_limit: int, ff_planned: bool = False):
+    """关键帧基础参考：人物肖像 → 首帧整图（已生成时）→ 道具。
+
+    生成端（gen_shot_frames）与执行计划（execution_plan）共用本函数，保证两边的候选集一致。
+    返回 (base_refs, portrait_refs, prop_refs)。
+    """
+    frame_desc = " ".join(filter(None, [
+        shot.get("ff_desc", ""), shot.get("lf_desc", ""),
+        shot.get("motion_desc", "") or shot.get("prompt", ""),
+    ]))
+    # 优先级 1：角色肖像（人物一致性最关键）
+    portrait_refs = _collect_portrait_refs_for_shot(
+        shot, characters, limit=max(1, ref_limit - 2), frame_desc=frame_desc)
+    kf_refs: list[str] = list(portrait_refs)
+    # 优先级 2：首帧整图（环境锚定）—— 仅当首帧已生成
+    # ff_planned：计划阶段首帧尚未生成，但本次运行会先生成它，因此视为已存在
+    if (ff_image_path and (ff_planned or Path(ff_image_path).exists())
+            and len(kf_refs) < ref_limit):
+        kf_refs.append(str(ff_image_path))
+    # 优先级 3：道具资产图（有剩余额度再加）
+    prop_refs: list[str] = []
+    if len(kf_refs) < ref_limit:
+        prop_refs = _collect_prop_asset_refs(
+            shot, limit=ref_limit - len(kf_refs), frame_desc=frame_desc, characters=characters)
+        kf_refs.extend(prop_refs[:ref_limit - len(kf_refs)])
+    return kf_refs, portrait_refs, prop_refs
+
+
+def assemble_keyframe_refs(shot: dict, characters: list | None, kf_index: int | None, *,
+                           base_refs, portrait_refs, prop_refs, ff_image_path,
+                           lf_image_path, scene_alt_refs, kf_desc_raw: str,
+                           kf_stage, closeup: bool, spatial_context: dict | None,
+                           ref_limit: int, logger=None) -> list[str]:
+    """单个关键帧的最终参考列表（生成端与执行计划共用）。
+
+    顺序：逐帧重配（肖像名单、ff/场景替换、道具）→ 空间参考与人物身份参考按
+    `allocate_frame_refs` 分配容量（必需项与身份项放不下时明确阻断）。
+    """
+    refs = list(base_refs or [])
+    kf_prop_scan = _build_kf_prop_scan(shot, kf_index, kf_desc_raw)
+    kf_portraits = None
+    if refs and (ff_image_path or prop_refs or portrait_refs):
+        if portrait_refs is not None:
+            roster = _frame_spec_roster(shot, "keyframe", kf_index)
+            if roster is not None:
+                kf_portraits = _collect_portrait_refs_for_shot(
+                    shot, characters, limit=max(1, ref_limit - 2),
+                    frame_desc=kf_prop_scan, roster=roster)
+        refs = _compose_kf_refs(
+            refs, kf_desc_raw=kf_desc_raw, ff_desc=shot.get("ff_desc", ""),
+            kf_stage=kf_stage,
+            ff_image_path=ff_image_path, scene_alt_refs=scene_alt_refs,
+            prop_ref_paths=prop_refs, prop_scan=kf_prop_scan,
+            portrait_ref_paths=portrait_refs,
+            portrait_replacements=kf_portraits,
+            lf_image_path=lf_image_path,
+            closeup=closeup,
+            shot=shot, characters=characters, logger=logger)
+    frame_id = f"kf{kf_index}" if kf_index is not None else None
+    tiers = _collect_space_refs_tiered(shot, spatial_context=spatial_context, frame_id=frame_id)
+    if tiers:
+        identity_set = set(portrait_refs or []) | set(kf_portraits or [])
+        identity = [r for r in refs if r in identity_set]
+        other = [r for r in refs if r not in identity_set]
+        refs = allocate_frame_refs(space_tiers=tiers, identity_refs=identity,
+                                   other_refs=other, limit=ref_limit, frame_id=frame_id)
+    return refs
+
+
 async def _gen_keyframes_async(
     image_adapter, shots_dir: Path, shot: dict, force: bool,
     script_mtime: float | None = None,
@@ -3639,7 +3713,7 @@ async def _gen_keyframes_async(
                         if await _maybe_qc_frame(shot, str(kf_path), "keyframe",
                                                  characters, empty_scene,
                                                  prompt=shot.get(f"kf_{i}_desc_final"),
-                                                 kf_index=i):
+                                                 kf_index=i, spatial_context=spatial_context):
                             if _del_frame_unless_protected(
                                     shot, kf_path, kf_hash_path, f"关键帧{i}", idx,
                                     _kf_logger, "keyframe", i):
@@ -3656,7 +3730,7 @@ async def _gen_keyframes_async(
                         if await _maybe_qc_frame(shot, str(kf_path), "keyframe",
                                                  characters, empty_scene,
                                                  prompt=shot.get(f"kf_{i}_desc_final"),
-                                                 kf_index=i):
+                                                 kf_index=i, spatial_context=spatial_context):
                             if _del_frame_unless_protected(
                                     shot, kf_path, kf_hash_path, f"关键帧{i}", idx,
                                     _kf_logger, "keyframe", i):
@@ -3670,7 +3744,7 @@ async def _gen_keyframes_async(
                     if await _maybe_qc_frame(shot, str(kf_path), "keyframe",
                                              characters, empty_scene,
                                              prompt=shot.get(f"kf_{i}_desc_final"),
-                                             kf_index=i):
+                                             kf_index=i, spatial_context=spatial_context):
                         if _del_frame_unless_protected(
                                 shot, kf_path, kf_hash_path, f"关键帧{i}", idx,
                                 _kf_logger, "keyframe", i):
@@ -3698,44 +3772,17 @@ async def _gen_keyframes_async(
                 spatial_context=spatial_context,
             )
             _kf_prop_scan = _build_kf_prop_scan(shot, _kf_idx_in_shot, kf_desc_raw)
-            refs = reference_paths if reference_paths else []
-            # 09-13：逐帧重配参考图（ff 整图锚条件化 + 道具/肖像参图 per-frame）。
-            # 零 prompt 改动，只动参考图；base_refs 不变时原样返回（缓存语义不变）。
-            _kf_portraits = None
-            if refs and (ff_image_path or prop_ref_paths or portrait_ref_paths):
-                # 肖像逐帧名单（spec on_screen）：本帧缺席角色的肖像不拼图——
-                # 全量肖像会拉模型画全员（shot_0 lf extra_person 3 vs 1 根因）。
-                # roster=None（spec 缺失）→ 不换，保留 per-shot 组装结果。
-                _kf_portraits = None
-                if portrait_ref_paths is not None:
-                    _kf_roster = _frame_spec_roster(shot, "keyframe", _kf_idx_in_shot)
-                    if _kf_roster is not None:
-                        from shared.ref_compose import active_image_ref_limit as _arl
-                        _kf_portraits = _collect_portrait_refs_for_shot(
-                            shot, characters, limit=max(1, _arl() - 2),
-                            frame_desc=_kf_prop_scan, roster=_kf_roster)
-                refs = _compose_kf_refs(
-                    refs, kf_desc_raw=kf_desc_raw, ff_desc=shot.get("ff_desc", ""),
-                    kf_stage=kf.get("stage"),
-                    ff_image_path=ff_image_path, scene_alt_refs=scene_alt_refs,
-                    prop_ref_paths=prop_ref_paths, prop_scan=_kf_prop_scan,
-                    portrait_ref_paths=portrait_ref_paths,
-                    portrait_replacements=_kf_portraits,
-                    lf_image_path=lf_image_path,
-                    closeup=_frame_spec_closeup(shot, "keyframe", _kf_idx_in_shot),
-                    shot=shot, characters=characters, logger=_kf_logger)
-
-            # 参考容量按优先级分配（allocate_frame_refs）：必需空间参考 → 人物身份参考 →
-            # 可选空间参考 → 其余参考。必需项与人物身份项放不下时明确阻断，不静默裁剪身份。
-            if _kf_tiers:
-                from shared.ref_compose import active_image_ref_limit as _kf_arl
-                _kf_limit = _kf_arl()
-                _identity_set = set(portrait_ref_paths or []) | set(_kf_portraits or [])
-                _kf_identity = [r for r in (refs or []) if r in _identity_set]
-                _kf_other = [r for r in (refs or []) if r not in _identity_set]
-                refs = allocate_frame_refs(
-                    space_tiers=_kf_tiers, identity_refs=_kf_identity,
-                    other_refs=_kf_other, limit=_kf_limit, frame_id=_kf_frame_id)
+            from shared.ref_compose import active_image_ref_limit as _kf_arl2
+            ref_limit_kf = _kf_arl2()
+            refs = assemble_keyframe_refs(
+                shot, characters, _kf_idx_in_shot,
+                base_refs=reference_paths, portrait_refs=portrait_ref_paths,
+                prop_refs=prop_ref_paths, ff_image_path=ff_image_path,
+                lf_image_path=lf_image_path, scene_alt_refs=scene_alt_refs,
+                kf_desc_raw=kf_desc_raw, kf_stage=kf.get("stage"),
+                closeup=_frame_spec_closeup(shot, "keyframe", _kf_idx_in_shot),
+                spatial_context=spatial_context, ref_limit=ref_limit_kf,
+                logger=_kf_logger)
             _kf_preflight = _check_frame_contract_preflight(
                 shot, "keyframe", characters, kf_index=_kf_idx_in_shot,
             )
@@ -3836,12 +3883,13 @@ async def _gen_keyframes_async(
                     shot, str(kf_path), "keyframe", characters,
                     empty_scene, prompt=kf_desc_full,
                     variation=attempt_variation,
-                    kf_index=i)
+                    kf_index=i, spatial_context=spatial_context)
                 _qc_last = shot.get("_qc_last")
                 _df_cls, _qc_verdict, _qc_detail = _resolve_ledger_qc_verdict(
                     kf_path, shot, "keyframe", characters,
                     qc_critical=qc_critical, qc_last=_qc_last, kf_index=i,
-                )
+                 spatial_context=spatial_context,
+)
                 if _df_cls == FAILURE_QC_DISPUTE:
                     shot["_last_failure_class"] = FAILURE_QC_DISPUTE
                     _emit_stage4_ledger(
@@ -3877,7 +3925,8 @@ async def _gen_keyframes_async(
                         _, _rep_v, _rep_d = _resolve_ledger_qc_verdict(
                             kf_path, shot, "keyframe", characters,
                             qc_critical=False, qc_last=shot.get("_qc_last"), kf_index=i,
-                        )
+                         spatial_context=spatial_context,
+)
                         from shared.image_qc import frame_identity as _fi
                         _emit_stage4_ledger(
                             shot, f"keyframe_{i}", attempt + 1,
@@ -3929,7 +3978,7 @@ async def _gen_keyframes_async(
                         str(doodle_tmp), idx,
                     )
                     if await _accept_doodle_refinement(refined, kf_path, shot, "keyframe",
-                                                      characters, empty_scene, kf_desc_full, i):
+                                                      characters, empty_scene, kf_desc_full, i, spatial_context=spatial_context):
                         _kf_logger.verbose(f"  [DOODLE] shot{idx} keyframe_{i} 区域编辑成功覆盖 (phrase={kf_doodle_cfg['phrase']})")
                     else:
                         _kf_logger.verbose(f"  [DOODLE] shot{idx} keyframe_{i} 区域编辑失败，保留原图")
@@ -4075,40 +4124,8 @@ async def gen_shot_frames(
         # 人物动作变化通过 prompt "环境不变、仅人物动作与景别变化" 引导（2b）。
         from shared.ref_compose import active_image_ref_limit
         ref_limit = active_image_ref_limit()
-        kf_refs: list[str] = []
-
-        # 优先级 1：角色肖像（人物一致性最关键）
-        portrait_refs = _collect_portrait_refs_for_shot(
-            shot, characters, limit=max(1, ref_limit - 2),
-            frame_desc=" ".join(filter(None, [
-                shot.get("ff_desc", ""), shot.get("lf_desc", ""),
-                shot.get("motion_desc", "") or shot.get("prompt", ""),
-            ])),
-        )
-        kf_refs.extend(portrait_refs)
-
-        # 优先级 2：首帧整图（环境锚定）—— 仅当首帧已生成
-        if ff_path_str and Path(ff_path_str).exists() and len(kf_refs) < ref_limit:
-            kf_refs.append(str(ff_path_str))
-
-        # 优先级 3：道具资产图（有剩余额度再加）
-        # 09-13：prop_refs_for_kf 留作 per-frame 重配的对照组（按合并文本匹配的
-        # 道具参图会在 _compose_kf_refs 里被本帧匹配结果替换）
-        prop_refs_for_kf: list[str] = []
-        if len(kf_refs) < ref_limit:
-            prop_refs_for_kf = _collect_prop_asset_refs(
-                shot, limit=ref_limit - len(kf_refs),
-                frame_desc=" ".join(filter(None, [
-                    shot.get("ff_desc", ""), shot.get("lf_desc", ""),
-                    shot.get("motion_desc", "") or shot.get("prompt", ""),
-                ])),
-                characters=characters,
-            )
-            kf_refs.extend(prop_refs_for_kf[:ref_limit - len(kf_refs)])
-
-        # 兜底：如果上面组装失败（如空镜），回退原始 frame_refs_kf
-        if not kf_refs and frame_refs_kf:
-            kf_refs = list(frame_refs_kf)
+        kf_refs, portrait_refs, prop_refs_for_kf = keyframe_base_refs(
+            shot, characters, ff_image_path=ff_path_str, ref_limit=ref_limit)
         kf_refs = kf_refs or None
         kf_paths = await _gen_keyframes_async(
             image_adapter, shots_dir, shot,

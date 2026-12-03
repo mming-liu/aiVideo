@@ -940,7 +940,10 @@ def frame_qc_contract_digest(
     spatial = frame_spatial_facts(shot, frame_kind, kf_index)
     if spatial:
         payload["spatial_facts"] = spatial
-    if spatial_context is not None:
+    # 尺寸行只对带空间字段的镜头入指纹：旧格式镜头的文本匹配尺寸不参与指纹，
+    # 否则写侧与读侧是否带上下文不同就会误判失效（旧记录会被冒充无效）。
+    from shared.spatial_contract import _has_spatial_fields
+    if spatial_context is not None and _has_spatial_fields(shot):
         from shared.spatial_contract import SpatialBindingError
         from shared.vimax_bridge import _inject_object_size_anchor
         if frame_kind == "first_frame":
@@ -2550,8 +2553,11 @@ def _ask_yes_no(frame_path: str | Path, questions: list[dict]) -> dict[str, str]
 # 便捷入口：给 vimax_bridge 用
 def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
                   characters: list | None = None, empty_scene: bool = False,
-                  prompt: str | None = None, kf_index: int | None = None) -> QcResult:
+                  prompt: str | None = None, kf_index: int | None = None,
+                  *, spatial_context: dict | None = None) -> QcResult:
     """同步质检入口（带 should_run_qc 守卫）；由 vimax_bridge 的 async 包装调用.
+
+    spatial_context：本次运行脚本的空间上下文；尺寸变化必须让旧 QC 记录失效，因此写侧与读侧都要传。
 
     v6.53 三层架构（三层都走 OpenCode Go 视觉通道）：
       第 1 层  grounding 出实体框+属性行 → **代码**数人数 vs char_layout
@@ -2576,7 +2582,8 @@ def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
     详见 references/qc-reliability-calibration.md。
     """
     _expected_frame = (
-        build_qc_frame_meta(shot, frame_kind, characters, kf_index=kf_index, frame_path=frame_path)
+        build_qc_frame_meta(shot, frame_kind, characters, kf_index=kf_index, frame_path=frame_path,
+                            spatial_context=spatial_context)
         if isinstance(shot, dict) else None
     )
     try:

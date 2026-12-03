@@ -145,7 +145,7 @@ def test_domain_a_indoor_repair_titles_states_portraits_and_qc_lifecycle(tmp_pat
     # Stub QC: reject first attempt on ff, pass retry on ff and lf
     qc_calls = []
 
-    def _stub_qc(frame_path, shot_obj, frame_kind, characters=None, empty_scene=False, prompt=None, kf_index=None):
+    def _stub_qc(frame_path, shot_obj, frame_kind, characters=None, empty_scene=False, prompt=None, kf_index=None, *, spatial_context=None):
         qc_calls.append((Path(frame_path).name, len(qc_calls)))
         if frame_kind == "first_frame" and sum(1 for k, _ in qc_calls if k == "first_frame.png") == 1:
             return iq.QcResult(
