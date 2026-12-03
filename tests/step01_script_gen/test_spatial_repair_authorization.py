@@ -112,3 +112,77 @@ def test_keyframe_coverage_leaves_are_authorized_for_coverage_codes():
             "frame_coverage.kfs.0.coverage" in paths, (code, paths)
     paths = _writable(shot, "spatial_coverage_region_unknown")
     assert "frame_coverage.kfs.0.excluded_regions" in paths, paths
+
+
+# ---------------------------------------------------------------------------
+# 真实修订入口回放：apply_scoped_field_updates（授权校验）→ 结构化重验
+# ---------------------------------------------------------------------------
+
+def _authorized(*codes):
+    from step01_script_gen.repair_fields import _REPAIR_CODE_FIELDS as _F
+    out = []
+    for code in codes:
+        out.extend(_F[code])
+    return out
+
+
+def _replay(script, shot_idx, updates, allowed):
+    """经真实入口应用补丁，成功则替换整章副本镜头；返回 (新脚本或 None, 拒绝原因)。"""
+    from step01_script_gen.repair_fields import apply_scoped_field_updates
+    target = next(s for s in script["shots"] if s["index"] == shot_idx)
+    new_shot, reason = apply_scoped_field_updates(target, updates, allowed=allowed)
+    if new_shot is None:
+        return None, reason
+    revised = copy.deepcopy(script)
+    revised["shots"][revised["shots"].index(target)] = new_shot
+    return revised, ""
+
+
+def _shot2_with_coverage():
+    s = _script(
+        [_e("A", region="R1"), _e("B", region="R2")],
+        [_e("A", region="R1"), _e("B", region="R2")],
+        cont={"mode": "continuous", "prev_shot": 1},
+        coverage={"ff": {"coverage": "partial", "space_id": "V",
+                         "included_regions": ["R1", "R2"], "excluded_regions": []}})
+    return s
+
+
+def test_replay_legal_local_framing_revision_is_applied_and_passes():
+    script = _shot2_with_coverage()
+    # 入口只修改已声明的叶子：可选字段须先由生成端声明，修订入口不创建新叶子
+    script["shots"][1]["frame_layouts"]["ff"][1]["visibility_reason"] = "unknown"
+    allowed = _authorized("spatial_coverage_contradiction", "spatial_presence_conflict",
+                          "spatial_visibility_reason_missing")
+    updates = {
+        "frame_coverage.ff.included_regions": ["R1"],
+        "frame_coverage.ff.excluded_regions": ["R2"],
+        "frame_layouts.ff.1.on_screen": False,
+        "frame_layouts.ff.1.visibility_reason": "outside_frame",
+    }
+    revised, reason = _replay(script, 2, updates, allowed)
+    assert revised is not None, reason
+    assert [f for f in spatial_contract_findings(revised) if f["severity"] == "hard"] == []
+
+
+def test_replay_rejects_unauthorized_write_to_the_space_registry():
+    script = _shot2_with_coverage()
+    allowed = _authorized("spatial_presence_conflict")
+    revised, reason = _replay(script, 2, {"spatial_contract.spaces.0.reference": "text_only"}, allowed)
+    assert revised is None and reason, "只读的空间登记必须被授权校验拒绝"
+
+
+def test_replay_removing_a_same_space_person_without_basis_is_caught_by_recheck():
+    """授权允许改在场字段，但没有转移依据：应用可以成功，结构化重验必须拒收并指出角色与字段。"""
+    script = _shot2_with_coverage()
+    allowed = _authorized("spatial_presence_conflict", "spatial_visibility_reason_missing")
+    updates = {"frame_layouts.ff.1.presence": "absent", "frame_layouts.ff.1.on_screen": False}
+    revised, reason = _replay(script, 2, updates, allowed)
+    assert revised is not None, reason
+    hard = [f for f in spatial_contract_findings(revised) if f["severity"] == "hard"]
+    assert any(f["code"] == "spatial_transition_missing" and f["entity_id"] == "B" for f in hard)
+    issues, _failed, _ = collect_structured_issues(
+        revised, blocking_categories=set(), video_only_categories=set(),
+        checklist_runner=lambda s: {"results": {}})
+    assert any(i.code == "spatial_transition_missing" and i.severity == "hard"
+               and i.entity_id == "B" for i in issues)

@@ -211,3 +211,23 @@ def test_plan_and_generation_send_the_same_keyframe_refs(monkeypatch, tmp_path):
                              planned_frames={"kf"})
     assert [e["path"] for e in planned] == calls[0]
     assert boat in calls[0]
+
+
+def test_kf_only_run_with_existing_first_frame_matches_the_plan(monkeypatch, tmp_path):
+    """磁盘已有首帧、只请求关键帧：计划与生成端都必须纳入该首帧，且列表逐项一致。"""
+    import step02a_frame_gen.execution_plan as ep
+    shots_dir = tmp_path / "vimax_working" / "shots"
+    (shots_dir / "3").mkdir(parents=True, exist_ok=True)
+    ff = _png(shots_dir / "3" / "first_frame.png", (50, 50, 50))
+    boat = _png(tmp_path / "boat.png", (0, 0, 200))
+    _fake_prop_bank(monkeypatch, {"甲载具": boat})
+    shot = _kf_shot([_entry("甲", space="V1")])
+    script = _script("preferred")
+    ctx = build_spatial_context(script)
+    calls = _run_kf(monkeypatch, tmp_path, script, shot, portraits_count=2)
+    assert calls, "生成端必须到达适配器边界"
+    assert ff in calls[0], f"磁盘首帧被丢弃：{calls[0]}"
+    monkeypatch.setattr(vb, "shot_work_dir", lambda idx: shots_dir / str(idx))
+    planned = ep._frame_refs(shot, [], "kf", kf_index=0, spatial_context=ctx,
+                             planned_frames={"kf"})
+    assert [e["path"] for e in planned] == calls[0]

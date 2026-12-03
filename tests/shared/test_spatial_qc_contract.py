@@ -168,3 +168,54 @@ def test_real_sidecar_written_with_old_vehicle_size_is_stale_after_size_change(t
     state = qc_state(frame, expected_frame=changed)
     assert state["status"] == "qc_stale", state
     assert state["status"] != "qc_passed"
+
+
+def _policy_ctx(policy, other_policy="preferred"):
+    """本帧只绑定空间 V；W 为无关空间，用于正对照。"""
+    from shared.spatial_contract import build_spatial_context
+    spaces = [
+        {"id": "V", "name": "甲", "scene_object": "物体甲", "reference": policy,
+         "regions": [{"id": "R1", "name": "一"}]},
+        {"id": "W", "name": "乙", "scene_object": "物体乙", "reference": other_policy,
+         "regions": [{"id": "R1", "name": "一"}]},
+    ]
+    return build_spatial_context({
+        "scene_objects": {"物体甲": {"category": "船", "subtype": "型", "length_m": 6.0, "width_m": 1.5},
+                          "物体乙": {"category": "车", "subtype": "型", "length_m": 3.0, "width_m": 1.0}},
+        "spatial_contract": {"version": 1, "spaces": spaces},
+    })
+
+
+def test_reference_policy_change_on_bound_space_makes_textonly_record_stale(tmp_path):
+    """旧记录写于 text_only（无参考图）；本帧绑定空间改为 required 后，真实读侧必须判 qc_stale。"""
+    from shared.image_qc import QcResult, build_qc_frame_meta, qc_state, write_sidecar
+    from PIL import Image
+    frame = tmp_path / "first_frame.png"
+    Image.new("RGB", (64, 64), (90, 90, 90)).save(frame)
+    shot = _shot([_e("A", region="R1", space="V")])
+    ctx_text = _policy_ctx("text_only")
+    write_sidecar(frame, QcResult(has_hallucination=False, ok=True),
+                  frame_meta=build_qc_frame_meta(shot, "first_frame", [], frame_path=frame,
+                                                 spatial_context=ctx_text))
+    assert qc_state(frame, expected_frame=build_qc_frame_meta(
+        shot, "first_frame", [], frame_path=frame, spatial_context=ctx_text))["status"] == "qc_passed"
+    ctx_required = _policy_ctx("required")
+    state = qc_state(frame, expected_frame=build_qc_frame_meta(
+        shot, "first_frame", [], frame_path=frame, spatial_context=ctx_required))
+    assert state["status"] == "qc_stale", state
+    assert state["status"] != "qc_passed"
+
+
+def test_policy_change_on_an_unrelated_space_keeps_the_record_valid(tmp_path):
+    """正对照：只改本帧未绑定的 W 空间策略，本帧记录仍有效。"""
+    from shared.image_qc import QcResult, build_qc_frame_meta, qc_state, write_sidecar
+    from PIL import Image
+    frame = tmp_path / "first_frame.png"
+    Image.new("RGB", (64, 64), (90, 90, 90)).save(frame)
+    shot = _shot([_e("A", region="R1", space="V")])
+    write_sidecar(frame, QcResult(has_hallucination=False, ok=True),
+                  frame_meta=build_qc_frame_meta(shot, "first_frame", [], frame_path=frame,
+                                                 spatial_context=_policy_ctx("preferred", "preferred")))
+    changed = build_qc_frame_meta(shot, "first_frame", [], frame_path=frame,
+                                  spatial_context=_policy_ctx("preferred", "required"))
+    assert qc_state(frame, expected_frame=changed)["status"] == "qc_passed"

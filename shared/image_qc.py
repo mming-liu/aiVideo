@@ -962,6 +962,17 @@ def frame_qc_contract_digest(
             size = f"BINDING_ERROR:{exc}"
         if size:
             payload["size_anchor"] = size
+        # 本帧实际绑定空间的参考策略（required / preferred / text_only）入指纹：
+        # 策略变化决定是否必须带参考图，旧的无参考记录因此失效。只取本帧绑定的空间，
+        # 全章其他无关空间的改动不影响本帧。
+        from shared.spatial_contract import bound_space_specs
+        try:
+            policy = [[s["space_id"], s["reference"]]
+                      for s in bound_space_specs(shot, spatial_context, fid)]
+        except SpatialBindingError as exc:
+            policy = f"BINDING_ERROR:{exc}"
+        if policy:
+            payload["reference_policy"] = policy
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

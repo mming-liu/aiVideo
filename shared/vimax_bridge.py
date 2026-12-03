@@ -4124,8 +4124,17 @@ async def gen_shot_frames(
         # 人物动作变化通过 prompt "环境不变、仅人物动作与景别变化" 引导（2b）。
         from shared.ref_compose import active_image_ref_limit
         ref_limit = active_image_ref_limit()
+        # 首尾帧可用性（与执行计划共用口径）：本次生成的，或磁盘上已存在的有效文件。
+        # 只请求关键帧时，磁盘上已有的首帧仍须进入参考；不得因未生成而丢弃。
+        _kf_shot_dir = shots_dir / str(idx)
+        _kf_ff_path = (str(ff_path_str) if ff_path_str and Path(ff_path_str).exists()
+                       else (str(_kf_shot_dir / FIRST_FRAME_FILENAME)
+                             if (_kf_shot_dir / FIRST_FRAME_FILENAME).is_file() else None))
+        _kf_lf_path = (str(lf_path_str) if lf_path_str and Path(lf_path_str).exists()
+                       else (str(_kf_shot_dir / LAST_FRAME_FILENAME)
+                             if (_kf_shot_dir / LAST_FRAME_FILENAME).is_file() else None))
         kf_refs, portrait_refs, prop_refs_for_kf = keyframe_base_refs(
-            shot, characters, ff_image_path=ff_path_str, ref_limit=ref_limit)
+            shot, characters, ff_image_path=_kf_ff_path, ref_limit=ref_limit)
         kf_refs = kf_refs or None
         kf_paths = await _gen_keyframes_async(
             image_adapter, shots_dir, shot,
@@ -4136,13 +4145,11 @@ async def gen_shot_frames(
             characters=characters,
             spatial_context=spatial_context,
             only_indices=kf_only,
-            ff_image_path=(str(ff_path_str)
-                           if ff_path_str and Path(ff_path_str).exists() else None),
+            ff_image_path=_kf_ff_path,
             scene_alt_refs=_collect_scene_asset_refs(shot),
             prop_ref_paths=prop_refs_for_kf or None,
             portrait_ref_paths=portrait_refs or None,
-            lf_image_path=(str(lf_path_str)
-                           if lf_path_str and Path(lf_path_str).exists() else None),
+            lf_image_path=_kf_lf_path,
         )
     else:
         kf_paths = []

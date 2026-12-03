@@ -1,7 +1,7 @@
 {
   "candidate_status": "pending_review_not_adopted",
-  "scope": "chapter_001 shot 5 only (frames ff and lf); keyframes not authored; shot 4 and 6 continuity not verified",
-  "source_note": "facts taken from the formal chapter text and frame layout by read-only inspection; formal script not modified; no model call; no image generation",
+  "scope": "chapter_001 shots 4 to 6 (frames ff and lf only; keyframes not authored so they are skipped by the checker); shot 4 continuity from shot 3 not authored",
+  "source_note": "facts taken from the formal chapter text and frame layouts by read-only inspection. Region names are the formal surface names. Formal script not modified. No model call, no image generation.",
   "spatial_contract": {
     "version": 1,
     "spaces": [
@@ -10,7 +10,10 @@
         "name": "杨家别业小舟",
         "scene_object": "杨家别业小舟",
         "reference": "preferred",
-        "regions": [{"id": "bow", "name": "船头"}]
+        "regions": [
+          {"id": "front_cabin", "name": "前舱木甲板内侧"},
+          {"id": "mid_cabin", "name": "中舱"}
+        ]
       }
     ]
   },
@@ -19,31 +22,52 @@
   },
   "shots": [
     {
-      "index": 5,
+      "index": 4,
       "frame_layouts": {
         "ff": [
-          {
-            "name": "杨旭",
-            "presence": "present",
-            "on_screen": true,
-            "position": "画中",
-            "pose": "袒腹仰卧",
-            "gaze_target": "画上",
-            "props": ["钓杆", "酒壶"],
-            "support": {"id": "boat_demo_1", "region_id": "bow", "kind": "一叶小舟", "surface": "前舱木甲板内侧"}
-          }
+          {"name": "杨旭", "presence": "present", "on_screen": true, "position": "画中偏左", "pose": "盘坐举杯", "gaze_target": "无", "props": [], "support": {"id": "boat_demo_1", "region_id": "front_cabin"}},
+          {"name": "听香", "presence": "present", "on_screen": true, "position": "画中偏右", "pose": "举杯相对", "gaze_target": "无", "props": [], "support": {"id": "boat_demo_1", "region_id": "mid_cabin"}}
         ],
         "lf": [
-          {
-            "name": "杨旭",
-            "presence": "present",
-            "on_screen": true,
-            "position": "画中",
-            "pose": "仰卧望星",
-            "gaze_target": "无",
-            "props": ["酒壶", "钓杆"],
-            "support": {"id": "boat_demo_1", "region_id": "bow", "kind": "一叶小舟", "surface": "前舱木甲板内侧"}
-          }
+          {"name": "杨旭", "presence": "present", "on_screen": true, "position": "画中偏左", "pose": "仰面承接", "gaze_target": "无", "props": [], "support": {"id": "boat_demo_1", "region_id": "front_cabin"}},
+          {"name": "听香", "presence": "present", "on_screen": true, "position": "画中偏右", "pose": "俯身", "gaze_target": "无", "props": [], "support": {"id": "boat_demo_1", "region_id": "mid_cabin"}}
+        ],
+        "kfs": []
+      },
+      "keyframes": []
+    },
+    {
+      "index": 5,
+      "spatial_continuity": {"mode": "continuous", "prev_shot": 4},
+      "frame_coverage": {
+        "ff": {"coverage": "partial", "space_id": "boat_demo_1", "included_regions": ["front_cabin"], "excluded_regions": ["mid_cabin"]},
+        "lf": {"coverage": "partial", "space_id": "boat_demo_1", "included_regions": ["front_cabin"], "excluded_regions": ["mid_cabin"]},
+        "kfs": []
+      },
+      "frame_layouts": {
+        "ff": [
+          {"name": "杨旭", "presence": "present", "on_screen": true, "position": "画中", "pose": "袒腹仰卧", "gaze_target": "画上", "props": ["钓杆", "酒壶"], "support": {"id": "boat_demo_1", "region_id": "front_cabin"}},
+          {"name": "听香", "presence": "present", "on_screen": false, "visibility_reason": "outside_frame", "position": "画外", "pose": "", "gaze_target": "无", "props": [], "support": {"id": "boat_demo_1", "region_id": "mid_cabin"}}
+        ],
+        "lf": [
+          {"name": "杨旭", "presence": "present", "on_screen": true, "position": "画中", "pose": "仰卧望星", "gaze_target": "无", "props": ["酒壶", "钓杆"], "support": {"id": "boat_demo_1", "region_id": "front_cabin"}},
+          {"name": "听香", "presence": "present", "on_screen": false, "visibility_reason": "outside_frame", "position": "画外", "pose": "", "gaze_target": "无", "props": [], "support": {"id": "boat_demo_1", "region_id": "mid_cabin"}}
+        ],
+        "kfs": []
+      },
+      "keyframes": []
+    },
+    {
+      "index": 6,
+      "spatial_continuity": {"mode": "continuous", "prev_shot": 5},
+      "frame_layouts": {
+        "ff": [
+          {"name": "杨旭", "presence": "present", "on_screen": true, "position": "画中偏左", "pose": "袒腹仰卧", "gaze_target": "无", "props": [], "support": {"id": "boat_demo_1", "region_id": "front_cabin"}},
+          {"name": "听香", "presence": "present", "on_screen": true, "position": "画中偏右", "pose": "伏身服侍", "gaze_target": "无", "props": [], "support": {"id": "boat_demo_1", "region_id": "mid_cabin"}}
+        ],
+        "lf": [
+          {"name": "杨旭", "presence": "present", "on_screen": true, "position": "画中偏左", "pose": "右手抓住头发", "gaze_target": "无", "props": ["酒壶"], "support": {"id": "boat_demo_1", "region_id": "front_cabin"}},
+          {"name": "听香", "presence": "present", "on_screen": true, "position": "画中偏右", "pose": "披散头发", "gaze_target": "无", "props": [], "support": {"id": "boat_demo_1", "region_id": "mid_cabin"}}
         ],
         "kfs": []
       },
