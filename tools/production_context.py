@@ -1292,6 +1292,9 @@ def plan_ledger(script_path, ledger_path) -> dict:
     from shared.shot_ledger import plan_incremental
     script = json.loads(Path(script_path).read_text(encoding="utf-8"))
     ledger = json.loads(Path(ledger_path).read_text(encoding="utf-8"))
+    # 接受完整审计产物（台账在 shot_ledger 子字段）或裸台账；直接传审计会误判 context_changed。
+    if isinstance(ledger, dict) and isinstance(ledger.get("shot_ledger"), dict):
+        ledger = ledger["shot_ledger"]
     plan = plan_incremental(ledger, script)
     return {"schema": "production.ledger_plan/1", **plan, "model_sends": 0}
 

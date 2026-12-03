@@ -89,6 +89,22 @@ def test_ledger_plan_sends_changed_shot_and_neighbors_positive(tmp_path):
     assert out["model_sends"] == 0
 
 
+def test_ledger_plan_accepts_full_audit_payload_positive(tmp_path):
+    """完整审计产物（台账在 shot_ledger 子字段）不得被误判为上下文变化。"""
+    script = {"shots": [{"index": i, "prompt": "镜%d" % i} for i in (1, 2, 3)]}
+    audit = {"status": "ok", "shot_ledger": build_ledger(script, [], rule_fingerprint="fp", audit_run="r1")}
+    edited = copy.deepcopy(script)
+    edited["shots"][1]["prompt"] = "改动"  # index 2
+    sp = tmp_path / "script.json"
+    ap = tmp_path / "step01_audit.json"
+    sp.write_text(json.dumps(edited, ensure_ascii=False), encoding="utf-8")
+    ap.write_text(json.dumps(audit, ensure_ascii=False), encoding="utf-8")
+    out = pc.plan_ledger(sp, ap)
+    assert out["context_changed"] is False
+    assert out["changed"] == ["2"]
+    assert out["to_audit"] == ["1", "2", "3"]
+
+
 def test_ledger_plan_missing_ledger_rejected_negative(tmp_path):
     sp = tmp_path / "script.json"
     sp.write_text(json.dumps({"shots": []}), encoding="utf-8")
