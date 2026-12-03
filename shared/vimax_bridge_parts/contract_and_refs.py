@@ -1107,6 +1107,10 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
     - 缺上下文时登记降级并不注入尺寸。
     """
     if spatial_context is None:
+        from shared.spatial_contract import _has_spatial_fields
+        if isinstance(shot, dict) and _has_spatial_fields(shot):
+            # 带空间字段的镜头缺上下文：明确阻断，不回退读取任何其他脚本（含正式章）
+            raise SpatialBindingError("镜头带空间字段但缺少空间上下文（候选或正式脚本未提供），拒绝补缺")
         from shared.degrade import note_degraded
         note_degraded("shared/vimax_bridge_parts/contract_and_refs.py:_inject_object_size_anchor",
                       ValueError("spatial_context 未提供：尺寸锚点未注入"))

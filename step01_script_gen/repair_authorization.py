@@ -38,6 +38,8 @@ _FRAME_TABLES = {"keyframes", "frame_layouts.kfs"}
 _RELATED_READONLY = (
     "keyframes", "frame_layouts.kfs", "duration", "prompt",
     "narration_segment", "subtitle", "temporal_plan",
+    # S03：空间契约与镜级空间字段是对齐用的关联信息，未授权时只读
+    "spatial_contract", "spatial_continuity", "frame_coverage", "spatial_transitions",
 )
 
 _PLACEHOLDER_TEXT = "<按该问题改写后的完整字段文本>"

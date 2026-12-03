@@ -864,6 +864,8 @@ def frame_qc_contract_digest(
     frame_kind: str,
     characters: list | None = None,
     kf_index: int | None = None,
+    *,
+    spatial_context: dict | None = None,
 ) -> str:
     """Compute a deterministic content contract digest for (shot, frame_kind, kf_index)."""
     if not isinstance(shot, dict):
@@ -918,24 +920,46 @@ def frame_qc_contract_digest(
     except Exception:
         empty_flag = False
 
-    canonical = json.dumps(
-        {
-            "v": QC_CONTRACT_VERSION,
-            "shot_index": shot.get("index"),
-            "frame_kind": frame_kind,
-            "kf_index": kf_index,
-            "scene": str(shot.get("scene") or "").strip(),
-            "location": str(shot.get("location") or "").strip(),
-            "main_subject": str(shot.get("main_subject") or "").strip(),
-            "core_keywords": norm_kws,
-            "empty_scene": empty_flag,
-            "frame_text_spec": text_spec_sig,
-            "base_desc": base_desc,
-            "entities": entities_sig,
-        },
-        ensure_ascii=False,
-        sort_keys=True,
-    )
+    payload = {
+        "v": QC_CONTRACT_VERSION,
+        "shot_index": shot.get("index"),
+        "frame_kind": frame_kind,
+        "kf_index": kf_index,
+        "scene": str(shot.get("scene") or "").strip(),
+        "location": str(shot.get("location") or "").strip(),
+        "main_subject": str(shot.get("main_subject") or "").strip(),
+        "core_keywords": norm_kws,
+        "empty_scene": empty_flag,
+        "frame_text_spec": text_spec_sig,
+        "base_desc": base_desc,
+        "entities": entities_sig,
+    }
+    # S05：空间事实与尺寸锚点纳入指纹。仅在存在空间字段/空间上下文时加入，
+    # 旧格式镜头的指纹保持不变（不会因引入本功能全部失效）。
+    from shared.spatial_contract import frame_spatial_facts
+    spatial = frame_spatial_facts(shot, frame_kind, kf_index)
+    if spatial:
+        payload["spatial_facts"] = spatial
+    if spatial_context is not None:
+        from shared.spatial_contract import SpatialBindingError
+        from shared.vimax_bridge import _inject_object_size_anchor
+        if frame_kind == "first_frame":
+            fid = "ff"
+        elif frame_kind == "last_frame":
+            fid = "lf"
+        elif frame_kind == "keyframe" and kf_index is not None:
+            fid = f"kf{kf_index}"
+        else:
+            fid = None
+        try:
+            size = (_inject_object_size_anchor(shot, "", spatial_context=spatial_context,
+                                               frame_id=fid) or "").strip("。")
+        except SpatialBindingError as exc:
+            # 绑定非法时把错误本身写进指纹：旧验收必然失效，不会把错误当作无尺寸通过
+            size = f"BINDING_ERROR:{exc}"
+        if size:
+            payload["size_anchor"] = size
+    canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
@@ -947,6 +971,7 @@ def build_qc_frame_meta(
     *,
     frame_path: str | Path | None = None,
     request_snapshot: dict | None = None,
+    spatial_context: dict | None = None,
 ) -> dict:
     """Build canonical triple-binding frame metadata stored in QC sidecars."""
     shot_id = shot.get("index") if isinstance(shot, dict) else None
@@ -958,6 +983,7 @@ def build_qc_frame_meta(
         "qc_rule_version": current_qc_rule_version(),
         "contract_digest": frame_qc_contract_digest(
             shot, frame_kind, characters, kf_index=kf_index,
+            spatial_context=spatial_context,
         ),
     }
     if request_snapshot is not None:
@@ -2495,6 +2521,9 @@ def build_targeted_questions(shot: dict, frame_kind: str, kf_index: int | None =
     else:
         qs = list(build_claim_checks(shot, frame_kind))
     from shared.prompt_facts import extract_frame_text_spec
+    # S05：空间问句（画外角色不可见、排除区域不可展示）与既有问句同口径输出
+    from shared.spatial_contract import spatial_claim_questions
+    qs.extend(spatial_claim_questions(shot, frame_kind, kf_index))
     text_spec = extract_frame_text_spec(shot, frame_kind, kf_index=kf_index)
     if not any(item.get("category") == "text_watermark" for item in qs):
         qs.append(_build_text_watermark_question(text_spec))

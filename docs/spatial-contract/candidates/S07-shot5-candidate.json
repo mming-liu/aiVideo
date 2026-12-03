@@ -1,0 +1,53 @@
+{
+  "candidate_status": "pending_review_not_adopted",
+  "scope": "chapter_001 shot 5 only (frames ff and lf); keyframes not authored; shot 4 and 6 continuity not verified",
+  "source_note": "facts taken from the formal chapter text and frame layout by read-only inspection; formal script not modified; no model call; no image generation",
+  "spatial_contract": {
+    "version": 1,
+    "spaces": [
+      {
+        "id": "boat_demo_1",
+        "name": "杨家别业小舟",
+        "scene_object": "杨家别业小舟",
+        "reference": "preferred",
+        "regions": [{"id": "bow", "name": "船头"}]
+      }
+    ]
+  },
+  "scene_objects": {
+    "杨家别业小舟": {"category": "船", "subtype": "平底敞口采莲小舟", "length_m": 4.5, "width_m": 1.3}
+  },
+  "shots": [
+    {
+      "index": 5,
+      "frame_layouts": {
+        "ff": [
+          {
+            "name": "杨旭",
+            "presence": "present",
+            "on_screen": true,
+            "position": "画中",
+            "pose": "袒腹仰卧",
+            "gaze_target": "画上",
+            "props": ["钓杆", "酒壶"],
+            "support": {"id": "boat_demo_1", "region_id": "bow", "kind": "一叶小舟", "surface": "前舱木甲板内侧"}
+          }
+        ],
+        "lf": [
+          {
+            "name": "杨旭",
+            "presence": "present",
+            "on_screen": true,
+            "position": "画中",
+            "pose": "仰卧望星",
+            "gaze_target": "无",
+            "props": ["酒壶", "钓杆"],
+            "support": {"id": "boat_demo_1", "region_id": "bow", "kind": "一叶小舟", "surface": "前舱木甲板内侧"}
+          }
+        ],
+        "kfs": []
+      },
+      "keyframes": []
+    }
+  ]
+}

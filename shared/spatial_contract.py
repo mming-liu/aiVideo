@@ -685,6 +685,83 @@ def bound_scene_object_names(shot: dict, spatial_context: dict | None,
             names.append(spec["scene_object"])
     return names
 
+def _has_spatial_fields(shot: dict) -> bool:
+    if any(k in shot for k in ("spatial_continuity", "frame_coverage", "spatial_transitions")):
+        return True
+    return any(isinstance(e, dict) and "presence" in e
+               for _fid, entries in frame_entries_of(shot) for e in entries)
+
+
+def frame_spatial_facts(shot: dict, frame_kind: str | None,
+                        kf_index: int | None = None) -> dict:
+    """本帧的空间事实摘要（供 QC 契约指纹与问句使用）。
+
+    只读镜头自身字段，不需要空间登记表。旧格式镜头（无任何空间字段）返回 {}，
+    使其 QC 指纹保持不变，不会因引入本功能而全部失效。
+    """
+    if not isinstance(shot, dict) or not _has_spatial_fields(shot):
+        return {}
+    if frame_kind == "first_frame":
+        fid = "ff"
+    elif frame_kind == "last_frame":
+        fid = "lf"
+    elif frame_kind == "keyframe" and kf_index is not None:
+        fid = f"kf{kf_index}"
+    else:
+        fid = None
+    frames = dict(frame_entries_of(shot))
+    entries = []
+    for e in (frames.get(fid) or []) if fid else []:
+        if not isinstance(e, dict):
+            continue
+        sid, rid = _support_ids(e)
+        entries.append({
+            "name": _name(e), "presence": e.get("presence"),
+            "on_screen": e.get("on_screen"), "visibility_reason": e.get("visibility_reason"),
+            "occluded_by": e.get("occluded_by"), "space_id": sid, "region_id": rid,
+        })
+    cov = shot.get("frame_coverage") if isinstance(shot.get("frame_coverage"), dict) else {}
+    if fid in ("ff", "lf"):
+        cov_item = cov.get(fid)
+    elif fid:
+        kfs = cov.get("kfs") if isinstance(cov.get("kfs"), list) else []
+        cov_item = kfs[kf_index] if kf_index is not None and kf_index < len(kfs) else None
+    else:
+        cov_item = None
+    transitions = [t for t in (shot.get("spatial_transitions") or []) if isinstance(t, dict)]
+    return {
+        "frame": fid,
+        "entries": sorted(entries, key=lambda x: x["name"]),
+        "coverage": cov_item if isinstance(cov_item, dict) else None,
+        "continuity": shot.get("spatial_continuity") if isinstance(
+            shot.get("spatial_continuity"), dict) else None,
+        "transitions": transitions,
+    }
+
+
+def spatial_claim_questions(shot: dict, frame_kind: str | None,
+                            kf_index: int | None = None) -> list[dict]:
+    """空间相关的 QC 问句（只问可判定、不误伤“合理画外”的内容）。
+
+    - 在场但画外/遮挡的角色：问“画面中是否可见”，期望 no（不要求画面里出现他）。
+    - 取景排除的区域：问“是否展示该区域内容”，期望 no。
+    两类都是低可靠度问句（key=False），不单独决定通过与否。
+    """
+    facts = frame_spatial_facts(shot, frame_kind, kf_index)
+    if not facts:
+        return []
+    qs: list[dict] = []
+    for e in facts.get("entries") or []:
+        if e.get("presence") == "present" and e.get("on_screen") is False and e.get("name"):
+            qs.append({"q": f"画面中是否可见{e['name']}？", "expect": "no", "key": False,
+                       "category": "spatial_offscreen"})
+    cov = facts.get("coverage") or {}
+    for region in cov.get("excluded_regions") or []:
+        qs.append({"q": f"画面是否展示了区域「{region}」的内容？", "expect": "no", "key": False,
+                   "category": "spatial_excluded_region"})
+    return qs
+
+
 def load_spatial_context(script_path) -> dict | None:
     """读取**指定路径**的脚本并构建空间上下文；文件缺失或不可读返回 None。
 
@@ -711,5 +788,6 @@ __all__ = [
     "spatial_contract_verified", "entry_in_scene", "entry_visible",
     "frame_entries_of", "spatial_contract_findings",
     "build_spatial_context", "load_spatial_context", "bound_scene_object_names",
+    "frame_spatial_facts", "spatial_claim_questions",
     "bound_space_specs", "SpatialBindingError", "REFERENCE_POLICIES",
 ]

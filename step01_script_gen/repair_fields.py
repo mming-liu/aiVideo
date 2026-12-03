@@ -142,6 +142,47 @@ _REPAIR_CODE_FIELDS: dict = {
     # 会把整个布局塞进 `updates`；缺段只需要**同步追加同序号的 kfs 条目**，故收窄。
     "kf_segment_missing": ("keyframes.*.t_sec", "keyframes.*.desc",
                            "keyframes.*.stage", "frame_layouts.kfs"),
+    # S03（空间契约）：只授权**帧条目的在场/出镜/遮挡/承载叶子**与取景、转移、连续关系。
+    # 空间实例登记（spatial_contract.spaces）、参考策略、镜头身份不在授权面内，
+    # 只能由内容生产者修订；未登记的 code 没有授权，修复一律拒绝。
+    "spatial_presence_missing": ("frame_layouts.*.*.presence", "frame_layouts.kfs.*.*.presence"),
+    "spatial_presence_invalid": ("frame_layouts.*.*.presence", "frame_layouts.kfs.*.*.presence"),
+    "spatial_presence_conflict": ("frame_layouts.*.*.presence", "frame_layouts.*.*.on_screen",
+                                  "frame_layouts.kfs.*.*.presence", "frame_layouts.kfs.*.*.on_screen"),
+    "spatial_visibility_reason_missing": (
+        "frame_layouts.*.*.visibility_reason", "frame_layouts.*.*.on_screen",
+        "frame_layouts.kfs.*.*.visibility_reason", "frame_layouts.kfs.*.*.on_screen"),
+    "spatial_visibility_unverified": (
+        "frame_layouts.*.*.visibility_reason", "frame_layouts.kfs.*.*.visibility_reason"),
+    "spatial_occluder_missing": (
+        "frame_layouts.*.*.occluded_by", "frame_layouts.kfs.*.*.occluded_by"),
+    "spatial_offscreen_in_full_frame": (
+        "frame_layouts.*.*.visibility_reason", "frame_layouts.*.*.on_screen",
+        "frame_coverage.*.coverage", "frame_coverage.*.space_id",
+        "frame_layouts.kfs.*.*.visibility_reason", "frame_layouts.kfs.*.*.on_screen"),
+    "spatial_excluded_region_visible": (
+        "frame_layouts.*.*.on_screen", "frame_layouts.kfs.*.*.on_screen"),
+    "spatial_support_missing": ("frame_layouts.*.*.support", "frame_layouts.kfs.*.*.support"),
+    "spatial_ref_unknown": ("frame_layouts.*.*.support", "frame_layouts.kfs.*.*.support"),
+    "spatial_coverage_invalid": ("frame_coverage.*", "frame_coverage.*.*"),
+    "spatial_coverage_region_unknown": ("frame_coverage.*.included_regions",
+                                        "frame_coverage.*.excluded_regions",
+                                        "frame_coverage.*.space_id"),
+    "spatial_coverage_contradiction": ("frame_coverage.*.included_regions",
+                                       "frame_coverage.*.excluded_regions",
+                                       "frame_coverage.*.coverage"),
+    "spatial_transition_missing": ("spatial_transitions", "spatial_transitions.*"),
+    "spatial_transition_mismatch": ("spatial_transitions", "spatial_transitions.*"),
+    "spatial_transition_invalid": ("spatial_transitions", "spatial_transitions.*"),
+    "spatial_transition_unverified": ("spatial_transitions", "spatial_transitions.*"),
+    "spatial_continuity_invalid": ("spatial_continuity", "spatial_continuity.*"),
+    "spatial_continuity_prev_unknown": ("spatial_continuity", "spatial_continuity.*"),
+    "spatial_reset_basis_missing": ("spatial_continuity", "spatial_continuity.*"),
+    # 空间实例登记、参考策略与版本：身份类，不授权修复（留给内容生产者）
+    "spatial_space_invalid": (),
+    "spatial_scene_object_unknown": (),
+    "spatial_contract_version_invalid": (),
+    "spatial_reference_policy_invalid": (),
     # 同镜同实体持同一武器的「左手 / 右手」跨字段矛盾：检测器自己声明精确
     # repair_targets（冲突涉及的全部字段），这里刻意留空，防结构码放宽授权面。
     "weapon_hand_conflict": (),
