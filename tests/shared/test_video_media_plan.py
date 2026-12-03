@@ -100,11 +100,17 @@ def test_prompt_list_mentions_only_planned_items(tmp_path):
     assert "参考图3：" not in text          # 第 3 张已被计划丢弃，提示词不得再提
 
 
-def test_provider_plan_content_matches_shared_plan(tmp_path):
-    """provider 的请求构造与共享计划逐项一致（同一条链，不再各裁各的）."""
+def test_provider_plan_content_matches_shared_plan(tmp_path, monkeypatch):
+    """provider 的请求构造与共享计划逐项一致（同一条链，不再各裁各的）.
+
+    固定为不支持参考图的 1.0 pro，使本用例的 keyframe_degrade 前提不随部署环境模型变化。
+    """
     from _video_gen.models import VideoGenerationRequest
     from _video_gen.volcengine_provider import VolcengineVideoService
     from shared.model_caps import active_video_model
+
+    monkeypatch.setenv("VIDEO_PROVIDER", "volcengine")
+    monkeypatch.setenv("VOLCENGINE_I2V_MODEL", "doubao-seedance-1-0-pro-250528")
 
     ff, lf, k0, k1, k2 = _files(tmp_path, "ff.png", "lf.png", "kf0.png", "kf1.png", "kf2.png")
     req = VideoGenerationRequest(prompt="x", clip_index=8, duration=3, image_path=ff,
@@ -128,6 +134,7 @@ def test_frozen_request_chain_is_consistent(tmp_path, monkeypatch):
 
     monkeypatch.setenv("VIDEO_PROVIDER", "volcengine")
     monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
+    monkeypatch.setenv("VOLCENGINE_I2V_MODEL", "doubao-seedance-1-0-pro-250528")
     ff, lf, k0, k1, k2 = _files(tmp_path, "ff.png", "lf.png", "kf0.png", "kf1.png", "kf2.png")
     shot = {"index": 8, "scene": "湾", "main_subject": "甲", "duration_sec": 3.5,
             "ff_desc": "甲立于船头，右手举刀", "lf_desc": "刀已入水，甲垂手",

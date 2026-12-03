@@ -122,13 +122,13 @@ def test_priority_order_keeps_numbering_and_drops_excludes_first(report):
     # 但每张图的编号与用途必须完整保留
     for i in range(1, 6):
         assert f"图{i}" in limit["stage_with_refs"], f"图{i} 被裁掉"
-    # 多角色隔离的优先级高于排除细节。
-    # 2026-11-08：当前模型参考图上限（seedance 等 14 张）下，两角色用例
-    # **不再超预算**，因此 trimmed 应为 False；"超限先丢排除项"由上面的
-    # near_model_limit 用例覆盖。多角色隔离仍必须存在。
+    # 多角色隔离的优先级高于排除细节：超预算时只丢排除细节，隔离必须保留。
+    # 是否裁剪由完整提示是否超过生效 cap 决定（不写死模型）：超过 → 必须裁剪排除细节；
+    # 未超过 → 不得裁剪。
     two = by_id["r2v_two_characters_numbering"]
     assert two["reference_policy"]["cross_character_isolation_present"] is True
-    assert two["reference_policy"]["trimmed"] is False
+    assert two["reference_policy"]["trimmed"] == (
+        two["len_stage_with_refs_full"] > two["cap"]), two
 
 
 def test_repeat_run_is_identical(bench):

@@ -135,6 +135,8 @@ def evaluate_case(case: dict, work: Path) -> dict:
     block = stage_reference_block(
         case, ref_paths, characters,
         budget=stage_reference_budget(len(concise)))
+    # 未受预算约束的完整参考块：用于判定「排除细节是否因预算被裁掉」
+    full_block = stage_reference_block(case, ref_paths, characters, budget=None)
     with_refs = concise + (("\n\n" + block) if block else "")
     provider_prompt = stage_provider(with_refs, cap)
 
@@ -171,6 +173,9 @@ def evaluate_case(case: dict, work: Path) -> dict:
         "provider_prompt": provider_prompt,
         "len_stage_concise": len(concise),
         "len_stage_with_refs": len(with_refs),
+        # 不受预算裁剪时的完整提示长度：超过 cap 才会触发排除细节让位
+        "len_stage_with_refs_full": len(concise) + (
+            len(full_block) + 2 if full_block else 0),
         "len_provider_prompt": len(provider_prompt),
         "reference_manifest": case.get("reference_manifest") or [],
         "reference_files": _digest(ref_paths),
@@ -191,7 +196,9 @@ def evaluate_case(case: dict, work: Path) -> dict:
             "cross_character_isolation_present": (
                 "禁止角色之间交换" in block
                 if str(case.get("mode")) == "r2v" else False),
-            "trimmed": (bool(block) and "不取" not in block
+            # 只有「完整块含排除细节、预算后的块丢了它」才算超预算裁剪；
+            # 本就不带排除细节的用例（如多角色）不因缺少该文本而判为裁剪。
+            "trimmed": (bool(block) and "不取" in full_block and "不取" not in block
                         if str(case.get("mode")) == "r2v" else False),
         },
         "affects_image_and_text_modes": bool(

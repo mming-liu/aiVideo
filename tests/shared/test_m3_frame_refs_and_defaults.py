@@ -40,7 +40,9 @@ def test_last_frame_prompt_prefixes_terminal_state():
     assert "人物抵唇吹奏" in prompt
 
 
-def test_default_frames_ff_lf_when_model_does_not_use_kf():
-    from step02a_frame_gen.main import _default_frames
-    assert _default_frames(None, False) == {"ff", "lf"}
-    assert _default_frames(None, True) is None
+def test_default_frames_ff_lf_when_model_does_not_use_kf(monkeypatch):
+    import step02a_frame_gen.main as m
+    # 固定"视频模型不消费关键帧"这一前提，不随部署的生效视频模型变化
+    monkeypatch.setattr(m, "_keyframes_unused_by_video", lambda: True)
+    assert m._default_frames(None, False) == {"ff", "lf"}
+    assert m._default_frames(None, True) is None

@@ -47,6 +47,8 @@ def _setup(monkeypatch, tmp_path):
     script_path.write_text(json.dumps(script, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr(m, "chapter_dir", lambda *a, **k: tmp_path)
     monkeypatch.setattr(m, "ImageGeneratorAiVideoAdapter", lambda *a, **k: object())
+    # 计划只含 ff/lf：固定素材策略为 first_last，不随部署环境的 VIDEO_MEDIA_POLICY 变化
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "first_last")
 
     seen: list[dict] = []
 
