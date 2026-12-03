@@ -1327,14 +1327,16 @@ def test_evaluate_plan_tolerates_legacy_plan_without_carrier_tags():
 def test_check_dialogue_representable_64_char_line_is_kept():
     """A 判据（用户决策反例①）：64 字口吃台词按省略号句末切分 → **可保留**.
 
-    判据**不是**"整条 ≤12s"——原镜约 12.5s，但句末切分后每段 ≤ 上限
-    （cap 12s 下 DP 解为两段；cap 8s 下三段 ≈5.9/5.9/3.8s），必须保留；
-    只有"无合法切点"才重选。
+    判据**不是**"整条 ≤上限"——超上限的台词只要句末切分后每段 ≤ 上限就必须保留；
+    只有"无合法切点"才重选。夹具取两份 64 字台词，保证超过当前生效 cap（15s，
+    64 字单条约 12.5s 已不超限，不能再作为拆分样本）。
     """
     import step01_script_gen.plan_feasibility as pf
     from step01_script_gen.timecode import _estimate_duration
 
-    r = pf.check_dialogue_representable(_X64)
+    _over = _X64 + _X64
+    assert _estimate_duration(_over) > pf.active_shot_cap(), "夹具必须真的超 cap"
+    r = pf.check_dialogue_representable(_over)
     assert r["representable"], r
     assert r["split"] and 2 <= len(r["split"]) <= 4, r
     for part in r["split"]:

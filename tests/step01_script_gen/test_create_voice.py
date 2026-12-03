@@ -85,8 +85,11 @@ def test_unrepresentable_long_span_is_dropped():
     """需要超过 4 段才能讲完的整段**不作为候选**：选中它必然被拒（实跑 140 字旁白）."""
     from step01_script_gen.plan_feasibility import _estimate_duration, find_legal_split
     from step01_script_gen.timecode import active_shot_cap
-    _huge = "".join("第%02d句甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未。" % i
-                    for i in range(10))
+    _sent = "第%02d句甲乙丙丁戊己庚辛壬癸子丑寅卯辰巳午未。"
+    _huge, _i = "", 0
+    while _estimate_duration(_huge) <= active_shot_cap() * 4:
+        _huge += _sent % _i
+        _i += 1
     assert _estimate_duration(_huge) > active_shot_cap() * 4
     assert find_legal_split(_huge) is None
     assert pcr._voice_feasible_spans([_huge]) == []

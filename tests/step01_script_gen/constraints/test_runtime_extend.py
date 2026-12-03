@@ -202,7 +202,7 @@ def test_violation_when_total_unreachable():
     assert violations[0].severity == Severity.HARD
     assert violations[0].constraint_name == "runtime_extend"
     assert "60" in violations[0].message
-    assert "增加镜头数" in violations[0].message
+    assert "补镜头" in violations[0].message
 
 
 def test_content_insufficiency_report_is_hard():

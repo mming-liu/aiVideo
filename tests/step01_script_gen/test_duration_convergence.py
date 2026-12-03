@@ -210,7 +210,7 @@ def test_b2_refuses_draft_that_increases_structural_overload(monkeypatch):
     script = _script([_shot(i, 8.0, "0-1秒：抬手") for i in range(1, 13)])
     assert m._structural_shot_issues(script) == []
     # 新稿：10 镜 × 8s = 80s（严格变短），但每镜台词念不完 → 全部超 cap
-    long_narr = "张十三道：" + "你最好想清楚再开口。" * 4
+    long_narr = "张十三道：" + "你最好想清楚再开口。" * 6
     overloaded = {"shots": [dict(_shot(i, 8.0), narration_segment=long_narr,
                                  subtitle=long_narr) for i in range(1, 11)],
                   "hook": None, "fps": 24, "characters": [], "total_duration": 80.0}
