@@ -611,10 +611,48 @@ def _compose_contact_sheet(entries: list[tuple[str, Path]], out_path: Path) -> N
     sheet.save(out_path, "JPEG", quality=88)
 
 
+def _contact_sheet_time_labels(ratios=CONTACT_SHEET_RATIOS) -> list[str]:
+    """Contact Sheet 的**必需时间点**标签（来自 ratios，不写死 15/50/85）."""
+    return [label for label in _contact_sheet_labels(ratios) if label.startswith("T=")]
+
+
+def _extract_contact_sheet_point_frames(video_path: Path, frames_dir: Path,
+                                        ratios=CONTACT_SHEET_RATIOS
+                                        ) -> tuple[list[tuple[str, Path]], list[str]]:
+    """抽取 Contact Sheet 的必需时间点帧，返回 ``(已抽到 [(标签, 路径)], 缺失标签)``.
+
+    Q06 审阅 P2：抽帧是"证据覆盖"的一部分——必需时间点缺失时，剩余画面不足以
+    支撑「全时间轴内容合格」的结论，调用方必须据此返回未验证而不是 clean。
+    """
+    extracted: list[tuple[str, Path]] = []
+    missing: list[str] = []
+    for ratio, label in zip(tuple(ratios), _contact_sheet_time_labels(ratios)):
+        frame = _extract_frame(video_path, Path(frames_dir), float(ratio),
+                               "cs%02d" % int(round(float(ratio) * 100)))
+        if frame is None:
+            missing.append(label)
+        else:
+            extracted.append((label, frame))
+    return extracted, missing
+
+
+def _contact_sheet_coverage(ratios, extracted, missing, *,
+                            has_first_ref: bool, has_last_ref: bool) -> dict:
+    """Contact Sheet 抽帧覆盖事实（必需时间点/实到/缺失/参考帧可用性）."""
+    return {
+        "required_points": _contact_sheet_time_labels(ratios),
+        "extracted_points": [label for label, _path in extracted],
+        "missing_points": list(missing),
+        "has_first_ref": bool(has_first_ref),
+        "has_last_ref": bool(has_last_ref),
+    }
+
+
 def build_video_contact_sheet(video_path: Path, *,
                               first_frame_path: Path | None = None,
                               last_frame_path: Path | None = None,
-                              ratios: tuple = CONTACT_SHEET_RATIOS) -> Path:
+                              ratios: tuple = CONTACT_SHEET_RATIOS,
+                              coverage_out: dict | None = None) -> Path:
     """用 FFmpeg 抽帧 + Pillow 拼一张 2×3 Contact Sheet（**0 模型调用**）.
 
     Args:
@@ -622,6 +660,9 @@ def build_video_contact_sheet(video_path: Path, *,
         first_frame_path / last_frame_path: 本镜输入首/尾帧（存在才加 REF_FF /
             REF_LF 格）；first_only/reference/text 可不传。
         ratios: 时间点比例（默认 T=15%/50%/85%）。
+        coverage_out: 可选 dict；返回前填入实际抽帧覆盖
+            （``required_points`` / ``extracted_points`` / ``missing_points`` /
+            参考帧可用性）。调用方（QC 入口）据此判断必需时间点是否齐全。
 
     Returns:
         拼图临时文件路径（调用方负责 ``unlink``；本模块的
@@ -629,7 +670,8 @@ def build_video_contact_sheet(video_path: Path, *,
 
     Raises:
         RuntimeError: ffmpeg/Pillow 不可用，或三帧全部抽帧失败（**不返回空图
-        冒充成功**）。单张参考图坏只丢对应格子。
+        冒充成功**）。单张参考图坏只丢对应格子；单个时间点缺失不抛错，但会写进
+        ``coverage_out`` 由调用方判"未验证"。
 
     复用 :func:`_find_ffmpeg` 与 :func:`_extract_frame`（不重复实现工具定位/
     时长探测）；抽帧目录与输出图都落在系统临时目录，不写生产 ``output/``。
@@ -647,27 +689,24 @@ def build_video_contact_sheet(video_path: Path, *,
         raise RuntimeError("非法 ratios: %s" % exc) from exc
     first_ref = Path(first_frame_path) if first_frame_path else None
     last_ref = Path(last_frame_path) if last_frame_path else None
-    entries: list[tuple[str, Path]] = []
+    has_first_ref = bool(first_ref and first_ref.is_file())
+    has_last_ref = bool(last_ref and last_ref.is_file())
     labels = _contact_sheet_labels(
-        ratios,
-        has_first_ref=bool(first_ref and first_ref.is_file()),
-        has_last_ref=bool(last_ref and last_ref.is_file()),
-    )
+        ratios, has_first_ref=has_first_ref, has_last_ref=has_last_ref)
     sheet_fd, sheet_name = tempfile.mkstemp(prefix="video_qc_contact_", suffix=".jpg")
     os.close(sheet_fd)
     sheet_path = Path(sheet_name)
     try:
         with tempfile.TemporaryDirectory(prefix="video_qc_sheet_frames_") as frames_td:
-            frames_dir = Path(frames_td)
-            time_labels = [label for label in labels if label.startswith("T=")]
-            extracted: list[tuple[str, Path]] = []
-            for ratio, label in zip(ratios, time_labels):
-                frame = _extract_frame(video_path, frames_dir, float(ratio),
-                                       "cs%02d" % int(round(float(ratio) * 100)))
-                if frame is not None:
-                    extracted.append((label, frame))
+            extracted, missing = _extract_contact_sheet_point_frames(
+                video_path, Path(frames_td), ratios)
+            if coverage_out is not None:
+                coverage_out.update(_contact_sheet_coverage(
+                    ratios, extracted, missing,
+                    has_first_ref=has_first_ref, has_last_ref=has_last_ref))
             if not extracted:
                 raise RuntimeError("抽帧全部失败（ffmpeg/媒体不可用）")
+            entries: list[tuple[str, Path]] = []
             if "REF_FF" in labels:
                 entries.append(("REF_FF", first_ref))
             entries.extend(extracted)
@@ -715,6 +754,10 @@ class VideoQcResult:
     frames_checked: list = field(default_factory=list)
     issues: list = field(default_factory=list)
     reason: str | None = None
+    #: Q06 审阅 P2：抽帧覆盖事实（必需时间点/实到/缺失/参考帧可用性）。
+    #: contact_sheet 模式下 `frames_checked` 只列**实到**的时间点，缺失必需点必须
+    #: 返回 unverified —— 只看到开头不能当"全时间轴内容合格"。
+    coverage: dict = field(default_factory=dict)
 
     def passed(self) -> bool:
         return self.status == STATUS_CLEAN
@@ -722,7 +765,8 @@ class VideoQcResult:
     def to_dict(self) -> dict:
         return {"status": self.status, "measured": self.measured,
                 "frames_checked": list(self.frames_checked),
-                "issues": list(self.issues), "reason": self.reason}
+                "issues": list(self.issues), "reason": self.reason,
+                "coverage": dict(self.coverage)}
 
 
 def qc_video_file_result(video_path: Path, shot_idx: int,
@@ -958,8 +1002,11 @@ def qc_video_contact_sheet_result(video_path: Path, shot_idx: int, *,
     - 4 项任一 ``pass=False`` ⇒ ``STATUS_CRITICAL`` + ``measured=True``（issues 带
       item/code/reason，供报告层按证据类型分类）；
     - 4 项全过 ⇒ ``STATUS_CLEAN`` + ``measured=True``；
-    - ffmpeg/Pillow 不可用 ⇒ ``STATUS_UNAVAILABLE``，拼图/抽帧失败、VLM 异常、
-      非法 JSON/字段缺失 ⇒ ``STATUS_UNVERIFIED``，二者 ``measured=False``
+    - **必需时间点帧缺失**（如只有 T=15% 抽成功、T=50%/85% 失败）⇒
+      ``STATUS_UNVERIFIED`` + ``measured=False`` 并记录 ``coverage``——只看到
+      开头不能当"全时间轴内容合格"（Q06 审阅 P2）；缺失时**不发 VLM**；
+    - ffmpeg/Pillow 不可用 ⇒ ``STATUS_UNAVAILABLE``，拼图/抽帧全部失败、VLM
+      异常、非法 JSON/字段缺失 ⇒ ``STATUS_UNVERIFIED``，二者 ``measured=False``
       ——**绝不冒充通过**（消费方只有 ``measured=True`` 且 ``STATUS_CLEAN`` 才可
       视为内容合格）。
 
@@ -974,13 +1021,27 @@ def qc_video_contact_sheet_result(video_path: Path, shot_idx: int, *,
         return VideoQcResult(STATUS_UNAVAILABLE, measured=False, reason="ffmpeg 不可用")
     first_ref = Path(first_frame_path) if first_frame_path else None
     last_ref = Path(last_frame_path) if last_frame_path else None
+    coverage: dict = {}
     try:
         sheet_path = build_video_contact_sheet(
-            video_path, first_frame_path=first_ref, last_frame_path=last_ref)
+            video_path, first_frame_path=first_ref, last_frame_path=last_ref,
+            coverage_out=coverage)
     except Exception as exc:  # noqa: BLE001 - 抽帧/拼图失败=未验证，不误杀
         return VideoQcResult(STATUS_UNVERIFIED, measured=False,
+                             coverage=dict(coverage),
                              reason="contact sheet 生成失败（未验证）: %s" % exc)
     try:
+        missing_points = list(coverage.get("missing_points") or [])
+        if missing_points:
+            # Q06 审阅 P2：必需时间点缺失 = 证据覆盖不足。只报未验证并记录覆盖，
+            # 绝不把"只看到片头一帧"当成内容合格；也不为此花一次 VLM 调用。
+            return VideoQcResult(
+                STATUS_UNVERIFIED, measured=False,
+                frames_checked=list(coverage.get("extracted_points") or []),
+                coverage=dict(coverage),
+                reason=("contact sheet 缺少必需时间点帧 %s（已抽到 %s）——未验证"
+                        % (", ".join(missing_points),
+                           ",".join(coverage.get("extracted_points") or []) or "无")))
         prompt = build_contact_sheet_prompt(
             shot, characters,
             has_first_ref=bool(first_ref and first_ref.is_file()),
@@ -989,11 +1050,13 @@ def qc_video_contact_sheet_result(video_path: Path, shot_idx: int, *,
             raw = _contact_sheet_visual_chat(sheet_path, prompt)
         except Exception as exc:  # noqa: BLE001 - 视觉通道失败=未验证
             return VideoQcResult(STATUS_UNVERIFIED, measured=False,
+                                 coverage=dict(coverage),
                                  reason="视觉通道异常（未验证）: %s" % exc)
         try:
             verdict = parse_contact_sheet_verdict(raw)
         except Exception as exc:  # noqa: BLE001 - 解析失败=未验证
             return VideoQcResult(STATUS_UNVERIFIED, measured=False,
+                                 coverage=dict(coverage),
                                  reason="VLM 结果不可解析（未验证）: %s" % exc)
         issues = []
         for item, label in _CONTACT_SHEET_CHECK_ITEMS:
@@ -1004,12 +1067,16 @@ def qc_video_contact_sheet_result(video_path: Path, shot_idx: int, *,
                            "code": _CONTACT_SHEET_ISSUE_CODES[item],
                            "severity": "critical",
                            "message": entry["reason"] or label})
+        frames_checked = (list(coverage.get("extracted_points") or [])
+                          + ["contact_sheet"])
         if issues:
             return VideoQcResult(STATUS_CRITICAL, measured=True,
-                                 frames_checked=["contact_sheet"], issues=issues,
+                                 frames_checked=frames_checked, issues=issues,
+                                 coverage=dict(coverage),
                                  reason="contact sheet 检出 critical 视觉问题")
         return VideoQcResult(STATUS_CLEAN, measured=True,
-                             frames_checked=["contact_sheet"], reason=None)
+                             frames_checked=frames_checked,
+                             coverage=dict(coverage), reason=None)
     finally:
         try:
             Path(sheet_path).unlink(missing_ok=True)

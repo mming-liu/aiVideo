@@ -189,6 +189,11 @@ def _qc_video_product_result(video_path: Path, shot_idx: int, expected_duration:
                             checks.append({"name": "visual", "status": vis.status,
                                            "mode": visual_mode,
                                            "measured": vis.measured, "reason": vis.reason,
+                                           # Q06 审阅 P2：记录实际抽帧覆盖
+                                           # （必需时间点/实到/缺失），供报告层
+                                           # 区分"全时间轴测过"与"只看开头"。
+                                           "coverage": dict(
+                                               getattr(vis, "coverage", None) or {}),
                                            "issues": [dict(i) for i in (vis.issues or [])]})
                         visual_status = vis.status
                         if vis.status == "critical":

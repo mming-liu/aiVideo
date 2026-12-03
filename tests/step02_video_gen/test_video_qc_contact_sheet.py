@@ -313,6 +313,9 @@ def test_contact_sheet_mode_calls_vlm_exactly_once_and_passes(tmp_path, monkeypa
     visual = _visual_check(qc)
     assert visual["mode"] == "contact_sheet"
     assert visual["status"] == "clean" and visual["measured"] is True
+    # Q06 审阅 P2：覆盖事实随 checks 落盘（三个必需时间点都实到）
+    assert visual["coverage"]["extracted_points"] == ["T=15%", "T=50%", "T=85%"]
+    assert visual["coverage"]["missing_points"] == []
     # 覆盖标签按实际检查形态记（不是 legacy 的 three_frames）
     coverage, semantic, status = submit_poll._qc_coverage(qc, "pass")
     assert "contact_sheet" in semantic
@@ -521,3 +524,73 @@ def test_contact_sheet_temp_file_is_cleaned_after_call(tmp_path, monkeypatch):
     sheets = [p for p in created if p.suffix == ".jpg"]
     assert sheets, "未观察到 contact sheet 临时文件"
     assert all(not p.exists() for p in sheets)
+
+
+# ---------------------------------------------------------------- 二审 P2：抽帧覆盖
+# 审阅反例：15% 帧成功、50%/85% 帧失败时，旧实现仍返回 clean/measured=True，
+# 下游可记 measured_pass（中段/后段实际没检查）。以下用例锁定"覆盖不足=未验证"。
+
+def _partial_point_extraction(monkeypatch, *, keep_ratios):
+    """只让指定比例的时间点抽帧成功，其余返回 None（模拟中/后段帧缺失）."""
+    real_extract = video_qc._extract_frame
+    kept = {round(float(r), 2) for r in keep_ratios}
+
+    def _extract(video_path, out_dir, ratio, tag):
+        if round(float(ratio), 2) not in kept:
+            return None
+        return real_extract(video_path, out_dir, ratio, tag)
+
+    monkeypatch.setattr(video_qc, "_extract_frame", _extract)
+
+
+def test_build_contact_sheet_records_partial_coverage(tmp_path, monkeypatch):
+    """build 本身允许部分成图（直接调用方），但必须如实记录缺失时间点."""
+    clip = _clip(tmp_path / "clip.mp4")
+    _partial_point_extraction(monkeypatch, keep_ratios={0.5})
+    coverage: dict = {}
+
+    sheet = build_video_contact_sheet(clip, coverage_out=coverage)
+    try:
+        assert sheet.is_file()
+        assert coverage["required_points"] == ["T=15%", "T=50%", "T=85%"]
+        assert coverage["extracted_points"] == ["T=50%"]
+        assert coverage["missing_points"] == ["T=15%", "T=85%"]
+    finally:
+        sheet.unlink(missing_ok=True)
+
+
+def test_contact_sheet_missing_required_points_is_unverified(tmp_path, monkeypatch):
+    """反例：只有 15% 成功 ⇒ unverified + measured=False，且 0 次 VLM 调用."""
+    clip = _clip(tmp_path / "clip.mp4")
+    _partial_point_extraction(monkeypatch, keep_ratios={0.15})
+    calls = _stub_visual_chat(monkeypatch, _verdict_json())
+
+    result = qc_video_contact_sheet_result(clip, 1)
+
+    assert result.status == "unverified", result.to_dict()
+    assert result.measured is False
+    assert result.coverage["missing_points"] == ["T=50%", "T=85%"]
+    assert result.coverage["extracted_points"] == ["T=15%"]
+    assert result.frames_checked == ["T=15%"]
+    assert "T=50%" in (result.reason or "")
+    assert calls == []          # 证据覆盖不足，不花 VLM 调用
+
+
+def test_contact_sheet_partial_coverage_through_entry_is_not_measured_pass(
+        tmp_path, monkeypatch):
+    """真实入口：只抽到 15% 时整个产物 QC 只能是 soft_allowed（绝不 measured_pass）."""
+    monkeypatch.delenv("VIDEO_MEDIA_ENFORCE", raising=False)
+    monkeypatch.setenv("VIDEO_QC_MODE", "contact_sheet")
+    clip = _clip(tmp_path / "clip.mp4")
+    _working, ff, lf = _prepare_working_tree(tmp_path, monkeypatch)
+    _partial_point_extraction(monkeypatch, keep_ratios={0.15})
+    calls = _stub_visual_chat(monkeypatch, _verdict_json())
+
+    qc = _run_product_qc(clip, monkeypatch, frozen_request=_frozen_first_last(ff, lf))
+
+    assert qc.status != "measured_pass", qc.to_dict()
+    assert qc.status == "soft_allowed", qc.to_dict()
+    visual = _visual_check(qc)
+    assert visual["status"] == "unverified" and visual["measured"] is False
+    assert visual["coverage"]["missing_points"] == ["T=50%", "T=85%"]
+    assert calls == []
