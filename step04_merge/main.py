@@ -534,6 +534,100 @@ def main(options=None, ctx=None):
         lock.release()
 
 
+#: S05 复核 P1：声明了对白发声窗口却无法唯一绑定 ⇒ 拒收（禁止 WARN 后退回 t=0 整镜播放）。
+SPEECH_BINDING_ERROR = "speech_window_binding_ambiguous"
+
+
+def _dialogue_window_shots(execution) -> dict:
+  """`{shot_index: [voice_ref…]}`：该镜声明了**对白**发声窗口的引用（旁白窗口不算）.
+
+  P1 的判据只看对白：旁白是独立音轨、不参与镜头内对白播放，缺窗口是常态。
+  """
+  out: dict = {}
+  voices = (execution or {}).get("voices") or {}
+  for key, entry in ((execution or {}).get("shots") or {}).items():
+    try:
+      index = int(key)
+    except (TypeError, ValueError):
+      continue
+    refs: list = []
+    for window in (entry or {}).get("windows") or []:
+      ref = str(window.get("voice_ref") or "")
+      record = voices.get(ref) or {}
+      kind = str(record.get("kind") or "")
+      if kind == "dialogue" or (not kind and ref.startswith("D")):
+        if ref not in refs:
+          refs.append(ref)
+    if refs:
+      out[index] = refs
+  return out
+
+
+def _bind_speech_windows(valid_shots, execution, plan, script, *, enforce: bool = True) -> dict:
+  """逐镜把**实际要念的台词**绑到契约窗口 → `{shot_index: binding}`.
+
+  判据单源在 `shared.speech_execution`；这里只做"文本 → 该镜窗口"的精确匹配，
+  不按相似度猜区间。
+
+  - P1（复核）：某镜声明了对白窗口，但绑不出**唯一**窗口（一镜多窗口 / 台词与窗口
+    文本不一致 / 取不到台词）⇒ 抛 `RenderError`。**禁止**只打 WARN 就退回 `t=0`
+    整镜播放——那会把人声重新落回占嘴动作区间，正是本包要消除的错位。
+    `enforce=False`（非 tts_mix：Step04 不放置对白 TTS 轨）时只收集不阻断。
+  - P2（复核）：只要拿到 `voice_delivery`（即使没有局部窗口），绑定也保留——否则
+    心声语义与 `inner_monologue_light` 会被静默丢弃。
+  """
+  from shared.audio_identity import dialogue_speech_text as _dialogue_text_of
+  from step03_tts_audio.parts.units import speech_binding_for_text as _speech_binding
+
+  declared = _dialogue_window_shots(execution)
+  local: dict = {}
+  unbound: list = []
+  for shot in valid_shots or []:
+    index = int((shot or {}).get("index", 0) or 0)
+    _raw, value = _dialogue_text_of(shot, plan, (script or {}).get("characters") or [])
+    binding = None
+    if value:
+      binding = _speech_binding(execution, shot_index=index, kind="dialogue", text=value)
+    if binding and (binding.get("speech_window") or binding.get("voice_delivery")):
+      local[index] = binding
+    if index in declared and not (binding or {}).get("speech_window"):
+      unbound.append({"shot_index": index, "voice_refs": declared[index],
+                      "dialogue_text": str(value or "")})
+  if unbound:
+    detail = "；".join(
+        "镜头 %s（%s%s）" % (item["shot_index"], "、".join(item["voice_refs"]),
+                             "，台词 %r" % item["dialogue_text"][:20]
+                             if item["dialogue_text"] else "，取不到该镜台词")
+        for item in unbound)
+    message = ("%s 声明了对白发声窗口，但无法唯一绑定到本镜台词（一镜多窗口/文本不一致/"
+               "取不到台词）。不得退回 t=0 整镜播放（人声会落回占嘴区间）：请回 Step01 "
+               "把该镜整理成单窗口，或先实现多窗口拆轨后再合并。" % detail)
+    if enforce:
+      raise RenderError(SPEECH_BINDING_ERROR, "audio", message, exit_code=2,
+                        shots=[item["shot_index"] for item in unbound])
+    _logger.warn("[WARN] %s（当前音频模式不放置对白 TTS 轨，仅字幕按镜头起点）" % message)
+  return local
+
+
+def _enrich_narration_speech(narration_tracks, execution, *, effect_on: bool) -> None:
+  """旁白轨带上发声语义与效果（P2：旁白里的心声不得被静默跳过）.
+
+  `_build_timeline` 已经按 `voice_delivery`/`effect` 建轨；这里把契约读数补进
+  旁白轨道表，供时间线与后端消费。旧稿（无契约）⇒ 空语义、`effect=none`，零变化。
+  """
+  voices = (execution or {}).get("voices") or {}
+  for track in narration_tracks or []:
+    try:
+      ref = "N%d" % int(track.get("index") or 0)
+    except (TypeError, ValueError):
+      ref = ""
+    record = voices.get(ref) or {}
+    delivery = str(record.get("voice_delivery") or "")
+    track["voice_delivery"] = delivery
+    track["effect"] = ("inner_monologue_light"
+                       if effect_on and delivery == "inner_monologue" else "none")
+
+
 def _run_merge(options, attempt, publish_lock=None):
   global FINAL_OUT, SRT_OUT
   import time as _time
@@ -789,24 +883,14 @@ def _run_merge(options, attempt, publish_lock=None):
   shot_indexes = [int(s.get("index", i)) for i, s in enumerate(valid_shots)]
 
   # 4.05 S05：发声窗口（镜头局部）→ 播放安排。语义/窗口单源在
-  # `shared.speech_execution`；这里只把该镜**实际要念的那段文本**绑到窗口上
-  # （精确文本匹配，不按相似度猜）。旧稿/无契约 ⇒ 空表，保持旧播放口径。
-  from shared.audio_identity import dialogue_speech_text as _dialogue_text_of
+  # `shared.speech_execution`；`_bind_speech_windows` 只把该镜**实际要念的那段文本**
+  # 绑到窗口上（精确文本匹配，不按相似度猜）。旧稿/无契约 ⇒ 空表，保持旧播放口径。
   from shared.speech_execution import DELIVERY_INNER as _DELIVERY_INNER
-  from step03_tts_audio.parts.units import speech_binding_for_text as _speech_binding
   from step03_tts_audio.parts.units import speech_execution_for as _speech_execution
   _execution = _speech_execution(script, plan=plan)
-  _speech_local: dict = {}
-  for _s in valid_shots:
-    _idx = int(_s.get("index", 0) or 0)
-    _raw_dialogue, _dialogue_value = _dialogue_text_of(
-        _s, plan, script.get("characters") or [])
-    if not _dialogue_value:
-      continue
-    _binding = _speech_binding(_execution, shot_index=_idx, kind="dialogue",
-                               text=_dialogue_value)
-    if _binding.get("speech_window"):
-      _speech_local[_idx] = _binding
+  # P1：声明了窗口却绑不唯一 ⇒ 在放置 TTS 轨的模式下显式阻断（不退回 t=0 整镜播放）。
+  _speech_local = _bind_speech_windows(valid_shots, _execution, plan, script,
+                                       enforce=(_AUDIO_MODE == "tts_mix"))
   _speech_window_list = [(_speech_local.get(int(_s.get("index", 0) or 0)) or {})
                          .get("speech_window") for _s in valid_shots]
   _speech_voice_refs = [(_speech_local.get(int(_s.get("index", 0) or 0)) or {})
@@ -819,15 +903,6 @@ def _run_merge(options, attempt, publish_lock=None):
     _logger.info("[INFO] 发声窗口绑定 %d 镜：%s"
                  % (len(_speech_local),
                     {k: v.get("speech_window") for k, v in _speech_local.items()}))
-  # 声明了窗口却没能按文本**唯一**绑定的镜头：不静默装作没有窗口（保持旧播放口径，
-  # 但必须让运行可见——多窗口/台词与窗口文本不一致要回 Step01 处理）。
-  _valid_indexes = {int(_s.get("index", 0) or 0) for _s in valid_shots}
-  _unbound = sorted(int(_k) for _k, _e in (_execution.get("shots") or {}).items()
-                    if _e.get("windows") and int(_k) in _valid_indexes
-                    and int(_k) not in _speech_local)
-  if _unbound:
-    _logger.warn("[WARN] 镜头 %s 声明了发声窗口，但未能按文本唯一绑定（该镜仍按旧播放"
-                 "口径；多窗口或台词与窗口文本不一致请回 Step01 处理）" % _unbound)
 
   # 4.1 S05/M1：先按实测配音时长与**策略**决定每镜怎么处理时长倒挂，再建时间线。
   # 术语：provisional（时间线）/ cut（硬切）/ clip（片段）保持既有含义。
@@ -965,6 +1040,8 @@ def _run_merge(options, attempt, publish_lock=None):
       script, valid_shots, clip_windows, resolve=audio_resolve,
       identities=(candidates.narration_identity if candidates is not None else None),
       only_indices=only_indices, plan=plan, voice_binding=_voice_binding)
+  # P2：旁白轨补上发声语义/效果——心声落在旁白轨时不能被静默跳过。
+  _enrich_narration_speech(narration_tracks, _execution, effect_on=_speech_effect_on)
   narration_identities = {}
   if narration_tracks and candidates is not None:
     narration_identities = {str(t["index"]): dict(

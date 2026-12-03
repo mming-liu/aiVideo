@@ -56,6 +56,7 @@
 |---|---|
 | `python -m pytest tests/step04_merge/test_speech_window_timeline.py -q` | `21 passed` |
 | `python -m pytest tests/step04_merge/test_speech_effect.py -q` | `11 passed` |
+| `python -m pytest tests/step04_merge/test_speech_binding_gate.py -q` | `11 passed`（复核 P1/P2 修复） |
 | `python -m pytest tests/step04_merge tests/step03_tts_audio tests/shared/test_speech_execution.py -q` | `319 passed, 2 skipped`（既有正式章夹具缺失） |
 
 行为证据：窗口起点≠0 时轨道/字幕/渲染音频都从窗口起点开始；4.24 s 实测进 6 s 窗口 `fit`、
@@ -118,6 +119,15 @@ sha256 前后不变，干声/效果起点差 < 20 ms。
 | `clips/clip_5.mp4` | `2ba82a28…` ✔ |
 | `audio/shot_5.mp3` | `d214956c…` ✔ |
 | `锦衣夜行_77119小说.txt` | `5cea5ad4…` ✔ |
+
+## 7.1 复核修复（P1/P2，零模型调用）
+
+| 项 | 结论 |
+|---|---|
+| **P1** 一镜多窗口/绑不唯一 | 旧行为：只 WARN，随后按 `speech_window=None` 从 `t=0` 整镜播放（人声会落回占嘴区间）。已改为 `tts_mix` 下抛 `RenderError(speech_window_binding_ambiguous, exit_code=2)`，带镜头号与原因；非 `tts_mix`（不放置对白 TTS 轨）只记录、不伪造窗口 |
+| **P2** 心声无局部窗口 | 旧行为：`if speech_window:` 把整条绑定丢掉 ⇒ `voice_delivery` 变空、`MERGE_INNER_MONOLOGUE_EFFECT=1` 静默失效。已改为保留含 `voice_delivery` 的绑定；旁白轨新增 `_enrich_narration_speech` 透传语义与效果（普通旁白/关闭效果仍为 `none`） |
+| 测试 | 新增 `tests/step04_merge/test_speech_binding_gate.py`（11 例），含「合法一镜多窗口 + 中间占嘴区间 ⇒ 阻断」与「仅语义绑定保留」 |
+| 验证（干净 worktree `db0358d`） | `tests/step04_merge` + `tests/shared/test_speech_execution.py` = **226 passed / 2 skipped**（既有正式章夹具缺失）；`ruff_gate` 无新增 |
 
 ## 8. 未运行 / 未实测
 

@@ -31,7 +31,9 @@
 - 完整 Step01 真实稿、真实 TTS、Step02a/02b 付费生成：`not_run`（授权/成本/请求上限）。
 - 真实视频里嘴部是否按提示运动：`not_measured`；不宣称同步。
 - Lip-Sync：`not_run`（素材对照不全、权重/GPU/授权未具备）。
-- 一镜多发声窗口（同一声音拆两个窗口）：当前单镜单 TTS 轨无法表达，main 告警并保持旧口径。
+- 一镜多发声窗口（同一声音拆两个窗口）：当前单镜单 TTS 轨无法表达——**复核后已改为
+  显式阻断**（`tts_mix` 下抛 `RenderError(speech_window_binding_ambiguous)`），不再
+  「告警后按整镜播放」；多窗口拆轨仍未实现。
 - 旁白轨自动挂 `inner_monologue_light`：时间线/后端支持，main 只对白心声自动挂。
 - 正式采纳/覆盖/发布：未发生。
 
