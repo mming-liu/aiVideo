@@ -654,9 +654,50 @@ def _bound_space_object_refs(shot: dict, specs: list[dict], frame_id: str | None
                           ValueError(problem))
             _proxy__bridge_log(f"  [bridge] 镜头{shot.get('index', '?')}: 可选空间参考跳过（{problem}）")
             continue
-        if img not in refs:
-            refs.append(img)
+        if img and img not in [p for _, p in refs]:
+            refs.append((spec["reference"], img))
     return refs
+
+
+def allocate_frame_refs(*, space_tiers: list[tuple[str, str]], identity_refs: list[str],
+                        other_refs: list[str], limit: int, frame_id: str | None = None) -> list[str]:
+    """按优先级分配参考容量（空间与人物身份共用同一上限，不静默丢弃任何一方）。
+
+    顺序：必需空间参考 → 人物身份参考 → 可选空间参考 → 其余参考（首帧、道具等）。
+    必需项与人物身份项合计超过上限时抛 `SpatialBindingError`（明确阻断，不裁剪）；
+    只有可选空间参考与其余参考会被容量截去。
+    """
+    from shared.spatial_contract import SpatialBindingError
+    required = [p for pol, p in space_tiers if pol == "required"]
+    preferred = [p for pol, p in space_tiers if pol != "required"]
+    must: list[str] = []
+    for p in required + list(identity_refs):
+        if p and p not in must:
+            must.append(p)
+    if len(must) > limit:
+        raise SpatialBindingError(
+            f"帧 {frame_id or '?'} 的必需空间参考与人物身份参考共 {len(must)} 张，"
+            f"超过参考上限 {limit}；请收窄绑定或提高上限，不得静默裁剪")
+    out = list(must)
+    for p in list(preferred) + list(other_refs):
+        if len(out) >= limit:
+            break
+        if p and p not in out:
+            out.append(p)
+    return out
+
+
+def _collect_space_refs_tiered(shot: dict, *, spatial_context: dict | None = None,
+                               frame_id: str | None = None) -> list[tuple[str, str]]:
+    """空间参考及其策略：[(required|preferred, 图片路径)]。
+
+    绑定路径保留每个空间的策略；旧文本匹配路径无策略信息，统一按 preferred 处理。
+    """
+    from shared.spatial_contract import bound_space_specs
+    specs = bound_space_specs(shot, spatial_context, frame_id)
+    if specs:
+        return _bound_space_object_refs(shot, specs, frame_id)
+    return [("preferred", p) for p in _legacy_space_object_refs(shot)]
 
 
 def _collect_space_object_refs(shot: dict, *, spatial_context: dict | None = None,
@@ -665,11 +706,8 @@ def _collect_space_object_refs(shot: dict, *, spatial_context: dict | None = Non
 
     有空间绑定（帧条目 support.id）时走精确绑定路径，否则沿用历史的文本匹配。
     绑定非法或必需参考缺失抛 `SpatialBindingError`，调用方必须阻断该帧。"""
-    from shared.spatial_contract import bound_space_specs
-    specs = bound_space_specs(shot, spatial_context, frame_id)
-    if specs:
-        return _bound_space_object_refs(shot, specs, frame_id)
-    return _legacy_space_object_refs(shot)
+    return [p for _, p in _collect_space_refs_tiered(
+        shot, spatial_context=spatial_context, frame_id=frame_id)]
 
 
 def _legacy_space_object_refs(shot: dict) -> list[str]:

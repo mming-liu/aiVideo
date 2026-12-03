@@ -657,8 +657,7 @@ def bound_space_specs(shot: dict, spatial_context: dict | None,
             "scene_object": sp["scene_object"].strip(),
             "reference": policy,
         }
-    if not by_space:
-        return []
+    # 注意：不能在这里因“没有可选物体映射”提前返回——引用校验必须对所有帧条目执行。
     out: list[dict] = []
     seen: set[str] = set()
     for fid, entries in frame_entries_of(shot):

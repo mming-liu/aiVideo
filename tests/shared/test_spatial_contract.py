@@ -736,3 +736,46 @@ def test_text_only_space_takes_no_image(monkeypatch, tmp_path):
     _fake_prop_bank(monkeypatch, {"甲载具": str(img)})
     ctx = build_spatial_context(_two_space_script(reference="text_only"))
     assert _collect_space_object_refs(_moving_shot(), spatial_context=ctx, frame_id="ff") == []
+
+# ---------------------------------------------------------------------------
+# 审阅修复（2026-12-b）：参考容量分配不挤掉人物身份；无物体映射仍校验引用
+# ---------------------------------------------------------------------------
+
+def test_optional_space_refs_do_not_displace_portrait_identity():
+    from shared.vimax_bridge_parts.contract_and_refs import allocate_frame_refs
+    tiers = [("preferred", "s1.png"), ("preferred", "s2.png"), ("preferred", "s3.png")]
+    out = allocate_frame_refs(space_tiers=tiers, identity_refs=["p1.png", "p2.png"],
+                              other_refs=["ff.png"], limit=3, frame_id="kf0")
+    assert "p1.png" in out and "p2.png" in out
+    assert len(out) == 3 and out[:2] == ["p1.png", "p2.png"]
+
+
+def test_required_plus_identity_over_limit_blocks_explicitly():
+    from shared.spatial_contract import SpatialBindingError
+    from shared.vimax_bridge_parts.contract_and_refs import allocate_frame_refs
+    with pytest.raises(SpatialBindingError):
+        allocate_frame_refs(space_tiers=[("required", "boat.png")],
+                            identity_refs=["p1.png", "p2.png", "p3.png"],
+                            other_refs=[], limit=3, frame_id="kf1")
+
+
+def test_required_space_is_kept_ahead_of_identity_when_it_fits():
+    from shared.vimax_bridge_parts.contract_and_refs import allocate_frame_refs
+    out = allocate_frame_refs(space_tiers=[("required", "boat.png")],
+                              identity_refs=["p1.png"], other_refs=["ff.png", "prop.png"],
+                              limit=3, frame_id="kf1")
+    assert out[0] == "boat.png" and "p1.png" in out and len(out) == 3
+
+
+def test_unknown_reference_is_rejected_when_no_object_mapping_exists():
+    """v1 契约登记了房间，但没有 scene_object 映射：帧引用未登记空间仍必须拒收。"""
+    from shared.spatial_contract import SpatialBindingError, bound_space_specs, build_spatial_context
+    script = {"scene_objects": {}, "spatial_contract": {"version": 1, "spaces": [
+        {"id": "ROOM", "name": "房间", "regions": [{"id": "R1", "name": "一"}]}]}}
+    ctx = build_spatial_context(script)
+    shot = {"index": 1, "frame_layouts": {"ff": [], "lf": [], "kfs": [[
+        {"name": "甲", "on_screen": True, "presence": "present", "position": "画中",
+         "pose": "站立", "gaze_target": "无", "props": [],
+         "support": {"id": "UNKNOWN", "region_id": "R1"}}]]}}
+    with pytest.raises(SpatialBindingError):
+        bound_space_specs(shot, ctx, "kf0")

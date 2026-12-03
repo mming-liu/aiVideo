@@ -66,6 +66,8 @@ from shared.vimax_bridge_parts.contract_and_refs import (  # noqa: F401
     _characters_in_units,
     _collect_scene_asset_refs,
     _collect_space_object_refs,
+    _collect_space_refs_tiered,
+    allocate_frame_refs,
     _compose_frame_refs_by_category,
     _dedupe_char_anchor_guard,
     _dedupe_prompt_clauses,
@@ -3609,8 +3611,9 @@ async def _gen_keyframes_async(
         # 本关键帧的空间参考（按 kf{i} 解析，置顶、必需项不参与裁剪）；进入缓存判据，
         # 参考变化即让旧帧失效。无空间参考时输入与原来完全一致，哈希不变。
         _kf_frame_id = f"kf{_kf_frame_idx}" if _kf_frame_idx is not None else None
-        _kf_space_refs = list(_collect_space_object_refs(
-            shot, spatial_context=spatial_context, frame_id=_kf_frame_id))
+        _kf_tiers = _collect_space_refs_tiered(
+            shot, spatial_context=spatial_context, frame_id=_kf_frame_id)
+        _kf_space_refs = [p for _, p in _kf_tiers]
         _hash_refs = _kf_space_refs + [r for r in (reference_paths or []) if r not in _kf_space_refs]
         current_hash = _get_frame_content_hash(
             shot, empty_scene, _hash_refs, lock_kind="no_layout",
@@ -3698,6 +3701,7 @@ async def _gen_keyframes_async(
             refs = reference_paths if reference_paths else []
             # 09-13：逐帧重配参考图（ff 整图锚条件化 + 道具/肖像参图 per-frame）。
             # 零 prompt 改动，只动参考图；base_refs 不变时原样返回（缓存语义不变）。
+            _kf_portraits = None
             if refs and (ff_image_path or prop_ref_paths or portrait_ref_paths):
                 # 肖像逐帧名单（spec on_screen）：本帧缺席角色的肖像不拼图——
                 # 全量肖像会拉模型画全员（shot_0 lf extra_person 3 vs 1 根因）。
@@ -3721,16 +3725,17 @@ async def _gen_keyframes_async(
                     closeup=_frame_spec_closeup(shot, "keyframe", _kf_idx_in_shot),
                     shot=shot, characters=characters, logger=_kf_logger)
 
-            # 空间参考置顶合并：本关键帧的必需/可选空间参考先于人物、道具、首帧参考，
-            # 之后的裁剪只从尾部进行，因此不会挤掉空间参考。超上限时明确阻断。
-            if _kf_space_refs:
+            # 参考容量按优先级分配（allocate_frame_refs）：必需空间参考 → 人物身份参考 →
+            # 可选空间参考 → 其余参考。必需项与人物身份项放不下时明确阻断，不静默裁剪身份。
+            if _kf_tiers:
                 from shared.ref_compose import active_image_ref_limit as _kf_arl
-                from shared.spatial_contract import SpatialBindingError as _SBE
                 _kf_limit = _kf_arl()
-                if len(_kf_space_refs) > _kf_limit:
-                    raise _SBE(f"关键帧 {_kf_frame_id} 的空间参考 {len(_kf_space_refs)} 张超过上限 {_kf_limit}")
-                _kf_rest = [r for r in (refs or []) if r not in _kf_space_refs]
-                refs = _kf_space_refs + _kf_rest[:max(0, _kf_limit - len(_kf_space_refs))]
+                _identity_set = set(portrait_ref_paths or []) | set(_kf_portraits or [])
+                _kf_identity = [r for r in (refs or []) if r in _identity_set]
+                _kf_other = [r for r in (refs or []) if r not in _identity_set]
+                refs = allocate_frame_refs(
+                    space_tiers=_kf_tiers, identity_refs=_kf_identity,
+                    other_refs=_kf_other, limit=_kf_limit, frame_id=_kf_frame_id)
             _kf_preflight = _check_frame_contract_preflight(
                 shot, "keyframe", characters, kf_index=_kf_idx_in_shot,
             )

@@ -71,7 +71,9 @@ def _fake_prop_bank(monkeypatch, entries):
 def _stub_scene_and_portraits(monkeypatch, tmp_path, portraits):
     scene = _png(tmp_path / "scene.png", (10, 10, 10))
     monkeypatch.setattr(vb, "_collect_scene_asset_refs", lambda _shot: [scene])
-    monkeypatch.setattr(vb, "_collect_portrait_refs_for_shot", lambda *a, **k: list(portraits))
+    # 与真实收集器一样按 limit 截断（真实口径：肖像上限 = ref_limit - 2）
+    monkeypatch.setattr(vb, "_collect_portrait_refs_for_shot",
+                        lambda *a, **k: list(portraits)[: k.get("limit", len(portraits))])
     monkeypatch.setattr(vb, "_collect_prop_asset_refs", lambda *a, **k: [])
     monkeypatch.setattr(vb, "_frame_spec_closeup", lambda *a, **k: False)
     monkeypatch.setattr(vb, "is_empty_scene", lambda *a, **k: False)
@@ -170,3 +172,25 @@ def test_text_only_space_does_not_read_the_asset_bank(monkeypatch):
     ctx = build_spatial_context(_script("text_only"))
     shot = _kf_shot([_entry("甲", space="V1")])
     assert _collect_space_object_refs(shot, spatial_context=ctx, frame_id="kf0") == []
+
+
+def test_three_preferred_spaces_keep_both_portraits_at_the_keyframe_boundary(monkeypatch, tmp_path):
+    """三个可选空间参考 + 两张人物肖像，上限 3：人物肖像必须到达适配器。"""
+    imgs = {f"载具{i}": _png(tmp_path / f"v{i}.png", (0, 0, 100 + i)) for i in range(3)}
+    _fake_prop_bank(monkeypatch, imgs)
+    script = {
+        "scene_objects": {f"载具{i}": {"category": "船", "subtype": "型", "length_m": 5.0 + i,
+                                       "width_m": 1.5} for i in range(3)},
+        "spatial_contract": {"version": 1, "spaces": [
+            {"id": f"V{i}", "name": f"空间{i}", "scene_object": f"载具{i}",
+             "reference": "preferred", "regions": [{"id": "R1", "name": "一"}]}
+            for i in range(3)]},
+    }
+    shot = _kf_shot([_entry("甲", space="V0"), _entry("乙", space="V1"), _entry("丙", space="V2")])
+    calls = _run_kf(monkeypatch, tmp_path, script, shot, portraits_count=2)
+    assert calls, "关键帧生成必须到达适配器边界"
+    sent = calls[0]
+    assert len(sent) <= 3
+    # 上限 3 下肖像上限为 1：肖像必须存活，且优先于可选空间图
+    assert any("p0.png" in p for p in sent), sent
+    assert len(sent) == 3, sent

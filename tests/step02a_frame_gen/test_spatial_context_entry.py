@@ -25,12 +25,16 @@ def _family() -> dict:
 
 
 def _setup(monkeypatch, tmp_path):
+    # 干净检出没有 .env.keys：占位 Key 仅满足配置校验，适配器与生成器均被桩化，不会发出请求
+    monkeypatch.setenv("VOLCENGINE_API_KEY", "offline-placeholder-not-used")
     family = _family()
     script = copy.deepcopy(family["baseline"]["script"])
     script_path = tmp_path / "script_result.json"
     script_path.write_text(json.dumps(script, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr(m, "chapter_dir", lambda *a, **k: tmp_path)
-    monkeypatch.setattr(m, "ImageGeneratorAiVideoAdapter", lambda *a, **k: object())
+    # gen_all_frames 内部会从 shared.vimax_adapters 局部导入该类：必须在源模块桩化
+    import shared.vimax_adapters as _va
+    monkeypatch.setattr(_va, "ImageGeneratorAiVideoAdapter", lambda *a, **k: object())
     calls: list[dict] = []
 
     async def _stub(shot, shots_dir, image_adapter, script_mtime, **kwargs):
