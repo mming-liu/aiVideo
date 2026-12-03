@@ -370,6 +370,17 @@ async def _maybe_qc_frame(shot: dict, frame_path: str | None, frame_kind: str,
             maybe_qc_sync, frame_path, shot, frame_kind, characters, empty_scene, prompt,
             kf_index, spatial_context=spatial_context,
         )
+        # Q05 审阅 P2：compare_v2 实际送入对比画布的**附加输入**（参考图/上游
+        # 基准帧）属于"检查到的证据"——必须随 sidecar 绑定并在回读时校验，
+        # 否则上游帧不在 effective_refs 时，换掉它仍会被当成 qc_passed。
+        _compare_inputs = getattr(result, "compare_inputs", None)
+        if _compare_inputs:
+            frame_meta = dict(frame_meta)
+            frame_meta["compare_inputs"] = [dict(item) for item in _compare_inputs
+                                            if isinstance(item, dict)]
+            _compare_digest = str(getattr(result, "compare_inputs_digest", "") or "")
+            if _compare_digest:
+                frame_meta["compare_inputs_digest"] = _compare_digest
         # v6.54.1：完整结果暂存——QC critical 分支据此构建局部修复计划
         try:
             shot["_qc_last"] = result

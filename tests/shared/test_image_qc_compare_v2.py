@@ -619,3 +619,96 @@ def test_single_image_channel_protocol_keeps_one_image_block(monkeypatch):
     assert content[0]["image_url"]["url"] == "data:image/jpeg;base64,only.png"
     assert content[1]["text"] == "单图提示"
 
+
+# ============================================================================
+# 4) 二审 P2：对比画布的附加输入（上游基准帧）必须纳入 QC 缓存身份
+# ============================================================================
+# 审阅反例：上游基准帧不在生成请求快照 effective_refs 里；旧实现只绑定目标图/
+# 合同/请求引用，换掉上游帧后仍得 qc_passed + should_run_qc=False。以下用例经
+# **生产写入路径**（vimax_bridge._maybe_qc_frame）落 sidecar，再走真实 qc_state 回读。
+
+def _produce_compare_v2_sidecar(tmp_path: Path, monkeypatch):
+    """经生产写入路径产出 compare_v2 sidecar；返回 (shot, target, upstream, data).
+
+    本镜 ff（lf 的上游基准帧）不在 effective_refs 里——正是审阅反例场景。
+    """
+    import asyncio
+
+    from shared.vimax_bridge_parts import paths_and_cache as paths_and_cache
+
+    _set_compare_mode(monkeypatch)
+    monkeypatch.setattr(iq, "QC_ENABLED", True)
+    monkeypatch.setattr(iq, "_opencode_vision_chat",
+                        lambda path, prompt: _pass_json(1))
+    shot = _shot(2)
+    target = _png(tmp_path / "shots" / "2" / "last_frame.png", (90, 40, 30))
+    upstream = _png(tmp_path / "shots" / "2" / "first_frame.png", (20, 180, 60))
+    asyncio.run(paths_and_cache._maybe_qc_frame(
+        shot, str(target), "last_frame", characters=[]))
+    data = iq.read_sidecar(target)
+    assert data is not None, "生产写入路径未产出 sidecar"
+    assert data["status"] == "qc_passed", data
+    return shot, target, upstream, data
+
+
+def _expected_meta(shot: dict, target: Path) -> dict:
+    return iq.build_qc_frame_meta(shot, "last_frame", [], frame_path=target)
+
+
+def test_compare_v2_upstream_frame_identity_is_bound_into_sidecar(tmp_path, monkeypatch):
+    from shared.image_qc_parts.contract_and_sidecar import _compare_inputs_digest
+
+    shot, target, upstream, data = _produce_compare_v2_sidecar(tmp_path, monkeypatch)
+    frame_meta = data["frame"]
+    upstream_entries = [item for item in (frame_meta.get("compare_inputs") or [])
+                        if item.get("role") == "upstream"]
+    assert upstream_entries, frame_meta
+    assert upstream_entries[0]["path"] == str(upstream)
+    assert upstream_entries[0]["sha256"] == iq._sha256_file(upstream)
+    assert frame_meta["compare_inputs_digest"] == _compare_inputs_digest(
+        frame_meta["compare_inputs"])
+    # 回读：对比证据未变 ⇒ 旧结论仍有效
+    meta = _expected_meta(shot, target)
+    state = iq.qc_state(target, expected_frame=meta)
+    assert state["status"] == "qc_passed", state
+    assert iq.should_run_qc(target, expected_frame=meta) is False
+
+
+def test_changing_upstream_frame_makes_compare_v2_result_stale(tmp_path, monkeypatch):
+    """审阅反例：换掉上游基准帧字节 ⇒ 旧 qc_passed 必须失效并触发重跑."""
+    shot, target, upstream, _data = _produce_compare_v2_sidecar(tmp_path, monkeypatch)
+    meta = _expected_meta(shot, target)
+    assert iq.qc_state(target, expected_frame=meta)["status"] == "qc_passed"
+
+    _png(upstream, (200, 20, 20))     # 上游帧内容变化（目标帧与合同均未变）
+
+    state = iq.qc_state(target, expected_frame=meta)
+    assert state["status"] == "qc_stale", state
+    assert state["reason"] == "compare_input_changed", state
+    assert iq.should_run_qc(target, expected_frame=meta) is True
+
+
+def test_missing_upstream_frame_makes_compare_v2_result_stale(tmp_path, monkeypatch):
+    shot, target, upstream, _data = _produce_compare_v2_sidecar(tmp_path, monkeypatch)
+    meta = _expected_meta(shot, target)
+
+    upstream.unlink()
+
+    state = iq.qc_state(target, expected_frame=meta)
+    assert state["status"] == "qc_stale", state
+    assert state["reason"] == "compare_input_missing", state
+
+
+def test_tampered_compare_inputs_digest_makes_compare_v2_result_stale(tmp_path, monkeypatch):
+    """sidecar 里的对比输入清单被改写（与摘要不符）⇒ 不得继续 qc_passed."""
+    shot, target, _upstream, _data = _produce_compare_v2_sidecar(tmp_path, monkeypatch)
+    meta = _expected_meta(shot, target)
+    sidecar = iq.sidecar_path(target)
+    payload = json.loads(Path(sidecar).read_text(encoding="utf-8"))
+    payload["frame"]["compare_inputs"][0]["role"] = "tampered_role"
+    Path(sidecar).write_text(json.dumps(payload, ensure_ascii=False, indent=2),
+                             encoding="utf-8")
+
+    state = iq.qc_state(target, expected_frame=meta)
+    assert state["status"] == "qc_stale", state
+    assert state["reason"] == "compare_inputs_tampered", state
