@@ -307,7 +307,9 @@ def test_boat_size_anchor_uses_only_sourced_attributes(tmp_path, monkeypatch):
     # 兼容带参调用（script_file() 会以 chapter_dir(chapter) 形式间接调用）
     monkeypatch.setattr("shared.paths.chapter_dir", lambda *a, **k: chapter)
     shot = {"location": "小舟上", "ff_desc": "近景，甲仰卧船头"}
-    out = _inject_object_size_anchor(shot, "近景，甲仰卧船头")
+    from shared.spatial_contract import build_spatial_context
+    out = _inject_object_size_anchor(shot, "近景，甲仰卧船头",
+                                     spatial_context=build_spatial_context(script))
     assert "舴艋舟" in out
     assert "长7" in out and "宽1.6" in out
     assert "肩宽" not in out

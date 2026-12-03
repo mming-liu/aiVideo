@@ -57,6 +57,12 @@ STEP01_EDITABLE = ("prompt", "ff_desc", "lf_desc", "motion_desc",
 KEEP_STAGES = ("step01", "step02a", "step02b", "step03", "step04")
 
 
+def _spatial_context_of(script: dict):
+    """S04：预览所用的空间上下文，取当前工作脚本（与生成侧同一构建入口）。"""
+    from shared.spatial_contract import build_spatial_context
+    return build_spatial_context(script)
+
+
 def _now() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
 
@@ -282,7 +288,8 @@ class Studio:
         try:
             characters = self.characters()
             refs = _collect_frame_refs_for_shot(
-                unit, characters, limit=5, for_frame="首帧" if is_ff else "尾帧")
+                unit, characters, limit=5, for_frame="首帧" if is_ff else "尾帧",
+                spatial_context=_spatial_context_of(self.script()))
             if not is_ff:
                 ff = shot_dir / FIRST_FRAME_FILENAME
                 if not ff.is_file():
@@ -299,7 +306,8 @@ class Studio:
             current = _get_frame_content_hash(
                 unit, is_empty_scene(unit, characters), refs,
                 lock_kind=lock, characters=characters,
-                frame_kind="first_frame" if is_ff else "last_frame")
+                frame_kind="first_frame" if is_ff else "last_frame",
+                spatial_context=_spatial_context_of(self.script()))
         except Exception as exc:                       # 判据不可计算时不宣称命中
             out.update(state="stale", error="%s: %s" % (type(exc).__name__, exc))
             return out
@@ -451,7 +459,8 @@ class Studio:
                 continue
             try:
                 out[kind] = compose_frame_prompt(
-                    unit, characters, "first_frame" if kind == "ff" else "last_frame")
+                    unit, characters, "first_frame" if kind == "ff" else "last_frame",
+                    spatial_context=_spatial_context_of(self.script()))
             except Exception as exc:
                 out[kind] = "（组装失败：%s）" % exc
         return out

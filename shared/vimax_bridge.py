@@ -215,6 +215,9 @@ async def build_working_dir(
     characters_data = script.get("characters", [])
     if not shots:
         raise ValueError("script_result.json 中无 shots")
+    # S04：空间上下文只来自本次运行的 script_path，不回退读取其他脚本
+    from shared.spatial_contract import build_spatial_context
+    spatial_context = build_spatial_context(script)
 
     working_dir = Path(working_dir)
     working_dir.mkdir(parents=True, exist_ok=True)
@@ -390,6 +393,7 @@ async def build_working_dir(
             cam_idx, cam_shots, shots_dir, image_adapter, force_first_frame,
             script_mtime, bank, style_bank, characters_data, camera_first_frames,
             style_lock, chapter_idx, cam_groups,
+            spatial_context=spatial_context,
         )
         for cam_idx, cam_shots in cam_groups.items()
     ]
@@ -412,6 +416,8 @@ async def _gen_frames_for_camera_group(
     style_lock: asyncio.Lock,
     chapter_idx: int,
     cam_groups: dict[int, list[dict]],
+    *,
+    spatial_context: dict | None = None,
 ):
     """单摄像机帧生成：首帧串行(锚定依赖)，尾帧+关键帧后台并行.
 
@@ -438,6 +444,7 @@ async def _gen_frames_for_camera_group(
             reference_paths=refs,
             empty_scene=is_empty_scene(shot, characters_data),
             characters=characters_data,
+            spatial_context=spatial_context,
         )
         if is_first_in_cam and ff_result:
             camera_first_frames[cam_idx] = ff_result
@@ -466,6 +473,7 @@ async def _gen_frames_for_camera_group(
                 reference_paths=lf_refs,
                 empty_scene=is_empty_scene(shot, characters_data),
                 characters=characters_data,
+                spatial_context=spatial_context,
             )
             kf_refs = [str(ff_path)] if ff_path and ff_path.exists() else None
             await _gen_keyframes_async(
@@ -474,6 +482,7 @@ async def _gen_frames_for_camera_group(
                 max_retries=1,
                 empty_scene=is_empty_scene(shot, characters_data),
                 characters=characters_data,
+                spatial_context=spatial_context,
             )
 
         bg_tasks.append(asyncio.create_task(_gen_rest_frames(shot, ff_path, idx)))
@@ -674,7 +683,8 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
                                  return_buckets: bool = False,
                                  kf_index: int | None = None,
                                  apply_head_crop: bool | None = None,
-                                 create_head_crop: bool = True):
+                                 create_head_crop: bool = True,
+                                 spatial_context: dict | None = None):
     """为 step02a 首帧/尾帧/关键帧图生图收集参考图（场景 → 角色 → 道具）.
 
     for_frame: "首帧"/"尾帧"/"关键帧"；当 for_frame=="关键帧" 且传入 kf_index 时，
@@ -718,7 +728,10 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
                     "style_anchor_used": style_anchor_used}
         return scene_refs[:limit]
 
-    space_refs = _collect_space_object_refs(shot)
+    _ref_frame_id = ("ff" if for_frame == "首帧" else "lf" if for_frame == "尾帧"
+                     else (f"kf{kf_index}" if kf_index is not None else None))
+    space_refs = _collect_space_object_refs(shot, spatial_context=spatial_context,
+                                            frame_id=_ref_frame_id)
     if for_frame == "首帧":
         frame_desc = shot.get("ff_desc", "") or ""
     elif for_frame == "尾帧":
@@ -2600,9 +2613,11 @@ def fix_lf_desc_gaze(lf_desc: str, shot: dict | None = None,
 
 
 def _build_final_frame_prompt(shot: dict, desc: str, frame_kind: str,
-                              characters: list | None = None) -> str:
+                              characters: list | None = None,
+                              *, spatial_context: dict | None = None) -> str:
     """QC 与生成、预检使用同一提示组装入口，包括逐帧承载关系。"""
-    return compose_frame_prompt(shot, characters, frame_kind, desc=desc)
+    return compose_frame_prompt(shot, characters, frame_kind, desc=desc,
+                                spatial_context=spatial_context)
 
 
 
@@ -2620,17 +2635,21 @@ def _build_final_frame_prompt(shot: dict, desc: str, frame_kind: str,
 
 def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
                          *, desc: str | None = None,
-                         kf_index: int | None = None) -> str:
+                         kf_index: int | None = None,
+                         spatial_context: dict | None = None) -> str:
     """帧 prompt 唯一组装入口：生成链与 --plan-only 预检共用同一份逻辑.
 
     S04：预检不得另拼一份 prompt，否则“看到的”和“发出去的”会漂移。
     """
     chars = characters or []
+    # 尺寸绑定按帧解析：首帧 ff、尾帧 lf、关键帧 kf{索引}（与 frame_layouts 口径一致）
+    _frame_id = ("ff" if frame_kind == "first_frame" else "lf" if frame_kind == "last_frame"
+                 else (f"kf{kf_index}" if kf_index is not None else None))
     if frame_kind == "first_frame":
         base = desc if desc is not None else (shot.get("ff_desc") or shot.get("prompt") or "")
         text = preprocess_prompt_for_image(base)
         text = _inject_frame_spec_and_closeup(text, shot, chars, frame_kind="first_frame")
-        text = _inject_object_size_anchor(shot, text)
+        text = _inject_object_size_anchor(shot, text, spatial_context=spatial_context, frame_id=_frame_id)
         text = _inject_tone_anchor(shot, text)
         anchor = _extract_char_layout(shot, chars,
                                       role_scan_text=shot.get("ff_desc", ""),
@@ -2657,7 +2676,7 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
                     "禁止复刻首帧姿态。\n%s" % text)
         text = _inject_frame_spec_and_closeup(text, shot, chars, frame_kind="last_frame")
         text = fix_lf_desc_gaze(text, shot, chars)
-        text = _inject_object_size_anchor(shot, text)
+        text = _inject_object_size_anchor(shot, text, spatial_context=spatial_context, frame_id=_frame_id)
         text = _inject_tone_anchor(shot, text)
         anchor = _extract_char_layout(shot, chars,
                                       role_scan_text=shot.get("lf_desc", ""),
@@ -2705,7 +2724,7 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
         text = preprocess_prompt_for_image(base)
         text = _inject_frame_spec_and_closeup(
             text, shot, chars, frame_kind="keyframe", kf_index=kf_index)
-        text = _inject_object_size_anchor(shot, text)
+        text = _inject_object_size_anchor(shot, text, spatial_context=spatial_context, frame_id=_frame_id)
         text = _inject_tone_anchor(shot, text)
         role_scan = " ".join(filter(None, [
             shot.get("ff_desc", ""), shot.get("lf_desc", ""),
@@ -2769,6 +2788,8 @@ async def _gen_first_frame_async(
     max_retries: int = 1,
     empty_scene: bool = False,
     characters: list | None = None,
+    *,
+    spatial_context: dict | None = None,
 ):
     """为镜头生成 first_frame.png，prompt 用 ff_desc.
 
@@ -2808,13 +2829,15 @@ async def _gen_first_frame_async(
         shot, empty_scene, reference_paths,
         lock_kind="no_layout" if _is_action_shot(shot, characters) else "layout",
         characters=characters, frame_kind="first_frame",
+        spatial_context=spatial_context,
     )
 
     # v1.1：挂实际生成最终 prompt 到 shot（QC 语义核对用）。缓存命中/生成两条
     # 路径都在此补算——缓存命中时 ff_desc_full 未计算，但 shot["ff_desc"] 已被
     # normalize 回写，用 _build_final_frame_prompt 补算得到与图片模型一致的文本。
     try:
-        shot["ff_desc_final"] = _build_final_frame_prompt(shot, ff_desc, "first_frame", characters)
+        shot["ff_desc_final"] = _build_final_frame_prompt(
+            shot, ff_desc, "first_frame", characters, spatial_context=spatial_context)
     except Exception:
         pass
     # v6.50（08-28）矛盾自检器：提交前拦「匕首在手+没有武器」式对称矛盾——
@@ -2853,7 +2876,8 @@ async def _gen_first_frame_async(
     action_lock = IMAGE_HALLUCINATION_LOCK_PROMPT_NO_LAYOUT if is_action else None
     # ---- prompt 组装（只算一次，重试复用） ----
     # S04：生成与 --plan-only 预检共用同一组装入口。
-    ff_desc_full = compose_frame_prompt(shot, characters, "first_frame", desc=ff_desc)
+    ff_desc_full = compose_frame_prompt(shot, characters, "first_frame", desc=ff_desc,
+                                        spatial_context=spatial_context)
     # ---- prompt 组装结束 ----
     gen_kwargs = dict(
         prompt=ff_desc_full,
@@ -3086,6 +3110,8 @@ async def _gen_last_frame_async(
     max_retries: int = 1,
     empty_scene: bool = False,
     characters: list | None = None,
+    *,
+    spatial_context: dict | None = None,
 ):
     """为 medium/large 变幅镜头生成 last_frame.png，prompt 用 lf_desc.
 
@@ -3125,11 +3151,13 @@ async def _gen_last_frame_async(
     # 尾帧用 NO_LAYOUT 锁图（构图随动作演变），锁类型纳入哈希键（审计 S4）。
     current_hash = _get_frame_content_hash(
         shot, empty_scene, reference_paths, lock_kind="no_layout",
-        characters=characters, frame_kind="last_frame")
+        characters=characters, frame_kind="last_frame",
+        spatial_context=spatial_context)
 
     # v1.1：挂实际生成最终 prompt（QC 语义核对用），与首帧同理
     try:
-        shot["lf_desc_final"] = _build_final_frame_prompt(shot, lf_desc, "last_frame", characters)
+        shot["lf_desc_final"] = _build_final_frame_prompt(
+            shot, lf_desc, "last_frame", characters, spatial_context=spatial_context)
     except Exception:
         pass
     # v6.50（08-28）矛盾自检器：与首帧同理。
@@ -3170,7 +3198,8 @@ async def _gen_last_frame_async(
     refs = reference_paths if reference_paths else []
     # ---- lf prompt 组装（只算一次，重试复用） ----
     # S04：生成与 --plan-only 预检共用同一组装入口。
-    lf_desc_full = compose_frame_prompt(shot, characters, "last_frame", desc=lf_desc)
+    lf_desc_full = compose_frame_prompt(shot, characters, "last_frame", desc=lf_desc,
+                                        spatial_context=spatial_context)
     # ---- lf prompt 组装结束 ----
 
     # P1-5: validate structured frame contract before entering retry/POST loop (0 POST on conflict).
@@ -3507,6 +3536,8 @@ async def _gen_keyframes_async(
     prop_ref_paths: list | None = None,
     portrait_ref_paths: list | None = None,
     lf_image_path: str | None = None,
+    *,
+    spatial_context: dict | None = None,
 ) -> list[str]:
     """为镜头生成中间关键帧图片（多关键帧叙事模式）。
 
@@ -3570,10 +3601,24 @@ async def _gen_keyframes_async(
         # 复用首帧哈希逻辑：基于 shot 内容派生 + 锁类型（关键帧用 NO_LAYOUT 锁）。
         # v2（08-10）：哈希含 kf_desc + time_ratio → 每个中间帧独立哈希，改 kf desc
         # 能触发该帧重出（原复用 shot 哈希，所有中间帧同值且改 desc 缓存不失效）。
+        _kf_frame_idx = None
+        try:
+            _kf_frame_idx = (shot.get("keyframes") or []).index(kf)
+        except ValueError:
+            _kf_frame_idx = None
+        # 本关键帧的空间参考（按 kf{i} 解析，置顶、必需项不参与裁剪）；进入缓存判据，
+        # 参考变化即让旧帧失效。无空间参考时输入与原来完全一致，哈希不变。
+        _kf_frame_id = f"kf{_kf_frame_idx}" if _kf_frame_idx is not None else None
+        _kf_space_refs = list(_collect_space_object_refs(
+            shot, spatial_context=spatial_context, frame_id=_kf_frame_id))
+        _hash_refs = _kf_space_refs + [r for r in (reference_paths or []) if r not in _kf_space_refs]
         current_hash = _get_frame_content_hash(
-            shot, empty_scene, reference_paths, lock_kind="no_layout",
+            shot, empty_scene, _hash_refs, lock_kind="no_layout",
             extra_fields={"kf_desc": kf_desc, "kf_t": time_ratio},
-            characters=characters, frame_kind="keyframe")
+            characters=characters, frame_kind="keyframe",
+            spatial_context=spatial_context,
+            frame_id=_kf_frame_id,
+        )
 
         # U7 收口（2026-11-15）：锁保帧防覆写——已验收原图不因哈希失配/--force 被重画。
         if _keep_protected_frame(shot, kf_path, "keyframe", _kf_logger,
@@ -3647,6 +3692,7 @@ async def _gen_keyframes_async(
             kf_desc_full = compose_frame_prompt(
                 shot, characters, "keyframe",
                 desc=kf_desc, kf_index=_kf_idx_in_shot,
+                spatial_context=spatial_context,
             )
             _kf_prop_scan = _build_kf_prop_scan(shot, _kf_idx_in_shot, kf_desc_raw)
             refs = reference_paths if reference_paths else []
@@ -3675,6 +3721,16 @@ async def _gen_keyframes_async(
                     closeup=_frame_spec_closeup(shot, "keyframe", _kf_idx_in_shot),
                     shot=shot, characters=characters, logger=_kf_logger)
 
+            # 空间参考置顶合并：本关键帧的必需/可选空间参考先于人物、道具、首帧参考，
+            # 之后的裁剪只从尾部进行，因此不会挤掉空间参考。超上限时明确阻断。
+            if _kf_space_refs:
+                from shared.ref_compose import active_image_ref_limit as _kf_arl
+                from shared.spatial_contract import SpatialBindingError as _SBE
+                _kf_limit = _kf_arl()
+                if len(_kf_space_refs) > _kf_limit:
+                    raise _SBE(f"关键帧 {_kf_frame_id} 的空间参考 {len(_kf_space_refs)} 张超过上限 {_kf_limit}")
+                _kf_rest = [r for r in (refs or []) if r not in _kf_space_refs]
+                refs = _kf_space_refs + _kf_rest[:max(0, _kf_limit - len(_kf_space_refs))]
             _kf_preflight = _check_frame_contract_preflight(
                 shot, "keyframe", characters, kf_index=_kf_idx_in_shot,
             )
@@ -3895,6 +3951,8 @@ async def gen_shot_frames(
     characters: list | None = None,
     skip_first_frame: bool = False,
     frames: set | None = None,
+    *,
+    spatial_context: dict | None = None,
 ) -> dict:
     """为单个镜头生成/检查首帧、尾帧和中间关键帧。
 
@@ -3930,10 +3988,10 @@ async def gen_shot_frames(
     # 08-16：尾帧与关键帧拆开收集——尾帧传 lf_desc（威胁源没入水中时不注入刺客
     # 肖像），关键帧传合并全文（动作中间态，威胁源以动作可见→保留肖像供
     # kf0「刺客半身探出举匕首」使用）。
-    frame_refs_ff = _collect_frame_refs_for_shot(shot, characters, limit=5, for_frame="首帧")
-    # 尾帧不在这里预算：它要把「首帧整图」并入同一组类别后**一次**压缩，
-    # 预算会白跑一次拼图并让类别信息丢失。
-    frame_refs_kf = _collect_frame_refs_for_shot(shot, characters, limit=5, for_frame="关键帧")
+    # 参考只为**本次请求的帧**收集（先选帧，后解析）：未请求的帧不得因其绑定缺参考而阻断。
+    # 尾帧不在这里预算：它要把「首帧整图」并入同一组类别后**一次**压缩。
+    # 关键帧参考按逐帧 `kf{i}` 在 _gen_keyframes_async 内解析，这里不做整镜汇总。
+    frame_refs_kf: list = []
 
     # ---- 帧选择解析：frames 提供时精确控制（调试），None 沿用 Mode A/B 默认 ----
     if frames is None:
@@ -3950,6 +4008,10 @@ async def gen_shot_frames(
         # "kf"=全部关键帧，忽略具体序号；只有 kfN 时只生成对应序号
         kf_only = None if "kf" in frames else (kf_specific or None)
 
+    frame_refs_ff: list = []
+    if want_ff:
+        frame_refs_ff = _collect_frame_refs_for_shot(
+            shot, characters, limit=5, for_frame="首帧", spatial_context=spatial_context)
     if want_ff:
         # 模式A：首帧 generation (使用 _gen_first_frame_async 的缓存逻辑)
         ff_path_str = await _gen_first_frame_async(
@@ -3957,6 +4019,7 @@ async def gen_shot_frames(
             force=force, script_mtime=script_mtime,
             reference_paths=frame_refs_ff or None, max_retries=1,
             empty_scene=empty_scene, characters=characters,
+            spatial_context=spatial_context,
         )
     else:
         # 模式B（或 --frames 未选 ff）：跳过首帧生成（尾帧仍生成用于本镜风格锚定）
@@ -3978,7 +4041,8 @@ async def gen_shot_frames(
         # 一次压缩到上限；每张拼合表都带 refmap（成员区域），身份不再靠文件名。
         _lf = _collect_frame_refs_for_shot(
             shot, characters, limit=5, for_frame="尾帧",
-            return_buckets=True, apply_head_crop=True)
+            return_buckets=True, apply_head_crop=True,
+            spatial_context=spatial_context)
         lf_buckets = [("frame", [str(ff_path)])] + list(_lf["buckets"])
         lf_refs = fit_refs(lf_buckets, active_image_ref_limit(), shot_dir,
                            f"shot{idx}_lf", omissions=_lf.get("omissions"))
@@ -3989,6 +4053,7 @@ async def gen_shot_frames(
             max_retries=1,
             empty_scene=empty_scene,
             characters=characters,
+            spatial_context=spatial_context,
         )
     else:
         lf_path_str = None
@@ -4047,6 +4112,7 @@ async def gen_shot_frames(
             max_retries=1,
             empty_scene=empty_scene,
             characters=characters,
+            spatial_context=spatial_context,
             only_indices=kf_only,
             ff_image_path=(str(ff_path_str)
                            if ff_path_str and Path(ff_path_str).exists() else None),

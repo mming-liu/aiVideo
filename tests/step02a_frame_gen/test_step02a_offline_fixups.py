@@ -483,7 +483,7 @@ def test_first_and_last_frame_share_scene_reference(monkeypatch, tmp_path):
 
     scene = _png(tmp_path / "wide.png")
     monkeypatch.setattr(bridge, "_collect_scene_asset_refs", lambda shot: [scene])
-    monkeypatch.setattr(bridge, "_collect_space_object_refs", lambda shot: [])
+    monkeypatch.setattr(bridge, "_collect_space_object_refs", lambda shot, **_k: [])
     monkeypatch.setattr(bridge, "_collect_portrait_refs_for_shot", lambda *a, **k: [])
     monkeypatch.setattr(bridge, "_collect_prop_asset_refs", lambda *a, **k: [])
     monkeypatch.setattr(bridge, "_frame_spec_closeup", lambda *a, **k: False)

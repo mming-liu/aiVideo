@@ -213,7 +213,7 @@ def test_execution_plan_covers_kf_and_lf_first_frame_dependency(tmp_path, monkey
 
     scene = _png(tmp_path / "scenes_bank" / "作坊" / "wide.png")
     monkeypatch.setattr(vb, "_collect_scene_asset_refs", lambda _shot: [scene])
-    monkeypatch.setattr(vb, "_collect_space_object_refs", lambda _shot: [])
+    monkeypatch.setattr(vb, "_collect_space_object_refs", lambda _shot, **_k: [])
     monkeypatch.setattr(vb, "_collect_portrait_refs_for_shot", lambda *a, **k: {"refs": [], "omissions": [], "missing": [], "identity_reference": "unverified"})
     monkeypatch.setattr(vb, "_collect_prop_asset_refs", lambda *a, **k: [])
     monkeypatch.setattr("shared.paths.shot_work_dir", lambda idx: tmp_path / "shots" / str(idx))

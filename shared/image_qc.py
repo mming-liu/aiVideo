@@ -2235,7 +2235,8 @@ def _split_clauses(text: str) -> list[str]:
     return out
 
 
-def build_claim_checks(shot: dict, frame_kind: str) -> list[dict]:
+def build_claim_checks(shot: dict, frame_kind: str, *,
+                       spatial_context: dict | None = None) -> list[dict]:
     """通用对账（象限 A）：画面描述逐句 → 「画面是否表现：X」二值检查.
 
     通用性：不枚举历史失败。任何「prompt 写了但图没画」的子句自动成为检查项；
@@ -2259,7 +2260,7 @@ def build_claim_checks(shot: dict, frame_kind: str) -> list[dict]:
     # 锚已删除（无来源假设），这里只回读仍存在的有源尺寸行。
     from shared.vimax_bridge import _inject_object_size_anchor
     try:
-        size_line = _inject_object_size_anchor(shot, "")
+        size_line = _inject_object_size_anchor(shot, "", spatial_context=spatial_context)
         if size_line.strip("。"):
             text = text + "。" + size_line
     except Exception as _degrade_exc:

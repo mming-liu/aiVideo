@@ -79,7 +79,7 @@ def test_domain_a_indoor_repair_titles_states_portraits_and_qc_lifecycle(tmp_pat
     }, ensure_ascii=False), encoding="utf-8")
 
     monkeypatch.setattr(vb, "_collect_scene_asset_refs", lambda _s: [sc])
-    monkeypatch.setattr(vb, "_collect_space_object_refs", lambda _s: [])
+    monkeypatch.setattr(vb, "_collect_space_object_refs", lambda _s, **_k: [])
     monkeypatch.setattr(vb, "_collect_prop_asset_refs", lambda *a, **k: [])
     monkeypatch.setattr(vb, "_head_portrait_path", lambda p: p)
     monkeypatch.setattr(ipq, "chapter_dir", lambda: ch_dir)

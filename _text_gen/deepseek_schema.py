@@ -97,6 +97,32 @@ _FRAME_SPEC_ITEM = {
             "items": {"type": "string"},
             "description": "本帧持有/身边的道具列表（匕首/酒壶/灯盏/竹箫...）；空填 []",
         },
+        # S02 跨镜空间契约（可选字段；空间契约 version=1 的脚本必须逐条填 presence）
+        "presence": {
+            "type": "string",
+            "enum": ["present", "absent", "unknown"],
+            "description": "人物是否仍位于所声明的空间内（在场，不等于出镜）。absent=已离开该空间",
+        },
+        "visibility_reason": {
+            "type": "string",
+            "enum": ["outside_frame", "occluded", "unknown"],
+            "description": "在场但本帧不可见时的原因：outside_frame=画外，occluded=被遮挡（须填 occluded_by）",
+        },
+        "occluded_by": {
+            "type": "string",
+            "description": "遮挡来源（物件或人物名）；visibility_reason=occluded 时必填",
+        },
+        "support": {
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "空间实例 id（spatial_contract.spaces 中登记）"},
+                "region_id": {"type": "string", "description": "区域 id（属于该空间实例）"},
+                "kind": {"type": "string", "description": "承载面类别（展示用）"},
+                "surface": {"type": "string", "description": "承载面描述（展示用）"},
+            },
+            "additionalProperties": False,
+            "description": "人物所在承载面；id/region_id 用于空间身份与取景判定",
+        },
     },
     "required": ["name", "on_screen", "position", "pose", "gaze_target", "props"],
     "additionalProperties": False,
@@ -126,6 +152,48 @@ _FRAME_LAYOUTS = {
     },
     "required": ["ff", "lf", "kfs"],
     "additionalProperties": False,
+}
+
+# S02 跨镜空间契约（镜级，可选；空间契约 version=1 的脚本才会检查这些字段）
+_SPATIAL_SHOT_PROPS = {
+    "spatial_continuity": {
+        "type": "object",
+        "properties": {
+            "mode": {"type": "string", "enum": ["continuous", "reset"],
+                     "description": "continuous=与前序镜头同一空间状态延续；reset=断开（时间跳跃/回忆/转场）"},
+            "prev_shot": {"type": "integer", "description": "前序镜头的 index（continuous 必填）"},
+            "basis": {"type": "string", "description": "reset 的断开依据（必填）"},
+        },
+        "additionalProperties": False,
+        "description": "与前序镜头的空间连续关系；不因镜号相邻就假定连续",
+    },
+    "frame_coverage": {
+        "type": "object",
+        "properties": {
+            "ff": {"type": "object", "description": "首帧取景覆盖：{coverage, space_id, included_regions, excluded_regions}"},
+            "lf": {"type": "object", "description": "尾帧取景覆盖"},
+            "kfs": {"type": "array", "items": {"type": "object"}, "description": "与 keyframes 顺序一一对应的取景覆盖"},
+        },
+        "additionalProperties": False,
+        "description": "各帧覆盖空间的哪些区域；coverage=full|partial|unknown",
+    },
+    "spatial_transitions": {
+        "type": "array",
+        "items": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string", "description": "人物名（与 frame_layouts 一致）"},
+                "start": {"type": "string", "description": "起始帧：prev（前序镜头末帧）/ff / kf{i} / lf"},
+                "end": {"type": "string", "description": "结束帧，须晚于 start"},
+                "from": {"type": "string", "description": "start 帧的状态：absent 或 空间实例:区域"},
+                "to": {"type": "string", "description": "end 帧的状态：absent 或 空间实例:区域"},
+                "event": {"type": "string", "description": "情节依据（动作或原因），须与原文事件对应"},
+            },
+            "required": ["name", "start", "end", "from", "to", "event"],
+            "additionalProperties": False,
+        },
+        "description": "人物在空间状态上的改变（进入、离开、换区域或空间实例）的记录",
+    },
 }
 
 # ========================================================================
@@ -239,6 +307,7 @@ _SHOT = {
         # v6.57+：per-frame spec 事实源（必填；QC + prompt 组装均走它，逐帧独立出镜表）。
         # 替代 v6.35 char_layout 单一站位表（已从 schema 移除，旧章数据由 accessor 降级）。
         "frame_layouts": _FRAME_LAYOUTS,
+        **_SPATIAL_SHOT_PROPS,
     },
     "required": [
         "index", "plan_refs", "narration_segment", "subtitle", "scene", "location",
@@ -289,6 +358,7 @@ _HOOK = {
         # v6.57+：per-frame spec 事实源（必填；QC + prompt 组装均走它，逐帧独立出镜表）。
         # 替代 Plan A char_layout（已从 schema 移除，旧章数据由 accessor 降级）。
         "frame_layouts": _FRAME_LAYOUTS,
+        **_SPATIAL_SHOT_PROPS,
     },
     "required": [
         "index", "narration_segment", "subtitle", "scene", "location",
@@ -359,6 +429,43 @@ SCRIPT_SCHEMA = {
                 "additionalProperties": False,
             },
             "battle_asset_group": {"type": "string", "description": "战场资产组ID（复用预制盾牌/头盔/旗帜资产，禁止自由随机设计军备）"},
+            # S02 跨镜空间契约（根级，可选）：空间实例登记。version=1 才启用 presence 口径。
+            "spatial_contract": {
+                "type": "object",
+                "properties": {
+                    "version": {"type": "integer", "enum": [1]},
+                    "spaces": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "id": {"type": "string", "description": "空间实例 id（同类空间也须各自唯一）"},
+                                "name": {"type": "string", "description": "空间名称（来自原文）"},
+                                "scene_object": {"type": "string", "description": "对应 scene_objects 中的条目名（可选）"},
+                                "reference": {"type": "string", "enum": ["required", "preferred", "text_only"],
+                                              "description": "空间参考策略：required 缺失阻断、preferred 缺失降级、text_only 不取图（缺省 preferred）"},
+                                "regions": {
+                                    "type": "array",
+                                    "items": {
+                                        "type": "object",
+                                        "properties": {
+                                            "id": {"type": "string"},
+                                            "name": {"type": "string", "description": "区域名称（来自原文）"},
+                                        },
+                                        "required": ["id", "name"],
+                                        "additionalProperties": False,
+                                    },
+                                },
+                            },
+                            "required": ["id", "name", "regions"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+                "required": ["version", "spaces"],
+                "additionalProperties": False,
+                "description": "跨镜空间契约：登记本章的空间实例与区域。缺省表示旧格式，不推定空间关系已验证",
+            },
         },
         "required": ["title", "characters", "shots"],
         "additionalProperties": False,

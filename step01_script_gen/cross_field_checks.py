@@ -46,6 +46,7 @@ from step01_script_gen.continuity_semantics import (
     camera_conflicts,
     state_break_candidates,
 )
+from shared.spatial_contract import entry_in_scene, spatial_contract_verified
 from step01_script_gen.quality_issues import Issue
 from step01_script_gen.weapon_states import asserted_marker, prop_state_owner
 
@@ -747,7 +748,7 @@ def _has_transit_clause(clauses: list[str], name: str, words: tuple) -> bool:
     return any(name and name in c and any(w in c for w in words) for c in clauses)
 
 
-def _sandwich_issues(shot: dict, shot_id) -> list[Issue]:
+def _sandwich_issues(shot: dict, shot_id, verified: bool = False) -> list[Issue]:
     kf_ids = [fid for fid in frame_ids(shot) if fid.startswith("kf")]
     if not kf_ids:
         return []
@@ -757,15 +758,16 @@ def _sandwich_issues(shot: dict, shot_id) -> list[Issue]:
     issues: list[Issue] = []
     for ff_entry in ff_entries:
         name = _entry_name(ff_entry)
-        if not name or ff_entry.get("on_screen") is False:
+        if not name or not entry_in_scene(ff_entry, verified):
             continue
         lf_entry = _name_in_frame_entries(lf_entries, name)
-        if lf_entry is None or lf_entry.get("on_screen") is False:
+        if lf_entry is None or not entry_in_scene(lf_entry, verified):
             continue  # 中途离场：ff 在、lf 不在，属于合法退场
         for fid in kf_ids:
             kf_entries = frame_entries(shot, fid)
             kf_entry = _name_in_frame_entries(kf_entries, name)
-            if kf_entry is not None and kf_entry.get("on_screen") is not False:
+            # 在场但画外/遮挡（presence=present, on_screen=false）不算空洞：人还在空间里
+            if kf_entry is not None and entry_in_scene(kf_entry, verified):
                 continue
             if _has_transit_clause(clauses, name, _SANDWICH_TRANSIT_WORDS):
                 continue
@@ -780,7 +782,7 @@ def _sandwich_issues(shot: dict, shot_id) -> list[Issue]:
     return issues
 
 
-def _sandwich_prop_issues(shot: dict, shot_id) -> list[Issue]:
+def _sandwich_prop_issues(shot: dict, shot_id, verified: bool = False) -> list[Issue]:
     kf_ids = [fid for fid in frame_ids(shot) if fid.startswith("kf")]
     if not kf_ids:
         return []
@@ -800,7 +802,7 @@ def _sandwich_prop_issues(shot: dict, shot_id) -> list[Issue]:
                 continue
             for fid in kf_ids:
                 kf_entry = _name_in_frame_entries(frame_entries(shot, fid), name)
-                if kf_entry is None or kf_entry.get("on_screen") is False:
+                if kf_entry is None or not entry_in_scene(kf_entry, verified):
                     continue  # 角色整条缺失由 frame_presence_gap 负责
                 if prop in [str(p).strip() for p in (kf_entry.get("props") or [])]:
                     continue
@@ -923,6 +925,9 @@ CHECKS = (
     _support_pose_issues,
 )
 
+# 需要 presence 口径的检查（仅在空间契约验证通过时采用新口径）
+_VERIFIED_AWARE = (_sandwich_issues, _sandwich_prop_issues)
+
 
 def cross_field_issues(script: dict) -> tuple:
     """对整个脚本（含 hook）跑四类跨字段检查，返回 Issue 列表（不改写任何字段）."""
@@ -935,10 +940,15 @@ def cross_field_issues(script: dict) -> tuple:
         if isinstance(shot, dict):
             targets.append((shot.get("index", i + 1), shot))
     failures: list = []
+    # presence 只有在空间契约整体验证通过后才能豁免既有空洞检查（见 shared/spatial_contract）
+    verified = spatial_contract_verified(script)
     for shot_id, shot in targets:
         for check in CHECKS:
             try:
-                issues.extend(check(shot, shot_id))
+                if check in _VERIFIED_AWARE:
+                    issues.extend(check(shot, shot_id, verified=verified))
+                else:
+                    issues.extend(check(shot, shot_id))
             except Exception as exc:
                 # v6.111（审核 P1-2）：**不得静默放行**。
                 #

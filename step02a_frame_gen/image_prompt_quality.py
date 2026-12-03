@@ -60,6 +60,8 @@ def _lint_final_prompt(prompt: str, shot: dict, frame_kind: str) -> list[dict]:
 
 
 def collect_image_prompt_quality(script: dict, *, write: bool = True) -> dict:
+    from shared.spatial_contract import build_spatial_context
+    spatial_context = build_spatial_context(script)
     warnings: list[dict] = []
     targets = ([script.get("hook")] if isinstance(script.get("hook"), dict) else []) + list(script.get("shots") or [])
     for shot in targets:
@@ -93,7 +95,7 @@ def collect_image_prompt_quality(script: dict, *, write: bool = True) -> dict:
             for kind, field in (("first_frame", "ff_desc"), ("last_frame", "lf_desc")):
                 if not str(shot.get(field) or ""):
                     continue
-                final = compose_frame_prompt(shot, chars, kind)
+                final = compose_frame_prompt(shot, chars, kind, spatial_context=spatial_context)
                 for w in _lint_final_prompt(final, shot, kind):
                     w.update({"shot": idx, "field": f"{field}_full", "frame": kind})
                     warnings.append(w)

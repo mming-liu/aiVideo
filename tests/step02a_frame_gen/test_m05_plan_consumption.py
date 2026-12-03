@@ -30,6 +30,12 @@ from step02a_frame_gen.execution_plan import (
 FIXTURES = Path(__file__).resolve().parents[1] / "shared" / "fixtures" / "execution_contract"
 
 
+def _empty_spatial_context() -> dict:
+    # S04：合成计划需带与稿件一致的空间快照（此处稿件无 scene_objects）
+    from shared.spatial_contract import build_spatial_context
+    return build_spatial_context({})
+
+
 def _family(name: str) -> dict:
     return json.loads((FIXTURES / f"{name}.json").read_text(encoding="utf-8"))
 
@@ -159,7 +165,7 @@ def test_plan_prompt_drift_is_refused_before_send(monkeypatch, tmp_path):
 def test_missing_reference_file_is_reported(tmp_path):
     """参考文件在计划之后消失/被替换 → 发送前就能看见（不依赖真实素材库）."""
     missing = tmp_path / "nope.png"
-    plan = {"shots": [{"shot_index": 1,
+    plan = {"spatial_context": _empty_spatial_context(), "shots": [{"shot_index": 1,
                        "execution": {"unit": {"index": 1, "ff_desc": "x"}},
                        "frames": [{"frame": "ff", "kind": "ff", "prompt": "",
                                    "references": [{"path": str(missing),
@@ -175,7 +181,7 @@ def test_reference_entry_without_path_is_reported(tmp_path):
     from step02a_frame_gen.execution_plan import _frame_prompt
     unit = {"index": 1, "ff_desc": "x"}
     prompt, _err = _frame_prompt(unit, [], "ff")
-    plan = {"shots": [{"shot_index": 1,
+    plan = {"spatial_context": _empty_spatial_context(), "shots": [{"shot_index": 1,
                        "execution": {"unit": unit},
                        "frames": [{"frame": "ff", "kind": "ff", "prompt": prompt,
                                    "references": [{"sha256": "0" * 64,
@@ -191,7 +197,7 @@ def test_reference_entry_without_sha_is_reported(tmp_path):
     ref.write_bytes(b"ref")
     unit = {"index": 1, "ff_desc": "x"}
     prompt, _err = _frame_prompt(unit, [], "ff")
-    plan = {"shots": [{"shot_index": 1,
+    plan = {"spatial_context": _empty_spatial_context(), "shots": [{"shot_index": 1,
                        "execution": {"unit": unit},
                        "frames": [{"frame": "ff", "kind": "ff", "prompt": prompt,
                                    "references": [{"path": str(ref),
@@ -201,6 +207,6 @@ def test_reference_entry_without_sha_is_reported(tmp_path):
 
 
 def test_plan_without_execution_block_is_refused():
-    plan = {"shots": [{"shot_index": 1, "frames": []}]}
+    plan = {"spatial_context": _empty_spatial_context(), "shots": [{"shot_index": 1, "frames": []}]}
     issues = verify_plan_execution(plan)
     assert [i["code"] for i in issues] == ["plan_execution_missing"]

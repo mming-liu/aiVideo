@@ -193,6 +193,7 @@ def _frame_kinds(frames: set[str] | None) -> list[str]:
 
 def _frame_prompt(
     unit: dict, characters: list[dict], kind: str, kf_index: int | None = None,
+    *, spatial_context: dict | None = None,
 ) -> tuple[str, str | None]:
     try:
         from shared.vimax_bridge import compose_frame_prompt
@@ -201,13 +202,15 @@ def _frame_prompt(
             else "keyframe" if kind == "kf"
             else "first_frame"
         )
-        return compose_frame_prompt(unit, characters, frame_kind, kf_index=kf_index), None
+        return compose_frame_prompt(unit, characters, frame_kind, kf_index=kf_index,
+                                    spatial_context=spatial_context), None
     except Exception as exc:  # noqa: BLE001 - 单帧失败不拖垮整份计划
         return "", str(exc)[:500]
 
 
 def _frame_refs(
     unit: dict, characters: list[dict], kind: str, kf_index: int | None = None,
+    *, spatial_context: dict | None = None,
 ) -> list[dict]:
     """画面计划里的参考图清单（**只读**：不拼图、不写报告）."""
     from shared.paths import FIRST_FRAME_FILENAME
@@ -218,7 +221,7 @@ def _frame_refs(
     data = _collect_frame_refs_for_shot(
         unit, characters, limit=12,
         for_frame=for_frame, return_buckets=True, kf_index=kf_index,
-        apply_head_crop=False,
+        apply_head_crop=False, spatial_context=spatial_context,
     )
     shot_dir = shot_work_dir(unit.get("index", 0))
     buckets = list(data["buckets"])
@@ -266,7 +269,7 @@ def _ref_entries(paths: list) -> list[dict]:
 
 
 def _preflight_unit(unit: dict, characters: list[dict], frames: set[str] | None,
-                    ref_limit: int | None) -> list[dict]:
+                    ref_limit: int | None, *, spatial_context: dict | None = None) -> list[dict]:
     issues: list[dict] = []
     idx = unit.get("index", 0)
     text = "\n".join(_text(unit.get(k)) for k in ("prompt", "ff_desc", "lf_desc",
@@ -296,14 +299,22 @@ def _preflight_unit(unit: dict, characters: list[dict], frames: set[str] | None,
                        "path": f"shots[{idx}].main_subject",
                        "message": f"主主体 {subject!r} 不在任何可见布局中"})
     if ref_limit is not None:
+        from shared.spatial_contract import SpatialBindingError
         try:
-            refs = _frame_refs(unit, characters, kinds[0] if kinds else "ff")
+            refs = _frame_refs(unit, characters, kinds[0] if kinds else "ff",
+                               spatial_context=spatial_context)
             if len(refs) > ref_limit:
                 issues.append({"code": "reference_capacity", "shot_index": idx,
                                "path": f"shots[{idx}].references",
                                "message": f"参考图 {len(refs)} 张超过当前上限 {ref_limit}"})
-        except Exception:
-            pass
+        except SpatialBindingError as exc:
+            # 绑定非法或必需参考缺失：计划必须阻断，不得继续标为 ready
+            issues.append({"code": "spatial_binding_blocked", "severity": "reject",
+                           "shot_index": idx, "path": f"shots[{idx}].spatial",
+                           "message": str(exc)[:500]})
+        except Exception as exc:  # noqa: BLE001 - 其余预检异常登记降级，不静默
+            from shared.degrade import note_degraded as _note_degraded
+            _note_degraded("step02a_frame_gen/execution_plan.py:_preflight_refs", exc)
     try:
         from shared.prompt_facts import project_frame_facts
         for kind in kinds:
@@ -338,12 +349,21 @@ def _preflight_unit(unit: dict, characters: list[dict], frames: set[str] | None,
 
 def _frame_entry(unit: dict, characters: list[dict], kind: str, model: str,
                  *, frame_label: str | None = None,
-                 kf_index: int | None = None) -> dict:
+                 kf_index: int | None = None,
+                 spatial_context: dict | None = None) -> dict:
     idx = unit.get("index", 0)
     label = frame_label or kind
-    prompt, prompt_error = _frame_prompt(unit, characters, kind, kf_index=kf_index)
+    prompt, prompt_error = _frame_prompt(unit, characters, kind, kf_index=kf_index,
+                                         spatial_context=spatial_context)
+    from shared.spatial_contract import SpatialBindingError
+    binding_error: str | None = None
     try:
-        refs = _frame_refs(unit, characters, kind, kf_index=kf_index)
+        refs = _frame_refs(unit, characters, kind, kf_index=kf_index,
+                           spatial_context=spatial_context)
+    except SpatialBindingError as exc:
+        # 空间绑定非法或必需参考缺失：该帧阻断，不得以空参考继续进入 ready
+        refs = []
+        binding_error = str(exc)[:500]
     except Exception as exc:  # noqa: BLE001
         refs = []
         prompt_error = prompt_error or str(exc)[:500]
@@ -374,6 +394,9 @@ def _frame_entry(unit: dict, characters: list[dict], kind: str, model: str,
     if prompt_error:
         unresolved.append({"code": "frame_prompt_unavailable", "path": f"shots[{idx}].{kind}",
                            "message": prompt_error})
+    if binding_error:
+        unresolved.append({"code": "spatial_binding_blocked", "path": f"shots[{idx}].{kind}",
+                           "message": binding_error})
     frame_advisories: list[dict] = []
     try:
         from shared.prompt_facts import project_frame_facts
@@ -427,6 +450,7 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
     if not isinstance(script, dict):
         raise VisualPlanError("script_invalid", "script 必须是对象", path="script")
     scope_norm = _scope_of(scope)
+    from shared.spatial_contract import build_spatial_context
     digest = source_digest or script_digest(script)
     binding = build_execution_binding(
         script, scope=scope_norm, stage=stage, source_digest=digest)
@@ -443,6 +467,9 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
     # 始终走 `apply_execution_candidate`：它**先深拷贝**再合并，避免计划构建过程中
     # 的运行期写入（`_scene_match` 等由参考收集器写进 shot 的缓存）污染调用方稿件。
     planned = apply_execution_candidate(script, candidate)
+    # S04：空间上下文取**计划所用的稿件**（候选运行即候选规格），随计划落盘，
+    # 供发送前复算与生成侧比对。
+    spatial_context = build_spatial_context(planned)
     # 2026-11-12 复核：候选相对原稿改了哪些路径必须写进绑定——消费前的
     # `validate_execution_changes` 要求每条合法变化都带理由，否则一律
     # `change_reason_missing`。差异实现与校验同一份（`diff_script_paths`）。
@@ -473,7 +500,8 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
     all_frames: list[dict] = []
     for unit in units:
         idx = int(unit.get("index", 0))
-        issues = _preflight_unit(unit, chars, frames, ref_limit)
+        issues = _preflight_unit(unit, chars, frames, ref_limit,
+                                 spatial_context=spatial_context)
         preflight.extend(issues)
         shot_issues = list(issues)
         for finding in semantic:
@@ -512,13 +540,15 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
                     frame = _frame_entry(
                         unit, chars, "kf", model,
                         frame_label=f"kf{i}", kf_index=i,
+                        spatial_context=spatial_context,
                     )
                     frame.update({"moment": "key_moment",
                                   "responsibility": f"关键帧 {i}: {_text(kf.get('desc')) or '关键状态'}"})
                     entry["frames"].append(frame)
                     all_frames.append(frame)
                 continue
-            frame = _frame_entry(unit, chars, kind, model)
+            frame = _frame_entry(unit, chars, kind, model,
+                                 spatial_context=spatial_context)
             if shot_issues and entry["status"] == "blocked":
                 frame["status"] = "blocked"
             entry["frames"].append(frame)
@@ -547,6 +577,13 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
         "model": model,
         "frames": all_frames,
         "shots": shot_entries,
+        # S04：提示组装所用的空间上下文快照（尺寸与空间登记 + digest），发送前据此复算
+        "spatial_context": {
+            "digest": spatial_context["digest"] if spatial_context else None,
+            "contract_version": spatial_context["contract_version"] if spatial_context else None,
+            "scene_objects": spatial_context["scene_objects"] if spatial_context else {},
+            "spaces": spatial_context["spaces"] if spatial_context else [],
+        },
         "checks": {
             "binding": binding_issues,
             "semantic": semantic,
@@ -600,6 +637,32 @@ def validate_plan_identity(plan: dict, script: dict, *, scope: dict,
     return issues
 
 
+def _restore_plan_spatial_context(plan: dict, issues: list[dict]) -> dict | None:
+    """从计划落盘的 `spatial_context` 复原空间上下文，并核对 digest（S04）。
+
+    缺失或 digest 与内容不符时登记 reject，并返回 None；调用方不得回退读取其他脚本。
+    """
+    from shared.spatial_contract import build_spatial_context
+    stored = (plan or {}).get("spatial_context")
+    if not isinstance(stored, dict) or not stored.get("digest"):
+        issues.append({"code": "plan_spatial_context_missing", "severity": "reject",
+                       "path": "visual_plan.spatial_context",
+                       "message": "画面计划缺少空间上下文快照，无法复算尺寸锚点"})
+        return None
+    pseudo: dict = {"scene_objects": stored.get("scene_objects") or {}}
+    version = stored.get("contract_version")
+    if version is not None:
+        pseudo["spatial_contract"] = {"version": version,
+                                      "spaces": stored.get("spaces") or []}
+    rebuilt = build_spatial_context(pseudo)
+    if rebuilt is None or rebuilt["digest"] != stored.get("digest"):
+        issues.append({"code": "plan_spatial_context_drift", "severity": "reject",
+                       "path": "visual_plan.spatial_context.digest",
+                       "message": "空间上下文快照与其 digest 不一致（计划被改过）"})
+        return None
+    return rebuilt
+
+
 def verify_plan_execution(plan: dict, *, characters: list | None = None,
                           check_reference_files: bool = True) -> list[dict]:
     """发送前：**计划里的最终提示与参考摘要必须仍能由计划自己的参数复算出来**.
@@ -620,6 +683,8 @@ def verify_plan_execution(plan: dict, *, characters: list | None = None,
 
     issues: list[dict] = []
     chars = list(characters or [])
+    spatial_ctx: dict | None = None
+    spatial_loaded = False
     for shot in (plan or {}).get("shots") or []:
         if not isinstance(shot, dict):
             continue
@@ -639,7 +704,11 @@ def verify_plan_execution(plan: dict, *, characters: list | None = None,
             if not isinstance(frame, dict):
                 continue
             kind = frame.get("kind") or frame.get("frame")
-            prompt, err = _frame_prompt(unit, chars, str(kind))
+            if not spatial_loaded:
+                # 只有需要复算提示时才核对空间快照（无执行单元的计划不要求它）
+                spatial_ctx = _restore_plan_spatial_context(plan, issues)
+                spatial_loaded = True
+            prompt, err = _frame_prompt(unit, chars, str(kind), spatial_context=spatial_ctx)
             if err or prompt != frame.get("prompt"):
                 issues.append({
                     "code": "plan_prompt_drift", "severity": "reject",

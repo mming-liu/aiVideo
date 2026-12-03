@@ -37,7 +37,7 @@ def _install_fake_gen(monkeypatch, *, fail_idx: set[int] | None = None,
 
     async def fake_gen(shot, shots_dir, image_adapter, script_mtime,
                        force=False, characters=None, skip_first_frame=False,
-                       frames=None):
+                       frames=None, *, spatial_context=None):
         idx = shot["index"]
         if in_flight is not None:
             in_flight.append(idx)

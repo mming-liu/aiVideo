@@ -651,7 +651,9 @@ def _get_frame_content_hash(shot: dict, empty_scene: bool = False,
                             reference_paths: list | None = None,
                             lock_kind: str = "layout",
                             extra_fields: dict | None = None, characters: list | None = None,
-                            *, frame_kind: str | None = None) -> str:
+                            *, frame_kind: str | None = None,
+                            spatial_context: dict | None = None,
+                            frame_id: str | None = None) -> str:
     """计算首帧/尾帧的稳定哈希值 v4.
 
     v4: 新增 _prompt_sig() 对实际图片 prompt (ff_desc/lf_desc) 做规范化哈希，
@@ -721,6 +723,17 @@ def _get_frame_content_hash(shot: dict, empty_scene: bool = False,
 
     if empty_scene:
         key_parts.append("empty_scene")    # 空镜判定翻转时帧应重做
+
+    # S05：本镜实际注入的尺寸锚点进入哈希（尺寸来自空间上下文，改了尺寸就必须重画）。
+    # 只在该镜确有尺寸行时入键：无关镜头的哈希保持不变，不会因无关物体变化而全章失效。
+    if spatial_context is not None:
+        from shared.vimax_bridge import _inject_object_size_anchor
+        _fid = frame_id or {"first_frame": "ff", "last_frame": "lf"}.get(frame_kind or "")
+        _size_line = _inject_object_size_anchor(shot, "", spatial_context=spatial_context,
+                                                frame_id=_fid)
+        _size_line = (_size_line or "").strip("。")
+        if _size_line:
+            key_parts.append(f"size={_normalize(_size_line)}")
 
     # 参考图路径语义纳入哈希（审计 S4：此前不入哈希，参考图变了但哈希不变）。
     # 2026-10-31 P1-7：只哈希路径会漏掉「同路径原位替换」（重做 base.png/wide.png

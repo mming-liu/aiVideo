@@ -610,7 +610,69 @@ def _is_space_object_prop(entry: dict) -> bool:
         w in category for w in ("船", "车", "轿", "辇", "舟")
     )
 
-def _collect_space_object_refs(shot: dict) -> list[str]:
+def _bound_space_object_refs(shot: dict, specs: list[dict], frame_id: str | None) -> list[str]:
+    """按空间绑定精确取道具资产图（scene_object 名 = 道具库 identifier，不做文本猜测）。
+
+    每个绑定经现有 `resolve_prop` 核对画风判据与选中图可用性。`required` 缺失抛
+    `SpatialBindingError` 阻断该帧；`preferred` 缺失登记降级并跳过；`text_only` 不取图。
+    """
+    from shared.degrade import note_degraded
+    from shared.spatial_contract import SpatialBindingError
+    # 先过滤不需要图片的绑定；全部为 text_only 时不装载资产库
+    needed = [s for s in specs if s["reference"] != "text_only"]
+    if not needed:
+        return []
+    from shared.assets_bank import PropAssetsBank
+    try:
+        pbank = PropAssetsBank()
+        pbank.load(read_only=True)
+        known = set(pbank.get_all_identifiers())
+    except Exception as exc:  # noqa: BLE001 - 资产库不可读：按策略区分阻断与降级
+        if any(s["reference"] == "required" for s in needed):
+            raise SpatialBindingError(f"帧 {frame_id or '?'} 的必需空间参考无法读取道具资产库：{exc}") from exc
+        note_degraded("shared/vimax_bridge_parts/contract_and_refs.py:spatial_bank_unreadable", exc)
+        return []
+    refs: list[str] = []
+    for spec in needed:
+        name = spec["scene_object"]
+        img = None
+        problem = None
+        if name not in known:
+            problem = f"空间 {spec['space_id']} 绑定的 {name} 在道具资产库中没有同名条目"
+        else:
+            resolved = pbank.resolve_prop(name)
+            if not resolved.get("ok"):
+                problem = f"画风判据未通过（{resolved.get('reason')}）"
+            else:
+                img = (resolved.get("images") or {}).get("image")
+                if not img or not Path(img).exists():
+                    problem = "选中的参考图不存在或不可读"
+        if problem:
+            if spec["reference"] == "required":
+                raise SpatialBindingError(f"帧 {frame_id or '?'} 的必需空间参考缺失：{problem}")
+            note_degraded("shared/vimax_bridge_parts/contract_and_refs.py:spatial_reference_missing",
+                          ValueError(problem))
+            _proxy__bridge_log(f"  [bridge] 镜头{shot.get('index', '?')}: 可选空间参考跳过（{problem}）")
+            continue
+        if img not in refs:
+            refs.append(img)
+    return refs
+
+
+def _collect_space_object_refs(shot: dict, *, spatial_context: dict | None = None,
+                               frame_id: str | None = None) -> list[str]:
+    """收集本镜头出现的空间物体参考图（船/马车/轿，category=交通工具）.
+
+    有空间绑定（帧条目 support.id）时走精确绑定路径，否则沿用历史的文本匹配。
+    绑定非法或必需参考缺失抛 `SpatialBindingError`，调用方必须阻断该帧。"""
+    from shared.spatial_contract import bound_space_specs
+    specs = bound_space_specs(shot, spatial_context, frame_id)
+    if specs:
+        return _bound_space_object_refs(shot, specs, frame_id)
+    return _legacy_space_object_refs(shot)
+
+
+def _legacy_space_object_refs(shot: dict) -> list[str]:
     """收集本镜头出现的空间物体参考图（船/马车/轿，category=交通工具）.
 
     v6.25：空间物体是环境/尺寸锚点，决定画面空间比例（防船画小），与手持道具
@@ -962,44 +1024,76 @@ def _is_action_shot(shot: dict, characters: list | None = None) -> bool:
     ])
     return any(v in text for v in _ACTION_STRONG_VERBS)
 
-def _inject_object_size_anchor(shot: dict, text: str) -> str:
-    """把场景物体尺寸锚定注入帧 prompt（防船/车等物体比例漂移）.
+from shared.spatial_contract import SpatialBindingError  # noqa: E402  空间绑定错误（阻断帧）
 
-    图片模型默认按「一个人躺满整艘船」的直觉画船——尺寸信息在
-    script_result.json 的 scene_objects（如 照月湾小舟 6米×1.4米），
-    但帧 prompt 只用了 ff_desc/lf_desc（LLM 生成时不一定带尺寸）。
-    按 shot.location 匹配 scene_objects，命中则把尺寸+称呼追加到 prompt，
-    让首帧/尾帧的物体比例与原文一致（code-audit 2026-08-06 钩子"船太小"）。
 
-    B5 修复（08-11）：
-    1. **匹配增强**——旧实现 `src in (loc + text)` 是纯子串匹配，location 写
-       「湖上」不写「小舟」（或镜头文本里用别称/漏词）就漏配、尺寸永不注入。
-       改为：location 走 `scene_matches_location` 模糊匹配（公共连续子串 ≥2 字，
-       如"照月湾小舟"↔"湖上"… 仍不强，但对象名/consistent_terms/形制字
-       （舴艋舟/乌篷/扁舟）在镜头全文（ff/lf/motion/prompt/main_subject）任一
-       命中即算同一物体），大幅减少漏配。
-    2. **比例后验**——注入前校验长宽比合理性（船 2-15m 长宽比应 ∈ [2, 12]，
-       超出说明 LLM 推导的尺寸比例可疑，只注入宽/长单值不注入离谱比值），
-       防止「长15m 宽0.5m」这类比例崩坏进帧 prompt。
+def _size_clause(name: str, obj: dict) -> str:
+    """单个场景物体的尺寸子句（只含有来源的名称/形制/长宽）；无可注入尺寸时返回空串。"""
+    subtype = str(obj.get("subtype", "") or "")
+    length = obj.get("length_m")
+    width = obj.get("width_m")
+    # B5 比例后验：长宽比离谱（<1.5 或 >12）只注入长度，宽度不可信
+    if length and width:
+        try:
+            ratio = float(length) / float(width)
+            if ratio < 1.5 or ratio > 12:
+                _proxy__bridge_log(
+                    f"  [bridge] 场景物体 {name} 长宽比 {ratio:.1f} 离谱，"
+                    f"仅注入长度，跳过宽度（B5 比例后验）"
+                )
+                width = None
+        except (TypeError, ValueError):
+            width = None
+    if not length and not width:
+        return ""
+    # S25：正向 prompt 不出现“无篷”二字，展示名统一改成“敞口”
+    _display_name = str(name).replace("无船篷", "敞口").replace("无篷", "敞口")
+    _display_subtype = subtype.replace("无船篷", "敞口").replace("无篷", "敞口")
+    size_desc = (f"该{_display_name}为{_display_subtype}"
+                 f"{'，长' + str(length) + '米' if length else ''}"
+                 f"{'、宽' + str(width) + '米' if width else ''}")
+    if "无篷" in subtype or "无篷" in name:
+        size_desc += "，敞口无遮挡，舱面完全敞开可见"
+    return size_desc
 
-    shot: 镜头 dict（含 location/scene）
-    text: 已组装的帧 prompt
+
+def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict | None = None,
+                               frame_id: str | None = None) -> str:
+    """把场景物体尺寸锚定注入帧 prompt（防船/车等物体比例漂移）。
+
+    尺寸只来自调用方显式传入的 `spatial_context`（本次运行脚本的快照），不读取正式脚本。
+    - 帧条目有空间绑定（`support.id → 空间实例 → scene_object`）时，按 `frame_id`
+      （`ff`、`lf`、`kf{i}`）解析本帧绑定的每个物体，各自输出尺寸；绑定指向不存在的
+      scene_object 时抛 `SpatialBindingError`，由调用方阻断该帧。
+    - 无绑定（旧格式）时沿用历史的文本匹配，只取第一个命中物体。
+    - 缺上下文时登记降级并不注入尺寸。
     """
+    if spatial_context is None:
+        from shared.degrade import note_degraded
+        note_degraded("shared/vimax_bridge_parts/contract_and_refs.py:_inject_object_size_anchor",
+                      ValueError("spatial_context 未提供：尺寸锚点未注入"))
+        return text
+    objs = spatial_context.get("scene_objects") or {}
+    if not isinstance(objs, dict):
+        objs = {}
+    from shared.spatial_contract import bound_scene_object_names
+    bound = bound_scene_object_names(shot, spatial_context, frame_id)
+    if bound:
+        missing = [n for n in bound if not isinstance(objs.get(n), dict)]
+        if missing:
+            raise SpatialBindingError(
+                f"帧 {frame_id or '?'} 绑定的 scene_object {missing} 不在 scene_objects 中")
+        clauses = [c for c in (_size_clause(n, objs[n]) for n in bound) if c]
+        if not clauses:
+            return text
+        text = re.sub(r"[（(][^（）()]*\d+(?:\.\d+)?米[^（）()]*[）)]", "", text)
+        addition = "。".join(c for c in clauses if c not in text)
+        return f"{text}。{addition}" if addition else text
     loc = shot.get("location", "") or shot.get("scene", "") or ""
-    if not loc:
+    if not loc or not objs:
         return text
     try:
-        from shared.paths import script_file
         from shared.scene_objects_bank import iter_matched_scene_objects
-        import json as _json
-        script_path = script_file()
-        if not script_path.exists():
-            return text
-        script = _json.load(open(script_path, encoding="utf-8"))
-        objs = script.get("scene_objects", {})
-        if not isinstance(objs, dict) or not objs:
-            return text
-        # 镜头全文（匹配对象名/consistent_terms/形制字用；比 loc+text 覆盖面广）
         probe = " ".join(filter(None, [
             loc,
             shot.get("scene", ""), shot.get("ff_desc", ""), shot.get("lf_desc", ""),
@@ -1007,52 +1101,18 @@ def _inject_object_size_anchor(shot: dict, text: str) -> str:
             shot.get("main_subject", ""),
         ]))
         for name, obj in iter_matched_scene_objects(objs, loc, probe):
-            subtype = str(obj.get("subtype", "") or "")
-            length = obj.get("length_m")
-            width = obj.get("width_m")
-            # B5 比例后验：长宽比离谱（长/宽 <1.5 或 >12）说明 LLM 推导的比例可疑，
-            # 只注入长度单值（宽度不可信），防「长15m 宽0.5m 的木条」进帧 prompt
-            if length and width:
-                try:
-                    ratio = float(length) / float(width)
-                    if ratio < 1.5 or ratio > 12:
-                        _proxy__bridge_log(
-                            f"  [bridge] 场景物体 {name} 长宽比 {ratio:.1f} 离谱，"
-                            f"仅注入长度，跳过宽度（B5 比例后验）"
-                        )
-                        width = None
-                except (TypeError, ValueError):
-                    width = None
-            if not length and not width:
+            clause = _size_clause(name, obj)
+            if not clause:
                 continue
-            # v6.52：剥离 desc 内嵌的 LLM 尺寸残留——「（宽1.4米，可容3人）」「（长6米
-            # 宽1.4米无篷舴艋舟）」与 scene_objects 注入的尺寸自相矛盾（16:34 脚本
-            # 实测 6 处 1.4米 vs 注入 1.6米），模型两侧都不信、船宽随机抽奖。
-            # 尺寸一律以本函数注入的 scene_objects 锚为准。幂等：剥完再跑无变化。
-            # 2026-11-13（S04 复核）：只在**确实有来源尺寸要注入**时才剥离——旧实现
-            # 在匹配前无条件剥，未命中 scene_objects 时尺寸被删且无替代（内容净丢失）。
+            # v6.52：剥离 desc 内嵌的 LLM 尺寸残留，尺寸一律以注入的 scene_objects 为准
             text = re.sub(r"[（(][^（）()]*\d+(?:\.\d+)?米[^（）()]*[）)]", "", text)
-            # 只注入尺寸/称呼，不注入容量结构（避免与画面描述冲突）。
-            # S25：正向 prompt 不出现“无篷”二字（扩散模型对“篷/舟”名词
-            # 激活强于“无”），展示名统一改成“敞口”。
-            _display_name = str(name).replace("无船篷", "敞口").replace("无篷", "敞口")
-            _display_subtype = str(subtype).replace("无船篷", "敞口").replace("无篷", "敞口")
-            size_desc = f"该{_display_name}为{_display_subtype}{'，长' + str(length) + '米' if length else ''}{'、宽' + str(width) + '米' if width else ''}"
-            # 2026-11-13（S04 复核）：这里只保留**有来源**的属性（名称/形制/长宽）。
-            # 旧实现还追加过两段无依据假设，已删除：
-            #   ① 「船宽约为人物肩宽的三倍，…仍有落脚空档」——肩宽比例没有输入来源，
-            #      且与绝对米数并存时会给出两套互相打架的尺度；
-            #   ② 命中「近景/中景/中近景」就「只画船头/船舷局部，船体向画外延伸」——
-            #      裁切与构图是输入/计划的决定，不能由下游按景别词补造。
-            # 无篷形制反向锚仍有来源（subtype/name 里的「无篷」），保留：
-            # 「舴艋舟」易被联想成乌篷船（hook ff 实测画出大竹篷遮挡舱面）。
-            if "无篷" in subtype or "无篷" in name:
-                size_desc += "，敞口无遮挡，舱面完全敞开可见"
-            if size_desc not in text:
-                return f"{text}。{size_desc}"
-        return text
-    except Exception:
-        return text
+            if clause not in text:
+                return f"{text}。{clause}"
+            return text
+    except Exception as exc:  # noqa: BLE001 - 旧文本匹配路径：登记降级，不静默
+        from shared.degrade import note_degraded
+        note_degraded("shared/vimax_bridge_parts/contract_and_refs.py:_inject_object_size_anchor.legacy", exc)
+    return text
 
 def _inject_tone_anchor(shot: dict, text: str) -> str:
     """把镜头色调锚点（color_tone：夜景冷蓝/暖金烛光等）注入帧 prompt.

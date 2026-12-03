@@ -70,6 +70,9 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
     # 加载 script
     with open(script_path, "r", encoding="utf-8") as f:
         script = json.load(f)
+    # S04：尺寸锚点只读本次运行的 script_path 快照，预检与发送共用同一上下文
+    from shared.spatial_contract import build_spatial_context
+    spatial_context = build_spatial_context(script)
 
     # S03：发送前消费画面执行计划并重验输入身份。计划由 main() 统一构建；
     # 只有真实入口（提供 scope）强制走这条链，旧测试/库调用保持原行为。
@@ -99,6 +102,13 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
             + verify_plan_coverage(visual_plan, only_indices=only_indices,
                                    frames=frames, script=script)
         )
+        # S04：计划所用的空间上下文必须等于本次发送所用的上下文（同一脚本身份）
+        if ((visual_plan.get("spatial_context") or {}).get("digest")
+                != (spatial_context or {}).get("digest")):
+            _plan_problems.append({
+                "code": "plan_spatial_context_mismatch", "severity": "reject",
+                "path": "visual_plan.spatial_context",
+                "message": "画面计划的空间上下文与本次发送所用稿件不一致，拒绝发送"})
         if _plan_problems:
             logger = get_logger(resolve_log_file("step02a.log"), console_level="INFO")
             logger.error("[PLAN] 计划执行参数/变化范围/覆盖范围未通过，拒绝发送生成: "
@@ -171,6 +181,7 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
                 characters=characters,
                 skip_first_frame=skip_first,
                 frames=frames,
+                spatial_context=spatial_context,
             )
         return idx, result
 
@@ -352,7 +363,7 @@ class _ConsoleLogger:
 
 
 def _plan_frame_state(unit: dict, shot_dir: Path, characters: list,
-                      frame_kind: str) -> str:
+                      frame_kind: str, *, spatial_context: dict | None = None) -> str:
     """plan-only 帧缓存判据：文件存在 + 内容哈希匹配（只读，不创建参考表）.
 
     旧实现只看文件是否存在，导致“改了 prompt 组装但哈希未命中”的旧帧在预检里
@@ -388,7 +399,8 @@ def _plan_frame_state(unit: dict, shot_dir: Path, characters: list,
             # buckets + fit_refs(tag="ff")；dry_run 只预测路径、不拼图不写报告。
             _ff = _collect_frame_refs_for_shot(
                 unit, characters, limit=5, for_frame="首帧",
-                return_buckets=True, apply_head_crop=True, create_head_crop=False)
+                return_buckets=True, apply_head_crop=True, create_head_crop=False,
+                spatial_context=spatial_context)
             refs = fit_refs(_ff["buckets"], limit, shot_dir, "ff",
                             omissions=_ff.get("omissions"), dry_run=True)
         else:
@@ -400,14 +412,16 @@ def _plan_frame_state(unit: dict, shot_dir: Path, characters: list,
             # 路径与字节摘要与实跑同源，缓存判据不会因组合方式不同而漂移。
             _lf = _collect_frame_refs_for_shot(
                 unit, characters, limit=5, for_frame="尾帧",
-                return_buckets=True, apply_head_crop=True, create_head_crop=False)
+                return_buckets=True, apply_head_crop=True, create_head_crop=False,
+                spatial_context=spatial_context)
             buckets = [("frame", [str(ff)])] + list(_lf["buckets"])
             refs = fit_refs(buckets, limit, shot_dir, f"shot{idx}_lf",
                             omissions=_lf.get("omissions"), dry_run=True)
         lock = "no_layout" if (not is_ff or _is_action_shot(unit, characters)) else "layout"
         current = _get_frame_content_hash(
             unit, is_empty_scene(unit, characters), refs,
-            lock_kind=lock, characters=characters, frame_kind=frame_kind)
+            lock_kind=lock, characters=characters, frame_kind=frame_kind,
+            spatial_context=spatial_context)
         saved = hash_path.read_text(encoding="utf-8").strip()
         return "cached" if current == saved else "generate"
     except Exception:
@@ -532,6 +546,8 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
     from shared.paths import FIRST_FRAME_FILENAME, LAST_FRAME_FILENAME
     from shared.assets_bank import PropAssetsBank, SceneAssetsBank
     from shared.character_bank import CharacterBank
+    from shared.spatial_contract import build_spatial_context
+    _spatial_ctx = build_spatial_context(script)
     from shared.config import SCENE_NEAR_SHOT_ENABLED
     from shared.vimax_bridge import _characters_in_units, _units_for_indices
 
@@ -596,9 +612,11 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
         want_lf = frames is None or "lf" in frames
         want_kf = frames is None or any(str(f).startswith("kf") for f in frames)
         if want_ff:
-            row["ff"] = _plan_frame_state(unit, shot_dir, _hash_characters, "first_frame")
+            row["ff"] = _plan_frame_state(unit, shot_dir, _hash_characters, "first_frame",
+                                            spatial_context=_spatial_ctx)
         if want_lf:
-            row["lf"] = _plan_frame_state(unit, shot_dir, _hash_characters, "last_frame")
+            row["lf"] = _plan_frame_state(unit, shot_dir, _hash_characters, "last_frame",
+                                            spatial_context=_spatial_ctx)
         if want_kf:
             expected = sum(1 for k in (unit.get("keyframes") or [])
                            if isinstance(k, dict) and str(k.get("desc") or "").strip())
@@ -651,7 +669,8 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
                 if not _u.get("lf_desc" if _kind == "last_frame" else "ff_desc"):
                     continue
                 try:
-                    _entry[_field] = compose_frame_prompt(_u, characters, _kind)
+                    _entry[_field] = compose_frame_prompt(
+                        _u, characters, _kind, spatial_context=_spatial_ctx)
                 except Exception as _exc:  # noqa: BLE001 - 单帧失败不拖垮整份预检
                     _entry[_field + "_error"] = str(_exc)[:500]
                     prompt_problems.append({"shot": _idx, "frame": _field,

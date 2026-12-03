@@ -76,6 +76,8 @@ def _compute_rule_source_fingerprint() -> str:
         # 主质量门后，它们就是「什么算 blocking / 什么能修」的一部分——只改判据
         # 而不改本文件时，旧质量报告/审计必须失效，否则会被错误复用。
         project / "shared" / "script_preflight.py",
+        # S03 跨镜空间契约判据：改动即改变 blocking 口径，旧报告必须失效
+        project / "shared" / "spatial_contract.py",
         project / "shared" / "prompt_contradiction.py",
         project / "shared" / "prompt_contradiction_lexicon.py",
     ]
@@ -1771,6 +1773,10 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
     from step01_script_gen.cross_field_checks import cross_field_issues
     _cf_issues, _cf_failures = cross_field_issues(script)
     issues.extend(_cf_issues)
+    # S03（跨镜空间契约）：在场/出镜/取景覆盖/空间引用/转移的确定性检查，纯计算。
+    # 旧格式脚本（无 spatial_contract）不产生 finding，不推定空间关系已验证。
+    from shared.spatial_contract import spatial_contract_findings
+    issues.extend(Issue(**record) for record in spatial_contract_findings(script))
     if _cf_failures:
         # 检测器异常 = 该镜头**没有被检测**，不能当成「没问题」（审核 P1-2）。
         checker_failed = True

@@ -123,13 +123,15 @@ def _has_any(text: str, words) -> bool:
     return any(w and w in text for w in words)
 
 
-def check_layout_presence(shot: dict) -> list[dict]:
+def check_layout_presence(shot: dict, verified: bool = False) -> list[dict]:
     """C1：关键帧序列里「在-不在-在」的角色 = 漏画（无离场证据时）."""
     frames = _frames(shot)
     if len(frames) < 3:
         return []
     idx = int(shot.get("index") or 0)
-    present = [{_norm(e.get("name")) for e in ents if e.get("on_screen", True)}
+    from shared.spatial_contract import entry_in_scene, spatial_contract_verified
+    # 在场（非出镜）才算「在」：画外在场的人不应被报成漏画（仅空间契约已验证时）
+    present = [{_norm(e.get("name")) for e in ents if entry_in_scene(e, verified)}
                for _label, ents, _d in frames]
     issues = []
     names = set().union(*present) if present else set()
@@ -454,10 +456,12 @@ def run(script: dict, include_rules: bool = False, *,
         audio_mode: str | None = None) -> list[dict]:
     shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
     issues: list[dict] = []
+    from shared.spatial_contract import spatial_contract_verified as _scv
+    verified = _scv(script)
     for pos, shot in enumerate(shots):
         prev = shots[pos - 1] if pos > 0 else None
         nxt = shots[pos + 1] if pos + 1 < len(shots) else None
-        issues.extend(check_layout_presence(shot))
+        issues.extend(check_layout_presence(shot, verified=verified))
         issues.extend(check_prop_chain(shot, prev, nxt))
         issues.extend(check_entity_class_conflict(shot))
         issues.extend(check_location_drift(shot))

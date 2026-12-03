@@ -52,12 +52,18 @@ def test_size_still_reaches_the_frame_prompt_consumer(tmp_path, monkeypatch):
               "shots": []}
     path = tmp_path / "script_result.json"
     path.write_text(json.dumps(script, ensure_ascii=False), encoding="utf-8")
-    monkeypatch.setattr(paths, "script_file", lambda *a, **k: path)
+    from shared.spatial_contract import build_spatial_context
+
+    def _no_formal_read(*a, **k):
+        raise AssertionError("尺寸只能来自显式上下文，不得读取正式脚本")
+
+    monkeypatch.setattr(paths, "script_file", _no_formal_read)
+    ctx = build_spatial_context(script)
     shot = {"location": "驿道车厢", "ff_desc": "角色乙坐在车厢里", "lf_desc": "", "prompt": ""}
-    out = _inject_object_size_anchor(shot, "角色乙坐在车厢里")
+    out = _inject_object_size_anchor(shot, "角色乙坐在车厢里", spatial_context=ctx)
     assert "长3.0米" in out and "宽1.5米" in out
     assert out.count("长3.0米") == 1
-    assert _inject_object_size_anchor(shot, out) == out, "消费端注入幂等"
+    assert _inject_object_size_anchor(shot, out, spatial_context=ctx) == out, "消费端注入幂等"
 
 
 _CHARS = [{"identifier": "角色丙", "static_features": "脸型瘦削，细长丹凤眼，眼神机警，黑发束髻，青衣小帽"}]
