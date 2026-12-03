@@ -416,7 +416,8 @@ async def _poll_video(
                     _qc = _qc_video_product_result(
                         video_path, shot_idx, _expected_dur, shot=shot, characters=characters,
                         log_path=(execution_log_file("step02", context=candidate_context)
-                                  if candidate_context is not None else None))
+                                  if candidate_context is not None else None),
+                        frozen_request=frozen_request)
                     if trace_attempt is not None:
                         va.transition(trace_attempt, va.STATE_CHECKED, kind="video_check",
                                       task_id=task_id, qc=_qc.to_dict())

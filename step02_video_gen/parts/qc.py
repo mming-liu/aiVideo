@@ -43,24 +43,35 @@ class _VideoProductQc:
 
 def _qc_video_product(video_path: Path, shot_idx: int, expected_duration: float,
                       shot: dict | None = None,
-                      characters: list | None = None) -> bool:
+                      characters: list | None = None,
+                      frozen_request=None) -> bool:
     """视频产物内容质检（A6 修复 08-11）——**旧接口，方向固定**。
 
     旧语义（§15「QC证据」）：``True`` = 现有门允许继续（**可能是探测失败软通过**）；
     ``False`` = 明确拒收。判据只有一份：委托 :func:`_qc_video_product_result`。
     需要区分"真测过"与"软通过"时用结构化版本。
+    ``frozen_request`` 仅用于确定本镜实际下发的素材模式（Q02 末帧探针），
+    不传时按旧行为退化（见 :func:`_last_frame_reference`）。
     """
     return _qc_video_product_result(video_path, shot_idx, expected_duration,
-                                    shot=shot, characters=characters).status != "failed"
+                                    shot=shot, characters=characters,
+                                    frozen_request=frozen_request).status != "failed"
 
 def _qc_video_product_result(video_path: Path, shot_idx: int, expected_duration: float,
                              shot: dict | None = None,
                              characters: list | None = None,
-                             log_path: Path | None = None) -> _VideoProductQc:
+                             log_path: Path | None = None,
+                             frozen_request=None) -> _VideoProductQc:
     """视频产物内容质检（结构化版本；判据与旧 bool 版**同一份**）。
 
     ``log_path`` 非空 ⇒ 日志写该路径（候选模式用它把日志留在 attempt 内，
     不污染正式 ``step02.log``）。
+
+    ``frozen_request``（可选）＝本镜**实际下发**的冻结请求事实。Q02 起据它决定
+    0 元探针是否核对"视频末帧是否到达 last_frame"：只有 first_last 模式（实际
+    下发了尾帧参考）才传 ``last_frame_path``，first_only/reference/text 不测；
+    来源优先级见 :func:`_last_frame_reference`。不传时保持旧签名兼容（旧调用点/
+    离线测试），不会因此凭空多出末帧告警。
 
     S06/V3：**先跑 0 元 FFmpeg 硬探针**（黑场/静帧/残缺/首帧偏离），再按配置决定
     是否调昂贵的视觉 QC。探针判 critical 时直接判失败（不花任何模型调用）。
@@ -98,12 +109,15 @@ def _qc_video_product_result(video_path: Path, shot_idx: int, expected_duration:
                            "actual": actual, "expected": expected_duration})
 
         # ---- S06/V3：0 元 FFmpeg 硬探针（任何配置下都跑，零模型调用） ----
+        # Q02：按本镜**实际发送模式**把输入尾帧传给探针——仅 first_last 才核对
+        # 末帧到达；first_only/reference/text 传 None（不误报，见 _last_frame_reference）。
         probe_result, media_issues = None, []
         try:
             from step02_video_gen.video_qc import probe_video_media
             probe_result = probe_video_media(
                 video_path, expected_duration=expected_duration,
-                first_frame_path=_first_frame_of(shot_idx))
+                first_frame_path=_first_frame_of(shot_idx),
+                last_frame_path=_last_frame_reference(shot_idx, frozen_request))
             media_issues = list(probe_result.issues or [])
             checks.append({"name": "media_probe", "status": probe_result.status,
                            "measured": probe_result.measured,
@@ -186,6 +200,63 @@ def _first_frame_of(shot_idx: int) -> Path | None:
     except Exception:
         return None
 
+def _last_frame_of(shot_idx: int) -> Path | None:
+    """该镜的输入尾帧路径（有才给 probe 比末帧；没有就不测）."""
+    try:
+        from shared.paths import LAST_FRAME_FILENAME, vimax_shots_dir
+        path = vimax_shots_dir() / str(int(shot_idx)) / LAST_FRAME_FILENAME
+        return path if path.is_file() else None
+    except Exception:
+        return None
+
+def _frozen_attr(frozen, name, default=None):
+    """读冻结请求字段：生产是 ``FrozenVideoRequest``，恢复/测试可能给 dict."""
+    if frozen is None:
+        return default
+    if isinstance(frozen, dict):
+        return frozen.get(name, default)
+    return getattr(frozen, name, default)
+
+def _last_frame_reference(shot_idx: int, frozen_request=None) -> Path | None:
+    """本镜**实际下发**了 last_frame 时才返回可比对的尾帧路径，否则 None。
+
+    末帧到达只有 first_last 模式（视频真的收到尾帧参考）才有判据意义；
+    first_only/reference/text 下若仍拿输入尾帧去比，会把"没下发"误判成"末帧偏离"。
+
+    来源优先级（高 → 低）：
+    1. ``frozen_request.references`` 里 ``role == "last_frame"`` 的绑定路径：
+       冻结请求按 prepared 的**实际素材**逐项记录（``build_frozen_request(
+       prepared=...)``），是"实际发了什么"的权威事实，能直接区分四种模式；
+    2. ``frozen_request.media_mode == "first_last"``（由最终 role 派生的冗余标签，
+       ``verify_prepared_frozen`` 保证两者自洽）；绑定列表缺失/路径被清理时取该镜
+       输入尾帧 ``shots/<idx>/last_frame.png``；
+    3. 无冻结请求的旧调用点/离线入口：按 ``resolve_shot_media_policy`` +
+       ``required_frames`` 推导，只有策略要求 lf 时才测；策略不可解析 ⇒ 不测。
+
+    任一来源都无法确认"确实下发了 last_frame" ⇒ None（宁缺勿误报）。
+    """
+    if frozen_request is not None:
+        for ref in list(_frozen_attr(frozen_request, "references", None) or []):
+            if str(_frozen_attr(ref, "role", "") or "") != "last_frame":
+                continue
+            raw_path = _frozen_attr(ref, "path", None)
+            if raw_path:
+                path = Path(str(raw_path))
+                if path.is_file():
+                    return path
+            break  # 命中 role 但源文件已清理：回退 shots 目录同名输入帧
+        if str(_frozen_attr(frozen_request, "media_mode", "") or "") == "first_last":
+            return _last_frame_of(shot_idx)
+        return None
+    try:
+        from shared.video_media_plan import required_frames, resolve_shot_media_policy
+        policy = resolve_shot_media_policy(shot_idx)
+        if "lf" in required_frames(policy):
+            return _last_frame_of(shot_idx)
+    except Exception:  # noqa: BLE001 - 策略不可解析=未验证，退回不测
+        return None
+    return None
+
 def _report_to_dict(report) -> dict:
     return {"media_status": report.media_status, "semantic_status": report.semantic_status,
             "coverage": dict(report.coverage or {}),
@@ -213,12 +284,17 @@ def _qc_coverage(qc, media_status: str) -> tuple:
         media_coverage.append("file_size")
     if checks.get("duration") in ("pass", "fail"):
         media_coverage.append("duration")
-    # S06/V3：0 元硬探针真跑过 ⇒ media 轴覆盖扩展到 black/freeze/decode/首帧
+    # S06/V3：0 元硬探针真跑过 ⇒ media 轴覆盖扩展到 black/freeze/decode/帧绑定。
     if checks.get("media_probe") in ("clean", "warned", "critical"):
         media_coverage.extend(["media_probe", "black", "freeze", "decode"])
-        if any((i or {}).get("kind") == "frame_binding"
-               for i in (getattr(qc, "media_issues", None) or [])):
+        # Q02：按 issue 的 evidence 区分首帧/末帧绑定（末帧 issue 不得记成首帧覆盖）。
+        binding_evidence = [((i or {}).get("evidence") or {})
+                            for i in (getattr(qc, "media_issues", None) or [])
+                            if (i or {}).get("kind") == "frame_binding"]
+        if any("first_frame" in ev for ev in binding_evidence):
             media_coverage.append("first_frame")
+        if any("last_frame" in ev for ev in binding_evidence):
+            media_coverage.append("last_frame")
     if "visual" not in checks:
         return media_coverage, [], "not_applicable"
     visual = checks["visual"]

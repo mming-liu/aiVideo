@@ -415,8 +415,11 @@ def resume_candidate_attempt(attempt: Path, *, service=None, adapter=None,
             **frozen, "references": [rp.ReferenceBinding(**r) for r in (frozen.get("references") or [])]})
     except Exception:  # noqa: BLE001 - 冻结快照只用于身份绑定，坏了不阻断恢复
         frozen_obj = None
-    _qc = _qc_video_product_result(Path(result.save_path), shot_index,
-                                   float(getattr(req, "duration", 0) or 0))
+    # Q02：恢复路径同样以冻结请求确定素材模式；对象解析失败时退用原始 dict
+    # （_last_frame_reference 两种形态都支持），不因身份绑定失败丢掉末帧判据。
+    _qc = _qc_video_product_result(
+        Path(result.save_path), shot_index, float(getattr(req, "duration", 0) or 0),
+        frozen_request=(frozen_obj if frozen_obj is not None else frozen))
     verdict = _record_candidate_qc(Path(resumed), ctx, qc=_qc, shot_idx=shot_index,
                                    shot_hash="", frozen_request=frozen_obj,
                                    video_path=Path(result.save_path))
