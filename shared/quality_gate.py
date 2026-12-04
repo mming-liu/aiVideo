@@ -652,6 +652,57 @@ def _cap_blocking_for_manifest(blocking: list, *, cap: int = 20) -> list:
     return picked
 
 
+def _normalize_kf_shot_ids(raw_ids) -> list:
+    """规范化并确定性排序触发 `kf_*` 规则的镜头号（兼容 int 与 `'hook'` 等字符串）."""
+    seen: dict[tuple[int, int | str], int | str] = {}
+    for raw in raw_ids or ():
+        if raw is None or isinstance(raw, bool):
+            continue
+        s = str(raw).strip()
+        if not s:
+            continue
+        if s.startswith("shot_") and s[5:].isdigit():
+            s = s[5:]
+        if s.isdigit():
+            val: int | str = int(s)
+            key = (0, val)
+        else:
+            val = s
+            key = (1, val)
+        seen.setdefault(key, val)
+    return [seen[k] for k in sorted(seen)]
+
+
+def collect_kf_gated_issues(quality: dict | None) -> tuple[list, bool]:
+    """从 `step01_quality.json`（或同构 quality 报告）提取 `KF_CONSUMPTION_GATED_CODES` 命中.
+
+    Returns:
+        `(sorted_shot_ids, found_any)`：`found_any=True` 表示至少存在一条
+        `KF_CONSUMPTION_GATED_CODES` 记录（即使该记录未标注 `shot_id`）。
+    """
+    if not isinstance(quality, dict):
+        return [], False
+    from step01_script_gen.rule_registry import KF_CONSUMPTION_GATED_CODES
+
+    found_any = False
+    raw_shots: list = []
+    for bucket in ("advisory", "visual_risk", "hard"):
+        entries = quality.get(bucket)
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            code = str(entry.get("code") or "").strip()
+            if code not in KF_CONSUMPTION_GATED_CODES:
+                continue
+            found_any = True
+            sid = entry.get("shot_id")
+            if sid is not None and str(sid).strip():
+                raw_shots.append(sid)
+    return _normalize_kf_shot_ids(raw_shots), found_any
+
+
 def build_step01_commit_manifest(*, run_id: str, created_at: str, revision: str,
                                  rule_source_fingerprint: str, rule_version: str,
                                  audit_scope: str, chapter_dir: Path,
@@ -659,7 +710,9 @@ def build_step01_commit_manifest(*, run_id: str, created_at: str, revision: str,
                                  blocking: list | None = None,
                                  detail: str = "",
                                  prompt_source_fingerprint: str = "",
-                                 audit_status: str = "") -> dict:
+                                 audit_status: str = "",
+                                 kf_gate_mode: str | None = None,
+                                 kf_advisory_shots: list | None = None) -> dict:
     """构造 commit manifest；`status=COMMITTED` 时才带三份产物的摘要.
 
     `prompt_source_fingerprint`（v6.112）是**诊断字段**：记录本批产物出自哪一版
@@ -667,6 +720,14 @@ def build_step01_commit_manifest(*, run_id: str, created_at: str, revision: str,
     是稿件内容，内容变化已由 `script_revision` 覆盖；只有
     `rule_source_fingerprint` 才决定旧报告是否仍然有效。
     """
+    from shared.video_media_plan import active_kf_gate_mode
+
+    resolved_kf_mode = (
+        str(kf_gate_mode).strip().lower()
+        if kf_gate_mode is not None
+        else active_kf_gate_mode()
+    )
+    resolved_kf_shots = _normalize_kf_shot_ids(kf_advisory_shots or [])
     payload = {
         "manifest_version": STEP01_MANIFEST_VERSION,
         "duration_band": duration_band(),
@@ -678,6 +739,8 @@ def build_step01_commit_manifest(*, run_id: str, created_at: str, revision: str,
         "rule_version": rule_version,
         "prompt_source_fingerprint": prompt_source_fingerprint,
         "audit_scope": audit_scope,
+        "kf_gate_mode": resolved_kf_mode,
+        "kf_advisory_shots": resolved_kf_shots,
         "blocking_count": len(blocking or []),
         # v6.143（P6）：清单截断与否**显式声明**——此前读者只能靠「正好 20 条」
         # 猜是否被截断（36 条的 run 也只看到 20 条）。
@@ -883,7 +946,40 @@ def verify_step01_commit_manifest(chapter_dir: Path, script: dict,
                 raise QualityGateError(
                     f"{stage} adoption receipt chapter mismatch: "
                     f"expected={expected_chapter} adoption={ad_ch}")
+    _verify_kf_consumption_gate(Path(chapter_dir), manifest, stage)
     return manifest
+
+
+def _verify_kf_consumption_gate(chapter_dir: Path, manifest: dict, stage: str) -> None:
+    """K02：下游以 `VIDEO_MEDIA_POLICY=reference` 消费时，拦下带未闭合 `kf_*` 的 `advisory` 稿（fail-closed）."""
+    if stage not in ("step02a", "step02b"):
+        return
+    from shared.video_media_plan import active_media_policy
+
+    if active_media_policy() != "reference":
+        return
+    kf_mode = str(manifest.get("kf_gate_mode") or "").strip().lower()
+    if kf_mode == "strict":
+        return
+    manifest_shots = _normalize_kf_shot_ids(manifest.get("kf_advisory_shots") or [])
+    quality_path = chapter_dir / "step01_quality.json"
+    if not quality_path.exists():
+        raise QualityGateError(
+            f"kf_gate_mode_mismatch: {stage} 运行在 VIDEO_MEDIA_POLICY=reference 模式，"
+            "但缺失 step01_quality.json 无法核验中间关键帧状态"
+        )
+    quality = load_gate(quality_path)
+    quality_shots, quality_has_kf = collect_kf_gated_issues(quality)
+    all_shots = _normalize_kf_shot_ids([*manifest_shots, *quality_shots])
+    invalid_mode = kf_mode not in ("", "advisory", "strict")
+    if invalid_mode or all_shots or quality_has_kf:
+        shots_label = ", ".join(str(s) for s in all_shots) if all_shots else "未标注镜头"
+        raise QualityGateError(
+            f"kf_gate_mode_mismatch: {stage} 运行在 VIDEO_MEDIA_POLICY=reference 模式，"
+            f"但 step01_commit.json 记录 kf_gate_mode={kf_mode or 'missing'!r} 且存在未闭合的中间关键帧问题"
+            f"（受影响镜头：[{shots_label}]）。请在 VIDEO_MEDIA_POLICY=reference 下"
+            "定向补修上述镜头 keyframes 并重签 step01_commit.json（无需推倒整章）。"
+        )
 
 
 def require_step01_upstream(chapter_dir: Path, script: "dict | None" = None,
@@ -1210,6 +1306,7 @@ __all__ = [
     "STEP01_ARTIFACT_FILES",
     "STEP01_COMMIT_FILENAME",
     "build_step01_commit_manifest",
+    "collect_kf_gated_issues",
     "sha1_file",
     "verify_step01_commit_manifest",
     "write_step01_commit_manifest",

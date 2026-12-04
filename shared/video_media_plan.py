@@ -44,6 +44,29 @@ def active_media_policy() -> str:
     return raw
 
 
+KF_GATE_MODE_ENV = "STEP01_KF_GATE_MODE"
+VALID_KF_GATE_MODES = ("strict", "advisory")
+
+
+def active_kf_gate_mode() -> str:
+    """按消费模式决定 `kf_*` 中间关键帧规则的门禁严格度（单源判定）.
+
+    - 显式设置 `STEP01_KF_GATE_MODE`（`strict` / `advisory`）时以显式值为准；
+      非法值抛 `ValueError`（确定性配置错误，不静默降级）。
+    - 否则当 `active_media_policy() == "reference"` 时返回 `"strict"`（下游会
+      生成并消费中间关键帧）；其余首尾帧主线（`auto` / `first_last` /
+      `first_only`）返回 `"advisory"`。
+    """
+    raw = (os.getenv(KF_GATE_MODE_ENV, "") or "").strip().lower()
+    if raw:
+        if raw not in VALID_KF_GATE_MODES:
+            raise ValueError(
+                f"{KF_GATE_MODE_ENV}={raw!r} 非法；合法值：{', '.join(VALID_KF_GATE_MODES)}"
+            )
+        return raw
+    return "strict" if active_media_policy() == "reference" else "advisory"
+
+
 def active_media_policy_source() -> str:
     """Read policy resolution source (`env` default, or `step02a` per-shot inheritance)."""
     raw = (os.getenv(POLICY_SOURCE_ENV, "env") or "env").strip().lower()

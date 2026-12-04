@@ -303,9 +303,13 @@ def _gaze_issue() -> Issue:
 
 
 def _length_mismatch_replacement(index: int) -> dict:
-    """整表替换 frame_layouts 但 kfs 只有 2 项（keyframes 有 3 项）——真实违约形状."""
+    """整表替换 frame_layouts 但 kfs 只有 1 项（keyframes 有 3 项，差≥2）——真实违约形状.
+
+    K03 起长度差 1 会由确定性对齐逻辑自动收口；本用例验证的是「明显失配
+    （差 ≥ 2）触发 pair_shape_invalid 并导出带反馈的重试状态」契约。
+    """
     _shot = _complete_shot(index)
-    _shot["frame_layouts"]["kfs"] = _shot["frame_layouts"]["kfs"][:2]
+    _shot["frame_layouts"]["kfs"] = _shot["frame_layouts"]["kfs"][:1]
     return {"shot_id": str(index), "shot": _shot}
 
 

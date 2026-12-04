@@ -371,6 +371,7 @@ def _build_step01_quality_gate(script: dict, novel_text: str) -> dict:
     visual = [i.to_dict() for i in issues if i.severity == "visual_risk"]
     video_advisory = [i.to_dict() for i in issues if i.severity == "video_advisory"]
     advisory = [i.to_dict() for i in issues if i.severity in ("advisory", "unverified")]
+    from shared.video_media_plan import active_kf_gate_mode as _active_kf_gate_mode
     payload = {
         "hard_count": len(hard),
         "visual_risk_count": len(visual),
@@ -386,6 +387,7 @@ def _build_step01_quality_gate(script: dict, novel_text: str) -> dict:
         "rule_version": rule_version,
         "rule_source_fingerprint": _mrt.RULE_SOURCE_FINGERPRINT,
         "duration_band": _mrt.duration_band(),
+        "kf_gate_mode": _active_kf_gate_mode(),
         "status": "BLOCK" if (hard or visual or checker_failed) else "PASS",
     }
     _mrt.attach_gate_metadata(payload, script, stage="step01.quality_gate")

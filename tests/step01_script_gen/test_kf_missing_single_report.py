@@ -61,9 +61,10 @@ def _codes(issues, code):
 
 
 class TestSingleBlockingReport:
-    def test_missing_segment_is_blocked_exactly_once(self):
+    def test_missing_segment_is_blocked_exactly_once(self, monkeypatch):
         from step01_script_gen.quality_issues import is_blocking
 
+        monkeypatch.setenv("STEP01_KF_GATE_MODE", "strict")
         issues, _failed, _ver = _collect(_shot(_MOTION_3SEG, [1.0, 4.0]))
         miss = _codes(issues, "kf_segment_missing")
         win = _codes(issues, "kf_time_window_alignment")
@@ -92,10 +93,11 @@ class TestSingleBlockingReport:
 
 
 class TestRepairPromptSeesItOnce:
-    def test_shot_warnings_mention_the_missing_segment_once(self):
+    def test_shot_warnings_mention_the_missing_segment_once(self, monkeypatch):
         from step01_script_gen.main import _collect_repair_warnings
         from tests.step01_script_gen.conftest import make_script
 
+        monkeypatch.setenv("STEP01_KF_GATE_MODE", "strict")
         rep = _collect_repair_warnings(make_script([_shot(_MOTION_3SEG, [1.0, 4.0])]), "")
         msgs = rep["shots"].get("shot_1", [])
         new_style = [m for m in msgs if "没有**按时间" in m]

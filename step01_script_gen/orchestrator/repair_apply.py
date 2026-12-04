@@ -468,6 +468,54 @@ def _validate_replacement_shot(orig: dict | None, new: dict, *,
     return ""
 
 
+def _align_frame_layouts_kfs_to_keyframes(shot: dict, *, sid: str = "") -> bool:
+    """K03（2026-12-04）：`frame_layouts.kfs` 与 `keyframes` 长度差为 1 时确定性对齐.
+
+    - `len(kfs) > len(keyframes)`：按索引截断至 `len(keyframes)`（保留前 N 帧对应布局）。
+    - `len(kfs) < len(keyframes)`：从相邻前序帧深拷贝补齐缺位布局（若原 `kfs` 为空而
+      `len(keyframes) == 1`，回退深拷贝 `frame_layouts.ff` 或补空列表）。
+    - 仅调整差 1 的配对长度并记日志；长度差 ≥ 2 原样保留，交下游按 `pair_shape_invalid`
+      拒收；不放宽任何内容或实体在场校验。
+    """
+    if not isinstance(shot, dict):
+        return False
+    import copy as _copy
+    kfs = shot.get("keyframes")
+    layouts = shot.get("frame_layouts")
+    if not isinstance(kfs, list) or not isinstance(layouts, dict):
+        return False
+    lkfs = layouts.get("kfs")
+    if not isinstance(lkfs, list):
+        return False
+    diff = len(lkfs) - len(kfs)
+    if abs(diff) != 1:
+        return False
+    old_len = len(lkfs)
+    target_len = len(kfs)
+    new_layouts = dict(layouts)
+    label = sid or str(shot.get("index", "?"))
+    if diff > 0:
+        new_layouts["kfs"] = list(lkfs[:target_len])
+        _mrt._logger.info(
+            f"[REPAIR] shot {label}: frame_layouts.kfs 长度对齐 "
+            f"({old_len} -> {target_len}，按索引截断至 len(keyframes))"
+        )
+    else:
+        if lkfs:
+            filler = _copy.deepcopy(lkfs[-1])
+        elif isinstance(layouts.get("ff"), list):
+            filler = _copy.deepcopy(layouts["ff"])
+        else:
+            filler = []
+        new_layouts["kfs"] = [*lkfs, filler]
+        _mrt._logger.info(
+            f"[REPAIR] shot {label}: frame_layouts.kfs 长度对齐 "
+            f"({old_len} -> {target_len}，从相邻前序帧深拷贝补齐)"
+        )
+    shot["frame_layouts"] = new_layouts
+    return True
+
+
 def _norm_target_id(raw) -> str:
     """把 target id 归一到 applier 的裸 id 口径（`shot_10` → `10`，`hook` 原样）.
 
@@ -875,6 +923,8 @@ def _apply_shot_replacements(script: dict, replacements: list,
         # 2026-11-06：装配放在**字段补丁之后**，让「补一处字段 + 补一帧」能在同一
         # 条目里成立（补丁先落到镜头上，新帧再插进它的 keyframes/frame_layouts.kfs）。
         if item.get("keyframe_additions") is not None:
+            if _raw_updates is not None and isinstance(new_shot, dict):
+                _align_frame_layouts_kfs_to_keyframes(new_shot, sid=sid)
             _kf_base = new_shot if isinstance(new_shot, dict) else target
             _dup_why = _duplicate_keyframe_additions(
                 _kf_base, item.get("keyframe_additions"))
@@ -951,6 +1001,11 @@ def _apply_shot_replacements(script: dict, replacements: list,
             except Exception as _rb_err:
                 _mrt._logger.warn("[REPAIR] shot %s: 关联字段回读失败（不影响本镜提交）: %s"
                              % (sid, _rb_err))
+        if isinstance(new_shot, dict):
+            if new_shot is item.get("shot"):
+                import copy as _copy
+                new_shot = _copy.deepcopy(new_shot)
+            _align_frame_layouts_kfs_to_keyframes(new_shot, sid=sid)
         # duration_sec 是派生值：授权合并后再同步，避免被回填成旧时长。
         if _raw_updates is not None and isinstance(new_shot, dict) and new_shot.get("duration") != target.get("duration"):
             new_shot["duration_sec"] = new_shot["duration"]

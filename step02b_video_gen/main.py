@@ -1512,7 +1512,7 @@ def main(options=None, ctx=None):
                  required_report_type="quality_gate")
     # v6.103：三份 step01 产物必须属于同一个提交批次（见 shared/quality_gate）
     _commit_manifest = verify_step01_commit_manifest(
-        chapter_dir(), script, stage="step01", expected_chapter=scope["chapter"])
+        chapter_dir(), script, stage="step02b", expected_chapter=scope["chapter"])
     from shared.publish_txn import check_stale_prior_handoff
     _stale_handoff = check_stale_prior_handoff(chapter_dir(), _commit_manifest)
     if _stale_handoff is not None:

@@ -935,7 +935,7 @@ def main(ctx=None):
         # 任一摘要不符，一律 fail-closed（step01 BLOCK 时不写新产物，只写
         # BLOCK manifest，下游因此不会带着未解决的 blocking 继续生图）。
         _commit_manifest = verify_step01_commit_manifest(
-            chapter_dir(), _script_for_qa, stage="step01",
+            chapter_dir(), _script_for_qa, stage="step02a",
             expected_chapter=scope["chapter"])
         from shared.publish_txn import check_stale_prior_handoff
         _stale_handoff = check_stale_prior_handoff(chapter_dir(), _commit_manifest)

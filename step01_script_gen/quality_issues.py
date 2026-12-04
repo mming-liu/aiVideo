@@ -110,6 +110,7 @@ def _compute_rule_source_fingerprint() -> str:
     for module_path, names in (
         (project / "shared" / "style_prefix.py", _STEP01_STYLE_PREFIX_SYMBOLS),
         (project / "shared" / "vimax_bridge.py", _STEP01_VIMAX_BRIDGE_SYMBOLS),
+        (project / "shared" / "video_media_plan.py", _STEP01_VIDEO_MEDIA_PLAN_SYMBOLS),
     ):
         digest.update(_module_symbol_digest(module_path, names))
     return digest.hexdigest()[:16]
@@ -130,6 +131,12 @@ def _compute_rule_source_fingerprint() -> str:
 # 因此它不属于「什么算 blocking」。若将来有确定性判据读取这些字段，必须把它加回
 # 清单并补一条用例（`tests/step01_script_gen/test_rule_fingerprint_hygiene.py`
 # 已锁死当前口径）。
+_STEP01_VIDEO_MEDIA_PLAN_SYMBOLS = (
+    "KF_GATE_MODE_ENV",
+    "VALID_KF_GATE_MODES",
+    "active_kf_gate_mode",
+)
+
 _STEP01_STYLE_PREFIX_SYMBOLS = (
     "sanitize_script_shots",
     "validate_sensitive_words",
@@ -2240,6 +2247,18 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
             "CHECK_FAILED", "hard",
             "脚本级预检异常（禁止按 PASS 处理）: %s" % exc,
             repairable=False))
+    # K01（2026-12-04）：中间关键帧规则按消费模式分层门控。
+    # 首尾帧主线（`active_kf_gate_mode() == "advisory"`）下 3 个检查器仍照常
+    # 执行并落盘 `step01_quality.json`（保留诊断明细），仅在此统一降为 `advisory`，
+    # 不计入 `blocking`、不挤占修复轮；`strict` 模式（`VIDEO_MEDIA_POLICY=reference`）
+    # 保持原本的 `visual_risk` 硬阻断。
+    from shared.video_media_plan import active_kf_gate_mode
+    from step01_script_gen.rule_registry import KF_CONSUMPTION_GATED_CODES
+    if active_kf_gate_mode() == "advisory":
+        for issue in issues:
+            if issue.code in KF_CONSUMPTION_GATED_CODES:
+                issue.severity = "advisory"
+                issue.repairable = False
     # Stable dedupe.
     seen = set()
     out = []

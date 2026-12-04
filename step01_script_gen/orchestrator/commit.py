@@ -35,6 +35,7 @@ def _write_blocked_manifest(revision: str, *, run_id: str, detail: str,
     """
     from shared.quality_gate import (build_step01_commit_manifest,
                                      write_step01_commit_manifest)
+    from shared.video_media_plan import active_kf_gate_mode
     try:
         manifest = build_step01_commit_manifest(
             run_id=run_id, created_at=_mrt._step01_now(), revision=revision,
@@ -42,7 +43,8 @@ def _write_blocked_manifest(revision: str, *, run_id: str, detail: str,
             rule_version=_mrt.RULE_VERSION, audit_scope=_mrt.STEP01_AUDIT_SCOPE,
             prompt_source_fingerprint=_mrt.PROMPT_SOURCE_FINGERPRINT,
             chapter_dir=_mrt.CHAPTER_DIR, status="BLOCK",
-            blocking=blocking, detail=detail, audit_status=audit_status)
+            blocking=blocking, detail=detail, audit_status=audit_status,
+            kf_gate_mode=active_kf_gate_mode(), kf_advisory_shots=[])
         write_step01_commit_manifest(_mrt.CHAPTER_DIR, manifest)
     except Exception as exc:
         _mrt._logger.warn(f"[COMMIT] BLOCK manifest 写入失败（不影响结论）: {exc}")
@@ -1184,6 +1186,9 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             if _prior_info.get("status") == "loaded" and isinstance(_prior_info.get("handoff"), dict):
                 _prior_handoff_rev = str(_prior_info["handoff"].get("script_revision") or "").strip()
         # commit manifest 是「提交完成」的唯一标志
+        from shared.quality_gate import collect_kf_gated_issues as _collect_kf_gated_issues
+        from shared.video_media_plan import active_kf_gate_mode as _active_kf_gate_mode
+        _kf_advisory_shots, _ = _collect_kf_gated_issues(quality)
         manifest = build_step01_commit_manifest(
             run_id=run_id, created_at=_mrt._step01_now(), revision=revision,
             rule_source_fingerprint=_mrt.RULE_SOURCE_FINGERPRINT,
@@ -1192,7 +1197,9 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             chapter_dir=_mrt.CHAPTER_DIR, status="COMMITTED",
             # S05：COMMITTED 也记审计实际状态——空字符串只表示「没有可用审计」，
             # 不能和「审计跑成功」混为一谈。
-            audit_status=str(summary.get("audit_status") or ""))
+            audit_status=str(summary.get("audit_status") or ""),
+            kf_gate_mode=_active_kf_gate_mode(),
+            kf_advisory_shots=_kf_advisory_shots)
         if _prior_handoff_rev:
             manifest["prior_handoff_revision"] = _prior_handoff_rev
         write_step01_commit_manifest(_mrt.CHAPTER_DIR, manifest)

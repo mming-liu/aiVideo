@@ -762,6 +762,18 @@ def all_codes() -> Set[str]:
     return set(_CODE_MAP.keys())
 
 
+#: K01（2026-12-04）：按消费模式分层的中间关键帧规则集。
+#: 首尾帧主线（`auto` / `first_last` / `first_only`）下 Step02a/02b 不消费
+#: `kf0/kf1/...` 中间帧，这 3 项检查照常执行并落盘 `step01_quality.json`，仅在
+#: `active_kf_gate_mode() == "advisory"` 时降为 `advisory`（不计入 `blocking`）；
+#: 切回 `VIDEO_MEDIA_POLICY=reference`（或 `strict`）时自动恢复为 `visual_risk` 阻断。
+KF_CONSUMPTION_GATED_CODES: frozenset[str] = frozenset({
+    "kf_segment_missing",
+    "kf_event_window_mismatch",
+    "kf_temporal_consistency",
+})
+
+
 def blocking_categories() -> Set[str]:
     """Rules that cause gate to block (hard or visual_risk severity)."""
     return {
