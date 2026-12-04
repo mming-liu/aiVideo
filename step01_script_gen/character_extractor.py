@@ -15,6 +15,7 @@ import json
 import re
 from shared.character_bank import CharacterBank
 from _text_gen import create_service, TextGenerationRequest, config as text_config
+from step01_script_gen.transient_states import strip_transient_states as _strip_transient_states
 
 
 # ========================================================================
@@ -107,6 +108,11 @@ def _dedup_characters(chars: list[dict]) -> list[dict]:
         if not norm:
             continue
         c["identifier"] = norm
+        # D5：dynamic_features 是**全章前缀**（拼进每个镜头 prompt 开头），
+        # 只能写常服基线与常规发饰。单镜瞬态（赤足、衣襟敞开、浑身湿透…）
+        # 在这里剥离，由各镜 prompt / frame_layouts.*.states 局部表达。
+        if c.get("dynamic_features"):
+            c["dynamic_features"] = _strip_transient_states(str(c["dynamic_features"]))
         if norm in seen:
             existing = seen[norm]
             # 合并 static/dynamic（已有则保留，新条目补充空字段）

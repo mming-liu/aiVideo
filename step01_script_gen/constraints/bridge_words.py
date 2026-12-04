@@ -37,6 +37,11 @@ _BRIDGE_TAIL_CONTEXT = _BRIDGE_MARKER + "，空间关系不变。"
 _TIME_JUMP_TRANSITION_WORDS = (
     "淡出", "淡入淡出", "黑场", "叠化", "闪回", "回忆", "跳切", "时间流逝",
 )
+#: 显式**跨场**动词（D2，2026-12-04）：本镜已声明换到另一处空间，再追加
+#: 「延续前镜动作与构图，空间关系不变」就是自相矛盾——模型会把两处场所焊进一镜。
+_CROSS_SCENE_WORDS = (
+    "转入", "转至", "转回", "切至", "切到", "叠化", "收束于", "转场至", "转场到",
+)
 
 
 class BridgeWordsConstraint(Constraint):
@@ -93,6 +98,9 @@ class BridgeWordsConstraint(Constraint):
                     continue
                 prompt = s.get("prompt", "") or ""
                 cb = (s.get("context_bridge", "") or "").strip()
+                # D2：已声明跨场/转场时不得再补「空间关系不变」
+                if self._declares_cross_scene(s):
+                    continue
                 if cb and any(w in cb for w in _BRIDGE_TRANSITION_WORDS):
                     continue
                 before_cb = cb
@@ -117,6 +125,17 @@ class BridgeWordsConstraint(Constraint):
         if _BRIDGE_MARKER in text:
             return True
         return any(w in text for w in _BRIDGE_TRANSITION_WORDS)
+
+    @staticmethod
+    def _declares_cross_scene(shot) -> bool:
+        """本镜是否已用显式跨场动词声明换空间（`context_bridge` / `clip_transition`）."""
+        if not isinstance(shot, dict):
+            return False
+        for field in ("context_bridge", "clip_transition"):
+            text = str(shot.get(field) or "")
+            if any(w in text for w in _CROSS_SCENE_WORDS):
+                return True
+        return False
 
     @staticmethod
     def _declares_time_jump(prev, shot) -> bool:

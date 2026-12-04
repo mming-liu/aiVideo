@@ -272,19 +272,135 @@ def _normalize_frame_sandwich_gaps(script: dict) -> int:
     return changed
 
 
+def _normalize_lf_exit_removal(script: dict) -> int:
+    """D3-1: 尾帧不再画出**已离场**的角色（复用 `_presence_issues` 的离场判据）.
+
+    第 1 章镜 13 型：`lf_desc` 写「已没入水中不见」，`frame_layouts.lf` 仍留着潜水者。
+    尾帧是「本镜终态」——人已经不在了，布局还挂着他就等于要求模型把离场者画回来。
+
+    只处理 `lf` 帧。若移除后 `lf` 会空掉（本镜只有这一个人），改成
+    `on_screen=false` 保留记录，避免产出一个没有任何主体的尾帧。
+    """
+    from step01_script_gen.cross_field_checks import _norm_name, _presence_issues
+
+    if not isinstance(script, dict):
+        return 0
+    changed = 0
+    targets = []
+    if isinstance(script.get("hook"), dict):
+        targets.append(("hook", script["hook"]))
+    targets.extend((s.get("index"), s) for s in (script.get("shots") or []) if isinstance(s, dict))
+
+    for shot_id, shot in targets:
+        layouts = shot.get("frame_layouts")
+        if not isinstance(layouts, dict):
+            continue
+        # ⚠️ 必须操作**真实桶**：`frame_entries()` 返回的是过滤后的新列表，
+        # 在它上面 remove 不会改动布局（改了也白改，统计还会虚报）。
+        lf_bucket = layouts.get("lf")
+        if not isinstance(lf_bucket, list) or not lf_bucket:
+            continue
+        lf_entries = [e for e in lf_bucket if isinstance(e, dict)]
+        lf_issues = [i for i in _presence_issues(shot, shot_id) if i.frame_id == "lf"]
+        if not lf_issues:
+            continue
+        shot_changed = False
+        for issue in lf_issues:
+            target = _norm_name(issue.entity_id)
+            entry = next((e for e in lf_entries if _norm_name(e.get("name")) == target), None)
+            if entry is None:
+                continue
+            if len(lf_entries) > 1:
+                lf_bucket.remove(entry)
+                lf_entries.remove(entry)
+                shot_changed = True
+            elif entry.get("on_screen") is not False:
+                entry["on_screen"] = False
+                shot_changed = True
+        if shot_changed:
+            changed += 1
+    return changed
+
+
+def _normalize_static_subject_frames(script: dict) -> int:
+    """D3-2: 静止主体在 ff/lf 蒸发时按最近的 kfs 条目补齐（复用同源判据）.
+
+    第 1 章镜 17-19 型：尸体只写在 kfs 里，首/尾帧看不见他，视频模型于是让人凭空消失。
+    仅在本镜该角色姿态**全程未变**（首末 kf 的 pose+states+props 一致）时自动补齐；一旦
+    中途有变化就不猜——保留 `static_subject_frame_gap` 的 visual_risk 交给定向修复。
+    """
+    from step01_script_gen.cross_field_checks import (
+        _name_in_frame_entries,
+        _norm_name,
+        _static_subject_frame_gap_issues,
+    )
+
+    if not isinstance(script, dict):
+        return 0
+    changed = 0
+    targets = []
+    if isinstance(script.get("hook"), dict):
+        targets.append(("hook", script["hook"]))
+    targets.extend((s.get("index"), s) for s in (script.get("shots") or []) if isinstance(s, dict))
+
+    def _sig(entry: dict) -> tuple:
+        return (str(entry.get("pose") or ""),
+                tuple(sorted(str(s) for s in entry.get("states") or [])),
+                tuple(sorted(str(p) for p in entry.get("props") or [])))
+
+    for shot_id, shot in targets:
+        layouts = shot.get("frame_layouts")
+        if not isinstance(layouts, dict):
+            continue
+        kf_buckets = [b for b in (layouts.get("kfs") or []) if isinstance(b, list) and b]
+        if not kf_buckets:
+            continue
+        gaps = _static_subject_frame_gap_issues(shot, shot_id)
+        if not gaps:
+            continue
+        shot_changed = False
+        for issue in gaps:
+            name = _norm_name(issue.entity_id)
+            if not name:
+                continue
+            seen = [(idx, _name_in_frame_entries(bucket, name))
+                    for idx, bucket in enumerate(kf_buckets)]
+            seen = [(idx, e) for idx, e in seen if e is not None]
+            if not seen:
+                continue
+            first, last = seen[0][1], seen[-1][1]
+            if _sig(first) != _sig(last):
+                continue                      # 中途有变化 → 不自动补，留给 visual_risk
+            bucket = layouts.get("lf" if str(issue.frame_id) == "lf" else "ff")
+            if not isinstance(bucket, list) or not bucket:
+                continue
+            if _name_in_frame_entries(bucket, name) is not None:
+                continue
+            seed = copy.deepcopy(last if str(issue.frame_id) == "lf" else first)
+            bucket.append(seed)
+            shot_changed = True
+        if shot_changed:
+            changed += 1
+    return changed
+
+
 def apply_layer1_deterministic_sync(script: dict, *, label: str = "") -> dict[str, int]:
     """R02/Layer1: 在修复事务验收前与 finalize 共用的确定性派生同步（幂等）.
 
     按序执行：连续重复词句折叠 → 邻帧在场缺口补齐 → 首尾帧三明治在场/道具补齐 →
-    已放下道具剔除。仅调整可 100% 确定闭合的派生状态，不放宽任何门禁。
+    已离场角色从尾帧剔除 → 静止主体首尾帧保真 → 已放下道具剔除。仅调整可 100%
+    确定闭合的派生状态，不放宽任何门禁。
     """
     tag = f"（{label}）" if label else ""
     prefix = "[FINALIZE]" if label else "[REPAIR]"
-    stats = {"repetition": 0, "layout_gaps": 0, "sandwich_gaps": 0, "released_props": 0}
+    stats = {"repetition": 0, "layout_gaps": 0, "sandwich_gaps": 0,
+             "lf_exit_removal": 0, "static_subject_frames": 0, "released_props": 0}
     steps = (
         ("repetition", collapse_repetition_fields, "折叠连续重复词句"),
         ("layout_gaps", _normalize_layout_presence_gaps, "补齐布局在场缺口"),
         ("sandwich_gaps", _normalize_frame_sandwich_gaps, "同步首尾帧三明治缺口"),
+        ("lf_exit_removal", _normalize_lf_exit_removal, "剔除尾帧已离场角色"),
+        ("static_subject_frames", _normalize_static_subject_frames, "补齐静止主体首尾帧"),
         ("released_props", _normalize_released_props, "同步已放下道具"),
     )
     for key, fn, desc in steps:

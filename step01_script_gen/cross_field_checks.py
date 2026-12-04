@@ -946,7 +946,202 @@ CROSS_FIELD_CODES = (
     "prop_sandwich_gap",
     "weapon_state_prop_gap",
     "support_pose_conflict",
+    "scene_location_mismatch",
+    "static_subject_frame_gap",
+    "unique_prop_dual_owner",
 )
+
+# ---------------------------------------------------------------------------
+# 16. static_subject_frame_gap（D3，2026-12-04）
+# ---------------------------------------------------------------------------
+# 镜内**静止主体**（尤其倒地/伤亡者）出现在 prompt 与至少一个 kfs 里，却在 ff 或 lf
+# 蒸发（第 1 章镜 17-19 尸体只在 kfs 出现）。入画/离场有明确依据时不判——那两处的
+# 缺席是正确结果。
+_ENTRANCE_WORDS = (
+    "步入", "走入", "走进", "迈入", "跨进", "入画", "闯入", "冲进", "推门而入",
+    "上岸", "跃上", "翻进", "出现", "闪身进入", "踏进",
+)
+
+
+def _enters_frame(clauses: list[str], name: str) -> bool:
+    """本镜内该角色有「进入画面」的依据（则首帧缺席合法）."""
+    return any(name and name in clause and any(word in clause for word in _ENTRANCE_WORDS)
+               for clause in clauses)
+
+
+def _exits_frame(clauses: list[str], name: str) -> bool:
+    """本镜内该角色有「已完成离场」的依据（则尾帧缺席合法）."""
+    return any(name and name in clause and _exit_is_completed(clause) for clause in clauses)
+
+
+def _static_subject_frame_gap_issues(shot: dict, shot_id) -> list[Issue]:
+    issues: list[Issue] = []
+    layouts = shot.get("frame_layouts")
+    if not isinstance(layouts, dict):
+        return []
+    kf_buckets = [b for b in (layouts.get("kfs") or []) if isinstance(b, list)]
+    if not kf_buckets:
+        return []
+    # 「被写到」的口径取整镜可观察文本（prompt / 各帧描述 / 关键帧描述），不只看 prompt：
+    # 尸体常常只写在 lf_desc 或关键帧描述里。
+    blob = " ".join([str(shot.get(field) or "")
+                     for field in ("prompt", "ff_desc", "lf_desc", "motion_desc")]
+                    + [str(k.get("desc") or "") for k in shot.get("keyframes") or []
+                       if isinstance(k, dict)])
+    if not blob.strip():
+        return []
+    kf_names = {_norm_name(e.get("name")) for bucket in kf_buckets for e in bucket
+                if isinstance(e, dict) and e.get("name")}
+    if not kf_names:
+        return []
+    clauses = _shot_clauses(shot)
+    for frame_id in ("ff", "lf"):
+        entries = frame_entries(shot, frame_id)
+        # 空桶表示这一帧没填，不按「缺失」处理（否则会凭空给整片补人）
+        if not entries:
+            continue
+        present = {_norm_name(e.get("name")) for e in entries if e.get("name")}
+        for name in sorted(kf_names - present):
+            if name not in blob:
+                continue
+            if frame_id == "ff" and _enters_frame(clauses, name):
+                continue
+            if frame_id == "lf" and _exits_frame(clauses, name):
+                continue
+            issues.append(Issue(
+                code="static_subject_frame_gap", severity="visual_risk",
+                message=(f"{name} 出现在本镜文本与中间帧布局里，却在 {frame_id} 缺失，"
+                         f"且本镜没有{'入画' if frame_id == 'ff' else '离场'}依据；"
+                         f"静止主体（含倒地者）必须全程留在画内"),
+                shot_id=shot_id, frame_id=frame_id, entity_id=name,
+                field_path=_layout_field_path(frame_id, "pose"),
+                evidence=blob[:100],
+                repair_targets=[{"shot_id": shot_id,
+                                 "field_path": _layout_field_path(frame_id, "pose")}],
+                repairable=True,
+            ))
+    return issues
+
+
+# ---------------------------------------------------------------------------
+# 14. scene_location_mismatch（D2，2026-12-04）
+# ---------------------------------------------------------------------------
+# 强互斥的物理场所族。`location` 落在某一族、画面文字却出现**另一族**的强地标词时，
+# 「地点」与「画面」写的不是同一个空间——视频模型会把两个场所焊进一镜（第 1 章镜 5/6/20
+# 把水湾镜写成府门前/长街）。族内同现不算冲突（「长街尽头的府门」本身合法）。
+LOCATION_PLACE_GROUPS = {
+    "water": ("水湾", "河畔", "湖面", "水面", "江边", "溪边", "渡口", "小舟", "船上",
+              "岸边", "水边", "湖畔", "滩涂"),
+    "street": ("长街", "街上", "市集", "集市", "巷口", "巷子", "街市", "闹市", "街心"),
+    "gate": ("府门", "大门洞开", "宅门", "门前", "别庄大门", "门洞", "门楼", "门匾"),
+    "indoor": ("酒楼", "茶楼", "客栈", "厅堂", "内室", "厢房", "帐内", "堂屋"),
+}
+
+
+def _place_groups_of(text: str) -> set:
+    """文本命中的场所族集合。"""
+    blob = str(text or "")
+    return {group for group, terms in LOCATION_PLACE_GROUPS.items()
+            if any(term in blob for term in terms)}
+
+
+def mutually_exclusive_place_terms(location: str, text: str) -> list[str]:
+    """`location` 所属族**之外**、却在文本里出现的强地标词（空表示无冲突或无法判定）.
+
+    `location` 未命中任何场所族时返回空——没有依据就不判冲突，避免把「山谷」「别院」
+    这类未收录场所当成默认冲突。
+    """
+    loc_groups = _place_groups_of(location)
+    if not loc_groups:
+        return []
+    blob = str(text or "")
+    hits: list[str] = []
+    for group, terms in LOCATION_PLACE_GROUPS.items():
+        if group in loc_groups:
+            continue
+        hits.extend(term for term in terms if term in blob)
+    return hits
+
+
+def _scene_location_issues(shot: dict, shot_id) -> list[Issue]:
+    location = str(shot.get("location") or "").strip()
+    if not location:
+        return []
+    located: list[tuple] = []
+    for field in ("prompt", "ff_desc", "lf_desc"):
+        text = str(shot.get(field) or "")
+        terms = mutually_exclusive_place_terms(location, text)
+        if terms:
+            located.append((field, terms, text))
+    if not located:
+        return []
+    field0, terms0, text0 = located[0]
+    scenes = sorted({t for _f, terms, _t in located for t in terms})
+    targets = [{"shot_id": shot_id, "field_path": "location"}]
+    if str(shot.get("scene") or "").strip():
+        targets.append({"shot_id": shot_id, "field_path": "scene"})
+    return [Issue(
+        code="scene_location_mismatch", severity="visual_risk",
+        message=(f"location「{location}」与画面所述的物理场所互斥：{field0} 出现"
+                 f"「{'、'.join(scenes)}」。同一镜无法同时发生在两处，"
+                 f"须让 location/scene 与画面指向同一空间"),
+        shot_id=shot_id, frame_id="", entity_id=location,
+        field_path="location",
+        evidence=text0[:120],
+        repair_targets=targets, repairable=True,
+    )]
+
+
+# ---------------------------------------------------------------------------
+# 15. unique_prop_dual_owner（D4，2026-12-04）
+# ---------------------------------------------------------------------------
+# 单帧内同一件**单数唯一**道具被两名不同角色同时持有（第 1 章镜 2 一顶斗笠同时挂在
+# 老农与小娃娃身上）。可复数共享/同类多件的物品走白名单，避免把「各持一柄长剑」
+# 「各举一盏灯」误判成冲突。
+SHAREABLE_PROP_WHITELIST = (
+    "酒盏", "酒杯", "酒壶", "茶盏", "茶碗", "碗", "筷", "灯笼", "火把", "蜡",
+    "长剑", "长刀", "佩剑", "短刀", "弓箭", "弓", "箭", "叉子", "伞", "马鞭", "缰绳",
+)
+
+
+def _is_shareable_prop(prop: str) -> bool:
+    return any(word in prop for word in SHAREABLE_PROP_WHITELIST)
+
+
+def _unique_prop_dual_owner_issues(shot: dict, shot_id) -> list[Issue]:
+    issues: list[Issue] = []
+    for frame_id in frame_ids(shot):
+        holders: dict[str, list[str]] = {}
+        for entry in frame_entries(shot, frame_id):
+            if entry.get("on_screen") is False:
+                continue
+            name = _entry_name(entry)
+            if not name:
+                continue
+            for prop in entry.get("props") or []:
+                prop_text = str(prop or "").strip()
+                if not prop_text or _is_shareable_prop(prop_text):
+                    continue
+                bucket = holders.setdefault(prop_text, [])
+                if name not in bucket:
+                    bucket.append(name)
+        for prop_text, names in holders.items():
+            if len(names) < 2:
+                continue
+            targets = [{"shot_id": shot_id,
+                        "field_path": _layout_field_path(frame_id, "props")}]
+            issues.append(Issue(
+                code="unique_prop_dual_owner", severity="visual_risk",
+                message=(f"{frame_id} 中单件道具「{prop_text}」被 "
+                         f"{'、'.join(names)} 同时持有；单数唯一道具只能有一个持有者，"
+                         f"另一人须改为未持有或换成可复数共享的物品"),
+                shot_id=shot_id, frame_id=frame_id, entity_id=prop_text,
+                field_path=_layout_field_path(frame_id, "props"),
+                evidence="、".join(names),
+                repair_targets=targets, repairable=True,
+            ))
+    return issues
+
 
 CHECKS = (
     _presence_issues,
@@ -959,6 +1154,9 @@ CHECKS = (
     _sandwich_prop_issues,
     _weapon_state_prop_issues,
     _support_pose_issues,
+    _scene_location_issues,
+    _static_subject_frame_gap_issues,
+    _unique_prop_dual_owner_issues,
 )
 
 # 需要 presence 口径的检查（仅在空间契约验证通过时采用新口径）
@@ -1010,8 +1208,10 @@ def cross_field_issues(script: dict) -> tuple:
 
 __all__ = [
     "CROSS_FIELD_CODES",
+    "LOCATION_PLACE_GROUPS",
     "cross_field_issues",
     "frame_entries",
     "frame_ids",
     "frame_text",
+    "mutually_exclusive_place_terms",
 ]

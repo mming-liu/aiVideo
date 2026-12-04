@@ -22,6 +22,7 @@ sys.path.insert(0, str(_PROJECT_ROOT))
 import storyboard_refs
 from shared.config import (DURATION_MIN_SEC, DURATION_MAX_SEC,
                            DURATION_TARGET_MIN_SEC, DURATION_TARGET_MAX_SEC)
+from step01_script_gen.transient_states import strip_transient_states
 # 从 .md 文件加载 prompt 模板（v6.39 拆分，2026-08-22）
 # 改 prompt 内容只改 .md，不再动 .py——避免 SyntaxError / git checkout 反复回滚
 _PROMPTS_DIR = Path(__file__).parent / "prompts"
@@ -134,6 +135,9 @@ def _build_character_anchors(bank) -> str:
             if char:
                 static = char.get("static_features", "")
                 dynamic = char.get("dynamic_features", "")
+                # D5：全局前缀只带常服基线。已落库的历史角色卡可能带着单镜瞬态
+                # （「赤着双脚」），注入前统一剥离——单镜状态由各镜 prompt/states 表达。
+                dynamic = strip_transient_states(str(dynamic or ""))
                 if static or dynamic:
                     features = f"{static} {dynamic}".strip()
                     anchors.append(f"{ident}，{features}")

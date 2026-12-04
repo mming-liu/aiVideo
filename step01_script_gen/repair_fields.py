@@ -239,6 +239,14 @@ _REPAIR_CODE_FIELDS: dict = {
     "prop_sandwich_gap": (),
     "weapon_state_prop_gap": (),
     "support_pose_conflict": (),
+    # D2/D3/D4（2026-12-04，阶段二）：三条同属「检测器自带精确成对目标」——
+    #   · scene_location_mismatch → (镜头, location) [+ scene]；
+    #   · static_subject_frame_gap → (镜头, frame_layouts.ff|l.f.*.pose)；
+    #   · unique_prop_dual_owner  → (镜头, frame_layouts.<帧>.*.props)。
+    # 不留 code 级通配映射，授权面恰好落在 `repair_targets` 上。
+    "scene_location_mismatch": (),
+    "static_subject_frame_gap": (),
+    "unique_prop_dual_owner": (),
     # 「对应 frame 的 pose；必要时对应 desc」（总计划 §2.3 授权表）。
     "frame_stage_pose_consistency": ("lf_desc",),
     # motion_desc 与相关 KF；LF 结果事实、旁白、无关事件不在授权内。
