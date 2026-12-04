@@ -23,7 +23,7 @@ from typing import Set
 @dataclass(frozen=True)
 class RuleConvergenceSpec:
     """Immutable specification of a single quality rule.
-    
+
     Attributes:
         code: Unique rule identifier (e.g., "layout_presence_gap")
         severity: Categorization for user-facing reports
@@ -57,14 +57,14 @@ class RuleConvergenceSpec:
         valid_severities = {"hard", "visual_risk", "advisory", "unverified"}
         valid_layers = {"Layer1", "Layer2", "Layer3"}
         valid_modes = {"auto_fix", "llm_repair", "non_repairable", "advisory_only"}
-        
+
         if self.severity not in valid_severities:
             raise ValueError(f"Invalid severity: {self.severity}")
         if self.layer not in valid_layers:
             raise ValueError(f"Invalid layer: {self.layer}")
         if self.convergence_mode not in valid_modes:
             raise ValueError(f"Invalid convergence_mode: {self.convergence_mode}")
-        
+
         # Consistency checks
         if self.convergence_mode == "advisory_only" and self.severity not in ("advisory", "unverified"):
             raise ValueError(
@@ -105,7 +105,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         default_repair_targets=[],
         note="Desc says 'dropped prop X', but props field still contains X → auto-remove",
     ),
-    
+
     # ========================================================================
     # Layer 2: Deterministic Hard Gates (only code-judged hard constraints)
     # ========================================================================
@@ -693,7 +693,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         default_repair_targets=[],
         note="Prior chapter handoff rule fingerprint differs from current",
     ),
-    
+
     # ========================================================================
     # Layer 3: Semantic Audit & G1 (director/plot judgment)
     # ========================================================================
@@ -821,7 +821,7 @@ def non_repairable_codes() -> Set[str]:
 
 def default_targets_for(code: str) -> list[str]:
     """Get default repair target field paths for a rule code.
-    
+
     Returns:
         List of field paths (e.g., ["ff_desc", "motion_desc"])
         Empty list if no default targets or code not found.
@@ -846,22 +846,22 @@ def codes_by_mode(mode: str) -> Set[str]:
 
 def validate_registry_consistency() -> list[str]:
     """Check registry for consistency violations.
-    
+
     Returns:
         List of error messages (empty if OK).
     """
     errors = []
-    
+
     # Check for duplicate codes
     codes = [spec.code for spec in _REGISTRY]
     if len(codes) != len(set(codes)):
         duplicates = [c for c in set(codes) if codes.count(c) > 1]
         errors.append(f"Duplicate codes: {duplicates}")
-    
+
     # Check for blocking-only rules not in repair priority
     blocking = blocking_categories()
     repairable = repair_priority_categories()
-    
+
     # Hard rules must be non_repairable or repairable (not advisory_only)
     hard_codes = {spec.code for spec in _REGISTRY if spec.severity == "hard"}
     for code in hard_codes:
@@ -870,17 +870,17 @@ def validate_registry_consistency() -> list[str]:
             errors.append(
                 f"{code}: hard severity cannot use advisory_only convergence_mode"
             )
-    
+
     return errors
 
 
 def rule_source_fingerprint() -> str:
     """Compute stable hash of registry for detecting changes.
-    
+
     Used to invalidate cached quality reports when rules change.
     """
     import hashlib
-    
+
     h = hashlib.sha256()
     for spec in sorted(_REGISTRY, key=lambda s: s.code):
         h.update(spec.code.encode("utf-8"))

@@ -561,22 +561,46 @@ def _contact_sheet_labels(ratios=CONTACT_SHEET_RATIOS, *,
     return labels
 
 
-def _compose_contact_sheet(entries: list[tuple[str, Path]], out_path: Path) -> None:
-    """把 ``(标签, 图片路径)`` 按 2×3 网格拼成 JPEG；不可解码的格子被跳过.
+class _ContactSheetComposeError(RuntimeError):
+    """全部格子不可解码（保持 RuntimeError 契约），附带渲染结果供覆盖记账."""
+
+    def __init__(self, message: str, render_result: dict) -> None:
+        super().__init__(message)
+        self.render_result = render_result
+
+
+def _compose_contact_sheet(entries: list[tuple[str, Path]],
+                           out_path: Path) -> dict:
+    """把 ``(标签, 图片路径)`` 按 2×3 网格拼成 JPEG，返回**实际渲染结果**.
 
     每格顶部深色标签条 + 居中缩放帧；格子宽度按首个可用帧的宽高比派生
-    （竖屏/横屏都不裁切内容），任一帧解码失败只丢该格，不中断整张拼图。
+    （竖屏/横屏都不裁切内容）。Pillow 解码失败的格子被跳过但**必须记账**：
+    返回 ``rendered_labels`` / ``failed_labels``（label + error）/
+    ``rendered_count``，调用方据此按"真正解码入图"重算覆盖率——文件路径存在
+    不等于入图成功（C1 反例：50%/85% 帧是坏字节时旧实现仍报 clean）。
+
+    全部格子不可解码时抛 :class:`_ContactSheetComposeError`（RuntimeError 子类，
+    不返回空图冒充成功），并携带同样的结构化结果供覆盖率记账。
     """
     from PIL import Image, ImageDraw, ImageFont, ImageOps
 
     loaded: list[tuple[str, "Image.Image"]] = []
+    failed: list[dict] = []
     for label, path in entries:
         try:
             loaded.append((label, Image.open(path).convert("RGB")))
-        except Exception:  # noqa: BLE001 - 单格坏图=跳过，不让整张拼图失败
+        except Exception as exc:  # noqa: BLE001 - 单格坏图不中断拼图，但必须记账
+            failed.append({"label": label,
+                           "error": "%s: %s" % (type(exc).__name__, exc)})
             continue
+    render_result = {
+        "rendered_labels": [label for label, _image in loaded],
+        "failed_labels": failed,
+        "rendered_count": len(loaded),
+    }
     if not loaded:
-        raise RuntimeError("contact sheet 无可用帧（全部不可解码）")
+        raise _ContactSheetComposeError(
+            "contact sheet 无可用帧（全部不可解码）", render_result)
     width, height = loaded[0][1].size
     cell_h = _CONTACT_SHEET_CELL_H
     cell_w = (int(round(cell_h * (width / float(height))))
@@ -609,6 +633,7 @@ def _compose_contact_sheet(entries: list[tuple[str, Path]], out_path: Path) -> N
         except Exception:  # noqa: BLE001 - 关闭失败不影响已粘贴的画布
             pass
     sheet.save(out_path, "JPEG", quality=88)
+    return render_result
 
 
 def _contact_sheet_time_labels(ratios=CONTACT_SHEET_RATIOS) -> list[str]:
@@ -638,7 +663,7 @@ def _extract_contact_sheet_point_frames(video_path: Path, frames_dir: Path,
 
 def _contact_sheet_coverage(ratios, extracted, missing, *,
                             has_first_ref: bool, has_last_ref: bool) -> dict:
-    """Contact Sheet 抽帧覆盖事实（必需时间点/实到/缺失/参考帧可用性）."""
+    """Contact Sheet **解码前**抽帧覆盖事实（必需时间点/实到/缺失/参考帧可用性）."""
     return {
         "required_points": _contact_sheet_time_labels(ratios),
         "extracted_points": [label for label, _path in extracted],
@@ -646,6 +671,32 @@ def _contact_sheet_coverage(ratios, extracted, missing, *,
         "has_first_ref": bool(has_first_ref),
         "has_last_ref": bool(has_last_ref),
     }
+
+
+def _contact_sheet_render_coverage(coverage: dict,
+                                   render_result: dict | None) -> dict:
+    """把实际解码渲染结果并入覆盖事实（区分"抽到文件"与"真正解码入图"）.
+
+    追加键：``rendered_points`` / ``decode_failed_points``（必需时间点）/
+    ``decode_failed_refs``（REF_FF/REF_LF，非致命）/ ``decode_failed_details``
+    （label + error 明细）/ ``rendered_count``（实际入图格子数）。
+    只有**必需时间点**解码失败才削弱证据；参考帧坏格按既有契约仍非致命。
+    """
+    merged = dict(coverage)
+    if not render_result:
+        return merged
+    rendered = [str(label) for label in (render_result.get("rendered_labels") or [])]
+    failed = [dict(item) for item in (render_result.get("failed_labels") or [])]
+    failed_labels = [str(item.get("label") or "") for item in failed]
+    merged["rendered_points"] = [label for label in rendered
+                                 if label.startswith("T=")]
+    merged["decode_failed_points"] = [label for label in failed_labels
+                                      if label.startswith("T=")]
+    merged["decode_failed_refs"] = [label for label in failed_labels
+                                    if not label.startswith("T=")]
+    merged["decode_failed_details"] = failed
+    merged["rendered_count"] = int(render_result.get("rendered_count") or 0)
+    return merged
 
 
 def build_video_contact_sheet(video_path: Path, *,
@@ -660,18 +711,21 @@ def build_video_contact_sheet(video_path: Path, *,
         first_frame_path / last_frame_path: 本镜输入首/尾帧（存在才加 REF_FF /
             REF_LF 格）；first_only/reference/text 可不传。
         ratios: 时间点比例（默认 T=15%/50%/85%）。
-        coverage_out: 可选 dict；返回前填入实际抽帧覆盖
+        coverage_out: 可选 dict；返回前填入实际覆盖事实——抽帧层
             （``required_points`` / ``extracted_points`` / ``missing_points`` /
-            参考帧可用性）。调用方（QC 入口）据此判断必需时间点是否齐全。
+            参考帧可用性）与解码渲染层（``rendered_points`` /
+            ``decode_failed_points`` / ``decode_failed_refs`` /
+            ``decode_failed_details`` / ``rendered_count``）。调用方（QC 入口）
+            必须按**实际解码入图**的必需时间点判断证据是否齐全。
 
     Returns:
         拼图临时文件路径（调用方负责 ``unlink``；本模块的
         :func:`qc_video_contact_sheet_result` 在 finally 清理）。
 
     Raises:
-        RuntimeError: ffmpeg/Pillow 不可用，或三帧全部抽帧失败（**不返回空图
-        冒充成功**）。单张参考图坏只丢对应格子；单个时间点缺失不抛错，但会写进
-        ``coverage_out`` 由调用方判"未验证"。
+        RuntimeError: ffmpeg/Pillow 不可用、三帧全部抽帧失败，或**格子全部不可
+        解码**（不返回空图冒充成功）。单张参考图/单个时间点坏只丢对应格子，但
+        解码失败会记入 ``coverage_out``，由调用方判"未验证"。
 
     复用 :func:`_find_ffmpeg` 与 :func:`_extract_frame`（不重复实现工具定位/
     时长探测）；抽帧目录与输出图都落在系统临时目录，不写生产 ``output/``。
@@ -700,10 +754,11 @@ def build_video_contact_sheet(video_path: Path, *,
         with tempfile.TemporaryDirectory(prefix="video_qc_sheet_frames_") as frames_td:
             extracted, missing = _extract_contact_sheet_point_frames(
                 video_path, Path(frames_td), ratios)
+            coverage = _contact_sheet_coverage(
+                ratios, extracted, missing,
+                has_first_ref=has_first_ref, has_last_ref=has_last_ref)
             if coverage_out is not None:
-                coverage_out.update(_contact_sheet_coverage(
-                    ratios, extracted, missing,
-                    has_first_ref=has_first_ref, has_last_ref=has_last_ref))
+                coverage_out.update(coverage)
             if not extracted:
                 raise RuntimeError("抽帧全部失败（ffmpeg/媒体不可用）")
             entries: list[tuple[str, Path]] = []
@@ -712,7 +767,17 @@ def build_video_contact_sheet(video_path: Path, *,
             entries.extend(extracted)
             if "REF_LF" in labels:
                 entries.append(("REF_LF", last_ref))
-            _compose_contact_sheet(entries, sheet_path)
+            render_result: dict | None = None
+            try:
+                render_result = _compose_contact_sheet(entries, sheet_path)
+            except _ContactSheetComposeError as exc:
+                render_result = exc.render_result
+                raise
+            finally:
+                # 无论成败都把实际解码结果并入覆盖（全不可解码时也要暴露坏标签）
+                coverage = _contact_sheet_render_coverage(coverage, render_result)
+                if coverage_out is not None:
+                    coverage_out.update(coverage)
         return sheet_path
     except Exception:
         sheet_path.unlink(missing_ok=True)
@@ -754,9 +819,10 @@ class VideoQcResult:
     frames_checked: list = field(default_factory=list)
     issues: list = field(default_factory=list)
     reason: str | None = None
-    #: Q06 审阅 P2：抽帧覆盖事实（必需时间点/实到/缺失/参考帧可用性）。
-    #: contact_sheet 模式下 `frames_checked` 只列**实到**的时间点，缺失必需点必须
-    #: 返回 unverified —— 只看到开头不能当"全时间轴内容合格"。
+    #: Q06 审阅 P2 + C1：抽帧/解码覆盖事实（必需时间点/实到/缺失/实际渲染/
+    #: 解码失败/参考帧可用性）。contact_sheet 模式下 `frames_checked` 只列**真正
+    #: 解码入图**的时间点，必需点缺失或解码失败都必须返回 unverified——
+    #: 只看到开头（或只看到坏字节）不能当"全时间轴内容合格"。
     coverage: dict = field(default_factory=dict)
 
     def passed(self) -> bool:
@@ -1027,6 +1093,10 @@ def qc_video_contact_sheet_result(video_path: Path, shot_idx: int, *,
     - **必需时间点帧缺失**（如只有 T=15% 抽成功、T=50%/85% 失败）⇒
       ``STATUS_UNVERIFIED`` + ``measured=False`` 并记录 ``coverage``——只看到
       开头不能当"全时间轴内容合格"（Q06 审阅 P2）；缺失时**不发 VLM**；
+    - **必需时间点帧解码失败**（帧文件存在但 Pillow 无法解码，未真正入拼图）⇒
+      同"缺失"口径：``STATUS_UNVERIFIED`` + ``measured=False``，``coverage``
+      暴露 ``decode_failed_points`` 且 reason 列明坏标签；同样**不发 VLM**。
+      首尾参考帧解码失败按既有契约仍非致命（只记 ``decode_failed_refs``）；
     - ffmpeg/Pillow 不可用 ⇒ ``STATUS_UNAVAILABLE``，拼图/抽帧全部失败、VLM
       异常、非法 JSON/字段缺失 ⇒ ``STATUS_UNVERIFIED``，二者 ``measured=False``
       ——**绝不冒充通过**（消费方只有 ``measured=True`` 且 ``STATUS_CLEAN`` 才可
@@ -1049,21 +1119,33 @@ def qc_video_contact_sheet_result(video_path: Path, shot_idx: int, *,
             video_path, first_frame_path=first_ref, last_frame_path=last_ref,
             coverage_out=coverage)
     except Exception as exc:  # noqa: BLE001 - 抽帧/拼图失败=未验证，不误杀
+        failed_points = list(coverage.get("decode_failed_points") or [])
+        reason = "contact sheet 生成失败（未验证）: %s" % exc
+        if failed_points:
+            reason += "（解码失败时间点 %s）" % ", ".join(failed_points)
         return VideoQcResult(STATUS_UNVERIFIED, measured=False,
-                             coverage=dict(coverage),
-                             reason="contact sheet 生成失败（未验证）: %s" % exc)
+                             coverage=dict(coverage), reason=reason)
     try:
         missing_points = list(coverage.get("missing_points") or [])
-        if missing_points:
-            # Q06 审阅 P2：必需时间点缺失 = 证据覆盖不足。只报未验证并记录覆盖，
-            # 绝不把"只看到片头一帧"当成内容合格；也不为此花一次 VLM 调用。
+        decode_failed_points = list(coverage.get("decode_failed_points") or [])
+        if missing_points or decode_failed_points:
+            # Q06 审阅 P2 + C1：必需时间点**没抽到**或**抽到但解码失败**都属证据
+            # 覆盖不足——只看到片头、或看到的只是坏字节，都不能当"全时间轴内容
+            # 合格"；两者都只报未验证并记录覆盖，不为此花一次 VLM 调用。
+            rendered_points = list(coverage.get("rendered_points") or [])
+            problems: list[str] = []
+            if missing_points:
+                problems.append("缺少必需时间点帧 %s" % ", ".join(missing_points))
+            if decode_failed_points:
+                problems.append("必需时间点解码失败 %s（坏图未入拼图）"
+                                % ", ".join(decode_failed_points))
             return VideoQcResult(
                 STATUS_UNVERIFIED, measured=False,
-                frames_checked=list(coverage.get("extracted_points") or []),
+                frames_checked=rendered_points,
                 coverage=dict(coverage),
-                reason=("contact sheet 缺少必需时间点帧 %s（已抽到 %s）——未验证"
-                        % (", ".join(missing_points),
-                           ",".join(coverage.get("extracted_points") or []) or "无")))
+                reason=("contact sheet %s（已渲染 %s）——未验证"
+                        % ("；".join(problems),
+                           ",".join(rendered_points) or "无")))
         prompt = build_contact_sheet_prompt(
             shot, characters,
             has_first_ref=bool(first_ref and first_ref.is_file()),
@@ -1089,8 +1171,9 @@ def qc_video_contact_sheet_result(video_path: Path, shot_idx: int, *,
                            "code": _CONTACT_SHEET_ISSUE_CODES[item],
                            "severity": "critical",
                            "message": entry["reason"] or label})
-        frames_checked = (list(coverage.get("extracted_points") or [])
-                          + ["contact_sheet"])
+        rendered_points = list(coverage.get("rendered_points")
+                               or coverage.get("extracted_points") or [])
+        frames_checked = rendered_points + ["contact_sheet"]
         if issues:
             return VideoQcResult(STATUS_CRITICAL, measured=True,
                                  frames_checked=frames_checked, issues=issues,
