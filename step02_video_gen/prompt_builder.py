@@ -1306,11 +1306,46 @@ _ATMOSPHERE_TYPE_HINTS = (
 )
 
 
+#: 非真人画风的精简提示**画风锁**：跟随当前 `VIDEO_STYLE`；`gufeng`（真人画风）不注入，
+#: 保证默认画风零变化。只描述"这张片子该是什么质感"，不写具体作品名。
+_CONCISE_STYLE_LOCK = "全程严格保持{phrase}，严禁转为写实真人。"
+#: 特定画风的首短语（其余画风由预设首句派生，不把 a 画风的话写进 b 画风）。
+_CONCISE_STYLE_PHRASES = {"anime": "高清国漫二次元2D线条与动画质感"}
+#: 写实氛围词：非真人画风的提示里不得出现（会与画风锁互相拉扯、把画面推向实拍）。
+REALISTIC_ATMOSPHERE_TERMS = ("电影", "实拍", "颗粒感")
+
+
+def _concise_style_lock(profile=None) -> str:
+    """Seedance 精简提示顶部的画风锁；`gufeng`（真人画风）返回空串（零变化）."""
+    if profile is None:
+        from shared.style_prefix import style_profile
+        profile = style_profile()
+    if profile.name == "gufeng":
+        return ""
+    phrase = _CONCISE_STYLE_PHRASES.get(profile.name)
+    if not phrase:
+        phrase = re.sub(r"(画风|风格)$", "", profile.head).strip() or profile.label
+    return _CONCISE_STYLE_LOCK.format(phrase=phrase)
+
+
+def _strip_realistic_atmosphere(text: str) -> str:
+    """去掉写实氛围词（电影/实拍/颗粒感）及悬空分隔符；无该词的句子原样返回."""
+    out = str(text or "")
+    for term in REALISTIC_ATMOSPHERE_TERMS:
+        out = re.sub(re.escape(term) + r"[、，,：:]?\s*", "", out)
+    out = re.sub(r"([、，,])\s*\1+", r"\1", out)
+    out = re.sub(r"[、，,]\s*(?=[。；;]|$)", "", out)
+    out = re.sub(r"[：:]\s*(?=[。；;]|$)", "", out)
+    return out.strip()
+
+
 def _build_atmosphere_enrichment(shot: dict) -> str:
     """按镜头类型线索注入氛围/情绪自然语言；无类型线索返回空串.
 
     只读 shot 字段（不依赖 script），保证运行时 prompt、质量报告和缓存哈希
-    看到的是同一份输入。
+    看到的是同一份输入。**非真人画风**下过滤掉写实氛围词（电影/实拍/颗粒感）：
+    画风锁要求"保持二维/绘画质感"，再注入"电影颗粒感"会互相拉扯、把画面推向实拍。
+    `gufeng`（真人画风）不过滤，保持原口径零变化。
     """
     probe = " ".join(str(shot.get(k) or "")
                      for k in ("genre", "atmosphere", "emotion", "color_tone"))
@@ -1318,6 +1353,10 @@ def _build_atmosphere_enrichment(shot: dict) -> str:
         return ""
     for keys, phrase in _ATMOSPHERE_TYPE_HINTS:
         if any(k in probe for k in keys):
+            if _concise_style_lock():
+                phrase = _strip_realistic_atmosphere(phrase)
+                if not phrase:
+                    return ""
             return (f"【氛围】{phrase}，情绪用可观察的面部与肢体细节表现"
                     f"（眼神、嘴角、呼吸、手指），不用抽象形容词。")
     return ""
@@ -1341,7 +1380,14 @@ def _build_seedance_concise_prompt(shot: dict, characters: list | None = None) -
     volcengine provider 仍保留 _seedance_compress_prompt 作兜底——精简后
     仍超 500 字符的极端 case 由它按权重删低权重段。
     """
-    parts = ["画面无任何字幕、文字、水印、logo、图标；禁止在画面中叠加文字。"]
+    # 非真人画风：**顶部**先锁画风（`gufeng` 不注入，默认画风零变化）。
+    # 精简路径原本删掉了完整路径的风格收束段，画风全靠首帧图承载——实测会漂成
+    # 实拍真人，所以非真人画风必须把"保持二维/绘画质感、禁止转真人"写进提示。
+    parts = []
+    _lock = _concise_style_lock()
+    if _lock:
+        parts.append(_lock)
+    parts.append("画面无任何字幕、文字、水印、logo、图标；禁止在画面中叠加文字。")
     # S02：系统运镜段由 provider 统一组装（shared.video_prompt_system），
     # 这里不再注入，避免“文本一处 + provider 一处”的重复。
     _chars = characters if isinstance(characters, list) else []
