@@ -123,3 +123,25 @@ def _run_short(path: Path) -> None:
                     "color=c=black:s=320x240:r=24:d=1.0",
                     "-c:v", "libx264", "-pix_fmt", "yuv420p", str(path)],
                    check=True)
+
+
+def test_one_frame_float_residue_is_within_tolerance_not_long(tmp_path):
+    """145 帧 / 24fps 与 6.0s 的差值仅含浮点尾差时，按 1 帧容差判通过（不误报超长）。"""
+    timeline, _ = build_sample_timeline(tmp_path / "sample")
+    body = sum(c.duration_sec for c in timeline.clips if c.kind == "shot")
+    acceptance = build_timeline_acceptance(
+        timeline, expected_body_sec=body - 1.0 / 24, expected_hook_sec=2.0)
+    assert "timeline_duration_long" not in acceptance["codes"]
+
+
+def test_per_clip_rounding_accumulates_but_real_excess_is_still_long(tmp_path):
+    """两段镜头各自取整 1 帧，整体容差 = 段数 × 1 帧：2 帧合规，超出段数容差的偏差仍报超长。"""
+    timeline, _ = build_sample_timeline(tmp_path / "sample")
+    body = sum(c.duration_sec for c in timeline.clips if c.kind == "shot")
+    assert sum(1 for c in timeline.clips if c.kind == "shot") == 2
+    ok_case = build_timeline_acceptance(
+        timeline, expected_body_sec=body - 2.0 / 24, expected_hook_sec=2.0)
+    assert "timeline_duration_long" not in ok_case["codes"]
+    bad_case = build_timeline_acceptance(
+        timeline, expected_body_sec=body - 3.0 / 24, expected_hook_sec=2.0)
+    assert "timeline_duration_long" in bad_case["codes"]

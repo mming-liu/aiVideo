@@ -750,6 +750,10 @@ def build_timeline_acceptance(timeline: MergeTimeline, *,
     fps = max(1, int(timeline.fps))
     tolerance = (1.0 / fps if duration_tolerance_sec is None
                  else float(duration_tolerance_sec))
+    # 每段视频按整帧取整，各自最多 1 帧误差：正片整体容差随镜头段数累加（单段仍为 1 帧）。
+    n_shot_clips = sum(1 for c in timeline.clips if c.kind == "shot")
+    body_tolerance = (tolerance * max(1, n_shot_clips) if duration_tolerance_sec is None
+                      else tolerance)
     windows = timeline.windows
     total = timeline.total_duration_sec
     issues: list[dict] = []
@@ -875,7 +879,7 @@ def build_timeline_acceptance(timeline: MergeTimeline, *,
         # 浮点边界：145 帧 / 24fps 的 6.0417s 相对 6.0s 的差值比 1 帧容差多出 ~3e-16，
         # 按纯浮点误差处理（1 帧语义不变），不放宽为真实超长/超短。
         _eps = 1e-6
-        if delta < -(tolerance + _eps):
+        if delta < -(body_tolerance + _eps):
             duration["shortfall_sec"] = round(-delta, 6)
             issues.append({
                 "code": "timeline_duration_short", "path": "timeline.body",
@@ -886,7 +890,7 @@ def build_timeline_acceptance(timeline: MergeTimeline, *,
                     {"clip_index": i, "shot_index": c.shot_index,
                      "duration_sec": round(c.duration_sec, 6)}
                     for i, c in enumerate(timeline.clips) if c.kind == "shot"]})
-        elif delta > tolerance + _eps:
+        elif delta > body_tolerance + _eps:
             duration["excess_sec"] = round(delta, 6)
             issues.append({
                 "code": "timeline_duration_long", "path": "timeline.body",
