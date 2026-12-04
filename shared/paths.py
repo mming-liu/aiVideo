@@ -17,6 +17,7 @@
 - NOVEL_NAME 为空时退化为无小说层；BOOK_NAME 为空时目录为 part_01
 - 各模块一律 from shared.paths import ...，禁止自行拼接路径
 """
+import datetime as _dt
 import hashlib
 import os
 from pathlib import Path
@@ -167,7 +168,7 @@ def step01_log_file(chapter: int | None = None) -> Path:
     raw = os.getenv("STEP01_LOG_PATH", "").strip()
     if raw:
         return Path(raw)
-    return chapter_dir(chapter) / "step01.log"
+    return chapter_logs_dir(chapter) / "step01.log"
 
 
 def audio_dir(chapter: int | None = None) -> Path:
@@ -428,7 +429,8 @@ def execution_log_file(stage: str, context=None, chapter: int | None = None) -> 
 
     ``context`` 需要提供 ``log_dir``（优先）或 ``attempt_dir``；两者都没有即视为
     调用错误（**不**静默回退到生产日志——那正是 09-26 事故的形态）。
-    生产分支保持与各 main 既有 ``<chapter>/<stage>.log`` 完全一致。
+    生产分支默认与各 main 既有 ``<chapter>/<stage>.log`` 一致；设置
+    ``OUTPUT_LOGS_SUBDIR=1`` 时收敛到 ``<chapter>/logs/<stage>.log``。
     """
     if context is not None:
         log_dir = getattr(context, "log_dir", None) or getattr(context, "attempt_dir", None)
@@ -438,7 +440,138 @@ def execution_log_file(stage: str, context=None, chapter: int | None = None) -> 
                 "拒绝回退到生产日志路径"
             )
         return Path(log_dir) / f"{stage}.log"
-    return chapter_dir(chapter) / f"{stage}.log"
+    return chapter_logs_dir(chapter) / f"{stage}.log"
+
+
+# ---- 区 B（output/_work）与分层日志/缓存/未来全生命周期路径单源（G5） --------
+
+WORK_DIRNAME = "_work"
+LOGS_SUBDIR_NAME = "logs"
+CACHE_SUBDIR_NAME = "cache"
+OUTPUT_LOGS_SUBDIR_ENV = "OUTPUT_LOGS_SUBDIR"
+
+
+def _validate_work_segment(value: str, label: str) -> str:
+    """校验单段目录/标签名，拒绝空串与路径穿越片段（`.` / `..` / 分隔符）."""
+    seg = str(value or "").strip()
+    if not seg or len(seg) > 128:
+        raise ValueError(f"{label} 长度非法（1..128）: {value!r}")
+    if seg in (".", "..") or seg.startswith(".") or ".." in seg:
+        raise ValueError(f"{label} 含非法路径段: {value!r}")
+    if any(ch in seg for ch in ("/", "\\", "\x00", ":")):
+        raise ValueError(f"{label} 含非法路径分隔符: {value!r}")
+    return seg
+
+
+def _use_logs_subdir() -> bool:
+    return os.getenv(OUTPUT_LOGS_SUBDIR_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def work_root(base: Path | None = None) -> Path:
+    """区 B 统一临时/实验/备份产物根：``<OUTPUT_BASE>/_work``."""
+    return (Path(base) if base is not None else _output_base()) / WORK_DIRNAME
+
+
+def is_novel_dir(path: Path) -> bool:
+    """合法小说目录：含 `global/` 或 `part_*/` 子目录。不以当前 `NOVEL_NAME` 为唯一合法作品."""
+    if not path.is_dir():
+        return False
+    try:
+        if (path / "global").is_dir():
+            return True
+        return any(c.is_dir() and c.name.startswith("part_") for c in path.iterdir())
+    except OSError:
+        # ACL 拒绝等不可读目录：不能判为小说目录，交给合规检查记为违规
+        return False
+
+
+def audition_dir(voice_id: str | None = None) -> Path:
+    """音色试听目录单源：``output/_work/auditions[/<voice_id>]``."""
+    base = work_root() / "auditions"
+    if voice_id is None:
+        return base
+    return base / _validate_work_segment(voice_id, "voice_id")
+
+
+def backup_dir(tag: str, *, timestamp: str | None = None) -> Path:
+    """隔离备份目录单源：``output/_work/backups/<YYYYMMDD_HHMMSS>_<tag>``."""
+    safe_tag = _validate_work_segment(tag, "tag")
+    ts = (
+        _validate_work_segment(timestamp, "timestamp")
+        if timestamp is not None
+        else _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+    )
+    return work_root() / "backups" / f"{ts}_{safe_tag}"
+
+
+def candidate_dir(exp_id: str, chapter: int | None = None, book: int | None = None) -> Path:
+    """隔离候选与实验目录单源：``output/_work/candidates/<novel>/<part>/<chapter>/<exp_id>``."""
+    eid = validate_experiment_id(exp_id)
+    return work_root() / "candidates" / chapter_relpath(chapter, book) / eid
+
+
+def debug_dir(topic: str | None = None) -> Path:
+    """人工审看调试报告目录单源：``output/_work/debug[/<topic>]``."""
+    base = work_root() / "debug"
+    if topic is None:
+        return base
+    return base / _validate_work_segment(topic, "topic")
+
+
+def _resolve_chapter_dir(chapter: int | None = None, book: int | None = None) -> Path:
+    if book is not None:
+        return chapter_dir(chapter, book)
+    if chapter is not None:
+        return chapter_dir(chapter)
+    return chapter_dir()
+
+
+def chapter_logs_dir(chapter: int | None = None, book: int | None = None) -> Path:
+    """章内日志目录：``OUTPUT_LOGS_SUBDIR=1`` 时返回 ``chapter_NNN/logs``，否则兼容返回 ``chapter_NNN``."""
+    ch_dir = _resolve_chapter_dir(chapter, book)
+    return (ch_dir / LOGS_SUBDIR_NAME) if _use_logs_subdir() else ch_dir
+
+
+def chapter_local_cache_dir(chapter: int | None = None, book: int | None = None) -> Path:
+    """章内大纲缓存目录：``OUTPUT_LOGS_SUBDIR=1`` 时返回 ``chapter_NNN/cache``，否则兼容返回 ``chapter_NNN``."""
+    ch_dir = _resolve_chapter_dir(chapter, book)
+    return (ch_dir / CACHE_SUBDIR_NAME) if _use_logs_subdir() else ch_dir
+
+
+def resolve_log_read_path(filename: str, chapter: int | None = None, book: int | None = None) -> Path:
+    """兼容读取日志路径：优先读 ``chapter_NNN/logs/<name>``，若不存在则回退旧位置 ``chapter_NNN/<name>``."""
+    safe_name = _validate_work_segment(filename, "filename")
+    ch_dir = _resolve_chapter_dir(chapter, book)
+    new_path = ch_dir / LOGS_SUBDIR_NAME / safe_name
+    if new_path.is_file():
+        return new_path
+    old_path = ch_dir / safe_name
+    if old_path.is_file():
+        return old_path
+    return chapter_logs_dir(chapter, book) / safe_name
+
+
+def global_fonts_dir() -> Path:
+    """全书随项目打包字体库目录（惰性创建）：``<global_dir>/fonts``."""
+    return global_dir() / "fonts"
+
+
+def global_bgm_dir() -> Path:
+    """全书 BGM 曲库目录（惰性创建）：``<global_dir>/bgm_bank``."""
+    return global_dir() / "bgm_bank"
+
+
+def global_sfx_dir() -> Path:
+    """全书环境音/音效库目录（惰性创建）：``<global_dir>/sfx_bank``."""
+    return global_dir() / "sfx_bank"
+
+
+def releases_dir(release_tag: str | None = None) -> Path:
+    """成片终版发布目录（与工作态 ``chapter_NNN`` 隔离，惰性创建）：``<novel_dir>/releases[/<tag>]``."""
+    base = novel_dir() / "releases"
+    if release_tag is None:
+        return base
+    return base / _validate_work_segment(release_tag, "release_tag")
 
 
 def objects_bank_dir() -> Path:
@@ -465,6 +598,7 @@ def props_bank_dir() -> Path:
 
 
 def chapter_cache_dir() -> Path:
+    """全书跨章原文/大纲提取缓存（``global/chapter_cache``）；章级缓存见 ``chapter_local_cache_dir``."""
     return global_dir() / "chapter_cache"
 
 

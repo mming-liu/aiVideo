@@ -29,9 +29,18 @@ if str(_ROOT) not in sys.path:
 
 from shared.json_io import ReportWriter, StandardCliTool  # noqa: E402
 from shared.test_scratch import (  # noqa: E402
+    DEFAULT_OVERSIZED_LOG_BYTES,
+    DEFAULT_STALE_LOCK_HOURS,
     DEFAULT_T2_TTL_HOURS,
+    IntegrityGuard,
+    apply_output_migration,
+    audit_output_layout,
+    build_cleanup_manifest,
     check_repo_hygiene,
     discover_workspace_candidates,
+    plan_output_migration,
+    prune_work_dir,
+    resolve_protected_spec,
 )
 
 #: 膨胀源分类（B1–B5）——路径前缀/片段 → 类别。
@@ -404,6 +413,80 @@ def _hygiene_markdown(report: dict) -> str:
     return "\n".join(lines)
 
 
+def _output_audit_markdown(report: dict) -> str:
+    lines = [
+        "# output/ 目录合规审计（只读）",
+        "",
+        "- 输出根：`%s`" % report.get("output_base"),
+        "- 结论：**%s**（违规数：%d）" % ("PASS" if report.get("ok") else "FAIL",
+                                            int(report.get("violation_count") or 0)),
+        "",
+    ]
+    rows = [
+        (v["kind"], v["relpath"], _human(int(v["size_bytes"])), v["detail"])
+        for v in (report.get("violations") or [])
+    ]
+    if rows:
+        lines += ReportWriter.markdown_table(("类别", "相对路径", "体积", "说明"), rows,
+                                             align=("---", "---", "---:", "---"))
+    else:
+        lines.append("未发现违规条目。")
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _output_migrate_markdown(report: dict) -> str:
+    lines = [
+        "# output/ 越界产物迁移%s" % ("回执" if report.get("applied") else "清单（dry-run）"),
+        "",
+        "- 输出根：`%s`" % report.get("output_base"),
+        "- 目标区：`%s`" % report.get("work_dir"),
+        "- 迁移项数：%d（总文件 %d，总计 %s）" % (
+            int(report.get("move_count") or 0),
+            int(report.get("total_files") or sum(r.get("files", 0) for r in (report.get("results") or []))),
+            _human(int(report.get("total_bytes") or sum(r.get("size_bytes", 0) for r in (report.get("results") or [])))),
+        ),
+        "",
+    ]
+    entries = report.get("results") if report.get("applied") else report.get("moves")
+    rows = [
+        (e.get("status") or e.get("kind"), e["src"], e["dst"], _human(int(e.get("size_bytes") or 0)))
+        for e in (entries or [])
+    ]
+    if rows:
+        lines += ReportWriter.markdown_table(("状态/类别", "源路径", "目标路径", "体积"), rows,
+                                             align=("---", "---", "---", "---:"))
+    if report.get("receipt_path"):
+        lines += ["", "- 迁移回执：`%s`" % report["receipt_path"]]
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _output_prune_markdown(report: dict) -> str:
+    lines = [
+        "# output/_work/ 超龄清理%s" % ("结果" if report.get("applied") else "预演（dry-run）"),
+        "",
+        "- 目录：`%s`" % report.get("work_dir"),
+        "- 过期阈值：%d 天" % int(report.get("older_than_days") or 14),
+        "- 候选：%d（%s）| 受保护跳过：%d | 已清理：%d" % (
+            int(report.get("candidate_count") or 0),
+            _human(int(report.get("candidate_bytes") or 0)),
+            int(report.get("protected_count") or 0),
+            int(report.get("removed_count") or 0),
+        ),
+        "",
+    ]
+    rows = [
+        (c["relpath"], "%.1f d" % float(c["age_days"]), _human(int(c["size_bytes"])), c["files"])
+        for c in (report.get("candidates") or [])
+    ]
+    if rows:
+        lines += ReportWriter.markdown_table(("相对路径", "账龄", "体积", "文件数"), rows,
+                                             align=("---", "---:", "---:", "---:"))
+    lines.append("")
+    return "\n".join(lines)
+
+
 def _run_gates(root: Path, *, max_tools_py: int, max_docs_root_md: int,
                stale_days: int, core_limit_mb: float) -> dict:
     """汇总验证门禁组：仓库卫生 + 水位巡检 + ruff_gate（只读）."""
@@ -447,6 +530,27 @@ def _build_cli() -> StandardCliTool:
                     help="H2 防文件膨胀与卫生硬门禁（只读；违规退出码 1）")
     ap.add_argument("--gates", action="store_true",
                     help="汇总运行卫生/水位/ruff 门禁（只读）")
+    ap.add_argument("--output-audit", action="store_true",
+                    help="G5 只读审计 output/ 目录合规性（5 类违规）")
+    ap.add_argument("--output-migrate", action="store_true",
+                    help="G5 把越界散落目录迁入 output/_work/（默认 dry-run，--apply 执行）")
+    ap.add_argument("--output-prune", action="store_true",
+                    help="G5 清理 output/_work/ 超龄且无 accepted.json 保护标记的条目（默认 dry-run）")
+    ap.add_argument("--output-base", default=None,
+                    help="显式指定 output 根目录（默认读取 .env.content / <root>/output）")
+    ap.add_argument("--apply", action="store_true",
+                    help="在 output-migrate / output-prune 下显式确认写入磁盘")
+    ap.add_argument("--on-conflict", choices=("error", "suffix"), default="error",
+                    help="output-migrate 目标已存在时的处理：error（报错不覆盖）或 suffix（追加唯一后缀）")
+    ap.add_argument("--older-than-days", type=int, default=14,
+                    help="output-prune 的过期天数阈值（默认 14）")
+    ap.add_argument("--permanent", action="store_true",
+                    help="output-prune 时直接删除而非移入回收站（默认移入回收站）")
+    ap.add_argument("--oversized-log-mb", type=float,
+                    default=DEFAULT_OVERSIZED_LOG_BYTES / (1024 * 1024),
+                    help="output-audit 日志体积上限（MB，默认 10）")
+    ap.add_argument("--stale-lock-hours", type=float, default=DEFAULT_STALE_LOCK_HOURS,
+                    help="output-audit 残留 .lock 文件超时小时数（默认 24）")
     ap.add_argument("--stale-days", type=int, default=STALE_DAYS,
                     help="`.tmp/` 子目录超过多少天算过期（默认 %d）" % STALE_DAYS)
     ap.add_argument("--core-limit-mb", type=float, default=CORE_RED_LINE_MB,
@@ -456,7 +560,11 @@ def _build_cli() -> StandardCliTool:
     ap.add_argument("--exclude-root", action="append", default=None,
                     help="盘点时排除的受保护目录/活动 worktree（可重复）")
     ap.add_argument("--include-system-temp", action="store_true",
-                    help="同时盘点系统 %%TEMP%%/pytest-of-<user>")
+                    help="同时盘点系统 %%TEMP%% 下的 pytest-of-<user> 与项目遗留调试脚本/目录")
+    ap.add_argument("--manifest-out", default=None,
+                    help="discover 模式下同步冻结 workspace.cleanup/1 清单到指定 JSON 路径")
+    ap.add_argument("--t3-approve-file", default=None,
+                    help="discover --manifest-out 时人工批准的 T3 relpath 列表 JSON 文件")
     ap.add_argument("--max-tools-py", type=int, default=55,
                     help="tools/ 顶层 .py 棘轮上限（默认 55）")
     ap.add_argument("--max-docs-root-md", type=int, default=1,
@@ -472,6 +580,9 @@ _SUBCOMMAND_ALIASES = {
     "discover": ["--discover-temp"],
     "hygiene": ["--check-hygiene"],
     "gates": ["--gates"],
+    "output-audit": ["--output-audit"],
+    "output-migrate": ["--output-migrate"],
+    "output-prune": ["--output-prune"],
 }
 
 
@@ -496,9 +607,69 @@ def main(argv: list[str] | None = None) -> int:
             exclude_roots=args.exclude_root,
             include_system_pytest_tmp=bool(args.include_system_temp),
         )
+        if args.manifest_out and not dry_run:
+            from tools.cleanup_test_artifacts import _load_t3_approvals
+            spec = resolve_protected_spec(root, exclude_roots=args.exclude_root)
+            snap_targets = [
+                p for p in spec["protected_paths"]
+                if p.name in (".env", ".env.content", "KICKOFF.json", "output")
+                or p.name.startswith(".env.keys")
+                or p == spec["output_base"]
+            ]
+            prot_snap = IntegrityGuard.snapshot(snap_targets, base_root=root)
+            try:
+                approved_t3 = _load_t3_approvals(args.t3_approve_file)
+                manifest = build_cleanup_manifest(
+                    report, allow_tiers=("T1", "T2"),
+                    approved_t3_relpaths=approved_t3,
+                    protection_snapshot=prot_snap,
+                    action="recycle",
+                )
+            except ValueError as exc:
+                sys.stderr.write("拒绝冻结清单：%s\n" % exc)
+                return StandardCliTool.EXIT_USAGE_OR_ERROR
+            ReportWriter.write_json(args.manifest_out, manifest)
+            report["manifest_out"] = str(args.manifest_out)
+            report["manifest_sha256"] = manifest["manifest_sha256"]
         ReportWriter.emit(report, fmt=fmt, markdown_fn=_discovery_markdown,
                           output_path=args.output, dry_run=dry_run)
         return 0
+
+    if args.output_audit:
+        report = audit_output_layout(
+            root,
+            output_base=args.output_base,
+            oversized_log_bytes=int(float(args.oversized_log_mb) * 1024 * 1024),
+            stale_lock_hours=float(args.stale_lock_hours),
+        )
+        ReportWriter.emit(report, fmt=fmt, markdown_fn=_output_audit_markdown,
+                          output_path=args.output, dry_run=dry_run)
+        return 0 if report["ok"] else 1
+
+    if args.output_migrate:
+        plan = plan_output_migration(
+            root,
+            output_base=args.output_base,
+            oversized_log_bytes=int(float(args.oversized_log_mb) * 1024 * 1024),
+        )
+        do_apply = bool(args.apply and not dry_run)
+        report = apply_output_migration(plan, apply=do_apply, on_conflict=args.on_conflict)
+        ReportWriter.emit(report, fmt=fmt, markdown_fn=_output_migrate_markdown,
+                          output_path=args.output, dry_run=dry_run)
+        return 0 if report.get("ok", True) else 1
+
+    if args.output_prune:
+        do_apply = bool(args.apply and not dry_run)
+        report = prune_work_dir(
+            root,
+            output_base=args.output_base,
+            older_than_days=max(0, int(args.older_than_days)),
+            apply=do_apply,
+            permanent=bool(args.permanent),
+        )
+        ReportWriter.emit(report, fmt=fmt, markdown_fn=_output_prune_markdown,
+                          output_path=args.output, dry_run=dry_run)
+        return 0 if report.get("ok", True) else 1
 
     if args.check_hygiene:
         report = check_repo_hygiene(

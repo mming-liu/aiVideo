@@ -14,7 +14,7 @@
 | 统一 CLI 与原子报告写盘骨架 | [shared/json_io.py](../../shared/json_io.py) | `StandardCliTool`、`ReportWriter`（JSON/Markdown 渲染与 dry-run 零写入）、`atomic_dump_json` / `atomic_write_text`（同卷 `.tmp` 原子替换，不迁入统一临时根）、`safe_read_json` / `safe_read_jsonl`（损坏行容错） |
 | 探针隔离与进程外传输阻断 | [tools/probe_isolation.py](../../tools/probe_isolation.py) | `isolated_probe`、`block_external_transport`、正式产物摘要核验；协同 [tests/conftest.py](../../tests/conftest.py) 在 `pytest_configure` 初始化期即阻断非回环连接（零豁免文件） |
 | 受控测试夹具与传输替身工厂 | [tests/support/factory.py](../../tests/support/factory.py) | `ControlledTestFactory`（匿名最小剧本、隔离章节目录、合成 PNG/WAV、临时资产库、socket 受控替身）；由 [tools/run_tests_grouped.py](../../tools/run_tests_grouped.py) 排除出收集目标 |
-| 空间盘点、动态发现与防膨胀门禁 CLI | [tools/workspace_size_audit.py](../../tools/workspace_size_audit.py) | 统一子命令 `audit` / `thresholds` / `discover`（`--discover-temp`）/ `hygiene`（`--check-hygiene`）/ `gates` / `cleanup` |
+| 空间盘点、动态发现、output 治理与门禁 CLI | [tools/workspace_size_audit.py](../../tools/workspace_size_audit.py) | 统一子命令 `audit` / `thresholds` / `discover`（`--discover-temp` / `--include-system-temp`）/ `hygiene`（`--check-hygiene`）/ `gates` / `output-audit` / `output-migrate` / `output-prune` / `cleanup` |
 | 安全清理执行 CLI | [tools/cleanup_test_artifacts.py](../../tools/cleanup_test_artifacts.py) | 默认只读干跑；`--manifest-out` 冻结清单；`--apply` **强制绑定** `--manifest` + `--expect-sha256`（禁用旧式无清单 `--apply --permanent`） |
 | 防文件膨胀与卫生门禁回归 | [tests/tools/test_workspace_hygiene.py](../../tests/tools/test_workspace_hygiene.py) | `.gitattributes` LF 规范、`.py` 无 CRLF、`!tests/` 白名单清零、`tools/*.py` 与 `docs/*.md` 棘轮上限、根目录/核心代码目录散落临时文件检测、治理文档断链检测 |
 

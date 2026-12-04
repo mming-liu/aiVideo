@@ -17,11 +17,15 @@
 
 from __future__ import annotations
 
+import os
 import sys
 import threading
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
+
+DEFAULT_MAX_LOG_BYTES = 10 * 1024 * 1024  # 10 MB 单文件轮转上限
+DEFAULT_BACKUP_COUNT = 2                  # 保留 .1 / .2 两个历史轮转文件
 
 
 class TeeLogger:
@@ -41,6 +45,8 @@ class TeeLogger:
         log_path: Path,
         console_level: str = "INFO",
         auto_timestamp: bool = True,
+        max_bytes: int = DEFAULT_MAX_LOG_BYTES,
+        backup_count: int = DEFAULT_BACKUP_COUNT,
     ):
         """初始化日志记录器.
 
@@ -48,10 +54,14 @@ class TeeLogger:
             log_path: 日志文件路径
             console_level: 控制台最低输出级别（默认 INFO）
             auto_timestamp: 是否自动添加时间戳前缀
+            max_bytes: 单日志文件轮转阈值（字节，默认 10 MB；<=0 禁用）
+            backup_count: 保留轮转备份份数（默认 2，即 `.1` / `.2`）
         """
         self.log_path = Path(log_path)
         self.console_level = self._LEVELS.get(console_level.upper(), 30)
         self.auto_timestamp = auto_timestamp
+        self.max_bytes = int(max_bytes)
+        self.backup_count = max(0, int(backup_count))
         self._fp: Optional[object] = None
         # 线程安全锁（v6.65：多候选并行生成时多线程并发写同一日志文件）
         self._lock = threading.Lock()
@@ -66,14 +76,39 @@ class TeeLogger:
         if self._fp is None:
             self._fp = open(str(self.log_path), "a", encoding="utf-8")
 
+    def _is_devnull(self) -> bool:
+        return str(self.log_path).lower() == os.devnull.lower()
+
+    def _rotate_locked(self) -> None:
+        """在持有 `self._lock` 下将当前日志轮转为 `.1` / `.2`."""
+        if self._fp is not None:
+            self._fp.close()
+            self._fp = None
+        for idx in range(self.backup_count, 1, -1):
+            src = Path(f"{self.log_path}.{idx - 1}")
+            dst = Path(f"{self.log_path}.{idx}")
+            if src.is_file():
+                os.replace(src, dst)
+        if self.log_path.is_file():
+            os.replace(self.log_path, Path(f"{self.log_path}.1"))
+
     def _write_file(self, msg: str):
         with self._lock:
             self._open()
             if self.auto_timestamp:
                 ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-                self._fp.write(f"[{ts}] {msg}\n")
+                line = f"[{ts}] {msg}\n"
             else:
-                self._fp.write(f"{msg}\n")
+                line = f"{msg}\n"
+            if self.max_bytes > 0 and self.backup_count > 0 and not self._is_devnull():
+                try:
+                    cur_size = os.fstat(self._fp.fileno()).st_size
+                except OSError:
+                    cur_size = 0
+                if cur_size > 0 and cur_size + len(line.encode("utf-8")) > self.max_bytes:
+                    self._rotate_locked()
+                    self._open()
+            self._fp.write(line)
             self._fp.flush()
 
     def _should_console(self, level: str) -> bool:

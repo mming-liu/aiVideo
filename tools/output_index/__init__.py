@@ -32,12 +32,14 @@ from shared.paths import (  # noqa: E402
     FIRST_FRAME_FILENAME,
     LAST_FRAME_FILENAME,
     SHOT_VIDEO_FILENAME,
+    WORK_DIRNAME,
     _output_base,
+    is_novel_dir,
 )
 
 INDEX_NAME = "INDEX.md"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".mp4"}
-#: output/ 根目录白名单：索引文件与当前小说目录。其余条目一律视为违规（见 docs/repo-hygiene/output-layout.md）。
+#: output/ 根目录白名单：索引文件、_work 统一临时/实验区与合法小说目录。其余条目一律视为违规。
 #: 已登记例外是 G1 裁决保留的存量目录，写明理由，便于之后逐项归档。
 REGISTERED_EXCEPTIONS = {
     "step01_ab": "冻结外部样本（p4_* 工具与文档引用，G1 裁决保留）",
@@ -55,7 +57,7 @@ EXPERIMENT_MARKERS = ("_production", "_enhancement", "snapshots", "_staged")
 def classify(path: Path, novel_root: Path) -> str:
     """按路径片段给出类别。顺序固定：候选/实验 → 全局库 → 派生副本 → 分镜原图。"""
     parts = path.relative_to(novel_root).parts
-    if any(p in EXPERIMENT_MARKERS or p.startswith("_pre_") for p in parts):
+    if any(p in EXPERIMENT_MARKERS or p.startswith(("_pre_", "_candidate_")) for p in parts):
         return "候选/实验"
     if "global" in parts and any(p.endswith("_bank") for p in parts):
         return "原图·全局库"
@@ -66,24 +68,11 @@ def classify(path: Path, novel_root: Path) -> str:
     return "其他"
 
 
-def is_novel_dir(path: Path) -> bool:
-    """合法小说目录：含 `global/` 或 `part_*/` 子目录。不以“当前 NOVEL_NAME”作为唯一合法作品。"""
-    if not path.is_dir():
-        return False
-    try:
-        if (path / "global").is_dir():
-            return True
-        return any(c.is_dir() and c.name.startswith("part_") for c in path.iterdir())
-    except OSError:
-        # ACL 拒绝等不可读目录：不能判为小说目录，交给合规检查记为违规，而不是中断整个索引
-        return False
-
-
 def root_compliance(base: Path) -> tuple[list[str], list[tuple[str, str]]]:
     """返回 (违规根目录条目, [(已登记例外, 理由)])。只读列目录，允许任意数量的合法小说目录。"""
     violations, exceptions = [], []
     for entry in sorted(base.iterdir(), key=lambda p: p.name):
-        if entry.name == INDEX_NAME:
+        if entry.name in (INDEX_NAME, WORK_DIRNAME):
             continue
         if entry.name in REGISTERED_EXCEPTIONS:
             exceptions.append((entry.name, REGISTERED_EXCEPTIONS[entry.name]))

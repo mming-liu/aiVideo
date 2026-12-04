@@ -1262,9 +1262,10 @@ def discover_workspace_candidates(
 
     def _add_item(tier: str, path: Path, *, category: str, reason: str,
                   source: str, info: dict[str, Any] | None = None,
-                  cap: int = _SIZE_SCAN_FILE_CAP) -> None:
+                  cap: int = _SIZE_SCAN_FILE_CAP,
+                  rel_override: str | None = None) -> None:
         meta = info if info is not None else _inspect_entry(path, cap=cap)
-        rel = _rel_posix(path, root_p)
+        rel = rel_override if rel_override is not None else _rel_posix(path, root_p)
         age_hours = round(max(0.0, now_ts - meta["newest_mtime"]) / 3600.0, 2) if meta["newest_mtime"] else 0.0
         items[tier].append({
             "path": str(path.resolve()),
@@ -1397,21 +1398,20 @@ def discover_workspace_candidates(
                 _add_item("T1", fpath, category="regenerable_cache",
                           reason="cache_attribute", source="fs_scan")
 
-    # 3) 可选扫描系统 %TEMP%/pytest-of-<user>
+    # 3) 可选扫描系统 %TEMP%：pytest-of-<user> 与明确归属本项目的临时脚本/目录
     if include_system_pytest_tmp:
-        try:
-            import getpass
-            import tempfile
-            sys_base = Path(tempfile.gettempdir()) / f"pytest-of-{getpass.getuser()}"
-            if sys_base.is_dir():
-                plan = plan_pytest_tmp_reap(sys_base, min_age_sec=ttl_sec,
-                                            keep_latest=DEFAULT_KEEP_LATEST,
-                                            now=now_ts, measure=True)
-                for cand in plan.get("reap") or []:
-                    _add_item("T2", cand.path, category="system_pytest_tmp",
-                              reason="expired_system_pytest_tmp", source="system_temp")
-        except Exception:
-            pass
+        for st_item in discover_system_temp_candidates(
+            t2_ttl_hours=t2_ttl_hours, now=now_ts,
+        ):
+            _add_item(
+                st_item["tier"],
+                Path(st_item["path"]),
+                category=st_item["category"],
+                reason=st_item["reason"],
+                source="system_temp",
+                info=st_item.get("info"),
+                rel_override=st_item["relpath"],
+            )
 
     summary = {}
     for tier in ("T0", "T1", "T2", "T3"):
@@ -1491,6 +1491,7 @@ def build_cleanup_manifest(
             "tier": tier,
             "category": row["category"],
             "reason": row["reason"],
+            "source": str(row.get("source") or ""),
             "is_dir": bool(row["is_dir"]),
             "size_bytes": int(identity["bytes"]),
             "files": int(identity["files"]),
@@ -1656,6 +1657,8 @@ def apply_cleanup_manifest(
             atomic_dump_json(receipt_path, receipt, ensure_ascii=False, indent=2)
 
     permanent = manifest_action in ("permanent", "archive")
+    import tempfile
+    sys_temp_root = Path(tempfile.gettempdir()).resolve()
     zf = zipfile.ZipFile(archive_zip, "a", compression=zipfile.ZIP_DEFLATED) if archive_zip else None
     try:
         for cand in manifest.get("candidates") or []:
@@ -1667,7 +1670,13 @@ def apply_cleanup_manifest(
                 receipt["skipped"] += 1
                 continue
             target = Path(cand["path"])
-            if not _within(target, root_p):
+            is_system_temp = (
+                str(cand.get("source") or "") == "system_temp"
+                and str(cand.get("tier") or "") in ("T2", "T3")
+                and _within(target, sys_temp_root)
+                and target.resolve() != sys_temp_root
+            )
+            if not _within(target, root_p) and not is_system_temp:
                 row = {"id": cid, "path": str(target), "status": "failed",
                        "reason": "outside_manifest_root"}
                 receipt["items"].append(row)
@@ -1691,11 +1700,12 @@ def apply_cleanup_manifest(
                 continue
             if target.exists():
                 # 相对路径从真实删除目标派生，不信任清单字段（清单可能缺失或与 path 不一致）
-                rel = _candidate_relpath(target, root_p)
+                in_repo = _within(target, root_p)
+                rel = _candidate_relpath(target, root_p if in_repo else sys_temp_root)
                 reject_reason = ""
                 if not rel:
                     reject_reason = "candidate_relpath_unresolved"
-                elif any(
+                elif in_repo and any(
                         _norm_rel_for_compare(t) == rel
                         or _norm_rel_for_compare(t).startswith(rel + "/")
                         for t in tracked):
@@ -1758,6 +1768,732 @@ def apply_cleanup_manifest(
 
 _MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 
+SCHEMA_OUTPUT_AUDIT = "workspace.output_audit/1"
+SCHEMA_OUTPUT_MIGRATION = "workspace.output_migration/1"
+SCHEMA_OUTPUT_PRUNE = "workspace.output_prune/1"
+
+DEFAULT_OVERSIZED_LOG_BYTES = 10 * 1024 * 1024
+DEFAULT_STALE_LOCK_HOURS = 24.0
+
+_PROJECT_TEMP_DIR_PREFIXES = ("aiv_", "aivideo_", "step01", "step02", "step03", "step04")
+_PROJECT_TEMP_FILE_PREFIXES = ("aiv_", "aivideo_", "step01", "step02", "step03", "step04")
+_PROJECT_SCRIPT_EXTS = frozenset({".py", ".ps1", ".bat"})
+_PROJECT_TEMP_FILE_EXTS = frozenset({".py", ".ps1", ".bat", ".json", ".log", ".txt", ".wav", ".mp3", ".mp4"})
+_PROJECT_SCRIPT_MARKERS = (
+    "aivideo", "step01", "step02", "step03", "step04",
+    "script_result", "voice_registry", "vimax_working",
+    "shared.paths", "shared.test_scratch",
+)
+
+OUTPUT_REGISTERED_TOP_EXCEPTIONS = frozenset({"step01_ab", "video"})
+OUTPUT_ALLOWED_NOVEL_SUBDIRS = frozenset({"global", "releases"})
+OUTPUT_ALLOWED_CHAPTER_SUBDIRS = frozenset({
+    "audio", "clips", "images", "vimax_working", "stretched",
+    "snapshots", "logs", "cache", "step01_call_bodies",
+    "_resume", "_enhancement", "_production",
+})
+OUTPUT_FORMAL_DIRS = frozenset({
+    "audio", "clips", "images", "vimax_working", "stretched",
+    "snapshots", "global", "releases", "_resume", "logs", "cache",
+    "step01_call_bodies", "_enhancement", "_production",
+})
+OUTPUT_FORMAL_FILENAMES = frozenset({
+    "script_result.json", "step01_adoption.json", "step01_commit.json",
+    "step01_quality.json", "step01_audit.json", "step01_audit.blocked.json",
+    "step01_audit_adjudication.json", "step01_publish_journal.json",
+    "step01_resume.json", "step01_send_budget.json",
+    "step01_source_budget_receipt.json", "step01_plan_contract_invalid.json",
+    "step01_plan_infeasible.json", "chapter_handoff_state.json",
+    "chapter_outline.cache.json", "chapter_outline.lightweight.cache.json",
+    "chapter_outline.unified.cache.json", "step02a_quality.json",
+    "step02a_image_budget.json", "step02b_quality.json",
+    "step02b_video_budget.json", "step03_quality.json",
+    "step03_duration_audit.json", "step04_media_quality.json",
+    "voice_state.json", "voice_registry.json", "final.mp4", "subtitles.srt",
+})
+_AUDIO_EXTS = frozenset({".mp3", ".wav", ".ogg", ".flac", ".aac", ".m4a"})
+
+
+def discover_system_temp_candidates(
+    *,
+    temp_dir: Path | str | None = None,
+    t2_ttl_hours: float = DEFAULT_T2_TTL_HOURS,
+    now: float | None = None,
+) -> list[dict[str, Any]]:
+    """只读盘点 OS %%TEMP%% 下明确归属本项目的遗留目录与脚本（绝不触碰第三方临时文件）."""
+    import getpass
+    import tempfile
+
+    now_ts = float(time.time() if now is None else now)
+    ttl_sec = max(0.0, float(t2_ttl_hours)) * 3600.0
+    base = Path(temp_dir).resolve() if temp_dir is not None else Path(tempfile.gettempdir()).resolve()
+    if not base.is_dir():
+        return []
+
+    found: list[dict[str, Any]] = []
+    pytest_dir_name = f"pytest-of-{getpass.getuser()}"
+    pytest_dir = base / pytest_dir_name
+    if pytest_dir.is_dir() and not is_reparse_or_link(pytest_dir):
+        try:
+            plan = plan_pytest_tmp_reap(
+                pytest_dir, min_age_sec=ttl_sec,
+                keep_latest=DEFAULT_KEEP_LATEST, now=now_ts, measure=True,
+            )
+            for cand in plan.get("reap") or []:
+                found.append({
+                    "tier": "T2",
+                    "path": str(cand.path.resolve()),
+                    "relpath": f"@system_temp/{pytest_dir_name}/{cand.path.name}",
+                    "category": "system_pytest_tmp",
+                    "reason": "expired_system_pytest_tmp",
+                    "info": _inspect_entry(cand.path),
+                })
+        except Exception:
+            pass
+
+    try:
+        children = sorted(base.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return found
+
+    for child in children:
+        if child.name == pytest_dir_name or is_reparse_or_link(child):
+            continue
+        lname = child.name.lower()
+        if child.is_dir():
+            if not lname.startswith(_PROJECT_TEMP_DIR_PREFIXES):
+                continue
+            info = _inspect_entry(child)
+            age = max(0.0, now_ts - float(info.get("newest_mtime") or 0.0))
+            if lname.startswith(("aiv_", "aivideo_")) and age >= ttl_sec:
+                tier = "T2"
+                cat = "system_temp_project_cache"
+                reason = "expired_aiv_system_temp"
+            else:
+                tier = "T3"
+                cat = "system_temp_project_dir"
+                reason = "project_system_temp_dir"
+            found.append({
+                "tier": tier,
+                "path": str(child.resolve()),
+                "relpath": f"@system_temp/{child.name}",
+                "category": cat,
+                "reason": reason,
+                "info": info,
+            })
+            continue
+
+        if not child.is_file():
+            continue
+        ext = child.suffix.lower()
+        matched_reason = ""
+        if lname.startswith(_PROJECT_TEMP_FILE_PREFIXES) and ext in _PROJECT_TEMP_FILE_EXTS:
+            matched_reason = "project_system_temp_name"
+        elif ext in _PROJECT_SCRIPT_EXTS:
+            try:
+                if child.stat().st_size <= 262_144:
+                    text = child.read_text(encoding="utf-8", errors="replace").lower()
+                    if any(marker in text for marker in _PROJECT_SCRIPT_MARKERS):
+                        matched_reason = "project_system_temp_script_content"
+            except OSError:
+                matched_reason = ""
+        if matched_reason:
+            info = _inspect_entry(child)
+            cat = "system_temp_project_script" if ext in _PROJECT_SCRIPT_EXTS else "system_temp_project_artifact"
+            found.append({
+                "tier": "T3",
+                "path": str(child.resolve()),
+                "relpath": f"@system_temp/{child.name}",
+                "category": cat,
+                "reason": matched_reason,
+                "info": info,
+            })
+    return found
+
+
+def _resolve_output_base_for_root(root_p: Path, output_base: Path | str | None = None) -> Path:
+    if output_base is not None:
+        return Path(output_base).resolve()
+    return _read_env_output_base(root_p)
+
+
+def _is_formal_output_path(path: Path, out_base: Path) -> bool:
+    """判断路径是否受正式产物保护（迁移/清理绝不可移动或删除）."""
+    res = path.resolve()
+    base = out_base.resolve()
+    if res == base:
+        return True
+    try:
+        parts = res.relative_to(base).parts
+    except ValueError:
+        return True
+    if not parts:
+        return True
+    # 位于 _backup_* / _candidate_* 内部本身属于隔离备份或临时候选，不是在役正式产物
+    if any(p.startswith(("_backup_", "_candidate_")) for p in parts):
+        return False
+    if len(parts) == 1:
+        top = parts[0]
+        if top in ("INDEX.md", "_work") or top in OUTPUT_REGISTERED_TOP_EXCEPTIONS:
+            return True
+        from shared.paths import is_novel_dir
+        return is_novel_dir(res)
+    if len(parts) == 2 and (parts[1] in OUTPUT_ALLOWED_NOVEL_SUBDIRS or parts[1].startswith("part_")):
+        return True
+    if "global" in parts or "releases" in parts or parts[0] in OUTPUT_REGISTERED_TOP_EXCEPTIONS:
+        return True
+    if len(parts) >= 3 and parts[1].startswith("part_") and parts[2].startswith("chapter_"):
+        if len(parts) == 3:
+            return True
+        sub = parts[3]
+        if sub in OUTPUT_FORMAL_DIRS or sub in OUTPUT_FORMAL_FILENAMES:
+            return True
+    return res.name in OUTPUT_FORMAL_FILENAMES
+
+
+_OS_SYNC_IGNORED_NAMES = frozenset({"Thumbs.db", ".DS_Store", "desktop.ini"})
+
+
+def _is_sync_or_os_noise(name: str) -> bool:
+    return name in _OS_SYNC_IGNORED_NAMES or name.startswith(".tmp.drive")
+
+
+def audit_output_layout(
+    root: Path | str,
+    *,
+    output_base: Path | str | None = None,
+    oversized_log_bytes: int = DEFAULT_OVERSIZED_LOG_BYTES,
+    stale_lock_hours: float = DEFAULT_STALE_LOCK_HOURS,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """只读审计 `output/` 目录合规性，检测 5 类违规（无 `output/` 时自动跳过）."""
+    from shared.paths import is_novel_dir
+
+    root_p = Path(root).resolve()
+    out_base = _resolve_output_base_for_root(root_p, output_base)
+    now_ts = float(time.time() if now is None else now)
+    stale_sec = max(0.0, float(stale_lock_hours)) * 3600.0
+    violations: list[dict[str, Any]] = []
+
+    if not out_base.is_dir():
+        return {
+            "schema": SCHEMA_OUTPUT_AUDIT,
+            "ok": True,
+            "skipped": True,
+            "reason": "output_dir_absent",
+            "root": str(root_p),
+            "output_base": str(out_base),
+            "violation_count": 0,
+            "by_kind": {},
+            "violations": [],
+        }
+
+    def _add_violation(kind: str, target: Path, detail: str, *, subtype: str = "",
+                       context: dict[str, str] | None = None) -> None:
+        info = _inspect_entry(target)
+        violations.append({
+            "kind": kind,
+            "subtype": subtype,
+            "path": str(target.resolve()),
+            "relpath": _rel_posix(target, out_base),
+            "is_dir": bool(info["is_dir"]),
+            "files": int(info["files"]),
+            "size_bytes": int(info["size_bytes"]),
+            "newest_mtime": float(info["newest_mtime"]),
+            "detail": detail,
+            "context": dict(context or {}),
+        })
+
+    def _scan_logs_and_locks(directory: Path, *, check_logs: bool, check_locks: bool) -> None:
+        try:
+            entries = sorted(directory.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for item in entries:
+            if not item.is_file() or is_reparse_or_link(item):
+                continue
+            try:
+                st = item.stat()
+            except OSError:
+                continue
+            if check_logs and item.name.endswith(".log") and st.st_size > oversized_log_bytes:
+                _add_violation(
+                    "oversized_log", item,
+                    f"日志文件 {item.name} 体积 {st.st_size} B 超过上限 {oversized_log_bytes} B",
+                    subtype="oversized_log",
+                )
+            if check_locks and item.name.endswith(".lock"):
+                age = max(0.0, now_ts - float(st.st_mtime))
+                if age >= stale_sec:
+                    _add_violation(
+                        "stale_empty_or_lock", item,
+                        f"锁文件 {item.name} 滞留 {age / 3600.0:.1f} 小时",
+                        subtype="stale_lock",
+                    )
+
+    # 1) output/ 顶层检查
+    for entry in sorted(out_base.iterdir(), key=lambda p: p.name):
+        if _is_sync_or_os_noise(entry.name):
+            continue
+        if entry.name in ("INDEX.md", "_work") or entry.name in OUTPUT_REGISTERED_TOP_EXCEPTIONS:
+            continue
+        if entry.name.startswith("_backup_"):
+            _add_violation("stray_backup", entry, "output/ 根下存在越界备份目录/文件")
+            continue
+        if entry.name.startswith("_candidate_"):
+            _add_violation("stray_candidate", entry, "output/ 根下存在越界候选目录/文件")
+            continue
+        if not is_novel_dir(entry):
+            _add_violation("stray_top_dir", entry, "output/ 根下存在非白名单顶层条目")
+            continue
+
+        # 2) 小说目录内部检查
+        novel_name = entry.name
+        for nchild in sorted(entry.iterdir(), key=lambda p: p.name):
+            if _is_sync_or_os_noise(nchild.name):
+                continue
+            if nchild.name.startswith("_backup_"):
+                _add_violation("stray_backup", nchild, "小说根下存在越界备份", context={"novel": novel_name})
+                continue
+            if nchild.name.startswith("_candidate_"):
+                _add_violation("stray_candidate", nchild, "小说根下存在越界候选", context={"novel": novel_name})
+                continue
+            if nchild.name == "global":
+                _scan_logs_and_locks(nchild, check_logs=False, check_locks=True)
+                continue
+            if nchild.name == "releases":
+                continue
+            if not (nchild.is_dir() and nchild.name.startswith("part_")):
+                _add_violation("stray_top_dir", nchild, "小说根下存在非白名单条目", context={"novel": novel_name})
+                continue
+
+            # 3) 部目录内部检查
+            part_name = nchild.name
+            for pchild in sorted(nchild.iterdir(), key=lambda p: p.name):
+                if pchild.name.startswith("_backup_"):
+                    _add_violation("stray_backup", pchild, "部目录下存在越界备份",
+                                   context={"novel": novel_name, "part": part_name})
+                    continue
+                if pchild.name.startswith("_candidate_"):
+                    _add_violation("stray_candidate", pchild, "部目录下存在越界候选",
+                                   context={"novel": novel_name, "part": part_name})
+                    continue
+                if not (pchild.is_dir() and pchild.name.startswith("chapter_")):
+                    continue
+
+                # 4) 章目录内部检查
+                ch_name = pchild.name
+                ctx = {"novel": novel_name, "part": part_name, "chapter": ch_name}
+                _scan_logs_and_locks(pchild, check_logs=True, check_locks=True)
+                logs_sub = pchild / "logs"
+                if logs_sub.is_dir():
+                    _scan_logs_and_locks(logs_sub, check_logs=True, check_locks=True)
+                for cchild in sorted(pchild.iterdir(), key=lambda p: p.name):
+                    if _is_sync_or_os_noise(cchild.name):
+                        continue
+                    if cchild.name.startswith("_backup_"):
+                        _add_violation("stray_backup", cchild, "章目录下存在越界备份", context=ctx)
+                    elif cchild.name.startswith("_candidate_"):
+                        _add_violation("stray_candidate", cchild, "章根存在未隔离 _candidate_* 候选", context=ctx)
+                    elif cchild.is_dir() and cchild.name not in OUTPUT_ALLOWED_CHAPTER_SUBDIRS:
+                        _add_violation("stray_candidate", cchild, "章根存在未登记子目录", context=ctx)
+                    elif cchild.is_dir() and cchild.name in ("_enhancement", "_production"):
+                        for exp in sorted(cchild.iterdir(), key=lambda p: p.name):
+                            if exp.is_dir() and _inspect_entry(exp)["files"] == 0:
+                                _add_violation(
+                                    "stale_empty_or_lock", exp,
+                                    f"空实验目录 {cchild.name}/{exp.name}",
+                                    subtype="empty_experiment_dir", context=ctx,
+                                )
+
+    # 5) 检查 output/_work/ 下的空候选实验目录与超期 .lock 文件
+    work_dir = out_base / "_work"
+    if work_dir.is_dir():
+        for dirpath, dirnames, filenames in os.walk(work_dir, followlinks=False):
+            here = Path(dirpath)
+            for fname in sorted(filenames):
+                fpath = here / fname
+                if fname.endswith(".lock") and not is_reparse_or_link(fpath):
+                    try:
+                        age = max(0.0, now_ts - float(fpath.stat().st_mtime))
+                    except OSError:
+                        continue
+                    if age >= stale_sec:
+                        _add_violation(
+                            "stale_empty_or_lock", fpath,
+                            f"_work 下锁文件 {fname} 滞留 {age / 3600.0:.1f} 小时",
+                            subtype="stale_lock",
+                        )
+        cand_work = work_dir / "candidates"
+        if cand_work.is_dir():
+            for exp in sorted(cand_work.glob("*/*/*/*")):
+                if exp.is_dir() and _inspect_entry(exp)["files"] == 0:
+                    _add_violation(
+                        "stale_empty_or_lock", exp,
+                        f"_work 下空候选实验目录 {exp.name}",
+                        subtype="empty_experiment_dir",
+                    )
+
+    by_kind: dict[str, int] = {}
+    for row in violations:
+        by_kind[row["kind"]] = by_kind.get(row["kind"], 0) + 1
+    return {
+        "schema": SCHEMA_OUTPUT_AUDIT,
+        "ok": not violations,
+        "skipped": False,
+        "root": str(root_p),
+        "output_base": str(out_base),
+        "oversized_log_bytes": int(oversized_log_bytes),
+        "stale_lock_hours": float(stale_lock_hours),
+        "violation_count": len(violations),
+        "by_kind": dict(sorted(by_kind.items())),
+        "violations": violations,
+    }
+
+
+def _is_audio_only_dir(path: Path) -> bool:
+    if not path.is_dir():
+        return False
+    seen = 0
+    for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+        for fname in filenames:
+            ext = Path(fname).suffix.lower()
+            if ext in (".json", ".txt", ".md"):
+                continue
+            if ext not in _AUDIO_EXTS:
+                return False
+            seen += 1
+    return seen > 0
+
+
+def plan_output_migration(
+    root: Path | str,
+    *,
+    output_base: Path | str | None = None,
+    oversized_log_bytes: int = DEFAULT_OVERSIZED_LOG_BYTES,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """生成只读迁移计划：把 `stray_backup` / `stray_candidate` / `stray_top_dir` 迁入 `output/_work/`."""
+    audit_rep = audit_output_layout(
+        root, output_base=output_base,
+        oversized_log_bytes=oversized_log_bytes, now=now,
+    )
+    out_base = Path(audit_rep["output_base"]).resolve()
+    work_dir = out_base / "_work"
+    moves: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+
+    for row in audit_rep.get("violations") or []:
+        kind = row["kind"]
+        src = Path(row["path"])
+        if kind not in ("stray_backup", "stray_candidate", "stray_top_dir"):
+            skipped.append({"path": str(src), "kind": kind, "reason": "not_auto_migrated"})
+            continue
+        if _is_formal_output_path(src, out_base):
+            skipped.append({"path": str(src), "kind": kind, "reason": "formal_artifact_protected"})
+            continue
+        ctx = row.get("context") or {}
+        if kind == "stray_backup":
+            prefix = "__".join(p for p in (ctx.get("novel"), ctx.get("part"), ctx.get("chapter")) if p)
+            name = f"{prefix}__{src.name}" if prefix else src.name
+            dst = work_dir / "backups" / name
+        elif kind == "stray_candidate":
+            rel_parts = [p for p in (ctx.get("novel"), ctx.get("part"), ctx.get("chapter")) if p]
+            if rel_parts:
+                dst = work_dir / "candidates" / Path(*rel_parts) / src.name
+            else:
+                dst = work_dir / "candidates" / "misc" / src.name
+        else:  # stray_top_dir
+            if _is_audio_only_dir(src):
+                dst = work_dir / "auditions" / src.name
+            elif ctx.get("novel"):
+                dst = work_dir / "debug" / "migrated_stray" / ctx["novel"] / src.name
+            else:
+                dst = work_dir / "debug" / "migrated_stray" / src.name
+        moves.append({
+            "kind": kind,
+            "src": str(src),
+            "dst": str(dst),
+            "is_dir": bool(row["is_dir"]),
+            "files": int(row["files"]),
+            "size_bytes": int(row["size_bytes"]),
+        })
+
+    return {
+        "schema": SCHEMA_OUTPUT_MIGRATION,
+        "applied": False,
+        "root": audit_rep["root"],
+        "output_base": str(out_base),
+        "work_dir": str(work_dir),
+        "move_count": len(moves),
+        "total_files": sum(m["files"] for m in moves),
+        "total_bytes": sum(m["size_bytes"] for m in moves),
+        "moves": moves,
+        "skipped": skipped,
+        "results": [],
+        "failed": [],
+        "receipt_path": "",
+    }
+
+
+def _snapshot_tree_hashes(path: Path) -> tuple[dict[str, str], list[str]]:
+    hashes: dict[str, str] = {}
+    errors: list[str] = []
+    if path.is_file():
+        digest, err = _sha256_file_checked(path)
+        if err is not None or digest is None:
+            errors.append(str(err))
+        else:
+            hashes["."] = digest
+        return hashes, errors
+    for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+        here = Path(dirpath)
+        for fname in sorted(filenames):
+            fpath = here / fname
+            if is_reparse_or_link(fpath):
+                continue
+            digest, err = _sha256_file_checked(fpath)
+            if err is not None or digest is None:
+                errors.append(str(err))
+            else:
+                hashes[fpath.relative_to(path).as_posix()] = digest
+    return hashes, errors
+
+
+def _unique_conflict_dst(dst: Path) -> Path:
+    idx = 1
+    while True:
+        if dst.is_dir() or not dst.suffix:
+            cand = dst.with_name(f"{dst.name}_conflict_{idx}")
+        else:
+            cand = dst.with_name(f"{dst.stem}_conflict_{idx}{dst.suffix}")
+        if not cand.exists():
+            return cand
+        idx += 1
+
+
+def apply_output_migration(
+    plan: dict[str, Any],
+    *,
+    apply: bool = False,
+    on_conflict: str = "error",
+) -> dict[str, Any]:
+    """执行（或 dry-run 预演）`output/` 迁移计划，做 SHA-256 核验并写出迁移回执."""
+    if on_conflict not in ("error", "suffix"):
+        raise ValueError(f"不支持的冲突策略: {on_conflict!r}")
+    if not apply:
+        return dict(plan, applied=False, receipt_path="")
+
+    from shared.json_io import atomic_dump_json
+
+    out_base = Path(plan["output_base"]).resolve()
+    work_dir = (out_base / "_work").resolve()
+    results: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+
+    for item in plan.get("moves") or []:
+        src = Path(item["src"]).resolve()
+        dst = Path(item["dst"]).resolve()
+        if not _within(src, out_base) or _is_formal_output_path(src, out_base):
+            row = {"src": str(src), "dst": str(dst), "status": "failed",
+                   "reason": "formal_artifact_protected"}
+            results.append(row)
+            failed.append(row)
+            continue
+        if not _within(dst, work_dir):
+            row = {"src": str(src), "dst": str(dst), "status": "failed",
+                   "reason": "dst_outside_work_dir"}
+            results.append(row)
+            failed.append(row)
+            continue
+        if is_reparse_or_link(src):
+            row = {"src": str(src), "dst": str(dst), "status": "failed",
+                   "reason": "reparse_or_symlink_refused"}
+            results.append(row)
+            failed.append(row)
+            continue
+        if not src.exists():
+            row = {"src": str(src), "dst": str(dst), "status": "failed",
+                   "reason": "source_missing"}
+            results.append(row)
+            failed.append(row)
+            continue
+        if dst.exists():
+            if on_conflict == "error":
+                row = {"src": str(src), "dst": str(dst), "status": "failed",
+                       "reason": "target_exists"}
+                results.append(row)
+                failed.append(row)
+                continue
+            dst = _unique_conflict_dst(dst)
+
+        before_hashes, hash_errs = _snapshot_tree_hashes(src)
+        if hash_errs:
+            row = {"src": str(src), "dst": str(dst), "status": "failed",
+                   "reason": f"hash_failed: {hash_errs[0]}"}
+            results.append(row)
+            failed.append(row)
+            continue
+
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        after_hashes, after_errs = _snapshot_tree_hashes(dst)
+        if after_errs or after_hashes != before_hashes:
+            row = {"src": str(src), "dst": str(dst), "status": "failed",
+                   "reason": "sha256_mismatch_after_move"}
+            results.append(row)
+            failed.append(row)
+            continue
+
+        results.append({
+            "src": str(src),
+            "dst": str(dst),
+            "status": "moved",
+            "files": len(after_hashes),
+            "size_bytes": int(item.get("size_bytes") or 0),
+            "sha256_verified": True,
+        })
+
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    receipt_path = work_dir / "debug" / f"migration_{ts}.json"
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    report = {
+        "schema": SCHEMA_OUTPUT_MIGRATION,
+        "applied": True,
+        "ok": not failed,
+        "root": plan.get("root", ""),
+        "output_base": str(out_base),
+        "work_dir": str(work_dir),
+        "move_count": len(results),
+        "moved_count": sum(1 for r in results if r["status"] == "moved"),
+        "failed_count": len(failed),
+        "results": results,
+        "failed": failed,
+        "skipped": list(plan.get("skipped") or []),
+        "receipt_path": str(receipt_path),
+    }
+    atomic_dump_json(receipt_path, report, ensure_ascii=False, indent=2)
+    return report
+
+
+def _has_prune_protection(path: Path) -> tuple[bool, str]:
+    """检查目标及其子树是否带有 `accepted.json` 或 `.keep`/`KEEP` 保护标记."""
+    if has_keep_marker(path):
+        return True, "keep_sentinel"
+    if path.is_file():
+        return (path.name == "accepted.json", "accepted_json" if path.name == "accepted.json" else "")
+    for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+        if "accepted.json" in filenames:
+            return True, "accepted_json"
+        if any(name in KEEP_MARKERS for name in filenames):
+            return True, "keep_sentinel"
+    return False, ""
+
+
+def _iter_work_prune_targets(work_dir: Path) -> list[Path]:
+    targets: list[Path] = []
+    for sub in ("auditions", "backups", "debug"):
+        base = work_dir / sub
+        if base.is_dir():
+            targets.extend(sorted(base.iterdir(), key=lambda p: p.name))
+    cand_root = work_dir / "candidates"
+    if cand_root.is_dir():
+        for novel_d in sorted(cand_root.iterdir(), key=lambda p: p.name):
+            if not novel_d.is_dir():
+                targets.append(novel_d)
+                continue
+            # candidates/<novel>/<part>/<chapter>/<exp_id> 或 candidates/misc/<exp_id>
+            if novel_d.name == "misc":
+                targets.extend(sorted(novel_d.iterdir(), key=lambda p: p.name))
+                continue
+            for part_d in sorted(novel_d.iterdir(), key=lambda p: p.name):
+                if not part_d.is_dir():
+                    targets.append(part_d)
+                    continue
+                for ch_d in sorted(part_d.iterdir(), key=lambda p: p.name):
+                    if not ch_d.is_dir():
+                        targets.append(ch_d)
+                        continue
+                    targets.extend(sorted(ch_d.iterdir(), key=lambda p: p.name))
+    return targets
+
+
+def prune_work_dir(
+    root: Path | str,
+    *,
+    output_base: Path | str | None = None,
+    older_than_days: int = 14,
+    apply: bool = False,
+    permanent: bool = False,
+    now: float | None = None,
+) -> dict[str, Any]:
+    """仅清理 `output/_work/` 下超龄且无 `accepted.json`/`.keep` 保护标记的临时条目."""
+    root_p = Path(root).resolve()
+    out_base = _resolve_output_base_for_root(root_p, output_base)
+    work_dir = (out_base / "_work").resolve()
+    now_ts = float(time.time() if now is None else now)
+    cutoff_sec = max(0, int(older_than_days)) * 86400.0
+
+    candidates: list[dict[str, Any]] = []
+    protected: list[dict[str, Any]] = []
+    recent: list[dict[str, Any]] = []
+    removed: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+
+    if work_dir.is_dir():
+        for target in _iter_work_prune_targets(work_dir):
+            if is_reparse_or_link(target):
+                protected.append({"path": str(target), "reason": "reparse_or_symlink"})
+                continue
+            info = _inspect_entry(target)
+            age_sec = max(0.0, now_ts - float(info["newest_mtime"] or now_ts))
+            row = {
+                "path": str(target.resolve()),
+                "relpath": _rel_posix(target, work_dir),
+                "is_dir": bool(info["is_dir"]),
+                "files": int(info["files"]),
+                "size_bytes": int(info["size_bytes"]),
+                "age_days": round(age_sec / 86400.0, 2),
+            }
+            prot, prot_reason = _has_prune_protection(target)
+            if prot:
+                protected.append({**row, "reason": prot_reason})
+                continue
+            if age_sec < cutoff_sec:
+                recent.append(row)
+                continue
+            candidates.append(row)
+            if apply:
+                if not _within(target, work_dir) or target.resolve() == work_dir:
+                    failed.append({**row, "reason": "outside_work_dir"})
+                    continue
+                ok, method = remove_tree(target, permanent=permanent)
+                if ok:
+                    removed.append({**row, "method": method})
+                else:
+                    failed.append({**row, "reason": method})
+
+    return {
+        "schema": SCHEMA_OUTPUT_PRUNE,
+        "applied": bool(apply),
+        "ok": not failed,
+        "root": str(root_p),
+        "output_base": str(out_base),
+        "work_dir": str(work_dir),
+        "older_than_days": int(older_than_days),
+        "candidate_count": len(candidates),
+        "candidate_bytes": sum(c["size_bytes"] for c in candidates),
+        "protected_count": len(protected),
+        "recent_count": len(recent),
+        "removed_count": len(removed),
+        "removed_bytes": sum(r["size_bytes"] for r in removed),
+        "candidates": candidates,
+        "protected": protected,
+        "recent": recent,
+        "removed": removed,
+        "failed": failed,
+    }
+
 
 def check_repo_hygiene(
     root: Path | str,
@@ -1765,7 +2501,7 @@ def check_repo_hygiene(
     max_tools_py: int = 55,
     max_docs_root_md: int = 1,
 ) -> dict[str, Any]:
-    """H2 防文件膨胀硬门禁（只读、确定性）：散落文件、棘轮数量上限、文档断链检查."""
+    """H2 防文件膨胀硬门禁（只读、确定性）：散落文件、棘轮数量上限、文档断链、output 布局与 scratch 残留检查."""
     root_p = Path(root).resolve()
     tracked = _git_tracked_set(root_p)
     git_ok, _untracked_git, ignored_git = _git_status_sets(root_p)
@@ -1852,6 +2588,40 @@ def check_repo_hygiene(
             if not resolved.exists():
                 broken_links.append({"doc": rel_doc, "link": target_raw})
     checks.append({"id": "governance_doc_links", "ok": not broken_links, "items": broken_links})
+
+    # 6) output/ 越界散落目录门禁（仅当存在 output/ 时检查；无 output/ 的干净检出自动跳过）
+    out_audit = audit_output_layout(root_p, output_base=(root_p / "output"))
+    if out_audit.get("skipped"):
+        checks.append({"id": "output_layout", "ok": True, "skipped": True, "count": 0, "items": []})
+    else:
+        layout_bad = [
+            {"kind": v["kind"], "relpath": v["relpath"]}
+            for v in (out_audit.get("violations") or [])
+            if v["kind"] in ("stray_top_dir", "stray_backup", "stray_candidate")
+        ]
+        checks.append({
+            "id": "output_layout",
+            "ok": not layout_bad,
+            "skipped": False,
+            "count": len(layout_bad),
+            "items": layout_bad[:20],
+        })
+
+    # 7) .tmp/scratch/ 回合末调试脚本残留门禁
+    scratch_dir = root_p / ".tmp" / "scratch"
+    scratch_leftover: list[str] = []
+    if scratch_dir.is_dir():
+        for dirpath, _dirnames, filenames in os.walk(scratch_dir, followlinks=False):
+            here = Path(dirpath)
+            for fname in sorted(filenames):
+                if Path(fname).suffix.lower() in _PROJECT_SCRIPT_EXTS:
+                    scratch_leftover.append(_rel_posix(here / fname, root_p))
+    checks.append({
+        "id": "scratch_leftover",
+        "ok": not scratch_leftover,
+        "count": len(scratch_leftover),
+        "items": scratch_leftover[:20],
+    })
 
     violations = [c["id"] for c in checks if not c["ok"]]
     return {
