@@ -709,7 +709,10 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
     from shared.frame_spec import scale_plan_issues as _scale_plan_issues
     _scale_issues = [i for i in _scale_plan_issues(script.get("shots") or [])
                      if not only_indices or i.get("shot") in only_indices]
-    return {
+    from shared.publish_txn import check_stale_prior_handoff
+    _ch_for_stale = work_dir.parent if work_dir.name == "vimax_working" else work_dir
+    _stale_handoff = check_stale_prior_handoff(_ch_for_stale)
+    _report = {
         "schema": "step02a.plan/1",
         "mode": "portraits_only" if portraits_only else "full",
         "anchor_problem": _portrait_anchor_problem() if portraits_only else None,
@@ -746,6 +749,11 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
         "note": "分镜帧按文件存在 + 内容哈希判断；哈希不匹配的旧帧计为 generate；"
                 "锁保帧（.lock_frame）计为 locked（真实运行保留原图，零 POST）",
     }
+    if _stale_handoff is not None:
+        import warnings as _warnings
+        _warnings.warn(_stale_handoff["message"], UserWarning, stacklevel=2)
+        _report["warnings"] = [_stale_handoff]
+    return _report
 
 
 def _plan_only_log_isolated(func):
@@ -926,8 +934,15 @@ def main(ctx=None):
         # 「它们是同一次提交写出来的」。manifest 缺失 / 状态非 COMMITTED /
         # 任一摘要不符，一律 fail-closed（step01 BLOCK 时不写新产物，只写
         # BLOCK manifest，下游因此不会带着未解决的 blocking 继续生图）。
-        verify_step01_commit_manifest(chapter_dir(), _script_for_qa, stage="step01",
-                                      expected_chapter=scope["chapter"])
+        _commit_manifest = verify_step01_commit_manifest(
+            chapter_dir(), _script_for_qa, stage="step01",
+            expected_chapter=scope["chapter"])
+        from shared.publish_txn import check_stale_prior_handoff
+        _stale_handoff = check_stale_prior_handoff(chapter_dir(), _commit_manifest)
+        if _stale_handoff is not None:
+            import warnings as _warnings
+            _warnings.warn(_stale_handoff["message"], UserWarning, stacklevel=2)
+            logger.warn(f"[WARN] {_stale_handoff['message']}")
         _iq = collect_image_prompt_quality(_script_for_qa, write=not args.plan_only)
         logger.info(f"[IMAGE-QA] warnings: {_iq.get('warning_count', 0)}")
     except Exception as e:

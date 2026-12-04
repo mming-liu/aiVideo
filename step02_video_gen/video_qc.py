@@ -916,18 +916,40 @@ def build_contact_sheet_prompt(shot: dict | None = None,
     if has_last_ref:
         ref_parts.append("REF_LF=输入尾帧参考（视频结尾应到达它）")
     ref_line = "；".join(ref_parts) if ref_parts else "本拼图不含首尾参考帧"
+    from shared.style_prefix import style_profile
+    _style = style_profile()
+    if _style.name != "gufeng":
+        _check_scope_line = (
+            "请横向对比各时间点，检查以下 4 项（当前为非真人画风「%s」，"
+            "只忽略轻微手指/细节问题和镜头正常运动）：" % _style.label
+        )
+        _check_lines = [
+            "1. first_last_continuity：开头与结尾是否同一场景/主体/动作方向连续，"
+            "并必查中后段非真人画风写实化漂移（若 T=50%/85% 转向写实真人质感则判 false）；",
+            "2. subject_presence：应出现人物/主体是否中途消失、凭空复制或换成别人；",
+            "3. prop_vehicle_morph：关键道具/载具是否中途严重缩水、变形或结构崩坏，"
+            "并必查手持/核心交互道具突兀消失（若核心道具在中后段无依据消失则判 false）；",
+            "4. text_watermark：是否出现清单之外的非剧情字幕、水印或乱码文字。",
+        ]
+    else:
+        _check_scope_line = (
+            "请横向对比各时间点，只检查以下 4 项（忽略画风差异、轻微手指/细节问题"
+            "和镜头正常运动）："
+        )
+        _check_lines = [
+            "1. first_last_continuity：开头与结尾是否同一场景/主体/动作方向连续；",
+            "2. subject_presence：应出现人物/主体是否中途消失、凭空复制或换成别人；",
+            "3. prop_vehicle_morph：关键道具/载具是否中途严重缩水、变形或结构崩坏；",
+            "4. text_watermark：是否出现清单之外的非剧情字幕、水印或乱码文字。",
+        ]
     return "\n".join([
         "你是视频质检员。这是一张由同一段视频抽帧拼成的 2×3 网格对比图，"
         "每格顶部有标签：%s；%s。" % (time_points, ref_line),
         "本镜主体：%s" % main_subject,
         "应出现角色：%s" % names,
         "文字策略：%s" % allowed_line,
-        "请横向对比各时间点，只检查以下 4 项（忽略画风差异、轻微手指/细节问题"
-        "和镜头正常运动）：",
-        "1. first_last_continuity：开头与结尾是否同一场景/主体/动作方向连续；",
-        "2. subject_presence：应出现人物/主体是否中途消失、凭空复制或换成别人；",
-        "3. prop_vehicle_morph：关键道具/载具是否中途严重缩水、变形或结构崩坏；",
-        "4. text_watermark：是否出现清单之外的非剧情字幕、水印或乱码文字。",
+        _check_scope_line,
+        *_check_lines,
         "只输出严格 JSON（不要解释、不要 markdown 代码块）：",
         '{"first_last_continuity": {"pass": true, "reason": ""}, '
         '"subject_presence": {"pass": true, "reason": ""}, '

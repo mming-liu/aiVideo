@@ -294,7 +294,7 @@ def verify(receipt: dict, *, apply: bool = True,
             raise ContextError("plan_cache_invalid", "计划缓存核验未通过：%s" % exc) from exc
 
     timeline = script.get("timeline") or []
-    return {
+    ctx_out = {
         "chapter_dir": str(ch),
         "script_sha256": actual_sha,
         "script_revision": revision,
@@ -307,6 +307,13 @@ def verify(receipt: dict, *, apply: bool = True,
         "total_duration": script.get("total_duration"),
         "timeline_entries": len(timeline),
     }
+    from shared.publish_txn import check_stale_prior_handoff
+    stale = check_stale_prior_handoff(ch, manifest)
+    if stale is not None:
+        import warnings as _warnings
+        _warnings.warn(stale["message"], UserWarning, stacklevel=2)
+        ctx_out["warnings"] = [stale]
+    return ctx_out
 
 
 # ---------------------------------------------------------------------------

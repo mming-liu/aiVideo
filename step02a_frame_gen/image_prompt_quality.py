@@ -177,6 +177,26 @@ def _keyframes_consumed_by_video() -> bool:
 PRODUCT_ACCEPTANCE_SCHEMA = "step02a.product_acceptance/2"
 
 
+def _recommend_media_policy(ff: Path, lf: Path, ff_ok: bool, lf_ok: bool) -> tuple[str, str] | None:
+    """运行首尾帧结构相似度预检；产出建议策略时返回 (recommended_mode, reason)."""
+    if not (ff_ok and lf_ok):
+        return None
+    try:
+        from shared.frame_precheck import precheck_pair
+        from shared.video_media_plan import VALID_MEDIA_POLICIES
+        result = precheck_pair(ff, lf)
+    except Exception:
+        return None
+    for warn in result.get("warnings") or []:
+        if not isinstance(warn, dict):
+            continue
+        rec = str(warn.get("recommended_mode") or "").strip().lower()
+        if rec and rec in VALID_MEDIA_POLICIES:
+            reason = str(warn.get("message") or warn.get("code") or "").strip()
+            return rec, reason
+    return None
+
+
 def build_image_product_quality(script: dict, work_dir: Path, *,
                                  only_indices=None, require_keyframes=None,
                                  media_policy=None, requested_frames=None) -> dict:
@@ -351,7 +371,7 @@ def build_image_product_quality(script: dict, work_dir: Path, *,
             all_required_locked = False
         shot_admitted = not shot_issues
         issues_by_shot[str(idx)] = shot_issues
-        outputs[str(idx)] = {
+        shot_entry = {
             "ff": {"path": str(ff), "sha1": _file_digest(ff)} if ff.exists() else None,
             "lf": {"path": str(lf), "sha1": _file_digest(lf)} if lf.exists() else None,
             "keyframes": {p.name: {"path": str(p), "sha1": _file_digest(p)} for p in kfs},
@@ -359,6 +379,11 @@ def build_image_product_quality(script: dict, work_dir: Path, *,
             "locked_human_approved": {"frames": locked_map, "all_required": shot_locked},
             "admitted": shot_admitted,
         }
+        rec_pair = _recommend_media_policy(ff, lf, ff_file_ok, lf_file_ok)
+        if rec_pair is not None:
+            shot_entry["recommended_media_policy"] = rec_pair[0]
+            shot_entry["reason"] = rec_pair[1]
+        outputs[str(idx)] = shot_entry
 
     status = "BLOCK" if missing else "PASS"
     payload = {

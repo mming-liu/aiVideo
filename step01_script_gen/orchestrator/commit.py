@@ -178,7 +178,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                            label: str = "落盘前",
                            source_revision: str = "",
                            source_aliases: "dict | None" = None,
-                           bind_identity: bool = False) -> tuple:
+                           bind_identity: bool = False,
+                           prior_handoff_revision: str = "") -> tuple:
     """**唯一最终提交点**：三条入口（正常 / 缓存 / BEST-GUARD）都只走这里.
 
     `source_revision` / `source_aliases`：BEST-GUARD 选中的**历史快照自身**的
@@ -1143,6 +1144,12 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 _mrt.CHAPTER_DIR / _PLAN_CACHE_FILENAME, _plan_for_cache,
                 scope={"book_name": _cache_book, "chapter": _cache_chapter},
                 script_revision=revision)
+        _prior_handoff_rev = str(prior_handoff_revision or "").strip()
+        if not _prior_handoff_rev:
+            from step01_script_gen.chapter_handoff import load_prior_handoff as _load_prior_handoff
+            _prior_info = _load_prior_handoff(_mrt.CHAPTER_DIR)
+            if _prior_info.get("status") == "loaded" and isinstance(_prior_info.get("handoff"), dict):
+                _prior_handoff_rev = str(_prior_info["handoff"].get("script_revision") or "").strip()
         # commit manifest 是「提交完成」的唯一标志
         manifest = build_step01_commit_manifest(
             run_id=run_id, created_at=_mrt._step01_now(), revision=revision,
@@ -1153,6 +1160,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             # S05：COMMITTED 也记审计实际状态——空字符串只表示「没有可用审计」，
             # 不能和「审计跑成功」混为一谈。
             audit_status=str(summary.get("audit_status") or ""))
+        if _prior_handoff_rev:
+            manifest["prior_handoff_revision"] = _prior_handoff_rev
         write_step01_commit_manifest(_mrt.CHAPTER_DIR, manifest)
         # 语义门 + 凭据同步 + 完整新文件组最终核验（同事务内，任一步失败全量回滚）
         committed_script = json.loads(_mrt.OUTPUT_FILE.read_text(encoding="utf-8"))

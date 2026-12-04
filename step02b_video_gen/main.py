@@ -102,6 +102,72 @@ def _collect_frame_paths(idx: int, frames_dir: Path, policy: str) -> list[str]:
     return paths
 
 
+def _load_optional_step02a_qa_report(anchor: Path) -> dict | None:
+    """Best-effort 加载同章 step02a_quality.json；缺失或不可读返回 None."""
+    candidates: list[Path] = [
+        Path(anchor) / "step02a_quality.json",
+        Path(anchor).parent / "step02a_quality.json",
+    ]
+    if Path(anchor).parent.name == "vimax_working":
+        candidates.append(Path(anchor).parent.parent / "step02a_quality.json")
+    try:
+        candidates.append(Path(chapter_dir()) / "step02a_quality.json")
+    except Exception:
+        pass
+    seen: set[Path] = set()
+    for cand in candidates:
+        resolved = cand.resolve() if cand.exists() else cand
+        if resolved in seen or not cand.is_file():
+            continue
+        seen.add(resolved)
+        try:
+            data = json.loads(cand.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            return None
+    return None
+
+
+def _recommended_policy_reason(qa_report: dict | None, shot_idx: int) -> str:
+    if not isinstance(qa_report, dict):
+        return ""
+    outputs = qa_report.get("outputs")
+    if not isinstance(outputs, dict):
+        return ""
+    entry = outputs.get(str(shot_idx))
+    if entry is None:
+        entry = outputs.get(shot_idx)
+    if not isinstance(entry, dict):
+        return ""
+    return str(entry.get("reason") or "").strip()
+
+
+def _detect_stale_handoff_for_shots_dir(shots_dir: Path) -> dict | None:
+    """为 build_plan 查找对应章目录并检测 stale_prior_handoff."""
+    from shared.paths import STEP01_COMMIT_FILENAME
+    from shared.publish_txn import check_stale_prior_handoff
+    candidates: list[Path] = []
+    p = Path(shots_dir)
+    if p.parent.name == "vimax_working":
+        candidates.append(p.parent.parent)
+    candidates.append(p.parent)
+    try:
+        candidates.append(Path(chapter_dir()))
+    except Exception:
+        pass
+    seen: set[Path] = set()
+    for ch in candidates:
+        resolved = ch.resolve() if ch.exists() else ch
+        if resolved in seen or not (ch / STEP01_COMMIT_FILENAME).is_file():
+            continue
+        seen.add(resolved)
+        stale = check_stale_prior_handoff(ch)
+        if stale is not None:
+            return stale
+    return None
+
+
 async def gen_all_videos(script: dict, working_dir: Path, script_file_path: Path,
                          only_indices: set[int] | None = None,
                          force: bool = False,
@@ -167,23 +233,32 @@ async def gen_all_videos(script: dict, working_dir: Path, script_file_path: Path
     polls = []
     from shared import post_budget
     from shared.video_media_plan import (active_media_policy_source,
-                                         resolve_shot_media_policy)
+                                         resolve_shot_media_policy_detail)
     _policy_source = (policy_source or active_media_policy_source()).strip().lower()
-    if _policy_source == "step02a" and qa_report is None:
-        _qa_path = Path(working_dir) / "step02a_quality.json"
-        if _qa_path.is_file():
-            qa_report = json.loads(_qa_path.read_text(encoding="utf-8"))
+    if qa_report is None and (_policy_source == "step02a" or REFERENCE_MODE == "image"):
+        qa_report = _load_optional_step02a_qa_report(Path(working_dir))
+    _qa_for_policy = qa_report if (REFERENCE_MODE == "image" or _policy_source == "step02a") else None
     _resolved_policies: dict[int, str] = {}
+    _resolved_sources: dict[int, str] = {}
     for shot in tasks:
         _sidx = int(shot["index"])
-        _resolved_policies[_sidx] = resolve_shot_media_policy(
-            _sidx, qa_report=qa_report, policy_source=_policy_source,
+        _pol, _src_detail = resolve_shot_media_policy_detail(
+            _sidx, qa_report=_qa_for_policy, policy_source=_policy_source,
         )
+        _resolved_policies[_sidx] = _pol
+        _resolved_sources[_sidx] = _src_detail
+        if _src_detail == "step02a_precheck_recommended":
+            _rec_reason = _recommended_policy_reason(_qa_for_policy, _sidx)
+            logger.info(
+                f"  [Shot {_sidx}] 策略来源=step02a_precheck_recommended -> "
+                f"media_policy={_pol}" + (f" ({_rec_reason})" if _rec_reason else "")
+            )
     for shot in tasks:
         if post_budget.quota_exhausted("video"):
             logger.warn("  [BUDGET] 视频额度已耗尽/熔断：停止后续镜头提交；"
                         "已提交任务继续轮询，额度恢复后可断点续跑剩余镜头")
             break
+        _sidx = int(shot["index"])
         poll_task = await _process_one_shot_skip_frames(
             shot, shots_dir, video_adapter,
             script_mtime, script,
@@ -191,7 +266,8 @@ async def gen_all_videos(script: dict, working_dir: Path, script_file_path: Path
             force=force,
             candidate_context=(candidate_factory(shot["index"])
                                if candidate_factory is not None else None),
-            media_policy=_resolved_policies[int(shot["index"])],
+            media_policy=_resolved_policies[_sidx],
+            media_policy_source=_resolved_sources[_sidx],
         )
         if poll_task is not None:
             polls.append((shot["index"], poll_task))
@@ -224,6 +300,7 @@ async def _process_one_shot_skip_frames(
     force: bool = False,
     candidate_context=None,
     media_policy: str | None = None,
+    media_policy_source: str | None = None,
 ):
     """处理单个镜头：跳过帧生成，直接提交视频（复用已有帧）。
 
@@ -271,7 +348,8 @@ async def _process_one_shot_skip_frames(
         logger.info(f"  [Shot {idx}] Mode: {REFERENCE_MODE.upper()} (no frame files)")
     else:
         frame_paths = _collect_frame_paths(idx, frames_dir, policy)
-        logger.info(f"  [Shot {idx}] Mode: IMAGE policy={policy} "
+        _src_tag = f" source={media_policy_source}" if media_policy_source else ""
+        logger.info(f"  [Shot {idx}] Mode: IMAGE policy={policy}{_src_tag} "
                     f"frames={[Path(p).name for p in frame_paths]}")
 
     # S04：读取 Step02a 画面计划并构建同一份执行要求；实际提交与 plan-only
@@ -351,6 +429,7 @@ async def _process_one_shot_skip_frames(
         execution_requirements=_reqs,
         prepared_facts=_prepared_facts,
         media_policy=policy,
+        media_policy_source=media_policy_source,
     )
 
 
@@ -689,7 +768,7 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
         three_way_report as _speech_three_way_report,
     )
     from shared.video_media_plan import (active_media_policy_source,
-                                         resolve_shot_media_policy,
+                                         resolve_shot_media_policy_detail,
                                          validate_media_policy_context)
     from step02_video_gen import request_plan as rp
 
@@ -698,6 +777,7 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
     _speech_exec, _speech_problems = _speech_execution_contract.gate_problems(script)
 
     _policy_source = (policy_source or active_media_policy_source()).strip().lower()
+    _plan_mode = os.getenv("VIDEO_REFERENCE_MODE", "text").strip().lower()
     if _policy_source == "step02a" and qa_report is None:
         _qa_disk = Path(shots_dir).parent / "step02a_quality.json"
         if _qa_disk.is_file():
@@ -706,6 +786,8 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
             raise ValueError(
                 f"VIDEO_MEDIA_POLICY_SOURCE=step02a 需要 step02a 验收报告，但未找到 {_qa_disk}"
             )
+    elif _policy_source == "env" and qa_report is None and _plan_mode == "image":
+        qa_report = _load_optional_step02a_qa_report(Path(shots_dir))
     from shared.run_scope import current_scope_identity, scope_identity
     _scope = dict(scope_identity(scope)) if scope is not None else dict(current_scope_identity())
     resolved_model = model_id if model_id is not None else str(active_video_model() or "")
@@ -751,11 +833,22 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
         idx = shot.get("index")
         if only_indices is not None and idx not in only_indices:
             continue
-        _shot_policy = resolve_shot_media_policy(
-            int(idx), qa_report=qa_report, policy_source=_policy_source,
-        )
         mode = os.getenv("VIDEO_REFERENCE_MODE", "text").strip().lower()
-        entry = {"shot_index": idx, "mode": mode, "media_policy": _shot_policy, "generations": 0}
+        _qa_for_shot = qa_report if (mode == "image" or _policy_source == "step02a") else None
+        _shot_policy, _shot_policy_source = resolve_shot_media_policy_detail(
+            int(idx), qa_report=_qa_for_shot, policy_source=_policy_source,
+        )
+        entry = {
+            "shot_index": idx,
+            "mode": mode,
+            "media_policy": _shot_policy,
+            "media_policy_source": _shot_policy_source,
+            "generations": 0,
+        }
+        if _shot_policy_source == "step02a_precheck_recommended":
+            _rec_reason = _recommended_policy_reason(_qa_for_shot, int(idx))
+            if _rec_reason:
+                entry["media_policy_reason"] = _rec_reason
         # S04：发声预检（离线、零网络）。reject 必须阻断该镜；advisory 只记录。
         _speech_verdict = _speech_shot_verdict(_speech_exec, _speech_problems, idx)
         _speech_report = _speech_three_way_report(script, _speech_exec, idx)
@@ -972,14 +1065,23 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
             if p.get("severity") == _speech_execution_contract.SEVERITY_ADVISORY
             and p.get("code")}),
     }
-    return {"schema_version": "video_reroll_plan.v1", "chapter": chapter, "provider": provider,
-            "model_id": resolved_model,
-            "shots": entries, "ready": len(ready), "blocked": len(blocked),
-            "pending": len(pending),
-            "audio_audit": _audio_summary,
-            "speech_execution": _speech_summary,
-            "estimated_generations": sum(int(e.get("generations") or 0) for e in entries),
-            "network_calls": 0}
+    _plan_warnings: list[dict] = []
+    _stale_handoff = _detect_stale_handoff_for_shots_dir(Path(shots_dir))
+    if _stale_handoff is not None:
+        import warnings as _warnings
+        _warnings.warn(_stale_handoff["message"], UserWarning, stacklevel=2)
+        _plan_warnings.append(_stale_handoff)
+    plan_out = {"schema_version": "video_reroll_plan.v1", "chapter": chapter, "provider": provider,
+                "model_id": resolved_model,
+                "shots": entries, "ready": len(ready), "blocked": len(blocked),
+                "pending": len(pending),
+                "audio_audit": _audio_summary,
+                "speech_execution": _speech_summary,
+                "estimated_generations": sum(int(e.get("generations") or 0) for e in entries),
+                "network_calls": 0}
+    if _plan_warnings:
+        plan_out["warnings"] = _plan_warnings
+    return plan_out
 
 
 def _plan_only(options, script: dict, shots_dir: Path, chapter: int,
@@ -1054,6 +1156,8 @@ def _plan_only(options, script: dict, shots_dir: Path, chapter: int,
                    "speech_execution": plan.get("speech_execution"),
                    "production_unchanged": not any(changes.values()),
                    "network_calls": 0}
+        if plan.get("warnings"):
+            payload["warnings"] = plan["warnings"]
         if any(changes.values()):
             payload["isolation_violation"] = changes
             payload["code"] = "production_write_detected"
@@ -1407,8 +1511,15 @@ def main(options=None, ctx=None):
     require_gate(chapter_dir() / "step01_quality.json", script, stage="step01",
                  required_report_type="quality_gate")
     # v6.103：三份 step01 产物必须属于同一个提交批次（见 shared/quality_gate）
-    verify_step01_commit_manifest(chapter_dir(), script, stage="step01",
-                                  expected_chapter=scope["chapter"])
+    _commit_manifest = verify_step01_commit_manifest(
+        chapter_dir(), script, stage="step01", expected_chapter=scope["chapter"])
+    from shared.publish_txn import check_stale_prior_handoff
+    _stale_handoff = check_stale_prior_handoff(chapter_dir(), _commit_manifest)
+    if _stale_handoff is not None:
+        import warnings as _warnings
+        _warnings.warn(_stale_handoff["message"], UserWarning, stacklevel=2)
+        if logger is not None:
+            logger.warn(f"[WARN] {_stale_handoff['message']}")
     _qa_report = None
     # 2026-10-28（M10）：`--plan-only` 是**零网络结构预检**，它的输出本身就是
     # 「哪些镜头缺帧/缺参考」（`frames_missing` 等 blocked 条目）。此前它排在

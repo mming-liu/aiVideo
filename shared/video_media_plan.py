@@ -53,17 +53,44 @@ def active_media_policy_source() -> str:
     return raw
 
 
-def resolve_shot_media_policy(
+def _recommended_policy_from_qa(qa_report: dict | None, shot_idx: int) -> str | None:
+    """从 step02a_quality.json 的 outputs[str(shot_idx)] 读取预检推荐策略."""
+    if not isinstance(qa_report, dict):
+        return None
+    outputs = qa_report.get("outputs")
+    if not isinstance(outputs, dict):
+        return None
+    shot_entry = outputs.get(str(shot_idx))
+    if shot_entry is None:
+        shot_entry = outputs.get(shot_idx)
+    if not isinstance(shot_entry, dict):
+        return None
+    raw = shot_entry.get("recommended_media_policy")
+    if raw is None or not str(raw).strip():
+        return None
+    rec = str(raw).strip().lower()
+    if rec not in VALID_MEDIA_POLICIES:
+        raise ValueError(
+            f"step02a shot {shot_idx} recommended_media_policy={raw!r} 非法；"
+            f"合法值：{', '.join(VALID_MEDIA_POLICIES)}")
+    return rec
+
+
+def resolve_shot_media_policy_detail(
     shot_idx: int,
     *,
     qa_report: dict | None = None,
     policy_source: str | None = None,
     default_policy: str | None = None,
-) -> str:
-    """Resolve concrete media policy for one shot without mutating process env.
+) -> tuple[str, str]:
+    """Resolve concrete media policy and provenance source label for one shot.
 
-    ``policy_source='step02a'`` reads ``qa_report['scope']['policies'][str(shot_idx)]``
-    (or uniform ``scope['media_policy']``) and fails closed on missing report/shot/value.
+    Returns ``(policy, source_detail)``, where ``source_detail`` is one of
+    ``'env'``, ``'step02a'``, or ``'step02a_precheck_recommended'``.
+    When effective ``env`` policy is ``auto`` (and the shot is not explicitly
+    overridden by ``scope['policies']`` from ``--verify-policies``), any valid
+    non-``auto`` ``recommended_media_policy`` in ``qa_report['outputs']`` is
+    adopted automatically and attributed to ``'step02a_precheck_recommended'``.
     """
     src = (policy_source or active_media_policy_source()).strip().lower()
     if src not in VALID_POLICY_SOURCES:
@@ -73,7 +100,16 @@ def resolve_shot_media_policy(
         policy = (default_policy or active_media_policy()).strip().lower()
         if policy not in VALID_MEDIA_POLICIES:
             raise ValueError(f"非法策略 {policy!r}；合法值：{', '.join(VALID_MEDIA_POLICIES)}")
-        return policy
+        if policy == "auto" and isinstance(qa_report, dict) and qa_report:
+            scope = qa_report.get("scope") or {}
+            policies = scope.get("policies")
+            overridden = (isinstance(policies, dict)
+                          and (str(shot_idx) in policies or shot_idx in policies))
+            if not overridden:
+                rec = _recommended_policy_from_qa(qa_report, shot_idx)
+                if rec and rec != "auto":
+                    return rec, "step02a_precheck_recommended"
+        return policy, "env"
 
     if not isinstance(qa_report, dict) or not qa_report:
         raise ValueError(
@@ -81,7 +117,9 @@ def resolve_shot_media_policy(
     scope = qa_report.get("scope") or {}
     policies = scope.get("policies")
     raw_policy = None
+    explicit_per_shot = False
     if isinstance(policies, dict) and policies:
+        explicit_per_shot = True
         raw_policy = policies.get(str(shot_idx))
         if raw_policy is None:
             raw_policy = policies.get(shot_idx)
@@ -98,6 +136,31 @@ def resolve_shot_media_policy(
         raise ValueError(
             f"step02a shot {shot_idx} 策略 {raw_policy!r} 非法；"
             f"合法值：{', '.join(VALID_MEDIA_POLICIES)}")
+    if policy == "auto" and not explicit_per_shot:
+        rec = _recommended_policy_from_qa(qa_report, shot_idx)
+        if rec and rec != "auto":
+            return rec, "step02a_precheck_recommended"
+    return policy, "step02a"
+
+
+def resolve_shot_media_policy(
+    shot_idx: int,
+    *,
+    qa_report: dict | None = None,
+    policy_source: str | None = None,
+    default_policy: str | None = None,
+) -> str:
+    """Resolve concrete media policy for one shot without mutating process env.
+
+    ``policy_source='step02a'`` reads ``qa_report['scope']['policies'][str(shot_idx)]``
+    (or uniform ``scope['media_policy']``) and fails closed on missing report/shot/value.
+    """
+    policy, _ = resolve_shot_media_policy_detail(
+        shot_idx,
+        qa_report=qa_report,
+        policy_source=policy_source,
+        default_policy=default_policy,
+    )
     return policy
 
 

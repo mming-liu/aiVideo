@@ -595,3 +595,50 @@ def _cleanup_routine_backups(chapter_dir: Path, *, keep_failed: bool = True) -> 
                 pass
 
 
+def check_stale_prior_handoff(chapter_dir, manifest: "dict | None" = None) -> "dict | None":
+    """检测第 N 章已消费的前章交接修订号与第 N-1 章最新交接是否陈旧失配.
+
+    仅当 `step01_commit.json` 记录了非空 `prior_handoff_revision`，且同部前一章
+    `chapter_handoff_state.json` 当前携带了不同的 `script_revision` 时返回告警 dict；
+    其余情况（首章、无旧提交、前章交接不存在或不可读）返回 None。
+    """
+    import re
+
+    ch = Path(chapter_dir)
+    m = re.match(r"^chapter_(\d{3})$", ch.name)
+    if not m:
+        return None
+    n = int(m.group(1))
+    if n <= 1:
+        return None
+    prior = ch.parent / ("chapter_%03d" % (n - 1))
+    if manifest is None:
+        manifest = _read_json_safe(ch / "step01_commit.json")
+    if not isinstance(manifest, dict) or not manifest:
+        return None
+    consumed_rev = str(manifest.get("prior_handoff_revision") or "").strip()
+    if not consumed_rev:
+        return None
+    handoff_path = prior / CHAPTER_HANDOFF_FILENAME
+    if not handoff_path.is_file():
+        return None
+    latest_handoff = _read_json_safe(handoff_path)
+    if not isinstance(latest_handoff, dict) or latest_handoff.get("schema") != "step01.chapter_handoff/1":
+        return None
+    latest_rev = str(latest_handoff.get("script_revision") or "").strip()
+    if not latest_rev or latest_rev == consumed_rev:
+        return None
+    return {
+        "code": "stale_prior_handoff",
+        "severity": "advisory",
+        "prior_handoff_revision": consumed_rev,
+        "latest_prior_handoff_revision": latest_rev,
+        "prior_dir": str(prior),
+        "message": (
+            f"前章交接已更新（stale_prior_handoff）：本章消费的修订号为 "
+            f"{consumed_rev}，前章当前 chapter_handoff_state.json 为 {latest_rev}；"
+            f"第 N-1 章重跑后建议核对或重跑本章"
+        ),
+    }
+
+

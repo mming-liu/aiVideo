@@ -657,7 +657,8 @@ async def _submit_video_candidate(*, shot: dict, shot_dir: Path, video_path: Pat
                                   characters: list, continuity_ref_image, mode: str,
                                   candidate_context, logger, make_request, production_output=False,
                                   execution_requirements=None, prepared_facts=None,
-                                  media_policy=None):
+                                  media_policy=None,
+                                  media_policy_source=None):
     """候选模式提交：**一次尝试 = 至多一个生成 POST**（计划 §V1/§V2 改动 1/2/6）。
 
     与旧路的区别（本函数是候选模式的**唯一**提交入口）：
@@ -942,6 +943,7 @@ async def _submit_video_candidate(*, shot: dict, shot_dir: Path, video_path: Pat
         "script_revision": script_revision,
         "shot_index": idx,
         "media_policy": str(media_policy or prepared.media_mode or (prepared.source or {}).get("media_policy", "")),
+        **({"media_policy_source": str(media_policy_source)} if media_policy_source else {}),
     }
     va.open_attempt(package_root, attempt_id, request_key=frozen.request_key, scope=scope,
                     script_revision=script_revision, provider=prepared.provider,
@@ -1175,6 +1177,7 @@ async def _submit_video(
     execution_requirements=None,
     prepared_facts=None,
     media_policy: str | None = None,
+    media_policy_source: str | None = None,
 ) -> asyncio.Task | None:
     """提交视频任务并返回轮询 task.
 
@@ -1207,7 +1210,8 @@ async def _submit_video(
             continuity_ref_image=continuity_ref_image, mode=mode,
             candidate_context=candidate_context, logger=logger,
             make_request=_make_request, execution_requirements=execution_requirements,
-            prepared_facts=prepared_facts, media_policy=media_policy)
+            prepared_facts=prepared_facts, media_policy=media_policy,
+            media_policy_source=media_policy_source)
 
     from types import SimpleNamespace
     from shared.paths import production_video_attempts_root
@@ -1224,7 +1228,7 @@ async def _submit_video(
             continuity_ref_image=continuity_ref_image, mode=mode, candidate_context=ctx,
             logger=logger, make_request=_make_request, production_output=True,
             execution_requirements=execution_requirements, prepared_facts=prepared_facts,
-            media_policy=media_policy)
+            media_policy=media_policy, media_policy_source=media_policy_source)
     except Exception as exc:
         # Includes post-submit persistence failure: never turn it into another POST.
         _failed_videos[idx].append({"attempt": str(ctx.attempt_dir),
