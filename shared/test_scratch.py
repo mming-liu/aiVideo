@@ -2590,7 +2590,7 @@ def check_repo_hygiene(
     checks.append({"id": "governance_doc_links", "ok": not broken_links, "items": broken_links})
 
     # 6) output/ 越界散落目录门禁（仅当存在 output/ 时检查；无 output/ 的干净检出自动跳过）
-    out_audit = audit_output_layout(root_p, output_base=(root_p / "output"))
+    out_audit = audit_output_layout(root_p)
     if out_audit.get("skipped"):
         checks.append({"id": "output_layout", "ok": True, "skipped": True, "count": 0, "items": []})
     else:

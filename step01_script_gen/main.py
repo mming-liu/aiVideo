@@ -140,24 +140,88 @@ def _speech_gate(script, plan, chapter_dir, *, logger=None):
 
 def _cleanup_stale_media_after_commit(status, *, preserve_shots=(),
                                       changed_shots=(), removed_shots=()) -> None:
-    """**S12（2026-11-21）**：媒体清理只在提交 `COMMITTED` 之后执行.
-
-    旧实现把音频/`vimax`/`stretched`/成片的删除放在 `_commit_step01_outputs` **之前**：
-    提交门一旦 BLOCK，正式稿仍是旧版，配套媒体却已经被删——下游 step02 要付费重做。
-    现在先只算"逐镜保留范围"，删除动作收口到本函数、由提交状态决定：
+    """**S12（2026-11-21）+ G5 可逆归档（2026-12-04）**：提交 `COMMITTED` 后将过期媒体可逆归档至 `output/_work/backups/`.
 
     - `status != COMMITTED`：**不动任何媒体**（保留旧稿的可复用产物与成片）；
-    - `COMMITTED`：语义与原实现一致——逐镜保留未变镜头（`preserve_shots`），
-      清理 changed/removed 镜头；没有保留范围时全量清理音频/vimax/stretched；
-      成片与字幕仍删除（结构变了必须重做）。占用导致删不掉只告警、不 FATAL。
+    - `COMMITTED`：逐镜保留未变镜头（`preserve_shots`），将 changed/removed 镜头或全量旧媒体
+      及旧成片/字幕可逆搬移至 `backup_dir(f"step01_commit_ch{ch:03d}")` 并写出 `manifest.json`，
+      不再用 `shutil.rmtree()` / `unlink()` 直接销毁；占用导致搬不动只告警、不 FATAL。
     """
     if str(status or "") != "COMMITTED":
         _mrt._logger.info(
-            "[CLEANUP] 提交未 COMMITTED（%s）⇒ 保留现有媒体产物，不做删除"
+            "[CLEANUP] 提交未 COMMITTED（%s）⇒ 保留现有媒体产物，不做归档"
             % (status or "未产出"))
         return
+    import os
     import shutil
-    # 逐镜保留：只清理 changed/removed 镜头的帧/视频（未变镜头保留）
+    from datetime import datetime
+    from pathlib import Path
+    from shared.paths import backup_dir, chapter_index
+
+    ch = int(chapter_index())
+    archived_items: list[dict] = []
+    _archive_root: Path | None = None
+
+    def _ensure_archive_root() -> Path:
+        nonlocal _archive_root
+        if _archive_root is not None:
+            return _archive_root
+        cand = backup_dir(f"step01_commit_ch{ch:03d}")
+        if cand.exists():
+            idx = 1
+            while cand.with_name(f"{cand.name}_{idx}").exists():
+                idx += 1
+            cand = cand.with_name(f"{cand.name}_{idx}")
+        cand.mkdir(parents=True, exist_ok=True)
+        _archive_root = cand
+        return _archive_root
+
+    def _count_tree(path: Path) -> tuple[int, int]:
+        if path.is_file():
+            try:
+                return 1, int(path.stat().st_size)
+            except OSError:
+                return 1, 0
+        files, total_bytes = 0, 0
+        for dp, _dn, fns in os.walk(path, followlinks=False):
+            for fn in fns:
+                files += 1
+                try:
+                    total_bytes += int((Path(dp) / fn).stat().st_size)
+                except OSError:
+                    continue
+        return files, total_bytes
+
+    def _archive_one(src: Path, rel_dst: Path, kind: str) -> None:
+        if not src.exists():
+            return
+        files, size_bytes = _count_tree(src)
+        is_dir = src.is_dir()
+        try:
+            root = _ensure_archive_root()
+            dst = root / rel_dst
+            if dst.exists():
+                idx = 1
+                while dst.with_name(f"{dst.name}_{idx}").exists():
+                    idx += 1
+                dst = dst.with_name(f"{dst.name}_{idx}")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            archived_items.append({
+                "kind": kind,
+                "src": str(src),
+                "dst": str(dst),
+                "is_dir": is_dir,
+                "files": files,
+                "size_bytes": size_bytes,
+            })
+            _mrt._logger.verbose(f"  [已归档] {src.name} → {dst}")
+        except PermissionError as _e:
+            _mrt._logger.warn(
+                f"  [WARN] {src.name} 被占用（{type(_e).__name__}），"
+                "跳过归档——旧文件由内容哈希自动失效")
+
+    # 逐镜保留：只归档 changed/removed 镜头的帧/视频（未变镜头保留）
     for _sub_path, _shots_root in (
         (_mrt.vimax_working_dir(), _mrt.vimax_shots_dir()),
         (_mrt.stretched_dir(), _mrt.stretched_dir() / "shots"),
@@ -166,32 +230,40 @@ def _cleanup_stale_media_after_commit(status, *, preserve_shots=(),
             for _sid in list(changed_shots) + list(removed_shots):
                 _shot_dir = _shots_root / str(_sid)
                 if _shot_dir.exists():
-                    shutil.rmtree(_shot_dir)
-                    _mrt._logger.verbose(
-                        f"  [已清理] {_sub_path.name}/shots/{_sid}/（内容变更）")
+                    _archive_one(
+                        _shot_dir,
+                        Path(_sub_path.name) / "shots" / str(_sid),
+                        "shot_media",
+                    )
     if not preserve_shots:
-        _mrt._logger.info("[INFO] 分镜脚本已提交，清理旧的音视频文件...")
+        _mrt._logger.info("[INFO] 分镜脚本已提交，可逆归档旧的音视频文件...")
         for subdir_path in (_mrt.audio_dir(), _mrt.vimax_working_dir(),
                             _mrt.stretched_dir()):
             if subdir_path.exists():
-                try:
-                    shutil.rmtree(subdir_path)
-                    _mrt._logger.verbose(f"  [已删除] {subdir_path.name}/")
-                except PermissionError as _e:
-                    # 09-13 实测：Explorer/看图器/杀毒占用目录 → WinError 32。
-                    # 清理失败不能 FATAL（会吞掉已生成的脚本结果）；旧帧由内容哈希
-                    # 自动失效（ff/kf desc 变更 → hash mismatch → step02a 重抽）。
-                    _mrt._logger.warn(
-                        f"  [WARN] {subdir_path.name}/ 被占用（{type(_e).__name__}），"
-                        "跳过清理——旧文件由内容哈希自动失效")
-    # 删除最终视频和字幕（脚本结构变了，最终产物必须重做）
+                _archive_one(subdir_path, Path(subdir_path.name), "stage_media_dir")
+    # 归档最终视频和字幕（脚本结构变了，最终产物必须重做）
     for fpath in (_mrt.final_file(), _mrt.subtitles_file()):
         if fpath.exists():
-            try:
-                fpath.unlink()
-                _mrt._logger.verbose(f"  [已删除] {fpath.name}")
-            except PermissionError:
-                _mrt._logger.warn(f"  [WARN] {fpath.name} 被占用（播放器？），跳过重删")
+            _archive_one(fpath, Path(fpath.name), "final_artifact")
+
+    if archived_items and _archive_root is not None:
+        manifest = {
+            "schema": "step01.commit_archive/1",
+            "created_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+            "status": str(status),
+            "chapter": ch,
+            "backup_dir": str(_archive_root),
+            "preserve_shots": list(preserve_shots),
+            "changed_shots": list(changed_shots),
+            "removed_shots": list(removed_shots),
+            "item_count": len(archived_items),
+            "total_files": sum(i["files"] for i in archived_items),
+            "total_bytes": sum(i["size_bytes"] for i in archived_items),
+            "items": archived_items,
+        }
+        _mps.write_commit_archive_manifest(_archive_root, manifest)
+        _mrt._logger.info(
+            f"[ARCHIVE] 已将 {len(archived_items)} 项旧媒体可逆归档至 {_archive_root}")
 
 
 def main() -> None:

@@ -34,7 +34,7 @@ _DEPRECATED_PLAN_MODES = frozenset({PLAN_MODE_LEGACY, PLAN_MODE_LIGHTWEIGHT})
 CONTRACT_VERSION = "lightweight_outline.v1"
 #: 逻辑请求上限：首答 + 最多一次定点声音修订（2026-11-23 主线计划 S04）。非法回答也消耗这次
 #: 修订机会，不暗中重答；底层传输重试由 provider 另计，不占这里的次数。
-MAX_ATTEMPTS = 2
+MAX_ATTEMPTS = 3   # 含首答；容许「首答 → 声音微调 → 整稿重生成」或「首答 → 两次整稿重生成」
 
 #: 残余问题分账（不是"小说不可满足"的判定）：同一问题码只属于一类。
 RESIDUAL_CLASSES = ("budget", "structure", "source", "attribution", "claim_pending", "protocol")
@@ -99,7 +99,7 @@ LIGHTWEIGHT_SCHEMA = {
             "climax": {"type": "string"},
             "end_hook": {"type": "string"},
             "omittable": {"type": "array", "items": {"type": "string"}},
-            "events": {"type": "array", "items": {
+            "events": {"type": "array", "minItems": 3, "maxItems": 6, "items": {
                 "type": "object",
                 "properties": {
                     "summary": {"type": "string"},
@@ -125,7 +125,7 @@ LIGHTWEIGHT_SCHEMA = {
                         "additionalProperties": False}},
                 },
                 "required": ["summary", "beats"], "additionalProperties": False}},
-            "facts": {"type": "array", "items": {
+            "facts": {"type": "array", "minItems": 3, "maxItems": 12, "items": {
                 "type": "object",
                 "properties": {
                     "claim": {"type": "string"},
@@ -950,6 +950,49 @@ def _budget_block(ctx) -> str:
     return "\n".join(out)
 
 
+ACTION_INITIAL = "initial"
+ACTION_VOICE_REPAIR = "voice_repair"
+ACTION_REGENERATE = "regenerate_outline"
+
+
+def _decide_retry_action(problems, voice_ctx) -> str:
+    """单源白名单路由：只有**全部**问题码都属于声音修订码，且声音上下文可修，才走声音修订.
+
+    任意一条非声音码（结构、来源、归属、载体、未知或将来新增的码）或声音上下文 `blocked`，
+    都回到整稿重生成。返回 `accept` 表示没有问题。
+    """
+    from step01_script_gen import lightweight_voice_repair as vr
+    from step01_script_gen.plan_content_repair import SLOT_CODE_KIND
+    codes = {str((p or {}).get("code") or "") for p in (problems or [])}
+    if not codes:
+        return "accept"
+    # 声音文本族：修复目标为 voice_text 的码（单源 SLOT_CODE_KIND）。`carrier_dangling` 只是声音
+    # 失效的下游后果（旁白表因声音不成立而空），仅当同轮有声音码时才归入声音修订。
+    voice_text = {c for c in codes if SLOT_CODE_KIND.get(c) == "voice_text"}
+    voice_owned = vr.VOICE_CODES | voice_text
+    permitted = voice_owned | {"carrier_dangling"}
+    if (codes & voice_owned) and codes <= permitted and voice_ctx is not None \
+            and not voice_ctx.get("blocked"):
+        return ACTION_VOICE_REPAIR
+    return ACTION_REGENERATE
+
+
+def _build_regen_feedback(problems) -> str:
+    """把上一版被拒原因翻译成重生成时的可执行指令（只描述约束，不引用具体作品）."""
+    lines = []
+    for p in problems or []:
+        reason = str((p or {}).get("reason") or (p or {}).get("code") or "").strip()
+        if reason:
+            lines.append("- " + reason)
+    if not lines:
+        return ""
+    return (
+        "\n\n# 上一版未通过确定性校验，请整稿重新输出（不是只改声音）\n"
+        + "\n".join(lines)
+        + '\n修正时必须同时满足全部约束：请合并节拍，并将非必须人声事实改为 carrier="visual"（无法放进约束内的内容，改由画面承载或并入其他事件）。'
+    )
+
+
 def _over_limits(ctx) -> str:
     """`lightweight_voice_budget` 的具体超限项（不再笼统写"条数、汉字数或时长"）."""
     from step01_script_gen import lightweight_voice_repair as vr
@@ -1039,6 +1082,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _last_problems: list = []
     _first_answer = None
     _first_ids = None
+    _regen_feedback = ""   # 上一版整稿被拒的原因，只在下一次整稿请求中出现
 
     from step01_script_gen import voice_allocation as va
     _use_va_v2 = os.getenv(va.ENV, "v1").strip().lower() == "v2"
@@ -1064,6 +1108,9 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         _va_ctx = (va.build_voice_choices(original, novel_text, limits=_va_limits(),
                                           allow_drop_facts=False)
                    if (scope and _use_va_v2) else None)
+        _action_kind = (ACTION_VOICE_REPAIR if scope
+                        else (ACTION_REGENERATE if _regen_feedback else ACTION_INITIAL))
+        res["revision"].setdefault("actions", []).append({"round": _n, "action": _action_kind})
         _req = TextGenerationRequest(
             system_prompt=_OUTLINE_SYSTEM_PROMPT,
             user_prompt=(_va_ctx["prompt"] + _budget_block(scope) + "\n"
@@ -1071,7 +1118,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                          if _va_ctx is not None
                          else (vr.prompt(scope) + _budget_block(scope) + "\n"
                                + json.dumps(_last_problems, ensure_ascii=False)
-                               if scope else prompt)),
+                               if scope else prompt + _regen_feedback)),
             max_tokens=_outline_max_tokens(), temperature=0.3,
             json_schema=(va.SCHEMA_NO_DROP if _va_ctx is not None
                          else (vr.SCHEMA if scope else LIGHTWEIGHT_SCHEMA)),
@@ -1132,37 +1179,53 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                         _last_problems.append(_rec("lightweight_voice_budget", "events",
                                                    _over_limits(remaining)))
         _codes = {str(x.get("code") or "") for x in _last_problems} - vr.VOICE_CODES
-        if scope is None:
-            if isinstance(_data, dict):
-                _first_answer = _data
-            if remaining:
-                original, scope, _base_codes = _data, remaining, _codes
-                _first_ids = scope["ids"]
-                res["revision"]["scope"] = scope["scope"]
-        elif _plan is not None and not _codes <= _base_codes:
+        if _action_kind == ACTION_VOICE_REPAIR and _plan is not None and not _codes <= _base_codes:
             # 合法事务但引入了声音修订解决不了的新问题：不推进基线
             _last_problems = [_rec("lightweight_voice_edit_regressed", "edits",
                                    "修订后出现新问题：%s" % "、".join(sorted(_codes - _base_codes)))]
             _plan = None
-        elif _plan is not None:
-            # 合法的部分进展成为新基线；编号沿用首答，下一轮只开放残余超限项
+        # 单源路由：只有全部为声音码且声音可修，才走声音修订；其余一律整稿重生成
+        _action = _decide_retry_action(_last_problems, remaining)
+        if _action_kind != ACTION_VOICE_REPAIR and isinstance(_data, dict):
+            _first_answer = _data          # 整稿（首答或重生成）才会成为声音修订的基线
+        if _action == ACTION_VOICE_REPAIR and scope is None:
+            original, scope, _base_codes = _data, remaining, _codes
+            _first_ids = scope["ids"]
+            res["revision"]["scope"] = scope["scope"]
+        elif _action_kind == ACTION_VOICE_REPAIR and _action != ACTION_REGENERATE and _plan is not None:
+            # 声音修订轮的合法结果成为基线（无残余即完成，有残余则记录进展并报残余）；
+            # 编号沿用首答，本整稿链内只允许这一次声音修订
             res["revision"]["voice_progress"].append(
                 {"round": _n, "from_sec": scope["seconds"],
                  "to_sec": remaining["seconds"] if remaining else vr.total(vr.voices(_data))})
-            original, _base_codes = _data, _codes
+            original, _base_codes, scope = _data, _codes, remaining
             if remaining:
-                scope = remaining
-                res["revision"]["scope"] = scope["scope"]
+                res["revision"]["scope"] = remaining["scope"]
             else:
-                _voice_done = True     # 声音已无残余；剩下的问题不是声音修订能解决的
+                _voice_done = True
         if _plan is not None and (scope is None or _data is original):
             _last_plan = _plan
         _kind = "ok" if (_plan is not None and not _last_problems) else "illegal"
         _write_round(_archive, _n, _kind, _cid, _last_problems, _plan)
         _attempts.append({"code": _kind, "call_id": _cid,
-                          "problems": [str(x.get("code") or "") for x in _last_problems]})
-        if _kind == "ok" or scope is None or _declared or _voice_done:
+                          "problems": [str(x.get("code") or "") for x in _last_problems],
+                          "action": _action_kind})
+        if _kind == "ok":
             break
+        if _action == ACTION_REGENERATE and _action_kind == ACTION_VOICE_REPAIR and _plan is None:
+            break   # 声音修订应答本身不成立（协议拒收）：这一次修订机会已用尽，链终止，不再重生成
+        if _action == ACTION_REGENERATE:
+            if _n >= MAX_ATTEMPTS:
+                if remaining and remaining.get("blocked"):
+                    _last_problems = _last_problems + _blocked_stop(remaining)
+                break
+            # 整稿链重新开始：下一次请求带上被拒原因，首答与声音基线全部作废
+            _regen_feedback = _build_regen_feedback(_last_problems)
+            original, scope, _base_codes, _first_ids = None, None, set(), None
+            _voice_done = _declared = False
+            continue
+        if _action_kind == ACTION_VOICE_REPAIR or _declared or _voice_done:
+            break                          # 声音修订轮结束：残余问题记入失败原因，不再循环
     else:
         if scope and scope.get("blocked") and _last_problems:
             _last_problems = _last_problems + _blocked_stop(scope)

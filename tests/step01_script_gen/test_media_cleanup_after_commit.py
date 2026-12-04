@@ -60,16 +60,41 @@ def test_block_keeps_every_media_artifact(tmp_path, monkeypatch):
 
 
 def test_committed_without_preserve_cleans_all_media(tmp_path, monkeypatch):
+    import json
+    from shared import paths as sp
+
+    out_base = tmp_path / "isolated_out"
+    monkeypatch.setenv("OUTPUT_BASE", str(out_base))
+    monkeypatch.setenv("NOVEL_CHAPTER", "2")
     root = _media_root(tmp_path)
     _seed(root)
     _patch_paths(monkeypatch, root)
     m._cleanup_stale_media_after_commit("COMMITTED")
     for name in ("audio", "vimax", "stretched"):
-        assert not root[name].exists(), "COMMITTED 后未清理 %s/" % name
+        assert not root[name].exists(), "COMMITTED 后未移走 %s/" % name
     assert not root["final"].exists() and not root["subtitles"].exists()
+
+    backups = list(sp.work_root(out_base).glob("backups/*_step01_commit_ch002"))
+    assert len(backups) == 1
+    bdir = backups[0]
+    manifest = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["schema"] == "step01.commit_archive/1"
+    assert manifest["chapter"] == 2
+    assert manifest["item_count"] == 5
+    assert (bdir / "audio" / "old.bin").is_file()
+    assert (bdir / "vimax" / "old.bin").is_file()
+    assert (bdir / "stretched" / "old.bin").is_file()
+    assert (bdir / "final.mp4").is_file()
+    assert (bdir / "subtitles.srt").is_file()
 
 
 def test_committed_with_preserve_keeps_unchanged_shots_only(tmp_path, monkeypatch):
+    import json
+    from shared import paths as sp
+
+    out_base = tmp_path / "isolated_out"
+    monkeypatch.setenv("OUTPUT_BASE", str(out_base))
+    monkeypatch.setenv("NOVEL_CHAPTER", "1")
     root = _media_root(tmp_path)
     _seed(root, shot_ids=(1, 2, 3, 4))
     _patch_paths(monkeypatch, root)
@@ -78,10 +103,30 @@ def test_committed_with_preserve_keeps_unchanged_shots_only(tmp_path, monkeypatc
     for base in ("vimax_shots", "stretched_shots"):
         assert (root[base] / "1").is_dir(), "未变镜头被删了"
         assert (root[base] / "2").is_dir(), "未变镜头被删了"
-        assert not (root[base] / "3").exists(), "changed 镜头的旧产物未清理"
-        assert not (root[base] / "4").exists(), "removed 镜头的旧产物未清理"
+        assert not (root[base] / "3").exists(), "changed 镜头的旧产物未归档"
+        assert not (root[base] / "4").exists(), "removed 镜头的旧产物未归档"
     # 逐镜保留模式下不做全量清理（音频等仍可能被未变镜头复用）
     assert root["audio"].is_dir()
+
+    backups = list(sp.work_root(out_base).glob("backups/*_step01_commit_ch001"))
+    assert len(backups) == 1
+    bdir = backups[0]
+    manifest = json.loads((bdir / "manifest.json").read_text(encoding="utf-8"))
+    assert manifest["preserve_shots"] == [1, 2]
+    assert (bdir / "vimax" / "shots" / "3" / "clip.mp4").is_file()
+    assert (bdir / "stretched" / "shots" / "4" / "clip.mp4").is_file()
+    assert (bdir / "final.mp4").is_file()
+
+
+def test_committed_with_no_existing_media_creates_no_empty_backup(tmp_path, monkeypatch):
+    from shared import paths as sp
+
+    out_base = tmp_path / "isolated_out"
+    monkeypatch.setenv("OUTPUT_BASE", str(out_base))
+    root = _media_root(tmp_path)
+    _patch_paths(monkeypatch, root)
+    m._cleanup_stale_media_after_commit("COMMITTED")
+    assert not (sp.work_root(out_base) / "backups").exists()
 
 
 def test_main_calls_cleanup_only_via_the_post_commit_decision_point():

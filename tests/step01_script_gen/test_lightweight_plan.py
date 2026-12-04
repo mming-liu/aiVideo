@@ -162,13 +162,17 @@ def test_success_is_one_request_and_consumable(tmp_path):
     assert res2["executable"] and res2["source"] == "cache" and svc2.schemas == []
 
 
-def test_source_error_without_a_local_voice_fix_stops():
+def test_source_error_without_a_local_voice_fix_regenerates_outline():
+    """来源错误且无声音局部修复 ⇒ 不做声音修订，整稿重生成一次（旧契约是直接停）."""
     bad = _answer()
     bad["events"][0]["beats"][1]["voice_text"] = "原文里没有这句话"
     svc = _Svc([bad, _answer()])
     res = _gen(svc)
-    assert not res["executable"]
-    assert svc.schemas == ["lightweight_outline"]
+    assert res["executable"], res["failure"]
+    assert svc.schemas == ["lightweight_outline", "lightweight_outline"]
+    assert "上一版未通过确定性校验" in svc.prompts[1]
+    assert res["revision"]["actions"] == [{"round": 1, "action": "initial"},
+                                          {"round": 2, "action": "regenerate_outline"}]
 
 
 def _long_n1_case():
@@ -305,13 +309,14 @@ def test_invalid_local_edits_leave_baseline_and_cache_untouched(edit, tmp_path):
     assert result["plan"]["voice_units"] == expected["voice_units"]
 
 
-def test_invalid_structure_stops_without_a_new_outline():
+def test_invalid_structure_regenerates_until_attempts_run_out():
+    """结构错误不进声音修订：整稿重生成，最多 MAX_ATTEMPTS 次，用尽后停在计划层."""
     bad = _answer()
     bad["facts"][2]["carrier"] = "voice"          # 指向无声音节拍
-    svc = _Svc([bad, "不是 JSON"])
+    svc = _Svc([bad, "不是 JSON", "不是 JSON"])
     res = _gen(svc)
     assert res["executable"] is False and res["failure"]["code"] == "outline_invalid"
-    assert svc.schemas == ["lightweight_outline"]
+    assert svc.schemas == ["lightweight_outline"] * lw.MAX_ATTEMPTS
 
 
 def test_call_failure_is_not_retried():
@@ -402,7 +407,8 @@ def test_second_content_sample_compiles_through_same_entry():
     assert plan["required_facts"][1].endswith("承载：B3/画面")
     assert "（说话人：掌柜）" in render_execution_contract(plan)
     # 同一回答换到另一部原文：逐字核验必须拒收（不是靠作品名放行）
-    res_x = lw.generate_lightweight_outline_result(NOVEL, service=_Svc([_answer_b(), _answer_b()]))
+    res_x = lw.generate_lightweight_outline_result(
+        NOVEL, service=_Svc([_answer_b()] * lw.MAX_ATTEMPTS))
     assert res_x["executable"] is False
 
 
@@ -590,13 +596,15 @@ def test_non_verbatim_voice_gets_candidates_from_its_bound_evidence():
     check_plan_before_generation(res["plan"], novel_text=NOVEL_E)
 
 
-def test_no_legal_option_stops_before_sending_with_a_reason():
-    """证据也不逐字（覆盖不了）⇒ 不发修订请求，记录逐条不可修原因."""
-    ctx = vr.prepare(_answer_e(JOINED, evidence="原文里没有的证据"), NOVEL_E)
+def test_no_legal_option_regenerates_and_keeps_the_reason():
+    """证据也不逐字（覆盖不了）⇒ 不做声音修订，整稿重生成；用尽后保留逐条不可修原因."""
+    bad = _answer_e(JOINED, evidence="原文里没有的证据")
+    ctx = vr.prepare(bad, NOVEL_E)
     assert [b["id"] for b in ctx["blocked"]] == ["N1"]
-    svc = _Svc([_answer_e(JOINED, evidence="原文里没有的证据")])
+    svc = _Svc([bad] * lw.MAX_ATTEMPTS)
     res = lw.generate_lightweight_outline_result(NOVEL_E, service=svc)
-    assert res["executable"] is False and svc.schemas == ["lightweight_outline"]
+    assert res["executable"] is False
+    assert svc.schemas == ["lightweight_outline"] * lw.MAX_ATTEMPTS
     assert "lightweight_voice_unfixable" in res["acceptance"]["codes"]
 
 

@@ -276,6 +276,17 @@ def test_hygiene_gates_catch_output_layout_and_scratch_leftover(tmp_path):
     assert {"output_layout", "scratch_leftover"} <= set(res["violations"])
 
 
+def test_hygiene_output_layout_respects_env_content_output_base(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / "tools").mkdir(parents=True)
+    (repo / "docs").mkdir(parents=True)
+    _write(repo / ".env.content", "OUTPUT_BASE=./custom_out\n")
+    _write(repo / "custom_out" / "stray_dir" / "x.txt", "bad")
+    res = ts.check_repo_hygiene(repo)
+    assert res["ok"] is False
+    assert "output_layout" in res["violations"]
+
+
 def test_output_index_allows_work_dir_at_root(tmp_path):
     out = _build_sample_output(tmp_path, with_strays=False)
     violations, exceptions = oi.root_compliance(out)

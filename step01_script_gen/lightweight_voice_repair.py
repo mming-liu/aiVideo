@@ -636,11 +636,42 @@ def _row_view(r):
                               "claims", "replacements", "deletable")}
 
 
+def hard_reduction_lines(ctx) -> list:
+    """条数、汉字、时长、单条四维各自的硬减量（超限才列出；未超限的项不产生指令）."""
+    rows = ctx["rows"]
+    hard = []
+    excess_lines = len(rows) - line_limit()
+    if excess_lines > 0:
+        hard.append(f"条数 {len(rows)} > 上限 {line_limit()}，必须至少用空串删除 {excess_lines} 条"
+                    "（仅 deletable=true 的条目可删）")
+    han_total = sum(int(r.get("han") or 0) for r in rows)
+    excess_han = han_total - han_limit()
+    if excess_han > 0:
+        hard.append(f"汉字 {han_total} > 上限 {han_limit()}，必须至少净减 {excess_han} 字")
+    reduction = round(ctx["seconds"] - ctx["goal"], 2)
+    if reduction > 0:
+        hard.append(f"时长 {ctx['seconds']} 秒，必须至少净缩短 {reduction} 秒（到 {ctx['goal']} 秒以内）")
+    cap = float(single_shot_sec())
+    l_han = int(max_line_han())
+    single_over = [
+        f"{r['id']}({int(r.get('han') or 0)}字/{float(r.get('single_sec') or 0):.2f}s)"
+        for r in rows
+        if float(r.get("single_sec") or 0) > cap or int(r.get("han") or 0) > l_han
+    ]
+    if single_over:
+        hard.append(
+            f"单条超上限（≤ {l_han} 字且 ≤ {cap:g}s）：{'、'.join(single_over)}，必须压短或替换"
+        )
+    return hard
+
+
 def prompt(ctx):
     reduction = round(ctx["seconds"] - ctx["goal"], 2)
     must = [r["id"] for r in ctx["rows"] if r.get("editable")
             and (r["single_sec"] > single_shot_sec() or r["han"] > max_line_han())]
-    return ("基于当前稿，只提交 edits（id 和新 text），不要重抄整稿；未点名的字段保持原样。"
+    hard = hard_reduction_lines(ctx)
+    head = ("【本轮硬减量】" + "；".join(hard) + "。\n") if hard else ""
+    return (head + "基于当前稿，只提交 edits（id 和新 text），不要重抄整稿；未点名的字段保持原样。"
             "替换必须从该条 replacements 里逐字选一条，保持原说话人、语意、事实与节拍；"
             "仅 deletable=true 的条目可用空串删除；不得新增声音或删节拍。"
             + (f"必须处理的超限条目：{'、'.join(must)}。" if must else "")
@@ -695,8 +726,12 @@ def apply(answer, ctx, response):
         if not text:
             beat.update(voice_kind="none", speaker="")
     after = total(voices(result))
-    if after >= ctx["seconds"]:
-        raise ValueError(f"总时长没有下降：{ctx['seconds']} → {after}s")
+    before_rows, after_rows = voices(answer), voices(result)
+    lines_down = len(after_rows) < len(before_rows)
+    han_down = (sum(int(r["han"]) for r in after_rows)
+                < sum(int(r["han"]) for r in before_rows))
+    if after >= ctx["seconds"] and not (lines_down or han_down):
+        raise ValueError(f"总时长、条数、汉字均没有下降：{ctx['seconds']}s → {after}s")
     return result
 
 
