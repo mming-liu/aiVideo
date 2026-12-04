@@ -62,6 +62,86 @@ def load_report_plan(ch: Path, script: dict, plan_dir=None) -> dict:
     return plan
 
 
+def measured_speech_units(execution: dict, ch: Path) -> dict:
+    """边车身份核验通过的真实音频 → `check_speech_execution` 的 `measured_units`.
+
+    只认**三件事同时成立**的音频：边车存在、边车 `artifact_hash` == 文件摘要、
+    边车 `text_hash` == 计划声音文本摘要。任一不成立就不进 `measured_units`
+    （既不判通过、也不判超窗——缺证据本身由报告写 `not_measured`）。
+    """
+    import hashlib
+
+    from shared.audio_identity import read_identity
+
+    out: dict = {}
+    for ref, record in ((execution or {}).get("voices") or {}).items():
+        windows = [w for entry in ((execution or {}).get("shots") or {}).values()
+                   for w in (entry.get("windows") or []) if w.get("voice_ref") == ref]
+        if not windows:
+            continue
+        shot = windows[0].get("shot_index")
+        kind = record.get("kind")
+        if kind == "dialogue" and isinstance(shot, int):
+            path = audio_file(shot)
+        else:
+            path = narration_audio_file(int(shot or 0))
+        if not path.is_file():
+            continue
+        ident = read_identity(path)
+        if not isinstance(ident, dict) or not ident:
+            continue
+        try:
+            digest = hashlib.sha256(Path(path).read_bytes()).hexdigest()
+        except OSError:
+            digest = ""
+        text = str(record.get("text") or "")
+        want_text = hashlib.sha256(text.encode("utf-8")).hexdigest()
+        if not digest or str(ident.get("artifact_hash") or "") != digest:
+            continue
+        if str(ident.get("text_hash") or ident.get("text_sha256") or "") != want_text:
+            continue
+        actual = ident.get("duration_sec")
+        if not isinstance(actual, (int, float)) or isinstance(actual, bool):
+            continue
+        out[ref] = {"actual_sec": float(actual), "verified": True,
+                    "sha256": digest, "shot_index": shot,
+                    "provider": ident.get("provider"),
+                    "speaker": ident.get("speaker"),
+                    "planned_window": ident.get("planned_window")}
+    return out
+
+
+def speech_execution_section(script: dict, *, plan: dict | None = None,
+                             ch: Path | None = None) -> dict:
+    """S02/S05：发声执行解析 + 结构/冲突/实测检查（零模型调用）."""
+    from shared import speech_execution as se
+
+    execution = se.resolve_speech_execution(script, plan=plan)
+    durations = {}
+    for shot in script.get("shots") or []:
+        if not isinstance(shot, dict):
+            continue
+        value = shot.get("duration_sec")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            durations[shot.get("index")] = float(value)
+    measured = measured_speech_units(execution, Path(ch)) if ch else {}
+    problems = se.check_speech_execution(execution, durations=durations,
+                                         measured_units=measured or None)
+    planned = se.planned_fit_problems(execution, durations=durations)
+    return {
+        "schema": se.SCHEMA,
+        "status": execution.get("status"),
+        "voice_count": len(execution.get("voices") or {}),
+        "window_count": sum(len((s or {}).get("windows") or [])
+                            for s in (execution.get("shots") or {}).values()),
+        "measured_refs": sorted(measured),
+        "rejects": se.rejects(problems),
+        "advisory": [p for p in problems if p.get("severity") != se.SEVERITY_REJECT],
+        "planned_advisory": planned,
+        "resolved": execution,
+    }
+
+
 def build_report(script: dict, *, plan_dir: Path | None = None,
                  audio_mode: str | None = None, plan: dict | None = None) -> dict:
     from shared.audible_speech import missing_audible_speech_units
@@ -149,6 +229,13 @@ def build_report(script: dict, *, plan_dir: Path | None = None,
                 prep = json.loads(p.read_text(encoding="utf-8"))
             except Exception:
                 prep = None
+    # S02/S05：发声执行一节随报告一起产出（旧稿为 legacy_unclassified，不阻断）。
+    try:
+        _effective_plan = plan if isinstance(plan, dict) and plan else script.get("chapter_outline")
+        speech = speech_execution_section(script, plan=_effective_plan,
+                                          ch=plan_dir if plan_dir is not None else None)
+    except Exception as _sp_exc:                  # noqa: BLE001 - 报告不能被可选节拖垮
+        speech = {"status": "error", "error": str(_sp_exc)[:300], "rejects": []}
     return {
         "schema": "voice_unit_report.v1",
         "scope": current_scope_identity(),
@@ -169,8 +256,27 @@ def build_report(script: dict, *, plan_dir: Path | None = None,
         "audible_warnings": missing_audible_speech_units(
             script, units=units, audio_mode=audio_mode),
         "voice_preparation": prep,
+        "speech_execution": speech,
         "provider_calls": 0,
     }
+
+
+def _speech_md(section: dict) -> str:
+    lines = ["# 发声执行报告（只读，provider 调用 0）", "",
+             "- 状态：`%s`" % section.get("status"),
+             "- 声音 %s 条；发声窗口 %s 个；实测引用：%s" % (
+                 section.get("voice_count", 0), section.get("window_count", 0),
+                 "、".join(section.get("measured_refs") or []) or "无"),
+             "- 拒收 %d 条；提示 %d 条；估时提示 %d 条" % (
+                 len(section.get("rejects") or []),
+                 len(section.get("advisory") or []),
+                 len(section.get("planned_advisory") or [])), ""]
+    for p in section.get("rejects") or []:
+        lines.append("- **拒收** `%s` `%s`：%s" % (
+            p.get("code"), p.get("path"), p.get("reason")))
+    for p in (section.get("advisory") or []) + (section.get("planned_advisory") or []):
+        lines.append("- 提示 `%s`：%s" % (p.get("code"), p.get("reason")))
+    return "\n".join(lines) + "\n"
 
 
 def _md(report: dict) -> str:
@@ -208,6 +314,18 @@ def _md(report: dict) -> str:
             lines.append("- shot %s（%s）：%s；声明：%s" % (
                 w.get("shot"), w.get("field"), w.get("code"),
                 (w.get("declaration") or "").replace("|", "\\|")))
+    sp = report.get("speech_execution") or {}
+    lines += ["", "## 发声执行（speech_execution.v1）", "",
+              "- 状态：`%s`；声音 %s 条；发声窗口 %s 个；实测引用：%s" % (
+                  sp.get("status"), sp.get("voice_count", 0),
+                  sp.get("window_count", 0),
+                  "、".join(sp.get("measured_refs") or []) or "无")]
+    for p in sp.get("rejects") or []:
+        lines.append("- **拒收** `%s` %s：%s" % (p.get("code"), p.get("path"),
+                                               (p.get("reason") or "").replace("|", "\\|")))
+    for p in (sp.get("advisory") or []) + (sp.get("planned_advisory") or []):
+        lines.append("- 提示 `%s`：%s" % (p.get("code"),
+                                          (p.get("reason") or "").replace("|", "\\|")))
     return "\n".join(lines) + "\n"
 
 
@@ -217,12 +335,56 @@ def main() -> int:
     parser.add_argument("--plan-dir", default=None)
     parser.add_argument("--audio-mode", default=None,
                         help="声音合同（如 tts_mix；默认读 MERGE_AUDIO_MODE）")
+    parser.add_argument("--plan-from-script", action="store_true",
+                        help="只读：直接使用稿内 chapter_outline（不读计划缓存）。"
+                             "计划缓存的 script_revision 与当前稿不符时，"
+                             "这是唯一不伪造身份的读取路径；报告会记录来源。")
+    parser.add_argument("--script", default=None,
+                        help="只读：改用指定稿件 JSON（默认 <chapter-dir>/script_result.json）")
+    parser.add_argument("--plan-json", default=None,
+                        help="只读：改用指定计划 JSON（隔离候选用；与 --plan-from-script 互斥）")
+    parser.add_argument("--speech-only", action="store_true",
+                        help="只读：只跑发声执行解析/检查，不构建 TTS 单元、不碰音色注册表")
     parser.add_argument("--out-json", required=True)
     parser.add_argument("--out-md", default=None)
     args = parser.parse_args()
 
     ch = Path(args.chapter_dir) if args.chapter_dir else chapter_dir()
-    script = json.loads((ch / "script_result.json").read_text(encoding="utf-8"))
+    script = json.loads((Path(args.script) if args.script
+                         else ch / "script_result.json").read_text(encoding="utf-8"))
+    plan_source = "cache_or_dir"
+    if args.plan_json:
+        plan = json.loads(Path(args.plan_json).read_text(encoding="utf-8"))
+        plan_source = "file:%s" % args.plan_json
+    elif args.plan_from_script:
+        _embedded = script.get("chapter_outline")
+        if not isinstance(_embedded, dict) or not _embedded:
+            raise SystemExit("--plan-from-script 要求稿内带 chapter_outline")
+        plan = _embedded
+        plan_source = "script.chapter_outline"
+    else:
+        plan = load_report_plan(ch, script, plan_dir=args.plan_dir)
+    if args.speech_only:
+        # 只跑发声执行一节：不读音色注册表、不构建 TTS 单元、provider 调用 0。
+        report = {
+            "schema": "voice_unit_report.speech.v1",
+            "scope": current_scope_identity(),
+            "script_revision": str(script.get("script_revision") or ""),
+            "plan_source": plan_source,
+            "speech_execution": speech_execution_section(script, plan=plan, ch=ch),
+            "provider_calls": 0,
+        }
+        out = Path(args.out_json)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
+        if args.out_md:
+            Path(args.out_md).write_text(_speech_md(report.get("speech_execution") or {}),
+                                         encoding="utf-8")
+        _sp = report["speech_execution"]
+        print(json.dumps({"ok": True, "speech_status": _sp.get("status"),
+                          "rejects": [p.get("code") for p in _sp.get("rejects") or []],
+                          "json": str(out), "provider_calls": 0}, ensure_ascii=False))
+        return 0
     # S41：只读报告不得因“给新角色分配音色”写正式 global/voice_registry.json。
     # 把注册表路径临时指向复制件；没有现成注册表时用空临时表。
     import os
@@ -239,7 +401,6 @@ def main() -> int:
         shutil.copyfile(_src, _dst)
     os.environ["TTS_VOICE_REGISTRY_PATH"] = str(_dst)
     reset_registry_cache()
-    plan = load_report_plan(ch, script, plan_dir=args.plan_dir)
     try:
         report = build_report(script, plan_dir=Path(args.plan_dir) if args.plan_dir else None,
                               audio_mode=args.audio_mode, plan=plan)
@@ -251,6 +412,7 @@ def main() -> int:
         reset_registry_cache()
     out = Path(args.out_json)
     out.parent.mkdir(parents=True, exist_ok=True)
+    report["plan_source"] = plan_source
     out.write_text(json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8")
     if args.out_md:
         Path(args.out_md).write_text(_md(report), encoding="utf-8")

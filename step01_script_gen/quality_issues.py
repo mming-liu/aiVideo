@@ -1524,6 +1524,426 @@ def _adjacent_duplicate_issues(script: dict) -> list[Issue]:
     return issues
 
 
+# ---------------------------------------------------------------------------
+# Q07（2026-12-03）：Step01 确定性后置检查增强（S1-1 ~ S1-5，0 元、只读）.
+#
+# 这 5 项都是**确定性后置检查**：估时复用 `timecode._estimate_duration`，文本
+# 相似度复用 `shared.split_similarity.jaccard_bigram`，在场判定复用
+# `shared.frame_spec.is_on_screen` / `shared.spatial_contract.frame_entries_of`，
+# 不新增模型调用、不写任何字段；命中的问题进 structured issues，由修复轮按
+# `code` / `field_path` 的最小授权面处理（登记见 `repair_fields._REPAIR_CODE_FIELDS`）。
+#
+# 阈值全部是**启发式判据**（按真实踩坑样本定的最小可辨识阈值，未做统计校准）：
+# 先以能确定性复现的形态拦截，误伤面靠每项下面的豁免条件收窄——不把「文本像」
+# 直接当成内容结论，也不为过门放宽判据。代码不得出现具体作品的人名/情节。
+#
+# | 编号 | code | 严重度 |
+# | S1-1 | audio_cue_narration_mismatch | hard |
+# | S1-2 | ff_lf_near_duplicate | visual_risk |
+# | S1-3 | speech_duration_over_shot_duration | hard |
+# | S1-4 | offscreen_character_name_leak | visual_risk |
+# | S1-5 | support_id_unregistered / scene_object_size_missing | advisory |
+# ---------------------------------------------------------------------------
+#: S1-2 同镜 ff/lf 文本近重复阈值：与 `timecode` 拆分镜自检 / `duplicate_shot_merge`
+#: 的「雷同」口径同阈（0.85），不另立一套相似度阈值。
+S1_FF_LF_SIM_THRESHOLD = 0.85
+#: S1-2 最小比较长度（去标点后）：太短的描述相似度没有判别力，不报。
+S1_FF_LF_MIN_CHARS = 12
+#: S1-3 台词估时余量：TTS 实测语速/停顿与 `_estimate_duration` 的偏差安全垫。
+#: 余量内不报；超出说明本镜时长放不下该台词（Step03 会超窗）。
+S1_SPEECH_DURATION_MARGIN_SEC = 0.5
+#: S1-5 载具类 scene_object 类别词（category 字段的确定性分类词，非作品词）。
+S1_VEHICLE_CATEGORY_MARKERS = ("船", "舟", "车", "轿", "载具")
+
+# 「人声=…」槽位（真实脚本里 `=` 与 `：` 两种写法并存，取到分号/换行为止）
+_S1_AUDIO_VOICE_RE = re.compile(r"人声\s*[=:：]\s*([^；;\n]*)")
+_S1_AUDIO_NO_VOICE = frozenset({"无", "-", "—", "无。"})
+# 「角色名+言语动词+冒号」前缀的通用形态：仅用于**角色表缺失/角色未登记**时把
+# 说话人前缀从估时正文里剥掉；角色表可用时优先走 shared.dialogue.strip_speaker_prefix
+# 的精确身份实现（与 TTS 身份入口同一口径，不猜名字）。
+_S1_SPEECH_LABEL_RE = re.compile(
+    r"^[一-鿿]{1,6}(?:[低轻冷沉颤扬怒笑急缓朗慢]*声?)?"
+    r"(?:道|说|问|答|喊|叫|叹|喝|骂|曰)(?:道|说)?[：:]\s*")
+# 声明的必须是**旁白载体**（旁白/画外音/独白）——这些必须有可播正文
+_S1_NARRATION_VOICE_MARKERS = ("旁白", "画外音", "内心独白", "独白")
+# 声明的必须是**说话**（不是惊叫/闷哼/娇笑这类非言语发声）——这些也必须有台词
+_S1_SPEECH_VERB_MARKERS = (
+    "说道", "问道", "答道", "喊道", "喝道", "骂道", "念道", "唱道",
+    "吩咐", "命令", "开口", "出声", "问话", "答话", "说话", "劝说",
+    "质问", "威胁", "恐吓", "汇报", "禀报", "回话",
+)
+
+
+def _s1_has_spoken_content(text: str) -> bool:
+    """正文是否含可发声字符（去掉标点/符号后至少 1 个字）."""
+    return bool(re.sub(r"[^0-9A-Za-z一-鿿]", "", text or "").strip())
+
+
+def _s1_strip_speaker_label(text: str, characters) -> str:
+    """剥「说话人+言语动词+冒号」前缀 → 实际播出正文（与 TTS 正文入口同口径）.
+
+    优先 `shared.dialogue.strip_speaker_prefix`（要求完整角色名逐字相等，不猜名字）；
+    角色表缺失/角色未登记时退回通用前缀正则（仅用于估时，不用于身份判定）。
+    返回原文表示**没有可识别前缀**——调用方据此跳过只适用于台词行的判据。
+    """
+    from shared.dialogue import strip_speaker_prefix
+
+    raw = text or ""
+    try:
+        stripped = strip_speaker_prefix(raw, characters or [])
+    except Exception:  # noqa: BLE001 - 角色表格式异常时退回通用前缀，不影响本项检测
+        stripped = raw
+    if stripped != raw:
+        return stripped.strip()
+    match = _S1_SPEECH_LABEL_RE.match(raw)
+    if match:
+        return raw[match.end():].strip()
+    return raw
+
+
+def _s1_voice_declaration(audio_cue: str):
+    """解析 audio_cue 的人声声明 → ("none"|"voice"|None, 声明原文).
+
+    None = 没有可判定的人声声明（旧格式 cue 只有音效/背景音乐），不报。
+    """
+    match = _S1_AUDIO_VOICE_RE.search(audio_cue or "")
+    if match:
+        value = match.group(1).strip().strip("。 ")
+        if not value:
+            return None, ""
+        if value in _S1_AUDIO_NO_VOICE:
+            return "none", value
+        return "voice", value
+    if "纯环境音" in (audio_cue or ""):
+        return "none", "纯环境音"
+    return None, ""
+
+
+def _audio_cue_narration_issues(script: dict, shot: dict, shot_id) -> list[Issue]:
+    """S1-1：audio_cue 的人声载体声明与 narration_segment 的播出正文必须一致.
+
+    真实痛点（第 1 章第 1/2/14 镜）：`audio_cue` 写「人声=无」，`narration_segment`
+    却残留「旁白：…」——声音载体声明与台词自相矛盾，拖到 Step03 才发现。
+    - 声明无人声（人声=无/纯环境音）却有播出正文 → hard；
+    - 声明的是旁白/说话人声（旁白载体或明确言语动词），却没有播出正文 → hard。
+      非言语发声（惊叫/闷哼/娇笑等）不在此列：它们本来就不产生 TTS 台词。
+    两侧字段都可能写错，修复授权两侧都最窄（见 `_REPAIR_CODE_FIELDS`）。
+    """
+    from shared.dialogue import strip_narration_label
+
+    cue = str(shot.get("audio_cue") or "").strip()
+    if not cue:
+        return []
+    declared, value = _s1_voice_declaration(cue)
+    if declared is None:
+        return []
+    narration = str(shot.get("narration_segment") or "")
+    spoken = _s1_strip_speaker_label(
+        strip_narration_label(narration), script.get("characters") or [])
+    has_text = _s1_has_spoken_content(spoken)
+    label = f"镜头{shot.get('index')}"
+    if declared == "none" and has_text:
+        return [Issue(
+            code="audio_cue_narration_mismatch", severity="hard",
+            message=(
+                f"{label} audio_cue 声明人声「{value}」（无人声），但 narration_segment "
+                f"有实际播出正文（{len(spoken)} 字）——声音载体声明与台词自相矛盾。"
+                "修法二选一：①若本镜确实无人声，清空 narration_segment（并复核字幕/时间轴）；"
+                "②若台词要保留，把 audio_cue 的「人声=…」改成实际说话人或旁白载体。"),
+            shot_id=shot_id, field_path="audio_cue",
+            evidence=cue[:180], repairable=True)]
+    if declared == "voice" and not has_text:
+        speech_declared = (
+            any(marker in value for marker in _S1_NARRATION_VOICE_MARKERS)
+            or any(marker in value for marker in _S1_SPEECH_VERB_MARKERS))
+        if speech_declared:
+            return [Issue(
+                code="audio_cue_narration_mismatch", severity="hard",
+                message=(
+                    f"{label} audio_cue 声明人声「{value}」，但 narration_segment "
+                    "没有可播出的台词/旁白正文——Step03 不会产出这些人声。"
+                    "修法二选一：①补写台词/旁白正文；②把 audio_cue 的人声改成「无」。"),
+                shot_id=shot_id, field_path="narration_segment",
+                evidence=cue[:180], repairable=True)]
+    return []
+
+
+def _s1_frame_state_signature(shot: dict, text: str) -> dict:
+    """帧描述的**姿态/动作签名**（复用 Step01 既有状态抽取口径）.
+
+    只用于给 S1-2 做「动作/姿态无实质变化」的必要判据：签名不同 = 有可证明的
+    姿态/头部/表情变化，不报近重复；签名相同也不能证明动作真的一样（该状态表
+    只覆盖有限词表），所以它是收窄误报的豁免条件，不是充分判据。
+    """
+    from step01_script_gen.state_updates import extract_states
+
+    states = extract_states(text, _char_names(shot))
+    return {name: tuple(sorted(fields.items())) for name, fields in states.items()}
+
+
+def _ff_lf_near_duplicate_issues(shot: dict, shot_id) -> list[Issue]:
+    """S1-2：同镜 ff_desc 与 lf_desc 文本雷同 → 首尾帧无动作差（visual_risk）.
+
+    真实痛点（第 1/5 镜）：同镜首尾帧描述高度雷同，生图几乎复刻，图生视频没有
+    动作可插值。既有 `_adjacent_duplicate_issues` 只查相邻两镜，不查同镜首尾帧。
+
+    - 相似度：`shared.split_similarity.jaccard_bigram`（与 timecode 拆镜自检同源），
+      在 `_kf_clean_text` 规范化（去标点/角色锚定块）后比较；
+    - 「动作/姿态无实质变化」：`state_updates.extract_states` 的逐角色姿态/头部/
+      表情签名或 `_pose_categories` 有差异 → 不报；
+    - 显式静镜（K3 同口径静态标记）不报——静态镜本就该首尾一致，不强制改写。
+    """
+    from shared.split_similarity import jaccard_bigram
+
+    ff = str(shot.get("ff_desc") or "").strip()
+    lf = str(shot.get("lf_desc") or "").strip()
+    if not ff or not lf:
+        return []
+    clean_ff, clean_lf = _kf_clean_text(ff), _kf_clean_text(lf)
+    if min(len(clean_ff), len(clean_lf)) < S1_FF_LF_MIN_CHARS:
+        return []
+    # 显式静镜豁免：与 constraints.ff_lf_redundancy（K3）共用同一静态标记源，
+    # 不在这里复制词表；约束层不在本阶段改动范围内，因此只读复用。
+    from step01_script_gen.constraints.ff_lf_redundancy import _STATIC_SHOT_MARKERS
+
+    motion = str(shot.get("motion_desc") or "")
+    if any(marker in f"{ff}{lf}{motion}" for marker in _STATIC_SHOT_MARKERS):
+        return []
+    sim = jaccard_bigram(clean_ff, clean_lf)
+    if sim < S1_FF_LF_SIM_THRESHOLD:
+        return []
+    if _s1_frame_state_signature(shot, ff) != _s1_frame_state_signature(shot, lf):
+        return []
+    if _pose_categories(ff) != _pose_categories(lf):
+        return []
+    return [Issue(
+        code="ff_lf_near_duplicate", severity="visual_risk",
+        message=(
+            f"镜头{shot.get('index')} ff_desc 与 lf_desc 规范化后相似度 {sim:.0%} "
+            f"≥ {S1_FF_LF_SIM_THRESHOLD:.0%}，且姿态/动作无实质变化——首尾帧会长得"
+            "几乎一样，图生视频没有动作差可插值。修法二选一：①把 lf_desc 改写成本镜"
+            "动作结束态（姿态/位置/可见动作必须推进，并与 motion_desc 一致）；"
+            "②若本镜确实是显式静镜，在 ff_desc/motion_desc 写明「固定机位/静止」等"
+            "静态标记。"),
+        # 定位取 ff_desc（成对判据的另一半是 lf_desc，文案已点名）；修复面由
+        # `_REPAIR_CODE_FIELDS` 精确给 ff_desc+lf_desc——不写 "ff_desc/lf_desc"
+        # 这类复合路径，避免它不是真实叶子时退回文案关键词推导、把授权面撑宽。
+        shot_id=shot_id, field_path="ff_desc",
+        evidence=f"jaccard={sim:.4f}", repairable=True)]
+
+
+def _speech_duration_issues(script: dict, shot: dict, shot_id) -> list[Issue]:
+    """S1-3：单镜台词估时（已剥说话人前缀）+ 余量 > 本镜 duration_sec → hard.
+
+    真实痛点（第 1 章第 12/13 镜）：台词估时 9.95s / 7.45s，本镜只有 6s；总时长
+    未超 15s 上限所以旧检查放行，到 Step03 TTS 必然超窗。判据只用 Step01 既有
+    估时口径（`timecode._estimate_duration`，TTS 正文=剥前缀后的文本），不另立
+    一套语速表。
+
+    边界（避免误伤）：只查**带说话人前缀的台词行**（无前缀）说明时长本就由同一
+    估时推导，本项不重复判定；估时触到 `MIN_SHOT_DURATION` 下限时余量无意义，跳过。
+    """
+    from shared.dialogue import has_dialogue, strip_narration_label
+    from step01_script_gen.timecode import MIN_SHOT_DURATION, _estimate_duration
+
+    narration = str(shot.get("narration_segment") or "")
+    text = strip_narration_label(narration)
+    if not text or not has_dialogue(text):
+        return []
+    spoken = _s1_strip_speaker_label(text, script.get("characters") or [])
+    if spoken == text:
+        return []  # 无「说话人前缀」可剥 → 不是本项覆盖的台词行（时间轴自身估时已含整句）
+    if not _s1_has_spoken_content(spoken):
+        return []
+    try:
+        duration = float(shot.get("duration_sec") or shot.get("duration") or 0)
+    except (TypeError, ValueError):
+        return []
+    if duration <= 0:
+        return []
+    estimate = float(_estimate_duration(spoken))
+    if estimate <= float(MIN_SHOT_DURATION) + 1e-9:
+        return []  # 触到最小镜长下限：时长由 MIN_SHOT_DURATION 决定，余量判据不适用
+    needed = estimate + S1_SPEECH_DURATION_MARGIN_SEC
+    if needed <= duration + 1e-9:
+        return []
+    return [Issue(
+        code="speech_duration_over_shot_duration", severity="hard",
+        message=(
+            f"镜头{shot.get('index')} 台词（已剥离说话人前缀）估时 {estimate:.2f}s + "
+            f"{S1_SPEECH_DURATION_MARGIN_SEC:.1f}s 余量 = {needed:.2f}s > 本镜时长 "
+            f"{duration:.2f}s——Step03 TTS 会超出镜窗被截断/被迫加速。"
+            f"修法二选一：①把本镜 duration 提到 ≥ {needed:.2f}s（不超过单镜上限）；"
+            "②拆镜或精简台词（不得静默截断发声）。"),
+        shot_id=shot_id, field_path="duration",
+        evidence=(f"estimate={estimate:.2f} margin={S1_SPEECH_DURATION_MARGIN_SEC} "
+                  f"duration={duration:.2f}"),
+        repairable=True)]
+
+
+def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue]:
+    """S1-4：未上镜/画外角色名泄漏进视觉描述或 prompt → visual_risk.
+
+    真实痛点（「粉红大象」类）：画面描述写「某人在画外/不见某人」时，生图模型
+    看到人名会直接把人画进画面；即使是否定/画外措辞也会被画出来。
+
+    - 逐帧（ff/lf）：该帧 `frame_layouts` 里 on_screen=false 或未登记为在场的
+      角色名出现在本帧 desc；
+    - prompt（镜头级聚合描述）：本镜**任何帧**都未上镜的角色名出现在 prompt。
+    只在 `frame_layouts` 存在时判定（旧格式无法确定逐帧在场，交给既有布局检查，
+    不在此猜）；角色名来自输入（char_layout/frame_layouts/characters），不写死。
+    """
+    frame_layouts = shot.get("frame_layouts")
+    if not isinstance(frame_layouts, dict):
+        return []
+    from shared.frame_spec import is_on_screen
+    from shared.spatial_contract import frame_entries_of
+
+    frames = dict(frame_entries_of(shot))
+    if not frames:
+        return []
+    roster: set = set()
+    on_screen_any: set = set()
+    for entries in frames.values():
+        for entry in entries:
+            name = str(entry.get("name") or "").strip()
+            if not name:
+                continue
+            roster.add(name)
+            if is_on_screen(entry):
+                on_screen_any.add(name)
+    roster.update(name for name in _char_names(shot) if name)
+    chapter_names = {
+        str(item.get("identifier") or item.get("name") or "").strip()
+        for item in (script.get("characters") or []) if isinstance(item, dict)}
+    known = (roster | chapter_names) - {""}
+    label = f"镜头{shot.get('index')}"
+    issues: list[Issue] = []
+    for frame_id, field_path in (("ff", "ff_desc"), ("lf", "lf_desc")):
+        entries = frames.get(frame_id)
+        text = str(shot.get(field_path) or "").strip()
+        if not entries or not text:
+            continue
+        present = {str(entry.get("name") or "").strip()
+                   for entry in entries if is_on_screen(entry)}
+        for name in sorted(known - present):
+            if name not in text:
+                continue
+            issues.append(Issue(
+                code="offscreen_character_name_leak", severity="visual_risk",
+                message=(
+                    f"{label} 的 {field_path} 出现「{name}」，但该角色在本帧 "
+                    f"frame_layouts.{frame_id} 中未登记为在场（on_screen=false 或本帧"
+                    "未上镜）——生图模型看到名字会把人画进画面（画外/否定措辞同样会被"
+                    f"画出来）。修法二选一：①改写 {field_path}，用「画外/身后」等泛称"
+                    f"且不写角色名；②若该角色确实要在本帧画面中，给 frame_layouts.{frame_id} "
+                    "补该角色条目并置 on_screen=true、补齐构图。"),
+                shot_id=shot_id, frame_id=frame_id, entity_id=name,
+                field_path=field_path, evidence=text[:160], repairable=True))
+    prompt = str(shot.get("prompt") or "").strip()
+    if prompt:
+        for name in sorted(known - on_screen_any):
+            if name not in prompt:
+                continue
+            issues.append(Issue(
+                code="offscreen_character_name_leak", severity="visual_risk",
+                message=(
+                    f"{label} 的 prompt 出现「{name}」，但该角色在本镜任何帧的 "
+                    "frame_layouts 中都不在场（on_screen=false / 未上镜）——prompt 是"
+                    "逐帧生图的聚合描述，写到名字会让模型把画外角色画进画面。"
+                    "修法二选一：①改写 prompt，用画外指代/泛称且不写角色名；"
+                    "②若该角色确实在本镜出镜，先在对应帧 frame_layouts 登记 "
+                    "on_screen=true 再保留名字。"),
+                shot_id=shot_id, entity_id=name, field_path="prompt",
+                evidence=prompt[:160], repairable=True))
+    return issues
+
+
+def _s1_positive_number(value) -> bool:
+    """数值字段是否为正的有限数（米制尺寸校验用）."""
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    return number > 0
+
+
+def _support_registration_issues(script: dict) -> list[Issue]:
+    """S1-5：support.id 未登记 / 载具类 scene_objects 缺尺寸 → advisory（不阻断）.
+
+    真实痛点：旧格式章（无 `spatial_contract`）里 59 条 support.id 完全静默，
+    到 Step02a 才发现没有注入尺寸；本项以**advisory** 记账，保持旧格式兼容——
+    有 `spatial_contract` v1 时未登记 id 已由 `spatial_contract_findings` 报
+    hard，此处不重复报。载具尺寸缺失是脚本级提示（不绑定某一镜），`shot_id=None`。
+    """
+    from shared.spatial_contract import contract_version, frame_entries_of, is_v1
+
+    issues: list[Issue] = []
+    if not is_v1(script):
+        version = contract_version(script)
+        version_label = "未声明（null）" if version is None else repr(version)
+        targets = [("hook", script.get("hook"))] if isinstance(script.get("hook"), dict) else []
+        targets += [(shot.get("index", i + 1), shot)
+                    for i, shot in enumerate(script.get("shots") or [])]
+        for shot_id, shot in targets:
+            if not isinstance(shot, dict):
+                continue
+            unregistered: list[str] = []
+            first_path = ""
+            for frame_id, entries in frame_entries_of(shot):
+                for entry in entries:
+                    support = entry.get("support")
+                    if not isinstance(support, dict):
+                        continue
+                    raw_id = support.get("id")
+                    support_id = raw_id.strip() if isinstance(raw_id, str) else ""
+                    if not support_id or support_id in unregistered:
+                        continue
+                    unregistered.append(support_id)
+                    if not first_path:
+                        first_path = f"frame_layouts.{frame_id}.support.id"
+            if not unregistered:
+                continue
+            issues.append(Issue(
+                code="support_id_unregistered", severity="advisory",
+                message=(
+                    f"镜头{shot_id} 的 frame_layouts 使用 support.id="
+                    f"{'、'.join(unregistered)}，但 script.spatial_contract 为 "
+                    f"{version_label}（不是 v1 登记）——存在 support.id 却没有登记的空间"
+                    "实例：Step02a 无法据登记注入载具/空间的真实尺寸锚点，跨镜空间连戏"
+                    "也无从校验，只能到出图阶段才发现。修法：在 spatial_contract.spaces "
+                    "里登记这些 id（含 scene_object/尺寸、regions、reference），或移除"
+                    "未登记的 support.id。旧格式仍可继续运行（本条 advisory 不阻断）。"),
+                shot_id=shot_id, field_path=first_path,
+                evidence=", ".join(unregistered[:8]),
+                # 显式「无字段级修复目标」→ 定向修复不授权（与 prop_state_anchor
+                # 同口径的三态约定：[] 比 None 更明确，避免文案关键词回退把授权面
+                # 撑到整块 frame_layouts）。本项 advisory 本就不会进修复轮。
+                repair_targets=[], repairable=False))
+    scene_objects = script.get("scene_objects")
+    if isinstance(scene_objects, dict):
+        for name, obj in scene_objects.items():
+            if not isinstance(obj, dict):
+                continue
+            category = str(obj.get("category") or "").strip()
+            if not any(marker in category for marker in S1_VEHICLE_CATEGORY_MARKERS):
+                continue
+            missing = [field for field in ("length_m", "width_m")
+                       if not _s1_positive_number(obj.get(field))]
+            if not missing:
+                continue
+            issues.append(Issue(
+                code="scene_object_size_missing", severity="advisory",
+                message=(
+                    f"载具类 scene_objects「{name}」（category={category}）缺 "
+                    f"{'、'.join(missing)}——Step02a 的载具尺度锚点无法注入，"
+                    "舱内可容人数/船宽等构图约束容易缩水失真。修法：补齐 "
+                    "length_m/width_m（米制，可同时补 height_m）；纯提示项，不阻断旧格式。"),
+                field_path=f"scene_objects.{name}", evidence=category or name,
+                repair_targets=[], repairable=False))
+    return issues
+
+
 # 结构收敛类阻塞码（v6.84，二次审核发现 1）：
 # 这两类缺陷**不能**由字段级修复解决——它们要求重新规划镜头切分（把超载段落拆成
 # 多个完整子镜、把过短镜头并入相邻剧情）。把它们单独成集，是为了让候选选择与
@@ -1765,6 +2185,15 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
         issues.extend(_keyframe_timeline_issues(shot, shot_id))
         # v6.124（用户口径 (a) 窄版）：kf 明确可见的人物缺布局条目 → blocking
         issues.extend(_kf_person_visibility_issues(shot, shot_id))
+        # Q07（2026-12-03）：Step01 确定性后置检查增强 S1-1 ~ S1-4（逐镜只读）。
+        # 只报不改：命中项经 quality gate 进入修复轮，授权面见 repair_fields。
+        issues.extend(_audio_cue_narration_issues(script, shot, shot_id))
+        issues.extend(_ff_lf_near_duplicate_issues(shot, shot_id))
+        issues.extend(_speech_duration_issues(script, shot, shot_id))
+        issues.extend(_offscreen_name_leak_issues(script, shot, shot_id))
+    # Q07 S1-5：脚本级 advisory（旧格式 support.id 未登记 / 载具缺尺寸），
+    # 显式不进 blocking：旧格式兼容项，只提示补登记/补尺寸，不阻断既有流程。
+    issues.extend(_support_registration_issues(script))
     # v6.103（2026-09-23 总计划阶段 2）：四类**跨字段**矛盾（在场/持物/帧阶段/
     # 结果动作支撑）。此前只有 model audit 能发现它们，结构化层看不见——于是
     # audit 报 blocking 而确定性层 PASS，两条口径互相矛盾、谁也无法驱动修复。

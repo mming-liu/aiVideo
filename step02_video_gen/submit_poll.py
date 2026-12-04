@@ -745,7 +745,7 @@ async def _submit_video_candidate(*, shot: dict, shot_dir: Path, video_path: Pat
         try:
             req = make_request(video_adapter, prompt, frame_paths, shot, characters=characters,
                                continuity_ref_image=continuity_ref_image, mode=mode,
-                               ref_sheet_dir=attempt / "refs",
+                               ref_sheet_dir=attempt / "refs", script=script,
                                media_policy=media_policy,
                                **({"retry_attempt": _read_qc_retry_state(shot_dir)["count"]}
                                   if production_output else {}))

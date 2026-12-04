@@ -141,6 +141,14 @@ class SpeechUnit:
     #: S04/A1：该发言角色的分级（primary/recurring 独占音色；minor/extra 走共享龙套池）。
     #: 空 = 旧单元/未分级（唯一性校验按独占处理，不放松保护）。
     voice_tier: str = ""
+    #: S05：这条声音在故事世界里**怎么被听见**（`spoken` / `inner_monologue` /
+    #: `narration`，取值单源在 `shared.speech_execution`）。空 = 旧单元/未声明契约：
+    #: 保持旧消费，**不推断**为心声、不宣称口型同步。
+    voice_delivery: str = ""
+    #: S05：该单元必须播完的**镜头局部**发声窗口 `(start_sec, end_sec)`（半开区间，
+    #: 秒）；None = 旧单元/没有窗口（沿用旧播放安排）。Step04 的播放起点必须取它，
+    #: 不是镜头起点；超窗由实测回验退回生产者，**不截音、不自动加速**。
+    speech_window: Optional[tuple] = None
 
     def as_request(self, *, text: str, output: str | None = None) -> TTSRequest:
         """按本单元的身份构造请求（**逐段**调用：text 是该段的正文）."""

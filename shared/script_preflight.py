@@ -129,7 +129,7 @@ def check_layout_presence(shot: dict, verified: bool = False) -> list[dict]:
     if len(frames) < 3:
         return []
     idx = int(shot.get("index") or 0)
-    from shared.spatial_contract import entry_in_scene, spatial_contract_verified
+    from shared.spatial_contract import entry_in_scene
     # 在场（非出镜）才算「在」：画外在场的人不应被报成漏画（仅空间契约已验证时）
     present = [{_norm(e.get("name")) for e in ents if entry_in_scene(e, verified)}
                for _label, ents, _d in frames]
@@ -451,6 +451,31 @@ def check_missing_audible_speech(script: dict, units=None, *,
     return missing_audible_speech_units(script, units, audio_mode=audio_mode)
 
 
+def check_speech_contract(script: dict) -> list[dict]:
+    """S03：发声/口型契约（`speech_execution.v1`）的 **reject** 项 → 预检 finding.
+
+    判据**单源**在 `shared.speech_execution.gate_problems`（与 Step01 终稿门同一
+    入口），这里只把记录映射成预检形状，不重算窗口/重叠/覆盖。旧稿
+    （`legacy_unclassified`）不产生 reject ⇒ 预检保持原读数。
+
+    `severity` 用预检既有的 `"hard"`：CLI 的 `--fail-on hard` 因此返回
+    `EXIT_FINDINGS`（4），与 C1/C6 同级，不新增退出码语义。
+    """
+    from shared.speech_execution import gate_problems, rejects
+    _execution, problems = gate_problems(script, plan=script.get("chapter_outline"))
+    out: list[dict] = []
+    for problem in rejects(problems):
+        out.append({
+            "code": str(problem.get("code") or ""),
+            "severity": "hard",
+            "shot": problem.get("shot_index"),
+            "frame": "speech",
+            "path": str(problem.get("path") or ""),
+            "message": str(problem.get("reason") or ""),
+        })
+    return out
+
+
 def run(script: dict, include_rules: bool = False, *,
         include_audible_speech: bool = False, speech_units=None,
         audio_mode: str | None = None) -> list[dict]:
@@ -470,6 +495,8 @@ def run(script: dict, include_rules: bool = False, *,
         if include_rules:
             issues.extend(check_rules(shot))
     issues.extend(check_image_prompt(script))
+    # S03：发声契约的 reject 项（旧稿无契约 ⇒ 空表）
+    issues.extend(check_speech_contract(script))
     if include_audible_speech:
         issues.extend(check_missing_audible_speech(
             script, speech_units, audio_mode=audio_mode))

@@ -25,6 +25,72 @@ def _pc(name, *args, **kwargs):
     return _pv(name)(*args, **kwargs)
 
 
+# ---------------------------------------------------------------------------
+# S05：发声语义与镜头局部窗口（单源 `shared.speech_execution`）
+# ---------------------------------------------------------------------------
+def speech_execution_for(script: dict, *, plan=None) -> dict:
+    """读取发声执行契约；读不到/旧稿返回空结构（**不推断**语义）.
+
+    本函数只读、不改脚本，也不吞掉"声明了契约但字段非法"的事实——那由
+    `shared.speech_execution` 自己的 problems 报告；这里只负责给单元绑定
+    已有的结构化事实。
+    """
+    from shared.speech_execution import resolve_speech_execution
+    if not isinstance(script, dict) or not isinstance(plan, dict) or not plan:
+        return {"shots": {}, "voices": {}, "problems": []}
+    try:
+        return resolve_speech_execution(script, plan=plan)
+    except Exception:  # noqa: BLE001 - 契约读取失败不能伪造语义
+        return {"shots": {}, "voices": {}, "problems": []}
+
+
+def speech_binding_for_text(execution: dict, *, shot_index, kind: str,
+                            text: str) -> dict:
+    """按**精确文本**把一条声音绑到契约里的语义/窗口（不按相似度猜）.
+
+    返回 `{"voice_ref", "voice_delivery", "speech_window"}`。对不上就保持空值：
+    旧稿/旧单元继续旧消费，不推断心声、不猜窗口。对白窗口只在**该镜唯一匹配**
+    时才绑定；对不上时仍可取声音实体的语义，但窗口留 None（宁可旧口径，不猜区间）。
+    """
+    out = {"voice_ref": "", "voice_delivery": "", "speech_window": None}
+    text = str(text or "").strip()
+    if not text or not isinstance(execution, dict):
+        return out
+    voices = execution.get("voices") or {}
+    if str(kind) == "narration":
+        for ref, record in voices.items():
+            if str(record.get("kind") or "") != "narration":
+                continue
+            if str(record.get("text") or "").strip() == text:
+                out["voice_ref"] = str(ref)
+                out["voice_delivery"] = str(record.get("voice_delivery") or "")
+                return out
+        return out
+    try:
+        index_key = int(shot_index)
+    except (TypeError, ValueError):
+        index_key = None
+    shots = execution.get("shots") or {}
+    entry = (shots.get(index_key) or shots.get(str(index_key)) or {}
+             if index_key is not None else {})
+    matched = [w for w in (entry.get("windows") or [])
+               if str(w.get("text") or "").strip() == text]
+    if len(matched) == 1:
+        window = matched[0]
+        out["voice_ref"] = str(window.get("voice_ref") or "")
+        out["voice_delivery"] = str(window.get("voice_delivery") or "")
+        out["speech_window"] = (float(window["start_sec"]), float(window["end_sec"]))
+        return out
+    for ref, record in voices.items():
+        if str(record.get("kind") or "") != "dialogue":
+            continue
+        if str(record.get("text") or "").strip() == text:
+            out["voice_ref"] = str(ref)
+            out["voice_delivery"] = str(record.get("voice_delivery") or "")
+            return out
+    return out
+
+
 def build_speech_units(script: dict, *, scope: dict | None = None,
                        script_revision: str = "", registry=None,
                        provider_name: str = "", only_indices=None,
@@ -99,15 +165,22 @@ def _build_speech_units_body(script: dict, *, scope: dict | None = None,
         return voice
 
     out: list = []
+    # S05：语义/窗口一次解析，逐单元按**精确文本**绑定（旧稿为空，保持旧消费）
+    execution = speech_execution_for(script, plan=plan)
     for shot in units_script:
         raw_for_speaker, text = _pc("_dialogue_speech", shot, plan, characters)
         if raw_for_speaker is None or not text:
             continue
         role = _pc("resolve_shot_speaker", shot, raw_for_speaker, characters, plan)["role"]
         role = _pc("canonical_character_role", role, characters)
+        binding = speech_binding_for_text(
+            execution, shot_index=(shot or {}).get("index", 0),
+            kind="dialogue", text=text)
         out.append(_pc("dialogue_speech_unit", shot, scope=scope, script_revision=revision,
                                         voice=_voice_for(role), provider_name=name,
-                                        text=text, voice_role=role))
+                                        text=text, voice_role=role,
+                                        voice_delivery=binding["voice_delivery"],
+                                        speech_window=binding["speech_window"]))
 
     if entries:
         _win, _ = _pc("_compute_voice_windows", script, shots)
@@ -131,9 +204,12 @@ def _build_speech_units_body(script: dict, *, scope: dict | None = None,
             end = _win.get(run[-1], (0.0, 0.0))[1] if run else 0.0
             start = float(tr.get("start") or 0.0)
             window = (start, float(end)) if run and float(end) > start else None
+            binding = speech_binding_for_text(
+                execution, shot_index=None, kind="narration", text=text)
             out.append(_pc("narration_speech_unit", i, text=text, scope=scope, script_revision=revision,
                                              voice=_voice_for(role), provider_name=name,
                                              window=window,
+                                             voice_delivery=binding["voice_delivery"],
                                              voice_role=role if "voice_role" in entry else ""))
     return out
 

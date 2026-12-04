@@ -31,7 +31,10 @@ DEFAULT_MODEL = "qwen-audio-3.1-tts-flash"
 DASHSCOPE_QWEN31_MAX_CHARS = 300
 #: 白名单（来源：官方 Qwen-Audio-TTS 声线列表；flash 支持这些系统声线）。
 #: longanhuan_v3.1 已由 2 字探测返回 200 验证；其余三个待第一次实际合成时复核。
-KNOWN_VOICE_IDS = ("xunanchuan_v3.1", "longanhuan_v3.1", "longxiaocheng_v3.1", "anmingyuan_v3.1")
+#: 2026-12 对照阿里云官方中文音色列表（help.aliyun.com 2.0 TTS 音色页）核实的 qwen-audio-3.1-tts-flash 系统音色。
+KNOWN_VOICE_IDS = ("xunanchuan_v3.1", "longanhuan_v3.1", "longxiaocheng_v3.1", "anmingyuan_v3.1",
+                   "longanyang_v3.1", "longjin_v3.1", "libai_v3.1", "longze_v3.1",
+                   "longshao_v3.1", "longanlang_v3.1", "longhao_v3.1", "longhuohuo_v3.1")
 _WAV_FORMAT = "wav"
 
 

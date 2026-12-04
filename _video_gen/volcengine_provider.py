@@ -401,6 +401,9 @@ class VolcengineVideoService(VideoGenerationService):
         """实际会发出去的文本 + 派生版本记录（Seedance 中文有效上限 ≈500 字符）。"""
         from shared.video_prompt_system import (SystemCameraError, apply_system_camera,
                                                 split_reference_block)
+        from shared.speech_request import (
+            split_prompt_block as _split_speech_block,
+        )
 
         cap_len = _model_prompt_cap(model)
         text = str(req.prompt or "")
@@ -409,15 +412,21 @@ class VolcengineVideoService(VideoGenerationService):
         # S02：压缩/截断前给系统段预留预算，组装后再核总长度。
         reserve = len(f"运镜：{camera}\n") if camera else 0
         if cap_len:
+            # S04：发声执行块是**不可截断尾块**——先整块切出，预算中扣除，压缩只
+            # 作用于正文；块本身装不下时明确阻断（不静默丢发声约束）。
+            body, speech_block = _split_speech_block(text)
             # S06：参考图清单块整块保留，不参与句级压缩；预算不足时明确阻断，
             # 不再让"图号被权重丢弃"成为静默结果。
-            body, ref_block = split_reference_block(text)
-            budget = cap_len - reserve - len(ref_block) - 20
+            body, ref_block = split_reference_block(body)
+            budget = cap_len - reserve - len(ref_block) - len(speech_block) - 20
             if budget < 80:
+                _code = ("prompt_speech_block_over_budget" if speech_block
+                         else "prompt_ref_block_over_budget")
                 raise VideoCapabilityError(
-                    "prompt_ref_block_over_budget",
-                    f"参考图清单块占 {len(ref_block)} 字符，正文可用预算仅 {budget}"
-                    f"（模型上限 {cap_len}）；禁止丢图号或截断后发送",
+                    _code,
+                    f"发声块 {len(speech_block)} + 参考清单块 {len(ref_block)} 字符，"
+                    f"正文可用预算仅 {budget}（模型上限 {cap_len}）；"
+                    "禁止截断必要发声约束或丢图号后发送",
                     field_path="prompt")
             ref_tags = re.findall(r"@\S+", body)
             ref_len = sum(len(t) + 1 for t in ref_tags)
@@ -437,7 +446,8 @@ class VolcengineVideoService(VideoGenerationService):
                                       "from_chars": len(body), "to_chars": target_body,
                                       "model_cap": cap_len})
                 body = body[:target_body]
-            text = body + ref_block
+            # 尾块顺序保持：正文 → 参考图清单 → 发声执行（不可截断）。
+            text = body + ref_block + speech_block
         result = apply_system_camera(text, camera, max_chars=cap_len, existing=[])
         if result["problems"]:
             problem = result["problems"][0]

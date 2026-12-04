@@ -7,8 +7,8 @@
 from pathlib import Path
 from step04_merge.stretch import has_audio_stream
 from step04_merge.timeline import (
-    ClipEntry, MergeTimeline, TimelineAudioTrack, TimelineError,
-    stable_shot_id,
+    AUDIO_EFFECT_NONE, ClipEntry, MergeTimeline, TimelineAudioTrack, TimelineError,
+    compute_windows, normalize_duration, quantize_transitions, stable_shot_id,
     transitions_from_legacy,
 )
 from shared.media_contract import (
@@ -120,8 +120,14 @@ def _build_timeline(clips, durations, transitions, *, scope, script_revision,
                     overlays=(), source=None, fps=MERGE_FPS, clip_has_audio=None,
                     shot_digests=None, tts_identities=None,
                     narration_identities=None, clip_pads=None,
-                    tts_atempo=None) -> MergeTimeline:
-    """旧参数（路径表 + 旧 transitions 列表）→ :class:`MergeTimeline`（唯一装配点）."""
+                    tts_atempo=None, tts_speech=None) -> MergeTimeline:
+    """旧参数（路径表 + 旧 transitions 列表）→ :class:`MergeTimeline`（唯一装配点）.
+
+    S05：``tts_speech`` 是逐镜发声安排 ``{clip_index: {"speech_window", "voice_delivery",
+    "atempo", "effect"}}``。有 ``speech_window``（镜头局部半开区间）时，音轨的绝对
+    ``start_sec/end_sec`` 取**窗口起点/终点**（不是镜头起点/终点）；没有则保持旧行为
+    （整镜播放，start/end 为 None）。
+    """
     clip_list = [Path(c) for c in clips]
     n = len(clip_list)
     kinds = list(clip_kinds or ["shot"] * n)
@@ -137,31 +143,66 @@ def _build_timeline(clips, durations, transitions, *, scope, script_revision,
         digest = None
         if shot_digests:
             digest = shot_digests.get(index, shot_digests.get(str(index)))
+        pad_sec = float((clip_pads or {}).get(i, 0.0) or 0.0)
+        # 时长先按**同一套**帧量化算出来：窗口换算需要最终绝对时间轴，
+        # 与 `validate_timeline` 的规范化结果逐字一致（幂等，不会二次补齐）。
+        frames, normalized = normalize_duration(float(durations[i]) + pad_sec, fps)
         entries.append(ClipEntry(
             shot_index=index, kind=kind,
             # 身份接已有单源：scope + 整稿 revision + 逐镜语义摘要（per_shot_revisions）
             stable_id=stable_shot_id(scope, script_revision, kind, index, digest),
-            path=clip_list[i], duration_sec=0.0,
-            raw_duration_sec=float(durations[i]), frames=0,
-            pad_sec=float((clip_pads or {}).get(i, 0.0) or 0.0),
+            path=clip_list[i], duration_sec=round(normalized, 9),
+            raw_duration_sec=float(durations[i]), frames=frames,
+            pad_sec=pad_sec,
             has_audio=bool(clip_has_audio[i]) if clip_has_audio is not None
             else has_audio_stream(clip_list[i])))
+    # 与 `validate_timeline` **同一套**量化后再算窗口：否则转场时长不是整帧时，
+    # 这里算出的绝对起点会与最终时间线差最多一帧，字幕/音轨就不再同源。
+    boundaries = quantize_transitions(boundaries, entries, fps)
+    clip_windows = compute_windows(entries, boundaries)
+
+    def _speech_of(position: int) -> dict:
+        raw = (tts_speech or {}).get(position)
+        if raw is None:
+            raw = (tts_speech or {}).get(str(position))
+        return dict(raw or {})
 
     tracks: list[TimelineAudioTrack] = []
     if audio_mode == "tts_mix":
         for i, path in enumerate(tts_paths or []):
             if not path:
                 continue
+            speech = _speech_of(i)
+            window = speech.get("speech_window")
+            start = end = None
+            if isinstance(window, (list, tuple)) and len(window) >= 2:
+                local_start = float(window[0])
+                local_end = float(window[1])
+                clip_dur = float(entries[i].duration_sec)
+                if not (0.0 <= local_start < local_end <= clip_dur + 1e-6):
+                    raise TimelineError(
+                        "speech_window_invalid",
+                        "镜头 %s 的发声窗口 %.3f..%.3f 不在片段 0..%.3f 内"
+                        % (entries[i].shot_index, local_start, local_end, clip_dur),
+                        shot_index=entries[i].shot_index)
+                start = round(clip_windows[i].start_sec + local_start, 9)
+                end = round(clip_windows[i].start_sec + local_end, 9)
             tracks.append(TimelineAudioTrack(
                 kind="shot_tts", stable_id=f"{entries[i].stable_id}:tts",
                 path=Path(path), clip_index=i, gain=_pv("_TTS_BASE_GAIN"),
-                atempo=float((tts_atempo or {}).get(i, 1.0) or 1.0),
+                start_sec=start, end_sec=end,
+                atempo=float(speech.get("atempo",
+                                        (tts_atempo or {}).get(i, 1.0)) or 1.0),
+                voice_delivery=str(speech.get("voice_delivery") or ""),
+                effect=str(speech.get("effect") or AUDIO_EFFECT_NONE),
                 identity=dict((tts_identities or {}).get(str(indexes[i])) or {}) or None))
     for track in (narration_tracks or []):
         tracks.append(TimelineAudioTrack(
             kind="narration", stable_id=f"narration:N{track['index']}",
             path=Path(track["path"]), start_sec=float(track["start"]),
             end_sec=float(track["end"]), gain=_pv("_NARRATION_GAIN"),
+            voice_delivery=str(track.get("voice_delivery") or ""),
+            effect=str(track.get("effect") or AUDIO_EFFECT_NONE),
             identity=dict((narration_identities or {}).get(str(track["index"])) or {}) or None))
 
     return MergeTimeline(

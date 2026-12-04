@@ -330,6 +330,10 @@ tests_local/
 !/docs/repo-hygiene/
 !/docs/repo-hygiene/**
 
+# 2026-12-04：发声语义/占嘴冲突/口型同步治理工作包与证据索引（唯一专题目录）
+!/docs/speech-delivery/
+!/docs/speech-delivery/**
+
 # 2026-11-29 H4：原根目录本地忽略的历史单次文档迁入 docs/archive/ 后继续保持本地忽略，不入版本库
 docs/archive/aiVideo-enhancement-delivery-2026-10-03.md
 docs/archive/aivideo_governance_plan-1.md

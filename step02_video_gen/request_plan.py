@@ -258,6 +258,15 @@ def build_frozen_request(req, *, shot: dict, scope: dict | None, script_revision
                 if _m not in _merged:
                     _merged.append(dict(_m))
             media_selection["modifications"] = _merged
+    # S04：发声执行的确定性摘要进入 `requirements`（整体进 request_key）。没有契约时
+    # 不加这个键——旧稿请求身份逐字不变，不会因本包全量失效。
+    _speech = getattr(req, "speech_execution", None)
+    _requirements = dict(requirements or {})
+    if isinstance(_speech, dict) and str(_speech.get("digest") or "").strip():
+        _requirements["speech_execution"] = {
+            "status": str(_speech.get("status") or ""),
+            "digest": str(_speech.get("digest") or ""),
+        }
     # S03：媒体模式优先取 prepared（实际下发）的派生值，否则按最终 references 派生。
     from shared.video_media_plan import derive_media_mode
     _media_mode = str(getattr(prepared, "media_mode", "") or "")
@@ -272,7 +281,7 @@ def build_frozen_request(req, *, shot: dict, scope: dict | None, script_revision
         prompt=prompt,
         parameters=params,
         references=references,
-        requirements=dict(requirements or {}),
+        requirements=_requirements,
         source={
             "scope": scope or {},
             "shot_id": str(shot_id),

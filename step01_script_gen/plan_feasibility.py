@@ -2417,6 +2417,9 @@ def apply_voice_order_projection(plan) -> tuple:
     if isinstance(_pres2, dict) and isinstance(_pres2.get("dialogue_uids"), list):
         _uids = _pres2["dialogue_uids"]
         _pres2["dialogue_uids"] = [_uids[old - 1] for old in _new_order]
+    # S02：台词重排后**发声语义跟着改编号**（编号是派生字段，语义是实体属性）。
+    from shared.speech_execution import remap_plan_deliveries as _remap_deliveries
+    _remap_deliveries(_new, {"D%d" % old: "D%d" % new for old, new in _old_to_new.items()})
     return _new, {"changed": True, "reason": "projected",
                   "mapping": {str(o): _old_to_new[o] for o in _new_order}}
 
@@ -4340,6 +4343,18 @@ def plan_identity(plan) -> str:
     if _block:
         _entries = _block.get("entries") if isinstance(_block, dict) else _block
         _h.update(("\x00voice_adaptations\x00" + _va.entries_digest(_entries)).encode("utf-8"))
+    # S02：发声语义同属编号含义——同一条 Dk 从「说出口」改成「心声」会改变观众/在场者
+    # 听到的东西，旧稿的 plan_refs 不能再当成本轮声明。旧计划没有契约块 ⇒ 指纹不变。
+    _speech = (plan or {}).get("speech")
+    if isinstance(_speech, dict) and _speech:
+        _voices = _speech.get("voices") if isinstance(_speech.get("voices"), dict) else {}
+        _h.update(b"\x00speech\x00")
+        _h.update(str(int(_speech.get("version") or 0)).encode("utf-8"))
+        for _ref in sorted(_voices, key=lambda r: (str(r)[:1],
+                                                   int(str(r)[1:]) if str(r)[1:].isdigit() else 0)):
+            _item = _voices.get(_ref)
+            _h.update(("\x00%s\x00%s" % (_ref, (_item or {}).get("voice_delivery")
+                                         if isinstance(_item, dict) else "")).encode("utf-8"))
     return _h.hexdigest()[:12]
 
 
@@ -5306,6 +5321,11 @@ def _remap_dialogue_refs(plan, old_lines, kept_lines) -> list:
             _facts.append(str(_f))
     if _facts:
         plan["required_facts"] = _facts
+    # S02：被剔除的台词不能继续占着发声语义（否则重编号后语义会挂到另一句上）；
+    # 保留的按位置重映射，剔除的置空（撤下）。
+    from shared.speech_execution import remap_plan_deliveries as _remap_deliveries
+    _remap_deliveries(plan, {"D%d" % _i: ("D%d" % _map[_i] if _i in _map else "")
+                             for _i in range(1, len(old_lines or []) + 1)})
     _hc_out: list = []
     _hc_lost = False
     for _x in re.split("[;；,、]", str(plan.get("hook_carrier") or "")):
@@ -5380,6 +5400,10 @@ def _remap_narration_refs(plan, old_entries, kept_entries) -> list:
             _facts.append(str(_f))
     if _facts:
         plan["required_facts"] = _facts
+    # S02：旁白编号收窄后同步重映射发声语义（与 `_remap_dialogue_refs` 同一口径）。
+    from shared.speech_execution import remap_plan_deliveries as _remap_deliveries
+    _remap_deliveries(plan, {"N%d" % _i: ("N%d" % _map[_i] if _i in _map else "")
+                             for _i in range(1, len(old_entries or []) + 1)})
     return notes
 
 

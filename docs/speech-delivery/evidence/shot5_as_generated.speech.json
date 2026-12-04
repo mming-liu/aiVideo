@@ -1,0 +1,110 @@
+{
+  "schema": "voice_unit_report.speech.v1",
+  "scope": {
+    "chapter": 1,
+    "book_index": 1,
+    "book_name": "杀青州"
+  },
+  "script_revision": "",
+  "plan_source": "file:docs/speech-delivery/candidates/plan_shot5_scope.json",
+  "speech_execution": {
+    "schema": "speech_execution.v1",
+    "status": "invalid",
+    "voice_count": 1,
+    "window_count": 1,
+    "measured_refs": [
+      "D1"
+    ],
+    "rejects": [
+      {
+        "code": "speech_mouth_conflict",
+        "path": "shots[5].speech",
+        "reason": "镜头 5：杨旭 在 [3.00,6.00)「仰头轻啜饮酒」期间不能实际说话，但 D1 的开口区间 [0.00,6.00) 与之重叠 [3.00,6.00)（台词：D1「香唇吹彻梅花曲，我愿身为碧玉箫」）",
+        "severity": "reject",
+        "family": "speech_execution",
+        "shot_index": 5,
+        "actor": "杨旭",
+        "voice_ref": "D1",
+        "mouth_reason": "仰头轻啜饮酒",
+        "overlap_start": 3.0,
+        "overlap_end": 6.0
+      }
+    ],
+    "advisory": [],
+    "planned_advisory": [],
+    "resolved": {
+      "schema": "speech_execution.v1",
+      "version": 1,
+      "status": "invalid",
+      "voices": {
+        "D1": {
+          "voice_ref": "D1",
+          "kind": "dialogue",
+          "text": "香唇吹彻梅花曲，我愿身为碧玉箫",
+          "speaker": "杨旭",
+          "voice_delivery": "spoken",
+          "unit_uid": "d01",
+          "spans": [
+            [
+              0,
+              15
+            ]
+          ]
+        }
+      },
+      "shots": {
+        "4": {
+          "duration_sec": 5.0,
+          "windows": [],
+          "mouth_blocks": []
+        },
+        "5": {
+          "duration_sec": 6.0,
+          "windows": [
+            {
+              "shot_index": 5,
+              "voice_ref": "D1",
+              "text_span": [
+                0,
+                15
+              ],
+              "start_sec": 0.0,
+              "end_sec": 6.0,
+              "speaker_visibility": "on_screen",
+              "mouth_visibility": "visible",
+              "sync_requirement": "performance",
+              "voice_delivery": "spoken",
+              "speaker": "杨旭",
+              "text": "香唇吹彻梅花曲，我愿身为碧玉箫"
+            }
+          ],
+          "mouth_blocks": [
+            {
+              "shot_index": 5,
+              "actor": "杨旭",
+              "start_sec": 3.0,
+              "end_sec": 6.0,
+              "reason": "仰头轻啜饮酒"
+            }
+          ]
+        }
+      },
+      "problems": [
+        {
+          "code": "speech_mouth_conflict",
+          "path": "shots[5].speech",
+          "reason": "镜头 5：杨旭 在 [3.00,6.00)「仰头轻啜饮酒」期间不能实际说话，但 D1 的开口区间 [0.00,6.00) 与之重叠 [3.00,6.00)（台词：D1「香唇吹彻梅花曲，我愿身为碧玉箫」）",
+          "severity": "reject",
+          "family": "speech_execution",
+          "shot_index": 5,
+          "actor": "杨旭",
+          "voice_ref": "D1",
+          "mouth_reason": "仰头轻啜饮酒",
+          "overlap_start": 3.0,
+          "overlap_end": 6.0
+        }
+      ]
+    }
+  },
+  "provider_calls": 0
+}

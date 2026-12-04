@@ -34,7 +34,14 @@ from shared.media_contract import (
     quantize_frame_count,
 )
 from shared.subtitle_contract import SubtitleStyle, ffmpeg_subtitle_filter
-from step04_merge.timeline import MergeTimeline, TimelineError, validate_timeline
+from step04_merge.timeline import (
+    AUDIO_EFFECT_INNER_LIGHT,
+    AUDIO_EFFECT_NONE,
+    EFFECT_REQUIRED_DELIVERY,
+    MergeTimeline,
+    TimelineError,
+    validate_timeline,
+)
 
 BACKEND_NAME = "ffmpeg"
 
@@ -49,6 +56,17 @@ AUDIO_SAMPLE_RATE = 48000
 #: 可能差 1 ulp（1e-15 量级）。容差必须远大于它、又远小于任何一帧——**不能退半帧**，
 #: 那会改变非帧对齐窗口（如 `[0.52, 1.02)`）的取整规则（复核第十二轮二轮 P2）。
 ENABLE_EPS = 1e-6
+
+#: S06：心声轻效果 V1 —— **固定、带版本**的滤镜预设（参数写死，不开放任意 FFmpeg
+#: 字符串）。只做「近讲/略暗 + 短回声」的轻处理；尾音由编译层按混音窗口 `atrim`
+#: 收在窗口内（不延长整片、不截断正文）。`alimiter` 兜住回声叠加后的峰值，避免削波。
+INNER_MONOLOGUE_LIGHT_V1 = (
+    "highpass=f=120,lowpass=f=7000,aecho=0.8:0.55:40:0.12,alimiter=limit=0.9:level=0")
+
+#: 效果名 → 固定预设（只有这里登记的名字可以被编译进滤镜图）。
+AUDIO_EFFECT_PRESETS = {
+    AUDIO_EFFECT_INNER_LIGHT: INNER_MONOLOGUE_LIGHT_V1,
+}
 
 
 class RenderError(TimelineError):
@@ -95,6 +113,9 @@ class EncodeSettings:
     #: 2026-11-28 O8：BGM 氛围层（`step04_merge.bgm_mix.BgmConfig | None`）。
     #: `None` = 关闭（默认）：滤镜图与历史逐字节一致；非 None 才追加 BGM 输入与分支。
     bgm: object | None = None
+    #: S06：是否把逐轨 `effect` 预设编进滤镜图。`False` = **干声版**：同一时间线、
+    #: 同一播放安排（起点/变速/窗口都不变），只是不加效果——不新建并行时间线系统。
+    speech_effects: bool = True
 
 
 @dataclass(frozen=True)
@@ -303,6 +324,8 @@ def compile_graph(timeline: MergeTimeline, settings: EncodeSettings, *,
     非法时间线/非法字体/缺字形在这里（编码前）拒收。
     """
     warnings: list[str] = quality_warnings if quality_warnings is not None else []
+    #: S06：本次实际编进滤镜图的效果（写进 meta 留档；干声版为空）
+    applied_effects: list[dict] = []
 
     def _warn(message: str) -> None:
         warnings.append(message)
@@ -390,12 +413,45 @@ def compile_graph(timeline: MergeTimeline, settings: EncodeSettings, *,
                            if t.kind == "shot_tts" and t.clip_index is not None
                            and int(t.clip_index) == position), None)
             _atempo = float(getattr(_track, "atempo", 1.0) or 1.0)
-            _pre = (f"atempo={_atempo:.6f}," if _atempo > 1.0 + 1e-9 else "")
-            parts.append(
-                f"[{tts_index}:a]{_pre}aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                f"aresample={AUDIO_SAMPLE_RATE},atrim=duration={duration:.6f},"
-                f"asetpts=PTS-STARTPTS,apad=whole_dur={duration:.6f}[tts{position}]"
-            )
+            # S05：有发声窗口时，播放从**窗口起点**开始、只保留窗口内的音频；
+            # 没有窗口则保持旧行为（整镜播放，delay=0、长度=镜头时长）。
+            _local_start = 0.0
+            _window_len = duration
+            if _track is not None and _track.start_sec is not None \
+                    and _track.end_sec is not None:
+                _local_start = max(0.0, float(_track.start_sec) - windows[position].start_sec)
+                _window_len = max(0.0, float(_track.end_sec) - float(_track.start_sec))
+            _effect = str(getattr(_track, "effect", AUDIO_EFFECT_NONE) or AUDIO_EFFECT_NONE)
+            _preset = ""
+            if _effect != AUDIO_EFFECT_NONE:
+                _delivery = str(getattr(_track, "voice_delivery", "") or "")
+                if _delivery != EFFECT_REQUIRED_DELIVERY:
+                    raise RenderError(
+                        "effect_delivery_mismatch", "compile",
+                        f"效果 {_effect!r} 只允许作用于 {EFFECT_REQUIRED_DELIVERY} 轨；"
+                        f"clip {position} 的 voice_delivery={_delivery or '未声明'}",
+                        exit_code=2, clip_index=position, effect=_effect)
+                _preset = AUDIO_EFFECT_PRESETS.get(_effect, "")
+                if not _preset:
+                    raise RenderError("unknown_audio_effect", "compile",
+                                      f"未登记的音轨效果 {_effect!r}", exit_code=2,
+                                      clip_index=position, effect=_effect)
+            _chain = (f"atempo={_atempo:.6f}," if _atempo > 1.0 + 1e-9 else "")
+            _chain += (f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                       f"aresample={AUDIO_SAMPLE_RATE}")
+            if _preset and settings.speech_effects:
+                # S06：固定版本预设；只改滤镜图，**不改原始干声音频文件**。
+                _chain += "," + _preset
+                applied_effects.append({"clip_index": position, "effect": _effect,
+                                        "preset": _preset})
+            # 窗口内收尾：atrim 只保留窗口内的音频（超窗已由 audio_fit 拒收，
+            # 这里不是截字通道，而是把窗口外的静音/尾音挡在混音窗口之外）。
+            _chain += f",atrim=duration={_window_len:.6f},asetpts=PTS-STARTPTS"
+            if _local_start > 1e-6:
+                _delay_ms = max(0, int(round(_local_start * 1000)))
+                _chain += f",adelay={_delay_ms}|{_delay_ms}"
+            _chain += f",apad=whole_dur={duration:.6f}"
+            parts.append(f"[{tts_index}:a]{_chain}[tts{position}]")
             # S19-1：amix 默认 normalize=1，会把对白按输入数/权重和再除一次；
             # 与旁白混音（normalize=0）叠加后角色对白只剩 ~0.375（-8.5 dB）。
             # 逐镜 TTS 混音必须显式 normalize=0，权重才是真正的增益。
@@ -506,6 +562,8 @@ def compile_graph(timeline: MergeTimeline, settings: EncodeSettings, *,
             "windows": [(w.start_sec, w.end_sec) for w in windows],
             "inputs": [{"index": s.index, "role": s.role, "path": str(s.path),
                         "stable_id": s.stable_id} for s in inputs],
+            "speech_effects": bool(settings.speech_effects),
+            "effects": list(applied_effects),
             "warnings": list(warnings)}
     return inputs, ";".join(parts), cur_v, cur_a, meta
 
@@ -733,7 +791,8 @@ def get_backend(name: str = BACKEND_NAME):
 
 
 __all__ = [
-    "BACKEND_NAME", "SCHEMA_MEDIA_DECODE_EVIDENCE", "EncodeSettings", "InputSpec", "MediaInfo",
+    "AUDIO_EFFECT_PRESETS", "BACKEND_NAME", "INNER_MONOLOGUE_LIGHT_V1",
+    "SCHEMA_MEDIA_DECODE_EVIDENCE", "EncodeSettings", "InputSpec", "MediaInfo",
     "RenderError", "RenderResult", "build_decode_evidence", "build_inputs", "command_for",
     "compile_graph", "duration_tolerance_sec", "ffmpeg_version", "get_backend", "probe_media",
     "render", "resolve_encode_timeout", "write_decode_evidence",

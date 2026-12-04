@@ -1,0 +1,1103 @@
+# -*- coding: utf-8 -*-
+"""发声执行契约 `speech_execution.v1`——声音语义、发声窗口与占嘴约束的**单一权威**.
+
+## 为什么需要这一层
+
+`dialogue/narration` 是**运输与来源**标签：它说明这段声音来自台词还是旁白，以及音色
+按哪一类绑定。它**不说明**这段声音在故事世界里是怎么被听见的：
+
+- 人物**真的说出口**（在场者能听见）——嘴必须动，嘴被占用就是物理冲突；
+- **心声**（只有观众听见）——嘴不动，旁人不能"听见"；
+- **叙述旁白**（非叙事世界的声音）——画面里没有人因此开口。
+
+旧实现把这三件事混成一件：`narration_segment` 里出现"心声/不对口型"字样就当作口型豁免
+（`shared/execution_semantics._lipsync_disabled`），于是**文本措辞**能覆盖**结构冲突**；
+反过来，旧稿里没有任何字段能表达"谁在第几秒开口、嘴可不可见"，Step02b 的请求只能靠
+`narration_segment` 猜说话人，Step03/04 也只能按整段估时排时间——**丢失的信息不会因为
+下游检查通过而回来**。
+
+本模块把三者拆成独立字段：
+
+| 字段 | 位置 | 语义 |
+|---|---|---|
+| `voice_delivery` | 计划声音实体（`plan["speech"]["voices"]["D1"]`）；编辑视图的 `dialogue_units[]` / `narration_units[]` | `spoken` / `inner_monologue` / `narration` |
+| `voice_role` | 现有记录（`narration_lines[].voice_role`） | 谁在发声（`narrator` 或角色名），**不从音色或画面主体反推** |
+| `speech_windows` | 脚本镜头 `shots[i].speech.windows[]` | 本镜的局部时间窗 `[start_sec, end_sec)`、引用的声音实体、声音文本内的 code point 范围、可见性与同步要求 |
+| `mouth_blocks` | 脚本镜头 `shots[i].speech.mouth_blocks[]` | 特定角色**不能实际说话**的区间及动作依据（饮水/进食/吹奏…） |
+
+**位置口径**：`voice_delivery` 是声音**实体**的属性（一条台词不会因为它跨了两镜就变成
+心声），所以它跟着计划里的 D/N 引用走；`speech_windows` / `mouth_blocks` 是**镜头局部**
+事实（同一句台词在 6 秒镜头的第 3–6 秒播出），所以它跟着脚本镜头走。二者由
+`resolve_speech_execution()` 合并成下游唯一消费形态——Step02a/02b 的请求、Step03 的
+`SpeechUnit`、Step04 的时间线都只读这一份结果。
+
+**版本与兼容**：没有本契约的计划/脚本按 `legacy_unclassified` 处理——**保持旧消费行为**，
+不推断为心声、不宣称同步通过、不因"没报错"就算通过。新生成或显式迁移的计划必须带
+`plan["speech"]["schema"/"version"]` 与逐声音的 `voice_delivery`；脚本声明契约后，出声镜头
+必须带 `speech.windows`。缺字段、`null`、空白、未知枚举**分别报错并给字段路径**，
+不允许静默降级。
+
+## 时间与范围
+
+- 所有时间是**镜头局部秒数**，半开区间 `[start_sec, end_sec)`；
+- 拒绝负值、非有限值（NaN/Inf）、反向区间、超出镜头声明时长；
+- `text_span` 是**声音文本内的 code point 半开区间** `[start, end)`（`"桥已修好"` 的整句是
+  `[0, 4]`），不是 `narration_segment` 里的位置——`narration_segment` 带「说话人道：」前缀，
+  按它切会随排版漂移。
+
+## 检查分层（`check_speech_execution`）
+
+- **结构确定的问题**（reject）：字段/枚举/引用/区间/文本覆盖、同一镜两条声音时间窗重叠、
+  `spoken` 的说话人占嘴区间与实际开口区间重叠（**与是否出镜无关**，反打不能豁免）；
+- **估时与语义风险**（advisory）：镜长装不下估时、可见说话人把同步要求标成 `none`、
+  实测身份未核验——分别报告，不冒充真实音频结论；
+- **实测**（reject）：只有**身份核验通过**的实测时长才能判超窗；未核验的实测值只报
+  `speech_measure_unverified`，既不判通过也不当真实结论。
+
+本模块**不**判断"这条声音该不该存在"（那是计划的内容取舍），也**不**改写任何文本。
+"""
+from __future__ import annotations
+
+import math
+
+SCHEMA = "speech_execution.v1"
+CONTRACT_VERSION = 1
+
+DELIVERY_SPOKEN = "spoken"
+DELIVERY_INNER = "inner_monologue"
+DELIVERY_NARRATION = "narration"
+DELIVERIES = (DELIVERY_SPOKEN, DELIVERY_INNER, DELIVERY_NARRATION)
+
+SPEAKER_ON_SCREEN = "on_screen"
+SPEAKER_OFF_SCREEN = "off_screen"
+SPEAKER_UNKNOWN = "unknown"
+SPEAKER_VISIBILITIES = (SPEAKER_ON_SCREEN, SPEAKER_OFF_SCREEN, SPEAKER_UNKNOWN)
+
+MOUTH_VISIBLE = "visible"
+MOUTH_OBSCURED = "obscured"
+MOUTH_OUT_OF_FRAME = "out_of_frame"
+MOUTH_UNKNOWN = "unknown"
+MOUTH_VISIBILITIES = (MOUTH_VISIBLE, MOUTH_OBSCURED, MOUTH_OUT_OF_FRAME, MOUTH_UNKNOWN)
+
+SYNC_NONE = "none"
+SYNC_PERFORMANCE = "performance"
+SYNC_PRECISE = "precise"
+SYNC_REQUIREMENTS = (SYNC_NONE, SYNC_PERFORMANCE, SYNC_PRECISE)
+
+STATUS_RESOLVED = "resolved"
+STATUS_LEGACY = "legacy_unclassified"
+STATUS_INVALID = "invalid"
+STATUS_MISSING = "missing"
+STATUSES = (STATUS_RESOLVED, STATUS_LEGACY, STATUS_INVALID, STATUS_MISSING)
+
+SEVERITY_REJECT = "reject"
+SEVERITY_ADVISORY = "advisory"
+
+#: 每个码的**默认**严重度。`reject` = 阻断提交/生成；`advisory` = 报告，不阻断。
+SEVERITY = {
+    "speech_contract_missing": SEVERITY_ADVISORY,
+    "speech_contract_version_invalid": SEVERITY_REJECT,
+    "speech_contract_shape_invalid": SEVERITY_REJECT,
+    "speech_delivery_missing": SEVERITY_REJECT,
+    "speech_delivery_invalid": SEVERITY_REJECT,
+    "speech_voice_unknown": SEVERITY_REJECT,
+    "speech_voice_duplicate": SEVERITY_REJECT,
+    "speech_speaker_missing": SEVERITY_REJECT,
+    "speech_window_missing": SEVERITY_REJECT,
+    "speech_window_invalid": SEVERITY_REJECT,
+    "speech_window_text_span_invalid": SEVERITY_REJECT,
+    "speech_window_voice_not_declared": SEVERITY_REJECT,
+    "speech_window_out_of_shot": SEVERITY_REJECT,
+    "speech_window_overlap": SEVERITY_REJECT,
+    "speech_mouth_block_invalid": SEVERITY_REJECT,
+    "speech_mouth_conflict": SEVERITY_REJECT,
+    "speech_text_coverage_gap": SEVERITY_REJECT,
+    "speech_text_coverage_overlap": SEVERITY_REJECT,
+    "speech_sync_requirement_invalid": SEVERITY_REJECT,
+    "speech_sync_requirement_mismatch": SEVERITY_REJECT,
+    "speech_sync_none_for_visible_speaker": SEVERITY_ADVISORY,
+    "speech_duration_missing": SEVERITY_ADVISORY,
+    "speech_window_overflow_planned": SEVERITY_ADVISORY,
+    "speech_audio_overflow": SEVERITY_REJECT,
+    "speech_measure_unverified": SEVERITY_REJECT,
+}
+
+#: 可由提示文本推翻的旧豁免词——新契约下**不再**作为口型放行依据。
+LEGACY_LIPSYNC_CUES = ("心声", "内心独白", "不对口型", "无需口型", "口型分离", "OS", "画外音")
+
+
+# ---------------------------------------------------------------------------
+# 基础工具
+# ---------------------------------------------------------------------------
+def _text(value) -> str:
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _number(value):
+    """有限实数或 `None`（`bool` 不是数字，`NaN`/`Inf` 一律当非法）."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    if not math.isfinite(value):
+        return None
+    return float(value)
+
+
+def _rec(code, path, reason, *, severity=None, **fields) -> dict:
+    out = {"code": code, "path": path, "reason": reason,
+           "severity": severity or SEVERITY.get(code, SEVERITY_REJECT),
+           "family": "speech_execution"}
+    out.update(fields)
+    return out
+
+
+def rejects(problems) -> list:
+    return [p for p in (problems or []) if p.get("severity") == SEVERITY_REJECT]
+
+
+class SpeechExecutionBlocked(RuntimeError):
+    """发声执行契约的拒收信号（带结构化问题，调用方不得吞掉后继续）.
+
+    `problems` 是 `check_speech_execution` / `resolve_speech_execution` 的原始记录，
+    含字段路径、镜头、声音引用、重叠区间；上层可以原样写诊断，**不要**从文案里再猜。
+    """
+
+    def __init__(self, problems, where: str = ""):
+        self.problems = list(problems or [])
+        self.where = str(where or "")
+        self.codes = codes_of(self.problems)
+        super().__init__("%s发声执行契约未通过：%s" % (
+            ("%s " % self.where) if self.where else "",
+            "、".join(self.codes) or "（无记录）"))
+
+
+def codes_of(problems) -> list:
+    return sorted({str(p.get("code")) for p in (problems or []) if p.get("code")})
+
+
+def voice_refs_for(kind: str, count: int) -> list:
+    tag = "D" if str(kind) == "dialogue" else "N"
+    return ["%s%d" % (tag, i) for i in range(1, int(count) + 1)]
+
+
+# ---------------------------------------------------------------------------
+# 计划侧：声音实体的 voice_delivery
+# ---------------------------------------------------------------------------
+#: 计划里的契约块名。放在计划根，随计划 revision 一起持久化。
+PLAN_KEY = "speech"
+
+
+def plan_block(plan) -> dict:
+    """取计划里的契约块（不是对象时返回 `{}`，由 `plan_delivery_problems` 报错）."""
+    if not isinstance(plan, dict):
+        return {}
+    block = plan.get(PLAN_KEY)
+    return block if isinstance(block, dict) else {}
+
+
+def plan_declares_contract(plan) -> bool:
+    block = plan_block(plan)
+    return bool(block) and "schema" in block
+
+
+def _plan_block_version_problems(block) -> list:
+    out: list = []
+    if not block:
+        return out
+    schema = block.get("schema")
+    if schema != SCHEMA:
+        out.append(_rec("speech_contract_version_invalid",
+                        "%s.schema" % PLAN_KEY,
+                        "计划声音契约 schema 必须是 %r（现在是 %r）" % (SCHEMA, schema)))
+    version = block.get("version")
+    if version != CONTRACT_VERSION:
+        out.append(_rec("speech_contract_version_invalid",
+                        "%s.version" % PLAN_KEY,
+                        "计划声音契约 version 必须是 %d（现在是 %r）"
+                        % (CONTRACT_VERSION, version)))
+    if not isinstance(block.get("voices"), dict):
+        out.append(_rec("speech_contract_shape_invalid", "%s.voices" % PLAN_KEY,
+                        "计划声音契约缺少 voices 对象"))
+    return out
+
+
+def plan_deliveries(plan) -> tuple:
+    """计划里逐声音的 `voice_delivery` → `({"D1": "spoken", …}, problems)`.
+
+    没有契约块 ⇒ 返回 `({}, [])`（旧稿，状态为 `legacy_unclassified`，由调用方判断），
+    不在这里报错：旧稿不是"非法稿"。声明了契约块但形状/枚举不对 ⇒ 逐条报错。
+    """
+    block = plan_block(plan)
+    if not block:
+        return {}, []
+    problems = _plan_block_version_problems(block)
+    voices = block.get("voices")
+    out: dict = {}
+    if not isinstance(voices, dict):
+        return out, problems
+    for ref, item in voices.items():
+        path = "%s.voices[%s]" % (PLAN_KEY, ref)
+        ref_s = _text(ref)
+        if not (isinstance(ref, str) and ref_s == ref and ref):
+            problems.append(_rec("speech_contract_shape_invalid", path,
+                                 "声音引用必须是 D<n>/N<n> 字符串（现在是 %r）" % (ref,)))
+            continue
+        if not isinstance(item, dict):
+            problems.append(_rec("speech_contract_shape_invalid", path,
+                                 "声音条目必须是对象（现在是 %s）" % type(item).__name__))
+            continue
+        if "voice_delivery" not in item:
+            problems.append(_rec("speech_delivery_missing", path + ".voice_delivery",
+                                 "声音实体 %s 缺少 voice_delivery" % ref))
+            continue
+        value = item.get("voice_delivery")
+        if not isinstance(value, str) or not value.strip():
+            problems.append(_rec("speech_delivery_invalid", path + ".voice_delivery",
+                                 "voice_delivery 必须是非空字符串（现在是 %r）" % (value,)))
+            continue
+        if value != value.strip():
+            problems.append(_rec("speech_delivery_invalid", path + ".voice_delivery",
+                                 "voice_delivery 不能带首尾空白（现在是 %r）" % (value,)))
+            continue
+        if value not in DELIVERIES:
+            problems.append(_rec("speech_delivery_invalid", path + ".voice_delivery",
+                                 "未知发声语义 %r，合法值：%s"
+                                 % (value, "/".join(DELIVERIES))))
+            continue
+        out[ref] = value
+    return out, problems
+
+
+def write_plan_deliveries(plan: dict, deliveries: dict, *, unit_uids=None) -> dict:
+    """把逐声音语义写回计划（**原地**，返回同一对象）.
+
+    `deliveries` 为空 ⇒ 删除契约块（旧稿往返不凭空产生新字段）。
+    `unit_uids` = `{voice_ref: unit_uid}`，有则一并写入，供计划级身份回读。
+    """
+    if not isinstance(plan, dict):
+        raise TypeError("plan must be a dict")
+    if not deliveries:
+        plan.pop(PLAN_KEY, None)
+        return plan
+    voices: dict = {}
+    for ref in sorted(deliveries, key=lambda r: (r[:1], int(r[1:]) if r[1:].isdigit() else 0)):
+        item = {"voice_delivery": deliveries[ref]}
+        uid = (unit_uids or {}).get(ref)
+        if uid:
+            item["unit_uid"] = uid
+        voices[ref] = item
+    plan[PLAN_KEY] = {"schema": SCHEMA, "version": CONTRACT_VERSION, "voices": voices}
+    return plan
+
+
+def remap_plan_deliveries(plan: dict, mapping: dict) -> dict:
+    """声音重新编号后重映射契约块；`mapping` = `{"D1": "D2", "D3": ""}`（空 = 撤下）.
+
+    编号变化由**投影统一重建**：调用方给出「旧引用 → 新引用」的确定性映射，
+    本函数只做搬运，**不按文本相似度**猜对应关系。旧计划没有契约块时保持无契约。
+    """
+    if not isinstance(plan, dict):
+        return plan
+    block = plan_block(plan)
+    if not block or not isinstance(block.get("voices"), dict):
+        return plan
+    if not isinstance(mapping, dict) or not mapping:
+        return plan
+    voices = {}
+    for ref, item in block["voices"].items():
+        new = mapping.get(ref)
+        if new is None:          # 没有说明的声音保持原引用（未参与本次变换）
+            voices[ref] = item
+            continue
+        if not new:
+            continue             # 撤下
+        voices[new] = item
+    plan[PLAN_KEY] = dict(block, voices=voices)
+    return plan
+
+
+# ---------------------------------------------------------------------------
+# 编辑视图侧：声音实体携带 voice_delivery
+# ---------------------------------------------------------------------------
+def view_deliveries(view) -> tuple:
+    """可编辑视图里逐声音单元的语义 → `({"d01": "spoken", …}, problems)`.
+
+    键是**单元 uid**（不是 D/N 序号）：视图里编号由投影重建，uid 才是身份。
+    没有 `voice_delivery` 的单元不出现在结果里（旧视图，保持旧行为）。
+    """
+    out: dict = {}
+    problems: list = []
+    if not isinstance(view, dict):
+        return out, problems
+    for coll in ("dialogue_units", "narration_units"):
+        units = view.get(coll)
+        if units is None:
+            continue
+        if not isinstance(units, list):
+            problems.append(_rec("speech_contract_shape_invalid", coll,
+                                 "%s 必须是数组（现在是 %s）" % (coll, type(units).__name__)))
+            continue
+        for i, unit in enumerate(units):
+            if not isinstance(unit, dict):
+                continue
+            uid = _text(unit.get("uid"))
+            path = "%s[%d].voice_delivery" % (coll, i)
+            if "voice_delivery" not in unit:
+                continue
+            value = unit.get("voice_delivery")
+            if not isinstance(value, str) or not value.strip() or value != value.strip():
+                problems.append(_rec("speech_delivery_invalid", path,
+                                     "voice_delivery 必须是非空、无首尾空白的字符串"
+                                     "（现在是 %r）" % (value,)))
+                continue
+            if value not in DELIVERIES:
+                problems.append(_rec("speech_delivery_invalid", path,
+                                     "未知发声语义 %r，合法值：%s"
+                                     % (value, "/".join(DELIVERIES))))
+                continue
+            out[uid] = value
+    return out, problems
+
+
+def view_voice_order(view, deliveries: dict) -> dict:
+    """视图 uid 语义 → D/N 引用语义（按视图当前顺序重建编号）."""
+    out: dict = {}
+    if not isinstance(view, dict) or not deliveries:
+        return out
+    for coll, tag in (("dialogue_units", "D"), ("narration_units", "N")):
+        for i, unit in enumerate(view.get(coll) or [], 1):
+            if not isinstance(unit, dict):
+                continue
+            uid = _text(unit.get("uid"))
+            if uid in deliveries:
+                out["%s%d" % (tag, i)] = deliveries[uid]
+    return out
+
+
+def apply_view_deliveries(view: dict, deliveries: dict) -> dict:
+    """按视图当前顺序把 D/N 语义写回单元（**原地**）；只写合法值，不猜不补."""
+    if not isinstance(view, dict) or not deliveries:
+        return view
+    for coll, tag in (("dialogue_units", "D"), ("narration_units", "N")):
+        for i, unit in enumerate(view.get(coll) or [], 1):
+            if not isinstance(unit, dict):
+                continue
+            ref = "%s%d" % (tag, i)
+            if ref in deliveries:
+                unit["voice_delivery"] = deliveries[ref]
+            else:
+                unit.pop("voice_delivery", None)
+    return view
+
+
+# ---------------------------------------------------------------------------
+# 解析：计划语义 + 脚本窗口 → 下游唯一消费形态
+# ---------------------------------------------------------------------------
+def _plan_voices(plan) -> list:
+    """计划里的声音实体（对白 + 旁白），**复用现有唯一入口**，不另造一套读数."""
+    if not isinstance(plan, dict):
+        return []
+    from step01_script_gen.plan_feasibility import plan_voice_entries
+    try:
+        return plan_voice_entries(plan) or []
+    except Exception:                     # noqa: BLE001 —— 读取失败由调用方按缺失处理
+        return []
+
+
+def _voice_speaker(entry: dict, plan) -> str:
+    """声音的**发声角色**：对白取计划声明的 speaker，旁白取 voice_role（缺省=叙述者）."""
+    if str(entry.get("kind")) == "dialogue":
+        from step01_script_gen.lightweight_plan import dialogue_speakers
+        speaker = str((dialogue_speakers(plan) or {}).get(str(entry.get("text") or "")) or "")
+        if speaker:
+            return speaker
+        return str(entry.get("speaker") or "")
+    from shared.dialogue import is_narrator_identity
+    role = entry.get("voice_role")
+    if isinstance(role, str) and role.strip():
+        return "" if is_narrator_identity(role) else role.strip()
+    return ""
+
+
+def _shot_duration(shot: dict):
+    for key in ("duration_sec", "duration"):
+        value = _number((shot or {}).get(key))
+        if value is not None:
+            return value
+    return None
+
+
+def _shot_map(script) -> dict:
+    out = {}
+    for shot in (script or {}).get("shots") or []:
+        if isinstance(shot, dict) and shot.get("index") is not None:
+            out[shot.get("index")] = shot
+    return out
+
+
+def _carried_refs(shot: dict, plan) -> list:
+    """该镜**声明承载**的声音引用（复用 `shot_voice_entries`，不重算承载关系）."""
+    if not isinstance(shot, dict) or not isinstance(plan, dict):
+        return []
+    from step01_script_gen.plan_feasibility import shot_voice_entries
+    try:
+        entries = shot_voice_entries(shot, plan) or []
+    except Exception:                      # noqa: BLE001
+        return []
+    return [str(e.get("id")) for e in entries if e.get("id")]
+
+
+def _window_problems(raw, shot_index, path) -> tuple:
+    """单个发声窗口的字段校验 → `(normalized_or_None, problems)`."""
+    problems: list = []
+    if not isinstance(raw, dict):
+        return None, [_rec("speech_window_invalid", path,
+                           "发声窗口必须是对象（现在是 %s）" % type(raw).__name__,
+                           shot_index=shot_index)]
+    ref = raw.get("voice_ref")
+    if not isinstance(ref, str) or not ref.strip() or ref != ref.strip():
+        problems.append(_rec("speech_window_invalid", path + ".voice_ref",
+                             "voice_ref 必须是非空、无首尾空白的字符串（现在是 %r）"
+                             % (ref,), shot_index=shot_index))
+    span = raw.get("text_span")
+    span_out = None
+    if not isinstance(span, (list, tuple)) or len(span) != 2:
+        problems.append(_rec("speech_window_text_span_invalid", path + ".text_span",
+                             "text_span 必须是 [start, end) 两个整数（现在是 %r）" % (span,),
+                             shot_index=shot_index, voice_ref=ref))
+    else:
+        a, b = span[0], span[1]
+        if (isinstance(a, bool) or isinstance(b, bool)
+                or not isinstance(a, int) or not isinstance(b, int)):
+            problems.append(_rec("speech_window_text_span_invalid", path + ".text_span",
+                                 "text_span 两端必须是整数（现在是 %r）" % (span,),
+                                 shot_index=shot_index, voice_ref=ref))
+        elif a < 0 or b <= a:
+            problems.append(_rec("speech_window_text_span_invalid", path + ".text_span",
+                                 "text_span 必须是 [start, end) 且 start>=0、end>start"
+                                 "（现在是 %r）" % (span,),
+                                 shot_index=shot_index, voice_ref=ref))
+        else:
+            span_out = [a, b]
+    start = _number(raw.get("start_sec"))
+    end = _number(raw.get("end_sec"))
+    for key, value in (("start_sec", start), ("end_sec", end)):
+        if value is None:
+            problems.append(_rec("speech_window_invalid", "%s.%s" % (path, key),
+                                 "%s 必须是有限秒数（现在是 %r）" % (key, raw.get(key)),
+                                 shot_index=shot_index, voice_ref=ref))
+    if start is not None and end is not None:
+        if start < 0:
+            problems.append(_rec("speech_window_invalid", path + ".start_sec",
+                                 "发声窗口不能从负值开始（%.3f）" % start,
+                                 shot_index=shot_index, voice_ref=ref))
+        if end <= start:
+            problems.append(_rec("speech_window_invalid", path,
+                                 "发声窗口必须是正向半开区间 [%.3f, %.3f)" % (start, end),
+                                 shot_index=shot_index, voice_ref=ref,
+                                 start_sec=start, end_sec=end))
+    visibility = raw.get("speaker_visibility")
+    if visibility not in SPEAKER_VISIBILITIES:
+        problems.append(_rec("speech_window_invalid", path + ".speaker_visibility",
+                             "speaker_visibility 必须是 %s 之一（现在是 %r）"
+                             % ("/".join(SPEAKER_VISIBILITIES), visibility),
+                             shot_index=shot_index, voice_ref=ref))
+    mouth = raw.get("mouth_visibility")
+    if mouth not in MOUTH_VISIBILITIES:
+        problems.append(_rec("speech_window_invalid", path + ".mouth_visibility",
+                             "mouth_visibility 必须是 %s 之一（现在是 %r）"
+                             % ("/".join(MOUTH_VISIBILITIES), mouth),
+                             shot_index=shot_index, voice_ref=ref))
+    sync = raw.get("sync_requirement")
+    if sync not in SYNC_REQUIREMENTS:
+        problems.append(_rec("speech_sync_requirement_invalid", path + ".sync_requirement",
+                             "sync_requirement 必须是 %s 之一（现在是 %r）"
+                             % ("/".join(SYNC_REQUIREMENTS), sync),
+                             shot_index=shot_index, voice_ref=ref))
+    if problems:
+        return None, problems
+    return {
+        "shot_index": shot_index, "voice_ref": ref, "text_span": span_out,
+        "start_sec": start, "end_sec": end,
+        "speaker_visibility": visibility, "mouth_visibility": mouth,
+        "sync_requirement": sync,
+    }, []
+
+
+def _mouth_block_problems(raw, shot_index, path) -> tuple:
+    problems: list = []
+    if not isinstance(raw, dict):
+        return None, [_rec("speech_mouth_block_invalid", path,
+                           "占嘴区间必须是对象（现在是 %s）" % type(raw).__name__,
+                           shot_index=shot_index)]
+    actor = raw.get("actor")
+    if not isinstance(actor, str) or not actor.strip() or actor != actor.strip():
+        problems.append(_rec("speech_mouth_block_invalid", path + ".actor",
+                             "actor 必须是非空、无首尾空白的角色名（现在是 %r）" % (actor,),
+                             shot_index=shot_index))
+    start = _number(raw.get("start_sec"))
+    end = _number(raw.get("end_sec"))
+    for key, value in (("start_sec", start), ("end_sec", end)):
+        if value is None:
+            problems.append(_rec("speech_mouth_block_invalid", "%s.%s" % (path, key),
+                                 "%s 必须是有限秒数（现在是 %r）" % (key, raw.get(key)),
+                                 shot_index=shot_index))
+    if start is not None and end is not None:
+        if start < 0:
+            problems.append(_rec("speech_mouth_block_invalid", path + ".start_sec",
+                                 "占嘴区间不能从负值开始（%.3f）" % start,
+                                 shot_index=shot_index))
+        if end <= start:
+            problems.append(_rec("speech_mouth_block_invalid", path,
+                                 "占嘴区间必须是正向半开区间 [%.3f, %.3f)" % (start, end),
+                                 shot_index=shot_index))
+    reason = raw.get("reason")
+    if not isinstance(reason, str) or not reason.strip():
+        problems.append(_rec("speech_mouth_block_invalid", path + ".reason",
+                             "占嘴区间必须有动作依据 reason（现在是 %r）" % (reason,),
+                             shot_index=shot_index))
+    if problems:
+        return None, problems
+    return {"shot_index": shot_index, "actor": actor, "start_sec": start,
+            "end_sec": end, "reason": reason.strip()}, []
+
+
+def _shot_speech_block(script, plan) -> list:
+    """收集脚本里逐镜的 `speech` 块 → `({shot_index: {...}}, problems)`."""
+    shots = _shot_map(script)
+    out: dict = {}
+    problems: list = []
+    declared_any = False
+    for index, shot in shots.items():
+        raw = shot.get("speech")
+        if raw is None:
+            continue
+        declared_any = True
+        path = "shots[%s].speech" % (index,)
+        if not isinstance(raw, dict):
+            problems.append(_rec("speech_contract_shape_invalid", path,
+                                 "镜头发声块必须是对象（现在是 %s）" % type(raw).__name__,
+                                 shot_index=index))
+            continue
+        windows_raw = raw.get("windows")
+        blocks_raw = raw.get("mouth_blocks", [])
+        windows: list = []
+        mouth: list = []
+        if windows_raw is None:
+            problems.append(_rec("speech_window_missing", path + ".windows",
+                                 "镜头发声块缺少 windows（出声镜头必须声明开口区间）",
+                                 shot_index=index))
+            windows_raw = []
+        if not isinstance(windows_raw, list):
+            problems.append(_rec("speech_contract_shape_invalid", path + ".windows",
+                                 "windows 必须是数组（现在是 %s）"
+                                 % type(windows_raw).__name__, shot_index=index))
+            windows_raw = []
+        if not isinstance(blocks_raw, list):
+            problems.append(_rec("speech_contract_shape_invalid", path + ".mouth_blocks",
+                                 "mouth_blocks 必须是数组（现在是 %s）"
+                                 % type(blocks_raw).__name__, shot_index=index))
+            blocks_raw = []
+        for i, one in enumerate(windows_raw):
+            norm, probs = _window_problems(one, index, "%s.windows[%d]" % (path, i))
+            problems.extend(probs)
+            if norm is not None:
+                windows.append(norm)
+        for i, one in enumerate(blocks_raw):
+            norm, probs = _mouth_block_problems(one, index, "%s.mouth_blocks[%d]" % (path, i))
+            problems.extend(probs)
+            if norm is not None:
+                mouth.append(norm)
+        out[index] = {"windows": windows, "mouth_blocks": mouth}
+    return out, problems, declared_any
+
+
+def _coverage_problems(voice, windows) -> list:
+    """一个声音的**文本覆盖**：窗口的 text_span 必须不重不漏地覆盖整条文本."""
+    problems: list = []
+    text = str(voice.get("text") or "")
+    ref = voice.get("voice_ref")
+    spans = sorted((w["text_span"] for w in windows), key=lambda s: (s[0], s[1]))
+    if not text:
+        return problems
+    cursor = 0
+    for a, b in spans:
+        if a > cursor:
+            problems.append(_rec(
+                "speech_text_coverage_gap", "plan.%s.speech_windows.text_span" % ref,
+                "声音 %s 的播出文本第 %d–%d 字没有发声窗口（缺口 %r）"
+                % (ref, cursor, a, text[cursor:a]), voice_ref=ref))
+        elif a < cursor:
+            problems.append(_rec(
+                "speech_text_coverage_overlap", "plan.%s.speech_windows.text_span" % ref,
+                "声音 %s 的播出文本第 %d–%d 字被多个窗口重复覆盖（重复 %r）"
+                % (ref, a, min(b, cursor), text[a:min(b, cursor)]), voice_ref=ref))
+        cursor = max(cursor, b)
+    if cursor < len(text):
+        problems.append(_rec(
+            "speech_text_coverage_gap", "plan.%s.speech_windows.text_span" % ref,
+            "声音 %s 的播出文本第 %d–%d 字没有发声窗口（缺口 %r）"
+            % (ref, cursor, len(text), text[cursor:]), voice_ref=ref))
+    return problems
+
+
+def _overlap(a0, a1, b0, b1):
+    start = max(a0, b0)
+    end = min(a1, b1)
+    return (start, end) if end > start else None
+
+
+def _structural_problems(shots_out, voice_records, problems) -> None:
+    """**不需要时长**的结构冲突（判在解析层，任何消费者都绕不过去）."""
+    for index, entry in shots_out.items():
+        windows = list(entry.get("windows") or [])
+        # 同一镜两条声音时间窗重叠：时间线按顺序播放，重叠即不可同时满足
+        ordered = sorted(windows, key=lambda w: (w["start_sec"], w["end_sec"]))
+        for prev, nxt in zip(ordered, ordered[1:]):
+            hit = _overlap(prev["start_sec"], prev["end_sec"],
+                           nxt["start_sec"], nxt["end_sec"])
+            if hit:
+                problems.append(_rec(
+                    "speech_window_overlap",
+                    "shots[%s].speech.windows" % (index,),
+                    "镜头 %s 的发声窗口 %s[%.2f,%.2f) 与 %s[%.2f,%.2f) 重叠 [%.2f,%.2f)"
+                    % (index, prev["voice_ref"], prev["start_sec"], prev["end_sec"],
+                       nxt["voice_ref"], nxt["start_sec"], nxt["end_sec"], hit[0], hit[1]),
+                    shot_index=index, voice_refs=[prev["voice_ref"], nxt["voice_ref"]],
+                    overlap_start=hit[0], overlap_end=hit[1]))
+        for window in windows:
+            delivery = window.get("voice_delivery") or (
+                (voice_records.get(window["voice_ref"]) or {}).get("voice_delivery") or "")
+            sync = window.get("sync_requirement")
+            if delivery in (DELIVERY_INNER, DELIVERY_NARRATION) and sync != SYNC_NONE:
+                problems.append(_rec(
+                    "speech_sync_requirement_mismatch",
+                    "shots[%s].speech.windows.%s.sync_requirement"
+                    % (index, window["voice_ref"]),
+                    "%s 不要求嘴部运动，sync_requirement 必须是 none（现在是 %r）"
+                    % (delivery, sync),
+                    shot_index=index, voice_ref=window["voice_ref"],
+                    voice_delivery=delivery, sync_requirement=sync))
+            if (delivery == DELIVERY_SPOKEN and sync == SYNC_NONE
+                    and window.get("speaker_visibility") == SPEAKER_ON_SCREEN
+                    and window.get("mouth_visibility") == MOUTH_VISIBLE):
+                problems.append(_rec(
+                    "speech_sync_none_for_visible_speaker",
+                    "shots[%s].speech.windows.%s.sync_requirement"
+                    % (index, window["voice_ref"]),
+                    "说话人在画、嘴部可见，但同步要求是 none——"
+                    "口型不会因这份声明得到保证",
+                    shot_index=index, voice_ref=window["voice_ref"],
+                    voice_delivery=delivery, sync_requirement=sync))
+            # 占嘴冲突：spoken 的说话人不能在同一镜的占嘴区间里实际开口。
+            # **与是否出镜、嘴是否可见无关**：反打/遮挡不豁免物理冲突。
+            if delivery != DELIVERY_SPOKEN:
+                continue
+            speaker = window.get("speaker") or (
+                (voice_records.get(window["voice_ref"]) or {}).get("speaker") or "")
+            for block in entry.get("mouth_blocks") or []:
+                if not speaker or block["actor"] != speaker:
+                    continue
+                hit = _overlap(window["start_sec"], window["end_sec"],
+                               block["start_sec"], block["end_sec"])
+                if not hit:
+                    continue
+                problems.append(_rec(
+                    "speech_mouth_conflict",
+                    "shots[%s].speech" % (index,),
+                    "镜头 %s：%s 在 [%.2f,%.2f)「%s」期间不能实际说话，"
+                    "但 %s 的开口区间 [%.2f,%.2f) 与之重叠 [%.2f,%.2f)"
+                    "（台词：%s「%s」）"
+                    % (index, speaker, block["start_sec"], block["end_sec"],
+                       block["reason"], window["voice_ref"], window["start_sec"],
+                       window["end_sec"], hit[0], hit[1], window["voice_ref"],
+                       (window.get("text") or "")[:16]),
+                    shot_index=index, actor=speaker, voice_ref=window["voice_ref"],
+                    mouth_reason=block["reason"],
+                    overlap_start=hit[0], overlap_end=hit[1]))
+
+
+def resolve_speech_execution(script: dict, *, plan: dict | None = None) -> dict:
+    """脚本 + 计划 → **下游唯一消费形态**（Step02a/02b 请求、SpeechUnit、时间线共用）.
+
+    返回：
+
+    ```
+    {
+      "schema": "speech_execution.v1", "version": 1,
+      "status": "resolved" | "legacy_unclassified" | "invalid" | "missing",
+      "voices": {"D1": {"voice_ref","kind","text","speaker","voice_delivery",
+                        "unit_uid","spans":[[a,b],…]}},
+      "shots":  {"5": {"duration_sec": 6.0, "windows":[…+"voice_delivery","speaker"],
+                       "mouth_blocks":[…]}},
+      "problems": [ {code,path,reason,severity,…} ],
+    }
+    ```
+
+    **状态口径**：
+
+    - `missing`：既没有计划也没有脚本可读；
+    - `legacy_unclassified`：计划未声明本契约（旧稿）——保留旧消费，不推断语义、
+      不宣称同步通过；
+    - `invalid`：声明了契约但字段/引用/覆盖/冲突有问题——**拒收**，不许降级回旧路径；
+    - `resolved`：结构完整、可交给下游。
+
+    窗口里补齐 `voice_delivery` / `speaker` / `text`（按 `text_span` 切片），下游不必
+    再读计划；但**不改写任何文本**。
+    """
+    plan = plan if isinstance(plan, dict) else (
+        script.get("chapter_outline") if isinstance(script, dict) else None)
+    problems: list = []
+    if not isinstance(script, dict) or not isinstance(plan, dict) or not plan:
+        return {"schema": SCHEMA, "version": CONTRACT_VERSION, "status": STATUS_MISSING,
+                "voices": {}, "shots": {}, "problems": [
+                    _rec("speech_contract_missing", "script",
+                         "缺少脚本或计划，无法解析发声执行契约")]}
+
+    deliveries, delivery_problems = plan_deliveries(plan)
+    problems.extend(delivery_problems)
+    declared = plan_declares_contract(plan) or bool(delivery_problems)
+
+    entries = _plan_voices(plan)
+    voice_records: dict = {}
+    for entry in entries:
+        ref = str(entry.get("id") or "")
+        if not ref:
+            continue
+        if ref in voice_records:
+            problems.append(_rec("speech_voice_duplicate", "plan.%s" % ref,
+                                 "计划声音引用 %s 重复" % ref, voice_ref=ref))
+            continue
+        speaker = _voice_speaker(entry, plan)
+        voice_records[ref] = {
+            "voice_ref": ref,
+            "kind": str(entry.get("kind") or ""),
+            "text": str(entry.get("text") or ""),
+            "speaker": speaker,
+            "voice_delivery": deliveries.get(ref, ""),
+            "unit_uid": str((plan_block(plan).get("voices") or {}).get(ref, {}).get(
+                "unit_uid") or "") if isinstance(
+                    (plan_block(plan).get("voices") or {}).get(ref), dict) else "",
+            "spans": [],
+        }
+
+    if declared:
+        for ref, record in voice_records.items():
+            if ref not in deliveries:
+                problems.append(_rec(
+                    "speech_delivery_missing", "%s.voices[%s].voice_delivery" % (PLAN_KEY, ref),
+                    "声音 %s（%r）缺少 voice_delivery" % (ref, record["text"][:20]),
+                    voice_ref=ref))
+        for ref in deliveries:
+            if ref not in voice_records:
+                problems.append(_rec(
+                    "speech_voice_unknown", "%s.voices[%s]" % (PLAN_KEY, ref),
+                    "契约声明了声音 %s，但计划里没有这条声音" % ref, voice_ref=ref))
+
+    shot_blocks, block_problems, shots_declared = _shot_speech_block(script, plan)
+    problems.extend(block_problems)
+    declared = declared or shots_declared
+
+    shots_out: dict = {}
+    for index, shot in _shot_map(script).items():
+        block = shot_blocks.get(index)
+        entry = {"duration_sec": _shot_duration(shot),
+                 "windows": list((block or {}).get("windows") or []),
+                 "mouth_blocks": list((block or {}).get("mouth_blocks") or [])}
+        for window in entry["windows"]:
+            ref = window["voice_ref"]
+            record = voice_records.get(ref)
+            if record is None:
+                problems.append(_rec(
+                    "speech_voice_unknown", "shots[%s].speech.windows.voice_ref" % (index,),
+                    "镜头 %s 的发声窗口引用了计划里不存在的声音 %r" % (index, ref),
+                    shot_index=index, voice_ref=ref))
+                continue
+            window["voice_delivery"] = record["voice_delivery"]
+            window["speaker"] = record["speaker"]
+            text = record["text"]
+            a, b = window["text_span"]
+            if b > len(text):
+                problems.append(_rec(
+                    "speech_window_text_span_invalid",
+                    "shots[%s].speech.windows[%s].text_span" % (index, ref),
+                    "声音 %s 的 text_span %r 超出文本长度 %d"
+                    % (ref, window["text_span"], len(text)),
+                    shot_index=index, voice_ref=ref))
+                window["text"] = ""
+            else:
+                window["text"] = text[a:b]
+            record["spans"].append(list(window["text_span"]))
+        shots_out[index] = entry
+
+    # ① 出声镜头必须有窗口；② 声明的承载声音必须有窗口
+    for index, shot in _shot_map(script).items():
+        block = shot_blocks.get(index) or {"windows": []}
+        carried = _carried_refs(shot, plan) if declared else []
+        for ref in carried:
+            if not any(w["voice_ref"] == ref for w in block["windows"]):
+                problems.append(_rec(
+                    "speech_window_missing", "shots[%s].speech.windows" % (index,),
+                    "镜头 %s 承载声音 %s，但没有声明它的开口区间" % (index, ref),
+                    shot_index=index, voice_ref=ref))
+        for window in block["windows"]:
+            if window["voice_ref"] not in carried:
+                problems.append(_rec(
+                    "speech_window_voice_not_declared",
+                    "shots[%s].speech.windows.voice_ref" % (index,),
+                    "镜头 %s 声明了声音 %s 的开口区间，但该镜没有承载这条声音"
+                    % (index, window["voice_ref"]),
+                    shot_index=index, voice_ref=window["voice_ref"]))
+
+    # ③ 逐声音文本覆盖（只在声明契约时判：旧稿没有窗口，不能因此判"漏配"）
+    if declared:
+        by_voice: dict = {}
+        for index, entry in shots_out.items():
+            for window in entry["windows"]:
+                by_voice.setdefault(window["voice_ref"], []).append(window)
+        for ref, record in voice_records.items():
+            if ref not in deliveries:
+                continue
+            windows = by_voice.get(ref) or []
+            if not windows:
+                problems.append(_rec(
+                    "speech_window_missing", "%s.voices[%s]" % (PLAN_KEY, ref),
+                    "声音 %s 没有任何发声窗口" % ref, voice_ref=ref))
+                continue
+            problems.extend(_coverage_problems(record, windows))
+
+    # ④ 不需要时长的**结构冲突**在这里判完：同一镜两条声音时间窗重叠、spoken 的说话人
+    #    与实际开口区间重叠、语义与同步要求矛盾。带时长的（越界/实测）留给
+    #    `check_speech_execution`——那一层需要真实镜头时长或已验证音频。
+    _structural_problems(shots_out, voice_records, problems)
+
+    status = STATUS_INVALID if rejects(problems) else (
+        STATUS_RESOLVED if declared else STATUS_LEGACY)
+    if not declared and not problems:
+        problems = [_rec("speech_contract_missing", "plan",
+                         "计划未声明 speech_execution 契约：按旧稿消费（不推断心声、不宣称同步）",
+                         legacy=True)]
+    return {
+        "schema": SCHEMA, "version": CONTRACT_VERSION, "status": status,
+        "voices": voice_records, "shots": shots_out, "problems": problems,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 检查：结构 / 占嘴冲突 / 时间窗 / 实测
+# ---------------------------------------------------------------------------
+def _measured_record(measured_units, ref):
+    if not isinstance(measured_units, dict):
+        return None
+    for key in (ref, str(ref)):
+        if key in measured_units:
+            item = measured_units[key]
+            return item if isinstance(item, dict) else None
+    return None
+
+
+def check_speech_execution(execution: dict, *, durations: dict,
+                           measured_units: dict | None = None) -> list:
+    """对 `resolve_speech_execution()` 的结果做**运行时**检查 → findings.
+
+    `durations` = `{镜头序号: 秒}`（Step01 声明或最终媒体时间线）；缺某镜时长只报
+    `speech_duration_missing`，不跳过（跳过等于判过）。
+
+    `measured_units` = `{声音引用: {"actual_sec":…, "verified": True, "sha256":…}}`，
+    **只能来自身份核验通过的音频**：`verified is not True` 或缺少摘要的记录一律按
+    `speech_measure_unverified` 报告，既不判通过、也不当作真实结论。
+    """
+    problems: list = list((execution or {}).get("problems") or [])
+    if not isinstance(durations, dict):
+        durations = {}
+    shots = (execution or {}).get("shots") or {}
+    voices = (execution or {}).get("voices") or {}
+    status = str((execution or {}).get("status") or "")
+    if status == STATUS_LEGACY:
+        # 旧稿：只报告未分类，不做结构/冲突判定（那会把"没声明"读成"声明错了"）。
+        return problems
+
+    for index, entry in shots.items():
+        dur = _number(durations.get(index))
+        if dur is None:
+            dur = _number(durations.get(str(index)))
+        if dur is None:
+            dur = _number(entry.get("duration_sec"))
+        windows = entry.get("windows") or []
+        if windows and dur is None:
+            problems.append(_rec("speech_duration_missing", "shots[%s].duration_sec" % (index,),
+                                 "镜头 %s 有发声窗口但没有可信时长，无法判定窗口是否越界"
+                                 % (index,), shot_index=index))
+        for window in windows:
+            if dur is not None and window["end_sec"] > dur + 1e-9:
+                problems.append(_rec(
+                    "speech_window_out_of_shot", "shots[%s].speech.windows.%s.end_sec"
+                    % (index, window["voice_ref"]),
+                    "镜头 %s 的声音 %s 发声窗口 [%.2f, %.2f) 超出镜头时长 %.2fs"
+                    % (index, window["voice_ref"], window["start_sec"],
+                       window["end_sec"], dur),
+                    shot_index=index, voice_ref=window["voice_ref"],
+                    start_sec=window["start_sec"], end_sec=window["end_sec"],
+                    duration_sec=dur))
+
+    # 结构冲突（重叠/占嘴/语义矛盾）已在 `resolve_speech_execution` 判过并随
+    # `execution["problems"]` 带进来，这里不重复判——一份判据只有一个位置。
+
+    # 实测：只有身份核验通过的时长才参与判定
+    if measured_units:
+        for ref, record in (voices or {}).items():
+            measured = _measured_record(measured_units, ref)
+            if measured is None:
+                continue
+            actual = _number(measured.get("actual_sec"))
+            verified = measured.get("verified") is True
+            digest = str(measured.get("sha256") or "").strip()
+            if actual is None or actual < 0:
+                problems.append(_rec(
+                    "speech_measure_unverified", "measured[%s].actual_sec" % ref,
+                    "声音 %s 的实测时长无效（%r）" % (ref, measured.get("actual_sec")),
+                    voice_ref=ref))
+                continue
+            if not verified or not digest:
+                problems.append(_rec(
+                    "speech_measure_unverified", "measured[%s]" % ref,
+                    "声音 %s 的实测时长没有身份核验（verified=%r、sha256=%r）——"
+                    "不能当作真实结论" % (ref, measured.get("verified"),
+                                          (digest[:12] or "")),
+                    voice_ref=ref, actual_sec=actual))
+                continue
+            spans = record.get("spans") or []
+            if not spans:
+                continue
+            windows = [w for entry in shots.values() for w in (entry.get("windows") or [])
+                       if w["voice_ref"] == ref]
+            if not windows:
+                continue
+            if len(windows) == 1:
+                room = windows[0]["end_sec"] - windows[0]["start_sec"]
+            else:
+                # 跨镜承载且没有词级对齐证据：只能按整条声音包络**保守**核总时长，
+                # 不伪造逐镜/逐字的切分点。
+                room = sum(w["end_sec"] - w["start_sec"] for w in windows)
+            if actual > room + 1e-6:
+                problems.append(_rec(
+                    "speech_audio_overflow", "measured[%s].actual_sec" % ref,
+                    "声音 %s 实测 %.3fs 放不进发声窗口（可用 %.3fs，%d 段）"
+                    % (ref, actual, room, len(windows)),
+                    voice_ref=ref, actual_sec=actual, window_sec=round(room, 6),
+                    overflow_sec=round(actual - room, 6), windows=len(windows)))
+    return problems
+
+
+def planned_fit_problems(execution: dict, *, durations: dict,
+                         estimator=None) -> list:
+    """**估时**层面的规划检查（真实音频出来之前的结论，明确标 advisory）.
+
+    与 `check_speech_execution` 分开：这一步用的是代码估时（`timecode._estimate_duration`
+    同一入口），只能说明"计划读数装不装得下"，**不能**冒充实测结论。
+    """
+    problems: list = []
+    if str((execution or {}).get("status") or "") != STATUS_RESOLVED:
+        return problems
+    if estimator is None:
+        from step01_script_gen.timecode import _estimate_duration as estimator
+    shots = (execution or {}).get("shots") or {}
+    voices = (execution or {}).get("voices") or {}
+    by_voice: dict = {}
+    for index, entry in shots.items():
+        for window in entry.get("windows") or []:
+            by_voice.setdefault(window["voice_ref"], []).append((index, window))
+    for ref, record in voices.items():
+        spans = record.get("spans") or []
+        if not spans:
+            continue
+        total_est = round(sum(float(estimator(record.get("text") or "[%d:%d]" % tuple(s)) or 0)
+                              for s in spans), 3)
+        items = by_voice.get(ref) or []
+        for index, window in items:
+            piece = (record.get("text") or "")[window["text_span"][0]:window["text_span"][1]]
+            need = float(estimator(piece) or 0)
+            room = window["end_sec"] - window["start_sec"]
+            if need > room + 1e-6:
+                problems.append(_rec(
+                    "speech_window_overflow_planned",
+                    "shots[%s].speech.windows.%s" % (index, ref),
+                    "声音 %s 在本镜的片段估时 %.2fs 超过发声窗口 %.2fs"
+                    "（这是估时结论，真实音频出来还要再验）"
+                    % (ref, need, room),
+                    shot_index=index, voice_ref=ref, declared_sec=need,
+                    window_sec=round(room, 6)))
+        if items:
+            room_total = sum(w["end_sec"] - w["start_sec"] for _i, w in items)
+            if total_est > room_total + 1e-6:
+                problems.append(_rec(
+                    "speech_window_overflow_planned", "plan.%s" % ref,
+                    "声音 %s 整条估时 %.2fs 超过全部发声窗口合计 %.2fs"
+                    "（这是估时结论，真实音频出来还要再验）"
+                    % (ref, total_est, room_total),
+                    voice_ref=ref, declared_sec=total_est,
+                    window_sec=round(room_total, 6)))
+    return problems
+
+
+def gate_problems(script: dict, *, plan: dict | None = None,
+                  include_planned: bool = True) -> tuple:
+    """Step01 落盘门 / Step02b 预检的**单一入口** → `(execution, problems)`.
+
+    只返回 `reject` 级问题（advisory 进报告，不阻断）；旧稿返回
+    `legacy_unclassified` 且不产生阻断项。
+    """
+    execution = resolve_speech_execution(script, plan=plan)
+    durations = {}
+    for index, shot in _shot_map(script).items():
+        value = _shot_duration(shot)
+        if value is not None:
+            durations[index] = value
+    problems = check_speech_execution(execution, durations=durations)
+    if include_planned and execution.get("status") == STATUS_RESOLVED:
+        problems.extend(planned_fit_problems(execution, durations=durations))
+    return execution, problems
+
+
+# ---------------------------------------------------------------------------
+# 提示渲染（Step02a/02b 与 Step01 修复提示共用同一份读数）
+# ---------------------------------------------------------------------------
+def render_windows(execution: dict, shot_index) -> list:
+    """该镜的**发声要求**行（供视频提示/帧要求追加；不改写任何文本）.
+
+    只输出结构里已有的事实：谁在第几秒到第几秒开口、嘴可不可见、同步等级、
+    以及**同一镜里不能说话**的占嘴区间。听者反应由现有布局/动作描述承担，
+    这里不凭空生成"听者表现"文案。
+    """
+    entry = ((execution or {}).get("shots") or {}).get(shot_index) or {}
+    lines: list = []
+    for window in entry.get("windows") or []:
+        who = window.get("speaker") or "（旁白）"
+        delivery = window.get("voice_delivery") or ""
+        label = {"spoken": "说出口", "inner_monologue": "心声（不张口）",
+                 "narration": "叙述旁白（画面人物不因它张口）"}.get(delivery, delivery)
+        lines.append("%s %s：[%.2f–%.2fs) %s；嘴部%s；同步要求=%s" % (
+            window.get("voice_ref"), who, window["start_sec"], window["end_sec"],
+            label, window.get("mouth_visibility"), window.get("sync_requirement")))
+    for block in entry.get("mouth_blocks") or []:
+        lines.append("%s 在 [%.2f–%.2fs) 占嘴（%s），此区间不得实际开口"
+                     % (block["actor"], block["start_sec"], block["end_sec"],
+                        block["reason"]))
+    return lines
+
+
+__all__ = [
+    "SCHEMA", "CONTRACT_VERSION", "PLAN_KEY",
+    "DELIVERY_SPOKEN", "DELIVERY_INNER", "DELIVERY_NARRATION", "DELIVERIES",
+    "SPEAKER_ON_SCREEN", "SPEAKER_OFF_SCREEN", "SPEAKER_UNKNOWN", "SPEAKER_VISIBILITIES",
+    "MOUTH_VISIBLE", "MOUTH_OBSCURED", "MOUTH_OUT_OF_FRAME", "MOUTH_UNKNOWN",
+    "MOUTH_VISIBILITIES",
+    "SYNC_NONE", "SYNC_PERFORMANCE", "SYNC_PRECISE", "SYNC_REQUIREMENTS",
+    "STATUS_RESOLVED", "STATUS_LEGACY", "STATUS_INVALID", "STATUS_MISSING",
+    "SEVERITY", "SEVERITY_REJECT", "SEVERITY_ADVISORY", "LEGACY_LIPSYNC_CUES",
+    "plan_block", "plan_declares_contract", "plan_deliveries",
+    "write_plan_deliveries", "remap_plan_deliveries",
+    "view_deliveries", "view_voice_order", "apply_view_deliveries",
+    "resolve_speech_execution", "check_speech_execution", "planned_fit_problems",
+    "gate_problems", "render_windows", "rejects", "codes_of", "voice_refs_for",
+    "SpeechExecutionBlocked",
+]

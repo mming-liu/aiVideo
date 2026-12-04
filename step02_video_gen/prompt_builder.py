@@ -1411,7 +1411,8 @@ def _make_request(video_adapter, prompt: str, frame_paths: list, shot: dict,
                   retry_attempt: int = 0,
                   continuity_ref_video: str | None = None,
                   ref_sheet_dir: Path | str | None = None,
-                  media_policy: str | None = None):
+                  media_policy: str | None = None,
+                  script: dict | None = None):
     """构建 VideoGenerationRequest.
 
     frame_paths: [首帧路径, 尾帧路径(可选), 中间关键帧...]
@@ -1426,6 +1427,9 @@ def _make_request(video_adapter, prompt: str, frame_paths: list, shot: dict,
       模式B时跳过 frame_paths 首帧解析，直接用 continuity_ref_image 作 image_path。
     ref_sheet_dir: r2v 超限参考表的落盘目录（attempt / 临时目录）。**绝不**默认写
       生产 ``shots/``；未给时 `_collect_r2v_references` 使用系统临时目录。
+    script: 完整稿件（含 `chapter_outline` 与逐镜 `speech` 契约）。给出且契约
+      `status=resolved` 时，在最终提示末尾追加**不可截断**的「发声执行」块；旧稿/
+      未给脚本时一个字段都不加。
     """
     from _video_gen import VideoGenerationRequest
     from shared.video_media_plan import (VALID_MEDIA_POLICIES, active_media_policy,
@@ -1718,6 +1722,37 @@ def _make_request(video_adapter, prompt: str, frame_paths: list, shot: dict,
     except Exception as _rb_exc:                             # noqa: BLE001
         _log_r2v_collect("参考绑定段构建失败（不阻断提交，记空清单）: %s" % _rb_exc)
 
+    # S04：发声执行块作为**不可截断尾块**追加在最终提示末尾；provider 压缩阶段
+    # 按 `【发声执行】` 标记整块切出、只压缩正文（见 `_effective_prompt`）。
+    # 只读 `script` 的 `speech` 契约；旧稿（status != resolved）一个字段都不加，
+    # 提示与改动前逐字相同。
+    _speech_status = ""
+    _speech_digest = ""
+    if isinstance(script, dict):
+        from shared import speech_execution as _speech
+        from shared.speech_request import prompt_block as _prompt_block
+        from shared.speech_request import shot_speech_digest as _shot_digest
+        _speech_execution = _speech.resolve_speech_execution(script)
+        _speech_status = str(_speech_execution.get("status") or "")
+        _speech_block = _prompt_block(_speech_execution, shot.get("index"))
+        if _speech_block:
+            full_prompt = full_prompt.rstrip() + "\n\n" + _speech_block
+            _speech_digest = _shot_digest(_speech_execution, shot.get("index"))
+            # 非 Seedance provider 不做正文压缩（bailian/minimax 直接截尾部），
+            # 超限时必须显式阻断；Seedance 系交给 prepare 的保留块压缩，仍超限由
+            # provider 抛 `prompt_speech_block_over_budget`，不静默截断。
+            from shared.model_caps import active_video_is_seedance as _is_seedance
+            from shared.model_caps import active_video_prompt_cap as _prompt_cap
+            _cap = _prompt_cap() or 0
+            if _cap and len(full_prompt) > _cap and not _is_seedance():
+                from _video_gen.models import VideoCapabilityError
+                raise VideoCapabilityError(
+                    "prompt_speech_block_over_budget",
+                    "发声执行块追加后提示 %d 字符超过模型上限 %d，"
+                    "且该 provider 不支持保留块压缩；禁止截断必要发声约束"
+                    % (len(full_prompt), _cap),
+                    field_path="prompt")
+
     # v6.35（08-15，P18 遗留）：固定 seed——由镜头序号 + prompt 哈希派生。
     # 此前 seed 恒 None → 每次提交纯抽卡：QC 判坏后重提交拿到全新随机结果，
     # 好坏反复横跳，同一镜头 A/B 测试 prompt 改进也无法对照。固定 seed 后
@@ -1754,6 +1789,10 @@ def _make_request(video_adapter, prompt: str, frame_paths: list, shot: dict,
         media_selection=_media_selection,
         ref_binding=_ref_binding or None,
         media_policy=policy,
+        speech_execution=(
+            {"status": _speech_status, "digest": _speech_digest}
+            if _speech_digest else None
+        ),
     )
 
 

@@ -37,6 +37,7 @@ from shared.media_contract import (
     validate_transition_timing,
 )
 from shared.subtitle_contract import SubtitlePlan
+from shared.speech_execution import DELIVERY_INNER
 
 #: 时间线 schema 版本（写入 manifest / 候选冻结输入）
 SCHEMA_MERGE_TIMELINE = "merge_timeline.v1"
@@ -48,6 +49,14 @@ SCHEMA_MERGE_TIMELINE = "merge_timeline.v1"
 #: NULLABLE_IDENTITY_FIELDS / NONEMPTY_IDENTITY_FIELDS），本包不复制第二份清单。
 
 CANDIDATE_UNIT_ROLES = ("hook", "shot", "dialogue", "narration")
+
+#: S06：逐轨可选音频效果（**固定集合**，不接受任意 FFmpeg 字符串）。
+AUDIO_EFFECT_NONE = "none"
+AUDIO_EFFECT_INNER_LIGHT = "inner_monologue_light"
+AUDIO_EFFECTS = (AUDIO_EFFECT_NONE, AUDIO_EFFECT_INNER_LIGHT)
+
+#: 效果只允许作用于这种发声语义的轨（取值单源在 `shared.speech_execution`）。
+EFFECT_REQUIRED_DELIVERY = DELIVERY_INNER
 
 _FRAME_EPS = 1e-9
 
@@ -161,6 +170,12 @@ class TimelineAudioTrack:
     source: str = "legacy"
     #: S05/M1 ``gentle_atempo``：逐镜对白轨的轻度加速比（1.0 = 不加速，上限 1.12）。
     atempo: float = 1.0
+    #: S05：声音语义（spoken/inner_monologue/narration；空 = 旧轨/未声明）。
+    #: 播放安排与效果准入都读它，不从音色或画面主体反推。
+    voice_delivery: str = ""
+    #: S06：逐轨效果预设名（`none` / `inner_monologue_light`）。**只允许**作用于
+    #: `voice_delivery == inner_monologue` 的轨；其它组合在 validate 阶段拒收。
+    effect: str = AUDIO_EFFECT_NONE
 
 
 @dataclass(frozen=True)
@@ -235,10 +250,16 @@ class MergeTimeline:
                                      for b in self.boundary_transitions],
             "endpoint_effects": [{"kind": e.kind, "duration_sec": round(e.duration_sec, 9),
                                   "clip_index": e.clip_index} for e in self.endpoint_effects],
-            "audio_tracks": [{"kind": t.kind, "stable_id": t.stable_id, "path": str(t.path),
-                              "clip_index": t.clip_index, "start_sec": t.start_sec,
-                              "end_sec": t.end_sec, "gain": t.gain, "sha256": t.sha256,
-                              "source": t.source} for t in self.audio_tracks],
+            "audio_tracks": [
+                {"kind": t.kind, "stable_id": t.stable_id, "path": str(t.path),
+                 "clip_index": t.clip_index, "start_sec": t.start_sec,
+                 "end_sec": t.end_sec, "gain": t.gain, "sha256": t.sha256,
+                 "source": t.source,
+                 # 只在新语义真正生效时加字段：旧时间线的 input_key 逐字不变
+                 **({"atempo": t.atempo} if float(t.atempo or 1.0) != 1.0 else {}),
+                 **({"voice_delivery": t.voice_delivery} if t.voice_delivery else {}),
+                 **({"effect": t.effect} if t.effect != AUDIO_EFFECT_NONE else {})}
+                for t in self.audio_tracks],
             "overlays": [{"overlay_id": o.overlay_id, "stable_shot_id": o.stable_shot_id,
                           "shot_index": o.shot_index, "kind": o.kind, "path": str(o.path),
                           "start_sec": o.start_sec, "end_sec": o.end_sec, "layer": o.layer,
@@ -545,6 +566,24 @@ def _validate_audio_tracks(timeline: MergeTimeline, clips, windows, total: float
         if not Path(track.path).is_file():
             raise TimelineError("audio_track_missing", f"音轨文件不存在: {track.path}",
                                 path=str(track.path))
+        # S06：效果只能是固定集合里的预设，且**只允许**心声轨使用——作用在其它
+        # 语义的轨上明确拒收，不静默忽略（否则对白会被当成心声处理）。
+        effect = str(getattr(track, "effect", AUDIO_EFFECT_NONE) or AUDIO_EFFECT_NONE)
+        if effect not in AUDIO_EFFECTS:
+            raise TimelineError(
+                "unknown_audio_effect",
+                f"非法音轨效果 {effect!r}（合法集合：{'/'.join(AUDIO_EFFECTS)}）",
+                stable_id=track.stable_id, effect=effect)
+        if effect != AUDIO_EFFECT_NONE:
+            delivery = str(getattr(track, "voice_delivery", "") or "")
+            if delivery != EFFECT_REQUIRED_DELIVERY:
+                raise TimelineError(
+                    "effect_delivery_mismatch",
+                    f"效果 {effect!r} 只允许作用于 {EFFECT_REQUIRED_DELIVERY} 轨；"
+                    f"音轨 {track.stable_id} 的 voice_delivery="
+                    f"{delivery or '未声明'}——拒收（不静默加效果）",
+                    stable_id=track.stable_id, effect=effect,
+                    voice_delivery=delivery)
         if track.kind == "shot_tts":
             if track.clip_index is None or not (0 <= int(track.clip_index) < len(clips)):
                 raise TimelineError("audio_track_without_clip",
@@ -556,6 +595,23 @@ def _validate_audio_tracks(timeline: MergeTimeline, clips, windows, total: float
                     "invalid_atempo",
                     f"逐镜 TTS 加速比 {atempo} 超出 [1.0, {DEFAULT_MAX_ATEMPO}]"
                     "（不做失真加速掩盖超长台词）: %s" % track.stable_id)
+            # S05：发声窗口给定时，播放起止必须落在该镜窗口内（窗口起点播放）。
+            start, end = track.start_sec, track.end_sec
+            if start is not None or end is not None:
+                if not (isinstance(start, (int, float)) and isinstance(end, (int, float))
+                        and start == start and end == end and 0 <= float(start) < float(end)):
+                    raise TimelineError(
+                        "invalid_audio_window",
+                        f"逐镜 TTS 音轨时窗非法: {track.stable_id} {start}..{end}")
+                window = windows[int(track.clip_index)]
+                eps = 1.0 / max(int(timeline.fps), 1)
+                if (float(start) < window.start_sec - eps
+                        or float(end) > window.end_sec + eps):
+                    raise TimelineError(
+                        "audio_window_out_of_clip",
+                        f"逐镜 TTS 音轨 {float(start):.3f}..{float(end):.3f}s 超出镜头窗口 "
+                        f"{window.start_sec:.3f}..{window.end_sec:.3f}s（发声窗口不得跨镜）",
+                        stable_id=track.stable_id)
         else:
             start, end = track.start_sec, track.end_sec
             if not (isinstance(start, (int, float)) and isinstance(end, (int, float))
@@ -734,7 +790,9 @@ def build_timeline_acceptance(timeline: MergeTimeline, *,
                "path": str(track.path), "clip_index": track.clip_index,
                "start_sec": track.start_sec, "end_sec": track.end_sec,
                "actual_sec": None if actual is None else round(actual, 6),
-               "probe_status": probe.get("status"), "has_audio": has_audio}
+               "probe_status": probe.get("status"), "has_audio": has_audio,
+               "voice_delivery": getattr(track, "voice_delivery", ""),
+               "effect": getattr(track, "effect", AUDIO_EFFECT_NONE)}
         if actual is None:
             issues.append({"code": "audio_duration_unmeasured",
                            "stable_id": track.stable_id, "path": str(track.path),
@@ -747,16 +805,24 @@ def build_timeline_acceptance(timeline: MergeTimeline, *,
             if _atempo != 1.0:
                 row["atempo"] = _atempo
                 row["effective_sec"] = round(_effective, 6)
-            if _effective > window.duration_sec + 1.0 / fps:
-                row["overflow_sec"] = round(_effective - window.duration_sec, 6)
+            # S05：有发声窗口时按**同一 track 的 start/end** 核（不另算一套）：
+            # 窗口起点/长度就是播放安排，超窗只在这里定位。
+            if track.start_sec is not None and track.end_sec is not None:
+                _room = float(track.end_sec) - float(track.start_sec)
+                row["speech_window_sec"] = round(_room, 6)
+                row["speech_start_sec"] = round(float(track.start_sec), 6)
+            else:
+                _room = window.duration_sec
+            if _effective > _room + 1.0 / fps:
+                row["overflow_sec"] = round(_effective - _room, 6)
                 issues.append({
                     "code": "audio_window_overflow", "stable_id": track.stable_id,
                     "clip_index": int(track.clip_index),
                     "shot_index": timeline.clips[int(track.clip_index)].shot_index,
-                    "path": str(track.path),
+                    "path": str(track.path), "window_sec": round(_room, 6),
                     "message": f"逐镜音轨 {_effective:.3f}s（atempo={_atempo:g}，实测 "
-                               f"{actual:.3f}s）超过镜头窗口 {window.duration_sec:.3f}s",
-                    "overflow_sec": round(_effective - window.duration_sec, 6)})
+                               f"{actual:.3f}s）超过发声窗口 {_room:.3f}s",
+                    "overflow_sec": round(_effective - _room, 6)})
         elif track.kind == "narration":
             start = float(track.start_sec or 0.0)
             declared_end = float(track.end_sec or 0.0)
@@ -806,7 +872,10 @@ def build_timeline_acceptance(timeline: MergeTimeline, *,
     }
     if expected_body_sec is not None:
         delta = body_sec - float(expected_body_sec)
-        if delta < -tolerance:
+        # 浮点边界：145 帧 / 24fps 的 6.0417s 相对 6.0s 的差值比 1 帧容差多出 ~3e-16，
+        # 按纯浮点误差处理（1 帧语义不变），不放宽为真实超长/超短。
+        _eps = 1e-6
+        if delta < -(tolerance + _eps):
             duration["shortfall_sec"] = round(-delta, 6)
             issues.append({
                 "code": "timeline_duration_short", "path": "timeline.body",
@@ -817,7 +886,7 @@ def build_timeline_acceptance(timeline: MergeTimeline, *,
                     {"clip_index": i, "shot_index": c.shot_index,
                      "duration_sec": round(c.duration_sec, 6)}
                     for i, c in enumerate(timeline.clips) if c.kind == "shot"]})
-        elif delta > tolerance:
+        elif delta > tolerance + _eps:
             duration["excess_sec"] = round(delta, 6)
             issues.append({
                 "code": "timeline_duration_long", "path": "timeline.body",

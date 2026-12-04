@@ -1,0 +1,59 @@
+{
+  "script_revision": "",
+  "characters": [
+    {
+      "identifier": "杨旭"
+    }
+  ],
+  "chapter_outline": "见 plan_shot5_scope.json（同一内容内嵌；本文件为隔离候选，非正式稿）",
+  "shots": [
+    {
+      "index": 4,
+      "duration_sec": 5.0,
+      "narration_segment": "",
+      "plan_refs": {
+        "beats": [],
+        "lines": []
+      },
+      "motion_desc": "杨旭半躺船头，右手举酒壶，仰头望星"
+    },
+    {
+      "index": 5,
+      "duration_sec": 6.0,
+      "narration_segment": "杨旭道：香唇吹彻梅花曲，我愿身为碧玉箫",
+      "plan_refs": {
+        "beats": [
+          1
+        ],
+        "lines": [
+          1
+        ]
+      },
+      "motion_desc": "前1.5秒：仰头轻啜一口酒，缓缓放下酒壶；1.5-6秒：半躺船头，神情沉醉低吟诗句",
+      "speech": {
+        "windows": [
+          {
+            "voice_ref": "D1",
+            "text_span": [
+              0,
+              15
+            ],
+            "start_sec": 1.5,
+            "end_sec": 6.0,
+            "speaker_visibility": "on_screen",
+            "mouth_visibility": "visible",
+            "sync_requirement": "performance"
+          }
+        ],
+        "mouth_blocks": [
+          {
+            "actor": "杨旭",
+            "start_sec": 0.0,
+            "end_sec": 1.5,
+            "reason": "轻啜一口酒"
+          }
+        ]
+      }
+    }
+  ]
+}

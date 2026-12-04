@@ -438,3 +438,51 @@ def _paired_repair_budget() -> dict:
     """兼容壳：实现已迁到 ``repair_loop.paired_repair_budget``（M1，2026-11-18）."""
     from step01_script_gen.repair_loop import paired_repair_budget
     return paired_repair_budget()
+
+
+def dump_speech_blocked(chapter_dir, *, script, plan, execution, problems,
+                        where: str = "") -> "object | None":
+    """S03：终稿**发声契约门**的结构化诊断落盘（原子写，失败只告警）.
+
+    为什么放在这里：`main.py` 里"BEST-GUARD 之后不得出现落盘调用"是既有静态守卫
+    （`tests/step01_script_gen/test_step01_commit.py`）。诊断写盘必须发生在该区间
+    **之外**的本模块；`main._speech_gate()` 只调用它，自己不出现落盘符号。
+
+    返回写入路径；`chapter_dir` 为空或写盘失败返回 `None`（**不影响拒收结论**——
+    主异常由调用方抛出，这里吞掉写盘异常只记日志）。
+    """
+    if not chapter_dir:
+        return None
+    try:
+        from pathlib import Path
+        from shared.json_io import atomic_dump_json as _adj
+        from shared.quality_gate import compute_script_revision
+        from step01_script_gen.plan_feasibility import plan_identity
+
+        payload = {
+            "schema": "step01_speech_blocked/1",
+            "verdict": "speech_blocked",
+            "conclusion": "speech_blocked",
+            "where": str(where or "终稿发声门"),
+            "run_id": str(_mrt._step01_run_id() or ""),
+            "written_at": str(_mrt._step01_now() or ""),
+            "script_revision": compute_script_revision(script),
+            "plan_identity": plan_identity(plan),
+            "speech_status": str((execution or {}).get("status") or ""),
+            "blocked_codes": sorted({str(p.get("code") or "")
+                                     for p in (problems or [])
+                                     if p.get("severity") == "reject"}),
+            "problems": list(problems or []),
+        }
+        path = Path(chapter_dir) / "step01_speech_blocked.json"
+        _adj(path, payload, ensure_ascii=False, indent=2)
+        _mrt._logger.error("[SPEECH] 诊断已落盘：%s（codes=%s）"
+                           % (path, ",".join(payload["blocked_codes"])))
+        return path
+    except Exception as _exc:                      # noqa: BLE001
+        try:
+            _mrt._logger.warn("[SPEECH] 诊断落盘失败（%s: %s）——拒收结论不受影响"
+                              % (type(_exc).__name__, _exc))
+        except Exception:
+            pass
+        return None

@@ -334,6 +334,9 @@ _BASIS_SKIP = set(_RELATION_KEYS) | {
     "presentation", "plan_contract_version", "plan_verification",
     "verification_rejected", "plan_revision", "main_events",
     "voice_adaptations",
+    # S02（speech_execution.v1）：声音语义随**声音实体**投影，由视图重建，
+    # 不进 `plan_basis`——留一份副本必然在拆分/重排后与实体漂移。
+    "speech",
     # R2-1：来源元数据与事实身份**同表**投影（`frozen_facts[].source`），
     # 不能让 `plan_basis` 再带一份——两份副本在拆分/重排后必然漂移。
     "fact_sources"}
@@ -583,6 +586,21 @@ def _voice_removal_verdict(base_view: dict, view: dict, uid: str, role: str):
     return "handoff", _cands[0][0], str(role)
 
 
+def _attach_view_deliveries(view: dict, plan) -> list:
+    """计划里的 `voice_delivery` → 视图声音实体（**按 D/N 数组顺序**，不按文本猜）.
+
+    计划没声明契约块 ⇒ 一个字段都不加（旧稿往返不凭空产生新身份）。声明了但有
+    非法值 ⇒ 返回结构化问题（**读取准入拒读**，不静默退回旧行为）。
+    """
+    from shared import speech_execution as _se
+    deliveries, problems = _se.plan_deliveries(plan)
+    if problems:
+        return problems
+    if deliveries:
+        _se.apply_view_deliveries(view, deliveries)
+    return []
+
+
 def _narration_entries(value, probs, *, field="narration_lines") -> list:
     """`narration_lines` 的**成员与字段准入**（新模式与旧模式**共用这一份**）.
 
@@ -729,6 +747,11 @@ def _view_from_hybrid_plan(plan: dict) -> tuple:
     _units_d = [_unit(_u, _t) for _u, _t in zip(_dial_uids, _lines)]
     _units_n = [_unit(_u, _e.get("text"), _src_span(_e.get("source")), **role_fields(_e))
                 for _u, _e in zip(_narr_uids, _narr_objs)]
+    # S02：声音语义随实体进视图；计划没声明契约块时一个字段都不加。
+    _speech_probs = _attach_view_deliveries(
+        {"dialogue_units": _units_d, "narration_units": _units_n}, plan)
+    if _speech_probs:
+        return None, _speech_probs
 
     # ---- 节拍：事件归属**按块里声明的那份读**（没有就标「未确定」，不按位置编）----
     _events = [str(e) for e in (plan.get("main_events") or [])]
@@ -1032,6 +1055,12 @@ def _view_from_legacy_plan(plan: dict, *, mode: str = MODE_LEGACY) -> tuple:
     _units_d = [_unit("d%02d" % _i, _t) for _i, _t in enumerate(_lines, 1)]
     _units_n = [_unit("n%02d" % _i, _e.get("text"), _src_span(_e.get("source")), **role_fields(_e))
                 for _i, _e in enumerate(_narr, 1)]
+    # S02：声音语义随实体进视图（`dialogue_units[].voice_delivery`）。旧计划没有契约块 ⇒
+    # 一个字段都不加，往返不凭空产生新身份。
+    _speech_probs = _attach_view_deliveries(
+        {"dialogue_units": _units_d, "narration_units": _units_n}, plan)
+    if _speech_probs:
+        return None, _speech_probs
 
     _events = [str(e) for e in (plan.get("main_events") or [])]
     _beats_v = []
@@ -1676,6 +1705,24 @@ def plan_from_view(view: dict) -> dict:
         _out["carrier_capacity"] = int(view["carrier_capacity"])
     if view.get("voice_adaptations"):
         _out["voice_adaptations"] = copy.deepcopy(view["voice_adaptations"])
+    # S02：声音语义由**实体**重建（`plan_basis` 里不保存副本）。旧视图没有该字段 ⇒
+    # 计划里也不凭空出现契约块；有则按键写全，随计划 revision 持久化。
+    _out.pop("speech", None)
+    _deliveries: dict = {}
+    _unit_uids: dict = {}
+    for _tag, _units in (("D", _d), ("N", _n)):
+        for _i, _u in enumerate(_units, 1):
+            if not isinstance(_u, dict):
+                continue
+            _val = _u.get("voice_delivery")
+            if _val is None:
+                continue
+            _ref = "%s%d" % (_tag, _i)
+            _deliveries[_ref] = _val
+            _unit_uids[_ref] = ref_uid(_u)
+    if _deliveries:
+        from shared import speech_execution as _se
+        _se.write_plan_deliveries(_out, _deliveries, unit_uids=_unit_uids)
     # legacy 也持久化稳定事实身份：并行表，长度/顺序与 `required_facts` 一致。
     # 新模式的表在 `presentation.fact_uids` 里，不在顶层重复。
     if _mode == MODE_LEGACY:
@@ -2386,7 +2433,50 @@ def apply_editable_view(base_view: dict, response, *, mode: str | None = None,
     if _p:
         return None, _p, {"kind": "illegal", "mapping": {}, "residuals": [],
                           "detail": _detail_of(_p)}
-    # ② 分配正式 uid 并统一改写引用
+    # S02：**发声语义随 uid 冻结**。把一条说出口的台词悄悄改成心声（或反过来）等于
+    # 改变"在场的人能不能听见"，属于语义改编，必须由用户按 [GATE] 裁决，不能借一次
+    # 关系修订顺手改掉；单元整条撤下不在此列（撤下后的承载/预算由统一验收链判）。
+    from shared import speech_execution as _se
+    _base_deliv, _bdp = _se.view_deliveries(base_view)
+    _cand_deliv, _cdp = _se.view_deliveries(_view)
+    _p = list(_bdp) + list(_cdp)
+    if _base_deliv:
+        _cand_uids = {ref_uid(_u) for _coll in ("dialogue_units", "narration_units")
+                      for _u in (_view.get(_coll) or []) if isinstance(_u, dict)}
+        for _uid, _val in _base_deliv.items():
+            if _uid in _cand_deliv:
+                if _cand_deliv[_uid] == _val:
+                    continue
+                _p.append(_rec(
+                    "view_voice_delivery_changed", "voice", _uid,
+                    "发声语义被改写（基线 %r → 候选 %r）：这改变的是观众/在场者"
+                    "能否听见这条声音，不是排版；确需改编要单独授权"
+                    % (_val, _cand_deliv[_uid]),
+                    "voice_units[%s].voice_delivery" % _uid,
+                    "把 `voice_delivery` 改回基线值 %r；确需改成心声/旁白时提交"
+                    "原文依据与改编前后，由用户裁决" % (_val,)))
+            elif _uid in _cand_uids:
+                # 同一 uid 还在、只把语义字段删掉：等价于改写，不能靠"删字段"绕过。
+                _p.append(_rec(
+                    "speech_delivery_missing", "voice", _uid,
+                    "声音单元 %s 仍在，但 `voice_delivery` 被删掉了（基线 %r）"
+                    "——新契约稿不能缺语义" % (_uid, _val),
+                    "voice_units[%s].voice_delivery" % _uid,
+                    "把 `voice_delivery` 补回基线值 %r" % (_val,)))
+        for _coll in ("dialogue_units", "narration_units"):
+            for _i, _u in enumerate(_view.get(_coll) or []):
+                if not isinstance(_u, dict):
+                    continue
+                _uid = ref_uid(_u)
+                if _uid and _uid not in _cand_deliv and _uid not in _base_deliv:
+                    _p.append(_rec(
+                        "speech_delivery_missing", "voice", _uid,
+                        "新增声音单元 %s 没有声明 `voice_delivery`——新契约稿不能缺语义"
+                        % (_uid,), "%s[%d].voice_delivery" % (_coll, _i),
+                        "按 `spoken` / `inner_monologue` / `narration` 之一显式声明"))
+    if _p:
+        return None, _p, {"kind": "illegal", "mapping": {}, "residuals": [],
+                          "detail": _detail_of(_p)}
     _view, _mapping, _mp = _assign_formal_uids(_view, base_view)
     if _view is None:
         return None, _mp, {"kind": "illegal", "mapping": {}, "residuals": [],
@@ -2551,6 +2641,18 @@ def entity_contract_problems(entity, key: str, where: str, *,
         except ValueError as exc:
             _p.append(_rec("view_narration_voice_role", "view", str(entity.get("uid") or ""),
                            str(exc), where + ".voice_role"))
+    if key in ("dialogue_units", "narration_units") and "voice_delivery" in entity:
+        # S02：发声语义是**可选**字段（旧视图没有它），但写出来就必须是合法枚举——
+        # 空白/未知值不能当成"没写"混过去。
+        from shared import speech_execution as _se
+        _value = entity.get("voice_delivery")
+        if not isinstance(_value, str) or not _value.strip() or _value != _value.strip() \
+                or _value not in _se.DELIVERIES:
+            _p.append(_rec("speech_delivery_invalid", "view",
+                           str(entity.get("uid") or ""),
+                           "%s 的 `voice_delivery` 必须是 %s 之一（当前 %r）"
+                           % (where, "/".join(_se.DELIVERIES), _value),
+                           where + ".voice_delivery"))
     _idk, _fields = ENTITY_CONTRACT[key]
     _alias = ENTITY_ID_ALIAS[key]
     _std, _alt = entity.get(_idk), entity.get(_alias)

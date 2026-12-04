@@ -37,12 +37,18 @@ def build_srt_plan(shots: List[dict], durations: List[float],
                    validated_timings: Optional[dict] = None,
                    *, script_revision: Optional[str] = None,
                    shot_audio_sha256: Optional[dict] = None,
+                   speech_windows: Optional[dict] = None,
                    warn=None) -> SubtitlePlan:
-    """字幕事实源：旧口径或（逐镜降级的）对齐候选 → :class:`SubtitlePlan`。"""
+    """字幕事实源：旧口径或（逐镜降级的）对齐候选 → :class:`SubtitlePlan`。
+
+    S05：``speech_windows`` 是 `{镜头号: (绝对 start, 绝对 end)}`，与时间线音轨的
+    start/end 是**同一份**播放安排；给了就按它定 cue 起点（不另算一套）。
+    """
     return build_subtitle_plan(
         shots, durations, clip_windows=clip_windows, speech_durations=speech_durations,
         validated_timings=validated_timings, script_revision=script_revision,
-        shot_audio_sha256=shot_audio_sha256, warn=warn or print)
+        shot_audio_sha256=shot_audio_sha256, speech_windows=speech_windows,
+        warn=warn or print)
 
 
 def generate_srt(shots: List[dict], durations: List[float], output: Path,

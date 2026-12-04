@@ -681,11 +681,21 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
     ``ref_work_dir``：r2v 超限参考表的落盘根（plan-only 传候选实验根）。**不给**
     时 `_make_request` 用系统临时目录，绝不写生产 ``shots/``（F2）。
     """
+    from shared import speech_execution as _speech_execution_contract
     from shared.model_caps import active_video_model
+    from shared.speech_request import (
+        execution_digest as _speech_execution_digest,
+        speech_shot_verdict as _speech_shot_verdict,
+        three_way_report as _speech_three_way_report,
+    )
     from shared.video_media_plan import (active_media_policy_source,
                                          resolve_shot_media_policy,
                                          validate_media_policy_context)
     from step02_video_gen import request_plan as rp
+
+    # S04：发声执行契约的单一入口。reject ⇒ 该镜 blocked；advisory 只记录。
+    # 旧稿返回 legacy_unclassified 且无阻断项，报告里如实标状态。
+    _speech_exec, _speech_problems = _speech_execution_contract.gate_problems(script)
 
     _policy_source = (policy_source or active_media_policy_source()).strip().lower()
     if _policy_source == "step02a" and qa_report is None:
@@ -746,6 +756,28 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
         )
         mode = os.getenv("VIDEO_REFERENCE_MODE", "text").strip().lower()
         entry = {"shot_index": idx, "mode": mode, "media_policy": _shot_policy, "generations": 0}
+        # S04：发声预检（离线、零网络）。reject 必须阻断该镜；advisory 只记录。
+        _speech_verdict = _speech_shot_verdict(_speech_exec, _speech_problems, idx)
+        _speech_report = _speech_three_way_report(script, _speech_exec, idx)
+        _speech_report.update({
+            "blocked": _speech_verdict["blocked"],
+            "rejected": _speech_verdict["rejected"],
+            "advisories": _speech_verdict["advisories"],
+        })
+        entry["speech"] = _speech_report
+        if _speech_verdict["blocked"]:
+            _codes = "、".join(sorted({str(p.get("code")) for p in
+                                      _speech_verdict["rejected"] if p.get("code")}))
+            _first = (_speech_verdict["rejected"] or [{}])[0]
+            entry.update({
+                "verdict": "blocked",
+                "code": "speech_execution_blocked",
+                "message": ("发声执行契约拒收：%s；%s" % (_codes, _first.get("reason") or "")),
+                "problems": list(_speech_verdict["rejected"]),
+                "generations": 0,
+            })
+            entries.append(entry)
+            continue
         _p_conflict = validate_media_policy_context(
             policy=_shot_policy, provider=provider, reference_mode=mode,
         )
@@ -813,6 +845,7 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
                                         resolved_model, media_policy=_shot_policy)
         entry["execution_requirements"] = _reqs
         _prepared_status = "not_prepared"
+        _prepared = None
         _prep_block = None
         try:
             frozen, _req = build_frozen_for_shot(
@@ -852,11 +885,28 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
             except Exception as _prep_exc:  # noqa: BLE001 - 无法离线准备：待验证，不 ready
                 _prepared_status = "pending_verification: %s" % str(_prep_exc)[:200]
         except Exception as exc:  # noqa: BLE001 - 组装失败作为 blocked 证据，不抛栈
-            entry.update({"verdict": "blocked", "code": "request_assembly_failed",
+            # provider/能力错误保留原 code（如 `prompt_speech_block_over_budget`），
+            # 不把所有组装失败都压成同一类。
+            entry.update({"verdict": "blocked",
+                          "code": str(getattr(exc, "code", "") or "request_assembly_failed"),
                           "message": str(exc)[:500],
                           "needed_change": "补齐参考图/注册表后重跑 plan"})
             entries.append(entry)
             continue
+        # S04：三方一致性——源结构（原样）、渲染片段、provider 最终提示。prepared
+        # 可用时记 provider 实际 prompt；不可用时只核冻结组装提示并明确标记。
+        entry["speech"] = _speech_three_way_report(
+            script, _speech_exec, idx,
+            final_prompt=str(getattr(frozen, "prompt", "") or ""),
+            provider_prompt=(getattr(_prepared, "prompt", None)
+                             if _prepared_status == "prepared" else None),
+            provider_available=(_prepared_status == "prepared"),
+        )
+        entry["speech"].update({
+            "blocked": _speech_verdict["blocked"],
+            "rejected": _speech_verdict["rejected"],
+            "advisories": _speech_verdict["advisories"],
+        })
         if _prep_block:
             entry.update({"verdict": "blocked", "code": _prep_block["code"],
                           "message": _prep_block["message"],
@@ -904,11 +954,30 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
                            if e.get("code") == "audio_overflow"),
         "narration_overflows": _narr_overflows,
     }
+    _speech_rejected = [p for p in _speech_problems
+                        if p.get("severity") == _speech_execution_contract.SEVERITY_REJECT]
+    _speech_summary = {
+        "status": _speech_exec.get("status"),
+        "digest": _speech_execution_digest(_speech_exec),
+        "blocked_shots": sorted(
+            str(e.get("shot_index")) for e in entries
+            if e.get("code") == "speech_execution_blocked"),
+        "advisory_shots": sorted(
+            str(e.get("shot_index")) for e in entries
+            if (e.get("speech") or {}).get("advisories")),
+        "rejected_codes": sorted({str(p.get("code")) for p in _speech_rejected
+                                  if p.get("code")}),
+        "advisory_codes": sorted({
+            str(p.get("code")) for p in _speech_problems
+            if p.get("severity") == _speech_execution_contract.SEVERITY_ADVISORY
+            and p.get("code")}),
+    }
     return {"schema_version": "video_reroll_plan.v1", "chapter": chapter, "provider": provider,
             "model_id": resolved_model,
             "shots": entries, "ready": len(ready), "blocked": len(blocked),
             "pending": len(pending),
             "audio_audit": _audio_summary,
+            "speech_execution": _speech_summary,
             "estimated_generations": sum(int(e.get("generations") or 0) for e in entries),
             "network_calls": 0}
 
@@ -981,6 +1050,8 @@ def _plan_only(options, script: dict, shots_dir: Path, chapter: int,
         payload = {"plan": str(path), "ready": plan["ready"], "blocked": plan["blocked"],
                    "frame_precheck_ledger": str(ledger),
                    "estimated_generations": plan["estimated_generations"],
+                   # S04：发声预检摘要（reject 已在逐镜 blocked 中；advisory 只记录）
+                   "speech_execution": plan.get("speech_execution"),
                    "production_unchanged": not any(changes.values()),
                    "network_calls": 0}
         if any(changes.values()):

@@ -91,6 +91,53 @@ def _presentation_mode_argv(argv=None) -> str:
     return _av[_i + 1]
 
 
+def _speech_gate(script, plan, chapter_dir, *, logger=None):
+    """终稿**发声契约门**（S03）：reject 级阻断，advisory 只记录，诊断落盘.
+
+    位置：`check_event_contract` / `check_script_dialogue_integrity` **之后**、
+    BEST-GUARD **之前**——这一版才是实际送入选稿/提交门的最终形态；定向拆分与
+    finalize 可能重排 `narration_segment`，必须在它们之后核。
+
+    判据**单源**在 `shared.speech_execution.gate_problems`：这里只做
+    "记录 → 日志/诊断 → 抛 `SpeechExecutionBlocked`"，不重算窗口、重叠或覆盖。
+    旧稿（计划未声明 `speech_execution.v1`）状态是 `legacy_unclassified`，
+    `gate_problems` 不产生 reject ⇒ 本门放行，旧稿行为不变。
+
+    Args:
+        script: 待提交稿（含 `shots[].speech`）。
+        plan: 本轮计划（`chapter_outline`）；缺 `speech` 块 ⇒ 旧稿。
+        chapter_dir: 诊断落盘目录（`step01_speech_blocked.json`）；`None` 不落盘。
+        logger: 日志器（缺省 `_mrt._logger`）。
+
+    Returns:
+        `execution`（`resolve_speech_execution` 的读数），便于调用方/单测核对。
+
+    Raises:
+        SpeechExecutionBlocked: 存在 reject 级问题时（携带原始记录）。
+    """
+    from shared.speech_execution import SpeechExecutionBlocked, gate_problems, rejects
+    _log = logger if logger is not None else _mrt._logger
+    _execution, _problems = gate_problems(script, plan=plan)
+    _bad = rejects(_problems)
+    # advisory 级只记录，不阻断（估时装不下、可见说话人标 none 等规划风险）
+    for _p in _problems:
+        if _p.get("severity") == "reject":
+            continue
+        _log.warn("[SPEECH] advisory %s@%s %s" % (
+            _p.get("code"), _p.get("shot_index", "-"), str(_p.get("reason"))[:80]))
+    if not _bad:
+        return _execution
+    for _p in _bad:
+        _log.error("[SPEECH] reject %s@%s %s" % (
+            _p.get("code"), _p.get("shot_index", "-"), str(_p.get("reason"))[:80]))
+    # 结构化诊断在 `orchestrator/persist.py` 落盘（原子写、失败只告警）：
+    # main.py 的 BEST-GUARD→main() 区间禁止出现落盘调用（既有静态守卫）。
+    _mps.dump_speech_blocked(chapter_dir, script=script, plan=plan,
+                             execution=_execution, problems=_problems,
+                             where="终稿发声门")
+    raise SpeechExecutionBlocked(_bad, where="终稿发声门")
+
+
 def _cleanup_stale_media_after_commit(status, *, preserve_shots=(),
                                       changed_shots=(), removed_shots=()) -> None:
     """**S12（2026-11-21）**：媒体清理只在提交 `COMMITTED` 之后执行.
@@ -1129,6 +1176,11 @@ def main() -> None:
                    str(_dlg_broken[0].get("line") or "")[:40],
                    _dlg_broken[0].get("reason")),
                 broken_batches=[_dlg_broken])
+        # S03 终稿**发声契约门**（`speech_execution.v1`）：与台词门/事件门同位置、
+        # 同 fail-closed 口径——占嘴冲突、窗口重叠、文本覆盖、语义矛盾在
+        # 选稿/提交前阻断；advisory 只记日志。计划未声明契约（旧稿）⇒ legacy，放行。
+        # 诊断落 `CHAPTER_DIR/step01_speech_blocked.json`（问题原样 + 稿件/计划身份）。
+        _speech_gate(script, pre_extracted_outline, _mrt.CHAPTER_DIR)
         _bg_selected, _bg_meta = _mbg._cross_run_best_guard(script, novel_text,
                                                        plan=pre_extracted_outline)
         if _bg_selected is not None:

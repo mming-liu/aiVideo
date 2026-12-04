@@ -158,16 +158,62 @@ def _resolve_window(index: int, dur, clip_windows, current_time: float):
     return start, start + float(dur), float(dur)
 
 
+def _speech_window_for(speech_windows, shot_index):
+    """S05：该镜的**发声窗口**（绝对秒）——与时间线音轨 start/end 同一份安排.
+
+    `speech_windows` 必须是 `{镜头号: (start, end)}` 映射（不按数组位置猜身份）。
+    给了但字段非法 ⇒ 拒收；没给 ⇒ None（旧口径：字幕按镜头窗口）。
+    """
+    if not speech_windows:
+        return None
+    if not isinstance(speech_windows, dict):
+        raise SubtitleContractError(
+            "invalid_speech_window",
+            "speech_windows 必须是 {镜头号: (start, end)} 映射（不按数组位置猜身份）",
+            shot_index=shot_index)
+    raw = speech_windows.get(shot_index, speech_windows.get(str(shot_index)))
+    if raw is None:
+        return None
+    if not isinstance(raw, (list, tuple)) or len(raw) < 2:
+        raise SubtitleContractError(
+            "invalid_speech_window",
+            f"镜头 {shot_index} 的发声窗口必须是 (start, end) 两元组（现在是 {raw!r}）",
+            shot_index=shot_index)
+    start, end = raw[0], raw[1]
+    if not (_finite(start) and _finite(end)) or float(end) <= float(start):
+        raise SubtitleContractError(
+            "invalid_speech_window",
+            f"镜头 {shot_index} 的发声窗口必须是有限正区间（现在是 {raw!r}）",
+            shot_index=shot_index)
+    return (float(start), float(end))
+
+
 def _legacy_cues_for_shot(index: int, shot, dur: float, clip_windows, speech_durations,
-                          current_time: float, warn=None):
+                          current_time: float, warn=None, speech_windows=None):
     """单个镜头的旧口径 cue（原 ``generate_srt`` 的循环体，逐字保语义）。
+
+    S05：``speech_windows`` 给到该镜时，cue 起点取**发声窗口起点**（与音轨同一份
+    安排），不再从镜头起点算——字幕和声音同源。
 
     Returns: ``(cues, current_time_after)``
     """
     start, end, dur = _resolve_window(index, dur, clip_windows, current_time)
+    clip_end = end
     subtitle = cue_text(shot)
     if not subtitle or not _is_dialogue_cue(subtitle):
-        return [], end
+        return [], clip_end
+    shot_index = shot.get("index", index)
+    window = _speech_window_for(speech_windows, shot_index)
+    if window is not None:
+        eps = 1.0 / 1000.0
+        if window[0] < start - eps or window[1] > clip_end + eps:
+            raise SubtitleContractError(
+                "speech_window_out_of_shot",
+                f"镜头 {shot_index} 的发声窗口 {window[0]:.3f}..{window[1]:.3f}s 超出"
+                f"镜头窗口 {start:.3f}..{clip_end:.3f}s（字幕不能与音轨各算一套）",
+                shot_index=shot_index)
+        start = max(start, window[0])
+        dur = max(0.0, window[1] - start)
 
     subtitle_duration = dur
     if speech_durations and index - 1 < len(speech_durations):
@@ -175,7 +221,6 @@ def _legacy_cues_for_shot(index: int, shot, dur: float, clip_windows, speech_dur
         if _sp and float(_sp) > 0:
             subtitle_duration = max(0.1, min(dur, float(_sp)))
 
-    shot_index = shot.get("index", index)
     parts = split_subtitle_by_punctuation(subtitle, MAX_CHARS_PER_LINE)
     cues: list[SubtitleCue] = []
     if len(parts) == 1:
@@ -186,7 +231,7 @@ def _legacy_cues_for_shot(index: int, shot, dur: float, clip_windows, speech_dur
             cue_id=_cue_id(shot_index, 1, "legacy"), text=subtitle,
             start_sec=start, end_sec=start + subtitle_duration,
             shot_index=shot_index, source="legacy", part_index=1))
-        return cues, end
+        return cues, clip_end
 
     total_chars = sum(len(p) for p in parts)
     temp_start = start
@@ -208,17 +253,18 @@ def _legacy_cues_for_shot(index: int, shot, dur: float, clip_windows, speech_dur
     # 只有多段分支偏离，属实现不一致而非设计差异（旧 `srt_gen.py:161` 的
     # `end = part_end; current_time = end` 在重构时被原样搬到这里）。
     # 注意：**cue 自身的时窗仍按 `part_end`**（上一条 append 不变），只改时间轴推进。
-    return cues, end
+    return cues, clip_end
 
 
 def cues_from_shots(shots, durations, clip_windows=None, speech_durations=None,
-                    warn=None) -> tuple[SubtitleCue, ...]:
+                    warn=None, speech_windows=None) -> tuple[SubtitleCue, ...]:
     """旧字幕解析 → cue 列表（**唯一**适配器；两侧都不得再自行切句）。"""
     cues: list[SubtitleCue] = []
     current_time = 0.0
     for index, (shot, dur) in enumerate(zip(shots, durations), 1):
         shot_cues, current_time = _legacy_cues_for_shot(
-            index, shot, dur, clip_windows, speech_durations, current_time, warn)
+            index, shot, dur, clip_windows, speech_durations, current_time, warn,
+            speech_windows=speech_windows)
         cues.extend(shot_cues)
     return tuple(cues)
 
@@ -232,7 +278,8 @@ def _finite(value) -> bool:
 
 def cues_from_alignment(validated_timings, *, shots, durations, clip_windows=None,
                         speech_durations=None, script_revision=None,
-                        shot_audio_sha256=None, warn=None):
+                        shot_audio_sha256=None, warn=None,
+                        speech_windows=None):
     """合法对齐结果 → cue 列表（逐镜）；不足的镜头**整镜**回退旧口径。
 
     Returns: ``(cues, report)``；report 记录每镜采纳/回退及原因（不静默跳过）。
@@ -282,10 +329,24 @@ def cues_from_alignment(validated_timings, *, shots, durations, clip_windows=Non
         text = cue_text(shot)
         entry = by_index.get(str(shot_index))
         start, end, _dur = _resolve_window(index, dur, clip_windows, current_time)
+        clip_end = end
+        # S05：发声窗口是播放安排的同一份事实——字幕起点与音轨起点一致，
+        # 时间轴推进仍按镜头真实结束（clip_end），不让窗口缩短造成累积漂移。
+        window = _speech_window_for(speech_windows, shot_index)
+        if window is not None:
+            eps = 1.0 / 1000.0
+            if window[0] < start - eps or window[1] > clip_end + eps:
+                raise SubtitleContractError(
+                    "speech_window_out_of_shot",
+                    f"镜头 {shot_index} 的发声窗口 {window[0]:.3f}..{window[1]:.3f}s 超出"
+                    f"镜头窗口 {start:.3f}..{clip_end:.3f}s",
+                    shot_index=shot_index)
+            start, end = window[0], window[1]
         if entry is None or not text or not _is_dialogue_cue(text):
             fallback = "no_alignment" if entry is None else "no_dialogue_subtitle"
             shot_cues, current_time = _legacy_cues_for_shot(
-                index, shot, dur, clip_windows, speech_durations, current_time, warn)
+                index, shot, dur, clip_windows, speech_durations, current_time, warn,
+                speech_windows=speech_windows)
             cues.extend(shot_cues)
             report.append({"shot_index": shot_index, "status": "fallback", "reason": fallback})
             continue
@@ -310,12 +371,13 @@ def cues_from_alignment(validated_timings, *, shots, durations, clip_windows=Non
             shot_index, text, segments, start, end, source_revision=revision)
         if reason:
             shot_cues, current_time = _legacy_cues_for_shot(
-                index, shot, dur, clip_windows, speech_durations, current_time, warn)
+                index, shot, dur, clip_windows, speech_durations, current_time, warn,
+                speech_windows=speech_windows)
             cues.extend(shot_cues)
             report.append({"shot_index": shot_index, "status": "fallback", "reason": reason})
             continue
         cues.extend(shot_cues)
-        current_time = end
+        current_time = clip_end
         report.append({"shot_index": shot_index, "status": "alignment",
                        "cues": len(shot_cues)})
     source = "alignment"
@@ -395,16 +457,19 @@ def _alignment_cues_for_shot(shot_index, text: str, segments, window_start: floa
 
 def build_subtitle_plan(shots, durations, clip_windows=None, speech_durations=None,
                         validated_timings=None, *, script_revision=None,
-                        shot_audio_sha256=None, warn=None) -> SubtitlePlan:
+                        shot_audio_sha256=None, warn=None,
+                        speech_windows=None) -> SubtitlePlan:
     """唯一入口：旧口径或（逐镜降级的）对齐结果 → :class:`SubtitlePlan`。"""
     if validated_timings is None:
-        cues = cues_from_shots(shots, durations, clip_windows, speech_durations, warn)
+        cues = cues_from_shots(shots, durations, clip_windows, speech_durations, warn,
+                               speech_windows=speech_windows)
         plan = SubtitlePlan(cues=cues, source="legacy")
     else:
         cues, report = cues_from_alignment(
             validated_timings, shots=shots, durations=durations, clip_windows=clip_windows,
             speech_durations=speech_durations, script_revision=script_revision,
-            shot_audio_sha256=shot_audio_sha256, warn=warn)
+            shot_audio_sha256=shot_audio_sha256, warn=warn,
+            speech_windows=speech_windows)
         plan = SubtitlePlan(cues=cues, source=report["source"],
                             fallbacks=tuple(report["shots"]))
     validate_cues(plan.cues)

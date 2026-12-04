@@ -16,6 +16,13 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from shared.voice_preparation import (
+    SPEECH_FIT,
+    SPEECH_NOT_MEASURED,
+    SPEECH_OVERFLOW,
+    SpeechWindowOverflow,
+)
+
 POLICY_FAIL = "fail"
 POLICY_PAD = "pad_video_tail"
 POLICY_ATEMPO = "gentle_atempo"
@@ -35,6 +42,10 @@ CODE_EXCEEDS_PAD = "audio_overflow_exceeds_pad"
 CODE_EXCEEDS_ATEMPO = "audio_overflow_exceeds_atempo"
 CODE_INVALID_POLICY = "audio_overflow_policy_invalid"
 CODE_TRIM_DISCLOSED = "audio_overflow_trimmed"
+#: S05：镜头局部发声窗口内的实测超窗（回生产者，不截音、不自动加速）
+CODE_SPEECH_WINDOW_OVERFLOW = "speech_window_overflow"
+#: 窗口内超窗但落在帧量化/容器容差内：记录但不改时长
+CODE_SPEECH_WINDOW_TOLERATED = "audio_speech_window_tolerated"
 
 
 def resolve_policy(explicit: str | None = None, *, legacy_allow_trim: bool = False) -> str:
@@ -78,6 +89,10 @@ class AudioFitPlan:
     clip_durations: list = field(default_factory=list)   # 调整后的逐镜时长
     pads: dict = field(default_factory=dict)             # {clip_index: pad_sec}
     atempo: dict = field(default_factory=dict)           # {clip_index: ratio}
+    #: S05：逐镜播放延迟（镜头局部窗口起点，秒）；没有窗口的镜头不出现
+    delays: dict = field(default_factory=dict)           # {clip_index: delay_sec}
+    #: S05：逐镜发声窗口回验记录（`SpeechWindowFit.to_dict()`）
+    speech: list = field(default_factory=list)
     adjustments: list = field(default_factory=list)      # [AudioAdjustment]
     blocked: list = field(default_factory=list)          # [{clip_index, code, message, ...}]
 
@@ -92,16 +107,166 @@ class AudioFitPlan:
             "status": "pass" if self.ok else "blocked",
             "pads": {int(k): round(float(v), 6) for k, v in self.pads.items()},
             "atempo": {int(k): round(float(v), 6) for k, v in self.atempo.items()},
+            "delays": {int(k): round(float(v), 6) for k, v in self.delays.items()},
+            "speech": [dict(item) for item in self.speech],
             "adjustments": [a.to_dict() for a in self.adjustments],
             "blocked": list(self.blocked),
         }
+
+
+@dataclass
+class SpeechWindowFit:
+    """一个声音单元的窗口回验结果（播放起点/单次变速的唯一记录）.
+
+    `rate_applied=True` 表示 `atempo` **已经落实过**：再次经过本函数时按
+    `actual / atempo` 计算有效时长，**不会二次加速**（同一 unit 重复调用幂等）。
+    """
+
+    unit_id: str = ""
+    voice_ref: str = ""
+    shot_index: int | None = None
+    window_start_sec: float = 0.0
+    window_end_sec: float = 0.0
+    window_sec: float = 0.0
+    actual_sec: float | None = None
+    status: str = SPEECH_NOT_MEASURED
+    atempo: float = 1.0
+    rate_applied: bool = False
+    overflow_sec: float | None = None
+    reason: str = ""
+
+    @property
+    def delay_sec(self) -> float:
+        """相对镜头起点的播放延迟 = 窗口起点（不是镜头起点）。"""
+        return float(self.window_start_sec)
+
+    @property
+    def effective_sec(self) -> float | None:
+        if self.actual_sec is None:
+            return None
+        rate = float(self.atempo) if self.rate_applied else 1.0
+        return float(self.actual_sec) / rate if rate > 0 else float(self.actual_sec)
+
+    def to_dict(self) -> dict:
+        return {
+            "unit_id": self.unit_id, "voice_ref": self.voice_ref,
+            "shot_index": self.shot_index,
+            "window": [round(self.window_start_sec, 6), round(self.window_end_sec, 6)],
+            "window_sec": round(self.window_sec, 6),
+            "actual_sec": (None if self.actual_sec is None
+                           else round(float(self.actual_sec), 6)),
+            "effective_sec": (None if self.effective_sec is None
+                              else round(self.effective_sec, 6)),
+            "delay_sec": round(self.delay_sec, 6),
+            "status": self.status, "atempo": round(float(self.atempo), 6),
+            "rate_applied": bool(self.rate_applied),
+            "overflow_sec": (None if self.overflow_sec is None
+                             else round(float(self.overflow_sec), 6)),
+            "reason": self.reason,
+        }
+
+    def overflow_error(self, *, where: str = "") -> SpeechWindowOverflow:
+        return SpeechWindowOverflow(
+            actual_sec=self.actual_sec or 0.0, window_sec=self.window_sec,
+            overflow_sec=self.overflow_sec or 0.0, voice_ref=self.voice_ref,
+            unit_id=self.unit_id, shot_index=self.shot_index, where=where)
+
+
+def _window_tuple(value) -> tuple | None:
+    """`(start, end)` 镜头局部窗口 → 有限正区间；不合法返回 None（不猜）."""
+    if not isinstance(value, (list, tuple)) or len(value) < 2:
+        return None
+    try:
+        start, end = float(value[0]), float(value[1])
+    except (TypeError, ValueError):
+        return None
+    if start != start or end != end or start < 0 or end <= start:
+        return None
+    return (start, end)
+
+
+def _aligned(value, index):
+    """逐镜表（list 或 dict）按 clip 序号取一项（不按数组位置猜身份）."""
+    if value is None:
+        return None
+    if isinstance(value, dict):
+        return value.get(index, value.get(str(index)))
+    try:
+        return value[index]
+    except (IndexError, TypeError, KeyError):
+        return None
+
+
+def fit_speech_window(*, speech_window, actual_sec=None, measured: bool = True,
+                      unit_id: str = "", voice_ref: str = "",
+                      shot_index: int | None = None, atempo: float = 1.0,
+                      rate_applied: bool = False, allow_atempo: bool = False,
+                      max_atempo: float = DEFAULT_MAX_ATEMPO,
+                      tolerance_sec: float = 0.0,
+                      raise_on_overflow: bool = False) -> SpeechWindowFit:
+    """把一条实测声音放进镜头局部发声窗口 → :class:`SpeechWindowFit`（纯算术）.
+
+    - **未实测**（`actual_sec=None` / `measured=False`）⇒ `not_measured`，
+      不判通过、不加速；
+    - 已实测且装得下 ⇒ `fit`；`atempo` **只在这里算一次**：`rate_applied=True`
+      时按已落实的比值计算有效时长，绝不乘第二次；
+    - 装不下且 `allow_atempo`（显式策略）且尚未加速、比值不超上限 ⇒ 轻度加速；
+    - 否则 `overflow`，带 `actual_sec`/`window_sec`/`overflow_sec`；`raise_on_overflow`
+      时抛 :class:`SpeechWindowOverflow`（**不截音、不自动加速**）。
+    """
+    window = _window_tuple(speech_window)
+    if window is None:
+        raise ValueError("speech_window 必须是有限正区间 (start, end)：%r"
+                         % (speech_window,))
+    start, end = window
+    room = float(end - start)
+    rate = max(1.0, float(atempo or 1.0))
+    applied = bool(rate_applied)
+    actual = None
+    if measured and actual_sec is not None:
+        try:
+            actual = float(actual_sec)
+        except (TypeError, ValueError):
+            actual = None
+    fit = SpeechWindowFit(
+        unit_id=str(unit_id or ""), voice_ref=str(voice_ref or ""),
+        shot_index=shot_index, window_start_sec=start, window_end_sec=end,
+        window_sec=round(room, 6), actual_sec=actual, atempo=rate,
+        rate_applied=applied)
+    if actual is None or actual <= 0:
+        fit.status = SPEECH_NOT_MEASURED
+        fit.reason = "not_measured"
+        return fit
+    effective = fit.effective_sec or actual
+    if effective <= room + max(0.0, float(tolerance_sec)) + 1e-9:
+        fit.status = SPEECH_FIT
+        if effective > room + 1e-9:
+            fit.reason = "tolerated"
+        return fit
+    if allow_atempo and not applied:
+        ratio = actual / room
+        if ratio <= float(max_atempo) + 1e-9:
+            fit.atempo = round(ratio, 6)
+            fit.rate_applied = True
+            fit.status = SPEECH_FIT
+            fit.reason = "gentle_atempo"
+            return fit
+        fit.reason = "exceeds_atempo"
+    fit.status = SPEECH_OVERFLOW
+    fit.overflow_sec = round(effective - room, 6)
+    fit.reason = fit.reason or "overflow"
+    if raise_on_overflow:
+        raise fit.overflow_error()
+    return fit
 
 
 def plan_audio_fit(tts_secs, clip_secs, *, shot_indexes=None,
                    policy: str = POLICY_FAIL,
                    tolerance_sec: float = DEFAULT_TOLERANCE_SEC,
                    max_pad_sec: float = DEFAULT_MAX_PAD_SEC,
-                   max_atempo: float = DEFAULT_MAX_ATEMPO) -> AudioFitPlan:
+                   max_atempo: float = DEFAULT_MAX_ATEMPO,
+                   speech_windows=None, voice_refs=None,
+                   unit_ids=None) -> AudioFitPlan:
     """按策略计算逐镜调整方案（纯算术）.
 
     Args:
@@ -109,6 +274,11 @@ def plan_audio_fit(tts_secs, clip_secs, *, shot_indexes=None,
         clip_secs: 逐镜实测视频时长。
         shot_indexes: 与 clip 等长的分镜号（只用于报告定位，可缺省）。
         policy: :data:`VALID_POLICIES` 之一。
+        speech_windows: S05 逐镜**镜头局部**发声窗口 `(start, end)`（list 或 dict）。
+            给定时按**窗口**而不是整镜核时长，并把窗口起点记为播放延迟；
+            窗口内超窗只有显式 ``gentle_atempo`` 能自动处理（比值不超上限），
+            其余策略一律回生产者——**不截音、不补齐掩盖**。
+        voice_refs / unit_ids: 与 clip 等长的声音引用/单元号（只用于错误定位）。
     """
     norm = str(policy or "").strip().lower()
     if norm not in VALID_POLICIES:
@@ -129,6 +299,55 @@ def plan_audio_fit(tts_secs, clip_secs, *, shot_indexes=None,
             audio_sec = float(raw_audio) if raw_audio is not None else 0.0
         except (TypeError, ValueError):
             audio_sec = 0.0
+        window = _window_tuple(_aligned(speech_windows, i))
+        if window is not None:
+            voice_ref = str(_aligned(voice_refs, i) or "")
+            unit_id = str(_aligned(unit_ids, i) or "")
+            if audio_sec <= 0 or clip_sec <= 0:
+                continue
+            # S05：窗口内按窗口核；同一次变速只算一次（fit_speech_window 幂等）。
+            # 窗口是**硬边界**：只留 1ms 浮点/探测噪声容差——超过即回生产者，
+            # 不靠 atrim 把正文截掉（镜头级的 0.15s 容差不适用于窗口内部）。
+            fit = fit_speech_window(
+                speech_window=window, actual_sec=audio_sec, measured=True,
+                unit_id=unit_id, voice_ref=voice_ref, shot_index=shot_index,
+                allow_atempo=(norm == POLICY_ATEMPO),
+                max_atempo=float(max_atempo), tolerance_sec=min(tol, 1e-3))
+            plan.speech.append(fit.to_dict())
+            plan.delays[i] = round(fit.delay_sec, 6)
+            if fit.status == SPEECH_OVERFLOW:
+                blocked = {
+                    "clip_index": i, "shot_index": shot_index,
+                    "code": CODE_SPEECH_WINDOW_OVERFLOW,
+                    "voice_ref": fit.voice_ref or fit.unit_id or "",
+                    "unit_id": fit.unit_id,
+                    "actual_sec": round(float(fit.actual_sec or 0.0), 6),
+                    "window_sec": round(float(fit.window_sec), 6),
+                    "overflow_sec": round(float(fit.overflow_sec or 0.0), 6),
+                    "message": ("镜头 %s 的实测声音 %.2fs 放不进发声窗口 %.2fs"
+                                "（超出 %.2fs）——不截音、不自动加速；请改台词/停顿"
+                                "或拆镜%s"
+                                % (shot_index if shot_index is not None else i,
+                                   float(fit.actual_sec or 0.0), fit.window_sec,
+                                   float(fit.overflow_sec or 0.0),
+                                   ("（声音引用 %s）" % fit.voice_ref)
+                                   if fit.voice_ref else "")),
+                }
+                plan.blocked.append(blocked)
+                continue
+            if fit.rate_applied and fit.atempo > 1.0 + 1e-9:
+                plan.atempo[i] = round(float(fit.atempo), 6)
+                plan.adjustments.append(AudioAdjustment(
+                    i, shot_index, "atempo", clip_sec, audio_sec,
+                    max(0.0, audio_sec - fit.window_sec),
+                    applied_sec=float(fit.atempo)))
+            elif fit.reason == "tolerated":
+                plan.adjustments.append(AudioAdjustment(
+                    i, shot_index, "tolerated", clip_sec, audio_sec,
+                    max(0.0, audio_sec - fit.window_sec),
+                    applied_sec=max(0.0, audio_sec - fit.window_sec),
+                    code=CODE_SPEECH_WINDOW_TOLERATED))
+            continue
         if audio_sec <= 0 or clip_sec <= 0:
             continue
         overflow = audio_sec - clip_sec
@@ -196,9 +415,11 @@ def plan_audio_fit(tts_secs, clip_secs, *, shot_indexes=None,
 
 __all__ = [
     "CODE_EXCEEDS_ATEMPO", "CODE_EXCEEDS_PAD", "CODE_INVALID_POLICY",
+    "CODE_SPEECH_WINDOW_OVERFLOW", "CODE_SPEECH_WINDOW_TOLERATED",
     "CODE_TRIM_DISCLOSED", "CODE_TRUNCATED", "DEFAULT_MAX_ATEMPO",
     "DEFAULT_MAX_PAD_SEC", "DEFAULT_TOLERANCE_SEC", "ENV_LEGACY_ALLOW_TRIM",
     "ENV_POLICY", "AudioAdjustment", "AudioFitPlan", "POLICY_ATEMPO",
-    "POLICY_FAIL", "POLICY_PAD", "POLICY_TRIM", "VALID_POLICIES",
-    "plan_audio_fit", "resolve_policy",
+    "POLICY_FAIL", "POLICY_PAD", "POLICY_TRIM", "SPEECH_FIT",
+    "SPEECH_NOT_MEASURED", "SPEECH_OVERFLOW", "SpeechWindowFit",
+    "VALID_POLICIES", "fit_speech_window", "plan_audio_fit", "resolve_policy",
 ]

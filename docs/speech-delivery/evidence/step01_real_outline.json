@@ -1,0 +1,170 @@
+{
+  "sample": "docs/speech-delivery/samples/real_step01_sample.txt",
+  "model": "deepseek-v4.1-flash",
+  "provider": "agent_plan",
+  "executable": false,
+  "source": "initial",
+  "failure": {
+    "code": "outline_invalid",
+    "detail": "轻量大纲 1 次回答都未通过确定性校验：必保留事实 F3 未声明承载（每条事实都要给「｜承载：B{n}/台词k」「｜承载：B{n}/画面」或「｜承载：B{n}/旁白k」——哪条节拍真的把它演出来／说出来／讲出来）；B3 的载体标注非法或缺席（计划带了承载契约，就必须每条都有）",
+    "source": "initial",
+    "problems": [
+      {
+        "code": "carrier_fact_missing",
+        "kind": "fact",
+        "index": 3,
+        "path": "required_facts[2].承载",
+        "reason": "必保留事实 F3 未声明承载（每条事实都要给「｜承载：B{n}/台词k」「｜承载：B{n}/画面」或「｜承载：B{n}/旁白k」——哪条节拍真的把它演出来／说出来／讲出来）",
+        "detail": "必保留事实 F3 未声明承载（每条事实都要给「｜承载：B{n}/台词k」「｜承载：B{n}/画面」或「｜承载：B{n}/旁白k」——哪条节拍真的把它演出来／说出来／讲出来）",
+        "basis": "计划契约：每条必保留事实与钩子都必须有**有效承载**（事实的「承载：Bn/…」与节拍上的「载体：…」必须互指）",
+        "fix": "",
+        "uid": "f03",
+        "limits": {},
+        "capability": "ops"
+      },
+      {
+        "code": "carrier_unlabeled",
+        "kind": "beat",
+        "index": 3,
+        "path": "shot_beats[2].载体",
+        "reason": "B3 的载体标注非法或缺席（计划带了承载契约，就必须每条都有）",
+        "detail": "B3 的载体标注非法或缺席（计划带了承载契约，就必须每条都有）",
+        "basis": "承载关系：节拍 ↔ 声音条目**双向闭合**（重复载体/孤儿/未标注）",
+        "fix": "",
+        "uid": "",
+        "limits": {},
+        "capability": "ops"
+      }
+    ],
+    "attempts": [
+      {
+        "code": "illegal",
+        "call_id": "c95244a020d3e40b6",
+        "problems": [
+          "carrier_fact_missing",
+          "carrier_unlabeled"
+        ]
+      }
+    ]
+  },
+  "call": null,
+  "attempts": null,
+  "cache": {
+    "hit": false,
+    "written": false,
+    "write_error": null,
+    "backup": null,
+    "backup_error": null
+  },
+  "acceptance": {
+    "problems": [
+      {
+        "code": "carrier_fact_missing",
+        "kind": "fact",
+        "index": 3,
+        "path": "required_facts[2].承载",
+        "reason": "必保留事实 F3 未声明承载（每条事实都要给「｜承载：B{n}/台词k」「｜承载：B{n}/画面」或「｜承载：B{n}/旁白k」——哪条节拍真的把它演出来／说出来／讲出来）",
+        "detail": "必保留事实 F3 未声明承载（每条事实都要给「｜承载：B{n}/台词k」「｜承载：B{n}/画面」或「｜承载：B{n}/旁白k」——哪条节拍真的把它演出来／说出来／讲出来）",
+        "basis": "计划契约：每条必保留事实与钩子都必须有**有效承载**（事实的「承载：Bn/…」与节拍上的「载体：…」必须互指）",
+        "fix": "",
+        "uid": "f03",
+        "limits": {},
+        "capability": "ops"
+      },
+      {
+        "code": "carrier_unlabeled",
+        "kind": "beat",
+        "index": 3,
+        "path": "shot_beats[2].载体",
+        "reason": "B3 的载体标注非法或缺席（计划带了承载契约，就必须每条都有）",
+        "detail": "B3 的载体标注非法或缺席（计划带了承载契约，就必须每条都有）",
+        "basis": "承载关系：节拍 ↔ 声音条目**双向闭合**（重复载体/孤儿/未标注）",
+        "fix": "",
+        "uid": "",
+        "limits": {},
+        "capability": "ops"
+      }
+    ],
+    "codes": [
+      "carrier_fact_missing",
+      "carrier_unlabeled"
+    ],
+    "residual_class": "content",
+    "residual": {
+      "structure": [
+        "carrier_fact_missing",
+        "carrier_unlabeled"
+      ]
+    },
+    "verdict": "blocked"
+  },
+  "plan_contract_version": 5,
+  "dialogue_lines": [
+    "谁修的？",
+    "县里派的人。"
+  ],
+  "narration_lines": [
+    {
+      "text": "夜色压在河面上。老周把船停在芦苇边，拎起酒壶抿了一口。",
+      "source": "夜色压在河面上。老周把船停在芦苇边，拎起酒壶抿了一口。",
+      "fact_refs": [
+        1
+      ]
+    }
+  ],
+  "voice_units": [
+    {
+      "unit_uid": "d01",
+      "source_kind": "novel_speech",
+      "speaker": "阿七",
+      "echo_text": "桥修好了。明天就能过车。",
+      "declared_by": "lightweight_outline"
+    },
+    {
+      "unit_uid": "d02",
+      "source_kind": "novel_speech",
+      "speaker": "老周",
+      "echo_text": "谁修的？",
+      "declared_by": "lightweight_outline"
+    },
+    {
+      "unit_uid": "d03",
+      "source_kind": "novel_speech",
+      "speaker": "阿七",
+      "echo_text": "县里派的人。",
+      "declared_by": "lightweight_outline"
+    },
+    {
+      "unit_uid": "n01",
+      "source_kind": "novel_narration",
+      "speaker": "",
+      "echo_text": "夜色压在河面上。老周把船停在芦苇边，拎起酒壶抿了一口。",
+      "declared_by": "lightweight_outline"
+    }
+  ],
+  "speech": {
+    "schema": "speech_execution.v1",
+    "version": 1,
+    "voices": {
+      "D1": {
+        "voice_delivery": "spoken",
+        "unit_uid": "d02"
+      },
+      "D2": {
+        "voice_delivery": "spoken",
+        "unit_uid": "d03"
+      },
+      "N1": {
+        "voice_delivery": "narration",
+        "unit_uid": "n01"
+      }
+    }
+  },
+  "recorded_calls": {
+    "ids": [
+      "c95244a020d3e40b6"
+    ],
+    "attempts": 1,
+    "source": "run console: result.attempts[*].call_id"
+  }
+}
