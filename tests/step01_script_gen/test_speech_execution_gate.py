@@ -265,6 +265,10 @@ def test_execution_contract_has_speech_section_and_order_rule(plan):
     # 否则终稿发声门判 `speech_window_missing` 并阻断提交。
     assert "`voice_ref` 可以是 `Dk` 或 `Nk`" in block
     assert "只有旁白/心声的镜头" in block
+    # 枚举集合必须写进提示（通道不下发 JSON schema）：模型自造 `hidden` 曾被门禁拒收。
+    for _value in se.SPEAKER_VISIBILITIES + se.MOUTH_VISIBILITIES + se.SYNC_REQUIREMENTS:
+        assert _value in block, _value
+    assert "不许自造" in block
 
 
 def test_execution_contract_skips_speech_section_for_legacy_plan():

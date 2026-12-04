@@ -959,6 +959,16 @@ def render_speech_contract(plan) -> str:
         "- **`voice_ref` 可以是 `Dk` 或 `Nk`**：`narration` / `inner_monologue` 同样要写 "
         "`speech.windows[]`（`sync_requirement` 填 `none`）——**没有台词、只有旁白/心声的镜头"
         "也要写**；承载了某条声音却不写窗口，终稿发声门会判 `speech_window_missing` 并阻断提交。",
+        # 2026-12-04（同日第二次实跑）：模型写了 N1 窗口但把 `mouth_visibility` 填成
+        # `hidden`——本通道恒发 `json_object`、**不下发** JSON schema，合法枚举只写在
+        # 结构定义里等于没写给模型（与 2026-10-08 `verdict` 自造取值同一根因）。
+        # 取值集合从 `shared.speech_execution` 的**单一来源**渲染，不手抄第二份。
+        "- 窗口里的枚举**只能取这些值**（本通道不下发 JSON schema，取值集合以这里为准）："
+        "`speaker_visibility` ∈ {%s}；`mouth_visibility` ∈ {%s}；"
+        "`sync_requirement` ∈ {%s}。**不许自造**（例如 `hidden` 不是合法 "
+        "`mouth_visibility`，画外/不露嘴用 `out_of_frame`）。"
+        % ("、".join(se.SPEAKER_VISIBILITIES), "、".join(se.MOUTH_VISIBILITIES),
+           "、".join(se.SYNC_REQUIREMENTS)),
         "- 占嘴动作（饮水/进食/吹奏等）必须写 `speech.mouth_blocks[]`："
         "`{\"actor\": \"角色名\", \"start_sec\": 0.0, \"end_sec\": 2.0, \"reason\": \"饮水\"}`；"
         "同一角色的占嘴区间不得与本人 `spoken` 窗口重叠（反打/遮挡/标画外都不豁免）。",
