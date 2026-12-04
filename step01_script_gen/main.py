@@ -91,12 +91,47 @@ def _presentation_mode_argv(argv=None) -> str:
     return _av[_i + 1]
 
 
+def _normalize_speech_text_spans(script, plan, *, logger=None):
+    """**终稿前的确定性规范化**：单窗声音的 `text_span` 由代码派生.
+
+    位置：终稿发声门 `_speech_gate` **之前**。模型负责内容取舍（拆几个窗口、各覆盖
+    哪一段），**不负责数汉字**——一条声音只有一个窗口时 `text_span` 恒等于整条播出
+    文本，由 `shared.speech_execution.normalize_single_window_text_spans` 统一派生。
+    多窗拆分、文本覆盖/重叠、时间窗与占嘴冲突仍由门禁按原严格口径判：本函数
+    **不放宽任何 reject**，也不改时间窗、可见性或 `mouth_blocks`。
+
+    Args:
+        script: 待提交稿（原地只改 `shots[].speech.windows[].text_span`）。
+        plan: 本轮计划（取播出文本；未声明 `speech_execution.v1` 的旧稿不改写）。
+        logger: 日志器（缺省 `_mrt._logger`）。
+
+    Returns:
+        改动清单（`normalize_single_window_text_spans` 的读数），供单测/日志核对。
+    """
+    from shared.speech_execution import normalize_single_window_text_spans
+    _log = logger if logger is not None else _mrt._logger
+    try:
+        _changes = normalize_single_window_text_spans(script, plan=plan)
+    except Exception as _e:                                  # noqa: BLE001
+        # 规范化只修派生字段：它出错**不得**变成新的崩溃点——保留原值，门禁照常判。
+        _log.error("[SPEECH] 单窗 text_span 规范化异常（保留原值，交门禁判定）：%s" % _e)
+        return []
+    for _c in _changes:
+        _log.info("[SPEECH] 单窗 text_span 由代码派生：%s@%s %r → %r"
+                  "（播出文本 %d 字）"
+                  % (_c["voice_ref"], _c["shot_index"], _c["before"], _c["after"],
+                     _c["chars"]))
+    return _changes
+
+
 def _speech_gate(script, plan, chapter_dir, *, logger=None):
     """终稿**发声契约门**（S03）：reject 级阻断，advisory 只记录，诊断落盘.
 
     位置：`check_event_contract` / `check_script_dialogue_integrity` **之后**、
     BEST-GUARD **之前**——这一版才是实际送入选稿/提交门的最终形态；定向拆分与
     finalize 可能重排 `narration_segment`，必须在它们之后核。
+    调用方先跑 `_normalize_speech_text_spans`（单窗 `text_span` 由代码派生），
+    再进本门——门禁判据本身不变。
 
     判据**单源**在 `shared.speech_execution.gate_problems`：这里只做
     "记录 → 日志/诊断 → 抛 `SpeechExecutionBlocked`"，不重算窗口、重叠或覆盖。
@@ -1252,6 +1287,11 @@ def main() -> None:
         # 同 fail-closed 口径——占嘴冲突、窗口重叠、文本覆盖、语义矛盾在
         # 选稿/提交前阻断；advisory 只记日志。计划未声明契约（旧稿）⇒ legacy，放行。
         # 诊断落 `CHAPTER_DIR/step01_speech_blocked.json`（问题原样 + 稿件/计划身份）。
+        #
+        # 进门之前先做**确定性规范化**：单窗声音的 `text_span` 由代码按
+        # `[0, len(voice_text)]` 派生（模型不数汉字）；只改这一个派生字段，时间窗、
+        # 可见性与占嘴块不动，多窗拆分与覆盖判据仍按门禁原严格口径。
+        _normalize_speech_text_spans(script, pre_extracted_outline)
         _speech_gate(script, pre_extracted_outline, _mrt.CHAPTER_DIR)
         _bg_selected, _bg_meta = _mbg._cross_run_best_guard(script, novel_text,
                                                        plan=pre_extracted_outline)

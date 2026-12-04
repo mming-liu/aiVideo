@@ -11,6 +11,8 @@ import json
 import sys
 from pathlib import Path
 
+import pytest
+
 _ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
@@ -55,3 +57,48 @@ def test_obligation_marker_is_claim_and_not_a_numbered_placeholder():
     assert _ids == {"claim"}, _ids
     for txt in (body, display):
         assert '"obligation_id": "claim"' in txt
+
+
+# ---------------------------------------------------------------------------
+# 「未绑定的邻近节拍」唯一合法出口（2026-12-04 第 1 章核验实测）
+# ---------------------------------------------------------------------------
+def _assert_unbound_neighbor_exit(text):
+    """提示必须把四条出口写全：不填载体 / 不填片段 / 不判 supported / 写进提示字段."""
+    assert "未绑定的邻近节拍" in text
+    assert "suggested_carriers" in text
+    assert "verify_obligation_carrier_unknown" in text
+    assert "verify_support_span_not_exhibited" in text
+    assert "`partial`" in text and "`unknown`" in text
+    assert "`evidence[]` 只保留**已绑定载体**里的证据项" in text
+
+
+def test_verification_prompt_states_the_unbound_neighbor_exit():
+    """综合核验提示：证据落在未绑定邻近节拍时只许判 partial 并写 `suggested_carriers`."""
+    _view, body, _display = _prompts()
+    _assert_unbound_neighbor_exit(body)
+
+
+def test_correction_prompt_repeats_the_unbound_neighbor_exit(monkeypatch):
+    """纠正提示（核验记录 repair）走**实际入口** `verify_view_with_service` 也要带上它.
+
+    2026-12-04 实测：只写「纠正协议问题」时模型把同一个答案原样再回一次（连续 4 次）；
+    纠正请求末尾必须点名唯一合法出口。
+    """
+    base = fx.baseline(A)
+    seen = {}
+
+    class _Res:
+        success = False
+        error = "stub: 只证明请求体，不发真实调用"
+
+    def fake_send(req, prompt, params, *, archive_path=None, call_context=None):
+        seen["prompt"] = prompt
+        return _Res(), {"prompt": prompt}
+
+    monkeypatch.setattr(V, "_send_verification", fake_send)
+    with pytest.raises(RuntimeError):
+        V.verify_view_with_service(
+            base["view"], base["digest"],
+            correction={"problems": [{"code": "verify_obligation_carrier_unknown"}],
+                        "error": "", "previous_response": "{}"})
+    _assert_unbound_neighbor_exit(seen["prompt"])

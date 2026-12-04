@@ -686,3 +686,73 @@ def test_controlled_media_reject_control_points_at_actor_voice_and_interval(
     assert hit[0]["actor"] == "甲" and hit[0]["voice_ref"] == "D1"
     assert (hit[0]["overlap_start"], hit[0]["overlap_end"]) == (4.0, 5.0)
     assert execution["voices"]["D1"]["voice_delivery"] == se.DELIVERY_SPOKEN
+
+
+# ---------------------------------------------------------------------------
+# 单窗 `text_span` 由代码派生（2026-12-04）：模型不数汉字，门禁不放宽
+# ---------------------------------------------------------------------------
+def test_single_window_span_off_by_one_is_derived_from_voice_text():
+    """`[0, len+1]`：只有一个窗口 ⇒ `text_span` 恒等于整条播出文本，由代码改对."""
+    plan = make_plan(text="桥已修好")
+    script = make_script(shot=make_shot(windows=[make_window(span=(0, 5))], blocks=[]))
+    changes = se.normalize_single_window_text_spans(script, plan=plan)
+    assert changes == [{"shot_index": 5, "voice_ref": "D1", "before": [0, 5],
+                        "after": [0, 4], "chars": 4}]
+    window = script["shots"][0]["speech"]["windows"][0]
+    assert window["text_span"] == [0, 4]
+    # 时间窗 / 可见性 / 占嘴块一律不动
+    assert (window["start_sec"], window["end_sec"]) == (3.0, 8.0)
+    assert window["speaker_visibility"] == se.SPEAKER_ON_SCREEN
+    assert script["shots"][0]["speech"]["mouth_blocks"] == []
+
+
+def test_single_window_span_missing_trailing_punctuation_is_derived():
+    """`[0, len-1]`（漏掉末尾全角标点）同样由代码补全，且门禁随后放行."""
+    text = "桥已修好了吗？"
+    plan = make_plan(text=text)
+    script = make_script(plan=plan, shot=make_shot(
+        windows=[make_window(span=(0, len(text) - 1))], blocks=[]))
+    se.normalize_single_window_text_spans(script, plan=plan)
+    assert script["shots"][0]["speech"]["windows"][0]["text_span"] == [0, len(text)]
+    execution, problems = problems_of(script)
+    assert execution["status"] == se.STATUS_RESOLVED
+    assert not se.rejects(problems), problems
+
+
+def test_single_window_span_derivation_makes_the_gate_pass():
+    """改前门禁拒（覆盖缺口），派生后放行——证明修的是派生字段而不是放宽判据."""
+    plan = make_plan(text="桥已修好")
+    script = make_script(shot=make_shot(windows=[make_window(span=(0, 5))], blocks=[]))
+    _execution, bad = se.gate_problems(script, plan=plan)
+    assert "speech_window_text_span_invalid" in [p["code"] for p in bad]
+    se.normalize_single_window_text_spans(script, plan=plan)
+    _execution, after = se.gate_problems(script, plan=plan)
+    assert not se.rejects(after), after
+
+
+def test_multi_window_split_is_not_rewritten():
+    """多窗拆分（同一声音跨两镜）保持原值：每段覆盖哪一部分仍是内容决定."""
+    plan = make_plan(text="桥已修好，可以通行")
+    first = make_shot(index=1, windows=[make_window(span=(0, 4))], blocks=[])
+    second = make_shot(index=2, windows=[make_window(span=(4, 8))], blocks=[])
+    script = {"chapter_outline": plan, "shots": [first, second]}
+    assert se.normalize_single_window_text_spans(script, plan=plan) == []
+    spans = [w["text_span"] for s in script["shots"] for w in s["speech"]["windows"]]
+    assert spans == [[0, 4], [4, 8]]
+
+
+def test_legacy_plan_windows_are_not_rewritten():
+    """旧稿（计划未声明契约）保持旧消费：不凭空改写窗口."""
+    plan = make_plan()
+    plan.pop("speech")
+    script = make_script(shot=make_shot(windows=[make_window(span=(0, 5))], blocks=[]))
+    assert se.normalize_single_window_text_spans(script, plan=plan) == []
+    assert script["shots"][0]["speech"]["windows"][0]["text_span"] == [0, 5]
+
+
+def test_single_window_derivation_is_idempotent():
+    plan = make_plan()
+    script = make_script(shot=make_shot(windows=[make_window(span=(0, 5))], blocks=[]))
+    assert se.normalize_single_window_text_spans(script, plan=plan)
+    assert se.normalize_single_window_text_spans(script, plan=plan) == []
+    assert script["shots"][0]["speech"]["windows"][0]["text_span"] == [0, 4]

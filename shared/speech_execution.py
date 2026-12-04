@@ -640,6 +640,97 @@ def _coverage_problems(voice, windows) -> list:
     return problems
 
 
+# ---------------------------------------------------------------------------
+# 确定性规范化：单窗声音的 `text_span` 由代码派生
+# ---------------------------------------------------------------------------
+def normalize_single_window_text_spans(script, *, plan=None) -> list:
+    """把**单窗声音**的 `text_span` 校准为由代码派生的 `[0, len(voice_text)]`.
+
+    **为什么由代码派生**：`text_span` 是这条声音文本内的 code point 半开区间，只在
+    「一条声音被拆到多个窗口」时才有内容取舍——拆几个窗口、各覆盖哪一段是内容决定；
+    **只有一个窗口时它恒等于整条播出文本**。让模型人肉数汉字长度既没有内容自由度，
+    又必然出 off-by-one（实测：同一章 8 条台词齐刷刷写成 `[0, len+1]`，另 1 条漏掉
+    末尾标点），把合格稿件拦在终稿发声门 `_speech_gate` 上。
+
+    本函数只修**派生字段**：`start_sec` / `end_sec` / `speaker_visibility` /
+    `mouth_visibility` / `sync_requirement` 与 `mouth_blocks` 一律不动——时间窗、
+    可见性与占嘴约束仍然是内容决定；覆盖/重叠/拆分口径也**不放宽**（见下）。
+
+    **适用前提**（缺一不改，门禁保持原严格口径）：
+
+    - 计划**声明了** `speech_execution.v1` 契约（旧稿按 `legacy_unclassified` 消费，
+      不凭空改写其窗口）；
+    - 该 `voice_ref` 在本稿**全部** `shots[].speech.windows` 里**恰好出现 1 次**——
+      多窗拆分（含同一声音跨两镜）的每一段仍要自己写对，由 `_coverage_problems` 严判；
+    - 计划里该声音**恰好一条**且播出文本非空（重复/未知引用不改，留给门禁报错）。
+
+    **幂等**：第二次调用不再产生变更。
+
+    Returns:
+        `[{"shot_index", "voice_ref", "before", "after", "chars"}]`——只含实际改动的
+        窗口，供调用方写运行日志（本函数不打印、不落盘）。
+    """
+    if not isinstance(script, dict):
+        return []
+    if plan is None:
+        plan = script.get("chapter_outline")
+    if not plan_declares_contract(plan):
+        return []
+    try:
+        entries = _plan_voices(plan)
+    except Exception:                     # noqa: BLE001 —— 读不出声音实体就不改，门禁照常判
+        return []
+    # 声音实体 → 播出文本；重复引用记 `ambiguous`（身份不唯一 ⇒ 不猜）
+    texts: dict = {}
+    ambiguous: set = set()
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        ref = str(entry.get("id") or "")
+        if not ref:
+            continue
+        if ref in texts or ref in ambiguous:
+            ambiguous.add(ref)
+            texts.pop(ref, None)
+            continue
+        text = entry.get("text")
+        if isinstance(text, str) and text:
+            texts[ref] = text
+    if not texts:
+        return []
+    windows: list = []
+    counts: dict = {}
+    for index, shot in _shot_map(script).items():
+        block = shot.get("speech")
+        if not isinstance(block, dict):
+            continue
+        raw = block.get("windows")
+        if not isinstance(raw, list):
+            continue
+        for window in raw:
+            if not isinstance(window, dict):
+                continue
+            ref = window.get("voice_ref")
+            if not isinstance(ref, str) or ref not in texts:
+                continue
+            windows.append((index, window))
+            counts[ref] = counts.get(ref, 0) + 1
+    changes: list = []
+    for index, window in windows:
+        ref = window["voice_ref"]
+        if counts.get(ref) != 1:
+            continue
+        want = [0, len(texts[ref])]
+        before = window.get("text_span")
+        if isinstance(before, list) and before == want:
+            continue
+        window["text_span"] = want
+        changes.append({"shot_index": index, "voice_ref": ref,
+                        "before": before, "after": list(want),
+                        "chars": len(texts[ref])})
+    return changes
+
+
 def _overlap(a0, a1, b0, b1):
     start = max(a0, b0)
     end = min(a1, b1)
@@ -1097,6 +1188,7 @@ __all__ = [
     "plan_block", "plan_declares_contract", "plan_deliveries",
     "write_plan_deliveries", "remap_plan_deliveries",
     "view_deliveries", "view_voice_order", "apply_view_deliveries",
+    "normalize_single_window_text_spans",
     "resolve_speech_execution", "check_speech_execution", "planned_fit_problems",
     "gate_problems", "render_windows", "rejects", "codes_of", "voice_refs_for",
     "SpeechExecutionBlocked",

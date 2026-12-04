@@ -50,6 +50,32 @@ SYSTEM_PROMPT = ("你是内容核验员。你要分别核验下面的内容；�
 # policy explicit. Old judge records must not silently survive the new request.
 VERIFY_RULE_VERSION = DEFAULT_RULE_VERSION
 
+#: **支持证据落在「未绑定的邻近节拍」时的唯一合法出口**（核验与纠正**共用这份措辞**）.
+#:
+#: 2026-12-04（第 1 章 4 次核验实测）：核验员看到某条义务的正文只出现在**邻近节拍**里，
+#: 就把那个节拍 uid 填进 `evidence[].carrier_uid` 并判 `supported`——可它不是这条事实
+#: 的载体，记录被 `verify_obligation_carrier_unknown` / `verify_support_span_not_exhibited`
+#: 整份拒收；纠正轮又原样重复同一答案，计划层因此反复卡死。
+#: 载体身份是**代码可核的结构事实**：核验员不该拿未绑定的节拍冒充展示出处，也不该
+#: 因此判 supported；它只该把该节拍写进 `suggested_carriers`，由下游槽位修订补绑，
+#: 再以同源核验确认。
+UNBOUND_NEIGHBOR_RULE = (
+    "- **支持证据只出现在「未绑定的邻近节拍」时，这是唯一合法出口**：如果展示这条义务"
+    "（或这条事实）的正文只在**别的节拍**里——该节拍的 uid **不在**上面列出的"
+    "「实际展示正文」中，也就是它**不是这条事实的载体**——那么：\n"
+    "  ① **不得**把该节拍 uid 写进 `carrier_uid`（代码判 `verify_obligation_carrier_unknown`："
+    "拿别的实体的 uid 冒充展示出处）；\n"
+    "  ② **不得**把它的正文写进 `exhibitor_span` / `support_spans`（代码判 "
+    "`verify_support_span_not_exhibited`：引文不能冒充已展示内容）；\n"
+    "  ③ **不得**因此判 `supported`：对应义务与事实改判 `partial`（确实无法判断时"
+    " `unknown`），`evidence[]` 只保留**已绑定载体**里的证据项（没有就留空），"
+    "`missing` 写清「哪一部分只在未绑定的邻近节拍 `<uid>` 里展示、本事实的载体没有"
+    "表达」；\n"
+    "  ④ 把该邻近节拍的 uid 写进**该事实**的 `suggested_carriers`——这是下游补绑的"
+    "**唯一入口**；按这个口径给出的记录本身即可通过协议复核，**不要**为了让结论看起来"
+    "成立而挪用未绑定的载体。"
+)
+
 _VERIFY_SCHEMA = {
     "name": "content_verification",
     "strict": True,
@@ -393,6 +419,7 @@ def build_verification_prompt(view, *, novel_text="", novel_digest="",
         "- **联合承载**：一条义务可以由**多个载体**共同展示（例如「谎称」由对白表达、「去向」由画面",
         "  表达）——这时 `evidence[]` 里**每个载体各给一项**（`carrier_uid` + **逐字出自该载体实际",
         "  正文**的 `exhibitor_span`）。判断针对**所有证据的并集**，不要求单项自己表达整条义务。",
+        UNBOUND_NEIGHBOR_RULE,
         "- 判 `supported` **至少给一项真实证据**（没有证据会被拒收：`verify_obligation_evidence_missing`）；",
         "  载体必须是**这条事实的载体**、片段必须**逐字出自那个载体的实际正文**——坏身份与",
         "  「引文冒充已展示内容」都会被拒收。",
@@ -1243,6 +1270,13 @@ def verify_view_with_service(view, plan_digest, *, model=None, deadline_monotoni
                     "展示片段逐字来自对应载体。精简 reason 和重复引文，保持所有主张、"
                     "义务、主体、否定、条件与因果关系，输出紧凑 JSON。\n"
                     + json.dumps(correction, ensure_ascii=False))
+        # **纠正轮必须点名唯一合法出口**（放在请求末尾：模型最后读到的位置）。
+        # 上一轮被拒的典型形态就是把未绑定的邻近节拍当成这条事实的展示出处——
+        # 只说"纠正协议问题"时模型会把同一个答案原样再回一次（实测连续 4 次）。
+        _prompt += ("\n\n【纠正口径：未绑定的邻近节拍不是这条事实的展示出处】\n"
+                    "按下面这条规则重新判定上一轮被拒的义务与事实，"
+                    "然后重新输出完整 JSON（不是重抄上一轮答案）：\n"
+                    + UNBOUND_NEIGHBOR_RULE + "\n")
     _req = TextGenerationRequest(
         system_prompt=SYSTEM_PROMPT, user_prompt=_prompt,
         max_tokens=_max_tokens, temperature=0.0,

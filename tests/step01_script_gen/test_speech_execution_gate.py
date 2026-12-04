@@ -362,13 +362,16 @@ def test_script_preflight_merges_speech_rejects():
 # ---------------------------------------------------------------------------
 class _Logger:
     def __init__(self):
-        self.errors, self.warns = [], []
+        self.errors, self.warns, self.infos = [], [], []
 
     def error(self, message):
         self.errors.append(message)
 
     def warn(self, message):
         self.warns.append(message)
+
+    def info(self, message):
+        self.infos.append(message)
 
 
 def test_speech_gate_blocks_and_dumps_diagnostics(tmp_path):
@@ -425,3 +428,42 @@ def test_speech_gate_passes_legacy_script_without_contract(tmp_path):
     execution = m._speech_gate(script, plan, tmp_path, logger=_Logger())
     assert execution["status"] == se.STATUS_LEGACY
     assert not (tmp_path / "step01_speech_blocked.json").exists()
+
+
+# ---------------------------------------------------------------------------
+# 6. 单窗 `text_span` 的终稿前派生（2026-12-04）：`_speech_gate` 之前由代码改对
+# ---------------------------------------------------------------------------
+def test_entry_normalizes_single_window_span_before_the_gate(tmp_path):
+    """走过实际入口：先 `_normalize_speech_text_spans` 再 `_speech_gate` ⇒ 放行.
+
+    修前 `[0, len+1]` 被门禁判 `speech_window_text_span_invalid`（第 2 章实测）；
+    修后同一份稿在**门禁判据不变**的前提下通过，且脚本被原地改对。
+    """
+    import step01_script_gen.main as m
+
+    plan = make_plan()
+    shot = make_shot(windows=[make_window(span=(0, 5))], blocks=[])
+    script = make_script(shot=shot)
+    logger = _Logger()
+    changes = m._normalize_speech_text_spans(script, plan, logger=logger)
+    assert changes and changes[0]["voice_ref"] == "D1"
+    assert any("由代码派生" in line for line in logger.infos)
+    execution = m._speech_gate(script, plan, tmp_path, logger=_Logger())
+    assert execution["status"] == se.STATUS_RESOLVED
+    assert script["shots"][0]["speech"]["windows"][0]["text_span"] == [0, 4]
+    assert not (tmp_path / "step01_speech_blocked.json").exists()
+
+
+def test_main_normalizes_before_the_speech_gate_in_source_order():
+    """静态守卫：main() 里规范化调用必须**早于** `_speech_gate` 调用.
+
+    入口顺序是契约的一部分（规范化必须在门禁判据之前生效）；用源码顺序钉住，
+    防止后续重构把调用挪到门禁之后或删掉。
+    """
+    from tests.verification_helpers import step01_source_text
+
+    src = step01_source_text()
+    norm = src.index("_normalize_speech_text_spans(script, pre_extracted_outline)")
+    # 拆分工具会把模块别名还原（`_mrt.CHAPTER_DIR` → `CHAPTER_DIR`），只锚定调用前缀
+    gate = src.index("_speech_gate(script, pre_extracted_outline,")
+    assert norm < gate
