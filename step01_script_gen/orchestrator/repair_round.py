@@ -1613,6 +1613,15 @@ def _repair_shot_warnings(script: dict, novel_text: str,
         # 现不再写入，但仍给 ledger 留一个观测点，避免阶段屏障漏记该节点的状态快照。
         _effect_ledger.observe_writer(WRITER_INJURY_ANCHOR, script)
 
+        # Layer 1 确定性派生同步（2026-12-04）：在 `new_blocking` 计算之前，对受改动镜头
+        # 执行与 finalize 同源的幂等同步（连续重复折叠 / 邻帧在场 / 首尾帧三明治 / 放下道具），
+        # 消除「只授权改 ff/lf 补角色或道具、因 kfs 未同步反手触发 frame_presence_gap /
+        # prop_sandwich_gap」的左右互搏；下面立刻还原未点名镜头，保证不越界改别镜。
+        from step01_script_gen.orchestrator.finalize import (
+            apply_layer1_deterministic_sync as _apply_layer1_sync,
+        )
+        _apply_layer1_sync(script)
+        _effect_ledger.observe_writer("layer1_deterministic_sync", script)
 
         # v6.84：还原未点名镜头（`_frozen` 快照）——后处理不得改动事务外的镜头。
         _restored_n = _mtg._restore_untargeted(script, _frozen)

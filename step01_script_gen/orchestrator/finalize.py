@@ -149,6 +149,155 @@ def _normalize_released_props(script: dict) -> int:
     return changed
 
 
+_PROP_EVIDENCE_RE = None
+
+
+def _normalize_frame_sandwich_gaps(script: dict) -> int:
+    """Layer 1: 首尾帧三明治同步——直接复用 `cross_field_checks` 的同源检测结果.
+
+    1. `frame_presence_gap`：`ff` 与 `lf` 均在场、中间帧 `kf_i` 缺失且无离场/遮挡过渡词 →
+       从 `ff` 深拷贝该角色条目补入 `kf_i`（保持 `on_screen=True`；若已有条目但
+       被标成 `on_screen=False`/`presence=absent` 则恢复为在场）。
+    2. `prop_sandwich_gap`：`ff` 与 `lf` 均持有道具 X、中间帧 `kf_i` 缺 X 且无拾取/脱手/
+       夺取过渡词 → 将 X 同步补入 `kf_i` 该角色 `props`。
+
+    直接调用 `cross_field_checks._sandwich_issues` / `_sandwich_prop_issues` 作为唯一判据来源，
+    仅同步派生中间帧，不改 `ff`/`lf` 与文本字段，也不放宽任何门禁。
+    """
+    import re as _re
+    from shared.spatial_contract import entry_in_scene, spatial_contract_verified
+    from step01_script_gen.cross_field_checks import (
+        _name_in_frame_entries,
+        _sandwich_issues,
+        _sandwich_prop_issues,
+        frame_entries,
+    )
+
+    if not isinstance(script, dict):
+        return 0
+    verified = spatial_contract_verified(script)
+    changed = 0
+    targets = []
+    if isinstance(script.get("hook"), dict):
+        targets.append(("hook", script["hook"]))
+    for s in (script.get("shots") or []):
+        if isinstance(s, dict):
+            targets.append((s.get("index"), s))
+
+    prop_pat = _re.compile(r"^ff/lf 均持有\s+(.+?)，kf\d+\s+缺失$")
+    for shot_id, shot in targets:
+        layouts = shot.get("frame_layouts")
+        if not isinstance(layouts, dict):
+            continue
+        kfs_list = layouts.get("kfs")
+        if not isinstance(kfs_list, list) or not kfs_list:
+            continue
+
+        shot_changed = False
+        # 先补全角色三明治空洞（`frame_presence_gap`）
+        presence_issues = _sandwich_issues(shot, shot_id, verified=verified)
+        ff_entries = frame_entries(shot, "ff")
+        for issue in presence_issues:
+            if issue.code != "frame_presence_gap":
+                continue
+            fid = str(issue.frame_id or "")
+            if not (fid.startswith("kf") and fid[2:].isdigit()):
+                continue
+            fi = int(fid[2:])
+            if fi >= len(kfs_list):
+                continue
+            name = str(issue.entity_id or "").strip()
+            src_entry = _name_in_frame_entries(ff_entries, name)
+            if src_entry is None or not entry_in_scene(src_entry, verified):
+                continue
+            bucket = kfs_list[fi]
+            if not isinstance(bucket, list):
+                bucket = []
+                kfs_list[fi] = bucket
+            existing = _name_in_frame_entries(bucket, name)
+            if existing is not None:
+                if existing.get("on_screen") is not True:
+                    existing["on_screen"] = True
+                    shot_changed = True
+                if verified and existing.get("presence") == "absent":
+                    existing["presence"] = "present"
+                    shot_changed = True
+            else:
+                cloned = copy.deepcopy(src_entry)
+                cloned["on_screen"] = True
+                if verified:
+                    cloned["presence"] = "present"
+                bucket.append(cloned)
+                shot_changed = True
+
+        # 再补全道具三明治空洞（`prop_sandwich_gap`）
+        prop_issues = _sandwich_prop_issues(shot, shot_id, verified=verified)
+        lf_entries = frame_entries(shot, "lf")
+        for issue in prop_issues:
+            if issue.code != "prop_sandwich_gap":
+                continue
+            fid = str(issue.frame_id or "")
+            if not (fid.startswith("kf") and fid[2:].isdigit()):
+                continue
+            fi = int(fid[2:])
+            if fi >= len(kfs_list) or not isinstance(kfs_list[fi], list):
+                continue
+            name = str(issue.entity_id or "").strip()
+            kf_entry = _name_in_frame_entries(kfs_list[fi], name)
+            if kf_entry is None:
+                continue
+            m = prop_pat.match(str(issue.evidence or "").strip())
+            if m:
+                props_to_add = [m.group(1).strip()]
+            else:
+                ff_e = _name_in_frame_entries(ff_entries, name) or {}
+                lf_e = _name_in_frame_entries(lf_entries, name) or {}
+                lf_set = {str(p).strip() for p in (lf_e.get("props") or []) if str(p).strip()}
+                props_to_add = [
+                    str(p).strip() for p in (ff_e.get("props") or [])
+                    if str(p).strip() in lf_set
+                ]
+            if not isinstance(kf_entry.get("props"), list):
+                kf_entry["props"] = []
+            cur_props = {str(p).strip() for p in kf_entry["props"] if str(p).strip()}
+            for prop in props_to_add:
+                if prop and prop not in cur_props:
+                    kf_entry["props"].append(prop)
+                    cur_props.add(prop)
+                    shot_changed = True
+
+        if shot_changed:
+            changed += 1
+
+    return changed
+
+
+def apply_layer1_deterministic_sync(script: dict, *, label: str = "") -> dict[str, int]:
+    """R02/Layer1: 在修复事务验收前与 finalize 共用的确定性派生同步（幂等）.
+
+    按序执行：连续重复词句折叠 → 邻帧在场缺口补齐 → 首尾帧三明治在场/道具补齐 →
+    已放下道具剔除。仅调整可 100% 确定闭合的派生状态，不放宽任何门禁。
+    """
+    tag = f"（{label}）" if label else ""
+    prefix = "[FINALIZE]" if label else "[REPAIR]"
+    stats = {"repetition": 0, "layout_gaps": 0, "sandwich_gaps": 0, "released_props": 0}
+    steps = (
+        ("repetition", collapse_repetition_fields, "折叠连续重复词句"),
+        ("layout_gaps", _normalize_layout_presence_gaps, "补齐布局在场缺口"),
+        ("sandwich_gaps", _normalize_frame_sandwich_gaps, "同步首尾帧三明治缺口"),
+        ("released_props", _normalize_released_props, "同步已放下道具"),
+    )
+    for key, fn, desc in steps:
+        try:
+            count = int(fn(script) or 0)
+            stats[key] = count
+            if count:
+                _mrt._logger.info(f"{prefix} {desc} {count} 处{tag}")
+        except Exception as exc:
+            _mrt._logger.warn(f"{prefix} {desc}失败（保留原版）: {exc}")
+    return stats
+
+
 def _is_hook_enabled() -> bool:
     """运行期读取 HOOK_ENABLED（S16-1 根因 B）.
 
@@ -426,34 +575,9 @@ def finalize_step01_script(script: dict, *, novel_text: str = "",
     if _voice_errors:
         return script, _voice_errors
 
-    # v6.115：早段清理兜底（时间派生之前；幂等，已清理过的稿子零改动）
-    # §14 P3：`repair_effects` 是提交路径带过来的**只读**效果视图（修复轮通过验收
-    # 的布局增删）。它让「本轮已授权删除的条目不得按类别别名重建」这条规则在这一趟
-    # `is_final_pass=True` 的 hard-fix 上**同样成立**——只保证修复轮内成立的话，
-    # 合法删除会在 finalize 被 `group_actor_continuity` 补回，下一轮审计重报
-    # blocking，又判零改善。缺省 `None` ⇒ 约束行为**逐字不变**（三条入口共用本函数）。
-    try:
-        _n_rep = collapse_repetition_fields(script)
-        if _n_rep:
-            _mrt._logger.info(f"[FINALIZE] 折叠连续重复词句 {_n_rep} 处（{label}）")
-    except Exception as _rep_err:
-        _mrt._logger.warn(f"[FINALIZE] 重复折叠失败（保留原版）: {_rep_err}")
-    
-    # R02（2026-11-14）：Layer 1 确定性后处理（代码 100% 确定能闭合的问题）
-    # 在 hard-fix 之前运行，确保派生字段已同步，hard-fix 不会因为数据不一致报假错
-    try:
-        _n_layout = _normalize_layout_presence_gaps(script)
-        if _n_layout:
-            _mrt._logger.info(f"[FINALIZE] 补齐布局在场缺口 {_n_layout} 处（{label}）")
-    except Exception as _layout_err:
-        _mrt._logger.warn(f"[FINALIZE] 布局补齐失败（保留原版）: {_layout_err}")
-    
-    try:
-        _n_props = _normalize_released_props(script)
-        if _n_props:
-            _mrt._logger.info(f"[FINALIZE] 同步已放下道具 {_n_props} 处（{label}）")
-    except Exception as _props_err:
-        _mrt._logger.warn(f"[FINALIZE] 道具同步失败（保留原版）: {_props_err}")
+    # v6.115 + R02（2026-12-04）：早段确定性清理与 Layer 1 派生同步（时间派生前；幂等）
+    # 直接复用 `apply_layer1_deterministic_sync()`，与修复事务验收前保持单源一致。
+    apply_layer1_deterministic_sync(script, label=label)
 
     from step01_script_gen.constraints import run_hard_fix as _hfix_final
     from shared.semantic_barrier import TimeFieldWriteTracker

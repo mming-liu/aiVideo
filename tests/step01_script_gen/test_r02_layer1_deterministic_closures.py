@@ -11,8 +11,10 @@ import copy
 from shared import script_preflight
 from step01_script_gen.cross_field_checks import cross_field_issues
 from step01_script_gen.orchestrator.finalize import (
+    _normalize_frame_sandwich_gaps,
     _normalize_layout_presence_gaps,
     _normalize_released_props,
+    apply_layer1_deterministic_sync,
 )
 
 
@@ -291,3 +293,224 @@ class TestReleasedPropsNormalizationReal:
 
         assert _prop_possession_issues(script) == []
         assert _normalize_released_props(script) == 0
+
+
+class TestFrameSandwichGapNormalizationReal:
+    """首尾帧三明治（角色在场 + 道具持有）同步 —— 端到端调用 cross_field_checks."""
+
+    @staticmethod
+    def _sandwich_issues_only(script: dict) -> list:
+        issues, failures = cross_field_issues(script)
+        assert not failures
+        return [
+            i for i in issues
+            if i.code in ("frame_presence_gap", "prop_sandwich_gap")
+        ]
+
+    def test_presence_and_prop_sandwich_gaps_closed_and_idempotent(self):
+        """ff 与 lf 均在场/持物、kf 缺失 → 同步补入 kf，真实检查器归零且幂等."""
+        script = {
+            "shots": [
+                {
+                    "index": 11,
+                    "ff_desc": "水面平静，听香长发披散俯身船头，杨旭仰卧船头甲板",
+                    "lf_desc": "神秘人蹲踞船舷，听香抓舷歪身，杨旭仰卧船头甲板",
+                    "motion_desc": "0-2秒：水面微澜；2-4秒：神秘人跃上船舷",
+                    "keyframes": [
+                        {"t_sec": 1.0, "stage": "approach", "desc": "听香俯身船头，杨旭仰卧甲板"},
+                        {"t_sec": 3.0, "stage": "climax", "desc": "神秘人按船舷跃起，杨旭仰卧甲板"},
+                    ],
+                    "frame_layouts": {
+                        "ff": [
+                            {"name": "听香", "on_screen": True, "position": "画右",
+                             "pose": "俯身", "gaze_target": "画下", "props": []},
+                            {"name": "杨旭", "on_screen": True, "position": "画左",
+                             "pose": "仰卧船头", "gaze_target": "无", "props": ["钓竿"]},
+                        ],
+                        "kfs": [
+                            [
+                                {"name": "听香", "on_screen": True, "position": "画右",
+                                 "pose": "俯身", "gaze_target": "画下", "props": []},
+                            ],
+                            [
+                                {"name": "神秘人", "on_screen": True, "position": "画左",
+                                 "pose": "按舷", "gaze_target": "画右", "props": []},
+                                {"name": "听香", "on_screen": True, "position": "画右",
+                                 "pose": "歪身", "gaze_target": "画左", "props": []},
+                                {"name": "杨旭", "on_screen": True, "position": "画左",
+                                 "pose": "仰卧船头", "gaze_target": "无", "props": []},
+                            ],
+                        ],
+                        "lf": [
+                            {"name": "神秘人", "on_screen": True, "position": "画左",
+                             "pose": "蹲踞", "gaze_target": "画右", "props": []},
+                            {"name": "听香", "on_screen": True, "position": "画右",
+                             "pose": "抓舷", "gaze_target": "画左", "props": []},
+                            {"name": "杨旭", "on_screen": True, "position": "画左",
+                             "pose": "仰卧船头", "gaze_target": "无", "props": ["钓竿"]},
+                        ],
+                    },
+                }
+            ]
+        }
+
+        before = self._sandwich_issues_only(script)
+        assert {(i.code, i.frame_id, i.entity_id) for i in before} == {
+            ("frame_presence_gap", "kf0", "杨旭"),
+            ("prop_sandwich_gap", "kf1", "杨旭"),
+        }
+
+        assert _normalize_frame_sandwich_gaps(script) == 1
+        kfs = script["shots"][0]["frame_layouts"]["kfs"]
+        assert [e["name"] for e in kfs[0]] == ["听香", "杨旭"]
+        assert kfs[0][1]["props"] == ["钓竿"]
+        # 深拷贝独立性
+        kfs[0][1]["props"].append("测试物")
+        assert script["shots"][0]["frame_layouts"]["ff"][1]["props"] == ["钓竿"]
+        kfs[0][1]["props"].pop()
+
+        assert kfs[1][2]["props"] == ["钓竿"]
+        assert self._sandwich_issues_only(script) == []
+        assert _normalize_frame_sandwich_gaps(script) == 0
+
+    def test_transit_word_exemption_is_preserved(self):
+        """有离场/遮挡或脱手/拾取过渡词 → 检查器不报、Layer 1 不强行回填."""
+        script = {
+            "shots": [
+                {
+                    "index": 10,
+                    "ff_desc": "杨旭握钓竿立于船头",
+                    "lf_desc": "杨旭接过钓竿重新握住",
+                    "motion_desc": "0-2秒：杨旭放下钓竿又重新拿起；2-4秒：杨旭走入船舱后走出",
+                    "keyframes": [
+                        {"t_sec": 2.0, "stage": "climax", "desc": "船头空出片刻"},
+                    ],
+                    "frame_layouts": {
+                        "ff": [{"name": "杨旭", "on_screen": True, "props": ["钓竿"]}],
+                        "kfs": [[{"name": "杨旭", "on_screen": False, "props": []}]],
+                        "lf": [{"name": "杨旭", "on_screen": True, "props": ["钓竿"]}],
+                    },
+                }
+            ]
+        }
+        assert self._sandwich_issues_only(script) == []
+        assert apply_layer1_deterministic_sync(script)["sandwich_gaps"] == 0
+        assert script["shots"][0]["frame_layouts"]["kfs"][0][0]["on_screen"] is False
+        assert script["shots"][0]["frame_layouts"]["kfs"][0][0]["props"] == []
+
+
+def test_repair_round_ff_lf_only_syncs_kfs_before_new_blocking(monkeypatch):
+    """端到端复现 shot_10/11：仅授权改 ff/lf 补杨旭与钓竿 → 修复事务验收前自动同步 kfs，零退化接受."""
+    import step01_script_gen.main as m
+    from step01_script_gen.quality_issues import Issue, collect_structured_issues
+    from step01_script_gen.rule_registry import blocking_categories
+    from tests.step01_script_gen.test_repair_targets import _complete_shot
+
+    shot10 = _complete_shot(10)
+    shot10["keyframes"] = [
+        {"t_sec": 1.5, "stage": "approach", "desc": "杨旭仰卧船头，左手握钓竿垂向水面"},
+        {"t_sec": 3.5, "stage": "climax", "desc": "杨旭仰卧船头，右手扣住发丝，左手仍握钓竿"},
+    ]
+    shot10["motion_desc"] = "0-2.5秒：杨旭握钓竿；2.5-5秒：杨旭右手扣发，左手仍握钓竿"
+    shot10["ff_desc"] = "甲立于画左；杨旭素白轻袍仰卧画右，左手握钓竿"
+    shot10["lf_desc"] = "乙立于画右；杨旭素白轻袍仰卧画左，左手仍握钓竿"
+    shot10["prompt"] = "船头夜色，杨旭素白轻袍仰卧，左手握钓竿"
+    shot10["frame_layouts"] = {
+        "ff": [{"name": "甲", "on_screen": True, "position": "画左", "pose": "站",
+                "gaze_target": "画右", "props": []}],
+        "kfs": [
+            [{"name": "甲", "on_screen": True, "position": "画左", "pose": "动",
+              "gaze_target": "画右", "props": []}],
+            [{"name": "甲", "on_screen": True, "position": "画左", "pose": "收",
+              "gaze_target": "画右", "props": []}],
+        ],
+        "lf": [{"name": "乙", "on_screen": True, "position": "画右", "pose": "坐",
+                "gaze_target": "画左", "props": []}],
+    }
+    script = {"characters": [], "hook": None, "fps": 24, "shots": [shot10]}
+
+    audit_issue = Issue(
+        code="model_audit_MISSING_ON_SCREEN_CHARACTER",
+        severity="visual_risk",
+        message="ff/lf 布局漏掉杨旭（持钓竿）",
+        shot_id="10",
+        frame_id="ff",
+        entity_id="杨旭",
+        field_path="frame_layouts.ff",
+        repair_targets=[
+            {"shot_id": "10", "field_path": "frame_layouts.ff"},
+            {"shot_id": "10", "field_path": "frame_layouts.lf"},
+        ],
+        repairable=True,
+    )
+
+    new_ff = copy.deepcopy(shot10["frame_layouts"]["ff"]) + [
+        {"name": "杨旭", "on_screen": True, "position": "画右", "pose": "仰卧",
+         "gaze_target": "无", "props": ["钓竿"]}
+    ]
+    new_lf = copy.deepcopy(shot10["frame_layouts"]["lf"]) + [
+        {"name": "杨旭", "on_screen": True, "position": "画左", "pose": "仰卧",
+         "gaze_target": "无", "props": ["钓竿"]}
+    ]
+    patch = {
+        "shot_replacements": [{
+            "shot_id": "10",
+            "updates": [
+                {"field_path": "frame_layouts.ff", "value": new_ff},
+                {"field_path": "frame_layouts.lf", "value": new_lf},
+            ],
+        }]
+    }
+
+    class _Resp:
+        success = True
+        error = ""
+        truncated = False
+        usage = {"output_tokens": 200, "reasoning_tokens": 0, "total_tokens": 500}
+        text = __import__("json").dumps(patch, ensure_ascii=False)
+
+    class _Svc:
+        def generate(self, req):
+            return _Resp()
+
+    monkeypatch.setattr(m, "create_service", lambda *a, **k: _Svc())
+    monkeypatch.setattr(m, "_collect_repair_warnings", lambda s, nt="": (
+        lambda _issues: {
+            "shots": {
+                "shot_10": [
+                    f"{i.code}: {i.message}" for i in _issues
+                    if i.code in ("frame_presence_gap", "prop_sandwich_gap", "kf_person_missing_in_layout")
+                ]
+            } if any(
+                i.code in ("frame_presence_gap", "prop_sandwich_gap", "kf_person_missing_in_layout")
+                for i in _issues
+            ) else {},
+            "issues": [
+                i for i in _issues
+                if i.code in ("frame_presence_gap", "prop_sandwich_gap", "kf_person_missing_in_layout")
+            ],
+        }
+    )(collect_structured_issues(s, blocking_categories(), set())[0]))
+
+    diag: list = []
+    block_reasons: list = []
+    out = m._repair_shot_warnings(
+        script, "", audit_issues=[audit_issue],
+        max_rounds=1, repair_diag=diag, block_reasons=block_reasons,
+    )
+
+    tx = [r for r in diag if "groups" in r]
+    assert tx and tx[-1]["accepted"] is True, (diag, block_reasons)
+    assert tx[-1]["new_blocking_keys"] == [], tx[-1]
+
+    final_issues, failed, _ = collect_structured_issues(out, blocking_categories(), set())
+    assert not failed
+    gap_codes = {
+        i.code for i in final_issues
+        if i.code in ("frame_presence_gap", "prop_sandwich_gap", "kf_person_missing_in_layout")
+    }
+    assert gap_codes == set(), final_issues
+    for kf_bucket in out["shots"][0]["frame_layouts"]["kfs"]:
+        yang = next(e for e in kf_bucket if e["name"] == "杨旭")
+        assert yang["on_screen"] is True
+        assert "钓竿" in yang["props"]
