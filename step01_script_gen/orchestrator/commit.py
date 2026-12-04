@@ -654,10 +654,10 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 det_checked=_prev_det_checked and _now_det_checked,
                 prev_script=_prev_audit_script)
             if _g1_unclosed:
-                # R03 修正（2026-11-14）：中间轮不 break，仅在终局轮次判阻断
+                # R03 修正（2026-11-14）：G1 未闭合必须加入 blocking，防止中间轮无限期跳过修复
                 is_final_round = (_attempt >= _msc.STEP01_AUDIT_REPAIR_MAX_ROUNDS)
-                if is_final_round:
-                    # 只在最后一轮时才因 G1 未闭合而阻断
+                if _g1_unclosed:
+                    # 任何轮次若有 G1 未闭合，都必须加入 blocking 迫使修复
                     for _pi in _g1_unclosed:
                         blocking.append({
                             "code": "blocking_unclosed_without_evidence",
@@ -671,18 +671,20 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                                         "本轮没有由报出转为干净——模型沉默、仅改字段、"
                                         "历史尝试都不等于已修复；G1 门禁）"),
                     })
-                    summary["detail"] = (
-                        "G1：上一轮 %d 条 blocking 本轮未再报出且无确定性关闭依据"
-                        "（证据仍在稿中或不可判，且无确定性复核通过；"
-                        "blocking 必须有依据关闭）"
-                        % len(_g1_unclosed))
-                    _mrt._logger.warn("[COMMIT] x %s" % summary["detail"])
-                    break
-                else:
-                    # 中间轮：记录为日志警告，继续修复
-                    _mrt._logger.warn(
-                        "[COMMIT] 第 %d 轮 G1 检测 %d 条潜在未闭合"
-                        "（继续修复轮，需剩余轮次闭合）" % (_attempt, len(_g1_unclosed)))
+                    if is_final_round:
+                        # 终局轮 G1 未闭合 → 明确 break（不再尝试）
+                        summary["detail"] = (
+                            "G1：上一轮 %d 条 blocking 本轮未再报出且无确定性关闭依据"
+                            "（证据仍在稿中或不可判，且无确定性复核通过；"
+                            "blocking 必须有依据关闭）【终局轮，不再修复】"
+                            % len(_g1_unclosed))
+                        _mrt._logger.warn("[COMMIT] x %s" % summary["detail"])
+                        break
+                    else:
+                        # 中间轮 G1 未闭合 → 加入 blocking 继续迫使修复（不 break，会被下方 "if not blocking" 再检查）
+                        _mrt._logger.warn(
+                            "[COMMIT] 第 %d 轮 G1 检测 %d 条潜在未闭合，已加入 blocking 迫使修复"
+                            % (_attempt, len(_g1_unclosed)))
         if not blocking:
             break
         _mrt._logger.warn(
