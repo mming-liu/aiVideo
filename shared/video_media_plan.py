@@ -528,3 +528,149 @@ def default_frame_selection(policy: str | None = None) -> set[str]:
     if policy == "reference":
         return {"ff", "lf", "kf"}
     return {"ff", "lf", "kf"} if video_consumes_intermediate_frames() else {"ff", "lf"}
+
+
+# ---------------------------------------------------------------------------
+# K02（A1）：下游**实际消费中间关键帧**的镜头判定（单源）
+# ---------------------------------------------------------------------------
+#: 消费来源标签：全局 reference / auto 实际落到 reference / 逐镜 reference 覆写。
+KF_CONSUMING_SOURCES = (
+    "global_reference",
+    "auto_resolved_reference",
+    "per_shot_reference",
+)
+
+
+def shot_has_intermediate_keyframes(shot: dict | None) -> bool:
+    """该镜头/钩子是否**规划了**中间关键帧（`keyframes` 非空且至少一条为字典）."""
+    if not isinstance(shot, dict):
+        return False
+    kfs = shot.get("keyframes")
+    if not isinstance(kfs, list):
+        return False
+    return any(isinstance(kf, dict) for kf in kfs)
+
+
+def iter_frame_units(script: dict | None) -> list[tuple[int | str, dict]]:
+    """脚本里参与帧生成的单元：钩子（id 归为 ``"hook"``）+ 各镜头（id 为整数）.
+
+    与 `shared.quality_gate._normalize_kf_shot_ids` 的镜头号归一保持同一口径：
+    数值镜头号归一成 `int`，钩子保持字符串 `"hook"`，这样 K02 门禁可以直接
+    用集合交判断「未闭合的 kf 问题落在会消费关键帧的镜头上」。
+    """
+    units: list[tuple[int | str, dict]] = []
+    if not isinstance(script, dict):
+        return units
+    hook = script.get("hook")
+    if isinstance(hook, dict):
+        units.append(("hook", hook))
+    for pos, shot in enumerate(script.get("shots") or []):
+        if not isinstance(shot, dict):
+            continue
+        raw = shot.get("index", pos + 1)
+        if isinstance(raw, bool):
+            continue
+        try:
+            sid: int | str = int(raw)
+        except (TypeError, ValueError):
+            text = str(raw or "").strip()
+            if not text:
+                text = str(pos + 1)
+            if text.startswith("shot_") and text[5:].isdigit():
+                sid = int(text[5:])
+            elif text.isdigit():
+                sid = int(text)
+            else:
+                sid = text
+        units.append((sid, shot))
+    return units
+
+
+def resolve_effective_kf_consuming_shots(
+    script: dict | None,
+    *,
+    qa_report: dict | None = None,
+    policy_source: str | None = None,
+    default_policy: str | None = None,
+    keyframe_shot_ids: set | None = None,
+) -> dict:
+    """本次运行**实际会消费 `keyframes`（中间关键帧）**的镜头集合（单源判定）.
+
+    复用 `resolve_shot_media_policy_detail()` 的逐镜策略解析（与 Step02b 运行时
+    完全同一份），覆盖三类来源：
+
+    - 全局 `VIDEO_MEDIA_POLICY=reference`；
+    - `VIDEO_MEDIA_POLICY=auto` 且当前视频模型支持 `reference_image`（
+      `video_consumes_intermediate_frames()`）⇒ 实际会落到 reference；
+    - Step02a 验收报告的逐镜 `reference` 覆写 / `recommended_media_policy`
+      （`policy_source="step02a"`，与 `--media-policy-source=step02a` 同源）。
+
+    `first_last` / `first_only` 以及 `auto` 但模型不支持参考图的镜头一律**不消费**，
+    即使它的 `kf_*` 问题在 advisory 下未闭合也不算下游消费风险（不误杀）。
+
+    Args:
+        script: 已提交脚本（`shots` + 可选 `hook`）。
+        qa_report: 同章 `step02a_quality.json` 内容（逐镜策略/推荐策略来源）。
+        policy_source: `env`（默认）或 `step02a`；与 `active_media_policy_source()` 同义。
+        default_policy: 覆盖 `active_media_policy()` 的策略基值（测试/工具用）。
+        keyframe_shot_ids: 覆盖「是否有中间关键帧素材」的判定集合；缺省按脚本里
+            每个单元的 `keyframes` 是否非空判断（Step02a 入口即按**规划**判）。
+
+    Returns:
+        ``{"shots": [镜头号...], "sources": {镜头号: 来源标签},
+        "policies": {镜头号: 生效策略}}``；`shots` 顺序与脚本一致。
+    """
+    src = (policy_source or active_media_policy_source()).strip().lower()
+    if src not in VALID_POLICY_SOURCES:
+        raise ValueError(
+            f"{POLICY_SOURCE_ENV}={src!r} 非法；合法值：{', '.join(VALID_POLICY_SOURCES)}")
+    base_policy = (default_policy or active_media_policy()).strip().lower()
+    if base_policy not in VALID_MEDIA_POLICIES:
+        raise ValueError(
+            f"非法策略 {base_policy!r}；合法值：{', '.join(VALID_MEDIA_POLICIES)}")
+    model_consumes = video_consumes_intermediate_frames()
+
+    consuming: list[int | str] = []
+    sources: dict[int | str, str] = {}
+    policies: dict[int | str, str] = {}
+    presence = set(keyframe_shot_ids) if keyframe_shot_ids is not None else None
+    for sid, unit in iter_frame_units(script):
+        has_kf = (sid in presence) if presence is not None else shot_has_intermediate_keyframes(unit)
+        lookup_idx = 0 if sid == "hook" else int(sid) if isinstance(sid, int) else 0
+        policy, detail = resolve_shot_media_policy_detail(
+            lookup_idx,
+            qa_report=qa_report if src == "step02a" or base_policy == "auto" else None,
+            policy_source=src,
+            default_policy=base_policy,
+        )
+        policies[sid] = policy
+        if not has_kf:
+            continue
+        if policy == "reference":
+            if src == "step02a" or detail == "step02a_precheck_recommended":
+                source = "per_shot_reference"
+            elif base_policy == "reference":
+                source = "global_reference"
+            else:
+                source = "auto_resolved_reference"
+            consuming.append(sid)
+            sources[sid] = source
+        elif policy == "auto" and model_consumes:
+            consuming.append(sid)
+            sources[sid] = "auto_resolved_reference"
+    return {"shots": consuming, "sources": sources, "policies": policies}
+
+
+def describe_kf_consuming_sources(sources: dict | None) -> str:
+    """把消费来源集合渲染成门禁错误文案（保留全局 reference 的旧可检索字符串）."""
+    labels = sorted({str(v) for v in (sources or {}).values()})
+    if not labels:
+        return "本次运行将消费中间关键帧"
+    parts: list[str] = []
+    if "global_reference" in labels:
+        parts.append(f"{POLICY_ENV}=reference（全局策略）")
+    if "auto_resolved_reference" in labels:
+        parts.append(f"{POLICY_ENV}=auto 且当前模型支持参考图 ⇒ 实际落到 reference")
+    if "per_shot_reference" in labels:
+        parts.append("逐镜策略 reference（Step02a 验收/`--verify-policies`）")
+    return "；".join(parts)

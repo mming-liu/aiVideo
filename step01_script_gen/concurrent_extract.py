@@ -110,6 +110,28 @@ def extract_all_concurrent(
     """
     _log = log_func or (lambda msg: print(msg))
 
+    # A3（2026-12-04）：前章交接在**输入读取时**读一次，并冻结「本章实际消费的
+    # 交接修订号」。这里是 Step01 消费前章交接（注入大纲提示词）的唯一入口：
+    # 若等到 commit 阶段再读盘，运行期间前章重跑会把消费修订号洗成新值，
+    # `check_stale_prior_handoff` 于是永远检不出「本章用的是过期的前章交接」。
+    _prior_handoff_revision = ""
+    _prior_handoff_facts = None
+    if enable_outline:
+        from step01_script_gen.chapter_handoff import (handoff_has_facts,
+                                                       load_prior_handoff)
+        from shared.paths import chapter_dir as _current_chapter_dir
+        try:
+            _prior = load_prior_handoff(_current_chapter_dir())
+        except Exception as _prior_exc:  # noqa: BLE001 - 读取失败=不注入（与旧行为一致）
+            _log("[WARN] 前章交接读取失败，本轮不注入前章事实: %s" % _prior_exc)
+            _prior = {}
+        _prior_handoff = _prior.get("handoff") if isinstance(_prior, dict) else None
+        if isinstance(_prior_handoff, dict) and handoff_has_facts(_prior_handoff):
+            # 只有携带事实的交接才注入；空交接保持请求与缓存键逐字节不变。
+            _prior_handoff_facts = _prior_handoff
+            _prior_handoff_revision = str(
+                _prior_handoff.get("script_revision") or "").strip()
+
     def _do_characters() -> list[dict] | None:
         from step01_script_gen.character_extractor import extract_characters
         return extract_characters(novel_text, character_bank)
@@ -134,16 +156,12 @@ def extract_all_concurrent(
         """**结构化**大纲结果（S46 唯一统一入口：紧凑规划＋独立内容核验）."""
         from step01_script_gen.outline import _outline_result_skeleton
         try:
-            from step01_script_gen.chapter_handoff import handoff_has_facts, load_prior_handoff
-            from shared.paths import chapter_dir as _current_chapter_dir
-            _prior = load_prior_handoff(_current_chapter_dir())
-            # 只有携带事实的前章交接才注入；空交接保持请求与缓存键逐字节不变
-            _facts = _prior["handoff"] if handoff_has_facts(_prior["handoff"]) else None
+            # A3：使用上面**冻结**的前章交接快照（不再在 worker 里重新读盘）
             return generate_unified_outline_result(
                 novel_text, model=model, cache_path=outline_cache_path,
                 deadline_monotonic=outline_deadline_monotonic,
                 run_deadline_at=outline_deadline_monotonic,
-                prior_handoff=_facts)
+                prior_handoff=_prior_handoff_facts)
         except Exception as exc:                       # noqa: BLE001
             _log("[ERROR] 大纲预提取异常: %s: %s" % (type(exc).__name__, exc))
             _res = _outline_result_skeleton()
@@ -168,7 +186,11 @@ def extract_all_concurrent(
         tasks.append(("scene_objects", _do_scene_objects))
     if enable_outline:
         tasks.append(("outline", _do_outline))
-    return _run_tasks(tasks, timeout_sec=float(wait_timeout_sec), log=_log)
+    results = _run_tasks(tasks, timeout_sec=float(wait_timeout_sec), log=_log)
+    # A3：把**冻结**的前章交接修订号随预提取结果一起交还入口；commit 阶段用它
+    # 写 `step01_commit.json`，不再重新读盘。空串 = 本轮没有注入前章事实。
+    results["prior_handoff_revision"] = _prior_handoff_revision
+    return results
 
 
 def extract_assets_concurrent(

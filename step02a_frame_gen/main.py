@@ -934,9 +934,25 @@ def main(ctx=None):
         # 「它们是同一次提交写出来的」。manifest 缺失 / 状态非 COMMITTED /
         # 任一摘要不符，一律 fail-closed（step01 BLOCK 时不写新产物，只写
         # BLOCK manifest，下游因此不会带着未解决的 blocking 继续生图）。
+        # A1/K02：按**本次运行实际会消费中间关键帧的镜头集合**判 K02，而不是只看
+        # 全局 VIDEO_MEDIA_POLICY 是否等于 reference（auto 且模型支持参考图时同样
+        # 会消费 kf，旧短路会放行）。逐镜策略与 Step02b 运行时同源解析。
+        from shared.quality_gate import QualityGateError
+        from shared.video_media_plan import (active_media_policy_source,
+                                             resolve_effective_kf_consuming_shots)
+        try:
+            _kf_consuming_context = resolve_effective_kf_consuming_shots(
+                _script_for_qa,
+                policy_source=active_media_policy_source(),
+            )
+        except ValueError as _kf_ctx_err:
+            raise QualityGateError(
+                f"kf_consuming_policy_invalid: 无法解析本次运行的逐镜素材策略"
+                f"（{_kf_ctx_err}）") from None
         _commit_manifest = verify_step01_commit_manifest(
             chapter_dir(), _script_for_qa, stage="step02a",
-            expected_chapter=scope["chapter"])
+            expected_chapter=scope["chapter"],
+            kf_consuming_context=_kf_consuming_context)
         from shared.publish_txn import check_stale_prior_handoff
         _stale_handoff = check_stale_prior_handoff(chapter_dir(), _commit_manifest)
         if _stale_handoff is not None:

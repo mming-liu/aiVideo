@@ -129,6 +129,31 @@ def _load_optional_step02a_qa_report(anchor: Path) -> dict | None:
     return None
 
 
+def _resolve_kf_consuming_context(script: dict, *, reference_mode: str,
+                                  qa_report: dict | None = None,
+                                  policy_source: str | None = None) -> dict:
+    """Step02b 入口的 K02/A1 消费集合：本次运行**实际会消费中间关键帧**的镜头.
+
+    与运行时逐镜策略解析同源（`resolve_shot_media_policy_detail`）：
+    `--media-policy-source=step02a` 用验收报告 `scope.policies` 逐镜策略，
+    image 模式下 `auto` 还会采用报告的 `recommended_media_policy`。
+    非 image 模式（r2v/text）根本不消费帧 ⇒ 返回空集合，不做 K02 拦截。
+    """
+    empty = {"shots": [], "sources": {}, "policies": {}}
+    if (reference_mode or "").strip().lower() != "image":
+        return empty
+    from shared.quality_gate import QualityGateError
+    from shared.video_media_plan import resolve_effective_kf_consuming_shots
+    try:
+        return resolve_effective_kf_consuming_shots(
+            script, qa_report=qa_report, policy_source=policy_source)
+    except ValueError as exc:
+        raise QualityGateError(
+            f"kf_consuming_policy_invalid: 无法解析本次运行的逐镜素材策略"
+            f"（{exc}）") from None
+
+
+
 def _recommended_policy_reason(qa_report: dict | None, shot_idx: int) -> str:
     if not isinstance(qa_report, dict):
         return ""
@@ -1507,12 +1532,29 @@ def main(options=None, ctx=None):
     with open(script_path, "r", encoding="utf-8") as f:
         script = json.load(f)
 
-    from shared.quality_gate import require_gate, verify_step01_commit_manifest
+    from shared.quality_gate import (QualityGateError, require_gate,
+                                     verify_step01_commit_manifest)
     require_gate(chapter_dir() / "step01_quality.json", script, stage="step01",
                  required_report_type="quality_gate")
+    # A1/K02：按**本次运行实际会消费中间关键帧的镜头集合**判 K02，而不是只看
+    # 全局 VIDEO_MEDIA_POLICY 是否等于 reference。逐镜策略来自 Step02a 验收报告
+    # （`--media-policy-source=step02a` / image 模式的 recommended_media_policy），
+    # 非 image 模式（r2v/text）不消费帧，直接给空集合（不误杀）。
+    # 逐镜策略解析失败（报告缺失 / 覆盖不全）= 输入不可判定 ⇒ 启动即拒（fail-closed），
+    # 按本文件惯例走 SystemExit(2)，不把 QualityGateError 漏成未捕获异常。
+    try:
+        _kf_consuming_context = _resolve_kf_consuming_context(
+            script, reference_mode=REFERENCE_MODE,
+            qa_report=_load_optional_step02a_qa_report(chapter_dir()),
+            policy_source=_policy_source)
+    except QualityGateError as _kf_ctx_exc:
+        print(f"[ERROR] {_kf_ctx_exc}", flush=True)
+        raise SystemExit(2) from None
     # v6.103：三份 step01 产物必须属于同一个提交批次（见 shared/quality_gate）
     _commit_manifest = verify_step01_commit_manifest(
-        chapter_dir(), script, stage="step02b", expected_chapter=scope["chapter"])
+        chapter_dir(), script, stage="step02b", expected_chapter=scope["chapter"],
+        kf_consuming_context=_kf_consuming_context, kf_policy_source=_policy_source)
+
     from shared.publish_txn import check_stale_prior_handoff
     _stale_handoff = check_stale_prior_handoff(chapter_dir(), _commit_manifest)
     if _stale_handoff is not None:

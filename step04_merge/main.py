@@ -910,6 +910,13 @@ def _run_merge(options, attempt, publish_lock=None):
     f" contract={_narr_contract['reason']}"
   )
 
+  # A4（2026-12-04）：本阶段**消耗 Step03 TTS 音轨**（tts_mix）时，Step03 的
+  # 成品验收报告必须 PASS。Step03 已把 signal_qc=critical（全静音/不可解码等）
+  # 判为 FAIL；这里 fail-closed，坏音轨不得静默混入成片。
+  if _AUDIO_MODE == "tts_mix":
+    from shared.quality_gate import require_step03_product_quality
+    require_step03_product_quality(CHAPTER_DIR, script, stage="step04")
+
   # 3. Get target durations (视频模型生成，native 模式直接以视频实际时长为准)
   target_durations = [get_media_duration(c) for c in clips]
   zero_durations = [(i, str(c)) for i, c in enumerate(clips) if target_durations[i] <= 0]

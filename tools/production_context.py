@@ -538,8 +538,9 @@ def build_refreshed_gate(receipt: dict, *, novel_file: "str | None" = None) -> d
     _root, staging, script = staged
     ch = Path(receipt["formal_chapter"])
     quality = recompute_step01_quality(receipt, novel_file=novel_file, staged=staged)
-    from shared.quality_gate import (build_step01_commit_manifest,
-                                     ensure_script_revision, sha1_file)
+    from shared.quality_gate import (ensure_script_revision,
+                                     rebuild_step01_commit_manifest_preserving_contract,
+                                     sha1_file)
     revision = ensure_script_revision(script)
     if quality.get("status") != "PASS" or quality.get("blocking"):
         raise ContextError(
@@ -611,7 +612,8 @@ def build_refreshed_gate(receipt: dict, *, novel_file: "str | None" = None) -> d
         previous_manifest = _json.loads((ch / "step01_commit.json").read_text(encoding="utf-8"))
     except (OSError, _json.JSONDecodeError):
         previous_manifest = {}
-    manifest = build_step01_commit_manifest(
+    manifest = rebuild_step01_commit_manifest_preserving_contract(
+        previous_manifest,
         run_id=str(previous_manifest.get("run_id") or ""),
         created_at=str(previous_manifest.get("created_at") or _now()),
         revision=revision,
@@ -619,6 +621,7 @@ def build_refreshed_gate(receipt: dict, *, novel_file: "str | None" = None) -> d
         rule_version=str(quality.get("rule_version") or ""),
         audit_scope=str(audit.get("audit_scope") or ""),
         chapter_dir=staging,
+        quality=quality,
         status="COMMITTED",
         blocking=[],
         detail="gate refreshed offline (rule-source decoupled); script bytes unchanged",
@@ -696,7 +699,8 @@ def build_shot_patch_gate(receipt: dict, new_script: dict, *, patch_meta: dict,
         else:
             os.environ["OUTPUT_BASE"] = previous_base
 
-    from shared.quality_gate import (build_step01_commit_manifest, ensure_script_revision,
+    from shared.quality_gate import (ensure_script_revision,
+                                     rebuild_step01_commit_manifest_preserving_contract,
                                      require_semantic_gate)
     revision = ensure_script_revision(new_script, force=True)
     if quality.get("status") != "PASS" or quality.get("blocking"):
@@ -745,7 +749,8 @@ def build_shot_patch_gate(receipt: dict, new_script: dict, *, patch_meta: dict,
         previous_manifest = _json.loads((ch / "step01_commit.json").read_text(encoding="utf-8"))
     except (OSError, _json.JSONDecodeError):
         previous_manifest = {}
-    manifest = build_step01_commit_manifest(
+    manifest = rebuild_step01_commit_manifest_preserving_contract(
+        previous_manifest,
         run_id=str(previous_manifest.get("run_id") or ""),
         created_at=_now(),
         revision=revision,
@@ -753,6 +758,7 @@ def build_shot_patch_gate(receipt: dict, new_script: dict, *, patch_meta: dict,
         rule_version=str(quality.get("rule_version") or ""),
         audit_scope=str(audit.get("audit_scope") or ""),
         chapter_dir=staging,
+        quality=quality,
         status="COMMITTED",
         blocking=[],
         detail="single-shot visual patch (zero model sends)",
@@ -1031,7 +1037,8 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
     """把通过台账校验的隔离候选正式采纳到 `receipt` 所指的正式章."""
     import copy
     from shared.json_io import atomic_dump_json
-    from shared.quality_gate import (build_step01_commit_manifest, ensure_script_revision,
+    from shared.quality_gate import (ensure_script_revision,
+                                     rebuild_step01_commit_manifest_preserving_contract,
                                      require_semantic_gate, verify_step01_commit_manifest)
     ch = Path(receipt["formal_chapter"])
     cand = Path(candidate_dir).resolve()
@@ -1065,10 +1072,13 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
         prev_manifest = json.loads((ch / "step01_commit.json").read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError):
         prev_manifest = {}
-    manifest = build_step01_commit_manifest(
-        run_id=str(prev_manifest.get("run_id") or ""), created_at=_now(), revision=revision,
+    manifest = rebuild_step01_commit_manifest_preserving_contract(
+        prev_manifest,
+        run_id=str(prev_manifest.get("run_id") or ""), created_at=_now(),
+        revision=revision,
         rule_source_fingerprint=q_fp, rule_version=str(quality.get("rule_version") or ""),
         audit_scope=str(out_audit.get("audit_scope") or ""), chapter_dir=staging,
+        quality=quality,
         status="COMMITTED", blocking=[], detail="ledger adopt (stage-2 shot ledger)",
         prompt_source_fingerprint=str(prev_manifest.get("prompt_source_fingerprint") or ""),
         audit_status="ok")

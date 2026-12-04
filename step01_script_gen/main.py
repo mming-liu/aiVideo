@@ -380,7 +380,8 @@ def main() -> None:
         # 全部用它；任何一层都不许再算 `now + cap`（`_planning_deadline_at` 只在此处调用）。
         _deadline_monotonic = _mrt._planning_deadline_at()
         # 结构化大纲结果（§7.2）：未启用大纲提取时为 None；失败原因从它读，不再丢成 None。
-        _outline_result = None
+        # A3：前章交接修订号在读取注入 prompt 时冻结，由两条提交入口原样透传。
+        _outline_result, _consumed_prior_handoff_revision = None, ""
         if _mrt.CHARACTER_EXTRACTION_ENABLED or _mrt.SCENE_OBJECT_EXTRACTION_ENABLED or _mrt.OUTLINE_ENABLED:
             _mrt._logger.info("[INFO] 并发预提取 角色/场景物体/大纲（3 路并发）...")
             from step01_script_gen.concurrent_extract import extract_all_concurrent
@@ -398,6 +399,7 @@ def main() -> None:
                 outline_deadline_monotonic=_deadline_monotonic,
                 log_func=_mrt._logger.info,
             )
+            _consumed_prior_handoff_revision = str(pre_results.get("prior_handoff_revision") or "")
             # === 角色：注册到 bank（主流程后段仍可复用） ===
             # `None` = **这次没产出**（调用/解析失败）⇒ **不写库、不报"已保存"**
             # （2026-10-02 日志复核：鉴权失败那轮把 0 条写进库并报成功）。
@@ -527,7 +529,7 @@ def main() -> None:
                           "forbidden_lines": _cached_forbidden,
                           "producer_model": None},
                 audit_model=_mrg._candidate_model_for_audit(),
-                label="缓存命中提交", bind_identity=True)
+                label="缓存命中提交", bind_identity=True, prior_handoff_revision=_consumed_prior_handoff_revision)
             # C1：**两处提交返回走同一个投影**——提交 BLOCK 必须落到运行终局，
             # 缓存路径此前只打了一行 console，metrics/timing 仍报 ok。
             _mrt._project_commit_outcome(_commit_summary)
@@ -1327,7 +1329,7 @@ def main() -> None:
             # v6.129：选稿边界记录的快照自身 revision（见 `_cross_run_best_guard`）
             source_revision=str(_bg_meta.get("selected_revision") or ""),
             source_aliases=dict(_bg_meta.get("selected_revision_aliases") or {}),
-            bind_identity=True)
+            bind_identity=True, prior_handoff_revision=_consumed_prior_handoff_revision)
         # C1：提交结果 → 运行终局（**与缓存命中路径同一投影**）
         _mrt._project_commit_outcome(_commit_summary)
         # C5 修复（08-11）：fps 一致性校验（finalize 之后 timeline 已存在）

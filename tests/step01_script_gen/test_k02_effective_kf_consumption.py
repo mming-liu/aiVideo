@@ -1,0 +1,244 @@
+# -*- coding: utf-8 -*-
+"""A1（K02）：按「本次运行实际消费中间关键帧的镜头集合」判定，而非只看全局 reference.
+
+修复前的短路只看 `VIDEO_MEDIA_POLICY == "reference"`，两类真实运行会被绕过：
+- `auto` 且当前视频模型支持参考图 ⇒ 实际落到 reference；
+- Step02b 按 Step02a 验收逐镜继承 `reference`（`kf_consuming_context` 显式声明）。
+"""
+from __future__ import annotations
+
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+_ROOT = Path(__file__).resolve().parents[2]
+if str(_ROOT) not in sys.path:
+    sys.path.insert(0, str(_ROOT))
+
+
+def _shot(index: int, *, with_kf: bool = True) -> dict:
+    shot = {
+        "index": index,
+        "scene": "照月湾",
+        "location": "照月湾小舟",
+        "main_subject": "杨旭",
+        "prompt": f"中景，镜头{index}杨旭立在船头",
+        "motion_desc": f"0-3秒：杨旭抬手；3-6秒：杨旭转身",
+        "ff_desc": "杨旭立在船头",
+        "lf_desc": "杨旭转身面向船舱",
+        "duration": 6.0,
+        "duration_sec": 6.0,
+        "variation_type": "small",
+        "keyframes": [
+            {"desc": "杨旭抬手", "t_sec": 1.5, "stage": "approach"},
+            {"desc": "杨旭转身", "t_sec": 4.5, "stage": "exit"},
+        ] if with_kf else [],
+    }
+    return shot
+
+
+def _script(shots: list[dict]) -> dict:
+    return {"chapter_index": 1, "fps": 24, "hook": None,
+            "characters": [], "shots": shots}
+
+
+def _write_chapter(tmp_path: Path, *, script: dict, kf_advisory_shots: list,
+                   kf_gate_mode: str = "advisory",
+                   kf_codes_by_shot: dict | None = None) -> Path:
+    from shared import config, quality_gate
+    from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
+
+    ch = tmp_path / "output" / "novel" / "part_01_book" / "chapter_001"
+    ch.mkdir(parents=True, exist_ok=True)
+    revision = quality_gate.ensure_script_revision(script)
+    (ch / "script_result.json").write_text(
+        json.dumps(script, ensure_ascii=False, indent=2), encoding="utf-8")
+    band = config.duration_band()
+    codes = kf_codes_by_shot if kf_codes_by_shot is not None else {
+        str(s): "kf_segment_missing" for s in kf_advisory_shots}
+    advisory = [
+        {"code": code, "severity": "advisory", "shot_id": int(sid),
+         "message": f"镜头{sid} 中间关键帧问题"}
+        for sid, code in codes.items()
+    ]
+    quality = {
+        "status": "PASS",
+        "report_type": "quality_gate",
+        "blocking": False,
+        "hard_count": 0,
+        "visual_risk_count": 0,
+        "advisory_count": len(advisory),
+        "video_advisory_count": 0,
+        "hard": [],
+        "visual_risk": [],
+        "advisory": advisory,
+        "video_advisory": [],
+        "blocking_categories": [],
+        "checker_failed": False,
+        "rule_version": quality_gate.QUALITY_RULE_VERSION,
+        "rule_source_fingerprint": RULE_SOURCE_FINGERPRINT,
+        "duration_band": band,
+        "script_revision": revision,
+    }
+    (ch / "step01_quality.json").write_text(
+        json.dumps(quality, ensure_ascii=False, indent=2), encoding="utf-8")
+    (ch / "step01_audit.json").write_text(json.dumps({
+        "status": "ok",
+        "input_revision": revision,
+        "rule_source_fingerprint": RULE_SOURCE_FINGERPRINT,
+        "audit_scope": "final_after_deterministic_fixes",
+        "duration_band": band,
+        "issues": [],
+    }, ensure_ascii=False, indent=2), encoding="utf-8")
+    manifest = quality_gate.build_step01_commit_manifest(
+        run_id="run-a1",
+        created_at="2026-12-04T21:00:00+08:00",
+        revision=revision,
+        rule_source_fingerprint=RULE_SOURCE_FINGERPRINT,
+        rule_version=quality_gate.QUALITY_RULE_VERSION,
+        audit_scope="final_after_deterministic_fixes",
+        chapter_dir=ch,
+        status="COMMITTED",
+        kf_gate_mode=kf_gate_mode,
+        kf_advisory_shots=kf_advisory_shots,
+    )
+    quality_gate.write_step01_commit_manifest(ch, manifest)
+    return ch
+
+
+# ---------------------------------------------------------------------------
+# 1) 单源解析：哪些镜头**实际**会被下游消费 kf
+# ---------------------------------------------------------------------------
+def test_resolve_consuming_shots_global_reference(monkeypatch):
+    from shared.video_media_plan import resolve_effective_kf_consuming_shots
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "reference")
+    monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
+    resolved = resolve_effective_kf_consuming_shots(
+        _script([_shot(1), _shot(2, with_kf=False)]))
+    assert resolved["shots"] == [1]
+    assert resolved["sources"] == {1: "global_reference"}
+
+
+def test_resolve_consuming_shots_auto_depends_on_model_capability(monkeypatch):
+    import shared.video_media_plan as vmp
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
+    script = _script([_shot(1), _shot(2, with_kf=False)])
+
+    monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: True)
+    resolved = vmp.resolve_effective_kf_consuming_shots(script)
+    assert resolved["shots"] == [1]
+    assert resolved["sources"] == {1: "auto_resolved_reference"}
+
+    monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: False)
+    assert vmp.resolve_effective_kf_consuming_shots(script)["shots"] == []
+
+
+def test_resolve_consuming_shots_first_last_ignores_keyframes(monkeypatch):
+    from shared.video_media_plan import resolve_effective_kf_consuming_shots
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "first_last")
+    monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
+    assert resolve_effective_kf_consuming_shots(_script([_shot(1)]))["shots"] == []
+
+
+def test_resolve_consuming_shots_step02a_per_shot_reference(monkeypatch):
+    from shared.video_media_plan import resolve_effective_kf_consuming_shots
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    qa_report = {"scope": {"policies": {"1": "reference", "2": "first_last"}}}
+    resolved = resolve_effective_kf_consuming_shots(
+        _script([_shot(1), _shot(2)]), qa_report=qa_report,
+        policy_source="step02a")
+    assert resolved["shots"] == [1]
+    assert resolved["sources"] == {1: "per_shot_reference"}
+    assert resolved["policies"] == {1: "reference", 2: "first_last"}
+
+
+# ---------------------------------------------------------------------------
+# 2) 门禁：真实入口（Step02a/02b 共用的 verify_step01_commit_manifest）
+# ---------------------------------------------------------------------------
+def test_auto_resolved_reference_blocks_advisory_kf_issue(monkeypatch, tmp_path):
+    import shared.video_media_plan as vmp
+    from shared.quality_gate import QualityGateError, verify_step01_commit_manifest
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
+    monkeypatch.delenv("STEP01_KF_GATE_MODE", raising=False)
+    monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: True)
+
+    script = _script([_shot(5), _shot(6)])
+    ch = _write_chapter(tmp_path, script=script, kf_advisory_shots=[5])
+
+    for stage in ("step02a", "step02b"):
+        with pytest.raises(QualityGateError) as exc_info:
+            verify_step01_commit_manifest(ch, script, stage=stage)
+        msg = str(exc_info.value)
+        assert "kf_gate_mode_mismatch" in msg
+        assert "实际落到 reference" in msg
+        assert "5" in msg
+        assert "6" not in msg.split("受影响镜头")[1]
+
+
+def test_auto_without_model_capability_does_not_block(monkeypatch, tmp_path):
+    import shared.video_media_plan as vmp
+    from shared.quality_gate import verify_step01_commit_manifest
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
+    monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: False)
+
+    script = _script([_shot(5)])
+    ch = _write_chapter(tmp_path, script=script, kf_advisory_shots=[5])
+    manifest = verify_step01_commit_manifest(ch, script, stage="step02b")
+    assert manifest["kf_gate_mode"] == "advisory"
+
+
+def test_per_shot_reference_override_blocks(monkeypatch, tmp_path):
+    from shared.quality_gate import QualityGateError, verify_step01_commit_manifest
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "first_last")
+    monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
+    script = _script([_shot(3), _shot(4)])
+    ch = _write_chapter(tmp_path, script=script, kf_advisory_shots=[3])
+
+    with pytest.raises(QualityGateError) as exc_info:
+        verify_step01_commit_manifest(
+            ch, script, stage="step02b",
+            kf_consuming_context={
+                "shots": [3], "sources": {3: "per_shot_reference"},
+                "policies": {3: "reference", 4: "first_last"}})
+    msg = str(exc_info.value)
+    assert "逐镜策略 reference" in msg
+    assert "3" in msg
+
+
+def test_empty_consuming_context_skips_gate(monkeypatch, tmp_path):
+    from shared.quality_gate import verify_step01_commit_manifest
+
+    monkeypatch.delenv("VIDEO_MEDIA_POLICY", raising=False)
+    script = _script([_shot(5)])
+    ch = _write_chapter(tmp_path, script=script, kf_advisory_shots=[5])
+    manifest = verify_step01_commit_manifest(
+        ch, script, stage="step02b",
+        kf_consuming_context={"shots": [], "sources": {}, "policies": {}})
+    assert manifest["status"] == "COMMITTED"
+
+
+def test_consuming_shots_without_intersection_does_not_block(monkeypatch, tmp_path):
+    """kf 问题落在**本次不消费**的镜头上时不误杀（A1 的精确性收益）."""
+    from shared.quality_gate import verify_step01_commit_manifest
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "reference")
+    script = _script([_shot(1), _shot(2)])
+    ch = _write_chapter(tmp_path, script=script, kf_advisory_shots=[2])
+    manifest = verify_step01_commit_manifest(
+        ch, script, stage="step02b",
+        kf_consuming_context={
+            "shots": [1], "sources": {1: "per_shot_reference"},
+            "policies": {1: "reference", 2: "first_last"}})
+    assert manifest["status"] == "COMMITTED"

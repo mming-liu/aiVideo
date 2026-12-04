@@ -712,13 +712,19 @@ def build_step01_commit_manifest(*, run_id: str, created_at: str, revision: str,
                                  prompt_source_fingerprint: str = "",
                                  audit_status: str = "",
                                  kf_gate_mode: str | None = None,
-                                 kf_advisory_shots: list | None = None) -> dict:
+                                 kf_advisory_shots: list | None = None,
+                                 prior_handoff_revision: str = "") -> dict:
     """构造 commit manifest；`status=COMMITTED` 时才带三份产物的摘要.
 
     `prompt_source_fingerprint`（v6.112）是**诊断字段**：记录本批产物出自哪一版
     生成/修复提示词与大纲预算。它**不参与**任何准入或复用判定——改提示词改变的
     是稿件内容，内容变化已由 `script_revision` 覆盖；只有
     `rule_source_fingerprint` 才决定旧报告是否仍然有效。
+
+    `prior_handoff_revision`（A3，2026-12-04）：本章 Step01 **实际消费**的前章
+    交接修订号；由入口在读取交接注入 prompt 时冻结后透传，commit 阶段不再重新
+    读盘。离线重签/补丁/采纳路径必须原样继承（见
+    `rebuild_step01_commit_manifest_preserving_contract`）。
     """
     from shared.video_media_plan import active_kf_gate_mode
 
@@ -728,6 +734,7 @@ def build_step01_commit_manifest(*, run_id: str, created_at: str, revision: str,
         else active_kf_gate_mode()
     )
     resolved_kf_shots = _normalize_kf_shot_ids(kf_advisory_shots or [])
+    resolved_prior_rev = str(prior_handoff_revision or "").strip()
     payload = {
         "manifest_version": STEP01_MANIFEST_VERSION,
         "duration_band": duration_band(),
@@ -742,6 +749,7 @@ def build_step01_commit_manifest(*, run_id: str, created_at: str, revision: str,
         "kf_gate_mode": resolved_kf_mode,
         "kf_advisory_shots": resolved_kf_shots,
         "blocking_count": len(blocking or []),
+
         # v6.143（P6）：清单截断与否**显式声明**——此前读者只能靠「正好 20 条」
         # 猜是否被截断（36 条的 run 也只看到 20 条）。
         "blocking_truncated": len(blocking or []) > 20,
@@ -754,6 +762,9 @@ def build_step01_commit_manifest(*, run_id: str, created_at: str, revision: str,
         "detail": detail,
         "artifacts": {},
     }
+    # A3：只有**真的消费**了前章交接才写该键（首章/无事实交接保持既有形状）。
+    if resolved_prior_rev:
+        payload["prior_handoff_revision"] = resolved_prior_rev
     if status == "COMMITTED":
         for name in STEP01_ARTIFACT_FILES:
             path = Path(chapter_dir) / name
@@ -769,6 +780,66 @@ def build_step01_commit_manifest(*, run_id: str, created_at: str, revision: str,
             payload["artifacts"]["chapter_outline.cache.json"] = {
                 "sha1": sha1_file(cache), "bytes": cache.stat().st_size}
     return payload
+
+
+def rebuild_step01_commit_manifest_preserving_contract(
+    prev_manifest: "dict | None", *, run_id: str, created_at: str, revision: str,
+    rule_source_fingerprint: str, rule_version: str, audit_scope: str,
+    chapter_dir: Path, quality: "dict | None" = None,
+    status: str = "COMMITTED", blocking: "list | None" = None, detail: str = "",
+    prompt_source_fingerprint: str = "", audit_status: str = "",
+    kf_gate_mode: "str | None" = None) -> dict:
+    """离线重签/单镜补丁/台账采纳的 manifest：**保留上一版的保护字段合同**.
+
+    A3（2026-12-04）根因：这三条入口此前都直接调 `build_step01_commit_manifest()`，
+    而它缺省会取当前进程的 `active_kf_gate_mode()` 与空 `kf_advisory_shots=[]`。
+    于是在 `VIDEO_MEDIA_POLICY=reference`（或显式 strict）环境下对一份历史
+    `advisory` 稿做离线重签，会把：
+
+    * `prior_handoff_revision` 丢掉（跨章交接修订号归空，`check_stale_prior_handoff`
+      再也检不出前章已改动）；
+    * `kf_gate_mode` 从 `advisory` 洗白成 `strict`、`kf_advisory_shots` 清空
+      （下游 K02 因此放行——旧 advisory 稿的未闭合关键帧问题被静默掩盖）。
+
+    本函数把三个字段按「宁可更严、不可洗白」的规则重建：
+
+    - `prior_handoff_revision`：无条件继承 `prev_manifest` 的非空值；
+    - `kf_gate_mode`：优先显式参数，其次继承 `prev_manifest`；**只要本次待落盘
+      `quality` 仍带未闭合 kf 问题或继承到非空 `kf_advisory_shots`，就绝不写
+      `strict`**（调用方未对新稿做完整 strict 级关键帧重验时，只能保持 advisory）；
+    - `kf_advisory_shots`：基于当前 `quality` 重新 `collect_kf_gated_issues`，
+      并与 `prev_manifest` 的清单**取并集**（只增不减，避免历史条目被悄悄清空）。
+
+    ⚠️ 调用方负责证明「新稿已通过完整重验」——本函数不凭当前进程 env 自动升级。
+    """
+    from shared.video_media_plan import active_kf_gate_mode
+
+    prev = prev_manifest if isinstance(prev_manifest, dict) else {}
+    quality_report = quality if isinstance(quality, dict) else {}
+    from_quality, quality_has_kf = collect_kf_gated_issues(quality_report)
+    prev_shots = _normalize_kf_shot_ids(prev.get("kf_advisory_shots") or [])
+    resolved_shots = _normalize_kf_shot_ids([*prev_shots, *from_quality])
+    prev_mode = str(prev.get("kf_gate_mode") or "").strip().lower()
+    if kf_gate_mode is not None:
+        resolved_mode = str(kf_gate_mode).strip().lower()
+    elif prev_mode:
+        resolved_mode = prev_mode
+    else:
+        # 没有历史合同（旧章）才退回当前 env；不是"升级"路径。
+        resolved_mode = str(active_kf_gate_mode()).strip().lower()
+    if resolved_mode == "strict" and (resolved_shots or quality_has_kf):
+        # 仍有未闭合 kf 问题却要写 strict = 洗白，必须降回 advisory。
+        resolved_mode = "advisory"
+    return build_step01_commit_manifest(
+        run_id=run_id, created_at=created_at, revision=revision,
+        rule_source_fingerprint=rule_source_fingerprint,
+        rule_version=rule_version, audit_scope=audit_scope,
+        chapter_dir=chapter_dir, status=status, blocking=blocking,
+        detail=detail, prompt_source_fingerprint=prompt_source_fingerprint,
+        audit_status=audit_status, kf_gate_mode=resolved_mode,
+        kf_advisory_shots=resolved_shots,
+        prior_handoff_revision=str(prev.get("prior_handoff_revision") or ""),
+    )
 
 
 def write_step01_commit_manifest(chapter_dir: Path, manifest: dict) -> Path:
@@ -867,7 +938,10 @@ def _verify_chapter_identity(chapter_dir: Path, script: dict, stage: str,
 
 def verify_step01_commit_manifest(chapter_dir: Path, script: dict,
                                   *, stage: str = "step01",
-                                  expected_chapter: "int | None" = None) -> dict:
+                                  expected_chapter: "int | None" = None,
+                                  kf_consuming_context: "dict | None" = None,
+                                  kf_qa_report: "dict | None" = None,
+                                  kf_policy_source: "str | None" = None) -> dict:
     """核对三份正式产物与 `step01_commit.json` 的 revision 与摘要.
 
     失败一律抛 `QualityGateError`（fail-closed）：manifest 缺失、状态不是
@@ -876,6 +950,12 @@ def verify_step01_commit_manifest(chapter_dir: Path, script: dict,
     **请求方**显式传入（阶段入口传本次生效的章号），不在此处读 env：
     工具（如联系表 / prompt 基线）允许按 `--chapter` 检查任意章目录，
     用 env 比对会把它们的合法调用判成错章。
+
+    Step02a/02b 还会执行 K02：本次运行**实际会消费中间关键帧**时，带未闭合
+    `kf_*` 的 advisory 稿必须拒收。`kf_consuming_context` 由阶段入口用
+    `shared.video_media_plan.resolve_effective_kf_consuming_shots()` 算好后传入
+    （含逐镜策略/Step02a 推荐策略/实际模式）；缺省则按当前 env 策略 + 脚本
+    规划的 `keyframes` 自行解析（工具与旧调用方行为保守不变）。
     """
     _verify_chapter_identity(Path(chapter_dir), script, stage, expected_chapter)
     path = Path(chapter_dir) / STEP01_COMMIT_FILENAME
@@ -946,40 +1026,111 @@ def verify_step01_commit_manifest(chapter_dir: Path, script: dict,
                 raise QualityGateError(
                     f"{stage} adoption receipt chapter mismatch: "
                     f"expected={expected_chapter} adoption={ad_ch}")
-    _verify_kf_consumption_gate(Path(chapter_dir), manifest, stage)
+    _verify_kf_consumption_gate(
+        Path(chapter_dir), manifest, stage, script=script,
+        kf_consuming_context=kf_consuming_context,
+        qa_report=kf_qa_report, policy_source=kf_policy_source)
     return manifest
 
 
-def _verify_kf_consumption_gate(chapter_dir: Path, manifest: dict, stage: str) -> None:
-    """K02：下游以 `VIDEO_MEDIA_POLICY=reference` 消费时，拦下带未闭合 `kf_*` 的 `advisory` 稿（fail-closed）."""
+def _kf_consuming_context(
+    script: "dict | None", *,
+    kf_consuming_context: "dict | None",
+    qa_report: "dict | None",
+    policy_source: "str | None",
+) -> "tuple[set | None, str]":
+    """解析「本次运行实际消费中间关键帧的镜头集合」与错误文案（K02/A1 单源）.
+
+    Returns:
+        `(consuming_set, note)`；`consuming_set is None` 表示旧调用方缺脚本上下文
+        （只能按全局 `VIDEO_MEDIA_POLICY=reference` 粗判，保持 fail-closed）。
+    """
+    from shared.video_media_plan import (active_media_policy,
+                                         describe_kf_consuming_sources,
+                                         resolve_effective_kf_consuming_shots)
+
+    if isinstance(kf_consuming_context, dict):
+        shots = kf_consuming_context.get("shots") or []
+        note = describe_kf_consuming_sources(kf_consuming_context.get("sources"))
+        return set(_normalize_kf_shot_ids(shots)), note
+    if kf_consuming_context is not None:
+        return set(_normalize_kf_shot_ids(kf_consuming_context)), \
+            "本次运行将消费中间关键帧（调用方显式声明）"
+    if not isinstance(script, dict) or not script:
+        if active_media_policy() != "reference":
+            return set(), ""
+        return None, "VIDEO_MEDIA_POLICY=reference（全局策略）"
+    try:
+        resolved = resolve_effective_kf_consuming_shots(
+            script, qa_report=qa_report, policy_source=policy_source)
+    except ValueError as exc:
+        raise QualityGateError(
+            f"kf_consuming_policy_invalid: 无法解析本次运行的逐镜素材策略（{exc}）") from exc
+    return set(_normalize_kf_shot_ids(resolved.get("shots"))), \
+        describe_kf_consuming_sources(resolved.get("sources"))
+
+
+def _verify_kf_consumption_gate(chapter_dir: Path, manifest: dict, stage: str, *,
+                                script: "dict | None" = None,
+                                kf_consuming_context: "dict | set | list | None" = None,
+                                qa_report: "dict | None" = None,
+                                policy_source: "str | None" = None) -> None:
+    """K02/A1：下游**实际会消费中间关键帧**时，拦下带未闭合 `kf_*` 的 `advisory` 稿（fail-closed）.
+
+    修复前的粗粒度短路只看「全局 `VIDEO_MEDIA_POLICY` 是否等于 `reference`」：
+    `auto` 实际落到 reference（模型支持参考图 + 镜头有中间帧）或 Step02b 按
+    Step02a 验收逐镜继承 reference 时都会被绕过。现在按**消费镜头集合**判定：
+
+    - 本次运行不消费任何镜头的 keyframes ⇒ 不拦（首尾帧主线下 advisory 是
+      合法记录，即使本章还有别处的 kf 降级也不误杀）；
+    - 消费集合非空且 `kf_gate_mode == "strict"` ⇒ 放行（strict 稿无未闭合项）；
+    - 否则，只有**未闭合 kf 问题与消费镜头有交集**（或存在无法归属镜头的
+      kf 问题）才硬拦，并在文案里写明触发来源（全局 reference / auto 实际
+      落到 reference / 逐镜 reference 覆写）。
+    """
     if stage not in ("step02a", "step02b"):
         return
-    from shared.video_media_plan import active_media_policy
-
-    if active_media_policy() != "reference":
+    consuming, note = _kf_consuming_context(
+        script, kf_consuming_context=kf_consuming_context,
+        qa_report=qa_report, policy_source=policy_source)
+    if consuming is not None and not consuming:
         return
+
     kf_mode = str(manifest.get("kf_gate_mode") or "").strip().lower()
-    if kf_mode == "strict":
+    invalid_mode = kf_mode not in ("", "advisory", "strict")
+    if kf_mode == "strict" and not invalid_mode:
         return
     manifest_shots = _normalize_kf_shot_ids(manifest.get("kf_advisory_shots") or [])
     quality_path = chapter_dir / "step01_quality.json"
     if not quality_path.exists():
         raise QualityGateError(
-            f"kf_gate_mode_mismatch: {stage} 运行在 VIDEO_MEDIA_POLICY=reference 模式，"
+            f"kf_gate_mode_mismatch: {stage} 本次运行将消费中间关键帧（{note}），"
             "但缺失 step01_quality.json 无法核验中间关键帧状态"
         )
     quality = load_gate(quality_path)
     quality_shots, quality_has_kf = collect_kf_gated_issues(quality)
     all_shots = _normalize_kf_shot_ids([*manifest_shots, *quality_shots])
-    invalid_mode = kf_mode not in ("", "advisory", "strict")
-    if invalid_mode or all_shots or quality_has_kf:
-        shots_label = ", ".join(str(s) for s in all_shots) if all_shots else "未标注镜头"
+    if consuming is None:
+        affected = list(all_shots)
+        unattributable = bool(quality_has_kf and not quality_shots)
+    else:
+        affected = [s for s in all_shots if s in set(consuming)]
+        unattributable = bool(quality_has_kf and not quality_shots)
+    if not invalid_mode and not affected and not unattributable:
+        return
+    if invalid_mode:
         raise QualityGateError(
-            f"kf_gate_mode_mismatch: {stage} 运行在 VIDEO_MEDIA_POLICY=reference 模式，"
-            f"但 step01_commit.json 记录 kf_gate_mode={kf_mode or 'missing'!r} 且存在未闭合的中间关键帧问题"
-            f"（受影响镜头：[{shots_label}]）。请在 VIDEO_MEDIA_POLICY=reference 下"
-            "定向补修上述镜头 keyframes 并重签 step01_commit.json（无需推倒整章）。"
+            f"kf_gate_mode_mismatch: {stage} 本次运行将消费中间关键帧（{note}），"
+            f"但 step01_commit.json 的 kf_gate_mode={kf_mode!r} 非法"
+            "（合法值：strict / advisory）。请重签 step01_commit.json。"
         )
+    shots_label = ", ".join(str(s) for s in affected) if affected else "未标注镜头"
+    raise QualityGateError(
+        f"kf_gate_mode_mismatch: {stage} 本次运行将消费中间关键帧（{note}），"
+        f"但 step01_commit.json 记录 kf_gate_mode={kf_mode or 'missing'!r} 且存在未闭合的中间关键帧问题"
+        f"（受影响镜头：[{shots_label}]）。请在消费关键帧的模式下"
+        "定向补修上述镜头 keyframes 并重签 step01_commit.json（无需推倒整章）。"
+    )
 
 
 def require_step01_upstream(chapter_dir: Path, script: "dict | None" = None,
@@ -1013,6 +1164,26 @@ def require_step01_upstream(chapter_dir: Path, script: "dict | None" = None,
                           script, stage=stage)
     return verify_step01_commit_manifest(ch, script, stage=stage,
                                          expected_chapter=expected_chapter)
+
+
+def require_step03_product_quality(chapter_dir: Path, script: dict, *,
+                                   stage: str = "step04") -> "dict | None":
+    """A4（2026-12-04）：**消耗 Step03 音轨的下游**必须核 `step03_quality.json`.
+
+    Step03 成品验收在 `signal_qc=critical`（全静音/不可解码/无音频流/零时长，
+    以及 `TTS_SIGNAL_QC_ENFORCE=1` 升级的削波/首尾死寂）或必需音轨缺失时写
+    `status=FAIL`。若下游（Step04 tts_mix 合并）不读它，坏音轨仍可静默混入成片。
+
+    - 文件不存在（该章没跑过 Step03 / 非 TTS 模式）：返回 ``None``，保持旧行为；
+    - 存在但 `status != PASS`（或 blocking）：抛 `QualityGateError`，fail-closed。
+
+    与 `require_gate` 同口径（revision / status / blocking 全部核对），不另造判据。
+    """
+    path = Path(chapter_dir) / "step03_quality.json"
+    if not path.is_file():
+        return None
+    return require_gate(path, script, stage=stage,
+                        required_report_type="product_acceptance")
 
 
 def require_gate(report_path: Path, script: dict, *, stage: str,

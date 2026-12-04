@@ -120,6 +120,11 @@ def _env_flag(name: str) -> bool:
     return (os.getenv(name) or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
+def enforce_enabled() -> bool:
+    """影子判据是否升级为 critical（``TTS_SIGNAL_QC_ENFORCE=1``，A4 单源读取）."""
+    return _env_flag(ENV_ENFORCE)
+
+
 def _effective_config() -> tuple[dict, list]:
     """生效阈值（默认值来自计划 §Q03；env 覆盖）与配置告警 note.
 
@@ -291,7 +296,7 @@ def unavailable_record(audio_path: Path | str, *, code: str = "probe_failed",
     else:
         notes = []
     record = _new_record(Path(audio_path), thresholds=thresholds,
-                         enforce=_env_flag(ENV_ENFORCE) if enforce is None else bool(enforce))
+                         enforce=enforce_enabled() if enforce is None else bool(enforce))
     record["notes"].extend(notes)
     return _finish_unavailable(record, code, message or "信号体检未执行")
 
@@ -526,5 +531,5 @@ __all__ = [
     "ISSUE_AUDIO_UNDECODABLE", "ISSUE_AUDIO_STREAM_MISSING",
     "ISSUE_AUDIO_CLIPPING", "ISSUE_AUDIO_LEADING_SILENCE",
     "ISSUE_AUDIO_TRAILING_SILENCE", "SHADOW_CODES", "ENV_ENFORCE",
-    "probe_audio_signal", "unavailable_record",
+    "probe_audio_signal", "unavailable_record", "enforce_enabled",
 ]

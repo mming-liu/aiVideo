@@ -111,7 +111,8 @@ def _write_committed_chapter(tmp_path: Path, *, chapter: int = 1,
                              quality_payload: dict | None = None,
                              kf_gate_mode: str | None = None,
                              kf_advisory_shots: list | None = None,
-                             omit_manifest_kf_fields: bool = False) -> tuple[Path, dict]:
+                             omit_manifest_kf_fields: bool = False,
+                             shots: list | None = None) -> tuple[Path, dict]:
     from shared import config, quality_gate
     from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
 
@@ -122,7 +123,7 @@ def _write_committed_chapter(tmp_path: Path, *, chapter: int = 1,
         "fps": 24,
         "hook": None,
         "characters": [],
-        "shots": [_base_shot(1)],
+        "shots": shots if shots is not None else [_base_shot(1)],
     }
     revision = quality_gate.ensure_script_revision(script)
     (ch / "script_result.json").write_text(
@@ -371,6 +372,7 @@ def test_reference_downstream_blocks_advisory_manifest_with_unclosed_kf(monkeypa
         quality_payload=quality_payload,
         kf_gate_mode="advisory",
         kf_advisory_shots=[5, 12],
+        shots=[_base_shot(5), _base_shot(12)],
     )
 
     monkeypatch.setenv("VIDEO_MEDIA_POLICY", "reference")
@@ -413,6 +415,7 @@ def test_reference_downstream_blocks_legacy_manifest_missing_kf_mode_when_qualit
         chapter=1,
         quality_payload=quality_payload,
         omit_manifest_kf_fields=True,
+        shots=[_base_shot(7)],
     )
 
     monkeypatch.setenv("VIDEO_MEDIA_POLICY", "reference")

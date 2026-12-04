@@ -247,17 +247,34 @@ def _duration_audit_dir(candidate_root, chapter_dir=None):
 
 
 def _attach_signal_qc(audit: dict, rows: list[dict]) -> dict:
-    """Q03：给审计里**已存在音频**的单元行挂只读信号体检 `signal_qc`.
+    """Q03/A4：给审计里**已存在音频**的单元行挂只读信号体检 `signal_qc`.
 
     只读行内 ``audio_path``（候选 attempt / 桩产物 / 正式产物同口径）；探测异常按
     ``unavailable`` 记账并继续，绝不阻断审计写出与既有判定，也不吞成 ``ok``。
-    返回 ``{status: 单元数}`` 计数，供调用方日志汇总。
-    """
-    from step03_tts_audio.audio_signal_qc import probe_audio_signal, unavailable_record
 
+    Returns:
+        结构化汇总（供 `step03_quality.json` 成品验收消费）::
+
+            {"counts": {status: n},
+             "enforce": bool,                      # TTS_SIGNAL_QC_ENFORCE
+             "files": [{"unit_id", "audio_path", "status",
+                        "codes", "issues"}],
+             "critical_files": [file...],          # status == critical
+             "warning_files": [file...],
+             "unavailable_files": [file...],
+             "issues_by_file": {audio_path: [issue...]}}
+    """
+    from step03_tts_audio.audio_signal_qc import (STATUS_CRITICAL, STATUS_UNAVAILABLE,
+                                                  STATUS_WARNING, enforce_enabled,
+                                                  probe_audio_signal,
+                                                  unavailable_record)
+
+    enforce = enforce_enabled()
     units = {str(u.get("unit_id")): u for u in (audit.get("units") or [])
              if isinstance(u, dict)}
     counts: dict[str, int] = {}
+    files: list[dict] = []
+    issue_index: dict[str, list] = {}
     for row in rows or []:
         path_text = str(row.get("audio_path") or "")
         unit = units.get(str(row.get("unit_id")))
@@ -274,9 +291,28 @@ def _attach_signal_qc(audit: dict, rows: list[dict]) -> dict:
                 path, code="probe_exception",
                 message="%s: %s" % (type(exc).__name__, str(exc)[:300]))
         unit["signal_qc"] = record
-        status = str(record.get("status") or "unavailable")
+        status = str(record.get("status") or STATUS_UNAVAILABLE)
         counts[status] = counts.get(status, 0) + 1
-    return counts
+        entry = {
+            "unit_id": str(row.get("unit_id")),
+            "audio_path": path_text,
+            "status": status,
+            "codes": [str(c) for c in (record.get("codes") or [])],
+            "issues": list(record.get("issues") or []),
+        }
+        files.append(entry)
+        if entry["issues"]:
+            issue_index[path_text] = entry["issues"]
+    return {
+        "schema": "step03.signal_qc_summary/1",
+        "counts": dict(sorted(counts.items())),
+        "enforce": bool(enforce),
+        "files": files,
+        "critical_files": [f for f in files if f["status"] == STATUS_CRITICAL],
+        "warning_files": [f for f in files if f["status"] == STATUS_WARNING],
+        "unavailable_files": [f for f in files if f["status"] == STATUS_UNAVAILABLE],
+        "issues_by_file": issue_index,
+    }
 
 
 def _write_duration_audit(*, script: dict, gen_script: dict, plan: dict | None,
@@ -391,10 +427,14 @@ def _write_duration_audit(*, script: dict, gen_script: dict, plan: dict | None,
                                  script_revision=revision, audio_mode=audio_mode,
                                  provider=provider)
     try:
-        signal_counts = _attach_signal_qc(audit, rows)
+        signal_qc = _attach_signal_qc(audit, rows)
     except Exception as _signal_exc:  # noqa: BLE001 - 审计合同优先，体检失败只记账
-        signal_counts = {}
+        signal_qc = {}
         _logger.warn("[WARN] signal_qc 挂载失败（审计继续写出）: %s" % _signal_exc)
+    if signal_qc:
+        # A4：汇总随审计一起交还调用方，供 step03_quality.json 成品验收消费
+        # （`_attach_signal_qc` 已把逐单元记录挂在 `audit.units[*].signal_qc`）。
+        audit["signal_qc"] = signal_qc
     target = Path(target_dir) / "step03_duration_audit.json"
     target.parent.mkdir(parents=True, exist_ok=True)
     atomic_dump_json(target, audit, ensure_ascii=False, indent=2)
@@ -413,8 +453,9 @@ def _write_duration_audit(*, script: dict, gen_script: dict, plan: dict | None,
             % (len(audit["speech_overflow"]),
                [r.get("voice_ref") or r.get("unit_id")
                 for r in audit["speech_overflow"]]))
-    if signal_counts:
-        _logger.info("[STEP03-SIGNAL] signal_qc=%s" % signal_counts)
+    if signal_qc:
+        _logger.info("[STEP03-SIGNAL] signal_qc=%s enforce=%s"
+                     % (signal_qc.get("counts"), bool(signal_qc.get("enforce"))))
     return audit
 
 
@@ -455,16 +496,24 @@ def _write_voice_state(*, script: dict, scope: dict, revision: str,
     return state, target
 
 
-def _write_step03_quality(script: dict, required: list, narr_entries: list) -> dict:
+def _write_step03_quality(script: dict, required: list, narr_entries: list, *,
+                          signal_qc: "dict | None" = None) -> dict:
     """写出 step03 成品验收报告（S18-2：与 step02a/02b 的 product_acceptance 同构）.
 
     只核**必须有音轨**的单元：有台词的镜头（对白轨）+ 计划里的每条图外旁白。
     没有台词的纯画面镜头不产出对白音轨，不能据此判 BLOCK。
+
+    A4（2026-12-04）：`signal_qc`（`_attach_signal_qc` 的结构化汇总）接入成品
+    验收——凡命中 **critical**（全静音、不可解码、无音频流、零时长，以及
+    `TTS_SIGNAL_QC_ENFORCE=1` 下升级的削波/首尾死寂）的音轨，直接记
+    `failed_signal_qc` 并把整体 `status` 判为 **FAIL**（`product_acceptance`
+    不得再是 PASS）；仅 `warning`（未 enforce）保持影子告警，不阻断 PASS。
     """
     import hashlib
     from shared.json_io import atomic_dump_json
     from shared.quality_gate import attach_gate_metadata
     from step01_script_gen.quality_issues import RULE_VERSION
+    from step03_tts_audio.audio_signal_qc import STATUS_CRITICAL
 
     def _sha1(path: Path) -> str:
         h = hashlib.sha1()
@@ -472,6 +521,12 @@ def _write_step03_quality(script: dict, required: list, narr_entries: list) -> d
             for chunk in iter(lambda: fh.read(1 << 20), b""):
                 h.update(chunk)
         return h.hexdigest()
+
+    signal_qc = signal_qc if isinstance(signal_qc, dict) else {}
+    _signal_by_path = {
+        str(item.get("audio_path") or ""): item
+        for item in (signal_qc.get("files") or []) if isinstance(item, dict)
+    }
 
     outputs: dict = {}
     missing: list = []
@@ -489,13 +544,36 @@ def _write_step03_quality(script: dict, required: list, narr_entries: list) -> d
             outputs["N%d" % index] = {"path": str(path), "sha1": _sha1(path)}
         else:
             missing.append(f"narration N{index}: missing audio")
+
+    # 同一条音轨可能在 outputs 里出现多次（极少）；按 output key 去重记录问题。
+    failed_signal_qc: list = []
+    for output_key, item in outputs.items():
+        record = _signal_by_path.get(str(item.get("path") or ""))
+        if not isinstance(record, dict):
+            continue
+        if str(record.get("status") or "") != STATUS_CRITICAL:
+            continue
+        failed_signal_qc.append({
+            "output": output_key,
+            "unit_id": str(record.get("unit_id") or ""),
+            "path": str(record.get("audio_path") or item.get("path") or ""),
+            "codes": [str(c) for c in (record.get("codes") or [])],
+            "issues": list(record.get("issues") or []),
+        })
     payload = {
         "source": "step03.product_acceptance",
         "report_type": "product_acceptance",
         "rule_version": RULE_VERSION,
-        "status": "BLOCK" if missing else "PASS",
-        "blocking": bool(missing),
+        "status": "FAIL" if (missing or failed_signal_qc) else "PASS",
+        "blocking": bool(missing or failed_signal_qc),
+        "passed": not bool(missing or failed_signal_qc),
         "missing": missing,
+        "failed_signal_qc": failed_signal_qc,
+        # A4：signal_qc 汇总显式落盘（critical 文件清单 / 每文件问题 / 生效 enforce）
+        "signal_qc_summary": dict(signal_qc.get("counts") or {}),
+        "signal_qc_critical": [
+            str(item.get("audio_path") or "") for item in failed_signal_qc],
+        "signal_qc_enforce": bool(signal_qc.get("enforce")),
         "outputs": outputs,
         "scope": {"shots": sorted(int(s.get("index", 0)) for s in required)},
     }
@@ -849,8 +927,9 @@ def main(options=None, ctx=None):
         f"[OK] TTS 完成：对白轨 {len(required)} 镜、旁白轨 {len(_narr_entries)} 条音频齐全")
 
     # S05/A2：实测时长对账（Step02b 生视频前消费；超窗提前暴露，不盲生短视频）
+    _duration_audit = None
     try:
-        _write_duration_audit(
+        _duration_audit = _write_duration_audit(
             script=script, gen_script=gen_script,
             plan=_plan_for_script(gen_script, scope=scope, script_revision=revision),
             scope=scope, revision=revision, provider=tts_config.PROVIDER,
@@ -859,6 +938,9 @@ def main(options=None, ctx=None):
     except Exception as _audit_exc:  # noqa: BLE001 - 审计失败不掩盖已生成音轨
         _logger.warn("[WARN] step03_duration_audit.json 写入失败（Step02b 将无实测下限）: %s"
                      % _audit_exc)
+    # A4：`_write_duration_audit` 已把 signal_qc 结构化汇总挂在审计顶层 `signal_qc`。
+    _signal_qc = (_duration_audit.get("signal_qc")
+                  if isinstance(_duration_audit, dict) else None)
 
     # Step E：真实合成完成且音轨齐全后，把章节声音状态显式升级为 confirmed
     # （含每条音轨的文件摘要与绑定 revision）。时长不可读/文件为空/摘要不可算
@@ -879,11 +961,23 @@ def main(options=None, ctx=None):
     except Exception as _vs_exc:  # noqa: BLE001 - 状态写不出必须可见，但不掩盖已生成音轨
         _logger.error("[ERROR] 章节声音状态写入失败（step04 会按缺失拒收）: %s" % _vs_exc)
     try:
-        _pq = _write_step03_quality(script, required, _narr_entries)
+        _pq = _write_step03_quality(script, required, _narr_entries,
+                                    signal_qc=_signal_qc)
         _logger.info(f"[STEP03-QUALITY] status={_pq.get('status')} "
-                     f"missing={len(_pq.get('missing') or [])}")
+                     f"missing={len(_pq.get('missing') or [])} "
+                     f"failed_signal_qc={len(_pq.get('failed_signal_qc') or [])}")
     except Exception as exc:
         _logger.warn(f"[WARN] step03_quality.json 写入失败（不阻断已生成的音轨）: {exc}")
+        _pq = {}
+    # A4（2026-12-04）：成品验收 FAIL（含 signal_qc=critical 的全静音/坏音轨）
+    # 必须让本阶段以非零状态结束——否则下游会带着坏音轨继续合并，静默混入成片。
+    if _pq and str(_pq.get("status") or "").strip().upper() != "PASS":
+        _logger.error(
+            "[ERROR] step03 成品验收 FAIL：missing=%d，signal_qc critical=%s——"
+            "坏音轨不得进入成片（已写 step03_quality.json，下游 Step04 会拒收）"
+            % (len(_pq.get("missing") or []),
+               [item.get("codes") for item in (_pq.get("failed_signal_qc") or [])][:6]))
+        sys.exit(1)
 
     # M4：脏轨清理。默认关闭（只读生产环境不做意外移动）；显式
     # STEP03_DIRTY_TRACK_CLEANUP=report 只报告，=quarantine/apply 才把旧轨移入

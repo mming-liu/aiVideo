@@ -50,6 +50,69 @@ def _write_blocked_manifest(revision: str, *, run_id: str, detail: str,
         _mrt._logger.warn(f"[COMMIT] BLOCK manifest 写入失败（不影响结论）: {exc}")
 
 
+# ---------------------------------------------------------------------------
+# A2（G1）：跨轮未闭合问题追踪 —— 逐条绑定**首报**基线快照
+# ---------------------------------------------------------------------------
+#: G1 未闭合条目的统一 code（台账/manifest/测试共用，不散写）。
+_G1_UNCLOSED_CODE = "blocking_unclosed_without_evidence"
+
+
+def _g1_baseline_snapshot(script: dict, issue) -> dict:
+    """冻结 issue 点名镜头（含 repair_targets 涉及镜头）的**首报**快照.
+
+    返回 G1 判定可直接消费的最小脚本结构（`{"shots": [...], "hook": ...}`）。
+    结构类/字节类关闭依据只能拿「该问题首次被报出时的那一版」与当前稿对照：
+    旧实现每轮把基线覆写成上一轮稿，问题 A 在轮 2 被无关改动后，轮 3 已不再
+    与 A 的原稿对照（A2b 基线漂移）。这里只捕获被点名的镜头，避免整稿 deepcopy。
+    """
+    if not isinstance(script, dict):
+        return {}
+    from step01_script_gen.repair_fields import _shot_index_of
+
+    raw_ids: list = [getattr(issue, "shot_id", "")]
+    for target in (getattr(issue, "repair_targets", None) or []):
+        if isinstance(target, dict):
+            raw_ids.append(target.get("shot_id"))
+    shot_ids: list[str] = []
+    for raw in raw_ids:
+        idx = _shot_index_of(raw)
+        if (idx == "hook" or idx.isdigit()) and idx not in shot_ids:
+            shot_ids.append(idx)
+    shots: list = []
+    hook = None
+    for idx in shot_ids:
+        if idx == "hook":
+            if isinstance(script.get("hook"), dict):
+                hook = copy.deepcopy(script["hook"])
+            continue
+        for item in script.get("shots") or []:
+            if isinstance(item, dict) and str(item.get("index")) == idx:
+                shots.append(copy.deepcopy(item))
+                break
+    snapshot: dict = {}
+    if shots:
+        snapshot["shots"] = shots
+    if hook is not None:
+        snapshot["hook"] = hook
+    return snapshot
+
+
+def _g1_unclosed_record(issue) -> dict:
+    """未闭合追踪条目 → blocking 记录（终盘/G1 两处共用同一形状）."""
+    return {
+        "code": _G1_UNCLOSED_CODE,
+        "severity": "visual_risk",
+        "shot_id": getattr(issue, "shot_id", ""),
+        "frame_id": getattr(issue, "frame_id", "") or "",
+        "entity_id": getattr(issue, "entity_id", "") or "",
+        "field_path": getattr(issue, "field_path", "") or "",
+        "message": ("上一轮 blocking 本轮未再报出，但缺少确定性关闭依据"
+                    "（判据证据仍在稿件中，且同一问题的确定性检查"
+                    "本轮没有由报出转为干净——模型沉默、仅改字段、"
+                    "历史尝试都不等于已修复；G1 门禁）"),
+    }
+
+
 def _create_adoption_receipt(revision: str, run_id: str) -> str:
     """首次采纳：按现有 schema 生成凭据，**先验后写**，通过才落正式文件.
 
@@ -181,13 +244,18 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                            source_revision: str = "",
                            source_aliases: "dict | None" = None,
                            bind_identity: bool = False,
-                           prior_handoff_revision: str = "") -> tuple:
+                           prior_handoff_revision: "str | None" = None) -> tuple:
     """**唯一最终提交点**：三条入口（正常 / 缓存 / BEST-GUARD）都只走这里.
 
     `source_revision` / `source_aliases`：BEST-GUARD 选中的**历史快照自身**的
     revision 与各版本身份（选稿边界算好带过来的，v6.129 / 2026-09-30）。它可能与
     本函数入口的 revision 不同（大纲覆盖会改哈希），也不等于修后 revision——
     BLOCK 时三者都要登记，否则选稿那边永远查不到这份欠账。
+
+    `prior_handoff_revision`（A3）：本章 Step01 **实际消费**（读取并注入 prompt）
+    的前章交接修订号，由入口在读取时冻结后传入；`None` = 旧调用方未冻结
+    （保留一次读盘兜底），生产入口必须传显式字符串（首章传空串），禁止在
+    commit 阶段重新读盘覆盖。
 
     Returns:
         `(script, summary)`。`summary["status"]` 是 `COMMITTED` / `BLOCK`；
@@ -437,12 +505,16 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     # ——触达兜底对同一身份只记一次账； `(shot, family)` 归并措辞漂移。
     _audit_attempted: set = set()
     _prev_audit_ids: set = set()   # 上一轮审计的身份集（跨轮比对：仍在/消失/新现）
-    # 2026-11-14 S06 G1：上一轮 blocking 问题对象（不只是身份）——本轮若不再报出，
-    # 必须有确定性证据证明已修，否则按「模型沉默 ≠ 已修复」拒收。
-    _prev_audit_issues: list = []
-    # G1 的结构化关闭依据基线：上一轮修复前的稿件快照（实体出现→消失的转变
-    # 只能拿两版对照，不能只看当前稿）。deepcopy 与 `_prev_audit_issues` 同步。
-    _prev_audit_script: dict | None = None
+    # 2026-11-14 S06 G1 + A2（2026-12-04）：**跨轮持久化**的未闭合问题追踪表。
+    # key: `(镜头, family)` 规范身份；val:
+    #   {"issue": Issue,               # 首次报出时的审计条目对象
+    #    "baseline_script": dict,      # 首次报出时的点名镜头快照（**永不覆写**）
+    #    "last_script": dict,          # 上一轮的点名镜头快照（仅用于 flaky 判定）
+    #    "first_seen_attempt": int}
+    # 旧实现只保留「上一轮」的 issue 列表与整稿快照：轮 N 未被复报的条目会被
+    # 直接覆盖丢弃（A2a），且比对基准随轮漂移（A2b）。追踪表只在获得**明确
+    # 关闭证据**时移除条目，未获证据的条目连同首报基线一直保留到终局。
+    _tracked_unclosed: dict = {}
     _prev_audit_temp = None
     # G1 的**独立关闭依据**：上一轮确定性质量门的 blocking 身份 `(镜头, family)`
     # 与"那一轮检查是否真的跑完"。只有「同一问题的确定性检查由报出转为干净」才算
@@ -622,7 +694,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     "[COMMIT] 本轮 %d 条审计项落在未改动镜头（增量作用域），已降级为 warning"
                     % _delta_downgraded)
         blocking = _mfa._audit_blocking_records(audit) + _q_blocking
-        # 2026-11-14 S06 G1（批准，仅阻塞级）+ P1/G1（完整裁决）：
+        # 2026-11-14 S06 G1（批准，仅阻塞级）+ P1/G1（完整裁决）+ A2（2026-12-04）：
         # **上一轮 blocking 本轮不再报出 ≠ 已修复**——必须有确定性关闭依据。
         # 证据是自由文本、从未字面出现在稿件里时 `_audit_issue_resolved` 返回 True
         # （无法区分），这类条目不在本闸门可判范围内，保持既有语义。
@@ -632,8 +704,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         #   (b) **同一 (镜头, family) 的确定性检查**上一轮报出、本轮干净
         #       （两侧都真的跑完，checker_failed 不算）。这是"同一问题换了一个
         #       确定性判据复核通过"，不是尝试记录；
-        #   (c) 问题点名的实体在修复前的目标布局里存在、修复后消失
-        #       （`_audit_issue_structurally_removed`，结构化内容事实）。
+        #   (c) 问题点名的实体/精确结构字段在修复前后发生**结构化变化**
+        #       （`_audit_issue_structurally_removed` / `_g1_structural_field_changed`）。
         #
         # 明确**不再**接受「字段触达 / 历史尝试」当关闭依据（2026-11-14 复核）：
         # `_audit_attempted` 只记录"模型改过被点名的字段、且那一轮通过了验收"，
@@ -643,66 +715,93 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         #
         # 旧豁免「判据证据缺失/过短就跳过」也已移除：缺证据不能反证已修复，
         # 落进未闭合（待复核）。
-        if _prev_audit_issues:
-            _now_ids_g1 = {
-                _mrc._audit_issue_identity(_i)
-                for _i in _mfa._audit_payload_to_issues(audit) if _mrt.is_blocking(_i)}
-            _now_det_families = {_mrc._record_family_identity(_r) for _r in _q_blocking
-                                 if isinstance(_r, dict)}
-            _now_det_checked = not bool(quality.get("checker_failed"))
-            _g1_flaky: list = []
-            _same_temp = (_prev_audit_temp == (audit.get("audit_temperature")
-                                               if isinstance(audit, dict) else None))
-            _g1_unclosed = _mrc._g1_unclosed_issues(
-                _prev_audit_issues, _now_ids_g1, script,
+        #
+        # A2（2026-12-04）：追踪表跨轮持久化，且每条只用**首报基线快照**做结构
+        # 对照；未获闭合证据的条目不会被本轮新清单覆盖丢弃（A2a），比对基准也
+        # 不会随轮漂移（A2b）。`flaky_downgraded` 是唯一例外，但要求该镜自首报
+        # 起**从未被改过**（首报基线、上一轮快照都与当前稿字节一致）——中途改动
+        # 过又改回原样的，不得按审计波动降级。
+        _now_ids_g1 = {
+            _mrc._audit_issue_identity(_i)
+            for _i in _mfa._audit_payload_to_issues(audit) if _mrt.is_blocking(_i)}
+        _now_det_families = {_mrc._record_family_identity(_r) for _r in _q_blocking
+                             if isinstance(_r, dict)}
+        _now_det_checked = not bool(quality.get("checker_failed"))
+        _same_temp = (_prev_audit_temp == (audit.get("audit_temperature")
+                                           if isinstance(audit, dict) else None))
+        _g1_flaky: list = []
+        _g1_unclosed: list = []
+        for _g1_key, _g1_entry in list(_tracked_unclosed.items()):
+            _g1_issue = _g1_entry.get("issue")
+            if _g1_issue is None:
+                _tracked_unclosed.pop(_g1_key, None)
+                continue
+            if _g1_key in _now_ids_g1:
+                # 本轮仍复报：保留追踪（首报基线不覆写），由 blocking 清单负责；
+                # 仅刷新"上一轮快照"供后续 flaky 判定（整镜自上一轮起未再改）。
+                _g1_entry["last_script"] = (
+                    _g1_baseline_snapshot(script, _g1_issue)
+                    or _g1_entry.get("last_script") or {})
+                continue
+            _g1_baseline = _g1_entry.get("baseline_script") or {}
+            _g1_last = _g1_entry.get("last_script") or _g1_baseline
+            try:
+                _g1_flaky_eligible = bool(
+                    _same_temp
+                    and _mrc._g1_shots_byte_unchanged(_g1_baseline, script, _g1_issue)
+                    and _mrc._g1_shots_byte_unchanged(_g1_last, script, _g1_issue))
+            except Exception as _g1_flaky_err:  # noqa: BLE001 - 判定失败=不放行
+                _g1_flaky_eligible = False
+                _mrt._logger.warn(
+                    "[COMMIT] G1 flaky 判定失败（按未闭合处理）: %s" % _g1_flaky_err)
+            _g1_still = _mrc._g1_unclosed_issues(
+                [_g1_issue], _now_ids_g1, script,
                 prev_det_families=_prev_det_families,
                 now_det_families=_now_det_families,
                 det_checked=_prev_det_checked and _now_det_checked,
-                prev_script=_prev_audit_script,
-                same_temperature=_same_temp,
-                flaky_downgraded=_g1_flaky)
-            if _g1_flaky:
-                _flaky_recs = []
-                for _fi in _g1_flaky:
-                    _frec = _fi.to_dict() if hasattr(_fi, "to_dict") else dict(_fi)
-                    _frec["severity"] = "advisory"
-                    _frec["flaky_downgraded"] = True
-                    _flaky_recs.append(_frec)
-                summary.setdefault("flaky_downgraded", []).extend(_flaky_recs)
-                if isinstance(audit, dict):
-                    audit.setdefault("issues", []).extend(_flaky_recs)
-                _mrt._logger.warn(
-                    "[COMMIT] G1 检测到 %d 条整镜未改的同温审计波动项，已分流为 flaky_downgraded (advisory)"
-                    % len(_flaky_recs))
-            if _g1_unclosed:
-                # R03 修正：G1 未闭合必须加入 blocking，有其余可修项时不掐死中间轮；终局轮或无其余可修项时判 G1 BLOCK
-                is_final_round = (_attempt >= _msc.STEP01_AUDIT_REPAIR_MAX_ROUNDS)
-                has_other_repairable = bool(_mfa._audit_blocking_records(audit) or _q_blocking)
-                for _pi in _g1_unclosed:
-                    blocking.append({
-                        "code": "blocking_unclosed_without_evidence",
-                        "severity": "visual_risk",
-                        "shot_id": getattr(_pi, "shot_id", ""),
-                        "frame_id": getattr(_pi, "frame_id", "") or "",
-                        "entity_id": getattr(_pi, "entity_id", "") or "",
-                        "field_path": getattr(_pi, "field_path", "") or "",
-                        "message": ("上一轮 blocking 本轮未再报出，但缺少确定性关闭依据"
-                                    "（判据证据仍在稿件中，且同一问题的确定性检查"
-                                    "本轮没有由报出转为干净——模型沉默、仅改字段、"
-                                    "历史尝试都不等于已修复；G1 门禁）"),
-                    })
-                if is_final_round or not has_other_repairable:
-                    summary["detail"] = (
-                        "G1：上一轮 %d 条 blocking 本轮未再报出且无确定性关闭依据"
-                        "（证据仍在稿中或不可判，且无确定性复核通过；"
-                        "blocking 必须有依据关闭）【%s】"
-                        % (len(_g1_unclosed),
-                           "终局轮，不再修复" if is_final_round else "无其余可修阻塞，停止修复"))
-                    _mrt._logger.warn("[COMMIT] x %s" % summary["detail"])
-                    break
-                _mrt._logger.warn(
-                    "[COMMIT] 第 %d 轮 G1 检测 %d 条潜在未闭合，已加入 blocking 且保留其余可修项继续修复"
-                    % (_attempt, len(_g1_unclosed)))
+                prev_script=_g1_baseline,
+                same_temperature=_g1_flaky_eligible,
+                flaky_downgraded=_g1_flaky,
+            )
+            if not _g1_still:
+                # 明确闭合证据（含合规 flaky 降级）⇒ 移出追踪表。
+                _tracked_unclosed.pop(_g1_key, None)
+                continue
+            _g1_unclosed.extend(_g1_still)
+            # 未闭合：保留首报基线，仅更新"上一轮快照"。
+            _g1_entry["last_script"] = (
+                _g1_baseline_snapshot(script, _g1_issue) or _g1_last)
+        if _g1_flaky:
+            _flaky_recs = []
+            for _fi in _g1_flaky:
+                _frec = _fi.to_dict() if hasattr(_fi, "to_dict") else dict(_fi)
+                _frec["severity"] = "advisory"
+                _frec["flaky_downgraded"] = True
+                _flaky_recs.append(_frec)
+            summary.setdefault("flaky_downgraded", []).extend(_flaky_recs)
+            if isinstance(audit, dict):
+                audit.setdefault("issues", []).extend(_flaky_recs)
+            _mrt._logger.warn(
+                "[COMMIT] G1 检测到 %d 条整镜未改的同温审计波动项，已分流为 flaky_downgraded (advisory)"
+                % len(_flaky_recs))
+        if _g1_unclosed:
+            # R03 修正：G1 未闭合必须加入 blocking，有其余可修项时不掐死中间轮；终局轮或无其余可修项时判 G1 BLOCK
+            is_final_round = (_attempt >= _msc.STEP01_AUDIT_REPAIR_MAX_ROUNDS)
+            has_other_repairable = bool(_mfa._audit_blocking_records(audit) or _q_blocking)
+            for _pi in _g1_unclosed:
+                blocking.append(_g1_unclosed_record(_pi))
+            if is_final_round or not has_other_repairable:
+                summary["detail"] = (
+                    "G1：%d 条跨轮 blocking 本轮未再报出且无确定性关闭依据"
+                    "（证据仍在稿中或不可判，且无确定性复核通过；"
+                    "blocking 必须有依据关闭）【%s】"
+                    % (len(_g1_unclosed),
+                       "终局轮，不再修复" if is_final_round else "无其余可修阻塞，停止修复"))
+                _mrt._logger.warn("[COMMIT] x %s" % summary["detail"])
+                break
+            _mrt._logger.warn(
+                "[COMMIT] 第 %d 轮 G1 检测 %d 条潜在未闭合，已加入 blocking 且保留其余可修项继续修复"
+                % (_attempt, len(_g1_unclosed)))
         if not blocking:
             break
         _mrt._logger.warn(
@@ -740,13 +839,23 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                    % sorted(_fresh & _audit_attempted) if _fresh & _audit_attempted else "")
             )
         _prev_audit_ids = _now_ids
-        _prev_audit_issues = _audit_issue_recs
         _prev_audit_temp = audit.get("audit_temperature") if isinstance(audit, dict) else None
-        try:
-            import copy as _copy_g1
-            _prev_audit_script = _copy_g1.deepcopy(script)
-        except Exception:
-            _prev_audit_script = None
+        # A2：把本轮 blocking 审计问题合入**跨轮持久化**追踪表。
+        # 已存在的身份**不覆盖**其首报基线（基线漂移是 A2b 的根因）；新身份以
+        # 本轮（修复前）的点名镜头快照为首报基线，跨轮一直沿用到获得关闭证据。
+        for _new_issue in _audit_issue_recs:
+            if not _mrt.is_blocking(_new_issue):
+                continue
+            _new_key = _mrc._audit_issue_identity(_new_issue)
+            if _new_key in _tracked_unclosed:
+                continue
+            _new_snapshot = _g1_baseline_snapshot(script, _new_issue)
+            _tracked_unclosed[_new_key] = {
+                "issue": _new_issue,
+                "baseline_script": _new_snapshot,
+                "last_script": _new_snapshot,
+                "first_seen_attempt": _attempt,
+            }
         # G1 的独立关闭依据基线：本轮（修复前）确定性质量门的 blocking 身份，
         # 以及检查是否真的跑完。下一轮审计若对同一 (镜头, family) 沉默，
         # 只有"确定性检查由报出转为干净"才算有依据关闭。
@@ -1020,6 +1129,24 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             break
         script = _cand
 
+    # ---- A2 终局不变量：跨轮追踪表非空 ⇒ 即使本轮审计为空也严禁 COMMITTED ----
+    # 每轮 G1 已把未闭合条目注入 blocking；这里是 fail-closed 兜底：未来任何改动
+    # 让追踪条目绕过 blocking 注入时，提交仍会在这里被拒收（而非静默放行）。
+    if _tracked_unclosed and not blocking:
+        _g1_terminal = [entry["issue"] for entry in _tracked_unclosed.values()
+                        if entry.get("issue") is not None]
+        blocking = [_g1_unclosed_record(_i) for _i in _g1_terminal]
+        summary["detail"] = ("G1：%d 条跨轮未闭合问题在终局仍无确定性关闭依据"
+                             % len(_g1_terminal))
+        summary["repair_outcome"] = summary.get("repair_outcome") or "unclosed_without_evidence"
+        _mrt._logger.warn("[COMMIT] x %s" % summary["detail"])
+    if _tracked_unclosed:
+        summary["g1_tracked_unclosed"] = [
+            {"shot_id": getattr(entry.get("issue"), "shot_id", ""),
+             "code": getattr(entry.get("issue"), "code", ""),
+             "first_seen_attempt": entry.get("first_seen_attempt")}
+            for entry in _tracked_unclosed.values()]
+
     # ---- 写后不可变守卫：audit 前后 revision 必须相同 ----
     revision = ensure_script_revision(script)
     audit_rev = str((audit or {}).get("input_revision") or "")
@@ -1179,12 +1306,23 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 _mrt.CHAPTER_DIR / _PLAN_CACHE_FILENAME, _plan_for_cache,
                 scope={"book_name": _cache_book, "chapter": _cache_chapter},
                 script_revision=revision)
-        _prior_handoff_rev = str(prior_handoff_revision or "").strip()
-        if not _prior_handoff_rev:
+        # A3（2026-12-04）：`prior_handoff_revision` 由**输入读取时冻结**并透传
+        # （Step01 入口 = `concurrent_extract` 读前章交接注入 prompt 的那一刻）。
+        # `None` 只用于旧调用方（resume/离线工具）——它们没有冻结值，保留一次
+        # "读当前盘"兜底；生产入口永远传显式字符串（含首章的空串），commit 阶段
+        # 不再重新读盘覆盖已冻结的修订号。
+        if prior_handoff_revision is None:
+            _prior_handoff_rev = ""
             from step01_script_gen.chapter_handoff import load_prior_handoff as _load_prior_handoff
-            _prior_info = _load_prior_handoff(_mrt.CHAPTER_DIR)
-            if _prior_info.get("status") == "loaded" and isinstance(_prior_info.get("handoff"), dict):
+            try:
+                _prior_info = _load_prior_handoff(_mrt.CHAPTER_DIR)
+            except Exception:                                  # noqa: BLE001 - 兜底路径不阻断
+                _prior_info = {}
+            if (_prior_info.get("status") == "loaded"
+                    and isinstance(_prior_info.get("handoff"), dict)):
                 _prior_handoff_rev = str(_prior_info["handoff"].get("script_revision") or "").strip()
+        else:
+            _prior_handoff_rev = str(prior_handoff_revision or "").strip()
         # commit manifest 是「提交完成」的唯一标志
         from shared.quality_gate import collect_kf_gated_issues as _collect_kf_gated_issues
         from shared.video_media_plan import active_kf_gate_mode as _active_kf_gate_mode
@@ -1199,9 +1337,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             # 不能和「审计跑成功」混为一谈。
             audit_status=str(summary.get("audit_status") or ""),
             kf_gate_mode=_active_kf_gate_mode(),
-            kf_advisory_shots=_kf_advisory_shots)
-        if _prior_handoff_rev:
-            manifest["prior_handoff_revision"] = _prior_handoff_rev
+            kf_advisory_shots=_kf_advisory_shots,
+            prior_handoff_revision=_prior_handoff_rev)
         write_step01_commit_manifest(_mrt.CHAPTER_DIR, manifest)
         # 语义门 + 凭据同步 + 完整新文件组最终核验（同事务内，任一步失败全量回滚）
         committed_script = json.loads(_mrt.OUTPUT_FILE.read_text(encoding="utf-8"))
