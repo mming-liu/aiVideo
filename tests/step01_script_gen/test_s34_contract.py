@@ -180,6 +180,118 @@ def test_verification_failure_invalidates_lightweight_cache(tmp_path, monkeypatc
     assert out["cache"].get("lightweight_invalidated") is True
 
 
+def test_attach_verification_repairs_protocol_carrier_error(monkeypatch):
+    """首轮核验报 verify_obligation_carrier_unknown / verify_support_span_not_exhibited → 触发 repair 纠正 → 二轮通过."""
+    from shared import content_verification as cv_mod
+    from step01_script_gen import content_verify as step_cv
+    from step01_script_gen import lightweight_plan as lw
+    from step01_script_gen import unified_plan as up
+    from test_lightweight_plan import NOVEL, _answer
+
+    plan, probs = lw.build_plan(_answer(), NOVEL)
+    assert not probs and plan is not None
+    # 从对应视图构造真实 fact_uids/unit_uids 合法记录，仅首轮故意填入错误载体 uid/支持片段
+    from shared.presentation_contract import view_from_plan
+    view, vbad = view_from_plan(plan)
+    assert not vbad and view is not None
+    f_uids = [f["uid"] for f in (view.get("frozen_facts") or [])]
+    u_units = list(view.get("dialogue_units") or []) + list(view.get("narration_units") or [])
+    first_beat = view["beats"][0]
+    sec_beat = view["beats"][1]
+
+    def _valid_record(*, bad_carrier: bool = False):
+        source_rec = []
+        facts_rec = []
+        binds = view.get("fact_bindings") or []
+        for idx, f in enumerate(view.get("frozen_facts") or []):
+            b_entry = next((b for b in binds if b.get("fact_uid") == f["uid"]), None)
+            ref = (b_entry or {}).get("carriers", [{}])[0]
+            ref_kind = ref.get("kind") or "visual"
+            ref_uid = ref.get("uid") or first_beat["uid"]
+            span_txt = next(iter(cv_mod.carrier_texts(view, ref)), NOVEL[:10])
+            ev_source = str(f.get("evidence") or span_txt)
+            source_rec.append({
+                "fact_uid": f["uid"],
+                "verdict": cv_mod.VERDICT_SUPPORTED,
+                "evidence_spans": [ev_source],
+                "reason": "ok",
+            })
+            if bad_carrier and idx == 0:
+                wrong_uid = sec_beat["uid"] if ref_uid != sec_beat["uid"] else first_beat["uid"]
+                ev_ref = {"carrier_uid": wrong_uid, "exhibitor_span": "错误不存在正文"}
+                sup_spans = ["不存在的片段文本"]
+            else:
+                ev_ref = {"carrier_uid": ref_uid, "exhibitor_span": span_txt}
+                sup_spans = [span_txt]
+            facts_rec.append({
+                "fact_uid": f["uid"],
+                "verdict": cv_mod.VERDICT_SUPPORTED,
+                "support_spans": sup_spans,
+                "missing": "",
+                "suggested_carriers": [],
+                "reason": "ok",
+                "obligations": [{
+                    "obligation_id": cv_mod.CLAIM_OBLIGATION_ID,
+                    "text": str(f.get("claim") or ""),
+                    "verdict": cv_mod.VERDICT_SUPPORTED,
+                    "evidence": [ev_ref],
+                    "missing": "",
+                    "reason": "ok",
+                }],
+            })
+        voices_rec = []
+        for u in (view.get("dialogue_units") or []):
+            voices_rec.append({
+                "unit_uid": u["uid"], "verdict": cv_mod.VERDICT_SUPPORTED,
+                "source_kind": "novel_speech", "speaker": "阿青" if "东岸" in u["text"] else "老船夫",
+                "echo_text": u["text"], "reason": "ok",
+            })
+        for u in (view.get("narration_units") or []):
+            voices_rec.append({
+                "unit_uid": u["uid"], "verdict": cv_mod.VERDICT_SUPPORTED,
+                "source_kind": "novel_narration", "speaker": "",
+                "echo_text": u["text"], "reason": "ok",
+            })
+        return {
+            "schema": cv_mod.SCHEMA_VERIFICATION,
+            "status": "ok",
+            "rule_version": cv_mod.DEFAULT_RULE_VERSION,
+            "source_support": source_rec,
+            "facts": facts_rec,
+            "voice_units": voices_rec,
+            "coherence": {
+                "beat_uids": [b["uid"] for b in (view.get("beats") or [])],
+                "verdict": "supported",
+                "conflict_beats": [],
+                "evidence_spans": [str(first_beat.get("text") or NOVEL[:10])],
+                "reason": "ok",
+                "dependencies": [
+                    {"beat_uid": b["uid"], "requires_before": [], "reason": "ok"}
+                    for b in (view.get("beats") or [])
+                ],
+            },
+        }
+
+    calls: list = []
+
+    def _stub_service(view_obj, plan_digest, *, correction=None, **kwargs):
+        calls.append({"correction": correction})
+        if correction is None:
+            return _valid_record(bad_carrier=True)
+        return _valid_record(bad_carrier=False)
+
+    monkeypatch.setattr(step_cv, "verify_view_with_service", _stub_service)
+    verified, out_probs, meter = up._attach_verification(plan, NOVEL)
+    assert len(calls) == 2
+    assert calls[0]["correction"] is None
+    assert calls[1]["correction"] is not None
+    got_codes = {str(p.get("code") or "") for p in calls[1]["correction"]["problems"]}
+    assert "verify_obligation_carrier_unknown" in got_codes
+    assert "verify_support_span_not_exhibited" in got_codes
+    assert verified is not None and out_probs == []
+    assert meter["verdict_kind"] == "ok"
+
+
 def test_verification_record_does_not_change_content_digest():
     from shared.content_verification import plan_digest_of
     plan = {"required_facts": [], "dialogue_lines": [], "shot_beats": [],

@@ -111,7 +111,7 @@ def _with_kind(meter: dict, kind: str) -> dict:
 
 
 def _attach_verification(plan, novel_text, *, model=None, deadline_monotonic=None,
-                         verify=None, max_verifications=None):
+                         verify=None, repair=None, max_verifications=None):
     """轻量计划 → 原版 `VerificationController` → 记录 + 统一验收.
 
     内容变化后旧记录一律不继承：调用方只在没有 `verified` 身份时进来；成功后把
@@ -143,11 +143,23 @@ def _attach_verification(plan, novel_text, *, model=None, deadline_monotonic=Non
                                         novel_text=novel_text,
                                         novel_digest=novel_id["digest"])
 
+    def _repair(view_obj, plan_digest, failure, previous):
+        if repair is not None:
+            return repair(view_obj, plan_digest, failure, previous)
+        return cv.verify_view_with_service(
+            view_obj, plan_digest, model=model, deadline_monotonic=deadline_monotonic,
+            novel_text=novel_text, novel_digest=novel_id["digest"],
+            novel_version=novel_id["version"], source_references=True,
+            correction={"problems": failure.get("problems", []),
+                        "error": failure.get("error", ""), "previous_response": previous})
+
     kw = ({"max_verifications": int(max_verifications)}
           if max_verifications is not None else {})
+    # 默认真实核验（verify is None）或显式传入 repair 时接上纠正回调；仅传桩 verify 时不改变旧桩预期。
+    _repair_cb = _repair if (repair is not None or verify is None) else None
     controller = VerificationController(
         verify=_verify, require_coherence=True, validate_record=_validate,
-        deadline_at=deadline_monotonic, rule_version=VERIFY_RULE_VERSION,
+        repair=_repair_cb, deadline_at=deadline_monotonic, rule_version=VERIFY_RULE_VERSION,
         stability_confirmation=True, novel_digest=novel_id["digest"], **kw)
     record = controller.record_for(view, digest)
     if not isinstance(record, dict) or str(record.get("status") or "") != "ok":
@@ -197,7 +209,7 @@ def _verdict_kind(meter, verified) -> str:
 
 
 def _verify_with_revision(plan, novel_text, *, model=None, deadline_monotonic=None,
-                          verify=None, max_verifications=None, result=None,
+                          verify=None, repair=None, max_verifications=None, result=None,
                           max_rounds: int = MAX_REVISION_ROUNDS, revise=None, attach=None):
     """核验 → （仅内容未过时）有界定向修订 → 再核验。返回 `(verified, problems, meter)`。
 
@@ -217,6 +229,8 @@ def _verify_with_revision(plan, novel_text, *, model=None, deadline_monotonic=No
         result["revision_rounds"] = rounds
     kw = dict(model=model, deadline_monotonic=deadline_monotonic, verify=verify,
               max_verifications=max_verifications)
+    if repair is not None:
+        kw["repair"] = repair
     verified, problems, meter = attach(plan, novel_text, **kw)
     if verified is not None or _verdict_kind(meter, verified) != "content":
         return verified, problems, meter
@@ -274,7 +288,7 @@ def _invalidate_lightweight_cache(cache_path, result: dict | None = None) -> Non
 
 def generate_unified_outline_result(
     novel_text: str, model=None, cache_path=None, *, source: str | None = None,
-    deadline_monotonic=None, run_deadline_at=None, verify=None,
+    deadline_monotonic=None, run_deadline_at=None, verify=None, repair=None,
     max_verifications: int | None = None,
     prior_handoff: dict | None = None,
 ) -> dict:
@@ -321,7 +335,7 @@ def generate_unified_outline_result(
     if not isinstance(plan.get("plan_verification"), dict) or not plan.get("plan_verification"):
         verified, problems, meter = _verify_with_revision(
             plan, novel_text, model=model, deadline_monotonic=deadline,
-            verify=verify, max_verifications=max_verifications, result=result)
+            verify=verify, repair=repair, max_verifications=max_verifications, result=result)
         result["verification"] = meter
         if verified is None:
             _invalidate_lightweight_cache(cache_path, result)
