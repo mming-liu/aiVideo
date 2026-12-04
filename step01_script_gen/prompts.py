@@ -953,6 +953,12 @@ def render_speech_contract(plan) -> str:
         "\"sync_requirement\": \"performance\"}`。`text_span` 是**这条声音文本内**的 "
         "code point 半开区间（整条从 0 起，同一声音的窗口不重不漏覆盖全文）；"
         "`start_sec`/`end_sec` 是本镜内的秒数（半开区间，必须落在 `duration_sec` 内）。",
+        # 2026-12-04（第 1 章实跑）：只写旁白/心声、没有台词的镜头漏了 `speech` 块，
+        # 终稿发声门判 `speech_window_missing` 并阻断。契约本来就要求逐声音窗口，
+        # 这里把「Nk 同样要写」写成明文（不放宽任何判据，只把结构要求说清）。
+        "- **`voice_ref` 可以是 `Dk` 或 `Nk`**：`narration` / `inner_monologue` 同样要写 "
+        "`speech.windows[]`（`sync_requirement` 填 `none`）——**没有台词、只有旁白/心声的镜头"
+        "也要写**；承载了某条声音却不写窗口，终稿发声门会判 `speech_window_missing` 并阻断提交。",
         "- 占嘴动作（饮水/进食/吹奏等）必须写 `speech.mouth_blocks[]`："
         "`{\"actor\": \"角色名\", \"start_sec\": 0.0, \"end_sec\": 2.0, \"reason\": \"饮水\"}`；"
         "同一角色的占嘴区间不得与本人 `spoken` 窗口重叠（反打/遮挡/标画外都不豁免）。",

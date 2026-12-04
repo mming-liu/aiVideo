@@ -261,6 +261,10 @@ def test_execution_contract_has_speech_section_and_order_rule(plan):
     assert "D1｜乙｜spoken" in block
     assert "桥修好了吗？" in block
     assert "N2｜旁白｜narration" in block
+    # 2026-12-04（第 1 章实跑）：Nk（旁白/心声）同样要写窗口——只有旁白的镜头也要写，
+    # 否则终稿发声门判 `speech_window_missing` 并阻断提交。
+    assert "`voice_ref` 可以是 `Dk` 或 `Nk`" in block
+    assert "只有旁白/心声的镜头" in block
 
 
 def test_execution_contract_skips_speech_section_for_legacy_plan():
