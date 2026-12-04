@@ -39,6 +39,7 @@ def _compute_rule_source_fingerprint() -> str:
     project = root.parent
     files = [
         root / "quality_issues.py",
+        root / "rule_registry.py",
         # 2026-09-27（复核 1-3）：kf ↔ 时段覆盖的**唯一判据**。质量门的新 blocking
         # `kf_segment_missing` 完全由它决定——只改覆盖判据（不动 quality_issues.py）
         # 时，旧报告必须失效，否则会被复用。
@@ -1725,11 +1726,15 @@ def _ff_lf_near_duplicate_issues(shot: dict, shot_id) -> list[Issue]:
             "动作结束态（姿态/位置/可见动作必须推进，并与 motion_desc 一致）；"
             "②若本镜确实是显式静镜，在 ff_desc/motion_desc 写明「固定机位/静止」等"
             "静态标记。"),
-        # 定位取 ff_desc（成对判据的另一半是 lf_desc，文案已点名）；修复面由
-        # `_REPAIR_CODE_FIELDS` 精确给 ff_desc+lf_desc——不写 "ff_desc/lf_desc"
-        # 这类复合路径，避免它不是真实叶子时退回文案关键词推导、把授权面撑宽。
+        # 定位取 ff_desc（成对判据的另一半是 lf_desc，文案已点名）；精确成对目标
+        # 同时授权 ff_desc 与 lf_desc。
         shot_id=shot_id, field_path="ff_desc",
-        evidence=f"jaccard={sim:.4f}", repairable=True)]
+        evidence=f"jaccard={sim:.4f}",
+        repair_targets=[
+            {"shot_id": str(shot_id), "field_path": "ff_desc"},
+            {"shot_id": str(shot_id), "field_path": "lf_desc"},
+        ],
+        repairable=True)]
 
 
 def _speech_duration_issues(script: dict, shot: dict, shot_id) -> list[Issue]:
@@ -1839,7 +1844,9 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
                     f"且不写角色名；②若该角色确实要在本帧画面中，给 frame_layouts.{frame_id} "
                     "补该角色条目并置 on_screen=true、补齐构图。"),
                 shot_id=shot_id, frame_id=frame_id, entity_id=name,
-                field_path=field_path, evidence=text[:160], repairable=True))
+                field_path=field_path, evidence=text[:160],
+                repair_targets=[{"shot_id": str(shot_id), "field_path": field_path}],
+                repairable=True))
     prompt = str(shot.get("prompt") or "").strip()
     if prompt:
         for name in sorted(known - on_screen_any):
@@ -1855,7 +1862,9 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
                     "②若该角色确实在本镜出镜，先在对应帧 frame_layouts 登记 "
                     "on_screen=true 再保留名字。"),
                 shot_id=shot_id, entity_id=name, field_path="prompt",
-                evidence=prompt[:160], repairable=True))
+                evidence=prompt[:160],
+                repair_targets=[{"shot_id": str(shot_id), "field_path": "prompt"}],
+                repairable=True))
     return issues
 
 
@@ -2147,7 +2156,7 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
                 issues.append(Issue(category, "hard", str(msg), sid,
                                     related_shot_ids=related, field_path=category,
                                     repairable=True))
-            for msg in list(result.get("warnings") or []):
+            for msg in ([] if isinstance(structured, list) else list(result.get("warnings") or [])):
                 sid, related = parse_shot_ref(str(msg))
                 if category in video_only_categories:
                     sev = "video_advisory"

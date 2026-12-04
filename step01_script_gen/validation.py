@@ -3887,10 +3887,21 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
     4. 多角色同框全挤同一侧、无纵深展开 → 建议套对峙/群像蓝图。
     空镜/单角色不触发（防误报刷屏，同 P1-7 视线门控思路）。
     """
-    issues, warnings = [], []
+    issues, warnings, structured = [], [], []
     known = {c.get("identifier") for c in (characters or []) if c.get("identifier") and c.get("identifier") not in set(COLLECTIVE_NAMES)}
     # Plan A（2026-08-14）：hook 同为 index=0 的镜头，必须一并检查站位蓝图
     targets = list(shots) + ([hook] if hook and isinstance(hook, dict) else [])
+
+    def _emit_staging(msg: str, sid, *, sev: str = "visual_risk"):
+        warnings.append(msg)
+        structured.append({
+            "code": "multi_person_staging",
+            "severity": sev,
+            "message": msg,
+            "shot_id": sid,
+            "field_path": "multi_person_staging",
+            "repairable": sev == "visual_risk",
+        })
     _static_staging = (
         "仰卧", "仰面", "躺", "卧", "跪坐", "跪", "坐", "蹲", "趴", "俯卧",
         "蜷缩", "缩身", "缩在", "后倾", "伏身", "站立", "站", "跃起",
@@ -3924,14 +3935,16 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
     )
     for shot in targets:
         idx = shot.get("index", "?")
+        sid = 0 if (hook and shot is hook) else idx
         label = "钩子镜头(index=0)" if (hook and shot is hook) else f"镜头{idx}"
         layout = shot.get("char_layout")
         if layout is None:
             layout = []
         if not isinstance(layout, list):
-            warnings.append(
+            _emit_staging(
                 f"{label}: char_layout 不是数组（{type(layout).__name__}），"
-                f"规则51要求出镜角色逐一出镜")
+                f"规则51要求出镜角色逐一出镜",
+                sid)
             continue
         # 出镜角色探测（文本匹配注册表角色名）：ff/lf/prompt/main_subject
         probe = " ".join(filter(None, [
@@ -3942,9 +3955,10 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
         if not layout and len(onstage) < 2:
             continue  # 空镜/单角色：无需站位布局
         if not layout and len(onstage) >= 2:
-            warnings.append(
+            _emit_staging(
                 f"{label}: 多人同框（{len(onstage)}角色）缺 char_layout 站位布局——"
-                f"规则51要求出镜角色逐一出镜并给画左/画右/前中后站位")
+                f"规则51要求出镜角色逐一出镜并给画左/画右/前中后站位",
+                sid)
             continue
         names = []
         laterals = []  # 每个角色的横向侧位（画左/画右）
@@ -3966,26 +3980,29 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
             # 防误伤文本可见的临时角色（如「小娃娃」在 ff_desc 出现但不在顶层 characters）
             if (name not in known and name not in set(COLLECTIVE_NAMES)
                     and not any(a in probe for a in (name,))):
-                warnings.append(
+                _emit_staging(
                     f"{label}: char_layout 角色「{name}」不在角色注册表内且未在本镜文本出现"
-                    f"（规则51要求与顶层 characters 一致）")
+                    f"（规则51要求与顶层 characters 一致）",
+                    sid)
             if pos and not is_valid_position(pos, shot_location):
                 # 按 scene 类型给具体提示（具象词空间锚点 / 画X 空间锚点）
                 if shot_scene:
                     hint = f"（{shot_scene}场景可用：{_format_anchors_hint(shot_location)}）"
                 else:
                     hint = "（画左/画右/画中/前景/中景/后景），规则51"
-                warnings.append(
-                    f"{label}: {name} 站位「{pos}」缺空间词{hint}")
+                _emit_staging(
+                    f"{label}: {name} 站位「{pos}」缺空间词{hint}",
+                    sid)
             if (facing and not is_valid_facing(facing)
                     and not any(w in facing for w in _static_staging)
                     and name not in set(COLLECTIVE_NAMES)
                     # v6.143（P5）：方位事实在 frame_layouts.gaze_target 里 → 不算缺朝向。
                     # 只读权威字段，不做文本推断（详见 `_has_layout_direction_fact`）。
                     and not _has_layout_direction_fact(shot, name)):
-                warnings.append(
+                _emit_staging(
                     f"{label}: {name} 朝向「{facing}」缺朝向词"
-                    f"（面向/背对/侧身/正对），规则51")
+                    f"（面向/背对/侧身/正对），规则51",
+                    sid)
             if "画左" in pos:
                 laterals.append("画左")
             elif "画右" in pos:
@@ -3994,7 +4011,7 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
                 has_center = True
             if any(k in pos for k in ("前景", "中景", "后景")):
                 has_depth = True
-        # 多角色全挤同一侧（≥2 明确横向侧位、全部同侧、无画中/无纵深）→ 站位单一。
+        # 多角色全挤同一侧（≥3 人无纵深保持 visual_risk；2 人同侧无纵深降 advisory，语义交终局审计）。
         # 画中（居中构图）或含前中后景纵深时不提示——避免「画中+画右」被误判为全右。
         # 横向场景（船/桥/街道）走 has_lateral_depth（船头/船中/船尾天然有纵深）
         positions_all = [
@@ -4004,20 +4021,24 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
         depth_ok = has_depth or has_center or has_lateral_depth(positions_all, shot_location)
         if len(laterals) >= 2 and len(set(laterals)) == 1 and not depth_ok:
             side = laterals[0]
+            same_side_sev = "visual_risk" if len(laterals) >= 3 else "advisory"
             if is_horizontal_scene(shot_location):
                 # 横向场景：建议改用 船头/船中/船尾 等具象词拉开纵深
                 anchors = scene_anchors_list_for(shot_location)
                 hint = f"建议改用 {side[0]}{anchors[0]} + {side[0]}{anchors[1] if len(anchors) > 1 else anchors[0]}" if anchors else "建议拉开前后景"
-                warnings.append(
+                _emit_staging(
                     f"{label}: {len(laterals)}角色站位全在「{side}」同侧且无纵深——"
-                    f"{hint}（规则51，{shot_scene}横向场景）")
+                    f"{hint}（规则51，{shot_scene}横向场景）",
+                    sid, sev=same_side_sev)
             else:
-                warnings.append(
+                _emit_staging(
                     f"{label}: {len(laterals)}角色站位全在「{side}」同侧且无纵深（前中后景）——"
-                    f"建议按对峙/群像蓝图对置或拉开纵深，规则51")
+                    f"建议按对峙/群像蓝图对置或拉开纵深，规则51",
+                    sid, sev=same_side_sev)
     for w in warnings:
         _get_logger().warn(f"多人站位: {w}")
-    return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}
+    return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings,
+            "structured_issues": structured}
 
 
 # ============================================================================

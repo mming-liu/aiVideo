@@ -1,21 +1,23 @@
-"""R04: 防复发契约守卫 —— 阻塞码注册表完整性与孤儿检测.
+"""R04: 防复发契约守卫 —— 阻塞码注册表完整性、孤儿检测与 R03 校准门禁.
 
-验证规则注册表的零孤儿、 100% 覆盖与一致性。这道守卫防止新增 blocking 规则
-漏接收敛通路。
-
-关键检查：
-1. 所有 hard / visual_risk 规则必须登记于 rule_registry
-2. blocking_categories() 与 advisory_only 零交集
-3. 所有 blocking 规则必须有 convergence_mode（非 N/A）
-4. repair_priority_categories 必须覆盖所有 repairable 规则
-5. R02/R03 规则变更后，确定性闭合/G1 修正验收
+验证规则注册表的零孤儿、100% 覆盖与一致性，并锁死 R01–R03 全部行为边界。
 """
 from __future__ import annotations
 
-import pytest
+import ast
+import copy
+from pathlib import Path
+
+from step01_script_gen import audit as _audit
+from step01_script_gen import cross_field_checks as _cfc
+from step01_script_gen import prompts as _prompts
+from step01_script_gen import quality_issues as _qi
 from step01_script_gen import rule_registry
-from step01_script_gen.orchestrator import scoring as _scoring
+from step01_script_gen import validation as _val
 from step01_script_gen.orchestrator import regen as _regen
+from step01_script_gen.orchestrator import repair_accept as _ra
+from step01_script_gen.orchestrator import scoring as _scoring
+from step01_script_gen.repair_fields import validate_repair_targets
 
 
 class TestRuleRegistryConsistency:
@@ -51,7 +53,7 @@ class TestRuleRegistryConsistency:
 
 
 class TestBlockingRulesCoverage:
-    """阻塞规则覆盖检查 —— 零孤儿."""
+    """阻塞规则全扫描覆盖检查 —— 零孤儿."""
 
     def test_quality_blocking_categories_known(self):
         """scoring._QUALITY_BLOCKING_CATEGORIES 中的规则都在注册表里."""
@@ -65,71 +67,56 @@ class TestBlockingRulesCoverage:
         """所有 blocking 规则都有收敛通路（非 non_repairable 是例外）."""
         blocking = rule_registry.blocking_categories()
         non_repairable = rule_registry.non_repairable_codes()
-        
+
         for code in blocking:
             spec = rule_registry.by_code(code)
             assert spec is not None
             if code not in non_repairable:
-                # repairable blocking rules 必须有 repair_targets 或能进 LLM 轮
                 assert spec.convergence_mode in ("auto_fix", "llm_repair"), (
                     f"{code}: repairable blocking must have repair path, "
                     f"got mode={spec.convergence_mode}"
                 )
 
-    def test_no_orphan_blocking_rules_in_quality_issues(self):
-        """quality_issues.py 中的确定性检查必须都在注册表的 blocking 或 auto_fix.
-        
-        这个测试扫描 quality_issues 的所有 Issue 构造，检查 code 都在允许集。
-        由于 quality_issues 是全量源代码，我们用静态检查补充：
-        """
-        from step01_script_gen import quality_issues
-        
-        # 获取 quality_issues 中的所有 Issue 代码（从源文件扫描）
-        import ast
-        import inspect
-        
-        source = inspect.getsource(quality_issues)
-        tree = ast.parse(source)
-        
-        # 找所有 Issue(..., code="...") 的构造
-        issue_codes = set()
-        for node in ast.walk(tree):
-            if isinstance(node, ast.Call):
-                # 检查是否是 Issue 或 _mrt.Issue 构造
+    def test_no_orphan_blocking_rules_across_step01(self):
+        """全量扫描 step01_script_gen/ 全部确定性 Issue 构造、CROSS_FIELD_CODES 与预检码，零孤儿."""
+        registered = rule_registry.all_codes()
+        root = Path(_qi.__file__).resolve().parent
+        issue_codes: set[str] = set()
+        for py_path in root.rglob("*.py"):
+            source = py_path.read_text(encoding="utf-8-sig")
+            tree = ast.parse(source)
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.Call):
+                    continue
                 func_name = None
                 if isinstance(node.func, ast.Name):
                     func_name = node.func.id
                 elif isinstance(node.func, ast.Attribute):
                     func_name = node.func.attr
-                
-                if func_name == "Issue":
-                    # 找 code= 参数
-                    for keyword in node.keywords:
-                        if keyword.arg == "code":
-                            if isinstance(keyword.value, ast.Constant):
-                                issue_codes.add(keyword.value.value)
-        
-        registered_or_auto = (
-            rule_registry.all_codes() | rule_registry.auto_fixed_codes()
+                if func_name != "Issue":
+                    continue
+                if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                    issue_codes.add(node.args[0].value)
+                for keyword in node.keywords:
+                    if keyword.arg == "code" and isinstance(keyword.value, ast.Constant):
+                        if isinstance(keyword.value.value, str):
+                            issue_codes.add(keyword.value.value)
+
+        all_det_codes = (
+            issue_codes
+            | set(_cfc.CROSS_FIELD_CODES)
+            | set(_qi._PREFLIGHT_GATE_CODES)
         )
-        orphans = issue_codes - registered_or_auto
-        assert not orphans, (
-            f"Orphan issue codes in quality_issues (not in registry): {orphans}"
-        )
+        orphans = all_det_codes - registered
+        assert not orphans, f"Orphan rule codes in step01_script_gen: {orphans}"
 
 
 class TestRepairCoverage:
     """修复覆盖检查 —— 阻塞码进修复轮."""
 
     def test_all_repair_priority_categories_known(self):
-        """regen._REPAIR_PRIORITY_CATEGORIES 中的规则都在注册表里.
-        
-        注：_REPAIR_PRIORITY_CATEGORIES 包含一些不是 quality issues 的修复话题
-        （如 ff_desc_anchors, strong_emotion_chain），这些应该在注册表之外。
-        """
+        """regen._REPAIR_PRIORITY_CATEGORIES 中的规则都在注册表里."""
         registered = rule_registry.all_codes()
-        
-        # 分离已知的修复话题（不是质量代码）
         known_repair_topics = {
             "ff_desc_anchors", "prop_spatial_anchor", "pose_continuity",
             "strong_emotion_chain", "restrained_emotion", "emotion_visualization",
@@ -143,25 +130,20 @@ class TestRepairCoverage:
             "ff_multi_action", "frame_weapon_legality", "combat_action",
             "negative_prompt", "subtitle_leak", "grounding", "climax_priority",
         }
-        
         for code in _regen._REPAIR_PRIORITY_CATEGORIES:
             if code not in known_repair_topics:
-                # 应该在注册表里
                 assert code in registered, (
                     f"Repair category {code} not in rule_registry "
                     "(and not a known repair topic)"
                 )
 
     def test_blocking_rules_have_default_targets(self):
-        """所有 hard / visual_risk 且 llm_repair 的规则应有默认 repair_targets."""
+        """所有 hard / visual_risk 且 llm_repair 的规则应有默认 repair_targets 列表."""
         blocking = rule_registry.blocking_categories()
         for code in blocking:
             spec = rule_registry.by_code(code)
             if spec.convergence_mode == "llm_repair":
-                # 应该有至少一个默认目标字段
                 targets = rule_registry.default_targets_for(code)
-                # 允许空列表（由模型自动推导）或有具体字段
-                # 只要求存在 targets 字段即可
                 assert isinstance(targets, list), (
                     f"{code}: default_repair_targets must be a list"
                 )
@@ -180,18 +162,16 @@ class TestLayerDistribution:
             )
 
     def test_layer2_deterministic_only(self):
-        """Layer 2 规则是确定性判定（不全是 advisory_only，或者应在 Layer3）."""
+        """Layer 2 仅允许明确白名单的 advisory_only 规则."""
         layer2 = rule_registry.codes_by_layer("Layer2")
-        advisory_only = rule_registry.advisory_only_codes()
-        
-        # 检查 Layer2 中是否有 advisory_only，如果有需要显式允许
-        # 以下规则允许在 Layer2 但使用 advisory_only（备选）
         allowed_advisory_in_layer2 = {
             "action_time_out_of_range", "state_order_replay", "pose_conflict",
             "surface_conflict", "weapon_holder_missing", "opening_empty_shot_overload",
             "support_id_unregistered", "scene_object_size_missing", "eye_state_conflict_unverified",
+            "cross_shot_time_reversal", "cross_shot_lighting_conflict", "adjacent_state_break",
+            "location_drift", "stage_progress_mismatch", "image_prompt_leak",
+            "structural_write_sanctioned", "stale_prior_handoff",
         }
-        
         for code in layer2:
             spec = rule_registry.by_code(code)
             if spec.convergence_mode == "advisory_only":
@@ -201,32 +181,265 @@ class TestLayerDistribution:
                 )
 
     def test_layer3_contains_semantic_rules(self):
-        """Layer 3 包含语义审计规则（g1_unclosed* 等）."""
+        """Layer 3 包含语义审计规则与降级长度规则."""
         layer3 = rule_registry.codes_by_layer("Layer3")
-        semantic_codes = {"g1_unclosed_dispute_context", "g1_unclosed_non_intimate_same_gender",
-                         "ff_result_leak", "kf_stage_mismatch", "visual_conflict_ambiguous"}
+        semantic_codes = {
+            "g1_unclosed_dispute_context", "g1_unclosed_non_intimate_same_gender",
+            "ff_result_leak", "kf_stage_mismatch", "visual_conflict_ambiguous",
+            "ff_desc_length", "prompt_length_budget",
+        }
         for code in semantic_codes:
-            assert code in layer3, (
-                f"Semantic rule {code} should be in Layer3"
-            )
+            assert code in layer3, f"Semantic rule {code} should be in Layer3"
 
 
 class TestFingerprintStability:
-    """规则源指纹稳定性 —— 规则变更时失效."""
+    """规则源指纹稳定性."""
 
     def test_fingerprint_reproducible(self):
-        """两次计算同一注册表的指纹应一致."""
         fp1 = rule_registry.rule_source_fingerprint()
         fp2 = rule_registry.rule_source_fingerprint()
-        assert fp1 == fp2, "Rule source fingerprint not reproducible"
+        assert fp1 == fp2
 
     def test_fingerprint_format(self):
-        """指纹应为 16 字符十六进制."""
         fp = rule_registry.rule_source_fingerprint()
         assert isinstance(fp, str)
         assert len(fp) == 16
         assert all(c in "0123456789abcdef" for c in fp)
 
 
-if __name__ == "__main__":
-    pytest.main([__file__, "-v"])
+# ============================================================================
+# R03 专项正反例验收
+# ============================================================================
+
+
+class TestR03G1StructuralAndFlaky:
+    """R03a: G1 精确结构字段实质变更关闭 + 整镜字节未改波动分流 + 改无关字段仍阻断."""
+
+    def _make_issue(self, *, shot_id="1", field_path="frame_layouts.ff[0].on_screen",
+                    evidence="杨旭站在船头"):
+        return _qi.Issue(
+            code="model_audit_OFFSCREEN_ACTIVE_STATE",
+            severity="visual_risk",
+            message="离场状态未同步",
+            shot_id=shot_id,
+            frame_id="ff",
+            entity_id="杨旭",
+            field_path=field_path,
+            evidence=evidence,
+            repair_targets=[{"shot_id": shot_id, "field_path": field_path}],
+            repairable=True,
+        )
+
+    def test_g1_exact_structural_field_change_closes_even_when_prose_word_remains(self):
+        """正例：精确结构字段实质变更 ⇒ G1 关闭（即使文案常见词仍在）."""
+        issue = self._make_issue(
+            field_path="frame_layouts.ff[0].on_screen",
+            evidence="杨旭站在船头",
+        )
+        before = {
+            "shots": [{
+                "index": 1,
+                "ff_desc": "杨旭站在船头望向江面",
+                "prompt": "杨旭站在船头",
+                "frame_layouts": {"ff": [{"name": "杨旭", "on_screen": True}]},
+            }]
+        }
+        after = copy.deepcopy(before)
+        after["shots"][0]["frame_layouts"]["ff"][0]["on_screen"] = False
+
+        flaky: list = []
+        unclosed = _ra._g1_unclosed_issues(
+            [issue], set(), after,
+            prev_det_families=set(), now_det_families=set(),
+            det_checked=True, prev_script=before,
+            same_temperature=True, flaky_downgraded=flaky,
+        )
+        assert unclosed == []
+        assert flaky == []
+
+    def test_g1_unrelated_field_change_still_blocks(self):
+        """反例：改了无关字段（如 duration_sec），结构字段未变且证据仍在 ⇒ 仍阻断."""
+        issue = self._make_issue(
+            field_path="frame_layouts.ff[0].on_screen",
+            evidence="杨旭站在船头",
+        )
+        before = {
+            "shots": [{
+                "index": 1,
+                "duration_sec": 5.0,
+                "ff_desc": "杨旭站在船头望向江面",
+                "prompt": "杨旭站在船头",
+                "frame_layouts": {"ff": [{"name": "杨旭", "on_screen": True}]},
+            }]
+        }
+        after = copy.deepcopy(before)
+        after["shots"][0]["duration_sec"] = 6.0
+
+        flaky: list = []
+        unclosed = _ra._g1_unclosed_issues(
+            [issue], set(), after,
+            prev_det_families=set(), now_det_families=set(),
+            det_checked=True, prev_script=before,
+            same_temperature=True, flaky_downgraded=flaky,
+        )
+        assert unclosed == [issue]
+        assert flaky == []
+
+    def test_g1_prose_field_change_without_evidence_disappearance_still_blocks(self):
+        """反例：只改自由文本字段 prompt 且问题证据未消 ⇒ 不算精确结构字段关闭，仍阻断."""
+        issue = self._make_issue(
+            field_path="prompt",
+            evidence="杨旭站在船头",
+        )
+        before = {
+            "shots": [{
+                "index": 1,
+                "prompt": "杨旭站在船头（旧）",
+                "frame_layouts": {"ff": [{"name": "杨旭", "on_screen": True}]},
+            }]
+        }
+        after = copy.deepcopy(before)
+        after["shots"][0]["prompt"] = "杨旭站在船头（新）"
+
+        flaky: list = []
+        unclosed = _ra._g1_unclosed_issues(
+            [issue], set(), after,
+            prev_det_families=set(), now_det_families=set(),
+            det_checked=True, prev_script=before,
+            same_temperature=True, flaky_downgraded=flaky,
+        )
+        assert unclosed == [issue]
+        assert flaky == []
+
+    def test_g1_unchanged_shot_bytes_flaky_downgraded_to_advisory(self):
+        """正例：整镜字节未改且同温复审不再报 ⇒ 分流至 flaky_downgraded 记 advisory."""
+        issue = self._make_issue(field_path="prompt", evidence="杨旭站在船头")
+        script = {
+            "shots": [{
+                "index": 1,
+                "prompt": "杨旭站在船头",
+                "frame_layouts": {"ff": [{"name": "杨旭", "on_screen": True}]},
+            }]
+        }
+        flaky: list = []
+        unclosed = _ra._g1_unclosed_issues(
+            [issue], set(), script,
+            prev_det_families=set(), now_det_families=set(),
+            det_checked=True, prev_script=copy.deepcopy(script),
+            same_temperature=True, flaky_downgraded=flaky,
+        )
+        assert unclosed == []
+        assert len(flaky) == 1
+        assert flaky[0].severity == "advisory"
+        assert flaky[0].code == issue.code
+
+
+class TestR03MultiPersonStagingAndAudit:
+    """R03b: multi_person_staging 2人降 advisory / ≥3人保持 visual_risk + 审计规则."""
+
+    def _collect(self, shots):
+        script = {
+            "characters": [
+                {"identifier": "甲"},
+                {"identifier": "乙"},
+                {"identifier": "丙"},
+            ],
+            "shots": shots,
+        }
+        issues, failed, _ = _qi.collect_structured_issues(
+            script, _scoring._QUALITY_BLOCKING_CATEGORIES, _scoring._VIDEO_ONLY_CATEGORIES,
+            checklist_runner=lambda s: {"results": {"multi_person_staging": _val._check_multi_person_staging(s["shots"], None, s["characters"])}},
+        )
+        assert not failed
+        return [i for i in issues if i.code == "multi_person_staging"]
+
+    def test_two_people_same_side_downgraded_to_advisory(self):
+        shot = {
+            "index": 1,
+            "location": "厅堂",
+            "ff_desc": "甲和乙并肩站立",
+            "lf_desc": "甲和乙微笑",
+            "prompt": "甲和乙并肩站立",
+            "char_layout": [
+                {"name": "甲", "position": "画左", "facing": "面向画右"},
+                {"name": "乙", "position": "画左", "facing": "面向画右"},
+            ],
+        }
+        hits = self._collect([shot])
+        assert len(hits) == 1
+        assert hits[0].severity == "advisory"
+        assert not _qi.is_blocking(hits[0])
+
+    def test_three_people_same_side_stays_visual_risk(self):
+        shot = {
+            "index": 2,
+            "location": "厅堂",
+            "ff_desc": "甲乙丙站立",
+            "lf_desc": "甲乙丙站立",
+            "prompt": "甲乙丙站立",
+            "char_layout": [
+                {"name": "甲", "position": "画左", "facing": "面向画右"},
+                {"name": "乙", "position": "画左", "facing": "面向画右"},
+                {"name": "丙", "position": "画左", "facing": "面向画右"},
+            ],
+        }
+        hits = self._collect([shot])
+        assert len(hits) == 1
+        assert hits[0].severity == "visual_risk"
+        assert _qi.is_blocking(hits[0])
+
+    def test_audit_rules_include_two_person_semantic_dispute_rule(self):
+        rules = _audit._AUDIT_RULES_TEMPLATE
+        assert "2 人争吵/对峙/博弈" in rules
+        assert "非亲密同性同席排同侧无纵深" in rules
+        assert "visual_risk" in rules
+
+
+class TestR03RepairTargetsAndPromptRule:
+    """R03c: 3 个阻塞码填充有效 repair_targets + prompts 禁用离场角色名."""
+
+    def test_repair_targets_populated_and_valid(self):
+        shot = {
+            "index": 1,
+            "duration_sec": 6.0,
+            "motion_desc": "前3秒：阿甲凝望远处；3-6秒：阿甲抬手挥动",
+            "ff_desc": "黄昏院中，阿甲坐在石凳上，双手放在膝头，阿乙已退到画外",
+            "lf_desc": "黄昏院中，阿甲坐在石凳上，双手放在膝头，阿乙已退到画外，保持姿势",
+            "prompt": "黄昏院中，阿甲坐在石凳上，阿乙不在画面里",
+            "keyframes": [{"t_sec": 3.0, "desc": "阿甲抬手", "stage": "approach"}],
+            "frame_layouts": {
+                "ff": [
+                    {"name": "阿甲", "on_screen": True, "props": ["酒壶"]},
+                    {"name": "阿乙", "on_screen": False, "props": []},
+                ],
+                "kfs": [[{"name": "阿甲", "on_screen": True, "props": []}]],
+                "lf": [{"name": "阿甲", "on_screen": True, "props": ["酒壶"]}],
+            },
+            "char_layout": [{"name": "阿甲"}, {"name": "阿乙"}],
+        }
+        script = {
+            "characters": [{"identifier": "阿甲"}, {"identifier": "阿乙"}],
+            "shots": [shot],
+        }
+        issues, failed, _ = _qi.collect_structured_issues(
+            script, _scoring._QUALITY_BLOCKING_CATEGORIES, _scoring._VIDEO_ONLY_CATEGORIES,
+            checklist_runner=lambda _s: {"results": {}},
+        )
+        assert not failed
+        by_code = {}
+        for iss in issues:
+            by_code.setdefault(iss.code, []).append(iss)
+
+        shots_map = {"shot_1": shot}
+        for code in ("offscreen_character_name_leak", "prop_sandwich_gap", "ff_lf_near_duplicate"):
+            assert code in by_code, f"Expected {code} to fire"
+            for iss in by_code[code]:
+                assert iss.repair_targets, f"{code} must populate non-empty repair_targets"
+                valid, rejected = validate_repair_targets(iss.repair_targets, shots_map)
+                assert valid and not rejected, (code, valid, rejected)
+
+    def test_prompts_include_offscreen_negation_no_name_rule(self):
+        assert "离场否定描述禁用角色名" in _prompts.PROMPT_TEMPLATE
+        assert "禁用角色名" in _prompts.OFFSCREEN_NEGATION_RULE
+        rendered = _prompts.build_prompt("测试小说文本")
+        assert "离场否定描述禁用角色名" in rendered

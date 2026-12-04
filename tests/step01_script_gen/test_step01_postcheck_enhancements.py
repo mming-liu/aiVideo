@@ -458,7 +458,7 @@ def test_blocking_codes_authorize_only_their_minimal_field_surface():
           "lf_desc": "黄昏院中，阿甲坐在石凳上，双手放在膝头，目光低垂望向地面，"
                     "画面延续保持该状态",
           "char_layout": [{"name": "阿甲"}]},
-         "ff_lf_near_duplicate", {"ff_desc", "lf_desc"}),
+         "ff_lf_near_duplicate", {"ff_desc", "lf_desc", "prompt"}),
         ({"duration_sec": 3.0,
           "narration_segment": "阿甲道：你别走，把话说完，这里的事还没有了结，谁都不能离开。"},
          "speech_duration_over_shot_duration", {"duration"}),
@@ -468,7 +468,8 @@ def test_blocking_codes_authorize_only_their_minimal_field_surface():
                                    {"name": "阿乙", "on_screen": False}],
                             "lf": [{"name": "阿甲", "on_screen": True}],
                             "kfs": []}},
-         "offscreen_character_name_leak", {"ff_desc", "lf_desc", "prompt"}),
+         "offscreen_character_name_leak",
+         {"ff_desc", "prompt", "frame_layouts.ff.1.on_screen"}),
     )
     for overrides, code, expected in cases:
         shot = _shot(**overrides)

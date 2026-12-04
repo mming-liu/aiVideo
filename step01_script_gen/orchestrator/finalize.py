@@ -34,154 +34,118 @@ class FinalizeError(RuntimeError):
 # ============================================================================
 
 def _normalize_layout_presence_gaps(script: dict) -> int:
-    """R02: 后处理布局在场缺口——kf0/kf2 在镜且 kf1 无离场时补上 kf1 条目.
-    
-    同源于 quality_issues.layout_presence_gap 检查器。
-    真实数据结构：shot["frame_layouts"]={
-      "ff": [{character: X, on_screen: true, ...}],
-      "kfs": [[...], [...], ...],  # 按 kf 顺序
-      "lf": [{...}]
-    }
-    
-    返回修改镜头数（用于日志记录）。
-    规则：kf0/kf2 有布局（on_screen=true）+ kf1 无离场词 ⇒ 补 kf1 条目（深拷贝）
+    """R02: 后处理布局在场缺口——复用 `shared.script_preflight.find_layout_presence_gaps`.
+
+    按单角色集合差（前帧在场 & 后帧在场 - 中间帧在场，且中间帧无离场证据）
+    把缺失的那个角色条目从最近前序关键帧深拷贝追加进中间帧列表；
+    即使中间帧已有其他角色（如张十三、听香）也能精准补齐缺失的那个角色（如杨旭）。
     """
+    from shared.script_preflight import find_layout_presence_gaps, _norm as _preflight_norm
+    from shared.spatial_contract import entry_in_scene, spatial_contract_verified
+
+    if not isinstance(script, dict):
+        return 0
+    verified = spatial_contract_verified(script)
     changed = 0
     for shot in (script.get("shots") or []):
         if not isinstance(shot, dict):
             continue
-        
         layouts = shot.get("frame_layouts")
         if not isinstance(layouts, dict):
             continue
-        
-        # 获取 kf0/kf1/kf2 的布局条目列表
         kfs_list = layouts.get("kfs")
         if not isinstance(kfs_list, list) or len(kfs_list) < 3:
             continue
-        
-        # 保证每个 kf 位置都是列表
-        kf0 = kfs_list[0]
-        kf1 = kfs_list[1]
-        kf2 = kfs_list[2]
-        
-        # 转换为标准列表格式（非列表的当做空）
-        kf0_entries = kf0 if isinstance(kf0, list) else []
-        kf1_entries = kf1 if isinstance(kf1, list) else []
-        kf2_entries = kf2 if isinstance(kf2, list) else []
-        
-        # 判定：kf0 和 kf2 都有在场条目（至少一个元素）
-        if not kf0_entries or not kf2_entries:
+
+        gaps = find_layout_presence_gaps(shot, verified=verified)
+        if not gaps:
             continue
-        
-        # 判定：kf1 为空且无离场词
-        if kf1_entries:
-            # kf1 已经有条目，不补
-            continue
-        
-        kfs = shot.get("keyframes") or []
-        if len(kfs) < 3:
-            continue
-        kf1_desc = str(kfs[1].get("desc") or "") if isinstance(kfs[1], dict) else ""
-        exit_words = ("离开", "离场", "走出", "消失", "离开镜头", "走出镜头")
-        if any(w in kf1_desc for w in exit_words):
-            # kf1 已明确记录离场，无需补
-            continue
-        
-        # 修复：从 kf0 深拷贝到 kf1
-        kfs_list[1] = copy.deepcopy(kf0_entries)
-        changed += 1
-    
+
+        shot_changed = False
+        for gap in sorted(gaps, key=lambda g: g["frame_index"]):
+            fi = gap["frame_index"]
+            name = gap["name"]
+            if fi >= len(kfs_list):
+                continue
+
+            src_entry = None
+            for prev_idx in range(fi - 1, -1, -1):
+                prev_bucket = kfs_list[prev_idx]
+                if not isinstance(prev_bucket, list):
+                    continue
+                for candidate in prev_bucket:
+                    if (isinstance(candidate, dict)
+                            and entry_in_scene(candidate, verified)
+                            and _preflight_norm(candidate.get("name")) == name):
+                        src_entry = candidate
+                        break
+                if src_entry is not None:
+                    break
+            if src_entry is None:
+                continue
+
+            target_bucket = kfs_list[fi]
+            if not isinstance(target_bucket, list):
+                target_bucket = []
+                kfs_list[fi] = target_bucket
+
+            existing = next(
+                (e for e in target_bucket
+                 if isinstance(e, dict) and _preflight_norm(e.get("name")) == name),
+                None,
+            )
+            if existing is not None:
+                if existing.get("on_screen") is False:
+                    existing["on_screen"] = True
+                    shot_changed = True
+                if verified and existing.get("presence") == "absent":
+                    existing["presence"] = "present"
+                    shot_changed = True
+            else:
+                target_bucket.append(copy.deepcopy(src_entry))
+                shot_changed = True
+
+        if shot_changed:
+            changed += 1
+
     return changed
 
 
 def _normalize_released_props(script: dict) -> int:
-    """R02: 后处理道具放下同步——desc 中描述放下道具 X 时从 frame_layouts.props 移除 X.
-    
-    同源于 quality_issues.prop_possession_consistency 检查器。
-    真实数据结构：shot["frame_layouts"][frame][i]["props"] = ["prop1", "prop2"]
-    
-    返回修改镜头数。
-    规则：逐帧检查描述中的释放标记，如匹配则从该角色 props 中移除道具
+    """R02: 后处理道具放下同步——复用 `cross_field_checks.find_released_props`.
+
+    直接消费 `prop_possession_consistency` 同源检测器识别的精确
+    `(shot, frame, character, prop)`，只移除实锤被该角色在该帧释放的那几个道具，
+    保留同角色未放下的其它道具与同帧其它角色的道具。
     """
+    from step01_script_gen.cross_field_checks import find_released_props
+
+    if not isinstance(script, dict):
+        return 0
     changed = 0
-    
-    # 释放词表（同源自 cross_field_checks._RELEASE_MARKERS）
-    release_words = (
-        "已脱手", "脱手", "滑落", "掉落", "坠入", "坠地", "放下", "松开",
-        "丢了", "掷出", "抛出", "撒手", "已空", "搁",
-    )
-    
-    for shot in (script.get("shots") or []):
-        if not isinstance(shot, dict):
+    targets = []
+    if isinstance(script.get("hook"), dict):
+        targets.append(script["hook"])
+    targets.extend(s for s in (script.get("shots") or []) if isinstance(s, dict))
+
+    for shot in targets:
+        findings = find_released_props(shot)
+        if not findings:
             continue
-        
-        layouts = shot.get("frame_layouts")
-        if not isinstance(layouts, dict):
-            continue
-        
-        # 收集所有帧的描述与对应 props 列表
         shot_changed = False
-        
-        # ff 帧
-        ff_desc = str(shot.get("ff_desc") or "")
-        ff_entries = layouts.get("ff")
-        if isinstance(ff_entries, list) and ff_desc and any(w in ff_desc for w in release_words):
-            for entry in ff_entries:
-                if isinstance(entry, dict):
-                    props = entry.get("props")
-                    if isinstance(props, list):
-                        # 找出在描述中释放的道具（简单匹配：描述中出现该道具名且有释放词）
-                        new_props = []
-                        for prop in props:
-                            prop_str = str(prop).strip()
-                            if prop_str and prop_str in ff_desc:
-                                # 该道具在描述中被释放，跳过（移除）
-                                shot_changed = True
-                            else:
-                                new_props.append(prop)
-                        entry["props"] = new_props
-        
-        # lf 帧
-        lf_desc = str(shot.get("lf_desc") or "")
-        lf_entries = layouts.get("lf")
-        if isinstance(lf_entries, list) and lf_desc and any(w in lf_desc for w in release_words):
-            for entry in lf_entries:
-                if isinstance(entry, dict):
-                    props = entry.get("props")
-                    if isinstance(props, list):
-                        new_props = []
-                        for prop in props:
-                            prop_str = str(prop).strip()
-                            if prop_str and prop_str in lf_desc:
-                                shot_changed = True
-                            else:
-                                new_props.append(prop)
-                        entry["props"] = new_props
-        
-        # kfs 帧
-        kfs = shot.get("keyframes") or []
-        kfs_entries_list = layouts.get("kfs") or []
-        for i, entries in enumerate(kfs_entries_list):
-            if isinstance(entries, list) and i < len(kfs):
-                kf_text = str(kfs[i].get("desc") or "") if isinstance(kfs[i], dict) else ""
-                if kf_text and any(w in kf_text for w in release_words):
-                    for entry in entries:
-                        if isinstance(entry, dict):
-                            props = entry.get("props")
-                            if isinstance(props, list):
-                                new_props = []
-                                for prop in props:
-                                    prop_str = str(prop).strip()
-                                    if prop_str and prop_str in kf_text:
-                                        shot_changed = True
-                                    else:
-                                        new_props.append(prop)
-                                entry["props"] = new_props
-        
+        for rec in findings:
+            entry = rec["entry"]
+            bad_set = {str(p).strip() for p in rec["props"] if str(p).strip()}
+            orig_props = entry.get("props")
+            if not isinstance(orig_props, list) or not bad_set:
+                continue
+            new_props = [p for p in orig_props if str(p).strip() not in bad_set]
+            if len(new_props) != len(orig_props):
+                entry["props"] = new_props
+                shot_changed = True
         if shot_changed:
             changed += 1
-    
+
     return changed
 
 

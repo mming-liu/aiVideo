@@ -123,17 +123,16 @@ def _has_any(text: str, words) -> bool:
     return any(w and w in text for w in words)
 
 
-def check_layout_presence(shot: dict, verified: bool = False) -> list[dict]:
-    """C1：关键帧序列里「在-不在-在」的角色 = 漏画（无离场证据时）."""
+def find_layout_presence_gaps(shot: dict, verified: bool = False) -> list[dict]:
+    """C1 原始结构化缺口列表（只读，供 `check_layout_presence` 与 Layer 1 闭合共用）."""
     frames = _frames(shot)
     if len(frames) < 3:
         return []
-    idx = int(shot.get("index") or 0)
     from shared.spatial_contract import entry_in_scene
     # 在场（非出镜）才算「在」：画外在场的人不应被报成漏画（仅空间契约已验证时）
     present = [{_norm(e.get("name")) for e in ents if entry_in_scene(e, verified)}
                for _label, ents, _d in frames]
-    issues = []
+    gaps = []
     names = set().union(*present) if present else set()
     for name in sorted(names):
         if not name:
@@ -148,16 +147,31 @@ def check_layout_presence(shot: dict, verified: bool = False) -> list[dict]:
             desc = frames[i][2]
             if _has_any(desc, _EXIT_EVIDENCE):
                 continue
-            issues.append({
-                "code": "layout_presence_gap",
-                "severity": "hard",
-                "shot": idx,
+            gaps.append({
+                "frame_index": i,
                 "frame": frames[i][0],
-                "message": ("%s 是 %s 与 %s 的中间帧，但该帧 frame_layouts 里没有 %s，"
-                            "描述也无离场证据 ⇒ 出图会漏掉这个在镜角色"
-                            % (frames[i][0], frames[i - 1][0], frames[i + 1][0], name)),
+                "prev_frame": frames[i - 1][0],
+                "next_frame": frames[i + 1][0],
+                "name": name,
             })
-    return issues
+    return gaps
+
+
+def check_layout_presence(shot: dict, verified: bool = False) -> list[dict]:
+    """C1：关键帧序列里「在-不在-在」的角色 = 漏画（无离场证据时）."""
+    idx = int(shot.get("index") or 0)
+    return [
+        {
+            "code": "layout_presence_gap",
+            "severity": "hard",
+            "shot": idx,
+            "frame": g["frame"],
+            "message": ("%s 是 %s 与 %s 的中间帧，但该帧 frame_layouts 里没有 %s，"
+                        "描述也无离场证据 ⇒ 出图会漏掉这个在镜角色"
+                        % (g["frame"], g["prev_frame"], g["next_frame"], g["name"])),
+        }
+        for g in find_layout_presence_gaps(shot, verified=verified)
+    ]
 
 
 def check_prop_chain(shot: dict, prev_shot: dict | None,

@@ -271,7 +271,8 @@ _AUDIT_RULES_TEMPLATE = """# 审查规则
 2. 是否省略理解剧情必需的信息；
 3. 首帧→动作→关键帧→尾帧是否成立；
 4. 哪些镜头重复表达同一信息；
-5. **时长上限（{duration_min}–{duration_max} 秒，取自本轮生效配置）只作用于正片 `body_duration`**（各镜 `duration_sec` 之和）；
+5. **2 人站位语义**：2 人同侧（均在画左或均在画右）且无纵深时，若属于**2 人争吵/对峙/博弈或非亲密同性同席排同侧无纵深**，须判 `visual_risk`（`severity="blocking"`）并给出调整站位对置或拉开纵深的 `repair_targets`；男女并肩泛舟等合理同侧构图不判缺陷；
+6. **时长上限（{duration_min}–{duration_max} 秒，取自本轮生效配置）只作用于正片 `body_duration`**（各镜 `duration_sec` 之和）；
    正片超过 {duration_max} 秒即判 blocking，不得因钩子另算而豁免；
    `hook_duration` 单独计时、**不计入**；`total_duration` = 正片 + 钩子，**不得**因为 `total_duration` 超过上限而判 blocking（用户裁决 2026-10-28）。
    无钩子时 `total_duration` 就等于 `body_duration`；本规则中的数字来自生效配置（`shared.config.duration_band()`），不是固定常量。

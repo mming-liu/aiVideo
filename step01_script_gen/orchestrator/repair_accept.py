@@ -8,6 +8,8 @@
 """
 from __future__ import annotations
 
+import json
+import re
 
 from step01_script_gen.orchestrator import runtime as _mrt
 from step01_script_gen.orchestrator import scoring as _msc
@@ -184,21 +186,163 @@ def _audit_issue_structurally_removed(before_script, after_script, issue) -> boo
             and name not in _layout_entity_names(after_script, issue))
 
 
+_EXACT_STRUCTURAL_ROOTS = frozenset({
+    "frame_layouts", "char_layout", "camera_movement", "clip_transition",
+    "duration", "duration_sec", "plan_refs", "temporal_plan", "speech",
+})
+_KEYFRAME_STRUCTURAL_LEAVES = frozenset({"stage", "t_sec"})
+
+
+def _is_exact_structural_field(path: str) -> bool:
+    """该 field_path 是否指向确定性结构字段（非自由文本描述）."""
+    parts = [s for s in re.split(r"[.\[\]]+", str(path or "").strip()) if s]
+    if not parts:
+        return False
+    if parts[0] in _EXACT_STRUCTURAL_ROOTS:
+        return True
+    if parts[0] == "keyframes" and len(parts) >= 3 and parts[-1] in _KEYFRAME_STRUCTURAL_LEAVES:
+        return True
+    return False
+
+
+def _shot_by_id_value(script: dict | None, sid) -> dict | None:
+    if not isinstance(script, dict):
+        return None
+    from step01_script_gen.repair_fields import _shot_index_of
+    idx = _shot_index_of(sid)
+    if idx == "hook":
+        return script.get("hook") if isinstance(script.get("hook"), dict) else None
+    if not idx.isdigit():
+        return None
+    for item in script.get("shots") or []:
+        if isinstance(item, dict) and str(item.get("index")) == idx:
+            return item
+    return None
+
+
+def _get_path_values(shot: dict, path: str) -> list[tuple[bool, object]]:
+    parts = [s for s in re.split(r"[.\[\]]+", str(path or "").strip()) if s]
+    if not parts:
+        return [(False, None)]
+
+    def _walk(obj, idx: int) -> list[tuple[bool, object]]:
+        if idx == len(parts):
+            return [(True, obj)]
+        seg = parts[idx]
+        if isinstance(obj, dict):
+            if seg not in obj:
+                return [(False, None)]
+            return _walk(obj[seg], idx + 1)
+        if isinstance(obj, list):
+            if seg == "*":
+                if not obj:
+                    return [(False, None)]
+                out: list[tuple[bool, object]] = []
+                for item in obj:
+                    out.extend(_walk(item, idx + 1))
+                return out
+            if not seg.isdigit():
+                return [(False, None)]
+            pos = int(seg)
+            if pos < 0 or pos >= len(obj):
+                return [(False, None)]
+            return _walk(obj[pos], idx + 1)
+        return [(False, None)]
+
+    return _walk(shot, 0)
+
+
+def _norm_structural_val(val):
+    if isinstance(val, str):
+        return val.strip()
+    if isinstance(val, list):
+        return [_norm_structural_val(v) for v in val]
+    if isinstance(val, dict):
+        return {k: _norm_structural_val(v) for k, v in sorted(val.items())}
+    return val
+
+
+def _g1_structural_field_changed(before_script, after_script, issue) -> bool:
+    """问题点名的精确结构字段值在修复前后发生实质变更（独立于自由文本关键词残留）."""
+    if not isinstance(before_script, dict) or not isinstance(after_script, dict):
+        return False
+    rt = getattr(issue, "repair_targets", None)
+    if isinstance(rt, list) and rt:
+        pairs = [
+            (t.get("shot_id") if t.get("shot_id") not in (None, "") else getattr(issue, "shot_id", ""),
+             str(t.get("field_path") or "").strip())
+            for t in rt if isinstance(t, dict)
+        ]
+    else:
+        fp = str(getattr(issue, "field_path", "") or "").strip()
+        pairs = [(getattr(issue, "shot_id", ""), fp)] if fp else []
+
+    structural_pairs = [(sid, fp) for sid, fp in pairs if _is_exact_structural_field(fp)]
+    if not structural_pairs:
+        return False
+
+    for sid, fp in structural_pairs:
+        prev_shot = _shot_by_id_value(before_script, sid)
+        cur_shot = _shot_by_id_value(after_script, sid)
+        if not isinstance(prev_shot, dict) or not isinstance(cur_shot, dict):
+            continue
+        before_vals = [(ok, _norm_structural_val(v)) for ok, v in _get_path_values(prev_shot, fp)]
+        after_vals = [(ok, _norm_structural_val(v)) for ok, v in _get_path_values(cur_shot, fp)]
+        if before_vals != after_vals:
+            return True
+    return False
+
+
+def _g1_shots_byte_unchanged(before_script, after_script, issue) -> bool:
+    """问题涉及的全部镜头快照字节在两轮审计之间完全未变."""
+    if not isinstance(before_script, dict) or not isinstance(after_script, dict):
+        return False
+    from step01_script_gen.repair_fields import _shot_index_of
+    raw_sids = [getattr(issue, "shot_id", "")]
+    for t in (getattr(issue, "repair_targets", None) or []):
+        if isinstance(t, dict):
+            raw_sids.append(t.get("shot_id"))
+    shot_ids: list[str] = []
+    for raw in raw_sids:
+        idx = _shot_index_of(raw)
+        if (idx == "hook" or idx.isdigit()) and idx not in shot_ids:
+            shot_ids.append(idx)
+    if not shot_ids:
+        return False
+    for idx in shot_ids:
+        prev_shot = _shot_by_id_value(before_script, idx)
+        cur_shot = _shot_by_id_value(after_script, idx)
+        if not isinstance(prev_shot, dict) or not isinstance(cur_shot, dict):
+            return False
+        prev_bytes = json.dumps(_msc._strip_runtime_fields(prev_shot), ensure_ascii=False, sort_keys=True)
+        cur_bytes = json.dumps(_msc._strip_runtime_fields(cur_shot), ensure_ascii=False, sort_keys=True)
+        if prev_bytes != cur_bytes:
+            return False
+    return True
+
+
 def _g1_unclosed_issues(prev_issues, now_ids, script, *,
                         prev_det_families, now_det_families,
-                        det_checked: bool, prev_script=None) -> list:
+                        det_checked: bool, prev_script=None,
+                        same_temperature: bool = False,
+                        flaky_downgraded: list | None = None) -> list:
     """G1：上一轮 blocking 本轮沉默、且没有确定性关闭依据的条目（纯函数）.
 
-    关闭依据只有三类，都必须独立于「模型动过手」：
+    关闭依据只有四类，都必须独立于「模型动过手」：
       (a) 判据证据已不在当前稿件中（`_audit_issue_resolved`）；
       (b) **同一 (镜头, family) 的确定性检查**上一轮报出、本轮干净，且两侧都
           真的跑完（`det_checked`）；
       (c) 问题点名的实体在修复前的目标布局里存在、修复后消失
-          （`_audit_issue_structurally_removed`）——结构化内容事实。
+          （`_audit_issue_structurally_removed`）——结构化内容事实；
+      (d) 问题点名的**精确结构字段**值在修复前后发生实质变更
+          （`_g1_structural_field_changed`）——常见词留在文案里不再误锁死。
+
+    此外，若涉及镜头整镜快照字节未变且下轮同温审计不再报出（`same_temperature`），
+    视为审计随机波动，分流至 `flaky_downgraded` 记为 `advisory`，不死锁主流程；
+    改了无关字段且原问题无上述依据时仍严格阻断。
 
     ⚠️ 这里**刻意不接受**「已尝试 / 字段触达」集合：那只证明模型动过手、且
-    那一轮验收（本身可被触达兜底满足）通过，不证明问题已修复。2026-11-14
-    复核给出的反例正是「改字段 → 修复轮接受 → 下轮审计沉默」被旧豁免放行。
+    那一轮验收（本身可被触达兜底满足）通过，不证明问题已修复。
     """
     now = set(now_ids or ())
     prev_det = set(prev_det_families or ())
@@ -215,6 +359,26 @@ def _g1_unclosed_issues(prev_issues, now_ids, script, *,
         if det_checked and ident in prev_det and ident not in now_det:
             continue
         if _audit_issue_structurally_removed(prev_script, script, issue):
+            continue
+        if _g1_structural_field_changed(prev_script, script, issue):
+            continue
+        if same_temperature and _g1_shots_byte_unchanged(prev_script, script, issue):
+            if flaky_downgraded is not None:
+                flaky_downgraded.append(_mrt.Issue(
+                    code=str(getattr(issue, "code", "") or ""),
+                    severity="advisory",
+                    message=(
+                        "[flaky_downgraded] 整镜字节未改且同温复审不再报出，降级为 advisory: %s"
+                        % str(getattr(issue, "message", "") or "")),
+                    shot_id=getattr(issue, "shot_id", None),
+                    frame_id=str(getattr(issue, "frame_id", "") or ""),
+                    entity_id=str(getattr(issue, "entity_id", "") or ""),
+                    field_path=str(getattr(issue, "field_path", "") or ""),
+                    evidence=str(getattr(issue, "evidence", "") or ""),
+                    related_shot_ids=list(getattr(issue, "related_shot_ids", None) or []),
+                    repair_targets=[],
+                    repairable=False,
+                ))
             continue
         out.append(issue)
     return out

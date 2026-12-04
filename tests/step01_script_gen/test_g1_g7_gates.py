@@ -284,3 +284,82 @@ def test_causality_codes_share_one_family_across_renames():
         [_prev], {_ident_now}, {"shots": [{"index": 1, "prompt": "原样"}]},
         prev_det_families=set(), now_det_families=set(),
         det_checked=True) == []
+
+
+def test_g1_commit_unchanged_shot_flaky_downgraded_and_commits(chapter, monkeypatch):
+    """R03 真实提交入口：第 1 轮报未改动镜头 2 的问题、第 2 轮同温审计不再报 ⇒ 分流 flaky_downgraded(advisory) 并 COMMITTED."""
+    import step01_script_gen.main as m
+    from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT, RULE_VERSION
+
+    monkeypatch.setattr(m, "collect_structured_issues", lambda *a, **k: ([], False, RULE_VERSION))
+    issue_shot1 = _g1_issue()
+    issue_shot2 = {
+        "code": "model_audit_TEMP_FLAKY", "shot_id": "2", "frame_id": "", "entity_id": "",
+        "field_path": "prompt", "severity": "visual_risk", "message": "镜头2偶发误报",
+        "evidence": "",
+        "repair_targets": [{"shot_id": "2", "field_path": "prompt"}],
+    }
+    calls = _fake_audit(monkeypatch, lambda s, n: _audit_payload(
+        s, issues=[] if n > 1 else [issue_shot1, issue_shot2],
+        scope=m.STEP01_AUDIT_SCOPE, fingerprint=RULE_SOURCE_FINGERPRINT))
+
+    def repair(script, novel_text, **kw):
+        out = copy.deepcopy(script)
+        # 只修镜头1（清除其证据）；镜头2整镜字节保持完全不动
+        out["shots"][0]["prompt"] = "[中景] 镜头1已彻底重写"
+        return out
+
+    monkeypatch.setattr(m, "_repair_shot_warnings", repair)
+    # 给 shot 1 一个不在修复后文本中的证据以正常关闭 shot 1
+    issue_shot1["evidence"] = "旧镜头1未修文本"
+    base_script = _script()
+    base_script["shots"][0]["prompt"] = "旧镜头1未修文本"
+    _, summary = m._commit_step01_outputs(base_script, "")
+
+    assert calls["n"] == 2
+    assert summary["status"] == "COMMITTED", summary
+    flaky = summary.get("flaky_downgraded") or []
+    assert len(flaky) == 1
+    assert flaky[0]["shot_id"] == "2"
+    assert flaky[0]["severity"] == "advisory"
+
+
+def test_g1_middle_round_does_not_break_when_other_issues_remain(chapter, monkeypatch):
+    """R03 真实提交入口：中间轮 G1 未闭合但仍有其它 blocking 待修时不 break，继续走完剩余修复轮."""
+    import step01_script_gen.main as m
+    from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT, RULE_VERSION
+
+    monkeypatch.setattr(m, "collect_structured_issues", lambda *a, **k: ([], False, RULE_VERSION))
+    issue1 = _g1_issue()  # shot 1
+    issue2 = {
+        "code": "model_audit_OTHER_ISSUE", "shot_id": "2", "frame_id": "", "entity_id": "",
+        "field_path": "prompt", "severity": "visual_risk", "message": "镜头2待修",
+        "evidence": "",
+        "repair_targets": [{"shot_id": "2", "field_path": "prompt"}],
+    }
+
+    def audit_fn(s, n):
+        if n == 1:
+            return _audit_payload(s, issues=[issue1, issue2],
+                                  scope=m.STEP01_AUDIT_SCOPE, fingerprint=RULE_SOURCE_FINGERPRINT)
+        # 第 2 轮起 issue1 沉默（触发 G1），issue2 仍在（第 3 轮时不再报）
+        return _audit_payload(s, issues=[issue2] if n == 2 else [],
+                              scope=m.STEP01_AUDIT_SCOPE, fingerprint=RULE_SOURCE_FINGERPRINT)
+
+    calls = _fake_audit(monkeypatch, audit_fn)
+
+    def repair(script, novel_text, **kw):
+        out = copy.deepcopy(script)
+        if calls["n"] == 1:
+            out["shots"][0]["prompt"] = "镜头1改过但无关闭依据"
+        elif calls["n"] == 2:
+            out["shots"][1]["prompt"] = "镜头2在第2轮被继续修复"
+        return out
+
+    monkeypatch.setattr(m, "_repair_shot_warnings", repair)
+    _, summary = m._commit_step01_outputs(_script(), "")
+
+    # 证明第 2 轮没有在 G1 处被提前 break，而是继续进入第 2 次修复与第 3 次审计
+    assert calls["n"] >= 3, summary
+    assert summary["status"] == "BLOCK"
+    assert summary["audit_repair_rounds"] >= 2

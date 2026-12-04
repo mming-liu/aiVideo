@@ -60,6 +60,7 @@
 **`on_screen` 决定 QC 期望人数（治 lf 互斥根因）**：
 - ✅ 正确：lf「某角色已退出画面不见踪影」→ lf 项 `{{"name": "神秘人", "on_screen": false, ...}}`
 - ❌ 错误：把已退场角色 lf 项 `on_screen: true` → QC 期望 3 人，模型多画人头（互斥 bug）
+- **离场否定描述禁用角色名**：{{OFFSCREEN_NEGATION_RULE}}
 
 **空镜 = 三桶全 `[]`**：
 - ✅ 正确：`{{"ff": [], "lf": [], "kfs": []}}`

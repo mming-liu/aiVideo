@@ -43,6 +43,11 @@ _PROMPTS_DIR = Path(__file__).parent / "prompts"
 # 渲染后若还有残留占位符 → **直接抛错**：让模型看到 `{{...}}` 比少一条规则更糟。
 _PLACEHOLDER_RE = re.compile(r"\{\{[A-Z_]+\}\}")
 
+OFFSCREEN_NEGATION_RULE = (
+    "人物离场后的否定描述禁用角色名，改用泛称（如「画外」「身后」「无人」等），"
+    "禁止在 ff_desc / lf_desc / prompt 中写出未上镜或已离场的具体角色名（违者判 offscreen_character_name_leak）。"
+)
+
 
 def _cap_range(lo: float, hi: float, cap: float) -> str:
     """类型推荐区间——上限夹到生效 cap，下限不低于 3.5s（与 `_dur_range` 同口径）."""
@@ -79,6 +84,7 @@ def render_prompt_template(text: str) -> str:
         "DIALOGUE_TARGET": _cap_range(6, 12, cap),
         "DUR_RANGES": "对话镜 %s / 动作·打斗·空镜 %s / 过渡 %s" % (
             _cap_range(6, 15, cap), _cap_range(3.5, 8, cap), _cap_range(4, 8, cap)),
+        "OFFSCREEN_NEGATION_RULE": OFFSCREEN_NEGATION_RULE,
     }
     out = text
     for key, value in table.items():

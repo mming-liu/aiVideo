@@ -246,8 +246,9 @@ _RELEASE_MARKERS = (
 )
 
 
-def _possession_issues(shot: dict, shot_id) -> list[Issue]:
-    issues: list[Issue] = []
+def find_released_props(shot: dict) -> list[dict]:
+    """返回精确的道具释放冲突记录（供 `_possession_issues` 与 Layer 1 闭合共用）."""
+    findings: list[dict] = []
     for frame_id in frame_ids(shot):
         entries = frame_entries(shot, frame_id)
         if not entries:
@@ -259,34 +260,52 @@ def _possession_issues(shot: dict, shot_id) -> list[Issue]:
                            if asserted_marker(c, _RELEASE_MARKERS)]
         if not release_clauses:
             continue
+        names = list({_norm_name(e.get("name")) for e in entries}
+                     | {_norm_name(e.get("name")) for e in shot.get("char_layout") or []
+                        if isinstance(e, dict)})
         for entry in entries:
             props = [str(p).strip() for p in (entry.get("props") or [])
                      if str(p).strip()]
             if not props:
                 continue
+            owner_name = _norm_name(entry.get("name"))
             # 释放句里必须**点名**该道具——「他放下手里的东西」不含道具名时不判，
             # 那属于开放语义，交 final audit。
-            names = list({_norm_name(e.get("name")) for e in entries}
-                         | {_norm_name(e.get("name")) for e in shot.get("char_layout") or []
-                            if isinstance(e, dict)})
             bad = [p for p in props if any(p in c for c in release_clauses)
                    and prop_state_owner(text, p, names,
                        [_norm_name(e.get("name")) for e in entries
                         if p in (e.get("props") or [])], _RELEASE_MARKERS)
-                   == _norm_name(entry.get("name"))]
+                   == owner_name]
             if not bad:
                 continue
             clause = next(c for c in release_clauses if any(p in c for p in bad))
-            issues.append(Issue(
-                code="prop_possession_consistency", severity="visual_risk",
-                message=(f"{frame_id} 描述称「{clause}」，"
-                         f"但布局中 {_norm_name(entry.get('name'))} 仍持有 "
-                         f"{'/'.join(bad)}"),
-                shot_id=shot_id, frame_id=frame_id,
-                entity_id=_norm_name(entry.get("name")),
-                field_path=_layout_field_path(frame_id, "props"),
-                evidence=clause, repairable=True,
-            ))
+            findings.append({
+                "frame_id": frame_id,
+                "entity_id": owner_name,
+                "entry": entry,
+                "props": bad,
+                "clause": clause,
+            })
+    return findings
+
+
+def _possession_issues(shot: dict, shot_id) -> list[Issue]:
+    issues: list[Issue] = []
+    for rec in find_released_props(shot):
+        frame_id = rec["frame_id"]
+        owner_name = rec["entity_id"]
+        bad = rec["props"]
+        clause = rec["clause"]
+        issues.append(Issue(
+            code="prop_possession_consistency", severity="visual_risk",
+            message=(f"{frame_id} 描述称「{clause}」，"
+                     f"但布局中 {owner_name} 仍持有 "
+                     f"{'/'.join(bad)}"),
+            shot_id=shot_id, frame_id=frame_id,
+            entity_id=owner_name,
+            field_path=_layout_field_path(frame_id, "props"),
+            evidence=clause, repairable=True,
+        ))
     return issues
 
 
@@ -806,13 +825,30 @@ def _sandwich_prop_issues(shot: dict, shot_id, verified: bool = False) -> list[I
                     continue  # 角色整条缺失由 frame_presence_gap 负责
                 if prop in [str(p).strip() for p in (kf_entry.get("props") or [])]:
                     continue
+                kf_idx = int(fid[2:])
+                raw_kfs = (shot.get("frame_layouts") or {}).get("kfs") or []
+                raw_bucket = (raw_kfs[kf_idx] if kf_idx < len(raw_kfs)
+                              and isinstance(raw_kfs[kf_idx], list) else [])
+                entry_idx = next(
+                    (idx for idx, item in enumerate(raw_bucket) if item is kf_entry),
+                    None,
+                )
+                rt = None
+                if entry_idx is not None:
+                    target_fp = (
+                        f"frame_layouts.kfs[{kf_idx}][{entry_idx}].props"
+                        if "props" in kf_entry
+                        else f"frame_layouts.kfs[{kf_idx}][{entry_idx}]"
+                    )
+                    rt = [{"shot_id": str(shot_id), "field_path": target_fp}]
                 issues.append(Issue(
                     code="prop_sandwich_gap", severity="visual_risk",
                     message=(f"{name} 在 ff 与 lf 都持有 {prop}，但 {fid} 布局中丢失该道具，"
                              f"且镜内没有拾取、脱手或夺取的描述（道具三明治空洞）"),
                     shot_id=shot_id, frame_id=fid, entity_id=name,
                     field_path=_layout_field_path(fid, "props"),
-                    evidence=f"ff/lf 均持有 {prop}，{fid} 缺失", repairable=True,
+                    evidence=f"ff/lf 均持有 {prop}，{fid} 缺失",
+                    repair_targets=rt, repairable=True,
                 ))
     return issues
 
