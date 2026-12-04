@@ -29,6 +29,89 @@ class FinalizeError(RuntimeError):
     """
 
 
+# ============================================================================
+# Layer 1: Deterministic Derivation Post-Processing (R02)
+# ============================================================================
+
+def _normalize_layout_presence_gaps(script: dict) -> int:
+    """R02: 后处理布局在场缺口——kf0/kf2 在镜且 kf1 无离场时补上 kf1 条目.
+    
+    返回修改镜头数（用于日志记录）。
+    规则来源：layout_presence_gap 确定性同步，不交给 LLM。
+    """
+    changed = 0
+    for shot in (script.get("shots") or []):
+        if not isinstance(shot, dict):
+            continue
+        kfs = shot.get("keyframes") or []
+        if len(kfs) < 3:
+            continue
+        kf0, kf1, kf2 = kfs[0], kfs[1], kfs[2]
+        if not all(isinstance(k, dict) for k in (kf0, kf1, kf2)):
+            continue
+        
+        # 判定：kf0 和 kf2 都在镜（char_layout 非空），kf1 无离场词
+        kf0_chars = kf0.get("char_layout") or {}
+        kf2_chars = kf2.get("char_layout") or {}
+        if not (kf0_chars and kf2_chars):
+            continue
+        
+        kf1_desc = str(kf1.get("desc") or "")
+        exit_words = ("离开", "离场", "走出", "消失", "离开镜头", "走出镜头")
+        if any(w in kf1_desc for w in exit_words):
+            continue  # kf1 已明确记录离场，无需修复
+        
+        # 修复：从 kf0 继承 char_layout 到 kf1（深拷贝，幂等）
+        kf1_existing = kf1.get("char_layout")
+        if kf1_existing:
+            continue  # 已有布局，不覆盖
+        
+        kf1["char_layout"] = copy.deepcopy(kf0_chars)
+        changed += 1
+    
+    return changed
+
+
+def _normalize_released_props(script: dict) -> int:
+    """R02: 后处理道具放下同步——desc 中描述放下道具 X 时从 props 移除 X.
+    
+    返回修改镜头数。
+    规则来源：prop_possession_consistency 确定性同步，不交给 LLM。
+    """
+    changed = 0
+    for shot in (script.get("shots") or []):
+        if not isinstance(shot, dict):
+            continue
+        
+        desc = str(shot.get("ff_desc") or "") + " " + str(shot.get("lf_desc") or "")
+        if not desc.strip():
+            continue
+        
+        props = shot.get("props")
+        if not isinstance(props, list) or not props:
+            continue
+        
+        # 释放词表（描述放下/丢弃的道具）
+        release_words = ("放下", "放开", "丢弃", "抛出", "扔掉", "摔掉", "拿走", "收起")
+        released_props = set()
+        for prop_name in props:
+            prop_str = str(prop_name or "").strip()
+            if not prop_str:
+                continue
+            # 判定：desc 中出现"放下 X"或"丢弃 X"这样的表述
+            for release_word in release_words:
+                if f"{release_word}{prop_str}" in desc or f"{release_word}了{prop_str}" in desc:
+                    released_props.add(prop_str)
+                    break
+        
+        if released_props:
+            # 从 props 中移除已放下的道具
+            shot["props"] = [p for p in props if str(p or "").strip() not in released_props]
+            changed += 1
+    
+    return changed
+
+
 def _is_hook_enabled() -> bool:
     """运行期读取 HOOK_ENABLED（S16-1 根因 B）.
 
@@ -318,6 +401,22 @@ def finalize_step01_script(script: dict, *, novel_text: str = "",
             _mrt._logger.info(f"[FINALIZE] 折叠连续重复词句 {_n_rep} 处（{label}）")
     except Exception as _rep_err:
         _mrt._logger.warn(f"[FINALIZE] 重复折叠失败（保留原版）: {_rep_err}")
+    
+    # R02（2026-11-14）：Layer 1 确定性后处理（代码 100% 确定能闭合的问题）
+    # 在 hard-fix 之前运行，确保派生字段已同步，hard-fix 不会因为数据不一致报假错
+    try:
+        _n_layout = _normalize_layout_presence_gaps(script)
+        if _n_layout:
+            _mrt._logger.info(f"[FINALIZE] 补齐布局在场缺口 {_n_layout} 处（{label}）")
+    except Exception as _layout_err:
+        _mrt._logger.warn(f"[FINALIZE] 布局补齐失败（保留原版）: {_layout_err}")
+    
+    try:
+        _n_props = _normalize_released_props(script)
+        if _n_props:
+            _mrt._logger.info(f"[FINALIZE] 同步已放下道具 {_n_props} 处（{label}）")
+    except Exception as _props_err:
+        _mrt._logger.warn(f"[FINALIZE] 道具同步失败（保留原版）: {_props_err}")
 
     from step01_script_gen.constraints import run_hard_fix as _hfix_final
     from shared.semantic_barrier import TimeFieldWriteTracker

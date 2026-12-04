@@ -119,23 +119,12 @@ def _collect_hook_issues(script: dict) -> list[str]:
     return out
 
 
-_QUALITY_BLOCKING_CATEGORIES = {
-    "gaze_state_conflict",
-    "weapon_holder",
-    "kf_temporal_consistency",
-    "kf_time_window_alignment",
-    "kf_frame_redundancy",
-    "frame_layouts_required",
-    "prompt_length_budget",
-    "person_boat_position",
-    "multi_person_staging",
-    "ff_lf_redundancy",
-    "cross_shot_continuity",
-    "ff_desc_length",
-    "text_integrity",
-}
-
-
+# R01（2026-11-14）：从单源注册表派生规则集合
+# 保留原变量名以兼容现有外部导入与测试
+from step01_script_gen.rule_registry import blocking_categories as _get_blocking_categories
+_QUALITY_BLOCKING_CATEGORIES = _get_blocking_categories()
+# 注：原 _VIDEO_ONLY_CATEGORIES 包含不在阻塞集中的「仅视频生成」类规则
+# 这些不在 rule_registry 里（属于下游 Step02b 管辖），保持硬编码以保持向后兼容
 _VIDEO_ONLY_CATEGORIES = {
     "camera_movement",
     "camera_upgrade",
