@@ -102,6 +102,12 @@ def chapter(tmp_path, monkeypatch):
     monkeypatch.setattr(m, "_repair_shot_warnings",
                         lambda script, novel_text, **kw: script)
     monkeypatch.setattr(m, "_snapshot_run_artifacts", lambda script=None: None)
+    # run 级计时起点是**模块全局**（`_mrt._STEP_TIMING_T0`，正常只在 `main()` 拿锁
+    # 后由 `_timing_start()` 设置）。同进程内前面的用例一旦启动过计时，后续提交时序
+    # 用例就会继承一个正在耗尽的预算，修复轮直接 `budget_exhaust`（0 轮）——
+    # 「反馈重试这一轮必须真的跑到」这类断言就会失败，与用例想测的逻辑无关。
+    # 每个用例（= 一次独立提交事务）在这里重置，保证单跑与整组跑结论一致。
+    m._mrt._timing_start()
     return tmp_path
 
 
