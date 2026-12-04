@@ -255,6 +255,23 @@ def _verify_with_revision(plan, novel_text, *, model=None, deadline_monotonic=No
     return None, cur_problems, meter
 
 
+def _invalidate_lightweight_cache(cache_path, result: dict | None = None) -> None:
+    """统一核验或统一验收失败时，作废对应的轻量大纲缓存，避免下次重跑死循环命中已证伪大纲."""
+    if cache_path is None:
+        return
+    from step01_script_gen.lightweight_plan import cache_path_for
+    lpath = cache_path_for(cache_path)
+    if lpath is None:
+        return
+    try:
+        if lpath.exists():
+            lpath.unlink()
+            if isinstance(result, dict):
+                result.setdefault("cache", {})["lightweight_invalidated"] = True
+    except OSError:
+        pass
+
+
 def generate_unified_outline_result(
     novel_text: str, model=None, cache_path=None, *, source: str | None = None,
     deadline_monotonic=None, run_deadline_at=None, verify=None,
@@ -307,6 +324,7 @@ def generate_unified_outline_result(
             verify=verify, max_verifications=max_verifications, result=result)
         result["verification"] = meter
         if verified is None:
+            _invalidate_lightweight_cache(cache_path, result)
             result["plan"] = plan
             return _fail(result, "verification_failed",
                          "统一入口的内容核验未通过：%s"
@@ -324,6 +342,7 @@ def generate_unified_outline_result(
     from step01_script_gen.outline import plan_acceptance_problems
     problems = list(plan_acceptance_problems(plan, novel_text) or [])
     if problems:
+        _invalidate_lightweight_cache(cache_path, result)
         result["acceptance"] = {"problems": problems,
                                 "codes": sorted({str(p.get("code") or "") for p in problems}),
                                 "residual_class": "content", "verdict": "blocked"}

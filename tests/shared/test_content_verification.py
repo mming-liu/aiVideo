@@ -321,6 +321,21 @@ def test_voice_unit_must_be_a_real_novel_speech_with_a_speaker():
     assert "verify_voice_not_speech" in _got, _got
 
 
+def test_lightweight_plan_narration_unit_allows_novel_narration_without_speaker():
+    """lightweight_plan.v1 的旁白槽 n01 允许 source_kind=novel_narration 且无说话人，不误报 verify_voice_not_speech."""
+    from shared.fact_metadata import LEGACY_ACCEPTANCE_FIELD, LIGHTWEIGHT_ACCEPTANCE_VERSION
+    _v = _view()
+    _v["plan_basis"] = dict(_v.get("plan_basis") or {})
+    _v["plan_basis"][LEGACY_ACCEPTANCE_FIELD] = LIGHTWEIGHT_ACCEPTANCE_VERSION
+    _r = _record(_v, voices=[{"unit_uid": "n01", "verdict": cv.VERDICT_SUPPORTED,
+                              "source_kind": "novel_narration", "speaker": "",
+                              "echo_text": str(_v["narration_units"][0].get("text") or ""),
+                              "reason": "原文为叙述句，非人物发言。"}])
+    _got = _codes(cv.verification_problems(_r, _v, plan=cv.view_candidate(_v, _v)))
+    assert "verify_voice_not_speech" not in _got, _got
+    assert "verify_voice_speaker_missing" not in _got, _got
+
+
 def test_voice_units_must_cover_every_unit_exactly():
     _v = _view()
     _r = _record(_v, voices=[])

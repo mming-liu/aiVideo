@@ -163,22 +163,26 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
      `inner_monologue`（只有观众听见的心声），并把那句依据放进 `source`；**不得把说出口
      的对白降级成心声**；`voice_kind=none` 时填 `spoken`（该值不生效）。
    一条声音只放在**一条**节拍上；同一句原话不要放两次。单条声音要能在一个镜头里说完
-   （约 {cap:g} 秒以内；太长就选原文里更短的完整一句）。
+   （约 {cap:g} 秒以内；太长就选原文里更短的完整一句）；严禁选用超过 {line_han} 个汉字且
+   句内无句末标点的超长单句作声音（此类内容必须改由画面 `carrier="visual"` 承载）。
    **选句须能脱离前文独立成立**：原文可查，不等于摘出后仍看得懂。依据**实际播放顺序**核对
    原因、转折、确认、指代所依赖的前文：前提已由前镜声音或明确画面交代的，可保留承接表达；
    前提未呈现时，另选可独立理解的原文片段，并重新核对时长预算。保留主体、否定、条件、因果
    及必保留事实；不得为独立而改写原文。
 3. `facts`：观众必须得到的关键事实（3–12 条）。每条：
-   - `claim`：一句话主张（主体、对象、先后、因果写清楚）；
+   - `claim`：一句话原子事实（必须为单条节拍或单句声音就能完整证明的原子事实；严禁把多个
+     并列动作或长跨度背景打包进同一条 `claim`；主体、对象、先后、因果写清楚）；
    - `evidence`：**逐字**取自原文的证据；
    - `event` / `beat`：由哪个事件的第几条节拍承载（都从 1 开始数）；
    - `carrier`：`voice` = 由该节拍的声音说出来（该节拍必须有声音）；`visual` = 由该节拍的
-     画面演出来。
+     画面演出来。`carrier="voice"` 的事实总数控制在 ≤ 8 条，其余用 `carrier="visual"`
+     （防止声音条数全部绑死超过上限）。
 4. `climax`、`end_hook`、`emotional_arc`、`characters`（出场角色）、`omittable`（可省略的内容）。
 
 ## 总时长（硬约束，代码会逐句估时核算）
 正片 {band_min:g}–{band_max:g} 秒。全章旁白和对白合计不超过 {lines} 条、{han} 个汉字，
-每条不超过 {line_han} 个汉字，声音目标 55–{target} 秒。交稿前逐句计数，为画面和停顿留时。
+每条不超过 {line_han} 个汉字，严禁超过 {line_han} 字且句内无句末标点的超长单句，
+声音目标 55–{target} 秒。交稿前逐句计数，为画面和停顿留时。
 只选推动剧情、画面演不出来的话；能用画面演的不要再配旁白，不要把整段原文都放进声音。
 
 ## 原文
@@ -1220,6 +1224,13 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                     _last_problems = _last_problems + _blocked_stop(remaining)
                 break
             # 整稿链重新开始：下一次请求带上被拒原因，首答与声音基线全部作废
+            _regen_feedback = _build_regen_feedback(_last_problems)
+            original, scope, _base_codes, _first_ids = None, None, set(), None
+            _voice_done = _declared = False
+            continue
+        if (_action_kind == ACTION_VOICE_REPAIR and _plan is not None
+                and not _declared and not _voice_done and _n < MAX_ATTEMPTS):
+            # 第 2 轮声音修订后仍有残余超限（且非协议拒收）：第 3 轮转整稿重生成
             _regen_feedback = _build_regen_feedback(_last_problems)
             original, scope, _base_codes, _first_ids = None, None, set(), None
             _voice_done = _declared = False

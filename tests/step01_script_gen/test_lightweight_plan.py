@@ -261,8 +261,8 @@ def test_budget_trim_requires_full_reduction_and_preserves_beats(monkeypatch):
     check_plan_before_generation(res["plan"], novel_text=source)
 
 
-def test_partial_progress_stops_after_the_single_revision(tmp_path, monkeypatch):
-    """有进展但仍超限：记录进展、给出分账残余，不再发第三次请求，不写缓存."""
+def test_partial_progress_turns_to_third_round_regenerate_without_cache(tmp_path, monkeypatch):
+    """第 2 轮 voice_repair 有进展但仍超限：第 3 轮转整稿重生成（不白丢第 3 次机会），仍不写缓存."""
     monkeypatch.setenv("STEP01_VOICE_ALLOCATION_MAX_LINES", "12")
     monkeypatch.setenv("STEP01_VOICE_ALLOCATION_MAX_HAN", "600")
     answer = _answer()
@@ -279,10 +279,12 @@ def test_partial_progress_stops_after_the_single_revision(tmp_path, monkeypatch)
     ctx = vr.prepare(answer, source)
     assert ctx is not None and ctx["seconds"] > vr.ceiling_sec()
     one = next(r for r in ctx["rows"] if r["deletable"])
-    svc = _Svc([answer, {"edits": [{"id": one["id"], "text": ""}], "unfixable": []}])
+    svc = _Svc([answer, {"edits": [{"id": one["id"], "text": ""}], "unfixable": []}, answer])
     res = lw.generate_lightweight_outline_result(source, service=svc, cache_path=tmp_path / "c")
     assert not res["executable"]
-    assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits"]
+    assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits", "lightweight_outline"]
+    assert [a["action"] for a in res["revision"]["actions"]] == [
+        "initial", "voice_repair", "regenerate_outline"]
     prog = res["revision"]["voice_progress"]
     assert len(prog) == 1 and prog[0]["to_sec"] < prog[0]["from_sec"]
     assert "budget" in res["acceptance"]["residual"]

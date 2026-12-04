@@ -145,6 +145,41 @@ def test_unified_entry_cache_identity_and_contract(tmp_path, monkeypatch):
     assert second["source"] == "cache" and second["cache"]["unified_hit"] is True
 
 
+def test_verification_failure_invalidates_lightweight_cache(tmp_path, monkeypatch):
+    """统一内容核验失败时，必须清理对应 chapter_outline.lightweight.cache.json，防死循环再命中."""
+    from step01_script_gen import lightweight_plan as lw
+    from step01_script_gen import unified_plan as up
+    from step01_script_gen.outline import _outline_result_skeleton
+
+    cache = tmp_path / "chapter_outline.cache.json"
+    lw_cache = lw.cache_path_for(cache)
+    lw_cache.write_text('{"source_hash": "k", "plan_mode": "lightweight", "outline": {}}',
+                        encoding="utf-8")
+    plan = {"required_facts": [], "dialogue_lines": [], "shot_beats": [],
+            "lightweight_plan": {"contract_version": "lightweight_outline.v1",
+                                 "content_verification": "not_run"}}
+
+    def fake_generate(*args, **kwargs):
+        res = _outline_result_skeleton()
+        res.update(executable=True, plan=plan, failure=None)
+        return res
+
+    monkeypatch.setattr(up, "plan_source_setting", lambda source=None: "lightweight")
+    monkeypatch.setattr("step01_script_gen.lightweight_plan.generate_lightweight_outline_result",
+                        fake_generate)
+    monkeypatch.setattr(
+        up, "_verify_with_revision",
+        lambda *a, **k: (None, [{"code": "verify_fact_unsupported", "reason": "partial"}],
+                         {"verdict_kind": "content"}),
+    )
+
+    out = up.generate_unified_outline_result("原文", cache_path=cache)
+    assert out["executable"] is False
+    assert out["failure"]["code"] == "verification_failed"
+    assert not lw_cache.exists()
+    assert out["cache"].get("lightweight_invalidated") is True
+
+
 def test_verification_record_does_not_change_content_digest():
     from shared.content_verification import plan_digest_of
     plan = {"required_facts": [], "dialogue_lines": [], "shot_beats": [],

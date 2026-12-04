@@ -1949,9 +1949,9 @@ def verification_problems(record, view, *, decomposition=None,
                            "声音单位 %s 的核验结果回带的正文与计划不符（记录 %r / "
                            "计划 %r）——结论必须对**这条**声音单位成立"
                            % (_u, _echo, _real), "voice_units"))
-        from shared.fact_metadata import LEGACY_ACCEPTANCE_FIELD, LEGACY_ACCEPTANCE_VERSION
+        from shared.fact_metadata import LEGACY_ACCEPTANCE_FIELD, SEMANTIC_ACCEPTANCE_VERSIONS
         _legacy_semantic = ((view.get("plan_basis") or {}).get(LEGACY_ACCEPTANCE_FIELD)
-                            == LEGACY_ACCEPTANCE_VERSION)
+                            in SEMANTIC_ACCEPTANCE_VERSIONS)
         _kind_of = {_uid: _kind for _uid, _text, _kind in _units}
         _expected_source = ("novel_narration" if _legacy_semantic and _kind_of.get(_u) == "旁白"
                             else "novel_speech")

@@ -119,3 +119,28 @@ def test_apply_accepts_line_or_han_convergence_without_total_time_drop(monkeypat
 
 def test_max_attempts_is_bounded_and_documented():
     assert lw.MAX_ATTEMPTS == 3
+
+
+def test_voice_repair_residual_falls_back_to_third_round_regenerate(monkeypatch):
+    """第 2 轮 voice_repair 仍有残余超限且 _n < MAX_ATTEMPTS -> 第 3 轮转整稿重生成并放行."""
+    monkeypatch.setenv("STEP01_VOICE_ALLOCATION_MAX_LINES", "2")
+    _kept, _line, source, over_answer = _long_n1_case()
+    # over_answer 有 3 条声音（D1/D2/N1），第 2 轮只做部分缩字未降条数，仍超 max_lines=2 -> 转第 3 轮整稿重生成
+    clean_answer = _answer()
+    # 让 clean_answer 只保留 2 条声音，第 3 条改为 pure visual
+    clean_answer["events"][0]["beats"][1].update(voice_kind="none", voice_text="", speaker="")
+    svc = _Svc([over_answer, {"edits": [{"id": "N1", "text": _kept}], "unfixable": []}, clean_answer])
+    res = lw.generate_lightweight_outline_result(source, service=svc)
+    assert res["executable"], res["failure"]
+    assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits", "lightweight_outline"]
+    assert [a["action"] for a in res["revision"]["actions"]] == [
+        "initial", "voice_repair", "regenerate_outline"]
+    assert "上一版未通过确定性校验" in svc.prompts[2]
+
+
+def test_lightweight_prompt_includes_atomic_fact_line_han_and_voice_cap():
+    prompt_text = lw._prompt(NOVEL)
+    assert "原子事实" in prompt_text
+    assert '`carrier="voice"` 的事实总数控制在 ≤ 8 条' in prompt_text
+    assert f"严禁选用超过 {vr.max_line_han()} 个汉字" in prompt_text
+    assert f"严禁超过 {vr.max_line_han()} 字且句内无句末标点的超长单句" in prompt_text
