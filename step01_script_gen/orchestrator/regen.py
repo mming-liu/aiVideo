@@ -1393,54 +1393,23 @@ def _regen_structural_over_limit(script: dict, novel_text: str, bank=None,
 #   - opening_hook / punch_density / content_density / combat_arc（全局或整段）
 #   - keyframes_quality / threat_gaze_coupling / combat_arc_coda（确定性已注入）
 #   - narrative_arc_distribution / platform_compliance / semantic_risk（结构性/合规另路处理）
-_REPAIR_PRIORITY_CATEGORIES = (
-    # === 锚点/位置（4） ===
-    "ff_desc_anchors", "prop_spatial_anchor", "pose_continuity", "multi_person_staging",
-    # === 情绪/表情（3） ===
+# R01（2026-11-14）：从单源注册表派生修复优先级
+# 保留原变量名以兼容现有外部导入与测试
+from step01_script_gen.rule_registry import repair_priority_categories as _get_repair_priority
+_REPAIR_PRIORITY_CATEGORIES = tuple(sorted(_get_repair_priority() | {
+    # 修复话题（不是质量 Issue 代码，仅用于修复策略）
+    "ff_desc_anchors", "prop_spatial_anchor", "pose_continuity",
     "strong_emotion_chain", "restrained_emotion", "emotion_visualization",
-    # === 时序/节奏（5） ===
-    "ff_motion_timeline", "kf_temporal_consistency", "kf_time_window_alignment",
-    # v6.84 续（2026-09-21 实测）：`kf_event_window_mismatch` 是**最大阻塞桶**
-    # （18 → 9 条，占本轮 visual_risk 的一半），却既不在本白名单、也不是
-    # `STRUCTURAL_SHOT_CODES` → **没有任何收敛路径**，只能一路报告到 BLOCK。
-    # 它的 issue 构造本来就带 `shot_id` / `field_path="keyframes.desc"` /
-    # `repairable=True`，与同族的 `kf_time_window_alignment` 是同一个字段、
-    # 同一类缺陷、同一套修法——一个接线了一个没接，属漏接。
-    "kf_event_window_mismatch",
-    # 2026-11-06：同镜同武器左右手矛盾——审计能看见、确定性层此前看不见；
-    # 新检查给成对 repair_targets（冲突涉及的全部字段），必须进修复轮才有收敛路径。
-    "weapon_hand_conflict",
-    "shot_transition", "action_overlap",
-    # === 景别/运镜（3） ===
+    "ff_motion_timeline", "shot_transition", "action_overlap",
     "shot_size_jump", "camera_movement", "camera_upgrade", "focal_switch",
-    # === 服装/角色（2） ===
     "character_consistency", "character_entrance",
-    # === 对白/口型（2） ===
-    "dialogue_length", "voice_punctuation",
-    # === 静态/时长（2） ===
-    "dwell_time", "prompt_length_budget",
-    # === 画面质量（8） ===
-    "forbidden_abstract", "lighting_position", "color_tone_transition", "hand_lock",
-    "over_shoulder_lock", "occlusion_layering", "gaze_direction", "gaze_convergence",
-    # === 画面描述（4） ===
-    "ff_lf_completeness", "ff_desc_length", "ff_multi_action", "frame_weapon_legality",
-    # weapon_holder 不进修复轮（09-13 决策：无误报观察数据，先跑一章统计命中/误报；
-    # issue 分级保留——仍经 feedback.build_regen_feedback 聚合进 GAP/regen 反馈文本。
-    # 钩子的无主武器由 main.py「钩子后置校验轮」兜底，不经本清单）
-    # === 打斗/致命（1） ===
-    # v6.43 08-25：fatal_wound_continuity 移除——hard_fix 阶段
-    # InjuryContinuityConstraint 已确定性补 anchor（prompt/lf_desc 追加
-    # _INJURY_ANCHOR_TAIL = "伤处白袍心口一片暗红血迹洇开"），剩余 WARN 是
-    # hard_fix 修复痕迹的镜像。如果保留进 LLM 修复轮，LLM 会把 hard_fix
-    # 加的 anchor 当成"问题"误删（实测 08-25 跑批 LLM 修复 round1 又删了
-    # 已补的 fatal_wound_continuity 6 处）。改为由 hard_fix 唯一负责，LLM
-    # 修复轮不再过问。
-    "combat_action",
-    # === 空镜/字幕/合规（2） ===
-    "negative_prompt", "subtitle_leak",
-    # === 原文锚点 + 高潮优先（2） ===
-    "grounding", "climax_priority",
-)
+    "dialogue_length", "voice_punctuation", "dwell_time",
+    "forbidden_abstract", "lighting_position", "color_tone_transition",
+    "hand_lock", "over_shoulder_lock", "occlusion_layering",
+    "gaze_direction", "gaze_convergence", "ff_lf_completeness",
+    "ff_multi_action", "frame_weapon_legality", "combat_action",
+    "negative_prompt", "subtitle_leak", "grounding", "climax_priority",
+}))
 # 08-15（v6.36）：2 轮 → 1 轮——实测修复轮越改越糟（38→55），降为单轮 top-6
 # 聚焦最严重，杜绝「第2轮全量」把没问题的镜头也重写一遍。
 # v6.101（2026-09-23，用户决定「提高修复预算」）：1 → 3。

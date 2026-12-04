@@ -94,15 +94,22 @@ def _normalize_released_props(script: dict) -> int:
         # 释放词表（描述放下/丢弃的道具）
         release_words = ("放下", "放开", "丢弃", "抛出", "扔掉", "摔掉", "拿走", "收起")
         released_props = set()
+        
         for prop_name in props:
             prop_str = str(prop_name or "").strip()
             if not prop_str:
                 continue
-            # 判定：desc 中出现"放下 X"或"丢弃 X"这样的表述
+            
+            # 判定：desc 中出现释放词且其后不超过 20 个字符内出现该道具
             for release_word in release_words:
-                if f"{release_word}{prop_str}" in desc or f"{release_word}了{prop_str}" in desc:
-                    released_props.add(prop_str)
-                    break
+                # 在 desc 中查找"放下 xxx"模式
+                idx = desc.find(release_word)
+                if idx != -1:
+                    # 检查该词之后 20 个字符内是否提到了这个道具
+                    search_window = desc[idx : idx + 30]
+                    if prop_str in search_window:
+                        released_props.add(prop_str)
+                        break
         
         if released_props:
             # 从 props 中移除已放下的道具
