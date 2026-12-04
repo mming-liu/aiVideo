@@ -20,7 +20,9 @@
 import datetime as _dt
 import hashlib
 import os
+import re as _re
 from pathlib import Path
+from typing import Literal
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
@@ -483,6 +485,109 @@ def is_novel_dir(path: Path) -> bool:
     except OSError:
         # ACL 拒绝等不可读目录：不能判为小说目录，交给合规检查记为违规
         return False
+
+
+# ---------------------------------------------------------------------------
+# output/ 根目录布局**单源判定**（B1，2026-12-04）
+# ---------------------------------------------------------------------------
+# 背景：`shared/test_scratch.audit_output_layout` 与 `tools/output_index.root_compliance`
+# 曾各自手写一套「合法根条目」规则，且都只认 `output/<NOVEL_NAME>/`。`NOVEL_NAME=""`
+# 时正式产物直接平铺在 `output/part_*/`、`output/global/`，两处都误判成散落目录——
+# `output-migrate --apply` 会把整部正式稿及媒体迁进 `_work/debug/migrated_stray/`。
+# 现在唯一判定放这里：两个消费方都调用 `classify_output_root_entry()`，不得再手写目录规则。
+OUTPUT_INDEX_FILENAME = "INDEX.md"
+
+#: `output/` 根目录**已登记例外**（G1 裁决保留的存量目录，写明理由便于之后逐项归档）。
+#: 这不是新增许可：只是审计/索引把它们列成"例外"而不是"违规"。
+OUTPUT_REGISTERED_EXCEPTIONS: dict[str, str] = {
+    "step01_ab": "冻结外部样本（p4_* 工具与文档引用，G1 裁决保留）",
+    "video": "已退役的旧章节树（G1 裁决：G4 堵住引用后择机整体归档）",
+}
+
+#: 平铺正式布局（`NOVEL_NAME=""`）下的部目录名：`part_01` / `part_01_部名`
+_FLAT_FORMAL_PART_RE = _re.compile(r"^part_\d+(?:_.*)?$")
+#: 平铺正式布局下的小说级正式目录（`novel_dir()` 退化为 OUTPUT_BASE 后派生）：
+#: `global/`（角色/风格库等）与 `releases/`（成片终版交付区）。
+_FLAT_FORMAL_LEVEL_DIRS = frozenset({"global", "releases"})
+#: 平铺部目录内表明"这是正式部"的子目录前缀（章级产物目录 `chapter_NNN`）。
+_FLAT_FORMAL_PART_CHILD_PREFIXES = ("chapter_",)
+
+#: `output/` 根条目的合法分类（非法/不在白名单内的一律 `stray`）。
+OutputRootEntryKind = Literal[
+    "novel_dir",          # 具名小说目录：output/<NOVEL_NAME>/（含 global/ 或 part_*/）
+    "flat_formal_part",   # 平铺正式部目录：output/part_*/（NOVEL_NAME="" 时）
+    "flat_formal_global", # 平铺小说级正式目录：output/global/、output/releases/
+    "work_dir",           # 区 B：output/_work/
+    "index_file",         # output/INDEX.md
+    "registered_exception",  # G1 裁决保留的存量目录（见 OUTPUT_REGISTERED_EXCEPTIONS）
+    "stray",              # 非白名单条目（_backup_* / _candidate_* 亦归此，按违规上报）
+]
+
+
+def resolve_active_novel_name(explicit: str | None = None) -> str:
+    """生效的「当前小说名」：显式值优先，否则取进程环境 `NOVEL_NAME`（去空白）.
+
+    平铺正式布局只在 `NOVEL_NAME` 为空时成立；显式传入是给测试/工具指定目标仓库。
+    """
+    if explicit is not None:
+        return str(explicit).strip()
+    return os.getenv("NOVEL_NAME", "").strip()
+
+
+def _looks_like_flat_formal_part(path: Path) -> bool:
+    """平铺布局下 `output/part_*` 是否为**正式部目录**（而非恰好同名的散落目录）.
+
+    - 名字必须匹配 `^part_\\d+(_部名)?$`（`book_dir()` 的产出形态）；
+    - 内含 `chapter_*` 章目录 ⇒ 正式；
+    - 空目录 ⇒ 视为刚创建、尚未写入章节的合法部目录（保守保护，不迁移）；
+    - 不可读 ⇒ 判不了就保护（宁可留着也不误迁正式产物）。
+    """
+    if not _FLAT_FORMAL_PART_RE.match(path.name):
+        return False
+    try:
+        children = list(path.iterdir())
+    except OSError:
+        return True
+    if not children:
+        return True
+    return any(child.is_dir() and child.name.startswith(_FLAT_FORMAL_PART_CHILD_PREFIXES)
+               for child in children)
+
+
+def classify_output_root_entry(entry: "Path | str", *,
+                               active_novel_name: str = "") -> OutputRootEntryKind:
+    """`output/` **根目录**条目的布局分类单源（审计 / 索引 / 迁移共同消费）.
+
+    Args:
+        entry: `OUTPUT_BASE` 的直接子条目（路径不必已存在）。
+        active_novel_name: 生效的 `NOVEL_NAME`；**空串表示平铺正式布局**
+            （`output/part_*/`、`output/global/` 是正式产物区）。调用方应传
+            `resolve_active_novel_name()` 的解析结果，缺省 `""` 即按平铺判。
+
+    Returns:
+        `OutputRootEntryKind` 之一。`flat_formal_part` / `flat_formal_global` 属于
+        **正式受保护布局**：审计不得记为 `stray_top_dir`，迁移/清理不得纳入清单。
+    """
+    path = Path(entry)
+    name = path.name
+    if name == OUTPUT_INDEX_FILENAME:
+        return "index_file"
+    if name == WORK_DIRNAME:
+        return "work_dir"
+    if name in OUTPUT_REGISTERED_EXCEPTIONS:
+        return "registered_exception"
+    # `_backup_*` / `_candidate_*` 即使在平铺布局下也不是正式区（先于小说目录判定）
+    if name.startswith(("_backup_", "_candidate_")):
+        return "stray"
+    if path.is_dir():
+        if is_novel_dir(path):
+            return "novel_dir"
+        if not str(active_novel_name or "").strip():
+            if name in _FLAT_FORMAL_LEVEL_DIRS:
+                return "flat_formal_global"
+            if _looks_like_flat_formal_part(path):
+                return "flat_formal_part"
+    return "stray"
 
 
 def audition_dir(voice_id: str | None = None) -> Path:

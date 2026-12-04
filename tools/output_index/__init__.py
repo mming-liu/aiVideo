@@ -31,20 +31,20 @@ from shared.json_io import ReportWriter, StandardCliTool  # noqa: E402
 from shared.paths import (  # noqa: E402
     FIRST_FRAME_FILENAME,
     LAST_FRAME_FILENAME,
+    OUTPUT_REGISTERED_EXCEPTIONS,
     SHOT_VIDEO_FILENAME,
-    WORK_DIRNAME,
     _output_base,
-    is_novel_dir,
+    classify_output_root_entry,
+    is_novel_dir as is_novel_dir,  # 显式再导出（既有测试/调用方按 oi.is_novel_dir 使用）
+    resolve_active_novel_name,
 )
 
 INDEX_NAME = "INDEX.md"
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".mp4"}
-#: output/ 根目录白名单：索引文件、_work 统一临时/实验区与合法小说目录。其余条目一律视为违规。
-#: 已登记例外是 G1 裁决保留的存量目录，写明理由，便于之后逐项归档。
-REGISTERED_EXCEPTIONS = {
-    "step01_ab": "冻结外部样本（p4_* 工具与文档引用，G1 裁决保留）",
-    "video": "已退役的旧章节树（G1 裁决：G4 堵住引用后择机整体归档）",
-}
+#: output/ 根目录白名单：索引文件、_work 统一临时/实验区与合法小说/平铺正式目录。
+#: 判定**单源**在 `shared.paths.classify_output_root_entry`（审计/迁移/索引共用），
+#: 本文件不得再手写目录规则；已登记例外同样取自 `shared.paths.OUTPUT_REGISTERED_EXCEPTIONS`。
+REGISTERED_EXCEPTIONS = OUTPUT_REGISTERED_EXCEPTIONS
 PORTRAIT_VIEWS = ("base", "side", "back", "face")
 LOCK_NAMES = {"first_frame": (".lock_frame_first_frame", ".lock_frame"),
               "last_frame": (".lock_frame_last_frame", ".lock_frame")}
@@ -68,15 +68,22 @@ def classify(path: Path, novel_root: Path) -> str:
     return "其他"
 
 
-def root_compliance(base: Path) -> tuple[list[str], list[tuple[str, str]]]:
-    """返回 (违规根目录条目, [(已登记例外, 理由)])。只读列目录，允许任意数量的合法小说目录。"""
+def root_compliance(base: Path, *,
+                    active_novel_name: str | None = None) -> tuple[list[str], list[tuple[str, str]]]:
+    """返回 (违规根目录条目, [(已登记例外, 理由)])。只读列目录，允许任意数量的合法小说目录。
+
+    分类**单源**在 `shared.paths.classify_output_root_entry`：`NOVEL_NAME=""` 的平铺
+    正式布局（`output/part_*/`、`output/global/`）与具名小说目录一样放行，不再误报违规。
+    """
+    novel_name = resolve_active_novel_name(active_novel_name)
     violations, exceptions = [], []
     for entry in sorted(base.iterdir(), key=lambda p: p.name):
-        if entry.name in (INDEX_NAME, WORK_DIRNAME):
+        kind = classify_output_root_entry(entry, active_novel_name=novel_name)
+        if kind in ("index_file", "work_dir"):
             continue
-        if entry.name in REGISTERED_EXCEPTIONS:
+        if kind == "registered_exception":
             exceptions.append((entry.name, REGISTERED_EXCEPTIONS[entry.name]))
-        elif is_novel_dir(entry):
+        elif kind in ("novel_dir", "flat_formal_part", "flat_formal_global"):
             continue
         else:
             violations.append(entry.name)
@@ -246,7 +253,7 @@ def render(base: Path, novel: str, novel_root: Path, now: datetime,
         else:
             lines.append("（该章无分镜记录）")
         lines.append("")
-    violations, exceptions = root_compliance(base)
+    violations, exceptions = root_compliance(base, active_novel_name=novel)
     lines += ["## output/ 根目录合规", ""]
     if violations:
         lines.append("**违规（平铺文件或非白名单目录，应移入 `.tmp/` 或小说目录）：**")

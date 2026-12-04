@@ -9,8 +9,6 @@ import tempfile
 import time
 from pathlib import Path
 
-import pytest
-
 _ROOT = Path(__file__).resolve().parents[2]
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
@@ -105,16 +103,27 @@ def test_output_migrate_dry_run_is_zero_write_and_apply_verifies_sha256(tmp_path
     repo = tmp_path / "repo"
     out = _build_sample_output(repo, with_strays=True)
     ch = out / "样本小说" / "part_01_样本部" / "chapter_001"
+    plan_path = tmp_path / "migrate_plan.json"
 
-    # 1) 默认干跑：零磁盘写入
-    rc = audit.main(["output-migrate", "--root", str(repo), "--dry-run"])
+    # 1) 默认干跑：不动磁盘产物；--manifest-out 显式落盘冻结清单（B2 审批协议）
+    rc = audit.main(["output-migrate", "--root", str(repo), "--dry-run",
+                     "--manifest-out", str(plan_path)])
     assert rc == 0
     assert (out / "音色试听样本" / "v1.mp3").is_file()
     assert (ch / "_candidate_shot5" / "try.mp4").is_file()
     assert not list((out / "_work" / "debug").glob("migration_*.json"))
+    frozen = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert frozen["schema"] == ts.SCHEMA_OUTPUT_MIGRATION_MANIFEST
+    sha = frozen["manifest_sha256"]
+    assert sha and frozen["summary"]["entry_count"] >= 4
 
-    # 2) --apply：原子搬移 + SHA-256 核验 + 写回执；正式产物丝毫不改
-    rc2 = audit.main(["output-migrate", "--root", str(repo), "--apply"])
+    # 2) 裸 --apply 必须拒收（无清单/无 SHA-256）
+    assert audit.main(["output-migrate", "--root", str(repo), "--apply"]) == 2
+    assert (out / "音色试听样本" / "v1.mp3").is_file()
+
+    # 3) --apply：按冻结清单原子搬移 + SHA-256 核验 + 写回执；正式产物丝毫不改
+    rc2 = audit.main(["output-migrate", "--root", str(repo), "--apply",
+                      "--manifest", str(plan_path), "--expect-sha256", sha])
     assert rc2 == 0
     assert not (out / "音色试听样本").exists()
     assert (out / "_work" / "auditions" / "音色试听样本" / "v1.mp3").is_file()
@@ -131,6 +140,15 @@ def test_output_migrate_dry_run_is_zero_write_and_apply_verifies_sha256(tmp_path
     assert len(receipts) == 1
     receipt = json.loads(receipts[0].read_text(encoding="utf-8"))
     assert receipt["ok"] is True and all(r["sha256_verified"] for r in receipt["results"])
+    assert receipt["manifest_sha256"] == sha
+
+
+def _freeze_migrate_manifest(repo, tmp_path, *, on_conflict="error"):
+    plan = ts.plan_output_migration(repo)
+    manifest = ts.freeze_output_migration_manifest(plan, on_conflict=on_conflict)
+    manifest_path = tmp_path / "migrate_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    return manifest, manifest_path
 
 
 def test_output_migrate_conflict_refuses_overwrite_and_protects_formal(tmp_path):
@@ -139,32 +157,45 @@ def test_output_migrate_conflict_refuses_overwrite_and_protects_formal(tmp_path)
     _write(out / "_backup_dup" / "a.txt", "new")
     _write(out / "_work" / "backups" / "_backup_dup" / "a.txt", "existing")
 
-    # 冲突模式 error：绝不覆盖目标
-    plan = ts.plan_output_migration(repo)
-    res = ts.apply_output_migration(plan, apply=True, on_conflict="error")
-    assert res["ok"] is False and res["failed"][0]["reason"] == "target_exists"
+    # 冲突模式 error：绝不覆盖目标，且按冻结清单逐条跳过
+    manifest, manifest_path = _freeze_migrate_manifest(repo, tmp_path, on_conflict="error")
+    res = ts.apply_output_migration(
+        None, apply=True, manifest_path=manifest_path,
+        expect_sha256=manifest["manifest_sha256"], on_conflict="error")
+    assert res["ok"] is True and res["moved_count"] == 0
+    assert any(row["reason"] == "target_exists" for row in res["skipped"])
     assert (out / "_work" / "backups" / "_backup_dup" / "a.txt").read_text(encoding="utf-8") == "existing"
     assert (out / "_backup_dup" / "a.txt").read_text(encoding="utf-8") == "new"
 
     # 冲突模式 suffix：追加后缀，不覆盖既有内容
-    res_suffix = ts.apply_output_migration(plan, apply=True, on_conflict="suffix")
-    assert res_suffix["ok"] is True
+    manifest_suffix, plan_suffix = _freeze_migrate_manifest(
+        repo, tmp_path, on_conflict="suffix")
+    res_suffix = ts.apply_output_migration(
+        None, apply=True, manifest_path=plan_suffix,
+        expect_sha256=manifest_suffix["manifest_sha256"], on_conflict="suffix")
+    assert res_suffix["ok"] is True and res_suffix["moved_count"] == 1
     assert (out / "_work" / "backups" / "_backup_dup" / "a.txt").read_text(encoding="utf-8") == "existing"
     assert (out / "_work" / "backups" / "_backup_dup_conflict_1" / "a.txt").read_text(encoding="utf-8") == "new"
 
-    # 恶意伪造计划企图搬走正式 script_result.json：必须拒收
+    # 恶意伪造计划企图搬走正式 script_result.json：冻结阶段即拦下
     ch = out / "样本小说" / "part_01_样本部" / "chapter_001"
     forged_plan = {
         "output_base": str(out),
+        "work_dir": str(out / "_work"),
         "moves": [{
             "src": str(ch / "script_result.json"),
             "dst": str(out / "_work" / "backups" / "stolen.json"),
             "size_bytes": 10,
         }],
     }
-    forged_res = ts.apply_output_migration(forged_plan, apply=True)
-    assert forged_res["ok"] is False
-    assert forged_res["failed"][0]["reason"] == "formal_artifact_protected"
+    forged_manifest = ts.freeze_output_migration_manifest(forged_plan)
+    assert forged_manifest["entries"] == []
+    forged_path = tmp_path / "forged_manifest.json"
+    forged_path.write_text(json.dumps(forged_manifest, ensure_ascii=False), encoding="utf-8")
+    forged_res = ts.apply_output_migration(
+        None, apply=True, manifest_path=forged_path,
+        expect_sha256=forged_manifest["manifest_sha256"])
+    assert forged_res["moved_count"] == 0
     assert (ch / "script_result.json").is_file()
 
 
@@ -182,15 +213,18 @@ def test_output_prune_respects_accepted_json_and_dry_run(tmp_path):
     fresh_dbg = work / "debug" / "fresh_topic"
     _write(fresh_dbg / "diff.md", "fresh", age_days=1.0)
 
-    # dry-run：零删除
-    dry = ts.prune_work_dir(repo, older_than_days=14, apply=False)
+    # dry-run：零删除；accepted.json 候选进 skipped_protected
+    dry = ts.prune_work_dir(repo, older_than_days=14)
     assert dry["candidate_count"] == 1
-    assert dry["protected_count"] == 1
-    assert dry["removed_count"] == 0
+    assert dry["skipped_protected_count"] == 1
     assert old_aud.exists() and accepted_cand.exists()
 
-    # apply --permanent：清理未受保护超龄项，保留 accepted.json 与近期项，不动正式区
-    applied = ts.prune_work_dir(repo, older_than_days=14, apply=True, permanent=True)
+    # apply：按冻结清单 --permanent 清理未受保护超龄项，保留 accepted.json 与近期项
+    manifest = ts.freeze_output_prune_manifest(dry, mode="permanent")
+    manifest_path = tmp_path / "prune_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    applied = ts.apply_output_prune(
+        manifest_path, expect_sha256=manifest["manifest_sha256"], permanent=True)
     assert applied["ok"] is True and applied["removed_count"] == 1
     assert not old_aud.exists()
     assert accepted_cand.exists() and (accepted_cand / "clip.mp4").is_file()

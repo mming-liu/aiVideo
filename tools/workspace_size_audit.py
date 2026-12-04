@@ -10,7 +10,17 @@
     python tools/workspace_size_audit.py [--root .] [--out-dir docs/step01-layered-execution/artifacts]
     python tools/workspace_size_audit.py --no-write      # 只打印 JSON
 
-不删除、不移动、不写项目文件（除 ``--out-dir`` 下的报告）。
+`output/` 治理（受控迁移/清理，B2 协议）::
+
+    # 1) 干跑 + 冻结清单（记录逐项源/目标、文件数、字节数，给出 manifest_sha256）
+    python tools/workspace_size_audit.py output-migrate --manifest-out plan.json
+    python tools/workspace_size_audit.py output-prune   --manifest-out prune.json
+    # 2) 人工核对清单与 SHA-256
+    # 3) 带清单执行（只操作清单内条目；无清单的裸 --apply 直接拒收）
+    python tools/workspace_size_audit.py output-migrate --apply --manifest plan.json --expect-sha256 <sha>
+    python tools/workspace_size_audit.py output-prune   --apply --manifest prune.json --expect-sha256 <sha> [--permanent]
+
+不删除、不移动、不写项目文件（除 ``--out-dir`` 下的报告与显式 ``--manifest-out``/回执）。
 """
 from __future__ import annotations
 
@@ -34,10 +44,13 @@ from shared.test_scratch import (  # noqa: E402
     DEFAULT_T2_TTL_HOURS,
     IntegrityGuard,
     apply_output_migration,
+    apply_output_prune,
     audit_output_layout,
     build_cleanup_manifest,
     check_repo_hygiene,
     discover_workspace_candidates,
+    freeze_output_migration_manifest,
+    freeze_output_prune_manifest,
     plan_output_migration,
     prune_work_dir,
     resolve_protected_spec,
@@ -436,26 +449,48 @@ def _output_audit_markdown(report: dict) -> str:
 
 
 def _output_migrate_markdown(report: dict) -> str:
+    entries = report.get("results") if report.get("applied") else report.get("entries")
+    if entries is None:
+        entries = report.get("moves")
+    if report.get("applied"):
+        total_files = sum(int(r.get("files") or 0) for r in entries or [])
+        total_bytes = sum(int(r.get("size_bytes") or 0) for r in entries or [])
+        title = "# output/ 越界产物迁移回执"
+    else:
+        total_files = int(report.get("total_files") or 0)
+        total_bytes = int(report.get("total_bytes") or 0)
+        title = "# output/ 越界产物迁移冻结清单（dry-run）"
     lines = [
-        "# output/ 越界产物迁移%s" % ("回执" if report.get("applied") else "清单（dry-run）"),
+        title,
         "",
         "- 输出根：`%s`" % report.get("output_base"),
         "- 目标区：`%s`" % report.get("work_dir"),
         "- 迁移项数：%d（总文件 %d，总计 %s）" % (
-            int(report.get("move_count") or 0),
-            int(report.get("total_files") or sum(r.get("files", 0) for r in (report.get("results") or []))),
-            _human(int(report.get("total_bytes") or sum(r.get("size_bytes", 0) for r in (report.get("results") or [])))),
-        ),
+            len(entries or []), total_files, _human(total_bytes)),
         "",
     ]
-    entries = report.get("results") if report.get("applied") else report.get("moves")
+    if report.get("manifest_sha256"):
+        lines += ["- 清单 SHA-256：`%s`" % report["manifest_sha256"]]
+    if report.get("manifest_path"):
+        lines += ["- 清单文件：`%s`" % report["manifest_path"]]
+    if not report.get("applied") and report.get("manifest_sha256"):
+        lines += ["- 审批后执行：`python tools/workspace_size_audit.py output-migrate "
+                  "--apply --manifest <清单路径> --expect-sha256 %s`"
+                  % report["manifest_sha256"]]
+    lines.append("")
     rows = [
-        (e.get("status") or e.get("kind"), e["src"], e["dst"], _human(int(e.get("size_bytes") or 0)))
+        (e.get("status") or e.get("action") or e.get("kind", ""),
+         e["src"], e["dst"], _human(int(e.get("size_bytes") or 0)))
         for e in (entries or [])
     ]
     if rows:
-        lines += ReportWriter.markdown_table(("状态/类别", "源路径", "目标路径", "体积"), rows,
+        lines += ReportWriter.markdown_table(("状态/动作", "源路径", "目标路径", "体积"), rows,
                                              align=("---", "---", "---", "---:"))
+    skipped = report.get("skipped_protected") or []
+    if skipped:
+        lines += ["", "受保护跳过（%d）：" % len(skipped)]
+        lines += ["- `%s`（%s）" % (r.get("src") or r.get("path"), r.get("reason"))
+                  for r in skipped]
     if report.get("receipt_path"):
         lines += ["", "- 迁移回执：`%s`" % report["receipt_path"]]
     lines.append("")
@@ -463,26 +498,60 @@ def _output_migrate_markdown(report: dict) -> str:
 
 
 def _output_prune_markdown(report: dict) -> str:
+    if report.get("applied"):
+        entries = report.get("removed") or []
+        lines = [
+            "# output/_work/ 超龄清理结果（按冻结清单执行）",
+            "",
+            "- 目录：`%s`" % report.get("work_dir"),
+            "- 冻结阈值：%d 天 | 执行方式：%s" % (
+                int(report.get("older_than_days") or 14), report.get("mode", "recycle")),
+            "- 已清理：%d（%s）| 受保护/已变化跳过：%d | 失败：%d" % (
+                len(entries), _human(int(report.get("removed_bytes") or 0)),
+                int(report.get("skipped_protected_count") or 0),
+                int(report.get("failed_count") or 0),
+            ),
+            "",
+        ]
+        rows = [(e.get("relpath") or e.get("path"), _human(int(e.get("size_bytes") or 0)),
+                 e.get("files", 0)) for e in entries]
+        if rows:
+            lines += ReportWriter.markdown_table(("相对路径", "体积", "文件数"), rows,
+                                                 align=("---", "---:", "---:"))
+        skipped = report.get("skipped_protected") or []
+        if skipped:
+            lines += ["", "受保护/已变化跳过（%d）：" % len(skipped)]
+            lines += ["- `%s`（%s）" % (r.get("relpath") or r.get("path"), r.get("reason"))
+                      for r in skipped]
+        if report.get("receipt_path"):
+            lines += ["", "- 清理回执：`%s`" % report["receipt_path"]]
+        lines.append("")
+        return "\n".join(lines)
+
     lines = [
-        "# output/_work/ 超龄清理%s" % ("结果" if report.get("applied") else "预演（dry-run）"),
+        "# output/_work/ 超龄清理冻结清单（dry-run）",
         "",
         "- 目录：`%s`" % report.get("work_dir"),
         "- 过期阈值：%d 天" % int(report.get("older_than_days") or 14),
-        "- 候选：%d（%s）| 受保护跳过：%d | 已清理：%d" % (
+        "- 候选：%d（%s）| 受保护跳过：%d" % (
             int(report.get("candidate_count") or 0),
             _human(int(report.get("candidate_bytes") or 0)),
-            int(report.get("protected_count") or 0),
-            int(report.get("removed_count") or 0),
+            int(report.get("skipped_protected_count") or 0),
         ),
         "",
     ]
+    if report.get("manifest_sha256"):
+        lines += ["- 清单 SHA-256：`%s`" % report["manifest_sha256"],
+                  "- 审批后执行：`python tools/workspace_size_audit.py output-prune "
+                  "--apply --manifest <清单路径> --expect-sha256 %s`"
+                  % report["manifest_sha256"]]
     rows = [
         (c["relpath"], "%.1f d" % float(c["age_days"]), _human(int(c["size_bytes"])), c["files"])
-        for c in (report.get("candidates") or [])
+        for c in (report.get("entries") or [])
     ]
     if rows:
-        lines += ReportWriter.markdown_table(("相对路径", "账龄", "体积", "文件数"), rows,
-                                             align=("---", "---:", "---:", "---:"))
+        lines += ["", *ReportWriter.markdown_table(("相对路径", "账龄", "体积", "文件数"), rows,
+                                                   align=("---", "---:", "---:", "---:"))]
     lines.append("")
     return "\n".join(lines)
 
@@ -533,19 +602,28 @@ def _build_cli() -> StandardCliTool:
     ap.add_argument("--output-audit", action="store_true",
                     help="G5 只读审计 output/ 目录合规性（5 类违规）")
     ap.add_argument("--output-migrate", action="store_true",
-                    help="G5 把越界散落目录迁入 output/_work/（默认 dry-run，--apply 执行）")
+                    help="G5 迁移越界散落目录：默认干跑冻结清单；执行必须 "
+                         "--apply --manifest <清单> --expect-sha256 <sha>")
     ap.add_argument("--output-prune", action="store_true",
-                    help="G5 清理 output/_work/ 超龄且无 accepted.json 保护标记的条目（默认 dry-run）")
+                    help="G5 清理 output/_work/ 超龄条目：默认干跑冻结清单；执行必须 "
+                         "--apply --manifest <清单> --expect-sha256 <sha>")
     ap.add_argument("--output-base", default=None,
                     help="显式指定 output 根目录（默认读取 .env.content / <root>/output）")
     ap.add_argument("--apply", action="store_true",
-                    help="在 output-migrate / output-prune 下显式确认写入磁盘")
-    ap.add_argument("--on-conflict", choices=("error", "suffix"), default="error",
-                    help="output-migrate 目标已存在时的处理：error（报错不覆盖）或 suffix（追加唯一后缀）")
+                    help="按干跑冻结清单执行 output-migrate / output-prune（必须同时提供 "
+                         "--manifest 与 --expect-sha256；裸 --apply 直接拒收）")
+    ap.add_argument("--manifest", default=None,
+                    help="dry-run 冻结的输出迁移/清理清单（apply 的输入）")
+    ap.add_argument("--expect-sha256", default=None,
+                    help="经人工审批的清单 SHA-256（防清单被篡改或串包）")
+    ap.add_argument("--on-conflict", choices=("error", "suffix"), default=None,
+                    help="output-migrate 目标已存在时的处理：error（报错不覆盖）或 suffix"
+                         "（追加唯一后缀）；冻结清单后不得更改")
     ap.add_argument("--older-than-days", type=int, default=14,
                     help="output-prune 的过期天数阈值（默认 14）")
     ap.add_argument("--permanent", action="store_true",
-                    help="output-prune 时直接删除而非移入回收站（默认移入回收站）")
+                    help="output-prune 时直接删除而非移入回收站（默认移入回收站）；"
+                         "与冻结清单 mode 不一致时拒收")
     ap.add_argument("--oversized-log-mb", type=float,
                     default=DEFAULT_OVERSIZED_LOG_BYTES / (1024 * 1024),
                     help="output-audit 日志体积上限（MB，默认 10）")
@@ -562,7 +640,8 @@ def _build_cli() -> StandardCliTool:
     ap.add_argument("--include-system-temp", action="store_true",
                     help="同时盘点系统 %%TEMP%% 下的 pytest-of-<user> 与项目遗留调试脚本/目录")
     ap.add_argument("--manifest-out", default=None,
-                    help="discover 模式下同步冻结 workspace.cleanup/1 清单到指定 JSON 路径")
+                    help="discover / output-migrate / output-prune 干跑时把冻结清单"
+                         "（workspace.*.manifest/1，含 manifest_sha256）写到指定 JSON 路径")
     ap.add_argument("--t3-approve-file", default=None,
                     help="discover --manifest-out 时人工批准的 T3 relpath 列表 JSON 文件")
     ap.add_argument("--max-tools-py", type=int, default=55,
@@ -647,26 +726,64 @@ def main(argv: list[str] | None = None) -> int:
         return 0 if report["ok"] else 1
 
     if args.output_migrate:
-        plan = plan_output_migration(
-            root,
-            output_base=args.output_base,
-            oversized_log_bytes=int(float(args.oversized_log_mb) * 1024 * 1024),
-        )
         do_apply = bool(args.apply and not dry_run)
-        report = apply_output_migration(plan, apply=do_apply, on_conflict=args.on_conflict)
+        if do_apply:
+            if not args.manifest or not str(args.expect_sha256 or "").strip():
+                msg = ("拒绝执行：output-migrate --apply 必须绑定干跑冻结清单 "
+                       "--manifest <path> 与 --expect-sha256 <sha256>；"
+                       "无清单的裸 --apply 已禁用。先跑 dry-run 并 --manifest-out 冻结清单。")
+                sys.stderr.write(msg + "\n")
+                return StandardCliTool.EXIT_USAGE_OR_ERROR
+            try:
+                report = apply_output_migration(
+                    None, apply=True, on_conflict=args.on_conflict,
+                    manifest_path=args.manifest,
+                    expect_sha256=args.expect_sha256,
+                )
+            except ValueError as exc:
+                sys.stderr.write("清单校验拒绝：%s\n" % exc)
+                return StandardCliTool.EXIT_USAGE_OR_ERROR
+        else:
+            plan = plan_output_migration(
+                root,
+                output_base=args.output_base,
+                oversized_log_bytes=int(float(args.oversized_log_mb) * 1024 * 1024),
+            )
+            report = freeze_output_migration_manifest(
+                plan, on_conflict=args.on_conflict or "error")
+            if args.manifest_out:
+                # 显式请求落盘冻结清单：apply 端必须用同一份文件 + 其中 manifest_sha256
+                ReportWriter.write_json(args.manifest_out, report)
         ReportWriter.emit(report, fmt=fmt, markdown_fn=_output_migrate_markdown,
                           output_path=args.output, dry_run=dry_run)
         return 0 if report.get("ok", True) else 1
 
     if args.output_prune:
         do_apply = bool(args.apply and not dry_run)
-        report = prune_work_dir(
-            root,
-            output_base=args.output_base,
-            older_than_days=max(0, int(args.older_than_days)),
-            apply=do_apply,
-            permanent=bool(args.permanent),
-        )
+        mode = "permanent" if args.permanent else "recycle"
+        if do_apply:
+            if not args.manifest or not str(args.expect_sha256 or "").strip():
+                msg = ("拒绝执行：output-prune --apply 必须绑定干跑冻结清单 "
+                       "--manifest <path> 与 --expect-sha256 <sha256>；"
+                       "无清单的裸 --apply 已禁用。先跑 dry-run 并 --manifest-out 冻结清单。")
+                sys.stderr.write(msg + "\n")
+                return StandardCliTool.EXIT_USAGE_OR_ERROR
+            try:
+                report = apply_output_prune(
+                    args.manifest, expect_sha256=args.expect_sha256,
+                    permanent=bool(args.permanent))
+            except ValueError as exc:
+                sys.stderr.write("清单校验拒绝：%s\n" % exc)
+                return StandardCliTool.EXIT_USAGE_OR_ERROR
+        else:
+            plan = prune_work_dir(
+                root,
+                output_base=args.output_base,
+                older_than_days=max(0, int(args.older_than_days)),
+            )
+            report = freeze_output_prune_manifest(plan, mode=mode)
+            if args.manifest_out:
+                ReportWriter.write_json(args.manifest_out, report)
         ReportWriter.emit(report, fmt=fmt, markdown_fn=_output_prune_markdown,
                           output_path=args.output, dry_run=dry_run)
         return 0 if report.get("ok", True) else 1

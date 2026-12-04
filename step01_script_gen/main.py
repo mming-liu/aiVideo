@@ -242,6 +242,9 @@ def _cleanup_stale_media_after_commit(status, *, preserve_shots=(),
                 dst = dst.with_name(f"{dst.name}_{idx}")
             dst.parent.mkdir(parents=True, exist_ok=True)
             shutil.move(str(src), str(dst))
+            # B3：归档清册逐文件 SHA-256（落盘后计算；读取失败记 errors，不阻断归档）
+            from shared.test_scratch import archive_manifest_sha256 as _archive_manifest_sha256
+            _arch_sha = _archive_manifest_sha256(dst)
             archived_items.append({
                 "kind": kind,
                 "src": str(src),
@@ -249,6 +252,8 @@ def _cleanup_stale_media_after_commit(status, *, preserve_shots=(),
                 "is_dir": is_dir,
                 "files": files,
                 "size_bytes": size_bytes,
+                "sha256": _arch_sha["sha256"],
+                "sha256_errors": _arch_sha["sha256_errors"],
             })
             _mrt._logger.verbose(f"  [已归档] {src.name} → {dst}")
         except PermissionError as _e:
@@ -294,6 +299,9 @@ def _cleanup_stale_media_after_commit(status, *, preserve_shots=(),
             "item_count": len(archived_items),
             "total_files": sum(i["files"] for i in archived_items),
             "total_bytes": sum(i["size_bytes"] for i in archived_items),
+            # B3：逐文件 SHA-256 清册（items[].sha256 以该条 dst 为基准；单文件键 "."）
+            "sha256_algorithm": "sha256",
+            "file_sha256_count": sum(len(i.get("sha256") or {}) for i in archived_items),
             "items": archived_items,
         }
         _mps.write_commit_archive_manifest(_archive_root, manifest)

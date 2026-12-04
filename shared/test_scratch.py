@@ -1771,6 +1771,10 @@ _MD_LINK_RE = re.compile(r"\[[^\]]+\]\(([^)]+)\)")
 SCHEMA_OUTPUT_AUDIT = "workspace.output_audit/1"
 SCHEMA_OUTPUT_MIGRATION = "workspace.output_migration/1"
 SCHEMA_OUTPUT_PRUNE = "workspace.output_prune/1"
+#: B2（2026-12-04）：干跑冻结清单。`--apply` 只按这份清单执行，不再现场重扫磁盘；
+#: 清单自身带 `manifest_sha256`（覆盖除该字段外的全部内容，见 compute_manifest_sha256）。
+SCHEMA_OUTPUT_MIGRATION_MANIFEST = "workspace.output_migration.manifest/1"
+SCHEMA_OUTPUT_PRUNE_MANIFEST = "workspace.output_prune.manifest/1"
 
 DEFAULT_OVERSIZED_LOG_BYTES = 10 * 1024 * 1024
 DEFAULT_STALE_LOCK_HOURS = 24.0
@@ -1785,7 +1789,7 @@ _PROJECT_SCRIPT_MARKERS = (
     "shared.paths", "shared.test_scratch",
 )
 
-OUTPUT_REGISTERED_TOP_EXCEPTIONS = frozenset({"step01_ab", "video"})
+#: 小说/部级允许的正式子目录（`global` / `releases`）。
 OUTPUT_ALLOWED_NOVEL_SUBDIRS = frozenset({"global", "releases"})
 OUTPUT_ALLOWED_CHAPTER_SUBDIRS = frozenset({
     "audio", "clips", "images", "vimax_working", "stretched",
@@ -1917,8 +1921,23 @@ def _resolve_output_base_for_root(root_p: Path, output_base: Path | str | None =
     return _read_env_output_base(root_p)
 
 
-def _is_formal_output_path(path: Path, out_base: Path) -> bool:
-    """判断路径是否受正式产物保护（迁移/清理绝不可移动或删除）."""
+def _resolve_active_novel_name(active_novel_name: str | None = None) -> str:
+    """解析生效的「当前小说名」（显式优先，否则进程环境 `NOVEL_NAME`）."""
+    from shared.paths import resolve_active_novel_name
+    return resolve_active_novel_name(active_novel_name)
+
+
+def _is_formal_output_path(path: Path, out_base: Path, *,
+                           active_novel_name: str | None = None) -> bool:
+    """判断路径是否受正式产物保护（迁移/清理绝不可移动或删除）.
+
+    顶层分类一律走 `shared.paths.classify_output_root_entry` 单源：
+    平铺正式布局（`NOVEL_NAME=""`）下的 `output/part_*/`、`output/global/`、
+    `output/releases/` 与其子树都是正式产物区，绝不能被迁移/清理。
+    `output/_work/` 本身受保护，但其内部属区 B，交给超龄清理协议按保护标记处理。
+    """
+    from shared.paths import classify_output_root_entry
+
     res = path.resolve()
     base = out_base.resolve()
     if res == base:
@@ -1929,18 +1948,24 @@ def _is_formal_output_path(path: Path, out_base: Path) -> bool:
         return True
     if not parts:
         return True
-    # 位于 _backup_* / _candidate_* 内部本身属于隔离备份或临时候选，不是在役正式产物
-    if any(p.startswith(("_backup_", "_candidate_")) for p in parts):
+    novel_name = _resolve_active_novel_name(active_novel_name)
+    top_kind = classify_output_root_entry(base / parts[0],
+                                          active_novel_name=novel_name)
+    if top_kind == "work_dir":
+        # 区 B 根受保护；内部条目是在役临时/实验产物，由清理协议（.keep/accepted.json）判定
+        return len(parts) == 1
+    if top_kind in ("index_file", "registered_exception"):
+        return True
+    if top_kind in ("flat_formal_part", "flat_formal_global"):
+        return True
+    if top_kind != "novel_dir":
         return False
     if len(parts) == 1:
-        top = parts[0]
-        if top in ("INDEX.md", "_work") or top in OUTPUT_REGISTERED_TOP_EXCEPTIONS:
-            return True
-        from shared.paths import is_novel_dir
-        return is_novel_dir(res)
-    if len(parts) == 2 and (parts[1] in OUTPUT_ALLOWED_NOVEL_SUBDIRS or parts[1].startswith("part_")):
         return True
-    if "global" in parts or "releases" in parts or parts[0] in OUTPUT_REGISTERED_TOP_EXCEPTIONS:
+    if parts[1] in OUTPUT_ALLOWED_NOVEL_SUBDIRS or parts[1].startswith("part_"):
+        if len(parts) == 2:
+            return True
+    if "global" in parts or "releases" in parts:
         return True
     if len(parts) >= 3 and parts[1].startswith("part_") and parts[2].startswith("chapter_"):
         if len(parts) == 3:
@@ -1962,15 +1987,22 @@ def audit_output_layout(
     root: Path | str,
     *,
     output_base: Path | str | None = None,
+    active_novel_name: str | None = None,
     oversized_log_bytes: int = DEFAULT_OVERSIZED_LOG_BYTES,
     stale_lock_hours: float = DEFAULT_STALE_LOCK_HOURS,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """只读审计 `output/` 目录合规性，检测 5 类违规（无 `output/` 时自动跳过）."""
-    from shared.paths import is_novel_dir
+    """只读审计 `output/` 目录合规性，检测 5 类违规（无 `output/` 时自动跳过）.
+
+    顶层条目的合法性**单源**在 `shared.paths.classify_output_root_entry`：
+    `NOVEL_NAME=""` 的平铺正式布局（`output/part_*/`、`output/global/`）属于正式产物区，
+    绝不记为 `stray_top_dir`，也不会进入迁移清单。
+    """
+    from shared.paths import classify_output_root_entry
 
     root_p = Path(root).resolve()
     out_base = _resolve_output_base_for_root(root_p, output_base)
+    active_novel = _resolve_active_novel_name(active_novel_name)
     now_ts = float(time.time() if now is None else now)
     stale_sec = max(0.0, float(stale_lock_hours)) * 3600.0
     violations: list[dict[str, Any]] = []
@@ -1983,6 +2015,7 @@ def audit_output_layout(
             "reason": "output_dir_absent",
             "root": str(root_p),
             "output_base": str(out_base),
+            "active_novel_name": active_novel,
             "violation_count": 0,
             "by_kind": {},
             "violations": [],
@@ -2031,32 +2064,70 @@ def audit_output_layout(
                         subtype="stale_lock",
                     )
 
-    # 1) output/ 顶层检查
-    for entry in sorted(out_base.iterdir(), key=lambda p: p.name):
-        if _is_sync_or_os_noise(entry.name):
-            continue
-        if entry.name in ("INDEX.md", "_work") or entry.name in OUTPUT_REGISTERED_TOP_EXCEPTIONS:
-            continue
-        if entry.name.startswith("_backup_"):
-            _add_violation("stray_backup", entry, "output/ 根下存在越界备份目录/文件")
-            continue
-        if entry.name.startswith("_candidate_"):
-            _add_violation("stray_candidate", entry, "output/ 根下存在越界候选目录/文件")
-            continue
-        if not is_novel_dir(entry):
-            _add_violation("stray_top_dir", entry, "output/ 根下存在非白名单顶层条目")
-            continue
+    def _scan_chapter_entry(chapter_path: Path, ctx: dict[str, str]) -> None:
+        _scan_logs_and_locks(chapter_path, check_logs=True, check_locks=True)
+        logs_sub = chapter_path / "logs"
+        if logs_sub.is_dir():
+            _scan_logs_and_locks(logs_sub, check_logs=True, check_locks=True)
+        try:
+            children = sorted(chapter_path.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for cchild in children:
+            if _is_sync_or_os_noise(cchild.name):
+                continue
+            if cchild.name.startswith("_backup_"):
+                _add_violation("stray_backup", cchild, "章目录下存在越界备份", context=ctx)
+            elif cchild.name.startswith("_candidate_"):
+                _add_violation("stray_candidate", cchild, "章根存在未隔离 _candidate_* 候选", context=ctx)
+            elif cchild.is_dir() and cchild.name not in OUTPUT_ALLOWED_CHAPTER_SUBDIRS:
+                _add_violation("stray_candidate", cchild, "章根存在未登记子目录", context=ctx)
+            elif cchild.is_dir() and cchild.name in ("_enhancement", "_production"):
+                try:
+                    experiments = sorted(cchild.iterdir(), key=lambda p: p.name)
+                except OSError:
+                    continue
+                for exp in experiments:
+                    if exp.is_dir() and _inspect_entry(exp)["files"] == 0:
+                        _add_violation(
+                            "stale_empty_or_lock", exp,
+                            f"空实验目录 {cchild.name}/{exp.name}",
+                            subtype="empty_experiment_dir", context=ctx,
+                        )
 
-        # 2) 小说目录内部检查
-        novel_name = entry.name
-        for nchild in sorted(entry.iterdir(), key=lambda p: p.name):
+    def _scan_part_entry(part_path: Path, base_ctx: dict[str, str]) -> None:
+        ctx = {**base_ctx, "part": part_path.name}
+        try:
+            children = sorted(part_path.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for pchild in children:
+            if pchild.name.startswith("_backup_"):
+                _add_violation("stray_backup", pchild, "部目录下存在越界备份", context=ctx)
+                continue
+            if pchild.name.startswith("_candidate_"):
+                _add_violation("stray_candidate", pchild, "部目录下存在越界候选", context=ctx)
+                continue
+            if not (pchild.is_dir() and pchild.name.startswith("chapter_")):
+                continue
+            _scan_chapter_entry(pchild, {**ctx, "chapter": pchild.name})
+
+    def _scan_novel_entry(novel_path: Path) -> None:
+        novel_label = novel_path.name
+        try:
+            children = sorted(novel_path.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for nchild in children:
             if _is_sync_or_os_noise(nchild.name):
                 continue
             if nchild.name.startswith("_backup_"):
-                _add_violation("stray_backup", nchild, "小说根下存在越界备份", context={"novel": novel_name})
+                _add_violation("stray_backup", nchild, "小说根下存在越界备份",
+                               context={"novel": novel_label})
                 continue
             if nchild.name.startswith("_candidate_"):
-                _add_violation("stray_candidate", nchild, "小说根下存在越界候选", context={"novel": novel_name})
+                _add_violation("stray_candidate", nchild, "小说根下存在越界候选",
+                               context={"novel": novel_label})
                 continue
             if nchild.name == "global":
                 _scan_logs_and_locks(nchild, check_logs=False, check_locks=True)
@@ -2064,47 +2135,35 @@ def audit_output_layout(
             if nchild.name == "releases":
                 continue
             if not (nchild.is_dir() and nchild.name.startswith("part_")):
-                _add_violation("stray_top_dir", nchild, "小说根下存在非白名单条目", context={"novel": novel_name})
+                _add_violation("stray_top_dir", nchild, "小说根下存在非白名单条目",
+                               context={"novel": novel_label})
                 continue
+            _scan_part_entry(nchild, {"novel": novel_label})
 
-            # 3) 部目录内部检查
-            part_name = nchild.name
-            for pchild in sorted(nchild.iterdir(), key=lambda p: p.name):
-                if pchild.name.startswith("_backup_"):
-                    _add_violation("stray_backup", pchild, "部目录下存在越界备份",
-                                   context={"novel": novel_name, "part": part_name})
-                    continue
-                if pchild.name.startswith("_candidate_"):
-                    _add_violation("stray_candidate", pchild, "部目录下存在越界候选",
-                                   context={"novel": novel_name, "part": part_name})
-                    continue
-                if not (pchild.is_dir() and pchild.name.startswith("chapter_")):
-                    continue
-
-                # 4) 章目录内部检查
-                ch_name = pchild.name
-                ctx = {"novel": novel_name, "part": part_name, "chapter": ch_name}
-                _scan_logs_and_locks(pchild, check_logs=True, check_locks=True)
-                logs_sub = pchild / "logs"
-                if logs_sub.is_dir():
-                    _scan_logs_and_locks(logs_sub, check_logs=True, check_locks=True)
-                for cchild in sorted(pchild.iterdir(), key=lambda p: p.name):
-                    if _is_sync_or_os_noise(cchild.name):
-                        continue
-                    if cchild.name.startswith("_backup_"):
-                        _add_violation("stray_backup", cchild, "章目录下存在越界备份", context=ctx)
-                    elif cchild.name.startswith("_candidate_"):
-                        _add_violation("stray_candidate", cchild, "章根存在未隔离 _candidate_* 候选", context=ctx)
-                    elif cchild.is_dir() and cchild.name not in OUTPUT_ALLOWED_CHAPTER_SUBDIRS:
-                        _add_violation("stray_candidate", cchild, "章根存在未登记子目录", context=ctx)
-                    elif cchild.is_dir() and cchild.name in ("_enhancement", "_production"):
-                        for exp in sorted(cchild.iterdir(), key=lambda p: p.name):
-                            if exp.is_dir() and _inspect_entry(exp)["files"] == 0:
-                                _add_violation(
-                                    "stale_empty_or_lock", exp,
-                                    f"空实验目录 {cchild.name}/{exp.name}",
-                                    subtype="empty_experiment_dir", context=ctx,
-                                )
+    # 1) output/ 顶层检查（分类单源：shared.paths.classify_output_root_entry）
+    for entry in sorted(out_base.iterdir(), key=lambda p: p.name):
+        if _is_sync_or_os_noise(entry.name):
+            continue
+        kind = classify_output_root_entry(entry, active_novel_name=active_novel)
+        if kind in ("index_file", "work_dir", "registered_exception"):
+            continue
+        if kind == "novel_dir":
+            _scan_novel_entry(entry)
+            continue
+        if kind == "flat_formal_part":
+            # 平铺正式布局（NOVEL_NAME=""）：部目录即正式产物区，只审计内部
+            _scan_part_entry(entry, {})
+            continue
+        if kind == "flat_formal_global":
+            # 平铺正式布局：小说级正式目录（global/、releases/）
+            _scan_logs_and_locks(entry, check_logs=False, check_locks=True)
+            continue
+        if entry.name.startswith("_backup_"):
+            _add_violation("stray_backup", entry, "output/ 根下存在越界备份目录/文件")
+        elif entry.name.startswith("_candidate_"):
+            _add_violation("stray_candidate", entry, "output/ 根下存在越界候选目录/文件")
+        else:
+            _add_violation("stray_top_dir", entry, "output/ 根下存在非白名单顶层条目")
 
     # 5) 检查 output/_work/ 下的空候选实验目录与超期 .lock 文件
     work_dir = out_base / "_work"
@@ -2143,6 +2202,7 @@ def audit_output_layout(
         "skipped": False,
         "root": str(root_p),
         "output_base": str(out_base),
+        "active_novel_name": active_novel,
         "oversized_log_bytes": int(oversized_log_bytes),
         "stale_lock_hours": float(stale_lock_hours),
         "violation_count": len(violations),
@@ -2166,22 +2226,80 @@ def _is_audio_only_dir(path: Path) -> bool:
     return seen > 0
 
 
+#: 统一的产物保护原因码（迁移/清理共用；规划与执行两处都必须记录）：
+#: - `formal_artifact_protected`：正式产物区（含 `NOVEL_NAME=""` 平铺布局）
+#: - `reparse_or_symlink`：符号链接 / junction / reparse point（绝不穿透或搬移）
+#: - `keep_sentinel`：目录自身或子树含 `.keep` / `KEEP` 长期保留标记
+#: - `accepted_json`：目录自身或子树含 `accepted.json`（已采纳候选，不得清理/迁移）
+PROTECTION_REASONS = (
+    "formal_artifact_protected", "reparse_or_symlink",
+    "keep_sentinel", "accepted_json",
+)
+
+
+def output_candidate_protection(path: Path, *, output_base: Path,
+                                active_novel_name: str | None = None) -> tuple[bool, str]:
+    """迁移/清理**统一保护判定**（B3 单源，规划与执行两处共用）.
+
+    依次校验：正式产物布局 → 符号链接/重解析点 → `.keep`/`KEEP` 保留标记 →
+    `accepted.json` 采纳标记。任一项命中即返回 `(True, 原因码)`，调用方必须跳过
+    并写入 `skipped_protected`，不得移动或删除。
+
+    Args:
+        path: 待迁移/待清理的候选。
+        output_base: 生效的 `OUTPUT_BASE`（正式布局判定用）。
+        active_novel_name: 生效的 `NOVEL_NAME`（None ⇒ 读进程环境；空串 ⇒ 平铺布局）。
+
+    Returns:
+        `(blocked, reason)`；未受保护时 reason 为空串。
+    """
+    if _is_formal_output_path(path, output_base,
+                              active_novel_name=active_novel_name):
+        return True, "formal_artifact_protected"
+    if is_reparse_or_link(path):
+        return True, "reparse_or_symlink"
+    if has_keep_marker(path):
+        return True, "keep_sentinel"
+    if path.is_file():
+        if path.name == "accepted.json":
+            return True, "accepted_json"
+        return False, ""
+    try:
+        for _dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
+            if "accepted.json" in filenames:
+                return True, "accepted_json"
+            if any(name in KEEP_MARKERS for name in filenames):
+                return True, "keep_sentinel"
+    except OSError:
+        # 判不了就保护：信息不完整时宁可保留现场，交人工复核
+        return True, "unreadable_candidate"
+    return False, ""
+
+
 def plan_output_migration(
     root: Path | str,
     *,
     output_base: Path | str | None = None,
+    active_novel_name: str | None = None,
     oversized_log_bytes: int = DEFAULT_OVERSIZED_LOG_BYTES,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """生成只读迁移计划：把 `stray_backup` / `stray_candidate` / `stray_top_dir` 迁入 `output/_work/`."""
+    """生成只读迁移计划：把 `stray_backup` / `stray_candidate` / `stray_top_dir` 迁入 `output/_work/`.
+
+    规划即冻结对象：计划只读磁盘，不写文件。受保护的候选（正式布局、`.keep`/`KEEP`、
+    链接/重解析点、`accepted.json`）在规划阶段就跳过并写入 `skipped_protected`，
+    绝不进入 `moves`。
+    """
     audit_rep = audit_output_layout(
-        root, output_base=output_base,
+        root, output_base=output_base, active_novel_name=active_novel_name,
         oversized_log_bytes=oversized_log_bytes, now=now,
     )
     out_base = Path(audit_rep["output_base"]).resolve()
+    active_novel = str(audit_rep.get("active_novel_name") or "")
     work_dir = out_base / "_work"
     moves: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
+    skipped_protected: list[dict[str, Any]] = []
 
     for row in audit_rep.get("violations") or []:
         kind = row["kind"]
@@ -2189,8 +2307,12 @@ def plan_output_migration(
         if kind not in ("stray_backup", "stray_candidate", "stray_top_dir"):
             skipped.append({"path": str(src), "kind": kind, "reason": "not_auto_migrated"})
             continue
-        if _is_formal_output_path(src, out_base):
-            skipped.append({"path": str(src), "kind": kind, "reason": "formal_artifact_protected"})
+        blocked, protection_reason = output_candidate_protection(
+            src, output_base=out_base, active_novel_name=active_novel)
+        if blocked:
+            rec = {"path": str(src), "kind": kind, "reason": protection_reason}
+            skipped.append(rec)
+            skipped_protected.append(dict(rec))
             continue
         ctx = row.get("context") or {}
         if kind == "stray_backup":
@@ -2222,23 +2344,136 @@ def plan_output_migration(
     return {
         "schema": SCHEMA_OUTPUT_MIGRATION,
         "applied": False,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "root": audit_rep["root"],
         "output_base": str(out_base),
         "work_dir": str(work_dir),
+        "active_novel_name": active_novel,
         "move_count": len(moves),
         "total_files": sum(m["files"] for m in moves),
         "total_bytes": sum(m["size_bytes"] for m in moves),
         "moves": moves,
         "skipped": skipped,
+        "skipped_protected": skipped_protected,
         "results": [],
         "failed": [],
         "receipt_path": "",
     }
 
 
-def _snapshot_tree_hashes(path: Path) -> tuple[dict[str, str], list[str]]:
+def freeze_output_migration_manifest(plan: dict[str, Any], *,
+                                     on_conflict: str = "error") -> dict[str, Any]:
+    """把迁移计划冻结为**可审批清单**（`workspace.output_migration.manifest/1`）+ SHA-256.
+
+    清单逐条记录：源路径、目标路径/动作、文件数、字节数，并冻结成员身份摘要
+    （`members_digest`：相对路径 + 大小 + mtime_ns + 内容 SHA-256）。执行端只按这份
+    清单操作：清单外新落盘候选一律忽略；清单内目标被外部改动/加 `.keep` 时拒收。
+
+    冻结时重新做一次保护判定：不可读/含链接/受保护的候选不进入清单（记 `unfrozen` /
+    `skipped_protected`），避免把盘面变化后的新路径冒充已批准项。
+    """
+    if on_conflict not in ("error", "suffix"):
+        raise ValueError(f"不支持的冲突策略: {on_conflict!r}")
+    out_base = Path(plan["output_base"]).resolve()
+    active_novel = str(plan.get("active_novel_name") or "")
+    entries: list[dict[str, Any]] = []
+    unfrozen: list[dict[str, Any]] = []
+    skipped_protected = [dict(row) for row in (plan.get("skipped_protected") or [])]
+
+    for idx, move in enumerate(plan.get("moves") or [], 1):
+        src = Path(str(move["src"]))
+        blocked, protection_reason = output_candidate_protection(
+            src, output_base=out_base, active_novel_name=active_novel)
+        if blocked:
+            skipped_protected.append({"path": str(src), "kind": move.get("kind", ""),
+                                      "reason": protection_reason})
+            continue
+        identity = _member_identity(src)
+        problem = ""
+        if identity["reparse"]:
+            problem = "contains_reparse_or_link"
+        elif identity["unreadable"]:
+            problem = "unreadable_members"
+        elif identity["too_many_members"]:
+            problem = "too_many_members"
+        elif not identity["digest"]:
+            problem = "identity_unavailable"
+        if problem:
+            unfrozen.append({"path": str(src), "kind": move.get("kind", ""),
+                             "reason": problem,
+                             "detail": (identity["unreadable"] or [])[:3]})
+            continue
+        entries.append({
+            "id": f"move-{len(entries) + 1:04d}",
+            "action": "move",
+            "kind": move.get("kind", ""),
+            "src": str(src),
+            "dst": str(move["dst"]),
+            "is_dir": bool(move.get("is_dir")),
+            "files": int(identity["files"]),
+            "size_bytes": int(identity["bytes"]),
+            "members_digest": identity["digest"],
+        })
+
+    manifest: dict[str, Any] = {
+        "schema": SCHEMA_OUTPUT_MIGRATION_MANIFEST,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "action": "migrate",
+        "root": str(plan.get("root", "")),
+        "output_base": str(out_base),
+        "work_dir": str(out_base / "_work"),
+        "active_novel_name": active_novel,
+        "on_conflict": on_conflict,
+        "entries": entries,
+        "unfrozen": unfrozen,
+        "skipped": list(plan.get("skipped") or []),
+        "skipped_protected": skipped_protected,
+        "summary": {
+            "entry_count": len(entries),
+            "total_files": sum(e["files"] for e in entries),
+            "total_bytes": sum(e["size_bytes"] for e in entries),
+            "unfrozen_count": len(unfrozen),
+            "skipped_protected_count": len(skipped_protected),
+        },
+    }
+    manifest["manifest_sha256"] = compute_manifest_sha256(manifest)
+    return manifest
+
+
+def _load_frozen_output_manifest(manifest_path: Path | str, *,
+                                 expect_sha256: str,
+                                 schema: str) -> dict[str, Any]:
+    """读取并校验冻结清单：schema 正确 + 内容 SHA-256 与 `--expect-sha256` 一致.
+
+    任一不符即抛 `ValueError`（调用方按 CLI 用法错误拒收，不做任何写操作）。
+    """
+    from shared.json_io import safe_read_json
+
+    if not str(expect_sha256 or "").strip():
+        raise ValueError("必须提供 --expect-sha256 以绑定已审批的冻结清单")
+    manifest, warnings = safe_read_json(manifest_path, expected_type=dict, default=None)
+    if not isinstance(manifest, dict):
+        raise ValueError("冻结清单不可读：%s" % ("; ".join(warnings) or manifest_path))
+    if manifest.get("schema") != schema:
+        raise ValueError("冻结清单 schema 不符（期望 %s，实际 %s）"
+                         % (schema, manifest.get("schema")))
+    actual_sha = compute_manifest_sha256(manifest)
+    if actual_sha != str(expect_sha256).strip() or manifest.get("manifest_sha256") != actual_sha:
+        raise ValueError("清单 SHA-256 不匹配（期望 %s，实际 %s，清单内 %s）"
+                         % (expect_sha256, actual_sha, manifest.get("manifest_sha256")))
+    return manifest
+
+
+def tree_file_sha256(path: Path | str) -> tuple[dict[str, str], list[str]]:
+    """逐文件 SHA-256 清册：返回 `(相对路径 → hexdigest, 读取错误列表)`.
+
+    单文件路径的键为 `"."`（表示"该文件自身"）；目录按 `relative_to(dir)` 的 POSIX
+    相对路径展开（跳过链接/重解析点）。迁移/归档的"搬移后逐文件完整性核验"共用本入口
+    （确定性、只读）：`B3` 的 Commit 归档 `manifest.json` 与 `output-migrate` 回执都消费它。
+    """
     hashes: dict[str, str] = {}
     errors: list[str] = []
+    path = Path(path)
     if path.is_file():
         digest, err = _sha256_file_checked(path)
         if err is not None or digest is None:
@@ -2260,6 +2495,22 @@ def _snapshot_tree_hashes(path: Path) -> tuple[dict[str, str], list[str]]:
     return hashes, errors
 
 
+def archive_manifest_sha256(path: Path | str) -> dict[str, Any]:
+    """归档清册用的逐文件 SHA-256 包装（`tree_file_sha256` + 容错 + 汇总字段）.
+
+    返回 ``{"sha256": {相对路径: hex}, "sha256_errors": [...],
+    "algorithm": "sha256", "count": n}``。读取失败**不抛**（归档已搬移，不能因此
+    中断），但错误必须留在 `sha256_errors` 供清册复核——不得静默吞掉。
+    """
+    try:
+        hashes, errors = tree_file_sha256(path)
+    except OSError as exc:  # noqa: BLE001 - 清册留痕，不阻断归档
+        return {"sha256": {}, "sha256_errors": ["%s: %s" % (type(exc).__name__, exc)],
+                "algorithm": "sha256", "count": 0}
+    return {"sha256": hashes, "sha256_errors": errors,
+            "algorithm": "sha256", "count": len(hashes)}
+
+
 def _unique_conflict_dst(dst: Path) -> Path:
     idx = 1
     while True:
@@ -2273,30 +2524,72 @@ def _unique_conflict_dst(dst: Path) -> Path:
 
 
 def apply_output_migration(
-    plan: dict[str, Any],
+    plan: dict[str, Any] | None,
     *,
     apply: bool = False,
-    on_conflict: str = "error",
+    on_conflict: str | None = None,
+    manifest_path: Path | str | None = None,
+    expect_sha256: str = "",
 ) -> dict[str, Any]:
-    """执行（或 dry-run 预演）`output/` 迁移计划，做 SHA-256 核验并写出迁移回执."""
+    """执行（或 dry-run 预演）`output/` 迁移，**强制绑定干跑冻结清单与 SHA-256**.
+
+    `apply=False` 是纯预演，返回计划副本、零磁盘写入。`apply=True` 时：
+      - 缺 `manifest_path` / `expect_sha256` ⇒ `ValueError`（禁止现场重扫后直接执行）；
+      - 清单 schema 不符、内容 SHA-256 与 `--expect-sha256` 不一致 ⇒ `ValueError`；
+      - **只遍历清单 `entries`**：清单外新落盘候选不看不碰（这是 B2 的核心修复）；
+      - 执行前逐条复核保护标记与成员身份：受保护（正式布局/`.keep`/`KEEP`/链接/
+        `accepted.json`）或冻结后已被外部改动/消失的条目跳过并记录
+        `skipped_protected`（原因码见 `PROTECTION_REASONS`），不误搬。
+
+    干跑清单由 `freeze_output_migration_manifest()` 生成；本函数不重新扫描磁盘。
+    """
+    if not apply:
+        return dict(plan or {}, applied=False, receipt_path="")
+    if not manifest_path:
+        raise ValueError("拒绝执行：--apply 必须绑定干跑冻结清单 --manifest <path>")
+    frozen = _load_frozen_output_manifest(
+        manifest_path, expect_sha256=expect_sha256,
+        schema=SCHEMA_OUTPUT_MIGRATION_MANIFEST)
+    frozen_on_conflict = str(frozen.get("on_conflict") or "error")
+    if on_conflict is None:
+        on_conflict = frozen_on_conflict
     if on_conflict not in ("error", "suffix"):
         raise ValueError(f"不支持的冲突策略: {on_conflict!r}")
-    if not apply:
-        return dict(plan, applied=False, receipt_path="")
+    if on_conflict != frozen_on_conflict:
+        raise ValueError(
+            "执行方式与冻结清单不符（清单 on_conflict=%s，请求=%s）："
+            "改变冲突策略必须重新冻结清单" % (frozen_on_conflict, on_conflict))
 
     from shared.json_io import atomic_dump_json
 
-    out_base = Path(plan["output_base"]).resolve()
+    out_base = Path(frozen["output_base"]).resolve()
     work_dir = (out_base / "_work").resolve()
+    active_novel = str(frozen.get("active_novel_name") or "")
     results: list[dict[str, Any]] = []
     failed: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    skipped_protected: list[dict[str, Any]] = []
 
-    for item in plan.get("moves") or []:
-        src = Path(item["src"]).resolve()
-        dst = Path(item["dst"]).resolve()
-        if not _within(src, out_base) or _is_formal_output_path(src, out_base):
+    def _skip(src: Path, dst: Path, reason: str, *, protected: bool) -> None:
+        row = {"src": str(src), "dst": str(dst), "status": "skipped",
+               "reason": reason}
+        skipped.append(row)
+        if protected:
+            skipped_protected.append(dict(row))
+
+    for item in frozen.get("entries") or []:
+        src = Path(str(item["src"])).resolve()
+        dst = Path(str(item["dst"])).resolve()
+        # 1) 当前保护状态（冻结后新增的 .keep/KEEP、正式布局、链接、采纳标记）
+        blocked, protection_reason = output_candidate_protection(
+            src, output_base=out_base, active_novel_name=active_novel)
+        if blocked:
+            _skip(src, dst, protection_reason, protected=True)
+            continue
+        # 2) 清单完整性与范围（内层自防御：不信任清单字段）
+        if not _within(src, out_base):
             row = {"src": str(src), "dst": str(dst), "status": "failed",
-                   "reason": "formal_artifact_protected"}
+                   "reason": "src_outside_output_base"}
             results.append(row)
             failed.append(row)
             continue
@@ -2306,28 +2599,36 @@ def apply_output_migration(
             results.append(row)
             failed.append(row)
             continue
-        if is_reparse_or_link(src):
+        if not src.exists():
+            _skip(src, dst, "source_missing", protected=False)
+            continue
+        # 3) 冻结身份复核：清单批准的是那一刻的盘面，之后变了必须重新冻结
+        expected_digest = str(item.get("members_digest") or "")
+        if not expected_digest:
             row = {"src": str(src), "dst": str(dst), "status": "failed",
-                   "reason": "reparse_or_symlink_refused"}
+                   "reason": "manifest_missing_member_digest"}
             results.append(row)
             failed.append(row)
             continue
-        if not src.exists():
-            row = {"src": str(src), "dst": str(dst), "status": "failed",
-                   "reason": "source_missing"}
-            results.append(row)
-            failed.append(row)
+        identity = _member_identity(src)
+        if identity["reparse"]:
+            _skip(src, dst, "reparse_or_symlink", protected=True)
+            continue
+        if identity["unreadable"]:
+            _skip(src, dst, "candidate_unreadable", protected=True)
+            continue
+        if (identity["digest"] != expected_digest
+                or identity["files"] != int(item.get("files") or 0)
+                or identity["bytes"] != int(item.get("size_bytes") or 0)):
+            _skip(src, dst, "mutated_since_manifest", protected=False)
             continue
         if dst.exists():
             if on_conflict == "error":
-                row = {"src": str(src), "dst": str(dst), "status": "failed",
-                       "reason": "target_exists"}
-                results.append(row)
-                failed.append(row)
+                _skip(src, dst, "target_exists", protected=False)
                 continue
             dst = _unique_conflict_dst(dst)
 
-        before_hashes, hash_errs = _snapshot_tree_hashes(src)
+        before_hashes, hash_errs = tree_file_sha256(src)
         if hash_errs:
             row = {"src": str(src), "dst": str(dst), "status": "failed",
                    "reason": f"hash_failed: {hash_errs[0]}"}
@@ -2337,7 +2638,7 @@ def apply_output_migration(
 
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dst))
-        after_hashes, after_errs = _snapshot_tree_hashes(dst)
+        after_hashes, after_errs = tree_file_sha256(dst)
         if after_errs or after_hashes != before_hashes:
             row = {"src": str(src), "dst": str(dst), "status": "failed",
                    "reason": "sha256_mismatch_after_move"}
@@ -2346,6 +2647,7 @@ def apply_output_migration(
             continue
 
         results.append({
+            "id": item.get("id", ""),
             "src": str(src),
             "dst": str(dst),
             "status": "moved",
@@ -2361,33 +2663,25 @@ def apply_output_migration(
         "schema": SCHEMA_OUTPUT_MIGRATION,
         "applied": True,
         "ok": not failed,
-        "root": plan.get("root", ""),
+        "generated_at": frozen.get("generated_at", ""),
+        "manifest_path": str(Path(manifest_path).resolve()),
+        "manifest_sha256": frozen.get("manifest_sha256", ""),
+        "root": frozen.get("root", ""),
         "output_base": str(out_base),
         "work_dir": str(work_dir),
-        "move_count": len(results),
+        "move_count": len(frozen.get("entries") or []),
         "moved_count": sum(1 for r in results if r["status"] == "moved"),
+        "skipped_count": len(skipped),
+        "skipped_protected_count": len(skipped_protected),
         "failed_count": len(failed),
         "results": results,
         "failed": failed,
-        "skipped": list(plan.get("skipped") or []),
+        "skipped": skipped,
+        "skipped_protected": skipped_protected,
         "receipt_path": str(receipt_path),
     }
     atomic_dump_json(receipt_path, report, ensure_ascii=False, indent=2)
     return report
-
-
-def _has_prune_protection(path: Path) -> tuple[bool, str]:
-    """检查目标及其子树是否带有 `accepted.json` 或 `.keep`/`KEEP` 保护标记."""
-    if has_keep_marker(path):
-        return True, "keep_sentinel"
-    if path.is_file():
-        return (path.name == "accepted.json", "accepted_json" if path.name == "accepted.json" else "")
-    for dirpath, _dirnames, filenames in os.walk(path, followlinks=False):
-        if "accepted.json" in filenames:
-            return True, "accepted_json"
-        if any(name in KEEP_MARKERS for name in filenames):
-            return True, "keep_sentinel"
-    return False, ""
 
 
 def _iter_work_prune_targets(work_dir: Path) -> list[Path]:
@@ -2422,29 +2716,28 @@ def prune_work_dir(
     root: Path | str,
     *,
     output_base: Path | str | None = None,
+    active_novel_name: str | None = None,
     older_than_days: int = 14,
-    apply: bool = False,
-    permanent: bool = False,
     now: float | None = None,
 ) -> dict[str, Any]:
-    """仅清理 `output/_work/` 下超龄且无 `accepted.json`/`.keep` 保护标记的临时条目."""
+    """**只读规划** `output/_work/` 超龄清理候选（真正执行由 `apply_output_prune` 按冻结清单做）.
+
+    候选必须同时满足：超龄、无 `.keep`/`KEEP`、无 `accepted.json`、非链接/重解析点、
+    非正式产物区。受保护项写入 `skipped_protected`（含原因码，见 `PROTECTION_REASONS`）。
+    """
     root_p = Path(root).resolve()
     out_base = _resolve_output_base_for_root(root_p, output_base)
+    active_novel = _resolve_active_novel_name(active_novel_name)
     work_dir = (out_base / "_work").resolve()
     now_ts = float(time.time() if now is None else now)
     cutoff_sec = max(0, int(older_than_days)) * 86400.0
 
     candidates: list[dict[str, Any]] = []
-    protected: list[dict[str, Any]] = []
+    skipped_protected: list[dict[str, Any]] = []
     recent: list[dict[str, Any]] = []
-    removed: list[dict[str, Any]] = []
-    failed: list[dict[str, Any]] = []
 
     if work_dir.is_dir():
         for target in _iter_work_prune_targets(work_dir):
-            if is_reparse_or_link(target):
-                protected.append({"path": str(target), "reason": "reparse_or_symlink"})
-                continue
             info = _inspect_entry(target)
             age_sec = max(0.0, now_ts - float(info["newest_mtime"] or now_ts))
             row = {
@@ -2455,44 +2748,209 @@ def prune_work_dir(
                 "size_bytes": int(info["size_bytes"]),
                 "age_days": round(age_sec / 86400.0, 2),
             }
-            prot, prot_reason = _has_prune_protection(target)
-            if prot:
-                protected.append({**row, "reason": prot_reason})
+            blocked, protection_reason = output_candidate_protection(
+                target, output_base=out_base, active_novel_name=active_novel)
+            if blocked:
+                skipped_protected.append({**row, "reason": protection_reason})
                 continue
             if age_sec < cutoff_sec:
                 recent.append(row)
                 continue
             candidates.append(row)
-            if apply:
-                if not _within(target, work_dir) or target.resolve() == work_dir:
-                    failed.append({**row, "reason": "outside_work_dir"})
-                    continue
-                ok, method = remove_tree(target, permanent=permanent)
-                if ok:
-                    removed.append({**row, "method": method})
-                else:
-                    failed.append({**row, "reason": method})
 
     return {
         "schema": SCHEMA_OUTPUT_PRUNE,
-        "applied": bool(apply),
-        "ok": not failed,
+        "applied": False,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
         "root": str(root_p),
         "output_base": str(out_base),
         "work_dir": str(work_dir),
+        "active_novel_name": active_novel,
         "older_than_days": int(older_than_days),
         "candidate_count": len(candidates),
         "candidate_bytes": sum(c["size_bytes"] for c in candidates),
-        "protected_count": len(protected),
+        "skipped_protected_count": len(skipped_protected),
         "recent_count": len(recent),
+        "candidates": candidates,
+        "skipped_protected": skipped_protected,
+        # 兼容旧字段名（同址只读别名；新代码用 skipped_protected）
+        "protected": skipped_protected,
+        "protected_count": len(skipped_protected),
+        "recent": recent,
+    }
+
+
+def freeze_output_prune_manifest(report: dict[str, Any], *,
+                                 mode: str = "recycle") -> dict[str, Any]:
+    """把超龄清理规划冻结为**可审批清单**（`workspace.output_prune.manifest/1`）+ SHA-256.
+
+    清单逐条记录：源路径、动作（delete）、文件数、字节数、账龄，并冻结成员身份摘要；
+    `mode`（`recycle` / `permanent`）一并冻结，执行端不得在清单之后换删除方式。
+    """
+    if mode not in ("recycle", "permanent"):
+        raise ValueError("不支持的清理方式: %s（合法：recycle / permanent）" % mode)
+    work_dir = Path(report["work_dir"]).resolve()
+    out_base = Path(report["output_base"]).resolve()
+    active_novel = str(report.get("active_novel_name") or "")
+    entries: list[dict[str, Any]] = []
+    unfrozen: list[dict[str, Any]] = []
+    skipped_protected = [dict(row) for row in (report.get("skipped_protected") or [])]
+
+    for cand in report.get("candidates") or []:
+        target = Path(str(cand["path"]))
+        blocked, protection_reason = output_candidate_protection(
+            target, output_base=out_base, active_novel_name=active_novel)
+        if blocked:
+            skipped_protected.append({"path": str(target),
+                                      "relpath": cand.get("relpath", ""),
+                                      "reason": protection_reason})
+            continue
+        identity = _member_identity(target)
+        problem = ""
+        if identity["reparse"]:
+            problem = "contains_reparse_or_link"
+        elif identity["unreadable"]:
+            problem = "unreadable_members"
+        elif identity["too_many_members"]:
+            problem = "too_many_members"
+        elif not identity["digest"]:
+            problem = "identity_unavailable"
+        if problem:
+            unfrozen.append({"path": str(target),
+                             "relpath": cand.get("relpath", ""),
+                             "reason": problem,
+                             "detail": (identity["unreadable"] or [])[:3]})
+            continue
+        entries.append({
+            "id": f"prune-{len(entries) + 1:04d}",
+            "action": "delete",
+            "path": str(target),
+            "relpath": str(cand.get("relpath", "")),
+            "is_dir": bool(cand.get("is_dir")),
+            "age_days": float(cand.get("age_days") or 0.0),
+            "files": int(identity["files"]),
+            "size_bytes": int(identity["bytes"]),
+            "members_digest": identity["digest"],
+        })
+
+    manifest: dict[str, Any] = {
+        "schema": SCHEMA_OUTPUT_PRUNE_MANIFEST,
+        "generated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+        "action": "prune",
+        "mode": mode,
+        "root": str(report.get("root", "")),
+        "output_base": str(out_base),
+        "work_dir": str(work_dir),
+        "active_novel_name": active_novel,
+        "older_than_days": int(report.get("older_than_days") or 0),
+        "entries": entries,
+        "unfrozen": unfrozen,
+        "skipped_protected": skipped_protected,
+        "summary": {
+            "entry_count": len(entries),
+            "total_files": sum(e["files"] for e in entries),
+            "total_bytes": sum(e["size_bytes"] for e in entries),
+            "unfrozen_count": len(unfrozen),
+            "skipped_protected_count": len(skipped_protected),
+        },
+    }
+    manifest["manifest_sha256"] = compute_manifest_sha256(manifest)
+    return manifest
+
+
+def apply_output_prune(
+    manifest_path: Path | str,
+    *,
+    expect_sha256: str,
+    permanent: bool = False,
+) -> dict[str, Any]:
+    """按**冻结清单**执行 `output/_work/` 超龄清理（禁止现场重扫后直接删）.
+
+    只删除清单 `entries` 内的条目；清单外新出现的超龄目录一律忽略。执行逐条复核：
+    保护标记（`.keep`/`KEEP`/`accepted.json`/链接/正式布局）与成员身份，冻结后变化
+    或受保护的条目跳过并记录 `skipped_protected`，不会误删。
+    """
+    from shared.json_io import atomic_dump_json
+
+    frozen = _load_frozen_output_manifest(
+        manifest_path, expect_sha256=expect_sha256,
+        schema=SCHEMA_OUTPUT_PRUNE_MANIFEST)
+    frozen_mode = str(frozen.get("mode") or "")
+    mode = "permanent" if permanent else "recycle"
+    if mode != frozen_mode:
+        raise ValueError(
+            "执行方式与冻结清单不符（清单 mode=%s，请求 mode=%s）："
+            "改变清理方式必须重新冻结清单" % (frozen_mode, mode))
+    out_base = Path(frozen["output_base"]).resolve()
+    work_dir = Path(frozen["work_dir"]).resolve()
+    active_novel = str(frozen.get("active_novel_name") or "")
+
+    removed: list[dict[str, Any]] = []
+    failed: list[dict[str, Any]] = []
+    skipped_protected: list[dict[str, Any]] = []
+
+    for item in frozen.get("entries") or []:
+        target = Path(str(item["path"])).resolve()
+        row = {"id": item.get("id", ""), "path": str(target),
+               "relpath": item.get("relpath", ""),
+               "files": int(item.get("files") or 0),
+               "size_bytes": int(item.get("size_bytes") or 0)}
+        if not _within(target, work_dir) or target == work_dir:
+            failed.append({**row, "reason": "outside_work_dir"})
+            continue
+        blocked, protection_reason = output_candidate_protection(
+            target, output_base=out_base, active_novel_name=active_novel)
+        if blocked:
+            skipped_protected.append({**row, "reason": protection_reason})
+            continue
+        if not target.exists():
+            skipped_protected.append({**row, "reason": "source_missing"})
+            continue
+        identity = _member_identity(target)
+        if (identity["reparse"] or identity["unreadable"]
+                or identity["digest"] != str(item.get("members_digest") or "")
+                or identity["files"] != int(item.get("files") or 0)
+                or identity["bytes"] != int(item.get("size_bytes") or 0)):
+            skipped_protected.append({**row, "reason": "mutated_since_manifest"})
+            continue
+        ok, method = remove_tree(target, permanent=permanent)
+        if ok:
+            removed.append({**row, "method": method})
+        else:
+            failed.append({**row, "reason": method})
+
+    ts = time.strftime("%Y%m%d_%H%M%S")
+    receipt_path = work_dir / "debug" / f"prune_{ts}.json"
+    report = {
+        "schema": SCHEMA_OUTPUT_PRUNE,
+        "applied": True,
+        "ok": not failed,
+        "generated_at": frozen.get("generated_at", ""),
+        "manifest_path": str(Path(manifest_path).resolve()),
+        "manifest_sha256": frozen.get("manifest_sha256", ""),
+        "root": frozen.get("root", ""),
+        "output_base": str(out_base),
+        "work_dir": str(work_dir),
+        "mode": mode,
+        "older_than_days": int(frozen.get("older_than_days") or 0),
+        "candidate_count": len(frozen.get("entries") or []),
+        "candidate_bytes": sum(int(e.get("size_bytes") or 0)
+                               for e in (frozen.get("entries") or [])),
         "removed_count": len(removed),
         "removed_bytes": sum(r["size_bytes"] for r in removed),
-        "candidates": candidates,
-        "protected": protected,
-        "recent": recent,
+        "skipped_protected_count": len(skipped_protected),
+        "failed_count": len(failed),
         "removed": removed,
         "failed": failed,
+        "skipped_protected": skipped_protected,
+        "recent_count": 0,
+        "candidates": [],
+        "recent": [],
+        "receipt_path": str(receipt_path),
     }
+    receipt_path.parent.mkdir(parents=True, exist_ok=True)
+    atomic_dump_json(receipt_path, report, ensure_ascii=False, indent=2)
+    return report
 
 
 def check_repo_hygiene(

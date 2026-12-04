@@ -82,7 +82,7 @@ output/
 | 默认根与代码引用 | `tests/tools/test_output_layout.py` | 默认 `OUTPUT_BASE` 为 `./output`；代码不得引用 `output/video` |
 | 根目录与 `_work/` 合规 | `tools/output_index/` | 生成 `output/INDEX.md`，放行 `output/_work/`，列出违规与例外 |
 | 综合卫生门禁 | `tools/workspace_size_audit.py gates` | 联检 Ruff、`tools_top_py_ratchet`、`output_layout`、`scratch_leftover` 与水位 |
-| `output/` 审计/迁移/清理 | `tools/workspace_size_audit.py output-audit \| output-migrate \| output-prune` | 5 类违规审计、SHA-256 校验搬移至 `output/_work/`、按 `accepted.json` 保护超龄清理 |
+| `output/` 审计/迁移/清理 | `tools/workspace_size_audit.py output-audit \| output-migrate \| output-prune` | 5 类违规审计；迁移/清理必须先干跑 `--manifest-out` 冻结清单（逐项源/目标/动作、文件数、字节数，含 `manifest_sha256`）→ 人工核对 SHA-256 → 带 `--manifest <清单> --expect-sha256 <sha>` 执行 `--apply`（裸 `--apply` 拒收；只操作清单内条目；正式布局、`.keep`/`KEEP`、`accepted.json`、链接/重解析点一律受保护跳过） |
 | `%TEMP%` 遗留排查 | `tools/workspace_size_audit.py discover --include-system-temp` | 只读盘点明确归属本项目的 `%TEMP%` 脚本与 `aiv_*` 目录，不触碰第三方文件 |
 
 ## 6. 维护
