@@ -216,3 +216,76 @@ def test_plan_without_execution_block_is_refused():
     plan = {"spatial_context": _empty_spatial_context(), "shots": [{"shot_index": 1, "frames": []}]}
     issues = verify_plan_execution(plan)
     assert [i["code"] for i in issues] == ["plan_execution_missing"]
+
+
+@pytest.mark.parametrize("first_exists", [False, True])
+def test_tail_only_plan_requires_an_existing_first_frame(monkeypatch, tmp_path, first_exists):
+    """Skip generating ff: a missing anchor must block the plan, not defer it."""
+    import shared.vimax_adapters as va
+    from shared.paths import FIRST_FRAME_FILENAME
+
+    real_generate = vb.gen_shot_frames
+    family, script, script_path, _ = _setup(monkeypatch, tmp_path)
+    monkeypatch.setattr(vb, "gen_shot_frames", real_generate)
+    monkeypatch.setenv("STEP02A_USE_CONTINUITY_FRAME", "1")
+    monkeypatch.setattr(vb, "_collect_frame_refs_for_shot",
+                        lambda *args, **kwargs: {"buckets": [], "omissions": []})
+    monkeypatch.setattr(vb, "_precheck_generated_frames", lambda *args, **kwargs: None)
+    work_dir = tmp_path / "work"
+    monkeypatch.setattr(vb, "shot_work_dir", lambda idx: work_dir / "shots" / str(idx))
+    first = vb.shot_work_dir(2) / FIRST_FRAME_FILENAME
+    first.parent.mkdir(parents=True)
+    if first_exists:
+        first.write_bytes(b"cached first frame")
+
+    sent = []
+
+    async def send_last(*args, reference_paths, **kwargs):
+        sent.extend(reference_paths)
+        return str(first.with_name("last_frame.png"))
+
+    async def no_first(*args, **kwargs):
+        pytest.fail("an explicit tail-only request must not generate a first frame")
+
+    monkeypatch.setattr(vb, "_gen_last_frame_async", send_last)
+    monkeypatch.setattr(vb, "_gen_first_frame_async", no_first)
+    adapter_calls = []
+
+    def offline_adapter():
+        adapter_calls.append(True)
+        return object()
+
+    monkeypatch.setattr(va, "ImageGeneratorAiVideoAdapter", offline_adapter)
+    frames = {"lf"}
+    scope = family["scope"]
+    plan = build_visual_plan(script, scope=scope, only_indices={2}, frames=frames)
+    tail = plan["shots"][0]["frames"][0]
+    def run():
+        return asyncio.run(m.gen_all_frames(
+            script_path, work_dir, only_indices={2}, frames=frames, scope=scope, visual_plan=plan,
+        ))
+
+    if first_exists:
+        assert plan["status"] == tail["status"] == "planned"
+        run()
+        assert adapter_calls
+        assert sent == [str(first)] == [ref["path"] for ref in tail["references"]]
+    else:
+        assert plan["status"] == tail["status"] == "blocked"
+        assert any(i["code"] == "last_frame_first_frame_missing"
+                   for i in plan["checks"]["preflight"])
+        assert not any(ref["role"] == "first_frame" for ref in tail["references"])
+        with pytest.raises(SystemExit) as rejected:
+            run()
+        assert rejected.value.code == 2
+        assert not adapter_calls
+        assert not sent
+
+        # When ff and lf are both requested, the same missing file is a real planned output.
+        two_frame_plan = build_visual_plan(script, scope=scope, only_indices={2},
+                                           frames={"ff", "lf"})
+        assert two_frame_plan["status"] == "planned"
+        planned_tail = next(f for f in two_frame_plan["frames"] if f["kind"] == "lf")
+        assert planned_tail["pending_materialization"] == [
+            {"code": "reference_materialized_at_execution", "path": str(first)}
+        ]

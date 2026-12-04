@@ -273,7 +273,9 @@ def _frame_refs(
     shot_dir = shot_work_dir(unit.get("index", 0))
     buckets = list(data["buckets"])
     if kind == "lf":
-        buckets = [("frame", [str(shot_dir / FIRST_FRAME_FILENAME)])] + buckets
+        first_frame = shot_dir / FIRST_FRAME_FILENAME
+        if planned_frames is None or "ff" in planned_frames or first_frame.is_file():
+            buckets = [("frame", [str(first_frame)])] + buckets
     tag = "lf" if kind == "lf" else f"kf{kf_index}" if kind == "kf" and kf_index is not None else "ff"
     paths = fit_refs(
         buckets, active_image_ref_limit(), shot_dir, tag,
@@ -330,6 +332,17 @@ def _preflight_unit(unit: dict, characters: list[dict], frames: set[str] | None,
         from shared.degrade import note_degraded as _note_degraded
         _note_degraded("step02a_frame_gen/execution_plan.py:_preflight_unit", _degrade_exc)
     kinds = _frame_kinds(frames)
+    if "lf" in kinds and "ff" not in kinds:
+        from shared.paths import FIRST_FRAME_FILENAME
+        from shared.vimax_bridge import shot_work_dir
+
+        first_frame = shot_work_dir(idx) / FIRST_FRAME_FILENAME
+        if not first_frame.is_file():
+            issues.append({
+                "code": "last_frame_first_frame_missing", "severity": "reject",
+                "shot_index": idx, "frame": "lf", "path": f"shots[{idx}].lf.references",
+                "message": f"镜头 {idx} 的尾帧需要本镜首帧；请先生成首帧，或同时选择 ff 和 lf。",
+            })
     for kind in kinds:
         if kind == "kf":
             continue
@@ -349,7 +362,7 @@ def _preflight_unit(unit: dict, characters: list[dict], frames: set[str] | None,
         from shared.spatial_contract import SpatialBindingError
         try:
             refs = _frame_refs(unit, characters, kinds[0] if kinds else "ff",
-                               spatial_context=spatial_context)
+                               spatial_context=spatial_context, planned_frames=frames)
             if len(refs) > ref_limit:
                 issues.append({"code": "reference_capacity", "shot_index": idx,
                                "path": f"shots[{idx}].references",
@@ -579,7 +592,7 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
                                    if not str(k).startswith("_")}},
             "status": "blocked" if any(i.get("code") in {
                 "prompt_contradiction", "required_character_missing",
-                "reference_capacity", "frame_contract_invalid",
+                "reference_capacity", "frame_contract_invalid", "last_frame_first_frame_missing",
             } for i in shot_issues) else "planned",
         }
         for kind in _frame_kinds(frames):
@@ -685,6 +698,8 @@ def validate_plan_identity(plan: dict, script: dict, *, scope: dict,
                                         expected_stage=stage)
     issues.extend(unresolved_gate_issues(binding))
     if plan.get("status") == "blocked":
+        issues.extend(i for i in (plan.get("checks") or {}).get("preflight", [])
+                      if i.get("code") == "last_frame_first_frame_missing")
         issues.append({"code": "visual_plan_blocked", "severity": "reject",
                        "path": "visual_plan.status",
                        "message": "画面计划存在阻塞项，不得发送生成"})

@@ -478,13 +478,70 @@ def _validate_candidate_path(attempt, clips, audio_paths) -> Path:
 
 
 
+def _shot_basis_waiver(chapter_dir, candidate_revision, shot_indices, script):
+  """候选 revision 与当前稿不同时的**逐镜**放行判定（零放宽：任一镜不一致即拒）.
+
+  在章节 ``snapshots/*/script_result.json`` 中找 revision == candidate_revision 的基线稿；
+  候选覆盖的每一镜都须在基线与当前稿中存在且 ``shot_hash`` 完全一致，才返回 (True, 证据)。
+  """
+  import glob
+  import json
+  from shared.quality_gate import compute_script_revision
+  from shared.shot_ledger import shot_hash
+  wanted = {int(i) for i in shot_indices}
+  if not wanted:
+    return False, None
+  current = {int(s.get("index")): s for s in (script.get("shots") or []) if isinstance(s, dict)}
+  if not wanted.issubset(current):
+    return False, None
+  for path in sorted(glob.glob(str(Path(chapter_dir) / "snapshots" / "*" / "script_result.json"))):
+    try:
+      basis_script = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+      continue
+    basis_rev = str(basis_script.get("revision") or "").strip() or compute_script_revision(basis_script)
+    if basis_rev != candidate_revision:
+      continue
+    basis = {int(s.get("index")): s for s in (basis_script.get("shots") or []) if isinstance(s, dict)}
+    if wanted.issubset(basis) and all(
+        shot_hash(basis[i]) == shot_hash(current[i]) for i in wanted):
+      return True, {"basis_revision": candidate_revision, "basis_snapshot": path,
+                    "shots": sorted(wanted)}
+  return False, None
+
+
+def _expected_candidate_revision(options, script, attempt) -> str:
+  """本次接受的候选 revision：默认=当前稿；候选 revision 不同且覆盖镜头已逐镜证明未变时采用其 revision。"""
+  current = _run_identity(script)[1]
+  if options is None or getattr(options, "video_candidates", None) is None:
+    return current
+  import json
+  try:
+    manifest = json.loads(Path(options.video_candidates).read_text(encoding="utf-8"))
+  except (OSError, ValueError):
+    return current  # 由 resolver 给出明确的读取错误
+  cand_rev = str(manifest.get("script_revision") or "")
+  if not cand_rev or cand_rev == current:
+    return current
+  shots = {int(u["shot_index"]) for u in (manifest.get("units") or [])
+           if isinstance(u, dict) and u.get("kind") == "video" and u.get("shot_index") is not None}
+  ok, evidence = _shot_basis_waiver(CHAPTER_DIR, cand_rev, shots, script)
+  if not ok:
+    return current  # 任一镜变化或无基线：照常严格拒收
+  _logger.info(f"[CANDIDATE] 候选 revision {cand_rev[:12]} 与当前 {current[:12]} 不同，但覆盖镜头 "
+               f"{evidence['shots']} 的逐镜 shot_hash 与基线快照一致，按逐镜校验接受 "
+               f"（{evidence['basis_snapshot']}）")
+  return cand_rev
+
+
 def _candidate_shot_indices(options, script, attempt) -> set:
   """`--video-candidates` 已验过身份的镜头号集合；未给候选时为空集。只读，不写盘。"""
   if options is None or getattr(options, "video_candidates", None) is None:
     return set()
   from shared.run_scope import current_scope_identity
   cands = resolve_merge_candidates(
-    options.video_candidates, None, script_revision=_run_identity(script)[1],
+    options.video_candidates, None,
+    script_revision=_expected_candidate_revision(options, script, attempt),
     expect_scope=current_scope_identity(),
     context=attempt, experiment_root=(attempt.package_root if attempt else None))
   return {int(k[1]) for k in cands.video_map if k[0] == "shot"}
@@ -751,7 +808,8 @@ def _run_merge(options, attempt, publish_lock=None):
     # 期望身份必须**显式声明**（F 的准入不猜"这是哪一章"）：取自本次生效配置
     from shared.run_scope import current_scope_identity
     candidates = resolve_merge_candidates(
-      options.video_candidates, options.audio_candidates, script_revision=script_revision,
+      options.video_candidates, options.audio_candidates,
+      script_revision=_expected_candidate_revision(options, script, attempt),
       expect_scope=current_scope_identity(),
       context=attempt, experiment_root=(attempt.package_root if attempt else None))
     _logger.info(
@@ -793,6 +851,10 @@ def _run_merge(options, attempt, publish_lock=None):
     idx = shot.get("index", 0)
     if video_map is not None:
       clip_path = video_map.get(("shot", int(idx)))
+      if clip_path is None and _formal_only is not None and int(idx) in _formal_only:
+        # 未由候选包覆盖、且已由正式 step02b 报告核验的镜头：取正式 clips/（不静默降级）
+        clip_path = (shot_video_file(idx) if CLIP_SOURCE == "vimax"
+                     else CLIP_DIR / f"clip_{idx}.mp4")
       if clip_path is None:
         raise FileNotFoundError(
           f"候选清单缺少 shot {idx} 的视频单元（按稳定身份取片，不回退磁盘定位）"
