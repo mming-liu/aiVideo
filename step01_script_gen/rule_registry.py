@@ -621,6 +621,33 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         default_repair_targets=[],
         note="Pose on boat/deck conflicts with water support",
     ),
+    # 2026-12-04 阶段二 D2/D3/D4：三条检测器都自带精确成对的 `repair_targets`
+    # （跨字段互斥要整组一起改），因此 default 留空——空授权面比放宽更安全，
+    # 与 `weapon_state_prop_gap` / `support_pose_conflict` 同口径。
+    RuleConvergenceSpec(
+        code="scene_location_mismatch",
+        severity="visual_risk",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        default_repair_targets=[],
+        note="location/scene points at one physical place while the frame text names another",
+    ),
+    RuleConvergenceSpec(
+        code="static_subject_frame_gap",
+        severity="visual_risk",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        default_repair_targets=[],
+        note="Static subject (esp. fallen/corpse) present in text+kfs but missing from ff/lf",
+    ),
+    RuleConvergenceSpec(
+        code="unique_prop_dual_owner",
+        severity="visual_risk",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        default_repair_targets=[],
+        note="Same single-instance prop held by two characters in one frame",
+    ),
     RuleConvergenceSpec(
         code="intra_shot_camera_conflict",
         severity="visual_risk",

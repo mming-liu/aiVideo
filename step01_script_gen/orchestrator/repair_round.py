@@ -17,6 +17,7 @@ from step01_script_gen.orchestrator import repair_apply as _mra
 from step01_script_gen.orchestrator import final_audit as _mfa
 from step01_script_gen.orchestrator import repair_accept as _mrc
 from step01_script_gen.orchestrator import repair_targets as _mtg
+from step01_script_gen.orchestrator import finalize as _mfz
 # </split:generated>
 
 # ---- 以下顶层语句原样迁自 step01_script_gen/main.py（tools/split_step01_main.py 生成）----
@@ -1617,10 +1618,7 @@ def _repair_shot_warnings(script: dict, novel_text: str,
         # 执行与 finalize 同源的幂等同步（连续重复折叠 / 邻帧在场 / 首尾帧三明治 / 放下道具），
         # 消除「只授权改 ff/lf 补角色或道具、因 kfs 未同步反手触发 frame_presence_gap /
         # prop_sandwich_gap」的左右互搏；下面立刻还原未点名镜头，保证不越界改别镜。
-        from step01_script_gen.orchestrator.finalize import (
-            apply_layer1_deterministic_sync as _apply_layer1_sync,
-        )
-        _apply_layer1_sync(script)
+        _mfz.apply_layer1_deterministic_sync(script)
         _effect_ledger.observe_writer("layer1_deterministic_sync", script)
 
         # v6.84：还原未点名镜头（`_frozen` 快照）——后处理不得改动事务外的镜头。
