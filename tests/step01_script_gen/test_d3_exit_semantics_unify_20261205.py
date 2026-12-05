@@ -183,3 +183,101 @@ def test_identity_unification_never_writes_pose_into_facing():
     facings = [str(e.get("facing") or "") for e in shot["char_layout"]]
     assert facings == ["面向画右", "面向画左"]
     assert all("目闪" not in f and "哄笑" not in f for f in facings)
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-05 复核 P1：运镜/特写豁免——人物不动不等于始终在取景范围内
+# ---------------------------------------------------------------------------
+
+def test_pan_between_static_subjects_is_not_a_frame_gap():
+    """摇镜反例：镜头从甲摇向乙，两人始终站在原位（姿态全程未变）。
+
+    首帧只见甲、中间同框、尾帧只见乙——人物没有移动，是镜头在动。旧判据把
+    双方都判「首尾帧缺失」，自动补齐又把两人都塞进首尾帧，破坏合法构图。
+    """
+    script = {"shots": [_shot(
+        1,
+        ff=[_e("角色甲", pose="持刀站立")],
+        lf=[_e("角色乙", pose="持刀站立")],
+        kfs=[[_e("角色甲", pose="持刀站立"), _e("角色乙", pose="持刀站立")]],
+        prompt="镜头从角色甲摇向角色乙，两人对峙不动",
+        motion_desc="镜头从角色甲摇向角色乙",
+        ff_desc="画面从角色甲起幅",
+        lf_desc="画面落在角色乙身上",
+    )]}
+    assert _gap(script, "ff") == []
+    assert _gap(script, "lf") == []
+
+
+def test_camera_movement_field_also_grants_the_exemption():
+    """运镜写在 camera_movement 字段同样豁免（结构化相机陈述单源）。"""
+    script = {"shots": [_shot(
+        1,
+        ff=[_e("角色甲")],
+        lf=[_e("角色乙")],
+        kfs=[[_e("角色甲"), _e("角色乙")]],
+        prompt="两人对峙不动",
+        camera_movement="镜头从角色甲横摇至角色乙",
+    )]}
+    assert _gap(script, "ff") == []
+    assert _gap(script, "lf") == []
+
+
+def test_closeup_of_the_other_subject_is_not_a_frame_gap():
+    """特写锚点：尾帧是乙的面部特写且描述不含甲——不要求把甲塞进尾帧。"""
+    script = {"shots": [_shot(
+        1,
+        ff=[_e("角色甲"), _e("角色乙")],
+        lf=[_e("角色乙")],
+        kfs=[[_e("角色甲"), _e("角色乙")]],
+        prompt="甲乙对峙，末了镜头推近乙的脸",
+        lf_desc="角色乙的面部特写，眼神冷了下来",
+        camera_movement="固定机位",
+    )]}
+    assert _gap(script, "lf") == []
+
+
+def test_corpse_missing_from_both_ends_is_still_flagged():
+    """正例不回退：尸体只写在中段、首尾帧都看不见——静止主体蒸发仍要报。"""
+    script = {"shots": [_shot(
+        1,
+        ff=[_e("角色甲")],
+        lf=[_e("角色甲")],
+        kfs=[[_e("角色甲"), _e("角色乙", pose="仰卧")]],
+        prompt="角色乙遇刺身亡，倒在血泊中不动",
+        motion_desc="固定机位",
+    )]}
+    ff_gaps = _gap(script, "ff")
+    lf_gaps = _gap(script, "lf")
+    assert any(i.entity_id == "角色乙" for i in ff_gaps)
+    assert any(i.entity_id == "角色乙" for i in lf_gaps)
+
+
+def test_subject_absent_at_both_ends_with_camera_movement_is_still_flagged():
+    """运镜豁免只保护「另一端在场」的主体：两端都缺席仍判缺失。"""
+    script = {"shots": [_shot(
+        1,
+        ff=[_e("角色甲")],
+        lf=[_e("角色甲")],
+        kfs=[[_e("角色甲"), _e("角色乙")]],
+        prompt="角色乙一直在场",
+        motion_desc="镜头缓缓横移",
+    )]}
+    assert any(i.entity_id == "角色乙" for i in _gap(script, "ff"))
+    assert any(i.entity_id == "角色乙" for i in _gap(script, "lf"))
+
+
+def test_pan_shot_is_not_auto_filled_by_layer1():
+    """自动补齐同步豁免：摇镜反例不再触发补帧（单源判据，finalize 继承）。"""
+    from step01_script_gen.orchestrator.finalize import _normalize_static_subject_frames
+    script = {"shots": [_shot(
+        1,
+        ff=[_e("角色甲", pose="持刀站立")],
+        lf=[_e("角色乙", pose="持刀站立")],
+        kfs=[[_e("角色甲", pose="持刀站立"), _e("角色乙", pose="持刀站立")]],
+        prompt="镜头从角色甲摇向角色乙",
+        motion_desc="镜头从角色甲摇向角色乙",
+    )]}
+    assert _normalize_static_subject_frames(script) == 0
+    assert script["shots"][0]["frame_layouts"]["ff"] == [_e("角色甲", pose="持刀站立")]
+    assert script["shots"][0]["frame_layouts"]["lf"] == [_e("角色乙", pose="持刀站立")]

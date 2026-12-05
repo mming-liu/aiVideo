@@ -63,15 +63,25 @@ def test_plain_bridge_still_gets_the_spatial_tail():
 # D2-2 地点与画面场所互斥
 # ---------------------------------------------------------------------------
 
-def test_scene_location_mismatch_is_reported_with_repair_targets():
+def test_scene_location_mismatch_downgraded_to_advisory():
+    """校准：跨族共现降为 advisory（不确定信号交语义审核），不再硬拦/进修复轮。"""
     shot = _shot(1, location="南岸水湾", prompt="府门前大门洞开，马车停在长街",
                  ff=[_e("甲")], lf=[_e("甲")])
     issues, _f = cf.cross_field_issues({"shots": [shot]})
     hits = [i for i in issues if i.code == "scene_location_mismatch"]
     assert len(hits) == 1
-    assert hits[0].severity == "visual_risk"
-    assert {"shot_id": 1, "field_path": "location"} in hits[0].repair_targets
+    assert hits[0].severity == "advisory"
+    assert hits[0].repairable is False
     assert "长街" in hits[0].message
+
+
+def test_street_gate_coexistence_is_legal():
+    """「长街尽头的府门前」：路径式共存是合法构图，不产生任何冲突信号。"""
+    shot = _shot(1, location="长街", prompt="长街尽头的府门前，甲与乙交谈",
+                 ff=[_e("甲")], lf=[_e("甲")])
+    issues, _f = cf.cross_field_issues({"shots": [shot]})
+    assert [i for i in issues if i.code == "scene_location_mismatch"] == []
+    assert cf.mutually_exclusive_place_terms("长街", "长街尽头的府门前") == []
 
 
 def test_same_place_family_and_unknown_place_are_not_conflicts():
@@ -156,8 +166,25 @@ def test_layer1_does_not_guess_when_the_subject_changes_mid_shot():
 # D4 同帧唯一道具双人持有
 # ---------------------------------------------------------------------------
 
-def test_unique_prop_held_by_two_characters_is_reported():
+def test_each_wearing_same_prop_is_legal_multi_instance():
+    """校准：「各戴一顶斗笠」是合法多实例——同名道具不再凭名称判同一件。"""
     shot = _shot(2, location="村口", prompt="老农与小娃娃各戴斗笠",
+                 ff=[_e("老农", props=["斗笠"]), _e("小娃娃", props=["斗笠"])],
+                 lf=[_e("老农"), _e("小娃娃")])
+    assert "unique_prop_dual_owner" not in _codes({"shots": [shot]})
+
+
+def test_unmarked_dual_holder_goes_to_semantic_review_not_hard_block():
+    """数量证据不明（文本没写各/同一）：不确定 → 不硬判，交语义审核。"""
+    shot = _shot(2, location="村口", prompt="老农与小娃娃站在村口",
+                 ff=[_e("老农", props=["斗笠"]), _e("小娃娃", props=["斗笠"])],
+                 lf=[_e("老农"), _e("小娃娃")])
+    assert "unique_prop_dual_owner" not in _codes({"shots": [shot]})
+
+
+def test_explicit_single_unique_prop_dual_owner_is_reported():
+    """正例不回退：文本明确「同一顶斗笠」被两人持有 → 仍报 visual_risk。"""
+    shot = _shot(2, location="村口", prompt="同一顶斗笠扣在两人头上",
                  ff=[_e("老农", props=["斗笠"]), _e("小娃娃", props=["斗笠"])],
                  lf=[_e("老农"), _e("小娃娃")])
     issues, _f = cf.cross_field_issues({"shots": [shot]})
@@ -165,6 +192,7 @@ def test_unique_prop_held_by_two_characters_is_reported():
     assert len(hits) == 1
     assert hits[0].entity_id == "斗笠"
     assert hits[0].frame_id == "ff"
+    assert hits[0].severity == "visual_risk"
 
 
 def test_shareable_props_are_not_reported_as_dual_owner():
@@ -187,3 +215,13 @@ def test_transient_states_are_stripped_from_global_dynamic_features():
     once = strip_transient_states("青衫，浑身湿透，腰悬短刃")
     assert once == "青衫，腰悬短刃"
     assert strip_transient_states(once) == once
+
+
+def test_transient_stripping_keeps_non_target_items_in_dunhao_lists():
+    """校准：按顿号粒度逐项剔除——一处瞬态命中不得删空整段服饰。"""
+    assert strip_transient_states("玄色劲装、束发木簪、赤着双脚") == "玄色劲装、束发木簪"
+    assert strip_transient_states("赤着双脚、玄色劲装") == "玄色劲装"
+    assert strip_transient_states("玄色劲装、满脸血点、束发木簪") == "玄色劲装、束发木簪"
+    # 混合分隔符：保留片段相对顺序与措辞不变
+    assert strip_transient_states("青衫，浑身湿透、腰悬短刃") == "青衫，腰悬短刃"
+    assert strip_transient_states("") == ""

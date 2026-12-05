@@ -1039,6 +1039,38 @@ def _exits_frame(shot: dict, name: str) -> bool:
     return False
 
 
+#: 端帧描述里的特写/近景表述——构图只框某个人是合法的，不等于其他人蒸发了
+_FRAMING_CLOSEUP_RE = re.compile(r"特写|近景|大特写|面部|面孔|脸部")
+
+#: 宽松运镜表述（豁免辅助专用）：结构化词表只收录方向性组合词（「左摇/右摇」），
+#: 「镜头从甲摇向乙」这类**不带方向前缀**的摇移解析不出陈述。这里只为回答
+#「相机是否在动」这个更弱的问题：必须邻近出现相机主语名词（镜头/机位/画面），
+# 且只用于**豁免**（放行），不用于新增判罚——误放行的代价是少报，交给审计兜底。
+_CAMERA_MOVE_LOOSE_RE = re.compile(
+    r"(?:镜头|机位|画面)[^，.。；！？]{0,12}?(?:摇|移|推|拉|跟|升降)|横摇|摇镜")
+
+
+def _shot_has_camera_movement(shot: dict) -> bool:
+    """本镜是否有**肯定的相机运动**依据（结构化陈述 + 保守宽松匹配）.
+
+    结构化部分只认归属明确（subject=camera）、肯定语气、非固定机位的陈述；
+    人物动作、否定（「禁止拉远」）、归属不明的裸运动词都不算。宽松部分要求
+    相机主语名词邻近。证据不足时不豁免，宁可保留原判。
+    """
+    try:
+        from step01_script_gen.continuity_semantics import extract_camera_statements
+        statements = extract_camera_statements(shot)
+    except Exception:        # noqa: BLE001 - 解析失败按"无运镜依据"处理（不豁免）
+        statements = []
+    if any(s.is_camera and s.affirmative and s.axis != "fixed" for s in statements):
+        return True
+    for field_name in ("camera_movement", "motion_desc"):
+        text = str(shot.get(field_name) or "")
+        if text and _CAMERA_MOVE_LOOSE_RE.search(text):
+            return True
+    return False
+
+
 def _static_subject_frame_gap_issues(shot: dict, shot_id) -> list[Issue]:
     issues: list[Issue] = []
     layouts = shot.get("frame_layouts")
@@ -1060,6 +1092,7 @@ def _static_subject_frame_gap_issues(shot: dict, shot_id) -> list[Issue]:
     if not kf_names:
         return []
     clauses = _shot_clauses(shot)
+    camera_moves = _shot_has_camera_movement(shot)
     for frame_id in ("ff", "lf"):
         entries = frame_entries(shot, frame_id)
         # 空桶表示这一帧没填，不按「缺失」处理（否则会凭空给整片补人）
@@ -1068,12 +1101,27 @@ def _static_subject_frame_gap_issues(shot: dict, shot_id) -> list[Issue]:
         # ⚠️ `present` 含 `on_screen=false` 的条目（`frame_entries` 不过滤）：
         # 「保留条目 + on_screen=false」就是离场的合法表达，不应再判缺失。
         present = {_norm_name(e.get("name")) for e in entries if e.get("name")}
+        # 对端的在场集合：主体在另一端在场、本端缺席，可能是合法运镜而不是蒸发
+        other_id = "lf" if frame_id == "ff" else "ff"
+        other_present = {_norm_name(e.get("name")) for e in frame_entries(shot, other_id)
+                         if e.get("name")}
         for name in sorted(kf_names - present):
             if name not in blob:
                 continue
             if frame_id == "ff" and _enters_frame(clauses, name):
                 continue
             if frame_id == "lf" and _exits_frame(shot, name):
+                continue
+            # 运镜豁免（2026-12-05 复核 P1）：主体在另一端在场、本端缺席且本镜有
+            # 肯定的运镜陈述——镜头摇离/景别变化会合法地把静止主体移出画面。
+            # 人物没有移动，不代表始终在取景范围内。
+            if name in other_present and camera_moves:
+                continue
+            # 特写锚点豁免：该端描述是他人特写/近景且不含本主体——构图只框别人
+            # 是合法的，不要求把每个人都塞进首尾帧。
+            desc_field = "ff_desc" if frame_id == "ff" else "lf_desc"
+            desc = str(shot.get(desc_field) or "")
+            if desc.strip() and name not in desc and _FRAMING_CLOSEUP_RE.search(desc):
                 continue
             # 授权面给**整帧列表**而不是 `*.pose` 叶子（2026-12-05，运行 A/B 实测）：
             # 角色整条缺失时，模型必须先**新增条目**才能把人放回画面；叶子路径只能
@@ -1097,11 +1145,21 @@ def _static_subject_frame_gap_issues(shot: dict, shot_id) -> list[Issue]:
 
 
 # ---------------------------------------------------------------------------
-# 14. scene_location_mismatch（D2，2026-12-04）
+# 14. scene_location_mismatch（D2，2026-12-04；2026-12-05 复核 P2 校准）
 # ---------------------------------------------------------------------------
 # 强互斥的物理场所族。`location` 落在某一族、画面文字却出现**另一族**的强地标词时，
-# 「地点」与「画面」写的不是同一个空间——视频模型会把两个场所焊进一镜（第 1 章镜 5/6/20
-# 把水湾镜写成府门前/长街）。族内同现不算冲突（「长街尽头的府门」本身合法）。
+# 「地点」与「画面」写的可能不是同一个空间。
+#
+# 校准（2026-12-05 复核 P2）：「长街尽头的府门前」这类**路径式共存**是合法构图，
+# 不同词族不等于空间互斥。在没有明确空间矛盾证据时：
+#   · 合法共存对（下表）直接放行，不产生任何信号；
+#   · 其余跨族共现降级为 **advisory**，交语义审核——硬阻断需要明确的空间矛盾，
+#     风险已经来自判据本身，单纯补接线无法解决。
+LOCATION_COEXIST_LEGAL_PAIRS = frozenset({
+    frozenset(("street", "gate")),     # 长街尽头的府门前
+    frozenset(("street", "indoor")),   # 街边酒楼/临街茶楼
+})
+
 LOCATION_PLACE_GROUPS = {
     "water": ("水湾", "河畔", "湖面", "水面", "江边", "溪边", "渡口", "小舟", "船上",
               "岸边", "水边", "湖畔", "滩涂"),
@@ -1121,8 +1179,8 @@ def _place_groups_of(text: str) -> set:
 def mutually_exclusive_place_terms(location: str, text: str) -> list[str]:
     """`location` 所属族**之外**、却在文本里出现的强地标词（空表示无冲突或无法判定）.
 
-    `location` 未命中任何场所族时返回空——没有依据就不判冲突，避免把「山谷」「别院」
-    这类未收录场所当成默认冲突。
+    `location` 未命中任何场所族时返回空——没有依据就不判冲突。合法共存对
+    （`LOCATION_COEXIST_LEGAL_PAIRS`）不产生信号：「长街尽头的府门前」本身合法。
     """
     loc_groups = _place_groups_of(location)
     if not loc_groups:
@@ -1131,6 +1189,9 @@ def mutually_exclusive_place_terms(location: str, text: str) -> list[str]:
     hits: list[str] = []
     for group, terms in LOCATION_PLACE_GROUPS.items():
         if group in loc_groups:
+            continue
+        if any(frozenset((g, group)) in LOCATION_COEXIST_LEGAL_PAIRS
+               for g in loc_groups):
             continue
         hits.extend(term for term in terms if term in blob)
     return hits
@@ -1150,35 +1211,48 @@ def _scene_location_issues(shot: dict, shot_id) -> list[Issue]:
         return []
     field0, terms0, text0 = located[0]
     scenes = sorted({t for _f, terms, _t in located for t in terms})
-    targets = [{"shot_id": shot_id, "field_path": "location"}]
-    if str(shot.get("scene") or "").strip():
-        targets.append({"shot_id": shot_id, "field_path": "scene"})
     return [Issue(
-        code="scene_location_mismatch", severity="visual_risk",
-        message=(f"location「{location}」与画面所述的物理场所互斥：{field0} 出现"
-                 f"「{'、'.join(scenes)}」。同一镜无法同时发生在两处，"
-                 f"须让 location/scene 与画面指向同一空间"),
+        code="scene_location_mismatch", severity="advisory",
+        message=(f"location「{location}」与画面所述场所（{field0} 出现"
+                 f"「{'、'.join(scenes)}」）可能不是同一空间——不同词族不等于空间"
+                 f"互斥，本条按不确定信号记告警，交语义审核确认；确认矛盾后再改 "
+                 f"location/scene"),
         shot_id=shot_id, frame_id="", entity_id=location,
         field_path="location",
         evidence=text0[:120],
-        repair_targets=targets, repairable=True,
+        repair_targets=[], repairable=False,
     )]
 
 
 # ---------------------------------------------------------------------------
-# 15. unique_prop_dual_owner（D4，2026-12-04）
+# 15. unique_prop_dual_owner（D4，2026-12-04；2026-12-05 复核 P2 校准）
 # ---------------------------------------------------------------------------
-# 单帧内同一件**单数唯一**道具被两名不同角色同时持有（第 1 章镜 2 一顶斗笠同时挂在
-# 老农与小娃娃身上）。可复数共享/同类多件的物品走白名单，避免把「各持一柄长剑」
-# 「各举一盏灯」误判成冲突。
-SHAREABLE_PROP_WHITELIST = (
-    "酒盏", "酒杯", "酒壶", "茶盏", "茶碗", "碗", "筷", "灯笼", "火把", "蜡",
-    "长剑", "长刀", "佩剑", "短刀", "弓箭", "弓", "箭", "叉子", "伞", "马鞭", "缰绳",
+# 校准：**道具同名 ≠ 同一件唯一物品**——「甲与乙各戴一顶斗笠」是完全合法的多实例
+# 场景，旧实现靠名称白名单豁免（名单外同类多件全误报）。新口径从**文本证据**判定：
+#   · 明确唯一性证据（「同一顶/同一把…」）⇒ 报 `unique_prop_dual_owner`；
+#   · 明确多实例表述（「各戴/各持…」）⇒ 合法，不报；
+#   · 两种证据都没有 ⇒ 不确定，不报（交语义审核，不凭名称猜数量）。
+_PROP_MULTI_INSTANCE_MARKERS = (
+    "各一", "各戴", "各持", "各举", "各拿", "各执", "各佩", "各自",
+    "每人", "人手一", "两顶", "两柄", "两只", "两支", "两把", "两件",
+    "多顶", "多柄", "多只", "数顶", "数柄",
+)
+_PROP_UNIQUE_EVIDENCE = (
+    "同一顶", "同一把", "同一件", "同一柄", "同一支", "同一枚", "唯一的",
 )
 
 
-def _is_shareable_prop(prop: str) -> bool:
-    return any(word in prop for word in SHAREABLE_PROP_WHITELIST)
+def _prop_quantity_evidence(shot: dict, prop_text: str) -> str:
+    """本镜文本对 `prop_text` 的数量证据：unique / multi / unknown."""
+    blob = " ".join([str(shot.get(field) or "")
+                     for field in ("prompt", "ff_desc", "lf_desc", "motion_desc")]
+                    + [str(k.get("desc") or "") for k in shot.get("keyframes") or []
+                       if isinstance(k, dict)])
+    if any(m in blob for m in _PROP_UNIQUE_EVIDENCE):
+        return "unique"
+    if any(m in blob for m in _PROP_MULTI_INSTANCE_MARKERS):
+        return "multi"
+    return "unknown"
 
 
 def _unique_prop_dual_owner_issues(shot: dict, shot_id) -> list[Issue]:
@@ -1193,7 +1267,7 @@ def _unique_prop_dual_owner_issues(shot: dict, shot_id) -> list[Issue]:
                 continue
             for prop in entry.get("props") or []:
                 prop_text = str(prop or "").strip()
-                if not prop_text or _is_shareable_prop(prop_text):
+                if not prop_text:
                     continue
                 bucket = holders.setdefault(prop_text, [])
                 if name not in bucket:
@@ -1201,17 +1275,21 @@ def _unique_prop_dual_owner_issues(shot: dict, shot_id) -> list[Issue]:
         for prop_text, names in holders.items():
             if len(names) < 2:
                 continue
-            targets = [{"shot_id": shot_id,
-                        "field_path": _layout_field_path(frame_id, "props")}]
+            if _prop_quantity_evidence(shot, prop_text) != "unique":
+                # 名称推不出数量：多实例是常态，不确定时交语义审核，不硬判
+                continue
             issues.append(Issue(
                 code="unique_prop_dual_owner", severity="visual_risk",
-                message=(f"{frame_id} 中单件道具「{prop_text}」被 "
-                         f"{'、'.join(names)} 同时持有；单数唯一道具只能有一个持有者，"
-                         f"另一人须改为未持有或换成可复数共享的物品"),
+                message=(f"{frame_id} 中道具「{prop_text}」被 "
+                         f"{'、'.join(names)} 同时持有，且本镜文本明确其为同一件"
+                         f"唯一物品；单件唯一道具只能有一个持有者，另一人须改为"
+                         f"未持有或换成多实例物品"),
                 shot_id=shot_id, frame_id=frame_id, entity_id=prop_text,
                 field_path=_layout_field_path(frame_id, "props"),
                 evidence="、".join(names),
-                repair_targets=targets, repairable=True,
+                repair_targets=[{"shot_id": shot_id,
+                                 "field_path": _layout_field_path(frame_id, "props")}],
+                repairable=True,
             ))
     return issues
 

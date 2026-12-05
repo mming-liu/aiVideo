@@ -29,9 +29,12 @@ TRANSIENT_STATE_WORDS = (
     "浑身湿透", "衣衫尽湿", "湿透", "湿漉漉", "汗湿", "大汗淋漓", "满身汗水",
 )
 
-#: 分句分隔符。刻意**不含**顿号「、」：`dynamic_features` 里惯常用顿号并列举服饰，
-#: 按顿号切会把「玄色劲装、束发木簪」拆成两段再拼回不同标点。
-_CLAUSE_SPLIT = re.compile(r"[，,。；;！!？?\n]+")
+#: 分句分隔符（**含**顿号「、」，2026-12-05 复核 P2）：`dynamic_features` 里惯用
+#: 顿号并列举服饰（「玄色劲装、束发木簪、赤着双脚」）。旧实现不按顿号拆，一处
+#: 瞬态命中会把整段连衣服发饰一起删空。现按**分隔符原样保留**重建：只剔除瞬态
+#: 片段本身，非目标信息（常服/发饰）逐项保留。
+_SEPARATORS = "，,、。；;！!？?\n"
+_TOKEN_RE = re.compile(r"[^%s]+|[%s]+" % (_SEPARATORS, _SEPARATORS))
 
 
 def is_transient_state(text: str) -> bool:
@@ -41,10 +44,29 @@ def is_transient_state(text: str) -> bool:
 
 
 def strip_transient_states(text: str) -> str:
-    """剥离瞬态分句，返回只含常服/常规发饰基线的文本（幂等）."""
-    parts = [part.strip() for part in _CLAUSE_SPLIT.split(str(text or ""))]
-    kept = [part for part in parts if part and not is_transient_state(part)]
-    return "，".join(kept)
+    """剥离瞬态片段，返回只含常服/常规发饰基线的文本（幂等）.
+
+    按全部分隔符（含顿号）切分、逐项判定、保留项之间的分隔符原样重建；
+    剔除项与其紧邻的一个分隔符一起移除，不改变保留片段的相对顺序与措辞。
+    """
+    tokens = _TOKEN_RE.findall(str(text or ""))
+    out: list[str] = []
+    skip_next_sep = False
+    for tok in tokens:
+        if tok and all(ch in _SEPARATORS for ch in tok):
+            # 分隔符：被剔除片段的紧邻分隔符一并丢弃；其余原样保留
+            if skip_next_sep:
+                skip_next_sep = False
+                continue
+            if out:
+                out.append(tok)
+        else:
+            if is_transient_state(tok.strip()):
+                skip_next_sep = True
+                continue
+            out.append(tok)
+    result = "".join(out)
+    return result.rstrip(_SEPARATORS)
 
 
 __all__ = ["TRANSIENT_STATE_WORDS", "is_transient_state", "strip_transient_states"]
