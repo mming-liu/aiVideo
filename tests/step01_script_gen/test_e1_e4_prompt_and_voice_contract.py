@@ -109,20 +109,20 @@ class TestMainTemplateCarriesTheFourHardRules:
         assert "`frame_layouts.ff` 与 `frame_layouts.lf` 里**必须全程有条目**" in text
 
     def test_different_physical_places_must_not_share_a_location(self):
-        """2026-12-05（S06）：红果上限计的是 `scene`（物理大区域），场所互斥判的是
-        `location`（具体位置）——两条规则分工后不再互斥。
-
-        旧口径要求「四个互不相通场所各写一个 `scene`」，直接撞红果 ≤3 的 HARD 上限
-        （运行 A/B 现场：4 个场所 → `redguo_scene_char_limit` 硬阻塞，修不掉）。
-        """
+        """2026-12-05（S06 + 49c1f4a）：`scene` 按物理大区域归并，`location` 保持
+        具体位置；互不相通场所禁止共用同一个 `location`。平台 ≤3 场景上限已退役，
+        Prompt 面不再出现「为压上限精简剧情」的取舍。"""
         text = _read("main.md")
         # 判据要可操作：需要走动/骑马才算两个「具体位置」
         assert "需要「走/骑马/乘车」才能到达" in text
-        assert "供红果上限计数的物理大区域" in text
-        assert "供取景与场所互斥校验的具体位置" in text
+        assert "`scene` 写**物理大区域**" in text
+        assert "`location` 写**具体位置**" in text
         # 互不相通的是 `location`，`scene` 按大区域归并
         assert "严禁把它们共用同一个 `location`" in text
         assert "按大区域归并 `scene`" in text
+        assert "原文确有多少个互不相通的大区域就写多少个" in text
+        # 红果平台专属上限措辞已退役
+        assert "红果" not in text
         for place in ("水湾", "长街"):
             assert place in text
 

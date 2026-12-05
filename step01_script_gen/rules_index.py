@@ -1404,7 +1404,10 @@ RULES_INDEX: dict[str, RuleEntry] = {
         "name": "红果标准（总时长按生效带，默认60-90s，下限固定60s/3-8镜/≤3场景/≤4人物）+ F3-F10 硬修复",
         "date": "2026-08-28",
         "prompt_sections": [
-            "prompts/main.md:v6.49 红果场景/人物硬约束",
+            # 2026-12-05：v6.49 的「红果 ≤3 场景 / ≤4 人物」数字上限已退役，原锚点
+            # 随之改名；保留下来的通用语义（`scene`/`location` 分工、无名配角
+            # alias 群演、威胁源写神秘人）在新标题下。
+            "prompts/main.md:场景与人物写法（通用口径）",
         ],
         "constraints": [
             "redguo_scene_char_limit",   # F5: 场景/人物硬上限（HARD；2026-12-05 已退役，不再注册）

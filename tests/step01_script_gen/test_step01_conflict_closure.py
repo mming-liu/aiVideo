@@ -18,10 +18,6 @@ import copy
 
 import step01_script_gen.cross_field_checks as cf
 from step01_script_gen import prompts as _prompts
-from step01_script_gen.constraints.context import ConstraintContext
-from step01_script_gen.constraints.redguo_scene_char_limit import (
-    RedguoSceneCharLimitConstraint,
-)
 from step01_script_gen.orchestrator.finalize import _normalize_lf_exit_removal
 from step01_script_gen.quality_issues import (
     _onscreen_prop_issues,
@@ -235,7 +231,7 @@ def test_step02a_expected_persons_excludes_the_departed_entry():
 
 
 # ---------------------------------------------------------------------------
-# S06：`scene`（大区域，红果 ≤3）与 `location`（具体位置）分工
+# S06：`scene`（物理大区域）与 `location`（具体位置）分工（红果数字上限已退役）
 # ---------------------------------------------------------------------------
 
 def _scene_limited_script(scenes, locations):
@@ -247,38 +243,36 @@ def _scene_limited_script(scenes, locations):
     return {"shots": shots, "characters": []}
 
 
-def _scene_violations(script):
-    ctx = ConstraintContext.from_script(script)
-    RedguoSceneCharLimitConstraint().apply(ctx)
-    return [v for v in ctx.drain_violations()]
-
-
-def test_macro_scene_plus_specific_locations_satisfies_both_gates():
-    """3 个 scene + 4 个具体 location：红果上限与 D2 互斥同时 0 违例."""
+def test_scene_and_location_split_keeps_places_distinct():
+    """`scene` 按物理大区域归并（不同部位共用）时，`location` 仍各写具体位置：
+    D2 场所互斥判据 0 违例，且两条规则不再互斥."""
     script = _scene_limited_script(
-        scenes=["杨家别庄", "杨家别庄", "青州府门", "青州长街"],
-        locations=["照月湾水湾", "别庄大门", "青州府门", "青州长街"],
+        scenes=["城西别院", "城西别院", "青州府门", "青州长街"],
+        locations=["院前水湾", "别院大门", "青州府门", "青州长街"],
     )
-    assert _scene_violations(script) == []
     assert [i for i in _issues(script) if i.code == "scene_location_mismatch"] == []
 
 
-def test_four_distinct_scenes_still_trip_the_redguo_cap():
-    """对照：把每个具体位置都当 scene（旧写法）⇒ 红果上限必报（说明分工是必需的）."""
-    script = _scene_limited_script(
-        scenes=["照月湾水湾", "别庄大门", "青州府门", "青州长街"],
-        locations=["照月湾水湾", "别庄大门", "青州府门", "青州长街"],
-    )
-    violations = _scene_violations(script)
-    assert len(violations) == 1
-    assert "超过红果上限 3" in violations[0].message
+def test_redguo_platform_caps_are_retired_from_the_constraint_chain():
+    """红果 ≤3 场景 / ≤4 人物上限已按 49c1f4a 退役：不再进约束链.
+
+    `scene`/`location` 分工是通用语义（供取景与场所互斥校验），与平台数字上限
+    无关；上限退役后，互不相通场所按实际数量写，不再有「压到 3 个」的取舍。
+    """
+    from step01_script_gen.constraints import ALL_CONSTRAINTS
+    assert "redguo_scene_char_limit" not in {c.name for c in ALL_CONSTRAINTS}
 
 
-def test_main_prompt_documents_scene_vs_location_split():
+def test_main_prompt_documents_scene_vs_location_split_without_platform_caps():
     text = _prompts.PROMPT_TEMPLATE
-    assert "供红果上限计数的物理大区域" in text
-    assert "供取景与场所互斥校验的具体位置" in text
+    assert "`scene` 写**物理大区域**" in text
+    assert "`location` 写**具体位置**" in text
     assert "严禁把它们共用同一个 `location`" in text
+    assert "原文确有多少个互不相通的大区域就写多少个" in text
+    # 平台专属数字上限与「为压上限精简剧情」的措辞必须不在 Prompt 面
+    assert "红果" not in text
+    assert "全章 ≤3" not in text
+    assert "精简剧情" not in text
 
 
 # ---------------------------------------------------------------------------
