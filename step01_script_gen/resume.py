@@ -224,6 +224,21 @@ def build_pending_manifest(chapter_dir, *, audited_snapshot_path, audit_path,
 REPAIR_POINTER_NAME = "_repair_round_pointer.json"
 
 
+def _snap_root(chapter_dir) -> Path:
+    """本章检查点目录（**读**：运行态优先，缺失回退历史 ``chapter_NNN/snapshots``）.
+
+    写入端（`shared.step01_checkpoint` / `orchestrator.persist`）用
+    `paths.snapshots_dir_for` 单源落盘；恢复入口额外允许读旧位置，这样开关切换
+    当刻仍在跑的旧章节（检查点还在同步区）也能续跑，不必先手工搬目录。
+    """
+    from shared.paths import snapshots_dir_for
+    root = snapshots_dir_for(chapter_dir)
+    if root.is_dir():
+        return root
+    legacy = Path(chapter_dir) / "snapshots"
+    return legacy if legacy.is_dir() else root
+
+
 def _read_json_checked(path, what: str) -> dict:
     try:
         data = _read_json(path)
@@ -257,7 +272,7 @@ def _pointer_pending_path(chapter: Path, pointer: dict) -> Path:
     pending = Path(raw).resolve()
     if not pending.is_file():
         raise ResumeError("指针指向的待复审稿不存在（fail-closed）: %s" % pending)
-    snap_root = (chapter / "snapshots").resolve()
+    snap_root = _snap_root(chapter).resolve()
     try:
         pending.relative_to(snap_root)
     except ValueError:
@@ -323,7 +338,7 @@ def _pointer_audited_snapshot(chapter: Path, hint: dict, audit: dict) -> Path:
     audited = hint.get("audited")
     if isinstance(audited, dict) and audited.get("snapshot_path"):
         candidates.append(Path(str(audited["snapshot_path"])))
-    candidates.extend(sorted((chapter / "snapshots").glob("script_result_*.json")))
+    candidates.extend(sorted(_snap_root(chapter).glob("script_result_*.json")))
     seen = set()
     for cand in candidates:
         try:
@@ -447,7 +462,7 @@ def build_auto_pointer_manifest(chapter_dir) -> dict:
     `validate_semantic` / `_reusable_final_audit` 判据，不跳过任何身份校验。
     """
     chapter = Path(chapter_dir).resolve()
-    pointer_path = chapter / "snapshots" / REPAIR_POINTER_NAME
+    pointer_path = _snap_root(chapter) / REPAIR_POINTER_NAME
     if not pointer_path.is_file():
         raise ResumeError("缺少显式清单，且未发现修复轮指针: %s" % pointer_path)
     pointer = _read_json_checked(pointer_path, "修复轮指针")
@@ -839,7 +854,8 @@ def run(manifest, *, dry_run: bool = False, max_sends: int = 0,
         _prev_guard = _install_guard(_guard.guard)
     try:
         from shared.call_ledger import set_ledger_path
-        set_ledger_path(chapter / "step01_calls.jsonl")
+        from shared.paths import chapter_runtime_dir_at
+        set_ledger_path(chapter_runtime_dir_at(chapter) / "step01_calls.jsonl")
         bank = m.CharacterBank(); bank.load()
         objects = m.SceneObjectsBank(); objects.load()
         try:

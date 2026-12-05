@@ -474,6 +474,89 @@ def work_root(base: Path | None = None) -> Path:
     return (Path(base) if base is not None else _output_base()) / WORK_DIRNAME
 
 
+# ---- 运行态高频件分流（2026-12-05）----------------------------------------
+# 背景：``output/<小说>/`` 是云端实时同步根。运行期反复整文件重写的日志、台账、
+# 逐轮诊断与检查点在同步区里每写一次就整份重传（step01.log 3MB、repair_rounds
+# 3MB、calls.jsonl 逐次追加），流量与冲突都落在同步客户端上。
+#
+# 判据只有一份：本组函数。写入方一律调 ``chapter_runtime_file`` /
+# ``chapter_runtime_dir``（已持有章目录时用 ``*_at`` 变体，尊重调用方注入的
+# ``CHAPTER_DIR``），读取方一律调 ``chapter_runtime_resolve``（新位置优先、
+# 历史章节目录回退），不得各自拼 ``CHAPTER_DIR / "<name>"``。
+#: 开关：``OUTPUT_RUNTIME_IN_WORK=1`` 时高频件落区 B；默认关＝与历史布局逐字节一致。
+OUTPUT_RUNTIME_IN_WORK_ENV = "OUTPUT_RUNTIME_IN_WORK"
+#: 区 B 下运行态根目录名：``<OUTPUT_BASE>/_work/runtime/...``
+RUNTIME_DIRNAME = "runtime"
+#: 章内检查点目录名
+SNAPSHOTS_DIRNAME = "snapshots"
+
+
+def _use_runtime_in_work() -> bool:
+    return os.getenv(OUTPUT_RUNTIME_IN_WORK_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def chapter_runtime_dir_for(chapter_dir: Path | str) -> Path:
+    """已知章目录 → 同一层级的运行态目录 ``_work/runtime/<小说>/<部>/chapter_NNN``.
+
+    - 章目录在同步区内：按相对 ``OUTPUT_BASE`` 的层级整体搬到区 B；
+    - 章目录不在本运行根下（冻结现场 / 隔离运行）或已在 ``_work`` 内：**原地不动**，
+      避免把归档现场又搬一次、或写出 ``_work/runtime/_work/...`` 这类套娃路径。
+    """
+    cd = Path(chapter_dir)
+    try:
+        rel = cd.resolve().relative_to(_output_base().resolve())
+    except ValueError:
+        return cd
+    if not rel.parts or rel.parts[0] == WORK_DIRNAME:
+        return cd
+    return work_root() / RUNTIME_DIRNAME / rel
+
+
+def chapter_runtime_dir(chapter: int | None = None, book: int | None = None) -> Path:
+    """运行态高频件目录：开关开 → 区 B；关 → 原章节目录（既有调用零回归）."""
+    return chapter_runtime_dir_at(_resolve_chapter_dir(chapter, book))
+
+
+def chapter_runtime_dir_at(chapter_dir: Path | str) -> Path:
+    """已知章目录的运行态目录（开关关时**原样返回**该章目录）."""
+    cd = Path(chapter_dir)
+    if not _use_runtime_in_work():
+        return cd
+    return chapter_runtime_dir_for(cd)
+
+
+def chapter_runtime_file(filename: str, chapter: int | None = None,
+                        book: int | None = None) -> Path:
+    """运行态单文件**写**落点（开关关时与原 ``chapter_NNN/<name>`` 完全一致）."""
+    return chapter_runtime_dir(chapter, book) / _validate_work_segment(filename, "filename")
+
+
+def chapter_runtime_resolve(filename: str, chapter: int | None = None,
+                            book: int | None = None) -> Path:
+    """运行态单文件**读**落点：新位置优先，缺失回退历史章节目录（兼容旧章节）."""
+    return chapter_runtime_resolve_at(_resolve_chapter_dir(chapter, book), filename)
+
+
+def chapter_runtime_resolve_at(chapter_dir: Path | str, filename: str) -> Path:
+    """已知章目录时的读取落点：运行态位置优先，缺失回退该章目录（历史布局）."""
+    safe = _validate_work_segment(filename, "filename")
+    rt = chapter_runtime_dir_at(chapter_dir) / safe
+    if rt.is_file():
+        return rt
+    old = Path(chapter_dir) / safe
+    return old if old.is_file() else rt
+
+
+def snapshots_dir(chapter: int | None = None, book: int | None = None) -> Path:
+    """本章检查点目录（单源）：``chapter_runtime_dir()/snapshots``."""
+    return chapter_runtime_dir(chapter, book) / SNAPSHOTS_DIRNAME
+
+
+def snapshots_dir_for(chapter_dir: Path | str) -> Path:
+    """按给定章目录解析检查点目录（工具按任意 ``chapter_dir`` 操作时用）."""
+    return chapter_runtime_dir_at(chapter_dir) / SNAPSHOTS_DIRNAME
+
+
 def is_novel_dir(path: Path) -> bool:
     """合法小说目录：含 `global/` 或 `part_*/` 子目录。不以当前 `NOVEL_NAME` 为唯一合法作品."""
     if not path.is_dir():
@@ -638,7 +721,10 @@ def _resolve_chapter_dir(chapter: int | None = None, book: int | None = None) ->
 
 
 def chapter_logs_dir(chapter: int | None = None, book: int | None = None) -> Path:
-    """章内日志目录：``OUTPUT_LOGS_SUBDIR=1`` 时返回 ``chapter_NNN/logs``，否则兼容返回 ``chapter_NNN``."""
+    """章内日志目录：``OUTPUT_RUNTIME_IN_WORK=1`` 时分流到区 B ``runtime/.../logs``；
+    否则 ``OUTPUT_LOGS_SUBDIR=1`` 时返回 ``chapter_NNN/logs``，再否则兼容返回 ``chapter_NNN``."""
+    if _use_runtime_in_work():
+        return chapter_runtime_dir(chapter, book) / LOGS_SUBDIR_NAME
     ch_dir = _resolve_chapter_dir(chapter, book)
     return (ch_dir / LOGS_SUBDIR_NAME) if _use_logs_subdir() else ch_dir
 
@@ -650,8 +736,12 @@ def chapter_local_cache_dir(chapter: int | None = None, book: int | None = None)
 
 
 def resolve_log_read_path(filename: str, chapter: int | None = None, book: int | None = None) -> Path:
-    """兼容读取日志路径：优先读 ``chapter_NNN/logs/<name>``，若不存在则回退旧位置 ``chapter_NNN/<name>``."""
+    """兼容读取日志路径：区 B 运行态 ``logs/`` → ``chapter_NNN/logs/`` → 旧位 ``chapter_NNN/``."""
     safe_name = _validate_work_segment(filename, "filename")
+    if _use_runtime_in_work():
+        runtime_log = chapter_runtime_dir(chapter, book) / LOGS_SUBDIR_NAME / safe_name
+        if runtime_log.is_file():
+            return runtime_log
     ch_dir = _resolve_chapter_dir(chapter, book)
     new_path = ch_dir / LOGS_SUBDIR_NAME / safe_name
     if new_path.is_file():

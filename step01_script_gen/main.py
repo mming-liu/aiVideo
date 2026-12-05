@@ -346,7 +346,7 @@ def main() -> None:
     # 日志里也没有 run_id，事后无法对账）。落点：章节目录的 step01_calls.jsonl。
     from shared.call_ledger import set_ledger_path
     try:
-        set_ledger_path(_mrt.CHAPTER_DIR / "step01_calls.jsonl")
+        set_ledger_path(_mrt._runtime_path("step01_calls.jsonl"))
     except Exception as _degrade_exc:
         from shared.degrade import note_degraded as _note_degraded
         _note_degraded("step01_script_gen/main.py:main", _degrade_exc)
@@ -1474,8 +1474,8 @@ def main() -> None:
         _exc = sys.exc_info()[0]
         if _exc is not None:
             _mrt._run_finish("failed", getattr(_exc, "__name__", str(_exc)))
-        _mrt._timing_dump(_mrt.CHAPTER_DIR / "step01_timing.json")  # v6.70.3: 阶段耗时指标落盘
-        _mrt._metrics_dump(_mrt.CHAPTER_DIR / "step01_metrics.json")  # 调用/修复/时长结构化指标
+        _mrt._timing_dump(_mrt._runtime_path("step01_timing.json"))  # v6.70.3: 阶段耗时指标落盘
+        _mrt._metrics_dump(_mrt._runtime_path("step01_metrics.json"))  # 调用/修复/时长结构化指标
 
 
 if __name__ == "__main__":

@@ -250,7 +250,8 @@ def _snapshot_run_artifacts(script: dict | None = None, *, audit: dict | None = 
     try:
         import shutil
         import time as _time
-        snap_dir = _mrt.OUTPUT_FILE.parent / "snapshots"
+        from shared.paths import snapshots_dir_for
+        snap_dir = snapshots_dir_for(_mrt.OUTPUT_FILE.parent)
         snap_dir.mkdir(parents=True, exist_ok=True)
         ts = _time.strftime("%Y%m%d_%H%M%S")
         _snap_path = None
@@ -283,7 +284,11 @@ def _snapshot_run_artifacts(script: dict | None = None, *, audit: dict | None = 
             except Exception as _pair_e:
                 _mrt._logger.warn("[SNAPSHOT] 配对审计/恢复清单写入失败（恢复将不可用）: %s"
                              % _pair_e)
-        log_file = _mrt.OUTPUT_FILE.parent / "step01.log"
+        from shared.paths import chapter_runtime_dir_at as _rt_dir
+        # 日志落点单源：运行态 `logs/` 优先，回退历史章节目录（开关关时两者等价）
+        log_file = _rt_dir(_mrt.OUTPUT_FILE.parent) / "logs" / "step01.log"
+        if not log_file.is_file():
+            log_file = _mrt.OUTPUT_FILE.parent / "step01.log"
         if log_file.exists():
             _snapshot_log_delta(log_file, snap_dir / f"step01_{ts}.log", snap_dir)
         snaps = sorted(snap_dir.glob("script_result_*.json"))
@@ -335,8 +340,9 @@ def _persist_repair_round(script: dict, *, round_no: int, audit: "dict | None" =
     try:
         from shared.json_io import atomic_dump_json as _adj
         from shared.quality_gate import compute_script_revision as _csr
+        from shared.paths import snapshots_dir_for
         import hashlib
-        snap_dir = _mrt.OUTPUT_FILE.parent / "snapshots"
+        snap_dir = snapshots_dir_for(_mrt.OUTPUT_FILE.parent)
         snap_dir.mkdir(parents=True, exist_ok=True)
         path = snap_dir / ("%s%02d.json" % (REPAIR_ROUND_PREFIX, int(round_no)))
         _adj(path, script, ensure_ascii=False, indent=2)

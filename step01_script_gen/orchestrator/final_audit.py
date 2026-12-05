@@ -812,7 +812,8 @@ def _write_audit_adjudication(audit: dict, script: dict) -> None:
         from step01_script_gen.audit_adjudication import (
             build_shadow_report, dump_report, render_report_text)
         report = build_shadow_report(audit, script, context={"source": "final_audit"})
-        dump_report(_mrt.CHAPTER_DIR / _ADJUDICATION_NAME, report)
+        from shared.paths import chapter_runtime_dir_at as _rt_dir
+        dump_report(_rt_dir(_mrt.CHAPTER_DIR) / _ADJUDICATION_NAME, report)
         _mrt._logger.info(render_report_text(report).replace("\n", " ｜ "))
     except Exception as exc:
         _mrt._logger.warn(f"[ADJUDICATION] 影子裁决报告写入失败（不影响结论）: {exc}")
@@ -917,8 +918,9 @@ def _record_audit_diag(audit: "dict | None", *, phase: str, round_index: int,
             _note_degraded("step01_script_gen/main.py:_record_audit_diag", _degrade_exc)
     try:
         from shared.json_io import atomic_dump_json
-        path = _mrt.CHAPTER_DIR / _AUDIT_DIAG_NAME
-        rows = _read_json_list_quiet(path)
+        from shared.paths import chapter_runtime_dir_at as _rt_dir, chapter_runtime_resolve_at as _rt_read
+        path = _rt_dir(_mrt.CHAPTER_DIR) / _AUDIT_DIAG_NAME
+        rows = _read_json_list_quiet(_rt_read(_mrt.CHAPTER_DIR, _AUDIT_DIAG_NAME))
         rows.append(rec)
         atomic_dump_json(path, rows[-_AUDIT_DIAG_KEEP:], ensure_ascii=False, indent=2)
     except Exception as exc:
@@ -959,8 +961,9 @@ def _record_repair_diag(*, run_id: str, attempt: int, records: list) -> None:
         return
     try:
         from shared.json_io import atomic_dump_json
-        path = _mrt.CHAPTER_DIR / _REPAIR_DIAG_NAME
-        rows = _read_json_list_quiet(path)
+        from shared.paths import chapter_runtime_dir_at as _rt_dir, chapter_runtime_resolve_at as _rt_read
+        path = _rt_dir(_mrt.CHAPTER_DIR) / _REPAIR_DIAG_NAME
+        rows = _read_json_list_quiet(_rt_read(_mrt.CHAPTER_DIR, _REPAIR_DIAG_NAME))
         for _rec in records:
             rows.append({"recorded_at": _mrt._step01_now(), "run_id": run_id,
                          "commit_round": int(attempt), **dict(_rec)})
