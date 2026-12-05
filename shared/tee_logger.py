@@ -74,6 +74,12 @@ class TeeLogger:
 
     def _open(self):
         if self._fp is None:
+            # 2026-12-05：`__init__` 建的目录可能在打开前**被别人删掉**——测试里的
+            # 会话级磁盘治理会回收 `.pytest_tmp` 下的遗留根（实测 `_work/runtime/
+            # <书>/<分部>/<章>/logs` 被回收，随后 `open()` 抛 FileNotFoundError，
+            # 连带 502 条 step04 用例 ERROR）；生产里手工清理 `_work` 也会同样打死
+            # 正在跑的进程。日志目录不是不变量，打开时重建一次。
+            self.log_path.parent.mkdir(parents=True, exist_ok=True)
             self._fp = open(str(self.log_path), "a", encoding="utf-8")
 
     def _is_devnull(self) -> bool:

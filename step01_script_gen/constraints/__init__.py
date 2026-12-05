@@ -76,7 +76,10 @@ from .cross_shot_continuity import CrossShotContinuityConstraint  # K2 跨镜衔
 from .ff_lf_redundancy import FfLfRedundancyConstraint  # K3 三态冗余检测（v6.51, 09-02）
 from .kf_frame_redundancy import KfFrameRedundancyConstraint  # K9 kf 帧级冗余（09-13）
 from .kf_pose_anchor import KfPoseAnchorConstraint  # F4 kf 姿态+位置+威胁朝向（v6.49, 08-28）
-from .redguo_scene_char_limit import RedguoSceneCharLimitConstraint  # F5 红果场景/人物硬上限（v6.49, 08-28）
+# F5 红果场景/人物硬上限（v6.49, 08-28）——2026-12-05 退役：不再注册进
+# ALL_CONSTRAINTS（见下方列表说明）。这里保留 re-export，只为旧 import
+# 不炸（`from step01_script_gen.constraints import RedguoSceneCharLimitConstraint`）。
+from .redguo_scene_char_limit import RedguoSceneCharLimitConstraint  # noqa: F401  退役保留
 from .post_combat_blank import PostCombatBlankConstraint  # F6 打斗战后空镜收尾（v6.49, 08-28）
 from .restrained_emotion_chain import RestrainedEmotionChainConstraint  # F7 克制情绪时间链（v6.49, 08-28）
 from .climax_priority import ClimaxPriorityConstraint  # F8 高潮优先（v6.49, 08-28）
@@ -261,7 +264,13 @@ ALL_CONSTRAINTS.extend([
     FfLfRedundancyConstraint(),        # K3 三态冗余：FF/LF/Motion 内容重复检测（v6.51, 09-02）
     KfFrameRedundancyConstraint(),     # K9 kf 帧级冗余：mid-kf≈ff / kf≈kf / spec 复制（09-13）
     KfPoseAnchorConstraint(),  # F4 kf 姿态+位置+威胁朝向（v6.49, 08-28）
-    RedguoSceneCharLimitConstraint(),  # F5 红果场景/人物硬上限 HARD（v6.49, 08-28）
+    # F5 红果场景/人物硬上限（scene 最多 3 个 / 出镜最多 4 人）2026-12-05 **退役**：
+    # 「红果」是投放平台口径，不是作品语义——把「场景并成 3 个」「配角统一改名群演」
+    # 直接改写了原文事实；且与 static_subject_frame_gap / offscreen_character_name_leak
+    # 那类「画面里必须有人在」的判据互斥（第 1 章实测：为压人物数删掉条目 → 判尾帧蒸发）。
+    # 约束本身没有确定性修复能力（只 record_violation 后要求整稿重生成），留在链上
+    # 等价于每轮把同一个 HARD 重报一遍。模块文件保留（旧 import / tests_local 单测）。
+    # RedguoSceneCharLimitConstraint(),  # F5 退役（2026-12-05）
     PostCombatBlankConstraint(),  # F6 打斗战后空镜收尾（v6.49, 08-28）
     RestrainedEmotionChainConstraint(),  # F7 克制情绪时间链（v6.49, 08-28）
     ClimaxPriorityConstraint(),  # F8 高潮优先（v6.49, 08-28）

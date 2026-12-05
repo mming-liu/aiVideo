@@ -1082,7 +1082,7 @@ RULES_INDEX: dict[str, RuleEntry] = {
             "kf_pose_anchor",
             "climax_completeness",
             "restrained_emotion_chain",
-            "redguo_scene_char_limit",
+            "redguo_scene_char_limit",   # 2026-12-05 退役（历史条目，不再注册）
             "dialogue_density",
             "v6_43_prompt_enforcement",
             "final_quality_normalizer",
@@ -1407,7 +1407,7 @@ RULES_INDEX: dict[str, RuleEntry] = {
             "prompts/main.md:v6.49 红果场景/人物硬约束",
         ],
         "constraints": [
-            "redguo_scene_char_limit",   # F5: 场景/人物硬上限（HARD）
+            "redguo_scene_char_limit",   # F5: 场景/人物硬上限（HARD；2026-12-05 已退役，不再注册）
             "runtime_extend",            # W6: 时长拉伸（HARD）
             "short_shot_merge",          # F9: 短镜合并（HARD）
             "climax_priority",           # F8: 高潮优先（0镜日常）

@@ -179,6 +179,12 @@ def _collect_text_integrity_issues(script: dict) -> list[str]:
 def _temporal_plan_stats(script: dict) -> dict:
     """结构化事件表的**迁移期统计**：present / valid / grounded（二次审核发现 6）.
 
+    2026-12-05：该统计**只进 metrics**（`candidate.temporal_plan`），不再拼进候选
+    分数行——`main.md` 早已不输出 `temporal_plan`，候选分数里那串
+    `plan 0/25（valid 0, grounded 0）` 恒为 0，唯一效果是让人误判「规划丢失」。
+    函数本身保留：它是「是否需要把 schema 改成 required」的样本依据，删掉就没有
+    决策数据了。
+
     决定 6：`temporal_plan` 继续保持**只读**，不为了覆盖率强制启用结构写入。
     但要先积累真实样本——统计每个候选里有多少镜头带了事件表、其中多少通过严格
     校验（整镜覆盖 / 连续性 / 与 motion 一致）、多少条的 `source_quote` 能**在本镜

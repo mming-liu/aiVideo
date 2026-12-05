@@ -538,13 +538,14 @@ def _generate_script_candidates(
         _scr["final_score"] = round(content_score if gate_pass else min(content_score, 95.0), 1)
         _scr["gate_status"] = "PASS" if gate_pass else "BLOCK"
         _tps = _scr.get("temporal_plan_stats") or {}
+        # 2026-12-05：detail 里不再拼 `plan 0/25（valid 0, grounded 0）`。模板早已不输出
+        # `temporal_plan`，这串数字**恒为 0/0**，既不参与任何判定也不进分数，却让人误以为
+        # 「规划全丢了」。统计仍写 metrics（见下方 `_metrics_update`），只是不进分数行。
         _scr["detail"] = (
             f"{_scr.get('detail', '')}，内容{_scr['content_score']:.0f}"
             f"，最终{_scr['final_score']:.0f}，{_scr['gate_status']}"
             f"，风险{_scr.get('blocking_risk_count')}"
             f"{'' if _scr.get('integrity_ok') else '，完整性异常'}"
-            f"，plan {_tps.get('present', 0)}/{_tps.get('shots', 0)}"
-            f"（valid {_tps.get('valid', 0)}, grounded {_tps.get('grounded', 0)}）"
         )
         _mrt._metrics_update("candidate.temporal_plan", _tps)
         # v6.67 接力修复：把生成本候选的模型挂在分数上，main() 据此选互补修复模型
