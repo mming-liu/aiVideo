@@ -6,7 +6,9 @@
     修 `offscreen_character_name_leak` 后新增 `static_subject_frame_gap`
     （shot 9 / lf / 神秘人 / `frame_layouts.lf.*.pose`）。
   · 运行 B（BLOCK @ 12:17:40，reason=postprocess_target_lost）：
-    `char_layout_sync` 把 `画外屋内` 倒灌回 `char_layout[0].position`，
+    `char_layout_sync` 把 `画外屋内` 倒灌回 `char_layout[0].position`（该约束
+    2026-12-05 退场，站位归一改在 `frame_spec_repair` 上做，见
+    `tests/step01_script_gen/test_step01_writer_protection.py`），
     `identity_unification` 把 pose 文案写进 `facing`。
 """
 from __future__ import annotations
@@ -14,7 +16,6 @@ from __future__ import annotations
 import copy
 
 import step01_script_gen.cross_field_checks as cf
-from step01_script_gen.constraints.char_layout_sync import CharLayoutSyncConstraint
 from step01_script_gen.constraints.context import ConstraintContext
 from step01_script_gen.constraints.identity_unification import (
     IdentityUnificationConstraint,
@@ -137,36 +138,6 @@ def test_bucket_authorization_keeps_a_newly_added_entry():
 # ---------------------------------------------------------------------------
 # S04：writer 不得把非法值/姿态词写进被校验字段，也不得覆写授权目标
 # ---------------------------------------------------------------------------
-
-def _sync_script(position_in_ff, char_position, *, protected=False):
-    shot = _shot(
-        12, prompt="张十三举灯问话",
-        frame_layouts={"ff": [_e("张十三", position=position_in_ff)],
-                       "lf": [_e("张十三", position=position_in_ff)], "kfs": []},
-        char_layout=[{"name": "张十三", "position": char_position,
-                      "facing": "", "role": "主"}],
-    )
-    ctx = ConstraintContext.from_script({"shots": [shot]})
-    if protected:
-        ctx.repair_allowed_by_target = {"shot_12": ["char_layout"]}
-    repairs = CharLayoutSyncConstraint().apply(ctx)
-    return shot, repairs, ctx
-
-
-def test_char_layout_sync_does_not_backfill_illegal_position():
-    shot, repairs, ctx = _sync_script("画外屋内", "画左湾堤")
-    assert shot["char_layout"][0]["position"] == "画左湾堤"
-    assert repairs == []
-    assert any("画外屋内" in str(getattr(v, "message", ""))
-               for v in ctx.drain_violations())
-
-
-def test_char_layout_sync_does_not_overwrite_authorized_target():
-    shot, repairs, _ctx = _sync_script("画右堤岸", "画左湾堤", protected=True)
-    assert shot["char_layout"][0]["position"] == "画左湾堤"
-    assert repairs == []
-
-
 def test_identity_unification_never_writes_pose_into_facing():
     shot = _shot(
         23, prompt="张十三立于船梢，佃仆提灯",

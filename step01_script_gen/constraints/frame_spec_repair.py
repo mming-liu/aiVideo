@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import re
 import sys
 from pathlib import Path
 
@@ -11,7 +12,19 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from .base import Constraint
 from .types import RepairRecord, Severity
-from shared.frame_spec import strip_polluted_char_anchor_block
+from shared.frame_spec import is_on_screen, strip_polluted_char_anchor_block
+from step01_script_gen.scene_anchors import is_valid_position
+
+
+#: 叠词/数字后缀的非法站位（`画左画中3`）→ 其中真正合法的空间词。
+_CONCAT_POS_RE = re.compile(r"^画[左右](画中|前景|后景|中景|船中|船头|船尾|水面)(\d+)?$")
+
+
+def _strip_concat_suffix(pos: str) -> str:
+    """拆掉叠词与数字后缀，只留合法空间词；合法站位原样返回."""
+    pos = str(pos or "").strip()
+    match = _CONCAT_POS_RE.match(pos)
+    return match.group(1) if match else pos
 
 
 class FrameSpecRepairConstraint(Constraint):
@@ -20,6 +33,79 @@ class FrameSpecRepairConstraint(Constraint):
     name = "frame_spec_repair"
     severity = Severity.WARN
     fields = ("frame_layouts", "keyframes", "main_subject")
+
+    @staticmethod
+    def _frame_buckets(layouts: dict) -> list[tuple[str, list]]:
+        """`ff` / `kfs[i]` / `lf` 按时间顺序展开（站位取证与归一都用这一份顺序）."""
+        buckets: list[tuple[str, list]] = []
+        for key in ("ff",):
+            if isinstance(layouts.get(key), list):
+                buckets.append((key, layouts[key]))
+        if isinstance(layouts.get("kfs"), list):
+            for i, bucket in enumerate(layouts["kfs"]):
+                if isinstance(bucket, list):
+                    buckets.append((f"kfs[{i}]", bucket))
+        if isinstance(layouts.get("lf"), list):
+            buckets.append(("lf", layouts["lf"]))
+        return buckets
+
+    def _normalize_staging_positions(self, shot, layouts, repairs, idx) -> None:
+        """把非法站位取值归一成合法空间词——只在唯一事实源 `frame_layouts` 上做。
+
+        2026-12-05（Wave 1）：本能力从 `char_layout_sync`（S04b 状态词归一）与
+        `multi_char_layout_depth`（叠词/数字后缀归一）迁入。两者原本改的都是
+        `char_layout`——那是按 `frame_layouts.ff` 派生的只读视图，改视图既不改画面，
+        又会被下一次派生倒灌覆盖（运行 B 实测：正向修复被后处理抹成
+        `postprocess_target_lost`）。判据与落点现在同一字段。
+
+        两类处置，都只动 `position`：
+          ① 叠词/数字后缀（`画左画中3`）→ 取其中合法的空间词；
+          ② 状态词当站位（`画外水下` / `画外屋内`）→ 用该角色**首次入画的合法
+             站位**替换（时间序 ff → kfs[0..N] → lf）；判不出来就保留原值交
+             audit / 修复轮。**不删条目**：条目承载的是在场事实（`on_screen`），
+             删掉等于让角色从这一帧消失。
+        """
+        location = str(shot.get("location") or "")
+        candidates: dict[str, str] = {}
+        for _key, bucket in self._frame_buckets(layouts):
+            for entry in bucket:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or "").strip()
+                if not name or name in candidates or not is_on_screen(entry):
+                    continue
+                pos = str(entry.get("position") or "").strip()
+                if pos and is_valid_position(pos, location):
+                    candidates[name] = pos
+        for bucket_key, bucket in self._frame_buckets(layouts):
+            for entry in bucket:
+                if not isinstance(entry, dict):
+                    continue
+                old_pos = str(entry.get("position") or "").strip()
+                if not old_pos:
+                    continue
+                fixed = _strip_concat_suffix(old_pos)
+                detail = "叠词/数字后缀归一为合法空间词"
+                if fixed == old_pos and not is_valid_position(old_pos, location):
+                    station = candidates.get(str(entry.get("name") or "").strip())
+                    if not station:
+                        # 无合法候选：保留原值（在场事实优先于字面好看），
+                        # 由 `multi_person_staging` 报出、修复轮定向补。
+                        continue
+                    fixed = station
+                    detail = "状态词不是空间词：按本镜首次入画的合法站位归一"
+                if fixed == old_pos:
+                    continue
+                entry["position"] = fixed
+                repairs.append(RepairRecord(
+                    constraint_name=self.name,
+                    shot_index=shot.get("index", idx),
+                    action="rewrite",
+                    target=f"frame_layouts.{bucket_key}[*].position",
+                    before=old_pos,
+                    after=fixed,
+                    detail=detail,
+                ))
 
     def apply(self, ctx) -> list[RepairRecord]:
         repairs: list[RepairRecord] = []
@@ -56,6 +142,9 @@ class FrameSpecRepairConstraint(Constraint):
             layouts = shot.get("frame_layouts")
             if not isinstance(layouts, dict):
                 continue
+            # 站位归一（状态词/叠词 → 合法空间词）先做，后面的 pose/on_screen
+            # 补齐与 kfs 长度对齐都按已归一的值处理。
+            self._normalize_staging_positions(shot, layouts, repairs, idx)
             for frame_key in ("ff", "lf"):
                 frames = layouts.get(frame_key)
                 if not isinstance(frames, list):

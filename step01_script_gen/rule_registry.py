@@ -170,7 +170,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["ff_desc", "lf_desc", "motion_desc", "char_layout"],
+        default_repair_targets=["ff_desc", "lf_desc", "motion_desc", "frame_layouts"],
         note="Weapon mentioned but no character known to hold it",
     ),
     RuleConvergenceSpec(
@@ -210,7 +210,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["char_layout", "frame_layouts"],
+        default_repair_targets=["frame_layouts"],
         note="Layout or character staging underspecified",
     ),
     RuleConvergenceSpec(
@@ -234,7 +234,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["char_layout", "motion_desc"],
+        default_repair_targets=["frame_layouts", "motion_desc"],
         note="Character position relative to boat or prop inconsistent",
     ),
     RuleConvergenceSpec(
@@ -242,11 +242,10 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        # 2026-12-05（修复回路死锁 F1）：与 repair_fields 的该 code 授权面保持一致——
-        # 检测器的正解是补/改 `char_layout`，旧值漏了它（只给 char_layout+motion_desc
-        # 还比授权表窄），只改文本会撞 C6 硬拒绝。
-        default_repair_targets=["char_layout", "prompt", "ff_desc", "lf_desc",
-                                "frame_layouts"],
+        # 2026-12-05（Wave 1）：检测器的正解是补/改**首帧出镜表** `frame_layouts.ff`，
+        # 授权面与 `repair_fields._REPAIR_CODE_FIELDS` 同口径指向 `frame_layouts`
+        # （派生视图 `char_layout` 已退场，不在授权面内）。
+        default_repair_targets=["frame_layouts", "prompt", "ff_desc", "lf_desc"],
         note="≥3 people same side without depth → hard; 2 people → advisory (unless dispute context)",
     ),
     RuleConvergenceSpec(
@@ -270,7 +269,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["char_layout", "motion_desc", "ff_desc", "lf_desc"],
+        default_repair_targets=["frame_layouts", "motion_desc", "ff_desc", "lf_desc"],
         note="State or position contradicts prior or next shot",
     ),
     RuleConvergenceSpec(
@@ -286,7 +285,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["char_layout", "motion_desc"],
+        default_repair_targets=["frame_layouts", "motion_desc"],
         note="Prop usage continuity gap between adjacent shots",
     ),
     RuleConvergenceSpec(
@@ -294,7 +293,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["char_layout", "motion_desc"],
+        default_repair_targets=["frame_layouts", "motion_desc"],
         note="Same weapon in left and right hand simultaneously",
     ),
     RuleConvergenceSpec(
@@ -342,7 +341,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["char_layout", "motion_desc"],
+        default_repair_targets=["frame_layouts", "motion_desc"],
         note="Weapon state contradicts prior or expected state",
     ),
     RuleConvergenceSpec(
@@ -358,7 +357,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["char_layout", "motion_desc"],
+        default_repair_targets=["frame_layouts", "motion_desc"],
         note="Prop dropped but which character released it unclear",
     ),
     RuleConvergenceSpec(
@@ -414,7 +413,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["keyframes[*].char_layout"],
+        default_repair_targets=["frame_layouts.kfs"],
         note="KF character count differs from base layout without explanation",
     ),
     RuleConvergenceSpec(
@@ -422,7 +421,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["keyframes[*].desc", "keyframes[*].char_layout"],
+        default_repair_targets=["keyframes[*].desc", "frame_layouts.kfs"],
         note="KF description contradicts layout poses or positions",
     ),
     RuleConvergenceSpec(
@@ -430,7 +429,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["char_layout", "motion_desc"],
+        default_repair_targets=["frame_layouts", "motion_desc"],
         note="Character state rewinds at shot split boundary; continuity violation",
     ),
     RuleConvergenceSpec(
@@ -748,8 +747,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         # 2026-12-05（S07）：与 `multi_person_staging` 同一类缺陷（两人同侧无纵深），
         # 授权面同样是站位载体 + 与站位说法相关的文本；避免「声明 llm_repair 却零授权
         # ⇒ 硬阻塞永远修不掉」。模型审计版本仍以 repair_targets 成对目标为准。
-        default_repair_targets=["char_layout", "prompt", "ff_desc", "lf_desc",
-                                "frame_layouts"],
+        default_repair_targets=["frame_layouts", "prompt", "ff_desc", "lf_desc"],
         note="2 people same side without depth in conflict/argument/power exchange context",
     ),
     RuleConvergenceSpec(
@@ -757,8 +755,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer3",
         convergence_mode="llm_repair",
-        default_repair_targets=["char_layout", "prompt", "ff_desc", "lf_desc",
-                                "frame_layouts"],
+        default_repair_targets=["frame_layouts", "prompt", "ff_desc", "lf_desc"],
         note="2 non-intimate same-gender same side without depth",
     ),
     RuleConvergenceSpec(

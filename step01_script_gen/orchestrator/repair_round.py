@@ -25,7 +25,7 @@ from step01_script_gen.orchestrator import finalize as _mfz
 
 #: F2（2026-12-05）C6 跨字段禁复制红线：`duplicate_injection` 是硬拒绝且不走自动修复
 #: （`commit_gate.NO_AUTO_HEAL_CODES`），而旧修复 Prompt 从未写明禁止跨字段整块搬运。
-#: 模型在拿到 `char_layout` 授权前只能改写文本，一复制就触发 C6 → 整轮回滚 → 零改善。
+#: 模型在拿到 `frame_layouts` 授权前只能改写文本，一复制就触发 C6 → 整轮回滚 → 零改善。
 _C6_CROSS_FIELD_REDLINE = (
     "**跨字段禁复制红线（C6）**：同时修改 `prompt`、`ff_desc`、`lf_desc`、"
     "`motion_desc`、`keyframes[*].desc` 时，**严禁把同一段 ≥20 字描写原样复制进"
@@ -51,9 +51,9 @@ _FRAME_COUPLING_REDLINE = (
     "——删除会让 `static_subject_frame_gap` 判该角色在尾帧蒸发并整轮回滚（离场是"
     "「保留记录 + false」，不是「从布局里删掉」）；"
     "`lf_desc` 用泛称（如「画外水下人影已没」「身后无人」），**不要写角色名**。\n"
-    "3. `char_layout` 只列本镜**出镜**的角色；`position` 必须是**合法空间词**"
+    "3. `frame_layouts.ff` 只列本镜**出镜**的角色；`position` 必须是**合法空间词**"
     "（画左/画右/画中/前景/中景/后景，或本场景的空间锚点如船头/船尾/桌前）。"
-    "本镜全程不出现的角色不要写进 `char_layout`（在场状态用"
+    "本镜全程不出现的角色不要写进 `ff` 条目（在场状态用"
     "`frame_layouts.<帧>.on_screen` 表达）；起始帧尚未入画、本镜内会出场的角色，"
     "`position` 写它**首次入画的位置**（如「画中水面」）——把「画外水下」"
     "「画外屋内」这类叙事状态写进 `position` 会被判 `multi_person_staging` "

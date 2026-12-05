@@ -1392,17 +1392,19 @@ def _prepare_hook_for_qc(script: dict) -> None:
     """Deterministically normalize a hook before the quality gate.
 
     Hook generation happens after the main hard-fix pass.  Without this, a hook
-    with complete ``frame_layouts`` but missing legacy ``char_layout`` is sent
-    for a full LLM regeneration, which is slow and random.  These constraints
-    only synchronize already-known structure; they do not invent plot content.
+    with incomplete ``frame_layouts`` is sent for a full LLM regeneration, which
+    is slow and random.  These constraints only complete already-known structure;
+    they do not invent plot content.
+
+    2026-12-05（Wave 1）：`CharLayoutSyncConstraint` 已退场——它补的是派生的
+    `char_layout`，而钩子门判据（`_check_multi_person_staging`）现在直接读
+    `frame_layouts.ff`，补派生视图不再能让钩子过门。
     """
     from step01_script_gen.validation import post_fix_shot_prompts
     from step01_script_gen.constraints import ConstraintContext
     from step01_script_gen.constraints.element_markers import ElementMarkers
     from step01_script_gen.constraints.frame_spec_consistency import (
         FrameSpecConsistencyConstraint)
-    from step01_script_gen.constraints.char_layout_sync import (
-        CharLayoutSyncConstraint)
     from step01_script_gen.constraints.surface_backfill import (
         SurfaceBackfillConstraint)
     from step01_script_gen.constraints.gaze_state_repair import (
@@ -1412,7 +1414,6 @@ def _prepare_hook_for_qc(script: dict) -> None:
     ctx = ConstraintContext.from_script(script, markers=ElementMarkers())
     for constraint in (
         FrameSpecConsistencyConstraint(),
-        CharLayoutSyncConstraint(),
         SurfaceBackfillConstraint(),
         GazeStateRepairConstraint(),
     ):

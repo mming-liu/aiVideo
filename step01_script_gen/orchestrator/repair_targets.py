@@ -791,6 +791,100 @@ def _related_check_fields_for(target: str, allowed, shots_by_id: dict) -> list:
     return sorted({p for ps in mapping.values() for p in ps})
 
 
+_MISSING = object()
+
+
+def _iter_leaf_values(value, prefix: str):
+    """把桶/对象展开成 `(叶子路径, 值)`（list 用 `.0.` 下标，与既有路径约定一致）."""
+    if isinstance(value, dict):
+        for key, sub in value.items():
+            sub_path = f"{prefix}.{key}" if prefix else str(key)
+            yield from _iter_leaf_values(sub, sub_path)
+    elif isinstance(value, list):
+        for i, sub in enumerate(value):
+            yield from _iter_leaf_values(sub, f"{prefix}.{i}" if prefix else str(i))
+    else:
+        yield prefix, value
+
+
+def _model_leaf_changes(before_value, model_value, path: str) -> list:
+    """模型相对**基线**在该路径下真正改动的叶子（桶级路径展开成叶子）.
+
+    为什么需要展开（2026-12-05）：关联面按桶登记（`ff_desc ↔ frame_layouts.ff`），
+    而桶里同时有后处理 writer 的确定性写入（如 `surface_backfill` 补
+    `support.surface`）。整桶比较会把「约束补的承重面」记成「模型应用的改动」，
+    于是模型的越权改动被掩盖、`reverted` 永远为空。按叶子比只报模型自己动过的位置。
+    """
+    if isinstance(before_value, dict) and isinstance(model_value, dict) or \
+            isinstance(before_value, list) and isinstance(model_value, list):
+        old = dict(_iter_leaf_values(before_value, ""))
+        new = dict(_iter_leaf_values(model_value, ""))
+        changed = []
+        for leaf in sorted(set(old) | set(new)):
+            if leaf not in old or leaf not in new or old[leaf] != new[leaf]:
+                changed.append(f"{path}.{leaf}" if leaf else path)
+        if changed:
+            return changed
+        return []
+    if before_value is _MISSING or model_value is _MISSING or before_value != model_value:
+        return [path]
+    return []
+
+
+def _leaf_landed(model_value, final_value, path: str) -> bool:
+    """模型在 `path` 的那一笔是否**原样**落到终稿（桶级也按叶子比）."""
+    if isinstance(model_value, dict) and isinstance(final_value, dict) or \
+            isinstance(model_value, list) and isinstance(final_value, list):
+        model = dict(_iter_leaf_values(model_value, ""))
+        final = dict(_iter_leaf_values(final_value, ""))
+        return all(final.get(leaf, _MISSING) == value for leaf, value in model.items())
+    return final_value is not _MISSING and final_value == model_value
+
+
+def _still_unchanged(before_value, after_value) -> bool:
+    """关联字段是否「最终没变」——只看**基线已有叶子**的取值.
+
+    后处理 writer 在桶里新增的叶子（如 `support.surface`）不算「这一轮改了关联
+    字段」：那是管线派生的事实，不是模型或修复轮改出来的语义。基线没有的叶子
+    一律忽略，基线有的叶子逐一比对。
+    """
+    if isinstance(before_value, dict) and isinstance(after_value, dict) or \
+            isinstance(before_value, list) and isinstance(after_value, list):
+        old = dict(_iter_leaf_values(before_value, ""))
+        new = dict(_iter_leaf_values(after_value, ""))
+        return all(new.get(leaf, _MISSING) == value for leaf, value in old.items())
+    if before_value is _MISSING or after_value is _MISSING:
+        return before_value is after_value
+    return before_value == after_value
+
+
+def _requested_applied_reverted(before: dict, after: dict, model: dict,
+                                related: dict) -> dict:
+    """三栏（模型请求 / 实际应用 / 越权回填），桶级路径按叶子归因；按关联目标分组."""
+    from step01_script_gen.repair_fields import _read_path_value
+
+    out: dict = {}
+    for target, paths in (related or {}).items():
+        requested: list = []
+        applied: list = []
+        reverted: list = []
+        unchanged: list = []
+        for path in paths:
+            old = _read_path_value(before, path)
+            mod = _read_path_value(model, path)
+            for leaf in _model_leaf_changes(old, mod, path):
+                requested.append(leaf)
+                if _leaf_landed(_read_path_value(model, leaf),
+                                _read_path_value(after, leaf), leaf):
+                    applied.append(leaf)
+                else:
+                    reverted.append(leaf)
+            if _still_unchanged(old, _read_path_value(after, path)):
+                unchanged.append(path)
+        out[target] = (requested, applied, reverted, unchanged)
+    return out
+
+
 def _round_related_readback(before: dict, after: dict, allowed_by_target: dict,
                             *, model_shots: "dict | None" = None,
                             novel_text: str = "") -> dict:
@@ -801,6 +895,7 @@ def _round_related_readback(before: dict, after: dict, allowed_by_target: dict,
 
     `model_shots`：模型**原始**返回的镜头（`shot_replacements[].shot`）。给了它才能
     区分「模型请求改了什么」与「授权后实际改了什么」；没给时该栏为空表并标注依据。
+    给了 `model_shots` 时三栏按**叶子**归因（见 `_model_leaf_changes`）。
     """
     from step01_script_gen.repair_fields import (related_check_fields, related_readback,
                                                  shot_by_target)
@@ -820,20 +915,23 @@ def _round_related_readback(before: dict, after: dict, allowed_by_target: dict,
             # `allowed_by_target` 的键是 `shot_4` / `hook`，模型返回的是裸 id
             _bare = str(tid)[5:] if str(tid).startswith("shot_") else str(tid)
             _model = (model_shots or {}).get(_bare)
-        _requested = (related_readback(_b, _model, _rel)["targets"]
-                      if isinstance(_model, dict) else {})
+        _leaf = (_requested_applied_reverted(_b, _a, _model, _rel)
+                 if isinstance(_model, dict) else None)
         for _tid2, _info in _applied.items():
-            _req = (_requested.get(_tid2) or {}).get("changed_fields") or []
-            _app = _info.get("changed_fields") or []
+            if _leaf is not None:
+                _req, _app, _rev, _unchanged = _leaf.get(_tid2, ([], [], [], []))
+            else:
+                _app = _info.get("changed_fields") or []
+                _req, _rev = [], []
+                _unchanged = _info.get("unchanged_fields") or []
             rows.append({
                 "target": _tid2,
                 "target_changed": bool(_info.get("target_changed")),
                 "requested": _req,                       # 模型请求变化
                 "applied": _app,                         # 实际应用变化
-                "reverted": [p for p in _req if p not in _app],   # 越权回填
-                "half_repaired": bool(_info.get("target_changed")
-                                      and _info.get("unchanged_fields")),
-                "unchanged_fields": _info.get("unchanged_fields") or [],
+                "reverted": _rev,                        # 越权回填
+                "half_repaired": bool(_info.get("target_changed") and _unchanged),
+                "unchanged_fields": _unchanged,
             })
     # 投影后残余：把本轮结果跑一次 project_for_commit，看关联字段是否被投影再改
     residual = _projection_related_residual(after, allowed_by_target, novel_text)

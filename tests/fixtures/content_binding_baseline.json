@@ -18,7 +18,6 @@
   "shared/test_shot_motion_checks.py": 11,
   "shared/test_vimax_bridge_v6321.py": 68,
   "step01_script_gen/constraints/test_anchor_ambiguity.py": 25,
-  "step01_script_gen/constraints/test_facing_to_gaze.py": 72,
   "step01_script_gen/constraints/test_ff_lf_temporal.py": 16,
   "step01_script_gen/constraints/test_prompt_enforcement.py": 69,
   "step01_script_gen/fixtures/audit_blocked_20260925_prop_release.json": 31,

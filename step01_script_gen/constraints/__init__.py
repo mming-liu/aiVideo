@@ -31,7 +31,7 @@ from .axis_jump import AxisJumpConstraint  # G
 from .boat_width import BoatWidthConstraint  # I
 from .bridge_words import BridgeWordsConstraint  # J
 from .camera_variety import CameraVarietyConstraint  # K
-from .char_layout_sync import CharLayoutSyncConstraint  # L
+from .char_layout_sync import CharLayoutSyncConstraint  # noqa: F401  L（2026-12-05 退场保留）
 from .identity_unification import IdentityUnificationConstraint
 from .climax_distribution import ClimaxDistributionConstraint  # M
 from .core_keyword_coverage import CoreKeywordCoverageConstraint
@@ -41,13 +41,13 @@ from .frame_anchor_rebuild import FrameAnchorRebuildConstraint
 from .frame_text_state_cleanup import FrameTextStateCleanupConstraint
 from .group_actor_continuity import GroupActorContinuityConstraint
 from .combat_impact import CombatImpactConstraint  # N
-from .facing_to_gaze import FacingToGazeConstraint  # O
+from .facing_to_gaze import FacingToGazeConstraint  # noqa: F401  O（2026-12-05 退场保留）
 from .framing_diversity_v2 import FramingDiversityV2Constraint  # P
 from .framing_jump import FramingJumpConstraint  # Q
 from .hook_duration import HookDurationConstraint  # R
 from .lf_desc_length import LfDescLengthConstraint  # S
 from .lf_midstate import LfMidstateConstraint  # T
-from .multi_char_layout_depth import MultiCharLayoutDepthConstraint  # U
+from .multi_char_layout_depth import MultiCharLayoutDepthConstraint  # noqa: F401  U（2026-12-05 退场保留）
 from .narration_subtitle_consistency import NarrationSubtitleConsistencyConstraint  # V
 from .opening_hook import OpeningHookConstraint  # W
 from .opening_empty_shot_insert import OpeningEmptyShotInsertConstraint
@@ -96,7 +96,7 @@ from .gaze_state_repair import GazeStateRepairConstraint  # F15 无视线状态 
 from .split_content_similarity import SplitContentSimilarityConstraint  # A7 拆分镜内容重复检测（v6.58, 09-03）
 from .mandatory_biz_fields import MandatoryBizFieldsConstraint
 from .role_anchor import RoleAnchorConstraint
-from .surface_backfill import SurfaceBackfillConstraint  # F12 surface 承重面回填（v6.62.1, 09-06）
+from .surface_backfill import SurfaceBackfillConstraint  # F12 承重面回填（v6.62.1；落点 2026-12-05 迁至 frame_layouts.support）
 from .framing_variety import FramingVarietyConstraint  # F13 景别多样性达标（v6.62.1, 09-06）
 from .gaze_typo import GazeTypoConstraint  # F14 目光错别字归一（v6.62.1, 09-06）
 from .final_quality_normalizer import FinalQualityNormalizerConstraint  # 链尾：prompt 预算/单运镜/kf 时间窗/blood 过渡
@@ -230,17 +230,30 @@ ALL_CONSTRAINTS.extend([
     AxisJumpConstraint(),  # G HARD
     BridgeWordsConstraint(),
     CameraVarietyConstraint(),
-    IdentityUnificationConstraint(),  # 别名/群演占位必须先于锚点与 char_layout 消费
-    CharLayoutSyncConstraint(),
+    IdentityUnificationConstraint(),  # 别名/群演占位必须先于锚点与布局消费
+    # 2026-12-05（Wave 1 / `char_layout` 退场）：以下三个约束的唯一作用是维护
+    # `char_layout` —— 由 `frame_layouts.ff` 派生的只读视图。下游 step02a/02b/03/04
+    # 一个字节都不读它，改它不改画面；而写它又会被下一次派生覆盖（运行 B 实测
+    # `char_layout_sync` 把正向修复抹成 `postprocess_target_lost`）。
+    #   · `char_layout_sync`（N）：站位同步 → 能力迁入 `frame_spec_repair`
+    #     （`_normalize_staging_positions`，落点改为 `frame_layouts`）；
+    #   · `multi_char_layout_depth`（U）：叠词/数字后缀归一 → 同上迁入；
+    #   · `facing_to_gaze`（T2）：把 `facing="面向某人"` 改写进渲染文本 → 现代稿
+    #     由 `frame_layouts.gaze_target` 承载，`vimax_bridge` 锚定块直接拼
+    #     「目光看向X」，不再需要从派生视图反推视线。
+    # 模块文件保留（旧 import / tests_local 单测不炸），仅移出链路。
+    # CharLayoutSyncConstraint(),
+    # MultiCharLayoutDepthConstraint(),
+    # FacingToGazeConstraint(),
     ClimaxDistributionConstraint(),
     CombatImpactConstraint(),
-    FacingToGazeConstraint(),
+    # FacingToGazeConstraint(),  # 2026-12-05 退场（见上方 Phase 4 说明）
     FramingDiversityV2Constraint(),
     FramingJumpConstraint(),
     HookDurationConstraint(),
     LfDescLengthConstraint(),
     LfMidstateConstraint(),
-    MultiCharLayoutDepthConstraint(),
+    # MultiCharLayoutDepthConstraint(),  # 2026-12-05 退场（见上方 Phase 4 说明）
     NarrationSubtitleConsistencyConstraint(),
     RoleAnchorConstraint(),
     CoreKeywordPollutionCleanupConstraint(),

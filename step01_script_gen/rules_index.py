@@ -1495,12 +1495,12 @@ RULES_INDEX: dict[str, RuleEntry] = {
             "framing_diversity_v2",     # I2: 景别多样性
             "lf_desc_length",           # M: lf 字数下限
             "lf_midstate",              # Q: lf 进行态
-            "multi_char_layout_depth",  # W5: 多人站位纵深
+            "multi_char_layout_depth",  # W5: 多人站位纵深（2026-12-05 退场：归一迁入 frame_spec_repair）
             "narration_subtitle_consistency",  # H: narration/subtitle 一致
             "threat_gaze_coupling",     # G: 威胁源-视线耦合
             "combat_impact",            # W3: 打击反馈
-            "char_layout_sync",         # N: char_layout 同步
-            "facing_to_gaze",           # T2: 面向→凝望
+            "char_layout_sync",         # N: char_layout 同步（2026-12-05 退场：归一迁入 frame_spec_repair）
+            "facing_to_gaze",           # T2: 面向→凝望（2026-12-05 退场：由 frame_layouts.gaze_target 承载）
             "boat_width",               # T1: 船体宽度
             "prompt_repetition",        # P: 复读机
             "platform_compliance",      # O: 首镜 AI 生成标注

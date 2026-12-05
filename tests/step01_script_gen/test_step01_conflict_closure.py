@@ -336,15 +336,19 @@ def test_unmapped_blocking_codes_now_have_repair_authorization():
 
 # ---------------------------------------------------------------------------
 # 实跑发现（2026-12-05 run 20261205T132332）：模型把「画外水下 / 画外屋内」写进
-# `char_layout.position`，`multi_person_staging` 判「缺空间词」→ 每轮修复都造新
-# 阻塞 → 零改善 BLOCK。`char_layout` 的语义就是**画面内**站位，必须写清。
+# 布局 `position`，`multi_person_staging` 判「缺空间词」→ 每轮修复都造新
+# 阻塞 → 零改善 BLOCK。布局的语义就是**画面内**站位，必须写清。
+# 2026-12-05（Wave 1）：判据与提示语都指向唯一事实源 `frame_layouts.ff`。
 # ---------------------------------------------------------------------------
 
-def test_layout_prompt_requires_in_frame_positions_for_char_layout():
+def test_layout_prompt_requires_in_frame_positions_for_frame_layouts():
     text = _prompts.PROMPT_TEMPLATE
-    assert "`char_layout` 只列本镜出镜的角色" in text
-    assert "不要拿叙事状态（画外、屋内、水下）当站位" in text
+    assert "`position` 只写合法空间词" in text
+    assert "不要拿叙事状态（画外、屋内、水下）当 `position`" in text
     from step01_script_gen.orchestrator import repair_round as _rr
     redline = _rr._FRAME_COUPLING_REDLINE
-    assert "`char_layout` 只列本镜**出镜**的角色" in redline
+    assert "`frame_layouts.ff` 只列本镜**出镜**的角色" in redline
     assert "multi_person_staging" in redline
+    # 派生视图不再是"要模型写的字段"（正文只留一句"不用单独维护"的说明）
+    assert "**`char_layout` 只列本镜出镜的角色**" not in text
+    assert "char_layout" not in redline

@@ -3,7 +3,8 @@
 
 现场依据（运行 B，BLOCK 12:17:40，reason=postprocess_target_lost）：
   · shot 12：`frame_layouts.ff[0].position="画外屋内"`（非法）被 `char_layout_sync`
-    倒灌回 `char_layout[0].position`，模型刚修好的 `画左湾堤` 被抹掉；
+    倒灌回 `char_layout[0].position`，模型刚修好的 `画左湾堤` 被抹掉
+    （该约束 2026-12-05 退场，站位归一改在 `frame_spec_repair` 上做）；
   · shot 23：frame 条目的 pose（站立目闪/哄笑）被 `identity_unification` 写进
     `facing`；
   · 同一轮 `effect_ledger` 把 guard 的 motion 收窄误记到 `style_prefix` 头上
@@ -17,7 +18,7 @@ import copy
 
 import pytest
 
-from step01_script_gen.constraints.char_layout_sync import CharLayoutSyncConstraint
+from step01_script_gen.constraints.frame_spec_repair import FrameSpecRepairConstraint
 from step01_script_gen.constraints.context import ConstraintContext
 from step01_script_gen.constraints.engine import _RepairTargetGuard, run_hard_fix
 from step01_script_gen.constraints.identity_unification import (
@@ -52,54 +53,15 @@ def _shot(index=1, *, ff=None, lf=None, kfs=None, **extra):
 
 # ---------------------------------------------------------------------------
 # S04（源头修复）：writer 不得把非法值/姿态词写进被校验字段，也不得覆写授权目标
+#
+# 2026-12-05（Wave 1）：站位归一的落点从派生视图 `char_layout` 迁到唯一事实源
+# `frame_layouts`（`frame_spec_repair._normalize_staging_positions`）。下面三条
+# 仍然守「不删在场事实、不改合法值、判不出来就留着」这三条边界。
 # ---------------------------------------------------------------------------
 
-def _sync_script(position_in_ff, char_position, *, protected=False):
-    shot = _shot(
-        12, prompt="张十三举灯问话",
-        frame_layouts={"ff": [_e("张十三", position=position_in_ff)],
-                       "lf": [_e("张十三", position=position_in_ff)], "kfs": []},
-        char_layout=[{"name": "张十三", "position": char_position,
-                      "facing": "", "role": "主"}],
-    )
+def _normalize_staging(shot):
     ctx = ConstraintContext.from_script({"shots": [shot]})
-    if protected:
-        ctx.repair_allowed_by_target = {"shot_12": ["char_layout"]}
-    repairs = CharLayoutSyncConstraint().apply(ctx)
-    return shot, repairs, ctx
-
-
-def test_char_layout_sync_does_not_backfill_illegal_position():
-    shot, repairs, ctx = _sync_script("画外屋内", "画左湾堤")
-    assert shot["char_layout"][0]["position"] == "画左湾堤"
-    assert repairs == []
-    assert any("画外屋内" in str(getattr(v, "message", ""))
-               for v in ctx.drain_violations())
-
-
-def test_char_layout_sync_does_not_overwrite_authorized_target():
-    shot, repairs, _ctx = _sync_script("画右堤岸", "画左湾堤", protected=True)
-    assert shot["char_layout"][0]["position"] == "画左湾堤"
-    assert repairs == []
-
-
-def test_char_layout_sync_keeps_legal_sync_when_not_protected():
-    """对照：未被授权时，合法站位照旧同步（正常生成路径行为不变）."""
-    shot, repairs, _ctx = _sync_script("画右堤岸", "画左湾堤")
-    assert shot["char_layout"][0]["position"] == "画右堤岸"
-    assert len(repairs) == 1
-
-
-def test_char_layout_sync_protects_the_hook_entry():
-    shot = _shot(0, prompt="钩子：张十三举灯",
-                 frame_layouts={"ff": [_e("张十三", position="画右堤岸")],
-                                "lf": [], "kfs": []},
-                 char_layout=[{"name": "张十三", "position": "画左湾堤"}])
-    shot.pop("index")
-    ctx = ConstraintContext.from_script({"hook": shot})
-    ctx.repair_allowed_by_target = {"hook": ["char_layout"]}
-    CharLayoutSyncConstraint().apply(ctx)
-    assert shot["char_layout"][0]["position"] == "画左湾堤"
+    return FrameSpecRepairConstraint().apply(ctx)
 
 
 def test_identity_unification_never_writes_pose_into_facing():
@@ -168,15 +130,14 @@ def test_dispatch_guard_is_inert_without_a_baseline():
 
 
 # ---------------------------------------------------------------------------
-# S04b（实跑 20261205T132332）：`char_layout.position` 用「画外水下 / 画外屋内」
-# 这类状态词 → `multi_person_staging` 判缺空间词，每轮修复都造新阻塞。
+# S04b（实跑 20261205T132332）：`frame_layouts` 的 `position` 用「画外水下 /
+# 画外屋内」这类状态词 → `multi_person_staging` 判缺空间词，每轮修复都造新阻塞。
 # ---------------------------------------------------------------------------
 
-def _staging_shot(*, position, ff=None, kfs=None, lf=None):
+def _staging_shot(*, ff=None, kfs=None, lf=None):
     return _shot(
         12, location="南岸水湾", prompt="神秘人从水中窜出，岸上人提灯走出",
         ff=ff or [], lf=lf or [], kfs=kfs or [],
-        char_layout=[{"name": "神秘人", "position": position, "facing": "面向画左"}],
     )
 
 
@@ -187,60 +148,68 @@ def _staging_issues(shot, characters):
 
 
 def test_state_word_position_is_normalized_to_the_first_in_frame_station():
-    """起始帧未入画、本镜内会出场 ⇒ 用首次入画的合法站位（不删内容）."""
+    """首帧站位是状态词、本镜内会出场 ⇒ 归一成首次入画的合法站位（不删条目）."""
     shot = _staging_shot(
-        position="画外水下",
-        ff=[{"name": "神秘人", "on_screen": False, "pose": "未现身"}],
+        ff=[{"name": "神秘人", "on_screen": True, "position": "画外水下",
+             "pose": "潜行", "props": [], "states": [], "support": {}}],
         kfs=[[{"name": "神秘人", "on_screen": True, "position": "画中水面",
                "pose": "窜出水面", "props": [], "states": [], "support": {}}]],
         lf=[{"name": "神秘人", "on_screen": True, "position": "画右船舷",
              "pose": "蹲踞", "props": [], "states": [], "support": {}}],
     )
-    ctx = ConstraintContext.from_script({"shots": [shot],
-                                         "characters": [{"identifier": "神秘人"}]})
-    CharLayoutSyncConstraint().apply(ctx)
-    assert shot["char_layout"][0]["position"] == "画中水面"
+    repairs = _normalize_staging(shot)
+    assert shot["frame_layouts"]["ff"][0]["position"] == "画中水面"
+    pos_repairs = [r for r in repairs if r.target == "frame_layouts.ff[*].position"]
+    assert len(pos_repairs) == 1
     assert _staging_issues(shot, [{"identifier": "神秘人"}]) == []
 
 
-def test_fully_offscreen_state_word_entry_is_removed_from_char_layout():
-    """全程不在画内 ⇒ 条目移出 char_layout（在场事实仍在 frame_layouts）."""
+def test_fully_offscreen_entries_keep_presence_and_state_word():
+    """全程不在画内、也没有合法候选 ⇒ 条目与 on_screen 事实都保留，不猜."""
     shot = _staging_shot(
-        position="画外屋内",
-        ff=[{"name": "神秘人", "on_screen": False, "pose": "藏身"}],
+        ff=[{"name": "神秘人", "on_screen": False, "position": "画外屋内",
+             "pose": "藏身", "props": [], "states": [], "support": {}}],
         kfs=[[{"name": "神秘人", "on_screen": False, "pose": "藏身"}]],
         lf=[{"name": "神秘人", "on_screen": False, "pose": "藏身"}],
     )
-    ctx = ConstraintContext.from_script({"shots": [shot]})
-    CharLayoutSyncConstraint().apply(ctx)
-    assert shot["char_layout"] == []
+    _normalize_staging(shot)
+    assert shot["frame_layouts"]["ff"][0]["position"] == "画外屋内"
     # 在场事实没有被删掉
+    assert [e["name"] for e in shot["frame_layouts"]["lf"]] == ["神秘人"]
     assert shot["frame_layouts"]["lf"][0]["on_screen"] is False
 
 
 def test_legal_positions_are_left_alone_by_the_normalizer():
     shot = _staging_shot(
-        position="画左船舷",
-        lf=[{"name": "神秘人", "on_screen": True, "position": "画左船舷",
+        ff=[{"name": "神秘人", "on_screen": True, "position": "画左船舷",
              "pose": "站立", "props": [], "states": [], "support": {}}],
     )
-    ctx = ConstraintContext.from_script({"shots": [shot]})
-    repairs = CharLayoutSyncConstraint().apply(ctx)
-    assert shot["char_layout"][0]["position"] == "画左船舷"
+    repairs = _normalize_staging(shot)
+    assert shot["frame_layouts"]["ff"][0]["position"] == "画左船舷"
     assert repairs == []
 
 
-def test_on_screen_entry_without_a_valid_candidate_is_not_deleted():
+def test_concat_position_suffix_is_stripped():
+    """`画左画中3` 这类叠词+数字后缀 ⇒ 取其中合法空间词（原 multi_char_layout_depth）."""
+    shot = _staging_shot(
+        ff=[{"name": "神秘人", "on_screen": True, "position": "画左画中3",
+             "pose": "站立", "props": [], "states": [], "support": {}}],
+    )
+    _normalize_staging(shot)
+    assert shot["frame_layouts"]["ff"][0]["position"] == "画中"
+
+
+def test_on_screen_entry_without_a_valid_candidate_keeps_its_value():
     """在场角色但找不到合法候选 ⇒ 保留原值，交模型/审计（不借清理删内容）."""
     shot = _staging_shot(
-        position="画外水上",
+        ff=[{"name": "神秘人", "on_screen": True, "position": "画外水上",
+             "pose": "站立", "props": [], "states": [], "support": {}}],
         lf=[{"name": "神秘人", "on_screen": True, "position": "不明",
              "pose": "站立", "props": [], "states": [], "support": {}}],
     )
-    ctx = ConstraintContext.from_script({"shots": [shot]})
-    CharLayoutSyncConstraint().apply(ctx)
-    assert [e["name"] for e in shot["char_layout"]] == ["神秘人"]
-    assert shot["char_layout"][0]["position"] == "画外水上"
+    _normalize_staging(shot)
+    assert [e["name"] for e in shot["frame_layouts"]["ff"]] == ["神秘人"]
+    assert shot["frame_layouts"]["ff"][0]["position"] == "画外水上"
 
 
 # ---------------------------------------------------------------------------

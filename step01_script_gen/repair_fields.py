@@ -108,7 +108,6 @@ _REPAIR_FIELD_KEYWORDS: tuple = (
     # ---- 布局事实 ----
     (("frame_layouts", "布局", "站位", "在画", "画左", "画右", "画中", "视线",
       "gaze", "on_screen", "在场"), ("frame_layouts",)),
-    (("char_layout", "角色布局"), ("char_layout",)),
     # ---- 画面文本 ----
     (("ff_desc",), ("ff_desc",)),
     (("lf_desc",), ("lf_desc",)),
@@ -223,11 +222,11 @@ _REPAIR_CODE_FIELDS: dict = {
     "weapon_holder": ("prompt", "ff_desc", "lf_desc"),
     "temporal_plan": ("temporal_plan",),
     "person_boat_position": ("prompt", "ff_desc", "lf_desc", "frame_layouts"),
-    # 2026-12-05（修复回路死锁 F1）：`multi_person_staging` 的过阈值判据是「多人同框
-    # 缺/错 `char_layout`」，分配授权必须包含它；此前只给渲染文本与 frame_layouts，
-    # 模型拿不到 `char_layout` 授权 → 改写文本又撞 C6 → 整轮回滚的零改善死锁。
-    "multi_person_staging": ("char_layout", "prompt", "ff_desc", "lf_desc",
-                             "frame_layouts"),
+    # 2026-12-05（Wave 1 / `char_layout` 退场）：`multi_person_staging` 的过阈值判据
+    # 是「多人同框缺/错首帧出镜表」。判据与授权面现在同一字段 `frame_layouts`
+    # （整块缺失可新建，见 `_CREATABLE_SHOT_FIELDS`），不再把派生视图 `char_layout`
+    # 算进授权——改派生视图对画面零影响，等于给修复轮发空授权。
+    "multi_person_staging": ("frame_layouts", "prompt", "ff_desc", "lf_desc"),
     # 2026-12-05（S07）：**阻断码无授权面 = 结构性不可解**。下面三条在
     # `rule_registry` 里声明为 `llm_repair`，但 `_REPAIR_CODE_FIELDS` 没有条目：
     #   · `shot_duration_over_cap`：定位字段是 `duration_sec`（**轮级锁定字段**），
@@ -236,16 +235,15 @@ _REPAIR_CODE_FIELDS: dict = {
     #     （timecode 统一回写 `duration_sec` 并等比缩放时段标签）与 `motion_desc`
     #     （「精简动作」这一半，问题文案本身点名的修法之一）。
     #   · 两条 G1 站位语义码与 `multi_person_staging` 是**同一类缺陷**
-    #     （两人同侧无纵深）：修法就是调整 `char_layout` / `frame_layouts` 的站位，
+    #     （两人同侧无纵深）：修法就是调整 `frame_layouts` 的站位，
     #     并让 `prompt` / 首尾帧描述里的站位说法同步，字段面与
     #     `multi_person_staging` 保持一致，不另立一套。
     # 注：模型审计版本（`model_audit_*` 前缀）仍只认 `repair_targets` 契约，
     # 这里的映射只服务确定性 emitter，不会绕过成对目标的 fail-closed。
     "shot_duration_over_cap": ("duration", "motion_desc"),
-    "g1_unclosed_dispute_context": ("char_layout", "prompt", "ff_desc", "lf_desc",
-                                    "frame_layouts"),
-    "g1_unclosed_non_intimate_same_gender": ("char_layout", "prompt", "ff_desc",
-                                             "lf_desc", "frame_layouts"),
+    "g1_unclosed_dispute_context": ("frame_layouts", "prompt", "ff_desc", "lf_desc"),
+    "g1_unclosed_non_intimate_same_gender": ("frame_layouts", "prompt", "ff_desc",
+                                             "lf_desc"),
     "shot_duration": ("duration",),
     # v6.103（2026-09-23 总计划阶段 2）：四类跨字段矛盾的**最小**授权面。
     #
@@ -892,10 +890,12 @@ def _is_creatable_frame_key(path: str, shot: dict) -> bool:
     return bool(_parent) and _path_exists_in_shot(_parent, shot)
 
 
-#: 检测器会点名、但镜头对象里可能**整块缺失**的顶层 schema 字段（当前仅 char_layout）。
-#: `multi_person_staging` 的正解常常是「该镜根本没有 char_layout 键，现在要建它」；
+#: 检测器会点名、但镜头对象里可能**整块缺失**的顶层 schema 字段。
+#: `multi_person_staging` 的正解常常是「该镜根本没有 layout 键，现在要建它」；
 #: 只按「路径已存在」校验会判成死路径 → 整条 issue 不贡献授权 → 死锁依旧。
-_CREATABLE_SHOT_FIELDS: tuple = ("char_layout",)
+#: 2026-12-05（Wave 1）：指向 `frame_layouts`（唯一事实源）。`char_layout` 已降为
+#: 派生的只读视图，授权修它不改变任何下游画面。
+_CREATABLE_SHOT_FIELDS: tuple = ("frame_layouts",)
 
 
 def _is_creatable_shot_field(path: str, shot: dict) -> bool:

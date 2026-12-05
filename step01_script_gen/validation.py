@@ -3881,12 +3881,21 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
                                 characters: list | None = None) -> dict:
     """多人站位蓝图检查（站位台吸收 v6.35，规则51，warning-only）.
 
-    1. 多人同框（文本探测出镜 ≥2 角色）但缺 char_layout → 提示补结构化站位；
-    2. char_layout 内角色名不在顶层 characters 注册表 → 编造路人；
+    1. 多人同框（文本探测出镜 ≥2 角色）但缺首帧出镜表 → 提示补结构化站位；
+    2. 出镜表内角色名不在顶层 characters 注册表 → 编造路人；
     3. position/facing 用了非空间词/非朝向词 → 提示用画左/画右/前中后/面向；
     4. 多角色同框全挤同一侧、无纵深展开 → 建议套对峙/群像蓝图。
     空镜/单角色不触发（防误报刷屏，同 P1-7 视线门控思路）。
+
+    **站位事实只读 `frame_layouts.ff`**（2026-12-05 Wave 1：`char_layout` 退场）。
+    旧实现读 `char_layout` —— 那是按 `frame_layouts.ff` 派生的兼容视图，下游
+    step02a/02b/03/04 一个字节都不读它；模型不写或与 ff 不同步时这里就报「缺
+    布局」，报出的又是派生字段，修复轮改它等于对着影子修。现在检测器与
+    `vimax_bridge._extract_char_layout` / QC `_expected_persons` 共用同一份 ff
+    出镜表（老章无 frame_layouts 时 frame_spec 内部仍按 char_layout 降级派生）。
     """
+    from shared.frame_spec import inspect_frame_spec, is_on_screen
+
     issues, warnings, structured = [], [], []
     known = {c.get("identifier") for c in (characters or []) if c.get("identifier") and c.get("identifier") not in set(COLLECTIVE_NAMES)}
     # Plan A（2026-08-14）：hook 同为 index=0 的镜头，必须一并检查站位蓝图
@@ -3899,13 +3908,12 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
             "severity": sev,
             "message": msg,
             "shot_id": sid,
-            # 2026-12-05（修复回路死锁 F1）：旧值 `"multi_person_staging"` 是**假路径**
-            # ——没有对应镜头字段，也没有成对目标 → 修复授权只按 code 表拿到
-            # prompt/ff_desc/lf_desc/frame_layouts，唯独漏掉本检测器真正要求补的
-            # `char_layout`。于是「多人同框缺布局」报得出却永远修不了，三轮 BLOCK。
-            "field_path": "char_layout",
-            # 精确成对目标：只授权该镜的 char_layout，不顺手放宽到渲染文本。
-            "repair_targets": [{"shot_id": sid, "field_path": "char_layout"}],
+            # 2026-12-05（Wave 1）：授权面跟随唯一事实源。`frame_layouts` 是模型
+            # 真正写出、下游真正读取的字段（`_CREATABLE_SHOT_FIELDS` 允许整块新建），
+            # 只授权该镜这一块，不顺手放宽到渲染文本。
+            "field_path": "frame_layouts",
+            # 精确成对目标：只授权该镜的 frame_layouts。
+            "repair_targets": [{"shot_id": sid, "field_path": "frame_layouts"}],
             "repairable": sev == "visual_risk",
         })
     _static_staging = (
@@ -3943,15 +3951,18 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
         idx = shot.get("index", "?")
         sid = 0 if (hook and shot is hook) else idx
         label = "钩子镜头(index=0)" if (hook and shot is hook) else f"镜头{idx}"
-        layout = shot.get("char_layout")
-        if layout is None:
-            layout = []
-        if not isinstance(layout, list):
+        record = inspect_frame_spec(shot, "first_frame")
+        if record["status"] == "invalid" and any(
+                str(issue.get("code") or "").startswith("invalid_frame_layouts")
+                for issue in record["issues"]):
             _emit_staging(
-                f"{label}: char_layout 不是数组（{type(layout).__name__}），"
-                f"规则51要求出镜角色逐一出镜",
+                f"{label}: frame_layouts 不是对象（{type(shot.get('frame_layouts')).__name__}），"
+                f"规则51要求逐帧出镜表给出站位",
                 sid)
             continue
+        # 只看本帧在场条目：on_screen=false 的角色本来就不该有站位数（同
+        # `derive_char_layout` 跳过非在场项的口径）。
+        layout = [entry for entry in record["entries"] if is_on_screen(entry)]
         # 出镜角色探测（文本匹配注册表角色名）：ff/lf/prompt/main_subject
         probe = " ".join(filter(None, [
             shot.get("ff_desc", ""), shot.get("lf_desc", ""),
@@ -3962,7 +3973,7 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
             continue  # 空镜/单角色：无需站位布局
         if not layout and len(onstage) >= 2:
             _emit_staging(
-                f"{label}: 多人同框（{len(onstage)}角色）缺 char_layout 站位布局——"
+                f"{label}: 多人同框（{len(onstage)}角色）缺 frame_layouts.ff 站位——"
                 f"规则51要求出镜角色逐一出镜并给画左/画右/前中后站位",
                 sid)
             continue
@@ -3981,13 +3992,15 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
                 continue
             names.append(name)
             pos = str(item.get("position", "")).strip()
-            facing = str(item.get("facing", "")).strip()
+            # spec 只有 `pose`（姿态/朝向事实）；旧 char_layout 视图把它投影成
+            # `facing`。两种形状都接，避免派生视图之外的调用方再分叉一套判据。
+            facing = str(item.get("facing") or item.get("pose") or "").strip()
             # 编造判定：既不在注册表、也不在本镜文本中可见 → 才提示。
             # 防误伤文本可见的临时角色（如「小娃娃」在 ff_desc 出现但不在顶层 characters）
             if (name not in known and name not in set(COLLECTIVE_NAMES)
                     and not any(a in probe for a in (name,))):
                 _emit_staging(
-                    f"{label}: char_layout 角色「{name}」不在角色注册表内且未在本镜文本出现"
+                    f"{label}: frame_layouts.ff 角色「{name}」不在角色注册表内且未在本镜文本出现"
                     f"（规则51要求与顶层 characters 一致）",
                     sid)
             if pos and not is_valid_position(pos, shot_location):

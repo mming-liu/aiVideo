@@ -1,8 +1,10 @@
 # -*- coding: utf-8 -*-
 """Step01 修复回路死锁回归（F1–F3，2026-12-05；匿名夹具、离线）.
 
-F1  `multi_person_staging` 假路径 `field_path` + 缺 `char_layout` 授权 → 修复死锁；
+F1  `multi_person_staging` 假路径 `field_path` + 缺布局字段授权 → 修复死锁；
     以及 Layer 1 `frame_layouts → char_layout` 单向派生（修 A 不再反手炸 B）。
+    2026-12-05（Wave 1）：判据与授权面统一为唯一事实源 `frame_layouts`
+    （派生视图 `char_layout` 已退场）。
 F2  C6 跨字段禁复制红线写进修复 Prompt；跨字段重复回喂具体字段对。
 F3  Layer 1 深拷贝不得把缺 `support.surface` 的残缺条目塞回 kfs（删补乒乓）。
 """
@@ -44,7 +46,7 @@ def _staging_record(shot: dict) -> dict:
     res = validation._check_multi_person_staging([shot], None, CHARS)
     records = [r for r in res.get("structured_issues") or []
                if r.get("code") == "multi_person_staging"]
-    assert records, "多人同框缺 char_layout 必须发射 multi_person_staging"
+    assert records, "多人同框缺 frame_layouts.ff 必须发射 multi_person_staging"
     return records[0]
 
 
@@ -58,27 +60,30 @@ def _staging_allowed_fields(shot: dict, record: dict) -> set:
 # ---------------------------------------------------------------------------
 # F1：检测器真实字段路径 + 授权面 + Layer1 单向派生
 # ---------------------------------------------------------------------------
-def test_staging_emits_real_char_layout_path_and_pair_target():
+def test_staging_emits_real_frame_layouts_path_and_pair_target():
     record = _staging_record(_shot())
-    assert record["field_path"] == "char_layout"
-    assert record["repair_targets"] == [{"shot_id": 1, "field_path": "char_layout"}]
+    assert record["field_path"] == "frame_layouts"
+    assert record["repair_targets"] == [{"shot_id": 1, "field_path": "frame_layouts"}]
     assert record["severity"] == "visual_risk"
 
 
-def test_staging_authorization_grants_char_layout():
+def test_staging_authorization_grants_frame_layouts():
     shot = _shot()
     allowed = _staging_allowed_fields(shot, _staging_record(shot))
-    assert "char_layout" in allowed, (
-        "修复授权必须包含检测器真正要求补的 char_layout；否则模型只能改文本、"
+    assert "frame_layouts" in allowed, (
+        "修复授权必须包含检测器真正要求补的 frame_layouts；否则模型只能改文本、"
         "撞 C6 硬拒绝 → 三轮 BLOCK 死锁")
+    # 派生视图不在授权面内：改它不改画面
+    assert "char_layout" not in allowed
 
 
-def test_staging_missing_char_layout_key_is_also_authorized():
+def test_staging_missing_frame_layouts_key_is_also_authorized():
     shot = _shot()
-    shot.pop("char_layout")                     # 该镜根本没有 char_layout 键
+    shot.pop("char_layout", None)
+    shot.pop("frame_layouts", None)             # 该镜根本没有布局键
     record = _staging_record(shot)
     allowed = _staging_allowed_fields(shot, record)
-    assert "char_layout" in allowed, "缺失键也必须可新建（否则同样不可修）"
+    assert "frame_layouts" in allowed, "缺失键也必须可新建（否则同样不可修）"
 
 
 def test_layer1_derives_char_layout_and_clears_staging_blocking():

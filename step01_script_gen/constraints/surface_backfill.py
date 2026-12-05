@@ -29,6 +29,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from .base import Constraint
 from .types import RepairRecord, Severity
+from shared.frame_spec import is_on_screen
 
 # 表 1：显式承重面词（长词优先——「船头甲板」命中「甲板」前先试「船头」）
 _SURFACE_WORDS = (
@@ -53,7 +54,7 @@ _CONTAINER_POSITION_FALLBACK = (
 )
 
 
-def _derive_surface(shot: dict, item: dict) -> str:
+def _derive_surface(shot: dict, item: dict, on_stage_count: int) -> str:
     """Derive one character's bearing surface without cross-character leakage.
 
     Multi-person shots must only use that character's own ``position``.  The
@@ -61,12 +62,9 @@ def _derive_surface(shot: dict, item: dict) -> str:
     was "画左" merely because the scene was 杨府别庄 or another character was
     standing in the courtyard.
     """
-    layout = [x for x in (shot.get("char_layout") or []) if isinstance(x, dict)]
-    position = str(item.get("position", "") or "")
-
-    # 1) Role-local fields are authoritative.  ``facing``/``pose`` may contain
-    #    an explicit bearing-surface word ("跪坐船头", "坐在车辕"), but generic
-    #    posture alone ("站立") must never be promoted to "地面".
+    # 1) Role-local fields are authoritative.  ``pose`` may contain an explicit
+    #    bearing-surface word ("跪坐船头", "坐在车辕"), but generic posture alone
+    #    ("站立") must never be promoted to "地面".
     role_text = " ".join(str(item.get(k) or "") for k in ("position", "facing", "pose"))
     for w in _SURFACE_WORDS:
         if w in role_text:
@@ -76,7 +74,7 @@ def _derive_surface(shot: dict, item: dict) -> str:
             return surf
 
     # 2) Only single-character shots may use whole-shot/scene fallback.
-    if len(layout) <= 1:
+    if on_stage_count <= 1:
         scan_fields = (
             shot.get("location", "") or "",
             shot.get("ff_desc", "") or "",
@@ -96,8 +94,31 @@ def _derive_surface(shot: dict, item: dict) -> str:
     return ""
 
 
+#: 承重面词 → 承载实体类别（供 `vimax_bridge` S25 承载面合同拼「位于{kind}的{surface}」）。
+#: 不在表内的承重面（岸边/地面/床榻…）不写 kind：S25 会退回中性的「承载面」措辞。
+_SURFACE_KIND = (
+    (("船头甲板", "船尾甲板", "船头", "船尾", "船中", "船舷", "船梢", "中舱",
+      "舱内", "甲板", "船板"), "船"),
+    (("车内", "车辕", "车前", "车后"), "车"),
+    (("马背", "鞍上"), "马"),
+)
+
+
+def _support_kind(surface: str) -> str:
+    for words, kind in _SURFACE_KIND:
+        if surface in words:
+            return kind
+    return ""
+
+
 class SurfaceBackfillConstraint(Constraint):
-    """F12. char_layout.surface 空值确定性回填（position→文本→场景三级派生）.
+    """F12. 承重面空值确定性回填（position→文本→场景三级派生）.
+
+    2026-12-05（Wave 1）：落点从派生的 `char_layout[].surface` 迁到
+    **`frame_layouts[].support`**——后者是 `vimax_bridge` 的显式承载面合同
+    （S25 按 `support.{id,kind,surface}` 拼「位于{kind}的{surface}」）真正读取的
+    字段。派生视图上回填既不改画面，又会被下一次派生清空（`derive_char_layout`
+    把 surface 固定写空串）。
 
     severity=WARN: 回填失败仍留 warning（真无法确定的场景交给修复轮）。
     """
@@ -105,33 +126,90 @@ class SurfaceBackfillConstraint(Constraint):
     name = "surface_backfill"
     severity = Severity.WARN
 
+    @staticmethod
+    def _frame_buckets(layouts: dict) -> list[tuple[str, list]]:
+        buckets: list[tuple[str, list]] = []
+        if isinstance(layouts.get("ff"), list):
+            buckets.append(("ff", layouts["ff"]))
+        if isinstance(layouts.get("kfs"), list):
+            for i, bucket in enumerate(layouts["kfs"]):
+                if isinstance(bucket, list):
+                    buckets.append((f"kfs[{i}]", bucket))
+        if isinstance(layouts.get("lf"), list):
+            buckets.append(("lf", layouts["lf"]))
+        return buckets
+
     def apply(self, ctx) -> list[RepairRecord]:
         repairs: list[RepairRecord] = []
         for shot, is_hook, idx in self.iter_shots_and_hook(ctx):
-            layout = shot.get("char_layout")
-            if not isinstance(layout, list) or not layout:
+            layouts = shot.get("frame_layouts")
+            if not isinstance(layouts, dict):
+                # 老章只有 char_layout：保留原路径回填，供旧数据回放时锚定块不退化。
+                self._backfill_legacy(shot, is_hook, idx, repairs)
                 continue
-            label = "hook" if is_hook else f"shot{shot.get('index', idx)}"
-            for j, item in enumerate(layout):
-                if not isinstance(item, dict):
-                    continue
-                name = str(item.get("name", "")).strip()
-                if not name:
-                    continue
-                surface = str(item.get("surface", "") or "").strip()
-                if surface and surface != "未指定":
-                    continue  # 已有真值，幂等
-                derived = _derive_surface(shot, item)
-                if derived:
-                    item["surface"] = derived
+            buckets = self._frame_buckets(layouts)
+            on_stage = {
+                str(entry.get("name") or "").strip()
+                for _key, bucket in buckets
+                for entry in bucket
+                if isinstance(entry, dict) and is_on_screen(entry)
+            }
+            on_stage.discard("")
+            for bucket_key, bucket in buckets:
+                for j, item in enumerate(bucket):
+                    if not isinstance(item, dict) or not is_on_screen(item):
+                        continue
+                    if not str(item.get("name", "")).strip():
+                        continue
+                    support = item.get("support")
+                    support = dict(support) if isinstance(support, dict) else {}
+                    surface = str(support.get("surface", "") or "").strip()
+                    if surface and surface != "未指定":
+                        continue  # 已有真值，幂等
+                    derived = _derive_surface(shot, item, len(on_stage))
+                    if not derived:
+                        continue
+                    support["surface"] = derived
+                    kind = _support_kind(derived)
+                    if kind and not str(support.get("kind", "") or "").strip():
+                        support["kind"] = kind
+                    item["support"] = support
                     repairs.append(
                         RepairRecord(
                             constraint_name=self.name,
                             shot_index=shot.get("index") if not is_hook else None,
                             action="set_field",
-                            target=f"char_layout[{j}].surface",
+                            target=f"frame_layouts.{bucket_key}[{j}].support.surface",
                             before=surface,
                             after=derived,
                         )
                     )
         return repairs
+
+    def _backfill_legacy(self, shot, is_hook, idx, repairs) -> None:
+        layout = shot.get("char_layout")
+        if not isinstance(layout, list) or not layout:
+            return
+        on_stage = len(layout)
+        for j, item in enumerate(layout):
+            if not isinstance(item, dict):
+                continue
+            if not str(item.get("name", "")).strip():
+                continue
+            surface = str(item.get("surface", "") or "").strip()
+            if surface and surface != "未指定":
+                continue
+            derived = _derive_surface(shot, item, on_stage)
+            if not derived:
+                continue
+            item["surface"] = derived
+            repairs.append(
+                RepairRecord(
+                    constraint_name=self.name,
+                    shot_index=shot.get("index") if not is_hook else None,
+                    action="set_field",
+                    target=f"char_layout[{j}].surface",
+                    before=surface,
+                    after=derived,
+                )
+            )
