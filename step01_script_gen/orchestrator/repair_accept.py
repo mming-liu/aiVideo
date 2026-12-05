@@ -117,27 +117,54 @@ def _issue_family(code) -> str:
     return family
 
 
+def _identity_frame_entity(issue) -> tuple:
+    """issue 的 `(frame_id, entity_id)` 归一（对象与 dict 双兼容；缺失为空串）."""
+    frame = str(getattr(issue, "frame_id", "") or
+                (issue.get("frame_id") if isinstance(issue, dict) else "") or "").strip()
+    entity = str(getattr(issue, "entity_id", "") or
+                 (issue.get("entity_id") if isinstance(issue, dict) else "") or "").strip()
+    return (frame, entity)
+
+
+def _identity_code(issue) -> str:
+    """issue 的 code（对象与 dict 双兼容）."""
+    code = getattr(issue, "code", None)
+    if code is None and isinstance(issue, dict):
+        code = issue.get("code")
+    return str(code or "")
+
+
 def _audit_issue_identity(issue) -> tuple:
-    """audit 问题的**跨轮稳定身份** `(shot, family)`.
+    """audit 问题的**跨轮稳定身份** `(shot, family, frame_id, entity)`.
 
     family 按代码子串归并（见 `_AUDIT_FAMILY_PATTERNS`）；`shot` 经
-    `_issue_shot_index` 归一（`shot5`/`5` 同身份）。措辞漂移不影响身份；
-    同镜同族的两个不同问题会被视为同一身份——对「兜底记账只记一次」这是
-    保守方向（少记功绩），可接受。
+    `_issue_shot_index` 归一（`shot5`/`5` 同身份）。措辞漂移由 family 兜住。
+
+    2026-12-05 复核 P1：旧身份 `(shot, family)` 把**同镜头同族的两个独立问题**
+    合并成一条——G1 持久化追踪表后遇即跳过，首帧问题 A、尾帧问题 B 同族时只
+    保存 A；修好 A 后审计漏报 B，追踪表就被错误清空。帧/实体给独立问题独立
+    身份；确定性记录侧 `_record_family_identity` 同口径，两侧集合保持可比。
     """
+    frame, entity = _identity_frame_entity(issue)
     return (str(_issue_shot_index(issue)),
-            _issue_family(getattr(issue, "code", "")))
+            _issue_family(_identity_code(issue)),
+            frame, entity)
 
 
 def _record_family_identity(rec: dict) -> tuple:
-    """确定性质量门记录 → `(镜头, family)`；与 `_audit_issue_identity` 同口径.
+    """确定性质量门记录 → `(镜头, family, frame_id, entity)`；与
+    `_audit_issue_identity` 同口径.
 
     G1 用它回答「上一轮报出的审计问题，有没有一条**同一问题**的确定性检查
     曾经报出、本轮已经干净」——这是独立于「模型动过手」的关闭依据。
+    `CHECK_FAILED` 这类无帧/实体的记录自然落 `(shot, family, "", "")`。
     """
     from step01_script_gen.repair_fields import _shot_index_of
-    return (str(_shot_index_of((rec or {}).get("shot_id"))),
-            _issue_family((rec or {}).get("code")))
+    rec = rec or {}
+    return (str(_shot_index_of(rec.get("shot_id"))),
+            _issue_family(rec.get("code")),
+            str(rec.get("frame_id") or "").strip(),
+            str(rec.get("entity_id") or "").strip())
 
 
 def _layout_entity_names(script: dict, issue) -> set:
@@ -321,6 +348,26 @@ def _g1_shots_byte_unchanged(before_script, after_script, issue) -> bool:
     return True
 
 
+def _det_going_clean(ident: tuple, prev_det, now_det) -> bool:
+    """确定性检查「由报出转为干净」的关闭依据（G1 (b)，按审计身份的粒度对齐）.
+
+    身份细分（2026-12-05 复核 P1）后，确定性记录比旧审计条目更细（可能带
+    frame/entity）。对齐规则：
+      - 审计条目**未指明**帧/实体（两者皆空）→ 按 `(镜头, family)` 粒度比较——
+        旧审计条目本来就只有这个粒度；
+      - 审计条目指明了帧或实体 → 要求**精确身份**在 prev 出现、在 now 缺席。
+    匹配不上按「未闭合」处理（宁可多拦，不放行无依据的关闭）。
+    """
+    prev = set(prev_det or ())
+    now = set(now_det or ())
+    shot, family, frame, entity = ident
+    if not frame and not entity:
+        _gran = (shot, family)
+        return (any((t[0], t[1]) == _gran for t in prev)
+                and not any((t[0], t[1]) == _gran for t in now))
+    return ident in prev and ident not in now
+
+
 def _g1_unclosed_issues(prev_issues, now_ids, script, *,
                         prev_det_families, now_det_families,
                         det_checked: bool, prev_script=None,
@@ -356,7 +403,7 @@ def _g1_unclosed_issues(prev_issues, now_ids, script, *,
             continue
         if _audit_issue_resolved(script, issue):
             continue
-        if det_checked and ident in prev_det and ident not in now_det:
+        if det_checked and _det_going_clean(ident, prev_det, now_det):
             continue
         if _audit_issue_structurally_removed(prev_script, script, issue):
             continue

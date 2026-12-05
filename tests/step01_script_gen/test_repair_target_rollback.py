@@ -482,7 +482,9 @@ def test_touch_fallback_credits_each_issue_identity_once(monkeypatch):
     _txs = [r for r in _h.diag if "groups" in r]
     assert _txs[0]["accepted"] is True and _txs[0]["resolved"] == 0
     assert _txs[0].get("audit_field_touched") == 1, _txs[0]
-    assert attempted == {("9", "state_contradiction")}, attempted
+    # 身份形状（2026-12-05 复核 P1 细分）：(镜头, family, frame_id, entity)；
+    # 兜底记账行为不变——同身份只记一次账
+    assert attempted == {("9", "state_contradiction", "", "")}, attempted
     # 第 2 轮：同身份再触达 → 兜底停用 → no_target_resolved 回退
     assert _txs[1]["accepted"] is False and _txs[1]["reason"] == "no_target_resolved"
     assert any("no_target_resolved" in l for l in _h.logs), _h.logs[:20]

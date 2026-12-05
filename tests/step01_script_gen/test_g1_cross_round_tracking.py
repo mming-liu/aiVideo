@@ -185,3 +185,79 @@ def test_g1_baseline_snapshot_binds_only_named_shots(chapter):  # noqa: F811 - c
     source = open(commit_mod.__file__, encoding="utf-8").read()
     assert "_prev_audit_script" not in source
     assert "_prev_audit_issues" not in source
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-05 复核 P1：同镜头同族的两个独立问题必须有独立身份
+# ---------------------------------------------------------------------------
+
+def _issue_obj(code: str = "model_audit_FRAME_LAYOUT_GAP", frame_id: str = "",
+               entity_id: str = ""):
+    from step01_script_gen.quality_issues import Issue
+    return Issue(code=code, severity="visual_risk", message="m", shot_id="1",
+                 frame_id=frame_id, entity_id=entity_id, field_path="prompt",
+                 evidence="", repair_targets=[{"shot_id": "1", "field_path": "prompt"}],
+                 repairable=True)
+
+
+def test_same_shot_same_family_two_issues_have_distinct_identities():
+    """首帧问题 A、尾帧问题 B 同镜同族：旧 (shot, family) 身份合并成一条，
+    追踪表后遇即跳过；细分后必须各自独立。"""
+    import step01_script_gen.orchestrator.repair_accept as m
+
+    a = _issue_obj(code="model_audit_FRAME_LAYOUT_GAP", frame_id="ff", entity_id="角色甲")
+    b = _issue_obj(code="model_audit_FRAME_LAYOUT_GAP", frame_id="lf", entity_id="角色乙")
+    assert m._audit_issue_identity(a) != m._audit_issue_identity(b)
+    # 同帧同实体的措辞漂移仍同身份（family 归并不受影响）
+    b2 = _issue_obj(code="model_audit_FRAME_LAYOUT_GAP", frame_id="lf", entity_id="角色乙")
+    assert m._audit_issue_identity(b) == m._audit_issue_identity(b2)
+
+
+def test_tracked_unclosed_keeps_both_issues_after_first_is_reported():
+    """G1 持久化表：A、B 同轮报出 → 追踪数为 2（旧实现合并为 1）。"""
+    import step01_script_gen.orchestrator.repair_accept as m
+
+    a = _issue_obj(code="model_audit_FRAME_LAYOUT_GAP", frame_id="ff", entity_id="角色甲")
+    b = _issue_obj(code="model_audit_FRAME_LAYOUT_GAP", frame_id="lf", entity_id="角色乙")
+    tracked = {}
+    for issue in (a, b):
+        key = m._audit_issue_identity(issue)
+        if key in tracked:
+            continue
+        tracked[key] = {"issue": issue}
+    assert len(tracked) == 2
+
+
+def test_fixing_a_does_not_close_b():
+    """A、B 同镜同族、本轮都沉默：确定性证据只覆盖 A 时，B 不得被 A 的关闭连带放行。"""
+    import step01_script_gen.orchestrator.repair_accept as m
+
+    a = _issue_obj(code="state_chain_static", frame_id="ff", entity_id="角色甲")
+    b = _issue_obj(code="state_chain_static", frame_id="lf", entity_id="角色乙")
+    script = {"shots": [{"index": 1, "prompt": "原样"}]}
+    det_prev = [m._record_family_identity(
+        {"code": "state_chain_static", "shot_id": "1",
+         "frame_id": "ff", "entity_id": "角色甲"})]
+    unclosed = m._g1_unclosed_issues([a, b], set(), script,
+                                     prev_det_families=det_prev, now_det_families=[],
+                                     det_checked=True)
+    assert [m._audit_issue_identity(i) for i in unclosed] == [m._audit_issue_identity(b)]
+
+
+def test_deterministic_record_identity_matches_audit_granularity():
+    """确定性记录与审计身份同口径：粗粒度审计条目按 (镜头, family) 对齐关闭。"""
+    import step01_script_gen.orchestrator.repair_accept as m
+
+    audit_issue = _issue_obj(code="state_chain_static")          # 无 frame/entity
+    det_prev = {"code": "state_chain_static", "shot_id": "1",
+                "frame_id": "ff", "entity_id": "角色甲"}
+    ident = m._audit_issue_identity(audit_issue)
+    prev_det = [m._record_family_identity(det_prev)]
+    assert m._det_going_clean(ident, prev_det, []) is True
+    assert m._det_going_clean(ident, prev_det, prev_det) is False
+    # 审计条目指明帧/实体时要求精确匹配
+    audit_issue2 = _issue_obj(code="state_chain_static", frame_id="ff", entity_id="角色甲")
+    ident2 = m._audit_issue_identity(audit_issue2)
+    assert m._det_going_clean(ident2, prev_det, []) is True
+    audit_issue3 = _issue_obj(code="state_chain_static", frame_id="lf", entity_id="角色乙")
+    assert m._det_going_clean(m._audit_issue_identity(audit_issue3), prev_det, []) is False
