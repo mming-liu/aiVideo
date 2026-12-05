@@ -731,6 +731,287 @@ def normalize_single_window_text_spans(script, *, plan=None) -> list:
     return changes
 
 
+def _free_window_span(windows, duration):
+    """镜内**未被已有窗口占用**的区间（取最宽的一段）；没有可信区间返回 `None`.
+
+    已有窗口畸形/时间非法时返回 `None`：本函数只补缺失的旁白窗口，不替畸形窗口
+    做修复，也不在无法证明不重叠时硬塞一条新窗口。
+    """
+    _duration = _number(duration)
+    if _duration is None or _duration <= 0:
+        return None
+    spans: list = []
+    for window in windows or []:
+        if not isinstance(window, dict):
+            return None
+        start = _number(window.get("start_sec"))
+        end = _number(window.get("end_sec"))
+        if start is None or end is None or end <= start:
+            return None
+        start = max(0.0, start)
+        end = min(_duration, end)
+        if end > start:
+            spans.append((start, end))
+    spans.sort()
+    best = None
+    cursor = 0.0
+    for start, end in spans:
+        if start > cursor + 1e-9:
+            gap = (cursor, min(start, _duration))
+            if gap[1] > gap[0] and (
+                    best is None or (gap[1] - gap[0]) > (best[1] - best[0])):
+                best = gap
+        cursor = max(cursor, end)
+    if cursor < _duration - 1e-9:
+        gap = (cursor, _duration)
+        if best is None or (gap[1] - gap[0]) > (best[1] - best[0]):
+            best = gap
+    if best is None:
+        return None
+    start, end = round(best[0], 3), round(best[1], 3)
+    if end > _duration:
+        end = round(_duration, 3)
+    if end <= start:
+        return None
+    return start, end
+
+
+def fill_missing_narration_windows(script, *, plan=None) -> list:
+    """画外旁白（Nk）漏写/重复写 `speech.windows` 的**确定性归一**（Step01 终稿门前）.
+
+    **只处理 `voice_delivery == "narration"` 的声音**（对白 Dk 与
+    `inner_monologue` 一律不动，仍由 `gate_problems` 原严格口径判）。两类归一：
+
+    1. **补窗口**：声音在本稿没有任何窗口，且承载它的镜头只有一个（或多个承载镜中
+       只有一个的 `narration_segment` 含该旁白文本）时，在该镜补一条标准画外窗口：
+       `speaker_visibility="off_screen"`、`mouth_visibility="out_of_frame"`、
+       `sync_requirement="none"`、`text_span=[0, len(voice_text)]`，起止落在镜长内
+       且不与同镜已有窗口重叠。
+    2. **去重复承载**：声音已由某一镜完整覆盖，其余承载镜只是 `plan_refs` 重复声明
+       该旁白节拍、自身 `narration_segment` 不含该文本时，撤下这些镜头的对应旁白
+       节拍声明。**不改任何文本**，被撤节拍必须仍由其他镜头承载；改完若
+       `check_event_contract` 不再通过则整体回退。给重复承载镜再补一条 `[0, len]`
+       会与既有窗口重叠、触发 `speech_text_coverage_overlap`，所以这类形态不能
+       用补窗口解决。
+
+    其它形态（已有部分窗口但未覆盖全、多镜各覆盖一段、多镜窗口、承载镜确实含
+    该旁白文本却漏窗口、时长缺失、计划未声明契约）一律**不猜**，交门禁按原
+    严格口径判定。幂等：第二次调用返回空表。
+
+    Returns:
+        `[{"action": "fill_window", "shot_index", "voice_ref", "text_span",
+           "start_sec", "end_sec", "chars"}]` 或
+        `[{"action": "prune_plan_ref", "shot_index", "voice_ref", "beats"}]`
+        ——只含实际改动，供调用方写日志（本函数不打印、不落盘）。
+    """
+    if not isinstance(script, dict):
+        return []
+    if plan is None:
+        plan = script.get("chapter_outline")
+    if not plan_declares_contract(plan):
+        return []
+    deliveries, _ = plan_deliveries(plan)
+    entries: dict = {}
+    for entry in _plan_voices(plan):
+        if not isinstance(entry, dict):
+            continue
+        ref = str(entry.get("id") or "")
+        if ref:
+            entries[ref] = entry
+    if not entries:
+        return []
+    try:
+        from step01_script_gen.plan_feasibility import (
+            BeatRecord, VOICE_KIND_NARRATION, coerce_ref_index,
+            shot_voice_entries, voice_text_key)
+    except Exception:                     # noqa: BLE001 —— 读不出承载关系就不猜
+        return []
+    shots = _shot_map(script)
+    carried: dict = {}
+    windows_by_ref: dict = {}
+    for index, shot in shots.items():
+        block = shot.get("speech")
+        raw = block.get("windows") if isinstance(block, dict) else None
+        if isinstance(raw, list):
+            for window in raw:
+                if not isinstance(window, dict):
+                    continue
+                ref = window.get("voice_ref")
+                if isinstance(ref, str) and ref:
+                    windows_by_ref.setdefault(ref, []).append((index, window))
+        try:
+            carried_entries = shot_voice_entries(shot, plan) or []
+        except Exception:                 # noqa: BLE001 —— 该镜承载读不出就跳过
+            continue
+        for entry in carried_entries:
+            if str(entry.get("kind")) != VOICE_KIND_NARRATION:
+                continue
+            ref = str(entry.get("id") or "")
+            if ref:
+                carried.setdefault(ref, []).append(index)
+
+    beat_of_ref: dict = {}
+    for beat_no, beat_text in enumerate((plan or {}).get("shot_beats") or [], 1):
+        try:
+            kind, k = BeatRecord.parse(str(beat_text)).carrier()
+        except Exception:                 # noqa: BLE001 —— 注释性节拍不参与
+            continue
+        if kind == VOICE_KIND_NARRATION and k:
+            beat_of_ref.setdefault("N%d" % int(k), []).append(beat_no)
+
+    def _declared_beats(shot) -> set:
+        refs = shot.get("plan_refs") if isinstance(shot, dict) else None
+        if not isinstance(refs, dict):
+            return set()
+        out = set()
+        for raw in refs.get("beats") or []:
+            b = coerce_ref_index(raw, "B")
+            if b:
+                out.add(b)
+        return out
+
+    shot_beats = {index: _declared_beats(shot) for index, shot in shots.items()}
+    window_plans: list = []
+    prune_plans: list = []
+    for ref in sorted(carried):
+        if deliveries.get(ref) != DELIVERY_NARRATION:
+            continue
+        voice = entries.get(ref)
+        if voice is None:
+            continue
+        text = str(voice.get("text") or "")
+        if not text:
+            continue
+        carrier = sorted(set(carried[ref]))
+        raw_windows = windows_by_ref.get(ref) or []
+        norm_windows: list = []
+        malformed = False
+        for index, raw in raw_windows:
+            norm, _problems = _window_problems(
+                raw, index, "shots[%s].speech.windows" % index)
+            if norm is None:
+                malformed = True
+                break
+            norm_windows.append(norm)
+        if malformed:
+            continue
+        if raw_windows and _coverage_problems(voice, norm_windows):
+            continue                     # 已有窗口未覆盖全：缺口对应文本未知，不猜
+        windowed_shots = sorted({norm["shot_index"] for norm in norm_windows})
+        text_key = voice_text_key(text)
+        text_shots = [i for i in carrier if text_key and text_key in voice_text_key(
+            str(shots[i].get("narration_segment") or ""))]
+        if raw_windows:
+            if len(windowed_shots) != 1 or windowed_shots[0] not in carrier:
+                continue                 # 多镜窗口/窗口不在承载镜：拆分或错配，不猜
+            owner = windowed_shots[0]
+            needs_window = False
+        elif len(carrier) == 1:
+            owner = carrier[0]
+            needs_window = True
+        elif len(text_shots) == 1:
+            owner = text_shots[0]
+            needs_window = True
+        else:
+            continue
+        others = [i for i in carrier if i != owner]
+        if any(i in windowed_shots for i in others):
+            continue
+        if any(i in text_shots for i in others):
+            continue                     # 另一承载镜确实有该旁白文本：歧义，不猜
+        prune_items: list = []
+        okay = True
+        prune_set = set(others)
+        for index in others:
+            shot = shots[index]
+            refs = shot.get("plan_refs")
+            if not isinstance(refs, dict) or not isinstance(refs.get("beats"), list):
+                okay = False
+                break
+            mine = [b for b in beat_of_ref.get(ref, [])
+                    if b in shot_beats.get(index, set())]
+            if not mine:
+                okay = False
+                break
+            if any(not any(b in shot_beats.get(j, set())
+                           for j in shot_beats if j not in prune_set)
+                   for b in mine):
+                okay = False
+                break
+            prune_items.append((shot, list(refs["beats"]), list(mine)))
+        if not okay:
+            continue
+        if prune_items:
+            prune_plans.append({"ref": ref, "items": prune_items})
+        if needs_window:
+            window_plans.append({"ref": ref, "index": owner,
+                                 "prune_dependent": bool(prune_items)})
+
+    # 应用 plan_refs 去重；契约若不再通过则整体回退（不留下半套声明改动）
+    if prune_plans:
+        for plan_item in prune_plans:
+            for shot, _snapshot, beats in plan_item["items"]:
+                refs = shot["plan_refs"]
+                refs["beats"] = [b for b in refs["beats"]
+                                 if coerce_ref_index(b, "B") not in set(beats)]
+        keep = True
+        try:
+            from step01_script_gen.plan_feasibility import check_event_contract
+            _ok, _viol, _declared = check_event_contract(
+                script, plan, require_declaration=False)
+            keep = (not _declared) or bool(_ok)
+        except Exception:                 # noqa: BLE001 —— 无法证明就按失败处理
+            keep = False
+        if not keep:
+            for plan_item in prune_plans:
+                for shot, snapshot, _beats in plan_item["items"]:
+                    shot["plan_refs"]["beats"] = snapshot
+            prune_plans = []
+            window_plans = [p for p in window_plans if not p["prune_dependent"]]
+
+    changes: list = []
+    for plan_item in prune_plans:
+        for shot, _snapshot, beats in plan_item["items"]:
+            changes.append({"action": "prune_plan_ref",
+                            "shot_index": shot.get("index"),
+                            "voice_ref": plan_item["ref"],
+                            "beats": list(beats)})
+    for plan_item in window_plans:
+        index = plan_item["index"]
+        ref = plan_item["ref"]
+        text = str((entries.get(ref) or {}).get("text") or "")
+        shot = shots[index]
+        block = shot.get("speech")
+        if block is None:
+            block = {}
+            shot["speech"] = block
+        elif not isinstance(block, dict):
+            continue
+        windows = block.get("windows")
+        if windows is None:
+            windows = []
+            block["windows"] = windows
+        elif not isinstance(windows, list):
+            continue
+        span = _free_window_span(windows, _shot_duration(shot))
+        if span is None:
+            continue
+        start, end = span
+        windows.append({
+            "voice_ref": ref, "text_span": [0, len(text)],
+            "start_sec": start, "end_sec": end,
+            "speaker_visibility": SPEAKER_OFF_SCREEN,
+            "mouth_visibility": MOUTH_OUT_OF_FRAME,
+            "sync_requirement": SYNC_NONE,
+        })
+        changes.append({"action": "fill_window",
+                        "shot_index": index, "voice_ref": ref,
+                        "text_span": [0, len(text)],
+                        "start_sec": start, "end_sec": end,
+                        "chars": len(text)})
+    return changes
+
+
 def _overlap(a0, a1, b0, b1):
     start = max(a0, b0)
     end = min(a1, b1)
@@ -1189,6 +1470,7 @@ __all__ = [
     "write_plan_deliveries", "remap_plan_deliveries",
     "view_deliveries", "view_voice_order", "apply_view_deliveries",
     "normalize_single_window_text_spans",
+    "fill_missing_narration_windows",
     "resolve_speech_execution", "check_speech_execution", "planned_fit_problems",
     "gate_problems", "render_windows", "rejects", "codes_of", "voice_refs_for",
     "SpeechExecutionBlocked",

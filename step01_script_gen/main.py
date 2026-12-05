@@ -130,8 +130,8 @@ def _speech_gate(script, plan, chapter_dir, *, logger=None):
     位置：`check_event_contract` / `check_script_dialogue_integrity` **之后**、
     BEST-GUARD **之前**——这一版才是实际送入选稿/提交门的最终形态；定向拆分与
     finalize 可能重排 `narration_segment`，必须在它们之后核。
-    调用方先跑 `_normalize_speech_text_spans`（单窗 `text_span` 由代码派生），
-    再进本门——门禁判据本身不变。
+    调用方先跑 `_mps._fill_missing_narration_windows` 与
+    `_normalize_speech_text_spans`（均为派生结构归一），再进本门——判据不变。
 
     判据**单源**在 `shared.speech_execution.gate_problems`：这里只做
     "记录 → 日志/诊断 → 抛 `SpeechExecutionBlocked`"，不重算窗口、重叠或覆盖。
@@ -1298,10 +1298,10 @@ def main() -> None:
         # 选稿/提交前阻断；advisory 只记日志。计划未声明契约（旧稿）⇒ legacy，放行。
         # 诊断落 `CHAPTER_DIR/step01_speech_blocked.json`（问题原样 + 稿件/计划身份）。
         #
-        # 进门之前先做**确定性规范化**：单窗声音的 `text_span` 由代码按
-        # `[0, len(voice_text)]` 派生（模型不数汉字）；只改这一个派生字段，时间窗、
-        # 可见性与占嘴块不动，多窗拆分与覆盖判据仍按门禁原严格口径。
+        # 进门之前先做派生结构归一：① 单窗 text_span 由代码派生；
+        # ② 画外旁白漏写/重复承载（见 `persist._fill_missing_narration_windows`）。
         _normalize_speech_text_spans(script, pre_extracted_outline)
+        _mps._fill_missing_narration_windows(script, pre_extracted_outline)
         _speech_gate(script, pre_extracted_outline, _mrt.CHAPTER_DIR)
         _bg_selected, _bg_meta = _mbg._cross_run_best_guard(script, novel_text,
                                                        plan=pre_extracted_outline)

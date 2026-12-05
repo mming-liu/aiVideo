@@ -1500,14 +1500,19 @@ def test_structural_guard_keeps_other_authorized_leaf_edits():
     _only_pose = frame_layout_structural_violations(
         _before, _after, {"shot_9": {"frame_layouts.kfs.0.0.pose"}}, ["shot_9"])
     assert _only_pose and "frame_layouts.ff" in _only_pose[0], _only_pose
-    # 合法对照：整帧被点名时仍只许纯增删（既有判据不变）
+    # 合法对照：整帧被点名时，保留条目的 pose 允许联动改写（2026-12-05 松绑），
+    # 但没被点名的新帧仍要报出来
     _named = frame_layout_structural_violations(
         _before, _after, {"shot_9": {"frame_layouts.kfs[0]"}}, ["shot_9"])
-    _joined = " | ".join(_named)
-    # 整帧被点名 ⇒ 帧里的字段改写必须是违例（"本帧只授权增删条目"），
-    # 且没被点名的新帧同样要被报出来
-    assert "只授权增删条目" in _joined, _named
-    assert any("frame_layouts.ff" in _m for _m in _named), _named
+    assert _named and all("frame_layouts.ff" in _m for _m in _named), _named
+    assert not any("字段被改写" in _m for _m in _named), _named
+    # 反例：非联动字段（props）改写仍按"本帧只授权增删条目"拒收
+    _after_props = _copy.deepcopy(_after)
+    _after_props["shots"][0]["frame_layouts"].pop("ff", None)
+    _after_props["shots"][0]["frame_layouts"]["kfs"][0][0]["props"] = ["弩"]
+    _props = frame_layout_structural_violations(
+        _before, _after_props, {"shot_9": {"frame_layouts.kfs[0]"}}, ["shot_9"])
+    assert _props and "props" in _props[0], _props
 
 
 def test_structural_guard_recurses_into_container_leaves():

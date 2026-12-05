@@ -662,8 +662,10 @@ def _with_frame_buckets(allowed: set, buckets: set) -> set:
     的帧桶按基线回填——模型按 `static_subject_frame_gap` 补进来的人整条消失，
     下一轮审计报同一件事（运行 A/B 实测的「补不进人」）。
 
-    合法性与代价：桶授权使该帧**只允许纯增删条目**，保留条目逐字不变、相对顺序
-    不变、相邻帧不动——由 `frame_layout_structural_violations` 事后验收（v6.154）。
+    合法性与代价：桶授权使该帧**只允许增删条目 + 同帧角色联动字段**
+    （pose/gaze_target/position/states），其余保留条目字段逐字不变、相对顺序
+    不变、相邻帧不动——由 `frame_layout_structural_violations` 事后验收
+    （2026-12-05 松绑，见 `_FRAME_BUCKET_COMPANION_FIELDS`）。
     """
     if not buckets:
         return allowed
@@ -1289,13 +1291,22 @@ def check_replacement_authorized(before: dict, after: dict, allowed) -> str:
 # 本函数补 ②。
 #
 # 判据（**只对被逐字点名的帧**生效，整张 `frame_layouts.kfs` 的既有授权行为不变）：
-#   · 只允许**增/删条目**；保留下来的条目必须**逐字不变**、**相对顺序不变**；
+#   · 只允许**增/删条目**；保留下来的条目只许在帧桶联动字段
+#     （pose/gaze_target/position/states）上变化，其余字段必须**逐字不变**、
+#     **相对顺序不变**（2026-12-05 松绑：同帧角色联调不再触发整批拒收）；
 #   · 同名条目"既删又加"= 改名/改写，不是增删；
 #   · 同一镜里被点名的帧之外，其余帧必须逐字不变（"只限被点名帧"）。
-# 不放开整张布局、不按关键词猜删除目标。
+# 不放开整张布局、不按关键词猜删除目标；增删条目仍走既有帧桶授权，不新增删除权。
 # ---------------------------------------------------------------------------
 
 _LAYOUT_FRAME_LIST_KEYS: tuple = ("ff", "lf")
+
+#: 帧桶授权下保留条目的**联动字段**（2026-12-05 松绑）：
+#: 审计把一帧的人物列表整桶授权为「增删条目」时，增删一个人必然牵动同帧其他人的
+#: 姿态/视线/站位/状态。这些字段属于同一修复面，允许在**保留下来的已有条目**上
+#: 联动改写；`name` / `on_screen` / `props` / `support` 等其余字段仍须逐字不变。
+#: 帧桶形态对 `frame_layouts.ff` / `.lf` 与逐帧点名的 `kfs[i]` 一致（同一段守卫）。
+_FRAME_BUCKET_COMPANION_FIELDS: tuple = ("pose", "gaze_target", "position", "states")
 
 
 # ---------------------------------------------------------------------------
@@ -1501,6 +1512,34 @@ def _entry_name(e) -> str:
     return str(e.get("name") or "").strip() if isinstance(e, dict) else ""
 
 
+def _kept_entry_companion_ok(before, after, sync_fields) -> bool:
+    """同名保留条目是否只在**帧桶联动字段**上变化（其余字段逐字不变）.
+
+    - 联动字段之外的键集合与值必须一致（`name` / `on_screen` / `props` /
+      `support` 等仍受保护）；
+    - 联动字段允许改值、允许补齐原本缺失的字段（模型常给老条目补 `states`），
+      但不允许把原本存在的联动字段整键删掉——不能借"联动"抹掉姿态或状态。
+
+    身份不因本判据改变：条目仍按 `name` 匹配，改名=删一条+加一条，走既有
+    帧桶增删语义；本函数不新增删除权。
+    """
+    if not isinstance(before, dict) or not isinstance(after, dict):
+        return False
+    sync = {str(k) for k in (sync_fields or ())}
+    if not sync:
+        return False
+    before_rest = set(before) - sync
+    after_rest = set(after) - sync
+    if before_rest != after_rest:
+        return False
+    if any(before[k] != after[k] for k in before_rest):
+        return False
+    for key in sync:
+        if key in before and key not in after:
+            return False
+    return True
+
+
 def shot_by_target(script, tid: str):
     """`shot_<id>` / `hook` → 镜头对象（与 `main` 内同名口径一致）."""
     if not isinstance(script, dict):
@@ -1549,12 +1588,18 @@ def _frame_target_spelled(path: str, allowed) -> bool:
     return False
 
 
-def _pure_entry_edits(path: str, before: list, after: list) -> list:
-    """只允许**增/删条目**：保留下来的条目逐字不变、相对顺序不变.
+def _pure_entry_edits(path: str, before: list, after: list, *,
+                      sync_fields=()) -> list:
+    """只允许**增/删条目**；保留下来的条目只许在帧桶联动字段上变化.
 
     ⚠️ 按**名字**匹配，所以「改名」在判据里表现为「删一条 + 加一条」，本函数
     **不**报它（也报不出来：`before-after` 与 `after-before` 按定义不相交）。
     改名后的新名不在名册里，由后续判据负责。这条边界是明写的，不是漏掉。
+
+    2026-12-05 松绑：帧桶被授权做增删条目时，同帧保留条目的
+    `pose` / `gaze_target` / `position` / `states` 允许联动改写（见
+    `_FRAME_BUCKET_COMPANION_FIELDS`）；`name` / `on_screen` / `props` /
+    `support` 等其余字段仍须逐字不变，相对顺序也不许变。
     """
     out: list = []
     _bn = [_entry_name(e) for e in before]
@@ -1568,10 +1613,14 @@ def _pure_entry_edits(path: str, before: list, after: list) -> list:
                        % (path, _nm, len(_be), len(_ae)))
             continue
         for _x, _y in zip(_be, _ae):
-            if _canon_entry(_x) != _canon_entry(_y):
-                out.append("%s「%s」的字段被改写（本帧只授权增删条目；改字段要写"
-                           "该条目字段的叶子路径）：%s -> %s"
-                           % (path, _nm, _canon_entry(_x)[:70], _canon_entry(_y)[:70]))
+            if _canon_entry(_x) == _canon_entry(_y):
+                continue
+            if _kept_entry_companion_ok(_x, _y, sync_fields):
+                continue
+            out.append("%s「%s」的字段被改写（本帧只授权增删条目与 %s 联动；"
+                       "其余字段要写该条目字段的叶子路径）：%s -> %s"
+                       % (path, _nm, "/".join(_FRAME_BUCKET_COMPANION_FIELDS),
+                          _canon_entry(_x)[:70], _canon_entry(_y)[:70]))
     _keep_b = [n for n in _bn if n in _both]
     _keep_a = [n for n in _an if n in _both]
     if _keep_b != _keep_a:
@@ -1721,7 +1770,9 @@ def _frame_layout_structural_violations_core(before_script, after_script,
                 out.append("%s: %s 整帧被删除（授权的是增删**条目**，不是删帧）"
                            % (tid, _path))
                 continue
-            out.extend("%s: %s" % (tid, m) for m in _pure_entry_edits(_path, _entries, _new))
+            out.extend("%s: %s" % (tid, m) for m in _pure_entry_edits(
+                _path, _entries, _new,
+                sync_fields=_FRAME_BUCKET_COMPANION_FIELDS))
     return out
 
 
