@@ -1,4 +1,18 @@
-"""F5. 红果场景/人物硬修复（v6.49 新增，08-28 跑批实测）.
+"""F5. 红果场景/人物硬修复（v6.49 新增，08-28 跑批实测）——**2026-12-05 已退役**.
+
+⚠️ 退役状态：本类**不再注册**进 `constraints.ALL_CONSTRAINTS`（见 `constraints/__init__.py`
+里的退役说明）。文件与行为保留，只为①旧 `import` 不炸、②`tests_local` 里的直接单测
+仍可运行。新增代码不要依赖它。
+
+退役理由（第 1 章实测）：
+  - 「红果」是投放平台口径，不是作品语义；把不同地点并成 3 个 `scene`、把配角统一
+    alias 成「群演」属于**改写原文事实**，不该由确定性层静默执行；
+  - 它与 `static_subject_frame_gap` / `offscreen_character_name_leak` 互斥：为压人物数
+    删掉尾帧条目 → 判「角色在尾帧蒸发」；保留条目又判「离场者名字仍在画面描述里」；
+  - 本类没有确定性修复能力（只 `record_violation`，随后要求整稿重生成），留在链上
+    等价于每轮重报同一个 HARD、把修复轮预算耗在不可解的问题上。
+
+原实现说明（保留供追溯）：
 
 08-28 chapter_001 跑批实测 2 处红果超限：
   - 场景 6 > 3（红果硬上限）
@@ -82,6 +96,9 @@ def _scene_kind(location: str) -> str:
 
 class RedguoSceneCharLimitConstraint(Constraint):
     """F5. 红果场景/人物上限硬修复：场景≤3 + 人物≤4.
+
+    2026-12-05 **退役**（未注册，见模块 docstring）。直接实例化仍按原逻辑报
+    violation，仅供历史单测；不要在新链路里挂它。
 
     severity=HARD: 违反触发 regen 反馈.
     """

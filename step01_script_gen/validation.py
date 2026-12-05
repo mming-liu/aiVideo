@@ -8053,8 +8053,10 @@ _REDGUO_DURATION_MIN = DURATION_MIN_SEC  # 保留 60s 下限（08-23 用户规�
 _REDGUO_DURATION_MAX = DURATION_MAX_SEC
 _REDGUO_SHOT_MIN = 0         # 取消镜数下限
 _REDGUO_SHOT_MAX = 0         # 取消镜数上限
-_REDGUO_SCENE_MAX = 3        # 保留：≤ 3 场景（与时长/镜数解耦的业务硬约束）
-_REDGUO_CHAR_MAX = 4         # 保留：≤ 4 人物
+# 2026-12-05 退役：`_REDGUO_SCENE_MAX`（≤3 场景）/ `_REDGUO_CHAR_MAX`（≤4 人物）/
+# `_REDGUO_CLOSING_WORDS`（末镜禁闭环词）三项平台专属判据已摘除——它们把「红果投放口径」
+# 当作品语义，逼模型合并原文里不同的场所、或用改名把人物压到 4 个，属于改写事实。
+# 本函数此后只保留**通用时长上下限**（总时长、单镜上限、末镜下限）。
 _REDGUO_LAST_SHOT_DURATION_MIN = 4.0
 # 08-23 用户规则：单镜时长不长于 8s（与 timecode.MAX_SHOT_DURATION 同值）
 def _redguo_shot_duration_max() -> float:
@@ -8065,14 +8067,7 @@ def _redguo_shot_duration_max() -> float:
     from step01_script_gen.timecode import active_shot_cap
     return float(active_shot_cap())
 
-# 末镜禁闭环词（与 prompts.py 规则 60 同步）
-_REDGUO_CLOSING_WORDS = (
-    "危机解除", "危险已过", "终于安全", "拥抱", "释然", "圆满",
-    "大结局", "从此幸福", "最终胜利", "夕阳下远去", "帷幕落下",
-    "一切结束", "完美收官", "安心入眠", "长舒一口气", "如释重负",
-    "握手言和", "和好如初", "阖家团圆", "凯旋归来", "圆满落幕",
-    "完美谢幕", "本集终",
-)
+# 末镜禁闭环词（与 prompts.py 规则 60 同步）——2026-12-05 随红果判据退役，词表不再使用。
 
 
 def _check_action_load(shots: list[dict] = None, hook: dict = None) -> dict:
@@ -8134,16 +8129,21 @@ def _check_action_load(shots: list[dict] = None, hook: dict = None) -> dict:
 
 
 def _check_redguo_standard(shots, characters=None):
-    """v6.38 红果 60-90s 短剧标准（08-22 起）.
+    """短剧 60-90s 标准的**通用时长判据**（08-22 起；2026-12-05 摘除平台专属项）.
 
-    7 子检查（全部 warning-only，violations 进 regen 反馈）：
+    保留（全部 warning-only，violations 进 regen 反馈）：
     ① 单集总时长 60-90s（超/低都报；只算正片分镜，钩子时长另算）
-    ② 镜头数 3-8 镜
-    ③ 场景数 ≤ 3 个
-    ④ 出镜人物 ≤ 4 人
-    ⑤ 末镜 lf_desc/prompt 无禁闭环词（本集不闭环）
     ⑥ 末镜 duration ≥ 4s
-    ⑦ 单镜 duration ≤ 8s（08-23 用户规则）
+    ⑦ 单镜 duration ≤ 单镜生效上限
+
+    已退役（2026-12-05）：③ 场景数 ≤ 3、④ 出镜人物 ≤ 4、⑤ 末镜禁闭环词，
+    以及 ⑦ 里「开篇 0-10s 禁空镜」那个分支。这些是**红果投放口径**而非作品语义，
+    留在判据里会逼模型把原文互不相通的地点并成一个场景、或靠改名把人物压到 4 个
+    （第 1 章实测：与 static_subject_frame_gap / offscreen_character_name_leak
+    互斥，整轮回滚、零改善）。空镜仍保留「时长过长」的中性建议，不再按开篇位置判。
+
+    `characters` 参数保留仅为兼容既有调用方（`collect_structured_issues` 仍传
+    `script["characters"]`）；人物数判据退役后本函数不再使用它。
     """
     warnings = []
     if not shots:
@@ -8192,75 +8192,13 @@ def _check_redguo_standard(shots, characters=None):
     # ② 镜头数（v6.43：取消镜数上下限检查，按动作密度自然拆分）
     # n_shots 仅作 log 记录，不再触发 warn。
 
-    # ③ 场景数
-    scenes = set()
-    for s in shots:
-        loc = (s.get("scene") or s.get("location") or "").strip()
-        if loc:
-            scenes.add(loc)
-    n_scenes = len(scenes)
-    if n_scenes > _REDGUO_SCENE_MAX:
-        warnings.append(
-            f"红果场景数 {n_scenes} > 3（超 {n_scenes - 3} 个）。"
-            f"选主场景（≥60% 镜头）+ 次场景 ≤ 1，支场景全砍。"
-        )
-
-    # ④ 人物数
-    char_set = set()
-    char_aliases = {}
-    if characters:
-        for c in characters:
-            ident = (c.get("identifier") or "").strip()
-            if not ident:
-                continue
-            char_set.add(ident)
-            aliases = [ident]
-            for f in (c.get("dynamic_features") or "", c.get("static_features") or ""):
-                for token in f.replace("，", " ").replace("。", " ").replace("、", " ").split():
-                    token = token.strip()
-                    if 1 <= len(token) <= 3 and all("一" <= ch <= "鿿" for ch in token):
-                        aliases.append(token)
-            char_aliases[ident] = list(set(aliases))
-
-    scan_text = " ".join(
-        (s.get("ff_desc") or "") + " " + (s.get("lf_desc") or "") + " " +
-        (s.get("motion_desc") or "") + " " + (s.get("prompt") or "") + " " +
-        (s.get("main_subject") or "")
-        for s in shots
-    )
-    chars_present = set()
-    for ident in char_set:
-        for a in char_aliases.get(ident, [ident]):
-            if a and a in scan_text:
-                chars_present.add(ident)
-                break
-    n_chars = len(chars_present)
-    if n_chars > _REDGUO_CHAR_MAX:
-        warnings.append(
-            f"红果人物数 {n_chars} > 4（超 {n_chars - 4} 人）。"
-            f"主角 + 主要对手 + 1-2 配角，支线人物全砍。"
-        )
-
-    # ⑤ 末镜禁闭环词
-    last_shot = shots[-1]
-    last_idx = last_shot.get("index", "?")
-    last_text = " ".join([
-        last_shot.get("lf_desc", "") or "",
-        last_shot.get("prompt", "") or "",
-        last_shot.get("motion_desc", "") or "",
-        last_shot.get("narration_segment", "") or "",
-    ])
-    for w in _REDGUO_CLOSING_WORDS:
-        if w in last_text:
-            warnings.append(
-                f"红果末镜（镜头{last_idx}）含闭环词「{w}」——"
-                f"本集必须不闭环（规则60）。改结尾为悬念："
-                f"主角新决策未执行 / 反派未反应 / 新威胁出现 / 关键信息揭露一半。"
-            )
-            break
+    # ③ 场景数 / ④ 人物数：2026-12-05 退役（红果平台上限，不是作品语义）
+    # ⑤ 末镜禁闭环词：2026-12-05 退役（同属平台叙事口径；末镜下限仍在 ⑥ 保留）
 
     # ⑥ 末镜时长保护（退化时长同样跳过——timecode/W6 会兜底到 ≥4s）
     if not degenerate_durations:
+        last_shot = shots[-1]
+        last_idx = last_shot.get("index", "?")
         last_dur = float(last_shot.get("duration", 0) or 0)
         if 0 < last_dur < _REDGUO_LAST_SHOT_DURATION_MIN:
             warnings.append(
@@ -8310,22 +8248,16 @@ def _check_redguo_standard(shots, characters=None):
             is_empty = any(h in ms for h in _EMPTY_SHOT_HINTS)
         if not is_empty:
             continue
-        # 开篇 0-10s 禁空镜（按本镜时间戳判断）
-        start_t = (s.get("timecode") or {}).get("start", 0) or 0
-        if start_t < 10 and dur > 2:
+        # 2026-12-05 退役：「开篇 0-10s 禁空镜」按投放位置判叙事结构，属平台口径，
+        # 已摘除（同一份稿换平台/换开场策略就会翻脸）。空镜只保留中性的**时长**建议。
+        if dur > 5:
             warnings.append(
-                f"红果空镜开篇禁（规则60.4）：镜头{idx}（{start_t:.1f}s 开始）"
-                f"main_subject={ms[:30]!r} 是空镜且 duration {dur:.1f}s —— "
-                f"开篇 0-10s 禁空镜，必须立刻换人物镜头。"
-            )
-        elif dur > 5:
-            warnings.append(
-                f"红果空镜超时长（规则60.4）：镜头{idx} main_subject={ms[:30]!r} "
-                f"空镜 duration {dur:.1f}s > 5s 红果硬上限——压到 2-4s 或改成人物镜头。"
+                f"空镜时长偏长（规则60.4）：镜头{idx} main_subject={ms[:30]!r} "
+                f"空镜 duration {dur:.1f}s > 5s——压到 2-4s 或改成人物镜头。"
             )
         elif dur > 4:
             warnings.append(
-                f"红果空镜超建议时长（规则60.4）：镜头{idx} 空镜 duration {dur:.1f}s > 4s "
+                f"空镜超建议时长（规则60.4）：镜头{idx} 空镜 duration {dur:.1f}s > 4s "
                 f"建议压到 2-4s。"
             )
 
