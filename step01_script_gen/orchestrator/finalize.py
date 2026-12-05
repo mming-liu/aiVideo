@@ -580,12 +580,33 @@ def _hook_max_sends() -> int:
 #: （只收「X向」方向性动词；「看着某人走来」里对象通常在场，不在此列）
 _GAZE_VERBS = ("射向", "看向", "望向", "瞥向", "指向", "转向", "扫向", "投向", "瞪向")
 
+#: 明确非在场/画外/否定/间接提及语境：命中时绝不将角色补入在场布局
+_OFFSCREEN_PRE_TOKENS = (
+    "不见", "没有", "未见", "未出现", "未曾出现", "未曾现身", "并未现身",
+    "空无一人", "离开", "离去", "消失", "并未", "未曾", "不在", "并无", "毫无",
+    "画外", "画面外", "画面之外", "镜外", "镜头外", "幕后",
+    "门外", "屋外", "窗外", "岸外", "墙外", "船外",
+    "传来", "响起", "传出", "只听", "听见", "听到", "听得", "闻得",
+    "想起", "想到", "回想", "回忆", "提及", "提到", "谈及", "谈起",
+    "提起", "说起", "议论", "寻思", "思念", "挂念", "打听", "听闻", "听说",
+    "呼唤", "寻找", "寻觅", "去寻", "找寻", "为了", "梦中", "心中", "脑海",
+)
+_OFFSCREEN_POST_TOKENS = (
+    "画外", "画面外", "画面之外", "镜外", "镜头外", "幕后",
+    "门外", "屋外", "窗外", "岸外", "墙外", "船外",
+    "未现身", "并未现身", "不在场", "未在场", "未上镜", "未入画",
+    "未出现", "没入水中", "潜入水中", "沉入水中", "消失在",
+)
+
 
 def _sync_missing_onscreen_layout_entries(script: dict) -> int:
-    """确定性补齐 ff/lf/kfs 中「描述明确在场、布局列表漏登记」的角色条目.
+    """确定性补齐 prompt/ff/lf/kfs 中「明确在场、布局完全漏登记」的已注册角色条目，并同步 char_layout.
 
-    只补结构化 layout，不改描述/台词；角色名来自本次输入 characters[].identifier。
-    否定语境（不见/没有/未出现/空无一人/离开/消失）不补。
+    严格口径：
+      - 只补顶层 `characters[].identifier` 已注册角色；
+      - 排除画外/否定/视线宾语/听觉或抽象提及等非在场语境（真正画外提及保留 leak 阻断）；
+      - 目标帧已存在该角色条目（含显式 `on_screen=false`）绝不覆盖；
+      - 补齐后同步 `char_layout`（通过 `_sync_char_layout_from_frame_layouts`）。
     """
     import copy as _copy
     import re as _re
@@ -595,32 +616,59 @@ def _sync_missing_onscreen_layout_entries(script: dict) -> int:
     if not names:
         return 0
 
+    _clause_sep = _re.compile(r"[，。；,;！？!?]")
+    _post_noun_re = _re.compile(
+        r"^(?:的?(?:声音|喊声|呼喊|笑声|哭声|脚步声|话音|话语|嘱托|名字|命令|吩咐|消息|下落|踪影|流言))"
+    )
+    _post_absent_re = _re.compile(
+        r"^(?:已|仍|早|已然|已经)?(?:离开|离去|消失|不在|不见|未出现|没入|潜入|退去|退下|退走)"
+    )
+
+    def _match_clauses(name: str, text: str):
+        for m in _re.finditer(_re.escape(name), text or ""):
+            c_start = 0
+            for sep in _clause_sep.finditer(text[:m.start()]):
+                c_start = sep.end()
+            sep_after = _clause_sep.search(text[m.end():])
+            c_end = m.end() + sep_after.start() if sep_after else len(text)
+            pre = text[c_start:m.start()]
+            post = text[m.end():c_end]
+            prefix = text[max(0, m.start() - 12):m.start()]
+            yield text[c_start:c_end], pre, post, prefix
+
     def _visible(name: str, text: str) -> bool:
         if not text:
             return False
-        for m in _re.finditer(_re.escape(name), text):
-            prefix = text[max(0, m.start() - 12):m.start()]
-            # 2026-11-10：画外音（「画外听香欲呼传来」）是**不在画面内**的声源，
-            # 旧写法把她补成 on_screen 布局条目（position 退化成「画面内」），
-            # 触发 multi_person_staging 视觉风险——重放已验收稿会新引入 blocking。
-            if any(neg in prefix for neg in ("不见", "没有", "未出现", "空无一人",
-                                             "离开", "消失", "并未", "不在",
-                                             "画外", "幕后")):
+        for _clause, pre, post, prefix in _match_clauses(name, text):
+            if any(neg in prefix or neg in pre for neg in _OFFSCREEN_PRE_TOKENS):
                 continue
-            # 2026-11-22（S14 M04 ch2 镜15）：视线/指向动作的**宾语**不是在场证据——
-            # 「目光射向画中偏左的刘旭」在近景里只说明看向谁；补成在场条目会凭空多出
-            # 一个人并借用别人的座位。同一分句内，人名前出现视线/指向动词即跳过。
-            _clause = _re.split(r"[，。；,;]", prefix)[-1]
-            if any(v in _clause for v in _GAZE_VERBS):
+            if pre.rstrip().endswith(("无", "非", "喊", "叫", "唤")):
+                continue
+            # 2026-11-22（S14 M04 ch2 镜15）：视线/指向动作的**宾语**不是在场证据
+            if any(v in pre for v in _GAZE_VERBS):
+                continue
+            if any(tok in post for tok in _OFFSCREEN_POST_TOKENS):
+                continue
+            _post_s = post.strip()
+            if _post_noun_re.match(_post_s) or _post_absent_re.match(_post_s):
                 continue
             return True
         return False
 
     def _position(name: str, text: str, fallback: str) -> str:
-        for token in ("画中偏左", "画中偏右", "画左", "画右", "画中",
-                      "船头", "船尾", "岸边", "水面", "前景", "背景",
-                      "左侧", "右侧"):
-            if token in text:
+        tokens = ("画中偏左", "画中偏右", "画左", "画右", "画中",
+                  "船头", "船尾", "船中", "岸边", "岸上", "水面", "前景", "背景",
+                  "左侧", "右侧")
+        for clause, pre, post, prefix in _match_clauses(name, text):
+            if any(neg in prefix or neg in pre for neg in _OFFSCREEN_PRE_TOKENS):
+                continue
+            if any(v in pre for v in _GAZE_VERBS):
+                continue
+            for token in tokens:
+                if token in clause:
+                    return token
+        for token in tokens:
+            if token in (text or ""):
                 return token
         return fallback or "画面内"
 
@@ -677,15 +725,20 @@ def _sync_missing_onscreen_layout_entries(script: dict) -> int:
         known = {str(e.get("name") or ""): e for e in all_entries if isinstance(e, dict)}
         known.update({str(e.get("name") or ""): e for e in prev_entries
                       if isinstance(e, dict) and e.get("name")})
-        frames = [("ff", str(shot.get("ff_desc") or "")),
-                  ("lf", str(shot.get("lf_desc") or ""))]
+        ff_desc = str(shot.get("ff_desc") or "")
+        lf_desc = str(shot.get("lf_desc") or "")
+        frames = [("ff", ff_desc), ("lf", lf_desc)]
         kfs = shot.get("keyframes") or []
         if not isinstance(layouts.get("kfs"), list):
             layouts["kfs"] = []
         kf_layouts = layouts["kfs"]
+        kf_descs: dict[int, str] = {}
         for i, kf in enumerate(kfs):
             if isinstance(kf, dict):
-                frames.append(("kfs[%d]" % i, str(kf.get("desc") or "")))
+                desc = str(kf.get("desc") or "")
+                kf_descs[i] = desc
+                frames.append(("kfs[%d]" % i, desc))
+        shot_added_names: set[str] = set()
         for fkey, text in frames:
             if not text:
                 continue
@@ -702,7 +755,7 @@ def _sync_missing_onscreen_layout_entries(script: dict) -> int:
                 if not isinstance(target, list):
                     target = []
                     layouts[fkey] = target
-            present = {str(e.get("name") or "") for e in target if isinstance(e, dict)}
+            present = {str(e.get("name") or "").strip() for e in target if isinstance(e, dict)}
             for name in names:
                 if name in present or not _visible(name, text):
                     continue
@@ -711,13 +764,95 @@ def _sync_missing_onscreen_layout_entries(script: dict) -> int:
                 entry.pop("_all_entries", None)
                 target.append(entry)
                 known[name] = entry
+                all_entries.append(entry)
+                entry["_all_entries"] = all_entries
+                shot_added_names.add(name)
                 added += 1
                 _mrt._logger.info("[FINALIZE] 自动补齐漏登记的在场角色布局条目: shot=%s frame=%s name=%s"
                              % (shot.get("index"), fkey, name))
+
+        # 镜头级 prompt 肯定在场但任何帧都未登记 on_screen=true 时，补入缺失帧
+        prompt_text = str(shot.get("prompt") or "")
+        if prompt_text:
+            on_screen_any = {
+                str(e.get("name") or "").strip()
+                for b in [layouts.get("ff"), layouts.get("lf"), *kf_layouts]
+                if isinstance(b, list)
+                for e in b if isinstance(e, dict) and e.get("on_screen", True)
+            }
+            for name in names:
+                if name in on_screen_any or not _visible(name, prompt_text):
+                    continue
+                prompt_buckets: list[tuple[str, str, list]] = []
+                for fkey, ftext in (("ff", ff_desc), ("lf", lf_desc)):
+                    b = layouts.get(fkey)
+                    if not isinstance(b, list):
+                        b = []
+                        layouts[fkey] = b
+                    prompt_buckets.append((fkey, ftext, b))
+                for i, b in enumerate(kf_layouts):
+                    if isinstance(b, list):
+                        prompt_buckets.append(("kfs[%d]" % i, kf_descs.get(i, ""), b))
+                for fkey, ftext, target in prompt_buckets:
+                    present = {str(e.get("name") or "").strip()
+                               for e in target if isinstance(e, dict)}
+                    if name in present:
+                        continue
+                    if ftext and name in ftext and not _visible(name, ftext):
+                        continue
+                    entry = _entry_for(name, prompt_text, known.get(name),
+                                       {"_all_entries": all_entries})
+                    entry.pop("_all_entries", None)
+                    target.append(entry)
+                    known[name] = entry
+                    all_entries.append(entry)
+                    entry["_all_entries"] = all_entries
+                    shot_added_names.add(name)
+                    added += 1
+                    _mrt._logger.info(
+                        "[FINALIZE] 自动补齐漏登记的在场角色布局条目（prompt）: "
+                        "shot=%s frame=%s name=%s" % (shot.get("index"), fkey, name))
+
+        # 本镜新补入 ff 与 lf 的角色若在既有 kfs 中仍缺登记（且无过渡/否定），同步补入 kfs 防三明治空洞
+        if shot_added_names and kf_layouts:
+            ff_on = {str(e.get("name") or "").strip()
+                     for e in (layouts.get("ff") or [])
+                     if isinstance(e, dict) and e.get("on_screen", True)}
+            lf_on = {str(e.get("name") or "").strip()
+                     for e in (layouts.get("lf") or [])
+                     if isinstance(e, dict) and e.get("on_screen", True)}
+            motion_blob = str(shot.get("motion_desc") or "")
+            from step01_script_gen.cross_field_checks import _SANDWICH_TRANSIT_WORDS
+            has_transit = any(w in motion_blob for w in _SANDWICH_TRANSIT_WORDS)
+            if not has_transit:
+                for name in sorted(shot_added_names & ff_on & lf_on):
+                    seed_entry = known.get(name)
+                    seed_text = ff_desc or lf_desc or prompt_text
+                    for i, target in enumerate(kf_layouts):
+                        if not isinstance(target, list):
+                            continue
+                        present = {str(e.get("name") or "").strip()
+                                   for e in target if isinstance(e, dict)}
+                        if name in present:
+                            continue
+                        ktext = kf_descs.get(i, "")
+                        if ktext and name in ktext and not _visible(name, ktext):
+                            continue
+                        entry = _entry_for(name, seed_text, seed_entry,
+                                           {"_all_entries": all_entries})
+                        entry.pop("_all_entries", None)
+                        target.append(entry)
+                        added += 1
+                        _mrt._logger.info(
+                            "[FINALIZE] 自动同步中间帧在场角色布局条目: "
+                            "shot=%s frame=kfs[%d] name=%s" % (shot.get("index"), i, name))
+
         for e in all_entries:
             if isinstance(e, dict):
                 e.pop("_all_entries", None)
         prev_entries = [e for e in (layouts.get("lf") or []) if isinstance(e, dict)]
+    if added:
+        _sync_char_layout_from_frame_layouts(script)
     return added
 
 
