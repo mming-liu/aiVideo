@@ -167,6 +167,29 @@ def _record_family_identity(rec: dict) -> tuple:
             str(rec.get("entity_id") or "").strip())
 
 
+def det_identities_for_g1(blocking_records, quality) -> set:
+    """G1 的确定性关闭依据身份集合（含 advisory 模式下确实运行过的 kf_* 检查）.
+
+    2026-12-05 精简方案 A-②：`kf_gate_mode == "advisory"` 时
+    `kf_segment_missing` / `kf_event_window_mismatch` / `kf_temporal_consistency`
+    被降级为 `advisory`，不进 `_quality_blocking_records`——但它们的「上一轮报出、
+    本轮干净」仍是独立于模型沉默的确定性证据。这里只额外纳入
+    `KF_CONSUMPTION_GATED_CODES`（检查器固定存在：`checker_failed=False` 时，
+    上一轮有记录、本轮无记录即「由报出转为干净」；从未报出则不在 prev 集合，
+    仍然不许关闭）。其余 advisory 记录（如 `stale_prior_handoff`）不参与。
+    """
+    q = quality or {}
+    recs = [r for r in (blocking_records or []) if isinstance(r, dict)]
+    if str(q.get("kf_gate_mode") or "") == "advisory":
+        from step01_script_gen.rule_registry import KF_CONSUMPTION_GATED_CODES
+        recs += [
+            r for r in (q.get("advisory") or [])
+            if isinstance(r, dict)
+            and str(r.get("code") or "") in KF_CONSUMPTION_GATED_CODES
+        ]
+    return {_record_family_identity(r) for r in recs}
+
+
 def _layout_entity_names(script: dict, issue) -> set:
     """该 issue 点名的镜头/帧里，`frame_layouts` 出现过的实体名集合."""
     shot = _issue_target_shot(script, issue)

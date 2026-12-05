@@ -724,8 +724,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         _now_ids_g1 = {
             _mrc._audit_issue_identity(_i)
             for _i in _mfa._audit_payload_to_issues(audit) if _mrt.is_blocking(_i)}
-        _now_det_families = {_mrc._record_family_identity(_r) for _r in _q_blocking
-                             if isinstance(_r, dict)}
+        _now_det_families = _mrc.det_identities_for_g1(_q_blocking, quality)
         _now_det_checked = not bool(quality.get("checker_failed"))
         _same_temp = (_prev_audit_temp == (audit.get("audit_temperature")
                                            if isinstance(audit, dict) else None))
@@ -859,8 +858,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         # G1 的独立关闭依据基线：本轮（修复前）确定性质量门的 blocking 身份，
         # 以及检查是否真的跑完。下一轮审计若对同一 (镜头, family) 沉默，
         # 只有"确定性检查由报出转为干净"才算有依据关闭。
-        _prev_det_families = {_mrc._record_family_identity(_r) for _r in _q_blocking
-                              if isinstance(_r, dict)}
+        _prev_det_families = _mrc.det_identities_for_g1(_q_blocking, quality)
         _prev_det_checked = not bool(quality.get("checker_failed"))
         if _attempt >= _msc.STEP01_AUDIT_REPAIR_MAX_ROUNDS:
             summary["detail"] = (
