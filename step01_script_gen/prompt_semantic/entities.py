@@ -14,7 +14,7 @@
 """
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from typing import Optional, Tuple
 
 
@@ -32,7 +32,8 @@ class Character:
 
     与 character_bank 的字段对应：
       - static_features: 脸型/五官/身段（不随镜次变）
-      - dynamic_features: 服装/发型/当前状态（随镜次变）
+      - dynamic_features: 本章常服基线与常规发饰（**跨镜不变**；单镜瞬态/伤口/手持道具
+        不进这里，由 pose / holding / hair_state / states 表达——它是全章前缀）
     """
     name: str
     static_features: str = ""           # 脸型/五官

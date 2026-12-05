@@ -165,8 +165,8 @@ stage 枚举：pre / approach / climax / react / exit / after
     {"position_pct": 80, "beat_summary": "Xia Xun throws evidence, Ji Gang reacts, situation reverses", "has_dialogue": true, "intensity": "high"}
   ],
   "characters": [
-    {"identifier": "角色甲", "static_features": "白衣书生, 二十出头, 腰悬长剑", "dynamic_features": "质问群臣"},
-    {"identifier": "纣王", "static_features": "黑袍金冠, 不惑之年, 怒目", "dynamic_features": "怒喝回击"}
+    {"identifier": "角色甲", "static_features": "白衣书生, 二十出头, 腰悬长剑", "dynamic_features": "月白长衫, 青玉发冠"},
+    {"identifier": "纣王", "static_features": "黑袍金冠, 不惑之年, 怒目", "dynamic_features": "玄黑衮服, 宽袖金纹"}
   ],
   "shots": [
     {
@@ -208,8 +208,8 @@ stage 枚举：pre / approach / climax / react / exit / after
   "title": "袭击者自墙后暴起一击",
   "shot_count": 12,
   "characters": [
-    {"identifier": "袭击者", "static_features": "黑衣蒙面, 身形精瘦", "dynamic_features": "自暗处暴起一击"},
-    {"identifier": "角色甲", "static_features": "白衣书生, 二十出头, 腰悬长剑", "dynamic_features": "仰卧被刺"}
+    {"identifier": "袭击者", "static_features": "黑衣蒙面, 身形精瘦", "dynamic_features": "紧身夜行衣, 束腕护臂"},
+    {"identifier": "角色甲", "static_features": "白衣书生, 二十出头, 腰悬长剑", "dynamic_features": "月白长衫, 青玉发冠"}
   ],
   "shots": [
     {

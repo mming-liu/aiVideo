@@ -631,9 +631,14 @@ def prepare(answer, novel, ids=None):
 def _row_view(r):
     if not r.get("editable"):
         return {"id": r["id"], "kind": r["kind"], "speaker": r["speaker"], "sec": r["sec"],
-                "locked": True}
-    return {k: r[k] for k in ("id", "kind", "speaker", "text", "han", "sec", "single_sec",
+                "locked": True, "policy": "锁定项：不可改写，也不可删除"}
+    view = {k: r[k] for k in ("id", "kind", "speaker", "text", "han", "sec", "single_sec",
                               "claims", "replacements", "deletable")}
+    # E4：`deletable=false` 原先只是一个裸布尔，模型读不出「这意味着绝不能删」；
+    # 显式给一条 policy，说明唯一合法动作是从本条 replacements 里逐字复制一条替换。
+    if not r.get("deletable"):
+        view["policy"] = "禁删项（deletable=false）：只能从本条 replacements 里逐字复制一条替换，禁止用空串删除"
+    return view
 
 
 def hard_reduction_lines(ctx) -> list:
@@ -673,7 +678,9 @@ def prompt(ctx):
     head = ("【本轮硬减量】" + "；".join(hard) + "。\n") if hard else ""
     return (head + "基于当前稿，只提交 edits（id 和新 text），不要重抄整稿；未点名的字段保持原样。"
             "替换必须从该条 replacements 里逐字选一条，保持原说话人、语意、事实与节拍；"
-            "仅 deletable=true 的条目可用空串删除；不得新增声音或删节拍。"
+            "仅 deletable=true 的条目可用空串删除；deletable=false 是禁删项——"
+            "只能从它自己的 replacements 里逐字复制一条替换，空串删除会被直接拒收；"
+            "不得新增声音或删节拍。"
             + (f"必须处理的超限条目：{'、'.join(must)}。" if must else "")
             + "若某条在 replacements 里确实没有能保住其 claims 的选项，把它写进 unfixable 并说明缺了哪层内容，"
             "其余条目照常修订；unfixable 不能代替可做的修订。"
@@ -719,8 +726,13 @@ def apply(answer, ctx, response):
         r = by_id[uid]
         if not r["editable"]:
             raise ValueError(f"{uid} 已锁定")
-        if (text and text not in r["replacements"]) or (not text and not r["deletable"]):
-            raise ValueError(f"{uid} 不允许此替换或删除")
+        # E4：把「不可删」与「替换词不在候选里」拆成两类报错——原先把两种情况挤在
+        # 同一句 `不允许此替换或删除` 里，重试轮拿不到可执行的修正方向，只能盲猜
+        # （第 2 章 D12 连错两次的成因）。禁止用空串删除时必须点名 deletable=false。
+        if not text and not r["deletable"]:
+            raise ValueError(f"{uid} 不可删除（deletable=false）")
+        if text and text not in r["replacements"]:
+            raise ValueError(f"{uid} 替换文本不在 replacements 候选列表内")
         beat = result["events"][r["event"]]["beats"][r["beat"]]
         beat["voice_text"] = text
         if not text:

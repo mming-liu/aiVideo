@@ -37,7 +37,7 @@ CHARACTER_EXTRACTION_PROMPT = """
       "gender": "male 或 female，表示性别",
       "age_range": "young(青年) / middle(中年) / old(老年)，表示大致年龄段",
       "static_features": "外貌、体型等不变特征（如：剑眉星目，黑发束冠，身姿挺拔）",
-      "dynamic_features": "本场景服装、配饰等可变特征（如：玄色劲装，束发木簪）",
+      "dynamic_features": "本章常服基线与常规发饰（如：玄色劲装，束发木簪）",
       "is_visible": true,
       "is_new": true
     }}
@@ -50,7 +50,8 @@ CHARACTER_EXTRACTION_PROMPT = """
 - gender: 根据外貌/声音/名字判断性别，male=男性，female=女性
 - age_range: 根据外貌描述/身份判断年龄段，young=青年(20-35岁)，middle=中年(36-55岁)，old=老年(56岁以上)
 - static_features 描述脸型、五官、发式、体型等不随场景变化的特征
-- dynamic_features 描述服装、配饰、手持物品等随场景变化的特征
+- dynamic_features 只写**本章常服基线与常规发饰**；严禁写入单镜瞬态（赤足/赤着双脚/衣襟敞开/袒腹/披头散发/满脸血点/浑身湿透）、伤口、手持道具或动作——它是拼进全章每个镜头的角色前缀，写进去等于让每个镜头都长成这样
+  瞬态与动作改由各镜 prompt / frame_layouts.*.states 局部表达（伤口、手持物、当前姿态都属于镜头层）
 - 描述要具体可视化：不要用"英俊"，要写"剑眉星目、"
 - **static_features 必须包含「脸型」描述，按角色气质选具体人类五官词（跨章锁脸防变脸）**
   ⚠️ 禁止任何「X系脸」动物比喻词（鹿系脸/猫系脸/狐系脸/天鹅脸/犬系脸）——会诱导图片模型画出兽耳兽脸。

@@ -542,7 +542,9 @@ def test_trim_deletes_optional_voice_and_keeps_must_keep(_small_band):
 def test_trim_refuses_deleting_must_keep_voice(_small_band):
     ctx = vr.prepare(_answer_t(), NOVEL_T)
     must = next(r for r in ctx["rows"] if r["text"] == T_LINES[0])
-    with pytest.raises(ValueError, match="不允许"):
+    # E4：禁删项现在给的是**精确**报错（原先与"替换词不在候选里"共用一句
+    # 「不允许此替换或删除」，重试轮拿不到修正方向）
+    with pytest.raises(ValueError, match="不可删除"):
         vr.apply(_answer_t(), ctx, {"edits": [{"id": must["id"], "text": ""}]})
 
 
@@ -725,7 +727,7 @@ def test_cross_speaker_evidence_is_not_a_replacement_source():
     assert ctx["scope"] == "replace"
     (row,) = [r for r in ctx["rows"] if r["editable"]]
     assert all("药铺" not in t for t in row["replacements"]), row["replacements"]
-    with pytest.raises(ValueError, match="不允许"):
+    with pytest.raises(ValueError, match="不在 replacements"):
         vr.apply(_answer_x(), ctx, {"edits": [{"id": row["id"], "text": OTHER_X}]})
 
 
