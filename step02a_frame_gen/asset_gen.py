@@ -530,7 +530,7 @@ async def gen_style_anchor_only(scene_prompt: "str | None" = None, *, plan_only:
     from datetime import datetime
     from shutil import copytree, ignore_patterns
     from shared.character_bank import StyleBank, current_video_style
-    from shared.paths import style_bank_dir
+    from shared.paths import backup_dir, style_bank_dir
     from shared.vimax_adapters import ImageGeneratorAiVideoAdapter
 
     prompt_base = (scene_prompt or STYLE_ANCHOR_DEFAULT_PROMPT).strip()
@@ -545,7 +545,8 @@ async def gen_style_anchor_only(scene_prompt: "str | None" = None, *, plan_only:
     bank.load(read_only=True)
     ts = datetime.now().strftime("%Y%m%dT%H%M%S")
     candidate = sdir / "_candidates" / f"style_anchor_{video_style}_{ts}.png"
-    backup = sdir.parent / f"_backup_style_bank_{ts}"
+    # 旧库备份落区 B `_work/backups/`（不允许写进同步的小说目录 `global/` 内部）。
+    backup = backup_dir("style_bank")
     full_prompt = f"{prompt_base}。{_STYLE_ANCHOR_EMPTY_SUFFIX}"
     report = {
         "schema": "step02a.style_anchor_only/1",
@@ -579,7 +580,7 @@ async def gen_style_anchor_only(scene_prompt: "str | None" = None, *, plan_only:
 
     # 3) 备份旧风格库（仅复制，不删除），再清空纪元并锁定新锚点
     if sdir.exists():
-        copytree(sdir, backup, ignore=ignore_patterns("_candidates", "_backup_style_bank_*"))
+        copytree(sdir, backup, ignore=ignore_patterns("_candidates"))
     bank.load()
     bank.reset_anchor()
     chapter = int(os.getenv("NOVEL_CHAPTER", "1") or "1")

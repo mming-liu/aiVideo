@@ -598,15 +598,21 @@ def audition_dir(voice_id: str | None = None) -> Path:
     return base / _validate_work_segment(voice_id, "voice_id")
 
 
-def backup_dir(tag: str, *, timestamp: str | None = None) -> Path:
-    """隔离备份目录单源：``output/_work/backups/<YYYYMMDD_HHMMSS>_<tag>``."""
+def backup_dir(tag: str, *, timestamp: str | None = None,
+               base: "Path | str | None" = None) -> Path:
+    """隔离备份目录单源：``<OUTPUT_BASE>/_work/backups/<YYYYMMDD_HHMMSS>_<tag>``.
+
+    `base` 用于显式给定输出根的工具（如按 ``--global-dir`` 操作显式 ``output``
+    目录的迁移工具）：缺省读进程生效的 ``OUTPUT_BASE``；备份永远落在该根下的
+    区 B ``_work/backups/``，不得写进同步的小说目录内部。
+    """
     safe_tag = _validate_work_segment(tag, "tag")
     ts = (
         _validate_work_segment(timestamp, "timestamp")
         if timestamp is not None
         else _dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     )
-    return work_root() / "backups" / f"{ts}_{safe_tag}"
+    return work_root(base) / "backups" / f"{ts}_{safe_tag}"
 
 
 def candidate_dir(exp_id: str, chapter: int | None = None, book: int | None = None) -> Path:

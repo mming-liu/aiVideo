@@ -74,6 +74,7 @@ from shared.character_bank import (  # noqa: E402
 )
 from shared.assets_bank import PropAssetsBank, SceneAssetsBank, image_style_record  # noqa: E402
 from shared.json_io import atomic_dump_json  # noqa: E402
+from shared.paths import backup_dir  # noqa: E402
 
 SCHEMA = "asset_style_migration/1"
 SCENE_PROP_SCAN_SCHEMA = "scene_prop_style_scan/1"
@@ -769,9 +770,16 @@ def _promote_bank(candidate_root: str | Path, global_dir: str | Path, *, confirm
     if sha256_file(formal_file) != declared:
         raise MigrationError("formal_changed", f"正式{label}库自声明后已变化，拒绝覆盖")
     stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
-    backup_dir = formal_file.parent / "_migration_backup" / stamp
-    backup_dir.mkdir(parents=True, exist_ok=False)
-    backup_file = backup_dir / formal_file.name
+    # 旧正式库备份落区 B `_work/backups/`，不得写进同步的小说目录内部。
+    # 布局约定：--global-dir 形如 ``<OUTPUT_BASE>/<NOVEL>/global``，祖父即输出根。
+    global_root = Path(global_dir).expanduser().resolve()
+    if global_root.name != "global" or len(global_root.parents) < 2:
+        raise MigrationError(
+            "formal_mismatch",
+            f"--global-dir 必须是 <OUTPUT_BASE>/<NOVEL>/global: {global_root}")
+    backup_root = backup_dir("migration_%s" % bank_dirname, base=global_root.parents[1])
+    backup_root.mkdir(parents=True, exist_ok=False)
+    backup_file = backup_root / formal_file.name
     shutil.copyfile(formal_file, backup_file)
     if sha256_file(backup_file) != declared:
         raise MigrationError("backup_failed", "备份摘要与声明不符，未写入正式库")
@@ -794,7 +802,7 @@ def _promote_bank(candidate_root: str | Path, global_dir: str | Path, *, confirm
               "candidate_root": str(cand), "formal_file": str(formal_file),
               "backup_file": str(backup_file), "before_sha256": declared,
               "after_sha256": recorded}
-    atomic_dump_json(backup_dir / "promotion_receipt.json", result, ensure_ascii=False, indent=2)
+    atomic_dump_json(backup_root / "promotion_receipt.json", result, ensure_ascii=False, indent=2)
     return result
 
 

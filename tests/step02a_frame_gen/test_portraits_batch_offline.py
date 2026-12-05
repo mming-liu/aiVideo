@@ -185,9 +185,12 @@ def _bank_json(bank_dir: Path) -> dict:
     return json.loads((bank_dir / "characters_bank.json").read_text(encoding="utf-8"))
 
 
-def _backups(portrait_dir: Path) -> list[str]:
-    backup = portrait_dir / "legacy_backup"
-    return sorted(p.name for p in backup.iterdir()) if backup.is_dir() else []
+def _backups(out_root: Path, name: str) -> list[str]:
+    """旧图备份清册：区 B `<OUTPUT_BASE>/_work/backups/<ts>_legacy_portrait/` 下按角色名筛选."""
+    root = out_root / "_work" / "backups"
+    if not root.is_dir():
+        return []
+    return sorted(p.name for p in root.glob("*/%s__*" % name))
 
 
 # ---------------------------------------------------------------------------
@@ -222,9 +225,9 @@ def test_legacy_characters_are_regenerated_and_stamped_character_untouched(
         for v in VIEWS:
             assert recs[v]["video_style"] == "gufeng"
             assert _sha(bank_dir / name / ("%s.png" % v)) != legacy[name][v], "旧图必须被替换"
-        assert len(_backups(bank_dir / name)) == 4, "旧图移入 legacy_backup，不删除"
+        assert len(_backups(env, name)) == 4, "旧图移入区 B _work/backups，不删除"
     assert {v: _sha(bank_dir / "角色甲" / ("%s.png" % v)) for v in VIEWS} == before_yang
-    assert _backups(bank_dir / "角色甲") == []
+    assert _backups(env, "角色甲") == []
     assert not (bank_dir / "角色甲" / "base.new.png").exists()
 
 
@@ -243,7 +246,7 @@ def test_only_missing_views_are_generated_when_base_is_usable(env, tmp_path, mon
     assert {v: _sha(bank_dir / "角色甲" / ("%s.png" % v)) for v in ("base", "side")} == before
     recs = _bank_json(bank_dir)["characters"]["角色甲"]["portraits"]
     assert sorted(v for v in recs if v in VIEWS) == sorted(VIEWS)
-    assert _backups(bank_dir / "角色甲") == [], "可用视图不得被移动或替换"
+    assert _backups(env, "角色甲") == [], "可用视图不得被移动或替换"
 
 
 # ---------------------------------------------------------------------------

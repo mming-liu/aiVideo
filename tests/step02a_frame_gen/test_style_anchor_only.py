@@ -43,12 +43,14 @@ def style_root(tmp_path, monkeypatch):
         "meta": {"style_stamp": {"video_style": "gufeng", "asset_contract_version": 2}},
     }, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr("shared.paths.style_bank_dir", lambda *a, **k: sbank)
+    # 旧库备份固定落区 B `<OUTPUT_BASE>/_work/backups/`，不在同步的小说目录内部。
+    monkeypatch.setenv("OUTPUT_BASE", str(tmp_path))
     monkeypatch.setenv("VIDEO_STYLE", "anime")
     _StubAdapter.calls.clear()
     return sbank
 
 
-def test_plan_only_reports_one_post_and_touches_nothing(style_root, monkeypatch):
+def test_plan_only_reports_one_post_and_touches_nothing(style_root, tmp_path, monkeypatch):
     monkeypatch.setattr(va, "ImageGeneratorAiVideoAdapter",
                         lambda **_k: pytest.fail("plan-only 不得构造生图适配器"))
     before = (style_root / "style_bank.json").read_bytes()
@@ -57,10 +59,10 @@ def test_plan_only_reports_one_post_and_touches_nothing(style_root, monkeypatch)
     assert rep["plan_only"] is True
     assert rep["current_anchor"]["video_style"] == "gufeng"
     assert (style_root / "style_bank.json").read_bytes() == before
-    assert not any(p.name.startswith("_backup_style_bank_") for p in style_root.parent.iterdir())
+    assert not (tmp_path / "_work" / "backups").exists()
 
 
-def test_success_backs_up_old_bank_and_locks_empty_scene(style_root, monkeypatch):
+def test_success_backs_up_old_bank_and_locks_empty_scene(style_root, tmp_path, monkeypatch):
     monkeypatch.setattr(va, "ImageGeneratorAiVideoAdapter", _StubAdapter)
 
     async def _qc_clean(*_a, **_k):
@@ -78,14 +80,14 @@ def test_success_backs_up_old_bank_and_locks_empty_scene(style_root, monkeypatch
     assert bank._data["allow_characters"] is False
     assert bank._data["video_style"] == "anime"
     assert bank._data["meta"]["style_stamp"]["video_style"] == "anime"  # 纪元已换，不沿用 gufeng
-    backups = list(style_root.parent.glob("_backup_style_bank_*"))
+    backups = list((tmp_path / "_work" / "backups").glob("*_style_bank"))
     assert len(backups) == 1
     old = json.loads((backups[0] / "style_bank.json").read_text(encoding="utf-8"))
     assert old["video_style"] == "gufeng"                 # 旧库完整保留在备份中
     assert rep["anchor"]["video_style"] == "anime"
 
 
-def test_qc_critical_rejects_and_keeps_original_bank(style_root, monkeypatch):
+def test_qc_critical_rejects_and_keeps_original_bank(style_root, tmp_path, monkeypatch):
     monkeypatch.setattr(va, "ImageGeneratorAiVideoAdapter", _StubAdapter)
 
     async def _qc_person(*_a, **_k):
@@ -99,7 +101,7 @@ def test_qc_critical_rejects_and_keeps_original_bank(style_root, monkeypatch):
     assert len(_StubAdapter.calls) == 1                   # 请求已发出，但结果被拒收
     assert (style_root / "style_bank.json").read_bytes() == before
     assert (style_root / "style_anchor.png").read_bytes() == anchor_before
-    assert not list(style_root.parent.glob("_backup_style_bank_*"))
+    assert not list((tmp_path / "_work" / "backups").glob("*_style_bank"))
 
 
 def test_empty_prompt_is_rejected_before_any_request(style_root, monkeypatch):

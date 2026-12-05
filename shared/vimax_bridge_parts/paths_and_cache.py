@@ -29,6 +29,7 @@ from shared.paths import (
     FIRST_FRAME_FILENAME,
     LAST_FRAME_FILENAME,
     KEYFRAME_FILENAME_FMT,
+    backup_dir,
 )
 import hashlib
 from shared.style_prefix import (style_prefix_for_canvas, frame_canvas_ratio, sanitize_prompt,
@@ -149,12 +150,14 @@ def _save_portrait_output(img_out, path: Path) -> bool:
 
 
 def _install_portrait(new_path: Path, final_path: Path) -> None:
-    """用新生成的图替换正式视图。旧图先移入 legacy_backup/（不删除），再原子替换."""
+    """用新生成的图替换正式视图。旧图先移入区 B `_work/backups/`（不删除），再原子替换."""
     if final_path.exists():
-        backup_dir = final_path.parent / "legacy_backup"
-        backup_dir.mkdir(parents=True, exist_ok=True)
-        os.replace(final_path, backup_dir / (
-            "%s.%d%s" % (final_path.stem, time.time_ns(), final_path.suffix)))
+        legacy = backup_dir("legacy_portrait")
+        legacy.mkdir(parents=True, exist_ok=True)
+        # 文件名保留角色/视图身份，避免同一时间戳目录内重名覆盖。
+        os.replace(final_path, legacy / (
+            "%s__%s.%d%s" % (final_path.parent.name, final_path.stem,
+                             time.time_ns(), final_path.suffix)))
     os.replace(new_path, final_path)
 
 
@@ -169,7 +172,7 @@ async def _generate_missing_portraits(
     判据与 `--plan-only` 预演共用 `_usable_portrait_views`：
     - 当前画风下可用的视图原样保留，不重画、不改盖章；
     - 缺失、未盖章（legacy_unstamped）或画风不符（style_mismatch）的视图重新生成，
-      旧图移入 `portrait_dir/legacy_backup/`，不删除；
+      旧图移入区 B `_work/backups/`（不删除，可逆），不写进同步的小说目录内部；
     - 基础图需要重生成时，侧/背/面一并按新基础图重做（同源身份）；
     - 单视图失败只影响该视图：未生成的旧图不会被登记进库。
     返回 ViMax 兼容的 character_portraits_registry（只含当前可用视图）。

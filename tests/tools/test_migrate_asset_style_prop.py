@@ -22,7 +22,8 @@ def _sha(path: Path) -> str:
 
 def _setup(tmp_path: Path, *, entry_extra: dict | None = None) -> dict:
     """临时全局目录：角色库（空）+ 道具库（一件道具，无画风标记）+ 道具图片。"""
-    g = tmp_path / "global"
+    # 生产布局：--global-dir 形如 <OUTPUT_BASE>/<NOVEL>/global，备份落 <OUTPUT_BASE>/_work/backups。
+    g = tmp_path / "out" / "匿名小说" / "global"
     cb = g / "characters_bank"
     cb.mkdir(parents=True)
     (cb / "characters_bank.json").write_text(json.dumps(
@@ -135,9 +136,14 @@ def test_promote_writes_formal_with_backup_positive(tmp_path):
     result = mas.promote_prop_candidate(cand, paths["global"], confirm=True)
     entry = json.loads(paths["pb"].read_text(encoding="utf-8"))["props"]["道甲"]
     assert entry["image_video_style"] == "gufeng"
-    assert Path(result["backup_file"]).is_file()
-    assert _sha(Path(result["backup_file"])) == before
-    assert (Path(result["backup_file"]).parent / "promotion_receipt.json").is_file()
+    backup_file = Path(result["backup_file"])
+    assert backup_file.is_file()
+    assert _sha(backup_file) == before
+    assert (backup_file.parent / "promotion_receipt.json").is_file()
+    # 备份必须落区 B _work/backups/，不得写进同步的小说目录内部。
+    assert backup_file.parents[1] == tmp_path / "out" / "_work" / "backups"
+    assert backup_file.parent.name.endswith("_migration_props_bank")
+    assert not list(paths["global"].rglob("_migration_backup"))
 
 
 def test_promote_requires_explicit_confirmation_negative(tmp_path):

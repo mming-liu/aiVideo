@@ -29,6 +29,11 @@ def test_work_root_and_subpaths_respect_output_base_and_novel(monkeypatch, tmp_p
     assert paths.backup_dir("fp_upgrade", timestamp="20261204_090000") == (
         out_base / "_work" / "backups" / "20261204_090000_fp_upgrade"
     )
+    # 显式输出根（按 --global-dir 操作显式 output 的工具）：备份仍落该根的区 B。
+    assert paths.backup_dir("migration_props_bank", timestamp="20261204_090000",
+                            base=tmp_path / "other_out") == (
+        tmp_path / "other_out" / "_work" / "backups" / "20261204_090000_migration_props_bank"
+    )
     assert paths.candidate_dir("exp01", chapter=5, book=2) == (
         out_base / "_work" / "candidates" / "测试书目A" / "part_02_第二部" / "chapter_005" / "exp01"
     )
