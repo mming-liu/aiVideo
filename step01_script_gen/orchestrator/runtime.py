@@ -508,6 +508,17 @@ def _constraint_stats() -> dict:
     return drain_constraint_stats()
 
 
+def _runtime_path(filename: str):
+    """运行态高频件落点（与 `CHAPTER_DIR` 同源，判据见 `shared.paths.chapter_runtime_dir_at`）.
+
+    放进本模块而不是 `main.py`：`main.py` 有 1500 行硬上限（
+    `test_main_py_is_slim_once_every_module_is_present`），且这里持有被测试打桩的
+    `CHAPTER_DIR`，路径判定必须跟着**注入后的**章目录走，不能回读 env。
+    """
+    from shared.paths import chapter_runtime_dir_at
+    return chapter_runtime_dir_at(CHAPTER_DIR) / filename
+
+
 def _metrics_dump(path) -> None:
     """Persist structured call/time/repair metrics without affecting the run.
 

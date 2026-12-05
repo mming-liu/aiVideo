@@ -79,7 +79,9 @@ class CheckpointError(RuntimeError):
 
 
 def _snap_dir(chapter_dir) -> Path:
-    return Path(chapter_dir) / "snapshots"
+    """检查点目录单源：``shared.paths.snapshots_dir_for``（运行态开关开时分流到区 B）."""
+    from shared.paths import snapshots_dir_for
+    return snapshots_dir_for(chapter_dir)
 
 
 def checkpoint_path(chapter_dir, stage: str, *, round_no: int | None = None) -> Path:

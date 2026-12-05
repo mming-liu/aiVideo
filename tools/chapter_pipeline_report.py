@@ -78,13 +78,15 @@ def _count_files(path: Path, pattern: str) -> int:
 # 各阶段采集
 # ---------------------------------------------------------------------------
 def _step01(ch: Path, warnings: list[str]) -> dict:
+    from shared.paths import chapter_runtime_resolve_at as _rt
+
     script = _load_json(ch / "script_result.json", warnings)
     quality = _load_json(ch / "step01_quality.json", warnings)
     commit = _load_json(ch / "step01_commit.json", warnings)
-    timing = _load_json(ch / "step01_timing.json", warnings)
-    metrics = _load_json(ch / "step01_metrics.json", warnings)
-    repair_rounds = _load_json(ch / "step01_repair_rounds.json", warnings)
-    calls = _read_jsonl(ch / "step01_calls.jsonl", warnings)
+    timing = _load_json(_rt(ch, "step01_timing.json"), warnings)
+    metrics = _load_json(_rt(ch, "step01_metrics.json"), warnings)
+    repair_rounds = _load_json(_rt(ch, "step01_repair_rounds.json"), warnings)
+    calls = _read_jsonl(_rt(ch, "step01_calls.jsonl"), warnings)
 
     if script is None and quality is None:
         return {"status": "not_run"}

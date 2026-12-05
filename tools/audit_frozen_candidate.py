@@ -379,10 +379,12 @@ def _prepare_run_layout(chapter_dir: Path) -> "tuple[dict, str]":
     直接进入提交函数会绕过这些初始化，只设 `TEXT_CALL_LEDGER` 环境变量并不等于
     配置了模块内台账路径。这里显式补上，且在**任何发送之前**失败即停。
     """
+    from shared.paths import chapter_runtime_dir_at as _rt_dir, snapshots_dir_for as _snap_dir
+    _rt = _rt_dir(chapter_dir)
     dirs = {
-        "chapter": chapter_dir,
-        "call_bodies": chapter_dir / "step01_call_bodies",
-        "snapshots": chapter_dir / "snapshots",
+        "chapter": _rt,
+        "call_bodies": _rt / "step01_call_bodies",
+        "snapshots": _snap_dir(chapter_dir),
     }
     try:
         for directory in dirs.values():
@@ -397,7 +399,7 @@ def _prepare_run_layout(chapter_dir: Path) -> "tuple[dict, str]":
         except OSError as exc:
             return {}, f"{label} 目录不可写（发送前停止）: {directory}: {exc}"
     from shared.call_ledger import set_ledger_path
-    ledger = chapter_dir / "step01_calls.jsonl"
+    ledger = _rt / "step01_calls.jsonl"
     try:
         set_ledger_path(ledger)
         # 环境变量与模块内路径必须指向同一文件，避免下游读到另一份空台账。
@@ -456,7 +458,8 @@ def _collect_evidence(chapter_dir: Path, ledger: Path, revision: str, *,
     elif rows:
         problems.append("声明未发送但调用台账已有行（证据自相矛盾）")
 
-    rounds_path = chapter_dir / "step01_audit_rounds.json"
+    from shared.paths import chapter_runtime_resolve_at as _rt_resolve
+    rounds_path = _rt_resolve(chapter_dir, "step01_audit_rounds.json")
     rounds: list = []
     if rounds_path.is_file():
         try:
