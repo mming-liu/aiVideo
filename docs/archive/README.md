@@ -42,3 +42,16 @@
 ## 4. 早前已归档条目（48 项，保留原位）
 
 `agent-role-and-work-boundary-2026-09-25.md`、`aivideo_governance_plan.md`、`awesome-seedance-comparison-adoption-plan-2026-09-22.md`、`awesome-seedance-non-step01-adoption-plan-2026-09-23.md`、`claude-md-rule3-autonomy-and-archive-2026-09-25.md`、`claude-md-stage-authorization-2026-09-25.md`、`code-review-2026-08-06.md`、`code-review-2026-08-14.md`、`codex-claude-role-split-2026-09-25.md`、`skill_character_asset.txt`、`skill_spy.txt`、`step01-and-awesome-seedance-master-plan-2026-09-23.md`、`step01-audit-parse-failed-attribution-2026-09-26.md`、`step01-audit-payload-fixture-and-identity-rerun-2026-09-25.md`、`step01-badres-diag-2026-10-22.md`、`step01-contract-positioning-and-replan-semantics-2026-09-25.md`、`step01-convergence-fixes-2026-09-22.md`、`step01-convergence-fixes-review-2026-09-22.md`、`step01-dramaskills-mapping-audit-2026-09-26.md`、`step01-execution-contract-and-replan-scope-2026-09-25.md`、`step01-failure-analysis-2026-10-22.md`、`step01-grading-inventory-2026-09-26.md`、`step01-handoff-2026-10-21.md`、`step01-handoff-2026-10-22-deepseek.md`、`step01-narrow-auth-and-bestguard-guard-2026-09-25.md`、`step01-pending-work-2026-09-26.md`、`step01-plan-boundary-closure-2026-09-25.md`、`step01-plan-feasibility-gate-2026-09-25.md`、`step01-plan-infeasibility-baseline-2026-09-25.md`、`step01-plan-reselection-and-cross-model-anchor-2026-09-25.md`、`step01-prop-anchor-prompt-experiment-verdict-2026-09-25.md`、`step01-prop-anchor-prompt-wiring-2026-09-25.md`、`step01-prop-anchor-switch-and-scope-halt-2026-09-25.md`、`step01-prop-state-cause-vs-release-and-advisory-defense-2026-09-25.md`、`step01-prop-state-timing-and-readonly-diff-2026-09-25.md`、`step01-r1prime-2026-10-21.md`、`step01-regression-delivery-boundary-2026-09-25.md`、`step01-repair-truncation-and-call-failure-observability-2026-09-25.md`、`step01-scoped-content-repair-plan-2026-10-22.md`、`step01-selection-ledger-identity-boundary-2026-09-25.md`、`step01-temporal-contract-and-quality-gate-plan-2026-09-27.md`、`step01-temporal-writers-audit-2026-09-19.md`、`step01-temporal-writers-implementation-review-2026-09-19.md`、`step01-temporal-writers-postrun-review-2026-09-21.md`、`step01-temporal-writers-rereview-2026-09-20.md`、`step01-verification-baseline-2026-10-17.md`、`sunny-kindling-wilkinson.md`、`video-voice-eval-keep-1.md`。
+
+## 5. AI 工具退役归档（2026-12-05，2 份 Git 跟踪）
+
+ZCode 与 OpenCode 已于 2026-12-05 从本机卸载，其在项目内遗留的目录按「工具痕迹不留、产物保留」口径处理：目录删除，已生成的执行计划先迁入本目录再删原位。
+
+| 原路径 | 当前归档位置 | 备注 |
+|---|---|---|
+| `.zcode/plans/plan-sess_673de571-2bf6-4a5a-a065-6127e8cda31d.md` | `docs/archive/weekly-cleanup-plan-2026-12-05.md` | 项目级建议「本周清单」执行计划（状态审计修订后 6 项，全部低风险）；内容未改写 |
+| `.zcode/plans/plan-sess_f969b0ac-45cc-49c9-a890-edb43e1fb766.md` | `docs/archive/qc-local-repair-integration-2026-12-05.md` | QC 驱动局部修复接入方案（v6.54.1 先修后抽）；内容未改写 |
+
+同时删除 `.opencode/plugins/claude-code-bridge.ts`（OpenCode 已卸载，且其依赖的 `~/.claude/projects` 会话数据已随 Claude Code 一并清理，插件双重失效）。该文件已由 git 跟踪，删除记录保留在版本历史中。
+
+`.zcode/` 与 `.opencode/` 两个目录整体移除，不再保留于工作区；`.gitignore` 中既有的 `.zcode/` 忽略规则保留（防止工具复活后重新产生未跟踪痕迹）。`.dsh/`（DeepSeek Harness 仍在用）、`.agents/skills/`（全局 `~/.bailian` 技能本体来源）、`.codex/`（Codex 仍在运行）均不属退役范围，未作改动。
