@@ -86,9 +86,13 @@ def _audit_channel_off_by_default(monkeypatch):
     # 下的发送预算文件；不清掉就泄漏给后续用例（tmp 目录已不在 ⇒ fail-closed 拒发，
     # test_run_provenance 跟在 test_resume_from_checkpoint 后必红，2026-11-22 定位）。
     monkeypatch.delenv("STEP01_SEND_BUDGET_FILE", raising=False)
-    # 运行态分流开关也写在 .env.content 里（生产开、测试关）：测试一律按历史布局跑，
+    # 运行态分流开关也写在 .env.content 里（生产开、测试关）：测试一律按历史布局跑。
+    # 必须**显式置 0** 而不是 delenv：子进程（`subprocess` 用例/真实入口回放）会重新
+    # `load_dotenv(.env.content)`，delenv 后的空值会被文件里的 1 覆盖；"0" 是已存在
+    # 的环境值，load_dotenv 不覆盖，子进程同样保持历史布局（2026-12-05 合并后实测：
+    # test_audit_entry_subprocess / test_audit_write_failures 因 delenv 漏进 1 而红）。
     # 需要覆盖的用例各自 `setenv`（见 tests/shared/test_output_runtime_split.py）。
-    monkeypatch.delenv("OUTPUT_RUNTIME_IN_WORK", raising=False)
+    monkeypatch.setenv("OUTPUT_RUNTIME_IN_WORK", "0")
 
 
 _INIT_TRANSPORT_GUARD = None
