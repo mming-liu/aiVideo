@@ -401,7 +401,7 @@
           ],
           "expected": {
             "issues": [
-              {"code": "duplicate_injection", "shot": 5, "frame": "prompt/ff/lf/motion", "severity": "hard"}
+              {"code": "duplicate_injection", "shot": 5, "frame": "prompt↔motion_desc", "severity": "hard"}
             ]
           },
           "why": "把 prompt 里的同一段描述整块搬进 motion ⇒ 24 字滑窗命中两次。"

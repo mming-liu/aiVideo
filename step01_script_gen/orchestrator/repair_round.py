@@ -21,6 +21,40 @@ from step01_script_gen.orchestrator import finalize as _mfz
 # </split:generated>
 
 # ---- 以下顶层语句原样迁自 step01_script_gen/main.py（tools/split_step01_main.py 生成）----
+
+#: F2（2026-12-05）C6 跨字段禁复制红线：`duplicate_injection` 是硬拒绝且不走自动修复
+#: （`commit_gate.NO_AUTO_HEAL_CODES`），而旧修复 Prompt 从未写明禁止跨字段整块搬运。
+#: 模型在拿到 `char_layout` 授权前只能改写文本，一复制就触发 C6 → 整轮回滚 → 零改善。
+_C6_CROSS_FIELD_REDLINE = (
+    "**跨字段禁复制红线（C6）**：同时修改 `prompt`、`ff_desc`、`lf_desc`、"
+    "`motion_desc`、`keyframes[*].desc` 时，**严禁把同一段 ≥20 字描写原样复制进"
+    "多个字段**（`prompt` 只写画面总构图与背景，`ff_desc`/`lf_desc`/`kf.desc` 只写"
+    "该帧独有的起止瞬间差异；ff↔lf 的同人同貌复用仍合法，但不得搬其它字段的整段）。"
+    "跨字段整块搬运会触发 `duplicate_injection` 硬拒绝并**整轮回滚**"
+    "（`prompt↔motion_desc` 等字段对被抓到时，拒收反馈会明确回喂是哪一对）。\n"
+)
+
+
+def _describe_blocking_key(key) -> str:
+    """把 `new_blocking_keys` 的元组渲染成可读定位（含字段对），用于拒收反馈."""
+    parts = [str(x or "") for x in tuple(key or ())[:5]]
+    code = parts[0] if len(parts) > 0 else ""
+    shot = parts[1] if len(parts) > 1 else ""
+    frame = parts[2] if len(parts) > 2 else ""
+    entity = parts[3] if len(parts) > 3 else ""
+    field_path = parts[4] if len(parts) > 4 else ""
+    text = code or "unknown"
+    if shot:
+        text += "@镜头%s" % shot
+    if frame:
+        text += "（%s）" % frame
+    if entity:
+        text += "[%s]" % entity
+    if field_path and field_path != code:
+        text += " 路径=%s" % field_path
+    return text
+
+
 def _repair_shot_warnings(script: dict, novel_text: str,
                           bank=None, objects_bank=None,
                           model: str | None = None,
@@ -979,6 +1013,7 @@ def _repair_shot_warnings(script: dict, novel_text: str,
             "**本轮允许修改的字段路径**；未列入的字段必须**逐字照抄原镜**，"
             "改一个字节都会让整批回滚（motion_desc / temporal_plan / keyframes / duration "
             "默认不在授权内，除非问题明确点名）。\n"
+            + _C6_CROSS_FIELD_REDLINE +
             "结构字段必须彼此自洽：keyframes 与 frame_layouts.kfs 等长；"
             "kf.t_sec 落在 (0, duration] 内；stage 取 pre/approach/climax/react/exit/after。\n"
             "**若 `allowed_fields` 里出现 `keyframes`**（只出现在「kf 时段缺段」这类"
@@ -1118,6 +1153,7 @@ def _repair_shot_warnings(script: dict, novel_text: str,
             "每个被点名镜头恰好出现一次（重复/遗漏/多出则整批回滚）。"
             "未点名镜头绝不出现；镜头内**未被 warn 授权的字段逐字保留**"
             "（见 REPAIR FEEDBACK 的 allowed_fields）。"
+            + _C6_CROSS_FIELD_REDLINE +
             f"{_global_block}"
             + _top3_hint +
             "**手术刀原则（最高优先级）**：一条 warn 只改它授权范围内、解决该问题所需的字段"
@@ -2332,6 +2368,12 @@ def _repair_shot_warnings(script: dict, novel_text: str,
             _tx_recs: list = []
             if (_decision.get("reason") == "new_blocking"
                     and _offend_raw and _remaining):
+                # F2（2026-12-05）：拒收文案必须点名**新增阻塞的具体定位**——尤其
+                # `duplicate_injection` 的 frame 已带字段对（如
+                # `prompt↔motion_desc`），让模型明确知道是哪两个字段重复，不再盲改。
+                _nb_detail = "；新增阻塞：" + "，".join(
+                    _describe_blocking_key(_k) for _k in _nb_keys_round[:2]
+                ) if _nb_keys_round else ""
                 for _t in _remaining:
                     _tx_recs.append(_fb_record(
                         code="new_blocking", target=str(_t),
@@ -2341,8 +2383,9 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                                              (_allowed_by_target.get(_t) or ())),
                         details={"offending_targets": sorted(_offend_raw),
                                  "new_blocking_keys": _nb_keys_round[:2]},
-                        text="目标 %s 的补丁引入新 blocking，已剔除；其余目标"
-                             "上一轮补丁未通过验收" % sorted(_offend_raw)))
+                        text=("目标 %s 的补丁引入新 blocking，已剔除；其余目标"
+                              "上一轮补丁未通过验收" % sorted(_offend_raw))
+                             + _nb_detail))
             else:
                 _tx_recs = _tx_records(
                     reason=str(_origin_reason or _decision.get("reason") or ""),

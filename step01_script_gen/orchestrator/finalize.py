@@ -152,6 +152,41 @@ def _normalize_released_props(script: dict) -> int:
 _PROP_EVIDENCE_RE = None
 
 
+def _frame_layout_entry_surface(entry) -> str:
+    """帧布局条目的承重面（`support.surface`）；缺失/非法结构返回空串."""
+    if not isinstance(entry, dict):
+        return ""
+    support = entry.get("support")
+    if isinstance(support, dict):
+        return str(support.get("surface") or "").strip()
+    return ""
+
+
+def _surface_from_frame_layouts(shot: dict, name: str) -> str:
+    """在同镜 ff/lf/kfs 里找该角色**已登记的承重面**（F3：删补乒乓修复用）."""
+    layouts = shot.get("frame_layouts") if isinstance(shot, dict) else None
+    if not isinstance(layouts, dict):
+        return ""
+    buckets = []
+    for frame_key in ("ff", "lf"):
+        bucket = layouts.get(frame_key)
+        if isinstance(bucket, list):
+            buckets.append(bucket)
+    for bucket in layouts.get("kfs") or []:
+        if isinstance(bucket, list):
+            buckets.append(bucket)
+    for bucket in buckets:
+        for entry in bucket:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("name") or "").strip() != name:
+                continue
+            surface = _frame_layout_entry_surface(entry)
+            if surface:
+                return surface
+    return ""
+
+
 def _normalize_frame_sandwich_gaps(script: dict) -> int:
     """Layer 1: 首尾帧三明治同步——直接复用 `cross_field_checks` 的同源检测结果.
 
@@ -227,6 +262,19 @@ def _normalize_frame_sandwich_gaps(script: dict) -> int:
                 cloned["on_screen"] = True
                 if verified:
                     cloned["presence"] = "present"
+                # F3（2026-12-05）：旧实现会把 ff 的**残缺副本**（缺 support.surface）
+                # 原样补回 kfs → 修复轮刚删掉不合规条目，Layer 1 又塞回同一份，
+                # `char_layout_surface` 删补乒乓、整轮回滚。能确定承重面就先补齐；
+                # 定不了就**不补**（留给 visual_risk 定向修复），绝不重建残缺副本。
+                if not _frame_layout_entry_surface(cloned):
+                    _surface = _surface_from_frame_layouts(shot, name)
+                    if not _surface:
+                        continue
+                    _support = cloned.get("support")
+                    if not isinstance(_support, dict):
+                        _support = {}
+                    _support["surface"] = _surface
+                    cloned["support"] = _support
                 bucket.append(cloned)
                 shot_changed = True
 
@@ -384,17 +432,91 @@ def _normalize_static_subject_frames(script: dict) -> int:
     return changed
 
 
+def _sync_char_layout_from_frame_layouts(script: dict) -> int:
+    """F1（2026-12-05）：`frame_layouts`（v6.57+ 事实源）单向派生补齐 `char_layout`.
+
+    `multi_person_staging` 的 blocking 语义是「多人同框缺/错 `char_layout`」，而修复轮
+    与 Layer 1（MISSING_LAYOUT_SUBJECT / 静止主体补齐）往往先补 `frame_layouts`；旧字段
+    `char_layout` 不会自己同步 → 下一轮立刻再报同一条（「修好 A 反手炸出 B」死锁）。
+
+    本步**只做单向派生**：以 ff/lf/kfs 的并集为准，给缺失角色补 `char_layout` 条目；
+    不覆写已存在的合法条目、不改文本字段、不增删镜头。位置/朝向取该角色最完整的
+    一帧条目（position 缺省回退「画中」，gaze_target 转「面向X」），保证派生条目
+    本身能通过 `_check_multi_person_staging`，不会二次引爆 blocking。
+    """
+    if not isinstance(script, dict):
+        return 0
+    targets = []
+    if isinstance(script.get("hook"), dict):
+        targets.append(script["hook"])
+    targets.extend(s for s in (script.get("shots") or []) if isinstance(s, dict))
+    changed = 0
+    for shot in targets:
+        layouts = shot.get("frame_layouts")
+        if not isinstance(layouts, dict):
+            continue
+        buckets = []
+        for frame_key in ("ff", "lf"):
+            bucket = layouts.get(frame_key)
+            if isinstance(bucket, list):
+                buckets.append(bucket)
+        for bucket in layouts.get("kfs") or []:
+            if isinstance(bucket, list):
+                buckets.append(bucket)
+        # 每个角色取「最完整」的一帧条目（字段越多越优先；同分取先出现的）。
+        best: dict[str, tuple[int, dict]] = {}
+        for bucket in buckets:
+            for entry in bucket:
+                if not isinstance(entry, dict):
+                    continue
+                name = str(entry.get("name") or "").strip()
+                if not name:
+                    continue
+                score = sum(1 for key in ("position", "facing", "gaze_target",
+                                          "support", "pose", "role")
+                            if entry.get(key))
+                if name not in best or score > best[name][0]:
+                    best[name] = (score, entry)
+        if not best:
+            continue
+        char_layout = shot.get("char_layout")
+        if not isinstance(char_layout, list):
+            char_layout = []
+            shot["char_layout"] = char_layout
+        existing = {str(item.get("name") or "").strip()
+                    for item in char_layout if isinstance(item, dict)}
+        shot_changed = False
+        for name, (_score, entry) in best.items():
+            if name in existing:
+                continue
+            item = {"name": name,
+                    "position": str(entry.get("position") or "").strip() or "画中"}
+            gaze = str(entry.get("gaze_target") or "").strip()
+            if gaze:
+                item["facing"] = "面向%s" % gaze
+            surface = _frame_layout_entry_surface(entry)
+            if surface:
+                item["surface"] = surface
+            char_layout.append(item)
+            shot_changed = True
+        if shot_changed:
+            changed += 1
+    return changed
+
+
 def apply_layer1_deterministic_sync(script: dict, *, label: str = "") -> dict[str, int]:
     """R02/Layer1: 在修复事务验收前与 finalize 共用的确定性派生同步（幂等）.
 
     按序执行：连续重复词句折叠 → 邻帧在场缺口补齐 → 首尾帧三明治在场/道具补齐 →
-    已离场角色从尾帧剔除 → 静止主体首尾帧保真 → 已放下道具剔除。仅调整可 100%
-    确定闭合的派生状态，不放宽任何门禁。
+    已离场角色从尾帧剔除 → 静止主体首尾帧保真 → 已放下道具剔除 →
+    frame_layouts→char_layout 单向派生。仅调整可 100% 确定闭合的派生状态，不放宽
+    任何门禁。
     """
     tag = f"（{label}）" if label else ""
     prefix = "[FINALIZE]" if label else "[REPAIR]"
     stats = {"repetition": 0, "layout_gaps": 0, "sandwich_gaps": 0,
-             "lf_exit_removal": 0, "static_subject_frames": 0, "released_props": 0}
+             "lf_exit_removal": 0, "static_subject_frames": 0, "released_props": 0,
+             "char_layout": 0}
     steps = (
         ("repetition", collapse_repetition_fields, "折叠连续重复词句"),
         ("layout_gaps", _normalize_layout_presence_gaps, "补齐布局在场缺口"),
@@ -402,6 +524,9 @@ def apply_layer1_deterministic_sync(script: dict, *, label: str = "") -> dict[st
         ("lf_exit_removal", _normalize_lf_exit_removal, "剔除尾帧已离场角色"),
         ("static_subject_frames", _normalize_static_subject_frames, "补齐静止主体首尾帧"),
         ("released_props", _normalize_released_props, "同步已放下道具"),
+        # 必须最后跑：以 ff/lf/kfs 的最终并集为准派生 char_layout，避免前面几步
+        # 补进去的帧条目（如静止主体）在 char_layout 侧缺登记。
+        ("char_layout", _sync_char_layout_from_frame_layouts, "同步 frame_layouts→char_layout 站位"),
     )
     for key, fn, desc in steps:
         try:

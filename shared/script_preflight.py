@@ -336,15 +336,19 @@ _C6_FIELDS = (("prompt", "prompt"), ("ff_desc", "ff"), ("lf_desc", "lf"),
 _C6_JOIN_LABEL = "prompt/ff/lf/motion"
 
 
-def _duplicate_cross_field(texts: dict) -> list[str]:
+def _duplicate_cross_field(texts: dict) -> list[tuple[str, str]]:
     """跨字段 ≥24 字整块搬运（ff↔lf 合法复用豁免）.
 
     2026-11-15 修订：首尾帧**合法复用**同一角色外观描述（同人同貌是硬要求）
     不得判缺陷——豁免 ff_desc↔lf_desc 这一对；其余字段对的整块逐字搬运
     （如把 prompt 里的描述段原样搬进 motion_desc）是模板拼接事故，保留 hard。
+
+    Returns:
+        `[(字段对标签, 问题文案)]`；字段对标签形如 ``"prompt↔motion_desc"``，
+        用于拒收反馈直接回喂「重复的是哪两个字段」。
     """
     fields = [k for k, _lbl in _C6_FIELDS if _norm(texts.get(k))]
-    issues: list[str] = []
+    issues: list[tuple[str, str]] = []
     for i, a in enumerate(fields):
         for b in fields[i + 1:]:
             if {a, b} == {"ff_desc", "lf_desc"}:
@@ -353,8 +357,10 @@ def _duplicate_cross_field(texts: dict) -> list[str]:
             for p in range(0, max(0, len(ta) - 24 + 1)):
                 win = ta[p:p + 24]
                 if win and win in tb:
-                    issues.append("描述块跨字段重复注入（%s ↔ %s）：「%s…」整块搬运"
-                                  % (a, b, win[:24]))
+                    issues.append((
+                        f"{a}↔{b}",
+                        "描述块跨字段重复注入（%s ↔ %s）：「%s…」整块搬运"
+                        % (a, b, win[:24])))
                     break
     return issues
 
@@ -395,12 +401,16 @@ def check_duplicate_injection(shot: dict) -> list[dict]:
                 "frame": label,
                 "message": str(p),
             })
-    for p in _duplicate_cross_field(texts):
+    for pair_label, p in _duplicate_cross_field(texts):
         issues.append({
             "code": "duplicate_injection",
             "severity": "hard",
             "shot": idx,
-            "frame": _C6_JOIN_LABEL,
+            # F2（2026-12-05）：frame 直接带字段对（旧值 `prompt/ff/lf/motion` 看不出
+            # 重复的是谁与谁）。该标签同时进 blocking key 与拒收反馈 → 模型拿到的是
+            # 「prompt↔motion_desc」而不是一句笼统的「跨字段重复」。
+            "frame": pair_label,
+            "fields": [part for part in pair_label.split("↔") if part],
             "message": p,
         })
     return issues

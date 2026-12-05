@@ -223,7 +223,11 @@ _REPAIR_CODE_FIELDS: dict = {
     "weapon_holder": ("prompt", "ff_desc", "lf_desc"),
     "temporal_plan": ("temporal_plan",),
     "person_boat_position": ("prompt", "ff_desc", "lf_desc", "frame_layouts"),
-    "multi_person_staging": ("prompt", "ff_desc", "lf_desc", "frame_layouts"),
+    # 2026-12-05（修复回路死锁 F1）：`multi_person_staging` 的过阈值判据是「多人同框
+    # 缺/错 `char_layout`」，分配授权必须包含它；此前只给渲染文本与 frame_layouts，
+    # 模型拿不到 `char_layout` 授权 → 改写文本又撞 C6 → 整轮回滚的零改善死锁。
+    "multi_person_staging": ("char_layout", "prompt", "ff_desc", "lf_desc",
+                             "frame_layouts"),
     "shot_duration": ("duration",),
     # v6.103（2026-09-23 总计划阶段 2）：四类跨字段矛盾的**最小**授权面。
     #
@@ -829,6 +833,20 @@ def _is_creatable_frame_key(path: str, shot: dict) -> bool:
     return bool(_parent) and _path_exists_in_shot(_parent, shot)
 
 
+#: 检测器会点名、但镜头对象里可能**整块缺失**的顶层 schema 字段（当前仅 char_layout）。
+#: `multi_person_staging` 的正解常常是「该镜根本没有 char_layout 键，现在要建它」；
+#: 只按「路径已存在」校验会判成死路径 → 整条 issue 不贡献授权 → 死锁依旧。
+_CREATABLE_SHOT_FIELDS: tuple = ("char_layout",)
+
+
+def _is_creatable_shot_field(path: str, shot: dict) -> bool:
+    """顶层字段整块缺失、但它是 schema 合法字段且可由检测器点名（见 `_CREATABLE_SHOT_FIELDS`）."""
+    _p = _norm_keep_index(str(path or "").strip())
+    if _p not in _CREATABLE_SHOT_FIELDS:
+        return False
+    return isinstance(shot, dict) and _p not in shot
+
+
 def validate_repair_targets(pairs, shots_by_id: dict, *, structural: bool = False) -> tuple:
     """逐项校验 `repair_targets`：**镜头存在** + `field_path` 是该镜头的**真实字段路径**.
 
@@ -858,8 +876,9 @@ def validate_repair_targets(pairs, shots_by_id: dict, *, structural: bool = Fals
         elif not fp:
             rejected.append(f"{tid}/<空>（缺 field_path）")
         elif not (_is_real_leaf(fp, shot, structural=structural)
-                  or _is_creatable_frame_key(fp, shot)):
-            rejected.append(f"{tid}/{fp}（不是该镜头的真实字段路径，也不是可新建的缺失帧键）")
+                  or _is_creatable_frame_key(fp, shot)
+                  or _is_creatable_shot_field(fp, shot)):
+            rejected.append(f"{tid}/{fp}（不是该镜头的真实字段路径，也不是可新建的缺失帧键/顶层字段）")
         else:
             valid.append({"shot_id": sid, "field_path": fp})
     return valid, rejected

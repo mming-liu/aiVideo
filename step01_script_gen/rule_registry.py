@@ -242,7 +242,11 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["char_layout", "motion_desc"],
+        # 2026-12-05（修复回路死锁 F1）：与 repair_fields 的该 code 授权面保持一致——
+        # 检测器的正解是补/改 `char_layout`，旧值漏了它（只给 char_layout+motion_desc
+        # 还比授权表窄），只改文本会撞 C6 硬拒绝。
+        default_repair_targets=["char_layout", "prompt", "ff_desc", "lf_desc",
+                                "frame_layouts"],
         note="≥3 people same side without depth → hard; 2 people → advisory (unless dispute context)",
     ),
     RuleConvergenceSpec(

@@ -3899,7 +3899,13 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
             "severity": sev,
             "message": msg,
             "shot_id": sid,
-            "field_path": "multi_person_staging",
+            # 2026-12-05（修复回路死锁 F1）：旧值 `"multi_person_staging"` 是**假路径**
+            # ——没有对应镜头字段，也没有成对目标 → 修复授权只按 code 表拿到
+            # prompt/ff_desc/lf_desc/frame_layouts，唯独漏掉本检测器真正要求补的
+            # `char_layout`。于是「多人同框缺布局」报得出却永远修不了，三轮 BLOCK。
+            "field_path": "char_layout",
+            # 精确成对目标：只授权该镜的 char_layout，不顺手放宽到渲染文本。
+            "repair_targets": [{"shot_id": sid, "field_path": "char_layout"}],
             "repairable": sev == "visual_risk",
         })
     _static_staging = (

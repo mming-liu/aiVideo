@@ -485,7 +485,11 @@ def test_m01_rollback_is_not_attributed_to_postprocess(monkeypatch, tmp_path):
     stages = rec["attribution_stages"]
     assert stages["postprocess_captured"] is True
     assert stages["baseline"] == stages["final"], "整轮必须回到基线"
-    assert stages["merged"] == stages["postprocess"], "writer 未改动"
+    # 2026-12-05 F1：Layer 1 新增 frame_layouts→char_layout 确定性派生，事务回滚后的
+    # postprocess 会合法派生 char_layout，故 merged ≠ postprocess 不再等于「writer 动了」。
+    # 本用例的核心契约是**不许把这部分差异记到 writer/后处理抵消**：
+    assert stages["merged"] and stages["postprocess"]
+    assert rec["postprocess_reverted"] == {}
     # 旧实现在回滚之后才比较 A→D，会把这 15 个字段全记成 postprocess_reverted
     assert rec["postprocess_reverted"] == {}, rec["postprocess_reverted"]
     assert rec["transaction_rollback"], "回滚差异必须另记"

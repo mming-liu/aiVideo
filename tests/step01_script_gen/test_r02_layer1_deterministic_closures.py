@@ -325,7 +325,8 @@ class TestFrameSandwichGapNormalizationReal:
                             {"name": "角色乙", "on_screen": True, "position": "画右",
                              "pose": "俯身", "gaze_target": "画下", "props": []},
                             {"name": "角色甲", "on_screen": True, "position": "画左",
-                             "pose": "仰卧船头", "gaze_target": "无", "props": ["钓竿"]},
+                             "pose": "仰卧船头", "gaze_target": "无", "props": ["钓竿"],
+                             "support": {"surface": "船头甲板"}},
                         ],
                         "kfs": [
                             [
@@ -347,7 +348,8 @@ class TestFrameSandwichGapNormalizationReal:
                             {"name": "角色乙", "on_screen": True, "position": "画右",
                              "pose": "抓舷", "gaze_target": "画左", "props": []},
                             {"name": "角色甲", "on_screen": True, "position": "画左",
-                             "pose": "仰卧船头", "gaze_target": "无", "props": ["钓竿"]},
+                             "pose": "仰卧船头", "gaze_target": "无", "props": ["钓竿"],
+                             "support": {"surface": "船头甲板"}},
                         ],
                     },
                 }
@@ -446,11 +448,11 @@ def test_repair_round_ff_lf_only_syncs_kfs_before_new_blocking(monkeypatch):
 
     new_ff = copy.deepcopy(shot10["frame_layouts"]["ff"]) + [
         {"name": "角色甲", "on_screen": True, "position": "画右", "pose": "仰卧",
-         "gaze_target": "无", "props": ["钓竿"]}
+         "gaze_target": "无", "props": ["钓竿"], "support": {"surface": "船头甲板"}}
     ]
     new_lf = copy.deepcopy(shot10["frame_layouts"]["lf"]) + [
         {"name": "角色甲", "on_screen": True, "position": "画左", "pose": "仰卧",
-         "gaze_target": "无", "props": ["钓竿"]}
+         "gaze_target": "无", "props": ["钓竿"], "support": {"surface": "船头甲板"}}
     ]
     patch = {
         "shot_replacements": [{
