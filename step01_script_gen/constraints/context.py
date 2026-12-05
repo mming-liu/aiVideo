@@ -66,14 +66,16 @@ class ConstraintContext:
 
         口径与 `repair_fields.path_allowed` 一致：授权路径支持前缀与 `*` 通配，
         因此授权 `char_layout` 同时保护 `char_layout.0.position`。
+        `shot_index=None` 是 `iter_shots_and_hook` 给 hook 的写法 → 按 `hook` 取授权。
         """
         allowed_map = self.repair_allowed_by_target or {}
-        if not allowed_map or shot_index is None:
+        if not allowed_map:
             return False
-        # 键形态兼容：`shot_12` / `12` / hook 的 `0` → `hook`。
-        _keys = [f"shot_{shot_index}", str(shot_index)]
-        if str(shot_index) in ("0", "hook"):
-            _keys.extend(["hook", "shot_0"])
+        # 键形态兼容：`shot_12` / `12` / hook 的 `None`、`0`、`hook`。
+        if shot_index is None or str(shot_index) in ("0", "hook"):
+            _keys = ["hook", "shot_0", "0"]
+        else:
+            _keys = [f"shot_{shot_index}", str(shot_index)]
         allowed = set()
         for _k in _keys:
             allowed |= set(allowed_map.get(_k) or ())

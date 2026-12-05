@@ -101,6 +101,12 @@ WRITER_HARD_FIX = "constraints.run_hard_fix"
 WRITER_INJURY_ANCHOR = "injury_anchor_fallback"
 WRITER_RESTORE_UNTARGETED = "restore_untargeted"
 WRITER_FINALIZE_HARD_FIX = "finalize.step01_script"
+#: 2026-12-05（S05，运行 B 实测）：`kf_structural_guard.narrow_motion_patch`
+#: **会在事务里原地改写 `merged["motion_desc"]`**（`repair_accept._kf_structural_violations`
+#: 的「按基线原样合回」分支）。它跑在「合并后快照」与第一个 writer 观测之间，
+#: 于是账本把它造成的差异记到**下一个观测点**（`style_prefix`）头上——责任 writer
+#: 指错比不指更坏。这里把它显式登记为一个 writer 节点，归因才能落在它自己身上。
+WRITER_MOTION_NARROW = "kf_structural_guard.narrow_motion_patch"
 
 REPAIR_TX_WRITERS: tuple = (
     WRITER_GLOBAL_STYLE,
@@ -109,6 +115,7 @@ REPAIR_TX_WRITERS: tuple = (
     WRITER_HARD_FIX,
     WRITER_INJURY_ANCHOR,
     WRITER_RESTORE_UNTARGETED,
+    WRITER_MOTION_NARROW,
 )
 
 # 四类归因（§P3 表）。`REASON_NONE` = 本模块不裁决，沿用既有 reason

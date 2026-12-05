@@ -478,10 +478,27 @@ def _validate_candidate_path(attempt, clips, audio_paths) -> Path:
 
 
 
+def _snapshots_root(chapter_dir) -> Path:
+  """本章检查点根（**读**：运行态优先，缺失回退历史 ``chapter_NNN/snapshots``）.
+
+  与 `step01_script_gen.resume._snap_root` 同构：写入端（`shared.step01_checkpoint` /
+  `orchestrator.persist`）用 `shared.paths.snapshots_dir_for` 单源落盘，
+  `OUTPUT_RUNTIME_IN_WORK=1` 时检查点在区 B `output/_work/runtime/.../snapshots`；
+  这里额外允许读旧位置，开关切换当刻仍在跑的旧章节（检查点还在同步区）也能取到基线。
+  """
+  from shared.paths import snapshots_dir_for
+  root = snapshots_dir_for(chapter_dir)
+  if root.is_dir():
+    return root
+  legacy = Path(chapter_dir) / "snapshots"
+  return legacy if legacy.is_dir() else root
+
+
 def _shot_basis_waiver(chapter_dir, candidate_revision, shot_indices, script):
   """候选 revision 与当前稿不同时的**逐镜**放行判定（零放宽：任一镜不一致即拒）.
 
-  在章节 ``snapshots/*/script_result.json`` 中找 revision == candidate_revision 的基线稿；
+  在本章检查点根（运行态优先，缺失回退历史目录，见 `_snapshots_root`）的
+  ``snapshots/*/script_result.json`` 中找 revision == candidate_revision 的基线稿；
   候选覆盖的每一镜都须在基线与当前稿中存在且 ``shot_hash`` 完全一致，才返回 (True, 证据)。
   """
   import glob
@@ -494,7 +511,8 @@ def _shot_basis_waiver(chapter_dir, candidate_revision, shot_indices, script):
   current = {int(s.get("index")): s for s in (script.get("shots") or []) if isinstance(s, dict)}
   if not wanted.issubset(current):
     return False, None
-  for path in sorted(glob.glob(str(Path(chapter_dir) / "snapshots" / "*" / "script_result.json"))):
+  _pattern = str(_snapshots_root(chapter_dir) / "*" / "script_result.json")
+  for path in sorted(glob.glob(_pattern)):
     try:
       basis_script = json.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, ValueError):

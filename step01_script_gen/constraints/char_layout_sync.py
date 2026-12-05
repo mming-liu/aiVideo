@@ -17,7 +17,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from .base import Constraint
 from .types import RepairRecord, Severity, Violation
-from shared.frame_spec import derive_char_layout
+from shared.frame_spec import derive_char_layout, is_on_screen
 from step01_script_gen.scene_anchors import is_valid_position
 
 
@@ -32,6 +32,89 @@ class CharLayoutSyncConstraint(Constraint):
     severity = Severity.WARN
     fields = ("prompt", "ff_desc", "lf_desc", "motion_desc")
 
+    def _normalize_invalid_positions(self, shot, layout, repairs, idx, is_hook):
+        """把「状态词当站位」的 `char_layout.position` 归一成合法空间词（S04b）.
+
+        `char_layout` 是**本镜出镜角色**的初始站位表；`frame_layouts` 才是逐帧在场
+        事实（含 `on_screen=false`）。实测（run 20261205T132332）：模型把「画外水下」
+        「画外屋内」这类叙事状态写进 `position`，`multi_person_staging` 判「缺空间词」
+        → 每轮修复都造新阻塞 → 零改善 BLOCK。
+
+        修法（确定性、不改故事）：
+          ① 该角色在本镜某一帧 `on_screen=true` 且那帧站位合法 → 用**首次入画的
+             合法站位**替换（如「画中水面」「画中湾堤」）；
+          ② 该角色全程不在画内 → 条目移出 `char_layout`（在场事实仍在
+             `frame_layouts.on_screen=false` 里，不丢内容）；
+          ③ 判不出来 → 保持原样，交模型/审计决定。
+        只处理**不含任何合法空间词**的取值；合法站位一个都不动。
+        """
+        location = str(shot.get("location") or "")
+        layouts = shot.get("frame_layouts")
+        candidates: dict = {}
+        seen: set = set()
+        on_screen: set = set()
+        if isinstance(layouts, dict):
+            # 时间顺序：ff → kfs[0..N] → lf（取「首次入画」的站位）。
+            buckets = [layouts.get("ff")]
+            buckets += [b for b in (layouts.get("kfs") or []) if isinstance(b, list)]
+            buckets.append(layouts.get("lf"))
+            for bucket in buckets:
+                if not isinstance(bucket, list):
+                    continue
+                for item in bucket:
+                    if not isinstance(item, dict):
+                        continue
+                    name = str(item.get("name") or "").strip()
+                    if not name:
+                        continue
+                    seen.add(name)
+                    if not is_on_screen(item):
+                        continue
+                    on_screen.add(name)
+                    pos = str(item.get("position") or "").strip()
+                    if pos and is_valid_position(pos, location) and name not in candidates:
+                        candidates[name] = pos
+        kept = []
+        for i, item in enumerate(layout):
+            if not isinstance(item, dict):
+                kept.append(item)
+                continue
+            name = str(item.get("name") or "").strip()
+            pos = str(item.get("position") or "").strip()
+            if not name or not pos or is_valid_position(pos, location):
+                kept.append(item)
+                continue
+            cand = candidates.get(name)
+            if cand:
+                fixed = dict(item)
+                fixed["position"] = cand
+                repairs.append(RepairRecord(
+                    constraint_name=self.name,
+                    shot_index=None if is_hook else shot.get("index", idx),
+                    action="rewrite",
+                    target=f"char_layout[{i}].position",
+                    before=pos,
+                    after=cand,
+                    detail="状态词不是空间词：按本镜首次入画的合法站位归一",
+                ))
+                kept.append(fixed)
+                continue
+            if name in seen and name not in on_screen:
+                # 全程不在画内：移除条目（在场事实仍由 frame_layouts 承载）。
+                repairs.append(RepairRecord(
+                    constraint_name=self.name,
+                    shot_index=None if is_hook else shot.get("index", idx),
+                    action="rewrite",
+                    target=f"char_layout[{i}].position",
+                    before=pos,
+                    after="（条目移除：本镜该角色全程不在画内）",
+                    detail="离场/画外角色只保留 frame_layouts.on_screen=false，"
+                           "不进入 char_layout 站位表",
+                ))
+                continue
+            kept.append(item)
+        return kept
+
     @staticmethod
     def _protected(ctx, idx, path: str) -> bool:
         """该字段是否属于本轮授权修复目标（轻量 ctx 无此能力时按未保护处理）."""
@@ -42,6 +125,11 @@ class CharLayoutSyncConstraint(Constraint):
         repairs: list[RepairRecord] = []
         for shot, is_hook, idx in self.iter_shots_and_hook(ctx):
             layout = shot.get("char_layout")
+            # S04b（2026-12-05 实跑）：先把「状态词当站位」归一成合法空间词，
+            # 再做后续同步/回填（`derive_char_layout` 本就跳过 on_screen=false）。
+            if isinstance(layout, list) and layout:
+                layout = self._normalize_invalid_positions(shot, layout, repairs, idx, is_hook)
+                shot["char_layout"] = layout
             if not isinstance(layout, list) or not layout:
                 derived = derive_char_layout(shot)
                 if derived:

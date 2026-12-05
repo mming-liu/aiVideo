@@ -50,6 +50,13 @@ _FRAME_COUPLING_REDLINE = (
     "——删除会让 `static_subject_frame_gap` 判该角色在尾帧蒸发并整轮回滚（离场是"
     "「保留记录 + false」，不是「从布局里删掉」）；"
     "`lf_desc` 用泛称（如「画外水下人影已没」「身后无人」），**不要写角色名**。\n"
+    "3. `char_layout` 只列本镜**出镜**的角色；`position` 必须是**合法空间词**"
+    "（画左/画右/画中/前景/中景/后景，或本场景的空间锚点如船头/船尾/桌前）。"
+    "本镜全程不出现的角色不要写进 `char_layout`（在场状态用"
+    "`frame_layouts.<帧>.on_screen` 表达）；起始帧尚未入画、本镜内会出场的角色，"
+    "`position` 写它**首次入画的位置**（如「画中水面」）——把「画外水下」"
+    "「画外屋内」这类叙事状态写进 `position` 会被判 `multi_person_staging` "
+    "缺空间词并整轮回滚。\n"
 )
 
 
@@ -381,7 +388,7 @@ def _repair_shot_warnings(script: dict, novel_text: str,
             classify_effect_outcome, conflict_signature,
             render_conflict_feedback, WRITER_GLOBAL_STYLE, WRITER_TIMELINE,
             WRITER_POST_FIX, WRITER_HARD_FIX, WRITER_INJURY_ANCHOR,
-            WRITER_RESTORE_UNTARGETED,
+            WRITER_RESTORE_UNTARGETED, WRITER_MOTION_NARROW,
         )
         from step01_script_gen.constraints.types import RepairEffectView
         from step01_script_gen.repair_fields import shot_by_target
@@ -1459,15 +1466,12 @@ def _repair_shot_warnings(script: dict, novel_text: str,
         # 冰冷」被清成正常文本）时，判据拿**带残片的原文**去比 → 报「原事件文本
         # 丢失」→ 本轮 3 个已提交的替换被整轮回退，`resolved=0`。这与 v6.87/v6.95
         # 修的是同一类缺陷：闸门只管 LLM 的写入，管线自己的确定性清洗不算越权。
-        _kf_struct_after_patch = _mrc._kf_structural_violations(
-            _round_before_script, merged, _allowed_by_target, set(picked),
-            novel_text)
-        # v6.154（复核之二十 P1）：**帧子列表**被逐字点名时只允许纯增删条目
-        # （保留条目逐字不变、相对顺序不变、非点名帧不动）。与 kf 闸门同时算、
-        # 同源基线（都只看 LLM 的写入，不看管线自己的确定性清洗）。
-        # S03 补正：**不再过滤**异常映射后退回同下标比较。跨 revision、缺映射、
-        # 来源歧义一律由守卫产出结构化违例，直接进入本轮事务否决项；守卫与
-        # 效果登记消费同一份映射、同一份基线 revision。
+        #
+        # ⚠️ 2026-12-05（S05，运行 B 实测）：本守卫**会原地改写** `merged`——
+        # `repair_accept._kf_structural_violations` 的「按基线原样合回」分支执行
+        # `after["motion_desc"] = _new_motion`。账本的 merged 基线必须在这个写入
+        # **之前**冻结（与 `_post_merge_snapshot` 同一时点），否则这段差异会被
+        # 记到随后的第一个 writer 观测点（`style_prefix`）头上，责任 writer 指错。
         _frame_mappings_guard = dict(_frame_mappings)
         _frame_mappings_final = dict(_frame_mappings_guard)
         _layout_struct_after_patch = _mrt.frame_layout_structural_violations(
@@ -1535,6 +1539,22 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                 round_id=str(_round), source_revision=_effect_revision,
                 effects=tuple(_effect_records),
                 bindings={k: v.as_record() for k, v in _effect_bindings.items()})
+        # v6.154（复核之二十 P1）：**帧子列表**被逐字点名时只允许纯增删条目
+        # （保留条目逐字不变、相对顺序不变、非点名帧不动）。与 kf 闸门同时算、
+        # 同源基线（都只看 LLM 的写入，不看管线自己的确定性清洗）。
+        # S03 补正：**不再过滤**异常映射后退回同下标比较。跨 revision、缺映射、
+        # 来源歧义一律由守卫产出结构化违例，直接进入本轮事务否决项；守卫与
+        # 效果登记消费同一份映射、同一份基线 revision。
+        #
+        # ⚠️ 2026-12-05（S05，运行 B 实测）：本守卫**会原地改写**
+        # `merged["motion_desc"]`（「按基线原样合回」分支）。因此它必须排在
+        # 账本 merged 基线**之后**，并作为一个独立 writer 节点登记——否则这段
+        # 差异会被记到下一个 writer 观测点（`style_prefix`）头上，责任 writer
+        # 指错；而 merged 基线若取在它之后，模型写入与守卫改写就会被混成一个数。
+        _kf_struct_after_patch = _mrc._kf_structural_violations(
+            _round_before_script, merged, _allowed_by_target, set(picked),
+            novel_text)
+        _effect_ledger.observe_writer(WRITER_MOTION_NARROW, merged)
         script = merged
         # v6.95（①，2026-09-22 实测）：**锁定字段基线必须在合并后立刻取**。
         #
@@ -1622,7 +1642,8 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                            on_constraint_done=_effect_ledger.observe_writer,
                            repair_effects=_effect_view,
                            repair_shot_indices=_repair_indices,
-                           repair_allowed_by_target=_allowed_by_target)
+                           repair_allowed_by_target=_allowed_by_target,
+                           repair_baseline_script=_round_before_script)
         except Exception as _hfx:
             # 同上：环境故障不降级（否则约束链没跑完仍继续往下走）
             from step01_script_gen.constraints.engine import ENV_FAULT_TYPES
