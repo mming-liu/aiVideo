@@ -1,9 +1,12 @@
 """F15. 开头空镜硬上限——前3镜中空镜>=2时合并多余空镜（节奏兜底）。
 
 抖音短剧黄金3秒原则：前3镜必须有人物入场或冲突钩子。连续空镜堆叠=用户划走。
-与 opening_empty_shot_insert（缺空镜时插一个）互补：
-- 太少 → insert 补一个建立镜头
-- 太多 → cap 合并多余的，保证节奏
+
+2026-12-05（Wave 1 / Commit 3）：原本与「缺空镜时插一个」互补的
+`opening_empty_shot_insert` / `opening_empty_shot_remove` 已退场——两者自 v6.99
+起都是纯报告，判据又是固定词表，实际产出只是每章一对互相矛盾的建议。
+**开场空镜的「太多 → 合并」现在只剩这一条在链上**；「太少 → 该不该补」交给
+质量门（`quality_issues.opening_empty_shot_issues`，advisory）与审计/修复轮。
 
 severity=WARN: 节奏问题，不触发 regen，硬修即可。
 """

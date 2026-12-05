@@ -11,10 +11,14 @@
 
 修法：没有输入规格就不改写；形制词只在字段确实在说船时处理；裁切只报不改；
 水下高度只在输入已给出时才补说明。
+
+2026-12-05（Wave 1 / Commit 3）：`boat_width` 约束整体退场（尺寸改由成像前的
+`vimax_bridge`/`prompt_builder` 按 `scene_objects` 注入）。因此本条不变量从
+「约束里不编造」升级为「**整条链**不编造」——`BoatWidthConstraint` 的直接调用
+用例换成链级对照，`boat_width_text` 的取值契约（无来源→空串）仍单测保留。
 """
 from __future__ import annotations
 
-from step01_script_gen.constraints.boat_width import BoatWidthConstraint
 from step01_script_gen.constraints.context import ConstraintContext
 from step01_script_gen.constraints.v6_43_prompt_enforcement import (
     V643PromptEnforcementConstraint,
@@ -42,42 +46,26 @@ def test_width_comes_from_the_input_spec_when_present():
     shot = {"prompt": "一叶小舟（长6米窄身无篷舴艋舟）", "location": "小舟"}
     assert boat_width_text(shot, _BOAT_SPEC) == "宽1.4米"
 
-    ctx = _ctx([shot], _BOAT_SPEC)
-    BoatWidthConstraint().apply(ctx)
-    assert "长6米宽1.4米" in shot["prompt"]
-
-
-def test_no_rewrite_when_the_shot_has_no_spec():
-    shot = {"prompt": "一叶小舟（长6米窄身无篷舴艋舟）", "location": "小舟"}
-    before = shot["prompt"]
-    BoatWidthConstraint().apply(_ctx([shot]))
-    assert shot["prompt"] == before, "没有输入规格时不得补宽度"
-
 
 # ---------------------------------------------------------------------------
-# 2. 「窄身」只在能证明属于船时处理
+# 2. 整条链不补尺寸、也不删形制词（原 BoatWidthConstraint 直接调用用例的替代）
 # ---------------------------------------------------------------------------
-def test_narrow_body_of_a_non_boat_object_is_preserved():
-    shot = {"prompt": "窄身机甲立于废墟", "location": "废墟"}
-    before = shot["prompt"]
-    BoatWidthConstraint().apply(_ctx([shot], _BOAT_SPEC))
-    assert shot["prompt"] == before, "「窄身机甲」不是船，形制词不得被删"
+def test_the_whole_chain_neither_invents_a_width_nor_strips_the_shape_word():
+    """约束退场后不变量仍然成立：尺寸只由成像前的消费者注入，正文事后不改.
 
+    2026-12-05：`boat_width` 已移出 `ALL_CONSTRAINTS`，本用例改为在真实链上
+    做对照——「有规格」与「无规格」两种输入都不得由后处理写进正文尺寸，
+    输入里的「窄身」也不得被删除（形制词属于原文）。
+    """
+    from step01_script_gen.constraints.engine import apply_constraints
 
-def test_narrow_body_of_another_object_sharing_the_frame_is_preserved():
-    """2026-11-13 复核反例：同框有船，也不得把别的实体的「窄身」删掉."""
-    shot = {"prompt": "窄身机甲站在小舟旁。", "location": "小舟"}
-    before = shot["prompt"]
-    repairs = BoatWidthConstraint().apply(_ctx([shot], _BOAT_SPEC))
-    assert shot["prompt"] == before, "「窄身机甲」与船同框仍属于机甲，不得删除"
-    assert any(r.action == "warn" for r in repairs), "归属不明应记录待评阅项"
-
-
-def test_narrow_body_of_a_boat_is_still_rewritten_with_a_spec():
-    shot = {"prompt": "一叶小舟（长6米窄身无篷）", "location": "小舟"}
-    BoatWidthConstraint().apply(_ctx([shot], _BOAT_SPEC))
-    assert "窄身" not in shot["prompt"]
-    assert "宽1.4米" in shot["prompt"]
+    for scene_objects in ({}, _BOAT_SPEC):
+        shot = {"index": 1, "prompt": "[中景] 一叶小舟（长6米窄身无篷）",
+                "location": "小舟"}
+        apply_constraints(_ctx([shot], scene_objects))
+        assert "窄身" in shot["prompt"], "形制词由原文给出，后处理不得删"
+        assert "宽1.4米" not in shot["prompt"], (
+            "正文尺寸只由 vimax_bridge / prompt_builder 在成像前注入")
 
 
 # ---------------------------------------------------------------------------

@@ -28,7 +28,7 @@ from .kf_monotonic import KfMonotonicConstraint  # F1 (v6.43, 08-23)
 
 # Phase 4 迁移：G~Z + T1/T2（08-22 ~ 08-23 跑批累计）
 from .axis_jump import AxisJumpConstraint  # G
-from .boat_width import BoatWidthConstraint  # I
+from .boat_width import BoatWidthConstraint  # noqa: F401  I（2026-12-05 退场保留）
 from .bridge_words import BridgeWordsConstraint  # J
 from .camera_variety import CameraVarietyConstraint  # K
 from .char_layout_sync import CharLayoutSyncConstraint  # noqa: F401  L（2026-12-05 退场保留）
@@ -50,10 +50,10 @@ from .lf_midstate import LfMidstateConstraint  # T
 from .multi_char_layout_depth import MultiCharLayoutDepthConstraint  # noqa: F401  U（2026-12-05 退场保留）
 from .narration_subtitle_consistency import NarrationSubtitleConsistencyConstraint  # V
 from .opening_hook import OpeningHookConstraint  # W
-from .opening_empty_shot_insert import OpeningEmptyShotInsertConstraint
+from .opening_empty_shot_insert import OpeningEmptyShotInsertConstraint  # noqa: F401 （2026-12-05 退场保留）
 from .opening_empty_shot_cap import OpeningEmptyShotCapConstraint  # F15 开头空镜硬上限
 from .opening_character_presence import OpeningCharacterPresenceConstraint  # R2 开篇人物兜底（v6.62.2, 09-07 通用）
-from .opening_empty_shot_remove import OpeningEmptyShotRemoveConstraint  # R2b 开头空镜硬删除（v6.64, P4.3+）
+from .opening_empty_shot_remove import OpeningEmptyShotRemoveConstraint  # noqa: F401  退场保留（2026-12-05）
 from .dialogue_density import DialogueDensityConstraint  # R3 对白密度兜底（v6.62.2, 09-07 通用）
 from .dialogue_grounding import DialogueGroundingConstraint  # F16 失锚台词硬替换
 from .frame_layouts_required import FrameLayoutsRequiredConstraint  # R4 frame_layouts 必填（v6.62.2, 09-07 通用）
@@ -100,7 +100,7 @@ from .surface_backfill import SurfaceBackfillConstraint  # F12 承重面回填�
 from .framing_variety import FramingVarietyConstraint  # F13 景别多样性达标（v6.62.1, 09-06）
 from .gaze_typo import GazeTypoConstraint  # F14 目光错别字归一（v6.62.1, 09-06）
 from .final_quality_normalizer import FinalQualityNormalizerConstraint  # 链尾：prompt 预算/单运镜/kf 时间窗/blood 过渡
-from .emotion_visualization_repair import EmotionVisualizationRepairConstraint
+from .emotion_visualization_repair import EmotionVisualizationRepairConstraint  # noqa: F401 （2026-12-05 退场保留）
 from .weapon_state_consistency import WeaponStateConsistencyConstraint
 
 # v6.76/v6.77（09-19）：**7 个 _Final 重复注册实例已全部删除**。
@@ -184,10 +184,16 @@ ALL_CONSTRAINTS.extend([
     # 按字面量匹配的防腐测试看不见——所以那条检查也一并加宽（见
     # `tests/shared/test_semantic_barrier.py::test_late_constraints_are_report_only`）。
     GroupActorContinuityConstraint(),  # 恢复群体主体并同步关键帧在场状态
-    # v6.84：`emotion_visualization_repair` 的 `shot[field] = fixed` 走的字段表
-    # 含 `motion_desc`——同样是**审计段里的时间字段写入者**（只是本片数据还没
-    # 触发）。加宽的静态检查抓到它，一并前移。
-    EmotionVisualizationRepairConstraint(),  # 最终模型可见字段情绪可视化门
+    # 2026-12-05（Wave 1 / Commit 3）`emotion_visualization_repair` **退场**：
+    # 它是 v6.4x 时代给弱模型兜底的「抽象情绪词 → 固定动作快照」改写（HARD），
+    # 词表来自早年古装短剧样本（`_EMOTION_ACTION_MAP`），换题材即无效负担；
+    # 且它按**字段表批量改写** `prompt/ff_desc/lf_desc/motion_desc` 与
+    # `keyframes[*].desc`——只要注册在审计段就会踩 `time_field_audit_write`，
+    # 当年为此被前移到第 1 段。能力去向：`split_continuity` 在拆分产出的**新镜**
+    # 上仍按需调用同一 `_fix_emotion_visualization`（只处理它自己刚生成的文本），
+    # 抽象情绪的可视化要求改由 Prompt 约束表达，不再做全稿事后改写。
+    # 模块文件保留（旧 import / tests_local 单测不炸），仅移出链路。
+    # EmotionVisualizationRepairConstraint(),  # 退场（2026-12-05）
     # v6.94（2026-09-22 21:32 实测）：`prompt_repetition` 的字段表
     # `fields = ("prompt", "ff_desc", "lf_desc", "motion_desc")` 含 `motion_desc`，
     # 而写入是 `for fld in self.fields: shot[fld] = new_v`——**变量下标**。
@@ -199,10 +205,16 @@ ALL_CONSTRAINTS.extend([
     # （见 `tests/shared/test_semantic_barrier.py`）。它是纯文本去重（复读机/名字连跑/
     # 修复指令回显），本属第 1 段。
     PromptRepetitionConstraint(),
-    # v6.94（09-22）：加宽后的**静态防腐检查**当场抓到同类第二个——`boat_width`
-    # 的字段表同为 `("prompt", "ff_desc", "lf_desc", "motion_desc")`、写入同为
-    # `shot[fld] = new_var`，注册位置也在审计段（本片数据未触发，属潜在写入者）。
-    BoatWidthConstraint(),
+    # 2026-12-05（Wave 1 / Commit 3）`boat_width` **退场**：判定与改写都绑死
+    # 「小舟船宽」，现代/都市/科幻题材里整条约束都是空转；当年被前移到第 1 段
+    # 也是因为它按字段表改写含 `motion_desc` 的四个字段。
+    # 能力去向：尺寸只由**真正的消费者**在成像前按 `scene_objects` 注入
+    # （Step02a `vimax_bridge._inject_object_size_anchor`、Step02b
+    # `prompt_builder._build_space_object_anchor`，共用
+    # `shared.scene_objects_bank.iter_matched_scene_objects` 这一份匹配协议）；
+    # 正文事后补尺寸已被 M04（2026-11-22）判定为 `duplicate_injection` 来源。
+    # 模块文件保留（旧 import / tests_local 单测不炸），仅移出链路。
+    # BoatWidthConstraint(),  # 退场（2026-12-05）
     # v6.102（第十六次修复项 #3）：**时段数 > KF 数 → 合并相邻时段**。
     # 放在①段的**最后**：它要读已经定稿的 `motion_desc` 与 `keyframes`，
     # 而它写的是 `motion_desc`（时间字段），必须在审计段之前跑完。
@@ -212,7 +224,14 @@ ALL_CONSTRAINTS.extend([
     GazeDirectionConstraint(),
     PropPositionConstraint(),
     KfPrePostConflictConstraint(),
-    OpeningEmptyShotInsertConstraint(),
+    # 2026-12-05（Wave 1 / Commit 3）`opening_empty_shot_insert` **退场**：
+    # 它是「开篇前三镜必须有建立空镜」的旧短剧开篇口径，判据是固定词表
+    # （空镜/环境/远景/特写/水波/树影），现代/室内开场一律命中不了 →
+    # 每轮稳定报同一条不可行动的 warn（本约束自 v6.99 起已 report-only，
+    # 早就不再插镜）。开场节奏判定保留在 `opening_empty_shot_cap`（有确定性
+    # 合并）与 `quality_issues.is_opening_empty_shot`（检测源单一）。
+    # 模块文件保留（旧 import / tests_local 单测不炸），仅移出链路。
+    # OpeningEmptyShotInsertConstraint(),  # 退场（2026-12-05）
     OpeningEmptyShotCapConstraint(),
     # Phase 3
     MotionTimeIntegrityConstraint(),  # 先修非法时间段，再进入拆镜/关键帧链
@@ -304,7 +323,15 @@ ALL_CONSTRAINTS.extend([
     GazeTypoConstraint(),  # F14 目光错别字归一：倒倒→紧紧（v6.62.1, 09-06）
     # v6.62.2 (09-07) 通用兜底加严：4 个新约束，不绑小说角色，跨章节/换书自动跟随
     OpeningCharacterPresenceConstraint(),  # R2 前 2 镜必含 1 个角色（从 script.characters 动态取）
-    OpeningEmptyShotRemoveConstraint(),     # R2b 开头空镜硬删除
+    # 2026-12-05（Wave 1 / Commit 3）`opening_empty_shot_remove` **退场**：
+    # 与 `opening_empty_shot_insert` 互为镜像口径（一个要求开场必须有空镜，
+    # 一个报告开场空镜过多），两条同时注册等于每章固定输出一对矛盾建议；
+    # 本约束自 v6.99 起已是纯报告（INFO），且它的历史形态 `shots.pop(0)`
+    # 属审计段结构写入——`STRUCTURAL_SANCTIONED_WRITERS` 至今为空集，
+    # 「删掉整镜还能证明语义等价」这条路已被审核否掉（见 shared/semantic_barrier.py）。
+    # 开篇空镜是否过多由 `opening_empty_shot_cap` 判定并合并。
+    # 模块文件保留（旧 import / tests_local 单测不炸），仅移出链路。
+    # OpeningEmptyShotRemoveConstraint(),     # 退场（2026-12-05）
     DialogueDensityConstraint(),            # R3 对白镜占比 ≥ 30%（仅看通用对话关键词）
     DialogueGroundingConstraint(),
     FrameLayoutsRequiredConstraint(),      # R4 frame_layouts 必填 + 长度对齐

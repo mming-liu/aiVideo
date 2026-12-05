@@ -22,10 +22,11 @@ def test_shared_constraints_are_registered():
     from step01_script_gen.constraints import ALL_CONSTRAINTS
 
     names = {constraint.name for constraint in ALL_CONSTRAINTS}
+    # `opening_empty_shot_insert` 已于 2026-12-05 退场（旧短剧开篇口径、纯报告、
+    # 判据是固定词表）——不再属于「共享约束」；开场节奏仍由 opening_empty_shot_cap 守。
     expected = {
         "core_keyword_coverage",
         "role_anchor",
-        "opening_empty_shot_insert",
         "climax_distribution",
         "overshoulder_consistency",
         "frame_spec_repair",

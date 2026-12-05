@@ -4,7 +4,6 @@ import pytest
 
 from step01_script_gen.validation import _EMOTION_ACTION_MAP, _fix_emotion_visualization
 from step01_script_gen.constraints.context import ConstraintContext
-from step01_script_gen.constraints.emotion_visualization_repair import EmotionVisualizationRepairConstraint, _strip_frame_state_wrapper
 
 
 @pytest.mark.parametrize("emotion, action", _EMOTION_ACTION_MAP.items())
@@ -29,19 +28,21 @@ def test_free_prose_and_compound_or_negated_states_are_not_guessed(text):
     assert _fix_emotion_visualization(text) == text
 
 
-def test_real_constraint_preserves_scene_and_is_idempotent_in_all_fields_and_hook():
-    scene = "枯柳枝条毫无生气地耷拉，画面空无一人。"
-    fields = ("prompt", "ff_desc", "lf_desc", "motion_desc")
-    shot = {"index": 1, **dict.fromkeys(fields, scene), "keyframes": [{"desc": scene}]}
-    actor = {"index": 2, **dict.fromkeys(fields, "表情：慵懒"), "keyframes": [{"desc": "神情：不满"}]}
-    script = {"shots": [shot, actor], "hook": copy.deepcopy(actor)}
-    ctx = ConstraintContext.from_script(script)
-    constraint = EmotionVisualizationRepairConstraint()
-    assert constraint.apply(ctx)
-    assert shot == {"index": 1, **dict.fromkeys(fields, scene), "keyframes": [{"desc": _strip_frame_state_wrapper(scene)}]}
-    fixed = copy.deepcopy(script)
-    assert constraint.apply(ctx) == []
-    assert script == fixed
+def test_the_chain_no_longer_bulk_rewrites_emotion_labels():
+    """2026-12-05（Wave 1 / Commit 3）：`emotion_visualization_repair` 已移出链路.
+
+    它当年给弱模型兜底，把「表情：X」按固定动作表批量改写到
+    `prompt/ff_desc/lf_desc/motion_desc` 与 `keyframes[*].desc`；词表来自早年
+    古装样本，换题材即无效，且只要注册就必然踩审计段时间字段红线。
+    抽象情绪的可视化要求改由 Prompt 表达；`_fix_emotion_visualization` 只保留给
+    `split_continuity` 在**它自己刚拆出来的新镜**上按需使用。
+    """
+    from step01_script_gen.constraints.engine import apply_constraints
+
+    shot = {"index": 1, "prompt": "[中景] 甲站在门边，表情：慵懒；乙神情：不满"}
+    apply_constraints(ConstraintContext.from_script({"shots": [shot]}))
+    assert "表情：慵懒" in shot["prompt"], "整稿批量改写已退场"
+    assert "神情：不满" in shot["prompt"]
 
 
 def test_role_anchor_keeps_the_complete_description_in_the_real_constraint():

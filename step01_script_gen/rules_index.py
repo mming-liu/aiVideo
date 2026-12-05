@@ -38,6 +38,17 @@ class RuleEntry(TypedDict, total=False):
 # ---------------------------------------------------------------------------
 # 规则索引（按版本号降序，最新版在前）
 # ---------------------------------------------------------------------------
+#
+# 退场登记（2026-12-05，Wave 1 架构减法）
+# -------------------------------------
+# 本索引是**版本历史**：条目里写的约束名是「该版本引入/改动过什么」，退场不改写历史。
+# 但读索引的人常把它当**当前链上成员表**，所以在这里集中登记一次「已移出链、模块保留」：
+#   Commit 2（`char_layout` 双轨退场）：`char_layout_sync`、`multi_char_layout_depth`、
+#     `facing_to_gaze`、`surface_backfill`；
+#   Commit 3（旧约束与非通用默认值）：`emotion_visualization_repair`、`boat_width`、
+#     `opening_empty_shot_insert`、`opening_empty_shot_remove`。
+# 逐条退场理由与能力去向见 `constraints/__init__.py` 的 `ALL_CONSTRAINTS` 注释。
+# **当前链上成员以 `ALL_CONSTRAINTS` 为准**；索引里出现名字 ≠ 仍在链上。
 
 RULES_INDEX: dict[str, RuleEntry] = {
     # ========================================================================
@@ -1501,7 +1512,7 @@ RULES_INDEX: dict[str, RuleEntry] = {
             "combat_impact",            # W3: 打击反馈
             "char_layout_sync",         # N: char_layout 同步（2026-12-05 退场：归一迁入 frame_spec_repair）
             "facing_to_gaze",           # T2: 面向→凝望（2026-12-05 退场：由 frame_layouts.gaze_target 承载）
-            "boat_width",               # T1: 船体宽度
+            "boat_width",               # T1: 船体宽度（2026-12-05 退场：尺寸改由成像前按 scene_objects 注入）
             "prompt_repetition",        # P: 复读机
             "platform_compliance",      # O: 首镜 AI 生成标注
             # conflict_detector：独立检测器（engine.detect_and_log 直调，非 Constraint 子类）

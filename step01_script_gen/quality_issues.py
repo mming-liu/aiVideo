@@ -763,7 +763,8 @@ def _semantic_audit_shot_id(diff_line: str):
 _OPENING_EMPTY_WINDOW = 3      # 只看前 N 镜
 _OPENING_EMPTY_MAX = 1         # 前 N 镜最多允许几个空镜
 
-# 空镜关键词（与 `opening_empty_shot_insert` 同组词表）
+# 空镜关键词（`opening_empty_shot_cap` 与本节共用这一份——2026-12-05 起
+# `opening_empty_shot_insert` / `_remove` 已退场，词表不再有第二个副本）
 _OPENING_EMPTY_HINTS = ("空镜", "环境", "远景", "水波", "树影")
 # 核心事件词——含这些的镜头即使 main_subject 像空镜也不算
 _OPENING_EVENT_HINTS = (
