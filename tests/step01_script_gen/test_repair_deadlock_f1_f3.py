@@ -126,9 +126,19 @@ def test_repair_prompt_contains_c6_cross_field_redline():
     assert "跨字段禁复制红线" in redline
     assert "duplicate_injection" in redline
     assert "整轮回滚" in redline
+    coupling = _rr._FRAME_COUPLING_REDLINE
+    assert "改名与离场联动红线" in coupling
+    # 身份合并时新名字不得写进空镜帧描述（会触发 offscreen_character_name_leak）
+    assert "offscreen_character_name_leak" in coupling
+    assert "尚未现身" in coupling
+    # 中途离场时保留 lf 布局条目并置 on_screen=false（否则 static_subject_frame_gap）
+    assert "static_subject_frame_gap" in coupling
+    assert "on_screen=false" in coupling
     source = inspect.getsource(_rr._repair_shot_warnings)
     assert source.count("_C6_CROSS_FIELD_REDLINE") >= 2, (
         "结构化修复 Prompt 与单行回退 Prompt 都必须带 C6 红线")
+    assert source.count("_FRAME_COUPLING_REDLINE") >= 2, (
+        "结构化修复 Prompt 与单行回退 Prompt 都必须带改名/离场联动红线")
 
 
 def test_cross_field_duplicate_exposes_field_pair():

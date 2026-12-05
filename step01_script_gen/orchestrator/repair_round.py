@@ -34,6 +34,23 @@ _C6_CROSS_FIELD_REDLINE = (
     "（`prompt↔motion_desc` 等字段对被抓到时，拒收反馈会明确回喂是哪一对）。\n"
 )
 
+#: 2026-12-05 第 1 章重跑实测（run 20261205T114537）：修复轮在两条已启用规则之间来回
+#: 抵消——① 身份合并（佃仆→张十三）时把新名字写进「尚未现身」的空镜帧描述 →
+#: `offscreen_character_name_leak`；② 为消除离场者名字而删掉 lf 布局条目/改名 →
+#: `static_subject_frame_gap`（缺离场依据）。两条都是**可避免的修复写法**，在 Prompt 里
+#: 显式写清，避免每轮"修 A 造 B"整轮回滚。
+_FRAME_COUPLING_REDLINE = (
+    "**改名与离场联动红线（防新阻塞）**：\n"
+    "1. 把某角色改为另一已注册角色（改名/身份合并）时：只有在**该帧布局条目同步改名"
+    "并置 `on_screen=true`** 的帧描述里才可写新名字；空镜/尚未入场的帧描述**不得写"
+    "该角色名**——写「尚未现身」「画外」同样算写入（生图模型会把名字画出来），"
+    "会立刻触发 `offscreen_character_name_leak` 并整轮回滚。\n"
+    "2. 角色在本镜**中途离场**时：目标帧（通常是 `lf`）布局**保留该角色条目并置"
+    " `on_screen=false`**（保留 pose/states 作为离场依据），**不要整条删除或改名**"
+    "——删除会让 `static_subject_frame_gap` 判「缺离场依据」并整轮回滚；"
+    "`lf_desc` 用泛称（如「画外水下人影已没」「身后无人」），**不要写角色名**。\n"
+)
+
 
 def _describe_blocking_key(key) -> str:
     """把 `new_blocking_keys` 的元组渲染成可读定位（含字段对），用于拒收反馈."""
@@ -1013,7 +1030,8 @@ def _repair_shot_warnings(script: dict, novel_text: str,
             "**本轮允许修改的字段路径**；未列入的字段必须**逐字照抄原镜**，"
             "改一个字节都会让整批回滚（motion_desc / temporal_plan / keyframes / duration "
             "默认不在授权内，除非问题明确点名）。\n"
-            + _C6_CROSS_FIELD_REDLINE +
+            + _C6_CROSS_FIELD_REDLINE
+            + _FRAME_COUPLING_REDLINE +
             "结构字段必须彼此自洽：keyframes 与 frame_layouts.kfs 等长；"
             "kf.t_sec 落在 (0, duration] 内；stage 取 pre/approach/climax/react/exit/after。\n"
             "**若 `allowed_fields` 里出现 `keyframes`**（只出现在「kf 时段缺段」这类"
@@ -1153,7 +1171,8 @@ def _repair_shot_warnings(script: dict, novel_text: str,
             "每个被点名镜头恰好出现一次（重复/遗漏/多出则整批回滚）。"
             "未点名镜头绝不出现；镜头内**未被 warn 授权的字段逐字保留**"
             "（见 REPAIR FEEDBACK 的 allowed_fields）。"
-            + _C6_CROSS_FIELD_REDLINE +
+            + _C6_CROSS_FIELD_REDLINE
+            + _FRAME_COUPLING_REDLINE +
             f"{_global_block}"
             + _top3_hint +
             "**手术刀原则（最高优先级）**：一条 warn 只改它授权范围内、解决该问题所需的字段"
