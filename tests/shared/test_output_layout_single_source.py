@@ -208,7 +208,7 @@ def test_audit_and_index_share_the_single_classifier():
 
 @pytest.mark.parametrize("name,kind", [
     ("part_01", "flat_formal_part"),
-    ("part_01_杀青州", "flat_formal_part"),
+    ("part_01_北城", "flat_formal_part"),
     ("global", "flat_formal_global"),
 ])
 def test_flat_formal_kinds_are_never_stray(tmp_path, name, kind):

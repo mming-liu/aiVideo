@@ -21,19 +21,19 @@ if str(_ROOT) not in sys.path:
 def _shot(index: int, *, with_kf: bool = True) -> dict:
     shot = {
         "index": index,
-        "scene": "照月湾",
-        "location": "照月湾小舟",
-        "main_subject": "杨旭",
-        "prompt": f"中景，镜头{index}杨旭立在船头",
-        "motion_desc": f"0-3秒：杨旭抬手；3-6秒：杨旭转身",
-        "ff_desc": "杨旭立在船头",
-        "lf_desc": "杨旭转身面向船舱",
+        "scene": "南岸水湾",
+        "location": "南岸水湾小舟",
+        "main_subject": "角色甲",
+        "prompt": f"中景，镜头{index}角色甲立在船头",
+        "motion_desc": f"0-3秒：角色甲抬手；3-6秒：角色甲转身",
+        "ff_desc": "角色甲立在船头",
+        "lf_desc": "角色甲转身面向船舱",
         "duration": 6.0,
         "duration_sec": 6.0,
         "variation_type": "small",
         "keyframes": [
-            {"desc": "杨旭抬手", "t_sec": 1.5, "stage": "approach"},
-            {"desc": "杨旭转身", "t_sec": 4.5, "stage": "exit"},
+            {"desc": "角色甲抬手", "t_sec": 1.5, "stage": "approach"},
+            {"desc": "角色甲转身", "t_sec": 4.5, "stage": "exit"},
         ] if with_kf else [],
     }
     return shot

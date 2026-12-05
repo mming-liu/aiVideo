@@ -216,14 +216,14 @@ class TestR03G1StructuralAndFlaky:
     """R03a: G1 精确结构字段实质变更关闭 + 整镜字节未改波动分流 + 改无关字段仍阻断."""
 
     def _make_issue(self, *, shot_id="1", field_path="frame_layouts.ff[0].on_screen",
-                    evidence="杨旭站在船头"):
+                    evidence="角色甲站在船头"):
         return _qi.Issue(
             code="model_audit_OFFSCREEN_ACTIVE_STATE",
             severity="visual_risk",
             message="离场状态未同步",
             shot_id=shot_id,
             frame_id="ff",
-            entity_id="杨旭",
+            entity_id="角色甲",
             field_path=field_path,
             evidence=evidence,
             repair_targets=[{"shot_id": shot_id, "field_path": field_path}],
@@ -234,14 +234,14 @@ class TestR03G1StructuralAndFlaky:
         """正例：精确结构字段实质变更 ⇒ G1 关闭（即使文案常见词仍在）."""
         issue = self._make_issue(
             field_path="frame_layouts.ff[0].on_screen",
-            evidence="杨旭站在船头",
+            evidence="角色甲站在船头",
         )
         before = {
             "shots": [{
                 "index": 1,
-                "ff_desc": "杨旭站在船头望向江面",
-                "prompt": "杨旭站在船头",
-                "frame_layouts": {"ff": [{"name": "杨旭", "on_screen": True}]},
+                "ff_desc": "角色甲站在船头望向江面",
+                "prompt": "角色甲站在船头",
+                "frame_layouts": {"ff": [{"name": "角色甲", "on_screen": True}]},
             }]
         }
         after = copy.deepcopy(before)
@@ -261,15 +261,15 @@ class TestR03G1StructuralAndFlaky:
         """反例：改了无关字段（如 duration_sec），结构字段未变且证据仍在 ⇒ 仍阻断."""
         issue = self._make_issue(
             field_path="frame_layouts.ff[0].on_screen",
-            evidence="杨旭站在船头",
+            evidence="角色甲站在船头",
         )
         before = {
             "shots": [{
                 "index": 1,
                 "duration_sec": 5.0,
-                "ff_desc": "杨旭站在船头望向江面",
-                "prompt": "杨旭站在船头",
-                "frame_layouts": {"ff": [{"name": "杨旭", "on_screen": True}]},
+                "ff_desc": "角色甲站在船头望向江面",
+                "prompt": "角色甲站在船头",
+                "frame_layouts": {"ff": [{"name": "角色甲", "on_screen": True}]},
             }]
         }
         after = copy.deepcopy(before)
@@ -289,17 +289,17 @@ class TestR03G1StructuralAndFlaky:
         """反例：只改自由文本字段 prompt 且问题证据未消 ⇒ 不算精确结构字段关闭，仍阻断."""
         issue = self._make_issue(
             field_path="prompt",
-            evidence="杨旭站在船头",
+            evidence="角色甲站在船头",
         )
         before = {
             "shots": [{
                 "index": 1,
-                "prompt": "杨旭站在船头（旧）",
-                "frame_layouts": {"ff": [{"name": "杨旭", "on_screen": True}]},
+                "prompt": "角色甲站在船头（旧）",
+                "frame_layouts": {"ff": [{"name": "角色甲", "on_screen": True}]},
             }]
         }
         after = copy.deepcopy(before)
-        after["shots"][0]["prompt"] = "杨旭站在船头（新）"
+        after["shots"][0]["prompt"] = "角色甲站在船头（新）"
 
         flaky: list = []
         unclosed = _ra._g1_unclosed_issues(
@@ -313,12 +313,12 @@ class TestR03G1StructuralAndFlaky:
 
     def test_g1_unchanged_shot_bytes_flaky_downgraded_to_advisory(self):
         """正例：整镜字节未改且同温复审不再报 ⇒ 分流至 flaky_downgraded 记 advisory."""
-        issue = self._make_issue(field_path="prompt", evidence="杨旭站在船头")
+        issue = self._make_issue(field_path="prompt", evidence="角色甲站在船头")
         script = {
             "shots": [{
                 "index": 1,
-                "prompt": "杨旭站在船头",
-                "frame_layouts": {"ff": [{"name": "杨旭", "on_screen": True}]},
+                "prompt": "角色甲站在船头",
+                "frame_layouts": {"ff": [{"name": "角色甲", "on_screen": True}]},
             }]
         }
         flaky: list = []

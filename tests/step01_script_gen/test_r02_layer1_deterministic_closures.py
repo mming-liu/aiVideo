@@ -32,32 +32,32 @@ class TestLayoutPresenceGapNormalizationReal:
     """布局在场缺口补齐——端到端调用 shared.script_preflight."""
 
     def test_partial_kf1_missing_single_character_filled(self):
-        """真实场景：kf1 已有张十三、听香，唯独缺杨旭 → 补齐杨旭且保留他人，检查器归零."""
+        """真实场景：kf1 已有角色丙、角色乙，唯独缺角色甲 → 补齐角色甲且保留他人，检查器归零."""
         script = {
             "shots": [
                 {
                     "index": 16,
                     "keyframes": [
-                        {"t_sec": 1.0, "desc": "张十三、听香与杨旭在船舱对视"},
-                        {"t_sec": 3.0, "desc": "张十三举杯示意，听香低头"},
+                        {"t_sec": 1.0, "desc": "角色丙、角色乙与角色甲在船舱对视"},
+                        {"t_sec": 3.0, "desc": "角色丙举杯示意，角色乙低头"},
                         {"t_sec": 5.0, "desc": "三人同时起身"},
                     ],
                     "frame_layouts": {
                         "ff": [],
                         "kfs": [
                             [
-                                {"name": "张十三", "on_screen": True, "position": "画左", "props": []},
-                                {"name": "听香", "on_screen": True, "position": "画中", "props": ["油纸伞"]},
-                                {"name": "杨旭", "on_screen": True, "position": "画右", "props": ["折扇"]},
+                                {"name": "角色丙", "on_screen": True, "position": "画左", "props": []},
+                                {"name": "角色乙", "on_screen": True, "position": "画中", "props": ["油纸伞"]},
+                                {"name": "角色甲", "on_screen": True, "position": "画右", "props": ["折扇"]},
                             ],
                             [
-                                {"name": "张十三", "on_screen": True, "position": "画左", "props": []},
-                                {"name": "听香", "on_screen": True, "position": "画中", "props": ["油纸伞"]},
+                                {"name": "角色丙", "on_screen": True, "position": "画左", "props": []},
+                                {"name": "角色乙", "on_screen": True, "position": "画中", "props": ["油纸伞"]},
                             ],
                             [
-                                {"name": "张十三", "on_screen": True, "position": "画左", "props": []},
-                                {"name": "听香", "on_screen": True, "position": "画中", "props": ["油纸伞"]},
-                                {"name": "杨旭", "on_screen": True, "position": "画右", "props": ["折扇"]},
+                                {"name": "角色丙", "on_screen": True, "position": "画左", "props": []},
+                                {"name": "角色乙", "on_screen": True, "position": "画中", "props": ["油纸伞"]},
+                                {"name": "角色甲", "on_screen": True, "position": "画右", "props": ["折扇"]},
                             ],
                         ],
                         "lf": [],
@@ -68,13 +68,13 @@ class TestLayoutPresenceGapNormalizationReal:
 
         before_gaps = _preflight_layout_gaps(script)
         assert len(before_gaps) == 1
-        assert "杨旭" in before_gaps[0]["message"]
+        assert "角色甲" in before_gaps[0]["message"]
 
         changed = _normalize_layout_presence_gaps(script)
         assert changed == 1
 
         kf1_entries = script["shots"][0]["frame_layouts"]["kfs"][1]
-        assert [e["name"] for e in kf1_entries] == ["张十三", "听香", "杨旭"]
+        assert [e["name"] for e in kf1_entries] == ["角色丙", "角色乙", "角色甲"]
         # 深拷贝独立性
         kf1_entries[2]["props"].append("新道具")
         assert script["shots"][0]["frame_layouts"]["kfs"][0][2]["props"] == ["折扇"]
@@ -171,23 +171,23 @@ class TestReleasedPropsNormalizationReal:
     """道具放下同步——端到端调用 cross_field_checks."""
 
     def test_only_removes_released_prop_and_preserves_other_props_and_actors(self):
-        """反例验证：同帧「杨旭放下酒壶，右手仍紧握折扇，身旁听香手持油纸伞」只删酒壶，保留折扇与油纸伞."""
+        """反例验证：同帧「角色甲放下酒壶，右手仍紧握折扇，身旁角色乙手持油纸伞」只删酒壶，保留折扇与油纸伞."""
         script = {
             "shots": [
                 {
                     "index": 5,
-                    "ff_desc": "杨旭放下酒壶，右手仍紧握折扇，身旁听香手持油纸伞",
-                    "lf_desc": "杨旭手执折扇，听香撑伞静立",
+                    "ff_desc": "角色甲放下酒壶，右手仍紧握折扇，身旁角色乙手持油纸伞",
+                    "lf_desc": "角色甲手执折扇，角色乙撑伞静立",
                     "keyframes": [],
                     "frame_layouts": {
                         "ff": [
-                            {"name": "杨旭", "on_screen": True, "props": ["酒壶", "折扇"]},
-                            {"name": "听香", "on_screen": True, "props": ["油纸伞"]},
+                            {"name": "角色甲", "on_screen": True, "props": ["酒壶", "折扇"]},
+                            {"name": "角色乙", "on_screen": True, "props": ["油纸伞"]},
                         ],
                         "kfs": [],
                         "lf": [
-                            {"name": "杨旭", "on_screen": True, "props": ["折扇"]},
-                            {"name": "听香", "on_screen": True, "props": ["油纸伞"]},
+                            {"name": "角色甲", "on_screen": True, "props": ["折扇"]},
+                            {"name": "角色乙", "on_screen": True, "props": ["油纸伞"]},
                         ],
                     },
                 }
@@ -196,7 +196,7 @@ class TestReleasedPropsNormalizationReal:
 
         before_issues = _prop_possession_issues(script)
         assert len(before_issues) == 1
-        assert before_issues[0].entity_id == "杨旭"
+        assert before_issues[0].entity_id == "角色甲"
         assert "酒壶" in before_issues[0].message
 
         changed = _normalize_released_props(script)
@@ -215,13 +215,13 @@ class TestReleasedPropsNormalizationReal:
             "shots": [
                 {
                     "index": 6,
-                    "ff_desc": "杨旭放下酒壶，听香端起酒壶",
+                    "ff_desc": "角色甲放下酒壶，角色乙端起酒壶",
                     "lf_desc": "",
                     "keyframes": [],
                     "frame_layouts": {
                         "ff": [
-                            {"name": "杨旭", "on_screen": True, "props": ["酒壶"]},
-                            {"name": "听香", "on_screen": True, "props": ["酒壶"]},
+                            {"name": "角色甲", "on_screen": True, "props": ["酒壶"]},
+                            {"name": "角色乙", "on_screen": True, "props": ["酒壶"]},
                         ],
                         "kfs": [],
                         "lf": [],
@@ -232,7 +232,7 @@ class TestReleasedPropsNormalizationReal:
 
         before_issues = _prop_possession_issues(script)
         assert len(before_issues) == 1
-        assert before_issues[0].entity_id == "杨旭"
+        assert before_issues[0].entity_id == "角色甲"
 
         assert _normalize_released_props(script) == 1
         ff_entries = script["shots"][0]["frame_layouts"]["ff"]
@@ -248,13 +248,13 @@ class TestReleasedPropsNormalizationReal:
             "shots": [
                 {
                     "index": 7,
-                    "ff_desc": "杨旭坐在案前，手边放着酒壶，听香紧握油纸伞",
+                    "ff_desc": "角色甲坐在案前，手边放着酒壶，角色乙紧握油纸伞",
                     "lf_desc": "",
                     "keyframes": [],
                     "frame_layouts": {
                         "ff": [
-                            {"name": "杨旭", "on_screen": True, "props": ["酒壶"]},
-                            {"name": "听香", "on_screen": True, "props": ["油纸伞"]},
+                            {"name": "角色甲", "on_screen": True, "props": ["酒壶"]},
+                            {"name": "角色乙", "on_screen": True, "props": ["油纸伞"]},
                         ],
                         "kfs": [],
                         "lf": [],
@@ -313,40 +313,40 @@ class TestFrameSandwichGapNormalizationReal:
             "shots": [
                 {
                     "index": 11,
-                    "ff_desc": "水面平静，听香长发披散俯身船头，杨旭仰卧船头甲板",
-                    "lf_desc": "神秘人蹲踞船舷，听香抓舷歪身，杨旭仰卧船头甲板",
+                    "ff_desc": "水面平静，角色乙长发披散俯身船头，角色甲仰卧船头甲板",
+                    "lf_desc": "神秘人蹲踞船舷，角色乙抓舷歪身，角色甲仰卧船头甲板",
                     "motion_desc": "0-2秒：水面微澜；2-4秒：神秘人跃上船舷",
                     "keyframes": [
-                        {"t_sec": 1.0, "stage": "approach", "desc": "听香俯身船头，杨旭仰卧甲板"},
-                        {"t_sec": 3.0, "stage": "climax", "desc": "神秘人按船舷跃起，杨旭仰卧甲板"},
+                        {"t_sec": 1.0, "stage": "approach", "desc": "角色乙俯身船头，角色甲仰卧甲板"},
+                        {"t_sec": 3.0, "stage": "climax", "desc": "神秘人按船舷跃起，角色甲仰卧甲板"},
                     ],
                     "frame_layouts": {
                         "ff": [
-                            {"name": "听香", "on_screen": True, "position": "画右",
+                            {"name": "角色乙", "on_screen": True, "position": "画右",
                              "pose": "俯身", "gaze_target": "画下", "props": []},
-                            {"name": "杨旭", "on_screen": True, "position": "画左",
+                            {"name": "角色甲", "on_screen": True, "position": "画左",
                              "pose": "仰卧船头", "gaze_target": "无", "props": ["钓竿"]},
                         ],
                         "kfs": [
                             [
-                                {"name": "听香", "on_screen": True, "position": "画右",
+                                {"name": "角色乙", "on_screen": True, "position": "画右",
                                  "pose": "俯身", "gaze_target": "画下", "props": []},
                             ],
                             [
                                 {"name": "神秘人", "on_screen": True, "position": "画左",
                                  "pose": "按舷", "gaze_target": "画右", "props": []},
-                                {"name": "听香", "on_screen": True, "position": "画右",
+                                {"name": "角色乙", "on_screen": True, "position": "画右",
                                  "pose": "歪身", "gaze_target": "画左", "props": []},
-                                {"name": "杨旭", "on_screen": True, "position": "画左",
+                                {"name": "角色甲", "on_screen": True, "position": "画左",
                                  "pose": "仰卧船头", "gaze_target": "无", "props": []},
                             ],
                         ],
                         "lf": [
                             {"name": "神秘人", "on_screen": True, "position": "画左",
                              "pose": "蹲踞", "gaze_target": "画右", "props": []},
-                            {"name": "听香", "on_screen": True, "position": "画右",
+                            {"name": "角色乙", "on_screen": True, "position": "画右",
                              "pose": "抓舷", "gaze_target": "画左", "props": []},
-                            {"name": "杨旭", "on_screen": True, "position": "画左",
+                            {"name": "角色甲", "on_screen": True, "position": "画左",
                              "pose": "仰卧船头", "gaze_target": "无", "props": ["钓竿"]},
                         ],
                     },
@@ -356,13 +356,13 @@ class TestFrameSandwichGapNormalizationReal:
 
         before = self._sandwich_issues_only(script)
         assert {(i.code, i.frame_id, i.entity_id) for i in before} == {
-            ("frame_presence_gap", "kf0", "杨旭"),
-            ("prop_sandwich_gap", "kf1", "杨旭"),
+            ("frame_presence_gap", "kf0", "角色甲"),
+            ("prop_sandwich_gap", "kf1", "角色甲"),
         }
 
         assert _normalize_frame_sandwich_gaps(script) == 1
         kfs = script["shots"][0]["frame_layouts"]["kfs"]
-        assert [e["name"] for e in kfs[0]] == ["听香", "杨旭"]
+        assert [e["name"] for e in kfs[0]] == ["角色乙", "角色甲"]
         assert kfs[0][1]["props"] == ["钓竿"]
         # 深拷贝独立性
         kfs[0][1]["props"].append("测试物")
@@ -379,16 +379,16 @@ class TestFrameSandwichGapNormalizationReal:
             "shots": [
                 {
                     "index": 10,
-                    "ff_desc": "杨旭握钓竿立于船头",
-                    "lf_desc": "杨旭接过钓竿重新握住",
-                    "motion_desc": "0-2秒：杨旭放下钓竿又重新拿起；2-4秒：杨旭走入船舱后走出",
+                    "ff_desc": "角色甲握钓竿立于船头",
+                    "lf_desc": "角色甲接过钓竿重新握住",
+                    "motion_desc": "0-2秒：角色甲放下钓竿又重新拿起；2-4秒：角色甲走入船舱后走出",
                     "keyframes": [
                         {"t_sec": 2.0, "stage": "climax", "desc": "船头空出片刻"},
                     ],
                     "frame_layouts": {
-                        "ff": [{"name": "杨旭", "on_screen": True, "props": ["钓竿"]}],
-                        "kfs": [[{"name": "杨旭", "on_screen": False, "props": []}]],
-                        "lf": [{"name": "杨旭", "on_screen": True, "props": ["钓竿"]}],
+                        "ff": [{"name": "角色甲", "on_screen": True, "props": ["钓竿"]}],
+                        "kfs": [[{"name": "角色甲", "on_screen": False, "props": []}]],
+                        "lf": [{"name": "角色甲", "on_screen": True, "props": ["钓竿"]}],
                     },
                 }
             ]
@@ -400,7 +400,7 @@ class TestFrameSandwichGapNormalizationReal:
 
 
 def test_repair_round_ff_lf_only_syncs_kfs_before_new_blocking(monkeypatch):
-    """端到端复现 shot_10/11：仅授权改 ff/lf 补杨旭与钓竿 → 修复事务验收前自动同步 kfs，零退化接受."""
+    """端到端复现 shot_10/11：仅授权改 ff/lf 补角色甲与钓竿 → 修复事务验收前自动同步 kfs，零退化接受."""
     import step01_script_gen.main as m
     from step01_script_gen.quality_issues import Issue, collect_structured_issues
     from step01_script_gen.rule_registry import blocking_categories
@@ -408,13 +408,13 @@ def test_repair_round_ff_lf_only_syncs_kfs_before_new_blocking(monkeypatch):
 
     shot10 = _complete_shot(10)
     shot10["keyframes"] = [
-        {"t_sec": 1.5, "stage": "approach", "desc": "杨旭仰卧船头，左手握钓竿垂向水面"},
-        {"t_sec": 3.5, "stage": "climax", "desc": "杨旭仰卧船头，右手扣住发丝，左手仍握钓竿"},
+        {"t_sec": 1.5, "stage": "approach", "desc": "角色甲仰卧船头，左手握钓竿垂向水面"},
+        {"t_sec": 3.5, "stage": "climax", "desc": "角色甲仰卧船头，右手扣住发丝，左手仍握钓竿"},
     ]
-    shot10["motion_desc"] = "0-2.5秒：杨旭握钓竿；2.5-5秒：杨旭右手扣发，左手仍握钓竿"
-    shot10["ff_desc"] = "甲立于画左；杨旭素白轻袍仰卧画右，左手握钓竿"
-    shot10["lf_desc"] = "乙立于画右；杨旭素白轻袍仰卧画左，左手仍握钓竿"
-    shot10["prompt"] = "船头夜色，杨旭素白轻袍仰卧，左手握钓竿"
+    shot10["motion_desc"] = "0-2.5秒：角色甲握钓竿；2.5-5秒：角色甲右手扣发，左手仍握钓竿"
+    shot10["ff_desc"] = "甲立于画左；角色甲素白轻袍仰卧画右，左手握钓竿"
+    shot10["lf_desc"] = "乙立于画右；角色甲素白轻袍仰卧画左，左手仍握钓竿"
+    shot10["prompt"] = "船头夜色，角色甲素白轻袍仰卧，左手握钓竿"
     shot10["frame_layouts"] = {
         "ff": [{"name": "甲", "on_screen": True, "position": "画左", "pose": "站",
                 "gaze_target": "画右", "props": []}],
@@ -432,10 +432,10 @@ def test_repair_round_ff_lf_only_syncs_kfs_before_new_blocking(monkeypatch):
     audit_issue = Issue(
         code="model_audit_MISSING_ON_SCREEN_CHARACTER",
         severity="visual_risk",
-        message="ff/lf 布局漏掉杨旭（持钓竿）",
+        message="ff/lf 布局漏掉角色甲（持钓竿）",
         shot_id="10",
         frame_id="ff",
-        entity_id="杨旭",
+        entity_id="角色甲",
         field_path="frame_layouts.ff",
         repair_targets=[
             {"shot_id": "10", "field_path": "frame_layouts.ff"},
@@ -445,11 +445,11 @@ def test_repair_round_ff_lf_only_syncs_kfs_before_new_blocking(monkeypatch):
     )
 
     new_ff = copy.deepcopy(shot10["frame_layouts"]["ff"]) + [
-        {"name": "杨旭", "on_screen": True, "position": "画右", "pose": "仰卧",
+        {"name": "角色甲", "on_screen": True, "position": "画右", "pose": "仰卧",
          "gaze_target": "无", "props": ["钓竿"]}
     ]
     new_lf = copy.deepcopy(shot10["frame_layouts"]["lf"]) + [
-        {"name": "杨旭", "on_screen": True, "position": "画左", "pose": "仰卧",
+        {"name": "角色甲", "on_screen": True, "position": "画左", "pose": "仰卧",
          "gaze_target": "无", "props": ["钓竿"]}
     ]
     patch = {
@@ -511,6 +511,6 @@ def test_repair_round_ff_lf_only_syncs_kfs_before_new_blocking(monkeypatch):
     }
     assert gap_codes == set(), final_issues
     for kf_bucket in out["shots"][0]["frame_layouts"]["kfs"]:
-        yang = next(e for e in kf_bucket if e["name"] == "杨旭")
+        yang = next(e for e in kf_bucket if e["name"] == "角色甲")
         assert yang["on_screen"] is True
         assert "钓竿" in yang["props"]

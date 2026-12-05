@@ -20,39 +20,39 @@ if str(_ROOT) not in sys.path:
 def _base_shot(index: int = 5, *, dur: float = 6.0) -> dict:
     return {
         "index": index,
-        "narration_segment": "杨旭轻声低语。",
-        "subtitle": "杨旭轻声低语。",
-        "scene": "照月湾",
-        "location": "照月湾小舟",
-        "main_subject": "杨旭",
-        "prompt": f"中景，镜头{index}杨旭素白轻袍立在船头",
-        "motion_desc": f"0-3秒：杨旭抬手指向水面；3-{int(dur)}秒：杨旭转身踱步",
-        "ff_desc": "杨旭素白轻袍立在画右船头",
-        "lf_desc": "杨旭素白轻袍转身面向画左舱内",
+        "narration_segment": "角色甲轻声低语。",
+        "subtitle": "角色甲轻声低语。",
+        "scene": "南岸水湾",
+        "location": "南岸水湾小舟",
+        "main_subject": "角色甲",
+        "prompt": f"中景，镜头{index}角色甲素白轻袍立在船头",
+        "motion_desc": f"0-3秒：角色甲抬手指向水面；3-{int(dur)}秒：角色甲转身踱步",
+        "ff_desc": "角色甲素白轻袍立在画右船头",
+        "lf_desc": "角色甲素白轻袍转身面向画左舱内",
         "duration": dur,
         "duration_sec": dur,
         "variation_type": "small",
         "temporal_plan": {
             "events": [
                 {"start_sec": 0.0, "end_sec": 3.0,
-                 "description": "杨旭抬手指向水面", "source_quote": ""},
+                 "description": "角色甲抬手指向水面", "source_quote": ""},
                 {"start_sec": 3.0, "end_sec": dur,
-                 "description": "杨旭转身踱步", "source_quote": ""},
+                 "description": "角色甲转身踱步", "source_quote": ""},
             ]
         },
         "keyframes": [
-            {"desc": "杨旭抬手指向水面", "t_sec": 1.5, "stage": "approach"},
-            {"desc": "杨旭转身面向船舱", "t_sec": 4.5, "stage": "exit"},
+            {"desc": "角色甲抬手指向水面", "t_sec": 1.5, "stage": "approach"},
+            {"desc": "角色甲转身面向船舱", "t_sec": 4.5, "stage": "exit"},
         ],
         "frame_layouts": {
-            "ff": [{"name": "杨旭", "on_screen": True, "position": "画右",
+            "ff": [{"name": "角色甲", "on_screen": True, "position": "画右",
                     "pose": "站立", "gaze_target": "画左", "props": []}],
-            "lf": [{"name": "杨旭", "on_screen": True, "position": "画左",
+            "lf": [{"name": "角色甲", "on_screen": True, "position": "画左",
                     "pose": "站立", "gaze_target": "画左", "props": []}],
             "kfs": [
-                [{"name": "杨旭", "on_screen": True, "position": "画右",
+                [{"name": "角色甲", "on_screen": True, "position": "画右",
                   "pose": "抬手", "gaze_target": "画左", "props": []}],
-                [{"name": "杨旭", "on_screen": True, "position": "画左",
+                [{"name": "角色甲", "on_screen": True, "position": "画左",
                   "pose": "转身", "gaze_target": "画左", "props": []}],
             ],
         },
@@ -65,28 +65,28 @@ def _script_with_all_three_kf_issues() -> dict:
     # 3 段动作（0-2s / 2-4s / 4-6s），但仅 2 帧落在 0-2s 和 2-4s（缺失 4-6s 触发 kf_segment_missing），
     # 且 kf0/kf1 描述故意错配至非本时段事件（len(timed)==2 触发 kf_event_window_mismatch）。
     shot2["motion_desc"] = (
-        "0-2秒：杨旭挥动马鞭抽打骏马;"
-        "2-4秒：杨旭翻身跨下鞍镫;"
-        "4-6秒：杨旭推开朱漆大门跨入厅堂"
+        "0-2秒：角色甲挥动马鞭抽打骏马;"
+        "2-4秒：角色甲翻身跨下鞍镫;"
+        "4-6秒：角色甲推开朱漆大门跨入厅堂"
     )
     shot2["temporal_plan"] = {
         "events": [
             {"start_sec": 0.0, "end_sec": 2.0,
-             "description": "杨旭挥动马鞭抽打骏马", "source_quote": ""},
+             "description": "角色甲挥动马鞭抽打骏马", "source_quote": ""},
             {"start_sec": 2.0, "end_sec": 4.0,
-             "description": "杨旭翻身跨下鞍镫", "source_quote": ""},
+             "description": "角色甲翻身跨下鞍镫", "source_quote": ""},
             {"start_sec": 4.0, "end_sec": 6.0,
-             "description": "杨旭推开朱漆大门跨入厅堂", "source_quote": ""},
+             "description": "角色甲推开朱漆大门跨入厅堂", "source_quote": ""},
         ]
     }
     shot2["keyframes"] = [
-        {"desc": "杨旭推开朱漆大门跨入厅堂", "t_sec": 1.0, "stage": "approach"},
-        {"desc": "杨旭挥动马鞭抽打骏马前行", "t_sec": 3.0, "stage": "climax"},
+        {"desc": "角色甲推开朱漆大门跨入厅堂", "t_sec": 1.0, "stage": "approach"},
+        {"desc": "角色甲挥动马鞭抽打骏马前行", "t_sec": 3.0, "stage": "climax"},
     ]
     shot2["frame_layouts"]["kfs"] = [
-        [{"name": "杨旭", "on_screen": True, "position": "画中",
+        [{"name": "角色甲", "on_screen": True, "position": "画中",
           "pose": "推门", "gaze_target": "画前", "props": []}],
-        [{"name": "杨旭", "on_screen": True, "position": "画中",
+        [{"name": "角色甲", "on_screen": True, "position": "画中",
           "pose": "挥鞭", "gaze_target": "画左", "props": []}],
     ]
     return {"characters": [], "hook": None, "fps": 24, "shots": [shot2]}
@@ -100,7 +100,7 @@ def _fake_checklist_with_temporal_warning(script: dict) -> dict:
                 "passed": False,
                 "issues": [],
                 "warnings": [
-                    "镜头5: kf1 描述「杨旭推门后立于廊下」包含后置状态，与相邻帧时序冲突"
+                    "镜头5: kf1 描述「角色甲推门后立于廊下」包含后置状态，与相邻帧时序冲突"
                 ],
             }
         }
@@ -296,7 +296,7 @@ def test_build_step01_quality_gate_preserves_kf_details_in_advisory_bucket(monke
     monkeypatch.setattr(_mrt, "_run_prompt_checklist", _fake_checklist_with_temporal_warning)
 
     script = _script_with_all_three_kf_issues()
-    report = _build_step01_quality_gate(script, "原文：杨旭挥鞭下马推门。")
+    report = _build_step01_quality_gate(script, "原文：角色甲挥鞭下马推门。")
     assert report["kf_gate_mode"] == "advisory"
     adv_codes = {item["code"] for item in report["advisory"]}
     assert KF_CONSUMPTION_GATED_CODES <= adv_codes
@@ -449,16 +449,16 @@ def test_reference_downstream_allows_advisory_manifest_with_zero_kf_issues(
 def _three_frame_shot(index: int = 5) -> dict:
     s = _base_shot(index, dur=6.0)
     s["keyframes"] = [
-        {"desc": "杨旭起身抬手", "t_sec": 1.2, "stage": "approach"},
-        {"desc": "杨旭伸手推门", "t_sec": 3.0, "stage": "climax"},
-        {"desc": "杨旭跨入屋内", "t_sec": 5.0, "stage": "exit"},
+        {"desc": "角色甲起身抬手", "t_sec": 1.2, "stage": "approach"},
+        {"desc": "角色甲伸手推门", "t_sec": 3.0, "stage": "climax"},
+        {"desc": "角色甲跨入屋内", "t_sec": 5.0, "stage": "exit"},
     ]
     s["frame_layouts"]["kfs"] = [
-        [{"name": "杨旭", "on_screen": True, "position": "画右",
+        [{"name": "角色甲", "on_screen": True, "position": "画右",
           "pose": "抬手", "gaze_target": "画左", "props": []}],
-        [{"name": "杨旭", "on_screen": True, "position": "画中",
+        [{"name": "角色甲", "on_screen": True, "position": "画中",
           "pose": "推门", "gaze_target": "画左", "props": ["佩剑"]}],
-        [{"name": "杨旭", "on_screen": True, "position": "画左",
+        [{"name": "角色甲", "on_screen": True, "position": "画左",
           "pose": "站立", "gaze_target": "画前", "props": []}],
     ]
     return s
@@ -473,7 +473,7 @@ def test_repair_apply_aligns_kfs_diff_by_one_truncate_and_pad():
 
     over_shot = copy.deepcopy(base_shot)
     over_shot["frame_layouts"]["kfs"].append(
-        [{"name": "杨旭", "on_screen": True, "position": "画外",
+        [{"name": "角色甲", "on_screen": True, "position": "画外",
           "pose": "多余帧", "gaze_target": "画前", "props": []}]
     )
     assert len(over_shot["frame_layouts"]["kfs"]) == 4
@@ -529,8 +529,8 @@ def test_repair_apply_aligns_updates_plus_keyframe_additions_combo():
         ],
         "keyframe_additions": [
             {
-                "frame": {"t_sec": 3.0, "stage": "climax", "desc": "杨旭伸手推门"},
-                "layout": [{"name": "杨旭", "on_screen": True, "position": "画中",
+                "frame": {"t_sec": 3.0, "stage": "climax", "desc": "角色甲伸手推门"},
+                "layout": [{"name": "角色甲", "on_screen": True, "position": "画中",
                             "pose": "推门", "gaze_target": "画左", "props": []}],
             }
         ],
