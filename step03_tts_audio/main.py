@@ -174,30 +174,45 @@ def _run_candidate(*, candidate_root, attempt_id, experiment_id, scope, revision
                                  message=str(_plan_audit_exc)[:500])
             return []
         artifacts = synthesize_units(units, ctx, provider=provider)
-        checks = None
+        checks = []
         unresolved = [u.unit_id for u in units
                       if u.unit_id not in {a.unit_id for a in artifacts}]
         if unresolved:
-            checks = [{"name": "units", "status": "failed",
-                       "detail": "未产出: %s" % unresolved}]
-        publish_attempt(ctx, artifacts, status="completed" if not unresolved else "partial",
-                        checks=checks)
-        # S05：用实际音频探测时长，把所需/实际/窗口/冲突写入 attempt（不猜）。
-        from step03_tts_audio.shot_tts import _compute_voice_windows
-        _wins, _ = _compute_voice_windows(script, script.get("shots") or [])
-        _windows = {str(k): max(0.0, e - s) for k, (s, e) in _wins.items()}
+            checks.append({"name": "units", "status": "failed",
+                           "detail": "未产出: %s" % unresolved})
+        # 2026-12-05 复核 P1：候选发布的**体检必须先于 publish**——旧实现先发布
+        # `completed`、后写 voice_preparation 报告且不用其结果拒收，坏音轨以
+        # "已完成"状态进入 accepted 指针。现在报告结果直接进 checks 表并决定
+        # 发布状态；下游按 required_checks=("voice_preparation",) fail-closed。
         _paths = {a.unit_id: str(a.path) for a in artifacts}
+        _vp_ok = False
         try:
+            from step03_tts_audio.shot_tts import _compute_voice_windows
             from shared.voice_preparation import build_voice_preparation
+            _wins, _ = _compute_voice_windows(script, script.get("shots") or [])
+            _windows = {str(k): max(0.0, e - s) for k, (s, e) in _wins.items()}
             _report = build_voice_preparation(
                 script, scope=scope, windows=_windows, audio_paths=_paths,
                 require_audio_artifacts=True, plan=plan)
             _target = attempt / "voice_preparation.json"
             eio.commit_json_swap(_target, eio.prepare_json_swap(
                 _target, _report, ensure_ascii=False, indent=2))
-        except Exception as _vp_exc:  # noqa: BLE001 - 报告失败不掩盖合成结果，但必须可见
+            _vp_ok = (str(_report.get("status") or "") == "ready")
+            if not _vp_ok:
+                checks.append({"name": "voice_preparation", "status": "failed",
+                               "detail": "体检 blocked：%s"
+                                         % (list(_report.get("codes") or [])[:6])})
+            else:
+                checks.append({"name": "voice_preparation", "status": "pass",
+                               "detail": "voice_preparation=ready"})
+        except Exception as _vp_exc:  # noqa: BLE001 - 报告失败必须可见且不得放行
             eio.append_event(attempt, "voice_preparation_failed",
                              message=str(_vp_exc)[:500])
+            checks.append({"name": "voice_preparation", "status": "failed",
+                           "detail": "体检执行失败: %s" % str(_vp_exc)[:200]})
+        _vp_clean = (not unresolved) and _vp_ok
+        publish_attempt(ctx, artifacts, status="completed" if _vp_clean else "partial",
+                        checks=checks)
         # S05/A2：候选运行同样落实测时长审计（Step02b 候选/正式 plan 都可读）。
         # 路径取**本次实际产物**（attempt 内），不是正式章目录的 audio_file()。
         try:

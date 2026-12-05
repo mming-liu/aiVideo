@@ -382,11 +382,12 @@ def test_motion_plan_unknown_schema_or_revision_is_rejected(tmp_path):
 # ------------------------------------------------------------------ 候选清单（F resolver）
 
 def _manifest(tmp_path, *, package="video", revision=REV, units=None, name="m.json",
-              accepted=True):
+              accepted=True, checks=None):
     """造候选：**走生产者真实出口**（seal_manifest + commit_accepted），不手搓半成品."""
     man, _sha = seal_accepted_candidate(
         tmp_path, (name or "cand").replace(".json", "") or "cand", package=package,
-        scope={"chapter": 1}, revision=revision, source="accepted_script", units=units)
+        scope={"chapter": 1}, revision=revision, source="accepted_script", units=units,
+        checks=checks)
     if not accepted:
         eio.accepted_path(man.parent).unlink()
     return man
@@ -540,3 +541,68 @@ def test_endpoint_fades_from_text_reach_the_timeline(tmp_path):
                                     endpoints=endpoints))
     # 长词不被短词截走：中文"淡入淡出"仍是**边界**叠化
     assert _parse_transition("淡入淡出")[0] == "fade"
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-05 复核 P1：native+独立TTS旁白也消费音轨 ⇒ 候选必须带通过的体检
+# ---------------------------------------------------------------------------
+
+def test_narration_consumption_requires_voice_preparation_check(tmp_path):
+    """旁白消费（native+独立TTS旁白）fail-closed：声音候选缺/挂 voice_preparation
+    体检 ⇒ 拒收；不带该 required_checks 的旧消费方不受影响。"""
+    media, identity = _write_identity_media(tmp_path, name="n1.wav",
+                                            unit_id="narr-1")
+    body = tmp_path / "c.mp4"
+    body.write_bytes(b"z" * 10)
+    video = _manifest(tmp_path, units=[{"unit_id": "shot-1", "shot_index": 1,
+                                        "path": str(body)}])
+
+    def _audio(check_status, name="audio_a"):
+        checks = [{"name": "segments_lossless", "status": "pass"},
+                  {"name": "identity_complete", "status": "pass"},
+                  {"name": "units", "status": "pass"}]
+        if check_status is not None:
+            checks.append({"name": "voice_preparation", "status": check_status})
+        return _manifest(tmp_path, package="tts", name=f"{name}.json", units=[
+            {"unit_id": "narr-1", "kind": "narration", "narration_index": 1,
+             "path": str(media), "voice_identity": identity}], checks=checks)
+
+    # 体检 failed ⇒ 消费（旁白在计划中）必须拒收
+    with pytest.raises(TimelineError):
+        resolve_merge_candidates(video, _audio("failed"), script_revision=REV,
+                                 expect_scope={"chapter": 1},
+                                 experiment_root=tmp_path,
+                                 required_checks=("voice_preparation",))
+    # 缺该检查项（旧生产者产物）同样拒收——fail-closed
+    with pytest.raises(TimelineError):
+        resolve_merge_candidates(video, _audio(None, name="audio_missing"),
+                                 script_revision=REV,
+                                 expect_scope={"chapter": 1},
+                                 experiment_root=tmp_path,
+                                 required_checks=("voice_preparation",))
+    # 体检 pass ⇒ 放行；且不声明 required_checks 的旧消费方不受影响
+    cands = resolve_merge_candidates(video, _audio("pass", name="audio_ok"),
+                                     script_revision=REV,
+                                     expect_scope={"chapter": 1},
+                                     experiment_root=tmp_path,
+                                     required_checks=("voice_preparation",))
+    assert cands.narration[1] == media
+    cands_old = resolve_merge_candidates(video, _audio("pass", name="audio_old"),
+                                         script_revision=REV,
+                                         expect_scope={"chapter": 1},
+                                         experiment_root=tmp_path)
+    assert cands_old.narration[1] == media
+
+
+def test_step03_candidate_publishes_only_after_voice_preparation():
+    """静态单源核对：候选路径必须先跑体检、后 publish——体检结果进 checks
+    并决定发布状态，不得先发 completed 再补报告。"""
+    import inspect
+
+    import step03_tts_audio.main as m
+
+    src = inspect.getsource(m)
+    publish_pos = src.index("publish_attempt(ctx, artifacts")
+    report_pos = src.index("build_voice_preparation(")
+    assert report_pos < publish_pos, (
+        "候选路径的 voice_preparation 体检必须发生在 publish_attempt 之前")

@@ -1119,12 +1119,31 @@ def resolve_merge_candidates(video_manifest, audio_manifest=None, *, script_revi
             field_path="video_manifest")
     resolved = resolve_candidate_inputs(
         video_manifest, audio_manifest, context=context, experiment_root=experiment_root,
-        expect_scope=expect_scope, expect_script_revision=script_revision,
-        required_checks=tuple(required_checks))
+        expect_scope=expect_scope, expect_script_revision=script_revision)
     # 消费前第二次核对：manifest 与每个 unit 的文件摘要、scope/revision。
     resolved = revalidate_candidate_inputs(
         resolved, expect_scope=expect_scope,
         expect_script_revision=script_revision)
+    # 附加必需检查**只作用于声音候选**（2026-12-05 复核 P1）：F 的 resolver 会把
+    # 附加 checks 同时套到视频 manifest 上（required_checks_for("video") + extras），
+    # 声音侧的检查名套到视频包只会把一切候选判成未通过。这里在 resolver 完成指针/
+    # 摘要/身份核验之后，对同一份已核验的 audio manifest 单独核 checks 表。
+    if required_checks:
+        if audio_manifest is None:
+            raise TimelineError(
+                "audio_required_checks_without_audio",
+                "声明了必需检查项但没有声音候选 manifest", field_path="audio_manifest")
+        import json as _json
+        a_data = _json.loads(Path(audio_manifest).read_text(encoding="utf-8"))
+        checks = {str(c.get("name")): str(c.get("status"))
+                  for c in (a_data.get("checks") or []) if isinstance(c, dict)}
+        unmet = [n for n in required_checks
+                 if checks.get(n) not in ("pass", "completed", "ok")]
+        if unmet:
+            raise TimelineError(
+                "required_checks_unmet",
+                f"声音候选 required_checks 未满足: {unmet}（当前: {checks}）",
+                field_path="checks")
 
     # 生产者的编号映射（resolver 只保证 unit_id/路径/摘要，编号仍来自 manifest 声明）
     raw_units: list = []

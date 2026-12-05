@@ -825,11 +825,21 @@ def _run_merge(options, attempt, publish_lock=None):
         "（F 的 resolver 以视频 manifest 为身份锚，两侧 scope/revision 必须一致）")
     # 期望身份必须**显式声明**（F 的准入不猜"这是哪一章"）：取自本次生效配置
     from shared.run_scope import current_scope_identity
+    # 2026-12-05 复核 P1：本次计划**有图外旁白**时（native 原声 + 独立 TTS 旁白
+    # 也会消费旁白音轨），声音候选必须带通过的 voice_preparation 体检——旁白
+    # 消费不只发生在 tts_mix，不能只按混音模式或正式目录判断。旁白计划本身
+    # 判不了就按 fail-closed 要求体检。
+    try:
+        from step01_script_gen.plan_feasibility import plan_narration_entries as _pne0
+        _has_narration_plan = bool(_pne0(plan))
+    except Exception:
+        _has_narration_plan = True
     candidates = resolve_merge_candidates(
       options.video_candidates, options.audio_candidates,
       script_revision=_expected_candidate_revision(options, script, attempt),
       expect_scope=current_scope_identity(),
-      context=attempt, experiment_root=(attempt.package_root if attempt else None))
+      context=attempt, experiment_root=(attempt.package_root if attempt else None),
+      required_checks=(("voice_preparation",) if _has_narration_plan else ()))
     _logger.info(
       f"[INFO] 候选输入: 视频 {len(candidates.video_map)} / 对白 {len(candidates.dialogue)} / "
       f"旁白 {len(candidates.narration)}（video={options.video_candidates}, "
