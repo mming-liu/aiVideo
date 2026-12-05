@@ -448,6 +448,36 @@ def _within(path: Path, parent: Path) -> bool:
         return False
 
 
+def ancestor_protection_reason(path: Path, *, stop: Path) -> str:
+    """祖先链上的保护信号（2026-12-05 复核 P1-2）.
+
+    `KEEP`/`.keep` 保护的是**整棵保留树**：`debug/KEEP` 保护其全部子目录，
+    子目录自身和子树的检查都拦不住它。链接/重解析点同理——祖先一旦是
+    junction，整棵子树都在链接身后，不得穿透操作。
+
+    从 `path.parent` 向上走到 `stop`（含）为止；`path` 不在 `stop` 内时不检查
+    （调用方的 `_within` 范围检查负责拒绝它）。返回保护原因码，无保护返回空串。
+    """
+    try:
+        Path(path).relative_to(Path(stop))
+    except ValueError:
+        return ""
+    node = Path(path).parent
+    stop_p = Path(stop)
+    while True:
+        if is_reparse_or_link(node):
+            # 祖先是链接：整棵子树都在链接身后，宁可保留也不穿透
+            return "reparse_or_symlink"
+        if has_keep_marker(node):
+            return "keep_sentinel"
+        if node == stop_p:
+            return ""
+        parent = node.parent
+        if parent == node:
+            return ""
+        node = parent
+
+
 def _rel_posix(path: Path, root: Path) -> str:
     try:
         return path.resolve().relative_to(root.resolve()).as_posix()
@@ -2241,12 +2271,13 @@ def output_candidate_protection(path: Path, *, output_base: Path,
                                 active_novel_name: str | None = None) -> tuple[bool, str]:
     """迁移/清理**统一保护判定**（B3 单源，规划与执行两处共用）.
 
-    依次校验：正式产物布局 → 符号链接/重解析点 → `.keep`/`KEEP` 保留标记 →
-    `accepted.json` 采纳标记。任一项命中即返回 `(True, 原因码)`，调用方必须跳过
-    并写入 `skipped_protected`，不得移动或删除。
+    依次校验：正式产物布局 → 祖先链保护（KEEP 整树 / 链接身后）→ 符号链接/
+    重解析点 → `.keep`/`KEEP` 保留标记 → `accepted.json` 采纳标记。任一项命中即
+    返回 `(True, 原因码)`，调用方必须跳过并写入 `skipped_protected`，不得移动或删除。
 
     Args:
-        path: 待迁移/待清理的候选。
+        path: 待迁移/待清理的候选。**应传原始（未 resolve）路径**——`resolve()`
+            会把 junction 换成目标路径，链接身份随之丢失（2026-12-05 复核 P1-1）。
         output_base: 生效的 `OUTPUT_BASE`（正式布局判定用）。
         active_novel_name: 生效的 `NOVEL_NAME`（None ⇒ 读进程环境；空串 ⇒ 平铺布局）。
 
@@ -2256,6 +2287,9 @@ def output_candidate_protection(path: Path, *, output_base: Path,
     if _is_formal_output_path(path, output_base,
                               active_novel_name=active_novel_name):
         return True, "formal_artifact_protected"
+    _ancestor = ancestor_protection_reason(path, stop=output_base)
+    if _ancestor:
+        return True, _ancestor
     if is_reparse_or_link(path):
         return True, "reparse_or_symlink"
     if has_keep_marker(path):
@@ -2578,8 +2612,26 @@ def apply_output_migration(
             skipped_protected.append(dict(row))
 
     for item in frozen.get("entries") or []:
-        src = Path(str(item["src"])).resolve()
-        dst = Path(str(item["dst"])).resolve()
+        # 0) 先在**原始路径**上核保护（2026-12-05 复核 P1-1）：解析会吃掉
+        #    junction 的链接身份，必须发生在 resolve() 之前；祖先链同理。
+        raw_src = Path(str(item["src"]))
+        raw_dst = Path(str(item["dst"]))
+        _blocked, _protection = output_candidate_protection(
+            raw_src, output_base=out_base, active_novel_name=active_novel)
+        if _blocked:
+            _skip(raw_src, raw_dst, _protection, protected=True)
+            continue
+        _blocked, _protection = output_candidate_protection(
+            raw_dst, output_base=out_base, active_novel_name=active_novel)
+        if _blocked:
+            # 目标侧夹带保护信号（含解析后落点异常）同样拒绝，不搬
+            row = {"src": str(raw_src), "dst": str(raw_dst), "status": "failed",
+                   "reason": _protection}
+            results.append(row)
+            failed.append(row)
+            continue
+        src = raw_src.resolve()
+        dst = raw_dst.resolve()
         # 1) 当前保护状态（冻结后新增的 .keep/KEEP、正式布局、链接、采纳标记）
         blocked, protection_reason = output_candidate_protection(
             src, output_base=out_base, active_novel_name=active_novel)
@@ -2740,8 +2792,10 @@ def prune_work_dir(
         for target in _iter_work_prune_targets(work_dir):
             info = _inspect_entry(target)
             age_sec = max(0.0, now_ts - float(info["newest_mtime"] or now_ts))
+            # 保留**原始路径**（不预先 resolve）：条目若是 junction，resolve 会把
+            # 链接身份换成目标路径，冻结/执行两端的保护判定就都看不见了。
             row = {
-                "path": str(target.resolve()),
+                "path": str(target),
                 "relpath": _rel_posix(target, work_dir),
                 "is_dir": bool(info["is_dir"]),
                 "files": int(info["files"]),
@@ -2890,7 +2944,22 @@ def apply_output_prune(
     skipped_protected: list[dict[str, Any]] = []
 
     for item in frozen.get("entries") or []:
-        target = Path(str(item["path"])).resolve()
+        # 0) 先在**原始路径**上核保护（2026-12-05 复核 P1-1）：junction 冻结后换入
+        #    时，`resolve()` 会先把它换成目标路径——之后再看就永远"不是链接"，
+        #    两个空目录摘要相同即可绕过校验、误删未审批目标。原始路径 + 祖先链
+        #    的链接/KEEP 检查必须在解析之前完成。
+        raw_target = Path(str(item["path"]))
+        _blocked, _protection = output_candidate_protection(
+            raw_target, output_base=out_base, active_novel_name=active_novel)
+        if _blocked:
+            skipped_protected.append({
+                "id": item.get("id", ""), "path": str(raw_target),
+                "relpath": item.get("relpath", ""),
+                "files": int(item.get("files") or 0),
+                "size_bytes": int(item.get("size_bytes") or 0),
+                "reason": _protection})
+            continue
+        target = raw_target.resolve()
         row = {"id": item.get("id", ""), "path": str(target),
                "relpath": item.get("relpath", ""),
                "files": int(item.get("files") or 0),

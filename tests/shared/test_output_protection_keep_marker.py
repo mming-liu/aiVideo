@@ -14,6 +14,7 @@ from __future__ import annotations
 import inspect
 import json
 import os
+import pytest
 import sys
 import time
 from pathlib import Path
@@ -156,3 +157,139 @@ def test_three_entrypoints_share_the_protection_decision():
     }
     # accepted.json 同样受保护（既有语义保留）
     assert ts.output_candidate_protection.__doc__
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-05 复核 P1-1/P1-2：原始路径先行 + KEEP 祖先继承
+# ---------------------------------------------------------------------------
+
+def _make_junction(link: Path, target: Path) -> None:
+    """Windows junction（mklink /J）。仅 win32 测试使用。"""
+    import subprocess
+    subprocess.run(
+        ["cmd", "/c", "mklink", "/J", str(link), str(target)],
+        check=True, capture_output=True, creationflags=subprocess.CREATE_NO_WINDOW)
+
+
+win32_only = pytest.mark.skipif(sys.platform != "win32",
+                                reason="junction 反例依赖 Windows mklink")
+
+
+@win32_only
+def test_prune_refuses_junction_swap_with_identical_empty_digest(tmp_path):
+    """P1-1 反例：冻结后把条目换成指向 _work 内另一空目录的 junction。
+
+    两个空目录的成员身份摘要相同（无成员 ⇒ 摘要同为空输入哈希），旧实现先
+    resolve 再查链接，junction 身份被换掉，执行端会误删未审批的目标目录。
+    修复后：原始路径的链接检查发生在 resolve 之前，执行只跳过、不动目标。
+    """
+    repo = tmp_path / "repo"
+    out = repo / "output"
+    approved = out / "_work" / "debug" / "approved"
+    other = out / "_work" / "debug" / "other"
+    approved.mkdir(parents=True)
+    other.mkdir(parents=True)
+    _age_tree(approved, 30.0)
+    # other 保持**新近**（不在清理清单内）——它是被 junction 暗指的未审批目标
+
+    plan = ts.prune_work_dir(repo, output_base=out, older_than_days=14)
+    names = {Path(c["path"]).name for c in plan["candidates"]}
+    assert names == {"approved"}
+
+    manifest = ts.freeze_output_prune_manifest(plan, mode="recycle")
+    entry_count = manifest["summary"]["entry_count"]
+    assert entry_count == 1
+
+    # 冻结之后把 approved 换成指向 other 的 junction；
+    # other 为空目录 ⇒ 成员摘要与冻结时 approved 的空目录摘要相同，
+    # 旧实现（先 resolve 再查链接）会认为身份未变并删掉 other。
+    approved.rmdir()
+    _make_junction(approved, other)
+    try:
+        manifest_path = tmp_path / "prune.json"
+        manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+        receipt = ts.apply_output_prune(
+            manifest_path, expect_sha256=manifest["manifest_sha256"], permanent=False)
+        reasons = {Path(row["path"]).name: row["reason"]
+                   for row in receipt["skipped_protected"]}
+        assert reasons.get("approved") == "reparse_or_symlink"
+        # 未审批目标目录原封不动（旧实现在这里删掉它）
+        assert other.is_dir() and not any(other.iterdir())
+        assert approved.exists()  # junction 仍在（未穿透、未删除）
+    finally:
+        # 移除 junction 本体（不触目标），避免 pytest tmp 清理误入目标树
+        os.rmdir(approved)
+
+
+@win32_only
+def test_migration_refuses_junction_swap_after_freeze(tmp_path):
+    """P1-1 反例（迁移入口）：冻结后把迁移源换成 junction，执行必须跳过。"""
+    repo = tmp_path / "repo"
+    out = repo / "output"
+    (out / "_work").mkdir(parents=True)
+    plain = out / "_backup_swap"
+    _write(plain / "old.json", json.dumps({"k": 9}))
+    decoy = out / "_work" / "decoy"
+    decoy.mkdir()
+    _age_tree(plain, 30.0)
+
+    plan = ts.plan_output_migration(repo, output_base=out)
+    assert {Path(m["src"]).name for m in plan["moves"]} == {"_backup_swap"}
+    manifest = ts.freeze_output_migration_manifest(plan)
+    assert manifest["summary"]["entry_count"] == 1
+
+    plain_rmdir_ok = False
+    try:
+        (plain / "old.json").unlink()
+        plain.rmdir()
+        plain_rmdir_ok = True
+    except OSError:
+        pass
+    assert plain_rmdir_ok
+    _make_junction(plain, decoy)
+    try:
+        receipt = _apply_frozen(manifest, tmp_path, name="swap_plan.json")
+        protected = {Path(row["src"]).name: row["reason"]
+                     for row in receipt["skipped_protected"]}
+        assert protected.get("_backup_swap") == "reparse_or_symlink"
+        assert plain.exists() and decoy.is_dir() and not any(decoy.iterdir())
+    finally:
+        os.rmdir(plain)
+
+
+def test_keep_on_ancestor_protects_frozen_descendant(tmp_path):
+    """P1-2 反例：冻结 `debug/approved` 后，在其父目录 `debug/` 加 KEEP。
+
+    旧实现只查候选自身和子树，父目录的保留标记拦不住它，执行仍会删除子目录。
+    修复后：保护判定沿祖先链检查（上界 output_base），规划与执行两端都拦截。
+    """
+    repo = tmp_path / "repo"
+    out = repo / "output"
+    approved = out / "_work" / "debug" / "approved"
+    _write(approved / "evidence.json", json.dumps({"k": 1}))
+    _age_tree(approved, 30.0)
+
+    plan = ts.prune_work_dir(repo, output_base=out, older_than_days=14)
+    assert {Path(c["path"]).name for c in plan["candidates"]} == {"approved"}
+    manifest = ts.freeze_output_prune_manifest(plan, mode="recycle")
+    assert manifest["summary"]["entry_count"] == 1
+
+    # 冻结（人工审批）之后才在祖先目录加 KEEP
+    _write(out / "_work" / "debug" / "KEEP", "whole tree retained\n")
+
+    # 规划端同样要拦（重新盘点时 approved 不再是候选）
+    replan = ts.prune_work_dir(repo, output_base=out, older_than_days=14)
+    assert replan["candidates"] == []
+    assert any(Path(row["path"]).name == "approved"
+               and row["reason"] == "keep_sentinel"
+               for row in replan["skipped_protected"])
+
+    manifest_path = tmp_path / "prune.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+    receipt = ts.apply_output_prune(
+        manifest_path, expect_sha256=manifest["manifest_sha256"], permanent=False)
+    assert receipt["removed_count"] == 0
+    assert any(Path(row["path"]).name == "approved"
+               and row["reason"] == "keep_sentinel"
+               for row in receipt["skipped_protected"])
+    assert approved.is_dir() and (approved / "evidence.json").is_file()
