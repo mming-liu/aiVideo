@@ -462,7 +462,11 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=[],
+        # 2026-12-05（S07）：定位字段 `duration_sec` 是**轮级锁定字段**，只授权它
+        # 等于零授权（`_split_executable_allowed` 整条摘掉）⇒ 硬阻塞修不掉。
+        # 可执行面 = 缩短镜头（`duration`，timecode 统一回写 duration_sec）+
+        # 精简动作（`motion_desc`）；与 `repair_fields._REPAIR_CODE_FIELDS` 同源。
+        default_repair_targets=["duration", "motion_desc"],
         note="Shot duration exceeds maximum for single shot type; may need split",
     ),
     RuleConvergenceSpec(
@@ -741,7 +745,11 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer3",
         convergence_mode="llm_repair",
-        default_repair_targets=[],
+        # 2026-12-05（S07）：与 `multi_person_staging` 同一类缺陷（两人同侧无纵深），
+        # 授权面同样是站位载体 + 与站位说法相关的文本；避免「声明 llm_repair 却零授权
+        # ⇒ 硬阻塞永远修不掉」。模型审计版本仍以 repair_targets 成对目标为准。
+        default_repair_targets=["char_layout", "prompt", "ff_desc", "lf_desc",
+                                "frame_layouts"],
         note="2 people same side without depth in conflict/argument/power exchange context",
     ),
     RuleConvergenceSpec(
@@ -749,7 +757,8 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer3",
         convergence_mode="llm_repair",
-        default_repair_targets=[],
+        default_repair_targets=["char_layout", "prompt", "ff_desc", "lf_desc",
+                                "frame_layouts"],
         note="2 non-intimate same-gender same side without depth",
     ),
     RuleConvergenceSpec(

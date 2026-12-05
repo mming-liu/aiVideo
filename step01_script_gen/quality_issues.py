@@ -362,6 +362,37 @@ def _clauses(text: str) -> list[str]:
     return [c.strip() for c in re.split(r"[，。；！？]", text or "") if c.strip()]
 
 
+def _desc_field_path(frame_id: str) -> str:
+    """该帧对应的**描述字段真实路径**（`ff_desc` / `lf_desc` / `keyframes.N.desc`）.
+
+    2026-12-05（S07）：`surface_conflict` / `weapon_state_conflict` 此前把
+    `"ff_desc/lf_desc"` 当 `field_path` 写进 Issue——它不是 schema 路径，
+    `validate_repair_targets` 必判死路径 ⇒ 这两条问题拿不到修复授权。
+    """
+    fid = str(frame_id or "")
+    if fid == "ff":
+        return "ff_desc"
+    if fid == "lf":
+        return "lf_desc"
+    if fid.startswith("kf"):
+        try:
+            return "keyframes.%d.desc" % int(fid[2:])
+        except ValueError:
+            return ""
+    return ""
+
+
+def _layout_leaf_path(frame_id: str, leaf: str) -> str:
+    """该帧布局条目的**精确叶子路径**（含 `.*.` / `kfs.*.*.` 下标）.
+
+    `quality_issues` 与 `cross_field_checks` 是反向 import（后者取本模块的
+    `Issue`），所以只能在函数内取单一实现 `cross_field_checks._layout_field_path`，
+    不在这里另抄一份帧→路径规则。
+    """
+    from step01_script_gen.cross_field_checks import _layout_field_path
+    return _layout_field_path(frame_id, leaf)
+
+
 def _char_names(shot: dict) -> list[str]:
     names: list[str] = []
     for layout_key in ("frame_layouts", "char_layout"):
@@ -527,11 +558,14 @@ def _surface_conflicts(shot: dict, shot_id) -> list[Issue]:
                 continue
             mentioned = [n for n in names if n in clause]
             if len(mentioned) == 1:
+                _desc_path = _desc_field_path(frame_id) or "prompt"
                 issues.append(Issue(
                     code="surface_conflict", severity="visual_risk",
                     message=f"{mentioned[0]}同帧出现互斥承载面: {list(found_pair)}",
                     shot_id=shot_id, frame_id=frame_id, entity_id=mentioned[0],
-                    field_path="ff_desc/lf_desc", evidence=clause, repairable=True,
+                    field_path=_desc_path, evidence=clause, repairable=True,
+                    repair_targets=[{"shot_id": shot_id,
+                                     "field_path": _desc_path}],
                 ))
     return issues
 
@@ -560,18 +594,24 @@ def _onscreen_prop_issues(shot: dict, shot_id) -> list[Issue]:
                         code="offscreen_character_action", severity="visual_risk",
                         message=f"{name}标记离场但同帧仍要求其执行动作",
                         shot_id=shot_id, frame_id=frame_id, entity_id=name,
-                        field_path=f"frame_layouts.{frame_id}.on_screen", evidence=clause,
+                        # 2026-12-05（S07）：补 `.*.` / `kfs.*.*.` 下标——旧写法
+                        # `frame_layouts.lf.on_screen` 不是该镜真实字段路径，
+                        # `validate_repair_targets` 判死路径 ⇒ 本码零授权。
+                        field_path=_layout_leaf_path(frame_id, "on_screen"),
+                        evidence=clause,
                         repairable=True,
                     ))
         # Only explicit same-owner/same-weapon claims prove a contradiction.
         from step01_script_gen.weapon_states import explicit_weapon_conflicts
         for owner, weapon in explicit_weapon_conflicts(text, _char_names(shot)):
+            _desc_path = _desc_field_path(frame_id) or "prompt"
             issues.append(Issue(
                 code="weapon_state_conflict", severity="visual_risk",
                 message=f"{owner} 的武器「{weapon}」同帧既明确脱手又明确持握，武器状态矛盾",
                 shot_id=shot_id, frame_id=frame_id, entity_id=owner,
-                field_path="ff_desc/lf_desc", evidence=text[-180:],
+                field_path=_desc_path, evidence=text[-180:],
                 repairable=True,
+                repair_targets=[{"shot_id": shot_id, "field_path": _desc_path}],
             ))
         # Holder evidence can appear in another clause of the same frame.
         # 2026-10 裁决：持械**动作**与威胁**主体**拆两张表单判（单源 registry）。

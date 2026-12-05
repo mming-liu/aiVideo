@@ -108,19 +108,28 @@ class TestMainTemplateCarriesTheFourHardRules:
         assert "尸体" in text
         assert "`frame_layouts.ff` 与 `frame_layouts.lf` 里**必须全程有条目**" in text
 
-    def test_different_physical_places_must_not_be_merged(self):
+    def test_different_physical_places_must_not_share_a_location(self):
+        """2026-12-05（S06）：红果上限计的是 `scene`（物理大区域），场所互斥判的是
+        `location`（具体位置）——两条规则分工后不再互斥。
+
+        旧口径要求「四个互不相通场所各写一个 `scene`」，直接撞红果 ≤3 的 HARD 上限
+        （运行 A/B 现场：4 个场所 → `redguo_scene_char_limit` 硬阻塞，修不掉）。
+        """
         text = _read("main.md")
-        assert "不是「不同物理场所」" in text
-        # 判据要可操作：需要走动/骑马才算两个场所
+        # 判据要可操作：需要走动/骑马才算两个「具体位置」
         assert "需要「走/骑马/乘车」才能到达" in text
-        # 反例要具体到本项目踩过的四个场所
-        for place in ("水湾", "府门", "长街"):
+        assert "供红果上限计数的物理大区域" in text
+        assert "供取景与场所互斥校验的具体位置" in text
+        # 互不相通的是 `location`，`scene` 按大区域归并
+        assert "严禁把它们共用同一个 `location`" in text
+        assert "按大区域归并 `scene`" in text
+        for place in ("水湾", "长街"):
             assert place in text
 
     def test_scene_location_derivation_is_not_read_as_a_hint_to_differ(self):
         text = _read("main.md")
         assert "不是要求你「让两者不同」" in text
-        assert "不同物理场所之间绝不可共用同一个" in text
+        assert "互不相通的两个场所绝不可共用同一个 `location` 值" in text
 
     def test_camera_movement_is_graded_by_motion_intensity(self):
         text = _read("main.md")

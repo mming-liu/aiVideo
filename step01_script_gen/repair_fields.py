@@ -228,6 +228,24 @@ _REPAIR_CODE_FIELDS: dict = {
     # 模型拿不到 `char_layout` 授权 → 改写文本又撞 C6 → 整轮回滚的零改善死锁。
     "multi_person_staging": ("char_layout", "prompt", "ff_desc", "lf_desc",
                              "frame_layouts"),
+    # 2026-12-05（S07）：**阻断码无授权面 = 结构性不可解**。下面三条在
+    # `rule_registry` 里声明为 `llm_repair`，但 `_REPAIR_CODE_FIELDS` 没有条目：
+    #   · `shot_duration_over_cap`：定位字段是 `duration_sec`（**轮级锁定字段**），
+    #     授权会被 `_split_executable_allowed` 整条摘掉 ⇒ 目标零授权 ⇒ 硬阻塞
+    #     `shot_duration_over_cap` 永远修不掉。可执行的最小面是 `duration`
+    #     （timecode 统一回写 `duration_sec` 并等比缩放时段标签）与 `motion_desc`
+    #     （「精简动作」这一半，问题文案本身点名的修法之一）。
+    #   · 两条 G1 站位语义码与 `multi_person_staging` 是**同一类缺陷**
+    #     （两人同侧无纵深）：修法就是调整 `char_layout` / `frame_layouts` 的站位，
+    #     并让 `prompt` / 首尾帧描述里的站位说法同步，字段面与
+    #     `multi_person_staging` 保持一致，不另立一套。
+    # 注：模型审计版本（`model_audit_*` 前缀）仍只认 `repair_targets` 契约，
+    # 这里的映射只服务确定性 emitter，不会绕过成对目标的 fail-closed。
+    "shot_duration_over_cap": ("duration", "motion_desc"),
+    "g1_unclosed_dispute_context": ("char_layout", "prompt", "ff_desc", "lf_desc",
+                                    "frame_layouts"),
+    "g1_unclosed_non_intimate_same_gender": ("char_layout", "prompt", "ff_desc",
+                                             "lf_desc", "frame_layouts"),
     "shot_duration": ("duration",),
     # v6.103（2026-09-23 总计划阶段 2）：四类跨字段矛盾的**最小**授权面。
     #
@@ -615,6 +633,43 @@ def _with_kf_structural(allowed: set, structural: bool) -> set:
     out = {p for p in allowed
            if not any(p == s or p.startswith(s + ".") for s in _KF_STRUCTURAL_PATHS)}
     out.update(_KF_STRUCTURAL_PATHS)
+    return out
+
+
+#: 「帧桶」列表路径：`frame_layouts.ff` / `frame_layouts.lf`（整帧人物列表）。
+#: 授权它 = 允许**这一帧**增删条目；叶子路径（`...*.pose`）只能改已有条目。
+#: 2026-12-05（S02）：`static_subject_frame_gap` 的目标就是整帧桶——角色整条
+#: 缺失时模型必须先「新增条目」才能把人放回画面，叶子授权会被构造性回填。
+_FRAME_BUCKET_RE = re.compile(r"^frame_layouts\.(?:ff|lf)$")
+
+
+def _frame_buckets(paths) -> set:
+    """`paths` 里的帧桶列表路径（保留下标归一形态，不含 `kfs` 整表）."""
+    out = set()
+    for p in paths or ():
+        norm = _norm_keep_index(str(p or ""))
+        if _FRAME_BUCKET_RE.match(norm):
+            out.add(norm)
+    return out
+
+
+def _with_frame_buckets(allowed: set, buckets: set) -> set:
+    """把帧桶列表路径并入授权集（在 `_narrow` **之后**调用）.
+
+    为什么必须放在 `_narrow` 之后：`_narrow` 丢「有更具体后代的宽前缀」，而同镜
+    另一条 issue 只要点了 `frame_layouts.lf.*.pose` 这样的叶子，`frame_layouts.lf`
+    就会被当成宽前缀丢掉。被丢之后 `merge_authorized` 把「长度变了但列表本身未授权」
+    的帧桶按基线回填——模型按 `static_subject_frame_gap` 补进来的人整条消失，
+    下一轮审计报同一件事（运行 A/B 实测的「补不进人」）。
+
+    合法性与代价：桶授权使该帧**只允许纯增删条目**，保留条目逐字不变、相对顺序
+    不变、相邻帧不动——由 `frame_layout_structural_violations` 事后验收（v6.154）。
+    """
+    if not buckets:
+        return allowed
+    out = {p for p in allowed
+           if not any(p == b or p.startswith(b + ".") for b in buckets)}
+    out.update(buckets)
     return out
 
 
@@ -1042,7 +1097,14 @@ def allowed_repair_fields(warnings, audit_issues=None, *,
         _already = allowed | allowed_exact
         allowed_exact |= {p for p in _companion_paths
                           if not path_allowed(p, _already)}
-    return (_with_kf_structural(_narrow({_norm(a) for a in allowed if a}), structural)
+    # 2026-12-05（S02）：帧桶（`frame_layouts.ff` / `.lf`）在 `_narrow` 之后显式
+    # 保留——同镜别的 issue 点了帧内叶子时，`_narrow` 会把桶当宽前缀丢掉，模型
+    # 新增的条目会被 `merge_authorized` 按基线回填（见 `_with_frame_buckets`）。
+    _bucket_keep = _frame_buckets(allowed)
+    return (_with_frame_buckets(
+                _with_kf_structural(_narrow({_norm(a) for a in allowed if a}),
+                                    structural),
+                _bucket_keep)
             | {a for a in allowed_exact if a})
 
 
