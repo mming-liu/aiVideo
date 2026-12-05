@@ -324,10 +324,15 @@ def _normalize_lf_exit_removal(script: dict) -> int:
     """D3-1: 尾帧不再画出**已离场**的角色（复用 `_presence_issues` 的离场判据）.
 
     第 1 章镜 13 型：`lf_desc` 写「已没入水中不见」，`frame_layouts.lf` 仍留着潜水者。
-    尾帧是「本镜终态」——人已经不在了，布局还挂着他就等于要求模型把离场者画回来。
+    尾帧是「本镜终态」——人已经不在了，布局还挂着他就等于要求模型把画回来。
 
-    只处理 `lf` 帧。若移除后 `lf` 会空掉（本镜只有这一个人），改成
-    `on_screen=false` 保留记录，避免产出一个没有任何主体的尾帧。
+    **离场口径唯一化（2026-12-05，运行 A/B 实测）**：一律保留条目并置
+    `on_screen=false`，**不再删除条目**。旧实现「同帧 >1 人时直接 remove」有两个
+    后果：① 与 Prompt 的「保留条目并置 false」两种写法给出不同结果；② 删条目会让
+    `static_subject_frame_gap` 认为该角色在尾帧蒸发（它的 `present` 含
+    `on_screen=false` 条目），修复轮刚补进来的目标被本步反手抹掉，立刻触发
+    `postprocess_target_lost` 整轮回滚。保留条目 + false 同时满足离场语义与在场记录，
+    下游按 `is_on_screen()` 计数即可。
     """
     from step01_script_gen.cross_field_checks import _norm_name, _presence_issues
 
@@ -358,11 +363,10 @@ def _normalize_lf_exit_removal(script: dict) -> int:
             entry = next((e for e in lf_entries if _norm_name(e.get("name")) == target), None)
             if entry is None:
                 continue
-            if len(lf_entries) > 1:
-                lf_bucket.remove(entry)
-                lf_entries.remove(entry)
-                shot_changed = True
-            elif entry.get("on_screen") is not False:
+            # 统一口径：保留条目 + on_screen=false（见函数 docstring）。
+            # 删除会让忽略 on_screen 的消费者把该角色当作「在帧内」，也会让
+            # `static_subject_frame_gap` 判成蒸发（它把 false 条目算作在场）。
+            if entry.get("on_screen") is not False:
                 entry["on_screen"] = False
                 shot_changed = True
         if shot_changed:
@@ -508,7 +512,7 @@ def apply_layer1_deterministic_sync(script: dict, *, label: str = "") -> dict[st
     """R02/Layer1: 在修复事务验收前与 finalize 共用的确定性派生同步（幂等）.
 
     按序执行：连续重复词句折叠 → 邻帧在场缺口补齐 → 首尾帧三明治在场/道具补齐 →
-    已离场角色从尾帧剔除 → 静止主体首尾帧保真 → 已放下道具剔除 →
+    已离场角色在尾帧置 on_screen=false（保留条目） → 静止主体首尾帧保真 → 已放下道具剔除 →
     frame_layouts→char_layout 单向派生。仅调整可 100% 确定闭合的派生状态，不放宽
     任何门禁。
     """

@@ -245,9 +245,11 @@ _REPAIR_CODE_FIELDS: dict = {
     "support_pose_conflict": (),
     # D2/D3/D4（2026-12-04，阶段二）：三条同属「检测器自带精确成对目标」——
     #   · scene_location_mismatch → (镜头, location) [+ scene]；
-    #   · static_subject_frame_gap → (镜头, frame_layouts.ff|l.f.*.pose)；
+    #   · static_subject_frame_gap → (镜头, frame_layouts.ff|l.f 整帧列表)；
     #   · unique_prop_dual_owner  → (镜头, frame_layouts.<帧>.*.props)。
     # 不留 code 级通配映射，授权面恰好落在 `repair_targets` 上。
+    # 2026-12-05：gap 由 `*.pose` 叶子改为**整帧列表**——角色整条缺失时必须能新增
+    # 条目；叶子路径只能改已有条目的属性，新增会被 `merge_authorized` 按基线回填。
     "scene_location_mismatch": (),
     "static_subject_frame_gap": (),
     "unique_prop_dual_owner": (),

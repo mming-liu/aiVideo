@@ -47,7 +47,8 @@ _FRAME_COUPLING_REDLINE = (
     "会立刻触发 `offscreen_character_name_leak` 并整轮回滚。\n"
     "2. 角色在本镜**中途离场**时：目标帧（通常是 `lf`）布局**保留该角色条目并置"
     " `on_screen=false`**（保留 pose/states 作为离场依据），**不要整条删除或改名**"
-    "——删除会让 `static_subject_frame_gap` 判「缺离场依据」并整轮回滚；"
+    "——删除会让 `static_subject_frame_gap` 判该角色在尾帧蒸发并整轮回滚（离场是"
+    "「保留记录 + false」，不是「从布局里删掉」）；"
     "`lf_desc` 用泛称（如「画外水下人影已没」「身后无人」），**不要写角色名**。\n"
 )
 
@@ -1620,7 +1621,8 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                            novel_text=novel_text,
                            on_constraint_done=_effect_ledger.observe_writer,
                            repair_effects=_effect_view,
-                           repair_shot_indices=_repair_indices)
+                           repair_shot_indices=_repair_indices,
+                           repair_allowed_by_target=_allowed_by_target)
         except Exception as _hfx:
             # 同上：环境故障不降级（否则约束链没跑完仍继续往下走）
             from step01_script_gen.constraints.engine import ENV_FAULT_TYPES
@@ -2212,6 +2214,22 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                     _attr = {"fields": {}, "summary": {},
                              "error": "%s: %s" % (type(_attr_err).__name__,
                                                   _attr_err)}
+                # S05（2026-12-05）：把「责任 writer」直接写进日志。此前定位
+                # `postprocess_target_lost` 只能翻 `step01_repair_rounds.json`
+                # 的 `field_attribution`（6MB，且日志行截断），排查成本极高。
+                if str(_decision.get("reason") or "") == "postprocess_target_lost":
+                    _lost_hint = []
+                    for _k in list(_decision.get("postprocess_target_lost") or [])[:6]:
+                        _k = tuple(_k)
+                        _shot = str(_k[1]) if len(_k) > 1 else ""
+                        _fpath = str(_k[4]) if len(_k) > 4 else ""
+                        _rec = (((_attr.get("fields") or {}).get(f"shot_{_shot}")
+                                 or {}).get(_fpath) or {})
+                        _lost_hint.append((_k[0] if _k else "", _shot, _fpath,
+                                           _rec.get("first_writer")))
+                    _mrt._logger.warn(
+                        "[REPAIR] target-loss 责任 writer（%d 条）: %s"
+                        % (len(_lost_hint), _lost_hint))
                 repair_diag.append({
                     "repair_round": _round,
                     "targets": sorted(picked),

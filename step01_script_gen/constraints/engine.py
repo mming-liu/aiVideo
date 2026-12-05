@@ -219,6 +219,7 @@ def run_hard_fix(
     on_constraint_done: Optional[Callable[[str, Any], None]] = None,
     repair_effects: Any = None,
     repair_shot_indices=None,
+    repair_allowed_by_target: Any = None,
 ) -> Any:
     """main.py 用的便捷入口：跑硬修复层.
 
@@ -274,6 +275,12 @@ def run_hard_fix(
         # 走 context 而不是给 34 个约束各加一个构造参数；视图是冻结的，约束只读。
         if repair_effects is not None:
             ctx.repair_effects = repair_effects
+        # 2026-12-05（运行 B 实测）：把本轮**逐目标授权路径**交给约束层，让
+        # `char_layout_sync` / `identity_unification` 等后处理 writer 不覆写修复轮
+        # 刚通过的目标（否则 `postprocess_target_lost` 整轮回滚）。只在修复事务内填；
+        # 正常生成路径缺省 None ⇒ 约束行为逐字不变。
+        if repair_allowed_by_target:
+            ctx.repair_allowed_by_target = dict(repair_allowed_by_target)
         # v6.80：仅在真的传了钩子时才带参调用——保持默认调用形状不变，
         # 避免破坏 `apply_constraints = lambda ctx: report` 这类 monkeypatch
         # （带关键字参数会 TypeError，并被下方宽 except 静默吞掉）。

@@ -83,10 +83,15 @@ def test_same_place_family_and_unknown_place_are_not_conflicts():
 
 
 # ---------------------------------------------------------------------------
-# D3-1 尾帧剔除已离场角色
+# D3-1 尾帧离场角色：保留条目 + on_screen=false（不删条目）
 # ---------------------------------------------------------------------------
 
-def test_layer1_removes_departed_character_from_last_frame():
+def test_layer1_marks_departed_character_offscreen_in_last_frame():
+    """同帧 >1 人时也**不删条目**，统一置 on_screen=false（2026-12-05 口径收口）.
+
+    旧实现直接 remove，会让 `static_subject_frame_gap` 认为该角色在尾帧蒸发，
+    修复轮刚补进来的目标被反手抹掉 → `postprocess_target_lost` 整轮回滚。
+    """
     script = {"shots": [_shot(
         1, location="南岸水湾", prompt="甲立于岸边，乙已潜入水中",
         ff=[_e("甲"), _e("乙")],
@@ -95,8 +100,11 @@ def test_layer1_removes_departed_character_from_last_frame():
     )]}
     stats = apply_layer1_deterministic_sync(script)
     assert stats["lf_exit_removal"] == 1
-    names = [e["name"] for e in script["shots"][0]["frame_layouts"]["lf"]]
-    assert names == ["甲"]
+    lf = script["shots"][0]["frame_layouts"]["lf"]
+    assert [e["name"] for e in lf] == ["甲", "乙"]
+    assert lf[1]["on_screen"] is False
+    # 幂等：条目已置 false，再跑不再改
+    assert apply_layer1_deterministic_sync(script)["lf_exit_removal"] == 0
 
 
 def test_layer1_keeps_single_subject_as_offscreen_instead_of_empty_frame():

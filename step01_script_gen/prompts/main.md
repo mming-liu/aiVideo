@@ -43,7 +43,7 @@
   ① **帧数对段**：`motion_desc` 写了 N 个时段 ⇒ `keyframes` 与 `frame_layouts.kfs` 的长度都 **≥ N**，且每段至少有一帧 `t_sec` 落在该段中点附近；该帧 `desc` 描写**这一段自己的动作**（照抄别段文案会被判窗口错配）。
   ② **持握手别一致**：同一角色持同一武器时，`ff_desc` / `motion_desc` / `keyframes[*].desc` / `lf_desc` 里的「左手 / 右手」必须**完全一致**；剧情真的要换手，必须在 `motion_desc` 写出「换手 / 交到左手 / 改用右手」这类显式动作，否则四处写法互斥。
   ③ **尾帧名单闭合**：`lf_desc` 里在场的每个角色（含被抬、被扶、倒地的人）都必须在 `frame_layouts.lf` 里有条目，并写全 `pose / props / support / states`——不要只列还在做动作的人。
-     - **反面铁律 A（离场必删）**：`lf_desc` 已明确写出某角色离开画面/没入水中/潜入水下/走出画面/消失在夜色里时，该角色**必须**从 `frame_layouts.lf` 移除（或标 `on_screen: false`），**禁止**在尾帧继续画出他。已退场的人留在 `lf` 会让生成模型多画一个人头，QC 期望人数也跟着错。
+     - **反面铁律 A（离场必标 false、不删条目）**：`lf_desc` 已明确写出某角色离开画面/没入水中/潜入水下/走出画面/消失在夜色里时，该角色**必须**在 `frame_layouts.lf` **保留条目并置 `on_screen: false`**（保留 `pose/states` 作为离场依据），**不要删除条目**——删除会被判「尾帧蒸发」（`static_subject_frame_gap`）并整轮回滚。同时**禁止**在尾帧继续画出他（`on_screen=false` 已表达离场），`lf_desc` 用泛称、**不要写该角色名**（写名字会触发 `offscreen_character_name_leak`）。
      - **反面铁律 B（在画必留）**：静止主体与尸体——本镜没有入画/出画动词、`prompt` 里仍在画内、且出现在至少 1 个 `frame_layouts.kfs` 的角色——在 `frame_layouts.ff` 与 `frame_layouts.lf` 里**必须全程有条目**（姿态写「仰卧/伏地/靠坐」等静止态，`states` 写伤处与不动状态）。禁止因为「他没有动作」就在首帧或尾帧把他省掉：倒地的人不会因为镜头切换而蒸发。
 4. **时间信息单处维护**：本次不要求输出重复的 `temporal_plan.events`。完整时间段与动作只写在 `motion_desc`；代码按需派生事件编号、窗口和描述。已有事件表的兼容读取仍执行一致性检查，不允许用派生掩盖动作越界。
 

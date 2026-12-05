@@ -969,9 +969,74 @@ def _enters_frame(clauses: list[str], name: str) -> bool:
                for clause in clauses)
 
 
-def _exits_frame(clauses: list[str], name: str) -> bool:
-    """本镜内该角色有「已完成离场」的依据（则尾帧缺席合法）."""
-    return any(name and name in clause and _exit_is_completed(clause) for clause in clauses)
+#: 离场依据**只**从动作证据字段取证：`motion_desc` + `keyframes[].desc`。
+#:
+#: 为什么不含 `lf_desc`（2026-12-05，运行 A shot 9 冻结稿实测）：
+#: `offscreen_character_name_leak` 禁止在已离场角色的 `lf_desc` 里写出角色名，而
+#: 旧实现用 `_shot_clauses`（含 lf_desc）要求「名字 + 完成态谓词同现」才算离场依据。
+#: 于是修 leak（必然删掉 lf_desc 里的名字）就会新增 `static_subject_frame_gap`，
+#: 两条规则在同一镜上互斥——修复轮无论怎么改都整轮回滚。
+#: 离场是**动作**，取证面理应是动作字段；`lf_desc` 是终态描述，不该承担取证职责。
+_EXIT_EVIDENCE_FIELDS = ("motion_desc",)
+
+
+def _exit_evidence_texts(shot: dict) -> list[str]:
+    """本镜的离场取证文本（动作字段；见 `_EXIT_EVIDENCE_FIELDS` 的说明）."""
+    texts = [str(shot.get(key) or "") for key in _EXIT_EVIDENCE_FIELDS]
+    for kf in shot.get("keyframes") or []:
+        if isinstance(kf, dict):
+            texts.append(str(kf.get("desc") or ""))
+    return [t for t in texts if t.strip()]
+
+
+def _shot_character_names(shot: dict) -> set[str]:
+    names = set()
+    for frame_id in frame_ids(shot):
+        for entry in frame_entries(shot, frame_id):
+            name = _norm_name(entry.get("name"))
+            if name:
+                names.add(name)
+    return names
+
+
+def _layout_frame_bucket_path(frame_id: str) -> str:
+    """该帧布局的**整帧列表路径**（授权增删条目用，见 `_static_subject_frame_gap_issues`）.
+
+    与 `_layout_field_path` 的分工：叶子路径只能改**已有**条目的某个属性；
+    列表路径才能增删条目。`repair_fields.merge_authorized` 对「列表长度变了但列表
+    本身未授权」一律按基线回填——只给叶子，模型补进来的人会被静默吃掉。
+    """
+    return f"frame_layouts.{frame_id}"
+
+
+def _exits_frame(shot: dict, name: str) -> bool:
+    """本镜内该角色有「已完成离场」的**动作依据**（则尾帧缺席合法）.
+
+    取证面见 `_exit_evidence_texts`（motion_desc + keyframes[].desc，不含 lf_desc）。
+    绑定规则：
+      · 同分句：名字与完成态谓词同现；
+      · 相邻分句：「张十三转身，身影没入夜色」——下一分句陈述完成态离场，且
+        **没有别的角色**被绑成离场主体（"张十三目送家仆沉入水中"不会把离场记到
+        张十三头上）。
+    """
+    name = _norm_name(name)
+    if not name:
+        return False
+    others = sorted(_shot_character_names(shot) - {name})
+    for text in _exit_evidence_texts(shot):
+        clauses = _clauses(text)
+        for i, clause in enumerate(clauses):
+            if name not in clause:
+                continue
+            if _exit_is_completed(clause):
+                return True
+            if i + 1 >= len(clauses) or not _exit_is_completed(clauses[i + 1]):
+                continue
+            # 下一分句明确以别人为离场主体 → 这是别人的离场，不记到当前角色
+            if _completed_exit_subjects(clauses[i + 1], others):
+                continue
+            return True
+    return False
 
 
 def _static_subject_frame_gap_issues(shot: dict, shot_id) -> list[Issue]:
@@ -1000,24 +1065,32 @@ def _static_subject_frame_gap_issues(shot: dict, shot_id) -> list[Issue]:
         # 空桶表示这一帧没填，不按「缺失」处理（否则会凭空给整片补人）
         if not entries:
             continue
+        # ⚠️ `present` 含 `on_screen=false` 的条目（`frame_entries` 不过滤）：
+        # 「保留条目 + on_screen=false」就是离场的合法表达，不应再判缺失。
         present = {_norm_name(e.get("name")) for e in entries if e.get("name")}
         for name in sorted(kf_names - present):
             if name not in blob:
                 continue
             if frame_id == "ff" and _enters_frame(clauses, name):
                 continue
-            if frame_id == "lf" and _exits_frame(clauses, name):
+            if frame_id == "lf" and _exits_frame(shot, name):
                 continue
+            # 授权面给**整帧列表**而不是 `*.pose` 叶子（2026-12-05，运行 A/B 实测）：
+            # 角色整条缺失时，模型必须先**新增条目**才能把人放回画面；叶子路径只能
+            # 改已有条目的 pose，新增会被 `merge_authorized` 按基线回填——两轮都白修。
+            bucket_path = _layout_frame_bucket_path(frame_id)
             issues.append(Issue(
                 code="static_subject_frame_gap", severity="visual_risk",
                 message=(f"{name} 出现在本镜文本与中间帧布局里，却在 {frame_id} 缺失，"
                          f"且本镜没有{'入画' if frame_id == 'ff' else '离场'}依据；"
-                         f"静止主体（含倒地者）必须全程留在画内"),
+                         f"静止主体（含倒地者）必须全程留在画内。"
+                         f"修法：在 {bucket_path} **新增该角色条目**并写全 pose/props/"
+                         f"support/states；若本镜确有离场动作，请写进 motion_desc 或"
+                         f"关键帧描述，并保留条目置 on_screen=false"),
                 shot_id=shot_id, frame_id=frame_id, entity_id=name,
-                field_path=_layout_field_path(frame_id, "pose"),
+                field_path=bucket_path,
                 evidence=blob[:100],
-                repair_targets=[{"shot_id": shot_id,
-                                 "field_path": _layout_field_path(frame_id, "pose")}],
+                repair_targets=[{"shot_id": shot_id, "field_path": bucket_path}],
                 repairable=True,
             ))
     return issues

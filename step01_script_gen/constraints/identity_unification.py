@@ -9,6 +9,7 @@ char_layout from the canonical ff roster.
 from __future__ import annotations
 
 from shared.frame_spec import is_on_screen
+from step01_script_gen.scene_anchors import is_valid_facing, is_valid_position
 
 from .base import Constraint
 from .types import RepairRecord, Severity, Violation
@@ -49,15 +50,28 @@ def _canonical(name: str, identifiers: set[str]) -> str:
     return name
 
 
-def _merge_entry(dst: dict, src: dict) -> list[str]:
+def _merge_entry(dst: dict, src: dict, location: str = "") -> list[str]:
     conflicts = []
     for key in ("position", "gaze_target", "surface"):
         if not str(dst.get(key) or "").strip() and str(src.get(key) or "").strip():
+            # position 是**被校验字段**（multi_person_staging）：只搬合法空间词，
+            # 否则等于把 frame_layouts 里的非法值倒灌进 char_layout。
+            if key == "position" and not is_valid_position(str(src[key]), location):
+                conflicts.append(key)
+                continue
             dst[key] = src[key]
         elif (str(dst.get(key) or "").strip() and str(src.get(key) or "").strip()
               and str(dst.get(key)) != str(src.get(key))):
             conflicts.append(key)
     for key in ("pose", "facing"):
+        if key == "facing":
+            # facing 是**朝向**字段：pose 文案（「站立目闪」「哄笑」）不得写进来。
+            # 旧实现只比长度，长一点的姿态词就会覆盖合法朝向（运行 B shot 23 实测）。
+            if not is_valid_facing(str(src.get(key) or "")):
+                continue
+            if not is_valid_facing(str(dst.get(key) or "")):
+                dst[key] = src[key]
+                continue
         if len(str(src.get(key) or "")) > len(str(dst.get(key) or "")):
             dst[key] = src[key]
     props = list(dst.get("props") or []) + list(src.get("props") or [])
@@ -75,6 +89,12 @@ def _merge_entry(dst: dict, src: dict) -> list[str]:
 class IdentityUnificationConstraint(Constraint):
     name = "identity_unification"
     severity = Severity.HARD
+
+    @staticmethod
+    def _protected(ctx, idx, path: str) -> bool:
+        """该字段是否属于本轮授权修复目标（轻量 ctx 无此能力时按未保护处理）."""
+        fn = getattr(ctx, "is_repair_protected", None)
+        return bool(fn and fn(idx, path))
 
     def apply(self, ctx) -> list[RepairRecord]:
         identifiers = {
@@ -116,7 +136,7 @@ class IdentityUnificationConstraint(Constraint):
                     item = dict(entry)
                     item["name"] = canon
                     if canon in merged:
-                        _conflicts = _merge_entry(merged[canon], item)
+                        _conflicts = _merge_entry(merged[canon], item, str(shot.get('location') or ''))
                         if _conflicts:
                             ctx.record_violation(Violation(
                                 constraint_name=self.name,
@@ -161,7 +181,7 @@ class IdentityUnificationConstraint(Constraint):
                         item = dict(entry)
                         item["name"] = canon
                         if canon in merged:
-                            _conflicts = _merge_entry(merged[canon], item)
+                            _conflicts = _merge_entry(merged[canon], item, str(shot.get('location') or ''))
                             if _conflicts:
                                 ctx.record_violation(Violation(
                                     constraint_name=self.name,
@@ -199,19 +219,31 @@ class IdentityUnificationConstraint(Constraint):
                 ))
             # Rebuild legacy char_layout from canonical ff roster.
             ff_on = [e for e in (layouts.get("ff") or []) if isinstance(e, dict) and is_on_screen(e)]
-            if ff_on:
+            # 修复轮里 char_layout 是本轮授权目标 ⇒ 不重建（重建会覆盖模型刚写好的
+            # 站位/朝向，运行 B shot 12/23 的 postprocess_target_lost 就是这样来的）。
+            if ff_on and not self._protected(ctx, idx, "char_layout"):
                 old_layout = [e for e in (shot.get("char_layout") or []) if isinstance(e, dict)]
                 old_by_name = {str(e.get("name") or ""): e for e in old_layout}
+                _loc = str(shot.get("location") or "")
                 rebuilt = []
                 for i, entry in enumerate(ff_on):
                     name = str(entry.get("name") or "").strip()
                     if not name:
                         continue
                     old = old_by_name.get(name) or {}
+                    _old_pos = str(old.get("position") or "").strip()
+                    _pos = str(entry.get("position") or "").strip()
+                    if not is_valid_position(_pos, _loc):
+                        _pos = _old_pos if is_valid_position(_old_pos, _loc) else "画中"
+                    # facing 只认**朝向词**：绝不把 pose 文案（「站立目闪」）写进来。
+                    _facing = str(old.get("facing") or "").strip()
+                    if not is_valid_facing(_facing):
+                        _cand = str(entry.get("facing") or "").strip()
+                        _facing = _cand if is_valid_facing(_cand) else ""
                     rebuilt.append({
                         "name": name,
-                        "position": entry.get("position") or old.get("position") or "画中",
-                        "facing": entry.get("pose") or old.get("facing") or "",
+                        "position": _pos,
+                        "facing": _facing,
                         "role": "主" if i == 0 else "次",
                         "surface": old.get("surface") or entry.get("surface") or "",
                     })

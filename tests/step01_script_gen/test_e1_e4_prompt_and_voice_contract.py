@@ -91,13 +91,16 @@ class TestDynamicFeaturesDefinitionIsUnified:
 class TestMainTemplateCarriesTheFourHardRules:
     """四条铁律按句子锁：`main.md` 精简时删掉任一句都会红."""
 
-    def test_off_screen_characters_are_removed_from_lf(self):
+    def test_off_screen_characters_are_marked_offscreen_in_lf(self):
         text = _read("main.md")
-        assert "离场必删" in text
+        assert "离场必标" in text
         # 命中判据必须点名「没入水中 / 走出画面」这类肯定离场句
         for phrase in ("没入水中", "走出画面"):
             assert phrase in text
-        assert "必须从 `frame_layouts.lf` 移除" in text.replace("**必须**从", "必须从")
+        # 2026-12-05 口径收口：保留条目 + on_screen:false，**不再**给「移除条目」
+        # 分支（删除会让 static_subject_frame_gap 判尾帧蒸发，整轮回滚）。
+        assert "保留条目并置 `on_screen: false`" in text
+        assert "不要删除条目" in text
 
     def test_static_subject_and_corpse_stay_in_ff_and_lf(self):
         text = _read("main.md")

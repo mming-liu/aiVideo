@@ -16,8 +16,9 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from .base import Constraint
-from .types import RepairRecord, Severity
+from .types import RepairRecord, Severity, Violation
 from shared.frame_spec import derive_char_layout
+from step01_script_gen.scene_anchors import is_valid_position
 
 
 class CharLayoutSyncConstraint(Constraint):
@@ -30,6 +31,12 @@ class CharLayoutSyncConstraint(Constraint):
     name = "char_layout_sync"
     severity = Severity.WARN
     fields = ("prompt", "ff_desc", "lf_desc", "motion_desc")
+
+    @staticmethod
+    def _protected(ctx, idx, path: str) -> bool:
+        """该字段是否属于本轮授权修复目标（轻量 ctx 无此能力时按未保护处理）."""
+        fn = getattr(ctx, "is_repair_protected", None)
+        return bool(fn and fn(idx, path))
 
     def apply(self, ctx) -> list[RepairRecord]:
         repairs: list[RepairRecord] = []
@@ -70,17 +77,39 @@ class CharLayoutSyncConstraint(Constraint):
                         continue
                     source_pos = str(source.get("position") or "").strip()
                     current_pos = str(item.get("position") or "").strip()
-                    if source_pos and source_pos != current_pos:
-                        item["position"] = source_pos
-                        repairs.append(RepairRecord(
+                    if not source_pos or source_pos == current_pos:
+                        continue
+                    # 2026-12-05（运行 B 实测）：本条只该「搬站位」，不该把
+                    # `frame_layouts.ff[].position` 里的**非法值**搬进被校验字段。
+                    # 第 1 章镜 12 的 ff 布局写着 `画外屋内`（缺空间词），旧实现
+                    # 原样倒灌回 char_layout，`multi_person_staging` 立刻复活 →
+                    # 修复轮刚改对的目标被后处理抹掉（postprocess_target_lost）。
+                    if not is_valid_position(source_pos, str(shot.get("location") or "")):
+                        ctx.record_violation(Violation(
                             constraint_name=self.name,
-                            shot_index=idx,
-                            action="rewrite",
-                            target=f"char_layout[{j}].position",
-                            before=current_pos,
-                            after=source_pos,
-                            detail="以首帧 frame spec 统一初始站位",
+                            severity=Severity.WARN,
+                            shot_index=None if is_hook else shot.get("index", idx),
+                            field=f"char_layout[{j}].position",
+                            message=(
+                                f"首帧布局站位「{source_pos}」不含合法空间词，"
+                                "未同步到 char_layout（避免把非法值倒灌）"
+                            ),
+                            repaired=False,
                         ))
+                        continue
+                    # 修复轮里该字段是本轮授权目标 ⇒ 不得覆写（其余镜头逐字不变）。
+                    if self._protected(ctx, idx, f"char_layout.{j}.position"):
+                        continue
+                    item["position"] = source_pos
+                    repairs.append(RepairRecord(
+                        constraint_name=self.name,
+                        shot_index=idx,
+                        action="rewrite",
+                        target=f"char_layout[{j}].position",
+                        before=current_pos,
+                        after=source_pos,
+                        detail="以首帧 frame spec 统一初始站位",
+                    ))
                 # Once a first-frame spec exists it is authoritative for
                 # initial staging; do not let text proximity re-infer it.
                 continue
@@ -120,6 +149,9 @@ class CharLayoutSyncConstraint(Constraint):
                 if not dir_in_text:
                     continue
                 if dir_in_text in pos_now:
+                    continue
+                # 修复轮里该字段是本轮授权目标 ⇒ 不得覆写。
+                if self._protected(ctx, idx, f"char_layout.{j}.position"):
                     continue
                 new_pos = re.sub(r"画左|画右", dir_in_text, pos_now)
                 if new_pos != pos_now:
