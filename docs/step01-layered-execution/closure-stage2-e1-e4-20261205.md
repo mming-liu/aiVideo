@@ -106,10 +106,22 @@ Commit 5 因此把「全量 `tests/step01_script_gen`」作为收口必跑项，
 
 ## 4. 未完成 / 待办（合入 master 前）
 
-1. **`tests/enhancements` 读数仍缺**：本环境宿主删除门（`[safe-delete] threshold=50, scope=turn`）
-   会打断 basetemp 清理，`enhancements` 目录始终拿不到干净读数。需在无该门的环境
-   （或新 turn 中 `--basetemp=.tmp/pytemp/enh` 单跑）补一次，把读数写回本节。
-2. **独立复核**：按用户要求，本分支先推送、**不直接合入 master**；由用户对 Commit 1–5
+1. ~~`tests/enhancements` 读数仍缺~~ —— **已补（本回合）**。整目录一次跑得
+   `238 passed / 29 failed / 64 errors`，但失败与 error 全部落在宿主删除门的
+   `count == threshold == 50` 边界上（`txn-video-*/attempts/*/.lock/owner.json`、
+   basetemp 编号目录清理）。按文件 / 按用例缩小范围复验，**全部绿**：
+
+   | 复跑范围 | 读数 |
+   |---|---|
+   | `test_video_reroll.py`（整文件） | 36 passed |
+   | `test_motion_revise.py`（整文件） | 18 passed |
+   | `test_subtitle_alignment.py` + `test_transaction_cli.py` | 41 passed / 6 failed（6 个均撞锁删除门） |
+   | `test_transaction_cli.py` 上述 6 条分 4 批单跑 | 2 + 2 + 1 + 1 全 passed |
+
+   结论：`enhancements` 无与本轮改动相关的回归；这个目录的整批读数在本机**不可得**，
+   因为单文件内部的锁删除次数本身就够触发阈值。要拿到整批数字，只能在没有该删除门的机器上跑。
+
+2. **独立复核**：按用户要求，本分支已推送、**未合入 master**；由用户对 Commit 1–5
    的全量 `git diff`（含端到端反例单测）逐条复核，确认无旁路漏口后再快进合入。
 3. 合入后按计划顺序重跑**第 1 章 Step01**（验证杨旭 `alive: false`、多场景地点、
    首尾帧尸体、无赤脚穿帮）→ 紧接**第 2 章 Step01** 至 `COMMITTED`。
