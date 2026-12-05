@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import copy
+import time
 
 from step01_script_gen.orchestrator import runtime as _mrt
 from step01_script_gen.orchestrator import scoring as _msc
@@ -58,6 +59,75 @@ _FRAME_COUPLING_REDLINE = (
     "「画外屋内」这类叙事状态写进 `position` 会被判 `multi_person_staging` "
     "缺空间词并整轮回滚。\n"
 )
+
+
+def _has_unauthorized_locked_change(locked_before, locked_after, allowed_by_target) -> tuple[bool, list]:
+    """判定是否存在未授权的锁定字段变化（复用 D4 `duration` 派生放行逻辑）."""
+    locked_diff: list = []
+    try:
+        locked_diff = _mra._locked_signature_diff(locked_before, locked_after, limit=200)
+    except Exception:
+        locked_diff = []
+    locked_changed = (locked_before != locked_after)
+    if locked_changed:
+        try:
+            dur_allowed = {
+                str(_tid) for _tid, _fs in (allowed_by_target or {}).items()
+                if "duration" in {str(_x) for _x in (_fs or ())}
+            }
+            remain = []
+            for _line in locked_diff:
+                _sid2, _, _rest = str(_line).partition(".")
+                _fld2 = _rest.split(":", 1)[0].strip()
+                if _sid2 in dur_allowed and _fld2 == "duration_sec":
+                    continue
+                remain.append(_line)
+            if locked_diff and not remain:
+                locked_changed = False
+        except Exception:
+            pass
+    return locked_changed, locked_diff
+
+
+def _locate_step_offending_targets(decision: dict, surviving: set,
+                                   locked_diff: list | None = None) -> set:
+    """从当前拒绝裁决中定位在 `surviving` 内的可剥离肇事目标（不放宽任何质量门）.
+
+    `checker_failed` / `merged_checker_failed` / `non_target_changed` / `evidence_removed`
+    保持整轮回滚语义，一律返回空集。
+    """
+    if not isinstance(decision, dict) or not surviving:
+        return set()
+    if (decision.get("checker_failed") or decision.get("merged_checker_failed")
+            or decision.get("non_target_changed")):
+        return set()
+    if decision.get("evidence_removed"):
+        return set()
+    offend: set = set()
+    nb_keys = decision.get("new_blocking_keys") or []
+    if nb_keys:
+        nb_off = _mtg._new_blocking_targets(nb_keys, surviving)
+        if not nb_off:
+            return set()
+        offend |= nb_off
+    offend |= _mtg._locate_offending_targets(decision, surviving, locked_diff)
+    ptl_keys = decision.get("postprocess_target_lost") or []
+    if ptl_keys:
+        ptl_off: set = set()
+        for _k in ptl_keys:
+            if not isinstance(_k, (list, tuple)):
+                return set()
+            if len(_k) >= 5:
+                _tid = _mtg._norm_target_name(_k[1])
+            elif len(_k) == 4:
+                _tid = _mtg._norm_target_name(_k[0])
+            else:
+                _tid = ""
+            if _tid not in surviving:
+                return set()
+            ptl_off.add(_tid)
+        offend |= ptl_off
+    return offend & surviving
 
 
 def _describe_blocking_key(key) -> str:
@@ -200,6 +270,8 @@ def _repair_shot_warnings(script: dict, novel_text: str,
     _defer = set(defer_targets or ())
     # S03：上一轮因**体积**被暂缓的目标，本轮优先装（否则永远排在队尾饿死）。
     _carry_deferred: set = set()
+    # 本次调用内已部分采纳的目标：多轮修复时避免下一轮重灌同一陈旧审计条目。
+    _partial_accepted_targets: set = set()
     for _round in range(1, _rounds + 1):
         # M03：**工程故障 / 重复拒因 / 一次纠正机会已用完** ⇒ 在发请求之前终局。
         # 「停止」必须是发请求**之前**的动作，否则只是事后描述。
@@ -288,6 +360,8 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                 if not _mrt.is_blocking(_issue):
                     continue
                 _tid_audit = _mfa._target_of_record(_issue)
+                if _round > 1 and _tid_audit in _partial_accepted_targets:
+                    continue
                 if _tid_audit and _tid_audit in _shots_by_id_audit:
                     try:
                         _audit_fields = allowed_repair_fields(
@@ -1766,26 +1840,8 @@ def _repair_shot_warnings(script: dict, novel_text: str,
             # 下面的逐镜 revision gate 兜住。
             # v6.95：`_locked_after_patch` 已在**合并后立刻**取（见循环内），这里不再重取
             # ——重取会把归一化/还原的写入算进来，正是上面那个假拒绝的成因。
-            _locked_changed = _locked_before != _locked_after_patch
-            if _locked_changed:
-                # 2026-11-07（D4）：本轮显式授权了某镜的 duration 时，duration_sec 是
-                # 代码同步出来的**派生值**，不算越权。只放行这一类差异；narration_segment
-                # / subtitle / scene / location / variation_type 仍一票否决。
-                try:
-                    _dur_allowed = {str(_tid) for _tid, _fs in (_allowed_by_target or {}).items()
-                                    if "duration" in {str(_x) for _x in (_fs or ())}}
-                    _remain = []
-                    for _line in _mra._locked_signature_diff(_locked_before, _locked_after_patch,
-                                                        limit=200):
-                        _sid2, _, _rest = str(_line).partition(".")
-                        _fld2 = _rest.split(":", 1)[0].strip()
-                        if _sid2 in _dur_allowed and _fld2 == "duration_sec":
-                            continue
-                        _remain.append(_line)
-                    if not _remain:
-                        _locked_changed = False
-                except Exception:
-                    pass
+            _locked_changed, _ = _has_unauthorized_locked_change(
+                _locked_before, _locked_after_patch, _allowed_by_target)
             # v6.77（第四阶段）：修复轮是「镜头事务」——只许动被点名的镜头。
             # 用逐镜语义 revision 快照判定：不在 picked 里的镜头若发生任何语义变化，
             # 本轮即拒绝（原判据只看聚合的 blocking 身份，看不见"顺手动别镜"）。
@@ -1931,37 +1987,21 @@ def _repair_shot_warnings(script: dict, novel_text: str,
             # 那条日志再也不会执行。2026-09-25 离线取证时确认：`new=3` 只剩计数，
             # 「哪三条」无从回答。keys 在此捕获后被下游覆盖也不受影响。
             _nb_keys_round = [list(k) for k in (_decision.get("new_blocking_keys") or [])]
-            _offend_raw = _mtg._new_blocking_targets(
-                _decision.get("new_blocking_keys") or [], set(picked))
-            # v6.143（P4，2026-09-27 十次连跑根因）：**其余可定位闸门也走按目标回退**。
-            #
-            # 此前只有 `new_blocking` 能按目标回退（v6.105）；`locked_changed` /
-            # `locked_field_changed` / `kf_structure_invalid` 一律**整轮**回退——
-            # 实测 10 次跑 20 个修复轮算出 `resolved=109`，其中 **60 条（55%）**被
-            # 整轮丢弃（`locked_changed` 5轮丢35、`new_blocking` 2轮丢12、
-            # `kf_structure_invalid` 3轮丢13），`run 03` 一次丢 **13 条**。
-            #
-            # 三个闸门本身都对（都在防「让告警消失而不是修好」），错的只是粒度：
-            # 「shot 6 改了锁定台词」不该让同轮 shot 1/5/9 的真修复一起陪葬。
-            # 定位源见 `_locate_offending_targets`（消息里的 `<目标名>` 前缀）；
-            # **定位不到就保持整轮语义**（`non_target_changed` / `evidence_removed`
-            # / `checker_failed` 明确不在此列——见该函数 docstring）。
-            if not _offend_raw:
-                _offend_raw = _mtg._locate_offending_targets(
-                    _decision, set(picked), _locked_diff_round)
-                if _offend_raw:
-                    _mrt._logger.info(
-                        "[REPAIR] 按闸门消息定位到肇事目标 %s（reason=%s）→ 只回退它们，"
-                        "同轮其余目标的修复保留"
-                        % (sorted(_offend_raw), _decision.get("reason")))
-            _offend_round = _offend_raw
+            _offend_raw = _locate_step_offending_targets(
+                _decision, set(picked), _locked_diff_round)
+            if _offend_raw and not (_decision.get("new_blocking_keys") or []):
+                _mrt._logger.info(
+                    "[REPAIR] 按闸门消息定位到肇事目标 %s（reason=%s）→ 迭代剥离并保留"
+                    "同轮其余目标的修复"
+                    % (sorted(_offend_raw), _decision.get("reason")))
+            _offend_round = set(_offend_raw)
             # 原始拒绝原因（`_decision` 会被 `_dec_try` 覆盖，日志要报的是**起因**）
             _origin_reason = str(_decision.get("reason") or "")
-            # v6.144 取证：按目标回退会把 `_decision` 换成回退后那版（accepted，
-            # reason 恒为空），起因与被保护/被删的证据文本随之丢失——台账里只能看到
-            # 一个空 reason，事后无法判断模型是**删了**证据还是**改写**了证据。
+            _orig_decision = _decision
             _evidence_removed_round = list(_decision.get("evidence_removed") or [])
             _rolled_back_groups: list = []
+            _strip_iter = 0
+            _partial_kept_targets: set = set()
             if not _decision["accepted"] and _offend_raw:
                 if _nb_keys_round:
                     _mrt._logger.warn(
@@ -1972,31 +2012,68 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                             if len(_nb_keys_round) > 10 else ""),
                            sorted(_offend_round) or "无法定位（全局或非目标镜头）")
                     )
-                # v6.119：联动组**整组回退**——组内任一镜肇事即回退整组。
-                # 只回退肇事那一镜等于把一次联动修复拆成半次，剩下的半次会自相矛盾
-                # （shot 5 的 kf 时序倒置 + 灯盏回返正是这么留下的）。
-                _offend, _rolled_back_groups = _mtg._expand_rollback_by_groups(
-                    _offend_round, _active_groups)
-                _offend_round = _offend
-                if _offend and _offend != set(picked):
-                    # v6.144 取证：`script` 下面会被换成回退后的版本，肇事目标的
-                    # **修复文本**必须先抓下来，否则「删了证据还是改写了证据」
-                    # 在日志里无从区分。
-                    _rb_texts = {}
-                    for _t_rb in _offend:
+                # 迭代剥离式按目标部分采纳：当多镜并发肇事时逐批剥离肇事目标，
+                # 只要剩余存活子集通过完整 `_repair_acceptance_decision`，立即部分采纳。
+                from step01_script_gen.repair_fields import (
+                    identity_frame_mapping as _identity_frame_mapping)
+                _rolled_back_targets: set = set()
+                _accumulated_offend_raw: set = set()
+                _rb_texts: dict = {}
+                _strip_reasons: dict = {}
+                _cur_strip_dec = _decision
+                _cur_strip_narrow = _narrow_notes
+                _step_offend_raw: set = set(_offend_raw)
+                _max_strip_iters = max(1, len(picked) - 1)
+                _strip_t0 = time.monotonic()
+                _dec_try = None
+                _last_kept_targets: set = set(picked)
+                while _step_offend_raw and _strip_iter < _max_strip_iters:
+                    if time.monotonic() - _strip_t0 > 30.0:
+                        _mrt._logger.warn("[REPAIR] 迭代剥离超时（>30s）→ 退回整轮回退")
+                        break
+                    # v6.119：联动组**整组回退**——组内任一镜肇事即回退整组。
+                    _step_offend, _step_groups = _mtg._expand_rollback_by_groups(
+                        _step_offend_raw, _active_groups)
+                    for _sg in _step_groups:
+                        if _sg not in _rolled_back_groups:
+                            _rolled_back_groups.append(_sg)
+                    _new_stripped = _step_offend - _rolled_back_targets
+                    if not _new_stripped:
+                        break
+                    for _t_rb in _new_stripped:
+                        _bare_rb = (str(_t_rb)[5:] if str(_t_rb).startswith("shot_")
+                                    else str(_t_rb))
+                        _t_nb = [
+                            _describe_blocking_key(_k)
+                            for _k in (_cur_strip_dec.get("new_blocking_keys") or ())
+                            if str(_k[1] if len(_k) > 1 else "") in (_bare_rb, str(_t_rb))
+                        ][:2]
+                        _strip_reasons[str(_t_rb)] = {
+                            "reason": str(_cur_strip_dec.get("reason") or ""),
+                            "nb_desc": _t_nb,
+                            "narrow_notes": dict(_cur_strip_narrow or {}),
+                            "ptl_keys": list(_cur_strip_dec.get("postprocess_target_lost") or ()),
+                        }
+                    _accumulated_offend_raw |= _step_offend_raw
+                    _rolled_back_targets |= _step_offend
+                    _offend_round = set(_rolled_back_targets)
+                    _kept_targets = set(picked) - _rolled_back_targets
+                    _last_kept_targets = _kept_targets
+                    if not _kept_targets:
+                        break
+                    _strip_iter += 1
+                    for _t_rb in _new_stripped:
                         _s_rb = _mtg._shot_by_target_id(script, _t_rb) or {}
                         _rb_texts[_t_rb] = {
                             _f: str(_s_rb.get(_f) or "")
                             for _f in ("lf_desc", "motion_desc", "ff_desc", "prompt")}
                     try:
-                        _try_script = _mtg._restore_targets(script, _round_before_script, _offend)
-                        _merged_try = _mtg._restore_targets(merged, _round_before_script, _offend)
-                        # S03：回退目标已恢复基线 ⇒ 恒等映射；其余目标保留各自映射。
-                        # 同步撤销回退目标的映射与效果，避免「回退后仍按位移坐标比较」。
-                        from step01_script_gen.repair_fields import (
-                            identity_frame_mapping as _identity_frame_mapping)
+                        _try_script = _mtg._restore_targets(
+                            script, _round_before_script, _rolled_back_targets)
+                        _merged_try = _mtg._restore_targets(
+                            merged, _round_before_script, _rolled_back_targets)
                         _offend_keys: set = set()
-                        for _t_key in _offend:
+                        for _t_key in _rolled_back_targets:
                             _s_key = str(_t_key)
                             _offend_keys.add(_s_key)
                             _offend_keys.add("shot_%s" % (
@@ -2004,35 +2081,37 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                         _try_mappings = {
                             _k: _v for _k, _v in _frame_mappings_guard.items()
                             if _k not in _offend_keys}
-                        for _t_rb in _offend:
+                        for _t_rb in _rolled_back_targets:
                             _s_b = _mtg._shot_by_target_id(_round_before_script, _t_rb) or {}
                             _try_mappings[_t_rb] = _identity_frame_mapping(
                                 len((_s_b.get("frame_layouts") or {}).get("kfs") or []),
                                 source_revision=_effect_revision)
-                        # v6.143（P4）：锁定字段判据必须**按回退后的稿子重算**。
-                        # 传原来的轮级 `_locked_changed` 会让 locked 型拒绝在回退后
-                        # 依然为真（它描述的是**回退前**那一版），按目标回退永远过不了
-                        # 验收——这正是 P4 要修的那条链。
-                        _locked_try = (_locked_before
-                                       != _mra._locked_repair_signature(_merged_try))
+                        _locked_after_try = _mra._locked_repair_signature(_merged_try)
+                        _locked_try, _locked_diff_try = _has_unauthorized_locked_change(
+                            _locked_before, _locked_after_try, _allowed_by_target)
+                        _allowed_try = [
+                            _ai for _ai in _allowed_targets
+                            if _mfa._target_of_record(_ai) in _kept_targets
+                        ]
+                        _try_narrow_notes: dict = {}
                         _dec_try = _mrc._repair_acceptance_decision(
                             _det_before_state,
                             _msc._collect_repair_warnings(_try_script, novel_text),
-                            _allowed_targets, _try_script, _locked_try,
+                            _allowed_try, _try_script, _locked_try,
                             non_target_changed=_non_target,
                             locked_by_llm_changed=_mra._final_field_mask_violations(
-                                _round_before_script, _merged_try, set(picked),
+                                _round_before_script, _merged_try, _kept_targets,
                                 allowed_by_target=_allowed_by_target),
                             script_before=_round_before_script,
                             evidence_removed=_mrc._cross_field_evidence_removed(
-                                _det_before_state, _try_script, set(picked)),
+                                _det_before_state, _try_script, _kept_targets),
                             kf_structural_violations=_mrc._kf_structural_violations(
                                 _round_before_script, _merged_try,
-                                _allowed_by_target, set(picked), novel_text,
-                                narrow_notes=_narrow_notes),
+                                _allowed_by_target, _kept_targets, novel_text,
+                                narrow_notes=_try_narrow_notes),
                             layout_structural_violations=_mrt.frame_layout_structural_violations(
                                 _round_before_script, _merged_try,
-                                _allowed_by_target, set(picked),
+                                _allowed_by_target, _kept_targets,
                                 frame_mappings=_try_mappings,
                                 revision=_effect_revision),
                             merged_script=_merged_try,
@@ -2040,20 +2119,24 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                     except Exception as _try_err:
                         _mrt._logger.warn(f"[REPAIR] 按目标回退尝试失败（退回整轮回退）: {_try_err}")
                         _dec_try = None
-                    if _dec_try and _dec_try.get("accepted") and not _dec_try.get("new_blocking"):
+                        break
+                    if (_dec_try and _dec_try.get("accepted")
+                            and not _dec_try.get("new_blocking")
+                            and (int(_dec_try.get("resolved") or 0) > 0
+                                 or int(_dec_try.get("audit_field_touched") or 0) > 0)):
                         script = _try_script
                         # M01 阶段 C：按目标回退后的稿（未发生回退时保持 None，
                         # 诊断会把 C 视同 B，不虚构一个阶段）。
                         _post_rollback_snapshot = copy.deepcopy(script)
                         _decision = _dec_try
                         _round_ok = True
+                        _partial_kept_targets = set(_kept_targets)
                         # S03 补正：台账要写**最终保留稿**的映射，而不是回退前的
                         # 装配映射——否则「回退目标已恢复恒等映射」在证据里看不见，
                         # 下游会把一份已被撤销的位移坐标当成事实继续消费。
                         _frame_mappings_final = dict(_try_mappings)
                         # S03 补正：回退目标的效果与映射同步撤销。历史节点留在
                         # 原账本里（回退前事实），下游归因只拿「最终保留稿」的视图。
-                        _kept_targets = set(picked) - set(_offend)
                         _ledger_view = _effect_ledger.filtered_view(_kept_targets)
                         _dropped = len(_effect_ledger.effects) - len(_ledger_view.effects)
                         _decision["effects_rolled_back"] = _dropped
@@ -2077,10 +2160,12 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                         _mrt._metrics_inc("repair.accepted_after_target_rollback")
                         _mrt._metrics_update("repair.last_decision", _dec_try)
                         _mrt._logger.info(
-                            "[REPAIR] 按目标回退 %s（origin_reason=%s）后通过验收："
-                            "resolved=%d new=0（同轮其余目标的修复保留）"
-                            % (sorted(_offend), _origin_reason,
-                               _dec_try.get("resolved") or 0)
+                            "[REPAIR] 迭代剥离 %s（origin_reason=%s，剥离=%d次，保留=%s）"
+                            "后通过验收：resolved=%d 字段触达=%d new=0"
+                            % (sorted(_offend_round), _origin_reason, _strip_iter,
+                               sorted(_kept_targets),
+                               _dec_try.get("resolved") or 0,
+                               _dec_try.get("audit_field_touched") or 0)
                         )
                         if _evidence_removed_round:
                             _mrt._logger.warn(
@@ -2094,12 +2179,25 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                                     _mrt._logger.warn(
                                         "[REPAIR] 回退目标 %s.%s 修复稿⇒回退后：%s ⇒ %s"
                                         % (_t_rb, _f, _bv[:110], _av[:110]))
-                    elif _dec_try:
+                        break
+                    _step_offend_raw = _locate_step_offending_targets(
+                        _dec_try, _kept_targets, _locked_diff_try)
+                    _cur_strip_dec = _dec_try
+                    _cur_strip_narrow = _try_narrow_notes
+                    if not _step_offend_raw:
+                        break
+                if not _round_ok:
+                    if _accumulated_offend_raw:
+                        _offend_raw = _accumulated_offend_raw
+                        _offend_round, _rolled_back_groups = _mtg._expand_rollback_by_groups(
+                            _offend_raw, _active_groups)
+                    if _dec_try:
                         # v6.137：回退重试失败必须可见（本 run 的盲区——重试为何没过无从归因）
                         _mrt._logger.warn(
-                            "[REPAIR] 按目标回退 %s 后仍未通过验收"
+                            "[REPAIR] 按目标回退 %s（剥离=%d次，剩余=%s）后仍未通过验收"
                             "（reason=%s resolved=%s 字段触达=%s new=%s）→ 整轮回退"
-                            % (sorted(_offend), _dec_try.get("reason"),
+                            % (sorted(_offend_round), _strip_iter,
+                               sorted(_last_kept_targets), _dec_try.get("reason"),
                                _dec_try.get("resolved") or 0,
                                _dec_try.get("audit_field_touched") or 0,
                                _dec_try.get("new_blocking") or 0))
@@ -2263,7 +2361,14 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                     "new_blocking_keys": _nb_keys_round,
                     "new_blocking_targets": sorted(_offend_round),
                     "rolled_back_groups": _rolled_back_groups,
-                    "targets_rolled_back": sorted(_offend_round) if _rolled_back_groups else [],
+                    "targets_rolled_back": (
+                        sorted(_offend_round)
+                        if (_post_rollback_snapshot is not None or _rolled_back_groups)
+                        else []),
+                    "partial_accept_kept": (
+                        sorted(_partial_kept_targets)
+                        if _post_rollback_snapshot is not None else []),
+                    "rollback_iterations": _strip_iter,
                     "accepted": bool(_decision.get("accepted")),
                     "round_ok": bool(_round_ok),
                     "resolved": int(_decision.get("resolved") or 0),
@@ -2621,6 +2726,42 @@ def _repair_shot_warnings(script: dict, novel_text: str,
         # 问题身份不再给兜底分，见 `_repair_acceptance_decision`）。
         if audit_attempted is not None and _touched_ids_round:
             audit_attempted.update(_touched_ids_round)
+        if _post_rollback_snapshot is not None and _partial_kept_targets:
+            _partial_accepted_targets.update(_partial_kept_targets)
+            if _round < _rounds:
+                _partial_recs: list = []
+                for _t_strip in sorted(_offend_round):
+                    _sr = _strip_reasons.get(str(_t_strip)) or {}
+                    _sr_reason = _sr.get("reason") or _origin_reason
+                    _bare_t = (str(_t_strip)[5:] if str(_t_strip).startswith("shot_")
+                               else str(_t_strip))
+                    _ptl_motion = (
+                        _motion_lost_targets(_sr.get("ptl_keys") or (),
+                                             _sr.get("narrow_notes") or {})
+                        if _sr_reason == "postprocess_target_lost" else {})
+                    _notes_t = _ptl_motion.get(str(_t_strip)) or _ptl_motion.get(_bare_t)
+                    if _notes_t:
+                        _partial_recs.append(_motion_source_verb_record(
+                            target=str(_t_strip), notes=_notes_t,
+                            allowed_paths=sorted(
+                                str(a) for a in (_allowed_by_target.get(_t_strip) or ())),
+                            details={"reason": _sr_reason}))
+                    else:
+                        _t_nb = list(_sr.get("nb_desc") or ())
+                        _t_detail = ("；新增阻塞：" + "，".join(_t_nb)) if _t_nb else ""
+                        _partial_recs.append(_fb_record(
+                            code=("new_blocking" if _t_nb else "no_target_resolved"),
+                            target=str(_t_strip),
+                            phase="transaction",
+                            field_path="",
+                            allowed_paths=sorted(
+                                str(a) for a in (_allowed_by_target.get(_t_strip) or ())),
+                            text=("上一轮本目标的补丁未通过验收（origin=%s），已按目标回退并"
+                                  "保留同轮其余目标的修复；本轮请仅修正本目标"
+                                  % (_sr_reason or "rejected")) + _t_detail))
+                _retry_feedback = _render_fb(_partial_recs) if _partial_recs else ""
+        else:
+            _retry_feedback = ""
         # 本轮通过验收 → 继续下一批（v6.101：每轮一个独立事务）
 
     return script
