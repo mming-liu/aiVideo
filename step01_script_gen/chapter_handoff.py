@@ -26,22 +26,44 @@ from pathlib import Path
 from step01_script_gen.continuity_semantics import TIME_JUMP_MARKERS
 
 HANDOFF_SCHEMA = "step01.chapter_handoff/1"
-DEATH_MARKERS = (
-    # 帧布局条目里的尸身/气息表述
+# ---------------------------------------------------------------------------
+# 死亡证据分级（2026-12-05 复核 P1：动作词不等于死亡结果，受害者必须显式绑定）.
+#
+# 旧实现的两个实测误判：
+#   · 「甲刺杀了乙」把**凶手**甲判死——动作标记只有动词，"区间前最近名字"恰是施动者；
+#   · 「乙被刺中左臂，仍清醒站立」把**非致命受伤**判死——被动模式不限致命部位。
+#
+# 新合同：死亡证据须有**明确主体、肯定状态和时序**；证据按语态分级绑定受害者，
+# 绑定失败（无法确定谁死了）不写 `ever_dead`，记入 `pending_death_review`
+# 交语义核验。宁可漏判交核验，不误杀。
+# ---------------------------------------------------------------------------
+
+#: **结果性**标记：句内已陈述死亡结果（"X 身亡/气绝/尸身"），归因取句内最近主体名。
+DEATH_RESULT_MARKERS = (
     "气息全无", "已死", "死去", "身亡", "尸身", "尸体", "尸首", "断气", "气绝",
-    # 只在正文/字幕/关键帧描述里出现的致死表述（D1：镜 13-19 型）
-    "刺入心口", "刺杀了", "刺杀身亡", "遇刺身亡", "咽气", "没了气息", "绝气",
-    "毙命", "双目圆睁无息",
+    "咽气", "没了气息", "绝气", "毙命", "双目圆睁无息",
+)
+#: 结果性模式：倒地不动的尸身状态（归因同结果性标记）。
+DEATH_RESULT_PATTERNS = (
+    r"倒在血泊(?:中|里)[^，。；！？]{0,6}?(?:不动|不再动弹|再无动静)",
+)
+#: **动作性**标记：只陈述致死动作（"甲刺杀了乙"）；受害者是动作**对象**
+#（标记后紧随的名字），动词前的名字是施动者——绝不据此判死。
+DEATH_ACTION_MARKERS = ("刺杀了",)
+#: 动作性模式：致命部位在区间**内**（「刺入角色甲心口」的受害者在动词与部位之间）。
+DEATH_ACTION_PATTERNS = (
+    r"刺[入穿进][^，.。；！？]{0,8}?(?:心口|胸口|咽喉|要害|后心)",
+    r"(?:一刀|一剑|一匕首)[^，.。；！？]{0,6}?(?:穿胸|封喉)",
+)
+#: **被动**模式："被/遭"句的受害者在"被"**前**（被动主语）；
+#: "被刺中/被刺入"必须带**致命部位**才算死亡证据——"被刺中左臂"是受伤不是死亡。
+DEATH_PASSIVE_PATTERNS = (
+    r"(?:被|遭)[^，.。；！？]{0,6}?刺[入穿进][^，.。；！？]{0,4}?(?:心口|胸口|咽喉|要害|后心)",
+    r"(?:被|遭)刺[中杀][^，.。；！？]{0,4}?(?:心口|胸口|咽喉|要害|后心)",
+    r"(?:被|遭)[^，.。；！？]{0,6}?刺杀了?",   # "被刺杀/被X刺杀"（可夹施动者）——刺杀含致死语义
 )
 # 死亡取自正文时的扫描字段（`narration_segment` 是叙述摘要，不作死亡确证）
 DEATH_TEXT_FIELDS = ("prompt", "lf_desc", "ff_desc", "motion_desc", "subtitle")
-# 受害人名字常常夹在动词与部位之间（「刺入角色甲心口」），字面标记匹配不到，需模式
-DEATH_PATTERNS = (
-    r"刺[入穿进][^，。；！？]{0,8}?(?:心口|胸口|咽喉|要害|后心)",
-    r"(?:被|遭)[^，。；！？]{0,10}?刺[中杀]",
-    r"(?:一刀|一剑|一匕首)[^，。；！？]{0,6}?(?:毙命|穿胸|封喉)",
-    r"倒在血泊(?:中|里)[^，。；！？]{0,6}?(?:不动|不再动弹|再无动静)",
-)
 RESURRECTION_MARKERS = ("复活", "重生", "死而复生", "起死回生", "假死")
 FLASHBACK_MARKERS = ("回忆", "闪回", "倒叙", "往事")
 RELEASE_MARKERS = ("落水", "脱手", "滑落", "掉落", "坠入", "沉入", "丢失", "失落", "落入水中")
@@ -126,26 +148,36 @@ def _negated_at(text: str, start: int) -> bool:
 
 
 def _death_hits(text: str) -> list:
-    """一句文本里以**肯定**形式出现的死亡证据，返回排序后的 `(start, end, 标记原文)`.
+    """一句文本里以**肯定**形式出现的死亡证据，返回排序后的
+    `(start, end, 标记原文, 证据类别)`；类别 ∈ {result, action, passive}.
 
-    两轨并行：`DEATH_MARKERS` 的字面标记 + `DEATH_PATTERNS` 的模式（受害人名字夹在
-    动词与部位之间时只有模式能命中）。
+    三轨并行（见模块头注释的证据分级）：结果性标记/模式（主体绑定归因）、
+    动作性标记/模式（受害者=动作对象）、被动模式（受害者=被动主语）。
     """
     hits = set()
-    for marker in DEATH_MARKERS:
+
+    def _scan(marker: str, cls: str) -> None:
         start = 0
         while True:
             i = text.find(marker, start)
             if i < 0:
                 break
             if not _negated_at(text, i):
-                hits.add((i, i + len(marker), marker))
+                hits.add((i, i + len(marker), marker, cls))
                 break
             start = i + len(marker)
-    for pattern in DEATH_PATTERNS:
-        for match in re.finditer(pattern, text):
-            if not _negated_at(text, match.start()):
-                hits.add((match.start(), match.end(), match.group(0)))
+
+    for marker in DEATH_RESULT_MARKERS:
+        _scan(marker, "result")
+    for marker in DEATH_ACTION_MARKERS:
+        _scan(marker, "action")
+    for cls, patterns in (("action", DEATH_ACTION_PATTERNS),
+                          ("passive", DEATH_PASSIVE_PATTERNS),
+                          ("result", DEATH_RESULT_PATTERNS)):
+        for pattern in patterns:
+            for match in re.finditer(pattern, text):
+                if not _negated_at(text, match.start()):
+                    hits.add((match.start(), match.end(), match.group(0), cls))
     return sorted(hits)
 
 
@@ -159,25 +191,73 @@ def _shot_text_clauses(shot: dict) -> list:
     return out
 
 
-def _attribute(clause: str, start: int, end: int, names) -> str:
-    """把一句确认死亡的话归到具体角色.
+def _name_occurrences(clause: str, names) -> list:
+    """名字在句内的全部出现位置 `(start, end, name)`，按位置排序."""
+    out = []
+    for n in names:
+        start = 0
+        while True:
+            i = clause.find(n, start)
+            if i < 0:
+                break
+            out.append((i, i + len(n), n))
+            start = i + 1
+    return sorted(out)
 
-    优先级：
-    1. 落在证据区间**内部**的角色名（「刺入角色甲心口」的受害人在区间里）；
-    2. 区间之前最近出现的角色名（「角色甲遇刺身亡」）；
-    3. 区间之后恰好一个角色名时才据后置主语归因，否则放弃（宁可不下判，也不误杀同镜另一个人）。
+
+def _attribute(clause: str, start: int, end: int, cls: str, names) -> str:
+    """把一句确认死亡的话按**证据类别**归到具体受害者.
+
+    优先级（2026-12-05 复核 P1：动词前的名字是施动者，不是默认受害者）：
+
+    - `result`（"X 身亡/气绝"）：区间内名字 → 区间前最近 → 区间后唯一（旧口径保留，
+      结果句的主语就是死者）；
+    - `action`（"刺杀了/刺入…心口"）：区间内名字（「刺入角色甲心口」）→ 标记后
+      ≤4 字内唯一名字（「甲刺杀了乙」的对象是乙）→ "把"字句宾语（「把乙刺杀了」）；
+      区间前的普通主语**不**归因（那是凶手）；
+    - `passive`（"被刺杀/被刺入心口"）：标记前最近的名字；若该名字紧跟在"被/遭"
+      之后（"甲被乙刺杀了"），它是施动者，受害者取"被"之前的名字。
+
+    绑定不到受害者返回空串——调用方记入 `pending_death_review`，不判死。
     """
-    inside = [(clause.rfind(n, 0, end), n) for n in names]
-    inside = [(i, n) for i, n in inside if i >= 0 and i + len(n) > start]
-    if inside:
-        return max(inside)[1]
-    before = [(i, n) for i, n in ((clause.rfind(n, 0, start), n) for n in names) if i >= 0]
-    if before:
-        return max(before)[1]
-    after = [(i, n) for i, n in ((clause.find(n, end), n) for n in names) if i >= 0]
-    if len(after) == 1:
-        return after[0][1]
-    return ""
+    occ = _name_occurrences(clause, names)
+    if cls == "result":
+        inside = [(i, n) for i, e, n in occ if i >= 0 and e > start and i < end]
+        if inside:
+            return max(inside)[1]
+        before = [(i, n) for i, e, n in occ if e <= start]
+        if before:
+            return max(before)[1]
+        after = [(i, n) for i, e, n in occ if i >= end]
+        if len(after) == 1:
+            return after[0][1]
+        return ""
+    if cls == "action":
+        inside = [(i, n) for i, e, n in occ if e > start and i < end]
+        if inside:
+            return max(inside)[1]
+        after = [(i, n) for i, e, n in occ if i >= end and i - end <= 4]
+        if len(after) == 1:
+            return after[0][1]
+        # "把"字句：「…把角色乙刺杀了」——"把"后宾语是受害者
+        ba_at = clause.rfind("把", 0, start)
+        if ba_at >= 0:
+            ba_before = [(i, n) for i, e, n in occ if e <= start and i > ba_at]
+            if ba_before:
+                return max(ba_before)[1]
+        return ""
+    # passive：标记前的被动主语；"被+施动者+动词"时跳过施动者
+    before = [(i, e, n) for i, e, n in occ if e <= start and start - e <= 6]
+    if not before:
+        return ""
+    i, e, n = max(before)
+    if i > 0 and clause[i - 1] in ("被", "遭"):
+        # 「甲被乙刺杀了」：紧邻"被"的名字是施动者，受害者取"被"之前的名字
+        victim = [(i2, n2) for i2, e2, n2 in occ if e2 <= i - 1]
+        if victim:
+            return max(victim)[1]
+        return ""
+    return n
 
 
 def _is_dead(entry: dict) -> bool:
@@ -221,6 +301,7 @@ def export_handoff(script: dict, *, chapter_index: int, revision: str,
     last_seen: dict = {}
     ever_dead: dict = {}          # 角色 -> 首见死亡证据的镜序（0 基）
     death_evidence: dict = {}     # 角色 -> {"shot","marker","clause"}，仅记录正文归因成功的
+    pending_death_review: list = []  # 有死亡字样但受害者绑定失败 → 交语义核验，不判死
     for idx, shot in enumerate(shots):
         for frame in _all_frame_entries(shot):
             for e in frame:
@@ -237,9 +318,15 @@ def export_handoff(script: dict, *, chapter_index: int, revision: str,
                 if e.get("on_screen") is not False:
                     last_seen[name] = e
         for clause in _shot_text_clauses(shot):
-            for start, end, marker in _death_hits(clause):
-                who = _attribute(clause, start, end, known_names)
+            for start, end, marker, cls in _death_hits(clause):
+                who = _attribute(clause, start, end, cls, known_names)
                 if not who:
+                    # 证据在但主体不明（如无名的「一刀毙命」）：宁可不下判，
+                    # 记录给语义核验，不写入 ever_dead（2026-12-05 复核 P1）
+                    pending_death_review.append({
+                        "shot": idx + 1, "marker": marker, "class": cls,
+                        "clause": clause[:80],
+                    })
                     continue
                 ever_dead.setdefault(who, idx)
                 death_evidence.setdefault(who, {
@@ -308,6 +395,9 @@ def export_handoff(script: dict, *, chapter_index: int, revision: str,
     if death_evidence:
         # 取证用：记录每条死亡判定落到哪一镜、哪个标记、哪句话（纯函数，不影响校验分支）
         handoff["death_evidence"] = {n: death_evidence[n] for n in sorted(death_evidence)}
+    if pending_death_review:
+        # 证据在、主体不明：不判死也不沉默，交语义核验复核（不影响校验分支）
+        handoff["pending_death_review"] = pending_death_review
     return handoff
 
 
