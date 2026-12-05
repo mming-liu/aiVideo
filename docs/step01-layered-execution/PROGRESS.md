@@ -1,5 +1,12 @@
 # 进度记录：S02 补齐 + S03–S08 离线贯通
 
+> **Wave 1 清仓说明（2026-12-05，分支 `refactor/architecture-simplification-wave1`）**：
+> 本目录的机读证据已移出主代码树 —— `artifacts/`、`evidence/`、`fixtures/` 与
+> `step01_fix_verify_20261115i_evidence.json`、`step01_runs_a_to_j_evidence.json`。
+> 正文（`M0x-*.md` / `S0x-*.md` / 本文件）保留；下文出现的这些路径只在
+> `master @ 06ea7a0` 的 Git 历史里可取回，不再是工作树里的有效路径。
+> 同为一次性回执而移出的还有：`baselines/`、`.acl-reports/`、`docs/repo-hygiene/runs/`。
+>
 > 分支：`contract/step01-layered-execution`；基线 HEAD：`78ebbb1`（master 已合并）。
 > 本轮施工全程离线：未发起真实/付费模型或媒体调用；未采纳正式产物；提交由外部代理代做。
 > **合并后口径（用户裁决 2026-11-12）**：代码统一覆盖原有 Step01 结果，系统只有一套行为，
