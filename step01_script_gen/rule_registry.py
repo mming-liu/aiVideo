@@ -121,9 +121,18 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         code="kf_person_missing_in_layout",
         severity="hard",
         layer="Layer2",
-        convergence_mode="non_repairable",
-        default_repair_targets=[],
-        note="Person mentioned in KF desc but absent from layout; structural error",
+        convergence_mode="llm_repair",
+        default_repair_targets=["frame_layouts"],
+        # 2026-12-05（Wave 1 / Commit 4）：原标 `non_repairable` 与检测器**直接矛盾**
+        # ——`quality_issues._kf_person_layout_issues` 早就 `repairable=True` 并给出
+        # 精确到帧的成对目标（`keyframes[i].desc` + `frame_layouts.kfs[i]`），
+        # `commit_gate.LLM_REPAIR_CODES` 也把它列为「交修复轮」。标成不可修的实际
+        # 后果是它被 `repair_priority_categories()` 剔除 → 检测器给了授权、注册表
+        # 又把整条挡住，切回关键帧模式即死锁。这里改成与检测器一致。
+        # 注意：**不要**为此把它加进 `_REPAIR_CODE_FIELDS` 的结构码列——用户
+        # 2026-09-25 已裁决过「列表级授权会放开相邻帧」，精确帧级目标才是正解。
+        note="KF desc names a visible person missing from frame_layouts.kfs[i]; "
+             "repair targets are the per-frame desc + layout row",
     ),
     RuleConvergenceSpec(
         code="audio_cue_narration_mismatch",
@@ -544,9 +553,17 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         code="kf_at_shot_start",
         severity="hard",
         layer="Layer2",
-        convergence_mode="non_repairable",
+        convergence_mode="auto_fix",
         default_repair_targets=[],
-        note="Keyframe timestamp at t_sec <= 0",
+        # 2026-12-05（Wave 1 / Commit 4）：`t_sec<=0` 已有**确定性修复路径**
+        # `constraints/kf_start_time_normalize`——按规则 16.4「kf 时刻 = 时段中点」
+        # 把非法值改成它本该是的值（第 1 段，跑在任何 KF 时间审计之前）。
+        # 标成 `non_repairable` 的后果是把一条「代码已能自己修好」的硬伤当判死项；
+        # 残余情形（`duration_sec<=0` 或无可用时段）仍会落到这里，因为
+        # `repair_priority_categories()` 把 `auto_fix` 也计入修复优先级，
+        # 不会被静默丢掉。
+        note="Keyframe timestamp at t_sec <= 0; fixed deterministically by "
+             "kf_start_time_normalize (rule 16.4: kf time = segment midpoint)",
     ),
     RuleConvergenceSpec(
         code="kf_time_out_of_shot",
@@ -570,7 +587,14 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         layer="Layer2",
         convergence_mode="non_repairable",
         default_repair_targets=[],
-        note="Anchor prop missing required release evidence",
+        # 2026-12-05（Wave 1 / Commit 4）：**保留** non_repairable，与检测器一致。
+        # 规划文档曾把它列为「本可进修复轮」，但 `prop_state_anchor` 的实现与用户
+        # 2026-09-25 的裁决写得很明确：原文有释放事实、稿件没写出释放事件，属于
+        # **叙述层事实缺失**——修法是重生或拒绝该候选；把它变成字段级 llm_repair
+        # 等于授权模型补写/抹掉剧情（`repair_targets=[]` 是**显式**「无字段级修法」，
+        # 不是漏填）。要放开必须先有「哪些字段的补写算忠实于原文」的裁决。
+        note="Anchor says the prop was released but the script never writes the "
+             "release event; regenerate or reject the candidate (never delete props)",
     ),
     RuleConvergenceSpec(
         code="prop_possession_after_release",

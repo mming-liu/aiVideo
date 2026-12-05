@@ -401,8 +401,26 @@ def export_handoff(script: dict, *, chapter_index: int, revision: str,
     return handoff
 
 
-def _issue(code: str, severity: str, message: str) -> dict:
-    return {"code": code, "severity": severity, "message": message}
+def _issue(code: str, severity: str, message: str, *,
+           shot_id=None, frame_id: str = "", repair_targets=None) -> dict:
+    """构造一条交接问题。
+
+    `shot_id` / `repair_targets` 不是装饰：跨章门禁在**提交点**把 hard 转成
+    `visual_risk` 阻断（`handoff_entry_conflict`），下游修复轮只认成对目标
+    `[{shot_id, field_path}]`。不带定位与目标的阻断会在第 2 章触发时零授权 →
+    必然 BLOCK 死锁（2026-12-05 Wave 1 / Commit 4 补齐）。
+
+    `repair_targets=None` 表示**未提供**（结构类问题不点名字段），`[]` 表示
+    **显式**「本条没有可点的字段级修法」——两者语义不同，沿用 `Issue` 三态约定。
+    """
+    out = {"code": code, "severity": severity, "message": message}
+    if shot_id is not None:
+        out["shot_id"] = shot_id
+    if frame_id:
+        out["frame_id"] = frame_id
+    if repair_targets is not None:
+        out["repair_targets"] = repair_targets
+    return out
 
 
 def check_entry_detailed(handoff: dict, script: dict) -> list:
@@ -413,6 +431,12 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
         且开篇未点名拾回；schema / 无镜头等结构错误。
       · advisory（仅告警）：跨章地点与上一章章末不同、开篇无时间跳跃或转场标记。跨章新建场
         或连续性证据不足，不能据此硬拦（同一章内的无依据跳变由镜间检查负责，不在此模块）。
+
+    证据类 hard（`dead_on_screen` / `lost_prop_reappears`）一律带**开篇镜的定位**与
+    **成对修复目标**：这两条在提交点被转成 `visual_risk` 阻断（`handoff_entry_conflict`），
+    而修复轮只认 `[{shot_id, field_path}]`——不带目标就是「必然 BLOCK 但无从修」。
+    两类各自只有一条合法修法：把该条目在 `frame_layouts.ff` 上改成画外/尸身，
+    或把文字改成与原文一致的画外/闪回写法；**不许**用删 `props` 之类改写剧情的手段。
     """
     if not isinstance(handoff, dict) or handoff.get("schema") != HANDOFF_SCHEMA:
         return [_issue("handoff_schema", "hard", "handoff state missing or wrong schema")]
@@ -420,6 +444,14 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
     if not shots:
         return [_issue("no_shots", "hard", "next chapter has no shots")]
     first = shots[0]
+    first_id = first.get("index", 1)
+    # 开篇镜的「同一事实」有两个载体：出镜表（ff 桶）与渲染文本。两条都要授权，
+    # 因为合法修法可以是改条目，也可以是把它写成画外/闪回（贴图模型看的是文本）。
+    entry_targets = [
+        {"shot_id": first_id, "field_path": "frame_layouts.ff"},
+        {"shot_id": first_id, "field_path": "ff_desc"},
+        {"shot_id": first_id, "field_path": "prompt"},
+    ]
     text = _shot_text(first)
     flashback = any(m in text for m in FLASHBACK_MARKERS)
     jump = any(m in text for m in TIME_JUMP_MARKERS)
@@ -439,13 +471,15 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
             if name in dead and e.get("on_screen") is not False and not _is_dead(e):
                 problems.append(_issue(
                     "dead_on_screen", "hard",
-                    "已故角色 %s 在开篇首帧以活人样子在场，且开篇无回忆/闪回标记" % name))
+                    "已故角色 %s 在开篇首帧以活人样子在场，且开篇无回忆/闪回标记" % name,
+                    shot_id=first_id, frame_id="ff", repair_targets=list(entry_targets)))
     for e in ff:
         for prop in e.get("props") or []:
             if str(prop) in lost and str(prop) not in reacquired:
                 problems.append(_issue(
                     "lost_prop_reappears", "hard",
-                    "已失落道具 %s 出现在开篇首帧持有列表（%s）" % (prop, e.get("name"))))
+                    "已失落道具 %s 出现在开篇首帧持有列表（%s）" % (prop, e.get("name")),
+                    shot_id=first_id, frame_id="ff", repair_targets=list(entry_targets)))
     tail = (handoff.get("scene_tail") or {}).get("location") or ""
     tail_conflict = (handoff.get("scene_tail") or {}).get("location_conflict") or []
     here = str(first.get("location") or first.get("scene") or "")
@@ -562,11 +596,15 @@ def handoff_prompt_block(handoff: dict) -> str:
 
 
 def handoff_gate_problems(script: dict, chapter_dir) -> list:
-    """门禁用：返回 `{code, severity, message}` 列表。
+    """门禁用：返回 `{code, severity, message[, shot_id, frame_id, repair_targets]}` 列表。
 
     · 第一章：无问题；
     · 前章交接缺失/不可读：visual_risk `handoff_prior_missing`（fail-closed，不静默放行）；
     · 其余按 check_entry_detailed：hard → visual_risk `handoff_entry_conflict`；advisory → advisory。
+
+    `handoff_entry_conflict` 会把证据类 hard 的 `shot_id` / `repair_targets` **原样透传**：
+    阻断码与修复授权必须一起给，否则第 2 章一旦触发就是「必然 BLOCK、无从修」。
+    结构性 hard（schema / 无镜头）本来就没有镜头级修法，不透传（保持 `None`）。
     """
     info = load_prior_handoff(chapter_dir)
     if info["status"] == "first_chapter":
@@ -580,7 +618,10 @@ def handoff_gate_problems(script: dict, chapter_dir) -> list:
     out = []
     for p in check_entry_detailed(info["handoff"], script):
         if p["severity"] == "hard":
-            out.append(_issue("handoff_entry_conflict", "visual_risk", p["message"]))
+            out.append(_issue(
+                "handoff_entry_conflict", "visual_risk", p["message"],
+                shot_id=p.get("shot_id"), frame_id=str(p.get("frame_id") or ""),
+                repair_targets=p.get("repair_targets")))
         else:
             out.append(_issue(p["code"], "advisory", p["message"]))
     return out

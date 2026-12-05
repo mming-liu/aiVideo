@@ -363,7 +363,14 @@ def _build_step01_quality_gate(script: dict, novel_text: str) -> dict:
     from step01_script_gen.quality_issues import Issue
     _handoff_ch = _handoff_chapter_dir()
     issues = list(issues) + [
-        Issue(code=d["code"], severity=d["severity"], message=d["message"])
+        # 定位与成对修复目标**必须**带过来：`handoff_entry_conflict` 是 visual_risk 阻断，
+        # 修复轮只认 `[{shot_id, field_path}]`；只搬 code/message 等于给一条无从修的阻断
+        # （第 2 章触发即零授权死锁）。
+        Issue(
+            code=d["code"], severity=d["severity"], message=d["message"],
+            shot_id=d.get("shot_id"), frame_id=str(d.get("frame_id") or ""),
+            repair_targets=d.get("repair_targets"),
+        )
         for d in handoff_gate_problems(script, _handoff_ch)
     ]
     _stale_handoff = check_stale_prior_handoff(_handoff_ch)

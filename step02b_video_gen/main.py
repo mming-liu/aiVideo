@@ -131,13 +131,18 @@ def _load_optional_step02a_qa_report(anchor: Path) -> dict | None:
 
 def _resolve_kf_consuming_context(script: dict, *, reference_mode: str,
                                   qa_report: dict | None = None,
-                                  policy_source: str | None = None) -> dict:
+                                  policy_source: str | None = None,
+                                  only_shot_ids: set | None = None) -> dict:
     """Step02b 入口的 K02/A1 消费集合：本次运行**实际会消费中间关键帧**的镜头.
 
     与运行时逐镜策略解析同源（`resolve_shot_media_policy_detail`）：
     `--media-policy-source=step02a` 用验收报告 `scope.policies` 逐镜策略，
     image 模式下 `auto` 还会采用报告的 `recommended_media_policy`。
     非 image 模式（r2v/text）根本不消费帧 ⇒ 返回空集合，不做 K02 拦截。
+
+    `only_shot_ids` 是本次 `--shots` 的实际范围：K02 只该为本次真的会渲染的镜头
+    承担风险。不裁剪时「只跑镜 1」会按整章解析逐镜策略，别处缺覆盖就启动即拒
+    （Codex 遗留 P2，2026-12-05 补齐）。
     """
     empty = {"shots": [], "sources": {}, "policies": {}}
     if (reference_mode or "").strip().lower() != "image":
@@ -146,7 +151,8 @@ def _resolve_kf_consuming_context(script: dict, *, reference_mode: str,
     from shared.video_media_plan import resolve_effective_kf_consuming_shots
     try:
         return resolve_effective_kf_consuming_shots(
-            script, qa_report=qa_report, policy_source=policy_source)
+            script, qa_report=qa_report, policy_source=policy_source,
+            only_shot_ids=only_shot_ids)
     except ValueError as exc:
         raise QualityGateError(
             f"kf_consuming_policy_invalid: 无法解析本次运行的逐镜素材策略"
@@ -1546,7 +1552,9 @@ def main(options=None, ctx=None):
         _kf_consuming_context = _resolve_kf_consuming_context(
             script, reference_mode=REFERENCE_MODE,
             qa_report=_load_optional_step02a_qa_report(chapter_dir()),
-            policy_source=_policy_source)
+            policy_source=_policy_source,
+            # 只把本次真的会渲染的镜头算进来（`--shots` 缺省=全部）
+            only_shot_ids=only_indices)
     except QualityGateError as _kf_ctx_exc:
         print(f"[ERROR] {_kf_ctx_exc}", flush=True)
         raise SystemExit(2) from None

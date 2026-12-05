@@ -593,6 +593,7 @@ def resolve_effective_kf_consuming_shots(
     policy_source: str | None = None,
     default_policy: str | None = None,
     keyframe_shot_ids: set | None = None,
+    only_shot_ids: set | None = None,
 ) -> dict:
     """本次运行**实际会消费 `keyframes`（中间关键帧）**的镜头集合（单源判定）.
 
@@ -615,6 +616,11 @@ def resolve_effective_kf_consuming_shots(
         default_policy: 覆盖 `active_media_policy()` 的策略基值（测试/工具用）。
         keyframe_shot_ids: 覆盖「是否有中间关键帧素材」的判定集合；缺省按脚本里
             每个单元的 `keyframes` 是否非空判断（Step02a 入口即按**规划**判）。
+        only_shot_ids: 本次运行**实际请求**的镜头范围（`--shots` 解析结果）。
+            非 None 时把结果裁剪成交集：单镜重抽只该为这一镜承担 K02 风险，
+            否则「只跑镜 1」会因为整章别处缺策略/缺帧而启动即拒（2026-12-05
+            Wave 1 / Commit 4）。`hook` 属于独立单元，不在 `--shots` 范围内，
+            按同一规则一并裁剪。
 
     Returns:
         ``{"shots": [镜头号...], "sources": {镜头号: 来源标签},
@@ -658,6 +664,11 @@ def resolve_effective_kf_consuming_shots(
         elif policy == "auto" and model_consumes:
             consuming.append(sid)
             sources[sid] = "auto_resolved_reference"
+    if only_shot_ids is not None:
+        scope = set(only_shot_ids)
+        consuming = [sid for sid in consuming if sid in scope]
+        sources = {sid: src for sid, src in sources.items() if sid in scope}
+        policies = {sid: pol for sid, pol in policies.items() if sid in scope}
     return {"shots": consuming, "sources": sources, "policies": policies}
 
 
