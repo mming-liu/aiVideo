@@ -720,3 +720,179 @@ def test_non_executable_target_does_not_kill_the_whole_round(tmp_path, monkeypat
     assert summary["status"] == "BLOCK", summary
     assert any(b.get("code") == "model_audit_TEXT_ERROR"
                for b in (summary.get("blocking") or [])), summary.get("blocking")
+
+
+# --------------------------------------------------------------- P1-1 迭代剥离部分采纳
+def test_iterative_stripping_partial_accepts_clean_targets_across_rounds(monkeypatch):
+    """P1-1：单次剥离不足时，迭代剥离逐批剔除肇事目标、采纳存活子集并把剥离目标送下一轮.
+
+    判别性设计：第 1 轮 4 镜全修，shot_3 直接报新阻塞；shot_4 只有在 shot_3 回退到
+    基线后才暴露新阻塞（单次剥离 shot_3 必败，旧逻辑整轮回滚）。迭代剥离第 1 次剔除
+    shot_3、第 2 次剔除 shot_4，随后 shot_1/shot_2 通过完整验收被部分采纳；第 2 轮仅
+    把 shot_3/shot_4 带拒因重修并完成收敛。
+    """
+    import copy
+    import json
+
+    import step01_script_gen.main as m
+    from tests.step01_script_gen.test_linked_group_capacity import _Harness
+    from tests.step01_script_gen.test_repair_targets import _complete_shot
+
+    class _Seq:
+        def __init__(self):
+            self.n = 0
+            self.reqs = []
+
+        def generate(self, req):
+            self.n += 1
+            self.reqs.append(req)
+            if self.n == 1:
+                s1 = _complete_shot(1)
+                s1["ff_desc"] = "杨旭双目圆睁仰卧船头"
+                s2 = _complete_shot(2)
+                s2["ff_desc"] = "杨旭双目圆睁仰卧船头"
+                s3 = _complete_shot(3)
+                s3["ff_desc"] = "杨旭双目圆睁仰卧船头触发新阻塞3"
+                s4 = _complete_shot(4)
+                s4["ff_desc"] = "杨旭双目圆睁仰卧船头触发新阻塞4"
+                reps = [{"shot_id": str(i), "shot": s}
+                        for i, s in ((1, s1), (2, s2), (3, s3), (4, s4))]
+            else:
+                s3 = _complete_shot(3)
+                s3["ff_desc"] = "杨旭双目圆睁仰卧船头"
+                s4 = _complete_shot(4)
+                s4["ff_desc"] = "杨旭双目圆睁仰卧船头"
+                reps = [{"shot_id": "3", "shot": s3}, {"shot_id": "4", "shot": s4}]
+
+            class _R:
+                success = True
+                error = ""
+                text = json.dumps({"shot_replacements": reps,
+                                   "hook_replacement": None}, ensure_ascii=False)
+
+            return _R()
+
+    def _warnings_fn(_script, _novel):
+        shots = {str(x.get("index")): x for x in (_script.get("shots") or [])}
+        issues, ws = [], {}
+        for idx in ("1", "2", "3", "4"):
+            ff = str((shots.get(idx) or {}).get("ff_desc") or "")
+            if "圆睁" not in ff:
+                issues.append({"code": "state_chain_static", "severity": "visual_risk",
+                               "shot_id": idx, "frame_id": "ff", "entity_id": "",
+                               "field_path": "ff_desc",
+                               "message": f"shot {idx} 状态链断裂"})
+                ws[f"shot_{idx}"] = [f"[state_chain_static] shot {idx} 状态链断裂"]
+        ff3 = str((shots.get("3") or {}).get("ff_desc") or "")
+        ff4 = str((shots.get("4") or {}).get("ff_desc") or "")
+        if "触发新阻塞3" in ff3:
+            issues.append({"code": "kf_event_window_mismatch",
+                           "severity": "visual_risk", "shot_id": "3",
+                           "frame_id": "kf1", "entity_id": "",
+                           "field_path": "keyframes.desc",
+                           "message": "shot 3 新引入阻塞"})
+        elif "触发新阻塞4" in ff4:
+            # 仅在 shot_3 已恢复基线时暴露 shot_4 的阻塞，验证第二次迭代剥离
+            issues.append({"code": "kf_event_window_mismatch",
+                           "severity": "visual_risk", "shot_id": "4",
+                           "frame_id": "kf1", "entity_id": "",
+                           "field_path": "keyframes.desc",
+                           "message": "shot 4 新引入阻塞"})
+        return {"_has_hard": bool(issues), "shots": ws, "issues": issues}
+
+    base = {"shots": [_complete_shot(i) for i in (1, 2, 3, 4)],
+            "hook": None, "fps": 24, "total_duration": 24}
+    h = _Harness(monkeypatch, audit_issues=[], indexes=(1, 2, 3, 4),
+                 warnings_fn=_warnings_fn, script=copy.deepcopy(base))
+    seq = _Seq()
+    monkeypatch.setattr(m, "create_service", lambda *a, **k: seq)
+
+    out = m._repair_shot_warnings(
+        h.script, "novel", audit_issues=[], max_rounds=2,
+        repair_diag=h.diag, block_reasons=h.block)
+
+    assert seq.n == 2, f"第 1 轮部分采纳 + 第 2 轮修剥离目标：{h.logs}"
+    txs = [r for r in h.diag if "groups" in r]
+    assert len(txs) == 2
+    assert txs[0]["accepted"] is True
+    assert txs[0]["rollback_iterations"] == 2
+    assert sorted(txs[0]["targets_rolled_back"]) == ["shot_3", "shot_4"]
+    assert sorted(txs[0]["partial_accept_kept"]) == ["shot_1", "shot_2"]
+    assert txs[0]["frame_mappings"]["shot_3"]["source"] == "identity"
+    assert txs[0]["frame_mappings"]["shot_4"]["source"] == "identity"
+
+    # 第 2 轮仅收到被剥离目标（shot_3, shot_4）及拒因反馈
+    turn2 = seq.reqs[1].user_inputs[-1]["content"]
+    assert "上一轮本目标的补丁未通过验收" in turn2
+    assert "shot_1" not in txs[1]["targets"] and "shot_2" not in txs[1]["targets"]
+    assert sorted(txs[1]["targets"]) == ["shot_3", "shot_4"]
+
+    # 最终 4 镜全部收敛，无阻塞残余
+    final_shots = {str(s["index"]): s for s in out["shots"]}
+    for idx in ("1", "2", "3", "4"):
+        assert "圆睁" in final_shots[idx]["ff_desc"]
+        assert "触发新阻塞" not in final_shots[idx]["ff_desc"]
+
+
+def test_iterative_stripping_falls_back_to_whole_round_when_all_fail(monkeypatch):
+    """P1-1 反例：4 镜全部失败（逐批剥离后无存活子集）→ 绝不放宽门禁，整轮回退基线."""
+    import copy
+    import json
+
+    import step01_script_gen.main as m
+    from shared.quality_gate import compute_script_revision
+    from tests.step01_script_gen.test_linked_group_capacity import _Harness
+    from tests.step01_script_gen.test_repair_targets import _complete_shot
+
+    class _AllBadSeq:
+        def generate(self, req):
+            reps = []
+            for idx in (1, 2, 3, 4):
+                s = _complete_shot(idx)
+                s["ff_desc"] = f"杨旭双目圆睁仰卧船头触发新阻塞{idx}"
+                reps.append({"shot_id": str(idx), "shot": s})
+
+            class _R:
+                success = True
+                error = ""
+                text = json.dumps({"shot_replacements": reps,
+                                   "hook_replacement": None}, ensure_ascii=False)
+
+            return _R()
+
+    def _warnings_fn(_script, _novel):
+        shots = {str(x.get("index")): x for x in (_script.get("shots") or [])}
+        issues, ws = [], {}
+        for idx in ("1", "2", "3", "4"):
+            ff = str((shots.get(idx) or {}).get("ff_desc") or "")
+            if "圆睁" not in ff:
+                issues.append({"code": "state_chain_static", "severity": "visual_risk",
+                               "shot_id": idx, "frame_id": "ff", "entity_id": "",
+                               "field_path": "ff_desc",
+                               "message": f"shot {idx} 状态链断裂"})
+                ws[f"shot_{idx}"] = [f"[state_chain_static] shot {idx} 状态链断裂"]
+        for idx in ("1", "2", "3", "4"):
+            ff = str((shots.get(idx) or {}).get("ff_desc") or "")
+            if f"触发新阻塞{idx}" in ff:
+                issues.append({"code": "kf_event_window_mismatch",
+                               "severity": "visual_risk", "shot_id": idx,
+                               "frame_id": "kf1", "entity_id": "",
+                               "field_path": "keyframes.desc",
+                               "message": f"shot {idx} 新引入阻塞"})
+                break
+        return {"_has_hard": bool(issues), "shots": ws, "issues": issues}
+
+    base = {"shots": [_complete_shot(i) for i in (1, 2, 3, 4)],
+            "hook": None, "fps": 24, "total_duration": 24}
+    base_rev = compute_script_revision(base)
+    h = _Harness(monkeypatch, audit_issues=[], indexes=(1, 2, 3, 4),
+                 warnings_fn=_warnings_fn, script=copy.deepcopy(base))
+    monkeypatch.setattr(m, "create_service", lambda *a, **k: _AllBadSeq())
+
+    out = m._repair_shot_warnings(
+        h.script, "novel", audit_issues=[], max_rounds=1,
+        repair_diag=h.diag, block_reasons=h.block)
+
+    txs = [r for r in h.diag if "groups" in r]
+    assert len(txs) == 1 and txs[0]["accepted"] is False
+    assert compute_script_revision(out) == base_rev, "全坏时必须整轮逐字节回到基线"
