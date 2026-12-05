@@ -31,6 +31,20 @@ _TMP_OUT = Path(__file__).resolve().parent.parent / ".pytest_tmp"
 _TMP_OUT.mkdir(parents=True, exist_ok=True)
 os.environ["OUTPUT_BASE"] = str(_TMP_OUT)
 
+# 1b) 测试断言的是**代码默认契约**，不能被开发机 `.env.content` 的现场运行参数污染。
+#     `.env.content` 由 `shared.config` 顶层 `load_dotenv`（不覆盖已存在 env）加载；
+#     2026-12-05 F4 把 `DURATION_MAX_SEC=170` / `STEP01_TOTAL_BUDGET_SEC=0` 固化进
+#     运行配置文件后，若不在这里先钉住默认值，所有「默认 60–120 带 / 1200s 预算」的
+#     契约测试都会随开发机配置漂移。测试要覆盖变体时自己 monkeypatch.setenv。
+for _k, _v in (
+        ("DURATION_MIN_SEC", "60"),
+        ("DURATION_MAX_SEC", "120"),
+        ("DURATION_TARGET_MIN_SEC", "85"),
+        ("DURATION_TARGET_MAX_SEC", "110"),
+        ("STEP01_TOTAL_BUDGET_SEC", "1200"),
+):
+    os.environ[_k] = _v
+
 # 2) 清理可能从 shell 泄漏进来的行为开关（测试各自按需 setenv）
 #    注意：这里只对**不在 .env.content 里**的键有效——见下面 autouse fixture 的说明。
 for _k in ("HARD_FIX_USE_OLD", "REGEN_AUTO_TRIGGER",

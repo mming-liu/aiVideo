@@ -80,14 +80,18 @@ def test_new_band_and_voice_limits_reach_all_consumers(tmp_path):
 
 
 def test_defaults_use_unified_60_120_band_and_voice_defaults(tmp_path):
+    # 2026-12-05 F4：`.env.content` 已把运行期 DURATION_MAX_SEC 固化为 170；本用例测的是
+    # **代码默认带 60–120** 的统一契约，因此在子进程里显式钉住四个时长环境变量，
+    # 避免被开发机运行配置污染（测试断言的仍是同一套默认值）。
     out = _run(tmp_path, r'''
         from shared.config import duration_band, voice_allocation_limits
         from step01_script_gen.lightweight_plan import _cache_key
         print("RESULT:" + json.dumps({"band": duration_band(),
             "lim": voice_allocation_limits(), "cache": _cache_key("prompt", "m")},
             ensure_ascii=False))
-    ''', {"DURATION_MIN_SEC": "", "DURATION_MAX_SEC": "", "DURATION_TARGET_MIN_SEC": "",
-          "DURATION_TARGET_MAX_SEC": "", "STEP01_VOICE_ALLOCATION_MAX_LINES": "",
+    ''', {**{k: NEW[k] for k in ("DURATION_MIN_SEC", "DURATION_MAX_SEC",
+                                "DURATION_TARGET_MIN_SEC", "DURATION_TARGET_MAX_SEC")},
+          "STEP01_VOICE_ALLOCATION_MAX_LINES": "",
           "STEP01_VOICE_ALLOCATION_MAX_HAN": ""})
     assert out["band"] == {"min": 60.0, "max": 120.0, "target_min": 85.0, "target_max": 110.0}
     assert out["lim"]["max_lines"] == 10 and out["lim"]["max_han"] == 280
