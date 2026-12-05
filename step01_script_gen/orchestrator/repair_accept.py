@@ -908,7 +908,8 @@ def _neighbor_motion_window(script: dict, tid: str, novel_text: str):
 
 def _kf_structural_violations(before_script: dict, after_script: dict,
                               allowed_by_target: dict | None,
-                              picked: set, novel_text: str = "") -> list[str]:
+                              picked: set, novel_text: str = "",
+                              narrow_notes: dict | None = None) -> list[str]:
     from step01_script_gen.kf_structural_guard import (
         kf_structural_violations, narrow_motion_patch)
     from step01_script_gen.validation import shot_source_window_raw
@@ -966,6 +967,10 @@ def _kf_structural_violations(before_script: dict, after_script: dict,
             else:
                 for _n in _notes:
                     _mrt._logger.info("[REPAIR] %s 动作范围收窄: %s" % (tid, _n))
+                # S12-1：把「哪些时段为什么被合回」留给事务层做下一轮反馈；
+                # 只记录事实，不改变任何接受判据。
+                if narrow_notes is not None and _notes:
+                    narrow_notes[str(tid)] = [str(x) for x in _notes]
                 if _new_motion != str(after.get("motion_desc") or ""):
                     # `after` 就是 `after_script` 里的那个镜头对象 → 原地写回即生效
                     after["motion_desc"] = _new_motion

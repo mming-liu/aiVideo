@@ -60,6 +60,10 @@ class ConstraintContext:
     #: 后处理 writer 覆写，触发 `postprocess_target_lost` 整轮回滚。
     #: 只在**修复事务内**填充；正常生成路径为空表 ⇒ 约束行为逐字不变。
     repair_allowed_by_target: dict = field(default_factory=dict)
+    #: 审计**显式声明**的身份关系 `{表层称谓: 已注册角色 identifier}`（S12-2）。
+    #: 生产者给的是结构化声明（`character_aliases`），代码只消费不推断；空表 ⇒
+    #: 未声明任何身份关系，约束行为逐字不变。只在修复事务内由调用方填充。
+    audit_relations: dict = field(default_factory=dict)
 
     def is_repair_protected(self, shot_index, path: str) -> bool:
         """该字段是否属于本轮授权修复的目标（后处理 writer 不得覆写）.
@@ -107,6 +111,7 @@ class ConstraintContext:
         is_in_repair_loop: bool = False,
         is_final_pass: bool = False,
         repair_shot_indices=None,
+        audit_relations: Optional[dict] = None,
     ) -> "ConstraintContext":
         """便捷工厂：从 script dict 构造 context.
 
@@ -138,6 +143,7 @@ class ConstraintContext:
             is_in_repair_loop=is_in_repair_loop,
             is_final_pass=is_final_pass,
             repair_shot_indices=frozenset(int(i) for i in (repair_shot_indices or ())),
+            audit_relations=dict(audit_relations or {}),
         )
 
     # ------------------------------------------------------------------

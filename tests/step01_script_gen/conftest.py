@@ -111,6 +111,7 @@ def make_ctx(
     novel_text: str = "",
     is_in_repair_loop: bool = False,
     is_final_pass: bool = False,
+    audit_relations: dict | None = None,
 ):
     """构造一个 ConstraintContext 用于测试.
 
@@ -131,4 +132,5 @@ def make_ctx(
         novel_text=novel_text,
         is_in_repair_loop=is_in_repair_loop,
         is_final_pass=is_final_pass,
+        audit_relations=audit_relations or {},
     )

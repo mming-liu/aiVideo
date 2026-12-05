@@ -23,7 +23,8 @@ __all__ = [
     "RECORD_FIELDS", "POLICY", "PHASE_APPLY", "PHASE_TRANSACTION",
     "PHASE_ENGINEERING", "feedback_record", "render_feedback",
     "frozen_signature", "answer_signature", "plan_feedback_state",
-    "transaction_feedback_records",
+    "transaction_feedback_records", "motion_lost_targets",
+    "motion_source_verb_record",
 ]
 
 RECORD_FIELDS = ("target", "phase", "code", "field_path",
@@ -66,6 +67,11 @@ POLICY = {
         True, False,
         "**上一轮补丁被拒**（带反馈重试）：引入新阻塞的目标**已从本轮移除**，"
         "不要再输出它；其余目标给出真正消除矛盾的修改，允许一次纠正"),
+    "motion_source_verb": (
+        True, False,
+        "**motion_desc 过程段必须逐字使用原文动词**（不得换同义/近义动词），"
+        "且施事/受事与原文一致；否则会被守卫按基线合回、目标丢失。"
+        "本轮带反馈重试一次：按原文动作重写对应时段，允许一次答卷纠正"),
     "duration_below_content_floor": (
         True, False,
         "镜长不得低于该镜内容下限（实际发声估时 / 闭合动作时段 / 关键帧时刻）："
@@ -270,6 +276,40 @@ def plan_feedback_state(*, records, prior_state: dict | None,
         "stop_reason": "",
     })
     return base
+
+
+def motion_lost_targets(lost_keys, narrow_notes) -> dict:
+    """target-loss 键 → {目标: 收窄拒因}，只挑 `motion_desc` 且守卫真的合回的目标.
+
+    S12-1：`kf_structural_guard.narrow_motion_patch` 把「动作动词在原文窗口无
+    出处」的时段按基线合回，导致已达成目标丢失。调用方据此发可纠正反馈。
+    只读事实，不改变接受判据。
+    """
+    notes_map = {str(k): [str(x) for x in (v or [])]
+                 for k, v in (narrow_notes or {}).items()}
+    out: dict = {}
+    for key in lost_keys or ():
+        key = tuple(key)
+        if len(key) < 5 or str(key[4]) != "motion_desc":
+            continue
+        sid = str(key[1])
+        notes = notes_map.get(sid) or notes_map.get("shot_%s" % sid)
+        if notes:
+            out[sid] = notes
+    return out
+
+
+def motion_source_verb_record(*, target, notes, allowed_paths=(), details=None) -> dict:
+    """`motion_source_verb` 反馈记录（可纠正；动词必须逐字取自原文）."""
+    _details = {"narrow_reasons": [str(x) for x in (notes or [])][:4]}
+    _details.update(dict(details or {}))
+    return feedback_record(
+        code="motion_source_verb", target=str(target),
+        phase=PHASE_TRANSACTION, field_path="motion_desc",
+        allowed_paths=allowed_paths, details=_details,
+        text=("motion_desc 的过程段动词必须**逐字取自原文**、不得换同义动词，"
+              "并保持施事/受事一致；否则守卫会按基线合回。拒因："
+              + "；".join(str(x) for x in (notes or [])[:2])))
 
 
 def transaction_feedback_records(*, reason: str, targets=(),

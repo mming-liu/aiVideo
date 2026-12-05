@@ -160,6 +160,8 @@ def _repair_shot_warnings(script: dict, novel_text: str,
         transaction_feedback_records as _tx_records,
         answer_signature as _answer_sig,
         feedback_record as _fb_record,
+        motion_lost_targets as _motion_lost_targets,
+        motion_source_verb_record as _motion_source_verb_record,
     )
     _retry_state_snapshot: dict = dict(retry_state or {})
     try:
@@ -1551,9 +1553,10 @@ def _repair_shot_warnings(script: dict, novel_text: str,
         # 账本 merged 基线**之后**，并作为一个独立 writer 节点登记——否则这段
         # 差异会被记到下一个 writer 观测点（`style_prefix`）头上，责任 writer
         # 指错；而 merged 基线若取在它之后，模型写入与守卫改写就会被混成一个数。
+        _narrow_notes: dict = {}
         _kf_struct_after_patch = _mrc._kf_structural_violations(
             _round_before_script, merged, _allowed_by_target, set(picked),
-            novel_text)
+            novel_text, narrow_notes=_narrow_notes)
         _effect_ledger.observe_writer(WRITER_MOTION_NARROW, merged)
         script = merged
         # v6.95（①，2026-09-22 实测）：**锁定字段基线必须在合并后立刻取**。
@@ -1643,7 +1646,8 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                            repair_effects=_effect_view,
                            repair_shot_indices=_repair_indices,
                            repair_allowed_by_target=_allowed_by_target,
-                           repair_baseline_script=_round_before_script)
+                           repair_baseline_script=_round_before_script,
+                           audit_relations=audit_relations)
         except Exception as _hfx:
             # 同上：环境故障不降级（否则约束链没跑完仍继续往下走）
             from step01_script_gen.constraints.engine import ENV_FAULT_TYPES
@@ -2024,7 +2028,8 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                                 _det_before_state, _try_script, set(picked)),
                             kf_structural_violations=_mrc._kf_structural_violations(
                                 _round_before_script, _merged_try,
-                                _allowed_by_target, set(picked), novel_text),
+                                _allowed_by_target, set(picked), novel_text,
+                                narrow_notes=_narrow_notes),
                             layout_structural_violations=_mrt.frame_layout_structural_violations(
                                 _round_before_script, _merged_try,
                                 _allowed_by_target, set(picked),
@@ -2445,17 +2450,61 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                               "上一轮补丁未通过验收" % sorted(_offend_raw))
                              + _nb_detail))
             else:
-                _tx_recs = _tx_records(
-                    reason=str(_origin_reason or _decision.get("reason") or ""),
-                    targets=sorted(picked), offending=sorted(_offend_raw),
-                    allowed_by_target=_allowed_by_target,
-                    frame_locator_issues=list(_frame_locator_issues or []),
-                    observation_errors=list(_ledger_obs_errors or []),
-                    details={"resolved": int(_decision.get("resolved") or 0),
-                             "new_blocking": int(_decision.get("new_blocking") or 0),
-                             "checker_failed": bool(_decision.get("checker_failed")),
-                             "accepted": False,
-                             "source_revision": _effect_revision})
+                _reason_tx = str(_origin_reason or _decision.get("reason") or "")
+                _tx_details = {
+                    "resolved": int(_decision.get("resolved") or 0),
+                    "new_blocking": int(_decision.get("new_blocking") or 0),
+                    "checker_failed": bool(_decision.get("checker_failed")),
+                    "accepted": False,
+                    "source_revision": _effect_revision,
+                }
+                # S12-1：`postprocess_target_lost` 若由 `narrow_motion_patch` 把
+                # motion 时段按基线合回造成，用**可纠正**的 `motion_source_verb`
+                # 记录（带具体拒因：动作动词在原文窗口无出处），由
+                # `plan_feedback_state` 发放一次带反馈重试；其余目标维持
+                # `no_target_resolved` 语义（不额外给机会）。
+                _lost_motion: dict = {}
+                if _reason_tx == "postprocess_target_lost":
+                    _lost_motion = _motion_lost_targets(
+                        _decision.get("postprocess_target_lost") or [],
+                        _narrow_notes)
+                if _lost_motion:
+                    _tx_recs = []
+                    for _t in sorted(picked):
+                        _bare = (str(_t)[5:] if str(_t).startswith("shot_")
+                                 else str(_t))
+                        _notes = _lost_motion.get(str(_t)) or _lost_motion.get(_bare)
+                        if _notes:
+                            _tx_recs.append(_motion_source_verb_record(
+                                target=str(_t), notes=_notes,
+                                allowed_paths=sorted(
+                                    str(a) for a in
+                                    (_allowed_by_target.get(_t) or ())),
+                                details={"reason": _reason_tx}))
+                        else:
+                            _tx_recs.extend(_tx_records(
+                                reason=_reason_tx, targets=[str(_t)],
+                                allowed_by_target=_allowed_by_target,
+                                details=dict(_tx_details)))
+                    # 工程故障记录（帧定位失效 / writer 观测失败）必须照常上报，
+                    # 它们是终局判据，不能被「按目标拆分」吞掉。
+                    _tx_recs.extend(
+                        _r for _r in _tx_records(
+                            reason=_reason_tx, targets=sorted(picked),
+                            offending=sorted(_offend_raw),
+                            allowed_by_target=_allowed_by_target,
+                            frame_locator_issues=list(_frame_locator_issues or []),
+                            observation_errors=list(_ledger_obs_errors or []),
+                            details=dict(_tx_details))
+                        if str(_r.get("phase")) == "engineering")
+                else:
+                    _tx_recs = _tx_records(
+                        reason=_reason_tx,
+                        targets=sorted(picked), offending=sorted(_offend_raw),
+                        allowed_by_target=_allowed_by_target,
+                        frame_locator_issues=list(_frame_locator_issues or []),
+                        observation_errors=list(_ledger_obs_errors or []),
+                        details=dict(_tx_details))
             # 诊断写回**同一条事务记录**：台账消费者按 `rounds[-1]` 取事务
             # 记录，追加一条带 `repair_round` 的独立记录会把它顶掉（既有回放
             # 测试实锤）。结构化反馈是这一轮事务的一部分，不是新的一轮。

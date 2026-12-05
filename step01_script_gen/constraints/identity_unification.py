@@ -29,12 +29,18 @@ _CANONICAL_THREAT_ORDER = ("刺客", "神秘人", "杀手", "黑衣人", "蒙面
 _COLLECTIVES = ("群演", "众佃仆", "佃仆", "庄仆", "村民", "路人")
 
 
-def _canonical(name: str, identifiers: set[str]) -> str:
+def _canonical(name: str, identifiers: set[str],
+               relations: dict | None = None) -> str:
     name = str(name or "").strip()
     if not name:
         return name
     if name in identifiers:
         return name
+    # S12-2：审计**显式声明**的身份关系优先于任何推断（生产者给「表层称谓 ≡
+    # 已注册角色」，代码只消费）。目标必须真在注册表里，否则不猜、保持原样。
+    _declared = str((relations or {}).get(name) or "").strip()
+    if _declared and _declared in identifiers:
+        return _declared
     threat_idents = {
         ident for ident in identifiers
         if any(ident == a or ident.startswith(a) for a in _THREAT_ALIASES)
@@ -102,6 +108,15 @@ class IdentityUnificationConstraint(Constraint):
             for c in (ctx.script.get("characters") or [])
             if isinstance(c, dict) and str(c.get("identifier") or "").strip()
         }
+        # S12-2：审计声明的 `{表层称谓: identifier}`（结构化 `character_aliases`）。
+        # 只保留目标真在注册表里的条目；其余不猜（与「未声明」等价）。
+        _relations_raw = getattr(ctx, "audit_relations", None) or {}
+        relations = {
+            str(k).strip(): str(v).strip()
+            for k, v in dict(_relations_raw).items()
+            if str(k).strip() and str(v).strip()
+            and str(v).strip() in identifiers
+        }
         repairs: list[RepairRecord] = []
         for shot, is_hook, idx in self.iter_shots_and_hook(ctx):
             layouts = shot.get("frame_layouts")
@@ -130,7 +145,9 @@ class IdentityUnificationConstraint(Constraint):
                 for entry in entries:
                     if not isinstance(entry, dict):
                         continue
-                    canon = _canonical(entry.get("name", ""), identifiers)
+                    canon = _canonical(entry.get("name", ""), identifiers, relations)
+                    if canon != str(entry.get("name") or "").strip():
+                        changed_names = True
                     if not canon:
                         continue
                     item = dict(entry)
@@ -175,7 +192,9 @@ class IdentityUnificationConstraint(Constraint):
                     for entry in spec:
                         if not isinstance(entry, dict):
                             continue
-                        canon = _canonical(entry.get("name", ""), identifiers)
+                        canon = _canonical(entry.get("name", ""), identifiers, relations)
+                        if canon != str(entry.get("name") or "").strip():
+                            changed_names = True
                         if not canon:
                             continue
                         item = dict(entry)
@@ -252,13 +271,28 @@ class IdentityUnificationConstraint(Constraint):
             main_subject = str(shot.get("main_subject") or "")
             if main_subject:
                 new_main = main_subject
+                # S12-2：先按审计**声明**的身份关系改写表层称谓（长称谓优先，
+                # 避免子串顺序吃掉长词），再走威胁别名归一。
+                for alias in sorted(relations, key=len, reverse=True):
+                    if alias != relations[alias] and alias in new_main:
+                        new_main = new_main.replace(alias, relations[alias])
                 for alias in _THREAT_ALIASES:
-                    new_main = new_main.replace(alias, _canonical(alias, identifiers))
+                    new_main = new_main.replace(alias, _canonical(alias, identifiers, relations))
                 if any(x in new_main for x in _COLLECTIVES) and (layouts.get("ff") or []):
                     first = next((str(e.get("name") or "") for e in layouts["ff"]
                                   if isinstance(e, dict) and str(e.get("name") or "") not in _COLLECTIVES), "")
                     if first:
                         new_main = first
+                if new_main != main_subject:
+                    repairs.append(RepairRecord(
+                        constraint_name=self.name,
+                        shot_index=None if is_hook else shot.get("index", idx),
+                        action="rewrite",
+                        target="main_subject",
+                        before=main_subject,
+                        after=new_main,
+                        detail="按审计声明的身份关系归一表层称谓",
+                    ))
                 shot["main_subject"] = new_main
         return repairs
 
