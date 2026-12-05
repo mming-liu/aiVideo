@@ -42,6 +42,8 @@ for _k, _v in (
         ("DURATION_TARGET_MIN_SEC", "85"),
         ("DURATION_TARGET_MAX_SEC", "110"),
         ("STEP01_TOTAL_BUDGET_SEC", "1200"),
+        ("STEP01_VOICE_ALLOCATION_MAX_LINES", "10"),
+        ("STEP01_VOICE_ALLOCATION_MAX_HAN", "280"),
 ):
     os.environ[_k] = _v
 

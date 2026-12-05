@@ -190,12 +190,16 @@ def _sandwich_script(*, sibling_surface: str = "") -> dict:
     return {"characters": [{"identifier": "角色甲"}], "shots": [shot]}
 
 
-def test_layer1_does_not_rebuild_surface_less_kf_entry():
+def test_layer1_syncs_surface_less_sandwich_entry_without_blocking_gap():
+    from step01_script_gen.cross_field_checks import _sandwich_issues
     script = _sandwich_script()
     stats = _fin.apply_layer1_deterministic_sync(script)
-    # 没有任何位置能确定承重面 ⇒ 不补残缺副本（留给 visual_risk 定向修复）
-    assert stats["sandwich_gaps"] == 0
-    assert script["shots"][0]["frame_layouts"]["kfs"][0] == []
+    # 两端均无 support.surface（如背景群演）时，仍须同步补齐 kfs 消除 frame_presence_gap blocking
+    assert stats["sandwich_gaps"] == 1
+    kfs0 = script["shots"][0]["frame_layouts"]["kfs"][0]
+    assert len(kfs0) == 1 and kfs0[0]["name"] == "角色甲"
+    assert [i for i in _sandwich_issues(script["shots"][0], 2)
+            if i.code == "frame_presence_gap"] == []
 
 
 def test_layer1_clone_fills_surface_from_same_shot_sibling():

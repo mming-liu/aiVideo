@@ -426,6 +426,8 @@ def _g1_unclosed_issues(prev_issues, now_ids, script, *,
             continue
         if _audit_issue_resolved(script, issue):
             continue
+        if _g1_short_evidence_resolved(prev_script, script, issue):
+            continue
         if det_checked and _det_going_clean(ident, prev_det, now_det):
             continue
         if _audit_issue_structurally_removed(prev_script, script, issue):
@@ -456,8 +458,57 @@ def _g1_unclosed_issues(prev_issues, now_ids, script, *,
 
 def _audit_evidence_text(issue) -> str | None:
     """既有消失判据的最短证据要求；不足长度表示不可判，不表示未修复。"""
-    evidence = str(getattr(issue, "evidence", "") or "").strip()
+    evidence = str(
+        issue.get("evidence") if isinstance(issue, dict)
+        else getattr(issue, "evidence", "") or ""
+    ).strip()
     return evidence if len(evidence) >= 8 else None
+
+
+def _g1_short_evidence_resolved(prev_script: dict | None, script: dict | None,
+                                issue) -> bool:
+    """G1 短证据（4–7 字）闭合判据：修前目标字段逐字出现且修后该字段已消失.
+
+    1–3 字泛词、或修前未在目标字段逐字出现的自由文本点评一律拒收（返回 False）。
+    """
+    if not isinstance(prev_script, dict) or not isinstance(script, dict):
+        return False
+    raw_ev = (issue.get("evidence") if isinstance(issue, dict)
+              else getattr(issue, "evidence", ""))
+    evidence = str(raw_ev or "").strip()
+    if not (4 <= len(evidence) < 8):
+        return False
+    _sid = _issue_shot_index(issue)
+    if not (_sid == "hook" or _sid.isdigit()):
+        return False
+    prev_shot = _issue_target_shot(prev_script, issue)
+    cur_shot = _issue_target_shot(script, issue)
+    if not isinstance(prev_shot, dict) or not isinstance(cur_shot, dict):
+        return False
+
+    field_path = str(
+        (issue.get("field_path") if isinstance(issue, dict)
+         else getattr(issue, "field_path", "")) or ""
+    ).strip()
+
+    def _field_texts(shot: dict) -> list[str]:
+        if field_path in ("prompt", "ff_desc", "lf_desc", "motion_desc", "color_tone"):
+            return [str(shot.get(field_path) or "")]
+        if field_path:
+            vals = [str(v) for ok, v in _get_path_values(shot, field_path)
+                    if ok and v is not None]
+            if vals:
+                return vals
+        out = [str(shot.get(f) or "") for f in ("prompt", "ff_desc", "lf_desc", "motion_desc")]
+        for kf in shot.get("keyframes") or []:
+            if isinstance(kf, dict):
+                out.append(str(kf.get("desc") or ""))
+        return out
+
+    prev_texts = _field_texts(prev_shot)
+    cur_texts = _field_texts(cur_shot)
+    return (any(evidence in t for t in prev_texts)
+            and not any(evidence in t for t in cur_texts))
 
 
 def _audit_paired_fields(script: dict | None, issue) -> dict:

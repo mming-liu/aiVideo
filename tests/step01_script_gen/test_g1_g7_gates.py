@@ -363,3 +363,50 @@ def test_g1_middle_round_does_not_break_when_other_issues_remain(chapter, monkey
     assert calls["n"] >= 3, summary
     assert summary["status"] == "BLOCK"
     assert summary["audit_repair_rounds"] >= 2
+
+
+def test_g1_short_evidence_closes_only_when_verbatim_before_and_gone_after():
+    """4-7 字短证据：修前目标字段逐字出现且修后消失 ⇒ 闭合；1-3 字或修前未出现 ⇒ 仍拦."""
+    import step01_script_gen.main as m
+    from step01_script_gen.quality_issues import Issue
+
+    # 1) 5 字短证据（「左手握酒囊」）：修前在 ff_desc 逐字出现，修后已改掉 → 允许闭合
+    issue_5 = Issue(
+        code="model_audit_STATE_CHAIN_CONFLICT", severity="visual_risk",
+        message="左右手道具冲突", shot_id="7", frame_id="ff",
+        entity_id="甲", field_path="ff_desc", evidence="左手握酒囊",
+        repair_targets=[{"shot_id": "7", "field_path": "ff_desc"}],
+        repairable=True,
+    )
+    prev_ok = {"shots": [{"index": 7, "ff_desc": "甲仰卧船头，左手握酒囊，右手持钓杆"}]}
+    after_ok = {"shots": [{"index": 7, "ff_desc": "甲仰卧船头，左手持钓杆，右手握酒囊"}]}
+    assert m._g1_unclosed_issues(
+        [issue_5], set(), after_ok,
+        prev_det_families=set(), now_det_families=set(),
+        det_checked=True, prev_script=prev_ok) == []
+
+    # 若修后仍保留该短证据 → 仍拦
+    assert m._g1_unclosed_issues(
+        [issue_5], set(), prev_ok,
+        prev_det_families=set(), now_det_families=set(),
+        det_checked=True, prev_script=prev_ok) == [issue_5]
+
+    # 2) 4-7 字但修前目标字段从未逐字出现（自由文本点评）→ 仍拦
+    prev_no_verbatim = {"shots": [{"index": 7, "ff_desc": "甲仰卧船头，右手握着瓷瓶"}]}
+    assert m._g1_unclosed_issues(
+        [issue_5], set(), after_ok,
+        prev_det_families=set(), now_det_families=set(),
+        det_checked=True, prev_script=prev_no_verbatim) == [issue_5]
+
+    # 3) 1-3 字泛词（如「船中」「酒囊」），即使修前逐字出现且修后消失 → 仍拦
+    issue_2 = Issue(
+        code="model_audit_STATE_CHAIN_CONFLICT", severity="visual_risk",
+        message="短词泛指", shot_id="7", frame_id="ff",
+        entity_id="甲", field_path="ff_desc", evidence="握酒囊",
+        repair_targets=[{"shot_id": "7", "field_path": "ff_desc"}],
+        repairable=True,
+    )
+    assert m._g1_unclosed_issues(
+        [issue_2], set(), after_ok,
+        prev_det_families=set(), now_det_families=set(),
+        det_checked=True, prev_script=prev_ok) == [issue_2]

@@ -262,19 +262,17 @@ def _normalize_frame_sandwich_gaps(script: dict) -> int:
                 cloned["on_screen"] = True
                 if verified:
                     cloned["presence"] = "present"
-                # F3（2026-12-05）：旧实现会把 ff 的**残缺副本**（缺 support.surface）
-                # 原样补回 kfs → 修复轮刚删掉不合规条目，Layer 1 又塞回同一份，
-                # `char_layout_surface` 删补乒乓、整轮回滚。能确定承重面就先补齐；
-                # 定不了就**不补**（留给 visual_risk 定向修复），绝不重建残缺副本。
+                # 仅在同镜存在合法承重面时顺带补齐；两端均无 support.surface
+                # （如背景群演）时仍同步补入 kfs，避免为躲 warning-only 的
+                # char_layout_surface 反而制造 frame_presence_gap blocking。
                 if not _frame_layout_entry_surface(cloned):
                     _surface = _surface_from_frame_layouts(shot, name)
-                    if not _surface:
-                        continue
-                    _support = cloned.get("support")
-                    if not isinstance(_support, dict):
-                        _support = {}
-                    _support["surface"] = _surface
-                    cloned["support"] = _support
+                    if _surface:
+                        _support = cloned.get("support")
+                        if not isinstance(_support, dict):
+                            _support = {}
+                        _support["surface"] = _surface
+                        cloned["support"] = _support
                 bucket.append(cloned)
                 shot_changed = True
 
