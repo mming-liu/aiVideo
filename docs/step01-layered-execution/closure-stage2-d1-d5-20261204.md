@@ -38,14 +38,19 @@
 | 阶段一（A1/A3） | `91e1d098c8c14c45` | `54d6a6224a38cbb6` |
 | 阶段一 + C2 空白清理 | `28bc675a6daa576d` | 同上 |
 | 阶段二 D1（`chapter_handoff.py`） | `e8a9936bf0788992` | `986481eddf8754a3` |
-| 阶段二 D1–D5（当前 HEAD） | `bf99f9d88af1a857` | `d4425eb7186c9da3` |
+| 阶段二 D1–D5（原分支 HEAD） | `bf99f9d88af1a857` | `d4425eb7186c9da3` |
+
+> **本表是历史链条，不是现行口径。** 上表全部实测于**原分支**（基线 `9d264f7`，A/B/C 由本分支
+> 自行实现）。D1–D5 与 E1–E4 随后被 rebase 到新 master `261822a`——它用并行会话的另一份
+> A/B/C 实现，`quality_gate.py` / `chapter_handoff.py` 的 AST 摘要不同，整链取值随之改变，
+> 且 `63cfd33..c812e7e` 这批与本轮重复的 A/B/C 提交已全部丢弃。
+> **现行口径以 `closure-stage2-e1-e4-20261205.md` §3.1 的 rebase 后表格为准。**
 
 影响面：已采纳章的旧审计记录在重跑/重签时会被判「规则源变更」需重审一次，历史产物
 不被改写。`PROMPT_SOURCE_FINGERPRINT` 只作诊断，不参与门禁。
 
-## 4. 未完成 / 待办
+## 4. 后续（均已在 Commit 5 关闭）
 
-- **E1–E4（Commit 5）未开始**：`dynamic_features` 三处定义统一、`prompts/main.md` 铁律补齐、
-  审计 `blocking` 标尺收紧、轻量声音瘦身报错精确化。
-- Commit 5 完成后统一刷新上述两个指纹的金值与对应单测。
-- `tests/enhancements` 仍无法在本环境得到干净读数（宿主删除门按 turn 累计），需在无该门的环境复跑。
+- **E1–E4** 已随 Commit 5 落地，见 `closure-stage2-e1-e4-20261205.md`。
+- 指纹已在同一处定版（rebase 后重新实测，见该书 §3.1），两个指纹单测是重算比对，无金值可刷。
+- `tests/enhancements` 已按文件逐一复验全绿，读数写回 `closure-stage2-e1-e4-20261205.md` §4。

@@ -64,7 +64,7 @@ def test_plain_bridge_still_gets_the_spatial_tail():
 # ---------------------------------------------------------------------------
 
 def test_scene_location_mismatch_is_reported_with_repair_targets():
-    shot = _shot(1, location="照月湾水湾", prompt="府门前大门洞开，马车停在长街",
+    shot = _shot(1, location="南岸水湾", prompt="府门前大门洞开，马车停在长街",
                  ff=[_e("甲")], lf=[_e("甲")])
     issues, _f = cf.cross_field_issues({"shots": [shot]})
     hits = [i for i in issues if i.code == "scene_location_mismatch"]
@@ -88,7 +88,7 @@ def test_same_place_family_and_unknown_place_are_not_conflicts():
 
 def test_layer1_removes_departed_character_from_last_frame():
     script = {"shots": [_shot(
-        1, location="照月湾水湾", prompt="甲立于岸边，乙已潜入水中",
+        1, location="南岸水湾", prompt="甲立于岸边，乙已潜入水中",
         ff=[_e("甲"), _e("乙")],
         lf=[_e("甲"), _e("乙")],
         lf_desc="乙已没入水中不见",
@@ -101,7 +101,7 @@ def test_layer1_removes_departed_character_from_last_frame():
 
 def test_layer1_keeps_single_subject_as_offscreen_instead_of_empty_frame():
     script = {"shots": [_shot(
-        1, location="照月湾水湾", prompt="乙潜入水中",
+        1, location="南岸水湾", prompt="乙潜入水中",
         ff=[_e("乙")], lf=[_e("乙")],
         lf_desc="乙已没入水中不见",
     )]}

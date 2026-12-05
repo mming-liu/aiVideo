@@ -104,6 +104,26 @@ Commit 5 因此把「全量 `tests/step01_script_gen`」作为收口必跑项，
 影响面：已采纳章的旧审计记录在重跑/重签时会被判「规则源变更」需重审一次；历史产物不被改写。
 业务上这正好与「合入 master 后重跑第 1、2 章 Step01」的排期重合，不额外增加成本。
 
+### 3.1 rebase 到新 master `261822a` 后的定版（以此表为准）
+
+上表的中间链条实测于**原分支**（基线 `9d264f7`，A/B/C 由本分支自行实现）。合入时发现
+master 已被并行会话推进到 `261822a`，且它自带另一份 A/B/C 实现；遂将 D1–D5 / E1–E4
+**只挑这 7 个提交** rebase 到 `261822a`，丢弃与本轮重复的 `63cfd33..c812e7e` 共 13 个提交。
+基线变了（`quality_gate.py` / `chapter_handoff.py` 的 AST 摘要不同），整链取值随之改变：
+
+| 节点 | `RULE_SOURCE_FINGERPRINT` | `PROMPT_SOURCE_FINGERPRINT` | `audit_prompt_version` |
+|---|---|---|---|
+| `master@261822a`（rebase 基线） | `1091894a4e38ad17` | `a7333f68ad210f20` | `6a226317b35e` |
+| **D1–D5 + E1–E4（rebase 后 HEAD）** | **`d5567ee63e569062`** | **`86837565b907e598`** | **`16cb4cd828f9`** |
+
+三点口径不变：
+
+1. `RULE` 的漂移仍只来自文本与登记表（`audit.py` 规则模板、`rule_registry.py` 补登三条码、
+   `prompt_semantic/entities.py` 清未用导入），**门禁条件、阈值、正则、词表一处未动**。
+2. 单测是重算比对，无金值可刷；这里记的是**取证值**，用于事后判断某份旧报告为何失效。
+3. `audit_prompt_version` 变了就必须同步夹具 `fixtures/step01_audit_min/audit_package.json`
+   （已同步为 `16cb4cd828f9`）；不同步则 5 个审计入口 42 例全红，这是改审计规则模板的必做动作。
+
 ## 4. 未完成 / 待办（合入 master 前）
 
 1. ~~`tests/enhancements` 读数仍缺~~ —— **已补（本回合）**。整目录一次跑得
@@ -121,8 +141,25 @@ Commit 5 因此把「全量 `tests/step01_script_gen`」作为收口必跑项，
    结论：`enhancements` 无与本轮改动相关的回归；这个目录的整批读数在本机**不可得**，
    因为单文件内部的锁删除次数本身就够触发阈值。要拿到整批数字，只能在没有该删除门的机器上跑。
 
-2. **独立复核**：按用户要求，本分支已推送、**未合入 master**；由用户对 Commit 1–5
-   的全量 `git diff`（含端到端反例单测）逐条复核，确认无旁路漏口后再快进合入。
+2. **落地方式已变更**：master 已由 `9d264f7` 快进到 `261822a`（轨道 A/B/C，来自并行会话），
+   因此本分支不再是「整支合入」，而是把 **D1–D5 / E1–E4 这 7 个提交 rebase 到 `261822a`**，
+   丢弃与本轮重复的 A/B/C 提交（`63cfd33..c812e7e`，共 13 个）。rebase 结果见 §5。
 3. 合入后按计划顺序重跑**第 1 章 Step01**（验证杨旭 `alive: false`、多场景地点、
    首尾帧尸体、无赤脚穿帮）→ 紧接**第 2 章 Step01** 至 `COMMITTED`。
 4. 第 1、2 章联合内容审稿通过后，才决定启动 Step02a / 02b / 03 / 04。
+5. **内容无关性欠账（master 侧，非本分支引入）**：`261822a` 的
+   `tests/step01_script_gen/test_k02_effective_kf_consumption.py` 仍含真实作品词
+   （杨旭 / 照月湾），而 `tests/fixtures/content_binding_baseline.json` 未豁免该文件。
+   rebase 时保留了 master 版本（不改他人已采纳实现），该棘轮在 master 树上预计为红，
+   需要单独一次提交修掉——**登记在案，本分支未擅自动手**。
+
+## 5. rebase 结果（`rebase/on-261822a`）
+
+7 个提交 cherry-pick 到 `261822a`，**5 个零冲突**，仅 1 处冲突：
+
+| 冲突文件 | 原因 | 处置 |
+|---|---|---|
+| `tests/step01_script_gen/test_g1_cross_round_tracking.py` | 该提交原本要删掉「本包新用例里的重复计时器重置」，而 master 版根本没有那 7 行 | 取 master 版（`--ours`），提交退化为只改 `test_step01_commit.py` |
+
+真正需要小心的是 `step01_script_gen/chapter_handoff.py`——master 的 A2/G1 与我的 D1 改同一文件，
+git 三方合并**自动成功**，因此必须靠全量测试证明两套逻辑共存而不是互相覆盖（见 §5 读数）。
