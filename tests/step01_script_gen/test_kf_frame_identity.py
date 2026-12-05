@@ -171,7 +171,7 @@ class TestCounterexamples:
         """反例2：真改写 + 末尾复制旧布局，内容推导不得承担来源证明."""
         before = _script(_SAMPLE_A)
         base = copy.deepcopy(_SAMPLE_A["frame_layouts"]["kfs"])
-        rewritten = [dict(base[1][0], pose="偷偷改写"), base[1][1]]
+        rewritten = [dict(base[1][0], on_screen=False), base[1][1]]
         after = copy.deepcopy(before)
         after["shots"][0]["frame_layouts"]["kfs"] = [base[0], rewritten, base[1]]
         tid = _sample_id(_SAMPLE_A)
@@ -412,12 +412,12 @@ class TestGuardIdentity:
         assert _guard(before, merged, sample, mappings) == []
 
     def test_true_rewrite_is_still_rejected_with_both_coordinates(self):
-        """C 组：位移后真改写 pose/gaze 必须拒收，且诊断指出原/候选坐标."""
+        """C 组：位移后真改写非联动字段必须拒收，且诊断指出原/候选坐标."""
         before, merged, mappings, _ = _apply(_SAMPLE_A, [_insert()])
         tid = _sample_id(_SAMPLE_A)
         j = mappings[tid]["old_to_new"][1]
-        merged["shots"][0]["frame_layouts"]["kfs"][j][0]["pose"] = "被偷偷改写"
-        merged["shots"][0]["frame_layouts"]["kfs"][j][1]["gaze_target"] = "画下"
+        merged["shots"][0]["frame_layouts"]["kfs"][j][0]["on_screen"] = False
+        merged["shots"][0]["frame_layouts"]["kfs"][j][1]["props"] = ["刀"]
         violations = _guard(before, merged, _SAMPLE_A, mappings)
         assert len(violations) == 2, violations
         assert all("字段被改写" in v for v in violations)
@@ -468,26 +468,26 @@ class TestGuardIdentity:
         mp = {tid: identity_frame_mapping(len(_SAMPLE_A["keyframes"]),
                                           source_revision=_REV)}
         assert _guard(before, after, _SAMPLE_A, mp) == []
-        after["shots"][0]["frame_layouts"]["kfs"][1][0]["pose"] = "改写"
+        after["shots"][0]["frame_layouts"]["kfs"][1][0]["on_screen"] = False
         assert len(_guard(before, after, _SAMPLE_A, mp)) == 1
 
     def test_no_structure_change_without_mapping_keeps_legacy(self):
         """帧数未变且无映射 ⇒ 旧坐标比较（旧入口兼容，不放宽任何判据）."""
         before = _script(_SAMPLE_A)
         after = copy.deepcopy(before)
-        after["shots"][0]["frame_layouts"]["kfs"][1][0]["pose"] = "改写"
+        after["shots"][0]["frame_layouts"]["kfs"][1][0]["on_screen"] = False
         assert len(frame_layout_structural_violations(
             before, after, {_sample_id(_SAMPLE_A): set(_ALLOWED)},
             {_sample_id(_SAMPLE_A)})) == 1
 
-    def test_leaf_rewrite_is_still_protected(self):
-        """位移后改写保留条目的叶子：帧被逐字点名时仍按纯增删判据拒收."""
+    def test_non_sync_leaf_rewrite_is_still_protected(self):
+        """位移后改写保留条目的**非联动**叶子：帧被逐字点名时仍拒收."""
         before, merged, mappings, _ = _apply(
             _SAMPLE_A, [_insert()],
-            updates=[{"field_path": "frame_layouts.kfs[1][0].pose",
-                      "value": "叶子改写"}])
+            updates=[{"field_path": "frame_layouts.kfs[1][0].on_screen",
+                      "value": False}])
         assert _guard(before, merged, _SAMPLE_A, mappings), \
-            "保留条目的字段改写不应被映射放行"
+            "保留条目的非联动字段改写不应被映射放行"
 
 
 # ---------------------------------------------------------------------------

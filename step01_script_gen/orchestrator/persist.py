@@ -446,6 +446,44 @@ def _paired_repair_budget() -> dict:
     return paired_repair_budget()
 
 
+def _fill_missing_narration_windows(script, plan, *, logger=None):
+    """终稿发声门前**确定性归一**：已承载却漏写窗口的画外旁白补标准窗口.
+
+    位置在 `normalize_single_window_text_spans` **之后**、终稿发声门之前（由
+    `main()` 调用）：先把单窗 `text_span` 校准，再补窗口/撤重复承载，门禁才看到
+    完整、可信的覆盖关系。只处理 `voice_delivery == "narration"`：
+
+    - 整条稿没有任何窗口、且只有一个承载镜 ⇒ 补标准画外窗口；
+    - 已被某个镜头完整覆盖、其余承载镜只是 `plan_refs` 重复声明 ⇒ 撤下重复的
+      旁白节拍声明（不补重复窗口，否则会触发覆盖重叠）。
+
+    对白（Dk）、`inner_monologue`、多镜拆分与已有部分窗口仍由终稿发声门
+    按原严格口径判——本函数不放宽 reject。
+
+    放在本模块而不是 `main.py`：`main.py` 有行数上限（`_MAIN_MAX_LINES`），且
+    本函数与 `dump_speech_blocked` 同属「终稿门前的结构化处理」。
+    """
+    from shared.speech_execution import fill_missing_narration_windows
+    _log = logger if logger is not None else _mrt._logger
+    try:
+        _changes = fill_missing_narration_windows(script, plan=plan)
+    except Exception as _e:                                  # noqa: BLE001
+        # 归一只补派生结构：它出错**不得**变成新的崩溃点——不改稿，门禁照常判。
+        _log.error("[SPEECH] 画外旁白窗口归一异常（不改稿，交门禁判定）：%s" % _e)
+        return []
+    for _c in _changes:
+        if _c.get("action") == "prune_plan_ref":
+            _log.info("[SPEECH] 画外旁白重复承载已归一：%s@%s 撤下重复节拍 %r"
+                      "（该声音已由其他镜头完整覆盖）"
+                      % (_c["voice_ref"], _c["shot_index"], _c["beats"]))
+            continue
+        _log.info("[SPEECH] 画外旁白窗口由代码补齐：%s@%s [%.2f, %.2fs) "
+                  "text_span=%r（播出文本 %d 字）"
+                  % (_c["voice_ref"], _c["shot_index"], _c["start_sec"],
+                     _c["end_sec"], _c["text_span"], _c["chars"]))
+    return _changes
+
+
 def dump_speech_blocked(chapter_dir, *, script, plan, execution, problems,
                         where: str = "") -> "object | None":
     """S03：终稿**发声契约门**的结构化诊断落盘（原子写，失败只告警）.

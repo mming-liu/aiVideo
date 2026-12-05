@@ -274,14 +274,14 @@ def test_legal_middle_insert_is_accepted_by_transaction(monkeypatch, tmp_path):
 # ② 真实原帧改写被拒，基线保留
 # ---------------------------------------------------------------------------
 def test_true_original_frame_rewrite_is_rejected(monkeypatch, tmp_path):
-    """插入中间帧 + 改写原 kfs[1] 条目 pose ⇒ 守卫拒收 → **整轮**否决、基线保留.
+    """插入中间帧 + 改写原 kfs[1] 条目的**非联动**字段 ⇒ 守卫拒收 → **整轮**否决.
 
     刻意用单目标：`_offend == picked` 时不适用按目标回退，事务必须整轮否决。
     多目标下「只回退肇事目标、合法目标保留」是另一条既有语义，由下一个用例覆盖。
     """
     item = _insert_frame(5)
     item["updates"] = [{"field_path": "frame_layouts.kfs.1",
-                        "value": [_entry("乙", "被偷偷改写"),
+                        "value": [dict(_entry("乙", "被偷偷改写"), on_screen=False),
                                   _entry("甲", "姿态1")]}]
     h = _TxHarness(
         monkeypatch, tmp_path=tmp_path,
@@ -305,7 +305,7 @@ def test_layout_violation_rolls_back_only_offending_target(monkeypatch, tmp_path
     """多目标：布局违例只回退肇事目标，合法补帧目标及其来源映射保留."""
     item = _insert_frame(5)
     item["updates"] = [{"field_path": "frame_layouts.kfs.1",
-                        "value": [_entry("乙", "被偷偷改写"),
+                        "value": [dict(_entry("乙", "被偷偷改写"), on_screen=False),
                                   _entry("甲", "姿态1")]}]
     h = _TxHarness(
         monkeypatch, tmp_path=tmp_path,

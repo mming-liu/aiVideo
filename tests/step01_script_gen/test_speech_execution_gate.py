@@ -472,6 +472,8 @@ def test_main_normalizes_before_the_speech_gate_in_source_order():
 
     src = step01_source_text()
     norm = src.index("_normalize_speech_text_spans(script, pre_extracted_outline)")
+    # 2026-12-05：画外旁白窗口/重复承载归一同样必须在门禁之前生效
+    fill = src.index("_fill_missing_narration_windows(script, pre_extracted_outline)")
     # 拆分工具会把模块别名还原（`_mrt.CHAPTER_DIR` → `CHAPTER_DIR`），只锚定调用前缀
     gate = src.index("_speech_gate(script, pre_extracted_outline,")
-    assert norm < gate
+    assert fill < gate and norm < gate
