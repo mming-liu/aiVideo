@@ -43,6 +43,10 @@ if os.name == "nt":
             basetemp = self._given_basetemp
             if basetemp.exists():
                 _pytest_pathlib.rm_rf(basetemp)
+            # `--basetemp=.tmp/scratch/run` 这类多层路径：父目录可能已被上一轮
+            # 清理掉（本项目 `.tmp` 下有 safe-delete 门），直接 mkdir 会
+            # FileNotFoundError 把所有用例打成 setup ERROR。先补父目录。
+            basetemp.parent.mkdir(parents=True, exist_ok=True)
             basetemp.mkdir(mode=0o777)
             self._basetemp = basetemp.resolve()
             return self._basetemp
