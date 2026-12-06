@@ -14,6 +14,7 @@ import json
 
 from step01_script_gen.orchestrator import runtime as _mrt
 from step01_script_gen.orchestrator import repair_apply as _mra
+from step01_script_gen.repair_fields import _shot_index_of
 # </split:generated>
 
 # ---- 以下顶层语句原样迁自 step01_script_gen/main.py（tools/split_step01_main.py 生成）----
@@ -681,12 +682,18 @@ def _downgrade_tier2_advisories(issues: list) -> "tuple[list, int]":
 
 
 def _issue_scope_ids(issue: dict) -> set:
-    """一条 issue 的**落点镜集合**（repair_targets 优先，退回 shot_id）."""
-    ids = {str(t.get("shot_id") or "").strip()
+    """一条 issue 的**落点镜集合**（repair_targets 优先，退回 shot_id）.
+
+    R2 收尾：两侧统一经 `_shot_index_of` 归一化成裸镜号——delta_scope（由
+    `_delta_reaudit_scope` 产出）是裸序号（`{"8","9","10"}`），旧 issue 若带
+    `"shot_9"` 前缀记法，不做归一会与 scope 失配 → 落点在 scope 内的旧条目被
+    误判为 scope 外而僵尸保留。映射双射、不改变指向（同 `repair_fields` 口径）。
+    """
+    ids = {_shot_index_of(t.get("shot_id"))
            for t in (issue.get("repair_targets") or []) if isinstance(t, dict)}
     ids.discard("")
     if not ids:
-        sid = str(issue.get("shot_id") or "").strip()
+        sid = _shot_index_of(issue.get("shot_id"))
         if sid:
             ids.add(sid)
     return ids

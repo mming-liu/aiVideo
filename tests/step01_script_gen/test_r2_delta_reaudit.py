@@ -290,3 +290,23 @@ class TestMergeDeltaIssues:
         prev = [{"code": "G", "severity": "hard", "message": "全局结构"}]
         merged, diag = _merge_delta_issues(prev, [], {4})
         assert [i["code"] for i in merged] == ["G"] and diag["carried"] == 1
+
+    def test_prefixed_shot_id_is_normalized_to_bare_index(self):
+        """R2 收尾：`"shot_9"` 旧记法落点应归一化成裸镜号 `"9"`.
+
+        delta_scope 是裸序号（`_delta_reaudit_scope` 产出），旧 issue 若带
+        前缀记法且不归一，会与 scope 失配 → scope 内旧条目被误判 scope 外
+        僵尸保留。repair_targets 与顶层 shot_id 两侧都要归一。
+        """
+        # 顶层 shot_id 带前缀：镜 9 在 scope 内 → 必须丢弃
+        prev = [{"code": "A", "shot_id": "shot_9", "severity": "hard"}]
+        merged, diag = _merge_delta_issues(prev, [], {"8", "9", "10"})
+        assert merged == [] and diag["dropped_in_scope"] == 1
+        # scope 外（镜 9 ∉ {10,11}）→ 保留
+        merged2, diag2 = _merge_delta_issues(prev, [], {"10", "11"})
+        assert [i["code"] for i in merged2] == ["A"] and diag2["carried"] == 1
+        # repair_targets[*].shot_id 带前缀：跨 scope 边界 → 丢弃
+        prev3 = [{"code": "B", "severity": "hard",
+                  "repair_targets": [{"shot_id": "shot_8"}, {"shot_id": "9"}]}]
+        merged3, diag3 = _merge_delta_issues(prev3, [], {9})
+        assert merged3 == [] and diag3["dropped_in_scope"] == 1
