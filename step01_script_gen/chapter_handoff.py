@@ -64,6 +64,66 @@ DEATH_PASSIVE_PATTERNS = (
 )
 # 死亡取自正文时的扫描字段（`narration_segment` 是叙述摘要，不作死亡确证）
 DEATH_TEXT_FIELDS = ("prompt", "lf_desc", "ff_desc", "motion_desc", "subtitle")
+
+# ---------------------------------------------------------------------------
+# 「旁观/处置**他人**尸体」的剥离（2026-12-06 复核 P1：死亡归因误杀活人）
+#
+# 实测两路误判：
+#   · 帧布局：活人条目写 `pose="跪在杨旭的尸体旁"` → `_is_dead` 见「尸体」即判死；
+#   · 正文：`ff_desc="听香跪在冰冷的尸体旁"`（本句未重复死者名）→ `_attribute`
+#     取"标记前最近人名"得到 `听香`，把旁观者判成已故。
+# 判据只解决一件事：**指着他人的尸体 ≠ 自己是尸体**。因此
+#   · `_is_dead` 只采信 `result` 类证据（`action`/`passive` 描述的是别人），
+#     并先剥掉「旁观动词 + …的尸体/旁」与「<某人>的尸体」；
+#   · `_attribute` 对名词类标记（尸体/尸身/尸首）先看同句有无旁观动词，有则
+#     不归因（落 `pending_death_review` 交语义核验，不误杀、也不静默丢证据）。
+# 自己的尸身叙写（"仰卧在地，已是一具尸体"）不带旁观动词，照旧判死。
+# ---------------------------------------------------------------------------
+_CORPSE_NOUNS = ("尸体", "尸身", "尸首", "遗骸")
+_CORPSE_NOUN_PAT = r"(?:尸体|尸身|尸首|遗骸)"
+#: 旁观/处置类动词（自身姿态的「躺/卧/坐/站/立」单列：它们接「尸体」时
+#: 多半是在说**本人**是尸体，只有带方位后缀才按他人尸体剥离）。
+_CORPSE_OBSERVE_VERB_PAT = r"(?:跪|站|坐|立|蹲|伏|趴|靠|倚|守|扶|抱|抬|护|看|盯|按|搀|搂|托|拽|拉)"
+_CORPSE_LOC_PAT = r"(?:旁|旁边|旁侧|一侧|边上|附近|左右)"
+#: 「<某人>的尸体 + 方位」（`杨旭的尸体旁`）——带方位后缀的才必然是**他人**的；
+#: 不带方位的「<X>的尸体」可能是本条自己的尸身叙写，不剥。
+_CORPSE_POSSESSIVE_RE = re.compile(
+    r"[^，。；！？,;\s]{1,6}的" + _CORPSE_NOUN_PAT + _CORPSE_LOC_PAT)
+#: 旁观动词 + … + 「的尸体（旁）」（`跪在杨旭的尸体旁` / `看着地上的尸体`）。
+_CORPSE_OBSERVE_DE_RE = re.compile(
+    _CORPSE_OBSERVE_VERB_PAT + r"(?:在|着|于|到)?" + r"[^，。；！？,;]{0,10}?的"
+    + _CORPSE_NOUN_PAT + _CORPSE_LOC_PAT + "?")
+#: 旁观动词 + 尸体 + 方位后缀（`守在尸体旁` / `跪在尸体旁`）。
+_CORPSE_OBSERVE_LOC_RE = re.compile(
+    _CORPSE_OBSERVE_VERB_PAT + r"(?:在|着|于|到)?" + r"[^，。；！？,;]{0,8}?"
+    + _CORPSE_NOUN_PAT + _CORPSE_LOC_PAT)
+#: 交互动词直接带尸体（`扶着尸体` / `抬着尸体`）——自身姿态动词不在此列。
+_CORPSE_HANDLE_RE = re.compile(
+    r"(?:扶|抱|抬|护|看|盯|按|搀|搂|托|拽|拉|守)(?:着|起)?" + _CORPSE_NOUN_PAT)
+#: 句内旁观/方位动词（`_attribute` 判名词类标记是否在指他人）。
+_CORPSE_OBSERVER_CONTEXT_RE = re.compile(
+    _CORPSE_OBSERVE_VERB_PAT + r"(?:在|着|于|到)")
+
+
+def _strip_observed_corpse(text: str) -> str:
+    """剥掉「指着他人尸体」的短语，只留本人的死亡状态（`_is_dead` 用）.
+
+    顺序有意义：先剥长的（带方位/所有格），再剥交互类，避免残留片段重新拼出
+    一个假的「本人是尸体」。
+    """
+    out = str(text or "")
+    for _re_ in (_CORPSE_OBSERVE_DE_RE, _CORPSE_OBSERVE_LOC_RE,
+                 _CORPSE_POSSESSIVE_RE, _CORPSE_HANDLE_RE):
+        out = _re_.sub("", out)
+    return out
+
+
+def _corpse_points_at_other(clause: str, marker_start: int) -> bool:
+    """名词类死亡标记前是否紧邻旁观/方位动词（= 该「尸体」是别人的）."""
+    head = clause[max(0, marker_start - 14):marker_start]
+    return bool(_CORPSE_OBSERVER_CONTEXT_RE.search(head))
+
+
 RESURRECTION_MARKERS = ("复活", "重生", "死而复生", "起死回生", "假死")
 FLASHBACK_MARKERS = ("回忆", "闪回", "倒叙", "往事")
 RELEASE_MARKERS = ("落水", "脱手", "滑落", "掉落", "坠入", "沉入", "丢失", "失落", "落入水中")
@@ -222,6 +282,11 @@ def _attribute(clause: str, start: int, end: int, cls: str, names) -> str:
     """
     occ = _name_occurrences(clause, names)
     if cls == "result":
+        # 名词类标记（尸体/尸身/尸首）在同句旁观/方位动词之后时，指的是**别人**
+        # 的遗体（"听香跪在冰冷的尸体旁"），不归给句内最近人名——返回空串交
+        # `pending_death_review`，不误杀活人（2026-12-06 复核 P1）。
+        if clause[start:end] in _CORPSE_NOUNS and _corpse_points_at_other(clause, start):
+            return ""
         inside = [(i, n) for i, e, n in occ if i >= 0 and e > start and i < end]
         if inside:
             return max(inside)[1]
@@ -261,8 +326,23 @@ def _attribute(clause: str, start: int, end: int, cls: str, names) -> str:
 
 
 def _is_dead(entry: dict) -> bool:
-    blob = " ".join([str(entry.get("pose") or "")] + [str(s) for s in entry.get("states") or []])
-    return bool(_death_hits(blob))
+    """帧布局条目**本身**是否已是尸身（不是"贴身守着具尸体"）.
+
+    2026-12-06 复核 P1：旧实现直接对 `pose + states` 跑全部三轨，于是
+    `pose="跪在杨旭的尸体旁"`（旁观他人遗体的活人）与 `pose="一刀刺入敌人心口"`
+    （致命动作的**施动者**）都会被判死，污染下一章入场校验。
+    本判据的语义是"这个条目自己是不是尸体"，因此：
+      · 只采信 `result` 类证据——`action`/`passive` 描述的是动作与其对象，不是
+        本条目的状态；
+      · 先剥掉指向他人的尸体短语（`跪在/扶着/看着…的尸体[旁]`、`<某人>的尸体旁`），
+        剩下的「已死/气绝/尸身」才是本人的。
+    """
+    if not isinstance(entry, dict):
+        return False
+    blob = " ".join([str(entry.get("pose") or "")]
+                    + [str(s) for s in entry.get("states") or []])
+    cleaned = _strip_observed_corpse(blob)
+    return any(cls == "result" for _, _, _, cls in _death_hits(cleaned))
 
 
 def _explicit_fatal_victims(script: dict, shots: list) -> set:
@@ -437,6 +517,15 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
     而修复轮只认 `[{shot_id, field_path}]`——不带目标就是「必然 BLOCK 但无从修」。
     两类各自只有一条合法修法：把该条目在 `frame_layouts.ff` 上改成画外/尸身，
     或把文字改成与原文一致的画外/闪回写法；**不许**用删 `props` 之类改写剧情的手段。
+
+    2026-12-06 复核 P1（双层死锁）：目标不能只给到桶 `frame_layouts.ff`。
+    `_pure_entry_edits` 把「整帧列表被点名」当**只许增删条目**，保留条目的
+    `on_screen` / `props` 一律判越权——于是授权了桶、按合法修法改了叶子，仍被自己的
+    守卫打回，整轮回滚。两条各自点名**真正要改的那个叶子**，且**带条目下标**
+    （与 `_LAYOUT_COMPANION_LEAVES` 的既有口径一致，能通过 `_is_real_leaf` 的精确
+    校验）：`frame_layouts.ff.<i>.on_screen`（改成画外）与
+    `frame_layouts.ff.<i>.props`（删掉误写的失落道具）。桶保留，是为了仍允许
+    「整条删除」这条路。
     """
     if not isinstance(handoff, dict) or handoff.get("schema") != HANDOFF_SCHEMA:
         return [_issue("handoff_schema", "hard", "handoff state missing or wrong schema")]
@@ -447,11 +536,18 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
     first_id = first.get("index", 1)
     # 开篇镜的「同一事实」有两个载体：出镜表（ff 桶）与渲染文本。两条都要授权，
     # 因为合法修法可以是改条目，也可以是把它写成画外/闪回（贴图模型看的是文本）。
-    entry_targets = [
-        {"shot_id": first_id, "field_path": "frame_layouts.ff"},
+    _text_targets = [
         {"shot_id": first_id, "field_path": "ff_desc"},
         {"shot_id": first_id, "field_path": "prompt"},
     ]
+    _bucket_targets = [{"shot_id": first_id, "field_path": "frame_layouts.ff"}]
+
+    def _entry_targets(entry_index: int, leaf: str) -> list:
+        """桶 + 文本 + **该条目的那一个叶子**（叶子不是联动字段，必须显式点名）."""
+        return (_bucket_targets + list(_text_targets)
+                + [{"shot_id": first_id,
+                    "field_path": "frame_layouts.ff.%d.%s" % (entry_index, leaf)}])
+
     text = _shot_text(first)
     flashback = any(m in text for m in FLASHBACK_MARKERS)
     jump = any(m in text for m in TIME_JUMP_MARKERS)
@@ -465,21 +561,23 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
     problems = []
     ff = _layout(first, "ff")
     if not flashback:
-        for e in ff:
+        for _i, e in enumerate(ff):
             name = str(e.get("name") or "")
             # 尸身连续入镜是连续性正确；只有写成活着的样子才是穿帮
             if name in dead and e.get("on_screen") is not False and not _is_dead(e):
                 problems.append(_issue(
                     "dead_on_screen", "hard",
                     "已故角色 %s 在开篇首帧以活人样子在场，且开篇无回忆/闪回标记" % name,
-                    shot_id=first_id, frame_id="ff", repair_targets=list(entry_targets)))
-    for e in ff:
+                    shot_id=first_id, frame_id="ff",
+                    repair_targets=_entry_targets(_i, "on_screen")))
+    for _i, e in enumerate(ff):
         for prop in e.get("props") or []:
             if str(prop) in lost and str(prop) not in reacquired:
                 problems.append(_issue(
                     "lost_prop_reappears", "hard",
                     "已失落道具 %s 出现在开篇首帧持有列表（%s）" % (prop, e.get("name")),
-                    shot_id=first_id, frame_id="ff", repair_targets=list(entry_targets)))
+                    shot_id=first_id, frame_id="ff",
+                    repair_targets=_entry_targets(_i, "props")))
     tail = (handoff.get("scene_tail") or {}).get("location") or ""
     tail_conflict = (handoff.get("scene_tail") or {}).get("location_conflict") or []
     here = str(first.get("location") or first.get("scene") or "")

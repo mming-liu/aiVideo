@@ -89,7 +89,10 @@ def test_dead_on_screen_carries_shot_id_and_paired_targets(tmp_path):
     assert dead[0]["shot_id"] == 1
     assert dead[0]["frame_id"] == "ff"
     paths = {t["field_path"] for t in dead[0]["repair_targets"]}
-    assert paths == {"frame_layouts.ff", "ff_desc", "prompt"}
+    # 2026-12-06 复核 P1：桶 + 文本之外还必须点到**该条目的 on_screen 叶子**——
+    # `_pure_entry_edits` 把整桶当「只许增删条目」，不点名叶子时改画外必被拒。
+    assert {"frame_layouts.ff", "ff_desc", "prompt"} <= paths
+    assert "frame_layouts.ff.0.on_screen" in paths
 
 
 def test_gate_conflict_passes_targets_through(tmp_path):
@@ -112,8 +115,14 @@ def test_lost_prop_reappears_carries_the_same_authorization(tmp_path):
                  if i["code"] == "handoff_entry_conflict"]
     assert conflicts, "已失落道具被持有必须阻断"
     assert conflicts[0]["shot_id"] == 1
-    assert {t["field_path"] for t in conflicts[0]["repair_targets"]} == {
-        "frame_layouts.ff", "ff_desc", "prompt"}
+    # 同一开篇镜可能同时触发 dead_on_screen 与 lost_prop_reappears，两者都转成
+    # `handoff_entry_conflict`（原 code 只留在 message 里）——按文案取道具那一条。
+    _prop = [i for i in conflicts if "已失落道具" in i["message"]]
+    assert _prop, [i["message"] for i in conflicts]
+    _paths = {t["field_path"] for t in _prop[0]["repair_targets"]}
+    assert {"frame_layouts.ff", "ff_desc", "prompt"} <= _paths
+    # 同上：删掉误写的失落道具要写叶子，桶授权本身不覆盖 `props`。
+    assert "frame_layouts.ff.0.props" in _paths
 
 
 def test_structural_hard_keeps_no_shot_level_target(tmp_path):

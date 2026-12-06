@@ -906,6 +906,59 @@ def _is_creatable_shot_field(path: str, shot: dict) -> bool:
     return isinstance(shot, dict) and _p not in shot
 
 
+#: 帧条目（ff / kfs[i] / lf 里的一个人物）的已知字段。跨章证据类硬拦的两条合法
+#: 修法正落在 `on_screen`（把在场条目改成画外）与 `props`（删掉误写的失落道具）上，
+#: 而条目若**省略**了该键（节点 schema 必填 ≠ 稿子里真写了），`_is_real_leaf` 会因为
+#: 「路径不存在」把目标剔掉——授权面只剩桶，改叶子又被 `_pure_entry_edits` 拒
+#: （2026-12-06 复核 P1 双层死锁的第二层）。只对这组已知字段开口，不放开任意新键：
+#: 帧必须真实存在、下标必须落在帧内。
+_FRAME_ENTRY_FIELD_LEAVES: tuple = (
+    "name", "on_screen", "position", "pose", "gaze_target", "props",
+    "states", "support",
+)
+_FL_ENTRY_PATH_RE = re.compile(
+    r"^frame_layouts\.(ff|lf)\.(\d+|\*)\.([A-Za-z_][A-Za-z0-9_]*)$")
+_FL_KFS_ENTRY_PATH_RE = re.compile(
+    r"^frame_layouts\.kfs\.(\d+)\.(\d+|\*)\.([A-Za-z_][A-Za-z0-9_]*)$")
+
+
+def _is_creatable_frame_entry_field(path: str, shot: dict) -> bool:
+    """帧条目的一个**已知字段**：帧存在、下标在帧内、字段属条目标准字段.
+
+    与 `_is_real_leaf` 的分工：后者要求该叶子**已经写在稿子里**；本函数补的是
+    「条目省略了这个键，现在要显式写出来」（`on_screen: false` 是最常见的正解）。
+    这不是"从定位字段推导授权"：授权面仍是审计逐字点名的那一个叶子。
+    """
+    if not isinstance(shot, dict):
+        return False
+    _p = _norm_keep_index(str(path or "").strip())
+    m = _FL_ENTRY_PATH_RE.match(_p)
+    if m:
+        frame_kind, idx, leaf = m.group(1), m.group(2), m.group(3)
+        if leaf not in _FRAME_ENTRY_FIELD_LEAVES:
+            return False
+        _fl = shot.get("frame_layouts")
+        entries = _fl.get(frame_kind) if isinstance(_fl, dict) else None
+    else:
+        m = _FL_KFS_ENTRY_PATH_RE.match(_p)
+        if not m:
+            return False
+        kf_idx, idx, leaf = m.group(1), m.group(2), m.group(3)
+        if leaf not in _FRAME_ENTRY_FIELD_LEAVES:
+            return False
+        _fl = shot.get("frame_layouts")
+        kfs = _fl.get("kfs") if isinstance(_fl, dict) else None
+        if not isinstance(kfs, list) or not (0 <= int(kf_idx) < len(kfs)):
+            return False
+        entries = kfs[int(kf_idx)]
+    if not isinstance(entries, list) or not entries:
+        return False
+    if idx == "*":
+        return True
+    _i = int(idx)
+    return 0 <= _i < len(entries) and isinstance(entries[_i], dict)
+
+
 def validate_repair_targets(pairs, shots_by_id: dict, *, structural: bool = False) -> tuple:
     """逐项校验 `repair_targets`：**镜头存在** + `field_path` 是该镜头的**真实字段路径**.
 
@@ -936,8 +989,9 @@ def validate_repair_targets(pairs, shots_by_id: dict, *, structural: bool = Fals
             rejected.append(f"{tid}/<空>（缺 field_path）")
         elif not (_is_real_leaf(fp, shot, structural=structural)
                   or _is_creatable_frame_key(fp, shot)
+                  or _is_creatable_frame_entry_field(fp, shot)
                   or _is_creatable_shot_field(fp, shot)):
-            rejected.append(f"{tid}/{fp}（不是该镜头的真实字段路径，也不是可新建的缺失帧键/顶层字段）")
+            rejected.append(f"{tid}/{fp}（不是该镜头的真实字段路径，也不是可新建的缺失帧键/条目字段/顶层字段）")
         else:
             valid.append({"shot_id": sid, "field_path": fp})
     return valid, rejected
@@ -1512,13 +1566,53 @@ def _entry_name(e) -> str:
     return str(e.get("name") or "").strip() if isinstance(e, dict) else ""
 
 
-def _kept_entry_companion_ok(before, after, sync_fields) -> bool:
-    """同名保留条目是否只在**帧桶联动字段**上变化（其余字段逐字不变）.
+def _leaf_explicitly_named(path: str, allowed) -> bool:
+    """授权面里是否有**一条具体条目**点名了这个叶子（或其更深的子孙）.
 
-    - 联动字段之外的键集合与值必须一致（`name` / `on_screen` / `props` /
-      `support` 等仍受保护）；
+    ⚠️ 不能用 `path_allowed`：它是**前缀语义**，授权 `frame_layouts.ff` 会让整帧
+    所有叶子都"允许"——那正是帧桶的「增删条目」授权，不能拿来解释保留条目的
+    字段改写（2026-12-06 复核 P1 第二层：叶子加进授权面后，若沿用前缀语义，
+    桶授权会把 `_pure_entry_edits` 整条判据架空）。
+
+    点名形态两种：通配（`frame_layouts.ff.*.on_screen`）或具体下标
+    （`frame_layouts.ff.0.on_screen`）。更深子孙被点名时返回 True，由调用方
+    再用 `_unauthorized_value_edits` 按叶子粒度复核（`props.0` 只放开 props[0]）。
+    """
+    _p = _norm(path)
+    if not _p:
+        return False
+    for a_raw in allowed or ():
+        _a_raw = str(a_raw or "").strip()
+        if not _a_raw:
+            continue
+        _a = _norm(_a_raw)
+        if not _a:
+            continue
+        if _a == _p:
+            if "*" in _a or _has_explicit_index(_a_raw):
+                return True
+            continue
+        if _a.startswith(_p + "."):
+            return True
+    return False
+
+
+def _kept_entry_companion_ok(before, after, sync_fields, *,
+                             allowed=(), path: str = "",
+                             entry_index: int = 0) -> bool:
+    """同名保留条目是否只在**可解释**的字段上变化（其余字段逐字不变）.
+
     - 联动字段允许改值、允许补齐原本缺失的字段（模型常给老条目补 `states`），
-      但不允许把原本存在的联动字段整键删掉——不能借"联动"抹掉姿态或状态。
+      但不允许把原本存在的联动字段整键删掉——不能借"联动"抹掉姿态或状态；
+    - 联动字段之外的键，只有在**授权面显式点名了该叶子**时才允许变化。
+
+    2026-12-06 复核 P1（`handoff_entry_conflict` 双层死锁）：跨章证据类硬拦的两条
+    唯一合法修法就是「把该条目在 `frame_layouts.ff` 上改成画外/尸身」，即改写保留
+    条目的 `on_screen` 或删掉误写的 `props`。旧判据把整桶授权一律当「只许增删」，
+    于是授权 `frame_layouts.ff` 之后这两条修法**必然**被自己的守卫打回，整轮回滚。
+    现在把改动交给 `path_allowed` / `_unauthorized_value_edits` 判：授权里点名了
+    `frame_layouts.ff.*.on_screen` 就放行该键，没点名则行为与旧判据逐字一致
+    （同一套叶子粒度，不额外放宽到「整桶授权=全字段可改」）。
 
     身份不因本判据改变：条目仍按 `name` 匹配，改名=删一条+加一条，走既有
     帧桶增删语义；本函数不新增删除权。
@@ -1528,15 +1622,21 @@ def _kept_entry_companion_ok(before, after, sync_fields) -> bool:
     sync = {str(k) for k in (sync_fields or ())}
     if not sync:
         return False
-    before_rest = set(before) - sync
-    after_rest = set(after) - sync
-    if before_rest != after_rest:
-        return False
-    if any(before[k] != after[k] for k in before_rest):
-        return False
-    for key in sync:
-        if key in before and key not in after:
+    _base = "%s[%d]" % (path, entry_index) if path else ""
+    for key in sorted(set(before) | set(after)):
+        if key in sync:
+            if key in before and key not in after:
+                return False
+            continue
+        if key in before and key in after and before[key] == after[key]:
+            continue
+        _key_path = "%s.%s" % (_base, key) if _base else str(key)
+        if not _leaf_explicitly_named(_key_path, allowed):
             return False
+        if not _unauthorized_value_edits(_key_path, before.get(key),
+                                         after.get(key), allowed):
+            continue
+        return False
     return True
 
 
@@ -1589,8 +1689,8 @@ def _frame_target_spelled(path: str, allowed) -> bool:
 
 
 def _pure_entry_edits(path: str, before: list, after: list, *,
-                      sync_fields=()) -> list:
-    """只允许**增/删条目**；保留下来的条目只许在帧桶联动字段上变化.
+                      sync_fields=(), allowed=()) -> list:
+    """只允许**增/删条目**；保留下来的条目只许在可解释的字段上变化.
 
     ⚠️ 按**名字**匹配，所以「改名」在判据里表现为「删一条 + 加一条」，本函数
     **不**报它（也报不出来：`before-after` 与 `after-before` 按定义不相交）。
@@ -1598,13 +1698,22 @@ def _pure_entry_edits(path: str, before: list, after: list, *,
 
     2026-12-05 松绑：帧桶被授权做增删条目时，同帧保留条目的
     `pose` / `gaze_target` / `position` / `states` 允许联动改写（见
-    `_FRAME_BUCKET_COMPANION_FIELDS`）；`name` / `on_screen` / `props` /
-    `support` 等其余字段仍须逐字不变，相对顺序也不许变。
+    `_FRAME_BUCKET_COMPANION_FIELDS`）。
+
+    2026-12-06：其余字段（`name` / `on_screen` / `props` / `support` …）不再一律
+    视为越权——若 `allowed` 里**显式点名了该条目的那一个叶子**（如
+    `frame_layouts.ff.*.on_screen`、`frame_layouts.ff.*.props`），该键的变化是
+    本轮另一项合法修复，不能因为「同帧桶也被点名」就把叶子授权废掉
+    （复核 P1：跨章 `handoff_entry_conflict` 的授权面正是这种桶+叶子的组合）。
+    逐叶子判据复用 `_unauthorized_value_edits`，未点名时逐字保持旧行为。
     """
     out: list = []
     _bn = [_entry_name(e) for e in before]
     _an = [_entry_name(e) for e in after]
     _both = set(_bn) & set(_an)
+    _pos: dict = {}
+    for _i, _e in enumerate(before):
+        _pos.setdefault(_entry_name(_e), []).append(_i)
     for _nm in sorted(_both):
         _be = [e for e in before if _entry_name(e) == _nm]
         _ae = [e for e in after if _entry_name(e) == _nm]
@@ -1612,10 +1721,13 @@ def _pure_entry_edits(path: str, before: list, after: list, *,
             out.append("%s「%s」条目数由 %d 变成 %d（同名条目只能整体增删）"
                        % (path, _nm, len(_be), len(_ae)))
             continue
-        for _x, _y in zip(_be, _ae):
+        for _j, (_x, _y) in enumerate(zip(_be, _ae)):
             if _canon_entry(_x) == _canon_entry(_y):
                 continue
-            if _kept_entry_companion_ok(_x, _y, sync_fields):
+            _idx = _pos[_nm][_j] if _j < len(_pos.get(_nm) or []) else _j
+            if _kept_entry_companion_ok(_x, _y, sync_fields,
+                                        allowed=allowed, path=path,
+                                        entry_index=_idx):
                 continue
             out.append("%s「%s」的字段被改写（本帧只授权增删条目与 %s 联动；"
                        "其余字段要写该条目字段的叶子路径）：%s -> %s"
@@ -1772,7 +1884,8 @@ def _frame_layout_structural_violations_core(before_script, after_script,
                 continue
             out.extend("%s: %s" % (tid, m) for m in _pure_entry_edits(
                 _path, _entries, _new,
-                sync_fields=_FRAME_BUCKET_COMPANION_FIELDS))
+                sync_fields=_FRAME_BUCKET_COMPANION_FIELDS,
+                allowed=allowed))
     return out
 
 

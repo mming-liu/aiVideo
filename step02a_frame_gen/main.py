@@ -937,6 +937,10 @@ def main(ctx=None):
         # A1/K02：按**本次运行实际会消费中间关键帧的镜头集合**判 K02，而不是只看
         # 全局 VIDEO_MEDIA_POLICY 是否等于 reference（auto 且模型支持参考图时同样
         # 会消费 kf，旧短路会放行）。逐镜策略与 Step02b 运行时同源解析。
+        # 2026-12-06 复核 P2：`--shots` 子集运行必须与 Step02b（`only_indices` 已在
+        # 同一位置解析）口径一致——不裁剪时「只跑镜 1」会按整章解析，别处缺策略/
+        # 未闭合的 kf_advisory 会让子集启动即拒。不传 `--shots` 时 `only_indices`
+        # 为 None，整章硬拒行为不变。
         from shared.quality_gate import QualityGateError
         from shared.video_media_plan import (active_media_policy_source,
                                              resolve_effective_kf_consuming_shots)
@@ -944,6 +948,7 @@ def main(ctx=None):
             _kf_consuming_context = resolve_effective_kf_consuming_shots(
                 _script_for_qa,
                 policy_source=active_media_policy_source(),
+                only_shot_ids=only_indices,
             )
         except ValueError as _kf_ctx_err:
             raise QualityGateError(
