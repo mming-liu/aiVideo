@@ -39,6 +39,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from step01_script_gen.quality_issues import Issue  # noqa: E402
+from step01_script_gen.repair_fields import _SHOT_VISUAL_PLANE_FIELDS  # noqa: E402
 from tests.step01_script_gen.test_repair_targets import _complete_shot  # noqa: E402
 
 # 真实 run 的 5 镜目标（顺序即声明顺序）
@@ -241,16 +242,24 @@ def test_member_without_own_warnings_gets_the_issue_context(monkeypatch):
 
     _fb = _h.feedback()["shots"]
     for _s in ("5", "7", "8", "9"):
-        assert _fb[f"shot_{_s}"]["allowed_fields"] == ["prompt"], _fb[f"shot_{_s}"]
+        # R1（2026-12-06）：自身无告警、只带驱动它的模型审计问题时，授权面是
+        # **整面视觉面**（六棵子树整体放行）——联动组要改的是「同一事实在各镜的
+        # 描述 + 帧布局」，逐叶子点名必然切成半条。
+        assert set(_SHOT_VISUAL_PLANE_FIELDS) <= set(
+            _fb[f"shot_{_s}"]["allowed_fields"]), _fb[f"shot_{_s}"]
         _ai = _fb[f"shot_{_s}"]["audit_issues"]
         assert _ai, "成员 shot_%s 没有收到驱动它的那条问题" % _s
         assert "双目紧闭" in _ai[0]["evidence"], _ai[0]
-    _allowed4 = _fb["shot_4"]["allowed_fields"]
+    _allowed4 = set(_fb["shot_4"]["allowed_fields"])
     assert "ff_desc" in _allowed4, _allowed4
-    # M02：同帧布局条目随描述互授；复核第四轮起，帧描述被点名时同镜聚合
-    # `prompt` 也一并授权（台账 beyond_declared 可查）。除此之外不得越界。
-    assert all(p in ("ff_desc", "prompt") or p.startswith("frame_layouts.ff.")
-               for p in _allowed4), _allowed4
+    # R1（2026-12-06）：驱动目标的授权面同样是**视觉面六棵子树**（含其下任意叶子），
+    # 不再按「ff_desc + 同帧布局叶子」逐键裁切；越界到契约面（台词/时长/plan_refs）
+    # 仍严格禁止——那才是这条断言真正要锁的东西。
+    _plane_prefixes = tuple(f + "." for f in _SHOT_VISUAL_PLANE_FIELDS)
+    assert all(p in _SHOT_VISUAL_PLANE_FIELDS or p.startswith(_plane_prefixes)
+               for p in _allowed4), sorted(_allowed4)
+    assert not {"narration_segment", "subtitle", "duration", "plan_refs"} & _allowed4, \
+        sorted(_allowed4)
     # 自身无告警的成员在逐镜块里要明确指路（否则模型面对空「问题:」无从下手）
     assert "本镜自身无告警" in _h.prompt_text()
 

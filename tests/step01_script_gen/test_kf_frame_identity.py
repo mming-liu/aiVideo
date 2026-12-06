@@ -171,11 +171,16 @@ class TestCounterexamples:
         """反例2：真改写 + 末尾复制旧布局，内容推导不得承担来源证明."""
         before = _script(_SAMPLE_A)
         base = copy.deepcopy(_SAMPLE_A["frame_layouts"]["kfs"])
-        # `props` 仍是帧桶受保护字段（`on_screen` 自 2026-12-06 起并入联动集合，
-        # 拿它做「真改写」反例会失效）。
+        # R1（2026-12-06）：帧桶内条目的逐键锁（`props` 等）已退场，条目内容
+        # 属视觉面；这里仍用它做「同一候选内容」。真正不能靠内容证明的仍是
+        # **帧来源**，与条目内容无关。
         rewritten = [dict(base[1][0], props=["刀"]), base[1][1]]
         after = copy.deepcopy(before)
         after["shots"][0]["frame_layouts"]["kfs"] = [base[0], rewritten, base[1]]
+        # 候选稿必须自洽（kfs 与 keyframes 一一对齐，R1 硬不变量 d）：末尾那帧
+        # 复制了原 `kfs[1]` 的布局，因此关键帧也补一帧在末尾。
+        after["shots"][0]["keyframes"].append(
+            {"t_sec": 4.0, "desc": "补入", "stage": "exit"})
         tid = _sample_id(_SAMPLE_A)
         # 布局恒等推导已从生产路径移除；关键帧完整结构推导在本例也无从建立
         # （候选只有 2 个原关键帧，却出现 3 个布局帧）。
@@ -190,14 +195,24 @@ class TestCounterexamples:
             before, after, {tid: set(_ALLOWED)}, {tid},
             frame_mappings={tid: forged}, revision=_REV)
         assert v and any("无法复现" in x for x in v), v
-        # 换成真正可证明的操作来源 [0,1] ⇒ 原帧改写被正确指出。
+        # 换成真正可证明的操作来源 [0,1]：来源成立、布局改动可验收——条目内容
+        # 改写（`props`）在视觉面内，不再被逐键锁打回。
         oper = {"before_count": 2, "after_count": 3,
                 "old_to_new": [0, 1], "added_indices": [2],
                 "source": "assembly", "source_revision": _REV}
         v2 = frame_layout_structural_violations(
             before, after, {tid: set(_ALLOWED)}, {tid},
             frame_mappings={tid: oper}, revision=_REV)
-        assert any("字段被改写" in x for x in v2), v2
+        assert v2 == [], v2
+        # 但**基线名册**仍是硬不变量：同一份操作来源下，把保留条目的名字换成
+        # 基线里没有的角色（候选稿自证无效）照样被指出，并带原/候选坐标。
+        renamed = copy.deepcopy(after)
+        renamed["shots"][0]["frame_layouts"]["kfs"][1][0]["name"] = "庚"
+        v3 = frame_layout_structural_violations(
+            before, renamed, {tid: set(_ALLOWED)}, {tid},
+            frame_mappings={tid: oper}, revision=_REV)
+        assert any("基线里没有的角色「庚」" in x for x in v3), v3
+        assert any("原 kfs[1] → 候选 kfs[1]" in x for x in v3), v3
 
     @pytest.mark.parametrize("bad,keyword", [
         ({"before_count": 2, "after_count": 3, "old_to_new": [False, 2.9],
@@ -316,8 +331,14 @@ class TestMappingGeneration:
         assert _guard(before, merged, _SAMPLE_A, mappings) == []
 
     def test_whole_container_update_is_rejected_without_proven_source(self):
-        """`updates` 整表重写 keyframes 且改写身份字段：来源链无法证明 ⇒ 拒收."""
-        rewritten = [dict(_SAMPLE_A["keyframes"][0], desc="改写了身份"),
+        """`updates` 整表重写 keyframes 且**改掉帧身份**：来源链无法证明 ⇒ 拒收.
+
+        2026-12-06（R1）：`desc` / `stage` 属可改写内容，不再承担来源证明——
+        「只改文案、帧数与 `t_sec` 都没动」现在是合法修复（见
+        `test_ambiguous_or_rewritten_frames_return_none`）。帧的**身份**是时刻：
+        改 `t_sec`（或增删帧）就必须给出可验证来源，否则整条拒收。
+        """
+        rewritten = [dict(_SAMPLE_A["keyframes"][0], t_sec=1.6),
                      _SAMPLE_A["keyframes"][1]]
         _before, _merged, _maps, rejected = _apply(
             _SAMPLE_A, [_insert()],
@@ -357,10 +378,18 @@ class TestFullShotIdentity:
                       "old_to_new": [0, 2], "added_indices": [1],
                       "source": "keyframe_structure"}
 
-    def test_ambiguous_or_rewritten_frames_return_none(self):
+    def test_ambiguous_or_retimed_frames_return_none(self):
+        """改写文案不算换帧（R1）；歧义/改时刻/增删帧仍无法证明来源."""
         base = copy.deepcopy(_SAMPLE_A["keyframes"])
         rewritten = [dict(base[0], desc="改了"), dict(base[1], desc="改了")]
-        assert derive_frame_mapping_from_keyframes(base, rewritten) is None
+        # 2026-12-06（R1）：帧数与 `t_sec` 都没动 ⇒ 帧 i 还是帧 i，来源成立。
+        mp = derive_frame_mapping_from_keyframes(base, rewritten)
+        assert mp == {"before_count": 2, "after_count": 2,
+                      "old_to_new": [0, 1], "added_indices": [],
+                      "source": "keyframe_structure"}, mp
+        # 改掉身份（时刻）⇒ 帧真的换了，无法证明来源。
+        assert derive_frame_mapping_from_keyframes(
+            base, [dict(base[0], t_sec=1.6), dict(base[1], t_sec=3.6)]) is None
         # 重复关键帧 ⇒ 落点不唯一
         assert derive_frame_mapping_from_keyframes(
             [base[0], base[0]], [base[0], base[0], base[0]]) is None
@@ -413,20 +442,21 @@ class TestGuardIdentity:
         before, merged, mappings, _ = _apply(sample, [_insert()])
         assert _guard(before, merged, sample, mappings) == []
 
-    def test_true_rewrite_is_still_rejected_with_both_coordinates(self):
-        """C 组：位移后真改写**仍受保护**的字段必须拒收，且诊断指出原/候选坐标.
+    def test_unknown_character_at_shifted_frame_is_still_rejected_with_both_coordinates(self):
+        """C 组：位移后**基线名册之外的角色**必须拒收，且诊断指出原/候选坐标.
 
-        反例字段用 `props`（`name`/`props` 是帧桶唯一仍逐字保护的键；
-        `on_screen` / `support` 自 2026-12-06 起属联动集合）。
+        2026-12-06（R1）退场的是「保留条目逐键锁死」（`props` / `pose` / `on_screen`
+        等一律可改，见 `test_shot_visual_plane_repair.py`）；帧桶剩下的硬不变量是
+        「形状 + 基线名册 + 对齐」。这里用**名册**触发，位移后的坐标定位不变。
         """
         before, merged, mappings, _ = _apply(_SAMPLE_A, [_insert()])
         tid = _sample_id(_SAMPLE_A)
         j = mappings[tid]["old_to_new"][1]
-        merged["shots"][0]["frame_layouts"]["kfs"][j][0]["props"] = ["刀"]
-        merged["shots"][0]["frame_layouts"]["kfs"][j][1]["props"] = ["刀"]
+        merged["shots"][0]["frame_layouts"]["kfs"][j][0]["name"] = "庚"
+        merged["shots"][0]["frame_layouts"]["kfs"][j][1]["name"] = "庚"
         violations = _guard(before, merged, _SAMPLE_A, mappings)
         assert len(violations) == 2, violations
-        assert all("字段被改写" in v for v in violations)
+        assert all("基线里没有的角色「庚」" in v for v in violations)
         assert all("原 kfs[1] → 候选 kfs[%d]" % j in v for v in violations)
 
     def test_illegal_new_frame_shape_is_rejected(self):
@@ -474,28 +504,38 @@ class TestGuardIdentity:
         mp = {tid: identity_frame_mapping(len(_SAMPLE_A["keyframes"]),
                                           source_revision=_REV)}
         assert _guard(before, after, _SAMPLE_A, mp) == []
+        # R1：条目内容改写放行，基线外角色仍拒收（恒等映射下同坐标比较照旧生效）。
         after["shots"][0]["frame_layouts"]["kfs"][1][0]["props"] = ["刀"]
+        assert _guard(before, after, _SAMPLE_A, mp) == []
+        after["shots"][0]["frame_layouts"]["kfs"][1][0]["name"] = "庚"
         assert len(_guard(before, after, _SAMPLE_A, mp)) == 1
 
     def test_no_structure_change_without_mapping_keeps_legacy(self):
         """帧数未变且无映射 ⇒ 旧坐标比较（旧入口兼容，不放宽任何判据）."""
         before = _script(_SAMPLE_A)
         after = copy.deepcopy(before)
-        after["shots"][0]["frame_layouts"]["kfs"][1][0]["props"] = ["刀"]
+        after["shots"][0]["frame_layouts"]["kfs"][1][0]["name"] = "庚"
         assert len(frame_layout_structural_violations(
             before, after, {_sample_id(_SAMPLE_A): set(_ALLOWED)},
             {_sample_id(_SAMPLE_A)})) == 1
 
-    def test_non_sync_leaf_rewrite_is_still_protected(self):
-        """位移后改写保留条目的**受保护**叶子：帧被逐字点名时仍拒收."""
-        sample = copy.deepcopy(_SAMPLE_A)
-        sample["frame_layouts"]["kfs"][1][0]["props"] = ["刀"]
-        before, merged, mappings, _ = _apply(
-            sample, [_insert()],
-            updates=[{"field_path": "frame_layouts.kfs[1][0].props",
-                      "value": ["弩"]}])
-        assert _guard(before, merged, sample, mappings), \
-            "保留条目的受保护字段改写不应被映射放行"
+    def test_displaced_frame_rewrite_is_judged_by_the_remaining_invariants(self):
+        """位移后的保留条目：内容改写放行（R1），基线名册仍拒收.
+
+        这条用例原本断言「位移后改写保留条目的受保护叶子仍被拒」——2026-12-06（R1）
+        起该逐键锁已退场（`props` / `pose` 属视觉面），保留的是**坐标定位**能力：
+        违例时仍要能报到「原 kfs[1] → 候选 kfs[j]」。
+        """
+        before, merged, mappings, _ = _apply(_SAMPLE_A, [_insert()])
+        tid = _sample_id(_SAMPLE_A)
+        j = mappings[tid]["old_to_new"][1]
+        merged["shots"][0]["frame_layouts"]["kfs"][j][0]["props"] = ["弩"]
+        assert _guard(before, merged, _SAMPLE_A, mappings) == []
+        merged["shots"][0]["frame_layouts"]["kfs"][j][1]["name"] = "庚"
+        violations = _guard(before, merged, _SAMPLE_A, mappings)
+        assert len(violations) == 1, violations
+        assert "基线里没有的角色「庚」" in violations[0]
+        assert "原 kfs[1] → 候选 kfs[%d]" % j in violations[0]
 
 
 # ---------------------------------------------------------------------------
@@ -508,6 +548,9 @@ class TestEffectsUseMappedCoordinates:
 
     def test_effect_binds_to_new_frame_position(self):
         before = _script(_SAMPLE_A)
+        # R1：新入画的角色必须在**基线名册**里（`characters` / 本镜基线文本），
+        # 候选稿自己写进去的名字不算数——否则效果登记会被名册守卫整帧挡掉。
+        before["characters"] = [{"identifier": "丙"}]
         merged = copy.deepcopy(before)
         base = copy.deepcopy(_SAMPLE_A["frame_layouts"]["kfs"])
         merged["shots"][0]["frame_layouts"]["kfs"] = [
@@ -534,6 +577,7 @@ class TestEffectsUseMappedCoordinates:
 
     def test_legacy_effect_record_has_no_source_locator(self):
         before = _script(_SAMPLE_A)
+        before["characters"] = [{"identifier": "丙"}]   # R1：在册角色才许入画
         merged = copy.deepcopy(before)
         merged["shots"][0]["frame_layouts"]["kfs"][0].append(_entry("丙", "新增"))
         tid = _sample_id(_SAMPLE_A)

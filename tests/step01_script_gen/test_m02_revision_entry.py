@@ -196,13 +196,14 @@ def test_joint_layout_fix_is_accepted_and_authorization_is_recorded(
     assert auth["declared"] == ["lf_desc"]
     assert "frame_layouts.lf.0.props" in auth["allowed"]
     assert "frame_layouts.lf.0.props" in auth["beyond_declared"]
-    # 收窄边界：只到同帧该实体的叶子，不放开整镜、不放开别的帧。
-    assert not any(p.startswith("frame_layouts.ff") for p in auth["allowed"])
-    # 复核第四轮：帧描述被点名时，同镜聚合 `prompt` 显式纳入授权（台账可查）；
-    # 跨帧聚合的 `motion_desc` 仍不在授权面内。
-    assert "prompt" in auth["allowed"]
-    assert "prompt" in auth["beyond_declared"]
-    assert "motion_desc" not in auth["allowed"]
+    # R1（2026-12-06）：授权面收到**镜级视觉面**——模型给出的正解要同时改描述、
+    # 关键帧与各帧条目，逐帧/逐键裁切会把正解打回。因此「不放开别的帧」「跨帧
+    # 聚合的 motion_desc 仍被锁」这两条逐帧粒度断言已退场；当前要锁的是
+    # **契约面仍默认硬锁**（台词/字幕/时长/plan_refs 一律不得顺带改）。
+    assert "frame_layouts" in auth["allowed"]
+    assert "prompt" in auth["allowed"] and "prompt" in auth["beyond_declared"]
+    assert not {"narration_segment", "subtitle", "duration", "plan_refs"} \
+        & set(auth["allowed"]), auth["allowed"]
 
 
 # ---------------------------------------------------------------------------
@@ -210,15 +211,18 @@ def test_joint_layout_fix_is_accepted_and_authorization_is_recorded(
 # ---------------------------------------------------------------------------
 def test_unrelated_whole_shot_change_is_rejected_with_full_reason(
         monkeypatch, tmp_path):
-    """窄字段补丁夹带无关字段 → 拒收，且台账给出**完整**原因.
+    """窄字段补丁夹带**契约面**字段 → 拒收，且台账给出**完整**原因.
 
     这是 S06 实跑里模型实际返回的形态（`updates[]`）：一条补丁里既改被点名字段、
-    又顺带改 `prompt`。窄补丁是 fail-closed 的——任一路径越权即整条拒收，
-    不做半条修复。
+    又顺带改别的。窄补丁是 fail-closed 的——任一路径越权即整条拒收，不做半条修复。
+
+    2026-12-06（R1）：`motion_desc` / `prompt` / 关键帧 / 布局已属**视觉面**，
+    夹带它们不再是越权（协同改写是正解）；契约面（`narration_segment` /
+    `subtitle` / 时长 / `plan_refs`）仍默认硬锁——反例改用 `narration_segment`。
     """
     payload = {"shot_replacements": [{"shot_id": "1", "updates": [
         {"field_path": "lf_desc", "value": "甲右手提着木杖拄地"},
-        {"field_path": "motion_desc", "value": "前2秒：甲横杖而立；后3秒：甲转身"}]}]}
+        {"field_path": "narration_segment", "value": "越权改写旁白"}]}]}
     m, svc = _env(monkeypatch, tmp_path, payload)
     out, diag, blocks = _run(m)
 
@@ -228,22 +232,25 @@ def test_unrelated_whole_shot_change_is_rejected_with_full_reason(
     assert rec["reason"] == "rejected_by_validation"
     # 拒绝原因不能只剩一句「未通过校验」：要指名是哪条路径越权。
     assert rec["rejected"], rec
-    assert any("motion_desc" in r and "越权" in r for r in rec["rejected"]), rec["rejected"]
+    assert any("narration_segment" in r and "越权" in r for r in rec["rejected"]), rec["rejected"]
     # 被拒的轮次不得改动原稿
     assert out["shots"][0]["lf_desc"] == _script()["shots"][0]["lf_desc"]
+    assert out["shots"][0]["narration_segment"] == ""
     assert out["shots"][0]["prompt"] == _script()["shots"][0]["prompt"]
-    assert out["shots"][0]["motion_desc"] == _script()["shots"][0]["motion_desc"]
 
 
 def test_whole_shot_echo_keeps_unrelated_change_out_of_the_script(
         monkeypatch, tmp_path):
-    """整镜回显里的无关字段被**回填**（不是静默采纳），并在四栏台账里可查.
+    """整镜回显里的**契约面**改动被回填（不是静默采纳），并在四栏台账里可查.
 
     整镜形态走 `merge_authorized` 投影：未授权字段从原稿回填，接受判定只看
     授权面。与窄补丁的「整条拒收」是两种不同的保护方式，结果都是原稿那一处不变。
+
+    R1：`motion_desc` 属视觉面（整镜回显里改它是合法的），反例改用
+    `narration_segment`——契约面仍默认硬锁。
     """
     changed = _shot(1, lf_desc="甲右手提着木杖拄地",
-                    motion_desc="前2秒：甲横杖而立；后3秒：甲转身")
+                    narration_segment="越权旁白")
     payload = {"shot_replacements": [{"shot_id": "1", "shot": changed}]}
     m, svc = _env(monkeypatch, tmp_path, payload)
     out, diag, blocks = _run(m)
@@ -252,9 +259,9 @@ def test_whole_shot_echo_keeps_unrelated_change_out_of_the_script(
     assert out["shots"][0]["lf_desc"] == "甲右手提着木杖拄地"
     # 未授权的那句**不得落到稿子上**（后处理可能改写 prompt 的其它部分，
     # 所以按「越权内容不在」判，而不是按整串相等判）。
-    assert out["shots"][0]["motion_desc"] == _script()["shots"][0]["motion_desc"]
-    # 整镜回显里未授权的内容被回填：`motion_desc` 不在授权面内。
-    assert "motion_desc" not in rec["authorization"]["shot_1"]["allowed"]
+    assert out["shots"][0]["narration_segment"] == ""
+    # 整镜回显里未授权的内容被回填：`narration_segment` 不在授权面内。
+    assert "narration_segment" not in rec["authorization"]["shot_1"]["allowed"]
 
 
 # ---------------------------------------------------------------------------
@@ -303,14 +310,20 @@ def test_projection_does_not_undo_accepted_fix(monkeypatch, tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# 收窄边界：互授不越过帧
+# 收窄边界：授权面之外的字段 → 整条拒收（fail-closed）
 # ---------------------------------------------------------------------------
-def test_companion_does_not_cross_frames(monkeypatch, tmp_path):
-    """点名 `ff_desc` 时只授首帧条目；夹带尾帧条目 → 整条拒收（fail-closed）."""
+def test_out_of_plane_field_rejects_the_whole_patch(monkeypatch, tmp_path):
+    """点名 `ff_desc` 时只授视觉面；夹带契约面字段（台词）→ 整条拒收.
+
+    2026-12-06（R1）：「互授不越过帧」的**逐帧粒度**判据已退场——视觉面是镜级
+    整面授权，首帧/尾帧的布局条目本来就在同一授权面内（协同改顺是正解）。这条
+    用例保留真正要守的东西：越权路径 → **整条拒收**，不做半条修复，原稿逐字节不变。
+    """
     payload = {"shot_replacements": [{"shot_id": "1", "updates": [
         {"field_path": "ff_desc", "value": "甲站在院中，木杖拄地"},
         {"field_path": "frame_layouts.ff.0.props", "value": ["木杖"]},
-        {"field_path": "frame_layouts.lf.0.props", "value": ["木杖"]}]}]}
+        {"field_path": "frame_layouts.lf.0.props", "value": ["木杖"]},
+        {"field_path": "narration_segment", "value": "越权改写旁白"}]}]}
     m, svc = _env(monkeypatch, tmp_path, payload)
     out, diag, _blocks = _run(
         m, issues=m._audit_payload_to_issues({"issues": [
@@ -318,11 +331,11 @@ def test_companion_does_not_cross_frames(monkeypatch, tmp_path):
     rows = [r for r in diag if isinstance(r, dict) and r.get("kind") == "patch_unusable"]
     assert rows, diag
     rec = rows[-1]
-    # 授权面：首帧条目在、尾帧条目不在
+    # 授权面：视觉面整面在；契约面不在
     auth = rec["authorization"]["shot_1"]
     assert "frame_layouts.ff.0.props" in auth["allowed"]
-    assert "frame_layouts.lf.0.props" not in auth["allowed"]
+    assert "narration_segment" not in auth["allowed"]
     # 夹带越权路径 → 整条拒收（不做半条修复），原稿逐字节不变
     assert rec["reason"] == "rejected_by_validation"
-    assert any("frame_layouts.lf.0.props" in str(r) for r in rec["rejected"]), rec
+    assert any("narration_segment" in str(r) for r in rec["rejected"]), rec
     assert out["shots"][0] == _script()["shots"][0]

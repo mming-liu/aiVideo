@@ -97,13 +97,8 @@ def test_main_exposes_flat_related_scope(tmp_path, monkeypatch):
     assert m._related_check_fields_for("shot_9", {"ff_desc"}, {"shot_1": shot}) == []
 
 
-def test_round_records_related_readback_in_ledger(monkeypatch):
-    """S04：关联字段回读进**结构化台账**（不只是日志）.
-
-    模型只改 `ff_desc`、没动同帧布局 → 台账必须显示 checked>=1 / changed==0，
-    并点出未变的关联字段。这样「半条修复」在 `step01_repair_rounds.json` 里可见，
-    不必靠人翻日志猜。
-    """
+def _readback_harness(monkeypatch, *, code, repair_targets, fixed):
+    """S04 台账共用夹具：单镜 shot_4，模型整镜回显 `fixed`."""
     from step01_script_gen.quality_issues import Issue
     from tests.step01_script_gen.test_linked_group_capacity import _Harness
     from tests.step01_script_gen.test_repair_targets import _complete_shot
@@ -123,35 +118,75 @@ def test_round_records_related_readback_in_ledger(monkeypatch):
             ws["shot_4"] = ["[prop_state_static] 首帧道具状态不符"]
         return {"_has_hard": True, "shots": ws, "issues": issues}
 
-    fixed = _complete_shot(4)
-    fixed["ff_desc"] = "张十三举灯盏站立，" + MARKER   # 授权字段：改描述
-    # 同时**越权**改了同帧布局的**姿态**——四栏台账必须把它记成「请求了但被回填」。
-    # 注意：M02 起同帧布局的 `props`/`on_screen` 已随帧描述互授（同一事实的另一份），
-    # 拿 props 当「越权样本」会失效；`pose` 仍不在互授范围内。
-    fixed["frame_layouts"]["ff"][0]["pose"] = "举灯盏"
-
-    issue = Issue(code="model_audit_PROP_STATE", severity="visual_risk",
+    issue = Issue(code=code, severity="visual_risk",
                   message="首帧道具状态不符", shot_id="4", frame_id="ff",
                   entity_id="张十三", field_path="ff_desc", evidence="灯盏完好",
-                  repair_targets=[{"shot_id": "4", "field_path": "ff_desc"}],
-                  repairable=True)
+                  repair_targets=repair_targets, repairable=True)
     h = _Harness(monkeypatch, audit_issues=[issue], indexes=(4,),
                  warnings_fn=_warnings_fn, script=script,
                  replacements=[{"shot_id": "4", "shot": fixed}])
     h.run()
+    return h
+
+
+def test_round_records_visual_plane_pose_in_applied_ledger(monkeypatch):
+    """S04 + R1：`ff_desc` 是视觉面根 ⇒ 同帧布局 `pose` 协同改写**合法**，
+    台账必须记进 `applied`（不再是「请求了但被回填」）."""
+    from tests.step01_script_gen.test_repair_targets import _complete_shot
+
+    MARKER = "灯盏碎在甲板"
+    fixed = _complete_shot(4)
+    fixed["ff_desc"] = "张十三举灯盏站立，" + MARKER   # 授权字段：改描述
+    fixed["frame_layouts"]["ff"][0]["pose"] = "举灯盏"  # 视觉面内协同
+
+    h = _readback_harness(
+        monkeypatch, code="model_audit_PROP_STATE",
+        repair_targets=[{"shot_id": "4", "field_path": "ff_desc"}], fixed=fixed)
 
     assert h.diag, h.logs[:12]
     rb = h.diag[-1].get("related_readback") or {}
     assert rb.get("checked", 0) >= 1, rb
-    # 越权改动必须记进 `reverted`；`changed` 只统计**实际应用**的变化，
-    # 不再要求整轮为 0（同一目标里被授权的那一半会正常计入）。
+    row = (rb.get("targets") or [{}])[0]
+    assert rb.get("requested_basis") == "shot_replacements[].shot", rb
+    assert row.get("target_changed") is True, row
+    assert any("frame_layouts.ff" in p for p in row.get("requested") or []), row
+    assert any("frame_layouts.ff" in p for p in row.get("applied") or []), row
+    assert rb.get("reverted", 0) == 0, rb
+    assert "residual_after_projection" in rb, rb
+    residual = rb["residual_after_projection"]
+    assert not residual.get("error"), residual
+
+
+def test_round_records_related_readback_in_ledger(monkeypatch):
+    """S04：关联字段回读进**结构化台账**（不只是日志）.
+
+    确定性码 `ff_desc_length` 不开视觉面 ⇒ 授权面只有 `ff_desc`；模型只改
+    `ff_desc`、却**越权**改了同帧布局 `pose` ⇒ 台账必须显示 checked>=1，并把
+    越权改动记成「请求了但被回填」（`reverted`）。这样「半条修复」在
+    `step01_repair_rounds.json` 里可见，不必靠人翻日志猜。
+    """
+    from tests.step01_script_gen.test_repair_targets import _complete_shot
+
+    MARKER = "灯盏碎在甲板"
+    fixed = _complete_shot(4)
+    fixed["ff_desc"] = "张十三举灯盏站立，" + MARKER   # 授权字段：改描述
+    # 越权样本：`pose`（R1 下仅当视觉面开启时才随 `ff_desc` 放行；
+    # `ff_desc_length` 走窄面 ⇒ 布局叶子仍被回填）。
+    fixed["frame_layouts"]["ff"][0]["pose"] = "举灯盏"
+
+    h = _readback_harness(
+        monkeypatch, code="ff_desc_length", repair_targets=[], fixed=fixed)
+
+    assert h.diag, h.logs[:12]
+    rb = h.diag[-1].get("related_readback") or {}
+    assert rb.get("checked", 0) >= 1, rb
+    # 越权改动必须记进 `reverted`；`changed` 只统计**实际应用**的变化。
     assert rb.get("reverted", 0) >= 1, rb
     row = (rb.get("targets") or [{}])[0]
     # 四栏：模型请求 / 实际应用 / 越权回填 / 投影后残余
     assert rb.get("requested_basis") == "shot_replacements[].shot", rb
     assert row.get("target_changed") is True, row
     assert any("frame_layouts.ff" in p for p in row.get("requested") or []), row
-    assert row.get("applied") == [], row
     assert any("frame_layouts.ff" in p for p in row.get("reverted") or []), row
     assert "residual_after_projection" in rb, rb
     residual = rb["residual_after_projection"]

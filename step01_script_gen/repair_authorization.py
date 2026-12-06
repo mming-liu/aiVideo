@@ -23,7 +23,8 @@ import re
 from typing import Any
 
 from step01_script_gen.repair_fields import (
-    _norm_keep_index, _whole_kfs_authorized, path_allowed)
+    _SHOT_VISUAL_PLANE_FIELDS, _has_explicit_index, _norm_keep_index,
+    _whole_kfs_authorized, path_allowed)
 
 _MISSING = object()
 _BRACKET = re.compile(r"\[(\d+)\]")
@@ -125,6 +126,12 @@ def repair_authorization_spec(shot: dict, allowed) -> dict:
     raw = [str(a).strip() for a in (allowed or ()) if str(a or "").strip()]
     shot = shot if isinstance(shot, dict) else {}
     kf_ok = _whole_kfs_authorized(raw)
+    # R1（2026-12-06）：视觉面根路径（`frame_layouts` 等）是**整面子树放行**，
+    # 其下任何叶子（含新增/删除条目）都可写；示例里的具体路径只是「当前值」，
+    # 不是可写路径的白名单。渲染层据此改写说明，避免模型以为只能改示例里的路径。
+    visual_plane = sorted({a for a in raw
+                           if _norm_keep_index(a) in _SHOT_VISUAL_PLANE_FIELDS
+                           and not _has_explicit_index(a)})
     writable: list = []
     seen = set()
     for a in raw:
@@ -155,6 +162,7 @@ def repair_authorization_spec(shot: dict, allowed) -> dict:
         "placeholders": placeholders,
         "keyframe_additions_allowed": bool(kf_ok),
         "read_only_related": read_only,
+        "visual_plane": visual_plane,
     }
 
 
@@ -162,14 +170,28 @@ def render_authorization_guidance(spec_by_target: dict) -> str:
     """两处修复请求共用的说明：**允许修改** 与 **必须读取** 分开讲清楚."""
     has_kf = any((v or {}).get("keyframe_additions_allowed")
                  for v in (spec_by_target or {}).values())
-    lines = [
-        "**字段分两类**：`allowed_fields` 是本轮**允许修改**的路径；`updates.field_path`",
-        "只能取其中在示例里给出的**具体路径**（不得写成父字段、不得含 `*` 通配、",
-        "不得整表重写未点名的容器）。`keyframes` / `frame_layouts.kfs` / `duration` /",
-        "`prompt` / `narration_segment` / `subtitle` 等是**必须读取用于对齐、但不得改写**",
-        "的关联字段，除非它们同时出现在 `allowed_fields` 中。示例里的占位值只表示",
-        "字段类型与结构，不是要照抄的内容。",
-    ]
+    _planes = sorted({p for v in (spec_by_target or {}).values()
+                      for p in ((v or {}).get("visual_plane") or [])})
+    if _planes:
+        lines = [
+            "**字段分两类**：`allowed_fields` 是本轮**授权面**。其中视觉面根路径 "
+            + "、".join("`%s`" % p for p in _planes)
+            + " 是**整面子树放行**——其下任意叶子都可改，**包括新增/删除人物条目、"
+            "补删关键帧、改 on_screen/pose/props/support**，不必最小化到示例里的路径；"
+            "示例只展示**当前值**，不是可写路径的白名单。",
+            "授权面之外的字段（台词/时长/plan_refs/其他镜头）必须**逐字保留**，"
+            "示例里的占位值只表示字段类型与结构，不是要照抄的内容。",
+        ]
+    else:
+        lines = [
+            "**字段分两类**：`allowed_fields` 是本轮**允许修改**的路径；"
+            "`updates.field_path`",
+            "只能取其中在示例里给出的**具体路径**（不得写成父字段、不得含 `*` 通配、",
+            "不得整表重写未点名的容器）。`keyframes` / `frame_layouts.kfs` / `duration` /",
+            "`prompt` / `narration_segment` / `subtitle` 等是**必须读取用于对齐、但不得改写**",
+            "的关联字段，除非它们同时出现在 `allowed_fields` 中。示例里的占位值只表示",
+            "字段类型与结构，不是要照抄的内容。",
+        ]
     if has_kf:
         lines.append("本轮**允许补帧**：缺帧/缺段只能用 `keyframe_additions` 的"
                      "`frame` + `layout` 成对形状，禁止用 `updates` 整表重写 kfs。")

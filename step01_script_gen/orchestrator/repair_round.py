@@ -241,6 +241,23 @@ def _repair_shot_warnings(script: dict, novel_text: str,
         motion_source_verb_record as _motion_source_verb_record,
     )
     _retry_state_snapshot: dict = dict(retry_state or {})
+    # R1（2026-12-06）：帧布局名册判据的第三个来源——**前章 handoff 的已注册角色**。
+    # 名册只认「本轮基线」能证明的名字：顶层 `characters`（`_baseline_roster` 自己读）、
+    # 本镜基线文本、以及这里的前章交接名册。候选稿自己写进描述的名字**不算数**。
+    # 读不到 / 身份不符（mismatch / missing）一律当空——fail-closed，绝不用错章名册。
+    _prior_names: list = []
+    try:
+        from step01_script_gen.chapter_handoff import (
+            load_prior_handoff as _load_prior_handoff)
+        _prior_info = _load_prior_handoff(_mrt.CHAPTER_DIR)
+        if isinstance(_prior_info, dict) and _prior_info.get("status") == "loaded":
+            _handoff = _prior_info.get("handoff")
+            if isinstance(_handoff, dict):
+                _prior_names = [str(k).strip()
+                                for k in (_handoff.get("characters") or {})
+                                if str(k).strip()]
+    except Exception as _prior_err:      # noqa: BLE001 - 名册读取失败=没有前章名册
+        _mrt._logger.warn("[REPAIR] 前章名册读取失败（只认本稿名册）: %s" % _prior_err)
     try:
         from shared.quality_gate import compute_script_revision as _csr_entry
         _entry_revision = str(_csr_entry(script) or "")
@@ -1117,16 +1134,18 @@ def _repair_shot_warnings(script: dict, novel_text: str,
             "（重复、遗漏、多出都会让整批回滚）。\n"
             "`shot_id` 用**裸镜号**（例如 \"10\"，**不是** \"shot_10\"；"
             "REPAIR FEEDBACK 里的 `shot_10` 只是分组键）。\n"
-            "**字段授权（硬约束）**：REPAIR FEEDBACK 里每个镜头的 `allowed_fields` 列出该镜"
-            "**本轮允许修改的字段路径**；未列入的字段必须**逐字照抄原镜**，"
-            "改一个字节都会让整批回滚（motion_desc / temporal_plan / keyframes / duration "
-            "默认不在授权内，除非问题明确点名）。\n"
+            "**字段授权（硬约束）**：REPAIR FEEDBACK 里每个镜头的 `allowed_fields` 是"
+            "**本轮授权面**。视觉面根路径（`prompt` / `ff_desc` / `lf_desc` / "
+            "`motion_desc` / `keyframes` / `frame_layouts`）表示这棵子树**整体放行**——"
+            "可以按语义把描述、关键帧与人物布局**一次改顺**，不必逐叶子最小化；"
+            "但授权面之外的字段必须**逐字照抄原镜**（台词/时长/plan_refs/其他镜"
+            "默认不在授权内，除非问题明确点名），改一个字节都会让整批回滚。\n"
             + _C6_CROSS_FIELD_REDLINE
             + _FRAME_COUPLING_REDLINE +
             "结构字段必须彼此自洽：keyframes 与 frame_layouts.kfs 等长；"
             "kf.t_sec 落在 (0, duration] 内；stage 取 pre/approach/climax/react/exit/after。\n"
-            "**若 `allowed_fields` 里出现 `keyframes`**（只出现在「kf 时段缺段」这类"
-            "**必须增删帧**才能修的问题上）：允许**增删帧**，但必须同时满足——"
+            "**若本轮确实需要增删帧**（`keyframes` 已在授权面内，仅当问题要求补/删帧时"
+            "才动它）：允许**增删帧**，但必须同时满足——"
             "① `frame_layouts.kfs` 同步增删，两者**等长且序号对应**；"
             "② 每帧 t_sec 落在 (0, duration] 且**按时间升序**排列；"
             "③ 新增帧的 desc/stage 对应 `motion_desc` 的**未覆盖时段**"
@@ -1143,8 +1162,9 @@ def _repair_shot_warnings(script: dict, novel_text: str,
             "只搬时刻不改文案等于把缺陷挪到相邻段（实测：1-2s 的「反手一掌」"
             "被画在 2.5s、文案写「掌风扫向」）。**验收口径：每个需帧时段都有一帧、"
             "且该帧文案描写的是它自己那段。**\n\n"
-            "**手术刀原则（最高优先级）**：\n"
-            "1. 一条 warn 只改**它授权范围内的字段值**；镜头内其余字段**逐字保留**——"
+            "**改顺原则（最高优先级）**：\n"
+            "1. 一条 warn 要按语义**改到自洽**：视觉面内的相关字段（描述 / 关键帧 / "
+            "人物布局）可**协同改写**；授权面之外的字段**逐字保留**——"
             "优先输出 updates 窄补丁；兼容完整镜头时也不得重写未授权字段。"
             # v6.116（审核）：**例外**——同镜多个关联问题必须一次改到自洽，
             # 否则「一条 warn 只改一处」会让 motion/KF/尾帧三处互相矛盾。
@@ -1165,7 +1185,7 @@ def _repair_shot_warnings(script: dict, novel_text: str,
             "3. 禁止未经授权改景别/时长；台词/剧情/narration_segment 文本保持原样\n"
             "4. 禁止增删镜头、改 shot.index\n"
             "5. 只输出 shot_replacements，不输出整本脚本；未列问题的镜头绝不进入；"
-            "替换镜头内**未被 warn 点到的字段逐字保留**（可照抄原镜文本）\n"
+            "替换镜头内**授权面之外的字段逐字保留**（可照抄原镜文本）\n"
             "patch 未覆盖的字段**逐字保留**\n"
             "6. **lf_desc 至少 40 字，含本镜所有出镜角色的完整静态布局**（姿态/位置/服装色/视线）"
             "——过短（如「已没入水下，角色甲仰卧船头」单句）会丢角色状态、产生内部矛盾\n\n"
@@ -1266,8 +1286,9 @@ def _repair_shot_warnings(script: dict, novel_text: str,
             + _FRAME_COUPLING_REDLINE +
             f"{_global_block}"
             + _top3_hint +
-            "**手术刀原则（最高优先级）**：一条 warn 只改它授权范围内、解决该问题所需的字段"
-            "（需要联动时**一次改全**）——不要批量重写整镜；"
+            "**改顺原则（最高优先级）**：一条 warn 要按语义改到自洽——授权面内的相关字段"
+            "（描述 / 关键帧 / 人物布局）可**协同改写**，不要机械地只改一处而留下矛盾；"
+            "但**不得越出授权面**（未授权的台词/时长/plan_refs/其他镜一律不动）；"
             "禁止**无关**新增（动作/情绪/运镜/光位/转场/视角/装饰性方位）——"
             "但为修复被点名的问题**可以补必要动作**（如「motion_desc 缺跃船过程」就补该动作）；"
             "同镜多个关联问题要一次性让 motion_desc/KF/尾帧自洽，"
@@ -1282,7 +1303,7 @@ def _repair_shot_warnings(script: dict, novel_text: str,
             "（C 模式实验教训：改服装色 warn 连带删掉致命伤 anchor）。\n"
             "**Mask 字段清单（本轮禁止修改）**：narration_segment / index / duration_sec /"
             " subtitle / variation_type / scene / location——结构性字段，改则破坏排序/时长/原文锚定。\n"
-            "**若 `allowed_fields` 含 `keyframes`**（「kf 时段缺段」这类问题）："
+            "**若本轮确实要增删帧**（`keyframes` 在授权面内，只在问题要求补/删帧时才动它）："
             "允许增删帧，但 `frame_layouts.kfs` 必须同步增删（等长、序号对应）、"
             "t_sec 落在 (0, duration] 且按时间升序、新帧对应 motion_desc 未覆盖时段；"
             "**motion_desc 原有事件文本逐字保留、顺序不变**（只可追加，禁删改合并）；"
@@ -1559,7 +1580,8 @@ def _repair_shot_warnings(script: dict, novel_text: str,
         _frame_mappings_final = dict(_frame_mappings_guard)
         _layout_struct_after_patch = _mrt.frame_layout_structural_violations(
             _round_before_script, merged, _allowed_by_target, set(picked),
-            frame_mappings=_frame_mappings_guard, revision=_effect_revision)
+            frame_mappings=_frame_mappings_guard, revision=_effect_revision,
+            prior_names=_prior_names)
         # §14 P1 节点②：**授权合并后**就是效果的基线——它只含 LLM 的写入。
         # 只登记「被逐字点名的帧子列表」上、且已过上述结构守卫的增删；
         # 之后每个后处理 writer 跑完再冻一次，看这条已授权效果有没有被抵消。
@@ -1568,7 +1590,7 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                 _round_before_script, merged, _allowed_by_target,
                 _effect_revision, round_id=str(_round),
                 frame_mappings=_frame_mappings_guard,
-                revision=_effect_revision)
+                revision=_effect_revision, prior_names=_prior_names)
         except Exception as _eff_err:
             _effect_records = []
             _mrt._logger.warn("[REPAIR] 布局效果登记失败（本轮按无效果处理）: %s" % _eff_err)
@@ -2077,8 +2099,15 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                     try:
                         _try_script = _mtg._restore_targets(
                             script, _round_before_script, _rolled_back_targets)
+                        # R1（2026-12-06）：结构/锁定守卫的基线必须与主判定同源
+                        # ——「合并后、后处理前」（`_post_merge_snapshot`）。
+                        # `merged` 与 `script` 是同一对象，硬修层（surface_backfill
+                        # 注入 `support`、layer1 同步等）会**就地**改写它；从污染后
+                        # 的 `merged` 派生会把管线自己的确定性写入算成 LLM 越权，
+                        # 剥离迭代因此把干净目标一并判成肇事（v6.87/v6.104 同类缺陷）。
                         _merged_try = _mtg._restore_targets(
-                            merged, _round_before_script, _rolled_back_targets)
+                            _post_merge_snapshot, _round_before_script,
+                            _rolled_back_targets)
                         _offend_keys: set = set()
                         for _t_key in _rolled_back_targets:
                             _s_key = str(_t_key)
@@ -2120,7 +2149,8 @@ def _repair_shot_warnings(script: dict, novel_text: str,
                                 _round_before_script, _merged_try,
                                 _allowed_by_target, _kept_targets,
                                 frame_mappings=_try_mappings,
-                                revision=_effect_revision),
+                                revision=_effect_revision,
+                                prior_names=_prior_names),
                             merged_script=_merged_try,
                             merged_state=_mrc._g7_merged_state(_merged_try, novel_text))
                     except Exception as _try_err:

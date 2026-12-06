@@ -25,6 +25,7 @@ from step01_script_gen.orchestrator import repair_round as _rr        # noqa: E4
 from step01_script_gen.quality_issues import Issue                    # noqa: E402
 from step01_script_gen.repair_fields import (                         # noqa: E402
     allowed_repair_fields, frame_layout_structural_violations, merge_authorized,
+    path_allowed,
 )
 
 BODY = {"name": "杨旭", "pose": "仰卧", "position": "车厢内", "on_screen": True}
@@ -62,16 +63,26 @@ def _allowed(issues, shot):
 # 正例：补尸身时该镜全部 kfs[i] 一并授权，且真能补进去
 # ---------------------------------------------------------------------------
 def test_missing_dead_body_authorizes_every_existing_kf_bucket():
-    """[红→绿] 修复前授权面只有 ff/lf/prompt，kfs 桶缺失 → 补进 kf 的条目被回填."""
+    """[红→绿] 修复前授权面只有 ff/lf/prompt，kfs 桶缺失 → 补进 kf 的条目被回填.
+
+    2026-12-06（R1）：授权面改由**视觉面根路径**（`frame_layouts` 整棵子树）给出，
+    不再逐个拼 `frame_layouts.kfs.i` 的字面量。判据换成 `path_allowed`——它按
+    **前缀语义**回答「这一帧在不在授权面内」，与合并层/守卫同一口径。
+    """
     shot = _shot(frames=3)
     allowed = _allowed([_issue()], shot)
     for i in range(3):
-        assert "frame_layouts.kfs.%d" % i in allowed, sorted(allowed)
-    assert "frame_layouts.ff" in allowed and "frame_layouts.lf" in allowed
+        assert path_allowed("frame_layouts.kfs[%d]" % i, allowed), sorted(allowed)
+    assert path_allowed("frame_layouts.ff", allowed)
+    assert path_allowed("frame_layouts.lf", allowed)
 
 
 def test_body_added_to_kfs_survives_merge_and_passes_the_frame_guard():
-    """补进 kfs[2] 的尸身条目必须活过合并层，并通过帧结构守卫（纯增删条目）."""
+    """补进 kfs[2] 的尸身条目必须活过合并层，并通过帧结构守卫（纯增删条目）.
+
+    R1：尸身「杨旭」必须在**基线名册**里（顶层 `characters`）——否则名册判据会把
+    这一正解判成「编造未注册角色」。这条夹具因此显式登记该角色。
+    """
     before = _shot(frames=3)
     after = copy.deepcopy(before)
     for key in ("ff", "lf"):
@@ -79,12 +90,15 @@ def test_body_added_to_kfs_survives_merge_and_passes_the_frame_guard():
     for row in after["frame_layouts"]["kfs"]:
         row.append(dict(BODY))
     allowed = _allowed([_issue()], before)
+    # 名册来源：顶层 characters（`_baseline_roster`）；候选稿自证不算数。
+    script_before = {"shots": [before], "characters": [{"identifier": "杨旭"}]}
 
     merged, echoed = merge_authorized(before, after, allowed)
     assert echoed == [], echoed
     assert BODY in merged["frame_layouts"]["kfs"][2], merged["frame_layouts"]["kfs"][2]
     violations = frame_layout_structural_violations(
-        {"shots": [before]}, {"shots": [merged]},
+        script_before, {"shots": [merged],
+                        "characters": [{"identifier": "杨旭"}]},
         {"shot_25": allowed}, {"shot_25"})
     assert violations == [], violations
 
@@ -93,7 +107,8 @@ def test_missing_static_subject_code_alias_also_syncs_kf_buckets():
     """同族码（静止主体缺失）走同一判据——不靠精确等值匹配某一个码."""
     shot = _shot(frames=2)
     allowed = _allowed([_issue("model_audit_MISSING_STATIC_SUBJECT")], shot)
-    assert "frame_layouts.kfs.0" in allowed and "frame_layouts.kfs.1" in allowed
+    assert path_allowed("frame_layouts.kfs[0]", allowed)
+    assert path_allowed("frame_layouts.kfs[1]", allowed)
 
 
 # ---------------------------------------------------------------------------

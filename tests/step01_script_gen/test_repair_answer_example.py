@@ -176,7 +176,9 @@ def test_m02_both_request_sites_render_the_same_guidance():
     assert src.count('f"{_auth_guidance}"') == 2, "两处请求构造都要带授权说明"
     assert "_auth_spec_by_target" in src
     g = _guidance({"shot_5": _auth_spec(_m02_shot(), {"ff_desc"})})
-    assert "允许修改" in g and "必须读取用于对齐" in g
+    # R1：`ff_desc` 是视觉面根路径，说明改为「整面子树放行」措辞
+    # （叶子级「允许修改」清单退场；「必须读取用于对齐」随之并入整面语义）。
+    assert "整面子树放行" in g and "逐字保留" in g
     assert "未授权补帧" in g
     g2 = _guidance({"shot_5": _auth_spec(_m02_shot(), {"keyframes"})})
     assert "允许补帧" in g2 and "成对形状" in g2
