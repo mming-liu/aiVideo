@@ -14,6 +14,47 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+# ---------------------------------------------------------------------------
+# R4（2026-12-06 constraints 收敛）退场豁免
+# ---------------------------------------------------------------------------
+# RULES_INDEX 是**版本历史**：条目里写的名字是「该版本引入/改动过什么」，
+# 退场不改写历史（见 rules_index.py 顶部「退场登记」注释）。R4 把 45 个纯报告/
+# 死约束连模块文件一并删除（登记见 constraints/__init__.py 顶部 R4 块）——历史
+# 条目里这些名字与对应测试路径按登记豁免，除此之外仍必须全部可解析。
+R4_RETIRED_CONSTRAINT_NAMES = frozenset({
+    "axis_jump", "boat_width", "char_layout_sync", "char_side_continuity",
+    "climax_completeness", "core_keyword_coverage", "dialogue_grounding",
+    "duplicate_shot_merge", "duration_budget", "emotion_visualization_repair",
+    "facing_to_gaze", "ff_lf_redundancy", "ff_lf_temporal", "frame_layouts_required",
+    "frame_spec_consistency", "framing_jump", "hook_duration", "injury_continuity",
+    "kf_blood_monotonic", "kf_event_order", "kf_frame_redundancy", "kf_monotonic",
+    "kf_pose_anchor", "kf_pre_post_conflict", "kf_t_sec_bounds",
+    "kf_time_window_alignment", "kf_timeline_normalize", "lf_desc_length",
+    "motion_segment_kf_align", "motion_time_bounds", "motion_time_integrity",
+    "multi_char_layout_depth", "opening_character_presence",
+    "opening_empty_shot_cap", "opening_empty_shot_insert",
+    "opening_empty_shot_remove", "opening_hook", "prop_position",
+    "punch_density", "redguo_scene_char_limit", "restrained_emotion_chain",
+    "short_shot_merge", "shot_count_bounds", "split_content_similarity",
+    "weapon_state_consistency",
+    # 约束名 ≠ 模块名的三个（injury_continuity / prop_position /
+    # kf_pre_post_conflict 的 Constraint.name）
+    "fatal_wound_continuity", "prop_spatial_anchor", "kf_temporal_consistency",
+})
+
+R4_RETIRED_TEST_PATHS = frozenset({
+    "tests/step01_script_gen/constraints/test_motion_segment_kf_align.py",
+    "tests/step01_script_gen/constraints/test_short_shot_merge.py",
+    "tests/step01_script_gen/constraints/test_kf_monotonic.py",
+    "tests/step01_script_gen/constraints/test_kf_t_sec_bounds.py",
+    "tests/step01_script_gen/constraints/test_hook_duration.py",
+    "tests/step01_script_gen/constraints/test_full_hardfix_kf_idempotency.py",
+    "tests/step01_script_gen/constraints/test_duration_budget.py",
+    "tests/step01_script_gen/constraints/test_ff_lf_temporal.py",
+    "tests/step01_script_gen/constraints/test_framing_jump.py",
+    "tests/step01_script_gen/constraints/test_opening_hook.py",
+})
+
 
 def _real_constraint_names() -> set[str]:
     """全部合法 Constraint 名：全局注册表（所有 provider 共用）."""
@@ -31,6 +72,8 @@ def test_all_constraint_names_resolve():
             # 合法性二选一：Constraint.name 命中，或 constraints/<name>.py 存在
             # （conflict_detector 等由 engine 直调的独立检测器）
             if name in real or (_PROJECT_ROOT / "step01_script_gen" / "constraints" / f"{name}.py").exists():
+                continue
+            if name in R4_RETIRED_CONSTRAINT_NAMES:
                 continue
             bad.append(f"{version}: {name!r} 既非 Constraint.name 也无对应模块文件")
     assert not bad, "索引引用了不存在的 constraint：\n" + "\n".join(bad)
@@ -52,6 +95,8 @@ def test_all_test_paths_exist():
                 continue
             relative = tp[len("tests/"):] if tp.startswith("tests/") else tp
             if (_PROJECT_ROOT / "tests_local" / relative).exists():
+                continue
+            if tp in R4_RETIRED_TEST_PATHS:
                 continue
             bad.append(f"{version}: 测试路径不存在 {tp!r}")
     assert not bad, "索引引用了不存在的测试路径：\n" + "\n".join(bad)

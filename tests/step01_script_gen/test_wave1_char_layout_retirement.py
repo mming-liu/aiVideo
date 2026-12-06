@@ -64,15 +64,21 @@ def test_retired_constraints_are_unregistered():
         assert name not in names, "%s 仍在 ALL_CONSTRAINTS 里" % name
 
 
-def test_retired_constraint_modules_still_importable():
-    from step01_script_gen.constraints import (  # noqa: F401
-        CharLayoutSyncConstraint,
-        FacingToGazeConstraint,
-        MultiCharLayoutDepthConstraint,
-    )
-    assert CharLayoutSyncConstraint.name == "char_layout_sync"
-    assert FacingToGazeConstraint.name == "facing_to_gaze"
-    assert MultiCharLayoutDepthConstraint.name == "multi_char_layout_depth"
+def test_retired_constraint_modules_are_removed():
+    """R4（2026-12-06 constraints 收敛）：模块文件随退场一并删除.
+
+    Wave 1 当时保留文件是为了旧 import 不炸；R4 确认全仓已无生产 import 后
+    连文件删除——本测试反转为防回潮：模块不得重新出现。
+    """
+    import importlib
+    for module_path in ("step01_script_gen.constraints.char_layout_sync",
+                        "step01_script_gen.constraints.facing_to_gaze",
+                        "step01_script_gen.constraints.multi_char_layout_depth"):
+        try:
+            importlib.import_module(module_path)
+        except ModuleNotFoundError:
+            continue
+        raise AssertionError(f"{module_path} 已退场删除，不得重新出现")
 
 
 # ---------------------------------------------------------------------------

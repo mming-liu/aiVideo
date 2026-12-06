@@ -1563,6 +1563,83 @@ def _duration_budget_issues(script: dict) -> list[Issue]:
                   repairable=bool(targets))]
 
 
+# ---------------------------------------------------------------------------
+# R4（2026-12-06 constraints 收敛）：相邻镜重复视觉的**唯一判定**（自
+# `constraints/duplicate_shot_merge.py` 原样迁入——该纯报告约束已退场，
+# gate 层是它唯一的生产消费方；阈值/词表不复制第二份）。
+# ---------------------------------------------------------------------------
+# 相邻镜动作文本 Jaccard 阈值（A7 WARN 阈值 0.7，重复视觉判定要更高置信）
+_ADJACENT_DUP_SIM = 0.85
+
+_SPEAKER_SUFFIX_RE = re.compile(r"(厉声|颤声|沉声|低声|大声)?(喝道|问道|答道|喊道|说道|道|说)$")
+
+
+def _dup_speaker(text: str) -> str:
+    """「说话人：台词」前缀提取；「听香道」归一为「听香」（口误变体会骗过同说话人判定）."""
+    text = (text or "").strip()
+    if "：" not in text:
+        return ""
+    spk = text.split("：", 1)[0].strip()
+    return _SPEAKER_SUFFIX_RE.sub("", spk).strip()
+
+
+def _same_location_family(shot_a: dict, shot_b: dict) -> bool:
+    """同地点族判定：location 精确/包含/模糊匹配（scene_matches_location
+    ≥2 字公共子串）或 scene 字段相等."""
+    from shared.assets_bank import scene_matches_location
+    la = (shot_a.get("location") or "").strip()
+    lb = (shot_b.get("location") or "").strip()
+    if la and lb and (la == lb or la in lb or lb in la
+                      or scene_matches_location(la, lb)
+                      or scene_matches_location(lb, la)):
+        return True
+    sa = (shot_a.get("scene") or "").strip()
+    sb = (shot_b.get("scene") or "").strip()
+    return bool(sa and sb and sa == sb)
+
+
+def _is_split_shot(shot: dict) -> bool:
+    try:
+        index = float(shot.get("index"))
+        if abs(index - round(index)) >= 1e-9:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return bool(shot.get("_split_from"))
+
+
+def find_adjacent_duplicate_pairs(shots: list) -> list[tuple[int, int, float]]:
+    """找出视觉重复的相邻镜对 → `[(i, i+1, similarity), ...]`.
+
+    条件（三者同时满足才计入）：
+      - 非拆镜子镜（半整数 index / `_split_from`）
+      - 同地点族
+      - 说话人相同或一方无台词（不同人的对白不能缝进同一镜）
+      - 动作文本 Jaccard ≥ `_ADJACENT_DUP_SIM`
+    """
+    from shared.split_similarity import jaccard_bigram, shot_action_text
+
+    out: list[tuple[int, int, float]] = []
+    if not isinstance(shots, list) or len(shots) < 2:
+        return out
+    for i in range(len(shots) - 1):
+        a, b = shots[i], shots[i + 1]
+        if not isinstance(a, dict) or not isinstance(b, dict):
+            continue
+        if _is_split_shot(a) or _is_split_shot(b):
+            continue
+        if not _same_location_family(a, b):
+            continue
+        sa, sb = _dup_speaker(a.get("narration_segment", "")), _dup_speaker(b.get("narration_segment", ""))
+        if sa and sb and sa != sb:
+            continue
+        sim = jaccard_bigram(shot_action_text(a), shot_action_text(b))
+        if sim < _ADJACENT_DUP_SIM:
+            continue
+        out.append((i, i + 1, sim))
+    return out
+
+
 def _adjacent_duplicate_issues(script: dict) -> list[Issue]:
     """相邻镜视觉重复 → blocking issue（v6.79，2026-09-20）.
 
@@ -1571,17 +1648,12 @@ def _adjacent_duplicate_issues(script: dict) -> list[Issue]:
     检测本身仍然必要——重复视觉会白占时长、拉低观感——所以缺陷改由 gate 侧
     以 blocking 上报，走**完整镜头 regen** 重写其中一镜。
 
-    判定与 Constraint 层共用 `duplicate_shot_merge.find_adjacent_duplicate_pairs()`，
-    不存在第二套阈值。
+    R4（2026-12-06 constraints 收敛）：`duplicate_shot_merge` 约束（纯报告，
+    检测与 gate 完全同源）已退场，判定函数 `find_adjacent_duplicate_pairs()`
+    迁入本模块——gate 是它唯一的生产消费方，仍只有一套阈值。
     """
     shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
     if len(shots) < 2:
-        return []
-    try:
-        from step01_script_gen.constraints.duplicate_shot_merge import (
-            find_adjacent_duplicate_pairs,
-        )
-    except Exception:
         return []
     issues: list[Issue] = []
     for _i, _j, sim in find_adjacent_duplicate_pairs(shots):
@@ -1628,6 +1700,17 @@ def _adjacent_duplicate_issues(script: dict) -> list[Issue]:
 S1_FF_LF_SIM_THRESHOLD = 0.85
 #: S1-2 最小比较长度（去标点后）：太短的描述相似度没有判别力，不报。
 S1_FF_LF_MIN_CHARS = 12
+
+# 静态镜判定词（静态镜 FF/LF 相似是正常的，不报冗余；自
+# constraints/ff_lf_redundancy.py 原样迁入，R4 该纯报告约束已退场）
+_STATIC_SHOT_MARKERS = (
+    "空镜", "静止", "静态", "固定机位", "定格", "特写",
+    "静止不动", "一动不动", "静立", "静坐", "静卧",
+)
+
+# 短镜下限（自 constraints/short_shot_merge.py 原样迁入：v6.49 红果下限
+# 4s - 0.5s 安全裕度；R4 该纯报告约束已退场，gate 层是唯一消费方）
+MIN_SHOT_DURATION_SEC = 3.5
 #: S1-3 台词估时余量：TTS 实测语速/停顿与 `_estimate_duration` 的偏差安全垫。
 #: 余量内不报；超出说明本镜时长放不下该台词（Step03 会超窗）。
 S1_SPEECH_DURATION_MARGIN_SEC = 0.5
@@ -1781,10 +1864,9 @@ def _ff_lf_near_duplicate_issues(shot: dict, shot_id) -> list[Issue]:
     clean_ff, clean_lf = _kf_clean_text(ff), _kf_clean_text(lf)
     if min(len(clean_ff), len(clean_lf)) < S1_FF_LF_MIN_CHARS:
         return []
-    # 显式静镜豁免：与 constraints.ff_lf_redundancy（K3）共用同一静态标记源，
-    # 不在这里复制词表；约束层不在本阶段改动范围内，因此只读复用。
-    from step01_script_gen.constraints.ff_lf_redundancy import _STATIC_SHOT_MARKERS
-
+    # 显式静镜豁免：静态镜 FF/LF 相似是正常的，不报冗余（原与
+    # constraints.ff_lf_redundancy（K3）共用同一静态标记源；R4 该纯报告约束
+    # 已退场，词表唯一事实源随迁至本模块）。
     motion = str(shot.get("motion_desc") or "")
     if any(marker in f"{ff}{lf}{motion}" for marker in _STATIC_SHOT_MARKERS):
         return []
@@ -2085,11 +2167,6 @@ def _shot_duration_issues(script: dict) -> list[Issue]:
     except Exception:
         shot_cap = min(float(MAX_SHOT_DURATION), _model_cap) if _model_cap > 0 \
             else float(MAX_SHOT_DURATION)
-    try:
-        from step01_script_gen.constraints.short_shot_merge import MIN_SHOT_DURATION_SEC
-    except Exception:
-        MIN_SHOT_DURATION_SEC = 3.5
-
     issues: list[Issue] = []
     for i, shot in enumerate(shots):
         try:

@@ -592,10 +592,9 @@ def _score_script(script: dict, novel_text: str) -> dict:
     detail_parts.append(f"高潮{climax_n}镜")
 
     # 2) 高潮完整性（满分 15 分）：有结果态 vs 只有起势
+    # R4（2026-12-06 constraints 收敛）：`climax_completeness` 约束（纯报告）
+    # 已退场，这两个判定函数随迁到本模块（scoring 是唯一生产消费方）。
     try:
-        from step01_script_gen.constraints.climax_completeness import (
-            _get_climax_shots, _has_result,
-        )
         cidx = _get_climax_shots(shots)
         climax_complete = bool(cidx) and any(
             _has_result(shots[i]) for i in cidx if i < n
@@ -787,3 +786,79 @@ def _is_retry_degraded(prev: dict, new: dict, novel_text: str,
     return _retry_degrade_reason(
         prev, new, novel_text, climax_rescue=climax_rescue
     ) is not None
+
+
+# ---------------------------------------------------------------------------
+# R4（2026-12-06 constraints 收敛）：高潮完整性判定（自
+# constraints/climax_completeness.py 原样迁入——该纯报告约束已退场，
+# scoring 是唯一生产消费方；词表/阈值不复制第二份）。
+# ---------------------------------------------------------------------------
+from step01_script_gen.climax_words import climax_words_for_gap
+from step01_script_gen.gap_analysis import normalize_core_keywords
+
+# 结果词——表示高潮动作已经完成/有了结局
+_RESULT_WORDS = (
+    # 武斗结果
+    "刺中", "刺进", "刺入", "命中", "砍中", "砍倒", "劈中",
+    "倒地", "倒下", "栽倒", "跌倒", "晕倒", "昏倒",
+    "受伤", "负伤", "流血", "洇红", "洇痕", "暗红", "血痕", "血迹",
+    "血染", "中刀", "中剑", "刀伤", "剑伤", "伤口", "吐血", "喷血",
+    "得手", "得逞", "拿下", "擒住", "绑住",
+    "杀死", "击杀", "毙命", "身亡", "断气",
+    "抽刀", "拔刃", "刃入", "刀入",
+    # 文斗/计谋结果
+    "揭晓", "揭露", "败露", "揭穿", "识破", "认出",
+    "认罪", "招供", "坦白", "跪下", "臣服", "认输",
+    "反转", "逆转", "突变", "异变",
+)
+
+# 高潮启动词——表示冲突开始升级
+_CLIMAX_START_WORDS = (
+    "举刀", "举剑", "举刃", "逼近", "扑向", "冲向", "冲来",
+    "扬起", "举起", "高举", "挥起", "劈下", "刺向",
+    "威胁", "呵斥", "怒喝", "质问", "怒斥", "厉声",
+    "拔出", "抽出", "亮出", "出鞘",
+    "弓上弦", "箭在弦", "瞄准", "对准",
+)
+
+
+def _get_climax_shots(shots):
+    """返回高潮镜索引列表（与 gap_analysis 同一判定逻辑简化版）."""
+    script = {"shots": shots, "meta": {}}
+    try:
+        keywords = climax_words_for_gap(script)
+    except Exception:
+        keywords = []
+
+    if not keywords:
+        keywords = _CLIMAX_START_WORDS
+
+    climax_indices = []
+    for i, shot in enumerate(shots):
+        if not isinstance(shot, dict):
+            continue
+        text = " ".join([
+            str(shot.get("narration_segment", "") or ""),
+            str(shot.get("subtitle", "") or ""),
+            str(shot.get("motion_desc", "") or ""),
+            str(shot.get("main_subject", "") or ""),
+            " ".join(normalize_core_keywords(shot.get("core_keywords", []))),
+        ])
+        if any(kw in text for kw in keywords):
+            climax_indices.append(i)
+    return climax_indices
+
+
+def _has_result(shot):
+    """一镜中是否含结果词."""
+    if not isinstance(shot, dict):
+        return False
+    text = " ".join([
+        str(shot.get("prompt", "") or ""),
+        str(shot.get("ff_desc", "") or ""),
+        str(shot.get("lf_desc", "") or ""),
+        str(shot.get("motion_desc", "") or ""),
+        str(shot.get("narration_segment", "") or ""),
+        str(shot.get("core_keywords", "") or ""),
+    ])
+    return any(w in text for w in _RESULT_WORDS)

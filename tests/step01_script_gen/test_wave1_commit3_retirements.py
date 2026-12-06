@@ -15,9 +15,10 @@
 * `step02a_frame_gen/asset_gen.STYLE_ANCHOR_DEFAULT_PROMPT` —— 原值写死古风自然
   空镜，把单个题材的具体场景当成全库默认。
 
-四条模块文件全部保留（旧 import / tests_local 单测不炸），只移出 `ALL_CONSTRAINTS`。
-本文件守两个不变量：① 名字确实不在链上、模块确实还能 import；
-② 退场后的**承接面**没有跟着断（开场空镜上限仍生效、尺寸数据源仍可用、默认锚点无题材）。
+R4（2026-12-06 constraints 收敛）把四条模块文件一并删除（全仓已无生产 import）。
+本文件守两个不变量：① 名字确实不在链上、模块文件确实已删除（防回潮）；
+② 退场后的**承接面**没有跟着断（开场空镜上限由质量门承接、尺寸数据源仍可用、
+默认锚点无题材）。
 """
 from __future__ import annotations
 
@@ -53,28 +54,28 @@ def test_retired_constraints_are_off_the_chain():
         assert name not in names, f"{name} 仍在 ALL_CONSTRAINTS 里（应已退场）"
 
 
-def test_retired_modules_still_import_cleanly():
-    """模块保留是为了旧 import 与 tests_local 不炸——不是「还能被链跑到」."""
-    from step01_script_gen.constraints import Constraint
+def test_retired_modules_are_removed():
+    """R4（2026-12-06 constraints 收敛）：模块文件随退场一并删除（防回潮）.
 
-    for name, (module_path, cls_name) in RETIRED.items():
-        module = importlib.import_module(module_path)
-        cls = getattr(module, cls_name)
-        assert issubclass(cls, Constraint), f"{cls_name} 已不是 Constraint 子类"
-        assert cls().name == name
-
-
-def test_opening_empty_cap_is_still_on_the_chain():
-    """退的是增/删两侧的报告项，开场空镜上限（有确定性合并）必须还在."""
-    names = {c.name for c in ALL_CONSTRAINTS}
-    assert "opening_empty_shot_cap" in names
+    Wave 1 时文件保留是为了旧 import / tests_local 不炸；R4 确认全仓已无生产
+    import 后连文件删除——本测试反转为「不得重新出现」。
+    """
+    for name, (module_path, _cls) in RETIRED.items():
+        try:
+            importlib.import_module(module_path)
+        except ModuleNotFoundError:
+            continue
+        raise AssertionError(f"{name}（{module_path}）已退场删除，不得重新出现")
 
 
-def test_opening_empty_cap_still_reports_on_a_crowded_opening():
-    """承接面实测：开场三镜两个空镜 → 上限约束仍能给出报告."""
-    from step01_script_gen.constraints.context import ConstraintContext
-    from step01_script_gen.constraints.opening_empty_shot_cap import (
-        OpeningEmptyShotCapConstraint,
+def test_crowded_opening_still_reported_by_the_quality_gate():
+    """承接面实测：开场三镜两个空镜 → 质量门仍给出空镜过多报告.
+
+    原 `opening_empty_shot_cap`（纯报告）退场后，检测唯一归属
+    `quality_issues.opening_empty_shot_issues`（v6.99 起的单一检测源）。
+    """
+    from step01_script_gen.quality_issues import (
+        collect_structured_issues, opening_empty_shot_issues,
     )
 
     shots = [
@@ -88,9 +89,13 @@ def test_opening_empty_cap_still_reports_on_a_crowded_opening():
          "ff_desc": "甲站在门口", "lf_desc": "甲抬头", "motion_desc": "推门",
          "duration_sec": 3.0},
     ]
-    ctx = ConstraintContext.from_script({"shots": shots, "characters": []})
-    repairs = OpeningEmptyShotCapConstraint().apply(ctx)
-    assert repairs, "开场堆叠空镜必须仍被报告"
+    script = {"shots": shots, "hook": None}
+    issues = opening_empty_shot_issues(script)
+    assert issues, "开篇空镜过多必须仍被质量门报告"
+    structured, failed, _ = collect_structured_issues(script, set(), set(),
+        checklist_runner=lambda _: {"results": {}})
+    assert not failed
+    assert any(i.code == "opening_empty_shot_overload" for i in structured)
 
 
 def test_style_anchor_default_prompt_carries_no_genre():

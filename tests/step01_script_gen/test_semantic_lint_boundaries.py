@@ -44,32 +44,8 @@ def test_lexical_miss_remains_visible_for_semantic_review(prompt):
     assert any("23.5" in f and "表演语义复核" in f for f in focus)
 
 
-def test_short_result_does_not_inherit_pre_action_pose():
-    from tests.step01_script_gen.conftest import make_ctx, make_script, make_shot
-    from step01_script_gen.constraints import run_hard_fix
-    shot = make_shot(index=23.5, lf_desc="旅人垂手，女子转身。",
-                     char_layout=[{"name": "旅人", "position": "画左", "facing": "拱手"}])
-    script = make_script([shot])
-    from step01_script_gen.constraints.lf_desc_length import LfDescLengthConstraint
-    before = copy.deepcopy(script)
-    context = make_ctx(script)
-    assert LfDescLengthConstraint().apply(context) == []
-    assert script == before
-    violations = context.drain_violations()
-    assert violations and not violations[-1].repaired
-
-
-def test_blood_on_bystander_does_not_create_a_fatal_wound():
-    from tests.step01_script_gen.conftest import make_script, make_shot
-    from step01_script_gen.constraints import run_hard_fix
-    shot = make_shot(index=23.5, main_subject="旅人",
-                    ff_desc="蓝衣旅人看着指尖的血迹。",
-                    lf_desc="蓝衣旅人仰头呼喊。",
-                    keyframes=[{"t_sec": 1, "desc": "蓝衣旅人指尖暗红血迹"},
-                               {"t_sec": 3, "desc": "蓝衣旅人仰头呼喊"}])
-    script, report = run_hard_fix(make_script([shot]), return_report=True)
-    final = script["shots"][0]
-    assert "白袍" not in final["lf_desc"]
-    assert "心口" not in final["keyframes"][1]["desc"]
-    assert any(v.constraint_name == "kf_blood_monotonic" and not v.repaired
-               for v in report.violations_remaining)
+# R4（2026-12-06 constraints 收敛）：`test_short_result_does_not_inherit_pre_action_pose`
+# 与 `test_blood_on_bystander_does_not_create_a_fatal_wound` 随
+# `lf_desc_length` / `kf_blood_monotonic`（纯报告约束）退场一并移除——
+# 「血迹在旁观者身上不得演变成致命伤」的检测由质量门
+# （`quality_issues._pose_conflicts` / `cross_field_checks`）承接。

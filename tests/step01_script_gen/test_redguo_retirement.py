@@ -53,20 +53,18 @@ def test_redguo_constraint_is_unregistered():
     assert "redguo_scene_char_limit" not in names
 
 
-def test_redguo_constraint_module_still_importable_for_legacy_callers():
-    """文件保留：旧 `import` 不炸，直接实例化仍按原逻辑报 violation."""
-    from step01_script_gen.constraints import RedguoSceneCharLimitConstraint
-    from step01_script_gen.constraints.context import ConstraintContext
+def test_redguo_constraint_module_is_removed():
+    """R4（2026-12-06 constraints 收敛）：模块文件随退场一并删除（防回潮）.
 
-    script = {"shots": [
-        {"index": i, "scene": sc, "main_subject": "",
-         "char_layout": [{"name": f"人物{i}"}]}
-        for i, sc in enumerate(["河岸", "厅堂", "庭院", "街市"], 1)
-    ]}
-    ctx = ConstraintContext.from_script(script)
-    RedguoSceneCharLimitConstraint().apply(ctx)
-    msgs = " ".join(v.message for v in ctx.drain_violations())
-    assert "红果上限 3" in msgs
+    Wave 1 时文件保留是为了旧 import 不炸；R4 确认全仓已无生产 import 后删除。
+    """
+    import importlib
+    try:
+        importlib.import_module("step01_script_gen.constraints.redguo_scene_char_limit")
+    except ModuleNotFoundError:
+        pass
+    else:
+        raise AssertionError("redguo_scene_char_limit 已退场删除，不得重新出现")
 
 
 # ---------------------------------------------------------------------------

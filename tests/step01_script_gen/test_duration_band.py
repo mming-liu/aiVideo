@@ -62,9 +62,6 @@ def test_runtime_consumers_and_prompt_math(tmp_path, band):
         import copy
         from shared.config import duration_band
         from step01_script_gen import main as m, prompts as p, outline as o
-        from step01_script_gen.constraints import apply_constraints
-        from step01_script_gen.constraints.context import ConstraintContext
-        from step01_script_gen.constraints.duration_budget import DurationBudgetConstraint
         from step01_script_gen import plan_feasibility as pf
         band = duration_band()
         def script(total):
@@ -74,13 +71,11 @@ def test_runtime_consumers_and_prompt_math(tmp_path, band):
         observed = []
         for total in (59.98, 59.995, 60, 75, 90, 90.005, 90.02, 113, 120, 120.005, 120.02):
             s = script(total)
-            before = copy.deepcopy(s)
-            report = apply_constraints(ConstraintContext.from_script(s), only=(DurationBudgetConstraint,))
-            assert s == before
+            # R4（2026-12-06 constraints 收敛）：`duration_budget` 纯报告约束已退场，
+            # 时长区间的 blocking 判定唯一归属质量门（duration_budget category）。
             q = m._build_step01_quality_gate(s, "")
-            observed.append({"total": total, "hard": bool(report.violations_remaining),
+            observed.append({"total": total,
                              "quality_duration": "duration_budget" in q["blocking_categories"]})
-            assert {k: v for k, v in s.items() if k != "script_revision"} == before
             assert q["duration_band"] == band
         score = {"total": 100, "climax_complete": True, "quality_checked": True,
                  "integrity_ok": True, "gate_status": "PASS"}
@@ -108,7 +103,6 @@ def test_runtime_consumers_and_prompt_math(tmp_path, band):
     assert result["band"] == band
     assert result["budget"] == [60, band["max"]]
     for row in result["observed"]:
-        assert row["hard"] == (row["total"] > band["max"] + .01)
         assert row["quality_duration"] == (row["total"] < 59.99 or row["total"] > band["max"] + .01)
     assert result["early"] == (band == EXTENDED)
     assert (result["retry"] is None) == (band == EXTENDED)
