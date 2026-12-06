@@ -59,8 +59,9 @@ _PUNCT_CHARS = '，。！？；：、—,!?:;“”"\'‘’（）()「」『』
 
 
 def budget_band() -> tuple:
-    """本集时长预算区间 `(min, max)` —— 唯一事实源在 `validation.py` 的红果标准."""
-    from step01_script_gen.validation import _REDGUO_DURATION_MAX, _REDGUO_DURATION_MIN
+    """本集时长预算区间 `(min, max)` —— 唯一事实源在 `validation_parts.duration_standard` 的红果标准."""
+    from step01_script_gen.validation_parts.duration_standard import (
+        _REDGUO_DURATION_MAX, _REDGUO_DURATION_MIN)
     return float(_REDGUO_DURATION_MIN), float(_REDGUO_DURATION_MAX)
 
 

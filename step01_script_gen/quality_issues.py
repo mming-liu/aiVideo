@@ -87,7 +87,10 @@ def _compute_rule_source_fingerprint() -> str:
     # （关键词表，如 STRONG_INJURY_ANCHORS）。它们直接决定告警与阻塞口径，
     # 此前不在指纹里：**只改判定、不改内容**的改动（例如某条约束改为只降级不写入）
     # 会让旧报告/旧审计被错误地复用。按目录整体纳入，避免以后逐条往清单里补。
-    for _sub in ("constraints", "prompt_semantic"):
+    # R4-2.1（2026-12-06）：validation.py 拆分为 validation_parts/ 后，全部判定
+    # 逻辑搬入该目录——**必须同步纳入闭包**，严禁拆文件导致规则指纹漏覆盖
+    # （`validation.py` 门面本身保留在上方 files 清单里，门面 re-export 表变化也算变更）。
+    for _sub in ("constraints", "prompt_semantic", "validation_parts"):
         _dir = root / _sub
         if _dir.is_dir():
             files.extend(p for p in sorted(_dir.rglob("*.py")) if p.is_file())

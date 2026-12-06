@@ -49,10 +49,10 @@ def _legacy_90s_contract(monkeypatch):
     固定本文件依赖的边界，保持「代码估算优先于计划自报」的判别力；120s 合同由
     duration_budget / outline 的用例覆盖。
     """
-    from step01_script_gen import validation
+    from step01_script_gen.validation_parts import duration_standard
 
-    monkeypatch.setattr(validation, "_REDGUO_DURATION_MIN", 60.0)
-    monkeypatch.setattr(validation, "_REDGUO_DURATION_MAX", 90.0)
+    monkeypatch.setattr(duration_standard, "_REDGUO_DURATION_MIN", 60.0)
+    monkeypatch.setattr(duration_standard, "_REDGUO_DURATION_MAX", 90.0)
 
 
 def _failed_draft_lines() -> list:
