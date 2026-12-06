@@ -420,6 +420,24 @@ def _result_action_issues(shot: dict, shot_id) -> list[Issue]:
     joined = " ".join(missing)
     covered = any(any(w in kf_text for w in group)
                   for group in _RESULT_ACTIONS if any(w in joined for w in group))
+    # 2026-12-06（复核 B）：**显式**成对授权，不依赖 `rule_registry.default_repair_targets`。
+    # 该规则在注册表里写的是 `["motion_desc", "keyframes[*].desc"]`，但
+    #   - `default_repair_targets` 全仓库无人消费（死字段）；
+    #   - 通配形态 `keyframes[*].desc` 过不了 `validate_repair_targets` 的精确下标校验
+    #     （`_is_real_leaf` 只对**模型自己声明**的 `*` 退化为形状校验）。
+    # 后果曾经是：提交点 `repair_targets=None` → 修复轮无法成组 → 这条 blocking
+    # 天然不可修 → 零改善 BLOCK（chapter_001 第 1 章实测）。
+    # 所以这里按**实际下标**逐条给出，能让 `_is_real_leaf` 精确通过：
+    #   - 必填 `motion_desc`（补上缺失的过程段，这条问题的正解）；
+    #   - 本镜已有的每个 `keyframes[i].desc`（结果态与时间线对齐，避免只改一处
+    #     又制造新的自相矛盾）。
+    repair_targets = [{"shot_id": shot_id, "field_path": "motion_desc"}]
+    _kfs = shot.get("keyframes")
+    if isinstance(_kfs, list):
+        for _i, _kf in enumerate(_kfs):
+            if isinstance(_kf, dict) and "desc" in _kf:
+                repair_targets.append(
+                    {"shot_id": shot_id, "field_path": "keyframes.%d.desc" % _i})
     return [Issue(
         code="result_action_support", severity="visual_risk",
         message=("lf 的结果动作「" + "」「".join(missing)
@@ -429,6 +447,7 @@ def _result_action_issues(shot: dict, shot_id) -> list[Issue]:
         shot_id=shot_id, frame_id="lf", entity_id="",
         field_path="motion_desc",
         evidence=" | ".join(missing), repairable=True,
+        repair_targets=repair_targets,
     )]
 
 
