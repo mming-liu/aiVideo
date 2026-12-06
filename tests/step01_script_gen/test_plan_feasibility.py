@@ -216,8 +216,10 @@ def test_below_min_is_logged_on_the_pass_path():
     _h = _H()
     _log.addHandler(_h)
     import step01_script_gen.plan_feasibility as _pf
+    # R4-2.2：_log 唯一属主为 pf_common，消费方调用期解析——patch 属主即可全局生效
+    from step01_script_gen.plan_feasibility_parts import pf_common as _pf_common
     import unittest.mock as _mock
-    with _mock.patch.object(_pf, "_log", lambda: _log):
+    with _mock.patch.object(_pf_common, "_log", lambda: _log):
         _pf.check_plan_before_generation(
             _plan(lines=["嗯"]), novel_text="他嗯了一声。")
     _log.removeHandler(_h)

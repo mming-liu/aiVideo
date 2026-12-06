@@ -24,6 +24,7 @@ if str(_ROOT) not in sys.path:
 
 from step01_script_gen import outline as o                                       # noqa: E402
 from step01_script_gen import plan_feasibility as pf                             # noqa: E402
+from step01_script_gen.plan_feasibility_parts import evaluate_entry as _pf_eval    # noqa: E402  # R4-2.2：内部函数 patch 目标
 
 _CITE1 = "丙把茶壶踢翻了，茶水流了一地。"
 _CITE2 = "丁吓得直发抖。"
@@ -590,7 +591,7 @@ def test_a10_transform_keeps_the_baseline_on_exception(monkeypatch):
         _plan["dialogue_lines"] = [_CITE1]
         _plan["main_events"] = ["半途中断"]
         raise RuntimeError("变换炸了")
-    monkeypatch.setattr(pf, "_drop_unverified", _boom)
+    monkeypatch.setattr(_pf_eval, "_drop_unverified", _boom)
     _tx = pf.apply_plan_transforms(p, _rep, novel_text=_SRC)
     assert _tx["adopted"] is False, _tx
     assert json.dumps(p, ensure_ascii=False, sort_keys=True) == _before, "异常必须保留基线"
@@ -605,7 +606,7 @@ def test_a10_transform_keeps_the_baseline_when_core_fields_move(monkeypatch):
     def _evil(plan, _rep):
         plan["main_events"] = ["被改过的事件"]
         return []
-    monkeypatch.setattr(pf, "_drop_unverified", _evil)
+    monkeypatch.setattr(_pf_eval, "_drop_unverified", _evil)
     _tx = pf.apply_plan_transforms(p, _rep, novel_text=_SRC)
     assert _tx["adopted"] is False and "核心字段" in _tx["notes"][0], _tx
     assert json.dumps(p, ensure_ascii=False, sort_keys=True) == _before
@@ -623,7 +624,7 @@ def test_a10_narration_axis_is_guarded_too(monkeypatch):
         _cand["narration_lines"] = []
         _cand["shot_beats"] = [b.replace("载体：旁白1", "载体：画面") for b in _cand["shot_beats"]]
         return []
-    monkeypatch.setattr(pf, "_drop_unverified", _evil)
+    monkeypatch.setattr(_pf_eval, "_drop_unverified", _evil)
     _tx = pf.apply_plan_transforms(p, _rep, novel_text=_SRC)
     assert _tx["adopted"] is False and "两轴" in _tx["notes"][0], _tx
     assert json.dumps(p, ensure_ascii=False, sort_keys=True) == _before
@@ -674,6 +675,8 @@ def test_a10_purification_inner_exception_reaches_the_boundary(monkeypatch):
     def _half(_plan, _old, _kept):
         _plan["main_events"] = ["半成品"]
         raise RuntimeError("重映射中途炸了")
+    # R4-2.2：本用例驱动 outline_structure 的**门面 call-time import**，patch 落门面；
+    # evaluate_plan 内部路径的用例（下方）patch _pf_eval。
     monkeypatch.setattr(pf, "_remap_dialogue_refs", _half)
     assert o._validate_outline(p, _SRC) is None, "内层异常必须让事务拒收"
     assert json.dumps(p, ensure_ascii=False, sort_keys=True) == _before, "半成品不许写回基线"
@@ -772,12 +775,12 @@ def test_a10_exit_failure_branches_have_the_full_result_shape(tmp_path, monkeypa
     if patch == "drop":
         def _boom(*_a, **_k):
             raise RuntimeError("变换炸了")
-        monkeypatch.setattr(pf, "_drop_unverified", _boom)
+        monkeypatch.setattr(_pf_eval, "_drop_unverified", _boom)
     elif patch == "core":
         def _evil(plan, _rep):
             plan["main_events"] = ["被改过的事件"]
             return []
-        monkeypatch.setattr(pf, "_drop_unverified", _evil)
+        monkeypatch.setattr(_pf_eval, "_drop_unverified", _evil)
     else:
         import step01_script_gen.outline as _o
         monkeypatch.setattr(_o, "plan_acceptance_problems",
@@ -902,7 +905,7 @@ def test_a12_candidate_type_destruction_is_guarded_not_raised(tmp_path, monkeypa
     def _break(plan, _rep):
         plan["required_facts"] = 7                  # 类型破坏：旧写法在这里抛 TypeError
         return []
-    monkeypatch.setattr(pf, "_drop_unverified", _break)
+    monkeypatch.setattr(_pf_eval, "_drop_unverified", _break)
 
     _tx = pf.apply_plan_transforms(p, pf.evaluate_plan(p, novel_text=_SRC), novel_text=_SRC)
     assert set(_tx) >= _SHAPE, sorted(_tx)
@@ -936,7 +939,7 @@ def test_a12_operation_failure_is_recorded_as_an_operation_error(tmp_path, monke
     p = _droppable_plan()
     _before = _baseline(p)
     if patch == "drop":
-        monkeypatch.setattr(pf, "_drop_unverified",
+        monkeypatch.setattr(_pf_eval, "_drop_unverified",
                             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("变换炸了")))
     else:
         monkeypatch.setattr(o, "plan_acceptance_problems",
@@ -1015,7 +1018,7 @@ def test_a12_evidence_is_claimed_archived_and_cleared_by_the_shared_lifecycle(tm
         p = _over_budget_plan()
     else:
         p = _droppable_plan()
-        monkeypatch.setattr(pf, "_drop_unverified",
+        monkeypatch.setattr(_pf_eval, "_drop_unverified",
                             lambda *a, **k: (_ for _ in ()).throw(RuntimeError("炸了")))
 
     with pytest.raises((pf.PlanContractInvalidError, pf.PlanInfeasibleError)):
