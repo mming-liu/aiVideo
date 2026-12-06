@@ -45,13 +45,18 @@ def _shot(motion="0-2秒：甲破水。2-4秒：乙闷哼。4-6秒：丙染血�
 
 # --------------------------------------------------------------- 授权面
 def test_segment_missing_issue_authorizes_the_list_itself():
-    """缺段的列表级授权（2026-09-27 起唯一来源；旧由 `kf_time_window_alignment` 给）."""
+    """缺段的列表级授权（2026-09-27 起唯一来源；旧由 `kf_time_window_alignment` 给）.
+
+    2026-12-06（R1）：视觉面整修**不再收窄**（`allowed_repair_fields` 跳过
+    `_narrow`）——补帧要同时改 kf 的 desc/stage/时刻与各帧布局，把刚放开的面又
+    切回叶子会让补帧再次「结构性不可解」。原断言「叶子路径被列表包含 → 收窄掉」
+    随 `_narrow` 退场而清理，改为锁定「列表 + 叶子并存」。
+    """
     allowed = allowed_repair_fields(
         [], [_Issue("kf_segment_missing", "keyframes")])
     assert "keyframes" in allowed
     assert "frame_layouts.kfs" in allowed
-    # 叶子路径已被列表包含 → 收窄掉，日志/REPAIR FEEDBACK 只列一层
-    assert "keyframes.*.desc" not in allowed
+    assert "keyframes.*.desc" in allowed, sorted(allowed)
 
 
 def test_window_alignment_no_longer_authorizes_the_list_itself():

@@ -326,12 +326,24 @@ def test_applier_rejections_out_is_cleared_per_call():
     assert out2 == [], "合法答卷不得残留上一次的拒收"
 
 
-def test_applier_full_shot_without_identity_proof_is_classified():
+def test_applier_full_shot_desc_rewrite_is_proven_by_frame_times():
+    """R1：整镜回显改写 `keyframes.desc`、`t_sec` 逐点不变 ⇒ 时间戳身份映射
+    证明帧来源 ⇒ 接受（desc/stage 属可改写内容，不再承担来源证明）."""
     bad = copy.deepcopy(_shot())
     bad["keyframes"][1]["desc"] = "改写过的第二段"
     merged, n, rejected, out = _apply([{"shot_id": "5", "shot": bad}])
+    assert n == 1, rejected
+    assert merged["shots"][0]["keyframes"][1]["desc"] == "改写过的第二段"
+    assert out == [], out
+
+
+def test_applier_full_shot_without_identity_proof_is_classified():
+    """时间戳改写后恒等映射与结构推导都建立不了 ⇒ `frame_identity_unproven` 拒收."""
+    bad = copy.deepcopy(_shot())
+    bad["keyframes"][1]["t_sec"] = 3.5
+    merged, n, rejected, out = _apply([{"shot_id": "5", "shot": bad}])
     assert n == 0, rejected
-    assert any(r["code"] in ("frame_identity_unproven",
-                             "protected_field", "pair_shape_invalid")
-               for r in out), out
+    assert any(r["code"] == "frame_identity_unproven" for r in out), out
     assert out[0]["target"] == "shot_5"
+    assert merged == {"hook": None, "fps": 24, "total_duration": 8,
+                      "shots": [_shot()]}, "拒收不得改动基线"

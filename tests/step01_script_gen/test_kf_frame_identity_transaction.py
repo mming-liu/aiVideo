@@ -64,6 +64,9 @@ def _shot(index, n_frames, names):
 
 
 _BASE = {"hook": None, "fps": 24, "total_duration": 16,
+         # R1（2026-12-06）：帧布局的新增/改名角色必须落在**基线名册**里。
+         # 「己」在册 ⇒ 可以合法入画（⑤）；「庚」不在册 ⇒ 仍是越权（②⑥）。
+         "characters": [{"identifier": "己"}],
          "shots": [_shot(5, 2, ["甲", "乙"]), _shot(9, 3, ["丙", "丁", "戊"])]}
 
 
@@ -274,18 +277,18 @@ def test_legal_middle_insert_is_accepted_by_transaction(monkeypatch, tmp_path):
 # ② 真实原帧改写被拒，基线保留
 # ---------------------------------------------------------------------------
 def test_true_original_frame_rewrite_is_rejected(monkeypatch, tmp_path):
-    """插入中间帧 + 改写原 kfs[1] 条目的**受保护**字段 ⇒ 守卫拒收 → **整轮**否决.
+    """插入中间帧 + 把原 kfs[1] 条目改成**基线名册外的角色** ⇒ 守卫拒收 → **整轮**否决.
 
-    反例字段用 `props`：`on_screen` / `support` 自 2026-12-06 起属帧桶联动字段，
-    拿它们做「被偷偷改写」不再构成违例；`name` / `props` 仍是逐字受保护面。
+    2026-12-06（R1）：条目内容（`props` / `pose` / `on_screen`）属视觉面，改写不再
+    构成违例；帧桶剩下的硬不变量是「形状 + 基线名册 + 对齐」。用未在册的「庚」
+    触发拒收（`己` 在册，见 ⑤ 的合法入画反例）。
 
     刻意用单目标：`_offend == picked` 时不适用按目标回退，事务必须整轮否决。
     多目标下「只回退肇事目标、合法目标保留」是另一条既有语义，由下一个用例覆盖。
     """
     item = _insert_frame(5)
     item["updates"] = [{"field_path": "frame_layouts.kfs.1",
-                        "value": [dict(_entry("乙", "被偷偷改写"), props=["刀"]),
-                                  _entry("甲", "姿态1")]}]
+                        "value": [_entry("乙", "被偷偷改写"), _entry("庚", "姿态1")]}]
     h = _TxHarness(
         monkeypatch, tmp_path=tmp_path,
         answers=[_answer(item)],
@@ -295,7 +298,7 @@ def test_true_original_frame_rewrite_is_rejected(monkeypatch, tmp_path):
     rec = h.tx
     assert rec["accepted"] is False, rec
     assert rec.get("origin_reason") == "layout_structure_invalid", rec
-    assert any("字段被改写" in str(v)
+    assert any("基线里没有的角色「庚」" in str(v)
                for v in (rec.get("layout_structural_violations") or [])), rec
     # 基线逐字保留（补帧不得留在稿上，保护字段逐字不变）
     assert len(h.shots()["5"]["keyframes"]) == 2, "被拒轮的补帧不得留在稿上"
@@ -308,8 +311,7 @@ def test_layout_violation_rolls_back_only_offending_target(monkeypatch, tmp_path
     """多目标：布局违例只回退肇事目标，合法补帧目标及其来源映射保留."""
     item = _insert_frame(5)
     item["updates"] = [{"field_path": "frame_layouts.kfs.1",
-                        "value": [dict(_entry("乙", "被偷偷改写"), props=["刀"]),
-                                  _entry("甲", "姿态1")]}]
+                        "value": [_entry("乙", "被偷偷改写"), _entry("庚", "姿态1")]}]
     h = _TxHarness(
         monkeypatch, tmp_path=tmp_path,
         answers=[_answer(item, _insert_frame(9, names=("丙", "丁", "戊")))],
@@ -477,7 +479,7 @@ def test_m01_rollback_is_not_attributed_to_postprocess(monkeypatch, tmp_path):
     item = _insert_frame(5)
     item["updates"] = [
         {"field_path": "frame_layouts.kfs.1",
-         "value": [_entry("乙", "被偷偷改写"), _entry("甲", "姿态1")]}]
+         "value": [_entry("乙", "被偷偷改写"), _entry("庚", "姿态1")]}]
     h = _TxHarness(
         monkeypatch, tmp_path=tmp_path,
         answers=[_answer(item)], issues=[_issue(5)],

@@ -66,9 +66,9 @@ from shared.alias_map import CHARACTER_ALIASES
 from .repair_fields import (
     _canon_entry,
     _entry_name,
-    _frame_target_spelled,
     _layout_frame_lists,
     frame_layout_structural_violations,
+    path_allowed,
     shot_by_target,
 )
 
@@ -380,17 +380,21 @@ def _violation_names_frame(message: str, target: str, locator: str) -> bool:
 
 
 def blocked_frames(before, merged, allowed_by_target: dict, targets: list,
-                   *, frame_mappings=None, revision=None) -> set:
+                   *, frame_mappings=None, revision=None,
+                   prior_names=None) -> set:
     """跑**现有结构守卫**，返回「不得登记效果」的 `(目标, 帧)` 集合（**原坐标**）.
 
     归属不出来的违例 → **整个目标**的帧都不登记（fail-closed：宁可少记一条效果，
     也不把一条没通过守卫的改动记成「已授权效果」）。
     S03：守卫与效果登记消费**同一份**帧映射与同一份基线 revision，避免
     「守卫按位移后坐标放行、效果却按插入前坐标登记」的错位。
+    R1：`prior_names`（前章 handoff 已注册角色名）必须与守卫**同一份**传入，
+    否则名册判据两侧不一致——守卫放行的帧会被效果登记判成违例（或反之）。
     """
     violations = frame_layout_structural_violations(
         before, merged, allowed_by_target, targets,
-        frame_mappings=frame_mappings, revision=revision)
+        frame_mappings=frame_mappings, revision=revision,
+        prior_names=prior_names)
     blocked: set = set()
     unattributable: set = set()
     for tid in targets:
@@ -433,7 +437,7 @@ def _mapped_locator(locator: str, mapping) -> str:
 
 def build_layout_effects(before, merged, allowed_by_target, source_revision,
                          *, round_id: str = "", frame_mappings=None,
-                         revision=None) -> list:
+                         revision=None, prior_names=None) -> list:
     """登记本轮**已授权且已应用**的帧子列表增删（**请求应用事实**）.
 
     Args:
@@ -454,8 +458,8 @@ def build_layout_effects(before, merged, allowed_by_target, source_revision,
         原授权目标；另附 `merged_entries`（证据，供撤销差异逐字比对）。
 
     **只登记**：
-      · 被**逐字点名**成「该帧子列表」的目标（`_frame_target_spelled`——条目叶子、
-        通配、整张 `frame_layouts.kfs` 都不算「点名某一帧」）；
+      · 该帧在**授权面内**（`path_allowed` 前缀语义：整面授权的 `frame_layouts`
+        与逐字点名 `frame_layouts.lf` 同等算「本帧被授权」）；
       · 通过了**现有结构守卫**的增删（未过守卫的帧不登记，见 `blocked_frames`）；
       · 确有增删的帧（内容没变不产生效果）。
 
@@ -469,7 +473,8 @@ def build_layout_effects(before, merged, allowed_by_target, source_revision,
     blocked = blocked_frames(before, merged, allowed_by_target, targets,
                              frame_mappings=frame_mappings,
                              revision=revision if revision is not None
-                             else source_revision)
+                             else source_revision,
+                             prior_names=prior_names)
     _all_maps = frame_mappings if isinstance(frame_mappings, dict) else {}
 
     for tid in targets:
@@ -488,7 +493,10 @@ def build_layout_effects(before, merged, allowed_by_target, source_revision,
         listed_before = _layout_frame_lists(shot_before)
         listed_merged = _layout_frame_lists(shot_merged)
         for locator, entries in listed_before.items():
-            if not _frame_target_spelled(locator, allowed):
+            # R1（2026-12-06）：视觉面整修授权的是**根路径**（`frame_layouts`），
+            # 前缀语义即「本帧被授权」。旧的「逐字点名某一帧」门槛会让整面授权
+            # 下**一帧效果都登记不上**——那等于把「已授权改动」从账本里抹掉。
+            if not path_allowed(locator, allowed):
                 continue
             if (tid, locator) in blocked:
                 continue
@@ -520,9 +528,9 @@ def build_layout_effects(before, merged, allowed_by_target, source_revision,
                     {"name": _entry_name(e), "entry_digest": list_digest([e])}
                     for e in entries if _entry_name(e) in kept_names
                 ],
-                # 原授权目标：只有**被逐字点名的帧**才是这次效果的授权来源
+                # 原授权目标：能解释这条改动的授权来源（含整面授权的根路径）
                 "authorized_targets": [a for a in allowed
-                                       if _frame_target_spelled(locator, [a])],
+                                       if path_allowed(locator, [a])],
                 "merged_entries": [dict(e) if isinstance(e, dict) else e
                                    for e in new],
             }

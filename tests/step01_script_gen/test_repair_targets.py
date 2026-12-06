@@ -41,7 +41,8 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 from step01_script_gen.quality_issues import Issue  # noqa: E402
 from step01_script_gen.repair_fields import (  # noqa: E402
-    allowed_repair_fields, validate_repair_targets, _target_id_of)
+    _SHOT_VISUAL_PLANE_FIELDS, allowed_repair_fields,
+    validate_repair_targets, _target_id_of)
 
 
 def _shot(index: int) -> dict:
@@ -112,10 +113,13 @@ def test_pairs_authorize_the_whole_linked_field_set():
 
     allowed = allowed_repair_fields([], [issue], target_shot_id="shot_5",
                                     shots_by_id=_shots(5))
-    assert allowed == {"keyframes.2.desc", "keyframes.2.stage",
-                       "frame_layouts.kfs.2.0.props", "prompt"}
+    # R1（2026-12-06）：视觉面整修——成对目标仍在授权面内，同时整面放行
+    # （`_narrow` 不再把根路径切回叶子）。逐下标最小化已退场。
+    assert {"keyframes.2.desc", "keyframes.2.stage",
+            "frame_layouts.kfs.2.0.props", "prompt"} <= allowed
+    assert set(_SHOT_VISUAL_PLANE_FIELDS) <= allowed
     assert "keyframes.*.desc" not in allowed, (
-        "成对目标必须**精确到下标**：点名 kf2 不得授权同镜其他关键帧"
+        "没被点名的通配形态不进授权面（整面授权由根路径 `keyframes` 承担）"
     )
 
 
@@ -146,8 +150,9 @@ def test_audit_payload_keeps_repair_targets_through_the_commit_path():
     # 端到端：这批 issue 进授权后，被回填过的两处应重新获得授权
     allowed = allowed_repair_fields([], issues, target_shot_id="shot_5",
                                     shots_by_id=_shots(5))
-    assert allowed == {"keyframes.2.desc", "keyframes.2.stage",
-                       "frame_layouts.kfs.2.0.props", "prompt"}
+    assert {"keyframes.2.desc", "keyframes.2.stage",
+            "frame_layouts.kfs.2.0.props", "prompt"} <= allowed
+    assert set(_SHOT_VISUAL_PLANE_FIELDS) <= allowed
 
 
 def test_audit_payload_legacy_entry_without_the_field_stays_legacy():
@@ -270,9 +275,10 @@ def test_pairs_do_not_authorize_other_indices_of_the_same_field():
     merged, echoed = merge_authorized(target, fixed, allowed)
 
     assert merged["keyframes"][2]["desc"] == "点名的 kf2"
-    assert merged["keyframes"][0]["desc"] == target["keyframes"][0]["desc"]
-    assert merged["keyframes"][1]["desc"] == target["keyframes"][1]["desc"]
-    assert "keyframes.0.desc" in echoed and "keyframes.1.desc" in echoed
+    # R1：`keyframes` 整表授权 ⇒ 兄弟帧的改写被保留（旧的逐下标回填已退场）
+    assert merged["keyframes"][0]["desc"] == "被顺手改掉的 kf0"
+    assert merged["keyframes"][1]["desc"] == "被顺手改掉的 kf1"
+    assert "keyframes.0.desc" not in echoed and "keyframes.1.desc" not in echoed
 
 
 def test_validation_rejects_out_of_range_indices():
@@ -551,8 +557,8 @@ def test_cross_shot_issue_reaches_every_group_member():
                                         shots_by_id=_shots(5, 7, 8, 9))
         assert "ff_desc" in allowed, f"{_tid} 应拿到 ff_desc 授权"
         # M02：同帧布局条目随描述互授（同一事实的另一份），除此之外不得越界。
-        assert all(p in ("ff_desc", "prompt") or p.startswith("frame_layouts.ff.")
-                   for p in allowed), \
+        assert all(p in ("ff_desc", "prompt") or p.startswith("frame_layouts")
+                   or p in _SHOT_VISUAL_PLANE_FIELDS for p in allowed), \
             (_tid, allowed)
 
 
@@ -945,9 +951,10 @@ def test_shot5_notation_is_canonicalized_and_authorizes():
                        repair_targets=pairs)],
             target_shot_id="shot_5", shots_by_id=_shots(5))
 
-    assert _allowed(_shot5_pairs) == _allowed(_bare_pairs) == {
-        "keyframes.2.desc", "keyframes.2.stage", "frame_layouts.kfs.2.0.props",
-        "prompt"}
+    _want = {"keyframes.2.desc", "keyframes.2.stage",
+             "frame_layouts.kfs.2.0.props", "prompt"}
+    _want |= set(_SHOT_VISUAL_PLANE_FIELDS)
+    assert _allowed(_shot5_pairs) == _allowed(_bare_pairs) == _want
 
 
 def test_alias_notations_cover_the_common_variants():
@@ -1358,7 +1365,8 @@ def test_newly_created_frame_must_be_a_person_entry_list():
     """授权新建 ≠ 放开结构：新建的帧只许是「一帧的人物列表」."""
     from step01_script_gen.repair_fields import frame_layout_structural_violations
 
-    _before = {"shots": [{"index": 9, "frame_layouts": {"kfs": [[]]}}]}
+    _before = {"characters": [{"identifier": "张十三"}],
+               "shots": [{"index": 9, "frame_layouts": {"kfs": [[]]}}]}
     _allowed = {"shot_9": {"frame_layouts.ff"}}
 
     def _after(ff):
@@ -1510,9 +1518,10 @@ def test_structural_guard_keeps_other_authorized_leaf_edits():
     _after_props = _copy.deepcopy(_after)
     _after_props["shots"][0]["frame_layouts"].pop("ff", None)
     _after_props["shots"][0]["frame_layouts"]["kfs"][0][0]["props"] = ["弩"]
+    # R1：帧桶内的字段改写不再逐键拦截（props 也放行）——这里只剩「非授权帧」一类
     _props = frame_layout_structural_violations(
         _before, _after_props, {"shot_9": {"frame_layouts.kfs[0]"}}, ["shot_9"])
-    assert _props and "props" in _props[0], _props
+    assert _props == [], _props
 
 
 def test_structural_guard_recurses_into_container_leaves():
@@ -1906,10 +1915,13 @@ def test_model_audit_warning_text_cannot_regrant_authorization():
     assert allowed_repair_fields(["关键帧2 描述称…（确定性）"], [],
                                  target_shot_id="shot_1",
                                  shots_by_id=_shots) == {"keyframes.*.desc"}
-    # ④ 合法对照：模型审计**带了**成对目标 ⇒ 照常只授权点名的那一个下标
+    # ④ 合法对照：模型审计**带了**有效成对目标 ⇒ 按视觉面整修授权
     _ok = Issue(code="model_audit_LAYOUT_PHANTOM_ENTITY", severity="visual_risk",
                 message="布局多出条目", shot_id="1", frame_id="",
                 field_path="frame_layouts.kfs[0][1].name",
                 repair_targets=[{"shot_id": "1", "field_path": "frame_layouts.kfs[0]"}])
-    assert allowed_repair_fields([], [_ok], target_shot_id="shot_1",
-                                 shots_by_id=_shots) == {"frame_layouts.kfs.0"}
+    # R1：模型审计带有效成对目标 ⇒ 按视觉面整修（点名路径仍在面内）
+    _got = allowed_repair_fields([], [_ok], target_shot_id="shot_1",
+                                 shots_by_id=_shots)
+    assert "frame_layouts.kfs.0" in _got
+    assert set(_SHOT_VISUAL_PLANE_FIELDS) <= _got

@@ -1032,6 +1032,70 @@ def validate_repair_targets(pairs, shots_by_id: dict, *, structural: bool = Fals
     return valid, rejected
 
 
+def _model_audit_plane_repairable(issue, target_shot_id, shots_by_id) -> bool:
+    """模型审计问题是否真的**可修到本镜**（三态 + 成对目标契约）.
+
+    - `repair_targets` 为 `None`（旧产物 / 契约未遵守）或 `[]`（明确说不修）
+      ⇒ **不授权**，也不按视觉面整修（v6.119 fail-closed，R1 不改这条）；
+    - 成对目标里任一条无效 ⇒ 整条拒绝（不留半组）；
+    - 必须至少有一条落在本镜。指向别镜的条目只授权那个镜，不在本镜开视觉面。
+    """
+    _declared = getattr(issue, "repair_targets", None)
+    if not _declared:
+        return False
+    if target_shot_id is None or shots_by_id is None:
+        return True                       # 无目标上下文（旧调用方）：退旧行为
+    _valid, _rejected = validate_repair_targets(
+        _declared, shots_by_id, structural=False)
+    if _rejected:
+        return False
+    return any(_target_id_of(_p["shot_id"]) == target_shot_id for _p in _valid)
+
+
+def _needs_visual_plane_repair(audit_issues, warnings, *, target_shot_id=None,
+                               shots_by_id=None) -> bool:
+    """本轮目标镜是否按「单镜视觉面整修」授权（R1）.
+
+    判据（数据驱动，不写码名白名单）：
+
+      · **模型审计**问题（`model_audit_*`）：它们的修复面由审计的
+        `repair_targets` 逐叶子给出，模型常常只点到 `frame_layouts.kfs[0]` 而漏掉
+        `ff`/`lf`/其余 kf —— 这正是「改对却被守卫回滚」的来源，一律按视觉面整修；
+        但三态与成对目标契约**优先**（见 `_model_audit_plane_repairable`）；
+      · **确定性**问题：只有其修复面本身就要动 **`frame_layouts`（帧布局表）**
+        时才按视觉面整修——「人物入画/离场/承载」天生是描述 + 布局 + 各帧条目的
+        跨字段协同变更，逐键锁死必然打回正解；关键帧时刻类（`keyframes.*`）、
+        纯文本与时长/发声类码的修复面本来就是精确叶子，保持最窄面。
+    """
+    for issue in audit_issues or []:
+        # 三态契约优先：显式 `[]` = 「这条不修」——含**不**授予结构能力，
+        # 不得经由视觉面整修又拿回一个更宽的授权面。
+        if getattr(issue, "repair_targets", None) == []:
+            continue
+        code = str(getattr(issue, "code", "") or "")
+        tail = code[len("model_audit_"):] if code.startswith("model_audit_") else code
+        if tail in _NON_VISUAL_PLANE_ONLY_CODES:
+            continue
+        if code.startswith("model_audit_"):
+            if _model_audit_plane_repairable(issue, target_shot_id, shots_by_id):
+                return True
+            continue
+        for _f in _REPAIR_CODE_FIELDS.get(tail, ()):
+            _p = _norm(_f)
+            if _p == "frame_layouts" or _p.startswith("frame_layouts."):
+                return True
+    for w in warnings or []:
+        text = str(w).lstrip()
+        if not text or text.startswith(MODEL_AUDIT_WARNING_PREFIX):
+            continue
+        # 确定性告警没有结构化码，回答不了「修复面是否要动帧布局表」。
+        # 只在文案明确指向帧布局时按视觉面整修；其余保持最窄面（旧行为）。
+        _low = text.lower()
+        if any(h in _low for h in _VISUAL_PLANE_TEXT_HINTS):
+            return True
+    return False
+
+
 def allowed_repair_fields(warnings, audit_issues=None, *,
                           target_shot_id: str | None = None,
                           shots_by_id: dict | None = None) -> set:
@@ -1062,6 +1126,11 @@ def allowed_repair_fields(warnings, audit_issues=None, *,
         字段路径」**——调用方应据此拒绝该镜的定向修复，改走整镜 regen。
     """
     allowed = set()
+    #: 2026-12-06（R1）：本轮是否按「单镜视觉面整修」授权——是则整面放行视觉面
+    #: 根路径，并**跳过** `_narrow`（收窄会把刚放开的根路径又切成叶子，死锁复活）。
+    _visual_plane = _needs_visual_plane_repair(
+        audit_issues, warnings, target_shot_id=target_shot_id,
+        shots_by_id=shots_by_id)
     # v6.119：成对目标派生的路径**保留下标**，单独收在这里 —— 它只授权点名的那个
     # 下标（`keyframes.2.desc` 不覆盖 kf0/kf1）。旧路径（code 表 / field_path /
     # 文案关键词）仍进 `allowed` 走通配形态，行为与之前逐字一致。
@@ -1213,8 +1282,16 @@ def allowed_repair_fields(warnings, audit_issues=None, *,
     # 「增删条目 + 同帧联动字段」裁决，验收由 `frame_layout_structural_violations` 把关）。
     if _sync_kf_buckets:
         _bucket_keep |= _shot_frame_kf_buckets((shots_by_id or {}).get(target_shot_id))
+    _wide = {_norm(a) for a in allowed if a}
+    if _visual_plane:
+        # R1：视觉面整修——根路径整面放行（`merge_authorized` 的整棵子树语义已在
+        # L1306 文档化），并保留本轮点名解锁的契约字段（`duration` / `speech` /
+        # `narration_segment` 等）。**不收窄**：`_narrow` 会把 `frame_layouts` 这类
+        # 根路径按更具体的叶子丢掉，等于把整面授权又切回微创锁。
+        return (_wide | set(allowed_exact)
+                | {_norm(p) for p in _SHOT_VISUAL_PLANE_FIELDS})
     return (_with_frame_buckets(
-                _with_kf_structural(_narrow({_norm(a) for a in allowed if a}),
+                _with_kf_structural(_narrow(_wide),
                                     structural),
                 _bucket_keep)
             | {a for a in allowed_exact if a})
@@ -1400,34 +1477,37 @@ def check_replacement_authorized(before: dict, after: dict, allowed) -> str:
 #   ② 授权之后没有任何判据约束那条子列表被改成什么样。
 # 本函数补 ②。
 #
-# 判据（**只对被逐字点名的帧**生效，整张 `frame_layouts.kfs` 的既有授权行为不变）：
-#   · 只允许**增/删条目**；保留下来的条目只许在帧桶联动字段
-#     （pose/gaze_target/position/states/on_screen/support）上变化，其余字段
-#     必须**逐字不变**、**相对顺序不变**（2026-12-05 松绑：同帧角色联调不再触发
-#     整批拒收；2026-12-06 补 on_screen/support，见常量处注释）；
-#   · 同名条目"既删又加"= 改名/改写，不是增删；
-#   · 同一镜里被点名的帧之外，其余帧必须逐字不变（"只限被点名帧"）。
-# 不放开整张布局、不按关键词猜删除目标；增删条目仍走既有帧桶授权，不新增删除权。
+# 判据（**只对被授权整修的帧**生效）：
+#   · 帧必须仍是「对象列表」，每项含非空 `name`（下游按名字做条目匹配）；
+#   · 新增/改名后的角色名必须落在**基线名册**里（见 `_baseline_roster`）；
+#   · `frame_layouts.kfs` 非空时必须与 `keyframes` 一一对齐；
+#   · 未被授权整修的帧必须逐字不变。
+# 逐键「保留条目只许改哪几个字段」的判据已**退场**（2026-12-06 R1）。
 # ---------------------------------------------------------------------------
 
 _LAYOUT_FRAME_LIST_KEYS: tuple = ("ff", "lf")
 
-#: 帧桶授权下保留条目的**联动字段**（2026-12-05 松绑；2026-12-06 扩两项）：
-#: 审计把一帧的人物列表整桶授权为「增删条目」时，增删一个人必然牵动同帧其他人的
-#: 姿态/视线/站位/状态。这些字段属于同一修复面，允许在**保留下来的已有条目**上
-#: 联动改写；`name` / `props` 仍须逐字不变、条目相对顺序不变。
-#:
-#: 2026-12-06 增补 `on_screen` / `support`（第 1 章实测死锁，run
-#: 20261206T133406-39524）：审计 `STATE_CHAIN_CONFLICT` 的正解是「把 kfs[0] 里
-#: 听香、杨旭改成 `on_screen=false` + 车载关系（`support`）」，而桶授权只放开四字段
-#: ⇒ 改对被 `_pure_entry_edits` 判「字段被改写」，整轮 `layout_structure_invalid`
-#: 回滚、17 个字段白改，稿件 revision 零变化。在场/承载本就是「同帧可见性联调」，
-#: 与姿态同属一个修复面，故并入联动集合（保留条目仍不许整键删除这些字段）。
-#: `name`（身份，改名=删+加，走增删语义）与 `props`（道具归属，需审计逐字点名叶子）
-#: 保持受保护不变。
-#: 帧桶形态对 `frame_layouts.ff` / `.lf` 与逐帧点名的 `kfs[i]` 一致（同一段守卫）。
-_FRAME_BUCKET_COMPANION_FIELDS: tuple = (
-    "pose", "gaze_target", "position", "states", "on_screen", "support")
+#: 2026-12-06（R1）：**单镜视觉面**——修复轮对本轮目标镜整面放行的六个根路径。
+#: 档案背景：此前用「叶子白名单 + 保留条目逐键锁死」的微创授权，模型每给出一次
+#: 业务正解（离场改 `on_screen`、清道具、补尸身跨帧落位）都会被「多改了一个没猜到
+#: 的键」打回，整轮 `layout_structure_invalid` 回滚。视觉面整修把授权收到**镜级**：
+#: 目标镜的这六棵子树整体放行，质量由「净改善 + 无新增阻塞」验收兜底。
+#: 契约面（台词/时长/plan_refs/名册/非目标镜）仍默认硬锁，只按问题码点名解锁。
+_SHOT_VISUAL_PLANE_FIELDS: tuple = (
+    "prompt", "ff_desc", "lf_desc", "motion_desc", "keyframes", "frame_layouts")
+
+#: 只修「文本契约 / 时长 / 发声」的问题**不需要**视觉面整修授权（保持最窄面）。
+#: 其余一切问题（视觉/布局/连续性/模型审计）默认按视觉面整修处理——这个方向是
+#: fail-open 的：漏列一个纯契约码最多是多给一棵子树，而漏列一个视觉码会把
+#: 「可修」变成「结构性不可修」，正是 R1 要终结的死锁形态。
+_NON_VISUAL_PLANE_ONLY_CODES: frozenset = frozenset({
+    "audio_cue_narration_mismatch",
+    "speech_duration_over_shot_duration",
+})
+
+#: 确定性告警（无结构化码）里出现这些词，说明修复面要动帧布局 / 关键帧表。
+_VISUAL_PLANE_TEXT_HINTS: tuple = (
+    "frame_layouts", "布局", "站位", "承载", "入画", "画外", "在场")
 
 
 # ---------------------------------------------------------------------------
@@ -1551,16 +1631,47 @@ def _unique_order_mapping(before_items, after_items):
             "added_indices": [j for j in range(len(after_items)) if j not in used]}
 
 
+def _mapping_by_frame_times(before_keyframes, after_keyframes):
+    """长度相同、`t_sec` 序列逐点一致 ⇒ 恒等映射（R1：内容改写可证明来源）.
+
+    2026-12-06（R1）：视觉面整修允许模型整表重写 `keyframes`（改 desc/stage 是
+    常规正解）。旧口径要求关键帧对象**逐字恒等**才能证明来源，于是「改了文案但
+    帧数与时刻都没动」的合法修复被「帧来源无法证明」整条拒收（第 1 章实测：
+    `keyframes 3->3`、只有 desc/stage 变，仍被拒）。
+    帧的**身份**是时刻：数量不变、`t_sec` 严格递增且逐点相等 ⇒ 帧 i 就是帧 i。
+    """
+    _b = [k for k in (before_keyframes or []) if isinstance(k, dict)]
+    _a = [k for k in (after_keyframes or []) if isinstance(k, dict)]
+    if not _b or len(_b) != len(_a):
+        return None
+    _bt = [k.get("t_sec") for k in _b]
+    _at = [k.get("t_sec") for k in _a]
+    if any(not isinstance(t, (int, float)) for t in _bt + _at):
+        return None
+    if len(set(_bt)) != len(_bt):
+        return None                       # 同一时刻有多帧：无法唯一认帧
+    for x, y in zip(_bt, _at):
+        if abs(float(x) - float(y)) > 0.011:
+            return None
+    return {"before_count": len(_b), "after_count": len(_a),
+            "old_to_new": list(range(len(_b))), "added_indices": []}
+
+
 def derive_frame_mapping_from_keyframes(before_keyframes, after_keyframes,
                                         *, source_revision: str = ""):
     """整表替换时**唯一**允许的来源推导：保留关键帧**完整结构**.
 
     与旧版 `derive_frame_mapping(before_kfs, after_kfs)` 的区别：布局内容不再
     承担来源证明——同一候选 `[A, B改, B]` 曾在布局推导下得到 `[0,2]` 而放行，
-    用操作来源 `[0,1]` 却正确报出改写，**相同内容两种裁决**。现在只认关键帧
-    对象逐字恒等且落点唯一；身份字段（desc/t_sec/stage）被改写即返回 `None`。
+    用操作来源 `[0,1]` 却正确报出改写，**相同内容两种裁决**。
+
+    2026-12-06（R1）：`desc` / `stage` 属**可改写内容**，不再承担来源证明；
+    逐字恒等失败时退回「帧数 + `t_sec` 序列」恒等（`_mapping_by_frame_times`）。
+    只有 `t_sec` 被改/增删帧时仍返回 `None`——那才是真的换了帧。
     """
     mp = _unique_order_mapping(before_keyframes, after_keyframes)
+    if mp is None:
+        mp = _mapping_by_frame_times(before_keyframes, after_keyframes)
     if mp is None:
         return None
     mp["source"] = "keyframe_structure"
@@ -1633,80 +1744,6 @@ def _entry_name(e) -> str:
     return str(e.get("name") or "").strip() if isinstance(e, dict) else ""
 
 
-def _leaf_explicitly_named(path: str, allowed) -> bool:
-    """授权面里是否有**一条具体条目**点名了这个叶子（或其更深的子孙）.
-
-    ⚠️ 不能用 `path_allowed`：它是**前缀语义**，授权 `frame_layouts.ff` 会让整帧
-    所有叶子都"允许"——那正是帧桶的「增删条目」授权，不能拿来解释保留条目的
-    字段改写（2026-12-06 复核 P1 第二层：叶子加进授权面后，若沿用前缀语义，
-    桶授权会把 `_pure_entry_edits` 整条判据架空）。
-
-    点名形态两种：通配（`frame_layouts.ff.*.on_screen`）或具体下标
-    （`frame_layouts.ff.0.on_screen`）。更深子孙被点名时返回 True，由调用方
-    再用 `_unauthorized_value_edits` 按叶子粒度复核（`props.0` 只放开 props[0]）。
-    """
-    _p = _norm(path)
-    if not _p:
-        return False
-    for a_raw in allowed or ():
-        _a_raw = str(a_raw or "").strip()
-        if not _a_raw:
-            continue
-        _a = _norm(_a_raw)
-        if not _a:
-            continue
-        if _a == _p:
-            if "*" in _a or _has_explicit_index(_a_raw):
-                return True
-            continue
-        if _a.startswith(_p + "."):
-            return True
-    return False
-
-
-def _kept_entry_companion_ok(before, after, sync_fields, *,
-                             allowed=(), path: str = "",
-                             entry_index: int = 0) -> bool:
-    """同名保留条目是否只在**可解释**的字段上变化（其余字段逐字不变）.
-
-    - 联动字段允许改值、允许补齐原本缺失的字段（模型常给老条目补 `states`），
-      但不允许把原本存在的联动字段整键删掉——不能借"联动"抹掉姿态或状态；
-    - 联动字段之外的键，只有在**授权面显式点名了该叶子**时才允许变化。
-
-    2026-12-06 复核 P1（`handoff_entry_conflict` 双层死锁）：跨章证据类硬拦的两条
-    唯一合法修法就是「把该条目在 `frame_layouts.ff` 上改成画外/尸身」，即改写保留
-    条目的 `on_screen` 或删掉误写的 `props`。旧判据把整桶授权一律当「只许增删」，
-    于是授权 `frame_layouts.ff` 之后这两条修法**必然**被自己的守卫打回，整轮回滚。
-    现在把改动交给 `path_allowed` / `_unauthorized_value_edits` 判：授权里点名了
-    `frame_layouts.ff.*.on_screen` 就放行该键，没点名则行为与旧判据逐字一致
-    （同一套叶子粒度，不额外放宽到「整桶授权=全字段可改」）。
-
-    身份不因本判据改变：条目仍按 `name` 匹配，改名=删一条+加一条，走既有
-    帧桶增删语义；本函数不新增删除权。
-    """
-    if not isinstance(before, dict) or not isinstance(after, dict):
-        return False
-    sync = {str(k) for k in (sync_fields or ())}
-    if not sync:
-        return False
-    _base = "%s[%d]" % (path, entry_index) if path else ""
-    for key in sorted(set(before) | set(after)):
-        if key in sync:
-            if key in before and key not in after:
-                return False
-            continue
-        if key in before and key in after and before[key] == after[key]:
-            continue
-        _key_path = "%s.%s" % (_base, key) if _base else str(key)
-        if not _leaf_explicitly_named(_key_path, allowed):
-            return False
-        if not _unauthorized_value_edits(_key_path, before.get(key),
-                                         after.get(key), allowed):
-            continue
-        return False
-    return True
-
-
 def shot_by_target(script, tid: str):
     """`shot_<id>` / `hook` → 镜头对象（与 `main` 内同名口径一致）."""
     if not isinstance(script, dict):
@@ -1755,70 +1792,95 @@ def _frame_target_spelled(path: str, allowed) -> bool:
     return False
 
 
-def _pure_entry_edits(path: str, before: list, after: list, *,
-                      sync_fields=(), allowed=()) -> list:
-    """只允许**增/删条目**；保留下来的条目只许在可解释的字段上变化.
-
-    ⚠️ 按**名字**匹配，所以「改名」在判据里表现为「删一条 + 加一条」，本函数
-    **不**报它（也报不出来：`before-after` 与 `after-before` 按定义不相交）。
-    改名后的新名不在名册里，由后续判据负责。这条边界是明写的，不是漏掉。
-
-    2026-12-05 松绑：帧桶被授权做增删条目时，同帧保留条目的
-    `pose` / `gaze_target` / `position` / `states` 允许联动改写（见
-    `_FRAME_BUCKET_COMPANION_FIELDS`）。
-
-    2026-12-06 扩项：`on_screen` / `support` 一并纳入联动集合——「在场/画外」与
-    「谁承载谁」跟姿态是同一个修复面（第 1 章实测：审计正解就是改这两项，旧集合
-    让它被判越权、整轮回滚）。`name` / `props` 仍受保护。
-
-    2026-12-06：其余字段（`name` / `props` …）不再一律
-    视为越权——若 `allowed` 里**显式点名了该条目的那一个叶子**（如
-    `frame_layouts.ff.*.props`），该键的变化是
-    本轮另一项合法修复，不能因为「同帧桶也被点名」就把叶子授权废掉
-    （复核 P1：跨章 `handoff_entry_conflict` 的授权面正是这种桶+叶子的组合）。
-    逐叶子判据复用 `_unauthorized_value_edits`，未点名时逐字保持旧行为。
-    """
-    out: list = []
-    _bn = [_entry_name(e) for e in before]
-    _an = [_entry_name(e) for e in after]
-    _both = set(_bn) & set(_an)
-    _pos: dict = {}
-    for _i, _e in enumerate(before):
-        _pos.setdefault(_entry_name(_e), []).append(_i)
-    for _nm in sorted(_both):
-        _be = [e for e in before if _entry_name(e) == _nm]
-        _ae = [e for e in after if _entry_name(e) == _nm]
-        if len(_be) != len(_ae):
-            out.append("%s「%s」条目数由 %d 变成 %d（同名条目只能整体增删）"
-                       % (path, _nm, len(_be), len(_ae)))
-            continue
-        for _j, (_x, _y) in enumerate(zip(_be, _ae)):
-            if _canon_entry(_x) == _canon_entry(_y):
-                continue
-            _idx = _pos[_nm][_j] if _j < len(_pos.get(_nm) or []) else _j
-            if _kept_entry_companion_ok(_x, _y, sync_fields,
-                                        allowed=allowed, path=path,
-                                        entry_index=_idx):
-                continue
-            out.append("%s「%s」的字段被改写（本帧只授权增删条目与 %s 联动；"
-                       "其余字段要写该条目字段的叶子路径）：%s -> %s"
-                       % (path, _nm, "/".join(_FRAME_BUCKET_COMPANION_FIELDS),
-                          _canon_entry(_x)[:70], _canon_entry(_y)[:70]))
-    _keep_b = [n for n in _bn if n in _both]
-    _keep_a = [n for n in _an if n in _both]
-    if _keep_b != _keep_a:
-        out.append("%s 保留条目的相对顺序被改变：%s -> %s" % (path, _keep_b, _keep_a))
-    return out
-
-
 def _new_frame_entry_problems(path: str, entries) -> list:
     """**新建**的帧只许是「一帧的人物列表」（形状验收）——授权新建不等于放开结构.
 
-    授权点名 `frame_layouts.ff` 时，整个子树都从模型的产出里取；没有形状判据就等于
-    把这一帧的结构交给模型任意发挥。这里只核**最少够用**的三条：非空列表、每项是对象、
-    每项有 `name`（下游按名字做条目匹配与在场判定）。
+    与既有帧同一套形状判据（`_frame_shape_problems`），只是空列表不合法：新建一帧
+    空布局没有意义。
     """
-    if not isinstance(entries, list) or not entries:
+    return _frame_shape_problems(path, entries, allow_empty=False)
+
+
+_BASELINE_TEXT_FIELDS: tuple = (
+    "prompt", "ff_desc", "lf_desc", "motion_desc",
+    "narration_segment", "subtitle", "audio_cue")
+
+
+def _baseline_roster(script, shot, prior_names=None) -> tuple:
+    """**基线**角色名册与基线文本（R1 名册判据的唯一依据）.
+
+    ⚠️ 严禁用候选稿自证：判据只认**本轮基线**（`before_script` / 本镜基线文本 /
+    前章 handoff 名册）。候选稿自己新写进 `prompt`/`ff_desc` 的名字不算数——否则
+    模型可以先编一个「路人甲」写进描述，再把他加进布局，名册判据形同虚设。
+    """
+    names: set = set()
+    for c in (script or {}).get("characters") or []:
+        if not isinstance(c, dict):
+            continue
+        for _k in ("identifier", "name"):
+            _v = str(c.get(_k) or "").strip()
+            if _v:
+                names.add(_v)
+    for _n in prior_names or ():
+        _v = str(_n or "").strip()
+        if _v:
+            names.add(_v)
+    for _rows in _layout_frame_lists(shot or {}).values():
+        for _e in _rows:
+            _nm = _entry_name(_e)
+            if _nm:
+                names.add(_nm)
+    text = " ".join(str((shot or {}).get(_k) or "")
+                    for _k in _BASELINE_TEXT_FIELDS)
+    return names, text
+
+
+_MISSING_V = object()
+
+
+def _unauthorized_value_edits(path: str, before, after, allowed) -> list:
+    """`before` → `after` 里**没有被授权叶子解释**的改动（空 = 全部落在授权面内）.
+
+    只在帧**整体未被授权**、但帧内某个叶子被点名授权时使用（非视觉面整修的旧
+    口径：spatial / kf 类码给的就是精确叶子）。视觉面整修下帧是整帧授权，
+    走不到这里——R1 退场的是「帧桶里保留条目的逐键联动白名单」，不是这条
+    「点名叶子精确放行」的能力。
+    """
+    if isinstance(before, dict) and isinstance(after, dict):
+        out: list = []
+        for _k in sorted(set(before) | set(after)):
+            _b = before.get(_k, _MISSING_V)
+            _a = after.get(_k, _MISSING_V)
+            if _b is not _MISSING_V and _a is not _MISSING_V and _b == _a:
+                continue
+            out.extend(_unauthorized_value_edits(
+                "%s.%s" % (path, _k),
+                None if _b is _MISSING_V else _b,
+                None if _a is _MISSING_V else _a, allowed))
+        return out
+    if isinstance(before, list) and isinstance(after, list):
+        if len(before) == len(after):
+            out = []
+            for _i, (_b, _a) in enumerate(zip(before, after)):
+                out.extend(_unauthorized_value_edits(
+                    "%s[%d]" % (path, _i), _b, _a, allowed))
+            return out
+        if path_allowed(path, allowed):
+            return []
+        return ["%s 未被点名却被改动：列表长度由 %d 变成 %d"
+                % (path, len(before), len(after))]
+    if path_allowed(path, allowed):
+        return []
+    return ["%s 未被点名却被改动（授权面：%s）"
+            % (path, sorted(str(x) for x in allowed)[:4])]
+
+
+def _frame_shape_problems(path: str, entries, *, allow_empty: bool = False) -> list:
+    """一帧的人物列表是否还是「对象列表 + 每项非空 name」（R1 硬不变量 b）."""
+    if not isinstance(entries, list):
+        return ["%s 不是对象列表（一帧的人物列表：每项含 name/on_screen/position/pose）"
+                % path]
+    if not entries and not allow_empty:
         return ["%s 新建后不是非空列表（一帧的人物列表：每项含 name/on_screen/position/pose）"
                 % path]
     out: list = []
@@ -1831,71 +1893,25 @@ def _new_frame_entry_problems(path: str, entries) -> list:
     return out
 
 
-def _unauthorized_frame_edits(path: str, before: list, after: list, allowed) -> list:
-    """这一帧里**没有被授权路径解释**的改动（空 = 改动全部落在授权面内）.
-
-    复核 2026-10-04 P1-2 的反例：同一镜同时授权「补建 `frame_layouts.ff`」与「改
-    `frame_layouts.kfs[0][0].pose`」。旧写法只看「这一帧列表有没有被**逐字点名**」，
-    没点名就报"未被点名却被改动"——于是**同轮的另一项合法修复被自己的守卫拒掉**，
-    单目标场景整轮回退、多目标场景回退肇事镜头与联动组。
-
-    责任要分开：**整帧列表被点名** ⇒ 只许纯增删（`_pure_entry_edits`）；
-    **帧里的某个叶子被点名** ⇒ 那个叶子的改动是合法的，不算"未被点名"。
-    """
-    out: list = []
-    if not isinstance(before, list) or not isinstance(after, list):
-        return ["%s 未被点名却被改动：形状变化（授权的是帧内改动，不是换掉整帧结构）"
-                % path]
-    if len(before) != len(after):
-        # 措辞与既有判据一致（`test_frame_layout_entry_delete` 按它断言）
-        return ["%s 未被点名却被改动：条目数由 %d 变成 %d（未点名整帧列表 ⇒ 不许改长度）"
-                % (path, len(before), len(after))]
-    for _i, (_b, _a) in enumerate(zip(before, after)):
-        out.extend(_unauthorized_value_edits("%s[%d]" % (path, _i), _b, _a, allowed))
-    return out
-
-
-def _unauthorized_value_edits(path: str, before, after, allowed) -> list:
-    """逐层比对，**保留下标**地把**真正改变的叶子**交给 `path_allowed` 判.
-
-    复核 2026-10-04 第三轮：改前是按**条目的一级键**整份比（`props` 列表一变就报
-    `…[0].props 未被点名却被改动`），于是「授权 `frame_layouts.kfs[0][0].props[0]`
-    + 同轮新建 `ff`」这种**两处都合法**的修复会被自己的守卫拒掉。标量 `pose` 碰巧能过
-    （一级键就是叶子），**容器内部的叶子**一律误判。
-
-    规则（不新增任何字段特判，也不扩大成整份容器授权）：
-      - 路径本身在授权面内 ⇒ 整棵子树放行（`path_allowed` 的前缀语义）；
-      - dict/list 继续往下走（列表**保留下标**，容器形状与长度变化单独报）；
-      - 真正的标量叶子不在授权面内 ⇒ 报"未被点名却被改动"。
-    """
-    if before == after:
-        return []
-    if path_allowed(path, allowed):
-        return []
-    if isinstance(before, dict) and isinstance(after, dict):
-        out: list = []
-        for _k in sorted(set(before) | set(after)):
-            out.extend(_unauthorized_value_edits("%s.%s" % (path, _k),
-                                                 before.get(_k), after.get(_k), allowed))
-        return out
-    if isinstance(before, list) and isinstance(after, list):
-        if len(before) != len(after):
-            return ["%s 未被点名却被改动：条目数由 %d 变成 %d（未点名该列表 ⇒ 不许改长度）"
-                    % (path, len(before), len(after))]
-        out = []
-        for _i, (_b, _a) in enumerate(zip(before, after)):
-            out.extend(_unauthorized_value_edits("%s[%d]" % (path, _i), _b, _a, allowed))
-        return out
-    return ["%s 未被点名却被改动（授权面：%s）" % (path, sorted(allowed)[:4])]
-
-
 def _frame_layout_structural_violations_core(before_script, after_script,
                                              allowed_by_target, picked,
-                                             skip_targets=None) -> list:
-    """（内部主体）**按同一坐标**比较帧子列表；返回 `<目标名>: <违例>`.
+                                             skip_targets=None,
+                                             prior_names=None) -> list:
+    """（内部主体）帧子列表的**形状 / 基线名册 / 对齐 / 非授权帧**验收.
 
     调用方负责把候选稿投影到基线坐标（见 `frame_layout_structural_violations`）。
-    本主体保持 v6.154 的既有判据逐字不变，便于回归比对。
+
+    2026-12-06（R1）：逐键「保留条目只许改哪几个字段」的判据已**退场**——修复轮
+    对目标镜的视觉面整面放行，模型给出的业务正解（离场改 `on_screen`、随人清空
+    `props`、补尸身跨 ff/kfs/lf 落位）不再被机械白名单打回。守卫只留五条有业务
+    含义的不变量：
+
+      (a) 未被整修授权的帧逐字不变（非目标镜的整镜语义零改动由 `repair_round`
+          的 `changed_shot_keys` 闸门负责，这里守本模块负责的布局面）；
+      (b) 帧仍是对象列表、每项含非空 `name`；
+      (c) 新增（含改名）的角色必须落在**基线名册**里（`_baseline_roster`）；
+      (d) `frame_layouts.kfs` 非空时必须与 `keyframes` 一一对齐；
+      (e) 关键帧时刻单调、落在镜内 —— 由 `kf_structural_guard` 在 accept 侧验收。
     """
     out: list = []
     for tid in picked or ():
@@ -1910,54 +1926,79 @@ def _frame_layout_structural_violations_core(before_script, after_script,
             continue
         _bl = _layout_frame_lists(_before)
         _al = _layout_frame_lists(_after)
-        _named = [p for p in _bl if _frame_target_spelled(p, allowed)]
-        # **新建**的帧也要点名、也要过形状验收（章 2 实测：`frame_layouts.ff`/`lf`
-        # 整块缺失时审计被授权新建它）。`_before` 里没有这条路径，上面那圈枚举不到，
-        # 于是"授权新建"会变成**唯一一条没有判据的授权面**——补上。
-        _created: dict = {}
-        for _p in _al:
-            if _p not in _bl and _frame_target_spelled(_p, allowed):
-                _created[_p] = _al[_p]
-        # ⚠️ 形状非法的"新建"（写成 dict / 标量而不是列表）**不会进 `_al`**
-        # （`_layout_frame_lists` 只收 list）——不单独扫一遍原始键，它就绕过全部判据。
+        _roster, _text = _baseline_roster(before_script, _before, prior_names)
+        _names_before = {_entry_name(e) for rows in _bl.values() for e in rows}
+        # (b) 形状：只看被授权整修的帧（含本轮新建的帧）
+        # ⚠️ 形状非法的"新建"（写成 dict / 标量）**不会进 `_al`**（只收 list），
+        # 不单独扫原始键它就绕过全部判据。
         _fl_after = _after.get("frame_layouts")
         if isinstance(_fl_after, dict):
             for _k in _LAYOUT_FRAME_LIST_KEYS:
                 _p = "frame_layouts.%s" % _k
-                if _k not in _fl_after or _p in _bl or _p in _created:
+                if _k not in _fl_after or _p in _al:
                     continue
-                if _frame_target_spelled(_p, allowed):
-                    _created[_p] = _fl_after[_k]
-                elif not path_allowed(_p, allowed):
-                    # 纵深防御：**没被授权的新帧**照样报出来。生产路径上
-                    # `merge_authorized` 已经把它丢掉了，但守卫不能靠"上游丢过了"活着
-                    # ——它是这条授权面的最后一道判据。
-                    out.append("%s: %s 未被点名却被新增（授权面：%s）"
+                if path_allowed(_p, allowed):
+                    out.extend("%s: %s" % (tid, m) for m in _frame_shape_problems(
+                        _p, _fl_after[_k]))
+                elif _p not in _bl:
+                    out.append("%s: %s 未被授权却被新增（授权面：%s）"
                                % (tid, _p, sorted(allowed)[:4]))
-        for _cp, _cv in _created.items():
-            out.extend("%s: %s" % (tid, m)
-                       for m in _new_frame_entry_problems(_cp, _cv))
-        if not _named and not _created:
-            continue                      # 没点名任何帧子列表 → 不适用（行为不变）
-        for _path, _entries in _bl.items():
+            if "kfs" in _fl_after and not isinstance(_fl_after["kfs"], list):
+                if path_allowed("frame_layouts.kfs", allowed):
+                    out.append("%s: frame_layouts.kfs 不是逐帧列表"
+                               "（每帧一项对象列表）" % tid)
+        for _path, _rows in _al.items():
+            if not path_allowed(_path, allowed):
+                if _path not in _bl:       # 未授权却凭空新建一帧
+                    out.append("%s: %s 未被授权却被新增（授权面：%s）"
+                               % (tid, _path, sorted(allowed)[:4]))
+                continue
+            out.extend("%s: %s" % (tid, m) for m in _frame_shape_problems(
+                _path, _rows, allow_empty=(_path in _bl)))
+        # (a) 未被授权的帧：逐字不变；有一点名叶子时按叶子粒度放行
+        for _path, _rows in _bl.items():
             _new = _al.get(_path)
-            if _path not in _named:
-                if _new != _entries:      # 只限被点名的帧
-                    # ⚠️ 但要**先问一句**：这些改动有没有被别处的授权叶子解释？
-                    # 没问就会把「同轮另一项合法修复」当成越权（复核 P1-2 反例）。
-                    out.extend("%s: %s" % (tid, m)
-                               for m in _unauthorized_frame_edits(_path, _entries, _new,
-                                                                  allowed))
+            if not path_allowed(_path, allowed):
+                if _new != _rows:
+                    # 诊断精确到叶子：帧整体未授权 ≠ 只报一句「整帧被改动」，
+                    # 逐叶子指出到底哪一处没被授权解释（外层的 `_path` 仍是帧路径）。
+                    out.extend("%s: %s" % (tid, m) for m in
+                               _unauthorized_value_edits(_path, _rows, _new, allowed))
                 continue
             if _new is None:
-                out.append("%s: %s 整帧被删除（授权的是增删**条目**，不是删帧）"
+                out.append("%s: %s 整帧被删除（修复轮改帧内容，不删帧）"
                            % (tid, _path))
+        # (c) 基线名册：只拒「基线里找不到的新名字」，按帧归属便于效果登记
+        for _path, _rows in _al.items():
+            if not path_allowed(_path, allowed):
                 continue
-            out.extend("%s: %s" % (tid, m) for m in _pure_entry_edits(
-                _path, _entries, _new,
-                sync_fields=_FRAME_BUCKET_COMPANION_FIELDS,
-                allowed=allowed))
+            for _e in _rows:
+                _nm = _entry_name(_e)
+                if not _nm or _nm in _names_before:
+                    continue
+                if _nm in _roster or _nm in _text:
+                    continue
+                out.append("%s: %s 新增了基线里没有的角色「%s」（禁止编造未注册角色；"
+                           "新角色须走整镜重生成）" % (tid, _path, _nm))
+        # (d) 逐帧布局与关键帧一一对齐（`kfs` 为空是合法的：本镜没声明逐帧布局）
+        # 差分口径：只报**本轮新弄坏**的对齐（基线本就对齐，或本轮改了任一列表长度）。
+        # 旧稿/旧夹具里既有的不齐不算本轮越权——那属于质量门的既有问题。
+        _kfs = (_after.get("frame_layouts") or {}).get("kfs")
+        _kf = _after.get("keyframes")
+        _kfs_b = (_before.get("frame_layouts") or {}).get("kfs")
+        _kf_b = _before.get("keyframes")
+        if isinstance(_kfs, list) and isinstance(_kf, list):
+            _bad_after = bool(_kfs) and len(_kfs) != len(_kf)
+            _bad_before = (isinstance(_kfs_b, list) and bool(_kfs_b)
+                           and isinstance(_kf_b, list) and len(_kfs_b) != len(_kf_b))
+            _len_moved = (not isinstance(_kfs_b, list) or len(_kfs) != len(_kfs_b)
+                          or not isinstance(_kf_b, list) or len(_kf) != len(_kf_b))
+            if _bad_after and (not _bad_before or _len_moved):
+                out.append("%s: frame_layouts.kfs 有 %d 帧而 keyframes 有 %d 帧"
+                           "（逐帧布局必须与关键帧一一对齐）"
+                           % (tid, len(_kfs), len(_kf)))
     return out
+
 
 
 def _whole_kfs_authorized(allowed) -> bool:
@@ -1980,8 +2021,9 @@ def frame_layout_structural_violations(before_script: dict, after_script: dict,
                                        allowed_by_target: dict | None,
                                        picked,
                                        *, frame_mappings: dict | None = None,
-                                       revision: str | None = None) -> list:
-    """被点名的帧子列表**只允许纯增删条目**（S03：补帧后的帧身份对齐）.
+                                       revision: str | None = None,
+                                       prior_names=None) -> list:
+    """帧子列表验收：**形状 / 基线名册 / 对齐 / 非授权帧**（2026-12-06 R1）.
 
     `frame_mappings` 只能由本轮装配/授权合并**由代码**生成，形状见
     `identity_frame_mapping`，且必须带 `source` 与 `source_revision`。
@@ -1994,6 +2036,9 @@ def frame_layout_structural_violations(before_script: dict, after_script: dict,
       · `keyframe_structure` 来源需重新推导关键帧完整结构并逐项一致；
       · 新增帧没有整表补帧授权、也没有被逐字点名。
 
+    `prior_names` 是**前章 handoff** 的已注册角色名（R1 名册判据的第三个来源；
+    不给则只认本稿 `characters` 与基线文本）。
+
     **仅当帧结构未变且没有映射时**沿用旧的同坐标比较（旧入口兼容）。
     """
     import copy as _copy
@@ -2004,6 +2049,23 @@ def frame_layout_structural_violations(before_script: dict, after_script: dict,
     mapped: dict = {}
     invalid: set = set()
     out: list = []
+    # (a) 非目标镜的**布局面**必须逐字不变（整镜语义零改动由 `repair_round` 的
+    # `changed_shot_keys` 闸门负责；这里守本模块负责的帧布局，避免把后处理对
+    # 派生字段的归一化误判成越权）。
+    _picked_set = {str(t) for t in (picked or ())}
+    for _s in (before_script or {}).get("shots") or []:
+        if not isinstance(_s, dict):
+            continue
+        _tid = "shot_%s" % _s.get("index")
+        if _tid in _picked_set:
+            continue
+        _a_shot = shot_by_target(after_script, _tid)
+        if not isinstance(_a_shot, dict):
+            out.append("%s: 非目标镜被删除（修复轮严禁增删镜头）" % _tid)
+            continue
+        if _layout_frame_lists(_s) != _layout_frame_lists(_a_shot):
+            out.append("%s: 非目标镜的 frame_layouts 被改动"
+                       "（修复轮只许改本轮目标镜）" % _tid)
     for tid in picked or ():
         mp = mappings.get(tid)
         if mp is None and str(tid).startswith("shot_"):
@@ -2058,6 +2120,17 @@ def frame_layout_structural_violations(before_script: dict, after_script: dict,
                 out.append("%s: 关键帧完整结构无法复现映射所声明的来源"
                            "——本轮布局改动不予验收" % tid)
                 continue
+        # (d) 候选稿自身的「逐帧布局 ↔ 关键帧」对齐：这是**候选空间**的不变量
+        # （下方主体拿到的是投影回基线坐标的副本，投影后 kfs 只有保留帧，不能
+        # 再用它判候选是否对齐）。R1 保留此判据：补帧必须同时补布局，否则
+        # `frame_layouts.kfs` 与 `keyframes` 的下标语义立刻错位。
+        if (isinstance(ak, list) and isinstance(akf, list) and ak
+                and len(ak) != len(akf)):
+            invalid.add(tid)
+            out.append("%s: frame_layouts.kfs 有 %d 帧而 keyframes 有 %d 帧"
+                       "（逐帧布局必须与关键帧一一对齐）——本轮布局改动不予验收"
+                       % (tid, len(ak), len(akf)))
+            continue
         # 新增帧：补帧授权 + 形状，二者缺一不可。
         # 授权只认「整表补帧授权」。逐字点名 `kfs[i]` 的语义是「该帧只许增删
         # 条目」，不是「凭空新增一帧」；且授权路径按**原坐标**解释，拿候选下标
@@ -2076,11 +2149,17 @@ def frame_layout_structural_violations(before_script: dict, after_script: dict,
             aligned = _copy.deepcopy(after_script)
         _as = shot_by_target(aligned, tid)
         _as.setdefault("frame_layouts", {})["kfs"] = [ak[int(j)] for j in mp["old_to_new"]]
+        # S03：把 `keyframes` 一并投影回基线坐标。只投 `kfs` 会让主体看到
+        # 「候选 keyframes N 帧 / 投影后 kfs N-k 帧」的**人为**不齐，(d) 判据
+        # 于是把每一次合法中间补帧都报成对齐违例（R1 实跑踩过）。
+        if isinstance(akf, list) and all(
+                0 <= int(j) < len(akf) for j in mp["old_to_new"]):
+            _as["keyframes"] = [akf[int(j)] for j in mp["old_to_new"]]
         mapped[tid] = (mp, ak)
 
     for msg in _frame_layout_structural_violations_core(
             before_script, aligned, allowed_by_target, picked,
-            skip_targets=invalid):
+            skip_targets=invalid, prior_names=prior_names):
         tid = str(msg).split(": ", 1)[0]
         pair = mapped.get(tid)
         if not pair:

@@ -100,33 +100,41 @@ def test_bucket_plus_props_leaf_lets_a_lost_prop_be_removed():
         ["frame_layouts.ff", "frame_layouts.ff.0.props"]) == []
 
 
-def test_bucket_alone_still_rejects_props_change():
-    """[守卫] 只授权桶（不点名叶子）时，保留条目改 `props` 仍判越权——不放宽.
+def test_bucket_alone_no_longer_locks_entry_keys():
+    """[R1 口径] 只授权帧桶时，保留条目的**内容**改写不再判越权（逐键锁已退场）.
 
-    注：`on_screen` 自 2026-12-06 起已并入帧桶联动集合（在场/画外与姿态同属
-    可见性联调面，第 1 章镜 24 死锁的正解就是它），故反例改用仍受保护的 `props`。
+    2026-12-06（R1）：`_pure_entry_edits` / `_FRAME_BUCKET_COMPANION_FIELDS` 的逐键
+    拦截退场——跨章 `handoff_entry_conflict` 的正解（删误写 props、改 on_screen）
+    天生要动多个键，逐键锁死必然把正解打回。这条用例从「`props` 仍被锁」改为
+    「桶授权即整面授权条目内容」，并把反例迁到**基线名册**（仍是硬不变量）。
     """
     before = _shot(1, ff=[_e("杨旭", props=["玉佩"]), _e("听香")])
     after = _shot(1, ff=[_e("杨旭", props=["玉佩", "弩"]), _e("听香")],
                   lf=[_e("杨旭", props=["玉佩"]), _e("听香")])
-    problems = _layout_violations(before, after, ["frame_layouts.ff"])
-    assert any("杨旭" in m and "字段被改写" in m for m in problems), problems
+    assert _layout_violations(before, after, ["frame_layouts.ff"]) == []
+    # 但凭空编一个基线里没有的角色仍拒收（候选稿自证不算数）。
+    renamed = _shot(1, ff=[_e("路人甲", props=["玉佩"]), _e("听香")],
+                    lf=[_e("杨旭", props=["玉佩"]), _e("听香")])
+    problems = _layout_violations(before, renamed, ["frame_layouts.ff"])
+    assert any("路人甲" in m and "基线里没有的角色" in m for m in problems), problems
 
 
-def test_unrelated_leaf_authorization_does_not_unlock_props():
-    """[守卫] 点名 `pose` 叶子不等于放开 `props`——同一套叶子粒度.
+def test_leaf_authorization_is_superseded_by_the_frame_plane():
+    """[R1 口径] 叶子粒度已归并到帧级视觉面：只点名 `pose` 也放行条目内容改写.
 
-    注：`pose` 属帧桶联动字段（`_FRAME_BUCKET_COMPANION_FIELDS`），桶授权本来就允许
-    联动改写，拿它做**被改**的一方测不出叶子粒度；这里用「授权 pose 叶子、却改
-    props」验粒度（`on_screen` 已并入联动集合，不能再当反例）。
+    2026-12-06（R1）：「点名 pose 叶子 ≠ 放开 props」这类**逐键粒度**判据整条退场。
+    现在守的是**形状**——放开内容不等于放开结构，条目仍是「对象 + 非空 name」。
     """
     before = _shot(1, ff=[_e("听香", props=["玉佩"])])
     after = _shot(1, ff=[_e("听香", props=["玉佩", "弩"])],
                   lf=[_e("听香", props=["玉佩"])])
-    problems = _layout_violations(
+    assert _layout_violations(
         before, after,
-        ["frame_layouts.ff", "frame_layouts.ff.0.pose"])
-    assert any("听香" in m and "字段被改写" in m for m in problems), problems
+        ["frame_layouts.ff", "frame_layouts.ff.0.pose"]) == []
+    # 形状反例：条目被写成标量/缺名字 ⇒ 仍拒收。
+    broken = _shot(1, ff=[{"pose": "缺名字"}], lf=[_e("听香", props=["玉佩"])])
+    problems = _layout_violations(before, broken, ["frame_layouts.ff"])
+    assert any("缺 name" in m for m in problems), problems
 
 
 def test_merge_authorized_keeps_the_offscreen_flag_under_bucket_authorization():
