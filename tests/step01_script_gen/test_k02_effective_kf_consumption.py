@@ -159,6 +159,32 @@ def test_resolve_consuming_shots_step02a_per_shot_reference(monkeypatch):
     assert resolved["policies"] == {1: "reference", 2: "first_last"}
 
 
+def test_resolve_consuming_shots_scope_is_applied_before_per_shot_resolution(monkeypatch):
+    """反例：`--shots 1` + 报告只覆盖镜 1 时，不得替镜 2 报错（2026-12-05 复核）.
+
+    `policy_source="step02a"` 的逐镜解析对「报告没覆盖的镜头」是直接抛
+    `ValueError`。若裁剪放在循环之后，整章的镜 2 会先抛错——单镜重抽于是被
+    **根本没跑的镜头**卡死在启动阶段（`only_shot_ids` 就失去了意义）。
+    范围必须在逐镜解析之前生效：跳过 = 不解析 = 不替它报错。
+    """
+    from shared.video_media_plan import resolve_effective_kf_consuming_shots
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    script = _script([_shot(1), _shot(2)])
+    qa_report = {"scope": {"policies": {"1": "reference"}}}  # 只覆盖镜 1
+
+    resolved = resolve_effective_kf_consuming_shots(
+        script, qa_report=qa_report, policy_source="step02a", only_shot_ids={1})
+    assert resolved["shots"] == [1]
+    assert resolved["sources"] == {1: "per_shot_reference"}
+    assert resolved["policies"] == {1: "reference"}
+
+    # 不传范围时仍须硬拒：整章运行不能静默跳过报告未覆盖的镜头
+    with pytest.raises(ValueError, match="缺少 shot 2 的逐镜策略"):
+        resolve_effective_kf_consuming_shots(
+            script, qa_report=qa_report, policy_source="step02a")
+
+
 # ---------------------------------------------------------------------------
 # 2) 门禁：真实入口（Step02a/02b 共用的 verify_step01_commit_manifest）
 # ---------------------------------------------------------------------------

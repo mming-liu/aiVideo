@@ -617,10 +617,11 @@ def resolve_effective_kf_consuming_shots(
         keyframe_shot_ids: 覆盖「是否有中间关键帧素材」的判定集合；缺省按脚本里
             每个单元的 `keyframes` 是否非空判断（Step02a 入口即按**规划**判）。
         only_shot_ids: 本次运行**实际请求**的镜头范围（`--shots` 解析结果）。
-            非 None 时把结果裁剪成交集：单镜重抽只该为这一镜承担 K02 风险，
+            非 None 时结果裁剪成交集：单镜重抽只该为这一镜承担 K02 风险，
             否则「只跑镜 1」会因为整章别处缺策略/缺帧而启动即拒（2026-12-05
-            Wave 1 / Commit 4）。`hook` 属于独立单元，不在 `--shots` 范围内，
-            按同一规则一并裁剪。
+            Wave 1 / Commit 4）。**裁剪在逐镜解析之前生效**——`step02a` 逐镜解析
+            对报告未覆盖的镜头会抛 `ValueError`，先把未请求的镜头跳掉才不会替它
+            报错。`hook` 属于独立单元，不在 `--shots` 范围内，按同一规则一并裁剪。
 
     Returns:
         ``{"shots": [镜头号...], "sources": {镜头号: 来源标签},
@@ -640,7 +641,14 @@ def resolve_effective_kf_consuming_shots(
     sources: dict[int | str, str] = {}
     policies: dict[int | str, str] = {}
     presence = set(keyframe_shot_ids) if keyframe_shot_ids is not None else None
+    # 请求范围必须在**逐镜策略解析之前**生效：`policy_source="step02a"` 的解析对
+    # 报告未覆盖的镜头是**直接抛 ValueError**（不是返回空值/降级），而裁剪若留在
+    # 循环之后，等于「先替本次根本不跑的镜头报错、再把它扔掉」。2026-12-05 复核
+    # 反例：`--shots 1` 且 qa_report 只覆盖镜 1 时，循环到镜 2 就启动即拒。
+    scope = set(only_shot_ids) if only_shot_ids is not None else None
     for sid, unit in iter_frame_units(script):
+        if scope is not None and sid not in scope:
+            continue
         has_kf = (sid in presence) if presence is not None else shot_has_intermediate_keyframes(unit)
         lookup_idx = 0 if sid == "hook" else int(sid) if isinstance(sid, int) else 0
         policy, detail = resolve_shot_media_policy_detail(
@@ -664,11 +672,6 @@ def resolve_effective_kf_consuming_shots(
         elif policy == "auto" and model_consumes:
             consuming.append(sid)
             sources[sid] = "auto_resolved_reference"
-    if only_shot_ids is not None:
-        scope = set(only_shot_ids)
-        consuming = [sid for sid in consuming if sid in scope]
-        sources = {sid: src for sid, src in sources.items() if sid in scope}
-        policies = {sid: pol for sid, pol in policies.items() if sid in scope}
     return {"shots": consuming, "sources": sources, "policies": policies}
 
 
