@@ -106,7 +106,10 @@ def test_char_layout_alone_no_longer_satisfies_the_staging_check():
                      {"name": "乙", "position": "画左", "facing": ""}],
     )
     structured, warnings = _staging(shot)
-    assert any("缺 frame_layouts.ff 站位" in s["message"] for s in structured), warnings
+    # 2026-12-06：文案不再写死「ff」——检测按 ff → kfs → lf 取第一个有在场条目的帧，
+    # 报文跟着实际检查的帧走；这里的要害仍是「只在 char_layout 给站位不算数」。
+    assert any("缺出镜站位" in s["message"] for s in structured), warnings
+    assert all(s["field_path"] == "frame_layouts" for s in structured), structured
 
 
 def test_legacy_shot_without_frame_layouts_still_degrades_gracefully():

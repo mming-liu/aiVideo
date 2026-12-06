@@ -3887,12 +3887,17 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
     4. 多角色同框全挤同一侧、无纵深展开 → 建议套对峙/群像蓝图。
     空镜/单角色不触发（防误报刷屏，同 P1-7 视线门控思路）。
 
-    **站位事实只读 `frame_layouts.ff`**（2026-12-05 Wave 1：`char_layout` 退场）。
-    旧实现读 `char_layout` —— 那是按 `frame_layouts.ff` 派生的兼容视图，下游
-    step02a/02b/03/04 一个字节都不读它；模型不写或与 ff 不同步时这里就报「缺
-    布局」，报出的又是派生字段，修复轮改它等于对着影子修。现在检测器与
-    `vimax_bridge._extract_char_layout` / QC `_expected_persons` 共用同一份 ff
-    出镜表（老章无 frame_layouts 时 frame_spec 内部仍按 char_layout 降级派生）。
+    **站位事实读 `frame_layouts` 的「第一个有在场条目的帧」**（2026-12-05 Wave 1：
+    `char_layout` 退场；2026-12-06 扩到 kfs/lf）。旧实现读 `char_layout` —— 那是
+    按 `frame_layouts.ff` 派生的兼容视图，下游 step02a/02b/03/04 一个字节都不读
+    它；模型不写或与 ff 不同步时这里就报「缺布局」，报出的又是派生字段，修复轮
+    改它等于对着影子修。现在与 `vimax_bridge._extract_char_layout` / QC
+    `_expected_persons` 共用同一份出镜表（老章无 frame_layouts 时 frame_spec
+    内部仍按 char_layout 降级派生）。
+
+    2026-12-06：帧范围按 ff → kfs[0..N] → lf 取第一个有在场条目的帧。只读 ff 会
+    把「首帧空镜、人物中段才入画」的镜头判成缺 ff 站位，而给空帧补站位又必然
+    撞上别的姿态冲突（镜25 实测死锁）；全帧无在场条目 + 文本 ≥2 人才报缺站位。
     """
     from shared.frame_spec import inspect_frame_spec, is_on_screen
 
@@ -3960,9 +3965,26 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
                 f"规则51要求逐帧出镜表给出站位",
                 sid)
             continue
-        # 只看本帧在场条目：on_screen=false 的角色本来就不该有站位数（同
+        # 站位事实落在**本镜第一个有在场条目的帧**上：按 ff → kfs[0..N] → lf 顺序取。
+        # 只读 ff 会把「首帧空镜、人物在中段 kf 或 lf 才入画」的镜头一律判成
+        # 「缺 ff 站位」——模型唯一的出路是给一帧本来无人的画面补站位，而那一笔
+        # 又会造出别的姿态冲突（2026-12-06 实测镜25：补 ff → `pose_conflict` →
+        # 整轮回滚 → 判「零改善」BLOCK，两条规则互斥无解）。
+        # 只看在场条目：on_screen=false 的角色本来就不该有站位（同
         # `derive_char_layout` 跳过非在场项的口径）。
-        layout = [entry for entry in record["entries"] if is_on_screen(entry)]
+        _fl = shot.get("frame_layouts")
+        _kf_rows = _fl.get("kfs") if isinstance(_fl, dict) else None
+        _kf_count = len(_kf_rows) if isinstance(_kf_rows, list) else 0
+        frames: list = [("ff", [e for e in record["entries"] if is_on_screen(e)])]
+        for _i in range(_kf_count):
+            _rec = inspect_frame_spec(shot, "kf", kf_index=_i)
+            frames.append((f"kf{_i}", [e for e in _rec["entries"] if is_on_screen(e)]))
+        _tail = inspect_frame_spec(shot, "last_frame")
+        frames.append(("lf", [e for e in _tail["entries"] if is_on_screen(e)]))
+        layout_frame, layout = next(
+            ((fid, entries) for fid, entries in frames if entries), ("", []))
+        # 报文口径跟实际检查的帧走，不写死 ff。
+        frame_ref = f"frame_layouts.{layout_frame}" if layout_frame else "frame_layouts"
         # 出镜角色探测（文本匹配注册表角色名）：ff/lf/prompt/main_subject
         probe = " ".join(filter(None, [
             shot.get("ff_desc", ""), shot.get("lf_desc", ""),
@@ -3973,8 +3995,9 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
             continue  # 空镜/单角色：无需站位布局
         if not layout and len(onstage) >= 2:
             _emit_staging(
-                f"{label}: 多人同框（{len(onstage)}角色）缺 frame_layouts.ff 站位——"
-                f"规则51要求出镜角色逐一出镜并给画左/画右/前中后站位",
+                f"{label}: 多人同框（{len(onstage)}角色）缺出镜站位——"
+                f"ff / kfs / lf 全帧均无在场条目，规则51要求出镜角色逐一出镜并给"
+                f"画左/画右/前中后站位",
                 sid)
             continue
         names = []
@@ -4000,7 +4023,7 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
             if (name not in known and name not in set(COLLECTIVE_NAMES)
                     and not any(a in probe for a in (name,))):
                 _emit_staging(
-                    f"{label}: frame_layouts.ff 角色「{name}」不在角色注册表内且未在本镜文本出现"
+                    f"{label}: {frame_ref} 角色「{name}」不在角色注册表内且未在本镜文本出现"
                     f"（规则51要求与顶层 characters 一致）",
                     sid)
             if pos and not is_valid_position(pos, shot_location):

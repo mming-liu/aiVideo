@@ -496,13 +496,36 @@ def _state_order_issues(shot: dict, shot_id) -> list[Issue]:
                     gone.add(name)
                     continue
                 if name in gone and any(w in clause for w in ("跃出", "跃起", "冲出", "登船", "跃上", "窜出")):
+                    # `frame_id`（ff/kf0/lf）不是 schema 路径，`validate_repair_targets`
+                    # 必判死路径 ⇒ 这条问题拿不到修复授权（同 S07 对
+                    # `surface_conflict` 的修正）。落到真实描述字段。
+                    _desc_path = _desc_field_path(frame_id) or "prompt"
                     return [Issue(
                         code="state_order_replay", severity="visual_risk",
                         message=f"{name}已退场/入水后，后续帧又重复执行入场动作",
                         shot_id=shot_id, frame_id=frame_id, entity_id=name,
-                        field_path=frame_id, evidence=clause, repairable=True,
+                        field_path=_desc_path, evidence=clause, repairable=True,
+                        repair_targets=[{"shot_id": shot_id,
+                                         "field_path": _desc_path}],
                     )]
     return []
+
+
+# 交互宾语短语：`扶着仰卧的杨旭` / `抱着昏倒的乙` 里的躺卧词说的是**宾语**，
+# 不是本角色自己的姿态。不剥掉就会把「坐/跪 + 扶着一个躺着的人」判成同帧
+# 自相矛盾（2026-12-06 镜25 实测：模型为满足 `multi_person_staging` 补写
+# 「坐于画右扶着仰卧的杨旭」，反手触发 `pose_conflict` → 整轮回滚 → 死锁）。
+# 只剥「动词 + ≤10 字修饰 + 的 + ≤4 字宾语」，要求带「的」是为了不误伤
+# 「抱着膝盖坐在床边」这类没有宾语的自身动作。
+_INTERACTION_OBJECT_RE = re.compile(
+    r"(?:扶着|抱着|抬着|护着|看着|盯着|按着|搀着|搂着|托着|拽着|拉着)"
+    r"[^，。；！？,;]{0,10}?的[\u4e00-\u9fff]{1,4}"
+)
+
+
+def _strip_interaction_objects(pose: str) -> str:
+    """剥掉指向他人状态的交互宾语，只留本角色自己的姿态词."""
+    return _INTERACTION_OBJECT_RE.sub("", pose or "")
 
 
 def _pose_conflicts(shot: dict, shot_id) -> list[Issue]:
@@ -511,7 +534,8 @@ def _pose_conflicts(shot: dict, shot_id) -> list[Issue]:
     if not isinstance(layouts, dict):
         return issues
     sitting = ("坐", "跪", "盘膝", "踞蹲", "蹲")
-    lying = ("仰卧", "躺", "卧", "倒")
+    # 单字「倒」会误伤「倒酒 / 倾倒 / 倒退」，只认明确的倒卧词。
+    lying = ("仰卧", "躺", "卧", "倒地", "倒卧", "昏倒", "跌倒", "栽倒", "歪倒", "卧倒")
     buckets: list[tuple[str, list]] = []
     for key in ("ff", "lf"):
         if isinstance(layouts.get(key), list):
@@ -525,14 +549,20 @@ def _pose_conflicts(shot: dict, shot_id) -> list[Issue]:
         for item in frames:
             if not isinstance(item, dict):
                 continue
-            pose = str(item.get("pose") or "")
-            if any(s in pose for s in sitting) and any(l in pose for l in lying):
+            raw_pose = str(item.get("pose") or "")
+            pose = _strip_interaction_objects(raw_pose)
+            if any(x in pose for x in sitting) and any(l in pose for l in lying):
+                # `frame_layouts.ff.pose` 缺列表下标，`validate_repair_targets` 判死路径；
+                # 用唯一实现 `cross_field_checks._layout_field_path` 出 `.*.pose` /
+                # `kfs.*.*.pose`，并配成对目标。
+                _pose_path = _layout_leaf_path(frame_id, "pose")
                 issues.append(Issue(
                     code="pose_conflict", severity="visual_risk",
                     message=f"{item.get('name','角色')}同帧姿态同时包含坐/跪和躺卧",
                     shot_id=shot_id, frame_id=frame_id,
-                    entity_id=str(item.get("name") or ""), field_path=f"frame_layouts.{frame_id}.pose",
-                    evidence=pose, repairable=True,
+                    entity_id=str(item.get("name") or ""), field_path=_pose_path,
+                    evidence=raw_pose, repairable=True,
+                    repair_targets=[{"shot_id": shot_id, "field_path": _pose_path}],
                 ))
     return issues
 
