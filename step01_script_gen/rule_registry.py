@@ -40,16 +40,12 @@ class RuleConvergenceSpec:
             - "llm_repair": Targeted in repair round via repair_targets
             - "non_repairable": Blocking but no auto path; requires manual revision
             - "advisory_only": Informational; never blocks
-        default_repair_targets: Default field paths to include in repair prompt
-            If empty list, issue receives no structured repair targets.
-            Model may still attempt repair if it appears in repair priority list.
         note: Human-readable justification for the rule (advisory only)
     """
     code: str
     severity: str
     layer: str
     convergence_mode: str
-    default_repair_targets: list[str]
     note: str = ""
 
     def __post_init__(self):
@@ -86,7 +82,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer1",
         convergence_mode="auto_fix",
-        default_repair_targets=[],
         note="Single-window text_span normalized deterministically; legacy check preserved",
     ),
     RuleConvergenceSpec(
@@ -94,7 +89,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer1",
         convergence_mode="auto_fix",
-        default_repair_targets=[],
         note="kf0 & kf2 in scene but kf1 lacks departure → inherit character entry from kf0",
     ),
     RuleConvergenceSpec(
@@ -102,7 +96,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer1",
         convergence_mode="auto_fix",
-        default_repair_targets=[],
         note="Desc says 'dropped prop X', but props field still contains X → auto-remove",
     ),
 
@@ -114,7 +107,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="non_repairable",
-        default_repair_targets=[],
         note="Text encoding or structural defect; deterministic only",
     ),
     RuleConvergenceSpec(
@@ -122,7 +114,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["frame_layouts"],
         # 2026-12-05（Wave 1 / Commit 4）：原标 `non_repairable` 与检测器**直接矛盾**
         # ——`quality_issues._kf_person_layout_issues` 早就 `repairable=True` 并给出
         # 精确到帧的成对目标（`keyframes[i].desc` + `frame_layouts.kfs[i]`），
@@ -139,7 +130,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="non_repairable",
-        default_repair_targets=[],
         note="Narration audio cue missing or misaligned; structural/technical error",
     ),
     RuleConvergenceSpec(
@@ -147,7 +137,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="non_repairable",
-        default_repair_targets=[],
         note="Speech segment duration exceeds shot duration; structural violation",
     ),
     RuleConvergenceSpec(
@@ -155,7 +144,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["ff_desc", "lf_desc", "motion_desc"],
         note="Single character with both closed-eyes & gaze non-null in same clause",
     ),
     RuleConvergenceSpec(
@@ -163,7 +151,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["ff_desc", "lf_desc", "motion_desc"],
         note="Character eye state contradiction (open/closed)",
     ),
     RuleConvergenceSpec(
@@ -171,7 +158,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="unverified",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Eye state conflict but subject ambiguous; informational only",
     ),
     RuleConvergenceSpec(
@@ -179,7 +165,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["ff_desc", "lf_desc", "motion_desc", "frame_layouts"],
         note="Weapon mentioned but no character known to hold it",
     ),
     RuleConvergenceSpec(
@@ -187,7 +172,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["keyframes[*].t_sec", "keyframes[*].desc"],
         note="KF time window mismatch with adjacent frames",
     ),
     RuleConvergenceSpec(
@@ -195,7 +179,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["keyframes[*].t_sec", "keyframes[*].desc"],
         note="KF moment drifts outside shot duration or violates continuity",
     ),
     RuleConvergenceSpec(
@@ -203,7 +186,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["keyframes[*].desc", "temporal_plan.events"],
         note="KF moment outside temporal plan event windows",
     ),
     RuleConvergenceSpec(
@@ -211,7 +193,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["keyframes"],
         note="Redundant or trivial KF descriptions",
     ),
     RuleConvergenceSpec(
@@ -219,7 +200,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["frame_layouts"],
         note="Layout or character staging underspecified",
     ),
     RuleConvergenceSpec(
@@ -227,7 +207,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer3",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="FF description exceeds soft threshold; downgraded to advisory",
     ),
     RuleConvergenceSpec(
@@ -235,7 +214,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer3",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Total prompt would exceed soft budget; downgraded to advisory",
     ),
     RuleConvergenceSpec(
@@ -243,7 +221,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["frame_layouts", "motion_desc"],
         note="Character position relative to boat or prop inconsistent",
     ),
     RuleConvergenceSpec(
@@ -254,7 +231,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         # 2026-12-05（Wave 1）：检测器的正解是补/改**首帧出镜表** `frame_layouts.ff`，
         # 授权面与 `repair_fields._REPAIR_CODE_FIELDS` 同口径指向 `frame_layouts`
         # （派生视图 `char_layout` 已退场，不在授权面内）。
-        default_repair_targets=["frame_layouts", "prompt", "ff_desc", "lf_desc"],
         note="≥3 people same side without depth → hard; 2 people → advisory (unless dispute context)",
     ),
     RuleConvergenceSpec(
@@ -262,7 +238,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["ff_desc", "lf_desc"],
         note="FF and LF descriptions too similar; not alias coverage",
     ),
     RuleConvergenceSpec(
@@ -270,7 +245,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["ff_desc", "lf_desc"],
         note="FF and LF near-duplicate after normalization",
     ),
     RuleConvergenceSpec(
@@ -278,7 +252,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["frame_layouts", "motion_desc", "ff_desc", "lf_desc"],
         note="State or position contradicts prior or next shot",
     ),
     RuleConvergenceSpec(
@@ -286,7 +259,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["ff_desc", "lf_desc", "motion_desc"],
         note="Exited character name appears in visual desc; use negation + generics",
     ),
     RuleConvergenceSpec(
@@ -294,7 +266,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["frame_layouts", "motion_desc"],
         note="Prop usage continuity gap between adjacent shots",
     ),
     RuleConvergenceSpec(
@@ -302,7 +273,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["frame_layouts", "motion_desc"],
         note="Same weapon in left and right hand simultaneously",
     ),
     RuleConvergenceSpec(
@@ -310,7 +280,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Motion mentions time beyond shot duration; informational",
     ),
     RuleConvergenceSpec(
@@ -318,7 +287,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Character state rewinds within same shot; possible intentional reset",
     ),
     RuleConvergenceSpec(
@@ -326,7 +294,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Incompatible body poses detected; may be valid depending on context",
     ),
     RuleConvergenceSpec(
@@ -334,7 +301,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Surface state inconsistency; may resolve with clearer description",
     ),
     RuleConvergenceSpec(
@@ -342,7 +308,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["ff_desc", "lf_desc", "motion_desc"],
         note="Action performed by character no longer on-screen",
     ),
     RuleConvergenceSpec(
@@ -350,7 +315,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["frame_layouts", "motion_desc"],
         note="Weapon state contradicts prior or expected state",
     ),
     RuleConvergenceSpec(
@@ -358,7 +322,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Weapon character holder missing from layout; audit determines if error",
     ),
     RuleConvergenceSpec(
@@ -366,7 +329,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["frame_layouts", "motion_desc"],
         note="Prop dropped but which character released it unclear",
     ),
     RuleConvergenceSpec(
@@ -374,7 +336,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Opening shot lacks establishing camera hooks; informational suggestion",
     ),
     RuleConvergenceSpec(
@@ -382,7 +343,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["keyframes"],
         note="KF time window missing or incomplete relative to shot coverage",
     ),
     RuleConvergenceSpec(
@@ -390,7 +350,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["keyframes[*].t_sec"],
         note="Keyframe lacks explicit time value",
     ),
     RuleConvergenceSpec(
@@ -398,7 +357,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["keyframes[*].t_sec"],
         note="KF time violates strict ordering (must be strictly increasing)",
     ),
     RuleConvergenceSpec(
@@ -406,7 +364,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["keyframes[*].t_sec"],
         note="Adjacent KF times too close together",
     ),
     RuleConvergenceSpec(
@@ -414,7 +371,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["keyframes[*].desc", "temporal_plan.events"],
         note="KF describes redundant event already captured",
     ),
     RuleConvergenceSpec(
@@ -422,7 +378,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["frame_layouts.kfs"],
         note="KF character count differs from base layout without explanation",
     ),
     RuleConvergenceSpec(
@@ -430,7 +385,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["keyframes[*].desc", "frame_layouts.kfs"],
         note="KF description contradicts layout poses or positions",
     ),
     RuleConvergenceSpec(
@@ -438,7 +392,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["frame_layouts", "motion_desc"],
         note="Character state rewinds at shot split boundary; continuity violation",
     ),
     RuleConvergenceSpec(
@@ -446,7 +399,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["ff_desc", "lf_desc"],
         note="Visual descriptions of adjacent shots nearly identical",
     ),
     RuleConvergenceSpec(
@@ -454,7 +406,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Support character ID not registered; may be intentional for minor roles",
     ),
     RuleConvergenceSpec(
@@ -462,7 +413,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Scene object size/scale not specified; may be inferred from context",
     ),
     RuleConvergenceSpec(
@@ -474,7 +424,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         # 等于零授权（`_split_executable_allowed` 整条摘掉）⇒ 硬阻塞修不掉。
         # 可执行面 = 缩短镜头（`duration`，timecode 统一回写 duration_sec）+
         # 精简动作（`motion_desc`）；与 `repair_fields._REPAIR_CODE_FIELDS` 同源。
-        default_repair_targets=["duration", "motion_desc"],
         note="Shot duration exceeds maximum for single shot type; may need split",
     ),
     RuleConvergenceSpec(
@@ -482,7 +431,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["duration_sec", "prompt"],
         note="Shot content exceeds time budget; needs condensing or splitting",
     ),
     RuleConvergenceSpec(
@@ -490,7 +438,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["duration_sec"],
         note="Shot duration below minimum; may need merging or reframing",
     ),
     RuleConvergenceSpec(
@@ -498,7 +445,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="non_repairable",
-        default_repair_targets=[],
         note="Checker raised exception; fail-closed blocking",
     ),
     RuleConvergenceSpec(
@@ -506,7 +452,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["duration_sec"],
         note="Total body duration outside legal band",
     ),
     RuleConvergenceSpec(
@@ -514,7 +459,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="non_repairable",
-        default_repair_targets=[],
         note="Timeline duration vs sum of shot durations mismatch",
     ),
     RuleConvergenceSpec(
@@ -522,7 +466,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="non_repairable",
-        default_repair_targets=[],
         note="Unauthorized time field write detected by semantic barrier",
     ),
     RuleConvergenceSpec(
@@ -530,7 +473,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="non_repairable",
-        default_repair_targets=[],
         note="Unauthorized semantic write detected by semantic barrier",
     ),
     RuleConvergenceSpec(
@@ -538,7 +480,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="non_repairable",
-        default_repair_targets=[],
         note="Timecode start/end span mismatch with duration",
     ),
     RuleConvergenceSpec(
@@ -546,7 +487,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="non_repairable",
-        default_repair_targets=[],
         note="Timeline ordering or coverage invariant violation",
     ),
     RuleConvergenceSpec(
@@ -554,7 +494,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="auto_fix",
-        default_repair_targets=[],
         # 2026-12-05（Wave 1 / Commit 4）：`t_sec<=0` 已有**确定性修复路径**
         # `constraints/kf_start_time_normalize`——按规则 16.4「kf 时刻 = 时段中点」
         # 把非法值改成它本该是的值（第 1 段，跑在任何 KF 时间审计之前）。
@@ -570,7 +509,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="non_repairable",
-        default_repair_targets=[],
         note="Keyframe timestamp outside shot duration",
     ),
     RuleConvergenceSpec(
@@ -578,7 +516,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="non_repairable",
-        default_repair_targets=[],
         note="24-char intra-field duplicate or cross-field verbatim injection",
     ),
     RuleConvergenceSpec(
@@ -586,7 +523,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="hard",
         layer="Layer2",
         convergence_mode="non_repairable",
-        default_repair_targets=[],
         # 2026-12-05（Wave 1 / Commit 4）：**保留** non_repairable，与检测器一致。
         # 规划文档曾把它列为「本可进修复轮」，但 `prop_state_anchor` 的实现与用户
         # 2026-09-25 的裁决写得很明确：原文有释放事实、稿件没写出释放事件，属于
@@ -601,7 +537,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["frame_layouts"],
         note="Prop still listed after release in prior shot",
     ),
     RuleConvergenceSpec(
@@ -609,7 +544,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=[],
         note="Desc claims character exited, but frame_layouts still marks on_screen=true",
     ),
     RuleConvergenceSpec(
@@ -617,7 +551,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=[],
         note="Character present in ff and lf, absent in middle kf without transit",
     ),
     RuleConvergenceSpec(
@@ -625,7 +558,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["lf_desc"],
         note="LF layout pose uses in-progress action without result evidence",
     ),
     RuleConvergenceSpec(
@@ -633,7 +565,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["motion_desc", "keyframes[*].desc"],
         note="LF result action lacks process segment in motion_desc",
     ),
     RuleConvergenceSpec(
@@ -641,7 +572,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=[],
         note="Weapon state asserted in states without weapon in props",
     ),
     RuleConvergenceSpec(
@@ -649,7 +579,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=[],
         note="Pose on boat/deck conflicts with water support",
     ),
     # 2026-12-04 阶段二 D2/D3/D4：三条检测器都自带精确成对的 `repair_targets`
@@ -660,7 +589,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=[],
         note="location/scene points at one physical place while the frame text names another",
     ),
     RuleConvergenceSpec(
@@ -668,7 +596,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=[],
         note="Static subject (esp. fallen/corpse) present in text+kfs but missing from ff/lf",
     ),
     RuleConvergenceSpec(
@@ -676,7 +603,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=[],
         note="Same single-instance prop held by two characters in one frame",
     ),
     RuleConvergenceSpec(
@@ -684,7 +610,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        default_repair_targets=["camera_movement", "motion_desc"],
         note="Contradictory camera movement directives within same shot",
     ),
     RuleConvergenceSpec(
@@ -692,7 +617,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Adjacent shots time-of-day reverses without transition marker",
     ),
     RuleConvergenceSpec(
@@ -700,7 +624,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Adjacent shots daylight/night lighting family conflicts",
     ),
     RuleConvergenceSpec(
@@ -708,7 +631,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Character state breaks between adjacent shots without transition",
     ),
     RuleConvergenceSpec(
@@ -716,7 +638,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Keyframe description jumps to unrelated location",
     ),
     RuleConvergenceSpec(
@@ -724,7 +645,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Keyframe stage=pre with completed-state wording",
     ),
     RuleConvergenceSpec(
@@ -732,7 +652,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Video motion/camera wording leaked into image prompt",
     ),
     RuleConvergenceSpec(
@@ -740,7 +659,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Informational record of sanctioned structural write",
     ),
     RuleConvergenceSpec(
@@ -748,7 +666,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer2",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Prior chapter handoff rule fingerprint differs from current",
     ),
 
@@ -760,7 +677,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="advisory",
         layer="Layer3",
         convergence_mode="advisory_only",
-        default_repair_targets=[],
         note="Potential visual conflict but ambiguous context; for auditor review only",
     ),
     RuleConvergenceSpec(
@@ -771,7 +687,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         # 2026-12-05（S07）：与 `multi_person_staging` 同一类缺陷（两人同侧无纵深），
         # 授权面同样是站位载体 + 与站位说法相关的文本；避免「声明 llm_repair 却零授权
         # ⇒ 硬阻塞永远修不掉」。模型审计版本仍以 repair_targets 成对目标为准。
-        default_repair_targets=["frame_layouts", "prompt", "ff_desc", "lf_desc"],
         note="2 people same side without depth in conflict/argument/power exchange context",
     ),
     RuleConvergenceSpec(
@@ -779,7 +694,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer3",
         convergence_mode="llm_repair",
-        default_repair_targets=["frame_layouts", "prompt", "ff_desc", "lf_desc"],
         note="2 non-intimate same-gender same side without depth",
     ),
     RuleConvergenceSpec(
@@ -787,7 +701,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer3",
         convergence_mode="llm_repair",
-        default_repair_targets=["ff_desc"],
         note="FF prematurely reveals event result; plot spoiler",
     ),
     RuleConvergenceSpec(
@@ -795,7 +708,6 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer3",
         convergence_mode="llm_repair",
-        default_repair_targets=["keyframes[*].desc"],
         note="KF staging contradicts narrative context or character arc",
     ),
 ]
@@ -880,17 +792,6 @@ def non_repairable_codes() -> Set[str]:
     }
 
 
-def default_targets_for(code: str) -> list[str]:
-    """Get default repair target field paths for a rule code.
-
-    Returns:
-        List of field paths (e.g., ["ff_desc", "motion_desc"])
-        Empty list if no default targets or code not found.
-    """
-    spec = by_code(code)
-    return spec.default_repair_targets if spec else []
-
-
 def codes_by_layer(layer: str) -> Set[str]:
     """Return all rule codes in a given execution layer."""
     return {spec.code for spec in _REGISTRY if spec.layer == layer}
@@ -948,5 +849,4 @@ def rule_source_fingerprint() -> str:
         h.update(spec.severity.encode("utf-8"))
         h.update(spec.layer.encode("utf-8"))
         h.update(spec.convergence_mode.encode("utf-8"))
-        h.update("|".join(spec.default_repair_targets).encode("utf-8"))
     return h.hexdigest()[:16]

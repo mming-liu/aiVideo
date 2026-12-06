@@ -142,12 +142,12 @@ def test_repair_authorization_points_at_frame_layouts():
 
 
 def test_rule_registry_no_longer_targets_char_layout():
-    from step01_script_gen.rule_registry import _REGISTRY
-
+    # R3：`default_repair_targets` 死字段退场；该守卫迁移到唯一授权真源。
+    from step01_script_gen.repair_fields import _REPAIR_CODE_FIELDS
     offenders = {
-        spec.code: list(spec.default_repair_targets)
-        for spec in _REGISTRY
-        if any("char_layout" in str(t) for t in spec.default_repair_targets)
+        code: list(paths)
+        for code, paths in _REPAIR_CODE_FIELDS.items()
+        if any("char_layout" in str(t) for t in paths)
     }
     assert offenders == {}, offenders
 
