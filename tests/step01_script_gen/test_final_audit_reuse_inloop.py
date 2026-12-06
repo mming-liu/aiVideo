@@ -139,8 +139,17 @@ def test_adopted_repair_is_audited_again_and_can_commit(chapter, monkeypatch):
 # 3. 请求变了（稿件没变）⇒ 不复用
 # --------------------------------------------------------------------------
 
+# --------------------------------------------------------------------------
+# 3. 请求变了（稿件没变）⇒ 不复用
+# --------------------------------------------------------------------------
+
 def test_changed_audit_request_is_not_reused(chapter, monkeypatch):
-    """稿件逐字未变、但**定向审查项**变了 ⇒ 是另一份请求 ⇒ 必须重新审计."""
+    """稿件逐字未变、但**定向审查项**变了 ⇒ 是另一份请求 ⇒ 必须重新审计.
+
+    R2 守卫：零改动复用（`audit_delta.reuse == "zero_changed"`）只在
+    「稿件未变 **且** 定向项相同」时生效——focus 变化是另一份请求，
+    不得被零改动复用吞掉（否则等于拿旧结论给新请求盖章）。
+    """
     import step01_script_gen.main as m
 
     calls = _fake_audit(monkeypatch, _one_blocking)
@@ -164,6 +173,35 @@ def test_changed_audit_request_is_not_reused(chapter, monkeypatch):
     assert calls["n"] == 2, "请求变了就不得复用（否则等于拿旧结论给新请求盖章）"
     rows = _records(chapter)
     assert [r["reused"] for r in rows] == [False, False]
+    assert summary["status"] == "BLOCK"
+
+
+def test_zero_delta_same_focus_reuses_with_no_llm_call(chapter, monkeypatch):
+    """R2 正例：稿件逐字未变 **且** 定向项相同 ⇒ 第二轮零 LLM 复用上次结论.
+
+    稿未变 + 同 focus → 请求身份逐字相同，通常由 v6.153 的 in_loop memo 命中；
+    `zero_delta` 是 memo/disk 都未命中时的兜底路径。两条路径的共同语义：
+    **第二次终审不得再发 LLM 调用**。
+    """
+    import step01_script_gen.main as m
+
+    calls = _fake_audit(monkeypatch, _one_blocking)
+    repairs = []
+
+    def repair(script, novel_text, **kw):
+        repairs.append(1)
+        st = kw["retry_state"]
+        st.clear()
+        if len(repairs) == 1:
+            st.update(feedback="retry feedback", excluded=["shot_1"])
+        return script                       # 整轮回退：稿件逐字未变
+
+    monkeypatch.setattr(m, "_repair_shot_warnings", repair)
+    _, summary = m._commit_step01_outputs(_script(), "")
+
+    assert calls["n"] == 1, "稿件与定向项都未变 → 第二轮零 LLM 复用"
+    rows = _records(chapter)
+    assert rows[1]["reuse_source"] in ("in_loop", "zero_delta"), rows
     assert summary["status"] == "BLOCK"
 
 

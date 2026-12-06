@@ -629,9 +629,74 @@ def _memoizable_final_audit(audit: "dict | None") -> "dict | None":
     return audit
 
 
+def _is_int(value) -> bool:
+    try:
+        int(value)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
+def _issue_scope_ids(issue: dict) -> set:
+    """一条 issue 的**落点镜集合**（repair_targets 优先，退回 shot_id）."""
+    ids = {str(t.get("shot_id") or "").strip()
+           for t in (issue.get("repair_targets") or []) if isinstance(t, dict)}
+    ids.discard("")
+    if not ids:
+        sid = str(issue.get("shot_id") or "").strip()
+        if sid:
+            ids.add(sid)
+    return ids
+
+
+def _dedupe_issue_key(issue: dict) -> tuple:
+    """issue 去重键：同 (code, 落点镜, 字段) 视为同一问题（新结论为准）."""
+    _t = sorted(_issue_scope_ids(issue))
+    return (str(issue.get("code") or ""), tuple(_t),
+            str(issue.get("field_path") or ""))
+
+
+def _merge_delta_issues(prev_issues: list, new_issues: list,
+                        delta_scope: set) -> tuple[list, dict]:
+    """R2 增量终审的 issue 合并（纯函数）.
+
+    · 旧条目落点**完全在 delta_scope 之外** → 原样保留（本次没有重审那些镜，
+      丢弃 = 假装它们不存在）；
+    · 旧条目落点在 delta_scope **之内（含跨 scope）** → 丢弃，由本次增量结论
+      决定该镜是否仍有问题（避免已修复的问题被旧条目僵尸化）；
+    · 与新条目同 `_dedupe_issue_key` 的旧条目 → 丢弃（新结论为准）。
+    返回 `(merged, diag)`，diag 供 `audit_delta` 诊断字段落盘。
+    """
+    _scope = {str(i) for i in (delta_scope or ())}
+    new_keys = {_dedupe_issue_key(i) for i in new_issues if isinstance(i, dict)}
+    carried: list = []
+    dropped_in_scope = 0
+    dropped_dup = 0
+    for issue in prev_issues or []:
+        if not isinstance(issue, dict):
+            continue
+        ids = _issue_scope_ids(issue)
+        if not ids:
+            # 无落点（全局/结构类）→ 保留，交给确定性门与提交判定处置
+            carried.append(issue)
+            continue
+        if ids & _scope:
+            dropped_in_scope += 1
+            continue
+        if _dedupe_issue_key(issue) in new_keys:
+            dropped_dup += 1
+            continue
+        carried.append(issue)
+    diag = {"carried": len(carried), "dropped_in_scope": dropped_in_scope,
+            "dropped_dup": dropped_dup}
+    return carried + [i for i in new_issues if isinstance(i, dict)], diag
+
+
 def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None", *,
                               model: "str | None" = None, focus: "list | None" = None,
-                              run_id: str = "") -> dict:
+                              run_id: str = "",
+                              delta_scope: "set | None" = None,
+                              prev_audit: "dict | None" = None) -> dict:
     """对**当前不可变对象**跑一次 final semantic audit，返回完整 payload.
 
     契约（总计划 §4.3）：`status / model / error / issues / input_revision /
@@ -714,6 +779,8 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
         deadline_ts=_deadline,
         audit_focus=_focus_now,
         metadata=metadata,
+        # R2：delta_scope 非空 = 增量终审（只送 delta 内镜头的完整 JSON）
+        audit_shot_indices=(set(delta_scope) if delta_scope else None),
     )
     # M04：四项读数分别记（剩余预算 / 审计允许时长 / 服务端等待 / 流式耗时）。
     # 只进 metrics 与日志，**不改 payload 形状**（单次成功产物与历史逐字一致）。
@@ -788,6 +855,34 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
         script, novel_text, plan, _focus_now, model, run_id)
     payload["source_identity"] = _final_audit_source_identity(
         script, novel_text, plan, model)
+    # R2（2026-12-06）：增量终审合并——`prev_audit` 里落点完全在 delta_scope
+    # 之外的旧条目原样保留，delta 内的由本次结论决定；`input_revision` /
+    # `rule_source_fingerprint` / `audit_scope` 等元数据在 `metadata` 里已按
+    # **当前稿**计算，天然是真实的。合并信息进 `audit_delta` 诊断字段
+    # （不参与提交门校验，也不影响 payload 契约必需字段的形状）。
+    if delta_scope and isinstance(prev_audit, dict) \
+            and str(result.status).strip().lower() == "ok":
+        _merged, _delta_diag = _merge_delta_issues(
+            prev_audit.get("issues") or [], payload.get("issues") or [],
+            delta_scope)
+        payload["issues"] = _merged
+        _aliases = {(a or {}).get("identifier"): a
+                    for a in (prev_audit.get("character_aliases") or [])
+                    if isinstance(a, dict)}
+        for a in payload.get("character_aliases") or []:
+            if isinstance(a, dict) and a.get("identifier"):
+                _aliases[a["identifier"]] = a
+        payload["character_aliases"] = list(_aliases.values())
+        payload["audit_delta"] = {
+            "scope": sorted(int(i) for i in delta_scope if _is_int(i)),
+            **_delta_diag,
+        }
+        _mrt._logger.info(
+            "[AUDIT][DELTA] 增量终审合并：scope=%s 保留旧条目 %d 条"
+            "（scope 内丢弃 %d、去重丢弃 %d），新条目 %d 条"
+            % (sorted(delta_scope), _delta_diag["carried"],
+               _delta_diag["dropped_in_scope"], _delta_diag["dropped_dup"],
+               len(payload.get("issues") or []) - _delta_diag["carried"]))
     # S03：影子裁决报告（诊断产物，不参与准入、不改写 payload）
     _write_audit_adjudication(payload, script)
     return payload

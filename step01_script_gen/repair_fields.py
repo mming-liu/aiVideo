@@ -2066,6 +2066,16 @@ def frame_layout_structural_violations(before_script: dict, after_script: dict,
         if _layout_frame_lists(_s) != _layout_frame_lists(_a_shot):
             out.append("%s: 非目标镜的 frame_layouts 被改动"
                        "（修复轮只许改本轮目标镜）" % _tid)
+    # R1.1（2026-12-06）：`hook` 镜不在 `shots` 列表里，同样受 (a) 红线约束——
+    # 未被点名时它的布局面也必须逐字不变（R1.1 复盘边角漏项）。
+    _hook_b = (before_script or {}).get("hook")
+    if isinstance(_hook_b, dict) and "hook" not in _picked_set:
+        _hook_a = (after_script or {}).get("hook")
+        if not isinstance(_hook_a, dict):
+            out.append("hook: 非目标镜被删除（修复轮严禁增删镜头）")
+        elif _layout_frame_lists(_hook_b) != _layout_frame_lists(_hook_a):
+            out.append("hook: 非目标镜的 frame_layouts 被改动"
+                       "（修复轮只许改本轮目标镜）")
     for tid in picked or ():
         mp = mappings.get(tid)
         if mp is None and str(tid).startswith("shot_"):
@@ -2136,6 +2146,10 @@ def frame_layout_structural_violations(before_script: dict, after_script: dict,
         # 条目」，不是「凭空新增一帧」；且授权路径按**原坐标**解释，拿候选下标
         # 去撞会错配到被点名的保留帧上，把越权新增静默放行（本包实测反例）。
         _kfs_authorized = _whole_kfs_authorized(allowed)
+        # R1.1（2026-12-06）：新增帧同样受**基线名册**约束——core 主体拿到的是
+        # 投影回基线坐标的副本（新增帧被丢弃），若这里只查形状不查名册，
+        # 「往补帧里塞基线外角色」会被静默放行（R1.1 复盘实测绕过）。
+        _roster, _roster_text = _baseline_roster(before_script, b, prior_names)
         for _j in mp["added_indices"]:
             j = int(_j)
             path = "frame_layouts.kfs[%d]" % j
@@ -2145,6 +2159,12 @@ def frame_layout_structural_violations(before_script: dict, after_script: dict,
                            "该帧增删条目）" % (tid, path))
             out.extend("%s: %s" % (tid, m)
                        for m in _new_frame_entry_problems(path, ak[j]))
+            for _e in (ak[j] if isinstance(ak[j], list) else []):
+                _nm = _entry_name(_e)
+                if not _nm or _nm in _roster or _nm in _roster_text:
+                    continue
+                out.append("%s: %s 新增了基线里没有的角色「%s」（禁止编造未注册角色；"
+                           "新角色须走整镜重生成）" % (tid, path, _nm))
         if aligned is after_script:
             aligned = _copy.deepcopy(after_script)
         _as = shot_by_target(aligned, tid)

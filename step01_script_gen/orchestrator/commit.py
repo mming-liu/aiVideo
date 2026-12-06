@@ -50,6 +50,52 @@ def _write_blocked_manifest(revision: str, *, run_id: str, detail: str,
         _mrt._logger.warn(f"[COMMIT] BLOCK manifest 写入失败（不影响结论）: {exc}")
 
 
+def _delta_reaudit_scope(script: dict, prev_script: "dict | None",
+                         *, cap_ratio: float = 0.4) -> "set | None":
+    """R2（2026-12-06）增量终审的**范围决策**（纯函数）.
+
+    返回：
+      · 空集合   → 稿件与上次终审逐字未变（hook 也在内）→ 零 LLM 复用结论；
+      · 非空集合 → delta_scope（改动镜 ∪ 邻镜，覆盖跨镜连戏，限定合法镜号）；
+      · `None`   → 回退**全章**终审（`hook` 变化、改动含非镜号目标、或
+        delta 超过全章 `cap_ratio`——增量视图覆盖不到时宁可慢不可漏）。
+    """
+    if not isinstance(prev_script, dict) or not isinstance(script, dict):
+        return None
+    changed = _mfa._changed_shot_ids(script, prev_script)
+    _hook_changed = (
+        _mfa._shot_semantic_digest(script.get("hook") or {})
+        != _mfa._shot_semantic_digest(prev_script.get("hook") or {}))
+    if not changed and not _hook_changed:
+        return set()
+    if _hook_changed:
+        return None                      # hook 是全章上下文 → 全章
+    legal = set()
+    for _s in script.get("shots") or []:
+        if isinstance(_s, dict):
+            try:
+                legal.add(int(_s.get("index")))
+            except (TypeError, ValueError):
+                pass
+    scope: "set | None" = set()
+    for _sid in changed:
+        try:
+            _n0 = int(_sid)
+        except (TypeError, ValueError):
+            return None                  # 非镜号目标（防御）→ 全章
+        if scope is None:
+            break
+        scope.add(_n0)
+        scope.update(i for i in (_n0 - 1, _n0 + 1) if i in legal)
+    if not scope:
+        return None
+    n = len(legal)
+    cap = max(1, -(-int(n * cap_ratio * 10) // 10)) if n else 0
+    if not n or len(scope) > cap:
+        return None                      # delta 面过大 → 增量省不了多少，全章
+    return scope
+
+
 # ---------------------------------------------------------------------------
 # A2（G1）：跨轮未闭合问题追踪 —— 逐条绑定**首报**基线快照
 # ---------------------------------------------------------------------------
@@ -556,6 +602,13 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     # 定向项变了、规则/提示版本变了、档位或通道变了，身份都会变 ⇒ 自然重审。
     # **失败**的审计不进 memo（失败不能冒充可复用结论）。
     _audit_memo: dict = {}
+    # R2（2026-12-06）：增量终审——缓存「最后一次真实终审（全章或增量）的稿件
+    # 与完整结论」。修复轮每轮只改 1-2 镜却整章重跑 LLM 终审（~180s/轮）是
+    # 25 分钟 BLOCK 主因之一；R2 起第 2 轮起按 `_changed_shot_ids` 送审
+    # delta（改动镜 ∪ 邻镜），0 改动零 LLM 直接复用，>40% 回退全章。
+    _prev_full_audit: "dict | None" = None
+    _prev_full_script: "dict | None" = None
+    _prev_full_focus: list = []
     # T2（2026-11-18）：strict 预审门的「healed」修复稿由**调用方显式决定**是否
     # 消费。这里只允许每轮提交消费一次，避免自愈→送审→又自愈的循环。
     _pre_audit_heal_used = False
@@ -587,9 +640,30 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     "[COMMIT] 复用已有 final audit（revision + 规则指纹 + scope 全同且为 ok）"
                 )
             else:
-                audit = _mfa._run_final_semantic_audit(
-                    script, novel_text, plan, model=audit_model,
-                    focus=_audit_focus_now, run_id=run_id)
+                # R2（2026-12-06）：增量终审决策（memo/disk 都未命中才走到这里）。
+                # `_delta_reaudit_scope`：空集 = 零改动零 LLM 复用；非空 = 增量
+                # 送审 delta；None = 回退全章（hook 变化 / 面过大）。
+                _delta_scope = _delta_reaudit_scope(script, _prev_full_script)
+                _delta_prev = (_prev_full_audit if _delta_scope else None)
+                if _delta_scope is not None and not _delta_scope \
+                        and _prev_full_audit is not None \
+                        and sorted(_audit_focus_now or []) == sorted(_prev_full_focus):
+                    audit = {**_prev_full_audit,
+                             "created_at": _mrt._step01_now(),
+                             "audit_delta": {"scope": [],
+                                             "reuse": "zero_changed"}}
+                    _reuse_source = "zero_delta"
+                    _audit_reused = True
+                    _mrt._logger.info(
+                        "[COMMIT][DELTA] 稿件与上次终审逐字未变 → 零 LLM 复用结论"
+                        "（上次 %s，%d 条 issue）"
+                        % (str(_prev_full_audit.get("created_at") or ""),
+                           len(_prev_full_audit.get("issues") or [])))
+                else:
+                    audit = _mfa._run_final_semantic_audit(
+                        script, novel_text, plan, model=audit_model,
+                        focus=_audit_focus_now, run_id=run_id,
+                        delta_scope=_delta_scope, prev_audit=_delta_prev)
                 # T2（2026-11-18）：strict 预审门报告 `healed` 时，修复稿只是
                 # **建议**——由这里显式决定是否消费到本轮内存稿。消费后必须重算
                 # 质量门/定向项/审计身份再送审，避免拿旧身份复用或错配 CP3。
@@ -641,6 +715,14 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 _memo = _mfa._memoizable_final_audit(audit)
                 if _memo is not None:
                     _audit_memo[_audit_identity] = _memo
+                    # R2：真实跑完（全章或增量合并）的结论即「完整 issue 集」，
+                    # 作为下一次增量决策的 prev（增量链式：合并后 payload 覆盖
+                    # 全部镜头的当前结论）。
+                    _prev_full_audit = _memo
+                    _prev_full_script = copy.deepcopy(script)
+                    # R2：prev 缓存必须连同**定向项**一起记——稿未变但 focus 变了
+                    # 是另一份请求（v6.153），零改动复用不得吞掉这条语义。
+                    _prev_full_focus = list(_audit_focus_now or [])
         if _reuse_source == "in_loop":
             summary["reused_audit"] = True
             _mrt._logger.info(
