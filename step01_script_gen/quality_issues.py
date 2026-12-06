@@ -90,7 +90,11 @@ def _compute_rule_source_fingerprint() -> str:
     # R4-2.1（2026-12-06）：validation.py 拆分为 validation_parts/ 后，全部判定
     # 逻辑搬入该目录——**必须同步纳入闭包**，严禁拆文件导致规则指纹漏覆盖
     # （`validation.py` 门面本身保留在上方 files 清单里，门面 re-export 表变化也算变更）。
-    for _sub in ("constraints", "prompt_semantic", "validation_parts"):
+    # R4-2.2/R4-2.3：plan_feasibility.py / outline.py 拆入 plan_feasibility_parts/、
+    # outline_parts/，同理纳入；对应门面（plan_feasibility.py / outline.py）已在
+    # 上方 files 清单里。
+    for _sub in ("constraints", "prompt_semantic", "validation_parts",
+                 "plan_feasibility_parts", "outline_parts"):
         _dir = root / _sub
         if _dir.is_dir():
             files.extend(p for p in sorted(_dir.rglob("*.py")) if p.is_file())

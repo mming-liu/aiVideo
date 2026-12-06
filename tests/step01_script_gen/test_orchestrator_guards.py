@@ -33,7 +33,11 @@ _ORCH = _ROOT / "step01_script_gen" / "orchestrator"
 _MAIN = _ROOT / "step01_script_gen" / "main.py"
 _MAIN_MAX_LINES = 1500
 _PRE_SPLIT_UNUSED = 15        # 拆分前 main.py 的 F401 + F811（tools/ruff_baseline.json @ 75dbdc5）
-_ALLOWED_IMPORTERS_PREFIX = ("step01_script_gen/orchestrator/", "tests/")
+_ALLOWED_IMPORTERS_PREFIX = ("step01_script_gen/orchestrator/", "tests/",
+                             # R4-2.3：outline.py 拆入 outline_parts/，中段 orchestrator
+                             # 依赖（outline_structure/outline_ops/outline_feedback）随块
+                             # 搬入该目录——继承 outline.py 的白名单资格。
+                             "step01_script_gen/outline_parts/")
 _ALLOWED_IMPORTERS = {"step01_script_gen/main.py", "step01_script_gen/outline.py",
                       "tools/split_step01_main.py"}
 _SCAN_DIRS = ("step01_script_gen", "shared", "step02a_frame_gen", "step02b_video_gen",
