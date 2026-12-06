@@ -206,7 +206,6 @@ def test_step02b_entry_passes_the_shot_scope(monkeypatch):
 def test_kf_person_missing_in_layout_is_repairable():
     spec = rule_registry.by_code("kf_person_missing_in_layout")
     assert spec.convergence_mode == "llm_repair"
-    assert spec.default_repair_targets == ["frame_layouts"]
     assert "kf_person_missing_in_layout" in rule_registry.repair_priority_categories()
     assert "kf_person_missing_in_layout" not in rule_registry.non_repairable_codes()
 
@@ -223,7 +222,6 @@ def test_kf_at_shot_start_is_auto_fix():
 def test_prop_release_missing_stays_non_repairable_with_its_reason():
     spec = rule_registry.by_code("prop_release_missing")
     assert spec.convergence_mode == "non_repairable"
-    assert spec.default_repair_targets == []
     # 检测器一侧同样是「显式空目标」且不可修——两处口径必须一致
     assert "叙事层" in spec.note or "release event" in spec.note
 

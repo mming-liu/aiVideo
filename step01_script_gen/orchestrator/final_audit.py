@@ -637,6 +637,49 @@ def _is_int(value) -> bool:
         return False
 
 
+#: R3 两级门禁（2026-12-06）：模型自报 `blocking` 但属**纯措辞/占位瑕疵**的
+#: 族名 → 降为 `warning`（advisory 落盘进人工审核，不再连坐整章 BLOCK）.
+#:
+#: 入表门槛（保守划界，宁缺勿滥）：
+#:   · 该族的全部缺陷都不满足 Tier 1（下游崩溃 / 硬契约 / 严重剧情穿帮）；
+#:   · 有实跑台账佐证该族条目从未构成真穿帮（TEXT_GRAMMAR_ERROR）；
+#:   · 或缺陷本身按定义就是措辞类（PERFORMANCE_PLACEHOLDER 表演占位词）。
+#:
+#: **刻意不入表**的近邻族（曾考虑，否决）：
+#:   · `STATE_CHAIN_CONFLICT`——实跑台账里它是尸位矛盾/成对状态翻转的载体
+#:     （第 1 章：「已入水消失」vs 布局仍在船舷刺人），Tier 1 边界模糊，
+#:     自动区分「非致命措辞」无可靠判据 → 等 stage3 人工审核流程落地再放宽；
+#:   · `RESULT_ACTION_MISSING`——缺结果态动作可能是尸体消失的另一种表述；
+#:   · `SUBJECT_MISSING` / `MISSING_LAYOUT_SUBJECT` / 静止主体蒸发类——明确 Tier 1。
+#:
+#: 降级只改 `severity`（message/evidence/repair_targets 原样保留），
+#: `payload["tier2_downgrades"]` 留诊断字段（审计台账可查，不参与提交门契约）。
+_TIER2_ADVISORY_CODES = frozenset({
+    "TEXT_GRAMMAR_ERROR",
+    "PERFORMANCE_PLACEHOLDER",
+})
+
+
+def _downgrade_tier2_advisories(issues: list) -> "tuple[list, int]":
+    """R3：把 Tier 2 纯措辞/占位族的自报 blocking 条目降为 warning（原位改写）.
+
+    返回 `(issues, downgraded)`——计数进 payload 诊断字段。
+    """
+    downgraded = 0
+    for issue in issues or []:
+        if not isinstance(issue, dict):
+            continue
+        code = str(issue.get("code") or "").strip()
+        # 审计族名可能带 `model_audit_` 前缀（commit 侧诊断口径），两种都认。
+        bare = code[12:] if code.startswith("model_audit_") else code
+        if (bare in _TIER2_ADVISORY_CODES
+                and str(issue.get("severity") or "").strip().lower()
+                in ("blocking", "hard", "visual_risk")):
+            issue["severity"] = "warning"
+            downgraded += 1
+    return issues or [], downgraded
+
+
 def _issue_scope_ids(issue: dict) -> set:
     """一条 issue 的**落点镜集合**（repair_targets 优先，退回 shot_id）."""
     ids = {str(t.get("shot_id") or "").strip()
@@ -806,6 +849,8 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
     if _deviations:
         _mrt._logger.warn("[AUDIT] 响应体与 AUDIT_SCHEMA 有偏离（已归一，结论仍可用）: "
                      + "；".join(_deviations))
+    _issues_raw = [i.to_dict() for i in result.issues]
+    _issues_after_tier2, _tier2_count = _downgrade_tier2_advisories(_issues_raw)
     payload = {
         **metadata,
         "status": result.status,
@@ -818,7 +863,12 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
         # v6.118：provider 自报用量原样落盘（取不到 = None，**不填估算**）
         "usage": getattr(result, "usage", None),
         "error": result.error,
-        "issues": [i.to_dict() for i in result.issues],
+        # R3 两级门禁：Tier 2 纯措辞/占位族的自报 blocking 降为 warning
+        # （advisory 落盘进人工审核；降级明细进 `tier2_downgrades` 诊断字段）。
+        # 注意这在**增量合并之前**：scope 外旧条目已在既往 payload 降过级，
+        # 新条目按当前表降级，合并逻辑对 severity 不敏感。
+        "issues": _issues_after_tier2,
+        "tier2_downgrades": _tier2_count,
         # §14 P2（2026-10-03）：**身份关系声明**（`characters[].aliases` 窄协议）。
         # 审计说「某称谓与某已在场人物是重复实体」时必须把关系写出来，否则修复端
         # 只剩「照做」或「猜」两条路——实测第 21 轮 ch2 就是「模型删对了、约束又加

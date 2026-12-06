@@ -138,15 +138,21 @@ class TestRepairCoverage:
                 )
 
     def test_blocking_rules_have_default_targets(self):
-        """所有 hard / visual_risk 且 llm_repair 的规则应有默认 repair_targets 列表."""
-        blocking = rule_registry.blocking_categories()
-        for code in blocking:
-            spec = rule_registry.by_code(code)
-            if spec.convergence_mode == "llm_repair":
-                targets = rule_registry.default_targets_for(code)
-                assert isinstance(targets, list), (
-                    f"{code}: default_repair_targets must be a list"
-                )
+        """R3：`default_repair_targets` 死字段已退场（**防回潮**）.
+
+        退场依据：生产代码零消费（仅 accessor 与测试自检）；全部 41 条非空值
+        过不了 `validate_repair_targets` 成对形状校验（v6.119 起要求成对对象，
+        旧 `keyframes[*]` 通配格式早已退役）——它是与显式 repair_targets
+        并存的**双轨授权假源**。
+
+        授权唯一真源 = `repair_fields._REPAIR_CODE_FIELDS`（码表）+
+        检测器**显式** `repair_targets`（按镜精确授权，如 `duration_budget`
+        的可压缩余量分配），各由专属强断言测试覆盖（test_repair_targets /
+        test_result_action_repair_targets 等）。
+        """
+        fields = rule_registry.RuleConvergenceSpec.__dataclass_fields__
+        assert "default_repair_targets" not in fields
+        assert not hasattr(rule_registry, "default_targets_for")
 
 
 class TestLayerDistribution:

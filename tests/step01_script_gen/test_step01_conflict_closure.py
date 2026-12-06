@@ -326,12 +326,11 @@ def test_weapon_state_conflict_targets_the_real_frame_desc_field():
 
 def test_unmapped_blocking_codes_now_have_repair_authorization():
     """3 条 `llm_repair` 阻断码此前零授权（硬阻塞修不掉），现在必须能授权."""
-    from step01_script_gen import rule_registry
     from step01_script_gen.repair_fields import _REPAIR_CODE_FIELDS
+    # R3：`rule_registry.default_targets_for` 死字段退场；授权唯一真源 = 码表。
     for code in ("shot_duration_over_cap", "g1_unclosed_dispute_context",
                  "g1_unclosed_non_intimate_same_gender"):
         assert _REPAIR_CODE_FIELDS.get(code), code
-        assert rule_registry.default_targets_for(code), code
 
 
 # ---------------------------------------------------------------------------
