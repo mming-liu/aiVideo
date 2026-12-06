@@ -1475,7 +1475,7 @@ def main(options=None, ctx=None):
 
     if not script_path.exists():
         # 缺 step01 产物时点明是哪一章缺、该跑什么命令（原来是 error 后 return 0，
-        # 脚本调用方看不出失败；空值/失败就报失败，见 CLAUDE.md 准则 7）
+        # 脚本调用方看不出失败；空值/失败就报失败，见 AGENTS.md 编码约定）
         from shared.run_scope import step01_hint as _step01_hint
         _msg = (f"[ERROR] {script_path} 不存在：chapter_{scope['chapter']:03d} 还没有 "
                 f"step01 产物。先跑：{_step01_hint(scope)}")

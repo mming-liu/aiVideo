@@ -6,7 +6,7 @@ from vimax.interfaces import CharacterInScene, ImageOutput
 """
 AI漫剧角色资产创建 - 基础图优先策略
 
-方法论（来自 references/ai-character-asset-creation-guide.md）：
+方法论（来自 .aiVideo/references/ai-character-asset-creation-guide.md）：
 1. 先创建单张基础全景图，锁定核心特征（外观+质感+光影）
 2. 基础图确认后，作为参考生成侧面/背面照
 3. 强制统一约束："脸型、发型、服装、身材比例、光源全部一致"
@@ -48,7 +48,7 @@ DEGREE = "°"  # °
 class CharacterPortraitsGenerator:
     """AI漫剧角色肖像生成器 - 基础图优先策略
 
-    生成流程（遵循 references/ai-character-asset-creation-guide.md）：
+    生成流程（遵循 .aiVideo/references/ai-character-asset-creation-guide.md）：
     1. generate_base_portrait() — 生成基础全景图，锁定核心特征（首次创建角色时）
     2. generate_side_portrait() — 基于基础图生成侧面全身照
     3. generate_back_portrait() — 基于基础图生成背面全身照

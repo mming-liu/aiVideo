@@ -561,9 +561,8 @@ def _reference_inherit_exclude(kind: str) -> str:
 def r2v_reference_budget(used_chars: int) -> int | None:
     """r2v 参考图清单的剩余字符预算 = 模型 cap − 余量 − 已组装长度.
 
-    **唯一事实源**：运行时（`_build_prompt`）与离线基线工具
-    （`tools/bench_video_prompt_patterns.py`）都调它，避免两边各算一遍，导致
-    「报告里的 prompt 不是模型真正收到的那个」。
+    **唯一事实源**：运行时（`_build_prompt`）与离线基线核对都调它，避免两边各算
+    一遍，导致「报告里的 prompt 不是模型真正收到的那个」。
 
     余量 20 与 provider 压缩口径一致（`volcengine_provider._submit` 的
     `target_body = cap - ref_len - 20`）。未注册 cap（返回 0）→ `None`（不裁剪）。

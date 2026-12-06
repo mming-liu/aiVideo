@@ -5,7 +5,7 @@ bank → registry）：
   - SceneAssetsBank: 场景资产（大场景图 + 近景功能场景图），跨章增量积累
   - PropAssetsBank: 道具资产（白底道具资产图），跨章增量积累
 
-方法论来源（references/ai-scene-prop-asset-guide.md）：
+方法论来源（.aiVideo/references/ai-scene-prop-asset-guide.md）：
   1. 大场景（establishing）锁定地理/时间/天气色调/空间关系，是所有镜头的统一参考
   2. 近景功能场景从大场景派生，保持季节/光线/年代/风格一致
   3. 剧本道具提取 → 4. 道具资产图（棚拍白底，稳定贴图/视频生成基础）

@@ -516,12 +516,6 @@
   "count": 3
  },
  {
-  "path": "step01_script_gen/prompt_semantic/entities.py",
-  "code": "F401",
-  "name": "dataclasses.replace",
-  "count": 1
- },
- {
   "path": "step01_script_gen/prompt_semantic/extractor.py",
   "code": "F401",
   "name": ".entities.REL_BELOW",
@@ -894,36 +888,6 @@
   "count": 1
  },
  {
-  "path": "tools/archive/build_s08_report.py",
-  "code": "F401",
-  "name": "shared.voice_preparation.build_voice_preparation",
-  "count": 1
- },
- {
-  "path": "tools/archive/build_s08_report.py",
-  "code": "F401",
-  "name": "shutil",
-  "count": 1
- },
- {
-  "path": "tools/archive/build_s08_report.py",
-  "code": "F401",
-  "name": "step02a_frame_gen.execution_plan.build_visual_plan",
-  "count": 1
- },
- {
-  "path": "tools/archive/frame_source_table.py",
-  "code": "F401",
-  "name": "os",
-  "count": 1
- },
- {
-  "path": "tools/bench_reasoning.py",
-  "code": "F401",
-  "name": "step01_script_gen.prompts.SYSTEM_PROMPT",
-  "count": 1
- },
- {
   "path": "tools/cache_bill.py",
   "code": "F401",
   "name": "hashlib",
@@ -939,12 +903,6 @@
   "path": "tools/run_step01_from_verified_plan.py",
   "code": "F401",
   "name": "shared.send_cap.is_hook_request",
-  "count": 1
- },
- {
-  "path": "tools/tts_candidate.py",
-  "code": "F401",
-  "name": "step03_tts_audio.shot_tts.current_scope",
   "count": 1
  },
  {

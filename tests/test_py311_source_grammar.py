@@ -8,7 +8,7 @@ PEP 701（Python 3.12）才允许 f-string 的表达式部分复用外层引号:
     f"hard={d.get("k", 0)}"     # ≤3.11 -> SyntaxError: f-string: unmatched '('
     f"hard={d.get('k', 0)}"     # 所有版本合法
 
-本项目声明支持 Python 3.10+（AGENTS.md / CLAUDE.md），但开发机解释器是 3.14，
+本项目声明支持 Python 3.10+（AGENTS.md），但开发机解释器是 3.14，
 所以本机 `compile()` / `import` 都不会报错——缺陷只在 3.10/3.11 上炸。
 2026-10 实测：`step01_script_gen/main.py` 的该写法在真实 CPython 3.11.15 下
 `SyntaxError: f-string: unmatched '('`，在 3.14 下正常。

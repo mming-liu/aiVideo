@@ -175,7 +175,7 @@ def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
     - 答对不清零 + unclear 不计次（设计原则）
     - 窄化 B 留痕：high 类关键断言跨 attempt 翻转 → shot["_qc_prev_answers"]
       比对，仅记 unstable_flips（不改 severity，仅审计）
-    详见 references/qc-reliability-calibration.md。
+    详见 .aiVideo/references/qc-reliability-calibration.md。
     """
     _expected_frame = (
         build_qc_frame_meta(shot, frame_kind, characters, kf_index=kf_index, frame_path=frame_path,

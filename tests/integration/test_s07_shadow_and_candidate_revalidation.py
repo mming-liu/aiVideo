@@ -14,8 +14,6 @@ from shared.candidate_inputs import (
     revalidate_candidate_inputs,
     resolve_candidate_inputs,
 )
-from tools.shadow_compare_step01_blockers import build_report
-
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -108,29 +106,6 @@ def test_concurrent_revalidation_is_stable(tmp_path):
         t.join()
     assert not errors
     assert results == ["rev-s07"] * 4
-
-
-def test_shadow_comparison_covers_all_blockers_and_mutations(tmp_path):
-    report = build_report(tmp_path / "shadow")
-    assert report["summary"]["baseline_all_green"] is True
-    assert report["summary"]["mutation_all_detected"] is True
-    assert set(report["families"]) == {"temporal_ellipsis", "offscreen_voice", "voice_timing"}
-    for family, data in report["families"].items():
-        assert data["sides"]["baseline"]["semantic_codes"] == []
-        assert data["sides"]["baseline"]["visual_plan_status"] == "planned"
-        if family != "voice_timing":
-            assert data["sides"]["mutation"]["visual_plan_status"] == "blocked"
-    codes = set(report["families"]["voice_timing"]["sides"]["mutation"]["voice_codes"])
-    assert codes == {"audio_window_overflow", "native_dialogue_unverified"}
-    rows = {row["id"]: row for row in report["blockers"]}
-    assert {"D1", "S-01", "S-02", "S-03", "S-04", "S-05", "S-06"} <= set(rows)
-    for blocker_id in ("S-01", "S-02", "S-03", "S-04"):
-        assert rows[blocker_id]["received"] is True
-        assert rows[blocker_id]["final_disposition"] == "downstream_detected_and_routed"
-    assert rows["S-05"]["downstream_receipts"][0]["mutation_codes"] == [
-        "audio_window_overflow", "native_dialogue_unverified"]
-    assert (tmp_path / "shadow" / "shadow_compare.json").is_file()
-    assert (tmp_path / "shadow" / "shadow_compare.md").is_file()
 
 
 def test_switch_checklist_records_unified_behavior():

@@ -45,7 +45,7 @@ class TextGenCfg:
     # 同时作用于 Responses API（v4-flash/v4-pro）与 reasoner 老模型 chat 回退路径。
     # 注意：思考模式下 temperature 被 API 忽略；max_output_tokens 包含思维链 token。
     # 默认 high = 思考开启（高）——生产在 .env.content 显式设为 none 保持旧行为，
-    # 由 tools/bench_reasoning.py 实测后决定是否切换。
+    # 由离线对照实测后人工决定是否切换（原 bench_reasoning 已清仓）。
     DEEPSEEK_REASONING_EFFORT: str = os.getenv("DEEPSEEK_REASONING_EFFORT", "high")
 
     # DeepSeek 单次响应输出 token 上限（可选）。

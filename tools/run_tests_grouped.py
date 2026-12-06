@@ -13,7 +13,7 @@
 
 产物：``DIR/<group>.xml``（每组一份）+ ``DIR/merged.xml`` + ``DIR/summary.json``。
 退出码：任一组的 pytest 进程以 0/1 以外的码退出（收集错误、崩溃、超时）返回 2；
-否则返回 0——**用例失败不影响退出码**，结论由 `tools/compare_junit.py` 对账给出。
+否则返回 0——**用例失败不影响退出码**，结论由 JUnit XML 对账给出。
 """
 from __future__ import annotations
 

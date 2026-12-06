@@ -11,7 +11,7 @@
 3. **不自动下载**：权重目录（`QWEN3_LOCAL_MODEL_DIR`）不存在时就报 `not_run`，
    本模块没有任何下载行为。真实模型只在「已存在合法本地权重 + 已有运行授权」时执行。
 
-工具侧（`tools/tts_candidate.py inspect` / `plan`）用 :func:`real_model_report` 输出
+工具侧（原 `tts_candidate.py` 的 inspect/plan，已清仓）用 :func:`real_model_report` 输出
 `real_model=not_run|<revision>`，把「接口包已通过」与「真实模型跑过」分开记账。
 """
 from __future__ import annotations

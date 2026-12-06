@@ -213,7 +213,7 @@ def build_repair_plan(shot: dict, frame_kind: str, result) -> dict:
     并集超模式阈值 / smaller_person 主体识别不明确（删错人护栏）。
 
     完整决策树 + 修/regen 案例分流表 + 10 模式选区阈值表，详见
-    `references/decision-tree-qc-repair.md`。
+    `.aiVideo/references/decision-tree-qc-repair.md`。
     """
     issues = [i for i in (getattr(result, "issues", None) or [])
               if getattr(i, "severity", "") == "critical"]
@@ -423,7 +423,7 @@ _CLAIM_KEY_WORDS = (
 )
 
 # v6.55 D 方案：QC 断言 reliability 预分级（first_frame_qc_log.json 14 次
-# 实抽校准，见 references/qc-reliability-calibration.md）。
+# 实抽校准，见 .aiVideo/references/qc-reliability-calibration.md）。
 # q 文本含下列触发词 → reliability="low"（首错只 warning，连错升级 critical）；
 # 否则 reliability="high"（答错即 critical，现状）。
 # 实证依据（矛盾率）：
@@ -436,7 +436,7 @@ _CLAIM_KEY_WORDS = (
 # 校准 14 attempt 中**无矛盾样本**（凭直觉加入违反自家维护规则"≥5 样本
 # + 矛盾率 ≥15%"）。风险方向是漏检真问题——"白袍上血痕清晰可见"类存在
 # 性断言被误降 low 时会放过 critical。暂留待校准注释，下次实抽拿数据再
-# 决定是否入表（见 references/qc-reliability-calibration.md "维护规则"）
+# 决定是否入表（见 .aiVideo/references/qc-reliability-calibration.md "维护规则"）
 _LOW_TRIGGERS = (
     # 空间/比例族
     "约为", "约是", "比例", "三倍", "两倍", "一倍",
@@ -452,7 +452,7 @@ def _claim_reliability(q: str) -> str:
     """QC 断言可靠性预分级（v6.55 D 方案）.
 
     返回 "high"（答错即 critical）或 "low"（首错只 warning，连错升级）。
-    校准驱动：高/低矛盾率差异 ~5x（见 references/qc-reliability-calibration.md）。
+    校准驱动：高/低矛盾率差异 ~5x（见 .aiVideo/references/qc-reliability-calibration.md）。
     """
     return "low" if any(w in (q or "") for w in _LOW_TRIGGERS) else "high"
 

@@ -1,7 +1,7 @@
 """Duration configuration and consumer identity, isolated before module imports.
 
-All baseline inputs are constructed here. External frozen chapter replays use
-tools/replay_duration_budget.py and are reported separately from these tests.
+All baseline inputs are constructed here. External frozen chapter replays (the
+historical replay tool has been removed in Wave 2.4) are reported separately.
 """
 from __future__ import annotations
 

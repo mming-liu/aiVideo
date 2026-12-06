@@ -322,7 +322,7 @@ SHOT_COUNT_REGEN_ENABLED = os.getenv("SHOT_COUNT_REGEN_ENABLED", "1").strip() ==
 # 关键帧质量/内容密度）触发「定向修复轮」——只重写告警镜头，不重生成全脚本。
 # 有界：最多 REPAIR_MAX_ROUNDS 轮，每轮最多修 6 镜；失败/无告警即停。
 REPAIR_ROUNDS_ENABLED = os.getenv("REPAIR_ROUNDS_ENABLED", "1").strip() == "1"
-# CLAUDE.md 记载默认 50000，由 chapter_reader 读取（shared/chapter_reader.py）
+# 历史 CLAUDE.md 记载默认 50000（原文件已并入 AGENTS.md），由 chapter_reader 读取
 PROMPT_MAX_CHARS = int(os.getenv("PROMPT_MAX_CHARS", "50000"))
 
 

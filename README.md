@@ -6,8 +6,8 @@
 > 有多次架构与契约变更（step02 拆为 2a/2b、`--chapter/--book/--book-name` 运行范围、
 > 计划层契约、BEST-GUARD 选稿、审计/修复双通道）。**"默认值"一栏是代码默认，不等于当前生效配置**——
 > 判断现场行为一律以 `.env.content` 为准（或用 `git diff .env.content` 对账）；
-> 架构与判据的当前权威是 [CLAUDE.md](CLAUDE.md) / [AGENTS.md](AGENTS.md)，
-> 问题史与现状见 [problems.md](problems.md) 与 [docs/](docs)。
+> 架构与判据的当前权威是 [AGENTS.md](AGENTS.md)，场景入口见 [docs/](docs)；
+> 原根目录问题史/待办已归档至 [docs/archive/](docs/archive/README.md)（仅溯源，非现状依据）。
 > 已知与现状不符处：供应商清单、`chapter_reader` 调用方式、`MERGE_*` 与 `VIDEO_*` 的部分说明。
 
 ## 目录

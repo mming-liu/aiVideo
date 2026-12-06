@@ -3,7 +3,7 @@
 External dataset (deliberately not part of a clean checkout, per AGENTS.md):
 
 - `STEP01_FROZEN_CANDIDATE` = path to a candidate JSON produced by
-  `tools/verify_candidate_delivery.py` (the frozen delivery artifact).
+  the historical delivery tool (removed in Wave 2.4; frozen artifact only).
 - `STEP01_FROZEN_NOVEL` = optional path to the matching novel text.
 - `STEP01_FROZEN_CONFIG` = optional JSON object; defaults to the delivery band the
   frozen candidate was produced under (120 s ceiling, 105-115 s target).

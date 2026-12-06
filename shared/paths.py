@@ -339,7 +339,7 @@ def validate_experiment_id(experiment_id: str) -> str:
 
 #: 增强交付与阶段快照的根：``<OUTPUT_BASE>/_enhancement/<名字>``。
 #: ⚠️ 这两处此前是**测试与脚本各自手拼**的（`REPO/"output"/"video"/"_enhancement"/…`），
-#: 而 CLAUDE.md 的「编码与查阅入口」写明"输出路径由 `shared/paths.py` 计算，不自行拼目录
+#: 而 AGENTS.md 的「编码与架构约定」写明"输出路径由 `shared/paths.py` 计算，不自行拼目录
 #: 层级"。放在这里是为了让"交付留档放哪""阶段快照放哪"只有一处定义。
 ENHANCEMENT_DELIVERY_DIRNAME = "_delivery"
 ENHANCEMENT_BASELINE_DIRNAME = "_baseline"

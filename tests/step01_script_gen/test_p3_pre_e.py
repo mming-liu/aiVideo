@@ -37,7 +37,6 @@ from shared import fact_split as fs                                           # 
 from shared import presentation_contract as pc                                # noqa: E402
 from step01_script_gen import content_verify as cverify                       # noqa: E402
 from step01_script_gen import outline as o                                    # noqa: E402
-from step01_script_gen import split_judge as sj                               # noqa: E402
 from step01_script_gen import split_transaction as st                         # noqa: E402
 
 SAMPLE_PATH = _ROOT / "tools" / "samples" / "p3_split_f02.json"
@@ -364,33 +363,6 @@ def test_a_candidate_without_any_r_record_reports_split_pending():
                   if k != "plan_verification"}
     _codes_out = _codes(o.plan_acceptance_problems(_no_record, NOVEL))
     assert "split_pending" in _codes_out, _codes_out
-
-
-# ---------------------------------------------------------------------------
-# P3-E 运行器的计费端点守卫
-# ---------------------------------------------------------------------------
-def test_the_real_runner_only_allows_the_opencode_go_endpoint():
-    """`provider == agent_plan` 不足以守住计费通道：必须核**最终生效 URL**.
-
-    本轮真实发送地址为 OpenCode Go；配置变化后若 base URL 被换成 ark/其他网关，
-    运行器必须在建 service / 发送前拒绝，而不是照常发送。
-    """
-    from tools import p3_split_real_run as runner
-
-    _base = runner.OPENCODE_GO_BASE_URL
-    assert _base == "https://opencode.ai/inference/go/openai/v1"
-    assert runner._base_allowed(_base, _base) is True
-    assert runner._base_allowed(_base + "/", _base) is True
-    assert runner._base_allowed("https://ark.cn-beijing.volces.com/api/plan/v3",
-                                _base) is False
-    assert runner._url_allowed(_base + "/chat/completions", _base) is True
-    for _bad in ("https://ark.cn-beijing.volces.com/api/plan/v3/chat/completions",
-                 "https://opencode.ai/inference/go/openai/v1.evil.example/chat/completions",
-                 "http://opencode.ai/inference/go/openai/v1/chat/completions",
-                 "https://opencode.ai/inference/go/openai/v10/chat/completions",
-                 "https://api.other.example/v1/chat/completions"):
-        assert runner._url_allowed(_bad, _base) is False, _bad
-    assert runner._url_allowed(_base + "/chat/completions", "") is False
 
 
 # ---------------------------------------------------------------------------

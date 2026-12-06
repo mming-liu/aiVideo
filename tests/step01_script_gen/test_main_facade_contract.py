@@ -120,7 +120,7 @@ def test_monkeypatch_undo_restores_owner(fake):
 
 
 def test_caller_finally_restores_saved_object(fake):
-    """`tools/replay_step01_repair.py` 的写法：保存原对象 → 覆盖 → finally 写回."""
+    """历史 replay 工具（Wave 2.4 已清仓）的写法：保存原对象 → 覆盖 → finally 写回."""
     saved = fake.front.helper
     try:
         fake.front.helper = lambda: "tmp"

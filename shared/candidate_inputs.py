@@ -18,7 +18,7 @@ scope / script_revision / shot 映射关系。
      "window": {"start_sec": 0.0, "end_sec": 6.0},
      "media": {"duration_sec": 6.0, "width": 720, "height": 1280, "fps": 24}}
 
-声音侧候选 manifest 的单元记录形状（生产者：T 包的 tts_candidate/采纳出口）::
+声音侧候选 manifest 的单元记录形状（生产者：T 包/采纳出口）::
 
     {"unit_id": "shot-3", "kind": "dialogue|narration",
      "path": "…/audio/shot_3.wav", "sha256": "…",

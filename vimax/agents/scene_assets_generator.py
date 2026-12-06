@@ -1,6 +1,6 @@
 """AI漫剧场景资产生成 - 大场景建立镜头 + 近景功能场景
 
-方法论（references/ai-scene-prop-asset-guide.md）：
+方法论（.aiVideo/references/ai-scene-prop-asset-guide.md）：
   1. 大场景建立镜头：确定地理环境、时间背景、天气色调和空间关系，
      所有后续镜头都以该图为统一参考（画面中不得出现人物）
   2. 近景功能场景：从大场景图派生（图生图参考），保证与同一地点的

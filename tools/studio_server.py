@@ -4,7 +4,7 @@
 用途：在浏览器里逐阶段查看 step01/02a/02b/03/04 的正式产物，并对"画面字段"
 做**离线**修改与门禁重签。所有动作都在本机完成，不发起任何模型/TTS/视频调用。
 
-设计约束（与 AGENTS.md / CLAUDE.md 对齐）：
+设计约束（与 AGENTS.md 对齐）：
 
 1. **不碰 Step01 规则闭包**：本文件只 import 既有入口，不修改
    step01_script_gen 的规则源码，因此不改变 RULE_SOURCE_FINGERPRINT。

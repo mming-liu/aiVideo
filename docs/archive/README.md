@@ -1,6 +1,6 @@
 # docs/archive
 
-历史单次交付记录、阶段排查报告与过时专题方案归档目录。现役规范、入口索引及长期规则见 [AGENTS.md](../../AGENTS.md)、[CLAUDE.md](../../CLAUDE.md) 与 [文件治理专题规范](../repo-hygiene/README.md)。
+历史单次交付记录、阶段排查报告与过时专题方案归档目录。现役规范、入口索引及长期规则见 [AGENTS.md](../../AGENTS.md) 与 [文件治理专题规范](../repo-hygiene/README.md)。
 
 ## 1. 保留在 `docs/` 根目录的现役总规划（H4 最小保留方案：2 份）
 
@@ -55,3 +55,29 @@ ZCode 与 OpenCode 已于 2026-12-05 从本机卸载，其在项目内遗留的�
 同时删除 `.opencode/plugins/claude-code-bridge.ts`（OpenCode 已卸载，且其依赖的 `~/.claude/projects` 会话数据已随 Claude Code 一并清理，插件双重失效）。该文件已由 git 跟踪，删除记录保留在版本历史中。
 
 `.zcode/` 与 `.opencode/` 两个目录整体移除，不再保留于工作区；`.gitignore` 中既有的 `.zcode/` 忽略规则保留（防止工具复活后重新产生未跟踪痕迹）。`.dsh/`（DeepSeek Harness 仍在用）、`.agents/skills/`（全局 `~/.bailian` 技能本体来源）、`.codex/`（Codex 仍在运行）均不属退役范围，未作改动。
+
+## 6. 2026-12-06 Wave 2.3：根目录历史文件与 `references/` 归档
+
+按「根目录仅留 `README.md` 与精简 `AGENTS.md`、`references/` 收敛到 `.aiVideo/references/`」口径，以下文件由根目录迁入本目录（内容未改写，文首加时效提示）：
+
+| 原路径 | 当前归档位置 | 备注 |
+|---|---|---|
+| `problems.md` | `docs/archive/problems-ledger-2026-11-08.md` | 历史问题账本，非现状依据 |
+| `todolist.md` | `docs/archive/todolist-ledger-2026-11-08.md` | 历史待办账本，非现状依据 |
+| `DOCUMENTATION.md` | `docs/archive/documentation-pipeline-snapshot-2026-07-15.md` | 2026-07-15 实现快照 |
+| `references/agents-project-reference.md` | `docs/archive/agents-project-reference.md` | 旧 AGENTS 项目资料快照；与下份约 75% 重叠，保留两来源便于溯源 |
+| `references/claude-project-reference.md` | `docs/archive/claude-project-reference.md` | 旧 CLAUDE 项目资料快照 |
+| `references/SKILL_SOURCES.md` | `docs/archive/SKILL_SOURCES.md` | 过期导航：其 `reference_skills/` 已不存在 |
+| `references/ai-face-deplastic-library.md` | `docs/archive/ai-face-deplastic-library.md` | 第三方素材，整份归档；现行角色/场景方法论见 `.aiVideo/references/` |
+| `references/ai-face-shapes-library.md` | `docs/archive/ai-face-shapes-library.md` | 已废止：X 系脸词被 `character_extractor.py` 禁止 |
+| `references/minimax-h3-prompt-structure.md` | `docs/archive/minimax-h3-prompt-structure.md` | 2026-08-12 评估记录（不接入） |
+| `references/short-drama-frame-in-motion.md` | `docs/archive/short-drama-frame-in-motion.md` | 2026-08-12 评估记录（不接入） |
+| `references/from_waoowaoo/**`（7 份） | `docs/archive/from_waoowaoo/**` | 第三方素材/溯源，整目录迁移 |
+
+现行方法论文档已迁入 `.aiVideo/references/`：`ai-character-asset-creation-guide.md`、`ai-scene-prop-asset-guide.md`、`decision-tree-qc-repair.md`、`qc-reliability-calibration.md`。根目录 `references/` 整体移除；`step01_script_gen/asset_extractor.py` 等禁区源码的 docstring 保留原路径作为溯源标签，对照关系见 §2。
+
+| 源码/记录中的历史原路径 | 当前归档/新位置 | 备注 |
+|---|---|---|
+| `references/ai-scene-prop-asset-guide.md` | `.aiVideo/references/ai-scene-prop-asset-guide.md` | `step01_script_gen/asset_extractor.py` docstring 保留原路径作溯源标签 |
+| `references/ai-character-asset-creation-guide.md` | `.aiVideo/references/ai-character-asset-creation-guide.md` | `docs/archive/skill_character_asset.txt` 保留原路径 |
+| `references/decision-tree-qc-repair.md`、`references/qc-reliability-calibration.md` | `.aiVideo/references/` 同名文件 | 原 `problems.md`/`docs/memory-archive/README.md` 历史记录保留原路径 |

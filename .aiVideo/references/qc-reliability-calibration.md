@@ -94,7 +94,7 @@ q 文本含上述任意词 → reliability="low"，首错只 warning，连错升
 4. 入 low 后必须同步：
    - 本文件校准表加行
    - `test_image_qc_v655.py` 加 `_claim_reliability` 触发测试
-   - `references/decision-tree-qc-repair.md`「走 low 类」分流表加行
+   - `decision-tree-qc-repair.md`「走 low 类」分流表加行
 
 **反模式**：
 - 凭直觉加词（"我觉得这问题 VLM 也判不准"）→ 不入
@@ -105,7 +105,7 @@ q 文本含上述任意词 → reliability="low"，首错只 warning，连错升
 
 ## 与既有修复树的交互
 
-`build_repair_plan` 决策树（`references/decision-tree-qc-repair.md`）不变——它消费的是 QcResult.issues，D 方案改的是 issues 的生成。
+`build_repair_plan` 决策树（`decision-tree-qc-repair.md`）不变——它消费的是 QcResult.issues，D 方案改的是 issues 的生成。
 
 但 effective 行为变化：
 
@@ -151,7 +151,7 @@ q 文本含上述任意词 → reliability="low"，首错只 warning，连错升
 
 ## 与决策树文档的关系
 
-`references/decision-tree-qc-repair.md` 记录的是 issues 产生**之后**的修/regen 分流。
+`decision-tree-qc-repair.md` 记录的是 issues 产生**之后**的修/regen 分流。
 本文档（D 方案）记录的是 issues 产生**之前**的可靠性预分级。
 
 两者正交：

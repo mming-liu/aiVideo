@@ -644,8 +644,8 @@ def _build_cli() -> StandardCliTool:
                          "（workspace.*.manifest/1，含 manifest_sha256）写到指定 JSON 路径")
     ap.add_argument("--t3-approve-file", default=None,
                     help="discover --manifest-out 时人工批准的 T3 relpath 列表 JSON 文件")
-    ap.add_argument("--max-tools-py", type=int, default=55,
-                    help="tools/ 顶层 .py 棘轮上限（默认 55）")
+    ap.add_argument("--max-tools-py", type=int, default=33,
+                    help="tools/ 顶层 .py 棘轮上限（默认 33）")
     ap.add_argument("--max-docs-root-md", type=int, default=1,
                     help="docs/ 根目录受控 .md 棘轮上限（默认 1）")
     ap.add_argument("--stamp", default=_dt.date.today().isoformat(),

@@ -1,6 +1,6 @@
 """AI漫剧道具资产生成 - 白底道具资产图
 
-方法论（references/ai-scene-prop-asset-guide.md）：
+方法论（.aiVideo/references/ai-scene-prop-asset-guide.md）：
   3. 剧本道具提取：提取故事中的核心道具（如背篓）
   4. 道具资产图：单独生成规范的道具资产图，为后续人物贴图和视频生成
      提供稳定基础（棚拍白底、材质/颜色/结构/磨损完全一致）

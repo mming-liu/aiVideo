@@ -2,14 +2,14 @@
 
 > ⚠️ **旧记忆路径已失效（2026-11-14）**：本文第 116/119 行引用的
 > `~/.claude/projects/C--myFloders-git-aiVideo/memory/*.md` 已停止维护并归档，
-> 绝大部分内容过时/不正确；原文见 [docs/memory-archive/](../docs/memory-archive/README.md)
+> 绝大部分内容过时/不正确；原文见 [docs/memory-archive/](../../docs/memory-archive/README.md)
 > （仅历史检索，不作现状依据）。当前以代码、生效配置与 `docs/` 专题文档为准。
 
 > `build_repair_plan` 决策速查：哪些 QC critical 走 i2i 红框修图（edit），哪些走重新抽卡（regen）。
 >
 > 维护人：本会话（08-30 末次汇总）
 > 关联：`shared/image_qc.py:999` `build_repair_plan` + `shared/vimax_bridge.py` 重试循环
-> **v6.55 增补**：D 方案 reliability 预分级——low 类断言（比例/语义/程度副词）首错只 warning，连错升级 critical 才进本决策树。详见 `references/qc-reliability-calibration.md`。
+> **v6.55 增补**：D 方案 reliability 预分级——low 类断言（比例/语义/程度副词）首错只 warning，连错升级 critical 才进本决策树。详见 `qc-reliability-calibration.md`。
 
 ## 决策树
 
@@ -57,7 +57,7 @@ critical in shot?
 | 4 | 修复区域 > 模式阈值 | "修复区域占画幅 82%，超过 70% 阈值" | 改动范围太大 = 几乎全图重画 = 跟 regen 没区别 |
 | 5 | **extra_person 主体护栏**触发 | smaller_person 找不到 `_is_knife_holder`/`_is_lying` 主体 | 防止误删主体（v6.x.x review 修） |
 | 6 | i2i 修复**复检仍 critical** | （隐式：attempt 内部重试） | 修复失败 → 下一 attempt regen |
-| 7 | 多次 regen 仍 critical | "attempts_exhausted" | max_retries 用完 → 末次保留（坏图比没图好，CLAUDE.md 铁律）|
+| 7 | 多次 regen 仍 critical | "attempts_exhausted" | max_retries 用完 → 末次保留（坏图比没图好，历史 CLAUDE.md 铁律）|
 
 
 

@@ -42,7 +42,7 @@ class TextGenerationRequest:
     json_schema: Optional[dict] = None
     # DeepSeek 思考模式强度（可选，默认取 config.DEEPSEEK_REASONING_EFFORT）。
     # 合法值: none/minimal/low/medium/high/xhigh/max（none 关闭思考）。
-    # bench_reasoning.py 用它做逐档位 A/B；生产 main.py 不传则回退配置。
+    # 历史 bench_reasoning 用它做逐档位 A/B（工具已清仓）；生产 main.py 不传则回退配置。
     reasoning_effort: Optional[str] = None
     # 模型覆盖（可选，默认取 config.DEEPSEEK_MODEL）。bench 对比 v4-flash/v4-pro 用。
     model: Optional[str] = None

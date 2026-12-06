@@ -2482,7 +2482,7 @@ def apply_editable_view(base_view: dict, response, *, mode: str | None = None,
         return None, _mp, {"kind": "illegal", "mapping": {}, "residuals": [],
                            "detail": _detail_of(_mp)}
     # **②b 变换后重验完整形状**（复核 2026-10-06 第十一轮 P2）：uid 映射是一次**改写**，
-    # 而"待写入的结果必须满足读取与恢复要求"是既有口径（CLAUDE.md「状态与恢复实施」）。
+    # 而"待写入的结果必须满足读取与恢复要求"是既有口径（AGENTS.md「计划、执行与交付」）。
     # 旧写法只保证映射前合法，映射出来的东西没人再看过一眼——实测能造出
     # `{"uid":"d02","card_id":"new:dialogue"}` 这种**自己跟自己打架**的引用，结果记
     # `applied`，下一轮它变成基线就再也读不进去了。

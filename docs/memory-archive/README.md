@@ -35,8 +35,8 @@
 ## ⚠️ 清理前必须核对的候选硬规则
 
 用户判断「绝大部分过时/不正确」，因此**没有**把下列条目升格为现行规则，也未并入
-`AGENTS.md`/`CLAUDE.md`。但它们是用户历史明确过的**操作/费用硬规则**，且经检索
-当前 `AGENTS.md`/`CLAUDE.md` 未完整覆盖。删除原始记忆前请逐条裁决「仍有效 / 已失效」；
+`AGENTS.md`（原 CLAUDE.md 已并入）。但它们是用户历史明确过的**操作/费用硬规则**，且经检索
+当前 `AGENTS.md` 未完整覆盖。删除原始记忆前请逐条裁决「仍有效 / 已失效」；
 仍有效的应改写进项目文档，再删原文。
 
 | 候选（归档内路径） | 历史主张 | 项目文档覆盖情况 |
@@ -51,7 +51,7 @@
 | `claude-project-memory/multi-voice-tts-support.md` | `voice_registry` 跨章音色一致性 | **未覆盖** |
 
 > 这些只是**待核对线索**，不是现行约束。核对方式：查当前代码/配置/对应专题文档，
-> 确认仍成立的写入 `AGENTS.md` 或 `CLAUDE.md` 的唯一责任章节，再清理原文。
+> 确认仍成立的写入 `AGENTS.md` 的唯一责任章节，再清理原文。
 
 ## 现在以什么为准
 
@@ -59,16 +59,16 @@
 
 1. **当前代码**（`step01_script_gen/`、`step02*_*/`、`shared/`、`_text_gen/` 等）
 2. **最终生效配置**：`.env.content` 经 `shared/config.py` 叠加后的实际值
-3. **项目约定**：[AGENTS.md](../../AGENTS.md)、[CLAUDE.md](../../CLAUDE.md)
+3. **项目约定**：[AGENTS.md](../../AGENTS.md)（原 CLAUDE.md 已并入）
 4. **专题文档**：`docs/step01-layered-execution/`、`docs/dsh-handoff/` 等
-5. **问题史**：`problems.md`、`todolist.md`
+5. **问题史**：`docs/archive/problems-ledger-2026-11-08.md`、`docs/archive/todolist-ledger-2026-11-08.md`（原根目录文件已归档）
 6. 本目录与 `docs/archive/`：**只供历史检索**
 
 ## 后续约定（用户 2026-11-14 明确）
 
 **不再往任何 memory 目录写 aiVideo 项目记忆。**
 项目记忆、现场状态、决策与工作记录统一写项目内可见的 `docs/` 专题文档。
-`AGENTS.md` / `CLAUDE.md` 中「实施前先读项目记忆索引」的指引已移除。
+`AGENTS.md` 中「实施前先读项目记忆索引」的指引已移除（原 CLAUDE.md 已并入）。
 
 ## 本轮执行记录（2026-11-14）
 

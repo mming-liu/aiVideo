@@ -3025,7 +3025,7 @@ def apply_output_prune(
 def check_repo_hygiene(
     root: Path | str,
     *,
-    max_tools_py: int = 55,
+    max_tools_py: int = 33,
     max_docs_root_md: int = 1,
 ) -> dict[str, Any]:
     """H2 防文件膨胀硬门禁（只读、确定性）：散落文件、棘轮数量上限、文档断链、output 布局与 scratch 残留检查."""
@@ -3102,7 +3102,7 @@ def check_repo_hygiene(
 
     # 5) 治理文档相对链接完整性
     broken_links: list[dict[str, str]] = []
-    for rel_doc in ("tools/archive/README.md", "docs/repo-hygiene/README.md", "CLAUDE.md"):
+    for rel_doc in ("docs/repo-hygiene/README.md", "docs/archive/README.md", "README.md"):
         doc_p = root_p / rel_doc
         if not doc_p.is_file():
             continue
