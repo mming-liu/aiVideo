@@ -383,6 +383,61 @@ _AUDIT_RULES_TEMPLATE = """# 审查规则
 AUDIT_NOVEL_MAX_CHARS = 12000
 
 
+#: R2（2026-12-06）：增量终审时，范围外镜头在提示词里的**单行索引**字段
+#: （供上下文参考，不送审——完整 JSON 只给 delta_scope 内的镜头）
+_DELTA_INDEX_FIELDS = ("index", "location", "variation_type",
+                       "duration_sec", "duration")
+
+
+def _delta_audit_context_block(novel_text: str, plan: dict | None, script: dict,
+                               audit_shot_indices: set) -> str:
+    """增量终审上下文：`audit_shot_indices` 内镜头给**完整 JSON**，
+    其余镜头压成单行索引供跨镜连戏参考.
+
+    R2（2026-12-06）：修复轮每轮只改 1-2 镜，整章 25 镜全量送审既慢（~180s/轮）
+    又引入范围外镜头的采样波动（flaky）。增量视图 = 改动镜 ∪ 邻镜的完整内容 +
+    其余镜头的位置索引；审查规则、原文与故事规划**不裁剪**（跨镜连戏仍需上下文）。
+    """
+    idx = {int(i) for i in audit_shot_indices if _is_int(i)}
+    in_scope, index_rows = [], []
+    for s in script.get("shots") or []:
+        if not isinstance(s, dict):
+            continue
+        try:
+            _n = int(s.get("index"))
+        except (TypeError, ValueError):
+            continue
+        if _n in idx:
+            in_scope.append({_f: s.get(_f) for _f in _COMPACT_SHOT_FIELDS})
+        else:
+            index_rows.append("镜%s: " % _n + "；".join(
+                "%s=%s" % (_f, s.get(_f))
+                for _f in _DELTA_INDEX_FIELDS if s.get(_f) not in (None, "")))
+    scope_txt = "、".join(str(i) for i in sorted(idx)) or "（空）"
+    return (f"""# 原文
+{(novel_text or '')[:AUDIT_NOVEL_MAX_CHARS]}
+
+# 故事规划
+{json.dumps(plan or {}, ensure_ascii=False)}
+
+# 本轮复查范围（delta）：镜 {scope_txt}——只输出属于这些镜头的 issues
+# （范围外镜头仅作上下文参考，不要为它们输出问题）
+{json.dumps({"hook": script.get("hook"), "shots": in_scope,
+             "total_duration": script.get("total_duration")},
+            ensure_ascii=False)}
+
+# 范围外镜头索引（仅参考，不送审）
+{chr(10).join(index_rows) or "（无）"}""")
+
+
+def _is_int(value) -> bool:
+    try:
+        int(value)
+        return True
+    except (TypeError, ValueError):
+        return False
+
+
 def _audit_context_block(novel_text: str, plan: dict | None, script: dict) -> str:
     """审计上下文：**原文 / 故事规划 / 当前分镜**——主审计与补全请求共用同一份渲染.
 
@@ -434,16 +489,24 @@ def content_metadata(metadata: "dict | None") -> dict:
 
 def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
                        audit_focus: list[str] | None = None,
-                       metadata: dict | None = None) -> str:
+                       metadata: dict | None = None,
+                       audit_shot_indices: "set | None" = None) -> str:
     focus_lines = "\n".join(f"- {item}" for item in (audit_focus or [])) or "- 无额外定向项"
     metadata_text = json.dumps(content_metadata(metadata), ensure_ascii=False, indent=2)
+    # R2（2026-12-06）：`audit_shot_indices` 非空 = 增量终审——只给这些镜头的
+    # 完整 JSON（默认 `None` = 全章，行为与旧版逐字一致）。
+    if audit_shot_indices:
+        context = _delta_audit_context_block(
+            novel_text, plan, script, audit_shot_indices)
+    else:
+        context = _audit_context_block(novel_text, plan, script)
     return f"""# 审查元数据
 {metadata_text}
 
 # 定向审查项
 {focus_lines}
 
-{_audit_context_block(novel_text, plan, script)}
+{context}
 
 {render_audit_rules(hook_present=isinstance(script.get("hook"), dict))}
 """
@@ -1054,6 +1117,7 @@ def run_same_model_audit_with_status(
     metadata: dict | None = None,
     deadline_ts: float | None = None,
     min_useful_sec: float | None = None,
+    audit_shot_indices: "set | None" = None,
 ) -> AuditResult:
     """Run audit while preserving failure state for logs and repair acceptance.
 
@@ -1084,7 +1148,8 @@ def run_same_model_audit_with_status(
     _audit_max_tokens = _params["max_tokens"]
     req = TextGenerationRequest(
         system_prompt=_params["system_prompt"],
-        user_prompt=build_audit_prompt(novel_text, plan, script, audit_focus=audit_focus, metadata=metadata),
+        user_prompt=build_audit_prompt(novel_text, plan, script, audit_focus=audit_focus, metadata=metadata,
+                                       audit_shot_indices=audit_shot_indices),
         max_tokens=_audit_max_tokens,
         temperature=_params["temperature"],
         json_schema=_params["schema"],
