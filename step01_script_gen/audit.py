@@ -71,15 +71,14 @@ AUDIT_SCHEMA = {
                                     "field_path": {
                                         "type": "string",
                                         "description": (
-                                            "要修改的字段叶子。布局路径按下列形状写、"
+                                            "要修改的字段 / 落点。布局路径按下列形状写、"
                                             "下标一层都不能省：ff/lf 是人物列表一层"
                                             "（frame_layouts.ff[0].pose）；kfs 是"
                                             "关键帧→人物两层，两个下标都要写"
                                             "（frame_layouts.kfs[2][0].props）。"
-                                            "**要增删人物条目时改为写「帧的人物列表」"
+                                            "**要增删人物条目时写「帧的人物列表」"
                                             "本身**：frame_layouts.ff / frame_layouts.lf / "
-                                            "frame_layouts.kfs[关键帧下标]（写条目叶子如 "
-                                            "…[0].name 只授权改名字，删除会被回填）。"
+                                            "frame_layouts.kfs[关键帧下标]。"
                                             "写 frame_layouts.kfs[2].props 这类漏人物"
                                             "下标的形状会让该条目标被剔除（问题本身仍保留为 blocking，但这一轮拿不到修复授权）。"),
                                     },
@@ -308,34 +307,36 @@ _AUDIT_RULES_TEMPLATE = """# 审查规则
 - `code`：该缺陷的**族名**，大写蛇形（如 `STATE_CHAIN_CONFLICT`、`PROP_CONTINUITY`、`FF_RESULT_LEAK`、`KF_STAGE_MISMATCH`）。**同类缺陷在不同镜头必须用同一个 `code`**——下游按它归族统计与判优先级；不得留空，也不得写 `ISSUE`/`UNKNOWN`/`PROBLEM` 这类无信息名。
 - `field_path` 必须是**非空**的具体字段路径（就是你建议「修改」的那个字段）；留空的问题本轮**拿不到修复授权**，等于白报。
   ⚠️ 这两条是硬要求：通道不支持 json_schema 时（schema 里的 required 不再被强制）只能靠本段约束，实测漏掉会让全部问题退化成同一个无名族。
-**field_path 必须是你建议「修改」的那个字段，不是矛盾被观察到的字段**：要改 ff_desc 就写 `ff_desc`；要改动作时序/过程就写 `motion_desc`；要改某一关键帧就写 `keyframes[N].desc`；要改布局条目按下面**两种形状**写（写错形状该条目标会被剔除，该问题本轮拿不到修复授权）。定位到观察点而非修改点，会把修复引导到错误字段。
+**field_path 必须是你建议「修改」的那个字段，不是矛盾被观察到的字段**：要改 ff_desc 就写 `ff_desc`；要改动作时序/过程就写 `motion_desc`；要改某一关键帧就写 `keyframes[N].desc`；要改布局条目按下面**三种形状**写（写错形状该条目标会被剔除，该问题本轮拿不到修复授权）。定位到观察点而非修改点，会把修复引导到错误字段。
 
-**布局路径的两种形状（下标一层都不能省）**：
+**布局路径的三种形状（下标一层都不能省）**：
 - `ff` / `lf` 是**人物列表**（一层）：`frame_layouts.ff[人物下标].<叶子>`，如 `frame_layouts.ff[0].pose`。
 - `kfs` 是**关键帧列表 → 人物列表（两层）**：`frame_layouts.kfs[关键帧下标][人物下标].<叶子>`，如 `frame_layouts.kfs[2][0].props`。**两个下标都要写**。
-- **要增删条目（不是改条目字段）时写第三形状——「帧的人物列表」本身**：`frame_layouts.ff` / `frame_layouts.lf`（该帧一层），或 `frame_layouts.kfs[关键帧下标]`（那一个关键帧一层）。**这一形状只用于增删条目**；改条目的字段仍按上面两种形状写叶子。
+- **要增删条目（不是改条目字段）时写第三形状——「帧的人物列表」本身**：`frame_layouts.ff` / `frame_layouts.lf`（该帧一层），或 `frame_layouts.kfs[关键帧下标]`（那一个关键帧一层）。增删条目时用它（落点最清楚）；只改条目字段时用上面两种形状写叶子。
 - 反例（**无效**，会被判「不是该镜头的真实字段路径」→ 该条目标被剔除）：`frame_layouts.kfs[2].props`（漏人物下标——一个关键帧里可能有多个出镜人物，系统**不会**替你猜是谁）、`frame_layouts.ff.props`（漏人物下标）、`frame_layouts.kfs`（只写列表名）。
 
-## repair_targets（**唯一被用于授权的字段**）
-一对一的 `(shot_id, field_path)` 列表，写清「要修好这条问题，必须**一起**修改的全部镜头与字段」：
-- **必须联动修改的字段一个都不能漏**：修复端只被授权改这里列出的字段，没列出的改动会被**回填**；漏掉的那部分会让修复自相矛盾（半条修复）→ 引入新的阻塞 → **整组被回退**。典型漏法：kf 时序矛盾通常要同时改 `keyframes[N].desc` + `keyframes[N].stage` + `frame_layouts.kfs[N][n].props`，只写 `desc` 必然被回填。
+## repair_targets（**授权与事务边界**）
+一对一的 `(shot_id, field_path)` 列表，写清「这条问题要落到哪些镜头、动哪些字段」：
+- **它同时决定两件事**：① 哪些镜头进入**同一个修复事务**（整组修、整组验收、整组回退）；
+  ② 这条问题建议修改的字段（`field_path` 是「修改点」，不是「矛盾被观察到的字段」）。
+- **目标镜的视觉面按 R1 整面授权**：`prompt` / `ff_desc` / `lf_desc` / `motion_desc` / `keyframes` /
+  `frame_layouts` 六棵子树整体放行——**不要求**把同镜所有联动字段逐条列全（列出修改点即可），
+  改对了也不会因为「多动了一个没列出的视觉面字段」被回填。**契约面**（`narration_segment` /
+  `subtitle` / `duration` / `plan_refs` 等）仍按点名解锁：要改就写该字段，没写的不授权。
+- 一条问题需要跨镜联动才能修好时（例如同一事实在 5 号镜的 ff_desc 与 7、8、9 号镜的 ff_desc 里互相矛盾），
+  **每一镜各写一条**。系统把它们当成**一个事务**：整组修、整组验收、整组回退——写漏一镜会让整组被回退。
 - `shot_id` 一律写该镜在上文分镜里的 **`index` 裸数字**（如 `5`；钩子写 `0`）。不要写 `shot5` / `shot_5` / `第5镜` 之类的写法——**本文档全篇的镜头号都按裸数字读**，下面举例中的「5 号镜」等价于 `"shot_id": "5"`。
-- 只写该镜头里**真实存在**的字段叶子：`ff_desc` / `lf_desc` / `motion_desc` / `prompt` / `keyframes[N].desc` / `keyframes[N].stage` / `keyframes[N].t_sec` / `frame_layouts.ff[N].<叶子>` / `frame_layouts.lf[N].<叶子>` / `frame_layouts.kfs[N][n].<叶子>` / `temporal_plan`。不要写 `ff_desc.props` 这类组合路径，也不要编造字段。**数组下标必须落在本稿该镜的实际长度内**（该镜 `keyframes` 只有 2 项就不要写 `keyframes[2]`；`frame_layouts.kfs[0]` 的出镜表只有 1 人就别写 `[0][1]`）——越界、编造的路径会被逐条剔除，该问题本轮拿不到修复授权，白等一轮审计。
-- 一条问题需要跨镜联动才能修好时（例如同一事实在 5 号镜的 ff_desc 与 7、8、9 号镜的 ff_desc 里互相矛盾），**每一镜各写一条**。系统把它们当成**一个事务**：整组修、整组验收、整组回退——写漏一镜会让整组被回退。
+- 只写该镜头里**真实存在**的字段叶子：`ff_desc` / `lf_desc` / `motion_desc` / `prompt` / `keyframes[N].desc` / `keyframes[N].stage` / `keyframes[N].t_sec` / `frame_layouts.ff[N].<叶子>` / `frame_layouts.lf[N].<叶子>` / `frame_layouts.kfs[N][n].<叶子>`。不要写 `ff_desc.props` 这类组合路径，也不要编造字段。**不要写 `temporal_plan`**——时间分段只写在 `motion_desc`，该字段已退场（生成端规则 4：不要求重复输出事件表）。**数组下标必须落在本稿该镜的实际长度内**（该镜 `keyframes` 只有 2 项就不要写 `keyframes[2]`；`frame_layouts.kfs[0]` 的出镜表只有 1 人就别写 `[0][1]`）——越界、编造的路径会被逐条剔除，该问题本轮拿不到修复授权，白等一轮审计。
 - **单条问题的 repair_targets 最多覆盖 6 个镜头**（联动组容量上限）。systemic 缺陷（例如某字段取值全篇非法）**按镜拆成多条问题**，每条只覆盖它自己的那几镜。**跨 7 镜以上的单条声明修复侧整组做不完，会整轮停在门口**（不调修复、不再发审计）——拆成多条才能逐镜修掉。
-- 只改一个字段就写一条（**不要多写**没必要的字段：多列的条目同样要一起改完才算通过）。确实无法确定要改哪个字段时写空数组 `[]`，该问题本轮不进入定向修复。
-- **要增删某个出镜人物条目，目标必须是那一「帧的人物列表」本身，不是条目里的叶子**：
-  `frame_layouts.ff` / `frame_layouts.lf`（该帧这一层），或 `frame_layouts.kfs[N]`（第 N 个关键帧这一层）。
-  授权它 = 允许**这一帧**的列表增删条目；别的帧、别的字段一律回填。
-  ⚠️ **写错形状的代价（实测踩过）**：建议「删除 `kfs[0][1]` 的『小厮』条目」却把目标写成
-  `frame_layouts.kfs[0][1].name`（叶子）时，系统只被授权改**这个名字**——删除造成的列表长度变化
-  会被**原样回填**，删除白做，还会被记成"没修好"。**凡建议删除/新增条目，目标就写列表本身。**
-  仍然**不要**写整张 `frame_layouts.kfs`（那是**所有**关键帧，会一并放开）。
+- 只写该问题真正要动的镜头与字段：多写别的镜头会把它们拉进同一事务、扩大回退面；多写没必要的字段只会让提示变长。确实无法确定要改哪个字段时写空数组 `[]`，该问题本轮不进入定向修复。
+- **要增删某个出镜人物条目时，目标写那一「帧的人物列表」本身**：
+  `frame_layouts.ff` / `frame_layouts.lf`（该帧这一层），或 `frame_layouts.kfs[N]`（第 N 个关键帧这一层）；
+  只改条目的某个字段则写叶子（如 `frame_layouts.ff[0].on_screen`）。**不要**写整张
+  `frame_layouts.kfs`（那是**所有**关键帧，授权面会被放大到全镜帧表）。
 - **某一帧的人物列表整块缺失时**（本镜有 `ff_desc` / `lf_desc`，`frame_layouts` 里却没有 `ff` / `lf` 这一项），
   要**新建**它就把目标写成 `frame_layouts.ff` / `frame_layouts.lf` 本身：授权它会新写这一帧的人物列表
   （一帧一个非空列表，每项含 `name` / `on_screen` / `position` / `pose` / `gaze_target` / `props`）。
   这是**唯一**允许指向"此刻还不存在的字段"的情形——其余路径一律必须是本稿里**真实存在**的叶子。
-- **列了列表本身之后，那一帧里只允许纯增删**：保留下来的条目会被**逐字核对**（字段、相对顺序都不许变）。同轮想顺带改写某个保留条目的字段，会让整轮被拒——一条问题只做一件事。
 - `shot_id` / `field_path` 仍要填，用来**定位问题出现在哪里**（可与 repair_targets 不同：问题出现在这镜，要改的是别的镜）。
 严重级别：blocking=确定影响剧情/可执行性；warning=可能影响；info=优化建议。
 
@@ -344,15 +345,25 @@ _AUDIT_RULES_TEMPLATE = """# 审查规则
 以下四类问题一旦在你给出的证据里成立，**严重级别只能写 `blocking`**。它们不是"可能影响"——
 下游会照着这条稿子直接生图/生视频，画出来的东西与剧情事实相反，观众立刻看得见：
 
+**在场口径（第 2/3/4 条共用）**：`frame_layouts.*` 的条目按 `on_screen` 分两种——
+`on_screen != false`（含缺省）是**在画内**；`on_screen: false` 是**离场/画外记录**，
+条目保留 `pose/states` 作为离场依据，是契约允许的合法写法（与生成/修复端「离场必标 false、
+不删条目」铁律一致）。下面三条判「留在画面 / 同帧持有 / 在场活人」时**只数 `on_screen != false`
+的条目**；`on_screen: false` 的条目**不得**当作仍在画内，也**不得**建议删除
+（删除会触发尾帧蒸发 `static_subject_frame_gap`，整轮回滚）。
+
 1. **强地标与 `location` 互斥**：画面里写着某一处强地标（府门/水湾/长街/城门/渡口等具体场所专属的景物），
    而该镜的 `scene`/`location` 指向另一处物理场所 —— 两个场所不互通就是穿帮，不能只标 warning 放行。
-2. **主体/尸体在首尾帧消失，或已离场仍留在 `lf`**：`prompt` 里仍在画内、本镜无出画动词的静止主体（尤其倒地/仰卧/伤亡者），
-   在 `frame_layouts.ff` 或 `frame_layouts.lf` 里没有条目；或 `lf_desc` 已写明离场/没入水中/走出画面，
-   `frame_layouts.lf` 里还留着他 —— 两种都是"人数与画面自相矛盾"，必判 `blocking`。
-3. **同帧单件唯一道具双人同时持有**：同一帧（`ff` / `lf` / 同一 `kfs` 项）里两名不同角色同时持有一件单数唯一道具
-   （斗笠、伞、灯、书信、刀、剑这类只有一件的东西）。可复数共享的酒盏、酒杯、灯笼、火把、弓箭不算。
+2. **主体/尸体在首尾帧消失，或已离场仍在 `lf` 画内**：`prompt` 里仍在画内、本镜无出画动词的静止主体（尤其倒地/仰卧/伤亡者），
+   在 `frame_layouts.ff` 或 `frame_layouts.lf` 里**没有任何条目**（`on_screen: false` 的条目也算有条目）；
+   或 `lf_desc` 已写明离场/没入水中/走出画面，而 `frame_layouts.lf` 里该角色**仍有 `on_screen != false`
+   的条目** —— 两种都是"人数与画面自相矛盾"，必判 `blocking`。
+3. **同帧单件唯一道具双人同时持有**：同一帧（`ff` / `lf` / 同一 `kfs` 项）里两名**在场
+   （`on_screen != false`）**的不同角色同时持有一件单数唯一道具（斗笠、伞、灯、书信、刀、剑这类只有一件的东西）。
+   可复数共享的酒盏、酒杯、灯笼、火把、弓箭不算。只写在 `on_screen: false` 条目里的旧 `props` 不算持有。
 4. **明确致死角色后续误按存活处理**：原文已写明某人被杀/身亡/沉水毙命，后续镜头的 `main_subject`、`prompt`、
-   `frame_layouts.*` 仍把他当在场活人描写（站着、说话、走动）—— 死亡是不可逆事实，判 `blocking`。
+   或 `frame_layouts.*` 里 **`on_screen != false` 的条目**仍把他当在场活人描写（站着、说话、走动）
+   —— 死亡是不可逆事实，判 `blocking`。仅 `on_screen: false` 的画外/遗体记录不算"活人出场"。
 
 判 warning 的正确场景是"可能影响"（色调跳变、措辞含糊、表演幅度不足）；**上面四类是"已经错了"，不是"可能错"**。
 
@@ -414,6 +425,11 @@ def _delta_audit_context_block(novel_text: str, plan: dict | None, script: dict,
                 "%s=%s" % (_f, s.get(_f))
                 for _f in _DELTA_INDEX_FIELDS if s.get(_f) not in (None, "")))
     scope_txt = "、".join(str(i) for i in sorted(idx)) or "（空）"
+    # M05/R2（2026-12-06）：时长规则（规则 6）判的是**正片 body_duration**，不是
+    # total_duration；增量视图只送 delta 内镜头时，必须把**全章**三个时长口径一并
+    # 给出，否则模型只能拿 total_duration 或「范围内几镜之和」冒充正片时长。
+    # 复用 `_compact_script` 的同一套求和（唯一口径），不在这里重算。
+    _totals = _compact_script(script)
     return (f"""# 原文
 {(novel_text or '')[:AUDIT_NOVEL_MAX_CHARS]}
 
@@ -422,8 +438,14 @@ def _delta_audit_context_block(novel_text: str, plan: dict | None, script: dict,
 
 # 本轮复查范围（delta）：镜 {scope_txt}——只输出属于这些镜头的 issues
 # （范围外镜头仅作上下文参考，不要为它们输出问题）
+# 时长口径：`body_duration` / `hook_duration` / `total_duration` 均为**全章**汇总
+# （含范围外镜头）；时长上限只按 `body_duration` 判，`total_duration` = 正片 + 钩子，
+# **不得**用 `total_duration` 判超限。增量复查只重审上述范围内镜头的语义问题，
+# **不重复判定全章总时长**（总体时长已由首轮全章审计与确定性门核定）。
 {json.dumps({"hook": script.get("hook"), "shots": in_scope,
-             "total_duration": script.get("total_duration")},
+             "total_duration": _totals.get("total_duration"),
+             "body_duration": _totals.get("body_duration"),
+             "hook_duration": _totals.get("hook_duration")},
             ensure_ascii=False)}
 
 # 范围外镜头索引（仅参考，不送审）

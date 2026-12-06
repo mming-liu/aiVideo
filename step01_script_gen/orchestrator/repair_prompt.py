@@ -16,12 +16,13 @@ from step01_script_gen.orchestrator import runtime as _mrt
 #: （`commit_gate.NO_AUTO_HEAL_CODES`），而旧修复 Prompt 从未写明禁止跨字段整块搬运。
 #: 模型在拿到 `frame_layouts` 授权前只能改写文本，一复制就触发 C6 → 整轮回滚 → 零改善。
 _C6_CROSS_FIELD_REDLINE = (
-    "**跨字段禁复制红线（C6）**：同时修改 `prompt`、`ff_desc`、`lf_desc`、"
-    "`motion_desc`、`keyframes[*].desc` 时，**严禁把同一段 ≥20 字描写原样复制进"
-    "多个字段**（`prompt` 只写画面总构图与背景，`ff_desc`/`lf_desc`/`kf.desc` 只写"
-    "该帧独有的起止瞬间差异；ff↔lf 的同人同貌复用仍合法，但不得搬其它字段的整段）。"
-    "跨字段整块搬运会触发 `duplicate_injection` 硬拒绝并**整轮回滚**"
-    "（`prompt↔motion_desc` 等字段对被抓到时，拒收反馈会明确回喂是哪一对）。\n"
+    "**跨字段禁复制红线（C6，仅限 `prompt↔motion_desc`）**：只禁两类——"
+    "① **单字段内部**的重复注入 / 自相矛盾（同一字段把同一段描写写两遍）；"
+    "② `prompt ↔ motion_desc` 的**整块搬运**（真实入口是 `motion_desc or prompt` "
+    "二选一，整块搬运说明有一侧是复制的）。`ff_desc ↔ lf_desc`（同人同貌）、"
+    "`prompt ↔ ff_desc/lf_desc`（总构图与分帧描述天然同源）都是**合法复用**，"
+    "不算重复，**不要为了消重复去删减帧布局信息**。触发 `duplicate_injection` "
+    "会硬拒绝并**整轮回滚**（拒收反馈会明确回喂是哪一对/哪个字段）。\n"
 )
 
 #: 2026-12-05 第 1 章重跑实测（run 20261205T114537）：修复轮在两条已启用规则之间来回

@@ -15,7 +15,6 @@ import re
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_PROJECT_ROOT))
 
-from shared import style_prefix
 from shared.style_prefix import (
     style_profile, ensure_prefix, sanitize_prompt,
     is_empty_scene, style_lock_prompt, frame_canvas_ratio,
@@ -158,7 +157,6 @@ def _get_voice_description(text: str, characters: list) -> str:
         return ""
     try:
         from tts.voice_registry import get_registry
-        from tts.voice_registry import AVAILABLE_VOICES
         reg = get_registry()
         # 用角色属性匹配音色（与 step03 相同逻辑）
         gender, age_range = None, None
@@ -860,10 +858,16 @@ def _build_character_layout_block(shot: dict, characters: list) -> str:
         _note_degraded("step02_video_gen/prompt_builder.py:_build_character_layout_block", _degrade_exc)
 
     probe = " ".join([shot.get("ff_desc", ""), shot.get("main_subject", "")])
-    # 结构化站位（规则51/站位台吸收 v6.35）优先：shot.char_layout 已由 LLM 显式给出
-    # 每出镜角色的 position/facing/role，直接读入清单；文本探测（ff_desc+main_subject）
-    # 作兜底补漏，保证漏填/晚进场角色仍被列出。
-    layout = shot.get("char_layout") or []
+    # 结构化站位（规则51/站位台吸收 v6.35）优先。2026-12-07：唯一事实源改为
+    # `frame_layouts`（`char_layout` 已退场为派生只读视图，见 prompts/main.md:71）；
+    # **仅当整镜没有 frame_layouts 时**才回退旧字段 `char_layout`（旧章节/旧缓存兼容）。
+    _frame_layouts = shot.get("frame_layouts")
+    if isinstance(_frame_layouts, dict) and isinstance(_frame_layouts.get("ff"), list):
+        from shared.frame_spec import get_frame_spec
+        layout = [e for e in get_frame_spec(shot, "ff")
+                  if isinstance(e, dict) and e.get("on_screen") is not False]
+    else:
+        layout = shot.get("char_layout") or []
     known = {c.get("identifier") for c in characters if c.get("identifier")}
     layout_lines = []
     layout_names = set()
@@ -874,7 +878,11 @@ def _build_character_layout_block(shot: dict, characters: list) -> str:
         if not name or name not in known:
             continue  # 只认角色注册表内的名字，防 LLM 编造路人
         layout_names.add(name)
+        _pose = str(item.get("pose", "")).strip()
+        _gaze = str(item.get("gaze_target", "")).strip()
         bits = [b for b in (str(item.get("position", "")).strip(),
+                            ("姿态：" + _pose) if _pose else "",
+                            ("视线：" + _gaze) if _gaze and _gaze != "无" else "",
                             str(item.get("facing", "")).strip()) if b]
         if not bits:
             bits = ["位置/朝向以视频起点描述为准"]

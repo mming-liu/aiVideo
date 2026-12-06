@@ -11,6 +11,7 @@ from __future__ import annotations
 import os
 from pathlib import Path
 import json
+import re
 
 from step01_script_gen.orchestrator import runtime as _mrt
 from step01_script_gen.orchestrator import repair_apply as _mra
@@ -135,6 +136,159 @@ def _downgrade_out_of_delta_audit_issues(audit, active_scope, *,
                 "[COMMIT] 审计项 %s@shot%s 落在未改动镜头（增量作用域 %s），降级为 warning"
                 % (issue.get("code"), issue.get("shot_id"),
                    ",".join(sorted(active_scope))))
+    return changed
+
+
+#: 离场/画外类审计族名标记：模型自造的 `model_audit_*` 码没有登记表，只能按子串归族。
+#: 这些族断言「角色已离场却仍留在帧里」；而 `on_screen=false` 正是契约规定的**离场记录**
+#: （保留条目 + false，见 `prompts/main.md` 铁律 A 与 `repair_prompt._FRAME_COUPLING_REDLINE`）。
+_OFFSCREEN_RETAIN_MARKERS = ("REMAINS", "RETAINED")
+
+_LAYOUT_FRAME_PATH_RE = re.compile(r"^frame_layouts\.(ff|lf|kfs)\b(?:\[(\d+)\])?")
+
+
+def _is_offscreen_retain_claim(issue: dict) -> bool:
+    """这条 blocking 是否在断言「已离场角色仍留在帧里」（离场族）."""
+    code = str(issue.get("code") or "").upper()
+    if code.startswith("MODEL_AUDIT_"):
+        code = code[len("MODEL_AUDIT_"):]
+    return any(marker in code for marker in _OFFSCREEN_RETAIN_MARKERS)
+
+
+def _issue_layout_frames(issue: dict) -> "list[tuple[str, int | None]]":
+    """问题落点 → `[(帧桶, kfs 下标)]`；只认布局路径与 `ff/lf` 的 `frame_id`.
+
+    `kfs` 必须带关键帧下标：整张 `frame_layouts.kfs` 是「所有帧」，无法逐帧核对。
+    """
+    path = str(issue.get("field_path") or "").strip()
+    match = _LAYOUT_FRAME_PATH_RE.match(path)
+    if match:
+        kind = match.group(1)
+        raw_idx = match.group(2)
+        if kind == "kfs":
+            return [("kfs", int(raw_idx))] if raw_idx is not None else []
+        return [(kind, None)]
+    frame_id = str(issue.get("frame_id") or "").strip().lower()
+    if frame_id in ("ff", "lf"):
+        return [(frame_id, None)]
+    return []
+
+
+def _frame_layout_rows(shot: dict, kind: str, idx: "int | None"):
+    """取该帧的人物列表；结构不合法返回 `None`（调用方按「无法核对」处理）."""
+    layouts = (shot or {}).get("frame_layouts")
+    if not isinstance(layouts, dict):
+        return None
+    if kind in ("ff", "lf"):
+        rows = layouts.get(kind)
+    else:
+        buckets = layouts.get("kfs")
+        if not isinstance(buckets, list) or idx is None or not (0 <= idx < len(buckets)):
+            return None
+        rows = buckets[idx]
+    return rows if isinstance(rows, list) else None
+
+
+def _offscreen_layout_false_positive(issue: dict, shots: dict) -> bool:
+    """该离场族 blocker 是否**只命中 `on_screen=false` 的合法离场记录**（= 假阳性）.
+
+    根因（2026-12-06，run 20261206T224915-22144 镜 9 实测死锁）：
+
+      1. 审计按「`lf_desc` 已写离场、`frame_layouts.lf` 里还留着他」判
+         `SUBJECT_REMAINS_AFTER_EXIT`（blocking），**没排除 `on_screen=false`**；
+      2. 修复照建议**删除**该条目（`frame_layouts.lf` 被授权增删）；
+      3. 确定性门 `static_subject_frame_gap` 判「尾帧蒸发」→ 新增 blocking →
+         整组回退（`targets_rolled_back=['shot_9']`）；
+      4. 稿件没变 ⇒ 下一轮审计复用同一结论 ⇒ 再来一次 ⇒ 零改善 BLOCK。
+
+    但 `on_screen=false` 是**契约规定的合法离场记录**（保留条目 + false），不是
+    「还在画内」：该角色在该帧只有 false 条目（没有任何 `on_screen != false` 条目）时，
+    「仍留在帧里」这个断言不成立。
+
+    判据逐条收紧，避免把真问题一起吞掉：
+      · 只认离场族码（`REMAINS` / `RETAINED` 子串）；
+      · `entity_id` 必须是**单个**角色（「甲、乙、丙」合并条目无法逐条核对，不猜）；
+      · 该角色必须在**问题点名的每一帧**都有条目，且所有同名条目都是 `on_screen is False`；
+        同名条目里只要有一条 `on_screen != false`，人确实还在画内 → 保持 blocking。
+    """
+    if str(issue.get("severity") or "").strip() not in ("hard", "visual_risk", "blocking"):
+        return False
+    if not _is_offscreen_retain_claim(issue):
+        return False
+    from step01_script_gen.cross_field_checks import _norm_name
+
+    name = _norm_name(issue.get("entity_id"))
+    # 多实体合并条目（「甲、乙、丙」）无法逐条核对 → 不猜，保持原判。
+    if not name or "、" in name or "," in name:
+        return False
+    shot = shots.get(_shot_index_of(issue.get("shot_id")))
+    if not isinstance(shot, dict):
+        return False
+    frames = _issue_layout_frames(issue)
+    if not frames:
+        return False
+    for kind, idx in frames:
+        rows = _frame_layout_rows(shot, kind, idx)
+        if rows is None:
+            return False
+        entries = [entry for entry in rows
+                   if isinstance(entry, dict) and _norm_name(entry.get("name")) == name]
+        # 该帧没有这个名字的条目 → 不是本条断言的「留在帧里」；有任一 true 条目
+        # → 人确实还在画内，保持 blocking。
+        if not entries or any(entry.get("on_screen") is not False for entry in entries):
+            return False
+    return True
+
+
+def _filter_offscreen_false_positives(issues: list, script: dict) -> "tuple[list, list]":
+    """终审结果规整：**直接剔除**只命中 `on_screen=false` 的离场族误杀（返回保留 + 被剔除项）.
+
+    2026-12-07（用户口径）：终审 LLM 偶发无视规则、把合法离场记录判成「仍留在帧里」。
+    这里在**审计结果落盘前**用稿件事实做确定性兜底；被剔除条目不进入 blocking，
+    只以诊断计数（`offscreen_false_positives`）与逐条记录留痕。
+    """
+    shots = {str(shot.get("index")): shot for shot in ((script or {}).get("shots") or [])
+             if isinstance(shot, dict)}
+    kept: list = []
+    dropped: list = []
+    for issue in issues or []:
+        if not isinstance(issue, dict) or not _offscreen_layout_false_positive(issue, shots):
+            kept.append(issue)
+            continue
+        dropped.append({"code": issue.get("code"),
+                        "shot_id": issue.get("shot_id"),
+                        "frame_id": issue.get("frame_id") or "",
+                        "entity_id": issue.get("entity_id") or "",
+                        "field_path": issue.get("field_path") or ""})
+        _mrt._logger.warn(
+            "[AUDIT] 终审项 %s@shot%s 判「已离场仍留在帧里」，但该角色在目标帧"
+            "只有 on_screen=false 的离场记录（契约合法）→ 确定性过滤（不阻断）"
+            % (issue.get("code"), issue.get("shot_id")))
+    return kept, dropped
+
+
+def _downgrade_offscreen_layout_false_positives(audit: "dict | None", script: dict, *,
+                                               contracts_ok: bool = True) -> int:
+    """消费侧兜底：磁盘复用/旧 payload 里的同类假阳性降为 warning（保留审计痕迹）.
+
+    新跑的终审已在 `_filter_offscreen_false_positives` 处剔除；本函数只覆盖
+    「旧审计包 / 复用结论」这条路径，判据与生产侧同一份
+    `_offscreen_layout_false_positive`，不另写一套。
+    """
+    if not contracts_ok or not isinstance(audit, dict):
+        return 0
+    shots = {str(shot.get("index")): shot for shot in (script.get("shots") or [])
+             if isinstance(shot, dict)}
+    changed = 0
+    for issue in audit.get("issues") or []:
+        if not isinstance(issue, dict) or not _offscreen_layout_false_positive(issue, shots):
+            continue
+        issue["severity"] = "warning"
+        issue["offscreen_layout_false_positive"] = True
+        changed += 1
+        _mrt._logger.warn(
+            "[COMMIT] 复用审计项 %s@shot%s 属离场族假阳性（on_screen=false 是合法离场记录）"
+            "→ 降级为 warning" % (issue.get("code"), issue.get("shot_id")))
     return changed
 
 
@@ -940,6 +1094,17 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
             % (sorted(delta_scope), _delta_diag["carried"],
                _delta_diag["dropped_in_scope"], _delta_diag["dropped_dup"],
                len(payload.get("issues") or []) - _delta_diag["carried"]))
+    # 2026-12-07（用户口径）：终审结果规整的**确定性兜底**——LLM 偶发无视
+    # 「on_screen=false 是合法离场记录」的规则，把已经离场的角色判成「仍留在帧里」。
+    # 只要该角色在点名帧里**只有** false 条目，这条断言就是假阳性：直接剔除，
+    # 并以 `offscreen_false_positives` 计数 + 逐条记录留痕（不阻断提交）。
+    payload["issues"], _offscreen_dropped = _filter_offscreen_false_positives(
+        payload.get("issues") or [], script)
+    if _offscreen_dropped:
+        payload["offscreen_false_positives"] = {
+            "count": len(_offscreen_dropped),
+            "items": _offscreen_dropped,
+        }
     # S03：影子裁决报告（诊断产物，不参与准入、不改写 payload）
     _write_audit_adjudication(payload, script)
     return payload

@@ -61,6 +61,47 @@ def test_video_layout_uses_projection_not_ff_desc_names():
     assert "马车 cart_1 车板" in block
 
 
+def test_video_layout_fallback_reads_frame_layouts_without_char_layout(monkeypatch):
+    """2026-12-07：投影不可用时，站位回退分支也必须优先读 frame_layouts.ff.
+
+    旧实现直读 `shot.char_layout`；迁移后 `char_layout` 已退场，只有
+    `frame_layouts` 的镜头会拿不到任何站位信息（开场清单退回文本探测）。
+    """
+    import shared.prompt_facts as pf
+    from step02_video_gen import prompt_builder as pb
+
+    monkeypatch.setattr(pf, "project_frame_facts",
+                        lambda *a, **k: {"entities": []})
+    shot = {
+        "index": 1, "ff_desc": "甲坐在车板上。", "main_subject": "甲",
+        "frame_layouts": {"ff": [
+            {"name": "甲", "on_screen": True, "position": "车板中央",
+             "pose": "坐在车板上", "gaze_target": "无", "props": []},
+            {"name": "乙", "on_screen": False, "position": "画右",
+             "pose": "站立", "gaze_target": "甲", "props": []},
+        ]},
+    }
+    assert "char_layout" not in shot
+    block = pb._build_character_layout_block(shot, _chars())
+    assert "甲" in block and "车板中央" in block and "坐在车板上" in block
+    assert "乙" not in block, "on_screen=false 的离场记录不得进入开场站位清单"
+
+
+def test_video_layout_still_falls_back_to_char_layout_when_no_frame_layouts(monkeypatch):
+    """无 frame_layouts 的旧章节仍按 char_layout 读取（含 facing/role）."""
+    import shared.prompt_facts as pf
+    from step02_video_gen import prompt_builder as pb
+
+    monkeypatch.setattr(pf, "project_frame_facts",
+                        lambda *a, **k: {"entities": []})
+    shot = {
+        "index": 2, "ff_desc": "甲坐在车板上。", "main_subject": "甲",
+        "char_layout": [{"name": "甲", "position": "画左", "facing": "面向画右", "role": "主"}],
+    }
+    block = pb._build_character_layout_block(shot, _chars())
+    assert "画左" in block and "面向画右" in block and "（主）" in block
+
+
 def test_qc_expected_characters_use_projection_not_chapter_bank():
     from shared.image_qc import build_qc_prompt
 

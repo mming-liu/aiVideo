@@ -96,6 +96,61 @@ def test_g1_unclosed_issue_dropped_by_later_audit_still_blocks(chapter, monkeypa
     _assert_g1_blocks(summary, chapter, "1")
 
 
+def test_g1_unclosed_issue_is_fed_back_into_the_next_repair_round(chapter, monkeypatch):  # noqa: F811 - chapter 为跨模块复用夹具
+    """G1 未闭合条目必须**并回修复输入**，不能只挂着等终局 BLOCK.
+
+    镜 18 实测（run 20261206T224915-22144）：轮 1 报出「步摇已落水、prompt 仍写佩戴」，
+    但该镜被单轮 4 镜容量推迟；轮 2 审计沉默，修复轮只拿到复报的镜 9 → 缺陷一直没人修，
+    G1 记到终局只剩 BLOCK。修复轮只消费传入的 `audit_issues`，所以追踪表里的原始
+    条目必须并回去（本轮 G1 已判定它未被复报且无确定性关闭依据）。
+    """
+    import step01_script_gen.main as m
+    from step01_script_gen.quality_issues import (RULE_SOURCE_FINGERPRINT,
+                                                  RULE_VERSION)
+
+    monkeypatch.setattr(m, "collect_structured_issues",
+                        lambda *a, **k: ([], False, RULE_VERSION))
+    issue_a = _issue("model_audit_PROP_CONTINUITY", "1")
+    issue_b = _issue("model_audit_TEMP_BROKEN", "2")
+
+    def audit_fn(script, n):
+        if n == 1:
+            return _audit_payload(script, issues=[issue_a, issue_b],
+                                  scope=m.STEP01_AUDIT_SCOPE,
+                                  fingerprint=RULE_SOURCE_FINGERPRINT)
+        if n == 2:
+            # 第 2 轮审计**漏报** A（A 仍无确定性关闭依据）
+            return _audit_payload(script, issues=[issue_b],
+                                  scope=m.STEP01_AUDIT_SCOPE,
+                                  fingerprint=RULE_SOURCE_FINGERPRINT)
+        return _audit_payload(script, issues=[],
+                              scope=m.STEP01_AUDIT_SCOPE,
+                              fingerprint=RULE_SOURCE_FINGERPRINT)
+
+    calls = _fake_audit(monkeypatch, audit_fn)
+    seen: list = []
+
+    def repair(script, novel_text, **kw):
+        seen.append([i.code for i in (kw.get("audit_issues") or [])])
+        out = copy.deepcopy(script)
+        if calls["n"] == 1:
+            out["shots"][0]["prompt"] = "镜头1第一轮尝试修复"
+            out["shots"][1]["prompt"] = "镜头2第一轮改写"
+        elif calls["n"] == 2:
+            out["shots"][1]["prompt"] = "镜头2第二轮终稿"
+        return out
+
+    monkeypatch.setattr(m, "_repair_shot_warnings", repair)
+    _, summary = m._commit_step01_outputs(_script(), "")
+
+    assert len(seen) >= 2, summary
+    # 第 1 轮：审计 payload 里的 A/B 原样进入修复
+    assert "model_audit_PROP_CONTINUITY" in seen[0]
+    # 第 2 轮：A 未被复报，但 G1 把它并回修复输入（B 仍在 payload 里）
+    assert "model_audit_PROP_CONTINUITY" in seen[1], seen
+    assert "model_audit_TEMP_BROKEN" in seen[1], seen
+
+
 def test_g1_baseline_does_not_drift_after_unrelated_change_and_revert(chapter, monkeypatch):  # noqa: F811 - chapter 为跨模块复用夹具
     """A2b：轮 1 报 A+B，轮 2 对 A 所在镜头做**无关字段**微调，轮 3 改回原样.
 

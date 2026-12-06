@@ -131,6 +131,13 @@ def test_repair_prompt_contains_c6_cross_field_redline():
     assert "跨字段禁复制红线" in redline
     assert "duplicate_injection" in redline
     assert "整轮回滚" in redline
+    # 054396f 口径：只禁「单字段内部重复」与「prompt↔motion_desc 整块搬运」；
+    # ff↔lf（同人同貌）与 prompt↔ff/lf（总构图与分帧同源）是合法复用，
+    # 不能再写成「只有 ff↔lf 合法」。
+    assert "prompt ↔ motion_desc" in redline
+    assert "ff_desc ↔ lf_desc" in redline
+    assert "`prompt ↔ ff_desc/lf_desc`" in redline
+    assert "合法复用" in redline
     coupling = _rr._FRAME_COUPLING_REDLINE
     assert "改名与离场联动红线" in coupling
     # 身份合并时新名字不得写进空镜帧描述（会触发 offscreen_character_name_leak）

@@ -1273,6 +1273,60 @@ def test_layout_path_shapes_are_pinned_in_the_audit_contract():
     assert "kfs[2].props" in _desc, "schema 要显式点名这个无效形状"
 
 
+def test_audit_contract_declares_offscreen_false_is_legal():
+    """离场记录 `on_screen:false` 是契约合法写法，硬穿帮不得把它算作「还在画内」.
+
+    真实死锁（run 20261206T224915-22144 镜 9）：审计按「lf 里还留着他」判 blocking
+    并要求删条目；修复删了 → `static_subject_frame_gap` 判尾帧蒸发 → 整轮回退。
+    """
+    import step01_script_gen.audit as audit
+
+    _rules = audit._AUDIT_RULES_TEMPLATE
+    assert "on_screen: false" in _rules
+    assert "static_subject_frame_gap" in _rules
+    assert "离场/画外记录" in _rules
+    assert "只数 `on_screen != false`" in _rules
+
+
+def test_audit_contract_retires_temporal_plan_leaf_and_schema_microlock():
+    """`temporal_plan` 已退场（时间分段只写 motion_desc），不得再出现在合法叶子清单.
+
+    同时钉住 `AUDIT_SCHEMA` 里 field_path 的旧微创锁话术（「写条目叶子只授权改名字，
+    删除会被回填」）已随 R1 一起退场。
+    """
+    import step01_script_gen.audit as audit
+
+    _rules = audit._AUDIT_RULES_TEMPLATE
+    assert "**不要写 `temporal_plan`**" in _rules
+    _leaf_lines = [line for line in _rules.splitlines() if "只写该镜头里" in line]
+    assert _leaf_lines, "规则里必须保留合法叶子清单"
+    _leaf_list = _leaf_lines[0].split("**不要写")[0]
+    assert "temporal_plan" not in _leaf_list, "temporal_plan 不得再作为合法修复目标"
+
+    _items = audit.AUDIT_SCHEMA["schema"]["properties"]["issues"]["items"]
+    _desc = (_items["properties"]["repair_targets"]["items"]
+             ["properties"]["field_path"]["description"])
+    assert "只授权改名字" not in _desc
+    assert "删除会被回填" not in _desc
+    assert "frame_layouts.kfs[关键帧下标]" in _desc
+
+
+def test_audit_contract_no_longer_claims_the_retired_r1_microlock():
+    """R1（2026-12-06）已退场「保留条目逐字核对 / 只允许纯增删」的微创锁口径.
+
+    这些说法与 `repair_fields.allowed_repair_fields` 的单镜视觉面整修直接矛盾，
+    会让模型不敢改 `on_screen` / 不敢删补条目，转而给出撞铁律的「删整条」建议。
+    """
+    import step01_script_gen.audit as audit
+
+    _rules = audit._AUDIT_RULES_TEMPLATE
+    for _stale in ("逐字核对", "只允许纯增删", "一条问题只做一件事",
+                   "没列出的改动会被"):
+        assert _stale not in _rules, "R1 已退场的措辞残留：%s" % _stale
+    assert "视觉面" in _rules and "整面授权" in _rules
+    assert "契约面" in _rules
+
+
 def test_two_person_keyframe_requires_the_person_index():
     """kf2 有两个人 → `kfs[2].props` 无效（不猜是谁）；`kfs[2][0]`/`[2][1]` 都有效."""
     _sbi = {"shot_5": _two_person_shot(5)}

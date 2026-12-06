@@ -758,11 +758,21 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 _note_degraded("step01_script_gen/main.py:_commit_step01_outputs", _degrade_exc)
         # blocking = 审计条目 ∪ 确定性质量门条目（两者都必须被修掉才算通过）
         if _contracts_ok:
+            # 2026-12-06（镜 9 死锁）：离场族假阳性必须**先于** blocking 汇总降级——
+            # `on_screen=false` 是合法离场记录，审计却常判「仍留在帧里」并要求删条目，
+            # 删了又会撞 `static_subject_frame_gap`（尾帧蒸发）→ 整轮回退死锁。
+            _offscreen_downgraded = _mfa._downgrade_offscreen_layout_false_positives(
+                audit, script, contracts_ok=True)
             _downgraded = _mfa._downgrade_locked_only_audit_issues(audit, contracts_ok=True)
             _stage_downgraded = _mfa._downgrade_stage_enum_false_positives(
                 audit, script, contracts_ok=True)
             _delta_downgraded = _mfa._downgrade_out_of_delta_audit_issues(
                 audit, _active_audit_scope, contracts_ok=True)
+            if _offscreen_downgraded:
+                _mrt._logger.warn(
+                    "[COMMIT] 本轮 %d 条「已离场仍留在帧里」审计项只命中 on_screen=false"
+                    " 的离场记录（契约合法），已降级为 warning"
+                    % _offscreen_downgraded)
             if _downgraded:
                 _mrt._logger.warn(
                     "[COMMIT] 本轮 %d 条审计项仅指向已过契约门的锁定字段，已降级为 warning"
@@ -1026,12 +1036,39 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                    _paired.get("remaining_attempts_total")))
             _mrt._logger.warn("[COMMIT] " + summary["detail"])
             break
+        # G1（2026-12-06，镜 18 步摇实测）：跨轮追踪到的未闭合问题不能只挂在
+        # `blocking` 清单上等终局——修复轮只消费审计 payload 里的 issues，模型下一轮
+        # 不复报它，它就永远排不进修复队列（镜 18：轮 1 报出但被单轮 4 镜容量推迟，
+        # 轮 2 审计沉默，G1 一路记到终局仍无人修）。这里把追踪表里的原始问题按
+        # **当前稿**复核后并回本轮修复输入：路径仍真实存在 → 正常定向修复；路径已
+        # 失效 → 不注入（交给 G1 终局，不制造新的不可修目标）。
+        _repair_audit_issues = _mfa._audit_payload_to_issues(audit)
+        if _g1_unclosed:
+            from step01_script_gen.repair_fields import validate_repair_targets as _vrt
+            _g1_inject: list = []
+            for _gi in _g1_unclosed:
+                _gi_rt = getattr(_gi, "repair_targets", None)
+                if not _gi_rt:
+                    continue
+                _gi_valid, _gi_rejected = _vrt(_gi_rt, _shots_by_id_rt)
+                if _gi_rejected or not _gi_valid:
+                    _mrt._logger.warn(
+                        "[COMMIT] G1 未闭合条目 %s@shot%s 的修复目标已失效（%s），"
+                        "不注入修复轮，保留终局判定"
+                        % (_gi.code, _gi.shot_id, (_gi_rejected or [""])[0]))
+                    continue
+                _g1_inject.append(_gi)
+            if _g1_inject:
+                _mrt._logger.warn(
+                    "[COMMIT] G1 未闭合条目不依赖模型复报，直接并入本轮定向修复：%s"
+                    % [(i.code, i.shot_id) for i in _g1_inject[:4]])
+                _repair_audit_issues = _repair_audit_issues + _g1_inject
         repaired = _mrr._repair_shot_warnings(
             script, novel_text,
             bank=(hook_ctx or {}).get("bank"),
             objects_bank=(hook_ctx or {}).get("objects_bank"),
             model=audit_model,
-            audit_issues=_mfa._audit_payload_to_issues(audit),
+            audit_issues=_repair_audit_issues,
             max_rounds=1,          # §1.1：提交点每一轮只发一次修复调用
             repair_diag=_repair_diag,
             block_reasons=_repair_block_reasons,

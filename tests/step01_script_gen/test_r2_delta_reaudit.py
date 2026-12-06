@@ -251,6 +251,23 @@ class TestDeltaAuditPrompt:
         assert "第一行原文" in text and "goal" in text
         assert "仅作上下文参考" in text or "不送审" in text
 
+    def test_delta_context_carries_full_chapter_duration_fields(self):
+        """时长规则判 `body_duration`，delta 视图必须给**全章**三个口径.
+
+        旧实现只传 `total_duration`，增量终审只能拿它或「范围内几镜之和」冒充
+        正片时长——规则 6 判的不是这两个数。
+        """
+        script = {"hook": {"duration_sec": 5.0}, "total_duration": 120.0,
+                  "shots": [{"index": 1, "duration_sec": 40.0},
+                            {"index": 2, "duration_sec": 45.0},
+                            {"index": 3, "duration_sec": 30.0}]}
+        ctx = _delta_audit_context_block("原文", {}, script, {2})
+        assert '"body_duration": 115.0' in ctx, ctx
+        assert '"hook_duration": 5.0' in ctx, ctx
+        assert '"total_duration": 120.0' in ctx, ctx
+        assert "只按 `body_duration` 判" in ctx
+        assert "不重复判定全章总时长" in ctx
+
 
 # ---------------------------------------------------------------------------
 # R2：增量 issue 合并
