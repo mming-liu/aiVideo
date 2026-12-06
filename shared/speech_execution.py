@@ -731,11 +731,16 @@ def normalize_single_window_text_spans(script, *, plan=None) -> list:
     return changes
 
 
-def _free_window_span(windows, duration):
+def _free_window_span(windows, duration, *, avoid=()):
     """镜内**未被已有窗口占用**的区间（取最宽的一段）；没有可信区间返回 `None`.
 
-    已有窗口畸形/时间非法时返回 `None`：本函数只补缺失的旁白窗口，不替畸形窗口
+    已有窗口畸形/时间非法时返回 `None`：本函数只补缺失的窗口，不替畸形窗口
     做修复，也不在无法证明不重叠时硬塞一条新窗口。
+
+    `avoid`：额外**必须避开**的区间（如说话人在本镜的占嘴时段）。补一条压在占嘴
+    区间上的对白窗口会立刻触发 `speech_mouth_conflict`（reject）——把「补窗口」变成
+    「造新阻塞」，所以这些区间与已有窗口同等对待；数值不合法的 `avoid` 条目直接
+    忽略（它是补窗的附加约束，不是被校验的契约字段）。
     """
     _duration = _number(duration)
     if _duration is None or _duration <= 0:
@@ -748,6 +753,15 @@ def _free_window_span(windows, duration):
         end = _number(window.get("end_sec"))
         if start is None or end is None or end <= start:
             return None
+        start = max(0.0, start)
+        end = min(_duration, end)
+        if end > start:
+            spans.append((start, end))
+    for raw_start, raw_end in avoid or ():
+        start = _number(raw_start)
+        end = _number(raw_end)
+        if start is None or end is None or end <= start:
+            continue
         start = max(0.0, start)
         end = min(_duration, end)
         if end > start:
@@ -776,31 +790,133 @@ def _free_window_span(windows, duration):
     return start, end
 
 
-def fill_missing_narration_windows(script, *, plan=None) -> list:
-    """画外旁白（Nk）漏写/重复写 `speech.windows` 的**确定性归一**（Step01 终稿门前）.
+def _speaker_on_screen(shot, speaker) -> bool:
+    """说话人在本镜**任一帧**布局里是否有「在场」条目（`on_screen != false`）.
 
-    **只处理 `voice_delivery == "narration"` 的声音**（对白 Dk 与
-    `inner_monologue` 一律不动，仍由 `gate_problems` 原严格口径判）。两类归一：
+    只看事实：`frame_layouts.ff` / `.lf` / 各 `kfs[i]` 里名字等于说话人、且
+    `is_on_screen` 为真的条目。没有条目（含整镜没有 `frame_layouts`）⇒ 不在场：
+    「画外音」是保守解读——它不宣称口型，不会与画面自相矛盾。
+    """
+    from shared.frame_spec import is_on_screen
+
+    layout = (shot or {}).get("frame_layouts") if isinstance(shot, dict) else None
+    if not isinstance(layout, dict):
+        return False
+    rows: list = []
+    for key in ("ff", "lf"):
+        value = layout.get(key)
+        if isinstance(value, list):
+            rows.append(value)
+    kfs = layout.get("kfs")
+    if isinstance(kfs, list):
+        rows.extend(row for row in kfs if isinstance(row, list))
+    for row in rows:
+        for entry in row:
+            if not isinstance(entry, dict):
+                continue
+            if str(entry.get("name") or "").strip() != speaker:
+                continue
+            if is_on_screen(entry):
+                return True
+    return False
+
+
+def _speaker_mouth_blocks(shot, speaker) -> tuple:
+    """说话人在本镜的**占嘴时段** → `((start_sec, end_sec), …)`（供补窗避让）."""
+    block = (shot or {}).get("speech") if isinstance(shot, dict) else None
+    raw = block.get("mouth_blocks") if isinstance(block, dict) else None
+    out: list = []
+    for item in raw or []:
+        if not isinstance(item, dict):
+            continue
+        if str(item.get("actor") or "") != speaker:
+            continue
+        out.append((item.get("start_sec"), item.get("end_sec")))
+    return tuple(out)
+
+
+def _single_shot_window_plan(ref, delivery, voice, speaker, carrier, raw_windows, shots):
+    """单镜零窗口的 **Dk / inner_monologue** 补窗计划；不确定一律返回 `None`.
+
+    2026-12-06 实测（第 1 章 Step01）：模型整章 24 镜**一条 `speech` 都没写**
+    （台词与字幕都写了），而旁白兜底按设计只补 `Nk` ⇒ 12 个对白镜全部
+    `speech_window_missing` → `SpeechExecutionBlocked` 炸掉整章。单镜承载、零窗口、
+    镜长有效时，缺口文本（整条）与时间位置（整镜）都是**唯一确定的**，可像旁白
+    一样确定性补齐：
+
+    - `inner_monologue`：不张口 ⇒ `off_screen` / `out_of_frame` / `none`；
+    - `spoken`（Dk）：说话人在本镜 `frame_layouts` 里有在场条目 ⇒
+      `on_screen` / `visible` / `performance`，否则 ⇒ `off_screen` /
+      `out_of_frame` / `none`（画外音，不宣称口型）。在场时把该说话人的占嘴时段
+      一并作为避让区间，避免补出一条压在「不能说话」区间上的窗口。
+
+    **不猜**（返回 `None`，仍交 `gate_problems` 原严格口径）：已有任何窗口（缺口
+    文本未知）、多镜拆分（切分点未知）、镜长缺失/非法、声音无文本。
+    """
+    if raw_windows:
+        return None
+    if len(carrier) != 1:
+        return None
+    index = carrier[0]
+    shot = shots.get(index)
+    if not isinstance(shot, dict):
+        return None
+    duration = _shot_duration(shot)
+    if duration is None or duration <= 0:
+        return None
+    text = str((voice or {}).get("text") or "")
+    if not text:
+        return None
+    plan: dict = {
+        "ref": ref, "index": index, "delivery": delivery,
+        "text_span": [0, len(text)], "prune_dependent": False,
+        "speaker_visibility": SPEAKER_OFF_SCREEN,
+        "mouth_visibility": MOUTH_OUT_OF_FRAME,
+        "sync_requirement": SYNC_NONE,
+        "avoid": (),
+    }
+    if delivery == DELIVERY_SPOKEN and speaker and _speaker_on_screen(shot, speaker):
+        plan.update({
+            "speaker_visibility": SPEAKER_ON_SCREEN,
+            "mouth_visibility": MOUTH_VISIBLE,
+            "sync_requirement": SYNC_PERFORMANCE,
+            "avoid": _speaker_mouth_blocks(shot, speaker),
+        })
+    return plan
+
+
+def fill_missing_narration_windows(script, *, plan=None) -> list:
+    """漏写 `speech.windows` 的**确定性归一**（Step01 终稿门前）.
+
+    2026-12-06 扩展：除画外旁白（`narration`）外，**单镜承载、零窗口、镜长有效**的
+    对白（`Dk`）与 `inner_monologue` 也补——
+
+    | 声音类型 | 补出的窗口 |
+    | --- | --- |
+    | `narration`（画外旁白） | `off_screen` / `out_of_frame` / `none` |
+    | `inner_monologue`（心声） | `off_screen` / `out_of_frame` / `none` |
+    | `dialogue`，说话人在本镜在场 | `on_screen` / `visible` / `performance` |
+    | `dialogue`，说话人不在场 | `off_screen` / `out_of_frame` / `none` |
+
+    `text_span` 一律 `[0, len(voice_text)]`，起止落在镜长内、不与同镜已有窗口重叠，
+    并避开说话人的占嘴时段（否则补窗会造出 `speech_mouth_conflict`）。三类归一：
 
     1. **补窗口**：声音在本稿没有任何窗口，且承载它的镜头只有一个（或多个承载镜中
-       只有一个的 `narration_segment` 含该旁白文本）时，在该镜补一条标准画外窗口：
-       `speaker_visibility="off_screen"`、`mouth_visibility="out_of_frame"`、
-       `sync_requirement="none"`、`text_span=[0, len(voice_text)]`，起止落在镜长内
-       且不与同镜已有窗口重叠。
-    2. **去重复承载**：声音已由某一镜完整覆盖，其余承载镜只是 `plan_refs` 重复声明
-       该旁白节拍、自身 `narration_segment` 不含该文本时，撤下这些镜头的对应旁白
-       节拍声明。**不改任何文本**，被撤节拍必须仍由其他镜头承载；改完若
+       只有一个的 `narration_segment` 含该旁白文本）时，在该镜补一条窗口。
+    2. **去重复承载**（仅旁白）：声音已由某一镜完整覆盖，其余承载镜只是 `plan_refs`
+       重复声明该旁白节拍、自身 `narration_segment` 不含该文本时，撤下这些镜头的
+       对应旁白节拍声明。**不改任何文本**，被撤节拍必须仍由其他镜头承载；改完若
        `check_event_contract` 不再通过则整体回退。给重复承载镜再补一条 `[0, len]`
        会与既有窗口重叠、触发 `speech_text_coverage_overlap`，所以这类形态不能
        用补窗口解决。
 
     其它形态（已有部分窗口但未覆盖全、多镜各覆盖一段、多镜窗口、承载镜确实含
-    该旁白文本却漏窗口、时长缺失、计划未声明契约）一律**不猜**，交门禁按原
+    该文本却漏窗口、时长缺失、计划未声明契约）一律**不猜**，交门禁按原
     严格口径判定。幂等：第二次调用返回空表。
 
     Returns:
         `[{"action": "fill_window", "shot_index", "voice_ref", "text_span",
-           "start_sec", "end_sec", "chars"}]` 或
+           "start_sec", "end_sec", "chars", "delivery"}]` 或
         `[{"action": "prune_plan_ref", "shot_index", "voice_ref", "beats"}]`
         ——只含实际改动，供调用方写日志（本函数不打印、不落盘）。
     """
@@ -822,7 +938,7 @@ def fill_missing_narration_windows(script, *, plan=None) -> list:
         return []
     try:
         from step01_script_gen.plan_feasibility import (
-            BeatRecord, VOICE_KIND_NARRATION, coerce_ref_index,
+            BeatRecord, VOICE_KIND_DIALOGUE, VOICE_KIND_NARRATION, coerce_ref_index,
             shot_voice_entries, voice_text_key)
     except Exception:                     # noqa: BLE001 —— 读不出承载关系就不猜
         return []
@@ -844,7 +960,10 @@ def fill_missing_narration_windows(script, *, plan=None) -> list:
         except Exception:                 # noqa: BLE001 —— 该镜承载读不出就跳过
             continue
         for entry in carried_entries:
-            if str(entry.get("kind")) != VOICE_KIND_NARRATION:
+            # 承载关系本身不分声音类型；**补窗范围**由下面的 `voice_delivery`
+            # 决定（旁白走原有归一，对白/心声只走「单镜零窗口」这一条确定性分支）。
+            if str(entry.get("kind")) not in (VOICE_KIND_NARRATION,
+                                             VOICE_KIND_DIALOGUE):
                 continue
             ref = str(entry.get("id") or "")
             if ref:
@@ -874,7 +993,17 @@ def fill_missing_narration_windows(script, *, plan=None) -> list:
     window_plans: list = []
     prune_plans: list = []
     for ref in sorted(carried):
-        if deliveries.get(ref) != DELIVERY_NARRATION:
+        carrier = sorted(set(carried[ref]))
+        _delivery = deliveries.get(ref)
+        if _delivery in (DELIVERY_SPOKEN, DELIVERY_INNER):
+            _one = _single_shot_window_plan(
+                ref, _delivery, entries.get(ref),
+                _voice_speaker(entries.get(ref) or {}, plan),
+                carrier, windows_by_ref.get(ref) or [], shots)
+            if _one is not None:
+                window_plans.append(_one)
+            continue
+        if _delivery != DELIVERY_NARRATION:
             continue
         voice = entries.get(ref)
         if voice is None:
@@ -882,7 +1011,6 @@ def fill_missing_narration_windows(script, *, plan=None) -> list:
         text = str(voice.get("text") or "")
         if not text:
             continue
-        carrier = sorted(set(carried[ref]))
         raw_windows = windows_by_ref.get(ref) or []
         norm_windows: list = []
         malformed = False
@@ -967,7 +1095,7 @@ def fill_missing_narration_windows(script, *, plan=None) -> list:
                 for shot, snapshot, _beats in plan_item["items"]:
                     shot["plan_refs"]["beats"] = snapshot
             prune_plans = []
-            window_plans = [p for p in window_plans if not p["prune_dependent"]]
+            window_plans = [p for p in window_plans if not p.get("prune_dependent")]
 
     changes: list = []
     for plan_item in prune_plans:
@@ -993,22 +1121,25 @@ def fill_missing_narration_windows(script, *, plan=None) -> list:
             block["windows"] = windows
         elif not isinstance(windows, list):
             continue
-        span = _free_window_span(windows, _shot_duration(shot))
+        span = _free_window_span(windows, _shot_duration(shot),
+                                 avoid=plan_item.get("avoid") or ())
         if span is None:
             continue
         start, end = span
         windows.append({
             "voice_ref": ref, "text_span": [0, len(text)],
             "start_sec": start, "end_sec": end,
-            "speaker_visibility": SPEAKER_OFF_SCREEN,
-            "mouth_visibility": MOUTH_OUT_OF_FRAME,
-            "sync_requirement": SYNC_NONE,
+            "speaker_visibility": plan_item.get("speaker_visibility",
+                                                SPEAKER_OFF_SCREEN),
+            "mouth_visibility": plan_item.get("mouth_visibility", MOUTH_OUT_OF_FRAME),
+            "sync_requirement": plan_item.get("sync_requirement", SYNC_NONE),
         })
         changes.append({"action": "fill_window",
                         "shot_index": index, "voice_ref": ref,
                         "text_span": [0, len(text)],
                         "start_sec": start, "end_sec": end,
-                        "chars": len(text)})
+                        "chars": len(text),
+                        "delivery": plan_item.get("delivery", DELIVERY_NARRATION)})
     return changes
 
 

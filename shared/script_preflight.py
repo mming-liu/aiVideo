@@ -335,13 +335,36 @@ _C6_FIELDS = (("prompt", "prompt"), ("ff_desc", "ff"), ("lf_desc", "lf"),
               ("motion_desc", "motion"))
 _C6_JOIN_LABEL = "prompt/ff/lf/motion"
 
+#: C6 跨字段重复注入的**豁免字段对**（真实入口从不把两者并拼成一份提交文本）：
+#:
+#: - `ff_desc ↔ lf_desc`：首尾帧复用同一角色外观是硬要求（同人同貌），不是事故；
+#: - `prompt ↔ ff_desc` / `prompt ↔ lf_desc`：`prompt` 是「画面总构图」聚合稿，
+#:   与首/尾帧描述天然讲同一批人同一批位置；图片侧两帧各自独立成稿，从不并拼。
+#:
+#: `prompt ↔ motion_desc` **不豁免**：两者在视频入口是 `motion_desc or prompt`
+#: 的二选一产物，整块搬运说明其中一侧是复制的。
+_CROSS_FIELD_EXEMPT_PAIRS = frozenset({
+    frozenset(("ff_desc", "lf_desc")),
+    frozenset(("prompt", "ff_desc")),
+    frozenset(("prompt", "lf_desc")),
+})
+
 
 def _duplicate_cross_field(texts: dict) -> list[tuple[str, str]]:
-    """跨字段 ≥24 字整块搬运（ff↔lf 合法复用豁免）.
+    """跨字段 ≥24 字整块搬运（**真实入口从不会拼在一起的字段对**豁免）.
 
     2026-11-15 修订：首尾帧**合法复用**同一角色外观描述（同人同貌是硬要求）
     不得判缺陷——豁免 ff_desc↔lf_desc 这一对；其余字段对的整块逐字搬运
     （如把 prompt 里的描述段原样搬进 motion_desc）是模板拼接事故，保留 hard。
+
+    2026-12-06 修订（复核）：**再豁免 prompt↔ff_desc / prompt↔lf_desc**。真实入口
+    从不把 `prompt` 与首/尾帧描述并拼成一份提交文本——图片侧 ff/lf 各自独立成稿
+    （`_build_final_frame_prompt` 单字段），视频侧是 `motion_desc or prompt` 二选一
+    （见 `check_duplicate_injection` 的同类说明）。`prompt` 本就是「画面总构图」，
+    与首帧描述讲同一批人物同一批位置，逐字复用一段是**正常写法**，不是拼接事故；
+    判 hard 只会让模型为了消警而删掉一帧的布局信息。`prompt↔motion_desc` 仍是
+    hard（两者在真实入口是「二选一」的两个不同产物，整块搬运说明有一侧是复制的），
+    单字段内部的 `find_contradictions` 也不受影响。
 
     Returns:
         `[(字段对标签, 问题文案)]`；字段对标签形如 ``"prompt↔motion_desc"``，
@@ -351,8 +374,8 @@ def _duplicate_cross_field(texts: dict) -> list[tuple[str, str]]:
     issues: list[tuple[str, str]] = []
     for i, a in enumerate(fields):
         for b in fields[i + 1:]:
-            if {a, b} == {"ff_desc", "lf_desc"}:
-                continue  # 首尾帧同人同貌 = 合法复用，不是重复注入
+            if frozenset((a, b)) in _CROSS_FIELD_EXEMPT_PAIRS:
+                continue  # 合法复用 / 真实入口从不并拼：不是重复注入
             ta, tb = texts.get(a) or "", texts.get(b) or ""
             for p in range(0, max(0, len(ta) - 24 + 1)):
                 win = ta[p:p + 24]
@@ -382,8 +405,8 @@ def check_duplicate_injection(shot: dict) -> list[dict]:
 
     新口径：**逐字段**自检（与 step02a 真实入口逐帧 prompt 检查同一语义，
     字段内部矛盾/重复注入 → hard，frame 标签为字段名）；跨字段整块搬运
-    另走 `_duplicate_cross_field`（ff↔lf 豁免，其余保留 hard，frame 标签
-    沿用「prompt/ff/lf/motion」以保持台账口径兼容）。
+    另走 `_duplicate_cross_field`（`ff↔lf`、`prompt↔ff/lf` 豁免，`prompt↔motion_desc`
+    等仍保留 hard，frame 标签沿用字段对以保持台账口径兼容）。
     """
     from shared.prompt_contradiction import find_contradictions
     idx = int(shot.get("index") or 0)

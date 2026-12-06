@@ -107,7 +107,7 @@ def test_missing_offscreen_narration_window_is_filled_and_gate_passes():
     assert changes == [{"action": "fill_window", "shot_index": 2,
                         "voice_ref": "N1", "text_span": want_span,
                         "start_sec": 0.0, "end_sec": 8.0,
-                        "chars": len(NARRATION)}], changes
+                        "chars": len(NARRATION), "delivery": "narration"}], changes
     windows = script["shots"][0]["speech"]["windows"]
     assert windows == [{"voice_ref": "N1", "text_span": want_span,
                         "start_sec": 0.0, "end_sec": 8.0,
@@ -149,6 +149,107 @@ def test_missing_speech_block_is_created_for_narration():
     assert se.fill_missing_narration_windows(script)
     assert script["shots"][0]["speech"]["windows"][0]["voice_ref"] == "N1"
     _execution, problems = se.gate_problems(script)
+    assert not se.rejects(problems), problems
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-06 扩展：单镜零窗口的 Dk / inner_monologue 同样确定性补窗
+#
+# 实测第 1 章 Step01：模型整章 24 镜一条 `speech` 都没写（台词与字幕都写了），
+# 旧兜底只补旁白 Nk ⇒ 12 个对白镜全部 `speech_window_missing` 硬拒，整章重跑。
+# ---------------------------------------------------------------------------
+def _with_layout(shot, entries, *, lf_entries=None):
+    shot["frame_layouts"] = {"ff": [dict(e) for e in entries],
+                            "lf": [dict(e) for e in (lf_entries or entries)],
+                            "kfs": []}
+    return shot
+
+
+def test_dialogue_with_speaker_absent_from_layout_fills_offscreen_window():
+    """说话人不在本镜布局 ⇒ 画外音（off_screen / out_of_frame / none）."""
+    plan = _plan(narration="", dialogue=[DIALOGUE])
+    script = _script(plan, _shot(beats=(1,), segment="甲：桥已修好"))
+    changes = se.fill_missing_narration_windows(script)
+    assert changes == [{"action": "fill_window", "shot_index": 2,
+                        "voice_ref": "D1", "text_span": [0, len(DIALOGUE)],
+                        "start_sec": 0.0, "end_sec": 8.0,
+                        "chars": len(DIALOGUE), "delivery": "spoken"}], changes
+    window = script["shots"][0]["speech"]["windows"][0]
+    assert window["speaker_visibility"] == se.SPEAKER_OFF_SCREEN
+    assert window["mouth_visibility"] == se.MOUTH_OUT_OF_FRAME
+    assert window["sync_requirement"] == se.SYNC_NONE
+    execution, problems = se.gate_problems(script)
+    assert execution["status"] == se.STATUS_RESOLVED, problems
+    assert not se.rejects(problems), problems
+
+
+def _plan_with_speaker(*, speaker="甲", dialogue=DIALOGUE):
+    """带说话人解析的对白计划（`_voice_speaker` 走 `dialogue_speakers`）."""
+    plan = _plan(narration="", dialogue=[dialogue])
+    plan["lightweight_plan"] = {"schema": "lightweight_plan.v1"}
+    plan["voice_units"] = [{"echo_text": dialogue, "speaker": speaker,
+                            "source_kind": "novel_speech"}]
+    return plan
+
+
+def test_dialogue_with_speaker_on_screen_fills_performance_window():
+    """说话人在本镜 ff 布局里在场 ⇒ 对白窗口带口型（performance/visible/on_screen）."""
+    plan = _plan_with_speaker()
+    shot = _with_layout(_shot(beats=(1,), segment="甲：桥已修好"),
+                        [{"name": "甲", "pose": "立于桥头"}])
+    script = _script(plan, shot)
+    changes = se.fill_missing_narration_windows(script)
+    assert len(changes) == 1 and changes[0]["voice_ref"] == "D1", changes
+    window = shot["speech"]["windows"][0]
+    assert window["speaker_visibility"] == se.SPEAKER_ON_SCREEN
+    assert window["mouth_visibility"] == se.MOUTH_VISIBLE
+    assert window["sync_requirement"] == se.SYNC_PERFORMANCE
+    _execution, problems = se.gate_problems(script)
+    assert not se.rejects(problems), problems
+
+
+def test_dialogue_speaker_present_only_in_a_kf_frame_is_on_screen():
+    """在场判定看**全部帧**：人只在 kfs[i] 里有条目也算在场（不能因首帧没有就判画外）."""
+    plan = _plan_with_speaker()
+    shot = _shot(beats=(1,), segment="甲：桥已修好")
+    shot["frame_layouts"] = {"ff": [{"name": "乙"}], "lf": [{"name": "乙"}],
+                             "kfs": [[{"name": "乙"}, {"name": "甲", "on_screen": True}]]}
+    script = _script(plan, shot)
+    assert se.fill_missing_narration_windows(script)
+    window = shot["speech"]["windows"][0]
+    assert window["speaker_visibility"] == se.SPEAKER_ON_SCREEN
+    assert window["sync_requirement"] == se.SYNC_PERFORMANCE
+
+
+def test_filled_dialogue_window_avoids_the_speakers_mouth_block():
+    """补窗必须避开说话人的占嘴时段，否则「补窗口」会造出 speech_mouth_conflict."""
+    plan = _plan_with_speaker()
+    shot = _with_layout(_shot(beats=(1,), segment="甲：桥已修好"),
+                        [{"name": "甲", "pose": "负手而立"}])
+    shot["speech"]["mouth_blocks"] = [{"actor": "甲", "start_sec": 0.0,
+                                       "end_sec": 4.0, "reason": "咬住绳头打结"}]
+    script = _script(plan, shot)
+    changes = se.fill_missing_narration_windows(script)
+    assert len(changes) == 1, changes
+    assert changes[0]["start_sec"] == 4.0 and changes[0]["end_sec"] == 8.0, changes
+    _execution, problems = se.gate_problems(script)
+    assert not se.rejects(problems), problems
+
+
+def test_inner_monologue_zero_window_is_filled_offscreen():
+    """心声单镜承载、零窗口 ⇒ 补 off_screen/out_of_frame/none（不张口）."""
+    plan = _plan(narration_delivery=se.DELIVERY_INNER)
+    script = _script(plan, _shot(segment="旁白：门前那根细竿子上光秃秃的"))
+    changes = se.fill_missing_narration_windows(script)
+    assert changes == [{"action": "fill_window", "shot_index": 2,
+                        "voice_ref": "N1", "text_span": [0, len(NARRATION)],
+                        "start_sec": 0.0, "end_sec": 8.0,
+                        "chars": len(NARRATION),
+                        "delivery": se.DELIVERY_INNER}], changes
+    window = script["shots"][0]["speech"]["windows"][0]
+    assert window["sync_requirement"] == se.SYNC_NONE
+    execution, problems = se.gate_problems(script)
+    assert execution["status"] == se.STATUS_RESOLVED, problems
     assert not se.rejects(problems), problems
 
 
@@ -230,24 +331,26 @@ def test_duplicate_carrier_is_kept_when_contract_would_break():
 
 
 # ---------------------------------------------------------------------------
-# 反例：对白 / 心声 / 多镜 / 已有部分窗口 / 时长缺失 / 旧稿一律不补
+# 反例：多镜拆分 / 已有部分窗口 / 时长缺失 / 旧稿一律不补
 # ---------------------------------------------------------------------------
-def test_dialogue_missing_window_is_still_rejected():
+def test_split_dialogue_across_two_shots_is_not_filled():
+    """同一句台词由两个镜头承载 ⇒ 切分点未知，保持原拒收（不猜）."""
     plan = _plan(narration="", dialogue=[DIALOGUE])
-    script = _script(plan, _shot(beats=(1,), segment="甲：桥已修好"))
+    script = _script(plan, _shot(index=2, beats=(1,), segment="甲：桥已修好"),
+                     _shot(index=3, beats=(1,), segment="桥已修好"))
     assert se.fill_missing_narration_windows(script) == []
+    assert all(not s["speech"]["windows"] for s in script["shots"])
     _execution, problems = se.gate_problems(script)
     assert any(p["code"] == "speech_window_missing" and p.get("voice_ref") == "D1"
                for p in se.rejects(problems)), problems
 
 
-def test_inner_monologue_is_not_filled():
+def test_split_inner_monologue_across_two_shots_is_not_filled():
     plan = _plan(narration_delivery=se.DELIVERY_INNER)
-    script = _script(plan, _shot(segment="旁白：门前那根细竿子上光秃秃的"))
+    script = _script(plan, _shot(index=2), _shot(index=3))
     assert se.fill_missing_narration_windows(script) == []
     _execution, problems = se.gate_problems(script)
-    assert any(p["code"] == "speech_window_missing" and p.get("voice_ref") == "N1"
-               for p in se.rejects(problems)), problems
+    assert se.rejects(problems), problems
 
 
 def test_split_narration_across_two_shots_is_not_filled():
@@ -298,7 +401,7 @@ def test_legacy_plan_is_not_filled():
 
 
 # ---------------------------------------------------------------------------
-# Step01 终稿门接线：兜底在门禁之前，Dk 仍走原严格校验
+# Step01 终稿门接线：兜底在门禁之前；不确定的形态仍走原严格校验
 # ---------------------------------------------------------------------------
 def test_main_gate_wiring_fills_narration_then_passes():
     plan = _plan()
@@ -311,9 +414,23 @@ def test_main_gate_wiring_fills_narration_then_passes():
     assert not log.errors, log.errors
 
 
-def test_main_gate_still_rejects_dialogue_without_window():
+def test_main_gate_wiring_fills_dialogue_then_passes():
+    """对白也走同一接线：日志按声音类型标注，门禁不再抛 `SpeechExecutionBlocked`."""
     plan = _plan(narration="", dialogue=[DIALOGUE])
     script = _script(plan, _shot(beats=(1,), segment="甲：桥已修好"))
+    log = _Logger()
+    changes = m._fill_missing_narration_windows(script, plan, logger=log)
+    assert len(changes) == 1 and changes[0]["delivery"] == se.DELIVERY_SPOKEN
+    assert any("对白窗口由代码补齐" in line for line in log.infos), log.infos
+    m._speech_gate(script, plan, None, logger=log)
+    assert not log.errors, log.errors
+
+
+def test_main_gate_still_rejects_split_dialogue_without_window():
+    """多镜拆分的台词仍按原严格口径拒收（本函数只补单镜无歧义形态）."""
+    plan = _plan(narration="", dialogue=[DIALOGUE])
+    script = _script(plan, _shot(index=2, beats=(1,), segment="甲：桥已修好"),
+                     _shot(index=3, beats=(1,), segment="桥已修好"))
     log = _Logger()
     assert m._fill_missing_narration_windows(script, plan, logger=log) == []
     with pytest.raises(se.SpeechExecutionBlocked):

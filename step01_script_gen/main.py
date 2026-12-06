@@ -1298,8 +1298,8 @@ def main() -> None:
         # 选稿/提交前阻断；advisory 只记日志。计划未声明契约（旧稿）⇒ legacy，放行。
         # 诊断落 `CHAPTER_DIR/step01_speech_blocked.json`（问题原样 + 稿件/计划身份）。
         #
-        # 进门之前先做派生结构归一：① 单窗 text_span 由代码派生；
-        # ② 画外旁白漏写/重复承载（见 `persist._fill_missing_narration_windows`）。
+        # 进门之前先做派生结构归一：① 单窗 text_span 由代码派生；② 漏写窗口的单镜
+        # 承载声音（旁白/心声/对白）补窗口、旁白重复承载撤节拍（`persist._fill_…`）。
         _normalize_speech_text_spans(script, pre_extracted_outline)
         _mps._fill_missing_narration_windows(script, pre_extracted_outline)
         _speech_gate(script, pre_extracted_outline, _mrt.CHAPTER_DIR)

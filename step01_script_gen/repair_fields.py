@@ -651,6 +651,41 @@ def _frame_buckets(paths) -> set:
     return out
 
 
+def _shot_frame_kf_buckets(shot) -> set:
+    """该镜**已有**的每一帧桶路径 `{frame_layouts.kfs.0, …}`（按原始下标）.
+
+    2026-12-06：补入缺失静止主体/尸身时，尸体不只在首/尾帧——每个已存在的 kf 帧
+    都要有那条新条目，否则 `kf_person_missing_in_layout` 判 hard、整轮修复被回滚。
+    按 `kfs` 的**原始下标**取（坏行也占位，与 `_kf_person_visibility_issues`
+    的「坏数据不是没问题」同口径）。
+    """
+    layout = (shot or {}).get("frame_layouts") if isinstance(shot, dict) else None
+    kfs = layout.get("kfs") if isinstance(layout, dict) else None
+    if not isinstance(kfs, list):
+        return set()
+    return {"frame_layouts.kfs.%d" % i for i in range(len(kfs))}
+
+
+#: 「补入缺失静止主体/尸身」类问题的码尾段（大小写不敏感、**子串**匹配）.
+#:
+#: 码由模型审计自由命名（`model_audit_<CODE>`），实测出现过 `MISSING_DEAD_BODY`；
+#: 同族还有明确的「静止主体缺失」「尸身缺失」写法。不做精确等值匹配，避免换个
+#: 名字就退回「只授权 ff/lf」的老行为。
+_MISSING_STATIC_SUBJECT_CODE_HINTS = (
+    "MISSING_DEAD_BODY", "MISSING_STATIC_SUBJECT", "MISSING_CORPSE",
+    "MISSING_BODY", "DEAD_BODY_MISSING",
+)
+
+
+def _is_missing_static_subject_code(code) -> bool:
+    """该问题码是否属于「要补入缺失静止主体/尸身」这一类（见上面的码尾段表）."""
+    tail = str(code or "")
+    if tail.startswith("model_audit_"):
+        tail = tail[len("model_audit_"):]
+    upper = tail.upper()
+    return any(hint in upper for hint in _MISSING_STATIC_SUBJECT_CODE_HINTS)
+
+
 def _with_frame_buckets(allowed: set, buckets: set) -> set:
     """把帧桶列表路径并入授权集（在 `_narrow` **之后**调用）.
 
@@ -1037,6 +1072,9 @@ def allowed_repair_fields(warnings, audit_issues=None, *,
     _companion_paths: set = set()
     # v6.104：本轮是否出现「必须增删 KF 才能修」的问题（决定是否授权 KF 列表本身）
     structural = False
+    #: 2026-12-06：本轮是否有「补入缺失静止主体/尸身」类问题点名了本镜帧桶——
+    #: 决定是否把该镜**已有**的 kfs[i] 一并纳入同镜桶级增删授权。
+    _sync_kf_buckets = False
     _pairs_mode = target_shot_id is not None and shots_by_id is not None
     for issue in audit_issues or []:
         code = str(getattr(issue, "code", "") or "")
@@ -1063,6 +1101,18 @@ def allowed_repair_fields(warnings, audit_issues=None, *,
                 # 「必须增删 KF 才能修」的配套结构能力（见 `_KF_STRUCTURAL_CODES`）：
                 # 只在**确有**有效成对目标时给出，且随后由 `kf_structural_guard` 验收
                 structural = True
+            # 2026-12-06：**补入缺失静止主体/尸身**这类问题（模型审计
+            # `MISSING_DEAD_BODY` 一族）的正解是「每帧都要有这条新条目」——
+            # 尸体不只在首尾帧，中间每个已存在的 kf 也要同步落位。审计给的成对目标
+            # 常常只点到 kfs[0]/kfs[1]，而该镜实际有 3 帧：漏掉的 kfs[2] 会因
+            # `kf_person_missing_in_layout` 判 hard，整轮修复被回滚（第 1 章镜 25 实测）。
+            # 所以本镜的 ff/lf 桶被授权时，把**该镜已有**的全部 kfs[i] 一并纳入
+            # 同镜桶级增删授权；非授权镜、无对应问题的镜一律不动。
+            if _is_missing_static_subject_code(code) and any(
+                    _target_id_of(_p["shot_id"]) == target_shot_id
+                    and _FRAME_BUCKET_RE.match(_norm_keep_index(_p["field_path"]))
+                    for _p in _valid):
+                _sync_kf_buckets = True
             _tail = code[len("model_audit_"):] if code.startswith("model_audit_") else code
             _companions = _AUDIT_PAIRED_PATHS.get(_tail, {})
             for _p in _valid:
@@ -1157,6 +1207,12 @@ def allowed_repair_fields(warnings, audit_issues=None, *,
     # 保留——同镜别的 issue 点了帧内叶子时，`_narrow` 会把桶当宽前缀丢掉，模型
     # 新增的条目会被 `merge_authorized` 按基线回填（见 `_with_frame_buckets`）。
     _bucket_keep = _frame_buckets(allowed)
+    # 2026-12-06：补静止主体/尸身时，kf 帧同样要新增条目。只授权 ff/lf 桶会让 kf
+    # 帧缺条目 → `kf_person_missing_in_layout` 判 hard → 整轮回滚。这里把**该镜
+    # 已有**的 kfs[i] 桶一并授权（`_with_frame_buckets` 会对每个桶做同样的
+    # 「增删条目 + 同帧联动字段」裁决，验收由 `frame_layout_structural_violations` 把关）。
+    if _sync_kf_buckets:
+        _bucket_keep |= _shot_frame_kf_buckets((shots_by_id or {}).get(target_shot_id))
     return (_with_frame_buckets(
                 _with_kf_structural(_narrow({_norm(a) for a in allowed if a}),
                                     structural),

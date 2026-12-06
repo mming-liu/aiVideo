@@ -58,6 +58,13 @@ _FRAME_COUPLING_REDLINE = (
     "`position` 写它**首次入画的位置**（如「画中水面」）——把「画外水下」"
     "「画外屋内」这类叙事状态写进 `position` 会被判 `multi_person_staging` "
     "缺空间词并整轮回滚。\n"
+    "4. **补入缺失的静止主体/尸身**（如 `MISSING_DEAD_BODY`）时：这条主体必须在"
+    "**同一镜的每一帧**都落位——`frame_layouts.ff`、**全部已存在的** "
+    "`frame_layouts.kfs[i]`、`frame_layouts.lf` 都要有它的条目（pose/position 写"
+    "静止状态），`prompt` 与各帧描述同步写明；**只补首尾帧、漏掉 kf 帧**会被"
+    "`kf_person_missing_in_layout` 判 hard 并整轮回滚（实测：尸体只进 ff/lf，"
+    "kf 帧缺条目 → 补了 3 处仍零改善）。新增条目时 `on_screen` 一律写 `true`"
+    "（尸身是在场的静止主体，画外状态会让布局与描述互相矛盾）。\n"
 )
 
 
