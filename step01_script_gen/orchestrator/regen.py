@@ -847,7 +847,7 @@ def _split_has_duplicate_pair(sub_shots: list) -> tuple:
     注意它**会跳过拆镜子镜**（半整数 index / `_split_from`），而子镜此刻正是
     半整数——所以先用临时整数 index 复制一份再判定。
     """
-    from step01_script_gen.constraints.duplicate_shot_merge import (
+    from step01_script_gen.quality_issues import (
         find_adjacent_duplicate_pairs,
     )
 
@@ -980,7 +980,7 @@ def _scoped_split_one(shot: dict, novel_text: str, *, cap: float, fps: float,
     """
     import json as _json
 
-    from step01_script_gen.constraints.short_shot_merge import MIN_SHOT_DURATION_SEC
+    from step01_script_gen.quality_issues import MIN_SHOT_DURATION_SEC
     from step01_script_gen.timecode import _align_frame_duration
     from _text_gen.deepseek_schema import SPLIT_SHOT_SCHEMA
 

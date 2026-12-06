@@ -49,10 +49,10 @@ def _legacy_90s_contract(monkeypatch):
     固定本文件依赖的边界，保持「代码估算优先于计划自报」的判别力；120s 合同由
     duration_budget / outline 的用例覆盖。
     """
-    from step01_script_gen import validation
+    from step01_script_gen.validation_parts import duration_standard
 
-    monkeypatch.setattr(validation, "_REDGUO_DURATION_MIN", 60.0)
-    monkeypatch.setattr(validation, "_REDGUO_DURATION_MAX", 90.0)
+    monkeypatch.setattr(duration_standard, "_REDGUO_DURATION_MIN", 60.0)
+    monkeypatch.setattr(duration_standard, "_REDGUO_DURATION_MAX", 90.0)
 
 
 def _failed_draft_lines() -> list:
@@ -216,8 +216,10 @@ def test_below_min_is_logged_on_the_pass_path():
     _h = _H()
     _log.addHandler(_h)
     import step01_script_gen.plan_feasibility as _pf
+    # R4-2.2：_log 唯一属主为 pf_common，消费方调用期解析——patch 属主即可全局生效
+    from step01_script_gen.plan_feasibility_parts import pf_common as _pf_common
     import unittest.mock as _mock
-    with _mock.patch.object(_pf, "_log", lambda: _log):
+    with _mock.patch.object(_pf_common, "_log", lambda: _log):
         _pf.check_plan_before_generation(
             _plan(lines=["嗯"]), novel_text="他嗯了一声。")
     _log.removeHandler(_h)

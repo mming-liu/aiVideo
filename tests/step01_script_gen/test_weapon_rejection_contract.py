@@ -1,7 +1,6 @@
 import pytest
 
 from step01_script_gen.quality_issues import _onscreen_prop_issues, parse_shot_ref
-from step01_script_gen.constraints.weapon_state_consistency import _repair_text
 from step01_script_gen.validation import _check_weapon_holder
 
 
@@ -15,14 +14,12 @@ def test_legal_weapon_relations_are_not_release_conflicts(text):
     shot={'ff_desc':text,'char_layout':[{'name':'甲'},{'name':'乙'}],
           'frame_layouts':{'ff':[]}}
     assert not [i for i in _onscreen_prop_issues(shot,7) if i.code=='weapon_state_conflict']
-    assert not _repair_text(text,'',['甲','乙'],time_sec=0,label='ff_desc')[1]
 
 
 def test_same_owner_same_weapon_explicit_hold_and_release_conflicts():
     text='甲手持短刀，甲的短刀已脱手。'
     shot={'ff_desc':text,'char_layout':[{'name':'甲'}],'frame_layouts':{'ff':[]}}
     assert any(i.code=='weapon_state_conflict' for i in _onscreen_prop_issues(shot,7))
-    assert _repair_text(text,'',['甲'],time_sec=0,label='ff_desc')[1]
 
 
 @pytest.mark.parametrize('name', ['林远','阿列克谢','Alex'])
@@ -39,22 +36,14 @@ def test_checklist_shot_labels_keep_identity(label):
 
 @pytest.mark.parametrize('text', ['甲的短刀并未脱手。','乙的短刀已脱手。'])
 def test_layout_release_does_not_borrow_negated_or_other_actor_state(text):
+    # R4（2026-12-06 constraints 收敛）：原还断言 constraints 侧同判据的
+    # `_release_owner` / `_prop_released_for`（`weapon_state_consistency` /
+    # `kf_event_order`，均为纯报告约束，已退场）——跨实现一致性失去载体后
+    # 只保留 gate 侧（`cross_field_checks._possession_issues`）判定。
     from step01_script_gen.cross_field_checks import _possession_issues
-    from step01_script_gen.constraints.weapon_state_consistency import _release_owner
-    from step01_script_gen.constraints.kf_event_order import _prop_released_for
     shot={'ff_desc':text,'char_layout':[{'name':'甲'},{'name':'乙'}],
           'frame_layouts':{'ff':[{'name':'甲','props':['短刀']}]}}
     assert not _possession_issues(shot,7)
-    assert _release_owner(text,'短刀',['甲','乙'],['甲'])!='甲'
-    assert not _prop_released_for(text,'短刀','甲',['甲','乙'],['甲'])
-
-
-def test_partial_prop_characters_do_not_establish_release():
-    from step01_script_gen.constraints.weapon_state_consistency import _release_owner
-    from step01_script_gen.constraints.kf_event_order import _prop_released_for
-    text='甲低头，绳索脱手。'
-    assert _release_owner(text,'缰绳',['甲'],['甲'])==''
-    assert not _prop_released_for(text,'缰绳','甲',['甲'],['甲'])
 
 
 def test_frame_identity_does_not_sort_text_without_layout():

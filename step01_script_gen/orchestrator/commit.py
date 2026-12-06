@@ -1485,8 +1485,6 @@ def _prepare_hook_for_qc(script: dict) -> None:
     from step01_script_gen.validation import post_fix_shot_prompts
     from step01_script_gen.constraints import ConstraintContext
     from step01_script_gen.constraints.element_markers import ElementMarkers
-    from step01_script_gen.constraints.frame_spec_consistency import (
-        FrameSpecConsistencyConstraint)
     from step01_script_gen.constraints.surface_backfill import (
         SurfaceBackfillConstraint)
     from step01_script_gen.constraints.gaze_state_repair import (
@@ -1495,11 +1493,13 @@ def _prepare_hook_for_qc(script: dict) -> None:
     post_fix_shot_prompts(script)
     ctx = ConstraintContext.from_script(script, markers=ElementMarkers())
     for constraint in (
-        FrameSpecConsistencyConstraint(),
         SurfaceBackfillConstraint(),
         GazeStateRepairConstraint(),
     ):
         constraint.apply(ctx)
+    # R4（2026-12-06 constraints 收敛）：原循环里的 `FrameSpecConsistencyConstraint`
+    # 已随纯报告约束退场一并移除——它是**零行为**调用：violations 落进本地 ctx
+    # 后从不 drain，repairs 返回值被丢弃，对 script 没有任何影响。
 
 
 def _ensure_hook_quality(script: dict, *, novel_text: str, bank=None,

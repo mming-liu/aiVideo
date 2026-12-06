@@ -31,7 +31,8 @@ _LOGGER_SITES = [
     # 2026-11-19 S05：main.py 的模块级 logger 初始化随头部一起迁到 orchestrator/runtime.py
     "step01_script_gen/orchestrator/runtime.py",
     "step01_script_gen/timecode.py",
-    "step01_script_gen/validation.py",
+    # 2026-12-06 R4-2.1：validation 拆分后，logger 初始化唯一属主迁到 validation_parts/state.py
+    "step01_script_gen/validation_parts/state.py",
 ]
 
 

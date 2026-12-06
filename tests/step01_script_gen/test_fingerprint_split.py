@@ -60,7 +60,9 @@ def test_judgment_fingerprint_covers_constraints_and_semantic_tables():
     # 硬修复引擎与世界书版本索引确实被覆盖（不是空目录）
     names = {p.name for p in (_PROJECT_ROOT / "step01_script_gen" / "constraints").rglob("*.py")}
     assert "engine.py" in names
-    assert len(names) > 50, "constraints/ 应包含 70+ 条约束实现"
+    # R4（2026-12-06 constraints 收敛）：纯报告约束退场后压减到 50 个文件，
+    # 指纹闭包仍按目录整体 rglob 覆盖，条目数只许再减不许静默膨胀回潮。
+    assert len(names) >= 50, "constraints/ 应保留 ≥50 个实现文件"
     assert ("""rules_index.py""") in src, "约束框架的版本索引也要进判定指纹"
     assert (_PROJECT_ROOT / "step01_script_gen" / "rules_index.py").exists()
 

@@ -22,11 +22,97 @@ if str(_PROJECT_ROOT) not in sys.path:
 from .base import Constraint
 from .types import RepairRecord, Severity
 
-# Reuse extraction utilities from dialogue_grounding
-from .dialogue_grounding import (
-    _extract_dialogue_in_range,
-    _locate_shot_in_novel,
-)
+# R4（2026-12-06 constraints 收敛）：`dialogue_grounding`（纯报告，已退场）的
+# 两个抽取工具是本约束（写入者）的唯一消费面——原样搬入，不再依赖已删除模块。
+# 引号正则/拟声词表仍取自 `gap_analysis`（单一事实源，v6.63.1 口径）。
+from step01_script_gen.gap_analysis import DIALOGUE_QUOTE_RE, ONOMATOPOEIA
+
+# 说话人识别：引号前紧邻的「XX道：/XX喝道：」形态（v6.63.1）
+_SPEAKER_RE = re.compile(r"([\u4e00-\u9fff]{1,6})[道曰说]\s*[：:]?\s*$")
+
+
+def _extract_dialogue_in_range(text, start=0, end=None, limit=5):
+    """从 text[start:end] 范围内提取引号内台词.
+
+    Returns:
+        [(line, speaker), ...]——speaker 为引号前紧邻「XX道：」的说话人，
+        识别不到为 ""（供 _pick_best_dialogue 做同角色优先匹配）。
+    """
+    if end is None:
+        end = len(text)
+    out = []
+    seen = set()
+    for m in DIALOGUE_QUOTE_RE.finditer(text, start, end):
+        line = next(
+            (g for g in m.groups() if g is not None), ""
+        ).strip()
+        if not (4 <= len(line) <= 30):
+            continue
+        # 剥掉非汉字后只剩拟声字 → 纯感叹，无实义，跳过
+        han = re.sub(r"[^\u4e00-\u9fff]", "", line)
+        if han and all(ch in ONOMATOPOEIA for ch in han):
+            continue
+        if line in seen:
+            continue
+        seen.add(line)
+        # 说话人：引号前 ≤12 字内的「XX道：」
+        prefix = text[max(0, m.start() - 12):m.start()]
+        sm = _SPEAKER_RE.search(prefix)
+        speaker = sm.group(1) if sm else ""
+        out.append((line, speaker))
+        if len(out) >= limit:
+            break
+    return out
+
+
+def _locate_shot_in_novel(shot, novel_text):
+    """根据镜头内容在原文中定位大致位置（字符偏移）.
+
+    策略：用 core_keywords / prompt 关键词在原文中找最密集匹配段.
+    返回 (start_offset, end_offset)；找不到返回 (0, len(novel_text)).
+    """
+    if not novel_text:
+        return 0, 0
+
+    # 收集关键词
+    keywords = []
+    ck = shot.get("core_keywords")
+    if isinstance(ck, list):
+        keywords.extend(str(k) for k in ck if len(str(k)) >= 2)
+    # 从 prompt 里抽 2-4 字词（简单分词：取中文连续片段）
+    prompt = str(shot.get("prompt") or "")
+    ms = str(shot.get("main_subject") or "")
+    for s in (ms, prompt):
+        for m in re.findall(r"[\u4e00-\u9fff]{2,6}", s):
+            if m not in keywords and len(m) >= 2:
+                keywords.append(m)
+
+    if not keywords:
+        return 0, len(novel_text)
+
+    # 滑动窗口：找关键词命中最多的位置
+    window = 400  # 窗口大小
+    step = 200
+    best_pos = 0
+    best_score = 0
+
+    for pos in range(0, max(1, len(novel_text) - window), step):
+        segment = novel_text[pos:pos + window]
+        score = 0
+        for kw in keywords[:10]:  # 最多用前10个关键词
+            if kw in segment:
+                score += 1
+        if score > best_score:
+            best_score = score
+            best_pos = pos
+
+    if best_score == 0:
+        return 0, len(novel_text)
+
+    # 返回命中区域 ±200 字
+    start = max(0, best_pos - 200)
+    end = min(len(novel_text), best_pos + window + 200)
+    return start, end
 
 
 _DIALOGUE_HINTS = ("道", "说", "答", "问", "喝", "喊", "诉", "叫", "叹", "笑", "怒", "骂", "言", "自语")

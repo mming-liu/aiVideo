@@ -519,8 +519,8 @@ def _answer_t():
 
 @pytest.fixture
 def _small_band(monkeypatch):
-    monkeypatch.setattr("step01_script_gen.validation._REDGUO_DURATION_MAX", 15.0)
-    monkeypatch.setattr("step01_script_gen.validation._REDGUO_DURATION_MIN", 5.0)
+    monkeypatch.setattr("step01_script_gen.validation_parts.duration_standard._REDGUO_DURATION_MAX", 15.0)
+    monkeypatch.setattr("step01_script_gen.validation_parts.duration_standard._REDGUO_DURATION_MIN", 5.0)
 
 
 def test_trim_deletes_optional_voice_and_keeps_must_keep(_small_band):
@@ -781,8 +781,8 @@ def test_non_verbatim_voice_does_not_borrow_another_speakers_quote():
 
 def test_compressed_menu_does_not_predict_unfixable_when_short_options_exist(monkeypatch):
     """不可修预判不能只看压缩后的菜单：保留首句短句后同一样本可以一次修订通过."""
-    monkeypatch.setattr("step01_script_gen.validation._REDGUO_DURATION_MAX", 30.0)
-    monkeypatch.setattr("step01_script_gen.validation._REDGUO_DURATION_MIN", 5.0)
+    monkeypatch.setattr("step01_script_gen.validation_parts.duration_standard._REDGUO_DURATION_MAX", 30.0)
+    monkeypatch.setattr("step01_script_gen.validation_parts.duration_standard._REDGUO_DURATION_MIN", 5.0)
     ctx = vr.prepare(_answer_w(), NOVEL_W)
     assert ctx["scope"] == "trim"
     assert ctx["blocked"] == [], ctx["blocked"]

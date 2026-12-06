@@ -22,6 +22,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 import step01_script_gen.plan_feasibility as pf  # noqa: E402
+from step01_script_gen.plan_feasibility_parts import pf_common as _pf_common  # noqa: E402  # R4-2.2：_log 唯一属主
 
 _PLAN = {"plan_contract_version": 4,
          "dialogue_lines": ["甲"],
@@ -257,7 +258,7 @@ def test_a_write_failure_is_reported_not_swallowed(tmp_path, monkeypatch):
 
     monkeypatch.setattr(jio, "atomic_dump_json", _boom)
     _rec = _Recorder()
-    monkeypatch.setattr(pf, "_log", lambda: _rec)
+    monkeypatch.setattr(_pf_common, "_log", lambda: _rec)
 
     pf.dump_plan_contract_invalid(tmp_path, _PLAN, ["F1 声明……"])
     pf._dump(tmp_path, {"verdict": "infeasible", "reasons": [], "suggestions": [],
@@ -278,7 +279,7 @@ def test_a_write_failure_is_reported_not_swallowed(tmp_path, monkeypatch):
 def test_a_successful_write_reports_no_warning(tmp_path, monkeypatch):
     """对照组：正常写盘不产生告警（避免"只要有写就告警"的假通过）."""
     _rec = _Recorder()
-    monkeypatch.setattr(pf, "_log", lambda: _rec)
+    monkeypatch.setattr(_pf_common, "_log", lambda: _rec)
     pf.dump_dialogue_incomplete(tmp_path, [[{"line": "甲", "reason": "not_found"}]],
                                 total_lines=1, plan=_PLAN)
     assert _rec.warns == [], _rec.warns
