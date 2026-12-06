@@ -172,9 +172,12 @@ def test_m02_full_shot_compatibility_is_preserved():
 
 
 def test_m02_both_request_sites_render_the_same_guidance():
-    src = step01_getsource(m._repair_shot_warnings)
-    assert src.count('f"{_auth_guidance}"') == 2, "两处请求构造都要带授权说明"
-    assert "_auth_spec_by_target" in src
+    # R4-2.5：两处请求构造（多轮 REPAIR FEEDBACK 回合 + 单行兼容回退）拆入
+    # repair_prompt —— 断言目标从 `_repair_shot_warnings` 函数体迁到该模块源码。
+    from step01_script_gen.orchestrator import repair_prompt as _rpr
+    src = step01_getsource(_rpr)
+    assert src.count('f"{auth_guidance}"') == 2, "两处请求构造都要带授权说明"
+    assert "_auth_spec_by_target" in step01_getsource(m._repair_shot_warnings)
     g = _guidance({"shot_5": _auth_spec(_m02_shot(), {"ff_desc"})})
     # R1：`ff_desc` 是视觉面根路径，说明改为「整面子树放行」措辞
     # （叶子级「允许修改」清单退场；「必须读取用于对齐」随之并入整面语义）。

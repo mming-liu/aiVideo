@@ -167,8 +167,11 @@ def test_module_order_matches_split_tool():
         import split_step01_main as tool
     finally:
         sys.path.pop(0)
-    assert tuple(tool.ORDER) == MODULE_ORDER
-    assert set(tool.ALIASES) == set(MODULE_ORDER)
+    # R4-2.5：repair_prompt / repair_ledger 是 repair_round 的手工拆分辅助
+    # （不经 tools/split_step01_main.py 生成），故 MODULE_ORDER 是 tool 清单的
+    # 扩展超集；tool 清单内的模块相对顺序必须与 MODULE_ORDER 保持一致。
+    assert [n for n in MODULE_ORDER if n in set(tool.ORDER)] == list(tool.ORDER)
+    assert set(tool.ALIASES) <= set(MODULE_ORDER)
 
 
 def test_unused_import_count_not_above_pre_split_main():

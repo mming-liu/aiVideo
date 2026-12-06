@@ -139,10 +139,14 @@ def test_repair_prompt_contains_c6_cross_field_redline():
     # 中途离场时保留 lf 布局条目并置 on_screen=false（否则 static_subject_frame_gap）
     assert "static_subject_frame_gap" in coupling
     assert "on_screen=false" in coupling
-    source = inspect.getsource(_rr._repair_shot_warnings)
-    assert source.count("_C6_CROSS_FIELD_REDLINE") >= 2, (
+    # R4-2.5：红线常量与两条 Prompt 构造拆入 repair_prompt——断言目标随之迁移：
+    # 结构化修复 Prompt 与单行回退 Prompt 都必须带 C6 红线（两处引用都在
+    # repair_prompt.build_repair_turn / build_fallback_prompt 里）。
+    from step01_script_gen.orchestrator import repair_prompt as _rpr
+    rp_source = inspect.getsource(_rpr)
+    assert rp_source.count("_C6_CROSS_FIELD_REDLINE") >= 2, (
         "结构化修复 Prompt 与单行回退 Prompt 都必须带 C6 红线")
-    assert source.count("_FRAME_COUPLING_REDLINE") >= 2, (
+    assert rp_source.count("_FRAME_COUPLING_REDLINE") >= 2, (
         "结构化修复 Prompt 与单行回退 Prompt 都必须带改名/离场联动红线")
 
 
