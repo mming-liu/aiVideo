@@ -77,8 +77,9 @@ def _layout_violations(before, after, allowed):
 def test_bucket_plus_on_screen_leaf_lets_a_kept_entry_go_offscreen():
     """[红→绿] 授权桶 + `frame_layouts.ff.0.on_screen`，保留条目改画外必须通过.
 
-    修复前：`_pure_entry_edits` 只认帧桶联动字段（pose/gaze_target/position/states），
-    `on_screen` 在非联动集合里 → 报「杨旭」的字段被改写 → 跨章阻断整轮回滚。
+    2026-12-06 起 `on_screen` 已并入帧桶联动集合，本条**只授桶也会通过**；保留
+    「桶+叶子」形态是为了锁住跨章 `handoff_entry_conflict` 的授权面（桶 + 叶子 +
+    文本三条并存）仍然放行，不回退成叶子粒度误杀。
     """
     before = _shot(1, ff=[_e("杨旭"), _e("听香")])
     after = _shot(1, ff=[_e("杨旭", on=False), _e("听香")],
@@ -99,27 +100,32 @@ def test_bucket_plus_props_leaf_lets_a_lost_prop_be_removed():
         ["frame_layouts.ff", "frame_layouts.ff.0.props"]) == []
 
 
-def test_bucket_alone_still_rejects_on_screen_change():
-    """[守卫] 只授权桶（不点名叶子）时，保留条目改 `on_screen` 仍判越权——不放宽."""
-    before = _shot(1, ff=[_e("杨旭"), _e("听香")])
-    after = _shot(1, ff=[_e("杨旭", on=False), _e("听香")],
-                  lf=[_e("杨旭"), _e("听香")])
+def test_bucket_alone_still_rejects_props_change():
+    """[守卫] 只授权桶（不点名叶子）时，保留条目改 `props` 仍判越权——不放宽.
+
+    注：`on_screen` 自 2026-12-06 起已并入帧桶联动集合（在场/画外与姿态同属
+    可见性联调面，第 1 章镜 24 死锁的正解就是它），故反例改用仍受保护的 `props`。
+    """
+    before = _shot(1, ff=[_e("杨旭", props=["玉佩"]), _e("听香")])
+    after = _shot(1, ff=[_e("杨旭", props=["玉佩", "弩"]), _e("听香")],
+                  lf=[_e("杨旭", props=["玉佩"]), _e("听香")])
     problems = _layout_violations(before, after, ["frame_layouts.ff"])
     assert any("杨旭" in m and "字段被改写" in m for m in problems), problems
 
 
-def test_unrelated_leaf_authorization_does_not_unlock_on_screen():
-    """[守卫] 点名 `props` 叶子不等于放开 `on_screen`——同一套叶子粒度.
+def test_unrelated_leaf_authorization_does_not_unlock_props():
+    """[守卫] 点名 `pose` 叶子不等于放开 `props`——同一套叶子粒度.
 
     注：`pose` 属帧桶联动字段（`_FRAME_BUCKET_COMPANION_FIELDS`），桶授权本来就允许
-    联动改写，拿它做反例测不出叶子粒度；`on_screen` 才是非联动字段。
+    联动改写，拿它做**被改**的一方测不出叶子粒度；这里用「授权 pose 叶子、却改
+    props」验粒度（`on_screen` 已并入联动集合，不能再当反例）。
     """
     before = _shot(1, ff=[_e("听香", props=["玉佩"])])
-    after = _shot(1, ff=[_e("听香", on=False, props=["玉佩"])],
+    after = _shot(1, ff=[_e("听香", props=["玉佩", "弩"])],
                   lf=[_e("听香", props=["玉佩"])])
     problems = _layout_violations(
         before, after,
-        ["frame_layouts.ff", "frame_layouts.ff.0.props"])
+        ["frame_layouts.ff", "frame_layouts.ff.0.pose"])
     assert any("听香" in m and "字段被改写" in m for m in problems), problems
 
 

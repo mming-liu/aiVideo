@@ -696,9 +696,9 @@ def _with_frame_buckets(allowed: set, buckets: set) -> set:
     下一轮审计报同一件事（运行 A/B 实测的「补不进人」）。
 
     合法性与代价：桶授权使该帧**只允许增删条目 + 同帧角色联动字段**
-    （pose/gaze_target/position/states），其余保留条目字段逐字不变、相对顺序
-    不变、相邻帧不动——由 `frame_layout_structural_violations` 事后验收
-    （2026-12-05 松绑，见 `_FRAME_BUCKET_COMPANION_FIELDS`）。
+    （pose/gaze_target/position/states/on_screen/support），其余保留条目字段逐字
+    不变、相对顺序不变、相邻帧不动——由 `frame_layout_structural_violations` 事后
+    验收（2026-12-05 松绑，见 `_FRAME_BUCKET_COMPANION_FIELDS`）。
     """
     if not buckets:
         return allowed
@@ -1402,8 +1402,9 @@ def check_replacement_authorized(before: dict, after: dict, allowed) -> str:
 #
 # 判据（**只对被逐字点名的帧**生效，整张 `frame_layouts.kfs` 的既有授权行为不变）：
 #   · 只允许**增/删条目**；保留下来的条目只许在帧桶联动字段
-#     （pose/gaze_target/position/states）上变化，其余字段必须**逐字不变**、
-#     **相对顺序不变**（2026-12-05 松绑：同帧角色联调不再触发整批拒收）；
+#     （pose/gaze_target/position/states/on_screen/support）上变化，其余字段
+#     必须**逐字不变**、**相对顺序不变**（2026-12-05 松绑：同帧角色联调不再触发
+#     整批拒收；2026-12-06 补 on_screen/support，见常量处注释）；
 #   · 同名条目"既删又加"= 改名/改写，不是增删；
 #   · 同一镜里被点名的帧之外，其余帧必须逐字不变（"只限被点名帧"）。
 # 不放开整张布局、不按关键词猜删除目标；增删条目仍走既有帧桶授权，不新增删除权。
@@ -1411,12 +1412,22 @@ def check_replacement_authorized(before: dict, after: dict, allowed) -> str:
 
 _LAYOUT_FRAME_LIST_KEYS: tuple = ("ff", "lf")
 
-#: 帧桶授权下保留条目的**联动字段**（2026-12-05 松绑）：
+#: 帧桶授权下保留条目的**联动字段**（2026-12-05 松绑；2026-12-06 扩两项）：
 #: 审计把一帧的人物列表整桶授权为「增删条目」时，增删一个人必然牵动同帧其他人的
 #: 姿态/视线/站位/状态。这些字段属于同一修复面，允许在**保留下来的已有条目**上
-#: 联动改写；`name` / `on_screen` / `props` / `support` 等其余字段仍须逐字不变。
+#: 联动改写；`name` / `props` 仍须逐字不变、条目相对顺序不变。
+#:
+#: 2026-12-06 增补 `on_screen` / `support`（第 1 章实测死锁，run
+#: 20261206T133406-39524）：审计 `STATE_CHAIN_CONFLICT` 的正解是「把 kfs[0] 里
+#: 听香、杨旭改成 `on_screen=false` + 车载关系（`support`）」，而桶授权只放开四字段
+#: ⇒ 改对被 `_pure_entry_edits` 判「字段被改写」，整轮 `layout_structure_invalid`
+#: 回滚、17 个字段白改，稿件 revision 零变化。在场/承载本就是「同帧可见性联调」，
+#: 与姿态同属一个修复面，故并入联动集合（保留条目仍不许整键删除这些字段）。
+#: `name`（身份，改名=删+加，走增删语义）与 `props`（道具归属，需审计逐字点名叶子）
+#: 保持受保护不变。
 #: 帧桶形态对 `frame_layouts.ff` / `.lf` 与逐帧点名的 `kfs[i]` 一致（同一段守卫）。
-_FRAME_BUCKET_COMPANION_FIELDS: tuple = ("pose", "gaze_target", "position", "states")
+_FRAME_BUCKET_COMPANION_FIELDS: tuple = (
+    "pose", "gaze_target", "position", "states", "on_screen", "support")
 
 
 # ---------------------------------------------------------------------------
@@ -1756,9 +1767,13 @@ def _pure_entry_edits(path: str, before: list, after: list, *,
     `pose` / `gaze_target` / `position` / `states` 允许联动改写（见
     `_FRAME_BUCKET_COMPANION_FIELDS`）。
 
-    2026-12-06：其余字段（`name` / `on_screen` / `props` / `support` …）不再一律
+    2026-12-06 扩项：`on_screen` / `support` 一并纳入联动集合——「在场/画外」与
+    「谁承载谁」跟姿态是同一个修复面（第 1 章实测：审计正解就是改这两项，旧集合
+    让它被判越权、整轮回滚）。`name` / `props` 仍受保护。
+
+    2026-12-06：其余字段（`name` / `props` …）不再一律
     视为越权——若 `allowed` 里**显式点名了该条目的那一个叶子**（如
-    `frame_layouts.ff.*.on_screen`、`frame_layouts.ff.*.props`），该键的变化是
+    `frame_layouts.ff.*.props`），该键的变化是
     本轮另一项合法修复，不能因为「同帧桶也被点名」就把叶子授权废掉
     （复核 P1：跨章 `handoff_entry_conflict` 的授权面正是这种桶+叶子的组合）。
     逐叶子判据复用 `_unauthorized_value_edits`，未点名时逐字保持旧行为。
