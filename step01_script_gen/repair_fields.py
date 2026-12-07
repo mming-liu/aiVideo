@@ -6,7 +6,8 @@ Phase 1（整镜替换 + 按镜独立提交）：
 - 保留跨模块复用的目标 ID 归一、audit `repair_targets` 路径合法性校验；
 - 实现整镜替换合并验收的唯一 4 条硬结构不变量校验：
   1. 镜头 `index` 与镜数不变；
-  2. 台词文本与 `speech.windows` 满足 `speech_execution` 合同；
+  2. 台词文本（`narration_segment` / `subtitle`）逐字不变，且 `speech.windows`
+     满足 `speech_execution` 合同；
   3. 单镜 `duration_sec <= active_shot_cap()` 且同步写回 `duration`；
   4. `frame_layouts` 合法（`ff`/`lf`/`kfs` 列表与实体 `name` 完整）。
 """
@@ -370,6 +371,20 @@ def validate_shot_replacement_invariants(
         return None, fl_err
 
     # 2. 台词文本与 speech.windows 满足 speech_execution 合同
+    #
+    # 2a. 播出文本逐字锁定（确定性）：`speech_execution.gate_problems` 只校验
+    # `speech.windows` 与字段的**内部一致性**，不对比原稿文本——模型把
+    # `narration_segment` / `subtitle` 改词（同长度、同说话人）可静默通过。
+    # 播出文本是 Step02a/03 的消费合同，整镜替换模式只允许改画面描述类字段。
+    for _field in ("narration_segment", "subtitle"):
+        _orig_text = str(orig.get(_field) or "").strip()
+        _cand_text = str(cand.get(_field) or "").strip()
+        if _orig_text != _cand_text:
+            return None, (
+                f"禁止篡改台词正文 {_field}（逐字锁定，整镜替换仅允许修改画面描述字段；"
+                f"原={_orig_text[:20]!r} 新={_cand_text[:20]!r}）"
+            )
+
     from shared.speech_execution import gate_problems, rejects
 
     if isinstance(script_before, dict):
@@ -406,7 +421,10 @@ def validate_shot_replacement_invariants(
     blocking_speech = shot_rej or new_rej
     if blocking_speech:
         first = blocking_speech[0]
-        return None, f"speech_execution 违约 ({first.get('code')}: {first.get('message')})"
+        # `shared.speech_execution` 的问题记录用 `reason` 承载描述（部分旧记录用
+        # `message`）；两者取先命中者，避免报错文本打印 `None` 丢失真实原因。
+        _why = first.get("reason") or first.get("message")
+        return None, f"speech_execution 违约 ({first.get('code')}: {_why})"
 
     return cand, ""
 

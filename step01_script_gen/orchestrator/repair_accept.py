@@ -639,13 +639,21 @@ def _shot_snapshot_by_tid(script: dict) -> dict[str, dict]:
 
 
 def _restore_failed_shots(script: dict, before_script: dict, targets: set) -> dict:
-    """返回副本：仅将 `targets` 中的镜头还原为修复前版本，其余保持现状."""
+    """返回副本：仅将 `targets` 中的镜头还原为修复前版本，其余保持现状.
+
+    还原会改变镜头时长（新稿时长 vs 修复前时长），因此还原后必须按**最终时长**
+    重算 `timecode` / `timeline`：否则好镜按新时长排、坏镜带旧 `timecode`，
+    时间轴出现 `5.0s → 8.0s` 断层；而 `timeline_consistency` 是 hard 门，会在
+    跨镜重验里被记成「新增全局阻塞」，把本轮已修好的镜头一并剥离（P2 回归）。
+    """
     import copy as _c
     out = _c.deepcopy(script)
     want = set(targets or ())
+    restored = False
     if "hook" in want:
         old_hook = before_script.get("hook")
         out["hook"] = _c.deepcopy(old_hook) if isinstance(old_hook, dict) else old_hook
+        restored = True
     old_by_id = {
         f"shot_{sh.get('index')}": sh
         for sh in (before_script.get("shots") or []) if isinstance(sh, dict)
@@ -656,6 +664,15 @@ def _restore_failed_shots(script: dict, before_script: dict, targets: set) -> di
             tid = f"shot_{sh.get('index')}"
             if tid in want and tid in old_by_id:
                 shots[i] = _c.deepcopy(old_by_id[tid])
+                restored = True
+    if restored:
+        try:
+            _mrt.write_timeline_from_durations(out)
+        except (TypeError, ValueError) as exc:
+            # 旧稿时长非法属上游缺陷；此处保留原时间轴并显式告警，不静默吞错。
+            _mrt._logger.warn(
+                f"[REPAIR] 回退后重算时间轴失败（保留旧 timeline）：{exc}"
+            )
     return out
 
 

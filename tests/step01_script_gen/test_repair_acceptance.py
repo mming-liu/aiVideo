@@ -115,6 +115,42 @@ def test_per_shot_commit_handles_audit_only_and_no_net_reduction():
     assert dec["per_shot"]["shot_2"]["reason"] == "no_net_reduction"
 
 
+def test_partial_rollback_recomputes_timecode_continuously():
+    """部分按镜回退后必须按最终时长重算 timecode/timeline，不得出现时间轴断层.
+
+    回归：好镜按新时长（5.0 -> 8.0s）排、坏镜回退到旧版本（旧 timecode 5.0-10.0），
+    结果 shot1 0-8、shot2 5-10 重叠；且 `timeline_consistency` 是 hard 门，
+    会把断层记成新增全局阻塞并连带剥离已修好的好镜。
+    """
+    from step01_script_gen.timecode import write_timeline_from_durations
+
+    before = {"hook": None, "shots": [_shot(1, dur=5.0), _shot(2, dur=5.0, bad_tag="[BAD_A]")]}
+    write_timeline_from_durations(before)
+    assert before["shots"][1]["timecode"] == {"start": 5.0, "end": 10.0}
+
+    after = copy.deepcopy(before)
+    after["shots"][0]["duration"] = 8.0
+    after["shots"][0]["duration_sec"] = 8.0
+    after["shots"][1]["prompt"] = "中景，甲立于船头[NEW_HARD]"
+    write_timeline_from_durations(after)
+
+    dec = evaluate_per_shot_commit(
+        before, after, ["shot_1", "shot_2"],
+        collect_fn=_collect_by_tags,
+    )
+    assert dec["accepted_targets"] == ["shot_1"]
+    assert dec["rejected_targets"] == ["shot_2"]
+
+    script = dec["script"]
+    assert script["shots"][0]["duration_sec"] == 8.0
+    assert script["shots"][1]["duration_sec"] == 5.0  # 坏镜已回退旧时长
+    # 关键断言：坏镜 timecode 必须按回退后的时长接在好镜之后，而不是保留旧 5-10
+    assert script["shots"][0]["timecode"] == {"start": 0.0, "end": 8.0}
+    assert script["shots"][1]["timecode"] == {"start": 8.0, "end": 13.0}
+    assert [e["start"] for e in script["timeline"]] == [0.0, 8.0]
+    assert script["total_duration"] == 13.0
+
+
 def test_three_deterministic_syncs_and_no_group_actor_in_repair_loop():
     """修复轮仅做 3 项确定性同步（duration/char_layout/role_anchor 散发失物清洗），
     不跑 group_actor_continuity 猜测型重写.
