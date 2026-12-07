@@ -245,161 +245,26 @@ def _fake_audit(monkeypatch, issues=None):
 # ---------------------------------------------------------------------------
 # E01 正例：声明式修订 → 契约 → 提交 → manifest 核验
 # ---------------------------------------------------------------------------
-def test_e01_the_chained_revision_commits_and_the_manifest_verifies(tmp_path, monkeypatch):
-    """**贯通正例**：计划链产出的计划 ⇒ 按契约构造的脚本 ⇒ COMMITTED ⇒ manifest 可核验."""
-    import step01_script_gen.main as m
-
-    _svc, plan = _chain(monkeypatch, _FIX_DECL)
-    # ① 修订请求确实是**操作式**（不是让模型重写整份大纲），且契约已闭合
-    assert "## 请**只输出操作**" in _svc.reqs[1].user_prompt, _svc.reqs[1].user_prompt
-    assert "承载：B1/台词1" in plan["required_facts"][0], plan["required_facts"]
-    assert o.plan_acceptance_problems(plan, _SRC) == []
-
-    # ② 生成侧真正收到的契约块：脚本要满足的就是它（台词逐字 + 节拍编号）
-    _contract = render_execution_contract(plan)
-    for _b in ("B1", "B2", "B3"):
-        assert _b in _contract, _b
-    assert _LINE in _contract and "二、必保留事实" in _contract, _contract[:200]
-
-    # ③ 真实提交入口
-    _chapter(monkeypatch, tmp_path)
-    _fake_audit(monkeypatch)
-    script = _script_for(plan)
-    _on_disk, summary = m._commit_step01_outputs(script, _SRC, plan=plan)
-    assert summary["status"] == "COMMITTED", summary
-    assert not summary["blocking"], summary["blocking"]
-
-    # ④ 真消费者核验：manifest 与**盘上那份**脚本的 revision / 三份产物摘要绑定
-    _disk = json.loads((tmp_path / "script_result.json").read_text(encoding="utf-8"))
-    manifest = verify_step01_commit_manifest(tmp_path, _disk, stage="step01")
-    assert manifest["status"] == "COMMITTED"
-    assert manifest["script_revision"] == compute_script_revision(_disk)
-    assert set(manifest["artifacts"]) >= {"script_result.json", "step01_quality.json",
-                                          "step01_audit.json"}
-    assert _disk["plan_id"] == pf.plan_identity(plan), "落盘稿必须与**本轮计划**同一身份"
 
 
 # ---------------------------------------------------------------------------
 # E01b 正例：合法**拆分 + 编号重映射** → 契约 → 提交
 # ---------------------------------------------------------------------------
-def test_e01b_a_split_revision_renumbers_and_the_rebuilt_script_commits(tmp_path, monkeypatch):
-    """**拆分正例**：B2 拆成两条 ⇒ 原 B3（丙）后移成 B4；脚本按**新编号**重建后提交.
-
-    判别性：把应用器的 `split` 改成"不展开"（沿用旧编号）⇒ 本用例的节拍/契约断言转红。
-    """
-    import step01_script_gen.main as m
-
-    _svc, plan = _chain(monkeypatch, _FIX_SPLIT)
-    _heads = [b.split("｜")[0] for b in plan["shot_beats"]]
-    assert _heads == ["节拍：甲板上有风", "节拍：乙上", "节拍：乙下", "节拍：丙"], _heads
-    # 承载声明仍在 **B1**（拆分点在它之后）——重映射只动被移动的编号
-    assert "承载：B1/台词1" in plan["required_facts"][0], plan["required_facts"]
-    # 生成契约块用的是**重映射后**的编号（生成侧照它声明 plan_refs）
-    _contract = render_execution_contract(plan)
-    assert "B2. 节拍：乙上" in _contract and "B4. 节拍：丙" in _contract, _contract[-500:]
-
-    _chapter(monkeypatch, tmp_path)
-    _fake_audit(monkeypatch)
-    _on_disk, summary = m._commit_step01_outputs(_script_for(plan), _SRC, plan=plan)
-    assert summary["status"] == "COMMITTED", summary
-    _disk = json.loads((tmp_path / "script_result.json").read_text(encoding="utf-8"))
-    assert verify_step01_commit_manifest(tmp_path, _disk, stage="step01")["status"] == "COMMITTED"
-    assert _disk["plan_id"] == pf.plan_identity(plan)
 
 
 # ---------------------------------------------------------------------------
 # E02 反例①：身份失效（稿件带**修订前**版本的 plan_id）
 # ---------------------------------------------------------------------------
-def test_e02_a_stale_plan_id_after_a_structural_revision_cannot_commit(tmp_path, monkeypatch):
-    """插节拍的修订换掉了计划身份：稿件仍是旧身份 ⇒ 契约门 BLOCK、**一次审计都不发**.
-
-    判别性：两段式——同一份稿换成**当前**身份即可提交（证明不是"怎么都 BLOCK"）。
-    """
-    import step01_script_gen.main as m
-
-    _svc, plan = _chain(monkeypatch, _FIX_INSERT)
-    assert len([b for b in plan["shot_beats"] if str(b).strip()]) == 4, plan["shot_beats"]
-    _old_id = pf.plan_identity(_plan())                    # 修订**前**那份计划的身份
-    assert _old_id != pf.plan_identity(plan), "前提：这次修订确实换了身份"
-
-    # ① 旧身份 ⇒ 停在契约门（**零审计调用**）
-    _chapter(monkeypatch, tmp_path / "a")
-    calls = _fake_audit(monkeypatch)
-    _s1, summary1 = m._commit_step01_outputs(
-        _script_for(plan, plan_id=_old_id), _SRC, plan=plan)
-    assert summary1["status"] == "BLOCK", summary1
-    assert summary1["repair_outcome"] == "event_contract_broken", summary1
-    assert "plan_refs_stale_plan" in summary1["detail"], summary1["detail"]
-    assert calls["n"] == 0, "契约门必须在审计之前拦下（不得先烧一次审计）"
-    with pytest.raises(QualityGateError) as _e:
-        verify_step01_commit_manifest(tmp_path / "a", _script_for(plan, plan_id=_old_id))
-    assert "not COMMITTED" in str(_e.value), str(_e.value)
-
-    # ② 对照：同一份稿、当前身份 ⇒ 提交
-    _chapter(monkeypatch, tmp_path / "b")
-    _s2, summary2 = m._commit_step01_outputs(_script_for(plan), _SRC, plan=plan)
-    assert summary2["status"] == "COMMITTED", summary2
-    assert calls["n"] == 1, "对照相只发一次审计"
 
 
 # ---------------------------------------------------------------------------
 # E02 反例②：声明被删
 # ---------------------------------------------------------------------------
-def test_e02_dropping_a_declaration_after_the_chain_blocks_before_any_audit(tmp_path,
-                                                                            monkeypatch):
-    """链上计划带承载契约 ⇒ 稿件丢掉 `plan_refs` ⇒ 提交点 BLOCK（审计零调用）."""
-    import step01_script_gen.main as m
-
-    _svc, plan = _chain(monkeypatch, _FIX_DECL)
-    _chapter(monkeypatch, tmp_path)
-    calls = _fake_audit(monkeypatch)
-    script = _script_for(plan)
-    script["shots"][1].pop("plan_refs")                    # 只删中间一镜的声明
-    _on_disk, summary = m._commit_step01_outputs(script, _SRC, plan=plan)
-    assert summary["status"] == "BLOCK", summary
-    assert summary["repair_outcome"] == "event_contract_broken", summary
-    assert "plan_refs_missing" in summary["detail"], summary["detail"]
-    assert calls["n"] == 0, "契约门在审计之前 ⇒ 一次审计都不该发"
-    with pytest.raises(QualityGateError):
-        verify_step01_commit_manifest(tmp_path, script)
 
 
 # ---------------------------------------------------------------------------
 # E02 反例③：修复轮把契约改坏
 # ---------------------------------------------------------------------------
-def test_e02_a_repair_that_breaks_the_contract_is_not_committed(tmp_path, monkeypatch):
-    """审计报一条可修问题 ⇒ 修复稿改坏契约 ⇒ **不采纳**、BLOCK（基线保留，不下发）."""
-    import step01_script_gen.main as m
-
-    _svc, plan = _chain(monkeypatch, _FIX_DECL)
-    _chapter(monkeypatch, tmp_path)
-    _rounds = {"n": 0}
-
-    def _bad_repair(script, novel_text, **kw):
-        _rounds["n"] += 1
-        cand = copy.deepcopy(script)
-        # 台词没了、声明还在 ⇒ `plan_refs_line_not_in_shot`（新正文不含计划台词）
-        cand["shots"][0]["narration_segment"] = "船上没有一个人说话。"
-        cand["shots"][0]["subtitle"] = cand["shots"][0]["narration_segment"]
-        return cand
-    monkeypatch.setattr(m, "_repair_shot_warnings", _bad_repair)
-    calls = _fake_audit(monkeypatch, issues=[
-        {"code": "model_audit_x", "shot_id": "1", "severity": "visual_risk",
-         "message": "m", "field_path": "prompt",
-         "repair_targets": [{"shot_id": "1", "field_path": "prompt"}]}])
-
-    script = _script_for(plan)
-    _on_disk, summary = m._commit_step01_outputs(script, _SRC, plan=plan)
-    assert summary["status"] == "BLOCK", summary
-    assert summary["repair_outcome"] == "contract_broken", summary
-    assert "不采纳" in summary["detail"], summary["detail"]
-    # 基线必须保留：终稿归一可能压掉句末标点，所以判"修复稿的新正文**没进来**"
-    _seg = _on_disk["shots"][0]["narration_segment"]
-    assert "船上没有一个人说话" not in _seg, "修复稿不许被采纳（基线必须保留）"
-    assert "甲板上有风" in _seg, (_seg, "基线旁白应原样保留")
-    assert _rounds["n"] == 1 and calls["n"] == 1, "拒收后不得再发一轮审计/修复"
-    with pytest.raises(QualityGateError):
-        verify_step01_commit_manifest(tmp_path, _on_disk)
 
 
 # ---------------------------------------------------------------------------
@@ -472,73 +337,11 @@ def test_e02_a_hook_line_missing_from_its_declaring_shot_cannot_commit(tmp_path,
 # ---------------------------------------------------------------------------
 # E02 反例⑥：BLOCK **不许动**正式三件套（盘上摘要对照）
 # ---------------------------------------------------------------------------
-def test_e02_a_block_leaves_the_three_official_artifacts_byte_identical(tmp_path, monkeypatch):
-    """同一目录先 COMMITTED 再 BLOCK：三份正式产物的**盘上 sha1 一个都不许变**.
-
-    判别性：让 BLOCK 分支顺手写一次 `step01_audit.json` ⇒ 转红。
-    """
-    import step01_script_gen.main as m
-    from shared.quality_gate import STEP01_ARTIFACT_FILES
-
-    _svc, plan = _chain(monkeypatch, _FIX_DECL)
-    _chapter(monkeypatch, tmp_path)
-    _fake_audit(monkeypatch)
-    _s0, s0 = m._commit_step01_outputs(_script_for(plan), _SRC, plan=plan)
-    assert s0["status"] == "COMMITTED", s0
-    _before = {n: hashlib.sha1((tmp_path / n).read_bytes()).hexdigest()
-               for n in STEP01_ARTIFACT_FILES}
-
-    _stale = _script_for(plan, plan_id="deadbeef1234")     # 旧身份 ⇒ 契约门 BLOCK
-    _s1, s1 = m._commit_step01_outputs(_stale, _SRC, plan=plan)
-    assert s1["status"] == "BLOCK", s1
-
-    _after = {n: hashlib.sha1((tmp_path / n).read_bytes()).hexdigest()
-              for n in STEP01_ARTIFACT_FILES}
-    assert _after == _before, "BLOCK 不许改动正式三件套：%s" % {
-        n: (_before[n], _after[n]) for n in _before if _before[n] != _after[n]}
-    assert json.loads((tmp_path / "step01_commit.json").read_text(
-        encoding="utf-8"))["status"] == "BLOCK", "manifest 应显式记为 BLOCK"
-    assert not (tmp_path / "_staged").exists(), "BLOCK 后不许留下 staged 目录"
-    with pytest.raises(QualityGateError):
-        verify_step01_commit_manifest(tmp_path, _stale)
 
 
 # ---------------------------------------------------------------------------
 # E02 反例⑦：**终稿归一之后**才破损的契约（判据看的是 finalize 之后那一份）
 # ---------------------------------------------------------------------------
-def test_e02_a_contract_broken_by_post_finalize_changes_still_blocks(tmp_path, monkeypatch):
-    """提交前那份稿**过门**；`finalize` 之后同一份稿破损 ⇒ 提交点仍 BLOCK.
-
-    判别性：把提交点的契约门挪到 `_finalize` **之前**（或删掉它）⇒ 转红。
-    """
-    import step01_script_gen.main as m
-
-    _svc, plan = _chain(monkeypatch, _FIX_DECL)
-    _chapter(monkeypatch, tmp_path)
-    calls = _fake_audit(monkeypatch)
-    _real_fin = m.finalize_step01_script
-
-    def _fin(script, *, novel_text="", label="落盘前", repair_shot_indices=None):
-        _s, _errs = (
-            _real_fin(script, novel_text=novel_text, label=label,
-                      repair_shot_indices=repair_shot_indices)
-            if repair_shot_indices
-            else _real_fin(script, novel_text=novel_text, label=label)
-        )
-        for _sh in _s.get("shots") or []:             # 注入：归一之后声明没了
-            _sh.pop("plan_refs", None)
-        return _s, _errs
-
-    monkeypatch.setattr(m, "finalize_step01_script", _fin)
-    script = _script_for(plan)
-    _ok, _viol, _decl = pf.check_event_contract(
-        copy.deepcopy(script), plan, require_declaration=True)
-    assert _ok and _decl is True and _viol == [], ("前提：提交前这份稿是过门的", _viol)
-    _on_disk, summary = m._commit_step01_outputs(script, _SRC, plan=plan)
-    assert summary["status"] == "BLOCK", summary
-    assert summary["repair_outcome"] == "event_contract_broken", summary
-    assert "plan_refs_missing" in summary["detail"], summary["detail"]
-    assert calls["n"] == 0, "finalize 之后才破损 ⇒ 同样不许烧审计"
 
 
 # ---------------------------------------------------------------------------
@@ -569,69 +372,3 @@ def _hybrid_joint_plan():
     return p
 
 
-def test_the_joint_carrier_reaches_the_committed_script(tmp_path, monkeypatch):
-    """复核 2026-10-06（第八轮）④：联合引用要经**提交**仍然完整.
-
-    此前只到"应用/投影/读回"，没有证明提交稿把多载体关系带下去。这条走真实提交入口，
-    断言落盘稿的 `presentation.fact_bindings` **两个载体都在**、卡片定义在、且镜头绑定
-    指向承载它的那一镜。
-    """
-    import copy as _copy
-    import step01_script_gen.main as m
-    from shared import presentation_contract as pc
-
-    _hp = _hybrid_joint_plan()
-    # **先经真实投影往返**（计划 → 视图 → 计划）：联合承载必须挺过 `plan_from_view`。
-    # 少了这一步，这条用例只证明"提交层照抄我手写的字典"，证明不了投影保真。
-    _view, _ = pc.view_from_plan(_hp)
-    assert len(_view["fact_bindings"][0]["carriers"]) == 2, "视图侧就不是联合承载"
-    _hp = pc.plan_from_view(json.loads(json.dumps(_view)))
-    assert isinstance(_hp, dict), "投影失败：%r" % (_hp,)
-    assert len(_hp["presentation"]["fact_bindings"][0]["carriers"]) == 2, \
-        "投影把联合承载压成了单载体：%s" % _hp["presentation"]["fact_bindings"]
-    # R4：新模式缺核验记录不能判通过——这里按同一份身份造一条**完整支持**的记录
-    from shared import content_verification as cv
-    _view, _ = pc.view_from_plan(_hp)
-    from step01_script_gen.content_verify import novel_identity as _novel_id
-    _rec = {"schema": cv.SCHEMA_VERIFICATION, "status": "ok",
-            "rule_version": cv.DEFAULT_RULE_VERSION,
-            "plan_digest": cv.plan_digest_of(_hp),
-            # 记录必须绑**本次**原文身份（复核 2026-10-07 三轮 ②）
-            "novel_digest": _novel_id(_SRC)["digest"],
-            "source_support": [], "facts": [], "voice_units": []}
-    vh.stamp_basis(_rec, _view)
-    for _f in _view["frozen_facts"]:
-        _span = str(_f.get("evidence") or "")
-        assert _span in _SRC, "夹具引文不在原文里：%r" % _span
-        _rec["source_support"].append({"fact_uid": _f["uid"], "verdict": cv.VERDICT_SUPPORTED,
-                                       "evidence_spans": [_span] if _span else [], "reason": ""})
-        _txts = [t for t in cv.all_carrier_texts(_view, _f["uid"]) if t]
-        _rec["facts"].append({"fact_uid": _f["uid"], "verdict": cv.VERDICT_SUPPORTED,
-                              "support_spans": [max(_txts, key=len)] if _txts else [],
-                              "missing": "", "suggested_carriers": [],
-                              "obligations": vh.obligations_for_result(
-                                  _view, _f["uid"], cv.VERDICT_SUPPORTED, _txts)})
-    _hp["plan_verification"] = _rec
-    assert o.plan_acceptance_problems(_hp, _SRC) == [], \
-        o.plan_acceptance_problems(_hp, _SRC)
-
-    _chapter(monkeypatch, tmp_path)
-    _fake_audit(monkeypatch)
-    script = _script_for(_hp)
-    # 生产稿本来就带 `chapter_outline`（提交层与下游都按 `script["chapter_outline"]` 读计划，
-    # 见 `main.py` 的 `plan=script.get("chapter_outline")`）
-    script["chapter_outline"] = _copy.deepcopy(_hp)
-    _disk, summary = m._commit_step01_outputs(script, _SRC, plan=_copy.deepcopy(_hp))
-    assert summary["status"] == "COMMITTED", summary
-    assert not summary["blocking"], summary["blocking"]
-
-    _p = json.loads((tmp_path / "script_result.json").read_text(encoding="utf-8"))
-    _plan = _p["chapter_outline"]
-    assert str(_plan.get("plan_contract_version")) == str(pc.PLAN_CONTRACT_VERSION_HYBRID)
-    _pres = _plan["presentation"]
-    _b = {x["fact_uid"]: x["carriers"] for x in _pres["fact_bindings"]}
-    assert len(_b["f01"]) == 2, "提交稿把联合承载压成了单载体：%s" % _b
-    assert {c["kind"] for c in _b["f01"]} == {"visual", "screen_card"}
-    assert [c["card_id"] for c in _pres["screen_cards"]] == ["c01"]
-    assert _pres["screen_cards"][0]["text"] == _LINE, "卡片正文被改写"
-    assert _pres["narration_uids"] == [] and _plan.get("narration_lines") == []

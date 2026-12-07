@@ -123,18 +123,6 @@ def test_unknown_mode_rejected_before_any_send(monkeypatch):
         assert started == []
 
 
-def test_default_mode_dispatches_unified_generator(monkeypatch):
-    from step01_script_gen import unified_plan as up
-    calls = []
-    monkeypatch.setattr("step01_script_gen.outline.generate_outline_result",
-                        lambda *a, **k: calls.append("legacy") or {"executable": False})
-    monkeypatch.setattr(lw, "generate_lightweight_outline_result",
-                        lambda *a, **k: calls.append("lightweight") or {})
-    monkeypatch.setattr(up, "generate_unified_outline_result",
-                        lambda *a, **k: calls.append("unified") or {"executable": False})
-    ce.extract_all_concurrent(NOVEL, None, None, enable_characters=False,
-                              enable_scene_objects=False)
-    assert calls == ["unified"]
 
 
 def test_success_is_one_request_and_consumable(tmp_path):
@@ -197,7 +185,7 @@ def test_only_long_voice_is_replaced_in_the_single_revision():
     assert res["executable"], res["failure"]
     assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits"]
     assert all(value in svc.prompts[0]
-               for value in ("10 条", "280 个汉字", "42 个汉字", f"55–{vr.target_sec():g}"))
+               for value in ("10 条", "280 字", "42 个汉字", f"55–{vr.target_sec():g}"))
     assert "只有这一次修订机会" in svc.prompts[1]
     rows = vr.prepare(answer, source)["rows"]
     assert [r["id"] for r in rows if r["editable"]] == ["N1"]

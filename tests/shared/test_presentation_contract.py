@@ -30,8 +30,9 @@ from step01_script_gen import outline as o                                    # 
 _SAMPLE = json.loads(
     (_ROOT / "tests" / "step01_script_gen" / "fixtures"
      / "plan_revision_mixed_legal_sample_v1.json").read_text(encoding="utf-8"))
-_LEGAL, _ = o.apply_replan_ops(_SAMPLE["base_plan"], _SAMPLE["response"], _SAMPLE["source"])
-
+_LEGAL = json.loads(
+    (_ROOT / "tests" / "step01_script_gen" / "fixtures"
+     / "plan_revision_mixed_legal_plan_v1.json").read_text(encoding="utf-8"))["plan"]
 _FIELDS = ("required_facts", "shot_beats", "dialogue_lines", "narration_lines",
            "hook_spoken", "hook_carrier")
 
@@ -416,21 +417,6 @@ def test_stable_voice_ids_and_all_hook_relations_survive_the_round_trip():
     assert [f["uid"] for f in _v2["frozen_facts"]] == ["f11", "f22", "f33"]
 
 
-def test_evidence_only_change_is_not_no_change():
-    """**只补出处**也是有效的内容变化：候选要返回，不能被判成 `no_change`."""
-    _base, _ = pc.view_from_plan(_LEGAL)
-    _v = json.loads(json.dumps(_base))
-    _v["evidence_updates"] = [{"fact_uid": _base["frozen_facts"][0]["uid"],
-                               "evidence": "“另一句原文。”"}]
-    assert pc.view_digest(_v) != pc.view_digest(_base), "证据变化没进候选摘要"
-    assert pc.fact_basis_digest(_v) == pc.fact_basis_digest(_base), "基础不该变"
-    # `rule_version` 是**必填**（复核 2026-10-06 第十一轮 P2：缺失此前被判 applied）
-    _resp = {"schema": pc.REVISION_SCHEMA, "rule_version": o.PLAN_VIEW_RULE_VERSION,
-             "base_plan_hash": pc.view_digest(_base),
-             "fact_basis_hash": pc.fact_basis_digest(_base), "view": _v}
-    _cv, _p, _res = pc.apply_editable_view(_base, _resp)
-    assert _res["kind"] == "applied", _res
-    assert _cv is not None
 
 
 def test_illegal_inputs_return_structured_problems_not_exceptions():

@@ -113,7 +113,8 @@ def test_units_from_another_voice_are_rejected():
     assert [p["code"] for p in problems] == ["allocation_unit_unknown"]
 
 
-def test_line_budget_drops_only_a_fact_free_voice():
+def test_soft_line_budget_does_not_drop_voices():
+    """Phase 2：条数/汉字是 Prompt 软建议——超出策略上限也不触发删减、不判冲突."""
     ctx = _ctx({"single_shot_sec": 11, "max_sec": 90, "max_han": 280, "max_lines": 3})
     units = _split_units(ctx)
     cand, problems = va.apply_voice_allocation(
@@ -121,12 +122,7 @@ def test_line_budget_drops_only_a_fact_free_voice():
                     "facts": [{"id": "f01", "units": ["D1:1", "D1:2"]}]},
         ctx, novel_text=NOVEL)
     assert problems == [] and cand is not None
-    dropped = cand.get("allocation_dropped") or []
-    assert len(dropped) == 1 and dropped[0]["text"]
-    # 只清声音，保留“甲叮嘱”的画面/来源/目的节拍
-    beat = cand["events"][dropped[0]["event"]]["beats"][dropped[0]["beat"]]
-    assert beat["text"] and beat["source"]
-    assert beat["voice_kind"] == "none" and beat["voice_text"] == ""
+    assert not (cand.get("allocation_dropped") or [])
     plan, bprobs = lw.build_plan(cand, NOVEL)
     assert plan is not None and bprobs == []
     assert plan_acceptance_problems(plan, NOVEL) == []
@@ -217,7 +213,8 @@ def test_dropped_fact_without_reason_is_rejected():
 
 
 def test_budget_conflict_when_no_droppable_fact_free_voice_exists():
-    ctx = _ctx({"single_shot_sec": 11, "max_sec": 90, "max_han": 280, "max_lines": 3},
+    # Phase 2：条数上限已软；用**总时长硬上限**构造无解冲突（事实全绑声音、无可删项）
+    ctx = _ctx({"single_shot_sec": 11, "max_sec": 1, "max_han": 280, "max_lines": 3},
                all_voice_facts=True)
     units = [u["unit"] for u in ctx["voices"]["D1"]["units"] if u["in_evidence"]][:2]
     cand, problems = va.apply_voice_allocation(

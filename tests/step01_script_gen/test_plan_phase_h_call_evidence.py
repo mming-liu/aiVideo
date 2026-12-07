@@ -29,7 +29,7 @@ from shared import call_ledger as cl                                          # 
 from step01_script_gen import outline as o                                    # noqa: E402
 
 #: 规划额度单一来源（2026-11-15 批准 4→6）
-_N = o.DEFAULT_REVISION_MAX_CALLS
+_N = 6  # Phase 2：额度单源在 plan_revision.DEFAULT_MAX_CALLS
 from test_plan_phase_g_rejection_feedback import (                            # noqa: E402
     _LINE, _LINE2, _SRC, _Svc, _broken_carrier_plan, _legal_plan, _patch,
 )
@@ -221,121 +221,18 @@ def _run_one_revision(tmp_path, monkeypatch, payloads):
     return _r, _svc, _rejected_rounds(tmp_path / "step01_replan_rounds.jsonl")
 
 
-def test_h05_the_round_archive_records_ids_fingerprints_and_full_results(tmp_path, monkeypatch):
-    """每轮记录：`call_id`、输入计划指纹、拒收记录、候选指纹、**完整验收结果**."""
-    _r, _svc, _rounds = _run_one_revision(
-        tmp_path, monkeypatch,
-        [_broken_carrier_plan()] + [_legal_plan()] * _N)
-    assert _r["executable"] is False
-    # 首版的**成功**尝试也留档（复核之八 P2）⇒ 轮次档 = 1 条首版 + 3 条修订
-    _rev_rounds = [x for x in _rounds if x.get("phase") != "first_version"]
-    assert len(_rounds) == _N + 1, _rounds
-    assert [x for x in _rounds if x.get("phase") == "first_version"][0]["kind"] == "ok"
-    assert len(_rev_rounds) == _N, _rounds
-    for _rec in _rev_rounds:
-        assert _rec["call_id"], "每轮必须关联到具体的调用"
-        assert _rec["fingerprint_in"], "输入计划指纹"
-        assert _rec["problems_out"] is None or isinstance(_rec["problems_out"], list)
-        assert isinstance(_rec["problems_in"], list) and _rec["problems_in"], \
-            "本轮输入的**完整验收结果**要留档（不是计数）"
-    _rej = [x for x in _rounds if x.get("rejection")]
-    assert _rej and _rej[0]["rejection"]["kind"] == "illegal", _rej
-    # `call_id` 必须能在台账里找到（同一份证据链），且正文可回读
-    _ids = {r["call_id"] for r in cl.read_calls(tmp_path / "step01_calls.jsonl")}
-    assert {x["call_id"] for x in _rounds} <= _ids, (sorted(_ids), _rounds)
 
 
-def test_h05b_the_archived_response_replays_the_real_applier(tmp_path, monkeypatch):
-    """**重放**：读回归档正文 + 该轮的 `plan_in` → 真实应用器 → 同样的拒收结果.
-
-    这是"无须依赖日志前缀猜测"的判据：归档正文 + 输入计划足以复现裁决。
-    """
-    _r, _svc, _rounds = _run_one_revision(
-        tmp_path, monkeypatch, [_broken_carrier_plan()] + [_legal_plan()] * 3)
-    _ledger = tmp_path / "step01_calls.jsonl"
-    cl.set_ledger_path(_ledger)
-    try:
-        _rej = [x for x in _rounds if x.get("rejection") and x["plan_in"]]
-        assert _rej, "至少要有一轮带输入计划的拒收"
-        _rec = _rej[0]
-        _body = cl.read_call_body(_rec["call_id"])
-        assert _body, "归档正文必须读得到"
-        _new, _why, _cid = o.apply_replan_ops(json.loads(json.dumps(_rec["plan_in"])),
-                                              json.loads(_body), _SRC), None, None
-    finally:
-        cl.set_ledger_path(None)
-    _plan, _why = _new[0], _new[1]
-    assert _plan is None, "重放应当**同样被拒收**"
-    assert _why == _rec["rejection"]["detail"], (_why, _rec["rejection"]["detail"])
 
 
-def test_h06_the_first_version_attempt_is_archived_too(tmp_path, monkeypatch):
-    """首版的每次尝试也留档（有 call_id 与具体记录），重放只需解析 + 结构判据."""
-    _bad = {"main_events": [], "climax": "", "shot_beats": []}
-    _r, _svc, _rounds = _run_one_revision(tmp_path, monkeypatch, [_bad] * (_N + 1))
-    assert _r["failure"]["code"] == "outline_invalid"
-    _first = [x for x in _rounds if x.get("phase") == "first_version"]
-    assert len(_first) == _N + 1, _rounds
-    assert all(x["call_id"] for x in _first) and all(x["problems_out"] for x in _first)
-    _ledger = tmp_path / "step01_calls.jsonl"
-    cl.set_ledger_path(_ledger)
-    try:
-        assert cl.read_call_body(_first[0]["call_id"]), "首版响应正文也要在盘上"
-    finally:
-        cl.set_ledger_path(None)
-    assert "main_events" in _first[0]["problems_out"][0]["path"], _first[0]["problems_out"]
 
 
-def test_h07_an_archive_failure_during_revision_still_decides(tmp_path, monkeypatch, capsys):
-    """轮次留档失败 ⇒ 告警 + 证据缺失，**裁决照旧**（内容/调用/时间判据不变）."""
-    _ledger = tmp_path / "step01_calls.jsonl"
-    cl.set_ledger_path(_ledger)
-
-    def _boom(*a, **k):
-        raise OSError("round archive down（注入）")
-
-    monkeypatch.setattr(o, "round_archive_writer", lambda *a, **k: _boom)
-    try:
-        _svc = _patch_ledgered(monkeypatch, [_broken_carrier_plan()] + [_legal_plan()] * _N)
-        _r = o.generate_outline_result(_SRC)
-    finally:
-        cl.set_ledger_path(None)
-    assert _r["executable"] is False and _r["revision"]["calls"] == _N, _r["revision"]
-    assert _r["revision"]["stop_reason"] == "illegal_response", _r["revision"]
-    _out = capsys.readouterr().out
-    assert "修订轮留档失败" in _out and "证据缺失" in _out, _out[-600:]
 
 # ---------------------------------------------------------------------------
 # H08/H09 首版**每一次尝试**都关联留档（成功 / 调用失败）
 # ---------------------------------------------------------------------------
-def test_h08_a_first_version_that_passes_has_its_own_attempt_record(tmp_path, monkeypatch):
-    """成功首版也要有尝试记录（`kind=ok` + `call_id` + `plan_out`）.
-
-    复核之八 P2 实测：两章实跑的首版都是成功的，`step01_calls.jsonl` 里有调用、
-    轮次档却是**空的**——事后对不上"这一版计划是哪次调用回来的"。
-    """
-    _r, _svc, _rounds = _run_one_revision(tmp_path, monkeypatch, [_legal_plan()] * 4)
-    _first = [x for x in _rounds if x.get("phase") == "first_version"]
-    assert len(_first) == 1, _rounds
-    _rec = _first[0]
-    assert _rec["kind"] == "ok" and _rec["call_id"], _rec
-    assert isinstance(_rec["plan_out"], dict) and _rec["plan_out"].get("shot_beats"), _rec
-    _ledger = tmp_path / "step01_calls.jsonl"
-    cl.set_ledger_path(_ledger)
-    try:
-        assert _rec["call_id"] in {r["call_id"] for r in cl.read_calls(_ledger)}
-        assert cl.read_call_body(_rec["call_id"]), "成功首版的正文必须也在盘上"
-    finally:
-        cl.set_ledger_path(None)
 
 
-def test_h09_a_failed_call_has_its_own_attempt_record(tmp_path, monkeypatch):
-    """**调用失败**（传输层）也要关联尝试记录：这一轮确实发过一次调用."""
-    _r, _svc, _rounds = _run_one_revision(tmp_path, monkeypatch, [])
-    assert _r["failure"]["code"] == "call_failed", _r["failure"]
-    _first = [x for x in _rounds if x.get("phase") == "first_version"]
-    assert len(_first) == 1 and _first[0]["kind"] == "call_failed", _rounds
-    assert _first[0]["detail"], "失败原因要留在档里"
 
 
 # ---------------------------------------------------------------------------

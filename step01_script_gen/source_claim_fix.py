@@ -8,7 +8,20 @@ from __future__ import annotations
 
 import copy
 
-from step01_script_gen.source_revision import PRESERVATION_SCHEMA
+#: 来源保留结论的 schema（原 `source_revision.PRESERVATION_SCHEMA`；来源修订层退役后
+#: 由本模块独占——它仍是来源修正回答的唯一形状契约）。
+PRESERVATION_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "target_uids": {"type": "array", "items": {"type": "string"}},
+        "verdict": {"type": "string",
+                    "enum": ["supported", "partial", "contradicted", "unknown"]},
+        "evidence_spans": {"type": "array", "items": {"type": "string"}},
+        "reason": {"type": "string"},
+    },
+    "required": ["target_uids", "verdict", "evidence_spans", "reason"],
+    "additionalProperties": False,
+}
 
 SCHEMA = {"name": "lightweight_source_correction", "strict": True, "schema": {
     "type": "object", "additionalProperties": False, "required": ["splits", "source_preservation"],

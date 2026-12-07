@@ -30,7 +30,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 import step01_script_gen.outline as o                                    # noqa: E402
-from step01_script_gen.outline import apply_replan_ops                    # noqa: E402
+
 from step01_script_gen import plan_feasibility as pf
 from tests import verification_helpers as vh                      # noqa: E402
 
@@ -81,15 +81,6 @@ def _carried_plan():
 # ---------------------------------------------------------------------------
 # A. 复核反例：引文互抄
 # ---------------------------------------------------------------------------
-def test_fact_declared_on_an_unrelated_visual_beat_is_rejected():
-    """复核反例 1：事实声明给「只写四人围桌喝茶」的画面节拍 ⇒ **拒收**."""
-    new, why = apply_replan_ops(
-        _carried_plan(),
-        {"dialogue_ops": [{"index": 1, "replace_with": _LONG}],
-         "fact_carriers": [{"index": 1, "beat": 3, "mode": "画面"}],
-         "hook_carrier": _HOOK_OK}, _SRC)
-    assert new is None, why
-    assert "没有交集" in why, why
 
 
 def test_copying_the_fact_quote_into_an_unrelated_beat_does_not_count():
@@ -117,18 +108,6 @@ def test_copying_the_fact_quote_into_an_unrelated_beat_does_not_count():
 # ---------------------------------------------------------------------------
 # B. 钩子：必须整句入选 + 显式声明承载
 # ---------------------------------------------------------------------------
-def test_hook_line_that_only_states_the_opening_is_rejected():
-    """复核反例 3：钩子那句只留开头五字（「绣春刀啊绣春刀」）⇒ **拒收**."""
-    plan = _plan([_LONG, "绣春刀啊绣春刀"],
-                 [_beat("甲发问", _LONG, "台词1"),
-                  _beat("乙独白", "绣春刀啊绣春刀", "台词2"),
-                  _beat("丙喝茶", _TEA, "画面")])
-    new, why = apply_replan_ops(
-        plan,
-        {"dialogue_ops": [{"index": 1, "replace_with": _LONG}],
-         "fact_carriers": _FACTS_OK}, _SRC)
-    assert new is None, why
-    assert "钩子要求说出口" in why, why
 
 
 def test_hook_requires_an_explicit_carrier_declaration():
@@ -148,19 +127,6 @@ def test_hook_requires_an_explicit_carrier_declaration():
 # ---------------------------------------------------------------------------
 # C. 正例：承载写进计划，并随执行契约下发
 # ---------------------------------------------------------------------------
-def test_correct_carriers_pass_and_are_written_into_the_plan():
-    """正例：承载与事实同源、钩子整句入选 ⇒ 通过，且承载**写进计划**（可传给生成器）."""
-    new, why = apply_replan_ops(
-        _carried_plan(),
-        {"dialogue_ops": [{"index": 1, "replace_with": _LONG}],
-         "fact_carriers": _FACTS_OK, "hook_carrier": _HOOK_OK}, _SRC)
-    assert new is not None, why
-    assert _FACT in new["required_facts"][0], "事实本体与原文证据不得被改"
-    assert "承载：B1/台词1" in new["required_facts"][0], new["required_facts"]
-    assert new.get("hook_carrier") == "B2/台词2", new.get("hook_carrier")
-    from step01_script_gen.prompts import render_execution_contract
-    assert "承载：B1/台词1" in render_execution_contract(new), (
-        "承载必须随生成执行契约传给生成器（复核必要条件 2）")
 
 
 # ---------------------------------------------------------------------------
@@ -213,80 +179,13 @@ def _first_version_plan(lines):
 _VALID_JSON = json.dumps(_first_version_plan([_LONG, _HOOK]), ensure_ascii=False)
 
 
-def test_new_cache_carries_the_contract_version(tmp_path, monkeypatch):
-    _patch_service(monkeypatch, [_VALID_JSON])
-    cache = tmp_path / "c.json"
-    assert o.generate_outline(_SRC, cache_path=cache) is not None
-    _d = json.loads(cache.read_text(encoding="utf-8"))
-    assert _d.get("plan_contract_version") == pf.PLAN_CONTRACT_VERSION, _d.keys()
 
 
-def test_cache_without_contract_version_is_backed_up_and_regenerated(tmp_path, monkeypatch):
-    """复核裁决：旧缓存缺新字段 ⇒ **需重新规划**（备份 + 重新产出首版计划），
-    不是「故事不可行」，也不套用 `STEP01_FORCE_REPLAN` 那轮预算重选."""
-    cache = tmp_path / "c.json"
-    box = _patch_service(monkeypatch, [_VALID_JSON])
-    assert o.generate_outline(_SRC, cache_path=cache) is not None
-    assert len(box["prompts"]) == 1
-    # 把缓存退化成「旧格式」：删掉契约版本（同 source_hash 走迁移分支）
-    _d = json.loads(cache.read_text(encoding="utf-8"))
-    _d.pop("plan_contract_version")
-    cache.write_text(json.dumps(_d, ensure_ascii=False), encoding="utf-8")
-    box2 = _patch_service(monkeypatch, [_VALID_JSON])
-    p2 = o.generate_outline(_SRC, cache_path=cache)
-    assert len(box2["prompts"]) == 1, "无版本的旧缓存必须重新产出首版计划（不复用）"
-    assert p2 is not None
-    _bak = tmp_path / ("c.json.bak-contract%d" % pf.PLAN_CONTRACT_VERSION)
-    assert _bak.exists(), "旧缓存必须留档"
-    assert json.loads(_bak.read_text(encoding="utf-8")) == _d, "留档内容 = 被替换的旧缓存"
-    assert json.loads(cache.read_text(encoding="utf-8"))["plan_contract_version"] \
-        == pf.PLAN_CONTRACT_VERSION
 
 
 # ---------------------------------------------------------------------------
 # E. 可行/超预算但缺承载：**不进预算重选**，报告 plan_contract_invalid
 # ---------------------------------------------------------------------------
-def test_missing_carrier_never_enters_the_budget_replan(tmp_path, monkeypatch):
-    """缺承载的**超预算**计划：一次重选调用都不许发（顺序：契约门 → 预算门）.
-
-    判别性：把契约门放在重选之后（旧顺序）时，这份计划会被当成「装不下」送去重选
-    ——那是**错误归因**（换内容解决不了「取舍没做完」），也会白烧一轮模型。
-    """
-    over = _plan([_LONG] * 40,               # 40 句 × ~3s ⇒ 远超上限
-                 [_beat("四人围桌喝茶", _TEA, "画面"),
-                  _beat("乙不言语", _TEA, "画面"),
-                  _beat("丙收拾茶具", _TEA, "画面")],
-                 hook_carrier=None)
-    box = _patch_service(monkeypatch, [json.dumps(over, ensure_ascii=False)])
-    cache = tmp_path / "c.json"
-    # 2026-10-01（复核第 31 轮）：契约问题走**有界契约修订**（≤3 次、与预算重选共用额度）。
-    # 2026-10-02（工作包 §4 D）：生产结论从**结构化结果**读——`generate_outline` 只转发
-    # `executable=True` 的计划，契约未完成的计划**不再被当成计划下发**。
-    _res = o.generate_outline_result(_SRC, cache_path=cache)
-    # 判别性不变：**不得**走预算重选——反馈里没有预算块（"重选台词"那段），也不报"拆集"。
-    assert len(box["prompts"]) >= 1, box["prompts"]
-    _extra = box["prompts"][1:]
-    assert _extra, "契约不闭合必须**真的有反馈轮**（不是直接停下）"
-    # 判据用**预算反馈块自己的标题**：「重选台词」这四个字在首版提示（`OUTLINE_PROMPT`）
-    # 里也出现（「之后重选台词增删时…」），加了完整计划修订路径后它不再能区分「走了预算重选」。
-    assert not any("重选本集台词（预算反馈" in str(p) for p in _extra), _extra
-    assert not any("拆集" in str(p) for p in _extra), _extra
-    assert _res["executable"] is False
-    assert "budget_infeasible" in _res["acceptance"]["codes"], _res["acceptance"]["codes"]
-    assert not cache.exists(), "契约未完成的计划不进缓存（下次重新产出首版）"
-    bad = _res["plan"]
-    assert isinstance(bad, dict), "结构化结果必须给出**基线计划**供诊断"
-    _patch_service(monkeypatch, [json.dumps(over, ensure_ascii=False)])
-    with pytest.raises(pf.PlanContractInvalidError) as _e:
-        pf.check_plan_before_generation(bad, chapter_dir=tmp_path, novel_text=_SRC)
-    _msg = str(_e.value)
-    assert "契约未完成" in _msg and "承载" in _msg, _msg
-    assert "拆集" not in _msg, "缺承载不得写成「需拆集」：%s" % _msg
-    _d = json.loads((tmp_path / "step01_plan_contract_invalid.json").read_text(encoding="utf-8"))
-    assert _d["verdict"] == "plan_contract_invalid" and _d["conclusion"] == "plan_incomplete"
-    assert _d["problems"], _d
-    assert not (tmp_path / "step01_plan_infeasible.json").exists(), (
-        "契约问题不得落成「不可行」诊断（两份诊断分开）")
 
 
 def test_contract_gate_is_independent_of_ops():
@@ -361,17 +260,3 @@ def test_contract_invalid_plan_makes_zero_candidate_attempts(tmp_path, monkeypat
 # ---------------------------------------------------------------------------
 # H. 大纲 Schema 模板必须与正文规则一致地声明「旁白k」载体
 # ---------------------------------------------------------------------------
-def test_outline_prompt_shot_beats_schema_declares_narration_carrier():
-    """`shot_beats` 的 JSON 模板必须列出全部三种合法载体（含 `旁白k`）.
-
-    2026-10 复核：模板此前只写 `载体：台词k 或 画面`，而**同一个** `OUTLINE_PROMPT`
-    的规则正文（「第三种承载：图外旁白」）已经要求 `载体：旁白k`。模板少一个合法
-    取值 ⇒ 模型照模板填 ⇒ `narration_lines` 里有编号却无 beat 承接 ⇒
-    `plan_voice_carrier_problems` 报缺失、触发重抽（假阳性）。
-    模板与正文是同一份提示的两个部分，取值集合必须一致。
-    """
-    prompt = o.OUTLINE_PROMPT
-    assert "载体：台词k 或 旁白k 或 画面" in prompt, (
-        "shot_beats 模板没有列出全部三种合法载体（台词k / 旁白k / 画面）")
-    # 正文规则里的旁白承载必须同时在场——否则模板与规则又会对不上
-    assert "载体：旁白k" in prompt, "正文规则里的旁白承载声明不见了"

@@ -844,7 +844,6 @@ SHOT_PATCH_ALLOWED_FIELDS = frozenset({
 def apply_shot_patch(script: dict, patch: dict, shot_index: int) -> tuple:
     """把单镜画面字段补丁应用到脚本副本，并校验逐镜/锁定契约不变量."""
     import copy
-    import step01_script_gen.main as step01_main
     from shared.quality_gate import changed_shot_keys, per_shot_revisions
 
     if not isinstance(patch, dict):
@@ -874,9 +873,8 @@ def apply_shot_patch(script: dict, patch: dict, shot_index: int) -> tuple:
     if changed != [int(shot_index)]:
         raise ContextError("shot_patch_changed_other_shots",
                            "补丁影响了目标之外的镜头：%r" % changed, changed=changed)
-    if step01_main._locked_repair_signature(before) != step01_main._locked_repair_signature(after):
-        raise ContextError("shot_patch_locked_field_changed",
-                           "补丁改动了锁定合同字段（duration/subtitle/narration/plan_refs 等）")
+    # Phase 1（2026-12）：字段级锁定签名随整镜替换模式退役——补丁通道只允许
+    # `SHOT_PATCH_ALLOWED_FIELDS` 里的画面字段，合同字段已在上面被白名单拒收。
 
     from shared.prompt_contradiction import assert_no_contradictions
     for field in ("ff_desc", "lf_desc"):

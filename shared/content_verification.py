@@ -1196,11 +1196,9 @@ def record_basis_matches(record, plan) -> bool:
     _want = obligation_basis_digest(_view, _tbl)
     from shared.carrier_entailment import record_problems
     from step01_script_gen.plan_coherence import protocol_problems
-    from step01_script_gen.source_revision import protocol_problems as source_protocol
     return (str((record or {}).get("obligation_basis") or "") == _want
             and not record_problems(record, _view, _tbl)
-            and not protocol_problems(record, _view)
-            and not source_protocol(record, _view))
+            and not protocol_problems(record, _view))
 
 def _derived_fact_verdict(items) -> str:
     """逐条义务结果 → 该事实的总裁决（**由结果派生**，不让核验方另填一个）.
@@ -1741,11 +1739,21 @@ def source_split_preservation_problems(record, view, *, novel_text=None):
         return []
     if not isinstance(record, dict) or str(record.get("status") or "") != "ok":
         return []
-    from step01_script_gen.source_revision import shape_problems
     value = record.get("source_preservation")
-    bad = shape_problems(value)
-    if bad:
-        return bad
+    # 2026-12-07（Phase 2）：来源修订层退役后本模块不再依赖 step01 的
+    # `source_revision.shape_problems`——形状判据在此就地最小化（字段集合 + 类型）。
+    _sp_keys = {"target_uids", "verdict", "evidence_spans", "reason"}
+    _verdicts = {"supported", "partial", "contradicted", "unknown"}
+    if (not isinstance(value, dict) or set(value) != _sp_keys
+            or not isinstance(value.get("target_uids"), list)
+            or not all(isinstance(x, str) for x in value.get("target_uids") or [])
+            or not isinstance(value.get("evidence_spans"), list)
+            or not all(isinstance(x, str) for x in value.get("evidence_spans") or [])
+            or str(value.get("verdict") or "") not in _verdicts
+            or not isinstance(value.get("reason"), str)):
+        return [_rec("verify_source_preservation_record", "verification", "",
+                     "独立保留结论须含 target_uids/verdict/evidence_spans/reason"
+                     " 且形状合法", "source_preservation")]
     parents = [str(s.get("parent")) for s in splits]
     if list(value["target_uids"]) != parents:
         return [_rec("verify_source_preservation_identity", "verification", "",
@@ -1975,8 +1983,8 @@ def verification_problems(record, view, *, decomposition=None,
                            % (_u, _shape_value_brief(_r.get("speaker")))))
     from step01_script_gen.plan_coherence import problems as coherence_problems
     _p.extend(coherence_problems(record, view, novel_text))
-    from step01_script_gen.source_revision import problems as preservation_problems
-    _p.extend(preservation_problems(record, view, novel_text=novel_text,novel_digest=novel_digest))
+    # 2026-12-07（Phase 2）：来源修订层（`step01_script_gen.source_revision`）随规划层
+    # 内容核验链退役——`source_preservation` 轴的语义核查统一留给终审，不再在此叠加。
     # S10（2026-11-21 用户裁决·方案1）：单次语义负面/coherence 轴降为 advisory，
     # 只有**复核一致负面**才继续出现在阻断列表里。协议/证据/身份问题不在此列。
     return _apply_stability_advisory(_p, record)
@@ -2011,8 +2019,9 @@ def record_protocol_problems(record, view, *, plan_digest, novel_text, novel_dig
     bad = verification_problems(record, view, plan_digest=plan_digest, decomposition=table,
                                  novel_text=novel_text, novel_digest=novel_digest)
     from step01_script_gen.plan_coherence import PROTOCOL_CODES
-    from step01_script_gen.source_revision import PROTOCOL_CODES as SOURCE_CODES
-    return fact_identity_problems(record, view) + [p for p in bad if p.get("code") in codes | PROTOCOL_CODES | SOURCE_CODES]
+    # 2026-12-07（Phase 2）：来源修订层退役，不再并入其来源协议码。
+    return fact_identity_problems(record, view) + [
+        p for p in bad if p.get("code") in codes | PROTOCOL_CODES]
 
 
 class VerificationController:
@@ -2154,9 +2163,7 @@ class VerificationController:
                 return False
         if view is not None and plan_coherence.protocol_problems(record, view):
             return False
-        from step01_script_gen.source_revision import protocol_problems as source_protocol
-        if view is not None and source_protocol(record, view):
-            return False
+        # 2026-12-07（Phase 2）：来源修订层退役，不再叠加其来源协议判据。
         self.records[_dig] = dict(record)
         return True
 

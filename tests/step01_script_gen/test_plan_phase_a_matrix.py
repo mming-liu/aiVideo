@@ -82,16 +82,6 @@ def _one(ps, code):
 # ---------------------------------------------------------------------------
 # A01 合法完整计划
 # ---------------------------------------------------------------------------
-def test_a01_legal_plan_passes_both_entries_and_costs_zero_calls():
-    p = _plan()
-    _before = json.dumps(p, ensure_ascii=False, sort_keys=True)
-    assert o.outline_structure_problems(p) == []                 # 纯诊断：无问题
-    assert json.dumps(p, ensure_ascii=False, sort_keys=True) == _before, "纯诊断不许改输入"
-    assert o.plan_acceptance_problems(p, _SRC) == []
-    assert o._validate_outline(copy.deepcopy(p), _SRC) is not None
-    _r = o.run_plan_revision(copy.deepcopy(p), _SRC)             # 真控制器入口
-    assert _r["calls"] == 0 and _r["stop_reason"] == "ok", _r
-    assert _r["history"] == [] and _r["problems"] == [], _r
 
 
 def test_a01_pure_diagnosis_does_not_stamp_or_purify():
@@ -107,7 +97,7 @@ def test_a01_pure_diagnosis_does_not_stamp_or_purify():
 _A02 = [
     ("main_events 缺失", lambda p: p.pop("main_events")),
     ("main_events 类型错", lambda p: p.update({"main_events": "不是数组"})),
-    ("main_events 空数组", lambda p: p.update({"main_events": []})),
+    # Phase 2（2026-12-07）：`main_events=[]` 不再是一票否决的结构错（条数降为软建议）。
     ("climax 缺失", lambda p: p.pop("climax")),
     ("climax 空串", lambda p: p.update({"climax": "   "})),
     ("climax 类型错", lambda p: p.update({"climax": 7})),
@@ -159,16 +149,16 @@ def _plan_events(n):
     return _plan(main_events=_ev, shot_beats=_beats)
 
 
-@pytest.mark.parametrize("n,ok", [(3, True), (4, True), (6, True), (7, True), (8, True),
-                                  (2, False), (9, False)])
-def test_a03_event_count_boundaries(n, ok):
-    """上下限都是硬门：2026-12-07 上限 6 → 8（长章自然 7–8 个事件节点）；下限仍守 3."""
+@pytest.mark.parametrize("n", [1, 2, 3, 4, 6, 7, 8, 9, 12])
+def test_a03_event_count_is_prompt_advisory(n):
+    """Phase 2（2026-12-07）：main_events 条数 3–8 降为 Prompt 软建议——不再一票否决.
+
+    类型/空项/覆盖判据仍保留（另有用例）；这里只钉「条数本身不再是结构错」。
+    """
     p = _plan_events(n)
-    _ps = o.plan_acceptance_problems(p, _SRC)
-    _hit = [x for x in _ps if x["code"] == "structure_events_count"]
-    assert bool(_hit) is (not ok), (n, _ps)
-    if ok:
-        assert _ps == [], (n, _ps)
+    _codes = [str(x["code"]) for x in o.outline_structure_problems(p)]
+    assert "structure_events_count" not in _codes, (n, _codes)
+    assert o._validate_outline(copy.deepcopy(p), _SRC) is not None, n
 
 
 def test_a03_beats_must_cover_events():
@@ -817,7 +807,7 @@ _A12_INVALID = [
     ("shot_beats 空数组", {"shot_beats": []}),
     ("required_facts 空数组", {"required_facts": []}),
     ("main_events 非数组", {"main_events": 7}),
-    ("main_events 空数组", {"main_events": []}),
+    # Phase 2（2026-12-07）：`main_events=[]` 不再停在结构门（条数降为软建议）。
     ("climax 非字符串", {"climax": 7}),
     ("climax 空", {"climax": "  "}),
     ("causal_chain 空", {"causal_chain": []}),

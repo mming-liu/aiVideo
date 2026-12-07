@@ -284,16 +284,13 @@ def _narration_field_problems(plan) -> list:
 def _hook_spoken_field_problems(plan) -> list:
     """兼容转发（旧名）：字符串清单."""
     return _legacy_problems(_hook_spoken_field_records(plan))
-def plan_contract_problems(plan, *, novel_text: str = "",
-                          require_verification: bool = True) -> list:
+def plan_contract_problems(plan, *, novel_text: str = "") -> list:
     """兼容转发：旧接口的**问题文案清单**（由 `plan_contract_records` 渲染）.
 
     新链（`outline.plan_acceptance_problems`）直接消费 `plan_contract_records`
     的结构化记录；这里保留旧形态给既有调用方与日志。
     """
-    return _legacy_problems(plan_contract_records(
-        plan, novel_text=novel_text,
-        require_verification=require_verification))
+    return _legacy_problems(plan_contract_records(plan, novel_text=novel_text))
 def _lightweight_multi_carrier_records(facts, beats, lines, narration_count: int) -> list:
     """S13 轻量多承载：逐条结构校验（节拍存在、编号存在、节拍载体互指）.
 
@@ -350,8 +347,7 @@ def _lightweight_multi_carrier_records(facts, beats, lines, narration_count: int
                                                % (i, b, k, beats[b - 1]),
                                                "计划契约：事实承载与节拍载体必须互指"))
     return out
-def plan_contract_records(plan, *, novel_text: str = "",
-                        require_verification: bool = True) -> list:
+def plan_contract_records(plan, *, novel_text: str = "") -> list:
     """**计划契约**验收：必保留事实与钩子是否有**有效承载**；返回问题清单（空=通过）.
 
     2026-09-30 复核裁决：承载关系必须是**计划的一部分**，在生成前的统一入口核对——
@@ -381,9 +377,9 @@ def plan_contract_records(plan, *, novel_text: str = "",
     # （`presentation.fact_bindings`），不再解析 `｜承载：…` 文案——旧文案在新模式里
     # 只是显示，不另作权威判据。v5 走下面的旧路径，一个字都不改。
     if _plan_contract_version(plan) >= PRESENTATION_MIN_VERSION:
-        return _voice_order + presentation_records(plan, novel_text=novel_text,
-                                verification=(plan or {}).get("plan_verification"),
-                                require_verification=require_verification)
+        # Phase 2（2026-12-07）：规划层独立 LLM 内容核验已退役——v6 呈现协议只跑
+        # 确定性关系/形状验收，语义覆盖核查统一留给终审。
+        return _voice_order + presentation_records(plan, novel_text=novel_text)
     from shared.fact_metadata import (LEGACY_ACCEPTANCE_FIELD,
                                       LIGHTWEIGHT_ACCEPTANCE_VERSION,
                                       SEMANTIC_ACCEPTANCE_VERSIONS)
@@ -391,22 +387,14 @@ def plan_contract_records(plan, *, novel_text: str = "",
     if _semantic and plan[LEGACY_ACCEPTANCE_FIELD] not in SEMANTIC_ACCEPTANCE_VERSIONS:
         return _voice_order + [_problem_record("planning_acceptance_version_invalid", "plan", None,
                                 LEGACY_ACCEPTANCE_FIELD, "未知的计划验收版本")]
-    #: 轻量计划**按设计**不带计划层内容核验记录；身份块不成立（缺失 / 原文摘要不符）
-    #: 时不得借这个版本号跳过记录要求——见末尾的核验分支。
-    _lightweight = (_semantic
-                    and plan[LEGACY_ACCEPTANCE_FIELD] == LIGHTWEIGHT_ACCEPTANCE_VERSION)
-    if _lightweight:
+    #: 轻量计划身份块不成立（缺失 / 原文摘要不符）时不行——身份是下游消费的前提。
+    if _semantic and plan[LEGACY_ACCEPTANCE_FIELD] == LIGHTWEIGHT_ACCEPTANCE_VERSION:
         from step01_script_gen.lightweight_plan import identity_problems
         _lw_bad = identity_problems(plan, novel_text)
         if _lw_bad:
             return _voice_order + [_problem_record(
                 "lightweight_plan_identity_invalid", "plan", None, "lightweight_plan",
-                "轻量计划身份不成立（%s）——不能凭验收版本号免除内容核验记录" % _lw_bad)]
-        # S27/S29：计划带 `plan_verification` 记录后，不再享受"轻量计划按设计
-        # 免核验"的豁免；没有记录（或空记录）时仍按原轻量合同走确定性验收。
-        # 不靠修改身份块来标记状态——身份块参与内容摘要，改它会破坏记录绑定。
-        _rec = plan.get("plan_verification")
-        _lightweight = not (isinstance(_rec, dict) and _rec)
+                "轻量计划身份不成立（%s）" % _lw_bad)]
     facts = [str(f) for f in (plan.get("required_facts") or [])]
     if not facts:
         return _voice_order   # 必保留事实清单本身为空 = 计划不合格，归 `_validate_outline`
@@ -441,12 +429,11 @@ def plan_contract_records(plan, *, novel_text: str = "",
         for _k, _line in enumerate([dict(x) for x in _narrs], 1):
             _line["fact_refs"] = [_i for _i, _k2 in _first_narr.items() if _k2 == _k]
             _patched_narr.append(_line)
-        # 递归只做**单载体结构**校验：这里传的是收缩后的计划副本，核验记录绑的
-        # 是完整计划摘要，若在副本上查记录必然报 digest mismatch。完整计划的核验
-        # 记录在函数末尾 `_semantic_verification_records` 统一检查。
+        # 递归只做**单载体结构**校验：这里传的是收缩后的计划副本，直接在副本上重跑
+        # 同一份确定性契约判据（Phase 2 已无核验记录参与验收）。
         _legacy = plan_contract_records(
             dict(plan, required_facts=_reduced, narration_lines=_patched_narr),
-            novel_text=novel_text, require_verification=False)
+            novel_text=novel_text)
         # 完整集合上的双向引用：每个旁白承载都要登记该事实；每条 refs 都要有承载。
         for _i, _ks in _all_narr.items():
             for _k in sorted(_ks):
@@ -725,34 +712,10 @@ def plan_contract_records(plan, *, novel_text: str = "",
             "`hook_carrier` 多声明了 D%s——`hook_spoken` 只要求说出口 %s；"
             "钩子没要求说出口的那句不要写进承载声明（纯画面钩子请给空串）"
             % (_extra, sorted(_required) or "（无）"))
-    if _semantic:
-            # 轻量计划：确定性判据（结构/引用/逐字/承载/预算）照常全跑，只是没有
-            # 计划层 LLM 内容核验这一层——不伪造记录、也不要求记录。
-            problems.extend(_semantic_verification_records(
-                plan, novel_text,
-                require_verification=(require_verification and not _lightweight)))
+    # Phase 2（2026-12-07）：规划层不再做独立的 LLM 内容核验——`plan_verification`
+    # 记录退役，语义覆盖核查统一留给终审。这里只保留确定性判据。
     return problems
-def _semantic_verification_records(plan, novel_text,
-                                require_verification: bool = True):
-    """Both presentation modes share the independent semantic record contract."""
-    from shared.presentation_contract import view_from_plan
-    from shared.content_verification import verification_problems, verification_context_of
-    from step01_script_gen.content_verify import novel_identity
-    view, bad = view_from_plan(plan)
-    if view is None:
-        return bad
-    bad, table = verification_context_of(plan, view)
-    if bad:
-        return bad
-    if not require_verification:
-        # 应用阶段：**核验上下文**准入已由上面的 `verification_context_of`
-        # 判过，这里只跳过"必须已有记录"这一步——记录由统一候选出口在候选
-        # 定稿后绑定。完整验收（默认 True）行为不变，仍严格要求记录。
-        return []
-    return verification_problems(plan.get("plan_verification"), view, plan=plan,
-                                 decomposition=table, novel_text=novel_text,
-                                 novel_digest=novel_identity(novel_text)["digest"]
-                                 if novel_text else None)
+
 def _copy_or_raw(value):
     """逐字段副本的**类型安全**取法：列表复制一份；非列表**原样返回**（如实写出来）.
 

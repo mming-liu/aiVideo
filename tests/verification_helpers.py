@@ -137,8 +137,9 @@ def legal_record_for(view, novel_text: str = "", plan_digest=None) -> dict:
     # （只在 `record_for` 里盖原文摘要），缺一个就整条记录被判"违约"，
     # 实测表现为 `核验记录违约 × N → 核验未完成 ⇒ 零规划调用`。
     if str(novel_text or ""):
-        from step01_script_gen.content_verify import novel_identity
-        _rec["novel_digest"] = novel_identity(str(novel_text))["digest"]
+        import hashlib as _hl
+        _rec["novel_digest"] = _hl.sha256(
+            str(novel_text).encode("utf-8")).hexdigest()
     if plan_digest is not None:
         _rec["plan_digest"] = str(plan_digest)
     _src = cv._norm(str(novel_text or ""))

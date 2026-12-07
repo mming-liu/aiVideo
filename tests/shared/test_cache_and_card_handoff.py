@@ -206,133 +206,11 @@ def test_cache_outer_version_must_match_content():
         _plan["plan_contract_version"], "外层与内容版本不是同一个来源"
 
 
-def test_cache_key_covers_rule_versions():
-    """缓存键必须含**修订规则版本与核验规则版本**——规则改了旧缓存不可复用."""
-    import inspect
-    from step01_script_gen import outline as o
-    _src = inspect.getsource(o.generate_outline_result)
-    for _k in ("revision_rule_version", "verify_rule_version",
-               "presentation_mode"):
-        assert _k in _src, "缓存键缺 %s" % _k
-
-
-def test_cache_hit_reuses_the_verified_record_without_recalling(tmp_path, monkeypatch):
-    """**真实缓存读写**：第二次运行生成 0 次、核验 0 次（复核 2026-10-05 P2 的退出条件）.
-
-    这一条走**完整链路**（真写盘、真读回 + 真调用计数），不是检查字典字段。
-
-    桩服务第一次返回**一份合法计划**（原实现返回 `{"unexpected": "shape"}`，结构不合格
-    ⇒ 首版被拒、额度耗尽、**什么都没写缓存**，于是这条用例压根测不到"命中"）。
-    """
-    import os
-    import step01_script_gen.outline as o
-
-    _calls = {"gen": 0, "ver": 0}
-    _plan = _hybrid_plan()
-    _ver_record = _record_for(_plan, novel_digest=cv.plan_digest_of(_plan))
-
-    class _Res:
-        def __init__(self, payload, cid):
-            self.success = True
-            self.text = json.dumps(payload, ensure_ascii=False)
-            self.error = ""
-            self.call_id = cid
-
-    class _Svc:
-        def generate(self, req):
-            # 按 schema 区分**生成**与**核验**：核验请求带 content_verification 的 name
-            _name = str(getattr(getattr(req, "json_schema", None) or {}, "get", lambda *_: "")("name")
-                        if isinstance(getattr(req, "json_schema", None), dict) else "")
-            if "content_verification" in _name:
-                _calls["ver"] += 1
-                return _Res(_ver_record, "v1")
-            _calls["gen"] += 1
-            return _Res(_first_version_payload(_plan), "g1")
-
-    monkeypatch.setattr(o, "create_service", lambda *a, **k: _Svc())
-    monkeypatch.setenv("STEP01_PRESENTATION_MODE", "screen_hybrid")
-
-    # 原文**逐字包含**夹具的每一处引文：`presentation_beat_evidence_not_in_novel`
-    # 与 `verify_source_span_not_in_novel` 都要拿它当依据
-    _novel = ("雨下了三天。周明去年递了辞呈。这里以后就交给林青了。"
-              "北岸仓库的货位已经清点完毕。")
-    _cache = tmp_path / "outline_cache.json"
-
-    _r1 = o.generate_outline_result(_novel, cache_path=_cache)
-    assert _r1.get("executable") is True,         "第一轮本该可执行：%s / %s" % (_r1.get("acceptance", {}).get("codes"),
-                                      _r1.get("failure"))
-    assert _calls["gen"] == 1, _calls
-    assert _calls["ver"] == 1, _calls
-
-    _r2 = o.generate_outline_result(_novel, cache_path=_cache)
-    assert _r2.get("cache", {}).get("hit") is True,         "第二轮没有命中缓存：%s" % _r2.get("cache")
-    assert _calls["gen"] == 1, "命中缓存仍又调了一次生成：%s" % _calls
-    assert _calls["ver"] == 1, "命中缓存仍又核验了一次：%s" % _calls
 
 
 
-def test_a_cached_record_with_a_stale_obligation_basis_is_rejected_and_re_verified(
-        tmp_path, monkeypatch):
-    """**缓存读回也核义务支座**（复核 2026-10-09 P1 的缓存侧）：支座不符 ⇒ 记录不随计划流通.
 
-    单变量：与命中用例逐字相同，只把缓存里那份记录的 `obligation_basis` 改掉
-    （模拟"主张改过 / 派生口径变了"）。契约上它必须被判**不可复用**：读回层记
-    `cache.verification_rejected`、记录从计划本体摘掉，随后按本次身份**重新核验**。
-    """
-    import step01_script_gen.outline as o
 
-    _calls = {"gen": 0, "ver": 0}
-    _plan = _hybrid_plan()
-    _ver_record = _record_for(_plan, novel_digest=cv.plan_digest_of(_plan))
-
-    class _Res:
-        def __init__(self, payload, cid):
-            self.success = True
-            self.text = json.dumps(payload, ensure_ascii=False)
-            self.error = ""
-            self.call_id = cid
-
-    class _Svc:
-        def generate(self, req):
-            _name = str(getattr(getattr(req, "json_schema", None) or {}, "get",
-                                lambda *_: "")("name")
-                        if isinstance(getattr(req, "json_schema", None), dict) else "")
-            if "content_verification" in _name:
-                _calls["ver"] += 1
-                return _Res(_ver_record, "v%d" % _calls["ver"])
-            _calls["gen"] += 1
-            return _Res(_first_version_payload(_plan), "g%d" % _calls["gen"])
-
-    monkeypatch.setattr(o, "create_service", lambda *a, **k: _Svc())
-    monkeypatch.setenv("STEP01_PRESENTATION_MODE", "screen_hybrid")
-    _novel = ("雨下了三天。周明去年递了辞呈。这里以后就交给林青了。"
-              "北岸仓库的货位已经清点完毕。")
-    _cache = tmp_path / "outline_cache.json"
-
-    _r1 = o.generate_outline_result(_novel, cache_path=_cache)
-    assert _r1.get("executable") is True, _r1.get("failure")
-    assert (_calls["gen"], _calls["ver"]) == (1, 1), _calls
-
-    # ---- 单变量：篡改缓存里那份记录的**义务支座**（其余逐字不动）----
-    # 缓存结构：{source_hash, plan_contract_version, presentation_mode,
-    #           verification: <核验记录>, outline: <计划>}——读回层用的是**顶层**
-    # `verification`；计划本体里那份只是随计划流通的副本。
-    _raw = json.loads(_cache.read_text(encoding="utf-8"))
-    _rec = _raw.get("verification")
-    assert isinstance(_rec, dict) and _rec.get("obligation_basis"), (
-        "缓存结构变了，夹具要跟着改", sorted(_raw))
-    _rec["obligation_basis"] = "0" * 64
-    _cache.write_text(json.dumps(_raw, ensure_ascii=False), encoding="utf-8")
-
-    _r2 = o.generate_outline_result(_novel, cache_path=_cache)
-    _rej = (_r2.get("cache") or {}).get("verification_rejected") or {}
-    assert _rej, "支座不符的记录必须被判不可复用：%s" % (_r2.get("cache") or {})
-    assert _calls["ver"] == 2, "被拒的记录不许复用，必须按本次身份重新核验：%s" % _calls
-    # **计划也不复用**：可执行缓存只放"通过统一验收"的版本，而新模式计划缺了有效核验
-    # 记录就过不了验收（"缺记录不得判通过"）。于是本轮按首版重新规划并覆盖缓存——
-    # 这是既有的缓存协议（消息里写明"可执行缓存不包含失败版本"），不是本用例新定的。
-    assert _calls["gen"] == 2, "被拒的缓存计划不该继续流通：%s" % _calls
-    assert _r2.get("executable") is True, _r2.get("failure")
 
 def _first_version_payload(plan):
     """把一份**合法的 v6 计划**摊成首版 schema 的形状（去掉结构化块与版本戳）."""
@@ -543,50 +421,8 @@ def _bindings_of(plan):
             for b in (plan.get("presentation") or {}).get("fact_bindings") or []}
 
 
-def test_a_joint_carrier_survives_projection_and_the_real_cache_round_trip(
-        tmp_path, monkeypatch):
-    """复核 2026-10-06（第八轮）④：**联合承载**必须经投影与**真实缓存读回**保持完整.
-
-    复核此前只有局部投影证据（"画面＋卡片"在应用/投影/读回里保住）——缓存与最终消费者
-    还没证。这条走真写盘真读回：第一轮落盘的 `f02` 有**两个**载体，第二轮命中缓存读回来
-    必须**仍是两个**（少一个就是静默丢关系，比拒收更糟）。
-    """
-    _r1, _r2, _calls = _cached_round_trip(tmp_path, monkeypatch)
-    assert _r1.get("executable") is True, _r1.get("failure")
-    _b1 = _bindings_of(_r1["plan"])
-    assert len(_b1.get("f02") or []) == 2, "夹具本身就不是联合承载：%s" % _b1
-    assert {c["kind"] for c in _b1["f02"]} == {"visual", "screen_card"}
-
-    assert _r2.get("cache", {}).get("hit") is True, _r2.get("cache")
-    assert _calls["gen"] == 1 and _calls["ver"] == 1, _calls
-    _b2 = _bindings_of(_r2["plan"])
-    assert _b2 == _b1, "缓存读回改动了载体关系：%s -> %s" % (_b1, _b2)
 
 
-def test_the_consumer_still_sees_the_card_after_the_cache_round_trip(tmp_path, monkeypatch):
-    """消费者侧：缓存读回的稿子仍能产出那张卡片的来源关系与叠加入口（零模型调用）."""
-    from step04_merge.screen_cards import card_relations_for
-    from shared.screen_cards import plan as CP
-
-    _r1, _r2, _ = _cached_round_trip(tmp_path, monkeypatch)
-    assert _r2.get("cache", {}).get("hit") is True
-    _script = {"chapter_outline": _r2["plan"]}
-    _rel, _mode, _probs = card_relations_for(_script)
-    assert _probs == [], _probs
-    assert _mode == pc.MODE_HYBRID
-    assert [r["card_id"] for r in _rel] == ["c01"], _rel
-    # 卡片正文与节拍绑定逐字保留（不是"有个 id 就算过"）
-    assert _rel[0]["text"] == "这里以后就交给林青了。"
-    assert str(_rel[0]["beat_uid"]) == "b02"
-    # 该事实在**消费者看到的**绑定表里仍然是联合承载
-    _b = _bindings_of(_r2["plan"])
-    assert {c["kind"] for c in _b["f02"]} == {"visual", "screen_card"}
-    # 清单消费者：卡片关系能驱动 plan 侧建清单（合法输入 ⇒ 无问题）
-    _t = _timeline(_clips(1, dur=20.0), 0.0)
-    _m, _mp = CP.build_card_plan(_t, relations=[_rel[0]], assets={},
-                                 source_plan_digest="d0", prof=PF.active_profile())
-    assert _m is None and any(p.get("code") for p in _mp), \
-        "资产缺失必须明确报错，而不是产出一份没资产的清单"
 
 # ---------------------------------------------------------------------------
 # ①' 缓存身份闭环（复核 2026-10-07 三轮 ②）：**被拒的记录不许随计划继续流通**
@@ -622,36 +458,4 @@ def _stub_service(monkeypatch, *, plan, record, calls):
     return o
 
 
-@pytest.mark.parametrize("tamper", ["wrong", "cleared"])
-def test_a_tampered_cached_record_is_rejected_and_never_rides_along(
-        tmp_path, monkeypatch, tamper):
-    """真写盘、真读回：摘要改错/清空 ⇒ 拒绝 + **重新核验**，不是"零调用照样可执行"."""
-    from step01_script_gen.content_verify import novel_identity
-    _plan = _hybrid_plan()
-    _novel = _NOVEL
-    _calls = {"gen": 0, "ver": 0}
-    _o = _stub_service(monkeypatch, plan=_plan,
-                       record=_record_for(_plan,
-                                          novel_digest=cv.plan_digest_of(_plan)),
-                       calls=_calls)
-    _cache = tmp_path / "outline_cache.json"
-    _r1 = _o.generate_outline_result(_novel, cache_path=_cache)
-    assert _r1.get("executable") is True, (_r1.get("failure"),
-                                           _r1.get("acceptance", {}).get("codes"))
-    _calls.update(gen=0, ver=0)
-    # ---- 篡改缓存里的原文摘要（外层与计划本体两处，读者可能从任一处取）----
-    _raw = json.loads(_cache.read_text(encoding="utf-8"))
-    assert isinstance(_raw.get("verification"), dict), _raw.keys()
-    assert isinstance(_raw["outline"].get("plan_verification"), dict)
-    _new = ("0" * 64) if tamper == "wrong" else ""
-    _raw["verification"]["novel_digest"] = _new
-    _raw["outline"]["plan_verification"]["novel_digest"] = _new
-    _cache.write_text(json.dumps(_raw, ensure_ascii=False), encoding="utf-8")
-    # ---- 第二轮：必须**拒用**这份记录，并重新核验 ----
-    _r2 = _o.generate_outline_result(_novel, cache_path=_cache)
-    assert _r2["cache"].get("verification_rejected"), _r2["cache"]
-    assert _r2["cache"].get("hit") is not True,         "被拒的记录仍随缓存被复用：%s" % _r2["cache"]
-    assert _calls["gen"] >= 1 and _calls["ver"] >= 1,         "被拒之后没有重新生成/重新核验（旧形态是 0 次）：%s" % _calls
-    assert _r2.get("executable") is True, _r2.get("failure")
-    assert _r2["plan"]["plan_verification"]["novel_digest"] ==         novel_identity(_novel)["digest"], "交付的记录没绑本次原文身份"
 

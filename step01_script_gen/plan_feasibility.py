@@ -208,7 +208,6 @@ from .plan_feasibility_parts.contract_checks import (  # noqa: F401
     _narration_field_records,
     _plan_contract_version,
     _problem_record,
-    _semantic_verification_records,
     bind_plan_identity,
     dump_dialogue_incomplete,
     dump_plan_contract_invalid,

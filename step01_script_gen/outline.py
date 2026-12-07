@@ -1,241 +1,121 @@
-"""step01_script_gen.outline - 大纲生成/重规划门面
+# -*- coding: utf-8 -*-
+"""step01_script_gen.outline —— 规划层门面（Phase 2 收拢）.
 
-Step01 outline 门面（R4-2.3 结构拆分后）：全部公开名经 outline_parts/
-各职责模块 re-export，本文件不再承载任何实现。判定语义逐字节未变；
-测试经门面 patch 的名（create_service/generate_outline_result/plan_acceptance_problems
-/_content_slots_applicable/outline_structure_problems/run_plan_revision/round_archive_writer）
-由各 part 内调用点经调用期 `import step01_script_gen.outline as _o` 解析，patch 语义保持。
+Phase 2（2026-12-07）：规划主线收敛为**单一** `lightweight_plan` 生成 + 确定性验收。
+本模块只保留生产链路仍消费的小件：
+
+- 结果骨架 / 失败收口：`_outline_result_skeleton` / `_fail`（`concurrent_extract`、
+  `lightweight_plan` 消费）；
+- 规划请求的系统提示与强制重跑开关：`_OUTLINE_SYSTEM_PROMPT` / `FORCE_REPLAN_ENV`；
+- 修订轮留档写入器：`round_archive_writer`（`lightweight_plan` 消费）；
+- 结构校验 / 计划验收 / 锚点渲染 / 呈现模式：直接转发
+  `orchestrator.outline_structure` 的**唯一实现**（不复制第二份）。
+
+已退役（不得重新引入）：`outline_parts/` 的旧生成入口、重规划/修订分支、
+`content_verify` 内容核验链、`unified_plan` 外壳。`plan_verification` 记录不再产生、
+不再参与验收；规划层只做确定性校验，语义覆盖核查统一留给终审。
+
+`_pv`/`_pc` 中介名语义保留：`outline_structure` 在调用点经本门面取函数，
+测试对 `step01_script_gen.outline.X` 的打桩仍然生效。
 """
 from __future__ import annotations
 
-import sys  # noqa: F401
-from pathlib import Path  # noqa: F401
-_PROJECT_ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(_PROJECT_ROOT))
-from _text_gen import create_service  # noqa: F401
-from shared.presentation_contract import delta_request, revision_request  # noqa: F401
+import json
+import sys
+from pathlib import Path
 
-from .outline_parts.outline_prompts import (  # noqa: F401
-    FORCE_REPLAN_ENV,
-    HYBRID_PROMPT_BLOCK,
-    OUTLINE_PROMPT,
-    PLAN_FIX_CAPABILITY,
-    ROUTE_AUTO,
-    ROUTE_FULL_PLAN,
-    ROUTE_OPS,
-    ROUTE_REPLAY_FULL_PLAN,
-    ROUTE_REPLAY_OPS,
-    ROUTE_VIEW,
-    ROUTE_VIEW_DELTA,
-    _BEAT_EDIT_RULE,
-    _FIX_CAPABILITY_OUT_OF_SCOPE,
-    _INTERFACE_ADVICE,
-    _OUTLINE_SYSTEM_PROMPT,
-    _PLAN_BUDGET_FEEDBACK,
-    _PLAN_CARRIER_FEEDBACK,
-    _PLAN_CARRIER_RELATION_FEEDBACK,
-    _PLAN_NO_ALTERNATIVE_FEEDBACK,
-    _PLAN_NO_CARRIER_FEEDBACK,
-    _PLAN_REPRESENTABILITY_FEEDBACK,
-    _REVISION_NOVEL_PROMPT,
-    _SOURCE_VERBATIM_RULE_TEMPLATE,
-    _render_duration_template,
-    source_norm_note,
-    source_verbatim_rule,
-)
-from .outline_parts.outline_protocol import (  # noqa: F401
-    BEAT_OP_INSERT_AFTER,
-    BEAT_OP_KINDS,
-    BEAT_OP_REPLACE,
-    BEAT_OP_SLOT_RULE,
-    BEAT_OP_SPLIT,
-    DEFAULT_REVISION_DEADLINE_SEC,
-    DEFAULT_REVISION_MAX_CALLS,
-    FEEDBACK_DETAIL_LIMIT,
-    FEEDBACK_IDENTITY_LIMIT,
-    MODE_HYBRID,
-    OUTLINE_SCHEMA,
-    PLAN_DELTA_RULE_VERSION,
-    PLAN_VIEW_RULE_VERSION,
-    PRESENTATION_SCHEMA,
-    REPLAN_DELTA_SCHEMA,
-    REPLAN_VIEW_SCHEMA,
-    REVISION_SCHEMA,
-    VERIFY_RULE_VERSION,
-    _CARRIER_REGISTRATION_FIELDS,
-    _DELTA_PROTOCOL_FOOTER,
-    _DELTA_PROTOCOL_HEADER,
-    _DELTA_RULES,
-    _EXPECTED_WHEN_UNVERIFIABLE,
-    _FIX_MARK_TO_CAPABILITY,
-    _ILLEGAL_CUT,
-    _PLAN_DELTA_INSTRUCTION,
-    _PLAN_OPS_INSTRUCTION,
-    _PLAN_VIEW_INSTRUCTION,
-    _REPLAN_DECL_FIELDS,
-    _REPLAN_FREE_FIELDS,
-    _REPLAN_IGNORED_KEYS,
-    _REVISION_MAX_CALLS,
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+if str(_PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(_PROJECT_ROOT))
+
+from _text_gen import create_service  # noqa: F401 —— 通道工厂（工具/拆镜判官按门面 patch）
+
+from .orchestrator.outline_structure import (  # noqa: F401
+    PRESENTATION_MODE_ENV,
+    _BUDGET_NUM_RE,
+    _POSITIONAL_FIELDS,
+    _POSITIONAL_NAMES,
     _SENTENCE_RE,
-    _SLOT_DEFER_ACTIONS,
-    _V5_PATH_TO_VIEW,
-    _V5_VIEW_FIELD_TAILS,
-    _carrier_mode_hint,
-    _decl_semantics_clause,
-    _delta_rule_categories,
-    _fix_capability,
-    _force_replan,
-    _legacy_route,
-    _plan_required_fields,
-    _render_beat_op,
-    _replan_route,
-    _request_feedback,
-    _response_shape_clause,
-    _route_problems,
-    copy,
-    delta_instruction_for,
-    legacy_request_protocol,
-    os,
-    render_view_protected_rule,
-    replan_delta_schema_for_request,
-    replan_protected_fields,
-    replan_view_schema_for_request,
-    replay_frozen_response,
-    with_legacy_request_protocol,
-)
-from .outline_parts.outline_replan import (  # noqa: F401
-    DELTA_SCHEMA,
-    MODE_LEGACY,
-    REPLAN_OPS_SCHEMA,
-    TextGenerationRequest,
-    _REPLAN_MAX_ROUNDS,
-    _accept_view_candidate,
-    _allowed_fields_block,
-    _brief_ids,
+    _TARGET_MAX_SEC,
+    _TARGET_MIN_SEC,
     _brief_value,
-    _budget_feedback_block,
-    _budget_limits,
-    _calibrate_time_budget,
-    _canonical_view_map,
-    _check_outline_dialogue_grounding,
-    _coerce_op_index,
-    _content_slots_applicable,
-    _detail_vp,
-    _full_plan_response_problem,
-    _hook_carrier_decl_text,
-    _join_replan_problems,
-    _malformed_numbered_item,
-    _norm_beat_carrier,
-    _norm_narration_entries,
-    _outline_feedback,
     _outline_max_tokens,
-    _outline_ops,
-    _outline_structure,
     _parse_outline_json,
-    _plan_carrier_declarations_intact,
-    _plan_core_preserved,
-    _plan_evidence_intact,
-    _plan_invariants_intact,
-    _preserve_acceptance_policy,
-    _problem_identity,
-    _reject_malformed_numbered_items,
-    _rejection_feedback_block,
-    _render_plan_for_revision,
-    _replan_by_ops,
-    _replan_by_slots,
-    _replan_by_split,
-    _replan_by_view,
-    _replan_by_voice_split,
-    _replan_editable_keys,
-    _response_summary,
-    _revision_feedback_block,
-    _rotate_outline_cache_on_regen,
-    _sentence_alternatives,
-    _slot_deferral,
-    _slots_revision_outcome,
-    _split_acceptance_records,
-    _split_terminal,
-    _strip_fact_carrier,
-    _structure_feedback_block,
-    _uid_for,
-    _uid_tables_of,
-    _unexpanded_block,
     _validate_outline,
-    _verification_record_for,
-    _view_feedback_block,
-    _view_identity,
-    _view_path,
-    _view_response_shape,
-    _voice_targets_from_slots,
-    _with_protocol_fields,
-    apply_delta_view,
-    apply_editable_view,
-    apply_replan_ops,
-    carrier_capability_table,
-    complete_candidate,
-    enforce_budget_by_replanning,
-    json,
-    normalize_hybrid_plan,
-    normalize_plan_for_mode,
-    outline_prompt_for_mode,
-    outline_schema_for_mode,
     outline_structure_problems,
     outline_to_anchor,
     plan_acceptance_problems,
-    plan_from_view,
-    plan_mode,
     presentation_mode,
-    render_full_plan_rule,
-    render_plan_baseline,
-    render_protected_fields_inline,
-    render_protected_fields_rule,
-    replan_dialogue_within_budget,
-    view_from_plan,
 )
-from .outline_parts.outline_revise import (  # noqa: F401
-    STOP_INVALID_TARGET,
-    STOP_VERIFICATION_FAILED,
-    _FULL_PLAN_REVISION_RULE,
-    _early_revision_result,
-    _source_core_authorization,
-    _split_init_block,
-    normalize_plan_ranges,
-    residual_class,
-    revise_plan_full,
-    revise_plan_once,
-    round_archive_writer,
-    run_plan_revision,
-)
-from .outline_parts.outline_entry import (  # noqa: F401
-    CacheBackupFailed,
-    DURATION_TARGET_MAX_SEC,
-    DURATION_TARGET_MIN_SEC,
-    FACT_METADATA_VERSION,
-    LEGACY_ACCEPTANCE_FIELD,
-    LEGACY_ACCEPTANCE_VERSION,
-    PLAN_CONTRACT_VERSION,
-    PLAN_CONTRACT_VERSION_BY_MODE,
-    PRESENTATION_MODE_ENV,
-    _BUDGET_NUM_RE,
-    _FACT_CARRIER_SEG,
-    _ID_BRIEF_CAP,
-    _POSITIONAL_FIELDS,
-    _POSITIONAL_NAMES,
-    _TARGET_MAX_SEC,
-    _TARGET_MIN_SEC,
-    _backup_rejected_cache,
-    _backup_stale_contract_cache,
-    _cache_backup,
-    _evidence_quotes,
-    _fail,
-    _outline_result_skeleton,
-    _structure_detail,
-    default_revision_transport,
-    duration_band,
-    failure_detail,
-    generate_outline,
-    generate_outline_result,
-    hashlib,
-    time,
-    voice_allocation_limits,
-)
+
+#: 规划请求的系统提示（"只输出纯 JSON" = 硬门①的提示侧）。
+_OUTLINE_SYSTEM_PROMPT = "你是短视频编剧，擅长从小说章节提炼叙事大纲，供分镜参考。只输出纯JSON。"
+#: 强制重跑规划重选的开关名；重选分支已退役，保留常量供诊断文案引用。
+FORCE_REPLAN_ENV = "STEP01_FORCE_REPLAN"
+
+
+def _outline_result_skeleton(source: str = "initial") -> dict:
+    """结构化大纲结果的**空骨架**：每个键**永远都在**，缺省即"没成".
+
+    下游只按这些键读（`executable` / `source` / `plan` / `acceptance` / `revision` /
+    `failure` / `cache`），不猜内部结构，也不靠 `plan is not None` 判断能不能下发。
+    """
+    return {
+        "executable": False,
+        "source": source,
+        "plan": None,
+        "acceptance": {"problems": [], "codes": [], "residual_class": "none",
+                       "verdict": "blocked"},
+        "revision": {"stop_reason": "", "problems": [], "residual_class": "none",
+                     "calls": 0, "rounds": 0, "history": [],
+                     "deadline_exhausted": False, "plan_level_conclusion": False,
+                     "rejections": [], "quota_exhausted": False},
+        "failure": {"code": "", "detail": "", "source": source},
+        "cache": {"hit": False, "written": False, "write_error": None,
+                  "backup": None, "backup_error": None, "key": None},
+    }
+
+
+def _fail(res: dict, code: str, detail: str, problems=None, attempts=None,
+          budget=None) -> dict:
+    """结构化失败：`failure` 与 `revision.stop_reason` **同一键位**给同一个码.
+
+    早停在调用/解析/结构这一层时控制器根本没跑——这里**仍然**把码写进
+    `revision.stop_reason`：下游读"为什么停"只有一处口径，细节与来源由 `failure` 给。
+    """
+    _f = {"code": str(code), "detail": str(detail), "source": res["source"]}
+    if problems:
+        _f["problems"] = [x for x in problems]
+    if attempts:
+        _f["attempts"] = list(attempts)
+    res["failure"] = _f
+    # 失败结果必须显式不可执行：缓存/内层入口可能已经把 executable 置 True，
+    # 只写 failure 会让消费方按 executable 继续下发（S29 实测）。
+    res["executable"] = False
+    res["revision"]["stop_reason"] = str(code)
+    if str(code) == "deadline_exhausted":
+        res["revision"]["deadline_exhausted"] = True
+    if budget is not None:
+        res["revision"]["calls"] = int(getattr(budget, "calls_used", 0) or 0)
+        res["revision"]["quota_exhausted"] = bool(getattr(budget, "calls_left", 1) <= 0)
+    return res
+
+
+def round_archive_writer(path=None):
+    """规划尝试的**留档写入器**（`<台账目录>/step01_replan_rounds.jsonl`）.
+
+    每轮记录带 `call_id`、输入计划本体与指纹、候选指纹、拒收记录与完整验收结果；
+    没设台账路径 ⇒ 返回 `None`（不留档）。
+    """
+    from shared.call_ledger import ledger_path
+    _lp = Path(path) if path else ledger_path()
+    if _lp is None:
+        return None
+    _p = Path(_lp).parent / "step01_replan_rounds.jsonl"
+
+    def _write(rec: dict) -> None:
+        _p.parent.mkdir(parents=True, exist_ok=True)
+        with open(_p, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + chr(10))
+
+    return _write

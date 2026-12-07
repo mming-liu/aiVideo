@@ -202,33 +202,9 @@ def test_remap_keeps_entries_without_refs_untouched():
 
 
 # ---------------------------------------------------------------------------
-# 修订入口：apply_replan_ops 插入节拍后，因果身份随新节拍表重映射
+# 修订入口（Phase 2）：旧 ops 应用器随 outline_parts 退役，相关用例删除；
+# 因果身份重映射的活判据由上方 `_apply_remap` 用例覆盖。
 # ---------------------------------------------------------------------------
-def test_revision_entry_insert_remaps_causal_refs():
-    from step01_script_gen.outline import apply_replan_ops
-
-    plan = {
-        "causal_chain": ["起因：甲出门（B1）", "结果：乙到达（B2）"],
-        "shot_beats": [
-            "节拍：甲出门｜原文依据：甲出门｜载体：画面",
-            "节拍：乙到达｜原文依据：乙到达｜载体：画面",
-        ],
-        "dialogue_lines": [], "narration_lines": [], "required_facts": [],
-        "main_events": ["甲出门", "乙到达"], "climax": "乙到达", "fact_uids": [],
-    }
-    ops = {
-        "beat_ops": [{
-            "op": "insert_after", "index": 1,
-            "new_text": "鸟从城头飞过｜原文依据：鸟从城头飞过",
-            "new_carrier": "画面",
-        }],
-        "fact_carriers": [],
-    }
-    new, why = apply_replan_ops(plan, ops, "甲出门。鸟从城头飞过。乙到达。")
-    assert why == ""
-    assert new["shot_beats"][1].startswith("节拍：鸟从城头飞过")
-    assert new["causal_chain"] == ["起因：甲出门（B1）", "结果：乙到达（B3）"]
-    assert validate_causal_identity(new)["units"]["beats"] == [1, 3]
 
 
 # ---------------------------------------------------------------------------

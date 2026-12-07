@@ -125,22 +125,3 @@ def test_i05_no_unevaluable_branch_leaves_an_empty_reason(name, build, expect_pa
 # ---------------------------------------------------------------------------
 # I06 **反馈闭环**：具体原因必须进入下一次请求（不是只落在诊断里）
 # ---------------------------------------------------------------------------
-def test_i06_the_concrete_reason_reaches_the_next_request(monkeypatch):
-    """首版选不出逐字台词 ⇒ 第一次修订请求里要带上字段路径、原因原话与修正要求.
-
-    这条是"反馈闭环"的判据：诊断里写得多清楚都不算数——模型**看不到**就等于没有。
-    """
-    _p = _legal_plan()
-    _p["dialogue_lines"] = []
-    # 响应给**非法**的：本用例只问「原因有没有进请求」，不重复 J03 的
-    # 「合法响应能否走到成功出口」（复核之九：路由改对之后，空台词表这一轮其实
-    # **能修好**——那由 J03 验收）
-    _svc = _patch(monkeypatch, [_p] + ["不是 JSON"] * 3)
-    _r = o.generate_outline_result(_SRC)
-    assert _r["executable"] is False, _r["acceptance"]
-    assert len(_svc.reqs) >= 2, "首版之后必须真的发起过修订请求"
-    _rev = _svc.reqs[1].user_prompt
-    assert "dialogue_lines" in _rev, "字段路径要进请求"
-    assert "未选用任何逐字台词" in _rev, "生产者原因原话要进请求"
-    assert "修正要求" in _rev, "怎么改也要进请求"
-    assert "验收未完成：" + chr(10) not in _rev, "旧形态（空原因）不许再出现"

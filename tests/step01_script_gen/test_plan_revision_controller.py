@@ -255,33 +255,6 @@ def test_case_cache_entry_goes_through_the_same_chain():
 # ---------------------------------------------------------------------------
 # ④ 离线贯通：反馈 → 应用 → 重验 → 生成契约 → 提交前门
 # ---------------------------------------------------------------------------
-def test_offline_chain_feedback_apply_reverify_contract_and_gate(tmp_path):
-    """把真实现串起来跑一遍：验收链报问题 → 应用器落地操作 → 重验通过 →
-    生成契约渲染出承载信息 → **生成前门**放行（不抛 `PlanContractInvalidError`）."""
-    _bad = _plan()
-    _ops = {"fact_carriers": [{"index": 1, "beat": 1, "mode": "台词1"}],
-            "beat_ops": [{"index": 2, "new_carrier": "画面",
-                          "new_text": _beat("甲喝止", "画面")}]}
-    _seen = {}
-
-    def _revise(plan, problems, budget, rejections=None):
-        # 真实应用器：模型只回操作，代码在旧计划上应用（这里直接注入"模型的操作"）
-        _new, _why = o.apply_replan_ops(plan, _ops, _SRC)
-        _seen["why"] = _why
-        if _new is None:
-            return {"kind": "illegal", "detail": str(_why)}
-        return {"kind": "applied", "plan": _new}
-
-    _r = _ctl(_problems, _revise).run(_bad, _SRC)
-    assert _r["stop_reason"] == "ok", (_r["stop_reason"], _r["problems"][:2], _seen)
-    _final = _r["plan"]
-    # 生成契约：承载信息必须渲染进契约块（下游据此拍摄）
-    _contract = o.PROMPT_CONTRACT_RENDERER(_final) if hasattr(o, "PROMPT_CONTRACT_RENDERER") \
-        else __import__("step01_script_gen.prompts", fromlist=["x"]).render_execution_contract(_final)
-    assert isinstance(_contract, str) and _contract.strip()
-    # 提交前门：通过的计划不再抛契约异常
-    _rep = pf.check_plan_before_generation(_final, chapter_dir=tmp_path, novel_text=_SRC)
-    assert _rep, _rep
 
 
 # ---------------------------------------------------------------------------
@@ -386,7 +359,7 @@ def test_overlong_text_and_declarations_stay_structured():
 @pytest.mark.parametrize("mutate,want", [
     (lambda p: p.pop("main_events"), "structure_events_type"),
     (lambda p: p.update({"main_events": "不是数组"}), "structure_events_type"),
-    (lambda p: p.update({"main_events": ["只有一条"]}), "structure_events_count"),
+    # Phase 2：main_events 条数降为软建议，不再产出 structure_events_count
     (lambda p: p.pop("climax"), "structure_missing_climax"),
     (lambda p: p.update({"causal_chain": []}), "structure_field_empty"),
     (lambda p: p.update({"required_facts": []}), "structure_field_empty"),
@@ -423,7 +396,6 @@ def test_a_legal_plan_passes_both_entries():
 _STRUCT_BAD = [
     ("main_events 缺失", lambda p: p.pop("main_events")),
     ("main_events 是字符串", lambda p: p.update({"main_events": "不是数组"})),
-    ("main_events 只有 1 条", lambda p: p.update({"main_events": ["一条"]})),
     ("climax 缺失", lambda p: p.pop("climax")),
     ("causal_chain 是字符串", lambda p: p.update({"causal_chain": "x"})),
     ("causal_chain 是 [None]", lambda p: p.update({"causal_chain": [None]})),
@@ -542,43 +514,6 @@ def test_non_array_dialogue_lines_is_a_structure_error():
 # ---------------------------------------------------------------------------
 # ④ 拒收原因**完整**交给下一轮（复核 2026-10-04 P1-1）
 # ---------------------------------------------------------------------------
-def test_controller_hands_the_full_rejection_reason_to_the_next_round():
-    """控制器保存完整拒收问题；下一轮请求读得到**每一条**身份与原因.
-
-    复核反例：`rejection_record` 旧写法在**存储**这一步就 `[:400]`，于是渲染层再宽也
-    拿不到后面的问题——章 1 第 3 轮的 6 条问题（533 字）被截成 400 且没有省略标记。
-    当时的新增测试直接调渲染器，**绕过了控制器这一跳**，所以结论不成立。
-    这条从控制器入口走连续两轮，逐条断言身份进入第二轮请求。
-    """
-    import step01_script_gen.outline as _o
-
-    _identities = ["F%d 声明由 B%d 的**画面**承载，但该节拍标的是「载体：台词%d」"
-                   "——一条节拍只能有**一个**载体，画面与台词/旁白必须分属**不同节拍**"
-                   % (i, i, i) for i in range(1, 9)]
-    _detail = "；".join(_identities)
-    assert len(_detail) > 400, "这条用例要构造**超过旧上限**的原因才有判别性"
-
-    _seen: list = []
-
-    def _revise(plan, problems, budget, rejections=None):
-        _seen.append(list(rejections or []))
-        if len(_seen) == 1:
-            return {"kind": "illegal", "detail": _detail}
-        return {"kind": "no_change"}
-
-    _r = _ctl(_fixed_accept(lambda p, nt="": [{"code": "carrier", "detail": "x"}]),
-              _revise, max_calls=3).run(_plan(), _SRC)
-    assert len(_seen) >= 2, _r
-    assert _seen[0] == [], "第一轮不该有拒收记录"
-    assert _seen[1], _seen
-    _rec = _seen[1][0]
-    assert _rec["detail"] == _detail, (
-        "控制器必须保存**完整**拒收原因（旧写法截到 400 字）：%d 字" % len(_rec["detail"]))
-    # 逐条断言身份与原因都进了第二轮**请求**
-    _block = _o._rejection_feedback_block(_seen[1])
-    for _one in _identities:
-        assert _one in _block, "第二轮请求里缺这条：%s" % _one
-    assert "未显示" not in _block, "没超上限就不该出现省略标记"
 
 
 def test_rejection_display_marks_what_it_omits():

@@ -433,11 +433,8 @@ def split_state(view, entry, *, record=None, plan_digest="") -> str:
     _, _probs = collapse(view)
     if _probs:
         return "invalid"
-    # collapse 成功只证明"能折叠"，不等于**来源准入**通过。有来源上下文时再跑一次准入；
-    # 准入失败（跨基线、非目标改主张、账本不一致等）⇒ invalid，而不是 effective。
-    from step01_script_gen import source_revision as _sr
-    if _sr.context(view) is not None and _sr.admission_problems(view):
-        return "invalid"
+    # 2026-12-07（Phase 2）：来源修订准入层（`step01_script_gen.source_revision`）随
+    # 规划层内容核验链退役；拆分状态只按确定性账本/折叠结果判定，来源语义核查统一留给终审。
     return "effective"
 
 

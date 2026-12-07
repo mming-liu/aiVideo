@@ -71,7 +71,7 @@ def _novel_digest(novel_text) -> str:
 
 
 def identity_problems(plan, novel_text: str = "") -> str:
-    """轻量计划身份块是否成立；空串 = 成立。验收链凭它（而不是只凭版本号）免除核验记录."""
+    """轻量计划身份块是否成立；空串 = 成立。验收链凭它（而不是只凭版本号）确认身份."""
     _blk = (plan or {}).get("lightweight_plan") if isinstance(plan, dict) else None
     if not isinstance(_blk, dict):
         return "缺 `lightweight_plan` 身份块"
@@ -80,8 +80,6 @@ def identity_problems(plan, novel_text: str = "") -> str:
     _cv = str(_blk.get("content_verification") or "")
     if _cv not in ("not_run", "verified"):
         return "content_verification 必须是 not_run 或 verified"
-    if _cv == "verified" and not isinstance(plan.get("plan_verification"), dict):
-        return "content_verification=verified 但没有 plan_verification 记录"
     if novel_text and str(_blk.get("novel_digest") or "") != _novel_digest(novel_text):
         return "原文摘要与本次原文不符"
     return ""
@@ -99,7 +97,9 @@ LIGHTWEIGHT_SCHEMA = {
             "climax": {"type": "string"},
             "end_hook": {"type": "string"},
             "omittable": {"type": "array", "items": {"type": "string"}},
-            "events": {"type": "array", "minItems": 3, "maxItems": 8, "items": {
+            # Phase 2（2026-12-07）：事件条数降为 Prompt 软建议（建议 3–8 条，不拒收），
+            # schema 不再给 minItems/maxItems——条数由内容自然决定。
+            "events": {"type": "array", "items": {
                 "type": "object",
                 "properties": {
                     "summary": {"type": "string"},
@@ -146,7 +146,8 @@ LIGHTWEIGHT_SCHEMA = {
 LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计划**（只做内容取舍，编号由代码生成）
 
 ## 要给出的内容
-1. `events`：本章 3–8 个主要事件，**按时间顺序**。每个事件写 `summary`（一句话）和 `beats`
+1. `events`：本章主要事件，**按时间顺序**（建议 3–8 个；条数只是参考，按内容自然决定，
+   多一两个或少一个不会拒收）。每个事件写 `summary`（一句话）和 `beats`
    （该事件的节拍，按发生顺序；每条节拍是一个叙事单元，不是一个镜头）。
 2. 每条节拍：
    - `text`：画面上**可观察**的人物动作、姿态、道具与环境（可演，不写心理概括）；
@@ -181,9 +182,10 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
 4. `climax`、`end_hook`、`emotional_arc`、`characters`（出场角色）、`omittable`（可省略的内容）。
 
 ## 总时长（硬约束，代码会逐句估时核算）
-正片 {band_min:g}–{band_max:g} 秒。全章旁白和对白合计不超过 {lines} 条、{han} 个汉字，
-每条建议不超过 {line_han} 个汉字（策略建议；单条的硬门是 {cap:g} 秒内说得完），
-声音目标 55–{target} 秒。交稿前逐句计数，为画面和停顿留时。
+正片 {band_min:g}–{band_max:g} 秒。**硬门**：单条声音必须能在 {cap:g} 秒内说完、
+全章发声合计不得超出合法总时长上限（代码按逐句估时核算）。
+声音条数、总汉字数是**策略建议**（参考 {lines} 条 / {han} 字，超出不拒收；
+每条建议不超过 {line_han} 个汉字），声音目标 55–{target} 秒。交稿前逐句计数，为画面和停顿留时。
 只选推动剧情、画面演不出来的话；能用画面演的不要再配旁白，不要把整段原文都放进声音。
 
 ## 原文
@@ -536,6 +538,7 @@ def build_plan(answer, novel_text: str) -> tuple:
             if (_s(_b.get("voice_kind")) or "none") != "none":
                 _speakers[_s(_b.get("voice_text"))] = _s(_b.get("speaker"))
     _plan = dict(_plan)
+    _strip_retired_verification(_plan)  # Phase 2：不再携带旧核验记录
     _plan[LEGACY_ACCEPTANCE_FIELD] = LIGHTWEIGHT_ACCEPTANCE_VERSION
     #: 声音单位的**声明**（说话人来自模型回答，不是核验结论；无 verdict / verified）
     _plan["voice_units"] = (
@@ -889,6 +892,19 @@ def cache_path_for(cache_path):
     return None if cache_path is None else Path(cache_path).with_name(CACHE_FILE_NAME)
 
 
+#: 已退役的核验相关计划键（Phase 2：规划层不再做独立 LLM 内容核验；旧缓存/旧稿上
+#: 残留的记录不再参与验收，读取时剥离，避免"旧稿带着过期核验结论"流向下游）。
+_RETIRED_PLAN_KEYS = ("plan_verification", "verification_rejected", "verification_context")
+
+
+def _strip_retired_verification(plan: dict) -> dict:
+    """剥离已退役的核验记录键（幂等，不改任何内容字段）."""
+    if isinstance(plan, dict):
+        for _k in _RETIRED_PLAN_KEYS:
+            plan.pop(_k, None)
+    return plan
+
+
 def _read_cache(path, key, novel_text):
     from step01_script_gen.outline import plan_acceptance_problems
     try:
@@ -899,7 +915,10 @@ def _read_cache(path, key, novel_text):
             or _c.get("plan_mode") != PLAN_MODE_LIGHTWEIGHT:
         return None
     _plan = _c.get("outline")
-    if not isinstance(_plan, dict) or identity_problems(_plan, novel_text):
+    if not isinstance(_plan, dict):
+        return None
+    _strip_retired_verification(_plan)
+    if identity_problems(_plan, novel_text):
         return None
     if plan_acceptance_problems(_plan, novel_text):
         return None
@@ -969,11 +988,10 @@ def _budget_block(ctx) -> str:
     else:
         out.append("- 声音总时长 %.2fs，未超硬上限 %.0fs（软目标约 %.0fs，仅优先）。"
                    % (sec, ceiling, float(_lim["target_sec"])))
-    out.append("- 声音条数 %d（策略 %d）%s；汉字 %d（策略 %d）%s。"
-               % (lines, _lim["max_lines"],
-                  "，超 %d 条" % (lines - _lim["max_lines"]) if lines > _lim["max_lines"] else "",
-                  han, _lim["max_han"],
-                  "，超 %d 字" % (han - _lim["max_han"]) if han > _lim["max_han"] else ""))
+    # Phase 2（2026-12-07）：条数/汉字降为 Prompt 软建议——读数照给（帮模型掌握篇幅），
+    # 但**不再作为拒收/硬减量依据**；硬门只剩总时长与单条秒数。
+    out.append("- 参考篇幅：声音 %d 条（建议 ≤ %d，超出不拒收）、汉字 %d（建议 ≤ %d，"
+               "超出不拒收）。" % (lines, _lim["max_lines"], han, _lim["max_han"]))
     # P1（2026-12-07）：单条**硬门只认秒数**。`max_line_han`（42 字）是策略软建议
     # （提示里仍给），但一镜装不装得下由 `single_sec` 与真实估时判——15s 内说得完
     # 的 45–55 字句子不应被字数误杀（第 2 章 D2 即此类）。
@@ -988,6 +1006,13 @@ ACTION_INITIAL = "initial"
 ACTION_VOICE_REPAIR = "voice_repair"
 ACTION_REGENERATE = "regenerate_outline"
 
+#: 修复目标为「声音正文」的问题码（原 `plan_content_repair.SLOT_CODE_KIND` 的活子集；
+#: Phase 2 内容核验链退役后只剩下验收链自身产出的这两条）。
+VOICE_TEXT_CODES = frozenset({
+    "presentation_voice_not_in_novel",
+    "source_narration_not_in_novel",
+})
+
 
 def _decide_retry_action(problems, voice_ctx) -> str:
     """单源白名单路由：只有**全部**问题码都属于声音修订码，且声音上下文可修，才走声音修订.
@@ -996,13 +1021,12 @@ def _decide_retry_action(problems, voice_ctx) -> str:
     都回到整稿重生成。返回 `accept` 表示没有问题。
     """
     from step01_script_gen import lightweight_voice_repair as vr
-    from step01_script_gen.plan_content_repair import SLOT_CODE_KIND
     codes = {str((p or {}).get("code") or "") for p in (problems or [])}
     if not codes:
         return "accept"
-    # 声音文本族：修复目标为 voice_text 的码（单源 SLOT_CODE_KIND）。`carrier_dangling` 只是声音
-    # 失效的下游后果（旁白表因声音不成立而空），仅当同轮有声音码时才归入声音修订。
-    voice_text = {c for c in codes if SLOT_CODE_KIND.get(c) == "voice_text"}
+    # 声音文本族：修复目标为声音正文的码。`carrier_dangling` 只是声音失效的下游后果
+    # （旁白表因声音不成立而空），仅当同轮有声音码时才归入声音修订。
+    voice_text = {c for c in codes if c in VOICE_TEXT_CODES}
     voice_owned = vr.VOICE_CODES | voice_text
     permitted = voice_owned | {"carrier_dangling"}
     if (codes & voice_owned) and codes <= permitted and voice_ctx is not None \
@@ -1028,7 +1052,7 @@ def _build_regen_feedback(problems) -> str:
 
 
 def _over_limits(ctx) -> str:
-    """`lightweight_voice_budget` 的具体超限项（不再笼统写"条数、汉字数或时长"）."""
+    """`lightweight_voice_budget` 的具体超限项（只列**硬门**：总时长与单条秒数）."""
     from step01_script_gen import lightweight_voice_repair as vr
     _lim = vr.voice_limits()
     ceiling = float(_lim["max_sec"])
@@ -1036,11 +1060,7 @@ def _over_limits(ctx) -> str:
     parts = []
     if float(ctx.get("seconds") or 0) > ceiling + 0.01:
         parts.append("总时长 %.2fs > %.0fs" % (ctx["seconds"], ceiling))
-    if len(rows) > _lim["max_lines"]:
-        parts.append("条数 %d > %d" % (len(rows), _lim["max_lines"]))
-    han = sum(int(r.get("han") or 0) for r in rows)
-    if han > _lim["max_han"]:
-        parts.append("汉字 %d > %d" % (han, _lim["max_han"]))
+    # Phase 2（2026-12-07）：条数/汉字只是 Prompt 软建议，不再进入问题明细。
     over = [r["id"] for r in rows if float(r.get("single_sec") or 0) > float(_lim["single_shot_sec"])]
     if over:
         parts.append("单条超限 %s" % "、".join(over))

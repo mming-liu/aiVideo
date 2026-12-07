@@ -571,10 +571,9 @@ def _best_case(rows, ctx_trim, *, full=True):
 
 
 def _fits_budget(best, goal, ceiling):
-    # 目标只影响"是否值得修"，**不能**把软目标当硬门：只要 ≤ 合法上限、条数/字数
-    # 在本次策略内，就是合法解；高于目标不等于没有合法解。
-    return (best["seconds"] <= min(float(goal), float(ceiling)) + 0.01
-            and best["lines"] <= line_limit() and best["han"] <= han_limit())
+    # 目标只影响"是否值得修"，**不能**把软目标当硬门；合法解只看时长硬门
+    # （Phase 2：条数/汉字已降为 Prompt 软建议，不再参与可行性判定）。
+    return best["seconds"] <= min(float(goal), float(ceiling)) + 0.01
 
 
 def _blocked_reason(row):
@@ -593,8 +592,10 @@ def prepare(answer, novel, ids=None):
     characters = [str(x).strip() for x in (answer.get("characters") or []) if str(x).strip()]
     seconds = total(rows)
     _, ceiling = pf.budget_band()
+    # Phase 2（2026-12-07）：硬门只剩**总时长**与**单条秒数**。条数/汉字是 Prompt
+    # 软建议，不再触发 trim/删除/「must 修正」——避免正常章节被策略阈值一票否决。
     over_time = seconds > ceiling + 0.01
-    trim = over_time or len(rows) > line_limit() or sum(r["han"] for r in rows) > han_limit()
+    trim = over_time
     # P1（2026-12-07）：单条硬门只认秒数（42 字是提示里的策略软建议，不是拦截判据）
     bad = [r for r in rows if r["single_sec"] > single_shot_sec()]
     if not trim and not bad:
@@ -647,17 +648,9 @@ def _row_view(r):
 
 
 def hard_reduction_lines(ctx) -> list:
-    """条数、汉字、时长、单条四维各自的硬减量（超限才列出；未超限的项不产生指令）."""
+    """**硬门**维度的硬减量（Phase 2：只剩时长与单条秒数；条数/汉字为软建议）."""
     rows = ctx["rows"]
     hard = []
-    excess_lines = len(rows) - line_limit()
-    if excess_lines > 0:
-        hard.append(f"条数 {len(rows)} > 上限 {line_limit()}，必须至少用空串删除 {excess_lines} 条"
-                    "（仅 deletable=true 的条目可删）")
-    han_total = sum(int(r.get("han") or 0) for r in rows)
-    excess_han = han_total - han_limit()
-    if excess_han > 0:
-        hard.append(f"汉字 {han_total} > 上限 {han_limit()}，必须至少净减 {excess_han} 字")
     reduction = round(ctx["seconds"] - ctx["goal"], 2)
     if reduction > 0:
         hard.append(f"时长 {ctx['seconds']} 秒，必须至少净缩短 {reduction} 秒（到 {ctx['goal']} 秒以内）")
@@ -690,7 +683,8 @@ def prompt(ctx):
             + (f"必须处理的超限条目：{'、'.join(must)}。" if must else "")
             + "若某条在 replacements 里确实没有能保住其 claims 的选项，把它写进 unfixable 并说明缺了哪层内容，"
             "其余条目照常修订；unfixable 不能代替可做的修订。"
-            f"声音策略：{line_limit()} 条、{han_limit()} 个汉字、每条 {max_line_han()} 字；"
+            f"声音策略参考：{line_limit()} 条、{han_limit()} 个汉字、每条 {max_line_han()} 字"
+            "（这些是软建议，超出不拒收；硬门是单条秒数与总时长）；"
             f"合法总时长硬上限 {ceiling_sec():g} 秒，软目标约 {target_sec():g} 秒（高于软目标不等于不合法）。"
             f"当前稿正文合计 {ctx['seconds']} 秒，必须净缩短"
             + (f"至少 {reduction} 秒（到 {ctx['goal']} 秒以内）。" if reduction else "，锁定项不动。")

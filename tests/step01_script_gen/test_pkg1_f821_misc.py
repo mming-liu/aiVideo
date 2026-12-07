@@ -23,13 +23,4 @@ def test_config_module_annotations_resolve():
     assert hints["AGENT_PLAN_TEXT_MAX_TOKENS"] == typing.Optional[int]
 
 
-def test_build_verification_prompt_raises_contract_error_on_admission(monkeypatch):
-    """准入不过必须抛 PresentationContractError（而不是 NameError）."""
-    from shared.presentation_contract import PresentationContractError
-    from step01_script_gen import content_verify as cv
-    monkeypatch.setattr(cv, "frozen_obligations", lambda view: [])
-    monkeypatch.setattr(cv, "_request_admission",
-                        lambda view: [{"code": "bad_input", "detail": "x"}])
-    with pytest.raises(PresentationContractError):
-        cv.build_verification_prompt({})
 
