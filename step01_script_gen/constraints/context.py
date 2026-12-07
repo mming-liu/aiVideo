@@ -49,44 +49,24 @@ class ConstraintContext:
     video_model_caps: dict = field(default_factory=dict)
     is_in_repair_loop: bool = False
     is_final_pass: bool = False
-    #: 本轮修复**被授权改写**的镜头序号集合（`shot_<n>` → n）。
-    #: 2026-11-12 复核：修复轮里模型已按授权改写这些镜头，后处理约束不得再把它们
-    #: 改回去（`framing_jump` 曾把「大特写 → 大远景」的修复替换回原值）。
+    #: 本轮整镜修复已修改/提交的镜头序号集合（`int` 镜号或 `"hook"`）。
+    #: 修复轮跳过启发式重写，finalize 时已修镜头不被后处理覆写。
     repair_shot_indices: frozenset = frozenset()
-    #: 本轮**逐目标授权的字段路径**（`{"shot_12": {"char_layout.0.position", ...}}`）。
-    #: 2026-12-05（运行 B 实测）：`char_layout_sync` 把 `frame_layouts.ff[].position`
-    #: 的非法值 `画外屋内` 倒灌回已修好的 `char_layout[0].position`，
-    #: `identity_unification` 把 `pose` 写进 `facing` —— 修复轮刚通过的目标被
-    #: 后处理 writer 覆写，触发 `postprocess_target_lost` 整轮回滚。
-    #: 只在**修复事务内**填充；正常生成路径为空表 ⇒ 约束行为逐字不变。
-    repair_allowed_by_target: dict = field(default_factory=dict)
-    #: 审计**显式声明**的身份关系 `{表层称谓: 已注册角色 identifier}`（S12-2）。
-    #: 生产者给的是结构化声明（`character_aliases`），代码只消费不推断；空表 ⇒
-    #: 未声明任何身份关系，约束行为逐字不变。只在修复事务内由调用方填充。
+    #: 审计**显式声明**的身份关系 `{表层称谓: 已注册角色 identifier}`。
     audit_relations: dict = field(default_factory=dict)
 
-    def is_repair_protected(self, shot_index, path: str) -> bool:
-        """该字段是否属于本轮授权修复的目标（后处理 writer 不得覆写）.
-
-        口径与 `repair_fields.path_allowed` 一致：授权路径支持前缀与 `*` 通配，
-        因此授权 `char_layout` 同时保护 `char_layout.0.position`。
-        `shot_index=None` 是 `iter_shots_and_hook` 给 hook 的写法 → 按 `hook` 取授权。
-        """
-        allowed_map = self.repair_allowed_by_target or {}
-        if not allowed_map:
+    def is_shot_repaired(self, shot_index, *, is_hook: bool = False) -> bool:
+        """该镜头是否属于本轮已修复提交的镜头."""
+        repaired = self.repair_shot_indices or frozenset()
+        if not repaired:
             return False
-        # 键形态兼容：`shot_12` / `12` / hook 的 `None`、`0`、`hook`。
-        if shot_index is None or str(shot_index) in ("0", "hook"):
-            _keys = ["hook", "shot_0", "0"]
-        else:
-            _keys = [f"shot_{shot_index}", str(shot_index)]
-        allowed = set()
-        for _k in _keys:
-            allowed |= set(allowed_map.get(_k) or ())
-        if not allowed:
-            return False
-        from step01_script_gen.repair_fields import path_allowed
-        return bool(path_allowed(str(path or ""), allowed))
+        if is_hook or shot_index is None or str(shot_index) in ("0", "hook"):
+            return "hook" in repaired or 0 in repaired
+        try:
+            idx_int = int(shot_index)
+        except (TypeError, ValueError):
+            return str(shot_index) in repaired
+        return idx_int in repaired or str(idx_int) in repaired
 
     def __post_init__(self) -> None:
         """自动从 script 推导 shots/hook 引用（如未显式传入）."""
@@ -142,7 +122,11 @@ class ConstraintContext:
             markers=markers,
             is_in_repair_loop=is_in_repair_loop,
             is_final_pass=is_final_pass,
-            repair_shot_indices=frozenset(int(i) for i in (repair_shot_indices or ())),
+            repair_shot_indices=frozenset(
+                "hook" if str(i) == "hook" else int(i)
+                for i in (repair_shot_indices or ())
+                if i is not None
+            ),
             audit_relations=dict(audit_relations or {}),
         )
 

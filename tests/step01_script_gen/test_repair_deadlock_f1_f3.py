@@ -50,40 +50,14 @@ def _staging_record(shot: dict) -> dict:
     return records[0]
 
 
-def _staging_allowed_fields(shot: dict, record: dict) -> set:
-    issue = Issue(**record)
-    return repair_fields.allowed_repair_fields(
-        [record["message"]], [issue],
-        target_shot_id="shot_1", shots_by_id={"shot_1": shot})
-
-
 # ---------------------------------------------------------------------------
-# F1：检测器真实字段路径 + 授权面 + Layer1 单向派生
+# F1：检测器真实字段路径 + Layer1 单向派生
 # ---------------------------------------------------------------------------
 def test_staging_emits_real_frame_layouts_path_and_pair_target():
     record = _staging_record(_shot())
     assert record["field_path"] == "frame_layouts"
     assert record["repair_targets"] == [{"shot_id": 1, "field_path": "frame_layouts"}]
     assert record["severity"] == "visual_risk"
-
-
-def test_staging_authorization_grants_frame_layouts():
-    shot = _shot()
-    allowed = _staging_allowed_fields(shot, _staging_record(shot))
-    assert "frame_layouts" in allowed, (
-        "修复授权必须包含检测器真正要求补的 frame_layouts；否则模型只能改文本、"
-        "撞 C6 硬拒绝 → 三轮 BLOCK 死锁")
-    # 派生视图不在授权面内：改它不改画面
-    assert "char_layout" not in allowed
-
-
-def test_staging_missing_frame_layouts_key_is_also_authorized():
-    shot = _shot()
-    shot.pop("char_layout", None)
-    shot.pop("frame_layouts", None)             # 该镜根本没有布局键
-    record = _staging_record(shot)
-    allowed = _staging_allowed_fields(shot, record)
-    assert "frame_layouts" in allowed, "缺失键也必须可新建（否则同样不可修）"
 
 
 def test_layer1_derives_char_layout_and_clears_staging_blocking():
@@ -127,34 +101,19 @@ def test_layer1_does_not_overwrite_existing_char_layout_entry():
 # F2：C6 红线进修复 Prompt；跨字段重复回喂字段对
 # ---------------------------------------------------------------------------
 def test_repair_prompt_contains_c6_cross_field_redline():
-    redline = _rr._C6_CROSS_FIELD_REDLINE
+    from step01_script_gen.orchestrator import repair_prompt as _rpr
+    redline = _rpr._C6_CROSS_FIELD_REDLINE
     assert "跨字段禁复制红线" in redline
-    assert "duplicate_injection" in redline
-    assert "整轮回滚" in redline
-    # 054396f 口径：只禁「单字段内部重复」与「prompt↔motion_desc 整块搬运」；
-    # ff↔lf（同人同貌）与 prompt↔ff/lf（总构图与分帧同源）是合法复用，
-    # 不能再写成「只有 ff↔lf 合法」。
     assert "prompt ↔ motion_desc" in redline
     assert "ff_desc ↔ lf_desc" in redline
-    assert "`prompt ↔ ff_desc/lf_desc`" in redline
-    assert "合法复用" in redline
-    coupling = _rr._FRAME_COUPLING_REDLINE
+    assert "prompt ↔ ff_desc/lf_desc" in redline
+    coupling = _rpr._FRAME_COUPLING_REDLINE
     assert "改名与离场联动红线" in coupling
-    # 身份合并时新名字不得写进空镜帧描述（会触发 offscreen_character_name_leak）
     assert "offscreen_character_name_leak" in coupling
-    assert "尚未现身" in coupling
-    # 中途离场时保留 lf 布局条目并置 on_screen=false（否则 static_subject_frame_gap）
-    assert "static_subject_frame_gap" in coupling
     assert "on_screen=false" in coupling
-    # R4-2.5：红线常量与两条 Prompt 构造拆入 repair_prompt——断言目标随之迁移：
-    # 结构化修复 Prompt 与单行回退 Prompt 都必须带 C6 红线（两处引用都在
-    # repair_prompt.build_repair_turn / build_fallback_prompt 里）。
-    from step01_script_gen.orchestrator import repair_prompt as _rpr
     rp_source = inspect.getsource(_rpr)
-    assert rp_source.count("_C6_CROSS_FIELD_REDLINE") >= 2, (
-        "结构化修复 Prompt 与单行回退 Prompt 都必须带 C6 红线")
-    assert rp_source.count("_FRAME_COUPLING_REDLINE") >= 2, (
-        "结构化修复 Prompt 与单行回退 Prompt 都必须带改名/离场联动红线")
+    assert rp_source.count("_C6_CROSS_FIELD_REDLINE") >= 2
+    assert rp_source.count("_FRAME_COUPLING_REDLINE") >= 2
 
 
 def test_cross_field_duplicate_exposes_field_pair():
@@ -172,13 +131,6 @@ def test_cross_field_duplicate_exposes_field_pair():
     assert record["frame"] == "prompt↔motion_desc"
     assert record["fields"] == ["prompt", "motion_desc"]
     assert "prompt" in record["message"] and "motion_desc" in record["message"]
-
-
-def test_new_blocking_feedback_describes_duplicate_pair():
-    text = _rr._describe_blocking_key(
-        ("duplicate_injection", "5", "prompt↔motion_desc", "", ""))
-    assert "duplicate_injection" in text
-    assert "prompt↔motion_desc" in text
 
 
 # ---------------------------------------------------------------------------

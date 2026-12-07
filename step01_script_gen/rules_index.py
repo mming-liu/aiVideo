@@ -163,9 +163,7 @@ RULES_INDEX: dict[str, RuleEntry] = {
     "v6.100": {
         "name": "mask 闸门改为授权感知：不得把本轮授权过的 duration 改动判成越权",
         "date": "2026-09-23",
-        "prompt_sections": [
-            "main.py:Mask 字段清单（本轮禁止修改）",
-        ],
+        "prompt_sections": [],
         "constraints": [],
         "validation_checks": [],
         "timecode_changes": [],

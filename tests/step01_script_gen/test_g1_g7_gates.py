@@ -13,7 +13,6 @@ from __future__ import annotations
 import copy
 import json
 
-from step01_script_gen.main import _repair_acceptance_decision
 from tests.step01_script_gen.test_step01_commit import (  # noqa: F401  夹具
     _audit_payload, _fake_audit, _script, chapter)
 
@@ -34,83 +33,6 @@ def _g1_issue(code: str = "model_audit_STATE_CHAIN_CONFLICT") -> dict:
         "evidence": "",
         "repair_targets": [{"shot_id": "1", "field_path": "prompt"}],
     }
-
-
-# ---------------------------------------------------------------------------
-# G7
-# ---------------------------------------------------------------------------
-def test_g7_deterministic_target_lost_rejects():
-    """合并后已达成的确定性目标，在后处理后**又出现** → 拒收 target-loss.
-
-    before={A,B} / after={A}（B 已 resolved）/ merged={} （A 合并后达成）
-    ⇒ (before-merged)∩after = {A} ⇒ 确定性 target-loss。
-    """
-    dec = _repair_acceptance_decision(
-        {"issues": [_rec("A"), _rec("B")]},
-        {"issues": [_rec("A")]},
-        [], {"shots": []}, False,
-        merged_script={"shots": []},
-        merged_state={"issues": []})
-    assert dec["accepted"] is False
-    assert dec["reason"] == "postprocess_target_lost"
-    assert dec["postprocess_target_lost"], "确定性 target-loss 必须被报出"
-
-
-def test_g7_no_target_loss_accepts():
-    """合并后达成、后处理后仍未出现 → 不是 target-loss，正常接受."""
-    dec = _repair_acceptance_decision(
-        {"issues": [_rec("A")]},
-        {"issues": []},
-        [], {"shots": []}, False,
-        merged_script={"shots": []},
-        merged_state={"issues": []})
-    assert dec["accepted"] is True
-    assert not dec["postprocess_target_lost"]
-
-
-def test_g7_without_merged_state_keeps_old_behavior():
-    """不传 merged_state ⇒ 跳过确定性侧 target-loss（向后兼容，行为不变）."""
-    dec = _repair_acceptance_decision(
-        {"issues": [_rec("A")]},
-        {"issues": []},
-        [], {"shots": []}, False,
-        merged_script={"shots": []})
-    assert dec["accepted"] is True
-    assert not dec["postprocess_target_lost"]
-
-
-def test_g7_incomplete_merged_check_is_its_own_rejection():
-    """复核 P2：合并后检查未完成（checker_failed）必须独立拒收，不得跳过.
-
-    旧实现里 `_g7_merged_state` 异常返回 None，target-loss 被静默跳过，
-    一轮可能被错误接受。
-    """
-    dec = _repair_acceptance_decision(
-        {"issues": [_rec("A")]},
-        {"issues": []},
-        [], {"shots": []}, False,
-        merged_script={"shots": []},
-        merged_state={"issues": [], "checker_failed": True})
-    assert dec["accepted"] is False
-    assert dec["reason"] == "postprocess_check_failed"
-    assert dec["merged_checker_failed"] is True
-
-
-def test_g7_collector_failure_returns_checker_failed(monkeypatch):
-    """收集器抛异常 → 返回 checker_failed 状态（不是 None）."""
-    import step01_script_gen.main as m
-
-    def _boom(*args, **kwargs):
-        raise RuntimeError("collector down")
-
-    monkeypatch.setattr(m, "_collect_repair_warnings", _boom)
-    state = m._g7_merged_state({"shots": []}, "")
-    assert state is not None and state["checker_failed"] is True
-    dec = m._repair_acceptance_decision(
-        {"issues": []}, {"issues": []}, [], {"shots": []}, False,
-        merged_script={"shots": []}, merged_state=state)
-    assert dec["accepted"] is False
-    assert dec["reason"] == "postprocess_check_failed"
 
 
 # ---------------------------------------------------------------------------

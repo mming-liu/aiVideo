@@ -59,23 +59,3 @@ def test_no_authorization_when_every_shot_sits_on_its_floor():
     assert not issue.repairable and not issue.repair_targets
     assert "不授权缩短镜长" in issue.message
 
-
-def test_repair_below_floor_is_rejected_and_baseline_kept():
-    shot = _shot(5, 8.0, motion_end=6.0)
-    result, count, rejected = m._apply_shot_replacements(
-        _script([copy.deepcopy(shot)]), [{"shot_id": "5", "updates": {"duration": 4.0}}],
-        {"shot_5"}, allowed_by_target={"shot_5": {"duration"}}, expected_targets={"5"})
-    assert count == 0 and rejected and "内容下限" in rejected[0]
-    assert result["shots"][0]["duration"] == 8.0
-
-
-def test_repair_within_floor_trims_tail_without_rescaling():
-    shot = _shot(5, 8.0, motion_end=6.0, kf_t=3.0)
-    result, count, rejected = m._apply_shot_replacements(
-        _script([copy.deepcopy(shot)]), [{"shot_id": "5", "updates": {"duration": 6.0}}],
-        {"shot_5"}, allowed_by_target={"shot_5": {"duration"}}, expected_targets={"5"})
-    assert rejected == [] and count == 1
-    out = result["shots"][0]
-    assert out["duration"] == out["duration_sec"] == 6.0
-    assert out["motion_desc"] == shot["motion_desc"]
-    assert out["keyframes"][0]["t_sec"] == 3.0

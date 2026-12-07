@@ -96,82 +96,15 @@ def test_finalize_does_not_swallow_logic_fault(monkeypatch):
 
 
 # ---------------------------------------------------------------------------
-# ② 伤情兜底只报 WARN，绝不改 shot["prompt"]
+# ② 修复轮不含猜测型伤情兜底模板注入
 # ---------------------------------------------------------------------------
-def _injury_block_source() -> str:
-    """取出「伤情兜底」那一段（去注释），供结构守卫断言用."""
-    from tests.verification_helpers import step01_source_text
-    src = step01_source_text()
-    start = src.index("_injury_lay_words = (")
-    end = src.index("_effect_ledger.observe_writer(WRITER_INJURY_ANCHOR", start)
-    lines = [ln for ln in src[start:end].splitlines() if not ln.lstrip().startswith("#")]
-    return chr(10).join(lines)
+def test_injury_fallback_is_absent_in_repair_round():
+    """Phase 1 源码守卫：修复轮不含伤情猜测型模板注入."""
+    from step01_script_gen.orchestrator import repair_round as _rr
+    from tests.verification_helpers import step01_getsource
 
-
-def test_injury_fallback_is_advisory_only():
-    """源码守卫：伤情兜底段**不得**再写 `shot["prompt"]`，也不得绑死本作人名.
-
-    ⚠️ **证据边界（必须随结论一起读）**：这是**结构性守卫**，不是行为验收。
-    把 `_repair_shot_warnings` 驱动到该段，要满足它前面十余处早退的前置
-    （真实硬违例、点名集合、修复台账…），本轮没有构造出可达的真实入口，
-    因此「只 WARN 不写」的**行为**证据仍然缺失（见交付记录）。本守卫能拦的是
-    "把注入器改回去"这一类回归，不能替代入口级验收。
-
-    逐条对应 2026-10 撤销的三处缺陷：
-      ① 往 prompt 拼「。伤处白袍暗红洇痕持续可见」→ 凭空造状态；
-      ② 只有命中硬编码人名「杨旭」才补 → 人名不得作通用判据；
-      ③ 与 `INJURY_ANCHOR_TAIL` 是不同字符串 → 两套幂等判据互相看不见、会叠加。
-    """
-    block = _injury_block_source()
-    assert "_inj_candidates" in block, "兜底段不见了？守卫锚点失效，需同步更新"
-    # ① 不得再往 shot 字段写：整段不允许出现 prompt 赋值
-    assert '["prompt"]' not in block, "伤情兜底不得改写 shot['prompt']"
-    assert "伤处白袍" not in block, "不得再写死「白袍」这类服装/伤处模板"
-    assert "暗红洇痕持续可见" not in block, "不得再注入旧兜底变体"
-    # ② 不得绑死本作人名
-    assert "杨旭" not in block, "人名不得成为通用分支的生效条件"
-    # ③ 只报告：候选必须被记录（否则等于静默丢弃）
-    assert "_inj_candidates.append" in block
-    assert "疑似缺伤处描述" in block
-
-
-def test_injury_fallback_is_advisory_in_a_real_repair_round(monkeypatch):
-    """行为级验收：跑**真实**修复轮，伤情兜底只 WARN、绝不往镜头里写伤处模板.
-
-    复用 `test_linked_group_capacity` 的 `_Harness`（LLM/检查器/日志/指标全打桩，
-    但 `_repair_shot_warnings` 是真实执行）。构造：
-      * 镜 1 的 prompt 内含 `STRONG_INJURY_ANCHORS` 词 → 成为致命伤建立点；
-      * 镜 4 的 ff_desc 含「仰卧」且**无**伤处锚词 → 应被判为候选。
-    先断言**兜底段确实被执行到**（否则本用例会空过），再断言它只报告不写。
-    """
-    from tests.step01_script_gen.test_linked_group_capacity import (
-        REAL_GROUP, _Harness, _group_issue, _warnings_fn)
-    from tests.step01_script_gen.test_repair_targets import _complete_shot
-    from step01_script_gen.prompt_semantic.registry import STRONG_INJURY_ANCHORS
-
-    _anchor = STRONG_INJURY_ANCHORS[0]
-    _shots = [_complete_shot(int(i)) for i in ("1", "2") + REAL_GROUP]
-    # 镜 1 = 致命伤建立点（build_idx），且**不是**兜底要处理的目标镜
-    _shots[0]["prompt"] = "中景，沈砚心口挨了一刀，%s" % _anchor
-
-    _h = _Harness(monkeypatch, audit_issues=[_group_issue()], indexes=REAL_GROUP,
-                  warnings_fn=_warnings_fn(),
-                  script={"shots": _shots, "hook": None, "fps": 24,
-                          "total_duration": 36})
-    _h.run()
-
-    # ① 可达性：兜底段确实跑到（否则下面两条断言毫无意义）
-    assert any("疑似缺伤处描述" in str(l) for l in _h.logs), _h.logs[-12:]
-
-    # ② 只报告不写：任何镜头的任何正文字段都不得出现伤处模板。
-    # 注意必须断言**函数返回值**（`_h.out`）：`_repair_shot_warnings` 内部会把
-    # `script` 重新绑定成合并/后处理后的副本，写在那份副本上不会回写到传入对象，
-    # 只查 `_h.script` 会漏掉注入（本轮实测：注入器恢复后该断言仍为绿）。
-    _out_shots = (_h.out or {}).get("shots") or []
-    assert _out_shots, "修复轮没有返回稿件，用例无法验收"
-    for _s in _out_shots:
-        for _f in ("prompt", "ff_desc", "lf_desc", "motion_desc"):
-            _v = str(_s.get(_f) or "")
-            assert "伤处白袍" not in _v, "伤情兜底仍在写「白袍」伤处模板: %r" % _v
-            assert "暗红洇痕持续可见" not in _v, "仍在写旧兜底变体: %r" % _v
+    src = step01_getsource(_rr)
+    assert "伤处白袍" not in src
+    assert "暗红洇痕持续可见" not in src
+    assert "_injury_lay_words" not in src
 

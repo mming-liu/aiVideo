@@ -401,14 +401,13 @@ class TestFrameSandwichGapNormalizationReal:
         assert script["shots"][0]["frame_layouts"]["kfs"][0][0]["props"] == []
 
 
-def test_repair_round_ff_lf_only_syncs_kfs_before_new_blocking(monkeypatch):
-    """端到端复现 shot_10/11：仅授权改 ff/lf 补角色甲与钓竿 → 修复事务验收前自动同步 kfs，零退化接受."""
-    import step01_script_gen.main as m
-    from step01_script_gen.quality_issues import Issue, collect_structured_issues
+def test_finalize_syncs_kfs_via_layer1_for_unrepaired_script(monkeypatch):
+    """finalize 阶段的 Layer 1 确定性同步仍会在正常稿件提交前补齐 kfs 在场与 props."""
+    from step01_script_gen.quality_issues import collect_structured_issues
     from step01_script_gen.rule_registry import blocking_categories
-    from tests.step01_script_gen.test_repair_targets import _complete_shot
+    from tests.step01_script_gen._repair_test_helpers import complete_shot
 
-    shot10 = _complete_shot(10)
+    shot10 = complete_shot(10)
     shot10["keyframes"] = [
         {"t_sec": 1.5, "stage": "approach", "desc": "角色甲仰卧船头，左手握钓竿垂向水面"},
         {"t_sec": 3.5, "stage": "climax", "desc": "角色甲仰卧船头，右手扣住发丝，左手仍握钓竿"},
@@ -418,101 +417,37 @@ def test_repair_round_ff_lf_only_syncs_kfs_before_new_blocking(monkeypatch):
     shot10["lf_desc"] = "乙立于画右；角色甲素白轻袍仰卧画左，左手仍握钓竿"
     shot10["prompt"] = "船头夜色，角色甲素白轻袍仰卧，左手握钓竿"
     shot10["frame_layouts"] = {
-        "ff": [{"name": "甲", "on_screen": True, "position": "画左", "pose": "站",
-                "gaze_target": "画右", "props": []}],
+        "ff": [
+            {"name": "甲", "on_screen": True, "position": "画左", "pose": "站",
+             "gaze_target": "画右", "props": []},
+            {"name": "角色甲", "on_screen": True, "position": "画右", "pose": "仰卧",
+             "gaze_target": "无", "props": ["钓竿"]},
+        ],
         "kfs": [
             [{"name": "甲", "on_screen": True, "position": "画左", "pose": "动",
               "gaze_target": "画右", "props": []}],
             [{"name": "甲", "on_screen": True, "position": "画左", "pose": "收",
               "gaze_target": "画右", "props": []}],
         ],
-        "lf": [{"name": "乙", "on_screen": True, "position": "画右", "pose": "坐",
-                "gaze_target": "画左", "props": []}],
+        "lf": [
+            {"name": "乙", "on_screen": True, "position": "画右", "pose": "坐",
+             "gaze_target": "画左", "props": []},
+            {"name": "角色甲", "on_screen": True, "position": "画左", "pose": "仰卧",
+             "gaze_target": "无", "props": ["钓竿"]},
+        ],
     }
     script = {"characters": [], "hook": None, "fps": 24, "shots": [shot10]}
+    from step01_script_gen.orchestrator.finalize import apply_layer1_deterministic_sync
+    apply_layer1_deterministic_sync(script)
 
-    audit_issue = Issue(
-        code="model_audit_MISSING_ON_SCREEN_CHARACTER",
-        severity="visual_risk",
-        message="ff/lf 布局漏掉角色甲（持钓竿）",
-        shot_id="10",
-        frame_id="ff",
-        entity_id="角色甲",
-        field_path="frame_layouts.ff",
-        repair_targets=[
-            {"shot_id": "10", "field_path": "frame_layouts.ff"},
-            {"shot_id": "10", "field_path": "frame_layouts.lf"},
-        ],
-        repairable=True,
-    )
-
-    new_ff = copy.deepcopy(shot10["frame_layouts"]["ff"]) + [
-        {"name": "角色甲", "on_screen": True, "position": "画右", "pose": "仰卧",
-         "gaze_target": "无", "props": ["钓竿"], "support": {"surface": "船头甲板"}}
-    ]
-    new_lf = copy.deepcopy(shot10["frame_layouts"]["lf"]) + [
-        {"name": "角色甲", "on_screen": True, "position": "画左", "pose": "仰卧",
-         "gaze_target": "无", "props": ["钓竿"], "support": {"surface": "船头甲板"}}
-    ]
-    patch = {
-        "shot_replacements": [{
-            "shot_id": "10",
-            "updates": [
-                {"field_path": "frame_layouts.ff", "value": new_ff},
-                {"field_path": "frame_layouts.lf", "value": new_lf},
-            ],
-        }]
-    }
-
-    class _Resp:
-        success = True
-        error = ""
-        truncated = False
-        usage = {"output_tokens": 200, "reasoning_tokens": 0, "total_tokens": 500}
-        text = __import__("json").dumps(patch, ensure_ascii=False)
-
-    class _Svc:
-        def generate(self, req):
-            return _Resp()
-
-    monkeypatch.setattr(m, "create_service", lambda *a, **k: _Svc())
-    monkeypatch.setattr(m, "_collect_repair_warnings", lambda s, nt="": (
-        lambda _issues: {
-            "shots": {
-                "shot_10": [
-                    f"{i.code}: {i.message}" for i in _issues
-                    if i.code in ("frame_presence_gap", "prop_sandwich_gap", "kf_person_missing_in_layout")
-                ]
-            } if any(
-                i.code in ("frame_presence_gap", "prop_sandwich_gap", "kf_person_missing_in_layout")
-                for i in _issues
-            ) else {},
-            "issues": [
-                i for i in _issues
-                if i.code in ("frame_presence_gap", "prop_sandwich_gap", "kf_person_missing_in_layout")
-            ],
-        }
-    )(collect_structured_issues(s, blocking_categories(), set())[0]))
-
-    diag: list = []
-    block_reasons: list = []
-    out = m._repair_shot_warnings(
-        script, "", audit_issues=[audit_issue],
-        max_rounds=1, repair_diag=diag, block_reasons=block_reasons,
-    )
-
-    tx = [r for r in diag if "groups" in r]
-    assert tx and tx[-1]["accepted"] is True, (diag, block_reasons)
-    assert tx[-1]["new_blocking_keys"] == [], tx[-1]
-
-    final_issues, failed, _ = collect_structured_issues(out, blocking_categories(), set())
+    final_issues, failed, _ = collect_structured_issues(script, blocking_categories(), set())
     assert not failed
     gap_codes = {
         i.code for i in final_issues
         if i.code in ("frame_presence_gap", "prop_sandwich_gap", "kf_person_missing_in_layout")
     }
     assert gap_codes == set(), final_issues
-    for kf_bucket in out["shots"][0]["frame_layouts"]["kfs"]:
+    for kf_bucket in script["shots"][0]["frame_layouts"]["kfs"]:
         yang = next(e for e in kf_bucket if e["name"] == "角色甲")
         assert yang["on_screen"] is True
         assert "钓竿" in yang["props"]

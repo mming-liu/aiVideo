@@ -262,11 +262,7 @@ def _read_json_quiet(path) -> "dict | None":
 from step01_script_gen.gap_analysis import _locate_narration_in_novel  # noqa: F401,E402
 
 
-from step01_script_gen.repair_fields import (merge_authorized as _merge_authorized,
-                                          apply_scoped_field_updates as _apply_scoped_field_updates,
-                                          canonical_path_diff,
-                                          frame_layout_structural_violations,
-                                          MODEL_AUDIT_WARNING_PREFIX)
+from step01_script_gen.repair_fields import MODEL_AUDIT_WARNING_PREFIX
 
 
 def _pid_is_alive(pid: int) -> bool:
@@ -1081,7 +1077,6 @@ __all__ = [
     "SceneObjectsBank",
     "TextGenerationRequest",
     "_REUSE_MISS_TEXT",
-    "_apply_scoped_field_updates",
     "_build_character_anchors",
     "_build_regen_iron_rules",
     "_compute_timecodes",
@@ -1090,7 +1085,6 @@ __all__ = [
     "_load_knowledge_skills",
     "_load_knowledge_skills_for",
     "_locate_narration_in_novel",
-    "_merge_authorized",
     "_prompt_changed",
     "_run_prompt_checklist",
     "_set_novel_text",
@@ -1099,7 +1093,6 @@ __all__ = [
     "audio_dir",
     "build_hook_prompt",
     "build_regen_feedback",
-    "canonical_path_diff",
     "collect_structured_issues",
     "content_safety",
     "create_service",
@@ -1109,7 +1102,6 @@ __all__ = [
     "extract_characters",
     "extract_section",
     "final_file",
-    "frame_layout_structural_violations",
     "gap_needs_full_regen",
     "generate_gap_report",
     "get_chapter_meta",

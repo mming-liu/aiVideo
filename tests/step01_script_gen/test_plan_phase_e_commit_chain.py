@@ -518,12 +518,13 @@ def test_e02_a_contract_broken_by_post_finalize_changes_still_blocks(tmp_path, m
     calls = _fake_audit(monkeypatch)
     _real_fin = m.finalize_step01_script
 
-    def _fin(script, *, novel_text="", label="落盘前", repair_effects=None):
-        # §14 P3：提交路径会给 finalize 带一个可选的**只读效果视图**（修复轮通过
-        # 验收的布局增删）。本用例要钉的是「finalize 之后才破损 ⇒ 不许烧审计」，
-        # 与效果视图无关——照原样透传即可（本用例的效果视图恒为 None）。
-        _s, _errs = _real_fin(script, novel_text=novel_text, label=label,
-                              repair_effects=repair_effects)
+    def _fin(script, *, novel_text="", label="落盘前", repair_shot_indices=None):
+        _s, _errs = (
+            _real_fin(script, novel_text=novel_text, label=label,
+                      repair_shot_indices=repair_shot_indices)
+            if repair_shot_indices
+            else _real_fin(script, novel_text=novel_text, label=label)
+        )
         for _sh in _s.get("shots") or []:             # 注入：归一之后声明没了
             _sh.pop("plan_refs", None)
         return _s, _errs

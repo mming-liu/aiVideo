@@ -116,7 +116,7 @@ def test_all_replacements_rejected_is_recorded_as_unusable(monkeypatch):
 
     _u = _unusable(_h.diag)
     assert _u and _u[-1]["reason"] == "rejected_by_validation", _u
-    assert "shot 2" in _u[-1]["detail"], _u[-1]
+    assert "shot_2" in _u[-1]["detail"], _u[-1]
     assert not _tx(_h.diag), "没有任何替换被应用，不该有事务记录"
 
 
@@ -342,7 +342,7 @@ def test_mixed_rejection_classes_keep_stop_semantics(monkeypatch):
     必须同时留两条生产者记录，且只发放一次答卷纠正机会。
     """
     _over = _complete_shot(5)
-    _over["scene"] = "越权改动"          # shot 5 只授权 prompt → 越权拒
+    _over["index"] = 999                 # shot 5 修改禁止变更的 index → 触发不变量 1 拒收
     _h = _Harness(monkeypatch,
                   audit_issues=[_gaze_issue(), _group_issue()],
                   indexes=(4, 5), warnings_fn=_warnings_fn(),
@@ -372,5 +372,5 @@ def test_assembly_length_message_carries_counts_and_remediation():
              "layout": [{"name": "丙", "on_screen": True, "pose": "收尾"}]}]
     _new, _err = _m._assemble_keyframe_additions(_target, _add)
     assert _new is None and _err, _err
-    assert "4 项" in _err and "3 项" in _err, _err
+    assert "3 项" in _err and "2 项" in _err, _err
     assert "keyframe_additions" in _err and "同序对应" in _err, _err

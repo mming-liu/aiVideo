@@ -118,100 +118,6 @@ def drain_constraint_stats() -> dict:
     return out
 
 
-# ============================================================================
-# 修复事务内的通用防覆写（S04 part 2，2026-12-05）
-# ============================================================================
-# 背景（运行 B 实测）：本轮授权修好的目标会被**后处理约束**覆写回退，事务验收
-# 看到 `postprocess_target_lost` 就整轮回滚。已知两个写入点（`char_layout_sync`
-# 把首帧布局的非法站位倒灌、`identity_unification` 把 pose 文案写进 facing）由
-# 各约束自己的 `ctx.is_repair_protected()` 判据修掉——那是**源头**修复。
-#
-# 这里补的是**调度层**的兜底：80+ 约束里只要再出现第三个「把授权值改回基线值」
-# 的写入者，就恢复本轮授权值并留日志，不再靠逐个约束补判据（打地鼠）。
-#
-# 为什么只拦「改回基线值」这一种：约束有正当写入授权路径的职责——`kf_monotonic`
-# 必须夹紧越序时刻、`duration_budget` 必须压总时长。**允许**约束把授权值改成
-# 另一个非基线值（那是管线的确定性归一化），但把它改回**本轮开始前的原值**
-# 等价于撤销这次修复，必须可见并回退。判据只比逐路径取值，不做语义推断。
-class _RepairTargetGuard:
-    """逐约束检查：本轮授权路径是否被改回基线值；是则恢复授权值并记录."""
-
-    def __init__(self, script, allowed_by_target, baseline_script):
-        self.allowed = {str(k): list(v or ())
-                        for k, v in (allowed_by_target or {}).items()}
-        self.anchor = self._snapshot(script)
-        self.baseline = self._snapshot(baseline_script)
-        self.restored: list = []
-
-    def _snapshot(self, script) -> dict:
-        import copy
-        from step01_script_gen.repair_attribution import flatten_exact_paths
-        from step01_script_gen.repair_fields import path_allowed, shot_by_target
-        out: dict = {}
-        if not isinstance(script, dict):
-            return out
-        for tid, paths in self.allowed.items():
-            if not paths:
-                continue
-            shot = shot_by_target(script, tid)
-            if not isinstance(shot, dict):
-                continue
-            flat = flatten_exact_paths(shot)
-            out[tid] = {p: copy.deepcopy(v) for p, v in flat.items()
-                        if path_allowed(p, paths)}
-        return out
-
-    @staticmethod
-    def _set_exact_path(shot: dict, path: str, value) -> None:
-        import copy
-        segs = str(path).split(".")
-        cur = shot
-        for seg in segs[:-1]:
-            cur = cur[int(seg)] if isinstance(cur, list) else cur[seg]
-        last = segs[-1]
-        if isinstance(cur, list):
-            cur[int(last)] = copy.deepcopy(value)
-        else:
-            cur[last] = copy.deepcopy(value)
-
-    def protect(self, writer: str, script) -> list:
-        """恢复被改回基线值的授权路径；返回本次新恢复的 `[(writer, tid, path)]`."""
-        from step01_script_gen.repair_fields import shot_by_target
-        now = self._snapshot(script)
-        out: list = []
-        for tid, paths in self.anchor.items():
-            base = self.baseline.get(tid) or {}
-            cur = now.get(tid) or {}
-            shot = None
-            for path, anchor_val in paths.items():
-                if path not in base or path not in cur:
-                    continue
-                # 只拦「改写成了基线原值」——其它取值视为管线的确定性归一化。
-                if cur[path] == base[path] and anchor_val != base[path]:
-                    if shot is None:
-                        shot = shot_by_target(script, tid)
-                    if not isinstance(shot, dict):
-                        break
-                    self._set_exact_path(shot, path, anchor_val)
-                    out.append((str(writer or ""), tid, path))
-        self.restored.extend(out)
-        return out
-
-
-def _guard_log(writer: str, restored: list) -> None:
-    """把「约束覆写了授权目标并已恢复」写进日志（责任 writer 必须可见）."""
-    if not restored:
-        return
-    from shared.tee_logger import get_logger
-    try:
-        get_logger().warn(
-            "[CONSTRAINT] 防覆写：%s 把 %d 条本轮授权目标改回基线值，已恢复授权值：%s"
-            % (writer or "?", len(restored), restored[:4]))
-    except Exception as _degrade_exc:                       # noqa: BLE001
-        from shared.degrade import note_degraded as _note_degraded
-        _note_degraded("step01_script_gen/constraints/engine.py:_guard_log", _degrade_exc)
-
-
 def apply_constraints(
     ctx: ConstraintContext,
     *,
@@ -311,42 +217,19 @@ def run_hard_fix(
     return_report: bool = False,
     novel_text: str = "",
     on_constraint_done: Optional[Callable[[str, Any], None]] = None,
-    repair_effects: Any = None,
     repair_shot_indices=None,
-    repair_allowed_by_target: Any = None,
-    repair_baseline_script: Any = None,
     audit_relations: Optional[dict] = None,
 ) -> Any:
     """main.py 用的便捷入口：跑硬修复层.
 
     Args:
         script: 完整 script dict
-        is_in_repair_loop: True=main.py:1055 调用（repair round 末尾）
-        is_final_pass: True=main.py:1664 调用（_compute_timecodes 后）
-        novel_text: 小说原文（用于 grounding 类约束，如 dialogue_grounding / dialogue_density 注入）
-        on_constraint_done: 每个约束执行后的回调（阶段屏障 / 效果账本的 writer 节点）
-        repair_effects: **只读**的「已授权效果」视图（`constraints.types.RepairEffectView`）.
-            有它时约束才能知道「本轮已被授权删掉的布局条目」；没有时（缺省）约束
-            行为**逐字不变**。这里只负责把它挂到 context 上，不做任何判断。
-        repair_allowed_by_target: 本轮逐目标授权路径。给了它，约束可用
-            `ctx.is_repair_protected()` 主动避让授权目标。
-        repair_baseline_script: 本轮修复**开始前**的基线稿（整份）。与
-            `repair_allowed_by_target` 同时给出时启用调度层防覆写：任一约束把授权
-            路径改回基线原值，就在下一个约束前恢复本轮授权值并记日志。缺省 None
-            ⇒ 该机制不启用，约束行为逐字不变。
-
-    Returns:
-        修改后的 script（直接返回 script）；
-        return_report=True 时返回 (script, RepairReport)
-
-    2026-09-12：旧 _hard_fix_* 正则路径（HARD_FIX_USE_OLD=1 回退）已删除——
-    新约束（kf_timeline_normalize/duplicate_shot_merge/char_side_continuity 等）
-    只存在于 Constraint 框架，旧路径早已功能落后，回退即降级。若仍设置该环境
-    变量仅告警一次并按新框架执行。
-
-    Context 参数（v6.42 接入）：
-        - is_in_repair_loop: 标记 repair loop 末尾，避免某些约束在 repair 阶段误触
-        - is_final_pass: 标记 _compute_timecodes 之后，确保 RuntimeExtendConstraint 时长拉伸生效
+        is_in_repair_loop: True=repair loop 内调用
+        is_final_pass: True=落盘前 final pass 调用
+        novel_text: 小说原文（用于 grounding 类约束）
+        on_constraint_done: 每个约束执行后的回调
+        repair_shot_indices: 修复轮已修改提交的镜头序号集合，finalize 时保护不被启发式改写
+        audit_relations: 审计显式声明的身份关系映射
     """
     if os.getenv("HARD_FIX_USE_OLD", "").strip() == "1":
         from shared.tee_logger import get_logger
@@ -374,49 +257,8 @@ def run_hard_fix(
             repair_shot_indices=repair_shot_indices,
             audit_relations=dict(audit_relations or {}),
         )
-        # §14 P1：把**只读**效果视图挂到 context 上（缺省 None = 逐字不变）。
-        # 走 context 而不是给 34 个约束各加一个构造参数；视图是冻结的，约束只读。
-        if repair_effects is not None:
-            ctx.repair_effects = repair_effects
-        # 2026-12-05（运行 B 实测）：把本轮**逐目标授权路径**交给约束层，让
-        # `char_layout_sync` / `identity_unification` 等后处理 writer 不覆写修复轮
-        # 刚通过的目标（否则 `postprocess_target_lost` 整轮回滚）。只在修复事务内填；
-        # 正常生成路径缺省 None ⇒ 约束行为逐字不变。
-        if repair_allowed_by_target:
-            ctx.repair_allowed_by_target = dict(repair_allowed_by_target)
-        # 2026-12-05（S04 part 2）：调度层防覆写。只在修复事务内、且给出基线稿时
-        # 启用（缺省 None ⇒ 零行为变更）。守卫在每个约束**之后**、回调**之前**恢复
-        # 被改回基线值的授权路径，因此效果账本记录的是恢复后的稿子，不会把「已恢复
-        # 的覆写」误记成 writer 抵消。
-        _guard = None
-        if repair_allowed_by_target and isinstance(repair_baseline_script, dict):
-            try:
-                _guard = _RepairTargetGuard(script, repair_allowed_by_target,
-                                            repair_baseline_script)
-            except Exception as _guard_err:                 # noqa: BLE001
-                from shared.degrade import note_degraded as _note_degraded
-                _note_degraded(
-                    "step01_script_gen/constraints/engine.py:_RepairTargetGuard",
-                    _guard_err)
-
-        def _on_done(_name: str, _cur: Any) -> None:
-            if _guard is not None:
-                try:
-                    _guard_log(_name, _guard.protect(_name, _cur))
-                except Exception as _prot_err:              # noqa: BLE001
-                    from shared.degrade import note_degraded as _note_degraded
-                    _note_degraded(
-                        "step01_script_gen/constraints/engine.py:_guard.protect",
-                        _prot_err)
-            if on_constraint_done is not None:
-                on_constraint_done(_name, _cur)
-
-        # v6.80：仅在真的传了钩子时才带参调用——保持默认调用形状不变，
-        # 避免破坏 `apply_constraints = lambda ctx: report` 这类 monkeypatch
-        # （带关键字参数会 TypeError，并被下方宽 except 静默吞掉）。
-        # S04：守卫需要逐约束回调，此时必须带钩子（有守卫就一定有回调，形状不变）。
-        if on_constraint_done is not None or _guard is not None:
-            report = apply_constraints(ctx, on_constraint_done=_on_done)
+        if on_constraint_done is not None:
+            report = apply_constraints(ctx, on_constraint_done=on_constraint_done)
         else:
             report = apply_constraints(ctx)
         # 日志：报告修复次数 + HARD 未解决数

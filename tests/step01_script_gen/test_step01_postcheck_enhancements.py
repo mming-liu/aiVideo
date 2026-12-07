@@ -444,70 +444,7 @@ def test_s1_5_old_format_is_never_blocked_by_s1_5():
 
 
 # ---------------------------------------------------------------------------
-# 修复授权面（repair_fields）：可修 code 只授权消除该问题的最小字段面
-# ---------------------------------------------------------------------------
-def test_blocking_codes_authorize_only_their_minimal_field_surface():
-    """S1-1/S1-2/S1-3/S1-4 → 定向修复只放开「消除该问题所需的最窄字段」."""
-    from step01_script_gen.repair_fields import allowed_repair_fields
-
-    cases = (
-        ({"audio_cue": "人声=无；音效=水声",
-          "narration_segment": "旁白：夜色渐深，船灯摇晃。"},
-         "audio_cue_narration_mismatch", {"audio_cue", "narration_segment"}),
-        ({"ff_desc": "黄昏院中，阿甲坐在石凳上，双手放在膝头，目光低垂望向地面",
-          "lf_desc": "黄昏院中，阿甲坐在石凳上，双手放在膝头，目光低垂望向地面，"
-                    "画面延续保持该状态",
-          "char_layout": [{"name": "阿甲"}]},
-         "ff_lf_near_duplicate", {"ff_desc", "lf_desc", "prompt"}),
-        ({"duration_sec": 3.0,
-          "narration_segment": "阿甲道：你别走，把话说完，这里的事还没有了结，谁都不能离开。"},
-         "speech_duration_over_shot_duration", {"duration", "duration_sec"}),
-        ({"ff_desc": "阿甲独自站在门前，阿乙已退到画外",
-          "char_layout": [{"name": "阿甲"}, {"name": "阿乙"}],
-          "frame_layouts": {"ff": [{"name": "阿甲", "on_screen": True},
-                                   {"name": "阿乙", "on_screen": False}],
-                            "lf": [{"name": "阿甲", "on_screen": True}],
-                            "kfs": []}},
-         "offscreen_character_name_leak",
-         {"ff_desc", "prompt", "frame_layouts.ff.1.on_screen"}),
-    )
-    for overrides, code, expected in cases:
-        shot = _shot(**overrides)
-        issues = _by_code(_collect({"characters": CHARACTERS, "shots": [shot]}), code)
-        assert issues, code
-        target = f"shot_{issues[0].shot_id}"
-        allowed = allowed_repair_fields(
-            [], issues, target_shot_id=target, shots_by_id={target: shot})
-        assert allowed == expected, (code, allowed)
-
-
-def test_advisory_codes_authorize_no_repair_fields():
-    """S1-5 是 advisory：显式「无字段级修复目标」，不得授权任何定向修复."""
-    from step01_script_gen.repair_fields import allowed_repair_fields
-
-    support_shot = _shot(frame_layouts={
-        "ff": [{"name": "阿甲", "on_screen": True,
-                "support": {"id": "载具一号"}}],
-        "lf": [], "kfs": []})
-    size_shot = _shot()
-    for shot, script, code in (
-        (support_shot, {"characters": CHARACTERS, "shots": [support_shot]},
-         "support_id_unregistered"),
-        (size_shot,
-         {"characters": CHARACTERS, "shots": [size_shot],
-          "scene_objects": {"载具二号": {"category": "船"}}},
-         "scene_object_size_missing"),
-    ):
-        issues = _by_code(_collect(script), code)
-        assert issues, code
-        target = f"shot_{issues[0].shot_id}" if issues[0].shot_id is not None else "shot_1"
-        allowed = allowed_repair_fields(
-            [], issues, target_shot_id=target, shots_by_id={target: shot})
-        assert allowed == set(), (code, allowed)
-
-
-# ---------------------------------------------------------------------------
-# 只读性：5 项检查只读检测，不得改写任何字段（修复必须走授权事务）
+# 只读性：5 项检查只读检测，不得改写任何字段（修复必须走整镜替换）
 # ---------------------------------------------------------------------------
 def test_s1_checks_are_read_only_on_the_script():
     import copy

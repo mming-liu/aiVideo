@@ -98,9 +98,12 @@ class IdentityUnificationConstraint(Constraint):
 
     @staticmethod
     def _protected(ctx, idx, path: str) -> bool:
-        """该字段是否属于本轮授权修复目标（轻量 ctx 无此能力时按未保护处理）."""
-        fn = getattr(ctx, "is_repair_protected", None)
-        return bool(fn and fn(idx, path))
+        """该镜头是否属于本轮已修复镜头（不重算 char_layout）."""
+        fn = getattr(ctx, "is_shot_repaired", None)
+        if callable(fn):
+            return bool(fn(idx))
+        repaired = getattr(ctx, "repair_shot_indices", ()) or ()
+        return idx in repaired
 
     def apply(self, ctx) -> list[RepairRecord]:
         identifiers = {

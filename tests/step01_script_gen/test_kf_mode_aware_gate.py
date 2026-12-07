@@ -464,106 +464,19 @@ def _three_frame_shot(index: int = 5) -> dict:
     return s
 
 
-def test_repair_apply_aligns_kfs_diff_by_one_truncate_and_pad():
-    from step01_script_gen.orchestrator.repair_apply import _apply_shot_replacements
-
-    # Case 5a: 复现镜 5 `len(frame_layouts.kfs) == 4 != len(keyframes) == 3`
-    base_shot = _three_frame_shot(5)
-    script = {"characters": [], "hook": None, "fps": 24, "shots": [copy.deepcopy(base_shot)]}
-
-    over_shot = copy.deepcopy(base_shot)
-    over_shot["frame_layouts"]["kfs"].append(
-        [{"name": "角色甲", "on_screen": True, "position": "画外",
-          "pose": "多余帧", "gaze_target": "画前", "props": []}]
-    )
-    assert len(over_shot["frame_layouts"]["kfs"]) == 4
-    assert len(over_shot["keyframes"]) == 3
-
-    updated, applied, rejected = _apply_shot_replacements(
-        script,
-        replacements=[{"shot_id": "5", "shot": over_shot}],
-        picked={"shot_5"},
-        allowed_by_target={"shot_5": {"frame_layouts"}},
-    )
-    assert rejected == []
-    assert applied == 1
-    aligned_kfs = updated["shots"][0]["frame_layouts"]["kfs"]
-    assert len(aligned_kfs) == 3
-    assert aligned_kfs == base_shot["frame_layouts"]["kfs"]
-
-    # Case 5b: `len(frame_layouts.kfs) == 2 != len(keyframes) == 3`（从前序帧深拷贝补齐）
-    under_shot = copy.deepcopy(base_shot)
-    under_shot["frame_layouts"]["kfs"] = under_shot["frame_layouts"]["kfs"][:2]
-    assert len(under_shot["frame_layouts"]["kfs"]) == 2
-    assert len(under_shot["keyframes"]) == 3
-
-    updated2, applied2, rejected2 = _apply_shot_replacements(
-        script,
-        replacements=[{"shot_id": "5", "shot": under_shot}],
-        picked={"shot_5"},
-        allowed_by_target={"shot_5": {"frame_layouts"}},
-    )
-    assert rejected2 == []
-    assert applied2 == 1
-    padded_kfs = updated2["shots"][0]["frame_layouts"]["kfs"]
-    assert len(padded_kfs) == 3
-    assert padded_kfs[2] == padded_kfs[1]
-    assert padded_kfs[2] is not padded_kfs[1]  # 必须是深拷贝
-
-
-def test_repair_apply_aligns_updates_plus_keyframe_additions_combo():
-    """复现 real run c0be216050a734905 形态：updates 把 kfs 预扩到 3 + keyframe_additions 再插 1."""
-    from step01_script_gen.orchestrator.repair_apply import _apply_shot_replacements
-
-    base_shot = _base_shot(5, dur=6.0)  # 基线 2 帧
-    script = {"characters": [], "hook": None, "fps": 24, "shots": [copy.deepcopy(base_shot)]}
-
-    pre_expanded_layouts = copy.deepcopy(base_shot["frame_layouts"])
-    pre_expanded_layouts["kfs"].append(copy.deepcopy(pre_expanded_layouts["kfs"][-1]))
-    assert len(pre_expanded_layouts["kfs"]) == 3
-
-    item = {
-        "shot_id": "5",
-        "updates": [
-            {"field_path": "frame_layouts", "value": pre_expanded_layouts},
-        ],
-        "keyframe_additions": [
-            {
-                "frame": {"t_sec": 3.0, "stage": "climax", "desc": "角色甲伸手推门"},
-                "layout": [{"name": "角色甲", "on_screen": True, "position": "画中",
-                            "pose": "推门", "gaze_target": "画左", "props": []}],
-            }
-        ],
-    }
-    updated, applied, rejected = _apply_shot_replacements(
-        script,
-        replacements=[item],
-        picked={"shot_5"},
-        allowed_by_target={"shot_5": {"frame_layouts", "keyframes"}},
-    )
-    assert rejected == []
-    assert applied == 1
-    assert len(updated["shots"][0]["keyframes"]) == 3
-    assert len(updated["shots"][0]["frame_layouts"]["kfs"]) == 3
-
-
-def test_repair_apply_still_rejects_kfs_mismatch_ge_two():
-    """长度差 >= 2 不静默对齐，仍按 pair_shape_invalid 拒收."""
+def test_repair_apply_rejects_any_kfs_mismatch():
+    """Phase 1 硬不变量 4：frame_layouts.kfs 与 keyframes 长度只要不一致即拒收."""
     from step01_script_gen.orchestrator.repair_apply import _apply_shot_replacements
 
     base_shot = _three_frame_shot(5)
     script = {"characters": [], "hook": None, "fps": 24, "shots": [copy.deepcopy(base_shot)]}
     bad_shot = copy.deepcopy(base_shot)
-    bad_shot["frame_layouts"]["kfs"] = bad_shot["frame_layouts"]["kfs"][:1]  # 1 vs 3 (diff=2)
+    bad_shot["frame_layouts"]["kfs"] = bad_shot["frame_layouts"]["kfs"][:2]
 
-    rejections: list = []
     _, applied, rejected = _apply_shot_replacements(
         script,
         replacements=[{"shot_id": "5", "shot": bad_shot}],
-        picked={"shot_5"},
-        allowed_by_target={"shot_5": {"frame_layouts"}},
-        rejections_out=rejections,
+        allowed_targets={"shot_5"},
     )
     assert applied == 0
-    assert rejected
-    assert any(r.get("code") == "pair_shape_invalid" for r in rejections)
+    assert rejected and "长度" in str(rejected[0].get("reason") or "")

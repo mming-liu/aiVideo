@@ -341,37 +341,10 @@ def test_structural_regen_refuses_draft_that_introduces_integrity_anomaly(monkey
 
 
 def test_kf_event_window_mismatch_is_repair_eligible():
-    """`kf_event_window_mismatch` 必须进定向修复轮，且字段授权用 **canonical** 形态.
-
-    2026-09-21 22:22 实测：该 code 是最大阻塞桶（18 → 9 条），却既不在
-    `_REPAIR_PRIORITY_CATEGORIES`、也不是 `STRUCTURAL_SHOT_CODES` → 没有任何收敛
-    路径，只能一路报告到 BLOCK。它构造的 issue 本来就有 `shot_id` /
-    `field_path="keyframes.desc"` / `repairable=True`，与同族的
-    `kf_time_window_alignment` 是同一字段、同一类缺陷、同一套修法。
-
-    另外它的 `field_path` 写作 `keyframes.desc`（无下标），而 canonical diff 出来的是
-    `keyframes.*.desc`——`path_allowed` 不支持「父字段反向包含子路径」，所以单靠
-    `field_path` 授权必然被拒，必须在 code 表里显式登记规范形态。
-    """
+    """S12-4：kf_event_window_mismatch 保留优先修复通道."""
     from step01_script_gen.main import _REPAIR_PRIORITY_CATEGORIES
-    from step01_script_gen.repair_fields import allowed_repair_fields, check_replacement_authorized
-    from step01_script_gen.quality_issues import Issue
 
     assert "kf_event_window_mismatch" in _REPAIR_PRIORITY_CATEGORIES
-
-    issue = Issue(code="kf_event_window_mismatch", severity="visual_risk",
-                  message="kf1 位于 0-2s，但内容更匹配 2-4s 的事件",
-                  shot_id=1, frame_id="kf1", field_path="keyframes.desc",
-                  repairable=True)
-    allowed = allowed_repair_fields([], [issue])
-    assert "keyframes.*.desc" in allowed
-
-    before = {"keyframes": [{"t_sec": 1.0, "stage": "pre", "desc": "旧描述"}]}
-    after = {"keyframes": [{"t_sec": 1.0, "stage": "pre", "desc": "新描述"}]}
-    assert check_replacement_authorized(before, after, allowed) == ""
-    # 未授权路径仍被拒
-    after2 = dict(after, motion_desc="顺手改了动作")
-    assert check_replacement_authorized(before, after2, allowed) != ""
 
 
 def test_structural_regen_adopts_when_integrity_is_not_degraded_but_dirty(monkeypatch):

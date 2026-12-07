@@ -14,7 +14,7 @@ MODULE_ORDER = (
     "runtime", "scoring", "regen", "repair_apply", "final_audit", "repair_accept",
     "finalize", "repair_targets",
     # R4-2.5（2026-12-06）：repair_round 的提示词拼装/回滚记账辅助，先于 repair_round
-    "repair_prompt", "repair_ledger", "repair_round", "persist", "blocked_ledger",
+    "repair_prompt", "repair_round", "persist", "blocked_ledger",
     "generation", "commit", "best_guard",
 )
 

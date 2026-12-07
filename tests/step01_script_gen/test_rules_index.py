@@ -53,6 +53,8 @@ R4_RETIRED_TEST_PATHS = frozenset({
     "tests/step01_script_gen/constraints/test_ff_lf_temporal.py",
     "tests/step01_script_gen/constraints/test_framing_jump.py",
     "tests/step01_script_gen/constraints/test_opening_hook.py",
+    # Phase 1（2026-12-07 整镜替换重构）退场测试：
+    "tests/step01_script_gen/test_repair_shot_replacements.py",
 })
 
 
