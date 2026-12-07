@@ -12,6 +12,7 @@ if str(_PROJECT_ROOT) not in sys.path:
 from .base import Constraint
 from .types import RepairRecord, Severity
 from step01_script_gen.weapon_states import RELEASE_MARKERS
+from step01_script_gen.script_findings import HAIR_DOWN_MARKERS
 
 
 _GENERIC_SUBJECTS = ("群演", "人群", "路人", "某男子", "某女子", "主角")
@@ -31,6 +32,71 @@ _RECOVER_MARKERS = (
     "重新戴上", "重新插上", "插回", "戴上", "夺回",
 )
 _CLAUSE_SPLIT = re.compile(r"[，。；、！？\n]")
+
+#: 发型/头饰的**具体**物象词（2026-12-07）。本镜角色已散发时，这些分句不能再
+#: 出现在 `[角色名: ...]` 前缀里——否则同镜同时宣告「挽髻斜插步摇」与「披头散发」，
+#: 既是自相矛盾（`script_findings.STATE_CONFLICT` 会报），也会被下游当成两套造型。
+#:
+#: 只放**饰物/发式**词：不含「青丝/头发/长发」这类中性词——「一头乌黑青丝」在
+#: 散发态下依然成立，删掉就是丢身份锚点（第 1 章镜 11/13 实测：必须保留脸型五官
+#: 与「一袭春衫」）。
+_HAIR_ORNAMENT_TERMS = ("髻", "云鬓", "高挽", "挽发", "盘发", "束发", "束冠",
+                        "步摇", "簪", "钗", "珠花", "花钿", "发冠", "珠冠",
+                        "珠翠", "笄")
+
+#: `frame_layouts` 里逐角色状态字段（有则优先于正文关键词判态）。
+_LAYOUT_STATE_KEYS = ("states", "state")
+
+
+def _layout_states(shot: dict, name: str) -> str:
+    """`frame_layouts` 中该角色声明的状态（ff/lf/kfs 全部帧，合并成一段文本）."""
+    layouts = shot.get("frame_layouts")
+    if not isinstance(layouts, dict):
+        return ""
+    frames: list = []
+    for key in ("ff", "lf"):
+        value = layouts.get(key)
+        if isinstance(value, list):
+            frames.append(value)
+    for frame in layouts.get("kfs") or []:
+        if isinstance(frame, list):
+            frames.append(frame)
+    parts: list = []
+    for frame in frames:
+        for item in frame:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("name") or "").strip() != name:
+                continue
+            for key in _LAYOUT_STATE_KEYS:
+                value = item.get(key)
+                if isinstance(value, str):
+                    parts.append(value)
+                elif isinstance(value, list):
+                    parts.extend(str(v) for v in value)
+    return "，".join(p for p in parts if p)
+
+
+def _declares_loose_hair(shot: dict, name: str) -> bool:
+    """本镜该角色是否已处于**散发态**（`frame_layouts.states` 或本镜正文同句声明）.
+
+    判据只认**该角色**：布局状态直接归属姓名；正文按分句判，名字与该分句同句才算
+    （别人"披头散发"不会牵连本角色）。词表取自 `script_findings` 的发型成对状态，
+    不在此另写一份。
+    """
+    states = _layout_states(shot, name)
+    if any(marker in states for marker in HAIR_DOWN_MARKERS):
+        return True
+    for clause in _CLAUSE_SPLIT.split(_shot_text(shot)):
+        if name and name in clause and any(
+                marker in clause for marker in HAIR_DOWN_MARKERS):
+            return True
+    return False
+
+
+def _strip_hair_ornaments(segments: list) -> list:
+    """丢掉发髻/发饰分句（保留脸型、肤色、衣着等其余锚点）."""
+    return [s for s in segments if not any(t in s for t in _HAIR_ORNAMENT_TERMS)]
 
 
 
@@ -92,9 +158,9 @@ def _lost_terms(prior_texts: list, segments: list) -> set:
     return lost
 
 
-def _strip_lost_segments(segments: list, lost: set) -> str:
-    kept = [s for s in segments if not any(t in s for t in lost)]
-    return "，".join(kept)
+def _strip_lost_segments(segments: list, lost: set) -> list:
+    """丢掉含已丢失饰物的分句（返回**分句表**，由调用方统一拼接与判空）."""
+    return [s for s in segments if not any(t in s for t in lost)]
 
 
 class RoleAnchorConstraint(Constraint):
@@ -199,28 +265,46 @@ class RoleAnchorConstraint(Constraint):
                 continue
             features = anchors[name]
             prompt = str(shot.get("prompt") or "")
+            prefix_re = re.compile(rf"\[{re.escape(name)}[:：]\s*(.*?)\]")
+            match = prefix_re.search(prompt)
+            # 清洗对象是**这条前缀实际写的东西**（可能就是模型抄进去的角色卡整段），
+            # 不只是角色库的 static_features——残留正是抄进来的 dynamic 部分。
+            base_features = (match.group(1).strip() if match else "") or features
             # S10（2026-12-05 实跑）：前镜已明确丢失/落水/脱落的配饰，后续镜头
             # 注入/保留锚点前缀时剥离该饰物短语——否则 `PROP_CONTINUITY` 与
             # 角色静态锚点互锁，修复轮改不掉（锚点由角色库固定）。
-            lost = set() if is_hook else _lost_terms(prior_texts, _feature_segments(features))
+            # 丢失候选词仍从**角色库特征**取（那是饰物定义的来源）。
+            #
+            # P1（2026-12-07）：本镜该角色**已散发**时，同一条前缀里的发髻/发饰
+            # 分句也必须去掉。根因：prompts 把角色卡（static+dynamic）拼进全局参考，
+            # 模型生成后续镜头时整段抄进 `[角色名: ...]`，而正文已写「披头散发」
+            # ——同镜两套造型（第 1 章镜 11/13 的步摇残留）。清洗只删**饰物/发式**
+            # 分句，脸型肤色与衣着保留。
+            segments = _feature_segments(base_features)
+            if _declares_loose_hair(shot, name):
+                segments = _strip_hair_ornaments(segments)
+            lost = set() if is_hook else _lost_terms(
+                prior_texts, _feature_segments(features))
             if lost:
-                features = _strip_lost_segments(_feature_segments(features), lost)
-            prefix_re = re.compile(rf"\[{re.escape(name)}[:：]\s*(.*?)\]")
-            match = prefix_re.search(prompt)
+                segments = _strip_lost_segments(segments, lost)
+            cleaned = "，".join(segments)
+            features_changed = cleaned != base_features
             candidate = prompt
             if match:
-                if lost:
-                    if features:
+                # 只有**确实删掉过分句**才改写前缀；`lost` 命名的饰物若前缀里本就没有，
+                # 重建出的文本与原文相同，不该产生一条 before==after 的修复记录。
+                if features_changed:
+                    if cleaned:
                         candidate = (
-                            f"{prompt[:match.start()]}[{name}: {features}]"
+                            f"{prompt[:match.start()]}[{name}: {cleaned}]"
                             f"{prompt[match.end():]}"
                         )
                     else:
                         candidate = (
                             f"{prompt[:match.start()]}{prompt[match.end():]}"
                         ).lstrip()
-            elif features:
-                candidate = f"[{name}: {features}] {prompt}".strip()
+            elif cleaned:
+                candidate = f"[{name}: {cleaned}] {prompt}".strip()
                 # 2026-11-22（M04）：外观段已在正文里（模型写了「张三脸型瘦削，…」），
                 # 再前置一份锚就是同一段描述出现两次——质量门 C6 用同一个检测器判
                 # duplicate_injection（S11 40 轮 30 处）。用权威检测器判断：前置后会新增

@@ -52,6 +52,45 @@ _SPEAKER_TRAIL_VERB_RE = re.compile(
 _NARRATION_LABEL_RE = re.compile(r"^\s*(?:旁白|画外音|内心旁白)\s*[:：]\s*")
 
 
+# ---------------------------------------------------------------------------
+# 头部说话人前缀（`张十三道：台词`）的**无角色表**判据（2026-12-07 下沉）。
+#
+# 为什么在 shared：`timecode._estimate_duration` 必须知道「口播正文从哪儿开始」
+# （TTS 不念「某某道：」，把它算进发声字数是凭空多算 1s+），而 timecode 在
+# `plan_feasibility` 的**下层**——反向 import 会成环。判据只依赖文本本身，
+# 放这里才能让估时与台词拆分共用同一份规则（`plan_feasibility_parts.voice_represent`
+# 以同名私有别名 re-export，调用方无需改动）。
+# ---------------------------------------------------------------------------
+#: 说话人前缀头部**不得**包含的标点：子句/句末标点出现在头部 ⇒ 冒号前是台词正文
+#: （"且慢，我告诉你"），不是说话人——说话人名不含这些标点。破折号/引号/括号
+#: 不在此列（"张十三（低声）道："合法）。
+_SPEAKER_PREFIX_FORBIDDEN_PUNCT = "，。！？…；、,;.!?"
+
+#: 说话人名上限：超过这个长度的「前缀」是叙述句，不是名字。
+_SPEAKER_PREFIX_MAX_HEAD = 12
+
+
+def is_speaker_prefix_head(head: str) -> bool:
+    """头部文本是否够格当**说话人前缀**：非空、≤12 字、无子句/句末标点."""
+    head = str(head or "").strip()
+    return bool(head) and len(head) <= _SPEAKER_PREFIX_MAX_HEAD and not any(
+        ch in _SPEAKER_PREFIX_FORBIDDEN_PUNCT for ch in head)
+
+
+def split_speaker_prefix(text: str) -> tuple:
+    """`张十三道：台词` → `("张十三道：", "台词")`；无头部说话人前缀 → `("", text)`.
+
+    只认头部短前缀（说话人名 ≤12 字）——台词正文里更深的冒号（"且慢，我告诉你：
+    走开。"）不是前缀，留在正文里，否则切分估时会把它错当成每段都要重复的开销。
+    头部含子句/句末标点的一律**不是**说话人前缀（"且慢，我告诉你"不是人名）。
+    """
+    text = str(text or "")
+    m = re.split(r"[:：]", text, maxsplit=1)
+    if len(m) == 2 and is_speaker_prefix_head(m[0]):
+        return m[0] + "：", m[1]
+    return "", text
+
+
 def strip_narration_label(text: str) -> str:
     """去掉“旁白：/画外音：”等**不播出**标签；时长与 TTS 正文共用."""
     return _NARRATION_LABEL_RE.sub("", (text or "").strip()).strip()
@@ -211,4 +250,5 @@ def speaker_prefix(text: str, characters: Optional[List[dict]] = None) -> Option
     return match[0] if match else None
 
 
-__all__ = ["has_dialogue", "detect_speaker", "strip_speaker_prefix", "speaker_prefix"]
+__all__ = ["has_dialogue", "detect_speaker", "strip_speaker_prefix", "speaker_prefix",
+           "is_speaker_prefix_head", "split_speaker_prefix"]

@@ -95,11 +95,14 @@ def test_prompt_has_no_line_head_when_nothing_is_over_limit():
     assert not vr.prompt(ctx).startswith("【本轮硬减量】")
 
 
-def test_prompt_states_single_line_overrun_even_when_time_is_within_target(monkeypatch):
-    """未超总时长但单条超上限：提示顶部给出单条硬减量（第 4 维）."""
-    monkeypatch.setattr(vr, "max_line_han", lambda: 5)
-    answer = _answer()
-    ctx = vr.prepare(answer, NOVEL)
+def test_prompt_states_single_line_overrun_even_when_time_is_within_target():
+    """未超总时长但单条超**单镜上限**：提示顶部给出单条硬减量（第 4 维）.
+
+    P1（2026-12-07）：单条判据只认秒数，不再 monkeypatch `max_line_han` 造超限——
+    42 字已降为策略建议，硬门是「这一镜说不说得完」（15s）。
+    """
+    _kept, _line, source, answer = _long_n1_case()
+    ctx = vr.prepare(answer, source)
     assert ctx is not None and ctx["goal"] == ctx["seconds"]
     text = vr.prompt(ctx)
     assert text.startswith("【本轮硬减量】")
@@ -142,5 +145,8 @@ def test_lightweight_prompt_includes_atomic_fact_line_han_and_voice_cap():
     prompt_text = lw._prompt(NOVEL)
     assert "原子事实" in prompt_text
     assert '`carrier="voice"` 的事实总数控制在 ≤ 8 条' in prompt_text
-    assert f"严禁选用超过 {vr.max_line_han()} 个汉字" in prompt_text
-    assert f"严禁超过 {vr.max_line_han()} 字且句内无句末标点的超长单句" in prompt_text
+    # P1（2026-12-07）：42 字从硬门降为**策略建议**——提示里仍给数字，但不许写成
+    # 「严禁」（代码只按单镜秒数判可表示性，提示承诺硬门而判据不做就是口径分叉）。
+    assert f"每条建议不超过 {vr.max_line_han()} 个汉字" in prompt_text
+    assert f"超过 {vr.max_line_han()} 字且" in prompt_text
+    assert "策略建议" in prompt_text

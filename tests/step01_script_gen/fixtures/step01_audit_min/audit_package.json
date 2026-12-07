@@ -34,8 +34,8 @@
   "status": "fixture"
  },
  "audit_contract": {
-  "rule_source_fingerprint": "da097df104d126c8",
-  "audit_prompt_version": "6e94bb745c51",
+  "rule_source_fingerprint": "92a4a89ea196f9ad",
+  "audit_prompt_version": "47ccfa79efd5",
   "duration_band": {
    "min": 60,
    "max": 120,
