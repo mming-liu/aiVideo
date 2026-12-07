@@ -1490,8 +1490,8 @@ def view_field_contract_problems(view) -> list:
     if isinstance(_pb, dict):
         from step01_script_gen.plan_coherence import admission_problems
         _p.extend(admission_problems(view))
-        from step01_script_gen.source_revision import admission_problems as source_admission
-        _p.extend(source_admission(view))
+        # 2026-12-07（Phase 2）：来源修订准入层（`source_revision`）随规划层内容核验链
+        # 退役——`plan_basis` 的来源语义核查统一留给终审，不在消费准入里另设一份判据。
     return _p
 
 

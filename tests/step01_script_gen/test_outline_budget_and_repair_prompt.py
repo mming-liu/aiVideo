@@ -9,31 +9,8 @@ _ROOT = Path(__file__).resolve().parent.parent.parent
 
 
 # --------------------------------------------------------------- 2) 大纲预算
-def test_time_budget_is_calibrated_into_the_target_range():
-    from shared.config import (DURATION_MAX_SEC, DURATION_TARGET_MAX_SEC,
-                               DURATION_TARGET_MIN_SEC)
-    from step01_script_gen.outline import _calibrate_time_budget
-
-    # 超过**生效**合法上限才校准（120s 已是合法上限，旧 120s 夹具不再触发）
-    over = float(DURATION_MAX_SEC) + 60.0
-    out = _calibrate_time_budget(
-        f"对白约30s；动作约{over:g}s；反应约30s")
-    import re
-    nums = [float(x) for x in re.findall(r"(\d+(?:\.\d+)?)s", out)]
-    assert DURATION_TARGET_MIN_SEC <= sum(nums) <= DURATION_TARGET_MAX_SEC, out
-    assert ("已按目标 %g-%g 秒校准"
-            % (DURATION_TARGET_MIN_SEC, DURATION_TARGET_MAX_SEC)) in out
-
-    # 已在合法区间内 → 一字不动
-    same = "对白约25s；动作约35s；反应约15s"
-    assert _calibrate_time_budget(same) == same
 
 
-def test_time_budget_free_text_and_empty_are_safe():
-    from step01_script_gen.outline import _calibrate_time_budget
-
-    assert _calibrate_time_budget("") == ""
-    assert _calibrate_time_budget("对白适中；动作较多") == "对白适中；动作较多"
 
 
 def test_anchor_injects_calibrated_budget():

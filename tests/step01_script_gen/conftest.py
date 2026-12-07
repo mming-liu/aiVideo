@@ -11,37 +11,19 @@ if str(_PROJECT_ROOT) not in sys.path:
 
 
 # ---------------------------------------------------------------------------
-# 旧协议历史回放（工作包 1 第 3 条 / 工作包 4 第 1 条）
+# v2_request marker
 # ---------------------------------------------------------------------------
-# `plan_revision.v2` 之后**新请求一律走 v2**；`replan_ops` 与受限 `full_plan` 保留为
-# **冻结响应回放/兼容适配器**，只能由 `outline.with_legacy_request_protocol(...)` 显式进入。
-#
-# 本目录绝大多数历史用例断言的是**旧协议自身**的行为（守卫 / 能力盘点表 / 反馈文案 /
-# 应用器）——它们**隐含**依赖生产路由器按能力表挑出 ops/full_plan，那正是"按内容猜接口"
-# 的成因（复核实测 `KeyError: 'view'`）。这里把它们**显式**标成回放：测的东西不变，
-# 只是不再假装那是生产路由。真正走生产 v2 的用例标 `@pytest.mark.v2_request`。
-#
-# ⚠️ 这**不是**把生产路由改回旧协议：开关只在本 fixture 的作用域内有效，出作用域即
-# 恢复 v2（`test_old_protocols_only_via_the_explicit_replay_switch` 钉住这一点）。
+# Phase 2（2026-12-07）：旧重规划协议簇（ops / 受限 full_plan / 旧协议回放开关）随
+# `outline_parts/` 整体退役——`with_legacy_request_protocol` / `ROUTE_AUTO` 已不存在，
+# 旧协议回放 autouse fixture 随之删除（否则全目录 setup error）。
+# 保留 `v2_request` marker 注册：Phase 2 回归用例仍以它标记"走生产请求路径"。
 import pytest                                                      # noqa: E402
-
-from step01_script_gen import outline as _outline                  # noqa: E402
-
-
-@pytest.fixture(autouse=True)
-def _legacy_protocol_replay(request):
-    """默认按**旧协议回放**；标了 ``v2_request`` 的用例走生产路径."""
-    if request.node.get_closest_marker("v2_request") is not None:
-        yield
-        return
-    with _outline.with_legacy_request_protocol(_outline.ROUTE_AUTO):
-        yield
 
 
 def pytest_configure(config):
     config.addinivalue_line(
         "markers",
-        "v2_request: 该用例走**新请求**路径（生产路由恒为 v2，不受旧协议回放开关影响）")
+        "v2_request: 该用例走**新请求**路径（旧协议回放开关已随 Phase 2 退役）")
 
 
 def make_shot(

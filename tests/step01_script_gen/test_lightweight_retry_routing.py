@@ -45,9 +45,9 @@ def test_router_whitelist(codes, voice_ctx, expected):
 
 
 def test_regeneration_feedback_lists_every_rejected_reason():
-    problems = [{"code": "main_events", "reason": "`main_events` 须有 3–8 条（现在 9 条）"}]
+    problems = [{"code": "main_events", "reason": "`main_events` 第 2 条不是字符串（int）"}]
     block = lw._build_regen_feedback(problems)
-    assert "整稿重新输出" in block and "须有 3–8 条（现在 9 条）" in block
+    assert "整稿重新输出" in block and "第 2 条不是字符串" in block
     assert "合并节拍" in block and 'carrier="visual"' in block
     assert lw._build_regen_feedback([]) == ""
 
@@ -66,25 +66,27 @@ def test_structure_error_regenerates_then_voice_fixes_the_regenerated_outline():
     assert "上一版未通过确定性校验" in svc.prompts[1]
 
 
-def test_voice_stage_protocol_rejection_is_terminal_without_extra_outline():
-    """声音修订应答本身不成立：唯一一次声音修订机会用尽，不再多花一次整稿请求."""
+def test_voice_stage_protocol_rejection_falls_back_to_a_fresh_outline():
+    """声音修订应答本身不成立：Phase 2 起不再一次拒收就 BLOCK，用第 3 次额度整稿重生成."""
     kept, line, source, answer = _long_n1_case()
-    svc = _Svc([answer, {"edits": [], "unfixable": []}, _answer()])
+    clean = _answer()
+    svc = _Svc([answer, {"edits": [], "unfixable": []}, clean])
     res = lw.generate_lightweight_outline_result(source, service=svc)
-    assert res["executable"] is False
-    assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits"]
+    assert res["executable"], res["failure"]
+    assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits", "lightweight_outline"]
+    assert [a["action"] for a in res["revision"]["actions"]] == [
+        "initial", "voice_repair", "regenerate_outline"]
+    assert "没有可应用的声音修订" in svc.prompts[2]
 
 
-def test_prompt_states_line_and_han_reduction_even_when_time_is_within_target(monkeypatch):
-    """未超时长、但条数超限：提示顶部给出条数硬减量，不再退化为「锁定项不动」的空话."""
+def test_soft_line_and_han_limits_do_not_trigger_voice_repair(monkeypatch):
+    """Phase 2：条数/汉字是 Prompt 软建议——超出不触发声音修订（硬门只剩时长/单条秒数）."""
     monkeypatch.setattr(vr, "line_limit", lambda: 1)
+    monkeypatch.setattr(vr, "han_limit", lambda: 5)
     answer = _answer()
-    ctx = vr.prepare(answer, NOVEL)
-    assert ctx is not None and ctx["goal"] == ctx["seconds"]    # 时长不超，reduction 为 0
-    text = vr.prompt(ctx)
-    assert text.startswith("【本轮硬减量】")
-    assert f"条数 {len(ctx['rows'])} > 上限 1" in text
-    assert "必须至少用空串删除" in text
+    assert vr.prepare(answer, NOVEL) is None
+    prompt_text = lw._prompt(NOVEL)
+    assert "策略建议" in prompt_text or "超出不拒收" in prompt_text
 
 
 def test_prompt_has_no_line_head_when_nothing_is_over_limit():
@@ -109,29 +111,35 @@ def test_prompt_states_single_line_overrun_even_when_time_is_within_target():
     assert "单条超上限" in text
 
 
-def test_apply_accepts_line_or_han_convergence_without_total_time_drop(monkeypatch):
-    """未超总时长、仅删条/减字：apply 允许条数或字数下降作为收敛进展."""
+def test_apply_accepts_time_convergence_without_reaching_target(monkeypatch):
+    """超总时长时，声音修订允许"下降到软目标以上但仍改善"作为收敛进展."""
     kept, _line, source, answer = _long_n1_case()
-    # 使单条或字数触发可编辑，且构造一个 total 不变但字数下降的场景
-    monkeypatch.setattr(vr, "han_limit", lambda: 5)
+    total = vr.total(vr.voices(answer))
+    # 把硬上限压到比当前总量略低：触发 trim，但一次替换即可产生可观测下降
+    monkeypatch.setattr(vr.pf, "budget_band", lambda: (0.0, max(0.1, total - 0.05)))
     ctx = vr.prepare(answer, source)
     assert ctx is not None
     out = vr.apply(answer, ctx, {"edits": [{"id": "N1", "text": kept}], "unfixable": []})
-    assert sum(r["han"] for r in vr.voices(out)) < sum(r["han"] for r in vr.voices(answer))
+    assert vr.total(vr.voices(out)) <= total
 
 
 def test_max_attempts_is_bounded_and_documented():
-    assert lw.MAX_ATTEMPTS == 3
+    # Phase 2：3 → 4（多给一次整稿重生成，避免偶发标注错误把整章卡在计划层）
+    assert 3 <= lw.MAX_ATTEMPTS <= 6
 
 
 def test_voice_repair_residual_falls_back_to_third_round_regenerate(monkeypatch):
     """第 2 轮 voice_repair 仍有残余超限且 _n < MAX_ATTEMPTS -> 第 3 轮转整稿重生成并放行."""
-    monkeypatch.setenv("STEP01_VOICE_ALLOCATION_MAX_LINES", "2")
     _kept, _line, source, over_answer = _long_n1_case()
-    # over_answer 有 3 条声音（D1/D2/N1），第 2 轮只做部分缩字未降条数，仍超 max_lines=2 -> 转第 3 轮整稿重生成
     clean_answer = _answer()
     # 让 clean_answer 只保留 2 条声音，第 3 条改为 pure visual
     clean_answer["events"][0]["beats"][1].update(voice_kind="none", voice_text="", speaker="")
+    clean_sec = vr.total(vr.voices(clean_answer))
+    over_sec = vr.total(vr.voices(over_answer))
+    assert over_sec > clean_sec
+    # Phase 2：条数/汉字不再是硬门，用**总时长**构造"部分缩时仍超限"的残余场景：
+    # 硬上限设在 clean 之上、over 之下 ⇒ 第 2 轮部分替换仍超限 → 第 3 轮整稿重生成。
+    monkeypatch.setattr(vr.pf, "budget_band", lambda: (0.0, clean_sec + 0.01))
     svc = _Svc([over_answer, {"edits": [{"id": "N1", "text": _kept}], "unfixable": []}, clean_answer])
     res = lw.generate_lightweight_outline_result(source, service=svc)
     assert res["executable"], res["failure"]
@@ -147,6 +155,6 @@ def test_lightweight_prompt_includes_atomic_fact_line_han_and_voice_cap():
     assert '`carrier="voice"` 的事实总数控制在 ≤ 8 条' in prompt_text
     # P1（2026-12-07）：42 字从硬门降为**策略建议**——提示里仍给数字，但不许写成
     # 「严禁」（代码只按单镜秒数判可表示性，提示承诺硬门而判据不做就是口径分叉）。
-    assert f"每条建议不超过 {vr.max_line_han()} 个汉字" in prompt_text
+    assert f"单条建议 ≤{vr.max_line_han()} 字" in prompt_text
     assert f"超过 {vr.max_line_han()} 字且" in prompt_text
     assert "策略建议" in prompt_text

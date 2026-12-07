@@ -352,33 +352,8 @@ def _minimal_adapted(monkeypatch):
     return plan, entries
 
 
-def test_full_acceptance_with_adapted_record(monkeypatch):
-    from step01_script_gen import outline as o
-    from tests.step01_script_gen import p3_entry_fixtures as fx
-    plan, _ = _minimal_adapted(monkeypatch)
-    assert [x["code"] for x in o.plan_acceptance_problems(plan, NOVEL)] == \
-        ["verify_record_missing"]
-    view, problems = pc.view_from_plan(plan)
-    assert problems == []
-    record = fx.record_for(view, cv.plan_digest_of(plan), novel=NOVEL)
-    plan["plan_verification"] = record
-    assert o.plan_acceptance_problems(plan, NOVEL) == []
 
 
-def test_old_record_rejected_after_broadcast_change(monkeypatch):
-    from step01_script_gen import outline as o
-    from tests.step01_script_gen import p3_entry_fixtures as fx
-    plan, entries = _minimal_adapted(monkeypatch)
-    view, problems = pc.view_from_plan(plan)
-    assert problems == []
-    record = fx.record_for(view, cv.plan_digest_of(plan), novel=NOVEL)
-    plan["plan_verification"] = record
-    # 新文本 + 新批准；旧核验记录保留。
-    entries = copy.deepcopy(entries)
-    entries[0]["text"] = "甲说：快走。"
-    _reapprove(plan, entries)
-    codes = [x["code"] for x in o.plan_acceptance_problems(plan, NOVEL)]
-    assert "verify_digest_mismatch" in codes
 
 
 def test_prompt_contract_uses_broadcast(monkeypatch):
@@ -464,15 +439,6 @@ def test_plan_identity_tracks_adaptation(monkeypatch):
     assert pf.plan_identity(plan) != pid1
 
 
-def test_verification_prompt_uses_broadcast_echo(monkeypatch):
-    from step01_script_gen import content_verify as cverify
-    plan = _adapted(monkeypatch)
-    view, problems = pc.view_from_plan(plan)
-    assert problems == []
-    prompt = cverify.build_verification_prompt(view, novel_text=NOVEL)
-    assert "甲说：走吧。" in prompt
-    assert "已批准改编" in prompt
-    assert "`echo_text` 填这条的**播出文本**" in prompt
 
 
 def test_view_does_not_mutate_plan(monkeypatch):
@@ -513,19 +479,6 @@ def test_plain_plan_readers_reuse_legacy_normalization():
         [e["text"] for e in expected_n]
 
 
-def test_roundtrip_reacceptance(monkeypatch):
-    from step01_script_gen import outline as o
-    from tests.step01_script_gen import p3_entry_fixtures as fx
-    plan, _ = _minimal_adapted(monkeypatch)
-    view, problems = pc.view_from_plan(plan)
-    assert problems == []
-    back = pc.plan_from_view(view)
-    assert va.adaptation_problems(back, NOVEL) == []
-    view2, problems2 = pc.view_from_plan(back)
-    assert problems2 == []
-    record = fx.record_for(view2, cv.plan_digest_of(back), novel=NOVEL)
-    back["plan_verification"] = record
-    assert o.plan_acceptance_problems(back, NOVEL) == []
 
 
 def test_production_consumers_have_no_base_reader_calls():

@@ -163,74 +163,7 @@ def _run(monkeypatch, plan, payloads):
     return o.generate_outline_result(_SRC, cache_path=None), _svc
 
 
-def test_p2_a_no_change_round_carries_the_five_attribution_evidence_items(
-        monkeypatch, ledger, tmp_path):
-    """`no_change` 的轮次档必须带：修法可表达性 / 请求信息 / 原始响应 / 应用结果 / 残余问题."""
-    _orphan = _plan(narration_lines=[{"text": _LINE2, "source": _LINE2, "fact_refs": []}],
-                    shot_beats=[_beat("甲板上有风", "台词1", _LINE), _beat("乙", "画面", _LINE),
-                                _beat("丙", "画面", _LINE)])
-    # 模型回一份**合法但与原状一致**的声明（回填原声明 ⇒ 应用后计划没变）
-    _same = {"narration_lines": [{"text": _LINE2, "source": _LINE2, "fact_refs": []}],
-             "fact_carriers": [{"index": 1, "beat": 1, "mode": "台词1"}]}
-    _r, _svc = _run(monkeypatch, _orphan,
-                    [json.dumps(_orphan, ensure_ascii=False),
-                     json.dumps(_same, ensure_ascii=False)] * 2)
-    assert _r["executable"] is False
-    _rec = _rounds(tmp_path)[0]
-    assert _rec["kind"] == "no_change", _rec
-    _ev = _rec["evidence"]
-    # 逐项断言（能力表新增了 `needs_view` 字段；整字典相等说不出是哪一项变了）
-    assert _ev["fix_capability"]["expressible"] is True, _ev
-    assert _ev["fix_capability"]["inexpressible"] == [], _ev
-    assert _ev["fix_capability"]["undeclared"] == [], _ev
-    assert _ev["request"]["problems"] == len(_rec["problems_in"]), _ev
-    assert _ev["request"]["expanded"] + _ev["request"]["unexpanded"] == _ev["request"]["problems"]
-    assert _ev["response"]["shape"] == "ops" and _ev["response"]["keys"], _ev
-    assert _ev["applied"] is False, "回填原声明 ⇒ 应用器判出'没有改动'"
-    assert _ev["route"] == "ops", _ev
-    assert _rec["problems_out"] is None or isinstance(_rec["problems_out"], list), _rec
 
 
-def test_p2b_an_empty_response_and_a_replayed_declaration_are_distinguishable(
-        monkeypatch, ledger, tmp_path):
-    """两种"没变"必须分得清：**空操作**（什么都没回）vs **回填原声明**（回了但结果一致）.
-
-    两次运行分开跑（`no_change` 是计划层终局，一轮就停），各留各的轮次档。
-    """
-    _orphan = _plan(narration_lines=[{"text": _LINE2, "source": _LINE2, "fact_refs": []}],
-                    shot_beats=[_beat("甲板上有风", "台词1", _LINE), _beat("乙", "画面", _LINE),
-                                _beat("丙", "画面", _LINE)])
-
-    def _one(sub, payload):
-        _dir = tmp_path / sub
-        cl.set_ledger_path(_dir / "step01_calls.jsonl")
-        _run(monkeypatch, _orphan,
-             [json.dumps(_orphan, ensure_ascii=False),
-              json.dumps(payload, ensure_ascii=False)] * 2)
-        _recs = [json.loads(x) for x in
-                 (_dir / "step01_replan_rounds.jsonl").read_text(encoding="utf-8").splitlines()
-                 if x.strip() and '"first_version"' not in x]
-        assert _recs and _recs[0]["kind"] == "no_change", _recs
-        return _recs[0]["evidence"]
-
-    _empty_ev = _one("a", {"dialogue_ops": [], "beat_ops": []})
-    _declared_ev = _one("b", {"narration_lines": [{"text": _LINE2, "source": _LINE2,
-                                                   "fact_refs": []}],
-                              "fact_carriers": [{"index": 1, "beat": 1, "mode": "台词1"}]})
-    assert _empty_ev["response"]["shape"] == _declared_ev["response"]["shape"] == "ops"
-    # **这就是两种"没变"的区别**：空操作（各键计数为 0）vs 回填了完整声明
-    assert set(_empty_ev["response"]["keys"]) == {"dialogue_ops", "beat_ops"}         and all(v == 0 for v in _empty_ev["response"]["keys"].values()), _empty_ev
-    assert "narration_lines" in _declared_ev["response"]["keys"]         and "fact_carriers" in _declared_ev["response"]["keys"], _declared_ev
-    assert _empty_ev["applied"] is False and _declared_ev["applied"] is False,         (_empty_ev, _declared_ev)
 
 
-def test_p2c_an_inexpressible_fix_is_recorded_as_such(monkeypatch, ledger, tmp_path):
-    """修法**不可表达**时，这条事实必须留在归因证据里（不许拿它冒充模型意图）."""
-    _empty_dlg = _plan(dialogue_lines=[])
-    _r, _svc = _run(monkeypatch, _empty_dlg,
-                    [json.dumps(_empty_dlg, ensure_ascii=False),
-                     "不是 JSON"] * 2)
-    _ev = _rounds(tmp_path)[0]["evidence"]
-    assert _ev["fix_capability"]["expressible"] is False, _ev
-    assert "plan_no_dialogue_lines" in _ev["fix_capability"]["inexpressible"], _ev
-    assert _ev["route"] == "full_plan", _ev

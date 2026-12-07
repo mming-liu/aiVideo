@@ -75,14 +75,14 @@ def two_chapters(tmp_path, monkeypatch):
 def test_prior_handoff_revision_frozen_at_read_time(two_chapters, monkeypatch):
     """消费 rev_v1 后前章被重跑成 rev_v2：commit 仍须记录 rev_v1，并检出 stale."""
     import step01_script_gen.main as m
-    import step01_script_gen.unified_plan as up
+    import step01_script_gen.lightweight_plan as lp
     from shared.publish_txn import check_stale_prior_handoff
     from step01_script_gen.concurrent_extract import extract_all_concurrent
     from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
 
     root, ch1, ch2 = two_chapters
     # 大纲生成用桩：本用例只关心"读取交接那一刻"的冻结值
-    monkeypatch.setattr(up, "generate_unified_outline_result",
+    monkeypatch.setattr(lp, "generate_lightweight_outline_result",
                         lambda *a, **k: {"executable": False, "plan": None})
     pre = extract_all_concurrent(
         "原文", None, None, enable_characters=False,

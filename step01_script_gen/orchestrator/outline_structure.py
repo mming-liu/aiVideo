@@ -1,30 +1,62 @@
 # -*- coding: utf-8 -*-
-"""S09: `step01_script_gen.outline` 的 outline_structure 职责（2026-11-28 拆分）.
+"""Step01 规划层结构校验与计划验收的唯一实现（Phase 2 收拢）.
 
-父模块保留生成/修订编排、提示常量和缓存提交；本模块只放结构校验、
-ops 应用与修订反馈。父模块当前值在调用点经 `_pv`/`_pc` 读取，
-导入期不导入 orchestrator 或父模块。
+Phase 2（2026-12-07）：规划层收敛为单一 `lightweight_plan` 主线——
+- `outline_parts/` 的生成/修订/重规划分支退役，本模块承接仍被生产链路消费的
+  `_parse_outline_json` / `_outline_max_tokens` / `_validate_outline` /
+  `outline_structure_problems` / `plan_acceptance_problems` / `outline_to_anchor` /
+  `presentation_mode`；
+- 规划层不做独立 LLM 内容核验（`content_verify` 退役），`plan_verification` /
+  `verification_rejected` 记录不再参与验收；
+- `_pv`/`_pc` 保留为门面中介名（`step01_script_gen.outline` 是测试 patch 锚点），
+  导入期不导入 orchestrator 或父模块。
 """
 from __future__ import annotations
 
-from shared.config import (DURATION_MIN_SEC, DURATION_MAX_SEC)
+from shared.config import (DURATION_MIN_SEC, DURATION_MAX_SEC,
+                           DURATION_TARGET_MIN_SEC, DURATION_TARGET_MAX_SEC)
 import copy
 import json
 import os
 import re
-from _text_gen.deepseek_schema import OUTLINE_SCHEMA
 from shared.presentation_contract import (plan_mode)
 
 _PARENT = "step01_script_gen.outline"
+#: 呈现模式配置名（原 `outline_entry.PRESENTATION_MODE_ENV`，Phase 2 收拢）。
+PRESENTATION_MODE_ENV = "STEP01_PRESENTATION_MODE"
+
+#: 元素位置被其他字段按序号引用的列表（原 `outline_entry._POSITIONAL_*`）。
+_POSITIONAL_FIELDS = (("shot_beats", "B"), ("dialogue_lines", "D"),
+                      ("required_facts", "F"))
+_POSITIONAL_NAMES = tuple(_f for _f, _ in _POSITIONAL_FIELDS)
+#: 「30s」「30秒」「30 s」（原 `outline_entry._BUDGET_NUM_RE`）。
+_BUDGET_NUM_RE = re.compile(r"(\d+(?:\.\d+)?)(\s*[sS秒])")
+#: 目标时长带（与 prompts.py「总时长合同」同源；原 `outline_entry._TARGET_*`）。
+_TARGET_MIN_SEC = DURATION_TARGET_MIN_SEC
+_TARGET_MAX_SEC = DURATION_TARGET_MAX_SEC
+#: 句子切分正则（`_sentence_alternatives` 与重选提示共用一份）。
+_SENTENCE_RE = re.compile(r"[^。！？!?…]+[。！？!?…]+|[^。！？!?…]+$")
 
 
 def _pv(name):
+    """取门面中介名：**本地定义优先**（Phase 2 收拢后常量/函数已在本模块），
+    其余按父模块（`step01_script_gen.outline`）解析。"""
+    if name in globals():
+        return globals()[name]
     import importlib
     return getattr(importlib.import_module(_PARENT), name)
 
 
 def _pc(name):
-    return _pv(name)
+    """门面中介**函数**：一律经父模块解析——测试对 `outline.X` 的打桩必须生效。"""
+    import importlib
+    return getattr(importlib.import_module(_PARENT), name)
+
+
+def _brief_value(value, limit: int = 60) -> str:
+    """非法元素的**短摘要**（诊断与回灌提示用；不落整份对象）."""
+    _s = repr(value)
+    return _s if len(_s) <= limit else _s[:limit] + "…"
 
 
 def _outline_max_tokens() -> int:
@@ -54,20 +86,14 @@ def _parse_outline_json(raw: str) -> dict | None:
 
 def _with_protocol_fields(records) -> list:
     """把问题记录收成**协议字段**：`code / kind / index / uid / path / reason / basis /
-    fix / capability / limits`.
+    fix / limits`.
 
     生产者各写各的时容易漏字段；这里只做**归一与缺省**，**不从文本里恢复任何身份**
     （缺编号就是 `None`，不用 0 或猜出来的数字占位）。`detail` 作为兼容别名一并保留
     （旧消费者/日志还在读它），内容是同一份 `reason`。
 
-    R3（`docs/aiVideo-step01-planning-closure-2026-10-04.md`）要求记录**自带身份与修法
-    能力**，报告层不得从文案再猜：
-
     - `uid`：实体的**稳定身份**（`b03`/`d01`/`n02`/`f04`/`c01`…）。`index` 是**当前
       版本的展示编号**，两者不是一回事——只在文案里写 `B3` 时，版本一变就再也对不上。
-    - `capability`：这条问题**需要哪种修改能力**（`ops` / `content` / `plan_field`），
-      由盘点表按 `code` 正面查；未登记留空并由 `_fix_capability` 判 `undeclared`
-      （fail-closed）。**在这里补写而不是在反馈层查**：请求、日志、诊断读的是同一份。
     - `limits`：适用限制（例如预算实际值）——有就带，没有就是 `{}`，不编造。
     """
     _out = []
@@ -79,20 +105,13 @@ def _with_protocol_fields(records) -> list:
         _x.setdefault("reason", str(_x.get("detail") or ""))
         _x.setdefault("detail", _x["reason"])
         _x.setdefault("basis", "")
-        #: `fix` = 这条问题**需要哪种修法**（`""` = 操作协议可表达；
-        #: `"reselect_dialogue"` = 必须新增/删除台词条目，操作协议表达不了）——
-        #: 由生产者给；修订分流按它决定走操作式还是受约束的完整计划修订
+        #: `fix` = 这条问题**需要哪种修法**（诊断/反馈兼容字段；Phase 2 已无操作式修订分流）
         _x.setdefault("fix", "")
         _x.setdefault("code", "unspecified")
         #: **实体稳定身份**：生产者给了就用；没给时**不猜**（留空），
         #: 由 `_index_to_uid()` 在**编号域明确**的调用点补（见 `plan_acceptance_problems`）
         _x.setdefault("uid", "")
         _x.setdefault("limits", {})
-        if not _x.get("capability"):
-            _cap = _pv("PLAN_FIX_CAPABILITY").get(str(_x.get("code") or ""))
-            if _x.get("fix"):
-                _cap = _pv("_FIX_MARK_TO_CAPABILITY").get(str(_x["fix"]), _cap)
-            _x["capability"] = (_cap[0] if _cap else "")
         _out.append(_x)
     return _out
 
@@ -105,9 +124,9 @@ def outline_structure_problems(plan) -> list:
 
     规则来源（逐条对应 `_validate_outline` 的检查项）：
 
-    - `main_events`：必须是列表、3–8 条、逐项非空字符串（"C2 修复 08-11"第 1 条；
-      2026-12-07 上限 6 → 8：4847 字长章自然有 7–8 个事件节点，旧上限导致第 1 章
-      3 次规划里 2 次因条数白打回，下限仍守 3 不放松）；
+    - `main_events`：必须是列表、逐项非空字符串（类型/引用判据保留）；
+      **条数只作 Prompt 软建议**（Phase 2：3–8 条不再一票否决——第 1 章实跑实测
+      长章自然 7–8 个事件节点，旧上限导致多次规划白白打回）。
     - `climax`：非空（"C2 修复 08-11"第 2 条）；
     - `required_facts` / `causal_chain` / `shot_beats`：非空；其中**编号字段**不许有非法项
       （`_reject_malformed_numbered_items` 的口径——删项会移动 B/D/F 编号）；
@@ -159,13 +178,9 @@ def outline_structure_problems(plan) -> list:
         # 这个条数同时给覆盖检查用（复核第 39 轮：两处口径必须一致）。
         _n_events = len([_e for _e in _events
                          if isinstance(_e, str) and (_indexed or _e.strip())])
-        _bad_item = any(x["code"] == "structure_events_item_type" for x in _out)
-        if _n_events and not 3 <= _n_events <= 8:
-            _rec("structure_events_count", "plan", None, "main_events",
-                 "`main_events` 须有 3–8 条（现在 %d 条）" % _n_events)
-        elif _n_events == 0 and not _bad_item:
-            _rec("structure_events_count", "plan", None, "main_events",
-                 "`main_events` 为空")
+        # Phase 2（2026-12-07）：`main_events` 条数（3–8）降为 **Prompt 软建议**，
+        # 不再在这里产生拒收记录。类型/空项/可引用性判据保留（结构无法安全遍历时
+        # 必须先短路），覆盖检查仍在下方按 `_n_events` 判。
 
     _climax = plan.get("climax")
     if _climax is not None and not isinstance(_climax, str):
@@ -387,25 +402,8 @@ def plan_acceptance_problems(plan, novel_text: str = "") -> list:
             continue
         if not (_rec.get("limits") or {}):
             _rec["limits"] = _budget_limits(plan, _rep, _rec, novel_text=novel_text)
-    # T2：失败核验记录**不挂** `plan_verification`（它不是合法记录），但也不能因此
-    # 把失败原因吞成 `verify_record_missing`——候选上另存 `verification_rejected`，
-    # 验收继续按它的 code fail-closed（调用方据此停在 verification_failed，不重规划）。
-    _rejected_ver = plan.get("verification_rejected")
-    _valid_ver = plan.get("plan_verification")
-    if (isinstance(_rejected_ver, dict)
-            and str(_rejected_ver.get("code") or "").strip()
-            and not (isinstance(_valid_ver, dict)
-                     and str(_valid_ver.get("status") or "") == "ok")):
-        _out = [_r for _r in _out if _r.get("code") != "verify_record_missing"]
-        _why = str(_rejected_ver.get("error") or "").strip()
-        _out.append({
-            "code": str(_rejected_ver.get("code")),
-            "kind": "verification", "index": None, "path": "plan_verification",
-            "reason": "核验未成功完成（status=%s）：%s"
-                      % (_rejected_ver.get("status") or "?", _why[:240] or "（无说明）"),
-            "detail": _why,
-            "basis": "核验失败记录不当作内容可接受；失败记录只作诊断，不挂成合法核验记录",
-        })
+    # Phase 2（2026-12-07）：规划层独立 LLM 内容核验已退役，`plan_verification` /
+    # `verification_rejected` 不再是验收输入——语义覆盖核查统一留给终审。
     return _with_protocol_fields(_out)
 
 def _split_acceptance_records(plan) -> list:
@@ -418,7 +416,7 @@ def _split_acceptance_records(plan) -> list:
         return []
     if not isinstance(_view, dict) or _err:
         return []
-    _rec = plan.get("plan_verification") if isinstance(plan, dict) else None
+    _rec = None  # Phase 2：内容核验记录已退役（拆分状态只按确定性账本判）
     return _fs.split_acceptance_problems(_view, _rec)
 
 def _sentence_alternatives(text, novel_text, *, cap_sec=12.0, limit=3) -> list:
@@ -430,11 +428,9 @@ def _sentence_alternatives(text, novel_text, *, cap_sec=12.0, limit=3) -> list:
     """
     import re as _re
     from step01_script_gen.plan_feasibility import _estimate_duration
-    global _SENTENCE_RE
-    if _pv("_SENTENCE_RE") is None:
-        _SENTENCE_RE = _re.compile(r"[^。！？!?…]+[。！？!?…]+|[^。！？!?…]+$")
-        import importlib as _importlib
-        setattr(_importlib.import_module(_PARENT), "_SENTENCE_RE", _SENTENCE_RE)
+    _sent_re = _SENTENCE_RE
+    if _sent_re is None:
+        _sent_re = _re.compile(r"[^。！？!?…]+[。！？!?…]+|[^。！？!?…]+$")
     target = str(text or "").strip()
     if not target or not novel_text:
         return []
@@ -452,7 +448,7 @@ def _sentence_alternatives(text, novel_text, *, cap_sec=12.0, limit=3) -> list:
         return best
 
     out = []
-    for m in _pv("_SENTENCE_RE").finditer(novel_text):
+    for m in _sent_re.finditer(novel_text):
         cand = m.group(0).strip()
         if not cand or cand == target or len(cand) > len(target) * 2:
             continue
@@ -790,243 +786,6 @@ def _reject_malformed_numbered_items(outline: dict, field: str, tag: str) -> boo
     """
     return _malformed_numbered_item(outline, field, tag) is not None
 
-def normalize_hybrid_plan(plan):
-    """旧形状的计划 + `screen_cards` → **版本 6** 的新模式计划（`returns (plan, problems)`）.
-
-    这是**生产者侧的规范化**，不是语义判断：它只把"事实由谁承载"从 `｜承载：…` 文案搬到
-    `presentation.fact_bindings` 这一份权威关系上，并按 `screen_cards[].beat` 把卡片接进
-    承载集合（**画面与卡片联合承载**——卡片说的是镜头里看不出的那部分）。
-
-    规范化**不改**正文、证据、条数、事件与台词；`narration_lines` **不清空**（新模式用了
-    旁白就该被模式合同拒收，不能悄悄丢掉模型给的内容）。
-
-    **稳定身份随块保存**（`fact_uids` / `beat_uids` / `dialogue_uids` / `narration_uids`）：
-    不保存的话，投影读回时身份会被按数组位置重新编号——"只在内存里稳定"等于不稳定。
-
-    **事件归属只搬不编**：`beat_events` 取自模型显式给出的 `beat_events`（`main_events`
-    序号，逐节拍一个数组）。没给就标 `event_binding=unknown`，由验收链按"未声明"报出来
-    ——**不按位置一对一编一份**，那会把"仓库外景"登记成"周明辞职"而检查照样通过。
-    """
-    from shared.presentation_contract import (KIND_CARD, KIND_VISUAL, MODE_HYBRID,
-                                              PLAN_CONTRACT_VERSION_HYBRID,
-                                              PRESENTATION_SCHEMA, _carrier_decl, _ref_out,
-                                              _split_decls, card_declaration_problems,
-                                              carrier_ref_from_decl, view_from_plan)
-    if not isinstance(plan, dict) or not plan:
-        return None, [{"code": "plan_missing", "kind": "plan", "index": None, "path": "plan",
-                       "reason": "计划缺失或不是对象", "detail": "计划缺失或不是对象"}]
-    # **结构判据与首版入口同源**（复核 2026-10-07：「首版入口与直接规范化入口共用判据」）：
-    # 本函数按**位置**读 `shot_beats` / `dialogue_lines` / `main_events` / `required_facts`
-    # ——旧写法 `[str(b) for b in (... or [])]` 在这些字段不是数组（`=5`）时抛
-    # `TypeError`、是字符串时又逐字符遍历，还是"转换把违约吃掉"（与卡片同一根因）。
-    # 先跑那一份**纯诊断**结构判据，不为空就原样吐出记录（调用方按结构化拒收处理）。
-    _struct = _pc("outline_structure_problems")(plan)
-    if _struct:
-        return None, _struct
-    _out = json.loads(json.dumps(plan, ensure_ascii=False, default=str))
-    _beats = [str(b) for b in (_out.get("shot_beats") or [])]
-    _lines = [str(x) for x in (_out.get("dialogue_lines") or [])]
-    _events = [str(e) for e in (_out.get("main_events") or [])]
-    _beat_uids = ["b%02d" % _i for _i in range(1, len(_beats) + 1)]
-    _dial_uids = ["d%02d" % _i for _i in range(1, len(_lines) + 1)]
-    _problems: list = []
-
-    # ---- 卡片：**先过准入，再做编号与形状转换** ----
-    # 复核 2026-10-07 P1：旧写法 `enumerate(_out.get("screen_cards") or [], 1)` 在
-    # `screen_cards=1` 时抛 `TypeError`（首版入口**崩在半路**，不是"拒收"）、
-    # `str(...)` 把 `text=123` 洗成合法字符串、列表推导把坏 `source_spans` 成员筛掉
-    # ——三种都是"转换把违约吃掉了"。顺序固定为：**容器 → 成员与字段类型 → 编号范围
-    # → 转换**；非法一律带**原字段路径 + 原值**记问题（字段判据在
-    # `card_declaration_problems`，与视图实体合同同一份口径）。首版入口与直接规范化
-    # 入口调的是**同一个函数**，判据只有这一份。
-    _cards_raw = _out.get("screen_cards")
-    if _cards_raw is not None and not isinstance(_cards_raw, list):
-        _problems.append({"code": "presentation_cards_type", "kind": "card",
-                          "index": None, "path": "screen_cards", "value": _cards_raw,
-                          "reason": "`screen_cards` 必须是**数组**（当前是 %s）"
-                                    "——不按空表兜底、不按字符/键遍历"
-                                    % type(_cards_raw).__name__,
-                          "detail": "卡片容器不是数组"})
-        _cards_raw = []
-    _cards: list = []
-    _by_beat: dict = {}
-    for _i, _c in enumerate(_cards_raw or [], 1):
-        _where = "screen_cards[%d]" % (_i - 1)
-        _cp = card_declaration_problems(_c, _where, _i)
-        if _cp:
-            _problems.extend(_cp)
-            continue
-        # ⚠️ **转换前校验原始类型与范围**（复核 2026-10-06 二轮 P1）：旧写法 `int(_b)`
-        # 会把 `1.9` **截成 1**、把 `True` 当成 1、把 `"2"` 也收下——静默改掉的是
-        # "这张卡挂在哪条节拍上"。只接受**整数**（`bool` 是 `int` 的子类，要单独挡掉）。
-        _b = _c.get("beat")
-        if _b is None:
-            _problems.append({"code": "presentation_card_beat_missing", "kind": "card",
-                              "index": _i, "path": "%s.beat" % _where, "value": _b,
-                              "reason": "卡片没有给承载节拍 `beat`——必须显式写它挂在哪条"
-                                        "节拍上（不按位置补、不按卡片顺序猜）",
-                              "detail": "卡片的承载节拍缺失"})
-            continue
-        if not 1 <= _b <= len(_beats):
-            _problems.append({"code": "presentation_card_beat_missing", "kind": "card",
-                              "index": _i, "path": "%s.beat" % _where, "value": _b,
-                              "reason": "卡片的承载节拍 B%d 不存在（计划共 %d 条节拍）"
-                                        % (_b, len(_beats)),
-                              "detail": "卡片的承载节拍不合法"})
-            continue
-        _cid = "c%02d" % _i
-        # **类型已在准入里核过**，这里**不再 `str(...)`**：`text=123` 不该被洗成
-        # 字符串，`template={"a":1}` 更不该变成一段对象字面量。
-        _item = {"card_id": _cid, "beat_uid": _beat_uids[_b - 1],
-                 "template": _c.get("template") or "background",
-                 "text": _c.get("text") or "",
-                 "placement": _c.get("placement") or "info_panel",
-                 "anchor": _c.get("anchor") or "beat_start"}
-        _spans = _c.get("source_spans")
-        if _spans:
-            _item["source_spans"] = [dict(x) for x in _spans]
-        _cards.append(_item)
-        _by_beat.setdefault(_beat_uids[_b - 1], []).append(_cid)
-    if _problems:
-        return None, _problems
-
-    # ---- 承载关系：读**旧形状的权威**（`｜承载：Bn/…`），再挂上该节拍的卡片 ----
-    _view, _vp = view_from_plan(_out, mode="legacy_audio")
-    if _view is None:
-        return None, [dict(x, path=x.get("path") or "required_facts") for x in _vp]
-    # ⚠️ **用共用词表 + 实际卡片表解析**（复核 2026-10-06 二轮 P1）：旧写法读的是
-    # `view_from_plan(mode="legacy_audio")` 的结果，而**旧模式没有卡片表**——首版写的
-    # `｜承载：B1/文字卡1` 在那里解析不出，四条事实因此**零载体**（核验只好报"没有载体"）。
-    # 现在按 hybrid 自己的卡片表解析，解析不出就**保留 `raw` + 原因**（不丢原貌）。
-    _bindings: list = []
-    _frozen = _view.get("frozen_facts") or []
-    # 共用解析器要的是**带 uid 的实体表**（与视图里的形状一致）
-    _beats_v = [{"uid": _u} for _u in _beat_uids]
-    _units_d = [{"uid": _u} for _u in _dial_uids]
-    _facts_txt = [str(f) for f in (_out.get("required_facts") or [])]
-    for _fi, _f in enumerate(_frozen, 1):
-        _decl = _carrier_decl(_facts_txt[_fi - 1]) if _fi - 1 < len(_facts_txt) else ""
-        _r = carrier_ref_from_decl(_decl, beats=_beats_v, dialogue=_units_d,
-                                   narration=(), cards=_cards)
-        _car = []
-        if _r:
-            _car.append(_ref_out({k: v for k, v in _r.items() if k != "reason"}))
-            _k, _u = str(_r.get("kind")), str(_r.get("uid") or "")
-            if _k == KIND_VISUAL:
-                # **联合承载**：该节拍上的卡片一起承载这条事实（卡片写的是镜头里看不出的
-                # 那部分）。同一节拍绑多张卡时全部登记——多张卡各自表达不同侧面是正当的。
-                for _cid in _by_beat.get(_u, []):
-                    _car.append(_ref_out({"kind": "screen_card", "uid": _cid}))
-            elif _k == KIND_CARD:
-                # 反向同一条契约（提示块原话：「卡片挂在画面节拍上时，这条事实就是
-                # **画面与卡片联合承载**」）：卡片自己带节拍，把那条节拍的画面一并登记。
-                _beat_of = next((c["beat_uid"] for c in _cards
-                                 if str(c["card_id"]) == _u), "")
-                if _beat_of:
-                    _car.append(_ref_out({"kind": "visual", "uid": _beat_of}))
-        _bindings.append({"fact_uid": str(_f.get("uid")), "carriers": _car})
-
-    # ---- 事件归属：**只搬模型显式给的那份**，且**转换前先校验原始类型与范围** ----
-    # ⚠️ 复核 2026-10-06 二轮 P1：旧写法 `_idx = _row if isinstance(_row, list) else []`
-    # 把 `beat_events=[1,1,1,2,3,4]`（**扁平表**，不是数组的数组）**无告警**转成六个空数组；
-    # `isinstance(True, int)` 让布尔编号当整数；浮点编号被 `isinstance(x, int)` 静默过滤。
-    # 三种都是"转换把违约吃掉了"。现在的规矩：**先检查原值，合法才转换**；不合法就带
-    # **原字段路径 + 原值**报出来，由调用方按结构化拒收处理。
-    _be_raw = _out.get("beat_events")
-    _beat_events = []
-    _declared = False
-    if _be_raw is not None:
-        if not isinstance(_be_raw, list) or len(_be_raw) != len(_beats):
-            _problems.append({
-                "code": "presentation_beat_events_shape", "kind": "plan", "index": None,
-                "path": "beat_events", "value": _be_raw,
-                "reason": "`beat_events` 必须是**与节拍等长**的数组的数组"
-                          "（现在是 %s / 节拍 %d 条）——不补空、不按位置猜"
-                          % ("非数组" if not isinstance(_be_raw, list)
-                             else "%d 项" % len(_be_raw), len(_beats)),
-                "detail": "事件归属表形状不合法"})
-        else:
-            _be_ok = True
-            for _i, _row in enumerate(_be_raw, 1):
-                if not isinstance(_row, list):
-                    _problems.append({
-                        "code": "presentation_beat_events_item", "kind": "beat",
-                        "index": _i, "path": "beat_events[%d]" % (_i - 1), "value": _row,
-                        "reason": "`beat_events[%d]` 必须是**数组**（现在是 %r：%s）"
-                                  "——扁平表不等于「每条节拍各一个数组」"
-                                  % (_i - 1, _row, type(_row).__name__),
-                        "detail": "事件归属行不是数组"})
-                    _be_ok = False
-                    continue
-                for _x in _row:
-                    _bad_x = (isinstance(_x, bool) or not isinstance(_x, int)
-                              or not 1 <= _x <= len(_events))
-                    if _bad_x:
-                        _problems.append({
-                            "code": "presentation_beat_events_index", "kind": "beat",
-                            "index": _i, "path": "beat_events[%d]" % (_i - 1),
-                            "value": _x,
-                            "reason": "`beat_events[%d]` 里的 %r 不是合法的事件序号"
-                                      "（要 1..%d 的**整数**；布尔、浮点、字符串都"
-                                      "不转换）" % (_i - 1, _x, len(_events)),
-                            "detail": "事件归属序号不合法"})
-                        _be_ok = False
-            if _be_ok:
-                _declared = True
-                _beat_events = [[_events[_x - 1] for _x in _row] for _row in _be_raw]
-
-    # 事件归属的形状/序号违约 ⇒ **整份规范化不产出**（结构化拒收，不交半成品）
-    if _problems:
-        return None, _problems
-
-    _hb = _view.get("hook_bindings") or {}
-    # ⚠️ `hook_carrier` 的**转换前类型判据不在这里**（复核 2026-10-07 三轮 ②）：
-    # 上面的 `view_from_plan(_out, mode="legacy_audio")` 已经按**读盘共用判据**核过
-    # （`view_hook_carrier_type`，带原值）——`=5` 那种计划根本走不到这里。
-    # 判据只有一处，这里不再手写第二份。
-    _hc_raw = _out.get("hook_carrier")
-    # 钩子承载声明**也用同一份词表 + 实际卡片表**重解析（旧模式那条路上同样没有卡片表）
-    _hook_carriers = []
-    for _hd in _split_decls(str(_hc_raw or "")):
-        _hr = carrier_ref_from_decl(_hd, beats=_beats_v, dialogue=_units_d,
-                                    narration=(), cards=_cards)
-        if _hr:
-            _hook_carriers.append(_ref_out({k: v for k, v in _hr.items()
-                                            if k != "reason"}))
-    _pres_block = {
-        "schema": PRESENTATION_SCHEMA, "mode": MODE_HYBRID,
-        "fact_uids": [str(f.get("uid")) for f in (_view.get("frozen_facts") or [])],
-        "beat_uids": _beat_uids,
-        "dialogue_uids": _dial_uids,
-        "narration_uids": [],
-        "screen_cards": _cards,
-        "fact_bindings": _bindings,
-        "hook_bindings": {
-            "spoken_uids": [str(x) for x in (_hb.get("spoken_uids") or [])],
-            "carriers": _hook_carriers},
-    }
-    # ⚠️ **没声明就整块不写**（复核 2026-10-06 第十二轮 ①）：旧写法无条件写
-    # `"beat_events": []`，源计划**没有**这个字段时写出来的是一个**长度不符的空表**
-    # ——「没有声明过」被悄悄改成了「给了一张不合法的表」。读盘按新口径把后者**拒读**
-    # （"表已给出却失配"不重新编号、不按未知兜底），于是两份计划本来只差一个"没写"，
-    # 却一份读得出来、一份读不出来。两种状态必须分开：
-    #   缺席 ⇒ `event_binding="unknown"`（既有语义，由验收链按"未声明"报出来）；
-    #   给了但长度不符 ⇒ 读取准入拒收。
-    if _declared:
-        _pres_block["beat_events"] = _beat_events
-    _out["presentation"] = _pres_block
-    _out["plan_contract_version"] = PLAN_CONTRACT_VERSION_HYBRID
-    _out.pop("screen_cards", None)          # 内容搬进 presentation（不再留第二份）
-    _out.pop("beat_events", None)
-    return _out, []
-
-def normalize_plan_for_mode(plan, mode=None):
-    """按模式规范化计划（旧模式**原样返回**；新模式走 `normalize_hybrid_plan`）."""
-    from shared.presentation_contract import MODE_HYBRID
-    if str(mode or presentation_mode()) != MODE_HYBRID:
-        return plan, []
-    return normalize_hybrid_plan(plan)
-
 def outline_to_anchor(outline: dict | None, novel_text: str = "") -> str:
     """把大纲 dict 转成可注入分镜 prompt 的锚点文本.
 
@@ -1086,25 +845,3 @@ def presentation_mode(explicit: str | None = None) -> str:
     if _v not in MODES:
         raise ValueError("非法呈现模式 %r（合法：%s）" % (_v, list(MODES)))
     return _v
-
-def outline_prompt_for_mode(mode: str, **fmt) -> str:
-    """按模式给出规划提示（新模式追加规则块；旧模式**逐字不变**）."""
-    from shared.presentation_contract import MODE_HYBRID
-    _t = _pv("OUTLINE_PROMPT").format(**fmt)
-    if str(mode) == MODE_HYBRID:
-        # 词表**从单一事实源渲染**（不手写第二遍）：提示里教的写法与解析器认的写法
-        # 必须是同一份，否则首版会写出解析器不认的声明（2026-10-06 实跑就是这么栽的）。
-        from shared.presentation_contract import carrier_words_text
-        from step01_script_gen.plan_feasibility import planning_resource_context
-        _t = _t + _pv("HYBRID_PROMPT_BLOCK").replace("{carrier_words}", carrier_words_text())
-        _t += "\n# 本次有效资源约束（与本地验收同源，不能自报上限）\n"
-        _t += json.dumps(planning_resource_context(), ensure_ascii=False)
-        _t += "\n# 首版输出类型规则（规则不是示例正文；数组成员须按类型实际填写）\n"
-        _t += json.dumps(outline_schema_for_mode(mode)["schema"], ensure_ascii=False)
-    return _t
-
-def outline_schema_for_mode(mode: str):
-    """按模式给出输出 schema（新模式多一个 `screen_cards`）."""
-    from shared.presentation_contract import MODE_HYBRID
-    from _text_gen.deepseek_schema import SCREEN_HYBRID_OUTLINE_SCHEMA
-    return SCREEN_HYBRID_OUTLINE_SCHEMA if str(mode) == MODE_HYBRID else OUTLINE_SCHEMA

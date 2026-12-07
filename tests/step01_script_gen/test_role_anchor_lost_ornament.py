@@ -94,3 +94,24 @@ def test_hook_is_not_stripped_by_later_shot_losses():
     ], hook=hook)
     RoleAnchorConstraint().apply(make_ctx(script, characters_bank=BANK))
     assert "玉佩" in script["hook"]["prompt"]
+
+
+def test_clean_role_anchor_prefixes_accepts_character_bank_object():
+    """提交流程传的是 CharacterBank 实例（不是 dict）：确定性同步不得抛 TypeError."""
+    from step01_script_gen.constraints.role_anchor import clean_role_anchor_prefixes
+
+    class _Bank:
+        _data = {"甲": {"static_features": "面白，束发"}}
+
+        def get_all_identifiers(self):
+            return list(self._data)
+
+        def get_character(self, ident):
+            return self._data.get(ident)
+
+    script = {"characters": [{"identifier": "甲", "static_features": "面白，束发"}],
+              "shots": [{"index": 1, "prompt": "[甲: 面白，束发] 站在船头",
+                         "main_subject": "甲"}]}
+    changed = clean_role_anchor_prefixes(script, characters_bank=_Bank(),
+                                         shot_indices={1})
+    assert isinstance(changed, int)

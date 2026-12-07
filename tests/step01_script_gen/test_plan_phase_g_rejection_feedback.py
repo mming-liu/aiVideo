@@ -30,7 +30,7 @@ if str(_ROOT) not in sys.path:
 from step01_script_gen import outline as o                                    # noqa: E402
 
 #: 规划额度单一来源（2026-11-15 批准 4→6）
-_N = o.DEFAULT_REVISION_MAX_CALLS
+_N = 6  # Phase 2：额度单源在 plan_revision.DEFAULT_MAX_CALLS
 from step01_script_gen import plan_revision as pr                             # noqa: E402
 
 _LINE = "甲板上有风，帆布猎猎作响。"
@@ -271,146 +271,23 @@ def test_g05_an_applied_round_without_a_plan_is_a_response_violation_too():
 # ---------------------------------------------------------------------------
 # ② 首版入口：结构不合格 ⇒ 具体诊断 + 同一额度内重请求完整首版
 # ---------------------------------------------------------------------------
-def test_g06_a_structurally_bad_first_version_is_re_requested_with_a_concrete_reason(
-        tmp_path, monkeypatch):
-    """首版结构不合格（ch2 形态：`shot_beats` 是对象数组）⇒ 反馈具体字段与项号后重问."""
-    _cache = tmp_path / "c.json"
-    _svc = _patch(monkeypatch, [_beats_as_objects(), _legal_plan()])
-    _r = o.generate_outline_result(_SRC, cache_path=_cache)
-    assert _r["executable"] is True and _r["failure"] is None, _r
-    assert _r["plan"]["shot_beats"] == _legal_plan()["shot_beats"]
-    assert len(_svc.reqs) == 2, "首版 1 次 + 按反馈重问 1 次"
-    # **重问的是完整首版**（同一份 schema），不是把不安全的对象丢进操作应用器
-    _retry = _svc.reqs[1]
-    assert _retry.json_schema is o.OUTLINE_SCHEMA, "重请求必须是完整首版计划，不是操作"
-    assert "请**重新给出完整计划**" in _retry.user_prompt, _retry.user_prompt[-600:]
-    assert "shot_beats" in _retry.user_prompt and "第 1 项" in _retry.user_prompt
-    assert "不是字符串" in _retry.user_prompt, _retry.user_prompt[-600:]
-    assert _r["revision"]["calls"] == 1, "重请求花掉一次规划机会（与修订共用同一张表）"
-    assert json.loads(_cache.read_text(encoding="utf-8"))["outline"] == _r["plan"]
 
 
-def test_g07_a_first_version_that_keeps_failing_exhausts_the_same_quota(monkeypatch):
-    """连续不合格 ⇒ 额度耗尽后以**响应违约**收口，且每次的原因都留档."""
-    _bad = {"main_events": [], "climax": "", "shot_beats": []}
-    _svc = _patch(monkeypatch, [_bad] * (_N + 1))
-    _r = o.generate_outline_result(_SRC)
-    assert _r["executable"] is False
-    assert _r["failure"]["code"] == "outline_invalid", _r["failure"]
-    assert _r["failure"]["detail"].startswith("首版结构校验未通过——"), _r["failure"]["detail"]
-    assert "main_events" in _r["failure"]["detail"], _r["failure"]["detail"]
-    assert len(_r["failure"]["problems"]) >= 2, _r["failure"]["problems"]
-    assert len(_r["failure"]["attempts"]) == _N + 1, "首版 1 次 + 额度内重问 3 次"
-    assert len(_svc.reqs) == _N + 1 and _r["revision"]["calls"] == _N, _r["revision"]
-    assert _r["revision"]["quota_exhausted"] is True, _r["revision"]
-    assert _r["plan"] is None
 
 
-def test_g08_the_first_version_retry_spends_the_same_quota_as_revisions(monkeypatch):
-    """**同一份额度**：首版重请求花掉的机会，修订那边就不能再花一次."""
-    _cache = None
-    # 首版：结构不合格（1 次）→ 重问：结构合格但验收不合格（1 次）→ 修订额度只剩 2 次，
-    # 且这 2 次都回非法操作（`_broken_plan()` 是整份计划，不是操作）
-    _svc = _patch(monkeypatch, [_beats_as_objects(), _legal_plan(required_facts=[
-        "甲板上有风，帆布猎猎作响｜原文证据：“%s”｜承载：B3/台词1" % _LINE]),
-        _legal_plan()] + [_legal_plan()] * (_N - 1))
-    _r = o.generate_outline_result(_SRC, cache_path=_cache)
-    assert _r["executable"] is False
-    assert len(_svc.reqs) == _N + 1, "首版 1 + 额度内重问/修订 %d" % _N
-    # `calls` 是**这张共用表**花掉的机会（1 次首版重问 + 2 轮修订）；`rounds` 才是修订
-    # 实际跑了几轮——两者差 1，正是"首版重问吃了同一份额度"的证据
-    assert _r["revision"]["calls"] == _N and _r["revision"]["rounds"] == _N - 1, _r["revision"]
-    assert _r["revision"]["stop_reason"] == "illegal_response", _r["revision"]
-    assert _r["revision"]["quota_exhausted"] is True, _r["revision"]
-    assert _r["revision"]["rejections"], _r["revision"]["rejections"]
 
 
-def test_g09_the_diagnosis_carries_the_concrete_reason_and_the_retry_feedback(
-        tmp_path, monkeypatch):
-    """终局诊断（`step01_plan_infeasible.json`）必须带**可回灌的具体记录**."""
-    from step01_script_gen import main as _m
-    monkeypatch.setattr(_m, "CHAPTER_DIR", tmp_path)
-    _patch(monkeypatch, [_beats_as_objects()] * (_N + 1))
-    _res = o.generate_outline_result(_SRC)
-    with pytest.raises(Exception):
-        _m._stop_if_outline_unavailable(_res, _SRC, None)
-    _doc = json.loads((tmp_path / "step01_plan_infeasible.json").read_text(encoding="utf-8"))
-    assert _doc["conclusion"] == "outline_invalid" and _doc["verdict"] == "unevaluable"
-    _fp = _doc["failure_problems"]
-    assert _fp and _fp[0]["path"] == "shot_beats" and _fp[0]["index"] == 1, _fp
-    assert "不是字符串" in _fp[0]["reason"] and "必须是**字符串**" in _fp[0]["reason"], _fp[0]
-    assert "shot_beats" in _doc["detail"], _doc["detail"]
-    # **没有**任何正式产物被改动（诊断自己证明"计划未被改动、未被缓存"）
-    assert not (tmp_path / "chapter_outline.cache.json").exists()
-    assert not (tmp_path / "script_result.json").exists()
 
 
-def test_g10_an_unknown_key_is_rejected_and_fed_back_not_silently_dropped(monkeypatch):
-    """`type` 这类 schema 之外的键 ⇒ 拒收 + 反馈给下一轮（**不静默丢弃**）."""
-    _svc = _patch(monkeypatch, [
-        _legal_plan(required_facts=["甲板上有风，帆布猎猎作响｜原文证据：“%s”｜承载：B3/台词1" % _LINE]),
-        {"type": "json_object",                                  # F 轮实测的违约形态
-         "fact_carriers": [{"index": 1, "beat": 1, "mode": "台词1"}]},
-        {"fact_carriers": [{"index": 1, "beat": 1, "mode": "台词1"}]},
-    ])
-    _r = o.generate_outline_result(_SRC)
-    assert _r["executable"] is True and _r["revision"]["calls"] == 2, _r["revision"]
-    assert len(_svc.reqs) == 3
-    assert "type" in _svc.reqs[2].user_prompt, "拒收的**具体键名**必须回灌到下一轮"
-    assert "被本地校验拒收" in _svc.reqs[2].user_prompt, _svc.reqs[2].user_prompt[-800:]
-    assert _r["revision"]["rejections"][0]["detail"].startswith("invalid_result:"), \
-        _r["revision"]["rejections"]
 
 
 # ---------------------------------------------------------------------------
 # ③ 合法对照：没有拒收时提示与请求**逐字不变**（改造没有污染正常路径）
 # ---------------------------------------------------------------------------
-def test_g11_a_clean_first_version_still_costs_one_call_and_keeps_the_prompt(
-        tmp_path, monkeypatch):
-    _cache = tmp_path / "c.json"
-    _svc = _patch(monkeypatch, [_legal_plan()])
-    # 2026-10 逐例迁移（本文件试点）：核验协议演化后，本用例的场景是"干净首版 1 次规划"，
-    # 核验必须**不占用** `_svc` 的顺序回放预算、且给出合法结论，否则会退化成
-    # `核验调用失败：stub: 没有更多响应` → `executable=False`。
-    # 这里在**调用点**显式注入（而非文件级统一注入），答案随该用例场景而定。
-    from tests import verification_helpers as vh
-    _r = o.generate_outline_result(
-        _SRC, cache_path=_cache,
-        verify=lambda view, digest: vh.legal_record_for(view, _SRC, plan_digest=digest))
-    assert _r["executable"] is True and len(_svc.reqs) == 1
-    assert "【上一版计划被本地结构校验拒收" not in _svc.reqs[0].user_prompt
-    assert "被本地校验拒收" not in _svc.reqs[0].user_prompt
 
 
-def test_g11b_a_legal_revision_request_has_no_rejection_block(monkeypatch):
-    _svc = _patch(monkeypatch, [
-        _legal_plan(required_facts=["甲板上有风，帆布猎猎作响｜原文证据：“%s”｜承载：B3/台词1" % _LINE]),
-        {"fact_carriers": [{"index": 1, "beat": 1, "mode": "台词1"}]},
-    ])
-    _r = o.generate_outline_result(_SRC)
-    assert _r["executable"] is True and len(_svc.reqs) == 2
-    assert "被本地校验拒收" not in _svc.reqs[1].user_prompt, "没有拒收就不许出现拒收块"
-    assert "未通过的项目" in _svc.reqs[1].user_prompt, "验收问题的反馈必须照旧"
 
 
-def test_g12_a_truncated_rejection_says_how_many_were_left_out(monkeypatch):
-    """拒收原因截断到 6 条时**必须说出还剩几条**（"就这 6 条"与"还有别的"不是一回事）."""
-    # 8 条同类形态问题（`replace_with` 该是字符串却给了整数；`index` 走安全归一，
-    # 不在这里判）⇒ 提示只列前 6 条，剩下 2 条**必须显式说明**
-    _ops = {"type": "json_object",
-            "dialogue_ops": [{"index": _i, "replace_with": 123} for _i in range(1, 9)]}
-    _svc = _patch(monkeypatch, [
-        _legal_plan(required_facts=["甲板上有风，帆布猎猎作响｜原文证据：“%s”｜承载：B3/台词1" % _LINE]),
-        _ops,
-        {"fact_carriers": [{"index": 1, "beat": 1, "mode": "台词1"}]},
-    ])
-    _r = o.generate_outline_result(_SRC)
-    assert _r["executable"] is True, _r
-    _det = _r["revision"]["rejections"][0]["detail"]
-    # 形态问题共 9 条（1 条未定义键 + 8 条 `replace_with` 类型错）⇒ 只列 6 条，
-    # 但**总数写在最前面**：消费方按前缀截断，尾巴上的"另有 N 条"等于没写
-    assert "未知操作键" in _det and "9 条形态问题（只列前 6 条）" in _det, _det
-    assert "type" in _svc.reqs[2].user_prompt, "拒收原因（含截断说明）要回灌到下一轮"
 
 
 # ---------------------------------------------------------------------------
@@ -422,30 +299,8 @@ def _broken_carrier_plan():
         "甲板上有风，帆布猎猎作响｜原文证据：“%s”｜承载：B3/台词1" % _LINE])
 
 
-def test_g13_the_revision_rounds_reach_the_log(monkeypatch, capsys):
-    """逐轮拒收要落日志：`log` 口子过去在生产入口从没接上，整轮轨迹只在返回对象里."""
-    _patch(monkeypatch, [_broken_carrier_plan()] + [_legal_plan()] * _N)
-    _r = o.generate_outline_result(_SRC)
-    assert _r["executable"] is False and _r["revision"]["calls"] == _N, _r["revision"]
-    _out = capsys.readouterr().out
-    assert "[REVISION]" in _out, _out[-800:]
-    assert "响应被拒收" in _out and "额度已耗尽" in _out, _out[-800:]
 
 
-def test_g14_the_diagnosis_keeps_every_round_rejection(tmp_path, monkeypatch):
-    """**留档要宽**：三轮各自的拒收原因都要进诊断（`detail` 只留最后一条）."""
-    from step01_script_gen import main as _m
-    monkeypatch.setattr(_m, "CHAPTER_DIR", tmp_path)
-    _patch(monkeypatch, [_broken_carrier_plan()] + [_legal_plan()] * _N)
-    _res = o.generate_outline_result(_SRC)
-    with pytest.raises(Exception):
-        _m._stop_if_outline_unavailable(_res, _SRC, None)
-    _doc = json.loads((tmp_path / "step01_plan_infeasible.json").read_text(encoding="utf-8"))
-    assert _doc["conclusion"] == "illegal_response"
-    _rej = _doc["replan_rejections"]
-    assert [x["round"] for x in _rej] == list(range(1, _N + 1)), _rej
-    assert all("未知操作键" in x["detail"] for x in _rej), _rej
-    assert _doc["baseline_problems"], "基线问题仍要另列（与拒收记录分账）"
 
 
 def test_g02b_a_long_last_rejection_is_marked_not_spliced_into_a_false_sentence():
@@ -534,79 +389,12 @@ def test_g14b_the_stop_projection_marks_omitted_text_but_the_diagnosis_keeps_it_
 # ---------------------------------------------------------------------------
 # ⑤ 复核之六 P1-a：**规划截止只有一份**（本阶段上限早于整次截止时不许被绕过）
 # ---------------------------------------------------------------------------
-def test_g15_the_local_planning_deadline_cannot_be_bypassed_by_the_run_deadline(
-        tmp_path, monkeypatch):
-    """`revision_deadline_sec` 早于整次截止：过点 ⇒ 终局 `deadline_exhausted`、**不写缓存**.
-
-    旧写法只有首版之外看这张表：控制器判 `deadline_exhausted`，外层却按整次截止算资格
-    ⇒ `executable=True` 且**真的写出了缓存**（离线实测复现）。这里桩故意慢于局部上限。
-    """
-    _cache = tmp_path / "c.json"
-    _svc = _patch(monkeypatch, [_legal_plan()])
-    _svc.delay = 0.05
-    _now = time.monotonic()
-    _r = o.generate_outline_result(_SRC, cache_path=_cache,
-                                   deadline_monotonic=_now + 60.0,
-                                   run_deadline_at=_now + 60.0,
-                                   revision_deadline_sec=0.02)
-    assert _r["executable"] is False, _r["acceptance"]
-    assert _r["failure"]["code"] == "deadline_exhausted", _r["failure"]
-    assert _r["revision"]["stop_reason"] == "deadline_exhausted", _r["revision"]
-    assert _r["revision"]["deadline_exhausted"] is True, _r["revision"]
-    assert _r["cache"]["written"] is False and not _cache.exists(), "过点不许写缓存"
-    assert _svc.reqs and _svc.reqs[0].deadline_monotonic < _now + 60.0, \
-        "首版请求必须带**更早的**那份截止（本阶段上限），不是整次截止"
 
 
-def test_g15b_the_deadline_wins_even_when_the_controller_stops_after_a_revision(
-        tmp_path, monkeypatch):
-    """修订**返回后**过点：控制器判 `deadline_exhausted` ⇒ 外层同样不许下发/写缓存."""
-    _cache = tmp_path / "c.json"
-    _svc = _patch(monkeypatch, [_broken_carrier_plan(), _legal_plan()])
-    _svc.delay = 0.05                       # 两次调用合计 ~0.10s > 0.08s 的上限
-    _now = time.monotonic()
-    _r = o.generate_outline_result(_SRC, cache_path=_cache,
-                                   deadline_monotonic=_now + 60.0,
-                                   run_deadline_at=_now + 60.0,
-                                   revision_deadline_sec=0.08)
-    assert _r["executable"] is False, _r["acceptance"]
-    assert _r["failure"]["code"] == "deadline_exhausted", _r["failure"]
-    assert _r["revision"]["deadline_exhausted"] is True, _r["revision"]
-    assert not _cache.exists()
 
 
-def test_g15c_a_deadline_hit_is_not_executable_even_with_a_perfect_cache(tmp_path, monkeypatch):
-    """缓存命中对照：过点后**即使**缓存里那份计划可用，也不许下发、不许重写缓存."""
-    _cache = tmp_path / "c.json"
-    _patch(monkeypatch, [_legal_plan()])
-    _r1 = o.generate_outline_result(_SRC, cache_path=_cache)
-    assert _r1["executable"] is True and _cache.exists()
-    _before = _cache.read_bytes()
-    _svc2 = _patch(monkeypatch, [_legal_plan()])
-    # 缓存命中时**一次模型调用都没有**，"慢响应"造不出过点——用"这张表进场即过期"
-    # 的确定性入口（本阶段上限 0 ⇒ `deadline_at = 建表时刻`）。
-    _now = time.monotonic()
-    _r2 = o.generate_outline_result(_SRC, cache_path=_cache,
-                                    deadline_monotonic=_now + 60.0,
-                                    run_deadline_at=_now + 60.0,
-                                    revision_deadline_sec=0.0)
-    assert _r2["cache"]["hit"] is True and _svc2.reqs == [], _r2["cache"]
-    assert _r2["executable"] is False and _r2["acceptance"]["verdict"] == "deadline", _r2
-    assert _r2["failure"]["code"] == "deadline_exhausted", _r2["failure"]
-    assert _cache.read_bytes() == _before, "过点不许动缓存文件（含留档/覆盖）"
 
 
-def test_g15d_a_local_deadline_that_is_not_exhausted_changes_nothing(tmp_path, monkeypatch):
-    """**合法对照**：局部上限没到（整次截止更早）⇒ 一切照旧，可执行且写缓存."""
-    _cache = tmp_path / "c.json"
-    _patch(monkeypatch, [_legal_plan()])
-    _now = time.monotonic()
-    _r = o.generate_outline_result(_SRC, cache_path=_cache,
-                                   deadline_monotonic=_now + 30.0,
-                                   run_deadline_at=_now + 30.0,
-                                   revision_deadline_sec=600.0)
-    assert _r["executable"] is True and _r["failure"] is None, _r
-    assert _r["cache"]["written"] is True and _cache.exists()
 
 
 # ---------------------------------------------------------------------------
@@ -627,42 +415,8 @@ def _plan_with_orphan_dialogue():
                                    "节拍：丙｜本镜信息目的：推进｜原文依据：“%s”｜载体：画面" % _LINE])
 
 
-def test_g16_a_declaration_only_revision_is_not_rejected_for_a_baseline_orphan():
-    """只改声明 ⇒ 用真实应用器：必须**应用成功**（基线孤儿由验收链报，不在这里拒收）."""
-    _p = _plan_with_orphan_dialogue()
-    _new, _why = o.apply_replan_ops(
-        copy.deepcopy(_p), {"fact_carriers": [{"index": 1, "beat": 1, "mode": "台词1"}]}, _SRC2)
-    assert _new is not None and _why == "", _why
-    assert o.plan_acceptance_problems(_new, _SRC2), "剩下的基线问题仍由验收链报告"
-    # **不放宽**：动台词/节拍的批次仍要过闭合检查（同一条响应、加一条台词操作 ⇒ 拒收）
-    _bad, _why2 = o.apply_replan_ops(
-        copy.deepcopy(_plan_with_orphan_dialogue()),
-        {"dialogue_ops": [{"index": 1, "replace_with": _LINE}],
-         "fact_carriers": [{"index": 1, "beat": 1, "mode": "台词1"}]}, _SRC2)
-    assert _bad is None, "改台词时闭合规则必须继续生效"
 
 
-def test_g16b_the_partial_revision_is_applied_then_the_rest_is_fed_back(monkeypatch):
-    """**贯通**：合法部分修订 → 应用 + 完整验收 → 剩余问题进下一轮 → 下一轮完成."""
-    _p = _plan_with_orphan_dialogue()
-    _svc = _patch(monkeypatch, [
-        # ① 首版：只有 F1 承载错指 + 基线孤儿台词（结构合格 ⇒ 直接进验收）
-        _p,
-        # ② 只声明 fact_carriers：合法修订，应用成功但 D2 仍无人承载
-        {"fact_carriers": [{"index": 1, "beat": 1, "mode": "台词1"}]},
-        # ③ 补上承载 D2 的节拍：整批完成后验收为空
-        {"beat_ops": [{"index": 3, "op": "replace", "new_carrier": "台词2",
-                       "new_text": "节拍：丙｜本镜信息目的：推进｜原文依据：“%s”｜载体：台词2" % _LINE2}],
-         "fact_carriers": [{"index": 1, "beat": 1, "mode": "台词1"}]},
-    ])
-    _r = o.generate_outline_result(_SRC2)
-    assert len(_svc.reqs) == 3, "首版 + 两轮修订"
-    assert _r["revision"]["calls"] == 2, _r["revision"]
-    # 第二轮请求必须带**剩余**问题（D2 无人承载）——这正是"反馈下一轮"的落地
-    _second = _svc.reqs[2].user_prompt
-    assert "D2" in _second and "未通过的项目" in _second, _second[-900:]
-    assert _r["executable"] is True and _r["failure"] is None, _r
-    assert _r["acceptance"]["problems"] == []
 
 
 # ---------------------------------------------------------------------------
@@ -682,101 +436,15 @@ def _many_problems_plan():
         dialogue_lines=[_LINE] + [_LONG[:45]] * 13)
 
 
-def test_g17_the_feedback_keeps_every_problem_identity(monkeypatch):
-    """实际请求断言：总数、未展开项的类别计数与身份、以及本轮修复范围都要在提示里."""
-    _svc = _patch(monkeypatch, [_many_problems_plan()] + [_legal_plan()] * 3)
-    _r = o.generate_outline_result(_SRC3)
-    assert len(_svc.reqs) >= 2, "首版 + 至少一轮修订"
-    _feedback = _svc.reqs[1].user_prompt
-    assert "未通过的项目" in _feedback, _feedback[-500:]
-    # 展开的仍是前 12 条（带判据依据），但**总数**必须写出来
-    assert _feedback.count("\n- ") >= 12, "前 12 项要逐条展开"
-    _head = [l for l in _feedback.splitlines() if "未通过的项目" in l]
-    assert _head and "共" in _head[0] and "项" in _head[0], _head
-    _total = int("".join(c for c in _head[0].split("共")[1].split("项")[0] if c.isdigit()))
-    assert _total > o.FEEDBACK_DETAIL_LIMIT, ("问题总数必须大于展开上限才谈得上省略", _head[0])
-    # **未展开项**：条数 + 类别计数 + 身份（code｜路径）都要给，且声明它们在本轮范围内
-    assert "未展开的 %d 项" % (_total - o.FEEDBACK_DETAIL_LIMIT) in _feedback, _feedback[-900:]
-    assert "按类别计数" in _feedback, _feedback[-900:]
-    assert "carrier_fact_line_mismatch×" in _feedback, "类别计数里必须出现承载类"
-    # 身份清单那一行**自己**必须带 `code｜字段路径`（复核之十一：请求末尾还会附
-    # **逐字基线** JSON，所以不许再用"最后 40 行"这种与排版耦合的窗口来断言）
-    _id_lines = [l for l in _feedback.splitlines() if "它们的身份" in l]
-    assert _id_lines, "未展开项要给出身份清单"
-    assert "｜" in _id_lines[0] and "（" in _id_lines[0], _id_lines[0][:200]
-    assert "同样" in _feedback and "在本轮验收范围内" in _feedback, "必须说明它们也在本轮范围内"
-    assert "下一轮继续反馈" in _feedback, "必须说明没改完的会继续反馈"
-    # 预算轴确实混在里面（这条基线同时有承载与预算问题）
-    assert any("budget" in str(x.get("code") or "")
-               for x in o.plan_acceptance_problems(_r["plan"], _SRC3)
-               if isinstance(x, dict)) or _r["executable"] is False, _r["acceptance"]["codes"]
-    assert "budget_infeasible" in _r["acceptance"]["codes"], _r["acceptance"]["codes"]
 
 
-def test_g15e_an_invalid_response_past_the_deadline_is_reported_as_the_time_gate(
-        tmp_path, monkeypatch):
-    """**非法响应 + 过点**：终局统一为 `deadline_exhausted`（不拿"首版不合格"顶替）."""
-    _cache = tmp_path / "c.json"
-    _svc = _patch(monkeypatch, [_beats_as_objects()])
-    _svc.delay = 0.05
-    _now = time.monotonic()
-    _r = o.generate_outline_result(_SRC, cache_path=_cache,
-                                   deadline_monotonic=_now + 60.0,
-                                   run_deadline_at=_now + 60.0,
-                                   revision_deadline_sec=0.02)
-    assert len(_svc.reqs) == 1, "过点后不许再重问"
-    assert _r["failure"]["code"] == "deadline_exhausted", _r["failure"]
-    assert _r["revision"]["deadline_exhausted"] is True, _r["revision"]
-    assert _r["executable"] is False and not _cache.exists()
-    assert _r["failure"]["attempts"], "被拒的那一次仍要留档（原因不能被时间门抹掉）"
 
 
 # ---------------------------------------------------------------------------
 # ⑧ 复核之七：**发布截止守卫**——缓存准备期间过点也不许发布
 # ---------------------------------------------------------------------------
-def test_g18_a_plan_expiring_during_cache_prep_is_never_published(tmp_path, monkeypatch):
-    """合法计划在**缓存留档/轮转**期间过点 ⇒ 不覆盖旧缓存、不返回 `executable=True`."""
-    _cache = tmp_path / "c.json"
-    # 旧缓存（source_hash 不匹配 ⇒ 这一轮必须重新规划，于是**会走到发布动作**）
-    _cache.write_text(json.dumps({"source_hash": "旧键",
-                                  "plan_contract_version": o.PLAN_CONTRACT_VERSION,
-                                  "outline": _legal_plan()}, ensure_ascii=False),
-                      encoding="utf-8")
-    _before = _cache.read_bytes()
-    _patch(monkeypatch, [_legal_plan()])
-
-    def _slow_rotate(*a, **k):
-        time.sleep(0.09)                      # 留档/轮转期间把时间用光
-        return None
-
-    monkeypatch.setattr(o, "_rotate_outline_cache_on_regen", _slow_rotate)
-    _now = time.monotonic()
-    _r2 = o.generate_outline_result(_SRC, cache_path=_cache,
-                                    deadline_monotonic=_now + 60.0,
-                                    run_deadline_at=_now + 60.0,
-                                    revision_deadline_sec=0.05)
-    assert _r2["executable"] is False, _r2["acceptance"]
-    assert _r2["failure"]["code"] == "deadline_exhausted", _r2["failure"]
-    assert _r2["revision"]["deadline_exhausted"] is True, _r2["revision"]
-    assert _r2["cache"]["written"] is False, _r2["cache"]
-    assert _cache.read_bytes() == _before, "准备期间过点 ⇒ 旧缓存逐字节保留"
 
 
-def test_g18b_a_plan_whose_prep_finishes_in_time_is_published(tmp_path, monkeypatch):
-    """**合法对照**：准备期间没过点 ⇒ 照常发布（守卫没有变成"一律不写"）."""
-    _cache = tmp_path / "c.json"
-    _cache.write_text(json.dumps({"source_hash": "旧键",
-                                  "plan_contract_version": o.PLAN_CONTRACT_VERSION,
-                                  "outline": _legal_plan()}, ensure_ascii=False),
-                      encoding="utf-8")
-    _patch(monkeypatch, [_legal_plan()])
-    _now = time.monotonic()
-    _r = o.generate_outline_result(_SRC, cache_path=_cache,
-                                   deadline_monotonic=_now + 60.0,
-                                   run_deadline_at=_now + 60.0,
-                                   revision_deadline_sec=30.0)
-    assert _r["executable"] is True and _r["failure"] is None, _r
-    assert _r["cache"]["written"] is True and _cache.exists()
 
 # ---------------------------------------------------------------------------
 # ⑨ 复核之八：**临时文件准备**与**替换**分开——准备期间过点不许发布
@@ -789,133 +457,16 @@ def _cache_with_old_plan(path):
     return path.read_bytes()
 
 
-def test_g19_a_plan_expiring_during_the_temp_write_is_never_published(tmp_path,
-                                                                     monkeypatch):
-    """**临时文件写入期间**过点 ⇒ 删临时文件、保留旧缓存、不返回 executable.
-
-    复核之八 P1 实测形态：注入写入延迟后返回 `deadline_exhausted`、`executable=False`，
-    而 `cache.written=True`、旧缓存已被覆盖——终局检查只挡住了**下发**，没挡住**发布**。
-    判据必须落在"准备完成后、替换之前"那道门上（注入点就是准备本身）。
-    """
-    import shared.json_io as _jio
-
-    _cache = tmp_path / "c.json"
-    _before = _cache_with_old_plan(_cache)
-    _patch(monkeypatch, [_legal_plan()])
-    _real = _jio.prepare_json_swap
-
-    def _slow(path, obj, **kw):
-        time.sleep(0.09)                       # 准备期间的耗时
-        return _real(path, obj, **kw)
-
-    monkeypatch.setattr(_jio, "prepare_json_swap", _slow)
-    _now = time.monotonic()
-    _r = o.generate_outline_result(_SRC, cache_path=_cache,
-                                   deadline_monotonic=_now + 60.0,
-                                   run_deadline_at=_now + 60.0,
-                                   revision_deadline_sec=0.05)
-    assert _r["executable"] is False, _r["acceptance"]
-    assert _r["failure"]["code"] == "deadline_exhausted", _r["failure"]
-    assert _r["revision"]["deadline_exhausted"] is True, _r["revision"]
-    assert _r["cache"]["written"] is False, _r["cache"]
-    assert _cache.read_bytes() == _before, "过点 ⇒ 旧缓存逐字节保留（不许被换掉）"
-    assert not list(tmp_path.glob("c.json.tmp")), "临时文件必须删掉，不留半截证据"
 
 
-def test_g19b_a_temp_write_that_finishes_in_time_is_still_published(tmp_path,
-                                                                    monkeypatch):
-    """**合法对照**：准备期间没过点 ⇒ 照常替换（守卫没有退化成"一律不写"）."""
-    import shared.json_io as _jio
-
-    _cache = tmp_path / "c.json"
-    _cache_with_old_plan(_cache)
-    _patch(monkeypatch, [_legal_plan()])
-    _now = time.monotonic()
-    _r = o.generate_outline_result(_SRC, cache_path=_cache,
-                                   deadline_monotonic=_now + 60.0,
-                                   run_deadline_at=_now + 60.0,
-                                   revision_deadline_sec=30.0)
-    assert _r["executable"] is True and _r["failure"] is None, _r
-    assert _r["cache"]["written"] is True and _cache.exists(), _r["cache"]
-    assert _jio._swap_tmp_path(_cache).exists() is False, "替换后不许留下临时文件"
 
 
-def test_g20_a_replace_failure_keeps_the_old_cache_and_the_plan(tmp_path, monkeypatch):
-    """**替换**这一步失败 ⇒ 旧缓存原样、计划照旧可用，只降级缓存可用性（不留临时文件）."""
-    import shared.json_io as _jio
 
-    _cache = tmp_path / "c.json"
-    _before = _cache_with_old_plan(_cache)
-    _patch(monkeypatch, [_legal_plan()])
-
-    def _bad_replace(src, dst):
-        raise OSError("replace failed（注入）")
-
-    monkeypatch.setattr(_jio.os, "replace", _bad_replace)
-    _r = o.generate_outline_result(_SRC, cache_path=_cache)
-    assert _r["executable"] is True and _r["failure"] is None, "缓存写失败不许改判计划"
-    assert _r["cache"]["written"] is False and _r["cache"]["write_error"], _r["cache"]
-    assert _cache.read_bytes() == _before, "旧缓存必须逐字节保留"
-    assert not list(tmp_path.glob("c.json.tmp")), "失败后临时文件要被清理"
-
-def test_g21_a_failed_temp_write_cleans_up_and_degrades_only_the_cache(tmp_path,
-                                                                     monkeypatch):
-    """**临时文件写入本身失败**（半截写入后抛错）⇒ 清残留、旧缓存原样、计划照旧可用.
-
-    这是"临时写入"这个故障切点：`prepare_json_swap` 失败必须自己清掉半截文件，
-    调用方把这一轮记成"缓存没写成"——**不改判计划**（缓存可用性 ≠ 计划可用性）。
-    """
-    import shared.json_io as _jio
-
-    _cache = tmp_path / "c.json"
-    _before = _cache_with_old_plan(_cache)
-    _patch(monkeypatch, [_legal_plan()])
-    _tmp = _jio._swap_tmp_path(_cache)
-    _real_dump = _jio.json.dump
-
-    def _half_write(obj, f, **kw):                 # 只截缓存这一份，别的照旧
-        if isinstance(obj, dict) and "source_hash" in obj:
-            f.write("{半截")                       # 先落一半
-            raise ValueError("disk full（注入）")
-        return _real_dump(obj, f, **kw)
-
-    monkeypatch.setattr(_jio.json, "dump", _half_write)
-    _r = o.generate_outline_result(_SRC, cache_path=_cache)
-    assert _r["executable"] is True and _r["failure"] is None, "缓存写失败不许改判计划"
-    assert _r["cache"]["written"] is False and _r["cache"]["write_error"], _r["cache"]
-    assert _cache.read_bytes() == _before, "旧缓存逐字节保留"
-    assert not _tmp.exists(), "半截临时文件必须被清掉"
 
 
 # ---------------------------------------------------------------------------
 # ⑩ S03（2026-11-21）：拒收反馈只回灌**最后一次成功应用之后**的轮次
 # ---------------------------------------------------------------------------
-def test_g23_the_request_after_an_applied_round_labels_applied_and_recent_rejections():
-    """已应用轮次存在时：标题不再写"上一轮一个字节没改"，并列出已生效修订."""
-    _rows = pr.RevisionRejections(
-        [{"round": 4, "detail": "invalid_result: 未知键 delta.ops"}],
-        applied_rounds=[
-            {"round": 2, "kind": "applied", "label": "view_applied"},
-            {"round": 3, "kind": "applied", "label": "source_basis_revision"},
-        ])
-    # 列表本体与旧接口同构（消费方仍可按 list 迭代/拷贝）
-    assert isinstance(_rows, list) and [x["round"] for x in _rows] == [4]
-    _block = o._rejection_feedback_block(_rows)
-    assert "被本地校验拒收" in _block, _block
-    assert "已生效的修订：第 2 轮（view_applied）、第 3 轮（source_basis_revision）" in _block, _block
-    assert "这些改动已经应用，不要回退" in _block, _block
-    assert "- 第 4 轮：invalid_result: 未知键 delta.ops" in _block, _block
-    # 过时标题（"上一轮……一个字节没改"）对第 4 轮是假的，不许出现
-    assert "上一轮你的回复被本地校验拒收" not in _block, _block
-    # 合法对照：没有已应用轮次时，旧标题与旧排版逐字保留
-    _plain = o._rejection_feedback_block([{"round": 2, "detail": "invalid_result: x"}])
-    assert "上一轮你的回复被本地校验拒收：**计划一个字节都没有改**" in _plain, _plain
-    # 仅一条时不需要条数说明；超过 3 条时显式说明只列最近 3 条
-    assert "共 1 条" not in _block and "以下按轮次列出最近" not in _block, _block
-    _many = o._rejection_feedback_block(
-        [{"round": i, "detail": "invalid_result: r%d" % i} for i in range(1, 6)])
-    assert "共 5 条，以下按轮次列出最近 3 条" in _many, _many
-    assert "- 第 5 轮" in _many and "- 第 1 轮" not in _many, _many
 
 
 def test_g24_the_controller_feeds_back_only_rejections_since_the_last_applied_round():

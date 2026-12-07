@@ -212,31 +212,7 @@
  {
   "path": "step01_script_gen/constraints/__init__.py",
   "code": "F401",
-  "name": ".punch_density.PunchDensityConstraint",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/__init__.py",
-  "code": "F401",
   "name": "shared.semantic_barrier.AUDIT_SEGMENT_START",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/axis_jump.py",
-  "code": "F401",
-  "name": "step01_script_gen.scene_anchors.get_scene_type",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/axis_jump.py",
-  "code": "F401",
-  "name": "step01_script_gen.scene_anchors.is_horizontal_scene",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/climax_completeness.py",
-  "code": "F401",
-  "name": "random",
   "count": 1
  },
  {
@@ -258,18 +234,6 @@
   "count": 1
  },
  {
-  "path": "step01_script_gen/constraints/dialogue_density.py",
-  "code": "F401",
-  "name": ".dialogue_grounding._extract_dialogue_in_range",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/dialogue_density.py",
-  "code": "F401",
-  "name": ".dialogue_grounding._locate_shot_in_novel",
-  "count": 1
- },
- {
   "path": "step01_script_gen/constraints/final_quality_normalizer.py",
   "code": "F401",
   "name": "shared.utils.text.text_integrity_errors",
@@ -285,72 +249,6 @@
   "path": "step01_script_gen/constraints/framing_variety.py",
   "code": "F401",
   "name": "re",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/kf_event_order.py",
-  "code": "F401",
-  "name": "re",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/kf_event_order.py",
-  "code": "F401",
-  "name": "shared.kf_time.get_kf_t_sec",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/kf_event_order.py",
-  "code": "F401",
-  "name": "shared.kf_time.set_kf_t_sec",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/kf_event_order.py",
-  "code": "F401",
-  "name": "step01_script_gen.kf_coverage.clean",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/kf_event_order.py",
-  "code": "F401",
-  "name": "step01_script_gen.kf_coverage.closeness",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/kf_event_order.py",
-  "code": "F401",
-  "name": "step01_script_gen.kf_coverage.event_overlap",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/kf_event_order.py",
-  "code": "F401",
-  "name": "step01_script_gen.kf_coverage.in_window",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/kf_event_order.py",
-  "code": "F401",
-  "name": "step01_script_gen.kf_coverage.match_score",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/kf_event_order.py",
-  "code": "F401",
-  "name": "step01_script_gen.kf_coverage.segments",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/opening_empty_shot_cap.py",
-  "code": "F401",
-  "name": "copy",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/constraints/opening_empty_shot_insert.py",
-  "code": "F401",
-  "name": "copy",
   "count": 1
  },
  {
@@ -372,42 +270,6 @@
   "count": 1
  },
  {
-  "path": "step01_script_gen/content_verify.py",
-  "code": "F401",
-  "name": "shared.content_verification.DISPLAY_TASK_SCHEMA",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/content_verify.py",
-  "code": "F401",
-  "name": "shared.content_verification.display_carriers",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/content_verify.py",
-  "code": "F401",
-  "name": "shared.content_verification.expected_obligations",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/content_verify.py",
-  "code": "F401",
-  "name": "shared.content_verification.record_shape_problems",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/content_verify.py",
-  "code": "F401",
-  "name": "step01_script_gen.outline.create_service",
-  "count": 2
- },
- {
-  "path": "step01_script_gen/content_verify.py",
-  "code": "F811",
-  "name": "PresentationContractError",
-  "count": 1
- },
- {
   "path": "step01_script_gen/gap_analysis.py",
   "code": "F401",
   "name": "typing.Optional",
@@ -417,30 +279,6 @@
   "path": "step01_script_gen/orchestrator/persist.py",
   "code": "F401",
   "name": "shutil",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/orchestrator/repair_round.py",
-  "code": "F401",
-  "name": "itertools",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/orchestrator/repair_round.py",
-  "code": "F811",
-  "name": "_is_structural_code",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/orchestrator/repair_round.py",
-  "code": "F811",
-  "name": "_target_id_of",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/orchestrator/repair_round.py",
-  "code": "F811",
-  "name": "validate_repair_targets",
   "count": 1
  },
  {
@@ -496,24 +334,6 @@
   "code": "F811",
   "name": "build_prompt",
   "count": 1
- },
- {
-  "path": "step01_script_gen/plan_content_repair.py",
-  "code": "F401",
-  "name": "shared.presentation_contract.KIND_DIALOGUE",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/plan_content_repair.py",
-  "code": "F401",
-  "name": "shared.presentation_contract.KIND_NARRATION",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/plan_content_repair.py",
-  "code": "F401",
-  "name": "shared.presentation_contract.ref_uid",
-  "count": 3
  },
  {
   "path": "step01_script_gen/prompt_semantic/extractor.py",
@@ -684,117 +504,9 @@
   "count": 1
  },
  {
-  "path": "step01_script_gen/repair_effects.py",
-  "code": "F401",
-  "name": "typing.Any",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "math",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "re",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "shared.constants.DEFAULT_VIDEO_DURATION_FALLBACK",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "shared.kf_time.is_middle_kf",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "shared.kf_time.set_kf_stage",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "shared.kf_time.set_kf_t_sec",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "shared.kf_time.sort_kfs_by_t",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "shared.kf_time.stage_to_index",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "shared.motion_segments.TIME_SEG_RE",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "shared.motion_segments.mentions_duration",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "step01_script_gen.prompt_semantic.BLOOD_STATE_WORDS",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "step01_script_gen.prompt_semantic.INJURY_ANCHOR_TAIL",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "step01_script_gen.prompt_semantic.INJURY_ANCHOR_WORDS",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "step01_script_gen.prompt_semantic.PROP_REGISTRY",
-  "count": 1
- },
- {
-  "path": "step01_script_gen/validation.py",
-  "code": "F401",
-  "name": "step01_script_gen.prompt_semantic.STRONG_INJURY_ANCHORS",
-  "count": 1
- },
- {
   "path": "step02_video_gen/execution_requirements.py",
   "code": "F401",
   "name": "shared.model_caps.active_video_model",
-  "count": 1
- },
- {
-  "path": "step02_video_gen/prompt_builder.py",
-  "code": "F401",
-  "name": "shared.style_prefix",
-  "count": 1
- },
- {
-  "path": "step02_video_gen/prompt_builder.py",
-  "code": "F401",
-  "name": "tts.voice_registry.AVAILABLE_VOICES",
   "count": 1
  },
  {

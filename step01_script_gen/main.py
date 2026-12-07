@@ -196,10 +196,8 @@ def main() -> None:
     """
     from step01_script_gen.outline import presentation_mode
     from step01_script_gen.lightweight_plan import plan_mode_setting
-    from step01_script_gen.unified_plan import plan_source_setting
 
     plan_mode_setting()
-    plan_source_setting()
     _cli_mode = presentation_mode(_presentation_mode_argv())
     globals()["PRESENTATION_MODE"] = _cli_mode
     os.environ["STEP01_PRESENTATION_MODE"] = _cli_mode

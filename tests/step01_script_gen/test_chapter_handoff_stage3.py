@@ -147,3 +147,31 @@ def test_reacquire_exempts_only_named_prop_negative():
     nxt = {"shots": [_shot(1, location="湾", ff=[_e("乙", props=["步摇"])], lf=[_e("乙")],
                            motion="乙拾起石子")]}
     assert any("已失落道具 步摇" in p for p in check_entry(_handoff(), nxt))
+
+
+def test_generation_prompt_carries_prior_handoff_block(monkeypatch):
+    """生成提示词也注入前章交接：已故角色/失落道具不得在跨章生成里被当成活人/随手复现."""
+    from step01_script_gen.orchestrator import generation as gen
+
+    handoff = {"schema": "chapter_handoff/1",
+               "characters": {"甲": {"alive": False, "carried_props": []},
+                              "乙": {"alive": True, "carried_props": ["寒刃"]}},
+               "lost_props": ["步摇"],
+               "scene_tail": {"location": "湾"}}
+    monkeypatch.setattr(
+        "step01_script_gen.chapter_handoff.load_prior_handoff",
+        lambda chapter_dir: {"status": "loaded", "handoff": handoff,
+                             "prior_dir": "", "reason": ""})
+    block = gen._handoff_generation_block()
+    assert "前章已确立事实" in block
+    assert "已故（尸身）" in block and "步摇" in block and "湾" in block
+
+
+def test_generation_prompt_has_no_handoff_block_for_first_chapter(monkeypatch):
+    from step01_script_gen.orchestrator import generation as gen
+
+    monkeypatch.setattr(
+        "step01_script_gen.chapter_handoff.load_prior_handoff",
+        lambda chapter_dir: {"status": "first_chapter", "handoff": None,
+                             "prior_dir": None, "reason": ""})
+    assert gen._handoff_generation_block() == ""

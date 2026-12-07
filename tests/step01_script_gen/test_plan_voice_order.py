@@ -207,43 +207,5 @@ def test_cross_content_projection_uses_same_mechanism(sample):
 # 生产接线：候选定稿先投影，再挂核验（不提前绑定旧身份）
 # ---------------------------------------------------------------------------
 
-def test_complete_candidate_projects_before_attach(monkeypatch):
-    from step01_script_gen import outline as o
-    from step01_script_gen import content_verify
-    from shared.presentation_contract import view_from_plan
-
-    seen = {}
-
-    def _fake_attach(plan, controller, **kwargs):
-        seen["lines"] = plan_dialogue_lines(plan)
-        seen["digest_plan"] = plan
-        return plan
-
-    monkeypatch.setattr(content_verify, "attach_verification", _fake_attach)
-    plan = _conflict_plan()
-    view, vp = view_from_plan(plan)
-    assert view is not None, vp
-    cand, problems = o.complete_candidate(view, "", verification=object())
-    assert seen["lines"] == ["乙说第二句。", "甲说第一句。", "甲说第三句。"]
-    assert plan_dialogue_lines(cand) == seen["lines"]
 
 
-def test_run_plan_revision_projects_before_controller(monkeypatch):
-    from step01_script_gen import outline as o
-    from step01_script_gen import plan_revision
-
-    seen = {}
-
-    class _Ctl:
-        def __init__(self, **kwargs):
-            pass
-
-        def run(self, plan, novel_text=""):
-            seen["lines"] = plan_dialogue_lines(plan)
-            return {"plan": plan, "stop_reason": "ok", "problems": [], "calls": 0,
-                    "rounds": 0, "history": []}
-
-    monkeypatch.setattr(plan_revision, "RevisionController", _Ctl)
-    out = o.run_plan_revision(_conflict_plan(), "")
-    assert seen["lines"] == ["乙说第二句。", "甲说第一句。", "甲说第三句。"]
-    assert plan_dialogue_lines(out["plan"]) == seen["lines"]

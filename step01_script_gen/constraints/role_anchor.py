@@ -172,7 +172,17 @@ class RoleAnchorConstraint(Constraint):
 
     @staticmethod
     def _anchor_map(ctx) -> dict[str, str]:
-        bank: dict[str, object] = dict(ctx.characters_bank or {})
+        # 角色库有两种投喂形态：修复/提交流程传的是 `CharacterBank` 实例（有
+        # get_all_identifiers/get_character），离线单测与旧调用点传 dict。
+        # 旧实现只做 `dict(...)`，于是真实提交点在确定性同步阶段抛
+        # `TypeError: 'CharacterBank' object is not iterable`（第 1 章实跑命中）。
+        _raw = ctx.characters_bank
+        if hasattr(_raw, "get_all_identifiers") and hasattr(_raw, "get_character"):
+            _ids = _raw.get_all_identifiers() or []
+            bank: dict[str, object] = {str(name): _raw.get_character(str(name))
+                                       for name in _ids}
+        else:
+            bank = dict(_raw or {})
         characters = ctx.script.get("characters", []) if isinstance(ctx.script, dict) else []
         for character in characters:
             if not isinstance(character, dict):

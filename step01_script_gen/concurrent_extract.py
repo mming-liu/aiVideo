@@ -161,14 +161,14 @@ def extract_all_concurrent(
         with call_phase("scene_objects"):
             return extract_scene_objects(novel_text, scene_objects_bank)
 
-    # 规划模式与来源在**任何发送之前**裁决（废弃旧开关 / 未知值 / 不支持组合直接抛）
-    from step01_script_gen.lightweight_plan import (plan_mode_setting,
+    # 规划模式在**任何发送之前**裁决（废弃旧开关 / 未知值 / 不支持组合直接抛）。
+    # Phase 2（2026-12-07）：规划主线收敛为单一 `lightweight_plan`——旧 unified 外壳
+    # 与独立内容核验已退役，这里只保留确定性生成入口。
+    from step01_script_gen.lightweight_plan import (generate_lightweight_outline_result,
+                                                    plan_mode_setting,
                                                     preflight_problems)
-    from step01_script_gen.unified_plan import (generate_unified_outline_result,
-                                                plan_source_setting)
     plan_mode_setting()
     if enable_outline:
-        plan_source_setting()
         _pf = preflight_problems()
         if _pf:
             raise ValueError(_pf)
@@ -176,14 +176,14 @@ def extract_all_concurrent(
     _outline_elapsed: list[float | None] = [None]
 
     def _do_outline() -> dict:
-        """**结构化**大纲结果（S46 唯一统一入口：紧凑规划＋独立内容核验）."""
+        """**结构化**大纲结果（唯一生产入口：紧凑规划 + 确定性验收）."""
         from shared.call_ledger import call_phase
         from step01_script_gen.outline import _outline_result_skeleton
         _t0 = time.monotonic()
         try:
             # A3：使用上面**冻结**的前章交接快照（不再在 worker 里重新读盘）
             with call_phase("outline"):
-                return generate_unified_outline_result(
+                return generate_lightweight_outline_result(
                     novel_text, model=model, cache_path=outline_cache_path,
                     deadline_monotonic=outline_deadline_monotonic,
                     run_deadline_at=outline_deadline_monotonic,

@@ -115,13 +115,13 @@ def prompt_text(catalog, facts, limits, *, allow_drop_facts: bool = True) -> str
             "约束：不得新增声音种类/说话人；不得把不同角色的发言拼接；每条承载正文必须逐字"
             "来自该声音自己的正文（unit.source=own）或它绑定事实的证据（unit.source=evidence）。"
             "**own 的 in_evidence=false 不是越界**——它本来就是这条声音的原文，可直接替换/拆分；"
-            "完整主张由后续内容核验判定，不要因此判不可修。%s条数策略 %s、总汉字策略 %s、"
-            "单条策略 %s 字、总量硬上限 %s 秒、软目标约 %s 秒（高于软目标不等于不合法）、"
-            "单镜上限 %s 秒。"
-            "当前稿已有 %s 条声音；超出策略时先减无事实绑定的声音，不能删必保留事实。"
-            "超出预算或确实无法保住内容时，写进 unfixable 并说明缺哪一层。\n目录："
+            "完整主张由后续内容核验判定，不要因此判不可修。%s篇幅建议 %s 条、总汉字建议 %s、"
+            "单条建议 %s 字（以上为软建议，超出不拒收）；硬门：总量 ≤ %s 秒、单镜 ≤ %s 秒，"
+            "软目标约 %s 秒（高于软目标不等于不合法）。"
+            "当前稿已有 %s 条声音；超出建议时可优先减无事实绑定的声音，不能删必保留事实。"
+            "超出硬上限或确实无法保住内容时，写进 unfixable 并说明缺哪一层。\n目录："
             % (drop_rule, limits["max_lines"], limits["max_han"], limits["max_line_han"],
-               limits["max_sec"], limits["target_sec"], limits["single_shot_sec"],
+               limits["max_sec"], limits["single_shot_sec"], limits["target_sec"],
                limits.get("current_lines", "?"))
             + json.dumps({"voices": catalog, "facts": facts}, ensure_ascii=False))
 
@@ -319,12 +319,12 @@ def apply_voice_allocation(answer, response, ctx, *, novel_text, limits=None,
         result["allocation_dropped_facts"] = dropped_info
 
     # 4) 预算清理：只清声音字段，保留节拍；不移动任何事实坐标。
+    # Phase 2（2026-12-07）：硬门只剩**总时长**——条数/汉字是 Prompt 软建议，
+    # 不再触发删减，也不作为分配失败的判据（避免策略阈值误杀正常计划）。
     dropped = []
     while True:
         rows_now = vr.voices(result)
-        if (len(rows_now) <= int(limits["max_lines"])
-                and vr.total(rows_now) <= float(limits["max_sec"]) + 0.01
-                and sum(r["han"] for r in rows_now) <= int(limits["max_han"])):
+        if vr.total(rows_now) <= float(limits["max_sec"]) + 0.01:
             break
         one = _drop_one_fact_free(result)
         if not one:
@@ -334,11 +334,9 @@ def apply_voice_allocation(answer, response, ctx, *, novel_text, limits=None,
         result["allocation_dropped"] = dropped
     rows = vr.voices(result)
     seconds, han = vr.total(rows), sum(r["han"] for r in rows)
-    if (seconds > float(limits["max_sec"]) + 0.01
-            or han > int(limits["max_han"])
-            or len(rows) > int(limits["max_lines"])):
+    if seconds > float(limits["max_sec"]) + 0.01:
         return None, [_problem("allocation_budget_conflict", "",
-                               "分配后仍超限：%d 条 / %d 字 / %.2fs（策略上限 %d 条 / %d 字 / 硬上限 %ss）"
+                               "分配后仍超硬上限：%d 条 / %d 字 / %.2fs（策略参考 %d 条 / %d 字 / 硬上限 %ss）"
                                % (len(rows), han, seconds, int(limits["max_lines"]),
                                   int(limits["max_han"]), limits["max_sec"]))]
     return result, []

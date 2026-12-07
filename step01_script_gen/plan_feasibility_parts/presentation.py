@@ -29,14 +29,13 @@ from .contract_checks import (
 # ---------------------------------------------------------------------------
 # 版本 6（`screen_hybrid`）：读**结构化关系**的计划契约验收（主专题 §2/§3.3）
 # ---------------------------------------------------------------------------
-def presentation_records(plan, *, novel_text: str = "", verification=None,
-                         require_verification: bool = True) -> list:
+def presentation_records(plan, *, novel_text: str = "") -> list:
     """v6 计划契约验收：**只核形状、引用、出处、时长与证据完整性**.
 
-    语义（"这段正文是否完整表达了这条事实"）**不在这里判**——那是 `shared.content_verification`
-    的独立核验（R4 / 主专题 §3.3）。旧模式的逐分句文字重合门是**对"用文字复述"这一形态
-    的近似**；新模式允许"画面演出 + 卡片补足"的联合承载，那个近似既会误收（只重合 6 字）
-    也会误拒（合法演出不复述引文）。所以这里不叠加它。
+    语义（"这段正文是否完整表达了这条事实"）**不在这里判**——Phase 2（2026-12-07）
+    起规划层不再做独立 LLM 内容核验，语义覆盖核查统一留给终审。旧模式的逐分句文字
+    重合门是**对"用文字复述"这一形态的近似**；新模式允许"画面演出 + 卡片补足"的联合
+    承载，那个近似既会误收（只重合 6 字）也会误拒（合法演出不复述引文），这里不叠加。
 
     核什么：
 
@@ -46,8 +45,7 @@ def presentation_records(plan, *, novel_text: str = "", verification=None,
        不按相似度猜）；
     4. 每个载体的**实际正文**：声音/卡片必须**逐字来自原文**；画面节拍必须有正文；
     5. 卡片**阅读预算**（"放得进去"不等于"读得完"，两张预算分别判）；
-    6. 钩子绑定与 `hook_spoken`/`hook_carrier` 一致；
-    7. 该计划摘要**必须有内容核验记录且结论全是 `supported`**（R4：缺记录不得判通过）。
+    6. 钩子绑定与 `hook_spoken`/`hook_carrier` 一致。
     """
     from shared.presentation_contract import (KIND_CARD, KIND_DIALOGUE, KIND_NARRATION,
                                               KIND_VISUAL, PRESENTATION_SCHEMA,
@@ -240,38 +238,8 @@ def presentation_records(plan, *, novel_text: str = "", verification=None,
             _add("presentation_hook_spoken_lost", "hook", None, "hook_spoken",
                  "`hook_spoken` 有内容但计划里没有对白——钩子要求说出口的台词不能失去")
 
-    # 内容核验：拆成**确定性上下文准入**与**记录准入**两步（工作包②职责拆分）。
-    #
-    # - 上下文准入（`verification_context_of`）**两模式都跑**，与有没有记录无关：
-    #   它判的是"这份候选声明的核验上下文本身是否合法"，属确定性判据。
-    # - 记录准入由 `require_verification` 决定：
-    #   · True（完整验收，**默认**）：无记录 ⇒ 拒收；**带旧摘要记录** ⇒ 仍走记录检查
-    #     （摘要/身份不符照样拒）；
-    #   · False（应用阶段）：只跳过"必须已有记录"这一步，不跳过上下文与确定性契约。
-    from shared.content_verification import verification_context_of, verification_problems
-    _ctx_bad, _tbl = verification_context_of(plan, _view)
-    problems.extend(_ctx_bad)
-    if not require_verification:
-        # 应用阶段：上下文准入已判完，**记录准入整段跳过**——无记录与**旧摘要记录**
-        # 一视同仁（旧记录也不能让应用阶段执行最终核验检查）。统一候选出口会在候选
-        # 定稿后绑定记录，届时按完整验收再判。
-        return problems
-    if verification is None:
-        _add("verify_record_missing", "verification", None, "plan_verification",
-             "新模式计划的**内容核验记录**缺失——确定性判据只核形状/引用/出处/时长，"
-             "完整支持关系必须由独立核验给出（缺记录不得判通过）")
-    elif not _ctx_bad:
-        # 上下文坏 ⇒ **只报上下文问题**（fail-closed）。不要顺手按根义务再判一遍：
-        # 那会给一份分量记录报出一串"自造条目"，把真正的原因（上下文不合法）盖住。
-        # ⚠️ **最终验收与缓存/控制器用同一份上下文**（复核 r6 §4.2 第四处入口）。
-        _novel_dig = None
-        if str(novel_text or ""):
-            from step01_script_gen.content_verify import novel_identity
-            _novel_dig = novel_identity(novel_text)["digest"]
-        problems.extend(verification_problems(verification, _view, plan=plan,
-                                              decomposition=_tbl,
-                                              novel_text=novel_text,
-                                              novel_digest=_novel_dig))
+    # Phase 2（2026-12-07）：规划层独立 LLM 内容核验已退役——这里只保留上面已完成
+    # 的确定性形状/引用/出处/时长判据；语义覆盖核查统一留给终审。
     return problems
 def _reading_budget_sec() -> float:
     """展示预算（秒）：从**显示 profile** 取生效值，不假装已验."""

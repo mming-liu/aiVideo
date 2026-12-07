@@ -57,36 +57,7 @@ def test_unknown_parts_are_not_judged_here():
     assert fact_evidence_noncontiguous(F_COMPOUND, novel) == ""
 
 
-def test_voice_carried_compound_fact_is_a_contract_problem():
-    plan = _plan([F_COMPOUND],
-                 ["节拍：甲接手家业并跻身豪门｜本镜信息目的：交代背景｜原文依据：甲把家业交给儿子｜载体：旁白1"],
-                 [{"text": "甲把家业交给了十六岁的儿子。", "source": "甲把家业交给了十六岁的儿子。",
-                   "fact_refs": [1]}])
-    records = plan_contract_records(plan, novel_text=NOVEL, require_verification=False)
-    codes = [r.get("code") for r in records]
-    assert "fact_evidence_noncontiguous" in codes
-    hit = next(r for r in records if r["code"] == "fact_evidence_noncontiguous")
-    assert "拆成两条事实" in hit["reason"]
-    assert "画面" in hit["reason"]
 
 
-def test_visual_carried_compound_fact_is_not_flagged_by_this_rule():
-    plan = _plan([F_COMPOUND.replace("B1/旁白1", "B1/画面")],
-                 ["节拍：甲接手家业并跻身豪门｜本镜信息目的：交代背景｜原文依据：甲把家业交给儿子｜载体：画面"],
-                 [])
-    codes = [r.get("code") for r in plan_contract_records(plan, novel_text=NOVEL,
-                                                          require_verification=False)]
-    assert "fact_evidence_noncontiguous" not in codes
 
 
-def test_atomic_two_fact_plan_passes():
-    f2 = ("甲数年间跻身十大豪门｜原文证据：“如今已跻身十大豪门之列”｜承载：B2/旁白2")
-    plan = _plan([F_ATOMIC, f2],
-                 ["节拍：甲接手家业｜本镜信息目的：交代继业｜原文依据：甲把家业交给了儿子｜载体：旁白1",
-                  "节拍：甲跻身豪门｜本镜信息目的：交代结果｜原文依据：如今已跻身十大豪门之列｜载体：旁白2"],
-                 [{"text": "甲把家业交给了十六岁的儿子。", "source": "甲把家业交给了十六岁的儿子。",
-                   "fact_refs": [1]},
-                  {"text": "如今已跻身十大豪门之列", "source": "如今已跻身十大豪门之列",
-                   "fact_refs": [2]}])
-    records = plan_contract_records(plan, novel_text=NOVEL, require_verification=False)
-    assert [r.get("code") for r in records] == []

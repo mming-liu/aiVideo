@@ -26,6 +26,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 BASELINE = ROOT / "baselines/2026-11-12-pre-layered/s06_ab"
 FIXTURES = ROOT / "tests/step01_script_gen/fixtures/audit_narrative_families"
+# 2026-12-07：基线在 Wave-1 清仓时被移除（目录只剩 __pycache__），S06 冻结原件
+# 不可用——依赖它的锁定用例按「缺夹具即跳过」处理，不把缺样本读成断言失败。
+_BASELINE_READY = (BASELINE / "tools" / "audit_old.py").exists()
 
 
 def _build(fixtures: Path = FIXTURES):
@@ -35,7 +38,7 @@ def _build(fixtures: Path = FIXTURES):
                                  fixtures=str(fixtures)))
 
 
-@pytest.mark.skipif(not BASELINE.exists(), reason="S06 冻结原件缺失（需 baselines/）")
+@pytest.mark.skipif(not _BASELINE_READY, reason="S06 冻结原件缺失（需 baselines/）")
 def test_eight_frozen_calls_are_indexed():
     index = _build()
     camps = {c["campaign_id"]: c for c in index["campaigns"]}
@@ -48,7 +51,7 @@ def test_eight_frozen_calls_are_indexed():
     assert index["totals"]["calls"] == 8
 
 
-@pytest.mark.skipif(not BASELINE.exists(), reason="S06 冻结原件缺失（需 baselines/）")
+@pytest.mark.skipif(not _BASELINE_READY, reason="S06 冻结原件缺失（需 baselines/）")
 def test_no_raw_response_is_available_for_any_frozen_call():
     """八次调用都没有原始响应——这条必须显式锁住，避免报告默认「有原件」。"""
     index = _build()
@@ -59,7 +62,7 @@ def test_no_raw_response_is_available_for_any_frozen_call():
         assert call["raw_response"]["reason"], call["call_id"]
 
 
-@pytest.mark.skipif(not BASELINE.exists(), reason="S06 冻结原件缺失（需 baselines/）")
+@pytest.mark.skipif(not _BASELINE_READY, reason="S06 冻结原件缺失（需 baselines/）")
 def test_repair_round_ledger_contradicts_the_applied_but_unverified_claim():
     """`audit_field_touched=0` ⇒ 没有任何授权字段发生变化（回退前算的）。"""
     index = _build()
@@ -74,7 +77,7 @@ def test_repair_round_ledger_contradicts_the_applied_but_unverified_claim():
     assert decision["targets"] == ["shot_1", "shot_11", "shot_6", "shot_7"]
 
 
-@pytest.mark.skipif(not BASELINE.exists(), reason="S06 冻结原件缺失（需 baselines/）")
+@pytest.mark.skipif(not _BASELINE_READY, reason="S06 冻结原件缺失（需 baselines/）")
 def test_fixture_drift_separates_the_rewritten_sample_from_the_stable_ones(tmp_path):
     """漂移判据必须**逐样本、逐契约**区分：未改样本 match，只改一份才 drift.
 

@@ -13,15 +13,19 @@ import pytest
 from shared import content_verification as cv
 from shared import fact_split as fs
 from shared import presentation_contract as pc
-from step01_script_gen import source_revision as sr
 
 NOVEL_DIGEST = "a" * 64
 NOVEL = "甲进屋。甲说会走。甲离开。乙留下。"
 BASE_DIGEST = "b" * 64
 CLAIMS = {"f01": "甲进屋", "f02": "甲说话并离开", "f03": "乙留下"}
 EVIDENCE = {"f01": "甲进屋。", "f02": "甲说会走。甲离开。", "f03": "乙留下。"}
+#: 来源修订层（`source_revision`）已随 Phase 2 退役——这里只保留其**常量字面量**
+#: 作为历史 fixture 的身份字段（不再导入已删除模块）。
+_SR_FIELD = "source_revision_context"
+_SR_VERSION_V2 = "source_revision.v2"
 CORE = {k: ([] if k in ("main_events", "causal_chain", "character_motives") else "")
-        for k in sr.CORE_FIELDS}
+        for k in ("main_events", "climax", "causal_chain", "end_hook",
+                  "character_motives")}
 
 
 def _view(*, ledger=None, context=None, table=None, facts=None, bindings=None) -> dict:
@@ -58,7 +62,7 @@ def _view(*, ledger=None, context=None, table=None, facts=None, bindings=None) -
                        "causal_chain": ["起→承"], "content_note": "匿名样本"},
     }
     if context is not None:
-        v["plan_basis"][sr.FIELD] = context
+        v["plan_basis"][_SR_FIELD] = context
     if ledger is not None:
         v["plan_basis"][fs.CONTEXT_FIELD] = ledger
     return v
@@ -290,7 +294,7 @@ def test_a_second_split_keeps_the_first_ledger_entry_and_stable_uids():
 # ---- 折叠准入 ----
 
 def _context(*, targets=("f01",), baseline_claim=CLAIMS["f02"]) -> dict:
-    return {"version": sr.VERSION_V2, "novel_digest": NOVEL_DIGEST,
+    return {"version": _SR_VERSION_V2, "novel_digest": NOVEL_DIGEST,
             "base_digest": BASE_DIGEST, "targets": list(targets),
             "baseline_facts": [{"uid": u, "claim": CLAIMS[u]} for u in ("f01", "f02", "f03")],
             "baseline_core": copy.deepcopy(CORE)}
@@ -298,41 +302,14 @@ def _context(*, targets=("f01",), baseline_claim=CLAIMS["f02"]) -> dict:
 
 def _with_context(cand, **kw) -> dict:
     _v = copy.deepcopy(cand)
-    _v["plan_basis"][sr.FIELD] = _context(**kw)
+    _v["plan_basis"][_SR_FIELD] = _context(**kw)
     return _v
 
 
-def test_collapse_lets_the_source_admission_read_the_split_candidate():
-    _cand, _, _ = _apply()
-    _led = _cand["plan_basis"][fs.CONTEXT_FIELD]["splits"][0]
-    _led["baseline_claim"] = CLAIMS["f02"]
-    _v = _with_context(_cand)
-    assert sr.admission_problems(_v) == []
-    _collapsed, _problems = fs.collapse(_v)
-    assert _problems == []
-    assert _collapsed == {"f01": "甲进屋", "f02": "甲说话并离开", "f03": "乙留下"}
 
 
-def test_a_non_target_parent_cannot_launder_a_claim_change_through_the_ledger():
-    _cand, _, _ = _apply()
-    _led = _cand["plan_basis"][fs.CONTEXT_FIELD]["splits"][0]
-    _led["baseline_claim"] = CLAIMS["f02"]
-    _led["parent_claim"] = "甲说话并走开"
-    _led["judgment"]["inputs_digest"] = fs.inputs_digest(
-        "甲说话并走开", _led["children"])
-    _codes = [p["code"] for p in sr.admission_problems(_with_context(_cand))]
-    assert _codes == ["verify_fact_split_context"]
 
 
-def test_deleting_the_ledger_leaves_the_children_to_the_source_rules():
-    """账本整体缺席时，子 uid 的合法性交回 v1/v2：非目标子事实被 v2 拒。"""
-    _cand, _, _ = _apply()
-    _v = copy.deepcopy(_cand)
-    _v["plan_basis"].pop(fs.CONTEXT_FIELD)
-    _v["plan_basis"][sr.FIELD] = _context()
-    assert fs.load_problems(_v) == []
-    assert [p["code"] for p in sr.admission_problems(_v)] == \
-        ["verify_source_revision_context"]
 
 
 def test_a_tampered_child_claim_is_rejected_by_the_ledger():
@@ -437,14 +414,15 @@ def test_split_state_needs_the_post_split_record_and_child_support():
 
 
 def test_the_legacy_fact_uid_table_feeds_problem_identity():
-    from step01_script_gen import outline as o
+    from step01_script_gen.orchestrator.outline_structure import (
+        _uid_for, _uid_tables_of)
     _plan = pc.plan_from_view(_view())
-    assert o._uid_tables_of(_plan)["fact"] == ["f01", "f02", "f03"]
-    assert o._uid_for({"kind": "fact", "index": 2}, o._uid_tables_of(_plan)) == "f02"
+    assert _uid_tables_of(_plan)["fact"] == ["f01", "f02", "f03"]
+    assert _uid_for({"kind": "fact", "index": 2}, _uid_tables_of(_plan)) == "f02"
     _cand, _, _ = _apply()
     _plan2 = pc.plan_from_view(_cand)
-    assert o._uid_for({"kind": "fact", "index": 2}, o._uid_tables_of(_plan2)) == "f02.1"
-    assert o._uid_tables_of({"presentation": {"fact_uids": ["p1"]}})["fact"] == ["p1"]
+    assert _uid_for({"kind": "fact", "index": 2}, _uid_tables_of(_plan2)) == "f02.1"
+    assert _uid_tables_of({"presentation": {"fact_uids": ["p1"]}})["fact"] == ["p1"]
 
 
 def test_an_explicit_null_fact_uid_table_is_rejected():
@@ -535,15 +513,6 @@ def test_a_ledger_carrier_that_differs_from_the_binding_is_rejected_on_load():
     assert "split_child_carrier_mismatch" in [x["code"] for x in fs.load_problems(_cand)]
 
 
-def test_protocol_problems_classify_the_split_context_code():
-    _cand, _, _ = _apply()
-    _v = _with_context(_cand)
-    _led = _v["plan_basis"][fs.CONTEXT_FIELD]["splits"][0]
-    _led["baseline_claim"] = CLAIMS["f02"]
-    _led["parent_claim"] = "甲说话并走开"
-    _led["judgment"]["inputs_digest"] = fs.inputs_digest("甲说话并走开", _led["children"])
-    assert [p["code"] for p in sr.protocol_problems({}, _v)] == \
-        ["verify_fact_split_context"]
 
 
 # ---- 双轴状态与来源准入 ----

@@ -148,107 +148,19 @@ def test_revision_request_freezes_default_narrators_too(name):
 # ---------------------------------------------------------------------------
 # ③ 合法路径：声源不变 / 等价表示
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("name", ["A", "B"])
-def test_unchanged_voice_roles_are_applied_and_reloaded(name):
-    base = _base(_SAMPLES[name])
-    cand = copy.deepcopy(base)
-    # 只改与声音身份无关的证据更正：有效声源不动
-    cand["evidence_updates"] = [{"fact_uid": base["frozen_facts"][0]["uid"],
-                                 "evidence": base["frozen_facts"][0]["evidence"]}]
-    view, probs, result = _apply(base, cand)
-    assert result["kind"] == "applied", (result, probs)
-    assert _codes(probs) == []
-    plan = pc.plan_from_view(view)
-    roles = [narration_role(e) for e in plan["narration_lines"]]
-    assert roles == [narration_role(u) for u in base["narration_units"]], roles
 
 
-def test_absent_and_explicit_narrator_are_interchangeable():
-    """等价表示不误报换声源：缺席 → 显式 narrator、显式 narrator → 缺席都接受."""
-    base = _base(_SAMPLE_A)
-    uid = base["narration_units"][0]["uid"]
-    assert "voice_role" not in _unit(base, uid)
-
-    cand = copy.deepcopy(base)
-    _unit(cand, uid)["voice_role"] = "narrator"
-    view, probs, result = _apply(base, cand)
-    assert result["kind"] == "applied", (result, _codes(probs))
-    assert _unit(view, uid)["voice_role"] == "narrator"
-
-    explicit_base = copy.deepcopy(base)
-    _unit(explicit_base, uid)["voice_role"] = "narrator"
-    explicit_base_plan = pc.plan_from_view(explicit_base)
-    base2, _p2 = pc.view_from_plan(explicit_base_plan)
-    assert [p["code"] for p in _p2] == [], _p2
-    cand2 = copy.deepcopy(base2)
-    del _unit(cand2, uid)["voice_role"]
-    view2, probs2, result2 = _apply(base2, cand2)
-    assert result2["kind"] == "applied", (result2, _codes(probs2))
-    assert narration_role(_unit(view2, uid)) == "narrator"
 
 
 # ---------------------------------------------------------------------------
 # ④ 反例：缺省声源被悄悄改掉
 # ---------------------------------------------------------------------------
-def test_default_narration_cannot_be_turned_into_a_character():
-    base = _base(_SAMPLE_A)
-    uid = base["narration_units"][0]["uid"]
-    cand = copy.deepcopy(base)
-    _unit(cand, uid)["voice_role"] = "阿禾"
-    view, probs, result = _apply(base, cand)
-    assert view is None and result["kind"] == "illegal", result
-    codes = _codes(probs)
-    assert "view_voice_role_changed" in codes, codes
-    rec = [p for p in probs if p["code"] == "view_voice_role_changed"][0]
-    assert rec["ref"] == uid, rec
-    assert rec["path"] == "narration_units[%s].voice_role" % uid, rec
-    assert "narrator" in rec["reason"] and "阿禾" in rec["reason"], rec
 
 
-def test_explicit_role_cannot_be_dropped_back_to_narrator():
-    base = _base(_SAMPLE_B)
-    uid = base["narration_units"][2]["uid"]
-    cand = copy.deepcopy(base)
-    del _unit(cand, uid)["voice_role"]
-    view, probs, result = _apply(base, cand)
-    assert view is None and result["kind"] == "illegal", result
-    assert "view_voice_role_changed" in _codes(probs), _codes(probs)
 
 
-def test_role_cannot_switch_to_another_role():
-    base = _base(_SAMPLE_A)
-    uid = base["narration_units"][1]["uid"]
-    cand = copy.deepcopy(base)
-    _unit(cand, uid)["voice_role"] = "老周"
-    view, probs, result = _apply(base, cand)
-    assert view is None and result["kind"] == "illegal", result
-    assert "view_voice_role_changed" in _codes(probs), _codes(probs)
 
 
-def test_delete_and_recreate_with_a_new_uid_is_refused():
-    """删除原声音身份、用新 uid 换说话人 = 换声源，不许从新身份绕过去."""
-    base = _base(_SAMPLE_A)
-    uid = base["narration_units"][0]["uid"]
-    cand = copy.deepcopy(base)
-    old = _unit(cand, uid)
-    cand["narration_units"] = [u for u in cand["narration_units"] if u.get("uid") != uid]
-    cand["narration_units"].insert(0, {"uid": "new:v1", "text": old["text"],
-                                       "source": old.get("source") or {},
-                                       "voice_role": "阿禾"})
-    # 结构也要跟着闭合，否则会先在引用层被判悬空——这里要验的正是"结构合法、身份被换掉"。
-    for beat in cand["beats"]:
-        if (beat.get("voice_ref") or {}).get("uid") == uid:
-            beat["voice_ref"] = {"kind": pc.KIND_NARRATION, "uid": "new:v1"}
-    for binding in cand["fact_bindings"]:
-        binding["carriers"] = [
-            {"kind": pc.KIND_NARRATION, "uid": "new:v1"}
-            if (c.get("uid") == uid and c.get("kind") == pc.KIND_NARRATION) else c
-            for c in binding["carriers"]]
-    view, probs, result = _apply(base, cand)
-    assert view is None and result["kind"] == "illegal", result
-    rec = [p for p in probs if p["code"] == "view_voice_role_changed"]
-    assert rec and rec[0]["ref"] == uid, probs
-    assert rec[0]["path"] == "narration_units[%s]" % uid, rec[0]
 
 
 # ---------------------------------------------------------------------------
@@ -303,24 +215,8 @@ def _reclass_to_dialogue(base: dict, uid: str, *, voice_role=None) -> dict:
     return cand
 
 
-def test_narration_to_dialogue_reclass_is_the_one_provable_handoff():
-    """既有重分类保留：正文逐字相同、有效声源相同 ⇒ 同一声音换了承载."""
-    base = _base(_SAMPLE_A)
-    uid = base["narration_units"][0]["uid"]
-    view, probs, result = _apply(base, _reclass_to_dialogue(base, uid))
-    assert result["kind"] == "applied", (result, _codes(probs))
-    assert uid not in [u["uid"] for u in view["narration_units"]]
-    assert [u["text"] for u in view["dialogue_units"]] == [base["narration_units"][0]["text"]]
 
 
-def test_handoff_that_changes_the_speaker_is_refused():
-    """同文本但换了说话人的"重分类"仍是换声源，不能借重分类放行."""
-    base = _base(_SAMPLE_A)
-    uid = base["narration_units"][0]["uid"]
-    cand = _reclass_to_dialogue(base, uid, voice_role="阿禾")
-    view, probs, result = _apply(base, cand)
-    assert view is None and result["kind"] == "illegal", result
-    assert "view_voice_role_changed" in _codes(probs), _codes(probs)
 
 # ---------------------------------------------------------------------------
 # ⑥ 撤下一条旁白是合法修法（2026-11-05，run 20261105T224857-15972 的根因）
@@ -340,19 +236,6 @@ def _remove_narration(base: dict, uid: str, *, rebind_to_visual: bool = True) ->
     return cand
 
 
-@pytest.mark.parametrize("name", ["A", "B"])
-def test_removing_a_narration_and_rebinding_its_fact_to_visual_is_applied(name):
-    """预算反馈里的 `must_delete` 是**既有合法修法**：撤下声音 + 事实改挂画面.
-
-    旧口径把"uid 不见了"直接判成换声源，于是反馈自己给出的修法在第一毫秒被拒收
-    （run 20261105T224857-15972：第 2/3 轮都死在这一条）。
-    """
-    base = _base(_SAMPLES[name])
-    uid = base["narration_units"][0]["uid"]
-    view, probs, result = _apply(base, _remove_narration(base, uid))
-    assert result["kind"] == "applied", (result, _codes(probs))
-    assert uid not in [u["uid"] for u in view["narration_units"]]
-    assert pc.view_problems(view) == []
 
 
 def test_delta_entry_allows_removing_a_narration_too():
@@ -375,41 +258,6 @@ def test_delta_entry_allows_removing_a_narration_too():
     assert uid not in [u["uid"] for u in view["narration_units"]]
 
 
-def test_removal_still_requires_the_structure_to_close():
-    """撤下不等于放行：承载/引用不闭合照样拒收（不是"删了就没事"）."""
-    base = _base(_SAMPLE_A)
-    uid = base["narration_units"][0]["uid"]
-    view, probs, result = _apply(base, _remove_narration(base, uid, rebind_to_visual=False))
-    assert view is None and result["kind"] == "illegal", result
-    assert "view_binding_dangling" in _codes(probs), _codes(probs)
 
 
-def test_delta_instruction_and_protected_rule_agree_with_the_guard():
-    """提示与守卫**同一口径**：撤下合法、同句换人非法（2026-11-05 根因的防回归）.
 
-    旧 _PLAN_DELTA_INSTRUCTION 第 8 条写"移出非必需声音"，而守卫把任何删除都判成
-    换声源；同一份请求里两条规则互相拆台，模型照做的每一轮都被拒收。
-    """
-    ins = o._render_duration_template(o._PLAN_DELTA_INSTRUCTION)
-    assert "移出非必需声音" not in ins, "旧的、与守卫冲突的措辞又回来了"
-    assert "撤下一条旁白是允许的" in ins, ins
-    assert "同一句换人念" in ins, ins
-    rule = o.render_view_protected_rule()
-    assert "整条撤下" in rule and "是允许的" in rule, rule
-    assert "同一句正文不许换人念" in rule, rule
-
-def test_removal_cannot_move_the_same_sentence_onto_another_voice():
-    """把基线旁白的正文原样挪到**已有**的角色单元上，仍是换声源——不是"撤下"."""
-    base = _base(_SAMPLE_A)
-    uid = base["narration_units"][0]["uid"]
-    lost_text = _unit(base, uid)["text"]
-    cand = _remove_narration(base, uid)
-    other = cand["narration_units"][0]          # 样本 A 的另一条：显式角色「阿禾」
-    assert narration_role(other) == "阿禾"
-    other["text"] = lost_text                   # 同一句正文，换成角色发声
-    view, probs, result = _apply(base, cand)
-    assert view is None and result["kind"] == "illegal", result
-    rec = [p for p in probs if p["code"] == "view_voice_role_changed"]
-    assert rec and rec[0]["ref"] == uid, probs
-    assert rec[0]["path"] == "narration_units[%s]" % uid, rec[0]
-    assert "阿禾" in rec[0]["reason"], rec[0]

@@ -81,22 +81,7 @@ def test_guard_does_not_flag_prose_mention_without_a_carrier_declaration():
     assert beat_carrier_format_problem(beat, 1) is None
 
 
-def test_plan_contract_reports_format_before_carrier_semantics():
-    plan = _plan([_beat("；载体：旁白1")])
-    records = plan_contract_records(plan, novel_text=NOVEL, require_verification=False)
-    assert records, records
-    assert records[0]["code"] == "carrier_format_invalid"
-    assert records[0]["index"] == 1
-    assert "；载体：" in records[0]["reason"]
-    assert "没有标载体" in records[0]["reason"]
 
 
-def test_valid_plan_has_no_format_problem():
-    plan = _plan([_beat("｜载体：旁白1")])
-    records = plan_contract_records(plan, novel_text=NOVEL, require_verification=False)
-    assert "carrier_format_invalid" not in [r.get("code") for r in records]
 
 
-def test_new_code_is_registered_as_ops_fix():
-    from step01_script_gen import outline as o
-    assert o.PLAN_FIX_CAPABILITY["carrier_format_invalid"] == ("ops", "shot_beats")

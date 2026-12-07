@@ -272,31 +272,8 @@ def test_evaluate_plan_no_carrier_marker_is_explicit_stop():
     assert any("代码不代决" in r for r in rep["reasons"])
 
 
-def test_plan_core_preserved_allows_carrier_only_beat_diff():
-    """重选只改「｜载体：…」标注 → 放行；改节拍本体 → 拒收（九审 P1-2 配套）."""
-    from step01_script_gen.outline import _plan_core_preserved
-
-    old = {"shot_beats": ["节拍：恐吓隐瞒｜载体：台词2", "节拍：泛舟｜载体：画面"],
-           "required_facts": ["F"]}
-    new = {"shot_beats": ["节拍：恐吓隐瞒｜载体：台词1", "节拍：泛舟｜载体：画面"],
-           "required_facts": ["F"]}
-    assert _plan_core_preserved(old, new) == ""
-
-    new_bad = {"shot_beats": ["节拍：恐吓+灭口｜载体：台词1",
-                              "节拍：泛舟｜载体：画面"],
-               "required_facts": ["F"]}
-    assert _plan_core_preserved(old, new_bad) == "shot_beats"
 
 
-def test_replan_carrier_feedback_block_rendered():
-    """载体悬空触发重选时，反馈块必须点名悬空节拍并给出更新规则."""
-    from step01_script_gen.outline import _budget_feedback_block
-
-    plan = _plan_with_carrier(["节拍：恐吓隐瞒｜载体：台词2"], ["张十三道：住嘴！"])
-    rep = evaluate_plan(plan, novel_text="张十三说：住嘴。他吓坏了。")
-    block = _budget_feedback_block(rep, plan)
-    assert "载体" in block and "台词2" in block
-    assert "上一版计划" in block
 
 
 # ---------------------------------------------------------------------------
@@ -428,68 +405,8 @@ def test_pick_repair_targets_exclusion_preserves_priority():
 # ⑦ 大纲缓存重生成防护（v6.138.1，2026-09-26 实跑实证）
 # ---------------------------------------------------------------------------
 
-def test_outline_cache_rotation_backs_up_and_warns_on_regression(tmp_path, capsys):
-    """缓存键变化（规则演进）→ 覆盖前旧计划留 .bak；新计划选材变少 → 告警.
-
-    实证（2026-09-26 20:20 run）：outline prompt 变更令缓存失效重生成，新抽样
-    6 句→2 句，成片 38s 撞 duration_budget，且全部历史快照因选材门失格——
-    退化必须可见、旧计划必须可恢复。
-    """
-    import json
-
-    from step01_script_gen.outline import _rotate_outline_cache_on_regen
-
-    cache = tmp_path / "chapter_outline.cache.json"
-    old = {"source_hash": "old-key",
-           "outline": {"dialogue_lines": ["一", "二", "三", "四", "五", "六"],
-                       "shot_beats": ["b"]}}
-    cache.write_text(json.dumps(old, ensure_ascii=False), encoding="utf-8")
-
-    _rotate_outline_cache_on_regen(
-        cache, "new-key",
-        {"dialogue_lines": ["一", "二"], "shot_beats": ["b"]})
-
-    bak = json.loads((tmp_path / "chapter_outline.cache.json.bak").read_text(encoding="utf-8"))
-    assert bak["source_hash"] == "old-key"
-    assert len(bak["outline"]["dialogue_lines"]) == 6
-    assert "6 句 → 2 句" in capsys.readouterr().out
 
 
-def test_outline_cache_rotation_silent_when_not_regressing_or_same_key(tmp_path, capsys):
-    """新计划选材未变少 → 只留档不告警；键相同（重选回写）→ **不再 no-op**.
-
-    v6.143（2026-09-27 复核）：同键覆盖正是**规划重选**的场景，旧实现在这里直接
-    return，把原计划**就地抹掉**（09-26 实测：章 2 那份不可行计划被重选结果替换，
-    `.bak` 不存在、没有恢复入口）。现在无论键是否变化都先落 `.bak`；告警仍只在
-    键变化（规则演进）时报。
-    """
-    import json
-
-    from step01_script_gen.outline import _rotate_outline_cache_on_regen
-
-    cache = tmp_path / "chapter_outline.cache.json"
-    cache.write_text(json.dumps(
-        {"source_hash": "old-key",
-         "outline": {"dialogue_lines": ["一", "二"], "shot_beats": ["b"]}},
-        ensure_ascii=False), encoding="utf-8")
-    _rotate_outline_cache_on_regen(
-        cache, "new-key", {"dialogue_lines": ["一", "二", "三"], "shot_beats": ["b"]})
-    assert (tmp_path / "chapter_outline.cache.json.bak").exists()
-    out = capsys.readouterr().out
-    assert "[WARN]" not in out
-
-    # 键相同 → no-op（重选回写场景，不轮换不告警）
-    cache.write_text(json.dumps(
-        {"source_hash": "new-key",
-         "outline": {"dialogue_lines": ["一", "二", "三"], "shot_beats": ["b"]}},
-        ensure_ascii=False), encoding="utf-8")
-    _rotate_outline_cache_on_regen(
-        cache, "new-key", {"dialogue_lines": [], "shot_beats": ["b"]})
-    assert "[WARN]" not in capsys.readouterr().out
-    # 同键覆盖也必须留旧版（重选回写场景）
-    _bak = json.loads((tmp_path / "chapter_outline.cache.json.bak").read_text(
-        encoding="utf-8"))
-    assert _bak["outline"]["dialogue_lines"] == ["一", "二", "三"], _bak
 
 
 # ---------------------------------------------------------------------------

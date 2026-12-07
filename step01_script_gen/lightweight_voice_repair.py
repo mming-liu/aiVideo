@@ -417,6 +417,13 @@ def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, 
             or _estimate_duration(text) > single_shot_sec()
             or _estimate_duration(text) >= row["sec"]):
         return None
+    # Phase 2（2026-12-07）：候选也必须守计划层硬门②——**以逗号/顿号等分句标点收尾的
+    # 候选不进池/菜单**。旧实现把「原始窗口」和「去尾分句标点」两种变体都放进池，
+    # 于是菜单里存在 `…，` 结尾的选项；模型照菜单选中后，规划层又按硬门②判「半句
+    # 截断」拒收——一处菜单与一处硬门互相矛盾（第 1 章实跑：3 条声音修订全因此作废）。
+    # 去尾变体（`_trimmed_end`）仍保留，故合法短句不受影响。
+    if text[-1] in _CLAUSE_END:
+        return None
     check = _check(row["kind"], text, cap)
     if check["est_sec"] > cap:
         return None
@@ -571,10 +578,9 @@ def _best_case(rows, ctx_trim, *, full=True):
 
 
 def _fits_budget(best, goal, ceiling):
-    # 目标只影响"是否值得修"，**不能**把软目标当硬门：只要 ≤ 合法上限、条数/字数
-    # 在本次策略内，就是合法解；高于目标不等于没有合法解。
-    return (best["seconds"] <= min(float(goal), float(ceiling)) + 0.01
-            and best["lines"] <= line_limit() and best["han"] <= han_limit())
+    # 目标只影响"是否值得修"，**不能**把软目标当硬门；合法解只看时长硬门
+    # （Phase 2：条数/汉字已降为 Prompt 软建议，不再参与可行性判定）。
+    return best["seconds"] <= min(float(goal), float(ceiling)) + 0.01
 
 
 def _blocked_reason(row):
@@ -593,8 +599,10 @@ def prepare(answer, novel, ids=None):
     characters = [str(x).strip() for x in (answer.get("characters") or []) if str(x).strip()]
     seconds = total(rows)
     _, ceiling = pf.budget_band()
+    # Phase 2（2026-12-07）：硬门只剩**总时长**与**单条秒数**。条数/汉字是 Prompt
+    # 软建议，不再触发 trim/删除/「must 修正」——避免正常章节被策略阈值一票否决。
     over_time = seconds > ceiling + 0.01
-    trim = over_time or len(rows) > line_limit() or sum(r["han"] for r in rows) > han_limit()
+    trim = over_time
     # P1（2026-12-07）：单条硬门只认秒数（42 字是提示里的策略软建议，不是拦截判据）
     bad = [r for r in rows if r["single_sec"] > single_shot_sec()]
     if not trim and not bad:
@@ -647,17 +655,9 @@ def _row_view(r):
 
 
 def hard_reduction_lines(ctx) -> list:
-    """条数、汉字、时长、单条四维各自的硬减量（超限才列出；未超限的项不产生指令）."""
+    """**硬门**维度的硬减量（Phase 2：只剩时长与单条秒数；条数/汉字为软建议）."""
     rows = ctx["rows"]
     hard = []
-    excess_lines = len(rows) - line_limit()
-    if excess_lines > 0:
-        hard.append(f"条数 {len(rows)} > 上限 {line_limit()}，必须至少用空串删除 {excess_lines} 条"
-                    "（仅 deletable=true 的条目可删）")
-    han_total = sum(int(r.get("han") or 0) for r in rows)
-    excess_han = han_total - han_limit()
-    if excess_han > 0:
-        hard.append(f"汉字 {han_total} > 上限 {han_limit()}，必须至少净减 {excess_han} 字")
     reduction = round(ctx["seconds"] - ctx["goal"], 2)
     if reduction > 0:
         hard.append(f"时长 {ctx['seconds']} 秒，必须至少净缩短 {reduction} 秒（到 {ctx['goal']} 秒以内）")
@@ -690,7 +690,8 @@ def prompt(ctx):
             + (f"必须处理的超限条目：{'、'.join(must)}。" if must else "")
             + "若某条在 replacements 里确实没有能保住其 claims 的选项，把它写进 unfixable 并说明缺了哪层内容，"
             "其余条目照常修订；unfixable 不能代替可做的修订。"
-            f"声音策略：{line_limit()} 条、{han_limit()} 个汉字、每条 {max_line_han()} 字；"
+            f"声音策略参考：{line_limit()} 条、{han_limit()} 个汉字、每条 {max_line_han()} 字"
+            "（这些是软建议，超出不拒收；硬门是单条秒数与总时长）；"
             f"合法总时长硬上限 {ceiling_sec():g} 秒，软目标约 {target_sec():g} 秒（高于软目标不等于不合法）。"
             f"当前稿正文合计 {ctx['seconds']} 秒，必须净缩短"
             + (f"至少 {reduction} 秒（到 {ctx['goal']} 秒以内）。" if reduction else "，锁定项不动。")
@@ -703,6 +704,12 @@ def apply(answer, ctx, response):
 
     A partial fix is a valid transaction as long as the total strictly decreases; whether the
     candidate is final is decided by re-running `prepare` on it.
+
+    Phase 2（2026-12-07）：**逐条独立接收**——模型偶尔会给出个别越界修订（如把相邻
+    条目的替换文本抄到另一条、或改到锁定条目），旧实现一条非法就整份拒收，于是一次
+    协议小错就把整轮修订作废并直接 BLOCK（第 1 章实跑：D12 抄了 D10 的替换文本）。
+    现在只丢弃**非法的那一条**、其余合法修订照常生效；全部不可用或没有任何净下降时
+    才报错，由调用方退回整稿重生成。
     """
     if not isinstance(response, dict) or "edits" not in response or not set(response) <= {
             "edits", "unfixable"}:
@@ -722,27 +729,36 @@ def apply(answer, ctx, response):
         raise ValueError("没有可应用的声音修订，也没有说明不可修原因")
     result = copy.deepcopy(answer)
     seen = set()
+    applied = 0
+    rejected: list[str] = []
     for edit in edits:
         if not isinstance(edit, dict) or set(edit) != {"id", "text"}:
-            raise ValueError("修订项只能包含 id 和 text")
+            rejected.append("修订项只能包含 id 和 text")
+            continue
         uid, text = edit["id"], edit["text"]
         if not isinstance(uid, str) or uid in seen or uid not in by_id or not isinstance(text, str):
-            raise ValueError("声音编号不存在、重复或正文类型错误")
+            rejected.append("声音编号不存在、重复或正文类型错误")
+            continue
         seen.add(uid)
         r = by_id[uid]
         if not r["editable"]:
-            raise ValueError(f"{uid} 已锁定")
-        # E4：把「不可删」与「替换词不在候选里」拆成两类报错——原先把两种情况挤在
-        # 同一句 `不允许此替换或删除` 里，重试轮拿不到可执行的修正方向，只能盲猜
-        # （第 2 章 D12 连错两次的成因）。禁止用空串删除时必须点名 deletable=false。
+            rejected.append(f"{uid} 已锁定")
+            continue
+        # E4：把「不可删」与「替换词不在候选里」拆成两类原因——重试轮拿到的反馈
+        # 必须可执行（第 2 章 D12 连错两次的成因）。禁止用空串删除时点名 deletable=false。
         if not text and not r["deletable"]:
-            raise ValueError(f"{uid} 不可删除（deletable=false）")
+            rejected.append(f"{uid} 不可删除（deletable=false）")
+            continue
         if text and text not in r["replacements"]:
-            raise ValueError(f"{uid} 替换文本不在 replacements 候选列表内")
+            rejected.append(f"{uid} 替换文本不在 replacements 候选列表内")
+            continue
         beat = result["events"][r["event"]]["beats"][r["beat"]]
         beat["voice_text"] = text
         if not text:
             beat.update(voice_kind="none", speaker="")
+        applied += 1
+    if not applied:
+        raise ValueError("没有一条修订可用：" + "；".join(rejected[:4]))
     after = total(voices(result))
     before_rows, after_rows = voices(answer), voices(result)
     lines_down = len(after_rows) < len(before_rows)

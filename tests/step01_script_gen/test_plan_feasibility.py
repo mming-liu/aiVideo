@@ -619,157 +619,22 @@ def _patch_outline_service(monkeypatch, script: list) -> dict:
     return box
 
 
-def test_replan_feedback_carries_code_computed_numbers(monkeypatch):
-    """重选的提示里必须有**代码算出**的数字与规划目标——这就是"有数值反馈"这条验收."""
-    import step01_script_gen.outline as o
-
-    plan = _plan()                       # 12 句真实对白 → 80.48s > 75s
-    box = _patch_outline_service(monkeypatch, [_plan_response(_LINES[:2])])
-    new_plan, info = o.enforce_budget_by_replanning(
-        plan, _SOURCE, model=None, base_prompt="BASE-PROMPT", system_prompt="SYS")
-    _prompt = box["prompts"][0]
-    assert _prompt.startswith("BASE-PROMPT"), "重选必须复用同一份大纲提示"
-    assert "80.48" in _prompt, "没有把代码算出的对白估时反馈回去"
-    from shared.config import DURATION_TARGET_MAX_SEC, DURATION_TARGET_MIN_SEC
-    assert "60-75" in _prompt, "没有把生效合法区间交出去"
-    assert ("%g-%g" % (DURATION_TARGET_MIN_SEC, DURATION_TARGET_MAX_SEC)) in _prompt, \
-        "没有把规划目标区间交出去"
-    assert '"dialogue_lines"' in _prompt, "没有把上一版计划带回去"
-    assert info["rounds"] == 1 and info["before_dialogue_sec"] == pytest.approx(80.48, abs=0.05)
-    assert info["result"] == "feasible" and info["after_lines"] == 2, info
-    assert new_plan["dialogue_lines"] == _LINES[:2]
 
 
-def test_replan_is_rejected_when_core_fields_change(monkeypatch):
-    """必保留事实 / 事件顺序被改动 → **不接受**（宁可用首版计划去报告需拆集）."""
-    import step01_script_gen.outline as o
-
-    plan = _plan()
-    _tampered = json.loads(_plan_response(_LINES[:2]))
-    _tampered["required_facts"] = ["她被杀｜原文证据：编造的"]
-    _tampered["main_events"] = ["换个顺序的事件", "事件2", "事件1"]
-    _patch_outline_service(monkeypatch, [json.dumps(_tampered, ensure_ascii=False)])
-    back, info = o.enforce_budget_by_replanning(plan, _SOURCE)
-    assert back is plan, "核心字段被改时不得采纳新计划"
-    assert info["result"] == "replan_failed", info
 
 
-def test_replan_runs_exactly_one_round(monkeypatch):
-    """重选后仍超限 → **不再试第二次**（用户要的是"一次"，不是新的修复轮）."""
-    import step01_script_gen.outline as o
-
-    plan = _plan()
-    box = _patch_outline_service(monkeypatch, [_plan_response(_LINES)])
-    new_plan, info = o.enforce_budget_by_replanning(plan, _SOURCE)
-    assert len(box["prompts"]) == 1, "只允许一轮重选"
-    assert info["rounds"] == 1 and info["result"] == "infeasible", info
-    # 返回**重选后**的计划（数字最新），"需拆集"由生成前的门按它报告
-    assert new_plan["dialogue_lines"] == _LINES
 
 
-def test_replan_failure_keeps_the_first_plan(monkeypatch):
-    """重选调用失败 → 原样保留首版计划（不静默降级、不换一份来源不明的计划）."""
-    import step01_script_gen.outline as o
-
-    plan = _plan()
-    _patch_outline_service(monkeypatch, [RuntimeError("boom")])
-    back, info = o.enforce_budget_by_replanning(plan, _SOURCE)
-    assert back is plan and info["result"] == "replan_failed", info
-    # 原因要**分别记录**（用户 2026-09-25）：这不是"本集不可行"的判定
-    assert info["detail"].startswith("call_failed"), info
 
 
-def test_replan_call_failure_is_not_reported_as_teardown(monkeypatch, tmp_path):
-    """重选**没跑成** ≠ 本集不可行：异常**开头**与诊断产物都不得作拆集结论（用户 2026-09-25）."""
-    import step01_script_gen.outline as o
-
-    plan = _plan()
-    _patch_outline_service(monkeypatch, [RuntimeError("network down")])
-    _back, info = o.enforce_budget_by_replanning(plan, _SOURCE)
-    plan["plan_replan"] = info
-    with pytest.raises(pf.PlanInfeasibleError) as _e:
-        pf.check_plan_before_generation(plan, chapter_dir=tmp_path, novel_text=_SOURCE)
-    _msg = str(_e.value)
-    _head = _msg.split("：", 1)[0]
-    assert "重选未完成" in _head, _head
-    assert "需拆集" not in _head and "本集规划不可行" not in _head, (
-        "调用失败不得在开头写成内容结论：%s" % _head)
-    assert "⇒ 不生成完整稿" in _msg, _msg
-    assert "STEP01_FORCE_REPLAN=1" in _msg, "必须给出明确的重新规划入口"
-    # 首版超预算的**数字事实**照旧保留
-    assert "超预算上限" in _msg and "80.48" in _msg, _msg
-    _d = json.loads((tmp_path / "step01_plan_infeasible.json").read_text(encoding="utf-8"))
-    assert _d["verdict"] == "infeasible", "计划本身的读数（超预算）要保留"
-    assert _d["conclusion"] == "replan_incomplete", _d["conclusion"]
-    assert _d["replan"]["result"] == "replan_failed", _d["replan"]
-    assert not any("拆集" in s for s in _d["suggestions"]), _d["suggestions"]
 
 
-def test_replan_still_over_budget_is_reported_as_teardown(monkeypatch, tmp_path):
-    """只有**真的重选过一轮仍超预算**，才是"需拆集"的结论（异常开头与诊断都要这么写）."""
-    import step01_script_gen.outline as o
-
-    plan = _plan()
-    _patch_outline_service(monkeypatch, [_plan_response(_LINES)])   # 重选后还是 12 句
-    _back, info = o.enforce_budget_by_replanning(plan, _SOURCE)
-    assert info["result"] == "infeasible", info
-    plan["plan_replan"] = info
-    with pytest.raises(pf.PlanInfeasibleError) as _e:
-        pf.check_plan_before_generation(plan, chapter_dir=tmp_path, novel_text=_SOURCE)
-    _msg = str(_e.value)
-    assert _msg.split("：", 1)[0] == "本集规划不可行／需拆集", _msg
-    # v6.136：文案从"仍超预算"改为"仍不可行"——重选失败含超预算与台词不可表示两类
-    assert "已重选 1 轮后仍不可行" in _msg, _msg
-    _d = json.loads((tmp_path / "step01_plan_infeasible.json").read_text(encoding="utf-8"))
-    assert _d["conclusion"] == "teardown", _d["conclusion"]
 
 
-def test_force_replan_env_is_the_explicit_entry(monkeypatch):
-    """`STEP01_FORCE_REPLAN=1` = 明确的重新规划入口：忽略已记录的结论重跑一轮（不自动重试）."""
-    import step01_script_gen.outline as o
-
-    from step01_script_gen.plan_feasibility import replan_criteria_version
-
-    plan = _plan()
-    # 判据版本必须匹配才会「沿用旧结论」（v6.143，见下一条用例）
-    plan["plan_replan"] = {"rounds": 1, "result": "replan_failed", "detail": "call_failed: x",
-                           "criteria_version": replan_criteria_version()}
-    # 默认：沿用已记录的结论，不调模型
-    box = _patch_outline_service(monkeypatch, [_plan_response(_LINES[:2])])
-    monkeypatch.delenv("STEP01_FORCE_REPLAN", raising=False)
-    _back, info = o.enforce_budget_by_replanning(plan, _SOURCE)
-    assert box.get("prompts", []) == [] and info.get("skipped") == "already_attempted", info
-    # 显式入口：真重跑一轮
-    box2 = _patch_outline_service(monkeypatch, [_plan_response(_LINES[:2])])
-    monkeypatch.setenv("STEP01_FORCE_REPLAN", "1")
-    _back2, info2 = o.enforce_budget_by_replanning(plan, _SOURCE)
-    assert len(box2["prompts"]) == 1, "FORCE=1 必须真的重跑这一轮"
-    assert info2["result"] == "feasible", info2
 
 
-def test_replan_conclusion_not_reused_when_criteria_version_changed(monkeypatch):
-    """判据变了 → 旧结论不再沿用（2026-09-27 复核：用旧尺子的量数否定新尺子的重试是错的）."""
-    import step01_script_gen.outline as o
-
-    plan = _plan()
-    plan["plan_replan"] = {"rounds": 1, "result": "infeasible", "detail": "",
-                           "criteria_version": "old-version-xx"}
-    monkeypatch.delenv("STEP01_FORCE_REPLAN", raising=False)
-    box = _patch_outline_service(monkeypatch, [_plan_response(_LINES[:2])])
-    _back, info = o.enforce_budget_by_replanning(plan, _SOURCE)
-    assert len(box.get("prompts") or []) == 1, "判据版本不匹配时必须真正重跑这一轮"
-    assert info.get("skipped") != "already_attempted", info
-    assert info.get("criteria_version"), info
 
 
-def test_replan_conclusion_records_criteria_version(monkeypatch):
-    """重选结论必须记下判据版本（否则下次无从判断能不能沿用）."""
-    import step01_script_gen.outline as o
-
-    monkeypatch.setenv("STEP01_FORCE_REPLAN", "1")
-    _patch_outline_service(monkeypatch, [_plan_response(_LINES[:2])])
-    _back, info = o.enforce_budget_by_replanning(_plan(), _SOURCE)
-    assert info.get("criteria_version"), info
 
 
 def _patch_budget_verification(monkeypatch):
@@ -810,59 +675,8 @@ def _patch_budget_verification(monkeypatch):
     monkeypatch.setattr(content_verify, 'verify_view_with_service', verify)
 
 
-def test_cached_plan_is_still_checked_and_replan_is_written_back(tmp_path, monkeypatch):
-    """缓存命中的计划也要过预算关；重选结果回写缓存，下次不再烧模型."""
-    import step01_script_gen.outline as o
-
-    _patch_budget_verification(monkeypatch)
-
-    _cache = tmp_path / "chapter_outline.cache.json"
-    # 第一轮：首版超预算 → 重选 → 回写缓存
-    _patch_outline_service(monkeypatch, [_plan_response(_LINES), _plan_response(_LINES[:2])])
-    p1 = o.generate_outline(_SOURCE, cache_path=_cache)
-    assert p1["dialogue_lines"] == _LINES[:2] and p1["plan_replan"]["result"] == "feasible"
-    assert _cache.exists()
-    # 第二轮：命中缓存（不再调模型）→ 拿到的就是重选后的计划
-    box = _patch_outline_service(monkeypatch, [])
-    p2 = o.generate_outline(_SOURCE, cache_path=_cache)
-    assert p2["dialogue_lines"] == _LINES[:2]
-    assert box.get("prompts", []) == [], "缓存命中且计划可行时不该再调模型"
 
 
-def test_a_failed_plan_is_never_reused_from_the_cache(tmp_path, monkeypatch):
-    """工作包 §4 C：**可执行缓存不包含失败版本**，历史失败元数据不能替代本轮验收.
-
-    旧口径"缓存里那份仍超限的计划下一轮不再重选"把**失败版本**留在了可执行缓存里；
-    C 阶段裁决：失败版本不写缓存（下一轮从首版重新规划）。"只重选一次"仍对**同一份
-    在内存里的计划版本**成立（本用例后半段）。
-    """
-    import step01_script_gen.outline as o
-
-    _patch_budget_verification(monkeypatch)
-
-    _cache = tmp_path / "chapter_outline.cache.json"
-    box1 = _patch_outline_service(monkeypatch, [_plan_response(_LINES), _plan_response(_LINES)])
-    # 2026-10-02（工作包 §4 D）：结论从**结构化结果**读——`generate_outline` 只转发
-    # `executable=True` 的计划，超预算的计划不再被当成"计划"返回。
-    _r1 = o.generate_outline_result(_SOURCE, cache_path=_cache)
-    assert len(box1["prompts"]) == 2, "首轮：首版 + 一次重选（重选后内容没变 ⇒ no_change 收口）"
-    assert _r1["executable"] is False and _r1["source"] == "initial"
-    assert _r1["revision"]["stop_reason"] == "no_change", _r1["revision"]
-    assert "budget_infeasible" in _r1["acceptance"]["codes"], _r1["acceptance"]["codes"]
-    assert not _cache.exists(), "未通过统一验收的版本**不许**写进可执行缓存"
-    # 第二轮：缓存里没有失败版本 ⇒ **从首版重新规划**（不是"沿用失败结论、0 次调用"）
-    box2 = _patch_outline_service(monkeypatch, [_plan_response(_LINES), _plan_response(_LINES)])
-    _r2 = o.generate_outline_result(_SOURCE, cache_path=_cache)
-    assert box2.get("prompts"), "缓存里没有失败版本 ⇒ 本轮必须重新规划"
-    assert _r2["cache"]["hit"] is False, _r2["cache"]
-    assert not _cache.exists(), "仍然不可行 ⇒ 仍然不写缓存"
-    # 同一份**在内存里**的计划版本，"只重选一次"仍对**流水线直调**成立（控制器驱动时
-    # 额度归控制器管，见 C 阶段用例）；这里显式带上重选元数据，走的正是直调口径。
-    _in_mem = dict(_r1["plan"])
-    _in_mem["plan_replan"] = {"result": "infeasible",
-                              "criteria_version": pf.replan_criteria_version()}
-    _p2, _info2 = o.enforce_budget_by_replanning(_in_mem, _SOURCE)
-    assert _info2.get("skipped") == "already_attempted", _info2
 
 
 # ---------------------------------------------------------------------------
@@ -953,13 +767,6 @@ def test_compressed_summary_keeps_climax_and_packs_what_fits():
 # ---------------------------------------------------------------------------
 # 10) 规划契约：提示里必须写明判定用的预算数字（否则规划器无从"先算再选"）
 # ---------------------------------------------------------------------------
-def test_outline_prompt_states_the_budget_it_is_judged_by():
-    from shared.config import DURATION_MAX_SEC, DURATION_MIN_SEC
-    from step01_script_gen.outline import OUTLINE_PROMPT, _TARGET_MAX_SEC, _TARGET_MIN_SEC
-
-    assert "合法 %d-%d 秒" % (DURATION_MIN_SEC, DURATION_MAX_SEC) in OUTLINE_PROMPT
-    assert "规划目标 %d-%d 秒" % (_TARGET_MIN_SEC, _TARGET_MAX_SEC) in OUTLINE_PROMPT
-    assert "留出时间" in OUTLINE_PROMPT
 
 
 # ---------------------------------------------------------------------------
@@ -1394,51 +1201,8 @@ def test_evaluate_plan_keeps_multi_sentence_long_line_feasible():
     assert rep["dialogue_unrepresentable"] == []
 
 
-def test_replan_feedback_names_unrepresentable_lines():
-    """重选反馈必须点名不可表示台词并带上必保留事实/事件顺序硬边界."""
-    import step01_script_gen.outline as o
-
-    rep = {"budget": {"min": 60, "max": 90}, "dialogue_lines": 1,
-           "dialogue_sec": 21.59, "lower_bound_sec": 21.59,
-           "beats": 3, "beats_floor_sec": 9.0,
-           "dialogue_unrepresentable": [{"line": _X84, "est_sec": 21.59,
-                                         "reason": "估时 21.6s 超单镜上限 12s…"}]}
-    block = o._budget_feedback_block(rep, {"dialogue_lines": [_X84],
-                                           "shot_beats": ["b1", "b2"]})
-    assert "且慢" in block and "21.6" in block, "必须点名台词与估时"
-    assert "必保留事实" in block and "事件顺序" in block, "必须带上硬边界"
-    assert "逐字" in block, "替换台词同样必须逐字来自原文"
-    # 六审 P1-1：可表示性单独触发（预算内）也必须附完整旧计划——
-    # "其余字段原样返回"要求模型看得见旧字段，否则重选必被 _plan_core_preserved 拒收
-    assert '"dialogue_lines"' in block and '"shot_beats"' in block,         "旧计划 JSON 必须附在反馈里"
-    # 预算未超 → 不得出现预算块（"装不下"是假命题）
-    assert "对白一项就" not in block
 
 
-def test_replan_resolves_unrepresentable_dialogue(monkeypatch):
-    """A 判据贯通：计划含不可表示台词 → 重选反馈 → 换成合法原文台词后采纳."""
-    import step01_script_gen.outline as o
-
-    plan = _plan(lines=[_X84], beats=[
-        '节拍：旁人惊呼｜本镜信息目的：推进｜原文依据：“一道寒光刺进了心口”｜载体：台词1',
-        # 画面承载必须落在**正文真的演出这条事实**的节拍上：事实与承载处的比对读的是
-        # 节拍**正文/信息目的**，不再读节拍的「原文依据」（2026-09-30 复核反例：
-        # 把事实引文抄进一个拍别的东西的节拍不算演出）
-        _VISUAL_BEAT,
-        '节拍：收尾｜本镜信息目的：推进｜原文依据：“一道寒光刺进了心口”｜载体：画面',
-    ])
-    # v6.143：可表示性触发走**操作式**——模型回操作，代码在旧计划上应用
-    box = _patch_outline_service(monkeypatch, [json.dumps(
-        {"dialogue_ops": [{"index": 1, "replace_with": "住嘴！"}], "beat_ops": [],
-         # 动了台词就必须逐项声明事实承载，且承载节拍要与事实的原文证据**有交集**
-         # （声明为 台词k 时还会要求该节拍标注同款载体）
-         "fact_carriers": [{"index": 1, "beat": 2, "mode": "画面"}]},
-        ensure_ascii=False)])
-    new_plan, info = o.enforce_budget_by_replanning(
-        plan, _SRC_AB, model=None, base_prompt="BASE", system_prompt="SYS")
-    assert "必保留事实" in box["prompts"][0], "反馈必须点名可表示性问题"
-    assert info["result"] == "feasible" and info["after_unrepresentable"] == 0, info
-    assert new_plan["dialogue_lines"] == ["住嘴！"]
 
 
 def test_find_legal_split_prefers_fewest_parts_and_never_cuts_inside_punct_run():

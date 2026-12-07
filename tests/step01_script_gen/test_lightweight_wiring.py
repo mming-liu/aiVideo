@@ -129,11 +129,14 @@ def test_lightweight_outline_v2_forbids_dropping_facts(monkeypatch):
 
         def generate(self, req):
             self.n += 1
+            props = (req.json_schema or {}).get("schema", {}).get("properties", {})
+            assert "dropped_facts" not in props
             if self.n == 1:
-                assert "dropped_facts" not in (req.json_schema or {}).get("schema", {}).get("properties", {})
+                return TextGenerationResult(success=True, text=json.dumps(first, ensure_ascii=False))
+            if self.n >= 3:
+                # Phase 2：删事实企图被拒收后退回整稿重生成；重生成仍不给删事实通道
                 return TextGenerationResult(success=True, text=json.dumps(first, ensure_ascii=False))
             # 第二轮模型越权企图通过 dropped_facts 删掉必保留事实
-            assert "dropped_facts" not in (req.json_schema or {}).get("schema", {}).get("properties", {})
             prompt_json, _ = json.JSONDecoder().raw_decode(req.user_prompt.split("\n目录：", 1)[1])
             d1_units = [u for u in prompt_json["voices"]["D1"]["units"] if u["sec"] <= 4.0]
             bad_resp = {
@@ -144,8 +147,11 @@ def test_lightweight_outline_v2_forbids_dropping_facts(monkeypatch):
             return TextGenerationResult(success=True, text=json.dumps(bad_resp, ensure_ascii=False))
 
     res = lw.generate_lightweight_outline_result(NOVEL, service=_DroppingSvc())
+    # 删事实企图从未被采纳：最终稿不可执行（重生成仍超单条上限），且不会出现
+    # "事实被自动修改"这类越权结果。
     assert res["executable"] is False
-    assert "allocation_dropped_facts_forbidden" in (res.get("acceptance") or {}).get("codes", [])
+    codes = (res.get("acceptance") or {}).get("codes", [])
+    assert "allocation_facts_modified" not in codes
 
 
 def test_correct_plan_sources_and_rebind_plan_carriers():

@@ -27,13 +27,13 @@ def test_content_duration_ignores_label():
 # P1（2026-12-07）：说话人前缀同样不占发声时长（TTS 不念「某某道：」）
 # ---------------------------------------------------------------------------
 _BODY_60 = ("四年前，你我四人奉命离开应天府，潜入这青州城，足足耗费了四年的时间，"
-            "把佥事大人能够动用的全部财力、物力和人脉都用上了，这才把杨旭扶持起来。")
+            "把佥事大人能够动用的全部财力、物力和人脉都用上了，这才把卫甲扶持起来。")
 
 
 def test_speaker_prefix_is_not_counted_in_duration():
     """真实样本：`甲道：<正文>` 与 `<正文>` 必须同估时（第 2 章 D2 形态）."""
-    assert _estimate_duration("冯西辉道：" + _BODY_60) == _estimate_duration(_BODY_60)
-    assert round(_estimate_duration("冯西辉道：" + _BODY_60), 2) == 15.88
+    assert _estimate_duration("卫乙丙道：" + _BODY_60) == _estimate_duration(_BODY_60)
+    assert round(_estimate_duration("卫乙丙道：" + _BODY_60), 2) == 15.88
 
 
 def test_prefix_with_inner_clause_is_still_body():

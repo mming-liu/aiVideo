@@ -43,23 +43,8 @@ def test_the_mixed_sample_baseline_is_really_broken_across_several_classes():
     assert "carrier_unlabeled" in _codes_before, _codes_before
 
 
-def test_the_legal_response_passes_the_real_entry():
-    """合法修法：真实应用器接受 → 统一验收**归零**（合法解存在的最小证据）."""
-    _new, _why = o.apply_replan_ops(_SAMPLE["base_plan"], _SAMPLE["response"], _SRC)
-    assert isinstance(_new, dict), "合法修法被拒：%s" % str(_why)[:300]
-    assert _codes(_new) == [], _codes(_new)
 
 
-def test_the_sample_verdict_does_not_depend_on_the_names():
-    """通用性：换人名/地点/编号，裁决不变（规格要求"不以样本关键词生效"）."""
-    _blob = json.dumps(_SAMPLE, ensure_ascii=False)
-    _swapped = json.loads(_blob.replace("周明", "沈砚").replace("林青", "柳娘")
-                          .replace("北岸仓库", "西码头仓"))
-    _new, _why = o.apply_replan_ops(_swapped["base_plan"], _swapped["response"],
-                                    _swapped["source"])
-    assert isinstance(_new, dict), "换人名后合法修法被拒：%s" % str(_why)[:200]
-    assert [str(p.get("code"))
-            for p in o.plan_acceptance_problems(_new, _swapped["source"])] == []
 
 
 def test_the_dialogue_line_is_a_real_novel_speech_not_a_narration():

@@ -30,11 +30,38 @@ if str(_ROOT) not in sys.path:
 from shared import content_verification as cv                                # noqa: E402
 from shared import presentation_contract as pc                                # noqa: E402
 from shared.screen_cards.plan import card_relations                           # noqa: E402
-from step01_script_gen import content_verify as cverify                       # noqa: E402
 from step01_script_gen import outline as o                                    # noqa: E402
 from step01_script_gen.plan_revision import RevisionBudget                    # noqa: E402
-from tests.shared.test_reference_identity_contract import (                   # noqa: E402
-    _SRC, _hybrid_base as _hb_base, _hb_plan)
+_LEGAL = json.loads(
+    (_ROOT / "tests" / "step01_script_gen" / "fixtures"
+     / "plan_revision_mixed_legal_plan_v1.json").read_text(encoding="utf-8"))["plan"]
+_VIEW, _ = pc.view_from_plan(_LEGAL)
+_SRC = str((_LEGAL.get("plan_basis") or {}).get("novel_text") or "")
+
+
+def _hybrid_base():
+    """**合法 hybrid 视图**（卡片只在 `screen_hybrid` 下合法）：3 节拍 + 1 卡 + 3 事实."""
+    _h = json.loads(json.dumps(_VIEW))
+    _h.update(mode=pc.MODE_HYBRID, event_binding="declared", narration_units=[])
+    _ev = [str(e) for e in _h["frozen_events"]]
+    for _i, _b in enumerate(_h["beats"]):
+        _b["event_uids"] = list(_ev) if _i == 0 else list(_ev[-1:])
+        if (_b.get("voice_ref") or {}).get("kind") == pc.KIND_NARRATION:
+            _b["voice_ref"] = None
+    _h["screen_cards"] = [{"card_id": "c01", "beat_uid": str(_h["beats"][2]["uid"]),
+                           "template": "background", "text": str(_h["frozen_facts"][0]["claim"]),
+                           "placement": "info_panel"}]
+    for _i, _fb in enumerate(_h["fact_bindings"]):
+        _fb["carriers"] = [{"kind": "visual", "uid": str(_h["beats"][_i]["uid"])}]
+    return _h
+
+
+def _hb_plan():
+    return pc.plan_from_view(_hybrid_base())
+
+
+#: 兼容旧引用名（内联自 	est_reference_identity_contract 的 _hybrid_base）
+_hb_base = _hybrid_base
 
 
 def _codes(ps):
@@ -162,28 +189,6 @@ _REFUSE = [
 ]
 
 
-@pytest.mark.parametrize("name,mutate,code", _REFUSE, ids=[c[0] for c in _REFUSE])
-def test_the_read_entry_refuses_instead_of_cleaning(name, mutate, code, stub):
-    """读盘：**不抛异常、不交出视图、问题里带具体 code 与路径**；生产入口零模型调用."""
-    _plan = _hb_plan()
-    mutate(_plan)
-    _before = _norm(_plan)
-    assert _raises(lambda: pc.view_from_plan(_plan)) == "", name
-    _v, _p = pc.view_from_plan(_plan)
-    assert _v is None, "%s：读盘交出了视图（那就是「用被清洗过的基线」）" % name
-    assert code in _codes(_p), (name, _codes(_p))
-    assert all(str(x.get("path") or "") for x in _p), \
-        "%s：诊断没带字段路径：%s" % (name, _p)
-    assert _v is None and _norm(_plan) == _before, "%s：读盘改了计划" % name
-    # **生产入口**：读不成就不发请求（基线不是"缺了一行但看起来正常"的那一份）
-    _ev: dict = {}
-    _new, _why, _cid, _ = o._replan_by_view(
-        _plan, [], _SRC, RevisionBudget(max_calls=3), [], evidence=_ev,
-        mode=pc.MODE_HYBRID, protocol=o.ROUTE_VIEW_DELTA)
-    assert _new is None and _why.startswith("基线读不成可编辑视图"), (name, _why)
-    assert stub.n == 0, "%s：基线读不成却仍调用了模型 %d 次" % (name, stub.n)
-    assert _ev.get("baseline_read_problems"), name
-    assert code in _ev["baseline_read_problems"], (name, _ev["baseline_read_problems"])
 
 
 # ---------------------------------------------------------------------------
@@ -347,35 +352,6 @@ def test_the_card_consumer_refuses_instead_of_crashing(name, mutate, code):
     assert code in str(_e.value.code), (name, _e.value.code)
 
 
-@pytest.mark.parametrize("name,mutate,code", _BAD_VIEWS, ids=[c[0] for c in _BAD_VIEWS])
-def test_the_verification_request_refuses_without_calling_the_model(
-        name, mutate, code, monkeypatch):
-    """核验请求：**输入准入失败 ⇒ 一次模型调用都不发**，并记成 `FAIL_INPUT`（分账）."""
-    _v = _hb_base()
-    mutate(_v)
-    _called = {"n": 0}
-
-    def _boom(*a, **k):
-        _called["n"] += 1
-        raise AssertionError("核验请求不该在建服务之前被调用")
-
-    monkeypatch.setattr(o, "create_service", _boom)
-    with pytest.raises(pc.PresentationContractError) as _e:
-        cverify.verify_view_with_service(_v, "digest", novel_text="原文")
-    assert code in _e.value.codes, (name, _e.value.codes)
-    assert _called["n"] == 0, "%s：输入不合法却调用了模型" % name
-    assert _raises(lambda: cverify.build_verification_prompt(_v)) != "", name
-
-    # 控制器把它记成 **FAIL_INPUT**（与 call_failed / bad_response 分账）
-    _ctl = cv.VerificationController(verify=lambda view, dig: cverify
-                                     .verify_view_with_service(view, dig, novel_text="原"),
-                                     deadline_at=None)
-    _rec_ = _ctl.record_for(_v, "d1")
-    assert _rec_["status"] == cv.FAIL_INPUT, _rec_
-    assert _rec_["code"] == "verify_input_rejected", _rec_
-    _probs = cv.verification_problems(_rec_, _v, plan_digest="d1")
-    assert "verify_input_rejected" in _codes(_probs), _codes(_probs)
-    assert "verify_call_failed" not in _codes(_probs), "输入准入失败被记成了调用失败"
 
 
 def test_the_legal_view_passes_every_consumption_boundary():
@@ -410,34 +386,6 @@ class _Acc:
         return o._accept_view_candidate(view, _SRC, None)
 
 
-def test_both_apply_entries_refuse_the_malformed_relation_and_keep_the_baseline():
-    _b = _hb_base()
-    _before = _norm(_b)
-    _acc = _Acc()
-    _v, _p, _rk = pc.apply_delta_view(
-        _b, _env(_b, fact_bindings=[{"fact_uid": "f01", "carriers": [1]}]),
-        mode=pc.MODE_HYBRID, accept=_acc)
-    # 增量入口报的是**增量协议的**生产者码（`delta_*`）——code 由生产者给，不在这里
-    # 要求两侧同名（同一条判据、各自带路径）。
-    assert _rk["kind"] == "illegal", (_rk, _codes(_p))
-    assert any(c.endswith("carrier_item_type") or c == "view_ref_item_type"
-               for c in _codes(_p)), _codes(_p)
-    assert _v is None and _acc.n == 0, (_v, _acc.n)
-    assert _norm(_b) == _before, "增量拒收改动了基线"
-
-    _bad = _hb_base()
-    _bad["fact_bindings"][0]["carriers"] = 1
-    _acc2 = _Acc()
-    _r = pc.revision_request(_b, problems=[], rule_version=o.PLAN_VIEW_RULE_VERSION)
-    _v2, _p2, _rk2 = pc.apply_editable_view(
-        _b, {"schema": pc.REVISION_SCHEMA, "rule_version": o.PLAN_VIEW_RULE_VERSION,
-             "base_plan_hash": _r["base_plan_hash"],
-             "fact_basis_hash": _r["fact_basis_hash"], "view": _bad},
-        mode=pc.MODE_HYBRID, accept=_acc2)
-    assert _rk2["kind"] == "illegal" and "view_binding_carriers_type" in _codes(_p2), \
-        _codes(_p2)
-    assert _v2 is None and _acc2.n == 0
-    assert _norm(_b) == _before, "完整视图拒收改动了基线"
 
 
 # ---------------------------------------------------------------------------
@@ -480,25 +428,6 @@ _P1_REFUSE = [
 ]
 
 
-@pytest.mark.parametrize("name,mutate,code", _P1_REFUSE, ids=[c[0] for c in _P1_REFUSE])
-def test_the_review_five_inputs_are_refused_at_the_read_entry(name, mutate, code, stub):
-    """读盘：**不抛异常、不交出视图、诊断带字段路径、零模型调用、基线不变**."""
-    _plan = _hb_plan()
-    mutate(_plan)
-    _before = _norm(_plan)
-    assert _raises(lambda: pc.view_from_plan(_plan)) == "", name
-    _v, _p = pc.view_from_plan(_plan)
-    assert _v is None, "%s：读盘交出了视图" % name
-    assert code in _codes(_p), (name, _codes(_p))
-    assert all(str(x.get("path") or "") for x in _p), (name, _p)
-    assert _norm(_plan) == _before, "%s：读盘改了计划" % name
-    _ev: dict = {}
-    _new, _why, _cid, _ = o._replan_by_view(
-        _plan, [], _SRC, RevisionBudget(max_calls=3), [], evidence=_ev,
-        mode=pc.MODE_HYBRID, protocol=o.ROUTE_VIEW_DELTA)
-    assert _new is None and _why.startswith("基线读不成可编辑视图"), (name, _why)
-    assert stub.n == 0, "%s：基线读不成却调用了模型 %d 次" % (name, stub.n)
-    assert code in _ev["baseline_read_problems"], (name, _ev)
 
 
 _P1_BAD_VIEWS = [
@@ -516,37 +445,6 @@ _P1_BAD_VIEWS = [
 ]
 
 
-@pytest.mark.parametrize("name,mutate,code", _P1_BAD_VIEWS, ids=[c[0] for c in _P1_BAD_VIEWS])
-def test_the_review_five_inputs_are_refused_at_every_consumption_boundary(
-        name, mutate, code, monkeypatch):
-    """投影 / 卡片 / 核验请求**共用同一份判据**：一处拒收，三处都拒收，且不调模型."""
-    _v = _hb_base()
-    mutate(_v)
-    _adm = pc.view_admission_problems(_v)
-    assert code in _codes(_adm), (name, _codes(_adm))
-    assert all(str(x.get("path") or "") for x in _adm), (name, _adm)
-    # ① 投影：结构化拒收，**不交付部分投影**
-    with pytest.raises(pc.PresentationContractError) as _e:
-        pc.plan_from_view(_v)
-    assert code in _e.value.codes, (name, _e.value.codes)
-    # ② 卡片消费：返回问题（准备阶段转 `ScreenCardError`），不是崩
-    _plan = pc.plan_from_view(_hb_base())
-    _plan["presentation"]["screen_cards"] = _v.get("screen_cards")
-    _plan["presentation"]["fact_bindings"] = _v.get("fact_bindings")
-    _probs: list = []
-    assert card_relations(_plan, problems=_probs) == [] or "screen_cards" not in name, name
-    # ③ 核验请求：**一次模型调用都不发**
-    _called = {"n": 0}
-
-    def _boom(*a, **k):
-        _called["n"] += 1
-        raise AssertionError("核验请求不该建服务")
-
-    monkeypatch.setattr(o, "create_service", _boom)
-    with pytest.raises(pc.PresentationContractError) as _e2:
-        cverify.verify_view_with_service(_v, "d", novel_text="原文")
-    assert _called["n"] == 0, "%s：输入不合法却调用了模型" % name
-    assert _e2.value.codes, name
 
 
 def test_the_card_adapter_creates_no_asset_dir_when_the_plan_is_malformed(tmp_path):
@@ -636,24 +534,6 @@ _P1R_REFUSE = [
 ]
 
 
-@pytest.mark.parametrize("name,mutate,code", _P1R_REFUSE, ids=[c[0] for c in _P1R_REFUSE])
-def test_a_bad_narration_member_is_refused_instead_of_filtered(name, mutate, code, stub):
-    """读盘：坏旁白**拒读**（旧写法返回可用视图、把它过滤成 `[]`、还去发了请求）."""
-    _plan = _hb_plan()
-    mutate(_plan)
-    _before = _norm(_plan)
-    assert _raises(lambda: pc.view_from_plan(_plan)) == "", name
-    _v, _p = pc.view_from_plan(_plan)
-    assert _v is None, "%s：读盘交出了视图（旁白被静默丢掉就是丢了一条声音单位）" % name
-    assert code in _codes(_p), (name, _codes(_p))
-    assert all(str(x.get("path") or "") for x in _p), (name, _p)
-    assert _norm(_plan) == _before, name
-    _ev: dict = {}
-    _new, _why, _cid, _ = o._replan_by_view(
-        _plan, [], _SRC, RevisionBudget(max_calls=3), [], evidence=_ev,
-        mode=pc.MODE_HYBRID, protocol=o.ROUTE_VIEW_DELTA)
-    assert _new is None and stub.n == 0, (name, _why, stub.n)
-    assert code in _ev["baseline_read_problems"], (name, _ev)
 
 
 _P1R_BAD_VIEWS = [

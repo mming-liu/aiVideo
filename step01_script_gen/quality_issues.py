@@ -93,9 +93,10 @@ def _compute_rule_source_fingerprint() -> str:
     # R4-2.2/R4-2.3/R4-2.4：plan_feasibility.py / outline.py / plan_content_repair.py
     # 分别拆入 plan_feasibility_parts/、outline_parts/、plan_content_repair_parts/，
     # 同理纳入；对应门面已在上方 files 清单里。
+    # Phase 2（2026-12-07）：规划层收拢为单一 lightweight_plan——`outline_parts/` 与
+    # `plan_content_repair_parts/` 已随内容核验/重规划分支退役删除，不再纳入闭包。
     for _sub in ("constraints", "prompt_semantic", "validation_parts",
-                 "plan_feasibility_parts", "outline_parts",
-                 "plan_content_repair_parts"):
+                 "plan_feasibility_parts"):
         _dir = root / _sub
         if _dir.is_dir():
             files.extend(p for p in sorted(_dir.rglob("*.py")) if p.is_file())
