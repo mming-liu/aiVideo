@@ -418,6 +418,18 @@ _STEP_TIMING_T0 = None
 #: 污染，**截止时刻只认 monotonic**——工作包 §4 B）
 _STEP_TIMING_T0_MONO = None
 _STEP_LAST_MARK_T = None
+_TIMING_BREAKDOWN_KEYS = (
+    "outline_sec",
+    "first_gen_sec",
+    "gap_analysis_sec",
+    "gap_regen_sec",
+    "overshot_split_sec",
+    "hook_sec",
+    "final_audit_sec",
+    "repair_sec",
+)
+_STEP_TIMING_BREAKDOWN: dict[str, float] = {}
+_TIMING_SPAN_LOCAL = None
 _RUN_METRICS: dict = {}
 _METRICS_LOCK = None
 #: **本轮终局**（落进 metrics/timing）：`{"status": "ok"|"failed", "code": "", "detail": ""}`。
@@ -559,6 +571,15 @@ def _timing_start() -> None:
     _STEP_TIMING_T0_MONO = _t.monotonic()          # 截止时刻只用 monotonic（工作包 §4 B）
     _STEP_LAST_MARK_T = _STEP_TIMING_T0
     _STEP_TIMING.clear()
+    with _metrics_lock():
+        _STEP_TIMING_BREAKDOWN.clear()
+        for _k in _TIMING_BREAKDOWN_KEYS:
+            _STEP_TIMING_BREAKDOWN[_k] = 0.0
+    try:
+        from shared.call_ledger import begin_run_call_log
+        begin_run_call_log()
+    except Exception:
+        pass
     _run_outcome_reset()
     _RUN_METRICS.clear()
     _RUN_METRICS.update({
@@ -589,6 +610,69 @@ def _project_commit_outcome(commit_summary: dict | None) -> None:
     _detail = str((commit_summary or {}).get("detail") or "")
     _code = str((commit_summary or {}).get("blocking_code") or "") or "commit_blocked"
     _run_finish("failed", _code, _detail or "提交点未产出 COMMITTED 清单")
+
+
+def _timing_accum(key: str, elapsed_sec: float) -> None:
+    """Thread-safely accumulate elapsed seconds into a breakdown bucket."""
+    try:
+        with _metrics_lock():
+            cur = float(_STEP_TIMING_BREAKDOWN.get(key, 0.0) or 0.0)
+            _STEP_TIMING_BREAKDOWN[key] = round(cur + max(0.0, float(elapsed_sec)), 3)
+    except Exception:
+        pass
+
+
+def _timing_set_breakdown(key: str, elapsed_sec: float) -> None:
+    """Thread-safely set a breakdown bucket to ``elapsed_sec``."""
+    try:
+        with _metrics_lock():
+            _STEP_TIMING_BREAKDOWN[key] = round(max(0.0, float(elapsed_sec)), 3)
+    except Exception:
+        pass
+
+
+def _timing_span_context():
+    global _TIMING_SPAN_LOCAL
+    if _TIMING_SPAN_LOCAL is None:
+        import threading as _threading
+        _TIMING_SPAN_LOCAL = _threading.local()
+    return _TIMING_SPAN_LOCAL
+
+
+def _timing_span(key: str, phase: str | None = None):
+    """Context manager measuring wall-clock duration and tagging LLM calls."""
+    import contextlib as _cl
+    import time as _t
+    from shared.call_ledger import call_phase as _call_phase
+
+    @_cl.contextmanager
+    def _cm():
+        _loc = _timing_span_context()
+        _active = getattr(_loc, "active", None)
+        if _active is None:
+            _active = set()
+            _loc.active = _active
+        _outer = key not in _active
+        if _outer:
+            _active.add(key)
+        _t0 = _t.monotonic()
+        _phase_name = phase or (key[:-4] if key.endswith("_sec") else key)
+        try:
+            with _call_phase(_phase_name):
+                yield
+        finally:
+            if _outer:
+                _active.discard(key)
+                _timing_accum(key, _t.monotonic() - _t0)
+
+    return _cm()
+
+
+def _record_pre_extract_timing(pre_results: dict | None) -> None:
+    """Record concurrent pre-extract / outline timing and separate its phase mark."""
+    _outline_sec = round(max(0.0, float((pre_results or {}).get("outline_elapsed_sec") or 0.0)), 3)
+    _timing_set_breakdown("outline_sec", _outline_sec)
+    _timing_mark("pre_extract", outline_sec=_outline_sec)
 
 
 def _timing_mark(phase: str, status: str = "ok", **fields) -> None:
@@ -634,9 +718,30 @@ def _timing_dump(path) -> None:
                 # Backward-compatible alias; cumulative, not phase cost.
                 "elapsed_sec": round(now - _STEP_TIMING_T0, 1),
             })
+        with _metrics_lock():
+            _breakdown = {
+                _k: round(float(_STEP_TIMING_BREAKDOWN.get(_k, 0.0) or 0.0), 3)
+                for _k in _TIMING_BREAKDOWN_KEYS
+            }
+        try:
+            from shared.call_ledger import snapshot_run_calls
+            _calls = snapshot_run_calls()
+        except Exception:
+            _calls = []
+        _tok_in = sum(int(c["input_tokens"]) for c in _calls if c.get("input_tokens") is not None)
+        _tok_out = sum(int(c["output_tokens"]) for c in _calls if c.get("output_tokens") is not None)
+        _tok_rsn = sum(int(c["reasoning_tokens"]) for c in _calls if c.get("reasoning_tokens") is not None)
         _payload = {"run_started": _STEP_TIMING_T0, "run_id": _step01_run_id(),
                     "status": _RUN_OUTCOME["status"],
                     "outcome_code": _RUN_OUTCOME["code"],
+                    **_breakdown,
+                    "token_totals": {
+                        "call_count": len(_calls),
+                        "input_tokens": _tok_in,
+                        "output_tokens": _tok_out,
+                        "reasoning_tokens": _tok_rsn,
+                    },
+                    "calls": _calls,
                     "phases": _STEP_TIMING}
         import json as _json
         from shared.json_io import atomic_dump_json as _adj

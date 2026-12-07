@@ -175,138 +175,11 @@ def _speech_gate(script, plan, chapter_dir, *, logger=None):
 
 def _cleanup_stale_media_after_commit(status, *, preserve_shots=(),
                                       changed_shots=(), removed_shots=()) -> None:
-    """**S12（2026-11-21）+ G5 可逆归档（2026-12-04）**：提交 `COMMITTED` 后将过期媒体可逆归档至 `output/_work/backups/`.
-
-    - `status != COMMITTED`：**不动任何媒体**（保留旧稿的可复用产物与成片）；
-    - `COMMITTED`：逐镜保留未变镜头（`preserve_shots`），将 changed/removed 镜头或全量旧媒体
-      及旧成片/字幕可逆搬移至 `backup_dir(f"step01_commit_ch{ch:03d}")` 并写出 `manifest.json`，
-      不再用 `shutil.rmtree()` / `unlink()` 直接销毁；占用导致搬不动只告警、不 FATAL。
-    """
-    if str(status or "") != "COMMITTED":
-        _mrt._logger.info(
-            "[CLEANUP] 提交未 COMMITTED（%s）⇒ 保留现有媒体产物，不做归档"
-            % (status or "未产出"))
-        return
-    import os
-    import shutil
-    from datetime import datetime
-    from pathlib import Path
-    from shared.paths import backup_dir, chapter_index
-
-    ch = int(chapter_index())
-    archived_items: list[dict] = []
-    _archive_root: Path | None = None
-
-    def _ensure_archive_root() -> Path:
-        nonlocal _archive_root
-        if _archive_root is not None:
-            return _archive_root
-        cand = backup_dir(f"step01_commit_ch{ch:03d}")
-        if cand.exists():
-            idx = 1
-            while cand.with_name(f"{cand.name}_{idx}").exists():
-                idx += 1
-            cand = cand.with_name(f"{cand.name}_{idx}")
-        cand.mkdir(parents=True, exist_ok=True)
-        _archive_root = cand
-        return _archive_root
-
-    def _count_tree(path: Path) -> tuple[int, int]:
-        if path.is_file():
-            try:
-                return 1, int(path.stat().st_size)
-            except OSError:
-                return 1, 0
-        files, total_bytes = 0, 0
-        for dp, _dn, fns in os.walk(path, followlinks=False):
-            for fn in fns:
-                files += 1
-                try:
-                    total_bytes += int((Path(dp) / fn).stat().st_size)
-                except OSError:
-                    continue
-        return files, total_bytes
-
-    def _archive_one(src: Path, rel_dst: Path, kind: str) -> None:
-        if not src.exists():
-            return
-        files, size_bytes = _count_tree(src)
-        is_dir = src.is_dir()
-        try:
-            root = _ensure_archive_root()
-            dst = root / rel_dst
-            if dst.exists():
-                idx = 1
-                while dst.with_name(f"{dst.name}_{idx}").exists():
-                    idx += 1
-                dst = dst.with_name(f"{dst.name}_{idx}")
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            shutil.move(str(src), str(dst))
-            # B3：归档清册逐文件 SHA-256（落盘后计算；读取失败记 errors，不阻断归档）
-            from shared.test_scratch import archive_manifest_sha256 as _archive_manifest_sha256
-            _arch_sha = _archive_manifest_sha256(dst)
-            archived_items.append({
-                "kind": kind,
-                "src": str(src),
-                "dst": str(dst),
-                "is_dir": is_dir,
-                "files": files,
-                "size_bytes": size_bytes,
-                "sha256": _arch_sha["sha256"],
-                "sha256_errors": _arch_sha["sha256_errors"],
-            })
-            _mrt._logger.verbose(f"  [已归档] {src.name} → {dst}")
-        except PermissionError as _e:
-            _mrt._logger.warn(
-                f"  [WARN] {src.name} 被占用（{type(_e).__name__}），"
-                "跳过归档——旧文件由内容哈希自动失效")
-
-    # 逐镜保留：只归档 changed/removed 镜头的帧/视频（未变镜头保留）
-    for _sub_path, _shots_root in (
-        (_mrt.vimax_working_dir(), _mrt.vimax_shots_dir()),
-        (_mrt.stretched_dir(), _mrt.stretched_dir() / "shots"),
-    ):
-        if _shots_root.exists():
-            for _sid in list(changed_shots) + list(removed_shots):
-                _shot_dir = _shots_root / str(_sid)
-                if _shot_dir.exists():
-                    _archive_one(
-                        _shot_dir,
-                        Path(_sub_path.name) / "shots" / str(_sid),
-                        "shot_media",
-                    )
-    if not preserve_shots:
-        _mrt._logger.info("[INFO] 分镜脚本已提交，可逆归档旧的音视频文件...")
-        for subdir_path in (_mrt.audio_dir(), _mrt.vimax_working_dir(),
-                            _mrt.stretched_dir()):
-            if subdir_path.exists():
-                _archive_one(subdir_path, Path(subdir_path.name), "stage_media_dir")
-    # 归档最终视频和字幕（脚本结构变了，最终产物必须重做）
-    for fpath in (_mrt.final_file(), _mrt.subtitles_file()):
-        if fpath.exists():
-            _archive_one(fpath, Path(fpath.name), "final_artifact")
-
-    if archived_items and _archive_root is not None:
-        manifest = {
-            "schema": "step01.commit_archive/1",
-            "created_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
-            "status": str(status),
-            "chapter": ch,
-            "backup_dir": str(_archive_root),
-            "preserve_shots": list(preserve_shots),
-            "changed_shots": list(changed_shots),
-            "removed_shots": list(removed_shots),
-            "item_count": len(archived_items),
-            "total_files": sum(i["files"] for i in archived_items),
-            "total_bytes": sum(i["size_bytes"] for i in archived_items),
-            # B3：逐文件 SHA-256 清册（items[].sha256 以该条 dst 为基准；单文件键 "."）
-            "sha256_algorithm": "sha256",
-            "file_sha256_count": sum(len(i.get("sha256") or {}) for i in archived_items),
-            "items": archived_items,
-        }
-        _mps.write_commit_archive_manifest(_archive_root, manifest)
-        _mrt._logger.info(
-            f"[ARCHIVE] 已将 {len(archived_items)} 项旧媒体可逆归档至 {_archive_root}")
+    """**S12（2026-11-21）+ G5 可逆归档（2026-12-04）**：提交 `COMMITTED` 后将过期媒体可逆归档至 `output/_work/backups/`."""
+    return _mcm._cleanup_stale_media_after_commit_impl(
+        status, preserve_shots=preserve_shots,
+        changed_shots=changed_shots, removed_shots=removed_shots,
+    )
 
 
 def main() -> None:
@@ -407,6 +280,7 @@ def main() -> None:
                 outline_deadline_monotonic=_deadline_monotonic,
                 log_func=_mrt._logger.info,
             )
+            _mrt._record_pre_extract_timing(pre_results)
             _consumed_prior_handoff_revision = str(pre_results.get("prior_handoff_revision") or "")
             # === 角色：注册到 bank（主流程后段仍可复用） ===
             # `None` = **这次没产出**（调用/解析失败）⇒ **不写库、不报"已保存"**
@@ -637,25 +511,27 @@ def main() -> None:
             attempt = 0
             while attempt < _gap_budget:
                 # 快速校验
-                validation = _mrt.validate_script_gap(script, novel_text)
+                with _mrt._timing_span("gap_analysis_sec", phase="gap_analysis"):
+                    validation = _mrt.validate_script_gap(script, novel_text)
 
                 if validation["overall_pass"]:
                     _mrt._logger.info(f"[GAP] 差距分析通过 (尝试 {attempt + 1}/{_gap_budget})")
-                    # 保存脚本并生成完整报告
-                    partial_path = _mrt.CHAPTER_DIR / "script_result.partial.json"
-                    from shared.json_io import atomic_dump_json as _adj
-                    _adj(partial_path, _msc._strip_runtime_fields(script),
-                         ensure_ascii=False, indent=2)
-                    report = _mrt.generate_gap_report(
-                        str(partial_path),
-                        _mrt.resolve_novel_file(),
-                        _mrt.NOVEL_CHAPTER
-                    )
-                    # 打印报告摘要
-                    _mrt.print_gap_report(report)
-                    # 清理临时文件
-                    if partial_path.exists():
-                        partial_path.unlink()
+                    with _mrt._timing_span("gap_analysis_sec", phase="gap_analysis"):
+                        # 保存脚本并生成完整报告
+                        partial_path = _mrt.CHAPTER_DIR / "script_result.partial.json"
+                        from shared.json_io import atomic_dump_json as _adj
+                        _adj(partial_path, _msc._strip_runtime_fields(script),
+                             ensure_ascii=False, indent=2)
+                        report = _mrt.generate_gap_report(
+                            str(partial_path),
+                            _mrt.resolve_novel_file(),
+                            _mrt.NOVEL_CHAPTER
+                        )
+                        # 打印报告摘要
+                        _mrt.print_gap_report(report)
+                        # 清理临时文件
+                        if partial_path.exists():
+                            partial_path.unlink()
                     break
                 if not _mrt.gap_needs_full_regen(validation):
                     _mrt._logger.warn(
@@ -681,109 +557,110 @@ def main() -> None:
 
                 _mrt._logger.warn(f"[GAP] 发现差距问题， 重新生成 (尝试 {attempt + 1}/{_gap_budget})...")
 
-                # 获取差距分析上下文并追加到 prompt（函数已在模块级导入）
-                gap_context = _mrt._load_gap_analysis_context(validation)
-                # v6.47（08-27）反馈前置：重生成铁律放在反馈区**最前**——长 prompt 后段
-                # 规则易失声（实测重试版把总时长写塌到 11s、编造原文没有的台词），
-                # 必须在反馈前重申非协商规则作为拒收标准
-                gap_context = _mrt._build_regen_iron_rules() + gap_context
-                # v6.33（08-12）：附加 checklist 聚合反馈——差距分析之外，把内容密度/景别
-                # 跳跃/致命伤等真实缺陷也喂给重生成 LLM（此前只喂覆盖率/分布，重生成还是老问题）
-                _checklist_fb = _mrt.build_regen_feedback(script, novel_text)
-                if _checklist_fb:
-                    gap_context = gap_context + _checklist_fb
+                with _mrt._timing_span("gap_regen_sec", phase="gap_regen"):
+                    # 获取差距分析上下文并追加到 prompt（函数已在模块级导入）
+                    gap_context = _mrt._load_gap_analysis_context(validation)
+                    # v6.47（08-27）反馈前置：重生成铁律放在反馈区**最前**——长 prompt 后段
+                    # 规则易失声（实测重试版把总时长写塌到 11s、编造原文没有的台词），
+                    # 必须在反馈前重申非协商规则作为拒收标准
+                    gap_context = _mrt._build_regen_iron_rules() + gap_context
+                    # v6.33（08-12）：附加 checklist 聚合反馈——差距分析之外，把内容密度/景别
+                    # 跳跃/致命伤等真实缺陷也喂给重生成 LLM（此前只喂覆盖率/分布，重生成还是老问题）
+                    _checklist_fb = _mrt.build_regen_feedback(script, novel_text)
+                    if _checklist_fb:
+                        gap_context = gap_context + _checklist_fb
 
-                # 追加差距反馈到 prompt，重新生成
-                # v6.68: GAP 重生成未指定模型（=provider 默认模型），prompt 剖面同步跟随。
-                # 默认模型 deepseek-v4-flash → deepseek 剖面不截断，救援能直接看到原文高潮
-                #（此前 1600 截断下救援只能靠 gap_context 里的高潮摘录）。
-                # v6.132（用户 2026-09-25）：最终组装（锚点 → 反馈 → **契约在末尾**）
-                # 抽成 `_build_gap_regen_prompt()`——"块在提示里"不等于"块在末尾"，
-                # 抽出来才能对**最终请求**断言末尾位置。
-                prompt, _gap_system = _mrg._build_gap_regen_prompt(
-                    novel_text, character_bank, scene_objects_bank,
-                    pre_extracted_outline, _contract, gap_context)
+                    # 追加差距反馈到 prompt，重新生成
+                    # v6.68: GAP 重生成未指定模型（=provider 默认模型），prompt 剖面同步跟随。
+                    # 默认模型 deepseek-v4-flash → deepseek 剖面不截断，救援能直接看到原文高潮
+                    #（此前 1600 截断下救援只能靠 gap_context 里的高潮摘录）。
+                    # v6.132（用户 2026-09-25）：最终组装（锚点 → 反馈 → **契约在末尾**）
+                    # 抽成 `_build_gap_regen_prompt()`——"块在提示里"不等于"块在末尾"，
+                    # 抽出来才能对**最终请求**断言末尾位置。
+                    prompt, _gap_system = _mrg._build_gap_regen_prompt(
+                        novel_text, character_bank, scene_objects_bank,
+                        pre_extracted_outline, _contract, gap_context)
 
-                _mrt._metrics_inc("calls.gap_regen")
-                service = _mrt.create_service()
-                from _text_gen.deepseek_schema import SCRIPT_SCHEMA
-                req = _mrt.TextGenerationRequest(
-                    system_prompt=_gap_system,
-                    user_prompt=prompt,
-                    temperature=0.2,  # v6.5: 降低温度防止幻觉；v6.64 多候选用不同温度增加多样性
-                    json_schema=SCRIPT_SCHEMA,
-                    timeout_sec=_mrt._full_script_timeout_sec(),  # v6.70.3: GAP 重生 300s 分级
-                )
-                result = service.generate(req)
-                if not result.success:
-                    # v6.62.5（09-08）：原先这里 `raise RuntimeError` 会**穿出 GAP 循环
-                    # 直接崩掉 step01**（本循环只 catch ValueError/JSONDecodeError）。
-                    # v6.62.5 起 provider 把「输出截断」也判为 success=False，这条路径
-                    # 从罕见（网络错误）变常见（截断），必须与站点 422/1146 一致地软降级：
-                    # 保留上一版脚本继续跑，而不是让整个流水线挂掉。
-                    _mrt._logger.warn(f"[WARN] GAP 重生成失败，保留上一版: {result.error}")
-                    _mrt._console("  [GAP] 重生成失败（详见 step01.log），保留上一版")
-                    break
-
-                import re
-                raw = result.text.strip()
-                raw = re.sub(r"^```json\s*", "", raw, flags=re.MULTILINE)
-                raw = re.sub(r"^```\s*", "", raw, flags=re.MULTILINE)
-                raw = re.sub(r"```\s*$", "", raw, flags=re.MULTILINE)
-
-                try:
-                    new_script = _mrt.parse_response(
-                        raw, novel_text=novel_text,
-                        plan=pre_extracted_outline or script.get("chapter_outline"))
-                except (ValueError, json.JSONDecodeError) as e:
-                    # 重生成结果 JSON 损坏 → 保留上一版，不中断流水线
-                    _mrt._logger.warn(f"[WARN] 重生成 JSON 解析失败，保留上一版: {e}")
-                    break
-                # v6.62.7（09-09）零高潮救援：先判断这次重试是不是**修好了结构性
-                # 缺陷**。回退保护此前对「结构性缺陷 vs 措辞瑕疵」一视同仁，于是把
-                # 唯一一次修好结构的重试也扔掉——09-08 实测链路：正片零高潮 →
-                # v6.62.4 特批 1 次重试 → 23:31 重试版以「台词失锚 2 条」被判退化回退
-                # → 终稿仍零高潮（原文 3100-4847 字的刺杀/尖叫/掩尸整段没拍，刺客与
-                # 张十三被提取进 characters 却零出镜，成片是 63s 吹箫风光片配一个
-                # 「公子遇刺」的钩子）。两个修复互相抵消，跟 v6.62.6 那次同构。
-                _new_climax = ((_mrt.validate_script_gap(new_script, novel_text)
-                                .get("distribution") or {}).get("climax_shots", 0))
-                _climax_rescue = _dist.get("climax_shots", 0) == 0 and _new_climax > 0
-                # 救援态下被豁免的软判据仍要留痕，否则「放宽了什么」不可追溯
-                _waived = (_msc._retry_degrade_reason(script, new_script, novel_text)
-                           if _climax_rescue else None)
-                # v6.47（08-27）回退保护：重试版质量退化（时长塌缩/台词失锚变多）→
-                # 保留上一版。GAP 通过≠质量好——08-27 重试版 11 镜×1s 靠加镜头骗过
-                # 覆盖检查但时长崩了，事后 W6 把 1s 拉到 8s（8 倍慢动作）。
-                if _msc._is_retry_degraded(script, new_script, novel_text,
-                                      climax_rescue=_climax_rescue):
-                    _reason = _msc._retry_degrade_reason(script, new_script, novel_text,
-                                                    climax_rescue=_climax_rescue)
-                    _mrt._logger.warn(f"[GAP] 重试版质量退化：{_reason}，回退保留上一版")
-                    _mrt._console(f"  [GAP] 重试版质量退化，回退保留上一版（{_reason}）")
-                    break
-                # v6.157（2026-09-30 复核第 4 轮「重生成身份维护」）：GAP 重生成
-                # 也是**整份替换**——采纳前绑定本轮计划身份并核完整契约，不合格保留
-                # 上一版（此前这里只判「质量退化」，契约与身份都不在判据里）。
-                _id_why = _mrg._bind_regen_plan_identity(script, new_script,
-                                                    plan=pre_extracted_outline)
-                if _id_why:
-                    _mrt._logger.warn("[GAP] 重生成稿未保住计划身份/契约：%s，回退保留上一版"
-                                 % "；".join(_id_why[:2]))
-                    _mrt._console("  [GAP] 重生成稿未保住计划身份/契约，回退保留上一版")
-                    break
-                if _climax_rescue:
-                    _mrt._logger.warn(
-                        f"[GAP] 零高潮救援：上一版 0 个高潮镜 → 重试版 {_new_climax} 个，"
-                        f"采纳重试版" + (f"（已豁免软判据：{_waived}）" if _waived else "")
+                    _mrt._metrics_inc("calls.gap_regen")
+                    service = _mrt.create_service()
+                    from _text_gen.deepseek_schema import SCRIPT_SCHEMA
+                    req = _mrt.TextGenerationRequest(
+                        system_prompt=_gap_system,
+                        user_prompt=prompt,
+                        temperature=0.2,  # v6.5: 降低温度防止幻觉；v6.64 多候选用不同温度增加多样性
+                        json_schema=SCRIPT_SCHEMA,
+                        timeout_sec=_mrt._full_script_timeout_sec(),  # v6.70.3: GAP 重生 300s 分级
                     )
-                    _mrt._console(f"  [GAP] 零高潮救援：采纳重试版（+{_new_climax} 高潮镜）")
-                script = new_script
-                # v6.67 接力修复：GAP 重生成走的是 provider 默认模型，产出者标识重置
-                _producer_model = None
-                # 不在循环内 post_process：循环退出后统一在 line 334 做一次
-                # （code-audit 07-31 #7：原 :328 与 :334 重复调用 _post_process）
-                attempt += 1   # v6.62.4：while 循环手动推进（原 for 由 range 推进）
+                    result = service.generate(req)
+                    if not result.success:
+                        # v6.62.5（09-08）：原先这里 `raise RuntimeError` 会**穿出 GAP 循环
+                        # 直接崩掉 step01**（本循环只 catch ValueError/JSONDecodeError）。
+                        # v6.62.5 起 provider 把「输出截断」也判为 success=False，这条路径
+                        # 从罕见（网络错误）变常见（截断），必须与站点 422/1146 一致地软降级：
+                        # 保留上一版脚本继续跑，而不是让整个流水线挂掉。
+                        _mrt._logger.warn(f"[WARN] GAP 重生成失败，保留上一版: {result.error}")
+                        _mrt._console("  [GAP] 重生成失败（详见 step01.log），保留上一版")
+                        break
+
+                    import re
+                    raw = result.text.strip()
+                    raw = re.sub(r"^```json\s*", "", raw, flags=re.MULTILINE)
+                    raw = re.sub(r"^```\s*", "", raw, flags=re.MULTILINE)
+                    raw = re.sub(r"```\s*$", "", raw, flags=re.MULTILINE)
+
+                    try:
+                        new_script = _mrt.parse_response(
+                            raw, novel_text=novel_text,
+                            plan=pre_extracted_outline or script.get("chapter_outline"))
+                    except (ValueError, json.JSONDecodeError) as e:
+                        # 重生成结果 JSON 损坏 → 保留上一版，不中断流水线
+                        _mrt._logger.warn(f"[WARN] 重生成 JSON 解析失败，保留上一版: {e}")
+                        break
+                    # v6.62.7（09-09）零高潮救援：先判断这次重试是不是**修好了结构性
+                    # 缺陷**。回退保护此前对「结构性缺陷 vs 措辞瑕疵」一视同仁，于是把
+                    # 唯一一次修好结构的重试也扔掉——09-08 实测链路：正片零高潮 →
+                    # v6.62.4 特批 1 次重试 → 23:31 重试版以「台词失锚 2 条」被判退化回退
+                    # → 终稿仍零高潮（原文 3100-4847 字的刺杀/尖叫/掩尸整段没拍，刺客与
+                    # 张十三被提取进 characters 却零出镜，成片是 63s 吹箫风光片配一个
+                    # 「公子遇刺」的钩子）。两个修复互相抵消，跟 v6.62.6 那次同构。
+                    _new_climax = ((_mrt.validate_script_gap(new_script, novel_text)
+                                    .get("distribution") or {}).get("climax_shots", 0))
+                    _climax_rescue = _dist.get("climax_shots", 0) == 0 and _new_climax > 0
+                    # 救援态下被豁免的软判据仍要留痕，否则「放宽了什么」不可追溯
+                    _waived = (_msc._retry_degrade_reason(script, new_script, novel_text)
+                               if _climax_rescue else None)
+                    # v6.47（08-27）回退保护：重试版质量退化（时长塌缩/台词失锚变多）→
+                    # 保留上一版。GAP 通过≠质量好——08-27 重试版 11 镜×1s 靠加镜头骗过
+                    # 覆盖检查但时长崩了，事后 W6 把 1s 拉到 8s（8 倍慢动作）。
+                    if _msc._is_retry_degraded(script, new_script, novel_text,
+                                          climax_rescue=_climax_rescue):
+                        _reason = _msc._retry_degrade_reason(script, new_script, novel_text,
+                                                        climax_rescue=_climax_rescue)
+                        _mrt._logger.warn(f"[GAP] 重试版质量退化：{_reason}，回退保留上一版")
+                        _mrt._console(f"  [GAP] 重试版质量退化，回退保留上一版（{_reason}）")
+                        break
+                    # v6.157（2026-09-30 复核第 4 轮「重生成身份维护」）：GAP 重生成
+                    # 也是**整份替换**——采纳前绑定本轮计划身份并核完整契约，不合格保留
+                    # 上一版（此前这里只判「质量退化」，契约与身份都不在判据里）。
+                    _id_why = _mrg._bind_regen_plan_identity(script, new_script,
+                                                        plan=pre_extracted_outline)
+                    if _id_why:
+                        _mrt._logger.warn("[GAP] 重生成稿未保住计划身份/契约：%s，回退保留上一版"
+                                     % "；".join(_id_why[:2]))
+                        _mrt._console("  [GAP] 重生成稿未保住计划身份/契约，回退保留上一版")
+                        break
+                    if _climax_rescue:
+                        _mrt._logger.warn(
+                            f"[GAP] 零高潮救援：上一版 0 个高潮镜 → 重试版 {_new_climax} 个，"
+                            f"采纳重试版" + (f"（已豁免软判据：{_waived}）" if _waived else "")
+                        )
+                        _mrt._console(f"  [GAP] 零高潮救援：采纳重试版（+{_new_climax} 高潮镜）")
+                    script = new_script
+                    # v6.67 接力修复：GAP 重生成走的是 provider 默认模型，产出者标识重置
+                    _producer_model = None
+                    # 不在循环内 post_process：循环退出后统一在 line 334 做一次
+                    # （code-audit 07-31 #7：原 :328 与 :334 重复调用 _post_process）
+                    attempt += 1   # v6.62.4：while 循环手动推进（原 for 由 range 推进）
             else:
                 # 达到最大尝试次数仍有问题，记录但不中断
                 # while...else 与原 for...else 语义一致：无 break 走完才告警
@@ -966,12 +843,13 @@ def main() -> None:
             if _mrt.REPAIR_ROUNDS_ENABLED else {"allowed": False})
         if _mrt.REPAIR_ROUNDS_ENABLED and _adm_repair.get("allowed"):
             _mrt._timing_mark("pre_repair_rounds")
-            script = _mrr._repair_shot_warnings(
-                script, novel_text,
-                bank=character_bank, objects_bank=scene_objects_bank,
-                model=_repair_model,
-                audit_issues=_audit_issues,
-            )
+            with _mrt._timing_span("repair_sec", phase="repair"):
+                script = _mrr._repair_shot_warnings(
+                    script, novel_text,
+                    bank=character_bank, objects_bank=scene_objects_bank,
+                    model=_repair_model,
+                    audit_issues=_audit_issues,
+                )
             _mrt._timing_mark("repair_rounds")
         elif _mrt.REPAIR_ROUNDS_ENABLED:
             _mrt._timing_mark("repair_rounds", status="skipped_budget")
@@ -1030,119 +908,120 @@ def main() -> None:
         # ========================================================================
         _forbidden_lines: list[str] | None = None
         if _mrt.HOOK_ENABLED and _mfz._hook_max_sends() > 0:
-            #: 钩子分类预算（初始 1 次 + 重复重试；上限 `_hook_max_sends()`）
-            _hook_sends = 0
-            # ===== ① 提取 forbidden_lines（assert 保护调用顺序）=====
-            _shots_for_hook = script.get("shots", [])
-            assert _shots_for_hook, (
-                "HOOK pipeline 顺序保护：步骤②前必须先生成主分镜 shots。"
-                "当前 script['shots'] 为空——主分镜 LLM 调用可能失败或被跳过。"
-            )
-            _forbidden_lines: list[str] = []
-            for _s in _shots_for_hook:
-                _body = _mrg._speech_body(_s.get("narration_segment", ""))
-                if _body:
-                    _forbidden_lines.append(_body)
-            _mrt._logger.info(f"[INFO] 钩子禁止台词清单已就绪（{len(_forbidden_lines)} 条）")
+            with _mrt._timing_span("hook_sec", phase="hook"):
+                #: 钩子分类预算（初始 1 次 + 重复重试；上限 `_hook_max_sends()`）
+                _hook_sends = 0
+                # ===== ① 提取 forbidden_lines（assert 保护调用顺序）=====
+                _shots_for_hook = script.get("shots", [])
+                assert _shots_for_hook, (
+                    "HOOK pipeline 顺序保护：步骤②前必须先生成主分镜 shots。"
+                    "当前 script['shots'] 为空——主分镜 LLM 调用可能失败或被跳过。"
+                )
+                _forbidden_lines: list[str] = []
+                for _s in _shots_for_hook:
+                    _body = _mrg._speech_body(_s.get("narration_segment", ""))
+                    if _body:
+                        _forbidden_lines.append(_body)
+                _mrt._logger.info(f"[INFO] 钩子禁止台词清单已就绪（{len(_forbidden_lines)} 条）")
 
-            # ===== ② 调用 hook LLM（注入 forbidden_lines）=====
-            _mrt._logger.info("\n[INFO] 开始生成钩子分镜...")
-            hook = _mgn.gen_hook_script(
-                novel_text,
-                bank=character_bank,
-                objects_bank=scene_objects_bank,
-                forbidden_lines=_forbidden_lines,  # 必传参数，v6.32 强约束
-            )
-            _hook_sends += 1
-            _mrt._timing_mark("hook_generation", ok=hook is not None)
+                # ===== ② 调用 hook LLM（注入 forbidden_lines）=====
+                _mrt._logger.info("\n[INFO] 开始生成钩子分镜...")
+                hook = _mgn.gen_hook_script(
+                    novel_text,
+                    bank=character_bank,
+                    objects_bank=scene_objects_bank,
+                    forbidden_lines=_forbidden_lines,  # 必传参数，v6.32 强约束
+                )
+                _hook_sends += 1
+                _mrt._timing_mark("hook_generation", ok=hook is not None)
 
-            if hook:
-                # ===== ③ 合并 + 去重 retry + 兜底清空 =====
-                script["hook"] = hook
-                _mrt._logger.info(f"[OK] 钩子分镜已生成: {hook.get('narration_segment', '')[:30]}...")
-
-                # 闭包：引用外层 _shots_for_hook（步骤③ shots 列表不变 invariant）
-                def _hook_dup_hits() -> list:
-                    """钩子台词与主分镜任一镜头台词重复的镜头 index 列表（空=无重复）."""
-                    _hl = _mrg._speech_body(hook.get("narration_segment", ""))
-                    _hits = []
-                    if not _hl:
-                        return _hits
-                    for _s in _shots_for_hook:  # ← 闭包用 _shots_for_hook 而非 script.get，避免 race
-                        _sb = _mrg._speech_body(_s.get("narration_segment", ""))
-                        if _sb and (_hl == _sb or _hl in _sb or _sb in _hl):
-                            _hits.append(_s.get("index", "?"))
-                    return _hits
-
-                # C4 修复（08-11）+ v6.32 强化（08-12）：挂载后立即比对台词去重，
-                # 重复则自动重新生成钩子（换一句台词），最多再试 2 次；仍重复才 WARN
-                # 提示人工处理。钩子是「最精彩瞬间」的倒叙，与主分镜台词重复会直接
-                # 穿帮（观众刚在钩子听到、又在下个镜头原样听到）。
-                _dup_hits = _hook_dup_hits()
-                _regen_attempt = 0
-                while (_dup_hits and _regen_attempt < 2
-                       and _hook_sends < _mfz._hook_max_sends()):
-                    _regen_attempt += 1
-                    _hook_line_prev = _mrg._speech_body(hook.get("narration_segment", ""))
-                    _mrt._logger.warn(
-                        f"[WARN] 钩子台词与主分镜镜头 {_dup_hits} 重复（C4 修复），"
-                        f"自动重新生成钩子换台词（尝试 {_regen_attempt}/2）..."
-                    )
-                    _mrt._console(f"  [WARN] 钩子台词与主分镜镜头 {_dup_hits} 重复，重新生成钩子（{_regen_attempt}/2）...")
-                    _dup_note = (
-                        f"上一版钩子台词「{_hook_line_prev[:30]}」与主分镜镜头 {_dup_hits} 的台词重复"
-                        f"（观众刚在钩子听到、又在正片听到，倒叙穿帮）。请严格换一句完全不同的台词：\n"
-                        f"1. 优先选主分镜其它镜头未用过的对话（如角色丙的质问/密谋、角色甲的台词、管事丁的试探）；\n"
-                        f"2. 若所有人物对话都与主分镜重复，则把 narration_segment 和 subtitle 设为空字符串\"\"，"
-                        f"钩子改纯画面动作开场（袭击者破水而出、匕首出鞘的瞬间），靠视觉冲击不靠台词。"
-                    )
-                    _hook_retry = _mgn.gen_hook_script(
-                        novel_text, bank=character_bank, objects_bank=scene_objects_bank,
-                        forbidden_lines=_forbidden_lines, dup_note=_dup_note,
-                    )
-                    _hook_sends += 1
-                    if not _hook_retry:
-                        break  # 重生成失败，保留原钩子
-                    hook = _hook_retry
+                if hook:
+                    # ===== ③ 合并 + 去重 retry + 兜底清空 =====
                     script["hook"] = hook
-                    _mrt._logger.info(f"[OK] 钩子分镜已重新生成: {hook.get('narration_segment', '')[:30]}...")
-                    _dup_hits = _hook_dup_hits()
-                if _dup_hits:
-                    # 确定性兜底（08-12）：重试仍重复则清空钩子台词，改纯画面开场——
-                    # 钩子画面（刺客破水+匕首下刺）本身是强开场，宁可无台词也不倒叙穿帮。
-                    hook["narration_segment"] = ""
-                    hook["subtitle"] = ""
-                    _mrt._logger.warn(
-                        f"[WARN] 钩子台词与主分镜镜头 {_dup_hits} 重复且重生成仍未解决，"
-                        f"已强制改为纯画面开场（narration_segment 清空）——无台词优于倒叙穿帮。"
-                    )
-                    _mrt._console(f"  [WARN] 钩子台词仍重复，已改为纯画面开场")
-                # v6.18：钩子在 parse_response 之后才挂载（_validate_script 已跑完），
-                # 必须补自动修复 + 校验，否则钩子 ff_desc 零校验零修复（多动作堆叠
-                # 直接落盘，导致首帧图画不出三个同时态动作）。
-                try:
-                    from step01_script_gen.validation import post_fix_shot_prompts, validate_hook
-                    post_fix_shot_prompts(script)  # 幂等：shots 已修复过，主要触发 hook 分支
-                    validate_hook(script["hook"], script.get("characters", []))
-                except Exception as _hook_fix_err:
-                    _mrt._logger.warn(f"[WARN] 钩子修复/校验异常（不阻断）: {_hook_fix_err}")
+                    _mrt._logger.info(f"[OK] 钩子分镜已生成: {hook.get('narration_segment', '')[:30]}...")
 
-                # ===== ④ 钩子后置校验轮（v6.70.1，09-13；09-14 抽出共享门）=====
-                # 结构性缺口：钩子生成时点在定向修复轮之后，checklist 的 LLM 修复轮
-                # 永远轮不到 hook——09-13 实测：修复轮 600s 超时保留原版 + 钩子原生
-                # 输出带无主刀尖直接落盘 → step02a QC 名单打架整镜烧穿。质量门抽为
-                # _ensure_hook_quality 共享：对两条正式输出来源（本次 run /
-                # BEST-GUARD 恢复的快照）同等生效。
-                try:
-                    _mcm._ensure_hook_quality(
-                        script, novel_text=novel_text, bank=character_bank,
-                        objects_bank=scene_objects_bank,
-                        forbidden_lines=_forbidden_lines,
-                        producer_model=_producer_model)
-                except Exception as _e:
-                    _mrt._logger.warn(f"[WARN] 钩子后置校验异常（不阻断）: {_e}")
-            else:
-                _mrt._logger.info("[INFO] 跳过钩子分镜")
+                    # 闭包：引用外层 _shots_for_hook（步骤③ shots 列表不变 invariant）
+                    def _hook_dup_hits() -> list:
+                        """钩子台词与主分镜任一镜头台词重复的镜头 index 列表（空=无重复）."""
+                        _hl = _mrg._speech_body(hook.get("narration_segment", ""))
+                        _hits = []
+                        if not _hl:
+                            return _hits
+                        for _s in _shots_for_hook:  # ← 闭包用 _shots_for_hook 而非 script.get，避免 race
+                            _sb = _mrg._speech_body(_s.get("narration_segment", ""))
+                            if _sb and (_hl == _sb or _hl in _sb or _sb in _hl):
+                                _hits.append(_s.get("index", "?"))
+                        return _hits
+
+                    # C4 修复（08-11）+ v6.32 强化（08-12）：挂载后立即比对台词去重，
+                    # 重复则自动重新生成钩子（换一句台词），最多再试 2 次；仍重复才 WARN
+                    # 提示人工处理。钩子是「最精彩瞬间」的倒叙，与主分镜台词重复会直接
+                    # 穿帮（观众刚在钩子听到、又在下个镜头原样听到）。
+                    _dup_hits = _hook_dup_hits()
+                    _regen_attempt = 0
+                    while (_dup_hits and _regen_attempt < 2
+                           and _hook_sends < _mfz._hook_max_sends()):
+                        _regen_attempt += 1
+                        _hook_line_prev = _mrg._speech_body(hook.get("narration_segment", ""))
+                        _mrt._logger.warn(
+                            f"[WARN] 钩子台词与主分镜镜头 {_dup_hits} 重复（C4 修复），"
+                            f"自动重新生成钩子换台词（尝试 {_regen_attempt}/2）..."
+                        )
+                        _mrt._console(f"  [WARN] 钩子台词与主分镜镜头 {_dup_hits} 重复，重新生成钩子（{_regen_attempt}/2）...")
+                        _dup_note = (
+                            f"上一版钩子台词「{_hook_line_prev[:30]}」与主分镜镜头 {_dup_hits} 的台词重复"
+                            f"（观众刚在钩子听到、又在正片听到，倒叙穿帮）。请严格换一句完全不同的台词：\n"
+                            f"1. 优先选主分镜其它镜头未用过的对话（如角色丙的质问/密谋、角色甲的台词、管事丁的试探）；\n"
+                            f"2. 若所有人物对话都与主分镜重复，则把 narration_segment 和 subtitle 设为空字符串\"\"，"
+                            f"钩子改纯画面动作开场（袭击者破水而出、匕首出鞘的瞬间），靠视觉冲击不靠台词。"
+                        )
+                        _hook_retry = _mgn.gen_hook_script(
+                            novel_text, bank=character_bank, objects_bank=scene_objects_bank,
+                            forbidden_lines=_forbidden_lines, dup_note=_dup_note,
+                        )
+                        _hook_sends += 1
+                        if not _hook_retry:
+                            break  # 重生成失败，保留原钩子
+                        hook = _hook_retry
+                        script["hook"] = hook
+                        _mrt._logger.info(f"[OK] 钩子分镜已重新生成: {hook.get('narration_segment', '')[:30]}...")
+                        _dup_hits = _hook_dup_hits()
+                    if _dup_hits:
+                        # 确定性兜底（08-12）：重试仍重复则清空钩子台词，改纯画面开场——
+                        # 钩子画面（刺客破水+匕首下刺）本身是强开场，宁可无台词也不倒叙穿帮。
+                        hook["narration_segment"] = ""
+                        hook["subtitle"] = ""
+                        _mrt._logger.warn(
+                            f"[WARN] 钩子台词与主分镜镜头 {_dup_hits} 重复且重生成仍未解决，"
+                            f"已强制改为纯画面开场（narration_segment 清空）——无台词优于倒叙穿帮。"
+                        )
+                        _mrt._console(f"  [WARN] 钩子台词仍重复，已改为纯画面开场")
+                    # v6.18：钩子在 parse_response 之后才挂载（_validate_script 已跑完），
+                    # 必须补自动修复 + 校验，否则钩子 ff_desc 零校验零修复（多动作堆叠
+                    # 直接落盘，导致首帧图画不出三个同时态动作）。
+                    try:
+                        from step01_script_gen.validation import post_fix_shot_prompts, validate_hook
+                        post_fix_shot_prompts(script)  # 幂等：shots 已修复过，主要触发 hook 分支
+                        validate_hook(script["hook"], script.get("characters", []))
+                    except Exception as _hook_fix_err:
+                        _mrt._logger.warn(f"[WARN] 钩子修复/校验异常（不阻断）: {_hook_fix_err}")
+
+                    # ===== ④ 钩子后置校验轮（v6.70.1，09-13；09-14 抽出共享门）=====
+                    # 结构性缺口：钩子生成时点在定向修复轮之后，checklist 的 LLM 修复轮
+                    # 永远轮不到 hook——09-13 实测：修复轮 600s 超时保留原版 + 钩子原生
+                    # 输出带无主刀尖直接落盘 → step02a QC 名单打架整镜烧穿。质量门抽为
+                    # _ensure_hook_quality 共享：对两条正式输出来源（本次 run /
+                    # BEST-GUARD 恢复的快照）同等生效。
+                    try:
+                        _mcm._ensure_hook_quality(
+                            script, novel_text=novel_text, bank=character_bank,
+                            objects_bank=scene_objects_bank,
+                            forbidden_lines=_forbidden_lines,
+                            producer_model=_producer_model)
+                    except Exception as _e:
+                        _mrt._logger.warn(f"[WARN] 钩子后置校验异常（不阻断）: {_e}")
+                else:
+                    _mrt._logger.info("[INFO] 跳过钩子分镜")
 
         # 提取角色（跨章节一致性）
         if _mrt.CHARACTER_EXTRACTION_ENABLED:

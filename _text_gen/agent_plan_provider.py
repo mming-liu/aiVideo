@@ -1208,9 +1208,12 @@ def _usage_dict(data: dict) -> Optional[dict]:
     if not usage or not isinstance(usage, dict):
         return None
     details = usage.get("completion_tokens_details") or {}
+    reasoning_tok = details.get("reasoning_tokens")
+    if reasoning_tok is None:
+        reasoning_tok = usage.get("reasoning_tokens")
     return {
         "input_tokens": usage.get("prompt_tokens"),
         "output_tokens": usage.get("completion_tokens"),
-        "reasoning_tokens": details.get("reasoning_tokens"),
+        "reasoning_tokens": reasoning_tok,
         "total_tokens": usage.get("total_tokens"),
     }

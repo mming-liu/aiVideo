@@ -150,12 +150,16 @@ def extract_all_concurrent(
                 _prior_handoff.get("script_revision") or "").strip()
 
     def _do_characters() -> list[dict] | None:
+        from shared.call_ledger import call_phase
         from step01_script_gen.character_extractor import extract_characters
-        return extract_characters(novel_text, character_bank)
+        with call_phase("characters"):
+            return extract_characters(novel_text, character_bank)
 
     def _do_scene_objects() -> list[dict] | None:
+        from shared.call_ledger import call_phase
         from step01_script_gen.object_extractor import extract_scene_objects
-        return extract_scene_objects(novel_text, scene_objects_bank)
+        with call_phase("scene_objects"):
+            return extract_scene_objects(novel_text, scene_objects_bank)
 
     # 规划模式与来源在**任何发送之前**裁决（废弃旧开关 / 未知值 / 不支持组合直接抛）
     from step01_script_gen.lightweight_plan import (plan_mode_setting,
@@ -169,16 +173,21 @@ def extract_all_concurrent(
         if _pf:
             raise ValueError(_pf)
 
+    _outline_elapsed: list[float | None] = [None]
+
     def _do_outline() -> dict:
         """**结构化**大纲结果（S46 唯一统一入口：紧凑规划＋独立内容核验）."""
+        from shared.call_ledger import call_phase
         from step01_script_gen.outline import _outline_result_skeleton
+        _t0 = time.monotonic()
         try:
             # A3：使用上面**冻结**的前章交接快照（不再在 worker 里重新读盘）
-            return generate_unified_outline_result(
-                novel_text, model=model, cache_path=outline_cache_path,
-                deadline_monotonic=outline_deadline_monotonic,
-                run_deadline_at=outline_deadline_monotonic,
-                prior_handoff=_prior_handoff_facts)
+            with call_phase("outline"):
+                return generate_unified_outline_result(
+                    novel_text, model=model, cache_path=outline_cache_path,
+                    deadline_monotonic=outline_deadline_monotonic,
+                    run_deadline_at=outline_deadline_monotonic,
+                    prior_handoff=_prior_handoff_facts)
         except Exception as exc:                       # noqa: BLE001
             _log("[ERROR] 大纲预提取异常: %s: %s" % (type(exc).__name__, exc))
             _res = _outline_result_skeleton()
@@ -186,6 +195,8 @@ def extract_all_concurrent(
                                "detail": "%s: %s" % (type(exc).__name__, exc),
                                "source": "initial"}
             return _res
+        finally:
+            _outline_elapsed[0] = round(time.monotonic() - _t0, 3)
 
     if wait_timeout_sec is None:
         if outline_deadline_monotonic is not None:
@@ -203,7 +214,15 @@ def extract_all_concurrent(
         tasks.append(("scene_objects", _do_scene_objects))
     if enable_outline:
         tasks.append(("outline", _do_outline))
+    _pre_t0 = time.monotonic()
     results = _run_tasks(tasks, timeout_sec=float(wait_timeout_sec), log=_log)
+    if enable_outline:
+        results["outline_elapsed_sec"] = (
+            _outline_elapsed[0] if _outline_elapsed[0] is not None
+            else round(time.monotonic() - _pre_t0, 3)
+        )
+    else:
+        results["outline_elapsed_sec"] = 0.0
     # A3：把**冻结**的前章交接修订号随预提取结果一起交还入口；commit 阶段用它
     # 写 `step01_commit.json`，不再重新读盘。空串 = 本轮没有注入前章事实。
     results["prior_handoff_revision"] = _prior_handoff_revision

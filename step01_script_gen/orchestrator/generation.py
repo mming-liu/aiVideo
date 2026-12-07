@@ -225,9 +225,11 @@ def gen_hook_script(novel_text: str, bank=None, objects_bank=None,
         model=model,  # v6.70.1 钩子后置校验轮：互补模型重生（None=provider 默认）
         timeout_sec=_mrt._repair_timeout_sec(),  # v6.70.3: hook 180s（09-13 实测 600s 超时已让重生白等）
     )
+    from shared.call_ledger import call_phase as _call_phase
     _mrt._logger.info("[INFO] 正在调用 LLM 生成钩子分镜...")
     _mrt._console("  [生成] 正在生成钩子分镜（约 30 秒）...")
-    result = service.generate(req)
+    with _call_phase("hook"):
+        result = service.generate(req)
     if not result.success:
         _mrt._logger.warn(f"[WARN] 钩子分镜生成失败: {result.error}，跳过钩子")
         return None
@@ -402,6 +404,30 @@ def _generate_script_candidates(
     # `PlanInfeasibleError` 不是 `RuntimeError`，下方候选循环的 `except RuntimeError`
     # （"生成失败→重试"语义）接不住它，不存在"每个候选重试一次"。
     from step01_script_gen.plan_feasibility import check_plan_before_generation
+    # 工作包 §4 D：生成前门接**同一个**绝对截止时刻（默认 None 保持旧行为）——
+    # 截止已到时它先写 `deadline_exhausted` 诊断再停，不把"时间用尽"写成"故事不可行"。
+    check_plan_before_generation(outline, chapter_dir=_mrt.CHAPTER_DIR, novel_text=novel_text,
+                                 deadline_monotonic=deadline_monotonic)
+
+    import time as _time
+    _fg_t0 = _time.monotonic()
+    try:
+        return _run_candidate_pool(
+            novel_text, character_bank, scene_objects_bank,
+            outline=outline,
+        )
+    finally:
+        _mrt._timing_accum("first_gen_sec", _time.monotonic() - _fg_t0)
+
+
+def _run_candidate_pool(
+    novel_text: str,
+    character_bank=None,
+    scene_objects_bank=None,
+    *,
+    outline: dict | None = None,
+) -> list:
+    from shared.call_ledger import call_phase as _call_phase
     from step01_script_gen.plan_feasibility import (DialogueGateError,
                                                     DialogueIncompleteError,
                                                     EventContractBrokenError,
@@ -410,11 +436,6 @@ def _generate_script_candidates(
                                                     bind_plan_identity,
                                                     dump_dialogue_incomplete,
                                                     plan_dialogue_lines)
-    # 工作包 §4 D：生成前门接**同一个**绝对截止时刻（默认 None 保持旧行为）——
-    # 截止已到时它先写 `deadline_exhausted` 诊断再停，不把"时间用尽"写成"故事不可行"。
-    check_plan_before_generation(outline, chapter_dir=_mrt.CHAPTER_DIR, novel_text=novel_text,
-                                 deadline_monotonic=deadline_monotonic)
-
     from shared.config import SCRIPT_CANDIDATE_TOPK, SCRIPT_CANDIDATE_MODELS
     import threading as _threading
     _candidates: list = []  # [(score_dict, script)]
@@ -460,6 +481,10 @@ def _generate_script_candidates(
 
     def _gen_one_candidate(_idx: int):
         """生成单个候选：调 LLM → 解析 → 打分（线程内完成，返回 (score, script)）."""
+        with _call_phase("first_gen"):
+            return _gen_one_candidate_inner(_idx)
+
+    def _gen_one_candidate_inner(_idx: int):
         _temp = 0.2 + 0.15 * _idx
         # v6.66: 跨模型候选池——候选按序号轮转分配模型；空列表=全用默认模型
         _model = _pick_model(_idx)
