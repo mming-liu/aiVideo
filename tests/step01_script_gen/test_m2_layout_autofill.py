@@ -243,3 +243,50 @@ def test_project_for_commit_syncs_prompt_onscreen_and_char_layout(monkeypatch):
                    shot["frame_layouts"]["kfs"][0]):
         assert any(e["name"] == "阿乙" and e["on_screen"] is True for e in bucket)
     assert any(c["name"] == "阿乙" for c in shot["char_layout"])
+
+
+def test_parse_response_derives_char_layout_when_model_omits_it():
+    """Phase 4-2：模型 JSON 不含 char_layout ⇒ parse_response 由 frame_layouts.ff 派生.
+
+    生成 schema / 提示词已不再要求模型手写 char_layout（唯一事实源是 frame_layouts）。
+    该用例锁死「缺字段不被拒收 + 派生结果与 ff 布局一致」。
+    """
+    import json
+
+    from shared.frame_spec import derive_char_layout
+    from step01_script_gen.validation import parse_response
+
+    raw_shot = {
+        "index": 1,
+        "scene": "江面",
+        "location": "船头",
+        "main_subject": "阿甲",
+        "prompt": "夜色船头，阿甲站立",
+        "motion_desc": "0-3秒：阿甲站立",
+        "ff_desc": "夜色船头，阿甲站立",
+        "lf_desc": "夜色船头，阿甲仍在船头站立",
+        "narration_segment": "",
+        "subtitle": "",
+        "duration": 3.0,
+        "duration_sec": 3.0,
+        "keyframes": [],
+        "frame_layouts": {
+            "ff": [{"name": "阿甲", "on_screen": True, "position": "画中",
+                    "pose": "站立", "gaze_target": "画左", "props": []}],
+            "lf": [{"name": "阿甲", "on_screen": True, "position": "画中",
+                    "pose": "站立", "gaze_target": "画左", "props": []}],
+            "kfs": [],
+        },
+    }
+    raw = {"title": "t", "characters": [{"identifier": "阿甲"}],
+           "shots": [raw_shot]}
+    assert "char_layout" not in json.dumps(raw, ensure_ascii=False)
+
+    out = parse_response(json.dumps(raw, ensure_ascii=False), "")
+    shot = out["shots"][0]
+    # parse 后可能有约束修复（补 surface/pose、facing 归一），派生视图核名单/站位结构即可
+    assert shot["char_layout"], "char_layout 应已由 ff 派生"
+    ff_onscreen = [e["name"] for e in shot["frame_layouts"]["ff"] if e.get("on_screen")]
+    assert [c["name"] for c in shot["char_layout"]] == ff_onscreen
+    assert shot["char_layout"][0]["position"] == "画中"
+    assert derive_char_layout(shot)  # 派生入口仍可用（消费方兼容）
