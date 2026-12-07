@@ -343,3 +343,95 @@ def test_audit_still_prints_metrics_on_failure(monkeypatch, capsys):
     assert "truncated=True" in out, out
     assert "success=False" in out, out
     assert "output=32000" in out, out
+
+
+def test_audit_none_parse_failure_falls_back_to_low(monkeypatch):
+    """Phase 4-1：none 档位触发 parse_failed 时，重采样自动退回 low 兜底."""
+    import step01_script_gen.audit as au
+    from _text_gen import models as tm
+
+    seen_efforts: list[str | None] = []
+    responses = [
+        tm.TextGenerationResult(success=True, text='{"issues": [坏掉'),
+        tm.TextGenerationResult(success=True, text='{"issues": []}'),
+    ]
+
+    class _Svc:
+        def generate(self, req):
+            seen_efforts.append(req.reasoning_effort)
+            return responses.pop(0)
+
+    monkeypatch.setattr(au, "create_service", lambda *a, **k: _Svc())
+    monkeypatch.setenv("AUDIT_PARSE_RETRIES", "1")
+    monkeypatch.setenv("AUDIT_REASONING_EFFORT", "low")
+    monkeypatch.setenv("AUDIT_DELTA_REASONING_EFFORT", "none")
+
+    res = au.run_same_model_audit_with_status(
+        "原文", {}, {"shots": [{"index": 1}], "characters": []},
+        model="deepseek-v4.1-flash",
+        audit_shot_indices={1},
+    )
+    assert res.status == "ok"
+    assert res.attempts == 2
+    assert seen_efforts == ["none", "low"]
+    assert res.failed_attempts and res.failed_attempts[0].get("effort_fallback") == "low"
+
+
+def test_audit_none_truncation_falls_back_to_low(monkeypatch):
+    """Phase 4-1：none 档位截断时同样退回 low 重采样."""
+    import step01_script_gen.audit as au
+    from _text_gen import models as tm
+
+    seen_efforts: list[str | None] = []
+    trunc = tm.TextGenerationResult(success=False, text="", error="截断", truncated=True)
+    ok = tm.TextGenerationResult(success=True, text='{"issues": []}')
+    responses = [trunc, ok]
+
+    class _Svc:
+        def generate(self, req):
+            seen_efforts.append(req.reasoning_effort)
+            return responses.pop(0)
+
+    monkeypatch.setattr(au, "create_service", lambda *a, **k: _Svc())
+    monkeypatch.setenv("AUDIT_PARSE_RETRIES", "1")
+    monkeypatch.setenv("AUDIT_REASONING_EFFORT", "none")
+
+    res = au.run_same_model_audit_with_status(
+        "原文", {}, {"shots": [], "characters": []}, model="deepseek-v4.1-flash",
+    )
+    assert res.status == "ok"
+    assert seen_efforts == ["none", "low"]
+    assert res.failed_attempts and res.failed_attempts[0].get("effort_fallback") == "low"
+
+
+def test_audit_low_parse_failure_keeps_low_and_respects_zero_retries(monkeypatch):
+    """low 档位重试保持 low；AUDIT_PARSE_RETRIES=0 时 none 也不越界重试."""
+    import step01_script_gen.audit as au
+    from _text_gen import models as tm
+
+    seen_efforts: list[str | None] = []
+
+    class _Svc:
+        def generate(self, req):
+            seen_efforts.append(req.reasoning_effort)
+            return tm.TextGenerationResult(success=True, text="不是JSON")
+
+    monkeypatch.setattr(au, "create_service", lambda *a, **k: _Svc())
+    monkeypatch.setenv("AUDIT_PARSE_RETRIES", "1")
+    monkeypatch.setenv("AUDIT_REASONING_EFFORT", "low")
+    res_low = au.run_same_model_audit_with_status(
+        "原文", {}, {"shots": [], "characters": []}, model="deepseek-v4.1-flash",
+    )
+    assert res_low.status == "parse_failed"
+    assert seen_efforts == ["low", "low"]
+
+    seen_efforts.clear()
+    monkeypatch.setenv("AUDIT_PARSE_RETRIES", "0")
+    monkeypatch.setenv("AUDIT_DELTA_REASONING_EFFORT", "none")
+    res_zero = au.run_same_model_audit_with_status(
+        "原文", {}, {"shots": [{"index": 1}], "characters": []},
+        model="deepseek-v4.1-flash",
+        audit_shot_indices={1},
+    )
+    assert res_zero.status == "parse_failed"
+    assert seen_efforts == ["none"]

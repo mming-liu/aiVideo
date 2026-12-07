@@ -1614,3 +1614,22 @@ def test_consecutive_second_commit_updates_adoption_and_backups_previous(tmp_pat
     assert verified["script_revision"] == rev2
     prev_manifest = verify_previous_backup(paths.step01_previous_zip_for(ch))
     assert prev_manifest["previous_revision"] == rev1
+
+
+def test_phase4_audit_repair_max_rounds_tightened_to_2():
+    """Phase 4-1：默认修复-终审循环收紧到 2（1 次初审 + 最多 2 轮修复复审 = 3 次终审）."""
+    import subprocess
+    import sys
+
+    # 用干净子进程验证模块默认初值（避免同进程先跑的 resume 测试改写 m.STEP01_AUDIT_REPAIR_MAX_ROUNDS）
+    out = subprocess.check_output(
+        [
+            sys.executable,
+            "-c",
+            "import step01_script_gen.orchestrator.scoring as sc, step01_script_gen.main as m; "
+            "print(sc.STEP01_AUDIT_REPAIR_MAX_ROUNDS, m.STEP01_AUDIT_REPAIR_MAX_ROUNDS)",
+        ],
+        cwd=str(Path(__file__).resolve().parents[2]),
+        text=True,
+    ).strip()
+    assert out.splitlines()[-1] == "2 2", out

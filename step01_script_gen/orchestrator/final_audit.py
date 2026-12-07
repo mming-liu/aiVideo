@@ -731,13 +731,17 @@ def _final_audit_metadata(script: dict, *, run_id: str = "") -> dict:
 
 def _final_audit_identity(script: dict, novel_text: str, plan: "dict | None",
                           focus: "list | None", model: "str | None",
-                          run_id: str) -> str:
+                          run_id: str, *,
+                          delta_scope: "set | None" = None,
+                          reasoning_effort: "str | None" = None) -> str:
     """本次即将发出的审计请求的身份（见 `audit.final_audit_request_identity`）."""
     from step01_script_gen.audit import final_audit_request_identity
 
     return final_audit_request_identity(
         novel_text, plan, script, audit_focus=focus,
-        metadata=_final_audit_metadata(script, run_id=run_id), model=model)
+        metadata=_final_audit_metadata(script, run_id=run_id), model=model,
+        audit_shot_indices=(set(delta_scope) if delta_scope else None),
+        reasoning_effort=reasoning_effort)
 
 
 def _final_audit_source_identity(script: dict, novel_text: str, plan: "dict | None",
@@ -905,7 +909,8 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
                               model: "str | None" = None, focus: "list | None" = None,
                               run_id: str = "",
                               delta_scope: "set | None" = None,
-                              prev_audit: "dict | None" = None) -> dict:
+                              prev_audit: "dict | None" = None,
+                              reasoning_effort: "str | None" = None) -> dict:
     """对**当前不可变对象**跑一次 final semantic audit，返回完整 payload.
 
     契约（总计划 §4.3）：`status / model / error / issues / input_revision /
@@ -990,6 +995,7 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
         metadata=metadata,
         # R2：delta_scope 非空 = 增量终审（只送 delta 内镜头的完整 JSON）
         audit_shot_indices=(set(delta_scope) if delta_scope else None),
+        reasoning_effort=reasoning_effort,
     )
     # M04：四项读数分别记（剩余预算 / 审计允许时长 / 服务端等待 / 流式耗时）。
     # 只进 metrics 与日志，**不改 payload 形状**（单次成功产物与历史逐字一致）。
@@ -1068,7 +1074,8 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
     # 两者都是**内容**身份：`run_id` 已从请求字节里剔除（见 `audit._DIAGNOSTIC_METADATA_KEYS`），
     # 同一份冻结输入重跑得到同一个值。
     payload["content_identity"] = _final_audit_identity(
-        script, novel_text, plan, _focus_now, model, run_id)
+        script, novel_text, plan, _focus_now, model, run_id,
+        delta_scope=delta_scope, reasoning_effort=reasoning_effort)
     payload["source_identity"] = _final_audit_source_identity(
         script, novel_text, plan, model)
     # R2（2026-12-06）：增量终审合并——`prev_audit` 里落点完全在 delta_scope
