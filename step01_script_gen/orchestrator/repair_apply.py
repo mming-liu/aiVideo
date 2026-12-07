@@ -199,6 +199,14 @@ def _split_executable_allowed(allowed) -> tuple:
     """
     _locked = {str(f) for f in _ROUND_LOCKED_SHOT_FIELDS}
     _all = [str(a) for a in (allowed or [])]
+    # 2026-12-07（第 1 章 run4）：`duration_sec` 是 `duration` 的**派生**字段，二者
+    # 是同一件事的两半，授权面里点名 `duration` 时它必须一起可执行——否则这里把它
+    # 当锁定字段摘掉，`merge_authorized` 又会按基线回填，落成
+    # 「duration 15.0 / duration_sec 14.5」的自相矛盾镜头（实测 shot 18）。
+    # 只放行 `duration` 的派生同伴：`timecode` 仍锁死（时段标签由 timecode 统一重算，
+    # 不给模型改），其余锁定字段照旧摘除。
+    if "duration" in _all:
+        _locked.discard("duration_sec")
     return [a for a in _all if a not in _locked], sorted(set(_all) & _locked)
 
 

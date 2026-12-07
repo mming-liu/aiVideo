@@ -34,7 +34,19 @@ _FRAME_COUPLING_REDLINE = _rp._FRAME_COUPLING_REDLINE  # noqa: F401
 
 
 def _has_unauthorized_locked_change(locked_before, locked_after, allowed_by_target) -> tuple[bool, list]:
-    """判定是否存在未授权的锁定字段变化（复用 D4 `duration` 派生放行逻辑）."""
+    """判定是否存在未授权的锁定字段变化（复用 D4 `duration` 派生放行逻辑）.
+
+    ⚠️ **两处口径必须对齐**（2026-12-07，第 1 章 run4 实测 shot 18 死锁）：
+      ① 锁定签名里的 `id` 是**裸镜头号**（`_locked_repair_signature` 取
+         `str(shot["index"])` → `"18"`），而 `allowed_by_target` 的键是事务 target 名
+         （`"shot_18"`）。旧实现拿 `"18"` 去查 `{"shot_18"}`，永远不命中，于是
+         `("duration",)` 的 D4 放行从未生效——模型按 blocking 要求把
+         `duration/duration_sec 14.5→15.0` 改对，却被判 `locked_changed` 整轮回退，
+         连同一轮已修好的其他目标一起撤销。
+      ② 授权面必须**同时**含 `duration` 与 `duration_sec`（派生字段，见
+         `_REPAIR_CODE_FIELDS` / `_split_executable_allowed`）才放行——只放行
+         `duration` 会落成「duration 15.0 / duration_sec 14.5」的自相矛盾镜头。
+    """
     locked_diff: list = []
     try:
         locked_diff = _mra._locked_signature_diff(locked_before, locked_after, limit=200)
@@ -43,8 +55,14 @@ def _has_unauthorized_locked_change(locked_before, locked_after, allowed_by_targ
     locked_changed = (locked_before != locked_after)
     if locked_changed:
         try:
+            # 归一：`shot_18` / `18` 都收敛到 `18`（与锁定签名的 id 口径一致）
+            def _bare_tid(_tid) -> str:
+                _s = str(_tid or "").strip()
+                return _s[5:] if _s.startswith("shot_") else _s
+
             dur_allowed = {
-                str(_tid) for _tid, _fs in (allowed_by_target or {}).items()
+                _bare_tid(_tid)
+                for _tid, _fs in (allowed_by_target or {}).items()
                 if "duration" in {str(_x) for _x in (_fs or ())}
             }
             remain = []

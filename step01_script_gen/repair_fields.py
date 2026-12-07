@@ -290,9 +290,14 @@ _REPAIR_CODE_FIELDS: dict = {
     "audio_cue_narration_mismatch": ("audio_cue", "narration_segment"),
     # S1-2 同镜首尾帧文本雷同：只授权两个帧描述，motion_desc/prompt/布局不在此面。
     "ff_lf_near_duplicate": ("ff_desc", "lf_desc"),
-    # S1-3 台词估时超镜长：只授权 duration（duration_sec 是派生字段，由 timecode
-    # 统一回写；拉长镜长/缩台词二选一由模型决定，不改别的时间字段）。
-    "speech_duration_over_shot_duration": ("duration",),
+    # S1-3 台词估时超镜长：拉长镜长/缩台词二选一由模型决定，不改别的时间字段。
+    # 2026-12-07（第 1 章 run4 实测）：**必须同时授权 `duration_sec`**。二者是同一件
+    # 事的两半，而 `merge_authorized` 对未授权路径的执行是「按基线回填」而不是
+    # 「同步派生」：只授权 `duration` 时模型写好的 `duration 14.5→15.0` 会落地，
+    # 而同一次补丁里的 `duration_sec 14.5→15.0` 被回填成 14.5 → 镜头自相矛盾；
+    # 另外 `_locked_repair_signature` 的轮级锁定契约含 `duration_sec`，任何变化
+    # 都会进 `locked_changed` 比较，于是整轮回退、连带撤销同一轮已修好的其他目标。
+    "speech_duration_over_shot_duration": ("duration", "duration_sec"),
     # S1-4 画外角色名泄漏：只授权出现名字的那三个视觉字段；frame_layouts/角色表
     # 不在授权面（是否补登记属于「与该角色确实出镜」的另一侧，走人审/整镜 regen）。
     "offscreen_character_name_leak": ("ff_desc", "lf_desc", "prompt"),
@@ -615,6 +620,19 @@ def _narrow(allowed: set) -> set:
     """
     return {p for p in allowed
             if not any(q != p and q.startswith(p + ".") for q in allowed)}
+
+
+def _with_duration_companion(allowed: set) -> set:
+    """`duration` 被授权时把派生字段 `duration_sec` 一并授权（2026-12-07）.
+
+    二者是同一件事的两半：`merge_authorized` 对未授权路径的执行是「按基线回填」
+    而不是「同步派生」，只授权 `duration` 会让模型写好的
+    `duration 14.5→15.0` 落地、同补丁里的 `duration_sec` 被回填成 14.5，落成
+    自相矛盾的镜头；随后 `_locked_repair_signature`（轮级契约含 `duration_sec`）
+    还会把它判成 `locked_changed`，整轮回退并连带撤销同轮已修好的其他目标
+    （第 1 章 run4 的 shot 18 实测）。`timecode` 仍由管线统一重算，不在此列。
+    """
+    return set(allowed) | {"duration_sec"} if "duration" in allowed else set(allowed)
 
 
 def _with_kf_structural(allowed: set, structural: bool) -> set:
@@ -1288,13 +1306,15 @@ def allowed_repair_fields(warnings, audit_issues=None, *,
         # L1306 文档化），并保留本轮点名解锁的契约字段（`duration` / `speech` /
         # `narration_segment` 等）。**不收窄**：`_narrow` 会把 `frame_layouts` 这类
         # 根路径按更具体的叶子丢掉，等于把整面授权又切回微创锁。
-        return (_wide | set(allowed_exact)
-                | {_norm(p) for p in _SHOT_VISUAL_PLANE_FIELDS})
-    return (_with_frame_buckets(
-                _with_kf_structural(_narrow(_wide),
-                                    structural),
-                _bucket_keep)
-            | {a for a in allowed_exact if a})
+        return _with_duration_companion(
+            _wide | set(allowed_exact)
+            | {_norm(p) for p in _SHOT_VISUAL_PLANE_FIELDS})
+    return _with_duration_companion(
+        _with_frame_buckets(
+            _with_kf_structural(_narrow(_wide),
+                                structural),
+            _bucket_keep)
+        | {a for a in allowed_exact if a})
 
 
 # ---------------------------------------------------------------------------
