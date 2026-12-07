@@ -201,7 +201,7 @@ def _patch_service(monkeypatch, script: list) -> dict:
 def _first_version_plan(lines):
     """契约完整的**首版计划**（响应用）：事实由 B1（台词1）承载，钩子由 B2 承载.
 
-    ⚠️ `_validate_outline` 要求 `main_events` 3-6 条、节拍条数 ≥ 事件条数。
+    ⚠️ `_validate_outline` 要求 `main_events` 3-8 条、节拍条数 ≥ 事件条数。
     """
     return _plan(lines,
                  [_beat("甲发问", _LONG, "台词1"),

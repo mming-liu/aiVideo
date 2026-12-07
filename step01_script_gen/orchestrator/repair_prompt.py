@@ -372,7 +372,30 @@ def build_repair_turn(feedback_json: dict, top3_hint: str, retry_feedback: str,
         "开头承接前一镜结尾的动作，禁止无承接硬切\n"
         "5. 景别跳跃（无夹心的真跳跃）：把后一镜的景别改为中间级（如全景→中景），"
         "同步改该镜 prompt 开头的景别词与 ff_desc 构图——禁止只改景别词不改"
-        "构图（图视不一致），也禁止增删镜头"
+        "构图（图视不一致），也禁止增删镜头\n"
+        # 2026-12-07（第 2 章 `20261207T081801-14576` 第 1 轮实测）：`agent_plan`
+        # 通道把 `REPAIR_SHOT_REPLACEMENTS` 的 json_schema 降级成 json_object，
+        # 形状完全靠提示自述 ⇒ 模型只给了 `updates`、没给 `keyframe_additions`，
+        # 4 个镜全判 `pair_shape_invalid`、整轮白费（`resolved=0`）。
+        # 在提示**末尾**给一份可直接照抄的顶层骨架，把键名与嵌套层级写死。
+        "\n**返回 JSON 顶层骨架（键名必须逐字一致，照此形状输出）**：\n"
+        "{\"shot_replacements\":[{\"shot_id\":\"14\","
+        "\"updates\":[{\"field_path\":\"ff_desc\",\"value\":\"…修改后的值…\"}],"
+        "\"keyframe_additions\":[{\"frame\":{\"desc\":\"…该时段动作…\","
+        "\"t_sec\":1.0,\"stage\":\"pre\"},"
+        "\"layout\":[{\"name\":\"…\",\"pose\":\"…\",\"on_screen\":true}]}]}],"
+        "\"hook_replacement\":null}\n"
+        "骨架规则：\n"
+        "① 顶层**只有** `shot_replacements` 与 `hook_replacement` 两个键，"
+        "不要发明别的顶层键；两者都可为空数组/`null`。\n"
+        "② 每个 shot 对象里 `shot_id` 必填（裸镜号），其余按键**按需给**："
+        "`updates`（窄字段补丁）/ `keyframe_additions`（成对补帧）/ 同构整镜字段。\n"
+        "③ **本条问题要求补帧时，`keyframe_additions` 必须给出至少一项**"
+        "（只给 `updates` 修不掉缺帧）；不需要补帧时按 ⑤ 处理。\n"
+        "④ `keyframe_additions` 每一项都要**同时**有 `frame` 与 `layout` 两半，"
+        "缺任一半整条拒收。\n"
+        "⑤ **本轮不需要补帧时，省略 `keyframe_additions` 或给空数组都行**，"
+        "两者等价（代码按「没有帧要加」处理）；只有给**内容**时才校验成对形状。\n"
     )
     return _repair_turn
 

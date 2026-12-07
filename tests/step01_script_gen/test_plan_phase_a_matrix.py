@@ -159,8 +159,10 @@ def _plan_events(n):
     return _plan(main_events=_ev, shot_beats=_beats)
 
 
-@pytest.mark.parametrize("n,ok", [(3, True), (4, True), (6, True), (2, False), (7, False)])
+@pytest.mark.parametrize("n,ok", [(3, True), (4, True), (6, True), (7, True), (8, True),
+                                  (2, False), (9, False)])
 def test_a03_event_count_boundaries(n, ok):
+    """上下限都是硬门：2026-12-07 上限 6 → 8（长章自然 7–8 个事件节点）；下限仍守 3."""
     p = _plan_events(n)
     _ps = o.plan_acceptance_problems(p, _SRC)
     _hit = [x for x in _ps if x["code"] == "structure_events_count"]

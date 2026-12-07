@@ -83,9 +83,12 @@ def test_lightweight_outline_wires_voice_allocation_v2(monkeypatch):
                 "facts": [{"id": "f01", "units": ["D1:1", "D1:2"]}],
             }
             # 若候选目录索引不是 c2/c3，则动态从 prompt 里取 <=5s 的两段
+            # P1（2026-12-07）：规划层拒收逗号收尾的台词片段，v2 拆分只能取**句末收尾**的
+            # 候选（与 `find_legal_split` 同一判据），故这里按末尾标点过滤。
             prompt_json, _ = json.JSONDecoder().raw_decode(
                 req.user_prompt.split("\n目录：", 1)[1])
-            d1_units = [u for u in prompt_json["voices"]["D1"]["units"] if u["sec"] <= 4.0]
+            d1_units = [u for u in prompt_json["voices"]["D1"]["units"]
+                        if u["sec"] <= 4.0 and str(u["text"]).rstrip()[-1:] in tuple("。！？…；")]
             if len(d1_units) >= 2:
                 v2_resp["voices"][0]["units"] = [d1_units[0]["unit"], d1_units[1]["unit"]]
             return TextGenerationResult(success=True, text=json.dumps(v2_resp, ensure_ascii=False))

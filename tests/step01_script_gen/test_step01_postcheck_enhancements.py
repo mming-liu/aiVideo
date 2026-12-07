@@ -461,7 +461,7 @@ def test_blocking_codes_authorize_only_their_minimal_field_surface():
          "ff_lf_near_duplicate", {"ff_desc", "lf_desc", "prompt"}),
         ({"duration_sec": 3.0,
           "narration_segment": "阿甲道：你别走，把话说完，这里的事还没有了结，谁都不能离开。"},
-         "speech_duration_over_shot_duration", {"duration"}),
+         "speech_duration_over_shot_duration", {"duration", "duration_sec"}),
         ({"ff_desc": "阿甲独自站在门前，阿乙已退到画外",
           "char_layout": [{"name": "阿甲"}, {"name": "阿乙"}],
           "frame_layouts": {"ff": [{"name": "阿甲", "on_screen": True},

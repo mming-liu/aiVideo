@@ -8,17 +8,34 @@ R4-2：旧实现用 `ThreadPoolExecutor` + 无 timeout 的 `as_completed`。任�
 `shutdown(wait=True)` 再等一次。现在改成 **daemon 线程 + 有界 join**：
 - 每个任务一个 daemon 线程，超时后主线程返回，不阻塞解释器退出；
 - `outline` 超时返回结构化 `worker_timeout`（不被 None 吞掉）；
-- 未给 deadline 时仍有 300s 上限，避免无限等待。
+- 未给 deadline 时用 `DEFAULT_WAIT_TIMEOUT_SEC` 兜底，避免无限等待。
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 VERSION = "concurrent_extract.v2"
-DEFAULT_WAIT_TIMEOUT_SEC = 300.0
+
+
+def _env_seconds(name: str, default: float) -> float:
+    """读秒数环境变量；缺失/非法/非正值一律回退默认（不让配置写错关掉兜底）."""
+    try:
+        value = float(os.getenv(name, "") or default)
+    except (TypeError, ValueError):
+        return float(default)
+    return value if value > 0 else float(default)
+
+
+#: 预提取（角色/场景物体/大纲）并发等待的**兜底上限**。
+#: 2026-12-07：300 → 600，与 `AUDIT_TIMEOUT_SEC` 对齐。实测大纲预提取内的单次
+#: 内容核验已耗 44.8–47.6s，叠加槽位定向修订与同源再核验后必然撞 300s；
+#: 无计划缓存的新章节每次都会 `worker_timeout`（第 1 章实跑 300.1s 留证）。
+#: 可用 `PRE_EXTRACT_WAIT_TIMEOUT_SEC` 覆盖。
+DEFAULT_WAIT_TIMEOUT_SEC = _env_seconds("PRE_EXTRACT_WAIT_TIMEOUT_SEC", 600.0)
 OUTLINE_TIMEOUT_GRACE_SEC = 10.0
 
 
@@ -133,12 +150,16 @@ def extract_all_concurrent(
                 _prior_handoff.get("script_revision") or "").strip()
 
     def _do_characters() -> list[dict] | None:
+        from shared.call_ledger import call_phase
         from step01_script_gen.character_extractor import extract_characters
-        return extract_characters(novel_text, character_bank)
+        with call_phase("characters"):
+            return extract_characters(novel_text, character_bank)
 
     def _do_scene_objects() -> list[dict] | None:
+        from shared.call_ledger import call_phase
         from step01_script_gen.object_extractor import extract_scene_objects
-        return extract_scene_objects(novel_text, scene_objects_bank)
+        with call_phase("scene_objects"):
+            return extract_scene_objects(novel_text, scene_objects_bank)
 
     # 规划模式与来源在**任何发送之前**裁决（废弃旧开关 / 未知值 / 不支持组合直接抛）
     from step01_script_gen.lightweight_plan import (plan_mode_setting,
@@ -152,16 +173,21 @@ def extract_all_concurrent(
         if _pf:
             raise ValueError(_pf)
 
+    _outline_elapsed: list[float | None] = [None]
+
     def _do_outline() -> dict:
         """**结构化**大纲结果（S46 唯一统一入口：紧凑规划＋独立内容核验）."""
+        from shared.call_ledger import call_phase
         from step01_script_gen.outline import _outline_result_skeleton
+        _t0 = time.monotonic()
         try:
             # A3：使用上面**冻结**的前章交接快照（不再在 worker 里重新读盘）
-            return generate_unified_outline_result(
-                novel_text, model=model, cache_path=outline_cache_path,
-                deadline_monotonic=outline_deadline_monotonic,
-                run_deadline_at=outline_deadline_monotonic,
-                prior_handoff=_prior_handoff_facts)
+            with call_phase("outline"):
+                return generate_unified_outline_result(
+                    novel_text, model=model, cache_path=outline_cache_path,
+                    deadline_monotonic=outline_deadline_monotonic,
+                    run_deadline_at=outline_deadline_monotonic,
+                    prior_handoff=_prior_handoff_facts)
         except Exception as exc:                       # noqa: BLE001
             _log("[ERROR] 大纲预提取异常: %s: %s" % (type(exc).__name__, exc))
             _res = _outline_result_skeleton()
@@ -169,6 +195,8 @@ def extract_all_concurrent(
                                "detail": "%s: %s" % (type(exc).__name__, exc),
                                "source": "initial"}
             return _res
+        finally:
+            _outline_elapsed[0] = round(time.monotonic() - _t0, 3)
 
     if wait_timeout_sec is None:
         if outline_deadline_monotonic is not None:
@@ -186,7 +214,15 @@ def extract_all_concurrent(
         tasks.append(("scene_objects", _do_scene_objects))
     if enable_outline:
         tasks.append(("outline", _do_outline))
+    _pre_t0 = time.monotonic()
     results = _run_tasks(tasks, timeout_sec=float(wait_timeout_sec), log=_log)
+    if enable_outline:
+        results["outline_elapsed_sec"] = (
+            _outline_elapsed[0] if _outline_elapsed[0] is not None
+            else round(time.monotonic() - _pre_t0, 3)
+        )
+    else:
+        results["outline_elapsed_sec"] = 0.0
     # A3：把**冻结**的前章交接修订号随预提取结果一起交还入口；commit 阶段用它
     # 写 `step01_commit.json`，不再重新读盘。空串 = 本轮没有注入前章事实。
     results["prior_handoff_revision"] = _prior_handoff_revision

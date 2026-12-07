@@ -151,6 +151,12 @@ _STATE_PAIRS = (
     },
 )
 
+#: 发型「散开」态标记词（`_STATE_PAIRS` hair 的 down 侧）——供角色锚点清洗等
+#: 下游复用，不另抄一份词表（2026-12-07）。
+HAIR_DOWN_MARKERS: tuple = _STATE_PAIRS[0]["down"]
+#: 发型「挽起」态标记词（up 侧），同样从同一张表导出。
+HAIR_UP_MARKERS: tuple = _STATE_PAIRS[0]["up"]
+
 _FINDING_ORDER = {
     "DUPLICATE_TEXT": 0,
     "FRAMING_CONFLICT": 1,

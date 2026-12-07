@@ -254,6 +254,9 @@ def audit_prompt_version() -> str:
          # 送审顶层键也是审查对象的一部分（2026-10-28：新增 body_duration /
          # hook_duration——时长口径变了，旧结论不得复用）。
          "payload_keys": ["hook", "shots", "total_duration", "body_duration", "hook_duration"],
+         # 2026-12-07（P1）：送审的 **plan 视图**也变了（剔除核验/版本日志），
+         # 旧审计的输入范围与现在不同 ⇒ 不得复用。
+         "plan_excluded_keys": list(_PLAN_AUDIT_EXCLUDED_KEYS),
          # 2026-10-28（M05）：规则里的时长数字来自生效配置；换一组时长带
          # ⇒ 送审规则变了 ⇒ 旧结论必须失效（不能只改 build_audit_prompt 的渲染）。
          "duration_rule_values": _audit_duration_rule_values()},
@@ -400,6 +403,29 @@ _DELTA_INDEX_FIELDS = ("index", "location", "variation_type",
                        "duration_sec", "duration")
 
 
+#: 送审 plan 时**剔除**的键（P1，2026-12-07）：这些是内部核验/版本日志，不是计划
+#: 内容。口径与 `plan_revision._FP_FIELDS` 同源——那边同样把 `plan_verification` /
+#: `plan_revision` 排除在修订指纹之外（它们是核验结果，不是规划）。
+#:
+#: 实测（第 1 章终审）：`plan_verification` 累积的逐轮核验记录能占到 69 KB，全量
+#: 序列化进提示词既拖慢终审（首字延迟与 reasoning 都吃这段输入），又给模型塞了
+#: 一堆「上一轮判过什么」的噪声——终审只需要**当前计划**，历史裁决由 issue 清单承担。
+_PLAN_AUDIT_EXCLUDED_KEYS = ("plan_verification", "plan_revision",
+                             "verification_rejected", "verification_context")
+
+
+def _compact_plan_for_audit(plan: dict | None) -> dict:
+    """送审用的 plan 视图：浅拷贝后剔除 `_PLAN_AUDIT_EXCLUDED_KEYS`.
+
+    只做**顶层键**剔除，不改任何计划内容——`shot_beats` / `voice_units` /
+    `required_facts` 等送审依据原样保留。非 dict 输入按空计划处理（与旧行为
+    `plan or {}` 一致）。
+    """
+    if not isinstance(plan, dict):
+        return {}
+    return {k: v for k, v in plan.items() if k not in _PLAN_AUDIT_EXCLUDED_KEYS}
+
+
 def _delta_audit_context_block(novel_text: str, plan: dict | None, script: dict,
                                audit_shot_indices: set) -> str:
     """增量终审上下文：`audit_shot_indices` 内镜头给**完整 JSON**，
@@ -434,7 +460,7 @@ def _delta_audit_context_block(novel_text: str, plan: dict | None, script: dict,
 {(novel_text or '')[:AUDIT_NOVEL_MAX_CHARS]}
 
 # 故事规划
-{json.dumps(plan or {}, ensure_ascii=False)}
+{json.dumps(_compact_plan_for_audit(plan), ensure_ascii=False)}
 
 # 本轮复查范围（delta）：镜 {scope_txt}——只输出属于这些镜头的 issues
 # （范围外镜头仅作上下文参考，不要为它们输出问题）
@@ -471,7 +497,7 @@ def _audit_context_block(novel_text: str, plan: dict | None, script: dict) -> st
 {(novel_text or '')[:AUDIT_NOVEL_MAX_CHARS]}
 
 # 故事规划
-{json.dumps(plan or {}, ensure_ascii=False)}
+{json.dumps(_compact_plan_for_audit(plan), ensure_ascii=False)}
 
 # 当前分镜（本节编号即问题清单里 `issue_index` 所依据的版本）
 {json.dumps(_compact_script(script), ensure_ascii=False)}""")

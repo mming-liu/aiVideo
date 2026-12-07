@@ -12,6 +12,11 @@ import re
 from step01_script_gen.timecode import (MIN_SHOT_DURATION,  # noqa: F401 公开面
                                       _estimate_duration,
                                         active_shot_cap)
+from shared.dialogue import (  # 说话人前缀判据的**唯一实现**（2026-12-07 下沉）
+    _SPEAKER_PREFIX_FORBIDDEN_PUNCT as _dialogue_speaker_punct,
+    is_speaker_prefix_head as _dialogue_is_speaker_head,
+    split_speaker_prefix as _dialogue_split_speaker,
+)
 
 
 from .voice_carrier import (
@@ -116,33 +121,15 @@ def verify_dialogue_lines(lines, novel_text: str) -> tuple:
 # 触发形态（09-26 实损：shot12 "…有些生意上的事情急需" 戛然而止）。
 _SENT_END_CHARS = "。！？…；!?~"
 _SENT_CLOSERS = "”’」』》〉）)]\"' 　"
-#: 说话人前缀头部**不得**包含的标点（v6.138，九审 P1-3 单一事实源）：
-#: 子句/句末标点出现在头部 ⇒ 冒号前是台词正文（"且慢，我告诉你"），不是说话人
-#: ——说话人名不含这些标点。破折号/引号/括号不在此列（"张十三（低声）道："合法）。
-_SPEAKER_PREFIX_FORBIDDEN_PUNCT = "，。！？…；、,;.!?"
-def _is_speaker_prefix_head(head: str) -> bool:
-    """头部文本是否够格当**说话人前缀**：非空、≤12 字、无子句/句末标点."""
-    head = str(head or "").strip()
-    return bool(head) and len(head) <= 12 and not any(
-        ch in _SPEAKER_PREFIX_FORBIDDEN_PUNCT for ch in head)
-def _split_speaker_prefix(text: str) -> tuple:
-    """`张十三道：台词` → `("张十三道：", "台词")`；无头部说话人前缀 → `("", text)`.
-
-    与拆分器 `_narration_parts` 同构，但**只认头部短前缀**（说话人名 ≤12 字）——
-    台词正文里更深的冒号（"且慢，我告诉你：走开。"）不是前缀，留在正文里，
-    否则切分估时会把它错当成每段都要重复的开销。
-
-    v6.138（九审 P1-3）：「短」不再是唯一判据——头部含子句/句末标点（，；…等）
-    的一律**不是**说话人前缀。实测反例：核验层曾把 `且慢，我告诉你：你先走。` 的
-    冒号前段当前缀丢掉，用 `你先走。` 就通过了原文核验（原文只有后半句也放行）。
-    说话人名（张十三/听香/群演）不含这些标点；该判据是 `verify_dialogue_lines` /
-    本函数 / `_speaker_body` 的**单一事实源**。
-    """
-    text = str(text or "")
-    m = re.split(r"[:：]", text, maxsplit=1)
-    if len(m) == 2 and _is_speaker_prefix_head(m[0]):
-        return m[0] + "：", m[1]
-    return "", text
+#: 说话人前缀头部**不得**包含的标点（v6.138，九审 P1-3）：子句/句末标点出现在
+#: 头部 ⇒ 冒号前是台词正文（"且慢，我告诉你"），不是说话人——说话人名不含这些标点。
+#: 破折号/引号/括号不在此列（"张十三（低声）道："合法）。
+#: 2026-12-07：判据本体下沉到 `shared.dialogue`（`timecode._estimate_duration` 要在
+#: 下层剥离同一前缀，反向 import 会成环）；此处保留私有别名，`plan_feasibility`
+#: 门面与既有调用方读取的仍是同一份规则，不是第二份实现。
+_SPEAKER_PREFIX_FORBIDDEN_PUNCT = _dialogue_speaker_punct
+_is_speaker_prefix_head = _dialogue_is_speaker_head
+_split_speaker_prefix = _dialogue_split_speaker
 def find_legal_split(text: str, cap: float | None = None, *,
                      prefix_allowance_chars: int = 0,
                      max_parts: int = 4) -> list | None:
@@ -275,12 +262,17 @@ def find_legal_split(text: str, cap: float | None = None, *,
         return [prefix + p for p in parts]
     return None
 def check_dialogue_representable(line: str, cap: float | None = None, *,
-                                 prefix_allowance_chars: int = 5) -> dict:
+                                 prefix_allowance_chars: int = 0) -> dict:
     """单句台词**可表示性**（A 判据；与拆分器 B 同源，见 `find_legal_split`）.
 
     判据：整条（含说话人前缀余量）装进单镜，**或**存在句末合法切分（≤4 段、
     每段含前缀余量 ≤ cap）。**不是**"整条 ≤12s"——多句长台词按句末切分可以保留
     （2026-09-26 用户决策：听香 64 字台词按省略号切两段 ≈5.9s/8.9s，保留）。
+
+    P1（2026-12-07）：默认余量 **0**（原为 5）。TTS 只念引号内的台词，"某某道："
+    不播出，也不再计入发声时长（`_estimate_duration` 会剥掉它）——再额外加 5 字
+    等于把同一段前缀算了两遍，实测把 15s 内说得完的句子判成不可表示（第 2 章 D2：
+    16.99s → 15.88s）。调用方确有「将来会补前缀」的顾虑时仍可显式传非零值。
 
     Returns:
         `{"representable": bool, "est_sec": float, "split": list|None, "reason": str}`；
@@ -315,8 +307,10 @@ _CLAUSE_BOUNDARY = "，、；："
 def voice_entry_representability(kind, text, cap: float | None = None) -> dict:
     """一条声音的**单镜可表示性**——判据与读数只有这一个入口.
 
-    对白带说话人前缀余量（5 字，生成层会给台词补「某某道：」）；旁白**不加**
-    （2026-10-22 复核：旁白 11.40s 曾被加余量算成 12.65s，与预算下界两个读数）。
+    P1（2026-12-07）：说话人前缀余量归零（对白与旁白同一口径）——TTS 不念
+    "某某道："，`_estimate_duration` 也已剥离它，再加余量就是双算。旁白仍按
+    正文估时（2026-10-22 复核：旁白 11.40s 曾被加余量算成 12.65s，与预算下界
+    两个读数）。
     返回值即 `check_dialogue_representable` 的四字段；旁白原因加「旁白：」前缀。
     """
     _cap = float(active_shot_cap() if cap is None else cap)
@@ -325,7 +319,7 @@ def voice_entry_representability(kind, text, cap: float | None = None) -> dict:
         if _chk.get("reason"):
             _chk["reason"] = "旁白：" + str(_chk["reason"])
         return _chk
-    return check_dialogue_representable(text, _cap)
+    return check_dialogue_representable(text, _cap, prefix_allowance_chars=0)
 def voice_entry_costs(plan, *, novel_text: str = "", cap: float | None = None) -> list:
     """逐条声音的**估时 + 单镜判据**（与 `evaluate_plan` 的 `_unrep` **同一入口**）.
 

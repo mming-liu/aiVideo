@@ -19,7 +19,7 @@
 4. **原文核验与预算核算在同一道边界**：非逐字台词从计划里剔除；剔除后为空 →
    不可评估 → 停止（"空台词＋非空节拍"不再放行）。
 
-夹具：`dialogue_lines` 直接取**现有失败稿**里真实的对白，因此 90.62s / 不可行是对真实
+夹具：`dialogue_lines` 直接取**现有失败稿**里真实的对白，因此 80.48s / 不可行是对真实
 数据的判定，不是造出来的。⚠️ 这些用例的 `novel_text` 就是那组台词本身——**只验"判据取
 代码估算"这一口径**；原文核验由本文件下方专门的用例（含反例）覆盖。
 """
@@ -44,7 +44,7 @@ _FIX = Path(__file__).resolve().parent / "fixtures"
 
 @pytest.fixture(autouse=True)
 def _legacy_90s_contract(monkeypatch):
-    """本文件按 60–90s 合同编写（90.62s 判不可行）；生产默认已放宽到 60–120s.
+    """本文件按 60–75s 合同编写（80.48s 判不可行）；生产默认已放宽到 60–120s.
 
     固定本文件依赖的边界，保持「代码估算优先于计划自报」的判别力；120s 合同由
     duration_budget / outline 的用例覆盖。
@@ -52,7 +52,7 @@ def _legacy_90s_contract(monkeypatch):
     from step01_script_gen.validation_parts import duration_standard
 
     monkeypatch.setattr(duration_standard, "_REDGUO_DURATION_MIN", 60.0)
-    monkeypatch.setattr(duration_standard, "_REDGUO_DURATION_MAX", 90.0)
+    monkeypatch.setattr(duration_standard, "_REDGUO_DURATION_MAX", 75.0)
 
 
 def _failed_draft_lines() -> list:
@@ -114,7 +114,7 @@ def _retag(beats, n_lines: int) -> list:
 
 
 def _plan(lines=None, beats=None, **extra) -> dict:
-    # main_events 3-6 条 / climax / causal_chain 是 `outline._validate_outline` 的硬要求
+    # main_events 3-8 条 / climax / causal_chain 是 `outline._validate_outline` 的硬要求
     # （缺任一项则锚点渲染为空串，提示里就看不到计划了）
     _lines = _LINES if lines is None else lines
     base = {"main_events": ["事件1", "事件2", "事件3"],
@@ -143,15 +143,17 @@ def _plan(lines=None, beats=None, **extra) -> dict:
 # 1) 时长由代码算：模型自报的秒数不参与判定
 # ---------------------------------------------------------------------------
 def test_duration_is_computed_by_code_not_taken_from_the_plan():
-    """计划里 `time_budget` 自称"对白约30秒"，而代码按逐句估算得 90.62s → 判不可行.
+    """计划里 `time_budget` 自称"对白约30秒"，而代码按逐句估算得 80.48s → 判不可行.
 
     这条同时钉住两件事：①判据取**代码估算**；②真实失败稿的对白在计划路径上
-    重现同一个数字（与本仓基线回归 91.03s 的 `duration_sec` 口径同源，逐句估算略低）。
+    重现同一个数字（与本仓基线回归 91.03s 的 `duration_sec` 口径同源，逐句估算略低；
+    2026-12-07 起 `_estimate_duration` 剥离「某某道：」前缀——TTS 不念它，故读数从
+    90.62s 降到 80.48s，前缀不再被算成发声时间）。
     """
     _plan_ = _plan()
     rep = pf.evaluate_plan(_plan_, novel_text=_SOURCE)
     assert rep["evaluable"] is True, rep
-    assert rep["dialogue_sec"] == pytest.approx(90.62, abs=0.05), rep
+    assert rep["dialogue_sec"] == pytest.approx(80.48, abs=0.05), rep
     assert rep["dialogue_lines"] == len(_LINES)
     assert rep["verdict"] == "infeasible" and rep["feasible"] is False, rep
     assert "超预算上限" in "；".join(rep["reasons"]), rep["reasons"]
@@ -621,19 +623,19 @@ def test_replan_feedback_carries_code_computed_numbers(monkeypatch):
     """重选的提示里必须有**代码算出**的数字与规划目标——这就是"有数值反馈"这条验收."""
     import step01_script_gen.outline as o
 
-    plan = _plan()                       # 12 句真实对白 → 90.62s > 90s
+    plan = _plan()                       # 12 句真实对白 → 80.48s > 75s
     box = _patch_outline_service(monkeypatch, [_plan_response(_LINES[:2])])
     new_plan, info = o.enforce_budget_by_replanning(
         plan, _SOURCE, model=None, base_prompt="BASE-PROMPT", system_prompt="SYS")
     _prompt = box["prompts"][0]
     assert _prompt.startswith("BASE-PROMPT"), "重选必须复用同一份大纲提示"
-    assert "90.62" in _prompt, "没有把代码算出的对白估时反馈回去"
+    assert "80.48" in _prompt, "没有把代码算出的对白估时反馈回去"
     from shared.config import DURATION_TARGET_MAX_SEC, DURATION_TARGET_MIN_SEC
-    assert "60-90" in _prompt, "没有把生效合法区间交出去"
+    assert "60-75" in _prompt, "没有把生效合法区间交出去"
     assert ("%g-%g" % (DURATION_TARGET_MIN_SEC, DURATION_TARGET_MAX_SEC)) in _prompt, \
         "没有把规划目标区间交出去"
     assert '"dialogue_lines"' in _prompt, "没有把上一版计划带回去"
-    assert info["rounds"] == 1 and info["before_dialogue_sec"] == pytest.approx(90.62, abs=0.05)
+    assert info["rounds"] == 1 and info["before_dialogue_sec"] == pytest.approx(80.48, abs=0.05)
     assert info["result"] == "feasible" and info["after_lines"] == 2, info
     assert new_plan["dialogue_lines"] == _LINES[:2]
 
@@ -695,7 +697,7 @@ def test_replan_call_failure_is_not_reported_as_teardown(monkeypatch, tmp_path):
     assert "⇒ 不生成完整稿" in _msg, _msg
     assert "STEP01_FORCE_REPLAN=1" in _msg, "必须给出明确的重新规划入口"
     # 首版超预算的**数字事实**照旧保留
-    assert "超预算上限" in _msg and "90.62" in _msg, _msg
+    assert "超预算上限" in _msg and "80.48" in _msg, _msg
     _d = json.loads((tmp_path / "step01_plan_infeasible.json").read_text(encoding="utf-8"))
     assert _d["verdict"] == "infeasible", "计划本身的读数（超预算）要保留"
     assert _d["conclusion"] == "replan_incomplete", _d["conclusion"]

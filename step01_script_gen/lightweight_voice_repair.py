@@ -408,9 +408,13 @@ def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, 
     trail = len(raw) - len(raw.rstrip())
     start, end = start + lead, end - trail
     text = paragraph[start:end]
+    # P1（2026-12-07）：候选的**上限判据是秒数**，不是 42 字策略。按字数截断会把
+    # 15s 内说得完的 45 字合法候选项提前过滤掉（第 2 章 D2 类），于是菜单里只剩
+    # 更碎更短的句子，白丢信息。下限（MIN_OPTION_HAN）仍保留——太短的碎片不划算。
     if (not text or text == row["text"] or "\n" in text
             or any(ch in text for ch in _OPEN_QUOTE + _CLOSE_QUOTE)
-            or not MIN_OPTION_HAN <= _han(text) <= max_line_han()
+            or _han(text) < MIN_OPTION_HAN
+            or _estimate_duration(text) > single_shot_sec()
             or _estimate_duration(text) >= row["sec"]):
         return None
     check = _check(row["kind"], text, cap)
@@ -580,8 +584,8 @@ def _blocked_reason(row):
         if note.get("code") == "attribution_conflict":
             return "本声音正文在原文里的归属与计划声明的说话人 %r 不一致：%s；不跨说话人替换" % (
                 row.get("speaker"), note["detail"])
-    return ("超单镜或超 %d 字，被事实引用不能删，原文同段与绑定证据里都没有"
-            "可表示的逐字短句" % max_line_han())
+    return ("超单镜上限 %.0fs，被事实引用不能删，原文同段与绑定证据里都没有"
+            "可表示的逐字短句" % float(single_shot_sec()))
 
 
 def prepare(answer, novel, ids=None):
@@ -591,7 +595,8 @@ def prepare(answer, novel, ids=None):
     _, ceiling = pf.budget_band()
     over_time = seconds > ceiling + 0.01
     trim = over_time or len(rows) > line_limit() or sum(r["han"] for r in rows) > han_limit()
-    bad = [r for r in rows if r["single_sec"] > single_shot_sec() or r["han"] > max_line_han()]
+    # P1（2026-12-07）：单条硬门只认秒数（42 字是提示里的策略软建议，不是拦截判据）
+    bad = [r for r in rows if r["single_sec"] > single_shot_sec()]
     if not trim and not bad:
         return None
     cap = single_shot_sec() if trim else min(REPLACEMENT_SEC, single_shot_sec())
@@ -657,15 +662,16 @@ def hard_reduction_lines(ctx) -> list:
     if reduction > 0:
         hard.append(f"时长 {ctx['seconds']} 秒，必须至少净缩短 {reduction} 秒（到 {ctx['goal']} 秒以内）")
     cap = float(single_shot_sec())
-    l_han = int(max_line_han())
+    # P1（2026-12-07）：单条硬减量只看秒数——字数已降为策略建议（`prompt` 里仍给
+    # 42 字口径），不再把 15s 内说得完的长句写成"必须压短"的硬要求。
     single_over = [
         f"{r['id']}({int(r.get('han') or 0)}字/{float(r.get('single_sec') or 0):.2f}s)"
         for r in rows
-        if float(r.get("single_sec") or 0) > cap or int(r.get("han") or 0) > l_han
+        if float(r.get("single_sec") or 0) > cap
     ]
     if single_over:
         hard.append(
-            f"单条超上限（≤ {l_han} 字且 ≤ {cap:g}s）：{'、'.join(single_over)}，必须压短或替换"
+            f"单条超上限（≤ {cap:g}s）：{'、'.join(single_over)}，必须压短或替换"
         )
     return hard
 
@@ -673,7 +679,7 @@ def hard_reduction_lines(ctx) -> list:
 def prompt(ctx):
     reduction = round(ctx["seconds"] - ctx["goal"], 2)
     must = [r["id"] for r in ctx["rows"] if r.get("editable")
-            and (r["single_sec"] > single_shot_sec() or r["han"] > max_line_han())]
+            and r["single_sec"] > single_shot_sec()]
     hard = hard_reduction_lines(ctx)
     head = ("【本轮硬减量】" + "；".join(hard) + "。\n") if hard else ""
     return (head + "基于当前稿，只提交 edits（id 和新 text），不要重抄整稿；未点名的字段保持原样。"

@@ -15,6 +15,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_PROJECT_ROOT))
 
 from shared import motion_segments as _ms
+from shared.dialogue import split_speaker_prefix
 from shared.model_caps import active_video_duration_cap, active_video_model
 from shared.paths import step01_log_file
 from shared.tee_logger import get_logger
@@ -73,9 +74,26 @@ def _estimate_duration(text: str) -> float:
     1. 剔除标点符号，只计算有效汉字/单词
     2. 动态语速：短句慢读，长句快读（模拟人类呼吸）
     3. 增加停顿缓冲（根据标点符号数量）
+
+    P1（2026-12-07）：**说话人前缀不计入发声时长**。TTS 只念引号内的台词，
+    "冯西辉道：" 这 5 个字不会播出去；旧实现把它算进字数，每句凭空多 1.1–1.7s
+    （实测第 2 章 D2：15.88s → 16.99s），把 15s 之内说得完的句子判成不可表示。
+    剥离判据与 `find_legal_split` / `verify_dialogue_lines` 共用
+    `shared.dialogue.split_speaker_prefix`（单一事实源），只剥「姓名+言语动词+冒号」
+    这类合法前缀，不会误伤正文里的「且慢，我告诉你：……」（头部含逗号即不算前缀）。
+
+    旁白不受影响：没有冒号前缀时 `split_speaker_prefix` 原样返回。
     """
     if not text:
         return MIN_SHOT_DURATION
+
+    text = str(text)
+    # 0. 剥离头部说话人前缀（TTS 不念它）——停顿缓冲也只按播出正文算
+    _prefix, body = split_speaker_prefix(text)
+    if _prefix:
+        text = body
+        if not text.strip():
+            return MIN_SHOT_DURATION
 
     # 1. 剔除标点符号，只计算有效汉字
     clean_text = re.sub(r'[^\w一-鿿]', '', text)

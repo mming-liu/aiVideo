@@ -199,6 +199,14 @@ def _split_executable_allowed(allowed) -> tuple:
     """
     _locked = {str(f) for f in _ROUND_LOCKED_SHOT_FIELDS}
     _all = [str(a) for a in (allowed or [])]
+    # 2026-12-07（第 1 章 run4）：`duration_sec` 是 `duration` 的**派生**字段，二者
+    # 是同一件事的两半，授权面里点名 `duration` 时它必须一起可执行——否则这里把它
+    # 当锁定字段摘掉，`merge_authorized` 又会按基线回填，落成
+    # 「duration 15.0 / duration_sec 14.5」的自相矛盾镜头（实测 shot 18）。
+    # 只放行 `duration` 的派生同伴：`timecode` 仍锁死（时段标签由 timecode 统一重算，
+    # 不给模型改），其余锁定字段照旧摘除。
+    if "duration" in _all:
+        _locked.discard("duration_sec")
     return [a for a in _all if a not in _locked], sorted(set(_all) & _locked)
 
 
@@ -922,22 +930,28 @@ def _apply_shot_replacements(script: dict, replacements: list,
         # 「帧 + 对应布局」，代码按时间顺序把两半装进同一声序号。缺任一半即拒收。
         # 2026-11-06：装配放在**字段补丁之后**，让「补一处字段 + 补一帧」能在同一
         # 条目里成立（补丁先落到镜头上，新帧再插进它的 keyframes/frame_layouts.kfs）。
-        if item.get("keyframe_additions") is not None:
+        # 2026-12-07（第 2 章 `20261207T081801-14576` 第 1 轮实测）：模型在
+        # json_schema 降级成 json_object 时**给了 `keyframe_additions: []`**——
+        # 它只是在占结构位，本轮并不需要补帧。旧判据把"给了空数组"当形状错误，
+        # 整条替换被判 `pair_shape_invalid`，`updates` 里已经写好的字段也一起作废
+        # （4 个镜全拒、整轮零改善）。空数组 = 没有帧要加，等价于**未提供**，
+        # 直接跳过装配；只有真给了内容才校验形状。
+        _kf_additions = item.get("keyframe_additions")
+        if _kf_additions is not None and _kf_additions != []:
             if _raw_updates is not None and isinstance(new_shot, dict):
                 _align_frame_layouts_kfs_to_keyframes(new_shot, sid=sid)
             _kf_base = new_shot if isinstance(new_shot, dict) else target
-            _dup_why = _duplicate_keyframe_additions(
-                _kf_base, item.get("keyframe_additions"))
+            _dup_why = _duplicate_keyframe_additions(_kf_base, _kf_additions)
             if _dup_why:
                 _reject("pair_shape_invalid", f"shot {sid}: {_dup_why}", sid=sid,
                         field_path="keyframe_additions", allowed=allowed)
                 return
             new_shot, _why = _assemble_keyframe_additions(
-                _kf_base, item.get("keyframe_additions"),
+                _kf_base, _kf_additions,
                 frame_mapping_out=_asm_map)
             if _why:
                 _reject("pair_shape_invalid", f"shot {sid}: {_why}", sid=sid,
-                        field_path=_first_path(item.get("keyframe_additions")),
+                        field_path=_first_path(_kf_additions),
                         allowed=allowed,
                         details={"kind": "keyframe_additions"})
                 return
@@ -1086,7 +1100,11 @@ def _apply_shot_replacements(script: dict, replacements: list,
         _final_kfs = ((new_shot.get("frame_layouts") or {}).get("kfs") or []) \
             if isinstance(new_shot, dict) else []
         _final_kf = new_shot.get("keyframes") or [] if isinstance(new_shot, dict) else []
-        _has_additions = item.get("keyframe_additions") is not None
+        # 2026-12-07：判据必须与**装配实际发生**一致——`keyframe_additions: []`
+        # 不装配（见上方跳过条件），因此这里也不能把它算成「有装配阶段」，
+        # 否则 `_update_stage` 会取装配前快照、与空映射组合时判为来源不连续。
+        _kf_additions = item.get("keyframe_additions")
+        _has_additions = _kf_additions is not None and _kf_additions != []
         _has_updates = _raw_updates is not None
         _has_full_shot = "shot" in forms
         # 「更新阶段」的实际落点：有装配时取装配前快照（_kf_base），无装配时取

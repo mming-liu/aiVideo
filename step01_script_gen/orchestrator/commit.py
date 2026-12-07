@@ -660,10 +660,11 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                         % (str(_prev_full_audit.get("created_at") or ""),
                            len(_prev_full_audit.get("issues") or [])))
                 else:
-                    audit = _mfa._run_final_semantic_audit(
-                        script, novel_text, plan, model=audit_model,
-                        focus=_audit_focus_now, run_id=run_id,
-                        delta_scope=_delta_scope, prev_audit=_delta_prev)
+                    with _mrt._timing_span("final_audit_sec", phase="final_audit"):
+                        audit = _mfa._run_final_semantic_audit(
+                            script, novel_text, plan, model=audit_model,
+                            focus=_audit_focus_now, run_id=run_id,
+                            delta_scope=_delta_scope, prev_audit=_delta_prev)
                 # T2（2026-11-18）：strict 预审门报告 `healed` 时，修复稿只是
                 # **建议**——由这里显式决定是否消费到本轮内存稿。消费后必须重算
                 # 质量门/定向项/审计身份再送审，避免拿旧身份复用或错配 CP3。
@@ -689,9 +690,10 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                         _audit_identity = _mfa._final_audit_identity(
                             script, novel_text, plan, _audit_focus_now,
                             audit_model, run_id)
-                        audit = _mfa._run_final_semantic_audit(
-                            script, novel_text, plan, model=audit_model,
-                            focus=_audit_focus_now, run_id=run_id)
+                        with _mrt._timing_span("final_audit_sec", phase="final_audit"):
+                            audit = _mfa._run_final_semantic_audit(
+                                script, novel_text, plan, model=audit_model,
+                                focus=_audit_focus_now, run_id=run_id)
                         if str(audit.get("status") or "") == "pre_audit_healed":
                             audit = {
                                 **audit,
@@ -1063,23 +1065,24 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     "[COMMIT] G1 未闭合条目不依赖模型复报，直接并入本轮定向修复：%s"
                     % [(i.code, i.shot_id) for i in _g1_inject[:4]])
                 _repair_audit_issues = _repair_audit_issues + _g1_inject
-        repaired = _mrr._repair_shot_warnings(
-            script, novel_text,
-            bank=(hook_ctx or {}).get("bank"),
-            objects_bank=(hook_ctx or {}).get("objects_bank"),
-            model=audit_model,
-            audit_issues=_repair_audit_issues,
-            max_rounds=1,          # §1.1：提交点每一轮只发一次修复调用
-            repair_diag=_repair_diag,
-            block_reasons=_repair_block_reasons,
-            retry_state=_retry_state,
-            audit_attempted=_audit_attempted,
-            defer_targets=_deferred_targets,
-            effect_state=_effect_state,
-            # §14 P2 窄协议：审计产出的「称谓 → 已在场人物」显式关系。
-            # 修复端**只**用它裁决「这条删除该不该保留」；缺它 = 未声明 ⇒ 不猜。
-            audit_relations=_mfa._audit_payload_to_relations(audit),
-        )
+        with _mrt._timing_span("repair_sec", phase="repair"):
+            repaired = _mrr._repair_shot_warnings(
+                script, novel_text,
+                bank=(hook_ctx or {}).get("bank"),
+                objects_bank=(hook_ctx or {}).get("objects_bank"),
+                model=audit_model,
+                audit_issues=_repair_audit_issues,
+                max_rounds=1,          # §1.1：提交点每一轮只发一次修复调用
+                repair_diag=_repair_diag,
+                block_reasons=_repair_block_reasons,
+                retry_state=_retry_state,
+                audit_attempted=_audit_attempted,
+                defer_targets=_deferred_targets,
+                effect_state=_effect_state,
+                # §14 P2 窄协议：审计产出的「称谓 → 已在场人物」显式关系。
+                # 修复端**只**用它裁决「这条删除该不该保留」；缺它 = 未声明 ⇒ 不猜。
+                audit_relations=_mfa._audit_payload_to_relations(audit),
+            )
         # v6.119：修复事务诊断立刻落台账（不等提交结果）——BLOCK 路径正是最需要它
         # 的时候，而 BLOCK 时后续代码可能直接 break/return。
         _mfa._record_repair_diag(run_id=run_id, attempt=_attempt + 1,
@@ -1578,11 +1581,12 @@ def _ensure_hook_quality(script: dict, *, novel_text: str, bank=None,
         + " | ".join(issues[:3]))
     _mrt._console(f"  [钩子校验] 检出 {len(issues)} 条 issue → 互补模型重生钩子…")
     _mrt._metrics_inc("hook.regenerations")
-    _hook_regen = _mgn.gen_hook_script(
-        novel_text, bank=bank, objects_bank=objects_bank,
-        forbidden_lines=forbidden_lines,
-        model=_mrg._complementary_repair_model(producer_model),
-    )
+    with _mrt._timing_span("hook_sec", phase="hook"):
+        _hook_regen = _mgn.gen_hook_script(
+            novel_text, bank=bank, objects_bank=objects_bank,
+            forbidden_lines=forbidden_lines,
+            model=_mrg._complementary_repair_model(producer_model),
+        )
     if not _hook_regen:
         _mrt._logger.warn("[HOOK-QC] ⚠️ 钩子重生失败，带 issue 落盘（人工过目）：\n  - "
                      + "\n  - ".join(issues))
@@ -1619,3 +1623,128 @@ def _ensure_hook_quality(script: dict, *, novel_text: str, bank=None,
         _mrt._logger.info("[OK] 钩子后置校验通过（互补模型重生版）")
         _mrt._console("  [钩子校验] 重生钩子通过校验")
     return remaining
+
+
+def _cleanup_stale_media_after_commit_impl(status, *, preserve_shots=(),
+                                           changed_shots=(), removed_shots=()) -> None:
+    """S12 + G5 可逆归档实现：提交 COMMITTED 后归档过期媒体至 backups."""
+    if str(status or "") != "COMMITTED":
+        _mrt._logger.info(
+            "[CLEANUP] 提交未 COMMITTED（%s）⇒ 保留现有媒体产物，不做归档"
+            % (status or "未产出"))
+        return
+    import shutil
+    from datetime import datetime
+    from pathlib import Path
+    from shared.paths import backup_dir, chapter_index
+
+    ch = int(chapter_index())
+    archived_items: list[dict] = []
+    _archive_root: Path | None = None
+
+    def _ensure_archive_root() -> Path:
+        nonlocal _archive_root
+        if _archive_root is not None:
+            return _archive_root
+        cand = backup_dir(f"step01_commit_ch{ch:03d}")
+        if cand.exists():
+            idx = 1
+            while cand.with_name(f"{cand.name}_{idx}").exists():
+                idx += 1
+            cand = cand.with_name(f"{cand.name}_{idx}")
+        cand.mkdir(parents=True, exist_ok=True)
+        _archive_root = cand
+        return _archive_root
+
+    def _count_tree(path: Path) -> tuple[int, int]:
+        if path.is_file():
+            try:
+                return 1, int(path.stat().st_size)
+            except OSError:
+                return 1, 0
+        files, total_bytes = 0, 0
+        for dp, _dn, fns in os.walk(path, followlinks=False):
+            for fn in fns:
+                files += 1
+                try:
+                    total_bytes += int((Path(dp) / fn).stat().st_size)
+                except OSError:
+                    continue
+        return files, total_bytes
+
+    def _archive_one(src: Path, rel_dst: Path, kind: str) -> None:
+        if not src.exists():
+            return
+        files, size_bytes = _count_tree(src)
+        is_dir = src.is_dir()
+        try:
+            root = _ensure_archive_root()
+            dst = root / rel_dst
+            if dst.exists():
+                idx = 1
+                while dst.with_name(f"{dst.name}_{idx}").exists():
+                    idx += 1
+                dst = dst.with_name(f"{dst.name}_{idx}")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.move(str(src), str(dst))
+            from shared.test_scratch import archive_manifest_sha256 as _archive_manifest_sha256
+            _arch_sha = _archive_manifest_sha256(dst)
+            archived_items.append({
+                "kind": kind,
+                "src": str(src),
+                "dst": str(dst),
+                "is_dir": is_dir,
+                "files": files,
+                "size_bytes": size_bytes,
+                "sha256": _arch_sha["sha256"],
+                "sha256_errors": _arch_sha["sha256_errors"],
+            })
+            _mrt._logger.verbose(f"  [已归档] {src.name} → {dst}")
+        except PermissionError as _e:
+            _mrt._logger.warn(
+                f"  [WARN] {src.name} 被占用（{type(_e).__name__}），"
+                "跳过归档——旧文件由内容哈希自动失效")
+
+    for _sub_path, _shots_root in (
+        (_mrt.vimax_working_dir(), _mrt.vimax_shots_dir()),
+        (_mrt.stretched_dir(), _mrt.stretched_dir() / "shots"),
+    ):
+        if _shots_root.exists():
+            for _sid in list(changed_shots) + list(removed_shots):
+                _shot_dir = _shots_root / str(_sid)
+                if _shot_dir.exists():
+                    _archive_one(
+                        _shot_dir,
+                        Path(_sub_path.name) / "shots" / str(_sid),
+                        "shot_media",
+                    )
+    if not preserve_shots:
+        _mrt._logger.info("[INFO] 分镜脚本已提交，可逆归档旧的音视频文件...")
+        for subdir_path in (_mrt.audio_dir(), _mrt.vimax_working_dir(),
+                            _mrt.stretched_dir()):
+            if subdir_path.exists():
+                _archive_one(subdir_path, Path(subdir_path.name), "stage_media_dir")
+    for fpath in (_mrt.final_file(), _mrt.subtitles_file()):
+        if fpath.exists():
+            _archive_one(fpath, Path(fpath.name), "final_artifact")
+
+    if archived_items and _archive_root is not None:
+        manifest = {
+            "schema": "step01.commit_archive/1",
+            "created_at": datetime.now().strftime("%Y-%m-%dT%H:%M:%S"),
+            "status": str(status),
+            "chapter": ch,
+            "backup_dir": str(_archive_root),
+            "preserve_shots": list(preserve_shots),
+            "changed_shots": list(changed_shots),
+            "removed_shots": list(removed_shots),
+            "item_count": len(archived_items),
+            "total_files": sum(i["files"] for i in archived_items),
+            "total_bytes": sum(i["size_bytes"] for i in archived_items),
+            "sha256_algorithm": "sha256",
+            "file_sha256_count": sum(len(i.get("sha256") or {}) for i in archived_items),
+            "items": archived_items,
+        }
+        _mps.write_commit_archive_manifest(_archive_root, manifest)
+        _mrt._logger.info(
+            f"[ARCHIVE] 已将 {len(archived_items)} 项旧媒体可逆归档至 {_archive_root}")

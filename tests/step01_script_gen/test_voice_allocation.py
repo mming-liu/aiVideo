@@ -15,11 +15,24 @@ from step01_script_gen.outline import plan_acceptance_problems
 pytestmark = pytest.mark.v2_request
 
 NOVEL = ("黄昏时分，甲站在渡口。\n"
-         "甲说道：“这河水深得很，夜里行船最是危险，你若执意要走，出了事可怨不得我。”\n"
+         "甲说道：“这河水深得很，夜里行船最是危险。你若执意要走，出了事可怨不得我。”\n"
          "乙说道：“我要连夜过河送药，不能再等了。”\n"
          "甲说道：“那你要小心些，风浪大时靠岸停一停。”\n"
          "乙摇头。\n")
-L1 = "这河水深得很，夜里行船最是危险，你若执意要走，出了事可怨不得我。"
+L1 = "这河水深得很，夜里行船最是危险。你若执意要走，出了事可怨不得我。"
+
+
+#: 合法两段拆分：P1（2026-12-07）规划层拒收逗号收尾的台词片段，拆分点只能落在
+#: 句末标点之后（与 `find_legal_split` 同一判据）——故夹具的两个来源句都以「。」收尾。
+_SPLIT_UNITS = ("这河水深得很，夜里行船最是危险。", "你若执意要走，出了事可怨不得我。")
+
+
+def _split_units(ctx) -> list:
+    """目录里两段**句末收尾**的候选 ref（按 `_SPLIT_UNITS` 顺序）."""
+    by_text = {u["text"]: u["unit"] for u in ctx["voices"]["D1"]["units"]}
+    missing = [t for t in _SPLIT_UNITS if t not in by_text]
+    assert not missing, "目录里没有句末收尾的两段：%s" % missing
+    return [by_text[t] for t in _SPLIT_UNITS]
 
 
 def _b(text, src, kind="none", vt="", sp=""):
@@ -64,13 +77,12 @@ def test_line_limit_is_scoped_to_the_v2_experiment(monkeypatch):
     monkeypatch.setenv("STEP01_VOICE_ALLOCATION_MAX_LINES", "11")
     assert vr.line_limit() == 11
     monkeypatch.setenv("STEP01_VOICE_ALLOCATION_MAX_LINES", "99")
-    assert vr.line_limit() == 12
+    assert vr.line_limit() == 18
 
 
 def test_split_voice_and_multi_carrier_fact_reaches_a_valid_plan():
     ctx = _ctx()
-    units = [u["unit"] for u in ctx["voices"]["D1"]["units"] if u["in_evidence"]][:2]
-    assert len(units) == 2
+    units = _split_units(ctx)
     cand, problems = va.apply_voice_allocation(
         _answer(), {"voices": [{"id": "D1", "units": units}],
                     "facts": [{"id": "f01", "units": ["D1:1", "D1:2"]}]},
@@ -103,7 +115,7 @@ def test_units_from_another_voice_are_rejected():
 
 def test_line_budget_drops_only_a_fact_free_voice():
     ctx = _ctx({"single_shot_sec": 11, "max_sec": 90, "max_han": 280, "max_lines": 3})
-    units = [u["unit"] for u in ctx["voices"]["D1"]["units"] if u["in_evidence"]][:2]
+    units = _split_units(ctx)
     cand, problems = va.apply_voice_allocation(
         _answer(), {"voices": [{"id": "D1", "units": units}],
                     "facts": [{"id": "f01", "units": ["D1:1", "D1:2"]}]},

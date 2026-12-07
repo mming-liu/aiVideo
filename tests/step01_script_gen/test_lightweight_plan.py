@@ -176,8 +176,14 @@ def test_source_error_without_a_local_voice_fix_regenerates_outline():
 
 
 def _long_n1_case():
+    """超**单镜上限**的旁白（P1/2026-12-07：判据只看秒数，不再看 42 字策略）.
+
+    18.63s > 15s——用真实超时的样本验证「局部替换」链路；此前这条是 52 字
+    （13.96s）靠 42 字硬门才被判超限，字数门取消后必须换成真的装不下的样本。
+    """
     kept = "小船行到河心，忽然起了大风，船身剧烈摇晃。"
-    line = "河面的水波一层一层朝两岸铺开，两个人看着远处渐渐升起的白雾，谁都没有出声。" + kept
+    line = ("河面的水波一层一层朝两岸铺开，两个人看着远处渐渐升起的白雾，谁都没有出声。"
+            + kept + "老船夫把橹摇得更急，浪头一次比一次高。")
     source = NOVEL.replace(kept, line)
     answer = _answer()
     answer["events"][1]["beats"][1]["voice_text"] = line
@@ -298,7 +304,9 @@ def test_partial_progress_turns_to_third_round_regenerate_without_cache(tmp_path
                                    {"id":"N1","text":"另一段的发言"}, {"id":"D1","text":""}])
 def test_invalid_local_edits_leave_baseline_and_cache_untouched(edit, tmp_path):
     answer = _answer()
-    line = "屋檐的水滴落在青石板上，走廊的影子随着灯光晃动，守门人站在雨中又等了很久，等到最后一个行人也离开了渡口。"
+    # 17.9s > 单镜上限 15s（P1/2026-12-07：按秒数判，不再靠 42 字策略）
+    line = ("屋檐的水滴落在青石板上，走廊的影子随着灯光晃动，守门人站在雨中又等了很久，"
+            "等到最后一个行人也离开了渡口。雨水顺着屋檐连成线，落在他肩头。")
     answer["events"][0]["beats"][0].update(voice_kind="narration", voice_text=line)
     source = NOVEL + line
     svc = _Svc([answer, {"edits": [edit]}])
@@ -353,6 +361,57 @@ def test_duplicate_voice_and_missing_speaker_rejected():
     a["events"][0]["beats"][1]["speaker"] = ""
     codes = {p["code"] for p in lw.answer_problems(a)}
     assert {"lightweight_voice_duplicate", "lightweight_speaker_missing"} <= codes
+
+
+# ---------------------------------------------------------------------------
+# P1（2026-12-07）：末尾半句截断 + 42 字软建议
+# ---------------------------------------------------------------------------
+def _voice_answer(voice_text, *, kind="dialogue", speaker="老船夫"):
+    a = _answer()
+    a["events"][0]["beats"][1].update(voice_kind=kind, voice_text=voice_text,
+                                      speaker=speaker if kind == "dialogue" else "")
+    return a
+
+
+def test_truncated_voice_ending_in_clause_punctuation_is_rejected():
+    """第 1 章 D12 形态：以逗号结尾的半句必须在规划层被拒收（不是"长度问题"）."""
+    a = _voice_answer("你先别走，去把公子的马车赶到水边来，")
+    problem = [p for p in lw.answer_problems(a)
+               if p["code"] == "lightweight_voice_truncated"]
+    assert problem, [p["code"] for p in lw.answer_problems(a)]
+    assert "疑似半句截断" in problem[0]["reason"]
+    assert problem[0]["path"].endswith(".voice_text")
+
+
+@pytest.mark.parametrize("tail", ["，", ",", "、", "；", ";", "：", ":"])
+def test_every_clause_punctuation_tail_is_rejected(tail):
+    codes = {p["code"] for p in lw.answer_problems(_voice_answer("他抬头看了看天" + tail))}
+    assert "lightweight_voice_truncated" in codes
+
+
+@pytest.mark.parametrize("text", [
+    "这么晚了，你要去哪里？",             # 句末问号
+    "我要连夜过河，给东岸的姐姐送药。",     # 句末句号
+    "香唇吹彻梅花曲，我愿身为碧玉箫",       # 无标点但完整（诗句）
+    "小船行到河心，忽然起了大风，船身剧烈摇晃……",  # 省略号收尾
+])
+def test_sentence_final_or_unpunctuated_voice_is_accepted(text):
+    codes = {p["code"] for p in lw.answer_problems(_voice_answer(text))}
+    assert "lightweight_voice_truncated" not in codes
+
+
+def test_fifty_char_sentence_within_single_shot_is_not_rejected_by_line_han():
+    """50 字但 ≤15s 的完整单句不得被 42 字策略误杀（硬门只看秒数）."""
+    text = "小船行到河心的时候忽然起了大风，船身剧烈摇晃，阿青紧紧抱住药箱一动也不敢动，"
+    text += "老船夫在船尾拼命把住船桨。"
+    assert vr.max_line_han() == 42
+    assert 42 < len(text) <= 60
+    est = vr._estimate_duration(text)
+    assert est <= vr.single_shot_sec(), est
+    assert lw.answer_problems(_voice_answer(text, kind="narration")) == []
+    row = vr.voices(_voice_answer(text, kind="narration"))[0]
+    assert row["single_sec"] <= vr.single_shot_sec()
+    assert vr.prepare(_voice_answer(text, kind="narration"), NOVEL) is None
 
 
 NOVEL_B = ("城门口贴出了一张告示。\n"

@@ -30,13 +30,48 @@ import os
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
 
 _LOCK = threading.Lock()
 _LEDGER_PATH: Path | None = None
+_PHASE_LOCAL = threading.local()
+_RUN_CALLS: list[dict] = []
 
 #: 完整正文的存放子目录（与台账同目录）：`<章节目录>/step01_call_bodies/<call_id>.txt`
 BODIES_DIRNAME = "step01_call_bodies"
+
+
+def current_call_phase() -> str:
+    """Return the active call phase label on the current thread."""
+    stack = getattr(_PHASE_LOCAL, "stack", None)
+    return str(stack[-1]) if stack else ""
+
+
+@contextmanager
+def call_phase(phase: str):
+    """Tag all LLM calls on the current thread with ``phase`` within this block."""
+    stack = getattr(_PHASE_LOCAL, "stack", None)
+    if stack is None:
+        stack = []
+        _PHASE_LOCAL.stack = stack
+    stack.append(str(phase or ""))
+    try:
+        yield
+    finally:
+        stack.pop()
+
+
+def begin_run_call_log() -> None:
+    """Clear the per-run in-memory call buffer at the start of a Step 01 run."""
+    with _LOCK:
+        _RUN_CALLS.clear()
+
+
+def snapshot_run_calls() -> list[dict]:
+    """Return a shallow copy of per-call timing and token records for this run."""
+    with _LOCK:
+        return [dict(item) for item in _RUN_CALLS]
 
 
 def set_ledger_path(path) -> None:
@@ -185,11 +220,17 @@ def record_call(provider: str, req, result, *, elapsed_ms: float,
             _arch = {"archived": False, "response_path": "", "response_sha1": "",
                      "response_bytes": len(_text.encode("utf-8")),
                      "archive_error": "%s: %s" % (type(exc).__name__, exc)}
+        _phase = current_call_phase()
+        _desc = _describe(req)
+        _input_tok = _usage.get("input_tokens")
+        _output_tok = _usage.get("output_tokens")
+        _reasoning_tok = _usage.get("reasoning_tokens")
         _rec = {
             "ts": time.strftime("%Y-%m-%dT%H:%M:%S"),
             "run_id": current_run_id(),
             # **每一次调用**的唯一标识：同一轮里的多次调用、并发调用都能各自定位
             "call_id": str(call_id or ""),
+            "phase": _phase,
             "provider": str(provider or ""),
             "model": str(getattr(req, "model", "") or model_default or ""),
             "ok": bool(getattr(result, "success", False)),
@@ -197,13 +238,30 @@ def record_call(provider: str, req, result, *, elapsed_ms: float,
             # 失败与截断的结果也带它（判"模型自己停了"还是"写到上限被切"）
             "finish_reason": str(getattr(result, "finish_reason", "") or ""),
             "error": str(getattr(result, "error", "") or "")[:300],
-            "completion_tokens": _usage.get("output_tokens"),
-            "prompt_tokens": _usage.get("input_tokens"),
+            "completion_tokens": _output_tok,
+            "prompt_tokens": _input_tok,
+            "input_tokens": _input_tok,
+            "output_tokens": _output_tok,
+            "reasoning_tokens": _reasoning_tok,
             "elapsed_ms": int(elapsed_ms),
             "response_chars": len(_text),
         }
         _rec.update(_arch)
-        _rec.update(_describe(req))
+        _rec.update(_desc)
+        with _LOCK:
+            _RUN_CALLS.append({
+                "call_id": _rec["call_id"],
+                "phase": _phase,
+                "schema": _desc.get("schema") or "",
+                "purpose": _desc.get("purpose") or "",
+                "provider": _rec["provider"],
+                "model": _rec["model"],
+                "ok": _rec["ok"],
+                "elapsed_ms": _rec["elapsed_ms"],
+                "input_tokens": _input_tok,
+                "output_tokens": _output_tok,
+                "reasoning_tokens": _reasoning_tok,
+            })
         # M-A3（2026-11-17）：**审计请求体**单独归档。只对 `script_audit` 做——
         # 它的身份就是 `{params, user_prompt}`，失配时必须能逐字 diff；
         # 其它阶段每次存一份几十 KB 的 prompt 只会撑大工作区。

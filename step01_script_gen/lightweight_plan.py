@@ -99,7 +99,7 @@ LIGHTWEIGHT_SCHEMA = {
             "climax": {"type": "string"},
             "end_hook": {"type": "string"},
             "omittable": {"type": "array", "items": {"type": "string"}},
-            "events": {"type": "array", "minItems": 3, "maxItems": 6, "items": {
+            "events": {"type": "array", "minItems": 3, "maxItems": 8, "items": {
                 "type": "object",
                 "properties": {
                     "summary": {"type": "string"},
@@ -146,7 +146,7 @@ LIGHTWEIGHT_SCHEMA = {
 LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计划**（只做内容取舍，编号由代码生成）
 
 ## 要给出的内容
-1. `events`：本章 3–6 个主要事件，**按时间顺序**。每个事件写 `summary`（一句话）和 `beats`
+1. `events`：本章 3–8 个主要事件，**按时间顺序**。每个事件写 `summary`（一句话）和 `beats`
    （该事件的节拍，按发生顺序；每条节拍是一个叙事单元，不是一个镜头）。
 2. 每条节拍：
    - `text`：画面上**可观察**的人物动作、姿态、道具与环境（可演，不写心理概括）；
@@ -163,8 +163,9 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
      `inner_monologue`（只有观众听见的心声），并把那句依据放进 `source`；**不得把说出口
      的对白降级成心声**；`voice_kind=none` 时填 `spoken`（该值不生效）。
    一条声音只放在**一条**节拍上；同一句原话不要放两次。单条声音要能在一个镜头里说完
-   （约 {cap:g} 秒以内；太长就选原文里更短的完整一句）；严禁选用超过 {line_han} 个汉字且
-   句内无句末标点的超长单句作声音（此类内容必须改由画面 `carrier="visual"` 承载）。
+   （约 {cap:g} 秒以内；太长就选原文里更短的完整一句）；单条**建议**不超过 {line_han} 个汉字
+   （策略建议，不是硬门——代码只按 {cap:g} 秒的真实估时判可表示性）；超过 {line_han} 字且
+   句内没有句末标点的长句仍建议改由画面 `carrier="visual"` 承载。
    **选句须能脱离前文独立成立**：原文可查，不等于摘出后仍看得懂。依据**实际播放顺序**核对
    原因、转折、确认、指代所依赖的前文：前提已由前镜声音或明确画面交代的，可保留承接表达；
    前提未呈现时，另选可独立理解的原文片段，并重新核对时长预算。保留主体、否定、条件、因果
@@ -181,7 +182,7 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
 
 ## 总时长（硬约束，代码会逐句估时核算）
 正片 {band_min:g}–{band_max:g} 秒。全章旁白和对白合计不超过 {lines} 条、{han} 个汉字，
-每条不超过 {line_han} 个汉字，严禁超过 {line_han} 字且句内无句末标点的超长单句，
+每条建议不超过 {line_han} 个汉字（策略建议；单条的硬门是 {cap:g} 秒内说得完），
 声音目标 55–{target} 秒。交稿前逐句计数，为画面和停顿留时。
 只选推动剧情、画面演不出来的话；能用画面演的不要再配旁白，不要把整段原文都放进声音。
 
@@ -201,6 +202,22 @@ def _rec(code, path, reason) -> dict:
 
 def _s(value) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+#: 句内（非句末）标点：`voice_text` 以这些结尾 = 半句截断，不是可选的声音。
+#: 句末标点（`。！？…`）与闭引号由 `_voice_tail_char` 之外的判据放行。
+#:
+#: 注：「；」在 `find_legal_split` 里算可切点（跨镜拼接可接受），但**整条声音**以它
+#: 收尾仍是半句——本判据的对象是「一条声音的末字符」，不是「切点是否合法」。
+_TRAILING_CLAUSE_PUNCT = ("，", ",", "、", "；", ";", "：", ":")
+#: 收尾符（闭引号/书名号/空白）：判断末字符前先剥掉，避免「……」」被读成未截断。
+_VOICE_TAIL_CLOSERS = "”’」』》〉）)]\"'　 "
+
+
+def _voice_tail_char(text) -> str:
+    """`voice_text` 剥离收尾符后的**最后一个字符**（空串时返回 `""`）."""
+    tail = str(text or "").rstrip(_VOICE_TAIL_CLOSERS)
+    return tail[-1] if tail else ""
 
 
 def answer_problems(answer) -> list:
@@ -273,6 +290,14 @@ def answer_problems(answer) -> list:
                     _p.append(_rec("lightweight_voice_duplicate", _bp + ".voice_text",
                                    "同一句原话已放在 %s，不要放两次" % _seen_voice[_vt]))
                 _seen_voice.setdefault(_vt, _bp)
+                _tail = _voice_tail_char(_vt)
+                if _tail in _TRAILING_CLAUSE_PUNCT:
+                    # P1（2026-12-07）：末尾挂逗号/顿号 = 半句截断。这类句子在成片里
+                    # 听起来就是没说完（第 1 章 D12 实测），且它不是「太长」问题——
+                    # 修法只能是补全到句末标点或重选完整句，故在**规划层**就拒收。
+                    _p.append(_rec("lightweight_voice_truncated", _bp + ".voice_text",
+                                   "台词/旁白以「%s」结尾，疑似半句截断，须补全至句末标点"
+                                   "或重选完整句" % _tail))
             _kinds.append(_vk)
         _beats_per_event.append(_kinds)
     _facts = answer.get("facts")
@@ -904,6 +929,9 @@ def _residual_class(code: str) -> str:
         return "attribution"
     if c.startswith(("source_", "fact_evidence_")):
         return "source"
+    if c == "lightweight_voice_truncated":
+        # 半句截断 = 选材问题（须重选完整句或补全到句末），不是预算超限。
+        return "source"
     if c.startswith(("structure_", "carrier_", "lightweight_fact_carrier", "plan_no_",
                      "acceptance_incomplete")):
         return "structure"
@@ -946,10 +974,12 @@ def _budget_block(ctx) -> str:
                   "，超 %d 条" % (lines - _lim["max_lines"]) if lines > _lim["max_lines"] else "",
                   han, _lim["max_han"],
                   "，超 %d 字" % (han - _lim["max_han"]) if han > _lim["max_han"] else ""))
-    over = [r["id"] for r in rows if float(r.get("single_sec") or 0) > cap
-            or int(r.get("han") or 0) > _lim["max_line_han"]]
+    # P1（2026-12-07）：单条**硬门只认秒数**。`max_line_han`（42 字）是策略软建议
+    # （提示里仍给），但一镜装不装得下由 `single_sec` 与真实估时判——15s 内说得完
+    # 的 45–55 字句子不应被字数误杀（第 2 章 D2 即此类）。
+    over = [r["id"] for r in rows if float(r.get("single_sec") or 0) > cap]
     if over:
-        out.append("- 单条超 %.0fs 或超 %d 字：%s。" % (cap, _lim["max_line_han"], "、".join(over)))
+        out.append("- 单条超 %.0fs（单镜上限）：%s。" % (cap, "、".join(over)))
     out.append("- 只有这一次修订机会；修订后仍不合格即停在计划层，不会再次请求。")
     return "\n".join(out)
 
@@ -1011,8 +1041,7 @@ def _over_limits(ctx) -> str:
     han = sum(int(r.get("han") or 0) for r in rows)
     if han > _lim["max_han"]:
         parts.append("汉字 %d > %d" % (han, _lim["max_han"]))
-    over = [r["id"] for r in rows if float(r.get("single_sec") or 0) > float(_lim["single_shot_sec"])
-            or int(r.get("han") or 0) > _lim["max_line_han"]]
+    over = [r["id"] for r in rows if float(r.get("single_sec") or 0) > float(_lim["single_shot_sec"])]
     if over:
         parts.append("单条超限 %s" % "、".join(over))
     return "；".join(parts) or "声音超限"

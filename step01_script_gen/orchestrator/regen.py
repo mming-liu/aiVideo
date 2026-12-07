@@ -1186,30 +1186,31 @@ def generate_shot_design_result(novel_text: str, plan, *, script: dict, issues: 
 
 def _scoped_split_over_cap_shots(script: dict, novel_text: str, *, model=None) -> dict:
     """把超载镜头逐个定向拆分（最多 `_STRUCT_SPLIT_MAX_SHOTS` 个）；原地改 `shots`."""
-    over = [i for i in _structural_shot_issues(script)
-            if i.code == "shot_content_over_cap"]
-    if not over:
+    with _mrt._timing_span("overshot_split_sec", phase="overshot_split"):
+        over = [i for i in _structural_shot_issues(script)
+                if i.code == "shot_content_over_cap"]
+        if not over:
+            return script
+        design = generate_shot_design_result(novel_text, script.get("chapter_outline"),
+                                             script=script, issues=over, model=model)
+        if not design.get("changed"):
+            return script
+        shots = script.get("shots") or []
+        # 从后往前替换，位置不会因前一次插入而漂移；映射由设计结果显式给出。
+        for item in sorted(design["replacements"], key=lambda x: x["position"], reverse=True):
+            shots[item["position"]:item["position"] + 1] = item["children"]
+            _mrt._logger.info(
+                "[SPLIT] 镜头%s 已拆为 %d 镜：%s（映射 %s，台词逐字连续 ✓）"
+                % (item["parent_index"], len(item["children"]),
+                   [round(float(s.get("duration") or 0), 2) for s in item["children"]],
+                   item["mapping"]["children"]))
+            _mrt._console("  [拆分] 镜头%s → %d 镜（超载已消）"
+                          % (item["parent_index"], len(item["children"])))
+        try:
+            _mrt.write_timeline_from_durations(script)
+        except Exception as e:
+            _mrt._logger.warn("[SPLIT] 拆分后 timeline 序列化失败: %s" % e)
         return script
-    design = generate_shot_design_result(novel_text, script.get("chapter_outline"),
-                                         script=script, issues=over, model=model)
-    if not design.get("changed"):
-        return script
-    shots = script.get("shots") or []
-    # 从后往前替换，位置不会因前一次插入而漂移；映射由设计结果显式给出。
-    for item in sorted(design["replacements"], key=lambda x: x["position"], reverse=True):
-        shots[item["position"]:item["position"] + 1] = item["children"]
-        _mrt._logger.info(
-            "[SPLIT] 镜头%s 已拆为 %d 镜：%s（映射 %s，台词逐字连续 ✓）"
-            % (item["parent_index"], len(item["children"]),
-               [round(float(s.get("duration") or 0), 2) for s in item["children"]],
-               item["mapping"]["children"]))
-        _mrt._console("  [拆分] 镜头%s → %d 镜（超载已消）"
-                      % (item["parent_index"], len(item["children"])))
-    try:
-        _mrt.write_timeline_from_durations(script)
-    except Exception as e:
-        _mrt._logger.warn("[SPLIT] 拆分后 timeline 序列化失败: %s" % e)
-    return script
 
 
 def _regen_structural_over_limit(script: dict, novel_text: str, bank=None,

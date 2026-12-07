@@ -226,6 +226,36 @@ class TestScopedFieldPatch(unittest.TestCase):
         self.assertIn("t_sec", frame)
         self.assertTrue(layout and "name" in layout[0])
 
+    def test_empty_keyframe_additions_is_not_a_shape_error(self):
+        """`keyframe_additions: []` 等价于「没有帧要加」，不得整条拒收 (2026-12-07).
+
+        第 2 章 `20261207T081801-14576` 第 1 轮：json_schema 被降级成 json_object，
+        模型为占结构位给了空数组，`updates` 里已写好的字段也一起被判
+        `pair_shape_invalid` —— 4 个镜全拒、整轮零改善。
+        """
+        import step01_script_gen.main as m
+
+        shot5 = _make_shot(5)
+        script = {"shots": [shot5], "characters": []}
+        merged, count, rejected = m._apply_shot_replacements(
+            script,
+            replacements=[{
+                "shot_id": "5",
+                "updates": {"lf_desc": "旅人甲仍仰卧船头，守卫乙退到画右"},
+                "keyframe_additions": [],
+            }],
+            picked={"shot_5"},
+            allowed_by_target={"shot_5": {"lf_desc"}},
+            expected_targets={"5"},
+        )
+        self.assertEqual(rejected, [])
+        self.assertEqual(count, 1)
+        out = merged["shots"][0]
+        self.assertTrue(out["lf_desc"].startswith("旅人甲仍仰卧船头"))
+        self.assertEqual(len(out["keyframes"]), len(shot5["keyframes"]))
+        self.assertEqual(len(out["frame_layouts"]["kfs"]),
+                         len(shot5["frame_layouts"]["kfs"]))
+
 
 
 

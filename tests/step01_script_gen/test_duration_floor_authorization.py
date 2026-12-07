@@ -31,7 +31,9 @@ def _script(shots):
 def test_floor_uses_spoken_text_motion_and_keyframes():
     long_line = "甲道：" + "这件事今晚必须说清楚" * 3
     s = _shot(1, 12.0, motion_end=4.0, narration=long_line)
-    assert shot_content_floor(s) >= 8.0  # 发声撑起下限，不是固定 3s
+    # 发声撑起下限，不是固定 3s。2026-12-07 起「甲道：」前缀不计发声时长
+    # （TTS 不念它）：30 字正文 ÷ 4.0 字/秒 = 7.5s（旧口径含 3 字前缀 = 8.25s）。
+    assert shot_content_floor(s) >= 7.0
     assert shot_content_floor(_shot(2, 9.0, motion_end=6.5)) >= 6.5
     assert shot_content_floor(_shot(3, 9.0, motion_end=3.0, kf_t=5.5)) >= 5.5
 
