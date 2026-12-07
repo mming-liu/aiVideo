@@ -55,38 +55,14 @@ def test_frame_identity_does_not_sort_text_without_layout():
     assert frame_text(shot,'kf0')=='甲的短刀已脱手'
 
 
-def test_orphan_weapon_keeps_exact_frame_repair_capability():
-    from step01_script_gen.quality_issues import collect_structured_issues
-    from step01_script_gen.repair_fields import allowed_repair_fields, path_allowed
-    shot={'index':23,'keyframes':[{'desc':'一把匕首悬在半空','t_sec':1}],
-          'frame_layouts':{'kfs':[[]]}}
-    checked=_check_weapon_holder([shot])
-    issues,failed,_=collect_structured_issues({'shots':[shot]},set(),set(),
-        checklist_runner=lambda _: {'results':{'weapon_holder':checked}})
-    target=[i for i in issues if i.code=='weapon_holder']
-    assert not failed and len(target)==1
-    assert target[0].shot_id==23 and target[0].frame_id=='kf0'
-    allowed=allowed_repair_fields([],target,target_shot_id='shot_23',
-                                  shots_by_id={'shot_23':shot})
-    assert path_allowed('keyframes[0].desc',allowed)
-    assert not path_allowed('ff_desc',allowed)
-    assert not path_allowed('keyframes[1].desc',allowed)
-
-
 def test_temporal_blocker_reaches_actual_repair_selection(monkeypatch):
     from step01_script_gen import main as m
-    from step01_script_gen.repair_fields import allowed_repair_fields, path_allowed
     shot={'index':23,'temporal_plan':{'events':[{'source_quote':'引文'}]}}
     monkeypatch.setattr(m,'_run_prompt_checklist',lambda _: {'results':{
         'temporal_plan':{'issues':['shot23: temporal_plan 引文越界'],'warnings':[]}}})
     state=m._collect_repair_warnings({'shots':[shot]},'')
     assert state['shots']['shot_23']==['shot23: temporal_plan 引文越界']
     assert all('temporal_plan' not in message for message in state['shots'].get('global',[]))
-    issue=m.Issue(**next(r for r in state['issues'] if r['code']=='temporal_plan'))
-    allowed=allowed_repair_fields([], [issue], target_shot_id='shot_23',
-                                  shots_by_id={'shot_23':shot})
-    assert path_allowed('temporal_plan.events[0].source_quote',allowed)
-    assert not path_allowed('narration_segment',allowed)
 
 
 @pytest.mark.parametrize('text,released',[

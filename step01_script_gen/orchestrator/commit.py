@@ -415,27 +415,16 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     # 重建」这条规则因此要在**两个 pass** 上都成立，而不是只在修复轮内成立。
     # （必须声明在 `_finalize` **之前**：闭包按调用时解析，而 `_finalize` 在下面
     #   就被调了一次。）
-    _effect_state: dict = {"effects": [], "bindings": {}, "revision": ""}
+    _effect_state: dict = {"repaired_shot_indices": set(), "revision": ""}
 
     def _finalize(_s):
-        # §14：把「已通过验收的布局效果」交给 finalize 那趟 hard-fix。没有效果时
-        # `repair_effects=None` ⇒ 约束行为**逐字不变**（三条入口共用本函数）。
-        _view = None
-        if _effect_state.get("effects"):
-            try:
-                from step01_script_gen.constraints.types import RepairEffectView
-                _view = RepairEffectView(
-                    round_id="finalize", source_revision=_effect_state.get("revision", ""),
-                    effects=tuple(_effect_state["effects"]),
-                    bindings=dict(_effect_state.get("bindings") or {}))
-            except Exception as _eff_view_err:
-                _mrt._logger.warn(f"[COMMIT] 布局效果视图构建失败（finalize 按无效果处理）:"
-                             f" {_eff_view_err}")
-                _view = None
+        _repaired = frozenset(_effect_state.get("repaired_shot_indices") or ())
         # 投影算法只此一份（离线交付工具调同一个函数）：复制、hook 归一、finalize、
         # 剥运行字段、绑 revision。返回错误 ⇒ 由调用方决定 BLOCK。
-        _out, _errs = _mfz.project_for_commit(_s, novel_text, label=label,
-                                         repair_effects=_view)
+        _out, _errs = _mfz.project_for_commit(
+            _s, novel_text, label=label,
+            repair_shot_indices=_repaired or None,
+        )
         if _errs:
             raise _mfz.FinalizeError("; ".join(_errs))
         return _out

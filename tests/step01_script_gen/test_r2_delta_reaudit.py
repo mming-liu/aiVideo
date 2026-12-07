@@ -32,9 +32,6 @@ from step01_script_gen.orchestrator.commit import (         # noqa: E402
 from step01_script_gen.orchestrator.final_audit import (    # noqa: E402
     _merge_delta_issues,
 )
-from step01_script_gen.repair_fields import (               # noqa: E402
-    frame_layout_structural_violations,
-)
 
 
 # ---------------------------------------------------------------------------
@@ -59,121 +56,6 @@ def _script(n=6):
     return {"hook": None, "fps": 24, "total_duration": float(n),
             "shots": [_shot(i) for i in range(1, n + 1)],
             "characters": [{"identifier": "甲"}]}
-
-
-# ---------------------------------------------------------------------------
-# R1.1-1：补帧新增帧受基线名册约束
-# ---------------------------------------------------------------------------
-class TestR11AddedFrameRoster:
-    def test_added_frame_with_outsider_name_is_rejected(self):
-        """反例：补帧（keyframe_structure）的 kfs[1] 塞基线外角色 → 必须拒收.
-
-        修复前：core 主体拿到的是投影回基线坐标的副本（新增帧被丢弃），
-        名册检查看不到新增帧 → 静默放行。
-        """
-        before = _script(1)
-        after = copy.deepcopy(before)
-        a = after["shots"][0]
-        a["keyframes"].insert(1, {"t_sec": 1.5, "desc": "补入", "stage": "approach"})
-        a["frame_layouts"]["kfs"].insert(
-            1, [{"name": "凭空编造的路人乙", "on_screen": True, "pose": "举刀"}])
-        mp = {"before_count": 2, "after_count": 3, "old_to_new": [0, 2],
-              "added_indices": [1], "source": "keyframe_structure",
-              "source_revision": "rev1"}
-        v = frame_layout_structural_violations(
-            before, after, {"shot_1": {"keyframes", "frame_layouts.kfs"}},
-            {"shot_1"}, frame_mappings={"shot_1": mp}, revision="rev1")
-        assert any("路人乙" in x and "基线里没有的角色" in x for x in v), v
-
-    def test_added_frame_with_roster_name_is_accepted(self):
-        """正例：新增帧放基线内角色 → 不报名册违例（形状/对齐合法即可通过）."""
-        before = _script(1)
-        after = copy.deepcopy(before)
-        a = after["shots"][0]
-        a["keyframes"].insert(1, {"t_sec": 1.5, "desc": "补入", "stage": "approach"})
-        a["frame_layouts"]["kfs"].insert(
-            1, [{"name": "甲", "on_screen": True, "pose": "举刀"}])
-        mp = {"before_count": 2, "after_count": 3, "old_to_new": [0, 2],
-              "added_indices": [1], "source": "keyframe_structure",
-              "source_revision": "rev1"}
-        v = frame_layout_structural_violations(
-            before, after, {"shot_1": {"keyframes", "frame_layouts.kfs"}},
-            {"shot_1"}, frame_mappings={"shot_1": mp}, revision="rev1")
-        assert not any("基线里没有的角色" in x for x in v), v
-
-    def test_added_frame_roster_still_honors_prior_handoff_names(self):
-        """前章 handoff 名册（`prior_names`）同样是新增帧的合法来源."""
-        before = _script(1)
-        after = copy.deepcopy(before)
-        a = after["shots"][0]
-        a["keyframes"].insert(1, {"t_sec": 1.5, "desc": "补入", "stage": "approach"})
-        a["frame_layouts"]["kfs"].insert(
-            1, [{"name": "前章角色", "on_screen": True, "pose": "站立"}])
-        mp = {"before_count": 2, "after_count": 3, "old_to_new": [0, 2],
-              "added_indices": [1], "source": "keyframe_structure",
-              "source_revision": "rev1"}
-        v = frame_layout_structural_violations(
-            before, after, {"shot_1": {"keyframes", "frame_layouts.kfs"}},
-            {"shot_1"}, frame_mappings={"shot_1": mp}, revision="rev1",
-            prior_names=["前章角色"])
-        assert not any("基线里没有的角色" in x for x in v), v
-
-
-# ---------------------------------------------------------------------------
-# R1.1-2：非目标 hook 镜纳入非目标布局扫描
-# ---------------------------------------------------------------------------
-class TestR11HookOutOfScope:
-    def test_non_target_hook_layout_change_is_rejected(self):
-        """反例：hook 不在 picked、布局被改 → 必须报违例."""
-        before = _script(1)
-        before["hook"] = _shot("hook", kfs=0)
-        before["hook"]["frame_layouts"] = {
-            "ff": [{"name": "甲", "on_screen": True, "pose": "站立"}],
-            "lf": [{"name": "甲", "on_screen": True, "pose": "站立"}], "kfs": []}
-        after = copy.deepcopy(before)
-        after["hook"]["frame_layouts"]["ff"][0]["pose"] = "举刀"
-        v = frame_layout_structural_violations(
-            before, after, {"shot_1": {"ff_desc"}}, {"shot_1"}, revision="rev1")
-        assert any(x.startswith("hook: 非目标镜的 frame_layouts 被改动") for x in v), v
-
-    def test_non_target_hook_entry_removal_is_rejected(self):
-        """反例加强：hook 不在 picked、布局条目被删 → 同样报违例."""
-        before = _script(1)
-        before["hook"] = _shot("hook", kfs=0)
-        before["hook"]["frame_layouts"] = {
-            "ff": [{"name": "甲", "on_screen": True, "pose": "站立"}],
-            "lf": [], "kfs": []}
-        after = copy.deepcopy(before)
-        after["hook"]["frame_layouts"]["ff"] = []
-        v = frame_layout_structural_violations(
-            before, after, {"shot_1": {"ff_desc"}}, {"shot_1"}, revision="rev1")
-        assert any(x.startswith("hook: 非目标镜的 frame_layouts 被改动") for x in v), v
-
-    def test_hook_inside_picked_is_not_blocked_by_the_red_line(self):
-        """正例：hook 被**点名**时走 picked 循环，不受非目标红线拦截."""
-        before = _script(1)
-        before["hook"] = _shot("hook", kfs=0)
-        before["hook"]["frame_layouts"] = {
-            "ff": [{"name": "甲", "on_screen": True, "pose": "站立"}],
-            "lf": [], "kfs": []}
-        after = copy.deepcopy(before)
-        after["hook"]["frame_layouts"]["ff"][0]["pose"] = "举刀"
-        v = frame_layout_structural_violations(
-            before, after, {"hook": {"frame_layouts.ff"}}, {"shot_1", "hook"},
-            revision="rev1")
-        assert not any(x.startswith("hook: 非目标镜") for x in v), v
-
-    def test_untouched_hook_is_silent(self):
-        """正例：hook 未被改动 → 无违例（不误伤）."""
-        before = _script(1)
-        before["hook"] = _shot("hook", kfs=0)
-        before["hook"]["frame_layouts"] = {
-            "ff": [{"name": "甲", "on_screen": True, "pose": "站立"}],
-            "lf": [], "kfs": []}
-        after = copy.deepcopy(before)
-        v = frame_layout_structural_violations(
-            before, after, {"shot_1": {"ff_desc"}}, {"shot_1"}, revision="rev1")
-        assert not any(x.startswith("hook:") for x in v), v
 
 
 # ---------------------------------------------------------------------------

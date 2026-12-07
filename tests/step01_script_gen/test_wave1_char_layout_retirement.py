@@ -134,28 +134,10 @@ def test_legacy_shot_without_frame_layouts_still_degrades_gracefully():
 # 3) 修复授权面：判据字段可新建、可写
 # ---------------------------------------------------------------------------
 
-def test_repair_authorization_points_at_frame_layouts():
-    from step01_script_gen.repair_fields import (
-        _CREATABLE_SHOT_FIELDS,
-        _REPAIR_CODE_FIELDS,
-    )
+def test_creatable_shot_fields_point_at_frame_layouts():
+    from step01_script_gen.repair_fields import _CREATABLE_SHOT_FIELDS
 
     assert _CREATABLE_SHOT_FIELDS == ("frame_layouts",)
-    for code in ("multi_person_staging", "g1_unclosed_dispute_context",
-                 "g1_unclosed_non_intimate_same_gender"):
-        assert "frame_layouts" in _REPAIR_CODE_FIELDS[code], code
-        assert "char_layout" not in _REPAIR_CODE_FIELDS[code], code
-
-
-def test_rule_registry_no_longer_targets_char_layout():
-    # R3：`default_repair_targets` 死字段退场；该守卫迁移到唯一授权真源。
-    from step01_script_gen.repair_fields import _REPAIR_CODE_FIELDS
-    offenders = {
-        code: list(paths)
-        for code, paths in _REPAIR_CODE_FIELDS.items()
-        if any("char_layout" in str(t) for t in paths)
-    }
-    assert offenders == {}, offenders
 
 
 # ---------------------------------------------------------------------------

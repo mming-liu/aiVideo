@@ -3,13 +3,29 @@ from __future__ import annotations
 
 import re
 
+from shared.alias_map import CHARACTER_ALIASES
 from shared.frame_spec import is_on_screen
 from .base import Constraint
-from .types import RepairRecord, Severity, get_repair_effects
-# §14（2026-10-03）：群体别名口径与「已授权删除」判据都收在 `repair_effects` 单一来源。
-# 此前本模块自带一份 `_group_aliases()`——与效果账本各写一份别名表，正是
-# 「同一事实两处实现」的形状（改一处漏一处）。
-from ..repair_effects import group_alias_names, is_group_name
+from .types import RepairRecord, Severity
+
+_GROUP_CANONICAL = "群演"
+_GROUP_EXTRA_NAMES: tuple = ("群演", "佃仆")
+
+
+def group_alias_names() -> set:
+    """群体（类别）别名全集（来自 shared.alias_map.CHARACTER_ALIASES）."""
+    out = set(_GROUP_EXTRA_NAMES)
+    out.update(alias for alias, canonical in CHARACTER_ALIASES.items()
+               if canonical == _GROUP_CANONICAL)
+    return out
+
+
+def is_group_name(name: str) -> bool:
+    """`name` 是否是群体（类别）条目."""
+    n = str(name or "")
+    if not n:
+        return False
+    return n in group_alias_names() or CHARACTER_ALIASES.get(n) == _GROUP_CANONICAL
 
 
 # 明确的退场姿态词。**只用于「写 False」这一个方向**（v6.106，2026-09-24）.
@@ -85,73 +101,17 @@ def _target_name(shot: dict, is_hook: bool, idx) -> str:
 # 只按帧生效：非目标帧、无效果记录的帧、合法群体补齐全部照旧。
 # ---------------------------------------------------------------------------
 
-def _frame_locators(frame_key: str, kf_index: int | None = None) -> set[str]:
-    """同一帧在效果账本里可能的坐标写法（授权原坐标 / 候选映射后坐标）."""
-    if kf_index is not None:
-        return {f"frame_layouts.kfs[{kf_index}]"}
-    return {f"frame_layouts.{frame_key}"}
-
-
-def _repair_touched_frame(ctx, shot: dict, is_hook: bool, idx,
-                          frame_key: str, kf_index: int | None = None) -> bool:
-    """该帧是否属于**本轮授权修复**（是则本约束整帧跳过）.
-
-    两路判据，缺一不成立（两路都为假 ⇒ 行为与改造前逐字一致）：
-
-    ① **授权面**（与 `identity_unification._protected` 同范式）：该帧路径在本轮
-       授权目标内。整面授权 `frame_layouts` 时前缀语义覆盖全部帧——那时模型本就
-       可以改任意帧，后处理不该再按描述重排；
-    ② **效果账本**：`repair_effects` 在该帧登记过授权增删（含候选映射后的坐标
-       `frame_locator` 与映射前原坐标 `source_frame_locator`）。这一路覆盖
-       「授权路径写法与帧坐标不同形」的情形。
-    """
-    locators = _frame_locators(frame_key, kf_index)
-    shot_index = None if is_hook else shot.get("index", idx)
-
-    fn = getattr(ctx, "is_repair_protected", None)
+def _is_repaired_shot(ctx, shot: dict, is_hook: bool, idx) -> bool:
+    """已由修复轮提交的镜头不再受群体连续性启发式重写."""
+    fn = getattr(ctx, "is_shot_repaired", None)
     if callable(fn):
-        for locator in locators:
-            try:
-                if fn(shot_index, locator):
-                    return True
-            except Exception:                        # noqa: BLE001 - 判据失效不等于放行
-                continue
-
-    view = get_repair_effects(ctx)
-    if view is None:
-        return False
-    names = {_target_name(shot, is_hook, idx), str(shot_index)}
-    for effect in view.effects or ():
-        if not isinstance(effect, dict):
-            continue
-        if str(effect.get("shot_id")) not in names:
-            continue
-        # `source_frame_locator` 是映射前的原坐标（见 build_layout_effects）
-        effect_locs = {str(effect.get("frame_locator") or ""),
-                       str(effect.get("source_frame_locator") or "")}
-        if effect_locs & locators:
+        shot_idx = "hook" if is_hook else shot.get("index", idx)
+        if fn(shot_idx, is_hook=is_hook):
             return True
-    return False
-
-
-def _must_not_rebuild(ctx, shot: dict, is_hook: bool, idx, locator: str,
-                      entry_name: str) -> bool:
-    """该条目是否因「本轮已授权删除且**关系明确是同一实体**」而不得重建."""
-    view = get_repair_effects(ctx)
-    if view is None:
-        return False
-    target = _target_name(shot, is_hook, idx)
-    from ..repair_effects import entity_surface_names, frame_entry_names
-
-    script = getattr(ctx, "script", None) or {}
-    honored = view.honored_removals(
-        target, locator,
-        remaining=frame_entry_names(shot, locator),
-        entity_names=lambda entity: entity_surface_names(
-            entity, script.get("characters"), script.get("chapter_outline")))
-    if not honored:
-        return False
-    return str(entry_name or "") in honored
+    repaired = getattr(ctx, "repair_shot_indices", ()) or ()
+    if is_hook:
+        return "hook" in repaired or 0 in repaired
+    return shot.get("index", idx) in repaired or idx in repaired
 
 
 def _find_group_label(shot: dict) -> str:
@@ -220,7 +180,11 @@ class GroupActorContinuityConstraint(Constraint):
 
     def apply(self, ctx) -> list[RepairRecord]:
         repairs: list[RepairRecord] = []
+        if getattr(ctx, "is_in_repair_loop", False):
+            return repairs
         for shot, is_hook, idx in self.iter_shots_and_hook(ctx):
+            if _is_repaired_shot(ctx, shot, is_hook, idx):
+                continue
             label = _find_group_label(shot)
             if not label:
                 continue
@@ -277,8 +241,6 @@ class GroupActorContinuityConstraint(Constraint):
                 spec = layouts.get(frame_key)
                 if not isinstance(spec, list):
                     continue
-                if _repair_touched_frame(ctx, shot, is_hook, idx, frame_key):
-                    continue
                 text = str(shot.get(field) or "")
                 if not any(alias in text for alias in aliases):
                     continue
@@ -290,9 +252,6 @@ class GroupActorContinuityConstraint(Constraint):
                 on_screen = pose not in _EXIT_POSES
                 if existing is None:
                     _new_name = source.get("name", label)
-                    if _must_not_rebuild(ctx, shot, is_hook, idx,
-                                         f"frame_layouts.{frame_key}", _new_name):
-                        continue
                     existing = {
                         "name": _new_name,
                         "on_screen": on_screen,
@@ -333,8 +292,6 @@ class GroupActorContinuityConstraint(Constraint):
             for i, spec in enumerate(kf_specs):
                 if not isinstance(spec, list):
                     continue
-                if _repair_touched_frame(ctx, shot, is_hook, idx, "kfs", i):
-                    continue
                 text = str(kfs[i].get("desc") or "") if i < len(kfs) and isinstance(kfs[i], dict) else ""
                 if not any(alias in text for alias in aliases):
                     continue
@@ -346,9 +303,6 @@ class GroupActorContinuityConstraint(Constraint):
                 on_screen = pose not in _EXIT_POSES
                 if existing is None:
                     _new_name = source.get("name", label)
-                    if _must_not_rebuild(ctx, shot, is_hook, idx,
-                                         f"frame_layouts.kfs[{i}]", _new_name):
-                        continue
                     existing = {
                         "name": _new_name,
                         "on_screen": on_screen,

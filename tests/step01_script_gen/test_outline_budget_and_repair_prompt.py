@@ -8,40 +8,6 @@ from pathlib import Path
 _ROOT = Path(__file__).resolve().parent.parent.parent
 
 
-# --------------------------------------------------------------- 1) 修复提示词
-def test_repair_prompt_allows_necessary_additions():
-    """「禁止新增任何短语」与「motion_desc 缺少跃船动作」的正解**自相矛盾**."""
-    from tests.verification_helpers import step01_source_text
-    src = step01_source_text()
-    # 旧句（作为提示词）不得再出现
-    assert '"禁止新增任何短语（动作' not in src
-    assert '"2. 禁止新增任何短语（动作' not in src
-    # 新口径：禁无关新增 + 允许为修复补必要动作
-    assert "禁止**无关**新增" in src
-    assert "可以在授权字段补必要动作" in src
-
-
-def test_repair_prompt_requires_linked_fields_in_one_go():
-    """v6.120：修复提示词不得再说「每条 warn 改一处字段即可」——它与成对授权冲突.
-
-    背景（2026-09-25 真实重跑）：审计对 shot 5 的 kf 时序问题给出的正解要
-    `keyframes[2].desc + keyframes[2].stage + frame_layouts.kfs[2][0].props` **三处
-    一起改**，而修复提示词两处写着「每条 warn 改一处字段即可」，决策树还写
-    「kf 矛盾→改 kf.desc」——模型按字面只改 desc，另两处被回填 → 半条修复 →
-    新阻塞 → 整组回退。授权面（成对目标）与指令面必须同口径。
-    """
-    from tests.verification_helpers import step01_source_text
-    src = step01_source_text()
-    # 旧指令（作为提示词）不得再出现
-    assert "每条 warn 改一处字段即可" not in src
-    assert "一条 warn 改一处——" not in src
-    assert "kf矛盾→改kf.desc；" not in src
-    # 新口径：只改「解决它所需的已授权字段」，需要联动时一次改全
-    assert src.count("需要联动时一次改全") >= 2, "两条修复提示词（多轮 + 兼容回退）都要改"
-    assert "例外（联动必须一次改全）" in src
-    assert "同镜多个关联问题" in src, "v6.116 的例外仍在（v6.120 只是把它推广到「联动」）"
-
-
 # --------------------------------------------------------------- 2) 大纲预算
 def test_time_budget_is_calibrated_into_the_target_range():
     from shared.config import (DURATION_MAX_SEC, DURATION_TARGET_MAX_SEC,

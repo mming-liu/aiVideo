@@ -208,10 +208,8 @@ def test_support_negative_water_pose_on_water_support_is_legal():
 # ---------------------------------------------------------------------------
 def test_new_codes_registered_and_have_repair_mapping():
     from step01_script_gen.cross_field_checks import CROSS_FIELD_CODES
-    from step01_script_gen.repair_fields import _REPAIR_CODE_FIELDS
     for code in _NEW:
         assert code in CROSS_FIELD_CODES
-        assert code in _REPAIR_CODE_FIELDS
 
 
 # ---------------------------------------------------------------------------

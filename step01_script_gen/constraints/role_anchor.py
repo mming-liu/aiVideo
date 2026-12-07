@@ -341,3 +341,93 @@ class RoleAnchorConstraint(Constraint):
                 )
             prior_texts.append(_shot_text(shot))
         return repairs
+
+
+def clean_role_anchor_prefixes(
+    script: dict,
+    *,
+    characters_bank: dict | None = None,
+    shot_indices: set | frozenset | None = None,
+) -> int:
+    """修复轮确定性同步：仅清洗 `[角色名: ...]` 前缀里的散发饰物与已丢失道具分句.
+
+    不做猜测型重写：不补加前导锚点、不改写 `main_subject`、不改动非目标镜头。
+    返回实际修改的 `prompt` 条数。
+    """
+    if not isinstance(script, dict):
+        return 0
+    from types import SimpleNamespace
+    anchors = RoleAnchorConstraint._anchor_map(
+        SimpleNamespace(script=script, characters_bank=characters_bank or {})
+    )
+    if not anchors:
+        return 0
+    names = sorted(anchors, key=len, reverse=True)
+    prior_texts: list[str] = []
+    changed = 0
+
+    def _in_scope(idx_val, is_hook: bool) -> bool:
+        if shot_indices is None:
+            return True
+        if is_hook:
+            return "hook" in shot_indices or 0 in shot_indices
+        return idx_val in shot_indices or str(idx_val) in shot_indices
+
+    shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
+    units: list[tuple[dict, bool, object]] = [(s, False, s.get("index")) for s in shots]
+    if isinstance(script.get("hook"), dict):
+        units.append((script["hook"], True, "hook"))
+
+    for shot, is_hook, idx_val in units:
+        if _in_scope(idx_val, is_hook):
+            prompt = str(shot.get("prompt") or "")
+            if prompt:
+                subject = str(shot.get("main_subject") or "")
+                keywords = shot.get("core_keywords")
+                if isinstance(keywords, list):
+                    keywords = ",".join(str(k) for k in keywords)
+                blob = "\n".join([
+                    subject,
+                    str(keywords or ""),
+                    str(shot.get("narration_segment") or ""),
+                    str(shot.get("subtitle") or ""),
+                ])
+                candidates = [n for n in names if n in blob]
+                on_screen, has_layout = RoleAnchorConstraint._on_screen_names(shot)
+                if has_layout:
+                    candidates = [n for n in candidates if n in on_screen or n in subject]
+                name = candidates[0] if candidates else None
+                if name:
+                    features = anchors[name]
+                    prefix_re = re.compile(rf"\[{re.escape(name)}[:：]\s*(.*?)\]")
+                    match = prefix_re.search(prompt)
+                    if match:
+                        base_features = match.group(1).strip()
+                        segments = _feature_segments(base_features)
+                        if _declares_loose_hair(shot, name):
+                            segments = _strip_hair_ornaments(segments)
+                        lost = set() if is_hook else _lost_terms(
+                            prior_texts, _feature_segments(features)
+                        )
+                        if lost:
+                            segments = _strip_lost_segments(segments, lost)
+                        cleaned = "，".join(segments)
+                        if cleaned != base_features:
+                            if cleaned:
+                                candidate = (
+                                    f"{prompt[:match.start()]}[{name}: {cleaned}]"
+                                    f"{prompt[match.end():]}"
+                                )
+                            else:
+                                candidate = (
+                                    f"{prompt[:match.start()]}{prompt[match.end():]}"
+                                ).lstrip()
+                            if candidate != prompt:
+                                shot["prompt"] = candidate
+                                changed += 1
+        if not is_hook:
+            prior_texts.append(_shot_text(shot))
+    return changed
+
+
+__all__ = ["RoleAnchorConstraint", "clean_role_anchor_prefixes"]

@@ -597,7 +597,7 @@ _OFFSCREEN_POST_TOKENS = (
 )
 
 
-def _sync_missing_onscreen_layout_entries(script: dict) -> int:
+def _sync_missing_onscreen_layout_entries(script: dict, *, skip_shot_indices=None) -> int:
     """确定性补齐 prompt/ff/lf/kfs 中「明确在场、布局完全漏登记」的已注册角色条目，并同步 char_layout.
 
     严格口径：
@@ -701,10 +701,17 @@ def _sync_missing_onscreen_layout_entries(script: dict) -> int:
             "states": list(dict.fromkeys(list(base.get("states") or []) + ["在场"])),
         }
 
+    _skip_set = set(skip_shot_indices or ())
     added = 0
     prev_entries = []
     for shot in script.get("shots") or []:
         if not isinstance(shot, dict):
+            continue
+        _sidx = shot.get("index")
+        if _skip_set and (_sidx in _skip_set or str(_sidx) in _skip_set):
+            layouts = shot.get("frame_layouts")
+            if isinstance(layouts, dict):
+                prev_entries = [e for e in (layouts.get("lf") or []) if isinstance(e, dict)]
             continue
         layouts = shot.get("frame_layouts")
         if not isinstance(layouts, dict):
@@ -855,7 +862,7 @@ def _sync_missing_onscreen_layout_entries(script: dict) -> int:
 
 
 def project_for_commit(script: dict, novel_text: str = "", *, label: str = "落盘前",
-                       repair_effects=None) -> tuple[dict, list[str]]:
+                       repair_shot_indices=None) -> tuple[dict, list[str]]:
     """提交点**实际会审计并落盘**的投影——唯一实现.
 
     2026-10-28（M07）：离线交付工具与提交入口此前各跑一遍 finalize，于是同一个候选
@@ -872,16 +879,19 @@ def project_for_commit(script: dict, novel_text: str = "", *, label: str = "落�
     _s = copy.deepcopy(script)
     if not _is_hook_enabled():
         _s.pop("hook", None)
-    _s, _errs = finalize_step01_script(_s, novel_text=novel_text, label=label,
-                                       repair_effects=repair_effects)
+    _s, _errs = (
+        finalize_step01_script(_s, novel_text=novel_text, label=label,
+                               repair_shot_indices=repair_shot_indices)
+        if repair_shot_indices
+        else finalize_step01_script(_s, novel_text=novel_text, label=label)
+    )
     if _errs:
         return _s, [str(e) for e in _errs]
-    # 显式修复效果（repair_effects）可能是在删除某角色的布局条目；此时不得
-    # 用描述提及反向补回，否则会把用户的删除决定覆盖掉。常规提交才启用自愈。
+    # 布局自愈：已由修复轮改写提交的镜头跳过启发式补齐，防止覆写模型的整镜修复决策。
     _autofill = str(os.getenv("STEP01_LAYOUT_AUTOFILL", "1")).strip().lower() not in (
         "0", "false", "off", "no")
-    _added = (0 if (repair_effects is not None or not _autofill)
-              else _sync_missing_onscreen_layout_entries(_s))
+    _added = (0 if not _autofill
+              else _sync_missing_onscreen_layout_entries(_s, skip_shot_indices=repair_shot_indices))
     if _added:
         _mrt._logger.info("[FINALIZE] 布局自愈共补齐 %d 条在场角色条目" % _added)
     _s = _msc._strip_runtime_fields(_s)
@@ -926,7 +936,7 @@ def collapse_repetition_fields(script: dict) -> int:
 
 def finalize_step01_script(script: dict, *, novel_text: str = "",
                            label: str = "落盘前",
-                           repair_effects=None) -> tuple[dict, list[str]]:
+                           repair_shot_indices=None) -> tuple[dict, list[str]]:
     """时间收口：hard-fix（含阶段屏障）→ timeline 序列化 → 最终时间不变量.
 
     三条路径（正常生成 / 缓存命中 / BEST-GUARD 恢复）此前各写一遍
@@ -963,10 +973,16 @@ def finalize_step01_script(script: dict, *, novel_text: str = "",
 
     tracker = TimeFieldWriteTracker(script)
     try:
-        script = _hfix_final(script, is_in_repair_loop=False, is_final_pass=True,
+        script = (
+            _hfix_final(script, is_in_repair_loop=False, is_final_pass=True,
+                        novel_text=novel_text,
+                        on_constraint_done=tracker.observe,
+                        repair_shot_indices=repair_shot_indices)
+            if repair_shot_indices
+            else _hfix_final(script, is_in_repair_loop=False, is_final_pass=True,
                              novel_text=novel_text,
-                             on_constraint_done=tracker.observe,
-                             repair_effects=repair_effects)
+                             on_constraint_done=tracker.observe)
+        )
     except Exception as _hfe:
         # 环境故障（依赖缺失 / 语法不兼容 / 名字未定义）意味着**约束链根本没跑完**。
         # 既不能降级成「保留原版」，更不能让后续提交照常写正式产物——2026-10 复核 P0：

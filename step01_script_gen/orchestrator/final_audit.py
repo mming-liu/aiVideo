@@ -14,7 +14,6 @@ import json
 import re
 
 from step01_script_gen.orchestrator import runtime as _mrt
-from step01_script_gen.orchestrator import repair_apply as _mra
 from step01_script_gen.repair_fields import _shot_index_of
 # </split:generated>
 
@@ -350,15 +349,19 @@ def _downgrade_stage_enum_false_positives(audit: "dict | None", script: dict, *,
     return changed
 
 
+_LOCKED_CONTRACT_FIELDS = frozenset({
+    "narration_segment", "subtitle", "index", "scene", "location", "variation_type",
+})
+
+
 def _downgrade_locked_only_audit_issues(audit: "dict | None", *,
                                         contracts_ok: bool) -> int:
     """把仅指向已过契约门的锁定字段的 blocking 审计项降为 warning.
 
     前置台词完整性门与事件履约契约门已通过时，`narration_segment` / `subtitle`
-    等轮级锁定字段不可能再被修复轮修改（P1-2 的 `_split_executable_allowed`）。
-    若审计仍把它列为 blocking 且没有任何可执行画面/结构字段，保留 blocking 会
-    形成「改则破前置门、不改则 0 轮修复必 BLOCK」的三向死锁。此处只降级这类
-    **零可执行目标**条目；仍有可执行字段的条目原样保留 blocking。
+    等轮级锁定字段不可能再被修复轮修改。若审计仍把它列为 blocking 且没有任何可执行画面/结构字段，
+    保留 blocking 会形成「改则破前置门、不改则 0 轮修复必 BLOCK」的死锁。
+    此处只降级这类**零可执行目标**条目；仍有可执行字段的条目原样保留 blocking。
     """
     if not contracts_ok or not isinstance(audit, dict):
         return 0
@@ -368,7 +371,9 @@ def _downgrade_locked_only_audit_issues(audit: "dict | None", *,
             continue
         if str(issue.get("severity") or "").strip() not in ("hard", "visual_risk", "blocking"):
             continue
-        executable, locked = _mra._split_executable_allowed(_audit_issue_allowed_fields(issue))
+        fields = [f for f in _audit_issue_allowed_fields(issue) if f]
+        executable = [f for f in fields if f.split(".", 1)[0] not in _LOCKED_CONTRACT_FIELDS]
+        locked = [f for f in fields if f.split(".", 1)[0] in _LOCKED_CONTRACT_FIELDS]
         if locked and not executable:
             issue["severity"] = "warning"
             issue["_downgraded_locked_only"] = True

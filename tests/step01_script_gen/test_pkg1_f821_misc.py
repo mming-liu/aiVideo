@@ -33,17 +33,3 @@ def test_build_verification_prompt_raises_contract_error_on_admission(monkeypatc
     with pytest.raises(PresentationContractError):
         cv.build_verification_prompt({})
 
-
-def test_kf_structural_violations_tolerates_named_layout_nodes():
-    """布局节点带 `name` 时不得崩溃（原先写入未定义的 `_roster`）."""
-    import step01_script_gen.main as m
-    shot = {"index": 1, "keyframes": [], "frame_layouts": {"ff": [{"name": "甲"}],
-                                                          "lf": [], "kfs": []}}
-    before = {"characters": [{"identifier": "甲"}], "frame_layouts": [{"name": "乙"}],
-              "shots": [shot], "hook": {"frame_layouts": [{"name": "丙"}]}}
-    after = {"characters": [{"identifier": "甲"}], "shots": [dict(shot)]}
-    plain_before = {"characters": [{"identifier": "甲"}], "shots": [dict(shot, frame_layouts={})]}
-    plain_after = {"characters": [{"identifier": "甲"}], "shots": [dict(shot, frame_layouts={})]}
-    got = m._kf_structural_violations(before, after, {}, set(), "")
-    ref = m._kf_structural_violations(plain_before, plain_after, {}, set(), "")
-    assert got == ref

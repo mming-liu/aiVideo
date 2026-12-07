@@ -1,243 +1,203 @@
 # -*- coding: utf-8 -*-
+"""Phase 1 按镜独立提交（Per-Shot Commit）与 3 项确定性同步核心单测."""
 from __future__ import annotations
 
-from step01_script_gen.main import _repair_acceptance_decision
-from step01_script_gen.quality_issues import Issue
+import copy
+import json
+
+from step01_script_gen.constraints.context import ConstraintContext
+from step01_script_gen.constraints.group_actor_continuity import GroupActorContinuityConstraint
+from step01_script_gen.orchestrator.repair_accept import evaluate_per_shot_commit
+from step01_script_gen.orchestrator.repair_round import (
+    _apply_repair_deterministic_syncs,
+    _repair_shot_warnings,
+)
 
 
-def _rec(code, shot_id="1", severity="visual_risk", **kw):
+def _shot(index: int, *, prompt: str = "中景，甲立于船头",
+          ff_pose: str = "站立", dur: float = 5.0,
+          bad_tag: str = "") -> dict:
     return {
-        "code": code,
-        "severity": severity,
-        "shot_id": shot_id,
-        "frame_id": kw.get("frame_id", ""),
-        "entity_id": kw.get("entity_id", ""),
-        "field_path": kw.get("field_path", ""),
+        "index": index,
+        "duration": dur,
+        "duration_sec": dur,
+        "narration_segment": f"第{index}镜台词。",
+        "subtitle": f"第{index}镜字幕。",
+        "scene": "江面",
+        "location": "画舫船头",
+        "main_subject": "甲",
+        "prompt": f"{prompt}{bad_tag}",
+        "ff_desc": "甲立于船头",
+        "lf_desc": "甲望向江面",
+        "motion_desc": f"0-{dur:g}秒：甲立于船头望向江面",
+        "keyframes": [],
+        "frame_layouts": {
+            "ff": [{"name": "甲", "on_screen": True, "position": "画中",
+                    "pose": ff_pose, "gaze_target": "画左", "props": []}],
+            "lf": [{"name": "甲", "on_screen": True, "position": "画中",
+                    "pose": "望向江面", "gaze_target": "画左", "props": []}],
+            "kfs": [],
+        },
+        "char_layout": [{"name": "甲", "position": "画中", "role": "主"}],
     }
 
 
-def test_acceptance_uses_structured_identity_and_accepts_real_reduction():
-    before = {"issues": [_rec("multi_person_staging"), _rec("person_boat_position")],
-              "checker_failed": False}
-    after = {"issues": [_rec("multi_person_staging")], "checker_failed": False}
-    decision = _repair_acceptance_decision(before, after, [], {"shots": []}, False)
-    assert decision["accepted"] is True
-    assert decision["resolved"] == 1
-    assert decision["new_blocking"] == 0
+def _collect_by_tags(script: dict) -> dict:
+    issues = []
+    shots_map = {}
+    for s in script.get("shots") or []:
+        sid = str(s["index"])
+        p = str(s.get("prompt") or "")
+        if "[BAD_A]" in p:
+            issues.append({
+                "code": "det_bad_a", "severity": "hard", "shot_id": sid,
+                "frame_id": "", "entity_id": "", "field_path": "prompt",
+                "message": "存在 BAD_A",
+            })
+            shots_map.setdefault(f"shot_{sid}", []).append("[det_bad_a] 存在 BAD_A")
+        if "[BAD_B]" in p:
+            issues.append({
+                "code": "det_bad_b", "severity": "hard", "shot_id": sid,
+                "frame_id": "", "entity_id": "", "field_path": "prompt",
+                "message": "存在 BAD_B",
+            })
+            shots_map.setdefault(f"shot_{sid}", []).append("[det_bad_b] 存在 BAD_B")
+        if "[NEW_HARD]" in p:
+            issues.append({
+                "code": "det_new_hard", "severity": "hard", "shot_id": sid,
+                "frame_id": "", "entity_id": "", "field_path": "prompt",
+                "message": "新增硬错 NEW_HARD",
+            })
+            shots_map.setdefault(f"shot_{sid}", []).append("[det_new_hard] 新增硬错")
+    return {"_has_hard": bool(issues), "shots": shots_map, "issues": issues}
 
 
-def test_acceptance_rejects_new_blocking_even_when_one_old_issue_resolved():
-    before = {"issues": [_rec("old_issue")], "checker_failed": False}
-    after = {"issues": [_rec("new_issue")], "checker_failed": False}
-    decision = _repair_acceptance_decision(before, after, [], {"shots": []}, False)
-    assert decision["accepted"] is False
-    assert decision["reason"] == "new_blocking"
-
-
-def test_acceptance_rejects_checker_failure():
-    before = {"issues": [_rec("old_issue")], "checker_failed": False}
-    after = {"issues": [], "checker_failed": True}
-    decision = _repair_acceptance_decision(before, after, [], {"shots": []}, False)
-    assert decision["accepted"] is False
-    assert decision["reason"] == "checker_failed"
-
-
-def test_acceptance_can_verify_audit_only_issue_by_evidence_disappearing():
-    script = {"shots": [{"index": 4, "prompt": "修复后的画面"}]}
-    issue = Issue(
-        code="model_audit_x",
-        severity="visual_risk",
-        message="bad",
-        shot_id="4",
-        field_path="prompt",
-        evidence="修复前的错误动作",
-    )
-    decision = _repair_acceptance_decision(
-        {"issues": [], "checker_failed": False},
-        {"issues": [], "checker_failed": False},
-        [issue],
-        script,
-        False,
-    )
-    assert decision["accepted"] is True
-    assert decision["audit_field_touched"] == 1
-
-
-def test_acceptance_rejects_unresolved_audit_only_issue():
-    script = {"shots": [{"index": 4, "prompt": "仍然保留修复前的错误动作"}]}
-    issue = Issue(
-        code="model_audit_x",
-        severity="visual_risk",
-        message="bad",
-        shot_id="4",
-        field_path="prompt",
-        evidence="修复前的错误动作",
-    )
-    decision = _repair_acceptance_decision(
-        {"issues": [], "checker_failed": False},
-        {"issues": [], "checker_failed": False},
-        [issue],
-        script,
-        False,
-    )
-    assert decision["accepted"] is False
-    assert decision["reason"] == "no_target_resolved"
-
-def test_postprocess_target_lost_rejects_round():
-    """G7（2026-11-14 裁决）：合并后目标已达成、后处理又改回 → 拒绝本轮."""
-    issue = Issue(code="model_audit_x", severity="visual_risk", message="bad",
-                  shot_id="1", field_path="prompt", evidence="修复前的错误动作")
-    before_script = {"shots": [{"index": 1, "prompt": "修复前的错误动作"}]}
-    merged = {"shots": [{"index": 1, "prompt": "已经改好了"}]}       # LLM 已修对
-    after = {"shots": [{"index": 1, "prompt": "修复前的错误动作"}]}  # 后处理改回
-    state = {"issues": [], "checker_failed": False}
-    decision = _repair_acceptance_decision(
-        state, state, [issue], after, False,
-        script_before=before_script, merged_script=merged)
-    assert decision["accepted"] is False
-    assert decision["reason"] == "postprocess_target_lost"
-    assert decision["postprocess_target_lost"]
-
-
-def test_postprocess_target_kept_still_accepts():
-    """G7：合并后与后处理后目标都达成 → 不误拒."""
-    issue = Issue(code="model_audit_x", severity="visual_risk", message="bad",
-                  shot_id="1", field_path="prompt", evidence="修复前的错误动作")
-    before_script = {"shots": [{"index": 1, "prompt": "修复前的错误动作"}]}
-    merged = {"shots": [{"index": 1, "prompt": "已经改好了"}]}
-    after = {"shots": [{"index": 1, "prompt": "已经改好了，等价派生"}]}
-    state = {"issues": [], "checker_failed": False}
-    decision = _repair_acceptance_decision(
-        state, state, [issue], after, False,
-        script_before=before_script, merged_script=merged)
-    assert decision["accepted"] is True
-    assert decision["postprocess_target_lost"] == []
-
-
-# ---------------- v6.87：锁定字段闸门与「非目标改动」分开命名
-
-def test_locked_by_llm_and_non_target_are_separate_gates():
-    """两者是不同的闸门，reason 必须能区分（v6.87）.
-
-    v6.83 起两者被并在同一个列表里、统一报 `non_target_changed`，于是日志永远
-    指不清是哪一道拦下的——2026-09-21 三次运行都是这个 reason，只能靠事后复现定位。
+def test_per_shot_commit_keeps_good_shot_when_sibling_introduces_new_blocking():
+    """核心用例：shot 1 blocking 减少（2->0, new=0）且 shot 2 新增阻塞（1->2, new=1）
+    -> 独立接收 shot 1，仅回退 shot 2（彻底废除整轮全撤）.
     """
-    before = {"issues": [_rec("multi_person_staging")], "checker_failed": False}
-    after = {"issues": [], "checker_failed": False}
+    before = {"shots": [
+        _shot(1, bad_tag="[BAD_A][BAD_B]"),
+        _shot(2, bad_tag="[BAD_A]"),
+    ]}
+    after = copy.deepcopy(before)
+    after["shots"][0]["prompt"] = "中景，甲立于船头（已修好）"
+    after["shots"][1]["prompt"] = "中景，甲立于船头[NEW_HARD]"
 
-    d = _repair_acceptance_decision(
-        before, after, [], {"shots": []}, False,
-        non_target_changed=["shot 7.prompt"], locked_by_llm_changed=[])
-    assert d["reason"] == "non_target_changed" and not d["accepted"]
-
-    d = _repair_acceptance_decision(
-        before, after, [], {"shots": []}, False,
-        non_target_changed=[], locked_by_llm_changed=["shot 4.subtitle: 'a' -> 'b'"])
-    assert d["reason"] == "locked_field_changed", "LLM 改锁定字段必须单独命名"
-    assert not d["accepted"]
-    assert d["locked_by_llm_changed"] == ["shot 4.subtitle: 'a' -> 'b'"]
-
-
-def test_shot_field_diff_pinpoints_fields_and_ignores_derived():
-    """字段级诊断：说出**哪个字段**变了，且不把派生字段 `timecode` 算进去.
-
-    2026-09-22 20:54 实测回退日志只有镜头号：`非目标镜头被改动 3 处: [12, 12.333, 18]`
-    ——要定位是哪个字段被动过，只能重新复现一次运行（且未必复现）。
-    """
-    from step01_script_gen.main import _shot_field_diff
-
-    b = {"shots": [{"index": 12, "prompt": "旧", "duration_sec": 5.0,
-                    "timecode": {"start": 0.0}}], "hook": None}
-    a = {"shots": [{"index": 12, "prompt": "新", "duration_sec": 5.0,
-                    "timecode": {"start": 9.0}}], "hook": None}
-    assert _shot_field_diff(b, a) == ["12.prompt"], "timecode 是派生字段，不该报"
-
-    # 新增/删除的镜头也要报出来
-    a2 = {"shots": [], "hook": None}
-    assert any("新增/删除" in x for x in _shot_field_diff(b, a2))
-
-
-def test_locked_signature_diff_reports_the_changed_field():
-    """`locked_changed` 的**字段级**诊断（v6.94）.
-
-    该闸门是第九次重跑后修复轮**唯一**的绑定闸门，而它只有布尔——从不说变了什么、
-    也不看本轮授权了什么。先拿到字段名再决定修法，不猜根因。
-    """
-    from step01_script_gen.main import _locked_repair_signature, _locked_signature_diff
-
-    def _mk(narr, dur):
-        return {"shots": [{"index": 1, "narration_segment": narr, "subtitle": narr,
-                           "duration_sec": dur, "scene": "船头", "location": "船头",
-                           "variation_type": "中景"}], "hook": None}
-
-    before = _locked_repair_signature(_mk("原始台词", 5.0))
-    after = _locked_repair_signature(_mk("被改过的台词", 5.0))
-    diff = _locked_signature_diff(before, after)
-    assert any("narration_segment" in x for x in diff), diff
-    assert any("subtitle" in x for x in diff), diff
-    assert not any("duration_sec" in x for x in diff), "未变的字段不得报"
-
-    assert _locked_signature_diff(before, before) == []
-
-
-# ===========================================================================
-# v6.102（第十六次修复项 #1）：audit 判据必须是「**本轮新**解决」
-#
-# 第十五次实测：第 2/3 轮 `before/after/resolved` **完全相同**（`resolved=0`），
-# 却都通过验收——靠的是 `audit_resolved=2`，而这个数幂等：`_audit_issue_resolved`
-# 问的是「evidence 现在还在不在稿子里」，第 1 轮清掉后**永远为真**。
-# 于是同一批 4 镜被反复改写两次、白烧 2 次 LLM 调用，没有任何可测量的收益。
-# ===========================================================================
-
-def test_stale_audit_resolution_does_not_count_twice():
-    from step01_script_gen.main import (
-        _audit_issue_newly_resolved, _audit_issue_resolved,
+    dec = evaluate_per_shot_commit(
+        before, after, ["shot_1", "shot_2"],
+        collect_fn=_collect_by_tags,
     )
-    from step01_script_gen.quality_issues import Issue
-
-    issue = Issue(code="model_audit_x", severity="visual_risk", message="bad",
-                  shot_id="1", field_path="prompt", evidence="修复前的错误动作")
-    resolved = {"shots": [{"index": 1, "prompt": "已经改好了"}]}
-    unresolved = {"shots": [{"index": 1, "prompt": "修复前的错误动作"}]}
-
-    # 幂等口径：对同一份稿子问几次都是「已解决」
-    assert _audit_issue_resolved(resolved, issue) is True
-    assert _audit_issue_resolved(resolved, issue) is True
-    # 新解决口径
-    assert _audit_issue_newly_resolved(resolved, resolved, issue) is False, \
-        "基线里已经解决 → 不算本轮功绩"
-    assert _audit_issue_newly_resolved(unresolved, unresolved, issue) is False, \
-        "模型没动 → 不算解决"
-    assert _audit_issue_newly_resolved(resolved, unresolved, issue) is True, \
-        "基线里还在、本轮消失 → 才算新解决"
+    assert dec["accepted"] is True
+    assert dec["reason"] == "partial_accept"
+    assert dec["accepted_targets"] == ["shot_1"]
+    assert dec["rejected_targets"] == ["shot_2"]
+    assert dec["resolved_count"] == 2
+    assert dec["script"]["shots"][0]["prompt"] == "中景，甲立于船头（已修好）"
+    assert dec["script"]["shots"][1]["prompt"] == before["shots"][1]["prompt"]
 
 
-def test_decision_without_new_resolution_is_rejected():
-    """`resolved=0` 且「新解决」为 0 → 不接受（空转轮不得留下无收益的改写）."""
-    from step01_script_gen.main import _repair_acceptance_decision
+def test_per_shot_commit_handles_audit_only_and_no_net_reduction():
+    """纯模型审计目标（before=0）修改且 0 新增通过；未净减少（1->1）仅回退该镜."""
+    before = {"shots": [_shot(1), _shot(2, bad_tag="[BAD_A]")]}
+    after = copy.deepcopy(before)
+    after["shots"][0]["prompt"] = "中景，甲正身立于船头"
+    after["shots"][1]["prompt"] = "中景，甲微侧立于船头[BAD_A]"
 
-    before = {"issues": [_rec("multi_person_staging")], "checker_failed": False}
-    decision = _repair_acceptance_decision(before, before, [], {"shots": []}, False)
-    assert decision["accepted"] is False
-    assert decision["reason"] == "no_target_resolved"
+    dec = evaluate_per_shot_commit(
+        before, after, ["shot_1", "shot_2"],
+        collect_fn=_collect_by_tags,
+    )
+    assert dec["accepted"] is True
+    assert dec["accepted_targets"] == ["shot_1"]
+    assert dec["rejected_targets"] == ["shot_2"]
+    assert dec["per_shot"]["shot_1"]["reason"] == "audit_target_clean"
+    assert dec["per_shot"]["shot_2"]["reason"] == "no_net_reduction"
 
 
-def test_already_resolved_audit_issue_does_not_carry_a_round():
-    """端到端：基线里就已消失的 audit evidence **不得**再算本轮功绩（v6.102 #1）.
-
-    修法前（幂等口径）：`audit_resolved=1` → 接受条件里 `audit_resolved > 0` 成立
-    → 空转轮通过。修法后：`audit_resolved=0` → `no_target_resolved` → 拒绝。
+def test_three_deterministic_syncs_and_no_group_actor_in_repair_loop():
+    """修复轮仅做 3 项确定性同步（duration/char_layout/role_anchor 散发失物清洗），
+    不跑 group_actor_continuity 猜测型重写.
     """
-    from step01_script_gen.main import _repair_acceptance_decision
-    from step01_script_gen.quality_issues import Issue
+    shot1 = _shot(1, dur=6.0)
+    shot1["prompt"] = "[甲: 瓜子脸，高挽云鬓，斜插步摇，青衣] 甲披头散发转身。群演哄笑"
+    shot1["ff_desc"] = "甲披头散发站在船头，群演们哄笑"
+    shot1["frame_layouts"]["ff"] = [
+        {"name": "甲", "on_screen": True, "position": "画右",
+         "pose": "散发立姿", "gaze_target": "画左", "props": []},
+    ]
+    shot1["char_layout"] = []
+    script = {
+        "shots": [shot1],
+        "characters": [{"identifier": "甲", "static_features": "瓜子脸，高挽云鬓，斜插步摇，青衣"}],
+        "hook": None,
+    }
 
-    issue = Issue(code="model_audit_x", severity="visual_risk", message="bad",
-                  shot_id="1", field_path="prompt", evidence="修复前的错误动作")
-    clean = {"shots": [{"index": 1, "prompt": "已经改好了"}]}     # evidence 早就不在了
-    state = {"issues": [], "checker_failed": False}
+    _apply_repair_deterministic_syncs(script, changed_tids={"shot_1"})
 
-    decision = _repair_acceptance_decision(state, state, [issue], clean, False,
-                                           script_before=clean)
-    assert decision["audit_field_touched"] == 0, "陈旧计数不得算成本轮功绩"
-    assert decision["accepted"] is False
-    assert decision["reason"] == "no_target_resolved"
+    # 1. duration / duration_sec + timecode 同步
+    assert script["shots"][0]["duration"] == 6.0
+    assert script["shots"][0]["duration_sec"] == 6.0
+    assert script["shots"][0]["timecode"] == {"start": 0.0, "end": 6.0}
+    # 2. char_layout 从 frame_layouts 派生更新 position
+    assert script["shots"][0]["char_layout"][0]["position"] == "画右"
+    # 3. role_anchor 清洗散发状态下的发饰前缀词（保留青衣/脸型）
+    assert "云鬓" not in script["shots"][0]["prompt"]
+    assert "步摇" not in script["shots"][0]["prompt"]
+    assert "青衣" in script["shots"][0]["prompt"]
+    # group_actor_continuity 退出修复轮：不得在 is_in_repair_loop=True 时补入群体条目
+    ctx = ConstraintContext.from_script(script, is_in_repair_loop=True)
+    repairs = GroupActorContinuityConstraint().apply(ctx)
+    assert repairs == []
+    assert [e["name"] for e in script["shots"][0]["frame_layouts"]["ff"]] == ["甲"]
+
+    # 且修复后的镜头在 finalize(repair_shot_indices={1}) 时同样受保护不被重建
+    ctx_final = ConstraintContext.from_script(script, is_final_pass=True, repair_shot_indices={1})
+    assert GroupActorContinuityConstraint().apply(ctx_final) == []
+
+
+def test_repair_shot_warnings_per_shot_commit_end_to_end(monkeypatch):
+    """端到端 _repair_shot_warnings：1 镜修好、2 镜引入新阻塞 → 返回保留 1 镜修改并仅回退 2 镜."""
+    import step01_script_gen.main as m
+
+    s1 = _shot(1, bad_tag="[BAD_A]")
+    s2 = _shot(2, bad_tag="[BAD_A]")
+    base = {"shots": [s1, s2], "hook": None, "fps": 24, "total_duration": 10.0}
+
+    rep1 = copy.deepcopy(s1)
+    rep1["prompt"] = "中景，甲立于船头（修复完成）"
+    rep2 = copy.deepcopy(s2)
+    rep2["prompt"] = "中景，甲立于船头[NEW_HARD]"
+
+    class _Resp:
+        success = True
+        error = ""
+        truncated = False
+        usage = {"output_tokens": 100, "reasoning_tokens": 20, "total_tokens": 200}
+        text = json.dumps({
+            "shot_replacements": [
+                {"shot_id": "1", "shot": rep1},
+                {"shot_id": "2", "shot": rep2},
+            ],
+            "hook_replacement": None,
+        }, ensure_ascii=False)
+
+    class _Svc:
+        def generate(self, req):
+            return _Resp()
+
+    monkeypatch.setattr(m, "create_service", lambda *a, **k: _Svc())
+    monkeypatch.setattr(m, "_collect_repair_warnings", lambda s, nt="": _collect_by_tags(s))
+    monkeypatch.setattr(m, "resolve_model_prompt_profile", lambda *a, **k: ("", "SYS"))
+
+    diag = []
+    eff = {}
+    out = _repair_shot_warnings(
+        base, "", max_rounds=1, repair_diag=diag, effect_state=eff,
+    )
+    assert out["shots"][0]["prompt"] == "中景，甲立于船头（修复完成）"
+    assert out["shots"][1]["prompt"] == s2["prompt"]
+    assert eff["repaired_shot_indices"] == {1}
+    tx = [d for d in diag if d.get("kind") == "per_shot_commit"]
+    assert tx and tx[0]["accepted_targets"] == ["shot_1"]
+    assert tx[0]["rejected_targets"] == ["shot_2"]
