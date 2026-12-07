@@ -63,6 +63,37 @@ def _check_fps_consistency(script: dict) -> None:
 # 2. 文本生成
 # ============================================================================
 
+def _handoff_generation_block() -> str:
+    """前章交接事实块（注入**生成提示词**；无前章/不可读时返回空串）.
+
+    `chapter_handoff.handoff_prompt_block` 的定位一直是"生成提示词中的只读前章事实块"，
+    但旧接线只把它接进了规划提示词——生成端看不到"谁已死、哪些道具已失落"，第 2 章于是
+    把上一章已死角色作为活人放进 frame_layouts（审计 DEAD_CHARACTER_ON_SCREEN /
+    DECEASED_AS_LIVE 反复 BLOCK）。这里按同一份交接事实补齐生成端只读约束。
+    """
+    try:
+        from step01_script_gen.chapter_handoff import (
+            handoff_prompt_block, load_prior_handoff)
+        info = load_prior_handoff(_mrt.CHAPTER_DIR)
+    except Exception as _degrade_exc:                                  # noqa: BLE001
+        from shared.degrade import note_degraded as _note_degraded
+        _note_degraded("step01_script_gen/orchestrator/generation.py:_handoff_generation_block",
+                       _degrade_exc)
+        return ""
+    if not isinstance(info, dict) or info.get("status") != "loaded":
+        return ""
+    handoff = info.get("handoff")
+    if not isinstance(handoff, dict):
+        return ""
+    try:
+        return handoff_prompt_block(handoff)
+    except Exception as _degrade_exc:                                  # noqa: BLE001
+        from shared.degrade import note_degraded as _note_degraded
+        _note_degraded("step01_script_gen/orchestrator/generation.py:handoff_prompt_block",
+                       _degrade_exc)
+        return ""
+
+
 def gen_spy_script(novel_text: str, bank=None, objects_bank=None,
                    outline: dict | None = None,
                    temperature: float = 0.2,
@@ -127,6 +158,10 @@ def gen_spy_script(novel_text: str, bank=None, objects_bank=None,
         _main_builder(novel_text, bank, objects_bank, outline_anchor,
                       prop_anchor_block=prop_anchor_block),
         contract_block)
+    # 前章交接只读事实块（已故角色/失落道具/章末场景）——跨章生成不得与之矛盾。
+    _handoff_block = _handoff_generation_block()
+    if _handoff_block:
+        prompt = prompt + "\n" + _handoff_block
     _mrt._metrics_inc("calls.script_generation")
     service = _mrt.create_service()
     req = _mrt.TextGenerationRequest(
