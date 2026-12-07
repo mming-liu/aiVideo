@@ -264,8 +264,9 @@ def _bind_plan_id(script, plan):
 def test_duplicate_carrier_with_full_coverage_is_pruned_not_duplicated():
     """复现第 2 章形态：N1 已在镜头 1 完整覆盖，镜头 2 重复声明节拍 1 但无文本.
 
-    给镜头 2 再补一条 [0,len] 会与镜头 1 的窗口重叠（coverage_overlap），
-    正确的一致化是撤下镜头 2 的重复旁白节拍声明（节拍仍由镜头 1 承载）。
+    2026-12-07 语义修正：**只承接节拍、没有播出文本**的镜不需要开口窗口（声音在
+    镜头 1 开口），门禁不再报 `speech_window_missing`；一致性归一（撤下重复节拍）
+    仍由 fill 入口完成，避免 plan_refs 重复声明堆在后续消费者里。
     """
     plan = {
         "shot_beats": ["节拍：交代门前竿子｜载体：旁白1",
@@ -287,8 +288,7 @@ def test_duplicate_carrier_with_full_coverage_is_pruned_not_duplicated():
     script = _script(plan, covered, duplicate)
     _bind_plan_id(script, plan)
     _execution, before = se.gate_problems(script)
-    assert any(p["code"] == "speech_window_missing"
-               and p.get("shot_index") == 2 for p in se.rejects(before)), before
+    assert not se.rejects(before), before      # 承接镜不需要窗口
 
     changes = se.fill_missing_narration_windows(script)
     assert changes == [{"action": "prune_plan_ref", "shot_index": 2,

@@ -1473,8 +1473,16 @@ def resolve_speech_execution(script: dict, *, plan: dict | None = None) -> dict:
     for index, shot in _shot_map(script).items():
         block = shot_blocks.get(index) or {"windows": []}
         carried = _carried_refs(shot, plan) if declared else []
+        # 2026-12-07：**承接镜不需要开口窗口**。允许多镜共同承载同一节拍（连续动作），
+        # 声音只在其中真正念出该文本的镜开口；只声明了节拍、narration_segment 为空的
+        # 承接镜若也被要求窗口，就会把合法稿判成 `speech_window_missing` 整章 BLOCK
+        # （第 2 章实跑：shot4 只承接 beat3、shot12 只承接 beat10，声音已在 shot3/shot11）。
+        # 若整条声音在任何镜都没有窗口，规则③（逐声音覆盖）仍会报出，不会漏判。
+        segment = str(shot.get("narration_segment") or "").strip()
         for ref in carried:
             if not any(w["voice_ref"] == ref for w in block["windows"]):
+                if not segment:
+                    continue
                 problems.append(_rec(
                     "speech_window_missing", "shots[%s].speech.windows" % (index,),
                     "镜头 %s 承载声音 %s，但没有声明它的开口区间" % (index, ref),
