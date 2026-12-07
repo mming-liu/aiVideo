@@ -68,6 +68,72 @@ def _target_name(shot: dict, is_hook: bool, idx) -> str:
     return "shot_%s" % shot.get("index", idx)
 
 
+# ---------------------------------------------------------------------------
+# §P3 第 7 行（2026-12-07）：**本轮授权修复登记过效果的帧，整帧不动**
+#
+# 缺陷（第 2 章 `20261207T081801-14576` shot_4）：审计报「prompt 写三人围桌，
+# `frame_layouts.ff` 只有安立桐」→ 模型把冯西辉/张十三/刘旭补进 ff（授权通过、
+# 合并后签名 `安立桐|冯西辉|张十三|刘旭`，**blocking 的诉求已经满足**）→ 本约束
+# 因为 `ff_desc` 里出现群体别名「小厮」，又把「小厮」补进同一帧 → 该帧 digest
+# 与合并后不一致 → `repair_effects` 判 `postprocess_effect_reverted`（已授权效果
+# 被抵消）→ 不计 resolved、整轮回退、BLOCK。
+#
+# 判据：`repair_effects` 在本帧**登记过授权增删效果**（`has_effect`）⇒ 这帧的
+# 在场条目是**模型按审计诉求刚改过的**，本约束不得再按描述文本重排它。
+# 这是「不放松验收」的方向：修的是 writer 不打架，不是让验收忽略差异——
+# 本约束不再动该帧，digest 自然保持 `merged_digest`，撤销记录也就不会产生。
+# 只按帧生效：非目标帧、无效果记录的帧、合法群体补齐全部照旧。
+# ---------------------------------------------------------------------------
+
+def _frame_locators(frame_key: str, kf_index: int | None = None) -> set[str]:
+    """同一帧在效果账本里可能的坐标写法（授权原坐标 / 候选映射后坐标）."""
+    if kf_index is not None:
+        return {f"frame_layouts.kfs[{kf_index}]"}
+    return {f"frame_layouts.{frame_key}"}
+
+
+def _repair_touched_frame(ctx, shot: dict, is_hook: bool, idx,
+                          frame_key: str, kf_index: int | None = None) -> bool:
+    """该帧是否属于**本轮授权修复**（是则本约束整帧跳过）.
+
+    两路判据，缺一不成立（两路都为假 ⇒ 行为与改造前逐字一致）：
+
+    ① **授权面**（与 `identity_unification._protected` 同范式）：该帧路径在本轮
+       授权目标内。整面授权 `frame_layouts` 时前缀语义覆盖全部帧——那时模型本就
+       可以改任意帧，后处理不该再按描述重排；
+    ② **效果账本**：`repair_effects` 在该帧登记过授权增删（含候选映射后的坐标
+       `frame_locator` 与映射前原坐标 `source_frame_locator`）。这一路覆盖
+       「授权路径写法与帧坐标不同形」的情形。
+    """
+    locators = _frame_locators(frame_key, kf_index)
+    shot_index = None if is_hook else shot.get("index", idx)
+
+    fn = getattr(ctx, "is_repair_protected", None)
+    if callable(fn):
+        for locator in locators:
+            try:
+                if fn(shot_index, locator):
+                    return True
+            except Exception:                        # noqa: BLE001 - 判据失效不等于放行
+                continue
+
+    view = get_repair_effects(ctx)
+    if view is None:
+        return False
+    names = {_target_name(shot, is_hook, idx), str(shot_index)}
+    for effect in view.effects or ():
+        if not isinstance(effect, dict):
+            continue
+        if str(effect.get("shot_id")) not in names:
+            continue
+        # `source_frame_locator` 是映射前的原坐标（见 build_layout_effects）
+        effect_locs = {str(effect.get("frame_locator") or ""),
+                       str(effect.get("source_frame_locator") or "")}
+        if effect_locs & locators:
+            return True
+    return False
+
+
 def _must_not_rebuild(ctx, shot: dict, is_hook: bool, idx, locator: str,
                       entry_name: str) -> bool:
     """该条目是否因「本轮已授权删除且**关系明确是同一实体**」而不得重建."""
@@ -211,6 +277,8 @@ class GroupActorContinuityConstraint(Constraint):
                 spec = layouts.get(frame_key)
                 if not isinstance(spec, list):
                     continue
+                if _repair_touched_frame(ctx, shot, is_hook, idx, frame_key):
+                    continue
                 text = str(shot.get(field) or "")
                 if not any(alias in text for alias in aliases):
                     continue
@@ -264,6 +332,8 @@ class GroupActorContinuityConstraint(Constraint):
                 continue
             for i, spec in enumerate(kf_specs):
                 if not isinstance(spec, list):
+                    continue
+                if _repair_touched_frame(ctx, shot, is_hook, idx, "kfs", i):
                     continue
                 text = str(kfs[i].get("desc") or "") if i < len(kfs) and isinstance(kfs[i], dict) else ""
                 if not any(alias in text for alias in aliases):
