@@ -34,7 +34,9 @@ _DEPRECATED_PLAN_MODES = frozenset({PLAN_MODE_LEGACY, PLAN_MODE_LIGHTWEIGHT})
 CONTRACT_VERSION = "lightweight_outline.v1"
 #: 逻辑请求上限：首答 + 最多一次定点声音修订（2026-11-23 主线计划 S04）。非法回答也消耗这次
 #: 修订机会，不暗中重答；底层传输重试由 provider 另计，不占这里的次数。
-MAX_ATTEMPTS = 3   # 含首答；容许「首答 → 声音微调 → 整稿重生成」或「首答 → 两次整稿重生成」
+MAX_ATTEMPTS = 4   # 含首答；容许「首答 → 声音微调 → 整稿重生成」或「首答 → 两次整稿重生成」
+# Phase 2（2026-12-07）：3 → 4。单次轻量大纲约 45s，旧「生成 + 内容核验 + 修复」链
+# 约 280s；多给一次整稿重生成，避免偶发一处标注错误就把整章卡在计划层。
 
 #: 残余问题分账（不是"小说不可满足"的判定）：同一问题码只属于一类。
 RESIDUAL_CLASSES = ("budget", "structure", "source", "attribution", "claim_pending", "protocol")
@@ -146,9 +148,11 @@ LIGHTWEIGHT_SCHEMA = {
 LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计划**（只做内容取舍，编号由代码生成）
 
 ## 要给出的内容
-1. `events`：本章主要事件，**按时间顺序**（建议 3–8 个；条数只是参考，按内容自然决定，
-   多一两个或少一个不会拒收）。每个事件写 `summary`（一句话）和 `beats`
+1. `events`：本章主要事件，**按时间顺序**（建议 3–8 个：太少推进不足，太多会稀释节奏；
+   按内容自然决定）。每个事件写 `summary`（一句话）和 `beats`
    （该事件的节拍，按发生顺序；每条节拍是一个叙事单元，不是一个镜头）。
+   **节拍总量建议 12–22 条**：每条约 4–8 秒成镜，章节正片只有 {band_min:g}–{band_max:g} 秒；
+   节拍堆太多会让成片时长爆预算、被迫大量删减，宁少不过。
 2. 每条节拍：
    - `text`：画面上**可观察**的人物动作、姿态、道具与环境（可演，不写心理概括）；
    - `purpose`：这条节拍让观众知道什么；
@@ -178,14 +182,18 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
    - `event` / `beat`：由哪个事件的第几条节拍承载（都从 1 开始数）；
    - `carrier`：`voice` = 由该节拍的声音说出来（该节拍必须有声音）；`visual` = 由该节拍的
      画面演出来。`carrier="voice"` 的事实总数控制在 ≤ 8 条，其余用 `carrier="visual"`
-     （防止声音条数全部绑死超过上限）。
+     （防止声音条数全部绑死超过上限）。**一致性**：`carrier="voice"` 的事实，其
+     event/beat 指向的节拍必须真的有声音；`carrier="visual"` 必须落在画面上可演的节拍。
+     每条事实给一个主 `carrier` 即可（只有确实由多个既有节拍共同承载时才用 `carriers`），
+     不得漏掉任何一条事实的承载。
 4. `climax`、`end_hook`、`emotional_arc`、`characters`（出场角色）、`omittable`（可省略的内容）。
 
 ## 总时长（硬约束，代码会逐句估时核算）
 正片 {band_min:g}–{band_max:g} 秒。**硬门**：单条声音必须能在 {cap:g} 秒内说完、
 全章发声合计不得超出合法总时长上限（代码按逐句估时核算）。
-声音条数、总汉字数是**策略建议**（参考 {lines} 条 / {han} 字，超出不拒收；
-每条建议不超过 {line_han} 个汉字），声音目标 55–{target} 秒。交稿前逐句计数，为画面和停顿留时。
+声音条数/总汉字数是**策略建议**：参考 ≤{lines} 条、≤{han} 字，单条建议 ≤{line_han} 字
+（超标不拒收，但会挤占画面与停顿），声音目标 55–{target} 秒。交稿前逐句计数，
+为画面和停顿留时。
 只选推动剧情、画面演不出来的话；能用画面演的不要再配旁白，不要把整段原文都放进声音。
 
 ## 原文
@@ -1266,7 +1274,16 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         if _kind == "ok":
             break
         if _action == ACTION_REGENERATE and _action_kind == ACTION_VOICE_REPAIR and _plan is None:
-            break   # 声音修订应答本身不成立（协议拒收）：这一次修订机会已用尽，链终止，不再重生成
+            # 声音修订应答本身不成立（协议拒收/无可应用修订）：Phase 2 起不再一次
+            # 拒收就终止——只要还有尝试额度，就退回整稿重生成，并把拒绝原因喂给下一版
+            # （"拆除制造内耗的防御层"：一次协议小错不该把整章卡死在计划层）。
+            # 模型**显式声明**不可修（DeclaredUnfixable）是内容结论，仍按原设计终止。
+            if _n >= MAX_ATTEMPTS or _declared:
+                break
+            _regen_feedback = _build_regen_feedback(_last_problems)
+            original, scope, _base_codes, _first_ids = None, None, set(), None
+            _voice_done = _declared = False
+            continue
         if _action == ACTION_REGENERATE:
             if _n >= MAX_ATTEMPTS:
                 if remaining and remaining.get("blocked"):

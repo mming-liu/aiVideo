@@ -88,3 +88,57 @@ def test_cache_read_strips_retired_verification_records(tmp_path):
     assert got is not None
     assert "plan_verification" not in got
     assert "verification_rejected" not in got
+
+
+def test_off_menu_edit_is_dropped_but_legal_edits_still_apply():
+    """Phase 2 逐条独立接收：越界修订只丢那一条，合法修订照常生效（不再整份作废）."""
+    from test_lightweight_plan import _long_n1_case
+    kept, _line, source, answer = _long_n1_case()
+    ctx = vr.prepare(answer, source)
+    assert ctx is not None
+    (row,) = [r for r in ctx["rows"] if r["editable"]]
+    out = vr.apply(answer, ctx, {"edits": [
+        {"id": row["id"], "text": kept},                  # 合法（来自本行候选表）
+        {"id": "D1", "text": "越界改写"},                  # 锁定条目：逐条丢弃
+        {"id": "D99", "text": "不存在的编号"},             # 未知编号：逐条丢弃
+    ], "unfixable": []})
+    texts = [b.get("voice_text") for e in out["events"] for b in e["beats"]]
+    assert kept in texts, "合法修订必须生效"
+    assert "越界改写" not in texts and "不存在的编号" not in texts
+
+
+def test_all_invalid_edits_are_rejected_with_a_reason():
+    """全部越界 ⇒ 整份不可用（报错原因是可执行的），由调用方退回整稿重生成."""
+    from test_lightweight_plan import _long_n1_case
+    _kept, _line, source, answer = _long_n1_case()
+    ctx = vr.prepare(answer, source)
+    assert ctx is not None
+    with pytest.raises(ValueError, match="没有一条修订可用"):
+        vr.apply(answer, ctx, {"edits": [{"id": "D1", "text": "越界改写"}],
+                               "unfixable": []})
+
+
+def test_voice_menu_never_offers_clause_ending_options():
+    """菜单候选与计划层硬门②同一判据：绝不以「，、；：」收尾.
+
+    否则模型照菜单选中「…，」后，规划层按「半句截断」拒收——菜单与硬门互相矛盾
+    （第 1 章实跑：声音修订因此作废）。
+    """
+    narrative = ("甲站在渡口，望着水面上慢慢散开的雾气，心里想着远方的亲人，"
+                 "久久没有说话，直到天色完全暗了下来，河面上只剩下一只小船缓缓驶过，"
+                 "岸边柳树的影子随着晚风来回摇晃，远处的灯火一盏一盏亮了起来。")
+    novel = "黄昏时分，" + narrative + "\n"
+    answer = {
+        "characters": ["甲"], "emotional_arc": "平静", "climax": "夜里",
+        "end_hook": "离开", "omittable": [], "facts": [],
+        "events": [{"summary": "渡口", "beats": [
+            {"text": "甲站在渡口发呆", "purpose": "交代环境", "source": narrative,
+             "voice_kind": "narration", "voice_text": narrative, "speaker": ""}]}],
+    }
+    (row,) = vr.voices(answer)
+    ranked, pool, _notes = vr._option_records(row, novel, vr.single_shot_sec(), ["甲"])
+    menu = vr._menu_records(row, ranked, pool, trim=True)
+    assert pool and menu
+    bad = [t for t in [c["text"] for c in pool] + menu
+           if t and t[-1] in "，、；：,;:"] 
+    assert not bad, bad[:3]

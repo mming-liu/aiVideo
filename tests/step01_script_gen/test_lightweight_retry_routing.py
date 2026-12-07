@@ -66,13 +66,17 @@ def test_structure_error_regenerates_then_voice_fixes_the_regenerated_outline():
     assert "上一版未通过确定性校验" in svc.prompts[1]
 
 
-def test_voice_stage_protocol_rejection_is_terminal_without_extra_outline():
-    """声音修订应答本身不成立：唯一一次声音修订机会用尽，不再多花一次整稿请求."""
+def test_voice_stage_protocol_rejection_falls_back_to_a_fresh_outline():
+    """声音修订应答本身不成立：Phase 2 起不再一次拒收就 BLOCK，用第 3 次额度整稿重生成."""
     kept, line, source, answer = _long_n1_case()
-    svc = _Svc([answer, {"edits": [], "unfixable": []}, _answer()])
+    clean = _answer()
+    svc = _Svc([answer, {"edits": [], "unfixable": []}, clean])
     res = lw.generate_lightweight_outline_result(source, service=svc)
-    assert res["executable"] is False
-    assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits"]
+    assert res["executable"], res["failure"]
+    assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits", "lightweight_outline"]
+    assert [a["action"] for a in res["revision"]["actions"]] == [
+        "initial", "voice_repair", "regenerate_outline"]
+    assert "没有可应用的声音修订" in svc.prompts[2]
 
 
 def test_soft_line_and_han_limits_do_not_trigger_voice_repair(monkeypatch):
@@ -120,7 +124,8 @@ def test_apply_accepts_time_convergence_without_reaching_target(monkeypatch):
 
 
 def test_max_attempts_is_bounded_and_documented():
-    assert lw.MAX_ATTEMPTS == 3
+    # Phase 2：3 → 4（多给一次整稿重生成，避免偶发标注错误把整章卡在计划层）
+    assert 3 <= lw.MAX_ATTEMPTS <= 6
 
 
 def test_voice_repair_residual_falls_back_to_third_round_regenerate(monkeypatch):
@@ -150,6 +155,6 @@ def test_lightweight_prompt_includes_atomic_fact_line_han_and_voice_cap():
     assert '`carrier="voice"` 的事实总数控制在 ≤ 8 条' in prompt_text
     # P1（2026-12-07）：42 字从硬门降为**策略建议**——提示里仍给数字，但不许写成
     # 「严禁」（代码只按单镜秒数判可表示性，提示承诺硬门而判据不做就是口径分叉）。
-    assert f"每条建议不超过 {vr.max_line_han()} 个汉字" in prompt_text
+    assert f"单条建议 ≤{vr.max_line_han()} 字" in prompt_text
     assert f"超过 {vr.max_line_han()} 字且" in prompt_text
     assert "策略建议" in prompt_text

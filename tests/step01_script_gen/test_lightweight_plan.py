@@ -197,18 +197,19 @@ def test_only_long_voice_is_replaced_in_the_single_revision():
     check_plan_before_generation(res["plan"], novel_text=source)
 
 
-def test_whole_answer_redraw_uses_up_the_only_revision(tmp_path):
-    """整稿重答是非法修订：消耗唯一一次修订机会，不再请求，基线保持、不写缓存."""
+def test_whole_answer_redraw_falls_back_to_a_fresh_outline(tmp_path):
+    """整稿重答是非法修订：不再一次拒收就终止，而用第 3 次额度整稿重生成并放行."""
     kept, line, source, answer = _long_n1_case()
-    svc = _Svc([answer, _answer()])
+    clean = _answer()
+    svc = _Svc([answer, clean, clean])
     res = lw.generate_lightweight_outline_result(source, service=svc, cache_path=tmp_path / "c")
-    assert not res["executable"]
-    assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits"]
-    assert res["acceptance"]["codes"] == ["lightweight_voice_edit_rejected"]
-    assert res["acceptance"]["residual"] == {"protocol": ["lightweight_voice_edit_rejected"]}
-    assert not (tmp_path / lw.CACHE_FILE_NAME).exists()
-    baseline, _ = lw.build_plan(answer, source)
-    assert res["plan"]["narration_lines"] == baseline["narration_lines"]
+    assert res["executable"], res["failure"]
+    assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits", "lightweight_outline"]
+    assert [a["action"] for a in res["revision"]["actions"]] == [
+        "initial", "voice_repair", "regenerate_outline"]
+    # 重生成请求带上一轮拒收原因（模型据此改回合法形态）
+    assert "只接受 edits/unfixable" in svc.prompts[2]
+    assert (tmp_path / lw.CACHE_FILE_NAME).exists()
 
 
 def test_budget_trim_requires_full_reduction_and_preserves_beats(monkeypatch):
@@ -257,6 +258,7 @@ def test_budget_trim_requires_full_reduction_and_preserves_beats(monkeypatch):
 
 def test_partial_progress_turns_to_third_round_regenerate_without_cache(tmp_path, monkeypatch):
     """第 2 轮 voice_repair 有进展但仍超限：第 3 轮转整稿重生成（不白丢第 3 次机会），仍不写缓存."""
+    monkeypatch.setattr(lw, "MAX_ATTEMPTS", 3)
     monkeypatch.setenv("STEP01_VOICE_ALLOCATION_MAX_LINES", "12")
     monkeypatch.setenv("STEP01_VOICE_ALLOCATION_MAX_HAN", "600")
     answer = _answer()
@@ -290,28 +292,29 @@ def test_partial_progress_turns_to_third_round_regenerate_without_cache(tmp_path
 
 @pytest.mark.parametrize("edit", [{"id":"D2","text":""}, {"id":"D100","text":"新增"},
                                    {"id":"N1","text":"另一段的发言"}, {"id":"D1","text":""}])
-def test_invalid_local_edits_leave_baseline_and_cache_untouched(edit, tmp_path):
+def test_invalid_local_edit_falls_back_to_a_fresh_outline(edit, tmp_path):
+    """越界修订（锁定/不存在/不在候选表）：逐条丢弃；全部不可用时退回整稿重生成."""
     answer = _answer()
     # 17.9s > 单镜上限 15s（P1/2026-12-07：按秒数判，不再靠 42 字策略）
     line = ("屋檐的水滴落在青石板上，走廊的影子随着灯光晃动，守门人站在雨中又等了很久，"
             "等到最后一个行人也离开了渡口。雨水顺着屋檐连成线，落在他肩头。")
     answer["events"][0]["beats"][0].update(voice_kind="narration", voice_text=line)
     source = NOVEL + line
-    svc = _Svc([answer, {"edits": [edit]}])
-    result = lw.generate_lightweight_outline_result(source, service=svc, cache_path=tmp_path/"cache")
-    assert not result["executable"] and len(svc.schemas) == 2
-    assert result["acceptance"]["codes"] == ["lightweight_voice_edit_rejected"]
-    assert not (tmp_path / lw.CACHE_FILE_NAME).exists()
-    expected, _ = lw.build_plan(answer, source)
-    assert result["plan"]["shot_beats"] == expected["shot_beats"]
-    assert result["plan"]["voice_units"] == expected["voice_units"]
+    clean = _answer()
+    svc = _Svc([answer, {"edits": [edit]}, clean])
+    result = lw.generate_lightweight_outline_result(source, service=svc,
+                                                    cache_path=tmp_path/"cache")
+    assert result["executable"], result["failure"]
+    assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits", "lightweight_outline"]
+    assert "没有一条修订可用" in svc.prompts[2]
+    assert (tmp_path / lw.CACHE_FILE_NAME).exists()
 
 
 def test_invalid_structure_regenerates_until_attempts_run_out():
     """结构错误不进声音修订：整稿重生成，最多 MAX_ATTEMPTS 次，用尽后停在计划层."""
     bad = _answer()
     bad["facts"][2]["carrier"] = "voice"          # 指向无声音节拍
-    svc = _Svc([bad, "不是 JSON", "不是 JSON"])
+    svc = _Svc([bad] + ["不是 JSON"] * (lw.MAX_ATTEMPTS - 1))
     res = _gen(svc)
     assert res["executable"] is False and res["failure"]["code"] == "outline_invalid"
     assert svc.schemas == ["lightweight_outline"] * lw.MAX_ATTEMPTS
@@ -670,12 +673,13 @@ def test_declared_unfixable_is_recorded_and_stops():
     assert "藏尸地点" in probs[0]["reason"]
 
 
-def test_empty_edits_without_reason_is_rejected_without_retry():
-    svc = _Svc([_answer_e(JOINED), {"edits": [], "unfixable": []}])
+def test_empty_edits_fall_back_to_a_fresh_outline():
+    """空修订（既无 edits 也无 unfixable）：退回整稿重生成，第 3 次额度用于恢复."""
+    svc = _Svc([_answer_e(JOINED), {"edits": [], "unfixable": []}, _answer_e(PARA_B)])
     res = lw.generate_lightweight_outline_result(NOVEL_E, service=svc)
-    assert res["executable"] is False and len(svc.schemas) == 2
-    assert res["acceptance"]["codes"] == ["lightweight_voice_edit_rejected"]
-    assert res["revision"]["voice_progress"] == []
+    assert res["executable"], res["failure"]
+    assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits", "lightweight_outline"]
+    assert "没有可应用的声音修订" in svc.prompts[2]
 
 
 def test_unfixable_must_name_an_editable_voice():

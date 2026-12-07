@@ -184,7 +184,7 @@ def test_offscreen_missing_named_entry_is_not_filtered():
     """该帧根本没有这个角色的条目（真的是「缺失」）→ 不归本兜底管，保持原判."""
     from step01_script_gen.main import _downgrade_offscreen_layout_false_positives
     audit = _audit(_offscreen_issue())
-    script = _lf_script([{"name": "杨旭", "on_screen": True}])
+    script = _lf_script([{"name": "甲", "on_screen": True}])
     assert _downgrade_offscreen_layout_false_positives(audit, script) == 0
 
 

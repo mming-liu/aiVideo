@@ -417,6 +417,13 @@ def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, 
             or _estimate_duration(text) > single_shot_sec()
             or _estimate_duration(text) >= row["sec"]):
         return None
+    # Phase 2（2026-12-07）：候选也必须守计划层硬门②——**以逗号/顿号等分句标点收尾的
+    # 候选不进池/菜单**。旧实现把「原始窗口」和「去尾分句标点」两种变体都放进池，
+    # 于是菜单里存在 `…，` 结尾的选项；模型照菜单选中后，规划层又按硬门②判「半句
+    # 截断」拒收——一处菜单与一处硬门互相矛盾（第 1 章实跑：3 条声音修订全因此作废）。
+    # 去尾变体（`_trimmed_end`）仍保留，故合法短句不受影响。
+    if text[-1] in _CLAUSE_END:
+        return None
     check = _check(row["kind"], text, cap)
     if check["est_sec"] > cap:
         return None
@@ -697,6 +704,12 @@ def apply(answer, ctx, response):
 
     A partial fix is a valid transaction as long as the total strictly decreases; whether the
     candidate is final is decided by re-running `prepare` on it.
+
+    Phase 2（2026-12-07）：**逐条独立接收**——模型偶尔会给出个别越界修订（如把相邻
+    条目的替换文本抄到另一条、或改到锁定条目），旧实现一条非法就整份拒收，于是一次
+    协议小错就把整轮修订作废并直接 BLOCK（第 1 章实跑：D12 抄了 D10 的替换文本）。
+    现在只丢弃**非法的那一条**、其余合法修订照常生效；全部不可用或没有任何净下降时
+    才报错，由调用方退回整稿重生成。
     """
     if not isinstance(response, dict) or "edits" not in response or not set(response) <= {
             "edits", "unfixable"}:
@@ -716,27 +729,36 @@ def apply(answer, ctx, response):
         raise ValueError("没有可应用的声音修订，也没有说明不可修原因")
     result = copy.deepcopy(answer)
     seen = set()
+    applied = 0
+    rejected: list[str] = []
     for edit in edits:
         if not isinstance(edit, dict) or set(edit) != {"id", "text"}:
-            raise ValueError("修订项只能包含 id 和 text")
+            rejected.append("修订项只能包含 id 和 text")
+            continue
         uid, text = edit["id"], edit["text"]
         if not isinstance(uid, str) or uid in seen or uid not in by_id or not isinstance(text, str):
-            raise ValueError("声音编号不存在、重复或正文类型错误")
+            rejected.append("声音编号不存在、重复或正文类型错误")
+            continue
         seen.add(uid)
         r = by_id[uid]
         if not r["editable"]:
-            raise ValueError(f"{uid} 已锁定")
-        # E4：把「不可删」与「替换词不在候选里」拆成两类报错——原先把两种情况挤在
-        # 同一句 `不允许此替换或删除` 里，重试轮拿不到可执行的修正方向，只能盲猜
-        # （第 2 章 D12 连错两次的成因）。禁止用空串删除时必须点名 deletable=false。
+            rejected.append(f"{uid} 已锁定")
+            continue
+        # E4：把「不可删」与「替换词不在候选里」拆成两类原因——重试轮拿到的反馈
+        # 必须可执行（第 2 章 D12 连错两次的成因）。禁止用空串删除时点名 deletable=false。
         if not text and not r["deletable"]:
-            raise ValueError(f"{uid} 不可删除（deletable=false）")
+            rejected.append(f"{uid} 不可删除（deletable=false）")
+            continue
         if text and text not in r["replacements"]:
-            raise ValueError(f"{uid} 替换文本不在 replacements 候选列表内")
+            rejected.append(f"{uid} 替换文本不在 replacements 候选列表内")
+            continue
         beat = result["events"][r["event"]]["beats"][r["beat"]]
         beat["voice_text"] = text
         if not text:
             beat.update(voice_kind="none", speaker="")
+        applied += 1
+    if not applied:
+        raise ValueError("没有一条修订可用：" + "；".join(rejected[:4]))
     after = total(voices(result))
     before_rows, after_rows = voices(answer), voices(result)
     lines_down = len(after_rows) < len(before_rows)
