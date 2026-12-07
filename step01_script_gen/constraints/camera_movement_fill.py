@@ -1,10 +1,10 @@
 """J3. 运镜缺失补填约束（v6.47，08-27）.
 
-_check_camera_movement 对「prompt/ff/motion 无任何运镜/机位/静态词」的镜头告警
+_check_camera_movement（Phase 3a 已退场，判定口径保留在本文件）对「prompt/ff/motion 无任何运镜/机位/静态词」的镜头告警
 「缺少运镜/机位描述」（08-27 实测 10 镜）。LLM 常漏写运镜语言 → 确定性补填：
   - 命中角色运镜 registry（远景建立→推近 / 打斗→跟拍 / 质问→推近 / 反应→环绕）
     → 补对应运镜 tail（复用 camera_variety._CAMERA_BY_SHOT_ROLE 单一事实源）
-  - 未命中任何角色 → 补「固定机位」（_check_camera_movement 认可的合法默认）
+  - 未命中任何角色 → 补「固定机位」（合法默认运镜，不会被判「缺镜头语言」）
 
 幂等：文本已含任一运镜/机位/静态词 → 跳过；补填后词已含 → 再跑 0 修复。
 """
@@ -103,7 +103,7 @@ class CameraMovementFillConstraint(Constraint):
 
     @staticmethod
     def _has_camera_language(text: str) -> bool:
-        """与 _check_camera_movement 判定一致：命中运镜/机位/静态/空镜任一类即算有."""
+        """与已退场的运镜检查（Phase 3a）同一判定：命中运镜/机位/静态/空镜任一类即算有."""
         for terms in _MOVEMENT_TYPE_TERMS.values():
             if any(t in text for t in terms):
                 return True

@@ -855,86 +855,11 @@ _FF_COMPLETED_VERBS = (
     "已断裂", "已折断", "已碎裂", "已炸开", "已开", "已抓", "已抓住",
     "已夺", "已夺过", "已夺下", "已扑倒", "已扑上", "已擒住", "已制服",
 )
-def _check_transition_keywords(shots: list[dict]) -> dict:
-    """检查转场关键词（v6.4 新增）★视频教程核心技巧★.
-
-    检查项：
-    1. clip_transition 字段是否有效（不为空、不是仅"硬切"）
-    2. prompt 中是否包含场景对应的转场关键词
-    3. 转场时长是否符合场景类型
-    """
-    issues = []
-    warnings = []
-
-    for i, shot in enumerate(shots):
-        idx = shot.get("index", "?")
-        prompt = shot.get("prompt", "")
-        clip_transition = shot.get("clip_transition", "").strip()
-        narration = shot.get("narration_segment", "")
-
-        # 1. clip_transition 字段检查
-        if not clip_transition:
-            warnings.append(f"镜头{idx}: clip_transition 为空，需添加转场方式")
-        elif clip_transition in ("硬切", "硬切 cut", "cut"):
-            # 硬切是允许的，但如果是战斗/特写场景，应有更丰富的转场描述
-            # 仅作为 soft warning
-            pass
-
-        # 2. 判断场景类型（location 变化 = 真正的场景切换）
-        is_combat = any(kw in narration for kw in _COMBAT_KEYWORDS)
-        is_closeup = any(kw in narration for kw in _CLOSEUP_KEYWORDS)
-        curr_loc = shot.get("location", "") or shot.get("scene", "")
-        is_scene_switch = False
-        if i < len(shots) - 1:
-            next_loc = shots[i + 1].get("location", "") or shots[i + 1].get("scene", "")
-            is_scene_switch = curr_loc != next_loc
-
-        # 3. 转场关键词检查
-        all_transition_kws = (_TRANSITION_COMBAT | _TRANSITION_SCENE_SWITCH
-                              | _TRANSITION_CLOSEUP | _TRANSITION_GENERIC
-                              | _TRANSITION_CINEMATIC)
-        found_kws = [kw for kw in all_transition_kws if kw in prompt]
-
-        if is_combat:
-            # 打斗场景应该有冲击转场、0.2s 等关键词
-            expected_kws = _TRANSITION_COMBAT
-            missing_kws = expected_kws - set(found_kws)
-            if not found_kws:
-                warnings.append(
-                    f"镜头{idx}: 检测为打斗场景但 prompt 缺少转场关键词，"
-                    f"建议添加冲击转场、快速跟拍、动作连贯、转场时长0.2s"
-                )
-            elif missing_kws and "转场时长" not in found_kws:
-                warnings.append(f"镜头{idx}: 打斗场景建议添加具体转场时长（如0.2s）")
-
-        elif is_closeup:
-            # 特写场景应该有模糊转场、0.3s 等关键词
-            expected_kws = _TRANSITION_CLOSEUP
-            missing_kws = expected_kws - set(found_kws)
-            if not found_kws:
-                warnings.append(
-                    f"镜头{idx}: 检测为特写场景但 prompt 缺少转场关键词，"
-                    f"建议添加模糊转场、镜头推近、节奏缓慢、转场时长0.3s"
-                )
-
-        elif is_scene_switch:
-            # 场景切换应该有淡入淡出、0.5s 等关键词
-            expected_kws = _TRANSITION_SCENE_SWITCH
-            missing_kws = expected_kws - set(found_kws)
-            if not found_kws:
-                warnings.append(
-                    f"镜头{idx}: 检测为场景切换但 prompt 缺少转场关键词，"
-                    f"建议添加淡入淡出、镜头拉远、自然过渡、转场时长0.5s"
-                )
-
-    if issues:
-        for issue in issues:
-            _get_logger().warn(f"转场关键词: {issue}")
-    if warnings:
-        for warn in warnings:
-            _get_logger().warn(f"转场关键词: {warn}")
-
-    return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}
+# Phase 3a（2026-12-07）：`_check_transition_keywords`（v6.4，转场关键词）已退场。
+# 判据：`issues` 从未 append（`pass` 恒 True）、只出 warnings、永不阻塞，且它是
+# `scoring._VIDEO_ONLY_CATEGORIES` 成员（下游 Step02b 管辖）。`clip_transition`
+# 的写入由 `constraints/transition_keywords` 承担，退场不改变任何生成或提交决策。
+# 第 1 章实测 10 条 video_advisory。
 # v6.16 新增：克制感情绪戏检查（AI微表情生成教学吸收，restrained-emotion）
 # 告别/隐忍/失落/哽咽/噙泪等克制情绪：
 #   1. 禁止外放大动作（大哭/痛哭/猛烈摇头/瘫坐捶地）——情绪压在微表情细节

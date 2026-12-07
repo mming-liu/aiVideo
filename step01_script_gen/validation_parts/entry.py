@@ -63,9 +63,7 @@ from .staging_layout import (
     _VAGUE_LIGHT_WORDS,
     _check_axis_crossing,
     _check_battle_layer,
-    _check_camera_movement,
     _check_camera_upgrade,
-    _check_char_layout_surface,
     _check_color_tone_transition,
     _check_combat_action,
     _check_combat_arc,
@@ -105,7 +103,6 @@ from .dialogue_subtitle import (
     _fix_dialogue_length
 )
 from .gaze_anchors import (
-    _check_ff_desc_anchors,
     _check_gaze_convergence,
     _check_gaze_direction,
     _check_gaze_state_conflict,
@@ -129,8 +126,7 @@ from .quality_semantics import (
     _check_restrained_emotion,
     _check_semantic_risk,
     _check_shot_transition,
-    _check_strong_emotion_chain,
-    _check_transition_keywords
+    _check_strong_emotion_chain
 )
 from . import state as _state
 
@@ -601,7 +597,8 @@ def validate_hook(hook: dict, characters: list | None = None) -> None:
         _check_threat_gaze_coupling([], hook)
         _check_keyframes_quality([], hook)
         _check_multi_person_staging([], hook, chars)
-        _check_ff_desc_anchors([], hook, chars)
+        # Phase 3a（2026-12-07）：`_check_ff_desc_anchors` 已退场（纯 warnings，
+        # 全仓无消费方，且与终审重复做锚点语义核查），hook 补查同步移除。
         # v6.31 新增：钩子 kf 时序一致性（与主分镜同校验，但钩子单独跑）
         _check_kf_temporal_consistency([], hook)
     except Exception as e:
@@ -727,15 +724,15 @@ def _run_prompt_checklist(script: dict) -> dict:
     # 8. 平台规则（新增）
     results["platform_compliance"] = _check_platform_compliance(shots)
 
-    # v6.4 新增：转场关键词检查（视频教程核心技巧）
-    results["transition_keywords"] = _check_transition_keywords(shots)
-
+    # Phase 3a（2026-12-07）：转场关键词检查退场——`_VIDEO_ONLY_CATEGORIES` 成员，
+    # 永不阻塞、不参与修复；`clip_transition` 的写入由 constraints/transition_keywords 承担。
+    #
     # v6.10 新增：动作重叠法检查（同地点连续动作的镜头衔接）
     results["action_overlap"] = _check_action_overlap(shots)
 
-    # v6.10 新增：情景剧运镜检查（18种运镜，一镜一运镜 + 类型多样性）
-    results["camera_movement"] = _check_camera_movement(shots)
-
+    # Phase 3a（2026-12-07）：情景剧运镜检查退场——同属 `_VIDEO_ONLY_CATEGORIES`；
+    # `camera_movement` 的补填由 constraints/camera_movement_fill 承担。
+    #
     # v6.12 新增：高级运镜升级检查（基础运镜→特效词，高张力镜头才提示）
     results["camera_upgrade"] = _check_camera_upgrade(shots)
 
@@ -873,18 +870,17 @@ def _run_prompt_checklist(script: dict) -> dict:
     results["multi_person_staging"] = _check_multi_person_staging(
         shots, script.get("hook"), script.get("characters"))
 
-    # v6.45 char_layout.surface 必填检查（warning-only）——LLM 漏填 surface
-    # （角色承重面：船尾/甲板/岸边/亭内/...）→ bridge 注入锚定块缺承重信息 →
-    # LLM 自由发挥成船外水面（08-26 hook 0 角色B站水里实测）。只告警不修，
-    # 修法交回 prompt schema 必填 + LLM regen。
-    results["char_layout_surface"] = _check_char_layout_surface(
-        shots, script.get("hook"))
-
-    # Plan A（2026-08-14）：ff_desc 全锚点检查（规则41/25/13.7，warning-only）——
-    # 查「真正的图片输入」而非 prompt；hook 手改教训：ff_desc 缺锚 → 重渲必漂。
-    results["ff_desc_anchors"] = _check_ff_desc_anchors(
-        shots, script.get("hook"), script.get("characters"))
-
+    # Phase 3a（2026-12-07）：`char_layout_surface` 与 `ff_desc_anchors` 双双退场。
+    #
+    # 前者是**结构性死噪音**：`char_layout` 在 `_fill_missing_new_fields` 里已被
+    # `shared.frame_spec.derive_char_layout` 从 `frame_layouts` 派生覆盖，而派生函数
+    # 明确 `"surface": ""`（其注释自己写着「检查器对空串同样报缺 surface」）——
+    # 派生视图永不含 surface，于是每个在场角色必然刷一条 43 级的恒真告警，
+    # 且 `_check_char_layout_surface` 的 `issues` 恒为空、只出 warnings、无人消费。
+    #
+    # 后者同样 `issues` 恒空、只出 warnings；Phase 1 之后 `_REPAIR_PRIORITY_CATEGORIES`
+    # 已无生产消费点，定向修复轮不再按该 code 触发；锚点语义核查统一留给终审。
+    #
     # 2026-08 适配多模型：prompt 长度预算（防 provider 按模型上限静默截断内容）
     results["prompt_length_budget"] = _check_prompt_length_budget(shots, script.get("hook"))
 
@@ -1019,7 +1015,8 @@ def post_fix_shot_prompts(script: dict, plan=None) -> dict:
       3. 抽象情绪词 → 追加可视化动作（校验项 _check_emotion_visualization 依赖）
       3.5 模糊光词 → 具体光位（校验项 _check_lighting_position 依赖；
           8种AI人像专业光位教程吸收）
-      4. 场景切换镜补转场关键词（校验项 _check_transition_keywords 依赖）
+      4. 场景切换镜补转场关键词（Phase 3a 起该校验已退场，补全保留——
+         `clip_transition` 是下游 Step02b 真实消费字段）
       5. 正文净化：从 prompt 主体中剥离「画面/镜头」等禁止词
     只追加不删除（净化除外），安全幂等。hook 由独立逻辑处理，不在此处。
     """

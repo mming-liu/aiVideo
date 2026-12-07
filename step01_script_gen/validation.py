@@ -177,9 +177,7 @@ from .validation_parts.staging_layout import (  # noqa: F401
     _WIDE_SHOT_WORDS,
     _check_axis_crossing,
     _check_battle_layer,
-    _check_camera_movement,
     _check_camera_upgrade,
-    _check_char_layout_surface,
     _check_color_tone_transition,
     _check_combat_action,
     _check_combat_arc,
@@ -279,7 +277,6 @@ from .validation_parts.gaze_anchors import (  # noqa: F401
     _THREAT_GAZE_RE,
     _THREAT_GONE_WORDS,
     _THREAT_WORDS,
-    _check_ff_desc_anchors,
     _check_frame_desc_anchors,
     _check_gaze_convergence,
     _check_gaze_direction,
@@ -344,7 +341,6 @@ from .validation_parts.quality_semantics import (  # noqa: F401
     _check_semantic_risk,
     _check_shot_transition,
     _check_strong_emotion_chain,
-    _check_transition_keywords,
 )
 from .validation_parts.entry import (  # noqa: F401
     KF_STAGE_ENUM,

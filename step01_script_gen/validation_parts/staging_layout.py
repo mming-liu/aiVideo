@@ -278,72 +278,12 @@ _MOVEMENT_TYPE_TERMS = {
 _ANGLE_TECHNIQUES = ("仰拍", "俯拍", "仰视", "俯视", "平视", "过肩", "正反打", "手持", "侧拍", "正对镜头")
 _SPEED_TECHNIQUES = ("慢动作", "快动作", "长镜头")
 _STATIC_MARKERS = ("固定", "静止", "不动", "静态", "锁机位", "定格")
-def _check_camera_movement(shots: list[dict]) -> dict:
-    """检查运镜使用（情景剧18种运镜吸收，v6.10 新增）.
-
-    对应抖音@莞夏「18种情景剧运镜技巧」的三条落地规则：
-    1. 运镜服务剧情：每个镜头必须有运镜/机位描述（或明确固定机位）
-    2. 避免过度运镜：单镜只承载 1 种主导运镜，禁止堆叠多种运镜
-    3. 运镜类型多样性：全片运镜类型不宜单一（关键场景用运镜强化，普通场景固定）
-
-    机位/角度（仰拍/俯拍/过肩/手持等）属于 prompt 头部固定描述，可与运镜共存，
-    不参与"堆叠"计数；速度修饰（慢动作/快动作/长镜头）可叠加在单个运镜上。
-    """
-    warnings = []
-    used_techniques = set()  # 全片运镜类型集合（含机位/角度，用于多样性统计）
-
-    # Seedance 官方明确「一个镜头尽量只指定 1 种运镜」，Seedance 系 provider
-    # （volcengine/agent_plan）下取消「跟拍可复合」豁免。用 active_video_is_seedance() 统一判断。
-    from shared.model_caps import active_video_is_seedance
-    seedance_strict = active_video_is_seedance()
-
-    for shot in shots:
-        idx = shot.get("index", "?")
-        text = " ".join([
-            shot.get("prompt", ""),
-            shot.get("ff_desc", ""),
-            shot.get("motion_desc", ""),
-        ])
-
-        # 1. 命中运镜动作
-        matched = {name for name, terms in _MOVEMENT_TYPE_TERMS.items() if any(t in text for t in terms)}
-        used_techniques |= matched
-
-        # 2. 命中机位/角度 + 速度修饰
-        angle_hits = [a for a in _ANGLE_TECHNIQUES if a in text]
-        speed_hits = [s for s in _SPEED_TECHNIQUES if s in text]
-        used_techniques |= set(angle_hits) | set(speed_hits)
-
-        # 3. 完全没有运镜/机位/固定描述 → 缺镜头语言
-        if not matched and not angle_hits and not any(m in text for m in _STATIC_MARKERS) and "空镜" not in text:
-            warnings.append(
-                f"镜头{idx}: 缺少运镜/机位描述（如 推/拉/跟/环绕/仰拍/过肩，或注明「固定机位」）"
-            )
-
-        # 4. 单镜堆叠多种运镜 → 避免过度运镜（机位/速度修饰不计数；跟拍可与其他运镜
-        #    复合——「跟随+环绕/推进/变焦」是跟拍镜的合法变体，不算堆叠。
-        #    Seedance 官方要求一镜一运镜，volcengine 下不豁免）
-        composite = len(matched) >= 2
-        if composite and not seedance_strict and "跟镜" in matched:
-            composite = False
-        if composite:
-            warnings.append(
-                f"镜头{idx}: 单镜堆叠多种运镜 {sorted(matched)}，"
-                f"建议一镜一运镜（变化交给相邻镜头的 clip_transition）"
-            )
-
-    # 5. 全片运镜类型多样性（软检查：≥6镜才提示）
-    if len(shots) >= 6 and len(used_techniques) < 3:
-        warnings.append(
-            f"全片运镜类型单一（仅 {sorted(used_techniques) or ['无']}），"
-            f"建议关键场景用运镜强化（推/拉/环绕/甩等），普通场景固定机位"
-        )
-
-    if warnings:
-        for warn in warnings:
-            _get_logger().warn(f"运镜检查: {warn}")
-
-    return {"pass": True, "issues": [], "warnings": warnings}
+# Phase 3a（2026-12-07）：`_check_camera_movement`（18 种运镜/一镜一运镜/多样性，
+# v6.10）已退场。判据：`return {"pass": True, "issues": [], "warnings": [...]}`——
+# issues 恒空、只出 warnings、永不阻塞，且属于 `scoring._VIDEO_ONLY_CATEGORIES`
+# （下游 Step02b 管辖）。`camera_movement` 的补填仍由
+# `constraints/camera_movement_fill`（写 `camera_movement` 字段）承担，退场不改变
+# 任何生成或提交决策。
 # v6.12 新增：高级运镜升级关键词库（抖音@AI开机 运镜提示词升级教程）
 # 基础运镜词 → 对应的高级运镜提示词（高张力镜头命中时给出升级建议）。
 # 与 v6.10 _check_camera_movement（一镜一运镜/多样性）互补：一个管"堆叠/缺失"，
@@ -1298,51 +1238,16 @@ def _check_opening_hook(shots: list[dict], hook: dict = None) -> dict:
     for w in warnings:
         _get_logger().warn(f"开篇冲突: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
-def _check_char_layout_surface(shots: list[dict], hook: dict | None = None) -> dict:
-    """v6.45（08-26）char_layout[i].surface 必填检查（warning-only，不修）.
-
-    根因：char_layout schema 当前 4 字段（name/position/facing/role）—— LLM 输出
-    时不写"角色所在的承重面"（船尾/甲板/岸边/亭内/...）→ vimax_bridge 拼锚定块
-    只有"画右（面向角色A）" → LLM 自由发挥成船外水面（08-26 hook 0 角色B站水里）。
-
-    修法：
-      - prompt schema（main.md/hook.md/system.md）扩 surface 字段，LLM 必填
-      - vimax_bridge._extract_char_layout seg 拼接时如有 surface 则拼入
-      - 本检查 warning-only 报"缺 surface"，**不自动改写**——承重面是 LLM 应
-        输出的语义信息，不该由代码层硬填（违反 v6.43 hard_fix 失声原则）
-      - role=背景/边角角色不强制（背景人物可只给构图位置）
-
-    校验返回 {pass, issues, warnings}，warnings 含"镜X/角色Y: 缺 surface"列表。
-    """
-    issues, warnings = [], []
-    targets = list(shots) + ([hook] if hook else [])
-    for s in targets:
-        if not isinstance(s, dict):
-            continue
-        cl = s.get("char_layout")
-        if not isinstance(cl, list) or not cl:
-            continue
-        label = f"hook(idx=0)" if (hook and s is hook) else f"shot{s.get('index', '?')}"
-        for j, item in enumerate(cl):
-            if not isinstance(item, dict):
-                continue
-            name = str(item.get("name", "")).strip()
-            role = str(item.get("role", "")).strip()
-            surface = str(item.get("surface", "")).strip()
-            # 背景/边角角色不强求（不在图片显著位置）
-            if role in ("背景", "背景人物"):
-                continue
-            if not name:
-                continue
-            if not surface:
-                warnings.append(
-                    f"{label} char_layout[{j}]({name}): 缺 surface"
-                    f"（必填：船尾/船头/甲板/船舷/岸边/亭内/楼上/楼下/车内/...）"
-                    f"——无承重面锚点 → 锚定块缺位 → LLM 自由发挥角色站位"
-                )
-    for w in warnings:
-        _get_logger().warn(f"char_layout.surface: {w}")
-    return {"pass": True, "issues": issues, "warnings": warnings}
+# Phase 3a（2026-12-07）：`_check_char_layout_surface`（v6.45，char_layout[i].surface
+# 必填告警）已整条退场。根因是**结构性自相矛盾的死噪音**，不是判据放宽：
+#   `char_layout` 在 `_fill_missing_new_fields` 里已被
+#   `shared.frame_spec.derive_char_layout(shot)` 从 `frame_layouts.ff` **派生覆盖**，
+#   而派生函数明确写 `"surface": ""`（其注释：v6.62 起不再填占位符，因为
+#   「检查器对空串同样报『缺 surface』」）。派生视图永不含 surface →
+#   每个在场角色必然刷一条恒真告警（第 1 章实测 43 条，217 条里最大单一噪音源）。
+# 该函数 `issues` 恒为空、只出 warnings、全仓无消费方，且修法本就是「交回 prompt
+# schema + LLM」，代码层无从修复；`finalize.py` 补 surface 的逻辑不读取本检查结果，
+# 退场不改变任何生成或提交决策。
 # 规则5.1 禁止的形容词（抽象动作/神态描述，替换为具体动作）
 _FORBIDDEN_ABSTRACT_ADJECTIVES = (
     "矫健", "敏捷", "迅猛", "凌厉", "飘逸", "灵动", "优雅", "诡异",
