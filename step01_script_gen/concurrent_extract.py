@@ -8,17 +8,34 @@ R4-2：旧实现用 `ThreadPoolExecutor` + 无 timeout 的 `as_completed`。任�
 `shutdown(wait=True)` 再等一次。现在改成 **daemon 线程 + 有界 join**：
 - 每个任务一个 daemon 线程，超时后主线程返回，不阻塞解释器退出；
 - `outline` 超时返回结构化 `worker_timeout`（不被 None 吞掉）；
-- 未给 deadline 时仍有 300s 上限，避免无限等待。
+- 未给 deadline 时用 `DEFAULT_WAIT_TIMEOUT_SEC` 兜底，避免无限等待。
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from pathlib import Path
 from typing import Any
 
 VERSION = "concurrent_extract.v2"
-DEFAULT_WAIT_TIMEOUT_SEC = 300.0
+
+
+def _env_seconds(name: str, default: float) -> float:
+    """读秒数环境变量；缺失/非法/非正值一律回退默认（不让配置写错关掉兜底）."""
+    try:
+        value = float(os.getenv(name, "") or default)
+    except (TypeError, ValueError):
+        return float(default)
+    return value if value > 0 else float(default)
+
+
+#: 预提取（角色/场景物体/大纲）并发等待的**兜底上限**。
+#: 2026-12-07：300 → 600，与 `AUDIT_TIMEOUT_SEC` 对齐。实测大纲预提取内的单次
+#: 内容核验已耗 44.8–47.6s，叠加槽位定向修订与同源再核验后必然撞 300s；
+#: 无计划缓存的新章节每次都会 `worker_timeout`（第 1 章实跑 300.1s 留证）。
+#: 可用 `PRE_EXTRACT_WAIT_TIMEOUT_SEC` 覆盖。
+DEFAULT_WAIT_TIMEOUT_SEC = _env_seconds("PRE_EXTRACT_WAIT_TIMEOUT_SEC", 600.0)
 OUTLINE_TIMEOUT_GRACE_SEC = 10.0
 
 

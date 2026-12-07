@@ -5,7 +5,11 @@ from __future__ import annotations
 import threading
 import time
 
-from step01_script_gen.concurrent_extract import extract_all_concurrent
+from step01_script_gen.concurrent_extract import (
+    DEFAULT_WAIT_TIMEOUT_SEC,
+    _env_seconds,
+    extract_all_concurrent,
+)
 
 
 def test_outline_worker_timeout_returns_structured_failure(monkeypatch):
@@ -29,3 +33,26 @@ def test_outline_worker_timeout_returns_structured_failure(monkeypatch):
     assert isinstance(out.get("outline"), dict)
     assert out["outline"]["failure"]["code"] == "worker_timeout"
     assert out["outline"]["executable"] is False
+
+
+def test_default_wait_timeout_covers_slow_content_verification():
+    """兜底上限必须容得下「核验 + 槽位修订 + 再核验」，且与审计上限对齐.
+
+    2026-12-07 第 1 章实跑：单次核验 44.8–47.6s，叠加修订后撞满 300s 兜底
+    （日志 `worker_timeout` 300.1s）→ 无计划缓存的新章节必踩。
+    """
+    from step01_script_gen.orchestrator.runtime import AUDIT_TIMEOUT_CAP_SEC
+
+    assert DEFAULT_WAIT_TIMEOUT_SEC == 600.0
+    assert DEFAULT_WAIT_TIMEOUT_SEC >= float(AUDIT_TIMEOUT_CAP_SEC)
+    # 至少容得下 2 轮「核验 + 修订」的实测耗时（2 × (48 + 48) = 192s）并留出再核验余量
+    assert DEFAULT_WAIT_TIMEOUT_SEC >= 400.0
+
+
+def test_env_seconds_reads_override_and_rejects_bad_value(monkeypatch):
+    """`PRE_EXTRACT_WAIT_TIMEOUT_SEC` 可覆盖；非法/非正值回退默认（兜底不许被配置关掉）."""
+    monkeypatch.setenv("PRE_EXTRACT_WAIT_TIMEOUT_SEC", "900")
+    assert _env_seconds("PRE_EXTRACT_WAIT_TIMEOUT_SEC", 600.0) == 900.0
+    for bad in ("", "abc", "0", "-5"):
+        monkeypatch.setenv("PRE_EXTRACT_WAIT_TIMEOUT_SEC", bad)
+        assert _env_seconds("PRE_EXTRACT_WAIT_TIMEOUT_SEC", 600.0) == 600.0
