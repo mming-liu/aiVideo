@@ -363,8 +363,13 @@ def test_split_narration_across_two_shots_is_not_filled():
     assert se.rejects(problems), problems
 
 
-def test_existing_partial_window_blocks_fallback():
-    """已有部分窗口时不补 [0,len]（会与现有窗口重叠/超覆盖）."""
+def test_existing_prefix_window_continuation_is_filled():
+    """已有窗口覆盖文本**前缀** ⇒ 在缺窗口承载镜里按原文续段补（2026-12-07）.
+
+    第 2 章实跑：长对白/旁白按句末切到连续多镜时，模型只给第一段写了窗口，
+    后面那镜漏写 ⇒ `speech_window_missing` 整章 BLOCK。缺口文本与切分点都能由
+    「剩余文本逐字出现在该镜 narration_segment」唯一确定，可像整条漏写一样补齐。
+    """
     plan = _plan()
     first = _shot(index=2, windows=[_window("N1", (0, 6), start=0.0, end=5.0,
                                             speaker=se.SPEAKER_OFF_SCREEN,
@@ -372,8 +377,24 @@ def test_existing_partial_window_blocks_fallback():
                                             sync=se.SYNC_NONE)])
     second = _shot(index=3)
     script = _script(plan, first, second)
+    changes = se.fill_missing_narration_windows(script)
+    assert [c["voice_ref"] for c in changes] == ["N1"]
+    assert changes[0]["text_span"] == [6, len(NARRATION)]
+    assert second["speech"]["windows"], second
+    _execution, problems = se.gate_problems(script)
+    assert not se.rejects(problems), problems
+
+
+def test_continuation_text_absent_from_carrier_is_not_filled():
+    """续段文本不在缺窗口承载镜的正文里 ⇒ 切分点不可证，仍不猜."""
+    plan = _plan()
+    first = _shot(index=2, windows=[_window("N1", (0, 6), start=0.0, end=5.0,
+                                            speaker=se.SPEAKER_OFF_SCREEN,
+                                            mouth=se.MOUTH_OUT_OF_FRAME,
+                                            sync=se.SYNC_NONE)])
+    second = _shot(index=3, segment="完全不相干的画面描述")
+    script = _script(plan, first, second)
     assert se.fill_missing_narration_windows(script) == []
-    assert second["speech"]["windows"] == []
     _execution, problems = se.gate_problems(script)
     assert se.rejects(problems), problems
 
@@ -435,3 +456,68 @@ def test_main_gate_still_rejects_split_dialogue_without_window():
     assert m._fill_missing_narration_windows(script, plan, logger=log) == []
     with pytest.raises(se.SpeechExecutionBlocked):
         m._speech_gate(script, plan, None, logger=log)
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-07：计划没有 speech 契约、但脚本端**已部分声明** windows
+# ---------------------------------------------------------------------------
+def test_script_declared_windows_without_plan_contract_fill_missing_dialogue():
+    """脚本已声明 windows ⇒ 终稿发声门按严格口径判；漏声明的那条必须能确定性补齐.
+
+    旧实现只看计划契约块，计划没有 speech 块就直接 return []，于是「模型只写了一部分
+    镜头的 windows」必然 `speech_window_missing` → 整章 BLOCK（第 2 章实跑两次命中）。
+    这里用旁白承载的最小样本锁定「无计划契约也归一」这一行为。
+    """
+    plan = {
+        "shot_beats": ["节拍：交代门前竿子｜载体：旁白1",
+                       "节拍：交代院里｜载体：旁白2"],
+        "dialogue_lines": [],
+        "narration_lines": [{"text": NARRATION, "source": NARRATION, "fact_refs": []},
+                            {"text": DIALOGUE, "source": DIALOGUE, "fact_refs": []}],
+    }  # 刻意不带 "speech" 契约块
+    shot_a = _shot(index=1, beats=(2,), segment=DIALOGUE,
+                   windows=[_window(ref="N2", span=(0, len(DIALOGUE)), end=4.0,
+                                    speaker=se.SPEAKER_OFF_SCREEN,
+                                    mouth=se.MOUTH_OUT_OF_FRAME, sync=se.SYNC_NONE)])
+    shot_b = _shot(index=2, beats=(1,), segment=NARRATION)
+    script = _script(plan, shot_a, shot_b)
+    assert not se.plan_declares_contract(plan)
+
+    _exec, before = se.gate_problems(script)
+    assert any(p["code"] == "speech_window_missing" for p in se.rejects(before)), before
+
+    changes = se.fill_missing_narration_windows(script)
+    assert [c["voice_ref"] for c in changes] == ["N1"], changes
+    _exec2, after = se.gate_problems(script)
+    assert not se.rejects(after), after
+
+
+def test_split_dialogue_continuation_is_filled_when_prefix_covered():
+    """长对白按句末切到连续两镜、窗口只写了第一段 ⇒ 第二段按原文续段补窗.
+
+    第 2 章实跑：D7 由镜头 9/10 共同承载，模型只给镜头 9 写了窗口，镜头 10
+    `speech_window_missing` 直接 BLOCK 整章。缺口文本与切分点由该镜正文唯一确定。
+    """
+    text = "桥已修好路也通了"
+    plan = {
+        "shot_beats": ["节拍：甲说前半｜载体：台词1",
+                       "节拍：甲续后半｜载体：台词1"],
+        "dialogue_lines": [text],
+        "narration_lines": [],
+    }  # 无 speech 契约块
+    shot1 = _shot(index=1, beats=(1,), duration=6.0, segment="甲道：桥已修好",
+                  windows=[_window(ref="D1", span=(0, 4), start=0.0, end=4.0)])
+    shot1["plan_refs"] = {"beats": [1], "lines": [1]}
+    shot2 = _shot(index=2, beats=(2,), duration=6.0, segment="甲道：路也通了")
+    shot2["plan_refs"] = {"beats": [2], "lines": [1]}
+    script = _script(plan, shot1, shot2)
+    _exec, before = se.gate_problems(script)
+    assert any(p["code"] == "speech_window_missing" and p.get("shot_index") == 2
+               for p in se.rejects(before)), before
+
+    changes = se.fill_missing_narration_windows(script)
+    fills = [c for c in changes if c["action"] == "fill_window"]
+    assert [(c["shot_index"], c["voice_ref"], c["text_span"]) for c in fills] == [
+        (2, "D1", [4, len(text)])], changes
+    _exec2, after = se.gate_problems(script)
+    assert not se.rejects(after), after
