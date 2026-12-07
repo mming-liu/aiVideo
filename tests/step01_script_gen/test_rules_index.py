@@ -58,6 +58,63 @@ R4_RETIRED_TEST_PATHS = frozenset({
 })
 
 
+# 2026-12-07（Phase 4-2 仓库坏债清理）：历史索引中指向**已清理测试**的条目豁免。
+# 两类来源，均不属于"本仓库可运行测试"：
+#   · O10（2026-11-28）把含作品词的旧用例隔离到本地 `tests_local/`（不入库），
+#     该本地目录已随坏债清理清空 —— 24 个路径；
+#   · 更早历史迭代的路径从未进入当前仓库历史（历史被重写/压缩）—— 24 个路径；
+# RULES_INDEX 是版本历史，不回溯改写；测试若需恢复，在 tests_local/ 重建后从本表移除。
+RETIRED_UNAVAILABLE_TEST_PATHS = frozenset({
+    "tests/_video_gen/test_camera_movement_provider.py",
+    "tests/shared/test_frame_spec.py",
+    "tests/shared/test_kf_refs_per_frame.py",
+    "tests/shared/test_motion_segments.py",
+    "tests/shared/test_quality_gate.py",
+    "tests/shared/test_semantic_barrier.py",
+    "tests/step01_script_gen/constraints/test_axis_jump.py",
+    "tests/step01_script_gen/constraints/test_climax_completeness.py",
+    "tests/step01_script_gen/constraints/test_constraint_order_dependency.py",
+    "tests/step01_script_gen/constraints/test_core_keyword_pollution_cleanup.py",
+    "tests/step01_script_gen/constraints/test_emotion_visualization_repair.py",
+    "tests/step01_script_gen/constraints/test_final_quality_normalizer.py",
+    "tests/step01_script_gen/constraints/test_frame_anchor_rebuild.py",
+    "tests/step01_script_gen/constraints/test_frame_spec_repair.py",
+    "tests/step01_script_gen/constraints/test_group_actor_continuity.py",
+    "tests/step01_script_gen/constraints/test_identity_unification.py",
+    "tests/step01_script_gen/constraints/test_kf_event_order.py",
+    "tests/step01_script_gen/constraints/test_kf_frame_redundancy.py",
+    "tests/step01_script_gen/constraints/test_kf_pose_anchor.py",
+    "tests/step01_script_gen/constraints/test_kf_pre_post_conflict.py",
+    "tests/step01_script_gen/constraints/test_kf_time_window_alignment.py",
+    "tests/step01_script_gen/constraints/test_kf_timeline_normalize.py",
+    "tests/step01_script_gen/constraints/test_opening_empty_shot_cap.py",
+    "tests/step01_script_gen/constraints/test_opening_empty_shot_remove.py",
+    "tests/step01_script_gen/constraints/test_prop_position.py",
+    "tests/step01_script_gen/constraints/test_redguo_scene_char_limit.py",
+    "tests/step01_script_gen/constraints/test_restrained_emotion_chain.py",
+    "tests/step01_script_gen/constraints/test_shot_index_renumber.py",
+    "tests/step01_script_gen/constraints/test_split_content_similarity.py",
+    "tests/step01_script_gen/constraints/test_split_continuity.py",
+    "tests/step01_script_gen/constraints/test_structure_fixes_0912.py",
+    "tests/step01_script_gen/constraints/test_surface_backfill.py",
+    "tests/step01_script_gen/constraints/test_threat_gaze_coupling.py",
+    "tests/step01_script_gen/test_action_load.py",
+    "tests/step01_script_gen/test_golden_chapter_001.py",
+    "tests/step01_script_gen/test_hook_quality_gate.py",
+    "tests/step01_script_gen/test_hook_time_invariant.py",
+    "tests/step01_script_gen/test_multi_person_staging_actions.py",
+    "tests/step01_script_gen/test_person_boat_position.py",
+    "tests/step01_script_gen/test_postfix_roots_0912.py",
+    "tests/step01_script_gen/test_projected_timecode_score.py",
+    "tests/step01_script_gen/test_regen_acceptance_gates.py",
+    "tests/step01_script_gen/test_repair_mask_baseline.py",
+    "tests/step01_script_gen/test_repair_patches.py",
+    "tests/step01_script_gen/test_split_frame_layouts_kfs.py",
+    "tests/step01_script_gen/test_split_shot_differentiation.py",
+    "tests/step01_script_gen/test_timecode_split_gate.py",
+    "tests/step01_script_gen/test_weapon_holder.py",
+})
+
 def _real_constraint_names() -> set[str]:
     """全部合法 Constraint 名：全局注册表（所有 provider 共用）."""
     from step01_script_gen.constraints import engine as eng
@@ -98,7 +155,7 @@ def test_all_test_paths_exist():
             relative = tp[len("tests/"):] if tp.startswith("tests/") else tp
             if (_PROJECT_ROOT / "tests_local" / relative).exists():
                 continue
-            if tp in R4_RETIRED_TEST_PATHS:
+            if tp in R4_RETIRED_TEST_PATHS or tp in RETIRED_UNAVAILABLE_TEST_PATHS:
                 continue
             bad.append(f"{version}: 测试路径不存在 {tp!r}")
     assert not bad, "索引引用了不存在的测试路径：\n" + "\n".join(bad)

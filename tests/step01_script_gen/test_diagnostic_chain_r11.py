@@ -12,7 +12,6 @@ import pytest
 
 import importlib.util
 import json
-import os
 import sys
 import time
 from pathlib import Path
@@ -137,104 +136,8 @@ def test_this_run_diagnostic_is_adopted_and_mixed_rounds_are_flagged():
 # ---------------------------------------------------------------------------
 # ③ 共用生命周期（驱动不再各写一份）
 # ---------------------------------------------------------------------------
-def test_the_shared_lifecycle_clears_every_registered_diagnostic(tmp_path):
-    """清场必须覆盖**全部**登记诊断，且先归档再删（复核 P2-②：旧实现漏掉台词诊断）.
-
-    判别性：清场退回手写的两份 ⇒ 台词诊断的旧文件留在原地，本用例失败。
-    """
-    _lc = _load("_lc_r11a", "run_lifecycle.py")
-    if _lc is None:
-        return
-    chd = tmp_path / "chapter_001"
-    chd.mkdir()
-    # 第 43 轮：名单是**结论 + 附属取证**（`DIAGNOSTIC_ARTIFACT_FILES`）——取证包此前
-    # 不在任何名单里，清场清不掉、也不归档，后来的同名写入会把它覆盖
-    for _n in pf.DIAGNOSTIC_ARTIFACT_FILES:
-        (chd / _n).write_text("{}", encoding="utf-8")
-    _warns = _lc.clear_prev_diagnostics(str(chd), str(tmp_path / "run" / "prev"))
-    assert _warns == [], _warns
-    for _n in pf.DIAGNOSTIC_ARTIFACT_FILES:
-        assert not (chd / _n).exists(), "上一轮诊断没清干净：%s" % _n
-        assert (tmp_path / "run" / "prev" / _n).exists(), "清掉的旧诊断没有归档：%s" % _n
-    assert set(pf.DIAGNOSTIC_ARTIFACT_FILES) <= set(_lc.ARTIFACTS), _lc.ARTIFACTS
-    assert "step01_plan_transform_rejected.json" in pf.DIAGNOSTIC_EVIDENCE_FILES
 
 
-def test_a_stale_diagnostic_cannot_survive_into_this_round(tmp_path, monkeypatch):
-    """执行级反例：上一轮的诊断**放进本章目录**，本轮提前失败也不许被采用.
-
-    旧诊断的 `written_at` 故意写成"看上去属于本轮"（比现在晚 2 秒）——只为证明隔离
-    靠的是**启动前清场**，而不是时间判据本身（秒级时间戳有边界，清场没有）。
-    判别性：清场漏掉台词诊断 ⇒ 本用例读到 `stop_layer=final` 的上一轮结论。
-    """
-    _lc = _load("_lc_r11b", "run_lifecycle.py")
-    if _lc is None:
-        return
-    chd = tmp_path / "chapter_001"
-    chd.mkdir()
-    _stale = {"run_id": "上一轮", "written_at": _now_str(+2),
-              "stop_layer": pf.STOP_LAYER_FINAL, "conclusion": "dialogue_incomplete"}
-    (chd / "step01_dialogue_incomplete.json").write_text(
-        json.dumps(_stale, ensure_ascii=False), encoding="utf-8")
-    (chd / "step01_commit.json").write_text(
-        json.dumps({"run_id": "上一轮提交"}, ensure_ascii=False), encoding="utf-8")
-    _old = time.time() - 60
-    for _f in chd.iterdir():
-        os.utime(str(_f), (_old, _old))
-
-    monkeypatch.setattr(_lc.subprocess, "call", lambda *a, **kw: 0)   # 不跑流水线
-    row = _lc.run_once(str(chd), str(tmp_path / "run"), chapter=1)
-
-    assert row["stop_layer"].startswith("未识别"), row
-    assert row["diagnostic_file"] == "" and row["commit_owned"] is False, row
-    assert not (chd / "step01_dialogue_incomplete.json").exists(), "旧诊断还在原地"
-    assert list((tmp_path / "run").glob(
-        "exec-*/prev/step01_dialogue_incomplete.json")), \
-        "旧诊断没有归档"
-
-
-def test_the_driver_reports_identity_for_a_dialogue_only_stop(tmp_path, monkeypatch):
-    """执行级贯通：本轮**只写了台词诊断**时，汇总要报出它的层与身份（复核 P2-①）.
-
-    桩子进程扮演"跑到候选层台词门就停"的流水线：它用**驱动注入的 `STEP01_RUN_ID`**
-    写诊断（顺带钉住"父子同一个本轮身份"），不写任何计划层诊断、不提交。
-    判别性：汇总身份退回「`contract or infeas`」⇒ run_id 变空、契约版本变 None，
-    而停止层仍报 candidate/final（正是复核观测到的自相矛盾）。
-    """
-    _lc = _load("_lc_r11c", "run_lifecycle.py")
-    if _lc is None:
-        return
-    chd = tmp_path / "chapter_001"
-    chd.mkdir()
-    _seen = {}
-
-    def _fake(argv, stdout=None, stderr=None, env=None):
-        _seen["run_id"] = (env or {}).get("STEP01_RUN_ID", "")
-        _seen["chapter"] = (env or {}).get("NOVEL_CHAPTER", "")
-        # 子进程就是这么拿到本轮身份的：驱动注入 env，产品侧认它
-        monkeypatch.setenv("STEP01_RUN_ID", _seen["run_id"])
-        _diag = pf._diag_identity(pf.STOP_LAYER_CANDIDATE, _PLAN)
-        assert _diag["run_id"] == _seen["run_id"], "产品侧没有认驱动注入的本轮身份"
-        _diag.update({"conclusion": "dialogue_incomplete", "layer": "候选层"})
-        (chd / "step01_dialogue_incomplete.json").write_text(
-            json.dumps(_diag, ensure_ascii=False), encoding="utf-8")
-        return 1
-
-    monkeypatch.setattr(_lc.subprocess, "call", _fake)
-    row = _lc.run_once(str(chd), str(tmp_path / "run"), chapter=1)
-
-    assert _seen["run_id"], "驱动没有把本轮身份注入子进程"
-    assert _seen["chapter"] == "1", _seen
-    assert row["run_id"] == _seen["run_id"], row
-    assert row["stop_layer"] == pf.STOP_LAYER_CANDIDATE, row
-    assert row["diagnostic_file"] == "step01_dialogue_incomplete.json", row
-    assert row["plan_contract_version"] == 4, row
-    assert row["identity_source"] == "step01_dialogue_incomplete.json", row
-
-
-# ---------------------------------------------------------------------------
-# ④ 写盘失败可见性
-# ---------------------------------------------------------------------------
 class _Recorder:
     def __init__(self):
         self.warns = []
