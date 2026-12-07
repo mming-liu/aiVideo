@@ -126,7 +126,7 @@ def _record_for(plan, *, novel_digest, rule_version=cv.DEFAULT_RULE_VERSION,
 
 
 def _hybrid_plan():
-    # `main_events` 必须 **3–6 条**（`outline_structure_problems` 的既有结构门）。
+    # `main_events` 必须 **3–8 条**（`outline_structure_problems` 的既有结构门）。
     # 事件**数量**要满足，而 `beat_events` 按位置取前三条即可。
     return {
         "main_events": ["周明去年递了辞呈", "账目由林青接管", "北岸仓库货位清点"],

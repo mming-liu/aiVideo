@@ -175,7 +175,7 @@ def test_j04_a_full_plan_that_breaks_the_structure_is_rejected_with_the_field(
     _blob = json.dumps(_r["revision"], ensure_ascii=False)
     # 断言**具体的结构原因**（期望值），而不是"里面提到了 main_events"——后者
     # 在结构诊断被撤掉、只剩一句"净化事务拒收"时也可能命中（复核之十 K4 的复查）
-    assert "main_events" in _blob and "3–6 条" in _blob, _blob[:400]
+    assert "main_events" in _blob and "3–8 条" in _blob, _blob[:400]
     assert _r["cache"]["written"] is not True and not _cache.exists(), _r["cache"]
 
 

@@ -114,7 +114,7 @@ def _retag(beats, n_lines: int) -> list:
 
 
 def _plan(lines=None, beats=None, **extra) -> dict:
-    # main_events 3-6 条 / climax / causal_chain 是 `outline._validate_outline` 的硬要求
+    # main_events 3-8 条 / climax / causal_chain 是 `outline._validate_outline` 的硬要求
     # （缺任一项则锚点渲染为空串，提示里就看不到计划了）
     _lines = _LINES if lines is None else lines
     base = {"main_events": ["事件1", "事件2", "事件3"],

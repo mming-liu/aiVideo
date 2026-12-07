@@ -105,7 +105,9 @@ def outline_structure_problems(plan) -> list:
 
     规则来源（逐条对应 `_validate_outline` 的检查项）：
 
-    - `main_events`：必须是列表、3–6 条、逐项非空字符串（"C2 修复 08-11"第 1 条）；
+    - `main_events`：必须是列表、3–8 条、逐项非空字符串（"C2 修复 08-11"第 1 条；
+      2026-12-07 上限 6 → 8：4847 字长章自然有 7–8 个事件节点，旧上限导致第 1 章
+      3 次规划里 2 次因条数白打回，下限仍守 3 不放松）；
     - `climax`：非空（"C2 修复 08-11"第 2 条）；
     - `required_facts` / `causal_chain` / `shot_beats`：非空；其中**编号字段**不许有非法项
       （`_reject_malformed_numbered_items` 的口径——删项会移动 B/D/F 编号）；
@@ -158,9 +160,9 @@ def outline_structure_problems(plan) -> list:
         _n_events = len([_e for _e in _events
                          if isinstance(_e, str) and (_indexed or _e.strip())])
         _bad_item = any(x["code"] == "structure_events_item_type" for x in _out)
-        if _n_events and not 3 <= _n_events <= 6:
+        if _n_events and not 3 <= _n_events <= 8:
             _rec("structure_events_count", "plan", None, "main_events",
-                 "`main_events` 须有 3–6 条（现在 %d 条）" % _n_events)
+                 "`main_events` 须有 3–8 条（现在 %d 条）" % _n_events)
         elif _n_events == 0 and not _bad_item:
             _rec("structure_events_count", "plan", None, "main_events",
                  "`main_events` 为空")
@@ -594,7 +596,7 @@ def _validate_outline(outline: dict | None, novel_text: str = "") -> dict | None
     """大纲合法性校验（C2 修复 08-11）.
 
     校验项：
-    1. main_events 有 3-6 条非空事件（空列表/全空串 → 不合格）
+    1. main_events 有 3-8 条非空事件（空列表/全空串 → 不合格）
     2. climax 非空（高潮事件是分镜分布的锚点，空则锚点失效）
     3. required_facts / causal_chain 非空，shot_beats 至少覆盖每条事件
     4. 净化：列表元素 strip；**编号字段（shot_beats / dialogue_lines /

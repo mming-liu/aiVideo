@@ -45,9 +45,9 @@ def test_router_whitelist(codes, voice_ctx, expected):
 
 
 def test_regeneration_feedback_lists_every_rejected_reason():
-    problems = [{"code": "main_events", "reason": "`main_events` 须有 3–6 条（现在 7 条）"}]
+    problems = [{"code": "main_events", "reason": "`main_events` 须有 3–8 条（现在 9 条）"}]
     block = lw._build_regen_feedback(problems)
-    assert "整稿重新输出" in block and "须有 3–6 条（现在 7 条）" in block
+    assert "整稿重新输出" in block and "须有 3–8 条（现在 9 条）" in block
     assert "合并节拍" in block and 'carrier="visual"' in block
     assert lw._build_regen_feedback([]) == ""
 

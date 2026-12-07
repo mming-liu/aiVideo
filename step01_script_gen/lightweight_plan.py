@@ -99,7 +99,7 @@ LIGHTWEIGHT_SCHEMA = {
             "climax": {"type": "string"},
             "end_hook": {"type": "string"},
             "omittable": {"type": "array", "items": {"type": "string"}},
-            "events": {"type": "array", "minItems": 3, "maxItems": 6, "items": {
+            "events": {"type": "array", "minItems": 3, "maxItems": 8, "items": {
                 "type": "object",
                 "properties": {
                     "summary": {"type": "string"},
@@ -146,7 +146,7 @@ LIGHTWEIGHT_SCHEMA = {
 LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计划**（只做内容取舍，编号由代码生成）
 
 ## 要给出的内容
-1. `events`：本章 3–6 个主要事件，**按时间顺序**。每个事件写 `summary`（一句话）和 `beats`
+1. `events`：本章 3–8 个主要事件，**按时间顺序**。每个事件写 `summary`（一句话）和 `beats`
    （该事件的节拍，按发生顺序；每条节拍是一个叙事单元，不是一个镜头）。
 2. 每条节拍：
    - `text`：画面上**可观察**的人物动作、姿态、道具与环境（可演，不写心理概括）；
