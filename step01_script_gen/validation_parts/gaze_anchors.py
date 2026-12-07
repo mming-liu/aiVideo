@@ -596,41 +596,9 @@ def _check_frame_desc_anchors(text: str, label: str,
             f"（规则13.7 防漂色）——不重述时衣服色只靠肖像软锚，重渲必漂。"
         )
     return out
-def _check_ff_desc_anchors(shots: list[dict], hook: dict = None,
-                           characters: list | None = None) -> dict:
-    """Plan A（2026-08-14 → v6.35 补 lf 对称）：ff_desc/lf_desc 全锚点检查.
-
-    v6.35（08-15 审计 P17 遗留）：锚点此前只查 ff_desc，尾帧同样喂图片模型，
-    缺锚 → 尾帧漂色/比例漂/威胁背对，首尾帧风格断裂。A/B/D 三类锚点现对称
-    套到 lf_desc。
-    """
-    issues, warnings = [], []
-    labels = [(s, f"镜头{s.get('index', '?')}") for s in shots]
-    if hook and isinstance(hook, dict):
-        labels.append((hook, "钩子镜头(index=0)"))
-
-    known_chars = {c.get("identifier") for c in (characters or []) if c.get("identifier")}
-    char_dress = {c.get("identifier"): c.get("dynamic_features", "")
-                  for c in (characters or []) if c.get("identifier")}
-
-    for shot, label in labels:
-        ff = (shot.get("ff_desc") or "").strip()
-        lf = (shot.get("lf_desc") or "").strip()
-        # 尾帧画面描述：ff/lf 内容相同时不重复检查（lf 继承 ff 锚点）
-        if ff and lf and ff == lf:
-            lf = ""
-        for frame_text, frame_tag in ((ff, "ff_desc"), (lf, "lf_desc")):
-            if not frame_text:
-                continue
-            for w in _check_frame_desc_anchors(
-                frame_text, f"{label}: {frame_tag}", known_chars, char_dress,
-            ):
-                warnings.append(w)
-
-    # --- C. 场景物体首现镜尺寸锚（规则25，需 objects_bank；ff 专属——
-    # bank 注入同时兜底 lf，lf 免写） ---
-    warnings.extend(_check_size_anchor_warnings(shots, hook))
-
-    for w in warnings:
-        _get_logger().warn(f"ff描述锚点: {w}")
-    return {"pass": True, "issues": issues, "warnings": warnings}
+# Phase 3a（2026-12-07）：`_check_ff_desc_anchors`（Plan A，ff/lf 全锚点检查）已退场。
+# 判据：`return {"pass": True, "issues": [], "warnings": [...]}`——issues 恒空、
+# 只出 warnings、永不阻塞；Phase 1 后 `regen._REPAIR_PRIORITY_CATEGORIES` 已无生产
+# 消费点（全仓仅测试引用），定向修复轮不再按该 code 触发。第 1 章实测 41 条 advisory，
+# 锚点语义核查统一交给终审。底层 `_check_frame_desc_anchors` / `_check_size_anchor_warnings`
+# 保留（仍被其他检查复用）。
