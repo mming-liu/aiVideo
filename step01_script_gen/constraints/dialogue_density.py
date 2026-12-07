@@ -22,6 +22,9 @@ if str(_PROJECT_ROOT) not in sys.path:
 from .base import Constraint
 from .types import RepairRecord, Severity
 
+# 「旁白：/画外音：」是不播出标签，判定与 TTS/估时共用同一份唯一实现。
+from shared.dialogue import strip_narration_label
+
 # R4（2026-12-06 constraints 收敛）：`dialogue_grounding`（纯报告，已退场）的
 # 两个抽取工具是本约束（写入者）的唯一消费面——原样搬入，不再依赖已删除模块。
 # 引号正则/拟声词表仍取自 `gap_analysis`（单一事实源，v6.63.1 口径）。
@@ -503,6 +506,11 @@ class DialogueDensityConstraint(Constraint):
                 continue
             narr = str(shot.get("narration_segment") or "").strip()
             if not narr:
+                continue
+            # 「旁白：/画外音：」是**不播出**的叙述标签：它声明这段文本是旁白，
+            # 不是被拆开的引语延续句。硬拼说话人会把标签写到中间
+            # （“张十三道：旁白：…”），污染播出正文与字幕（第 1 章实跑暴露）。
+            if strip_narration_label(narr) != narr:
                 continue
             if _has_dialogue(narr):
                 sp = _extract_speaker_from_narration(narr)
