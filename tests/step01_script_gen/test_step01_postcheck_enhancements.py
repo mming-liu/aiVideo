@@ -374,9 +374,38 @@ def test_s1_5_legacy_support_id_is_advisory_not_blocking():
     assert issue.severity == "advisory"
     assert is_blocking(issue) is False
     assert issue.repairable is False
-    assert issue.shot_id == 1
-    assert issue.field_path == "frame_layouts.ff.support.id"
+    assert issue.shot_id is None  # Phase 3a：根因是脚本级，跨镜同因聚合为 1 条
+    assert issue.field_path == "frame_layouts.support.id"
     assert "载具一号" in issue.evidence
+
+
+def test_s1_5_same_root_cause_across_shots_is_aggregated():
+    """Phase 3a：同一根因（缺 spatial_contract v1）跨 N 镜 → 只报 1 条脚本级 advisory.
+
+    第 1 章实测这条规则独占 25 条同文告警（217 条里最大单一噪音源）。
+    聚合后镜头号与 id 全部保留在 message/evidence，不丢定位信息。
+    """
+    layout = {"ff": [{"name": "阿甲", "on_screen": True,
+                      "support": {"id": "载具一号"}}], "lf": [], "kfs": []}
+    script = {
+        "characters": CHARACTERS,
+        "shots": [
+            _shot(index=1, frame_layouts=layout),
+            _shot(index=2, frame_layouts=layout),
+            _shot(index=3, frame_layouts={"ff": [{"name": "阿甲", "on_screen": True,
+                                                  "support": {"id": "载具二号"}}],
+                                          "lf": [], "kfs": []}),
+        ],
+    }
+    issues = _by_code(_collect(script), "support_id_unregistered")
+    assert len(issues) == 1, "同根因不应按镜重复记账"
+    issue = issues[0]
+    assert issue.severity == "advisory" and is_blocking(issue) is False
+    assert issue.repairable is False
+    assert issue.shot_id is None
+    assert "3 个镜头" in issue.message
+    assert "1,2,3" in issue.evidence
+    assert "载具一号" in issue.evidence and "载具二号" in issue.evidence
 
 
 def test_s1_5_vehicle_scene_object_missing_dimensions():

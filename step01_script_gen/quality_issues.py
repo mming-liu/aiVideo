@@ -2063,37 +2063,50 @@ def _support_registration_issues(script: dict) -> list[Issue]:
         targets = [("hook", script.get("hook"))] if isinstance(script.get("hook"), dict) else []
         targets += [(shot.get("index", i + 1), shot)
                     for i, shot in enumerate(script.get("shots") or [])]
+        # Phase 3a（2026-12-07）：**同一根因只记 1 条**。
+        #
+        # 旧实现按镜逐条 append：一部 25 镜的章因「缺 spatial_contract v1」这**一个**
+        # 事实产生 25 条同文 advisory（第 1 章实测 217 条里占 25 条，是最大单一噪音源）。
+        # 根因是脚本级而不是镜头级，故聚合为一条、`shot_id=None`（与
+        # `scene_object_size_missing` 同口径），镜头集合与 id 集合全部塞进 message/evidence，
+        # **不丢定位信息**。本条 `repairable=False`、不进修复轮、不阻断，聚合不改变任何
+        # 生成或提交决策。
+        hit_shots: list[str] = []
+        hit_ids: list[str] = []
         for shot_id, shot in targets:
             if not isinstance(shot, dict):
                 continue
-            unregistered: list[str] = []
-            first_path = ""
-            for frame_id, entries in frame_entries_of(shot):
+            local: list[str] = []
+            for _frame_id, entries in frame_entries_of(shot):
                 for entry in entries:
                     support = entry.get("support")
                     if not isinstance(support, dict):
                         continue
                     raw_id = support.get("id")
                     support_id = raw_id.strip() if isinstance(raw_id, str) else ""
-                    if not support_id or support_id in unregistered:
+                    if not support_id or support_id in local:
                         continue
-                    unregistered.append(support_id)
-                    if not first_path:
-                        first_path = f"frame_layouts.{frame_id}.support.id"
-            if not unregistered:
+                    local.append(support_id)
+            if not local:
                 continue
+            hit_shots.append(str(shot_id))
+            for support_id in local:
+                if support_id not in hit_ids:
+                    hit_ids.append(support_id)
+        if hit_shots:
+            shown_shots = ",".join(hit_shots[:10]) + ("…" if len(hit_shots) > 10 else "")
             issues.append(Issue(
                 code="support_id_unregistered", severity="advisory",
                 message=(
-                    f"镜头{shot_id} 的 frame_layouts 使用 support.id="
-                    f"{'、'.join(unregistered)}，但 script.spatial_contract 为 "
+                    f"{len(hit_shots)} 个镜头（{shown_shots}）的 frame_layouts 使用 "
+                    f"support.id={'、'.join(hit_ids)}，但 script.spatial_contract 为 "
                     f"{version_label}（不是 v1 登记）——存在 support.id 却没有登记的空间"
                     "实例：Step02a 无法据登记注入载具/空间的真实尺寸锚点，跨镜空间连戏"
                     "也无从校验，只能到出图阶段才发现。修法：在 spatial_contract.spaces "
                     "里登记这些 id（含 scene_object/尺寸、regions、reference），或移除"
                     "未登记的 support.id。旧格式仍可继续运行（本条 advisory 不阻断）。"),
-                shot_id=shot_id, field_path=first_path,
-                evidence=", ".join(unregistered[:8]),
+                shot_id=None, field_path="frame_layouts.support.id",
+                evidence=f"镜头:{shown_shots}; id:{','.join(hit_ids[:8])}",
                 # 显式「无字段级修复目标」→ 定向修复不授权（与 prop_state_anchor
                 # 同口径的三态约定：[] 比 None 更明确，避免文案关键词回退把授权面
                 # 撑到整块 frame_layouts）。本项 advisory 本就不会进修复轮。
