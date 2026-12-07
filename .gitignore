@@ -195,6 +195,8 @@ tools/motion_runtime/.browsers/
 # 目录一旦放行，其内文件不再被它匹配），否则归档在 git 眼里等于删除
 # （2026-09-28 复核指出：普通 `git add docs/archive` 会被忽略规则挡下）。
 !/docs/archive/
+# 2026-12-07 Phase 4-2：动态分集轻量设计（docs 根第 2 份受控文档，总纲之外仅此一份；后续新增设计稿放 docs/archive/ 或专题子目录）。
+!/docs/step01_dynamic_episode_split_design.md
 # 2026-10-30（R06/R03/R05/R08）：本包交付记录（已归档至 docs/archive/）。
 !docs/step02a-frame-contract/
 # 2026-11-28：离线优化计划（O0–O6）取证记录，逐包一份基线/收口记录

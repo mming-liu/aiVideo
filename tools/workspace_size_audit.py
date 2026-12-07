@@ -647,7 +647,7 @@ def _build_cli() -> StandardCliTool:
     ap.add_argument("--max-tools-py", type=int, default=33,
                     help="tools/ 顶层 .py 棘轮上限（默认 33）")
     ap.add_argument("--max-docs-root-md", type=int, default=1,
-                    help="docs/ 根目录受控 .md 棘轮上限（默认 1）")
+                    help="docs/ 根目录受控 .md 棘轮上限（默认 2）")
     ap.add_argument("--stamp", default=_dt.date.today().isoformat(),
                     help="报告文件名日期戳，默认今天（YYYY-MM-DD）")
     return cli
