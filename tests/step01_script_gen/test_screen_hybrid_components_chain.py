@@ -15,11 +15,9 @@
 from __future__ import annotations
 
 import copy
-import json
 import sys
 from pathlib import Path
 
-import pytest
 
 _ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_ROOT) not in sys.path:
@@ -27,7 +25,6 @@ if str(_ROOT) not in sys.path:
 
 from shared import content_verification as cv                            # noqa: E402
 from shared import presentation_contract as pc                           # noqa: E402
-from step01_script_gen import outline as o                               # noqa: E402
 from step01_script_gen import plan_feasibility as pf                     # noqa: E402
 from tests import verification_helpers as vh                             # noqa: E402
 
@@ -158,29 +155,6 @@ def _record_for(view, table, *, verdict=None, root_only=False):
             pf._source_norm(_SRC) else [],
             "reason": ""})
     return _rec
-
-
-class _FixedVerify:
-    """固定核验服务：按 `(候选摘要)` 逐次回放给定记录；**记录数足以断言调用次数**."""
-
-    def __init__(self, record_factory):
-        self.factory = record_factory
-        self.calls: list = []
-
-    def __call__(self, view, digest):
-        self.calls.append(str(digest))
-        _rec = self.factory(view)
-        _rec["plan_digest"] = str(digest)
-        return _rec
-
-
-def _controller(record_factory, *, deadline_at=None):
-    from step01_script_gen.content_verify import novel_identity
-    from shared.content_verification import VerificationController
-    return VerificationController(
-        verify=_FixedVerify(record_factory), deadline_at=deadline_at,
-        rule_version=cv.DEFAULT_RULE_VERSION, log=lambda *a: None,
-        novel_digest=novel_identity(_SRC)["digest"])
 
 
 # ---------------------------------------------------------------------------

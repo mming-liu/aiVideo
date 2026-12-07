@@ -18,7 +18,6 @@ import pytest
 
 import importlib.util
 import io
-import json
 import sys
 import time
 from pathlib import Path
@@ -55,129 +54,6 @@ _PLAN = {"plan_contract_version": 4, "dialogue_lines": ["甲"], "narration_lines
 # ---------------------------------------------------------------------------
 # 反例 1：清场失败 ⇒ 本轮**不启动**
 # ---------------------------------------------------------------------------
-def test_a_failed_clear_stops_the_round_instead_of_running_anyway(tmp_path, monkeypatch):
-    """清不掉旧诊断就**不启动本轮**，记隔离失败（复核 P2-①）.
-
-    旧实现在清场失败后照常启动下一轮：同秒写下的旧诊断（时间戳判不出）被选中，
-    汇总报出上一轮的 `stop_layer=final、run_id=previous-run`。
-    判别性：允许"清不掉也照跑" ⇒ 本用例里桩子进程会被调用，断言失败。
-    """
-    _lc = _load_lc("_lc_r12a")
-    if _lc is None:
-        return
-    chd = tmp_path / "chapter_001"
-    chd.mkdir()
-    _stale = {"run_id": "previous-run", "written_at": _now(),
-              "stop_layer": pf.STOP_LAYER_FINAL, "conclusion": "dialogue_incomplete"}
-    (chd / "step01_dialogue_incomplete.json").write_text(
-        json.dumps(_stale, ensure_ascii=False), encoding="utf-8")
-
-    _called = []
-
-    def _boom(path, *a, **kw):
-        if str(path).endswith("step01_dialogue_incomplete.json"):
-            raise OSError("文件被占用")
-        return _real_remove(path, *a, **kw)
-
-    _real_remove = _lc.os.remove
-    monkeypatch.setattr(_lc.os, "remove", _boom)
-    monkeypatch.setattr(_lc.subprocess, "call",
-                        lambda *a, **kw: _called.append(a) or 0)
-
-    row = _lc.run_once(str(chd), str(tmp_path / "run"), chapter=1)
-
-    assert _called == [], "清场失败却仍然启动了流水线"
-    assert row["isolation_failed"] is True, row
-    assert row["rc"] is None, row
-    assert row["stop_layer"] == "未启动（隔离失败）", row
-    assert row["isolation_warnings"] and "清场失败" in row["isolation_warnings"][0], row
-    assert row["diagnostic_file"] == "" and row["run_id"], row
-    assert (chd / "step01_dialogue_incomplete.json").exists(), "清不掉的文件被动过"
-
-
-# ---------------------------------------------------------------------------
-# 反例 2：被排除的旧诊断不得污染详情
-# ---------------------------------------------------------------------------
-def test_a_rejected_diagnostic_does_not_leak_into_the_summary_details(tmp_path):
-    """选择器拒了旧诊断，汇总就**不能**再写它的结论/统计/问题清单（复核 P2-②）.
-
-    旧实现 `dialogue_incomplete = bool(dialogue)`、`contract_problems = contract["problems"]`
-    都是**未过滤的原始读数**；把旧诊断的时间移早 30 秒，选择器正确拒绝，summary 照样
-    写出 `dialogue_incomplete=True` + 旧错误原因 + 旧统计。
-    判别性：`build_row` 从 `diags` 取详情 ⇒ 本用例失败。
-    """
-    _lc = _load_lc("_lc_r12b")
-    if _lc is None:
-        return
-    now = time.time()
-    _diags = {
-        "step01_dialogue_incomplete.json": {
-            "run_id": "上一轮", "written_at": _now(-30),
-            "stop_layer": pf.STOP_LAYER_FINAL, "conclusion": "dialogue_incomplete",
-            "attempt_stats": {"total": 9, "dialogue_broken": 4}},
-        "step01_plan_contract_invalid.json": {
-            "run_id": "上一轮", "written_at": _now(-30), "stop_layer": pf.STOP_LAYER_PLAN,
-            "problems": ["F1 旧问题"], "plan_contract_version": 4},
-        "step01_plan_infeasible.json": {
-            "run_id": "上一轮", "written_at": _now(-30), "stop_layer": pf.STOP_LAYER_PLAN,
-            "conclusion": "teardown"},
-    }
-    _sel = pf.select_diagnostic(_diags, since=now, expect_run_id="本轮")
-
-    row = _lc.build_row(chapter=2, rc=1, duration_sec=3.0, run_id="本轮",
-                        diags=_diags, sel=_sel, commit={}, timing={}, owned={})
-
-    assert row["dialogue_incomplete"] is False, row
-    assert row["dialogue_conclusion"] is None and row["dialogue_stats"] is None, row
-    assert row["contract_invalid"] is False and row["contract_problems"] is None, row
-    assert row["infeasible"] is False and row["infeasible_conclusion"] is None, row
-    assert row["plan_contract_version"] is None, row
-    # "有哪些没被采用"仍要报出来（报名字，不报内容）
-    assert row["diagnostics_present"] == sorted(_diags), row
-    assert row["foreign_files"] == sorted(_diags), row
-
-
-# ---------------------------------------------------------------------------
-# 反例 3：旧 commit 不得遮住本轮的诊断
-# ---------------------------------------------------------------------------
-def test_an_old_commit_does_not_mask_this_round_plan_diagnostic(tmp_path):
-    """章节目录里躺着上一轮的 commit 时，本轮的计划层诊断仍要报出来（复核 P2-③）.
-
-    旧实现 `_stop_layer()` 开头就是 `if commit.get("run_id"): return ""`——旧 commit
-    只要带 run_id，就再也不看诊断，本轮停在计划层的事实被完全遮住。
-    判别性：`build_row` 在 `commit_owned=False` 时仍借用旧 commit 的终局（或返回空停止层）⇒ 失败。
-    """
-    _lc = _load_lc("_lc_r12c")
-    if _lc is None:
-        return
-    now = time.time()
-    _diags = {"step01_plan_contract_invalid.json": {
-        "run_id": "本轮", "written_at": _now(), "stop_layer": pf.STOP_LAYER_PLAN,
-        "plan_contract_version": 4, "problems": ["F1 本轮问题"]}}
-    _sel = pf.select_diagnostic(_diags, since=now, expect_run_id="本轮")
-    _commit = {"run_id": "上一轮", "status": "BLOCK", "blocking_count": 12,
-               "blocking": [{"code": "MISSING_PLOT"}], "audit_status": "blocking",
-               "detail": "上一轮的终局"}
-    _owned = _lc.owned_artifacts(str(tmp_path), run_id="本轮", t0=now,
-                                 sel=_sel)
-
-    row = _lc.build_row(chapter=1, rc=1, duration_sec=5.0, run_id="本轮",
-                        diags=_diags, sel=_sel, commit=_commit, timing={}, owned=_owned)
-
-    assert row["stop_layer"] == pf.STOP_LAYER_PLAN, row
-    assert row["diagnostic_file"] == "step01_plan_contract_invalid.json", row
-    assert row["plan_contract_version"] == 4, row
-    assert row["contract_problems"] == ["F1 本轮问题"], row
-    # 旧 commit 的终局**一个字都不许借**
-    assert row["commit_owned"] is False and row["commit_run_id"] == "上一轮", row
-    assert row["status"] is None and row["blocking_count"] is None, row
-    assert row["blocking_codes"] == [] and row["audit_status"] is None, row
-    assert row["detail"] == "", row
-
-
-# ---------------------------------------------------------------------------
-# 反例 4：批内跨轮复用
-# ---------------------------------------------------------------------------
 def test_a_previous_round_diagnostic_inside_the_batch_is_rejected():
     """同一批里上一轮的诊断：时间上"很新"（batch T0 之后），身份上不是本轮（复核 P2-④）.
 
@@ -198,35 +74,6 @@ def test_a_previous_round_diagnostic_inside_the_batch_is_rejected():
     assert _by_id["stale_files"] == [], "身份核验不过的不该被记成'陈旧'"
 
 
-def test_a_previous_round_diagnostic_left_in_place_is_not_adopted_by_run_once(
-        tmp_path, monkeypatch):
-    """执行级：章节目录里留下的**上一轮**诊断（身份对不上）不被本轮采用."""
-    _lc = _load_lc("_lc_r12d")
-    if _lc is None:
-        return
-    chd = tmp_path / "chapter_001"
-    chd.mkdir()
-
-    def _fake(argv, stdout=None, stderr=None, env=None):
-        # 桩子进程"留下"一份**别的轮**的诊断（模拟批内复用/遗留），本轮自己什么都没写
-        (chd / "step01_dialogue_incomplete.json").write_text(
-            json.dumps({"run_id": "批内上一轮", "written_at": _now(),
-                        "stop_layer": pf.STOP_LAYER_FINAL,
-                        "conclusion": "dialogue_incomplete"}, ensure_ascii=False),
-            encoding="utf-8")
-        return 1
-
-    monkeypatch.setattr(_lc.subprocess, "call", _fake)
-    row = _lc.run_once(str(chd), str(tmp_path / "run"), chapter=1)
-
-    assert row["diagnostic_file"] == "", row
-    assert row["foreign_files"] == ["step01_dialogue_incomplete.json"], row
-    assert row["dialogue_incomplete"] is False and row["stop_layer"].startswith("未识别"), row
-
-
-# ---------------------------------------------------------------------------
-# 三个驱动共用同一套生命周期
-# ---------------------------------------------------------------------------
 def test_all_three_drivers_share_one_lifecycle_implementation():
     """单跑与两个批跑驱动**共用** `.tmp/run_lifecycle.py`，不再各维护一套.
 

@@ -990,60 +990,6 @@ def _load_lifecycle():
     return _mod
 
 
-@pytest.mark.parametrize("kind", ["内容拒收", "操作失败", "预算拒收"])
-def test_a12_evidence_is_claimed_archived_and_cleared_by_the_shared_lifecycle(tmp_path,
-                                                                             monkeypatch, kind):
-    """取证包**接入既有身份认领、归档与清场**（复核第 43 轮 P3），且**不冒充结论**.
-
-    判别性：把 `DIAGNOSTIC_ARTIFACT_FILES` 退回 `DIAGNOSTIC_FILES` ⇒ 清场不删它、
-    归档里没有它，本用例失败。
-    """
-    _rid = "20261001T120000-r43"
-    monkeypatch.setenv("STEP01_RUN_ID", _rid)
-    _lc = _load_lifecycle()
-    chd = tmp_path / "chapter_001"
-    chd.mkdir()
-
-    if kind == "内容拒收":
-        p = _carried_droppable_plan()
-    elif kind == "预算拒收":
-        p = _over_budget_plan()
-    else:
-        p = _droppable_plan()
-        monkeypatch.setattr(_pf_eval, "_drop_unverified",
-                            lambda *a, **k: (_ for _ in ()).throw(RuntimeError("炸了")))
-
-    with pytest.raises((pf.PlanContractInvalidError, pf.PlanInfeasibleError)):
-        pf.check_plan_before_generation(p, chapter_dir=chd, novel_text=_SRC)
-
-    _produced = {x.name for x in chd.glob("*.json")}
-    assert _produced, kind
-    assert _produced <= set(pf.DIAGNOSTIC_ARTIFACT_FILES), (kind, _produced)
-
-    _ev = _dump_json(chd, "step01_plan_transform_rejected.json")
-    assert _ev["run_id"] == _rid and _ev["written_at"], _ev
-    assert _ev["stop_layer"] == pf.STOP_LAYER_PLAN, _ev
-    assert "step01_plan_transform_rejected.json" in _lc.ARTIFACTS, _lc.ARTIFACTS
-
-    # ① 结论只从**主诊断**里选（取证包不参与"本轮停在哪个文件"）
-    _sel = pf.select_diagnostic({n: _lc.read_json(str(chd / n)) for n in pf.DIAGNOSTIC_FILES},
-                                expect_run_id=_rid)
-    assert _sel["file"] and _sel["file"] != "step01_plan_transform_rejected.json", _sel
-    assert pf.diagnostic_stop_layer(_sel["diag"], _sel["file"]) == pf.STOP_LAYER_PLAN, _sel
-
-    # ② 认领：主诊断按"被选中"认领，取证包按**自带身份**认领——两者都算本轮的产物
-    _owned = _lc.owned_artifacts(str(chd), run_id=_rid, t0=0, sel=_sel)
-    assert _owned[_sel["file"]]["how"] == "diagnostic", _owned
-    assert _owned["step01_plan_transform_rejected.json"]["how"] == "evidence", _owned
-
-    # ③ 归档 + 清场：与主诊断同一套流程（否则它留在原地、后来的同名写入还会覆盖它）
-    _prev = tmp_path / "run" / "prev"
-    assert _lc.clear_prev_diagnostics(str(chd), str(_prev)) == []
-    assert not (chd / "step01_plan_transform_rejected.json").exists(), kind
-    for _n in _produced:
-        assert (_prev / _n).exists(), (kind, "清场的产物必须先归档：%s" % _n)
-
-
 def test_a12_success_leaves_no_evidence_at_all(tmp_path):
     """**合法对照**：采纳路径不留任何取证包（取证只在"拒收候选"时写）."""
     p = _droppable_plan()

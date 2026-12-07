@@ -44,25 +44,6 @@ _KEYFRAME = {
     "additionalProperties": False,
 }
 
-# 规则51 多人站位蓝图：本镜所有出镜角色的结构化站位（_SHOT 与 _HOOK 共用）。
-# LLM 显式给 position/facing/role，供站位清单/帧锚定/校验直读，治站位混乱与比例失衡。
-# 空镜/无角色填 []；每个出镜角色必须写入。
-_CHAR_LAYOUT = {
-    "type": "array",
-    "items": {
-        "type": "object",
-        "properties": {
-            "name": {"type": "string", "description": "角色名，须与顶层 characters.identifier 一致"},
-            "position": {"type": "string", "description": "画面位置：画左/画右/画中/前景/中景/后景，可组合（如 画左前景）"},
-            "facing": {"type": "string", "description": "朝向：面向画左/面向画右/面向镜头/背对镜头/面向[另一角色名]"},
-            "role": {"type": "string", "enum": ["主", "次", "背景"], "description": "画面主次：主要人物/次要人物/背景群演"},
-        },
-        "required": ["name", "position", "facing"],
-        "additionalProperties": False,
-    },
-    "description": "本镜所有出镜角色的站位布局（规则51多人站位蓝图）；空镜为 []",
-}
-
 # v6.57+：per-frame 出镜表（事实源唯一化第一步）
 # 替代 v6.35 char_layout 单一站位表：spec 逐帧独立，因为 lf 角色可能与 ff 不同
 # （威胁源入水/受害方倒下），per-frame 才能正确表达，治 lf 互斥 + kf 全用 ff+lf

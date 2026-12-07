@@ -3026,7 +3026,9 @@ def check_repo_hygiene(
     root: Path | str,
     *,
     max_tools_py: int = 33,
-    max_docs_root_md: int = 1,
+    # 2026-12-07 Phase 4-2：docs 根受控文档 = 中长期总纲 + 动态分集设计稿（2 份）；
+    # 增删根文档须同步改此上限，专题文档一律放 docs/<topic>/ 或 docs/archive/。
+    max_docs_root_md: int = 2,
 ) -> dict[str, Any]:
     """H2 防文件膨胀硬门禁（只读、确定性）：散落文件、棘轮数量上限、文档断链、output 布局与 scratch 残留检查."""
     root_p = Path(root).resolve()

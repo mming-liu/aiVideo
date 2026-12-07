@@ -556,7 +556,6 @@ def test_gap_regen_prompt_puts_the_contract_last():
 
 def test_every_full_draft_entry_renders_the_anchor_with_the_plan():
     """锚点侧接线（契约块之外的那一半）：超限收敛此前漏了大纲锚点."""
-    import inspect
     import step01_script_gen.main as m
 
     assert 'outline_anchor: str = ""' in step01_getsource(m._regen_over_limit), (
@@ -631,48 +630,6 @@ def _patch_outline_service(monkeypatch, script: list) -> dict:
 
 
 
-
-
-
-
-
-
-def _patch_budget_verification(monkeypatch):
-    """预算/缓存测试固定语义轴通过；语义本身由入口反例另测。"""
-    from step01_script_gen import content_verify
-    from shared.content_verification import display_carriers, frozen_obligations
-
-    def verify(view, digest, **kwargs):
-        facts = []
-        for fact in view['frozen_facts']:
-            uid = fact['uid']
-            carriers = display_carriers(view, uid)
-            facts.append({'fact_uid': uid, 'verdict': 'supported',
-                          'support_spans': [c['text'] for c in carriers],
-                          'missing': '', 'suggested_carriers': [],
-                          'obligations': [dict(o, verdict='supported', missing='', reason='',
-                                              evidence=[{'carrier_uid': c['uid'],
-                                                         'exhibitor_span': c['text']} for c in carriers])
-                                          for o in frozen_obligations(view)[uid]]})
-        raw = {'coherence': {'beat_uids': [b['uid'] for b in view['beats']],
-                            'dependencies': [{'beat_uid':b['uid'],'requires_before':[],
-                                              'reason':'预算测试显式夹具'} for b in view['beats']],
-                            'verdict': 'supported', 'conflict_beats': [],
-                            'evidence_spans': [_LINES[0]], 'reason': '预算测试显式固定整体一致性通过'},
-               'source_support': [{'fact_uid': f['uid'], 'verdict': 'supported',
-                                   'evidence_spans': [_LINES[0]], 'reason': ''}
-                                  for f in view['frozen_facts']],
-               'facts': facts,
-               'voice_units': [{'unit_uid': u['uid'], 'verdict': 'supported',
-                                'source_kind': 'novel_speech', 'speaker': '测试说话人',
-                                'echo_text': u['text'], 'reason': ''}
-                               for u in view['dialogue_units']]}
-        record, bad = content_verify.parse_verification_response(json.dumps(raw, ensure_ascii=False))
-        assert not bad
-        record.update(plan_digest=digest, novel_digest=kwargs['novel_digest'])
-        return record
-
-    monkeypatch.setattr(content_verify, 'verify_view_with_service', verify)
 
 
 

@@ -364,9 +364,13 @@ def test_full_chain_reaches_generator_via_plan_entry(name, tmp_path, monkeypatch
     for term in sample["expect"]["no_terms"]:
         assert term not in joined, (term, joined)
 
-    # 修订决策确实记录了本轮前后身份（同一候选身份，不是事后补造）。
-    assert prepared["decision"]["revision_before"] != \
-        prepared["decision"]["revision_after"]
+    # 修订决策记录本轮按镜提交的前后阻塞读数（Phase 1 起整镜替换按镜提交，
+    # 决策字典不再携带 revision_before/revision_after；身份链路由 script_revision 承担）。
+    assert prepared["decision"]["accepted"] is True, prepared["decision"]
+    assert prepared["decision"]["accepted_targets"], prepared["decision"]
+    assert prepared["decision"]["per_shot"], prepared["decision"]
+    assert prepared["decision"]["before_blocking"] >= \
+        prepared["decision"]["after_blocking"], prepared["decision"]
 
 
 def test_legal_plan_adjustment_reaches_generator(tmp_path, monkeypatch):
@@ -375,6 +379,12 @@ def test_legal_plan_adjustment_reaches_generator(tmp_path, monkeypatch):
     prepared = _prepare_chain(sample, tmp_path, monkeypatch)
     from step02a_frame_gen.execution_plan import build_visual_plan
     shot = prepared["projected"]["shots"][0]
+    # 尾帧生成要求首帧存在（生产约束）：按生产单源路径（chapter_dir/vimax_working/shots）
+    # 预置一张首帧，再构建计划；否则 `last_frame_first_frame_missing` 会把合法计划判 blocked。
+    from shared.paths import FIRST_FRAME_FILENAME, shot_work_dir
+    ff_dir = shot_work_dir(int(shot["index"]))
+    ff_dir.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), (18, 24, 30)).save(ff_dir / FIRST_FRAME_FILENAME)
     plan = build_visual_plan(
         prepared["projected"], scope=sample["scope"],
         only_indices=prepared["indices"], frames={"lf"},
@@ -384,10 +394,10 @@ def test_legal_plan_adjustment_reaches_generator(tmp_path, monkeypatch):
         "unresolved": plan.get("unresolved"),
         "shot_issues": [e.get("issues") for e in plan.get("shots") or []],
     }
-    # 尾帧生成要求首帧存在（生产约束）：预置一张首帧，不让它参与本断言。
-    ff_dir = tmp_path / "work" / "shots" / str(shot["index"])
-    ff_dir.mkdir(parents=True, exist_ok=True)
-    Image.new("RGB", (64, 64), (18, 24, 30)).save(ff_dir / "first_frame.png")
+    # 生成器入口按调用方 work_dir 定位帧文件（预检用全局 chapter 路径），两处都备好。
+    gen_ff = tmp_path / "work" / "shots" / str(shot["index"]) / FIRST_FRAME_FILENAME
+    gen_ff.parent.mkdir(parents=True, exist_ok=True)
+    Image.new("RGB", (64, 64), (18, 24, 30)).save(gen_ff)
     prompts = _run_gen_all_frames(prepared, tmp_path, monkeypatch, plan=plan,
                                   frames={"lf"})
     assert prompts
