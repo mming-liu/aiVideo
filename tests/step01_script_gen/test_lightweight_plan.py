@@ -185,7 +185,8 @@ def test_only_long_voice_is_replaced_in_the_single_revision():
     assert res["executable"], res["failure"]
     assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits"]
     assert all(value in svc.prompts[0]
-               for value in ("10 条", "280 字", "42 个汉字", f"55–{vr.target_sec():g}"))
+               for value in ("10 条", "280 字", "42 个汉字",
+                             "55–%g" % max(55.0, vr.target_sec() - 12.0)))
     assert "只有这一次修订机会" in svc.prompts[1]
     rows = vr.prepare(answer, source)["rows"]
     assert [r["id"] for r in rows if r["editable"]] == ["N1"]
