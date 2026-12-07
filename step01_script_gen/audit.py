@@ -847,7 +847,35 @@ def _env_int(name: str, default: int, *, minimum: int | None = None) -> int:
     return _n
 
 
-def _audit_request_params(*, model: "str | None") -> dict:
+def _resolve_audit_reasoning_effort(
+    *,
+    reasoning_effort: "str | None" = None,
+    is_delta: bool = False,
+) -> "str | None":
+    """解析终审思考档位：显式实参 > 增量专用 env（默认 none） > 全局终审 env."""
+    if reasoning_effort is not None and str(reasoning_effort).strip():
+        return str(reasoning_effort).strip()
+    if is_delta:
+        delta_env = (os.getenv("AUDIT_DELTA_REASONING_EFFORT") or "").strip()
+        return delta_env or "none"
+    return (os.getenv("AUDIT_REASONING_EFFORT") or "").strip() or None
+
+
+def _escalate_effort_on_retry(req):
+    """若当前请求在无思考档位（none）下失败，重采样自动退回 low 兜底."""
+    cur = str(getattr(req, "reasoning_effort", "") or "").strip().lower()
+    if cur == "none":
+        import dataclasses as _dc
+        return _dc.replace(req, reasoning_effort="low"), True
+    return req, False
+
+
+def _audit_request_params(
+    *,
+    model: "str | None",
+    reasoning_effort: "str | None" = None,
+    audit_shot_indices: "set | None" = None,
+) -> dict:
     """**进请求**、且参与「是不是同一份请求」判定的那部分参数（**唯一源**）.
 
     2026-10-03 复核之十九 P1：提交循环里同一份稿会被反复审计，所以必须能**离线**
@@ -866,7 +894,10 @@ def _audit_request_params(*, model: "str | None") -> dict:
         "schema": AUDIT_SCHEMA,
         "temperature": AUDIT_TEMPERATURE,
         "max_tokens": _env_int("AUDIT_MAX_OUTPUT_TOKENS", 16000, minimum=1),
-        "reasoning_effort": (os.getenv("AUDIT_REASONING_EFFORT") or "").strip() or None,
+        "reasoning_effort": _resolve_audit_reasoning_effort(
+            reasoning_effort=reasoning_effort,
+            is_delta=bool(audit_shot_indices),
+        ),
         "channel_provider": _channel_provider or "",
         "channel_model": _channel_model or "",
         # 专用通道下**必须**用该通道的模型 ID 覆盖调用方传来的值（那是 plan 通道的名字）
@@ -877,7 +908,9 @@ def _audit_request_params(*, model: "str | None") -> dict:
 def final_audit_request_identity(novel_text: str, plan: dict | None, script: dict, *,
                                  audit_focus: list[str] | None = None,
                                  metadata: dict | None = None,
-                                 model: str | None = None) -> str:
+                                 model: str | None = None,
+                                 audit_shot_indices: "set | None" = None,
+                                 reasoning_effort: str | None = None) -> str:
     """这次审计**将会发出的那一条请求**的身份（纯函数：不发请求、不读盘、不写盘）.
 
     既定规则（总计划 §1.3）禁止「同一 revision 反复调用 full audit 博一次偶然 PASS」。
@@ -889,9 +922,14 @@ def final_audit_request_identity(novel_text: str, plan: dict | None, script: dic
     import hashlib as _hashlib
     import json as _json
     _blob = {
-        "params": _audit_request_params(model=model),
+        "params": _audit_request_params(
+            model=model,
+            reasoning_effort=reasoning_effort,
+            audit_shot_indices=audit_shot_indices,
+        ),
         "user_prompt": build_audit_prompt(novel_text, plan, script,
-                                          audit_focus=audit_focus, metadata=metadata),
+                                          audit_focus=audit_focus, metadata=metadata,
+                                          audit_shot_indices=audit_shot_indices),
     }
     return _hashlib.sha256(
         _json.dumps(_blob, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -1166,6 +1204,7 @@ def run_same_model_audit_with_status(
     deadline_ts: float | None = None,
     min_useful_sec: float | None = None,
     audit_shot_indices: "set | None" = None,
+    reasoning_effort: str | None = None,
 ) -> AuditResult:
     """Run audit while preserving failure state for logs and repair acceptance.
 
@@ -1179,7 +1218,11 @@ def run_same_model_audit_with_status(
     # 审计专用通道（方案 A）：未配置 → provider=None，`create_service()` 仍按
     # 全局 TEXT_PROVIDER 建服务、`req.model` 仍用调用方传来的模型名（零行为变化）。
     # 请求参数**唯一源**在 `_audit_request_params`（与请求身份共用同一份）。
-    _params = _audit_request_params(model=model)
+    _params = _audit_request_params(
+        model=model,
+        reasoning_effort=reasoning_effort,
+        audit_shot_indices=audit_shot_indices,
+    )
     channel_provider = _params["channel_provider"] or None
     channel_model = _params["channel_model"] or None
     _chan = {"channel_provider": _params["channel_provider"],
@@ -1352,10 +1395,18 @@ def run_same_model_audit_with_status(
                 if _retry_cap and _retry_cap > int(_audit_max_tokens or 0):
                     req = _dc.replace(req, max_tokens=_retry_cap)
                     _bumped = True
+                req, _fell_back = _escalate_effort_on_retry(req)
+                if _fell_back:
+                    _failed_attempts[-1]["effort_fallback"] = "low"
+                _notes = []
+                if _bumped:
+                    _notes.append(f"输出上限抬到 {_retry_cap}")
+                if _fell_back:
+                    _notes.append("思考档位退回 low")
+                _note_txt = "，".join(_notes) if _notes else "同请求重采样"
                 print(f"[AUDIT] 第 {_attempts} 次审计输出被截断"
                       f"（{str(getattr(result, 'error', '') or '')[:80]}），"
-                      + (f"重采样并把输出上限抬到 {_retry_cap}"
-                         if _bumped else "同请求重采样")
+                      f"{_note_txt}"
                       + f"（还剩 {_parse_retries + 1 - _attempts} 次机会）")
                 continue
             return AuditResult("truncated" if _truncated else "request_failed", [],
@@ -1377,14 +1428,20 @@ def run_same_model_audit_with_status(
         # 「重试后成功」路径上坏响应与首次用量双双消失（attempts=2 只能说明发生过）。
         # 头部封顶与 main._DIAG_RAW_HEAD_MAX 同值（2000 字符）。
         _text = str(result.text or "")
-        _failed_attempts.append({
+        req, _fell_back = _escalate_effort_on_retry(req)
+        _fa_entry = {
             "attempt": _attempts,
             "raw_text_head": _text[:2000],
             "raw_text_len": len(_text),
             "usage": _usage,
-        })
+        }
+        if _fell_back:
+            _fa_entry["effort_fallback"] = "low"
+        _failed_attempts.append(_fa_entry)
+        _retry_desc = ("思考档位退回 low 重采样重试"
+                       if _fell_back else "同请求重采样重试")
         print(f"[AUDIT] 第 {_attempts} 次审计输出不可解析（{status}），"
-              f"同请求重采样重试（还剩 {_parse_retries + 1 - _attempts} 次机会）")
+              f"{_retry_desc}（还剩 {_parse_retries + 1 - _attempts} 次机会）")
     _deviations = _schema_deviations(parsed)
     out: list[Issue] = []
     for d in parsed:

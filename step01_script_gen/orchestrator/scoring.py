@@ -431,8 +431,9 @@ def _write_step01_quality_gate(script: dict, novel_text: str) -> dict:
 # new_blocking 死路一轮即弃）；v6.137 之后每轮都有验收闸兜底且实测连续净改善
 # （resolved=4/6、new=0），2 轮不够把 24 条 blocking 收敛到 0（实测 24→21→13）。
 # 4 轮 = 修复调用 ≤4 次 + 每轮 1 次新审计（脚本已变不可复用），成本约 +5 分钟/次。
-# 2026-12-05：4 → 6，避免局部采纳收敛到最后 2–3 条时提前停机。
-STEP01_AUDIT_REPAIR_MAX_ROUNDS = 6
+# 2026-12-07（Phase 4-1）：6 → 2，最多 1 次初审 + 2 轮修复复审 = 3 次终审。
+# Phase 1 已改为整镜替换 + 按镜独立接收，高轮次复审会制造 7 次终审（~2,015s / 13 万 reasoning_tokens）的长尾。
+STEP01_AUDIT_REPAIR_MAX_ROUNDS = 2
 
 
 def _strip_runtime_fields(obj):
