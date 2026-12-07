@@ -521,3 +521,27 @@ def test_split_dialogue_continuation_is_filled_when_prefix_covered():
         (2, "D1", [4, len(text)])], changes
     _exec2, after = se.gate_problems(script)
     assert not se.rejects(after), after
+
+
+def test_beat_carried_voice_spoken_in_other_shot_needs_no_window():
+    """节拍由多镜连续承载、但声音只在其中一镜念出：其他承接镜不要求窗口.
+
+    第 2 章实跑：shot14 的 plan_refs 带出 D10（同一节拍的另一承载镜已开口），但它
+    自己的正文说的是 D11 —— 要求它对 D10 也声明窗口属于误判。
+    """
+    plan = {
+        "shot_beats": ["节拍：吩咐盯人｜载体：台词1", "节拍：领命出门｜载体：台词2"],
+        "dialogue_lines": ["你去盯着他，看他何处落脚。", "是。"],
+        "narration_lines": [],
+    }
+    d1 = plan["dialogue_lines"][0]
+    d2 = plan["dialogue_lines"][1]
+    shot1 = _shot(index=1, beats=(1,), duration=6.0, segment="冯西辉：" + d1,
+                  windows=[_window(ref="D1", span=(0, len(d1)), start=0.5, end=4.5)])
+    shot1["plan_refs"] = {"beats": [1], "lines": [1]}
+    shot2 = _shot(index=2, beats=(1, 2), duration=6.0, segment="刘旭：" + d2,
+                  windows=[_window(ref="D2", span=(0, len(d2)), start=1.0, end=2.0)])
+    shot2["plan_refs"] = {"beats": [1, 2], "lines": [2]}
+    script = _script(plan, shot1, shot2)
+    _execution, problems = se.gate_problems(script)
+    assert not se.rejects(problems), problems
