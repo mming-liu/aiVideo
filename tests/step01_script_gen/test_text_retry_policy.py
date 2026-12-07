@@ -364,7 +364,7 @@ def test_audit_none_parse_failure_falls_back_to_low(monkeypatch):
     monkeypatch.setattr(au, "create_service", lambda *a, **k: _Svc())
     monkeypatch.setenv("AUDIT_PARSE_RETRIES", "1")
     monkeypatch.setenv("AUDIT_REASONING_EFFORT", "low")
-    monkeypatch.delenv("AUDIT_DELTA_REASONING_EFFORT", raising=False)
+    monkeypatch.setenv("AUDIT_DELTA_REASONING_EFFORT", "none")
 
     res = au.run_same_model_audit_with_status(
         "原文", {}, {"shots": [{"index": 1}], "characters": []},
@@ -427,6 +427,7 @@ def test_audit_low_parse_failure_keeps_low_and_respects_zero_retries(monkeypatch
 
     seen_efforts.clear()
     monkeypatch.setenv("AUDIT_PARSE_RETRIES", "0")
+    monkeypatch.setenv("AUDIT_DELTA_REASONING_EFFORT", "none")
     res_zero = au.run_same_model_audit_with_status(
         "原文", {}, {"shots": [{"index": 1}], "characters": []},
         model="deepseek-v4.1-flash",

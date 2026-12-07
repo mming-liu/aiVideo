@@ -212,9 +212,9 @@ class TestMergeDeltaIssues:
 
 
 class TestDeltaReasoningEffort:
-    """Phase 4-1：全量保留 low、R2 增量终审默认 none，且请求身份严格同步."""
+    """Phase 4-1：未设增量 env 时沿用 AUDIT_REASONING_EFFORT；显式设 none 时仅 R2 生效且身份同步."""
 
-    def test_delta_defaults_to_none_while_full_stays_low(self, monkeypatch):
+    def test_delta_inherits_global_effort_when_unset_and_respects_explicit_none(self, monkeypatch):
         from step01_script_gen import audit as au
         from step01_script_gen import commit_gate as cg
         from step01_script_gen.orchestrator import final_audit as fa
@@ -237,12 +237,19 @@ class TestDeltaReasoningEffort:
 
         sc = _script(4)
         res_full = fa._run_final_semantic_audit(sc, "原文", {})
-        res_delta = fa._run_final_semantic_audit(
+        res_delta_default = fa._run_final_semantic_audit(
             sc, "原文", {}, delta_scope={2}, prev_audit=res_full,
         )
-        assert res_full["status"] == "ok" and res_delta["status"] == "ok"
-        assert efforts == ["low", "none"]
-        assert res_full["content_identity"] != res_delta["content_identity"]
+        assert res_full["status"] == "ok" and res_delta_default["status"] == "ok"
+        assert efforts == ["low", "low"]
+
+        monkeypatch.setenv("AUDIT_DELTA_REASONING_EFFORT", "none")
+        res_full_still_low = fa._run_final_semantic_audit(sc, "原文", {})
+        res_delta_none = fa._run_final_semantic_audit(
+            sc, "原文", {}, delta_scope={2}, prev_audit=res_full_still_low,
+        )
+        assert efforts[2:] == ["low", "none"]
+        assert res_delta_default["content_identity"] != res_delta_none["content_identity"]
 
     def test_delta_identity_respects_delta_env_override(self, monkeypatch):
         from step01_script_gen import audit as au
@@ -250,11 +257,11 @@ class TestDeltaReasoningEffort:
         monkeypatch.setenv("AUDIT_REASONING_EFFORT", "low")
         monkeypatch.delenv("AUDIT_DELTA_REASONING_EFFORT", raising=False)
         sc = _script(4)
+        id_inherited = au.final_audit_request_identity(
+            "原文", {}, sc, audit_shot_indices={2},
+        )
+        monkeypatch.setenv("AUDIT_DELTA_REASONING_EFFORT", "none")
         id_none = au.final_audit_request_identity(
             "原文", {}, sc, audit_shot_indices={2},
         )
-        monkeypatch.setenv("AUDIT_DELTA_REASONING_EFFORT", "low")
-        id_low = au.final_audit_request_identity(
-            "原文", {}, sc, audit_shot_indices={2},
-        )
-        assert id_none != id_low
+        assert id_inherited != id_none

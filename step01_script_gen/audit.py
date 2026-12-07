@@ -852,12 +852,13 @@ def _resolve_audit_reasoning_effort(
     reasoning_effort: "str | None" = None,
     is_delta: bool = False,
 ) -> "str | None":
-    """解析终审思考档位：显式实参 > 增量专用 env（默认 none） > 全局终审 env."""
+    """解析终审思考档位：显式实参 > 增量专用 env（仅 R2）> 全局终审 env."""
     if reasoning_effort is not None and str(reasoning_effort).strip():
         return str(reasoning_effort).strip()
     if is_delta:
         delta_env = (os.getenv("AUDIT_DELTA_REASONING_EFFORT") or "").strip()
-        return delta_env or "none"
+        if delta_env:
+            return delta_env
     return (os.getenv("AUDIT_REASONING_EFFORT") or "").strip() or None
 
 
