@@ -175,3 +175,14 @@ def test_generation_prompt_has_no_handoff_block_for_first_chapter(monkeypatch):
         lambda chapter_dir: {"status": "first_chapter", "handoff": None,
                              "prior_dir": None, "reason": ""})
     assert gen._handoff_generation_block() == ""
+
+
+def test_dead_character_gets_explicit_no_live_on_screen_constraint():
+    """前章已故角色必须有一条不可误解的「不得作为在场活人入画」约束."""
+    from step01_script_gen.chapter_handoff import handoff_prompt_block
+
+    text = handoff_prompt_block({"characters": {"甲": {"alive": False},
+                                                "乙": {"alive": True}}})
+    assert "已故角色不得作为在场活人入画" in text and "甲" in text
+    alive_only = handoff_prompt_block({"characters": {"乙": {"alive": True}}})
+    assert "不得作为在场活人入画" not in alive_only

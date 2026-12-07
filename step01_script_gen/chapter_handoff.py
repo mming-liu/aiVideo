@@ -684,6 +684,15 @@ def handoff_prompt_block(handoff: dict) -> str:
         state = "已故（尸身）" if not info.get("alive", True) else "在世"
         props = "、".join(info.get("carried_props") or []) or "无"
         lines.append("- %s：%s；章末持有：%s" % (name, state, props))
+    dead = [name for name, info in sorted((handoff.get("characters") or {}).items())
+            if not info.get("alive", True)]
+    if dead:
+        # 2026-12-07：第 2 章实跑多次把上一章已死角色当作门口在场活人写进
+        # frame_layouts（审计 DEAD_CHARACTER_ON_SCREEN/ALIVE 反复 BLOCK）。只写
+        # "已故（尸身）"不够显式，这里再给一条不可误解的硬约束（生成与规划共用）。
+        lines.append("- **已故角色不得作为在场活人入画**：%s —— 只能作为尸身/明确回忆出现"
+                     "且须在画面里写明；任何镜头都不得把已故角色列为 on_screen 在场人物，"
+                     "在场人物一律用未死亡角色。" % "、".join(dead))
     lost = handoff.get("lost_props") or []
     if lost:
         lines.append("- 前章已失落、不得无故复现的道具：%s" % "、".join(lost))
