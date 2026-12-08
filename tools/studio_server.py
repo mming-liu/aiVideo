@@ -509,8 +509,9 @@ class Studio:
         """当前生效的素材策略与最终 role（与 shared.video_media_plan 同源）."""
         from shared.paths import FIRST_FRAME_FILENAME, LAST_FRAME_FILENAME, is_core_keyframe_file
         from shared.model_caps import active_video_model, get_seedance_cap
-        from shared.video_media_plan import (active_media_policy, plan_image_media,
-                                             required_frames)
+        from shared.video_media_plan import (active_media_policy,
+                                             kf_consumption_enabled,
+                                             plan_image_media, required_frames)
 
         try:
             policy = active_media_policy()
@@ -523,12 +524,15 @@ class Studio:
         kfs = sorted(
             (p for p in d.glob("keyframe_*.png") if is_core_keyframe_file(p)),
             key=lambda p: int(p.stem.split("_")[1]))
+        # 与实际请求同一判据：kf 合同（模型能力 + 门禁严格度）不允许时不展示 kf，
+        # 否则审校视图会声称「已用参考图」而下游实际按首尾帧执行（Phase B WS1）。
+        kf_paths = [str(p) for p in kfs] if kf_consumption_enabled(policy) else []
         cap = get_seedance_cap(active_video_model())
         plan = plan_image_media(
             supports_reference_image=bool(getattr(cap, "supports_reference_image", False)),
             image_path=str(ff) if ff.is_file() else None,
             last_frame_path=str(lf) if lf.is_file() else None,
-            keyframe_paths=[str(p) for p in kfs],
+            keyframe_paths=kf_paths,
             supports_last_frame=bool(getattr(cap, "supports_last_frame", True)),
             policy=policy)
         return {

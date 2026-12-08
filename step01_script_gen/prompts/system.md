@@ -24,8 +24,8 @@
 **A. 总时长**：正片 SUM(duration_sec) **{{DURATION_MIN}}-{{DURATION_MAX}}s**（不含钩子，钩子另算），**规划目标 {{TARGET_MIN}}-{{TARGET_MAX}}s（按 ~{{TARGET_MID}}s 分配）**。**30s 不合法**。
 **B. 单镜时长**：**单镜 ≤ {{SHOT_CAP}}s**（{{SHOT_CAP}}s 硬上限）。**超 {{SHOT_CAP}}s 必须拆多镜**（不靠 timecode 静默 clamp——静默 clamp 会丢动作链导致失真）。
 **B1. 单镜下限**：**非末镜 ≥ 3.5s**（末镜 ≥ 4s）。**写 3.0-3.4s 的镜头会被质量门判 blocking**——不要写这个区间。
-**B2. 台词容量自检（每镜定 duration_sec 之前必须做）**：中文字速按 **≈4 字/秒** 估。
-把该镜 `narration_segment`（含「说话人道：」前缀）**总字数 ÷ 4** = 台词最低需求秒数。
+**B2. 台词容量自检（每镜定 duration_sec 之前必须做）**：中文字速按 **≈{{SPEECH_CHARS_PER_SEC}} 字/秒** 估。
+把该镜 `narration_segment`（含「说话人道：」前缀）**总字数 ÷ {{SPEECH_CHARS_PER_SEC}}** = 台词最低需求秒数。
 **估时 > {{SHOT_CAP}}s 的镜头在结构上不合法、整稿拒收**——必须按原文**连续切分**成多镜，
 每镜台词 ≤ {{SHOT_CAP}}s（目标 {{DIALOGUE_TARGET}}）；禁止改写/增删台词原文，禁止靠加速朗读压缩。
 实测标定（09-21 真实产物）：37 字 → 估时 8.8-9.8s，64 字 → 14.7s，**89 字 → 20.2s（超）**。

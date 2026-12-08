@@ -619,8 +619,58 @@ DEEPSEEK_MODEL = os.getenv("DEEPSEEK_MODEL", "deepseek-flash")
 
 
 # ============================================================================
-# TTS 配置（实际生效值见 tts/config.py 的 DASHSCOPE_TTS_RATE/VOLUME）
+# TTS 语速（Phase B WS1：单一事实源；timecode 估时与 step03 合成共用）
 # ============================================================================
+#: 语速倍率语义与 provider 无关：1.0=中性，<1 更慢（台词时长按 1/rate 放大），
+#: >1 更快。只对声明 `supports_rate` 的 provider 生效；不支持时返回 1.0
+#: （不假装参数生效，与 `tts.synthesis_job.resolve_applied` 同口径）。
+TTS_SPEECH_RATE_DEFAULT = 1.0
+TTS_SPEECH_RATE_MIN = 0.5
+TTS_SPEECH_RATE_MAX = 2.0
+
+
+def _tts_provider_supports_rate(provider: str | None = None) -> bool:
+    """provider 能力事实：是否声明 `supports_rate`（惰性 import，避免 shared↔tts 环）.
+
+    能力表不可用（极早期导入/裁剪环境）时按「支持」处理：规划侧宁可把配置倍率
+    当真（估时偏长是安全的），也不静默忽略用户显式配置。
+    """
+    name = (provider or os.getenv("TTS_PROVIDER", "") or "dashscope_sdk").strip()
+    try:
+        from tts.service import provider_capabilities
+        caps = provider_capabilities(name)
+    except Exception:  # noqa: BLE001 - 能力表不可用不得改变估时口径
+        return True
+    return bool(getattr(caps, "supports_rate", False))
+
+
+def tts_speech_rate(provider: str | None = None) -> float:
+    """`DASHSCOPE_TTS_RATE` 的有效语速倍率（全仓单源）.
+
+    2026-12-08（Phase B WS1 契约统一）：`DASHSCOPE_TTS_RATE` 此前只被
+    `tts/config.py` 读进一个**无人消费**的常量（死配置），Step01 的
+    `timecode._estimate_duration` 按固定 3.0–4.5 字/秒估时、Step03 又按音色自带
+    `rate` 合成，三方各说各话（慢读时估时偏短，Step04 只能拒收/截断）。现在
+    估时（`speech_rate_scale`）与合成（SpeechUnit.rate）共用本函数：
+
+    - 未配置 ⇒ 1.0（中性，历史行为不变）；
+    - 非数字/越界（不在 0.5–2.0 或非有限数）⇒ `ValueError`，配置错误不静默降级；
+    - provider 未声明 `supports_rate` ⇒ 1.0（不假装生效）。
+    """
+    raw = (os.getenv("DASHSCOPE_TTS_RATE", "") or "").strip()
+    if not raw:
+        return TTS_SPEECH_RATE_DEFAULT
+    try:
+        rate = float(raw)
+    except (TypeError, ValueError):
+        raise ValueError(f"DASHSCOPE_TTS_RATE={raw!r} 不是数字") from None
+    if not math.isfinite(rate) or not (TTS_SPEECH_RATE_MIN <= rate <= TTS_SPEECH_RATE_MAX):
+        raise ValueError(
+            f"DASHSCOPE_TTS_RATE={raw!r} 越界；合法范围 "
+            f"{TTS_SPEECH_RATE_MIN}–{TTS_SPEECH_RATE_MAX}（1.0=中性）")
+    if not _tts_provider_supports_rate(provider):
+        return TTS_SPEECH_RATE_DEFAULT
+    return rate
 
 
 # ============================================================================

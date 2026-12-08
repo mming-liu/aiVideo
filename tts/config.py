@@ -32,7 +32,10 @@ class TTSCfg:
         for m in os.getenv("DASHSCOPE_TTS_FALLBACK_MODELS", "").split(",")
         if m.strip()
     ]
-    RATE: float = float(os.getenv("DASHSCOPE_TTS_RATE", "0.92"))
+    #: 语速倍率不再在此解析（Phase B WS1 单源）：旧 `RATE` 常量直接读环境键、默认
+    #: 0.92，但**从未被任何消费者读取**（死配置）。生效值统一走
+    #: `shared.config.tts_speech_rate()`（timecode 估时 + SpeechUnit.rate）。
+    #: 本类不保留 RATE 字段，避免第二份解析再次分叉。
     VOLUME: int = int(os.getenv("DASHSCOPE_TTS_VOLUME", "50"))
     FORMAT: str = os.getenv("DASHSCOPE_TTS_FORMAT", "mp3")
     SAMPLE_RATE: int = int(os.getenv("DASHSCOPE_TTS_SAMPLE_RATE", "16000"))

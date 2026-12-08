@@ -162,16 +162,15 @@ def _file_digest(path: Path) -> str:
     return h.hexdigest()
 
 
-def _keyframes_consumed_by_video() -> bool:
-    """当前激活的视频模型是否真的消费 keyframe 文件。
+def _keyframes_consumed_by_video(policy: str | None = None) -> bool:
+    """当前运行是否真的消费 keyframe 文件（与生成选择/Step02b 请求同一判据）。
 
-    1.0-pro 这类 supports_reference_image=False 的模型，shared.video_media_plan
-    会把 keyframe_*.png 全部丢弃（reason=model_unsupported_reference_image）。
-    这种情况下，子集运行（--shots N）不该为它要求关键帧。
-    不确定时返回 True —— 保持旧的严格行为。
+    `shared.video_media_plan.kf_consumption_enabled()` 单源判定：模型不支持
+    reference_image（如 1.0-pro）或 `auto + advisory`（kf 门禁未以 strict 签发）
+    时都不会下发 keyframe，子集运行（--shots N）不该为它要求关键帧。
     """
-    from shared.video_media_plan import video_consumes_intermediate_frames
-    return video_consumes_intermediate_frames()
+    from shared.video_media_plan import kf_consumption_enabled
+    return kf_consumption_enabled(policy)
 
 
 PRODUCT_ACCEPTANCE_SCHEMA = "step02a.product_acceptance/2"
@@ -220,6 +219,8 @@ def build_image_product_quality(script: dict, work_dir: Path, *,
             raise ValueError(f"invalid shot subset: {sorted(_want - available)}")
         units = [u for u in units if int(u.get("index", 0)) in _want]
     if require_keyframes is None:
+        # 私有 helper 保持无参签名（既有测试用 monkeypatch(lambda: ...) 固定判据）；
+        # 生产调用点的 media_policy 与进程生效策略同源，无需再传。
         require_keyframes = _keyframes_consumed_by_video()
     # S02：成品验收与生成选择、Step02b 准入共用同一份素材需求。
     from shared.video_media_plan import active_media_policy, required_frames

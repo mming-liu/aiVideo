@@ -151,3 +151,32 @@ def test_ref_limit_honours_image_max_refs(monkeypatch):
     assert get_ref_limit("unknown-image-model") == 3
     monkeypatch.delenv("IMAGE_MAX_REFS", raising=False)
     assert get_ref_limit("seedream-5-0-pro") == 10      # 未显式配置时保留模型能力
+
+
+def test_tts_speech_rate_single_source(monkeypatch):
+    """Phase B WS1：DASHSCOPE_TTS_RATE 只由 shared.config.tts_speech_rate 解析."""
+    import pytest
+
+    from shared.config import tts_speech_rate
+
+    monkeypatch.setenv("TTS_PROVIDER", "dashscope_sdk")   # 能力表声明 supports_rate
+    monkeypatch.delenv("DASHSCOPE_TTS_RATE", raising=False)
+    assert tts_speech_rate() == 1.0                       # 未配置 = 中性
+    monkeypatch.setenv("DASHSCOPE_TTS_RATE", "0.8")
+    assert tts_speech_rate() == 0.8
+    assert tts_speech_rate("dashscope_sdk") == 0.8
+
+    # 未声明 supports_rate 的 provider：配置不下发（不假装生效）
+    assert tts_speech_rate("bogus_provider") == 1.0
+
+    # 非法值确定性失败，不静默降级
+    for raw in ("abc", "0", "-1", "2.5", "nan", "inf"):
+        monkeypatch.setenv("DASHSCOPE_TTS_RATE", raw)
+        with pytest.raises(ValueError, match="DASHSCOPE_TTS_RATE"):
+            tts_speech_rate()
+
+
+def test_tts_rate_has_no_second_parser():
+    """单源校验：tts/config.py 不得再自读 DASHSCOPE_TTS_RATE（防第二份解析分叉）."""
+    text = (REPO / "tts" / "config.py").read_text(encoding="utf-8")
+    assert "DASHSCOPE_TTS_RATE" not in text

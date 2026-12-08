@@ -159,6 +159,7 @@ def _k02_script():
 def test_consuming_set_is_trimmed_to_the_requested_scope(monkeypatch):
     from shared import video_media_plan as vmp
 
+    monkeypatch.setenv("STEP01_KF_GATE_MODE", "strict")  # auto 消费 kf 的前置合同
     monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: True)
     full = vmp.resolve_effective_kf_consuming_shots(
         _k02_script(), default_policy="auto",
@@ -176,6 +177,7 @@ def test_consuming_set_is_trimmed_to_the_requested_scope(monkeypatch):
 def test_no_scope_means_whole_chapter(monkeypatch):
     from shared import video_media_plan as vmp
 
+    monkeypatch.setenv("STEP01_KF_GATE_MODE", "strict")  # auto 消费 kf 的前置合同
     monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: True)
     resolved = vmp.resolve_effective_kf_consuming_shots(
         _k02_script(), default_policy="auto", keyframe_shot_ids={1, 2, 3})

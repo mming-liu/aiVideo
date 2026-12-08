@@ -130,10 +130,14 @@ def _reference_facts(frame_paths: list, reference_mode: str, *,
                      media_policy: str | None = None) -> dict:
     # 2026-11-18 O1：只记录**策略后实际会下发**的素材；被丢弃的 lf/kf 不得
     # 进入 requirements（它整体进 request_key），否则改未用素材也会让缓存失效。
+    # 2026-12-08（Phase B WS1）：策略解析/默认值只走 shared.video_media_plan
+    # 单源入口，不再在调用点裸读 `VIDEO_MEDIA_POLICY`（避免与 kf 合同判据分叉）。
+    from shared.video_media_plan import active_media_policy
+    eff_policy = (media_policy or active_media_policy()).strip().lower()
     try:
         from shared.video_media_plan import filter_frame_paths_by_policy
         frame_paths = filter_frame_paths_by_policy(
-            list(frame_paths or []), media_policy or os.getenv("VIDEO_MEDIA_POLICY", "auto"))
+            list(frame_paths or []), eff_policy)
     except Exception:  # noqa: BLE001 - 过滤不可用时保持旧行为，不静默丢素材
         frame_paths = list(frame_paths or [])
     materials = []
@@ -159,7 +163,6 @@ def _reference_facts(frame_paths: list, reference_mode: str, *,
                     unsupported.append(material["role"])
     except Exception:
         unsupported = []
-    eff_policy = (media_policy or os.getenv("VIDEO_MEDIA_POLICY", "auto") or "auto").strip().lower()
     out = {
         "mode": reference_mode,
         "materials": materials,
