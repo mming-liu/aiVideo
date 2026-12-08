@@ -165,6 +165,32 @@ def test_resolve_consuming_shots_auto_depends_on_reference_mode_and_capability(m
     assert vmp.active_kf_gate_mode() == "advisory"
 
 
+def test_resolve_consuming_shots_explicit_reference_mode_overrides_env(monkeypatch):
+    """显式 `reference_mode="image"` 不得被缺省 env `VIDEO_REFERENCE_MODE=text` 反判.
+
+    2026-12-09（用户复核 P2）：Step02b 会把在用的参考模式作为参数传进来；此时进程
+    env 可能未设置（缺省 text）。旧实现第 735 行按参数校验通过后，第 738 行又回头
+    调用 `auto_consumes_intermediate_frames()`（内部再读 env），把 auto 误判成
+    「不消费」→ 结果空集合。修复后 mode 判定与能力判定分离。
+    """
+    import shared.video_media_plan as vmp
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    monkeypatch.delenv("VIDEO_REFERENCE_MODE", raising=False)  # 缺省 text
+    monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
+    monkeypatch.delenv("STEP01_KF_GATE_MODE", raising=False)
+    monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: True)
+    script = _script([_shot(1), _shot(2, with_kf=False)])
+
+    # 不传参时：按 env text ⇒ 不消费（行为不变）。
+    assert vmp.resolve_effective_kf_consuming_shots(script)["shots"] == []
+
+    # 显式传 image：必须按 image 判定消费，不能再被 env 反判。
+    resolved = vmp.resolve_effective_kf_consuming_shots(script, reference_mode="image")
+    assert resolved["shots"] == [1]
+    assert resolved["sources"] == {1: "auto_resolved_reference"}
+
+
 def test_resolve_consuming_shots_first_last_ignores_keyframes(monkeypatch):
     from shared.video_media_plan import resolve_effective_kf_consuming_shots
 
