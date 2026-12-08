@@ -29,7 +29,7 @@ sys.path.insert(0, str(_PROJECT_ROOT))
 # 在 main() 里再设 env 已经晚了（会静默用错章）。守卫见 shared/run_scope.bootstrap 文档。
 if __name__ == "__main__":
     from shared.run_scope import bootstrap as _bootstrap_scope
-    _bootstrap_scope("step01 分镜脚本生成", presentation_mode=True)
+    _bootstrap_scope("step01 分镜脚本生成", presentation_mode=True, episode=True)
 
 # <split:generated>
 # 编排实现已按职责拆到 step01_script_gen/orchestrator/；本文件保留入口 main()。
@@ -255,6 +255,19 @@ def main() -> None:
         # 指纹，于是「原文变了但缓存命中」→ 用旧稿当新稿用。指纹必须覆盖全部输入。
         novel_source_text = novel_text
 
+        # Stage 2：识别当前是否处于子集模式（--episode k / ep_0k 目录），
+        # 并尝试加载分集切分好的 episode_subplan.json（零额外大纲 LLM）。
+        from step01_script_gen.chapter_handoff import episode_index_of as _episode_index_of
+        from step01_script_gen.episode_split import load_episode_subplan as _load_episode_subplan
+        _ep_idx_now = _episode_index_of(_mrt.CHAPTER_DIR)
+        if _ep_idx_now is None and str(os.getenv("STEP01_EPISODE") or "").strip():
+            try:
+                _ep_idx_now = int(str(os.getenv("STEP01_EPISODE") or "").strip())
+            except ValueError:
+                _ep_idx_now = None
+        _preset_outline, _preset_subplan_digest = _load_episode_subplan(
+            _mrt.CHAPTER_DIR, novel_text) if _ep_idx_now is not None else (None, "")
+
         # 加载角色库（v6.1 新增）
         character_bank = _mrt.CharacterBank()
         character_bank.load()
@@ -274,7 +287,8 @@ def main() -> None:
         # 结构化大纲结果（§7.2）：未启用大纲提取时为 None；失败原因从它读，不再丢成 None。
         # A3：前章交接修订号在读取注入 prompt 时冻结，由两条提交入口原样透传。
         _outline_result, _consumed_prior_handoff_revision = None, ""
-        if _mrt.CHARACTER_EXTRACTION_ENABLED or _mrt.SCENE_OBJECT_EXTRACTION_ENABLED or _mrt.OUTLINE_ENABLED:
+        _run_outline_extract = _mrt.OUTLINE_ENABLED and (_preset_outline is None)
+        if _mrt.CHARACTER_EXTRACTION_ENABLED or _mrt.SCENE_OBJECT_EXTRACTION_ENABLED or _run_outline_extract:
             _mrt._logger.info("[INFO] 并发预提取 角色/场景物体/大纲（3 路并发）...")
             from step01_script_gen.concurrent_extract import extract_all_concurrent
             from shared.config import SCRIPT_CANDIDATE_MODELS as _pre_models
@@ -285,7 +299,7 @@ def main() -> None:
                 scene_objects_bank,
                 enable_characters=_mrt.CHARACTER_EXTRACTION_ENABLED,
                 enable_scene_objects=_mrt.SCENE_OBJECT_EXTRACTION_ENABLED,
-                enable_outline=_mrt.OUTLINE_ENABLED,
+                enable_outline=_run_outline_extract,
                 model=_pre_model,
                 outline_cache_path=_mrt.CHAPTER_DIR / "chapter_outline.cache.json",
                 outline_deadline_monotonic=_deadline_monotonic,
@@ -353,6 +367,72 @@ def main() -> None:
             # `executable=False` **不在这里停**（§7.6）：缓存命中路径不需要计划，停点放在
             # 真正要用它的生成入口——见下方 `_stop_if_outline_unavailable` 的调用。
 
+        if _preset_outline is not None:
+            pre_extracted_outline = _preset_outline
+            _outline_result = {
+                "executable": True,
+                "source": "episode_split",
+                "plan": pre_extracted_outline,
+                "acceptance": {"problems": [], "codes": [], "residual_class": "none", "verdict": "ok"},
+                "revision": {"stop_reason": "ok", "problems": [], "residual_class": "none", "calls": 0, "rounds": 0},
+                "failure": None,
+                "cache": {"hit": True},
+            }
+            if not _consumed_prior_handoff_revision:
+                from step01_script_gen.chapter_handoff import load_prior_handoff as _lph_sub
+                try:
+                    _ph_sub = _lph_sub(_mrt.CHAPTER_DIR)
+                except Exception:  # noqa: BLE001
+                    _ph_sub = {}
+                if isinstance(_ph_sub, dict) and isinstance(_ph_sub.get("handoff"), dict):
+                    _consumed_prior_handoff_revision = str(
+                        _ph_sub["handoff"].get("script_revision") or "").strip()
+
+        # Stage 2：整章入口启用动态分集且产出可用全章规划时，按事件边界确定性装箱并路由：
+        # N=1 → 回落正常单集路径；N>=2 → 顺序执行 ep_01..ep_0N 并写 read-only episode_plan.json。
+        from shared.config import episode_split_enabled as _episode_split_enabled
+        if _ep_idx_now is None and _episode_split_enabled() and pre_extracted_outline is not None:
+            from shared.paths import episode_plan_file as _episode_plan_file
+            from step01_script_gen.episode_split import (
+                dispatch_split_episodes as _dispatch_split_episodes,
+                plan_episodes as _plan_episodes,
+                write_episode_plan as _write_episode_plan,
+            )
+            _ep_plan = _plan_episodes(novel_text, pre_extracted_outline)
+            _ep_plan_path = _episode_plan_file(_mrt.NOVEL_CHAPTER, _mrt.BOOK_INDEX)
+            _write_episode_plan(_ep_plan_path, _ep_plan)
+            _mrt._logger.info(
+                "[EPISODE-SPLIT] 分集方案: N=%d, total_est=%.1fs, reason=%s → %s"
+                % (_ep_plan["episode_count"], _ep_plan["total_est_sec"],
+                   _ep_plan["split_reason"], _ep_plan_path)
+            )
+            if int(_ep_plan["episode_count"]) > 1:
+                _dispatch_split_episodes(
+                    _ep_plan, pre_extracted_outline, novel_text,
+                    ep_plan_path=_ep_plan_path,
+                    chapter=_mrt.NOVEL_CHAPTER,
+                    book=_mrt.BOOK_INDEX,
+                    novel_file=_mrt.resolve_novel_file(),
+                    python_exe=sys.executable,
+                    presentation_mode=_cli_mode,
+                    console_func=_mrt._console,
+                    timing_mark_func=_mrt._timing_mark,
+                )
+                return
+            from step01_script_gen.outline import plan_acceptance_problems as _plan_acc
+            _single_probs = list(_plan_acc(pre_extracted_outline, novel_text) or [])
+            if _single_probs:
+                _outline_result = dict(_outline_result or {})
+                _outline_result["executable"] = False
+                _outline_result["failure"] = {
+                    "code": "outline_invalid",
+                    "detail": "单集路径未通过常规单集预算校验: %s"
+                              % "；".join(str(x.get("reason") or x.get("code"))
+                                        for x in _single_probs[:3]),
+                    "source": "single_episode_check",
+                }
+                pre_extracted_outline = None
+
         # 检查缓存（场景物体库内容变化也视为源变更，v6.6）
         objects_bank_data = json.dumps(
             scene_objects_bank._data, ensure_ascii=False, sort_keys=True
@@ -362,6 +442,8 @@ def main() -> None:
         _pm_now = _plan_mode()
         from shared.config import duration_band as _db, voice_allocation_limits as _vl
         _config_identity = {"duration": _db(), "voice": _vl()}
+        if _preset_subplan_digest:
+            _config_identity["episode_subplan_digest"] = _preset_subplan_digest
         _script_rule_version = "%s|plan_mode=%s|config=%s" % (
             _mrt.RULE_VERSION, _pm_now,
             json.dumps(_config_identity, ensure_ascii=False, sort_keys=True))

@@ -32,6 +32,7 @@ from typing import Any, Optional
 #: 呈现模式的环境变量名（**与 `step01_script_gen.outline.PRESENTATION_MODE_ENV` 同值**
 #: ——这里不 import 它，避免包依赖倒挂；`test_run_scope` 里核两处一致）。
 PRESENTATION_MODE_ENV = "STEP01_PRESENTATION_MODE"
+ENV_EPISODE = "STEP01_EPISODE"
 ENV_CHAPTER = "NOVEL_CHAPTER"
 ENV_BOOK_INDEX = "BOOK_INDEX"
 ENV_BOOK_NAME = "BOOK_NAME"
@@ -39,10 +40,12 @@ ENV_BOOK_NAME = "BOOK_NAME"
 _LOG_PREFIX = "[SCOPE]"
 
 
-def add_scope_arguments(parser: Any, *, presentation_mode: bool = False) -> None:
+def add_scope_arguments(parser: Any, *, presentation_mode: bool = False,
+                        episode: bool = False) -> None:
     """给已有 ArgumentParser 挂上运行范围参数（step02a / step02b 用）。
 
     `presentation_mode=True` 时额外登记 `--presentation-mode`——**只有 step01 需要**。
+    `episode=True` 时额外登记 `--episode`——**只有 step01 需要**。
     登记在**同一个严格 parser** 上，是为了让"未知参数拒收"这条约束原样保留：旧写法把这个
     开关留给 `main()` 自己扫 `sys.argv`，于是走命令行时报 `unrecognized arguments` 退出 2，
     只有环境变量能生效（2026-10-06 实跑就是这么绕过去的）。
@@ -65,6 +68,11 @@ def add_scope_arguments(parser: Any, *, presentation_mode: bool = False) -> None
             choices=["legacy_audio", "screen_hybrid"],
             help="呈现模式：legacy_audio（默认，图外旁白）| screen_hybrid（画面文字卡）。"
                  "在拿锁、建目录、算缓存键之前生效。",
+        )
+    if episode:
+        parser.add_argument(
+            "--episode", type=int, default=None, metavar="N",
+            help="指定分集序号（>=1，如 --episode 1 -> ep_01；默认走整章入口并在启用分集时按需调度各集）。",
         )
 
 
@@ -101,6 +109,7 @@ def apply_scope(chapter: Any = None,
                 book: Any = None,
                 book_name: Any = None,
                 *,
+                episode: Any = None,
                 logger: Any = None,
                 max_echo: int = 3) -> dict:
     """把命令行给的章/部写进 ``os.environ``，返回解析结果。
@@ -173,6 +182,13 @@ def apply_scope(chapter: Any = None,
     resolved["summary"] = _summary(resolved)
     if overrides and max_echo:
         _emit("info", f"生效：{resolved['summary']}", logger)
+    ep_num = _validate_int("episode", episode)
+    if ep_num is not None:
+        os.environ[ENV_EPISODE] = str(ep_num)
+        if not os.getenv("EPISODE_DIR", "").strip():
+            from shared.paths import episode_dir
+            os.environ["EPISODE_DIR"] = str(episode_dir(ep_num))
+        resolved["episode"] = ep_num
     return resolved
 
 
@@ -282,7 +298,8 @@ def step01_hint(resolved: dict) -> str:
 
 
 def bootstrap(description: str = "", argv: Optional[list] = None, *,
-              presentation_mode: bool = False) -> dict:
+              presentation_mode: bool = False,
+              episode: bool = False) -> dict:
     """给没有 argparse 的入口（step01 / step03 / step04）在模块顶部用。
 
     **调用处必须带 ``if __name__ == "__main__":`` 守卫**——测试与工具会 import 这些
@@ -297,7 +314,7 @@ def bootstrap(description: str = "", argv: Optional[list] = None, *,
         description=description or None,
         epilog="未给运行范围参数时，章/部沿用 .env.content 的设置。",
     )
-    add_scope_arguments(parser, presentation_mode=presentation_mode)
+    add_scope_arguments(parser, presentation_mode=presentation_mode, episode=episode)
     args = parser.parse_args(argv)
     if presentation_mode:
         _mode = getattr(args, "presentation_mode", None)
@@ -305,4 +322,7 @@ def bootstrap(description: str = "", argv: Optional[list] = None, *,
             # 与章/部同一个时机生效：**配置与日志初始化之前**就写进环境，
             # 后面 `presentation_mode()` 读到的就是它（`main()` 再写回一次，两处一致）。
             os.environ[PRESENTATION_MODE_ENV] = str(_mode)
-    return apply_scope(args.chapter, args.book, args.book_name)
+    return apply_scope(
+        args.chapter, args.book, args.book_name,
+        episode=getattr(args, "episode", None) if episode else None,
+    )

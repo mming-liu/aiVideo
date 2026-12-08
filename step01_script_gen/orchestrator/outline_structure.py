@@ -292,7 +292,8 @@ def outline_structure_problems(plan) -> list:
                      % (_unk, _known))
     return _with_protocol_fields(_out)
 
-def plan_acceptance_problems(plan, novel_text: str = "") -> list:
+def plan_acceptance_problems(plan, novel_text: str = "", *,
+                             budget_max: float | None = None) -> list:
     """**唯一的计划验收入口**（复核第 31 轮第 2 条）：结构 / 原文 / 承载 / 预算.
 
     首版、缓存、规范化、契约修订、预算重选的产物**都从这一处过**；只有返回空表才算
@@ -334,7 +335,7 @@ def plan_acceptance_problems(plan, novel_text: str = "") -> list:
         plan.get("shot_beats") or [], len(plan_dialogue_lines(plan)),
         len(plan_narration_entries(plan))))
     _out = _with_protocol_fields(_out)
-    _rep = evaluate_plan(plan, novel_text=novel_text)
+    _rep = evaluate_plan(plan, novel_text=novel_text, budget_max=budget_max)
     # ---- R3：给每条记录补上**实体稳定身份**（编号域明确时才补，不猜）----
     #
     # `index` 是**当前版本的展示编号**（B3/D2…），`uid` 是**稳定身份**——两者不是一回事：

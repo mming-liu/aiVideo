@@ -1,7 +1,7 @@
 # Step01 大纲按内容自动预估时长与动态分集（轻量设计）
 
-> 状态：设计稿（Phase 4-2 交付，只写方案不改代码；供后续评审拍板）。
-> 范围：`step01_script_gen` 规划/生成入口；Step02a/02b/03/04 **源码零改动**。
+> 状态：阶段 2 实施中（2026-12-08：§2 已由「规划前纯正则硬切」修订为「事件边界确定性装箱」）。
+> 范围：`step01_script_gen` 规划/分集/交接与 `tools/episode_run.py`；Step02a/02b/03/04 **源码零改动**。
 > 默认关闭：`EPISODE_SPLIT_ENABLED=0` 时行为与现状逐字节一致。
 
 ## 1. 目标与判据
@@ -11,23 +11,19 @@
 - 判定在**生成规划之前**完成，只读原文与既有配置；5 条规划硬门、声音合同、`chapter_handoff_state.json` 接力语义都不变。
 - 判据：短章 N=1 与现状产物等价；长章 N≥2 且每集估时/实测时长落在合法区；下游四阶段用现有命令即可跑通（通过兼容视图根，见 §3.2）。
 
-## 2. 时长预估与分集算法（新增 `step01_script_gen/episode_estimate.py`，纯函数，无 LLM）
+## 2. 事件边界确定性装箱（新增 `step01_script_gen/episode_split.py`，纯函数，无额外 LLM）
 
-输入：本章原文（复用 `shared/chapter_reader` 已读正文）、现有配置读数（`shared/config.voice_allocation_limits()`、`timecode._estimate_duration`、`plan_feasibility.find_legal_split`）。
+输入：`lightweight_plan` 产出的全章有序 `events`（含每事件下的 `beats`、`voice_units`、对应 `facts` 与 `characters`），复用 `timecode._estimate_duration` 与 `plan_feasibility.find_legal_split`。
 
-1. **抽取三类量**（正则/结构解析，不调模型）：
-   - `dialogue_chars`：引号内对白字符数（`「…」`/`“…”` 与「说话人道：」行）；
-   - `narration_chars`：其余正文有效字符数；
-   - `scene_count` / `action_paras`：段落切场景数（换段 + 地点/时间词变化启发式）与非对白动作段数。
-2. **语音秒数**：`speech_sec = timecode._estimate_duration(逐条对白文本)` 求和 —— 语速/停顿口径只认既有权威实现，不写第二套语速。
-3. **镜头数估计**：`shots_est = clamp(ceil(speech_sec / 4.5) + ceil(narration_chars / 80) + 2×scene_count, 8, 30)`（只作估时中间量，不约束生成）。
-4. **总时长估计**：`est_sec = max(60, speech_sec + 1.2×shots_est + 2.0×scene_count)`。
-5. **裁决**：
-   - `est_sec ≤ 150` → `N=1`（现状路径，零额外分支）；
-   - 否则 `N = ceil(est_sec / 135)`，按场景边界切分为 N 段；逐段重算 `est_i`，若某段 > 150 则在 `find_legal_split` 允许的句末继续切，直到 ≤150；
-   - 任何一段 `>180` 必须先合法切分再产出（硬上限，不允许靠"生成时再说"）；
-   - 每段 `est_i < 60` 时并向相邻段（尾段允许 60–90，宁可少分一集）。
-6. **产物**：`chapter_002/episode_plan.json`（schema/version、原文摘要 sha256、N、每段 `{index, char_range, est_sec, boundaries}`），只读事实源；同输入同输出（确定性、可回放）。预估只决定分集与每集目标带，不参与创作质量裁决。
+1. **逐事件估时**（纯代码计算，不再额外调模型）：
+   - 对每个事件内带对白/旁白的 `beat` 复用 `timecode._estimate_duration(voice_text)` 计算发声秒数，并叠加静默画面节拍基础时长与场景边界衔接余量，得到单个完整事件的预估时长 `event_est_sec`。
+2. **总时长与分集判定**：
+   - 整章估时 `<= EPISODE_TARGET_COMFORT_SEC`（默认 `150s`）→ `N=1`（完全走现状单集原路径，零额外分支）；
+   - 超出 `150s` → **按完整 `events` 边界**顺序贪心装箱成 `2..N` 集：每集目标 **90–150s**、硬上限 `EPISODE_HARD_MAX_SEC`（默认 `180s`）、总集数受 `EPISODE_MAX_COUNT`（默认 `4`）约束；
+   - 过短尾段（`< EPISODE_MIN_SEC`，默认 `60s`）优先并回前一集（或在不超 `180s` 硬上限前提下前借边界事件平衡），确保切点永远落在完整事件边界上、**不腰斩单场戏**；
+   - 仅当**单个事件自身**预估超过 `180s` 时，才在该事件内部先按节拍边界、再必要时按 `plan_feasibility.find_legal_split` 合法句末边界切分为 `<= 180s` 的子单元再装箱。
+3. **同源子计划投影**：通过 `shared.presentation_contract.plan_from_view` 将每集事件切片重新投影为完整合法的 `sub_plan`（自动重排 `B/D/N/F` 编号、`voice_units` 与 `causal_chain`），并通过 `plan_acceptance_problems` 验收，避免后续每集重复调用规划模型。
+4. **产物**：`chapter_NNN/episode_plan.json`（含 `schema`、原文 sha256、`episode_count`、`total_est_sec` 与每集事件切片/边界/估时），只读事实源；同输入同输出（确定性、可回放）。预估只决定分集与每集目标带，不参与创作质量裁决。
 
 ## 3. 产物目录与流水线
 
@@ -66,12 +62,12 @@ output/_work/episodes/<小说>/part_01_<部名>/chapter_002  ← 指向 chapter_
 
 ## 4. 最小实施清单（按依赖排序）
 
-1. `shared/config.py`：新增 `EPISODE_SPLIT_ENABLED`、`EPISODE_TARGET_COMFORT_SEC=150`、`EPISODE_HARD_MAX_SEC=180`、`EPISODE_TARGET_SPLIT_REF=135`（默认关）。
-2. 新增 `step01_script_gen/episode_estimate.py` + 单测：短章→1 集（与现状等价）、长对白章→N 集且每段 ≤150、单场超长→`find_legal_split` 合法切分且每段 ≤180、确定性/幂等。
-3. `step01_script_gen/main.py`：进入 `lightweight_plan` 之前先算 `episode_plan.json`；N>1 时按 ep 子进程自调用（`--episode k`），汇总退出码；N=1 走原路径。
-4. Step01 内路径/参数：`--episode`、`EPISODE_DIR` 注入、`STEP01_PRIOR_EPISODE_DIR`（只影响 `load_prior_handoff` 的读取目录，身份校验同源章+集序号）。只动 Step01，不动 `validation_parts/`、`audit.py`、`shared/speech_execution.py` 等并行负责区。
-5. `tools/episode_run.py`（薄封装、非 Step02a–04 改动）：按 §3.3 建 junction compat 根并依次调 02a→04；支持 `--episodes 1,2` 单集重跑。
-6. 治理配套：`docs/repo-hygiene/output-layout.md` 补 `chapter_NNN/ep_0k/` 与 `_work/episodes/` 白名单；`tools/workspace_size_audit.py discover` 分类加 episode 规则（避免误判散落文件）；文档索引登记。
+1. `shared/config.py`：新增 `EPISODE_SPLIT_ENABLED`（默认 `0`）、`EPISODE_TARGET_COMFORT_SEC=150`、`EPISODE_HARD_MAX_SEC=180`、`EPISODE_MIN_SEC=60`、`EPISODE_MAX_COUNT=4`。
+2. 新增 `step01_script_gen/episode_split.py` + 单测：短章→1 集（与现状等价）、长章→按完整 `events` 边界顺序装箱 `2..N` 集（90–150s / ≤180s）、单事件超 180s 时按 `find_legal_split` 合法句末切分、短尾并回前集、确定性幂等与子计划同源投影。
+3. `step01_script_gen/main.py`：规划阶段产出全章 `lightweight_plan` 后由 `episode_split` 生成 `episode_plan.json`；`N>1` 时逐集注入 `--episode k`、`EPISODE_DIR` 与 `STEP01_PRIOR_EPISODE_DIR` 顺序运行，落盘 `chapter_NNN/ep_0k/`；`N=1` 走原路径。
+4. Step01 内路径/交接：`shared/paths.py` 支持 `EPISODE_DIR`，`step01_script_gen/chapter_handoff.py` 支持 `STEP01_PRIOR_EPISODE_DIR` 与 `ep_01` 读上章 / `ep_02+` 读 `ep_01/chapter_handoff_state.json`（沿用 0 秒 fail-fast）。不改动 `validation_parts/`、`audit.py`、`shared/speech_execution.py`。
+5. `tools/episode_run.py`（薄启动器，Step02a–04 源码零改动）：按 §3.3 建 junction compat 根（含 `global/` 映射）并驱动 `step02a → step04`；支持 `--episodes 1,2` 与 `--plan-only`。
+6. 治理配套：`docs/repo-hygiene/output-layout.md`、`shared/test_scratch.py`、`tools/workspace_size_audit.py` 白名单放行 `chapter_NNN/ep_0k/`、`episode_plan.json` 与 `_work/episodes/` 目录结构，确保卫生门禁全绿。
 7. 验证：`tests/step01_script_gen` 全量 + 新增单测；离线用短/长两章样本跑 N=1 与 N≥2 的 Step01（可桩）；下游四阶段用同一样本在 compat 根各跑一次 `--plan-only`/dry-run 证明零改动可达；全流程一次真实运行按费用规则单独授权。
 
 ## 5. 风险与未决

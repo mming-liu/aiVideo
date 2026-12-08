@@ -18,7 +18,7 @@
 | 条目 | 说明 |
 |---|---|
 | `output/<小说名>/` | 合法小说目录（含 `global/` 或 `part_*/` 子目录） |
-| `output/_work/` | 区 B 统一临时/实验/备份产物区（由 `shared/paths.py` 计算：`auditions/`、`backups/`、`candidates/`、`debug/`） |
+| `output/_work/` | 区 B 统一临时/实验/备份产物区（由 `shared/paths.py` 计算：`auditions/`、`backups/`、`candidates/`、`debug/`、`episodes/`） |
 | `output/INDEX.md` | 只读索引，由 `tools/output_index/` 生成，不手工编辑 |
 
 完整层级结构（由 `shared/paths.py` 定义）：
@@ -30,7 +30,8 @@ output/
 │   ├── auditions/<voice_id>/                # 音色试听
 │   ├── backups/<YYYYMMDD_HHMMSS>_<tag>/     # 风格切换、指纹升级、预算/账本备份
 │   ├── candidates/<novel>/<part>/<ch>/<exp>/# 隔离候选与实验
-│   └── debug/<topic>/                       # 干跑报告、对比表、抽帧拼图、迁移回执
+│   ├── debug/<topic>/                       # 干跑报告、对比表、抽帧拼图、迁移回执
+│   └── episodes/<novel>/<part>/<ch>/ep_0k/  # 动态分集下游兼容视图根（junction/symlink 指向 ep_0k）
 │
 └── <小说名>/                                # 【区 A：正式产物区】
     ├── global/                              # 全书跨部/跨章共享资产
@@ -47,6 +48,8 @@ output/
     │   ├── continuity/                      # 【预留】跨章连续性账本与成本汇总
     │   └── snapshots/                       # 全局快照
     ├── part_NN_<部名>/chapter_NNN/          # 章级正式产物
+    │   ├── episode_plan.json                # （启用 EPISODE_SPLIT_ENABLED=1 且 N>1 时）章级事件分集方案
+    │   ├── ep_0k/                           # （动态分集时）第 k 集正式产物子树，内部结构同 chapter_NNN
     │   ├── script_result.json、step01_{quality,audit,commit,adoption}.json、chapter_handoff_state.json
     │   ├── step02{a,b}_quality.json、step02{a,b}_*_budget.json、step03_{quality,duration_audit}.json、step04_media_quality.json、voice_state.json
     │   ├── final.mp4、subtitles.srt

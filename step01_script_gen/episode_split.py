@@ -1,0 +1,1152 @@
+# -*- coding: utf-8 -*-
+"""Step01 事件边界确定性分集装箱（2026-12-08 阶段 2，纯函数，无额外 LLM）.
+
+输入：`lightweight_plan` 产出的全章有序计划（含 `main_events`/`shot_beats`/
+`dialogue_lines`/`narration_lines`/`required_facts`/`voice_units`）与原文；
+能力复用：`timecode._estimate_duration`（语速估时单源）、
+`plan_feasibility.find_legal_split`（超长单事件合法句末切分单源）、
+`shared.presentation_contract`（视图拆解与子计划同源重投影）。
+
+原则：
+- 整章预估时长 `<= EPISODE_TARGET_COMFORT_SEC`（默认 150s）⇒ `N=1`，原样走单集路径；
+- 超出 150s ⇒ 严格沿完整 `events` 边界顺序装箱成 `2..N` 集（目标 90–150s，
+  硬上限 180s，过短尾段 <60s 并回前集，受 `EPISODE_MAX_COUNT` 约束）；
+- 仅当**单个事件自身**超出硬上限（180s）时，才在该事件内部先按节拍边界、
+  再按 `find_legal_split` 合法句末边界切分后装箱；
+- 产出的每集事件切片均通过 `plan_from_view` 同源投影为独立可执行的 `sub_plan`。
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import math
+from pathlib import Path
+from typing import Any
+
+from shared import presentation_contract as pc
+from shared.config import episode_split_settings
+from shared.json_io import atomic_dump_json
+from step01_script_gen.plan_feasibility import (
+    MIN_SHOT_DURATION,
+    _estimate_duration,
+    active_shot_cap,
+    find_legal_split,
+)
+
+SCHEMA_EPISODE_PLAN = "step01.episode_plan/1"
+DEFAULT_VISUAL_BEAT_SEC = max(float(MIN_SHOT_DURATION), 3.0)
+DEFAULT_VOICE_LEAD_SEC = 0.5
+DEFAULT_EVENT_BOUNDARY_SEC = 2.0
+
+
+def _novel_sha256(novel_text: str) -> str:
+    return hashlib.sha256(str(novel_text or "").encode("utf-8")).hexdigest()
+
+
+def _speaker_lookup(plan: dict) -> dict[tuple[str, str], str]:
+    """Build `{(kind, uid_or_text): speaker}` lookup from plan voice_units."""
+    out: dict[tuple[str, str], str] = {}
+    for row in plan.get("voice_units") or []:
+        if not isinstance(row, dict):
+            continue
+        kind = "dialogue" if row.get("source_kind") == "novel_speech" else "narration"
+        spk = str(row.get("speaker") or "").strip()
+        if not spk:
+            continue
+        uid = str(row.get("unit_uid") or "").strip()
+        txt = str(row.get("echo_text") or "").strip()
+        if uid:
+            out[(kind, uid)] = spk
+        if txt:
+            out[(kind, f"text:{txt}")] = spk
+    return out
+
+
+def _voice_unit_map(view: dict) -> dict[tuple[str, str], dict]:
+    out: dict[tuple[str, str], dict] = {}
+    for u in view.get("dialogue_units") or []:
+        uid = str(u.get("uid") or "")
+        if uid:
+            out[(pc.KIND_DIALOGUE, uid)] = u
+    for u in view.get("narration_units") or []:
+        uid = str(u.get("uid") or "")
+        if uid:
+            out[(pc.KIND_NARRATION, uid)] = u
+    return out
+
+
+def _estimate_beat_cost(
+    beat: dict,
+    voice_map: dict[tuple[str, str], dict],
+    *,
+    visual_beat_sec: float,
+) -> dict[str, Any]:
+    ref = beat.get("voice_ref") if isinstance(beat.get("voice_ref"), dict) else {}
+    kind = str(ref.get("kind") or pc.KIND_VISUAL)
+    uid = str(ref.get("uid") or "")
+    if kind in (pc.KIND_DIALOGUE, pc.KIND_NARRATION) and (kind, uid) in voice_map:
+        text = str(voice_map[(kind, uid)].get("text") or "")
+        raw_voice = float(_estimate_duration(text)) if text.strip() else float(MIN_SHOT_DURATION)
+        voice_sec = round(raw_voice, 3)
+        visual_sec = DEFAULT_VOICE_LEAD_SEC
+        voice_kind = "dialogue" if kind == pc.KIND_DIALOGUE else "narration"
+    else:
+        voice_sec = 0.0
+        visual_sec = round(max(float(MIN_SHOT_DURATION), float(visual_beat_sec)), 3)
+        voice_kind = "visual"
+        text = ""
+    return {
+        "uid": str(beat.get("uid") or ""),
+        "kind": voice_kind,
+        "voice_uid": uid if voice_kind != "visual" else "",
+        "text": text,
+        "voice_sec": voice_sec,
+        "visual_sec": visual_sec,
+        "est_sec": round(voice_sec + visual_sec, 3),
+    }
+
+
+def _parse_causal_chain_assignments(
+    events: list[str],
+    causal_chain: list[str] | str | None,
+    beat_count: int,
+) -> dict[int, int]:
+    """Extract `{beat_0idx: event_0idx}` mapping from plan ``causal_chain`` strings."""
+    import re
+
+    out: dict[int, int] = {}
+    if not events or beat_count <= 0 or not causal_chain:
+        return out
+    chain_list = [causal_chain] if isinstance(causal_chain, str) else list(causal_chain)
+    seg_re = re.compile(r"^\s*(.+?)\s*[（(]\s*([Bb0-9、,\s-]+)\s*[)）]\s*$")
+    cur_ei = 0
+    for chain_str in chain_list:
+        for seg in str(chain_str or "").split("→"):
+            m = seg_re.match(seg.strip())
+            if not m:
+                continue
+            ev_name = m.group(1).strip()
+            matched_ei = None
+            for ei in range(cur_ei, len(events)):
+                if events[ei] == ev_name or (ev_name and (ev_name in events[ei] or events[ei] in ev_name)):
+                    matched_ei = ei
+                    break
+            if matched_ei is None:
+                continue
+            cur_ei = matched_ei
+            for b_num in re.findall(r"[Bb](\d+)", m.group(2)):
+                bi = int(b_num) - 1
+                if 0 <= bi < beat_count:
+                    out[bi] = matched_ei
+    return out
+
+
+def _assign_beats_to_events(
+    events: list[str],
+    beats: list[dict],
+    *,
+    causal_chain: list[str] | str | None = None,
+) -> list[list[dict]]:
+    """Group view beats strictly in order into intact event buckets."""
+    buckets: list[list[dict]] = [[] for _ in events]
+    if not events:
+        return buckets
+    chain_map = _parse_causal_chain_assignments(events, causal_chain, len(beats))
+    cur_ei = 0
+    for b_idx, beat in enumerate(beats):
+        ev_uids = [str(x) for x in (beat.get("event_uids") or []) if str(x)]
+        matched = None
+        for target in ev_uids:
+            for ei in range(cur_ei, len(events)):
+                if events[ei] == target:
+                    matched = ei
+                    break
+            if matched is not None:
+                break
+        if matched is None and ev_uids:
+            for target in ev_uids:
+                for ei in range(len(events)):
+                    if events[ei] == target:
+                        matched = ei
+                        break
+                if matched is not None:
+                    break
+        if matched is None and b_idx in chain_map:
+            matched = chain_map[b_idx]
+        if matched is None:
+            matched = cur_ei
+        cur_ei = max(cur_ei, matched)
+        b_copy = copy.deepcopy(beat)
+        if not ev_uids:
+            b_copy["event_uids"] = [events[matched]]
+        buckets[matched].append(b_copy)
+    return buckets
+
+
+def _split_long_beat(
+    beat: dict,
+    voice_map: dict[tuple[str, str], dict],
+    *,
+    part_cap_sec: float,
+    visual_beat_sec: float,
+) -> list[dict]:
+    """Split a single over-limit beat cleanly at sentence-end boundaries (`find_legal_split`)."""
+    ref = beat.get("voice_ref") if isinstance(beat.get("voice_ref"), dict) else {}
+    kind = str(ref.get("kind") or pc.KIND_VISUAL)
+    uid = str(ref.get("uid") or "")
+    if kind not in (pc.KIND_DIALOGUE, pc.KIND_NARRATION) or (kind, uid) not in voice_map:
+        return [{"beat": copy.deepcopy(beat), "split_part": None}]
+
+    unit = voice_map[(kind, uid)]
+    text = str(unit.get("text") or "")
+    cap = max(float(MIN_SHOT_DURATION), min(float(part_cap_sec), float(active_shot_cap())))
+    parts = find_legal_split(text, cap=cap, max_parts=8)
+    if not parts:
+        # Try against hard single-event limit when shot cap failed or text has fewer breaks
+        if _estimate_duration(text) > float(part_cap_sec):
+            parts = find_legal_split(text, cap=float(part_cap_sec), max_parts=8)
+    if not parts or len(parts) <= 1:
+        return [{"beat": copy.deepcopy(beat), "split_part": None}]
+
+    out: list[dict] = []
+    for idx, part_txt in enumerate(parts, 1):
+        new_beat = copy.deepcopy(beat)
+        new_uid = f"{beat.get('uid', 'b')}_s{idx}"
+        new_vuid = f"{uid}_s{idx}"
+        new_beat["uid"] = new_uid
+        new_beat["voice_ref"] = {"kind": kind, "uid": new_vuid}
+        new_unit = copy.deepcopy(unit)
+        new_unit["uid"] = new_vuid
+        new_unit["text"] = part_txt
+        new_unit["source"] = {"text": part_txt}
+        if new_unit.get("adapted"):
+            new_unit["base_text"] = part_txt
+        out.append({
+            "beat": new_beat,
+            "split_part": {
+                "parent_beat_uid": str(beat.get("uid") or ""),
+                "parent_voice_uid": uid,
+                "voice_kind": kind,
+                "voice_unit": new_unit,
+                "est_sec": round(float(_estimate_duration(part_txt)) + DEFAULT_VOICE_LEAD_SEC, 3),
+            },
+        })
+    return out
+
+
+def _make_pack_unit(
+    event_index: int,
+    event_summary: str,
+    beat_items: list[dict],
+    voice_map: dict[tuple[str, str], dict],
+    *,
+    visual_beat_sec: float,
+    boundary_overhead_sec: float,
+    split_origin: bool = False,
+) -> dict[str, Any]:
+    local_voice_map = dict(voice_map)
+    beats: list[dict] = []
+    split_voice_units: dict[tuple[str, str], dict] = {}
+    for item in beat_items:
+        b = item["beat"]
+        beats.append(b)
+        sp = item.get("split_part")
+        if isinstance(sp, dict):
+            u = sp["voice_unit"]
+            key = (sp["voice_kind"], str(u["uid"]))
+            local_voice_map[key] = u
+            split_voice_units[key] = u
+
+    costs = [_estimate_beat_cost(b, local_voice_map, visual_beat_sec=visual_beat_sec) for b in beats]
+    voice_sec = round(sum(c["voice_sec"] for c in costs), 3)
+    visual_sec = round(sum(c["visual_sec"] for c in costs) + float(boundary_overhead_sec), 3)
+    est_sec = round(voice_sec + visual_sec, 3)
+    dlg_count = sum(1 for c in costs if c["kind"] == "dialogue")
+    nar_count = sum(1 for c in costs if c["kind"] == "narration")
+    return {
+        "event_index": int(event_index),
+        "event_summary": event_summary,
+        "beats": beats,
+        "split_voice_units": split_voice_units,
+        "beat_uids": [str(b.get("uid") or "") for b in beats],
+        "voice_sec": voice_sec,
+        "visual_sec": visual_sec,
+        "est_sec": est_sec,
+        "dialogue_count": dlg_count,
+        "narration_count": nar_count,
+        "split_origin": bool(split_origin),
+    }
+
+
+def _decompose_giant_event(
+    event_index: int,
+    event_summary: str,
+    event_beats: list[dict],
+    voice_map: dict[tuple[str, str], dict],
+    *,
+    target_cap: float,
+    hard_max: float,
+    visual_beat_sec: float,
+) -> list[dict[str, Any]]:
+    """Split a single >hard_max event only along internal beats or `find_legal_split` breaks."""
+    pieces: list[dict] = []
+    for b in event_beats:
+        cost = _estimate_beat_cost(b, voice_map, visual_beat_sec=visual_beat_sec)
+        if cost["est_sec"] + DEFAULT_EVENT_BOUNDARY_SEC > hard_max:
+            pieces.extend(_split_long_beat(
+                b, voice_map,
+                part_cap_sec=max(float(MIN_SHOT_DURATION), target_cap - DEFAULT_EVENT_BOUNDARY_SEC),
+                visual_beat_sec=visual_beat_sec,
+            ))
+        else:
+            pieces.append({"beat": copy.deepcopy(b), "split_part": None})
+
+    out: list[dict[str, Any]] = []
+    cur: list[dict] = []
+    cur_sec = 0.0
+    sub_cap = max(float(MIN_SHOT_DURATION), float(target_cap))
+    for item in pieces:
+        tmp_map = dict(voice_map)
+        sp = item.get("split_part")
+        if isinstance(sp, dict):
+            tmp_map[(sp["voice_kind"], str(sp["voice_unit"]["uid"]))] = sp["voice_unit"]
+        icost = _estimate_beat_cost(item["beat"], tmp_map, visual_beat_sec=visual_beat_sec)["est_sec"]
+        added_overhead = DEFAULT_EVENT_BOUNDARY_SEC if not cur else 0.0
+        if cur and (cur_sec + icost > sub_cap) and (cur_sec >= DEFAULT_EVENT_BOUNDARY_SEC + float(MIN_SHOT_DURATION)):
+            out.append(_make_pack_unit(
+                event_index, event_summary, cur, voice_map,
+                visual_beat_sec=visual_beat_sec,
+                boundary_overhead_sec=DEFAULT_EVENT_BOUNDARY_SEC,
+                split_origin=True,
+            ))
+            cur = [item]
+            cur_sec = DEFAULT_EVENT_BOUNDARY_SEC + icost
+        else:
+            cur.append(item)
+            cur_sec += added_overhead + icost
+    if cur:
+        out.append(_make_pack_unit(
+            event_index, event_summary, cur, voice_map,
+            visual_beat_sec=visual_beat_sec,
+            boundary_overhead_sec=DEFAULT_EVENT_BOUNDARY_SEC,
+            split_origin=True,
+        ))
+    return out
+
+
+def _bin_stats(ep_units: list[dict]) -> tuple[float, int]:
+    sec = round(sum(float(u["est_sec"]) for u in ep_units), 3)
+    dlg = sum(int(u["dialogue_count"]) for u in ep_units)
+    return sec, dlg
+
+
+def _pack_units_sequential(
+    units: list[dict[str, Any]],
+    *,
+    comfort_sec: float,
+    hard_max_sec: float,
+    min_sec: float,
+    max_count: int,
+    require_dialogue: bool,
+) -> tuple[list[list[dict[str, Any]]], bool]:
+    """Deterministically pack ordered event units into sequential episodes."""
+    def _greedy(cap: float) -> list[list[dict[str, Any]]]:
+        bins: list[list[dict[str, Any]]] = []
+        cur: list[dict[str, Any]] = []
+        cur_sec = 0.0
+        cur_dlg = 0
+        for unit in units:
+            u_sec = float(unit["est_sec"])
+            if not cur:
+                cur = [unit]
+                cur_sec = u_sec
+                cur_dlg = int(unit["dialogue_count"])
+                continue
+            fits_cap = (cur_sec + u_sec) <= cap + 1e-6
+            fits_hard = (cur_sec + u_sec) <= hard_max_sec + 1e-6
+            under_min = cur_sec < min_sec - 1e-6
+            needs_dlg = require_dialogue and cur_dlg == 0 and int(unit["dialogue_count"]) > 0
+            if fits_cap or (under_min and fits_hard) or (needs_dlg and fits_hard):
+                cur.append(unit)
+                cur_sec = round(cur_sec + u_sec, 3)
+                cur_dlg += int(unit["dialogue_count"])
+            else:
+                bins.append(cur)
+                cur = [unit]
+                cur_sec = u_sec
+                cur_dlg = int(unit["dialogue_count"])
+        if cur:
+            bins.append(cur)
+
+        # Tail merge / boundary shift for short trailing bins (< min_sec)
+        while len(bins) >= 2:
+            tail_sec, tail_dlg = _bin_stats(bins[-1])
+            prev_sec, prev_dlg = _bin_stats(bins[-2])
+            if tail_sec >= min_sec - 1e-6 and (not require_dialogue or tail_dlg > 0):
+                break
+            # Try rebalancing 1 boundary unit from prev -> tail if it keeps both in healthy zone
+            if len(bins[-2]) >= 2:
+                moved = bins[-2][-1]
+                new_prev_sec = round(prev_sec - float(moved["est_sec"]), 3)
+                new_tail_sec = round(tail_sec + float(moved["est_sec"]), 3)
+                new_prev_dlg = prev_dlg - int(moved["dialogue_count"])
+                new_tail_dlg = tail_dlg + int(moved["dialogue_count"])
+                dlg_ok = (not require_dialogue) or (new_prev_dlg > 0 and new_tail_dlg > 0)
+                if (new_prev_sec >= min_sec - 1e-6 and new_tail_sec <= cap + 1e-6 and dlg_ok):
+                    bins[-2].pop()
+                    bins[-1].insert(0, moved)
+                    continue
+            if prev_sec + tail_sec <= hard_max_sec + 1e-6:
+                bins[-2].extend(bins[-1])
+                bins.pop()
+                continue
+            break
+
+        # Merge any remaining intermediate dialogue-less bin when legacy dialogue is required
+        if require_dialogue and len(bins) >= 2:
+            idx = 0
+            while idx < len(bins) and len(bins) >= 2:
+                b_sec, b_dlg = _bin_stats(bins[idx])
+                if b_dlg == 0:
+                    merged = False
+                    if idx + 1 < len(bins):
+                        nxt_sec, _ = _bin_stats(bins[idx + 1])
+                        if b_sec + nxt_sec <= hard_max_sec + 1e-6:
+                            bins[idx].extend(bins[idx + 1])
+                            bins.pop(idx + 1)
+                            merged = True
+                    if not merged and idx > 0:
+                        prv_sec, _ = _bin_stats(bins[idx - 1])
+                        if prv_sec + b_sec <= hard_max_sec + 1e-6:
+                            bins[idx - 1].extend(bins[idx])
+                            bins.pop(idx)
+                            idx = max(0, idx - 1)
+                            merged = True
+                    if merged:
+                        continue
+                idx += 1
+        return bins
+
+    bins = _greedy(comfort_sec)
+    if len(bins) <= max_count:
+        return bins, False
+
+    total_sec = sum(float(u["est_sec"]) for u in units)
+    ideal_cap = total_sec / max(1, int(max_count))
+    candidates = sorted({
+        round(cap, 3)
+        for cap in (
+            comfort_sec + (hard_max_sec - comfort_sec) * 0.25,
+            comfort_sec + (hard_max_sec - comfort_sec) * 0.5,
+            comfort_sec + (hard_max_sec - comfort_sec) * 0.75,
+            min(hard_max_sec, max(comfort_sec, ideal_cap + 5.0)),
+            hard_max_sec,
+        )
+        if comfort_sec <= cap <= hard_max_sec
+    })
+    for cap in candidates:
+        trial = _greedy(cap)
+        bins = trial
+        if len(bins) <= max_count:
+            return bins, False
+    return bins, True
+
+
+def plan_episodes(
+    novel_text: str,
+    outline_plan: dict,
+    *,
+    comfort_sec: float | None = None,
+    hard_max_sec: float | None = None,
+    min_sec: float | None = None,
+    max_count: int | None = None,
+    visual_beat_sec: float = DEFAULT_VISUAL_BEAT_SEC,
+) -> dict[str, Any]:
+    """根据 `lightweight_plan` 产物与原文计算确定性分集方案（零 LLM）."""
+    cfg = episode_split_settings()
+    c_sec = float(comfort_sec if comfort_sec is not None else cfg["target_comfort_sec"])
+    h_sec = float(hard_max_sec if hard_max_sec is not None else cfg["hard_max_sec"])
+    m_sec = float(min_sec if min_sec is not None else cfg["min_sec"])
+    m_cnt = int(max_count if max_count is not None else cfg["max_count"])
+    if not (0 < m_sec <= c_sec <= h_sec) or m_cnt < 1:
+        raise ValueError(f"非法分集阈值: min={m_sec}, comfort={c_sec}, hard_max={h_sec}, max_count={m_cnt}")
+
+    if not isinstance(outline_plan, dict) or not outline_plan:
+        raise ValueError("outline_plan 不能为空")
+    view, view_errs = pc.view_from_plan(copy.deepcopy(outline_plan))
+    if view_errs or not isinstance(view, dict):
+        raise ValueError(f"outline_plan 无法投影为关系视图: {view_errs}")
+
+    events = [str(e) for e in (view.get("frozen_events") or []) if str(e).strip()]
+    beats = list(view.get("beats") or [])
+    if not events or not beats:
+        raise ValueError("outline_plan 缺少 events 或 beats，无法按事件边界分集")
+
+    voice_map = _voice_unit_map(view)
+    require_dialogue = str(view.get("mode") or pc.MODE_LEGACY) == pc.MODE_LEGACY
+    buckets = _assign_beats_to_events(
+        events,
+        beats,
+        causal_chain=outline_plan.get("causal_chain"),
+    )
+
+    event_units: list[dict[str, Any]] = []
+    for ei, (ev_summary, ev_beats) in enumerate(zip(events, buckets)):
+        raw_items = [{"beat": copy.deepcopy(b), "split_part": None} for b in ev_beats]
+        whole = _make_pack_unit(
+            ei, ev_summary, raw_items, voice_map,
+            visual_beat_sec=visual_beat_sec,
+            boundary_overhead_sec=DEFAULT_EVENT_BOUNDARY_SEC,
+            split_origin=False,
+        )
+        if whole["est_sec"] > h_sec + 1e-6 and ev_beats:
+            event_units.extend(_decompose_giant_event(
+                ei, ev_summary, ev_beats, voice_map,
+                target_cap=c_sec, hard_max=h_sec,
+                visual_beat_sec=visual_beat_sec,
+            ))
+        else:
+            event_units.append(whole)
+
+    total_est = round(sum(float(u["est_sec"]) for u in event_units), 2)
+    total_voice = round(sum(float(u["voice_sec"]) for u in event_units), 2)
+    total_visual = round(sum(float(u["visual_sec"]) for u in event_units), 2)
+
+    if total_est <= c_sec + 1e-6:
+        bins = [event_units]
+        over_cap = False
+        split_reason = "within_comfort_budget"
+    else:
+        bins, over_cap = _pack_units_sequential(
+            event_units,
+            comfort_sec=c_sec,
+            hard_max_sec=h_sec,
+            min_sec=m_sec,
+            max_count=m_cnt,
+            require_dialogue=require_dialogue,
+        )
+        split_reason = "event_boundary_bin_pack"
+
+    episodes: list[dict[str, Any]] = []
+    for ep_idx, b_units in enumerate(bins, 1):
+        ep_event_indices: list[int] = []
+        ep_event_summaries: list[str] = []
+        ep_beat_uids: list[str] = []
+        ep_beats: list[dict] = []
+        ep_split_units: list[dict] = []
+        for u in b_units:
+            ei = int(u["event_index"])
+            if ei not in ep_event_indices:
+                ep_event_indices.append(ei)
+                ep_event_summaries.append(str(u["event_summary"]))
+            ep_beat_uids.extend(u["beat_uids"])
+            ep_beats.extend(copy.deepcopy(u["beats"]))
+            for (vk, vuid), vu in (u.get("split_voice_units") or {}).items():
+                ep_split_units.append({"kind": vk, "unit": copy.deepcopy(vu)})
+
+        ep_voice = round(sum(float(u["voice_sec"]) for u in b_units), 2)
+        ep_visual = round(sum(float(u["visual_sec"]) for u in b_units), 2)
+        ep_est = round(ep_voice + ep_visual, 2)
+        episodes.append({
+            "episode_index": ep_idx,
+            "event_indices": ep_event_indices,
+            "events": ep_event_summaries,
+            "beat_uids": ep_beat_uids,
+            "beats": ep_beats,
+            "split_voice_units": ep_split_units,
+            "split_inside_event": any(bool(u["split_origin"]) for u in b_units),
+            "voice_sec": ep_voice,
+            "visual_sec": ep_visual,
+            "est_sec": ep_est,
+            "dialogue_count": sum(int(u["dialogue_count"]) for u in b_units),
+            "narration_count": sum(int(u["narration_count"]) for u in b_units),
+            "beat_count": len(ep_beats),
+        })
+
+    return {
+        "schema": SCHEMA_EPISODE_PLAN,
+        "novel_sha256": _novel_sha256(novel_text),
+        "mode": str(view.get("mode") or pc.MODE_LEGACY),
+        "bounds": {
+            "target_comfort_sec": c_sec,
+            "hard_max_sec": h_sec,
+            "min_sec": m_sec,
+            "max_count": m_cnt,
+        },
+        "split_reason": split_reason,
+        "over_max_count_cap": over_cap,
+        "episode_count": len(episodes),
+        "total_events": len(events),
+        "total_beats": len(beats),
+        "total_est_sec": total_est,
+        "total_voice_sec": total_voice,
+        "total_visual_sec": total_visual,
+        "episodes": episodes,
+    }
+
+
+def _episode_causal_chain(
+    ep_events: list[str],
+    ep_beats: list[dict],
+) -> list[str]:
+    event_positions: dict[str, list[int]] = {ev: [] for ev in ep_events}
+    for b_idx, beat in enumerate(ep_beats, 1):
+        assigned = False
+        for ev_uid in beat.get("event_uids") or []:
+            if ev_uid in event_positions:
+                event_positions[ev_uid].append(b_idx)
+                assigned = True
+                break
+        if not assigned and ep_events:
+            event_positions[ep_events[-1]].append(b_idx)
+    segs = [
+        "%s（%s）" % (ev, "、".join("B%d" % i for i in event_positions[ev]))
+        for ev in ep_events
+        if event_positions[ev]
+    ]
+    return ["→".join(segs)] if segs else list(ep_events[:1])
+
+
+def _filter_episode_characters(
+    base_chars: list[str],
+    ep_events: list[str],
+    ep_beats: list[dict],
+    ep_dlg: list[dict],
+    ep_nar: list[dict],
+    speakers: dict[tuple[str, str], str],
+) -> list[str]:
+    blob = "\n".join(
+        list(ep_events)
+        + [str(b.get("text") or "") for b in ep_beats]
+        + [str(b.get("evidence") or "") for b in ep_beats]
+        + [str(u.get("text") or "") for u in ep_dlg]
+        + [str(u.get("text") or "") for u in ep_nar]
+        + list(speakers.values())
+    )
+    matched = [c for c in base_chars if c and c in blob]
+    return matched or list(base_chars)
+
+
+def build_episode_subplan(
+    base_plan: dict,
+    episode_spec: dict,
+    novel_text: str,
+    *,
+    episode_count: int | None = None,
+) -> dict[str, Any]:
+    """将单集事件切片通过 `plan_from_view` 同源投影为可执行 `chapter_outline`."""
+    from shared.fact_metadata import LEGACY_ACCEPTANCE_FIELD, LIGHTWEIGHT_ACCEPTANCE_VERSION
+    from step01_script_gen.lightweight_plan import (
+        CONTRACT_VERSION,
+        _novel_digest,
+        _strip_retired_verification,
+    )
+    from step01_script_gen.outline import _validate_outline
+    from step01_script_gen.plan_coherence import mark_plan
+    from step01_script_gen.plan_feasibility import evaluate_plan
+
+    base_view, view_errs = pc.view_from_plan(copy.deepcopy(base_plan))
+    if view_errs or not isinstance(base_view, dict):
+        raise ValueError(f"基线计划无法投影为视图: {view_errs}")
+
+    speakers = _speaker_lookup(base_plan)
+    voice_map = _voice_unit_map(base_view)
+    for item in episode_spec.get("split_voice_units") or []:
+        u = item["unit"]
+        k = str(item["kind"])
+        vuid = str(u["uid"])
+        voice_map[(k, vuid)] = u
+        # Inherit speaker declaration from parent uid/text when beat was legally split
+        parent_uid = vuid.rsplit("_s", 1)[0]
+        kind_label = "dialogue" if k == pc.KIND_DIALOGUE else "narration"
+        spk = speakers.get((kind_label, parent_uid)) or ""
+        if spk:
+            speakers[(kind_label, vuid)] = spk
+
+    ep_events = [str(e) for e in (episode_spec.get("events") or []) if str(e).strip()]
+    ep_beats = copy.deepcopy(episode_spec.get("beats") or [])
+    if not ep_events or not ep_beats:
+        raise ValueError("episode_spec 缺少 events 或 beats")
+
+    # Normalize each beat's event_uids cleanly within this episode's frozen_events
+    ep_ev_set = set(ep_events)
+    for beat in ep_beats:
+        kept_evs = [str(e) for e in (beat.get("event_uids") or []) if str(e) in ep_ev_set]
+        beat["event_uids"] = kept_evs or [ep_events[0]]
+
+    ep_dlg: list[dict] = []
+    ep_nar: list[dict] = []
+    seen_dlg: set[str] = set()
+    seen_nar: set[str] = set()
+    ep_beat_uid_set: set[str] = {str(b.get("uid") or "") for b in ep_beats}
+    parent_to_children: dict[str, list[tuple[str, str]]] = {}
+
+    for beat in ep_beats:
+        buid = str(beat.get("uid") or "")
+        if "_s" in buid:
+            parent_to_children.setdefault(buid.rsplit("_s", 1)[0], []).append((buid, ""))
+        ref = beat.get("voice_ref") if isinstance(beat.get("voice_ref"), dict) else {}
+        rk = str(ref.get("kind") or "")
+        ru = str(ref.get("uid") or "")
+        if rk == pc.KIND_DIALOGUE and (rk, ru) in voice_map and ru not in seen_dlg:
+            seen_dlg.add(ru)
+            ep_dlg.append(copy.deepcopy(voice_map[(rk, ru)]))
+        elif rk == pc.KIND_NARRATION and (rk, ru) in voice_map and ru not in seen_nar:
+            seen_nar.add(ru)
+            ep_nar.append(copy.deepcopy(voice_map[(rk, ru)]))
+
+    # Filter facts & bindings whose carriers hit beats/voices in this episode
+    old_facts = {str(f.get("uid") or ""): f for f in (base_view.get("frozen_facts") or [])}
+    old_binds = {str(b.get("fact_uid") or ""): b for b in (base_view.get("fact_bindings") or [])}
+    ep_facts: list[dict] = []
+    ep_binds: list[dict] = []
+    ep_voice_uids = seen_dlg | seen_nar
+
+    def _remap_carrier(ref: dict) -> list[dict]:
+        rk = str(ref.get("kind") or "")
+        ru = str(ref.get("uid") or "")
+        if rk == pc.KIND_VISUAL:
+            if ru in ep_beat_uid_set:
+                return [copy.deepcopy(ref)]
+            matched_children = [
+                {"kind": pc.KIND_VISUAL, "uid": str(b.get("uid") or "")}
+                for b in ep_beats
+                if str(b.get("uid") or "").rsplit("_s", 1)[0] == ru
+            ]
+            return matched_children[:1]
+        if rk in (pc.KIND_DIALOGUE, pc.KIND_NARRATION):
+            if ru in ep_voice_uids:
+                return [copy.deepcopy(ref)]
+            for b in ep_beats:
+                vr = b.get("voice_ref") if isinstance(b.get("voice_ref"), dict) else {}
+                vru = str(vr.get("uid") or "")
+                if vr.get("kind") == rk and vru.rsplit("_s", 1)[0] == ru:
+                    return [{"kind": rk, "uid": vru}]
+        return []
+
+    for f_row in base_view.get("frozen_facts") or []:
+        fuid = str(f_row.get("uid") or "")
+        bind = old_binds.get(fuid) or {}
+        remapped: list[dict] = []
+        for cref in bind.get("carriers") or []:
+            if isinstance(cref, dict):
+                remapped.extend(_remap_carrier(cref))
+        if remapped:
+            ep_facts.append(copy.deepcopy(old_facts[fuid]))
+            ep_binds.append({"fact_uid": fuid, "carriers": remapped})
+
+    if not ep_facts:
+        anchor_beat = ep_beats[0]
+        anchor_ref = anchor_beat.get("voice_ref") if isinstance(anchor_beat.get("voice_ref"), dict) else {}
+        if anchor_ref.get("kind") not in (pc.KIND_DIALOGUE, pc.KIND_NARRATION):
+            anchor_ref = {"kind": pc.KIND_VISUAL, "uid": str(anchor_beat.get("uid") or "")}
+        ark = str(anchor_ref.get("kind") or "")
+        aru = str(anchor_ref.get("uid") or "")
+        v_ev = str((voice_map.get((ark, aru)) or {}).get("text") or "").strip()
+        fallback_claim = str(anchor_beat.get("text") or ep_events[0]).strip()
+        fallback_ev = v_ev or str(anchor_beat.get("evidence") or fallback_claim).strip()
+        ep_facts.append({"uid": "f99", "claim": fallback_claim, "evidence": fallback_ev})
+        ep_binds.append({"fact_uid": "f99", "carriers": [copy.deepcopy(anchor_ref)]})
+
+    base_basis = copy.deepcopy(base_view.get("plan_basis") or {})
+    base_chars = [str(c) for c in (base_basis.get("characters") or []) if str(c).strip()]
+    ep_chars = _filter_episode_characters(base_chars, ep_events, ep_beats, ep_dlg, ep_nar, speakers)
+    base_climax = str(base_basis.get("climax") or "").strip()
+    climax_in_ep = base_climax and any(base_climax in ev or ev in base_climax for ev in ep_events)
+    ep_climax = base_climax if climax_in_ep else ep_events[-1]
+    ep_idx = int(episode_spec.get("episode_index") or 1)
+    is_last_ep = (episode_count is not None and ep_idx >= int(episode_count))
+    ep_hook = (str(base_basis.get("end_hook") or "").strip() if is_last_ep else "") or ep_events[-1]
+
+    # Strip episode-external source_splits if not completely contained
+    ep_fact_uid_set = {str(f.get("uid") or "") for f in ep_facts}
+    if "source_splits" in base_basis:
+        kept_splits = [
+            sp for sp in (base_basis.get("source_splits") or [])
+            if isinstance(sp, dict) and set(sp.get("child_uids") or []) <= ep_fact_uid_set
+        ]
+        if kept_splits:
+            base_basis["source_splits"] = kept_splits
+        else:
+            base_basis.pop("source_splits", None)
+            base_basis.pop("source_preservation", None)
+
+    base_basis.update({
+        "fact_uids": [str(f.get("uid") or "") for f in ep_facts],
+        "climax": ep_climax,
+        "causal_chain": _episode_causal_chain(ep_events, ep_beats),
+        "characters": ep_chars,
+        "end_hook": ep_hook,
+        "key_scenes": list(ep_events),
+    })
+
+    ep_view: dict[str, Any] = {
+        "schema": base_view.get("schema") or pc.PRESENTATION_SCHEMA,
+        "mode": base_view.get("mode") or pc.MODE_LEGACY,
+        "event_binding": "declared",
+        "frozen_facts": ep_facts,
+        "frozen_events": ep_events,
+        "beats": ep_beats,
+        "dialogue_units": ep_dlg,
+        "narration_units": ep_nar,
+        "screen_cards": copy.deepcopy(base_view.get("screen_cards") or []),
+        "fact_bindings": ep_binds,
+        "hook_bindings": {"spoken_uids": [], "carriers": []},
+        "evidence_updates": [],
+        "plan_basis": base_basis,
+    }
+    if any(len(b.get("carriers") or []) > 1 for b in ep_binds):
+        ep_view["carrier_capacity"] = max(len(b.get("carriers") or []) for b in ep_binds)
+
+    sub_plan = dict(pc.plan_from_view(ep_view))
+    _strip_retired_verification(sub_plan)
+    sub_plan[LEGACY_ACCEPTANCE_FIELD] = LIGHTWEIGHT_ACCEPTANCE_VERSION
+    sub_plan["voice_units"] = (
+        [{"unit_uid": u["uid"], "source_kind": "novel_speech",
+          "speaker": (speakers.get(("dialogue", str(u["uid"])))
+                      or speakers.get(("dialogue", f"text:{u['text']}"))
+                      or ""),
+          "echo_text": u["text"], "declared_by": "episode_split"}
+         for u in ep_dlg]
+        + [{"unit_uid": u["uid"], "source_kind": "novel_narration", "speaker": "",
+            "echo_text": u["text"], "declared_by": "episode_split"}
+           for u in ep_nar]
+    )
+    sub_plan["lightweight_plan"] = {
+        "contract_version": CONTRACT_VERSION,
+        "novel_digest": _novel_digest(novel_text),
+        "content_verification": "not_run",
+    }
+    if base_plan.get("prop_state_candidates"):
+        sub_plan["prop_state_candidates"] = copy.deepcopy(base_plan["prop_state_candidates"])
+
+    # Propagate speech delivery contracts mapped by canonical (kind, unit_uid/text)
+    base_speech = base_plan.get("speech")
+    if isinstance(base_speech, dict) and isinstance(base_speech.get("voices"), dict) and base_speech["voices"]:
+        from shared.speech_execution import write_plan_deliveries
+        from step01_script_gen.plan_feasibility import plan_voice_entries
+        base_voices = base_speech["voices"]
+        uid_deliv: dict[tuple[str, str], str] = {}
+        text_deliv: dict[tuple[str, str], str] = {}
+        for entry in plan_voice_entries(base_plan):
+            eid = str(entry.get("id") or "")
+            vmeta = base_voices.get(eid)
+            if not isinstance(vmeta, dict):
+                continue
+            vd = str(vmeta.get("voice_delivery") or "").strip()
+            if not vd:
+                continue
+            ekind = str(entry.get("kind") or "")
+            etext = str(entry.get("text") or "")
+            euid = str(vmeta.get("unit_uid") or "").strip()
+            if euid:
+                uid_deliv[(ekind, euid)] = vd
+            if etext:
+                text_deliv[(ekind, etext)] = vd
+        ep_deliveries: dict[str, str] = {}
+        ep_uids: dict[str, str] = {}
+        uid_by_text = {
+            ("dialogue" if vu["source_kind"] == "novel_speech" else "narration", vu["echo_text"]): vu["unit_uid"]
+            for vu in sub_plan["voice_units"]
+        }
+        for entry in plan_voice_entries(sub_plan):
+            ekind = str(entry.get("kind") or "")
+            etext = str(entry.get("text") or "")
+            vuid = uid_by_text.get((ekind, etext), "")
+            base_vuid = vuid.rsplit("_s", 1)[0] if vuid else ""
+            vd = (
+                uid_deliv.get((ekind, vuid))
+                or uid_deliv.get((ekind, base_vuid))
+                or text_deliv.get((ekind, etext))
+            )
+            if vd:
+                eid = str(entry.get("id") or "")
+                ep_deliveries[eid] = vd
+                ep_uids[eid] = vuid
+        if ep_deliveries:
+            write_plan_deliveries(sub_plan, ep_deliveries, unit_uids=ep_uids)
+
+    sub_plan["episode_context"] = {
+        "episode_index": ep_idx,
+        "episode_count": int(episode_count) if episode_count is not None else ep_idx,
+        "events": ep_events,
+        "event_indices": list(episode_spec.get("event_indices") or []),
+        "est_sec": float(episode_spec.get("est_sec") or 0.0),
+    }
+    sub_plan = mark_plan(sub_plan)
+    try:
+        rep = evaluate_plan(sub_plan, novel_text=novel_text,
+                            budget_max=float(episode_split_settings()["hard_max_sec"]))
+        sub_plan["time_budget"] = "台词约%.0f秒，旁白约%.0f秒（代码按语速估算）" % (
+            float(rep.get("dialogue_sec") or 0), float(rep.get("narration_sec") or 0))
+    except Exception:  # noqa: BLE001
+        sub_plan["time_budget"] = ""
+
+    validated = _validate_outline(copy.deepcopy(sub_plan), novel_text)
+    if not validated:
+        raise ValueError(f"第 {ep_idx} 集子计划结构校验未通过")
+    return validated
+
+
+def write_episode_plan(path: Path | str, episode_plan: dict) -> Path:
+    target = Path(path)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    atomic_dump_json(target, episode_plan, ensure_ascii=False, indent=2)
+    return target
+
+
+def load_episode_plan(path: Path | str) -> dict | None:
+    target = Path(path)
+    if not target.is_file():
+        return None
+    try:
+        import json
+        data = json.loads(target.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+EPISODE_OUTLINE_FILE_ENV = "STEP01_EPISODE_OUTLINE_FILE"
+
+
+def compute_episode_duration_bounds(est_sec: float | None = None) -> dict[str, int]:
+    """Compute effective per-episode duration band env settings within configured hard ceiling."""
+    cfg = episode_split_settings()
+    hard_max = int(math.ceil(cfg["hard_max_sec"]))
+    comfort = int(math.ceil(cfg["target_comfort_sec"]))
+    min_sec = int(math.floor(cfg["min_sec"]))
+    target_min = max(min_sec, min(90, comfort))
+    target_max = max(target_min, min(comfort, hard_max))
+    return {
+        "DURATION_MIN_SEC": min_sec,
+        "DURATION_TARGET_MIN_SEC": target_min,
+        "DURATION_TARGET_MAX_SEC": target_max,
+        "DURATION_MAX_SEC": hard_max,
+    }
+
+
+def prepare_episode_subprocess_env(
+    base_env: dict[str, str] | None = None,
+    *,
+    chapter: int,
+    book: int,
+    book_name: str,
+    novel_name: str,
+    output_base: Path | str,
+    episode_dir: Path | str,
+    episode_index: int,
+    subplan_file: Path | str,
+    prior_episode_dir: Path | str | None = None,
+    novel_file: Path | str | None = None,
+    duration_bounds: dict[str, int] | None = None,
+) -> dict[str, str]:
+    """Build isolated child environment variables for ``step01_script_gen.main --episode k``."""
+    import os
+    from shared import paths as _paths
+    from step01_script_gen.chapter_handoff import PRIOR_EPISODE_DIR_ENV
+
+    env = dict(os.environ if base_env is None else base_env)
+    env["OUTPUT_BASE"] = str(output_base)
+    env["NOVEL_NAME"] = str(novel_name)
+    env["BOOK_INDEX"] = str(int(book))
+    env["BOOK_NAME"] = str(book_name)
+    env["NOVEL_CHAPTER"] = str(int(chapter))
+    if novel_file:
+        env["NOVEL_FILE"] = str(novel_file)
+    env[_paths.EPISODE_DIR_ENV] = str(episode_dir)
+    env["STEP01_EPISODE"] = str(int(episode_index))
+    env[EPISODE_OUTLINE_FILE_ENV] = str(subplan_file)
+    # Sub-episode never recursively re-splits itself.
+    env["EPISODE_SPLIT_ENABLED"] = "0"
+    env.pop("STEP01_LOG_PATH", None)
+    env.pop("STEP01_RUN_ID", None)
+    if prior_episode_dir is not None:
+        env[PRIOR_EPISODE_DIR_ENV] = str(prior_episode_dir)
+    elif int(episode_index) >= 2:
+        env.pop(PRIOR_EPISODE_DIR_ENV, None)
+    for key, val in (duration_bounds or {}).items():
+        env[str(key)] = str(int(val))
+    return env
+
+
+def build_episode_argv(
+    python_exe: str,
+    *,
+    chapter: int,
+    book: int,
+    episode: int,
+    book_name: str = "",
+    presentation_mode: str = "",
+) -> list[str]:
+    """Construct argv for sub-episode Step01 child invocation."""
+    argv = [
+        str(python_exe),
+        "-m",
+        "step01_script_gen.main",
+        "--chapter",
+        str(int(chapter)),
+        "--book",
+        str(int(book)),
+    ]
+    if book_name:
+        argv.extend(["--book-name", str(book_name)])
+    argv.extend(["--episode", str(int(episode))])
+    if presentation_mode:
+        argv.extend(["--presentation-mode", str(presentation_mode)])
+    return argv
+
+
+def episode_commit_status(ep_dir: Path | str) -> tuple[str, str]:
+    """Read ``(status, detail)`` from an episode's ``step01_commit.json``."""
+    import json
+    from shared.paths import STEP01_COMMIT_FILENAME
+
+    path = Path(ep_dir) / STEP01_COMMIT_FILENAME
+    if not path.is_file():
+        return "MISSING", f"未生成提交清单: {path}"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        return "INVALID", f"提交清单不可读: {exc}"
+    if not isinstance(data, dict):
+        return "INVALID", "提交清单格式非法"
+    return str(data.get("status") or "UNKNOWN"), str(data.get("detail") or "")
+
+
+def load_episode_subplan(chapter_dir: Path | str, novel_text: str) -> tuple[dict | None, str]:
+    """在子集模式（``--episode k``）下加载并校验证件化子集规划；未提供返回 ``(None, '')``."""
+    import hashlib
+    import os
+    from shared.paths import EPISODE_SUBPLAN_FILENAME
+    from step01_script_gen.lightweight_plan import identity_problems
+
+    explicit = os.getenv(EPISODE_OUTLINE_FILE_ENV, "").strip()
+    path = Path(explicit) if explicit else (Path(chapter_dir) / EPISODE_SUBPLAN_FILENAME)
+    if not path.is_file():
+        return None, ""
+    sub_plan = load_episode_plan(path)
+    if not isinstance(sub_plan, dict):
+        raise ValueError(f"子集规划文件不可读或格式非法: {path}")
+    id_err = identity_problems(sub_plan, novel_text)
+    if id_err:
+        raise ValueError(f"子集规划内容身份校验证失败 ({path}): {id_err}")
+    digest = hashlib.sha256(path.read_bytes()).hexdigest()[:16]
+    return sub_plan, digest
+
+
+def dispatch_split_episodes(
+    ep_plan: dict,
+    base_outline: dict,
+    novel_text: str,
+    *,
+    ep_plan_path: Path,
+    chapter: int,
+    book: int,
+    novel_file: Path | str,
+    python_exe: str,
+    presentation_mode: str = "",
+    console_func=None,
+    timing_mark_func=None,
+) -> list[tuple[int, str, float]]:
+    """顺序生成并提交拆分后的 ``ep_01..ep_0N``，全集均要求达标 ``COMMITTED``."""
+    import os
+    import subprocess
+    from shared import paths as _paths
+    from step01_script_gen.chapter_handoff import PRIOR_EPISODE_DIR_ENV
+
+    console = console_func or (lambda msg: print(msg))
+    ep_count = int(ep_plan.get("episode_count") or 0)
+    episodes = list(ep_plan.get("episodes") or [])
+    if len(episodes) != ep_count or ep_count < 2:
+        raise RuntimeError(f"非法分集方案: count={ep_count}, entries={len(episodes)}")
+
+    console("")
+    console("=" * 56)
+    console(
+        f"  [步骤1-分集] 章节预估 {float(ep_plan.get('total_est_sec') or 0):.1f}s "
+        f"→ 拆为 {ep_count} 集 ({ep_plan_path.name})"
+    )
+    console("=" * 56)
+
+    parent_prior = os.getenv(PRIOR_EPISODE_DIR_ENV, "").strip()
+    output_base = _paths._output_base()
+    active_book_name = _paths.book_name()
+    active_novel_name = _paths.novel_name()
+    prior_ep_dir: Path | None = Path(parent_prior) if parent_prior else None
+
+    results_summary: list[tuple[int, str, float]] = []
+    for ep_spec in episodes:
+        ep_idx = int(ep_spec["episode_index"])
+        ep_dir = _paths.episode_dir(ep_idx, chapter=chapter, book=book)
+        ep_dir.mkdir(parents=True, exist_ok=True)
+        sub_plan = build_episode_subplan(
+            base_outline, ep_spec, novel_text, episode_count=ep_count,
+        )
+        subplan_file = ep_dir / _paths.EPISODE_SUBPLAN_FILENAME
+        write_episode_plan(subplan_file, sub_plan)
+
+        bounds = compute_episode_duration_bounds(ep_spec.get("est_sec"))
+        child_env = prepare_episode_subprocess_env(
+            chapter=chapter,
+            book=book,
+            book_name=active_book_name,
+            novel_name=active_novel_name,
+            output_base=output_base,
+            episode_dir=ep_dir,
+            episode_index=ep_idx,
+            subplan_file=subplan_file,
+            prior_episode_dir=prior_ep_dir,
+            novel_file=novel_file,
+            duration_bounds=bounds,
+        )
+        argv = build_episode_argv(
+            python_exe,
+            chapter=chapter,
+            book=book,
+            episode=ep_idx,
+            book_name=active_book_name,
+            presentation_mode=presentation_mode,
+        )
+        console(
+            f"  [EPISODE {ep_idx}/{ep_count}] 启动 (预估 {float(ep_spec.get('est_sec') or 0):.1f}s, "
+            f"{len(ep_spec.get('events') or [])} 事件) → {ep_dir.name}"
+        )
+        proc = subprocess.run(argv, env=child_env, check=False)
+        status, detail = episode_commit_status(ep_dir)
+        if proc.returncode != 0 or status != "COMMITTED":
+            raise RuntimeError(
+                f"第 {ep_idx}/{ep_count} 集执行失败 (exit={proc.returncode}, status={status}): {detail}"
+            )
+        results_summary.append((ep_idx, status, float(ep_spec.get("est_sec") or 0)))
+        prior_ep_dir = ep_dir
+
+    if timing_mark_func is not None:
+        timing_mark_func(
+            "episode_split_dispatch",
+            episode_count=ep_count,
+            total_est_sec=float(ep_plan.get("total_est_sec") or 0),
+        )
+    console("=" * 56)
+    console(f"  [步骤1-分集] 全部 {ep_count} 集 COMMITTED")
+    for ep_idx, status, est in results_summary:
+        console(f"    - ep_{ep_idx:02d}: {status} (规划预估 {est:.1f}s)")
+    console(f"  清单: {ep_plan_path}")
+    console("=" * 56)
+    return results_summary
+
+
+__all__ = [
+    "EPISODE_OUTLINE_FILE_ENV",
+    "SCHEMA_EPISODE_PLAN",
+    "build_episode_argv",
+    "build_episode_subplan",
+    "compute_episode_duration_bounds",
+    "dispatch_split_episodes",
+    "episode_commit_status",
+    "load_episode_plan",
+    "load_episode_subplan",
+    "plan_episodes",
+    "prepare_episode_subprocess_env",
+    "write_episode_plan",
+]

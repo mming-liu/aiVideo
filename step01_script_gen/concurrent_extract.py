@@ -131,14 +131,18 @@ def extract_all_concurrent(
     # 交接修订号」。这里是 Step01 消费前章交接（注入大纲提示词）的唯一入口：
     # 若等到 commit 阶段再读盘，运行期间前章重跑会把消费修订号洗成新值，
     # `check_stale_prior_handoff` 于是永远检不出「本章用的是过期的前章交接」。
+    from step01_script_gen.chapter_handoff import (episode_index_of,
+                                                   handoff_has_facts,
+                                                   load_prior_handoff)
+    from shared.paths import chapter_dir as _current_chapter_dir
+    _cur_dir = _current_chapter_dir()
+    _is_sub_ep = bool(os.getenv("STEP01_EPISODE", "").strip()
+                      or episode_index_of(_cur_dir) is not None)
     _prior_handoff_revision = ""
     _prior_handoff_facts = None
-    if enable_outline:
-        from step01_script_gen.chapter_handoff import (handoff_has_facts,
-                                                       load_prior_handoff)
-        from shared.paths import chapter_dir as _current_chapter_dir
+    if enable_outline or _is_sub_ep:
         try:
-            _prior = load_prior_handoff(_current_chapter_dir())
+            _prior = load_prior_handoff(_cur_dir)
         except Exception as _prior_exc:  # noqa: BLE001 - 读取失败=不注入（与旧行为一致）
             _log("[WARN] 前章交接读取失败，本轮不注入前章事实: %s" % _prior_exc)
             _prior = {}
@@ -173,6 +177,13 @@ def extract_all_concurrent(
         if _pf:
             raise ValueError(_pf)
 
+    _outline_budget_max: float | None = None
+    if not _is_sub_ep:
+        from shared.config import episode_split_settings
+        _split_cfg = episode_split_settings()
+        if _split_cfg["enabled"]:
+            _outline_budget_max = float(_split_cfg["max_count"] * _split_cfg["hard_max_sec"])
+
     _outline_elapsed: list[float | None] = [None]
 
     def _do_outline() -> dict:
@@ -183,11 +194,16 @@ def extract_all_concurrent(
         try:
             # A3：使用上面**冻结**的前章交接快照（不再在 worker 里重新读盘）
             with call_phase("outline"):
-                return generate_lightweight_outline_result(
-                    novel_text, model=model, cache_path=outline_cache_path,
-                    deadline_monotonic=outline_deadline_monotonic,
-                    run_deadline_at=outline_deadline_monotonic,
-                    prior_handoff=_prior_handoff_facts)
+                _kwargs: dict[str, Any] = {
+                    "model": model,
+                    "cache_path": outline_cache_path,
+                    "deadline_monotonic": outline_deadline_monotonic,
+                    "run_deadline_at": outline_deadline_monotonic,
+                    "prior_handoff": _prior_handoff_facts,
+                }
+                if _outline_budget_max is not None:
+                    _kwargs["budget_max"] = _outline_budget_max
+                return generate_lightweight_outline_result(novel_text, **_kwargs)
         except Exception as exc:                       # noqa: BLE001
             _log("[ERROR] 大纲预提取异常: %s: %s" % (type(exc).__name__, exc))
             _res = _outline_result_skeleton()
