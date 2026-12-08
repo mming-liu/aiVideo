@@ -37,3 +37,16 @@ def test_shao_phrases_are_longer_keys_than_the_single_char_rule():
         assert not any(k in SENSITIVE_SUBSTITUTIONS[key]
                        for k in SENSITIVE_SUBSTITUTIONS if k != key)
     assert check_chain_safety() == []
+
+
+def test_sanitize_handles_thrust_towards_words_and_compliance_detects():
+    """「刺向」及同族直白刺胸词应被 scene_compliance 检出并由 sanitize 转为安全构图."""
+    from scene_compliance import check_content_sensitive
+
+    for word in ("刺向", "捅向", "插向", "扎向"):
+        res = check_content_sensitive("", f"神秘人扬刃{word}角色心口")
+        assert not res["pass"] and word in res["found_violent"], res
+        out = sanitize(f"神秘人扬刃{word}角色心口")
+        assert word not in out, out
+    assert "刺向" not in sanitize("短刃刺向心口")
+    assert check_chain_safety() == []

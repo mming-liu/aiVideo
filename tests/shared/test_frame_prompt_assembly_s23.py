@@ -171,3 +171,26 @@ def test_char_anchor_deduplicates_pose_and_includes_unregistered_on_screen():
     assert out.count("盘膝坐于船板中央") == 1, out
     assert "持箫吹奏船头" not in out, out
     assert "，位于船头" in out, out
+
+
+def test_compose_frame_prompt_collapses_duplicate_punctuation():
+    """模板拼接产生的连续句号/逗号应在生图出口自动折叠，避免误触矛盾门跳镜."""
+    from shared.prompt_contradiction import assert_no_contradictions
+    from shared.vimax_bridge import compose_frame_prompt
+
+    shot = {
+        "index": 11,
+        "location": "湖面",
+        "ff_desc": "水面平静，荷叶微动。。",
+        "lf_desc": "人影蹲踞船舷，，水珠滴落。。",
+        "frame_layouts": {
+            "ff": [{"name": "甲", "on_screen": True, "position": "画左", "pose": "潜伏"}],
+            "lf": [{"name": "甲", "on_screen": True, "position": "船舷", "pose": "蹲踞"}],
+        },
+    }
+    chars = [_char("甲")]
+    for kind in ("first_frame", "last_frame"):
+        prompt = compose_frame_prompt(shot, chars, kind)
+        assert "。。" not in prompt, prompt
+        assert "，，" not in prompt, prompt
+        assert_no_contradictions(prompt, f"test_{kind}")
