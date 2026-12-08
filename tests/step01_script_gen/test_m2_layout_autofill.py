@@ -290,3 +290,64 @@ def test_parse_response_derives_char_layout_when_model_omits_it():
     assert [c["name"] for c in shot["char_layout"]] == ff_onscreen
     assert shot["char_layout"][0]["position"] == "画中"
     assert derive_char_layout(shot)  # 派生入口仍可用（消费方兼容）
+
+
+def test_autofill_pose_stops_before_other_character_and_avoids_dangling_tail():
+    """补齐 pose 时不在他角色衣着片段处截断成「…与」，也不跨人串词."""
+    from step01_script_gen.main import _sync_missing_onscreen_layout_entries
+
+    script = {
+        "characters": [
+            {"identifier": "甲"},
+            {"identifier": "乙"},
+            {"identifier": "丙"},
+            {"identifier": "丁"},
+            {"identifier": "戊"},
+        ],
+        "shots": [{
+            "index": 1,
+            "prompt": (
+                "昏暗室内，丙（高大男子，深色长袍）居画左前倾桌面。"
+                "背景虚化，甲青色衣角与乙团花衫轮廓分列画中与画右。"
+                "角落里，丁双手抱臂且指节泛白站立而等待与身旁的戊一同离开"
+            ),
+            "ff_desc": "丙居画左前倾桌面。",
+            "lf_desc": "丙居画左前倾桌面。",
+            "keyframes": [],
+            "frame_layouts": {
+                "ff": [{"name": "丙", "on_screen": True, "position": "画左", "pose": "端坐"}],
+                "lf": [{"name": "丙", "on_screen": True, "position": "画左", "pose": "端坐"}],
+                "kfs": [],
+            },
+        }],
+    }
+    _sync_missing_onscreen_layout_entries(script)
+    by_name = {e["name"]: e for e in script["shots"][0]["frame_layouts"]["lf"]}
+    assert by_name["甲"]["pose"] == "青色衣角"
+    assert "乙" not in by_name["甲"]["pose"]
+    assert not by_name["甲"]["pose"].endswith(("与", "和", "、", "的"))
+    assert by_name["乙"]["pose"] == "团花衫轮廓"
+    assert not by_name["丁"]["pose"].endswith(("与", "和", "的", "于", "在"))
+    assert "戊" not in by_name["丁"]["pose"]
+
+
+def test_autofill_pose_strips_completed_paren_or_unclosed_paren_and_prefers_visible_clause():
+    """前文仅作视线宾语时取后续在场分句；紧接括号外貌块时先剥括号."""
+    from step01_script_gen.main import _sync_missing_onscreen_layout_entries
+
+    script = {
+        "characters": [{"identifier": "甲"}, {"identifier": "乙"}, {"identifier": "丙"}],
+        "shots": [{
+            "index": 2,
+            "prompt": "甲看向乙，随即乙（神情冷峻）抱臂立于门侧，丙（体态微胖，深青圆领）双手负后而立",
+            "ff_desc": "",
+            "lf_desc": "",
+            "keyframes": [],
+            "frame_layouts": {"ff": [], "lf": [], "kfs": []},
+        }],
+    }
+    _sync_missing_onscreen_layout_entries(script)
+    by_name = {e["name"]: e for e in script["shots"][0]["frame_layouts"]["ff"]}
+    assert by_name["乙"]["pose"] == "抱臂立于门侧"
+    assert not by_name["丙"]["pose"].startswith("（")
+    assert by_name["丙"]["pose"] == "按本帧描述"

@@ -634,21 +634,26 @@ def _sync_missing_onscreen_layout_entries(script: dict, *, skip_shot_indices=Non
             prefix = text[max(0, m.start() - 12):m.start()]
             yield text[c_start:c_end], pre, post, prefix
 
+    def _clause_is_offscreen_or_object(pre: str, post: str, prefix: str) -> bool:
+        if any(neg in prefix or neg in pre for neg in _OFFSCREEN_PRE_TOKENS):
+            return True
+        if pre.rstrip().endswith(("无", "非", "喊", "叫", "唤")):
+            return True
+        # 2026-11-22（S14 M04 ch2 镜15）：视线/指向动作的**宾语**不是在场证据
+        if any(v in pre for v in _GAZE_VERBS):
+            return True
+        if any(tok in post for tok in _OFFSCREEN_POST_TOKENS):
+            return True
+        _post_s = post.strip()
+        if _post_noun_re.match(_post_s) or _post_absent_re.match(_post_s):
+            return True
+        return False
+
     def _visible(name: str, text: str) -> bool:
         if not text:
             return False
         for _clause, pre, post, prefix in _match_clauses(name, text):
-            if any(neg in prefix or neg in pre for neg in _OFFSCREEN_PRE_TOKENS):
-                continue
-            if pre.rstrip().endswith(("无", "非", "喊", "叫", "唤")):
-                continue
-            # 2026-11-22（S14 M04 ch2 镜15）：视线/指向动作的**宾语**不是在场证据
-            if any(v in pre for v in _GAZE_VERBS):
-                continue
-            if any(tok in post for tok in _OFFSCREEN_POST_TOKENS):
-                continue
-            _post_s = post.strip()
-            if _post_noun_re.match(_post_s) or _post_absent_re.match(_post_s):
+            if _clause_is_offscreen_or_object(pre, post, prefix):
                 continue
             return True
         return False
@@ -670,14 +675,48 @@ def _sync_missing_onscreen_layout_entries(script: dict, *, skip_shot_indices=Non
                 return token
         return fallback or "画面内"
 
+    from step01_script_gen.chapter_handoff import sanitize_layout_pose
+
+    _completed_paren_prefix_re = _re.compile(r"^[（(][^）)\n]*[）)]\s*")
+    _pose_redundant_prefix_re = _re.compile(r"^(?:的|是|在|正|已|仍|还)+")
+    _pose_redundant_suffix_re = _re.compile(r"(可见|出现|位于|站在|坐在|跪在|躺在)$")
+
+    def _cap_pose_cleanly(frag: str, *, other_names: list[str], limit: int = 18) -> str:
+        cleaned = sanitize_layout_pose(frag, other_names=other_names, strict_other_cut=True)
+        if not cleaned:
+            return ""
+        if len(cleaned) <= limit:
+            return cleaned
+        head = cleaned[:limit]
+        # 超长时优先停在顿号/空格边界，再洗截断残尾（绝不留下「…与」等半截词）
+        for sep in ("、", " "):
+            cut = head.rfind(sep)
+            if cut >= 4:
+                head = head[:cut]
+                break
+        return sanitize_layout_pose(head, other_names=other_names, strict_other_cut=True)
+
     def _pose(name: str, text: str, fallback: str) -> str:
-        m = _re.search(_re.escape(name) + r"([^，。；]{1,18})", text or "")
-        if m:
-            frag = _re.sub(r"^(的|是|在|正|已|仍|还)+", "", m.group(1)).strip()
-            frag = _re.sub(r"(可见|出现|位于|站在|坐在|跪在|躺在)$", "", frag).strip()
+        other_names = [n for n in names if n != name]
+        clean_fallback = sanitize_layout_pose(
+            fallback, other_names=other_names, strict_other_cut=True,
+        )
+        for _clause, pre, post, prefix in _match_clauses(name, text or ""):
+            if _clause_is_offscreen_or_object(pre, post, prefix):
+                continue
+            raw_post = post.strip()
+            # 括号外貌注释若与动作同在一条分句内，先剥完整括号前注再提姿态
+            stripped = _completed_paren_prefix_re.sub("", raw_post).strip()
+            # 若紧跟未闭合「（外貌...」且无后续实质动作，跳过以免把「（魁梧大汉」当成姿态
+            if stripped.startswith(("（", "(")):
+                stripped = ""
+            frag = _pose_redundant_prefix_re.sub("", stripped).strip()
+            frag = sanitize_layout_pose(frag, other_names=other_names, strict_other_cut=True)
+            frag = _pose_redundant_suffix_re.sub("", frag).strip()
+            frag = _cap_pose_cleanly(frag, other_names=other_names)
             if frag:
-                return frag[:18]
-        return fallback or "按本帧描述"
+                return frag
+        return clean_fallback or "按本帧描述"
 
     def _entry_for(name, text, existing, seed):
         base = _copy.deepcopy(existing or seed or {})

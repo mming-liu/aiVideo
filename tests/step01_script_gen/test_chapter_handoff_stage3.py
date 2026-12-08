@@ -186,3 +186,35 @@ def test_dead_character_gets_explicit_no_live_on_screen_constraint():
     assert "已故角色不得作为在场活人入画" in text and "甲" in text
     alive_only = handoff_prompt_block({"characters": {"乙": {"alive": True}}})
     assert "不得作为在场活人入画" not in alive_only
+
+
+def test_export_handoff_sanitizes_truncated_cross_character_pose_and_preserves_valid_relations():
+    """导出交接态时清洗跨角色衣着串段与截断残尾，同时保留合法姿势与互动表述."""
+    s1 = _shot(
+        1,
+        location="室内",
+        ff=[
+            _e("甲", pose="青色衣角与乙团花衫轮廓分列画左与"),
+            _e("乙", pose="团花衫轮廓分列画左与画右"),
+            _e("丙", pose="站立与"),
+            _e("丁", pose="跪在甲的尸体旁"),
+            _e("戊", pose="持刀与丙对峙"),
+        ],
+        lf=[
+            _e("甲", pose="青色衣角与乙团花衫轮廓分列画左与"),
+            _e("乙", pose="团花衫轮廓分列画左与画右"),
+            _e("丙", pose="站立与"),
+            _e("丁", pose="跪在甲的尸体旁"),
+            _e("戊", pose="持刀与丙对峙"),
+        ],
+        motion="众人对峙",
+        ff_desc="众人分列室内",
+        lf_desc="众人分列室内",
+    )
+    h = export_handoff({"shots": [s1]}, chapter_index=2, revision="rev2", rule_fingerprint="fp2")
+    chars = h["characters"]
+    assert chars["甲"]["pose"] == "青色衣角"
+    assert chars["乙"]["pose"] == "团花衫轮廓"
+    assert chars["丙"]["pose"] == "站立"
+    assert chars["丁"]["pose"] == "跪在甲的尸体旁"
+    assert chars["戊"]["pose"] == "持刀与丙对峙"
