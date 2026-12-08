@@ -20,7 +20,6 @@
 """
 from __future__ import annotations
 
-import re
 import sys
 from pathlib import Path
 
@@ -29,6 +28,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from .base import Constraint
+from .framing_diversity_v2 import is_closeup_forbidden, strip_role_anchor_blocks
 from .types import RepairRecord, Severity
 
 import storyboard_refs
@@ -55,26 +55,30 @@ _ACTION_WORDS = ("跃", "扑", "刺", "窜", "腾", "冲", "挥", "砸", "踹",
                  "纵身", "飞掠", "扑出", "潜伏", "倒悬")
 
 
-def _infer_framing(text: str, has_chars: bool) -> str:
+def _infer_framing(text: str, has_chars: bool, shot: dict | None = None, ctx=None) -> str:
     """从 prompt 内容推断景别（词表封闭可扩展）.
 
     v6.62: 有角色时动作/特写优先于环境词（shot4「月光洒…潜伏倒悬」实测被
     环境词抢先判远景——有角色镜环境只是背景，动作/五官才是构图主体）。
+    剥离 `[角色名: 外貌锚点]` 注入块后再判特写词，并在人数>=3或大尺度景物时禁止推断特写。
     """
-    # 1) 局部特写（五官/武器尖端——无论有无角色）
-    if any(w in text for w in _CLOSEUP_WORDS):
+    body_text = strip_role_anchor_blocks(text)
+    # 1) 局部特写（五官/武器尖端——仅看正文、且不含 >=3 人或大尺度物象）
+    if any(w in body_text for w in _CLOSEUP_WORDS) and not (
+        shot is not None and is_closeup_forbidden(shot, ctx)
+    ):
         return "特写"
     # 2) 对话 → 中近景
-    if any(w in text for w in _DIALOGUE_WORDS):
+    if any(w in body_text for w in _DIALOGUE_WORDS):
         return "中近景"
     # 3) 动作/打斗 → 中景
-    if any(w in text for w in _ACTION_WORDS):
+    if any(w in body_text for w in _ACTION_WORDS):
         return "中景"
     # 4) 纯空镜（无角色 + 环境词）→ 远景
-    if not has_chars and any(w in text for w in _EMPTY_SCENE_WORDS):
+    if not has_chars and any(w in body_text for w in _EMPTY_SCENE_WORDS):
         return "远景"
     # 5) 有角色的环境互动 → 中远景
-    if has_chars and any(w in text for w in _EMPTY_SCENE_WORDS):
+    if has_chars and any(w in body_text for w in _EMPTY_SCENE_WORDS):
         return "中远景"
     # 兜底：中景
     return "中景"
@@ -110,7 +114,7 @@ class FramingPrefixFillConstraint(Constraint):
             ms = str(shot.get("main_subject") or "")
             if not has_chars and ms and not any(w in ms for w in ("空镜", "环境", "无人物")):
                 has_chars = True
-            framing = _infer_framing(prompt, has_chars)
+            framing = _infer_framing(prompt, has_chars, shot=shot, ctx=ctx)
             new_prompt = f"[{framing}]{prompt}"
             shot["prompt"] = new_prompt
             repairs.append(

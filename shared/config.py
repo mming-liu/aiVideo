@@ -752,3 +752,53 @@ def bgm_config() -> dict:
     if cfg["enabled"] and not cfg["path"]:
         raise ValueError("MERGE_BGM_ENABLED=1 但 MERGE_BGM_PATH 为空")
     return cfg
+
+
+# ============================================================================
+# Step01 动态分集配置（2026-12-08 阶段 2，默认关闭保护 EPISODE_SPLIT_ENABLED=0）
+# ============================================================================
+def _read_bool_flag(raw: object, *, default: bool = False) -> bool:
+    s = str(raw if raw is not None else "").strip().lower()
+    if not s:
+        return default
+    return s in ("1", "true", "yes", "on")
+
+
+EPISODE_SPLIT_ENABLED = _read_bool_flag(os.getenv("EPISODE_SPLIT_ENABLED", "0"), default=False)
+EPISODE_TARGET_COMFORT_SEC = _duration_setting("EPISODE_TARGET_COMFORT_SEC", 150)
+EPISODE_HARD_MAX_SEC = _duration_setting("EPISODE_HARD_MAX_SEC", 180)
+EPISODE_MIN_SEC = _duration_setting("EPISODE_MIN_SEC", 60)
+EPISODE_MAX_COUNT = _positive_int_setting("EPISODE_MAX_COUNT", 4, minimum=1)
+if not (EPISODE_MIN_SEC <= EPISODE_TARGET_COMFORT_SEC <= EPISODE_HARD_MAX_SEC):
+    raise ValueError(
+        "episode split bounds require EPISODE_MIN_SEC <= EPISODE_TARGET_COMFORT_SEC "
+        "<= EPISODE_HARD_MAX_SEC; got "
+        f"{EPISODE_MIN_SEC:g}, {EPISODE_TARGET_COMFORT_SEC:g}, {EPISODE_HARD_MAX_SEC:g}"
+    )
+
+
+def episode_split_enabled() -> bool:
+    """运行期读取 `EPISODE_SPLIT_ENABLED`（默认关闭，`0`/`false` 时与现状零差异）."""
+    return _read_bool_flag(os.getenv("EPISODE_SPLIT_ENABLED", "0"), default=False)
+
+
+def episode_split_settings() -> dict:
+    """读取当前生效的动态分集装箱边界并校验合法性."""
+    enabled = episode_split_enabled()
+    comfort = _duration_setting("EPISODE_TARGET_COMFORT_SEC", 150)
+    hard_max = _duration_setting("EPISODE_HARD_MAX_SEC", 180)
+    min_sec = _duration_setting("EPISODE_MIN_SEC", 60)
+    max_count = _positive_int_setting("EPISODE_MAX_COUNT", 4, minimum=1)
+    if not (min_sec <= comfort <= hard_max):
+        raise ValueError(
+            "episode split bounds require EPISODE_MIN_SEC <= EPISODE_TARGET_COMFORT_SEC "
+            f"<= EPISODE_HARD_MAX_SEC; got {min_sec:g}, {comfort:g}, {hard_max:g}"
+        )
+    return {
+        "enabled": enabled,
+        "target_comfort_sec": comfort,
+        "hard_max_sec": hard_max,
+        "min_sec": min_sec,
+        "max_count": max_count,
+    }
+

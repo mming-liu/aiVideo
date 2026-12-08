@@ -860,14 +860,15 @@ def rebind_plan_carriers(plan, bindings, *, novel_text: str = "") -> tuple:
 # ---------------------------------------------------------------------------
 # 生成入口（与 `outline.generate_outline_result` 同一结果契约）
 # ---------------------------------------------------------------------------
-def _prompt(novel_text: str) -> str:
+def _prompt(novel_text: str, *, allow_multi_episode: bool = False,
+            budget_max: float | None = None) -> str:
     from shared.config import PROMPT_MAX_CHARS
     from step01_script_gen.plan_feasibility import budget_band
     from step01_script_gen.timecode import active_shot_cap
     from step01_script_gen import lightweight_voice_repair as vr
     _bmin, _bmax = budget_band()   # 与验收链同源，不另读配置常量
     _lim = vr.voice_limits()
-    return LIGHTWEIGHT_PROMPT.format(cap=float(active_shot_cap()),
+    base = LIGHTWEIGHT_PROMPT.format(cap=float(active_shot_cap()),
                                      band_min=float(_bmin),
                                      band_max=float(_bmax),
                                      lines=_lim["max_lines"], han=_lim["max_han"],
@@ -877,6 +878,15 @@ def _prompt(novel_text: str) -> str:
                                      # （由预算带派生，不写死章节数字）。
                                      goal_hi=max(55.0, float(_lim["target_sec"]) - 12.0),
                                      novel_text=str(novel_text or "")[:PROMPT_MAX_CHARS])
+    if allow_multi_episode:
+        _cap_val = float(budget_max) if budget_max is not None else float(_bmax)
+        base = (
+            base
+            + "\n\n# 多集拆分规划补充说明（已启用动态分集）\n"
+            + "- 若本章情节信息量大、按单集约 %.0f 秒无法完整承载重要事件，请优先保证事件完整、逐字原文证据与合理断句，按事件自然顺序多事件分段输出（总声音时长允许放宽至 %.0f 秒以内），后续系统将按事件边界自动拆分为多集。"
+            % (float(_bmax), _cap_val)
+        )
+    return base
 
 
 def _cache_key(prompt: str, model) -> str:
@@ -918,7 +928,7 @@ def _strip_retired_verification(plan: dict) -> dict:
     return plan
 
 
-def _read_cache(path, key, novel_text):
+def _read_cache(path, key, novel_text, *, budget_max: float | None = None):
     from step01_script_gen.outline import plan_acceptance_problems
     try:
         _c = json.loads(Path(path).read_text(encoding="utf-8"))
@@ -933,7 +943,7 @@ def _read_cache(path, key, novel_text):
     _strip_retired_verification(_plan)
     if identity_problems(_plan, novel_text):
         return None
-    if plan_acceptance_problems(_plan, novel_text):
+    if plan_acceptance_problems(_plan, novel_text, budget_max=budget_max):
         return None
     return _plan
 
@@ -984,11 +994,11 @@ def residual_report(problems, claim_pending=()) -> dict:
     return {k: v for k, v in out.items() if v}
 
 
-def _budget_block(ctx) -> str:
+def _budget_block(ctx, *, budget_max: float | None = None) -> str:
     """修订请求里的预算读数：硬上限与引导目标分开，条数/字数另列（数字全部由代码算）."""
     from step01_script_gen import lightweight_voice_repair as vr
     _lim = vr.voice_limits()
-    ceiling = float(_lim["max_sec"])
+    ceiling = float(budget_max if budget_max is not None else (ctx.get("ceiling") or _lim["max_sec"]))
     rows = ctx.get("rows") or []
     sec = float(ctx.get("seconds") or 0.0)
     lines, han = len(rows), sum(int(r.get("han") or 0) for r in rows)
@@ -1066,11 +1076,11 @@ def _build_regen_feedback(problems) -> str:
     )
 
 
-def _over_limits(ctx) -> str:
+def _over_limits(ctx, *, budget_max: float | None = None) -> str:
     """`lightweight_voice_budget` 的具体超限项（只列**硬门**：总时长与单条秒数）."""
     from step01_script_gen import lightweight_voice_repair as vr
     _lim = vr.voice_limits()
-    ceiling = float(_lim["max_sec"])
+    ceiling = float(budget_max if budget_max is not None else (ctx.get("ceiling") or _lim["max_sec"]))
     rows = ctx.get("rows") or []
     parts = []
     if float(ctx.get("seconds") or 0) > ceiling + 0.01:
@@ -1099,7 +1109,8 @@ def _claim_pending(first, final, ids) -> list:
 def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=None, *,
                                         deadline_monotonic=None, run_deadline_at=None,
                                         service=None,
-                                        prior_handoff: dict | None = None) -> dict:
+                                        prior_handoff: dict | None = None,
+                                        budget_max: float | None = None) -> dict:
     """轻量大纲：至多 `MAX_ATTEMPTS` 次请求；返回与 `generate_outline_result` 同形的结果.
 
     失败（调用失败 / 局部修订未通过 / 过截止）不发分镜请求：`executable=False`，
@@ -1121,7 +1132,8 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _pf = preflight_problems()
     if _pf:
         return _fail(res, "outline_invalid", _pf)
-    prompt = _prompt(novel_text)
+    prompt = _prompt(novel_text, allow_multi_episode=(budget_max is not None),
+                     budget_max=budget_max)
     if prior_handoff:  # 前章交接事实只读注入；无前章时提示词保持不变
         from step01_script_gen.chapter_handoff import handoff_prompt_block
         prompt = prompt + "\n" + handoff_prompt_block(prior_handoff)
@@ -1129,7 +1141,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _key = _cache_key(prompt, model)
     res["cache"]["key"] = _key
     if _cpath is not None:
-        _hit = _read_cache(_cpath, _key, novel_text)
+        _hit = _read_cache(_cpath, _key, novel_text, budget_max=budget_max)
         if _hit is not None:
             res.update(executable=True, source="cache", plan=_hit, failure=None)
             res["cache"]["hit"] = True
@@ -1157,6 +1169,10 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
 
     def _va_limits():
         _lim = dict(vr.voice_limits())
+        if budget_max is not None:
+            _lim["max_sec"] = float(budget_max)
+            if float(budget_max) > float(vr.voice_limits()["max_sec"]):
+                _lim["target_sec"] = float(budget_max)
         _lim["current_lines"] = len(vr.voices(original)) if original else 0
         return _lim
 
@@ -1181,10 +1197,10 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         res["revision"].setdefault("actions", []).append({"round": _n, "action": _action_kind})
         _req = TextGenerationRequest(
             system_prompt=_OUTLINE_SYSTEM_PROMPT,
-            user_prompt=(_va_ctx["prompt"] + _budget_block(scope) + "\n"
+            user_prompt=(_va_ctx["prompt"] + _budget_block(scope, budget_max=budget_max) + "\n"
                          + json.dumps(_last_problems, ensure_ascii=False)
                          if _va_ctx is not None
-                         else (vr.prompt(scope) + _budget_block(scope) + "\n"
+                         else (vr.prompt(scope) + _budget_block(scope, budget_max=budget_max) + "\n"
                                + json.dumps(_last_problems, ensure_ascii=False)
                                if scope else prompt + _regen_feedback)),
             max_tokens=_outline_max_tokens(), temperature=0.3,
@@ -1240,12 +1256,17 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                 _plan, _last_problems = build_plan(_data, novel_text)
                 if _plan is not None:
                     _plan["prop_state_candidates"] = _anchors
-                    _last_problems = list(plan_acceptance_problems(_plan, novel_text) or [])
+                    _last_problems = list(
+                        plan_acceptance_problems(_plan, novel_text, budget_max=budget_max) or []
+                    )
                 if not answer_problems(_data):
-                    remaining = vr.prepare(_data, novel_text, scope["ids"] if scope else None)
+                    remaining = vr.prepare(
+                        _data, novel_text, scope["ids"] if scope else None,
+                        budget_max=budget_max,
+                    )
                     if remaining:
                         _last_problems.append(_rec("lightweight_voice_budget", "events",
-                                                   _over_limits(remaining)))
+                                                   _over_limits(remaining, budget_max=budget_max)))
         _codes = {str(x.get("code") or "") for x in _last_problems} - vr.VOICE_CODES
         if _action_kind == ACTION_VOICE_REPAIR and _plan is not None and not _codes <= _base_codes:
             # 合法事务但引入了声音修订解决不了的新问题：不推进基线

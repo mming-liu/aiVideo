@@ -20,7 +20,6 @@ _check_shot_size_diversity 每轮报「4 种 < 5 要求」——framing_diversit
 """
 from __future__ import annotations
 
-import re
 import sys
 from pathlib import Path
 
@@ -29,6 +28,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from .base import Constraint
+from .framing_diversity_v2 import is_closeup_forbidden, strip_role_anchor_blocks
 from .types import RepairRecord, Severity
 
 _FRAMING_WORDS = (
@@ -51,9 +51,10 @@ _CLOSEUP_WORDS = ("瞳孔", "双目", "双眼", "眼神", "眼角", "嘴唇", "�
                   "洇痕", "睫毛", "面部特写")
 
 
-def _candidates(shot: dict, idx: int, total: int, is_last: bool) -> list[str]:
+def _candidates(shot: dict, idx: int, total: int, is_last: bool, ctx=None) -> list[str]:
     """该镜适合改成哪些景别（按优先级；空 list = 不适合动）."""
     prompt = str(shot.get("prompt") or "")
+    body_prompt = strip_role_anchor_blocks(prompt)
     narration = str(shot.get("narration_segment") or "")
     out: list[str] = []
     # a. 对白镜 中景 → 近景
@@ -67,8 +68,12 @@ def _candidates(shot: dict, idx: int, total: int, is_last: bool) -> list[str]:
     ms = str(shot.get("main_subject") or "")
     if "空镜" in ms and _extract_framing(prompt) == "远景":
         out.append("大远景")
-    # d. 特写语境
-    if any(w in prompt for w in _CLOSEUP_WORDS) and _extract_framing(prompt) not in ("特写", "大特写"):
+    # d. 特写语境（剥离人物常驻锚点；>=3人或大尺度景物禁强改特写）
+    if (
+        any(w in body_prompt for w in _CLOSEUP_WORDS)
+        and _extract_framing(prompt) not in ("特写", "大特写")
+        and not is_closeup_forbidden(shot, ctx)
+    ):
         out.append("特写")
     return out
 
@@ -102,7 +107,7 @@ class FramingVarietyConstraint(Constraint):
             current = _extract_framing(prompt)
             if not current:
                 continue
-            for goal in _candidates(s, i, len(shots), is_last):
+            for goal in _candidates(s, i, len(shots), is_last, ctx):
                 if goal in used or goal == current:
                     continue
                 # 只替换第一个 framing 词出现处

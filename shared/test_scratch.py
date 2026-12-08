@@ -1819,6 +1819,13 @@ _PROJECT_SCRIPT_MARKERS = (
     "shared.paths", "shared.test_scratch",
 )
 
+_EPISODE_SUBDIR_RE = re.compile(r"^ep_\d{2,}$")
+
+
+def _is_episode_dir_name(name: str) -> bool:
+    return bool(_EPISODE_SUBDIR_RE.match(str(name or "")))
+
+
 #: 小说/部级允许的正式子目录（`global` / `releases`）。
 OUTPUT_ALLOWED_NOVEL_SUBDIRS = frozenset({"global", "releases"})
 OUTPUT_ALLOWED_CHAPTER_SUBDIRS = frozenset({
@@ -1838,6 +1845,7 @@ OUTPUT_FORMAL_FILENAMES = frozenset({
     "step01_resume.json", "step01_send_budget.json",
     "step01_source_budget_receipt.json", "step01_plan_contract_invalid.json",
     "step01_plan_infeasible.json", "chapter_handoff_state.json",
+    "episode_plan.json", "episode_subplan.json",
     "chapter_outline.cache.json", "chapter_outline.lightweight.cache.json",
     "chapter_outline.unified.cache.json", "step02a_quality.json",
     "step02a_image_budget.json", "step02b_quality.json",
@@ -2001,6 +2009,24 @@ def _is_formal_output_path(path: Path, out_base: Path, *,
         if len(parts) == 3:
             return True
         sub = parts[3]
+        if _is_episode_dir_name(sub):
+            if len(parts) == 4:
+                return True
+            ep_sub = parts[4]
+            if ep_sub in OUTPUT_FORMAL_DIRS or ep_sub in OUTPUT_FORMAL_FILENAMES:
+                return True
+        if sub in OUTPUT_FORMAL_DIRS or sub in OUTPUT_FORMAL_FILENAMES:
+            return True
+    if top_kind == "flat_formal_part" and len(parts) >= 2 and parts[1].startswith("chapter_"):
+        if len(parts) == 2:
+            return True
+        sub = parts[2]
+        if _is_episode_dir_name(sub):
+            if len(parts) == 3:
+                return True
+            ep_sub = parts[3]
+            if ep_sub in OUTPUT_FORMAL_DIRS or ep_sub in OUTPUT_FORMAL_FILENAMES:
+                return True
         if sub in OUTPUT_FORMAL_DIRS or sub in OUTPUT_FORMAL_FILENAMES:
             return True
     return res.name in OUTPUT_FORMAL_FILENAMES
@@ -2110,6 +2136,11 @@ def audit_output_layout(
                 _add_violation("stray_backup", cchild, "章目录下存在越界备份", context=ctx)
             elif cchild.name.startswith("_candidate_"):
                 _add_violation("stray_candidate", cchild, "章根存在未隔离 _candidate_* 候选", context=ctx)
+            elif cchild.is_dir() and _is_episode_dir_name(cchild.name):
+                if "episode" not in ctx:
+                    _scan_chapter_entry(cchild, {**ctx, "episode": cchild.name})
+                else:
+                    _add_violation("stray_candidate", cchild, "分集目录下不得嵌套 ep_* 子目录", context=ctx)
             elif cchild.is_dir() and cchild.name not in OUTPUT_ALLOWED_CHAPTER_SUBDIRS:
                 _add_violation("stray_candidate", cchild, "章根存在未登记子目录", context=ctx)
             elif cchild.is_dir() and cchild.name in ("_enhancement", "_production"):
@@ -2200,6 +2231,10 @@ def audit_output_layout(
     if work_dir.is_dir():
         for dirpath, dirnames, filenames in os.walk(work_dir, followlinks=False):
             here = Path(dirpath)
+            dirnames[:] = [
+                d for d in sorted(dirnames)
+                if not is_reparse_or_link(here / d)
+            ]
             for fname in sorted(filenames):
                 fpath = here / fname
                 if fname.endswith(".lock") and not is_reparse_or_link(fpath):
@@ -3025,7 +3060,9 @@ def apply_output_prune(
 def check_repo_hygiene(
     root: Path | str,
     *,
-    max_tools_py: int = 33,
+    # 2026-12-08 Stage 2：新增薄启动器 tools/episode_run.py（33 -> 34）；
+    # 其余新工具仍遵守子包形式约束。
+    max_tools_py: int = 34,
     # 2026-12-07 Phase 4-2：docs 根受控文档 = 中长期总纲 + 动态分集设计稿（2 份）；
     # 增删根文档须同步改此上限，专题文档一律放 docs/<topic>/ 或 docs/archive/。
     max_docs_root_md: int = 2,

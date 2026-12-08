@@ -86,18 +86,53 @@ def global_dir() -> Path:
     return novel_dir() / "global"
 
 
-def chapter_dir(chapter: int | None = None, book: int | None = None) -> Path:
-    """本章产物目录: <book_dir>/chapter_002（3位编号对齐小说 第NNN章）."""
+EPISODE_DIR_ENV = "EPISODE_DIR"
+EPISODE_PLAN_FILENAME = "episode_plan.json"
+EPISODE_SUBPLAN_FILENAME = "episode_subplan.json"
+EPISODE_DIRNAME_RE = _re.compile(r"^ep_(\d{2,})$")
+
+
+def base_chapter_dir(chapter: int | None = None, book: int | None = None) -> Path:
+    """基础章产物目录（忽略 EPISODE_DIR 覆盖）: `<book_dir>/chapter_NNN`."""
     ch = chapter if chapter is not None else chapter_index()
     return book_dir(book) / f"chapter_{ch:03d}"
 
 
+def chapter_dir(chapter: int | None = None, book: int | None = None) -> Path:
+    """本章产物目录: 注入 `EPISODE_DIR` 且匹配当前章/部时落 `ep_0k`，否则 `<book_dir>/chapter_NNN`."""
+    ep_override = os.getenv(EPISODE_DIR_ENV, "").strip()
+    if ep_override:
+        ch_match = (chapter is None or int(chapter) == chapter_index())
+        bk_match = (book is None or int(book) == book_index())
+        if ch_match and bk_match:
+            return Path(ep_override)
+    return base_chapter_dir(chapter, book)
+
+
+def episode_dir(episode: int, chapter: int | None = None, book: int | None = None) -> Path:
+    """分集权威目录: `<base_chapter_dir>/ep_NN`."""
+    ep = int(episode)
+    if ep < 1:
+        raise ValueError(f"episode 必须 >= 1，收到 {episode!r}")
+    return base_chapter_dir(chapter, book) / f"ep_{ep:02d}"
+
+
+def episode_plan_file(chapter: int | None = None, book: int | None = None) -> Path:
+    """章级分集方案落盘路径: `<base_chapter_dir>/episode_plan.json`."""
+    return base_chapter_dir(chapter, book) / EPISODE_PLAN_FILENAME
+
+
 def chapter_relpath(chapter: int | None = None, book: int | None = None) -> Path:
-    """`chapter_dir` 去掉 OUTPUT_BASE 后的部分（<小说名>/part_NN_<部名>/chapter_NNN）.
+    """`chapter_dir` 去掉 OUTPUT_BASE 后的部分（<小说名>/part_NN_<部名>/chapter_NNN[/ep_NN]）.
 
     工具在**别的运行根**（隔离运行、冻结现场）下拼同一章的目录时用，书名/部名来自配置。
     """
     return chapter_dir(chapter, book).relative_to(_output_base())
+
+
+def base_chapter_relpath(chapter: int | None = None, book: int | None = None) -> Path:
+    """始终返回不含 `ep_NN` 的章相对路径 `<小说名>/part_NN_<部名>/chapter_NNN`."""
+    return base_chapter_dir(chapter, book).relative_to(_output_base())
 
 
 # ---- 常用子路径 ----------------------------------------------------------
@@ -472,6 +507,20 @@ def _use_logs_subdir() -> bool:
 def work_root(base: Path | None = None) -> Path:
     """区 B 统一临时/实验/备份产物根：``<OUTPUT_BASE>/_work``."""
     return (Path(base) if base is not None else _output_base()) / WORK_DIRNAME
+
+
+def episodes_work_root(base: Path | None = None) -> Path:
+    """区 B 下游分集兼容视图根：``<OUTPUT_BASE>/_work/episodes``."""
+    return work_root(base) / "episodes"
+
+
+def episode_compat_root(episode: int, chapter: int | None = None, book: int | None = None,
+                        *, base: Path | None = None) -> Path:
+    """单集兼容视图根（作为下游 `OUTPUT_BASE`）：``_work/episodes/<novel>/<part>/chapter_NNN/ep_NN``."""
+    ep = int(episode)
+    if ep < 1:
+        raise ValueError(f"episode 必须 >= 1，收到 {episode!r}")
+    return episodes_work_root(base) / base_chapter_relpath(chapter, book) / f"ep_{ep:02d}"
 
 
 # ---- 运行态高频件分流（2026-12-05）----------------------------------------

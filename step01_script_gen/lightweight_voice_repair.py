@@ -594,11 +594,12 @@ def _blocked_reason(row):
             "可表示的逐字短句" % float(single_shot_sec()))
 
 
-def prepare(answer, novel, ids=None):
+def prepare(answer, novel, ids=None, *, budget_max: float | None = None):
     rows = voices(answer, ids)
     characters = [str(x).strip() for x in (answer.get("characters") or []) if str(x).strip()]
     seconds = total(rows)
-    _, ceiling = pf.budget_band()
+    _, default_ceiling = pf.budget_band()
+    ceiling = float(budget_max) if budget_max is not None else float(default_ceiling)
     # Phase 2（2026-12-07）：硬门只剩**总时长**与**单条秒数**。条数/汉字是 Prompt
     # 软建议，不再触发 trim/删除/「must 修正」——避免正常章节被策略阈值一票否决。
     over_time = seconds > ceiling + 0.01
@@ -617,7 +618,8 @@ def prepare(answer, novel, ids=None):
             r["_all_options"] = [c["text"] for c in pool]
             r["replacements"] = _menu_records(r, ranked, pool, trim=trim)
             r["deletable"] = trim and not r["claims"]
-    goal = min(target_sec(), ceiling) if over_time else seconds
+    goal = (ceiling if (over_time and budget_max is not None and ceiling > float(default_ceiling))
+            else (min(target_sec(), ceiling) if over_time else seconds))
     blocked = []
     for r in bad:
         if r["replacements"] or (trim and r["deletable"]):
@@ -638,7 +640,7 @@ def prepare(answer, novel, ids=None):
                 blocked.append({"id": "*", "reason": "菜单无法同时保留预算解与身份约束："
                                 "池内可行但展示菜单无解"})
     return {"scope": "trim" if trim else "replace", "seconds": seconds, "goal": goal,
-            "rows": rows, "ids": {(r["event"], r["beat"]): r["id"] for r in rows},
+            "ceiling": ceiling, "rows": rows, "ids": {(r["event"], r["beat"]): r["id"] for r in rows},
             "best_case": best, "blocked": blocked}
 
 def _row_view(r):
@@ -682,6 +684,7 @@ def prompt(ctx):
             and r["single_sec"] > single_shot_sec()]
     hard = hard_reduction_lines(ctx)
     head = ("【本轮硬减量】" + "；".join(hard) + "。\n") if hard else ""
+    ceiling = float(ctx.get("ceiling") or ceiling_sec())
     return (head + "基于当前稿，只提交 edits（id 和新 text），不要重抄整稿；未点名的字段保持原样。"
             "替换必须从该条 replacements 里逐字选一条，保持原说话人、语意、事实与节拍；"
             "仅 deletable=true 的条目可用空串删除；deletable=false 是禁删项——"
@@ -692,7 +695,7 @@ def prompt(ctx):
             "其余条目照常修订；unfixable 不能代替可做的修订。"
             f"声音策略参考：{line_limit()} 条、{han_limit()} 个汉字、每条 {max_line_han()} 字"
             "（这些是软建议，超出不拒收；硬门是单条秒数与总时长）；"
-            f"合法总时长硬上限 {ceiling_sec():g} 秒，软目标约 {target_sec():g} 秒（高于软目标不等于不合法）。"
+            f"合法总时长硬上限 {ceiling:g} 秒，软目标约 {min(float(target_sec()), ceiling):g} 秒（高于软目标不等于不合法）。"
             f"当前稿正文合计 {ctx['seconds']} 秒，必须净缩短"
             + (f"至少 {reduction} 秒（到 {ctx['goal']} 秒以内）。" if reduction else "，锁定项不动。")
             + "\n声音清单（sec 为正文估时，single_sec 含对白前缀余量；locked 为锁定项）：\n"

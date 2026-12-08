@@ -27,6 +27,71 @@ from pathlib import Path
 from step01_script_gen.continuity_semantics import TIME_JUMP_MARKERS
 
 HANDOFF_SCHEMA = "step01.chapter_handoff/1"
+
+_DANGLING_POSE_TAIL_RE = re.compile(r"[与和同跟及并的之于把被、，；,;]+$")
+_SPLIT_POSE_TAIL_RE = re.compile(r"分列画?[左右中前后][与和及、画左右中前后]*$")
+_UNCLOSED_PAREN_TAIL_RE = re.compile(r"[（(][^）)]*$")
+_POSE_BETWEEN_PREFIXES = ("站在", "立于", "跪在", "蹲在", "挡在", "坐在", "位于", "介于")
+_CROSS_APPEARANCE_TAIL_RE = re.compile(
+    r"(?:衣[角衫袍服帽]|团花|直[裰掇]|长[衫袍]|短褐|裙|衫|袍|冠|巾|簪|髻|"
+    r"轮廓|背影|侧影|身影|分列|画[左右中前后]|在画|面色|神色)"
+)
+
+
+def sanitize_layout_pose(
+    pose: str,
+    *,
+    other_names=(),
+    strict_other_cut: bool = False,
+) -> str:
+    """清理帧布局 pose 中的跨角色并列串段与截断残尾.
+
+    - ``strict_other_cut=True``（文本启发式提取用）：在 ``[与和同跟及并、]<他角色名>`` 处
+      一律截断，避免将旁人片段摘入本角色 ``pose``；若无前置片段（以 ``与<他角色名>`` 开头）
+      则返回空串交由上层回退；
+    - ``strict_other_cut=False``（交接导出清洗用）：保留完整人际互动/方位表述（如「持刀与乙对峙」
+      「跪在甲的尸体旁」），仅清洗截断残尾、并发多人 ``分列…`` 尾注以及串入他角色衣着/轮廓的片段。
+    """
+    text = str(pose or "").strip()
+    if not text:
+        return ""
+    others = sorted(
+        {str(n or "").strip() for n in other_names if str(n or "").strip()},
+        key=len,
+        reverse=True,
+    )
+    others_re = (
+        re.compile(r"[与和同跟及并、]+\s*(?:" + "|".join(re.escape(n) for n in others) + r")")
+        if others else None
+    )
+    keep_between = (
+        text.startswith(_POSE_BETWEEN_PREFIXES)
+        and bool(re.search(r"(?:之间|中间|身旁|旁边)$", text))
+    )
+    text = _UNCLOSED_PAREN_TAIL_RE.sub("", text).strip()
+    for _ in range(3):
+        prev = text
+        text = _SPLIT_POSE_TAIL_RE.sub("", text).strip()
+        if others_re and not keep_between:
+            m = others_re.search(text)
+            if m:
+                tail = text[m.end():]
+                is_bleed = (
+                    strict_other_cut
+                    or bool(_CROSS_APPEARANCE_TAIL_RE.search(tail))
+                    or bool(_DANGLING_POSE_TAIL_RE.search(text))
+                    or bool(_SPLIT_POSE_TAIL_RE.search(prev))
+                )
+                if is_bleed:
+                    if m.start() > 0:
+                        text = text[:m.start()].strip()
+                    else:
+                        return ""
+        text = _UNCLOSED_PAREN_TAIL_RE.sub("", text).strip()
+        text = _DANGLING_POSE_TAIL_RE.sub("", text).strip()
+        if text == prev:
+            break
+    return text
 # ---------------------------------------------------------------------------
 # 死亡证据分级（2026-12-05 复核 P1：动作词不等于死亡结果，受害者必须显式绑定）.
 #
@@ -427,13 +492,20 @@ def export_handoff(script: dict, *, chapter_index: int, revision: str,
             if hit:
                 resurrected.add(name)
                 break
+    handoff_names = set(known_names)
+    for c in script.get("characters") or []:
+        if isinstance(c, dict):
+            cname = str(c.get("identifier") or "").strip()
+            if cname:
+                handoff_names.add(cname)
     characters = {}
     for name, e in last_seen.items():
+        others = [n for n in handoff_names if n != name]
         characters[name] = {
             "alive": name not in ever_dead or name in resurrected,
             "persistent_states": [str(s) for s in e.get("states") or []],
             "carried_props": [str(p) for p in e.get("props") or []],
-            "pose": str(e.get("pose") or ""),
+            "pose": sanitize_layout_pose(str(e.get("pose") or ""), other_names=others),
         }
     for name in sorted(set(ever_dead) - set(last_seen)):
         # 只在死亡证据里出现、章末已不在场的角色也要交接，否则下一章无从校验
@@ -660,12 +732,40 @@ def _expected_chapter_index_for_explicit_prior(prior: Path, chapter_dir, handoff
     return -1
 
 
+def _resolve_prior_chapter_handoff_dir(prev_base: Path) -> Path:
+    """解析前章的实际交接目录：未拆分读 ``chapter_NNN``，已拆分读终集 ``chapter_NNN/ep_0N``."""
+    if (prev_base / HANDOFF_FILENAME).is_file():
+        return prev_base
+    ep_plan_path = prev_base / "episode_plan.json"
+    if ep_plan_path.is_file():
+        try:
+            data = json.loads(ep_plan_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError, TypeError):
+            data = None
+        if isinstance(data, dict):
+            ep_count = data.get("episode_count")
+            if isinstance(ep_count, int) and not isinstance(ep_count, bool) and ep_count >= 1:
+                return prev_base / ("ep_%02d" % ep_count)
+    return prev_base
+
+
 def prior_chapter_dir(chapter_dir) -> "Path | None":
-    """同一部分内的前一章目录；第一章（或无法解析章号）返回 None。"""
-    n = chapter_index_of(chapter_dir)
+    """同一部分内的前一集/前一章目录；第 1 章第 1 集（或无章号/集号）返回 None."""
+    p = Path(chapter_dir)
+    ep = episode_index_of(p)
+    if ep is not None:
+        if ep >= 2:
+            return p.parent / ("ep_%02d" % (ep - 1))
+        parent_ch = chapter_index_of(p.parent)
+        if parent_ch is None or parent_ch <= 1:
+            return None
+        prev_base = p.parent.parent / ("chapter_%03d" % (parent_ch - 1))
+        return _resolve_prior_chapter_handoff_dir(prev_base)
+    n = chapter_index_of(p)
     if n is None or n <= 1:
         return None
-    return Path(chapter_dir).parent / ("chapter_%03d" % (n - 1))
+    prev_base = p.parent / ("chapter_%03d" % (n - 1))
+    return _resolve_prior_chapter_handoff_dir(prev_base)
 
 
 FORMAL_COMMIT_FILENAME = "step01_commit.json"
@@ -710,7 +810,7 @@ def load_prior_handoff(chapter_dir) -> dict:
         prior = prior_chapter_dir(chapter_dir)
         if prior is None:
             return {"status": "first_chapter", "handoff": None, "prior_dir": None, "reason": ""}
-        expected_index = chapter_index_of(chapter_dir) - 1
+        expected_index = None
     path = prior / HANDOFF_FILENAME
     try:
         handoff = json.loads(path.read_text(encoding="utf-8"))
@@ -721,7 +821,7 @@ def load_prior_handoff(chapter_dir) -> dict:
     if expected_index is None:
         expected_index = _expected_chapter_index_for_explicit_prior(prior, chapter_dir, handoff)
     problem = _prior_identity_problem(handoff, prior, expected_index)
-    if not problem and explicit:
+    if not problem:
         prior_ep = episode_index_of(prior)
         if prior_ep is not None and "episode_index" in handoff and handoff.get("episode_index") != prior_ep:
             problem = "交接集号 %s 与前集 %d 不符" % (handoff.get("episode_index"), prior_ep)
@@ -737,10 +837,14 @@ def ensure_prior_handoff_ready(chapter_dir, *, novel_chapter: "int | None" = Non
                 "reason": "%s=1" % ALLOW_MISSING_PRIOR_ENV}
     explicit = os.getenv(PRIOR_EPISODE_DIR_ENV, "").strip()
     ch_idx = chapter_index_of(chapter_dir)
+    ep_idx = episode_index_of(chapter_dir)
+    parent_ch = chapter_index_of(Path(chapter_dir).parent) if ep_idx is not None else None
+    effective_ch = ch_idx if ch_idx is not None else parent_ch
     needs_check = bool(
         explicit
+        or (ep_idx is not None and ep_idx >= 2)
         or (novel_chapter is not None and int(novel_chapter) > 1)
-        or (ch_idx is not None and ch_idx > 1)
+        or (effective_ch is not None and effective_ch > 1)
     )
     if not needs_check:
         return {"status": "first_chapter", "handoff": None, "prior_dir": None, "reason": ""}
