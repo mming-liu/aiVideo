@@ -1043,11 +1043,11 @@ def _kf_consuming_context(
 
     Returns:
         `(consuming_set, note)`；`consuming_set is None` 表示旧调用方缺脚本上下文
-        （只能按全局 `VIDEO_MEDIA_POLICY=reference` 粗判，保持 fail-closed）。
+        （只能按当前生效策略/模型能力粗判，保持 fail-closed）。
     """
-    from shared.video_media_plan import (active_media_policy,
-                                         describe_kf_consuming_sources,
-                                         resolve_effective_kf_consuming_shots)
+    from shared.video_media_plan import (describe_kf_consuming_sources,
+                                         resolve_effective_kf_consuming_shots,
+                                         run_consumes_intermediate_frames)
 
     if isinstance(kf_consuming_context, dict):
         shots = kf_consuming_context.get("shots") or []
@@ -1057,9 +1057,9 @@ def _kf_consuming_context(
         return set(_normalize_kf_shot_ids(kf_consuming_context)), \
             "本次运行将消费中间关键帧（调用方显式声明）"
     if not isinstance(script, dict) or not script:
-        if active_media_policy() != "reference":
+        if not run_consumes_intermediate_frames():
             return set(), ""
-        return None, "VIDEO_MEDIA_POLICY=reference（全局策略）"
+        return None, "当前策略/模型会消费中间关键帧（无脚本上下文，按保守口径）"
     try:
         resolved = resolve_effective_kf_consuming_shots(
             script, qa_report=qa_report, policy_source=policy_source)

@@ -48,7 +48,7 @@ RULE-6  **场景 ≤3 个**硬约束；超 3 场景拒收（场景按物理地�
 RULE-7  **人物 ≤4 人**（特殊卧底戏可破例）；纯路人 NPC 不列入 characters。
 RULE-8  **总时长合法 {{DURATION_MIN}}-{{DURATION_MAX}}s，规划目标 {{TARGET_MIN}}-{{TARGET_MAX}}s**（不含钩子，钩子另算）。按 ~{{TARGET_MID}}s 分配每镜时长；30s 不合法，>{{DURATION_MAX}}s 截断。
 RULE-9  **单镜 ≤{{SHOT_CAP}}s**（{{SHOT_CAP}}s 硬上限）。{{DUR_RANGES}}；禁止全章统一默认 5-6s（{{UNIFORM_SHOTS}} 镜 × {{UNIFORM_DUR}}s = {{UNIFORM_TOTAL}}s {{UNIFORM_NOTE}}，按规划失败处理）。
-RULE-9a **台词容量自检（定 duration_sec 之前必须做）**：中文字速 ≈4 字/秒，`narration_segment` 总字数 ÷ 4 = 台词最低需求秒数，**必须 ≤{{SHOT_CAP}}s**（安全值 ≤{{NARR_MAX_CHARS}} 字）。实测标定：37 字 → 8.8-9.8s、64 字 → 14.7s、89 字 → 20.2s（超）。
+RULE-9a **台词容量自检（定 duration_sec 之前必须做）**：中文字速 ≈{{SPEECH_CHARS_PER_SEC}} 字/秒，`narration_segment` 总字数 ÷ {{SPEECH_CHARS_PER_SEC}} = 台词最低需求秒数，**必须 ≤{{SHOT_CAP}}s**（安全值 ≤{{NARR_MAX_CHARS}} 字）。实测标定：37 字 → 8.8-9.8s、64 字 → 14.7s、89 字 → 20.2s（超）。
 RULE-9b **单条台词也允许切开**：台词原句约束的是**文字不得改写/增删**，**不是**「一句引号只能给一个镜头」。当**一条**台词本身 >{{SHOT_CAP}}s 时，把这一条按原文**连续切成 2-3 段分给多个镜头**，每段各带「说话人道：」前缀、段间首尾相接、逐字不增不减，切点选在「，」「…」「。」处、各段尽量均衡。例：89 字（≈20.2s）→ 2 段（各 ≈45 字）；37-64 字（8.8-14.7s）一镜即可容纳。整条留在一镜会因超容拒收整稿。
 RULE-10 **镜数 8-20**，密度自然可分；过密合并、过疏拆分。
 RULE-11 **末镜未完成态**：lf_desc 必须是危机/悬念/争夺/对望/行动中任一；禁出现"完结/圆满/归隐/相守"。

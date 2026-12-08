@@ -293,3 +293,37 @@ def test_main_plan_only_writes_units_and_calls_no_provider(tmp_path, monkeypatch
     assert vs_state["state"] == "prepared"
     assert "plan_only_no_synthesis" in [b.get("code")
                                         for b in vs_state.get("blocking") or []]
+
+
+def test_unit_speech_rate_combines_voice_and_global_multiplier(monkeypatch):
+    """Phase B WS1：SpeechUnit.rate = 音色自带 rate × 全局 DASHSCOPE_TTS_RATE."""
+    from step03_tts_audio.parts.speakers import (effective_speech_rate,
+                                                 unit_speech_rate)
+
+    monkeypatch.setenv("TTS_PROVIDER", "dashscope_sdk")   # supports_rate=True
+    monkeypatch.setenv("DASHSCOPE_TTS_RATE", "1.0")
+    assert unit_speech_rate({"rate": "0.85"}, "dashscope_sdk") == pytest.approx(0.85)
+    assert unit_speech_rate(None, "dashscope_sdk") == pytest.approx(1.0)
+
+    monkeypatch.setenv("DASHSCOPE_TTS_RATE", "0.8")
+    assert unit_speech_rate({"rate": "0.85"}, "dashscope_sdk") == pytest.approx(0.68)
+    assert unit_speech_rate(None, "dashscope_sdk") == pytest.approx(0.8)
+
+    # 未声明 supports_rate 的 provider：不变速（不假装生效）
+    monkeypatch.setenv("TTS_PROVIDER", "bogus_provider")
+    assert effective_speech_rate("bogus_provider") == 1.0
+    assert unit_speech_rate({"rate": "0.85"}, "bogus_provider") == pytest.approx(0.85)
+
+
+def test_dialogue_unit_uses_single_source_rate(monkeypatch):
+    """真实构造入口：对白单元的 rate 同步跟随全局倍率，而不是各自读 env."""
+    from step03_tts_audio.parts.speakers import dialogue_speech_unit
+
+    monkeypatch.setenv("TTS_PROVIDER", "dashscope_sdk")
+    monkeypatch.setenv("DASHSCOPE_TTS_RATE", "0.8")
+    unit = dialogue_speech_unit(
+        {"index": 1, "narration_segment": "张三道：“走吧。”"},
+        scope={}, script_revision="rev", text="走吧。",
+        voice={"model_id": "sambert-zhide-v1", "legacy_voice": {"rate": "0.9"}},
+        provider_name="dashscope_sdk")
+    assert unit.rate == pytest.approx(0.9 * 0.8)

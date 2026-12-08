@@ -37,7 +37,8 @@ _PROMPTS_DIR = Path(__file__).parent / "prompts"
 # 现在模板只写占位符，`_load_prompt()` 在**导入期**统一渲染成生效值：
 #   {{SHOT_CAP}}        生效单镜上限（整数，如 12）
 #   {{SHOT_CAP_DEC}}    同上（一位小数，用于 t_sec 区间表达）
-#   {{NARR_MAX_CHARS}}  台词安全字数 = cap × 4 字/秒 − 4（cap=15 → 56，与原值一致）
+#   {{SPEECH_CHARS_PER_SEC}}  生效中文字速（4 字/秒 × DASHSCOPE_TTS_RATE；rate=1.0 → 4）
+#   {{NARR_MAX_CHARS}}  台词安全字数 = cap × 生效字速 − 4（rate=1.0、cap=15 → 56，与原值一致）
 #   {{DIALOGUE_TARGET}} 对话镜建议区间（已夹到 cap）
 #   {{DUR_RANGES}}      按镜头类型的推荐区间（全部夹到 cap）
 #
@@ -59,9 +60,12 @@ def _cap_range(lo: float, hi: float, cap: float) -> str:
 
 def render_prompt_template(text: str) -> str:
     """把模板中的时长占位符渲染成**运行时生效值**（v6.99，审核 P1-B）."""
-    from step01_script_gen.timecode import active_shot_cap
+    from step01_script_gen.timecode import active_shot_cap, speech_rate_scale
 
     cap = active_shot_cap()
+    # Phase B WS1：台词容量按**生效语速**算（DASHSCOPE_TTS_RATE 单源，与 timecode
+    # 估时/Step03 合成同基准）；rate=1.0 时渲染结果与历史逐字一致（4 字/秒）。
+    _chars_per_sec = 4.0 * speech_rate_scale()
     # 一刀切示例（RULE-9）：单镜示例时长夹到生效上限，镜数按规划目标反推后 +1，
     # 总量与合法上限比较决定措辞——默认带必须仍得 16 × 5.5 = 88。
     _uniform_dur = min(5.5, float(cap))
@@ -81,7 +85,8 @@ def render_prompt_template(text: str) -> str:
         "UNIFORM_TOTAL": "%g" % _uniform_total,
         "UNIFORM_NOTE": ("超过合法上限及规划目标" if _uniform_total > DURATION_MAX_SEC
                          else "超规划目标"),
-        "NARR_MAX_CHARS": str(int(cap * 4) - 4),
+        "NARR_MAX_CHARS": str(max(1, int(cap * _chars_per_sec) - 4)),
+        "SPEECH_CHARS_PER_SEC": ("%g" % _chars_per_sec),
         "DIALOGUE_TARGET": _cap_range(6, 12, cap),
         "DUR_RANGES": "对话镜 %s / 动作·打斗·空镜 %s / 过渡 %s" % (
             _cap_range(6, 15, cap), _cap_range(3.5, 8, cap), _cap_range(4, 8, cap)),

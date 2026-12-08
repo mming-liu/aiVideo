@@ -186,12 +186,34 @@ def _write_committed_chapter(tmp_path: Path, *, chapter: int = 1,
 # ---------------------------------------------------------------------------
 # 1) 单源模式判定
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("policy", ["auto", "first_last", "first_only"])
+@pytest.mark.parametrize("policy", ["first_last", "first_only"])
 def test_active_kf_gate_mode_advisory_on_ff_lf_policies(monkeypatch, policy):
     from shared.video_media_plan import active_kf_gate_mode
 
     monkeypatch.setenv("VIDEO_MEDIA_POLICY", policy)
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
     monkeypatch.delenv("STEP01_KF_GATE_MODE", raising=False)
+    assert active_kf_gate_mode() == "advisory"
+
+
+def test_active_kf_gate_mode_follows_actual_kf_consumption(monkeypatch):
+    """auto 的严格度由「是否真的消费 kf」派生：image + 模型能力才 strict."""
+    from shared.video_media_plan import active_kf_gate_mode
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    monkeypatch.delenv("STEP01_KF_GATE_MODE", raising=False)
+    monkeypatch.setenv("VIDEO_PROVIDER", "volcengine")
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
+    monkeypatch.setenv("VOLCENGINE_I2V_MODEL", "doubao-seedance-2-0-mini-260615")
+    assert active_kf_gate_mode() == "strict"
+
+    # 模型不支持参考图 ⇒ auto 实际落首尾帧 ⇒ advisory（下游不消费）
+    monkeypatch.setenv("VOLCENGINE_I2V_MODEL", "doubao-seedance-1-5-pro-251215")
+    assert active_kf_gate_mode() == "advisory"
+
+    # 非 image 参考模式（r2v/text）不取帧素材 ⇒ advisory
+    monkeypatch.setenv("VOLCENGINE_I2V_MODEL", "doubao-seedance-2-0-mini-260615")
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "r2v")
     assert active_kf_gate_mode() == "advisory"
 
 
@@ -217,9 +239,9 @@ def test_active_kf_gate_mode_strict_on_reference_and_explicit_override(monkeypat
 
 
 # ---------------------------------------------------------------------------
-# 2) 场景 1：首尾帧模式（auto / first_last / first_only）
+# 2) 场景 1：首尾帧模式（first_last / first_only）
 # ---------------------------------------------------------------------------
-@pytest.mark.parametrize("policy", ["auto", "first_last", "first_only"])
+@pytest.mark.parametrize("policy", ["first_last", "first_only"])
 def test_ff_lf_policies_downgrade_kf_checks_and_record_manifest(monkeypatch, tmp_path, policy):
     from shared.quality_gate import (
         collect_kf_gated_issues,
@@ -305,16 +327,20 @@ def test_build_step01_quality_gate_preserves_kf_details_in_advisory_bucket(monke
 
 
 # ---------------------------------------------------------------------------
-# 3) 场景 2：reference 模式下 3 项 kf_* 自动恢复为 visual_risk 阻断
+# 3) 场景 2：reference / auto+参考图模型 下 3 项 kf_* 自动恢复为 visual_risk 阻断
 # ---------------------------------------------------------------------------
-def test_reference_policy_restores_strict_kf_blocking_and_manifest(monkeypatch, tmp_path):
+@pytest.mark.parametrize("policy", ["reference", "auto"])
+def test_consuming_policies_restore_strict_kf_blocking_and_manifest(monkeypatch, tmp_path, policy):
     from step01_script_gen.quality_issues import collect_structured_issues, is_blocking
     from step01_script_gen.rule_registry import (
         KF_CONSUMPTION_GATED_CODES,
         blocking_categories,
     )
 
-    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "reference")
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", policy)
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
+    monkeypatch.setenv("VIDEO_PROVIDER", "volcengine")
+    monkeypatch.setenv("VOLCENGINE_I2V_MODEL", "doubao-seedance-2-0-mini-260615")
     monkeypatch.delenv("STEP01_KF_GATE_MODE", raising=False)
 
     script = _script_with_all_three_kf_issues()
@@ -343,7 +369,12 @@ def test_reference_policy_restores_strict_kf_blocking_and_manifest(monkeypatch, 
 # 4) 场景 3 & 4：下游切换 reference 时 verify_step01_commit_manifest fail-closed / 放行
 # ---------------------------------------------------------------------------
 @pytest.mark.parametrize("stage", ["step02a", "step02b"])
-def test_reference_downstream_blocks_advisory_manifest_with_unclosed_kf(monkeypatch, tmp_path, stage):
+@pytest.mark.parametrize("policy,needle", [
+    ("reference", "VIDEO_MEDIA_POLICY=reference"),
+    ("auto", "实际落到 reference"),
+])
+def test_consuming_downstream_blocks_advisory_manifest_with_unclosed_kf(
+        monkeypatch, tmp_path, stage, policy, needle):
     from shared.quality_gate import QualityGateError, verify_step01_commit_manifest
 
     quality_payload = {
@@ -375,13 +406,16 @@ def test_reference_downstream_blocks_advisory_manifest_with_unclosed_kf(monkeypa
         shots=[_base_shot(5), _base_shot(12)],
     )
 
-    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "reference")
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", policy)
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
+    monkeypatch.setenv("VIDEO_PROVIDER", "volcengine")
+    monkeypatch.setenv("VOLCENGINE_I2V_MODEL", "doubao-seedance-2-0-mini-260615")
     with pytest.raises(QualityGateError) as exc_info:
         verify_step01_commit_manifest(ch, script, stage=stage)
     msg = str(exc_info.value)
     assert "kf_gate_mode_mismatch" in msg
     assert "5" in msg and "12" in msg
-    assert "VIDEO_MEDIA_POLICY=reference" in msg
+    assert needle in msg
 
     # Step01 自验阶段不受影响
     assert verify_step01_commit_manifest(ch, script, stage="step01")["kf_gate_mode"] == "advisory"
