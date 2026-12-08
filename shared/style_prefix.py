@@ -970,17 +970,6 @@ def _staticize_ff_transition(clause: str) -> str:
     return clause
 
 
-def _staticize_ff_sustained(clause: str, multi: bool) -> str:
-    """持续声音动词 → 静态姿势（尖叫→惊呼）。仅多动作时替换（单动作定格可保留原声）."""
-    if not multi:
-        return clause
-    for word, (short, full) in FF_SUSTAINED_TO_POSE.items():
-        if word in clause:
-            # 分句已有 张嘴/张口/仰头 时只换短形式，避免"张嘴张嘴"
-            if any(k in clause for k in ("张嘴", "张口", "仰头")):
-                return clause.replace(word, short)
-            return clause.replace(word, full)
-    return clause
 
 
 # ---------------------------------------------------------------------------
@@ -1385,49 +1374,6 @@ def detect_lf_midstate(lf_desc: str, characters=None) -> list[dict]:
     return problems
 
 
-def _finalize_lf_clause(clause: str, names: set) -> str:
-    """逐分句终态化（优先级：残留 → 过渡 → 进行 → 即将 → 半身，命中一条即返回）."""
-    masked = _mask_subjects(clause, names)
-
-    # 1. 残留态：吞前缀，武器残留动词 → 武器已没入水下（保留武器名，不吞词）
-    stripped = clause
-    for p in LF_RESIDUE_PREFIX:
-        stripped = stripped.replace(p, "")
-    if any(w in stripped for w in LF_WEAPON_WORDS) \
-            and any(v in stripped for v in LF_WATER_RESIDUE_VERBS):
-        weapon = next(w for w in LF_WEAPON_WORDS if w in stripped)
-        return f"{weapon}已没入水下"
-
-    # 2. 过渡态短语替换（长词优先）
-    for old, new in LF_TRANSITION_TO_DONE:
-        if old in clause:
-            return clause.replace(old, new)
-
-    # 3. 进行态短语替换
-    for old, new in LF_PROGRESSIVE_TO_DONE:
-        if old in clause:
-            return clause.replace(old, new)
-
-    # 4. 即将态短语替换
-    for old, new in LF_IMMINENT_TO_DONE:
-        if old in clause:
-            return clause.replace(old, new)
-
-    # 5. 半身态：半身探出/没入 → 已没入水下（保留主语，不删整句——
-    #    否则「刺客半身探出水面」→ 空字符串，主语丢失）
-    if any(t in masked for t in LF_HALF_BODY_TRIGGERS) \
-            and any(v in masked for v in LF_HALF_BODY_VERBS):
-        # 剥离半身/探出/露出 等中间态词，保留主语 + 改写为已没入
-        subj = ""
-        for name in sorted(names, key=len, reverse=True):
-            if name in clause:
-                subj = name
-                break
-        for t in LF_HALF_BODY_TRIGGERS:
-            clause = clause.replace(t, "")
-        return f"{subj}已没入水下".strip() if subj else "已没入水下"
-
-    return clause
 
 
 def normalize_lf_desc(lf_desc: str, shot: dict | None = None,
