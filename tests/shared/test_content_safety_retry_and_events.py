@@ -136,7 +136,11 @@ def test_input_text_rejection_rewrites_once_and_succeeds(monkeypatch, tmp_path):
     assert len(events) == 2  # pending + success
     assert events[-1]["retry_outcome"] == "success"
     assert events[-1]["trigger"]["kind"] == "input_text"
-    assert "prompt_full" not in json.dumps(events, ensure_ascii=False)
+    dumped = json.dumps(events, ensure_ascii=False)
+    assert "prompt_full" not in dumped
+    # 2026-12-09 用户复核 P3：rewrite.revised 是完整改写后 prompt，必须脱敏
+    assert all("revised" not in (e.get("rewrite") or {}) for e in events), events
+    assert "指向听香" not in dumped
 
 
 def test_rejected_again_is_not_retried_twice(monkeypatch, tmp_path):
@@ -220,3 +224,26 @@ def test_video_rejection_keeps_structured_evidence_without_retry():
         assert "InputTextSensitiveContentDetected" in exc.fields["raw_body"]
     else:  # pragma: no cover
         raise AssertionError("400 应抛 VideoSubmissionError")
+
+
+def test_rewrite_event_strips_full_prompt_text(monkeypatch, tmp_path):
+    """事件脱敏契约：rewrite 纯函数结果直接传入，也绝不落改写正文（用户复核 P3）."""
+    from shared.request_events import emit_content_safety_rewrite
+
+    monkeypatch.setenv("POST_EVENTS_FILE", str(tmp_path / "events.jsonl"))
+    emit_content_safety_rewrite(
+        provider="unit", model_id="m", shot_index=7,
+        trigger={"kind": "input_text", "body_sha256": "deadbeef"},
+        rewrite={"changed": True, "revised": "角色甲握刀指向角色乙，背景雨夜",
+                 "rule_stages": ["sanitize", "soften_input_text"],
+                 "terms_hint": ["刺向"], "chars_before": 12, "chars_after": 12,
+                 "prompt_sha256_before": "a", "prompt_sha256_after": "b"},
+        retry_outcome="success")
+
+    events = _events(tmp_path)
+    assert len(events) == 1
+    rewrite = events[0]["rewrite"]
+    assert "revised" not in rewrite
+    assert rewrite["chars_before"] == 12 and rewrite["prompt_sha256_after"] == "b"
+    dumped = json.dumps(events, ensure_ascii=False)
+    assert "角色甲握刀指向角色乙" not in dumped
