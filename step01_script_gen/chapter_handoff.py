@@ -20,6 +20,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from pathlib import Path
 
@@ -603,12 +604,60 @@ def check_entry(handoff: dict, script: dict) -> list:
 # 交接链：前章解析、读取、生成注入、门禁问题（批次 · 主链接线）
 # ---------------------------------------------------------------------------
 HANDOFF_FILENAME = "chapter_handoff_state.json"
+PRIOR_EPISODE_DIR_ENV = "STEP01_PRIOR_EPISODE_DIR"
+ALLOW_MISSING_PRIOR_ENV = "STEP01_ALLOW_MISSING_PRIOR"
 _CHAPTER_DIR_RE = re.compile(r"^chapter_(\d{3})$")
+_EPISODE_DIR_RE = re.compile(r"^ep_(\d+)$")
+
+
+class PriorHandoffMissingError(Exception):
+    """前章/前集交接状态缺失或身份不符时在第 0 秒前置短路抛出的错误.
+
+    刻意不继承 ``RuntimeError``：这是入口前置契约缺失，不是可重试的生成失败。
+    """
+
+    def __init__(self, message: str, *, status: str = "missing",
+                 prior_dir: "str | None" = None, reason: str = "") -> None:
+        super().__init__(message)
+        self.status = status
+        self.prior_dir = prior_dir
+        self.reason = reason
 
 
 def chapter_index_of(chapter_dir) -> "int | None":
     m = _CHAPTER_DIR_RE.match(Path(chapter_dir).name)
     return int(m.group(1)) if m else None
+
+
+def episode_index_of(path) -> "int | None":
+    m = _EPISODE_DIR_RE.match(Path(path).name)
+    return int(m.group(1)) if m else None
+
+
+def _allow_missing_prior() -> bool:
+    return str(os.getenv(ALLOW_MISSING_PRIOR_ENV, "")).strip().lower() in (
+        "1", "true", "yes", "on")
+
+
+def _expected_chapter_index_for_explicit_prior(prior: Path, chapter_dir, handoff: dict) -> int:
+    """解析显式 ``STEP01_PRIOR_EPISODE_DIR`` 对应的预期 ``chapter_index``."""
+    prior_ch = chapter_index_of(prior)
+    if prior_ch is not None:
+        return prior_ch
+    if episode_index_of(prior) is not None:
+        parent_ch = chapter_index_of(prior.parent)
+        if parent_ch is not None:
+            return parent_ch
+    cur_ch = chapter_index_of(chapter_dir)
+    if cur_ch is not None and cur_ch > 1:
+        return cur_ch - 1
+    parent_cur_ch = chapter_index_of(Path(chapter_dir).parent)
+    if parent_cur_ch is not None:
+        return parent_cur_ch
+    raw = handoff.get("chapter_index")
+    if isinstance(raw, int) and not isinstance(raw, bool):
+        return raw
+    return -1
 
 
 def prior_chapter_dir(chapter_dir) -> "Path | None":
@@ -646,16 +695,22 @@ def _prior_identity_problem(handoff: dict, prior: Path, expected_index: int) -> 
 
 
 def load_prior_handoff(chapter_dir) -> dict:
-    """读取前章交接状态。返回 {status, handoff, prior_dir, reason}.
+    """读取前章/前集交接状态。返回 {status, handoff, prior_dir, reason}.
 
-    · first_chapter：第一章无前章；
+    · first_chapter：第一章且未设置 STEP01_PRIOR_EPISODE_DIR，无前章；
     · loaded：交接存在且身份核对通过；
     · missing：交接缺失或不可读（fail-closed）；
-    · mismatch：交接存在但不属于前一章（章号错、修订号与前章正式提交不符等，fail-closed）。
+    · mismatch：交接存在但不属于前一章/前集（章号错、修订号与前章正式提交不符等，fail-closed）。
     """
-    prior = prior_chapter_dir(chapter_dir)
-    if prior is None:
-        return {"status": "first_chapter", "handoff": None, "prior_dir": None, "reason": ""}
+    explicit = os.getenv(PRIOR_EPISODE_DIR_ENV, "").strip()
+    if explicit:
+        prior = Path(explicit)
+        expected_index = None
+    else:
+        prior = prior_chapter_dir(chapter_dir)
+        if prior is None:
+            return {"status": "first_chapter", "handoff": None, "prior_dir": None, "reason": ""}
+        expected_index = chapter_index_of(chapter_dir) - 1
     path = prior / HANDOFF_FILENAME
     try:
         handoff = json.loads(path.read_text(encoding="utf-8"))
@@ -663,10 +718,48 @@ def load_prior_handoff(chapter_dir) -> dict:
         return {"status": "missing", "handoff": None, "prior_dir": str(prior), "reason": ""}
     if not isinstance(handoff, dict) or handoff.get("schema") != HANDOFF_SCHEMA:
         return {"status": "missing", "handoff": None, "prior_dir": str(prior), "reason": ""}
-    problem = _prior_identity_problem(handoff, prior, chapter_index_of(chapter_dir) - 1)
+    if expected_index is None:
+        expected_index = _expected_chapter_index_for_explicit_prior(prior, chapter_dir, handoff)
+    problem = _prior_identity_problem(handoff, prior, expected_index)
+    if not problem and explicit:
+        prior_ep = episode_index_of(prior)
+        if prior_ep is not None and "episode_index" in handoff and handoff.get("episode_index") != prior_ep:
+            problem = "交接集号 %s 与前集 %d 不符" % (handoff.get("episode_index"), prior_ep)
     if problem:
         return {"status": "mismatch", "handoff": None, "prior_dir": str(prior), "reason": problem}
     return {"status": "loaded", "handoff": handoff, "prior_dir": str(prior), "reason": ""}
+
+
+def ensure_prior_handoff_ready(chapter_dir, *, novel_chapter: "int | None" = None) -> dict:
+    """进入规划/生成前的前置交接门：缺失或身份不符立即抛 ``PriorHandoffMissingError``."""
+    if _allow_missing_prior():
+        return {"status": "bypassed", "handoff": None, "prior_dir": None,
+                "reason": "%s=1" % ALLOW_MISSING_PRIOR_ENV}
+    explicit = os.getenv(PRIOR_EPISODE_DIR_ENV, "").strip()
+    ch_idx = chapter_index_of(chapter_dir)
+    needs_check = bool(
+        explicit
+        or (novel_chapter is not None and int(novel_chapter) > 1)
+        or (ch_idx is not None and ch_idx > 1)
+    )
+    if not needs_check:
+        return {"status": "first_chapter", "handoff": None, "prior_dir": None, "reason": ""}
+    info = load_prior_handoff(chapter_dir)
+    status = info.get("status")
+    if status == "missing":
+        raise PriorHandoffMissingError(
+            "前章/前集交接状态缺失或不可读（%s/%s）：第 0 秒前置终止，不发起规划或生成"
+            "（离线测试可设 %s=1 显式绕过）"
+            % (info.get("prior_dir"), HANDOFF_FILENAME, ALLOW_MISSING_PRIOR_ENV),
+            status="missing", prior_dir=info.get("prior_dir"), reason=str(info.get("reason") or ""),
+        )
+    if status == "mismatch":
+        raise PriorHandoffMissingError(
+            "前章/前集交接身份校验失败（%s）：%s；第 0 秒前置终止，不发起规划或生成"
+            % (info.get("prior_dir"), info.get("reason") or "mismatch"),
+            status="mismatch", prior_dir=info.get("prior_dir"), reason=str(info.get("reason") or ""),
+        )
+    return info
 
 
 def handoff_has_facts(handoff) -> bool:

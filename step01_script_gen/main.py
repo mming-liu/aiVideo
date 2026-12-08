@@ -236,6 +236,19 @@ def main() -> None:
         sys.stdout = _mrt._redirect_to_log()
         _mrt._logger.console_silent = True
 
+        # Stage 1：进入规划/提取前 0 秒前置校验前章/前集交接，缺失直接终止。
+        from step01_script_gen.chapter_handoff import (
+            PriorHandoffMissingError as _PriorHandoffMissingError,
+            ensure_prior_handoff_ready as _ensure_prior_handoff_ready,
+        )
+        try:
+            _ensure_prior_handoff_ready(
+                _mrt.CHAPTER_DIR, novel_chapter=_mrt.NOVEL_CHAPTER)
+        except _PriorHandoffMissingError as _handoff_exc:
+            _mrt._logger.error(f"[HANDOFF] {_handoff_exc}")
+            _mrt._console(f"  [BLOCK] {_handoff_exc}")
+            raise
+
         # 读取章节
         novel_text = _mgn.read_chapter(None, chapter=_mrt.NOVEL_CHAPTER)
         # v6.115（审核）：缓存指纹此前只取章节**前 1000 字**——后文改动不会改变
@@ -1344,6 +1357,8 @@ def main() -> None:
         sys.stdout = _mrt._REAL_STDOUT
         _mrt._logger.console_silent = False
     finally:
+        sys.stdout = _mrt._REAL_STDOUT
+        _mrt._logger.console_silent = False
         _mrt._release_step01_lock()
         # **终局判定单点**（2026-10-02 复核）：`finally` 里 `sys.exc_info()` 非空 ⇒ 本轮
         # 是带着异常退出的（含 `PlanInfeasibleError` 这类"计划层停下"）⇒ metrics/timing

@@ -140,6 +140,12 @@ class TestMainTemplateCarriesTheFourHardRules:
             assert move in text
         assert "禁止用固定机位拍动作戏" in text
 
+    def test_stage1_three_high_frequency_hard_redlines_present(self):
+        text = _read("main.md")
+        assert "offscreen_character_name_leak" in text
+        assert "multi_person_staging" in text
+        assert "weapon_holder" in text
+
 
 # ---------------------------------------------------------------------------
 # E3：审计严重度标尺——四类硬穿帮必须 blocking
