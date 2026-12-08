@@ -42,6 +42,20 @@ from shared.log_utils import verbose_write
 _verbose_write = partial(verbose_write, log_file="step02a.log")
 
 
+def _emit_rewrite_event(*, provider: str, model_id: str, shot_index: int | None,
+                        trigger: dict, rewrite: dict, retry_outcome: str,
+                        original_error_ref: str = "") -> None:
+    """写 content_safety_rewrite 事件（证据；失败不阻断主流程）."""
+    try:
+        from shared.request_events import emit_content_safety_rewrite
+        emit_content_safety_rewrite(
+            provider=provider, model_id=model_id, shot_index=shot_index,
+            trigger=trigger, rewrite=rewrite, retry_outcome=retry_outcome,
+            original_error_ref=original_error_ref or None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _encode_image(path: Optional[str]) -> Optional[str]:
     """读取本地图片，返回 base64 data URL（Seedream 接受 data URI）."""
     if not path:
@@ -176,20 +190,27 @@ class AgentPlanImageService(ImageGenerationService):
         except Exception as e:
             return ImageGenerationResult(success=False, error=f"提交异常: {e}")
 
-        # ---- 400 + InputTextSensitiveContentDetected：两级清洗重试 ----
-        # v6.61：第 1 级 sanitize（全表，常已在组装期跑过 → 多半无变化）；
-        # 第 2 级 soften_input_text（输入侧专用降级表：匕首柄抵近→悬停、
-        # 刺向→指向——09-05 hook kf_2 两次 400 实证，触发词是持械逼临
-        # 组合，全表 sanitize 对已清洗 prompt 无效，必须二次降级）。
-        if resp.status_code == 400 and "InputTextSensitiveContentDetected" in resp.text:
-            from shared.content_safety import input_sensitive_retry_prompt
-            sanitized = input_sensitive_retry_prompt(req.prompt)
-            if sanitized and sanitized != req.prompt:
+        # ---- 400/422 内容审核拒审：分类后仅 input_text 允许受控改写重试 1 次 ----
+        # Phase B WS3：与 volcengine provider 共用 shared.content_safety 判定与
+        # 改写纯函数；input_image（真人隐私）/output_* 不改写文本，保持原失败语义。
+        _rejection = None
+        try:
+            from shared.content_safety import (classify_content_rejection,
+                                               rewrite_prompt_for_content_retry)
+            _rejection = classify_content_rejection(resp.status_code, resp.text)
+        except Exception:  # noqa: BLE001 - 分类失败按非审核错误处理
+            _rejection = None
+        if _rejection and _rejection["kind"] == "input_text":
+            _original_body = resp.text
+            _rewrite = rewrite_prompt_for_content_retry(req.prompt)
+            _emit_rewrite_event(provider="agent_plan", model_id=self._model,
+                                shot_index=req.shot_index, trigger=_rejection,
+                                rewrite=_rewrite, retry_outcome="pending")
+            if _rewrite["changed"]:
                 _verbose_write(
                     f"  [镜头{req.shot_index}] [!] InputTextSensitiveContentDetected，"
-                    f"合规清洗 prompt 后重试 1 次"
-                )
-                payload["prompt"] = sanitized
+                    f"合规改写 prompt 后重试 1 次")
+                payload["prompt"] = _rewrite["revised"]
                 try:
                     resp = requests.post(
                         f"{self._base_url}/images/generations",
@@ -198,7 +219,27 @@ class AgentPlanImageService(ImageGenerationService):
                         timeout=180,
                     )
                 except Exception as e:
+                    _emit_rewrite_event(provider="agent_plan", model_id=self._model,
+                                        shot_index=req.shot_index, trigger=_rejection,
+                                        rewrite=_rewrite, retry_outcome="transport_error")
                     return ImageGenerationResult(success=False, error=f"重试提交异常: {e}")
+                if resp.status_code != 200:
+                    _emit_rewrite_event(
+                        provider="agent_plan", model_id=self._model,
+                        shot_index=req.shot_index, trigger=_rejection,
+                        rewrite=_rewrite, retry_outcome="rejected_again",
+                        original_error_ref=_rejection["body_sha256"])
+                    _verbose_write(
+                        f"  [镜头{req.shot_index}] [!] 改写后仍被拒 [{resp.status_code}]："
+                        f"原始={_original_body[:200]}；重试={resp.text[:200]}")
+                else:
+                    _emit_rewrite_event(provider="agent_plan", model_id=self._model,
+                                        shot_index=req.shot_index, trigger=_rejection,
+                                        rewrite=_rewrite, retry_outcome="success")
+            else:
+                _emit_rewrite_event(provider="agent_plan", model_id=self._model,
+                                    shot_index=req.shot_index, trigger=_rejection,
+                                    rewrite=_rewrite, retry_outcome="noop")
 
         _verbose_write(
             f"[DEBUG] agent_plan_image_submit response: status={resp.status_code}, "

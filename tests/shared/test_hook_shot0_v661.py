@@ -209,21 +209,24 @@ def test_provider_fallback_name_is_misc():
 # ── 根因4：agent_plan InputTextSensitiveContentDetected 清洗重试 ────
 
 def test_agent_plan_input_sensitive_retry_exists():
-    """agent_plan provider 400 InputTextSensitiveContentDetected → 两级清洗重试."""
+    """两个图片 provider 的输入审核重试共用 shared.content_safety 单源（Phase B WS3）."""
     from pathlib import Path as _P
     root = _P(__file__).resolve().parent.parent.parent
-    src = (root / "_image_gen" / "agent_plan_provider.py").read_text(encoding="utf-8")
-    assert "InputTextSensitiveContentDetected" in src
-    # 2026-10-31：两级降级收敛到 shared.content_safety.input_sensitive_retry_prompt
-    # （sanitize → soften_input_text 依次执行），两个 provider 共用同一实现。
-    assert "input_sensitive_retry_prompt" in src
-    # 重试提交：payload["prompt"] = sanitized 后二次 post
-    assert 'payload["prompt"] = sanitized' in src
+    shared_src = (root / "shared" / "content_safety.py").read_text(encoding="utf-8")
+    # 判定/改写纯函数只在 shared 维护一份；markers 表覆盖 input_text 拒审码。
+    assert "def classify_content_rejection" in shared_src
+    assert "def rewrite_prompt_for_content_retry" in shared_src
+    assert "inputtextsensitivecontentdetected" in shared_src
+    assert "def input_sensitive_retry_prompt" in shared_src
 
-    volc = (root / "_image_gen" / "volcengine_provider.py").read_text(encoding="utf-8")
-    assert "InputTextSensitiveContentDetected" in volc
-    assert "input_sensitive_retry_prompt" in volc
-    assert 'payload["prompt"] = sanitized' in volc
+    for name in ("agent_plan_provider.py", "volcengine_provider.py"):
+        src = (root / "_image_gen" / name).read_text(encoding="utf-8")
+        assert "classify_content_rejection" in src, name
+        assert "rewrite_prompt_for_content_retry" in src, name
+        # 只对 input_text 改写重试；input_image/output 不改写文本
+        assert 'kind"] == "input_text"' in src, name
+        # 改写后二次提交仍经既有发送/预算/上限入口（prod 侧 payload["prompt"] 赋值）
+        assert 'payload["prompt"] = _rewrite["revised"]' in src, name
 
 
 def test_soften_input_text_two_level():

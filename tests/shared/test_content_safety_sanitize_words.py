@@ -39,14 +39,20 @@ def test_shao_phrases_are_longer_keys_than_the_single_char_rule():
     assert check_chain_safety() == []
 
 
-def test_sanitize_handles_thrust_towards_words_and_compliance_detects():
-    """「刺向」及同族直白刺胸词应被 scene_compliance 检出并由 sanitize 转为安全构图."""
+def test_ordinary_action_verbs_are_reactive_only_after_ws3():
+    """Phase B WS3：普通攻击方向动词不再先验替换/检测，改由接口拒审后受控改写."""
     from scene_compliance import check_content_sensitive
+    from shared.content_safety import rewrite_prompt_for_content_retry
 
-    for word in ("刺向", "捅向", "插向", "扎向"):
-        res = check_content_sensitive("", f"神秘人扬刃{word}角色心口")
-        assert not res["pass"] and word in res["found_violent"], res
-        out = sanitize(f"神秘人扬刃{word}角色心口")
-        assert word not in out, out
-    assert "刺向" not in sanitize("短刃刺向心口")
+    for word in ("刺向", "捅向", "插向", "扎向", "劈开", "斩断", "砍断", "折断"):
+        text = f"神秘人扬刃{word}角色心口"
+        assert sanitize(text) == text, f"{word} 不应再被先验替换: {sanitize(text)}"
+        res = check_content_sensitive("", text)
+        assert word not in res["found_violent"], res
+        info = rewrite_prompt_for_content_retry(f"神秘人扬刃{word}角色心口")
+        assert info["changed"] is True and word not in info["revised"]
+
+    # 高确定性红线仍先验替换；先验未覆盖的组合仍由 reactive 改写兜底
+    assert "割喉" not in sanitize("一记割喉")
+    assert "刺向心口" not in sanitize("短刃刺向心口")
     assert check_chain_safety() == []

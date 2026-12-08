@@ -58,6 +58,20 @@ _ABORT = [None]
 _POST_LOCK = threading.Lock()
 
 
+def _emit_rewrite_event(*, provider: str, model_id: str, shot_index: int | None,
+                         trigger: dict, rewrite: dict, retry_outcome: str,
+                         original_error_ref: str = "") -> None:
+    """写 content_safety_rewrite 事件（证据；失败不阻断主流程）."""
+    try:
+        from shared.request_events import emit_content_safety_rewrite
+        emit_content_safety_rewrite(
+            provider=provider, model_id=model_id, shot_index=shot_index,
+            trigger=trigger, rewrite=rewrite, retry_outcome=retry_outcome,
+            original_error_ref=original_error_ref or None)
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def _encode_image(path: Optional[str]) -> Optional[str]:
     """读取本地图片，返回 base64 data URL（Seedream 接受 data URI）."""
     if not path:
@@ -413,26 +427,63 @@ class VolcengineImageService(ImageGenerationService):
             _verbose_write(f"[DEBUG] image_submit response: status={resp.status_code}, "
                   f"body={resp.text[:500]}")
 
-            if resp.status_code == 400 and "InputTextSensitiveContentDetected" in resp.text:
-                from shared.content_safety import input_sensitive_retry_prompt
-                sanitized = input_sensitive_retry_prompt(req.prompt)
-                if sanitized and sanitized != req.prompt:
-                    _record("transport_failed", status_code=resp.status_code)
-                    _verbose_write(f"[IMAGE-RETRY] input_sensitive: original={req.prompt}; revised={sanitized}")
-                    payload["prompt"] = sanitized
+            # ---- 400/422 内容审核拒审：分类后仅 input_text 允许受控改写重试 1 次 ----
+            # Phase B WS3：判据收敛到 shared.content_safety.classify_content_rejection；
+            # 只有 input_text 才改写 prompt；input_image（真人隐私）/output_* 不做文本
+            # 改写（改文本无效），保持既有 soft-skip/换模型语义。
+            _rejection = None
+            try:
+                from shared.content_safety import (classify_content_rejection,
+                                                   rewrite_prompt_for_content_retry)
+                _rejection = classify_content_rejection(resp.status_code, resp.text)
+            except Exception:  # noqa: BLE001 - 分类失败按非审核错误处理
+                _rejection = None
+            if _rejection and _rejection["kind"] == "input_text":
+                _original_body = resp.text
+                _rewrite = rewrite_prompt_for_content_retry(req.prompt)
+                _record("transport_failed", status_code=resp.status_code)
+                _emit_rewrite_event(provider="volcengine", model_id=model,
+                                    shot_index=req.shot_index, trigger=_rejection,
+                                    rewrite=_rewrite, retry_outcome="pending")
+                if not _rewrite["changed"]:
+                    _emit_rewrite_event(provider="volcengine", model_id=model,
+                                        shot_index=req.shot_index, trigger=_rejection,
+                                        rewrite=_rewrite, retry_outcome="noop")
+                    _verbose_write("[IMAGE-RETRY] 内容审核拒审但 prompt 无可改写项（不重试）")
+                else:
+                    _verbose_write(
+                        f"[IMAGE-RETRY] input_sensitive: original={req.prompt}; "
+                        f"revised={_rewrite['revised']}")
+                    payload["prompt"] = _rewrite["revised"]
                     try:
                         resp = _send(payload, active_refs=ref_paths)
                     except _PostLimit as exc:
                         last_error = str(exc)
+                        _emit_rewrite_event(provider="volcengine", model_id=model,
+                                            shot_index=req.shot_index, trigger=_rejection,
+                                            rewrite=_rewrite, retry_outcome="post_limit")
                         _verbose_write(f"  [镜头{req.shot_index}] [STOP] {last_error}")
                         break
                     except Exception as exc:
                         last_error = f"input-sensitive retry failed: {exc}"
+                        _emit_rewrite_event(provider="volcengine", model_id=model,
+                                            shot_index=req.shot_index, trigger=_rejection,
+                                            rewrite=_rewrite, retry_outcome="transport_error")
                         break
                     if resp.status_code != 200:
                         _record("transport_failed", status_code=resp.status_code)
-                        last_error = f"input-sensitive retry rejected [{resp.status_code}]: {resp.text}"
+                        _emit_rewrite_event(
+                            provider="volcengine", model_id=model,
+                            shot_index=req.shot_index, trigger=_rejection,
+                            rewrite=_rewrite, retry_outcome="rejected_again",
+                            original_error_ref=_rejection["body_sha256"])
+                        last_error = (
+                            f"input-sensitive retry rejected [{resp.status_code}]: "
+                            f"原始={_original_body[:200]}；重试={resp.text[:200]}")
                         break
+                    _emit_rewrite_event(provider="volcengine", model_id=model,
+                                        shot_index=req.shot_index, trigger=_rejection,
+                                        rewrite=_rewrite, retry_outcome="success")
 
             # ---- 200: 解析并下载 ----
             if resp.status_code == 200:

@@ -31,6 +31,8 @@ REQUEST_EVENTS = (
     "image_saved", "image_download_failed",
     "qc_http_attempt",
     "qc_passed", "qc_rejected", "qc_call_failed", "qc_not_run", "qc_stale",
+    # Phase B WS3：接口内容审核拒审后的受控改写与重试证据（图片/视频共用 schema）。
+    "content_safety_rewrite",
     "decision_ledger",
 )
 
@@ -169,8 +171,47 @@ def events_for(request_id: str, path: str | Path | None = None) -> list[dict]:
     return [e for e in read_events(path) if e.get("request_id") == request_id]
 
 
-def emit_decision_ledger(
+def emit_content_safety_rewrite(
     *,
+    provider: str = "",
+    model_id: str = "",
+    shot_index: int | None = None,
+    frame_desc: str = "",
+    trigger: dict | None = None,
+    rewrite: dict | None = None,
+    retry_outcome: str = "",
+    request_id: str = "",
+    step02b: bool = False,
+    context=None,
+    events_file: str | Path | None = None,
+    **extra,
+) -> None:
+    """记录一次「内容审核拒审 → 受控改写重试」证据（Phase B WS3，写失败不影响主流程）.
+
+    ``trigger`` 用 `shared.content_safety.classify_content_rejection` 的返回；
+    ``rewrite`` 用 `rewrite_prompt_for_content_retry` 的返回。两者只存摘要
+    （sha256/长度/命中标记），**绝不落 prompt 全文**。
+    """
+    fields = {
+        "provider": provider,
+        "model_id": model_id,
+        "shot_index": shot_index,
+        "frame_desc": frame_desc,
+        "trigger": trigger,
+        "rewrite": rewrite,
+        "retry_outcome": retry_outcome,
+    }
+    fields.update(extra)
+    if step02b:
+        emit_step02b("content_safety_rewrite", context=context,
+                     events_file=events_file, request_id=request_id,
+                     kind="content_safety", **fields)
+    else:
+        emit("content_safety_rewrite", request_id=request_id,
+             kind="content_safety", **fields)
+
+
+def emit_decision_ledger(    *,
     work_id: str = "",
     chapter_scope: str = "",
     script_revision: str = "",

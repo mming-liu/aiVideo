@@ -988,6 +988,26 @@ async def _submit_video_candidate(*, shot: dict, shot_dir: Path, video_path: Pat
                       http_status=exc.http_status, error=str(exc))
         if exc.classification == SUBMIT_RATE_LIMITED:
             eio.append_event(attempt, "submit_rate_limited", retry_after=exc.retry_after)
+        # Phase B WS3：内容审核拒审证据落盘（含 input_text/input_image/output_* 分类）。
+        # v1 不自动改写重提：视频一次确认=至多一个生成 POST 的不变式保持不变；
+        # 改写重试作为默认关闭的后续能力（需人工确认额外生成费用后开启）。
+        _content_rejection = (exc.fields or {}).get("content_rejection")
+        if _content_rejection:
+            try:
+                from shared.request_events import emit_content_safety_rewrite
+                emit_content_safety_rewrite(
+                    provider=prepared.provider, model_id=prepared.model_id,
+                    shot_index=idx, trigger=_content_rejection,
+                    rewrite={"changed": False, "skipped_reason":
+                             "video_retry_disabled_by_policy"},
+                    retry_outcome="not_retried_policy",
+                    step02b=True, context=candidate_context)
+                eio.append_event(attempt, "content_safety_rejection",
+                                 kind=_content_rejection.get("kind", ""),
+                                 code=_content_rejection.get("code", ""),
+                                 marker=_content_rejection.get("marker", ""))
+            except Exception:  # noqa: BLE001 - 记账失败不影响失败返回
+                pass
         if not production_output and (exc.http_status in (400, 422) or "content_policy" in str(exc).lower()):
             _record_content_policy_revision(attempt, prompt, str(exc), eio)
         # 结构化分类**必须落到失败记录上**：不带 code 会被批处理记成默认
