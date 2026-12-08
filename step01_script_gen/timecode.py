@@ -560,7 +560,13 @@ def _shot_content_duration(shot: dict, fps: float, shot_cap: float) -> float:
         declared = 0.0
     if not math.isfinite(declared) or declared < 0:
         declared = 0.0
-    required = max(motion, speech, declared, max_kf_t_sec(shot))
+    required = max(
+        motion,
+        speech,
+        declared,
+        max_kf_t_sec(shot),
+        max_speech_window_end_sec(shot),
+    )
     raw = max(required or NARRATION_FIXED_DURATION, MIN_SHOT_DURATION)
     duration = _align_frame_duration(raw, fps)
     # Nearest-frame rounding must not squeeze an authored event out of its
@@ -779,6 +785,46 @@ def max_kf_t_sec(shot: dict) -> float:
             continue
         if t > out:
             out = t
+    return out
+
+
+def max_speech_window_end_sec(shot: dict) -> float:
+    """该镜 `speech.windows[].end_sec` 的最大合法有限值（无有效窗口 → 0.0）.
+
+    合法发声窗（如含 0.5s 前置留白的 `[0.50, 12.90)`）与关键帧/闭合动作时段
+    同为容器下限；`end_sec > shot_cap` 时仍受 `shot_cap` 夹取并由发声契约门拒收。
+    """
+    if not isinstance(shot, dict):
+        return 0.0
+    speech = shot.get("speech")
+    if not isinstance(speech, dict):
+        return 0.0
+    windows = speech.get("windows")
+    if not isinstance(windows, list):
+        return 0.0
+    out = 0.0
+    for w in windows:
+        if not isinstance(w, dict):
+            continue
+        raw_end = w.get("end_sec")
+        raw_start = w.get("start_sec")
+        if isinstance(raw_end, bool) or raw_end is None:
+            continue
+        try:
+            end = float(raw_end)
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(end) or end <= 0:
+            continue
+        if raw_start is not None and not isinstance(raw_start, bool):
+            try:
+                start = float(raw_start)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(start) or start < 0 or end <= start:
+                continue
+        if end > out:
+            out = end
     return out
 
 
