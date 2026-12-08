@@ -77,15 +77,26 @@ def check_expected_persons(*, person_count: int | None, expected: int | None,
     return []
 
 
+#: 严重物理缺陷的**独立硬门类别**（2026-12-09 用户复核 P1）：
+#: 不能复用 `body_deformity`——该类别属诊断层，出口 `apply_issue_policy` 会把它
+#: 降回 warning，导致 QC_PHYSICAL_SEVERE_HARD=1 成为死开关。该类别只由本函数在
+#: 开关打开时产出，不会从视觉模型 JSON 直接进入。
+SEVERE_PHYSICAL_CATEGORY = "severe_physical_defect"
+
+
 def severe_physical_issue(description: str) -> QcIssue | None:
-    """按开关把「严重物理缺陷」描述提升为 critical；未命中/开关关返回 None."""
+    """按开关把「严重物理缺陷」描述提升为 critical；未命中/开关关返回 None.
+
+    产出独立硬门类别 :data:`SEVERE_PHYSICAL_CATEGORY`，因此能穿过出口
+    `apply_issue_policy`（诊断层降级只针对 DIAGNOSTIC_CATEGORIES）。
+    """
     if not physical_severe_hard_enabled():
         return None
     text = str(description or "")
     hit = next((p for p in SEVERE_PHYSICAL_PATTERNS if p in text), "")
     if not hit:
         return None
-    return QcIssue(category="body_deformity",
+    return QcIssue(category=SEVERE_PHYSICAL_CATEGORY,
                    description=f"严重物理缺陷（{hit}）：{text}",
                    severity="critical")
 
@@ -99,6 +110,7 @@ def hard_gate_categories() -> frozenset:
 __all__ = [
     "EMPTY_SCENE_HARD_ENV",
     "PHYSICAL_SEVERE_HARD_ENV",
+    "SEVERE_PHYSICAL_CATEGORY",
     "SEVERE_PHYSICAL_PATTERNS",
     "TIER_HARD",
     "check_expected_persons",

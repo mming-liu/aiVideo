@@ -151,6 +151,32 @@ from shared.image_qc_parts.gates import (  # noqa: F401
 # 发送边界（`begin_phase("vision_qc")` 登记逻辑调用、每次发送前记账 attempt）；
 # 静态接线断言直接指向该实现文件，facade 不保留可被误认为实现体的标记文本。
 
+def _semantic_issues_with_hard_gates(semantic_issues) -> list[QcIssue]:
+    """第 3 层语义 issue → 出口 issue（Phase B WS2 分层硬门，纯函数可测）.
+
+    - `text_watermark` / `style_drift`：保留 critical（硬门）；
+    - `body_deformity`：默认降 warning；`QC_PHYSICAL_SEVERE_HARD=1` 且描述命中
+      严重物理词族时，改产出独立类别 `severe_physical_defect` 的 critical
+      （**不能**复用 body_deformity，否则出口 apply_issue_policy 会降级——用户复核 P1）；
+    - 其余诊断类别：一律 warning。
+
+    出口仍统一走 :func:`apply_issue_policy`，本函数只负责把 L3 结果转成待收口的 issue。
+    """
+    out: list[QcIssue] = []
+    for issue in semantic_issues or ():
+        if getattr(issue, "category", "") == "body_deformity":
+            _severe = severe_physical_issue(getattr(issue, "description", ""))
+            if _severe is not None:
+                out.append(_severe)
+                continue
+        _sev = ("critical" if getattr(issue, "category", "") in
+                ("text_watermark", "style_drift") else "warning")
+        out.append(QcIssue(category=issue.category,
+                           description=f"[opencode] {issue.description}",
+                           severity=_sev))
+    return out
+
+
 # 便捷入口：给 vimax_bridge 用
 def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
                   characters: list | None = None, empty_scene: bool = False,
@@ -334,24 +360,13 @@ def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
         return QcResult(has_hallucination=False, issues=[], ok=False, raw_result="",
                         error=ark_error)
 
-    # 第 3 层：通用语义 QC 默认降级为 warning；仅 text_watermark（非剧情文字/水印）
-    # 与 style_drift（非真人画风的实拍真人漂移）保留 critical 硬门。
-    # Phase B WS2：严重物理缺陷可经 QC_PHYSICAL_SEVERE_HARD=1 提升为 critical
-    # （默认关；40 帧 sidecar 12 条 body_deformity 全 warning，缺金标准前不开）。
-    for issue in semantic_result.issues:
-        _sev = ("critical" if issue.category in ("text_watermark", "style_drift")
-                else "warning")
-        if issue.category == "body_deformity":
-            _severe = severe_physical_issue(issue.description)
-            if _severe is not None:
-                all_issues.append(_severe)
-                continue
-        all_issues.append(QcIssue(category=issue.category,
-                                  description=f"[opencode] {issue.description}",
-                                  severity=_sev))
+    # 第 3 层：语义 issue 先按分层策略转成出口 issue（严重物理缺陷开关在
+    # _semantic_issues_with_hard_gates 内生效，产出独立硬门类别）。
+    all_issues.extend(_semantic_issues_with_hard_gates(semantic_result.issues))
 
-    # 分层收口：只有 hard tier（extra_person/text_watermark/anchor_mismatch）保留
-    # critical 放行权；诊断层即使上游误给 critical 也在此降级并留审计标记。
+    # 分层收口：只有 hard tier（extra_person/text_watermark/anchor_mismatch/style_drift/
+    # severe_physical_defect）保留 critical 放行权；诊断层即使上游误给 critical
+    # 也在此降级并留审计标记。
     all_issues = apply_issue_policy(all_issues)
     has_critical = has_hard_critical(all_issues)
     has_hallucination = has_critical
