@@ -155,8 +155,19 @@ def classify_post_response(resp, *, provider: str = "") -> str:
         raise VideoSubmissionError(SUBMIT_UNKNOWN,
                                    f"{provider} 服务端 {status}（不知是否已建任务，禁止自行重发）: {body[:300]}",
                                    http_status=status)
+    _rejection = None
+    try:
+        from shared.content_safety import classify_content_rejection
+        _rejection = classify_content_rejection(status, body)
+    except Exception:  # noqa: BLE001 - 分类失败不影响原错误路径
+        _rejection = None
+    _reject_fields = {"raw_body": body}
+    if _rejection:
+        # Phase B WS3：结构化保留内容审核证据（改写重试默认关闭；此处只记账，
+        # 不改变「一 prepared 一 POST」不变式）。
+        _reject_fields["content_rejection"] = _rejection
     raise VideoSubmissionError(SUBMIT_REJECTED, f"{provider} 拒绝 [{status}]: {body[:300]}",
-                               http_status=status)
+                               http_status=status, **_reject_fields)
 
 
 def register(provider: str, cls: type[VideoGenerationService]) -> None:

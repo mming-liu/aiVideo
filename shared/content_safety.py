@@ -67,9 +67,11 @@ SENSITIVE_SUBSTITUTIONS = {
     # 「伤口」→「伤处」：让「心口伤处」可持续锚定，而非替换成无语义词
     "刺伤": "负伤", "伤口": "伤处", "伤口渗血": "伤处暗红",
     "皮肉破损": "衣衫碎裂", "砍断手臂": "剑影交错", "砍伤": "剑光过",
-    "刺入": "刺中", "桶入": "刺中", "扎入": "刺中",
-    "刺向": "掠向", "捅向": "掠向", "插向": "掠向", "扎向": "掠向",
-    "折断": "断裂", "扭断": "错位", "掐断": "停止",
+    # Phase B WS3（2026-12-08）：普通攻击方向/接触动词族（刺入/刺向/捅向/劈开/
+    # 斩断/砍断/折断…）从**先验**全表退场——它们不含体液/器官/结果名词，却让每个
+    # 普通动作镜头的 prompt 被改写、拉低画面质量；改为接口 400/422 拒审后的
+    # reactive 改写（见 INPUT_SENSITIVE_SOFTEN / rewrite_prompt_for_content_retry）。
+    # 保留「刺入心口/砍断手臂/砍伤/伤口」等**命中身体部位+结果**的高确定性组合。
     "斩首": "剑光过", "割喉": "剑影闪", "割开": "剑光掠过",
     # ============ 飞溅流淌特效 ============
     "喷血": "赤色飞散", "滴血": "赤色滴落",
@@ -95,8 +97,8 @@ SENSITIVE_SUBSTITUTIONS = {
     # ============ content_policy_fix 追加（仅合并无链式冲突、不与「刺入心口」等
     # 保留语义词冲突的安全词；「心口/胸口→身前」「刺→剑光」会破坏 style_prefix
     # 「刺入心口→刺中心口处」的保留语义设计，故不合并，交给 422 后验兜底处理）============
-    "刺客": "神秘人", "刺穿": "剑光掠过", "刺进": "剑光掠过",
-    "剁": "斩", "劈开": "斩裂", "斩断": "剑影交错", "砍断": "剑影交错",
+    "刺客": "神秘人",
+    # 普通器械动作动词已按 Phase B WS3 退场（转 INPUT_SENSITIVE_SOFTEN，仅拒审后改写）。
     "交缠": "对立", "缠绵": "对立", "胴体": "身形",
     "勾引": "示意", "诱惑": "示意", "挑逗": "示意",
     "呻吟": "低吟", "喘息": "呼吸",
@@ -148,6 +150,7 @@ def sanitize(text: str) -> str:
 # 「暗红」+「血迹→暗红痕迹」=「暗红暗红痕迹」这类立即重复的双字词统一折叠。
 # 合法叠词（汉语正常重叠形式：慢慢/层层/粼粼…）白名单不折叠。
 # ========================================================================
+import hashlib as _hashlib
 import re as _re
 
 _LEGIT_REDUP = frozenset((
@@ -357,10 +360,129 @@ INPUT_SENSITIVE_SOFTEN = {
     "刺中": "指向",
     "捅入": "指向",
     "扎入": "指向",
+    # Phase B WS3：先验全表退场的普通器械动作动词，改在这里做**拒审后**改写。
+    # 判据同上：只改动作方向/接触，不删人物、道具、场景与因果。
+    "刺穿": "掠过",
+    "刺进": "指向",
+    "桶入": "指向",
+    "捅向": "指向",
+    "插向": "指向",
+    "扎向": "指向",
+    "剁": "挥下",
+    "劈开": "劈落",
+    "斩断": "分开",
+    "砍断": "分开",
+    "折断": "弯曲",
+    "扭断": "错位",
+    "掐断": "松手",
     "高举过顶": "举起",
     "从背后": "在身后侧",
     "背后刺": "身后指向",
 }
+
+# ========================================================================
+# 接口拒审分类与 reactive 改写（Phase B WS3，2026-12-08）
+# ========================================================================
+#: 内容审核类拒审的 HTTP 状态（只有明确拒绝且未建任务才允许改写重试）。
+CONTENT_REJECTION_STATUSES = frozenset({400, 422})
+
+#: 按 body 匹配的拒审标记（小写）。顺序=优先级，先命中先返回。
+_CONTENT_REJECTION_MARKERS = (
+    # 输入文本敏感：唯一允许「改写 prompt 后重试 1 次」的类型。
+    (("inputtextsensitivecontentdetected", "inputtextsensitive"), "input_text"),
+    # 输入图片敏感（含真人隐私 PrivacyInformation）：改写文本无效，不能重试。
+    (("inputimagesensitivecontentdetected", "inputimagesensitive", "privacyinformation"), "input_image"),
+    # 输出侧敏感：保留既有 soft-skip（换模型）语义，不改写文本。
+    (("outputimagesensitivecontentdetected",), "output_image"),
+    (("outputtextsensitivecontentdetected",), "output_text"),
+    # 平台内容策略类（无具体敏感标记）：保守归 content_policy，不做文本改写重试。
+    (("content_policy", "datainspectionfailed"), "content_policy"),
+)
+
+
+def _body_error_code(body: str) -> str:
+    """尽力从错误 body 提取结构化 code（方舟/火山/OpenAI 兼容格式），失败返回空串."""
+    text = str(body or "").strip()
+    if not text:
+        return ""
+    try:
+        import json as _json
+        data = _json.loads(text)
+        if isinstance(data, dict):
+            err = data.get("error") if isinstance(data.get("error"), dict) else data
+            for key in ("code", "Code", "type"):
+                value = err.get(key)
+                if isinstance(value, str) and value.strip():
+                    return value.strip()
+    except Exception:  # noqa: BLE001 - 证据提取失败不影响判定
+        return ""
+    return ""
+
+
+def classify_content_rejection(status_code: int | None, body: str) -> dict | None:
+    """把一次 HTTP 响应归类为「内容审核拒审」（纯函数，单一判定入口）.
+
+    返回 ``None`` 表示不是内容审核拒审（429/403/5xx/参数错误/网络异常等一律
+    None，调用方保持原语义）。命中返回::
+
+        {"kind": "input_text"|"input_image"|"output_image"|"output_text"|"content_policy",
+         "status": 400/422, "marker": 命中标记, "code": 提取到的错误码,
+         "body_sha256": ..., "body_excerpt": 前 300 字}
+
+    只有 ``input_text`` 允许「改写 prompt 后重试 1 次」；``input_image``（真人隐私等）
+    改写文本无效，``output_*`` 维持既有 soft-skip/换模型语义。
+    """
+    try:
+        status = int(status_code)
+    except (TypeError, ValueError):
+        return None
+    if status not in CONTENT_REJECTION_STATUSES:
+        return None
+    text = str(body or "")
+    low = text.lower()
+    for markers, kind in _CONTENT_REJECTION_MARKERS:
+        for marker in markers:
+            if marker in low:
+                return {
+                    "kind": kind,
+                    "status": status,
+                    "marker": marker,
+                    "code": _body_error_code(text),
+                    "body_sha256": _hashlib.sha256(text.encode("utf-8")).hexdigest(),
+                    "body_excerpt": text[:300],
+                }
+    return None
+
+
+def rewrite_prompt_for_content_retry(prompt: str) -> dict:
+    """拒审后单次改写（纯函数，不发请求）：sanitize → soften_input_text.
+
+    返回::
+
+        {"changed": bool, "revised": 改写后文本（未变时为空串）,
+         "rule_stages": ["sanitize", "soften_input_text"], "terms_hint": [...],
+         "chars_before": n, "chars_after": m,
+         "prompt_sha256_before": ..., "prompt_sha256_after": ...}
+
+    仅用于 ``classify_content_rejection(...)["kind"] == "input_text"`` 的 400/422；
+    调用方最多重试 1 次，改写无变化时不得发第二枪。
+    """
+    original = str(prompt or "")
+    revised = input_sensitive_retry_prompt(original)
+    changed = bool(revised) and revised != original
+    final = revised if changed else original
+    terms = sorted({term for term in INPUT_SENSITIVE_SOFTEN if term in original},
+                   key=len, reverse=True)
+    return {
+        "changed": changed,
+        "revised": revised if changed else "",
+        "rule_stages": ["sanitize", "soften_input_text"],
+        "terms_hint": terms[:8],
+        "chars_before": len(original),
+        "chars_after": len(final),
+        "prompt_sha256_before": _hashlib.sha256(original.encode("utf-8")).hexdigest(),
+        "prompt_sha256_after": _hashlib.sha256(final.encode("utf-8")).hexdigest(),
+    }
 
 # 「抵近X」的 X 宾语捕获：2-4 个汉字（人名/身体部位/物体皆可）且后随标点/
 # 空白/串尾。首位排除助词（的了着过向至到），「抵近了杨旭」不命中——落回

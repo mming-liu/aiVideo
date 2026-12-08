@@ -40,6 +40,7 @@ NON_RETRYABLE_STATUS = frozenset({400, 401, 403, 404, 405, 409, 422})
 _CONTENT_REJECT_MARKERS = (
     "outputimagesensitivecontentdetected",
     "inputimagesensitivecontentdetected",
+    "inputtextsensitivecontentdetected",
     "datainspectionfailed",
     "sensitivecontent",
     "content_policy",
