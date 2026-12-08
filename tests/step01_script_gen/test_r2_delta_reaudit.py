@@ -298,6 +298,7 @@ class TestVerifyOnlyMonotonicConvergence:
         )
         assert "VERIFICATION_ONLY" in prompt
         assert "PROP_CONTINUITY" in prompt
+        assert "model_audit_PROP_CONTINUITY" not in prompt
         assert "斜插一枝步摇" in prompt
         assert "本轮改动镜头（changed_shots）完整内容" in prompt
         # changed_shots 只有镜 8 给完整 frame_layouts JSON，邻镜 7/9 只给单行摘要
@@ -605,4 +606,73 @@ class TestVerifyOnlyMonotonicConvergence:
             "count": 2,
             "codes": ["FF_RESULT_LEAK", "SPATIAL_CONTINUITY_CONFLICT"],
         }
+
+    def test_verify_only_parser_strips_double_prefix_and_preserves_message_fallback(self, monkeypatch):
+        """模型在 verify_only 下若回写 model_audit_ 前缀或只写 message，解析器不产生双前缀也不吞掉建议."""
+        from types import SimpleNamespace
+        import step01_script_gen.audit as au
+
+        payload = {
+            "issues": [
+                {
+                    "code": "model_audit_DEAD_CHARACTER_ON_SCREEN",
+                    "severity": "blocking",
+                    "shot_id": "18",
+                    "frame_id": "",
+                    "entity_id": "杨旭",
+                    "field_path": "prompt",
+                    "evidence": "素白色轻袍的杨旭仰靠车壁",
+                    "message": "杨旭在第8镜已死，本镜不得作为活人倚靠；请将正文与布局改作尸体状态或置为 on_screen=false。",
+                    "repair_targets": [{"shot_id": "18", "field_path": "prompt"}],
+                },
+                {
+                    "code": "model_audit_model_audit_PROP_CONTINUITY",
+                    "severity": "blocking",
+                    "shot_id": "18",
+                    "frame_id": "ff",
+                    "entity_id": "张十三",
+                    "field_path": "ff_desc",
+                    "evidence": "长刀",
+                    "impact": "道具未连续",
+                    "minimal_fix": "保留长刀",
+                    "repair_targets": [{"shot_id": "18", "field_path": "ff_desc"}],
+                },
+            ]
+        }
+
+        seen_reqs = []
+
+        class _FakeService:
+            def generate(self, req):
+                seen_reqs.append(req)
+                return SimpleNamespace(
+                    success=True,
+                    text=json.dumps(payload, ensure_ascii=False),
+                    error="",
+                    truncated=False,
+                    usage={"output_tokens": 120},
+                )
+
+        monkeypatch.setattr(au, "create_service", lambda *a, **k: _FakeService())
+        sc = {"shots": [{"index": 18, "duration_sec": 5.0}]}
+        res = au.run_same_model_audit_with_status(
+            "原文", {}, sc,
+            model="m",
+            verify_only=True,
+            changed_shots={"18"},
+            pending_issues=[{"code": "model_audit_DEAD_CHARACTER_ON_SCREEN", "shot_id": "18"}],
+        )
+        assert res.status == "ok"
+        assert len(seen_reqs) == 1
+        assert "model_audit_DEAD_CHARACTER_ON_SCREEN" not in seen_reqs[0].user_prompt
+        assert "DEAD_CHARACTER_ON_SCREEN" in seen_reqs[0].user_prompt
+        assert "不要用 `message` 代替 `impact` 与 `minimal_fix`" in seen_reqs[0].system_prompt
+        assert len(res.issues) == 2
+        i0, i1 = res.issues
+        assert i0.code == "model_audit_DEAD_CHARACTER_ON_SCREEN"
+        assert "杨旭在第8镜已死" in i0.message
+        assert i0.message != "；建议："
+        assert i1.code == "model_audit_PROP_CONTINUITY"
+        assert i1.message == "道具未连续；建议：保留长刀"
+
 

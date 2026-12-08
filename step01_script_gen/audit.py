@@ -164,7 +164,7 @@ _VERIFY_ONLY_AUDIT_SYSTEM = """你是分镜验修审核员（VERIFICATION_ONLY �
 1. 对照 `# 本轮待核销阻塞清单（pending_issues）` 逐条判定是否已真正解决：只有原问题**仍未解决**时才继续输出；已解决的条目不要再输出；
 2. 仅当本次对 `changed_shots` 的修改**直接引入了 Tier-1 致命穿帮**（DEAD_CHARACTER_PRESENT / DEAD_CHARACTER_ON_SCREEN / CHARACTER_IDENTITY_CONFLICT / SUBJECT_DISAPPEAR / SUBJECT_MISSING_FROM_LAYOUT / FACT_MISSING / DURATION_OVER_LIMIT / PROP_CONTINUITY / PROMPT_INCOMPLETE / FRAME_LAYOUT_MISSING）时，才报告新条目。
 **严禁**对未改动镜头（含相邻只读摘要镜）翻案，**严禁**把旧 warning/advisory 升级为 blocking，**严禁**新挑任何 Tier-2 措辞、节奏或时序微瑕。若 `pending_issues` 已全部解决且改动镜头未引入新 Tier-1 致命穿帮，直接返回 {"issues": []}。
-证据字段契约同前：evidence 只保留 field_path 内逐字连续片段，shot_id 填裸数字（如 "5"，钩子填 "0"），并给出合法的成对 `repair_targets`。
+输出字段契约：每条 issue 必填 `code`（不带 `model_audit_` 前缀的裸大写码，如 `DEAD_CHARACTER_ON_SCREEN`）、`severity`、`shot_id`（裸数字字符串，钩子填 `"0"`）、`frame_id`、`entity_id`、`field_path`、`evidence`（只保留 `field_path` 内逐字连续片段）、`impact`、`minimal_fix`、`repair_targets`（成对 `{shot_id, field_path}` 列表）；不要用 `message` 代替 `impact` 与 `minimal_fix`。
 """
 
 
@@ -578,13 +578,21 @@ def _summarize_neighbor_shot(shot: dict) -> str:
     )
 
 
+def _strip_model_audit_prefix(raw: object) -> str:
+    """剥离重复的 `model_audit_` 前缀，避免回流或二次拼接产生双重前缀."""
+    code = str(raw or "").strip()
+    while code.lower().startswith("model_audit_"):
+        code = code[len("model_audit_"):]
+    return code
+
+
 def _compact_pending_issues(pending_issues: "list | None") -> list[dict]:
     out: list[dict] = []
     for p in (pending_issues or ()):
         if not isinstance(p, dict):
             continue
         out.append({
-            "code": str(p.get("code") or ""),
+            "code": _strip_model_audit_prefix(p.get("code")),
             "shot_id": str(p.get("shot_id") if p.get("shot_id") is not None else ""),
             "frame_id": str(p.get("frame_id") or ""),
             "entity_id": str(p.get("entity_id") or ""),
@@ -1624,10 +1632,18 @@ def run_same_model_audit_with_status(
             severity = "advisory"
         _sid = d.get("shot_id")
         shot_id = str(_sid).strip() if _sid is not None and str(_sid).strip() else None
+        _bare_code = _strip_model_audit_prefix(d.get("code"))
+        _impact_raw = d.get("impact")
+        _fix_raw = d.get("minimal_fix")
+        _raw_msg = str(d.get("message") or "").strip()
+        if str(_impact_raw or "").strip() or str(_fix_raw or "").strip() or not _raw_msg:
+            _issue_msg = f"{_impact_raw or ''}；建议：{_fix_raw or ''}"
+        else:
+            _issue_msg = _raw_msg
         out.append(Issue(
-            code=f"model_audit_{d.get('code') or 'issue'}",
+            code=f"model_audit_{_bare_code or 'issue'}",
             severity=severity,
-            message=f"{d.get('impact') or ''}；建议：{d.get('minimal_fix') or ''}",
+            message=_issue_msg,
             shot_id=shot_id,
             frame_id=str(d.get("frame_id") or ""),
             entity_id=str(d.get("entity_id") or ""),
