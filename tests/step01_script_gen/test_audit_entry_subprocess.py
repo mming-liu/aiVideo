@@ -81,7 +81,7 @@ def _log(endpoint, params):
 def _text():
     if _MODE == "blocking":
         return json.dumps({"issues": [{
-            "shot_id": "shot_1", "severity": "blocking", "code": "stub_block",
+            "shot_id": "shot_1", "severity": "blocking", "code": "SUBJECT_DISAPPEAR",
             "message": "stub blocking", "evidence": "stub"}]})
     if _MODE == "garbage":
         return "not a json audit response"

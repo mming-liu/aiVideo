@@ -845,6 +845,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     _prev_full_audit: "dict | None" = None
     _prev_full_script: "dict | None" = None
     _prev_full_focus: list = []
+    # 2026-12-08：Round 0 冻结的待核销 Tier-1 阻塞清单（Round 1+ 走 verify_only=True）
+    _pending_audit_issues: list[dict] = []
     # T2（2026-11-18）：strict 预审门的「healed」修复稿由**调用方显式决定**是否
     # 消费。这里只允许每轮提交消费一次，避免自愈→送审→又自愈的循环。
     _pre_audit_heal_used = False
@@ -853,8 +855,33 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         _mrt._timing_mark("commit_quality", status=quality.get("status"))
         _q_blocking = _mfa._quality_blocking_records(quality)
         _audit_focus_now = _mfa._final_audit_focus(script, quality)
+        _verify_only_now = False
+        _changed_shots_now: "set | None" = None
+        _delta_scope: "set | None" = None
+        _pending_for_audit: "list | None" = None
+        if (_attempt > 0 and _prev_full_audit is not None
+                and isinstance(_prev_full_script, dict)):
+            _changed_shots_now = _mfa._changed_shot_ids(script, _prev_full_script)
+            _hook_chg = (
+                _mfa._shot_semantic_digest(script.get("hook") or {})
+                != _mfa._shot_semantic_digest(_prev_full_script.get("hook") or {})
+            )
+            if _hook_chg:
+                _changed_shots_now.add("hook")
+            _delta_scope = _delta_reaudit_scope(script, _prev_full_script)
+            if _changed_shots_now:
+                _verify_only_now = True
+                _pending_for_audit = [
+                    p for p in _pending_audit_issues
+                    if not _mfa._all_issue_shot_ids(p)
+                    or (_mfa._all_issue_shot_ids(p) & _changed_shots_now)
+                ]
         _audit_identity = _mfa._final_audit_identity(
-            script, novel_text, plan, _audit_focus_now, audit_model, run_id)
+            script, novel_text, plan, _audit_focus_now, audit_model, run_id,
+            delta_scope=_delta_scope,
+            verify_only=_verify_only_now,
+            changed_shots=(_changed_shots_now if _verify_only_now else None),
+            pending_issues=_pending_for_audit)
         _reuse_source = ""
         audit = _audit_memo.get(_audit_identity)
         if audit is not None:
@@ -868,7 +895,11 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     script, novel_text, plan, audit_model),
                 # M2.3：同稿同契约、仅定向项不同时把失配点精确归到 audit_focus
                 expected_identity_without_focus=_mfa._final_audit_identity(
-                    script, novel_text, plan, [], audit_model, run_id))
+                    script, novel_text, plan, [], audit_model, run_id,
+                    delta_scope=_delta_scope,
+                    verify_only=_verify_only_now,
+                    changed_shots=(_changed_shots_now if _verify_only_now else None),
+                    pending_issues=_pending_for_audit))
             _audit_reused = audit is not None
             if _audit_reused:
                 _reuse_source = "disk"
@@ -876,11 +907,11 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     "[COMMIT] 复用已有 final audit（revision + 规则指纹 + scope 全同且为 ok）"
                 )
             else:
-                # R2（2026-12-06）：增量终审决策（memo/disk 都未命中才走到这里）。
-                # `_delta_reaudit_scope`：空集 = 零改动零 LLM 复用；非空 = 增量
-                # 送审 delta；None = 回退全章（hook 变化 / 面过大）。
-                _delta_scope = _delta_reaudit_scope(script, _prev_full_script)
-                _delta_prev = (_prev_full_audit if _delta_scope else None)
+                # R2 + verify_only：Round 0 开放初审；Round 1+ 若零改动直接复用，
+                # 否则按 verify_only=True 窄化验修（仅核销 pending_issues + 改动镜 Tier-1）。
+                _delta_prev = (
+                    _prev_full_audit if (_delta_scope or _verify_only_now) else None
+                )
                 if _delta_scope is not None and not _delta_scope \
                         and _prev_full_audit is not None \
                         and sorted(_audit_focus_now or []) == sorted(_prev_full_focus):
@@ -900,7 +931,10 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                         audit = _mfa._run_final_semantic_audit(
                             script, novel_text, plan, model=audit_model,
                             focus=_audit_focus_now, run_id=run_id,
-                            delta_scope=_delta_scope, prev_audit=_delta_prev)
+                            delta_scope=_delta_scope, prev_audit=_delta_prev,
+                            verify_only=_verify_only_now,
+                            changed_shots=_changed_shots_now,
+                            pending_issues=_pending_for_audit)
                 # T2（2026-11-18）：strict 预审门报告 `healed` 时，修复稿只是
                 # **建议**——由这里显式决定是否消费到本轮内存稿。消费后必须重算
                 # 质量门/定向项/审计身份再送审，避免拿旧身份复用或错配 CP3。
@@ -982,6 +1016,10 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             _mrt._logger.warn(f"[COMMIT] x {summary['detail']}（调用失败 != 0 issue，直接 BLOCK）")
             break
         audit_ok = True
+        if _prev_full_audit is None and isinstance(audit, dict):
+            _prev_full_audit = audit
+            _prev_full_script = copy.deepcopy(script)
+            _prev_full_focus = list(_audit_focus_now or [])
         # M2.3 / CP3（2026-11-16）：**首轮审计完成**——阶段边界即落盘（含复用轮）。
         # 只记首轮：后续轮次由 CP4（修复轮）承担，避免同一份稿反复写大文件。
         if _attempt == 0:
@@ -1024,6 +1062,9 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     "[COMMIT] 本轮 %d 条审计项落在未改动镜头（增量作用域），已降级为 warning"
                     % _delta_downgraded)
         blocking = _mfa._audit_blocking_records(audit) + _q_blocking
+        _pending_audit_issues = [
+            copy.deepcopy(rec) for rec in _mfa._audit_blocking_records(audit)
+        ]
         # 2026-11-14 S06 G1（批准，仅阻塞级）+ P1/G1（完整裁决）+ A2（2026-12-04）：
         # **上一轮 blocking 本轮不再报出 ≠ 已修复**——必须有确定性关闭依据。
         # 证据是自由文本、从未字面出现在稿件里时 `_audit_issue_resolved` 返回 True
@@ -1281,6 +1322,11 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         # **当前稿**复核后并回本轮修复输入：路径仍真实存在 → 正常定向修复；路径已
         # 失效 → 不注入（交给 G1 终局，不制造新的不可修目标）。
         _repair_audit_issues = _mfa._audit_payload_to_issues(audit)
+        # 2026-12-08 加分项：仅当存在 Tier-1 / 确定性 blocking 需要修镜时，
+        # 把同镜 Tier-2 advisory 作为附带参考喂给修复轮顺手改掉；绝不独立触发修镜。
+        _same_shot_advisories = _mfa._blocking_shot_advisories(audit, blocking)
+        if _same_shot_advisories:
+            _repair_audit_issues = _repair_audit_issues + _same_shot_advisories
         if _g1_unclosed:
             from step01_script_gen.repair_fields import validate_repair_targets as _vrt
             _g1_inject: list = []

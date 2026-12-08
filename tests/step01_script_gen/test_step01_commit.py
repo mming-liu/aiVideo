@@ -246,7 +246,7 @@ def test_quality_pass_but_audit_blocking_is_block(chapter, monkeypatch):
     import step01_script_gen.main as m
     from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
 
-    blocking = [{"code": "model_audit_issue", "shot_id": "1", "frame_id": "lf",
+    blocking = [{"code": "model_audit_CHARACTER_IDENTITY_CONFLICT", "shot_id": "1", "frame_id": "lf",
                  "entity_id": "群演", "field_path": "frame_layouts.lf",
                  "evidence": "老农已走远", "message": "在场矛盾"}]
     _fake_audit(monkeypatch, lambda s, n: _audit_payload(
@@ -318,7 +318,7 @@ def test_blocking_repair_loops_are_bounded(chapter, monkeypatch):
 
     monkeypatch.setattr(m, "_repair_shot_warnings", fake_repair)
     calls = _fake_audit(monkeypatch, lambda s, n: _audit_payload(
-        s, issues=[{"code": "model_audit_x", "shot_id": "1",
+        s, issues=[{"code": "model_audit_PROMPT_INCOMPLETE", "shot_id": "1",
                     "severity": "visual_risk", "message": "m",
                     "field_path": "prompt",
                     # v6.119：blocking 审计条目必须给可执行的定向修复目标，
@@ -412,7 +412,7 @@ def test_non_executable_repair_targets_degrade_to_warning_not_early_block(
 
     monkeypatch.setattr(m, "_logger", _Log())
     calls = _fake_audit(monkeypatch, lambda s, n: _audit_payload(
-        s, issues=[{"code": "model_audit_x", "shot_id": "1",
+        s, issues=[{"code": "model_audit_PROMPT_INCOMPLETE", "shot_id": "1",
                     "severity": "visual_risk", "message": "m",
                     "field_path": "prompt", "repair_targets": []}],
         scope=m.STEP01_AUDIT_SCOPE, fingerprint=RULE_SOURCE_FINGERPRINT))
@@ -446,7 +446,7 @@ def test_oversize_group_blocks_without_burning_a_repair_round(chapter, monkeypat
 
     monkeypatch.setattr(m, "_repair_shot_warnings", fake_repair)
     calls = _fake_audit(monkeypatch, lambda s, n: _audit_payload(
-        s, issues=[{"code": "model_audit_x", "shot_id": "1",
+        s, issues=[{"code": "model_audit_PROMPT_INCOMPLETE", "shot_id": "1",
                     "severity": "visual_risk", "message": "m",
                     "field_path": "prompt",
                     "repair_targets": [{"shot_id": "1", "field_path": "prompt"}]}],
@@ -488,7 +488,7 @@ def test_zero_improvement_repair_stops_immediately(chapter, monkeypatch):
     from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
 
     calls = _fake_audit(monkeypatch, lambda s, n: _audit_payload(
-        s, issues=[{"code": "model_audit_x", "shot_id": "1",
+        s, issues=[{"code": "model_audit_PROMPT_INCOMPLETE", "shot_id": "1",
                     "severity": "visual_risk", "message": "m",
                     "field_path": "prompt",
                     # v6.119：blocking 审计条目必须给可执行的定向修复目标，
@@ -513,7 +513,7 @@ def test_repair_call_failure_is_not_reported_as_no_progress(chapter, monkeypatch
     from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
 
     _fake_audit(monkeypatch, lambda s, n: _audit_payload(
-        s, issues=[{"code": "model_audit_x", "shot_id": "1",
+        s, issues=[{"code": "model_audit_PROMPT_INCOMPLETE", "shot_id": "1",
                     "severity": "visual_risk", "message": "m",
                     "field_path": "prompt",
                     "repair_targets": [{"shot_id": "1", "field_path": "prompt"}]}],
@@ -584,7 +584,7 @@ def test_unusable_patch_response_is_not_reported_as_no_progress(chapter, monkeyp
     from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
 
     _fake_audit(monkeypatch, lambda s, n: _audit_payload(
-        s, issues=[{"code": "model_audit_x", "shot_id": "1",
+        s, issues=[{"code": "model_audit_PROMPT_INCOMPLETE", "shot_id": "1",
                     "severity": "visual_risk", "message": "m",
                     "field_path": "prompt",
                     "repair_targets": [{"shot_id": "1", "field_path": "prompt"}]}],
@@ -617,7 +617,7 @@ def test_call_failure_outranks_unusable_patch(chapter, monkeypatch):
     from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
 
     _fake_audit(monkeypatch, lambda s, n: _audit_payload(
-        s, issues=[{"code": "model_audit_x", "shot_id": "1",
+        s, issues=[{"code": "model_audit_PROMPT_INCOMPLETE", "shot_id": "1",
                     "severity": "visual_risk", "message": "m",
                     "field_path": "prompt",
                     "repair_targets": [{"shot_id": "1", "field_path": "prompt"}]}],
@@ -666,7 +666,7 @@ def test_shot_id_notation_alias_does_not_trip_the_contract_gate(chapter, monkeyp
 
     monkeypatch.setattr(m, "_logger", _Log())
     _fake_audit(monkeypatch, lambda s, n: _audit_payload(
-        s, issues=[{"code": "model_audit_x", "shot_id": "shot1",
+        s, issues=[{"code": "model_audit_PROMPT_INCOMPLETE", "shot_id": "shot1",
                     "severity": "visual_risk", "message": "m",
                     "field_path": "prompt",
                     "repair_targets": [{"shot_id": "shot1",
@@ -945,7 +945,7 @@ def test_blocked_audit_sidecar_is_reused_instead_of_rerolling(chapter, monkeypat
     script = _script(3)
     payload = _audit_payload(script, scope=m.STEP01_AUDIT_SCOPE,
                              fingerprint=m.RULE_SOURCE_FINGERPRINT,
-                             issues=[{"code": "model_audit_issue", "shot_id": "2",
+                             issues=[{"code": "model_audit_CHARACTER_IDENTITY_CONFLICT", "shot_id": "2",
                                       "frame_id": "ff", "field_path": "ff_desc"}])
     atomic_dump_json(chapter / "step01_audit.blocked.json", payload,
                      ensure_ascii=False, indent=2)
@@ -1009,7 +1009,7 @@ def test_commit_records_every_audit_round_in_the_ledger(chapter, monkeypatch):
     import step01_script_gen.main as m
     from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
 
-    blocking = [{"code": "model_audit_issue", "shot_id": "2", "frame_id": "ff",
+    blocking = [{"code": "model_audit_CHARACTER_IDENTITY_CONFLICT", "shot_id": "2", "frame_id": "ff",
                  "message": "首帧状态与动作冲突", "field_path": "ff_desc",
                  "evidence": "已倒地"}]
     _fake_audit(monkeypatch, lambda s, n: _audit_payload(
@@ -1081,7 +1081,7 @@ def test_block_records_both_entry_and_repaired_revision(chapter, monkeypatch):
     import step01_script_gen.main as m
     from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
 
-    blocking = [{"code": "model_audit_issue", "shot_id": "1", "frame_id": "lf",
+    blocking = [{"code": "model_audit_CHARACTER_IDENTITY_CONFLICT", "shot_id": "1", "frame_id": "lf",
                  "entity_id": "群演", "field_path": "frame_layouts.lf",
                  "evidence": "老农已走远", "message": "在场矛盾"}]
     _fake_audit(monkeypatch, lambda s, n: _audit_payload(
@@ -1165,7 +1165,7 @@ def test_selection_ledger_covers_the_snapshot_identity_boundary(chapter, monkeyp
         "夹具没复现「大纲覆盖改 revision」这一步（都等于 %s）" % _old_rev[:12])
 
     # ③ 提交点 BLOCK（审计报 blocking + 修复轮改出一版 → 三个身份互不相同）
-    blocking = [{"code": "model_audit_issue", "shot_id": "1", "frame_id": "lf",
+    blocking = [{"code": "model_audit_CHARACTER_IDENTITY_CONFLICT", "shot_id": "1", "frame_id": "lf",
                  "entity_id": "群演", "field_path": "frame_layouts.lf",
                  "evidence": "老农已走远", "message": "在场矛盾"}]
     _fake_audit(monkeypatch, lambda s, n: _audit_payload(
@@ -1338,7 +1338,7 @@ def test_repair_that_breaks_the_contract_is_not_adopted(chapter, monkeypatch):
 
     monkeypatch.setattr(m, "_repair_shot_warnings", fake_repair)
     calls = _fake_audit(monkeypatch, lambda s, n: _audit_payload(
-        s, issues=[{"code": "model_audit_x", "shot_id": "1",
+        s, issues=[{"code": "model_audit_PROMPT_INCOMPLETE", "shot_id": "1",
                     "severity": "visual_risk", "message": "m",
                     "field_path": "prompt",
                     "repair_targets": [{"shot_id": "1", "field_path": "prompt"}]}],
@@ -1458,7 +1458,7 @@ def test_repair_finalize_error_keeps_baseline(chapter, monkeypatch):
 
     monkeypatch.setattr(m, "_repair_shot_warnings", fake_repair)
     calls = _fake_audit(monkeypatch, lambda s, n: _audit_payload(
-        s, issues=[{"code": "model_audit_x", "shot_id": "2",
+        s, issues=[{"code": "model_audit_PROMPT_INCOMPLETE", "shot_id": "2",
                     "severity": "visual_risk", "message": "m",
                     "field_path": "prompt",
                     "repair_targets": [{"shot_id": "2", "field_path": "prompt"}]}],

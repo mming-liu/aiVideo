@@ -733,7 +733,10 @@ def _final_audit_identity(script: dict, novel_text: str, plan: "dict | None",
                           focus: "list | None", model: "str | None",
                           run_id: str, *,
                           delta_scope: "set | None" = None,
-                          reasoning_effort: "str | None" = None) -> str:
+                          reasoning_effort: "str | None" = None,
+                          verify_only: bool = False,
+                          changed_shots: "set | None" = None,
+                          pending_issues: "list | None" = None) -> str:
     """本次即将发出的审计请求的身份（见 `audit.final_audit_request_identity`）."""
     from step01_script_gen.audit import final_audit_request_identity
 
@@ -741,7 +744,10 @@ def _final_audit_identity(script: dict, novel_text: str, plan: "dict | None",
         novel_text, plan, script, audit_focus=focus,
         metadata=_final_audit_metadata(script, run_id=run_id), model=model,
         audit_shot_indices=(set(delta_scope) if delta_scope else None),
-        reasoning_effort=reasoning_effort)
+        reasoning_effort=reasoning_effort,
+        verify_only=bool(verify_only),
+        changed_shots=(set(changed_shots) if changed_shots else None),
+        pending_issues=pending_issues)
 
 
 def _final_audit_source_identity(script: dict, novel_text: str, plan: "dict | None",
@@ -801,47 +807,64 @@ def _is_int(value) -> bool:
         return False
 
 
-#: R3 两级门禁（2026-12-06）：模型自报 `blocking` 但属**纯措辞/占位瑕疵**的
-#: 族名 → 降为 `warning`（advisory 落盘进人工审核，不再连坐整章 BLOCK）.
+#: 语义终审两级门禁（2026-12-08）：**Tier-1 致命穿帮白名单**。
 #:
-#: 入表门槛（保守划界，宁缺勿滥）：
-#:   · 该族的全部缺陷都不满足 Tier 1（下游崩溃 / 硬契约 / 严重剧情穿帮）；
-#:   · 有实跑台账佐证该族条目从未构成真穿帮（TEXT_GRAMMAR_ERROR）；
-#:   · 或缺陷本身按定义就是措辞类（PERFORMANCE_PLACEHOLDER 表演占位词）。
-#:
-#: **刻意不入表**的近邻族（曾考虑，否决）：
-#:   · `STATE_CHAIN_CONFLICT`——实跑台账里它是尸位矛盾/成对状态翻转的载体
-#:     （第 1 章：「已入水消失」vs 布局仍在船舷刺人），Tier 1 边界模糊，
-#:     自动区分「非致命措辞」无可靠判据 → 等 stage3 人工审核流程落地再放宽；
-#:   · `RESULT_ACTION_MISSING`——缺结果态动作可能是尸体消失的另一种表述；
-#:   · `SUBJECT_MISSING` / `MISSING_LAYOUT_SUBJECT` / 静止主体蒸发类——明确 Tier 1。
-#:
-#: 降级只改 `severity`（message/evidence/repair_targets 原样保留），
-#: `payload["tier2_downgrades"]` 留诊断字段（审计台账可查，不参与提交门契约）。
-_TIER2_ADVISORY_CODES = frozenset({
-    "TEXT_GRAMMAR_ERROR",
-    "PERFORMANCE_PLACEHOLDER",
+#: 只有直接破坏身份/生存/在场实体/核心剧情事实/时限或导致下游缺失/崩溃的
+#: 族才保留 blocking；其余主观微瑕或时序/措辞类（如 `FF_RESULT_LEAK`、
+#: `KF_STAGE_MISMATCH`、`SPATIAL_CONTINUITY_CONFLICT`、`STATE_CHAIN_CONFLICT`、
+#: `GAZE_TARGET_CONFLICT`、`ACTION_UNSUPPORTED`、`TEXT_GRAMMAR_ERROR` 等）
+#: 由 `_downgrade_tier2_advisories` 统一降级为 `advisory`（保留原文诊断，绝不因
+#: Tier-2 残留而 BLOCK）。
+#: `payload["tier2_downgrades"]` 记录 `{"count": int, "codes": list[str]}`。
+_TIER1_BLOCKING_CODES = frozenset({
+    "DEAD_CHARACTER_PRESENT",
+    "DEAD_CHARACTER_ON_SCREEN",
+    "CHARACTER_IDENTITY_CONFLICT",
+    "SUBJECT_DISAPPEAR",
+    "SUBJECT_MISSING_FROM_LAYOUT",
+    "FACT_MISSING",
+    "DURATION_OVER_LIMIT",
+    "PROP_CONTINUITY",
+    "PROMPT_INCOMPLETE",
+    "FRAME_LAYOUT_MISSING",
 })
 
 
-def _downgrade_tier2_advisories(issues: list) -> "tuple[list, int]":
-    """R3：把 Tier 2 纯措辞/占位族的自报 blocking 条目降为 warning（原位改写）.
+def _bare_audit_code(code: object) -> str:
+    """审计 code 去掉 `model_audit_` 前缀并转大写，供 Tier-1/2 判别共用."""
+    raw = str(code or "").strip()
+    while raw.lower().startswith("model_audit_"):
+        raw = raw[12:]
+    return raw.upper()
 
-    返回 `(issues, downgraded)`——计数进 payload 诊断字段。
+
+def _is_tier1_audit_code(code: object) -> bool:
+    return _bare_audit_code(code) in _TIER1_BLOCKING_CODES
+
+
+def _downgrade_tier2_advisories(issues: list) -> "tuple[list, dict]":
+    """两级门禁：非 Tier-1 白名单的语义自报 blocking 统一降为 `advisory`.
+
+    保留 `message` / `evidence` / `repair_targets` 等原字段，
+    返回 `(issues, {"count": downgraded, "codes": codes})` 进 `payload["tier2_downgrades"]`.
     """
     downgraded = 0
+    codes: list[str] = []
+    seen_codes: set[str] = set()
     for issue in issues or []:
         if not isinstance(issue, dict):
             continue
-        code = str(issue.get("code") or "").strip()
-        # 审计族名可能带 `model_audit_` 前缀（commit 侧诊断口径），两种都认。
-        bare = code[12:] if code.startswith("model_audit_") else code
-        if (bare in _TIER2_ADVISORY_CODES
+        bare = _bare_audit_code(issue.get("code"))
+        if (bare not in _TIER1_BLOCKING_CODES
                 and str(issue.get("severity") or "").strip().lower()
                 in ("blocking", "hard", "visual_risk")):
-            issue["severity"] = "warning"
+            issue["severity"] = "advisory"
             downgraded += 1
-    return issues or [], downgraded
+            label = bare or str(issue.get("code") or "").strip() or "UNKNOWN"
+            if label not in seen_codes:
+                seen_codes.add(label)
+                codes.append(label)
+    return issues or [], {"count": downgraded, "codes": codes}
 
 
 def _issue_scope_ids(issue: dict) -> set:
@@ -862,6 +885,19 @@ def _issue_scope_ids(issue: dict) -> set:
     return ids
 
 
+def _all_issue_shot_ids(issue: dict) -> set[str]:
+    """问题关联到的全部镜头号（含 `shot_id` / `repair_targets` / `related_shot_ids`）."""
+    ids = set(_issue_scope_ids(issue))
+    sid = _shot_index_of(issue.get("shot_id"))
+    if sid:
+        ids.add(sid)
+    for raw in (issue.get("related_shot_ids") or []):
+        rsid = _shot_index_of(raw)
+        if rsid:
+            ids.add(rsid)
+    return ids
+
+
 def _dedupe_issue_key(issue: dict) -> tuple:
     """issue 去重键：同 (code, 落点镜, 字段) 视为同一问题（新结论为准）."""
     _t = sorted(_issue_scope_ids(issue))
@@ -869,40 +905,187 @@ def _dedupe_issue_key(issue: dict) -> tuple:
             str(issue.get("field_path") or ""))
 
 
-def _merge_delta_issues(prev_issues: list, new_issues: list,
-                        delta_scope: set) -> tuple[list, dict]:
-    """R2 增量终审的 issue 合并（纯函数）.
+def _matches_pending_issue(issue: dict, pending_issues: "list | None") -> bool:
+    """判断 verify_only 轮输出的条目是否在核销原 `pending_issues` 中的同一问题."""
+    if not pending_issues:
+        return False
+    bare = _bare_audit_code(issue.get("code"))
+    shots = _all_issue_shot_ids(issue)
+    for pend in pending_issues:
+        if not isinstance(pend, dict):
+            continue
+        p_bare = _bare_audit_code(pend.get("code"))
+        if bare != p_bare:
+            continue
+        p_shots = _all_issue_shot_ids(pend)
+        if (not shots and not p_shots) or (shots & p_shots):
+            return True
+    return False
 
-    · 旧条目落点**完全在 delta_scope 之外** → 原样保留（本次没有重审那些镜，
-      丢弃 = 假装它们不存在）；
-    · 旧条目落点在 delta_scope **之内（含跨 scope）** → 丢弃，由本次增量结论
-      决定该镜是否仍有问题（避免已修复的问题被旧条目僵尸化）；
-    · 与新条目同 `_dedupe_issue_key` 的旧条目 → 丢弃（新结论为准）。
-    返回 `(merged, diag)`，diag 供 `audit_delta` 诊断字段落盘。
+
+def _blocking_shot_advisories(audit: "dict | None", blocking_records: "list | None") -> list:
+    """提取**已进阻塞队列镜头**上的 Tier-2 advisory（附带参考喂给修复轮，不额外拉人进修）.
+
+    若本轮存在 Tier-1/确定性 blocking，同镜的 Tier-2 advisory 可顺手带入修复轮参考；
+    严格限制目标全落在 `blocking_tids` 内，防止因 advisory 把无阻塞镜头拖进修复或改坏。
     """
-    _scope = {str(i) for i in (delta_scope or ())}
-    new_keys = {_dedupe_issue_key(i) for i in new_issues if isinstance(i, dict)}
-    carried: list = []
+    if not isinstance(audit, dict) or not blocking_records:
+        return []
+    blocking_tids: set[str] = set()
+    for rec in blocking_records:
+        if isinstance(rec, dict):
+            tid = _target_of_record(rec)
+            if tid and tid != "shot_":
+                blocking_tids.add(tid)
+            for rt in (rec.get("repair_targets") or []):
+                if isinstance(rt, dict):
+                    mtid = _target_of_record({"shot_id": rt.get("shot_id")})
+                    if mtid and mtid != "shot_":
+                        blocking_tids.add(mtid)
+        else:
+            tid = _target_of_record(rec)
+            if tid and tid != "shot_":
+                blocking_tids.add(tid)
+    if not blocking_tids:
+        return []
+    out: list = []
+    for rec in audit.get("issues") or []:
+        if not isinstance(rec, dict):
+            continue
+        sev = str(rec.get("severity") or "").strip().lower()
+        if sev in ("hard", "visual_risk", "blocking"):
+            continue
+        tid = _target_of_record(rec)
+        if tid not in blocking_tids:
+            continue
+        rt = rec.get("repair_targets")
+        filtered_rt: "list | None" = None
+        if isinstance(rt, list):
+            kept_rt = [
+                t for t in rt
+                if isinstance(t, dict)
+                and _target_of_record({"shot_id": t.get("shot_id")}) in blocking_tids
+            ]
+            # 若原文指向阻塞集合外镜头，保留在当前阻塞镜上下文提示、清空跨镜目标
+            filtered_rt = kept_rt if len(kept_rt) == len(rt) else []
+        out.append(_mrt.Issue(
+            code=str(rec.get("code") or "model_audit_issue"),
+            severity="advisory",
+            message=str(rec.get("message") or ""),
+            shot_id=rec.get("shot_id"),
+            frame_id=str(rec.get("frame_id") or ""),
+            entity_id=str(rec.get("entity_id") or ""),
+            field_path=str(rec.get("field_path") or ""),
+            evidence=str(rec.get("evidence") or ""),
+            repair_targets=filtered_rt,
+            repairable=True,
+        ))
+    return out
+
+
+def _merge_delta_issues(prev_issues: list, new_issues: list,
+                        delta_scope: "set | None", *,
+                        verify_only: bool = False,
+                        changed_shots: "set | None" = None,
+                        pending_issues: "list | None" = None) -> tuple[list, dict]:
+    """R2 增量终审与 `verify_only` 验修合并（纯函数）.
+
+    · 当 `verify_only=False`（既有开放重审口径）：
+      - 旧条目落点在 delta_scope 之外 → 原样保留；之内 → 丢弃，由新结论决定；
+      - 与新条目同 `_dedupe_issue_key` 的旧条目 → 丢弃。
+    · 当 `verify_only=True`（Round 1+ 单调收敛兜底）：
+      - **新阻塞条目强制过滤**，仅允许保留：
+        ① 原 `pending_issues` 中被判仍未解决的条目；
+        ② 落点在 `changed_shots` 或与 `changed_shots` 跨镜关联的 **Tier-1** 新致命错；
+        其余未改动邻镜翻案与非 Tier-1 新条目一并确定性过滤；
+      - 旧条目按 `changed_shots` 分界：落点全在 `changed_shots` 外则保留（未改动镜原阻塞/advisory 不丢失），
+        落点触发 `changed_shots` 则交由本次验修结论替代。
+    """
+    if not verify_only:
+        _scope = {str(i) for i in (delta_scope or ())}
+        new_keys = {_dedupe_issue_key(i) for i in new_issues if isinstance(i, dict)}
+        carried: list = []
+        dropped_in_scope = 0
+        dropped_dup = 0
+        for issue in prev_issues or []:
+            if not isinstance(issue, dict):
+                continue
+            ids = _issue_scope_ids(issue)
+            if not ids:
+                carried.append(issue)
+                continue
+            if ids & _scope:
+                dropped_in_scope += 1
+                continue
+            if _dedupe_issue_key(issue) in new_keys:
+                dropped_dup += 1
+                continue
+            carried.append(issue)
+        diag = {"carried": len(carried), "dropped_in_scope": dropped_in_scope,
+                "dropped_dup": dropped_dup}
+        return carried + [i for i in new_issues if isinstance(i, dict)], diag
+
+    raw_chg = changed_shots if changed_shots is not None else (delta_scope or ())
+    _chg = {_shot_index_of(i) for i in raw_chg if _shot_index_of(i)}
+    _pending = [p for p in (pending_issues or []) if isinstance(p, dict)]
+
+    accepted_new: list = []
+    filtered_non_tier1 = 0
+    filtered_unchanged_shot = 0
+    for issue in new_issues or []:
+        if not isinstance(issue, dict):
+            continue
+        sev = str(issue.get("severity") or "").strip().lower()
+        is_blk = sev in ("blocking", "hard", "visual_risk")
+        shots = _all_issue_shot_ids(issue)
+        hits_changed = bool(shots & _chg)
+        if not is_blk:
+            if shots and not hits_changed:
+                filtered_unchanged_shot += 1
+                continue
+            accepted_new.append(issue)
+            continue
+        if _matches_pending_issue(issue, _pending):
+            accepted_new.append(issue)
+            continue
+        if hits_changed and _is_tier1_audit_code(issue.get("code")):
+            accepted_new.append(issue)
+            continue
+        if not _is_tier1_audit_code(issue.get("code")):
+            filtered_non_tier1 += 1
+        else:
+            filtered_unchanged_shot += 1
+
+    new_keys = {_dedupe_issue_key(i) for i in accepted_new}
+    carried = []
     dropped_in_scope = 0
     dropped_dup = 0
     for issue in prev_issues or []:
         if not isinstance(issue, dict):
             continue
-        ids = _issue_scope_ids(issue)
+        ids = _all_issue_shot_ids(issue)
         if not ids:
-            # 无落点（全局/结构类）→ 保留，交给确定性门与提交判定处置
+            if _dedupe_issue_key(issue) in new_keys:
+                dropped_dup += 1
+                continue
             carried.append(issue)
             continue
-        if ids & _scope:
+        if ids & _chg:
             dropped_in_scope += 1
             continue
         if _dedupe_issue_key(issue) in new_keys:
             dropped_dup += 1
             continue
         carried.append(issue)
-    diag = {"carried": len(carried), "dropped_in_scope": dropped_in_scope,
-            "dropped_dup": dropped_dup}
-    return carried + [i for i in new_issues if isinstance(i, dict)], diag
+    diag = {
+        "carried": len(carried),
+        "dropped_in_scope": dropped_in_scope,
+        "dropped_dup": dropped_dup,
+        "verify_only": True,
+        "filtered_non_tier1": filtered_non_tier1,
+        "filtered_unchanged_shot": filtered_unchanged_shot,
+    }
+    return carried + accepted_new, diag
 
 
 def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None", *,
@@ -910,7 +1093,10 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
                               run_id: str = "",
                               delta_scope: "set | None" = None,
                               prev_audit: "dict | None" = None,
-                              reasoning_effort: "str | None" = None) -> dict:
+                              reasoning_effort: "str | None" = None,
+                              verify_only: bool = False,
+                              changed_shots: "set | None" = None,
+                              pending_issues: "list | None" = None) -> dict:
     """对**当前不可变对象**跑一次 final semantic audit，返回完整 payload.
 
     契约（总计划 §4.3）：`status / model / error / issues / input_revision /
@@ -996,6 +1182,9 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
         # R2：delta_scope 非空 = 增量终审（只送 delta 内镜头的完整 JSON）
         audit_shot_indices=(set(delta_scope) if delta_scope else None),
         reasoning_effort=reasoning_effort,
+        verify_only=bool(verify_only),
+        changed_shots=(set(changed_shots) if changed_shots else None),
+        pending_issues=pending_issues,
     )
     # M04：四项读数分别记（剩余预算 / 审计允许时长 / 服务端等待 / 流式耗时）。
     # 只进 metrics 与日志，**不改 payload 形状**（单次成功产物与历史逐字一致）。
@@ -1022,7 +1211,7 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
         _mrt._logger.warn("[AUDIT] 响应体与 AUDIT_SCHEMA 有偏离（已归一，结论仍可用）: "
                      + "；".join(_deviations))
     _issues_raw = [i.to_dict() for i in result.issues]
-    _issues_after_tier2, _tier2_count = _downgrade_tier2_advisories(_issues_raw)
+    _issues_after_tier2, _tier2_info = _downgrade_tier2_advisories(_issues_raw)
     payload = {
         **metadata,
         "status": result.status,
@@ -1035,12 +1224,10 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
         # v6.118：provider 自报用量原样落盘（取不到 = None，**不填估算**）
         "usage": getattr(result, "usage", None),
         "error": result.error,
-        # R3 两级门禁：Tier 2 纯措辞/占位族的自报 blocking 降为 warning
-        # （advisory 落盘进人工审核；降级明细进 `tier2_downgrades` 诊断字段）。
-        # 注意这在**增量合并之前**：scope 外旧条目已在既往 payload 降过级，
-        # 新条目按当前表降级，合并逻辑对 severity 不敏感。
+        # 两级门禁：非 Tier-1 白名单的语义自报 blocking 统一降为 advisory
+        # （advisory 落盘进人工审核；降级计数与 code 列表进 `tier2_downgrades`）。
         "issues": _issues_after_tier2,
-        "tier2_downgrades": _tier2_count,
+        "tier2_downgrades": _tier2_info,
         # §14 P2（2026-10-03）：**身份关系声明**（`characters[].aliases` 窄协议）。
         # 审计说「某称谓与某已在场人物是重复实体」时必须把关系写出来，否则修复端
         # 只剩「照做」或「猜」两条路——实测第 21 轮 ch2 就是「模型删对了、约束又加
@@ -1075,19 +1262,22 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
     # 同一份冻结输入重跑得到同一个值。
     payload["content_identity"] = _final_audit_identity(
         script, novel_text, plan, _focus_now, model, run_id,
-        delta_scope=delta_scope, reasoning_effort=reasoning_effort)
+        delta_scope=delta_scope, reasoning_effort=reasoning_effort,
+        verify_only=bool(verify_only),
+        changed_shots=(set(changed_shots) if changed_shots else None),
+        pending_issues=pending_issues)
     payload["source_identity"] = _final_audit_source_identity(
         script, novel_text, plan, model)
-    # R2（2026-12-06）：增量终审合并——`prev_audit` 里落点完全在 delta_scope
-    # 之外的旧条目原样保留，delta 内的由本次结论决定；`input_revision` /
-    # `rule_source_fingerprint` / `audit_scope` 等元数据在 `metadata` 里已按
-    # **当前稿**计算，天然是真实的。合并信息进 `audit_delta` 诊断字段
-    # （不参与提交门校验，也不影响 payload 契约必需字段的形状）。
-    if delta_scope and isinstance(prev_audit, dict) \
+    # R2 / verify_only：增量终审与窄化验修合并——保留未改动镜头旧结论，
+    # 在 verify_only=True 时由确定性兜底过滤未改动邻镜翻案与非 Tier-1 新条目。
+    if (delta_scope or verify_only) and isinstance(prev_audit, dict) \
             and str(result.status).strip().lower() == "ok":
         _merged, _delta_diag = _merge_delta_issues(
             prev_audit.get("issues") or [], payload.get("issues") or [],
-            delta_scope)
+            delta_scope,
+            verify_only=bool(verify_only),
+            changed_shots=changed_shots,
+            pending_issues=pending_issues)
         payload["issues"] = _merged
         _aliases = {(a or {}).get("identifier"): a
                     for a in (prev_audit.get("character_aliases") or [])
@@ -1097,13 +1287,13 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
                 _aliases[a["identifier"]] = a
         payload["character_aliases"] = list(_aliases.values())
         payload["audit_delta"] = {
-            "scope": sorted(int(i) for i in delta_scope if _is_int(i)),
+            "scope": sorted(int(i) for i in (delta_scope or ()) if _is_int(i)),
             **_delta_diag,
         }
         _mrt._logger.info(
-            "[AUDIT][DELTA] 增量终审合并：scope=%s 保留旧条目 %d 条"
+            "[AUDIT][DELTA] 增量终审合并：scope=%s verify_only=%s 保留旧条目 %d 条"
             "（scope 内丢弃 %d、去重丢弃 %d），新条目 %d 条"
-            % (sorted(delta_scope), _delta_diag["carried"],
+            % (sorted(delta_scope or ()), bool(verify_only), _delta_diag["carried"],
                _delta_diag["dropped_in_scope"], _delta_diag["dropped_dup"],
                len(payload.get("issues") or []) - _delta_diag["carried"]))
     # 2026-12-07（用户口径）：终审结果规整的**确定性兜底**——LLM 偶发无视

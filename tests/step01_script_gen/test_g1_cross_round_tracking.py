@@ -59,8 +59,8 @@ def test_g1_unclosed_issue_dropped_by_later_audit_still_blocks(chapter, monkeypa
 
     monkeypatch.setattr(m, "collect_structured_issues",
                         lambda *a, **k: ([], False, RULE_VERSION))
-    issue_a = _issue("model_audit_STATE_CHAIN_CONFLICT", "1")
-    issue_b = _issue("model_audit_TEMP_BROKEN", "2")
+    issue_a = _issue("model_audit_PROP_CONTINUITY", "1")
+    issue_b = _issue("model_audit_SUBJECT_DISAPPEAR", "2")
 
     def audit_fn(script, n):
         if n == 1:
@@ -111,7 +111,7 @@ def test_g1_unclosed_issue_is_fed_back_into_the_next_repair_round(chapter, monke
     monkeypatch.setattr(m, "collect_structured_issues",
                         lambda *a, **k: ([], False, RULE_VERSION))
     issue_a = _issue("model_audit_PROP_CONTINUITY", "1")
-    issue_b = _issue("model_audit_TEMP_BROKEN", "2")
+    issue_b = _issue("model_audit_SUBJECT_DISAPPEAR", "2")
 
     def audit_fn(script, n):
         if n == 1:
@@ -148,7 +148,7 @@ def test_g1_unclosed_issue_is_fed_back_into_the_next_repair_round(chapter, monke
     assert "model_audit_PROP_CONTINUITY" in seen[0]
     # 第 2 轮：A 未被复报，但 G1 把它并回修复输入（B 仍在 payload 里）
     assert "model_audit_PROP_CONTINUITY" in seen[1], seen
-    assert "model_audit_TEMP_BROKEN" in seen[1], seen
+    assert "model_audit_SUBJECT_DISAPPEAR" in seen[1], seen
 
 
 def test_g1_baseline_does_not_drift_after_unrelated_change_and_revert(chapter, monkeypatch):  # noqa: F811 - chapter 为跨模块复用夹具
@@ -164,8 +164,8 @@ def test_g1_baseline_does_not_drift_after_unrelated_change_and_revert(chapter, m
 
     monkeypatch.setattr(m, "collect_structured_issues",
                         lambda *a, **k: ([], False, RULE_VERSION))
-    issue_a = _issue("model_audit_STATE_CHAIN_CONFLICT", "1", field_path="ff_desc")
-    issue_b = _issue("model_audit_TEMP_BROKEN", "2",
+    issue_a = _issue("model_audit_CHARACTER_IDENTITY_CONFLICT", "1", field_path="ff_desc")
+    issue_b = _issue("model_audit_SUBJECT_DISAPPEAR", "2",
                      evidence="旧镜头2未修文本")
 
     base_script = _script()

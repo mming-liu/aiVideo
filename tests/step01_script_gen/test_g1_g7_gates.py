@@ -25,7 +25,7 @@ def _rec(code: str, shot: str = "1", field: str = "prompt",
     }
 
 
-def _g1_issue(code: str = "model_audit_STATE_CHAIN_CONFLICT") -> dict:
+def _g1_issue(code: str = "model_audit_CHARACTER_IDENTITY_CONFLICT") -> dict:
     """缺证据（evidence 为空）的阻塞审计条目：只能走字段触达兜底."""
     return {
         "code": code, "shot_id": "1", "frame_id": "", "entity_id": "",
@@ -208,17 +208,38 @@ def test_causality_codes_share_one_family_across_renames():
         det_checked=True) == []
 
 
-def test_g1_commit_unchanged_shot_flaky_downgraded_and_commits(chapter, monkeypatch):
-    """R03 真实提交入口：第 1 轮报未改动镜头 2 的问题、第 2 轮同温审计不再报 ⇒ 分流 flaky_downgraded(advisory) 并 COMMITTED."""
+def test_g1_unchanged_shot_flaky_downgraded_unit():
+    """R03 单测：未改动镜头整镜字节未改且同温复审不再报出 ⇒ 分流 flaky_downgraded(advisory)."""
+    import step01_script_gen.main as m
+
+    issue_shot2 = _issue_obj(code="model_audit_SUBJECT_DISAPPEAR")
+    issue_shot2.shot_id = "2"
+    issue_shot2.repair_targets = [{"shot_id": "2", "field_path": "prompt"}]
+    script = {"shots": [{"index": 1, "prompt": "a"}, {"index": 2, "prompt": "未改"}]}
+    flaky: list = []
+    unclosed = m._g1_unclosed_issues(
+        [issue_shot2], set(), script,
+        prev_det_families=set(), now_det_families=set(), det_checked=True,
+        prev_script=copy.deepcopy(script), same_temperature=True,
+        flaky_downgraded=flaky,
+    )
+    assert unclosed == []
+    assert len(flaky) == 1
+    assert flaky[0].shot_id == "2" and flaky[0].severity == "advisory"
+
+
+def test_g1_commit_unchanged_shot_carried_in_verify_only_until_repaired(chapter, monkeypatch):
+    """verify_only 契约：轮 1 只修镜头 1 时，未改动镜头 2 的 Tier-1 阻塞不被沉默放行，而是保留到轮 2 修好再 COMMITTED."""
     import step01_script_gen.main as m
     from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT, RULE_VERSION
 
     monkeypatch.setattr(m, "collect_structured_issues", lambda *a, **k: ([], False, RULE_VERSION))
     issue_shot1 = _g1_issue()
+    issue_shot1["evidence"] = "旧镜头1未修文本"
     issue_shot2 = {
-        "code": "model_audit_TEMP_FLAKY", "shot_id": "2", "frame_id": "", "entity_id": "",
-        "field_path": "prompt", "severity": "visual_risk", "message": "镜头2偶发误报",
-        "evidence": "",
+        "code": "model_audit_SUBJECT_DISAPPEAR", "shot_id": "2", "frame_id": "", "entity_id": "",
+        "field_path": "prompt", "severity": "visual_risk", "message": "镜头2主体消失",
+        "evidence": "旧镜头2未修文本",
         "repair_targets": [{"shot_id": "2", "field_path": "prompt"}],
     }
     calls = _fake_audit(monkeypatch, lambda s, n: _audit_payload(
@@ -227,23 +248,20 @@ def test_g1_commit_unchanged_shot_flaky_downgraded_and_commits(chapter, monkeypa
 
     def repair(script, novel_text, **kw):
         out = copy.deepcopy(script)
-        # 只修镜头1（清除其证据）；镜头2整镜字节保持完全不动
-        out["shots"][0]["prompt"] = "[中景] 镜头1已彻底重写"
+        if calls["n"] == 1:
+            out["shots"][0]["prompt"] = "[中景] 镜头1已彻底重写"
+        else:
+            out["shots"][1]["prompt"] = "[中景] 镜头2已补回主体"
         return out
 
     monkeypatch.setattr(m, "_repair_shot_warnings", repair)
-    # 给 shot 1 一个不在修复后文本中的证据以正常关闭 shot 1
-    issue_shot1["evidence"] = "旧镜头1未修文本"
     base_script = _script()
     base_script["shots"][0]["prompt"] = "旧镜头1未修文本"
+    base_script["shots"][1]["prompt"] = "旧镜头2未修文本"
     _, summary = m._commit_step01_outputs(base_script, "")
 
-    assert calls["n"] == 2
+    assert calls["n"] == 3
     assert summary["status"] == "COMMITTED", summary
-    flaky = summary.get("flaky_downgraded") or []
-    assert len(flaky) == 1
-    assert flaky[0]["shot_id"] == "2"
-    assert flaky[0]["severity"] == "advisory"
 
 
 def test_g1_middle_round_does_not_break_when_other_issues_remain(chapter, monkeypatch):
@@ -254,7 +272,7 @@ def test_g1_middle_round_does_not_break_when_other_issues_remain(chapter, monkey
     monkeypatch.setattr(m, "collect_structured_issues", lambda *a, **k: ([], False, RULE_VERSION))
     issue1 = _g1_issue()  # shot 1
     issue2 = {
-        "code": "model_audit_OTHER_ISSUE", "shot_id": "2", "frame_id": "", "entity_id": "",
+        "code": "model_audit_PROP_CONTINUITY", "shot_id": "2", "frame_id": "", "entity_id": "",
         "field_path": "prompt", "severity": "visual_risk", "message": "镜头2待修",
         "evidence": "",
         "repair_targets": [{"shot_id": "2", "field_path": "prompt"}],

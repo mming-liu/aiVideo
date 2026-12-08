@@ -132,7 +132,7 @@ class A3ChainService:
         issues = []
         if a3_has_phantom(script):
             issues = [{
-                "code": "model_audit_LAYOUT_PHANTOM_ENTITY",
+                "code": "SUBJECT_MISSING_FROM_LAYOUT",
                 "severity": "blocking",
                 "shot_id": a3_shot_id(script),
                 "frame_id": "",
