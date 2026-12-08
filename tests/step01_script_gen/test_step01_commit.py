@@ -1617,7 +1617,7 @@ def test_consecutive_second_commit_updates_adoption_and_backups_previous(tmp_pat
 
 
 def test_phase4_audit_repair_max_rounds_tightened_to_2():
-    """Phase 4-1：默认修复-终审循环收紧到 2（1 次初审 + 最多 2 轮修复复审 = 3 次终审）."""
+    """Stage 1 闭环：默认修复-终审循环微调为 3（1 次初审 + 最多 3 轮修复复审 = 4 次终审）."""
     import subprocess
     import sys
 
@@ -1632,4 +1632,232 @@ def test_phase4_audit_repair_max_rounds_tightened_to_2():
         cwd=str(Path(__file__).resolve().parents[2]),
         text=True,
     ).strip()
-    assert out.splitlines()[-1] == "2 2", out
+    assert out.splitlines()[-1] == "3 3", out
+
+
+# ---------------------------------------------------------------------------
+# Stage 1：进终审前小幅超时确定性压缩（仅压缩无 speech.windows 的纯画面镜头）
+# ---------------------------------------------------------------------------
+def _make_overtime_script_172s() -> dict:
+    """构造总长 172.0s 的剧本：含 16 个有对白镜（共 160.0s）+ 2 个纯画面镜（共 12.0s）."""
+    shots = []
+    for i in range(1, 17):
+        shots.append({
+            "index": i,
+            "duration": 10.0,
+            "duration_sec": 10.0,
+            "prompt": f"[中景] 角色甲在屋内说话{i}",
+            "ff_desc": f"第{i}镜起始画面，角色甲立于画左",
+            "lf_desc": f"第{i}镜结束画面，角色甲立于画左",
+            "motion_desc": "前5秒：角色甲开口；5-10秒：角色甲点头",
+            "narration_segment": f"角色甲道：这是第{i}段台词。",
+            "subtitle": f"角色甲道：这是第{i}段台词。",
+            "main_subject": "角色甲",
+            "scene": "堂内",
+            "location": "堂内",
+            "speech": {
+                "windows": [{
+                    "voice_ref": f"D{i}",
+                    "kind": "dialogue",
+                    "speaker": "角色甲",
+                    "start_sec": 0.5,
+                    "end_sec": 9.2,
+                    "text_span": [0, 8],
+                    "visible": True,
+                    "sync_requirement": "lip_sync",
+                }],
+            },
+            "keyframes": [
+                {"desc": "角色甲开口", "stage": "approach", "t_sec": 2.5},
+                {"desc": "角色甲点头", "stage": "react", "t_sec": 7.5},
+            ],
+            "frame_layouts": {
+                "ff": [{"name": "角色甲", "on_screen": True, "position": "画左",
+                        "pose": "站立", "gaze_target": "画右", "props": []}],
+                "lf": [{"name": "角色甲", "on_screen": True, "position": "画左",
+                        "pose": "站立", "gaze_target": "画右", "props": []}],
+                "kfs": [
+                    [{"name": "角色甲", "on_screen": True, "position": "画左",
+                      "pose": "开口", "gaze_target": "画右", "props": []}],
+                    [{"name": "角色甲", "on_screen": True, "position": "画左",
+                      "pose": "点头", "gaze_target": "画右", "props": []}],
+                ],
+            },
+        })
+    for idx, pos in ((17, "画左"), (18, "画右")):
+        shots.append({
+            "index": idx,
+            "duration": 6.0,
+            "duration_sec": 6.0,
+            "prompt": f"[中景] 纯画面镜头{idx}，角色乙沿走廊移动",
+            "ff_desc": f"纯画面第{idx}镜起始，角色乙站立在{pos}",
+            "lf_desc": f"纯画面第{idx}镜结束，角色乙停步在{pos}",
+            "motion_desc": "前2秒：角色乙迈步向前；2-4秒：角色乙环顾四周；4秒后：角色乙停下",
+            "narration_segment": "",
+            "subtitle": "",
+            "main_subject": "角色乙",
+            "scene": "走廊",
+            "location": "走廊",
+            "speech": {"windows": []},
+            "keyframes": [
+                {"desc": "角色乙迈步向前", "stage": "approach", "t_sec": 1.0},
+                {"desc": "角色乙环顾四周", "stage": "climax", "t_sec": 3.0},
+                {"desc": "角色乙停下", "stage": "after", "t_sec": 5.0},
+            ],
+            "frame_layouts": {
+                "ff": [{"name": "角色乙", "on_screen": True, "position": pos,
+                        "pose": "站立", "gaze_target": "画前", "props": []}],
+                "lf": [{"name": "角色乙", "on_screen": True, "position": pos,
+                        "pose": "停步", "gaze_target": "画前", "props": []}],
+                "kfs": [
+                    [{"name": "角色乙", "on_screen": True, "position": pos,
+                      "pose": "迈步", "gaze_target": "画前", "props": []}],
+                    [{"name": "角色乙", "on_screen": True, "position": pos,
+                      "pose": "环顾", "gaze_target": "画前", "props": []}],
+                    [{"name": "角色乙", "on_screen": True, "position": pos,
+                      "pose": "停下", "gaze_target": "画前", "props": []}],
+                ],
+            },
+        })
+    return {
+        "title": "超时压缩测试",
+        "fps": 24,
+        "shots": shots,
+        "characters": [{"identifier": "角色甲"}, {"identifier": "角色乙"}],
+        "hook": None,
+        "total_duration": 172.0,
+    }
+
+
+def test_compress_minor_overtime_silent_shots_scales_only_visual_shots(chapter, monkeypatch):
+    """总长 172s > 170s 时只压缩无 speech.windows 的纯画面镜，有对白镜与窗口零改动."""
+    import copy as _cp
+    import step01_script_gen.main as m
+    from shared import motion_segments as _ms
+    from step01_script_gen.kf_coverage import analyze as _analyze_kf
+    from step01_script_gen.orchestrator.commit import compress_minor_overtime_silent_shots
+    from step01_script_gen.quality_issues import final_time_invariant_issues
+    from step01_script_gen.timecode import MIN_SHOT_DURATION, timeline_consistency_errors
+
+    monkeypatch.setattr(m, "DURATION_MAX_SEC", 170.0)
+    script = _make_overtime_script_172s()
+    before_dialogue = _cp.deepcopy(script["shots"][:16])
+
+    changed = compress_minor_overtime_silent_shots(script, max_sec=170.0)
+    assert changed is True
+
+    shots = script["shots"]
+    body_total = sum(float(s["duration_sec"]) for s in shots)
+    assert body_total <= 170.0
+    assert script["total_duration"] == pytest.approx(body_total, abs=0.01)
+    assert timeline_consistency_errors(script) == []
+    assert final_time_invariant_issues(script) == []
+
+    # 有对白镜时长与 speech.windows / motion / keyframes 零改动
+    for orig, cur in zip(before_dialogue, shots[:16]):
+        assert cur["duration"] == orig["duration"]
+        assert cur["duration_sec"] == orig["duration_sec"]
+        assert cur["speech"] == orig["speech"]
+        assert cur["motion_desc"] == orig["motion_desc"]
+        assert cur["keyframes"] == orig["keyframes"]
+
+    # 纯画面镜合法缩时、motion_desc 时段与 keyframes[].t_sec 等比不越界且 >= MIN_SHOT_DURATION
+    for s in shots[16:]:
+        dur = float(s["duration_sec"])
+        assert dur >= MIN_SHOT_DURATION
+        assert dur == s["duration"]
+        max_m = _ms.max_mentioned_second(s["motion_desc"])
+        assert max_m is not None and max_m <= dur + 0.01
+        segs = _ms.parse_segments(s["motion_desc"], dur)
+        assert len(segs) == 3
+        for kf in s["keyframes"]:
+            assert 0 < float(kf["t_sec"]) < dur
+        cov = _analyze_kf(s)
+        assert cov.missing == []
+
+
+def test_commit_compresses_overtime_before_final_audit(chapter, monkeypatch):
+    """进入 _commit_step01_outputs 时先确定性压缩 172s→≤170s 再送终审并成功提交."""
+    import step01_script_gen.main as m
+    from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
+
+    monkeypatch.setattr(m, "DURATION_MAX_SEC", 170.0)
+    script = _make_overtime_script_172s()
+    seen = {}
+
+    def _factory(s, n):
+        seen["body_at_audit"] = sum(float(sh["duration_sec"]) for sh in s["shots"])
+        return _audit_payload(s, scope=m.STEP01_AUDIT_SCOPE, fingerprint=RULE_SOURCE_FINGERPRINT)
+
+    _fake_audit(monkeypatch, _factory)
+    committed, summary = m._commit_step01_outputs(script, "")
+    assert summary["status"] == "COMMITTED", summary
+    assert seen["body_at_audit"] <= 170.0
+    assert sum(float(sh["duration_sec"]) for sh in committed["shots"]) <= 170.0
+
+
+def test_compress_minor_overtime_respects_min_shot_duration_bound(monkeypatch):
+    """纯画面镜余量触达 MIN_SHOT_DURATION 下限时：足够则压至 >= MIN_SHOT_DURATION，不足则不改动."""
+    from step01_script_gen.orchestrator.commit import compress_minor_overtime_silent_shots
+    from step01_script_gen.timecode import MIN_SHOT_DURATION
+
+    # 2 镜 4.0s 纯画面 + 164.0s 有对白 = 172.0s，需压 2.0s，刚好压到 3.0s = MIN_SHOT_DURATION
+    base = _make_overtime_script_172s()
+    base["shots"] = base["shots"][:16] + [
+        {
+            "index": 17, "duration": 4.0, "duration_sec": 4.0,
+            "prompt": "p17", "ff_desc": "f", "lf_desc": "l",
+            "motion_desc": "0-2秒：移动；2-4秒：停步",
+            "narration_segment": "", "subtitle": "",
+            "speech": {"windows": []},
+            "keyframes": [{"t_sec": 1.0, "stage": "approach", "desc": "移"},
+                          {"t_sec": 3.0, "stage": "after", "desc": "停"}],
+        },
+        {
+            "index": 18, "duration": 4.0, "duration_sec": 4.0,
+            "prompt": "p18", "ff_desc": "f", "lf_desc": "l",
+            "motion_desc": "0-2秒：转身；2-4秒：凝视",
+            "narration_segment": "", "subtitle": "",
+            "speech": {"windows": []},
+            "keyframes": [{"t_sec": 1.0, "stage": "approach", "desc": "转"},
+                          {"t_sec": 3.0, "stage": "after", "desc": "凝"}],
+        },
+    ]
+    # 16*10 + 4 + 4 = 168，把前两镜加到 12s 让总长变成 172s
+    base["shots"][0]["duration"] = base["shots"][0]["duration_sec"] = 12.0
+    base["shots"][1]["duration"] = base["shots"][1]["duration_sec"] = 12.0
+    assert sum(float(s["duration_sec"]) for s in base["shots"]) == 172.0
+    assert compress_minor_overtime_silent_shots(base, max_sec=170.0) is True
+    assert sum(float(s["duration_sec"]) for s in base["shots"]) <= 170.0
+    for s in base["shots"][16:]:
+        assert float(s["duration_sec"]) >= MIN_SHOT_DURATION
+        for kf in s["keyframes"]:
+            assert 0 < float(kf["t_sec"]) < float(s["duration_sec"])
+
+    # 再测新鲜 173s 样本（超出 3s > 纯画面最大可省 2s）：应返回 False 且不破坏原镜头
+    too_long = _make_overtime_script_172s()
+    too_long["shots"] = too_long["shots"][:16] + [
+        {
+            "index": 17, "duration": 4.0, "duration_sec": 4.0,
+            "prompt": "p17", "ff_desc": "f", "lf_desc": "l",
+            "motion_desc": "0-2秒：移动；2-4秒：停步",
+            "narration_segment": "", "subtitle": "",
+            "speech": {"windows": []},
+            "keyframes": [{"t_sec": 1.0, "stage": "approach", "desc": "移"},
+                          {"t_sec": 3.0, "stage": "after", "desc": "停"}],
+        },
+        {
+            "index": 18, "duration": 4.0, "duration_sec": 4.0,
+            "prompt": "p18", "ff_desc": "f", "lf_desc": "l",
+            "motion_desc": "0-2秒：转身；2-4秒：凝视",
+            "narration_segment": "", "subtitle": "",
+            "speech": {"windows": []},
+            "keyframes": [{"t_sec": 1.0, "stage": "approach", "desc": "转"},
+                          {"t_sec": 3.0, "stage": "after", "desc": "凝"}],
+        },
+    ]
+    too_long["shots"][0]["duration"] = too_long["shots"][0]["duration_sec"] = 15.0
+    assert sum(float(s["duration_sec"]) for s in too_long["shots"]) == 173.0
+    assert compress_minor_overtime_silent_shots(too_long, max_sec=170.0) is False
+    assert too_long["shots"][16]["duration_sec"] == 4.0
+    assert too_long["shots"][17]["duration_sec"] == 4.0

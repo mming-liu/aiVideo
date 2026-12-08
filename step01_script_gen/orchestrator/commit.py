@@ -11,6 +11,8 @@ from __future__ import annotations
 import os
 import copy
 import json
+import math
+import re
 
 from step01_script_gen.orchestrator import runtime as _mrt
 from step01_script_gen.orchestrator import scoring as _msc
@@ -282,6 +284,243 @@ def _sync_adoption_receipt(revision: str, run_id: str) -> str:
     return "updated"
 
 
+def _scale_motion_desc_times(motion_desc: str, *, orig_dur: float, new_dur: float) -> str:
+    """按比例缩放纯画面镜头 ``motion_desc`` 中的时间标签（不越界、保持格式）.
+
+    只改经 ``shared.motion_segments`` 认出的时间标签（前N秒/后N秒/N-M秒/N秒后/共N秒），
+    不会误伤正文中的「1-2人」「3-5步」等非时间量词。
+    """
+    text = str(motion_desc or "")
+    if not text or orig_dur <= 0 or new_dur <= 0 or new_dur >= orig_dur:
+        return text
+    from shared import motion_segments as _ms
+
+    ratio = new_dur / orig_dur
+    # fmt_time 最多保留 2 位小数：按向下取整到 0.01s 封顶，保证格式化标签绝不超出 new_dur。
+    cap = max(0.1, math.floor(new_dur * 100.0 + 1e-9) / 100.0)
+    range_parts_re = re.compile(
+        r"^(\d+(?:\.\d+)?)\s*([-－–~～至到])\s*(\d+(?:\.\d+)?)\s*(秒|s)?$"
+    )
+    parts = re.split(r"([;；。])", text)
+    out: list[str] = []
+    for idx, part in enumerate(parts):
+        if idx % 2 == 1 or not part.strip():
+            out.append(part)
+            continue
+        atom = part
+        m = _ms.TIME_SEG_RE.search(atom)
+        if m is not None:
+            seg_raw = atom[m.start():m.end()]
+            if m.group(6) is not None:
+                a_val = float(m.group(6))
+                max_after = max(0.05, round(cap - 0.1, 2))
+                a_new = min(max(0.05, round(a_val * ratio, 2)), max_after)
+                replacement = f"{_ms.fmt_time(a_new)}秒后"
+            elif m.group(1) is not None and m.group(2) is None:
+                prefix = "前" if "前" in seg_raw else "后"
+                n_val = float(m.group(1))
+                n_new = min(cap, max(0.1, round(n_val * ratio, 2)))
+                replacement = f"{prefix}{_ms.fmt_time(n_new)}秒"
+            else:
+                rm = range_parts_re.match(seg_raw.strip())
+                if rm is not None:
+                    a_val = float(rm.group(1))
+                    sep = rm.group(2)
+                    b_val = float(rm.group(3))
+                    unit = rm.group(4) or ""
+                    a_new = min(cap, max(0.0, round(a_val * ratio, 2)))
+                    b_new = min(cap, max(0.0, round(b_val * ratio, 2)))
+                    if b_val > a_val and b_new <= a_new:
+                        if round(a_new + 0.1, 2) <= cap + 1e-9:
+                            b_new = round(a_new + 0.1, 2)
+                        else:
+                            b_new = cap
+                            a_new = max(0.0, round(cap - 0.1, 2))
+                    replacement = f"{_ms.fmt_time(a_new)}{sep}{_ms.fmt_time(b_new)}{unit}"
+                else:
+                    replacement = seg_raw
+            atom = atom[:m.start()] + replacement + atom[m.end():]
+        atom = _ms.TOTAL_DURATION_RE.sub(
+            lambda tm: "%s%s秒" % (
+                tm.group(0)[0],
+                _ms.fmt_time(min(cap, max(0.1, round(float(tm.group("v")) * ratio, 2)))),
+            ),
+            atom,
+        )
+        out.append(atom)
+    return "".join(out)
+
+
+def _scale_shot_keyframes(shot: dict, *, orig_dur: float, new_dur: float,
+                          orig_segs: list, new_segs: list) -> None:
+    """等比缩放单镜 ``keyframes[].t_sec``，保持严格递增、在镜内且不跨时段."""
+    kfs = shot.get("keyframes")
+    if not isinstance(kfs, list) or not kfs or orig_dur <= 0 or new_dur <= 0:
+        return
+    from step01_script_gen.kf_coverage import own_segment as _own_segment
+
+    ratio = new_dur / orig_dur
+    lo_bound = 0.05 if new_dur > 0.2 else round(new_dur * 0.1, 3)
+    hi_bound = round(max(lo_bound, new_dur - 0.02), 3)
+    same_seg_count = bool(orig_segs) and len(orig_segs) == len(new_segs)
+    prev_t: "float | None" = None
+    for kf in kfs:
+        if not isinstance(kf, dict) or kf.get("t_sec") is None:
+            continue
+        try:
+            orig_t = float(kf["t_sec"])
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(orig_t):
+            continue
+        new_t = round(orig_t * ratio, 3)
+        new_t = max(lo_bound, min(hi_bound, new_t))
+        if same_seg_count:
+            seg_idx = _own_segment(orig_t, orig_segs)
+            if seg_idx is not None:
+                sa, sb, _ = new_segs[seg_idx]
+                is_last = (seg_idx == len(new_segs) - 1)
+                if not (sa <= new_t < sb or (is_last and sa <= new_t <= sb)):
+                    if sb - sa > 0.04:
+                        s_lo = max(lo_bound, round(sa + 0.01, 3))
+                        s_hi = min(hi_bound, round(sb - (0.02 if is_last else 0.01), 3))
+                    else:
+                        mid = round((sa + sb) / 2.0, 3)
+                        s_lo = max(lo_bound, min(hi_bound, mid))
+                        s_hi = s_lo
+                    if s_hi >= s_lo:
+                        new_t = max(s_lo, min(s_hi, new_t))
+        if prev_t is not None and new_t <= prev_t + 1e-6:
+            candidate = round(prev_t + 0.08, 3)
+            if candidate <= hi_bound:
+                new_t = candidate
+            else:
+                new_t = min(hi_bound, round(prev_t + 0.02, 3))
+        kf["t_sec"] = round(new_t, 3)
+        prev_t = kf["t_sec"]
+
+
+def _is_silent_visual_shot(shot: dict) -> bool:
+    """无发声窗口且无旁白/对白的纯画面镜头，才允许确定性压缩."""
+    speech = shot.get("speech")
+    if isinstance(speech, dict) and bool(speech.get("windows")):
+        return False
+    if str(shot.get("narration_segment") or "").strip():
+        return False
+    return True
+
+
+def compress_minor_overtime_silent_shots(script: dict, *, max_sec: "float | None" = None) -> bool:
+    """进终审前确定性压缩小幅超时的纯画面镜头.
+
+    当正片 ``body_duration > DURATION_MAX_SEC`` 时，优先按比例下调无发声窗口
+    （``speech.windows`` 为空且无旁白）的纯画面镜头 ``duration``/``duration_sec``，
+    同步缩放镜内 ``motion_desc`` 时段标签与 ``keyframes[].t_sec`` 并重算时间轴；
+    守住 ``MIN_SHOT_DURATION`` 下限（有余量时优先守住 3.5s/4.0s 非阻断下限）。
+    返回是否实际执行了压缩。
+    """
+    if not isinstance(script, dict):
+        return False
+    shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
+    if not shots:
+        return False
+    limit = float(_mrt.DURATION_MAX_SEC if max_sec is None else max_sec)
+    if not math.isfinite(limit) or limit <= 0:
+        return False
+
+    orig_durs: list[float] = []
+    for s in shots:
+        try:
+            d = float(s.get("duration_sec") or s.get("duration") or 0)
+        except (TypeError, ValueError):
+            return False
+        if not math.isfinite(d) or d <= 0:
+            return False
+        orig_durs.append(d)
+
+    body_dur = sum(orig_durs)
+    if body_dur <= limit + 0.01:
+        return False
+    excess = body_dur - limit
+
+    from step01_script_gen.timecode import MIN_SHOT_DURATION
+    hard_floor = float(MIN_SHOT_DURATION)
+    last_idx = len(shots) - 1
+
+    eligible_indices = [i for i, s in enumerate(shots) if _is_silent_visual_shot(s)]
+    if not eligible_indices:
+        return False
+
+    # Pass 1: 优先守住 3.5s（末镜 4.0s）避免引发 shot_duration_below_min；
+    # 若 3.5s 线以上余量不足以吸收超额，再回退到 MIN_SHOT_DURATION 硬下限。
+    soft_floors = {}
+    for i in eligible_indices:
+        orig_d = orig_durs[i]
+        pref = max(hard_floor, 4.0) if (i == last_idx and orig_d >= 4.0) else max(hard_floor, 3.5)
+        soft_floors[i] = min(orig_d, pref)
+    soft_slack = sum(max(0.0, orig_durs[i] - soft_floors[i]) for i in eligible_indices)
+    if soft_slack + 1e-6 >= excess:
+        floors = soft_floors
+        total_slack = soft_slack
+    else:
+        floors = {i: min(orig_durs[i], hard_floor) for i in eligible_indices}
+        total_slack = sum(max(0.0, orig_durs[i] - floors[i]) for i in eligible_indices)
+        if total_slack + 1e-6 < excess:
+            return False
+
+    new_durs = list(orig_durs)
+    for i in eligible_indices:
+        slack_i = max(0.0, orig_durs[i] - floors[i])
+        if slack_i <= 0:
+            continue
+        target = orig_durs[i] - excess * (slack_i / total_slack)
+        new_durs[i] = round(max(floors[i], min(orig_durs[i], target)), 2)
+
+    # 消解两位小数四舍五入导致的微量余量（保证 sum(new_durs) <= limit）
+    guard_iter = 0
+    while sum(new_durs) > limit + 1e-6 and guard_iter < 1000:
+        guard_iter += 1
+        candidates = [i for i in eligible_indices if new_durs[i] - 0.01 >= floors[i] - 1e-9]
+        if not candidates:
+            break
+        pick = max(candidates, key=lambda idx: new_durs[idx] - floors[idx])
+        new_durs[pick] = round(max(floors[pick], new_durs[pick] - 0.01), 2)
+
+    if sum(new_durs) > limit + 1e-6:
+        return False
+
+    from step01_script_gen.kf_coverage import segments as _kf_segments
+    changed = False
+    for i in eligible_indices:
+        orig_d = orig_durs[i]
+        new_d = new_durs[i]
+        if new_d >= orig_d - 1e-9:
+            continue
+        shot = shots[i]
+        orig_motion = str(shot.get("motion_desc") or "")
+        orig_segs = _kf_segments(orig_motion, orig_d) if orig_motion else []
+        new_motion = _scale_motion_desc_times(orig_motion, orig_dur=orig_d, new_dur=new_d)
+        new_segs = _kf_segments(new_motion, new_d) if new_motion else []
+        shot["duration"] = new_d
+        shot["duration_sec"] = new_d
+        if orig_motion:
+            shot["motion_desc"] = new_motion
+        _scale_shot_keyframes(
+            shot, orig_dur=orig_d, new_dur=new_d,
+            orig_segs=orig_segs, new_segs=new_segs,
+        )
+        changed = True
+
+    if not changed:
+        return False
+    _mrt.write_timeline_from_durations(script)
+    _mrt._logger.info(
+        "[COMMIT] 进终审前确定性压缩纯画面镜头：正片 %.2fs → %.2fs（上限 %.2fs）"
+        % (body_dur, sum(new_durs), limit)
+    )
+    return True
+
+
 def _commit_step01_outputs(script: dict, novel_text: str, *,
                            plan: "dict | None" = None,
                            hook_ctx: "dict | None" = None,
@@ -427,6 +666,14 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         )
         if _errs:
             raise _mfz.FinalizeError("; ".join(_errs))
+        if compress_minor_overtime_silent_shots(_out):
+            from step01_script_gen.quality_issues import final_time_invariant_issues
+            _inv = final_time_invariant_issues(_out)
+            if _inv:
+                raise _mfz.FinalizeError(
+                    "; ".join(f"{i.code}@shot{i.shot_id}: {i.message}" for i in _inv)
+                )
+            _mrt.ensure_script_revision(_out)
         return _out
 
     try:

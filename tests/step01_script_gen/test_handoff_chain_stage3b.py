@@ -130,3 +130,113 @@ def test_prompt_block_lists_facts_positive(tmp_path):
 def test_prompt_block_without_losses_has_no_lost_line_negative():
     h = {"characters": {}, "lost_props": [], "scene_tail": {"location": ""}}
     assert "失落" not in ch.handoff_prompt_block(h)
+
+
+# ---------------------------------------------------------------------------
+# Stage 1：交接缺失 0 秒前置短路（fail-fast）
+# ---------------------------------------------------------------------------
+def test_main_fails_fast_when_chapter2_prior_handoff_missing(tmp_path, monkeypatch):
+    """chapter_002 无前章 chapter_handoff_state.json 时，入口在调用规划/提取前 0 秒失败."""
+    import pytest
+    import step01_script_gen.concurrent_extract as ce
+    import step01_script_gen.main as m
+    from step01_script_gen.orchestrator import generation as gen_mod
+
+    part_dir = tmp_path / "part_01_测试"
+    (part_dir / "chapter_001").mkdir(parents=True)
+    ch2 = part_dir / "chapter_002"
+    ch2.mkdir(parents=True)
+
+    called = {"read_chapter": 0, "extract": 0}
+
+    def _boom_read(*a, **k):
+        called["read_chapter"] += 1
+        raise AssertionError("不得进入章节读取")
+
+    def _boom_extract(*a, **k):
+        called["extract"] += 1
+        raise AssertionError("不得进入 concurrent_extract / 规划层")
+
+    monkeypatch.delenv(ch.PRIOR_EPISODE_DIR_ENV, raising=False)
+    monkeypatch.delenv(ch.ALLOW_MISSING_PRIOR_ENV, raising=False)
+    monkeypatch.setattr(m._mrt, "CHAPTER_DIR", ch2)
+    monkeypatch.setattr(m._mrt, "NOVEL_CHAPTER", 2)
+    monkeypatch.setattr(m._mrt, "OUTPUT_FILE", ch2 / "script_result.json")
+    monkeypatch.setattr(m._mrt, "SCRIPT_FILE", ch2 / "script_result.json")
+    monkeypatch.setattr(gen_mod, "read_chapter", _boom_read)
+    monkeypatch.setattr(ce, "extract_all_concurrent", _boom_extract)
+    monkeypatch.setattr(sys, "argv", ["step01_script_gen.main"])
+
+    with pytest.raises(ch.PriorHandoffMissingError) as exc_info:
+        m.main()
+
+    assert exc_info.value.status == "missing"
+    assert called == {"read_chapter": 0, "extract": 0}
+    assert not (ch2 / ".step01.lock").exists()
+
+
+def test_main_fails_fast_when_explicit_prior_episode_dir_missing(tmp_path, monkeypatch):
+    """显式设置 STEP01_PRIOR_EPISODE_DIR 但交接缺失时，即使第 1 章也 0 秒前置短路."""
+    import pytest
+    import step01_script_gen.concurrent_extract as ce
+    import step01_script_gen.main as m
+    from step01_script_gen.orchestrator import generation as gen_mod
+
+    ep1 = tmp_path / "chapter_001" / "ep_01"
+    ep2 = tmp_path / "chapter_001" / "ep_02"
+    ep1.mkdir(parents=True)
+    ep2.mkdir(parents=True)
+
+    called = {"extract": 0}
+    monkeypatch.setenv(ch.PRIOR_EPISODE_DIR_ENV, str(ep1))
+    monkeypatch.delenv(ch.ALLOW_MISSING_PRIOR_ENV, raising=False)
+    monkeypatch.setattr(m._mrt, "CHAPTER_DIR", ep2)
+    monkeypatch.setattr(m._mrt, "NOVEL_CHAPTER", 1)
+    monkeypatch.setattr(m._mrt, "OUTPUT_FILE", ep2 / "script_result.json")
+    monkeypatch.setattr(m._mrt, "SCRIPT_FILE", ep2 / "script_result.json")
+    monkeypatch.setattr(gen_mod, "read_chapter", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not read")))
+    monkeypatch.setattr(ce, "extract_all_concurrent", lambda *a, **k: called.__setitem__("extract", 1))
+    monkeypatch.setattr(sys, "argv", ["step01_script_gen.main"])
+
+    with pytest.raises(ch.PriorHandoffMissingError) as exc_info:
+        m.main()
+
+    assert exc_info.value.status == "missing"
+    assert called["extract"] == 0
+
+
+def test_ensure_prior_handoff_ready_allows_explicit_offline_bypass(tmp_path, monkeypatch):
+    ch2 = tmp_path / "part_01" / "chapter_002"
+    ch2.mkdir(parents=True)
+    (tmp_path / "part_01" / "chapter_001").mkdir(parents=True)
+    monkeypatch.setenv(ch.ALLOW_MISSING_PRIOR_ENV, "1")
+    info = ch.ensure_prior_handoff_ready(ch2, novel_chapter=2)
+    assert info["status"] == "bypassed"
+
+
+def test_main_fails_fast_when_prior_handoff_corrupt(tmp_path, monkeypatch):
+    """前章 chapter_handoff_state.json 损坏或未处于 COMMITTED 时同样 0 秒短路."""
+    import pytest
+    import step01_script_gen.concurrent_extract as ce
+    import step01_script_gen.main as m
+    from step01_script_gen.orchestrator import generation as gen_mod
+
+    part_dir = tmp_path / "part_01_测试"
+    ch1 = part_dir / "chapter_001"
+    ch2 = part_dir / "chapter_002"
+    ch1.mkdir(parents=True)
+    ch2.mkdir(parents=True)
+    (ch1 / ch.HANDOFF_FILENAME).write_text("{坏JSON", encoding="utf-8")
+
+    monkeypatch.delenv(ch.PRIOR_EPISODE_DIR_ENV, raising=False)
+    monkeypatch.delenv(ch.ALLOW_MISSING_PRIOR_ENV, raising=False)
+    monkeypatch.setattr(m._mrt, "CHAPTER_DIR", ch2)
+    monkeypatch.setattr(m._mrt, "NOVEL_CHAPTER", 2)
+    monkeypatch.setattr(m._mrt, "OUTPUT_FILE", ch2 / "script_result.json")
+    monkeypatch.setattr(m._mrt, "SCRIPT_FILE", ch2 / "script_result.json")
+    monkeypatch.setattr(gen_mod, "read_chapter", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not read")))
+    monkeypatch.setattr(ce, "extract_all_concurrent", lambda *a, **k: (_ for _ in ()).throw(AssertionError("should not extract")))
+    monkeypatch.setattr(sys, "argv", ["step01_script_gen.main"])
+
+    with pytest.raises(ch.PriorHandoffMissingError):
+        m.main()
