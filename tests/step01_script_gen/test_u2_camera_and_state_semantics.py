@@ -247,6 +247,48 @@ def test_time_jump_marker_suppresses_state_break():
     assert issues == []
 
 
+def test_disjoint_state_families_in_layouts_do_not_raise_stop_iteration():
+    """跨状态族（如上镜 wetness 湿透 → 下镜 hands 手持）无交集时安全跳过，不得抛 StopIteration."""
+    first = _shot(
+        index=1, scene="河湾", location="河湾",
+        lf_desc="甲湿透蹲踞船头",
+        frame_layouts=_layouts(
+            [{"name": "甲", "pose": "蹲踞", "states": ["湿透"]}],
+            [{"name": "甲", "pose": "蹲踞", "states": ["湿透"]}],
+        ),
+    )
+    second = _shot(
+        index=2, scene="河湾", location="河湾",
+        ff_desc="甲湿透蹲踞船头，右手持短刃",
+        frame_layouts=_layouts(
+            [{"name": "甲", "pose": "手持短刃", "states": ["湿透"]}],
+            [{"name": "甲", "pose": "手持短刃", "states": ["湿透"]}],
+        ),
+    )
+    issues, failures = cross_field_issues(_script(first, second))
+    assert failures == []
+    assert [i for i in issues if i.code == "adjacent_state_break"] == []
+
+
+def test_disjoint_state_families_in_text_path_do_not_raise_stop_iteration():
+    """文本路径前态（wetness）与后态（hands）不相交时不崩；后续若同族断裂仍检出."""
+    characters = [{"identifier": "甲"}]
+    first = _shot(index=1, scene="河湾", location="河湾", lf_desc="甲浑身湿透")
+    disjoint_second = _shot(index=2, scene="河湾", location="河湾", ff_desc="甲手持短刃")
+    issues, failures = cross_field_issues(_script(first, disjoint_second, characters=characters))
+    assert failures == []
+    assert [i for i in issues if i.code == "adjacent_state_break"] == []
+
+    mixed_second = _shot(
+        index=2, scene="河湾", location="河湾",
+        ff_desc="甲手持短刃，甲瞬间干爽如常",
+    )
+    issues2, failures2 = cross_field_issues(_script(first, mixed_second, characters=characters))
+    assert failures2 == []
+    breaks = [i for i in issues2 if i.code == "adjacent_state_break"]
+    assert len(breaks) == 1 and breaks[0].entity_id == "甲"
+
+
 # ---------------------------------------------------------------------------
 # 纯读
 # ---------------------------------------------------------------------------
