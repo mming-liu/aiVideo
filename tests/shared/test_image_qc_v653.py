@@ -101,15 +101,17 @@ def test_duplicate_chars_two_white_one_roster_white():
 
 
 def test_duplicate_chars_three_white_one_roster_white_still_critical():
-    """v6.x.x：三个白衣实体 vs 名单 1 个 → 仍 critical（真重复，n>=3）."""
+    """人数已有 person_count 独立兜底，同色计数 n>=3 亦统一降为 warning."""
     persons = [
         {"label": "person", "desc": "white robe lying"},
         {"label": "person", "desc": "white hanfu standing"},
         {"label": "person", "desc": "white robe background"},
     ]
     issues = iq._assert_duplicate_chars(persons, 3, _CHARS)
-    assert any(i.severity == "critical" for i in issues), \
-        f"n=3 应仍 critical（真重复），实测 {[i.severity for i in issues]}"
+    assert any(i.severity == "warning" for i in issues), \
+        f"n>=3 应降为 warning，实测 {[i.severity for i in issues]}"
+    assert not any(i.severity == "critical" for i in issues), \
+        f"色词计数不应触发 critical，实测 {[i.severity for i in issues]}"
 
 
 def test_duplicate_chars_legit_two_black():

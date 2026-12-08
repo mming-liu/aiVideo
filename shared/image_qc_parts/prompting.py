@@ -181,11 +181,14 @@ def build_qc_prompt(shot: dict, frame_kind: str, characters: list | None = None,
         )
     else:
         text_rule_item = (
-            "4. text_watermark 画面出现非场景自然物体的额外文字，尤其天空、水面、角落的书法标题、地名大字、字幕、水印或无关 logo"
+            "4. text_watermark 画面出现非场景自然物体的额外文字（如天空/水面/空白处/角落的额外地名大字、"
+            "书法标题、字幕、水印、无关 logo 或明显乱码）；场景中自然存在的建筑匾额、门牌、灯笼、招牌、书信等"
+            "环境自带文字不得归类为 text_watermark"
         )
         text_json_rule = (
-            "category 只能从以上列表选；若画面出现任何非剧情需要的额外地名大字/天空或角落书法标题/字幕/水印/logo，"
-            "has_unwanted_text 必须为 true 且附带 text_watermark critical 条目；has_hallucination 为 true 当且仅当存在至少一个 critical。"
+            "category 只能从以上列表选；场景自然建筑匾额、门牌、灯笼、招牌、书信等环境自带文字不得判为 text_watermark，"
+            "仅当画面出现天空/水面/空白处/角落的额外地名大字、书法标题、字幕、水印、无关 logo 或明显乱码时，"
+            "has_unwanted_text 才为 true 且附带 text_watermark critical 条目；has_hallucination 为 true 当且仅当存在至少一个 critical。"
         )
 
     lines = [

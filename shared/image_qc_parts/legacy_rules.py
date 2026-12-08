@@ -319,14 +319,14 @@ def _assert_action_consistency(persons: list[dict], prompt_text: str) -> list[Qc
                     issues.append(QcIssue(
                         category="action_mismatch",
                         description=f"图中人物持有物品（{who}），描述未提及任何可持物",
-                        severity="critical" if strong else "warning",
+                        severity="warning",
                     ))
                 continue
             if not any(z in t for z in zhs):
                 issues.append(QcIssue(
                     category="action_mismatch",
                     description=f"图中人物动作「{zhs[0]}」({en}) 未出现在描述中（{who}）",
-                    severity="critical" if strong else "warning",
+                    severity="warning",
                 ))
     return issues
 
@@ -372,11 +372,9 @@ def _assert_duplicate_chars(persons: list[dict], expected: int | None,
             continue
         roster_n = roster_text.count(color)
         if roster_n < 2:
-            # v6.x.x：夜景镜「神秘人黑衣 + 阴影里其他角色」易被 L1 误判为
-            # 同一色重复（hook 镜实抽 entry 4/6/7 验证 person_count=3 但误报
-            # "黑色人物出现 2 次"）。软化措辞提示 L1 二次确认，n>=3 仍升 critical
-            # 视为真重复；n==2 降 warning 避免一票否决。
-            severity = "critical" if n >= 3 else "warning"
+            # 3 人以上群像或暗调夜景下 VLM 易把多人标成 black/gray/brown，
+            # 且人数本身已有专门 person_count 断言拦底，色词计数统一降为 warning。
+            severity = "warning"
             issues.append(QcIssue(
                 category="extra_person",
                 description=(
@@ -678,7 +676,7 @@ def build_claim_checks_spec(shot: dict, frame_kind: str, kf_index: int | None = 
         where = kind + (f"的{surface}" if surface else "")
         qs.append({
             "q": f"画面是否表现：{name}位于{where}上（未落在该承载面外侧）？",
-            "expect": "yes", "key": True, "reliability": "high",
+            "expect": "yes", "key": True, "reliability": "low",
         })
     # P1-B: off_screen 缺席断言（spec on_screen=false → 画面中是否已无）；
     # 判定走 is_on_screen（缺省 True）——只有显式 false 才出缺席断言
@@ -689,7 +687,7 @@ def build_claim_checks_spec(shot: dict, frame_kind: str, kf_index: int | None = 
         if name:
             qs.append({
                 "q": f"画面中是否已无{name}？",
-                "expect": "yes", "key": True,
+                "expect": "yes", "key": True, "reliability": "low",
             })
     # 3) 视线（key=True，视线答错走 regen）
     # 09-13 gaze 状态豁免：角色处于「双目紧闭/昏迷」等无视线状态时即使 spec
@@ -745,7 +743,8 @@ def build_claim_checks_spec(shot: dict, frame_kind: str, kf_index: int | None = 
     #   - spec 道具状态正确性未经实抽验证，有执法错误风险
     #   首错只 warning，连错才升级 critical，避免误烧重抽额度
     for q in qs:
-        if "持有" in q.get("q", ""):
+        qt = q.get("q", "")
+        if "持有" in qt or "未落在该承载面外侧" in qt or qt.startswith("画面中是否已无"):
             q["reliability"] = "low"
     qs.sort(key=lambda q: not q["key"])
     return qs[:8]  # per-frame ≤8 问（腾出视线/道具名额）
@@ -781,8 +780,9 @@ def _build_text_watermark_question(text_spec: dict | None) -> dict:
         }
     return {
         "q": (
-            "画面是否完全没有非场景自然物体的额外地名标题、天空/水面/角落书法大字、"
-            "字幕、水印或无关 logo？"
+            "画面是否完全没有额外的地名标题、天空/水面/角落书法大字、"
+            "字幕、水印、无关 logo 或明显乱码？（场景中自然存在的建筑匾额、"
+            "门牌、灯笼、招牌、书信等环境自带文字不算问题）"
         ),
         "expect": "yes",
         "key": True,
