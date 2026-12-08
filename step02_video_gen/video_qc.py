@@ -276,9 +276,6 @@ def _frame_similarity_at(video_path: Path, ref_frame_path: Path, *,
     return sim, method
 
 
-def _first_frame_similarity(video_path: Path, first_frame_path: Path) -> tuple[dict, str]:
-    """首帧结构相似度（向后兼容包装）：委托 :func:`_frame_similarity_at`."""
-    return _frame_similarity_at(video_path, first_frame_path, position="first")
 
 
 def probe_video_media(video_path: Path, *, expected_duration: float | None = None,

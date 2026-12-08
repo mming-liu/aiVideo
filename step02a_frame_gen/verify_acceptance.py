@@ -58,15 +58,6 @@ def _qc_passed(
     return st.get("status") == "qc_passed"
 
 
-def _roles_for_outputs(outputs: dict) -> list[str]:
-    roles = []
-    if outputs.get("ff"):
-        roles.append("first_frame")
-    if outputs.get("lf"):
-        roles.append("last_frame")
-    for _name in (outputs.get("keyframes") or {}):
-        roles.append("keyframe")
-    return roles
 
 
 def _verify_shot(

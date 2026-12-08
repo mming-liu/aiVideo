@@ -168,8 +168,6 @@ def _uncovered_total(start: float, end: float, windows: list) -> float:
     return sum(max(0.0, seg_end - seg_start) for seg_start, seg_end in segments)
 
 
-def _overlaps(start: float, end: float, windows: list) -> bool:
-    return any(not (end < w_start or start > w_end) for w_start, w_end in windows)
 
 
 def _parse_srt_last_end(path: Path) -> tuple[float | None, str]:
