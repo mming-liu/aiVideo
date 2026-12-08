@@ -158,6 +158,15 @@ _AUDIT_SYSTEM = """你是独立分镜审查员。不要证明脚本优秀，只�
 - 合法的场景转换、时间跳跃与常规过程省略不算缺陷。报「信息缺失」必须说明观众缺少哪一项必要信息、已有前文为何不足；报「状态矛盾」必须先核对时间关系与状态变化依据。
 """
 
+_VERIFY_ONLY_AUDIT_SYSTEM = """你是分镜验修审核员（VERIFICATION_ONLY 窄化验修模式）。不要全章重审、不要挑措辞/节奏/次要微瑕。
+**只输出 JSON**（严格遵守给定 schema：不要 markdown 报告、不要标题、不要项目符号列表、不要在 JSON 之外写任何说明）。
+本轮**只做两件事**：
+1. 对照 `# 本轮待核销阻塞清单（pending_issues）` 逐条判定是否已真正解决：只有原问题**仍未解决**时才继续输出；已解决的条目不要再输出；
+2. 仅当本次对 `changed_shots` 的修改**直接引入了 Tier-1 致命穿帮**（DEAD_CHARACTER_PRESENT / DEAD_CHARACTER_ON_SCREEN / CHARACTER_IDENTITY_CONFLICT / SUBJECT_DISAPPEAR / SUBJECT_MISSING_FROM_LAYOUT / FACT_MISSING / DURATION_OVER_LIMIT / PROP_CONTINUITY / PROMPT_INCOMPLETE / FRAME_LAYOUT_MISSING）时，才报告新条目。
+**严禁**对未改动镜头（含相邻只读摘要镜）翻案，**严禁**把旧 warning/advisory 升级为 blocking，**严禁**新挑任何 Tier-2 措辞、节奏或时序微瑕。若 `pending_issues` 已全部解决且改动镜头未引入新 Tier-1 致命穿帮，直接返回 {"issues": []}。
+输出字段契约：每条 issue 必填 `code`（不带 `model_audit_` 前缀的裸大写码，如 `DEAD_CHARACTER_ON_SCREEN`）、`severity`、`shot_id`（裸数字字符串，钩子填 `"0"`）、`frame_id`、`entity_id`、`field_path`、`evidence`（只保留 `field_path` 内逐字连续片段）、`impact`、`minimal_fix`、`repair_targets`（成对 `{shot_id, field_path}` 列表）；不要用 `message` 代替 `impact` 与 `minimal_fix`。
+"""
+
 
 # 送给审计的镜头字段（v6.114）：**审查规则要求逐镜检查错词/重复/截断**，而这里
 # 此前没有 `prompt` —— 模型看不到该字段却被告知要审它（提示与输入范围不一致）。
@@ -535,12 +544,161 @@ def content_metadata(metadata: "dict | None") -> dict:
     return {k: v for k, v in (metadata or {}).items() if k not in _DIAGNOSTIC_METADATA_KEYS}
 
 
+def _shot_key_token(raw) -> str:
+    s = str(raw if raw is not None else "").strip()
+    if s.lower() in ("hook", "0"):
+        return "hook"
+    if s.lower().startswith("shot_"):
+        s = s[5:]
+    return str(int(s)) if s.isdigit() else s
+
+
+def _summarize_neighbor_shot(shot: dict) -> str:
+    """未改动邻镜的只读单行摘要（仅作跨镜对照，不给完整可翻案细节）."""
+    idx = shot.get("index")
+    layouts = shot.get("frame_layouts") if isinstance(shot.get("frame_layouts"), dict) else {}
+
+    def _frame_brief(rows) -> str:
+        if not isinstance(rows, list):
+            return ""
+        parts = []
+        for r in rows:
+            if not isinstance(r, dict):
+                continue
+            nm = str(r.get("name") or "")
+            on = "在场" if r.get("on_screen") is not False else "画外"
+            props = ",".join(str(p) for p in (r.get("props") or []) if p)
+            parts.append(f"{nm}({on}{('/' + props) if props else ''})")
+        return "、".join(parts)
+
+    return (
+        f"镜{idx} [scene={shot.get('scene') or ''}, location={shot.get('location') or ''}]: "
+        f"ff={str(shot.get('ff_desc') or '')[:80]} [{_frame_brief(layouts.get('ff'))}] ｜ "
+        f"lf={str(shot.get('lf_desc') or '')[:80]} [{_frame_brief(layouts.get('lf'))}]"
+    )
+
+
+def _strip_model_audit_prefix(raw: object) -> str:
+    """剥离重复的 `model_audit_` 前缀，避免回流或二次拼接产生双重前缀."""
+    code = str(raw or "").strip()
+    while code.lower().startswith("model_audit_"):
+        code = code[len("model_audit_"):]
+    return code
+
+
+def _compact_pending_issues(pending_issues: "list | None") -> list[dict]:
+    out: list[dict] = []
+    for p in (pending_issues or ()):
+        if not isinstance(p, dict):
+            continue
+        out.append({
+            "code": _strip_model_audit_prefix(p.get("code")),
+            "shot_id": str(p.get("shot_id") if p.get("shot_id") is not None else ""),
+            "frame_id": str(p.get("frame_id") or ""),
+            "entity_id": str(p.get("entity_id") or ""),
+            "field_path": str(p.get("field_path") or ""),
+            "evidence": str(p.get("evidence") or ""),
+            "message": str(p.get("message") or ""),
+            "repair_targets": p.get("repair_targets") if isinstance(p.get("repair_targets"), list) else [],
+        })
+    return out
+
+
+def _verify_only_context_block(novel_text: str, plan: dict | None, script: dict, *,
+                               changed_shots: "set | None" = None,
+                               audit_shot_indices: "set | None" = None,
+                               pending_issues: "list | None" = None) -> str:
+    """Round 1+ `verify_only=True` 窄化验修上下文：只送改动镜完整 JSON + ±1 邻镜只读摘要 + pending_issues."""
+    raw_chg = changed_shots if changed_shots is not None else (audit_shot_indices or ())
+    chg_tokens = {_shot_key_token(x) for x in raw_chg if _shot_key_token(x)}
+    shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
+    chg_ints = {int(t) for t in chg_tokens if t.isdigit()}
+    neighbor_ints = set()
+    for n in chg_ints:
+        neighbor_ints.update((n - 1, n + 1))
+    neighbor_ints -= chg_ints
+
+    changed_list, neighbor_lines, other_lines = [], [], []
+    for s in shots:
+        try:
+            idx = int(s.get("index"))
+        except (TypeError, ValueError):
+            continue
+        if idx in chg_ints:
+            changed_list.append({_f: s.get(_f) for _f in _COMPACT_SHOT_FIELDS})
+        elif idx in neighbor_ints:
+            neighbor_lines.append(_summarize_neighbor_shot(s))
+        else:
+            other_lines.append("镜%s: " % idx + "；".join(
+                "%s=%s" % (_f, s.get(_f))
+                for _f in _DELTA_INDEX_FIELDS if s.get(_f) not in (None, "")))
+
+    chg_txt = "、".join(
+        (["hook"] if "hook" in chg_tokens else []) + [str(i) for i in sorted(chg_ints)]
+    ) or "（空）"
+    totals = _compact_script(script)
+    hook_payload = script.get("hook") if "hook" in chg_tokens else None
+    pending_compact = _compact_pending_issues(pending_issues)
+    band = _audit_duration_rule_values()
+
+    return f"""# 验修模式（VERIFICATION_ONLY）
+- 本轮 `changed_shots`：镜 {chg_txt}
+- **只允许做两件事**：
+  1. 逐条核销下方 `pending_issues`：已解决的不输出，**仍未解决**的保留输出；
+  2. 仅当本次对 `changed_shots` 的修改**直接引入 Tier-1 致命穿帮**（`DEAD_CHARACTER_PRESENT` / `DEAD_CHARACTER_ON_SCREEN` / `CHARACTER_IDENTITY_CONFLICT` / `SUBJECT_DISAPPEAR` / `SUBJECT_MISSING_FROM_LAYOUT` / `FACT_MISSING` / `DURATION_OVER_LIMIT` / `PROP_CONTINUITY` / `PROMPT_INCOMPLETE` / `FRAME_LAYOUT_MISSING`）时才输出新条目；
+- **严禁**：对未改动邻镜或上下文镜翻案重审、把旧 `warning`/`advisory` 升级为 `blocking`、或新挑 Tier-2 措辞/时序/阶段微瑕。
+- 正片上限参考：{band['duration_min']}–{band['duration_max']} 秒（只按 `body_duration` 判；增量验修不重复因邻镜微差挑时长之外的翻案）。
+
+# 原文（供事实与生死核对）
+{(novel_text or '')[:AUDIT_NOVEL_MAX_CHARS]}
+
+# 故事规划
+{json.dumps(_compact_plan_for_audit(plan), ensure_ascii=False)}
+
+# 本轮待核销阻塞清单（pending_issues，共 {len(pending_compact)} 条）
+{json.dumps(pending_compact, ensure_ascii=False)}
+
+# 本轮改动镜头（changed_shots）完整内容
+{json.dumps({"hook": hook_payload, "shots": changed_list,
+             "total_duration": totals.get("total_duration"),
+             "body_duration": totals.get("body_duration"),
+             "hook_duration": totals.get("hook_duration")},
+            ensure_ascii=False)}
+
+# 相邻前后镜只读摘要（仅对照连续性，严禁对未改动镜单独报错）
+{chr(10).join(neighbor_lines) or "（无）"}
+
+# 其余镜头索引（只读参考）
+{chr(10).join(other_lines) or "（无）"}"""
+
+
 def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
                        audit_focus: list[str] | None = None,
                        metadata: dict | None = None,
-                       audit_shot_indices: "set | None" = None) -> str:
+                       audit_shot_indices: "set | None" = None,
+                       *,
+                       verify_only: bool = False,
+                       changed_shots: "set | None" = None,
+                       pending_issues: "list | None" = None) -> str:
     focus_lines = "\n".join(f"- {item}" for item in (audit_focus or [])) or "- 无额外定向项"
     metadata_text = json.dumps(content_metadata(metadata), ensure_ascii=False, indent=2)
+    if verify_only:
+        context = _verify_only_context_block(
+            novel_text, plan, script,
+            changed_shots=changed_shots,
+            audit_shot_indices=audit_shot_indices,
+            pending_issues=pending_issues,
+        )
+        return f"""# 审查元数据
+{metadata_text}
+
+# 定向审查项
+{focus_lines}
+
+{context}
+
+{_repair_targets_rule_block()}
+"""
     # R2（2026-12-06）：`audit_shot_indices` 非空 = 增量终审——只给这些镜头的
     # 完整 JSON（默认 `None` = 全章，行为与旧版逐字一致）。
     if audit_shot_indices:
@@ -876,6 +1034,7 @@ def _audit_request_params(
     model: "str | None",
     reasoning_effort: "str | None" = None,
     audit_shot_indices: "set | None" = None,
+    verify_only: bool = False,
 ) -> dict:
     """**进请求**、且参与「是不是同一份请求」判定的那部分参数（**唯一源**）.
 
@@ -891,13 +1050,14 @@ def _audit_request_params(
     """
     _channel_provider, _channel_model = resolve_audit_channel()
     return {
-        "system_prompt": _AUDIT_SYSTEM,
+        "system_prompt": _VERIFY_ONLY_AUDIT_SYSTEM if verify_only else _AUDIT_SYSTEM,
+        "verify_only": bool(verify_only),
         "schema": AUDIT_SCHEMA,
         "temperature": AUDIT_TEMPERATURE,
         "max_tokens": _env_int("AUDIT_MAX_OUTPUT_TOKENS", 16000, minimum=1),
         "reasoning_effort": _resolve_audit_reasoning_effort(
             reasoning_effort=reasoning_effort,
-            is_delta=bool(audit_shot_indices),
+            is_delta=bool(audit_shot_indices or verify_only),
         ),
         "channel_provider": _channel_provider or "",
         "channel_model": _channel_model or "",
@@ -911,7 +1071,10 @@ def final_audit_request_identity(novel_text: str, plan: dict | None, script: dic
                                  metadata: dict | None = None,
                                  model: str | None = None,
                                  audit_shot_indices: "set | None" = None,
-                                 reasoning_effort: str | None = None) -> str:
+                                 reasoning_effort: str | None = None,
+                                 verify_only: bool = False,
+                                 changed_shots: "set | None" = None,
+                                 pending_issues: "list | None" = None) -> str:
     """这次审计**将会发出的那一条请求**的身份（纯函数：不发请求、不读盘、不写盘）.
 
     既定规则（总计划 §1.3）禁止「同一 revision 反复调用 full audit 博一次偶然 PASS」。
@@ -927,10 +1090,14 @@ def final_audit_request_identity(novel_text: str, plan: dict | None, script: dic
             model=model,
             reasoning_effort=reasoning_effort,
             audit_shot_indices=audit_shot_indices,
+            verify_only=verify_only,
         ),
         "user_prompt": build_audit_prompt(novel_text, plan, script,
                                           audit_focus=audit_focus, metadata=metadata,
-                                          audit_shot_indices=audit_shot_indices),
+                                          audit_shot_indices=audit_shot_indices,
+                                          verify_only=verify_only,
+                                          changed_shots=changed_shots,
+                                          pending_issues=pending_issues),
     }
     return _hashlib.sha256(
         _json.dumps(_blob, ensure_ascii=False, sort_keys=True).encode("utf-8")
@@ -1206,6 +1373,9 @@ def run_same_model_audit_with_status(
     min_useful_sec: float | None = None,
     audit_shot_indices: "set | None" = None,
     reasoning_effort: str | None = None,
+    verify_only: bool = False,
+    changed_shots: "set | None" = None,
+    pending_issues: "list | None" = None,
 ) -> AuditResult:
     """Run audit while preserving failure state for logs and repair acceptance.
 
@@ -1223,6 +1393,7 @@ def run_same_model_audit_with_status(
         model=model,
         reasoning_effort=reasoning_effort,
         audit_shot_indices=audit_shot_indices,
+        verify_only=verify_only,
     )
     channel_provider = _params["channel_provider"] or None
     channel_model = _params["channel_model"] or None
@@ -1241,7 +1412,10 @@ def run_same_model_audit_with_status(
     req = TextGenerationRequest(
         system_prompt=_params["system_prompt"],
         user_prompt=build_audit_prompt(novel_text, plan, script, audit_focus=audit_focus, metadata=metadata,
-                                       audit_shot_indices=audit_shot_indices),
+                                       audit_shot_indices=audit_shot_indices,
+                                       verify_only=verify_only,
+                                       changed_shots=changed_shots,
+                                       pending_issues=pending_issues),
         max_tokens=_audit_max_tokens,
         temperature=_params["temperature"],
         json_schema=_params["schema"],
@@ -1458,10 +1632,18 @@ def run_same_model_audit_with_status(
             severity = "advisory"
         _sid = d.get("shot_id")
         shot_id = str(_sid).strip() if _sid is not None and str(_sid).strip() else None
+        _bare_code = _strip_model_audit_prefix(d.get("code"))
+        _impact_raw = d.get("impact")
+        _fix_raw = d.get("minimal_fix")
+        _raw_msg = str(d.get("message") or "").strip()
+        if str(_impact_raw or "").strip() or str(_fix_raw or "").strip() or not _raw_msg:
+            _issue_msg = f"{_impact_raw or ''}；建议：{_fix_raw or ''}"
+        else:
+            _issue_msg = _raw_msg
         out.append(Issue(
-            code=f"model_audit_{d.get('code') or 'issue'}",
+            code=f"model_audit_{_bare_code or 'issue'}",
             severity=severity,
-            message=f"{d.get('impact') or ''}；建议：{d.get('minimal_fix') or ''}",
+            message=_issue_msg,
             shot_id=shot_id,
             frame_id=str(d.get("frame_id") or ""),
             entity_id=str(d.get("entity_id") or ""),

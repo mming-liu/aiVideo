@@ -44,7 +44,7 @@ def test_actual_repair_request_consumes_shot_replacement_example(commit_env, mon
         holder["script"] = copy.deepcopy(current)
         sid = str(current["shots"][0]["index"])
         issues = [] if not _has_phantom(current) else [{
-            "code": "model_audit_LAYOUT_PHANTOM_ENTITY",
+            "code": "model_audit_SUBJECT_MISSING_FROM_LAYOUT",
             "severity": "visual_risk",
             "shot_id": sid,
             "entity_id": "未注册路人",

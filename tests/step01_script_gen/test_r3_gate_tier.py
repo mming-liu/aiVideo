@@ -1,14 +1,11 @@
 # -*- coding: utf-8 -*-
-"""R3 两级门禁硬划界：Tier 2 纯措辞/占位族 advisory 落盘（2026-12-06，零模型）.
+"""语义终审两级门禁：Tier-1 致命穿帮白名单 + Tier-2 统一降为 advisory（零模型）.
 
-两级划界口径（治本计划 R3-2）：
-  · **Tier 1（BLOCK）**：必导致下游崩溃、违背硬契约或严重剧情穿帮——不变；
-  · **Tier 2（advisory）**：风格/措辞/细节瑕疵，允许落盘进人工审核。
-
-保守入表：只收「全部缺陷都不满足 Tier 1」的族（TEXT_GRAMMAR_ERROR /
-PERFORMANCE_PLACEHOLDER）。STATE_CHAIN_CONFLICT 等实跑里是尸位矛盾载体的
-族**刻意不入表**（自动区分「非致命措辞」无可靠判据，见
-`final_audit._TIER2_ADVISORY_CODES` 注释）——防放水。
+两级划界口径（2026-12-08 单调收敛方案）：
+  · **Tier-1（白名单内，一票否决）**：保持 blocking，进入修复/核销；
+  · **Tier-2（白名单外全部自报项）**：统一降为 `advisory`（保留原文 `message`/
+    `evidence`/`repair_targets`，并在 `payload["tier2_downgrades"]` 记录计数与 code 列表），
+    提交门绝不因 Tier-2 残留而 BLOCK。
 """
 from __future__ import annotations
 
@@ -20,58 +17,126 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from step01_script_gen.orchestrator.final_audit import (   # noqa: E402
-    _TIER2_ADVISORY_CODES, _audit_blocking_records,
+    _TIER1_BLOCKING_CODES, _audit_blocking_records,
     _downgrade_tier2_advisories,
 )
 
 
 def _issue(code, severity="blocking", **kw):
-    return {"code": code, "severity": severity, "message": "m",
-            "evidence": "e", **kw}
+    return {
+        "code": code,
+        "severity": severity,
+        "message": "m",
+        "evidence": "e",
+        "repair_targets": [{"shot_id": "1", "field_path": "ff_desc"}],
+        **kw,
+    }
 
 
-def test_tier2_codes_are_downgraded_with_and_without_prefix():
-    issues = [_issue("TEXT_GRAMMAR_ERROR"),
-              _issue("model_audit_PERFORMANCE_PLACEHOLDER")]
-    out, n = _downgrade_tier2_advisories(issues)
-    assert n == 2
-    assert all(str(i["severity"]).lower() == "warning" for i in out)
-    # 诊断要素原样保留（只动 severity）
-    assert out[0]["message"] == "m" and out[0]["evidence"] == "e"
+def test_tier1_whitelist_exact_members():
+    assert _TIER1_BLOCKING_CODES == frozenset({
+        "DEAD_CHARACTER_PRESENT",
+        "DEAD_CHARACTER_ON_SCREEN",
+        "CHARACTER_IDENTITY_CONFLICT",
+        "SUBJECT_DISAPPEAR",
+        "SUBJECT_MISSING_FROM_LAYOUT",
+        "FACT_MISSING",
+        "DURATION_OVER_LIMIT",
+        "PROP_CONTINUITY",
+        "PROMPT_INCOMPLETE",
+        "FRAME_LAYOUT_MISSING",
+    })
 
 
-def test_tier1_codes_are_never_downgraded():
-    """尸位矛盾/道具/主体类族（实跑 Tier 1 载体）保持 blocking——防放水."""
-    issues = [_issue("model_audit_STATE_CHAIN_CONFLICT"),
-              _issue("PROP_CONTINUITY"),
-              _issue("MISSING_LAYOUT_SUBJECT"),
-              _issue("model_audit_SUPPORT_CONFLICT")]
-    out, n = _downgrade_tier2_advisories(issues)
-    assert n == 0
+def test_tier2_codes_are_downgraded_to_advisory_with_diagnostics():
+    issues = [
+        _issue("FF_RESULT_LEAK"),
+        _issue("model_audit_KF_STAGE_MISMATCH"),
+        _issue("model_audit_SPATIAL_CONTINUITY_CONFLICT"),
+        _issue("GAZE_TARGET_CONFLICT"),
+        _issue("ACTION_UNSUPPORTED"),
+        _issue("STATE_CHAIN_CONFLICT"),
+        _issue("TEXT_GRAMMAR_ERROR"),
+        _issue("PERFORMANCE_PLACEHOLDER"),
+    ]
+    out, info = _downgrade_tier2_advisories(issues)
+    assert info["count"] == 8
+    assert info["codes"] == [
+        "FF_RESULT_LEAK",
+        "KF_STAGE_MISMATCH",
+        "SPATIAL_CONTINUITY_CONFLICT",
+        "GAZE_TARGET_CONFLICT",
+        "ACTION_UNSUPPORTED",
+        "STATE_CHAIN_CONFLICT",
+        "TEXT_GRAMMAR_ERROR",
+        "PERFORMANCE_PLACEHOLDER",
+    ]
+    assert all(str(i["severity"]).lower() == "advisory" for i in out)
+    # 原字段原样保留（只降 severity）
+    assert out[0]["message"] == "m"
+    assert out[0]["evidence"] == "e"
+    assert out[0]["repair_targets"] == [{"shot_id": "1", "field_path": "ff_desc"}]
+
+
+def test_tier1_codes_stay_blocking_with_and_without_prefix():
+    issues = [
+        _issue("DEAD_CHARACTER_PRESENT"),
+        _issue("model_audit_SUBJECT_DISAPPEAR"),
+        _issue("model_audit_PROP_CONTINUITY"),
+        _issue("CHARACTER_IDENTITY_CONFLICT"),
+    ]
+    out, info = _downgrade_tier2_advisories(issues)
+    assert info == {"count": 0, "codes": []}
     assert all(str(i["severity"]).lower() == "blocking" for i in out)
 
 
 def test_non_blocking_severity_is_untouched():
-    issues = [_issue("TEXT_GRAMMAR_ERROR", "warning"),
-              _issue("PERFORMANCE_PLACEHOLDER", "info")]
-    out, n = _downgrade_tier2_advisories(issues)
-    assert n == 0
-    assert [i["severity"] for i in out] == ["warning", "info"]
+    issues = [
+        _issue("FF_RESULT_LEAK", "warning"),
+        _issue("KF_STAGE_MISMATCH", "info"),
+        _issue("SPATIAL_CONTINUITY_CONFLICT", "advisory"),
+    ]
+    out, info = _downgrade_tier2_advisories(issues)
+    assert info == {"count": 0, "codes": []}
+    assert [i["severity"] for i in out] == ["warning", "info", "advisory"]
 
 
-def test_downgraded_entries_leave_the_blocking_view():
-    """降级后的条目不再进 `_audit_blocking_records`（不连坐整章 BLOCK）."""
-    payload = {"issues": [
-        _issue("model_audit_TEXT_GRAMMAR_ERROR"),
-        _issue("model_audit_MISSING_LAYOUT_SUBJECT"),
-    ]}
-    payload["issues"], _ = _downgrade_tier2_advisories(payload["issues"])
-    blocking = {str(i.get("code")) for i in _audit_blocking_records(payload)}
-    assert blocking == {"model_audit_MISSING_LAYOUT_SUBJECT"}
+def test_downgraded_entries_leave_blocking_view_and_enter_payload_diag(monkeypatch):
+    """降级后的 Tier-2 不进入 `_audit_blocking_records`；`_run_final_semantic_audit` 记录降级数与 codes."""
+    from step01_script_gen import audit as au
+    from step01_script_gen import commit_gate as cg
+    from step01_script_gen.orchestrator import final_audit as fa
+    from step01_script_gen.quality_issues import Issue
+    from _text_gen import models as tm
 
+    monkeypatch.setattr(cg, "pre_audit_enabled", lambda: False)
+    monkeypatch.setattr(fa, "_write_audit_adjudication", lambda *a, **k: None)
 
-def test_tier2_table_stays_minimal():
-    """入表门槛是「全族无 Tier 1 风险」——表必须保持最小（防回潮放水）."""
-    assert _TIER2_ADVISORY_CODES <= {
-        "TEXT_GRAMMAR_ERROR", "PERFORMANCE_PLACEHOLDER",
+    def fake_audit(*a, **k):
+        res = au.AuditResult("ok", [], "")
+        res.issues = [
+            Issue(code="model_audit_FF_RESULT_LEAK", severity="visual_risk",
+                  message="首帧结果提前", shot_id="7", field_path="ff_desc",
+                  evidence="弯竿", repair_targets=[{"shot_id": "7", "field_path": "ff_desc"}],
+                  repairable=True),
+            Issue(code="model_audit_KF_STAGE_MISMATCH", severity="visual_risk",
+                  message="stage 不符", shot_id="8", field_path="keyframes[0].desc",
+                  evidence="水面平静", repair_targets=[{"shot_id": "8", "field_path": "keyframes[0].desc"}],
+                  repairable=True),
+            Issue(code="model_audit_PROP_CONTINUITY", severity="visual_risk",
+                  message="道具矛盾", shot_id="8", field_path="prompt",
+                  evidence="斜插一枝步摇", repair_targets=[{"shot_id": "8", "field_path": "prompt"}],
+                  repairable=True),
+        ]
+        res.usage = tm.TextGenerationResult(success=True, text="{}").usage
+        return res
+
+    monkeypatch.setattr(au, "run_same_model_audit_with_status", fake_audit)
+    payload = fa._run_final_semantic_audit({"shots": [], "characters": []}, "原文", {})
+    assert payload["tier2_downgrades"] == {
+        "count": 2,
+        "codes": ["FF_RESULT_LEAK", "KF_STAGE_MISMATCH"],
     }
+    blocking = {str(i.get("code")) for i in _audit_blocking_records(payload)}
+    assert blocking == {"model_audit_PROP_CONTINUITY"}
+    assert [i["severity"] for i in payload["issues"] if "FF_RESULT_LEAK" in i["code"]][0] == "advisory"

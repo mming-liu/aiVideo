@@ -34,7 +34,7 @@ from tests.step01_script_gen.test_step01_commit import (      # noqa: E402
     _audit_payload, _fake_audit, _script, chapter)
 
 _BLOCKING = {
-    "code": "model_audit_x", "shot_id": "1", "severity": "visual_risk",
+    "code": "model_audit_PROMPT_INCOMPLETE", "shot_id": "1", "severity": "visual_risk",
     "message": "m", "field_path": "prompt",
     # 2026-11-14 P1/G1：**必须带可判的判据证据**。
     # G1 收紧后「证据缺失/过短」不再被跳过，而是**保留未关闭**（待复核）——
