@@ -12,6 +12,8 @@
         --script <chapter_002>/script_result.json --chapter 2 --json
 
 退出码：0 = 无告警；1 = 有 advisory 告警（仍属正常，便于 CI 区分）；2 = 输入错误。
+
+本模块只读既有产物，不写 output/、不触发模型调用；重复执行结果幂等。
 """
 from __future__ import annotations
 
