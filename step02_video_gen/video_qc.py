@@ -959,6 +959,15 @@ def _contact_sheet_text_policy(shot: dict | None) -> list[str]:
     return list(dict.fromkeys(allowed))
 
 
+#: 文字合同豁免（Phase B WS2：与 `shared/image_qc_parts/prompting.py` 的
+#: conservative 模式同源口径）。视频抽帧会压缩画面，环境自带牌匾/灯笼文字
+#: 极易被读成「乱码/水印」误判 critical；画面层已明确豁免，视频层必须同合同。
+_NATURAL_SIGNAGE_EXEMPTION = (
+    "场景中自然存在的建筑匾额/门牌/灯笼/招牌/对联/书信等环境自带文字不算违规，"
+    "只有叠加的字幕、水印、logo、天空/水面/空白处大字或明显乱码才算"
+)
+
+
 def build_contact_sheet_prompt(shot: dict | None = None,
                                characters: list | None = None, *,
                                has_first_ref: bool = False,
@@ -969,12 +978,18 @@ def build_contact_sheet_prompt(shot: dict | None = None,
     与 legacy ``maybe_qc_sync`` 的逐帧 prompt 不同：这里要求模型**横向对比**
     多个时间点（并排图鉴伪更稳），只输出 4 项严格 JSON；显式要求忽略画风差异、
     手指细节与正常运镜，避免把模型重绘误判成 critical。
+    文字合同与图片 QC conservative 模式同源：自然建筑匾额/门牌/灯笼/招牌/书信
+    豁免（压缩抽帧下这些最易被误读成乱码），只查非剧情叠加文字与水印。
     """
     main_subject = str((shot or {}).get("main_subject") or "").strip() or "（未提供，按画面判断）"
     names = _contact_sheet_character_names(shot, characters)
     allowed = _contact_sheet_text_policy(shot)
-    allowed_line = ("仅允许出现文字：%s" % "、".join(allowed[:6])) if allowed else \
-        "画面不应出现字幕、水印或乱码文字（无剧情允许文字）"
+    if allowed:
+        allowed_line = ("仅允许出现文字：%s；%s" % ("、".join(allowed[:6]),
+                                                    _NATURAL_SIGNAGE_EXEMPTION))
+    else:
+        allowed_line = ("画面不应出现字幕、水印或乱码文字（无剧情允许文字）；%s"
+                        % _NATURAL_SIGNAGE_EXEMPTION)
     time_points = "/".join("T=%d%%" % int(round(float(r) * 100)) for r in ratios)
     ref_parts = []
     if has_first_ref:
@@ -995,7 +1010,8 @@ def build_contact_sheet_prompt(shot: dict | None = None,
             "2. subject_presence：应出现人物/主体是否中途消失、凭空复制或换成别人；",
             "3. prop_vehicle_morph：关键道具/载具是否中途严重缩水、变形或结构崩坏，"
             "并必查手持/核心交互道具突兀消失（若核心道具在中后段无依据消失则判 false）；",
-            "4. text_watermark：是否出现清单之外的非剧情字幕、水印或乱码文字。",
+            "4. text_watermark：是否出现清单之外的非剧情字幕、水印或乱码文字"
+            "（场景自然门匾/招牌/灯笼等环境自带文字不算；短小器物铭文不算）。",
         ]
     else:
         _check_scope_line = (
@@ -1006,7 +1022,8 @@ def build_contact_sheet_prompt(shot: dict | None = None,
             "1. first_last_continuity：开头与结尾是否同一场景/主体/动作方向连续；",
             "2. subject_presence：应出现人物/主体是否中途消失、凭空复制或换成别人；",
             "3. prop_vehicle_morph：关键道具/载具是否中途严重缩水、变形或结构崩坏；",
-            "4. text_watermark：是否出现清单之外的非剧情字幕、水印或乱码文字。",
+            "4. text_watermark：是否出现清单之外的非剧情字幕、水印或乱码文字"
+            "（场景自然门匾/招牌/灯笼等环境自带文字不算；短小器物铭文不算）。",
         ]
     return "\n".join([
         "你是视频质检员。这是一张由同一段视频抽帧拼成的 2×3 网格对比图，"
