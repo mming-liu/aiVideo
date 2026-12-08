@@ -270,6 +270,25 @@ def test_contact_sheet_prompt_is_content_generic():
     assert "主体甲" in prompt and "角色乙" in prompt
 
 
+def test_contact_sheet_text_contract_exempts_natural_signage():
+    """Phase B WS2：视频 QC 文字合同与图片 QC conservative 同源——自然匾额/招牌豁免.
+
+    抽帧压缩后环境自带文字最易被读成乱码/水印；不豁免会把正常古建镜头判 critical。
+    """
+    prompt = build_contact_sheet_prompt(
+        {"main_subject": "主体甲", "frame_layouts": {}}, [])
+    assert "门匾" in prompt and "招牌" in prompt
+    assert "环境自带文字不算" in prompt
+    assert "水印" in prompt   # 非剧情叠加水印仍要查
+
+    # 有剧情允许文字时同样带豁免（两者不是互斥关系）
+    with_text = build_contact_sheet_prompt(
+        {"main_subject": "主体甲",
+         "frame_text_spec": {"ff": {"allowed_texts": [
+             {"exact_text": "杨府", "carrier": "牌匾"}]}}}, [])
+    assert "杨府" in with_text or "门匾" in with_text
+
+
 def test_parse_contact_sheet_verdict_is_strict():
     good = parse_contact_sheet_verdict(_verdict_json())
     assert set(good) == set(_CHECK_ITEMS)
