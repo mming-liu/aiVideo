@@ -413,7 +413,9 @@ def state_break_candidates(prev: dict, curr: dict, names: tuple) -> list[dict]:
         curr_text = _entry_text(curr_entries[name])
         if any(mark in curr_text for mark in TRANSITION_MARKERS):
             continue
-        family = next(f for f in before if f in after)
+        family = next((f for f in before if f in after), None)
+        if not family:
+            continue
         out.append({"entity": name, "family": family,
                     "before": before[family], "after": after[family],
                     "evidence": "%s → %s" % (_entry_text(prev_entries[name]),
@@ -443,7 +445,9 @@ def state_break_candidates(prev: dict, curr: dict, names: tuple) -> list[dict]:
                 continue
             if any(mark in c_clause for mark in TRANSITION_MARKERS):
                 continue
-            family = next(f for f in p_before if f in c_after)
+            family = next((f for f in p_before if f in c_after), None)
+            if not family:
+                continue
             out.append({"entity": name, "family": family,
                         "before": p_before[family], "after": c_after[family],
                         "evidence": p_clause + " → " + c_clause, "basis": "text"})
