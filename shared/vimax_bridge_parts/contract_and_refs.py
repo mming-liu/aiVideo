@@ -1434,7 +1434,10 @@ def _dedupe_prompt_clauses(text: str) -> str:
     这里只做**确定性去重**（归一化后完全相同的分句），不改写、不删信息。
     """
     import re as _re
-    parts = _re.split(r"(?<=[。；;])", str(text or ""))
+    raw = str(text or "")
+    raw = _re.sub(r"。{2,}", "。", raw)
+    raw = _re.sub(r"，{2,}", "，", raw)
+    parts = _re.split(r"(?<=[。；;])", raw)
     seen = set()
     out = []
     for part in parts:
@@ -1447,7 +1450,9 @@ def _dedupe_prompt_clauses(text: str) -> str:
             continue
         seen.add(key)
         out.append(part)
-    return "".join(out) or str(text or "")
+    joined = "".join(out) or raw
+    joined = _re.sub(r"。{2,}", "。", joined)
+    return _re.sub(r"，{2,}", "，", joined)
 
 PROMPT_TEMPLATE_VERSION = "step02a.prompt/v2"
 
