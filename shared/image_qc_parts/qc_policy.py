@@ -42,6 +42,11 @@ HARD_GATE_CATEGORIES = frozenset({
     # legacy 放行后 Step02b 被火山真人隐私审核拒收；gufeng 画风下由 prompting
     # 侧禁用该判据，不会误伤合法真人影视剧）。
     "style_drift",
+    # Phase B WS2（2026-12-09 用户复核 P1）：严重物理缺陷只在
+    # QC_PHYSICAL_SEVERE_HARD=1 时由 gates.severe_physical_issue 产出；
+    # 独立类别才能穿过出口 apply_issue_policy（原来复用 body_deformity 会被降级，
+    # 开关等于死配置）。
+    "severe_physical_defect",
 })
 
 #: 明确只作诊断（只记录、不删帧）的类别。

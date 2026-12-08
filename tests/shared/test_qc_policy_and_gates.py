@@ -22,7 +22,8 @@ def test_tier_mapping_single_source():
                                                  HARD_GATE_CATEGORIES,
                                                  tier_of_category)
 
-    assert {"extra_person", "text_watermark", "anchor_mismatch", "style_drift"} == set(HARD_GATE_CATEGORIES)
+    assert {"extra_person", "text_watermark", "anchor_mismatch", "style_drift",
+            "severe_physical_defect"} == set(HARD_GATE_CATEGORIES)
     for cat in ("action_mismatch", "body_deformity", "prompt_semantics",
                 "unexpected_object", "subject_consistency"):
         assert cat in DIAGNOSTIC_CATEGORIES
@@ -118,7 +119,8 @@ def test_severe_physical_gate_is_flag_gated():
     try:
         issue = severe_physical_issue(desc)
         assert issue is not None and issue.severity == "critical"
-        assert issue.category == "body_deformity"
+        # 独立硬门类别：不能复用 body_deformity（会被出口降回 warning）
+        assert issue.category == "severe_physical_defect"
         # 非严重描述不提升
         assert severe_physical_issue("手指略多，画面质感偏平") is None
     finally:
@@ -131,3 +133,57 @@ def test_hard_gate_categories_shared_with_policy():
 
     assert set(hard_gate_categories()) == set(HARD_GATE_CATEGORIES)
 
+
+
+def test_severe_physical_gate_survives_issue_policy_exit(monkeypatch):
+    """用户复核 P1：开关打开后必须真的具备放行权（穿过 apply_issue_policy）."""
+    import shared.image_qc as iq
+    from shared.image_qc_parts.contract_and_sidecar import QcIssue
+    from shared.image_qc_parts.qc_policy import apply_issue_policy, has_hard_critical
+
+    semantic = [QcIssue(category="body_deformity",
+                        description="角色甲与乙的手臂融合在一起",
+                        severity="critical")]
+
+    monkeypatch.delenv("QC_PHYSICAL_SEVERE_HARD", raising=False)
+    off = apply_issue_policy(iq._semantic_issues_with_hard_gates(semantic))
+    assert has_hard_critical(off) is False
+    assert all(i.severity == "warning" for i in off)
+
+    monkeypatch.setenv("QC_PHYSICAL_SEVERE_HARD", "1")
+    on = apply_issue_policy(iq._semantic_issues_with_hard_gates(semantic))
+    assert has_hard_critical(on) is True
+    assert [(i.category, i.severity) for i in on] == [("severe_physical_defect", "critical")]
+
+
+def test_maybe_qc_sync_sees_physical_severe_flag(monkeypatch, tmp_path):
+    """端到端：maybe_qc_sync 真实出口在开关打开时返回 has_hallucination=True."""
+    import shared.image_qc as iq
+    from shared.image_qc_parts.contract_and_sidecar import QcIssue, QcResult
+
+    frame = tmp_path / "first_frame.png"
+    frame.write_bytes(b"not-a-real-image")
+    shot = {"index": 1, "main_subject": "角色甲", "ff_desc": "角色甲站立",
+            "keyframes": []}
+    monkeypatch.setenv("QC_PROVIDER", "opencode")
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
+    monkeypatch.setattr(iq, "should_run_qc", lambda *a, **k: True)
+    monkeypatch.setattr(iq, "_semantic_qc", lambda *a, **k: QcResult(
+        has_hallucination=False, issues=[QcIssue(
+            category="body_deformity", description="角色甲手臂融合在一起",
+            severity="critical")], ok=True, raw_result="{}"))
+    monkeypatch.setattr(iq, "_detect_entities", lambda *a, **k: [])
+    monkeypatch.setattr(iq, "build_targeted_questions", lambda *a, **k: [])
+
+    monkeypatch.setenv("QC_PHYSICAL_SEVERE_HARD", "1")
+    res = iq.maybe_qc_sync(str(frame), shot, "first_frame", [], empty_scene=False)
+    assert res.ok is True
+    assert res.has_hallucination is True
+    assert any(i.category == "severe_physical_defect" and i.severity == "critical"
+               for i in res.issues)
+
+    monkeypatch.delenv("QC_PHYSICAL_SEVERE_HARD", raising=False)
+    res_off = iq.maybe_qc_sync(str(frame), shot, "first_frame", [], empty_scene=False)
+    assert res_off.ok is True
+    assert res_off.has_hallucination is False
+    assert all(i.category != "severe_physical_defect" for i in res_off.issues)
