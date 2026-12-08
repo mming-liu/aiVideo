@@ -735,7 +735,11 @@ def resolve_effective_kf_consuming_shots(
     if mode != "image":
         # r2v/text 不消费帧序列素材：Step02a 不需要为它承担 K02 风险。
         return {"shots": [], "sources": {}, "policies": {}}
-    auto_consumes = auto_consumes_intermediate_frames()
+    # 2026-12-09（用户复核 P2）：`auto_consumes_intermediate_frames()` 会**再读一次
+    # 环境变量** `VIDEO_REFERENCE_MODE`；调用方显式传 `reference_mode="image"` 而进程
+    # env 仍是缺省 `text` 时（Step02b 传参场景）会被反判成「不消费」，auto 漏判。
+    # 上面已按**生效 mode** 校验过 image，这里只需问模型能力，不得回头读 env。
+    auto_consumes = video_consumes_intermediate_frames()
 
     consuming: list[int | str] = []
     sources: dict[int | str, str] = {}

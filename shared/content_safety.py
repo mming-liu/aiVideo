@@ -200,7 +200,7 @@ def collapse_doubled_tokens(text: str) -> str:
 # 于是「Step02a 修过的连续标点问题」会在 Step02b 重演。这里给两侧一个**纯函数**
 # 出口（不改写语义、不删信息，只做确定性格式规范化），调用方共用：
 #   - `collapse_duplicate_punctuation`：连续同类标点折叠 + 悬空分隔符清理；
-#   - `dedupe_exact_clauses`：按 [。；;] 切分后**完全相等**的分句只留一份；
+#   - `dedupe_exact_clauses`：按句末标点（。！？）切分后**完全相等**的分句只留一份；
 #   - `normalize_prompt_whitespace`：多空格/行尾空格/3+ 连续换行规范化；
 #   - `finalize_prompt_text`：上述三步的合成入口（标点→去重→标点→空白）。
 # 口径：省略号`…`与破折号`——`是合法重复形态，刻意不折叠（与 _CONSEC_PUNCT_RE 一致）。
@@ -226,10 +226,11 @@ def collapse_duplicate_punctuation(text: str) -> str:
 
 
 def dedupe_exact_clauses(text: str) -> str:
-    """去掉**完全重复**的分句（同一句被多个注入器追加时只留第一处）.
+    """去掉**完全重复**的句子（同一句被多个注入器追加时只留第一处）.
 
-    判据沿用 Step02a 原实现：按 `[。；;]` 切分，仅「去首尾空白后逐字相同」才视为
-    重复——标点参与语义（「不，放行」与「不放行」不是同一句）。不做相似度去重。
+    判据：按**句末标点**（`。！？`）切分（不按 `；` 切——见
+    `_PROMPT_CLAUSE_SPLIT_RE` 的结构化块保护说明），仅「去首尾空白后逐字相同」
+    才视为重复——标点参与语义（「不，放行」与「不放行」不是同一句）。不做相似度去重。
     """
     if not text or not isinstance(text, str):
         return text
