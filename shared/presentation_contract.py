@@ -74,11 +74,6 @@ def fact_binding_policy(view):
             'visual_requires_visual_beat': False}
 
 
-def selectable_visual_beat_uids(view):
-    strict=fact_binding_policy(view)['visual_requires_visual_beat']
-    return [str(beat.get('uid') or '') for beat in (view or {}).get('beats',[])
-            if isinstance(beat,dict) and (not strict or
-                (isinstance(beat.get('voice_ref'),dict) and beat['voice_ref'].get('kind')==KIND_VISUAL))]
 
 #: 计划契约版本的**模式映射**（主专题 §2：「新模式使用计划契约版本6，旧模式继续使用版本5；
 #: 按模式选择期望版本，**不直接提升全局常量**使全部旧缓存失效」）。
@@ -1816,11 +1811,6 @@ def evidence_digest(view: dict) -> str:
 # ---------------------------------------------------------------------------
 # 内部工具
 # ---------------------------------------------------------------------------
-def _index_of_fact(view, fact_uid) -> int:
-    for _i, _f in enumerate(view.get("frozen_facts") or [], 1):
-        if str(_f.get("uid")) == str(fact_uid):
-            return _i
-    return 0
 
 
 def _voice_beat_uid(view, ref) -> str:
@@ -1859,9 +1849,6 @@ def _beat_segments(text) -> dict:
 _QUOTE_RE = re.compile("[“”\"‘’]")
 
 
-def _unquote(text) -> str:
-    """去掉引文两端的中/英引号（`原文依据：“…”` 与视图里的裸正文互转）."""
-    return _QUOTE_RE.sub("", str(text or "")).strip()
 
 
 def _src_span(src) -> dict:
@@ -2710,50 +2697,6 @@ def value_brief(value, limit: int = 40) -> str:
     return _s if len(_s) <= limit else _s[:limit] + "…"
 
 
-def card_declaration_problems(decl, where: str, index=None) -> list:
-    """**一条**卡片声明 → 转换之前的类型问题（带原字段路径与原值；不字符串化、不过滤）.
-
-    `where` 形如 `screen_cards[0]`；`index` 是展示编号（1 起，缺省 `None`）。
-    `null` 与缺席同读——可选字段的默认值在转换处给（`normalize_hybrid_plan`）。
-    `source_spans`（可选出处）是**对象表**：容器与成员分别判，**不筛掉坏成员**
-    （筛掉等于把"出处写坏了"悄悄变成"没有出处"）。
-
-    ⚠️ **容器**（`screen_cards` 本身是不是数组）不在这里判：那必须在**取成员之前**判
-    （否则 `enumerate(1)` 会先一步抛 `TypeError`），由调用方按全函数写法记一条
-    `presentation_cards_type`。
-    """
-    _p: list = []
-    if not isinstance(decl, dict):
-        return [{"code": "presentation_card_item_invalid", "kind": "card", "index": index,
-                 "path": where, "value": decl,
-                 "reason": "%s 必须是对象（当前是 %s）"
-                           % (where, type(decl).__name__)}]
-    for _f, (_spec, _code) in CARD_DECL_FIELDS.items():
-        _v = decl.get(_f)
-        if _v is None or _type_ok(_v, _spec):
-            continue
-        _p.append({"code": _code, "kind": "card", "index": index,
-                   "path": "%s.%s" % (where, _f), "value": _v,
-                   "reason": "%s 的 `%s` 类型不对：要 %s，当前是 %s（%s）"
-                             "——**不做字符串化、不截整、不按位置补**，请按 schema 给正确类型"
-                             % (where, _f, _spec, value_brief(_v),
-                                _entity_type_label(_v))})
-    _spans = decl.get("source_spans")
-    if _spans is not None and not isinstance(_spans, list):
-        _p.append({"code": "presentation_card_source_spans_type", "kind": "card",
-                   "index": index, "path": "%s.source_spans" % where, "value": _spans,
-                   "reason": "%s 的 `source_spans` 必须是数组（当前是 %s）"
-                             % (where, _entity_type_label(_spans))})
-    elif isinstance(_spans, list):
-        for _i, _x in enumerate(_spans):
-            if not isinstance(_x, dict):
-                _p.append({"code": "presentation_card_source_spans_item", "kind": "card",
-                           "index": index, "path": "%s.source_spans[%d]" % (where, _i),
-                           "value": _x,
-                           "reason": "%s 的 `source_spans[%d]` 必须是对象（当前是 %s）"
-                                     "——不筛掉坏成员"
-                                     % (where, _i, _entity_type_label(_x))})
-    return _p
 
 
 def normalize_entity_identity(entity, key: str) -> dict:
