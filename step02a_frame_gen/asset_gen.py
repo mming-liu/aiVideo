@@ -165,9 +165,93 @@ def _prop_generation_plan(bank, ident: str) -> str | None:
     return norm
 
 
+def _detect_scene_periods(ident: str, entry: dict, script: dict | None = None) -> list[str]:
+    """检测场景是否横跨多个时段（day / dusk / night）；单时段返回空列表."""
+    periods: list[str] = []
+    night_kw = ("深夜", "夜色", "月夜", "月光", "星光", "灯笼", "烛火", "黑暗", "入夜", "冷蓝", "夜晚")
+    dusk_kw = ("黄昏", "夕阳", "落日", "傍晚", "余晖", "晚霞", "西下", "暖橙", "暖金")
+    day_kw = ("白天", "清晨", "午后", "正午", "晴日", "阳光", "日照")
+
+    def _add(p: str) -> None:
+        if p not in periods:
+            periods.append(p)
+
+    own_text = " ".join([
+        str(entry.get("time_of_day") or ""),
+        str(entry.get("color_tone") or ""),
+        str(entry.get("wide_desc") or ""),
+    ])
+    if any(k in own_text for k in dusk_kw):
+        _add("dusk")
+    if any(k in own_text for k in day_kw):
+        _add("day")
+    if any(k in own_text for k in night_kw):
+        _add("night")
+
+    if isinstance(script, dict):
+        aid = str(entry.get("asset_id") or "").strip()
+        terms = [ident] + [str(t) for t in (entry.get("consistent_terms") or []) if t]
+        for sh in script.get("shots") or []:
+            if not isinstance(sh, dict):
+                continue
+            sh_scene = str(sh.get("scene") or "")
+            sh_loc = str(sh.get("location") or "")
+            sh_aid = str(sh.get("scene_asset_id") or "")
+            if not ((aid and sh_aid == aid) or any(t in sh_scene or t in sh_loc for t in terms)):
+                continue
+            sh_text = " ".join([
+                str(sh.get("color_tone") or ""),
+                str(sh.get("ff_desc") or ""),
+                str(sh.get("lf_desc") or ""),
+                str(sh.get("motion_desc") or sh.get("prompt") or ""),
+            ])
+            if any(k in sh_text for k in night_kw):
+                _add("night")
+            elif any(k in sh_text for k in dusk_kw):
+                _add("dusk")
+            elif any(k in sh_text for k in day_kw):
+                _add("day")
+    return periods if len(periods) >= 2 else []
+
+
+def _build_period_scene(scene, period: str):
+    """按时段重写 SceneAssets 的时间与色调描述，避免黄昏与深夜混画."""
+    from copy import deepcopy
+    sc = deepcopy(scene)
+    if period == "night":
+        sc.time_of_day = "深夜月夜"
+        sc.color_tone = "深夜月夜冷蓝色调，深蓝夜空、冷月清辉、暗夜水面"
+        sc.wide_desc = (
+            "深夜月夜冷蓝色调，深蓝夜空与冷月清辉，暗夜环境，严禁白天蓝天白云、日照亮天或黄昏暖橙余晖。"
+            + (sc.wide_desc or "")
+        )
+        sc.near_desc = (
+            "深夜月夜冷蓝色调，暗夜冷月光影，严禁白天或黄昏暖光。"
+            + (sc.near_desc or "")
+        )
+    elif period == "dusk":
+        sc.time_of_day = "黄昏暮色"
+        sc.color_tone = "黄昏暖橙余晖色调，日落天光"
+        sc.wide_desc = (
+            "黄昏暮色暖橙余晖色调，日落天光，严禁深夜黑天或冷蓝月夜。"
+            + (sc.wide_desc or "")
+        )
+        sc.near_desc = (
+            "黄昏暮色暖橙余晖色调，严禁深夜黑天。"
+            + (sc.near_desc or "")
+        )
+    elif period == "day":
+        sc.time_of_day = "白天日景"
+        sc.color_tone = "白天自然日光，明亮通透"
+        sc.wide_desc = "白天自然日光环境，严禁黑夜或黄昏。" + (sc.wide_desc or "")
+        sc.near_desc = "白天自然日光环境，严禁黑夜或黄昏。" + (sc.near_desc or "")
+    return sc
+
+
 async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids: set | None = None,
                            concurrency: int | None = None,
-                           only_identifiers: "set | None" = None) -> int:
+                           only_identifiers: "set | None" = None,
+                           script: "dict | None" = None) -> int:
     """为场景资产库生成**缺失或未核准**的视图（wide / near / side）.
 
     逐视图决策：`resolve_scene()` 已核准的视图直接复用，其余才生成；生成成功后
@@ -197,10 +281,13 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
 
     views = ["wide"] + (["near", "side"] if SCENE_NEAR_SHOT_ENABLED else [])
     total = 0
-    pending: list[tuple[str, list[str], dict[str, str]]] = []
+    pending: list[tuple[str, list[str], dict[str, str], list[str]]] = []
     identifiers = bank.get_all_identifiers()
     if only_identifiers is not None:
         identifiers = [i for i in identifiers if i in only_identifiers]
+    from shared.character_bank import current_video_style, normalize_video_style, style_strict
+    _cur_style = current_video_style()
+    _strict = style_strict()
     for ident in identifiers:
         if ident in hallucinated_ids:
             logger.info(f"[ASSET] 场景 {ident}: 幻觉条目，跳过不补生成")
@@ -208,18 +295,29 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
         entry = bank.get_scene(ident)
         if not entry:
             continue
+        periods = _detect_scene_periods(ident, entry, script=script)
+        missing_periods: list[str] = []
+        p_imgs = entry.get("period_images") if isinstance(entry.get("period_images"), dict) else {}
+        for p in periods:
+            rec = p_imgs.get(p) if isinstance(p_imgs, dict) else None
+            rec_style = normalize_video_style(rec.get("video_style")) if isinstance(rec, dict) and rec.get("video_style") else ""
+            style_ok = (not _strict) or (_cur_style and rec_style == _cur_style)
+            wide_ok = isinstance(rec, dict) and rec.get("wide") and Path(rec["wide"]).is_file()
+            near_ok = (not SCENE_NEAR_SHOT_ENABLED) or (isinstance(rec, dict) and rec.get("near") and Path(rec["near"]).is_file())
+            if force or not (style_ok and wide_ok and near_ok):
+                missing_periods.append(p)
         approved, missing = _scene_generation_plan(bank, ident, views, force=force)
-        if not missing:
+        if not missing and not missing_periods:
             total += 1
             logger.info(f"[ASSET] 场景 {ident}: 已核准视图全部复用（{','.join(views)}）")
             continue
-        pending.append((ident, missing, approved))
+        pending.append((ident, missing, approved, missing_periods))
 
     sem = asyncio.Semaphore(concurrency)
     logger.info(f"[ASSET] 场景资产并发数: {concurrency}（待生成 {len(pending)} 个，视图级）")
 
-    async def _scene_task(ident: str, missing: list[str], approved: dict[str, str]):
-        """单场景任务：只生成 missing 视图；返回 (assets, generated_views)."""
+    async def _scene_task(ident: str, missing: list[str], approved: dict[str, str], missing_periods: list[str]):
+        """单场景任务：只生成 missing 视图与分时段视图；返回 (assets, generated_views, period_updates)."""
         async with sem:
             if _fail_fast_enabled() and _FAIL_FAST_TRIP:
                 logger.warn(f"[ASSET] 场景 {ident} 快停：已有资产失败，跳过未开始任务")
@@ -230,6 +328,7 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
             scene_dir.mkdir(parents=True, exist_ok=True)
             assets: dict[str, dict] = {}
             generated: list[str] = []
+            period_updates: dict[str, dict] = {}
 
             wide_path = Path(approved["wide"]) if "wide" in approved else scene_dir / "wide.png"
             if "wide" in missing:
@@ -277,11 +376,33 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
 
             if "side" in missing and "side" not in assets and _fail_fast_enabled():
                 _fail_fast_trip(f"场景 {ident} 侧景")
-            return assets, generated
 
-    async def _scene_guard(ident: str, missing: list[str], approved: dict[str, str]):
+            for p in missing_periods:
+                if _fail_fast_enabled() and _FAIL_FAST_TRIP:
+                    break
+                p_scene = _build_period_scene(scene, p)
+                p_wide = scene_dir / f"wide_{p}.png"
+                p_near = scene_dir / f"near_{p}.png"
+                p_rec: dict[str, str] = {"video_style": _cur_style} if _cur_style else {}
+                try:
+                    img_out = await gen.generate_wide(p_scene, save_path=str(p_wide))
+                    if _save_image(img_out, p_wide):
+                        p_rec["wide"] = str(p_wide.resolve())
+                        logger.info(f"[ASSET] 场景 {ident}[{p}] 大场景图 -> {p_wide}")
+                        if SCENE_NEAR_SHOT_ENABLED:
+                            n_out = await gen.generate_near(p_scene, str(p_wide), save_path=str(p_near))
+                            if n_out is not None and _save_image(n_out, p_near):
+                                p_rec["near"] = str(p_near.resolve())
+                                logger.info(f"[ASSET] 场景 {ident}[{p}] 近景图 -> {p_near}")
+                        period_updates[p] = p_rec
+                except Exception as e:
+                    logger.warn(f"[ASSET] 场景 {ident}[{p}] 分时段图生成异常: {e}")
+
+            return assets, generated, period_updates
+
+    async def _scene_guard(ident: str, missing: list[str], approved: dict[str, str], missing_periods: list[str]):
         try:
-            res = await _scene_task(ident, missing, approved)
+            res = await _scene_task(ident, missing, approved, missing_periods)
         except Exception:
             if _fail_fast_enabled():
                 _fail_fast_trip(f"场景 {ident}")
@@ -291,19 +412,25 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
         return res
 
     results = await asyncio.gather(
-        *(_scene_guard(ident, missing, approved) for ident, missing, approved in pending),
+        *(_scene_guard(ident, missing, approved, mp) for ident, missing, approved, mp in pending),
         return_exceptions=True)
-    for (ident, _missing, _approved), res in zip(pending, results):
+    for (ident, _missing, _approved, _mp), res in zip(pending, results):
         if isinstance(res, BaseException):
             logger.error(f"[ASSET] 场景 {ident} 资产生成失败（不中断整轮）: {res}")
             continue
         if not res:
             continue
-        assets, generated = res
-        if not assets:
-            continue
-        bank.set_assets(ident, assets, source="generated", stamp_views=generated)
-        total += 1
+        assets, generated, period_updates = res
+        if assets:
+            bank.set_assets(ident, assets, source="generated", stamp_views=generated)
+        if period_updates:
+            entry = bank.get_scene(ident)
+            if isinstance(entry, dict):
+                existing = entry.get("period_images") if isinstance(entry.get("period_images"), dict) else {}
+                existing.update(period_updates)
+                entry["period_images"] = existing
+        if assets or period_updates:
+            total += 1
     bank.save()  # 收尾单次保存（并行任务不各自 save，防并发写坏 JSON）
 
     return total
@@ -450,6 +577,7 @@ async def gen_all_assets(force: bool = False, concurrency: int | None = None,
 
     # 跑 audit 拿 hallucinated_now（需先有 script）
     _hallucinated = set()
+    _script = None
     try:
         from shared.assets_bank import PropAssetsBank
         from step01_script_gen.asset_extractor import audit_orphan_props
@@ -483,8 +611,10 @@ async def gen_all_assets(force: bool = False, concurrency: int | None = None,
     # 资产图专用适配器：16:9 横屏、不加风格前缀、不替换敏感词、不注入幻觉锁图
     # （资产图禁止人物，无需面部/服装锁定；锁图词"統一五官"对无人物场景无意义）
     # 2026-08-22 升级 2560x1440（= 3,686,400 像素）满足 Seedream 4.5 像素下限 3686400
+    from shared.style_prefix import frame_canvas_ratio
+    _asset_size = "1440x2560" if frame_canvas_ratio() == "9:16" else "2560x1440"
     asset_adapter = ImageGeneratorAiVideoAdapter(
-        size="2560x1440",
+        size=_asset_size,
         skip_prefix=True,
         skip_sanitize=True,
         enable_hallucination_lock=False,
@@ -496,7 +626,8 @@ async def gen_all_assets(force: bool = False, concurrency: int | None = None,
     n_scenes = await gen_scene_assets(asset_adapter, force=force,
                                       hallucinated_ids=_hallucinated,
                                       concurrency=concurrency,
-                                      only_identifiers=_scenes)
+                                      only_identifiers=_scenes,
+                                      script=_script)
     n_props = await gen_prop_assets(asset_adapter, force=force,
                                     hallucinated_ids=_hallucinated,
                                     concurrency=concurrency,

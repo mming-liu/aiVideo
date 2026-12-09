@@ -88,6 +88,7 @@ __all__ = [
     '_build_char_anchor',
     '_build_kf_prop_scan',
     '_build_reference_list',
+    '_augment_portrait_characters',
     '_characters_in_units',
     '_collect_scene_asset_refs',
     '_collect_space_object_refs',
@@ -326,6 +327,84 @@ def _units_for_indices(script: dict, only_indices) -> list[dict]:
         except (TypeError, ValueError):
             continue
     return units
+
+def _augment_portrait_characters(script: dict) -> list[dict]:
+    """合并 script.characters 与跨镜（>=2 镜）或作 main_subject 出场的具名/代称角色.
+
+    解决部分配角/反派（如「神秘人」「刺客」「管事」等）未列入 script.characters
+    导致 characters_bank 无肖像参考、跨镜换人的问题。排除 scene_objects 与群演占位词。
+    """
+    base = [dict(c) for c in (script.get("characters") or []) if isinstance(c, dict)]
+    known = {str(c.get("identifier") or "").strip() for c in base if str(c.get("identifier") or "").strip()}
+
+    # 排除场景物体名称与别名，避免把马车/小舟等载具误当成角色建肖像库
+    excluded: set[str] = {
+        "群演", "路人", "众人", "群众", "人群", "百姓", "宾客", "旁人", "侍卫", "家丁", "无",
+    }
+    scene_objs = script.get("scene_objects") or {}
+    if isinstance(scene_objs, dict):
+        for obj_name, obj in scene_objs.items():
+            if obj_name:
+                excluded.add(str(obj_name).strip())
+            if isinstance(obj, dict):
+                for term in obj.get("consistent_terms") or []:
+                    if term:
+                        excluded.add(str(term).strip())
+
+    shots = ([script["hook"]] if isinstance(script.get("hook"), dict) else []) + [
+        s for s in (script.get("shots") or []) if isinstance(s, dict)
+    ]
+    shot_hits: dict[str, set[int]] = {}
+    subject_hits: set[str] = set()
+    states_map: dict[str, list[str]] = {}
+
+    def _record_state(name: str, states: list | None) -> None:
+        if not states:
+            return
+        bucket = states_map.setdefault(name, [])
+        for st in states:
+            s = str(st or "").strip()
+            if s and s not in bucket:
+                bucket.append(s)
+
+    for s_idx, shot in enumerate(shots):
+        uid = int(shot.get("index", s_idx))
+        ms_raw = str(shot.get("main_subject") or "").strip()
+        if ms_raw:
+            for part in re.split(r"[、，,/]+", ms_raw):
+                tok = part.strip()
+                if tok and tok not in excluded:
+                    subject_hits.add(tok)
+                    shot_hits.setdefault(tok, set()).add(uid)
+        fl = shot.get("frame_layouts") or {}
+        if isinstance(fl, dict):
+            frames = [fl.get("ff"), fl.get("lf")] + list(fl.get("kfs") or [])
+            for frame_list in frames:
+                if not isinstance(frame_list, list):
+                    continue
+                for ent in frame_list:
+                    if not isinstance(ent, dict):
+                        continue
+                    name = str(ent.get("name") or "").strip()
+                    if not name or name in excluded:
+                        continue
+                    shot_hits.setdefault(name, set()).add(uid)
+                    _record_state(name, ent.get("states") if isinstance(ent.get("states"), list) else None)
+
+    for name, uids in shot_hits.items():
+        if name in known or name in excluded:
+            continue
+        if len(uids) >= 2 or name in subject_hits:
+            feats = "、".join(states_map.get(name) or [])
+            base.append({
+                "identifier": name,
+                "is_visible": True,
+                "static_features": feats or f"{name}，与同章节画风一致的人物造型",
+                "dynamic_features": feats,
+            })
+            known.add(name)
+    return base
+
 
 def _characters_in_units(characters: list[dict], units: list[dict]) -> list[dict]:
     """目标单元里实际出场的角色（spec 出镜名单优先，退回全文匹配）.
@@ -573,16 +652,55 @@ def _collect_scene_asset_refs(shot: dict) -> list[str]:
                 "  [bridge] 镜头%s 场景参考跳过（画风判据 %s）: %s"
                 % (shot.get("index", "?"), resolved.get("reason"), sid))
             return []
+        # 时间段判定：优先匹配按「地点+时段」拆分的 period_images；
+        # 深夜/月夜镜头严禁喂入白天/黄昏场景图。
+        probe = " ".join([
+            str(shot.get("color_tone") or ""),
+            shot.get("ff_desc", ""), shot.get("motion_desc", ""),
+            shot.get("lf_desc", ""), shot.get("prompt", ""),
+        ])
+        night_kw = ("深夜", "夜色", "月夜", "月光", "星光", "灯笼", "烛火", "黑暗", "入夜", "冷蓝", "夜", "月")
+        dusk_kw = ("黄昏", "夕阳", "落日", "傍晚", "余晖", "晚霞", "西下", "暖橙", "暖金")
+        is_night = any(k in probe for k in night_kw)
+        is_dusk = (not is_night) and any(k in probe for k in dusk_kw)
+        target_period = "night" if is_night else ("dusk" if is_dusk else "day")
+
+        entry = sbank.get_scene(sid) or {}
+        period_images = entry.get("period_images") if isinstance(entry, dict) else None
+        picked = None
+        if isinstance(period_images, dict) and target_period in period_images:
+            p_rec = period_images.get(target_period) or {}
+            if isinstance(p_rec, dict):
+                from shared.character_bank import current_video_style, normalize_video_style, style_strict
+                cur_style = current_video_style()
+                rec_style = normalize_video_style(p_rec.get("video_style")) if p_rec.get("video_style") else ""
+                if (not style_strict()) or (cur_style and rec_style == cur_style):
+                    p_near = p_rec.get("near")
+                    p_wide = p_rec.get("wide")
+                    picked = p_near if (p_near and Path(p_near).exists()) else (
+                        p_wide if (p_wide and Path(p_wide).exists()) else None
+                    )
+                    if picked:
+                        _proxy__bridge_log(
+                            f"  [bridge] 镜头{shot.get('index','?')}: 首帧参考图=分时段场景 {sid}[{target_period}] {Path(picked).name}"
+                        )
+                        return [picked]
+
         wide = (resolved.get("images") or {}).get("wide")
         near = (resolved.get("images") or {}).get("near")
-        # 时间段判定：夜间 → near；黄昏/白天 → wide；默认 near（含正确物体尺寸）
-        probe = " ".join([shot.get("ff_desc", ""), shot.get("motion_desc", ""),
-                          shot.get("lf_desc", ""), shot.get("prompt", "")])
-        night_kw = ("夜", "月", "星光", "星", "灯笼", "烛火", "黑暗", "入夜", "暮色")
-        dusk_kw = ("黄昏", "夕阳", "落日", "傍晚", "余晖", "晚霞", "西下")
-        is_night = any(k in probe for k in night_kw)
-        is_dusk = any(k in probe for k in dusk_kw)
-        picked = None
+        if is_night:
+            entry_tod = " ".join([
+                str(entry.get("time_of_day") or ""),
+                str(entry.get("color_tone") or ""),
+                str(entry.get("wide_desc") or ""),
+            ])
+            # 若场景库条目本身是白天/黄昏或混合时段且无专用夜图，严禁把日景/黄昏图喂给深夜镜头
+            has_dusk_or_day = any(k in entry_tod for k in dusk_kw + ("白天", "晴日", "日照", "正午"))
+            if has_dusk_or_day:
+                _proxy__bridge_log(
+                    f"  [bridge] 镜头{shot.get('index','?')}: 深夜镜头跳过非夜专图场景 {sid}（防白天/黄昏图污染夜景）"
+                )
+                return []
         if is_night and near:
             picked = near
         elif is_dusk and wide:
@@ -1065,12 +1183,24 @@ def _is_action_shot(shot: dict, characters: list | None = None) -> bool:
 from shared.spatial_contract import SpatialBindingError  # noqa: E402  空间绑定错误（阻断帧）
 
 
-def _size_clause(name: str, obj: dict) -> str:
-    """单个场景物体的尺寸子句（只含有来源的名称/形制/长宽）；无可注入尺寸时返回空串。"""
+def _object_visual_category(name: str, obj: dict) -> str:
+    category = str(obj.get("category", "") or "")
     subtype = str(obj.get("subtype", "") or "")
+    text = f"{subtype}{name}"
+    if category == "船" or any(k in text for k in ("船", "舟", "艇", "筏")):
+        return "boat"
+    if category == "车" or any(k in text for k in ("马车", "车厢", "车辕", "车")):
+        return "carriage"
+    return ""
+
+
+def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True) -> str:
+    """单个场景物体的视觉比例子句（保留来源尺寸并补人-物相对视觉比例）；无可注入尺寸时返回空串."""
+    subtype = str(obj.get("subtype", "") or "")
+    capacity = str(obj.get("capacity", "") or "").strip()
     length = obj.get("length_m")
     width = obj.get("width_m")
-    # B5 比例后验：长宽比离谱（<1.5 或 >12）只注入长度，宽度不可信
+    # B5 比例后验：长宽比离谱（<1.5 或 >12）只保留长度，宽度不可信
     if length and width:
         try:
             ratio = float(length) / float(width)
@@ -1082,17 +1212,41 @@ def _size_clause(name: str, obj: dict) -> str:
                 width = None
         except (TypeError, ValueError):
             width = None
-    if not length and not width:
+    if not length and not width and not capacity:
         return ""
     # S25：正向 prompt 不出现“无篷”二字，展示名统一改成“敞口”
     _display_name = str(name).replace("无船篷", "敞口").replace("无篷", "敞口")
     _display_subtype = subtype.replace("无船篷", "敞口").replace("无篷", "敞口")
-    size_desc = (f"该{_display_name}为{_display_subtype}"
-                 f"{'，长' + str(length) + '米' if length else ''}"
-                 f"{'、宽' + str(width) + '米' if width else ''}")
-    if "无篷" in subtype or "无篷" in name:
-        size_desc += "，敞口无遮挡，舱面完全敞开可见"
-    return size_desc
+    kind = _object_visual_category(_display_name, obj)
+    dim_part = (
+        f"{'，长' + str(length) + '米' if length else ''}"
+        f"{'、宽' + str(width) + '米' if width else ''}"
+    )
+    cap_hint = f"（{capacity}）" if capacity else ""
+
+    if kind == "boat":
+        size_desc = f"该{_display_name}为{_display_subtype}{dim_part}{cap_hint}"
+        if include_scale_tail:
+            size_desc += (
+                "，是宽敞木船，船身长度约为成人身高的 2.5–3 倍、"
+                "舱面宽度足够 2–3 名成人宽松盘坐或站立，"
+                "所有在船人物必须完整位于船舱木板内、绝不悬空或落到船外水面"
+            )
+        if "无篷" in subtype or "无篷" in name:
+            size_desc += "，敞口无遮挡，舱面完全敞开可见"
+        return size_desc
+
+    if kind == "carriage":
+        size_desc = f"该{_display_name}为{_display_subtype}{dim_part}{cap_hint}"
+        if include_scale_tail:
+            size_desc += (
+                "，是完整双轮带篷木质马车，车厢高度约与成人身高相近，"
+                "前端必须套有拉车马匹拉动车辕、车轮稳稳着地，"
+                "严禁出现无马孤立车架或悬空车辕"
+            )
+        return size_desc
+
+    return f"该{_display_name}为{_display_subtype}{dim_part}{cap_hint}"
 
 
 def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict | None = None,
@@ -1125,7 +1279,17 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
         if missing:
             raise SpatialBindingError(
                 f"帧 {frame_id or '?'} 绑定的 scene_object {missing} 不在 scene_objects 中")
-        clauses = [c for c in (_size_clause(n, objs[n]) for n in bound) if c]
+        clauses = []
+        seen_kinds: set[str] = set()
+        for n in bound:
+            obj = objs[n]
+            kind = _object_visual_category(n, obj)
+            include_tail = (not kind) or (kind not in seen_kinds)
+            if kind:
+                seen_kinds.add(kind)
+            c = _size_clause(n, obj, include_scale_tail=include_tail)
+            if c:
+                clauses.append(c)
         if not clauses:
             return text
         text = re.sub(r"[（(][^（）()]*\d+(?:\.\d+)?米[^（）()]*[）)]", "", text)
@@ -1159,12 +1323,24 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
 def _inject_tone_anchor(shot: dict, text: str) -> str:
     """把镜头色调锚点（color_tone：夜景冷蓝/暖金烛光等）注入帧 prompt.
 
-    图片模型对「夜色中」这类弱词不敏感，容易自造色调导致前后镜头漂色
-    （08-15 hook 验证：加「冷蓝色调夜景」后风格稳定）。shot.color_tone
-    由 LLM 按场景生成（如「冷月清辉，深蓝夜色」），但此前从未进入图片
-    prompt，这里追加到帧 prompt，让每镜色调一致。
+    深夜/月夜镜头把强夜景色调描述置于帧 prompt 靠前位置，避免被长尾文本稀释而画成大白天。
     """
     tone = (shot.get("color_tone") or "").strip()
+    probe = " ".join(filter(None, [
+        tone,
+        str(shot.get("ff_desc") or ""),
+        str(shot.get("lf_desc") or ""),
+        str(shot.get("motion_desc") or shot.get("prompt") or ""),
+    ]))
+    is_night = any(k in probe for k in ("深夜", "夜色", "月夜", "月光", "冷蓝", "入夜", "黑暗"))
+    if is_night:
+        night_prefix = (
+            f"【夜景硬色调】深夜月夜冷蓝色调（{tone or '深蓝夜空、冷月清辉'}），"
+            f"深蓝夜空、暗夜水面、微弱月光与灯火，严禁白天蓝天白云、日照亮天或黄昏暖光。"
+        )
+        if "【夜景硬色调】" not in text:
+            return f"{night_prefix}{text}"
+        return text
     if not tone or tone in text:
         return text
     return f"{text}。场景色调：{tone}"

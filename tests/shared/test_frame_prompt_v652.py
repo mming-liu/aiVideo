@@ -311,7 +311,8 @@ def test_boat_size_anchor_uses_only_sourced_attributes(tmp_path, monkeypatch):
     out = _inject_object_size_anchor(shot, "近景，甲仰卧船头",
                                      spatial_context=build_spatial_context(script))
     assert "舴艋舟" in out
-    assert "长7" in out and "宽1.6" in out
+    assert "成人身高" in out and "2.5–3 倍" in out
+    assert "完整位于船舱木板内" in out
     assert "肩宽" not in out
     assert "只画船头" not in out and "向画外延伸" not in out
 
@@ -498,3 +499,115 @@ def test_support_prompt_policy_scopes_cache_version(monkeypatch, frame_kind, key
     monkeypatch.setattr(bridge.hashlib, "sha256", capture)
     bridge._get_frame_content_hash(shot, frame_kind=frame_kind)
     assert (b"support_prompt=relations_only_v1" in inputs[-1]) is shared_support
+
+
+def test_carriage_size_clause_requires_horse_and_grounded_wheels():
+    from shared.vimax_bridge_parts.contract_and_refs import _size_clause
+    clause = _size_clause("乙家马车", {
+        "category": "车", "subtype": "两轮带篷载客马车",
+        "length_m": 3.5, "width_m": 1.6, "capacity": "可容2-3人乘坐",
+    })
+    assert "拉车马匹" in clause
+    assert "车轮稳稳着地" in clause
+    assert "严禁出现无马孤立车架" in clause
+
+
+def test_augment_portrait_characters_adds_cross_shot_and_subject_roles_only():
+    from shared.vimax_bridge_parts.contract_and_refs import _augment_portrait_characters
+    script = {
+        "characters": [{"identifier": "主角甲", "is_visible": True}],
+        "scene_objects": {"甲家马车": {"category": "车", "consistent_terms": ["马车"]}},
+        "shots": [
+            {
+                "index": 1,
+                "main_subject": "配角乙",
+                "frame_layouts": {"ff": [{"name": "配角乙", "states": ["青衫"]}, {"name": "群演"}]},
+            },
+            {
+                "index": 2,
+                "main_subject": "甲家马车",
+                "frame_layouts": {"ff": [{"name": "刺客丙", "states": ["黑衣"]}]},
+            },
+            {
+                "index": 3,
+                "main_subject": "主角甲",
+                "frame_layouts": {"ff": [{"name": "刺客丙", "states": ["蒙面"]}]},
+            },
+        ],
+    }
+    res = _augment_portrait_characters(script)
+    ids = [c["identifier"] for c in res]
+    assert "主角甲" in ids
+    assert "配角乙" in ids
+    assert "刺客丙" in ids
+    assert "甲家马车" not in ids
+    assert "群演" not in ids
+
+
+def test_scene_period_split_blocks_dusk_ref_for_night_shot(tmp_path, monkeypatch):
+    from PIL import Image
+    from shared.assets_bank import SceneAssetsBank
+    from shared.vimax_bridge_parts.contract_and_refs import _collect_scene_asset_refs
+
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    bank_dir = tmp_path / "scenes_bank"
+    sdir = bank_dir / "河湾"
+    sdir.mkdir(parents=True)
+    wide_dusk = sdir / "wide.png"
+    near_night = sdir / "near_night.png"
+    Image.new("RGB", (64, 64), (200, 120, 40)).save(wide_dusk)
+    Image.new("RGB", (64, 64), (10, 20, 80)).save(near_night)
+
+    bank = SceneAssetsBank(bank_dir=bank_dir)
+    bank.register_scene(
+        {"identifier": "河湾", "location": "河湾", "time_of_day": "黄昏至夜晚", "wide_desc": "黄昏余晖与入夜月光"},
+        chapter_num=1,
+    )
+    bank.set_assets("河湾", {"wide": {"path": str(wide_dusk), "description": "dusk"}}, source="generated")
+    bank.save()
+
+    _OrigSceneBank = SceneAssetsBank
+    monkeypatch.setattr("shared.assets_bank.SceneAssetsBank", lambda: _OrigSceneBank(bank_dir=bank_dir))
+    night_shot = {"index": 11, "scene": "河湾", "location": "河湾", "color_tone": "冷蓝", "ff_desc": "深夜月夜，小舟泊水"}
+    # 无夜专图时，不得把黄昏图喂给深夜镜头
+    assert _collect_scene_asset_refs(night_shot) == []
+
+    # 写入 period_images["night"] 后，深夜镜头命中夜专图
+    entry = bank.get_scene("河湾")
+    entry["period_images"] = {"night": {"near": str(near_night), "video_style": "anime"}}
+    bank.save()
+    picked = _collect_scene_asset_refs(night_shot)
+    assert picked == [str(near_night)]
+
+
+def test_cross_subject_lf_cut_omits_ff_path(tmp_path):
+    from shared.vimax_bridge import _is_cross_subject_lf_cut, _select_lf_buckets
+    ff = tmp_path / "first_frame.png"
+    ff.write_bytes(b"x")
+    cut_shot = {
+        "index": 20,
+        "ff_desc": "马车停在别庄大门中央",
+        "lf_desc": "马车远去，别庄大门空荡无车",
+        "frame_layouts": {"ff": [{"name": "车夫", "on_screen": True}], "lf": []},
+    }
+    same_shot = {
+        "index": 5,
+        "ff_desc": "主角甲站在门前石阶",
+        "lf_desc": "主角甲退入门内",
+        "frame_layouts": {
+            "ff": [{"name": "主角甲", "on_screen": True}],
+            "lf": [{"name": "主角甲", "on_screen": True}],
+        },
+    }
+    assert _is_cross_subject_lf_cut(cut_shot) is True
+    assert _select_lf_buckets(cut_shot, ff, [("scene", ["s.png"])]) == [("scene", ["s.png"])]
+    assert _is_cross_subject_lf_cut(same_shot) is False
+    assert _select_lf_buckets(same_shot, ff, [("scene", ["s.png"])])[0] == ("frame", [str(ff)])
+
+
+def test_ancient_prop_constraints_injected_for_rod_and_xiao(monkeypatch):
+    from shared.style_prefix import add_image_strict_constraints
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    out = add_image_strict_constraints("青年持钓竿垂钓，旁人吹洞箫", "首帧")
+    assert "严禁出现现代金属渔轮" in out
+    assert "竖吹长洞箫" in out

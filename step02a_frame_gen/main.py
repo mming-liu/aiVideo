@@ -549,7 +549,7 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
     from shared.spatial_contract import build_spatial_context
     _spatial_ctx = build_spatial_context(script)
     from shared.config import SCENE_NEAR_SHOT_ENABLED
-    from shared.vimax_bridge import _characters_in_units, _units_for_indices
+    from shared.vimax_bridge import _augment_portrait_characters, _characters_in_units, _units_for_indices
 
     if only_indices is not None:
         units = _units_for_indices(script, only_indices)
@@ -557,8 +557,9 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
         units = ([script["hook"]] if isinstance(script.get("hook"), dict) else []) + \
                 [s for s in (script.get("shots") or []) if isinstance(s, dict)]
 
-    characters = _characters_in_units(script.get("characters") or [], units) \
-        if only_indices is not None else list(script.get("characters") or [])
+    _all_chars = _augment_portrait_characters(script)
+    characters = _characters_in_units(_all_chars, units) \
+        if only_indices is not None else _all_chars
     bank = CharacterBank()
     bank_error = ""
     try:
