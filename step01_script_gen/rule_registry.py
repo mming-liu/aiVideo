@@ -668,6 +668,55 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         convergence_mode="advisory_only",
         note="Prior chapter handoff rule fingerprint differs from current",
     ),
+    RuleConvergenceSpec(
+        code="frame_layout_desc_contradiction",
+        severity="hard",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="frame_layouts ff/lf on_screen contradicts empty/exited/hidden wording in ff_desc/lf_desc",
+    ),
+    RuleConvergenceSpec(
+        code="persistent_state_dropped",
+        severity="hard",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="Embedded prop or persistent injury acquired in prior same-scene shot dropped without explicit removal",
+    ),
+    RuleConvergenceSpec(
+        code="character_missing_from_roster",
+        severity="hard",
+        layer="Layer2",
+        convergence_mode="non_repairable",
+        note="Named/cross-shot non-crowd character in frame_layouts/main_subject missing from top-level characters",
+    ),
+    RuleConvergenceSpec(
+        code="main_subject_shot_type_word",
+        severity="hard",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="main_subject contains shot-type or empty-state label (e.g. 空镜/全景/特写/无人)",
+    ),
+    RuleConvergenceSpec(
+        code="time_of_day_invalid",
+        severity="hard",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="Shot time_of_day missing or not in {day, dusk, night}",
+    ),
+    RuleConvergenceSpec(
+        code="time_of_day_jump",
+        severity="hard",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="Adjacent same-scene shots jump between night and day/dusk without time-transition marker",
+    ),
+    RuleConvergenceSpec(
+        code="ff_lf_static_layout",
+        severity="advisory",
+        layer="Layer2",
+        convergence_mode="advisory_only",
+        note="Non-empty shot ff/lf layouts share identical on-screen roster, positions, props, and near-identical poses",
+    ),
 
     # ========================================================================
     # Layer 3: Semantic Audit & G1 (director/plot judgment)

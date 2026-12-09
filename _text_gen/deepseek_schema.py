@@ -344,6 +344,11 @@ _SHOT = {
         "audio_cue": {"type": "string"},
         "fx_effect": {"type": "string"},
         "color_tone": {"type": "string"},
+        "time_of_day": {
+            "type": "string",
+            "enum": ["day", "dusk", "night"],
+            "description": "物理时段（day=白天, dusk=黄昏, night=深夜/夜晚），与局部灯光色 color_tone 解耦",
+        },
         "cam_idx": {"type": "integer"},
         "clip_transition": {"type": "string"},
         "duration": {
@@ -368,7 +373,7 @@ _SHOT = {
         "index", "plan_refs", "narration_segment", "subtitle", "scene", "location",
         "main_subject", "core_keywords", "prompt", "motion_desc",
         "ff_desc", "lf_desc", "context_bridge", "audio_cue", "fx_effect",
-        "color_tone", "cam_idx", "clip_transition", "duration",
+        "color_tone", "time_of_day", "cam_idx", "clip_transition", "duration",
         "variation_type", "keyframes", "frame_layouts",
     ],
     "additionalProperties": False,
@@ -392,6 +397,11 @@ _HOOK = {
         "audio_cue": {"type": "string"},
         "mask_area": {"type": "string"},
         "color_tone": {"type": "string"},
+        "time_of_day": {
+            "type": "string",
+            "enum": ["day", "dusk", "night"],
+            "description": "物理时段（day=白天, dusk=黄昏, night=深夜/夜晚），与局部灯光色 color_tone 解耦",
+        },
         "clip_transition": {"type": "string"},
         "cam_idx": {"type": "integer"},
         "variation_type": {"type": "string"},
@@ -418,7 +428,7 @@ _HOOK = {
     "required": [
         "index", "narration_segment", "subtitle", "scene", "location",
         "main_subject", "core_keywords", "fx_effect", "audio_cue",
-        "mask_area", "color_tone", "clip_transition", "cam_idx",
+        "mask_area", "color_tone", "time_of_day", "clip_transition", "cam_idx",
         "variation_type", "duration", "keyframes",
         "ff_desc", "lf_desc", "motion_desc",
         "context_bridge", "prompt", "frame_layouts",

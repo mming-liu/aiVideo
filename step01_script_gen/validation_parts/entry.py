@@ -1257,7 +1257,7 @@ def _coerce_schema_types(script: dict) -> None:
     _STR_FIELDS = (
         "prompt", "ff_desc", "lf_desc", "motion_desc", "main_subject",
         "scene", "location", "narration_segment", "subtitle",
-        "context_bridge", "audio_cue", "fx_effect", "color_tone",
+        "context_bridge", "audio_cue", "fx_effect", "color_tone", "time_of_day",
         "clip_transition", "variation_type", "subject_direction",
     )
 

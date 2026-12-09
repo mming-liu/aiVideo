@@ -57,6 +57,7 @@ def build_shot_block(tid: str, warns: list, shots_by_id: dict, label_total) -> s
         f"当前 lf_desc: {s.get('lf_desc', '')}\n"
         f"当前 prompt: {s.get('prompt', '')}\n"
         f"当前 color_tone: {s.get('color_tone', '')}\n"
+        f"当前 time_of_day: {s.get('time_of_day', '')}\n"
         f"{ctx}"
         f"问题:\n{warns_str}"
     )

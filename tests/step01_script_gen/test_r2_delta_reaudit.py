@@ -283,7 +283,7 @@ class TestVerifyOnlyMonotonicConvergence:
             "code": "model_audit_PROP_CONTINUITY",
             "shot_id": "8",
             "frame_id": "ff",
-            "entity_id": "听香",
+            "entity_id": "角色乙",
             "field_path": "prompt",
             "evidence": "斜插一枝步摇",
             "message": "镜7已落水，镜8仍写佩戴",
@@ -339,7 +339,7 @@ class TestVerifyOnlyMonotonicConvergence:
             "code": "model_audit_PROP_CONTINUITY",
             "shot_id": "8",
             "frame_id": "ff",
-            "entity_id": "听香",
+            "entity_id": "角色乙",
             "field_path": "prompt",
             "evidence": "斜插一枝步摇",
             "severity": "visual_risk",
@@ -416,7 +416,7 @@ class TestVerifyOnlyMonotonicConvergence:
             "code": "model_audit_SUBJECT_DISAPPEAR",
             "shot_id": "9",
             "frame_id": "ff",
-            "entity_id": "听香",
+            "entity_id": "角色乙",
             "field_path": "frame_layouts.ff",
             "evidence": "从船头消失",
             "severity": "blocking",
@@ -619,10 +619,10 @@ class TestVerifyOnlyMonotonicConvergence:
                     "severity": "blocking",
                     "shot_id": "18",
                     "frame_id": "",
-                    "entity_id": "杨旭",
+                    "entity_id": "角色甲",
                     "field_path": "prompt",
-                    "evidence": "素白色轻袍的杨旭仰靠车壁",
-                    "message": "杨旭在第8镜已死，本镜不得作为活人倚靠；请将正文与布局改作尸体状态或置为 on_screen=false。",
+                    "evidence": "素白色轻袍的角色甲仰靠车壁",
+                    "message": "角色甲在第8镜已死，本镜不得作为活人倚靠；请将正文与布局改作尸体状态或置为 on_screen=false。",
                     "repair_targets": [{"shot_id": "18", "field_path": "prompt"}],
                 },
                 {
@@ -630,7 +630,7 @@ class TestVerifyOnlyMonotonicConvergence:
                     "severity": "blocking",
                     "shot_id": "18",
                     "frame_id": "ff",
-                    "entity_id": "张十三",
+                    "entity_id": "角色丙",
                     "field_path": "ff_desc",
                     "evidence": "长刀",
                     "impact": "道具未连续",
@@ -670,7 +670,7 @@ class TestVerifyOnlyMonotonicConvergence:
         assert len(res.issues) == 2
         i0, i1 = res.issues
         assert i0.code == "model_audit_DEAD_CHARACTER_ON_SCREEN"
-        assert "杨旭在第8镜已死" in i0.message
+        assert "角色甲在第8镜已死" in i0.message
         assert i0.message != "；建议："
         assert i1.code == "model_audit_PROP_CONTINUITY"
         assert i1.message == "道具未连续；建议：保留长刀"

@@ -603,6 +603,14 @@ def _select_all_character_refs(
 
     return refs
 
+def _explicit_shot_period(shot: dict) -> str:
+    """读取镜头显式 time_of_day 枚举（day / dusk / night）；缺失或非法返回空串."""
+    if not isinstance(shot, dict):
+        return ""
+    tod = str(shot.get("time_of_day") or "").strip().lower()
+    return tod if tod in ("day", "dusk", "night") else ""
+
+
 def _collect_scene_asset_refs(shot: dict) -> list[str]:
     """为本镜头匹配场景资产图（scenes_bank wide/near）作环境参考.
 
@@ -655,18 +663,24 @@ def _collect_scene_asset_refs(shot: dict) -> list[str]:
                 "  [bridge] 镜头%s 场景参考跳过（画风判据 %s）: %s"
                 % (shot.get("index", "?"), resolved.get("reason"), sid))
             return []
-        # 时间段判定：优先匹配按「地点+时段」拆分的 period_images；
+        # 时间段判定：优先读取结构化 shot.time_of_day，缺失时回退文本关键词；
         # 深夜/月夜镜头严禁喂入白天/黄昏场景图。
-        probe = " ".join([
-            str(shot.get("color_tone") or ""),
-            shot.get("ff_desc", ""), shot.get("motion_desc", ""),
-            shot.get("lf_desc", ""), shot.get("prompt", ""),
-        ])
         night_kw = ("深夜", "夜色", "月夜", "月光", "星光", "灯笼", "烛火", "黑暗", "入夜", "冷蓝", "夜", "月")
         dusk_kw = ("黄昏", "夕阳", "落日", "傍晚", "余晖", "晚霞", "西下", "暖橙", "暖金")
-        is_night = any(k in probe for k in night_kw)
-        is_dusk = (not is_night) and any(k in probe for k in dusk_kw)
-        target_period = "night" if is_night else ("dusk" if is_dusk else "day")
+        explicit_period = _explicit_shot_period(shot)
+        if explicit_period:
+            target_period = explicit_period
+            is_night = (explicit_period == "night")
+            is_dusk = (explicit_period == "dusk")
+        else:
+            probe = " ".join([
+                str(shot.get("color_tone") or ""),
+                shot.get("ff_desc", ""), shot.get("motion_desc", ""),
+                shot.get("lf_desc", ""), shot.get("prompt", ""),
+            ])
+            is_night = any(k in probe for k in night_kw)
+            is_dusk = (not is_night) and any(k in probe for k in dusk_kw)
+            target_period = "night" if is_night else ("dusk" if is_dusk else "day")
 
         entry = sbank.get_scene(sid) or {}
         period_images = entry.get("period_images") if isinstance(entry, dict) else None
@@ -1326,6 +1340,7 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
 def _inject_tone_anchor(shot: dict, text: str) -> str:
     """把镜头色调锚点（color_tone：夜景冷蓝/暖金烛光等）注入帧 prompt.
 
+    优先读取结构化 shot.time_of_day（night/dusk/day），缺失时再回退关键词探测。
     深夜/月夜镜头把强夜景色调描述置于帧 prompt 靠前位置，避免被长尾文本稀释而画成大白天。
     """
     tone = (shot.get("color_tone") or "").strip()
@@ -1335,10 +1350,14 @@ def _inject_tone_anchor(shot: dict, text: str) -> str:
         str(shot.get("lf_desc") or ""),
         str(shot.get("motion_desc") or shot.get("prompt") or ""),
     ]))
-    is_night = any(k in probe for k in (
-        "深夜", "夜色", "月夜", "月光", "冷蓝", "入夜", "黑暗",
-        "灯笼", "烛火", "提灯", "举灯", "夜幕",
-    ))
+    explicit_period = _explicit_shot_period(shot)
+    if explicit_period:
+        is_night = (explicit_period == "night")
+    else:
+        is_night = any(k in probe for k in (
+            "深夜", "夜色", "月夜", "月光", "冷蓝", "入夜", "黑暗",
+            "灯笼", "烛火", "提灯", "举灯", "夜幕",
+        ))
     if is_night:
         _lantern_warm = any(k in probe for k in ("灯笼", "烛火", "提灯", "举灯")) and any(
             k in tone for k in ("暖", "金", "橙")

@@ -45,7 +45,7 @@ RULE-5  **对白密度铁律**：对白镜占比 ≥ 40%（12 镜至少 5 镜有
 【结构规则 · 高优先级】
 
 RULE-6  **场景 ≤3 个**硬约束；超 3 场景拒收（场景按物理地点划分，禁按情节切分）。
-RULE-7  **人物 ≤4 人**（特殊卧底戏可破例）；纯路人 NPC 不列入 characters。
+RULE-7  **核心主角 ≤4 人**，但**凡在 `frame_layouts` 中具名或跨 ≥2 镜出场的非群演角色（含反派代称如「神秘人」、具名配角如「管事」）必须登记入顶层 `characters`** 并给出静态外貌与常服特征；纯无名路人/群演不列入 characters。
 RULE-8  **总时长合法 {{DURATION_MIN}}-{{DURATION_MAX}}s，规划目标 {{TARGET_MIN}}-{{TARGET_MAX}}s**（不含钩子，钩子另算）。按 ~{{TARGET_MID}}s 分配每镜时长；30s 不合法，>{{DURATION_MAX}}s 截断。
 RULE-9  **单镜 ≤{{SHOT_CAP}}s**（{{SHOT_CAP}}s 硬上限）。{{DUR_RANGES}}；禁止全章统一默认 5-6s（{{UNIFORM_SHOTS}} 镜 × {{UNIFORM_DUR}}s = {{UNIFORM_TOTAL}}s {{UNIFORM_NOTE}}，按规划失败处理）。
 RULE-9a **台词容量自检（定 duration_sec 之前必须做）**：中文字速 ≈{{SPEECH_CHARS_PER_SEC}} 字/秒，`narration_segment` 总字数 ÷ {{SPEECH_CHARS_PER_SEC}} = 台词最低需求秒数，**必须 ≤{{SHOT_CAP}}s**（安全值 ≤{{NARR_MAX_CHARS}} 字）。实测标定：37 字 → 8.8-9.8s、64 字 → 14.7s、89 字 → 20.2s（超）。
@@ -62,10 +62,11 @@ RULE-13 **kf t_sec 范围**：0.05 ≤ t_sec < duration_sec，超界即非法。
 RULE-13b **mid 阶段 kf 与 ff 拉开差异**：approach/climax/react 帧 desc 与 ff_desc 不得雷同（姿态/手臂/角度/头部朝向 ≥2 项可量化不同）；写不出差异就 keyframes=[]（无 kf 合法），禁止 ff 复读帧（高相似 kf 生图必复刻 ff）。pre 可近 ff、after/exit 可近 lf。
 RULE-14 **kf desc 自我完备**：禁止"同上/动作相同/参考前镜"等占位模板。
 RULE-15 **frame_layouts 6 字段必填**：name / on_screen / position / pose / gaze_target / props 缺一即拒。
+        - **`on_screen` 正反例**：当 `ff_desc` 或 `lf_desc` 明确写角色隐于门内/退入室内/尚未入画/没入水中/驾车远去大门空荡，或该帧为空镜无人时，该角色**必须**置 `"on_screen": false` 且清空画内 `props: []`（✅ `lf_desc` 神秘人没入水中 → `on_screen: false, props: []`；❌ 隐于门内/远去大门空荡仍标 `on_screen: true` 会触发硬阻断）；若使用了 `support.id`，建议在顶层 `spatial_contract`（`version: 1, spaces: [...]`）登记空间实例。
 RULE-15b **不要输出 `char_layout` 字段**：它已归档为派生只读视图，解析后由代码从 `frame_layouts.ff` 确定性派生（模型写了也会被覆盖）；把 token 留给 frame_layouts / 描述字段。
 RULE-16 **角色锚点填 main_subject**：有人物出镜时必填「角色名+动作」（如"角色甲垂钓"），从 characters.identifier 挑选。
-         禁止 main_subject="群演/人群/路人/某男子/某女子/某"等泛化指代。
-RULE-17 **空镜禁人物**：main_subject=空镜/环境/远景 时 ff_desc 强写"无一人/无人/空无一人"。
+         禁止 main_subject="群演/人群/路人/某男子/某女子/某"等泛化指代，**严禁把景别/状态词（"空镜"/"全景"/"远景"/"近景"/"特写"/"无人"）填入 `main_subject`**；空镜 `main_subject` 留空 `""` 或填写核心场景物体名（如"木船"/"大门匾额"）。
+RULE-17 **空镜禁人物**：空镜（`frame_layouts` 三桶全空且无人物出镜）时，`main_subject` 留空或填核心场景物体名，`ff_desc` 强写"无一人/无人/空无一人"。
 RULE-18 **机位多样性**：`camera_movement` 至少 3 种；连续 3 镜不可重复。运镜只写该字段，不写进 `prompt`。
          对话组首镜/末镜必有过肩镜头。
 RULE-19 **业务必填**：core_keywords / fx_effect / clip_transition / context_bridge 缺一即拒收。
@@ -133,7 +134,7 @@ stage 枚举：pre / approach / climax / react / exit / after
    - 空镜连续不超过 2 镜
    - **时长预算**：按 RULE-8 目标 {{TARGET_MIN}}-{{TARGET_MAX}}s 反推——先估镜数 N，每镜均值 = {{TARGET_MID}}s ÷ N（如 N=15 → 均值 {{TARGET_EXAMPLE_MEAN}}s），再按 RULE-9 按镜头类型拉开（{{DUR_RANGES}}），禁止全镜同值。
 
-8. **写每镜字段**（严格按 schema 顺序）：scene → location → main_subject → prompt → ff_desc → lf_desc → motion_desc → keyframes → frame_layouts → narration_segment → subtitle → core_keywords → fx_effect → clip_transition → context_bridge → color_tone → audio_cue → plan_refs（RULE-31）→ variation_type。
+8. **写每镜字段**（严格按 schema 顺序）：scene → location → main_subject → prompt → ff_desc → lf_desc → motion_desc → keyframes → frame_layouts → narration_segment → subtitle → core_keywords → fx_effect → clip_transition → context_bridge → color_tone → time_of_day（必填 `"day"|"dusk"|"night"`，与局部灯光色 `color_tone` 解耦：深夜提灯笼写 `time_of_day="night"`、`color_tone="深夜冷蓝底色+灯笼暖金局部光"`，同场景无转场词禁 `night ↔ day/dusk` 跳变）→ audio_cue → plan_refs（RULE-31）→ variation_type。
 
 9. **kf 自检**：每写完一镜 kf 数组，自检 0.05 ≤ t_sec < duration_sec + stage 枚举 + desc 自完备。
 
@@ -192,6 +193,7 @@ stage 枚举：pre / approach / climax / react / exit / after
       "narration_segment": "角色甲：你为何背叛",
       "subtitle": "角色甲：你为何背叛",
       "color_tone": "暖金",
+      "time_of_day": "day",
       "audio_cue": "BGM=古筝轻弹; SFX=远处风声+衣料摩擦; VO=角色甲质问",
       "duration_sec": 5,
       "variation_type": "small"
@@ -252,6 +254,7 @@ stage 枚举：pre / approach / climax / react / exit / after
       "narration_segment": "角色丙：说，谁指使你的！",
       "subtitle": "角色丙：说，谁指使你的！",
       "color_tone": "冷青血红",
+      "time_of_day": "night",
       "audio_cue": "BGM=古筝骤停; SFX=衣袂破风+匕首入肉+闷哼; VO=袭击者冷哼",
       "duration_sec": 8,
       "variation_type": "large"
