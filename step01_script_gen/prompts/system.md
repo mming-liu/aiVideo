@@ -7,7 +7,7 @@
 ## 0. 输出格式（强制）
 
 - **只输出纯 JSON**，无 markdown 代码块、无任何额外文字
-- 顶层字段：title / characters / scenes / shots（数组）/ hook（可选）/ props / scene_objects / spatial_contract（可选，含 support.id 时建议登记 version=1 与 spaces）
+- 顶层字段：title / characters / scenes / shots（数组）/ hook（可选）/ props / scene_objects
 - shot 字段：index, scene, location, main_subject, prompt, ff_desc, lf_desc, motion_desc, keyframes, **frame_layouts**, narration_segment, subtitle, color_tone, **time_of_day**（"day"|"dusk"|"night"）, audio_cue, duration_sec, variation_type
 - keyframe 字段：stage (pre/approach/climax/react/exit/after) + t_sec (0 < t_sec < duration_sec)
 - 严格遵守 schema；缺字段 = 拒收
@@ -93,7 +93,7 @@
   （原写「3-5s」——3.0-3.4s 会被质量门的 `shot_duration_below_min` 判 blocking，已收紧）
 - 空镜绝对禁 > 5s
 - 开篇 0-10s 禁止纯空镜（必须有人物+冲突）
-- **frame_layouts 字段（v6.57+ per-frame spec 事实源）**：每镜必填 `{ff:[...], lf:[...], kfs:[[...]]}`，每项 `{name, on_screen, position, pose, gaze_target, props}` **6 字段全必填**。`on_screen` 决定 QC 期望人数：lf 里角色已离场/隐退/远去（如「隐于门内」「驾车远去大门空荡」「没入水中」「尚未入画」）→ 该角色 **on_screen=false** 且清空画内 `props`（否则判 `frame_layout_desc_contradiction` 硬阻断）；空镜 = 三桶全 `[]`（**禁止**哨兵行如 `{"name":"空镜"}`）；`kfs` 与 `keyframes` 顺序一一对应（数组长度相等）；若使用了 `support.id`，建议在顶层 `spatial_contract`（`version: 1, spaces: [...]`）同步登记。
+- **frame_layouts 字段（v6.57+ per-frame spec 事实源）**：每镜必填 `{ff:[...], lf:[...], kfs:[[...]]}`，每项 `{name, on_screen, position, pose, gaze_target, props}` **6 字段全必填**。`on_screen` 决定 QC 期望人数：lf 里角色已离场/隐退/远去（如「隐于门内」「驾车远去大门空荡」「没入水中」「尚未入画」）→ 该角色 **on_screen=false** 且清空画内 `props`（否则判 `frame_layout_desc_contradiction` 硬阻断）；空镜 = 三桶全 `[]`（**禁止**哨兵行如 `{"name":"空镜"}`）；`kfs` 与 `keyframes` 顺序一一对应（数组长度相等）。
 - **time_of_day 字段（必填枚举）**：每镜必须填写 `"time_of_day": "day" | "dusk" | "night"`，表示物理时段（与局部灯光色 `color_tone` 解耦：如深夜提灯笼 `time_of_day="night"`、`color_tone="深夜冷蓝底色+灯笼暖金局部光"`）；同场景连续镜头无明确转场/时间推移词时不得发生 `night ↔ day/dusk` 跳变。
   - **props 语义铁律**：`props` 列的是**该帧时刻该角色实际手中持有/身上佩戴的道具**，不是角色标配/全镜通用道具。该帧散文含「X已脱手/滑落/倾倒/坠落/掉/放下」→ 该帧 props **不得含 X**，pose **不得含「握X/提X/执X/拿X/举X/持X」**
   - 正反例：① ff 散文写"长杖已脱手、酒盏搁在案上"→ ff props=`[]`、pose 不含"握长杖/执酒盏"（✅正确）；② ff 散文写"长杖已脱手"但 ff props=`["长杖"]`、pose="右手握长杖"（❌违例，时间倒流）；③ kf2 散文写"酒盏倾倒在案上"→ props=`[]`（酒盏不在手中，✅正确）

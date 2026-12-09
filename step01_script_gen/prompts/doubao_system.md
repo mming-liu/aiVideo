@@ -62,7 +62,7 @@ RULE-13 **kf t_sec 范围**：0.05 ≤ t_sec < duration_sec，超界即非法。
 RULE-13b **mid 阶段 kf 与 ff 拉开差异**：approach/climax/react 帧 desc 与 ff_desc 不得雷同（姿态/手臂/角度/头部朝向 ≥2 项可量化不同）；写不出差异就 keyframes=[]（无 kf 合法），禁止 ff 复读帧（高相似 kf 生图必复刻 ff）。pre 可近 ff、after/exit 可近 lf。
 RULE-14 **kf desc 自我完备**：禁止"同上/动作相同/参考前镜"等占位模板。
 RULE-15 **frame_layouts 6 字段必填**：name / on_screen / position / pose / gaze_target / props 缺一即拒。
-        - **`on_screen` 正反例**：当 `ff_desc` 或 `lf_desc` 明确写角色隐于门内/退入室内/尚未入画/没入水中/驾车远去大门空荡，或该帧为空镜无人时，该角色**必须**置 `"on_screen": false` 且清空画内 `props: []`（✅ `lf_desc` 神秘人没入水中 → `on_screen: false, props: []`；❌ 隐于门内/远去大门空荡仍标 `on_screen: true` 会触发硬阻断）；若使用了 `support.id`，建议在顶层 `spatial_contract`（`version: 1, spaces: [...]`）登记空间实例。
+        - **`on_screen` 正反例**：当 `ff_desc` 或 `lf_desc` 明确写角色隐于门内/退入室内/尚未入画/没入水中/驾车远去大门空荡，或该帧为空镜无人时，该角色**必须**置 `"on_screen": false` 且清空画内 `props: []`（✅ `lf_desc` 神秘人没入水中 → `on_screen: false, props: []`；❌ 隐于门内/远去大门空荡仍标 `on_screen: true` 会触发硬阻断）。
 RULE-15b **不要输出 `char_layout` 字段**：它已归档为派生只读视图，解析后由代码从 `frame_layouts.ff` 确定性派生（模型写了也会被覆盖）；把 token 留给 frame_layouts / 描述字段。
 RULE-16 **角色锚点填 main_subject**：有人物出镜时必填「角色名+动作」（如"角色甲垂钓"），从 characters.identifier 挑选。
          禁止 main_subject="群演/人群/路人/某男子/某女子/某"等泛化指代，**严禁把景别/状态词（"空镜"/"全景"/"远景"/"近景"/"特写"/"无人"）填入 `main_subject`**；空镜 `main_subject` 留空 `""` 或填写核心场景物体名（如"木船"/"大门匾额"）。
