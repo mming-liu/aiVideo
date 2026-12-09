@@ -681,38 +681,6 @@ def _collect_prop_asset_refs(shot: dict, limit: int = 2,
 
 
 
-def _filter_frame_roster_by_desc(roster: set[str] | None, frame_desc: str) -> set[str] | None:
-    """按当前帧描述二次过滤出镜名单，拦截不应出镜/已隐退/远去角色被强喂肖像参考图."""
-    if roster is None or not roster:
-        return roster
-    desc = (frame_desc or "").strip()
-    if not desc:
-        return roster
-    _exit_or_hidden = (
-        "隐于门内", "隐入", "退入门内", "退入室内", "退入", "离场", "退场",
-        "远去", "驶离", "驶远", "没入", "消失", "已走", "不见",
-    )
-    _empty_markers = (
-        "水面平静", "空荡", "空无一人", "空空荡荡", "只剩", "无人", "远去", "驶离", "驶远",
-    )
-    _pronouns = ("他", "她", "二人", "两人", "三人", "众人", "身影")
-    filtered: set[str] = set()
-    for name in roster:
-        idx = desc.find(name)
-        if idx < 0:
-            # 该角色未在当前帧描述出现：若描述含空镜/远去词，或未用代词指代、或已点名其他角色，则不喂其肖像
-            if any(m in desc for m in _empty_markers) or not any(p in desc for p in _pronouns):
-                continue
-            filtered.add(name)
-            continue
-        tail_clause = re.split(r"[，。；！？]", desc[idx:])[0][:len(name) + 14]
-        head_clause = re.split(r"[，。；！？]", desc[:idx])[-1][-6:]
-        if any(m in tail_clause for m in _exit_or_hidden) or any(h in head_clause for h in ("不见", "没有", "已无")):
-            continue
-        filtered.add(name)
-    return filtered
-
-
 def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
                                  limit: int = 5, for_frame: str = "首帧",
                                  return_buckets: bool = False,
@@ -785,13 +753,13 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
     _roster = None
     _closeup = False
     if for_frame == "首帧":
-        _roster = _filter_frame_roster_by_desc(_frame_spec_roster(shot, "ff"), frame_desc)
+        _roster = _frame_spec_roster(shot, "ff")
         _closeup = _frame_spec_closeup(shot, "ff")
     elif for_frame == "尾帧":
-        _roster = _filter_frame_roster_by_desc(_frame_spec_roster(shot, "lf"), frame_desc)
+        _roster = _frame_spec_roster(shot, "lf")
         _closeup = _frame_spec_closeup(shot, "lf")
     elif for_frame == "关键帧" and kf_index is not None:
-        _roster = _filter_frame_roster_by_desc(_frame_spec_roster(shot, "keyframe", kf_index), frame_desc)
+        _roster = _frame_spec_roster(shot, "keyframe", kf_index)
         _closeup = _frame_spec_closeup(shot, "keyframe", kf_index)
     _do_crop = (not return_buckets) if apply_head_crop is None else bool(apply_head_crop)
     portrait_details = _collect_portrait_refs_for_shot(
