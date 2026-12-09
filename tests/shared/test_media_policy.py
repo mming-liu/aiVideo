@@ -127,6 +127,46 @@ def test_default_frame_selection_follows_policy(monkeypatch):
     assert default_frame_selection("reference") == {"ff", "lf", "kf"}
 
 
+def test_default_frame_selection_auto_honors_reference_mode(monkeypatch):
+    """auto：image + 模型能力才生成关键帧；r2v/text 或能力不支持只生成首尾帧."""
+    import shared.video_media_plan as vmp
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
+    monkeypatch.delenv("STEP01_KF_GATE_MODE", raising=False)
+    monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: True)
+
+    assert vmp.kf_consumption_enabled("auto") is True
+    assert vmp.default_frame_selection("auto") == {"ff", "lf", "kf"}
+    assert vmp.active_kf_gate_mode() == "strict"   # 会消费 ⇒ Step01 必须 strict 签发
+
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "r2v")
+    assert vmp.kf_consumption_enabled("auto") is False
+    assert vmp.default_frame_selection("auto") == {"ff", "lf"}
+    assert vmp.active_kf_gate_mode() == "advisory"
+
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
+    monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: False)
+    assert vmp.kf_consumption_enabled("auto") is False
+    assert vmp.active_kf_gate_mode() == "advisory"
+
+
+def test_default_media_policy_is_auto_with_consistent_kf_contract(monkeypatch):
+    """默认策略 auto：image + 支持参考图 ⇒ 消费 kf 且按 strict 签发（不再自相矛盾）."""
+    import shared.video_media_plan as vmp
+    monkeypatch.delenv("VIDEO_MEDIA_POLICY", raising=False)
+    monkeypatch.delenv("STEP01_KF_GATE_MODE", raising=False)
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
+    assert vmp.active_media_policy() == "auto"
+
+    monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: True)
+    assert vmp.run_consumes_intermediate_frames() is True
+    assert vmp.active_kf_gate_mode() == "strict"
+
+    monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: False)
+    assert vmp.run_consumes_intermediate_frames() is False
+    assert vmp.active_kf_gate_mode() == "advisory"
+
+
 # ---------------------------------------------------------------- S02 入口
 
 def test_collect_frame_paths_first_only_accepts_missing_last(tmp_path):
@@ -137,6 +177,30 @@ def test_collect_frame_paths_first_only_accepts_missing_last(tmp_path):
     assert m._collect_frame_paths(1, d, "first_only")
     with pytest.raises(FileNotFoundError):
         m._collect_frame_paths(1, d, "first_last")
+
+
+def test_collect_frame_paths_auto_drops_stale_keyframes_without_consumption(monkeypatch, tmp_path):
+    """auto 不消费 kf 时（r2v/能力不足），磁盘残留的旧 keyframe 不得进入实际请求."""
+    import shared.video_media_plan as vmp
+    import step02b_video_gen.main as m
+
+    d = tmp_path / "shots" / "1"
+    d.mkdir(parents=True)
+    _png(d / "first_frame.png")
+    _png(d / "last_frame.png")
+    _png(d / "keyframe_1.png")
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "r2v")
+    monkeypatch.delenv("STEP01_KF_GATE_MODE", raising=False)
+    monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: True)
+    got = m._collect_frame_paths(1, d, "auto")
+    assert [Path(p).name for p in got] == ["first_frame.png", "last_frame.png"]
+
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
+    got = m._collect_frame_paths(1, d, "auto")
+    assert [Path(p).name for p in got] == [
+        "first_frame.png", "last_frame.png", "keyframe_1.png"]
 
 
 def test_product_acceptance_first_only_passes_without_last(tmp_path, monkeypatch):

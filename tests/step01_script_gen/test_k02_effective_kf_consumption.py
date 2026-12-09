@@ -115,6 +115,7 @@ def test_resolve_consuming_shots_global_reference(monkeypatch):
     from shared.video_media_plan import resolve_effective_kf_consuming_shots
 
     monkeypatch.setenv("VIDEO_MEDIA_POLICY", "reference")
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
     monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
     resolved = resolve_effective_kf_consuming_shots(
         _script([_shot(1), _shot(2, with_kf=False)]))
@@ -122,26 +123,79 @@ def test_resolve_consuming_shots_global_reference(monkeypatch):
     assert resolved["sources"] == {1: "global_reference"}
 
 
-def test_resolve_consuming_shots_auto_depends_on_model_capability(monkeypatch):
+def test_resolve_consuming_shots_auto_depends_on_reference_mode_and_capability(monkeypatch):
+    """auto 是否消费 kf = image 参考模式 AND 模型支持参考图（Phase B WS1 单源判据）.
+
+    修复前的跨阶段矛盾：auto 在支持参考图的模型上会消费 kf，但 Step01 在 auto
+    下按 advisory 签发 → 下游 quality_gate 必报 kf_gate_mode_mismatch。现在
+    `active_kf_gate_mode()` 与实际消费同源：auto 会消费时 Step01 按 strict 签发；
+    r2v/text 或模型不支持参考图时按首尾帧路线、advisory 签发。
+    """
     import shared.video_media_plan as vmp
 
     monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
     monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
+    monkeypatch.delenv("STEP01_KF_GATE_MODE", raising=False)
     script = _script([_shot(1), _shot(2, with_kf=False)])
+    paths = ["/x/first_frame.png", "/x/last_frame.png", "/x/keyframe_1.png"]
 
+    # image + 模型支持参考图 ⇒ 消费 kf，且签发 strict（消费与签发同源）。
     monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: True)
     resolved = vmp.resolve_effective_kf_consuming_shots(script)
     assert resolved["shots"] == [1]
     assert resolved["sources"] == {1: "auto_resolved_reference"}
+    assert vmp.kf_consumption_enabled("auto") is True
+    assert vmp.active_kf_gate_mode() == "strict"
+    assert vmp.default_frame_selection("auto") == {"ff", "lf", "kf"}
+    assert vmp.filter_frame_paths_by_policy(paths, "auto") == paths
 
+    # 非 image 参考模式（r2v/text 不取帧素材）⇒ 不消费、advisory。
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "r2v")
+    assert vmp.resolve_effective_kf_consuming_shots(script)["shots"] == []
+    assert vmp.kf_consumption_enabled("auto") is False
+    assert vmp.active_kf_gate_mode() == "advisory"
+    assert vmp.default_frame_selection("auto") == {"ff", "lf"}
+    assert vmp.filter_frame_paths_by_policy(paths, "auto") == paths[:2]
+
+    # image 但模型不支持参考图 ⇒ 不消费、advisory。
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
     monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: False)
     assert vmp.resolve_effective_kf_consuming_shots(script)["shots"] == []
+    assert vmp.active_kf_gate_mode() == "advisory"
+
+
+def test_resolve_consuming_shots_explicit_reference_mode_overrides_env(monkeypatch):
+    """显式 `reference_mode="image"` 不得被缺省 env `VIDEO_REFERENCE_MODE=text` 反判.
+
+    2026-12-09（用户复核 P2）：Step02b 会把在用的参考模式作为参数传进来；此时进程
+    env 可能未设置（缺省 text）。旧实现第 735 行按参数校验通过后，第 738 行又回头
+    调用 `auto_consumes_intermediate_frames()`（内部再读 env），把 auto 误判成
+    「不消费」→ 结果空集合。修复后 mode 判定与能力判定分离。
+    """
+    import shared.video_media_plan as vmp
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    monkeypatch.delenv("VIDEO_REFERENCE_MODE", raising=False)  # 缺省 text
+    monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
+    monkeypatch.delenv("STEP01_KF_GATE_MODE", raising=False)
+    monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: True)
+    script = _script([_shot(1), _shot(2, with_kf=False)])
+
+    # 不传参时：按 env text ⇒ 不消费（行为不变）。
+    assert vmp.resolve_effective_kf_consuming_shots(script)["shots"] == []
+
+    # 显式传 image：必须按 image 判定消费，不能再被 env 反判。
+    resolved = vmp.resolve_effective_kf_consuming_shots(script, reference_mode="image")
+    assert resolved["shots"] == [1]
+    assert resolved["sources"] == {1: "auto_resolved_reference"}
 
 
 def test_resolve_consuming_shots_first_last_ignores_keyframes(monkeypatch):
     from shared.video_media_plan import resolve_effective_kf_consuming_shots
 
     monkeypatch.setenv("VIDEO_MEDIA_POLICY", "first_last")
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
     monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
     assert resolve_effective_kf_consuming_shots(_script([_shot(1)]))["shots"] == []
 
@@ -150,6 +204,7 @@ def test_resolve_consuming_shots_step02a_per_shot_reference(monkeypatch):
     from shared.video_media_plan import resolve_effective_kf_consuming_shots
 
     monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
     qa_report = {"scope": {"policies": {"1": "reference", "2": "first_last"}}}
     resolved = resolve_effective_kf_consuming_shots(
         _script([_shot(1), _shot(2)]), qa_report=qa_report,
@@ -188,26 +243,67 @@ def test_resolve_consuming_shots_scope_is_applied_before_per_shot_resolution(mon
 # ---------------------------------------------------------------------------
 # 2) 门禁：真实入口（Step02a/02b 共用的 verify_step01_commit_manifest）
 # ---------------------------------------------------------------------------
-def test_auto_resolved_reference_blocks_advisory_kf_issue(monkeypatch, tmp_path):
+def test_auto_image_capable_signs_strict_and_manifest_passes(monkeypatch, tmp_path):
+    """auto + image + 支持参考图：Step01 按 strict 签发，消费与签发同源 ⇒ 门禁放行."""
+    import shared.video_media_plan as vmp
+    from shared.quality_gate import verify_step01_commit_manifest
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
+    monkeypatch.delenv("STEP01_KF_GATE_MODE", raising=False)
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
+    monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: True)
+
+    script = _script([_shot(5), _shot(6)])
+    ch = _write_chapter(tmp_path, script=script, kf_gate_mode="strict",
+                        kf_advisory_shots=[])
+
+    for stage in ("step02a", "step02b"):
+        manifest = verify_step01_commit_manifest(ch, script, stage=stage)
+        assert manifest["kf_gate_mode"] == "strict"
+
+
+def test_auto_image_capable_rejects_historical_advisory_manifest(monkeypatch, tmp_path):
+    """历史 advisory 稿（旧合同）在 auto+capable 下 fail-closed：消费未闭合 kf 必须拒.
+
+    处置只有两条：重签 strict（完成 kf 修复）或显式切 first_last（不消费 kf）。
+    """
     import shared.video_media_plan as vmp
     from shared.quality_gate import QualityGateError, verify_step01_commit_manifest
 
     monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
     monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
     monkeypatch.delenv("STEP01_KF_GATE_MODE", raising=False)
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
     monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: True)
 
     script = _script([_shot(5), _shot(6)])
     ch = _write_chapter(tmp_path, script=script, kf_advisory_shots=[5])
 
-    for stage in ("step02a", "step02b"):
-        with pytest.raises(QualityGateError) as exc_info:
-            verify_step01_commit_manifest(ch, script, stage=stage)
-        msg = str(exc_info.value)
-        assert "kf_gate_mode_mismatch" in msg
-        assert "实际落到 reference" in msg
-        assert "5" in msg
-        assert "6" not in msg.split("受影响镜头")[1]
+    with pytest.raises(QualityGateError) as exc_info:
+        verify_step01_commit_manifest(ch, script, stage="step02a")
+    msg = str(exc_info.value)
+    assert "kf_gate_mode_mismatch" in msg
+    assert "实际落到 reference" in msg
+    assert "5" in msg
+    assert "6" not in msg.split("受影响镜头")[1]
+
+
+def test_auto_r2v_does_not_consume_or_block(monkeypatch, tmp_path):
+    """auto 但非 image 模式（r2v/text 不取帧素材）：advisory 稿不得被 kf 门禁误杀."""
+    import shared.video_media_plan as vmp
+    from shared.quality_gate import verify_step01_commit_manifest
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
+    monkeypatch.delenv("STEP01_KF_GATE_MODE", raising=False)
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "r2v")
+    monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: True)
+
+    script = _script([_shot(5)])
+    ch = _write_chapter(tmp_path, script=script, kf_advisory_shots=[5])
+    manifest = verify_step01_commit_manifest(ch, script, stage="step02b")
+    assert manifest["kf_gate_mode"] == "advisory"
 
 
 def test_auto_without_model_capability_does_not_block(monkeypatch, tmp_path):
@@ -215,6 +311,7 @@ def test_auto_without_model_capability_does_not_block(monkeypatch, tmp_path):
     from shared.quality_gate import verify_step01_commit_manifest
 
     monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
     monkeypatch.delenv("VIDEO_MEDIA_POLICY_SOURCE", raising=False)
     monkeypatch.setattr(vmp, "video_consumes_intermediate_frames", lambda: False)
 

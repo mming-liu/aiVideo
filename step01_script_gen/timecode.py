@@ -28,8 +28,9 @@ def _log():
         _logger = get_logger(step01_log_file(), console_level="INFO")
     return _logger
 
-# 语速配置（字符/秒）
-SPEECH_RATE = 3.5
+# 语速配置（字符/秒）：3.0/4.0/4.5 是 **rate=1.0 中性基准**；实际估时会乘
+# `speech_rate_scale()`（`DASHSCOPE_TTS_RATE` 单一事实源，见 shared.config）。
+SPEECH_RATE_NOMINAL = 4.0
 PAUSE_PER_SHOT = 1.5
 MIN_SHOT_DURATION = 3.0
 # 无对白旁白镜固定时长（投影评分与正式 timecode 同源）
@@ -67,6 +68,19 @@ def active_shot_cap() -> float:
     return MAX_SHOT_DURATION if cap <= 0 else min(cap, MAX_SHOT_DURATION)
 
 
+def speech_rate_scale() -> float:
+    """生效语速倍率（**单一事实源**：`shared.config.tts_speech_rate`）.
+
+    Phase B WS1（2026-12-08）：`DASHSCOPE_TTS_RATE` 过去只写进一个无人读取的
+    `tts.config.RATE`（死配置），而本模块按固定 3.0–4.5 字/秒估时——慢读时估时
+    偏短，Step03 窗口/Step04 只能拒收。现在估时与 SpeechUnit.rate 共用同一倍率：
+    1.0=中性（历史数值不变），<1 慢读、>1 快读。provider 未声明 supports_rate
+    时 `tts_speech_rate()` 返回 1.0（不假装生效）。
+    """
+    from shared.config import tts_speech_rate
+    return tts_speech_rate()
+
+
 def _estimate_duration(text: str) -> float:
     """优化后的时长估算函数（v6.1 新增）
 
@@ -74,6 +88,7 @@ def _estimate_duration(text: str) -> float:
     1. 剔除标点符号，只计算有效汉字/单词
     2. 动态语速：短句慢读，长句快读（模拟人类呼吸）
     3. 增加停顿缓冲（根据标点符号数量）
+    4. 按生效语速倍率整体缩放（慢读按 1/rate 放大，含停顿——规划侧取下限）
 
     P1（2026-12-07）：**说话人前缀不计入发声时长**。TTS 只念引号内的台词，
     "冯西辉道：" 这 5 个字不会播出去；旧实现把它算进字数，每句凭空多 1.1–1.7s
@@ -102,8 +117,8 @@ def _estimate_duration(text: str) -> float:
     if char_count == 0:
         return MIN_SHOT_DURATION
 
-    # 2. 动态语速：短句慢读，长句快读
-    base_rate = 4.0  # 基础语速
+    # 2. 动态语速：短句慢读，长句快读（rate=1.0 的中性基准）
+    base_rate = SPEECH_RATE_NOMINAL
     if char_count < 10:
         base_rate = 3.0  # 短句慢读
     elif char_count > 50:
@@ -115,7 +130,12 @@ def _estimate_duration(text: str) -> float:
     pauses = text.count('，') * 0.3 + text.count('。') * 0.6 + text.count('！') * 0.5 + text.count('？') * 0.5
     duration = duration + pauses
 
-    # 4. 确保最小时长
+    # 4. 生效语速倍率（慢读 ⇒ 时长按 1/rate 放大；rate=1.0 时数值与历史一致）
+    rate = speech_rate_scale()
+    if rate > 0 and abs(rate - 1.0) > 1e-9:
+        duration = duration / rate
+
+    # 5. 确保最小时长
     return max(duration, MIN_SHOT_DURATION)
 
 # variation_type → 运镜速度倍率 / 关键帧数量

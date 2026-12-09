@@ -18,6 +18,20 @@ provider 随后按模型能力把素材裁成 2 张（甚至用 kf0/kf2 顶替�
 
 所有分支都返回 `policy` 与 `blocked`；`blocked` 非空时 items 为空，调用方必须转异常/阻断，
 不得继续生成空素材请求。
+
+2026-12-08（Phase B WS1，跨阶段契约统一）：中间关键帧（kf）的**是否消费**从
+「各阶段各自按 `VIDEO_MEDIA_POLICY`/模型能力猜」收敛到单一判据
+`kf_consumption_enabled()` / `run_consumes_intermediate_frames()`：
+
+- ``reference``：消费（模型/模式不支持时由 ``plan_image_media`` fail-closed）；
+- ``first_last`` / ``first_only``：不消费；
+- ``auto``：仅 ``VIDEO_REFERENCE_MODE=image`` 且当前模型支持 ``reference_image``
+  时消费。``active_kf_gate_mode()`` 与之同源：会消费 kf 的配置一律以 ``strict``
+  签发（否则 advisory），因此 `auto + 支持参考图的模型` 在 Step01 侧就按 strict
+  修好未闭合关键帧，不再出现「下游要用 kf、上游却按 advisory 放行」的
+  `kf_gate_mode_mismatch` 自相矛盾。默认策略保持 ``auto``（按模型能力自适应）；
+  需要确定性首尾帧路线时显式 ``first_last``。生成哪些帧（Step02a）、K02 风险集合
+  （Step01/02a/02b 门禁）、实际请求素材（Step02b）三处共用同一答案。
 """
 from __future__ import annotations
 
@@ -35,13 +49,35 @@ VALID_POLICY_SOURCES = ("env", "step02a")
 _POLICY_PROVIDERS = ("volcengine", "agent_plan")
 
 
+#: 默认策略：`auto`（**按实际生效模型能力自适应**）。`auto` 在
+#: `VIDEO_REFERENCE_MODE=image` 且当前模型支持 `reference_image` 时实际落到
+#: reference（消费中间关键帧）——此时 `active_kf_gate_mode()` 同源返回 `strict`，
+#: Step01 侧先把未闭合关键帧修好再签发，下游消费才不会再报
+#: `kf_gate_mode_mismatch`。模型不支持参考图或非 image 模式时 auto 实际走
+#: 首尾帧，advisory 签发。需要确定性首尾帧路线（不消费 kf、不强制关键帧修复）
+#: 时显式设 `VIDEO_MEDIA_POLICY=first_last`。
+DEFAULT_MEDIA_POLICY = "auto"
+
+
 def active_media_policy() -> str:
     """读 `VIDEO_MEDIA_POLICY`（运行期读取，与 `_reference_mode()` 同风格）."""
-    raw = (os.getenv(POLICY_ENV, "auto") or "auto").strip().lower()
+    raw = (os.getenv(POLICY_ENV, DEFAULT_MEDIA_POLICY) or DEFAULT_MEDIA_POLICY).strip().lower()
     if raw not in VALID_MEDIA_POLICIES:
         raise ValueError(
             f"{POLICY_ENV}={raw!r} 非法；合法值：{', '.join(VALID_MEDIA_POLICIES)}")
     return raw
+
+
+REFERENCE_MODE_ENV = "VIDEO_REFERENCE_MODE"
+
+
+def active_reference_mode() -> str:
+    """读 `VIDEO_REFERENCE_MODE`（`image` / `r2v` / `text`；缺省 ``text``）.
+
+    与 `shared.model_caps.active_video_model()` 同一环境口径：只有 ``image``
+    模式才可能消费首/尾/中间帧，``r2v`` / ``text`` 的素材不是帧序列。
+    """
+    return (os.getenv(REFERENCE_MODE_ENV, "text") or "text").strip().lower()
 
 
 KF_GATE_MODE_ENV = "STEP01_KF_GATE_MODE"
@@ -49,13 +85,15 @@ VALID_KF_GATE_MODES = ("strict", "advisory")
 
 
 def active_kf_gate_mode() -> str:
-    """按消费模式决定 `kf_*` 中间关键帧规则的门禁严格度（单源判定）.
+    """按「本次运行是否真的消费中间关键帧」决定 `kf_*` 规则门禁严格度（单源）.
 
     - 显式设置 `STEP01_KF_GATE_MODE`（`strict` / `advisory`）时以显式值为准；
       非法值抛 `ValueError`（确定性配置错误，不静默降级）。
-    - 否则当 `active_media_policy() == "reference"` 时返回 `"strict"`（下游会
-      生成并消费中间关键帧）；其余首尾帧主线（`auto` / `first_last` /
-      `first_only`）返回 `"advisory"`。
+    - 否则与 `run_consumes_intermediate_frames()` 同源：会消费 kf（``reference``，
+      或 ``auto`` + image 模式 + 模型支持 ``reference_image``）⇒ ``strict``；
+      首尾帧路线（``first_last`` / ``first_only`` / 非 image 模式 / 模型不支持
+      参考图）⇒ ``advisory``。Step01 因此按实际消费路线签发，下游 K02 不再
+      出现自相矛盾的 `kf_gate_mode_mismatch`。
     """
     raw = (os.getenv(KF_GATE_MODE_ENV, "") or "").strip().lower()
     if raw:
@@ -64,7 +102,7 @@ def active_kf_gate_mode() -> str:
                 f"{KF_GATE_MODE_ENV}={raw!r} 非法；合法值：{', '.join(VALID_KF_GATE_MODES)}"
             )
         return raw
-    return "strict" if active_media_policy() == "reference" else "advisory"
+    return "strict" if run_consumes_intermediate_frames() else "advisory"
 
 
 def active_media_policy_source() -> str:
@@ -478,13 +516,56 @@ def video_consumes_intermediate_frames() -> bool:
     return bool(get_seedance_cap(model).supports_reference_image)
 
 
+def auto_consumes_intermediate_frames() -> bool:
+    """``auto`` 策略下本次运行是否**实际落到 reference**（会消费 kf）.
+
+    与 `video_consumes_intermediate_frames()` 只答「模型能不能」不同，本函数还
+    要求 ``VIDEO_REFERENCE_MODE=image``——r2v/text 模式没有首/尾/中间帧素材，
+    模型能力位再高也不构成消费。Step02a 生成哪些帧、K02 消费集合、Step02b
+    实际请求素材都以此为 `auto` 的唯一答案。
+    """
+    if active_reference_mode() != "image":
+        return False
+    return video_consumes_intermediate_frames()
+
+
+def kf_consumption_enabled(policy: str | None = None) -> bool:
+    """本次运行是否**实际消费**中间关键帧（单源：Step02a 生成 / K02 / Step02b 请求共用）.
+
+    - ``reference``：消费（模型/模式不支持时由 ``plan_image_media`` fail-closed 阻断）；
+    - ``first_last`` / ``first_only``：不消费；
+    - ``auto``：仅 image 参考模式且模型支持 ``reference_image`` 时消费
+      （`auto_consumes_intermediate_frames()`）；此时 `active_kf_gate_mode()`
+      必然为 ``strict``，上游会先把未闭合关键帧修好——消费者与签发者同源。
+
+    与 ``video_consumes_intermediate_frames()`` 的分工：后者只回答「模型能不能
+    消费」，本函数回答「这一轮该不该消费」。
+    """
+    policy = (policy or active_media_policy()).strip().lower()
+    if policy == "reference":
+        return True
+    if policy in ("first_last", "first_only"):
+        return False
+    return auto_consumes_intermediate_frames()
+
+
+def run_consumes_intermediate_frames() -> bool:
+    """当前生效配置（策略 + 参考模式 + 模型能力）是否消费中间关键帧（单源）.
+
+    `active_kf_gate_mode()` 与 K02 消费集合都从它派生；Step01/02a/02b 看到的是
+    同一个答案。
+    """
+    return kf_consumption_enabled()
+
+
 def filter_frame_paths_by_policy(frame_paths, policy: str | None = None) -> list[str]:
     """按生效策略过滤帧文件（缓存哈希与执行要求共用，2026-11-18 O1）.
 
     - ``first_only``：只留 first_frame；
     - ``first_last``：留 first_frame / last_frame；
     - ``reference``：有 keyframe 时只留 keyframe，否则留 first/last；
-    - ``auto``：当前视频模型不消费中间关键帧时丢掉 keyframe，其余保持。
+    - ``auto``：按 ``auto_consumes_intermediate_frames()``（image 模式 + 模型能力）
+      决定是否保留 keyframe，其余保持。
 
     被策略丢弃的素材不得进入 ``prompt_hash`` 或 ``requirements.references``，
     否则改一张不会下发的 lf/kf 也会让可复用视频失效。
@@ -513,13 +594,20 @@ def filter_frame_paths_by_policy(frame_paths, policy: str | None = None) -> list
         keep = {"keyframe"} if has_kf else {"first_frame", "last_frame"}
     else:  # auto（及未知值按保守旧行为）
         keep = {"first_frame", "last_frame", "keyframe", "reference"}
-        if not video_consumes_intermediate_frames():
+        # auto 只在 image 模式且模型支持参考图时才保留 kf；未知值按模型能力保守处理。
+        consumes = (auto_consumes_intermediate_frames() if policy == "auto"
+                    else video_consumes_intermediate_frames())
+        if not consumes:
             keep.discard("keyframe")
     return [path for role, path in entries if role in keep]
 
 
 def default_frame_selection(policy: str | None = None) -> set[str]:
-    """Step02a 默认生成哪些帧；显式策略优先于能力位推断."""
+    """Step02a 默认生成哪些帧；显式策略优先于能力位推断.
+
+    `auto` 走 `auto_consumes_intermediate_frames()`（image 模式 + 模型能力），
+    与 Step02b 实际请求素材、K02 消费集合一致。
+    """
     policy = policy or active_media_policy()
     if policy == "first_last":
         return {"ff", "lf"}
@@ -527,6 +615,8 @@ def default_frame_selection(policy: str | None = None) -> set[str]:
         return {"ff"}
     if policy == "reference":
         return {"ff", "lf", "kf"}
+    if policy == "auto":
+        return {"ff", "lf", "kf"} if auto_consumes_intermediate_frames() else {"ff", "lf"}
     return {"ff", "lf", "kf"} if video_consumes_intermediate_frames() else {"ff", "lf"}
 
 
@@ -594,6 +684,7 @@ def resolve_effective_kf_consuming_shots(
     default_policy: str | None = None,
     keyframe_shot_ids: set | None = None,
     only_shot_ids: set | None = None,
+    reference_mode: str | None = None,
 ) -> dict:
     """本次运行**实际会消费 `keyframes`（中间关键帧）**的镜头集合（单源判定）.
 
@@ -601,13 +692,16 @@ def resolve_effective_kf_consuming_shots(
     完全同一份），覆盖三类来源：
 
     - 全局 `VIDEO_MEDIA_POLICY=reference`；
-    - `VIDEO_MEDIA_POLICY=auto` 且当前视频模型支持 `reference_image`（
-      `video_consumes_intermediate_frames()`）⇒ 实际会落到 reference；
+    - `VIDEO_MEDIA_POLICY=auto` 且 `auto_consumes_intermediate_frames()` 为真
+      （`VIDEO_REFERENCE_MODE=image` + 当前模型支持 `reference_image`）⇒ 实际
+      会落到 reference；此时 `active_kf_gate_mode()` 同源为 strict，上游已按
+      strict 签发；
     - Step02a 验收报告的逐镜 `reference` 覆写 / `recommended_media_policy`
       （`policy_source="step02a"`，与 `--media-policy-source=step02a` 同源）。
 
-    `first_last` / `first_only` 以及 `auto` 但模型不支持参考图的镜头一律**不消费**，
-    即使它的 `kf_*` 问题在 advisory 下未闭合也不算下游消费风险（不误杀）。
+    `first_last` / `first_only`、非 image 参考模式（r2v/text 不取帧素材）以及
+    `auto` 但模型不支持参考图的镜头一律**不消费**，即使它的 `kf_*` 问题在
+    advisory 下未闭合也不算下游消费风险（不误杀）。
 
     Args:
         script: 已提交脚本（`shots` + 可选 `hook`）。
@@ -622,6 +716,8 @@ def resolve_effective_kf_consuming_shots(
             Wave 1 / Commit 4）。**裁剪在逐镜解析之前生效**——`step02a` 逐镜解析
             对报告未覆盖的镜头会抛 `ValueError`，先把未请求的镜头跳掉才不会替它
             报错。`hook` 属于独立单元，不在 `--shots` 范围内，按同一规则一并裁剪。
+        reference_mode: 覆盖 `active_reference_mode()`（Step02b 传入在用的模式）；
+            非 ``image`` 直接返回空集合（不取帧素材，不可能消费 kf）。
 
     Returns:
         ``{"shots": [镜头号...], "sources": {镜头号: 来源标签},
@@ -635,7 +731,15 @@ def resolve_effective_kf_consuming_shots(
     if base_policy not in VALID_MEDIA_POLICIES:
         raise ValueError(
             f"非法策略 {base_policy!r}；合法值：{', '.join(VALID_MEDIA_POLICIES)}")
-    model_consumes = video_consumes_intermediate_frames()
+    mode = (reference_mode or active_reference_mode()).strip().lower()
+    if mode != "image":
+        # r2v/text 不消费帧序列素材：Step02a 不需要为它承担 K02 风险。
+        return {"shots": [], "sources": {}, "policies": {}}
+    # 2026-12-09（用户复核 P2）：`auto_consumes_intermediate_frames()` 会**再读一次
+    # 环境变量** `VIDEO_REFERENCE_MODE`；调用方显式传 `reference_mode="image"` 而进程
+    # env 仍是缺省 `text` 时（Step02b 传参场景）会被反判成「不消费」，auto 漏判。
+    # 上面已按**生效 mode** 校验过 image，这里只需问模型能力，不得回头读 env。
+    auto_consumes = video_consumes_intermediate_frames()
 
     consuming: list[int | str] = []
     sources: dict[int | str, str] = {}
@@ -669,7 +773,7 @@ def resolve_effective_kf_consuming_shots(
                 source = "auto_resolved_reference"
             consuming.append(sid)
             sources[sid] = source
-        elif policy == "auto" and model_consumes:
+        elif policy == "auto" and auto_consumes:
             consuming.append(sid)
             sources[sid] = "auto_resolved_reference"
     return {"shots": consuming, "sources": sources, "policies": policies}

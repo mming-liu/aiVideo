@@ -166,7 +166,7 @@ python step04_merge/main.py
 
 | 变量 | 说明 | 默认值 |
 |-----|------|-------|
-| `DASHSCOPE_TTS_RATE` | 语速 | `0.8` (0.5~2.0) |
+| `DASHSCOPE_TTS_RATE` | 全局语速倍率（timecode 估时 + 台词容量提示 + step03 合成共用；1.0=中性，<1 更慢） | `1.0` (0.5~2.0) |
 | `DASHSCOPE_TTS_VOLUME` | 音量 | `50` (0~100) |
 
 ### 片段合并（step04）

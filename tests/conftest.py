@@ -44,6 +44,9 @@ for _k, _v in (
         ("STEP01_TOTAL_BUDGET_SEC", "1200"),
         ("STEP01_VOICE_ALLOCATION_MAX_LINES", "10"),
         ("STEP01_VOICE_ALLOCATION_MAX_HAN", "280"),
+        # Phase B WS1：语速倍率单源（shared.config.tts_speech_rate）。现场值会改变
+        # timecode 估时与台词容量断言；测试固定中性 1.0，变体用例自行 setenv。
+        ("DASHSCOPE_TTS_RATE", "1.0"),
 ):
     os.environ[_k] = _v
 

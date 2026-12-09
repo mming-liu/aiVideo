@@ -72,8 +72,11 @@ def _collect_frame_paths(idx: int, frames_dir: Path, policy: str) -> list[str]:
     """按显式策略收集本镜帧文件；必需项缺失即 fail-closed（S02）.
 
     `reference` 策略按"实际选中集合"判定：ff/lf/kf 任一存在即可，不强制首尾帧。
+    `auto` 的 keyframe 只在 `kf_consumption_enabled()`（kf 门禁 strict + 模型能力）
+    为真时才下发：`auto + advisory` 按首尾帧路线执行，残留的旧 kf 文件不得
+    进入请求（否则与上游 advisory 合同矛盾，见 shared.video_media_plan 模块头）。
     """
-    from shared.video_media_plan import required_frames
+    from shared.video_media_plan import kf_consumption_enabled, required_frames
 
     ff = frames_dir / FIRST_FRAME_FILENAME
     lf = frames_dir / LAST_FRAME_FILENAME
@@ -98,7 +101,8 @@ def _collect_frame_paths(idx: int, frames_dir: Path, policy: str) -> list[str]:
         paths.append(str(ff))
     if lf.exists():
         paths.append(str(lf))
-    paths.extend(str(p) for p in kfs)
+    if kf_consumption_enabled(policy):
+        paths.extend(str(p) for p in kfs)
     return paths
 
 
@@ -152,7 +156,7 @@ def _resolve_kf_consuming_context(script: dict, *, reference_mode: str,
     try:
         return resolve_effective_kf_consuming_shots(
             script, qa_report=qa_report, policy_source=policy_source,
-            only_shot_ids=only_shot_ids)
+            only_shot_ids=only_shot_ids, reference_mode=reference_mode)
     except ValueError as exc:
         raise QualityGateError(
             f"kf_consuming_policy_invalid: 无法解析本次运行的逐镜素材策略"

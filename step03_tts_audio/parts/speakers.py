@@ -478,6 +478,33 @@ def canonical_character_role(role: str, characters) -> str:
         raise SynthesisError("speaker_ambiguous", str(exc),
                              field_path="characters") from exc
 
+def effective_speech_rate(provider_name: str) -> float:
+    """全局语速倍率（**单一事实源**：`shared.config.tts_speech_rate`）.
+
+    provider 未声明 `supports_rate` 时返回 1.0（不假装参数生效）；
+    非法配置（非数字/越界）抛 ValueError——配置错误不在合成时才暴露。
+    """
+    from shared.config import tts_speech_rate
+    return tts_speech_rate(provider_name)
+
+
+def unit_speech_rate(legacy_voice: dict | None, provider_name: str) -> float:
+    """SpeechUnit 最终语速 = 音色自带 rate × 全局倍率（缺省 1.0）.
+
+    音色自带 rate（旧 Sambert 池的 0.75–1.0）是**每声线的显式覆写**；全局倍率
+    （`DASHSCOPE_TTS_RATE`）叠加在它之上，使「整体放慢/加快」不丢失音色差异。
+    结果夹在 provider 通用合法区间 [0.5, 2.0]。
+    """
+    legacy_rate = 1.0
+    if legacy_voice:
+        try:
+            legacy_rate = float(legacy_voice.get("rate", 1.0) or 1.0)
+        except (TypeError, ValueError):
+            legacy_rate = 1.0
+    rate = legacy_rate * effective_speech_rate(provider_name)
+    return max(0.5, min(2.0, rate))
+
+
 def dialogue_speech_unit(shot: dict, *, scope: dict, script_revision: str,
                          voice: dict, provider_name: str, text: str,
                          strict: bool = True, voice_role: str = "",
@@ -497,7 +524,7 @@ def dialogue_speech_unit(shot: dict, *, scope: dict, script_revision: str,
         model_revision=str(getattr(tts_config, "MODEL_REVISION", "") or ""),
         speaker=str(voice.get("speaker") or ""),
         instruction="", language="zh",
-        rate=float(legacy.get("rate", 1.0)) if legacy else 1.0,
+        rate=unit_speech_rate(legacy, provider_name),
         volume=float(legacy.get("volume")) if legacy and legacy.get("volume") is not None else None,
         format=str(tts_config.CONSUMER_FORMAT or "mp3"),
         sample_rate=int(tts_config.CONSUMER_SAMPLE_RATE or 0) or 24000,
@@ -526,7 +553,7 @@ def narration_speech_unit(entry_index: int, *, text: str, scope: dict,
         model_revision=str(getattr(tts_config, "MODEL_REVISION", "") or ""),
         speaker=str(voice.get("speaker") or ""),
         instruction="", language="zh",
-        rate=float(legacy.get("rate", 1.0)) if legacy else 1.0,
+        rate=unit_speech_rate(legacy, provider_name),
         volume=float(legacy.get("volume")) if legacy and legacy.get("volume") is not None else None,
         format=str(tts_config.CONSUMER_FORMAT or "mp3"),
         sample_rate=int(tts_config.CONSUMER_SAMPLE_RATE or 0) or 24000,

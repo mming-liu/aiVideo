@@ -1244,7 +1244,10 @@ def _build_prompt(shot: dict, script: dict, mode: str = "A") -> str:
     if extras:
         prompt = f"{prompt}\n\n{'；'.join(extras)}。"
 
-    return prompt
+    # Phase B WS1-3：出口收尾与 Step02a 共用同一纯函数（标点折叠/精确去重/空白规范），
+    # 避免两侧各修一套；对历史无格式问题的稿件逐字节等价。
+    from shared.content_safety import finalize_prompt_text
+    return finalize_prompt_text(prompt)
 
 
 # ---------------------------------------------------------------------------
@@ -1441,7 +1444,11 @@ def _build_seedance_concise_prompt(shot: dict, characters: list | None = None) -
     atmosphere = _build_atmosphere_enrichment(shot)
     if atmosphere:
         parts.append(atmosphere)
-    return "\n".join(parts)
+    # Phase B WS1-3：视频 prompt 出口与 Step02a 共用同一收尾纯函数。本函数输出
+    # 同时是 `_get_shot_hash` 的哈希输入，收尾放在这里才能保证「哈希看到的文本
+    # == 实际请求的正文」；对历史无格式问题的稿件逐字节等价（第 1 章 20 镜回放核对）。
+    from shared.content_safety import finalize_prompt_text
+    return finalize_prompt_text("\n".join(parts))
 
 
 def derive_attempt_seed(base_seed: int | None, retry_attempt: int = 0) -> int | None:
@@ -1553,7 +1560,8 @@ def _make_request(video_adapter, prompt: str, frame_paths: list, shot: dict,
     # 构图/终态，文字切到 150–220 字的运动专用 prompt，避免长静态描述与图打架。
     if policy == "first_last" and _reference_mode() == "image":
         from shared.i2v_motion_prompt import build_motion_prompt
-        full_prompt = build_motion_prompt(shot)
+        from shared.content_safety import finalize_prompt_text
+        full_prompt = finalize_prompt_text(build_motion_prompt(shot))
 
     # _MODEL_VOICE=0 时（旧行为），负面提示词追加人声类条目（双保险）。
     # 英文 token 仅 Agnes 使用，中文模型用纯中文版（profile 按 VIDEO_PROVIDER 判定）

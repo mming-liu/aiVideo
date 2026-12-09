@@ -193,6 +193,90 @@ def collapse_doubled_tokens(text: str) -> str:
 
 
 # ========================================================================
+# Prompt 出口统一收尾（Phase B WS1-3，2026-12-08）
+# Step02a（图像帧 prompt）与 Step02b（视频 prompt）过去各自维护格式收尾：
+#   - Step02a：contract_and_refs._dedupe_prompt_clauses 折叠 `。{2,}`/`，{2,}`；
+#   - Step02b：prompt_builder._strip_realistic_atmosphere 另有一套 `、，,` 清理。
+# 于是「Step02a 修过的连续标点问题」会在 Step02b 重演。这里给两侧一个**纯函数**
+# 出口（不改写语义、不删信息，只做确定性格式规范化），调用方共用：
+#   - `collapse_duplicate_punctuation`：连续同类标点折叠 + 悬空分隔符清理；
+#   - `dedupe_exact_clauses`：按句末标点（。！？）切分后**完全相等**的分句只留一份；
+#   - `normalize_prompt_whitespace`：多空格/行尾空格/3+ 连续换行规范化；
+#   - `finalize_prompt_text`：上述三步的合成入口（标点→去重→标点→空白）。
+# 口径：省略号`…`与破折号`——`是合法重复形态，刻意不折叠（与 _CONSEC_PUNCT_RE 一致）。
+# ========================================================================
+_DANGLING_SEPARATOR_RE = _re.compile(r"[、，,：:]\s*(?=[。；;！？])")
+#: 只按**句末标点**切分去重（不按 `；` 切）。原因：视频 prompt 的
+#: 【时间分段】/【视频中段】等结构化块以 `；` 分隔时段片段，按 `；` 切分会把
+#: 「与正文重复的单个时段片段」删成残块（2026-12-08 第 1 章全文回放实测：
+#: shot 12 的「2-4秒：…」被删后，时间分段块只剩首尾两段）。句级去重只删
+#: 完整的重复句子，跨块删句不影响块内结构。
+_PROMPT_CLAUSE_SPLIT_RE = _re.compile(r"(?<=[。！？])")
+
+
+def collapse_duplicate_punctuation(text: str) -> str:
+    """折叠连续同类标点（`，，`→`，`、`。。`→`。`）并清理悬空分隔符.
+
+    只动格式：不改字、不删句、不动合法省略号/破折号。
+    """
+    if not text or not isinstance(text, str):
+        return text
+    out = _CONSEC_PUNCT_RE.sub(r"\1", text)
+    return _DANGLING_SEPARATOR_RE.sub("", out)
+
+
+def dedupe_exact_clauses(text: str) -> str:
+    """去掉**完全重复**的句子（同一句被多个注入器追加时只留第一处）.
+
+    判据：按**句末标点**（`。！？`）切分（不按 `；` 切——见
+    `_PROMPT_CLAUSE_SPLIT_RE` 的结构化块保护说明），仅「去首尾空白后逐字相同」
+    才视为重复——标点参与语义（「不，放行」与「不放行」不是同一句）。不做相似度去重。
+    """
+    if not text or not isinstance(text, str):
+        return text
+    parts = _PROMPT_CLAUSE_SPLIT_RE.split(text)
+    seen: set = set()
+    out: list = []
+    for part in parts:
+        key = part.strip()
+        if not key:
+            continue
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(part)
+    return "".join(out) or text
+
+
+def normalize_prompt_whitespace(text: str) -> str:
+    """Prompt 空白规范化（多空格/行尾空格/3+ 连续换行 → 确定性形态）.
+
+    保守口径：单空格、单个换行与 `\\n\\n` 分块结构保持不变，只压缩明显富余。
+    """
+    if not text or not isinstance(text, str):
+        return text
+    out = _re.sub(r"[ \t]{2,}", " ", text)
+    out = _re.sub(r"[ \t]+$", "", out, flags=_re.MULTILINE)
+    out = _re.sub(r"\n{3,}", "\n\n", out)
+    return out.strip()
+
+
+def finalize_prompt_text(text: str) -> str:
+    """Prompt 出口统一收尾（Step02a / Step02b 共用；幂等）.
+
+    顺序：折叠连续标点 → 精确分句去重 → 再折叠（去重后可能产生新的相邻同类
+    标点）→ 空白规范化。行为等价性要求：对不含连续标点/重复分句/富余空白的
+    历史输入，输出必须与输入逐字节一致（基线 40 帧 / 20 镜 prompt 回放校验）。
+    """
+    if not text or not isinstance(text, str):
+        return text
+    out = collapse_duplicate_punctuation(text)
+    out = dedupe_exact_clauses(out)
+    out = collapse_duplicate_punctuation(out)
+    return normalize_prompt_whitespace(out)
+
+
+# ========================================================================
 # 台词级敏感词替换（v6.32，08-12）
 # 对话台词（narration_segment/subtitle）是视频模型配音 + 字幕的直接来源，# 不能套用画面 prompt 的全表——「死了→倒了」「杀了→击了」会把台词语义改碎
 # （step01.log 镜头16/18 实测）。只替换语义风险词表（validation._SEMANTIC_RISK_KEYWORDS

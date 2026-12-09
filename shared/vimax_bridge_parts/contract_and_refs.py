@@ -1426,33 +1426,19 @@ def _fixed_camera_shift_anchor(desc: str) -> str:
     return ""
 
 def _dedupe_prompt_clauses(text: str) -> str:
-    """去掉**完全重复**的分句（同一句被多个注入器追加时只留第一处）.
+    """去掉**完全重复**的分句并折叠连续标点（Step02a 帧 prompt 出口收尾）.
 
     2026-11-08（WP2）：13 镜图片 prompt 体检里的重复短语，大多来自
     _inject_frame_spec_and_closeup / _extract_char_layout /
     add_image_strict_constraints 各自把同一句描述再写一遍。
-    这里只做**确定性去重**（归一化后完全相同的分句），不改写、不删信息。
+
+    2026-12-08（Phase B WS1-3）：实现收敛到 `shared.content_safety.finalize_prompt_text`
+    ——Step02a 与 Step02b 共用同一份标点折叠/精确去重/空白规范化，避免
+    「Step02a 修过的格式问题在 Step02b 重演」。函数名/导出/调用点保持不变；
+    对历史无格式问题的 prompt 逐字节等价（40 帧基线回放逐条核对）。
     """
-    import re as _re
-    raw = str(text or "")
-    raw = _re.sub(r"。{2,}", "。", raw)
-    raw = _re.sub(r"，{2,}", "，", raw)
-    parts = _re.split(r"(?<=[。；;])", raw)
-    seen = set()
-    out = []
-    for part in parts:
-        # 只把**原文相同**（仅去首尾空白）的分句视为重复：标点参与语义，
-        # 「不，放行」与「不放行」不是同一句（复核 2026-11-08 已复现误删）。
-        key = part.strip()
-        if not key:
-            continue
-        if key in seen:
-            continue
-        seen.add(key)
-        out.append(part)
-    joined = "".join(out) or raw
-    joined = _re.sub(r"。{2,}", "。", joined)
-    return _re.sub(r"，{2,}", "，", joined)
+    from shared.content_safety import finalize_prompt_text
+    return finalize_prompt_text(text)
 
 PROMPT_TEMPLATE_VERSION = "step02a.prompt/v2"
 
