@@ -62,3 +62,11 @@ def test_report_includes_local_media_precheck():
                           "warnings": [{"code": "duration_deviation"}]}])
     assert report["media_precheck"][0]["path"] == "clip_1.mp4"
     assert report["media_precheck_warnings"] == 1
+
+
+def test_dry_run_skips_recover_pending_in_main_source():
+    from pathlib import Path as _Path
+    src = (_Path(__file__).resolve().parents[2] / "step04_merge" / "main.py").read_text(encoding="utf-8")
+    idx = src.index("_recover_publish(")
+    preceding = src[max(0, idx - 350):idx]
+    assert "if not _dry_run:" in preceding

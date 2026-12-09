@@ -2616,28 +2616,29 @@ def fix_lf_desc_gaze(lf_desc: str, shot: dict | None = None,
 
 
 def _is_cross_subject_lf_cut(shot: dict) -> bool:
-    """判断尾帧是否相对首帧切换了核心视觉主体或场景构图.
+    """判断尾帧是否相对首帧切换了核心视觉主体或跨场景构图.
 
-    跨主体/切镜时（如 S04 空船飘纸 → 高门匾额、S20 马车停门内 → 马车远去大门空荡），
-    禁止把首帧作为强结构参考图喂给尾帧，避免尾帧死抄首帧布局。
+    固定机位（is_fixed_camera）或同场景人物离场/车马驶离（S12.lf、S22.lf）
+    不是跨场景切镜——保留首帧作环境基底，仅在提示词推进前景变化。
     """
     if not isinstance(shot, dict):
         return False
+    from shared.shot_motion_checks import is_fixed_camera
+    if is_fixed_camera(str(shot.get("camera_movement") or "")):
+        return False
     ff_desc = str(shot.get("ff_desc") or "")
     lf_desc = str(shot.get("lf_desc") or "")
-    # 1. 显式离场/空荡/切镜指示（尾帧出现而首帧未出现）
-    _cut_markers = ("大门空荡", "空无一人", "空空荡荡", "高门匾额", "门匾特写", "切至", "转至", "远去", "驶离", "驶远")
+    # 1. 仅真跨场景切镜词（移除同场离场词 大门空荡/空无一人/远去/驶离 等）
+    _cut_markers = ("高门匾额", "门匾特写", "切至", "转至")
     if any(m in lf_desc and m not in ff_desc for m in _cut_markers):
         return True
-    # 2. frame_layouts 角色或承载实体完全切换
+    # 2. frame_layouts 双方都有在场主体但角色集合与承载实例均完全切换
     fl = shot.get("frame_layouts")
     if isinstance(fl, dict):
         ff_ents = [e for e in (fl.get("ff") or []) if isinstance(e, dict) and e.get("on_screen", True)]
         lf_ents = [e for e in (fl.get("lf") or []) if isinstance(e, dict) and e.get("on_screen", True)]
         ff_names = {str(e.get("name") or "").strip() for e in ff_ents if e.get("name")}
         lf_names = {str(e.get("name") or "").strip() for e in lf_ents if e.get("name")}
-        if bool(ff_names) != bool(lf_names):
-            return True
         if ff_names and lf_names and not (ff_names & lf_names):
             return True
         ff_sups = {
@@ -2717,8 +2718,8 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
         text = preprocess_prompt_for_image(base)
         _ff_core = str(shot.get("ff_desc") or "").strip()
         _lf_core = str(shot.get("lf_desc") or "").strip()
-        if desc is None and _ff_core and _lf_core and _ff_core != _lf_core:
-            # 正文 base 已经是 lf_desc；按是否跨主体切镜给出差异化编辑指令。
+        if _ff_core and _lf_core and _ff_core != _lf_core:
+            # 预检（desc=None）与真实生成（desc=lf_desc）统一进入，保证实发与预检一致。
             if _is_cross_subject_lf_cut(shot):
                 text = ("【尾帧独立切镜】本尾帧已切换核心视觉主体或场景构图，按本尾帧描述独立重新构图，"
                         "严禁沿用或复刻首帧画面布局。\n%s" % text)
@@ -2736,10 +2737,18 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
                         plaque_keep = f"（门匾/招牌文字「{'、'.join(_plaques)}」必须完整清晰保留，不得变空白）"
                 except Exception:
                     pass
+                camera = str(shot.get("camera_movement") or "")
+                from shared.shot_motion_checks import is_fixed_camera
+                if is_fixed_camera(camera):
+                    bg_lock = "锁死首帧机位角度、背景建筑、门窗开合状态与同一载具结构"
+                elif any(k in camera for k in ("拉", "拉镜", "拉远")):
+                    bg_lock = "沿首帧同一正面朝向平滑拉远，保持背景建筑、门窗开合与同一载具不变"
+                else:
+                    bg_lock = "保持背景建筑、门窗开合与同一载具环境延续"
                 text = (
                     "【尾帧终态（须与首帧起始态区分）】动作与站位必须明显变化，严禁静止复制首帧；"
-                    "优先严格执行本尾帧新的人物位移、离场/隐入门内、姿态与动作变化；"
-                    f"仅背景建筑与既有门匾/招牌保持延续{plaque_keep}。\n%s"
+                    "优先严格执行本尾帧前景人物/车马的新位移、离场/隐入门内或姿态变化；"
+                    f"{bg_lock}{plaque_keep}。\n%s"
                     % text
                 )
         text = _inject_frame_spec_and_closeup(text, shot, chars, frame_kind="last_frame")

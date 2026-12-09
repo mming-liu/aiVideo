@@ -231,3 +231,60 @@ def test_ff_lf_static_layout_emits_advisory():
     assert len(issues) == 1
     assert issues[0].code == "ff_lf_static_layout"
     assert issues[0].severity == "advisory"
+
+
+def test_layout_contradiction_ignores_ambient_boat_and_negated_exit():
+    from step01_script_gen.quality_issues import _frame_layout_desc_contradiction_issues
+    shot = {
+        "index": 1,
+        "ff_desc": "水面平静，小舟缓缓前行",
+        "lf_desc": "主角甲没有离开画面，仍立于船头",
+        "frame_layouts": {
+            "ff": [{"name": "主角甲", "on_screen": True, "props": []}],
+            "lf": [{"name": "主角甲", "on_screen": True, "props": []}],
+        },
+    }
+    assert _frame_layout_desc_contradiction_issues(shot, 1) == []
+
+
+def test_persistent_state_ignores_unrelated_object_negation_and_keeps_midshot_ff():
+    script = {
+        "shots": [
+            {
+                "index": 12,
+                "scene": "河湾",
+                "ff_desc": "袭击者刺出",
+                "lf_desc": "主角甲心口中刃",
+                "frame_layouts": {
+                    "ff": [{"name": "主角甲", "on_screen": True, "props": []}],
+                    "lf": [{"name": "主角甲", "on_screen": True, "props": ["短刃（插在心口）"], "states": ["心口暗红"]}],
+                },
+            },
+            {
+                "index": 13,
+                "scene": "河湾",
+                "ff_desc": "配角乙拔出木桩，主角甲没有拔出短刃",
+                "lf_desc": "主角甲仍仰卧，心口插着短刃",
+                "motion_desc": "配角乙拔出木桩，主角甲没有拔出",
+                "frame_layouts": {
+                    "ff": [{"name": "主角甲", "on_screen": True, "props": ["短刃（插在心口）"], "states": ["心口暗红"]}],
+                    "lf": [{"name": "主角甲", "on_screen": True, "props": ["短刃（插在心口）"], "states": ["心口暗红"]}],
+                },
+            },
+            {
+                "index": 14,
+                "scene": "河湾",
+                "ff_desc": "主角甲心口仍插短刃",
+                "lf_desc": "配角乙将短刃拔出",
+                "motion_desc": "配角乙拔出短刃",
+                "frame_layouts": {
+                    "ff": [{"name": "主角甲", "on_screen": True, "props": [], "states": ["心口暗红"]}],
+                    "lf": [{"name": "主角甲", "on_screen": True, "props": [], "states": ["心口暗红"]}],
+                },
+            },
+        ]
+    }
+    # 13 镜「乙拔出木桩 / 甲没有拔出」不误清；14 镜镜中拔出时 ff 仍必须保留短刃
+    issues = _persistent_state_dropped_issues(script)
+    assert len(issues) == 1
+    assert issues[0].shot_id == 14 and issues[0].frame_id == "ff"

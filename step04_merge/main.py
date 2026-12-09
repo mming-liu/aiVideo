@@ -294,7 +294,8 @@ def _resolve_hook_clip(hook, candidates=None):
     candidates = []
     if CLIP_SOURCE == "vimax":
         candidates.append(shot_video_file(0))
-    candidates.append(clip_file(0))
+    else:
+        candidates.append(clip_file(0))
     for p in candidates:
         if p.exists() and p.stat().st_size > 20000:
             return p
@@ -721,16 +722,18 @@ def _run_merge(options, attempt, publish_lock=None):
     SRT_OUT = CHAPTER_DIR / ("subtitles_shots_%s.srt" % _tag)
   _logger.info(" Output: %s (native, 语音/背景音由视频模型生成)" % FINAL_OUT.name)
   # 先处理**上次未完成**的发布批次（同一目标），再开始本次任务；恢复失败即停。
-  try:
-    from step04_merge.publication import JOURNAL_FILENAME as _PUB_JOURNAL
-    from step04_merge.publication import PublicationError as _PubErr
-    from step04_merge.publication import recover_pending as _recover_publish
-    _recover_publish(Path(TEMP_DIR) / _PUB_JOURNAL,
-                     work_dir=Path(TEMP_DIR) / "publish",
-                     lock=publish_lock, logger=_logger)
-  except _PubErr as _rec_err:
-    raise RenderError(_rec_err.code, "publish", str(_rec_err),
-                      exit_code=_rec_err.exit_code) from _rec_err
+  # --dry-run 严格只读：严禁触发未完成事务回滚写入正式文件。
+  if not _dry_run:
+    try:
+      from step04_merge.publication import JOURNAL_FILENAME as _PUB_JOURNAL
+      from step04_merge.publication import PublicationError as _PubErr
+      from step04_merge.publication import recover_pending as _recover_publish
+      _recover_publish(Path(TEMP_DIR) / _PUB_JOURNAL,
+                       work_dir=Path(TEMP_DIR) / "publish",
+                       lock=publish_lock, logger=_logger)
+    except _PubErr as _rec_err:
+      raise RenderError(_rec_err.code, "publish", str(_rec_err),
+                        exit_code=_rec_err.exit_code) from _rec_err
   if attempt is not None:
     _logger.info(f"[CANDIDATE] 实验={attempt.experiment_id} attempt={attempt.attempt_id}")
     _logger.info(f"[CANDIDATE] 候选输出={attempt.candidate_out}")
@@ -784,7 +787,8 @@ def _run_merge(options, attempt, publish_lock=None):
   if _formal_only is None or _formal_only:
     _vb_report = require_gate(
         CHAPTER_DIR / "step02b_quality.json", script, stage="step02b",
-        required_report_type="product_acceptance", verify_outputs=True,
+        required_report_type="product_acceptance",
+        verify_outputs=(CLIP_SOURCE == "vimax"),
         output_indices=_formal_only)
     # S19-3 防穿透：全章合并拒收只覆盖子集的 step02b_quality.json；
     # 子集合并核对 只取正式的镜头 ⊆ scope.shots。

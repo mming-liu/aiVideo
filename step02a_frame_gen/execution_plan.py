@@ -275,7 +275,8 @@ def _frame_refs(
     if kind == "lf":
         first_frame = shot_dir / FIRST_FRAME_FILENAME
         if planned_frames is None or "ff" in planned_frames or first_frame.is_file():
-            buckets = [("frame", [str(first_frame)])] + buckets
+            from shared.vimax_bridge import _select_lf_buckets
+            buckets = _select_lf_buckets(unit, first_frame, buckets)
     tag = "lf" if kind == "lf" else f"kf{kf_index}" if kind == "kf" and kf_index is not None else "ff"
     paths = fit_refs(
         buckets, active_image_ref_limit(), shot_dir, tag,

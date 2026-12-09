@@ -627,6 +627,141 @@ def test_downstream_prioritizes_explicit_time_of_day(tmp_path, monkeypatch):
     assert picked == [str(near_night)]
 
 
+def test_size_clause_respects_structure_narrow_boat_and_handcart():
+    from shared.vimax_bridge_parts.contract_and_refs import _inject_object_size_anchor, _size_clause
+
+    # 1. structure 含无篷 → 锁死平底敞口木舟，严禁船篷或乌篷
+    open_boat = _size_clause("小舟", {
+        "category": "船", "subtype": "木舟", "structure": "平底无篷，舱面敞开",
+        "length_m": 4.5, "width_m": 1.2, "capacity": "可容2-3人",
+    })
+    assert "严禁出现船篷、乌篷" in open_boat
+
+    # 2. 独木舟/仅容一人 → 不硬写 2-3 名成人
+    narrow_boat = _size_clause("独木舟", {
+        "category": "船", "subtype": "独木舟", "length_m": 3.0, "width_m": 0.7, "capacity": "仅容一人",
+    })
+    assert "2–3 名成人" not in narrow_boat
+    assert "窄身单人木舟" in narrow_boat
+
+    # 3. 手推独轮车 → 不硬加双轮带篷和拉车马匹
+    handcart = _size_clause("手推车", {
+        "category": "车", "subtype": "木质独轮手推车", "length_m": 1.8, "width_m": 0.8, "capacity": "可载货",
+    })
+    assert "双轮带篷" not in handcart and "拉车马匹" not in handcart
+
+    # 4. 非远景/非全景船戏注入构图余量约束
+    out = _inject_object_size_anchor(
+        {
+            "location": "河湾",
+            "ff_desc": "中景，角色甲盘坐船头",
+            "frame_layouts": {
+                "ff": [{"name": "角色甲", "on_screen": True, "support": {"id": "sp_boat", "relation": "sitting_in"}}],
+            },
+        },
+        "中景，角色甲盘坐船头",
+        spatial_context={
+            "contract_version": 1,
+            "scene_objects": {"小舟": {"category": "船", "subtype": "敞口木舟", "length_m": 4.5, "width_m": 1.2}},
+            "spaces": [{"id": "sp_boat", "scene_object": "小舟"}],
+        },
+        frame_id="ff",
+    )
+    assert "船身斜向延伸出画外" in out
+
+
+def test_tone_anchor_covers_charcoal_stove_and_cart_lamp():
+    from shared.vimax_bridge_parts.contract_and_refs import _inject_tone_anchor
+    out = _inject_tone_anchor(
+        {"time_of_day": "night", "color_tone": "暖金炉火+冷蓝夜色", "ff_desc": "角色甲在船舱炭炉旁温酒"},
+        "角色甲温酒",
+    )
+    assert "【夜景硬色调】" in out and "局部暖光" in out
+
+
+def test_augment_portrait_characters_does_not_split_known_compound_name():
+    from shared.vimax_bridge_parts.contract_and_refs import _augment_portrait_characters
+    script = {
+        "characters": [{"identifier": "甲与乙"}],
+        "shots": [{"index": 1, "main_subject": "甲与乙", "frame_layouts": {"ff": []}}],
+    }
+    res = _augment_portrait_characters(script)
+    assert [c["identifier"] for c in res] == ["甲与乙"]
+
+
+def test_lf_real_send_matches_execution_plan_prompt_and_refs(tmp_path, monkeypatch):
+    import asyncio
+    from PIL import Image
+    from shared.vimax_bridge import (
+        _gen_last_frame_async,
+        _is_cross_subject_lf_cut,
+        _select_lf_buckets,
+    )
+    from step02a_frame_gen.execution_plan import build_visual_plan
+
+    # 同场固定机位离场（即使 lf 无人）不是跨主体切镜
+    fixed_exit_shot = {
+        "index": 22,
+        "scene": "别院大门",
+        "location": "别院大门",
+        "camera_movement": "固定机位",
+        "time_of_day": "night",
+        "color_tone": "冷蓝夜色+灯笼暖黄",
+        "ff_desc": "车夫丙坐车辕于敞开大门前",
+        "lf_desc": "马车驶离，大门空荡",
+        "motion_desc": "马车驶出大门",
+        "frame_layouts": {
+            "ff": [{"name": "车夫丙", "on_screen": True, "position": "画中", "pose": "坐车辕", "gaze_target": "画右", "props": []}],
+            "lf": [{"name": "车夫丙", "on_screen": False, "position": "画外", "pose": "驶离", "gaze_target": "无", "props": []}],
+        },
+    }
+    assert _is_cross_subject_lf_cut(fixed_exit_shot) is False
+
+    shots_dir = tmp_path / "shots"
+    sdir = shots_dir / "22"
+    sdir.mkdir(parents=True)
+    ff = sdir / "first_frame.png"
+    Image.new("RGB", (64, 64), (20, 30, 50)).save(ff)
+    assert _select_lf_buckets(fixed_exit_shot, ff, [("scene", ["s.png"])])[0] == ("frame", [str(ff)])
+
+    script = {
+        "script_revision": "rev-test-1",
+        "chapter_index": 1,
+        "book_name": "测试小说",
+        "characters": [{"identifier": "车夫丙"}],
+        "shots": [fixed_exit_shot],
+    }
+    monkeypatch.setattr("shared.vimax_bridge.shot_work_dir", lambda idx: shots_dir / str(idx))
+    monkeypatch.setattr("shared.vimax_bridge._collect_frame_refs_for_shot",
+                        lambda *a, **k: {"buckets": [], "omissions": [], "missing": []})
+    plan = build_visual_plan(
+        script,
+        scope={"book_name": "测试小说", "book_index": 1, "chapter": 1},
+        only_indices={22},
+        frames={"ff", "lf"},
+    )
+    planned_lf = next(f for f in plan["shots"][0]["frames"] if f["kind"] == "lf")
+
+    sent = []
+
+    class _FakeAdapter:
+        async def generate_single_image(self, prompt, reference_image_paths=None, **kwargs):
+            sent.append((prompt, list(reference_image_paths or [])))
+            return Image.new("RGB", (512, 512), (25, 35, 55))
+
+    monkeypatch.setattr("shared.prompt_contradiction.assert_no_contradictions", lambda *a, **k: None)
+    monkeypatch.setattr("shared.vimax_bridge._validate_frame", lambda *a, **k: True)
+    monkeypatch.setattr("shared.vimax_bridge._maybe_qc_frame", lambda *a, **k: asyncio.sleep(0, result=False))
+    asyncio.run(_gen_last_frame_async(
+        _FakeAdapter(), shots_dir, fixed_exit_shot, force=True, max_retries=0,
+        reference_paths=[str(ff)], characters=script["characters"],
+    ))
+    assert len(sent) == 1
+    assert sent[0][0] == planned_lf["prompt"]
+    assert "【尾帧终态（须与首帧起始态区分）】" in sent[0][0]
+    assert sent[0][1] == [str(ff)]
+
+
 def test_scene_period_split_blocks_dusk_ref_for_night_shot(tmp_path, monkeypatch):
     from PIL import Image
     from shared.assets_bank import SceneAssetsBank
@@ -670,7 +805,7 @@ def test_cross_subject_lf_cut_omits_ff_path(tmp_path):
     cut_shot = {
         "index": 20,
         "ff_desc": "马车停在别庄大门中央",
-        "lf_desc": "马车远去，别庄大门空荡无车",
+        "lf_desc": "切至别院高门匾额特写",
         "frame_layouts": {"ff": [{"name": "车夫", "on_screen": True}], "lf": []},
     }
     same_shot = {
@@ -694,3 +829,66 @@ def test_ancient_prop_constraints_injected_for_rod_and_xiao(monkeypatch):
     out = add_image_strict_constraints("青年持钓竿垂钓，旁人吹洞箫", "首帧")
     assert "严禁出现现代金属渔轮" in out
     assert "竖吹长洞箫" in out
+
+
+def test_detect_scene_periods_single_night_and_location_priority(tmp_path, monkeypatch):
+    from PIL import Image
+    from shared.assets_bank import SceneAssetsBank
+    from shared.vimax_bridge_parts.contract_and_refs import _collect_scene_asset_refs
+    from step02a_frame_gen.asset_gen import _detect_scene_periods
+
+    periods = _detect_scene_periods(
+        "别院大门",
+        {"identifier": "别院大门", "consistent_terms": ["别院大门"]},
+        script={"shots": [{"scene": "庄园水湾", "location": "别院大门", "time_of_day": "night"}]},
+    )
+    assert periods == ["night"]
+
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    bank_dir = tmp_path / "scenes_bank"
+    for name, color in (("庄园水湾", (100, 100, 100)), ("别院大门", (15, 25, 65))):
+        sdir = bank_dir / name
+        sdir.mkdir(parents=True)
+        Image.new("RGB", (64, 64), color).save(sdir / "wide.png")
+    gate_night = bank_dir / "别院大门" / "wide_night.png"
+    Image.new("RGB", (64, 64), (10, 20, 80)).save(gate_night)
+
+    bank = SceneAssetsBank(bank_dir=bank_dir)
+    bank.register_scene({"identifier": "庄园水湾", "location": "庄园水湾", "wide_desc": "水湾"}, chapter_num=1)
+    bank.register_scene({"identifier": "别院大门", "location": "别院大门", "wide_desc": "大门"}, chapter_num=1)
+    bank.set_assets("庄园水湾", {"wide": {"path": str(bank_dir / "庄园水湾" / "wide.png")}}, source="generated", stamp_views=["wide"])
+    bank.set_assets("别院大门", {"wide": {"path": str(bank_dir / "别院大门" / "wide.png")}}, source="generated", stamp_views=["wide"])
+    bank._data["scenes"]["别院大门"]["period_images"] = {
+        "night": {"video_style": "anime", "wide": str(gate_night.resolve())}
+    }
+    bank.save()
+
+    import shared.assets_bank as _ab
+    orig_init = _ab.SceneAssetsBank.__init__
+    def _patched_init(self, bank_dir=bank_dir):
+        return orig_init(self, bank_dir=bank_dir)
+    monkeypatch.setattr(_ab.SceneAssetsBank, "__init__", _patched_init)
+
+    refs = _collect_scene_asset_refs({
+        "index": 22,
+        "scene": "庄园水湾",
+        "location": "别院大门",
+        "time_of_day": "night",
+        "ff_desc": "马车停在门口",
+    })
+    assert refs and str(gate_night.resolve()) in refs
+
+
+def test_duration_band_inherits_from_active_chapter_dir(tmp_path, monkeypatch):
+    import json
+    import shared.config as cfg
+    monkeypatch.setattr("shared.paths.chapter_dir", lambda: tmp_path)
+    for k in ("DURATION_MIN_SEC", "DURATION_MAX_SEC", "DURATION_TARGET_MIN_SEC", "DURATION_TARGET_MAX_SEC"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setattr(cfg, "_EXPLICIT_DURATION_ENV", {})
+    (tmp_path / "step01_quality.json").write_text(
+        json.dumps({"duration_band": {"min": 60, "max": 180, "target_min": 90, "target_max": 160}}),
+        encoding="utf-8",
+    )
+    band = cfg.duration_band()
+    assert band == {"min": 60.0, "max": 180.0, "target_min": 90.0, "target_max": 160.0}

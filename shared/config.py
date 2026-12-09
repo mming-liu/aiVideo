@@ -51,6 +51,51 @@ SHOT_COUNT_MIN = int(os.getenv("SHOT_COUNT_MIN", "4"))
 SHOT_COUNT_MAX = int(os.getenv("SHOT_COUNT_MAX", "40"))
 
 
+_DURATION_KEYS = (
+    "DURATION_MIN_SEC",
+    "DURATION_MAX_SEC",
+    "DURATION_TARGET_MIN_SEC",
+    "DURATION_TARGET_MAX_SEC",
+)
+_EXPLICIT_DURATION_ENV = {k: os.getenv(k) for k in _DURATION_KEYS if os.getenv(k)}
+
+
+def _read_chapter_duration_band() -> dict | None:
+    """只读读取当前 chapter_dir() 下已采纳/已提交产物绑定的 duration_band."""
+    try:
+        import json
+        from shared.paths import chapter_dir
+        cdir = chapter_dir()
+        adoption = cdir / "step01_adoption.json"
+        if adoption.is_file():
+            cfg = (json.loads(adoption.read_text(encoding="utf-8")) or {}).get("effective_config")
+            if isinstance(cfg, dict) and all(cfg.get(k) is not None for k in _DURATION_KEYS):
+                return {
+                    "min": float(cfg["DURATION_MIN_SEC"]),
+                    "max": float(cfg["DURATION_MAX_SEC"]),
+                    "target_min": float(cfg["DURATION_TARGET_MIN_SEC"]),
+                    "target_max": float(cfg["DURATION_TARGET_MAX_SEC"]),
+                }
+        for fname in ("step01_quality.json", "script_result.json"):
+            p = cdir / fname
+            if not p.is_file():
+                continue
+            data = json.loads(p.read_text(encoding="utf-8")) or {}
+            band = data.get("duration_band")
+            if not isinstance(band, dict) and isinstance(data.get("episode_spec"), dict):
+                band = data["episode_spec"].get("duration_band")
+            if isinstance(band, dict) and all(k in band for k in ("min", "max", "target_min", "target_max")):
+                return {
+                    "min": float(band["min"]),
+                    "max": float(band["max"]),
+                    "target_min": float(band["target_min"]),
+                    "target_max": float(band["target_max"]),
+                }
+    except Exception:
+        return None
+    return None
+
+
 def _inherit_adoption_duration_band() -> None:
     """未显式指定 `DURATION_*` 时，从本章 `step01_adoption.json` 继承采纳时的时长带.
 
@@ -63,9 +108,6 @@ def _inherit_adoption_duration_band() -> None:
     """
     keys = ("DURATION_MIN_SEC", "DURATION_MAX_SEC",
             "DURATION_TARGET_MIN_SEC", "DURATION_TARGET_MAX_SEC",
-            # 2026-11：声音改编与 hook 开关同样是"产出该稿时"的合同；下游不带
-            # production_context 直接跑时不能退回默认 0（否则 step03 报
-            # adaptation_disabled，或 hook 被静默丢弃）。
             "VOICE_ADAPTATION_ENABLED", "HOOK_ENABLED")
     if all(os.getenv(key) for key in keys):
         return
@@ -117,10 +159,24 @@ if not (DURATION_MIN_SEC <= DURATION_TARGET_MIN_SEC <= DURATION_TARGET_MAX_SEC <
         f"{DURATION_TARGET_MAX_SEC:g}, {DURATION_MAX_SEC:g}")
 
 
+_INIT_DURATION_BAND = {
+    "min": DURATION_MIN_SEC,
+    "max": DURATION_MAX_SEC,
+    "target_min": DURATION_TARGET_MIN_SEC,
+    "target_max": DURATION_TARGET_MAX_SEC,
+}
+
+
 def duration_band() -> dict:
     """Effective acceptance and planning identity; return a fresh record."""
-    return {"min": DURATION_MIN_SEC, "max": DURATION_MAX_SEC,
-            "target_min": DURATION_TARGET_MIN_SEC, "target_max": DURATION_TARGET_MAX_SEC}
+    current = {"min": DURATION_MIN_SEC, "max": DURATION_MAX_SEC,
+               "target_min": DURATION_TARGET_MIN_SEC, "target_max": DURATION_TARGET_MAX_SEC}
+    if current != _INIT_DURATION_BAND or _EXPLICIT_DURATION_ENV:
+        return current
+    inherited = _read_chapter_duration_band()
+    if inherited is not None:
+        return inherited
+    return current
 
 
 def duration_band_matches(record: dict) -> bool:

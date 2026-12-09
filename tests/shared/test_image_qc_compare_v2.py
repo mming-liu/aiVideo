@@ -722,3 +722,13 @@ def test_compare_v2_prompt_includes_plaque_exemption_and_scale_style_guards():
     assert "船只缩水成单人澡盆" in prompt
     assert "无马孤立或悬空车架" in prompt
     assert "3D 写实与 2D 卡通画风跳变" in prompt
+
+
+def test_compare_v2_forbid_all_omits_conservative_plaque_exemption():
+    from shared.image_qc_parts.compare_v2 import build_compare_v2_prompt
+    prompt = build_compare_v2_prompt(
+        ["文字合同：画面严禁任何文字（含书法标题/地名/字幕/水印/logo）"],
+        expected_count=1,
+    )
+    assert "本帧严禁出现任何文字" in prompt
+    assert "conservative 豁免" not in prompt

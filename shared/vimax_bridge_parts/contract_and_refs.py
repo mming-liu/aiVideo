@@ -373,11 +373,16 @@ def _augment_portrait_characters(script: dict) -> list[dict]:
         uid = int(shot.get("index", s_idx))
         ms_raw = str(shot.get("main_subject") or "").strip()
         if ms_raw:
-            for part in re.split(r"[、，,/与和及]+", ms_raw):
-                tok = part.strip()
-                if tok and tok not in excluded:
-                    subject_hits.add(tok)
-                    shot_hits.setdefault(tok, set()).add(uid)
+            if ms_raw in known or ms_raw in excluded:
+                if ms_raw not in excluded:
+                    subject_hits.add(ms_raw)
+                    shot_hits.setdefault(ms_raw, set()).add(uid)
+            else:
+                for part in re.split(r"[、，,/与和及]+", ms_raw):
+                    tok = part.strip()
+                    if tok and tok not in excluded:
+                        subject_hits.add(tok)
+                        shot_hits.setdefault(tok, set()).add(uid)
         fl = shot.get("frame_layouts") or {}
         if isinstance(fl, dict):
             frames = [fl.get("ff"), fl.get("lf")] + list(fl.get("kfs") or [])
@@ -636,14 +641,22 @@ def _collect_scene_asset_refs(shot: dict) -> list[str]:
         for sid in sbank.get_all_identifiers():
             if sid:
                 entries[str(sid)] = sbank.get_scene(sid) or {}
-        # 2026-11-08 WP7-Prep：显式 id -> 完整 identifier/别名唯一命中；
-        # 歧义/无命中只诊断、不按 bank 顺序猜（照月湾荷湾/荷塘静默选图根因）。
-        match = resolve_scene_identity(
-            entries,
-            explicit_id=shot.get("scene_asset_id") or shot.get("scene_id"),
-            scene_name=shot.get("scene"),
-            location=shot.get("location"),
-        )
+        # 2026-11-08 WP7-Prep：显式 id -> location 唯一命中 -> 完整 identifier/别名唯一命中；
+        # 当 shot.location 能唯一命中更具体场景条目时优先于宽泛的 shot.scene。
+        _explicit_sid = shot.get("scene_asset_id") or shot.get("scene_id")
+        _loc_val = shot.get("location")
+        match = None
+        if not _explicit_sid and _loc_val and str(_loc_val).strip():
+            _loc_match = resolve_scene_identity(entries, location=_loc_val)
+            if _loc_match.ok:
+                match = _loc_match
+        if match is None:
+            match = resolve_scene_identity(
+                entries,
+                explicit_id=_explicit_sid,
+                scene_name=shot.get("scene"),
+                location=_loc_val,
+            )
         try:
             shot["_scene_match"] = match.as_dict()
         except Exception:
@@ -1212,8 +1225,9 @@ def _object_visual_category(name: str, obj: dict) -> str:
 
 
 def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True) -> str:
-    """单个场景物体的视觉比例子句（保留来源尺寸并补人-物相对视觉比例）；无可注入尺寸时返回空串."""
+    """单个场景物体的视觉比例子句（按实参 subtype/capacity/length_m/width_m/structure 动态生成）."""
     subtype = str(obj.get("subtype", "") or "")
+    structure = str(obj.get("structure", "") or "")
     capacity = str(obj.get("capacity", "") or "").strip()
     length = obj.get("length_m")
     width = obj.get("width_m")
@@ -1234,6 +1248,7 @@ def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True) -> st
     # S25：正向 prompt 不出现“无篷”二字，展示名统一改成“敞口”
     _display_name = str(name).replace("无船篷", "敞口").replace("无篷", "敞口")
     _display_subtype = subtype.replace("无船篷", "敞口").replace("无篷", "敞口")
+    raw_spec = f"{subtype}{name}{structure}"
     kind = _object_visual_category(_display_name, obj)
     dim_part = (
         f"{'，长' + str(length) + '米' if length else ''}"
@@ -1243,19 +1258,33 @@ def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True) -> st
 
     if kind == "boat":
         size_desc = f"该{_display_name}为{_display_subtype}{dim_part}{cap_hint}"
+        is_open_deck = any(k in raw_spec for k in ("无篷", "无船篷", "敞口"))
+        is_narrow_single = (
+            "独木" in raw_spec
+            or (("仅容一人" in capacity or "1人" in capacity or "一人" in capacity)
+                and not any(k in capacity for k in ("2", "3", "二", "三")))
+            or (width is not None and float(width) <= 0.85)
+        )
         if include_scale_tail:
-            size_desc += (
-                "，是宽敞木船，船身长度约为成人身高的 2.5–3 倍、"
-                "舱面宽度足够 2–3 名成人宽松盘坐或站立，"
-                "所有在船人物必须完整位于船舱木板内、绝不悬空或落到船外水面"
-            )
-        if "无篷" in subtype or "无篷" in name:
-            size_desc += "，敞口无遮挡，舱面完全敞开可见"
+            if is_narrow_single:
+                size_desc += (
+                    "，是窄身单人木舟，船身狭长仅容单人坐卧，"
+                    "在船人物必须完整位于船舱木板内、绝不悬空或落到船外水面"
+                )
+            else:
+                size_desc += (
+                    "，是宽敞木船，船身长度约为成人身高的 2.5–3 倍、"
+                    "舱面宽度足够 2–3 名成人宽松盘坐或站立，"
+                    "所有在船人物必须完整位于船舱木板内、绝不悬空或落到船外水面"
+                )
+        if is_open_deck:
+            size_desc += "，平底敞口木舟，严禁出现船篷、乌篷或遮棚顶，敞口无遮挡，舱面完全敞开可见"
         return size_desc
 
     if kind == "carriage":
         size_desc = f"该{_display_name}为{_display_subtype}{dim_part}{cap_hint}"
-        if include_scale_tail:
+        is_handcart = any(k in raw_spec for k in ("独轮", "手推", "平板车", "板车"))
+        if include_scale_tail and not is_handcart:
             size_desc += (
                 "，是完整双轮带篷木质马车，车厢高度约与成人身高相近，"
                 "前端必须套有拉车马匹拉动车辕、车轮稳稳着地，"
@@ -1298,9 +1327,19 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
                 f"帧 {frame_id or '?'} 绑定的 scene_object {missing} 不在 scene_objects 中")
         clauses = []
         seen_kinds: set[str] = set()
+        _non_wide_boat = False
+        _shot_scale_text = " ".join(filter(None, [
+            str(shot.get("shot_scale") or ""),
+            str(shot.get("prompt") or ""),
+            str(shot.get("ff_desc") or ""),
+            str(shot.get("lf_desc") or ""),
+        ]))
+        _is_wide_shot = any(k in _shot_scale_text for k in ("远景", "全景", "大远景", "超广角"))
         for n in bound:
             obj = objs[n]
             kind = _object_visual_category(n, obj)
+            if kind == "boat" and not _is_wide_shot:
+                _non_wide_boat = True
             include_tail = (not kind) or (kind not in seen_kinds)
             if kind:
                 seen_kinds.add(kind)
@@ -1309,6 +1348,11 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
                 clauses.append(c)
         if not clauses:
             return text
+        if _non_wide_boat:
+            clauses.append(
+                "构图约束：船身斜向延伸出画外，只拍局部宽敞船板，"
+                "人物周围留足木板余量，不要把整船首尾硬塞进 9:16 竖屏框"
+            )
         text = re.sub(r"[（(][^（）()]*\d+(?:\.\d+)?米[^（）()]*[）)]", "", text)
         addition = "。".join(c for c in clauses if c not in text)
         return f"{text}。{addition}" if addition else text
@@ -1359,9 +1403,9 @@ def _inject_tone_anchor(shot: dict, text: str) -> str:
             "灯笼", "烛火", "提灯", "举灯", "夜幕",
         ))
     if is_night:
-        _lantern_warm = any(k in probe for k in ("灯笼", "烛火", "提灯", "举灯")) and any(
-            k in tone for k in ("暖", "金", "橙")
-        )
+        _lantern_warm = any(k in probe for k in (
+            "灯笼", "灯盏", "烛火", "提灯", "举灯", "炭炉", "炉火", "车灯",
+        )) and any(k in tone for k in ("暖", "金", "橙", "黄", "红"))
         if _lantern_warm:
             night_prefix = (
                 f"【夜景硬色调】深夜月夜，深蓝夜空与暗夜背景，保留灯笼/烛火局部暖光（{tone}），"

@@ -228,7 +228,9 @@ def _file_digest(path: Path) -> str:
 
 
 def write_video_product_quality(script: dict, work_dir: Path, *,
-                                 only_indices=None) -> dict:
+                                 only_indices=None,
+                                 failed_count: int = 0,
+                                 quota_tripped: bool = False) -> dict:
     """Validate actual Step02b video products and write acceptance report.
 
     only_indices: 只验收这些镜头（--shots 子集试跑）；None=全章。
@@ -256,6 +258,7 @@ def write_video_product_quality(script: dict, work_dir: Path, *,
     missing = []
     outputs = {}
     issues_by_shot: dict = {}
+    expected_rev = str(script.get("script_revision") or "").strip()
     for shot in units:
         idx = shot.get("index", 0)
         issue_start = len(missing)
@@ -264,6 +267,19 @@ def write_video_product_quality(script: dict, work_dir: Path, *,
             missing.append(f"shot {idx}: missing/too small {video.name}")
             issues_by_shot[str(idx)] = missing[issue_start:]
             continue
+        if expected_rev:
+            _req_meta = _Path(work_dir) / "shots" / str(idx) / "video_request.json"
+            if _req_meta.is_file():
+                try:
+                    import json as _json_req
+                    _req_data = _json_req.loads(_req_meta.read_text(encoding="utf-8"))
+                    _rec_rev = str((_req_data or {}).get("script_revision") or "").strip()
+                    if _rec_rev and _rec_rev != expected_rev:
+                        missing.append(
+                            f"shot {idx}: stale video script_revision={_rec_rev[:12]} != {expected_rev[:12]}"
+                        )
+                except Exception:
+                    pass
         duration = get_media_duration(video)
         if duration <= 0:
             missing.append(f"shot {idx}: duration probe failed")
@@ -275,12 +291,18 @@ def write_video_product_quality(script: dict, work_dir: Path, *,
             "duration_sec": round(float(duration or 0), 3),
             "has_audio": bool(has_audio_stream(video)),
         }
+    if quota_tripped:
+        missing.append("quota_exhausted: video quota circuit breaker tripped")
+    if failed_count > 0:
+        missing.append(f"failed_shots: {failed_count} shot(s) failed")
     payload = {
         "source": "step02b.product_acceptance",
         "report_type": "product_acceptance",
         "rule_version": RULE_VERSION,
         "status": "BLOCK" if missing else "PASS",
         "blocking": bool(missing),
+        "quota_exhausted": bool(quota_tripped),
+        "failed_count": int(failed_count),
         "missing": missing,
         "outputs": outputs,
         "issues_by_shot": issues_by_shot,

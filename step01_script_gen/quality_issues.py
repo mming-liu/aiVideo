@@ -2324,6 +2324,21 @@ _TIME_TRANSITION_MARKERS = (
 )
 
 
+_NEG_PREFIXES = ("没有", "未曾", "并未", "不曾", "绝不", "没", "未", "勿", "不")
+
+
+def _has_unnegated_marker(text: str, markers: tuple[str, ...]) -> str | None:
+    """在文本中查找未被否定词修饰的标记词；命中返回该词，否则 None."""
+    for m in markers:
+        pos = text.find(m)
+        while pos >= 0:
+            head = text[max(0, pos - 5):pos]
+            if not any(head.endswith(neg) or neg in head[-4:] for neg in _NEG_PREFIXES):
+                return m
+            pos = text.find(m, pos + 1)
+    return None
+
+
 def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
     """P0-1: frame_layouts ff/lf on_screen 与 ff_desc/lf_desc 空镜/离场语义矛盾硬门."""
     layouts = shot.get("frame_layouts")
@@ -2351,8 +2366,8 @@ def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
                 pos = clause.find(name)
                 if pos < 0:
                     continue
-                tail = clause[pos:]
-                if any(m in tail for m in _EXIT_HIDDEN_MARKERS):
+                tail = clause[pos + len(name):]
+                if _has_unnegated_marker(tail, _EXIT_HIDDEN_MARKERS):
                     flagged_indices.add(idx)
                     issues.append(Issue(
                         code="frame_layout_desc_contradiction",
@@ -2370,15 +2385,20 @@ def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
                         repairable=True,
                     ))
                     break
-        if any(m in desc for m in _EMPTY_DESC_MARKERS):
-            active_clauses = [c for c in clauses if not any(m in c for m in _EXIT_HIDDEN_MARKERS)]
+        empty_hit = _has_unnegated_marker(desc, _EMPTY_DESC_MARKERS)
+        if empty_hit:
+            # 平实环境句（如「水面平静，小舟缓缓前行」）若有明确在船/在场动作（含泛称如「船上人/二人/众人」或具名角色），不算空镜矛盾
+            _ambient_only = empty_hit == "水面平静" and any(
+                k in desc for k in ("前行", "划", "坐", "立", "卧", "船上", "二人", "众人")
+            )
+            active_clauses = [c for c in clauses if not _has_unnegated_marker(c, _EXIT_HIDDEN_MARKERS)]
             any_named_active = any(
                 str(item.get("name") or "").strip() and any(
                     str(item.get("name") or "").strip() in c for c in active_clauses
                 )
                 for _idx, item in onscreen_items
             )
-            if not any_named_active:
+            if not any_named_active and not _ambient_only:
                 for idx, item in onscreen_items:
                     if idx in flagged_indices:
                         continue
@@ -2401,8 +2421,32 @@ def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
     return issues
 
 
+def _clear_persistent_from_text(text: str, active: dict[str, dict[str, tuple[str, object]]]) -> None:
+    """按分句精确解除持久状态：绑定角色名、绑定物件名、排除否定词."""
+    if not text or not active:
+        return
+    for clause in _clauses(text):
+        mentioned_owners = [n for n in active if n in clause]
+        for family, clear_kws in _PERSISTENT_CLEAR_MARKERS.items():
+            hit_kw = _has_unnegated_marker(clause, clear_kws)
+            if not hit_kw:
+                continue
+            owners_with_fam = [n for n, fmap in active.items() if family in fmap]
+            if not owners_with_fam:
+                continue
+            for owner in owners_with_fam:
+                if mentioned_owners and owner not in mentioned_owners:
+                    continue
+                orig_tok, _orig_sid = active[owner][family]
+                orig_obj = re.split(r"[（(]", str(orig_tok or ""))[0].strip()
+                if family == "embedded_weapon" and orig_obj and orig_obj not in clause:
+                    # 解除句未提原嵌入式物件（例如「乙拔出木桩」），不误清「短刃」
+                    continue
+                active[owner].pop(family, None)
+
+
 def _persistent_state_dropped_issues(script: dict) -> list[Issue]:
-    """P0-2: 同场景跨镜持久伤情与嵌入式道具单调继承校验."""
+    """P0-2: 同场景跨镜持久伤情与嵌入式道具单调继承校验（镜中拔出时 ff 仍须保留）."""
     shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
     if len(shots) < 2:
         return []
@@ -2419,50 +2463,53 @@ def _persistent_state_dropped_issues(script: dict) -> list[Issue]:
             if prev_scene != cur_scene and not _same_location_family(prev_shot, shot):
                 active.clear()
 
-        full_text = " ".join(str(shot.get(k) or "") for k in ("ff_desc", "lf_desc", "motion_desc", "prompt"))
-        for family, clear_kws in _PERSISTENT_CLEAR_MARKERS.items():
-            if any(ck in full_text for ck in clear_kws):
-                for fam_map in active.values():
-                    fam_map.pop(family, None)
-
         fl = shot.get("frame_layouts") if isinstance(shot.get("frame_layouts"), dict) else {}
-        if active and isinstance(fl, dict):
-            for frame_id in ("ff", "lf"):
-                entries = fl.get(frame_id)
-                if not isinstance(entries, list):
+        ff_text = str(shot.get("ff_desc") or "")
+        rest_text = " ".join(str(shot.get(k) or "") for k in ("lf_desc", "motion_desc", "prompt"))
+
+        # 首帧仅当 ff_desc 本身明确已解除时才清；镜中（motion_desc/lf_desc）发生拔出时 ff 仍须保留
+        _clear_persistent_from_text(ff_text, active)
+
+        for frame_id in ("ff", "lf"):
+            if frame_id == "lf":
+                _clear_persistent_from_text(rest_text, active)
+            if not active or not isinstance(fl, dict):
+                continue
+            entries = fl.get(frame_id)
+            if not isinstance(entries, list):
+                continue
+            for idx, item in enumerate(entries):
+                if not isinstance(item, dict) or item.get("on_screen") is False:
                     continue
-                for idx, item in enumerate(entries):
-                    if not isinstance(item, dict) or item.get("on_screen") is False:
+                name = str(item.get("name") or "").strip()
+                if not name or not active.get(name):
+                    continue
+                blob = " ".join(
+                    [str(x) for x in (item.get("props") or [])]
+                    + [str(x) for x in (item.get("states") or [])]
+                    + [str(item.get("pose") or "")]
+                )
+                for family, fam_kws in _PERSISTENT_STATE_FAMILIES:
+                    if family not in active[name]:
                         continue
-                    name = str(item.get("name") or "").strip()
-                    if not name or not active.get(name):
-                        continue
-                    blob = " ".join(
-                        [str(x) for x in (item.get("props") or [])]
-                        + [str(x) for x in (item.get("states") or [])]
-                        + [str(item.get("pose") or "")]
-                    )
-                    for family, fam_kws in _PERSISTENT_STATE_FAMILIES:
-                        if family not in active[name]:
-                            continue
-                        if not any(kw in blob for kw in fam_kws):
-                            orig_tok, orig_sid = active[name][family]
-                            issues.append(Issue(
-                                code="persistent_state_dropped",
-                                severity="hard",
-                                message=f"镜头{shot_id} {frame_id} 中「{name}」丢失来自镜{orig_sid}的持久状态「{orig_tok}」（未拍出解除动作前必须继承）",
-                                shot_id=shot_id,
-                                frame_id=frame_id,
-                                entity_id=name,
-                                field_path=f"frame_layouts.{frame_id}[{idx}].props",
-                                evidence=f"来自镜{orig_sid}: {orig_tok}",
-                                related_shot_ids=[str(orig_sid)],
-                                repair_targets=[
-                                    {"shot_id": str(shot_id), "field_path": f"frame_layouts.{frame_id}[{idx}].props"},
-                                    {"shot_id": str(shot_id), "field_path": f"frame_layouts.{frame_id}[{idx}].states"},
-                                ],
-                                repairable=True,
-                            ))
+                    if not any(kw in blob for kw in fam_kws):
+                        orig_tok, orig_sid = active[name][family]
+                        issues.append(Issue(
+                            code="persistent_state_dropped",
+                            severity="hard",
+                            message=f"镜头{shot_id} {frame_id} 中「{name}」丢失来自镜{orig_sid}的持久状态「{orig_tok}」（未拍出解除动作前必须继承）",
+                            shot_id=shot_id,
+                            frame_id=frame_id,
+                            entity_id=name,
+                            field_path=f"frame_layouts.{frame_id}[{idx}].props",
+                            evidence=f"来自镜{orig_sid}: {orig_tok}",
+                            related_shot_ids=[str(orig_sid)],
+                            repair_targets=[
+                                {"shot_id": str(shot_id), "field_path": f"frame_layouts.{frame_id}[{idx}].props"},
+                                {"shot_id": str(shot_id), "field_path": f"frame_layouts.{frame_id}[{idx}].states"},
+                            ],
+                            repairable=True,
+                        ))
 
         # 登记本镜 lf 新获得的持久状态/嵌入式道具
         lf_entries = fl.get("lf") if isinstance(fl, dict) else None

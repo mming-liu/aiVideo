@@ -215,7 +215,7 @@ def _detect_scene_periods(ident: str, entry: dict, script: dict | None = None) -
                 _add("dusk")
             elif any(k in sh_text for k in day_kw):
                 _add("day")
-    return periods if len(periods) >= 2 else []
+    return periods if (len(periods) >= 2 or any(p in ("night", "dusk") for p in periods)) else []
 
 
 def _build_period_scene(scene, period: str):

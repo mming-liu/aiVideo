@@ -1695,13 +1695,25 @@ def main(options=None, ctx=None):
     ))
 
     # Separate product acceptance from the pre-generation prompt report.
+    from shared import post_budget as _post_budget_mod
+    _quota_tripped = bool(_post_budget_mod.quota_exhausted("video"))
     try:
         from step02_video_gen.video_prompt_quality import write_video_product_quality
-        _pq = write_video_product_quality(script, work_dir, only_indices=only_indices)
+        _pq = write_video_product_quality(
+            script, work_dir, only_indices=only_indices,
+            failed_count=failed, quota_tripped=_quota_tripped,
+        )
         logger.info(f"[VIDEO-PRODUCT] status={_pq.get('status')} missing={len(_pq.get('missing') or [])}")
     except Exception as _pq_err:
         logger.error(f"[VIDEO-PRODUCT] product acceptance failed: {_pq_err}")
         raise
+
+    if failed > 0 or _quota_tripped or str(_pq.get("status") or "").strip().upper() != "PASS":
+        logger.error(
+            f"[ERROR] step02b_video_gen blocked: status={_pq.get('status')} "
+            f"failed={failed} quota_tripped={_quota_tripped}"
+        )
+        raise SystemExit(2)
 
     # `script_result.json` 是 step01 的**已提交正式产物**，`step01_commit.json` 锁着它的
     # SHA1，下游每个阶段入口都核（`shared.quality_gate.verify_step01_commit_manifest`）。

@@ -941,15 +941,41 @@ def main(options=None, ctx=None):
     _logger.info(
         f"[OK] TTS 完成：对白轨 {len(required)} 镜、旁白轨 {len(_narr_entries)} 条音频齐全")
 
+    # C.9（防局部 --shots N 覆盖整章门禁）：局部重跑只合成并检查目标镜头，
+    # 但落盘 step03_duration_audit.json / voice_state / step03_quality.json
+    # 必须按全章所有镜头汇总裁定，防止单镜 PASS 覆盖其他静音/缺失镜头的 FAIL。
+    if only_indices is not None:
+        _full_hook = script.get("hook") if isinstance(script.get("hook"), dict) else None
+        _full_shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
+        _full_clip_inputs = _resolve_clip_inputs(_full_hook, _full_shots, scope, clips_ctx)
+        _full_actual_audio = probe_actual_audio(_full_clip_inputs)
+        _full_plan, _full_nc, _full_narr_entries, _full_policy = _audio_context(
+            script, scope=scope, revision=revision,
+            actual_audio_present=_full_actual_audio, only_indices=None)
+        _full_audio_units = ([_full_hook] if _full_hook else []) + _full_shots
+        _full_required = [s for s in _full_audio_units
+                          if shot_needs_dialogue_track(s, _full_plan)]
+        _audit_gen_script = script
+        _audit_plan = _full_plan
+        _audit_only_indices = None
+        _audit_audio_mode = _full_policy.effective_merge_mode
+    else:
+        _full_required = required
+        _full_narr_entries = _narr_entries
+        _audit_gen_script = gen_script
+        _audit_plan = _plan_for_script(gen_script, scope=scope, script_revision=revision)
+        _audit_only_indices = only_indices
+        _audit_audio_mode = policy.effective_merge_mode
+
     # S05/A2：实测时长对账（Step02b 生视频前消费；超窗提前暴露，不盲生短视频）
     _duration_audit = None
     try:
         _duration_audit = _write_duration_audit(
-            script=script, gen_script=gen_script,
-            plan=_plan_for_script(gen_script, scope=scope, script_revision=revision),
+            script=script, gen_script=_audit_gen_script,
+            plan=_audit_plan,
             scope=scope, revision=revision, provider=tts_config.PROVIDER,
-            target_dir=_duration_audit_dir(candidate_root), audio_mode=policy.effective_merge_mode,
-            only_indices=only_indices)
+            target_dir=_duration_audit_dir(candidate_root), audio_mode=_audit_audio_mode,
+            only_indices=_audit_only_indices)
     except Exception as _audit_exc:  # noqa: BLE001 - 审计失败不掩盖已生成音轨
         _logger.warn("[WARN] step03_duration_audit.json 写入失败（Step02b 将无实测下限）: %s"
                      % _audit_exc)
@@ -963,7 +989,7 @@ def main(options=None, ctx=None):
     try:
         _vs, _vs_path = _write_voice_state(
             script=script, scope=scope, revision=revision,
-            tracks=_voice_state_tracks(required, _narr_entries),
+            tracks=_voice_state_tracks(_full_required, _full_narr_entries),
             target_dir=CHAPTER_DIR, source="step03.real_synthesis")
         _logger.info("[STEP03-VOICE-STATE] state=%s units=%d blocking=%d path=%s"
                      % (_vs.get("state"), len(_vs.get("units") or []),
@@ -976,7 +1002,7 @@ def main(options=None, ctx=None):
     except Exception as _vs_exc:  # noqa: BLE001 - 状态写不出必须可见，但不掩盖已生成音轨
         _logger.error("[ERROR] 章节声音状态写入失败（step04 会按缺失拒收）: %s" % _vs_exc)
     try:
-        _pq = _write_step03_quality(script, required, _narr_entries,
+        _pq = _write_step03_quality(script, _full_required, _full_narr_entries,
                                     signal_qc=_signal_qc)
         _logger.info(f"[STEP03-QUALITY] status={_pq.get('status')} "
                      f"missing={len(_pq.get('missing') or [])} "
