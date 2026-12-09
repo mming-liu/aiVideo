@@ -525,11 +525,16 @@ def test_augment_portrait_characters_adds_cross_shot_and_subject_roles_only():
             },
             {
                 "index": 2,
-                "main_subject": "甲家马车",
-                "frame_layouts": {"ff": [{"name": "刺客丙", "states": ["黑衣"]}]},
+                "main_subject": "空镜",
+                "frame_layouts": {"ff": []},
             },
             {
                 "index": 3,
+                "main_subject": "甲家马车",
+                "frame_layouts": {"ff": [{"name": "刺客丙", "states": ["黑衣", "离场"]}]},
+            },
+            {
+                "index": 4,
                 "main_subject": "主角甲",
                 "frame_layouts": {"ff": [{"name": "刺客丙", "states": ["蒙面"]}]},
             },
@@ -542,6 +547,19 @@ def test_augment_portrait_characters_adds_cross_shot_and_subject_roles_only():
     assert "刺客丙" in ids
     assert "甲家马车" not in ids
     assert "群演" not in ids
+    assert "空镜" not in ids
+    assassin = next(c for c in res if c["identifier"] == "刺客丙")
+    assert "离场" not in assassin["static_features"]
+
+
+def test_tone_anchor_treats_lantern_night_as_night():
+    from shared.vimax_bridge_parts.contract_and_refs import _inject_tone_anchor
+    out = _inject_tone_anchor(
+        {"color_tone": "暖金", "ff_desc": "青年提灯笼推门而出，夜幕深沉"},
+        "青年推门而出",
+    )
+    assert "【夜景硬色调】" in out
+    assert "深蓝夜空" in out and "局部暖光" in out
 
 
 def test_scene_period_split_blocks_dusk_ref_for_night_shot(tmp_path, monkeypatch):

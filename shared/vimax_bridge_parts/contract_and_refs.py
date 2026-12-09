@@ -340,7 +340,9 @@ def _augment_portrait_characters(script: dict) -> list[dict]:
     # 排除场景物体名称与别名，避免把马车/小舟等载具误当成角色建肖像库
     excluded: set[str] = {
         "群演", "路人", "众人", "群众", "人群", "百姓", "宾客", "旁人", "侍卫", "家丁", "无",
+        "空镜", "无人", "场景", "全景", "远景", "近景", "特写",
     }
+    _transient_states = {"离场", "退场", "入场", "画外", "消失"}
     scene_objs = script.get("scene_objects") or {}
     if isinstance(scene_objs, dict):
         for obj_name, obj in scene_objs.items():
@@ -395,7 +397,8 @@ def _augment_portrait_characters(script: dict) -> list[dict]:
         if name in known or name in excluded:
             continue
         if len(uids) >= 2 or name in subject_hits:
-            feats = "、".join(states_map.get(name) or [])
+            clean_states = [s for s in (states_map.get(name) or []) if s not in _transient_states]
+            feats = "、".join(clean_states)
             base.append({
                 "identifier": name,
                 "is_visible": True,
@@ -1332,12 +1335,24 @@ def _inject_tone_anchor(shot: dict, text: str) -> str:
         str(shot.get("lf_desc") or ""),
         str(shot.get("motion_desc") or shot.get("prompt") or ""),
     ]))
-    is_night = any(k in probe for k in ("深夜", "夜色", "月夜", "月光", "冷蓝", "入夜", "黑暗"))
+    is_night = any(k in probe for k in (
+        "深夜", "夜色", "月夜", "月光", "冷蓝", "入夜", "黑暗",
+        "灯笼", "烛火", "提灯", "举灯", "夜幕",
+    ))
     if is_night:
-        night_prefix = (
-            f"【夜景硬色调】深夜月夜冷蓝色调（{tone or '深蓝夜空、冷月清辉'}），"
-            f"深蓝夜空、暗夜水面、微弱月光与灯火，严禁白天蓝天白云、日照亮天或黄昏暖光。"
+        _lantern_warm = any(k in probe for k in ("灯笼", "烛火", "提灯", "举灯")) and any(
+            k in tone for k in ("暖", "金", "橙")
         )
+        if _lantern_warm:
+            night_prefix = (
+                f"【夜景硬色调】深夜月夜，深蓝夜空与暗夜背景，保留灯笼/烛火局部暖光（{tone}），"
+                f"严禁白天蓝天白云、日照亮天或大面积黄昏天色。"
+            )
+        else:
+            night_prefix = (
+                f"【夜景硬色调】深夜月夜冷蓝色调（{tone or '深蓝夜空、冷月清辉'}），"
+                f"深蓝夜空、暗夜水面、微弱月光与灯火，严禁白天蓝天白云、日照亮天或黄昏暖光。"
+            )
         if "【夜景硬色调】" not in text:
             return f"{night_prefix}{text}"
         return text
