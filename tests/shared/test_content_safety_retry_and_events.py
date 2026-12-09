@@ -140,7 +140,7 @@ def test_input_text_rejection_rewrites_once_and_succeeds(monkeypatch, tmp_path):
     assert "prompt_full" not in dumped
     # 2026-12-09 用户复核 P3：rewrite.revised 是完整改写后 prompt，必须脱敏
     assert all("revised" not in (e.get("rewrite") or {}) for e in events), events
-    assert "指向听香" not in dumped
+    assert "指向角色乙" not in dumped  # 内容无关性：测试用匿名角色
 
 
 def test_rejected_again_is_not_retried_twice(monkeypatch, tmp_path):
