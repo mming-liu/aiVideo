@@ -31,6 +31,10 @@ _VALID_CATEGORIES = {
     "face_consistency", "body_deformity", "unexpected_object",
     "text_watermark", "scene_consistency", "subject_consistency",
     "prompt_semantics", "extra_person",
+    # Phase B WS2：真人写实漂移硬门（仅非真人画风启用；2026-12-08 第 1 集
+    # shot 9 ff 二次元稿被画成实拍真人，legacy 判 pass，随后 Step02b 火山
+    # 以 InputImageSensitiveContentDetected.PrivacyInformation 拒收该图）。
+    "style_drift",
 }
 
 
@@ -91,6 +95,29 @@ def _active_style_head() -> str:
         return style_profile().head
     except Exception:
         return "当前画风"
+
+
+def _photo_style_allowed() -> bool:
+    """当前画风是否本来就允许真人实拍质感（gufeng=古风真人影视剧）.
+
+    非真人画风（anime/ghibli/watercolor 等）出现「照片级真人皮肤/五官/摄影光影」
+    属于画风漂移：Step02a 必须拦，否则下游视频模型可能按真人审核拒收（第 1 集
+    shot 9 ff 实证）。只有 gufeng 预设以真人影视剧为基线，不做该硬门。
+    """
+    try:
+        from shared.style_prefix import style_profile
+        return style_profile().name == "gufeng"
+    except Exception:
+        # 取不到画风时按「非真人」保守处理，避免漏拦；文案明确不误伤 gufeng。
+        return False
+
+
+def _active_style_label() -> str:
+    try:
+        from shared.style_prefix import style_profile
+        return style_profile().label
+    except Exception:
+        return "当前"
 
 
 def build_qc_prompt(shot: dict, frame_kind: str, characters: list | None = None,
@@ -208,6 +235,14 @@ def build_qc_prompt(shot: dict, frame_kind: str, characters: list | None = None,
         text_rule_item,
         "5. subject_consistency 画面主体人物/场景/道具与预期明显不符",
     ]
+    _photo_ok = _photo_style_allowed()
+    if not _photo_ok:
+        lines.append(
+            "6. style_drift 真人写实漂移：本作品画风为「%s」，应为手绘/动画质感；"
+            "若画面呈现实拍真人摄影质感（真实皮肤毛孔、照片级真人五官比例、摄影棚/"
+            "自然光照片光影），而不是线条、笔触与分层上色 → 必须报 category=style_drift、"
+            "severity=critical（下游视频模型会按真人隐私拒收）" % _active_style_label()
+        )
     if not empty_scene:
         # v1.1：语义核对——画面是否符合实际生成的最终 prompt
         lines.append(
@@ -261,6 +296,8 @@ def build_qc_prompt(shot: dict, frame_kind: str, characters: list | None = None,
         "- 物理逻辑错误（漂浮/穿透/半透明/融合）或关键人物缺失或空镜出现人物 → critical",
         "- prompt_semantics 语义偏差（发色/朝向/手持物不符）→ warning，不升级 critical",
     ])
+    if not _photo_ok:
+        lines.append("- 画风漂移：非真人画风出现实拍真人摄影质感 → style_drift critical")
     # P4 修复：关键锚点（服装色/人物数量/威胁源状态）不符按配置升级严重度。
     # QC_SEMANTICS_CRITICAL=1 → critical（删帧重生成，当场拦住）；默认 warning（只记录）。
     # v6.53 A.0：人数容差从写死的 +1 改为 QC_PERSON_TOLERANCE（默认 0——
@@ -309,6 +346,10 @@ def _map_category(raw: str) -> str:
     )
     if any(h in raw for h in semantic_hints):
         return "prompt_semantics"
+    # Phase B WS2：真人写实漂移优先归 style_drift（描述里常写「真人/实拍/摄影质感」）。
+    if any(h in raw for h in ("style_drift", "画风漂移", "真人写实", "实拍真人",
+                              "照片级真人", "摄影质感", "真人摄影")):
+        return "style_drift"
     for cat in _VALID_CATEGORIES:
         if cat in raw:
             return cat
@@ -331,6 +372,9 @@ def _severity_of(category: str, description: str, raw_severity: str) -> str:
     """确定 severity：物理违规与画面非剧情文字/水印自动升级 critical，其余沿用模型判定."""
     if category == "text_watermark":
         return "critical"
+    if category == "style_drift":
+        # 非真人画风下的实拍漂移是硬门（下游视频审核会拒收真人图）；gufeng 不拦。
+        return "warning" if _photo_style_allowed() else "critical"
     if any(kw in description for kw in _PHYSICS_VIOLATION_KEYWORDS):
         return "critical"
     if category == "unexpected_object" and any(kw in description for kw in ("漂浮", "穿透", "半透明", "融合", "光束")):

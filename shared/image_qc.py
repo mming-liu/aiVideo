@@ -137,9 +137,45 @@ from shared.image_qc_parts.compare_v2 import (  # noqa: F401
     build_compare_v2_prompt, parse_compare_v2_verdict, compare_v2_qc,
 )
 
+from shared.image_qc_parts.qc_policy import (  # noqa: F401
+    DIAGNOSTIC_CATEGORIES, HARD_GATE_CATEGORIES, TIER_DIAGNOSTIC, TIER_HARD,
+    apply_issue_policy, critical_rights, has_hard_critical, is_hard_critical,
+    tier_of_category, tier_of_issue,
+)
+from shared.image_qc_parts.gates import (  # noqa: F401
+    EMPTY_SCENE_HARD_ENV, PHYSICAL_SEVERE_HARD_ENV, check_expected_persons,
+    empty_scene_hard_enabled, physical_severe_hard_enabled, severe_physical_issue,
+)
+
 # 出站账本接线已随实现迁到 `image_qc_parts/vlm_client.py` 的 `_opencode_vision_chat`
 # 发送边界（`begin_phase("vision_qc")` 登记逻辑调用、每次发送前记账 attempt）；
 # 静态接线断言直接指向该实现文件，facade 不保留可被误认为实现体的标记文本。
+
+def _semantic_issues_with_hard_gates(semantic_issues) -> list[QcIssue]:
+    """第 3 层语义 issue → 出口 issue（Phase B WS2 分层硬门，纯函数可测）.
+
+    - `text_watermark` / `style_drift`：保留 critical（硬门）；
+    - `body_deformity`：默认降 warning；`QC_PHYSICAL_SEVERE_HARD=1` 且描述命中
+      严重物理词族时，改产出独立类别 `severe_physical_defect` 的 critical
+      （**不能**复用 body_deformity，否则出口 apply_issue_policy 会降级——用户复核 P1）；
+    - 其余诊断类别：一律 warning。
+
+    出口仍统一走 :func:`apply_issue_policy`，本函数只负责把 L3 结果转成待收口的 issue。
+    """
+    out: list[QcIssue] = []
+    for issue in semantic_issues or ():
+        if getattr(issue, "category", "") == "body_deformity":
+            _severe = severe_physical_issue(getattr(issue, "description", ""))
+            if _severe is not None:
+                out.append(_severe)
+                continue
+        _sev = ("critical" if getattr(issue, "category", "") in
+                ("text_watermark", "style_drift") else "warning")
+        out.append(QcIssue(category=issue.category,
+                           description=f"[opencode] {issue.description}",
+                           severity=_sev))
+    return out
+
 
 # 便捷入口：给 vimax_bridge 用
 def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
@@ -154,7 +190,11 @@ def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
       第 1 层  grounding 出实体框+属性行 → **代码**数人数 vs char_layout
                名单（容差 QC_PERSON_TOLERANCE，默认 0）+ 属性指纹查角色复制
       第 2 层  锚点 → 二值问答（build_targeted_questions），关键锚答错 critical
-      第 3 层  整体语义质检（_semantic_qc）——**只产 warning，无放行权**
+      第 3 层  整体语义质检（_semantic_qc）——**默认只产 warning，无放行权**
+    Phase B WS2：哪类 issue 有放行权收敛到 `image_qc_parts/qc_policy.py`
+    （hard_gate = extra_person/text_watermark/anchor_mismatch；其余 diagnostic），
+    `apply_issue_policy` 在出口强制「诊断类别不得 critical」；确定性人数硬门在
+    `image_qc_parts/gates.py`（空镜/严重物理两个新硬门由显式 env 开关控制，默认关）。
     任一层调用失败 → ok=False（不写成 clean）。QC_PROVIDER=off → 跳过；
     其余取值（旧的 auto / ark / router）→ ok=False 显式失败。
 
@@ -258,14 +298,11 @@ def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
         # 09-13：抽 _adjust_expected_for_shadow（防 spec on_screen=false 重复剔除）。
         expected = _adjust_expected_for_shadow(shot, frame_kind, characters,
                                                expected, kf_index=kf_index)
-        if expected is not None:
-            tol = _PERSON_TOLERANCE
-            if abs(person_count - expected) > tol:
-                all_issues.append(QcIssue(
-                    category="extra_person",
-                    description=f"图中实体人数 {person_count} vs 名单 {expected}（容差 {tol}）",
-                    severity="critical",
-                ))
+        # Phase B WS2：人数硬门收敛到 gates.check_expected_persons（行为与旧实现
+        # 逐字节一致；空镜 0 人硬门由 QC_EMPTY_SCENE_HARD 开关控制，默认关）。
+        all_issues.extend(check_expected_persons(
+            person_count=person_count, expected=expected,
+            tolerance=_PERSON_TOLERANCE, empty_scene=bool(empty_scene)))
         all_issues.extend(_assert_duplicate_chars(
             persons, expected, characters, shot=shot, frame_kind=frame_kind,
             kf_index=kf_index))
@@ -323,15 +360,15 @@ def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
         return QcResult(has_hallucination=False, issues=[], ok=False, raw_result="",
                         error=ark_error)
 
-    # 第 3 层：通用语义 QC 默认降级为 warning；仅 text_watermark（非剧情文字/水印）
-    # 保留 critical（G2 硬门，防止天空大字/水印被 warning 放行）。
-    for issue in semantic_result.issues:
-        _sev = "critical" if issue.category == "text_watermark" else "warning"
-        all_issues.append(QcIssue(category=issue.category,
-                                  description=f"[opencode] {issue.description}",
-                                  severity=_sev))
+    # 第 3 层：语义 issue 先按分层策略转成出口 issue（严重物理缺陷开关在
+    # _semantic_issues_with_hard_gates 内生效，产出独立硬门类别）。
+    all_issues.extend(_semantic_issues_with_hard_gates(semantic_result.issues))
 
-    has_critical = any(i.severity == "critical" for i in all_issues)
+    # 分层收口：只有 hard tier（extra_person/text_watermark/anchor_mismatch/style_drift/
+    # severe_physical_defect）保留 critical 放行权；诊断层即使上游误给 critical
+    # 也在此降级并留审计标记。
+    all_issues = apply_issue_policy(all_issues)
+    has_critical = has_hard_critical(all_issues)
     has_hallucination = has_critical
     return QcResult(has_hallucination=has_hallucination, issues=all_issues, ok=True,
                     raw_result=semantic_result.raw_result,
