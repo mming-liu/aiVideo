@@ -31,12 +31,17 @@ REQUEST_EVENTS = (
     "image_saved", "image_download_failed",
     "qc_http_attempt",
     "qc_passed", "qc_rejected", "qc_call_failed", "qc_not_run", "qc_stale",
+    # Phase B WS3：接口内容审核拒审后的受控改写与重试证据（图片/视频共用 schema）。
+    "content_safety_rewrite",
     "decision_ledger",
 )
 
 _LOCK = threading.Lock()
 _CURRENT = contextvars.ContextVar("request_events_current", default="")
 _STEP02B_PATH = contextvars.ContextVar("step02b_events_path", default="")
+
+#: `content_safety_rewrite.rewrite` 中**不得落盘**的字段（完整 prompt 正文）。
+_REWRITE_SENSITIVE_KEYS = frozenset({"revised", "prompt", "prompt_full", "text"})
 
 
 def _append_jsonl(path: Path, record: dict) -> None:
@@ -169,8 +174,54 @@ def events_for(request_id: str, path: str | Path | None = None) -> list[dict]:
     return [e for e in read_events(path) if e.get("request_id") == request_id]
 
 
-def emit_decision_ledger(
+def emit_content_safety_rewrite(
     *,
+    provider: str = "",
+    model_id: str = "",
+    shot_index: int | None = None,
+    frame_desc: str = "",
+    trigger: dict | None = None,
+    rewrite: dict | None = None,
+    retry_outcome: str = "",
+    request_id: str = "",
+    step02b: bool = False,
+    context=None,
+    events_file: str | Path | None = None,
+    **extra,
+) -> None:
+    """记录一次「内容审核拒审 → 受控改写重试」证据（Phase B WS3，写失败不影响主流程）.
+
+    ``trigger`` 用 `shared.content_safety.classify_content_rejection` 的返回；
+    ``rewrite`` 用 `rewrite_prompt_for_content_retry` 的返回。两者只存摘要
+    （sha256/长度/命中标记），**绝不落 prompt 全文**——这里统一剔除 ``revised``
+    （改写后正文）字段，调用方即使直接传纯函数结果也不会泄漏正文。
+    """
+    # 事件脱敏在**唯一写入口**执行（2026-12-09 用户复核 P3）：provider 之前直接传
+    # rewrite 纯函数结果，其中 revised = 完整改写后 prompt，会落盘。
+    safe_rewrite = rewrite
+    if isinstance(rewrite, dict):
+        safe_rewrite = {k: v for k, v in rewrite.items()
+                        if k not in _REWRITE_SENSITIVE_KEYS}
+    fields = {
+        "provider": provider,
+        "model_id": model_id,
+        "shot_index": shot_index,
+        "frame_desc": frame_desc,
+        "trigger": trigger,
+        "rewrite": safe_rewrite,
+        "retry_outcome": retry_outcome,
+    }
+    fields.update(extra)
+    if step02b:
+        emit_step02b("content_safety_rewrite", context=context,
+                     events_file=events_file, request_id=request_id,
+                     kind="content_safety", **fields)
+    else:
+        emit("content_safety_rewrite", request_id=request_id,
+             kind="content_safety", **fields)
+
+
+def emit_decision_ledger(
     work_id: str = "",
     chapter_scope: str = "",
     script_revision: str = "",
