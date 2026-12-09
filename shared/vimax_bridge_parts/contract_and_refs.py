@@ -373,7 +373,7 @@ def _augment_portrait_characters(script: dict) -> list[dict]:
         uid = int(shot.get("index", s_idx))
         ms_raw = str(shot.get("main_subject") or "").strip()
         if ms_raw:
-            for part in re.split(r"[、，,/]+", ms_raw):
+            for part in re.split(r"[、，,/与和及]+", ms_raw):
                 tok = part.strip()
                 if tok and tok not in excluded:
                     subject_hits.add(tok)
