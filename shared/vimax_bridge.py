@@ -63,6 +63,7 @@ from shared.vimax_bridge_parts.contract_and_refs import (  # noqa: F401
     _build_char_anchor,
     _build_kf_prop_scan,
     _build_reference_list,
+    _augment_portrait_characters,
     _characters_in_units,
     _collect_scene_asset_refs,
     _collect_space_object_refs,
@@ -214,7 +215,7 @@ async def build_working_dir(
     with open(script_path, "r", encoding="utf-8") as f:
         script = json.load(f)
     shots = script.get("shots", [])
-    characters_data = script.get("characters", [])
+    characters_data = _augment_portrait_characters(script)
     if not shots:
         raise ValueError("script_result.json 中无 shots")
     # S04：空间上下文只来自本次运行的 script_path，不回退读取其他脚本
@@ -2614,6 +2615,51 @@ def fix_lf_desc_gaze(lf_desc: str, shot: dict | None = None,
     return text
 
 
+def _is_cross_subject_lf_cut(shot: dict) -> bool:
+    """判断尾帧是否相对首帧切换了核心视觉主体或场景构图.
+
+    跨主体/切镜时（如 S04 空船飘纸 → 高门匾额、S20 马车停门内 → 马车远去大门空荡），
+    禁止把首帧作为强结构参考图喂给尾帧，避免尾帧死抄首帧布局。
+    """
+    if not isinstance(shot, dict):
+        return False
+    ff_desc = str(shot.get("ff_desc") or "")
+    lf_desc = str(shot.get("lf_desc") or "")
+    # 1. 显式离场/空荡/切镜指示（尾帧出现而首帧未出现）
+    _cut_markers = ("大门空荡", "空无一人", "空空荡荡", "高门匾额", "门匾特写", "切至", "转至", "远去", "驶离", "驶远")
+    if any(m in lf_desc and m not in ff_desc for m in _cut_markers):
+        return True
+    # 2. frame_layouts 角色或承载实体完全切换
+    fl = shot.get("frame_layouts")
+    if isinstance(fl, dict):
+        ff_ents = [e for e in (fl.get("ff") or []) if isinstance(e, dict) and e.get("on_screen", True)]
+        lf_ents = [e for e in (fl.get("lf") or []) if isinstance(e, dict) and e.get("on_screen", True)]
+        ff_names = {str(e.get("name") or "").strip() for e in ff_ents if e.get("name")}
+        lf_names = {str(e.get("name") or "").strip() for e in lf_ents if e.get("name")}
+        if bool(ff_names) != bool(lf_names):
+            return True
+        if ff_names and lf_names and not (ff_names & lf_names):
+            return True
+        ff_sups = {
+            str((e.get("support") or {}).get("id") or (e.get("support") or {}).get("kind") or "").strip()
+            for e in ff_ents
+        } - {""}
+        lf_sups = {
+            str((e.get("support") or {}).get("id") or (e.get("support") or {}).get("kind") or "").strip()
+            for e in lf_ents
+        } - {""}
+        if ff_sups and lf_sups and not (ff_sups & lf_sups):
+            return True
+    return False
+
+
+def _select_lf_buckets(shot: dict, ff_path: Path, lf_buckets_from_refs: list) -> list:
+    """选择尾帧参考图桶：跨主体切镜时不强绑首帧整图，同场景保留首帧作环境基底."""
+    if _is_cross_subject_lf_cut(shot):
+        return list(lf_buckets_from_refs)
+    return [("frame", [str(ff_path)])] + list(lf_buckets_from_refs)
+
+
 def _build_final_frame_prompt(shot: dict, desc: str, frame_kind: str,
                               characters: list | None = None,
                               *, spatial_context: dict | None = None) -> str:
@@ -2672,10 +2718,30 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
         _ff_core = str(shot.get("ff_desc") or "").strip()
         _lf_core = str(shot.get("lf_desc") or "").strip()
         if desc is None and _ff_core and _lf_core and _ff_core != _lf_core:
-            # 正文 base 已经是 lf_desc；这里只加状态差量指令，避免整段 lf_desc
-            # 重复注入触发 prompt 矛盾/重复检测。
-            text = ("【尾帧终态（须与首帧起始态区分）】画面按本尾帧终态演变，"
-                    "禁止复刻首帧姿态。\n%s" % text)
+            # 正文 base 已经是 lf_desc；按是否跨主体切镜给出差异化编辑指令。
+            if _is_cross_subject_lf_cut(shot):
+                text = ("【尾帧独立切镜】本尾帧已切换核心视觉主体或场景构图，按本尾帧描述独立重新构图，"
+                        "严禁沿用或复刻首帧画面布局。\n%s" % text)
+            else:
+                plaque_keep = ""
+                try:
+                    from shared.prompt_facts import extract_frame_text_spec
+                    _lf_tspec = extract_frame_text_spec(shot, "last_frame")
+                    _plaques = [
+                        str(a.get("text") or "").strip()
+                        for a in (_lf_tspec.get("allowed_texts") or [])
+                        if a.get("text") and str(a.get("carrier") or "") in ("牌匾", "匾额", "门牌", "招牌", "灯笼")
+                    ]
+                    if _plaques:
+                        plaque_keep = f"（门匾/招牌文字「{'、'.join(_plaques)}」必须完整清晰保留，不得变空白）"
+                except Exception:
+                    pass
+                text = (
+                    "【尾帧终态（动作与站位必须明显变化，严禁静止复制首帧）】"
+                    "优先严格执行本尾帧新的人物位移、离场/隐入门内、姿态与动作变化；"
+                    f"仅背景建筑与既有门匾/招牌保持延续{plaque_keep}。\n%s"
+                    % text
+                )
         text = _inject_frame_spec_and_closeup(text, shot, chars, frame_kind="last_frame")
         text = fix_lf_desc_gaze(text, shot, chars)
         text = _inject_object_size_anchor(shot, text, spatial_context=spatial_context, frame_id=_frame_id)
@@ -4138,7 +4204,9 @@ async def gen_shot_frames(
             shot, characters, limit=5, for_frame="尾帧",
             return_buckets=True, apply_head_crop=True,
             spatial_context=spatial_context)
-        lf_buckets = [("frame", [str(ff_path)])] + list(_lf["buckets"])
+        if _is_cross_subject_lf_cut(shot):
+            _bridge_log(f"  [bridge] 镜头{idx}: 尾帧检测到跨主体/切镜，跳过 ff_path 强结构参考")
+        lf_buckets = _select_lf_buckets(shot, ff_path, _lf["buckets"])
         lf_refs = fit_refs(lf_buckets, active_image_ref_limit(), shot_dir,
                            f"shot{idx}_lf", omissions=_lf.get("omissions"))
         lf_path_str = await _gen_last_frame_async(

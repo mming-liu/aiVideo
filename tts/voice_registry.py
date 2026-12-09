@@ -24,22 +24,22 @@ AVAILABLE_VOICES = [
     {"id": "sambert-zhide-v1", "gender": "male", "age_range": "young", "style": "青年男声,阳光", "rate": "0.9", "volume": "55"},
     # 男性中年 - 沉稳
     {"id": "sambert-zhida-v1", "gender": "male", "age_range": "middle", "style": "成熟男声,沉稳", "rate": "0.85", "volume": "60"},
-    # 男性中年 - 稳重
-    {"id": "sambert-zhihao-003", "gender": "male", "age_range": "middle", "style": "中年男声,稳重", "rate": "0.88", "volume": "55"},
+    # 男性中年 - 稳重（百炼有效 -v1 音色）
+    {"id": "sambert-zhixiang-v1", "gender": "male", "age_range": "middle", "style": "中年男声,稳重", "rate": "0.88", "volume": "55"},
     # 女性青年 - 柔美
     {"id": "sambert-zhimo-v1", "gender": "female", "age_range": "young", "style": "温柔女声,柔美", "rate": "0.95", "volume": "50"},
     # 女性年轻 - 清脆
     {"id": "sambert-zhiyuan-v1", "gender": "female", "age_range": "young", "style": "少女声,清脆", "rate": "1.0", "volume": "50"},
     # 男性老年 - 苍劲
     {"id": "sambert-zhibai-v1", "gender": "male", "age_range": "old", "style": "老年男声,苍劲", "rate": "0.8", "volume": "60"},
-    # 女性中年 - 温婉
-    {"id": "sambert-zhimo-002", "gender": "female", "age_range": "middle", "style": "中年女声,温婉", "rate": "0.85", "volume": "50"},
-    # 女性老年 - 慈祥
-    {"id": "sambert-zhiyuan-002", "gender": "female", "age_range": "old", "style": "老年女声,慈祥", "rate": "0.75", "volume": "55"},
+    # 女性中年 - 温婉（百炼有效 -v1 音色）
+    {"id": "sambert-zhiya-v1", "gender": "female", "age_range": "middle", "style": "中年女声,温婉", "rate": "0.85", "volume": "50"},
+    # 女性老年 - 慈祥（百炼有效 -v1 音色）
+    {"id": "sambert-zhiru-v1", "gender": "female", "age_range": "old", "style": "老年女声,慈祥", "rate": "0.75", "volume": "55"},
 ]
 
-# 旁白专用音色
-NARRATOR_VOICE = {"id": "sambert-zhihao-003", "gender": "male", "age_range": "middle", "style": "旁白,沉稳", "rate": "0.85", "volume": "55"}
+# 旁白专用音色（百炼有效 -v1 沉稳男声，与主角音色不撞车）
+NARRATOR_VOICE = {"id": "sambert-zhixiang-v1", "gender": "male", "age_range": "middle", "style": "旁白,沉稳", "rate": "0.85", "volume": "55"}
 
 #: 角色可选音色池 = 全池 **去掉旁白专用音色**。
 #: 旁白可以用旁白音色（那是它的默认身份），但角色不能被分配到同一个 id——

@@ -306,3 +306,12 @@ def test_empty_character_table_is_rejected_at_entry():
     with pytest.raises(SynthesisError) as exc:
         shot_tts.resolve_shot_speaker({"index": 1}, "甲道：走吧。", [], None)
     assert exc.value.code == "characters_missing"
+
+
+def test_voice_registry_ids_are_all_valid_v1_without_dead_suffixes():
+    from tts.voice_registry import AVAILABLE_VOICES, CHARACTER_VOICES, NARRATOR_VOICE
+    all_ids = [v["id"] for v in AVAILABLE_VOICES] + [NARRATOR_VOICE["id"]]
+    for vid in all_ids:
+        assert vid.startswith("sambert-") and vid.endswith("-v1"), vid
+        assert not vid.endswith("-002") and not vid.endswith("-003"), vid
+    assert NARRATOR_VOICE["id"] not in {v["id"] for v in CHARACTER_VOICES}
