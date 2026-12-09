@@ -288,36 +288,8 @@ def _load_character_registry() -> dict:
         return {}
 
 
-def _load_scene_assets_registry() -> dict:
-    """加载场景资产注册表（存在资产图的场景）.
-
-    格式: {identifier: {wide: {path, description}, near: {path, description}}}
-    资产图由 step02a asset_gen 从 global/scenes_bank 生成，跨章复用。
-    """
-    try:
-        from shared.assets_bank import SceneAssetsBank
-        bank = SceneAssetsBank()
-        bank.load(read_only=True)
-        reg = bank.get_all_assets_as_registry()
-        return reg if isinstance(reg, dict) else {}
-    except Exception:
-        return {}
 
 
-def _load_prop_assets_registry() -> dict:
-    """加载道具资产注册表（存在资产图的道具）.
-
-    格式: {identifier: {path, description}}
-    资产图由 step02a asset_gen 从 global/props_bank 生成，跨章复用。
-    """
-    try:
-        from shared.assets_bank import PropAssetsBank
-        bank = PropAssetsBank()
-        bank.load(read_only=True)
-        reg = bank.get_all_assets_as_registry()
-        return reg if isinstance(reg, dict) else {}
-    except Exception:
-        return {}
 
 
 def _classify_reference_purpose(path: str, shot: dict, registry: dict,

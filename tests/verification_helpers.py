@@ -5,8 +5,8 @@
 （`frozen_obligations`：基线口径 = 整条主张一条，id 固定 `claim`），记录必须：
 
 - 与那个集合**一一对应**（不许少 / 多 / 重复 / 改写文本）；
-- 回带 `obligation_basis` 摘要（生产由 `VerificationController.record_for` 盖章，
-  夹具用 `stamp_basis` 自己盖）；
+- 回带 `obligation_basis` 摘要（夹具用 `stamp_basis` 自己盖；历史生产侧
+  `VerificationController` 已随 WS4 死路径清退，不再有生产盖章方）；
 - 事实裁决**由逐条义务派生**（全 `supported` 才能填 `supported`）。
 
 造夹具记录的地方统一走这里——只有一份实现，不各自抄一份（抄四份就会各自漂移，
@@ -109,7 +109,7 @@ def obligations_for_result(view, fact_uid, verdict, spans) -> list:
 
 
 def stamp_basis(record, view) -> dict:
-    """给夹具记录盖**义务支座摘要**（生产由 `VerificationController.record_for` 盖）."""
+    """给夹具记录盖**义务支座摘要**（历史生产侧 `VerificationController` 已随 WS4 清退）."""
     if isinstance(record, dict) and isinstance(view, dict):
         record["obligation_basis"] = cv.obligation_basis_digest(view)
     return record

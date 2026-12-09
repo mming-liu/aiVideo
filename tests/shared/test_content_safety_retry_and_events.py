@@ -63,18 +63,18 @@ def test_classify_image_privacy_is_not_text_retryable():
 def test_rewrite_softens_ordinary_action_verbs():
     from shared.content_safety import rewrite_prompt_for_content_retry
 
-    info = rewrite_prompt_for_content_retry("他握刀刺向听香，鲜血溅出")
+    info = rewrite_prompt_for_content_retry("他握刀刺向角色乙，鲜血溅出")
     assert info["changed"] is True
     assert "刺向" not in info["revised"]
     assert "指向" in info["revised"]
     assert info["prompt_sha256_before"] != info["prompt_sha256_after"]
-    assert info["chars_before"] == len("他握刀刺向听香，鲜血溅出")
+    assert info["chars_before"] == len("他握刀刺向角色乙，鲜血溅出")
 
 
 def test_rewrite_reports_noop_for_already_clean_prompt():
     from shared.content_safety import rewrite_prompt_for_content_retry
 
-    info = rewrite_prompt_for_content_retry("杨旭站在船头，看向远处湖面")
+    info = rewrite_prompt_for_content_retry("角色甲站在船头，看向远处湖面")
     assert info["changed"] is False
     assert info["revised"] == ""
     assert info["prompt_sha256_before"] == info["prompt_sha256_after"]
@@ -92,7 +92,7 @@ def _service(monkeypatch):
 
 def _request():
     from _image_gen.models import ImageGenerationRequest
-    return ImageGenerationRequest(prompt="他握刀刺向听香，背景是雨夜", shot_index=3,
+    return ImageGenerationRequest(prompt="他握刀刺向角色乙，背景是雨夜", shot_index=3,
                                   size="1024x1024")
 
 
@@ -201,7 +201,7 @@ def test_noop_rewrite_does_not_fire_second_post(monkeypatch, tmp_path):
     from _image_gen.models import ImageGenerationRequest
     svc = vp.VolcengineImageService()
     res = svc.generate(ImageGenerationRequest(
-        prompt="杨旭站在船头，看向远处湖面", shot_index=4, size="1024x1024"))
+        prompt="角色甲站在船头，看向远处湖面", shot_index=4, size="1024x1024"))
 
     assert res.success is False
     assert len(posts) == 1, "改写无变化不得发第二枪"

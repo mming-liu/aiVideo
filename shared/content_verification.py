@@ -63,18 +63,7 @@ DEFAULT_RULE_VERSION = "content_verification.v5.background_tier.1"
 #: `partial` 载体裁决放行（不再判 `verify_fact_unsupported`）。旧版本记录的结论语义
 #: 不再同版，按既有口径强制重新核验。
 
-#: 一次运行里最多核验几份计划摘要（首版 + 3 次修订）。
-MAX_VERIFICATIONS_PER_RUN = 4
 
-#: 2026-11-21（S10 用户裁决·方案1）：核验判据**单次负面结论不足以硬阻断**——
-#: 只有在同一候选上**复核一次仍给同一负面结论**时才阻断（confirmed negative）；
-#: 单次负面记入记录诊断并降为 advisory（进反馈/报告，不进硬门）。coherence 轴本轮
-#: **整体降为 advisory**（A/B 样本三判不稳定，先不让它触发停稿）。
-#: 复核调用使用**独立的小额度**（不改既有 `max_verifications` 语义），每次运行最多
-#: `STABILITY_CONFIRMATIONS_PER_RUN` 次；额度/截止不足时**fail-closed**：保留原负面
-#: 结论继续阻断（"确认不了"不当作"可以放行"）。
-STABILITY_POLICY = "verify_stability.confirmed_negative.v1"
-STABILITY_CONFIRMATIONS_PER_RUN = 2
 
 #: 语义负面结论对应的 code（只降级这些；证据/引文/身份等协议问题照旧阻断）。
 _ADVISORY_FACT_CODES = ("verify_fact_unsupported", "verify_fact_unknown")
@@ -106,21 +95,6 @@ class DecompositionContractError(ValueError):
                                            "、".join(self.codes) or "（无记录）"))
 
 
-class VerificationResponseError(ValueError):
-    """核验响应**不满足记录契约**（带 `problems`）.
-
-    与 `PresentationContractError`（输入没资格核）分开：这一条是"**通了、答得不成形状**"。
-    控制器据此记 `FAIL_BAD_RESPONSE`——旧写法里它是一句 `ValueError`，被当成
-    `FAIL_CALL`（"网络抖了一下"），两类失败在报告里长得一样。
-    """
-
-    def __init__(self, problems, where: str = ""):
-        self.problems = list(problems or [])
-        self.where = str(where or "")
-        self.codes = [str((x or {}).get("code") or "") for x in self.problems]
-        super().__init__("%s不满足记录契约：%s"
-                         % (("%s " % self.where) if self.where else "",
-                            "、".join(self.codes) or "（无记录）"))
 
 
 #: `status` → 报告层用的 `code`（**由生产者盖章**，消费者只透传——不从文案猜身份）.
@@ -155,19 +129,8 @@ _NON_CONTENT_KEYS = frozenset({"plan_verification", "verification_rejected",
                                "plan_contract_version"})
 
 
-def view_candidate(view, plan) -> dict:
-    """视图 → **与它的投影逐字一致的候选计划**（核验与验收的对象只能是它）.
-
-    这条是复核 P1 的根因所在：同一次修订里，视图被投影成计划后再挂核验记录，而记录
-    绑的是**投影前**的视图摘要——于是"验收通过、返回候选却没有记录、最终真实验收又
-    判缺记录"。现在规定**唯一**的候选形状：投影出来的计划。视图只是它的编辑面。
-    """
-    from shared.presentation_contract import plan_from_view
-    return plan_from_view(view)
 
 
-def rec_code(rec) -> str:
-    return str((rec or {}).get("code") or "")
 
 
 def _rec(code, kind, ref, reason, path="", fix=""):
@@ -230,7 +193,6 @@ NESTED_RECORD_CONTRACT = {
 }
 
 #: 三组结果（缺一组 = 那条轴没被回答）.
-VERIFICATION_GROUPS = tuple(VERIFICATION_RECORD_CONTRACT)
 
 #: 整组**缺失/不是数组**时用的 code：**按轴给身份**——报告与反馈都要能说清"是哪条轴
 #: 没有结论"，而不是一句笼统的"记录形状不对"。逐项字段违约另有 `verify_record_*`。
@@ -567,16 +529,6 @@ COMPONENT_KINDS = ("subject", "action", "time", "negation", "condition",
 COMPONENT_RECORD_CONTRACT = {"kind": "str", "relation": "str", "span": "str"}
 
 
-def decomposition_basis_key(fact_uid, claim) -> str:
-    """分解支座的键：**冻结事实 UID + 完整主张 + 分解规则版本**.
-
-    ⚠️ **不含候选计划摘要**（复核 r3 §5②）：同一个冻结事实基座在首版 / 各候选 /
-    缓存读回复用**同一张表**；展示改动**不重新分解**，只有冻结主张或规则合法变更才失效。
-    """
-    _t = json.dumps({"v": DECOMPOSITION_RULE_VERSION, "uid": str(fact_uid or ""),
-                     "claim": _norm(claim)}, ensure_ascii=False, sort_keys=True,
-                    separators=(",", ":"))
-    return hashlib.sha256(_t.encode("utf-8")).hexdigest()
 
 
 def component_problems(fact_uid, claim, components) -> list:
@@ -933,16 +885,6 @@ def context_problems(view, ctx) -> list:
     return _p
 
 
-def context_decomposition(view, ctx) -> dict:
-    """从**已准入**的上下文取分解表（`mode=root` ⇒ `None`）；上下文不合法 ⇒ 抛.
-
-    这是「唯一支座判据」的取表入口：请求、控制器、缓存、终检都从这里拿表，
-    **不在缺表时各自回退根模式**。
-    """
-    _bad = context_problems(view, ctx)
-    if _bad:
-        raise DecompositionContractError(_bad, where="核验上下文")
-    return None if str(ctx.get("mode")) == MODE_ROOT else ctx.get("decomposition")
 
 
 def context_source_of(obj) -> dict:
@@ -1152,21 +1094,6 @@ def display_input_digest(view, decomposition=None) -> str:
                     sort_keys=True,
                     separators=(",", ":"))
     return hashlib.sha256(_t.encode("utf-8")).hexdigest()
-def record_basis_self_consistent(record) -> bool:
-    """记录自报的支座是否等于**它自己那套义务行**算出来的摘要（**装载入口**用）.
-
-    装载（`seed`）在拿不到本次视图时要判"这个支座字段是不是随便填的"：一个全零或
-    借来的摘要都能冒充"支座对得上"。所以最低要求是**自洽**——自报值必须与记录内容
-    算出来的值相同。真正的"与**本次**冻结主张一致"由 `record_basis_matches(record, plan)`
-    与统一验收判（那一层有视图）。两条都不过 ⇒ 不装载（fail-closed）。
-    """
-    _rows: dict = {}
-    for _r in fact_results(record):
-        _fu = str(_r.get("fact_uid") or "")
-        _rows[_fu] = [(_o.get("obligation_id"), _o.get("text"))
-                      for _o in obligation_results(record, _fu)]
-    _got = str((record or {}).get("obligation_basis") or "")
-    return bool(_got) and _got == _basis_digest_from(_rows)
 
 
 def record_basis_matches(record, plan) -> bool:
@@ -1669,36 +1596,8 @@ def combine_axes_record(view, *, source_voice, display, decomposition=None,
     return (None, _axes_bad) if _axes_bad else (_out, [])
 
 
-def _semantic_negative_items(record) -> dict:
-    """记录里的**语义负面**项（与证据/协议问题分账；S10 稳定性确认只看这些）."""
-    facts = [str(r.get("fact_uid") or "") for r in fact_results(record)
-             if str(r.get("verdict") or "") not in EXECUTABLE_VERDICTS]
-    voices = [str(r.get("unit_uid") or "") for r in (record.get("voice_units") or [])
-              if isinstance(r, dict)
-              and str(r.get("verdict") or "") not in EXECUTABLE_VERDICTS]
-    _coh = record.get("coherence")
-    coherence = (isinstance(_coh, dict)
-                 and str(_coh.get("verdict") or "") not in EXECUTABLE_VERDICTS)
-    return {"facts": [x for x in facts if x],
-            "voices": [x for x in voices if x], "coherence": bool(coherence)}
 
 
-def _verdict_map(record) -> dict:
-    """`("fact", uid)` / `("voice", uid)` / `("coherence", "")` → verdict."""
-    _out = {}
-    for r in fact_results(record):
-        _u = str(r.get("fact_uid") or "")
-        if _u:
-            _out[("fact", _u)] = str(r.get("verdict") or "")
-    for r in (record.get("voice_units") or []):
-        if isinstance(r, dict):
-            _u = str(r.get("unit_uid") or "")
-            if _u:
-                _out[("voice", _u)] = str(r.get("verdict") or "")
-    _coh = record.get("coherence")
-    if isinstance(_coh, dict):
-        _out[("coherence", "")] = str(_coh.get("verdict") or "")
-    return _out
 
 
 def _apply_stability_advisory(problems, record) -> list:
@@ -1990,10 +1889,6 @@ def verification_problems(record, view, *, decomposition=None,
     return _apply_stability_advisory(_p, record)
 
 
-def unsupported_facts(record) -> list:
-    """记录里**不能执行**的事实结论（`partial`/`contradicted`/`unknown`）."""
-    return [x for x in fact_results(record)
-            if str(x.get("verdict") or "") not in EXECUTABLE_VERDICTS]
 
 
 # ---------------------------------------------------------------------------
@@ -2024,543 +1919,25 @@ def record_protocol_problems(record, view, *, plan_digest, novel_text, novel_dig
         p for p in bad if p.get("code") in codes | PROTOCOL_CODES]
 
 
-class VerificationController:
-    """按候选摘要复用核验结果的有界控制器（调用由调用方注入）.
-
-    - `verify(view, plan_digest) -> record | None`：真的去核验（调模型）。返回 `None`
-      或抛异常都记 `failed`。
-    - 同一摘要第二次来 ⇒ 直接复用**同身份、同规则版本**的记录，不再花钱。
-    - 显式启用协议纠正时，记录违约可向原核验员重问；每笔发送都占同一额度。
-    - 额度耗尽/过截止 ⇒ 记 `failed(deadline_exhausted)`；**失败不当作内容可接受**。
-
-    与修订调用**分账**：`used` 只数核验次数，不改 `RevisionBudget`；两边共用同一个
-    绝对截止时刻（`deadline_at`，由调用方传同一个值）。
-    """
-
-    def __init__(self, *, verify, deadline_at=None, clock=None,
-                 max_verifications: int = MAX_VERIFICATIONS_PER_RUN,
-                 rule_version: str = DEFAULT_RULE_VERSION, log=None, on_record=None,
-                 novel_digest=None, validate_record=None, repair=None, require_coherence=False,
-                 stability_confirmation: bool = False):
-        import time as _time
-        self.require_coherence = bool(require_coherence)
-        #: S10 稳定性兜底开关：**生产入口显式开启**（`outline.run_plan_revision`）；
-        #: 库默认关闭，研究/观察工具（p4、回放等）的"每轮一次发送"语义保持不变。
-        self.stability_confirmation = bool(stability_confirmation)
-        self._verify = verify
-        self._validate_record = validate_record
-        self._repair = repair
-        self.deadline_at = deadline_at
-        self._clock = clock or _time.monotonic
-        self.max_verifications = int(max_verifications)
-        self.rule_version = str(rule_version)
-        #: **本次冻结原文身份**（由调用方给）。控制器给自己产出的记录**盖这个章**：
-        #: 核验方自报的 `novel_digest` 一律覆盖——"没绑原文身份"与"绑错了"都不许
-        #: 混过统一验收（复核 2026-10-07 三轮 ②：缓存里那份记录被改错/清空摘要，
-        #: 仍然一路 `executable=True`）。
-        self.novel_digest = str(novel_digest or "")
-        self.log = log or (lambda *a: None)
-        self.on_record = on_record
-        self.records: dict = {}
-        self.corrections: list = []
-        self.used = 0
-        #: S10 稳定性复核的独立小额度（不计入 `used`；`used` 仍是"主核验"发送数）.
-        self.stability_used = 0
-
-    def remaining(self):
-        """**剩余秒数**（不是可用次数！）——`deadline_at` 缺席时返回 `None`."""
-        if self.deadline_at is None:
-            return None
-        return max(0.0, float(self.deadline_at) - float(self._clock()))
-
-    def capacity(self) -> int:
-        """**显式容量查询**：还剩几次物理核验发送可用（**次数**，与 `remaining()` 秒数分账）.
-
-        复核 r7 §4.2：旧写法只有 `remaining()`（秒），调用方容易把它当次数用——
-        组合需要两次发送，`remaining()=1.0` 既可能是"还剩 1 秒"也可能是"还能发 1 次"。
-        这里给一个**只用单位明确的次数**的入口。
-        """
-        return max(0, int(self.max_verifications) - int(self.used))
-
-    def reserve(self, count: int) -> bool:
-        """为一次多轴任务**预占** `count` 个物理发送槽；不足则**不动计数**并返回 False.
-
-        预占让"两次发送"在开始时就被整体保证——不会出现"先发了首轴、第二轴才发现没额度"
-        的半核。实际发送数与预占数的差额由 `release()` 归还（见 `record_axes_for`）。
-        """
-        _n = int(count)
-        if _n <= 0 or self.used + _n > self.max_verifications:
-            return False
-        self.used += _n
-        return True
-
-    def release(self, count: int) -> None:
-        """归还**未实际发生**的预占槽（实际发送按真实次数结算）."""
-        self.used = max(0, int(self.used) - max(0, int(count)))
-
-    def expired(self) -> bool:
-        _r = self.remaining()
-        return _r is not None and _r <= 0.0
-
-    def seed(self, plan_digest, record, *, view=None, plan=None) -> bool:
-        """把**已核验过**的记录装进控制器（缓存复用入口）——先过**同一份记录契约**.
-
-        复核 2026-10-07 三轮 ②：缓存读回侧核过身份、控制器侧**另写一份**装载判断，
-        于是"被缓存拒绝的记录"仍可能被装进来当作已核验。现在装载只有这一个入口：
-        候选摘要 + **本次原文身份** + 形状合格 + `status=ok` + 规则版本一致，五条全过
-        才收；不合格返回 `False`，调用方按"没有记录"处理（该重核就重核）。
-        """
-        _dig = str(plan_digest or "")
-        if not _dig or not isinstance(record, dict):
-            return False
-        if str(record.get("plan_digest") or "") != _dig:
-            return False
-        if str(record.get("status") or "") != "ok":
-            return False
-        if str(record.get("rule_version") or "") != str(self.rule_version):
-            return False
-        # **本次原文身份**（复核 2026-10-07 四轮 P2）：旧写法只核候选摘要/状态/规则版本，
-        # 原文摘要被改错或清空的记录照样装载成功，`record_for()` 随后**零调用**把它当
-        # "已核验"复用。身份只能由**控制器持有的那一份**给（自报不作数）：控制器没拿到
-        # 身份（空）时**谁都不装**——"证明不了"不等于"对得上"（fail-closed），调用方按
-        # "没有记录"处理并按既定策略重新核验。
-        _nv = str(self.novel_digest or "")
-        if not _nv or str(record.get("novel_digest") or "") != _nv:
-            return False
-        # **义务支座**（复核 2026-10-09-r2 P2 → r3 P2 收紧）：装载是**独立同源**的入口，
-        # 只能接受**可独立核对**的本次支座——给了本次视图/计划就按共用判据算一遍再比。
-        #
-        # ⚠️ **自洽不算证据**（r3 实测）：把义务集合缩掉、再按缩小后的集合重算摘要，
-        # `record_basis_self_consistent` 照样为真——"自洽"只说明这个字段不是随便填的，
-        # 不能说明它**属于本次主张**。所以没有可信当前支座时**拒装**，
-        # `record_basis_self_consistent` 降级为**诊断**（报告里可以看，不作准入）。
-        if plan is not None:
-            _basis_ok = bool(record_basis_matches(record, plan))
-        elif view is not None:
-            # ⚠️ 视图分支**同样要读它自己带的上下文**（复核 r6 §4.2）：视图的
-            # `plan_basis` 就是计划的那一份。旧写法在这里按**根义务**算支座，
-            # 于是分量模式下"只核根义务"的记录能从装载口混进来
-            # ——"读取一次根策略通过后再回退"正是被点名禁止的形态。
-            # 上下文坏 ⇒ `_bad` 非空 ⇒ 拒装（fail-closed，不退回根模式）。
-            _bad, _tbl = verification_context_of(view)
-            _basis_ok = (not _bad) and (
-                str(record.get("obligation_basis") or "")
-                == obligation_basis_digest(view, _tbl))
-            if _basis_ok:
-                from shared.carrier_entailment import record_problems
-                _basis_ok = not record_problems(record, view, _tbl)
-        else:
-            _basis_ok = False
-        if not _basis_ok:
-            return False
-        if record_shape_problems(record, where="缓存中的核验记录"):
-            return False
-        from step01_script_gen import plan_coherence
-        if view is None and plan is not None:
-            from shared.presentation_contract import view_from_plan
-            view, _view_bad = view_from_plan(plan)
-            if _view_bad:
-                return False
-        if view is not None and plan_coherence.protocol_problems(record, view):
-            return False
-        # 2026-12-07（Phase 2）：来源修订层退役，不再叠加其来源协议判据。
-        self.records[_dig] = dict(record)
-        return True
-
-    def _failed(self, digest, error, status="failed"):
-        return {"schema": SCHEMA_VERIFICATION, "status": status,
-                "code": FAILURE_CODES.get(str(status), "verify_not_available"),
-                "rule_version": self.rule_version, "plan_digest": digest,
-                "facts": [], "voice_units": [], "error": str(error)}
-
-    def _correct_record(self, view, digest, failed, *, previous_response=""):
-        """Protocol correction uses the same physical-call budget and deadline."""
-        if self._repair is None:
-            return None
-        self.corrections.append({"plan_digest": digest, "attempt": self.used,
-                                 "failure": failed, "previous_response": previous_response})
-        self._emit(failed)
-        if self.expired() or self.capacity() <= 0:
-            return None
-        self.log("[VERIFY] 核验记录违约 ⇒ 向核验员反馈，候选不变；纠正占共用核验额度")
-        return self.record_for(view, digest, verify=lambda current, identity:
-                              self._repair(current, identity, failed, previous_response))
-
-    def record_for(self, view, plan_digest=None, *, verify=None,
-                   allow_correction: bool = True):
-        """取该摘要的核验记录（有就复用；没有就核验一次；额度/截止不够就记失败）.
-
-        `allow_correction=False` 用于**拆分 R**：协议违约只落一条 failed record，
-        不再向核验员重问（一次拆分事务最多一次 R 调用）。默认行为不变。
-        """
-        _dig = plan_digest or plan_digest_of(view)
-        if _dig in self.records:
-            return self.records[_dig]
-        # **核验上下文先准入**（复核 r6 §4.2）：分量模式下上下文坏/表缺，是"这份输入
-        # 不该被送去核验"，与调用失败/坏响应分账，且**不花额度、不发调用**。
-        # ⚠️ 缺席仍是合法根策略（唯一允许回根的形态）；只有"有但坏"才拒。
-        _ctx_bad, _tbl = verification_context_of(view)
-        if _ctx_bad:
-            _r = self._failed(_dig, "核验上下文不合格：%s"
-                              % "；".join(str(x.get("code")) for x in _ctx_bad[:4]),
-                              status=FAIL_INPUT)
-            _r["problems"] = list(_ctx_bad)
-            self.records[_dig] = _r
-            self.log("[VERIFY] 核验上下文未通过准入 ⇒ 记为核验失败（**未发起模型调用**）：%s"
-                     % "、".join(str(x.get("code")) for x in _ctx_bad[:4]))
-            self._emit(_r)
-            return _r
-        if self.expired():
-            _r = self._failed(_dig, "核验前已过截止时刻", status=FAIL_DEADLINE)
-            self.records[_dig] = _r
-            self.log("[VERIFY] 已过截止时刻 ⇒ 记为核验失败（**不当作内容可接受**）")
-            self._emit(_r)
-            return _r
-        if self.used >= self.max_verifications:
-            _r = self._failed(_dig, "核验次数已达上限 %d" % self.max_verifications)
-            self.records[_dig] = _r
-            self.log("[VERIFY] 核验次数已达上限 %d ⇒ 记为核验失败" % self.max_verifications)
-            self._emit(_r)
-            return _r
-        self.used += 1
-        _fn = verify or self._verify
-        try:
-            _rec = _fn(view, _dig) if _fn is not None else None
-        except Exception as exc:                                       # noqa: BLE001
-            from shared.presentation_contract import PresentationContractError
-            if isinstance(exc, VerificationResponseError):
-                # **通了、答得不成形状**：带问题记录整份拒收（不是 `call_failed`）。
-                _r = self._failed(_dig, "核验响应不满足记录契约：%s" % exc,
-                                  status=FAIL_BAD_RESPONSE)
-                _r["problems"] = list(exc.problems)
-                _corrected = (self._correct_record(
-                    view, _dig, _r,
-                    previous_response=str(getattr(getattr(exc, "result", None),
-                                                 "text", "") or ""))
-                    if allow_correction else None)
-                if _corrected is not None:
-                    return _corrected
-                self.records[_dig] = _r
-                self.log("[VERIFY] 核验响应形状非法 ⇒ 记为核验失败（%s）"
-                         % "、".join(exc.codes[:4]))
-                self._emit(_r)
-                return _r
-            if isinstance(exc, PresentationContractError):
-                # **输入准入失败**：不是"这次核验没成"，是"这份输入不该被送去核验"。
-                # 与调用失败 / 坏响应分账（复核第十二轮 ①）——归到 `call_failed` 会让
-                # "视图本身坏了"在报告里长得像"网络抖了一下"。
-                _r = self._failed(_dig, "核验输入未通过准入：%s" % exc, status=FAIL_INPUT)
-                self.records[_dig] = _r
-                self.log("[VERIFY] 输入准入未通过 ⇒ 记为核验失败（**未发起模型调用**）：%s"
-                         % "、".join(getattr(exc, "codes", []) or []))
-                self._emit(_r)
-                return _r
-            _r = self._failed(_dig, "%s: %s" % (type(exc).__name__, exc), status=FAIL_CALL)
-            if allow_correction and bool(getattr(getattr(exc, "result", None),
-                                                 "truncated", False)):
-                _corrected = self._correct_record(view, _dig, _r,
-                                                  previous_response=str(getattr(exc.result, "text", "") or ""))
-                if _corrected is not None:
-                    return _corrected
-            self.records[_dig] = _r
-            self.log("[VERIFY] 核验调用异常 ⇒ 记为核验失败：%s" % _r["error"][:160])
-            self._emit(_r)
-            return _r
-        # **形状核验在控制器这一层**：旧写法只判"是不是对象/有没有三组/条目是不是对象
-        # 且有 id"，字段类型一个都没判——于是任何 dict 都被 `setdefault("status","ok")`
-        # 盖成"核验成功"，`{"nope": True}` 会被当成"没有不支持的事实"，计划因此通过。
-        # 现在跑的是**同一份记录契约**（解析 / 缓存读回 / 最终验收同源）。
-        _bad_shape = record_shape_problems(_rec, where="核验响应")
-        if _bad_shape:
-            _r = self._failed(_dig, "核验响应不满足记录契约：%s"
-                              % "；".join("%s｜%s" % (x.get("path"), x.get("reason"))
-                                          for x in _bad_shape[:4]),
-                              status=FAIL_BAD_RESPONSE)
-            _r["problems"] = _bad_shape
-            _corrected = (self._correct_record(view, _dig, _r)
-                          if allow_correction else None)
-            if _corrected is not None:
-                return _corrected
-            self.records[_dig] = _r
-            self.log("[VERIFY] 核验响应形状非法 ⇒ 记为核验失败（%s）"
-                     % "、".join(str(x.get("code")) for x in _bad_shape[:4]))
-            self._emit(_r)
-            return _r
-        # **形状核验在控制器这一层**：旧写法只判"是不是对象"，于是任何 dict 都被
-        # `setdefault("status","ok")` 盖成"核验成功"——`{"nope": True}` 这种坏响应
-        # 会被当成"没有不支持的事实"，计划因此通过。
-        #
-        _rec = dict(_rec)
-        _rec.setdefault("schema", SCHEMA_VERIFICATION)
-        _rec.setdefault("status", "ok")
-        _rec.setdefault("rule_version", self.rule_version)
-        _rec["plan_digest"] = _dig          # **身份由代码盖章**，不接受核验方自报
-        if self.novel_digest:
-            _rec["novel_digest"] = self.novel_digest      # 原文身份同样由代码盖章
-        # **义务支座同样由代码盖章**：待核集合是"从冻结主张派生的那一份"，
-        # 不是核验方自报的集合；验收按这个摘要核对（复核 2026-10-09 P1）。
-        # ⚠️ 用**本次视图解析出来的分解表**（复核 r6 §4.2）：旧写法在这里按根义务
-        # 盖章，于是分量模式下记录绑的是根支座、验收按分量支座核 ⇒ 同源判据分叉。
-        _rec["obligation_basis"] = obligation_basis_digest(view, _tbl)
-        if self._validate_record is not None:
-            _protocol_bad = self._validate_record(_rec, view, _dig)
-            if _protocol_bad:
-                _r = self._failed(_dig, "核验记录无法复核", status=FAIL_BAD_RESPONSE)
-                _r["problems"] = list(_protocol_bad)
-                # 回显给核验员的只能是**它自己的答案**：记录里的 `_call_evidence`
-                # 是本地诊断包（含上一轮**整份请求正文** `prompt`），把它一起
-                # json 回去会让纠正请求逐轮自乘——2026-11-06 隔离重跑实测
-                # 21,448 → 54,234,784 字符，最后一轮 300s 超时。
-                _echo = {k: v for k, v in _rec.items() if k != "_call_evidence"}
-                _corrected = (self._correct_record(
-                    view, _dig, _r,
-                    previous_response=json.dumps(_echo, ensure_ascii=False))
-                    if allow_correction else None)
-                if _corrected is not None:
-                    return _corrected
-                self.records[_dig] = _r
-                return _r
-        # S10（2026-11-21 用户裁决·方案1）：单次语义负面先做一次**独立复核**，
-        # 只有复核一致负面才继续阻断；单次负面/coherence 轴降为 advisory（进诊断）。
-        _rec = self._adjudicate_stability(view, _dig, _rec, _fn)
-        self.records[_dig] = _rec
-        self._emit(_rec)
-        return _rec
-
-    def _adjudicate_stability(self, view, digest, rec, verify_fn):
-        """S10 稳定性兜底：语义负面需二次独立结论一致才阻断（fail-closed on 不可用）."""
-        if not self.stability_confirmation:
-            return rec
-        _neg = _semantic_negative_items(rec)
-        _st = {"policy": STABILITY_POLICY, "confirmation": "not_needed",
-               "advisory_facts": [], "advisory_voices": [],
-               # 本轮用户裁决：coherence 轴整体先降为 advisory（进反馈/报告，不进硬门）。
-               "advisory_coherence": True, "axis_samples": {}}
-        _need = bool(_neg["facts"] or _neg["voices"])
-        if not _need:
-            rec["stability"] = _st
-            return rec
-        if self.expired() or self.stability_used >= STABILITY_CONFIRMATIONS_PER_RUN:
-            _st["confirmation"] = "unavailable"
-            rec["stability"] = _st
-            self.log("[VERIFY] 稳定性确认不可用（额度 %d/%d 或已过截止）⇒ 负面结论保持阻断"
-                     % (self.stability_used, STABILITY_CONFIRMATIONS_PER_RUN))
-            return rec
-        self.stability_used += 1
-        try:
-            _rec2 = verify_fn(view, digest) if verify_fn is not None else None
-        except Exception as exc:                                       # noqa: BLE001
-            _st["confirmation"] = "unavailable"
-            _st["error"] = "%s: %s" % (type(exc).__name__, str(exc)[:200])
-            rec["stability"] = _st
-            self.log("[VERIFY] 稳定性确认调用失败 ⇒ 负面结论保持阻断：%s"
-                     % _st["error"][:120])
-            return rec
-        _bad2 = record_shape_problems(_rec2, where="核验确认响应")
-        if not _bad2:
-            # 复核响应与主核验过**同一份协议准入**（复核 2026-11-23 P1）：只判形状会让
-            # 「漏答/协议违约」的第二次回答取得空 verdict，把第一次的负面降成 advisory。
-            if not isinstance(_rec2, dict):
-                _bad2 = [{"code": "verify_confirmation_not_object", "path": "",
-                          "reason": "复核响应不是对象"}]
-            else:
-                _rec2 = dict(_rec2)
-                _rec2.setdefault("schema", SCHEMA_VERIFICATION)
-                _rec2.setdefault("status", "ok")
-                _rec2.setdefault("rule_version", self.rule_version)
-                _rec2["plan_digest"] = digest
-                if self.novel_digest:
-                    _rec2["novel_digest"] = self.novel_digest
-                _rec2.setdefault("obligation_basis", (rec or {}).get("obligation_basis"))
-                if str(_rec2.get("status") or "") != "ok":
-                    _bad2 = [{"code": "verify_confirmation_failed", "path": "status",
-                              "reason": "复核记录状态不是 ok（%s）" % _rec2.get("status")}]
-                elif self._validate_record is not None:
-                    _bad2 = list(self._validate_record(_rec2, view, digest) or [])
-        if _bad2:
-            _st["confirmation"] = "unavailable"
-            _st["error"] = "确认响应不合格：%s" % "、".join(
-                str(x.get("code") or "") for x in _bad2[:3])
-            rec["stability"] = _st
-            self.log("[VERIFY] 稳定性确认响应不合格 ⇒ 负面结论保持阻断")
-            return rec
-        _v1 = _verdict_map(rec)
-        _v2 = _verdict_map(_rec2)
-        _st["confirmation"] = "performed"
-        _st["confirmation_call_id"] = str((_rec2 or {}).get("call_id") or "")
-        _st["missing"] = []
-        for _kind, _uids in (("fact", _neg["facts"]), ("voice", _neg["voices"])):
-            for _u in _uids:
-                _a = _v1.get((_kind, _u), "")
-                _b = _v2.get((_kind, _u), "")
-                _st["axis_samples"].setdefault(
-                    "facts" if _kind == "fact" else "voices", {})[_u] = [_a, _b]
-                if not _b:
-                    # **漏答 ≠ 复核为正面**：这一项不可复核，保留原负面继续阻断。
-                    _st["missing"].append("%s:%s" % (_kind, _u))
-                    continue
-                if _b not in EXECUTABLE_VERDICTS:
-                    continue          # 两次一致负面 ⇒ 保持硬阻断
-                if _kind == "fact":
-                    _st["advisory_facts"].append(_u)
-                else:
-                    _st["advisory_voices"].append(_u)
-        rec["stability"] = _st
-        self.log("[VERIFY] 稳定性确认：%d 项单次负面降为 advisory（复核一致负面、漏答或"
-                 "协议不合格的保持阻断）"
-                 % (len(_st["advisory_facts"]) + len(_st["advisory_voices"])))
-        return rec
-
-    def record_axes_for(self, view, plan_digest=None, *, verify_axes,
-                        decomposition=None):
-        """**显式选中的两轴执行路径**（复核 r7 §4.2；生产默认**不启用**）.
-
-        与 `record_for`（单轴，入口处 `used += 1`）分账：两轴组合需要**两次物理发送**，
-        所以这里**先预留两个槽**再执行，最后按生产者自报的**实际发送数**结算
-        （未发生的预占归还）。计量口径（复核 r7 §4.2 表）：
-
-        - 同候选**已装载**记录 ⇒ 复用（新发送 0）；
-        - 容量 < 2 ⇒ **拒绝整次两轴任务**（发送 0；不半核、**不回退根策略**）；
-        - 两笔可用 ⇒ 预留两笔，依次执行（每次实际发送前已记账）；
-        - 首轴失败 ⇒ 不发第二轴（已发送 1，释放未用的预留）；
-        - 第二轴失败 ⇒ 无有效组合记录（已发送 2，两份证据都留）。
-
-        `verify_axes(view, plan_digest, *, decomposition, source_model, display_model,
-        deadline_monotonic=None)`
-        由调用方注入（生产实现是 `content_verify.verify_view_axes_with_service`），
-        返回体带 `record` / `problems` / `sent`；这样共享模块**不反向依赖生产者**。
-        """
-        _dig = plan_digest or plan_digest_of(view)
-        # **表与两轴模型从已准入上下文读**——不另收一份"另一处算的"。
-        _ctx_bad, _tbl = verification_context_of(view)
-        if _ctx_bad:
-            _r = self._failed(_dig, "核验上下文不合格：%s"
-                              % "；".join(str(x.get("code")) for x in _ctx_bad[:4]),
-                              status=FAIL_INPUT)
-            _r["problems"] = list(_ctx_bad)
-            self.records[_dig] = _r
-            self.log("[VERIFY] 两轴：核验上下文未通过准入 ⇒ 记为核验失败（**未发起调用**）")
-            self._emit(_r)
-            return _r
-        if decomposition is not None and decomposition != _tbl:
-            _r = self._failed(_dig, "外部表与已准入上下文不一致", status=FAIL_INPUT)
-            self.records[_dig] = _r
-            self._emit(_r)
-            return _r
-        decomposition = _tbl
-        if _dig in self.records:
-            _cached = self.records[_dig]
-            if isinstance(_cached, dict) and _cached.get("status") != "ok":
-                return _cached
-            if self.seed(_dig, _cached, view=view):
-                self.records[_dig] = _cached
-                return _cached
-            _r = self._failed(_dig, "复用记录未通过本次准入", status=FAIL_BAD_RESPONSE)
-            self.records[_dig] = _r
-            self._emit(_r)
-            return _r
-        _src = context_source_of(view) or {}
-        _models = (_src.get("models") if isinstance(_src, dict) else None) or {}
-        from shared.carrier_entailment import PROTOCOL, protocol_of
-        from shared.quantified_verification import PROTOCOL as QUANTIFIED
-        _slots = 3 if protocol_of(view) in (PROTOCOL, QUANTIFIED) else 2
-        # **容量不足 2 ⇒ 拒绝本次两轴任务**（0 发送；不半核、不回退根策略）。
-        if self.capacity() < _slots:
-            _r = self._failed(_dig, "本协议需要 %d 次核验，当前仅剩 %d 次"
-                              % (_slots, self.capacity()), status=FAIL_DEADLINE)
-            self.records[_dig] = _r
-            self.log("[VERIFY] 两轴：容量不足 2 ⇒ 拒绝（**不做半核，不回退根策略**）")
-            self._emit(_r)
-            return _r
-        if self.expired():
-            _r = self._failed(_dig, "核验前已过截止时刻", status=FAIL_DEADLINE)
-            self.records[_dig] = _r
-            self.log("[VERIFY] 两轴：已过截止时刻 ⇒ 记为核验失败（**未发起调用**）")
-            self._emit(_r)
-            return _r
-        self.reserve(_slots)
-        try:
-            _kwargs = {"decomposition": decomposition,
-                       "source_model": _models.get("source_voice"),
-                       "display_model": _models.get("display")}
-            if self.deadline_at is not None:
-                _kwargs["deadline_monotonic"] = self.deadline_at
-            _out = verify_axes(view, _dig, **_kwargs)
-        except Exception as exc:                                       # noqa: BLE001
-            self.release(_slots)
-            _r = self._failed(_dig, "%s: %s" % (type(exc).__name__, exc), status=FAIL_CALL)
-            self.records[_dig] = _r
-            self.log("[VERIFY] 两轴组合异常 ⇒ 记为核验失败：%s" % _r["error"][:160])
-            self._emit(_r)
-            return _r
-        _sent = int((_out or {}).get("sent") or 0)
-        self.release(max(0, _slots - _sent))
-        _rec = (_out or {}).get("record")
-        _probs = list((_out or {}).get("problems") or [])
-        if not _rec:
-            _code = str((_probs[0] or {}).get("code") if _probs else "verify_call_failed")
-            _r = self._failed(_dig, "两轴组合未产生有效记录：%s"
-                              % "；".join(str((p or {}).get("code")) for p in _probs[:4]),
-                              status=FAIL_CALL)
-            _r["code"] = _code                 # 生产者已定类别，不在这里二次映射
-            _r["problems"] = _probs
-            _r["evidence"] = (_out or {}).get("evidence", {})
-            _r["calls"] = (_out or {}).get("calls", [])
-            _r["sent"] = _sent
-            self.records[_dig] = _r
-            self.log("[VERIFY] 两轴组合未成 ⇒ 记为核验失败（%s，已发送 %d）" % (_code, _sent))
-            self._emit(_r)
-            return _r
-        # The producer binds identities; admission must never repair a foreign record.
-        if (_sent != _slots or not isinstance(_rec, dict)
-                or not isinstance(_rec.get("axes"), dict)
-                or not self.seed(_dig, _rec, view=view)):
-            _r = self._failed(_dig, "两轴记录未通过与缓存装载相同的准入", status=FAIL_BAD_RESPONSE)
-            _r["evidence"] = (_out or {}).get("evidence", {})
-            _r["calls"] = (_out or {}).get("calls", [])
-            _r["sent"] = _sent
-            self.records[_dig] = _r
-            self._emit(_r)
-            return _r
-        _rec = self.records[_dig]
-        self._emit(_rec)
-        return _rec
-
-    def _emit(self, rec):
-        if self.on_record is None:
-            return
-        try:
-            self.on_record(rec)
-        except Exception as exc:                                       # noqa: BLE001
-            self.log("[WARN] 核验记录留档失败（证据缺失，裁决不受影响）：%s: %s"
-                     % (type(exc).__name__, exc))
-
-    def as_dict(self) -> dict:
-        return {"used": self.used, "max": self.max_verifications,
-                "rule_version": self.rule_version,
-                "deadline_at": self.deadline_at, "remaining_sec": self.remaining()}
-
-
 __all__ = ["SCHEMA_VERIFICATION", "VERDICTS", "EXECUTABLE_VERDICTS",
            "record_protocol_problems",
            "VERDICT_SUPPORTED", "VERDICT_PARTIAL", "VERDICT_CONTRADICTED",
-           "VERDICT_UNKNOWN", "DEFAULT_RULE_VERSION", "MAX_VERIFICATIONS_PER_RUN",
+           "VERDICT_UNKNOWN", "DEFAULT_RULE_VERSION",
            "FAIL_CALL", "FAIL_BAD_RESPONSE", "FAIL_DEADLINE", "FAIL_INPUT",
            "OBLIGATION_RECORD_CONTRACT", "EVIDENCE_ITEM_CONTRACT", "obligation_results",
            "OBLIGATION_BASIS_VERSION", "CLAIM_OBLIGATION_ID", "frozen_obligations",
            "ROOT_OBLIGATION_ID", "DECOMPOSITION_RULE_VERSION", "COMPONENT_KINDS",
-           "COMPONENT_RECORD_CONTRACT", "decomposition_basis_key",
+           "COMPONENT_RECORD_CONTRACT",
            "component_problems", "component_obligations",
            "decomposition_problems", "fact_identity_problems",
            "CONTEXT_SCHEMA", "MODE_ROOT", "MODE_COMPONENTS", "CONTEXT_CONTRACT",
            "VERIFICATION_CONTEXT_KEY", "build_verification_context",
-           "context_problems", "context_digest", "context_decomposition",
+           "context_problems", "context_digest",
            "context_source_of", "verification_context_of",
            "DecompositionContractError",
            "obligation_basis_digest", "record_basis_matches",
-           "record_basis_self_consistent",
            "obligation_axis_problems", "plan_digest_of", "verification_problems",
            "display_problems", "display_carriers", "display_task_input",
            "display_input_digest", "DISPLAY_TASK_SCHEMA",
-           "unsupported_facts", "all_carrier_texts", "carrier_texts",
-           "span_is_exhibited", "VerificationController"]
+           "all_carrier_texts", "carrier_texts",
+           "span_is_exhibited"]
