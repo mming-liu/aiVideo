@@ -562,6 +562,13 @@ def test_tone_anchor_treats_lantern_night_as_night():
     assert "深蓝夜空" in out and "局部暖光" in out
 
 
+def test_filter_frame_roster_by_desc_blocks_absent_and_hidden_roles():
+    from shared.vimax_bridge import _filter_frame_roster_by_desc
+    assert _filter_frame_roster_by_desc({"神秘人"}, "水面平静，小舟一侧荷叶微动") == set()
+    assert _filter_frame_roster_by_desc({"张十三"}, "马车远去，只剩尘土与灯笼光，大门空荡") == set()
+    assert _filter_frame_roster_by_desc({"杨旭", "肖管事"}, "肖管事在门前拱手，杨旭身影隐于门内") == {"肖管事"}
+
+
 def test_scene_period_split_blocks_dusk_ref_for_night_shot(tmp_path, monkeypatch):
     from PIL import Image
     from shared.assets_bank import SceneAssetsBank
