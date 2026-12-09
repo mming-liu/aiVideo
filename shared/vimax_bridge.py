@@ -2737,7 +2737,7 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
                 except Exception:
                     pass
                 text = (
-                    "【尾帧终态（动作与站位必须明显变化，严禁静止复制首帧）】"
+                    "【尾帧终态（须与首帧起始态区分）】动作与站位必须明显变化，严禁静止复制首帧；"
                     "优先严格执行本尾帧新的人物位移、离场/隐入门内、姿态与动作变化；"
                     f"仅背景建筑与既有门匾/招牌保持延续{plaque_keep}。\n%s"
                     % text
