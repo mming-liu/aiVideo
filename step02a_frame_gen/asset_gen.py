@@ -199,6 +199,10 @@ def _detect_scene_periods(ident: str, entry: dict, script: dict | None = None) -
             sh_aid = str(sh.get("scene_asset_id") or "")
             if not ((aid and sh_aid == aid) or any(t in sh_scene or t in sh_loc for t in terms)):
                 continue
+            explicit_tod = str(sh.get("time_of_day") or "").strip().lower()
+            if explicit_tod in ("day", "dusk", "night"):
+                _add(explicit_tod)
+                continue
             sh_text = " ".join([
                 str(sh.get("color_tone") or ""),
                 str(sh.get("ff_desc") or ""),

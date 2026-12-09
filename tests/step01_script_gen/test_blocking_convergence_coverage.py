@@ -176,7 +176,7 @@ class TestLayerDistribution:
             "support_id_unregistered", "scene_object_size_missing", "eye_state_conflict_unverified",
             "cross_shot_time_reversal", "cross_shot_lighting_conflict", "adjacent_state_break",
             "location_drift", "stage_progress_mismatch", "image_prompt_leak",
-            "structural_write_sanctioned", "stale_prior_handoff",
+            "structural_write_sanctioned", "stale_prior_handoff", "ff_lf_static_layout",
         }
         for code in layer2:
             spec = rule_registry.by_code(code)

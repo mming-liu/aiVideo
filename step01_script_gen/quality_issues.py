@@ -8,6 +8,7 @@ from __future__ import annotations
 from shared.config import DURATION_MIN_SEC, DURATION_MAX_SEC
 
 import contextlib
+import difflib
 import io
 import re
 
@@ -2289,6 +2290,394 @@ _PREFLIGHT_GATE_CODES = (
 )
 
 
+_EMPTY_DESC_MARKERS = (
+    "水面平静", "空无一人", "无一人", "无人", "大门空荡", "空荡", "空空荡荡", "只剩", "空镜",
+)
+_EXIT_HIDDEN_MARKERS = (
+    "隐于门内", "隐入", "退入门内", "退入室内", "退入", "离场", "退场",
+    "没入水中", "没入", "潜入水下", "远去", "驶离", "驶远", "消失", "不见",
+    "已走", "离开画面", "退出画面",
+)
+_PERSISTENT_STATE_FAMILIES = (
+    ("embedded_weapon", ("插在", "刺入", "钉在", "贯穿", "中刃", "中刀", "中箭")),
+    ("restraint", ("捆绑", "绑着", "缚住", "镣铐", "枷锁")),
+    ("injury", ("负伤", "血迹", "血污", "暗红", "洇痕")),
+)
+_PERSISTENT_CLEAR_MARKERS = {
+    "embedded_weapon": ("拔出", "拔下", "抽出", "起出", "丢弃", "扔掉", "取下"),
+    "restraint": ("解开", "松绑", "斩断", "取下"),
+    "injury": ("脱下", "换衣", "换装", "包扎完", "愈合"),
+}
+_SHOT_TYPE_SUBJECTS = frozenset({
+    "空镜", "空镜头", "无人", "无一人", "空无一人", "场景", "环境",
+    "全景", "远景", "中景", "近景", "特写", "大特写",
+})
+_CROWD_ROSTER_WHITELIST = frozenset({
+    "群演", "路人", "众人", "群众", "人群", "百姓", "宾客", "家丁", "侍卫",
+    "丫鬟", "仆人", "随从", "车夫", "船夫", "官兵", "士兵", "旁人", "无",
+}) | _SHOT_TYPE_SUBJECTS
+_VALID_TIME_OF_DAY = frozenset({"day", "dusk", "night"})
+_TIME_TRANSITION_MARKERS = (
+    "入夜", "天黑", "暮色降临", "夜幕降临", "天明", "次日", "破晓", "黎明",
+    "清晨", "黄昏", "日落", "西下", "时辰已过", "转眼", "片刻后入夜",
+    "淡入", "淡出", "叠化", "闪黑", "黑场",
+)
+
+
+def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
+    """P0-1: frame_layouts ff/lf on_screen 与 ff_desc/lf_desc 空镜/离场语义矛盾硬门."""
+    layouts = shot.get("frame_layouts")
+    if not isinstance(layouts, dict):
+        return []
+    issues: list[Issue] = []
+    for frame_id in ("ff", "lf"):
+        desc = str(shot.get(f"{frame_id}_desc") or "").strip()
+        entries = layouts.get(frame_id)
+        if not desc or not isinstance(entries, list):
+            continue
+        onscreen_items = [
+            (idx, item) for idx, item in enumerate(entries)
+            if isinstance(item, dict) and item.get("on_screen") is not False
+        ]
+        if not onscreen_items:
+            continue
+        clauses = _clauses(desc)
+        flagged_indices: set[int] = set()
+        for idx, item in onscreen_items:
+            name = str(item.get("name") or "").strip()
+            if not name:
+                continue
+            for clause in clauses:
+                pos = clause.find(name)
+                if pos < 0:
+                    continue
+                tail = clause[pos:]
+                if any(m in tail for m in _EXIT_HIDDEN_MARKERS):
+                    flagged_indices.add(idx)
+                    issues.append(Issue(
+                        code="frame_layout_desc_contradiction",
+                        severity="hard",
+                        message=f"{frame_id}_desc 写明「{name}」已隐退/离场（{clause}），但 frame_layouts.{frame_id}[{idx}].on_screen 仍为 true",
+                        shot_id=shot_id,
+                        frame_id=frame_id,
+                        entity_id=name,
+                        field_path=f"frame_layouts.{frame_id}[{idx}].on_screen",
+                        evidence=clause,
+                        repair_targets=[
+                            {"shot_id": str(shot_id), "field_path": f"frame_layouts.{frame_id}[{idx}].on_screen"},
+                            {"shot_id": str(shot_id), "field_path": f"frame_layouts.{frame_id}[{idx}].props"},
+                        ],
+                        repairable=True,
+                    ))
+                    break
+        if any(m in desc for m in _EMPTY_DESC_MARKERS):
+            active_clauses = [c for c in clauses if not any(m in c for m in _EXIT_HIDDEN_MARKERS)]
+            any_named_active = any(
+                str(item.get("name") or "").strip() and any(
+                    str(item.get("name") or "").strip() in c for c in active_clauses
+                )
+                for _idx, item in onscreen_items
+            )
+            if not any_named_active:
+                for idx, item in onscreen_items:
+                    if idx in flagged_indices:
+                        continue
+                    name = str(item.get("name") or "").strip()
+                    issues.append(Issue(
+                        code="frame_layout_desc_contradiction",
+                        severity="hard",
+                        message=f"{frame_id}_desc 为空镜/无人状态（{desc[:60]}），但 frame_layouts.{frame_id}[{idx}]（{name}）仍为 on_screen=true",
+                        shot_id=shot_id,
+                        frame_id=frame_id,
+                        entity_id=name,
+                        field_path=f"frame_layouts.{frame_id}[{idx}].on_screen",
+                        evidence=desc[:120],
+                        repair_targets=[
+                            {"shot_id": str(shot_id), "field_path": f"frame_layouts.{frame_id}[{idx}].on_screen"},
+                            {"shot_id": str(shot_id), "field_path": f"frame_layouts.{frame_id}[{idx}].props"},
+                        ],
+                        repairable=True,
+                    ))
+    return issues
+
+
+def _persistent_state_dropped_issues(script: dict) -> list[Issue]:
+    """P0-2: 同场景跨镜持久伤情与嵌入式道具单调继承校验."""
+    shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
+    if len(shots) < 2:
+        return []
+    issues: list[Issue] = []
+    # active[char_name][family] = (evidence_token, origin_shot_id)
+    active: dict[str, dict[str, tuple[str, object]]] = {}
+    prev_shot: dict | None = None
+
+    for s_idx, shot in enumerate(shots):
+        shot_id = shot.get("index", s_idx + 1)
+        if prev_shot is not None:
+            prev_scene = str(prev_shot.get("scene") or "").strip()
+            cur_scene = str(shot.get("scene") or "").strip()
+            if prev_scene != cur_scene and not _same_location_family(prev_shot, shot):
+                active.clear()
+
+        full_text = " ".join(str(shot.get(k) or "") for k in ("ff_desc", "lf_desc", "motion_desc", "prompt"))
+        for family, clear_kws in _PERSISTENT_CLEAR_MARKERS.items():
+            if any(ck in full_text for ck in clear_kws):
+                for fam_map in active.values():
+                    fam_map.pop(family, None)
+
+        fl = shot.get("frame_layouts") if isinstance(shot.get("frame_layouts"), dict) else {}
+        if active and isinstance(fl, dict):
+            for frame_id in ("ff", "lf"):
+                entries = fl.get(frame_id)
+                if not isinstance(entries, list):
+                    continue
+                for idx, item in enumerate(entries):
+                    if not isinstance(item, dict) or item.get("on_screen") is False:
+                        continue
+                    name = str(item.get("name") or "").strip()
+                    if not name or not active.get(name):
+                        continue
+                    blob = " ".join(
+                        [str(x) for x in (item.get("props") or [])]
+                        + [str(x) for x in (item.get("states") or [])]
+                        + [str(item.get("pose") or "")]
+                    )
+                    for family, fam_kws in _PERSISTENT_STATE_FAMILIES:
+                        if family not in active[name]:
+                            continue
+                        if not any(kw in blob for kw in fam_kws):
+                            orig_tok, orig_sid = active[name][family]
+                            issues.append(Issue(
+                                code="persistent_state_dropped",
+                                severity="hard",
+                                message=f"镜头{shot_id} {frame_id} 中「{name}」丢失来自镜{orig_sid}的持久状态「{orig_tok}」（未拍出解除动作前必须继承）",
+                                shot_id=shot_id,
+                                frame_id=frame_id,
+                                entity_id=name,
+                                field_path=f"frame_layouts.{frame_id}[{idx}].props",
+                                evidence=f"来自镜{orig_sid}: {orig_tok}",
+                                related_shot_ids=[str(orig_sid)],
+                                repair_targets=[
+                                    {"shot_id": str(shot_id), "field_path": f"frame_layouts.{frame_id}[{idx}].props"},
+                                    {"shot_id": str(shot_id), "field_path": f"frame_layouts.{frame_id}[{idx}].states"},
+                                ],
+                                repairable=True,
+                            ))
+
+        # 登记本镜 lf 新获得的持久状态/嵌入式道具
+        lf_entries = fl.get("lf") if isinstance(fl, dict) else None
+        if isinstance(lf_entries, list):
+            for item in lf_entries:
+                if not isinstance(item, dict) or item.get("on_screen") is False:
+                    continue
+                name = str(item.get("name") or "").strip()
+                if not name:
+                    continue
+                candidates = [str(x) for x in (item.get("props") or []) if x] + [str(x) for x in (item.get("states") or []) if x]
+                for cand in candidates:
+                    for family, fam_kws in _PERSISTENT_STATE_FAMILIES:
+                        if any(kw in cand for kw in fam_kws):
+                            active.setdefault(name, {}).setdefault(family, (cand, shot_id))
+        prev_shot = shot
+    return issues
+
+
+def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
+    """P0-3: main_subject 禁景别词 & 具名/跨镜配角强制录入顶层 characters."""
+    issues: list[Issue] = []
+    targets: list[tuple[object, dict]] = []
+    if isinstance(script.get("hook"), dict):
+        targets.append(("hook", script["hook"]))
+    for s_idx, s in enumerate(script.get("shots") or []):
+        if isinstance(s, dict):
+            targets.append((s.get("index", s_idx + 1), s))
+
+    for sid, shot in targets:
+        ms = str(shot.get("main_subject") or "").strip()
+        if ms in _SHOT_TYPE_SUBJECTS:
+            issues.append(Issue(
+                code="main_subject_shot_type_word",
+                severity="hard",
+                message=f"镜头{sid} main_subject 不得填写景别/空镜状态词「{ms}」（空镜留空或填核心景物名）",
+                shot_id=sid,
+                field_path="main_subject",
+                evidence=ms,
+                repair_targets=[{"shot_id": str(sid), "field_path": "main_subject"}],
+                repairable=True,
+            ))
+
+    chars = script.get("characters")
+    if not isinstance(chars, list) or not chars:
+        return issues
+
+    roster: set[str] = set()
+    for c in chars:
+        if not isinstance(c, dict):
+            continue
+        ident = str(c.get("identifier") or c.get("name") or "").strip()
+        if ident:
+            roster.add(ident)
+        for alias in (c.get("aliases") or []):
+            a = str(alias or "").strip()
+            if a:
+                roster.add(a)
+
+    excluded = set(_CROWD_ROSTER_WHITELIST) | roster
+    scene_objs = script.get("scene_objects") or {}
+    if isinstance(scene_objs, dict):
+        for obj_name, obj in scene_objs.items():
+            if obj_name:
+                excluded.add(str(obj_name).strip())
+            if isinstance(obj, dict):
+                for term in (obj.get("consistent_terms") or []):
+                    if term:
+                        excluded.add(str(term).strip())
+
+    appearances: dict[str, set[str]] = {}
+    first_sid: dict[str, object] = {}
+    subject_named: set[str] = set()
+
+    for sid, shot in targets:
+        fl = shot.get("frame_layouts")
+        shot_names: set[str] = set()
+        if isinstance(fl, dict):
+            buckets = [fl.get("ff"), fl.get("lf")] + list(fl.get("kfs") or [])
+            for frame_list in buckets:
+                if not isinstance(frame_list, list):
+                    continue
+                for ent in frame_list:
+                    if not isinstance(ent, dict):
+                        continue
+                    name = str(ent.get("name") or "").strip()
+                    if name and name not in excluded:
+                        shot_names.add(name)
+        ms = str(shot.get("main_subject") or "").strip()
+        if ms:
+            for part in re.split(r"[、，,/]+", ms):
+                tok = part.strip()
+                if tok in shot_names:
+                    subject_named.add(tok)
+        for name in shot_names:
+            appearances.setdefault(name, set()).add(str(sid))
+            first_sid.setdefault(name, sid)
+
+    for name, sids in appearances.items():
+        if len(sids) >= 2 or name in subject_named:
+            issues.append(Issue(
+                code="character_missing_from_roster",
+                severity="hard",
+                message=f"角色「{name}」在 frame_layouts 中跨 {len(sids)} 镜出场或为主体角色，但未录入顶层 characters 名册",
+                shot_id=first_sid[name],
+                entity_id=name,
+                field_path="characters",
+                evidence=f"出场镜数={len(sids)}",
+                repairable=False,
+            ))
+    return issues
+
+
+def _time_of_day_issues(script: dict) -> list[Issue]:
+    """P0-4: 每镜显式 time_of_day 枚举校验与同场景时段连续性校验."""
+    issues: list[Issue] = []
+    targets: list[tuple[object, dict]] = []
+    if isinstance(script.get("hook"), dict):
+        targets.append(("hook", script["hook"]))
+    shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
+    for s_idx, s in enumerate(shots):
+        targets.append((s.get("index", s_idx + 1), s))
+
+    has_any_tod = any("time_of_day" in s for _sid, s in targets)
+    for sid, shot in targets:
+        has_tod = "time_of_day" in shot
+        if not has_tod and not has_any_tod:
+            continue
+        tod = str(shot.get("time_of_day") or "").strip().lower()
+        if tod not in _VALID_TIME_OF_DAY:
+            issues.append(Issue(
+                code="time_of_day_invalid",
+                severity="hard",
+                message=f"镜头{sid} 缺少或使用了非法 time_of_day={shot.get('time_of_day')!r}（仅允许 day/dusk/night）",
+                shot_id=sid,
+                field_path="time_of_day",
+                evidence=repr(shot.get("time_of_day")),
+                repair_targets=[{"shot_id": str(sid), "field_path": "time_of_day"}],
+                repairable=True,
+            ))
+
+    for i in range(1, len(shots)):
+        prev_s = shots[i - 1]
+        cur_s = shots[i]
+        prev_tod = str(prev_s.get("time_of_day") or "").strip().lower()
+        cur_tod = str(cur_s.get("time_of_day") or "").strip().lower()
+        if prev_tod not in _VALID_TIME_OF_DAY or cur_tod not in _VALID_TIME_OF_DAY or prev_tod == cur_tod:
+            continue
+        if "night" not in (prev_tod, cur_tod):
+            continue
+        prev_scene = str(prev_s.get("scene") or "").strip()
+        cur_scene = str(cur_s.get("scene") or "").strip()
+        if prev_scene != cur_scene and not _same_location_family(prev_s, cur_s):
+            continue
+        trans_text = " ".join(str(x or "") for x in (
+            prev_s.get("lf_desc"), prev_s.get("clip_transition"),
+            cur_s.get("context_bridge"), cur_s.get("ff_desc"), cur_s.get("motion_desc"),
+        ))
+        if any(m in trans_text for m in _TIME_TRANSITION_MARKERS):
+            continue
+        prev_sid = prev_s.get("index", i)
+        cur_sid = cur_s.get("index", i + 1)
+        issues.append(Issue(
+            code="time_of_day_jump",
+            severity="hard",
+            message=f"同场景连续镜头 镜{prev_sid}({prev_tod}) → 镜{cur_sid}({cur_tod}) 发生时段跳变且无明确转场/时间推移词",
+            shot_id=cur_sid,
+            field_path="time_of_day",
+            evidence=f"镜{prev_sid}:{prev_tod} -> 镜{cur_sid}:{cur_tod}",
+            related_shot_ids=[str(prev_sid)],
+            repair_targets=[{"shot_id": str(cur_sid), "field_path": "time_of_day"}],
+            repairable=True,
+        ))
+    return issues
+
+
+def _ff_lf_static_layout_issues(shot: dict, shot_id) -> list[Issue]:
+    """P1-1: 非空镜首尾帧 frame_layouts 站位/道具全同且 pose 差异极小告警（advisory）."""
+    fl = shot.get("frame_layouts")
+    if not isinstance(fl, dict):
+        return []
+    ff_ents = [e for e in (fl.get("ff") or []) if isinstance(e, dict) and e.get("on_screen") is not False]
+    lf_ents = [e for e in (fl.get("lf") or []) if isinstance(e, dict) and e.get("on_screen") is not False]
+    if not ff_ents or not lf_ents:
+        return []
+    text = " ".join(str(shot.get(k) or "") for k in ("ff_desc", "lf_desc", "motion_desc"))
+    if any(m in text for m in _STATIC_SHOT_MARKERS):
+        return []
+    ff_map = {str(e.get("name") or "").strip(): e for e in ff_ents if str(e.get("name") or "").strip()}
+    lf_map = {str(e.get("name") or "").strip(): e for e in lf_ents if str(e.get("name") or "").strip()}
+    if not ff_map or set(ff_map) != set(lf_map):
+        return []
+    for name, fe in ff_map.items():
+        le = lf_map[name]
+        if str(fe.get("position") or "").strip() != str(le.get("position") or "").strip():
+            return []
+        if sorted(str(p) for p in (fe.get("props") or [])) != sorted(str(p) for p in (le.get("props") or [])):
+            return []
+        fp = str(fe.get("pose") or "").strip()
+        lp = str(le.get("pose") or "").strip()
+        ratio = difflib.SequenceMatcher(None, fp, lp).ratio() if (fp or lp) else 1.0
+        shared_chars = len(set(fp) & set(lp))
+        if ratio < 0.55 and not (abs(len(fp) - len(lp)) <= 3 and shared_chars >= 1):
+            return []
+    return [Issue(
+        code="ff_lf_static_layout",
+        severity="advisory",
+        message=f"镜头{shot_id} 首尾帧在场角色 position/props 完全一致且 pose 差异极小，建议拉大动作或景别差量以利 I2V 运动",
+        shot_id=shot_id,
+        field_path="frame_layouts.lf",
+        evidence=f"roles={sorted(ff_map)}",
+        repairable=False,
+    )]
+
+
 def _script_preflight_issues(script: dict) -> list[Issue]:
     """`shared.script_preflight.run()` 的达阈判据 → 主质量门 `Issue`."""
     from shared import script_preflight
@@ -2352,6 +2741,9 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
     issues.extend(_timeline_issues(script))
     issues.extend(_duration_budget_issues(script))
     issues.extend(_shot_duration_issues(script))
+    issues.extend(_persistent_state_dropped_issues(script))
+    issues.extend(_character_roster_and_subject_issues(script))
+    issues.extend(_time_of_day_issues(script))
     # v6.101：开篇空镜过多——**非阻塞**，但进结构化收集（结构收敛轮据此定位）
     issues.extend(opening_empty_shot_issues(script))
     issues.extend(_split_boundary_issues(script))
@@ -2375,6 +2767,8 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
         # 只报不改：命中项经 quality gate 进入修复轮，授权面见 repair_fields。
         issues.extend(_audio_cue_narration_issues(script, shot, shot_id))
         issues.extend(_ff_lf_near_duplicate_issues(shot, shot_id))
+        issues.extend(_ff_lf_static_layout_issues(shot, shot_id))
+        issues.extend(_frame_layout_desc_contradiction_issues(shot, shot_id))
         issues.extend(_speech_duration_issues(script, shot, shot_id))
         issues.extend(_offscreen_name_leak_issues(script, shot, shot_id))
     # Q07 S1-5：脚本级 advisory（旧格式 support.id 未登记 / 载具缺尺寸），

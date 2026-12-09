@@ -7,8 +7,8 @@
 ## 0. 输出格式（强制）
 
 - **只输出纯 JSON**，无 markdown 代码块、无任何额外文字
-- 顶层字段：title / characters / scenes / shots（数组）/ hook（可选）/ props / scene_objects
-- shot 字段：index, scene, location, main_subject, prompt, ff_desc, lf_desc, motion_desc, keyframes, **frame_layouts**, narration_segment, subtitle, color_tone, audio_cue, duration_sec, variation_type
+- 顶层字段：title / characters / scenes / shots（数组）/ hook（可选）/ props / scene_objects / spatial_contract（可选，含 support.id 时建议登记 version=1 与 spaces）
+- shot 字段：index, scene, location, main_subject, prompt, ff_desc, lf_desc, motion_desc, keyframes, **frame_layouts**, narration_segment, subtitle, color_tone, **time_of_day**（"day"|"dusk"|"night"）, audio_cue, duration_sec, variation_type
 - keyframe 字段：stage (pre/approach/climax/react/exit/after) + t_sec (0 < t_sec < duration_sec)
 - 严格遵守 schema；缺字段 = 拒收
 
@@ -48,10 +48,10 @@
 **D. 场景**：**scene 字段 = 物理地点**（如河岸/厅堂/庭院/街市），禁止按情节切分（禁"刺杀/质问/尖叫"类动作场景名）。
 **E. 人物**：首镜详写外貌/衣着，后续镜只写动态变化。
 **F. 不闭环结尾**：末镜 lf_desc 必须是**未完结状态**——主角新决策未执行 / 反派未反应过来 / 新威胁出现 / 关键信息揭露一半。**禁词**：危机解除/危险已过/终于安全/拥抱/释然/圆满/大结局/夕阳下远去/本集终/完。
-**G. 致命伤持续**：被刺后所有镜头（即使主体是袭击者逃跑/配角反应）必须含伤处 anchor（如"肩头衣料暗红洇痕"），不能完全消失。
+**G. 伤情与嵌入式道具单调继承原则**：角色一旦在某镜 `lf`（且 `on_screen: true`）获得嵌入式道具或持久伤情（含「插在」「刺入」「钉在」「捆绑」「负伤」「血迹」等状态），在后续同场景连续镜头中只要该角色仍在画内（`on_screen: true`），在未明确拍出拔出/解除/换衣动作前，其 `frame_layouts.{ff|lf}` 的 `props` / `states` 及画面锚点必须单调继承该状态，严禁中途丢弃或反复闪回。
 **H. 视线方位**：所有"看/盯/望/瞧"+人名必须带画方位（画左/画右/画上方/画下方）——"盯着她"/"望一眼星空"都不合格，写"盯向画左的配角"/"仰望画上方星空"。单人叙事镜视线可保持原文。**无视线状态豁免**：昏迷/双目紧闭/背对的角色 `gaze_target` 必须填「无」——「无」是合法值，给闭眼角色编视线目标 = QC 必败重抽（历史 hook ff 角色甲双目紧闭 vs 视线锚三连耗尽根因）。
 **I. 服装色锚定**：出镜角色 ff_desc/prompt 必须重述服装色（每个出镜角色都要有，缺一不可）。
-**J. 空镜禁人物**：main_subject = 空镜/场景/环境时，prompt 禁止任何人物/轮廓/影子；ff_desc 必须强调"空无一人/无人/无人物"；空镜 negative prompt 由下游生成层注入，不写进正向 prompt。
+**J. 空镜禁人物**：空镜（`frame_layouts` 三桶全空且无人物出镜）时，`main_subject` 留空 `""` 或填核心场景物体名，严禁填写 `"空镜"/"全景"/"远景"/"近景"/"特写"/"无人"` 等景别或状态词；`prompt` 禁止任何人物/轮廓/影子；`ff_desc` 必须强调"空无一人/无人/无人物"；空镜 negative prompt 由下游生成层注入，不写进正向 prompt。
 **K. kf 字段值范围**：keyframe 数组的每项 `t_sec` 满足 **`0.05 ≤ t_sec ≤ {{SHOT_CAP_DEC}}`**（**单镜 ≤{{SHOT_CAP}}s 硬规则**）。`stage` 必须是 6 值 enum 之一：pre/approach/climax/react/exit/after。**t_sec > {{SHOT_CAP_DEC}} = 单镜拒收**。**典型 t_sec 范围**（按 shot.duration_sec 比例）：
 - 5s 镜：`t_sec` = 1.0 / 2.0 / 3.0 / 4.0
 - 6s 镜：`t_sec` = 1.2 / 2.4 / 3.6 / 4.8
@@ -93,7 +93,8 @@
   （原写「3-5s」——3.0-3.4s 会被质量门的 `shot_duration_below_min` 判 blocking，已收紧）
 - 空镜绝对禁 > 5s
 - 开篇 0-10s 禁止纯空镜（必须有人物+冲突）
-- **frame_layouts 字段（v6.57+ per-frame spec 事实源）**：每镜必填 `{ff:[...], lf:[...], kfs:[[...]]}`，每项 `{name, on_screen, position, pose, gaze_target, props}` **6 字段全必填**。`on_screen` 决定 QC 期望人数：lf 里角色已离场/消失（如「身影已退出画面」）→ 该角色 **on_screen=false**（否则 QC 互斥 bug）；空镜 = 三桶全 `[]`（**禁止**哨兵行如 `{"name":"空镜"}`）；`kfs` 与 `keyframes` 顺序一一对应（数组长度相等）
+- **frame_layouts 字段（v6.57+ per-frame spec 事实源）**：每镜必填 `{ff:[...], lf:[...], kfs:[[...]]}`，每项 `{name, on_screen, position, pose, gaze_target, props}` **6 字段全必填**。`on_screen` 决定 QC 期望人数：lf 里角色已离场/隐退/远去（如「隐于门内」「驾车远去大门空荡」「没入水中」「尚未入画」）→ 该角色 **on_screen=false** 且清空画内 `props`（否则判 `frame_layout_desc_contradiction` 硬阻断）；空镜 = 三桶全 `[]`（**禁止**哨兵行如 `{"name":"空镜"}`）；`kfs` 与 `keyframes` 顺序一一对应（数组长度相等）；若使用了 `support.id`，建议在顶层 `spatial_contract`（`version: 1, spaces: [...]`）同步登记。
+- **time_of_day 字段（必填枚举）**：每镜必须填写 `"time_of_day": "day" | "dusk" | "night"`，表示物理时段（与局部灯光色 `color_tone` 解耦：如深夜提灯笼 `time_of_day="night"`、`color_tone="深夜冷蓝底色+灯笼暖金局部光"`）；同场景连续镜头无明确转场/时间推移词时不得发生 `night ↔ day/dusk` 跳变。
   - **props 语义铁律**：`props` 列的是**该帧时刻该角色实际手中持有/身上佩戴的道具**，不是角色标配/全镜通用道具。该帧散文含「X已脱手/滑落/倾倒/坠落/掉/放下」→ 该帧 props **不得含 X**，pose **不得含「握X/提X/执X/拿X/举X/持X」**
   - 正反例：① ff 散文写"长杖已脱手、酒盏搁在案上"→ ff props=`[]`、pose 不含"握长杖/执酒盏"（✅正确）；② ff 散文写"长杖已脱手"但 ff props=`["长杖"]`、pose="右手握长杖"（❌违例，时间倒流）；③ kf2 散文写"酒盏倾倒在案上"→ props=`[]`（酒盏不在手中，✅正确）
 - 画面防崩、风格前缀、negative prompt 由 Step02a/Step02b builder 注入；Step01 prompt 不写这些视频层约束。

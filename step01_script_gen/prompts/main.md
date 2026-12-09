@@ -47,8 +47,9 @@
   ① **帧数对段**：`motion_desc` 写了 N 个时段 ⇒ `keyframes` 与 `frame_layouts.kfs` 的长度都 **≥ N**，且每段至少有一帧 `t_sec` 落在该段中点附近；该帧 `desc` 描写**这一段自己的动作**（照抄别段文案会被判窗口错配）。
   ② **持握手别一致**：同一角色持同一武器时，`ff_desc` / `motion_desc` / `keyframes[*].desc` / `lf_desc` 里的「左手 / 右手」必须**完全一致**；剧情真的要换手，必须在 `motion_desc` 写出「换手 / 交到左手 / 改用右手」这类显式动作，否则四处写法互斥。
   ③ **尾帧名单闭合**：`lf_desc` 里在场的每个角色（含被抬、被扶、倒地的人）都必须在 `frame_layouts.lf` 里有条目，并写全 `pose / props / support / states`——不要只列还在做动作的人。
-     - **反面铁律 A（离场必标 false、不删条目）**：`lf_desc` 已明确写出某角色离开画面/没入水中/潜入水下/走出画面/消失在夜色里时，该角色**必须**在 `frame_layouts.lf` **保留条目并置 `on_screen: false`**（保留 `pose/states` 作为离场依据），**不要删除条目**——删除会被判「尾帧蒸发」（`static_subject_frame_gap`）并整轮回滚。同时**禁止**在尾帧继续画出他（`on_screen=false` 已表达离场），`lf_desc` 用泛称、**不要写该角色名**（写名字会触发 `offscreen_character_name_leak`）。
-     - **反面铁律 B（在画必留）**：静止主体与尸体——本镜没有入画/出画动词、`prompt` 里仍在画内、且出现在至少 1 个 `frame_layouts.kfs` 的角色——在 `frame_layouts.ff` 与 `frame_layouts.lf` 里**必须全程有条目**（姿态写「仰卧/伏地/靠坐」等静止态，`states` 写伤处与不动状态）。禁止因为「他没有动作」就在首帧或尾帧把他省掉：倒地的人不会因为镜头切换而蒸发。
+     - **反面铁律 A（离场必标 false，含隐退/尚未入画，且清空 props、不要删除条目）**：当 `ff_desc` 或 `lf_desc` 明确写某角色隐于门内/退入室内/尚未入画/走出画面/没入水中/驾车远去大门空荡/消失不见，或该帧为空镜无人时，该角色**必须**在对应 `frame_layouts.{{ff|lf}}` **保留条目并置 `on_screen: false`** 且 `props: []`（**不要删除条目**，严禁仍标 `on_screen: true`）。同时**禁止**在对应描述继续写该离场角色名（用泛称防 `offscreen_character_name_leak`）。
+     - **反面铁律 B（伤情与嵌入式道具单调继承）**：角色在某镜 `lf`（`on_screen: true`）获得嵌入式道具或持久伤情（插在/刺入/捆绑/负伤/血迹）后，后续同场景镜头只要该角色仍在画内（`on_screen: true`），未拍出拔出/解除/换衣动作前严禁丢弃该 `props`/`states`。
+     - **反面铁律 C（在画必留）**：静止主体与尸体——本镜没有入画/出画动词、`prompt` 里仍在画内、且出现在至少 1 个 `frame_layouts.kfs` 的角色——在 `frame_layouts.ff` 与 `frame_layouts.lf` 里**必须全程有条目**（姿态写「仰卧/伏地/靠坐」等静止态，`states` 写伤处与不动状态）。禁止因为「他没有动作」就在首帧或尾帧把他省掉：倒地的人不会因为镜头切换而蒸发。
 4. **时间信息单处维护**：本次不要求输出重复的 `temporal_plan.events`。完整时间段与动作只写在 `motion_desc`；代码按需派生事件编号、窗口和描述。已有事件表的兼容读取仍执行一致性检查，不允许用派生掩盖动作越界。
 
 ## 角色与场景物体库
@@ -67,9 +68,13 @@
 
 **结构**：`{{ff:[...], lf:[...], kfs:[[...]]}}`，每项 `{{name, on_screen, position, pose, gaze_target, props}}` **6 字段全必填**。
 
-**`on_screen` 决定 QC 期望人数（治 lf 互斥根因）**：
-- ✅ 正确：lf「某角色已退出画面不见踪影」→ lf 项 `{{"name": "神秘人", "on_screen": false, ...}}`
-- ❌ 错误：把已退场角色 lf 项 `on_screen: true` → QC 期望 3 人，模型多画人头（互斥 bug）
+**`on_screen` 决定 QC 期望人数（治 lf 互斥与静止复制根因）**：
+- ✅ 正例（离场/隐退/空镜）：
+  - `lf_desc`「神秘人没入水中不见踪影」→ `lf`: `{{"name": "神秘人", "on_screen": false, "pose": "没入水中", "props": []}}`
+  - `lf_desc`「角色甲身影隐于门内」→ `lf`: `{{"name": "角色甲", "on_screen": false, "pose": "隐于门内", "props": []}}`
+  - `ff_desc`「水面平静，微风拂过」→ `ff`: `[]`（或全员 `on_screen: false`）
+  - `lf_desc`「马车远去，大门空荡」→ `lf`: `{{"name": "车夫", "on_screen": false, "pose": "驾车远去", "props": []}}`
+- ❌ 反例：已隐于门内/远去大门空荡/水面尚未出水却标 `on_screen: true` → 判 `frame_layout_desc_contradiction` 硬阻断，并诱导下游强画人物。
 - **离场否定描述禁用角色名**：{{OFFSCREEN_NEGATION_RULE}}
 - **`position` 只写合法空间词**：`画左/画右/画中/前景/中景/后景`，或本场景的空间锚点（船头/船尾/桌前…）。**不要拿叙事状态（画外、屋内、水下）当 `position`**——会被判 `multi_person_staging` 缺空间词并阻塞修复轮。本镜全程不出现的角色不写进任何帧的条目（离场用该帧 `on_screen: false` 表达）；角色若在起始帧尚未入画、但本镜内会出场，`ff` 条目按它**首次入画的位置**写。
 - **站位事实只写 `frame_layouts`**：**不要输出 `char_layout`**（它已归档为派生只读视图，解析后由代码按 `frame_layouts.ff` 确定性派生，模型写了也会被覆盖，白耗 token；旧章数据仍可由派生视图兼容）。
@@ -101,7 +106,7 @@
   "title": "本集标题",
   "characters": [
     {{
-      "identifier": "角色名",
+      "identifier": "角色名（凡在 frame_layouts 具名或跨 ≥2 镜出场的非群演角色，含反派代称如「神秘人」与具名配角，必须全部录入）",
       "static_features": "外貌、衣着等静态特征",
       "dynamic_features": "本章常服基线与常规发饰（如：玄色劲装、束发木簪）；严禁写单镜瞬态、伤口、手持道具或动作"
     }}
@@ -114,7 +119,7 @@
       "subtitle": "与 narration_segment 完全相同",
       "scene": "物理地点（与原文事件一致）",
       "location": "物理地点",
-      "main_subject": "画面主体",
+      "main_subject": "画面主体（禁填「空镜/全景/远景/近景/特写/无人」等景别或状态词；空镜留空或填核心景物名）",
       "prompt": "【静态画面描述 + 角色外观/姿态/构图 + 光影色调】\n【禁写运镜/转场/时长/视频防崩句；这些分别写 camera_movement、clip_transition 和 motion_desc】",
       "motion_desc": "动作描述（按时间段或单动作）",
       "ff_desc": "动作前一刻静态定格（≤120 字符，禁多动作/时间推进）",
@@ -122,7 +127,8 @@
       "context_bridge": "从上一镜承接的视觉描述（镜头衔接）",
       "audio_cue": "三层：人声=内容+情绪+语调+语速+音色+口音；音效=音源材质+行为+环境音；背景音乐=配乐+风格",
       "fx_effect": "特效",
-      "color_tone": "色调（与上镜衔接 ≤20% 跳变）",
+      "color_tone": "色调（与局部光色一致，如深夜提灯写「深夜冷蓝底色+灯笼暖金局部光」）",
+      "time_of_day": "day|dusk|night",
       "cam_idx": 1,
       "clip_transition": "转场方式 + 时长",
       "duration_sec": 6.0,
@@ -152,6 +158,7 @@
     "audio_cue": "钩子音效",
     "fx_effect": "钩子特效",
     "color_tone": "钩子色调",
+    "time_of_day": "day|dusk|night",
     "cam_idx": 1,
     "clip_transition": "淡入转场，时长0.3s",
     "duration_sec": 4.0,

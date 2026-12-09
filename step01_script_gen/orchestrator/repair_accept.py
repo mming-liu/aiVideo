@@ -492,7 +492,7 @@ def _g1_short_evidence_resolved(prev_script: dict | None, script: dict | None,
     ).strip()
 
     def _field_texts(shot: dict) -> list[str]:
-        if field_path in ("prompt", "ff_desc", "lf_desc", "motion_desc", "color_tone"):
+        if field_path in ("prompt", "ff_desc", "lf_desc", "motion_desc", "color_tone", "time_of_day"):
             return [str(shot.get(field_path) or "")]
         if field_path:
             vals = [str(v) for ok, v in _get_path_values(shot, field_path)
@@ -579,7 +579,7 @@ def _audit_issue_resolved(script: dict, issue: _mrt.Issue) -> bool:
 
     texts: list[str] = []
     field_path = str(getattr(issue, "field_path", "") or "")
-    if field_path in ("prompt", "ff_desc", "lf_desc", "motion_desc", "color_tone"):
+    if field_path in ("prompt", "ff_desc", "lf_desc", "motion_desc", "color_tone", "time_of_day"):
         texts.append(str(shot.get(field_path) or ""))
     else:
         for field in ("prompt", "ff_desc", "lf_desc", "motion_desc"):

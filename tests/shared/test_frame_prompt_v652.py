@@ -562,6 +562,71 @@ def test_tone_anchor_treats_lantern_night_as_night():
     assert "深蓝夜空" in out and "局部暖光" in out
 
 
+def test_downstream_prioritizes_explicit_time_of_day(tmp_path, monkeypatch):
+    from PIL import Image
+    from shared.assets_bank import SceneAssetsBank
+    from shared.vimax_bridge_parts.contract_and_refs import (
+        _collect_scene_asset_refs,
+        _inject_tone_anchor,
+    )
+    from step02a_frame_gen.asset_gen import _detect_scene_periods
+
+    # 1. 显式 time_of_day="night" 时即便 color_tone="暖金" 且无夜景关键词也走夜景硬色调
+    night_out = _inject_tone_anchor(
+        {"time_of_day": "night", "color_tone": "暖金", "ff_desc": "车夫举灯走出大门"},
+        "车夫走出大门",
+    )
+    assert "【夜景硬色调】" in night_out
+
+    # 2. 显式 time_of_day="day" 时不被偶发"灯笼"词误判为夜景
+    day_out = _inject_tone_anchor(
+        {"time_of_day": "day", "color_tone": "明朗日光", "ff_desc": "门廊挂着旧灯笼，行人经过"},
+        "行人经过",
+    )
+    assert "【夜景硬色调】" not in day_out
+
+    # 3. _detect_scene_periods 优先消费 shot.time_of_day
+    periods = _detect_scene_periods(
+        "河湾",
+        {"identifier": "河湾", "consistent_terms": ["河湾"]},
+        script={
+            "shots": [
+                {"scene": "河湾", "time_of_day": "dusk", "ff_desc": "普通水面"},
+                {"scene": "河湾", "time_of_day": "night", "ff_desc": "普通水面"},
+            ]
+        },
+    )
+    assert set(periods) == {"dusk", "night"}
+
+    # 4. _collect_scene_asset_refs 优先消费 shot.time_of_day
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    bank_dir = tmp_path / "scenes_bank"
+    sdir = bank_dir / "河湾"
+    sdir.mkdir(parents=True)
+    wide_dusk = sdir / "wide_dusk.png"
+    near_night = sdir / "near_night.png"
+    Image.new("RGB", (64, 64), (200, 120, 40)).save(wide_dusk)
+    Image.new("RGB", (64, 64), (10, 20, 80)).save(near_night)
+
+    bank = SceneAssetsBank(bank_dir=bank_dir)
+    bank.register_scene({"identifier": "河湾", "location": "河湾", "time_of_day": "黄昏至夜晚", "wide_desc": "黄昏与夜晚"}, chapter_num=1)
+    bank.set_assets("河湾", {"wide": {"path": str(wide_dusk), "description": "dusk"}}, source="generated")
+    entry = bank.get_scene("河湾")
+    entry["period_images"] = {
+        "dusk": {"wide": str(wide_dusk), "video_style": "anime"},
+        "night": {"near": str(near_night), "video_style": "anime"},
+    }
+    bank.save()
+
+    _Orig = SceneAssetsBank
+    monkeypatch.setattr("shared.assets_bank.SceneAssetsBank", lambda: _Orig(bank_dir=bank_dir))
+    picked = _collect_scene_asset_refs({
+        "index": 14, "scene": "河湾", "location": "河湾",
+        "time_of_day": "night", "color_tone": "暖金", "ff_desc": "青年推门而出",
+    })
+    assert picked == [str(near_night)]
+
+
 def test_scene_period_split_blocks_dusk_ref_for_night_shot(tmp_path, monkeypatch):
     from PIL import Image
     from shared.assets_bank import SceneAssetsBank
