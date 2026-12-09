@@ -321,13 +321,19 @@ def _preflight_unit(unit: dict, characters: list[dict], frames: set[str] | None,
                     ref_limit: int | None, *, spatial_context: dict | None = None) -> list[dict]:
     issues: list[dict] = []
     idx = unit.get("index", 0)
-    text = "\n".join(_text(unit.get(k)) for k in ("prompt", "ff_desc", "lf_desc",
-                                                  "motion_desc"))
     from shared.prompt_contradiction import find_contradictions
     try:
-        for problem in find_contradictions(text):
-            issues.append({"code": "prompt_contradiction", "shot_index": idx,
-                           "path": f"shots[{idx}].prompt", "message": problem})
+        seen_problems: set[str] = set()
+        for k in ("prompt", "ff_desc", "lf_desc", "motion_desc"):
+            part = _text(unit.get(k))
+            if not part:
+                continue
+            for problem in find_contradictions(part):
+                if problem in seen_problems:
+                    continue
+                seen_problems.add(problem)
+                issues.append({"code": "prompt_contradiction", "shot_index": idx,
+                               "path": f"shots[{idx}].{k}", "message": problem})
     except Exception as _degrade_exc:
         from shared.degrade import note_degraded as _note_degraded
         _note_degraded("step02a_frame_gen/execution_plan.py:_preflight_unit", _degrade_exc)
