@@ -425,6 +425,45 @@ def test_split_compat_path_checks_actual_predecessor(tmp_path, monkeypatch):
         ch.ensure_prior_handoff_ready(consumer, novel_chapter=2)
 
 
+def test_partial_split_falls_back_to_committed_whole_chapter_and_recommit_beats_stale_plan(tmp_path):
+    """分集交接选择改认正式采纳记录：
+    1. 前章已有正式整章，新拆分仅完成 ep_01（无 ep_02 正式提交）→ 仍走整章交接；
+    2. 曾有正式终集 ep_02，随后重新正式提交整章（旧 episode_plan.json 残留）→ 改走新整章。
+    """
+    part, ch1, _script, _sha, _handoff = _install_formal_chapter(
+        tmp_path, chapter=1, revision="rev-whole-1")
+    _write(ch1 / "step01_commit.json", {
+        "status": "COMMITTED", "script_revision": "rev-whole-1",
+        "rule_source_fingerprint": "fp-1", "created_at": "2026-12-10T10:00:00+08:00"})
+    _write(ch1 / "episode_plan.json", {"episode_count": 2})
+    _install_formal_chapter(tmp_path, chapter=1, episode=1, revision="rev-ep1")
+    consumer = part / "chapter_002"
+    _write(consumer / "script_result.json", _consumer_script("河心"))
+    _write_consumer_commit(consumer, "rev-whole-1")
+
+    res1 = ch.ensure_prior_handoff_ready(consumer, novel_chapter=2)
+    assert res1["prior_dir"] == str(ch1)
+    assert check_stale_prior_handoff(consumer) is None
+
+    # 完成 ep_02 正式提交后切到终集 ep_02；随后整章重新正式提交（时间更晚），即使残留旧 episode_plan 也切回整章
+    _part, ep2, _s2, _sha2, _h2 = _install_formal_chapter(
+        tmp_path, chapter=1, episode=2, revision="rev-ep2")
+    _write(ep2 / "step01_commit.json", {
+        "status": "COMMITTED", "script_revision": "rev-ep2",
+        "rule_source_fingerprint": "fp-1", "created_at": "2026-12-10T12:00:00+08:00"})
+    assert ch.prior_chapter_dir(consumer) == ep2
+
+    _part, ch1, _s_new, _sha_new, _h_new = _install_formal_chapter(
+        tmp_path, chapter=1, revision="rev-whole-2")
+    _write(ch1 / "step01_commit.json", {
+        "status": "COMMITTED", "script_revision": "rev-whole-2",
+        "rule_source_fingerprint": "fp-1", "created_at": "2026-12-10T14:00:00+08:00"})
+    _write_consumer_commit(consumer, "rev-whole-2")
+    res2 = ch.ensure_prior_handoff_ready(consumer, novel_chapter=2)
+    assert res2["prior_dir"] == str(ch1)
+    assert check_stale_prior_handoff(consumer) is None
+
+
 def test_entry_checks_same_limb_but_does_not_infer_healing_from_omission():
     handoff = _export(_structured_script())
     assert "左臂伤口" in ch.handoff_prompt_block(handoff)

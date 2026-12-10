@@ -1786,14 +1786,86 @@ _VEHICLE_SCOPE_PROFILES = (
 #: 全部载具承载面词（判定本帧哪些角色在载具上；船类词与历史 `_BOAT_SURFACE_WORDS` 同集）。
 _VEHICLE_SURFACE_WORDS = tuple(dict.fromkeys(
     _w for _p in _VEHICLE_SCOPE_PROFILES for _w in _p["surface_words"]))
+_LAND_VEHICLE_SURFACE_WORDS = tuple(dict.fromkeys(
+    _w for _p in _VEHICLE_SCOPE_PROFILES if _p["role"] != "boat"
+    for _w in _p["surface_words"]))
+_EXPLICIT_WATER_WORDS = ("水面", "水中", "水下", "潜")
+_NARROW_SINGLE_VEHICLE_WORDS = ("单人", "窄", "独木", "独轮", "小轿", "肩舆", "一乘")
+_WIDE_MULTI_VEHICLE_WORDS = ("双人", "多人", "宽", "大船", "画舫", "楼船", "大车", "大轿", "双马车")
+
+
+def _is_water_blocked_vehicle_probe(probe: str) -> bool:
+    """判断角色位置/姿态探针是否表明身处水中；陆地载具上的「半身探出车厢」不误判为水中."""
+    if not probe:
+        return False
+    if any(w in probe for w in _EXPLICIT_WATER_WORDS):
+        return True
+    if "半身" in probe and not any(w in probe for w in _LAND_VEHICLE_SURFACE_WORDS):
+        return True
+    return False
+
+
+def _vehicle_capacity_width_ratio(
+    profile: dict,
+    shot: dict,
+    vehicle_names: list[str],
+    vehicle_scan: str,
+) -> str | None:
+    """按已绑定资产形制与容量决定宽度倍数下限；单人/窄载具或证据不足返回 None."""
+    role = str(profile.get("role") or "")
+    asset_words = (*profile["kind_words"], *profile["surface_words"])
+    scene_objs = shot.get("scene_objects")
+    candidates: list[tuple[str, dict]] = []
+    if isinstance(scene_objs, dict):
+        for k, v in scene_objs.items():
+            if isinstance(v, dict):
+                candidates.append((str(k), v))
+    elif isinstance(scene_objs, list):
+        for v in scene_objs:
+            if isinstance(v, dict):
+                candidates.append((str(v.get("name") or v.get("id") or ""), v))
+
+    matched_narrow = any(w in vehicle_scan for w in _NARROW_SINGLE_VEHICLE_WORDS)
+    matched_wide = any(w in vehicle_scan for w in _WIDE_MULTI_VEHICLE_WORDS)
+    for asset_name, meta in candidates:
+        probe = f"{asset_name} {meta.get('category', '')} {meta.get('subtype', '')}"
+        if not any(w in probe for w in asset_words):
+            continue
+        raw_ratio = meta.get("width_ratio")
+        if isinstance(raw_ratio, (int, float)) and not isinstance(raw_ratio, bool) and raw_ratio > 1:
+            return f"{raw_ratio:g}"
+        raw_cap = meta.get("capacity")
+        if isinstance(raw_cap, int) and not isinstance(raw_cap, bool):
+            if raw_cap <= 1:
+                return None
+            return "2.5" if role == "boat" else "2"
+        if any(w in probe for w in _NARROW_SINGLE_VEHICLE_WORDS):
+            matched_narrow = True
+        if any(w in probe for w in _WIDE_MULTI_VEHICLE_WORDS):
+            matched_wide = True
+
+    if matched_narrow:
+        return None
+    if matched_wide:
+        return "2.5" if role == "boat" else "2"
+    if len(vehicle_names) < 2:
+        return None
+    if role == "boat":
+        return "2.5"
+    if role == "cart":
+        return "2"
+    return None
 
 
 def _vehicle_profile_for_text(probe: str) -> dict | None:
-    """按承载空间类别词把一段证据文本映射到载具模板；无匹配返回 None."""
+    """按承载空间类别词/承载面词把一段证据文本映射到载具模板；无匹配返回 None."""
     if not probe:
         return None
     for _profile in _VEHICLE_SCOPE_PROFILES:
         if any(_w in probe for _w in _profile["kind_words"]):
+            return _profile
+    for _profile in _VEHICLE_SCOPE_PROFILES:
+        if any(_w in probe for _w in (*_profile["surface_words"], *_profile["scan_words"])):
             return _profile
     return None
 
@@ -1919,7 +1991,6 @@ def _extract_char_layout(
         # 实际人数和坐/站姿态锚定，否则图片模型会把船画小，站者被挤到船外。
         # S25/WP5 起容量锚与承载面约束统一走 `_VEHICLE_SCOPE_PROFILES` 模板，
         # 本处只按通用载具承载面收集在载具上的角色。
-        _BOAT_WATER_WORDS = ("水面", "水中", "水下", "半身", "潜")
         _vehicle_bound: list[dict] = []
         # v6.61：spec 模式下建立 per-frame 站位表（name → spec item），
         # 优先级高于 char_layout 与 scan 提取——spec 是该帧自己的出镜表，
@@ -2008,7 +2079,7 @@ def _extract_char_layout(
             parts.append(seg)
             _boat_probe = f"{pose} {pos}"
             if (any(w in _boat_probe for w in _VEHICLE_SURFACE_WORDS)
-                    and not any(w in _boat_probe for w in _BOAT_WATER_WORDS)):
+                    and not _is_water_blocked_vehicle_probe(_boat_probe)):
                 _vehicle_bound.append({"name": ident, "pose": pose, "position": pos})
 
         # S23-4：非注册但本帧 on_screen 的 spec 条目（远景农人/群演）补进
@@ -2031,7 +2102,7 @@ def _extract_char_layout(
             parts.append(_seg)
             _extra_probe = f"{_pose} {_pos}"
             if (any(w in _extra_probe for w in _VEHICLE_SURFACE_WORDS)
-                    and not any(w in _extra_probe for w in _BOAT_WATER_WORDS)):
+                    and not _is_water_blocked_vehicle_probe(_extra_probe)):
                 _vehicle_bound.append({"name": _name, "pose": _pose, "position": _pos})
 
         if not parts:
@@ -2111,15 +2182,19 @@ def _extract_char_layout(
         _vehicle_names = (_vehicle_names_for(_vehicle_profile)
                           if _vehicle_profile is not None else [])
 
-        # S25/WP5：容量锚按**本帧载具模板**生成，不再写死船措辞（船戏输出与
-        # 历史船上容量锚逐字等价）。不按人数推"同船/并排"：多船、前后排列、
-        # 不同甲板都合法。
+        # S25/WP5：容量锚按**本帧载具模板**与已绑定资产形制/容量生成；
+        # 单人窄载具或证据不足不加宽度倍数下限。
         if (not _support_rows and _vehicle_profile is not None and _vehicle_names
                 and f"各自所在{_vehicle_profile['noun']}" not in block):
             _cap = _vehicle_profile
+            _width_ratio = _vehicle_capacity_width_ratio(
+                _cap, shot, _vehicle_names, _vehicle_scan)
+            _width_part = (
+                f"的{_cap['capacity_surface']}宽度至少为单人居坐宽度的{_width_ratio}倍；"
+                if _width_ratio else "："
+            )
             block += (f"。⚠️ {_cap['on_label']}{'、'.join(_vehicle_names)}"
-                      f"各自所在{_cap['noun']}的{_cap['capacity_surface']}宽度"
-                      "至少为单人居坐宽度的2.5倍；"
+                      f"各自所在{_cap['noun']}{_width_part}"
                       f"不同{_cap['noun']}分别计算，不合并；"
                       "按前后/并排实际站位留出落脚空档，不要求并排，"
                       f"也不强制同一{_cap['capacity_plane']}平面；"
@@ -2150,7 +2225,6 @@ def _extract_char_layout(
         # v6.53.1：收集「水面角色」（surface/pose 表明身体在水里）。S25 已
         # 去掉“所有角色必须在船上”，改为船上/岸上/水中分句，避免与
         # desc「神秘人半身探出水面」或岸上老农直接矛盾。
-        _WATER_MARKS = ("水面", "水中", "水下", "半身", "潜")
         _water_names: list[str] = []
         for c in onstage:
             ident_c = c.get("identifier", "")
@@ -2169,7 +2243,11 @@ def _extract_char_layout(
                 _water_probe = _surf + str((li or {}).get("pose", "") if isinstance(li, dict) else "")
             else:
                 _water_probe = _surf + (_extract_kf_pose(scan, ident_c) or "")
-            if any(w in _water_probe for w in _WATER_MARKS):
+            if any(w in _water_probe for w in _EXPLICIT_WATER_WORDS) or (
+                "半身" in _water_probe
+                and (_vehicle_profile is None or _vehicle_profile["role"] == "boat")
+                and not any(w in _water_probe for w in _LAND_VEHICLE_SURFACE_WORDS)
+            ):
                 _water_names.append(ident_c)
 
         # S25：承载面上/载具外(岸上/远景)/水中角色分句，绑定具体角色，不写
@@ -2183,7 +2261,7 @@ def _extract_char_layout(
         def _vehicle_scope_clause(profile: dict) -> str:
             """按载具模板生成本帧角色—承载面约束（不含任何具体类别特例）."""
             parts = []
-            _on_vehicle = list(_vehicle_names) or list(_all_vehicle_names)
+            _on_vehicle = list(_vehicle_names)
             if _on_vehicle:
                 parts.append(
                     profile["on_label"] + "、".join(_on_vehicle)

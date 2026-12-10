@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 from shared.log_utils import resolve_log_file
+from shared.media_contract import MERGE_FPS
 import os
 import re
 from dataclasses import dataclass
@@ -168,7 +169,7 @@ _GLOBAL_RENDER_DEFAULTS = {
     # （2026-11-27 配置解耦：不再在 4 个文件各写一套分辨率默认）。
     "resolution": "",
     "ratio": "",
-    "fps": 24,
+    "fps": MERGE_FPS,
     # render_style / negative_prompt 由 get_global_render_config() 按当前
     # VIDEO_STYLE 动态派生（2026-11-27 复核：写死古风会让切画风时元数据不跟随）。
     "render_style": "",
@@ -476,7 +477,7 @@ def inject_global_config_into_script(script: dict) -> dict:
 
 def validate_fps_consistency(script: dict) -> None:
     """校验 script 中所有涉及帧率/时长的字段是否与全局配置一致."""
-    fps = script.get("fps", 24)
+    fps = script.get("fps", MERGE_FPS)
     timeline = script.get("timeline", [])
     for entry in timeline:
         dur = entry.get("duration", 0)

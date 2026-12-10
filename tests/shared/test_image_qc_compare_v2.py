@@ -619,7 +619,45 @@ def test_rule_recheck_skips_changed_contract_and_does_not_delete_rejected_image(
     assert calls == [frames[1]]
     assert report["counts"]["qc_rejected"] == 1
     assert report["counts"]["skipped"] == 1
+    assert len(report["skipped_frames"]) == 1
+    assert report["skipped_frames"][0]["shot_index"] == 2
+    assert report["skipped_frames"][0]["frame"] == "first_frame"
+    assert report["skipped_frames"][0]["reason"]
     assert frames[1].read_bytes() == before
+
+
+def test_recheck_qc_rules_reports_compare_input_changed_and_returns_nonzero(tmp_path, monkeypatch, capsys):
+    from shared.image_qc_parts.contract_and_sidecar import _compare_inputs_digest
+    from step02a_frame_gen.verify_acceptance import run_recheck_failed_qc
+
+    monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
+    monkeypatch.setattr(iq, "QC_ENABLED", True)
+    chars = _chars()
+    shot = _shot(index=1)
+    work = tmp_path / "work"
+    ff = _frame(work, index=1, kind="first_frame")
+    lf = _frame(work, index=1, kind="last_frame")
+    iq.write_frame_request_snapshot(lf, shot=shot, frame_kind="last_frame", prompt="固定尾帧")
+    lf_meta = iq.build_qc_frame_meta(shot, "last_frame", chars, frame_path=lf)
+    compare_inputs = [{"role": "upstream", "path": str(ff), "sha256": iq._sha256_file(ff)}]
+    lf_meta["compare_inputs"] = compare_inputs
+    lf_meta["compare_inputs_digest"] = _compare_inputs_digest(compare_inputs)
+    iq.write_sidecar(lf, iq.QcResult(has_hallucination=False, issues=[], ok=True), frame_meta=lf_meta)
+    # 换掉首帧（上游参考变更）→ 尾帧变为 compare_input_changed 阻断态
+    _png(ff, (200, 20, 20))
+    script = tmp_path / "script_result.json"
+    script.write_text(json.dumps({"shots": [shot], "characters": chars}), encoding="utf-8")
+
+    rc = run_recheck_failed_qc(script, work, shots={1}, frames={"lf"}, rules_only=True)
+    assert rc != 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["counts"]["skipped"] == 1
+    assert len(out["skipped_frames"]) == 1
+    skip = out["skipped_frames"][0]
+    assert skip["shot_index"] == 1
+    assert skip["frame"] == "last_frame"
+    assert skip["reason"] == "compare_input_changed"
+    assert skip["status"] != "qc_passed"
 
 
 # ============================================================================

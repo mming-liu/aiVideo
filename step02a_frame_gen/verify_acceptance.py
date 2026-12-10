@@ -315,6 +315,7 @@ def recheck_failed_qc(
     )
 
     checked: list[dict] = []
+    skipped_frames: list[dict] = []
     counts = {"checked": 0, "qc_passed": 0, "qc_rejected": 0,
               "qc_call_failed": 0, "qc_needs_review": 0, "skipped": 0}
     target_statuses = set(statuses)
@@ -344,17 +345,39 @@ def recheck_failed_qc(
             meta = build_qc_frame_meta(shot, fkind, chars, kf_index=kf_i, frame_path=fpath,
                                        spatial_context=spatial_context)
             before = qc_state(fpath, expected_frame=meta)
+            role = f"keyframe_{kf_i}" if fkind == "keyframe" and kf_i is not None else fkind
             if rules_only:
                 old = ((before.get("data") or {}).get("frame") or {}).get("qc_rule_version")
-                before_version_only = (
+                version_mismatch = (
                     before.get("reason") == "frame_qc_rule_version_mismatch"
                     and str(old or "").endswith("|mode:compare_v2")
                     and meta["qc_rule_version"].endswith("|mode:compare_v2")
-                    and qc_state(fpath, expected_frame={**meta, "qc_rule_version": old},
-                                 require_request_snapshot=True)["status"] in
-                    ("qc_passed", "qc_rejected", "qc_needs_review"))
+                )
+                snap_state = (
+                    qc_state(fpath, expected_frame={**meta, "qc_rule_version": old},
+                             require_request_snapshot=True)
+                    if version_mismatch else None
+                )
+                before_version_only = (
+                    version_mismatch
+                    and snap_state is not None
+                    and snap_state["status"] in ("qc_passed", "qc_rejected", "qc_needs_review")
+                )
                 if not before_version_only:
                     counts["skipped"] += 1
+                    if snap_state is not None:
+                        skip_reason = str(snap_state.get("reason") or snap_state.get("status") or "not_version_only")
+                    elif before.get("reason") == "frame_qc_rule_version_mismatch":
+                        skip_reason = "legacy_non_compare_v2"
+                    else:
+                        skip_reason = str(before.get("reason") or before.get("status") or "not_version_only")
+                    skipped_frames.append({
+                        "shot_index": idx,
+                        "frame": role,
+                        "path": str(fpath),
+                        "status": str(before.get("status") or ""),
+                        "reason": skip_reason,
+                    })
                     continue
             elif str(before.get("status") or "") not in target_statuses:
                 counts["skipped"] += 1
@@ -364,6 +387,13 @@ def recheck_failed_qc(
                                 spatial_context=spatial_context)
             if res.error in ("skipped", "QC_PROVIDER=off"):
                 counts["skipped"] += 1
+                skipped_frames.append({
+                    "shot_index": idx,
+                    "frame": role,
+                    "path": str(fpath),
+                    "status": str(before.get("status") or ""),
+                    "reason": str(res.error),
+                })
                 continue
             if getattr(res, "compare_inputs", None):
                 meta["compare_inputs"] = res.compare_inputs
@@ -396,7 +426,6 @@ def recheck_failed_qc(
                     log_path.write_text(json.dumps(log, ensure_ascii=False, indent=2), encoding="utf-8")
                 except Exception:
                     pass
-            role = f"keyframe_{kf_i}" if fkind == "keyframe" and kf_i is not None else fkind
             defect_cls = (
                 "qc_dispute" if after_status == "qc_call_failed"
                 else "stochastic_miss" if after_status == "qc_rejected"
@@ -424,6 +453,7 @@ def recheck_failed_qc(
         "image_posts": 0,
         "counts": counts,
         "frames": checked,
+        "skipped_frames": skipped_frames,
     }
 
 
@@ -438,6 +468,10 @@ def run_recheck_failed_qc(
     report = recheck_failed_qc(script_path, work_dir, shots=shots, frames=frames,
                                rules_only=rules_only)
     print(json.dumps(report, ensure_ascii=False, indent=2))
-    if rules_only and any(report["counts"][s] for s in ("qc_rejected", "qc_needs_review")):
-        return 2
+    if rules_only:
+        if any(report["counts"][s] for s in ("qc_rejected", "qc_needs_review")):
+            return 2
+        if any(str(item.get("status") or "") != "qc_passed"
+               for item in (report.get("skipped_frames") or [])):
+            return 2
     return 1 if report["counts"]["qc_call_failed"] > 0 else 0

@@ -206,7 +206,8 @@ def test_capacity_anchor_cart_uses_generic_vehicle_wording():
               ("坐在车板上", "站在车板上扶辕", "牵牛缓行"), location="官道",
               ff_desc="甲坐在车板上，乙站在车板上扶辕。"),
         _chars(), frame_kind="first_frame")
-    assert "⚠️ 车上角色甲、乙各自所在车的车板宽度至少为单人居坐宽度的2.5倍" in block
+    assert "⚠️ 车上角色甲、乙各自所在车的车板宽度至少为单人居坐宽度的2倍" in block
+    assert "2.5倍" not in block
     assert "不同车分别计算" in block
     assert "各自鞋底/裙摆在本车车板内侧" in block
     assert "船" not in block, "容量锚不得再写死船措辞"
@@ -218,10 +219,76 @@ def test_capacity_anchor_sedan_uses_generic_vehicle_wording():
               ("坐在轿厢里", "跪坐在轿厢里", "牵牛缓行"), location="长街",
               ff_desc="甲坐在轿厢里，乙跪坐在轿厢里。"),
         _chars(), frame_kind="first_frame")
-    assert "⚠️ 轿中角色甲、乙各自所在轿的轿厢宽度至少为单人居坐宽度的2.5倍" in block
+    assert "⚠️ 轿中角色甲、乙各自所在轿：" in block
+    assert "2.5倍" not in block
+    assert "宽度至少为单人居坐宽度的" not in block
     assert "不同轿分别计算" in block
     assert "各自鞋底/裙摆在本轿轿厢内侧" in block
     assert "船" not in block, "容量锚不得再写死船措辞"
+
+
+def test_single_narrow_sedan_and_cart_omit_width_multiplier_negative():
+    """单人窄轿/窄车或证据不足时不加「2.5倍宽度」下限，防止把窄载具画胖."""
+    sedan_shot = _shot(
+        ("轿厢中央", "远处街口", "画外"),
+        ("坐在单人轿厢里", "街口站立", "站立"),
+        location="长街", ff_desc="甲乘青布小轿经过长街。",
+    )
+    sedan_shot["scene_objects"] = {"青布小轿": {"category": "轿", "subtype": "单人窄轿", "capacity": 1}}
+    sedan_block = bridge._extract_char_layout(sedan_shot, _chars(), frame_kind="first_frame")
+    assert "各自落在本轿" in sedan_block
+    assert "2.5倍" not in sedan_block
+    assert "宽度至少为单人居坐宽度的" not in sedan_block
+
+    cart_shot = _shot(
+        ("车厢中央", "远处道旁", "画外"),
+        ("坐在窄车车厢里", "道旁站立", "站立"),
+        location="官道", ff_desc="甲乘独轮窄车前行。",
+    )
+    cart_shot["scene_objects"] = {"独轮窄车": {"category": "车", "subtype": "单人窄车", "capacity": 1}}
+    cart_block = bridge._extract_char_layout(cart_shot, _chars(), frame_kind="first_frame")
+    assert "各自落在本车" in cart_block
+    assert "2.5倍" not in cart_block
+    assert "宽度至少为单人居坐宽度的" not in cart_block
+
+
+def test_deck_or_cabin_without_boat_literal_hits_boat_and_no_cross_category_fallback():
+    """仅写「甲板/舱内」无字面「船/舟」仍命中 boat；且 _vehicle_names 为空时不跨类兜底."""
+    assert bridge._vehicle_profile_for_text("甲板") is not None
+    assert bridge._vehicle_profile_for_text("甲板")["role"] == "boat"
+    assert bridge._vehicle_profile_for_text("舱内") is not None
+    assert bridge._vehicle_profile_for_text("舱内")["role"] == "boat"
+
+    deck_shot = _shot(
+        ("甲板中央", "舱内右侧", "远处岸上"),
+        ("站在甲板中央", "坐在舱内", "牵牛缓行"),
+        location="江面", ff_desc="甲站在甲板中央，乙坐在舱内。",
+    )
+    deck_block = bridge._extract_char_layout(deck_shot, _chars(), frame_kind="first_frame")
+    assert "船上角色甲、乙" in deck_block
+    assert "各自落在本船" in deck_block
+
+    # 场景文本先命中「甲板」(boat)，但场上角色实际绑定在「车厢」(cart) 上：
+    # _vehicle_names(boat) 为空时不得跨类别兜底把车上角色写进「船上角色」。
+    mixed_shot = _shot(
+        ("车厢左侧", "远处道旁", "画外"),
+        ("坐在车厢里", "牵牛缓行", "站立"),
+        location="码头甲板旁", ff_desc="码头甲板旁，甲坐在车厢里。",
+    )
+    mixed_block = bridge._extract_char_layout(mixed_shot, _chars(), frame_kind="first_frame")
+    assert "船上角色甲" not in mixed_block
+
+
+def test_land_vehicle_half_body_pose_not_treated_as_water():
+    """陆地载具中「半身探出车厢」不得被水词「半身」踢出载具或标为「水中角色」."""
+    cart_shot = _shot(
+        ("车厢左侧", "车板右侧", "远处道旁"),
+        ("半身探出车厢张望", "坐在车板上", "牵牛缓行"),
+        location="官道", ff_desc="甲半身探出车厢张望，乙坐在车板上。",
+    )
+    block = bridge._extract_char_layout(cart_shot, _chars(), frame_kind="first_frame")
+    assert "车上角色甲、乙" in block
+    assert "水中角色" not in block
 
 
 def test_capacity_anchor_no_boat_collector_residual():

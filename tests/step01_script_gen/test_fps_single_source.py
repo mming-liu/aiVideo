@@ -40,6 +40,7 @@ _IN_SCOPE_FILES = (
     "step01_script_gen/timecode.py",
     "step01_script_gen/constraints/runtime_extend.py",
     "step01_script_gen/quality_issues.py",
+    "shared/style_prefix.py",
 )
 
 #: 范围外历史裸 24 帧率 —— 文件相对路径 → 允许出现次数（只降不增）。
@@ -181,11 +182,14 @@ def test_hook_duration_behavior_equivalent_to_explicit_24fps():
 def test_render_fps_env_flows_into_step01_defaults():
     code = (
         "from shared.media_contract import MERGE_FPS;"
+        "from shared.style_prefix import _GLOBAL_RENDER_DEFAULTS, get_global_render_config;"
         "from step01_script_gen import timecode, quality_issues;"
         "from step01_script_gen.constraints import runtime_extend;"
         "print(MERGE_FPS, quality_issues._MERGE_FPS,"
         " timecode.derive_hook_duration.__defaults__[0],"
-        " runtime_extend._align_frame_duration.__defaults__[0])"
+        " runtime_extend._align_frame_duration.__defaults__[0],"
+        " _GLOBAL_RENDER_DEFAULTS['fps'],"
+        " get_global_render_config()['fps'])"
     )
     env = {**os.environ, "RENDER_FPS": "30", "PYTHONIOENCODING": "utf-8"}
     proc = subprocess.run([sys.executable, "-c", code], cwd=str(_ROOT), env=env,
@@ -193,4 +197,4 @@ def test_render_fps_env_flows_into_step01_defaults():
                           errors="replace", timeout=300)
     assert proc.returncode == 0, proc.stderr[-800:]
     values = proc.stdout.split()
-    assert values == ["30", "30", "30.0", "30.0"], values
+    assert values == ["30", "30", "30.0", "30.0", "30", "30"], values

@@ -1062,8 +1062,20 @@ def _expected_chapter_index_for_explicit_prior(prior: Path, chapter_dir, handoff
     return -1
 
 
+def _formal_commit_info(directory: Path) -> tuple[bool, str]:
+    """返回 ``(是否已正式 COMMITTED, created_at/committed_at 时间戳)``."""
+    commit_path = directory / FORMAL_COMMIT_FILENAME
+    if not commit_path.is_file():
+        return False, ""
+    data = _read_json_dict(commit_path)
+    if str(data.get("status") or "") != "COMMITTED":
+        return False, ""
+    ts = str(data.get("created_at") or data.get("committed_at") or "").strip()
+    return True, ts
+
+
 def _resolve_prior_chapter_handoff_dir(prev_base: Path) -> Path:
-    """解析前章的实际交接目录：未拆分读 ``chapter_NNN``，已拆分读终集 ``chapter_NNN/ep_0N``."""
+    """解析前章的实际交接目录：以正式采纳记录决定整章链或终集 ``ep_0N`` 链."""
     ep_plan_path = prev_base / "episode_plan.json"
     if ep_plan_path.is_file():
         data = _read_json_dict(ep_plan_path)
@@ -1072,9 +1084,21 @@ def _resolve_prior_chapter_handoff_dir(prev_base: Path) -> Path:
             raise PriorHandoffMissingError(
                 "前章分集计划不可读或集数非法；不能回退到旧整章交接",
                 status="mismatch", prior_dir=str(prev_base))
-        # 单集计划仍写在章根；多集正式来源是终集，即使根目录残留旧稿。
+        # 单集计划仍写在章根；多集按正式采纳记录决定使用整章还是终集，
+        # 不再仅凭 episode_plan.json 存在就切换终集链路。
         if ep_count > 1:
-            return prev_base / ("ep_%02d" % ep_count)
+            term_dir = prev_base / ("ep_%02d" % ep_count)
+            base_committed, base_ts = _formal_commit_info(prev_base)
+            term_committed, term_ts = _formal_commit_info(term_dir)
+            if term_committed and not base_committed:
+                return term_dir
+            if base_committed and not term_committed:
+                return prev_base
+            if base_committed and term_committed:
+                if base_ts and term_ts and base_ts > term_ts:
+                    return prev_base
+                return term_dir
+            return term_dir
     return prev_base
 
 

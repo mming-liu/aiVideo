@@ -241,3 +241,19 @@ def test_prompting_photo_gate_follows_live_action_table(style_id, monkeypatch):
     monkeypatch.setenv("VIDEO_STYLE", style_id)
     from shared.image_qc_parts.prompting import _photo_style_allowed
     assert _photo_style_allowed() is (style_id in style_lexicon_data.LIVE_ACTION_STYLE_IDS)
+
+
+@pytest.mark.parametrize("style_id", ["gufeng", "anime", "ghibli"])
+def test_contradiction_lexicon_ignore_substrings_follows_style(style_id, monkeypatch):
+    """prohibition_ignore_substrings 仅在真人画风下启用，非真人画风返回空元组."""
+    from shared import prompt_contradiction_lexicon
+
+    monkeypatch.setenv("VIDEO_STYLE", style_id)
+    prompt_contradiction_lexicon.reset_cache()
+    expected = (
+        style_lexicon_data.LIVE_ACTION_EXEMPT_SUBSTRINGS
+        if style_id in style_lexicon_data.LIVE_ACTION_STYLE_IDS
+        else ()
+    )
+    assert prompt_contradiction_lexicon.defaults()["prohibition_ignore_substrings"] == expected
+    assert prompt_contradiction_lexicon.current()["prohibition_ignore_substrings"] == expected

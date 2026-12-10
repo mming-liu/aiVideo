@@ -61,7 +61,9 @@ def test_defaults_are_complete():
     doc = lexmod.defaults()
     assert doc["schema"] == lexmod.SCHEMA
     for key in lexmod.LIST_KEYS:
-        assert isinstance(doc[key], tuple) and doc[key], key
+        assert isinstance(doc[key], tuple), key
+        if key not in getattr(lexmod, "ALLOW_EMPTY_LIST_KEYS", ()):
+            assert doc[key], key
     assert doc["prohibition_mode"] in ("explicit", "enumerate")
 
 

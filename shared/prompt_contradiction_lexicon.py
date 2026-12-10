@@ -54,7 +54,10 @@ import json
 import os
 from pathlib import Path
 
-from shared.style_lexicon_data import LIVE_ACTION_EXEMPT_SUBSTRINGS
+from shared.style_lexicon_data import (
+    LIVE_ACTION_EXEMPT_SUBSTRINGS,
+    LIVE_ACTION_STYLE_IDS,
+)
 
 SCHEMA = "prompt_contradiction_lexicon.v1"
 OVERLAY_SCHEMA = "prompt_contradiction_lexicon.overlay.v1"
@@ -130,6 +133,7 @@ DEFAULTS: dict = {
 
 #: 覆盖文件里允许出现的 `add` / `set` 键。
 LIST_KEYS = tuple(k for k, v in DEFAULTS.items() if isinstance(v, tuple))
+ALLOW_EMPTY_LIST_KEYS = ("prohibition_ignore_substrings",)
 SCALAR_KEYS = tuple(k for k, v in DEFAULTS.items()
                     if isinstance(v, (str, int)) and not isinstance(v, bool)
                     and k not in ("schema", "version"))
@@ -178,7 +182,7 @@ def _merge(base: dict, overlay: dict) -> dict:
 def _validate(doc: dict) -> None:
     for key in LIST_KEYS:
         value = doc.get(key)
-        if not isinstance(value, tuple) or not value:
+        if not isinstance(value, tuple) or (not value and key not in ALLOW_EMPTY_LIST_KEYS):
             raise LexiconError("%s 必须是非空字符串列表" % key)
         for item in value:
             if not isinstance(item, str) or not item.strip():
@@ -196,9 +200,19 @@ def _validate(doc: dict) -> None:
             raise LexiconError("%s 必须是正整数" % key)
 
 
+def _default_prohibition_ignore_substrings() -> tuple:
+    from shared.style_prefix import style_profile
+
+    if style_profile().name in LIVE_ACTION_STYLE_IDS:
+        return LIVE_ACTION_EXEMPT_SUBSTRINGS
+    return ()
+
+
 def defaults() -> dict:
     """返回默认词表（深拷贝，调用方可安全修改）."""
-    return _merge(DEFAULTS, {})
+    base = dict(DEFAULTS)
+    base["prohibition_ignore_substrings"] = _default_prohibition_ignore_substrings()
+    return _merge(base, {})
 
 
 def load(overlay_path: str | os.PathLike | None = None) -> dict:
@@ -232,9 +246,12 @@ def _stamp(path: Path) -> tuple:
 
 
 def current() -> dict:
-    """进程内当前生效的词表（按 `PROMPT_CONTRA_LEXICON` 与环境文件 mtime 缓存）."""
+    """进程内当前生效的词表（按 `PROMPT_CONTRA_LEXICON`、覆盖文件 mtime 与画风缓存）."""
+    from shared.style_prefix import style_profile
+
+    style_name = style_profile().name
     path = os.getenv(ENV_VAR, "").strip()
-    key = ("", 0, 0) if not path else ("p",) + _stamp(Path(path)) + (path,)
+    key = (style_name, "", 0, 0) if not path else (style_name, "p") + _stamp(Path(path)) + (path,)
     hit = _CACHE.get(key)
     if hit is None:
         hit = load(path or None)
