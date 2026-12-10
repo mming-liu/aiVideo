@@ -391,6 +391,29 @@ def _scoped_asset_identifiers(script: dict, units: list[dict]) -> dict:
     return {"scenes": scene_ids, "props": prop_ids, "characters": char_ids}
 
 
+def _asset_scope_for_run(script_path: Path, only_indices) -> dict:
+    """本次运行允许触发的资产范围（与 --plan-only 同一口径）.
+
+    WP2b（2026-12-10）：真实入口的 `gen_scene_assets(only_identifiers=None)` 会遍历
+    **整库**全部场景（含其它章节/其它画风待迁移条目）。2026-12-10 14:49 全量跑
+    因此重画了 27 张与本片无关的场景视图，挤占帧预算（计划 scene_assets=0、
+    实发 27）。这里始终按**本次脚本实际引用的场景/道具**收窄，使真实资产生成
+    与 --plan-only 预测同源；镜头子集（--shots）仍按其单元收窄。
+    """
+    from shared.vimax_bridge import _units_for_indices
+
+    with open(script_path, "r", encoding="utf-8") as fh:
+        script = json.load(fh)
+    if only_indices is None:
+        units: list[dict] = []
+        if isinstance(script.get("hook"), dict):
+            units.append(script["hook"])
+        units.extend(s for s in (script.get("shots") or []) if isinstance(s, dict))
+    else:
+        units = _units_for_indices(script, only_indices)
+    return _scoped_asset_identifiers(script, units)
+
+
 class _ConsoleLogger:
     """--plan-only 专用：只打印、不落盘（对 chapter 目录 0 文件改动）."""
 
@@ -1229,13 +1252,9 @@ def main(ctx=None):
     # 资产图是横屏参考，独立于竖屏帧；在帧生成前跑，保证 r2v 参考图就绪
     try:
         from step02a_frame_gen.asset_gen import gen_all_assets
-        from shared.vimax_bridge import _units_for_indices
-        _scoped_assets = None
-        if only_indices is not None:
-            with open(script_path, "r", encoding="utf-8") as _sf_assets:
-                _script_assets = json.load(_sf_assets)
-            _scoped_assets = _scoped_asset_identifiers(
-                _script_assets, _units_for_indices(_script_assets, only_indices))
+        # WP2b：资产范围始终按本次脚本实际引用的场景/道具收窄（含全章运行），
+        # 与 --plan-only 同源；避免把整库其它章节/其它画风待迁移视图一并重画。
+        _scoped_assets = _asset_scope_for_run(script_path, only_indices)
         asset_result = asyncio.run(gen_all_assets(force=args.force,
                                                   concurrency=args.concurrency,
                                                   only_identifiers=_scoped_assets))
