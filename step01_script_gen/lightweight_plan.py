@@ -7,7 +7,7 @@
 
 生成前只做三类确定性校验，全部复用既有统一验收链（`outline.plan_acceptance_problems`）：
 ① 结构与引用可解析；② 声音正文逐字出自原文；③ 总发声预算与单条发言可播。
-**不调用** `delta.v1` 修订协议、不调用计划层 LLM `content_verification`，也不伪造核验记录：
+**不调用**计划层 LLM `content_verification`，也不伪造核验记录：
 计划带 `planning_acceptance_version=lightweight_plan.v1` 与 `lightweight_plan` 身份块，
 验收链据此**只**免除"必须有核验记录"这一条；承载、逐字、预算、`plan_refs`、事件与对白门
 照常生效（缺承载字段不会让这些门失效——承载缺失本身就是验收问题）。

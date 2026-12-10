@@ -21,7 +21,6 @@ import pytest
 
 from shared import presentation_contract as pc
 from shared.narration_voice import narration_role
-from step01_script_gen import outline as o
 
 
 def _view(facts, units):
@@ -80,7 +79,7 @@ def _base(sample) -> dict:
 
 def _response(base: dict, view: dict) -> dict:
     return {"schema": pc.REVISION_SCHEMA,
-            "rule_version": o.PLAN_VIEW_RULE_VERSION,
+            "rule_version": "test.v1",
             "base_plan_hash": pc.view_digest(base),
             "fact_basis_hash": pc.fact_basis_digest(base),
             "view": view}
@@ -88,7 +87,7 @@ def _response(base: dict, view: dict) -> dict:
 
 def _apply(base: dict, view: dict):
     return pc.apply_editable_view(base, _response(base, view),
-                                  expected_rule_version=o.PLAN_VIEW_RULE_VERSION)
+                                  expected_rule_version="test.v1")
 
 
 def _codes(probs) -> list:
@@ -141,121 +140,37 @@ def test_revision_request_freezes_default_narrators_too(name):
     frozen = req["frozen_voice_roles"]
     assert set(frozen) == {u["uid"] for u in view["narration_units"]}, frozen
     assert frozen[view["narration_units"][0]["uid"]] == "narrator", frozen
-    # 增量请求与完整视图请求同源：集合不许在两套协议里各自演化
-    assert pc.delta_request(view)["frozen_voice_roles"] == frozen
 
 
 # ---------------------------------------------------------------------------
 # ③ 合法路径：声源不变 / 等价表示
 # ---------------------------------------------------------------------------
-
-
+def test_revision_may_state_the_equivalent_explicit_narrator():
+    """缺席（narrator）改写成显式 `narrator` 是**等价表示**，不是换声源."""
+    base = _base(_SAMPLE_A)
+    uid = base["narration_units"][0]["uid"]
+    cand = copy.deepcopy(base)
+    _unit(cand, uid)["voice_role"] = "narrator"
+    view, probs, outcome = _apply(base, cand)
+    assert outcome["kind"] == "applied", (outcome, _codes(probs))
+    assert narration_role(_unit(view, uid)) == "narrator"
 
 
 # ---------------------------------------------------------------------------
 # ④ 反例：缺省声源被悄悄改掉
 # ---------------------------------------------------------------------------
-
-
-
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# ⑤ 增量入口同一条守卫
-# ---------------------------------------------------------------------------
-def _delta(base: dict, units: list) -> dict:
-    return {"schema": pc.DELTA_SCHEMA,
-            "rule_version": pc.DELTA_RULE_VERSION,
-            "base_plan_hash": pc.view_digest(base),
-            "fact_basis_hash": pc.fact_basis_digest(base),
-            "upsert": {"narration_units": units}}
-
-
-def test_delta_cannot_revoice_a_default_narration():
+def test_revision_cannot_revoice_a_default_narration():
+    """缺省旁白被改成显式角色 ⇒ `view_voice_role_changed` 拒收."""
     base = _base(_SAMPLE_A)
     uid = base["narration_units"][0]["uid"]
-    unit = copy.deepcopy(_unit(base, uid))
-    unit["voice_role"] = "阿禾"
-    view, probs, result = pc.apply_delta_view(base, _delta(base, [unit]))
-    assert view is None and result["kind"] == "illegal", result
+    cand = copy.deepcopy(base)
+    _unit(cand, uid)["voice_role"] = "阿禾"
+    view, probs, outcome = _apply(base, cand)
+    assert view is None and outcome["kind"] == "illegal", outcome
     assert "view_voice_role_changed" in _codes(probs), _codes(probs)
 
 
-def test_delta_may_state_the_equivalent_explicit_narrator():
-    base = _base(_SAMPLE_A)
-    uid = base["narration_units"][0]["uid"]
-    unit = copy.deepcopy(_unit(base, uid))
-    unit["voice_role"] = "narrator"
-    view, probs, result = pc.apply_delta_view(base, _delta(base, [unit]))
-    assert result["kind"] == "applied", (result, _codes(probs))
-    assert narration_role(_unit(view, uid)) == "narrator"
 
-
-
-def _reclass_to_dialogue(base: dict, uid: str, *, voice_role=None) -> dict:
-    """把一条旁白改挂成**同文本**的对白（既有「旁白→对白」重分类的形状）."""
-    cand = copy.deepcopy(base)
-    old = _unit(cand, uid)
-    cand["narration_units"] = [u for u in cand["narration_units"] if u.get("uid") != uid]
-    unit = {"uid": "new:d1", "text": old["text"], "source": {}}
-    if voice_role is not None:
-        unit["voice_role"] = voice_role
-    cand["dialogue_units"] = [unit]
-    for beat in cand["beats"]:
-        if (beat.get("voice_ref") or {}).get("uid") == uid:
-            beat["voice_ref"] = {"kind": pc.KIND_DIALOGUE, "uid": "new:d1"}
-    for binding in cand["fact_bindings"]:
-        binding["carriers"] = [
-            {"kind": pc.KIND_DIALOGUE, "uid": "new:d1"}
-            if (c.get("uid") == uid and c.get("kind") == pc.KIND_NARRATION) else c
-            for c in binding["carriers"]]
-    return cand
-
-
-
-
-
-# ---------------------------------------------------------------------------
-# ⑥ 撤下一条旁白是合法修法（2026-11-05，run 20261105T224857-15972 的根因）
-# ---------------------------------------------------------------------------
-def _remove_narration(base: dict, uid: str, *, rebind_to_visual: bool = True) -> dict:
-    """删掉一条旁白；同时把它的节拍与事实承载改成画面（或故意不闭合）."""
-    cand = copy.deepcopy(base)
-    cand["narration_units"] = [u for u in cand["narration_units"] if u.get("uid") != uid]
-    for beat in cand["beats"]:
-        if (beat.get("voice_ref") or {}).get("uid") == uid:
-            beat["voice_ref"] = None
-            if rebind_to_visual:
-                for binding in cand["fact_bindings"]:
-                    if any(c.get("uid") == uid and c.get("kind") == pc.KIND_NARRATION
-                           for c in (binding.get("carriers") or [])):
-                        binding["carriers"] = [{"kind": pc.KIND_VISUAL, "uid": beat["uid"]}]
-    return cand
-
-
-
-
-def test_delta_entry_allows_removing_a_narration_too():
-    """两条入口同一条守卫：增量里 `delete.narration_units` 同样是合法修法."""
-    base = _base(_SAMPLE_A)
-    uid = base["narration_units"][0]["uid"]
-    cand = _remove_narration(base, uid)
-    beat = [b for b in cand["beats"] if b["uid"] == "b01"][0]
-    delta = {"schema": pc.DELTA_SCHEMA,
-             "rule_version": pc.DELTA_RULE_VERSION,
-             "base_plan_hash": pc.view_digest(base),
-             "fact_basis_hash": pc.fact_basis_digest(base),
-             "upsert": {"beats": [copy.deepcopy(beat)]},
-             "delete": {"narration_units": [uid]},
-             "order": {"narration_units": [u["uid"] for u in cand["narration_units"]]},
-             "fact_bindings": [{"fact_uid": "f01",
-                                "carriers": [{"kind": pc.KIND_VISUAL, "uid": "b01"}]}]}
-    view, probs, result = pc.apply_delta_view(base, delta)
-    assert result["kind"] == "applied", (result, _codes(probs))
-    assert uid not in [u["uid"] for u in view["narration_units"]]
 
 
 
