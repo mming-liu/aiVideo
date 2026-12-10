@@ -2652,28 +2652,6 @@ def value_brief(value, limit: int = 40) -> str:
 
 
 
-def normalize_entity_identity(entity, key: str) -> dict:
-    """实体 → **只保留标准身份键**的副本（别名同值时才接受）.
-
-    复核 2026-10-06（第七轮）②：按 `uid` 直读与卡片 `card_id` 别名两条读法分叉——已有
-    卡片同时给 `card_id="c05"` 与 `uid="c99"` 时会被**重新编号**成 `c01`。
-    规范化在这里收口：查找到、替换、映射都用规范化后的对象。
-    """
-    _out = dict(entity)
-    _idk, _alias = ENTITY_CONTRACT[key][0], ENTITY_ID_ALIAS[key]
-    if not str(_out.get(_idk) or "") and str(_out.get(_alias) or ""):
-        _out[_idk] = str(_out[_alias])
-    _out.pop(_alias, None)
-    if _idk != "uid":
-        _out.pop("uid", None)
-    return _out
-
-
-def entity_identity(entity, key: str) -> str:
-    """实体 → 身份（**规范化后**的唯一读法；别名同值时才算数）."""
-    return str(normalize_entity_identity(entity, key).get(ENTITY_CONTRACT[key][0]) or "")
-
-
 def scope_violations(base_view: dict, candidate_view: dict, scope) -> list:
     """**本轮编辑范围**的实际差异检查（声明之外的改动一律违规）.
 
