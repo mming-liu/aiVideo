@@ -477,3 +477,179 @@ def test_main_normalizes_before_the_speech_gate_in_source_order():
     # 拆分工具会把模块别名还原（`_mrt.CHAPTER_DIR` → `CHAPTER_DIR`），只锚定调用前缀
     gate = src.index("_speech_gate(script, pre_extracted_outline,")
     assert fill < gate and norm < gate
+
+
+# ---------------------------------------------------------------------------
+# 7. WP3（2026-12-10）：Step01 质量门的**同镜一致性硬门**（speech_layout_sync）
+#
+# `_speech_gate()` 只在候选层拦 reject 级发声结构问题；提交点的确定性质量门
+# （`collect_structured_issues`）此前没有「出镜名单 / 窗口文本 / 字幕 vs 旁白」
+# 这三类判据。本节只经**真实质量门收集器**验证新判据已注册进正式门，不直接调私有
+# 检测函数；样本沿用本文件的匿名构造器（甲/乙、自造台词），不依赖任何现场产物。
+# ---------------------------------------------------------------------------
+_WP3_SPEECH_CODE = "speech_speaker_not_on_screen"
+_WP3_MOUTH_CODE = "mouth_block_actor_not_on_screen"
+_WP3_TEXT_CODE = "speech_window_text_not_in_shot_text"
+_WP3_SUBTITLE_CODE = "subtitle_narration_mismatch"
+_WP3_CONFLICT_CODE = "speech_mouth_conflict"
+
+
+def _quality_issues(script):
+    from step01_script_gen.quality_issues import collect_structured_issues
+
+    issues, checker_failed, _ = collect_structured_issues(
+        script, set(), set(), checklist_runner=lambda _script: {"results": {}})
+    assert checker_failed is False
+    return issues
+
+
+def _code_issues(script, code):
+    return [issue for issue in _quality_issues(script) if issue.code == code]
+
+
+def _layout(*names):
+    """出镜名单夹具：ff 列出在场角色，lf/kfs 为空."""
+    return {"ff": [{"name": name, "on_screen": True} for name in names],
+            "lf": [], "kfs": []}
+
+
+def test_wp3_speaker_claimed_in_frame_but_absent_from_roster_is_hard():
+    """正例：窗口声明说话人在画内，但本镜出镜名单没有他 → hard + 成对目标."""
+    shot = make_shot(blocks=[])
+    shot["frame_layouts"] = _layout("乙")
+    issues = _code_issues(make_script(shot=shot), _WP3_SPEECH_CODE)
+    assert len(issues) == 1, [i.code for i in _quality_issues(make_script(shot=shot))]
+    issue = issues[0]
+    assert issue.severity == "hard"
+    assert issue.shot_id == 5 and issue.entity_id == "甲"
+    assert issue.field_path == "speech.windows"
+    assert issue.repair_targets == [{"shot_id": "5", "field_path": "speech.windows"}]
+    assert issue.repairable is True
+
+
+def test_wp3_declared_offscreen_voice_over_is_not_judged():
+    """反例：结构已声明画外（off_screen / out_of_frame）→ 不对出镜名单判错."""
+    shot = make_shot(
+        blocks=[],
+        windows=[make_window(speaker=se.SPEAKER_OFF_SCREEN,
+                             mouth=se.MOUTH_OUT_OF_FRAME, sync=se.SYNC_NONE)])
+    shot["frame_layouts"] = _layout("乙")
+    assert _code_issues(make_script(shot=shot), _WP3_SPEECH_CODE) == []
+
+
+def test_wp3_mouth_block_actor_absent_from_roster_is_hard():
+    """正例：占嘴区间 actor 不在出镜名单（占嘴声明对画面内的人才成立）→ hard."""
+    shot = make_shot(
+        blocks=[{"actor": "甲", "start_sec": 0.0, "end_sec": 2.0, "reason": "饮水"}],
+        windows=[make_window(speaker=se.SPEAKER_OFF_SCREEN,
+                             mouth=se.MOUTH_OUT_OF_FRAME, sync=se.SYNC_NONE)])
+    shot["frame_layouts"] = _layout("乙")
+    issues = _code_issues(make_script(shot=shot), _WP3_MOUTH_CODE)
+    assert len(issues) == 1
+    issue = issues[0]
+    assert issue.severity == "hard" and issue.entity_id == "甲"
+    assert issue.field_path == "speech.mouth_blocks"
+    assert issue.repair_targets == [{"shot_id": "5",
+                                     "field_path": "speech.mouth_blocks"}]
+
+
+def test_wp3_mouth_block_actor_on_roster_is_clean():
+    """反例：占嘴 actor 在出镜名单里 → 不报."""
+    shot = make_shot(
+        blocks=[{"actor": "甲", "start_sec": 0.0, "end_sec": 2.0, "reason": "饮水"}],
+        windows=[make_window(speaker=se.SPEAKER_OFF_SCREEN,
+                             mouth=se.MOUTH_OUT_OF_FRAME, sync=se.SYNC_NONE)])
+    shot["frame_layouts"] = _layout("甲")
+    assert _code_issues(make_script(shot=shot), _WP3_MOUTH_CODE) == []
+
+
+def test_wp3_window_text_missing_from_shot_text_is_hard():
+    """正例：窗口播出文本不在本镜 narration_segment/subtitle → hard（Step03 读不到）."""
+    shot = make_shot(segment="乙道：别走。", blocks=[])
+    shot["frame_layouts"] = _layout("甲")
+    issues = _code_issues(make_script(shot=shot), _WP3_TEXT_CODE)
+    assert len(issues) == 1
+    issue = issues[0]
+    assert issue.severity == "hard"
+    assert issue.field_path == "narration_segment"
+    assert issue.repair_targets == [{"shot_id": "5",
+                                     "field_path": "narration_segment"}]
+
+
+def test_wp3_window_text_carried_by_fidelity_key_is_clean():
+    """反例：正文只差排版标点（「桥、已修好」）仍算承载——复用保真键，不做模糊匹配."""
+    shot = make_shot(segment="甲道：桥、已修好", blocks=[])
+    shot["frame_layouts"] = _layout("甲")
+    assert _code_issues(make_script(shot=shot), _WP3_TEXT_CODE) == []
+
+
+def test_wp3_subtitle_narration_mismatch_is_hard():
+    """正例：subtitle 非空且与 narration_segment 不一致 → hard + 两侧目标."""
+    shot = make_shot(segment="甲道：桥已修好", blocks=[])
+    shot["subtitle"] = "甲道：桥已修好啦。"
+    shot["frame_layouts"] = _layout("甲")
+    issues = _code_issues(make_script(shot=shot), _WP3_SUBTITLE_CODE)
+    assert len(issues) == 1
+    issue = issues[0]
+    assert issue.severity == "hard" and issue.field_path == "subtitle"
+    assert {tuple(sorted(t.items())) for t in issue.repair_targets} == {
+        (("field_path", "subtitle"), ("shot_id", "5")),
+        (("field_path", "narration_segment"), ("shot_id", "5")),
+    }
+
+
+def test_wp3_equal_subtitle_and_narration_is_clean():
+    """反例：subtitle 与 narration_segment 逐字一致（或 subtitle 留空）→ 不报."""
+    shot = make_shot(segment="甲道：桥已修好", blocks=[])
+    shot["subtitle"] = "甲道：桥已修好"
+    shot["frame_layouts"] = _layout("甲")
+    assert _code_issues(make_script(shot=shot), _WP3_SUBTITLE_CODE) == []
+
+
+def test_wp3_mouth_conflict_is_projected_as_visual_risk_with_location():
+    """正例：占嘴区间与开口区间重叠 → 质量门 visual_risk（判据复用 speech_execution）."""
+    shot = make_shot(
+        blocks=[{"actor": "甲", "start_sec": 4.0, "end_sec": 5.0, "reason": "饮酒"}])
+    shot["frame_layouts"] = _layout("甲")
+    issues = _code_issues(make_script(shot=shot), _WP3_CONFLICT_CODE)
+    assert len(issues) == 1, [i.code for i in _quality_issues(make_script(shot=shot))]
+    issue = issues[0]
+    assert issue.severity == "visual_risk"
+    assert issue.shot_id == 5 and issue.entity_id == "甲"
+    assert "voice_ref=D1" in issue.evidence
+    assert issue.repairable is True
+    assert {t["field_path"] for t in issue.repair_targets} == {
+        "speech.windows", "speech.mouth_blocks"}
+
+
+def test_wp3_no_mouth_conflict_when_intervals_do_not_overlap():
+    """反例：占嘴区间在开口区间之前（先…再…）→ 不报."""
+    shot = make_shot(
+        blocks=[{"actor": "甲", "start_sec": 0.0, "end_sec": 2.0, "reason": "饮水"}])
+    shot["frame_layouts"] = _layout("甲")
+    assert _code_issues(make_script(shot=shot), _WP3_CONFLICT_CODE) == []
+
+
+def test_wp3_legacy_script_without_contract_produces_no_findings():
+    """反例：旧稿（计划与镜头都没有 speech 契约）→ 全部新判据静默，保持兼容."""
+    plan = make_plan()
+    plan.pop("speech")
+    shot = make_shot(segment="乙道：别走。")
+    shot.pop("speech")
+    script = {"chapter_outline": plan, "characters": [{"identifier": "甲"}],
+              "shots": [shot]}
+    codes = {issue.code for issue in _quality_issues(script)}
+    assert codes.isdisjoint({
+        _WP3_SPEECH_CODE, _WP3_MOUTH_CODE, _WP3_TEXT_CODE,
+        _WP3_SUBTITLE_CODE, _WP3_CONFLICT_CODE}), codes
+
+
+def test_wp3_consistent_sample_produces_no_new_blocking_codes():
+    """反例：完全自洽的样本（说话人出镜、正文承载窗口文本）→ 新判据全静默."""
+    shot = make_shot(segment="甲道：桥已修好", blocks=[])
+    shot["subtitle"] = "甲道：桥已修好"
+    shot["frame_layouts"] = _layout("甲")
+    codes = {issue.code for issue in _quality_issues(make_script(shot=shot))}
+    assert codes.isdisjoint({
+        _WP3_SPEECH_CODE, _WP3_MOUTH_CODE, _WP3_TEXT_CODE,
+        _WP3_SUBTITLE_CODE, _WP3_CONFLICT_CODE}), codes
