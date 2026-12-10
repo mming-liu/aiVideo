@@ -696,6 +696,42 @@ def _collect_scene_asset_refs(shot: dict) -> list[str]:
             target_period = "night" if is_night else ("dusk" if is_dusk else "day")
 
         entry = sbank.get_scene(sid) or {}
+        view_probe = " ".join([
+            str(shot.get("shot_scale") or ""),
+            str(shot.get("camera_movement") or ""),
+            str(shot.get("ff_desc") or ""),
+            str(shot.get("motion_desc") or ""),
+            str(shot.get("lf_desc") or ""),
+            str(shot.get("prompt") or ""),
+        ])
+        _side_kw = (
+            "斜侧", "侧视", "侧角", "3/4", "三四视角", "侧面视角",
+            "向画左驶", "向画右驶", "朝画左", "朝画右", "沿画左", "沿画右",
+            "驶出", "沿路远去",
+        )
+        want_side = any(k in view_probe for k in _side_kw)
+        want_wide = any(k in view_probe for k in ("wide", "远景", "大远景", "全景", "超广角"))
+
+        def _pick_scene_view(wide_p, near_p, side_p):
+            if want_side and side_p and Path(side_p).exists():
+                return side_p
+            if want_wide and wide_p and Path(wide_p).exists():
+                return wide_p
+            if near_p and Path(near_p).exists():
+                return near_p
+            if wide_p and Path(wide_p).exists():
+                return wide_p
+            if side_p and Path(side_p).exists():
+                return side_p
+            return None
+
+        entry_tod = " ".join([
+            str(entry.get("time_of_day") or ""),
+            str(entry.get("color_tone") or ""),
+            str(entry.get("wide_desc") or ""),
+        ])
+        has_dusk_or_day = any(k in entry_tod for k in dusk_kw + ("白天", "晴日", "日照", "正午"))
+
         period_images = entry.get("period_images") if isinstance(entry, dict) else None
         picked = None
         if isinstance(period_images, dict) and target_period in period_images:
@@ -705,11 +741,10 @@ def _collect_scene_asset_refs(shot: dict) -> list[str]:
                 cur_style = current_video_style()
                 rec_style = normalize_video_style(p_rec.get("video_style")) if p_rec.get("video_style") else ""
                 if (not style_strict()) or (cur_style and rec_style == cur_style):
-                    p_near = p_rec.get("near")
-                    p_wide = p_rec.get("wide")
-                    picked = p_near if (p_near and Path(p_near).exists()) else (
-                        p_wide if (p_wide and Path(p_wide).exists()) else None
-                    )
+                    p_side = p_rec.get("side")
+                    if not p_side and not (is_night and has_dusk_or_day):
+                        p_side = (resolved.get("images") or {}).get("side")
+                    picked = _pick_scene_view(p_rec.get("wide"), p_rec.get("near"), p_side)
                     if picked:
                         _proxy__bridge_log(
                             f"  [bridge] 镜头{shot.get('index','?')}: 首帧参考图=分时段场景 {sid}[{target_period}] {Path(picked).name}"
@@ -718,28 +753,18 @@ def _collect_scene_asset_refs(shot: dict) -> list[str]:
 
         wide = (resolved.get("images") or {}).get("wide")
         near = (resolved.get("images") or {}).get("near")
-        if is_night:
-            entry_tod = " ".join([
-                str(entry.get("time_of_day") or ""),
-                str(entry.get("color_tone") or ""),
-                str(entry.get("wide_desc") or ""),
-            ])
-            # 若场景库条目本身是白天/黄昏或混合时段且无专用夜图，严禁把日景/黄昏图喂给深夜镜头
-            has_dusk_or_day = any(k in entry_tod for k in dusk_kw + ("白天", "晴日", "日照", "正午"))
-            if has_dusk_or_day:
-                _proxy__bridge_log(
-                    f"  [bridge] 镜头{shot.get('index','?')}: 深夜镜头跳过非夜专图场景 {sid}（防白天/黄昏图污染夜景）"
-                )
-                return []
-        if is_night and near:
-            picked = near
-        elif is_dusk and wide:
-            picked = wide
-        else:
-            picked = near or wide
+        side = (resolved.get("images") or {}).get("side")
+        if is_night and has_dusk_or_day:
+            _proxy__bridge_log(
+                f"  [bridge] 镜头{shot.get('index','?')}: 深夜镜头跳过非夜专图场景 {sid}（防白天/黄昏图污染夜景）"
+            )
+            return []
+        picked = _pick_scene_view(wide, near, side)
         if picked and Path(picked).exists():
-            _proxy__bridge_log(f"  [bridge] 镜头{shot.get('index','?')}: 首帧参考图=场景 {sid} {Path(picked).name}"
-                        f"（{'夜→near' if is_night else '昏→wide' if is_dusk else '近景兜底'}）")
+            _proxy__bridge_log(
+                f"  [bridge] 镜头{shot.get('index','?')}: 首帧参考图=场景 {sid} {Path(picked).name}"
+                f"（{'斜侧→side' if (want_side and picked == side) else ('远景→wide' if (want_wide and picked == wide) else '近景→near')}）"
+            )
             return [picked]
         return []
     except Exception as e:

@@ -892,3 +892,60 @@ def test_duration_band_inherits_from_active_chapter_dir(tmp_path, monkeypatch):
     )
     band = cfg.duration_band()
     assert band == {"min": 60.0, "max": 180.0, "target_min": 90.0, "target_max": 160.0}
+
+
+def test_collect_scene_asset_refs_routes_oblique_lateral_to_side_png(tmp_path, monkeypatch):
+    from PIL import Image
+    import shared.assets_bank as _ab
+    from shared.assets_bank import SceneAssetsBank
+    from shared.vimax_bridge_parts.contract_and_refs import _collect_scene_asset_refs
+
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    bank_dir = tmp_path / "scenes_bank"
+    sdir = bank_dir / "庄园大门"
+    sdir.mkdir(parents=True)
+    for fname in ("wide.png", "near.png", "side.png"):
+        Image.new("RGB", (64, 64), (10, 20, 60)).save(sdir / fname)
+
+    bank = SceneAssetsBank(bank_dir=bank_dir)
+    bank.register_scene({"identifier": "庄园大门", "location": "庄园大门", "time_of_day": "night", "wide_desc": "夜色大门"}, chapter_num=1)
+    bank.set_assets(
+        "庄园大门",
+        {
+            "wide": {"path": str((sdir / "wide.png").resolve())},
+            "near": {"path": str((sdir / "near.png").resolve())},
+            "side": {"path": str((sdir / "side.png").resolve())},
+        },
+        source="generated",
+        stamp_views=["wide", "near", "side"],
+    )
+    bank._data["scenes"]["庄园大门"]["period_images"] = {
+        "night": {
+            "video_style": "anime",
+            "wide": str((sdir / "wide.png").resolve()),
+            "near": str((sdir / "near.png").resolve()),
+            "side": str((sdir / "side.png").resolve()),
+        }
+    }
+    bank.save()
+
+    orig_init = _ab.SceneAssetsBank.__init__
+    monkeypatch.setattr(_ab.SceneAssetsBank, "__init__", lambda self, bank_dir=bank_dir: orig_init(self, bank_dir=bank_dir))
+
+    oblique_refs = _collect_scene_asset_refs({
+        "index": 22, "location": "庄园大门", "time_of_day": "night", "shot_scale": "wide",
+        "ff_desc": "门外斜侧3/4视角，马车朝画左前方青石路驶出",
+    })
+    assert oblique_refs and oblique_refs[0].endswith("side.png")
+
+    frontal_refs = _collect_scene_asset_refs({
+        "index": 5, "location": "庄园大门", "time_of_day": "night", "shot_scale": "medium",
+        "ff_desc": "正面大门阶前站着一人",
+    })
+    assert frontal_refs and frontal_refs[0].endswith("near.png")
+
+    wide_frontal_refs = _collect_scene_asset_refs({
+        "index": 6, "location": "庄园大门", "time_of_day": "night", "shot_scale": "wide",
+        "ff_desc": "正面大门全景",
+    })
+    assert wide_frontal_refs and wide_frontal_refs[0].endswith("wide.png")
