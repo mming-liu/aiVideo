@@ -516,7 +516,7 @@ SCALE_MICRO_WORDS = ("眼神微动", "瞳孔", "嘴角微扬", "睫毛")
 SHOT_SCALE_9x16_TEMPLATES = {
     # 只给占比与景别幅度；不写画幅比例（以实际生成请求为准），也不无条件要求载具入画：
     # 「若输入含载具或建筑」才适用，不增加输入没有的物体。
-    "wide": "【构图·远景/全景】人物占画幅高度约20%–30%；若输入含载具或建筑，完整入画、不裁切；"
+    "wide": "【构图·远景/全景】若人物入画，约占画幅高度20%–30%；若输入含载具或建筑，完整入画、不裁切；"
             "主体偏画面下部，保留大面积环境。",
     "medium_long": "【构图·中远景】若输入含全身或载具，完整入画；人物占画幅高度约35%–45%，"
                    "保留周边环境。",
@@ -526,11 +526,13 @@ SHOT_SCALE_9x16_TEMPLATES = {
 }
 
 
-def _bracket_label(text) -> str:
-    """文本开头 `[标签]` 的标签文字；没有则空串。"""
+def _leading_bracket_labels(text) -> list[str]:
+    """扫描文本开头连续的所有 `[标签]` 文字列表；没有则空列表."""
     import re
-    m = re.match(r"^\s*\[([^\]\n]{1,8})\]", str(text or ""))
-    return m.group(1).strip() if m else ""
+    m = re.match(r"^(?:\s*\[[^\]\n]+\])+", str(text or ""))
+    if not m:
+        return []
+    return [lbl.strip() for lbl in re.findall(r"\[([^\]\n]+)\]", m.group(0)) if lbl.strip()]
 
 
 def explicit_shot_scale(shot: dict) -> Optional[str]:
@@ -551,9 +553,9 @@ def resolve_shot_scale(shot: dict) -> str:
         return explicit
     if isinstance(shot, dict):
         for field in ("prompt", "visual_desc"):
-            label = _bracket_label(shot.get(field))
-            if label in SHOT_SCALE_LABELS:
-                return SHOT_SCALE_LABELS[label]
+            for label in _leading_bracket_labels(shot.get(field)):
+                if label in SHOT_SCALE_LABELS:
+                    return SHOT_SCALE_LABELS[label]
     return "medium"
 
 
@@ -611,9 +613,21 @@ def scale_plan_issues(shots) -> list[dict]:
     return out
 
 
-def shot_scale_template_block(shot: dict) -> str:
-    """SC3：显式 shot_scale 的镜头返回 9:16 构图锚点；其余返回空串（保护历史哈希）。"""
+def shot_scale_template_block(
+    shot: dict,
+    *,
+    frame_kind: str | None = None,
+    kf_index: int | None = None,
+) -> str:
+    """SC3：显式 shot_scale 的镜头返回 9:16 构图锚点；空镜帧不注入人物/载具占幅模板."""
     scale = explicit_shot_scale(shot)
     if not scale:
         return ""
+    if frame_kind is not None and isinstance(shot, dict):
+        fk = {"first_frame": "ff", "last_frame": "lf", "keyframe": "keyframe"}.get(
+            frame_kind, frame_kind
+        )
+        entries = get_frame_spec(shot, fk, kf_index)
+        if entries is not None and not any(is_on_screen(e) for e in entries):
+            return ""
     return SHOT_SCALE_9x16_TEMPLATES.get(scale, "")

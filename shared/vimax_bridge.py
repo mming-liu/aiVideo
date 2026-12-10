@@ -772,7 +772,11 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
     elif for_frame == "关键帧" and kf_index is not None:
         _roster = _frame_spec_roster(shot, "keyframe", kf_index)
         _closeup = _frame_spec_closeup(shot, "keyframe", kf_index)
-    _do_crop = (not return_buckets) if apply_head_crop is None else bool(apply_head_crop)
+    from shared.frame_spec import resolve_shot_scale as _resolve_shot_scale
+    if apply_head_crop is None:
+        _do_crop = (not return_buckets) and (_resolve_shot_scale(shot) != "wide")
+    else:
+        _do_crop = bool(apply_head_crop)
     portrait_details = _collect_portrait_refs_for_shot(
         shot, characters, limit=max(2, limit - 1), frame_desc=frame_desc,
         roster=_roster, return_details=True, closeup=_closeup,
@@ -2582,9 +2586,10 @@ def _inject_frame_spec_and_closeup(desc: str, shot: dict, characters: list | Non
         directive = _closeup_directive(shot, frame_kind, kf_index)
         if directive:
             text = f"{text.rstrip('。')}。{directive}"
-    # SC3：只对显式 shot_scale 的镜头注入 9:16 构图锚点（历史镜头不变，哈希不失效）
+    # SC3：只对显式 shot_scale 的镜头注入 9:16 构图锚点（历史镜头不变，哈希不失效）；
+    # 空镜帧（frame_layouts 无 on_screen=True 角色）不注入占幅模板。
     from shared.frame_spec import shot_scale_template_block
-    block = shot_scale_template_block(shot)
+    block = shot_scale_template_block(shot, frame_kind=frame_kind, kf_index=kf_index)
     if block and block not in text:
         text = f"{text.rstrip('。')}。{block}"
     return text

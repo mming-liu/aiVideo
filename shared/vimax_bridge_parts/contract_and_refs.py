@@ -1414,13 +1414,8 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
         clauses = []
         seen_kinds: set[str] = set()
         _non_wide_boat = False
-        _shot_scale_text = " ".join(filter(None, [
-            str(shot.get("shot_scale") or ""),
-            str(shot.get("prompt") or ""),
-            str(shot.get("ff_desc") or ""),
-            str(shot.get("lf_desc") or ""),
-        ]))
-        _is_wide_shot = any(k in _shot_scale_text for k in ("远景", "大远景", "超广角"))
+        from shared.frame_spec import resolve_shot_scale
+        _is_wide_shot = (resolve_shot_scale(shot) == "wide")
         _has_large_obj = False
         for n in bound:
             obj = objs[n]

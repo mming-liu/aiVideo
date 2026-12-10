@@ -961,3 +961,77 @@ def test_collect_scene_asset_refs_routes_oblique_lateral_to_side_png(tmp_path, m
         "ff_desc": "正面大门全景",
     })
     assert wide_frontal_refs and wide_frontal_refs[0].endswith("wide.png")
+
+
+def test_unified_shot_scale_no_contradiction_empty_frame_and_diverse_cases():
+    from shared.frame_spec import resolve_shot_scale, shot_scale_template_block
+    from shared.vimax_bridge import compose_frame_prompt
+    from shared.vimax_bridge_parts.contract_and_refs import _inject_object_size_anchor
+
+    # 1. [角色甲: 青衣][远景] 多前置标签正确解析为 wide；与显式 wide 均无“完整入画 vs 首尾出画”冲突
+    bracket_shot = {
+        "index": 1,
+        "prompt": "[角色甲: 青衣][远景] 角色甲站在院门外",
+        "ff_desc": "院门外青石路",
+        "frame_layouts": {
+            "ff": [{"name": "角色甲", "on_screen": True, "support": {"id": "sp_cart", "relation": "sitting_on"}}]
+        },
+    }
+    assert resolve_shot_scale(bracket_shot) == "wide"
+
+    sc_ctx = {
+        "contract_version": 1,
+        "scene_objects": {
+            "马车": {"category": "车", "subtype": "两轮带篷马车", "length_m": 3.5, "width_m": 1.6},
+            "小舟": {"category": "船", "subtype": "敞口木舟", "length_m": 4.5, "width_m": 1.2},
+        },
+        "spaces": [
+            {"id": "sp_cart", "scene_object": "马车"},
+            {"id": "sp_boat", "scene_object": "小舟"},
+        ],
+    }
+    wide_shot = {
+        "index": 22,
+        "shot_scale": "wide",
+        "prompt": "[远景] 斜侧3/4视角，马车在青石路上",
+        "ff_desc": "斜侧3/4视角，马车在青石路上",
+        "lf_desc": "斜侧3/4视角，道路空荡",
+        "frame_layouts": {
+            "ff": [{"name": "角色甲", "on_screen": True, "support": {"id": "sp_cart", "relation": "sitting_on"}}],
+            "lf": [{"name": "角色甲", "on_screen": False}],
+        },
+    }
+    ff_prompt = compose_frame_prompt(
+        wide_shot, frame_kind="first_frame", characters=[{"identifier": "角色甲"}],
+        spatial_context=sc_ctx,
+    )
+    assert "【构图·远景/全景】" in ff_prompt
+    assert "完整入画" in ff_prompt
+    assert "首尾自然延伸出 9:16 画框之外" not in ff_prompt
+
+    # 2. 空镜尾帧（on_screen=[]）不注入人物/载具占幅模板
+    lf_prompt = compose_frame_prompt(
+        wide_shot, frame_kind="last_frame", characters=[{"identifier": "角色甲"}],
+        spatial_context=sc_ctx,
+    )
+    assert "【构图·远景/全景】" not in lf_prompt
+    assert "占画幅高度" not in lf_prompt
+    assert shot_scale_template_block(wide_shot, frame_kind="last_frame") == ""
+
+    # 3a. 中景船体比例（允许首尾出画）
+    med_boat = {
+        "index": 5, "shot_scale": "medium", "ff_desc": "中景，角色甲坐船板",
+        "frame_layouts": {"ff": [{"name": "角色甲", "on_screen": True, "support": {"id": "sp_boat", "relation": "sitting_in"}}]},
+    }
+    med_out = _inject_object_size_anchor(med_boat, "中景，角色甲坐船板", spatial_context=sc_ctx, frame_id="ff")
+    assert "首尾自然延伸出 9:16 画框之外" in med_out
+
+    # 3b. 近景人物与门内门外中景对话不被强改远景
+    cu_shot = {"index": 6, "shot_scale": "close_up", "ff_desc": "近景，角色甲神情凝重"}
+    assert resolve_shot_scale(cu_shot) == "close_up"
+    door_dialogue = {
+        "index": 7, "shot_scale": "medium",
+        "ff_desc": "角色甲立于门内，角色乙站在门外台阶对话",
+        "frame_layouts": {"ff": [{"name": "角色甲", "on_screen": True}, {"name": "角色乙", "on_screen": True}]},
+    }
+    assert resolve_shot_scale(door_dialogue) == "medium"
