@@ -31,7 +31,6 @@ from shared.media_contract import (
     ENDPOINT_FADE_IN,
     ENDPOINT_FADE_OUT,
     MERGE_FPS,
-    quantize_frame_count,
 )
 from shared.subtitle_contract import SubtitleStyle, ffmpeg_subtitle_filter
 from step04_merge.timeline import (
@@ -123,8 +122,13 @@ class MediaInfo:
     duration_sec: float
     width: int
     height: int
+    #: 平均帧率（``avg_frame_rate`` 优先）——「总帧数 / 容器时长」的派生值，
+    #: 时长按一帧取整时会有 ≈f/(N-1) 的表示误差（见 :func:`fps_mismatch_message`）。
     fps: float
     has_audio: bool
+    #: 容器标称帧率（``r_frame_rate``）：CFR 下是精确有理数（24/1），用于区分
+    #: 「avg 的表示误差」与「真实 30fps / VFR」。缺省 ``None`` = 探测不到。
+    fps_nominal: float | None = None
 
 
 @dataclass(frozen=True)
@@ -220,11 +224,16 @@ def probe_media(path, *, ffprobe: str | None = None) -> MediaInfo:
     except (TypeError, ValueError):
         duration = 0.0
     fps = 0.0
+    fps_nominal = 0.0
     if video:
-        fps = _fraction(str(video.get("avg_frame_rate") or "")) or \
-            _fraction(str(video.get("r_frame_rate") or ""))
+        # 两个字段语义不同，必须分开留档：avg_frame_rate 是「帧数/时长」的派生值，
+        # 会带一帧量化的表示误差；r_frame_rate 才是容器标称帧率（见 fps_mismatch_message）。
+        fps_nominal = _fraction(str(video.get("r_frame_rate") or ""))
+        fps = _fraction(str(video.get("avg_frame_rate") or "")) or fps_nominal
     return MediaInfo(duration_sec=duration, width=int((video or {}).get("width") or 0),
-                     height=int((video or {}).get("height") or 0), fps=fps, has_audio=has_audio)
+                     height=int((video or {}).get("height") or 0), fps=fps,
+                     has_audio=has_audio,
+                     fps_nominal=(fps_nominal if fps_nominal > 0 else None))
 
 
 def ffmpeg_version(*, ffmpeg: str | None = None) -> str:
@@ -266,6 +275,53 @@ def duration_tolerance_sec(fps: int = MERGE_FPS) -> float:
     """时长判据：一视频帧 + 一 AAC 帧（编码粒度），对 24fps/44.1kHz ≈ 0.083s。"""
     return 1.0 / float(fps) + max(1.0 / float(fps),
                                   AAC_FRAME_SAMPLES / float(AUDIO_SAMPLE_RATE))
+
+
+#: 平均帧率判据的「一帧量化粒度」：``avg_frame_rate`` 是「总帧数 / 容器时长」的派生值，
+#: 容器时长按一帧取整/截断时平均值会平移 ≈ f/(N-1)。例：24fps、48 帧、2.0s 被记成
+#: 短一帧的 1.958s ⇒ avg=24.51（FFmpeg 7.1.6 输出容器报告过这类型值）。按帧数比较，
+#: 至多差 1 帧即同帧率。
+FPS_TOLERANCE_FRAMES = 1
+#: 容器标称帧率（``r_frame_rate``）严格比较的浮点吸收量：CFR 下是精确有理数（24/1），
+#: 1e-6 只吸收 rational→float 的舍入，不放宽成真实错配（24 vs 30 差 6）。
+FPS_NOMINAL_EPS = 1e-6
+
+
+def fps_mismatch_message(media: MediaInfo, expected_fps: float) -> str | None:
+    """帧率验收：通过返回 ``None``，否则返回明确的失配说明（供 verify 阶段拒收）。
+
+    只比 ``avg_frame_rate`` 的浮点值会误杀：它是「总帧数 / 容器时长」的派生值，
+    FFmpeg 7.1.6 输出容器在时长按一帧粒度取整时会报 24.51 这类近似值（请求仍是 24，
+    ``r_frame_rate`` 仍是 24/1）。判据分两层、两层都要过：
+
+    1. **容器标称帧率**（``r_frame_rate``）：真实 30fps 或 VFR（基率如 120）在这里
+       直接对不上 ⇒ 拒收；avg 的表示误差不会改变标称帧率。
+    2. **帧数量化**：只有「实测帧数与请求帧数差 ≤ 1 帧」才接受 avg 的偏差；
+       24→30 错配每秒就差 6 帧，不会被这一层当近似放行。
+
+    这不是把容差放大到掩盖错配：超过一帧量化的 avg 偏差仍拒收。
+    """
+    expected = float(expected_fps)
+    duration = float(media.duration_sec)
+    measured = float(media.fps)
+    nominal = media.fps_nominal
+    if nominal is not None and float(nominal) > 0 \
+            and abs(float(nominal) - expected) > FPS_NOMINAL_EPS:
+        return ("产物标称帧率不符: r_frame_rate=%.6g != 请求 %g"
+                "（avg_frame_rate=%.6g）" % (float(nominal), expected, measured))
+    if duration <= 0:
+        # 时长不可测时退回严格比较，不伪造容差（正常路径已在 verify_duration_unreadable 拒收）
+        if abs(measured - expected) > 0.01:
+            return "产物帧率不符: avg_frame_rate=%.6g != 请求 %g" % (measured, expected)
+        return None
+    measured_frames = int(round(measured * duration))
+    expected_frames = int(round(expected * duration))
+    if abs(measured_frames - expected_frames) > FPS_TOLERANCE_FRAMES:
+        return ("产物帧率不符: avg_frame_rate=%.6g != 请求 %g"
+                "（%.3fs 折合实测 %d 帧、期望 %d 帧，超过 %d 帧量化粒度）"
+                % (measured, expected, duration, measured_frames, expected_frames,
+                   FPS_TOLERANCE_FRAMES))
+    return None
 
 
 # ------------------------------------------------------------------ 输入列表（同源）
@@ -552,10 +608,15 @@ def compile_graph(timeline: MergeTimeline, settings: EncodeSettings, *,
         cur_v = f"[vov{j}]"
 
     tail_filters = [f for f in (subtitle_filter, trailing_filter) if f]
+    # S2-4：**输出级**帧率归一。逐输入链里的 `fps={fps}` 只保证每个输入是 CFR；
+    # xfade/concat/overlay 之后的时间戳仍可能在容器里落成 24.51 之类的派生平均帧率
+    # （FFmpeg 7.1.6）。这里在 `[outv]` 前再统一重采样一次，编码进容器的就是请求的
+    # MERGE_FPS 网格，verify 侧再用 fps_mismatch_message 的一帧量化判据验收。
+    fps_filter = f"fps={fps}"
     if tail_filters:
-        parts.append(f"{cur_v}{','.join(tail_filters)}[outv]")
+        parts.append(f"{cur_v}{','.join(tail_filters)},{fps_filter}[outv]")
     else:
-        parts.append(f"{cur_v}null[outv]")
+        parts.append(f"{cur_v}{fps_filter}[outv]")
     cur_v = "[outv]"
 
     meta = {"total_duration_sec": total,
@@ -704,9 +765,11 @@ def render(timeline: MergeTimeline, candidate_path, work_dir, *, settings: Encod
                 "verify_dimension_mismatch", "verify",
                 f"产物尺寸不符: {info.width}x{info.height} != "
                 f"{int(validated.width)}x{int(validated.height)}", exit_code=4)
-        if abs(info.fps - float(validated.fps)) > 0.01:
-            raise RenderError("verify_fps_mismatch", "verify",
-                              f"产物帧率不符: {info.fps} != {validated.fps}", exit_code=4)
+        fps_problem = fps_mismatch_message(info, float(validated.fps))
+        if fps_problem is not None:
+            raise RenderError("verify_fps_mismatch", "verify", fps_problem, exit_code=4,
+                              expected_fps=float(validated.fps),
+                              actual_fps=info.fps, nominal_fps=info.fps_nominal)
         if not info.has_audio:
             raise RenderError("verify_no_audio", "verify",
                               "产物没有音频流，拒绝标记为可发布", exit_code=4)
@@ -791,9 +854,10 @@ def get_backend(name: str = BACKEND_NAME):
 
 
 __all__ = [
-    "AUDIO_EFFECT_PRESETS", "BACKEND_NAME", "INNER_MONOLOGUE_LIGHT_V1",
-    "SCHEMA_MEDIA_DECODE_EVIDENCE", "EncodeSettings", "InputSpec", "MediaInfo",
-    "RenderError", "RenderResult", "build_decode_evidence", "build_inputs", "command_for",
-    "compile_graph", "duration_tolerance_sec", "ffmpeg_version", "get_backend", "probe_media",
+    "AUDIO_EFFECT_PRESETS", "BACKEND_NAME", "FPS_TOLERANCE_FRAMES",
+    "INNER_MONOLOGUE_LIGHT_V1", "SCHEMA_MEDIA_DECODE_EVIDENCE", "EncodeSettings",
+    "InputSpec", "MediaInfo", "RenderError", "RenderResult", "build_decode_evidence",
+    "build_inputs", "command_for", "compile_graph", "duration_tolerance_sec",
+    "ffmpeg_version", "fps_mismatch_message", "get_backend", "probe_media",
     "render", "resolve_encode_timeout", "write_decode_evidence",
 ]

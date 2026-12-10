@@ -76,11 +76,15 @@ def _frame(tmp_path: Path, index: int = 2, kind: str = "first_frame") -> Path:
 def _pass_payload(person_count: int = 1) -> dict:
     return {
         "person_count_target": person_count,
+        "person_count_breakdown": [f"位置{i + 1}：人物" for i in range(person_count)],
         "identity_match": {"pass": True, "reason": ""},
         "scale_and_space_match": {"pass": True, "reason": ""},
         "action_and_props_match": {"pass": True, "reason": ""},
         "text_watermark_clean": {"pass": True, "reason": ""},
         "anatomy_severe_defect": {"pass": True, "reason": ""},
+        "duplicate_character_clone": {"pass": True, "reason": ""},
+        "subject_edge_crop": {"pass": True, "reason": ""},
+        "body_overlap_trample": {"pass": True, "reason": ""},
     }
 
 
@@ -215,6 +219,9 @@ def test_compare_v2_uses_one_vlm_call_while_legacy_uses_three(tmp_path, monkeypa
     ("action_and_props_match", "应持桨却双手空着，动作与规格不符"),
     ("text_watermark_clean", "天空出现非剧情书法标题"),
     ("anatomy_severe_defect", "手臂结构明显错乱融合"),
+    ("duplicate_character_clone", "车篷上方出现第二个同装束同脸男子"),
+    ("subject_edge_crop", "马头被画面左边缘切断"),
+    ("body_overlap_trample", "站立者双脚踩在仰卧者白袍与双腿上"),
 ])
 def test_compare_v2_failed_check_maps_to_critical_issue(tmp_path, monkeypatch, field, reason):
     _set_compare_mode(monkeypatch)
@@ -230,11 +237,16 @@ def test_compare_v2_failed_check_maps_to_critical_issue(tmp_path, monkeypatch, f
     critical = [i for i in res.issues if i.severity == "critical"]
     assert critical, res.issues
     assert any(field in i.description and reason in i.description for i in critical)
+    # WP1-2：3 类硬拦截故障进 hard tier（可一票拒收，不被 apply_issue_policy 降级）
+    if field in ("duplicate_character_clone", "subject_edge_crop", "body_overlap_trample"):
+        assert all(i.category == field for i in critical if field in i.description)
+        from shared.image_qc_parts.qc_policy import apply_issue_policy, has_hard_critical
+        assert has_hard_critical(apply_issue_policy(res.issues)) is True
     assert not _sheet_leftovers()
 
 
 def test_compare_v2_person_count_mismatch_is_critical(tmp_path, monkeypatch):
-    """人数断言由代码确定性比对（期望 1 人，模型报告 4 人 → critical extra_person）。"""
+    """人数断言由代码确定性比对（期望 1 人，模型清点 4 人 → critical extra_person）。"""
     _set_compare_mode(monkeypatch)
     monkeypatch.setattr(iq, "_opencode_vision_chat",
                         lambda path, prompt: _pass_json(person_count=4))
@@ -246,6 +258,40 @@ def test_compare_v2_person_count_mismatch_is_critical(tmp_path, monkeypatch):
     counts = [i for i in res.issues if i.category == "extra_person"]
     assert counts and counts[0].severity == "critical"
     assert "4" in counts[0].description and "1" in counts[0].description
+
+
+def test_compare_v2_person_count_is_strict_by_default(tmp_path, monkeypatch):
+    """WP1-2：compare_v2 人数默认容差 0——多报 1 人（同角色分身场景）也必须 REJECT.
+
+    历史环境 QC_PERSON_TOLERANCE=1 曾让「期望 1 人 / 实清点 2 人」通过；
+    compare_v2 改用独立容差（默认 0），不允许分身被容差吞掉。
+    """
+    _set_compare_mode(monkeypatch)
+    monkeypatch.setenv("QC_COMPARE_PERSON_TOLERANCE", "0")
+    payload = _pass_payload(person_count=2)
+    monkeypatch.setattr(iq, "_opencode_vision_chat",
+                        lambda path, prompt: json.dumps(payload, ensure_ascii=False))
+    frame = _frame(tmp_path)
+    res = iq.maybe_qc_sync(frame, _shot(), "first_frame", _chars())
+
+    assert res.ok is True
+    assert res.has_hallucination is True
+    assert any(i.category == "extra_person" for i in res.issues), res.issues
+
+
+@pytest.mark.parametrize("mutate,expect_error", [
+    (lambda p: p.pop("person_count_breakdown"), "person_count_breakdown"),
+    (lambda p: p.__setitem__("person_count_breakdown", []), "清点与总数不一致"),
+    (lambda p: p.__setitem__("person_count_breakdown", ["a", ""]), "person_count_breakdown"),
+])
+def test_compare_v2_requires_person_enumeration(monkeypatch, mutate, expect_error):
+    """WP1-2：没有逐人列举（或列举条数与总数不符）→ 解析失败，绝不 clean_pass."""
+    payload = _pass_payload(person_count=1)
+    mutate(payload)
+    res = iq.parse_compare_v2_verdict(
+        json.dumps(payload, ensure_ascii=False), expected_count=1)
+    assert res.ok is False
+    assert expect_error in (res.error or ""), res.error
 
 
 def test_compare_v2_clean_pass_has_no_issues(tmp_path, monkeypatch):
@@ -722,6 +768,17 @@ def test_compare_v2_prompt_includes_plaque_exemption_and_scale_style_guards():
     assert "船只缩水成单人澡盆" in prompt
     assert "无马孤立或悬空车架" in prompt
     assert "3D 写实与 2D 卡通画风跳变" in prompt
+    # WP1-2：必须显式要求逐人清点（含车篷上方/远景/半身遮挡/分身）+ 3 类新故障项
+    for marker in ("person_count_breakdown", "分身", "车篷", "远景",
+                   "duplicate_character_clone", "subject_edge_crop",
+                   "body_overlap_trample", "踩"):
+        assert marker in prompt, marker
+    # WP2b（2026-12-10 补充工单第 3 项）：比例/落脚/串物三类独立判据 + needs_review 协议
+    for marker in ("vehicle_scale_shrunk", "support_surface_mismatch",
+                   "unspecified_prop_visible", "1.5 倍肩宽", "不是硬线",
+                   "斜视", "遮挡", "局部出画", "单人舟", "vehicle_hull",
+                   "needs_review", "confidence"):
+        assert marker in prompt, marker
 
 
 def test_compare_v2_forbid_all_omits_conservative_plaque_exemption():

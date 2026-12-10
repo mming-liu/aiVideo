@@ -76,7 +76,8 @@ def _run_tail_entry(tmp_path, monkeypatch, fx, limit=3, closeup=False):
 
     async def fake_lf(image_adapter, _shots_dir, shot_, force,
                       script_mtime=None, reference_paths=None, max_retries=1,
-                      empty_scene=False, characters=None, *, spatial_context=None):
+                      empty_scene=False, characters=None, *, spatial_context=None,
+                      generate_reference_paths=None):
         captured["refs"] = list(reference_paths or [])
         return str(shot_dir / "last_frame.png")
 

@@ -492,8 +492,11 @@ def strip_polluted_char_anchor_block(desc: str) -> str:
 # 景别（SC1–SC3）：显式 shot_scale、向后兼容解析、实体相容校验、9:16 构图模板
 # ---------------------------------------------------------------------------
 # 历史脚本没有 shot_scale 字段：解析只读 prompt / visual_desc 头部的 [景别] 标签，
-# 都没有时默认 medium。解析结果只用于校验与 QC 豁免；**模板注入只对显式写了
-# shot_scale 的镜头生效**——否则历史镜头的提示词会变，帧哈希失效、全章重出图。
+# 都没有时默认 medium。解析结果用于校验、QC 豁免与构图模板注入；**模板注入对
+# 显式字段与帧头标签是同一套规则**（WP2b 2026-12-10：旧 [中景] 稿与显式
+# shot_scale 不得出现两套载具构图判断）。没有任何景别证据（无字段、无标签）的
+# 镜头虽然解析为默认 medium，但不注入模板——默认值不是镜头事实，注入会让
+# 无标签历史稿的提示词变更、帧哈希失效（全章重出图）。
 
 SHOT_SCALES = ("wide", "medium_long", "medium", "close_up", "extreme_close_up")
 
@@ -512,15 +515,28 @@ SCALE_ENTITY_WORDS = ("船", "舟", "马", "车", "全身", "仰卧", "躺", "�
 #: 仅微表情词（远景镜里只有这些而无环境主体时给 warning）
 SCALE_MICRO_WORDS = ("眼神微动", "瞳孔", "嘴角微扬", "睫毛")
 
-#: SC3：9:16 竖屏构图锚点（只在显式 shot_scale 时注入）
+#: SC3：9:16 竖屏构图锚点（显式字段与帧头 [景别] 标签同源注入）
+#: 构图/承载共用一套规则（WP2b 2026-12-10）：
+#:   - 载具沿长轴自然出画：中景/中远景只拍局部，不为塞入全轮廓而缩小载具或人物；
+#:   - 「人与载具完整入画」只属于 wide（确实要交代整船整车时才用远景并拉小人物）；
+#:   - 脚有支撑由承载关系/脚部落点表达，与「全入画」解耦（不把整体入画当支撑前提）；
+#:   - 载具句用条件措辞（若本帧含…），无载具的室内中景不因此断言载具存在。
 SHOT_SCALE_9x16_TEMPLATES = {
     # 只给占比与景别幅度；不写画幅比例（以实际生成请求为准），也不无条件要求载具入画：
     # 「若输入含载具或建筑」才适用，不增加输入没有的物体。
-    "wide": "【构图·远景/全景】若人物入画，约占画幅高度20%–30%；若输入含载具或建筑，完整入画、不裁切；"
-            "主体偏画面下部，保留大面积环境。",
-    "medium_long": "【构图·中远景】若输入含全身或载具，完整入画；人物占画幅高度约35%–45%，"
-                   "保留周边环境。",
-    "medium": "【构图·中景】腰部以上占画幅约50%–60%，清晰交代手持道具与交互。",
+    "wide": "【构图·远景/全景】只有远景才交代整船整车：若人物入画，约占画幅高度20%–30%；"
+            "若输入含载具或建筑，完整入画、不裁切"
+            "（拉车马匹的马头与马身、车篷/车厢、船体与船桨等任何部位不得被画框边缘切断）；"
+            "大远景下载具整体占画幅高度不超过约25%，保留道路/水面纵深；"
+            "主体偏画面下部，保留大面积环境；脚有支撑仍以承载关系与脚部落点为准。",
+    "medium_long": "【构图·中远景】人物占画幅高度约35%–45%，保留周边环境；"
+                   "若本帧含船/车等载具：拍载具可见局部与人物关系，船体/车身沿长轴自然出画，"
+                   "不得为塞入全轮廓而缩小载具或人物，载具整体入画留给远景。",
+    "medium": "【构图·中景】腰部以上占画幅约50%–60%，清晰交代手持道具与交互；"
+              "若本帧含船/车等载具：只拍局部船舷与有余量的甲板/车板，"
+              "船体/车身沿长轴自然出画，不得为塞入全轮廓而缩小载具或人物，"
+              "人物动作落在承载面近缘（手扣船舷/车沿、脚踩甲板/车板），不挤到载具中央舱底；"
+              "脚有支撑以承载关系与脚部落点为准，不以人或载具整体入画为前提。",
     "close_up": "【构图·特写】胸肩以上人脸或局部手部/道具占画幅约65%–80%，浅景深。",
     "extreme_close_up": "【构图·大特写】局部细节占画幅约80%以上，浅景深。",
 }
@@ -543,10 +559,12 @@ def explicit_shot_scale(shot: dict) -> Optional[str]:
     return raw if isinstance(raw, str) and raw in SHOT_SCALES else None
 
 
-def resolve_shot_scale(shot: dict) -> str:
-    """确定性景别解析（向后兼容）：显式字段 → prompt 头 → visual_desc 头 → medium。
+def shot_scale_evidence(shot: dict) -> Optional[str]:
+    """有来源的景别解析（显式字段 → prompt 头 → visual_desc 头）；无证据返回 None.
 
-    不改写旧文件；非法 shot_scale 视同缺失（由 shot_scale_problems 报出）。
+    与 :func:`resolve_shot_scale` 的唯一差别：不返回默认 ``medium``。
+    「没有任何声明」不是镜头事实——构图模板注入只认有证据的来源（WP2b），
+    否则无标签历史稿会被默认值改提示词、帧哈希失效（全章重出图）。
     """
     explicit = explicit_shot_scale(shot)
     if explicit:
@@ -556,7 +574,15 @@ def resolve_shot_scale(shot: dict) -> str:
             for label in _leading_bracket_labels(shot.get(field)):
                 if label in SHOT_SCALE_LABELS:
                     return SHOT_SCALE_LABELS[label]
-    return "medium"
+    return None
+
+
+def resolve_shot_scale(shot: dict) -> str:
+    """确定性景别解析（向后兼容）：显式字段 → prompt 头 → visual_desc 头 → medium。
+
+    不改写旧文件；非法 shot_scale 视同缺失（由 shot_scale_problems 报出）。
+    """
+    return shot_scale_evidence(shot) or "medium"
 
 
 def shot_scale_problems(shot: dict) -> list[dict]:
@@ -619,8 +645,14 @@ def shot_scale_template_block(
     frame_kind: str | None = None,
     kf_index: int | None = None,
 ) -> str:
-    """SC3：显式 shot_scale 的镜头返回 9:16 构图锚点；空镜帧不注入人物/载具占幅模板."""
-    scale = explicit_shot_scale(shot)
+    """SC3 景别构图锚点：显式 shot_scale 与帧头 [景别] 标签返回同一套模板.
+
+    - 来源走 :func:`shot_scale_evidence`：显式字段、prompt 头标签、visual_desc
+      头标签三者同权（旧 [中景] 稿与显式 medium 不再两套规则）；无任何证据
+      （默认 medium）不注入，避免无标签历史稿全章变更。
+    - 空镜帧（frame_layouts 本帧无 on_screen=True 角色）不注入人物/载具占幅模板。
+    """
+    scale = shot_scale_evidence(shot)
     if not scale:
         return ""
     if frame_kind is not None and isinstance(shot, dict):

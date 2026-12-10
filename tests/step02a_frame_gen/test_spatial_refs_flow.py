@@ -139,7 +139,8 @@ def test_unrequested_frame_with_missing_required_reference_does_not_block(monkey
     seen = {}
 
     async def fake_ff(image_adapter, _d, s, force, script_mtime=None, reference_paths=None,
-                      max_retries=1, empty_scene=False, characters=None, *, spatial_context=None):
+                      max_retries=1, empty_scene=False, characters=None, *, spatial_context=None,
+                      generate_reference_paths=None):
         seen["ff"] = list(reference_paths or [])
         return str(shots_dir / "3" / "first_frame.png")
 

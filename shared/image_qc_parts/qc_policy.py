@@ -47,6 +47,19 @@ HARD_GATE_CATEGORIES = frozenset({
     # 独立类别才能穿过出口 apply_issue_policy（原来复用 body_deformity 会被降级，
     # 开关等于死配置）。
     "severe_physical_defect",
+    # WP1-2（2026-12-10）：compare_v2 新增 3 类硬拦截视觉故障——同角色分身、
+    # 主要主体被画框裁切、站立角色踩踏躺卧角色。S22_ff/ S16_lf 实测这些缺陷
+    # 存在时 QC 仍给 clean_pass，故直接进 hard tier（critical 可一票拒收）。
+    "duplicate_character_clone",
+    "subject_edge_crop",
+    "body_overlap_trample",
+    # WP2b（2026-12-10 补充工单第 3 项）：载具严重缩水（证据门槛化硬项）、
+    # 脚/身体未落在指定承载面、本帧未允许的盘/炉等「容量举例物件」显著入画。
+    # 三者由 compare_v2 在**证据充分**时才写 critical；证据不足改走
+    # qc_needs_review（见 PENDING_REVIEW_STATUS），不会落到本映射的降级分支。
+    "vehicle_scale_shrunk",
+    "support_surface_mismatch",
+    "unspecified_prop_visible",
 })
 
 #: 明确只作诊断（只记录、不删帧）的类别。
@@ -68,6 +81,29 @@ VIDEO_HARD_ITEMS = frozenset({
     "prop_vehicle_morph",
     "text_watermark",
 })
+
+#: WP2b（2026-12-10 补充工单第 3 项）：证据不足的「待复核」状态。
+#: sidecar（contract_and_sidecar.QC_NEEDS_REVIEW_STATUS 与本值同值）、账本
+#: （_resolve_ledger_qc_verdict → "pending_review"）、发布门（只认 qc_passed）
+#: 三处共用同一语义：**不是通过**（发布门必须拦）、**也不是 critical 拒收**
+#: （生产删帧/自动重抽只由 critical 驱动，needs_review 不得触发）。
+PENDING_REVIEW_STATUS = "qc_needs_review"
+
+#: 发布门唯一放行状态：只有 qc_passed 允许进入正式产物（fail-closed）。
+#: 既有发布门（`shared/quality_gate.py`、`step02a_frame_gen/verify_acceptance.py`、
+#: `step02a_frame_gen/image_prompt_quality.py`）都按 `status == "qc_passed"` 判定，
+#: pending_review / qc_needs_review / qc_stale 等一律被拦截。
+PUBLISH_PASS_STATUSES = frozenset({"qc_passed"})
+
+
+def publish_admits_status(status) -> bool:
+    """发布门是否放行该 QC 状态（needs_review/未知状态一律拒绝）."""
+    return str(status or "").strip() in PUBLISH_PASS_STATUSES
+
+
+def is_pending_review_status(status) -> bool:
+    """该 QC 状态是否为待人工复核（证据不足，不放行也不自动重抽）."""
+    return str(status or "").strip() == PENDING_REVIEW_STATUS
 
 
 def tier_of_category(category: str) -> str:

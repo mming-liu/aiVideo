@@ -687,11 +687,16 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
                                  kf_index: int | None = None,
                                  apply_head_crop: bool | None = None,
                                  create_head_crop: bool = True,
-                                 spatial_context: dict | None = None):
+                                 spatial_context: dict | None = None,
+                                 include_scale_anchor: bool = True):
     """为 step02a 首帧/尾帧/关键帧图生图收集参考图（场景 → 角色 → 道具）.
 
     for_frame: "首帧"/"尾帧"/"关键帧"；当 for_frame=="关键帧" 且传入 kf_index 时，
     按该关键帧自己的 frame_layouts.kfs[kf_index] 判定特写门控、出镜名单与描述。
+
+    include_scale_anchor：是否挂载本组「人-载具比例母帧」（WP2）。调用方用
+    **不含母帧**的基础集算缓存身份/计划状态、用**含母帧**的集合发请求，避免
+    已验收帧因母帧增删被误判过期（母帧只是生成期引导，不改变帧的语义合同）。
     """
     empty_scene = is_empty_scene(shot, characters or [])
     _fdesc = None
@@ -746,6 +751,32 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
                      else (f"kf{kf_index}" if kf_index is not None else None))
     space_refs = _collect_space_object_refs(shot, spatial_context=spatial_context,
                                             frame_id=_ref_frame_id)
+    # WP2：组内人-载具比例母帧（scale_anchor）——同组已有 QC 通过的实景基准帧时，
+    # 用它替代无人的白底载具道具图，给模型「人相对载具应占多大」的比例依据。
+    # 空镜在函数前半段已提前返回，不会走到这里（人物不会被母帧引回画面）。
+    # include_scale_anchor=False 时不挂载（基础集用于缓存身份/计划状态）。
+    _scale_anchor_used = ""
+    if include_scale_anchor:
+        try:
+            from shared.scale_anchor import (anchor_ref_for_shot, space_kinds_of,
+                                             is_frame_usable)
+            _anchor = anchor_ref_for_shot(shot)
+            if _anchor and is_frame_usable(Path(_anchor)):
+                _kinds = space_kinds_of(shot)
+                _kept: list[str] = []
+                for _p in space_refs:
+                    _ps = str(_p).replace("\\", "/")
+                    if "/props_bank/" in _ps and any(k and k in _ps for k in _kinds):
+                        continue  # 同载具白底道具图让位给实景母帧（省槽位）
+                    _kept.append(_p)
+                space_refs = [_anchor] + [p for p in _kept if p != _anchor]
+                _scale_anchor_used = _anchor
+                _bridge_log(
+                    f"  [bridge] 镜头{shot.get('index', '?')} {for_frame}: "
+                    f"参考图=组内人-载具比例母帧 {Path(_anchor).parent.parent.name}"
+                    f"/{Path(_anchor).parent.name}/{Path(_anchor).name}")
+        except Exception:
+            _scale_anchor_used = ""
     if for_frame == "首帧":
         frame_desc = shot.get("ff_desc", "") or ""
     elif for_frame == "尾帧":
@@ -774,7 +805,20 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
         _closeup = _frame_spec_closeup(shot, "keyframe", kf_index)
     from shared.frame_spec import resolve_shot_scale as _resolve_shot_scale
     if apply_head_crop is None:
-        _do_crop = (not return_buckets) and (_resolve_shot_scale(shot) != "wide")
+        # WP2-5：远景/全景且含载具的帧，改用**头肩裁剪**人物参考——全身站姿参考
+        # 会把模型拉去照搬「站满画面」的占幅，实测出同角色分身/车马占幅失控。
+        # 环境类参考仍由场景资产图承担，不靠人物参考给构图。
+        _wide = _resolve_shot_scale(shot) == "wide"
+        _wide_vehicle = False
+        if _wide:
+            try:
+                from shared.scale_anchor import space_kinds_of as _space_kinds
+                _wide_vehicle = bool(_space_kinds(shot))
+            except Exception:
+                _wide_vehicle = False
+        _wide_fullbody_ref = os.getenv("STEP02A_WIDE_FULLBODY_REF", "0").strip() == "1"
+        _do_crop = ((not return_buckets)
+                    and (not _wide or (_wide_vehicle and not _wide_fullbody_ref)))
     else:
         _do_crop = bool(apply_head_crop)
     portrait_details = _collect_portrait_refs_for_shot(
@@ -2025,7 +2069,8 @@ def _extract_char_layout(
                     f"{_sname}位于{_ref}{('的' + _ssurf) if _ssurf else ''}")
             block += ("。⚠️ 承载关系：" + "；".join(_support_parts)
                       + "（各自双脚/坐姿与衣摆底端均处于对应承载面边界内侧，"
-                        "不落入承载面外侧）")
+                        "不落入承载面外侧；脚有支撑以承载面接触为准，"
+                        "不要求人物或载具整体入画）")
         # 关键帧补水面浪花（动作状态锚定，仅关键帧）
         if water_state:
             if ("破水" in scan or "刺" in scan or "浪花" in scan or "出水" in scan) \
@@ -2048,6 +2093,70 @@ def _extract_char_layout(
 # ============================================================================
 
 
+
+
+#: WP1-2：道具「绑定态」动词——道具已嵌入/附着于角色身体或载具，不存在
+#: 「单独摆放」的自由度。与「放在/搁在/摆在」（独立置放）刻意区分。
+_PROP_BINDING_VERBS = (
+    "插着", "插在", "插进", "扎在", "扎进", "嵌入", "没入", "留在", "留于",
+    "系在", "系于", "挂在", "挂于", "戴在", "别在", "绑在", "绑于",
+    "压在", "盖在", "裹着", "裹在", "缝在", "钉在", "顶在", "卡在",
+)
+#: 绑定态锚点：身体部位（复用 _BODY_POSITION_WORDS）或载具/承载面。
+_PROP_BINDING_ANCHORS = tuple(_BODY_POSITION_WORDS) + (
+    "船板", "甲板", "船梢", "船头", "船舷", "车辕", "车厢", "门板", "伤口", "伤处",
+)
+
+
+def _prop_binding_target(pid: str, hit_pos: int, hit_term: str,
+                         scan: str, characters: list | None = None) -> str:
+    """道具在本帧是否已「绑定」（嵌入/附着）——返回绑定说明，空串=未绑定.
+
+    WP1-2（2026-12-10）根因：`S16_lf` 的帧描述写「心口插着短刃」，道具锚定却
+    追加「短刃单独摆放」，同帧既要刀留胸口又要刀平放甲板，模型只能二选一
+    （实测画成刀在船板/人踩踏）。绑定态由文本证据判定：道具前后 16 字窗口内
+    同时出现绑定动词与身体/载具锚点，且两者间距足够近（≤10 字，排除跨句）；
+    锚点前最近的角色名并入归属（「短刃已固定在杨旭心口」）。
+    """
+    if not pid or not hit_term:
+        return ""
+    pre = scan[max(0, hit_pos - 16):hit_pos]
+    post = scan[hit_pos + len(hit_term):hit_pos + len(hit_term) + 16]
+    window = pre + post
+    for verb in _PROP_BINDING_VERBS:
+        vi = window.find(verb)
+        while vi >= 0:
+            for anchor in _PROP_BINDING_ANCHORS:
+                ai = window.find(anchor)
+                while ai >= 0:
+                    gap = abs(ai - vi) - len(anchor)
+                    if gap <= 10:
+                        if anchor in ("伤口", "伤处"):
+                            target = "伤者" + anchor
+                        else:
+                            # 锚点前最近的角色名并入归属（本镜内匹配，非硬编码人名）
+                            _name = ""
+                            _best_dist = 999
+                            for _c in (characters or []):
+                                _ident = str((_c or {}).get("identifier") or "").strip()
+                                if not _ident:
+                                    continue
+                                _ni = window.rfind(_ident, 0, ai)
+                                if _ni >= 0 and (ai - _ni) < _best_dist:
+                                    _best_dist = ai - _ni
+                                    _name = _ident
+                            target = (_name + anchor) if _name else anchor
+                        _is_blade = any(ch in pid for ch in ("刀", "匕", "剑", "刃"))
+                        _depth = (
+                            "；刃身没入伤处、仅刀柄/护手外露，不得大半露在体外"
+                            if _is_blade and any(a in _BODY_POSITION_WORDS
+                                                 for a in (anchor,))
+                            else "")
+                        return (f"{pid}已固定在{target}（嵌入/附着状态，"
+                                f"禁止单独平放于地面或甲板{_depth}）")
+                    ai = window.find(anchor, ai + 1)
+            vi = window.find(verb, vi + 1)
+    return ""
 
 
 def _extract_prop_layout(
@@ -2097,9 +2206,28 @@ def _extract_prop_layout(
                     _name = str(_ent.get("name") or "").strip()
                     if not _name:
                         continue
-                    for _prop in ((_ent.get("current") or {}).get("props") or []):
+                    _cur = _ent.get("current") if isinstance(_ent.get("current"), dict) else {}
+                    # S11_lf 根因（WP1）：角色已仰卧/中刃/昏迷（惰性态）时，结构
+                    # 合同仍写「手持钓杆」——失能角色不可能继续持物，模型被逼出
+                    # 「半坐起仍持钓竿」。惰性态角色持有的道具不再写成手持；
+                    # 若该道具已绑定（插/没入身体），改写成绑定说明。
+                    _inert = any(
+                        str(w) in (str(_cur.get("pose") or "")
+                                   + " ".join(str(x) for x in (_cur.get("states") or [])))
+                        for w in _INERT_STATE_WORDS)
+                    for _prop in (_cur.get("props") or []):
                         _prop = str(_prop).strip()
                         if not _prop:
+                            continue
+                        _hit = scan.find(_prop)
+                        _bind = (_prop_binding_target(_prop, _hit, _prop, scan, characters)
+                                 if _hit >= 0 else "")
+                        if _inert:
+                            if _bind:
+                                _layout_parts.append(_bind)
+                            continue
+                        if _bind:
+                            _layout_parts.append(_bind)
                             continue
                         _hand = ""
                         _pp = -1
@@ -2273,9 +2401,21 @@ def _extract_prop_layout(
             if (i > 0 and sep(gap_prev)) or (i < len(sorted_hits) - 1 and sep(gap_next)):
                 in_list = True
             if in_list:
-                # 清单中的无方位道具：明确"单独摆放"而非伪精确方位
-                parts.append(f"{pid}单独摆放")
+                # WP1-2：清单中的道具若已嵌入/附着（插在胸口、系于腰间等），
+                # 不得再写「单独摆放」——那与「刀留伤口」直接互斥。
+                _bind = _prop_binding_target(pid, hit_pos, hit_term, scan, characters)
+                if _bind:
+                    parts.append(_bind)
+                else:
+                    # 清单中的无方位道具：明确"单独摆放"而非伪精确方位
+                    parts.append(f"{pid}单独摆放")
             else:
+                # WP1-2：孤立无方位但已绑定（如仅有「心口插着短刃」一处描述）
+                # 同样按绑定态输出，不走角色兜底「X手持Y」。
+                _bind = _prop_binding_target(pid, hit_pos, hit_term, scan, characters)
+                if _bind:
+                    parts.append(_bind)
+                    continue
                 # 孤立无方位道具 → 找角色名兜底（"杨旭…钓杆"）
                 pre_win = scan[max(0, hit_pos - 12):hit_pos]
                 role = next((c.get("identifier", "") for c in (characters or [])
@@ -2586,7 +2726,8 @@ def _inject_frame_spec_and_closeup(desc: str, shot: dict, characters: list | Non
         directive = _closeup_directive(shot, frame_kind, kf_index)
         if directive:
             text = f"{text.rstrip('。')}。{directive}"
-    # SC3：只对显式 shot_scale 的镜头注入 9:16 构图锚点（历史镜头不变，哈希不失效）；
+    # SC3：显式 shot_scale 与帧头 [景别] 标签注入同一套 9:16 构图锚点（WP2b：
+    # 旧 [中景] 等标签不再旁路载具构图规则；无景别证据的历史镜头仍不注入）；
     # 空镜帧（frame_layouts 无 on_screen=True 角色）不注入占幅模板。
     from shared.frame_spec import shot_scale_template_block
     block = shot_scale_template_block(shot, frame_kind=frame_kind, kf_index=kf_index)
@@ -2883,6 +3024,7 @@ async def _gen_first_frame_async(
     characters: list | None = None,
     *,
     spatial_context: dict | None = None,
+    generate_reference_paths: list | None = None,
 ):
     """为镜头生成 first_frame.png，prompt 用 ff_desc.
 
@@ -2891,6 +3033,8 @@ async def _gen_first_frame_async(
     保持一致，防止首帧凭空长出人物后被 image-to-video 固化成片头画面）.
     characters: 用于动作镜头判定——动作镜头改用 NO_LAYOUT 锁图（解除"场景
     布局不变"），否则动作描述被锁图压制、人物画不全（code-audit 2026-08-07）.
+    generate_reference_paths: 实际发请求用的参考图（WP2：可含组内比例母帧）；
+    `reference_paths` 仍是不含母帧的基础集，用于缓存哈希/计划一致性。
     """
     idx = shot["index"]
     shot_dir = shots_dir / str(idx)
@@ -2962,7 +3106,10 @@ async def _gen_first_frame_async(
     # （实测多镜头 prompt 在 attempt=2 时比 attempt=1 长 25-40%）。现在
     # **只算一次** ff_desc_full 与 gen_kwargs，重试画的是同一份 prompt。
     # QC 复检、矛盾门、哈希、doodle 配置都基于这份不变 prompt 派生。
-    refs = reference_paths if reference_paths else []
+    # WP2：母帧只作生成期引导，不进缓存身份（哈希用基础集 reference_paths）；
+    # 实际发请求/快照/账本记录使用含母帧的 generate_reference_paths。
+    refs = (list(generate_reference_paths) if generate_reference_paths
+            else (reference_paths if reference_paths else []))
     is_action = _is_action_shot(shot, characters)  # 循环不变量
     # 动作镜头：解除"场景布局不变"锁（普通镜头不传 → 适配器默认完整锁）。
     # 注意不能传 None——适配器 kwargs.get("lock_prompt", DEFAULT) 会把 "None，" 拼进 prompt。
@@ -3100,6 +3247,7 @@ async def _gen_first_frame_async(
             _df_cls, _qc_verdict, _qc_detail = _resolve_ledger_qc_verdict(
                 ff_path, shot, "first_frame", characters,
                 qc_critical=qc_critical, qc_last=_qc_last,
+                empty_scene=empty_scene,
              spatial_context=spatial_context,
 )
             if _df_cls == FAILURE_QC_DISPUTE:
@@ -3135,6 +3283,7 @@ async def _gen_first_frame_async(
                     _, _rep_v, _rep_d = _resolve_ledger_qc_verdict(
                         ff_path, shot, "first_frame", characters,
                         qc_critical=False, qc_last=shot.get("_qc_last"),
+                            empty_scene=empty_scene,
                      spatial_context=spatial_context,
 )
                     from shared.image_qc import frame_identity as _fi
@@ -3207,11 +3356,13 @@ async def _gen_last_frame_async(
     characters: list | None = None,
     *,
     spatial_context: dict | None = None,
+    generate_reference_paths: list | None = None,
 ):
     """为 medium/large 变幅镜头生成 last_frame.png，prompt 用 lf_desc.
 
     生成后自动校验文件大小；不达标时自动重试.
     empty_scene=True 时与首帧一致，显式禁止人物出现.
+    generate_reference_paths 语义同首帧（WP2：母帧只作生成期引导）。
     """
     idx = shot["index"]
     shot_dir = shots_dir / str(idx)
@@ -3290,7 +3441,10 @@ async def _gen_last_frame_async(
             _bridge_log(f"  [LF-SKIP] shot{idx} 尾帧 prompt 矛盾，软跳过（不阻塞整批）: {e}")
             return None
 
-    refs = reference_paths if reference_paths else []
+    # WP2：母帧只作生成期引导，不进缓存身份（哈希用基础集 reference_paths）；
+    # 实际发请求/快照/账本记录使用含母帧的 generate_reference_paths。
+    refs = (list(generate_reference_paths) if generate_reference_paths
+            else (reference_paths if reference_paths else []))
     # ---- lf prompt 组装（只算一次，重试复用） ----
     # S04：生成与 --plan-only 预检共用同一组装入口。
     lf_desc_full = compose_frame_prompt(shot, characters, "last_frame", desc=lf_desc,
@@ -3423,6 +3577,7 @@ async def _gen_last_frame_async(
             _df_cls, _qc_verdict, _qc_detail = _resolve_ledger_qc_verdict(
                 lf_path, shot, "last_frame", characters,
                 qc_critical=qc_critical, qc_last=_qc_last,
+                empty_scene=empty_scene,
              spatial_context=spatial_context,
 )
             if _df_cls == FAILURE_QC_DISPUTE:
@@ -3458,6 +3613,7 @@ async def _gen_last_frame_async(
                     _, _rep_v, _rep_d = _resolve_ledger_qc_verdict(
                         lf_path, shot, "last_frame", characters,
                         qc_critical=False, qc_last=shot.get("_qc_last"),
+                            empty_scene=empty_scene,
                      spatial_context=spatial_context,
 )
                     from shared.image_qc import frame_identity as _fi
@@ -3978,7 +4134,8 @@ async def _gen_keyframes_async(
                 _qc_last = shot.get("_qc_last")
                 _df_cls, _qc_verdict, _qc_detail = _resolve_ledger_qc_verdict(
                     kf_path, shot, "keyframe", characters,
-                    qc_critical=qc_critical, qc_last=_qc_last, kf_index=i,
+                    qc_critical=qc_critical, qc_last=_qc_last,
+                empty_scene=empty_scene, kf_index=i,
                  spatial_context=spatial_context,
 )
                 if _df_cls == FAILURE_QC_DISPUTE:
@@ -4015,7 +4172,8 @@ async def _gen_keyframes_async(
                                             characters, empty_scene, idx, kf_index=i):
                         _, _rep_v, _rep_d = _resolve_ledger_qc_verdict(
                             kf_path, shot, "keyframe", characters,
-                            qc_critical=False, qc_last=shot.get("_qc_last"), kf_index=i,
+                            qc_critical=False, qc_last=shot.get("_qc_last"),
+                            empty_scene=empty_scene, kf_index=i,
                          spatial_context=spatial_context,
 )
                         from shared.image_qc import frame_identity as _fi
@@ -4195,8 +4353,13 @@ async def gen_shot_frames(
         kf_only = None if "kf" in frames else (kf_specific or None)
 
     frame_refs_ff: list = []
+    frame_refs_ff_gen: list = []
     if want_ff:
+        # WP2：基础集（不含组内比例母帧）用于缓存哈希；含母帧集合用于发请求。
         frame_refs_ff = _collect_frame_refs_for_shot(
+            shot, characters, limit=5, for_frame="首帧", spatial_context=spatial_context,
+            include_scale_anchor=False)
+        frame_refs_ff_gen = _collect_frame_refs_for_shot(
             shot, characters, limit=5, for_frame="首帧", spatial_context=spatial_context)
     if want_ff:
         # 模式A：首帧 generation (使用 _gen_first_frame_async 的缓存逻辑)
@@ -4206,6 +4369,7 @@ async def gen_shot_frames(
             reference_paths=frame_refs_ff or None, max_retries=1,
             empty_scene=empty_scene, characters=characters,
             spatial_context=spatial_context,
+            generate_reference_paths=frame_refs_ff_gen or None,
         )
     else:
         # 模式B（或 --frames 未选 ff）：跳过首帧生成（尾帧仍生成用于本镜风格锚定）
@@ -4228,12 +4392,20 @@ async def gen_shot_frames(
         _lf = _collect_frame_refs_for_shot(
             shot, characters, limit=5, for_frame="尾帧",
             return_buckets=True, apply_head_crop=True,
+            spatial_context=spatial_context, include_scale_anchor=False)
+        _lf_gen = _collect_frame_refs_for_shot(
+            shot, characters, limit=5, for_frame="尾帧",
+            return_buckets=True, apply_head_crop=True,
             spatial_context=spatial_context)
         if _is_cross_subject_lf_cut(shot):
             _bridge_log(f"  [bridge] 镜头{idx}: 尾帧检测到跨主体/切镜，跳过 ff_path 强结构参考")
         lf_buckets = _select_lf_buckets(shot, ff_path, _lf["buckets"])
         lf_refs = fit_refs(lf_buckets, active_image_ref_limit(), shot_dir,
                            f"shot{idx}_lf", omissions=_lf.get("omissions"))
+        # WP2：缓存身份用基础集 lf_refs；实际发请求可换入含比例母帧的集合。
+        lf_buckets_gen = _select_lf_buckets(shot, ff_path, _lf_gen["buckets"])
+        lf_refs_gen = fit_refs(lf_buckets_gen, active_image_ref_limit(), shot_dir,
+                               f"shot{idx}_lf_gen", omissions=_lf_gen.get("omissions"))
         lf_path_str = await _gen_last_frame_async(
             image_adapter, shots_dir, shot,
             force=force, script_mtime=script_mtime,
@@ -4242,6 +4414,7 @@ async def gen_shot_frames(
             empty_scene=empty_scene,
             characters=characters,
             spatial_context=spatial_context,
+            generate_reference_paths=lf_refs_gen,
         )
     else:
         lf_path_str = None

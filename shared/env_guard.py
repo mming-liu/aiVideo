@@ -25,7 +25,7 @@ import math
 import os
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterable, Literal, Mapping, Optional
+from typing import Iterable, Literal, Mapping
 
 try:
     from dotenv import dotenv_values
@@ -155,6 +155,7 @@ _RULE_STAGES: dict[str, frozenset[str]] = {
     "RATIO_CONFLICT_MERGE": frozenset({"step04"}),
     "AUDIO_MODE_VOICE_CONFLICT": frozenset({"step03", "step04"}),
     "INVALID_NUMERIC_CONFIG": frozenset({"step01", "step02a", "step02b", "step03", "step04"}),
+    "EPISODE_BAND_INCONSISTENT": frozenset({"step01"}),
     "IMAGE_REFS_BELOW_MULTI": frozenset({"step02a"}),
     "STYLE_LABEL_MISMATCH": frozenset({"step01", "step02a", "step02b", "step04"}),
     "BGM_ENABLED_WITHOUT_PATH": frozenset({"step04"}),
@@ -393,6 +394,75 @@ def _check_numeric(env: Mapping[str, str]) -> list[ConfigIssue]:
     return issues
 
 
+def _check_episode_band(env: Mapping[str, str]) -> list[ConfigIssue]:
+    """EPISODE_BAND_INCONSISTENT：动态分集带必须与 DURATION_* 时长合同单源一致.
+
+    WP3-4c：动态分集只是同一份时长合同下的分章方式，不允许发明第二套带。
+    规则（默认值派生与排序判据都复用 `shared.config`，不在这里写第二份默认）：
+      - 未显式配置的 `EPISODE_MIN_SEC` / `EPISODE_HARD_MAX_SEC` 分别跟随当前生效的
+        `DURATION_MIN_SEC` / `DURATION_MAX_SEC`；`EPISODE_TARGET_COMFORT_SEC` 为
+        150s 首选舒适值夹进 `[DURATION_MIN_SEC, DURATION_MAX_SEC]`；
+      - 显式 `EPISODE_*` 必须是合法正数（`EPISODE_MAX_COUNT` 为正整数）；
+      - `EPISODE_HARD_MAX_SEC <= DURATION_MAX_SEC`；
+      - `DURATION_MIN_SEC <= EPISODE_MIN_SEC <= EPISODE_TARGET_COMFORT_SEC
+        <= EPISODE_HARD_MAX_SEC`。
+
+    DURATION_* 自身非法时直接跳过（根因由 INVALID_NUMERIC_CONFIG 报告，避免叠加噪音）。
+    """
+    from shared.config import (DURATION_MAX_SEC, DURATION_MIN_SEC,
+                               episode_band_defaults, episode_band_problems)
+
+    def _effective_positive(key: str, default: float) -> float | None:
+        present, value = _read_number(env, key)
+        if not present:
+            return float(default)
+        if value is None or value <= 0:
+            return None
+        return value
+
+    duration_min = _effective_positive("DURATION_MIN_SEC", DURATION_MIN_SEC)
+    duration_max = _effective_positive("DURATION_MAX_SEC", DURATION_MAX_SEC)
+    if duration_min is None or duration_max is None or duration_min > duration_max:
+        return []
+
+    defaults = episode_band_defaults(duration_min, duration_max)
+    issues: list[ConfigIssue] = []
+    values: dict[str, float] = {}
+    for key, default in (
+            ("EPISODE_MIN_SEC", defaults["min_sec"]),
+            ("EPISODE_TARGET_COMFORT_SEC", defaults["target_comfort_sec"]),
+            ("EPISODE_HARD_MAX_SEC", defaults["hard_max_sec"])):
+        present, raw_value = _read_number(env, key)
+        if not present:
+            values[key] = float(default)
+            continue
+        if raw_value is None or raw_value <= 0:
+            issues.append(ConfigIssue(
+                "error", "EPISODE_BAND_INCONSISTENT", (key,),
+                f"{key}={env.get(key)!r} 不是合法的正数秒：分集带无法与 DURATION_* 对齐",
+                "改成正数秒，或删除该行使用 DURATION_* 派生默认值"))
+            values[key] = float(default)
+            continue
+        values[key] = raw_value
+
+    present, count = _read_number(env, "EPISODE_MAX_COUNT")
+    if present and (count is None or count <= 0 or count != int(count)):
+        issues.append(ConfigIssue(
+            "error", "EPISODE_BAND_INCONSISTENT", ("EPISODE_MAX_COUNT",),
+            f"EPISODE_MAX_COUNT={env.get('EPISODE_MAX_COUNT')!r} 必须是正整数",
+            "改成正整数，或删除该行使用代码默认值 4"))
+
+    for keys, message in episode_band_problems(
+            values["EPISODE_MIN_SEC"], values["EPISODE_TARGET_COMFORT_SEC"],
+            values["EPISODE_HARD_MAX_SEC"],
+            duration_min=duration_min, duration_max=duration_max):
+        issues.append(ConfigIssue(
+            "error", "EPISODE_BAND_INCONSISTENT", keys, message,
+            "改用 DURATION_* 派生默认值（EPISODE_MIN/HARD 分别跟随 "
+            "DURATION_MIN/MAX），或同步调整 DURATION_* 时长合同"))
+    return issues
+
+
 def _check_image_refs(env: Mapping[str, str]) -> list[ConfigIssue]:
     """IMAGE_REFS_BELOW_MULTI：显式参考图上限把 IMAGE_MULTI_REF 压扁."""
     present_cap, cap = _read_number(env, "IMAGE_MAX_REFS")
@@ -541,6 +611,7 @@ _CHECKS = (
     _check_merge_ratio,
     _check_audio_mode,
     _check_numeric,
+    _check_episode_band,
     _check_image_refs,
     _check_style,
     _check_bgm,

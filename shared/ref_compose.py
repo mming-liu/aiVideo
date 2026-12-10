@@ -344,6 +344,15 @@ def describe_ref(path: str, *, consumer_kind: str = "") -> str:
     """
     if not path:
         return ""
+    # WP2：本组人-载具比例母帧有专属说明（优先于通用「帧锚点」文案——
+    # 它跨镜使用，不能写「同镜首帧」，否则模型会当成同镜构图沿用）。
+    try:
+        from shared.scale_anchor import describe_if_anchor
+        _anchor_label = describe_if_anchor(path)
+        if _anchor_label:
+            return _anchor_label
+    except Exception:
+        pass
     p = str(path).replace("\\", "/")
     name = p.rsplit("/", 1)[-1]
     # 拼图表：ref_sheet_{tag}_{group}[_A+B+C].png

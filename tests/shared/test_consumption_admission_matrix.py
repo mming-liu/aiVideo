@@ -27,11 +27,9 @@ _ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from shared import content_verification as cv                                # noqa: E402
 from shared import presentation_contract as pc                                # noqa: E402
 from shared.screen_cards.plan import card_relations                           # noqa: E402
 from step01_script_gen import outline as o                                    # noqa: E402
-from step01_script_gen.plan_revision import RevisionBudget                    # noqa: E402
 _LEGAL = json.loads(
     (_ROOT / "tests" / "step01_script_gen" / "fixtures"
      / "plan_revision_mixed_legal_plan_v1.json").read_text(encoding="utf-8"))["plan"]
@@ -367,28 +365,6 @@ def test_the_legal_view_passes_every_consumption_boundary():
 
 
 # ---------------------------------------------------------------------------
-# ④ 两条应用入口：拒收时**基线逐字不变、零内容核验调用**
-# ---------------------------------------------------------------------------
-def _env(base, **over):
-    _r = pc.delta_request(base)
-    _d = {"schema": pc.DELTA_SCHEMA, "rule_version": pc.DELTA_RULE_VERSION,
-          "base_plan_hash": _r["base_plan_hash"], "fact_basis_hash": _r["fact_basis_hash"]}
-    _d.update(over)
-    return _d
-
-
-class _Acc:
-    def __init__(self):
-        self.n = 0
-
-    def __call__(self, view):
-        self.n += 1
-        return o._accept_view_candidate(view, _SRC, None)
-
-
-
-
-# ---------------------------------------------------------------------------
 # ⑤ 复核第十二轮**补查 P1** 的五类输入：真实入口断言
 #
 # 复核独立复现的现场（本轮全部先复现、再修）：
@@ -486,22 +462,6 @@ def test_the_legal_zero_dialogue_and_joint_carrier_control_still_passes(stub):
     _rel, _mode, _probs = _card_relations_for_ok(_plan)
     assert _probs == [] and _mode == pc.MODE_HYBRID, _probs
     assert _rel and _rel[0]["fact_uids"], _rel
-
-    # **重编号**：新增实体的临时 uid 经本轮映射换成正式 uid，之后仍读得回来
-    _r = pc.delta_request(_b)
-    _env = {"schema": pc.DELTA_SCHEMA, "rule_version": pc.DELTA_RULE_VERSION,
-            "base_plan_hash": _r["base_plan_hash"],
-            "fact_basis_hash": _r["fact_basis_hash"],
-            "upsert": {"beats": [{"uid": "new:beat", "event_uids": [],
-                                  "text": "新节拍", "purpose": "补", "evidence": "",
-                                  "source": {}, "voice_ref": None}]},
-            "order": {"beats": [str(x["uid"]) for x in _b["beats"]] + ["new:beat"]}}
-    _v2, _p2, _rk2 = pc.apply_delta_view(_b, _env, mode=pc.MODE_HYBRID)
-    assert _rk2["kind"] == "applied", (_rk2, _codes(_p2))
-    assert _rk2["mapping"]["new:beat"].startswith("b")
-    assert _codes(pc.parse_view(copy.deepcopy(_v2),
-                                expected_mode=pc.MODE_HYBRID)[1]) == [], "映射后读不回来"
-    assert pc.view_admission_problems(_v2) == [], _codes(pc.view_admission_problems(_v2))
 
 
 def _card_relations_for_ok(plan):

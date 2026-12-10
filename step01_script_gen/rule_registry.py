@@ -139,6 +139,62 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         convergence_mode="non_repairable",
         note="Speech segment duration exceeds shot duration; structural violation",
     ),
+    # WP3（2026-12-10）：同镜发声/出镜/播出文本一致性（检测器在
+    # `quality_issues._speech_layout_sync_issues`，只在声明 `speech_execution.v1` 时启用）。
+    # 授权面 = 检测器给出的成对目标（`speech.windows` / `speech.mouth_blocks` /
+    # `frame_layouts` 出镜条目 / 正文），因此 `llm_repair` 与检测器 `repairable=True` 一致。
+    RuleConvergenceSpec(
+        code="speech_speaker_not_on_screen",
+        severity="hard",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="spoken window declares the speaker in-frame (on_screen/mouth visible) but the "
+             "shot's frame_layouts on-screen roster has no such character; declared off-screen "
+             "voice-over is legal and not judged",
+    ),
+    RuleConvergenceSpec(
+        code="mouth_block_actor_not_on_screen",
+        severity="hard",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="speech.mouth_blocks actor is absent from the shot's frame_layouts on-screen roster "
+             "(mouth-occupation interval only constrains a visible mouth)",
+    ),
+    RuleConvergenceSpec(
+        code="speech_window_text_not_in_shot_text",
+        severity="hard",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="speech window broadcast text (text_span slice) is not carried by the shot's "
+             "narration_segment/subtitle; carrier test reuses the existing fidelity key "
+             "(voice_text_key), no fuzzy matching",
+    ),
+    RuleConvergenceSpec(
+        code="subtitle_narration_mismatch",
+        severity="hard",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="non-empty subtitle differs from narration_segment; subtitle must be the literal "
+             "projection of the broadcast text (narration->subtitle mirror is the constraint's job)",
+    ),
+    RuleConvergenceSpec(
+        code="speech_mouth_conflict",
+        severity="visual_risk",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="same-actor mouth_block overlaps a spoken window; detection single-sourced in "
+             "shared.speech_execution (reject-level), quality gate only projects the existing "
+             "records (do not re-implement the overlap test)",
+    ),
+    RuleConvergenceSpec(
+        code="motion_time_label_invalid",
+        severity="visual_risk",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="motion_desc time label reversed/zero-length/negative/unparseable "
+             "(shared.motion_segments.head_label); report only - writer keeps legacy "
+             "swap/drop tolerance",
+    ),
     RuleConvergenceSpec(
         code="gaze_state_conflict",
         severity="visual_risk",
@@ -277,10 +333,17 @@ _REGISTRY: list[RuleConvergenceSpec] = [
     ),
     RuleConvergenceSpec(
         code="action_time_out_of_range",
-        severity="advisory",
+        severity="visual_risk",
         layer="Layer2",
-        convergence_mode="advisory_only",
-        note="Motion mentions time beyond shot duration; informational",
+        convergence_mode="llm_repair",
+        # WP3（2026-12-10）口径漂移修正：检测器
+        # `quality_issues._action_time_issues` 一直返回 `severity="visual_risk"`
+        # 且 `repairable=True`（带 `motion_desc` 成对目标），注册表却标
+        # `advisory/advisory_only`——两侧矛盾会让「注册表派生视图」把已生效的
+        # 阻断误报成建议（`blocking_categories()` / `repair_priority_categories()`
+        # 与实际门禁分叉）。这里与检测器对齐：视觉风险、可交定向修复。
+        note="Motion mentions time beyond shot duration; detector returns visual_risk "
+             "(repairable via motion_desc) - registry now matches the detector",
     ),
     RuleConvergenceSpec(
         code="state_order_replay",

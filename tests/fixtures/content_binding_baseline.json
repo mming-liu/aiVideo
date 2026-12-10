@@ -35,8 +35,6 @@
     "step01_script_gen/fixtures/plan_ch1_contract_invalid_20261002.json": 142,
     "step01_script_gen/fixtures/plan_ch1_real_range_carriers.json": 96,
     "step01_script_gen/fixtures/plan_ch2_composition_20261003.json": 127,
-    "step01_script_gen/fixtures/plan_content_slots_ch1_v1.json": 239,
-    "step01_script_gen/fixtures/plan_delta_experiment_responses_v1.json": 1220,
     "step01_script_gen/fixtures/plan_revision_ch1_20261007_plan.json": 109,
     "step01_script_gen/fixtures/plan_revision_ch1_first_version_v1.json": 216,
     "step01_script_gen/fixtures/plan_revision_ch1_frozen_v1.json": 153,
@@ -87,8 +85,6 @@
     "step01_script_gen/fixtures/plan_ch1_contract_invalid_20261002.json": "契约非法的计划现场，plan 校验回归输入",
     "step01_script_gen/fixtures/plan_ch1_real_range_carriers.json": "真实区间载体计划现场，plan 回归输入",
     "step01_script_gen/fixtures/plan_ch2_composition_20261003.json": "第二章构成计划现场，plan 回归输入",
-    "step01_script_gen/fixtures/plan_content_slots_ch1_v1.json": "内容槽位计划现场，plan 回归输入",
-    "step01_script_gen/fixtures/plan_delta_experiment_responses_v1.json": "delta 实验原始响应（未解析），实验回放数据",
     "step01_script_gen/fixtures/plan_revision_ch1_20261007_plan.json": "2026-10-07 修订计划现场快照",
     "step01_script_gen/fixtures/plan_revision_ch1_first_version_v1.json": "修订首版计划的现场快照，用于对比后续修订的差异面",
     "step01_script_gen/fixtures/plan_revision_ch1_frozen_v1.json": "修订冻结版计划的现场快照，采纳前的对照基准"

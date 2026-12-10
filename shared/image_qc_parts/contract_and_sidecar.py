@@ -55,6 +55,12 @@ class QcResult:
     # frame meta；legacy 结果恒为 None，不改变旧 sidecar 语义。
     compare_inputs: list[dict] | None = None
     compare_inputs_digest: str = ""
+    # WP2b（2026-12-10 补充工单第 3 项）：证据不足 → needs_review。
+    # needs_review=True 时 write_sidecar 写 **qc_needs_review**（不是 qc_passed/
+    # clean_pass），账本投影 pending_review，发布门（要求 status=="qc_passed"）
+    # 一律拦截；因为 issues 里没有 critical，生产删帧/重抽分支不会触发。
+    needs_review: bool = False
+    review: dict | None = None
 
 
 # ============================================================================
@@ -70,11 +76,20 @@ def sidecar_path(frame_path: Path) -> Path:
 # ---------------------------------------------------------------------------
 # QC 生命周期（U4）：结果必须绑定**实际检查过的那张图**
 # ---------------------------------------------------------------------------
-#: 统一状态。下游只认这六个值，has_hallucination 仅作兼容字段。
-QC_STATUSES = ("qc_passed", "qc_rejected", "qc_call_failed", "qc_not_run", "qc_stale", "qc_incomplete")
+#: 统一状态。下游只认这七个值，has_hallucination 仅作兼容字段。
+#: WP2b（2026-12-10）：新增 ``qc_needs_review``——证据不足待人工复核：
+#: 不是通过（publish gate 只认 qc_passed，一律拦截），也不是 critical 拒收
+#: （不触发删帧/自动重抽）；已结算（不需要每次重跑付费 QC），人工处理后才变更。
+QC_STATUSES = ("qc_passed", "qc_rejected", "qc_call_failed", "qc_not_run", "qc_stale",
+               "qc_incomplete", "qc_needs_review")
 
 #: 「结果有效且已终局」——不需要重跑。
-_SETTLED = ("qc_passed", "qc_rejected")
+#: needs_review 归入终局：等人工复核，不再自动重跑 QC（避免反复付费且状态漂移）；
+#: 换图/换契约/对比证据变化时仍会按 qc_stale 失效。
+_SETTLED = ("qc_passed", "qc_rejected", "qc_needs_review")
+
+#: WP2b：sidecar/账本/发布门三处共用的待复核状态名（单一真源）。
+QC_NEEDS_REVIEW_STATUS = "qc_needs_review"
 
 
 def _sha256_file(path: Path) -> str:
@@ -719,7 +734,11 @@ def write_sidecar(frame_path: Path, result: QcResult, *,
         final_status = "qc_stale"
         reason = "image_replaced_during_qc"
     if final_status is None:
-        if not result.ok:
+        # WP2b：needs_review 优先于 ok/has_hallucination 推导——证据不足既不能
+        # 写 qc_passed（会放行），也不能写 qc_rejected（后续会走删帧重抽分支）。
+        if getattr(result, "needs_review", False):
+            final_status = QC_NEEDS_REVIEW_STATUS
+        elif not result.ok:
             final_status = "qc_call_failed"
         elif result.has_hallucination:
             final_status = "qc_rejected"
@@ -752,6 +771,9 @@ def write_sidecar(frame_path: Path, result: QcResult, *,
         verdict_detail = "critical_reject"
     elif final_status == "qc_passed":
         verdict_detail = "warning_only_pass" if issues_data else "clean_pass"
+    elif final_status == QC_NEEDS_REVIEW_STATUS:
+        # 待复核专用 detail：不得出现 clean_pass/qc_passed 字样。
+        verdict_detail = "needs_review"
     else:
         verdict_detail = final_status
     data = {
@@ -771,6 +793,10 @@ def write_sidecar(frame_path: Path, result: QcResult, *,
         "answers": getattr(result, "answers", None),
         "history": history[-5:],
     }
+    # WP2b：待复核证据随 sidecar 落盘（可见证据/置信度/缺什么），供人工与账本消费。
+    _review = getattr(result, "review", None)
+    if final_status == QC_NEEDS_REVIEW_STATUS and isinstance(_review, dict):
+        data["review"] = _review
     sc.parent.mkdir(parents=True, exist_ok=True)
     tmp = sc.with_name(sc.name + ".tmp")
     try:

@@ -492,6 +492,60 @@ def _action_time_issues(shot: dict, shot_id) -> list[Issue]:
     return []
 
 
+#: `shared.motion_segments.HeadLabel.error` 里**属于本判据**的四类。
+#: `out_of_range`（整段落在镜长之外）由 `action_time_out_of_range` 负责，不在此重复；
+#: 部分越界是既有 clamp 语义（不算错）。
+_MOTION_LABEL_ERROR_REASONS = {
+    "reversed": "区间倒置（起点晚于终点；写入侧 `atom_range` 会静默交换成顺序区间）",
+    "zero_length": "零长度区间（起止相等，不是时段；`parse_segments` 会静默丢弃该段）",
+    "negative": "负时间值（`parse_segments` 会静默丢弃该段）",
+    "unparseable": "时间标签残片（形状像标签但按唯一时间语法解析不出来，会被静默丢弃）",
+}
+
+
+def _motion_time_label_issues(shot: dict, shot_id) -> list[Issue]:
+    """`motion_desc` 时间标签倒置 / 零长度 / 负值 / 不可解析 → visual_risk（只报不改）.
+
+    判据单源在 `shared.motion_segments.head_label()`（段首锚定、与写入侧共用同一套
+    `TIME_SEG_RE`），但生产路径此前**零消费**：四类失败都被下游静默处理——
+
+    - `reversed`（`4-2秒`）：`atom_range()` 静默交换成 `2-4`，事件表/时长与模型的
+      原始写法分叉，而稿件文本永远保留倒置写法；
+    - `zero_length`（`2-2秒` / `前0秒`）/ `negative` / `unparseable`（`2秒：…` 这类
+      标签形状残片）：`parse_segments()` 直接丢弃，该段动作在时序链上不存在。
+
+    **只报告、不改写**：写入侧的 legacy 宽容（交换/丢弃）属于播放语义决策，收紧它
+    不在质量门单方面做；这里只让「被静默交换/丢弃的标签」可观测、可定向修。
+
+    **刻意不把「两个标签区间互相重叠」判成非法**：同镜并行动作（两个主体各自的
+    时间窗）可以合法重叠，升级为阻断会把合法稿挡下；`overlapping_labels()` 留给
+    需要人工裁决的审计层，不在此消费。
+    """
+    motion = str(shot.get("motion_desc") or "")
+    if not motion:
+        return []
+    try:
+        duration = float(shot.get("duration_sec") or shot.get("duration") or 0)
+    except (TypeError, ValueError):
+        duration = 0.0
+    issues: list[Issue] = []
+    for label in (_ms.head_label(atom, duration) for atom in _ms.atoms(motion)):
+        reason = _MOTION_LABEL_ERROR_REASONS.get(label.error)
+        if not reason:
+            continue
+        shown = label.label or label.atom[:16]
+        issues.append(Issue(
+            code="motion_time_label_invalid", severity="visual_risk",
+            message=(
+                f"镜头{shot_id} 动作时间标签「{shown}」{reason}；"
+                "须改成「前N秒：…；N-M秒：…；N秒后：…」的合法顺序时段"
+                "（写成能被唯一时间语法解析的正向区间）"),
+            shot_id=shot_id, field_path="motion_desc", evidence=label.atom[:180],
+            repair_targets=[{"shot_id": str(shot_id), "field_path": "motion_desc"}],
+            repairable=True))
+    return issues
+
+
 def _state_order_issues(shot: dict, shot_id) -> list[Issue]:
     names = _char_names(shot)
     if not names:
@@ -2038,6 +2092,217 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
     return issues
 
 
+# ---------------------------------------------------------------------------
+# 同镜发声声明 ↔ 出镜名单 ↔ 播出文本（`speech_execution.v1` 声明后启用）
+# ---------------------------------------------------------------------------
+#: 窗口声明「说话人在画面里」的**结构证据**：`speaker_visibility=on_screen`，或嘴部
+#: 可见/被遮挡（遮挡也说明人在画面内，只是嘴被挡住）。`unknown` 不构成在场声明。
+_SPEECH_IN_FRAME_MOUTH = frozenset({"visible", "obscured"})
+
+
+def _shot_on_screen_names(shot: dict) -> set:
+    """该镜 `frame_layouts` 的**出镜**名单（ff/lf/kfs 并集；`on_screen` 缺省在场）.
+
+    只读；`on_screen` 缺省判定复用 `shared.frame_spec.is_on_screen`（全仓唯一实现），
+    不在这里另写 `get("on_screen", ...)` 的第二份口径。
+    """
+    from shared.frame_spec import is_on_screen
+
+    layout = shot.get("frame_layouts") if isinstance(shot, dict) else None
+    if not isinstance(layout, dict):
+        return set()
+    rows: list = []
+    for key in ("ff", "lf"):
+        value = layout.get(key)
+        if isinstance(value, list):
+            rows.append(value)
+    kfs = layout.get("kfs")
+    if isinstance(kfs, list):
+        rows.extend(row for row in kfs if isinstance(row, list))
+    names: set = set()
+    for row in rows:
+        for entry in row:
+            if not isinstance(entry, dict) or not is_on_screen(entry):
+                continue
+            name = str(entry.get("name") or "").strip()
+            if name:
+                names.add(name)
+    return names
+
+
+def _speech_text_carried(text: str, shot_texts) -> bool:
+    """播出文本能否在本镜正文里找到（**确定性、无相似度匹配**）.
+
+    两级都是既有保真口径：① 逐字包含；② 按 `plan_feasibility.voice_text_key` 的
+    保真键（省略号折叠 + 删标点/空白，其余逐字保留）包含——只归一排版，不做近似匹配。
+    """
+    text = str(text or "").strip()
+    if not text:
+        return True
+    candidates = [str(t or "") for t in shot_texts if str(t or "").strip()]
+    if not candidates:
+        return False
+    if any(text in candidate for candidate in candidates):
+        return True
+    from step01_script_gen.plan_feasibility import voice_text_key
+
+    key = voice_text_key(text)
+    if not key:
+        return True
+    return any(key in voice_text_key(candidate) for candidate in candidates)
+
+
+def _speech_layout_sync_issues(script: dict) -> list[Issue]:
+    """同镜发声/出镜/播出文本一致性（**只在脚本声明 `speech_execution.v1` 时启用**）.
+
+    背景：台词落点/文本跨度已有硬门（`plan_feasibility` 的 contract_checks、
+    `audio_cue_narration_mismatch` 等），但「谁在画面里说话」「窗口文本是否真的
+    播出在本镜」「字幕与旁白是否同一份口径」在 Step01 提交点没有确定性判据——
+    这些矛盾会一路烧到 Step03（TTS 读不到窗口文本）与 Step04（字幕对不上人声）。
+
+    判据（只读；说话人/文本切片/区间一律来自 `resolve_speech_execution` 的解析结果，
+    不在这里重算）：
+
+    1. `speech_speaker_not_on_screen`（hard）：`spoken` 窗口声明说话人在画内
+       （`speaker_visibility=on_screen`，或 `mouth_visibility` 为 visible/obscured），
+       但本镜 `frame_layouts` 出镜名单里没有这个人。**画外对白不在此列**：结构显式
+       声明了 `off_screen` / `out_of_frame` 时不要求出镜
+       （`shared/speech_execution.py` 文档 A5 的合法形态），不因「不在名单」拒收。
+    2. `mouth_block_actor_not_on_screen`（hard）：`mouth_blocks[].actor` 不在出镜
+       名单。占嘴区间的语义是「画面里这个人这段时间不能开口」；人不在画面里，该
+       声明既约束不了口型也无法被观众看见，属于两份结构声明互相矛盾。
+    3. `speech_window_text_not_in_shot_text`（hard）：窗口播出文本（`text_span` 的
+       切片）在本镜 `narration_segment` / `subtitle` 里都找不到。承载判据见
+       `_speech_text_carried`（复用既有保真键，不做相似度匹配）。
+    4. `subtitle_narration_mismatch`（hard）：`subtitle` 非空且与
+       `narration_segment` 不一致。字幕是播出文本的字面投影，两份口径不允许分叉
+       （确定性归一 + 镜像由 `constraints/narration_subtitle_consistency` 负责；
+       走到质量门仍不一致说明该归一没有作用到本稿）。
+    5. `speech_mouth_conflict`（visual_risk）：同一 actor 的占嘴区间与 `spoken`
+       窗口重叠。**判据单源在 `shared.speech_execution._structural_problems`**，这里
+       只把它已经算出的 reject 记录转成质量门 Issue，不重建重叠判定。
+
+    旧稿（`legacy_unclassified` / `missing`）直接返回 `[]`：没有结构化窗口时
+    「没声明」不是「声明错了」（与 `shared.speech_execution` 的 legacy 口径一致）。
+    """
+    from shared import speech_execution as _se
+
+    plan = script.get("chapter_outline") if isinstance(script, dict) else None
+    execution = _se.resolve_speech_execution(script, plan=plan)
+    status = str((execution or {}).get("status") or "")
+    if status in (_se.STATUS_LEGACY, _se.STATUS_MISSING):
+        return []
+    shot_map: dict = {}
+    for shot in (script or {}).get("shots") or []:
+        if isinstance(shot, dict) and shot.get("index") is not None:
+            shot_map[shot.get("index")] = shot
+    issues: list[Issue] = []
+    for index, entry in (execution.get("shots") or {}).items():
+        shot = shot_map.get(index)
+        if not isinstance(shot, dict):
+            continue
+        label = "镜头%s" % index
+        roster = _shot_on_screen_names(shot)
+        declared_layout = isinstance(shot.get("frame_layouts"), dict)
+        narration = str(shot.get("narration_segment") or "")
+        subtitle = str(shot.get("subtitle") or "")
+        for window in entry.get("windows") or []:
+            if not isinstance(window, dict):
+                continue
+            speaker = str(window.get("speaker") or "").strip()
+            delivery = str(window.get("voice_delivery") or "")
+            claims_in_frame = (
+                str(window.get("speaker_visibility") or "") == _se.SPEAKER_ON_SCREEN
+                or str(window.get("mouth_visibility") or "") in _SPEECH_IN_FRAME_MOUTH)
+            if (speaker and delivery == _se.DELIVERY_SPOKEN and claims_in_frame
+                    and declared_layout and speaker not in roster):
+                issues.append(Issue(
+                    code="speech_speaker_not_on_screen", severity="hard",
+                    message=(
+                        f"{label} 的发声窗口声明 {speaker} 在画内开口"
+                        f"（speaker_visibility={window.get('speaker_visibility')}、"
+                        f"mouth_visibility={window.get('mouth_visibility')}），但本镜 "
+                        "frame_layouts 出镜名单里没有这个角色（出镜："
+                        f"{'、'.join(sorted(roster)) or '无'}）。"
+                        f"修法二选一：①在对应帧 frame_layouts 补 {speaker} 的在场条目"
+                        "并补齐构图/姿态；②若这条声音本来就是画外对白，把窗口的 "
+                        "speaker_visibility 改成 off_screen、mouth_visibility 改成 "
+                        "out_of_frame。"),
+                    shot_id=index, entity_id=speaker, field_path="speech.windows",
+                    evidence=str(window.get("voice_ref") or ""),
+                    repair_targets=[{"shot_id": str(index),
+                                     "field_path": "speech.windows"}],
+                    repairable=True))
+            text = str(window.get("text") or "")
+            if text and not _speech_text_carried(text, (narration, subtitle)):
+                issues.append(Issue(
+                    code="speech_window_text_not_in_shot_text", severity="hard",
+                    message=(
+                        f"{label} 的发声窗口「{str(window.get('voice_ref') or '')}」"
+                        f"播出文本（{len(text)} 字）在本镜 narration_segment / subtitle "
+                        "里都找不到——Step03 按本镜正文合成，这段声音会读不到或读错。"
+                        f"须让本镜正文逐字承载该窗口文本（窗口文本：{text[:24]}…）。"),
+                    shot_id=index, entity_id=str(window.get("speaker") or ""),
+                    field_path="narration_segment", evidence=text[:180],
+                    repair_targets=[{"shot_id": str(index),
+                                     "field_path": "narration_segment"}],
+                    repairable=True))
+        for block in entry.get("mouth_blocks") or []:
+            if not isinstance(block, dict):
+                continue
+            actor = str(block.get("actor") or "").strip()
+            if not actor or not declared_layout or actor in roster:
+                continue
+            issues.append(Issue(
+                code="mouth_block_actor_not_on_screen", severity="hard",
+                message=(
+                    f"{label} 的占嘴区间 actor={actor}（{block.get('start_sec')}–"
+                    f"{block.get('end_sec')} 秒「{block.get('reason')}」）不在本镜 "
+                    "frame_layouts 出镜名单里（出镜："
+                    f"{'、'.join(sorted(roster)) or '无'}）。占嘴区间只对画面内的人"
+                    "有意义；须二选一：①把该角色登记进对应帧 frame_layouts（on_screen=true）"
+                    "并让动作可见；②删掉这条与画面无关的占嘴声明。"),
+                shot_id=index, entity_id=actor, field_path="speech.mouth_blocks",
+                evidence=str(block.get("reason") or "")[:120],
+                repair_targets=[{"shot_id": str(index),
+                                 "field_path": "speech.mouth_blocks"}],
+                repairable=True))
+        if subtitle.strip() and subtitle.strip() != narration.strip():
+            issues.append(Issue(
+                code="subtitle_narration_mismatch", severity="hard",
+                message=(
+                    f"{label} 的 subtitle 与 narration_segment 不是同一份播出文本"
+                    "（字幕是播出文本的字面投影，Step04 会按字幕出片、Step03 按正文合成）——"
+                    "须让两者逐字一致（以 narration_segment 为准镜像到 subtitle）。"),
+                shot_id=index, field_path="subtitle",
+                evidence=("subtitle=%r narration=%r" % (subtitle[:60], narration[:60]))[:200],
+                repair_targets=[{"shot_id": str(index), "field_path": "subtitle"},
+                                {"shot_id": str(index),
+                                 "field_path": "narration_segment"}],
+                repairable=True))
+    for problem in (execution.get("problems") or []):
+        if not isinstance(problem, dict):
+            continue
+        if str(problem.get("code") or "") != "speech_mouth_conflict":
+            continue
+        shot_index = problem.get("shot_index")
+        issues.append(Issue(
+            code="speech_mouth_conflict", severity="visual_risk",
+            message=str(problem.get("reason") or "同镜占嘴区间与开口区间重叠"),
+            shot_id=shot_index,
+            entity_id=str(problem.get("actor") or ""),
+            field_path="speech.mouth_blocks",
+            evidence=("actor=%s voice_ref=%s overlap=[%s,%s)" % (
+                problem.get("actor"), problem.get("voice_ref"),
+                problem.get("overlap_start"), problem.get("overlap_end"))),
+            repair_targets=[{"shot_id": str(shot_index),
+                             "field_path": "speech.windows"},
+                            {"shot_id": str(shot_index),
+                             "field_path": "speech.mouth_blocks"}],
+            repairable=True))
+    return issues
+
+
 def _s1_positive_number(value) -> bool:
     """数值字段是否为正的有限数（米制尺寸校验用）."""
     try:
@@ -2802,6 +3067,8 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
             continue
         issues.extend(_eye_conflicts(shot, shot_id))
         issues.extend(_action_time_issues(shot, shot_id))
+        # WP3（2026-12-10）：动作时间标签倒置/零长度/负值/不可解析（只报不改）。
+        issues.extend(_motion_time_label_issues(shot, shot_id))
         issues.extend(_state_order_issues(shot, shot_id))
         issues.extend(_pose_conflicts(shot, shot_id))
         issues.extend(_surface_conflicts(shot, shot_id))
@@ -2821,6 +3088,19 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
     # Q07 S1-5：脚本级 advisory（旧格式 support.id 未登记 / 载具缺尺寸），
     # 显式不进 blocking：旧格式兼容项，只提示补登记/补尺寸，不阻断既有流程。
     issues.extend(_support_registration_issues(script))
+    # WP3（2026-12-10）：同镜「发声声明 ↔ 出镜名单 ↔ 播出文本」一致性硬门。
+    # 判据只在脚本声明 `speech_execution.v1` 时启用（旧稿 legacy 直接空表，保持兼容）；
+    # 说话人/文本切片/区间全部复用 `resolve_speech_execution` 的解析结果。
+    # 检测器异常 = 该章没有被检测，不能当成「没问题」（与跨字段检测同口径）。
+    try:
+        issues.extend(_speech_layout_sync_issues(script))
+    except Exception as exc:  # noqa: BLE001
+        checker_failed = True
+        issues.append(Issue(
+            "CHECK_FAILED", "hard",
+            "同镜发声/出镜一致性检查器异常（该章未被检测，禁止按 PASS 处理）: %s"
+            % exc,
+            repairable=False))
     # v6.103（2026-09-23 总计划阶段 2）：四类**跨字段**矛盾（在场/持物/帧阶段/
     # 结果动作支撑）。此前只有 model audit 能发现它们，结构化层看不见——于是
     # audit 报 blocking 而确定性层 PASS，两条口径互相矛盾、谁也无法驱动修复。

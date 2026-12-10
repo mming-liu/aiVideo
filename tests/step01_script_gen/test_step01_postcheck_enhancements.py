@@ -17,6 +17,7 @@
 - S1-3 台词估时 + 余量 > 本镜 duration_sec                   正例 1 + 反例 3
 - S1-4 画外/未上镜角色名泄漏进视觉描述/prompt                正例 2 + 反例 2
 - S1-5 support.id 未登记 / 载具缺尺寸（advisory，不阻断旧格式） 正例 2 + 反例 2
+- WP3 动作时间标签倒置/零长度/负值/不可解析（visual_risk，只报不改） 正例 3 + 反例 2
 """
 from __future__ import annotations
 
@@ -530,3 +531,47 @@ def test_s1_checks_are_silent_on_consistent_minimal_script():
                                        "width_m": 1.3}},
     }
     assert _s1_issues(_collect(script)) == []
+
+
+# ---------------------------------------------------------------------------
+# WP3（2026-12-10）：`motion_desc` 时间标签非法（倒置/零长度/负值/不可解析）
+#
+# 判据单源 `shared.motion_segments.head_label()`，生产路径此前零消费：倒置被写入侧
+# 静默交换、零长度/负值/残片被 `parse_segments()` 静默丢弃。本项**只报不改**。
+# ---------------------------------------------------------------------------
+_MOTION_VALID = "前2秒：阿甲立在船头远望；2-5秒：俯身拾起包袱走向船尾"
+
+
+def _motion_label_issues(motion_desc, *, duration_sec=12.0):
+    script = {"characters": CHARACTERS,
+              "shots": [_shot(motion_desc=motion_desc, duration_sec=duration_sec)]}
+    return _by_code(_collect(script), "motion_time_label_invalid")
+
+
+def test_wp3_reversed_motion_label_is_reported():
+    """正例：`4-2秒` 倒置（写入侧会静默交换）→ visual_risk，指点 motion_desc."""
+    issues = _motion_label_issues("4-2秒：阿甲转身走出门外")
+    assert len(issues) == 1
+    issue = issues[0]
+    assert issue.severity == "visual_risk" and is_blocking(issue)
+    assert issue.repairable is True
+    assert issue.shot_id == 1 and issue.field_path == "motion_desc"
+    assert issue.repair_targets == [{"shot_id": "1", "field_path": "motion_desc"}]
+    assert "倒置" in issue.message
+
+
+def test_wp3_zero_length_and_unparseable_labels_are_reported():
+    """正例：`2-2秒` / `前0秒` 零长度、`2秒：` 残片 → 各报一条（被静默丢弃的段可观测）."""
+    assert len(_motion_label_issues("2-2秒：阿甲停步；前0秒：阿甲回头")) == 2
+    assert len(_motion_label_issues("2秒：阿甲抬起右手")) == 1
+    assert "残片" in _motion_label_issues("2秒：阿甲抬起右手")[0].message
+
+
+def test_wp3_valid_sequential_labels_have_no_finding():
+    """反例：合法顺序时段（前N秒 / N-M秒）→ 不报."""
+    assert _motion_label_issues(_MOTION_VALID) == []
+
+
+def test_wp3_out_of_range_label_is_not_double_reported():
+    """反例：整段越出镜长由 `action_time_out_of_range` 负责，本判据不重复报."""
+    assert _motion_label_issues("9-12秒：阿甲退到门外", duration_sec=4.0) == []

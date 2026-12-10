@@ -107,6 +107,24 @@ def hard_gate_categories() -> frozenset:
     return HARD_GATE_CATEGORIES
 
 
+def pending_review_status() -> str:
+    """待复核状态名（与 qc_policy 同源的只读视图）."""
+    from shared.image_qc_parts.qc_policy import PENDING_REVIEW_STATUS
+    return PENDING_REVIEW_STATUS
+
+
+def publish_gate_blocks(status) -> bool:
+    """发布门是否必须拦截该 QC 状态（WP2b：pending_review 必须拦）.
+
+    判据单一真源在 `qc_policy.PUBLISH_PASS_STATUSES`：只有 ``qc_passed`` 放行；
+    ``qc_needs_review``（待复核）、``qc_rejected``、``qc_call_failed``、未知状态
+    一律拦截。既有发布门都按 ``status == "qc_passed"`` 判定，本函数是可测入口，
+    供新增消费方复用而不各自写一套状态白名单。
+    """
+    from shared.image_qc_parts.qc_policy import publish_admits_status
+    return not publish_admits_status(status)
+
+
 __all__ = [
     "EMPTY_SCENE_HARD_ENV",
     "PHYSICAL_SEVERE_HARD_ENV",
@@ -116,6 +134,8 @@ __all__ = [
     "check_expected_persons",
     "empty_scene_hard_enabled",
     "hard_gate_categories",
+    "pending_review_status",
     "physical_severe_hard_enabled",
+    "publish_gate_blocks",
     "severe_physical_issue",
 ]

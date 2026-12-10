@@ -169,11 +169,42 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
             raise SystemExit(2)
         tasks_spec.append((idx, _plan_units.get(idx, shot), skip_first))
 
-    sem = asyncio.Semaphore(concurrency)
     logger.info(f"[INFO] 帧生成并发数: {concurrency}（{len(tasks_spec)} 个镜头单元）")
 
-    async def _one(idx: int, shot: dict, skip_first: bool):
-        async with sem:
+    # ── WP2：scale_anchor 登记 + 组内首镜先行串行屏障 ──────────────────────
+    # 1) 先把各组**已有且 QC 通过**的实景帧登记为「人-载具比例母帧」（零生成）；
+    # 2) 组内还没有合格母帧时，该组最早镜头先串行生成，落盘后立即登记，
+    #    其余同组镜头等屏障结束后再并发——保证「跨镜比例」有统一基准，而不是
+    #    各镜独立抽卡（workpackage WP2 根因）。
+    # 任一环节异常只降级为「无屏障的旧并发」，不阻断生成。
+    _warmup_specs: list[tuple[int, dict, bool]] = []
+    _rest_specs: list[tuple[int, dict, bool]] = list(tasks_spec)
+    try:
+        from shared.scale_anchor import (
+            anchor_summary, register_existing_anchors, register_generated_anchor,
+        )
+        # 母帧候选从**整章镜头**里选（不只看本次 --shots 子集）：单镜重抽时也
+        # 不能把当前要修的这一帧选成本组母帧，必须用本组更早的合格帧。
+        _all_units = ([hook] if isinstance(hook, dict) else []) + [
+            s for s in (script.get("shots") or []) if isinstance(s, dict)]
+        _anchor_plan = register_existing_anchors(_all_units)
+        _summary = anchor_summary()
+        logger.info(
+            f"[ANCHOR] scale_anchor 组数={_summary.get('group_count', 0)} "
+            f"已登记={len(_anchor_plan.get('registered') or {})} "
+            f"需预热={_anchor_plan.get('warmup') or []}")
+        for _key, _rec in (_summary.get("groups") or {}).items():
+            logger.info(f"[ANCHOR]   {_key} → shot{_rec.get('shot')} "
+                        f"{_rec.get('frame_kind')} {_rec.get('anchor_path')}")
+        _warmup_idxs = set(_anchor_plan.get("warmup") or [])
+        if _warmup_idxs:
+            _warmup_specs = [spec for spec in tasks_spec if spec[0] in _warmup_idxs]
+            _rest_specs = [spec for spec in tasks_spec if spec[0] not in _warmup_idxs]
+    except Exception as _anchor_exc:                       # noqa: BLE001
+        logger.warn(f"[ANCHOR] scale_anchor 登记失败，降级为普通并发: {_anchor_exc}")
+
+    async def _one(idx: int, shot: dict, skip_first: bool, batch_sem):
+        async with batch_sem:
             logger.info(f"\n[INFO] ===== Shot {idx} frame generation =====")
             result = await gen_shot_frames(
                 shot, shots_dir, image_adapter,
@@ -185,14 +216,16 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
             )
         return idx, result
 
-    # 并发执行 + 失败隔离：单镜失败只记日志，不中断整轮（失败的镜头无 results
-    # 条目，下游 step02b 按缺帧自行处理/重生成）
-    if tasks_spec:
+    async def _run_batch(specs, batch_concurrency: int):
+        """分批并发执行 + 失败隔离（单镜失败只记日志，不中断整轮）."""
+        if not specs:
+            return
+        _sem = asyncio.Semaphore(max(1, int(batch_concurrency)))
         gathered = await asyncio.gather(
-            *(_one(idx, shot, skip_first) for idx, shot, skip_first in tasks_spec),
+            *(_one(idx, shot, skip_first, _sem) for idx, shot, skip_first in specs),
             return_exceptions=True,
         )
-        for (idx, _shot, _skip), res in zip(tasks_spec, gathered):
+        for (idx, shot, _skip), res in zip(specs, gathered):
             if isinstance(res, BaseException):
                 failed.append(idx)
                 logger.error(f"[ERROR] Shot {idx} 帧生成失败（不中断整轮）: {res}")
@@ -200,6 +233,18 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
             idx_ok, result = res
             results[idx_ok] = result
             _log_shot_frames(idx_ok, result, logger)
+            if _warmup_specs and idx_ok in {spec[0] for spec in _warmup_specs}:
+                try:
+                    _register = register_generated_anchor(shot, frame_kind="first_frame")
+                    if _register:
+                        logger.info(f"[ANCHOR] shot{idx_ok} 首帧登记为本组比例母帧")
+                except Exception as _reg_exc:              # noqa: BLE001
+                    logger.warn(f"[ANCHOR] shot{idx_ok} 母帧登记失败: {_reg_exc}")
+
+    # 阶段 1：屏障预热（串行）——只在新组尚无母帧时非空
+    await _run_batch(_warmup_specs, 1)
+    # 阶段 2：其余镜头并发生成（母帧已就绪）
+    await _run_batch(_rest_specs, concurrency)
     if failed:
         logger.error(
             f"[ERROR] 本轮 {len(failed)} 个镜头帧生成失败（部分失败，非全量成功）: "
@@ -346,6 +391,29 @@ def _scoped_asset_identifiers(script: dict, units: list[dict]) -> dict:
     return {"scenes": scene_ids, "props": prop_ids, "characters": char_ids}
 
 
+def _asset_scope_for_run(script_path: Path, only_indices) -> dict:
+    """本次运行允许触发的资产范围（与 --plan-only 同一口径）.
+
+    WP2b（2026-12-10）：真实入口的 `gen_scene_assets(only_identifiers=None)` 会遍历
+    **整库**全部场景（含其它章节/其它画风待迁移条目）。2026-12-10 14:49 全量跑
+    因此重画了 27 张与本片无关的场景视图，挤占帧预算（计划 scene_assets=0、
+    实发 27）。这里始终按**本次脚本实际引用的场景/道具**收窄，使真实资产生成
+    与 --plan-only 预测同源；镜头子集（--shots）仍按其单元收窄。
+    """
+    from shared.vimax_bridge import _units_for_indices
+
+    with open(script_path, "r", encoding="utf-8") as fh:
+        script = json.load(fh)
+    if only_indices is None:
+        units: list[dict] = []
+        if isinstance(script.get("hook"), dict):
+            units.append(script["hook"])
+        units.extend(s for s in (script.get("shots") or []) if isinstance(s, dict))
+    else:
+        units = _units_for_indices(script, only_indices)
+    return _scoped_asset_identifiers(script, units)
+
+
 class _ConsoleLogger:
     """--plan-only 专用：只打印、不落盘（对 chapter 目录 0 文件改动）."""
 
@@ -400,7 +468,7 @@ def _plan_frame_state(unit: dict, shot_dir: Path, characters: list,
             _ff = _collect_frame_refs_for_shot(
                 unit, characters, limit=5, for_frame="首帧",
                 return_buckets=True, apply_head_crop=True, create_head_crop=False,
-                spatial_context=spatial_context)
+                spatial_context=spatial_context, include_scale_anchor=False)
             refs = fit_refs(_ff["buckets"], limit, shot_dir, "ff",
                             omissions=_ff.get("omissions"), dry_run=True)
         else:
@@ -413,7 +481,7 @@ def _plan_frame_state(unit: dict, shot_dir: Path, characters: list,
             _lf = _collect_frame_refs_for_shot(
                 unit, characters, limit=5, for_frame="尾帧",
                 return_buckets=True, apply_head_crop=True, create_head_crop=False,
-                spatial_context=spatial_context)
+                spatial_context=spatial_context, include_scale_anchor=False)
             buckets = [("frame", [str(ff)])] + list(_lf["buckets"])
             refs = fit_refs(buckets, limit, shot_dir, f"shot{idx}_lf",
                             omissions=_lf.get("omissions"), dry_run=True)
@@ -1184,13 +1252,9 @@ def main(ctx=None):
     # 资产图是横屏参考，独立于竖屏帧；在帧生成前跑，保证 r2v 参考图就绪
     try:
         from step02a_frame_gen.asset_gen import gen_all_assets
-        from shared.vimax_bridge import _units_for_indices
-        _scoped_assets = None
-        if only_indices is not None:
-            with open(script_path, "r", encoding="utf-8") as _sf_assets:
-                _script_assets = json.load(_sf_assets)
-            _scoped_assets = _scoped_asset_identifiers(
-                _script_assets, _units_for_indices(_script_assets, only_indices))
+        # WP2b：资产范围始终按本次脚本实际引用的场景/道具收窄（含全章运行），
+        # 与 --plan-only 同源；避免把整库其它章节/其它画风待迁移视图一并重画。
+        _scoped_assets = _asset_scope_for_run(script_path, only_indices)
         asset_result = asyncio.run(gen_all_assets(force=args.force,
                                                   concurrency=args.concurrency,
                                                   only_identifiers=_scoped_assets))

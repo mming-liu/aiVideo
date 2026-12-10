@@ -50,7 +50,7 @@ from shared.paths import (
 from shared.tee_logger import get_logger
 from step02_video_gen.submit_poll import (
     _submit_video, _get_shot_hash, _failed_videos, cache_decision,
-    build_frozen_for_shot, build_prepared_facts, read_frozen_snapshot,
+    build_frozen_for_shot, read_frozen_snapshot,
     resume_candidate_attempt, repair_missing_clip, _script_revision,
 )
 from shared.vimax_adapters import VideoGeneratorAiVideoAdapter
@@ -794,6 +794,13 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
 
     ``ref_work_dir``：r2v 超限参考表的落盘根（plan-only 传候选实验根）。**不给**
     时 `_make_request` 用系统临时目录，绝不写生产 ``shots/``（F2）。
+
+    entry 契约：``plan["shots"][*]`` 每条 entry 都显式带 ``request`` 键——
+    冻结请求组装完成后覆盖为 ``FrozenVideoRequest.to_dict()``；在组装前就被
+    blocked/pending 的分支（如 ``frames_missing``、``prepared_pending_verification``）
+    显式为 ``None``（跨镜旁白超窗这类合成 entry 同样显式记 ``None``）。消费方必须
+    先断 ``verdict == "ready"`` 再解引用请求字段，不得靠 KeyError 或 ``.get`` 兜底
+    掩盖未 ready。
     """
     from shared import speech_execution as _speech_execution_contract
     from shared.model_caps import active_video_model
@@ -863,7 +870,9 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
                         "verdict": "blocked", "code": "audio_overflow",
                         "field_path": "narration_lines",
                         "message": _nar["message"],
-                        "narration": _nar})
+                        "narration": _nar,
+                        # 与逐镜 entry 同一契约：未组装请求 ⇒ 显式 None。
+                        "request": None})
     for shot in queue:
         idx = shot.get("index")
         if only_indices is not None and idx not in only_indices:
@@ -879,6 +888,10 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
             "media_policy": _shot_policy,
             "media_policy_source": _shot_policy_source,
             "generations": 0,
+            # 契约：request 键**始终存在**。只有走到下方冻结请求组装完成的分支才覆盖
+            # 为 frozen.to_dict()；提前 blocked/pending 的 entry 显式为 None，消费方
+            # 据此先断 verdict，而不是靠 KeyError 发现「这一镜没 ready」。
+            "request": None,
         }
         if _shot_policy_source == "step02a_precheck_recommended":
             _rec_reason = _recommended_policy_reason(_qa_for_shot, int(idx))

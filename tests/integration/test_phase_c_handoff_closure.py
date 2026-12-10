@@ -50,6 +50,18 @@ from tests.integration.downstream_fixtures import (
 )
 
 
+def _ready_request(entry: dict, idx: int) -> dict:
+    """消费 plan entry 的显式契约：``request`` 只在 ready/完成组装的 entry 上非空.
+
+    未 ready 时显式失败并给出 verdict/code，不把缺失的 ``request`` 吞成空 dict，
+    也不让 KeyError 替我们报告「这一镜没 ready」。
+    """
+    verdict, code = entry.get("verdict"), entry.get("code")
+    if verdict != "ready" or entry.get("request") is None:
+        pytest.fail(f"shot {idx} 未 ready：verdict={verdict} code={code}")
+    return entry["request"]
+
+
 def _draw_textured_frame(path: Path, *, variant: str) -> Path:
     """构造非纯色高对比合成图（确保 structure_correlation comparable=True）."""
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -168,8 +180,10 @@ def test_c1_step02a_records_recommendation_and_step02b_auto_adopts(tmp_path, mon
     assert by_idx[2]["media_policy"] == "first_only"
     assert by_idx[2]["media_policy_source"] == "step02a_precheck_recommended"
     assert by_idx[2]["media_policy_reason"]
-    assert [r["role"] for r in by_idx[1]["request"]["references"]] == ["first_frame", "last_frame"]
-    assert [r["role"] for r in by_idx[2]["request"]["references"]] == ["first_frame"]
+    assert [r["role"] for r in _ready_request(by_idx[1], 1)["references"]] == [
+        "first_frame", "last_frame"]
+    assert [r["role"] for r in _ready_request(by_idx[2], 2)["references"]] == [
+        "first_frame"]
 
     # 真实单命令候选执行路径：验证提交材料与 prepared.source["media_policy_source"]
     monkeypatch.setenv("VIDEO_QC_ENABLED", "0")

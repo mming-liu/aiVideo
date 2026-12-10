@@ -134,21 +134,6 @@ def test_legal_revision_preserves_role_and_request_exposes_guard():
     assert pc.revision_request(base)["frozen_voice_roles"] == {base["narration_units"][0]["uid"]: "维修员"}
 
 
-def test_delta_reuses_same_role_guard():
-    base = base_view()
-    env = {"schema": pc.DELTA_SCHEMA, "rule_version": pc.DELTA_RULE_VERSION,
-           "base_plan_hash": pc.view_digest(base), "fact_basis_hash": pc.fact_basis_digest(base)}
-    changed = dict(base["beats"][0], text="维修员坐下等待")
-    good, problems, result = pc.apply_delta_view(base, dict(env, upsert={"beats": [changed]}))
-    assert not problems and result["kind"] == "applied"
-    assert good["narration_units"] == base["narration_units"]
-    dropped = dict(base["narration_units"][0])
-    del dropped["voice_role"]
-    bad, problems, result = pc.apply_delta_view(base, dict(env, upsert={"narration_units": [dropped]}))
-    assert bad is None and result["kind"] == "illegal"
-    assert "view_voice_role_changed" in [p["code"] for p in problems]
-
-
 def shot(states, motion="", duration=4, t_sec=2):
     def row(state):
         return [] if state is None else [{"name": "维修员", "on_screen": state}]

@@ -170,8 +170,11 @@ class TestLayerDistribution:
     def test_layer2_deterministic_only(self):
         """Layer 2 仅允许明确白名单的 advisory_only 规则."""
         layer2 = rule_registry.codes_by_layer("Layer2")
+        # WP3（2026-12-10）：`action_time_out_of_range` 已按检测器口径改为
+        # visual_risk/llm_repair，不再是 advisory_only，故从白名单移除
+        # （`TestWp3ActionGateAlignment` 锁死新口径）。
         allowed_advisory_in_layer2 = {
-            "action_time_out_of_range", "state_order_replay", "pose_conflict",
+            "state_order_replay", "pose_conflict",
             "surface_conflict", "weapon_holder_missing", "opening_empty_shot_overload",
             "support_id_unregistered", "scene_object_size_missing", "eye_state_conflict_unverified",
             "cross_shot_time_reversal", "cross_shot_lighting_conflict", "adjacent_state_break",
@@ -196,6 +199,54 @@ class TestLayerDistribution:
         }
         for code in semantic_codes:
             assert code in layer3, f"Semantic rule {code} should be in Layer3"
+
+
+class TestWp3ActionGateAlignment:
+    """WP3（2026-12-10）：动作/发声门的注册表口径必须与**检测器**一致."""
+
+    def test_action_time_out_of_range_matches_detector(self):
+        """`action_time_out_of_range` 曾标 advisory_only，与检测器 visual_risk 矛盾."""
+        spec = rule_registry.by_code("action_time_out_of_range")
+        assert spec is not None
+        assert spec.severity == "visual_risk"
+        assert spec.convergence_mode == "llm_repair"
+        assert "action_time_out_of_range" in rule_registry.blocking_categories()
+        assert "action_time_out_of_range" in rule_registry.repair_priority_categories()
+        assert "action_time_out_of_range" not in rule_registry.advisory_only_codes()
+        # 端到端：检测器实际产出的 severity/repairable 与注册表同口径。
+        shot = {"index": 1, "duration_sec": 3.0,
+                "motion_desc": "前2秒：阿甲静立；2-5秒：阿甲转身走出门外"}
+        script = {"characters": [{"identifier": "阿甲"}], "shots": [shot]}
+        issues, failed, _ = _qi.collect_structured_issues(
+            script, set(), set(), checklist_runner=lambda _s: {"results": {}})
+        assert not failed
+        hits = [i for i in issues if i.code == "action_time_out_of_range"]
+        assert hits, [i.code for i in issues]
+        for issue in hits:
+            assert issue.severity == spec.severity
+            assert _qi.is_blocking(issue) is True
+            assert issue.repairable is True
+            assert issue.field_path == "motion_desc"
+
+    def test_wp3_speech_and_motion_codes_registered_with_repair_path(self):
+        """新增硬门/视觉风险码必须在注册表里且可交定向修复（零孤儿口径）."""
+        expected = {
+            "speech_speaker_not_on_screen": "hard",
+            "mouth_block_actor_not_on_screen": "hard",
+            "speech_window_text_not_in_shot_text": "hard",
+            "subtitle_narration_mismatch": "hard",
+            "speech_mouth_conflict": "visual_risk",
+            "motion_time_label_invalid": "visual_risk",
+        }
+        blocking = rule_registry.blocking_categories()
+        repairable = rule_registry.repair_priority_categories()
+        for code, severity in expected.items():
+            spec = rule_registry.by_code(code)
+            assert spec is not None, f"{code} not registered"
+            assert spec.severity == severity, (code, spec.severity)
+            assert spec.convergence_mode == "llm_repair", (code, spec.convergence_mode)
+            assert code in blocking, code
+            assert code in repairable, code
 
 
 class TestFingerprintStability:

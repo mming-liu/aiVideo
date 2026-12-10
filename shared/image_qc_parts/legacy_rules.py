@@ -119,13 +119,16 @@ def _adjust_expected_for_shadow(shot: dict, frame_kind: str, characters,
         return None
     if not _threat_shadow_not_counted(shot, frame_kind, characters):
         return expected
-    from step01_script_gen.prompt_semantic import THREAT_VISIBILITY_KEYWORDS as _TKW
     if isinstance(shot.get("frame_layouts"), dict):
-        # 新章 spec 路径：威胁源在场才减（on_screen=false 已剔除，不重复减）
-        from shared.frame_spec import spec_on_screen_names as _son
-        on = _son(shot, frame_kind, kf_index=kf_index)
-        if not any(any(kw in n for kw in _TKW) for n in on):
-            return expected
+        # WP1-2（2026-12-10）：新章 spec 路径与 prompt 层**同源按 spec 计数**——
+        # style_prefix 在 fl_governed 下用 `spec_threat_visible`（spec on_screen
+        # 是否含威胁源）决定是否把威胁源计入人数：spec on_screen=true ⇒ prompt
+        # 写「总共 N 人」含威胁源，QC 必须同样按 spec 计，不得再用
+        # `_threat_visible_in` 关键词窗口扣减。
+        # S11_lf 实测：「短刃已没入…神秘人推臂前送」不在可见提示词表 → 旧实现
+        # 误扣 1（prompt 名单 2 / QC 期望 1），正确画面（2 人）被判 extra_person
+        # 连烧 3 次。spec 明确 on_screen 的实体一律按 spec 计数。
+        return expected
     return max(0, expected - 1)
 
 
