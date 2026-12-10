@@ -6,10 +6,13 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 REPO = Path(__file__).resolve().parents[2]
 
@@ -25,6 +28,24 @@ def _run(code: str, **env_overrides: str) -> str:
                           errors="replace", timeout=120)
     assert proc.returncode == 0, proc.stderr[-800:]
     return proc.stdout.strip()
+
+
+def _run_isolated(code: str, **env_overrides: str) -> subprocess.CompletedProcess:
+    """子进程按**纯代码默认**导入配置，屏蔽开发机 `.env*` 漂移.
+
+    `dotenv.load_dotenv` 在导入 `shared.config` 之前被替换为空操作，因此
+    `.env.content` 里的现场值（如 `DURATION_MAX_SEC=170`）不会渗入；`DURATION_*` /
+    `EPISODE_*` 一律先从继承的 shell env 清理，再由用例显式覆盖。
+    """
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("DURATION_", "EPISODE_"))}
+    env.update(env_overrides)
+    env["PYTHONIOENCODING"] = "utf-8"
+    preamble = ("import dotenv\n"
+                "dotenv.load_dotenv = lambda *args, **kwargs: None\n")
+    return subprocess.run([sys.executable, "-c", preamble + code], cwd=str(REPO),
+                          env=env, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=120)
 
 
 def test_frame_canvas_ratio_follows_video_size(monkeypatch):
@@ -180,3 +201,80 @@ def test_tts_rate_has_no_second_parser():
     """单源校验：tts/config.py 不得再自读 DASHSCOPE_TTS_RATE（防第二份解析分叉）."""
     text = (REPO / "tts" / "config.py").read_text(encoding="utf-8")
     assert "DASHSCOPE_TTS_RATE" not in text
+
+
+# --------------------------------------------------------------------------
+# WP3-4c：动态分集时长带单一事实源（EPISODE_* 从 DURATION_* 派生）
+# --------------------------------------------------------------------------
+_EPISODE_SNAPSHOT_CODE = (
+    "import json\n"
+    "from shared import config as c\n"
+    "print(json.dumps({\n"
+    "    'duration': [c.DURATION_MIN_SEC, c.DURATION_MAX_SEC,\n"
+    "                 c.DURATION_TARGET_MIN_SEC, c.DURATION_TARGET_MAX_SEC],\n"
+    "    'episode': [c.EPISODE_MIN_SEC, c.EPISODE_TARGET_COMFORT_SEC,\n"
+    "                c.EPISODE_HARD_MAX_SEC],\n"
+    "    'settings': c.episode_split_settings(),\n"
+    "}))\n"
+)
+
+
+def _episode_snapshot(tmp_path, **env_overrides: str) -> dict:
+    proc = _run_isolated(
+        _EPISODE_SNAPSHOT_CODE,
+        OUTPUT_BASE=str(tmp_path / "out"),
+        NOVEL_NAME="匿名测试作品",
+        BOOK_NAME="第一卷",
+        BOOK_INDEX="1",
+        NOVEL_CHAPTER="1",
+        **env_overrides)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    return json.loads(proc.stdout.strip().splitlines()[-1])
+
+
+def test_episode_band_defaults_derive_from_duration_contract(tmp_path):
+    """未配置 EPISODE_* 时：min←DURATION_MIN、hard←DURATION_MAX，舒适值封顶硬上限."""
+    data = _episode_snapshot(tmp_path)
+    duration_min, duration_max, _target_min, _target_max = data["duration"]
+    episode_min, comfort, hard_max = data["episode"]
+    assert episode_min == duration_min
+    assert hard_max == duration_max
+    assert comfort == min(150.0, duration_max)
+    settings = data["settings"]
+    assert settings["min_sec"] == episode_min
+    assert settings["target_comfort_sec"] == comfort
+    assert settings["hard_max_sec"] == hard_max
+    assert settings["min_sec"] <= settings["target_comfort_sec"] <= settings["hard_max_sec"]
+
+
+def test_episode_band_follows_field_duration_max_170(tmp_path):
+    """现场 DURATION_MAX_SEC=170：分集硬上限随之为 170（不再写死 180）."""
+    data = _episode_snapshot(tmp_path, DURATION_MAX_SEC="170")
+    assert data["duration"][1] == 170.0
+    assert data["episode"][2] == 170.0
+    assert data["settings"]["hard_max_sec"] == 170.0
+    assert data["settings"]["target_comfort_sec"] == 150.0
+
+
+@pytest.mark.parametrize("overrides,expected_key", [
+    ({"DURATION_MAX_SEC": "170", "EPISODE_HARD_MAX_SEC": "180"},
+     "EPISODE_HARD_MAX_SEC"),
+    ({"DURATION_MIN_SEC": "60", "EPISODE_MIN_SEC": "30"},
+     "EPISODE_MIN_SEC"),
+    ({"DURATION_MAX_SEC": "170", "EPISODE_TARGET_COMFORT_SEC": "200"},
+     "EPISODE_TARGET_COMFORT_SEC"),
+    ({"DURATION_MAX_SEC": "170", "DURATION_MIN_SEC": "60",
+      "EPISODE_MIN_SEC": "160"}, "EPISODE_TARGET_COMFORT_SEC"),
+])
+def test_illegal_episode_band_raises_value_error(tmp_path, overrides, expected_key):
+    """非法组合显式 ValueError（点名越界键），不静默夹取到合法带."""
+    proc = _run_isolated(
+        "from shared import config\n"
+        "config.episode_split_settings()\n",
+        OUTPUT_BASE=str(tmp_path / "out"),
+        NOVEL_NAME="匿名测试作品",
+        **overrides)
+    assert proc.returncode != 0
+    combined = proc.stdout + proc.stderr
+    assert "动态分集时长带非法" in combined, combined[-1500:]
+    assert expected_key in combined, combined[-1500:]

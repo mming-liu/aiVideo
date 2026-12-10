@@ -32,6 +32,9 @@ def test_unsupported_prepared_is_pending_not_ready(tmp_path, monkeypatch):
                            chapter=1, provider="stub")
     entry = plan["shots"][0]
     assert entry["verdict"] == "pending"
+    assert entry["code"] == "prepared_pending_verification"
+    assert "request" in entry, "entry 契约：request 键必须始终存在"
+    assert entry["request"] is None
     assert entry["generations"] == 0
     assert plan["ready"] == 0
 
@@ -53,5 +56,7 @@ def test_identical_first_last_frames_block_plan_and_record_ledger(tmp_path):
     entry = plan["shots"][0]
     assert entry["verdict"] == "blocked"
     assert entry["code"] == "frames_identical"
+    assert "request" in entry, "entry 契约：request 键必须始终存在"
+    assert entry["request"] is None
     assert plan["estimated_generations"] == 0
     assert ledger.exists(), "预检结果必须持久化"

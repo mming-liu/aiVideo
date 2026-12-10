@@ -862,6 +862,17 @@ def bgm_config() -> dict:
 
 # ============================================================================
 # Step01 动态分集配置（2026-12-08 阶段 2，默认关闭保护 EPISODE_SPLIT_ENABLED=0）
+#
+# 单一事实源（WP3-4c，2026-12-10）：动态分集只是**同一份时长合同下的分章方式**，
+# 不得再发明第二套时长带。未显式配置时：
+#   - `EPISODE_MIN_SEC`  ← `DURATION_MIN_SEC`（每集合法下限 = 章节下限）；
+#   - `EPISODE_HARD_MAX_SEC` ← `DURATION_MAX_SEC`（每集硬上限 = 章节硬上限）；
+#   - `EPISODE_TARGET_COMFORT_SEC` = 150s 首选舒适值夹进 [min, hard]（超过硬上限
+#     的章节本来就必须拆集，舒适阈值不可能高于硬上限，也不应低于每集下限）。
+# 显式 `EPISODE_*` 仍优先，但必须落在 `DURATION_*` 合同内；排序/包含关系在
+# `episode_split_settings()` 调用点显式 ValueError（不静默夹取）。校验放在运行期
+# 而非 import 期：动态分集默认关闭，配置非法不应把无关入口（含预检工具）直接打崩，
+# `shared.env_guard._check_episode_band` 负责在入口前给出结构化问题。
 # ============================================================================
 def _read_bool_flag(raw: object, *, default: bool = False) -> bool:
     s = str(raw if raw is not None else "").strip().lower()
@@ -870,17 +881,71 @@ def _read_bool_flag(raw: object, *, default: bool = False) -> bool:
     return s in ("1", "true", "yes", "on")
 
 
-EPISODE_SPLIT_ENABLED = _read_bool_flag(os.getenv("EPISODE_SPLIT_ENABLED", "0"), default=False)
-EPISODE_TARGET_COMFORT_SEC = _duration_setting("EPISODE_TARGET_COMFORT_SEC", 150)
-EPISODE_HARD_MAX_SEC = _duration_setting("EPISODE_HARD_MAX_SEC", 180)
-EPISODE_MIN_SEC = _duration_setting("EPISODE_MIN_SEC", 60)
-EPISODE_MAX_COUNT = _positive_int_setting("EPISODE_MAX_COUNT", 4, minimum=1)
-if not (EPISODE_MIN_SEC <= EPISODE_TARGET_COMFORT_SEC <= EPISODE_HARD_MAX_SEC):
-    raise ValueError(
-        "episode split bounds require EPISODE_MIN_SEC <= EPISODE_TARGET_COMFORT_SEC "
-        "<= EPISODE_HARD_MAX_SEC; got "
-        f"{EPISODE_MIN_SEC:g}, {EPISODE_TARGET_COMFORT_SEC:g}, {EPISODE_HARD_MAX_SEC:g}"
+#: 动态分集「整章不拆」的首选舒适上限；仅在不超过硬上限时生效。
+_EPISODE_COMFORT_PREFERRED_SEC = 150.0
+
+
+def episode_band_defaults(duration_min: float, duration_max: float) -> dict[str, float]:
+    """动态分集默认带 = 从时长合同派生（唯一派生规则，config 与 env_guard 共用）.
+
+    舒适阈值取 150s 首选值，再夹进 `[duration_min, duration_max]`：既不能高于
+    硬上限（高于硬上限本来就必然拆集），也不能低于每集下限。
+    """
+    return {
+        "min_sec": float(duration_min),
+        "target_comfort_sec": min(
+            max(_EPISODE_COMFORT_PREFERRED_SEC, float(duration_min)),
+            float(duration_max)),
+        "hard_max_sec": float(duration_max),
+    }
+
+
+def episode_band_problems(
+    min_sec: float,
+    target_comfort_sec: float,
+    hard_max_sec: float,
+    *,
+    duration_min: float,
+    duration_max: float,
+) -> list[tuple[tuple[str, ...], str]]:
+    """分集带与时长合同的包含/排序问题（纯函数；空列表 = 一致）.
+
+    返回 `[(相关配置键, 人类可读原因), ...]`，供 `episode_split_settings()`
+    抛 ValueError 与 `shared.env_guard` 生成结构化问题共用**同一份**判据。
+    """
+    problems: list[tuple[tuple[str, ...], str]] = []
+    if min_sec < duration_min:
+        problems.append((
+            ("EPISODE_MIN_SEC", "DURATION_MIN_SEC"),
+            f"EPISODE_MIN_SEC={min_sec:g} 低于章节时长下限 "
+            f"DURATION_MIN_SEC={duration_min:g}"))
+    if hard_max_sec > duration_max:
+        problems.append((
+            ("EPISODE_HARD_MAX_SEC", "DURATION_MAX_SEC"),
+            f"EPISODE_HARD_MAX_SEC={hard_max_sec:g} 超过章节硬上限 "
+            f"DURATION_MAX_SEC={duration_max:g}"))
+    if not (min_sec <= target_comfort_sec <= hard_max_sec):
+        problems.append((
+            ("EPISODE_MIN_SEC", "EPISODE_TARGET_COMFORT_SEC", "EPISODE_HARD_MAX_SEC"),
+            "要求 EPISODE_MIN_SEC <= EPISODE_TARGET_COMFORT_SEC <= "
+            "EPISODE_HARD_MAX_SEC，实际 "
+            f"{min_sec:g} / {target_comfort_sec:g} / {hard_max_sec:g}"))
+    return problems
+
+
+def _episode_bounds_from_env() -> tuple[float, float, float]:
+    """读取 EPISODE_*（未配置时按 DURATION_* 派生默认值）；只解析不校验排序."""
+    defaults = episode_band_defaults(DURATION_MIN_SEC, DURATION_MAX_SEC)
+    return (
+        _duration_setting("EPISODE_MIN_SEC", defaults["min_sec"]),
+        _duration_setting("EPISODE_TARGET_COMFORT_SEC", defaults["target_comfort_sec"]),
+        _duration_setting("EPISODE_HARD_MAX_SEC", defaults["hard_max_sec"]),
     )
+
+
+EPISODE_SPLIT_ENABLED = _read_bool_flag(os.getenv("EPISODE_SPLIT_ENABLED", "0"), default=False)
+EPISODE_MIN_SEC, EPISODE_TARGET_COMFORT_SEC, EPISODE_HARD_MAX_SEC = _episode_bounds_from_env()
+EPISODE_MAX_COUNT = _positive_int_setting("EPISODE_MAX_COUNT", 4, minimum=1)
 
 
 def episode_split_enabled() -> bool:
@@ -889,17 +954,21 @@ def episode_split_enabled() -> bool:
 
 
 def episode_split_settings() -> dict:
-    """读取当前生效的动态分集装箱边界并校验合法性."""
+    """读取当前生效的动态分集边界并与 `DURATION_*` 校验单源一致性.
+
+    非法组合显式 `ValueError`（列出每个违反项），不静默夹取到合法带。
+    """
     enabled = episode_split_enabled()
-    comfort = _duration_setting("EPISODE_TARGET_COMFORT_SEC", 150)
-    hard_max = _duration_setting("EPISODE_HARD_MAX_SEC", 180)
-    min_sec = _duration_setting("EPISODE_MIN_SEC", 60)
+    min_sec, comfort, hard_max = _episode_bounds_from_env()
     max_count = _positive_int_setting("EPISODE_MAX_COUNT", 4, minimum=1)
-    if not (min_sec <= comfort <= hard_max):
+    problems = episode_band_problems(
+        min_sec, comfort, hard_max,
+        duration_min=DURATION_MIN_SEC, duration_max=DURATION_MAX_SEC)
+    if problems:
+        detail = "\n".join(f"- {message}" for _keys, message in problems)
         raise ValueError(
-            "episode split bounds require EPISODE_MIN_SEC <= EPISODE_TARGET_COMFORT_SEC "
-            f"<= EPISODE_HARD_MAX_SEC; got {min_sec:g}, {comfort:g}, {hard_max:g}"
-        )
+            "动态分集时长带非法（EPISODE_* 必须落在 DURATION_* 时长合同内，不静默夹取）：\n"
+            + detail)
     return {
         "enabled": enabled,
         "target_comfort_sec": comfort,

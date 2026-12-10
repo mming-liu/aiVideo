@@ -29,6 +29,18 @@ from tests.integration.downstream_fixtures import (
 REPO_ROOT = Path(__file__).resolve().parents[2]
 
 
+def _ready_request(entry: dict, idx: int) -> dict:
+    """消费 plan entry 的显式契约：``request`` 只在 ready/完成组装的 entry 上非空.
+
+    未 ready 时显式失败并给出 verdict/code，不把缺失的 ``request`` 吞成空 dict，
+    也不让 KeyError 替我们报告「这一镜没 ready」。
+    """
+    verdict, code = entry.get("verdict"), entry.get("code")
+    if verdict != "ready" or entry.get("request") is None:
+        pytest.fail(f"shot {idx} 未 ready：verdict={verdict} code={code}")
+    return entry["request"]
+
+
 def _setup_mixed_chapter(tmp_path: Path, monkeypatch, *, chapter: int = 8, policies: dict | None = None):
     monkeypatch.setenv("OUTPUT_BASE", str(tmp_path / "out"))
     monkeypatch.setenv("NOVEL_NAME", "匿名样本作品")
@@ -109,8 +121,8 @@ def test_s03_build_plan_single_command_mixed_policies(tmp_path, monkeypatch):
     by_idx = {int(s["shot_index"]): s for s in plan["shots"]}
     assert by_idx[1]["media_policy"] == "auto"
     assert by_idx[2]["media_policy"] == "first_only"
-    roles_1 = [r["role"] for r in by_idx[1]["request"]["references"]]
-    roles_2 = [r["role"] for r in by_idx[2]["request"]["references"]]
+    roles_1 = [r["role"] for r in _ready_request(by_idx[1], 1)["references"]]
+    roles_2 = [r["role"] for r in _ready_request(by_idx[2], 2)["references"]]
     assert roles_1 == ["first_frame", "last_frame"]
     assert roles_2 == ["first_frame"]
     assert os.getenv("VIDEO_MEDIA_POLICY") == "auto"

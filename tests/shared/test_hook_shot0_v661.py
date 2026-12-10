@@ -167,6 +167,44 @@ def test_threat_shadow_not_counted_negative_kf():
     assert _threat_shadow_not_counted(vis_shot, "first_frame", _CHARS) is False
 
 
+# ── WP1-2（2026-12-10）：期望人数与 prompt 层同判据（spec_threat_visible）──
+
+def test_expected_persons_visible_threat_in_spec_is_not_subtracted():
+    """spec on_screen=true 的威胁源一律按 spec 计数（与 prompt 层同源）.
+
+    style_prefix 在 fl_governed 下按 `spec_threat_visible` 计数：spec 有
+    on_screen=true 的威胁源时 prompt 写「总共 N 人」。QC 若再用
+    `_threat_visible_in` 关键词窗口扣减就会与 prompt 互斥——S11_lf 实测
+    「短刃已没入…神秘人推臂前送」不在可见提示词表 → 旧实现误扣 1（prompt
+    名单 2 / QC 期望 1），正确画面被判 extra_person 连烧 3 次。
+    """
+    from shared.image_qc import _adjust_expected_for_shadow
+
+    # hook 夹具 ff：刺客 on_screen=True（pose=潜伏水下）——prompt 按 spec 计 3 人
+    hook = _hook_shot()
+    raw_hook = _expected_persons(hook, "first_frame", _CHARS)
+    assert raw_hook == 3
+    assert _adjust_expected_for_shadow(hook, "first_frame", _CHARS, raw_hook) == 3
+
+    shot = {
+        "index": 11,
+        "ff_desc": "刺客踞蹲船舷，右手短刃扬起半空，乙仰卧未及反应",
+        "lf_desc": "短刃已没入乙心口，刺客推臂前送，乙双目圆睁",
+        "motion_desc": "短刃刺入乙心口",
+        "frame_layouts": {
+            "ff": [{"name": "刺客", "on_screen": True, "pose": "踞蹲船舷扬刃"},
+                   {"name": "乙", "on_screen": True, "pose": "仰卧"}],
+            "lf": [{"name": "刺客", "on_screen": True, "pose": "推臂前送"},
+                   {"name": "乙", "on_screen": True, "pose": "仰卧双目圆睁"}],
+            "kfs": [],
+        },
+    }
+    chars = [{"identifier": "乙"}, {"identifier": "刺客"}]
+    raw = _expected_persons(shot, "last_frame", chars)
+    assert raw == 2
+    assert _adjust_expected_for_shadow(shot, "last_frame", chars, raw) == 2
+
+
 # ── 根因3 尾巴：kf「环境构图与首帧保持一致」恒定尾巴已改 ───────────
 
 def test_kf_desc_full_no_layout_lock_tail():

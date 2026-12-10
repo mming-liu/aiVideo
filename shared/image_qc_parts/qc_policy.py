@@ -47,6 +47,12 @@ HARD_GATE_CATEGORIES = frozenset({
     # 独立类别才能穿过出口 apply_issue_policy（原来复用 body_deformity 会被降级，
     # 开关等于死配置）。
     "severe_physical_defect",
+    # WP1-2（2026-12-10）：compare_v2 新增 3 类硬拦截视觉故障——同角色分身、
+    # 主要主体被画框裁切、站立角色踩踏躺卧角色。S22_ff/ S16_lf 实测这些缺陷
+    # 存在时 QC 仍给 clean_pass，故直接进 hard tier（critical 可一票拒收）。
+    "duplicate_character_clone",
+    "subject_edge_crop",
+    "body_overlap_trample",
 })
 
 #: 明确只作诊断（只记录、不删帧）的类别。

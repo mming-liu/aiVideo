@@ -7,11 +7,14 @@
 `plan_feasibility.find_legal_split`（超长单事件合法句末切分单源）、
 `shared.presentation_contract`（视图拆解与子计划同源重投影）。
 
-原则：
-- 整章预估时长 `<= EPISODE_TARGET_COMFORT_SEC`（默认 150s）⇒ `N=1`，原样走单集路径；
-- 超出 150s ⇒ 严格沿完整 `events` 边界顺序装箱成 `2..N` 集（目标 90–150s，
-  硬上限 180s，过短尾段 <60s 并回前集，受 `EPISODE_MAX_COUNT` 约束）；
-- 仅当**单个事件自身**超出硬上限（180s）时，才在该事件内部先按节拍边界、
+原则（分集阈值由 `shared.config.episode_split_settings()` 统一读取；默认值从
+`DURATION_*` 时长合同派生，不再写死 150/180/60）：
+- 整章预估时长 `<= EPISODE_TARGET_COMFORT_SEC` ⇒ `N=1`，原样走单集路径；
+- 超出舒适阈值 ⇒ 严格沿完整 `events` 边界顺序装箱成 `2..N` 集（子集目标带复用
+  `DURATION_TARGET_MIN/MAX_SEC`，硬上限 = `EPISODE_HARD_MAX_SEC`（默认跟随
+  `DURATION_MAX_SEC`），过短尾段 <`EPISODE_MIN_SEC` 并回前集，受
+  `EPISODE_MAX_COUNT` 约束）；
+- 仅当**单个事件自身**超出硬上限时，才在该事件内部先按节拍边界、
   再按 `find_legal_split` 合法句末边界切分后装箱；
 - 产出的每集事件切片均通过 `plan_from_view` 同源投影为独立可执行的 `sub_plan`。
 """
@@ -23,6 +26,7 @@ import math
 from pathlib import Path
 from typing import Any
 
+from shared import config as shared_config
 from shared import presentation_contract as pc
 from shared.config import episode_split_settings
 from shared.json_io import atomic_dump_json
@@ -911,13 +915,30 @@ EPISODE_OUTLINE_FILE_ENV = "STEP01_EPISODE_OUTLINE_FILE"
 
 
 def compute_episode_duration_bounds(est_sec: float | None = None) -> dict[str, int]:
-    """Compute effective per-episode duration band env settings within configured hard ceiling."""
+    """Compute effective per-episode duration band env settings.
+
+    WP3-4c 单源收敛：每集子进程仍是 Step01 运行，必须受**同一份** `DURATION_*`
+    时长合同约束——硬上限不超过 `DURATION_MAX_SEC`，下限不低于
+    `DURATION_MIN_SEC`，目标带直接复用 `DURATION_TARGET_MIN/MAX_SEC`（不再用
+    comfort 派生 90–150 的第二套带，也不再把 `EPISODE_HARD_MAX_SEC` 原样当子进程
+    `DURATION_MAX_SEC`）。各值按整数带向下取整，保证注入带恒在父合同内。
+
+    `est_sec` 保留原位（历史调用方按每集预估传参，便于后续按需收窄）；本带不随
+    单集预估缩放，分集阈值统一由 `episode_split_settings()` 校验。
+    """
     cfg = episode_split_settings()
-    hard_max = int(math.ceil(cfg["hard_max_sec"]))
-    comfort = int(math.ceil(cfg["target_comfort_sec"]))
-    min_sec = int(math.floor(cfg["min_sec"]))
-    target_min = max(min_sec, min(90, comfort))
-    target_max = max(target_min, min(comfort, hard_max))
+    duration_min = float(shared_config.DURATION_MIN_SEC)
+    duration_max = float(shared_config.DURATION_MAX_SEC)
+    # 下限取两者较大、上限取两者较小：EPISODE_* 只能在 DURATION_* 合同内收窄，
+    # 不能放宽（`episode_split_settings()` 已拒绝越界配置，这里再做整型取整兜底）。
+    min_sec = max(int(math.floor(duration_min)), int(math.floor(cfg["min_sec"])))
+    hard_max = min(int(math.floor(duration_max)), int(math.floor(cfg["hard_max_sec"])))
+    target_min = int(math.floor(float(shared_config.DURATION_TARGET_MIN_SEC)))
+    target_max = int(math.floor(float(shared_config.DURATION_TARGET_MAX_SEC)))
+    # 子进程 config 会再校验 DURATION_MIN <= TARGET_MIN <= TARGET_MAX <= DURATION_MAX；
+    # 显式 EPISODE_MIN/HARD 收窄后把目标带夹进同一区间，保持合法且语义不变。
+    target_min = min(max(target_min, min_sec), hard_max)
+    target_max = min(max(target_max, target_min), hard_max)
     return {
         "DURATION_MIN_SEC": min_sec,
         "DURATION_TARGET_MIN_SEC": target_min,

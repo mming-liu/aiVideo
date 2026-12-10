@@ -2,7 +2,9 @@
 """Stage 2 离线单元测试：事件边界动态分集、交接链与入口编排（匿名夹具、零真实请求）."""
 from __future__ import annotations
 
+import json
 import os
+import subprocess
 import sys
 from pathlib import Path
 
@@ -86,10 +88,12 @@ def isolated_env(monkeypatch, tmp_path):
     monkeypatch.setenv("BOOK_INDEX", "1")
     monkeypatch.setenv("BOOK_NAME", "第一卷")
     monkeypatch.setenv("NOVEL_CHAPTER", "1")
-    monkeypatch.delenv("EPISODE_DIR", raising=False)
-    monkeypatch.delenv("STEP01_EPISODE", raising=False)
-    monkeypatch.delenv("STEP01_PRIOR_EPISODE_DIR", raising=False)
-    monkeypatch.delenv("EPISODE_SPLIT_ENABLED", raising=False)
+    # 分集配置与路径键一律清空：断言默认/派生语义，不能被开发机 .env / shell 漂移影响。
+    for key in ("EPISODE_DIR", "STEP01_EPISODE", "STEP01_PRIOR_EPISODE_DIR",
+                "EPISODE_SPLIT_ENABLED", "EPISODE_MIN_SEC",
+                "EPISODE_TARGET_COMFORT_SEC", "EPISODE_HARD_MAX_SEC",
+                "EPISODE_MAX_COUNT"):
+        monkeypatch.delenv(key, raising=False)
     try:
         yield tmp_path
     finally:
@@ -103,15 +107,98 @@ def isolated_env(monkeypatch, tmp_path):
 def test_episode_split_default_off_and_settings(isolated_env, monkeypatch):
     assert shared_config.episode_split_enabled() is False
     cfg = shared_config.episode_split_settings()
+    defaults = shared_config.episode_band_defaults(
+        shared_config.DURATION_MIN_SEC, shared_config.DURATION_MAX_SEC)
     assert cfg["enabled"] is False
-    assert cfg["target_comfort_sec"] == 150
-    assert cfg["hard_max_sec"] == 180
-    assert cfg["min_sec"] == 60
+    # WP3-4c 单源：未配置 EPISODE_* 时全部由 DURATION_* 派生，不再写死 150/180/60。
+    assert cfg["min_sec"] == defaults["min_sec"] == shared_config.DURATION_MIN_SEC
+    assert cfg["hard_max_sec"] == defaults["hard_max_sec"] == shared_config.DURATION_MAX_SEC
+    assert cfg["target_comfort_sec"] == defaults["target_comfort_sec"]
+    assert cfg["target_comfort_sec"] <= cfg["hard_max_sec"]
+    assert cfg["min_sec"] <= cfg["target_comfort_sec"] <= cfg["hard_max_sec"]
     assert cfg["max_count"] == 4
 
     monkeypatch.setenv("EPISODE_SPLIT_ENABLED", "1")
     cfg_on = shared_config.episode_split_settings()
     assert cfg_on["enabled"] is True
+
+
+def test_compute_episode_duration_bounds_reuses_duration_contract(isolated_env):
+    """子进程时长带 = 同一份 DURATION_* 合同（不再把 EPISODE_HARD_MAX_SEC 当新上限）."""
+    bounds = es.compute_episode_duration_bounds()
+    assert bounds["DURATION_MIN_SEC"] == int(shared_config.DURATION_MIN_SEC)
+    assert bounds["DURATION_TARGET_MIN_SEC"] == int(shared_config.DURATION_TARGET_MIN_SEC)
+    assert bounds["DURATION_TARGET_MAX_SEC"] == int(shared_config.DURATION_TARGET_MAX_SEC)
+    assert bounds["DURATION_MAX_SEC"] == int(shared_config.DURATION_MAX_SEC)
+    assert bounds["DURATION_MIN_SEC"] <= bounds["DURATION_TARGET_MIN_SEC"]
+    assert bounds["DURATION_TARGET_MIN_SEC"] <= bounds["DURATION_TARGET_MAX_SEC"]
+    assert bounds["DURATION_TARGET_MAX_SEC"] <= bounds["DURATION_MAX_SEC"]
+
+
+def test_compute_episode_duration_bounds_caps_at_duration_max(isolated_env, monkeypatch):
+    """现场 DURATION_MAX_SEC=170 时动态分集上限收敛到 170（旧实现无脑注入 EPISODE_HARD_MAX_SEC）."""
+    monkeypatch.setattr(shared_config, "DURATION_MAX_SEC", 170.0)
+    bounds = es.compute_episode_duration_bounds()
+    assert bounds["DURATION_MAX_SEC"] <= 170
+    assert bounds["DURATION_MAX_SEC"] == 170
+
+
+def test_compute_episode_duration_bounds_rejects_band_outside_contract(
+        isolated_env, monkeypatch):
+    """非法组合显式 ValueError（不静默夹取），并点名越界配置键."""
+    monkeypatch.setattr(shared_config, "DURATION_MAX_SEC", 170.0)
+    monkeypatch.setenv("EPISODE_HARD_MAX_SEC", "180")
+    with pytest.raises(ValueError, match="EPISODE_HARD_MAX_SEC"):
+        es.compute_episode_duration_bounds()
+
+    monkeypatch.setenv("EPISODE_HARD_MAX_SEC", "170")
+    monkeypatch.setenv("EPISODE_MIN_SEC", "30")           # < DURATION_MIN_SEC=60
+    with pytest.raises(ValueError, match="EPISODE_MIN_SEC"):
+        es.compute_episode_duration_bounds()
+
+    monkeypatch.setenv("EPISODE_MIN_SEC", "60")
+    monkeypatch.setenv("EPISODE_TARGET_COMFORT_SEC", "200")  # > 硬上限 170
+    with pytest.raises(ValueError, match="EPISODE_TARGET_COMFORT_SEC"):
+        es.compute_episode_duration_bounds()
+
+
+def test_compute_episode_duration_bounds_subprocess_uses_env_duration_contract(tmp_path):
+    """真实 import 链：DURATION_MAX_SEC=170 时子进程带收敛 60–170 / 85–110（不漂移）."""
+    code = (
+        "import dotenv\n"
+        "dotenv.load_dotenv = lambda *args, **kwargs: None\n"
+        "import json\n"
+        "from step01_script_gen.episode_split import compute_episode_duration_bounds\n"
+        "print(json.dumps(compute_episode_duration_bounds(), sort_keys=True))\n"
+    )
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith(("EPISODE_", "DURATION_"))}
+    env.update({
+        "DURATION_MIN_SEC": "60",
+        "DURATION_MAX_SEC": "170",
+        "DURATION_TARGET_MIN_SEC": "85",
+        "DURATION_TARGET_MAX_SEC": "110",
+        "VOICE_ADAPTATION_ENABLED": "0",
+        "HOOK_ENABLED": "0",
+        "OUTPUT_BASE": str(tmp_path / "out"),
+        "NOVEL_NAME": "匿名测试作品",
+        "BOOK_NAME": "第一卷",
+        "BOOK_INDEX": "1",
+        "NOVEL_CHAPTER": "1",
+        "PYTHONIOENCODING": "utf-8",
+    })
+    repo = Path(__file__).resolve().parents[2]
+    proc = subprocess.run([sys.executable, "-c", code], cwd=str(repo), env=env,
+                          capture_output=True, text=True, encoding="utf-8",
+                          errors="replace", timeout=180)
+    assert proc.returncode == 0, proc.stderr[-2000:]
+    bounds = json.loads(proc.stdout.strip().splitlines()[-1])
+    assert bounds == {
+        "DURATION_MIN_SEC": 60,
+        "DURATION_TARGET_MIN_SEC": 85,
+        "DURATION_TARGET_MAX_SEC": 110,
+        "DURATION_MAX_SEC": 170,
+    }
 
 
 def test_run_scope_episode_and_compat_paths(isolated_env):

@@ -8,6 +8,10 @@
 
 除 key 外还核对 ``source.scope``、``script_revision`` 与执行要求；差异必须定位到
 具体字段，不能只比一个 hash。
+
+另锁 plan entry 的 ``request`` 契约（WP4 Bug2）：每条 entry 都显式带 ``request``
+键，只在冻结请求组装完成的分支非 None；提前 blocked/pending 的 entry 为 None，
+消费方必须先断 verdict 再解引用（不允许 KeyError 变成偶发失败）。
 """
 from __future__ import annotations
 
@@ -142,3 +146,66 @@ def test_plan_and_submit_request_key_same(tmp_path, monkeypatch):
     }
     assert frozen["source"]["scope"] == SCOPE
     assert frozen["source"]["script_revision"] == rev
+
+
+# ---------------------------------------------------------------------------
+# plan entry 的 request 契约（WP4 Bug2：未 ready 的镜不得以 KeyError 暴露）
+# ---------------------------------------------------------------------------
+#: ``FrozenVideoRequest.to_dict()`` 的键集合（video_request.v1）；ready entry 的
+#: request 必须与它一致（向后兼容：键集合与字段内容不因本契约而变）。
+_FROZEN_REQUEST_KEYS = frozenset({
+    "request_id", "provider", "model_id", "mode", "prompt", "media_mode",
+    "parameters", "references", "requirements", "source", "capability_revision",
+    "media_selection", "request_key", "schema_version",
+})
+
+
+def _single_shot_plan(tmp_path, monkeypatch, *, with_frames: bool) -> dict:
+    """用本文件既有夹具构造单镜 plan；``with_frames=False`` 等价于删掉该镜帧目录."""
+    _env(monkeypatch, tmp_path)
+    shots_dir = tmp_path / "shots"
+    if with_frames:
+        _frames(shots_dir)
+    else:
+        shots_dir.mkdir(parents=True, exist_ok=True)
+    shot = _shot()
+    return m.build_plan(_script(shot), shots_dir, only_indices={SHOT_INDEX},
+                        chapter=1, provider="volcengine", model_id=MODEL,
+                        visual_plan=_visual_plan(shot), scope=SCOPE)
+
+
+def test_plan_ready_entry_keeps_frozen_request_dict(tmp_path, monkeypatch):
+    """ready entry：request 仍是 frozen dict，键集合与 video_request.v1 现状一致."""
+    plan = _single_shot_plan(tmp_path, monkeypatch, with_frames=True)
+    assert plan["ready"] == 1 and plan["blocked"] == 0, plan["shots"]
+    entry = plan["shots"][0]
+    assert entry["verdict"] == "ready", entry
+    request = entry["request"]
+    assert isinstance(request, dict), entry
+    assert set(request) == set(_FROZEN_REQUEST_KEYS), sorted(request)
+    assert request["schema_version"] == "video_request.v1"
+    assert request["request_key"] == entry["request_key"]
+    assert request["source"]["scope"] == SCOPE
+
+
+def test_plan_blocked_entry_has_explicit_null_request(tmp_path, monkeypatch):
+    """删帧目录 ⇒ frames_missing blocked；request 键必须显式存在且为 None."""
+    plan = _single_shot_plan(tmp_path, monkeypatch, with_frames=False)
+    entry = plan["shots"][0]
+    assert entry["verdict"] == "blocked", entry
+    assert entry["code"] == "frames_missing", entry
+    assert "request" in entry, "entry 契约：request 键必须始终存在"
+    assert entry["request"] is None
+    assert "request_key" not in entry, "未组装完成不得出现 request_key"
+
+
+def test_plan_pending_entry_has_explicit_null_request(tmp_path, monkeypatch):
+    """provider 无 prepared 入口 ⇒ pending；request 键同样显式为 None."""
+    monkeypatch.setattr("_video_gen.create_service", lambda provider=None: None)
+    plan = _single_shot_plan(tmp_path, monkeypatch, with_frames=True)
+    entry = plan["shots"][0]
+    assert entry["verdict"] == "pending", entry
+    assert entry["code"] == "prepared_pending_verification", entry
+    assert "request" in entry, "entry 契约：request 键必须始终存在"
+    assert entry["request"] is None
+    assert "request_key" not in entry, "未组装完成不得出现 request_key"

@@ -133,8 +133,24 @@ def _resolve_ledger_qc_verdict(
     qc_last=None,
     kf_index: int | None = None,
     spatial_context: dict | None = None,
+    empty_scene: bool = False,
 ) -> tuple[str, str, str]:
-    """Derive (defect_class, qc_verdict, detail) from authoritative qc_state()."""
+    """Derive (defect_class, qc_verdict, detail) from authoritative qc_state().
+
+    WP1-2（2026-12-10）：账本不得在**结构化告警/人数偏差**存在时记 `clean_pass`。
+    根因：`S22_ff` 实测有同角色分身 + 马头被画框裁切 + 载具占幅失控，QC 账本仍是
+    `person_count=1 / clean_pass`——"PASS 不能代替人工看图"。这里在读侧再核一次：
+
+    - 任一硬拦截视觉故障类别（分身/主体切边/踩踏）或 critical issue ⇒ `qc_rejected`；
+    - sidecar 记录的人数与按名单重算的期望人数不一致 ⇒ `qc_rejected`；
+    - 有 warning/issue 但无上述硬项 ⇒ `warning_only_pass`（不再冒充 clean_pass）；
+    - `qc_state` 不可用时不得回退 clean_pass（旧实现会伪造通过），改报 `qc_call_failed`。
+    """
+    # 硬拦截视觉故障类别（与 image_qc_parts.qc_policy.HARD_GATE_CATEGORIES 同源；
+    # 本地再列一次是为了不依赖 QC 模块导入成功——账本读取必须 fail-closed）。
+    hard_fault_categories = frozenset({
+        "duplicate_character_clone", "subject_edge_crop", "body_overlap_trample",
+    })
     if qc_last is not None and not getattr(qc_last, "ok", True):
         return FAILURE_QC_DISPUTE, "qc_call_failed", str(getattr(qc_last, "error", ""))
     try:
@@ -145,20 +161,57 @@ def _resolve_ledger_qc_verdict(
         )
         state = qc_state(Path(frame_path), expected_frame=meta)
         status = str(state.get("status") or "")
-        verdict_detail = str((state.get("data") or {}).get("verdict_detail") or "")
+        data = state.get("data") or {}
+        verdict_detail = str(data.get("verdict_detail") or "")
         if status == "qc_call_failed":
-            return FAILURE_QC_DISPUTE, "qc_call_failed", str((state.get("data") or {}).get("error") or "")
+            return FAILURE_QC_DISPUTE, "qc_call_failed", str(data.get("error") or "")
         if status == "qc_rejected" or qc_critical:
             return FAILURE_STOCHASTIC_MISS, "qc_rejected", verdict_detail or "critical_reject"
         if status == "qc_passed":
-            return "none", "qc_passed", verdict_detail or "clean_pass"
+            issues = data.get("issues") if isinstance(data.get("issues"), list) else []
+            categories = {str((i or {}).get("category") or "") for i in issues}
+            has_critical = any(
+                str((i or {}).get("severity") or "").lower() == "critical" for i in issues)
+            if has_critical or categories & hard_fault_categories:
+                _cats = "、".join(sorted(c for c in categories & hard_fault_categories)) \
+                    or "critical"
+                return (FAILURE_STOCHASTIC_MISS, "qc_rejected",
+                        f"structured_fault:{_cats}")
+            # 人数偏差：sidecar 记录值 vs 按名单重算（容差 0——偏差即不得 clean_pass）
+            expected = _recompute_expected_person_count(
+                shot, frame_kind, characters, kf_index, empty_scene)
+            person_count = data.get("person_count")
+            if expected is not None and isinstance(person_count, int) \
+                    and not isinstance(person_count, bool) \
+                    and int(person_count) != int(expected):
+                return (FAILURE_STOCHASTIC_MISS, "qc_rejected",
+                        f"person_count_mismatch:{person_count}!={expected}")
+            return "none", "qc_passed", ("warning_only_pass" if issues else "clean_pass")
         if status:
             return "none", status, verdict_detail
-    except Exception:
-        pass
+    except Exception as exc:  # noqa: BLE001 - 账本读取失败必须显式，不得伪装 clean_pass
+        return FAILURE_QC_DISPUTE, "qc_call_failed", f"ledger_qc_state_failed: {exc}"
     if qc_critical:
         return FAILURE_STOCHASTIC_MISS, "qc_rejected", "critical_reject"
-    return "none", "qc_passed", "clean_pass"
+    # 旧实现此处返回 "none"/"qc_passed"/"clean_pass"（QC 状态不可得时伪造通过）；
+    # fail-closed：状态读不到就不许写 clean_pass。
+    return FAILURE_QC_DISPUTE, "qc_call_failed", "ledger_qc_state_unavailable"
+
+
+def _recompute_expected_person_count(
+    shot: dict,
+    frame_kind: str,
+    characters: list | None,
+    kf_index: int | None,
+    empty_scene: bool,
+) -> int | None:
+    """按 QC 同一事实源重算本帧期望人数（账本读侧校验用；失败返回 None）."""
+    try:
+        from shared.image_qc_parts.compare_v2 import _expected_person_count
+        return _expected_person_count(
+            shot, frame_kind, characters, kf_index, bool(empty_scene))
+    except Exception:
+        return None
 
 def _check_frame_contract_preflight(
     shot: dict,

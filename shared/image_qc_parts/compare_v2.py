@@ -51,14 +51,28 @@ DEFAULT_LABEL_PREV = "上游基准帧"
 DEFAULT_LABEL_TARGET = "待检帧 TARGET"
 
 #: 5 个严格 JSON 检查项 → legacy 兼容 issue category（severity 一律 critical）。
+#: WP1-2（2026-12-10）：新增 3 类**硬拦截视觉故障**——同角色分身、主体画框裁切、
+#: 站立角色踩踏躺卧角色。S22_ff 实测这些缺陷存在时 compare_v2 仍给 clean_pass，
+#: 账本 person_count=1 掩盖了画面里的第二个同角色。三类均映射到同名 issue 类别，
+#: 并在 qc_policy.HARD_GATE_CATEGORIES 中登记为 hard gate。
 _FIELD_ISSUE_CATEGORIES = {
     "identity_match": "subject_consistency",
     "scale_and_space_match": "scene_consistency",
     "action_and_props_match": "action_mismatch",
     "text_watermark_clean": "text_watermark",
     "anatomy_severe_defect": "body_deformity",
+    "duplicate_character_clone": "duplicate_character_clone",
+    "subject_edge_crop": "subject_edge_crop",
+    "body_overlap_trample": "body_overlap_trample",
 }
 _JSON_CHECK_FIELDS = tuple(_FIELD_ISSUE_CATEGORIES)
+
+#: WP1-2：compare_v2 的人数硬判容差（默认 0——与期望名单不一致即 REJECT）。
+#: 刻意与 legacy 的 `QC_PERSON_TOLERANCE` 分离：legacy 容差可放宽到 1 用于抑制
+#: 历史误报，但 compare_v2 的清点是逐人形列举后的确定性结论，不允许"多 1 个人
+#: 也算通过"（S22_ff 就是容差 1 + 未清点分身共同放过的）。
+_COMPARE_PERSON_TOLERANCE_ENV = "QC_COMPARE_PERSON_TOLERANCE"
+
 
 
 # ============================================================================
@@ -352,6 +366,14 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
         "  其余格是参考图/上游基准帧（用于对比身份、尺度与空间关系）。",
         "- 请只评审 TARGET 格，并把 TARGET 与参考/上游基准对比。",
         "",
+        "第一步（必须先做）：全图人形清点。逐个列出 TARGET 中**所有**可见人形轮廓，",
+        "**包括**：主画面人物、车篷/车厢/门后/树后探出的第二个人形、远景背景里的小人、",
+        "被载具或道具遮挡的半身/局部、与主角同脸同发型同装束的**分身/复制体**。",
+        "水面倒影、阴影轮廓、画像/雕像/人偶不算人物。",
+        "只有完成逐人清点后才给总数 `person_count_target`，且**总数必须等于清点条数**。",
+        "允许出现 0 人（空镜）；清点结果直接写进 `person_count_breakdown`，每条一句",
+        "（位置 + 身份/装束简述，如「车篷上方：青衣小帽男子（与车夫同装束）」）。",
+        "",
         "本帧精简规格：",
         spec_text,
         f"期望 TARGET 中实体人物数量：{count_text}（蒙面/背影/水中半身都算实体人物；"
@@ -359,37 +381,50 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
         "",
         "检查项（全部针对 TARGET）：",
         "1. person_count_target：TARGET 中可见的实体人物数量（必须返回整数）。",
-        "2. identity_match：角色身份/外观是否与规格一致且未与画外/其他角色错乱互换"
+        "2. person_count_breakdown：逐个可见人形的位置+身份简述数组"
+        "（必须与第 1 项总数严格等长）。",
+        "3. identity_match：角色身份/外观是否与规格一致且未与画外/其他角色错乱互换"
         "（脸型、发色、服装主色、蒙面等关键身份锚点，并拦截跨镜配角/刺客换人及 3D 写实与 2D 卡通画风跳变）。",
-        "3. scale_and_space_match：载具/场景物体相对人物的尺度是否合理、无严重缩水/畸变，"
+        "4. scale_and_space_match：载具/场景物体相对人物的尺度是否合理、无严重缩水/畸变，"
         "空间位置/承载关系是否与规格一致，画外角色是否误入画面、排除区域是否被展示"
         "（重点拦截：船只缩水成单人澡盆、人物悬空/落于船外水面、无马孤立或悬空车架）。",
-        "4. action_and_props_match：人物动作、朝向/视线、手持道具是否与规格一致"
+        "5. action_and_props_match：人物动作、朝向/视线、手持道具是否与规格一致"
         "（重点：持物手与道具是否自然分离——若手/手臂与道具融合粘连、或道具由错误角色持握，判 false）。",
-        "5. text_watermark_clean：文字合同是否满足——" + (
+        "6. text_watermark_clean：文字合同是否满足——" + (
             "本帧严禁出现任何文字（含牌匾、门牌、灯笼字、书法标题、字幕、水印、logo），出现任何文字均判 false。"
             if any("严禁任何文字" in ln for ln in reference_lines)
             else "无额外地名大字/书法标题/字幕/乱码牌匾/水印/无关 logo；"
                  "自然建筑匾额、门牌、灯笼、招牌上的正常汉字与剧情允许的载体文字均算合规豁免（conservative 豁免）。"
         ),
-        "6. anatomy_severe_defect：是否存在**严重**人体结构问题（手臂/手掌与他人或"
+        "7. anatomy_severe_defect：是否存在**严重**人体结构问题（手臂/手掌与他人或"
         "道具融合粘连、肢体断裂、多只手臂、身体结构明显错乱、手指数量明显错误）。",
+        "8. duplicate_character_clone：是否存在**同一角色的第二个复制体/分身**"
+        "（同脸、同发型、同装束、同配饰出现在另一位置，如车夫之外车篷上方又有一个同装束男子）。",
+        "9. subject_edge_crop：主要主体是否被画框边缘裁切——载具/坐骑头部、人物头部、"
+        "关键肢体被画面边缘切断（正常景深虚化与构图留白不算）。",
+        "10. body_overlap_trample：站立/行走角色的脚部是否与躺卧/倒地角色的身体、"
+        "衣袍或双腿重叠（看起来像踩在对方身上）。",
         "",
         "判定口径（重要，避免误报）：",
         "- 忽略轻微二次元画风差异、线条/上色差异、轻微手指姿态与轻微比例偏差，"
         "不得因此判 fail；但「肢体/持物手与道具融合粘连」不属于轻微细节，必须判 fail。",
         "- 仅拦「明确」问题：身份错乱、人数不符、载具明显缩水/畸变、画外角色误入、"
-        "非剧情水印/乱字、严重人体结构畸形。",
+        "非剧情水印/乱字、严重人体结构畸形、同角色分身、主体切边、踩踏重叠。",
         "- 画面之外的合理留白、构图裁切、景深虚化不算问题。",
         "",
         "只返回一个严格 JSON 对象，不要任何其他文字、解释或代码块：",
         '{"person_count_target": <整数>, '
+        '"person_count_breakdown": ["<位置+身份简述>", ...], '
         '"identity_match": {"pass": true, "reason": ""}, '
         '"scale_and_space_match": {"pass": true, "reason": ""}, '
         '"action_and_props_match": {"pass": true, "reason": ""}, '
         '"text_watermark_clean": {"pass": true, "reason": ""}, '
-        '"anatomy_severe_defect": {"pass": true, "reason": ""}}',
-        "其中 5 个检查项各为 {pass: 布尔, reason: 中文短句}；不通过时 reason 必须写明具体问题。",
+        '"anatomy_severe_defect": {"pass": true, "reason": ""}, '
+        '"duplicate_character_clone": {"pass": true, "reason": ""}, '
+        '"subject_edge_crop": {"pass": true, "reason": ""}, '
+        '"body_overlap_trample": {"pass": true, "reason": ""}}',
+        "其中 8 个检查项各为 {pass: 布尔, reason: 中文短句}；不通过时 reason 必须写明具体问题；"
+        "`person_count_breakdown` 为数组且条数必须等于 `person_count_target`。",
     ])
 
 
@@ -425,7 +460,14 @@ def _extract_json_object(raw: str) -> dict | None:
 
 
 def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None) -> QcResult:
-    """严格解析 compare_v2 判定 JSON；字段缺失/类型非法一律 ok=False（不冒充通过）."""
+    """严格解析 compare_v2 判定 JSON；字段缺失/类型非法一律 ok=False（不冒充通过）.
+
+    WP1-2（2026-12-10）：人数不再只看模型自报的整数——
+    - 必须同时给出逐人列举 `person_count_breakdown`，且条数与 `person_count_target`
+      一致；缺失/不等长 → ok=False（模型没清点就不许通过）；
+    - 人数与期望名单不一致按**严格容差**（默认 0，`QC_COMPARE_PERSON_TOLERANCE`
+      可覆盖）判 critical。
+    """
     def _failed(error: str) -> QcResult:
         return QcResult(has_hallucination=False, issues=[], ok=False,
                         raw_result=str(raw or ""), error=error)
@@ -436,6 +478,15 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None) -> 
     seen = data.get("person_count_target")
     if isinstance(seen, bool) or not isinstance(seen, int):
         return _failed("compare_v2 缺失或非法的 person_count_target（须为整数）")
+    breakdown = data.get("person_count_breakdown")
+    if not isinstance(breakdown, list) or any(
+            not isinstance(item, str) or not item.strip() for item in breakdown):
+        return _failed("compare_v2 缺失或非法的 person_count_breakdown"
+                       "（须为逐个人形位置的字符串数组）")
+    if len(breakdown) != int(seen):
+        return _failed(
+            f"compare_v2 人形清点与总数不一致：列举 {len(breakdown)} 条 vs "
+            f"person_count_target={seen}")
 
     issues: list[QcIssue] = []
     for field in _JSON_CHECK_FIELDS:
@@ -456,12 +507,15 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None) -> 
 
     # 人数断言由代码确定性比对（不信任模型对「人数不符」的自我判定）。
     if expected_count is not None:
-        tolerance = facade._PERSON_TOLERANCE
-        if abs(int(seen) - int(expected_count)) > int(tolerance):
+        try:
+            tolerance = int(os.getenv(_COMPARE_PERSON_TOLERANCE_ENV, "0").strip() or "0")
+        except (TypeError, ValueError):
+            tolerance = 0
+        if abs(int(seen) - int(expected_count)) > max(0, tolerance):
             issues.append(QcIssue(
                 category="extra_person",
                 description=(
-                    f"compare_v2 人数不符：TARGET 实体人物 {seen} vs 名单 {expected_count}"
+                    f"compare_v2 人数不符：TARGET 清点 {seen} 人 vs 名单 {expected_count}"
                     f"（容差 {tolerance}）"),
                 severity="critical",
             ))

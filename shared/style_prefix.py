@@ -1493,6 +1493,178 @@ def visual_location_hint(location: str, shot: dict | None = None) -> str:
     return loc
 
 
+# ============================================================================
+# WP1（2026-12-10）：威胁源事件状态 + 合法手持物判定（内容无关，结构化事实驱动）
+#
+# 两个实发矛盾根因：
+#   1) 通用模板无条件给「动作开始前」的首帧注入「刺客已入画，但尚未刺中任何人」，
+#      刺杀**之后**的镜头（上一镜已刺入、本镜刺客空手撤离）也被注入 → 模型被
+#      逼回绘制刃/未刺状态；
+#   2) 「非战斗镜头禁武器」模板对**任何**角色追加「徒手空拳、手中禁止握持任何
+#      物品」，与剧情合法手持物（缰绳、钓杆、灯笼、托盘…）同帧打架。
+# 两者都必须由本帧结构化事实（frame_layouts states/props）与镜头上下文判定，
+# 不能按 frame_type 一刀切。
+# ============================================================================
+
+#: 刺杀**已完成**的上下文/状态证据（当前帧描述、context_bridge 或 states）。
+_THREAT_STAB_DONE_MARKERS = (
+    "刺入", "刺中", "中刀", "中刃", "中剑", "被刺",
+    "插着短刃", "插着刀", "插在胸口", "插在心口", "胸口插刃", "心口插刃",
+    "刺杀已", "已完成刺杀", "抽身遁走", "遁走", "撤离", "不见黑衣",
+    "倒纵离船", "扎入水中",
+)
+#: 当前帧描述里明确的**刺前**动作词（命中即判刺前，优先于上下文证据）。
+_THREAT_STAB_PRE_MARKERS = (
+    "未及反应", "尚未刺", "未刺中", "将刺", "欲刺", "举刃", "扬刃",
+    "短刃扬起", "刀锋扬起", "刀尖对准",
+)
+#: 威胁源「已离场/没入」的帧描述证据（配合空手判定使用）。
+_THREAT_GONE_MARKERS = (
+    "不见", "离场", "撤离", "没入水中", "扎入水中", "倒纵离船", "消失",
+)
+#: 致命伤已成立的 spec states 词（谁受伤不影响判定：任何在场角色带这些状态
+#: 都说明"刺"这一事件已经发生）。
+_LETHAL_STATE_MARKERS = ("中刀", "中刃", "中剑", "胸口插", "心口插", "被刺", "刺入")
+
+#: 道具名里出现即视为兵器（与 style_prefix.WEAPON_WORDS 同源口径的单字兜底）。
+_WEAPON_PROP_CHARS = ("刀", "匕", "剑", "刃", "暗器", "锤", "斧", "钩", "戟", "矛", "戈")
+
+#: 合法手持动作的动词（只用于文本兜底；结构化 props 优先）。
+_HANDHELD_VERBS = (
+    "手持", "手中", "手里", "握着", "攥着", "端着", "提着", "举着",
+    "抱着", "拿着", "牵着", "托着", "手执", "执", "攥", "握",
+)
+#: 常见合法手持物名词（通用中文词汇，不含任何作品/章节专名）。
+_HANDHELD_OBJECT_HINTS = (
+    "缰绳", "马鞭", "长鞭", "钓杆", "钓竿", "鱼竿", "船桨", "木桨", "桨", "竹篙", "篙",
+    "灯笼", "灯盏", "提灯", "火把", "托盘", "盘子", "茶盏", "茶杯", "酒壶", "酒杯", "碗",
+    "油纸伞", "伞", "书卷", "卷轴", "扇子", "折扇", "拂尘", "水壶", "水囊", "药箱",
+    "行囊", "包袱", "食盒", "提篮", "竹篮",
+)
+
+
+def _threat_event_completed(shot: dict, threat_desc: str,
+                            proj: dict | None) -> bool:
+    """本帧是否处于「刺杀已完成」之后（True = 刺后 / 刺客已离场）.
+
+    判据顺序（default False 保持历史行为，宁可漏判不误判）：
+      1. 当前帧描述出现明确**刺前**动作词 → 刺前（如「短刃扬起半空，受害者未及反应」）；
+      2. 当前帧 spec states 出现致命伤成立态（中刀/心口插刃…）→ 刺后；
+      3. `context_bridge` 明确承接「刺入/中刀/刺客抽身遁走」等已完成事件 → 刺后；
+      4. 当前帧「空手/未持兵器」+ 本镜尾帧或动作出现离场词 → 刺后。
+    """
+    if not isinstance(shot, dict):
+        return False
+    desc = str(threat_desc or "")
+    if any(w in desc for w in _THREAT_STAB_PRE_MARKERS):
+        return False
+    _states: list[str] = []
+    if isinstance(proj, dict):
+        for _ent in (proj.get("entities") or []):
+            _cur = _ent.get("current") if isinstance(_ent, dict) else None
+            if not isinstance(_cur, dict):
+                continue
+            for _st in (_cur.get("states") or []):
+                _states.append(str(_st))
+    if any(w in " ".join(_states) for w in _LETHAL_STATE_MARKERS):
+        return True
+    bridge = str(shot.get("context_bridge") or "")
+    if any(w in bridge for w in _THREAT_STAB_DONE_MARKERS):
+        return True
+    _empty_hand = any(w in desc for w in ("空手", "徒手", "未持兵器", "手中无兵"))
+    if _empty_hand:
+        _later = " ".join(filter(None, [
+            str(shot.get("lf_desc") or ""),
+            str(shot.get("motion_desc") or shot.get("prompt") or ""),
+        ]))
+        if any(w in _later for w in _THREAT_GONE_MARKERS):
+            return True
+    return False
+
+
+def _threat_armed_in_frame(shot: dict, threat_desc: str, proj: dict | None,
+                           threat_names: tuple) -> bool:
+    """威胁源在本帧是否实际持械（刺后空手帧据此停用「武器归属」硬约束）."""
+    desc = str(threat_desc or "")
+    if isinstance(proj, dict):
+        for _ent in (proj.get("entities") or []):
+            if not isinstance(_ent, dict):
+                continue
+            _cur = _ent.get("current") if isinstance(_ent.get("current"), dict) else {}
+            _props = " ".join(str(p) for p in (_cur.get("props") or []))
+            if _props and any(c in _props for c in _WEAPON_PROP_CHARS):
+                return True
+    for _name in threat_names:
+        _idx = desc.find(_name)
+        while _idx >= 0:
+            _win = desc[max(0, _idx - 6):_idx + 24]
+            if any(v in _win for v in ("手持", "握着", "攥着", "持刀", "持刃",
+                                       "扬起", "举着", "举起")) \
+                    and any(c in _win for c in _WEAPON_PROP_CHARS):
+                return True
+            _idx = desc.find(_name, _idx + 1)
+    return False
+
+
+def _frame_props_scan_text(shot: dict, frame_type: str) -> str:
+    """取本帧用于「合法手持物」文本兜底的描述文本（不跨帧混用）."""
+    if not isinstance(shot, dict):
+        return ""
+    if frame_type == "首帧":
+        base = shot.get("ff_desc", "")
+    elif frame_type == "尾帧":
+        base = shot.get("lf_desc", "")
+    else:
+        base = " ".join(filter(None, [shot.get("ff_desc", ""), shot.get("lf_desc", "")]))
+    motion = shot.get("motion_desc") or shot.get("prompt") or ""
+    return " ".join(filter(None, [str(base or ""), str(motion or "")]))
+
+
+def _legal_handheld_props(shot: dict, frame_type: str, proj: dict | None,
+                          kf_index: int | None = None) -> list[str]:
+    """本帧是否存在**合法手持物**（非兵器）——WP1-3 拆分「禁武器」与「禁手持物」.
+
+    来源优先级：frame_layouts 结构化 props（经 project_frame_facts / frame_spec）
+    → 帧描述「手持/执/握着 + 物件」文本匹配。兵器不计入（由禁武器判据管理）。
+    无任何证据时返回 []，调用方保持历史「徒手空拳」约束。
+    """
+    if not isinstance(shot, dict):
+        return []
+    found: list[str] = []
+    props: list[str] = []
+    if isinstance(proj, dict):
+        for _ent in (proj.get("entities") or []):
+            _cur = _ent.get("current") if isinstance(_ent, dict) else None
+            if isinstance(_cur, dict):
+                props.extend(str(p).strip() for p in (_cur.get("props") or []))
+    if not props:
+        try:
+            from shared.frame_spec import get_frame_spec, is_on_screen
+            _fk = {"首帧": "first_frame", "尾帧": "last_frame",
+                   "关键帧": "keyframe"}.get(frame_type)
+            if _fk:
+                for _item in get_frame_spec(shot, _fk, kf_index):
+                    if isinstance(_item, dict) and is_on_screen(_item):
+                        props.extend(str(p).strip() for p in (_item.get("props") or []))
+        except Exception:
+            pass
+    for _p in props:
+        if _p and not any(c in _p for c in _WEAPON_PROP_CHARS) and _p not in found:
+            found.append(_p)
+    _desc = _frame_props_scan_text(shot, frame_type)
+    if _desc:
+        for _verb in _HANDHELD_VERBS:
+            _start = _desc.find(_verb)
+            while _start >= 0:
+                _tail = _desc[_start + len(_verb):_start + len(_verb) + 8]
+                for _obj in _HANDHELD_OBJECT_HINTS:
+                    if _obj in _tail and _obj not in found \
+                            and not any(c in _obj for c in _WEAPON_PROP_CHARS):
+                        found.append(_obj)
+                _start = _desc.find(_verb, _start + 1)
+    return found
+
+
 def add_image_strict_constraints(prompt: str, frame_type: str = "首帧",
                                  shot: dict | None = None,
                                  characters: list | None = None,
@@ -1682,31 +1854,70 @@ def add_image_strict_constraints(prompt: str, frame_type: str = "首帧",
                 n for n in dict.fromkeys(_spec_on_screen) if n not in _known_names
             ]
 
+        # WP1-1：刺杀事件状态（刺前/刺后）——只对首帧禁血与武器归属生效。
+        # 判定基于本帧结构化 states + context_bridge，不依赖具体作品内容。
+        _threat_event_done = _threat_event_completed(shot, _threat_desc, _proj)
+        _threat_armed = _threat_armed_in_frame(shot, _threat_desc, _proj, _THREAT_NAMES)
+        _threat_label = next((n for n in _THREAT_NAMES if n in shot_text), "刺客")
+
         if has_threat and (not _fl_governed or _threat_onscreen):
             # 武器归属：武器只能由威胁源持有；其余出场角色不得持武器/蒙面。
             # 08-16：威胁源自己持有武器，不应被列入"无武器"——否则同段既写
             # "武器只能由刺客持有"又写"刺客手中没有武器"自相矛盾。
+            # WP1-1：刺杀完成后威胁源空手时，不得再输出"只有刺客一个人拿武器"
+            # （S12 首帧实测：同帧「空手扣舷」+「只有刺客拿武器」逼模型补画刀）。
             others = [c["identifier"] for c in present_chars
                       if c["identifier"] not in _THREAT_NAMES]
             _no_weapon = "".join(f"{n}双手不持武器。" for n in others)
             _not_threat = "".join(f"{n}不能蒙面，{n}不是刺客。" for n in others)
-            strict_constraints += (
-                "【武器归属】武器（短刃、刀、剑）只能由刺客持有。"
-                + _no_weapon
-                + f"【人物】{_not_threat}刺客是蒙面的。刺客是成年男性。"
-                "禁止两个人拿武器。只有刺客一个人拿武器。"
-            )
+            if _threat_event_done and not _threat_armed:
+                strict_constraints += (
+                    "【人物】" + _not_threat
+                    + f"{_threat_label}是蒙面的。{_threat_label}是成年男性。"
+                    "【武器状态】本帧已处于刺杀完成之后，"
+                    f"{_threat_label}双手空着、未持任何兵器；"
+                    "画面中不得出现新的武器、刀具、匕首、刀、剑、短刃。"
+                )
+            else:
+                strict_constraints += (
+                    "【武器归属】武器（短刃、刀、剑）只能由刺客持有。"
+                    + _no_weapon
+                    + f"【人物】{_not_threat}刺客是蒙面的。刺客是成年男性。"
+                    "禁止两个人拿武器。只有刺客一个人拿武器。"
+                )
 
         # 非战斗镜头禁武器（08-15 hook 尾帧被图片模型塞匕首）：镜头从未提及任何
         # 武器且无威胁源时，画面禁止出现任何武器。检测同时看原始 shot 文本与
         # 预处理后的最终 prompt——「戟指」已被替换，避免「戟」误判；若描述本身
         # 写了武器（如"杨旭持剑"）则跳过，该镜允许武器、由正向约束管理。
+        # WP1-3：禁武器 ≠ 禁手持物。剧情合法手持物（缰绳/钓杆/灯笼/托盘…）在
+        # 本帧存在且未被明确要求空手时，只禁兵器，不得追加「徒手空拳、手中禁止
+        # 握持任何物品」（S22 首帧实测：同帧「张十三手持缰绳」+「手中禁止握持任何
+        # 物品」；S22 被画成马车占幅失控/分身）。
         if not has_threat and not any(w in shot_text for w in WEAPON_WORDS) \
                 and not any(w in prompt for w in WEAPON_WORDS):
-            strict_constraints += (
-                "【禁止武器】本镜头无任何武器，画面中禁止出现武器、刀具、匕首、刀、剑、"
-                "短刃、暗器、凶器；所有角色徒手空拳，手中禁止握持任何物品。"
-            )
+            _props_desc = _frame_props_scan_text(shot, frame_type)
+            _legal_hold = _legal_handheld_props(shot, frame_type, _proj, kf_index)
+            _explicit_empty_hand = any(
+                w in _props_desc for w in ("空手", "徒手", "赤手", "两手空空"))
+            if _legal_hold and not _explicit_empty_hand:
+                strict_constraints += (
+                    "【禁止武器】本镜头无任何武器，画面中禁止出现武器、刀具、匕首、"
+                    "刀、剑、短刃、暗器、凶器；不得出现任何兵器。"
+                    "本帧合法手持物：" + "、".join(_legal_hold[:4])
+                    + "，按帧描述正常持握，不属于武器。"
+                )
+            elif _explicit_empty_hand and not _legal_hold:
+                strict_constraints += (
+                    "【禁止武器】本镜头无任何武器，画面中禁止出现武器、刀具、匕首、"
+                    "刀、剑、短刃、暗器、凶器；本帧角色明确空手动作，"
+                    "手中不得握持任何物品。"
+                )
+            else:
+                strict_constraints += (
+                    "【禁止武器】本镜头无任何武器，画面中禁止出现武器、刀具、匕首、刀、剑、"
+                    "短刃、暗器、凶器；所有角色徒手空拳，手中禁止握持任何物品。"
+                )
 
         # 性别硬约束（防角色性别错乱）：从角色属性派生，非硬编码人名
         for c in present_chars:
@@ -1907,16 +2118,32 @@ def add_image_strict_constraints(prompt: str, frame_type: str = "首帧",
                     _explicit_blood_contract = True
                     break
         if frame_type == "首帧" and has_threat and not _explicit_blood_contract:
-            _victim_note = "。".join(f"{c['identifier']}胸口、身上必须干净无伤" for c in present_chars)
-            # S25：威胁源已在本帧可见（半身探出/举刀）时不得再写“尚未出水”，
-            # 否则前段“破水探出”与后段“尚未出水”直接矛盾。
-            _threat_note = ("刺客尚未出水、未刺中任何人。" if not _threat_onscreen
-                            else "刺客已入画，但尚未刺中任何人。")
-            strict_constraints += (
-                f"【首帧禁血】这是动作开始前的画面，{_threat_note}"
-                "所有人物身上禁止血迹、血污、血点、洇痕；眼睛禁止充血/泛红/血丝。"
-                f"{_victim_note}。"
-            )
+            # WP1-1：刺杀已完成后的首帧不得再断言「尚未刺中任何人」——那会把
+            # 模型拉回「持刃未刺」前态，与上一镜「短刃没入」和本帧「空手离场」断链。
+            if _threat_event_done:
+                _done_blood = (
+                    "" if _explicit_blood_contract else
+                    "本帧画面禁止新增血迹、血污、血点、洇痕；眼睛禁止充血/泛红/血丝。")
+                strict_constraints += (
+                    "【首帧状态】这是本镜动作开始前的画面；刺杀事件已在上一镜完成，"
+                    "凶器留在伤者身上的伤处。"
+                    + (f"{_threat_label}本帧双手空着、未持任何兵器。" if not _threat_armed
+                       else "")
+                    + "画面中不得出现新的武器，也不得补画行凶过程。"
+                    + _done_blood
+                )
+            else:
+                _victim_note = "。".join(
+                    f"{c['identifier']}胸口、身上必须干净无伤" for c in present_chars)
+                # S25：威胁源已在本帧可见（半身探出/举刀）时不得再写“尚未出水”，
+                # 否则前段“破水探出”与后段“尚未出水”直接矛盾。
+                _threat_note = ("刺客尚未出水、未刺中任何人。" if not _threat_onscreen
+                                else f"{_threat_label}已入画，但尚未刺中任何人。")
+                strict_constraints += (
+                    f"【首帧禁血】这是动作开始前的画面，{_threat_note}"
+                    "所有人物身上禁止血迹、血污、血点、洇痕；眼睛禁止充血/泛红/血丝。"
+                    f"{_victim_note}。"
+                )
     else:
         # 无 shot 上下文时，只添加通用约束（不注入具体角色描述）
         strict_constraints += (

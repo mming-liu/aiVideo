@@ -324,6 +324,23 @@ def _dotenv(path: Path) -> dict:
     return {k: v for k, v in dotenv_values(path, interpolate=False).items() if v is not None}
 
 
+def _episode_derived_defaults() -> dict[str, list[str]]:
+    """`EPISODE_*` 的生效默认值（由 `DURATION_*` 派生，单源在 `shared.config`）.
+
+    AST 扫描只能看到 `_duration_setting("EPISODE_...", <派生表达式>)`，看不到派生
+    后的数值；这里用 `shared.config` 的实际派生结果补齐，避免把「已派生生效」误
+    报成 `unset`。显式配置仍按 shell / .env 优先，本函数只填代码默认来源。
+    """
+    from shared import config as _config
+
+    return {
+        "EPISODE_MIN_SEC": [f"{_config.EPISODE_MIN_SEC:g}"],
+        "EPISODE_TARGET_COMFORT_SEC": [f"{_config.EPISODE_TARGET_COMFORT_SEC:g}"],
+        "EPISODE_HARD_MAX_SEC": [f"{_config.EPISODE_HARD_MAX_SEC:g}"],
+        "EPISODE_MAX_COUNT": [str(_config.EPISODE_MAX_COUNT)],
+    }
+
+
 #: 运行前必须核对的配置（AGENTS.md「授权与费用」/ 时长合同）。即使源码扫描没解析到
 #: 读取点也要出现在报告里，并标明 `scanned=False`——不能直接缺席。
 REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
@@ -379,6 +396,13 @@ def collect(stage: str, *, root: Path = ROOT, chapter=None, book=None,
     post_only = {k: v for k, v in post_env.items()
                  if k not in shell and k not in content and k not in keys}
     defaults = {n: e["defaults"] for n, e in names.items()}
+    # EPISODE_* 默认值是 DURATION_* 的派生结果（不是字面量），AST 看不到；补生效默认。
+    for key, value in _episode_derived_defaults().items():
+        if not defaults.get(key):
+            defaults[key] = value
+        entry = names.setdefault(key, {"reads": [], "defaults": []})
+        if not entry["defaults"]:
+            entry["defaults"] = list(value)
     required = REQUIRED_KEYS.get(stage, ())
     all_names = sorted(set(names) | set(required))
     resolved = resolve_sources(all_names, shell, content, keys, post_only, cli, defaults,
@@ -423,6 +447,24 @@ def _print_text(report: dict) -> None:
     if report["configured_but_not_read"]:
         print("# .env.content 设置了但本阶段代码未直接读取（可能经其他阶段或间接读取）：")
         print("#   " + " ".join(report["configured_but_not_read"]))
+
+
+def _print_episode_band(report: dict) -> None:
+    """打印动态分集时长带（EPISODE_* 生效值；默认由 DURATION_* 单源派生）."""
+    if "step01_script_gen" not in report.get("dirs", ()):
+        return                      # 分集只属于 Step01
+    rows = {r["name"]: r for r in report["variables"]}
+    keys = ("EPISODE_SPLIT_ENABLED", "EPISODE_MIN_SEC",
+            "EPISODE_TARGET_COMFORT_SEC", "EPISODE_HARD_MAX_SEC", "EPISODE_MAX_COUNT")
+    parts = []
+    for key in keys:
+        row = rows.get(key)
+        if row is None:
+            continue
+        label = key[len("EPISODE_"):].lower()
+        value = row["value"]
+        parts.append(f"{label}={value if value is not None else '<unset>'}")
+    print("# 动态分集时长带（EPISODE_*；默认按 DURATION_* 单源派生）：" + " ".join(parts))
 
 
 def _print_consistency(report: dict) -> None:
@@ -477,6 +519,7 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(report, ensure_ascii=False, indent=1))
     else:
         _print_text(report)
+        _print_episode_band(report)
         _print_consistency(report)
     if args.check and not report.get("consistency_ok", True):
         return 2

@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 """Phase B WS2：QC 分层单一真源 + 确定性硬门（零真实模型调用）.
 
 锁定两件事：
@@ -23,7 +23,10 @@ def test_tier_mapping_single_source():
                                                  tier_of_category)
 
     assert {"extra_person", "text_watermark", "anchor_mismatch", "style_drift",
-            "severe_physical_defect"} == set(HARD_GATE_CATEGORIES)
+            "severe_physical_defect",
+            # WP1-2（2026-12-10）：compare_v2 新增 3 类硬拦截视觉故障
+            "duplicate_character_clone", "subject_edge_crop",
+            "body_overlap_trample"} == set(HARD_GATE_CATEGORIES)
     for cat in ("action_mismatch", "body_deformity", "prompt_semantics",
                 "unexpected_object", "subject_consistency"):
         assert cat in DIAGNOSTIC_CATEGORIES

@@ -204,6 +204,57 @@ def test_unset_numeric_keys_use_code_defaults():
 
 
 # --------------------------------------------------------------------------
+# 6b) EPISODE_BAND_INCONSISTENT（WP3-4c：动态分集带 ↔ DURATION_* 单源）
+# --------------------------------------------------------------------------
+def test_episode_hard_max_above_duration_ceiling_is_error():
+    issues = validate_config_consistency(
+        env(DURATION_MIN_SEC="60", DURATION_MAX_SEC="170",
+            EPISODE_HARD_MAX_SEC="180"))
+    assert codes(issues) == ["EPISODE_BAND_INCONSISTENT"]
+    assert issues[0].severity == "error"
+    assert set(issues[0].keys) == {"EPISODE_HARD_MAX_SEC", "DURATION_MAX_SEC"}
+
+
+def test_episode_min_below_duration_floor_is_error():
+    # 未显式给 DURATION_MIN_SEC：按代码默认（conftest 固定 60）比较
+    issues = validate_config_consistency(env(EPISODE_MIN_SEC="30"))
+    assert codes(issues) == ["EPISODE_BAND_INCONSISTENT"]
+    assert issues[0].keys == ("EPISODE_MIN_SEC", "DURATION_MIN_SEC")
+
+
+def test_episode_comfort_above_hard_max_is_error():
+    issues = validate_config_consistency(
+        env(DURATION_MIN_SEC="60", DURATION_MAX_SEC="170",
+            EPISODE_HARD_MAX_SEC="160", EPISODE_TARGET_COMFORT_SEC="180"))
+    assert codes(issues) == ["EPISODE_BAND_INCONSISTENT"]
+    assert set(issues[0].keys) == {"EPISODE_MIN_SEC", "EPISODE_TARGET_COMFORT_SEC",
+                                   "EPISODE_HARD_MAX_SEC"}
+
+
+def test_episode_numeric_garbage_is_error():
+    for key, value in (("EPISODE_MIN_SEC", "abc"),
+                       ("EPISODE_HARD_MAX_SEC", "0"),
+                       ("EPISODE_MAX_COUNT", "3.5")):
+        issues = validate_config_consistency(env(**{key: value}))
+        assert codes(issues) == ["EPISODE_BAND_INCONSISTENT"], (key, value, issues)
+        assert issues[0].keys == (key,), (key, issues)
+
+
+def test_episode_band_consistent_is_clean():
+    assert validate_config_consistency(
+        env(DURATION_MIN_SEC="60", DURATION_MAX_SEC="170",
+            EPISODE_MIN_SEC="60", EPISODE_TARGET_COMFORT_SEC="150",
+            EPISODE_HARD_MAX_SEC="170", EPISODE_MAX_COUNT="3")) == []
+
+
+def test_episode_band_rule_is_stage_scoped():
+    bad = env(DURATION_MAX_SEC="170", EPISODE_HARD_MAX_SEC="180")
+    assert validate_config_consistency(bad, stage="step02a") == []
+    assert codes(validate_config_consistency(bad, stage="step01")) == \
+        ["EPISODE_BAND_INCONSISTENT"]
+
+
+# --------------------------------------------------------------------------
 # 7) IMAGE_REFS_BELOW_MULTI
 # --------------------------------------------------------------------------
 def test_ref_cap_below_multi_ref_is_warning():
@@ -390,3 +441,20 @@ def test_bgm_import_survives_invalid_numeric_and_config_reports_key():
     assert called.returncode != 0
     assert "MERGE_BGM_DUCK_GAIN_DB" in combined
     assert "不是合法数字" in combined
+
+
+# --------------------------------------------------------------------------
+# 10) EPISODE_BAND_INCONSISTENT：CLI 报告而不在 import 期崩溃
+# --------------------------------------------------------------------------
+def test_episode_band_invalid_reports_issue_without_import_crash():
+    proc = _run_with_env(
+        [str(_ROOT / "tools" / "print_effective_config.py"),
+         "--stage", "step01", "--check"],
+        {"DURATION_MIN_SEC": "60", "DURATION_MAX_SEC": "170",
+         "DURATION_TARGET_MIN_SEC": "85", "DURATION_TARGET_MAX_SEC": "110",
+         "EPISODE_HARD_MAX_SEC": "180"})
+    combined = proc.stdout + proc.stderr
+    assert proc.returncode == 2, combined[-2000:]
+    assert "EPISODE_BAND_INCONSISTENT" in combined
+    assert "EPISODE_HARD_MAX_SEC" in combined
+    assert "Traceback" not in combined, "运行期校验不得让预检在 import 期直接崩掉"
