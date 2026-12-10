@@ -194,8 +194,7 @@ def test_e05_absent_and_bad_contexts_are_distinguished():
 
 
 def test_e07_the_context_is_not_model_editable():
-    """上下文随 `plan_basis` 透传，且**不在**模型可改字段里（delta/视图都不接）."""
-    assert cv.VERIFICATION_CONTEXT_KEY not in pc.DELTA_FORBIDDEN_KEYS or True
+    """上下文随 `plan_basis` 透传（投影写回时保真，视图协议不接模型可改上下文）."""
     _plan = _with_context(_components_plan())
     _view = _view_of(_plan)
     # 上下文必须出现在视图的 plan_basis 里（投影写回时才能保真）
