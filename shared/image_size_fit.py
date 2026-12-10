@@ -8,6 +8,22 @@ Seedream 不同档位像素范围差异大（4.0 下限 921600，4.5/lite 下限
 import re
 
 
+#: 官方 1K 档位 × 画幅 → 宽高（Seedream 图片生成 API「实际映射宽高像素值」表）。
+#: 1K 9:16 = 720x1280 = 921600，正好是 Seedream 4.0 的像素下限；4.5/lite 下限
+#: 3686400 会把 1K 请求等比放大到约 1440x2560，由 :func:`fit_pixel_size` 兜底。
+#: 只登记 1K：其他档位维持历史「按 2K 标准映射」行为，避免无关模型画幅漂移。
+_TIER_RATIO_PIXELS = {
+    "1K": {"9:16": (720, 1280), "16:9": (1280, 720), "1:1": (1024, 1024),
+           "3:4": (864, 1152), "4:3": (1152, 864)},
+}
+
+
+def tier_ratio_pixels(tier: str, ratio: str):
+    """返回档位 × 画幅的官方像素值；未登记返回 None（调用方回退历史映射）."""
+    table = _TIER_RATIO_PIXELS.get(str(tier or "").strip().upper()) or {}
+    return table.get(str(ratio or "").strip().lower())
+
+
 def fit_pixel_size(w: int, h: int, pmin: int, pmax: int) -> str:
     """等比缩放宽高像素值到总像素 [pmin, pmax] 区间（偶数对齐，保持宽高比）.
 

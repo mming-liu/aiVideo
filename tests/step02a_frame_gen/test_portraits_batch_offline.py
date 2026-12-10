@@ -134,6 +134,7 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("BOOK_NAME", "第一部")
     _isolate_batch_env(monkeypatch)
     monkeypatch.delenv("STEP02A_IMAGE_BUDGET_TOTAL", raising=False)
+    monkeypatch.setenv("STEP02A_IMAGE_ALLOW_UNBOUNDED", "1")
     import _image_gen.volcengine_provider as vp
     monkeypatch.setattr(vp, "VOLCENGINE_API_KEY", "test-key")
     monkeypatch.setattr(vp, "VOLCENGINE_IMAGE_RPM", 6000)

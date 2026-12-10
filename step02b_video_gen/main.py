@@ -1598,6 +1598,21 @@ def main(options=None, ctx=None):
                                     scope=scope, policy_source=_policy_source,
                                     qa_report=_qa_report))
 
+    # 2026-12-09（用户指令）：付费入口默认拒绝"无预算裸奔"——未设
+    # STEP02B_VIDEO_BUDGET_TOTAL>0 且没有 --allow-unbounded-budget 时，任何视频
+    # 生成 POST 都不发。plan-only / resume 已在上面提前返回。
+    from shared import post_budget as _post_budget_gate
+    try:
+        _video_budget_info = _post_budget_gate.require_budget(
+            "video", allow_unbounded_flag=bool(getattr(options, "allow_unbounded_budget", False)))
+    except _post_budget_gate.PostBudgetExhausted as _budget_err:
+        logger.error(f"[BUDGET] {_budget_err}")
+        raise SystemExit(2)
+    logger.info("[BUDGET] video enabled=%s limit=%s used=%s remaining=%s source=%s"
+                % (_video_budget_info.get("enabled"), _video_budget_info.get("limit"),
+                   _video_budget_info.get("used"), _video_budget_info.get("remaining"),
+                   _video_budget_info.get("source")))
+
     # S05/A2：实测配音超窗的镜头不允许生视频（不截字，也不盲生短视频）
     _audio_fit = _assert_audio_fit(script, shots_dir, only_indices, scope=scope)
     if _audio_fit["rejected"]:

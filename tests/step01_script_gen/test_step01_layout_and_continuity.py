@@ -288,3 +288,25 @@ def test_persistent_state_ignores_unrelated_object_negation_and_keeps_midshot_ff
     issues = _persistent_state_dropped_issues(script)
     assert len(issues) == 1
     assert issues[0].shot_id == 14 and issues[0].frame_id == "ff"
+
+
+def test_surface_backfill_ignores_gaze_at_water_and_non_water_bearings():
+    from step01_script_gen.constraints.surface_backfill import _derive_surface
+    s_bank = _derive_surface(
+        {"location": "河湾", "ff_desc": "配角乙站在堤上望向水面"},
+        {"name": "配角乙", "position": "画左", "pose": "站在堤上望向水面"},
+        on_stage_count=1,
+    )
+    assert s_bank == "堤上"
+    s_boat = _derive_surface(
+        {"location": "河湾", "ff_desc": "配角乙瘫坐船头看向水面"},
+        {"name": "配角乙", "position": "画中", "pose": "瘫坐船头看向水面"},
+        on_stage_count=1,
+    )
+    assert s_boat == "船头"
+    s_gaze_only = _derive_surface(
+        {"location": "河湾", "ff_desc": "配角乙在船板看向水面"},
+        {"name": "配角乙", "position": "画中", "pose": "看向水面"},
+        on_stage_count=1,
+    )
+    assert s_gaze_only == "船板"

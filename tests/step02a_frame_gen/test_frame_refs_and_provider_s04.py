@@ -152,6 +152,7 @@ def test_volcengine_pre_post_blocks_corrupt_ref_and_revalidates_on_fallback(tmp_
         shot_index=2, frame_desc="首帧", force_multi_ref=True,
     )
 
+    monkeypatch.setenv("STEP02A_IMAGE_BUDGET_TOTAL", "0")
     svc = VolcengineImageService.__new__(VolcengineImageService)
     svc._model_queue = ["doubao-seedream-5-0-pro-260628", "doubao-seedream-5-0-lite"]
     svc._base_url = "https://example.invalid/api/v3"

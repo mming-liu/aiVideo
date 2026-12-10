@@ -311,7 +311,7 @@ def test_boat_size_anchor_uses_only_sourced_attributes(tmp_path, monkeypatch):
     out = _inject_object_size_anchor(shot, "近景，甲仰卧船头",
                                      spatial_context=build_spatial_context(script))
     assert "舴艋舟" in out
-    assert "成人身高" in out and "2.5–3 倍" in out
+    assert "成人身高" in out and "4.1 倍" in out
     assert "完整位于船舱木板内" in out
     assert "肩宽" not in out
     assert "只画船头" not in out and "向画外延伸" not in out
@@ -667,7 +667,7 @@ def test_size_clause_respects_structure_narrow_boat_and_handcart():
         },
         frame_id="ff",
     )
-    assert "船身斜向延伸出画外" in out
+    assert "物体首尾自然延伸出 9:16 画框之外" in out
 
 
 def test_tone_anchor_covers_charcoal_stove_and_cart_lamp():

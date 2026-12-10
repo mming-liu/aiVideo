@@ -180,6 +180,62 @@ def _config(kind: str, *, discover: bool = True):
     return detail["path"], detail["limit"]
 
 
+#: 无预算门禁时的**显式**放行开关（环境变量）；CLI `--allow-unbounded-budget`
+#: 也会在进程内调用 :func:`allow_unbounded`。默认关闭：付费入口拒绝裸奔。
+_UNBOUNDED_ENV = {
+    "image": "STEP02A_IMAGE_ALLOW_UNBOUNDED",
+    "video": "STEP02B_VIDEO_ALLOW_UNBOUNDED",
+}
+_ALLOW_UNBOUNDED_MEMORY: set[str] = set()
+
+
+def allow_unbounded(kind: str, enabled: bool = True) -> None:
+    """进程内显式放行"无预算发送"（只应由 CLI 的 --allow-unbounded-budget 调用）."""
+    if enabled:
+        _ALLOW_UNBOUNDED_MEMORY.add(kind)
+    else:
+        _ALLOW_UNBOUNDED_MEMORY.discard(kind)
+
+
+def unbounded_allowed(kind: str) -> bool:
+    """本次进程是否被显式允许在无预算账本时发送."""
+    if kind in _ALLOW_UNBOUNDED_MEMORY:
+        return True
+    env_name = _UNBOUNDED_ENV.get(kind) or ""
+    return bool(env_name) and os.getenv(env_name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def require_budget(kind: str, *, allow_unbounded_flag: bool = False) -> dict:
+    """付费入口门禁：未启用预算且未显式放行 → 抛 :class:`PostBudgetExhausted`.
+
+    2026-12-09（用户指令）：撤销"未设 `*_BUDGET_TOTAL` 就静默 `budget_enabled=False`
+    裸奔"。入口（Step02a / Step02b）在任何付费 POST 之前调用本函数；要放行必须
+    显式给 CLI `--allow-unbounded-budget` 或环境变量
+    `STEP02A_IMAGE_ALLOW_UNBOUNDED=1` / `STEP02B_VIDEO_ALLOW_UNBOUNDED=1`。
+
+    返回 :func:`describe` 的只读视图（enabled/limit/remaining 或 error），
+    供入口把生效预算写进日志。
+    """
+    if allow_unbounded_flag:
+        allow_unbounded(kind)
+    info = describe(kind)
+    if info.get("error"):
+        raise PostBudgetConfigError(
+            "%s 预算门禁配置无效，拒绝付费请求：%s" % (kind, info["error"]),
+            source=str(info.get("source") or "invalid_config"))
+    if info.get("enabled"):
+        return info
+    if unbounded_allowed(kind):
+        info["unbounded_allowed"] = True
+        return info
+    env_total = _KINDS[kind][1]
+    env_flag = _UNBOUNDED_ENV.get(kind) or "<未登记>"
+    raise PostBudgetExhausted(
+        "未启用 %s 预算门禁（%s 未设置或 <=0），拒绝发起付费请求；"
+        "请设置 %s>0，或在明确接受无上限花费时显式传 --allow-unbounded-budget"
+        "（等价环境变量 %s=1）" % (kind, env_total, env_total, env_flag))
+
+
 def _empty_outcomes() -> dict:
     return {name: 0 for name in OUTCOMES}
 
@@ -487,9 +543,17 @@ def describe(kind: str, *, discover: bool = True) -> dict:
                 "error": str(exc)}
     path = detail["path"]
     if path is None:
-        return {"enabled": False, "source": detail["source"]}
+        allowed = unbounded_allowed(kind)
+        return {"enabled": False, "source": detail["source"],
+                "allow_unbounded": allowed, "blocked": not allowed,
+                "message": ("" if allowed else
+                            "未启用预算门禁：付费入口将拒绝发送（需设置 %s>0 "
+                            "或显式 --allow-unbounded-budget）" % _KINDS[kind][1])}
     info = {"enabled": True, "source": detail["source"],
             "path": str(path), "limit": detail["limit"]}
+    if detail["source"] == "env" and not path.exists():
+        info.update({"used": 0, "pending": 0, "quota_exhausted": "", "remaining": detail["limit"]})
+        return info
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
     except Exception as exc:                                  # noqa: BLE001
@@ -670,6 +734,7 @@ def is_quota_error(text) -> bool:
 
 
 __all__ = ["OUTCOMES", "PostBudgetConfigError", "PostBudgetExhausted", "acquire",
-           "clear_quota", "describe", "is_quota_error", "mark_quota_exhausted",
-           "migrate", "quota_exhausted", "record", "record_qc_rejected",
-           "reclassify", "reset", "usage"]
+           "allow_unbounded", "clear_quota", "describe", "is_quota_error",
+           "mark_quota_exhausted", "migrate", "quota_exhausted", "record",
+           "record_qc_rejected", "reclassify", "require_budget", "reset",
+           "unbounded_allowed", "usage"]

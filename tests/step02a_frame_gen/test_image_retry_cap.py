@@ -19,6 +19,7 @@ def _service(monkeypatch):
 
     monkeypatch.setattr(vp, "VOLCENGINE_API_KEY", "test-key")
     monkeypatch.setattr(vp.config, "validate", lambda: None)
+    monkeypatch.setenv("STEP02A_IMAGE_BUDGET_TOTAL", "0")
     return vp
 
 

@@ -20,6 +20,8 @@ lf_desc + position）按表匹配即得，违反「硬修复层不写死语义�
 """
 from __future__ import annotations
 
+import re
+
 import sys
 from pathlib import Path
 
@@ -35,7 +37,7 @@ from shared.frame_spec import is_on_screen
 _SURFACE_WORDS = (
     "船头甲板", "船尾甲板",
     "船头", "船尾", "船中", "船舷", "船梢", "中舱", "舱内", "甲板", "船板",
-    "岸边", "田埂", "亭内", "亭中", "廊下", "廊上",
+    "岸边", "岸上", "堤上", "门槛", "田埂", "亭内", "亭中", "廊下", "廊上",
     "厅中", "厅内", "厅前", "堂内", "堂中",
     "楼上", "楼下", "车内", "车辕", "车前", "车后",
     "门口", "门内", "门边", "阶前", "石阶", "台阶",
@@ -43,6 +45,14 @@ _SURFACE_WORDS = (
     "桥头", "桥上", "塔顶", "城墙", "屋顶", "树上",
     "水中", "水面", "水下", "马背", "鞍上",
     "床榻", "榻上", "床上", "席上", "地面", "地上",
+)
+
+_GAZE_AT_WATER_RE = re.compile(
+    r"(?:看|望|指|盯|俯视|凝视|朝|面向|指向|望向|看向|垂落|伸向)(?:着|向)?水[面中下]?"
+)
+_NON_WATER_BEARINGS = (
+    "堤上", "岸上", "岸边", "门槛", "地面", "地上", "石阶", "台阶",
+    "船头", "船尾", "中舱", "舱内", "甲板", "船板", "船梢",
 )
 
 # 表 2：场景（scene/location）→ 兜底承重面（scene_anchors 同构思路，
@@ -65,13 +75,15 @@ def _derive_surface(shot: dict, item: dict, on_stage_count: int) -> str:
     # 1) Role-local fields are authoritative.  ``pose`` may contain an explicit
     #    bearing-surface word ("跪坐船头", "坐在车辕"), but generic posture alone
     #    ("站立") must never be promoted to "地面".
-    role_text = " ".join(str(item.get(k) or "") for k in ("position", "facing", "pose"))
+    raw_role_text = " ".join(str(item.get(k) or "") for k in ("position", "facing", "pose"))
+    role_text = _GAZE_AT_WATER_RE.sub("", raw_role_text)
     for w in _SURFACE_WORDS:
         if w in role_text:
             return w
     for key, surf in _CONTAINER_POSITION_FALLBACK:
         if key in role_text:
             return surf
+    has_non_water_hint = any(k in raw_role_text for k in _NON_WATER_BEARINGS)
 
     # 2) Only single-character shots may use whole-shot/scene fallback.
     if on_stage_count <= 1:
@@ -84,8 +96,11 @@ def _derive_surface(shot: dict, item: dict, on_stage_count: int) -> str:
         for text in scan_fields:
             if not text:
                 continue
+            cleaned = _GAZE_AT_WATER_RE.sub("", str(text))
             for w in _SURFACE_WORDS:
-                if w in text:
+                if has_non_water_hint and w in ("水中", "水面", "水下"):
+                    continue
+                if w in cleaned:
                     return w
         # Scene-name fallback is not proof of the character's bearing
         # surface: “湾” can mean bank, pier, boat, or water.  Without an

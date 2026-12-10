@@ -41,6 +41,9 @@ def build_parser() -> argparse.ArgumentParser:
                         help="忽略缓存强制重生成（候选模式下仅跳过可复用缓存，不隐式允许新 POST）")
     parser.add_argument("--plan-only", action="store_true",
                         help="只组装冻结请求 + 预检并落计划文件：零网络、零生成 POST")
+    parser.add_argument("--allow-unbounded-budget", action="store_true",
+                        help="显式接受无上限花费：未设 STEP02B_VIDEO_BUDGET_TOTAL>0 时"
+                             "仍允许付费发送（默认拒绝裸奔）")
     parser.add_argument("--candidate-root", default=None, metavar="DIR",
                         help="候选**包根**：<chapter>/_enhancement/<experiment_id>/video"
                              "（开启候选模式；实验根单源校验不通过即拒收）")

@@ -126,6 +126,12 @@ def _resolve_size(req: ImageGenerationRequest, model: str) -> str:
     ratio = (req.ratio or "").strip().lower()
     if tier in cap.tiers and ratio not in _RATIO_CANONICAL:
         return tier
+    # 显式 1K 档：按**该档位**的官方像素映射下发，不能再套 2K 标准像素——
+    # 否则 VOLCENGINE_IMAGE_SIZE=1K 在 4.0 上仍发 1600x2848（2K 画幅/2K 计费）。
+    from shared.image_size_fit import tier_ratio_pixels
+    _tier_px = tier_ratio_pixels(tier, ratio) if tier in cap.tiers else None
+    if _tier_px:
+        return fit_pixel_size(_tier_px[0], _tier_px[1], cap.px_min, cap.px_max)
     base = _RATIO_CANONICAL.get(ratio, _RATIO_CANONICAL["9:16"])
     if tier and ratio in _RATIO_CANONICAL:
         _verbose_write(f"  [镜头{req.shot_index}] size={tier} 按 ratio={ratio} 推导像素 "

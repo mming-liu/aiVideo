@@ -182,8 +182,17 @@ async def _generate_missing_portraits(
     # 肖像专用适配器：9:16 竖屏全身（与分镜帧同画幅，脸占画面高度更大）、
     # 不加风格前缀（风格由生成器按 VIDEO_STYLE 注入）、不替换敏感词（英文 prompt）。
     # 2026-08-22 升级 1440x2560（= 3,686,400 像素）满足 Seedream 4.5 像素下限 3686400
+    import re as _re
+    from shared.config import VOLCENGINE_IMAGE_SIZE
+    from shared.image_size_fit import tier_ratio_pixels
+    _cfg_size = (VOLCENGINE_IMAGE_SIZE or os.getenv("VIDEO_SIZE", "") or "").strip().lower().replace("*", "x")
+    _px = tier_ratio_pixels(_cfg_size, "9:16")
+    _portrait_size = (
+        f"{_px[0]}x{_px[1]}" if _px
+        else (_cfg_size if _re.fullmatch(r"\d+x\d+", _cfg_size) else "720x1280")
+    )
     portrait_adapter = ImageGeneratorAiVideoAdapter(
-        size="1440x2560",
+        size=_portrait_size,
         skip_prefix=True,
         skip_sanitize=True,
     )

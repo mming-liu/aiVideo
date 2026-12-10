@@ -90,6 +90,7 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("NOVEL_CHAPTER", "1")
     monkeypatch.setenv("BOOK_INDEX", "1")
     monkeypatch.setenv("BOOK_NAME", "第一部")
+    monkeypatch.setenv("STEP02A_IMAGE_ALLOW_UNBOUNDED", "1")
     # 真实运行路径会写入批次护栏环境变量：登记原值，测试结束后还原。
     for key in ("VOLCENGINE_IMAGE_NO_FALLBACK", "VOLCENGINE_IMAGE_MAX_POSTS",
                 "VOLCENGINE_IMAGE_MAX_ATTEMPTS", "STEP02A_FAIL_FAST"):

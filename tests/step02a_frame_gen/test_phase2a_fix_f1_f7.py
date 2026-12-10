@@ -461,7 +461,7 @@ def test_f7_independent_http_events_without_budget_and_fallback_model_resolution
 
     events_file = tmp_path / "events.jsonl"
     monkeypatch.setenv("POST_EVENTS_FILE", str(events_file))
-    monkeypatch.delenv("STEP02A_IMAGE_BUDGET_TOTAL", raising=False)
+    monkeypatch.setenv("STEP02A_IMAGE_BUDGET_TOTAL", "0")
     monkeypatch.delenv("STEP02A_IMAGE_BUDGET_FILE", raising=False)
     post_budget.reset("image")
 
@@ -634,6 +634,7 @@ def test_f1_ref_changed_missing_corrupt_and_snapshot_write_failure_block_without
     events_file = tmp_path / "snap_events.jsonl"
     monkeypatch.setenv("POST_EVENTS_FILE", str(events_file))
     monkeypatch.setattr(sp, "vimax_working_dir", lambda *a, **k: iso_work)
+    monkeypatch.setenv("STEP02A_IMAGE_BUDGET_TOTAL", "0")
     qc_called = []
     monkeypatch.setattr(vb, "_validate_frame", lambda *_a, **_k: True)
     monkeypatch.setattr(vb, "_maybe_qc_frame", lambda *a, **k: qc_called.append(True))
@@ -703,6 +704,7 @@ def test_f3_isolated_asset_bank_style_anchor_workflow_leaves_formal_untouched(tm
     monkeypatch.setattr(sp, "characters_bank_dir", lambda *a, **k: iso_bank)
     monkeypatch.setattr(sp, "style_bank_dir", lambda *a, **k: iso_sbank)
     monkeypatch.setattr(sp, "vimax_working_dir", lambda *a, **k: iso_work)
+    monkeypatch.setenv("STEP02A_IMAGE_BUDGET_TOTAL", "0")
 
     anchor_src = _png(tmp_path / "empty_style.png", (30, 60, 90))
     sbank = StyleBank(bank_dir=str(iso_sbank))

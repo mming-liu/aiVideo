@@ -446,7 +446,8 @@ def _report_image_budget() -> dict:
 
 
 def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
-                            scene_views: list[str]) -> tuple[list[dict], list[dict]]:
+                            scene_views: list[str],
+                            script: dict | None = None) -> tuple[list[dict], list[dict]]:
     """plan-only 的场景/道具计划：只把当前画风**已核准**的图片算作已有.
 
     旧实现只看 `wide.png` / `prop.png` 是否存在，切画风后会把盘上旧图算成
@@ -454,7 +455,18 @@ def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
     `resolve_scene()` / `resolve_prop()`；文件存在但标记缺失/异画风时仍计入
     待生成，并在 `reasons` / `reason` 里标出 `legacy_unstamped` /
     `style_mismatch` / `missing`。
+
+    2026-12-09（用户指令）：分时段场景图（`wide_<period>.png` / `near_<period>.png`）
+    也必须计入计划——真实入口 `gen_scene_assets` 会为 `_detect_scene_periods`
+    命中的时段各发 wide(+near) 请求，旧计划漏计会导致"预检 4 张、实发 6 张"。
     """
+    from shared.character_bank import (current_video_style, normalize_video_style,
+                                       style_strict)
+    from shared.config import SCENE_NEAR_SHOT_ENABLED
+    from step02a_frame_gen.asset_gen import _detect_scene_periods
+
+    _cur_style = current_video_style()
+    _strict = style_strict()
     scene_plan: list[dict] = []
     for sid in sorted(scoped.get("scenes") or ()):
         scene_dir = sbank.get_asset_dir(sid)
@@ -472,7 +484,30 @@ def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
                 reasons[view] = rejected.get(view) or "unapproved"
             else:
                 reasons[view] = "missing"
-        scene_plan.append({"scene": sid, "to_generate": to_generate, "reasons": reasons})
+        # 与 gen_scene_assets 同一判据：时段命中但对应图缺/异画风/未核准 → 要补画。
+        entry = sbank.get_scene(sid) or {}
+        periods = _detect_scene_periods(sid, entry, script=script)
+        _p_imgs = entry.get("period_images") if isinstance(entry, dict) else {}
+        missing_periods: list[str] = []
+        for period in periods:
+            rec = _p_imgs.get(period) if isinstance(_p_imgs, dict) else None
+            rec_style = (normalize_video_style(rec.get("video_style"))
+                         if isinstance(rec, dict) and rec.get("video_style") else "")
+            style_ok = (not _strict) or (_cur_style and rec_style == _cur_style)
+            wide_ok = (isinstance(rec, dict) and rec.get("wide")
+                       and Path(rec["wide"]).is_file())
+            near_ok = ((not SCENE_NEAR_SHOT_ENABLED)
+                       or (isinstance(rec, dict) and rec.get("near")
+                           and Path(rec["near"]).is_file()))
+            if not (style_ok and wide_ok and near_ok):
+                missing_periods.append(period)
+        for period in missing_periods:
+            to_generate.append("wide_" + period)
+            if SCENE_NEAR_SHOT_ENABLED:
+                to_generate.append("near_" + period)
+            reasons["wide_" + period] = "period_missing"
+        scene_plan.append({"scene": sid, "to_generate": to_generate, "reasons": reasons,
+                           "missing_periods": missing_periods})
 
     prop_plan: list[dict] = []
     for pid in sorted(scoped.get("props") or ()):
@@ -599,7 +634,7 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
         scene_plan, prop_plan = [], []
     else:
         scene_plan, prop_plan = _plan_scene_prop_assets(
-            scoped, sbank, pbank, scene_views=views)
+            scoped, sbank, pbank, scene_views=views, script=script)
 
     frame_plan = []
     # 哈希必须用与生成链相同的完整角色表；characters 变量按 --shots 过滤过，
@@ -642,6 +677,10 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
         for _view in _p["to_generate"]:
             _writes.append(str(bank.get_portrait_dir(_p["character"]) / ("%s.png" % _view)))
     _writes.append(str(_global_dir() / "characters_bank" / "characters_bank.json"))
+    for _scene_row in scene_plan:
+        _sdir = sbank.get_asset_dir(_scene_row["scene"])
+        for _name in _scene_row["to_generate"]:
+            _writes.append(str(_sdir / ("%s.png" % _name)))
     for _row in frame_plan:
         _sd = work_dir / "shots" / str(_row["shot"])
         if _row.get("ff") == "generate":
@@ -713,6 +752,20 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
     from shared.publish_txn import check_stale_prior_handoff
     _ch_for_stale = work_dir.parent if work_dir.name == "vimax_working" else work_dir
     _stale_handoff = check_stale_prior_handoff(_ch_for_stale)
+    # 预算校验与真实发送同源：计划张数（含分时段资产图）必须落在剩余额度内，
+    # 否则实跑会在第一张超额 POST 上被熔断——预检阶段就要看见。
+    _budget = _report_image_budget()
+    _budget_check: dict = {"planned": total, "status": "ok", "message": ""}
+    if _budget.get("error"):
+        _budget_check.update(status="blocked",
+                             message="预算配置无效：%s" % str(_budget["error"])[:200])
+    elif not _budget.get("enabled"):
+        _budget_check.update(
+            status="blocked",
+            message="未启用图片预算门禁：实跑入口会拒绝付费请求（除非显式 --allow-unbounded-budget）")
+    elif _budget.get("remaining") is not None and total > int(_budget["remaining"]):
+        _budget_check.update(status="exceeded",
+                             message="计划 %d 张 > 剩余 %d 张" % (total, int(_budget["remaining"])))
     _report = {
         "schema": "step02a.plan/1",
         "mode": "portraits_only" if portraits_only else "full",
@@ -736,7 +789,8 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
             "images_total": total,
         },
         "writes": _writes,
-        "image_budget": _report_image_budget(),
+        "image_budget": _budget,
+        "image_budget_check": _budget_check,
         "assembled_prompts": assembled_prompts,
         "prompt_stage": "assembled_pre_adapter",
         "prompt_preflight": {"status": "blocked" if prompt_problems else "ok",
@@ -812,6 +866,9 @@ def main(ctx=None):
     parser.add_argument("--plan-only", action="store_true",
                         help="零网络账单预检：只打印本次将生成的肖像/场景/道具/帧张数，"
                              "不发任何生成请求")
+    parser.add_argument("--allow-unbounded-budget", action="store_true",
+                        help="显式接受无上限花费：未设 STEP02A_IMAGE_BUDGET_TOTAL>0 时"
+                             "仍允许付费发送（默认拒绝裸奔）")
     parser.add_argument("--portraits-only", action="store_true",
                         help="只建角色肖像（缺失或 legacy_unstamped 的视图）；不生成场景、道具与分镜帧。"
                              "已按当前画风盖章的肖像不重复生成。可与 --plan-only 组合")
@@ -984,7 +1041,25 @@ def main(ctx=None):
         if (_report.get("prompt_preflight") or {}).get("status") == "blocked" \
                 or _report.get("visual_plan_status") == "blocked":
             raise SystemExit(2)
+        if (_report.get("image_budget_check") or {}).get("status") == "exceeded":
+            logger.error("[BUDGET] %s" % _report["image_budget_check"].get("message"))
+            raise SystemExit(2)
         return
+
+    # 2026-12-09（用户指令）：付费入口默认拒绝"无预算裸奔"——未设
+    # STEP02A_IMAGE_BUDGET_TOTAL>0 且没有 --allow-unbounded-budget 时，任何
+    # 肖像/资产/分镜帧请求都不发。plan-only / verify-only 已在上面提前返回。
+    from shared import post_budget as _post_budget
+    try:
+        _budget_info = _post_budget.require_budget(
+            "image", allow_unbounded_flag=bool(args.allow_unbounded_budget))
+    except _post_budget.PostBudgetExhausted as _budget_err:
+        logger.error(f"[BUDGET] {_budget_err}")
+        raise SystemExit(2)
+    logger.info(f"[BUDGET] image enabled={_budget_info.get('enabled')} "
+                f"limit={_budget_info.get('limit')} used={_budget_info.get('used')} "
+                f"remaining={_budget_info.get('remaining')} "
+                f"source={_budget_info.get('source')}")
 
     logger.info(f"[INFO] step02a_frame_gen start")
     logger.info(f"  script: {script_path}")

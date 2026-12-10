@@ -1976,7 +1976,7 @@ def _extract_char_layout(
                     + "保持水中/原有承载面，不得改成站在船上")
             if not parts:
                 return ""
-            return "。⚠️ 各船船头船尾齐全不缺失；" + "；".join(parts)
+            return "。" + "；".join(parts)
 
         # S25：船体完整性只补“完整小舟”；角色约束由 _boat_scope_clause
         # 按本帧船上/岸上/水中名单分别绑定，不再写“所有角色/其余角色”。

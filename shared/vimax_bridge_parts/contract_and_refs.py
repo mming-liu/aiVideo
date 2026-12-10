@@ -1266,15 +1266,21 @@ def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True) -> st
             or (width is not None and float(width) <= 0.85)
         )
         if include_scale_tail:
+            ratio_hint = ""
+            if length is not None:
+                try:
+                    ratio_hint = f"长度约为成人身高（1.7米基准）的 {float(length) / 1.7:.1f} 倍、"
+                except (TypeError, ValueError):
+                    ratio_hint = ""
             if is_narrow_single:
                 size_desc += (
-                    "，是窄身单人木舟，船身狭长仅容单人坐卧，"
+                    f"，是窄身单人木舟，{ratio_hint}船身狭长仅容单人坐卧，"
                     "在船人物必须完整位于船舱木板内、绝不悬空或落到船外水面"
                 )
             else:
+                cap_clause = f"可容纳{capacity}" if capacity else "舱面宽敞可稳坐多人"
                 size_desc += (
-                    "，是宽敞木船，船身长度约为成人身高的 2.5–3 倍、"
-                    "舱面宽度足够 2–3 名成人宽松盘坐或站立，"
+                    f"，是宽敞木船，{ratio_hint}{cap_clause}，"
                     "所有在船人物必须完整位于船舱木板内、绝不悬空或落到船外水面"
                 )
         if is_open_deck:
@@ -1285,13 +1291,25 @@ def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True) -> st
         size_desc = f"该{_display_name}为{_display_subtype}{dim_part}{cap_hint}"
         is_handcart = any(k in raw_spec for k in ("独轮", "手推", "平板车", "板车"))
         if include_scale_tail and not is_handcart:
+            ratio_hint = ""
+            if length is not None:
+                try:
+                    ratio_hint = f"车身长度约为成人身高（1.7米基准）的 {float(length) / 1.7:.1f} 倍，"
+                except (TypeError, ValueError):
+                    ratio_hint = ""
             size_desc += (
-                "，是完整双轮带篷木质马车，车厢高度约与成人身高相近，"
+                f"，{ratio_hint}车厢高度约与成人身高相近，"
                 "前端必须套有拉车马匹拉动车辕、车轮稳稳着地，"
                 "严禁出现无马孤立车架或悬空车辕"
             )
         return size_desc
 
+    if include_scale_tail and length is not None:
+        try:
+            ratio_hint = f"，长度约为成人身高（1.7米基准）的 {float(length) / 1.7:.1f} 倍"
+        except (TypeError, ValueError):
+            ratio_hint = ""
+        return f"该{_display_name}为{_display_subtype}{dim_part}{cap_hint}{ratio_hint}"
     return f"该{_display_name}为{_display_subtype}{dim_part}{cap_hint}"
 
 
@@ -1334,12 +1352,17 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
             str(shot.get("ff_desc") or ""),
             str(shot.get("lf_desc") or ""),
         ]))
-        _is_wide_shot = any(k in _shot_scale_text for k in ("远景", "全景", "大远景", "超广角"))
+        _is_wide_shot = any(k in _shot_scale_text for k in ("远景", "大远景", "超广角"))
+        _has_large_obj = False
         for n in bound:
             obj = objs[n]
             kind = _object_visual_category(n, obj)
-            if kind == "boat" and not _is_wide_shot:
-                _non_wide_boat = True
+            try:
+                _len = float(obj.get("length_m") or 0)
+            except (TypeError, ValueError):
+                _len = 0.0
+            if _len >= 2.5 and not _is_wide_shot:
+                _has_large_obj = True
             include_tail = (not kind) or (kind not in seen_kinds)
             if kind:
                 seen_kinds.add(kind)
@@ -1348,10 +1371,10 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
                 clauses.append(c)
         if not clauses:
             return text
-        if _non_wide_boat:
+        if _has_large_obj:
             clauses.append(
-                "构图约束：船身斜向延伸出画外，只拍局部宽敞船板，"
-                "人物周围留足木板余量，不要把整船首尾硬塞进 9:16 竖屏框"
+                "构图约束：优先保持人-物真实比例，物体首尾自然延伸出 9:16 画框之外，"
+                "服从镜头透视与行进方向，不强行压缩塞全或拧横"
             )
         text = re.sub(r"[（(][^（）()]*\d+(?:\.\d+)?米[^（）()]*[）)]", "", text)
         addition = "。".join(c for c in clauses if c not in text)

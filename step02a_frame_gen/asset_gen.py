@@ -22,6 +22,7 @@ from __future__ import annotations
 from shared.log_utils import resolve_log_file
 import asyncio
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -165,29 +166,82 @@ def _prop_generation_plan(bank, ident: str) -> str | None:
     return norm
 
 
+#: 时段关键词；出现即代表该时段**需要**一张分时段场景图。
+_PERIOD_KEYWORDS = {
+    "night": ("深夜", "夜色", "月夜", "月光", "星光", "灯笼", "烛火", "黑暗",
+              "入夜", "冷蓝", "夜晚", "夜幕", "提灯", "炉火"),
+    "dusk": ("黄昏", "夕阳", "落日", "傍晚", "余晖", "晚霞", "西下", "暖橙", "暖金"),
+    "day": ("白天", "清晨", "午后", "正午", "晴日", "阳光", "日照", "日间"),
+}
+
+#: 「否定语境」标记：这些词所在分句描述的是**禁止/排除**的画面，不能当成时段需求。
+#: 典型事故：夜戏 wide_desc 里写「严禁白天蓝天白云、黄昏暖橙余晖」，旧实现按
+#: 关键词扫描把 day/dusk 判成需求，凭空给每个夜戏场景补画白天/黄昏资产。
+_NEGATION_MARKERS = ("严禁", "禁止", "不得", "不可", "不能", "不要", "避免",
+                     "杜绝", "而非", "并非", "不是", "没有出现", "不含", "切勿", "勿使")
+_CLAUSE_SPLIT = re.compile(r"[，。；、,;.!?！？\n]+")
+_CLAUSE_LEADING_NEGATION = re.compile(r"^\s*(?:非|无|勿|禁|别)")
+
+#: `time_of_day`（英文枚举或中文描述）→ 时段；无法唯一判定时返回空串。
+_PERIOD_ALIASES = (
+    ("day", ("day", "白天", "日景", "日间", "清晨", "正午", "午后", "晴日")),
+    ("dusk", ("dusk", "黄昏", "傍晚", "夕阳", "落日", "暮色", "余晖", "晚霞")),
+    ("night", ("night", "深夜", "夜晚", "月夜", "入夜", "半夜", "夜")),
+)
+
+
+def _negation_free_text(text) -> str:
+    """去掉否定分句后的文本（只保留正向时段陈述）."""
+    parts = _CLAUSE_SPLIT.split(str(text or ""))
+    kept = []
+    for part in parts:
+        clause = part.strip()
+        if not clause:
+            continue
+        if any(marker in clause for marker in _NEGATION_MARKERS):
+            continue
+        if _CLAUSE_LEADING_NEGATION.match(clause):
+            continue
+        kept.append(clause)
+    return " ".join(kept)
+
+
+def _explicit_period(value) -> str:
+    """把 `time_of_day` 字段收敛成唯一时段；缺失/多义（如「黄昏至夜晚」）返回空串."""
+    text = str(value or "").strip().lower()
+    if not text:
+        return ""
+    hits = [period for period, aliases in _PERIOD_ALIASES
+            if any(alias in text for alias in aliases)]
+    return hits[0] if len(hits) == 1 else ""
+
+
+def _period_from_text(text) -> str:
+    """按正向关键词判定单一时段（night > dusk > day，与旧口径一致）."""
+    clean = _negation_free_text(text)
+    for period in ("night", "dusk", "day"):
+        if any(keyword in clean for keyword in _PERIOD_KEYWORDS[period]):
+            return period
+    return ""
+
+
 def _detect_scene_periods(ident: str, entry: dict, script: dict | None = None) -> list[str]:
-    """检测场景是否横跨多个时段（day / dusk / night）；单时段返回空列表."""
+    """检测场景是否横跨多个时段（day / dusk / night）；单时段返回空列表.
+
+    2026-12-09（用户指令）：时段需求**优先严格从剧本 `(scene/location, time_of_day)`
+    推导**——只要匹配到的镜头里有显式 `time_of_day`，就以它为唯一事实源，不再被
+    场景资产描述里的「严禁白天/黄昏」类否定文本带偏。没有显式字段时才回退到
+    否定过滤后的关键词扫描。
+    """
     periods: list[str] = []
-    night_kw = ("深夜", "夜色", "月夜", "月光", "星光", "灯笼", "烛火", "黑暗", "入夜", "冷蓝", "夜晚")
-    dusk_kw = ("黄昏", "夕阳", "落日", "傍晚", "余晖", "晚霞", "西下", "暖橙", "暖金")
-    day_kw = ("白天", "清晨", "午后", "正午", "晴日", "阳光", "日照")
 
     def _add(p: str) -> None:
-        if p not in periods:
+        if p and p not in periods:
             periods.append(p)
 
-    own_text = " ".join([
-        str(entry.get("time_of_day") or ""),
-        str(entry.get("color_tone") or ""),
-        str(entry.get("wide_desc") or ""),
-    ])
-    if any(k in own_text for k in dusk_kw):
-        _add("dusk")
-    if any(k in own_text for k in day_kw):
-        _add("day")
-    if any(k in own_text for k in night_kw):
-        _add("night")
-
+    explicit: list[str] = []
+    textual: list[str] = []
+    matched = False
     if isinstance(script, dict):
         aid = str(entry.get("asset_id") or "").strip()
         terms = [ident] + [str(t) for t in (entry.get("consistent_terms") or []) if t]
@@ -199,22 +253,33 @@ def _detect_scene_periods(ident: str, entry: dict, script: dict | None = None) -
             sh_aid = str(sh.get("scene_asset_id") or "")
             if not ((aid and sh_aid == aid) or any(t in sh_scene or t in sh_loc for t in terms)):
                 continue
-            explicit_tod = str(sh.get("time_of_day") or "").strip().lower()
-            if explicit_tod in ("day", "dusk", "night"):
-                _add(explicit_tod)
+            matched = True
+            period = _explicit_period(sh.get("time_of_day"))
+            if period:
+                explicit.append(period)
                 continue
-            sh_text = " ".join([
+            textual.append(_period_from_text(" ".join([
                 str(sh.get("color_tone") or ""),
                 str(sh.get("ff_desc") or ""),
                 str(sh.get("lf_desc") or ""),
                 str(sh.get("motion_desc") or sh.get("prompt") or ""),
-            ])
-            if any(k in sh_text for k in night_kw):
-                _add("night")
-            elif any(k in sh_text for k in dusk_kw):
-                _add("dusk")
-            elif any(k in sh_text for k in day_kw):
-                _add("day")
+            ])))
+
+    if explicit:
+        # 剧本显式 time_of_day 是唯一事实源：文本/资产描述不得扩展时段。
+        for period in explicit:
+            _add(period)
+    else:
+        base_period = _explicit_period(entry.get("time_of_day"))
+        if base_period:
+            _add(base_period)
+        for period in textual:
+            _add(period)
+        if not periods and not matched:
+            _add(_period_from_text(" ".join([
+                str(entry.get("color_tone") or ""),
+                str(entry.get("wide_desc") or ""),
+            ])))
     return periods if (len(periods) >= 2 or any(p in ("night", "dusk") for p in periods)) else []
 
 
@@ -222,33 +287,36 @@ def _build_period_scene(scene, period: str):
     """按时段重写 SceneAssets 的时间与色调描述，避免黄昏与深夜混画."""
     from copy import deepcopy
     sc = deepcopy(scene)
+    def _get(k: str) -> str:
+        return (sc.get(k) if isinstance(sc, dict) else getattr(sc, k, None)) or ""
+    def _set(k: str, v: str) -> None:
+        if isinstance(sc, dict):
+            sc[k] = v
+        else:
+            setattr(sc, k, v)
     if period == "night":
-        sc.time_of_day = "深夜月夜"
-        sc.color_tone = "深夜月夜冷蓝色调，深蓝夜空、冷月清辉、暗夜水面"
-        sc.wide_desc = (
-            "深夜月夜冷蓝色调，深蓝夜空与冷月清辉，暗夜环境，严禁白天蓝天白云、日照亮天或黄昏暖橙余晖。"
-            + (sc.wide_desc or "")
-        )
-        sc.near_desc = (
-            "深夜月夜冷蓝色调，暗夜冷月光影，严禁白天或黄昏暖光。"
-            + (sc.near_desc or "")
-        )
+        _set("time_of_day", "深夜月夜")
+        _set("color_tone", "深夜月夜冷蓝色调，深蓝夜空、冷月清辉、暗夜水面")
+        _set("wide_desc",
+             "深夜月夜冷蓝色调，深蓝夜空与冷月清辉，暗夜环境，严禁白天蓝天白云、日照亮天或黄昏暖橙余晖。"
+             + _get("wide_desc"))
+        _set("near_desc",
+             "深夜月夜冷蓝色调，暗夜冷月光影，严禁白天或黄昏暖光。"
+             + _get("near_desc"))
     elif period == "dusk":
-        sc.time_of_day = "黄昏暮色"
-        sc.color_tone = "黄昏暖橙余晖色调，日落天光"
-        sc.wide_desc = (
-            "黄昏暮色暖橙余晖色调，日落天光，严禁深夜黑天或冷蓝月夜。"
-            + (sc.wide_desc or "")
-        )
-        sc.near_desc = (
-            "黄昏暮色暖橙余晖色调，严禁深夜黑天。"
-            + (sc.near_desc or "")
-        )
+        _set("time_of_day", "黄昏暮色")
+        _set("color_tone", "黄昏暖橙余晖色调，日落天光")
+        _set("wide_desc",
+             "黄昏暮色暖橙余晖色调，日落天光，严禁深夜黑天或冷蓝月夜。"
+             + _get("wide_desc"))
+        _set("near_desc",
+             "黄昏暮色暖橙余晖色调，严禁深夜黑天。"
+             + _get("near_desc"))
     elif period == "day":
-        sc.time_of_day = "白天日景"
-        sc.color_tone = "白天自然日光，明亮通透"
-        sc.wide_desc = "白天自然日光环境，严禁黑夜或黄昏。" + (sc.wide_desc or "")
-        sc.near_desc = "白天自然日光环境，严禁黑夜或黄昏。" + (sc.near_desc or "")
+        _set("time_of_day", "白天日景")
+        _set("color_tone", "白天自然日光，明亮通透")
+        _set("wide_desc", "白天自然日光环境，严禁黑夜或黄昏。" + _get("wide_desc"))
+        _set("near_desc", "白天自然日光环境，严禁黑夜或黄昏。" + _get("near_desc"))
     return sc
 
 
@@ -615,8 +683,18 @@ async def gen_all_assets(force: bool = False, concurrency: int | None = None,
     # 资产图专用适配器：16:9 横屏、不加风格前缀、不替换敏感词、不注入幻觉锁图
     # （资产图禁止人物，无需面部/服装锁定；锁图词"統一五官"对无人物场景无意义）
     # 2026-08-22 升级 2560x1440（= 3,686,400 像素）满足 Seedream 4.5 像素下限 3686400
+    from shared.config import VOLCENGINE_IMAGE_SIZE
+    from shared.image_size_fit import tier_ratio_pixels
     from shared.style_prefix import frame_canvas_ratio
-    _asset_size = "1440x2560" if frame_canvas_ratio() == "9:16" else "2560x1440"
+    _ratio = frame_canvas_ratio()
+    _cfg_size = (VOLCENGINE_IMAGE_SIZE or os.getenv("VIDEO_SIZE", "") or "").strip().lower().replace("*", "x")
+    _px = tier_ratio_pixels(_cfg_size, _ratio)
+    if _px:
+        _asset_size = f"{_px[0]}x{_px[1]}"
+    elif re.fullmatch(r"\d+x\d+", _cfg_size):
+        _asset_size = _cfg_size
+    else:
+        _asset_size = "720x1280" if _ratio == "9:16" else "1280x720"
     asset_adapter = ImageGeneratorAiVideoAdapter(
         size=_asset_size,
         skip_prefix=True,
