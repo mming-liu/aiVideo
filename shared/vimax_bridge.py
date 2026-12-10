@@ -2069,7 +2069,8 @@ def _extract_char_layout(
                     f"{_sname}位于{_ref}{('的' + _ssurf) if _ssurf else ''}")
             block += ("。⚠️ 承载关系：" + "；".join(_support_parts)
                       + "（各自双脚/坐姿与衣摆底端均处于对应承载面边界内侧，"
-                        "不落入承载面外侧）")
+                        "不落入承载面外侧；脚有支撑以承载面接触为准，"
+                        "不要求人物或载具整体入画）")
         # 关键帧补水面浪花（动作状态锚定，仅关键帧）
         if water_state:
             if ("破水" in scan or "刺" in scan or "浪花" in scan or "出水" in scan) \
@@ -2725,7 +2726,8 @@ def _inject_frame_spec_and_closeup(desc: str, shot: dict, characters: list | Non
         directive = _closeup_directive(shot, frame_kind, kf_index)
         if directive:
             text = f"{text.rstrip('。')}。{directive}"
-    # SC3：只对显式 shot_scale 的镜头注入 9:16 构图锚点（历史镜头不变，哈希不失效）；
+    # SC3：显式 shot_scale 与帧头 [景别] 标签注入同一套 9:16 构图锚点（WP2b：
+    # 旧 [中景] 等标签不再旁路载具构图规则；无景别证据的历史镜头仍不注入）；
     # 空镜帧（frame_layouts 无 on_screen=True 角色）不注入占幅模板。
     from shared.frame_spec import shot_scale_template_block
     block = shot_scale_template_block(shot, frame_kind=frame_kind, kf_index=kf_index)

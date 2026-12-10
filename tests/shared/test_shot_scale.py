@@ -108,10 +108,39 @@ def test_invalid_enum_is_the_only_blocking_scale_error():
 
 
 # ---------------------------------------------------------------------------
-# 向后兼容（历史脚本不变）
+# 向后兼容：无景别证据不注入；帧头旧标签与显式字段同一套模板（WP2b）
 # ---------------------------------------------------------------------------
-def test_legacy_shot_without_field_gets_no_template_block():
-    assert fs.shot_scale_template_block(_legacy_shot6()) == ""
+def test_legacy_shot_without_scale_evidence_gets_no_template_block():
+    """无 shot_scale 字段也无 [景别] 标签：默认 medium 不算证据，不注入模板."""
+    shot = {"index": 7, "prompt": "夜色河面，人物站在岸边", "ff_desc": "人物站在岸边"}
+    assert fs.resolve_shot_scale(shot) == "medium"
+    assert fs.shot_scale_evidence(shot) is None
+    assert fs.shot_scale_template_block(shot) == ""
+
+
+def test_legacy_label_shot_gets_same_block_as_explicit_scale():
+    """旧 [特写] 标签稿与显式 shot_scale=close_up 注入同一份模板."""
+    labeled = _legacy_shot6()
+    explicit = {"index": 6, "shot_scale": "close_up"}
+    assert fs.resolve_shot_scale(labeled) == "close_up"
+    assert fs.shot_scale_evidence(labeled) == "close_up"
+    assert fs.shot_scale_template_block(labeled) == fs.shot_scale_template_block(explicit)
+    assert fs.shot_scale_template_block(labeled) == fs.SHOT_SCALE_9x16_TEMPLATES["close_up"]
+
+
+@pytest.mark.parametrize("label, scale", [
+    ("远景", "wide"), ("全景", "wide"), ("大远景", "wide"),
+    ("中远景", "medium_long"),
+    ("中景", "medium"), ("中近景", "medium"), ("近景", "medium"),
+    ("特写", "close_up"), ("大特写", "extreme_close_up"),
+])
+def test_every_legacy_label_shares_explicit_template(label, scale):
+    """SC3/WP2b：所有旧 [景别] 标签与对应显式枚举返回同一份模板（不再两套规则）."""
+    labeled = {"index": 6, "prompt": "[%s]描述" % label}
+    explicit = {"index": 6, "shot_scale": scale}
+    expected = fs.SHOT_SCALE_9x16_TEMPLATES[scale]
+    assert fs.shot_scale_template_block(labeled) == expected
+    assert fs.shot_scale_template_block(explicit) == expected
 
 
 def test_legacy_shot_has_no_shot_scale_problems():
@@ -124,8 +153,9 @@ def test_legacy_shot_has_no_shot_scale_problems():
 def test_explicit_medium_long_template_is_conditional_and_ratio_free():
     block = fs.shot_scale_template_block({"shot_scale": "medium_long"})
     assert "9:16" not in block  # 画幅以实际请求为准
-    assert "若输入含全身或载具" in block  # 只在输入有该元素时要求入画
+    assert "若本帧含船/车等载具" in block  # 只在输入有载具时要求局部构图
     assert "35%–45%" in block
+    assert "完整入画" not in block  # 完整入画只属于 wide（WP2b）
 
 
 def test_each_explicit_scale_has_a_template():

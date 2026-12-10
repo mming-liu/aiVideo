@@ -1293,7 +1293,13 @@ def _object_visual_category(name: str, obj: dict) -> str:
 
 
 def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True) -> str:
-    """单个场景物体的视觉比例子句（按实参 subtype/capacity/length_m/width_m/structure 动态生成）."""
+    """单个场景物体的视觉比例子句（按实参 subtype/length_m/width_m/structure 动态生成）.
+
+    WP2b（2026-12-10）：`capacity` 是资产属性（如「可容2-3人，舱中可生炭炉、
+    摆酒菜」），**不是本帧可见物件清单**——不得拼进帧 prompt。这里只输出外形/
+    尺度锚（长宽、材质、形制）；capacity 仅参与内部「窄身单人」形制判定，
+    原文不落地。只有容量、没有长宽时不产出尺寸子句（宁缺不编）。
+    """
     subtype = str(obj.get("subtype", "") or "")
     structure = str(obj.get("structure", "") or "")
     capacity = str(obj.get("capacity", "") or "").strip()
@@ -1311,7 +1317,7 @@ def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True) -> st
                 width = None
         except (TypeError, ValueError):
             width = None
-    if not length and not width and not capacity:
+    if not length and not width:
         return ""
     # S25：正向 prompt 不出现“无篷”二字，展示名统一改成“敞口”
     _display_name = str(name).replace("无船篷", "敞口").replace("无篷", "敞口")
@@ -1322,15 +1328,18 @@ def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True) -> st
         f"{'，长' + str(length) + '米' if length else ''}"
         f"{'、宽' + str(width) + '米' if width else ''}"
     )
-    cap_hint = f"（{capacity}）" if capacity else ""
 
     if kind == "boat":
-        size_desc = f"该{_display_name}为{_display_subtype}{dim_part}{cap_hint}"
+        size_desc = f"该{_display_name}为{_display_subtype}{dim_part}"
         is_open_deck = any(k in raw_spec for k in ("无篷", "无船篷", "敞口"))
+        # capacity 只用于形制判定（窄身单人还是宽敞多人的尺度措辞），不输出原文
+        _narrow_by_capacity = (
+            ("仅容一人" in capacity or "1人" in capacity or "一人" in capacity)
+            and not any(k in capacity for k in ("2", "3", "二", "三"))
+        )
         is_narrow_single = (
             "独木" in raw_spec
-            or (("仅容一人" in capacity or "1人" in capacity or "一人" in capacity)
-                and not any(k in capacity for k in ("2", "3", "二", "三")))
+            or _narrow_by_capacity
             or (width is not None and float(width) <= 0.85)
         )
         if include_scale_tail:
@@ -1342,21 +1351,20 @@ def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True) -> st
                     ratio_hint = ""
             if is_narrow_single:
                 size_desc += (
-                    f"，是窄身单人木舟，{ratio_hint}船身狭长仅容单人坐卧，"
-                    "在船人物必须完整位于船舱木板内、绝不悬空或落到船外水面"
+                    f"，是窄身单人木舟，{ratio_hint}船身狭长、甲板紧凑，"
+                    "在船人物的脚或坐姿落在船舱木板内侧，不悬空、不落到船外水面"
                 )
             else:
-                cap_clause = f"可容纳{capacity}" if capacity else "舱面宽敞可稳坐多人"
                 size_desc += (
-                    f"，是宽敞木船，{ratio_hint}{cap_clause}，"
-                    "所有在船人物必须完整位于船舱木板内、绝不悬空或落到船外水面"
+                    f"，是宽敞木船，{ratio_hint}舱面宽敞、舱内留有余量，"
+                    "在船人物的脚或坐姿落在船舱木板内侧，不悬空、不落到船外水面"
                 )
         if is_open_deck:
             size_desc += "，平底敞口木舟，严禁出现船篷、乌篷或遮棚顶，敞口无遮挡，舱面完全敞开可见"
         return size_desc
 
     if kind == "carriage":
-        size_desc = f"该{_display_name}为{_display_subtype}{dim_part}{cap_hint}"
+        size_desc = f"该{_display_name}为{_display_subtype}{dim_part}"
         is_handcart = any(k in raw_spec for k in ("独轮", "手推", "平板车", "板车"))
         if include_scale_tail and not is_handcart:
             ratio_hint = ""
@@ -1377,8 +1385,8 @@ def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True) -> st
             ratio_hint = f"，长度约为成人身高（1.7米基准）的 {float(length) / 1.7:.1f} 倍"
         except (TypeError, ValueError):
             ratio_hint = ""
-        return f"该{_display_name}为{_display_subtype}{dim_part}{cap_hint}{ratio_hint}"
-    return f"该{_display_name}为{_display_subtype}{dim_part}{cap_hint}"
+        return f"该{_display_name}为{_display_subtype}{dim_part}{ratio_hint}"
+    return f"该{_display_name}为{_display_subtype}{dim_part}"
 
 
 def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict | None = None,
@@ -1386,6 +1394,8 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
     """把场景物体尺寸锚定注入帧 prompt（防船/车等物体比例漂移）。
 
     尺寸只来自调用方显式传入的 `spatial_context`（本次运行脚本的快照），不读取正式脚本。
+    WP2b：容量说明（`capacity`，如「可容2-3人，舱中可生炭炉、摆酒菜」）只作资产
+    属性，不写进帧 prompt；本函数只注入外形/尺度锚（名称、形制、长宽）。
     - 帧条目有空间绑定（`support.id → 空间实例 → scene_object`）时，按 `frame_id`
       （`ff`、`lf`、`kf{i}`）解析本帧绑定的每个物体，各自输出尺寸；绑定指向不存在的
       scene_object 时抛 `SpatialBindingError`，由调用方阻断该帧。

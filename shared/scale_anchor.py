@@ -1,32 +1,36 @@
 # -*- coding: utf-8 -*-
-"""跨镜「人-载具相对尺度」母帧（scale_anchor）注册与解析（WP2，2026-12-10）.
+"""跨镜「载具真实比例」基准帧（scale_anchor）注册与解析（WP2，2026-12-10）.
 
 ## 要解决的根因
 
 Step02a 跨镜生成时，同一场同一载具（船/马车）只靠两张参考：
 
-- **无人的白底道具图**（`props_bank/<载具>/prop.png`）——只有外形，没有「人站在
-  船板上应占多大」的比例信息；
+- **无人的白底道具图**（`props_bank/<载具>/prop.png`）——只有外形轮廓，没有
+  「本组载具实际宽度/容量」的实景比例信息；
 - **人物全身站姿肖像**——模型倾向照搬全身占幅。
 
-两者叠加导致模型在跨镜时把船/马车画大画小，或按全身参考图把人物拉大占幅
-（workpackage WP2 实测：S22 马车占幅失控、同角色分身；S16 船体比例与前镜不一致）。
+两者叠加导致模型在跨镜时把船/马车画大画小（WP2 实测：S22 马车占幅失控、
+S16 船体比例与前镜不一致），进而 QC 只按名单判人，漏放比例错误。
 
-## 机制
+## WP2b 修正（2026-12-10 补充工单）
 
-按 `(scene, time_of_day, 空间物体类别)` 分组；每组选一帧**已经通过 QC 的
-非空镜基准帧**（优先本组最早镜头、首帧）登记为 `scale_anchor`。同组后续非空镜
-把这帧作为参考图挂载（替代白底道具图），并在参考图说明里显式标注为
-「人-载具相对尺度与空间比例基准，禁止改变人物与载具比例」。
+初版把「任意已验收非空镜帧」当母帧，S05 这类**带人物与剧情道具、看不清船体
+宽度**的帧被选为比例参考，反而把人物的构图/持物带进后续帧。现在：
 
-- **空镜硬跳过**：空镜不注入 anchor（否则人物会被重新引回画面）——注入点
-  `_collect_frame_refs_for_shot` 在 empty_scene 分支之后；
-- **基准帧自身不注入**：避免自我参考导致哈希/构图漂移；
-- **注册表绑定脚本指纹**：`script_result.json` 变化后旧注册表整体失效（防跨稿
-  误用过期母帧），下次运行时自动重选；
-- **串行屏障**：`plan_anchor_warmup()` 给出需要先跑的任务。已有缓存母帧时预热
-  列表为空（零额外生成）；新章无缓存时先串行生成每组基准帧，再放其余镜。
+- **只接受干净载具帧**：空镜（无出镜人物）＋ 远景/中远景（载具宽度可见）＋
+  无剧情道具（短刃/灯笼/钓杆等实体 props）——满足「同一载具资产的干净比例图，
+  能看清宽度且不带人物或剧情道具」；
+- **没有合格帧就不挂比例母帧**：保留原有干净外观参考（道具白底图/场景图），
+  **不额外生图**；`plan_anchor_warmup()` 只对「组内确有合格候选任务」的组返回
+  预热清单，否则该组零任务、零生成；
+- **注册与读取双端核对当前图片摘要**：注册表记录 `sha256`，读取时重算当前文件
+  摘要，不一致即视为不合格（同一路径换图不得沿用旧资格，S22 回归）；
+- **读取端复核资格**：记录必须带 `eligible/width_visible/empty_scene/reasons`
+  元数据，且当前文件仍可读；不满足返回空串（调用方退回干净外观参考）；
+- 注册表 schema 升为 ``scale_anchor.registry/2``：旧版（含不合格母帧）整体失效。
 
+空镜硬跳过：空镜不注入 anchor（否则人物会被重新引回画面）——注入点
+`_collect_frame_refs_for_shot` 在 empty_scene 分支之后；基准帧自身不注入自己。
 注册表落在 vimax 工作目录 `scale_anchors.json`（运行产物区，不写正式 output 根）。
 """
 from __future__ import annotations
@@ -37,11 +41,11 @@ import os
 import time
 from pathlib import Path
 
-#: 注册表 schema 与文件名。
-SCHEMA = "scale_anchor.registry/1"
+#: 注册表 schema 与文件名（v2：干净载具帧 + 摘要/资格双端校验）。
+SCHEMA = "scale_anchor.registry/2"
 REGISTRY_FILENAME = "scale_anchors.json"
 
-#: 空间物体类别词：只有这些类别需要「人-载具比例母帧」。
+#: 空间物体类别词：只有这些类别需要「载具真实比例」母帧。
 #: 词表是通用中文交通工具/承载物类别，不含任何作品专名。
 SPACE_KIND_WORDS = (
     "船", "舟", "艇", "筏", "车", "马车", "牛车", "轿", "轿子",
@@ -51,6 +55,9 @@ SPACE_KIND_WORDS = (
 #: 基准帧可接受的首选帧序（首帧优先；尾帧在动作终态，比例同样可用但优先级低）。
 ANCHOR_FRAME_PREFERENCE = ("first_frame", "last_frame")
 
+#: 只有这些景别能「看清载具宽度/容量」；中景/特写是局部载具，不能当比例基准。
+WIDTH_VISIBLE_SCALES = ("wide", "medium_long")
+
 _FRAME_FILES = {
     "first_frame": "first_frame.png",
     "last_frame": "last_frame.png",
@@ -58,9 +65,9 @@ _FRAME_FILES = {
 
 #: 参考图说明文案（ref_compose.describe_ref 命中 anchor 时返回）。
 ANCHOR_REF_LABEL = (
-    "人-载具相对尺度与空间比例基准（本组已通过验收的实景母帧：只用来校准"
-    "人物与载具/甲板/车厢的占幅比例；禁止改变人物与载具各自的比例，"
-    "禁止照搬图中构图、姿态、朝向与人数）")
+    "载具真实比例基准（本组干净载具实景图：只用来校准载具自身宽度/容量与人物"
+    "相对占幅比例；禁止照搬图中构图、机位、朝向、天气与任何人物；图中若出现人物"
+    "或剧情道具一律忽略，不得复制进本帧）")
 
 _CACHE: dict = {}
 
@@ -130,7 +137,7 @@ def space_kinds_of(shot: dict) -> list[str]:
 def group_key_of(shot: dict) -> str:
     """本镜的 scale_anchor 分组键：`<scene>|<time_of_day>|<空间物体类别>`.
 
-    无空间物体类别（纯人物/空场镜）时返回空串——这类镜头不需要人-载具比例母帧。
+    无空间物体类别（纯人物/空场镜）时返回空串——这类镜头不需要载具比例母帧。
     """
     if not isinstance(shot, dict):
         return ""
@@ -140,6 +147,78 @@ def group_key_of(shot: dict) -> str:
     scene = str(shot.get("scene") or shot.get("location") or "").strip()
     tod = str(shot.get("time_of_day") or "").strip()
     return f"{scene}|{tod}|{'+'.join(sorted(kinds))}"
+
+
+def _spec_entries(shot: dict, frame_kind: str) -> list[dict]:
+    from shared.frame_spec import get_frame_spec
+    try:
+        return [e for e in (get_frame_spec(shot, frame_kind) or []) if isinstance(e, dict)]
+    except Exception:
+        return []
+
+
+def _is_space_prop_name(name: str) -> bool:
+    return bool(name) and any(w in name for w in SPACE_KIND_WORDS)
+
+
+def frame_eligibility(shot: dict, frame_kind: str = "first_frame") -> tuple[bool, list[str]]:
+    """该帧是否可作「干净载具比例基准」；返回 (ok, 不合格原因列表).
+
+    资格（缺一不可）：
+      1. 空镜：无出镜人物（否则会把该帧人物/构图带进后续帧）；
+      2. 景别为 wide / medium_long：能看清载具宽度与容量；
+      3. 无剧情道具：不携带短刃/灯笼/酒壶等实体 props（载具类空间物体可保留）；
+      4. 帧文件存在可读（调用方另行核对摘要与 QC）。
+    """
+    reasons: list[str] = []
+    if not isinstance(shot, dict):
+        return False, ["bad_shot"]
+    try:
+        from shared.style_prefix import is_empty_scene
+        if not is_empty_scene(shot, []):
+            reasons.append("has_people")
+    except Exception:
+        reasons.append("empty_scene_unknown")
+    try:
+        from shared.frame_spec import resolve_shot_scale
+        scale = resolve_shot_scale(shot)
+        if scale not in WIDTH_VISIBLE_SCALES:
+            reasons.append("scale_not_width_visible")
+    except Exception:
+        reasons.append("scale_unknown")
+    try:
+        for entry in _spec_entries(shot, frame_kind):
+            if not entry.get("on_screen", True):
+                continue
+            for prop in (entry.get("props") or []):
+                name = str(prop or "").strip()
+                if name and not _is_space_prop_name(name):
+                    reasons.append("story_props")
+                    break
+            if "story_props" in reasons:
+                break
+    except Exception:
+        reasons.append("props_unknown")
+    return (not reasons), reasons
+
+
+def _sha256(path: Path) -> str:
+    try:
+        h = hashlib.sha256()
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except OSError:
+        return ""
+
+
+def is_frame_usable(frame_path: Path) -> bool:
+    """文件存在且可读（0 字节/目录视为不可用）."""
+    try:
+        return frame_path.is_file() and frame_path.stat().st_size > 0
+    except OSError:
+        return False
 
 
 def load_registry(work_dir: str | Path | None = None) -> dict:
@@ -188,27 +267,49 @@ def save_registry(registry: dict, work_dir: str | Path | None = None) -> Path | 
         return None
 
 
-def _sha256(path: Path) -> str:
+def _qc_passed(frame_path: Path) -> bool:
+    """该帧是否已通过 QC（qc_state.status == qc_passed；读不到一律 False）."""
     try:
-        h = hashlib.sha256()
-        with open(path, "rb") as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
-        return h.hexdigest()
-    except OSError:
-        return ""
-
-
-def is_frame_usable(frame_path: Path) -> bool:
-    """文件存在且可读（0 字节/目录视为不可用）."""
-    try:
-        return frame_path.is_file() and frame_path.stat().st_size > 0
-    except OSError:
+        from shared.image_qc import qc_state
+        return str(qc_state(frame_path).get("status") or "") == "qc_passed"
+    except Exception:
         return False
 
 
-def anchor_ref_for_shot(shot: dict, *, work_dir: str | Path | None = None) -> str:
-    """本镜可用的 scale_anchor 图片路径；无（组不匹配/自身即母帧/文件坏）返回 ""."""
+def record_is_valid(record: dict, *, work_dir: str | Path | None = None,
+                    check_qc: bool = True) -> tuple[bool, list[str]]:
+    """注册记录在**当前磁盘状态**下是否仍可用；返回 (ok, 失效原因).
+
+    读取端与注册端共用同一判据：路径可读、记录带资格元数据、当前文件摘要与注册
+    摘要一致（同路径换图不得沿用旧资格）、QC 仍通过（可选）。
+    """
+    if not isinstance(record, dict):
+        return False, ["bad_record"]
+    reasons: list[str] = []
+    if not record.get("eligible"):
+        reasons.append("record_not_eligible")
+    if not record.get("width_visible"):
+        reasons.append("record_width_not_visible")
+    if not record.get("empty_scene"):
+        reasons.append("record_not_empty_scene")
+    path = str(record.get("anchor_path") or "")
+    if not path:
+        return False, ["no_path"]
+    frame = Path(path)
+    if not is_frame_usable(frame):
+        return False, reasons + ["file_missing"]
+    recorded = str(record.get("sha256") or "")
+    current = _sha256(frame)
+    if not recorded or not current or recorded != current:
+        return False, reasons + ["digest_mismatch"]
+    if check_qc and not _qc_passed(frame):
+        return False, reasons + ["qc_not_passed"]
+    return (not reasons), reasons
+
+
+def anchor_ref_for_shot(shot: dict, *, work_dir: str | Path | None = None,
+                        characters: list | None = None) -> str:
+    """本镜可用的 scale_anchor 图片路径；无/不合格返回 ""（调用方退回干净外观参考）."""
     if not isinstance(shot, dict):
         return ""
     key = group_key_of(shot)
@@ -218,31 +319,30 @@ def anchor_ref_for_shot(shot: dict, *, work_dir: str | Path | None = None) -> st
     record = (registry.get("groups") or {}).get(key)
     if not isinstance(record, dict):
         return ""
-    path = str(record.get("anchor_path") or "")
-    if not path:
-        return ""
     # 母帧自身不再注入自己（哈希自引用 + 构图自锁）
     try:
         if int(shot.get("index", -1)) == int(record.get("shot", -2)):
             return ""
     except (TypeError, ValueError):
         pass
-    frame = Path(path)
-    if not is_frame_usable(frame):
+    ok, reasons = record_is_valid(record, work_dir=work_dir)
+    if not ok:
         return ""
-    return str(frame)
+    return str(Path(str(record.get("anchor_path"))))
 
 
 def describe_if_anchor(path: str | Path,
                        work_dir: str | Path | None = None) -> str:
-    """若该路径是本组 scale_anchor，返回参考图说明文案；否则返回 ""."""
+    """若该路径是本组有效 scale_anchor，返回参考图说明文案；否则返回 ""."""
     if not path:
         return ""
     key = str(path)
     registry = load_registry(work_dir)
     for record in (registry.get("groups") or {}).values():
-        if isinstance(record, dict) and str(record.get("anchor_path") or "") == key:
-            return ANCHOR_REF_LABEL
+        if not isinstance(record, dict) or str(record.get("anchor_path") or "") != key:
+            continue
+        ok, _ = record_is_valid(record, work_dir=work_dir, check_qc=False)
+        return ANCHOR_REF_LABEL if ok else ""
     return ""
 
 
@@ -260,46 +360,46 @@ def _candidate_frames(task: dict) -> list[tuple[str, Path]]:
     return out
 
 
-def _qc_passed(frame_path: Path) -> bool:
-    """该帧是否已通过 QC（qc_state.status == qc_passed；读不到一律 False）."""
-    try:
-        from shared.image_qc import qc_state
-        return str(qc_state(frame_path).get("status") or "") == "qc_passed"
-    except Exception:
-        return False
+def _record_for(task: dict, frame_kind: str, path: Path,
+                reasons: list[str]) -> dict:
+    return {
+        "anchor_path": str(path),
+        "shot": int(task.get("index", 0)),
+        "frame_kind": frame_kind,
+        "sha256": _sha256(path),
+        "eligible": True,
+        "empty_scene": True,
+        "width_visible": True,
+        "eligibility_note": ",".join(reasons) or "clean_vehicle_only",
+        "registered_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
 
 
 def select_existing_anchor(group_tasks: list[dict]) -> dict | None:
-    """从同组任务里选**已有缓存且 QC 通过**的基准帧（不触发任何生成）.
+    """从同组任务里选**合格且已有缓存、QC 通过**的干净载具基准帧（零生成）.
 
     选择顺序：最早镜头优先；同镜首帧优先。无合格帧返回 None。
     """
-    from shared.style_prefix import is_empty_scene
-    characters: list | None = None
     for task in sorted(group_tasks, key=lambda t: int(t.get("index", 0))):
-        try:
-            if is_empty_scene(task, characters or []):
-                continue
-        except Exception:
-            pass
         for frame_kind, path in _candidate_frames(task):
-            if is_frame_usable(path) and _qc_passed(path):
-                return {
-                    "anchor_path": str(path),
-                    "shot": int(task.get("index", 0)),
-                    "frame_kind": frame_kind,
-                    "sha256": _sha256(path),
-                }
+            eligible, reasons = frame_eligibility(task, frame_kind)
+            if not eligible:
+                continue
+            if not is_frame_usable(path) or not _qc_passed(path):
+                continue
+            return _record_for(task, frame_kind, path, reasons)
     return None
 
 
 def register_existing_anchors(tasks: list[dict], *,
                               work_dir: str | Path | None = None) -> dict:
-    """扫描任务列表，把每组**已有的** QC 通过帧登记为 scale_anchor（零生成）.
+    """扫描任务列表，把每组**已有的**干净载具 QC 通过帧登记为 scale_anchor（零生成）.
 
     Returns:
-        ``{"groups": {key: record}, "registered": {key: reason}, "warmup": [shot_idx]}``
-        其中 `warmup` 是「组内还没有合格母帧」的组里应先行生成的任务序号。
+        ``{"groups": {key: record}, "registered": {key: reason},
+        "warmup": [shot_idx], "rejected": {key: reason}}``
+        其中 `warmup` 只包含「组内存在合格候选任务但尚无缓存母帧」的组；
+        没有合格候选任务的组不预热、不生成（退回干净外观参考）。
     """
     registry = load_registry(work_dir)
     groups: dict = dict(registry.get("groups") or {})
@@ -310,71 +410,88 @@ def register_existing_anchors(tasks: list[dict], *,
             continue
         grouped.setdefault(key, []).append(task)
     registered: dict[str, str] = {}
+    rejected: dict[str, str] = {}
     warmup: list[int] = []
     changed = False
     for key, group_tasks in grouped.items():
         existing = groups.get(key)
-        if isinstance(existing, dict) and is_frame_usable(Path(str(existing.get("anchor_path") or ""))):
-            continue
+        if isinstance(existing, dict):
+            ok, reasons = record_is_valid(existing, work_dir=work_dir)
+            if ok:
+                continue
+            rejected[key] = ",".join(reasons)
+            groups.pop(key, None)
+            changed = True
         record = select_existing_anchor(group_tasks)
         if record is not None:
             groups[key] = record
-            registered[key] = "existing_qc_passed_frame"
+            registered[key] = "existing_clean_vehicle_frame"
             changed = True
-        else:
-            # 组内还没有合格母帧：该组最早的镜头先跑（串行屏障），跑完再登记。
+            continue
+        # 组内没有合格缓存母帧：只有当组内存在「合格候选任务」时才预热；
+        # 若该组所有任务都带人物/剧情道具，则本组不挂比例母帧（不额外生图）。
+        candidates = [t for t in sorted(group_tasks, key=lambda t: int(t.get("index", 0)))
+                      if any(frame_eligibility(t, fk)[0] for fk in ANCHOR_FRAME_PREFERENCE)]
+        if candidates:
             try:
-                warmup.append(int(sorted(group_tasks,
-                                         key=lambda t: int(t.get("index", 0)))[0].get("index")))
+                warmup.append(int(candidates[0].get("index")))
             except (TypeError, ValueError):
                 continue
+        else:
+            rejected[key] = "no_clean_vehicle_candidate"
     if changed:
         save_registry({"groups": groups}, work_dir)
-    return {"groups": groups, "registered": registered, "warmup": sorted(set(warmup))}
+    return {"groups": groups, "registered": registered,
+            "warmup": sorted(set(warmup)), "rejected": rejected}
 
 
 def register_generated_anchor(shot: dict, *, work_dir: str | Path | None = None,
                               frame_kind: str = "first_frame") -> bool:
-    """母帧刚生成/落盘后登记（只在组内尚无合格母帧时生效）."""
+    """母帧刚生成/落盘后登记（只在组内尚无有效母帧、且本帧合格时生效）."""
     key = group_key_of(shot)
     if not key:
+        return False
+    eligible, reasons = frame_eligibility(shot, frame_kind)
+    if not eligible:
         return False
     registry = load_registry(work_dir)
     groups = dict(registry.get("groups") or {})
     existing = groups.get(key)
-    if isinstance(existing, dict) and is_frame_usable(Path(str(existing.get("anchor_path") or ""))):
+    if isinstance(existing, dict) and record_is_valid(existing, work_dir=work_dir)[0]:
         return False
     try:
         shot_dir = Path(_work_dir()) / "shots" / str(int(shot.get("index")))
     except (TypeError, ValueError):
         return False
     path = shot_dir / _FRAME_FILES.get(frame_kind, "first_frame.png")
-    if not is_frame_usable(path):
+    if not is_frame_usable(path) or not _qc_passed(path):
         return False
-    groups[key] = {
-        "anchor_path": str(path),
-        "shot": int(shot.get("index", 0)),
-        "frame_kind": frame_kind,
-        "sha256": _sha256(path),
-    }
+    groups[key] = _record_for(shot, frame_kind, path, reasons)
     save_registry({"groups": groups}, work_dir)
     return True
 
 
 def anchor_summary(work_dir: str | Path | None = None) -> dict:
-    """只读摘要（日志/预检用）：组数、每组母帧身份."""
+    """只读摘要（日志/预检用）：组数、每组母帧身份、当前失效判定."""
     registry = load_registry(work_dir)
     groups = registry.get("groups") or {}
+    out: dict = {}
+    for key, rec in groups.items():
+        if not isinstance(rec, dict):
+            continue
+        ok, reasons = record_is_valid(rec, work_dir=work_dir)
+        out[key] = {
+            "shot": rec.get("shot"),
+            "frame_kind": rec.get("frame_kind"),
+            "anchor_path": rec.get("anchor_path"),
+            "sha256": rec.get("sha256"),
+            "eligible": bool(rec.get("eligible")),
+            "valid": ok,
+            "invalid_reasons": reasons,
+        }
     return {
         "schema": SCHEMA,
         "script_fingerprint": registry.get("script_fingerprint") or "",
-        "group_count": len(groups),
-        "groups": {
-            key: {
-                "shot": rec.get("shot"),
-                "frame_kind": rec.get("frame_kind"),
-                "anchor_path": rec.get("anchor_path"),
-            }
-            for key, rec in groups.items() if isinstance(rec, dict)
-        },
+        "group_count": len(out),
+        "groups": out,
     }

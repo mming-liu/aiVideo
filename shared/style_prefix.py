@@ -1742,10 +1742,45 @@ def add_image_strict_constraints(prompt: str, frame_type: str = "首帧",
                 _extra_text_tail = "严格遵守该环境特征，禁止额外地名标题或无关题字。"
             else:
                 _extra_text_tail = "严格遵守该环境特征，不额外渲染地名牌匾或标题文字。"
-            strict_constraints += (
-                f"【场景环境】保持与{visual_loc}一致的自然与建筑空间特征，"
-                + _extra_text_tail
-            )
+            # WP2b（2026-12-10）：本帧场景环境只写本帧描述里真实出现的空间类型。
+            # 中景/特写且本帧描述无建筑词（楼/阁/桥/院/门/墙/亭/台/塔/殿/庙/街/巷）
+            # 时，若仍写「自然与建筑空间特征」，模型会把场景参考图里的远景楼阁/
+            # 灯楼搬进本帧（S12 中景局部船舷被串入灯楼/灯火）。改为只锚定自然空间，
+            # 并禁止新增未出现的建筑类元素；不删场景参考图、不改场景资产。
+            _frame_env_desc = ""
+            if frame_type == "首帧":
+                _frame_env_desc = str(shot.get("ff_desc") or "")
+            elif frame_type == "尾帧":
+                _frame_env_desc = str(shot.get("lf_desc") or "")
+            elif frame_type == "关键帧":
+                _frame_env_desc = " ".join(
+                    str((k or {}).get("desc") or "")
+                    for k in (shot.get("keyframes") or []) if isinstance(k, dict))
+            if not _frame_env_desc:
+                _frame_env_desc = " ".join(
+                    str(shot.get(k) or "") for k in ("ff_desc", "lf_desc", "motion_desc"))
+            _arch_words = ("楼", "阁", "桥", "院", "门", "墙", "亭", "台", "塔",
+                           "殿", "庙", "街", "巷", "牌匾", "匾额")
+            _scale = ""
+            try:
+                from shared.frame_spec import resolve_shot_scale
+                _scale = resolve_shot_scale(shot)
+            except Exception:
+                _scale = ""
+            _local_scale = _scale in ("medium", "close_up", "extreme_close_up")
+            _no_arch_in_frame = not any(w in _frame_env_desc for w in _arch_words)
+            if _local_scale and _no_arch_in_frame:
+                strict_constraints += (
+                    f"【场景环境】保持与{visual_loc}一致的自然空间特征（水面、"
+                    "植被、地形与光线），本帧为局部取景，不展开远处环境；"
+                    "画面禁止新增本帧描述中未出现的建筑、楼阁、桥梁、牌匾或"
+                    "远景灯火带；" + _extra_text_tail
+                )
+            else:
+                strict_constraints += (
+                    f"【场景环境】保持与{visual_loc}一致的自然与建筑空间特征，"
+                    + _extra_text_tail
+                )
 
     # 根据镜头实际内容动态生成角色约束（不再硬编码刺客/第一章角色名）
     if shot is not None:

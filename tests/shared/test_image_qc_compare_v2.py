@@ -773,6 +773,12 @@ def test_compare_v2_prompt_includes_plaque_exemption_and_scale_style_guards():
                    "duplicate_character_clone", "subject_edge_crop",
                    "body_overlap_trample", "踩"):
         assert marker in prompt, marker
+    # WP2b（2026-12-10 补充工单第 3 项）：比例/落脚/串物三类独立判据 + needs_review 协议
+    for marker in ("vehicle_scale_shrunk", "support_surface_mismatch",
+                   "unspecified_prop_visible", "1.5 倍肩宽", "不是硬线",
+                   "斜视", "遮挡", "局部出画", "单人舟", "vehicle_hull",
+                   "needs_review", "confidence"):
+        assert marker in prompt, marker
 
 
 def test_compare_v2_forbid_all_omits_conservative_plaque_exemption():

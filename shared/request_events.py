@@ -7,7 +7,7 @@
 
     请求：request_sent / response_received / account_refused / transport_failed
     图片：image_saved（含 sha256、字节、路径）/ image_download_failed
-    QC  ：qc_passed / qc_rejected / qc_call_failed / qc_not_run / qc_stale
+    QC  ：qc_passed / qc_rejected / qc_call_failed / qc_not_run / qc_stale / qc_needs_review
 
 约束：
   - **只追加**，不改写历史（旧账本保持可读，used 语义不变）；
@@ -31,6 +31,8 @@ REQUEST_EVENTS = (
     "image_saved", "image_download_failed",
     "qc_http_attempt",
     "qc_passed", "qc_rejected", "qc_call_failed", "qc_not_run", "qc_stale",
+    # WP2b（2026-12-10）：证据不足待人工复核（不放行、不删帧重抽）。
+    "qc_needs_review",
     # Phase B WS3：接口内容审核拒审后的受控改写与重试证据（图片/视频共用 schema）。
     "content_safety_rewrite",
     "decision_ledger",

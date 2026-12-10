@@ -16,6 +16,19 @@
 可打桩符号（`_opencode_vision_chat` / `read_frame_request_snapshot` /
 `_expected_persons` / `_PERSON_TOLERANCE`）一律经 `image_qc_parts._facade` 在
 调用时动态解析 `shared.image_qc`，与 legacy 路径的 monkeypatch 兼容约定一致。
+
+WP2b（2026-12-10 补充工单第 3 项）：比例/落脚/串物分开判——
+- `vehicle_scale_shrunk`：**证据门槛化硬项**。按 `scene_objects` 资产容量投影
+  比较「同深度处可见横向空间 vs 人物体量」，只有可见证据（visible_span /
+  person_volume / reference）+ 置信度达标 + 有容量投影时才 critical；证据不足 →
+  needs_review（sidecar=qc_needs_review，不放行、不重抽）；`1.5 倍肩宽` 仅 prompt
+  提示，不设全局数值硬线，斜视/遮挡/局部出画/合法单人舟不得误杀。
+- `support_surface_mismatch`：脚/身体必须落在 frame spec 指定 support 承载面
+  （不要求全入画）；明确证据才 critical，其余 needs_review。
+- `unspecified_prop_visible`：本帧未允许的盘/炉/酒菜等「容量举例物件」显著入画
+  才 critical；非显著只记 warning 视觉风险；证据不足 needs_review。
+- `subject_edge_crop` 显式豁免：构图允许出画的船体/车体（`crop_subject=
+  vehicle_hull`）不算切边。
 """
 from __future__ import annotations
 
@@ -64,14 +77,54 @@ _FIELD_ISSUE_CATEGORIES = {
     "duplicate_character_clone": "duplicate_character_clone",
     "subject_edge_crop": "subject_edge_crop",
     "body_overlap_trample": "body_overlap_trample",
+    # WP2b（2026-12-10 补充工单第 3 项）：三类**证据门槛化**的独立判据。
+    # 与上面 8 项的区别：不只看 pass 布尔，还要求 evidence/confidence；
+    # 证据不足一律 needs_review（不硬判、不 clean_pass、不触发自动重抽）。
+    "vehicle_scale_shrunk": "vehicle_scale_shrunk",
+    "support_surface_mismatch": "support_surface_mismatch",
+    "unspecified_prop_visible": "unspecified_prop_visible",
 }
-_JSON_CHECK_FIELDS = tuple(_FIELD_ISSUE_CATEGORIES)
+
+#: `{pass: bool, reason: str}` 旧协议字段（保持逐字节兼容）。
+_LEGACY_CHECK_FIELDS = (
+    "identity_match",
+    "scale_and_space_match",
+    "action_and_props_match",
+    "text_watermark_clean",
+    "anatomy_severe_defect",
+    "duplicate_character_clone",
+    "subject_edge_crop",
+    "body_overlap_trample",
+)
+
+#: WP2b：`{verdict, reason, evidence, confidence}` 证据门槛协议字段。
+_EVIDENCE_GATED_FIELDS = (
+    "vehicle_scale_shrunk",
+    "support_surface_mismatch",
+    "unspecified_prop_visible",
+)
 
 #: WP1-2：compare_v2 的人数硬判容差（默认 0——与期望名单不一致即 REJECT）。
 #: 刻意与 legacy 的 `QC_PERSON_TOLERANCE` 分离：legacy 容差可放宽到 1 用于抑制
 #: 历史误报，但 compare_v2 的清点是逐人形列举后的确定性结论，不允许"多 1 个人
 #: 也算通过"（S22_ff 就是容差 1 + 未清点分身共同放过的）。
 _COMPARE_PERSON_TOLERANCE_ENV = "QC_COMPARE_PERSON_TOLERANCE"
+
+#: WP2b：证据门槛化的「载具比例」硬项只在**证据充分**时判 critical，
+#: 否则（证据不足/置信度低/缺资产容量投影）转 needs_review。
+#: 注意：`1.5 倍肩宽` 只是 prompt 提示语，**不是**这里的数值判据——本模块没有、
+#: 也不允许新增任何"肩宽倍数/画面占幅"的全局硬线（斜视/遮挡/局部出画/合法
+#: 单人舟都要能通过）。
+_EVIDENCE_MIN_CONFIDENCE_ENV = "QC_COMPARE_EVIDENCE_MIN_CONFIDENCE"
+_DEFAULT_EVIDENCE_MIN_CONFIDENCE = 0.6
+
+#: WP2b：构图允许出画的载具部位（沿长轴自然延伸出框，不算主体切边）。
+#: 只有 `subject_edge_crop.pass=false` 且模型显式标注 `crop_subject` 属于本集合时
+#: 才走豁免；人物头/关键肢体被切断仍判 critical（默认路径）。
+_EDGE_CROP_EXEMPT_SUBJECTS = frozenset({"vehicle_hull"})
+
+#: WP2b：needs_review 在 issue 列表里的留痕类别（warning，不触发删帧/重抽）。
+_NEEDS_REVIEW_CATEGORY = "needs_review"
 
 
 
@@ -235,6 +288,235 @@ def compose_qc_comparison_sheet(frame_path, *, ref_paths=None,
 # 精简规格与 prompt
 # ============================================================================
 
+def _space_kind_words() -> tuple:
+    """空间物体类别词（单一真源在 `shared/scale_anchor.py`，失败时退回保守空表）."""
+    try:
+        from shared.scale_anchor import SPACE_KIND_WORDS
+        return tuple(SPACE_KIND_WORDS)
+    except Exception:
+        return ()
+
+
+def _capacity_fields(obj: dict) -> dict:
+    """scene_objects 条目里可作 QC 容量比较基准的字段（缺字段不补默认值）."""
+    out: dict = {}
+    for key in ("category", "subtype", "length_m", "width_m", "height_m",
+                "capacity", "structure"):
+        value = obj.get(key)
+        if value is None or (isinstance(value, str) and not value.strip()):
+            continue
+        out[key] = value
+    return out
+
+
+def _kind_matches_object(kind: str, obj: dict) -> bool:
+    """载具类别串（如 `船`）是否指向该 scene_object（按类别/形制/统一称呼匹配）.
+
+    用通用类别词表（scale_anchor.SPACE_KIND_WORDS）做子串匹配，不写死作品专名。
+    例：support.kind=`船` ↔ scene_object.category=`船` / subtype 含「舟」。
+    """
+    kind = str(kind or "").strip()
+    if not kind:
+        return False
+    terms = [str(obj.get("category") or ""), str(obj.get("subtype") or "")]
+    terms.extend(str(t) for t in (obj.get("consistent_terms") or []))
+    text = " ".join(t for t in terms if t.strip())
+    if not text:
+        return False
+    for word in _space_kind_words():
+        if word and word in kind and word in text:
+            return True
+    return kind in text
+
+
+def _match_capacity_objects(spatial_context: dict | None, kinds: list[str],
+                            shot: dict | None) -> list[dict]:
+    """本帧载具在 `scene_objects` 里的容量投影（复用 build_spatial_context 快照）.
+
+    只读调用方显式传入的 spatial_context（本次运行脚本快照），不读正式脚本；
+    匹配优先级：support.kind 类别词 → scene_objects_bank 文本匹配协议。
+    """
+    if not isinstance(spatial_context, dict):
+        return []
+    objs = spatial_context.get("scene_objects")
+    if not isinstance(objs, dict) or not objs:
+        return []
+    matched: list[dict] = []
+    seen: set[str] = set()
+    for name, obj in objs.items():
+        if not isinstance(obj, dict):
+            continue
+        if any(_kind_matches_object(kind, obj) for kind in kinds):
+            fields = _capacity_fields(obj)
+            if fields:
+                matched.append({"name": str(name), **fields})
+                seen.add(str(name))
+    if matched:
+        return matched
+    # 旧格式无结构化类别：退回 scene_objects_bank 的文本匹配协议（与生图同源）。
+    try:
+        from shared.scene_objects_bank import iter_matched_scene_objects
+        loc = str((shot or {}).get("location") or (shot or {}).get("scene") or "")
+        probe = " ".join(str((shot or {}).get(k) or "") for k in (
+            "scene", "ff_desc", "lf_desc", "motion_desc", "prompt", "main_subject"))
+        for name, obj in iter_matched_scene_objects(objs, loc, probe):
+            if str(name) in seen:
+                continue
+            fields = _capacity_fields(obj)
+            if fields:
+                matched.append({"name": str(name), **fields})
+                seen.add(str(name))
+    except Exception:
+        return matched
+    return matched
+
+
+def frame_review_context(shot: dict | None, frame_kind: str,
+                         characters: list | None = None,
+                         kf_index: int | None = None,
+                         spatial_context: dict | None = None) -> dict:
+    """本帧「承载面 / 允许道具 / 载具容量」事实（供 prompt 与解析共用；纯本地零费用）.
+
+    复用已有投影，不新造事实源：
+    - 承载面/道具：`shared.prompt_facts.project_frame_facts` 的 current.support/props
+      （旧 `char_layout` 顶层 surface 走 `frame_spec.get_frame_spec` 兼容读取）；
+    - 载具类别：support.kind / `shared.scale_anchor.space_kinds_of`；
+    - 资产容量：调用方传入的 `spatial_context`（`build_spatial_context` 快照）里的
+      `scene_objects` 条目，匹配协议与生图尺寸锚点同源。
+
+    返回结构（缺字段即为空/False，由解析层转 needs_review，绝不补默认值）：
+        {"support": [...], "allowed_props": [...],
+         "vehicle": {"applicable", "kinds", "objects"},
+         "capacity_available": bool, "capacity_missing_reasons": [...]}
+    """
+    ctx: dict = {
+        "support": [],
+        "allowed_props": [],
+        "vehicle": {"applicable": False, "kinds": [], "objects": []},
+        "capacity_available": False,
+        "capacity_missing_reasons": [],
+    }
+    entities: list[dict] = []
+    try:
+        from shared.prompt_facts import project_frame_facts
+        proj = project_frame_facts(shot, frame_kind, characters, kf_index=kf_index)
+        entities = [e for e in (proj.get("entities") or []) if isinstance(e, dict)]
+    except Exception:
+        entities = []
+    for ent in entities:
+        current = ent.get("current") if isinstance(ent.get("current"), dict) else {}
+        name = str(ent.get("name") or "").strip()
+        for prop in (current.get("props") or []):
+            prop = str(prop or "").strip()
+            if prop and prop not in ctx["allowed_props"]:
+                ctx["allowed_props"].append(prop)
+        support = current.get("support") if isinstance(current.get("support"), dict) else {}
+        surface = str(support.get("surface") or "").strip()
+        kind = str(support.get("kind") or "").strip()
+        space_id = str(support.get("id") or "").strip()
+        if surface or kind or space_id:
+            ctx["support"].append({"name": name, "surface": surface,
+                                   "kind": kind, "id": space_id})
+    if not ctx["support"]:
+        # 旧 char_layout 把承载面写在条目顶层（surface/support_*）：只读本帧，不跨帧。
+        try:
+            from shared.frame_spec import get_frame_spec, is_on_screen
+            for item in get_frame_spec(shot, frame_kind, kf_index) or []:
+                if not isinstance(item, dict) or not is_on_screen(item):
+                    continue
+                support = item.get("support") if isinstance(item.get("support"), dict) else {}
+                surface = str(support.get("surface") or item.get("surface")
+                              or item.get("support_surface") or "").strip()
+                kind = str(support.get("kind") or item.get("support_kind") or "").strip()
+                space_id = str(support.get("id") or item.get("support_id") or "").strip()
+                if surface or kind or space_id:
+                    ctx["support"].append({
+                        "name": str(item.get("name") or "").strip(),
+                        "surface": surface, "kind": kind, "id": space_id})
+                for prop in (item.get("props") or []):
+                    prop = str(prop or "").strip()
+                    if prop and prop not in ctx["allowed_props"]:
+                        ctx["allowed_props"].append(prop)
+        except Exception:
+            pass
+
+    kinds: list[str] = []
+    for support in ctx["support"]:
+        kind = str(support.get("kind") or "").strip()
+        words = _space_kind_words()
+        if kind and words and any(w in kind for w in words) and kind not in kinds:
+            kinds.append(kind)
+    try:
+        from shared.scale_anchor import space_kinds_of
+        for kind in space_kinds_of(shot if isinstance(shot, dict) else {}):
+            if kind and kind not in kinds:
+                kinds.append(kind)
+    except Exception:
+        pass
+    if kinds:
+        objects = _match_capacity_objects(spatial_context, kinds, shot)
+        ctx["vehicle"] = {"applicable": True, "kinds": kinds, "objects": objects}
+        ctx["capacity_available"] = any(_capacity_fields(o) for o in objects)
+        if not ctx["capacity_available"]:
+            ctx["capacity_missing_reasons"].append(
+                "scene_objects 中未找到本帧载具的容量/尺寸字段")
+    return ctx
+
+
+def _review_context_lines(ctx: dict | None) -> list[str]:
+    """把本帧承载面/道具/容量投影写成 prompt 事实行（只陈述事实与口径）."""
+    ctx = ctx if isinstance(ctx, dict) else {}
+    lines: list[str] = []
+    support = [s for s in (ctx.get("support") or []) if isinstance(s, dict)]
+    if support:
+        parts = []
+        for item in support[:6]:
+            where = str(item.get("surface") or item.get("kind") or item.get("id") or "").strip()
+            name = str(item.get("name") or "").strip() or "（未命名）"
+            parts.append(f"{name}→{where}" if where else name)
+        lines.append(
+            "本帧指定承载面（frame spec support，脚/身体应落在其上；不要求整个人全入画；"
+            "遮挡或斜视看不清时判 needs_review）：" + "；".join(parts))
+    else:
+        lines.append("本帧 frame spec 未指定承载面：support_surface_mismatch 不适用，判 pass。")
+    allowed = [str(p) for p in (ctx.get("allowed_props") or []) if str(p or "").strip()]
+    if allowed:
+        lines.append("本帧允许入画道具（frame spec props）：" + "、".join(allowed[:8]))
+    else:
+        lines.append("本帧 frame spec 未列出任何允许入画道具：除船体/甲板/车厢/地面等"
+                     "场景固有结构外，出现盘、碗、碟、炉、酒菜等物件即为可疑。")
+    vehicle = ctx.get("vehicle") if isinstance(ctx.get("vehicle"), dict) else {}
+    if vehicle.get("applicable"):
+        objects = [o for o in (vehicle.get("objects") or []) if isinstance(o, dict)]
+        if objects:
+            bits: list[str] = []
+            for obj in objects[:3]:
+                seg = [str(obj.get("name") or "").strip() or "（未命名载具）"]
+                for key, label in (("category", "类别"), ("subtype", "形制"),
+                                   ("length_m", "长m"), ("width_m", "宽m"),
+                                   ("height_m", "高m"), ("capacity", "容量"),
+                                   ("structure", "结构")):
+                    value = obj.get(key)
+                    if value is None or (isinstance(value, str) and not value.strip()):
+                        continue
+                    seg.append(f"{label}={value}")
+                bits.append("，".join(seg))
+            lines.append("本帧载具/空间物体容量基准（scene_objects 资产容量投影，只作比例对照）："
+                         + "；".join(bits))
+        else:
+            lines.append("本帧载具/空间物体缺少 scene_objects 容量投影："
+                         "vehicle_scale_shrunk 证据不足时判 needs_review，"
+                         "不得仅凭 1.5 倍肩宽一类的经验提示判 fail。")
+    else:
+        lines.append("本帧 frame spec 未声明载具/承载空间：vehicle_scale_shrunk 不适用，判 pass。")
+    lines.append(
+        "比例对照口径：只比较**同一景深（同深度处）**TARGET 中可见的横向空间"
+        "（船体可见宽度/舱面横向跨度等）与人物体量（身高/肩宽占幅）是否与资产容量"
+        "明显不符；「1.5 倍肩宽」只是经验提示，**不是硬线**。斜视透视、遮挡、"
+        "主体局部出画、以及资产容量本就允许的合法单人舟不得判 fail。")
+    return lines
+
+
 def _text_contract_line(text_spec: dict | None) -> str:
     """本帧允许/禁止文字的一行摘要（与生图同源的 frame_text_spec）."""
     spec = text_spec if isinstance(text_spec, dict) else {}
@@ -355,9 +637,16 @@ def _expected_person_count(shot: dict | None, frame_kind: str,
 
 
 def build_compare_v2_prompt(reference_lines: list[str], *,
-                            expected_count: int | None) -> str:
-    """构建 compare_v2 单次对比判定 prompt（严格 JSON 输出协议）."""
+                            expected_count: int | None,
+                            review_lines: list[str] | None = None) -> str:
+    """构建 compare_v2 单次对比判定 prompt（严格 JSON 输出协议）.
+
+    review_lines：本帧承载面/允许道具/载具容量投影（见 :func:`frame_review_context`），
+    缺省时按「无结构规格」处理（旧调用方零行为变化）。
+    """
     spec_text = "\n".join(f"- {line}" for line in reference_lines) or "- 无额外结构规格（按画面常识判断）"
+    review_text = "\n".join(f"- {line}" for line in (review_lines or [])
+                            if str(line or "").strip()) or "- 本帧无承载面/道具/容量结构投影"
     count_text = ("未知（按画布中 TARGET 的可见实体人物数量写整数）"
                   if expected_count is None else str(int(expected_count)))
     return "\n".join([
@@ -376,6 +665,10 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
         "",
         "本帧精简规格：",
         spec_text,
+        "",
+        "本帧承载/道具/容量事实（来自 frame spec 与 scene_objects 资产容量投影）：",
+        review_text,
+        "",
         f"期望 TARGET 中实体人物数量：{count_text}（蒙面/背影/水中半身都算实体人物；"
         "水面倒影/阴影轮廓/画中画像不算）。",
         "",
@@ -400,17 +693,40 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
         "道具融合粘连、肢体断裂、多只手臂、身体结构明显错乱、手指数量明显错误）。",
         "8. duplicate_character_clone：是否存在**同一角色的第二个复制体/分身**"
         "（同脸、同发型、同装束、同配饰出现在另一位置，如车夫之外车篷上方又有一个同装束男子）。",
-        "9. subject_edge_crop：主要主体是否被画框边缘裁切——载具/坐骑头部、人物头部、"
-        "关键肢体被画面边缘切断（正常景深虚化与构图留白不算）。",
+        "9. subject_edge_crop：主要主体是否被画框边缘裁切——**人物头部/关键肢体**、或"
+        "载具/坐骑的**头部与关键结构**被画面边缘切断（正常景深虚化与构图留白不算）。"
+        "【显式豁免】按构图规则允许出画的船体/车体（沿长轴自然延伸出框、未被截断成半截）"
+        "**不算切边**：若 `pass=false` 仅因船体/车体延伸出画，必须把 `crop_subject` 标为"
+        "`vehicle_hull`（或直接判 pass）；只有人物头/肢体或载具头部被切断才 `crop_subject=person`。",
         "10. body_overlap_trample：站立/行走角色的脚部是否与躺卧/倒地角色的身体、"
         "衣袍或双腿重叠（看起来像踩在对方身上）。",
+        "",
+        "11. vehicle_scale_shrunk（载具严重缩水硬项）：TARGET 中**同一景深处可见的横向空间**"
+        "（船体可见宽度/舱面横向跨度等）与**人物体量**（身高/肩宽占幅）是否与上方资产容量"
+        "明显不符（如小舟本该容纳 2-3 人、可生炉摆酒菜，画面却缩成仅容一人的澡盆大小，"
+        "人物占满整条船）。只有**有可见证据**且**明显**不符才 `verdict=fail`；"
+        "「1.5 倍肩宽」只是经验提示，**不是硬线**，不得仅因此判 fail；斜视透视、遮挡、"
+        "主体局部出画、资产容量本就允许的合法单人舟一律判 pass。证据不足/看不清 → `verdict=needs_review`。"
+        "fail 时必须给出 `evidence`（visible_span 可见横向空间、person_volume 人物体量、"
+        "reference 参照物）与 0~1 的 `confidence`。",
+        "12. support_surface_mismatch：人物脚/身体是否落在本帧**指定承载面**上"
+        "（不要求整个人全入画）。只有明确看到悬空、踩在错误物体上、或落到承载面之外"
+        "（如船外水面）才 `verdict=fail`，并给出 `evidence`（visible_contact 可见接触关系、"
+        "expected_surface 期望承载面）与 `confidence`；看不清/被遮挡 → `verdict=needs_review`。",
+        "13. unspecified_prop_visible：TARGET 是否出现本帧**未允许的盘/碗/碟/炉/酒菜等"
+        "「容量举例物件」**（资产容量描述里提到不等于本帧允许入画；只有 frame spec 道具清单"
+        "或空间绑定允许的才合法）。`verdict=fail` 时给出 `evidence`（visible_object、"
+        "location_in_frame）与 `confidence`；`salient=true` 表示该物件在画面中明确且显著"
+        "（前景/中景、占据视觉注意力），显著且证据充分才判严重；不显著 → `verdict=pass` 或"
+        "在 reason 说明疑似即可。",
         "",
         "判定口径（重要，避免误报）：",
         "- 忽略轻微二次元画风差异、线条/上色差异、轻微手指姿态与轻微比例偏差，"
         "不得因此判 fail；但「肢体/持物手与道具融合粘连」不属于轻微细节，必须判 fail。",
-        "- 仅拦「明确」问题：身份错乱、人数不符、载具明显缩水/畸变、画外角色误入、"
+        "- 仅拦「明确」问题：身份错乱、人数不符、载具**明确**缩水/畸变、画外角色误入、"
         "非剧情水印/乱字、严重人体结构畸形、同角色分身、主体切边、踩踏重叠。",
-        "- 画面之外的合理留白、构图裁切、景深虚化不算问题。",
+        "- 画面之外的合理留白、构图裁切、景深虚化不算问题；构图允许的船体/车体出画不算切边。",
+        "- 证据不足不要猜：可在 `verdict=needs_review` 并在 reason 说明缺什么可见证据。",
         "",
         "只返回一个严格 JSON 对象，不要任何其他文字、解释或代码块：",
         '{"person_count_target": <整数>, '
@@ -421,9 +737,20 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
         '"text_watermark_clean": {"pass": true, "reason": ""}, '
         '"anatomy_severe_defect": {"pass": true, "reason": ""}, '
         '"duplicate_character_clone": {"pass": true, "reason": ""}, '
-        '"subject_edge_crop": {"pass": true, "reason": ""}, '
-        '"body_overlap_trample": {"pass": true, "reason": ""}}',
-        "其中 8 个检查项各为 {pass: 布尔, reason: 中文短句}；不通过时 reason 必须写明具体问题；"
+        '"subject_edge_crop": {"pass": true, "reason": "", "crop_subject": "person|vehicle_hull|other"}, '
+        '"body_overlap_trample": {"pass": true, "reason": ""}, '
+        '"vehicle_scale_shrunk": {"verdict": "pass", "reason": "", '
+        '"evidence": {"visible_span": "", "person_volume": "", "reference": ""}, '
+        '"confidence": 0.0, "mitigated_by": []}, '
+        '"support_surface_mismatch": {"verdict": "pass", "reason": "", '
+        '"evidence": {"visible_contact": "", "expected_surface": ""}, "confidence": 0.0}, '
+        '"unspecified_prop_visible": {"verdict": "pass", "reason": "", '
+        '"evidence": {"visible_object": "", "location_in_frame": ""}, '
+        '"confidence": 0.0, "salient": false}}',
+        "其中 1~10 项各为 {pass: 布尔, reason: 中文短句}；11~13 项各为 "
+        "{verdict: \"pass\"|\"fail\"|\"needs_review\", reason: 中文短句, evidence: 对象, "
+        "confidence: 0~1 小数}；不通过时 reason 必须写明具体问题；证据不足或看不清时"
+        "输出 verdict=needs_review 并说明缺什么可见证据；"
         "`person_count_breakdown` 为数组且条数必须等于 `person_count_target`。",
     ])
 
@@ -459,7 +786,101 @@ def _extract_json_object(raw: str) -> dict | None:
     return None
 
 
-def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None) -> QcResult:
+def _min_evidence_confidence() -> float:
+    """证据充分性置信度阈值（env 可覆盖；非法值退回默认，绝不静默放宽）."""
+    raw = (os.getenv(_EVIDENCE_MIN_CONFIDENCE_ENV, "") or "").strip()
+    if not raw:
+        return _DEFAULT_EVIDENCE_MIN_CONFIDENCE
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_EVIDENCE_MIN_CONFIDENCE
+    if not 0.0 <= value <= 1.0:
+        return _DEFAULT_EVIDENCE_MIN_CONFIDENCE
+    return value
+
+
+def _normalize_evidence(raw) -> dict:
+    """evidence 值统一成非空字符串（数字也保留，空串/None 视为缺失）."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict = {}
+    for key, value in raw.items():
+        if isinstance(value, str) and value.strip():
+            out[str(key)] = value.strip()
+        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+            out[str(key)] = str(value)
+    return out
+
+
+def _evidence_complete(evidence: dict, required_keys: tuple[str, ...]) -> bool:
+    return all(str(evidence.get(key) or "").strip() for key in required_keys)
+
+
+def _evidence_text(evidence: dict, labels: dict) -> str:
+    parts = [f"{label}={evidence[key]}" for key, label in labels.items() if evidence.get(key)]
+    return "；".join(parts) or "无"
+
+
+def _parse_review_item(field: str, item) -> dict:
+    """解析证据门槛化检查项：`{verdict, reason, evidence, confidence, salient}`.
+
+    兼容模型仍按旧协议返回 `{pass: bool, reason}` 的情况（此时无 evidence，
+    调用方会按「证据不足」转 needs_review）。结构非法抛 ValueError（→ ok=False）。
+    """
+    if not isinstance(item, dict):
+        raise ValueError(f"compare_v2 检查项 {field} 须为对象")
+    raw_verdict = item.get("verdict")
+    if raw_verdict is not None:
+        verdict = str(raw_verdict).strip().lower()
+        if verdict not in ("pass", "fail", "needs_review"):
+            raise ValueError(
+                f"compare_v2 检查项 {field}.verdict 须为 pass/fail/needs_review")
+    elif "pass" in item:
+        passed = item.get("pass")
+        if not isinstance(passed, bool):
+            raise ValueError(f"compare_v2 检查项 {field}.pass 须为布尔")
+        verdict = "pass" if passed else "fail"
+    else:
+        raise ValueError(f"compare_v2 检查项 {field} 须给出 verdict 或 pass")
+    reason = str(item.get("reason") or "").strip()
+    confidence = None
+    raw_confidence = item.get("confidence")
+    if raw_confidence is not None:
+        if isinstance(raw_confidence, bool) or not isinstance(raw_confidence, (int, float)):
+            raise ValueError(f"compare_v2 检查项 {field}.confidence 须为 0~1 数字")
+        confidence = float(raw_confidence)
+        if not 0.0 <= confidence <= 1.0:
+            raise ValueError(f"compare_v2 检查项 {field}.confidence 须在 0~1 内")
+    salient = item.get("salient")
+    if salient is not None and not isinstance(salient, bool):
+        raise ValueError(f"compare_v2 检查项 {field}.salient 须为布尔")
+    mitigated: list[str] = []
+    raw_mitigated = item.get("mitigated_by")
+    if isinstance(raw_mitigated, list):
+        mitigated = [str(m).strip() for m in raw_mitigated if str(m or "").strip()]
+    elif raw_mitigated is not None:
+        raise ValueError(f"compare_v2 检查项 {field}.mitigated_by 须为字符串数组")
+    return {
+        "verdict": verdict,
+        "reason": reason,
+        "evidence": _normalize_evidence(item.get("evidence")),
+        "confidence": confidence,
+        "salient": bool(salient),
+        "mitigated_by": mitigated,
+    }
+
+
+def _evidence_sufficient(parsed: dict, required_keys: tuple[str, ...]) -> bool:
+    """可见证据 + 置信度是否达到硬判门槛（达不到 → needs_review，绝不硬判）."""
+    if not _evidence_complete(parsed.get("evidence") or {}, required_keys):
+        return False
+    confidence = parsed.get("confidence")
+    return confidence is not None and confidence >= _min_evidence_confidence()
+
+
+def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
+                             review_context: dict | None = None) -> QcResult:
     """严格解析 compare_v2 判定 JSON；字段缺失/类型非法一律 ok=False（不冒充通过）.
 
     WP1-2（2026-12-10）：人数不再只看模型自报的整数——
@@ -467,6 +888,15 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None) -> 
       一致；缺失/不等长 → ok=False（模型没清点就不许通过）；
     - 人数与期望名单不一致按**严格容差**（默认 0，`QC_COMPARE_PERSON_TOLERANCE`
       可覆盖）判 critical。
+
+    WP2b（2026-12-10 补充工单第 3 项）：新增 3 类证据门槛化判据——
+    - `vehicle_scale_shrunk`：只有**可见证据齐全 + 置信度达标 + 有资产容量投影**时
+      才 critical；否则 needs_review（不 clean_pass、不触发自动重抽）；
+    - `support_surface_mismatch`：明确证据才 critical，否则 needs_review；
+    - `unspecified_prop_visible`：显著且证据充分才 critical，其余记 warning 风险；
+    - `subject_edge_crop` 的 `crop_subject=vehicle_hull`（构图允许的载具出画）显式豁免。
+    缺少这些新字段的旧响应仍可解析（ok=True）：载具/承载面适用但未给判定时按
+    「证据不足」转 needs_review；未声明载具/承载面的帧按不适用处理（保持旧语义）。
     """
     def _failed(error: str) -> QcResult:
         return QcResult(has_hallucination=False, issues=[], ok=False,
@@ -489,7 +919,8 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None) -> 
             f"person_count_target={seen}")
 
     issues: list[QcIssue] = []
-    for field in _JSON_CHECK_FIELDS:
+    # 旧协议 8 项：{pass: bool, reason} 严格解析（缺字段/类型非法 = ok=False）。
+    for field in _LEGACY_CHECK_FIELDS:
         item = data.get(field)
         if not isinstance(item, dict):
             return _failed(f"compare_v2 缺失或非法的检查项字段: {field}")
@@ -498,12 +929,133 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None) -> 
             return _failed(f"compare_v2 检查项 {field}.pass 须为布尔")
         if passed:
             continue
+        # WP2b 显式豁免：构图允许出画的载具船体/车体不算主体切边。
+        if field == "subject_edge_crop" and str(
+                item.get("crop_subject") or "").strip().lower() in _EDGE_CROP_EXEMPT_SUBJECTS:
+            continue
         reason = str(item.get("reason") or "").strip() or "未通过（模型未给出原因）"
         issues.append(QcIssue(
             category=_FIELD_ISSUE_CATEGORIES[field],
             description=f"compare_v2 {field} 不通过：{reason}",
             severity="critical",
         ))
+
+    # WP2b 证据门槛化 3 项：缺字段按适用性处理（旧响应兼容），结构非法 = ok=False。
+    ctx = review_context if isinstance(review_context, dict) else {}
+    support_facts = [s for s in (ctx.get("support") or []) if isinstance(s, dict)]
+    vehicle = ctx.get("vehicle") if isinstance(ctx.get("vehicle"), dict) else {}
+    vehicle_applicable = bool(vehicle.get("applicable"))
+    capacity_available = bool(ctx.get("capacity_available"))
+    review_entries: list[dict] = []
+    review_reasons: list[str] = []
+
+    def _add_review(field: str, reason: str, parsed: dict | None = None) -> None:
+        detail = str(reason or "").strip() or "证据不足"
+        review_reasons.append(f"{field}：{detail}")
+        entry = {"field": field, "reason": detail}
+        if parsed is not None:
+            entry.update({
+                "verdict": parsed.get("verdict"),
+                "confidence": parsed.get("confidence"),
+                "evidence": parsed.get("evidence") or {},
+            })
+        review_entries.append(entry)
+
+    for field in _EVIDENCE_GATED_FIELDS:
+        item = data.get(field)
+        if item is None:
+            # 旧响应无该字段：只在「本帧确有可查对象」时判待复核（不 clean_pass），
+            # 否则不适用（保持旧 clean_pass 语义）。
+            if field == "vehicle_scale_shrunk" and vehicle_applicable:
+                _add_review(field, "VLM 未返回该判定（旧协议响应）；载具比例无法确认，待复核")
+            elif field == "support_surface_mismatch" and support_facts:
+                _add_review(field, "VLM 未返回该判定（旧协议响应）；承载面落点无法确认，待复核")
+            continue
+        try:
+            parsed = _parse_review_item(field, item)
+        except ValueError as exc:
+            return _failed(f"compare_v2 检查项 {field} 结构非法：{exc}")
+        verdict = parsed["verdict"]
+        reason = parsed["reason"]
+        if verdict == "pass":
+            continue
+        if verdict == "needs_review":
+            _add_review(field, reason or "模型自判证据不足", parsed)
+            continue
+        # verdict == "fail"：按字段各自的证据/显著性门槛决定 critical 还是待复核。
+        if field == "vehicle_scale_shrunk":
+            required = ("visible_span", "person_volume", "reference")
+            labels = {"visible_span": "可见横向空间", "person_volume": "人物体量",
+                      "reference": "参照物"}
+            if parsed["mitigated_by"]:
+                _add_review(
+                    field,
+                    "模型报告比例异常但同时标注合法构图因素（"
+                    + "、".join(parsed["mitigated_by"]) + "），转待复核",
+                    parsed)
+            elif not capacity_available:
+                _add_review(field, "疑似载具缩水但缺少 scene_objects 资产容量投影，"
+                                   "无法按资产容量定论，待复核", parsed)
+            elif not _evidence_sufficient(parsed, required):
+                _add_review(field, "载具缩水证据不完整或置信度不足（"
+                                   f"confidence={parsed['confidence']}），待复核", parsed)
+            else:
+                evidence = parsed["evidence"]
+                issues.append(QcIssue(
+                    category="vehicle_scale_shrunk",
+                    description=(
+                        "compare_v2 vehicle_scale_shrunk 不通过："
+                        f"{reason or '载具严重缩水/人与载具比例明显不符'}；"
+                        f"证据：{_evidence_text(evidence, labels)}；"
+                        f"confidence={parsed['confidence']}"),
+                    severity="critical",
+                ))
+        elif field == "support_surface_mismatch":
+            required = ("visible_contact", "expected_surface")
+            labels = {"visible_contact": "可见接触关系",
+                      "expected_surface": "期望承载面"}
+            if not _evidence_sufficient(parsed, required):
+                _add_review(field, "承载面落点异常证据不完整或置信度不足（"
+                                   f"confidence={parsed['confidence']}），待复核", parsed)
+            else:
+                evidence = parsed["evidence"]
+                issues.append(QcIssue(
+                    category="support_surface_mismatch",
+                    description=(
+                        "compare_v2 support_surface_mismatch 不通过："
+                        f"{reason or '脚/身体未落在指定承载面'}；"
+                        f"证据：{_evidence_text(evidence, labels)}；"
+                        f"confidence={parsed['confidence']}"),
+                    severity="critical",
+                ))
+        else:  # unspecified_prop_visible
+            required = ("visible_object", "location_in_frame")
+            labels = {"visible_object": "可见物件",
+                      "location_in_frame": "画面位置"}
+            if _evidence_sufficient(parsed, required) and parsed["salient"]:
+                evidence = parsed["evidence"]
+                issues.append(QcIssue(
+                    category="unspecified_prop_visible",
+                    description=(
+                        "compare_v2 unspecified_prop_visible 不通过（显著串物）："
+                        f"{reason or '本帧未允许的盘/炉等物件明显入画'}；"
+                        f"证据：{_evidence_text(evidence, labels)}；"
+                        f"confidence={parsed['confidence']}"),
+                    severity="critical",
+                ))
+            elif _evidence_sufficient(parsed, required):
+                # 证据成立但不显著：只记视觉风险 warning（不进重抽/不放行硬门）。
+                evidence = parsed["evidence"]
+                issues.append(QcIssue(
+                    category="unspecified_prop_visible",
+                    description=(
+                        "compare_v2 unspecified_prop_visible 视觉风险（非显著，仅记录）："
+                        f"{reason or '出现本帧未允许的容量举例物件'}；"
+                        f"证据：{_evidence_text(evidence, labels)}"),
+                    severity="warning",
+                ))
+            else:
+                _add_review(field, "疑似本帧未允许的物件入画但证据/置信度不足，待复核", parsed)
 
     # 人数断言由代码确定性比对（不信任模型对「人数不符」的自我判定）。
     if expected_count is not None:
@@ -520,10 +1072,28 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None) -> 
                 severity="critical",
             ))
 
-    has_hallucination = any(issue.severity == "critical" for issue in issues)
-    return QcResult(has_hallucination=has_hallucination, issues=issues, ok=True,
-                    raw_result=str(raw or ""), person_count=int(seen),
-                    error="compare_v2 判定不通过" if has_hallucination else "")
+    has_critical = any(issue.severity == "critical" for issue in issues)
+    needs_review = bool(review_entries) and not has_critical
+    if needs_review:
+        # needs_review 不是 clean_pass：侧写 warning 留痕（不触发删帧/重抽），
+        # sidecar 写入时由 result.needs_review 投影成 qc_needs_review 状态。
+        issues.append(QcIssue(
+            category=_NEEDS_REVIEW_CATEGORY,
+            description="compare_v2 证据不足待复核：" + "；".join(review_reasons),
+            severity="warning",
+        ))
+    return QcResult(
+        has_hallucination=has_critical or needs_review,
+        issues=issues,
+        ok=True,
+        raw_result=str(raw or ""),
+        person_count=int(seen),
+        needs_review=needs_review,
+        review=({"reasons": review_reasons, "fields": review_entries}
+                if needs_review else None),
+        error=("compare_v2 判定不通过" if has_critical
+               else ("compare_v2 证据不足，待人工复核" if needs_review else "")),
+    )
 
 
 # ============================================================================
@@ -616,6 +1186,7 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
     sheet_path: Path | None = None
     expected: int | None = None
     compare_inputs: list[dict] = []
+    review_context: dict = {}
     try:
         reference_lines = _frame_reference_lines(
             shot, frame_kind, characters, kf_index, spatial_context)
@@ -627,6 +1198,11 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
         if generation_prompt:
             reference_lines.append(
                 "实际生成提示词（节选）：" + generation_prompt[:800])
+        # WP2b：本帧承载面/允许道具/载具容量事实（prompt 与解析共用同一投影，
+        # 解析层据此决定「证据充分才 hard、缺投影转 needs_review」）。
+        review_context = frame_review_context(
+            shot, frame_kind, characters, kf_index, spatial_context)
+        review_lines = _review_context_lines(review_context)
         # Q05 审阅 P2：先把实际送入画布的输入固定下来，随结果写进 sidecar，
         # 供 qc_state 在回读时核对"对比证据"是否已变化（上游帧不在 effective_refs
         # 时同样要被绑定）。
@@ -638,7 +1214,8 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
             ref_paths=ref_paths,
             prev_frame_path=prev_frame,
         )
-        vlm_prompt = build_compare_v2_prompt(reference_lines, expected_count=expected)
+        vlm_prompt = build_compare_v2_prompt(
+            reference_lines, expected_count=expected, review_lines=review_lines)
         raw = facade._opencode_vision_chat(sheet_path, vlm_prompt)
     except Exception as exc:  # 调用/图片处理失败：软失败，不冒充通过
         failed = QcResult(has_hallucination=False, issues=[], ok=False, raw_result="",
@@ -651,7 +1228,8 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
                 Path(sheet_path).unlink(missing_ok=True)
             except Exception:
                 pass
-    result = parse_compare_v2_verdict(raw, expected_count=expected)
+    result = parse_compare_v2_verdict(
+        raw, expected_count=expected, review_context=review_context)
     result.compare_inputs = compare_inputs or None
     result.compare_inputs_digest = (
         _compare_inputs_digest(compare_inputs) if compare_inputs else "")

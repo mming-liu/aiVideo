@@ -26,13 +26,31 @@ def test_tier_mapping_single_source():
             "severe_physical_defect",
             # WP1-2（2026-12-10）：compare_v2 新增 3 类硬拦截视觉故障
             "duplicate_character_clone", "subject_edge_crop",
-            "body_overlap_trample"} == set(HARD_GATE_CATEGORIES)
+            "body_overlap_trample",
+            # WP2b（2026-12-10 补充工单第 3 项）：证据门槛化的 3 类独立判据
+            "vehicle_scale_shrunk", "support_surface_mismatch",
+            "unspecified_prop_visible"} == set(HARD_GATE_CATEGORIES)
     for cat in ("action_mismatch", "body_deformity", "prompt_semantics",
                 "unexpected_object", "subject_consistency"):
         assert cat in DIAGNOSTIC_CATEGORIES
         assert tier_of_category(cat) == "diagnostic"
     # 未知类别保守归诊断层：不给放行权
     assert tier_of_category("brand_new_rule") == "diagnostic"
+
+
+def test_pending_review_never_admitted_by_publish_gate():
+    """WP2b：待复核（证据不足）不是通过——发布门必须拦，且不是 critical 拒收."""
+    from shared.image_qc_parts.gates import publish_gate_blocks
+    from shared.image_qc_parts.qc_policy import (PENDING_REVIEW_STATUS,
+                                                 publish_admits_status)
+
+    assert PENDING_REVIEW_STATUS == "qc_needs_review"
+    assert publish_admits_status("qc_passed") is True
+    for status in (PENDING_REVIEW_STATUS, "qc_rejected", "qc_call_failed",
+                   "qc_stale", "qc_not_run", "qc_incomplete", "", None):
+        assert publish_admits_status(status) is False
+        assert publish_gate_blocks(status) is True
+    assert publish_gate_blocks("qc_passed") is False
 
 
 def test_diagnostic_critical_is_downgraded_with_audit_mark():

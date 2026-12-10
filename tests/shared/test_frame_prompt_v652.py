@@ -312,7 +312,9 @@ def test_boat_size_anchor_uses_only_sourced_attributes(tmp_path, monkeypatch):
                                      spatial_context=build_spatial_context(script))
     assert "舴艋舟" in out
     assert "成人身高" in out and "4.1 倍" in out
-    assert "完整位于船舱木板内" in out
+    # WP2b：脚/坐姿有支撑与「完整入画」解耦——只写承载面接触，不写“完整位于”
+    assert "在船人物的脚或坐姿落在船舱木板内侧" in out
+    assert "完整位于船舱木板内" not in out
     assert "肩宽" not in out
     assert "只画船头" not in out and "向画外延伸" not in out
 
