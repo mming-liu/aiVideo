@@ -6,6 +6,9 @@ re-checked even when the script revision is unchanged.
 from __future__ import annotations
 
 from shared.config import DURATION_MIN_SEC, DURATION_MAX_SEC
+# WP5（2026-12-10）去硬编码：时长授权的帧步长跟随合并/动效统一帧率
+# （shared.media_contract.MERGE_FPS，默认 24），不再写裸 24.0。
+from shared.media_contract import MERGE_FPS as _MERGE_FPS
 
 import contextlib
 import difflib
@@ -14,7 +17,6 @@ import re
 
 from shared import motion_segments as _ms
 from dataclasses import dataclass, field
-from typing import Iterable
 
 from step01_script_gen.subject_attribution import leading_named_span
 
@@ -669,7 +671,6 @@ def _onscreen_prop_issues(shot: dict, shot_id) -> list[Issue]:
     if not isinstance(layouts, dict):
         return []
     issues: list[Issue] = []
-    from shared.content_safety import WEAPON_WORDS as _WEAPON_WORDS
     frame_map = dict(_frame_texts(shot))
     for frame_id, text in frame_map.items():
         frames = layouts.get(frame_id)
@@ -1587,9 +1588,9 @@ def _duration_budget_issues(script: dict) -> list[Issue]:
         # 只分配消除超额所需的秒数；余量合计不够时**不授权缩时**，明确报告差额。
         from step01_script_gen.timecode import shot_content_floor
         try:
-            _fps = float(script.get("fps", 24) or 24)
+            _fps = float(script.get("fps", _MERGE_FPS) or _MERGE_FPS)
         except (TypeError, ValueError):
-            _fps = 24.0
+            _fps = float(_MERGE_FPS)
         _need = total - DURATION_MAX_SEC
         _eps = 1.0 / max(_fps, 1.0)
         _rows = []
@@ -2300,6 +2301,453 @@ def _speech_layout_sync_issues(script: dict) -> list[Issue]:
                             {"shot_id": str(shot_index),
                              "field_path": "speech.mouth_blocks"}],
             repairable=True))
+    return issues
+
+
+# ---------------------------------------------------------------------------
+# WP3-G3（2026-12-10）：大纲必达信息交付校验（`required_facts` → 承载镜头 → 载体文本）
+# ---------------------------------------------------------------------------
+#: 事实承载声明里**多条载体**的分隔（与 `presentation_contract.plan_from_view` 写回的
+#: 多承载写法一致：`B1/画面、B3/台词1`）
+_FACT_CARRIER_SEP = re.compile("[；;、]")
+#: 承载种类（与 `presentation_contract.CARRIER_KINDS` 同值；检测器内部只做归一，
+#: 需要与视图对齐时直接用 `pc.KIND_*` 常量，不复制共享模块的映射表）
+_FC_VISUAL = "visual"
+_FC_DIALOGUE = "dialogue"
+_FC_NARRATION = "narration"
+_FC_CARD = "screen_card"
+#: 「这一镜画面到底拍什么」的自由文本——载体文本一致性判据的取数面
+_FC_VISUAL_TEXT_FIELDS = ("ff_desc", "lf_desc", "motion_desc", "prompt", "content")
+#: 本镜**播出正文**（Step03 按它合成、Step04 按它出字幕）——声音承载的同一份口径
+_FC_VOICE_TEXT_FIELDS = ("narration_segment", "subtitle")
+#: 修复授权面：只点名该镜**真实存在**的字段（`validate_repair_targets` 判死路径）
+_FC_VISUAL_REPAIR_FIELDS = ("motion_desc", "prompt", "ff_desc", "lf_desc")
+_FC_VOICE_REPAIR_FIELDS = ("narration_segment", "subtitle")
+#: 判据单位最短归一长度：`shares_terms` 要求 ≥2 个不同二字要素，短于 4 字的单位
+#: 在数学上不可能命中——计入分母只会制造误报（跳过是「判不了」，不是「判为没有」）
+_FC_MIN_UNIT_CHARS = 4
+
+
+def _fc_units(script: dict) -> list:
+    """参与交付判定的承载单位：hook 与全部镜头（hook 同样是成片里有 plan_refs 的镜头）."""
+    units: list = []
+    hook = script.get("hook") if isinstance(script, dict) else None
+    if isinstance(hook, dict):
+        units.append(hook)
+    units.extend(s for s in (script.get("shots") or []) if isinstance(s, dict))
+    return units
+
+
+def _fc_refs(shot: dict) -> tuple:
+    """`shot.plan_refs` → `(beats, lines)` 两个 int 集合；缺失/非法当空集.
+
+    编号读数**复用**事件履约契约的 `coerce_ref_index`（接受 int / 数字串 / `B1` 前缀
+    写法），不在这里另建一套编号识别口径；越界/非编号由 `check_event_contract` 报。
+    """
+    from step01_script_gen.plan_feasibility import coerce_ref_index
+
+    beats: set = set()
+    lines: set = set()
+    refs = shot.get("plan_refs") if isinstance(shot, dict) else None
+    if not isinstance(refs, dict):
+        return beats, lines
+    for key, tag, target in (("beats", "B", beats), ("lines", "D", lines)):
+        for raw in refs.get(key) or []:
+            try:
+                value = coerce_ref_index(raw, tag)
+            except Exception:  # noqa: BLE001  单个编号读数异常不能拖垮整章检测
+                value = None
+            if value:
+                target.add(int(value))
+    return beats, lines
+
+
+def _fc_carrier_item(kind: str, uid: str, **fields):
+    """归一化的单条载体：`{kind, beat, index, label}`；未知种类 → `None`."""
+    item = {"kind": kind, "beat": None, "index": None, "label": uid}
+    item.update(fields)
+    return item
+
+
+def _fc_from_view(plan: dict, n_facts: int):
+    """`presentation_contract` 视图 → 每条事实的载体（v6 结构化绑定是权威读数）.
+
+    返回 `[[{kind, beat, index, label}...], ...]`（与 `required_facts` 同序）；视图读不
+    出来 / 事实数对不上 → `None`（退回旧形状文案解析）。解析不出的绑定（`kind=invalid`）
+    在这里跳过：那是计划层 `parse_view`/`view_problems` 的关系缺口，质量门不重复判，
+    也不伪造一条「已交付」。
+    """
+    from shared import presentation_contract as pc
+
+    try:
+        view, problems = pc.view_from_plan(plan)
+    except Exception:  # noqa: BLE001  读取失败按「不可读」处理，退回文案解析
+        return None
+    if not view or problems:
+        return None
+    frozen = [f for f in (view.get("frozen_facts") or []) if isinstance(f, dict)]
+    if len(frozen) != n_facts:
+        return None
+    beat_index: dict = {}
+    for i, beat in enumerate(view.get("beats") or [], 1):
+        if isinstance(beat, dict) and str(beat.get("uid") or ""):
+            beat_index[str(beat.get("uid"))] = i
+    voice_index: dict = {"dialogue": {}, "narration": {}}
+    for kind, key in ((pc.KIND_DIALOGUE, "dialogue_units"),
+                      (pc.KIND_NARRATION, "narration_units")):
+        for i, unit in enumerate(view.get(key) or [], 1):
+            if isinstance(unit, dict) and str(unit.get("uid") or ""):
+                voice_index[kind][str(unit.get("uid"))] = i
+    beat_of_voice: dict = {}
+    for i, beat in enumerate(view.get("beats") or [], 1):
+        voice = beat.get("voice_ref") if isinstance(beat, dict) else None
+        if isinstance(voice, dict) and str(voice.get("uid") or ""):
+            beat_of_voice.setdefault(str(voice.get("uid")), i)
+    card_beat: dict = {}
+    card_index: dict = {}
+    for i, card in enumerate(view.get("screen_cards") or [], 1):
+        if isinstance(card, dict) and str(card.get("uid") or ""):
+            card_beat[str(card.get("uid"))] = beat_index.get(
+                str(card.get("beat_uid") or ""))
+            card_index[str(card.get("uid"))] = i
+    by_uid: dict = {}
+    for binding in view.get("fact_bindings") or []:
+        if not isinstance(binding, dict):
+            continue
+        carriers: list = []
+        for ref in binding.get("carriers") or []:
+            if not isinstance(ref, dict):
+                continue
+            kind = str(ref.get("kind") or "")
+            uid = str(ref.get("uid") or "")
+            if kind == pc.KIND_INVALID or not uid:
+                continue
+            if kind == pc.KIND_VISUAL:
+                beat = beat_index.get(uid)
+                carriers.append(_fc_carrier_item(
+                    kind, uid, beat=beat,
+                    label=("B%d/画面" % beat) if beat else uid))
+            elif kind in (pc.KIND_DIALOGUE, pc.KIND_NARRATION):
+                tag = "台词" if kind == pc.KIND_DIALOGUE else "旁白"
+                index = voice_index[kind].get(uid)
+                beat = beat_of_voice.get(uid)
+                if beat and index:
+                    label = "B%d/%s%d" % (beat, tag, index)
+                elif index:
+                    label = "%s%d" % (tag, index)
+                else:
+                    label = uid
+                carriers.append(_fc_carrier_item(
+                    kind, uid, beat=beat, index=index, label=label))
+            elif kind == pc.KIND_CARD:
+                beat = card_beat.get(uid)
+                index = card_index.get(uid)
+                carriers.append(_fc_carrier_item(
+                    kind, uid, beat=beat, index=index,
+                    label=("B%d/卡片%d" % (beat, index or 0)) if beat else uid))
+        by_uid[str(binding.get("fact_uid") or "")] = carriers
+    return [by_uid.get(str(f.get("uid") or ""), []) for f in frozen]
+
+
+def _fc_from_text(plan: dict, facts: list):
+    """旧形状事实条目的 `｜承载：B{n}/画面|台词k|旁白k` → 每条事实的载体.
+
+    与 `presentation_contract._view_from_legacy_plan` / 计划契约门同一文法
+    （`parse_carrier_decl`）；多承载按 `、`/`；` 分隔（与 `plan_from_view` 写回一致）。
+    `卡片` 载体只有 v6 结构化绑定才带编号文法，文本路径不可解析 → 该条标 `unresolved`，
+    整条事实没有可解析载体时由调用方跳过（不伪造 hard）。
+    """
+    from step01_script_gen.plan_feasibility import fact_carrier, parse_carrier_decl
+
+    kind_cn = {"画面": _FC_VISUAL, "台词": _FC_DIALOGUE, "旁白": _FC_NARRATION}
+    rows: list = []
+    for fact in facts:
+        carriers: list = []
+        for one in _FACT_CARRIER_SEP.split(fact_carrier(fact) or ""):
+            one = str(one or "").strip()
+            if not one:
+                continue
+            parsed = parse_carrier_decl(one)
+            kind = kind_cn.get(parsed[1]) if parsed else ""
+            if not parsed or not kind:
+                carriers.append({"kind": "", "beat": None, "index": None,
+                                 "label": one})
+                continue
+            beat, _kind_cn, index = parsed
+            carriers.append({
+                "kind": kind,
+                "beat": beat or None,
+                "index": ((index or None) if kind in (_FC_DIALOGUE, _FC_NARRATION)
+                          else None),
+                "label": one,
+            })
+        rows.append(carriers)
+    return rows
+
+
+def _fc_bindings(plan: dict, facts: list):
+    """事实 → 载体的统一读数；`None` = 本计划没有可消费的承载机制（旧计划，不判）."""
+    rows = _fc_from_view(plan, len(facts))
+    if rows is None:
+        rows = _fc_from_text(plan, facts)
+    if not any(rows):
+        return None
+    return rows
+
+
+def _fc_voice_texts(plan: dict) -> dict:
+    """计划声音条目 → `{(kind, index): 播出文本}`（交付文本侧的既有单源读数）."""
+    from step01_script_gen.plan_feasibility import plan_voice_entries
+
+    out: dict = {}
+    try:
+        entries = plan_voice_entries(plan)
+    except Exception:  # noqa: BLE001  改编块不可消费：只按 plan_refs 引用判交付
+        return out
+    for entry in entries or []:
+        if not isinstance(entry, dict):
+            continue
+        kind = str(entry.get("kind") or "")
+        try:
+            index = int(entry.get("index") or 0)
+        except (TypeError, ValueError):
+            continue
+        text = str(entry.get("text") or "").strip()
+        if kind in (_FC_DIALOGUE, _FC_NARRATION) and index and text:
+            out[(kind, index)] = text
+    return out
+
+
+def _fc_carrier_shots(carrier: dict, refs_rows: list, voice_texts: dict) -> list:
+    """一个载体被哪些承载单位（镜头/hook）交付（只读、确定性）.
+
+    交付判据由强到弱，全部是**既有声明/既有保真键**：
+    - 画面 / 文字卡：承载节拍被该镜 `plan_refs.beats` 声明；
+    - 声音：`plan_refs.lines` 声明该台词编号，或承载它的节拍被声明，或**播出正文**
+      已由该镜 `narration_segment`/`subtitle` 按既有保真键承载
+      （`_speech_text_carried`：逐字包含 / `voice_text_key` 两级，无相似度）。
+    """
+    kind = str(carrier.get("kind") or "")
+    beat = carrier.get("beat")
+    index = carrier.get("index")
+    out: list = []
+    for shot, (beats, lines) in refs_rows:
+        hit = False
+        if kind in (_FC_VISUAL, _FC_CARD):
+            hit = bool(beat) and beat in beats
+        elif kind == _FC_DIALOGUE:
+            hit = (bool(index) and index in lines) or (bool(beat) and beat in beats)
+            if not hit and index:
+                text = voice_texts.get((_FC_DIALOGUE, index), "")
+                if text:
+                    hit = _speech_text_carried(
+                        text, (str(shot.get("narration_segment") or ""),
+                               str(shot.get("subtitle") or "")))
+        elif kind == _FC_NARRATION:
+            hit = bool(beat) and beat in beats
+            if not hit and index:
+                text = voice_texts.get((_FC_NARRATION, index), "")
+                if text:
+                    hit = _speech_text_carried(
+                        text, (str(shot.get("narration_segment") or ""),
+                               str(shot.get("subtitle") or "")))
+        if hit:
+            out.append(shot)
+    return out
+
+
+def _fc_shot_text(shot: dict) -> str:
+    """交付文本：本镜画面自由文本 + 播出正文（事实词在**任意**一处有映射即可）."""
+    return "".join(str(shot.get(field) or "")
+                   for field in _FC_VISUAL_TEXT_FIELDS + _FC_VOICE_TEXT_FIELDS)
+
+
+def _fc_fact_units(fact: str) -> list:
+    """事实的判据单位：主张分句 + 「原文证据」分句（归一后的核心里词）.
+
+    归一复用 `plan_feasibility.norm_carrier_text`（去空白与常见标点，其余逐字保留）；
+    「有映射」复用既有关键词关系 `shares_terms`（共享 ≥2 个不同二字要素）——
+    不引入任何相似度阈值。
+    """
+    from shared.fact_metadata import split_claim_evidence
+    from step01_script_gen.plan_feasibility import (fact_evidence_clauses,
+                                                    norm_carrier_text)
+
+    claim, _evidence = split_claim_evidence(fact)
+    units: list = []
+    for part in re.split(r"[，,；;。]", claim):
+        text = norm_carrier_text(part)
+        if len(text) >= _FC_MIN_UNIT_CHARS and text not in units:
+            units.append(text)
+    for text in fact_evidence_clauses(fact):
+        if len(text) >= _FC_MIN_UNIT_CHARS and text not in units:
+            units.append(text)
+    return units
+
+
+def _fc_fact_uids(plan: dict, n_facts: int) -> list:
+    """事实稳定编号（与计划投影同序）：顶层 `fact_uids`（v5）/ `presentation.fact_uids`（v6）."""
+    candidates = [plan.get("fact_uids")]
+    presentation = plan.get("presentation")
+    if isinstance(presentation, dict):
+        candidates.append(presentation.get("fact_uids"))
+    for value in candidates:
+        if (isinstance(value, list) and len(value) == n_facts
+                and all(isinstance(x, str) and x for x in value)):
+            return [str(x) for x in value]
+    return ["F%d" % (i + 1) for i in range(n_facts)]
+
+
+def _fc_nearest_shot(units: list, beats) -> "dict | None":
+    """承载缺失时最可能补上它的镜头：按**已声明节拍**与缺失节拍的距离取最近.
+
+    只从有 `index` 的普通镜头里选（hook 的修复目标编号与事务口径不同，不在这里混用）；
+    没有可比较的节拍时退回第一个普通镜头。确定性 tie-break：镜头顺序。
+    """
+    wanted = [int(b) for b in (beats or ()) if b]
+    best = None
+    best_key = None
+    for pos, shot in enumerate(units):
+        if not isinstance(shot, dict) or shot.get("index") is None:
+            continue
+        declared = _fc_refs(shot)[0]
+        if wanted and declared:
+            distance = min(abs(b - w) for b in declared for w in wanted)
+        else:
+            distance = 0 if not wanted else 10 ** 6
+        key = (distance, pos)
+        if best_key is None or key < best_key:
+            best, best_key = shot, key
+    return best
+
+
+def _fc_repair_targets(shot: dict, kinds: set, *, with_ref: bool) -> list:
+    """成对修复目标 `(shot_id, field_path)`——只点名该镜**真实存在**的字段."""
+    if not isinstance(shot, dict) or shot.get("index") is None:
+        return []
+    sid = str(shot.get("index"))
+    targets: list = []
+    if with_ref and isinstance(shot.get("plan_refs"), dict):
+        targets.append({"shot_id": sid, "field_path": "plan_refs"})
+    fields: list = []
+    if kinds & {_FC_DIALOGUE, _FC_NARRATION}:
+        fields.extend(_FC_VOICE_REPAIR_FIELDS)
+    if kinds & {_FC_VISUAL, _FC_CARD}:
+        fields.extend(_FC_VISUAL_REPAIR_FIELDS)
+    for field in fields:
+        if field in shot:
+            targets.append({"shot_id": sid, "field_path": field})
+            break
+    return targets
+
+
+def _required_fact_delivery_issues(script: dict) -> list[Issue]:
+    """WP3-G3：大纲必达信息交付校验（`plan.required_facts` → 承载镜头 → 载体文本）.
+
+    背景（wp3-gap G3）：计划层声明了每条必达事实由哪条节拍/哪句声音承载，但生成后的
+    脚本里没有任何确定性判据回答「这条必达信息到底有没有被某个镜头交付」。轻量计划
+    （`planning_acceptance_version=lightweight_plan.v1`）在计划层**不做**内容核验，
+    这个缺口因此会一路到达成片；本检测器补上这一段，判据最小、只读、零模型：
+
+    1. **交付（hard `required_fact_not_delivered`）**：事实声明的载体必须被至少一个
+       镜头（含 hook）的 `plan_refs`/结构化绑定条目引用，或声音播出正文已按既有保真键
+       由某镜承载。整稿无 `plan_refs`（旧稿）或计划整体无承载机制（旧计划）→ `[]`，
+       与事件履约契约「整稿未声明 = 无可核 ≠ 被破坏」同口径；某条事实单独缺承载声明
+       是计划层 `carrier_fact_missing` 的契约缺口，质量门不重复报。
+    2. **载体文本一致性（visual_risk `required_fact_carrier_mismatch`）**：引用存在时，
+       事实的主张/原文证据分句必须能在交付镜头的画面自由文本或播出正文里找到**至少
+       一处**关键词映射（`shares_terms` ≥2 个不同二字要素，既有口径）；零映射才报，
+       不设模糊相似度阈值。文字卡内容由计划直接渲染，不做本项文本核对。
+    3. 旧稿（无 plan / 无 required_facts）→ `[]`。
+
+    检测器自身异常 = 该章没有被检测（`collect_structured_issues` 记 `CHECK_FAILED`）。
+    """
+    from shared.fact_metadata import split_claim_evidence
+    from step01_script_gen.plan_feasibility import shares_terms
+
+    plan = script.get("chapter_outline") if isinstance(script, dict) else None
+    if not isinstance(plan, dict) or not plan:
+        return []
+    facts = [str(f) for f in (plan.get("required_facts") or []) if str(f).strip()]
+    if not facts:
+        return []
+    units = _fc_units(script)
+    refs_rows = [(shot, _fc_refs(shot)) for shot in units
+                 if isinstance(shot.get("plan_refs"), dict)]
+    if not refs_rows:
+        return []
+    bindings = _fc_bindings(plan, facts)
+    if bindings is None:
+        return []
+    voice_texts = _fc_voice_texts(plan)
+    fact_uids = _fc_fact_uids(plan, len(facts))
+    issues: list[Issue] = []
+    for pos, fact in enumerate(facts):
+        carriers = [c for c in (bindings[pos] if pos < len(bindings) else [])
+                    if c.get("kind")]
+        if not carriers:
+            continue
+        claim = split_claim_evidence(fact)[0]
+        labels = "、".join(str(c.get("label") or "") for c in carriers)
+        delivered: list = []
+        per_carrier: list = []
+        for carrier in carriers:
+            hits = _fc_carrier_shots(carrier, refs_rows, voice_texts)
+            per_carrier.append((carrier, hits))
+            for shot in hits:
+                if shot not in delivered:
+                    delivered.append(shot)
+        if not delivered:
+            missing = [c for c, hits in per_carrier if not hits]
+            kinds = {str(c.get("kind") or "") for c in missing}
+            nearest = _fc_nearest_shot(units, [c.get("beat") for c in missing])
+            targets = _fc_repair_targets(nearest, kinds, with_ref=True)
+            shot_id = nearest.get("index") if isinstance(nearest, dict) else None
+            issues.append(Issue(
+                code="required_fact_not_delivered", severity="hard",
+                message=(
+                    f"必达信息 F{pos + 1}（{claim[:26]}…）声明的承载 {labels} "
+                    "没有被任何镜头的 plan_refs 引用，也没有镜头按既有保真键承载"
+                    "对应播出正文——这条必达信息在成片里没有任何交付载体。"
+                    "修法：把承载的节拍/声音分配给实际拍摄它的镜头（写进该镜 "
+                    "plan_refs），并让该镜画面/正文表达这条信息；确实无法表达时"
+                    "须回到规划层调整承载，不得让必达信息静默丢失。"),
+                shot_id=shot_id, entity_id=fact_uids[pos],
+                field_path="plan_refs",
+                evidence=("承载=%s；事实=%s" % (labels, claim[:100]))[:200],
+                related_shot_ids=([shot_id] if shot_id is not None else []),
+                repair_targets=targets, repairable=bool(targets)))
+            continue
+        blob = "".join(_fc_shot_text(shot) for shot in delivered)
+        if not blob.strip():
+            continue
+        judged = mapped = 0
+        for unit in _fc_fact_units(fact):
+            judged += 1
+            if shares_terms(unit, blob, 2):
+                mapped += 1
+        if judged and not mapped:
+            kinds = {str(c.get("kind") or "") for c in carriers}
+            primary = next((s for s in delivered if s.get("index") is not None),
+                           delivered[0])
+            targets = _fc_repair_targets(primary, kinds, with_ref=False)
+            field_path = (targets[0]["field_path"] if targets else "motion_desc")
+            shot_ids = [s.get("index") for s in delivered
+                        if s.get("index") is not None]
+            issues.append(Issue(
+                code="required_fact_carrier_mismatch", severity="visual_risk",
+                message=(
+                    f"必达信息 F{pos + 1}（{claim[:26]}…）声明由 {labels} 承载，"
+                    f"但交付镜头 {shot_ids} 的画面/正文里找不到这条事实的**任何**"
+                    "关键词映射——承载存在但载体文本讲的是另一件事（或该镜根本没"
+                    "拍到/说到它）。修法：让承载镜头的画面描述/播出正文表达这条"
+                    "信息，或把承载改指向真正表达它的镜头。"),
+                shot_id=primary.get("index") if isinstance(primary, dict) else None,
+                entity_id=fact_uids[pos], field_path=field_path,
+                evidence=("承载=%s；交付镜头=%s；镜头文本=%s"
+                          % (labels, shot_ids, blob[:100]))[:200],
+                related_shot_ids=shot_ids,
+                repair_targets=targets, repairable=bool(targets)))
     return issues
 
 
@@ -3100,6 +3548,16 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
             "CHECK_FAILED", "hard",
             "同镜发声/出镜一致性检查器异常（该章未被检测，禁止按 PASS 处理）: %s"
             % exc,
+            repairable=False))
+    # WP3-G3（2026-12-10）：大纲必达信息交付校验（`required_facts` → 承载镜头 → 载体文本）。
+    # 只在计划带承载机制时启用（旧计划/旧稿直接空表）；检测器异常 = 该章没有被检测。
+    try:
+        issues.extend(_required_fact_delivery_issues(script))
+    except Exception as exc:  # noqa: BLE001
+        checker_failed = True
+        issues.append(Issue(
+            "CHECK_FAILED", "hard",
+            "必达信息交付检查器异常（该章未被检测，禁止按 PASS 处理）: %s" % exc,
             repairable=False))
     # v6.103（2026-09-23 总计划阶段 2）：四类**跨字段**矛盾（在场/持物/帧阶段/
     # 结果动作支撑）。此前只有 model audit 能发现它们，结构化层看不见——于是

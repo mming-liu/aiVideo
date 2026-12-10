@@ -1133,6 +1133,25 @@ def _verify_kf_consumption_gate(chapter_dir: Path, manifest: dict, stage: str, *
     )
 
 
+def require_prior_handoff_binding(chapter_dir: Path, *, stage: str = "step01") -> "dict | None":
+    """下游交接校验入口（WP3 G4b）：本章消费过的前章交接必须与正式稿绑定且未过期.
+
+    只读 `step01_commit.json` 里冻结的 `prior_handoff_revision`，再用
+    `shared.publish_txn.check_stale_prior_handoff` 对照前章正式收据/提交清单：
+    旧格式缺 `source_binding`、revision/SHA-256/规则指纹不一致、前章重跑后本章未跟进，
+    一律 `QualityGateError`（fail-closed，不再只打 warning）。首章/未消费前章交接返回 None。
+    """
+    from shared.publish_txn import check_stale_prior_handoff
+
+    stale = check_stale_prior_handoff(Path(chapter_dir))
+    if stale is None:
+        return None
+    raise QualityGateError(
+        f"{stage} prior handoff binding failed: code={stale.get('code')} "
+        f"{stale.get('reason') or stale.get('message')}"
+    )
+
+
 def require_step01_upstream(chapter_dir: Path, script: "dict | None" = None,
                            *, stage: str = "step01",
                            expected_chapter: "int | None" = None) -> dict:
@@ -1146,6 +1165,11 @@ def require_step01_upstream(chapter_dir: Path, script: "dict | None" = None,
 
     与真实生成走**同一对检查**（`require_semantic_gate` + `verify_step01_commit_manifest`），
     避免「工具说可以、真跑被拒」的分叉。
+
+    WP3 G4b（2026-12-10）：再加一道**跨集交接绑定**。本章若是消费前章交接生成的，
+    `step01_commit.json` 冻结了当时的 `prior_handoff_revision`；前章重跑/离线重签后
+    交接若已过期或未绑定正式稿，下游工具消费本章即基于过期祖先事实——必须 fail-closed
+    而不是静默放行。首章/未消费交接的章节该检查为 None，保持既有行为。
 
     Returns:
         manifest dict（调用方常要 revision / blocking_count）。
@@ -1162,8 +1186,10 @@ def require_step01_upstream(chapter_dir: Path, script: "dict | None" = None,
             raise QualityGateError(f"{stage} 上游 script_result.json 读取失败: {exc}")
     require_semantic_gate(ch / "step01_quality.json", ch / "step01_audit.json",
                           script, stage=stage)
-    return verify_step01_commit_manifest(ch, script, stage=stage,
-                                         expected_chapter=expected_chapter)
+    manifest = verify_step01_commit_manifest(ch, script, stage=stage,
+                                             expected_chapter=expected_chapter)
+    require_prior_handoff_binding(ch, stage=stage)
+    return manifest
 
 
 def require_step03_product_quality(chapter_dir: Path, script: dict, *,

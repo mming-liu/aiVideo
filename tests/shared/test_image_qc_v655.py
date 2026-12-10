@@ -302,8 +302,13 @@ def _stub_entities(p):
 
 @pytest.fixture
 def patched_qc(monkeypatch):
-    """monkeypatch QC 依赖（沿用 v653 模式）."""
+    """monkeypatch QC 依赖（沿用 v653 模式）.
+
+    本组集成用例测 legacy 三层路径的 streak / flip 行为；默认模式已切
+    compare_v2，显式钉 legacy 保留原覆盖面。
+    """
     monkeypatch.setenv("QC_PROVIDER", "opencode")
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     monkeypatch.setattr(iq_mod, "_semantic_qc", _stub_semantic_qc)
     monkeypatch.setattr(iq_mod, "_detect_entities", _stub_entities)
     monkeypatch.setattr(iq_mod, "should_run_qc", lambda p: True)

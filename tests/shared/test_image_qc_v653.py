@@ -180,6 +180,8 @@ def test_layer3_semantic_critical_downgraded(monkeypatch):
     """整体语义质检判 critical → 三层汇总中被强制降为 warning，不再有放行权."""
     from shared.image_qc import QcIssue, QcResult
     monkeypatch.setenv("QC_PROVIDER", "opencode")
+    # 本文件测 legacy 三层路径；默认已切 compare_v2，显式钉 legacy 保留覆盖面。
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     monkeypatch.setattr(iq, "_semantic_qc", lambda *a, **k: QcResult(
         has_hallucination=True,
         issues=[QcIssue(category="face_consistency", description="脸崩", severity="critical")],
@@ -201,6 +203,8 @@ def test_detect_layer_failure_is_an_explicit_qc_failure(monkeypatch):
     """检测层失败 → ok=False，不拿语义层结果冒充完整质检，也不写成 clean."""
     from shared.image_qc import QcIssue, QcResult
     monkeypatch.setenv("QC_PROVIDER", "opencode")
+    # legacy 三层专测：默认已切 compare_v2，显式钉 legacy 保留覆盖面。
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     monkeypatch.setattr(iq, "_semantic_qc", lambda *a, **k: QcResult(
         has_hallucination=True,
         issues=[QcIssue(category="unexpected_object", description="漂浮物", severity="critical")],

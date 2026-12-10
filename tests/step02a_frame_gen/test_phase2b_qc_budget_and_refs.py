@@ -38,6 +38,8 @@ def test_qc_retries_zero_caps_http_attempts_and_separates_metrics(tmp_path, monk
     ev_file = tmp_path / "step02_events.jsonl"
 
     monkeypatch.setenv("QC_PROVIDER", "opencode")
+    # 本用例测 legacy 三层每层 HTTP 预算；默认已切 compare_v2，显式钉 legacy。
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     monkeypatch.setenv("QC_VISION_HTTP_RETRIES", "0")
     monkeypatch.setenv("QC_VISION_MAX_HTTP_ATTEMPTS", "0")
     monkeypatch.setenv("AGENT_PLAN_TEXT_BASE_URL", "https://example.invalid/v1")
@@ -284,6 +286,8 @@ def test_semantic_qc_wraps_generation_prompt_and_disk_snapshot_with_json_contrac
 
     frame = Path(_png(tmp_path / "shots" / "1" / "first_frame.png"))
     monkeypatch.setenv("QC_PROVIDER", "opencode")
+    # 本用例测 legacy 单图 prompt 包裹契约；默认已切 compare_v2，显式钉 legacy。
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     monkeypatch.setattr(image_qc, "should_run_qc", lambda *a, **k: True)
     monkeypatch.setattr(image_qc, "_detect_entities", lambda p: [{"label": "person", "desc": "char", "bbox": [0, 0, 50, 50]}])
     monkeypatch.setattr(image_qc, "build_targeted_questions", lambda *a, **k: [])
@@ -429,6 +433,10 @@ def test_qc_rule_version_bump_invalidates_prior_version_and_reuses_current(tmp_p
 
     # Restore current bumped version: old sidecar must become qc_stale and require re-run
     monkeypatch.undo()
+    # 后续入口走 legacy 三层（测 prompt 版本 bump，不测模式切换）；默认已切
+    # compare_v2，这里显式钉 legacy 保持原覆盖面。
+    monkeypatch.setenv("QC_PROVIDER", "opencode")
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     cur_meta = image_qc.build_qc_frame_meta(shot, "first_frame", chars, frame_path=frame)
     assert cur_meta["qc_rule_version"] != old_meta["qc_rule_version"]
     st_stale = image_qc.qc_state(frame, expected_frame=cur_meta, require_request_snapshot=True)

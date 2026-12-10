@@ -80,6 +80,8 @@ def test_maybe_qc_sync_uses_explicit_generation_prompt(monkeypatch, tmp_path):
         return '{"has_hallucination": false, "issues": []}'
 
     monkeypatch.setenv("QC_PROVIDER", "opencode")
+    # 本用例测 legacy 三层路径的 prompt 注入；默认已切 compare_v2，显式钉 legacy。
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     monkeypatch.setattr(iq, "should_run_qc", lambda *a, **k: True)
     monkeypatch.setattr(iq, "_opencode_vision_chat", _chat)
     monkeypatch.setattr(iq, "_detect_entities", lambda p: [{"label": "person", "desc": "char", "bbox": [0, 0, 100, 100]}])
@@ -114,6 +116,8 @@ def test_maybe_qc_sync_builds_prompt_with_keyframe_index(monkeypatch, tmp_path):
         return '{"has_hallucination": false, "issues": []}'
 
     monkeypatch.setenv("QC_PROVIDER", "opencode")
+    # legacy 三层 prompt 构建专测：默认已切 compare_v2，显式钉 legacy。
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     monkeypatch.setattr(iq, "should_run_qc", lambda p: True)
     monkeypatch.setattr(iq, "_opencode_vision_chat", _chat)
     monkeypatch.setattr(iq, "_detect_entities", lambda p: [])

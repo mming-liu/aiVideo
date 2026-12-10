@@ -1,13 +1,14 @@
 # -*- coding: utf-8 -*-
-"""Q05：图片 QC `QC_IMAGE_MODE=compare_v2` 单次多图对比模式（全桩化 VLM，零真实调用）.
+"""Q05：图片 QC 模式开关（默认 compare_v2；显式 legacy 兼容路径；全桩化 VLM，零真实调用）.
 
 覆盖验收点：
-- compare_v2 每次 maybe_qc_sync 严格 1 次 VLM 调用（legacy 同场景 3 次，降耗 66%）；
+- 默认（未设 QC_IMAGE_MODE）= compare_v2：每次 maybe_qc_sync 严格 1 次 VLM 调用
+  （显式 legacy 同场景 3 次，降耗 66%）；
 - 对比画布尺寸/长边上限、参考与 TARGET 区域、TARGET 高亮边框、无临时文件泄漏；
 - scale_and_space_match / text_watermark_clean / 人数不符 → critical；
 - 非法 JSON / 字段缺失 / 类型非法 → ok=False 且 sidecar 非 qc_passed（qc_call_failed）；
-- legacy 通过 sidecar 切 compare_v2 → qc_state == qc_stale；切回 legacy 指纹与基线公式
-  逐字节一致；
+- 默认 compare_v2 指纹带 ``|mode:compare_v2``；显式 legacy 指纹与基线公式逐字节一致，
+  跨模式旧 sidecar 自动 qc_stale（双向）；
 - 未知 QC_IMAGE_MODE → ok=False 且零 VLM 调用。
 """
 from __future__ import annotations
@@ -451,22 +452,98 @@ def test_compare_v2_does_not_fall_back_to_legacy_layers(tmp_path, monkeypatch):
 
 
 # ============================================================================
-# 4) 模式切换 → qc_state stale；legacy 指纹逐字节不变
+# 4) 默认模式 / 模式切换 → qc_state stale；显式 legacy 指纹逐字节不变
 # ============================================================================
+
+def _legacy_base_fingerprint() -> str:
+    """基线（bc24b15 时代）指纹公式：不含 mode 段."""
+    sem = os.getenv("QC_SEMANTICS_CRITICAL", "0").strip()
+    tol = os.getenv("QC_PERSON_TOLERANCE", "0").strip()
+    wc = "1" if iq.QC_WRITE_CRITICAL else "0"
+    return (f"c{iq.QC_CONTRACT_VERSION}|p:{iq.QC_PROMPT_VERSION}|"
+            f"sem:{sem}|tol:{tol}|wc:{wc}")
+
+
+def test_qc_image_mode_resolution_default_and_normalization(monkeypatch):
+    """无 env → compare_v2；显式 legacy → legacy；未知原样；大小写/空白语义不变."""
+    monkeypatch.delenv("QC_IMAGE_MODE", raising=False)
+    assert iq.qc_image_mode() == "compare_v2"
+
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
+    assert iq.qc_image_mode() == "legacy"
+
+    # 大小写/首尾空白与现状一致（strip + lower）
+    monkeypatch.setenv("QC_IMAGE_MODE", "  CoMpArE_V2  ")
+    assert iq.qc_image_mode() == "compare_v2"
+    monkeypatch.setenv("QC_IMAGE_MODE", " LEGACY ")
+    assert iq.qc_image_mode() == "legacy"
+
+    # 未知取值原样返回（只做 strip/lower），由 maybe_qc_sync 显式失败
+    monkeypatch.setenv("QC_IMAGE_MODE", "  Compare_V3 ")
+    assert iq.qc_image_mode() == "compare_v3"
+
+    # 空串按未设置处理（历史 `(getenv(...) or default)` 语义）；纯空白仍原样成
+    # 空串（现状一致：由 maybe_qc_sync 当未知取值显式失败，不回退默认）
+    monkeypatch.setenv("QC_IMAGE_MODE", "")
+    assert iq.qc_image_mode() == "compare_v2"
+    monkeypatch.setenv("QC_IMAGE_MODE", "   ")
+    assert iq.qc_image_mode() == ""
+
+
+def test_current_qc_rule_version_mode_segment_follows_default(monkeypatch):
+    """指纹 mode: 段随默认变化：默认带 |mode:compare_v2；显式 legacy 回到基线公式."""
+    base = _legacy_base_fingerprint()
+
+    monkeypatch.delenv("QC_IMAGE_MODE", raising=False)
+    default_fp = iq.current_qc_rule_version()
+    assert default_fp == base + "|mode:compare_v2"
+    # 默认与显式 compare_v2 必须等价（默认切换不得改变 compare_v2 指纹语义）
+    monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
+    assert iq.current_qc_rule_version() == default_fp
+
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
+    legacy_fp = iq.current_qc_rule_version()
+    assert legacy_fp == base, "legacy 指纹必须与基线公式逐字节一致"
+    assert "mode:" not in legacy_fp
+
+
+def test_default_mode_routes_to_compare_v2_single_call(tmp_path, monkeypatch):
+    """未设 QC_IMAGE_MODE（默认）时走 compare_v2：严格 1 次调用，不触 legacy 三层."""
+    monkeypatch.setenv("QC_PROVIDER", "opencode")
+    monkeypatch.delenv("QC_IMAGE_MODE", raising=False)
+    monkeypatch.setattr(iq, "QC_ENABLED", True)
+
+    def _legacy_layer_called(*args, **kwargs):
+        raise AssertionError("默认 compare_v2 不得调用 legacy 三层")
+
+    monkeypatch.setattr(iq, "_semantic_qc", _legacy_layer_called)
+    monkeypatch.setattr(iq, "_detect_entities", _legacy_layer_called)
+    monkeypatch.setattr(iq, "_ask_yes_no", _legacy_layer_called)
+    calls: list[str] = []
+    monkeypatch.setattr(iq, "_opencode_vision_chat",
+                        lambda path, prompt: calls.append(str(path)) or _pass_json(1))
+
+    frame = _frame(tmp_path)
+    res = iq.maybe_qc_sync(frame, _shot(), "first_frame", _chars())
+    assert res.ok is True and res.has_hallucination is False
+    assert len(calls) == 1, f"默认 compare_v2 必须严格 1 次 VLM 调用，实际 {len(calls)}"
+    assert not _sheet_leftovers()
+
 
 def test_mode_switch_invalidates_sidecar_both_ways(tmp_path, monkeypatch):
     monkeypatch.setenv("QC_PROVIDER", "opencode")
     monkeypatch.delenv("QC_IMAGE_MODE", raising=False)
 
+    base = _legacy_base_fingerprint()
+    default_fp = iq.current_qc_rule_version()
+    assert default_fp == base + "|mode:compare_v2"
+    assert iq.qc_image_mode() == "compare_v2"
+
+    # 显式 legacy：指纹恢复基线公式（Q04/Q05 硬约束），写出的通过 sidecar 有效
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     legacy_fp = iq.current_qc_rule_version()
-    sem = os.getenv("QC_SEMANTICS_CRITICAL", "0").strip()
-    tol = os.getenv("QC_PERSON_TOLERANCE", "0").strip()
-    wc = "1" if iq.QC_WRITE_CRITICAL else "0"
-    assert legacy_fp == (
-        f"c{iq.QC_CONTRACT_VERSION}|p:{iq.QC_PROMPT_VERSION}|"
-        f"sem:{sem}|tol:{tol}|wc:{wc}"), "legacy 指纹必须与基线公式逐字节一致"
+    assert legacy_fp == base, "legacy 指纹必须与基线公式逐字节一致"
     assert "mode:" not in legacy_fp
-    assert iq.qc_image_mode() == "legacy"
 
     shot = _shot()
     chars = _chars()
@@ -477,19 +554,17 @@ def test_mode_switch_invalidates_sidecar_both_ways(tmp_path, monkeypatch):
                      frame_meta=meta_legacy)
     assert iq.qc_state(frame, expected_frame=meta_legacy)["status"] == "qc_passed"
 
-    # 切到 compare_v2：指纹带模式标识，旧通过 sidecar 必须 qc_stale
-    monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
-    cmp_fp = iq.current_qc_rule_version()
-    assert cmp_fp == legacy_fp + "|mode:compare_v2"
+    # 切回默认（compare_v2）：旧 legacy 通过 sidecar 必须 qc_stale
+    monkeypatch.delenv("QC_IMAGE_MODE", raising=False)
     meta_cmp = iq.build_qc_frame_meta(shot, "first_frame", chars, frame_path=frame)
-    assert meta_cmp["qc_rule_version"] == cmp_fp
+    assert meta_cmp["qc_rule_version"] == default_fp
     assert meta_cmp["qc_rule_version"] != meta_legacy["qc_rule_version"]
     state = iq.qc_state(frame, expected_frame=meta_cmp)
     assert state["status"] == "qc_stale"
     assert state["reason"] == "frame_qc_rule_version_mismatch"
     assert iq.should_run_qc(frame, expected_frame=meta_cmp) is True
 
-    # 切回 legacy：指纹恢复基线值，旧通过 sidecar 重新有效（不冒充、不误废）
+    # 再显式 legacy：基线指纹恢复，旧通过 sidecar 重新有效（反向不误废）
     monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     assert iq.current_qc_rule_version() == legacy_fp
     assert iq.qc_state(frame, expected_frame=meta_legacy)["status"] == "qc_passed"

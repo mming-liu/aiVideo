@@ -24,9 +24,31 @@ import os
 import re
 from pathlib import Path
 
+from shared.publish_txn import (
+    HANDOFF_SCHEMA_V1,
+    HANDOFF_SCHEMA_V2,
+    build_source_binding,
+    handoff_schema_supported,
+    verify_handoff_binding,
+)
 from step01_script_gen.continuity_semantics import TIME_JUMP_MARKERS
 
-HANDOFF_SCHEMA = "step01.chapter_handoff/1"
+#: /2：在 /1 之上新增 `source_binding`（导出时正式稿 identity）与 `persistent_states`
+#: （跨集持久事实）。读侧经 `handoff_schema_supported` 同时接受 /1（旧 handoff 兼容读）。
+HANDOFF_SCHEMA = HANDOFF_SCHEMA_V2
+LEGACY_HANDOFF_SCHEMAS = (HANDOFF_SCHEMA_V1,)
+PERSISTENT_STATES_SCHEMA = "step01.chapter_persistent_states/1"
+#: 通用伤势语义标记（不是作品词表）：只用于从结构化 `states` 里挑出伤势类状态。
+INJURY_STATE_MARKERS = (
+    "伤口", "受伤", "重伤", "轻伤", "内伤", "中伤", "中刃", "中刀", "中剑", "中箭",
+    "刀伤", "剑伤", "箭伤", "枪伤", "鞭伤", "擦伤", "割伤", "刺伤", "流血", "渗血",
+    "血迹", "血污", "淤青", "淤血", "红肿", "肿胀", "骨折", "断骨", "灼伤", "烫伤",
+    "中毒", "包扎", "绷带", "夹板", "残疾", "伤残", "昏迷", "虚弱", "气喘",
+)
+#: 载具类别标记（与 quality_issues.S1_VEHICLE_CATEGORY_MARKERS 同口径 + 筏/辇）：
+#: 只匹配结构化 `scene_objects[*].category` / `frame_layouts[*].support`，
+#: 不按作品/角色/载具命名硬编码。
+VEHICLE_KIND_MARKERS = ("船", "舟", "车", "轿", "筏", "辇", "载具")
 
 _DANGLING_POSE_TAIL_RE = re.compile(r"[与和同跟及并的之于把被、，；,;]+$")
 _SPLIT_POSE_TAIL_RE = re.compile(r"分列画?[左右中前后][与和及、画左右中前后]*$")
@@ -430,9 +452,250 @@ def _explicit_fatal_victims(script: dict, shots: list) -> set:
     return out
 
 
-def export_handoff(script: dict, *, chapter_index: int, revision: str,
-                   rule_fingerprint: str) -> dict:
-    """从已采纳的整章脚本导出章末持久状态（纯函数，不写盘）."""
+# ---------------------------------------------------------------------------
+# 跨集持久状态（WP3 G4a）：只从**结构化字段**确定性抽取，缺失显式记 missing_source
+# ---------------------------------------------------------------------------
+
+
+def _frame_buckets(shot: dict) -> list:
+    """本镜有布局的帧：`[(frame_id, entries)]`；frame_layouts 优先，旧章退回 char_layout."""
+    layouts = shot.get("frame_layouts")
+    out = []
+    if isinstance(layouts, dict):
+        if isinstance(layouts.get("ff"), list) and layouts["ff"]:
+            out.append(("ff", layouts["ff"]))
+        kfs = layouts.get("kfs")
+        if isinstance(kfs, list):
+            for i, raw in enumerate(kfs):
+                if isinstance(raw, list) and raw:
+                    out.append(("kf%d" % i, raw))
+        if isinstance(layouts.get("lf"), list) and layouts["lf"]:
+            out.append(("lf", layouts["lf"]))
+        return out
+    char_layout = shot.get("char_layout")
+    if isinstance(char_layout, list) and char_layout:
+        out.append(("char_layout", char_layout))
+    return out
+
+
+def _persistent_observations(shots: list) -> list:
+    """全章结构化观测：`{shot, frame, index, entry, location, transitions}`（按时间顺序）."""
+    observations: list = []
+    for shot_idx, shot in enumerate(shots):
+        raw_transitions = shot.get("spatial_transitions")
+        transitions = [t for t in (raw_transitions if isinstance(raw_transitions, list) else [])
+                       if isinstance(t, dict)]
+        location = str(shot.get("location") or shot.get("scene") or "").strip()
+        for frame_id, entries in _frame_buckets(shot):
+            for entry_idx, entry in enumerate(entries):
+                if not isinstance(entry, dict):
+                    continue
+                observations.append({
+                    "shot": shot_idx + 1,
+                    "frame": frame_id,
+                    "index": entry_idx,
+                    "entry": entry,
+                    "location": location,
+                    "transitions": transitions,
+                })
+    return observations
+
+
+def _persistent_source(obs: dict, leaf: str) -> str:
+    """结构化来源的字段路径（证据可回溯到具体帧条目的具体叶子）."""
+    root = "char_layout" if obs["frame"] == "char_layout" else "frame_layouts"
+    return "%s.%s[%d].%s" % (root, obs["frame"], obs["index"], leaf)
+
+
+def extract_persistent_states(script: dict) -> dict:
+    """从脚本的**结构化字段**确定性抽取跨集持久状态（纯函数，不写盘、不猜）.
+
+    来源与取舍（无字段时返回空列表并把缺失写入 `missing_source`，绝不从散文猜）：
+      · `injuries` ← 每个角色**章内最后一次在场**的帧条目 `states`，只取命中通用伤势
+        语义标记的状态（来源是结构化 states，不匹配作品词表）；
+      · `vehicles` ← 帧条目 `support` 的 `kind`/`surface`（承载面 = 载具位置）与
+        `spatial_transitions`（去向）；另从 `scene_objects[*].category` 登记载具。
+        载具类别只按通用类别标记判断，不按作品命名；
+      · `prop_owners` ← 逐帧条目的 `props` 持有关系：最后持有者 + 持有者变化（转移）。
+    角色最后观测口径与 `export_handoff` 的 characters 一致（`on_screen=False` 不算在场）。
+    """
+    shots = _shots(script)
+    observations = _persistent_observations(shots)
+    scene_objects = script.get("scene_objects") if isinstance(script.get("scene_objects"), dict) else {}
+    has_frame_layouts = any(isinstance(s.get("frame_layouts"), dict) for s in shots)
+    has_char_layout = any(isinstance(s.get("char_layout"), list) and s.get("char_layout")
+                          for s in shots)
+    has_states = any(isinstance(obs["entry"].get("states"), list) for obs in observations)
+    has_support = (
+        any(isinstance(obs["entry"].get("support"), dict) and obs["entry"].get("support")
+            for obs in observations)
+        or any(isinstance(obs["entry"].get("surface"), str) and obs["entry"].get("surface").strip()
+               for obs in observations))
+    has_props = (any(isinstance(obs["entry"].get("props"), list) for obs in observations)
+                 or isinstance(script.get("props"), list))
+    has_transitions = any(obs["transitions"] for obs in observations)
+    registered_vehicles = []
+    for name in sorted(scene_objects):
+        spec = scene_objects[name]
+        if not isinstance(spec, dict):
+            continue
+        category = str(spec.get("category") or "").strip()
+        if category and any(marker in category for marker in VEHICLE_KIND_MARKERS):
+            registered_vehicles.append({
+                "name": name,
+                "kind": category,
+                "subtype": str(spec.get("subtype") or "").strip(),
+                "source": "scene_objects.%s.category" % name,
+            })
+
+    last_seen: dict = {}
+    holder_transitions: dict = {}
+    for obs in observations:
+        name = str(obs["entry"].get("name") or "").strip()
+        if not name or obs["entry"].get("on_screen") is False:
+            continue
+        last_seen[name] = obs
+    for obs in observations:
+        for tr in obs["transitions"]:
+            holder = str(tr.get("name") or "").strip()
+            if not holder or not str(tr.get("to") or "").strip():
+                continue
+            # 记录该角色章内**最后一条**结构化空间转移（去向）；不按名字猜载具，只按持有者绑定。
+            holder_transitions[holder] = {key: tr.get(key) for key in
+                                          ("name", "event", "from", "to", "start", "end")}
+
+    injuries = []
+    for name in sorted(last_seen):
+        obs = last_seen[name]
+        states = [str(s).strip() for s in (obs["entry"].get("states") or []) if str(s).strip()]
+        hits = [state for state in states
+                if any(marker in state for marker in INJURY_STATE_MARKERS)]
+        if hits:
+            injuries.append({
+                "character": name,
+                "states": hits,
+                "shot": obs["shot"],
+                "frame": obs["frame"],
+                "source": _persistent_source(obs, "states"),
+            })
+
+    vehicles = []
+    for name in sorted(last_seen):
+        obs = last_seen[name]
+        entry = obs["entry"]
+        support = entry.get("support") if isinstance(entry.get("support"), dict) else {}
+        kind = str(support.get("kind") or entry.get("support_kind") or "").strip()
+        surface = str(support.get("surface") or support.get("region")
+                      or support.get("region_id") or entry.get("surface") or "").strip()
+        vehicle_kind = kind if kind and any(m in kind for m in VEHICLE_KIND_MARKERS) else ""
+        surface_marker = ""
+        if not vehicle_kind and surface:
+            surface_marker = next((m for m in VEHICLE_KIND_MARKERS if m in surface), "")
+        if not vehicle_kind and not surface_marker:
+            continue
+        transition = holder_transitions.get(name)
+        destination = str(transition.get("to")).strip() if transition else None
+        item = {
+            "holder": name,
+            "kind": vehicle_kind,
+            "surface": surface,
+            "shot": obs["shot"],
+            "frame": obs["frame"],
+            "scene_location": obs["location"],
+            "destination": destination,
+            "source": _persistent_source(
+                obs, "support" if isinstance(entry.get("support"), dict) else "surface"),
+        }
+        if surface_marker:
+            # 旧章 char_layout 只有承载面文字：记录命中的类别标记，不声称 support.kind。
+            item["surface_marker"] = surface_marker
+        if transition is not None:
+            item["transition"] = transition
+        elif not has_transitions:
+            item["missing_source"] = ["去向: spatial_transitions"]
+        else:
+            item["missing_source"] = ["去向: 该角色无 spatial_transitions"]
+        vehicles.append(item)
+
+    owners: dict = {}
+    transfers = []
+    for obs in observations:
+        holder = str(obs["entry"].get("name") or "").strip()
+        props = obs["entry"].get("props")
+        if not holder or not isinstance(props, list):
+            continue
+        for prop_raw in props:
+            prop = str(prop_raw).strip()
+            if not prop:
+                continue
+            current = {
+                "prop": prop, "owner": holder, "shot": obs["shot"],
+                "frame": obs["frame"], "source": _persistent_source(obs, "props"),
+            }
+            previous = owners.get(prop)
+            if previous is None:
+                owners[prop] = current
+                continue
+            if previous["owner"] != holder:
+                transfers.append({
+                    "prop": prop, "from": previous["owner"], "to": holder,
+                    "shot": obs["shot"], "frame": obs["frame"],
+                    "source": _persistent_source(obs, "props"),
+                })
+            owners[prop] = current
+
+    missing_source = []
+    if not has_frame_layouts and not has_char_layout:
+        missing_source.append("frame_layouts/char_layout（无任何结构化出镜表/状态来源）")
+    if not has_states:
+        missing_source.append("frame_layouts[*].states（伤势状态的唯一结构化来源）")
+    if not has_support and not registered_vehicles:
+        missing_source.append("frame_layouts[*].support(kind/surface)、"
+                              "scene_objects[*].category（载具位置/类别的结构化来源）")
+    if not has_transitions and (vehicles or registered_vehicles):
+        missing_source.append("spatial_transitions（载具去向的结构化来源）")
+    if not has_props:
+        missing_source.append("frame_layouts[*].props/script.props（道具归属的结构化来源）")
+    if not shots:
+        missing_source.append("script.shots（无镜头，无法抽取任何持久状态）")
+    return {
+        "schema": PERSISTENT_STATES_SCHEMA,
+        "source": {
+            "kind": "script_result.frame_layouts.last_observed",
+            "shots": len(shots),
+            "observations": len(observations),
+            "structured_fields": {
+                "frame_layouts": has_frame_layouts,
+                "char_layout": has_char_layout,
+                "states": has_states,
+                "support": has_support,
+                "props": has_props,
+                "scene_objects": bool(scene_objects),
+                "spatial_transitions": has_transitions,
+            },
+        },
+        "injuries": injuries,
+        "vehicles": vehicles,
+        "registered_vehicles": registered_vehicles,
+        "prop_owners": {
+            "owners": [owners[prop] for prop in sorted(owners)],
+            "transfers": transfers,
+        },
+        "missing_source": missing_source,
+    }
+
+
+def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
+                         rule_fingerprint: str, script_sha256: str = "",
+                         exported_at: str = "",
+                         episode_index: "int | None" = None) -> dict:
+    """从已采纳的整章脚本导出章末交接（纯函数，不写盘）.
+
+    /2 格式在 /1 的 `characters` / `lost_props` / `scene_tail` 之上追加：
+      · `source_binding`：导出时正式稿 identity（revision / SHA-256 / 规则指纹 / 章集号 /
+        导出时间），供下游判断「交接是否基于当前正式稿」；
+      · `persistent_states`：跨集必须继承的伤势/载具/道具归属（结构化抽取，缺失显式标注）。
+    """
     shots = _shots(script)
     if not shots:
         raise ValueError("script has no shots")
@@ -544,6 +807,11 @@ def export_handoff(script: dict, *, chapter_index: int, revision: str,
         "characters": characters,
         "lost_props": lost,
         "scene_tail": scene_tail,
+        "source_binding": build_source_binding(
+            script, revision=revision, rule_fingerprint=rule_fingerprint,
+            chapter=chapter_index, exported_at=exported_at,
+            episode=episode_index, script_sha256=script_sha256),
+        "persistent_states": extract_persistent_states(script),
     }
     if death_evidence:
         # 取证用：记录每条死亡判定落到哪一镜、哪个标记、哪句话（纯函数，不影响校验分支）
@@ -551,7 +819,18 @@ def export_handoff(script: dict, *, chapter_index: int, revision: str,
     if pending_death_review:
         # 证据在、主体不明：不判死也不沉默，交语义核验复核（不影响校验分支）
         handoff["pending_death_review"] = pending_death_review
+    if episode_index is not None:
+        # 集级交接显式声明集号；章级交接不写该键（下一章按目录层级判定）
+        handoff["episode_index"] = int(episode_index)
     return handoff
+
+
+def export_handoff(script: dict, *, chapter_index: int, revision: str,
+                   rule_fingerprint: str, **kwargs) -> dict:
+    """兼容入口：旧调用方（commit / production_context / 测试）签名不变，返回 /2 格式."""
+    return export_handoff_state(
+        script, chapter_index=chapter_index, revision=revision,
+        rule_fingerprint=rule_fingerprint, **kwargs)
 
 
 def _issue(code: str, severity: str, message: str, *,
@@ -600,7 +879,7 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
     `frame_layouts.ff.<i>.props`（删掉误写的失落道具）。桶保留，是为了仍允许
     「整条删除」这条路。
     """
-    if not isinstance(handoff, dict) or handoff.get("schema") != HANDOFF_SCHEMA:
+    if not handoff_schema_supported(handoff):
         return [_issue("handoff_schema", "hard", "handoff state missing or wrong schema")]
     shots = _shots(script)
     if not shots:
@@ -816,7 +1095,7 @@ def load_prior_handoff(chapter_dir) -> dict:
         handoff = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return {"status": "missing", "handoff": None, "prior_dir": str(prior), "reason": ""}
-    if not isinstance(handoff, dict) or handoff.get("schema") != HANDOFF_SCHEMA:
+    if not handoff_schema_supported(handoff):
         return {"status": "missing", "handoff": None, "prior_dir": str(prior), "reason": ""}
     if expected_index is None:
         expected_index = _expected_chapter_index_for_explicit_prior(prior, chapter_dir, handoff)
@@ -828,6 +1107,67 @@ def load_prior_handoff(chapter_dir) -> dict:
     if problem:
         return {"status": "mismatch", "handoff": None, "prior_dir": str(prior), "reason": problem}
     return {"status": "loaded", "handoff": handoff, "prior_dir": str(prior), "reason": ""}
+
+
+def _read_json_dict(path) -> dict:
+    """读 JSON 对象；缺失/不可读/顶层非对象一律返回空 dict（调用方按缺席处理）."""
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _prior_scope_of(prior: Path) -> "tuple[int | None, str | None]":
+    """(前章章号, 前集集号字符串)；章级交接集号为 None."""
+    ep = episode_index_of(prior)
+    chapter = chapter_index_of(prior)
+    if chapter is None and ep is not None:
+        chapter = chapter_index_of(prior.parent)
+    return chapter, ("ep_%02d" % ep) if ep is not None else None
+
+
+def prior_handoff_binding_problems(handoff, prior_dir) -> list:
+    """门禁/入口共用的「前章交接 ↔ 正式收据/提交清单」绑定校验（无竞态纯读）.
+
+    只在**能证明前章是正式章**时启用，避免离线审计包/测试夹具只有交接文件时被误拦：
+      · 前章有采纳凭据 `step01_adoption.json`：完整校验，旧格式（缺 `source_binding`）
+        也按过期阻断；
+      · 只有提交清单、但交接自身带 `source_binding`：按可用字段校验，缺凭据/摘要的
+        维度记「未核」不冒充一致；
+      · 只有交接文件（隔离包/夹具）：保持旧口径，不做绑定校验。
+    返回 `_issue(..., "visual_risk", ...)` 列表；空列表表示 pass/不适用。
+    """
+    if not isinstance(handoff, dict):
+        return []
+    prior = Path(prior_dir) if prior_dir else Path()
+    receipt = _read_json_dict(prior / "step01_adoption.json")
+    commit = _read_json_dict(prior / "step01_commit.json")
+    binding = handoff.get("source_binding")
+    has_binding = isinstance(binding, dict) and bool(binding)
+    if not receipt and not has_binding:
+        return []
+    actual_sha256 = ""
+    script_path = prior / "script_result.json"
+    if script_path.is_file():
+        import hashlib as _hashlib
+        try:
+            actual_sha256 = _hashlib.sha256(script_path.read_bytes()).hexdigest()
+        except OSError:
+            actual_sha256 = ""
+    chapter, episode = _prior_scope_of(prior)
+    result = verify_handoff_binding(
+        handoff, receipt or None, commit or None,
+        expected_chapter=chapter, expected_episode=episode,
+        actual_script_sha256=actual_sha256,
+        require_source_binding=bool(receipt))
+    if result["ok"]:
+        return []
+    return [_issue(
+        str(result["code"] or "handoff_source_binding_mismatch"), "visual_risk",
+        "前章交接与正式收据/提交清单不一致（%s）：%s；这不是本章脚本可修复的问题，"
+        "须用当前正式章离线重导出前章 chapter_handoff_state.json 后再消费"
+        % (result["code"], result["reason"] or "未知原因"))]
 
 
 def ensure_prior_handoff_ready(chapter_dir, *, novel_chapter: "int | None" = None) -> dict:
@@ -862,6 +1202,15 @@ def ensure_prior_handoff_ready(chapter_dir, *, novel_chapter: "int | None" = Non
             "前章/前集交接身份校验失败（%s）：%s；第 0 秒前置终止，不发起规划或生成"
             % (info.get("prior_dir"), info.get("reason") or "mismatch"),
             status="mismatch", prior_dir=info.get("prior_dir"), reason=str(info.get("reason") or ""),
+        )
+    binding_problems = prior_handoff_binding_problems(info.get("handoff"), info.get("prior_dir"))
+    if binding_problems:
+        raise PriorHandoffMissingError(
+            "前章/前集交接与正式收据/提交清单不一致（%s）：%s；第 0 秒前置终止，"
+            "须先离线重导出前章交接"
+            % (info.get("prior_dir"), binding_problems[0]["message"]),
+            status="mismatch", prior_dir=info.get("prior_dir"),
+            reason=str(binding_problems[0]["message"] or ""),
         )
     return info
 
@@ -904,6 +1253,9 @@ def handoff_gate_problems(script: dict, chapter_dir) -> list:
 
     · 第一章：无问题；
     · 前章交接缺失/不可读：visual_risk `handoff_prior_missing`（fail-closed，不静默放行）；
+    · 前章交接与正式收据/提交清单的 revision 绑定不一致（含旧格式缺 `source_binding`）：
+      visual_risk 原 code（如 `handoff_source_binding_missing` /
+      `handoff_binding_rule_fingerprint_mismatch`）；这不是本章脚本可修的，须离线重导出前章交接；
     · 其余按 check_entry_detailed：hard → visual_risk `handoff_entry_conflict`；advisory → advisory。
 
     `handoff_entry_conflict` 会把证据类 hard 的 `shot_id` / `repair_targets` **原样透传**：
@@ -919,7 +1271,9 @@ def handoff_gate_problems(script: dict, chapter_dir) -> list:
     if info["status"] == "mismatch":
         return [_issue("handoff_prior_mismatch", "visual_risk",
                        "前章交接不属于前一章（%s）：%s" % (info["prior_dir"], info["reason"]))]
-    out = []
+    out = prior_handoff_binding_problems(info["handoff"], info["prior_dir"])
+    if out:
+        return out
     for p in check_entry_detailed(info["handoff"], script):
         if p["severity"] == "hard":
             out.append(_issue(

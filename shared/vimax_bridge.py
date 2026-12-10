@@ -166,6 +166,9 @@ __all__ = [
     "_inject_frame_spec",
     "_doodle_refine_first_frame",
     "_build_char_anchor",
+    # WP5（2026-12-10）：通用载具词表/模板与类别判定（测试消费 + 后续扩展点）
+    "_VEHICLE_SCOPE_PROFILES",
+    "_vehicle_profile_for_text",
     # 2026-11-28 O11：拆分后这些名字的调用点已移入 parts/，但它们仍是本模块的
     # 公开命名空间（外部 import / 测试 monkeypatch 依赖），显式保留。
     "Camera",
@@ -1697,6 +1700,93 @@ def _extract_kf_position(text: str, char_id: str) -> str:
     return ""
 
 
+#: 通用载具（承载空间）在「角色—承载面」约束里的**结构化词表/模板**（WP5 去硬编码）.
+#:
+#: 背景：`_boat_scope_clause` 原先把「船/船板/船体/岸上/水中」措辞写死，只有船戏
+#: 会被约束；车/轿等同构载具没有对应表述。现在按**本帧证据**判定载具类别——
+#: `frame_layouts.support.kind`（经 `shared.scale_anchor.space_kinds_of` 读取的结构化
+#: space kinds）、本帧角色 position/pose 里的承载面词、场景文本——再取该类别模板；
+#: 无载具证据时不注入任何载具约束。
+#:
+#: 每项字段：
+#:   role             类别标识（诊断/测试用，不含作品专名）；
+#:   kind_words       从 support.kind / space kinds / 文本判定该类别的词；
+#:   surface_words    角色 position/pose 命中即视为「在该载具承载面上」；
+#:   scan_words       旧文本触发词（船类与历史 `_on_boat_scene` 完全一致，保行为等价）；
+#:   on_label         承载面上角色分句的主语；
+#:   shore_label      载具外/远景角色分句的主语；
+#:   noun             载具名词（「上船」「站在船上」等模板用）；
+#:   surface          承载面描述（「船板/甲板」「车板/车厢」等）；
+#:   body_outline     载具轮廓描述（「不越出…」）；
+#:   off_surface      禁止站立的载具外区域（含「中」等收尾，拼进「禁止站在…」）；
+#:   boarding         载具外角色「不得被拉上载具」的否定短语；
+#:   clause_marker    幂等标记（块内已有同类约束时不再重复注入）；
+#:   require_occupant 是否要求本帧确有「承载面上角色」才允许注入（车/轿等需要，
+#:                    避免「远处有车」但无人上车时写出错误的载具外约束；船类保持
+#:                    历史行为：水中角色也能在没有船上角色时触发约束）。
+_VEHICLE_SCOPE_PROFILES = (
+    {
+        "role": "boat",
+        "kind_words": ("船", "舟", "艇", "筏", "舫"),
+        "surface_words": ("船板", "甲板", "船舱", "舱内", "船头", "船尾", "船舷", "船侧"),
+        "scan_words": ("船", "舟", "舱", "甲板"),
+        "on_label": "船上角色",
+        "shore_label": "岸上/远景角色",
+        "noun": "船",
+        "surface": "船板/甲板",
+        "body_outline": "船体轮廓",
+        "off_surface": "船外水面或荷叶中",
+        "boarding": "不得被拉上船或改到水面",
+        "clause_marker": "各自落在本船",
+        "require_occupant": False,
+    },
+    {
+        "role": "cart",
+        "kind_words": ("马车", "牛车", "车"),
+        "surface_words": ("车板", "车厢", "车斗", "车辕", "车座"),
+        "scan_words": ("车厢", "车板", "马车", "牛车", "车"),
+        "on_label": "车上角色",
+        "shore_label": "车外/远景角色",
+        "noun": "车",
+        "surface": "车板/车厢",
+        "body_outline": "车体轮廓",
+        "off_surface": "车外地面",
+        "boarding": "不得被拉上车或改到载具外",
+        "clause_marker": "各自落在本车",
+        "require_occupant": True,
+    },
+    {
+        "role": "sedan",
+        "kind_words": ("轿",),
+        "surface_words": ("轿厢", "轿内", "轿中"),
+        "scan_words": ("轿厢", "轿子", "轿"),
+        "on_label": "轿中角色",
+        "shore_label": "轿外/远景角色",
+        "noun": "轿",
+        "surface": "轿厢",
+        "body_outline": "轿体轮廓",
+        "off_surface": "轿外地面",
+        "boarding": "不得被拉入轿中或改到载具外",
+        "clause_marker": "各自落在本轿",
+        "require_occupant": True,
+    },
+)
+
+#: 全部载具承载面词（判定本帧哪些角色在载具上；船类词与历史 `_BOAT_SURFACE_WORDS` 同集）。
+_VEHICLE_SURFACE_WORDS = tuple(dict.fromkeys(
+    _w for _p in _VEHICLE_SCOPE_PROFILES for _w in _p["surface_words"]))
+
+
+def _vehicle_profile_for_text(probe: str) -> dict | None:
+    """按承载空间类别词把一段证据文本映射到载具模板；无匹配返回 None."""
+    if not probe:
+        return None
+    for _profile in _VEHICLE_SCOPE_PROFILES:
+        if any(_w in probe for _w in _profile["kind_words"]):
+            return _profile
+    return None
+
+
 def _extract_char_layout(
     shot: dict,
     characters: list | None = None,
@@ -1819,6 +1909,9 @@ def _extract_char_layout(
         _BOAT_SURFACE_WORDS = ("船板", "甲板", "船舱", "舱内", "船头", "船尾", "船舷", "船侧")
         _BOAT_WATER_WORDS = ("水面", "水中", "水下", "半身", "潜")
         _boat_bound: list[dict] = []
+        # WP5：通用载具承载面（船/车/轿…）角色收集；与 _boat_bound 并行，
+        # 只在「无显式 support 合同」的兼容分支里用于生成通用载具约束。
+        _vehicle_bound: list[dict] = []
         # v6.61：spec 模式下建立 per-frame 站位表（name → spec item），
         # 优先级高于 char_layout 与 scan 提取——spec 是该帧自己的出镜表，
         # 治「神秘人潜伏水面（取自 ff_desc）vs 单膝跪船舷（kf1 desc）」三重矛盾。
@@ -1908,6 +2001,9 @@ def _extract_char_layout(
             if (any(w in _boat_probe for w in _BOAT_SURFACE_WORDS)
                     and not any(w in _boat_probe for w in _BOAT_WATER_WORDS)):
                 _boat_bound.append({"name": ident, "pose": pose, "position": pos})
+            if (any(w in _boat_probe for w in _VEHICLE_SURFACE_WORDS)
+                    and not any(w in _boat_probe for w in _BOAT_WATER_WORDS)):
+                _vehicle_bound.append({"name": ident, "pose": pose, "position": pos})
 
         # S23-4：非注册但本帧 on_screen 的 spec 条目（远景农人/群演）补进
         # 【角色锚定】，否则正文有、锚定块漏。只拼该条目自己的 pose/position/
@@ -1931,6 +2027,9 @@ def _extract_char_layout(
             if (any(w in _extra_probe for w in _BOAT_SURFACE_WORDS)
                     and not any(w in _extra_probe for w in _BOAT_WATER_WORDS)):
                 _boat_bound.append({"name": _name, "pose": _pose, "position": _pos})
+            if (any(w in _extra_probe for w in _VEHICLE_SURFACE_WORDS)
+                    and not any(w in _extra_probe for w in _BOAT_WATER_WORDS)):
+                _vehicle_bound.append({"name": _name, "pose": _pose, "position": _pos})
 
         if not parts:
             return ""
@@ -1957,6 +2056,59 @@ def _extract_char_layout(
         _boat_names = [str(x.get("name") or "").strip()
                        for x in _boat_bound if str(x.get("name") or "").strip()]
         _boat_names = list(dict.fromkeys(_boat_names))
+
+        # WP5（2026-12-10）去硬编码：载具不只有船。按**本帧证据**选载具模板：
+        #   1) 本帧角色 position/pose 里的承载面词（最贴近本帧事实）；
+        #   2) 本帧 spec 的 support.kind（显式承载合同）；
+        #   3) 镜头级 space kinds（`shared.scale_anchor.space_kinds_of`，结构化的
+        #      frame_layouts.support.kind 类别词）；
+        #   4) 场景文本里的类别词（船类词表与历史 `_on_boat_scene` 完全一致，
+        #      保证既有船戏行为等价）。
+        # 四类证据都没有载具类别 → None：不注入任何载具约束。
+        _all_vehicle_names = [str(x.get("name") or "").strip()
+                              for x in _vehicle_bound if str(x.get("name") or "").strip()]
+        _all_vehicle_names = list(dict.fromkeys(_all_vehicle_names))
+        _vehicle_scan = " ".join(filter(None, [
+            str(shot.get("location", "") or ""), str(shot.get("scene", "") or ""),
+            str(shot.get("main_subject", "") or ""),
+            str(shot.get("ff_desc", "") or ""), str(shot.get("lf_desc", "") or ""),
+            str(shot.get("motion_desc", "") or shot.get("prompt", "") or ""),
+        ]))
+
+        def _vehicle_kind_probes() -> list[str]:
+            probes = [f"{r.get('pose', '')} {r.get('position', '')}"
+                      for r in _vehicle_bound]
+            probes.extend(_skind for _, _, _skind, _ in _support_rows if _skind)
+            if not probes:
+                try:
+                    from shared.scale_anchor import space_kinds_of as _space_kinds_of
+                    probes.extend(str(k) for k in _space_kinds_of(shot))
+                except Exception:
+                    pass
+            probes.append(_vehicle_scan)
+            return probes
+
+        def _select_vehicle_profile() -> dict | None:
+            for probe in _vehicle_kind_probes():
+                _profile = _vehicle_profile_for_text(probe)
+                if _profile is not None:
+                    return _profile
+            return None
+
+        def _vehicle_names_for(profile: dict) -> list[str]:
+            names: list[str] = []
+            for _row in _vehicle_bound:
+                _probe = f"{_row.get('pose', '')} {_row.get('position', '')}"
+                if any(w in _probe for w in profile["surface_words"]):
+                    _name = str(_row.get("name") or "").strip()
+                    if _name and _name not in names:
+                        names.append(_name)
+            return names
+
+        _vehicle_profile = _select_vehicle_profile()
+        _vehicle_names = (_vehicle_names_for(_vehicle_profile)
+                          if _vehicle_profile is not None else [])
+
         if not _support_rows and _boat_names and "各自所在船" not in block:
             # 不按人数推“同船/并排”：多船、前后排列、不同甲板都合法。
             block += (f"。⚠️ 船上角色{'、'.join(_boat_names)}各自所在船的船板宽度"
@@ -2011,45 +2163,44 @@ def _extract_char_layout(
             if any(w in _water_probe for w in _WATER_MARKS):
                 _water_names.append(ident_c)
 
-        # S25：船上/岸上/水中角色分句，绑定具体角色，不写“所有/其余”。
+        # S25：承载面上/载具外(岸上/远景)/水中角色分句，绑定具体角色，不写
+        # “所有/其余”；WP5 起「载具」按本帧证据泛化到船/车/轿等类别。
         _all_stage_names = [str(c.get("identifier", "")).strip() for c in onstage]
         _all_stage_names += [str(_si.get("name", "")).strip() for _si in _spec_extra_items]
         _all_stage_names = [n for n in dict.fromkeys(_all_stage_names) if n]
         _shore_names = [n for n in _all_stage_names
-                        if n not in _boat_names and n not in _water_names]
+                        if n not in _all_vehicle_names and n not in _water_names]
 
-        def _boat_scope_clause() -> str:
+        def _vehicle_scope_clause(profile: dict) -> str:
+            """按载具模板生成本帧角色—承载面约束（不含任何具体类别特例）."""
             parts = []
-            if _boat_names:
+            _on_vehicle = list(_vehicle_names) or list(_all_vehicle_names)
+            if _on_vehicle:
                 parts.append(
-                    "船上角色" + "、".join(_boat_names)
-                    + "各自落在本船船板/甲板内侧，鞋底与裙摆不越出船体轮廓，"
-                      "禁止站在船外水面或荷叶中")
+                    profile["on_label"] + "、".join(_on_vehicle)
+                    + f"各自落在本{profile['noun']}{profile['surface']}内侧，"
+                      f"鞋底与裙摆不越出{profile['body_outline']}，"
+                      f"禁止站在{profile['off_surface']}")
             if _shore_names:
                 parts.append(
-                    "岸上/远景角色" + "、".join(_shore_names)
-                    + "保持原位，不得被拉上船或改到水面")
+                    profile["shore_label"] + "、".join(_shore_names)
+                    + "保持原位，" + profile["boarding"])
             if _water_names:
                 parts.append(
                     "水中角色" + "、".join(_water_names)
-                    + "保持水中/原有承载面，不得改成站在船上")
+                    + f"保持水中/原有承载面，不得改成站在{profile['noun']}上")
             if not parts:
                 return ""
             return "。" + "；".join(parts)
 
-        # S25：船体完整性只补“完整小舟”；角色约束由 _boat_scope_clause
-        # 按本帧船上/岸上/水中名单分别绑定，不再写“所有角色/其余角色”。
-        _boat_scan = " ".join(filter(None, [
-            str(shot.get("location", "") or ""), str(shot.get("scene", "") or ""),
-            str(shot.get("main_subject", "") or ""),
-            str(shot.get("ff_desc", "") or ""), str(shot.get("lf_desc", "") or ""),
-            str(shot.get("motion_desc", "") or shot.get("prompt", "") or ""),
-        ]))
-        _on_boat_scene = any(w in _boat_scan for w in ("船", "舟", "舱", "甲板"))
-        if (not _support_rows and _on_boat_scene
-                and (_boat_bound or _water_names)
-                and "各船船头船尾" not in block):
-            block += _boat_scope_clause()
+        # S25/WP5：角色约束由 _vehicle_scope_clause 按本帧「承载面上/载具外/水中」
+        # 名单分别绑定，不再写“所有角色/其余角色”。无载具证据、或该类别要求确有
+        # 承载面角色（车/轿）却无人上车时不注入。
+        if (not _support_rows and _vehicle_profile is not None
+                and (_vehicle_bound or _water_names)
+                and (not _vehicle_profile["require_occupant"] or _all_vehicle_names)
+                and _vehicle_profile["clause_marker"] not in block):
+            block += _vehicle_scope_clause(_vehicle_profile)
 
         # S25 通用实体—承载面合同：由 spec 显式 support 字段驱动，不限于船。
         # 不按人数推并排/宽度/共面；只陈述“谁在哪个承载实体的哪个面”。

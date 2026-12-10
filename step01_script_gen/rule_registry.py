@@ -195,6 +195,30 @@ _REGISTRY: list[RuleConvergenceSpec] = [
              "(shared.motion_segments.head_label); report only - writer keeps legacy "
              "swap/drop tolerance",
     ),
+    # WP3-G3（2026-12-10）：大纲必达信息交付校验（检测器在
+    # `quality_issues._required_fact_delivery_issues`）。
+    # 判据：`plan.required_facts` 的载体（`B{n}/画面|台词k|旁白k` 或 presentation
+    # `fact_bindings`）必须被某个镜头的 `plan_refs`/播出正文交付；引用存在但载体文本
+    # 与该事实零关键词映射时只报可修复的视觉风险（不设模糊相似度硬门）。
+    # 两类都可交定向修复（检测器给出成对 `(shot_id, field_path)` 目标），故 `llm_repair`。
+    RuleConvergenceSpec(
+        code="required_fact_not_delivered",
+        severity="hard",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="a required fact's declared carrier (beat/voice) is referenced by no shot's "
+             "plan_refs and no shot carries its broadcast text; the required information "
+             "has no delivery carrier in the final cut",
+    ),
+    RuleConvergenceSpec(
+        code="required_fact_carrier_mismatch",
+        severity="visual_risk",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="a required fact has a delivery carrier, but none of the fact's claim/evidence "
+             "clauses map to any keyword unit in the carrier shot's visual text or broadcast "
+             "text (existing shares_terms relation, no fuzzy similarity threshold)",
+    ),
     RuleConvergenceSpec(
         code="gaze_state_conflict",
         severity="visual_risk",

@@ -16,9 +16,15 @@ sys.path.insert(0, str(_PROJECT_ROOT))
 
 from shared import motion_segments as _ms
 from shared.dialogue import split_speaker_prefix
+from shared.media_contract import MERGE_FPS as _MERGE_FPS
 from shared.model_caps import active_video_duration_cap, active_video_model
 from shared.paths import step01_log_file
 from shared.tee_logger import get_logger
+
+# WP5（2026-12-10）去硬编码：脚本 fps 与合并/动效共用同一帧率事实源
+# `shared.media_contract.MERGE_FPS`（由 `shared.config.RENDER_FPS` 决定，默认 24）。
+# 本模块只保留「调用方显式传入 script.fps」优先，缺失/非法时才用该常量兜底——
+# 不再各自写 24.0，避免 RENDER_FPS 调整后 Step01 时间轴与成片帧率脱节。
 
 # v6.43（08-23 用户规则）：用项目 logger 统一记录，不再 print 散落
 _logger = None
@@ -612,11 +618,11 @@ def shot_content_floor(shot: dict, fps=None) -> float:
         return float(MIN_SHOT_DURATION)
     _bare = {k: v for k, v in shot.items() if k not in ("duration", "duration_sec")}
     try:
-        _fps = float(fps or 24.0)
+        _fps = float(fps or _MERGE_FPS)
     except (TypeError, ValueError):
-        _fps = 24.0
+        _fps = float(_MERGE_FPS)
     if _fps <= 0:
-        _fps = 24.0
+        _fps = float(_MERGE_FPS)
     return _shot_content_duration(_bare, _fps, float("inf"))
 
 
@@ -629,11 +635,11 @@ def project_post_split_metrics(shots: list, *, fps=None, shot_cap=None) -> dict:
     """
     _shots = [s for s in (shots or []) if isinstance(s, dict)]
     try:
-        _fps = float(fps or 24)
+        _fps = float(fps or _MERGE_FPS)
     except (TypeError, ValueError):
-        _fps = 24.0
+        _fps = float(_MERGE_FPS)
     if _fps <= 0:
-        _fps = 24.0
+        _fps = float(_MERGE_FPS)
     if shot_cap is None:
         _dur_cap = active_video_duration_cap()
         shot_cap = MAX_SHOT_DURATION if not _dur_cap else min(_dur_cap, MAX_SHOT_DURATION)
@@ -848,7 +854,7 @@ def max_speech_window_end_sec(shot: dict) -> float:
     return out
 
 
-def derive_hook_duration(hook: dict, fps: float = 24.0) -> float:
+def derive_hook_duration(hook: dict, fps: float = float(_MERGE_FPS)) -> float:
     """钩子的**权威时长**：`max(motion 分段, LLM duration, 台词估时, KF 最大 t_sec)`，
     下限 `MIN_SHOT_DURATION`，按 fps 对齐整数帧；无法推导 → 0.
 
@@ -898,7 +904,7 @@ def derive_hook_duration(hook: dict, fps: float = 24.0) -> float:
     dur = max(candidates) if candidates else MIN_SHOT_DURATION
     # 下限保护：钩子是开场悬念，至少给足动作时间，禁止 < MIN_SHOT_DURATION
     dur = max(dur, MIN_SHOT_DURATION)
-    dur = _align_frame_duration(dur, fps or 24.0)
+    dur = _align_frame_duration(dur, fps or _MERGE_FPS)
     # v6.88（2026-09-22 07:11 实测）：**覆盖内容优先于帧对齐**。
     #
     # `_align_frame_duration` 会把时长向最近的整数帧取整，方向可能向下：
@@ -906,7 +912,7 @@ def derive_hook_duration(hook: dict, fps: float = 24.0) -> float:
     # 落盘产生 `kf_time_out_of_shot`（「该帧不可能被拍到」）。
     # 上一步已经把 KF 时刻纳入候选，这里必须保证对齐之后**仍然装得下**——
     # 否则等于修了一半。向上加帧直到覆盖（帧步长 = 1/fps，循环有硬上限）。
-    _fps = float(fps or 24.0)
+    _fps = float(fps or _MERGE_FPS)
     if kf_duration and _fps > 0 and dur < kf_duration - 1e-9:
         _step = 1.0 / _fps
         for _ in range(240):
@@ -925,9 +931,9 @@ def sync_hook_timeline(script: dict) -> float:
     hook = script.get("hook")
     if not isinstance(hook, dict):
         return 0.0
-    fps = float(script.get("fps", 24) or 24)
+    fps = float(script.get("fps", _MERGE_FPS) or _MERGE_FPS)
     if fps <= 0:
-        fps = 24.0
+        fps = float(_MERGE_FPS)
     dur = derive_hook_duration(hook, fps)
     if dur <= 0:
         return 0.0
@@ -981,14 +987,14 @@ def _compute_timecodes(script: dict, *, allow_split: bool = False) -> None:
     if hook and isinstance(hook, dict):
         # v6.84：时长推导抽到 `derive_hook_duration()`——钩子质量门也要用同一份
         # 实现（发现 5：门跑在时间派生之前，看不见 t_sec=0）。
-        hook_duration = derive_hook_duration(hook, float(script.get("fps", 24) or 24))
+        hook_duration = derive_hook_duration(hook, float(script.get("fps", _MERGE_FPS) or _MERGE_FPS))
 
     # 视频帧率对齐（v6.32，08-12）：时长 × fps 必须是整数帧，否则视频生成
     # 多/少一帧导致卡顿（step01.log 反复报「duration 与 fps=24 不对齐」）。
     # 旧实现按音频帧 1/30s 对齐，与视频 fps=24 冲突；改按 fps 对齐整数帧。
-    fps = float(script.get("fps", 24) or 24)
+    fps = float(script.get("fps", _MERGE_FPS) or _MERGE_FPS)
     if fps <= 0:
-        fps = 24.0
+        fps = float(_MERGE_FPS)
 
     # 视频模型单镜时长上限（0=不夹取）。防止长对白/长 motion 分段生成的镜头
     # 超过模型上限（如 Seedance 1.5 pro=12s、Hailuo v1 720P=6s）被 provider

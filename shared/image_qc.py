@@ -22,12 +22,13 @@ Q04 模块化拆分（无破坏性，2026-12）：本文件保留为薄 facade�
 - `prompting`：build_qc_prompt、parse_verdict、第 3 层语义 QC 入口；
 - `legacy_rules`：人数/角色复制/动作对账、claim 检查、修复计划、targeted questions；
 - `deterministic_probes`：bbox 几何校验与局部修复选区选择器（零模型纯函数）；
-- `compare_v2`：`QC_IMAGE_MODE=compare_v2` 的单次多图对比画布、严格 JSON 判定解析
-  与单次调用入口（legacy 默认路径不受影响）。
+- `compare_v2`：默认图片 QC 路径——单次多图对比画布、严格 JSON 判定解析与
+  单次调用入口（显式 `QC_IMAGE_MODE=legacy` 时仍走基线三层路径）。
 
-Q05 模式开关：`QC_IMAGE_MODE`（默认 `legacy`）。`legacy` = 基线三层单图路径，
-行为与指纹与 bc24b15 逐字节一致；`compare_v2` = 参考图/上游基准帧/待检帧拼成
-一张对比画布后**单次** VLM 调用判定（取代 legacy 的 3 次单图调用）。模式标识写入
+Q05 模式开关：`QC_IMAGE_MODE`（默认 `compare_v2`）。`compare_v2` = 参考图/上游
+基准帧/待检帧拼成一张对比画布后**单次** VLM 调用判定（取代 legacy 的 3 次单图
+调用）；`legacy` = 基线三层单图路径，仅在显式 `QC_IMAGE_MODE=legacy` 时选择，
+行为与指纹与 bc24b15 逐字节一致。模式标识写入
 `current_qc_rule_version()`，跨模式旧 sidecar 自动判 qc_stale。未知取值显式
 `ok=False`，不静默回退。
 
@@ -186,7 +187,8 @@ def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
 
     spatial_context：本次运行脚本的空间上下文；尺寸变化必须让旧 QC 记录失效，因此写侧与读侧都要传。
 
-    v6.53 三层架构（三层都走 OpenCode Go 视觉通道）：
+    v6.53 三层架构（**显式 legacy 路径**，默认已切 compare_v2；三层都走 OpenCode
+    Go 视觉通道）：
       第 1 层  grounding 出实体框+属性行 → **代码**数人数 vs char_layout
                名单（容差 QC_PERSON_TOLERANCE，默认 0）+ 属性指纹查角色复制
       第 2 层  锚点 → 二值问答（build_targeted_questions），关键锚答错 critical
@@ -198,9 +200,9 @@ def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
     任一层调用失败 → ok=False（不写成 clean）。QC_PROVIDER=off → 跳过；
     其余取值（旧的 auto / ark / router）→ ok=False 显式失败。
 
-    Q05 模式路由：`QC_IMAGE_MODE` 默认 legacy → 走上面三层路径（代码路径与结果
-    不变）；compare_v2 → 1 次多图对比调用（见 image_qc_parts/compare_v2.py）；
-    未知取值 → ok=False 显式失败（不静默回退 legacy）。
+    Q05 模式路由：`QC_IMAGE_MODE` 默认 compare_v2 → 1 次多图对比调用（见
+    image_qc_parts/compare_v2.py）；显式 `QC_IMAGE_MODE=legacy` → 走上面三层单图
+    路径（代码路径与结果不变）；未知取值 → ok=False 显式失败（不静默回退 legacy）。
 
     prompt: 实际生成图片的最终生成 prompt（将作为预期内容拼入 build_qc_prompt
     的质检指令与 JSON 输出协议中）；None 时由 build_qc_prompt 自动读取磁盘快照

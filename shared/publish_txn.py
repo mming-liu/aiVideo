@@ -22,9 +22,11 @@
 """
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import os
+import re
 import shutil
 import time
 import zipfile
@@ -40,6 +42,17 @@ PREVIOUS_BACKUP_SCHEMA = "step01.previous_backup.v1"
 #: 发布事务覆盖的固定正式文件组（6 个）：三份正式产物 + 计划缓存 + 提交清单 + 采纳凭据。
 #: 章末交接状态（与正式脚本同批发布；字面名与 step01_script_gen.chapter_handoff 一致）。
 CHAPTER_HANDOFF_FILENAME = "chapter_handoff_state.json"
+#: 章末交接 schema：/2 在 /1 之上新增 `source_binding`（导出时的正式稿/规则身份）与
+#: `persistent_states`（跨集必须继承的持久事实）。读侧必须同时接受 /1（旧 handoff 兼容读）。
+HANDOFF_SCHEMA_V1 = "step01.chapter_handoff/1"
+HANDOFF_SCHEMA_V2 = "step01.chapter_handoff/2"
+SUPPORTED_HANDOFF_SCHEMAS = (HANDOFF_SCHEMA_V2, HANDOFF_SCHEMA_V1)
+#: `source_binding` 自身的 schema 与必填身份字段。`episode` 只在集级交接有值（章级为 null），
+#: 因此不列入必填；旧导出/章级导出缺集号时按「不可核」记录，不臆造。
+SOURCE_BINDING_SCHEMA = "step01.handoff_source_binding/1"
+SOURCE_BINDING_REQUIRED_FIELDS = ("script_revision", "script_sha256",
+                                  "rule_source_fingerprint", "exported_at", "chapter")
+BINDING_CHECK_SCHEMA = "step01.handoff_binding_check/1"
 #: 旧版上一版备份 zip 的 manifest 不含该项：校验时缺省视为「当时不存在」，不当作损坏。
 LEGACY_OPTIONAL_PUBLISH_FILES = frozenset({CHAPTER_HANDOFF_FILENAME})
 PUBLISH_FILES = (tuple(STEP01_ARTIFACT_FILES)
@@ -595,23 +608,421 @@ def _cleanup_routine_backups(chapter_dir: Path, *, keep_failed: bool = True) -> 
                 pass
 
 
-def check_stale_prior_handoff(chapter_dir, manifest: "dict | None" = None) -> "dict | None":
-    """检测第 N 章已消费的前章交接修订号与第 N-1 章最新交接是否陈旧失配.
+# ---------------------------------------------------------------------------
+# 跨集交接：持久状态与 revision 绑定（WP3 G4a/G4b，2026-12-10）
+#
+# 缺陷：`chapter_handoff_state.json` 只带 `script_revision`，消费方无法判断
+# 「这份交接是不是从**当前正式稿**导出的」——前章离线重签（规则指纹变了、脚本字节
+# 没变）或单镜补丁（脚本字节变了、revision 变了）之后，旧交接会被静默继续消费；
+# 且交接只按 `chapter_NNN` 解析前章，分集目录（`chapter_NNN/ep_0N` / `ep_NN`）直接
+# 静默放行。本段补齐：
+#   · `source_binding`：导出时的脚本 revision / SHA-256 / 规则指纹 / 章集号 / 时间；
+#   · `verify_handoff_binding`：对照上一集的正式收据（`step01_adoption.json`）与提交
+#     清单（`step01_commit.json`）核绑定，不一致或旧格式即 **hard blocking**；
+#   · `check_stale_prior_handoff`：解析章/集全形态（`chapter_NNN`、`ep_N`、`ep_0N`、
+#     章节内分集），把「过期/未绑定」从 advisory 升级为 blocking，不再静默放行。
+# ---------------------------------------------------------------------------
 
-    仅当 `step01_commit.json` 记录了非空 `prior_handoff_revision`，且同部前一章
-    `chapter_handoff_state.json` 当前携带了不同的 `script_revision` 时返回告警 dict；
-    其余情况（首章、无旧提交、前章交接不存在或不可读）返回 None。
+
+def handoff_schema_supported(handoff) -> bool:
+    """交接 schema 是否在支持列表（/2 新格式与 /1 旧格式都可读）."""
+    return (isinstance(handoff, dict)
+            and str(handoff.get("schema") or "") in SUPPORTED_HANDOFF_SCHEMAS)
+
+
+def _now_iso() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def script_content_sha256(script) -> str:
+    """正式 `script_result.json` 的 SHA-256，按 `shared.json_io.atomic_dump_json` 的字节口径。
+
+    正式脚本由 `json.dump(obj, f, ensure_ascii=False, indent=2)` 写入文本模式文件：
+    Python 会把 `\\n` 翻译成平台换行（Windows 为 CRLF），所以这里显式复用
+    `os.linesep`。同一份稿件 dict 两次导出的摘要稳定，且与磁盘上正式文件的
+    SHA-256 一致（本仓库全部正式脚本都走 atomic_dump_json）。
     """
-    import re
+    text = json.dumps(script, ensure_ascii=False, indent=2)
+    payload = text.replace("\n", os.linesep).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
+
+def _normalize_episode_id(value):
+    """把 `1` / `"1"` / `"ep_1"` / `"ep_01"` 归一到 `"ep_01"`；无法解析返回 None.
+
+    返回 None 表示**无法解析**而不是「没有集号」：调用方必须据此阻断（不得静默放行）。
+    空闲值（None/空串）由调用方在调用前判掉。
+    """
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return "ep_%02d" % value if value >= 1 else None
+    text = str(value or "").strip()
+    m = re.fullmatch(r"ep_(\d+)", text)
+    if m:
+        return "ep_%02d" % int(m.group(1))
+    m = re.fullmatch(r"(\d+)", text)
+    if m:
+        return "ep_%02d" % int(m.group(1))
+    return None
+
+
+def build_source_binding(script, *, revision, rule_fingerprint, chapter,
+                         exported_at: str = "", episode=None,
+                         script_sha256: str = "") -> dict:
+    """构造交接的 `source_binding`（纯函数；导出方不必各自拼身份字段）.
+
+    - `script_sha256` 缺省时按 `script_content_sha256` 从稿件 dict 反算（与正式文件字节一致）；
+    - `episode` 接受集号 int 或 `ep_0N` 字符串；章级交接为 None；
+    - `exported_at` 缺省取当前本地时间（带时区），显式传入用于可复现测试。
+    """
+    if episode not in (None, ""):
+        episode_value = _normalize_episode_id(episode)
+        if episode_value is None:
+            raise ValueError("交接 episode 无法解析为 ep_0N: %r" % (episode,))
+    else:
+        episode_value = None
+    try:
+        chapter_value = int(chapter)
+    except (TypeError, ValueError):
+        chapter_value = None
+    return {
+        "schema": SOURCE_BINDING_SCHEMA,
+        "script_revision": str(revision or "").strip(),
+        "script_sha256": str(script_sha256 or "").strip() or script_content_sha256(script),
+        "rule_source_fingerprint": str(rule_fingerprint or "").strip(),
+        "exported_at": str(exported_at or "").strip() or _now_iso(),
+        "chapter": chapter_value,
+        "episode": episode_value,
+    }
+
+
+def _binding_issue(code: str, message: str, **detail) -> dict:
+    record = {"code": code, "message": message}
+    if detail:
+        record["detail"] = detail
+    return record
+
+
+def _binding_check(report: dict, field: str, binding_value, ref_value,
+                   source: str, code: str) -> None:
+    """记录一次「绑定值 vs 参照值」核对；参照值缺席只记未核，不冒充一致."""
+    entry = report["checks"].setdefault(field, {})
+    entry.setdefault("binding", "" if binding_value is None else str(binding_value))
+    references = entry.setdefault("references", {})
+    if ref_value is None or str(ref_value).strip() == "":
+        report["unverified"].append("%s from %s" % (field, source))
+        return
+    references[source] = str(ref_value)
+    if str(binding_value) != str(ref_value):
+        report["issues"].append(_binding_issue(
+            code,
+            "source_binding.%s=%r 与 %s=%r 不一致"
+            % (field, binding_value, source, ref_value),
+            field=field, binding=str(binding_value), reference=str(ref_value), source=source))
+
+
+def verify_handoff_binding(handoff, receipt: "dict | None" = None,
+                           commit: "dict | None" = None, *,
+                           expected_chapter=None, expected_episode=None,
+                           actual_script_sha256: str = "",
+                           require_source_binding: bool = True,
+                           consumed_revision: str = "") -> dict:
+    """校验前章交接的 `source_binding` 是否与**上一集实际正式收据/提交清单**一致.
+
+    纯函数（不做文件 I/O）：`receipt` = 上一集 `step01_adoption.json`，`commit` =
+    上一集 `step01_commit.json`，`actual_script_sha256` = 上一集正式脚本文件的实际
+    SHA-256（可选，给定时按磁盘事实再核一次）。
+
+    判定（fail-closed，任一命中即 hard blocking，不再只是 advisory）：
+      · handoff 不是对象 / schema 不受支持；
+      · `source_binding` 缺失（旧 /1 格式）或必填字段为空；
+      · 交接顶层 revision/规则指纹/章号与 `source_binding` 自相矛盾；
+      · 提交清单非 COMMITTED；
+      · revision / script_sha256 / 规则指纹与收据或 commit 不一致；
+      · 章号、集号与所在目录不符，或集号无法解析。
+
+    返回结构（`ok=False` 时 `code` 为首个阻断码、`reason` 汇总全部原因）：
+    `{schema, ok, status, severity, code, reason, issues, checks, source_binding,
+      handoff_schema, prior_handoff_revision, latest_prior_handoff_revision, unverified}`。
+    参照值缺席（例如隔离包只有交接、没有收据/提交清单）只记入 `unverified`，
+    不冒充一致、也不误拦；`require_source_binding=False` 时允许旧格式（仅门禁兼容路径使用）。
+    """
+    report = {
+        "schema": BINDING_CHECK_SCHEMA,
+        "ok": False,
+        "status": "blocking",
+        "severity": "hard",
+        "code": "",
+        "reason": "",
+        "issues": [],
+        "checks": {},
+        "source_binding": None,
+        "handoff_schema": "",
+        "prior_handoff_revision": str(consumed_revision or "").strip(),
+        "latest_prior_handoff_revision": "",
+        "unverified": [],
+    }
+
+    def _finish() -> dict:
+        ok = not report["issues"]
+        report["ok"] = ok
+        report["status"] = "consistent" if ok else "blocking"
+        report["severity"] = "" if ok else "hard"
+        if report["issues"]:
+            report["code"] = report["issues"][0]["code"]
+        report["reason"] = "；".join(issue["message"] for issue in report["issues"])
+        return report
+
+    if not isinstance(handoff, dict):
+        report["issues"].append(_binding_issue(
+            "handoff_unreadable", "前章交接不是 JSON 对象，无法核对绑定"))
+        return _finish()
+    report["handoff_schema"] = str(handoff.get("schema") or "")
+    report["latest_prior_handoff_revision"] = str(handoff.get("script_revision") or "")
+    if not handoff_schema_supported(handoff):
+        report["issues"].append(_binding_issue(
+            "handoff_schema_unsupported",
+            "前章交接 schema=%r 不在支持列表 %s"
+            % (report["handoff_schema"], list(SUPPORTED_HANDOFF_SCHEMAS))))
+        return _finish()
+
+    binding = handoff.get("source_binding")
+    if not isinstance(binding, dict) or not binding:
+        if require_source_binding:
+            report["issues"].append(_binding_issue(
+                "handoff_source_binding_missing",
+                "前章交接缺 source_binding（旧格式 / 未绑定正式稿）：无法证明交接基于"
+                "当前正式稿，按过期处理；须用当前正式章离线重导出 chapter_handoff_state.json"))
+        return _finish()
+    report["source_binding"] = binding
+
+    missing = [field for field in SOURCE_BINDING_REQUIRED_FIELDS
+               if binding.get(field) is None or str(binding.get(field)).strip() == ""]
+    if missing:
+        report["issues"].append(_binding_issue(
+            "handoff_source_binding_incomplete",
+            "source_binding 缺必填身份字段：%s" % ", ".join(missing),
+            missing=missing))
+        return _finish()
+
+    commit = commit if isinstance(commit, dict) else {}
+    receipt = receipt if isinstance(receipt, dict) else {}
+
+    commit_fp = str(commit.get("rule_source_fingerprint") or "").strip()
+    gate_refresh = receipt.get("gate_refresh") if isinstance(
+        receipt.get("gate_refresh"), dict) else {}
+    receipt_fp = str(gate_refresh.get("to_fingerprint") or "").strip()
+
+    if commit:
+        status = str(commit.get("status") or "").strip()
+        if status and status != "COMMITTED":
+            report["issues"].append(_binding_issue(
+                "handoff_prior_commit_not_committed",
+                "上一集提交清单未处于 COMMITTED（status=%r），不能作为交接的正式依据" % status,
+                status=status))
+        _binding_check(report, "script_revision", binding.get("script_revision"),
+                       commit.get("script_revision"), "commit.script_revision",
+                       "handoff_binding_script_revision_mismatch")
+    else:
+        report["unverified"].append("script_revision from commit.script_revision")
+
+    if receipt:
+        _binding_check(report, "script_revision", binding.get("script_revision"),
+                       receipt.get("script_revision"), "receipt.script_revision",
+                       "handoff_binding_script_revision_mismatch")
+        formal = receipt.get("formal_sha256") if isinstance(
+            receipt.get("formal_sha256"), dict) else {}
+        sha_ref = formal.get("script_result.json")
+        if not str(sha_ref or "").strip():
+            sha_ref = gate_refresh.get("script_sha256")
+        _binding_check(report, "script_sha256", binding.get("script_sha256"),
+                       sha_ref, "receipt.formal_sha256[script_result.json]",
+                       "handoff_binding_script_sha256_mismatch")
+    else:
+        report["unverified"].append(
+            "script_sha256 from receipt.formal_sha256[script_result.json]")
+
+    fingerprint_ref = commit_fp or receipt_fp
+    if fingerprint_ref:
+        _binding_check(report, "rule_source_fingerprint",
+                       binding.get("rule_source_fingerprint"), fingerprint_ref,
+                       "commit.rule_source_fingerprint" if commit_fp
+                       else "receipt.gate_refresh.to_fingerprint",
+                       "handoff_binding_rule_fingerprint_mismatch")
+    else:
+        report["unverified"].append("rule_source_fingerprint from commit/receipt")
+
+    if str(actual_script_sha256 or "").strip():
+        _binding_check(report, "script_sha256", binding.get("script_sha256"),
+                       actual_script_sha256, "prior script_result.json(actual sha256)",
+                       "handoff_binding_script_sha256_mismatch")
+
+    if expected_chapter is not None:
+        try:
+            expected_chapter_value = int(expected_chapter)
+        except (TypeError, ValueError):
+            expected_chapter_value = None
+        if expected_chapter_value is not None:
+            try:
+                got_chapter = int(binding.get("chapter"))
+            except (TypeError, ValueError):
+                got_chapter = None
+            if got_chapter is None:
+                report["issues"].append(_binding_issue(
+                    "handoff_binding_chapter_mismatch",
+                    "source_binding.chapter=%r 不可解析为整数章号" % (binding.get("chapter"),)))
+            elif got_chapter != expected_chapter_value:
+                report["issues"].append(_binding_issue(
+                    "handoff_binding_chapter_mismatch",
+                    "source_binding.chapter=%d 与交接所在前章章号 %d 不符"
+                    % (got_chapter, expected_chapter_value),
+                    binding=got_chapter, expected=expected_chapter_value))
+
+    expected_episode_value = None
+    if expected_episode not in (None, ""):
+        expected_episode_value = _normalize_episode_id(expected_episode)
+        if expected_episode_value is None:
+            report["issues"].append(_binding_issue(
+                "handoff_episode_unparseable",
+                "前章目录给出的期望集号 %r 无法解析为 ep_0N，无法核对集级交接"
+                % (expected_episode,)))
+    raw_episode = binding.get("episode")
+    got_episode = None
+    if raw_episode not in (None, ""):
+        got_episode = _normalize_episode_id(raw_episode)
+        if got_episode is None:
+            report["issues"].append(_binding_issue(
+                "handoff_episode_unparseable",
+                "source_binding.episode=%r 无法解析为 ep_0N" % (raw_episode,)))
+    elif handoff.get("episode_index") is not None:
+        got_episode = _normalize_episode_id(handoff.get("episode_index"))
+        if got_episode is None:
+            report["issues"].append(_binding_issue(
+                "handoff_episode_unparseable",
+                "交接顶层 episode_index=%r 无法解析为 ep_0N" % (handoff.get("episode_index"),)))
+    if expected_episode_value is not None:
+        if got_episode is None:
+            report["unverified"].append("episode from prior dir")
+        elif got_episode != expected_episode_value:
+            report["issues"].append(_binding_issue(
+                "handoff_binding_episode_mismatch",
+                "交接集号 %s 与前章所在集 %s 不符" % (got_episode, expected_episode_value),
+                binding=got_episode, expected=expected_episode_value))
+    elif got_episode is not None:
+        report["issues"].append(_binding_issue(
+            "handoff_binding_episode_mismatch",
+            "前章目录是章级交接，但交接声明了集号 %s（层级不符）" % got_episode,
+            binding=got_episode, expected=None))
+
+    # 内部自洽放在最后：外部参照（收据/commit/实际脚本）能定位到具体身份时优先报具体 code，
+    # 只有外部无从对照时，「交接顶层字段 vs source_binding」的矛盾才作为阻断码。
+    for top_key, bind_key in (("script_revision", "script_revision"),
+                              ("rule_source_fingerprint", "rule_source_fingerprint"),
+                              ("chapter_index", "chapter")):
+        top_value = handoff.get(top_key)
+        if top_value is None or (isinstance(top_value, str) and not top_value.strip()):
+            continue
+        if str(top_value) != str(binding.get(bind_key)):
+            report["issues"].append(_binding_issue(
+                "handoff_binding_handoff_inconsistent",
+                "交接顶层 %s=%r 与 source_binding.%s=%r 自相矛盾"
+                % (top_key, top_value, bind_key, binding.get(bind_key)),
+                field=top_key))
+
+    return _finish()
+
+
+_SCOPE_NAME_RE = re.compile(r"^(?:chapter_\d{3}|ep_0*[1-9]\d*)$")
+_SCOPE_PREFIX_RE = re.compile(r"^(?:chapter_|ep_)")
+
+
+def _handoff_scope_name_problem(chapter_dir) -> "tuple[str, str]":
+    """目录名形如 chapter_*/ep_* 但不是合法形态时返回 (code, 问题描述)；否则 ("", "")。
+
+    合法形态：`chapter_NNN`（三位章号）或 `ep_NN`/`ep_N`（集号从 1 起，`ep_(\\d+)` 全形态）。
+    解析不了就 blocking（不再像旧实现那样静默返回 None 放行）。
+    """
+    name = Path(chapter_dir).name
+    if _SCOPE_PREFIX_RE.match(name) and not _SCOPE_NAME_RE.match(name):
+        code = ("handoff_episode_unparseable" if name.startswith("ep_")
+                else "handoff_chapter_unparseable")
+        return (code,
+                "章/集目录名 %r 不可解析（合法形态：chapter_NNN 或 ep_NN）；"
+                "无法定位上一集交接，按过期/不可核处理" % name)
+    return "", ""
+
+
+def _resolve_prior_handoff_dir(chapter_dir) -> "Path | None":
+    """解析上一集/上一章的交接目录（复用 chapter_handoff.prior_chapter_dir 的唯一口径）."""
+    explicit = os.getenv("STEP01_PRIOR_EPISODE_DIR", "").strip()
+    if explicit:
+        return Path(explicit)
+    try:
+        from step01_script_gen.chapter_handoff import prior_chapter_dir
+    except Exception:                                  # noqa: BLE001 - 无 step01 层时不做推断
+        return None
+    return prior_chapter_dir(Path(chapter_dir))
+
+
+def _expected_scope_of(prior: Path) -> "tuple[int | None, str | None]":
+    """(上一集所在章号, 上一集集号)；章级交接集号为 None。"""
+    try:
+        from step01_script_gen.chapter_handoff import chapter_index_of, episode_index_of
+    except Exception:                                  # noqa: BLE001
+        return None, None
+    ep = episode_index_of(prior)
+    chapter = chapter_index_of(prior)
+    if chapter is None and ep is not None:
+        chapter = chapter_index_of(prior.parent)
+    return chapter, ("ep_%02d" % ep) if ep is not None else None
+
+
+def _sha256_file_quiet(path: "Path | None") -> str:
+    if path is None:
+        return ""
+    try:
+        return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+    except OSError:
+        return ""
+
+
+def _handoff_blocking_report(code: str, message: str, **fields) -> dict:
+    """统一构造 check_stale_prior_handoff 的 hard blocking 返回（保留旧字段便于兼容）."""
+    report = {"code": code, "severity": "hard", "blocking": True, "message": message}
+    report.update(fields)
+    return report
+
+
+def check_stale_prior_handoff(chapter_dir, manifest: "dict | None" = None) -> "dict | None":
+    """检测本章已消费的前章交接是否**过期或未绑定正式稿**；有问题返回 hard blocking.
+
+    流程（全部离线、只读）：
+      1. 解析前章/前集目录：支持 `chapter_NNN`、章节内分集 `chapter_NNN/ep_0N`、集级
+         `ep_N`/`ep_0N`（`ep_(\\d+)` 任意位数）；解析不了的一律 blocking，不再静默放行；
+      2. `step01_commit.json` 记录过非空 `prior_handoff_revision`（本章**真的**消费过
+         前章交接）才检查；首章/未消费返回 None；
+      3. 前章交接缺失/不可读：blocking（消费过却不在了，不能当没事）；
+      4. `verify_handoff_binding` 对照前章正式收据 + 提交清单 + 正式脚本实际摘要：
+         旧格式缺 `source_binding`、revision/script_sha256/规则指纹/章集号任一不一致
+         ⇒ hard blocking（code 明确，severity=hard，blocking=True）；
+      5. 绑定自洽但本章消费的 revision 已不是前章当前交接 revision ⇒
+         `stale_prior_handoff` 升级为 hard blocking（保留旧字段
+         `prior_handoff_revision` / `latest_prior_handoff_revision` 供既有调用方/测试读取）；
+      6. 同集内自洽 ⇒ 返回 None（pass）。
+
+    返回值兼容既有调用方：非 None 时一定含 `message`；`stale_prior_handoff` 之外的新
+    blocking code 也带 `prior_handoff_revision` / `latest_prior_handoff_revision`。
+    """
     ch = Path(chapter_dir)
-    m = re.match(r"^chapter_(\d{3})$", ch.name)
-    if not m:
+    parse_code, parse_problem = _handoff_scope_name_problem(ch)
+    if parse_problem:
+        return _handoff_blocking_report(
+            parse_code, parse_problem, prior_dir=None,
+            prior_handoff_revision="", latest_prior_handoff_revision="")
+    prior = _resolve_prior_handoff_dir(ch)
+    if prior is None:
         return None
-    n = int(m.group(1))
-    if n <= 1:
-        return None
-    prior = ch.parent / ("chapter_%03d" % (n - 1))
     if manifest is None:
         manifest = _read_json_safe(ch / "step01_commit.json")
     if not isinstance(manifest, dict) or not manifest:
@@ -619,26 +1030,62 @@ def check_stale_prior_handoff(chapter_dir, manifest: "dict | None" = None) -> "d
     consumed_rev = str(manifest.get("prior_handoff_revision") or "").strip()
     if not consumed_rev:
         return None
+
     handoff_path = prior / CHAPTER_HANDOFF_FILENAME
     if not handoff_path.is_file():
-        return None
-    latest_handoff = _read_json_safe(handoff_path)
-    if not isinstance(latest_handoff, dict) or latest_handoff.get("schema") != "step01.chapter_handoff/1":
-        return None
-    latest_rev = str(latest_handoff.get("script_revision") or "").strip()
-    if not latest_rev or latest_rev == consumed_rev:
-        return None
-    return {
-        "code": "stale_prior_handoff",
-        "severity": "advisory",
-        "prior_handoff_revision": consumed_rev,
-        "latest_prior_handoff_revision": latest_rev,
-        "prior_dir": str(prior),
-        "message": (
-            f"前章交接已更新（stale_prior_handoff）：本章消费的修订号为 "
-            f"{consumed_rev}，前章当前 chapter_handoff_state.json 为 {latest_rev}；"
-            f"第 N-1 章重跑后建议核对或重跑本章"
-        ),
-    }
+        return _handoff_blocking_report(
+            "handoff_prior_missing",
+            "本章记录消费过前章交接（revision=%s），但前章交接文件已缺失（%s）："
+            "无法确认交接身份，按过期处理" % (consumed_rev, handoff_path),
+            prior_dir=str(prior), prior_handoff_revision=consumed_rev,
+            latest_prior_handoff_revision="")
+    handoff = _read_json_safe(handoff_path)
+    if not handoff:
+        return _handoff_blocking_report(
+            "handoff_prior_unreadable",
+            "前章交接文件不可读或不是 JSON 对象（%s）" % handoff_path,
+            prior_dir=str(prior), prior_handoff_revision=consumed_rev,
+            latest_prior_handoff_revision="")
+    receipt = _read_json_safe(prior / "step01_adoption.json")
+    commit = _read_json_safe(prior / "step01_commit.json")
+    actual_sha = _sha256_file_quiet(prior / "script_result.json")
+    expected_chapter, expected_episode = _expected_scope_of(prior)
+
+    binding = verify_handoff_binding(
+        handoff, receipt or None, commit or None,
+        expected_chapter=expected_chapter, expected_episode=expected_episode,
+        actual_script_sha256=actual_sha,
+        consumed_revision=consumed_rev)
+    if not binding["ok"]:
+        return _handoff_blocking_report(
+            str(binding["code"] or "handoff_source_binding_mismatch"),
+            "前章交接与正式收据/提交清单不一致（%s）：%s；下游消费必须阻断，"
+            "需用当前正式章离线重导出交接后再消费"
+            % (binding["code"], binding["reason"] or "未知原因"),
+            prior_dir=str(prior),
+            prior_handoff_revision=consumed_rev,
+            latest_prior_handoff_revision=binding.get("latest_prior_handoff_revision") or "",
+            source_binding=binding.get("source_binding"),
+            checks=binding.get("checks"),
+            unverified=binding.get("unverified"),
+            binding_code=binding["code"])
+
+    latest_rev = str(handoff.get("script_revision") or "").strip()
+    if latest_rev and latest_rev != consumed_rev:
+        return {
+            "code": "stale_prior_handoff",
+            "severity": "hard",
+            "blocking": True,
+            "prior_handoff_revision": consumed_rev,
+            "latest_prior_handoff_revision": latest_rev,
+            "prior_dir": str(prior),
+            "message": (
+                f"前章交接已更新（stale_prior_handoff）：本章消费的修订号为 "
+                f"{consumed_rev}，前章当前 chapter_handoff_state.json 为 {latest_rev}；"
+                f"第 N-1 章重跑后须重跑本章（下游消费阻断，不得静默放行）"
+            ),
+        }
+    return None
+
 
 

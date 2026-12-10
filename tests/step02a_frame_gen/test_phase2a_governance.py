@@ -183,6 +183,8 @@ def test_g2b_unwanted_text_watermark_is_hard_critical(tmp_path, monkeypatch):
     from shared import image_qc as iq
 
     monkeypatch.setenv("QC_PROVIDER", "opencode")
+    # 本用例测 legacy 第三层 has_unwanted_text 硬门；默认已切 compare_v2，显式钉 legacy。
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     b4_fake = _png(tmp_path / "b4_watermark.png", (100, 120, 140))
 
     # Case 1: Layer 3 has_unwanted_text=true (even if model marks warning) -> forced critical

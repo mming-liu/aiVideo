@@ -240,6 +240,8 @@ def test_f2_same_notice_with_extra_sky_title_is_rejected_critical(tmp_path, monk
 
     shot = {"index": 1, "ff_desc": "告示特写，纸上写着“今晚关门”。", "frame_layouts": {"ff": []}}
     ff = _png(tmp_path / "notice_with_sky_title.png")
+    # 本用例测 legacy 三层的 text_watermark 硬门；默认已切 compare_v2，显式钉 legacy。
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     monkeypatch.setattr(iq, "QC_ENABLED", True)
     monkeypatch.setattr(iq, "_detect_entities", lambda _p: [])
     monkeypatch.setattr(iq, "_semantic_qc", lambda *a, **k: iq.parse_verdict(json.dumps({

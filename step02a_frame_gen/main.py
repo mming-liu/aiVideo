@@ -876,6 +876,7 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
         import warnings as _warnings
         _warnings.warn(_stale_handoff["message"], UserWarning, stacklevel=2)
         _report["warnings"] = [_stale_handoff]
+        _report["stale_prior_handoff"] = _stale_handoff
     return _report
 
 
@@ -1087,6 +1088,16 @@ def main(ctx=None):
         from shared.publish_txn import check_stale_prior_handoff
         _stale_handoff = check_stale_prior_handoff(chapter_dir(), _commit_manifest)
         if _stale_handoff is not None:
+            # WP3 G4b：前章交接状态与 revision/摘要/规则指纹不一致 = 付费入口硬阻断
+            # （plan-only 仍只告警，用于离线暴露问题；不得静默放行下游生成）。
+            _hard_stale = (bool(_stale_handoff.get("blocking"))
+                           or str(_stale_handoff.get("severity") or "") == "hard")
+            if _hard_stale and not args.plan_only:
+                from shared.quality_gate import QualityGateError
+                raise QualityGateError(
+                    "前章交接状态过期/未绑定，禁止付费生成（%s）：%s" % (
+                        _stale_handoff.get("code") or "stale_prior_handoff",
+                        _stale_handoff.get("message") or ""))
             import warnings as _warnings
             _warnings.warn(_stale_handoff["message"], UserWarning, stacklevel=2)
             logger.warn(f"[WARN] {_stale_handoff['message']}")

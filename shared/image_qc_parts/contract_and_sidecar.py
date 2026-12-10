@@ -129,18 +129,21 @@ QC_CONTRACT_VERSION = 3
 QC_PROMPT_VERSION = "2026-11-27.f2"
 REQUEST_SNAPSHOT_SCHEMA = 1
 
-#: 图片 QC 模式（Q05）：`legacy` = 基线三层单图路径（默认，行为/指纹零变化）；
-#: `compare_v2` = 单次多图并排对比路径。未知取值由入口显式失败，不静默回退。
+#: 图片 QC 模式（Q05）：`compare_v2` = **默认**单次多图并排对比路径；
+#: `legacy` = 基线三层单图路径（仅显式 `QC_IMAGE_MODE=legacy` 选择，行为/指纹
+#: 零变化；Batch 4 清退 legacy_rules 前保留的兼容路径）。未知取值由入口显式
+#: 失败，不静默回退。
 QC_IMAGE_MODES = ("legacy", "compare_v2")
 
 
 def qc_image_mode() -> str:
-    """生效的图片 QC 模式（`QC_IMAGE_MODE`，默认 legacy；未知取值原样返回）.
+    """生效的图片 QC 模式（`QC_IMAGE_MODE`，默认 compare_v2；未知取值原样返回）.
 
     只在**调用时**读取 env：模式切换必须即时改变 QC 规则版本，使旧 sidecar
     被 qc_state 判为 qc_stale；未知取值由 maybe_qc_sync 显式返回 ok=False。
+    legacy 三层路径仍可经显式 ``QC_IMAGE_MODE=legacy`` 选择（兼容路径，本轮不删）。
     """
-    return (os.getenv("QC_IMAGE_MODE", "legacy") or "legacy").strip().lower()
+    return (os.getenv("QC_IMAGE_MODE", "compare_v2") or "compare_v2").strip().lower()
 
 
 def current_qc_rule_version() -> str:
@@ -148,8 +151,9 @@ def current_qc_rule_version() -> str:
 
     Q05：非 legacy 模式追加 ``|mode:<mode>`` 模式标识（如 ``|mode:compare_v2``），
     使 legacy 写出的通过 sidecar 在切到 compare_v2 后按
-    ``frame_qc_rule_version_mismatch`` 判 qc_stale（反向同理）。
-    **legacy 输出与 bc24b15 基线逐字节一致**（Q04/Q05 硬约束）。
+    ``frame_qc_rule_version_mismatch`` 判 qc_stale（反向同理）。默认模式已切为
+    compare_v2，因此未设 ``QC_IMAGE_MODE`` 时默认指纹带 ``|mode:compare_v2``；
+    **显式 legacy 输出仍与 bc24b15 基线逐字节一致**（Q04/Q05 硬约束）。
     """
     sem = os.getenv("QC_SEMANTICS_CRITICAL", "0").strip()
     tol = os.getenv("QC_PERSON_TOLERANCE", "0").strip()

@@ -22,6 +22,18 @@ from pathlib import Path
 from dotenv import load_dotenv as _load_dotenv
 _load_dotenv(Path(__file__).resolve().parent.parent / ".env.content")
 
+# 题材/时代/风格词表集中在 shared/style_lexicon_data（WP5 去硬编码：本模块只引用
+# 数据表并做判定/拼接，不再把题材词条散落在业务函数里）。词表内容与旧内联常量
+# 逐字等价——切换题材/画风只改数据表，不改这里。
+from shared.style_lexicon_data import (  # noqa: E402
+    ERA_NON_HISTORICAL_STYLE_IDS,
+    ERA_PROP_CONSTRAINT_RULES,
+    NEGATED_OBJECT_REWRITE_RULES,
+    STYLE_HEAD_EXEMPT_STRINGS,
+    WATER_VEHICLE_OBJECT_WORDS,
+    joined_theme_negative,
+)
+
 # ===========================================================================
 # 一、风格入口
 # ===========================================================================
@@ -81,11 +93,9 @@ IMAGE_HALLUCINATION_LOCK_PROMPT_NO_LAYOUT_CN = "面部锁定，统一五官，�
 STYLE_NEUTRAL_NEGATIVE = "画面字幕、中文文字、水印"
 
 # 古代/古风题材专用负向词：只并进古风类预设（gufeng 等）的 negative，
-# 现代真人/现代题材预设不得使用。
-_ANCIENT_SETTING_NEGATIVE = (
-    "现代服装、现代建筑、现代楼房、水泥建筑、玻璃幕墙、电线杆、汽车、摩托车、"
-    "现代设施、西式建筑、机械齿轮"
-)
+# 现代真人/现代题材预设不得使用。词表在 shared.style_lexicon_data.THEME_LEXICONS，
+# 这里只做「题材 → Prompt 分隔符」的拼接（数据与判定分离）。
+_ANCIENT_SETTING_NEGATIVE = joined_theme_negative("ancient")
 
 # 与题材无关的画质类负向词：供 script 顶层 negative_prompt 元数据使用。
 _GLOBAL_QUALITY_NEGATIVE = "过曝高光、赛博荧光"
@@ -548,19 +558,51 @@ def ensure_prefix(prompt: str, prefix: str | None = None) -> str:
 # 图片生成严格约束（防止 AI 幻觉，2026-07-26）
 # ============================================================================
 
-# S24：否定具象物的正向改写——扩散模型对「篷/舟」名词强激活，常忽略「无」。
+# S24/WP5：否定具象物的正向改写——扩散模型对「篷/舟」名词强激活，常忽略「无」。
 # 正向 prompt 不出现「无篷」组合，直接描述敞口甲板结构；长词优先。
-_NEGATED_OBJECT_REWRITES = (
-    ("无篷舴艋舟", "敞口平甲板木质舴艋小舟"),
-    ("无篷小舟", "敞口平甲板小舟"),
-    ("无篷木船", "敞口平甲板木船"),
-    ("无篷小船", "敞口平甲板小船"),
-    ("无篷船", "敞口平甲板船"),
-    ("无船篷", "敞口无遮挡船"),
-    # 只改写带船/舟的“无顶棚”，裸“无顶棚院落/车辆”保持原样。
-    ("无顶棚船", "敞口无遮挡船"),
-    ("无顶棚舟", "敞口无遮挡舟"),
-)
+#
+# WP5（2026-12-10）去硬编码：规则表外置到 shared/style_lexicon_data
+# （`NEGATED_OBJECT_REWRITE_RULES`：模式/替换模板/适用条件），默认规则集合与
+# 旧内联 (old, new) 对逐条等价。这里只保留「适用条件名 → 判定函数」的通用
+# 分派表：新增/扩展规则只改数据模块，不在业务函数里写具体词特例。
+def _rewrite_object(match: re.Match) -> str:
+    """规则命中的具象物（命名组 object；字面量规则无组时返回空串）."""
+    return str(match.groupdict().get("object") or "")
+
+
+def _is_water_vehicle_object(obj: str) -> bool:
+    """命中对象是否为水上载具名词（裸「院落/车辆」不算，保持原样）."""
+    return bool(obj) and any(w in obj for w in WATER_VEHICLE_OBJECT_WORDS)
+
+
+#: 改写规则适用条件：条件名 → ``(prompt, match) -> bool``。
+#: 规则表里的 condition 必须在此登记；未登记的条件名直接报错（数据写错不静默）。
+_NEGATED_OBJECT_REWRITE_CONDITIONS = {
+    # 无附加条件：纯词汇归一化，命中即改写。
+    "any": lambda prompt, match: True,
+    # 仅限水上载具：避免把「无顶棚院落/无顶棚车辆」改写成船甲板描述。
+    "water_vehicle": lambda prompt, match: _is_water_vehicle_object(
+        _rewrite_object(match)),
+}
+
+
+def _apply_negated_object_rewrites(prompt: str) -> str:
+    """按外置规则表改写否定具象物（顺序敏感：先具体词、后通用词）."""
+    result = prompt
+    for rule in NEGATED_OBJECT_REWRITE_RULES:
+        condition = _NEGATED_OBJECT_REWRITE_CONDITIONS.get(rule.condition)
+        if condition is None:
+            raise ValueError(
+                f"未知的否定改写适用条件: {rule.condition!r}（规则 {rule.name!r}）")
+        _text = result
+
+        def _replace(match: re.Match, _cond=condition, _rule=rule, _src=_text) -> str:
+            if not _cond(_src, match):
+                return match.group(0)
+            return match.expand(_rule.replacement)
+
+        result = rule.pattern.sub(_replace, result)
+    return result
 
 
 def preprocess_prompt_for_image(prompt: str) -> str:
@@ -584,8 +626,7 @@ def preprocess_prompt_for_image(prompt: str) -> str:
     result = prompt
     for old, new in replacements.items():
         result = result.replace(old, new)
-    for old, new in _NEGATED_OBJECT_REWRITES:
-        result = result.replace(old, new)
+    result = _apply_negated_object_rewrites(result)
     return result
 
 
@@ -1715,18 +1756,14 @@ def add_image_strict_constraints(prompt: str, frame_type: str = "首帧",
         strict_constraints += (
             "【关键帧】这是动作进行中的画面，展示动作过程中的一个瞬间状态。"
         )
+    # 时代道具形制约束：规则表外置在 shared.style_lexicon_data
+    # （ERA_NON_HISTORICAL_STYLE_IDS / ERA_PROP_CONSTRAINT_RULES），这里只做
+    # 通用遍历——新增题材/道具规则只改数据表。
     _style_now = (os.environ.get("VIDEO_STYLE", "gufeng") or "gufeng").strip().lower()
-    if _style_now not in {"modern", "urban", "cyberpunk", "sci_fi", "scifi", "flat"}:
-        if any(w in prompt for w in ("钓竿", "鱼竿")):
-            strict_constraints += (
-                "【时代道具约束】钓竿必须为古代纯竹木长竿与细线，"
-                "严禁出现现代金属渔轮、纺车轮或碳素导环。"
-            )
-        if any(w in prompt for w in ("洞箫", "长箫", "箫")):
-            strict_constraints += (
-                "【乐器形制约束】箫必须为竖吹长洞箫（竖直持握吹奏），"
-                "不得画成横吹竹笛。"
-            )
+    if _style_now not in ERA_NON_HISTORICAL_STYLE_IDS:
+        for _trigger_terms, _constraint in ERA_PROP_CONSTRAINT_RULES:
+            if any(w in prompt for w in _trigger_terms):
+                strict_constraints += _constraint
 
     # 地点一致性锚定：只传转译后的视觉地貌特征（不直传专有中文地名标题词），
     # 防止扩散模型把专名当成书法标题写进天空（Stage 2 B4 实测教训）。
@@ -2215,8 +2252,9 @@ def mentions_person(text: str) -> bool:
         # 仍被误判有人）
         "可容2-3人", "可容3人", "可容4人", "可容5人", "可容2人", "可容1人",
         # 风格前缀：STYLE_PREFIX 固定头部「古风真人影视剧」——「真人」是风格词
-        # （live-action），子串「人影」曾把纯空镜误判有人（09-06 shot1/3/7）
-        "古风真人影视剧", "古风真人竖屏短视频", "真人影视剧", "真人影视",
+        # （live-action），子串「人影」曾把纯空镜误判有人（09-06 shot1/3/7）。
+        # 字符串表外置在 shared.style_lexicon_data.STYLE_HEAD_EXEMPT_STRINGS。
+        *STYLE_HEAD_EXEMPT_STRINGS,
     )
     stripped = text
     for neg in _NEGATIONS:

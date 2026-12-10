@@ -591,6 +591,8 @@ def test_opencode_qc_success_without_questions(monkeypatch, tmp_path):
     import shared.image_qc as image_qc
 
     monkeypatch.setenv("QC_PROVIDER", "opencode")
+    # 本组用例测 legacy 三层失败/成功语义；默认已切 compare_v2，显式钉 legacy。
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     monkeypatch.setattr(image_qc, "_opencode_vision_chat",
                         lambda path, prompt: _empty_verdict())
     monkeypatch.setattr(image_qc, "_detect_entities", lambda path: [])
@@ -608,6 +610,8 @@ def test_opencode_qc_general_failure_is_not_ok(monkeypatch, tmp_path, message):
     import shared.image_qc as image_qc
 
     monkeypatch.setenv("QC_PROVIDER", "opencode")
+    # legacy 三层失败语义专测：默认已切 compare_v2，显式钉 legacy。
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
 
     def boom(path, prompt):
         raise RuntimeError(f"opencode {message}")
@@ -624,6 +628,8 @@ def test_opencode_qc_detection_failure_is_not_ok(monkeypatch, tmp_path):
     import shared.image_qc as image_qc
 
     monkeypatch.setenv("QC_PROVIDER", "opencode")
+    # legacy 检测层失败语义专测：默认已切 compare_v2，显式钉 legacy。
+    monkeypatch.setenv("QC_IMAGE_MODE", "legacy")
     monkeypatch.setattr(image_qc, "_opencode_vision_chat",
                         lambda path, prompt: _empty_verdict())
 

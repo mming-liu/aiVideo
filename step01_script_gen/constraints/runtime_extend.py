@@ -42,6 +42,13 @@ if str(_PROJECT_ROOT) not in sys.path:
 from .base import Constraint
 from .types import RepairRecord, Severity, Violation
 
+# WP5（2026-12-10）去硬编码：帧率取 shared.media_contract 的单一事实源
+# （默认 24；由 RENDER_FPS 决定，与合并/动效同值），不再在本文件写 24.0。
+try:
+    from shared.media_contract import MERGE_FPS as _MERGE_FPS
+except Exception:  # pragma: no cover - 导入失败回退同值常量
+    _MERGE_FPS = 24
+
 # 08-23 用户规则常量从 timecode.py 单一事实源取（失败时回退同值常量）
 try:
     from step01_script_gen.timecode import (
@@ -55,8 +62,11 @@ except Exception:  # pragma: no cover - 导入失败回退
 _LAST_SHOT_MIN_SEC = 4.0    # 红果末镜下限（现仅作报告判据）
 
 
-def _align_frame_duration(raw: float, fps: float = 24.0) -> float:
-    """24fps 整数帧对齐 + ≤3 位小数. 失败时回退 round(2)."""
+def _align_frame_duration(raw: float, fps: float = float(_MERGE_FPS)) -> float:
+    """整数帧对齐（帧率 = shared.media_contract.MERGE_FPS，默认 24）+ ≤3 位小数.
+
+    失败时回退 round(2)。
+    """
     try:
         from step01_script_gen.timecode import _align_frame_duration as _afd
         return _afd(raw, fps)
@@ -165,12 +175,12 @@ class RuntimeExtendConstraint(Constraint):
             per_shot_cap = _asc()
         except Exception:
             per_shot_cap = min(_video_duration_cap(), _MAX_SHOT_SEC)
-        fps = 24.0
+        fps = float(_MERGE_FPS)
         if isinstance(ctx.script, dict):
             try:
-                fps = float(ctx.script.get("fps", 24) or 24)
+                fps = float(ctx.script.get("fps", _MERGE_FPS) or _MERGE_FPS)
             except (TypeError, ValueError):
-                fps = 24.0
+                fps = float(_MERGE_FPS)
 
         # 0) 单镜硬上限：**只报告，不夹取**（v6.83，二次审核发现 1）
         #
