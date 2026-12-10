@@ -54,6 +54,8 @@ import json
 import os
 from pathlib import Path
 
+from shared.style_lexicon_data import LIVE_ACTION_EXEMPT_SUBSTRINGS
+
 SCHEMA = "prompt_contradiction_lexicon.v1"
 OVERLAY_SCHEMA = "prompt_contradiction_lexicon.overlay.v1"
 VERSION = "2026-11-14.1"
@@ -78,9 +80,11 @@ DEFAULTS: dict = {
     "prohibition_terms": (
         "黑影", "人影", "倒影", "烟雾", "火星", "飞溅", "血迹",
     ),
-    #: 命中位置落在这些子串里不算「禁令命中」——`真人` 是风格前缀的组成部分
-    #: （「古风真人影视剧」跨词含「人影」），不是被禁的实体。
-    "prohibition_ignore_substrings": ("真人",),
+    #: 命中位置落在这些子串里不算「禁令命中」——`真人` 是真人基线画风前缀
+    #: （「古风真人影视剧」）的组成部分，跨词含「人影」等禁词片段，不是被禁
+    #: 的实体。WP5：与 `style_lexicon_data.LIVE_ACTION_EXEMPT_SUBSTRINGS` 同源
+    #: （唯一权威表），一致性由 tests/shared/test_wp5_style_lexicon_data.py 锁定。
+    "prohibition_ignore_substrings": LIVE_ACTION_EXEMPT_SUBSTRINGS,
     #: 禁令条款的起始标记与最大长度（超出即不解析，避免吃掉整段）。
     "prohibition_clause_marker": "禁止",
     "prohibition_clause_max_chars": 60,

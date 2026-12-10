@@ -152,6 +152,7 @@ def test_vehicle_profiles_are_complete_and_unique():
         "role", "kind_words", "surface_words", "scan_words", "on_label",
         "shore_label", "noun", "surface", "body_outline", "off_surface",
         "boarding", "clause_marker", "require_occupant",
+        "capacity_surface", "capacity_plane",
     }
     roles = [p["role"] for p in bridge._VEHICLE_SCOPE_PROFILES]
     assert roles == ["boat", "cart", "sedan"], "类别顺序固定（船类词表需保持历史触发等价）"
@@ -171,9 +172,8 @@ def test_vehicle_profiles_are_complete_and_unique():
 def test_clause_builder_has_no_hardcoded_boat_wording():
     """泛化后的**约束构造段**不再内联船措辞——措辞都在结构化模板常量里.
 
-    注：`_extract_char_layout` 里另有未在本工单范围内改动的「船上容量锚」
-    （S25 遗留、仅船戏生效），它不在 `_vehicle_scope_clause` 段内；本断言只锁
-    泛化后的约束构造函数本身，避免把范围外逻辑误算进来。
+    S25/WP5 续：船上容量锚也已并入同一模板口径（容量锚 + scope 子句共用
+    `_vehicle_profile`），`_vehicle_scope_clause` 与容量锚两段都不写死船措辞。
     """
     source = inspect.getsource(bridge._extract_char_layout)
     start = source.index("def _vehicle_scope_clause")
@@ -184,6 +184,51 @@ def test_clause_builder_has_no_hardcoded_boat_wording():
         assert literal not in clause_source, f"约束块仍写死船措辞: {literal}"
     assert "_vehicle_profile" in source
     assert "profile[\"on_label\"]" in clause_source
+
+
+# ---------------------------------------------------------------------------
+# 6) 容量锚同样按载具模板（S25/WP5 续）：船戏逐字等价，车/轿用各自口径
+# ---------------------------------------------------------------------------
+
+def test_capacity_anchor_boat_output_is_byte_identical_to_pre_wp5():
+    block = bridge._extract_char_layout(
+        _shot(("船板中央", "船板右侧", "远处岸上"),
+              ("盘膝坐在船板中央", "站在船板上撑伞", "牵牛缓行")),
+        _chars(), frame_kind="first_frame")
+    assert "⚠️ 船上角色甲、乙各自所在船的船板宽度至少为单人居坐宽度的2.5倍；" \
+           "不同船分别计算，不合并；按前后/并排实际站位留出落脚空档，不要求并排，" \
+           "也不强制同一甲板平面；各自鞋底/裙摆在本船船板内侧" in block
+
+
+def test_capacity_anchor_cart_uses_generic_vehicle_wording():
+    block = bridge._extract_char_layout(
+        _shot(("车板中央", "车板右侧", "远处道旁"),
+              ("坐在车板上", "站在车板上扶辕", "牵牛缓行"), location="官道",
+              ff_desc="甲坐在车板上，乙站在车板上扶辕。"),
+        _chars(), frame_kind="first_frame")
+    assert "⚠️ 车上角色甲、乙各自所在车的车板宽度至少为单人居坐宽度的2.5倍" in block
+    assert "不同车分别计算" in block
+    assert "各自鞋底/裙摆在本车车板内侧" in block
+    assert "船" not in block, "容量锚不得再写死船措辞"
+
+
+def test_capacity_anchor_sedan_uses_generic_vehicle_wording():
+    block = bridge._extract_char_layout(
+        _shot(("轿厢左侧", "轿厢右侧", "远处街口"),
+              ("坐在轿厢里", "跪坐在轿厢里", "牵牛缓行"), location="长街",
+              ff_desc="甲坐在轿厢里，乙跪坐在轿厢里。"),
+        _chars(), frame_kind="first_frame")
+    assert "⚠️ 轿中角色甲、乙各自所在轿的轿厢宽度至少为单人居坐宽度的2.5倍" in block
+    assert "不同轿分别计算" in block
+    assert "各自鞋底/裙摆在本轿轿厢内侧" in block
+    assert "船" not in block, "容量锚不得再写死船措辞"
+
+
+def test_capacity_anchor_no_boat_collector_residual():
+    """S25 遗留的船类收集器（`_boat_bound`）已并入 `_vehicle_bound`，不再残留."""
+    source = inspect.getsource(bridge._extract_char_layout)
+    for token in ("_boat_bound", "_boat_names"):
+        assert token not in source, f"船类收集器残留: {token}"
 
 
 @pytest.mark.parametrize("case", [

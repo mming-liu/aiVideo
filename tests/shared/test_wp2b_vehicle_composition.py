@@ -180,8 +180,8 @@ def _legacy_boat_shot() -> dict:
     """无 support.id 的旧脚本镜头（走 `_inject_object_size_anchor` 文本匹配路径）."""
     return {
         "index": 3,
-        "scene": "杨家别业水湾",
-        "location": "照月湾荷丛水面",
+        "scene": "湖畔庄园水湾",
+        "location": "荷丛水面",
         "prompt": "[中景] 夜色湖面，一叶小舟，角色甲坐在船板",
         "ff_desc": "夜色湖面，一叶小舟船头，角色甲坐在船板",
         "frame_layouts": {"ff": [_frame_entry(position="船头", pose="盘膝坐着",

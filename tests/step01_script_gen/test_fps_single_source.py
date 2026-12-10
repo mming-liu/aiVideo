@@ -13,8 +13,9 @@
 4. RENDER_FPS 环境变量能真实贯通到 Step01 默认值（不再是第二份 24）。
 
 白名单口径：`orchestrator/scoring.py` 与 `orchestrator/regen.py` 的 fps 兜底
-不在本工单允许修改的文件清单内（另行处理）；这里按**文件:次数上限**挂账，
-新增任何别的文件/超过上限都判失败。
+原按**文件:次数上限**挂账（WP5 收尾工单 2026-12-10 已清零：两处
+`script.get("fps", 24)` / `fps or 24` 均改读 ``MERGE_FPS``），白名单随之下调为空——
+新增任何文件/任何裸值都判失败。
 """
 from __future__ import annotations
 
@@ -42,10 +43,8 @@ _IN_SCOPE_FILES = (
 )
 
 #: 范围外历史裸 24 帧率 —— 文件相对路径 → 允许出现次数（只降不增）。
-_OUT_OF_SCOPE_ALLOWLIST = {
-    "step01_script_gen/orchestrator/scoring.py": 1,
-    "step01_script_gen/orchestrator/regen.py": 2,
-}
+#: WP5 收尾（2026-12-10）已把 scoring.py(1)/regen.py(2) 清零，白名单降为空。
+_OUT_OF_SCOPE_ALLOWLIST: dict = {}
 
 
 def _is_fps_numeric(node) -> bool:

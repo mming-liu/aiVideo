@@ -1723,7 +1723,10 @@ def _extract_kf_position(text: str, char_id: str) -> str:
 #:   clause_marker    幂等标记（块内已有同类约束时不再重复注入）；
 #:   require_occupant 是否要求本帧确有「承载面上角色」才允许注入（车/轿等需要，
 #:                    避免「远处有车」但无人上车时写出错误的载具外约束；船类保持
-#:                    历史行为：水中角色也能在没有船上角色时触发约束）。
+#:                    历史行为：水中角色也能在没有船上角色时触发约束）；
+#:   capacity_surface 容量锚的承载面名词（「…宽度至少为单人居坐宽度的2.5倍」与
+#:                    「鞋底/裙摆在本…内侧」用；S25/WP5 起容量锚同样按类别模板）；
+#:   capacity_plane   容量锚「不强制同一…平面」的措辞名词。
 _VEHICLE_SCOPE_PROFILES = (
     {
         "role": "boat",
@@ -1739,6 +1742,10 @@ _VEHICLE_SCOPE_PROFILES = (
         "boarding": "不得被拉上船或改到水面",
         "clause_marker": "各自落在本船",
         "require_occupant": False,
+        # S25/WP5 容量锚口径：承载面（宽度锚）与"同一平面"措辞按类别模板给出，
+        # 船戏输出与历史船上容量锚逐字等价。
+        "capacity_surface": "船板",
+        "capacity_plane": "甲板",
     },
     {
         "role": "cart",
@@ -1754,6 +1761,8 @@ _VEHICLE_SCOPE_PROFILES = (
         "boarding": "不得被拉上车或改到载具外",
         "clause_marker": "各自落在本车",
         "require_occupant": True,
+        "capacity_surface": "车板",
+        "capacity_plane": "车厢",
     },
     {
         "role": "sedan",
@@ -1769,6 +1778,8 @@ _VEHICLE_SCOPE_PROFILES = (
         "boarding": "不得被拉入轿中或改到载具外",
         "clause_marker": "各自落在本轿",
         "require_occupant": True,
+        "capacity_surface": "轿厢",
+        "capacity_plane": "轿厢",
     },
 )
 
@@ -1906,11 +1917,9 @@ def _extract_char_layout(
         # v6.63：船上容量锚——不依赖 scene_objects/location 是否带「船」字。
         # frame spec 已写明谁在船板/船头/船尾；同船 ≥2 人时，船宽必须按
         # 实际人数和坐/站姿态锚定，否则图片模型会把船画小，站者被挤到船外。
-        _BOAT_SURFACE_WORDS = ("船板", "甲板", "船舱", "舱内", "船头", "船尾", "船舷", "船侧")
+        # S25/WP5 起容量锚与承载面约束统一走 `_VEHICLE_SCOPE_PROFILES` 模板，
+        # 本处只按通用载具承载面收集在载具上的角色。
         _BOAT_WATER_WORDS = ("水面", "水中", "水下", "半身", "潜")
-        _boat_bound: list[dict] = []
-        # WP5：通用载具承载面（船/车/轿…）角色收集；与 _boat_bound 并行，
-        # 只在「无显式 support 合同」的兼容分支里用于生成通用载具约束。
         _vehicle_bound: list[dict] = []
         # v6.61：spec 模式下建立 per-frame 站位表（name → spec item），
         # 优先级高于 char_layout 与 scan 提取——spec 是该帧自己的出镜表，
@@ -1998,9 +2007,6 @@ def _extract_char_layout(
                 seg += "（体型与画面其他人物相当，透视正常，非巨人）"
             parts.append(seg)
             _boat_probe = f"{pose} {pos}"
-            if (any(w in _boat_probe for w in _BOAT_SURFACE_WORDS)
-                    and not any(w in _boat_probe for w in _BOAT_WATER_WORDS)):
-                _boat_bound.append({"name": ident, "pose": pose, "position": pos})
             if (any(w in _boat_probe for w in _VEHICLE_SURFACE_WORDS)
                     and not any(w in _boat_probe for w in _BOAT_WATER_WORDS)):
                 _vehicle_bound.append({"name": ident, "pose": pose, "position": pos})
@@ -2024,9 +2030,6 @@ def _extract_char_layout(
                 _seg += f"（目光看向{_gaze}）"
             parts.append(_seg)
             _extra_probe = f"{_pose} {_pos}"
-            if (any(w in _extra_probe for w in _BOAT_SURFACE_WORDS)
-                    and not any(w in _extra_probe for w in _BOAT_WATER_WORDS)):
-                _boat_bound.append({"name": _name, "pose": _pose, "position": _pos})
             if (any(w in _extra_probe for w in _VEHICLE_SURFACE_WORDS)
                     and not any(w in _extra_probe for w in _BOAT_WATER_WORDS)):
                 _vehicle_bound.append({"name": _name, "pose": _pose, "position": _pos})
@@ -2053,9 +2056,8 @@ def _extract_char_layout(
 
         # S25：船上约束只绑定本帧 spec 明确在船上的角色，不再用“所有角色/
         # 其余角色”概括；容量也不从人数直接推“并排”或“同一甲板平面”。
-        _boat_names = [str(x.get("name") or "").strip()
-                       for x in _boat_bound if str(x.get("name") or "").strip()]
-        _boat_names = list(dict.fromkeys(_boat_names))
+        # （S25/WP5：容量锚与承载面名单统一取自 `_vehicle_bound` + 本帧载具模板，
+        # 不再单设船类收集器。）
 
         # WP5（2026-12-10）去硬编码：载具不只有船。按**本帧证据**选载具模板：
         #   1) 本帧角色 position/pose 里的承载面词（最贴近本帧事实）；
@@ -2109,12 +2111,19 @@ def _extract_char_layout(
         _vehicle_names = (_vehicle_names_for(_vehicle_profile)
                           if _vehicle_profile is not None else [])
 
-        if not _support_rows and _boat_names and "各自所在船" not in block:
-            # 不按人数推“同船/并排”：多船、前后排列、不同甲板都合法。
-            block += (f"。⚠️ 船上角色{'、'.join(_boat_names)}各自所在船的船板宽度"
-                      "至少为单人居坐宽度的2.5倍；不同船分别计算，不合并；"
+        # S25/WP5：容量锚按**本帧载具模板**生成，不再写死船措辞（船戏输出与
+        # 历史船上容量锚逐字等价）。不按人数推"同船/并排"：多船、前后排列、
+        # 不同甲板都合法。
+        if (not _support_rows and _vehicle_profile is not None and _vehicle_names
+                and f"各自所在{_vehicle_profile['noun']}" not in block):
+            _cap = _vehicle_profile
+            block += (f"。⚠️ {_cap['on_label']}{'、'.join(_vehicle_names)}"
+                      f"各自所在{_cap['noun']}的{_cap['capacity_surface']}宽度"
+                      "至少为单人居坐宽度的2.5倍；"
+                      f"不同{_cap['noun']}分别计算，不合并；"
                       "按前后/并排实际站位留出落脚空档，不要求并排，"
-                      "也不强制同一甲板平面；各自鞋底/裙摆在本船船板内侧")
+                      f"也不强制同一{_cap['capacity_plane']}平面；"
+                      f"各自鞋底/裙摆在本{_cap['noun']}{_cap['capacity_surface']}内侧")
 
         # 威胁源朝向兜底：有威胁源而 scan 无朝向表达 → 追加描述句
         # v6.61：spec 模式下「威胁源在 onstage」= spec 判定该帧可见，scan 含

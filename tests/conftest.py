@@ -47,6 +47,13 @@ for _k, _v in (
         # Phase B WS1：语速倍率单源（shared.config.tts_speech_rate）。现场值会改变
         # timecode 估时与台词容量断言；测试固定中性 1.0，变体用例自行 setenv。
         ("DASHSCOPE_TTS_RATE", "1.0"),
+        # 生图预算门禁默认显式关（0）。开发机 `.env.content` 的
+        # STEP02A_IMAGE_BUDGET_TOTAL=10 会经 load_dotenv 泄进测试：任何走真实
+        # svc.generate 的用例（如 test_s27_boat_composition）都会拿到 limit=10，
+        # 再叠加 `.pytest_tmp` 默认章目录下历史测试写花的账本（used=10）直接
+        # fail-closed「已用 10/10」（2026-12-10 实测）。预算行为类测试一律
+        # 自带 setenv/delenv，不受此钉住影响；需要门禁的用例自行 setenv。
+        ("STEP02A_IMAGE_BUDGET_TOTAL", "0"),
 ):
     os.environ[_k] = _v
 

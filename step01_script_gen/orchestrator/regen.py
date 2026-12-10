@@ -1069,7 +1069,9 @@ def _scoped_split_one(shot: dict, novel_text: str, *, cap: float, fps: float,
         # 子镜时长由**内容需求**派生（不照抄模型给的 duration）：容器必须装得下内容。
         # 对齐到整数帧，下限 3.5s（非末镜口径）。
         from step01_script_gen.timecode import max_kf_t_sec as _max_kf
-        _fps = float(fps or 24)
+        from shared.media_contract import MERGE_FPS as _MERGE_FPS
+        # WP5：帧率兜底统一读 media_contract.MERGE_FPS（不再裸写 24）。
+        _fps = float(fps or _MERGE_FPS)
         out = []
         for k, sub in enumerate(subs):
             if base is not None:
@@ -1147,7 +1149,9 @@ def generate_shot_design_result(novel_text: str, plan, *, script: dict, issues: 
     if not over:
         return {"ok": True, "changed": False, "replacements": [], "problems": [], "calls": 0}
     cap = _shot_cap()
-    fps = script.get("fps", 24)
+    from shared.media_contract import MERGE_FPS as _MERGE_FPS
+    # WP5：帧率兜底统一读 media_contract.MERGE_FPS（不再裸写 24）。
+    fps = script.get("fps") or _MERGE_FPS
     shots = script.get("shots") or []
     replacements, problems = [], []
     done = 0

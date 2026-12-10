@@ -98,15 +98,17 @@ def _active_style_head() -> str:
 
 
 def _photo_style_allowed() -> bool:
-    """当前画风是否本来就允许真人实拍质感（gufeng=古风真人影视剧）.
+    """当前画风是否本来就允许真人实拍质感（真人基线画风见 style_lexicon_data）.
 
     非真人画风（anime/ghibli/watercolor 等）出现「照片级真人皮肤/五官/摄影光影」
     属于画风漂移：Step02a 必须拦，否则下游视频模型可能按真人审核拒收（第 1 集
-    shot 9 ff 实证）。只有 gufeng 预设以真人影视剧为基线，不做该硬门。
+    shot 9 ff 实证）。只有真人基线画风（gufeng=古风真人影视剧）不做该硬门。
+    WP5：判据统一读 `style_lexicon_data.LIVE_ACTION_STYLE_IDS`，不再写死 id。
     """
     try:
         from shared.style_prefix import style_profile
-        return style_profile().name == "gufeng"
+        from shared.style_lexicon_data import LIVE_ACTION_STYLE_IDS
+        return style_profile().name in LIVE_ACTION_STYLE_IDS
     except Exception:
         # 取不到画风时按「非真人」保守处理，避免漏拦；文案明确不误伤 gufeng。
         return False

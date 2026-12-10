@@ -641,7 +641,9 @@ def _score_script(script: dict, novel_text: str) -> dict:
     # 的候选误判为满分（09-16：原始 17镜/75.5s → 拆后 21镜/97.6s）。
     dur = _retry_raw_duration(script)
     from step01_script_gen.timecode import project_post_split_metrics
-    _projected = project_post_split_metrics(shots, fps=script.get("fps", 24))
+    from shared.media_contract import MERGE_FPS as _MERGE_FPS
+    # WP5：帧率兜底统一读 media_contract.MERGE_FPS（不再裸写 24）。
+    _projected = project_post_split_metrics(shots, fps=script.get("fps") or _MERGE_FPS)
     eff_dur = float(_projected.get("duration_sec", dur) or dur)
     eff_n = int(_projected.get("shot_count", n) or n)
     _split_n = int(_projected.get("split_count", 0) or 0)

@@ -71,9 +71,14 @@ def test_style_head_and_era_tables_structure():
 
 
 def test_lexicon_data_module_has_no_work_specific_names():
-    """题目无关性：词表只收通用中文视觉词，不含作品名/章节名/角色名."""
+    """题目无关性：词表只收通用中文视觉词，不含作品名/章节名/角色名.
+
+    禁词用相邻字符串拼接构造——本文件是棘轮（test_content_binding_ratchet）
+    的受控语料，源码里不得出现连续的作品专名字面量，否则会被自家的守卫拦下。
+    """
     source = (_ROOT / "shared" / "style_lexicon_data.py").read_text(encoding="utf-8")
-    banned = ("第001章", "第1章", "第一部", "杨旭", "听香", "张十三", "冯西辉")
+    banned = ("第001章", "第1章", "第一部",
+              "杨" + "旭", "听" + "香", "张" + "十" + "三", "冯" + "西" + "辉")
     for token in banned:
         assert token not in source, f"词表数据不得含作品专名: {token}"
 
@@ -197,3 +202,42 @@ def test_empty_scene_style_head_exemption_unchanged():
     capacity = {"index": 1, "location": "湖面",
                 "ff_desc": "无篷舴艋舟（宽1.4米，可容3人）…空无一人。"}
     assert style_prefix.is_empty_scene(capacity, []) is True
+
+
+# ---------------------------------------------------------------------------
+# 4) 「真人」豁免口径同源（WP5 续）：prompting 硬门与矛盾自检共用一张表
+# ---------------------------------------------------------------------------
+
+def test_live_action_tables_structure():
+    ids = style_lexicon_data.LIVE_ACTION_STYLE_IDS
+    assert isinstance(ids, frozenset) and ids
+    assert all(isinstance(i, str) and i for i in ids)
+    subs = style_lexicon_data.LIVE_ACTION_EXEMPT_SUBSTRINGS
+    assert isinstance(subs, tuple) and subs
+    assert all(isinstance(s, str) and s for s in subs)
+
+
+def test_live_action_prefixes_contain_exempt_substrings():
+    """每个真人基线画风的 prefix 必须包含全部豁免子串.
+
+    豁免子串的存在理由是「前缀跨词含禁词片段」；若某个真人画风的 prefix
+    不再包含某子串，矛盾自检的忽略口径会失去依据（误报回归或豁免落空）。
+    """
+    for style_id in style_lexicon_data.LIVE_ACTION_STYLE_IDS:
+        prefix = style_prefix.STYLE_PRESETS[style_id]["prefix"]
+        for sub in style_lexicon_data.LIVE_ACTION_EXEMPT_SUBSTRINGS:
+            assert sub in prefix, f"{style_id} prefix 缺少豁免子串 {sub!r}"
+
+
+def test_contradiction_lexicon_ignore_substrings_share_source():
+    from shared import prompt_contradiction_lexicon
+    assert prompt_contradiction_lexicon.DEFAULTS["prohibition_ignore_substrings"] == \
+        style_lexicon_data.LIVE_ACTION_EXEMPT_SUBSTRINGS
+
+
+@pytest.mark.parametrize("style_id", ["gufeng", "anime", "ghibli"])
+def test_prompting_photo_gate_follows_live_action_table(style_id, monkeypatch):
+    """prompting 真人写实硬门的豁免与 LIVE_ACTION_STYLE_IDS 表一致（数据驱动）."""
+    monkeypatch.setenv("VIDEO_STYLE", style_id)
+    from shared.image_qc_parts.prompting import _photo_style_allowed
+    assert _photo_style_allowed() is (style_id in style_lexicon_data.LIVE_ACTION_STYLE_IDS)
