@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WP5：13 段桩片的**真实合并**（ffmpeg 真合成，零模型调用）.
+"""WP5：正式稿全部桩片的**真实合并**（ffmpeg 真合成，零模型调用）.
 
 走生产入口：step04_merge.timeline.MergeTimeline -> backends.ffmpeg.render
 （内部 validate -> compile_graph -> ffmpeg），产出 1440x2560、约 75–77s（按当前
@@ -62,13 +62,15 @@ def _clip(path: Path, frames: int, color: str) -> None:
          "-preset", "ultrafast", "-c:a", "aac", str(path)],
         check=True)
 
-def test_thirteen_clips_render_to_final_mp4(tmp_path):
+def test_formal_clips_render_to_final_mp4(tmp_path):
     from step04_merge.backends.ffmpeg import render
     from step04_merge.timeline import ClipEntry, MergeTimeline
 
     script = _formal_script()
     shots = [s for s in script.get("shots") or [] if isinstance(s, dict)]
-    assert len(shots) == 13
+    # 内容无关性（2026-12-10 复核，U6-FIN 同口径）：正式稿镜头数随轮次合法演进，
+    # 不写死数量；管道不变量是「逐镜产出 ClipEntry 并合成」，数量由当前稿决定。
+    assert shots, "正式稿没有任何镜头"
 
     # 逐镜取整会产生累计误差（13 镜可差 3-4 帧，渲染端直接判时长偏离）；
     # 用最大余数法把总帧数钉到 round(总时长*fps)，误差分摊到余数最大的镜。
@@ -101,7 +103,7 @@ def test_thirteen_clips_render_to_final_mp4(tmp_path):
         script_revision=str(script.get("script_revision") or "rev"),
         width=WIDTH, height=HEIGHT, fps=FPS,
         clips=tuple(clips),
-        boundary_transitions=(),   # 13 段全部硬切（无转场）
+        boundary_transitions=(),   # 全部硬切（无转场）
     )
     # 量化口径：total_duration_sec == 逐镜 duration_sec（frames/fps）之和
     # （R6 新稿 76.75s；不再写死具体时长，防正式稿修订后测试失真）

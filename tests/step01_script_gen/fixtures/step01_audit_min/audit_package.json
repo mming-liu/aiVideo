@@ -10,7 +10,7 @@
   "quality_report": "tests/step01_script_gen/fixtures/step01_audit_min/quality.json",
   "quality_sha256": "f36f82ab2482363bf317848ffe04cf655cc5ca3d0c5c340fb9583d97768ee126",
   "quality_status": "PASS",
-  "revision": "d82b24c31fa11b24fcd50f16d8ea62af814bb8f54c97c1f68f872939f90ef172",
+  "revision": "491c880de81cd630634d434e49daf67a260c0824c1875d83ea1873ebc9f6caec",
   "shot_count": 12
  },
  "effective_config": {
@@ -34,7 +34,7 @@
   "status": "fixture"
  },
  "audit_contract": {
-  "rule_source_fingerprint": "92a4a89ea196f9ad",
+  "rule_source_fingerprint": "19d6c385d7740bca",
   "audit_prompt_version": "47ccfa79efd5",
   "duration_band": {
    "min": 60,

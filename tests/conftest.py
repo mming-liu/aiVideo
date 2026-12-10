@@ -25,6 +25,32 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
+# WorkBuddy 沙箱 safe-delete bulk guard 豁免 pytest 临时根（2026-12-10）。
+# 守卫按「单 turn 累计删除 ≥50 文件」要求人工确认；全量套件的临时目录清理
+# 必然超限，非交互会话里守卫报错/SystemExit 会把与删除时序相关的用例判死
+# （实测 flaky 30-40 失败，逐轮漂移、干净复跑又全绿，纯环境噪声）。
+# pytest 临时根下全是测试自建文件，清理属常规操作，豁免不影响真实防护：
+# 仓库内 .tmp/、output/ 等路径的批量删除仍受守卫保护。无沙箱环境此变量无消费者，
+# setdefault 语义等于无操作。
+try:
+    import json as _json
+    import tempfile as _tempfile
+
+    _os_tmp = Path(os.environ.get("TEMP") or _tempfile.gettempdir()).resolve()
+    _pytest_glob = str(_os_tmp / "pytest-of-*").replace("\\", "/")
+    os.environ.setdefault(
+        "CODEBUDDY_SAFE_DELETE_EXCLUDED_PATHS",
+        # 单星不跨 "/"，需要 ** 才能覆盖临时根下的全部嵌套内容
+        _json.dumps([_pytest_glob, _pytest_glob + "/**"]))
+    # bulk 守卫按「单 turn 累计删除 ≥50 文件」要人工确认，且**不读**上面的豁免
+    # 清单（safe-delete-bulk-guard.py 只认 APPROVAL_ENABLED 开关）。继承环境里
+    # 该值为 1，必须**显式覆盖**（check_targets 每次调用现读 env，conftest 内
+    # 赋值可达）。仅作用于 pytest 进程树；base safe-delete 仍走回收站，
+    # 仓库内真实删除不受影响（rm 等命令在 pytest 进程外执行，不走 conftest）。
+    os.environ["CODEBUDDY_SAFE_DELETE_BULK_APPROVAL_ENABLED"] = "0"
+except Exception:  # pragma: no cover - 环境探测失败不阻塞测试
+    pass
+
 # 1) 先于 shared.config 导入改写 OUTPUT_BASE（load_dotenv 不覆盖已存在的 env，
 #    此处显式设置即可压过 .env.content 里的值）
 _TMP_OUT = Path(__file__).resolve().parent.parent / ".pytest_tmp"

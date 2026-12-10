@@ -45,7 +45,7 @@ SCHEMA = "prompt_contradiction_pack.v1"
 FAMILIES = {"weapon", "prohibition", "duplicate", "punctuation", "stage"}
 
 #: {packs 路径: JSON 规范化文本 sha256[:16]}——受控夹具只读。
-FROZEN = "7e640cbf4c198c82"
+FROZEN = "8aa7ae2291274f26"
 
 
 def _dump(obj) -> str:
@@ -95,9 +95,15 @@ def _cases():
 
 @pytest.mark.parametrize("pack_id,case_id", _cases(),
                          ids=["%s::%s" % (p, c) for p, c in _cases()])
-def test_case_matches_expected_families(pack_id, case_id):
+def test_case_matches_expected_families(pack_id, case_id, monkeypatch):
     pack = load_packs()[pack_id]
     case = next(c for c in pack["cases"] if c["id"] == case_id)
+    # 画风相关豁免（3a6b410 起按 style_profile 动态生效）：用例可显式声明
+    # `style` 上下文；不声明则按代码默认（gufeng）。不钉住的话，开发机
+    # `.env.content` 的 VIDEO_STYLE 会泄漏进用例（2026-12-10 实测 anime 泄漏）。
+    monkeypatch.delenv("VIDEO_STYLE", raising=False)
+    if case.get("style"):
+        monkeypatch.setenv("VIDEO_STYLE", str(case["style"]))
     got = kinds(find_contradictions(case["prompt"]))
     assert got == sorted(case["expect"]), (
         "%s::%s（%s）\n预期 %s\n实际 %s\nprompt=%s"

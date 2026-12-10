@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WP4：Step 02b 的**零调用介质演练**——按正式稿时长生成 13 段桩视频.
+"""WP4：Step 02b 的**零调用介质演练**——按正式稿时长逐镜生成桩视频.
 
 外部依赖声明：本用例读取当前正式章节的 script_result.json（测试素材，不是
 产品前提）。文件不存在时明确 skip，并说明缺哪份输入；不自动找"最新产物"。
@@ -69,10 +69,12 @@ def _make_clip(path: Path, seconds: float, color: str) -> None:
         check=True)
 
 
-def test_thirteen_stub_clips_match_formal_durations(tmp_path):
+def test_formal_stub_clips_match_formal_durations(tmp_path):
     script = _formal_script()
     shots = [s for s in script.get("shots") or [] if isinstance(s, dict)]
-    assert len(shots) == 13, "正式稿应为 13 镜，实际 %d" % len(shots)
+    # 内容无关性（2026-12-10 复核，U6-FIN 同口径）：正式稿镜头数随轮次合法演进，
+    # 不写死数量；逐镜时长断言与总量区间兜底已覆盖整体崩坏。
+    assert shots, "正式稿没有任何镜头"
 
     expected = []
     for shot in shots:

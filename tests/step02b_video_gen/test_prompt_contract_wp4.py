@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WP4/WP3：路径契约 + 13 镜提示词/参考/QC 装配的映射证据（零调用）.
+"""WP4/WP3：路径契约 + 正式稿逐镜提示词/参考/QC 装配的映射证据（零调用）.
 
 外部输入：正式稿（仓库 output/ 下唯一章节），缺失则 skip。
 """
@@ -38,7 +38,7 @@ def test_step02b_write_path_equals_merge_read_path():
     assert str(merged) == str(written)
 
 
-def test_thirteen_shots_have_prompts_refs_and_qc(monkeypatch):
+def test_formal_shots_have_prompts_refs_and_qc(monkeypatch):
     """逐镜核对：帧 prompt 可组装、参考图选择可执行、QC prompt 可生成."""
     from shared.image_qc import build_qc_prompt
     from shared.vimax_bridge import (_collect_scene_asset_refs,
@@ -47,7 +47,8 @@ def test_thirteen_shots_have_prompts_refs_and_qc(monkeypatch):
     script = _formal_script()
     shots = [s for s in script.get("shots") or [] if isinstance(s, dict)]
     chars = script.get("characters") or []
-    assert len(shots) == 13
+    # 内容无关性（2026-12-10 复核，U6-FIN 同口径）：镜头数随正式稿演进，不写死。
+    assert shots, "正式稿没有任何镜头"
 
     for shot in shots:
         idx = shot["index"]

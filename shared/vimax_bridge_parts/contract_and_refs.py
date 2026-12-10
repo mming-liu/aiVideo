@@ -1449,6 +1449,10 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
                 "构图约束：优先保持人-物真实比例，物体首尾自然延伸出 9:16 画框之外，"
                 "服从镜头透视与行进方向，不强行压缩塞全或拧横"
             )
+        # 幂等判重必须在括号剥离**之前**：剥离正则会把子句自带的「（1.7米基准）」
+        # 一并剥掉，再入时判重失效导致子句重复追加（2026-12-10 m04 实测）。
+        if all(c in text for c in clauses):
+            return text
         text = re.sub(r"[（(][^（）()]*\d+(?:\.\d+)?米[^（）()]*[）)]", "", text)
         addition = "。".join(c for c in clauses if c not in text)
         return f"{text}。{addition}" if addition else text
@@ -1467,6 +1471,10 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
             clause = _size_clause(name, obj)
             if not clause:
                 continue
+            # 幂等判重先于剥离（同 bound 路径）：剥离正则会剥掉子句自带的
+            # 「（1.7米基准）」括号，再入判重失效导致重复追加。
+            if clause in text:
+                return text
             # v6.52：剥离 desc 内嵌的 LLM 尺寸残留，尺寸一律以注入的 scene_objects 为准
             text = re.sub(r"[（(][^（）()]*\d+(?:\.\d+)?米[^（）()]*[）)]", "", text)
             if clause not in text:

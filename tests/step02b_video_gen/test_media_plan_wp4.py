@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""WP4 剩余承诺：13 镜的 **video_media_plan** 绑定核对（零调用）.
+"""WP4 剩余承诺：正式稿逐镜 **video_media_plan** 绑定核对（零调用）.
 
 逐镜核对：介质策略、首尾帧绑定路径、时长与运动提示是否进入计划。
 外部输入：正式稿（WP4_FORMAL_SCRIPT 或仓库 output/ 下唯一章节）。
@@ -36,7 +36,9 @@ def test_media_plan_binds_frames_for_every_shot(tmp_path):
 
     script = _formal_script()
     shots = [s for s in script.get("shots") or [] if isinstance(s, dict)]
-    assert len(shots) == 13
+    # 内容无关性（2026-12-10 复核，U6-FIN 同口径）：正式稿镜头数随轮次合法演进，
+    # 不写死数量；不变量是「逐镜介质计划绑定真实存在的帧」，数量由当前稿决定。
+    assert shots, "正式稿没有任何镜头"
 
     for shot in shots:
         idx = int(shot["index"])
