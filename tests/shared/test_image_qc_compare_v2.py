@@ -496,8 +496,8 @@ def test_current_qc_rule_version_mode_segment_follows_default(monkeypatch):
 
     monkeypatch.delenv("QC_IMAGE_MODE", raising=False)
     default_fp = iq.current_qc_rule_version()
-    assert default_fp == base + "|mode:compare_v2"
-    # 默认与显式 compare_v2 必须等价（默认切换不得改变 compare_v2 指纹语义）
+    assert default_fp == base + "|review:vehicle_scope_v2|mode:compare_v2"
+    # 默认与显式 compare_v2 必须等价。
     monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
     assert iq.current_qc_rule_version() == default_fp
 
@@ -536,7 +536,7 @@ def test_mode_switch_invalidates_sidecar_both_ways(tmp_path, monkeypatch):
 
     base = _legacy_base_fingerprint()
     default_fp = iq.current_qc_rule_version()
-    assert default_fp == base + "|mode:compare_v2"
+    assert default_fp == base + "|review:vehicle_scope_v2|mode:compare_v2"
     assert iq.qc_image_mode() == "compare_v2"
 
     # 显式 legacy：指纹恢复基线公式（Q04/Q05 硬约束），写出的通过 sidecar 有效
@@ -569,6 +569,57 @@ def test_mode_switch_invalidates_sidecar_both_ways(tmp_path, monkeypatch):
     assert iq.current_qc_rule_version() == legacy_fp
     assert iq.qc_state(frame, expected_frame=meta_legacy)["status"] == "qc_passed"
     assert iq.qc_state(frame, expected_frame=meta_cmp)["status"] == "qc_stale"
+
+
+def test_previous_compare_verdict_requires_recheck_without_replacing_image(tmp_path, monkeypatch):
+    monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
+    monkeypatch.setattr(iq, "QC_ENABLED", True)
+    frame = _frame(tmp_path)
+    current = iq.build_qc_frame_meta(_shot(), "first_frame", _chars(), frame_path=frame)
+    old = {**current, "qc_rule_version": _legacy_base_fingerprint() + "|mode:compare_v2"}
+    iq.write_sidecar(frame, iq.QcResult(has_hallucination=False, issues=[], ok=True),
+                     frame_meta=old)
+    before = frame.read_bytes()
+    state = iq.qc_state(frame, expected_frame=current)
+    assert (state["status"], state["reason"]) == ("qc_stale", "frame_qc_rule_version_mismatch")
+    assert iq.should_run_qc(frame, expected_frame=current)
+    assert frame.read_bytes() == before
+
+
+def test_rule_recheck_skips_changed_contract_and_does_not_delete_rejected_image(tmp_path, monkeypatch):
+    from step02a_frame_gen.verify_acceptance import recheck_failed_qc
+
+    monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
+    monkeypatch.setattr(iq, "QC_ENABLED", True)
+    chars = _chars()
+    original = _shot()
+    work = tmp_path / "work"
+    frames = {}
+    shots = []
+    for idx in (1, 2):
+        shot = {**original, "index": idx}
+        frames[idx] = _frame(work, index=idx)
+        frame = frames[idx]
+        iq.write_frame_request_snapshot(frame, shot=shot, frame_kind="first_frame",
+                                        prompt="固定说明")
+        meta = iq.build_qc_frame_meta(shot, "first_frame", chars, frame_path=frame)
+        old = {**meta, "qc_rule_version": _legacy_base_fingerprint() + "|mode:compare_v2"}
+        iq.write_sidecar(frame, iq.QcResult(has_hallucination=False, issues=[], ok=True),
+                         frame_meta=old)
+        shots.append({**shot, "ff_desc": "构图已改为中景"} if idx == 2 else shot)
+    script = tmp_path / "script_result.json"
+    script.write_text(json.dumps({"shots": shots, "characters": chars}), encoding="utf-8")
+    calls = []
+    monkeypatch.setattr(iq, "maybe_qc_sync", lambda path, *a, **k:
+                        calls.append(Path(path)) or iq.QcResult(True, [], ok=True))
+    monkeypatch.setattr("shared.vimax_bridge._emit_stage4_ledger", lambda *a, **k: None)
+    before = frames[1].read_bytes()
+    report = recheck_failed_qc(script, work, shots={1, 2}, frames={"ff"}, rules_only=True)
+    assert report["image_posts"] == 0
+    assert calls == [frames[1]]
+    assert report["counts"]["qc_rejected"] == 1
+    assert report["counts"]["skipped"] == 1
+    assert frames[1].read_bytes() == before
 
 
 # ============================================================================

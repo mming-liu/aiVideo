@@ -401,10 +401,23 @@ def test_vehicle_hull_out_of_frame_is_exempt_from_edge_crop():
     payload = _pass_payload()
     payload["subject_edge_crop"] = {
         "pass": False, "reason": "船体沿长轴自然延伸出画框", "crop_subject": "vehicle_hull"}
-    res = _parse(payload, ctx=_review_ctx())
+    ctx = frame_review_context({**_shot(), "prompt": "[中景] 船边"}, "first_frame",
+                               _CHARS, None, _spatial_context())
+    res = _parse(payload, ctx=ctx)
     assert res.ok is True
     assert res.has_hallucination is False
     assert all(i.category != "subject_edge_crop" for i in res.issues)
+
+
+def test_wide_vehicle_hull_crop_is_not_exempt():
+    payload = _pass_payload()
+    payload["subject_edge_crop"] = {
+        "pass": False, "reason": "整船远景中船体被画框切掉", "crop_subject": "vehicle_hull"}
+    ctx = frame_review_context({**_shot(), "shot_scale": "wide"}, "first_frame",
+                               _CHARS, None, _spatial_context())
+    res = _parse(payload, ctx=ctx)
+    assert res.ok and res.has_hallucination
+    assert ("subject_edge_crop", "critical") in _categories(res)
 
 
 def test_person_edge_crop_stays_critical():

@@ -231,6 +231,27 @@ def test_voice_carrier_text_mismatch_is_visual_risk():
     assert [t["field_path"] for t in issue.repair_targets] == ["narration_segment"]
 
 
+def test_voice_fact_cannot_be_delivered_by_visual_description_or_subtitles():
+    plan = _plan(["桥已经修好。｜承载：B1/台词1"],
+                 ["节拍：甲开口｜载体：台词1"], ["桥已经修好"])
+    shot = _shot(1, plan_refs={"beats": [1], "lines": [1]},
+                 ff_desc="桥已经修好。", subtitle="桥已经修好。")
+    hits, failed = _collect({"chapter_outline": plan, "shots": [shot]})
+    assert not failed
+    assert [issue.code for issue in hits] == ["required_fact_carrier_mismatch"]
+
+
+def test_voice_fact_requires_actual_windows_when_speech_contract_is_declared():
+    from tests.step01_script_gen.test_speech_execution_gate import make_script
+
+    script = make_script()
+    assert _collect(script) == ([], False)
+    script["shots"][0]["speech"]["windows"] = []
+    hits, failed = _collect(script)
+    assert not failed
+    assert [issue.code for issue in hits] == ["required_fact_carrier_mismatch"]
+
+
 # ---------------------------------------------------------------------------
 # 4) 旧稿 / 契约未声明 → 0（legacy 兼容）
 # ---------------------------------------------------------------------------

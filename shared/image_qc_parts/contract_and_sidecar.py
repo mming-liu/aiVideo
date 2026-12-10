@@ -127,6 +127,9 @@ def read_sidecar(frame_path: str | Path) -> dict | None:
 
 QC_CONTRACT_VERSION = 3
 QC_PROMPT_VERSION = "2026-11-27.f2"
+# compare_v2 新增了载具、承载面和串物检查。旧 compare_v2 PASS 不能替代这些检查；
+# legacy 协议没有变化，不能连带使它的 sidecar 过期。
+COMPARE_QC_PROTOCOL = "vehicle_scope_v2"
 REQUEST_SNAPSHOT_SCHEMA = 1
 
 #: 图片 QC 模式（Q05）：`compare_v2` = **默认**单次多图并排对比路径；
@@ -160,6 +163,8 @@ def current_qc_rule_version() -> str:
     wc = "1" if facade.QC_WRITE_CRITICAL else "0"
     base = f"c{QC_CONTRACT_VERSION}|p:{facade.QC_PROMPT_VERSION}|sem:{sem}|tol:{tol}|wc:{wc}"
     mode = qc_image_mode()
+    if mode == "compare_v2":
+        return f"{base}|review:{COMPARE_QC_PROTOCOL}|mode:{mode}"
     return base if mode == "legacy" else f"{base}|mode:{mode}"
 
 

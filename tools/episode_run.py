@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import stat
@@ -230,10 +231,34 @@ def build_compat_env(compat_root: Path, *, chapter: int, book: int, book_name: s
     env.pop(_paths.EPISODE_DIR_ENV, None)
     env.pop("STEP01_EPISODE", None)
     env.pop("STEP01_EPISODE_OUTLINE_FILE", None)
+    env.pop("STEP01_PRIOR_EPISODE_DIR", None)  # 下游从权威集目录解析前驱，不能继承别的 run 的显式路径
     env.pop("STEP01_LOG_PATH", None)
     env.pop("STEP01_RUN_ID", None)
     env["EPISODE_SPLIT_ENABLED"] = "0"
     return env
+
+
+def _committed_duration_env(episode_dir: Path) -> dict[str, str]:
+    """在子进程导入配置前恢复本集已提交的时长口径，不能用整章默认值覆盖。"""
+    manifest_path = episode_dir / "step01_commit.json"
+    with manifest_path.open(encoding="utf-8-sig") as stream:
+        manifest = json.load(stream)
+    if not isinstance(manifest, dict) or manifest.get("status") != "COMMITTED":
+        raise RuntimeError(f"分集未正式提交: {manifest_path}")
+    if "duration_band" not in manifest:
+        # 旧清单由下游继续按历史兼容口径验证。
+        return {}
+    band = manifest["duration_band"]
+    field_names = ("min", "target_min", "target_max", "max")
+    values = [band.get(field) for field in field_names] if isinstance(band, dict) else []
+    if (len(values) != len(field_names)
+            or any(type(v) not in (int, float) or not math.isfinite(v) or v <= 0
+                   for v in values)
+            or values != sorted(values)):
+        raise RuntimeError(f"分集正式清单 duration_band 非法: {manifest_path}")
+    flags = ("DURATION_MIN_SEC", "DURATION_TARGET_MIN_SEC",
+             "DURATION_TARGET_MAX_SEC", "DURATION_MAX_SEC")
+    return dict(zip(flags, (str(v) for v in values)))
 
 
 def _scope_cli_args(chapter: int, book: int, book_name: str) -> list[str]:
@@ -267,6 +292,7 @@ def run_episode_pipeline(
     """为单集挂载兼容视图，并顺序运行 ``step02a -> step02b -> step03 -> step04``."""
     exp_id = _sanitize_experiment_id(experiment_id)
     py = python_exe or sys.executable
+    duration_env = _committed_duration_env(auth_episode_dir)
     compat = prepare_episode_compat_root(
         episode_index,
         chapter=chapter,
@@ -276,6 +302,7 @@ def run_episode_pipeline(
     compat_root = compat["compat_root"]
     compat_ch = compat["compat_chapter"]
     env = build_compat_env(compat_root, chapter=chapter, book=book, book_name=book_name)
+    env.update(duration_env)
     scope_flags = _scope_cli_args(chapter, book, book_name)
 
     stages: list[tuple[str, list[str]]] = []

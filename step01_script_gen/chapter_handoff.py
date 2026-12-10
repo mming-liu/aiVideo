@@ -45,6 +45,28 @@ INJURY_STATE_MARKERS = (
     "血迹", "血污", "淤青", "淤血", "红肿", "肿胀", "骨折", "断骨", "灼伤", "烫伤",
     "中毒", "包扎", "绷带", "夹板", "残疾", "伤残", "昏迷", "虚弱", "气喘",
 )
+_INJURY_SITE = (
+    r"(?:[左右双两](?:手臂|前臂|上臂|小腿|大腿|肩|臂|手|腿|足|脚|膝|腕|肘|眼|耳)"
+    r"|额头|面颊|胸口|心口|腹部|背部)"
+)
+_INJURY_SITE_RE = re.compile(_INJURY_SITE)
+_INJURY_RESET_RE = re.compile(
+    rf"(?P<site>{_INJURY_SITE})(?:上)?(?:仍|依旧|完全)?"
+    r"(?:完好(?:无伤)?|没有(?:任何)?伤(?:口|痕)?|毫无伤(?:口|痕)?|无伤(?:口|痕)?)"
+)
+_ENTRY_ELAPSED_RE = re.compile(r"(?:数|几|[一二三四五六七八九十百]+|\d+)(?:天|日|周|个月|年)(?:之)?后")
+
+
+def _injury_sites(states) -> set[str]:
+    sites = set()
+    for state in states:
+        for match in _INJURY_SITE_RE.finditer(str(state)):
+            part = match.group().replace("手臂", "臂")
+            if part.startswith(("双", "两")):
+                sites.update(("左" + part[1:], "右" + part[1:]))
+            else:
+                sites.add(part)
+    return sites
 #: 载具类别标记（与 quality_issues.S1_VEHICLE_CATEGORY_MARKERS 同口径 + 筏/辇）：
 #: 只匹配结构化 `scene_objects[*].category` / `frame_layouts[*].support`，
 #: 不按作品/角色/载具命名硬编码。
@@ -568,8 +590,7 @@ def extract_persistent_states(script: dict) -> dict:
     for name in sorted(last_seen):
         obs = last_seen[name]
         states = [str(s).strip() for s in (obs["entry"].get("states") or []) if str(s).strip()]
-        hits = [state for state in states
-                if any(marker in state for marker in INJURY_STATE_MARKERS)]
+        hits = [state for state in states if _affirmed(state, INJURY_STATE_MARKERS)]
         if hits:
             injuries.append({
                 "character": name,
@@ -930,6 +951,36 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
                     "已失落道具 %s 出现在开篇首帧持有列表（%s）" % (prop, e.get("name")),
                     shot_id=first_id, frame_id="ff",
                     repair_targets=_entry_targets(_i, "props")))
+    # 只核首帧明确推翻的既有伤势，不把伤势没有被重复描写当成痊愈。
+    # 仅开篇已建立的时空切换/恢复可解释改变，不能借用后续动作或尾帧的事件。
+    opening_text = "；".join(str(first.get(k) or "") for k in ("context_bridge", "ff_desc"))
+    opening_jump = (any(m in opening_text for m in TIME_JUMP_MARKERS + FLASHBACK_MARKERS
+                        if m not in ("与此同时", "同一时间", "另一处", "转场"))
+                    or bool(_ENTRY_ELAPSED_RE.search(opening_text)))
+    persistent = handoff.get("persistent_states")
+    if isinstance(persistent, dict) and not opening_jump:
+        by_name = {row.get("character"): row.get("states") or []
+                   for row in persistent.get("injuries") or [] if isinstance(row, dict)}
+        for i, entry in enumerate(ff):
+            name = str(entry.get("name") or "")
+            if not name or name not in by_name or entry.get("on_screen") is False:
+                continue
+            sites = _injury_sites(s for s in by_name[name] if _affirmed(str(s), INJURY_STATE_MARKERS))
+            rows = [str(state) for state in entry.get("states") or []]
+            rows.extend(c[len(name):].lstrip("的：: ")
+                        for c in ff_clauses if c.startswith(name)
+                        and _INJURY_RESET_RE.match(c[len(name):].lstrip("的：: ")))
+            evidence = "；".join(rows)
+            reset = _injury_sites(m.group("site") for row in rows for m in _INJURY_RESET_RE.finditer(row)
+                                  if not _negated_at(row, m.start()))
+            if not sites & reset or _affirmed(evidence, ("已痊愈", "伤已愈合", "伤口已愈合")):
+                continue
+            problems.append(_issue(
+                "persistent_injury_reset", "hard",
+                "开篇首帧把 %s 上一章已确立的伤势（%s）写成完好，且未交代恢复或跳时"
+                % (name, "、".join(sorted(sites & reset))),
+                shot_id=first_id, frame_id="ff",
+                repair_targets=_entry_targets(i, "states")))
     tail = (handoff.get("scene_tail") or {}).get("location") or ""
     tail_conflict = (handoff.get("scene_tail") or {}).get("location_conflict") or []
     here = str(first.get("location") or first.get("scene") or "")
@@ -1013,24 +1064,24 @@ def _expected_chapter_index_for_explicit_prior(prior: Path, chapter_dir, handoff
 
 def _resolve_prior_chapter_handoff_dir(prev_base: Path) -> Path:
     """解析前章的实际交接目录：未拆分读 ``chapter_NNN``，已拆分读终集 ``chapter_NNN/ep_0N``."""
-    if (prev_base / HANDOFF_FILENAME).is_file():
-        return prev_base
     ep_plan_path = prev_base / "episode_plan.json"
     if ep_plan_path.is_file():
-        try:
-            data = json.loads(ep_plan_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError, TypeError):
-            data = None
-        if isinstance(data, dict):
-            ep_count = data.get("episode_count")
-            if isinstance(ep_count, int) and not isinstance(ep_count, bool) and ep_count >= 1:
-                return prev_base / ("ep_%02d" % ep_count)
+        data = _read_json_dict(ep_plan_path)
+        ep_count = data.get("episode_count")
+        if type(ep_count) is not int or ep_count < 1:
+            raise PriorHandoffMissingError(
+                "前章分集计划不可读或集数非法；不能回退到旧整章交接",
+                status="mismatch", prior_dir=str(prev_base))
+        # 单集计划仍写在章根；多集正式来源是终集，即使根目录残留旧稿。
+        if ep_count > 1:
+            return prev_base / ("ep_%02d" % ep_count)
     return prev_base
 
 
 def prior_chapter_dir(chapter_dir) -> "Path | None":
     """同一部分内的前一集/前一章目录；第 1 章第 1 集（或无章号/集号）返回 None."""
-    p = Path(chapter_dir)
+    # episode_run 的兼容视图把 chapter_NNN 链接到权威 ep_NN。
+    p = Path(chapter_dir).resolve()
     ep = episode_index_of(p)
     if ep is not None:
         if ep >= 2:
@@ -1045,6 +1096,22 @@ def prior_chapter_dir(chapter_dir) -> "Path | None":
         return None
     prev_base = p.parent / ("chapter_%03d" % (n - 1))
     return _resolve_prior_chapter_handoff_dir(prev_base)
+
+
+def resolve_prior_handoff_dir(chapter_dir) -> "Path | None":
+    """对正式章/集，显式路径只能确认前驱，不得改写前驱身份。"""
+    current = Path(chapter_dir).resolve()
+    expected = prior_chapter_dir(current)
+    explicit = os.getenv(PRIOR_EPISODE_DIR_ENV, "").strip()
+    if not explicit:
+        return expected
+    supplied = Path(explicit).resolve()
+    if (chapter_index_of(current) is not None or episode_index_of(current) is not None) \
+            and supplied != expected:
+        raise PriorHandoffMissingError(
+            f"显式交接目录 {supplied} 不是当前章/集的直接前驱（应为 {expected}）",
+            status="mismatch", prior_dir=str(supplied))
+    return supplied
 
 
 FORMAL_COMMIT_FILENAME = "step01_commit.json"
@@ -1081,15 +1148,13 @@ def load_prior_handoff(chapter_dir) -> dict:
     · missing：交接缺失或不可读（fail-closed）；
     · mismatch：交接存在但不属于前一章/前集（章号错、修订号与前章正式提交不符等，fail-closed）。
     """
-    explicit = os.getenv(PRIOR_EPISODE_DIR_ENV, "").strip()
-    if explicit:
-        prior = Path(explicit)
-        expected_index = None
-    else:
-        prior = prior_chapter_dir(chapter_dir)
-        if prior is None:
-            return {"status": "first_chapter", "handoff": None, "prior_dir": None, "reason": ""}
-        expected_index = None
+    try:
+        prior = resolve_prior_handoff_dir(chapter_dir)
+    except PriorHandoffMissingError as exc:
+        return {"status": exc.status, "handoff": None, "prior_dir": exc.prior_dir,
+                "reason": str(exc)}
+    if prior is None:
+        return {"status": "first_chapter", "handoff": None, "prior_dir": None, "reason": ""}
     path = prior / HANDOFF_FILENAME
     try:
         handoff = json.loads(path.read_text(encoding="utf-8"))
@@ -1097,8 +1162,7 @@ def load_prior_handoff(chapter_dir) -> dict:
         return {"status": "missing", "handoff": None, "prior_dir": str(prior), "reason": ""}
     if not handoff_schema_supported(handoff):
         return {"status": "missing", "handoff": None, "prior_dir": str(prior), "reason": ""}
-    if expected_index is None:
-        expected_index = _expected_chapter_index_for_explicit_prior(prior, chapter_dir, handoff)
+    expected_index = _expected_chapter_index_for_explicit_prior(prior, chapter_dir, handoff)
     problem = _prior_identity_problem(handoff, prior, expected_index)
     if not problem:
         prior_ep = episode_index_of(prior)
@@ -1175,6 +1239,7 @@ def ensure_prior_handoff_ready(chapter_dir, *, novel_chapter: "int | None" = Non
     if _allow_missing_prior():
         return {"status": "bypassed", "handoff": None, "prior_dir": None,
                 "reason": "%s=1" % ALLOW_MISSING_PRIOR_ENV}
+    chapter_dir = Path(chapter_dir).resolve()
     explicit = os.getenv(PRIOR_EPISODE_DIR_ENV, "").strip()
     ch_idx = chapter_index_of(chapter_dir)
     ep_idx = episode_index_of(chapter_dir)
@@ -1190,7 +1255,7 @@ def ensure_prior_handoff_ready(chapter_dir, *, novel_chapter: "int | None" = Non
         return {"status": "first_chapter", "handoff": None, "prior_dir": None, "reason": ""}
     info = load_prior_handoff(chapter_dir)
     status = info.get("status")
-    if status == "missing":
+    if status in ("missing", "first_chapter"):
         raise PriorHandoffMissingError(
             "前章/前集交接状态缺失或不可读（%s/%s）：第 0 秒前置终止，不发起规划或生成"
             "（离线测试可设 %s=1 显式绕过）"
@@ -1219,7 +1284,10 @@ def handoff_has_facts(handoff) -> bool:
     """交接是否携带需要约束后续规划的事实（角色、失落道具或章末地点）。"""
     if not isinstance(handoff, dict):
         return False
+    persistent = handoff.get("persistent_states") or {}
     return bool(handoff.get("characters") or handoff.get("lost_props")
+                or (isinstance(persistent, dict) and any(
+                    persistent.get(k) for k in ("injuries", "vehicles", "prop_owners")))
                 or (handoff.get("scene_tail") or {}).get("location"))
 
 
@@ -1242,6 +1310,22 @@ def handoff_prompt_block(handoff: dict) -> str:
     lost = handoff.get("lost_props") or []
     if lost:
         lines.append("- 前章已失落、不得无故复现的道具：%s" % "、".join(lost))
+    persistent = handoff.get("persistent_states")
+    if isinstance(persistent, dict):
+        for row in persistent.get("injuries") or []:
+            if isinstance(row, dict) and row.get("character") and row.get("states"):
+                lines.append("- 伤势（无恢复依据不得重置）：%s，%s" % (
+                    row["character"], "、".join(str(s) for s in row["states"])))
+        for row in persistent.get("vehicles") or []:
+            if isinstance(row, dict) and row.get("holder"):
+                detail = "，".join(str(row[k]) for k in ("kind", "surface", "destination") if row.get(k))
+                if detail:
+                    lines.append(f"- 载具最后观测：{row['holder']}，{detail}")
+        ownership = persistent.get("prop_owners")
+        if isinstance(ownership, dict):
+            for row in ownership.get("owners") or []:
+                if isinstance(row, dict) and row.get("owner") and row.get("prop") and row["prop"] not in lost:
+                    lines.append(f"- 道具最后观测：{row['prop']} 由 {row['owner']} 持有")
     tail = (handoff.get("scene_tail") or {}).get("location")
     if tail:
         lines.append("- 章末场景：%s" % tail)

@@ -953,18 +953,6 @@ def _handoff_scope_name_problem(chapter_dir) -> "tuple[str, str]":
     return "", ""
 
 
-def _resolve_prior_handoff_dir(chapter_dir) -> "Path | None":
-    """解析上一集/上一章的交接目录（复用 chapter_handoff.prior_chapter_dir 的唯一口径）."""
-    explicit = os.getenv("STEP01_PRIOR_EPISODE_DIR", "").strip()
-    if explicit:
-        return Path(explicit)
-    try:
-        from step01_script_gen.chapter_handoff import prior_chapter_dir
-    except Exception:                                  # noqa: BLE001 - 无 step01 层时不做推断
-        return None
-    return prior_chapter_dir(Path(chapter_dir))
-
-
 def _expected_scope_of(prior: Path) -> "tuple[int | None, str | None]":
     """(上一集所在章号, 上一集集号)；章级交接集号为 None。"""
     try:
@@ -1014,15 +1002,15 @@ def check_stale_prior_handoff(chapter_dir, manifest: "dict | None" = None) -> "d
     返回值兼容既有调用方：非 None 时一定含 `message`；`stale_prior_handoff` 之外的新
     blocking code 也带 `prior_handoff_revision` / `latest_prior_handoff_revision`。
     """
-    ch = Path(chapter_dir)
+    from step01_script_gen.chapter_handoff import (
+        PriorHandoffMissingError, resolve_prior_handoff_dir,
+    )
+    ch = Path(chapter_dir).resolve()
     parse_code, parse_problem = _handoff_scope_name_problem(ch)
     if parse_problem:
         return _handoff_blocking_report(
             parse_code, parse_problem, prior_dir=None,
             prior_handoff_revision="", latest_prior_handoff_revision="")
-    prior = _resolve_prior_handoff_dir(ch)
-    if prior is None:
-        return None
     if manifest is None:
         manifest = _read_json_safe(ch / "step01_commit.json")
     if not isinstance(manifest, dict) or not manifest:
@@ -1030,6 +1018,17 @@ def check_stale_prior_handoff(chapter_dir, manifest: "dict | None" = None) -> "d
     consumed_rev = str(manifest.get("prior_handoff_revision") or "").strip()
     if not consumed_rev:
         return None
+
+    try:
+        prior = resolve_prior_handoff_dir(ch)
+    except PriorHandoffMissingError as exc:
+        return _handoff_blocking_report(
+            "handoff_prior_identity_mismatch", str(exc), prior_dir=exc.prior_dir,
+            prior_handoff_revision=consumed_rev, latest_prior_handoff_revision="")
+    if prior is None:
+        return _handoff_blocking_report(
+            "handoff_prior_unresolved", "清单记录了前驱交接，但无法从权威章/集定位前驱",
+            prior_dir=None, prior_handoff_revision=consumed_rev, latest_prior_handoff_revision="")
 
     handoff_path = prior / CHAPTER_HANDOFF_FILENAME
     if not handoff_path.is_file():

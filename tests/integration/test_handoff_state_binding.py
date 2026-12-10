@@ -396,3 +396,56 @@ def test_episode_level_handoff_chain_binds_current_episode_positive(tmp_path):
     assert blocked is not None
     assert blocked["code"] == "handoff_binding_rule_fingerprint_mismatch"
     assert blocked["severity"] == "hard" and blocked["blocking"] is True
+
+
+def test_split_compat_path_checks_actual_predecessor(tmp_path, monkeypatch):
+    from tools.episode_run import _create_dir_link
+
+    part, ep2 = _install_split_episodes(tmp_path)
+    ep1 = ep2.parent / "ep_01"
+    ep3 = ep2.parent / "ep_03"
+    _write_consumer_commit(ep3, "rev-ep1")
+    compat = tmp_path / "compat" / "chapter_001"
+    _create_dir_link(compat, ep3)
+    assert check_stale_prior_handoff(compat)["code"] == "stale_prior_handoff"
+    monkeypatch.setenv(ch.PRIOR_EPISODE_DIR_ENV, str(ep1))
+    assert check_stale_prior_handoff(compat)["code"] == "handoff_prior_identity_mismatch"
+    with pytest.raises(ch.PriorHandoffMissingError, match="不是当前章/集的直接前驱"):
+        ch.ensure_prior_handoff_ready(ep3, novel_chapter=1)
+    monkeypatch.setenv(ch.PRIOR_EPISODE_DIR_ENV, str(ep2))
+    _write_consumer_commit(ep3, "rev-ep2")
+    assert check_stale_prior_handoff(compat) is None
+
+    monkeypatch.delenv(ch.PRIOR_EPISODE_DIR_ENV)
+    _install_formal_chapter(tmp_path, chapter=1, revision="old-unsplit")
+    consumer = part / "chapter_002" / "ep_01"
+    assert ch.ensure_prior_handoff_ready(consumer, novel_chapter=2)["prior_dir"] == str(ep2)
+    _write(ep2.parent / "episode_plan.json", {"episode_count": False})
+    with pytest.raises(ch.PriorHandoffMissingError, match="分集计划不可读或集数非法"):
+        ch.ensure_prior_handoff_ready(consumer, novel_chapter=2)
+
+
+def test_entry_checks_same_limb_but_does_not_infer_healing_from_omission():
+    handoff = _export(_structured_script())
+    assert "左臂伤口" in ch.handoff_prompt_block(handoff)
+    assert "载具最后观测" in ch.handoff_prompt_block(handoff)
+    assert "道具最后观测" in ch.handoff_prompt_block(handoff)
+    script = _consumer_script("河心")
+    first = script["shots"][0]
+    first["frame_layouts"]["ff"] = [_entry("角色甲", states=["右臂完好无伤"])]
+    assert ch.check_entry_detailed(handoff, script) == []
+    first["frame_layouts"]["ff"][0]["states"] = ["左臂完好无伤"]
+    first["lf_desc"] = "数日后，左臂伤口已愈合"
+    issues = ch.check_entry_detailed(handoff, script)
+    issue, = issues
+    assert issue["code"] == "persistent_injury_reset"
+    assert issue["frame_id"] == "ff" and issue["severity"] == "hard"
+    assert {"shot_id": 1, "field_path": "frame_layouts.ff.0.states"} in issue["repair_targets"]
+    first["frame_layouts"]["ff"][0]["states"] = ["双臂无伤"]
+    assert ch.check_entry_detailed(handoff, script)[0]["code"] == "persistent_injury_reset"
+    first["context_bridge"] = "数日后"
+    assert ch.check_entry_detailed(handoff, script) == []
+    first["context_bridge"] = "与此同时"
+    script_prior = _structured_script()
+    script_prior["shots"][0]["frame_layouts"]["lf"][0]["states"] = ["左臂没有伤口"]
+    assert ch.check_entry_detailed(_export(script_prior), script) == []

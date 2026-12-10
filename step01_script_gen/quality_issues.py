@@ -2318,8 +2318,6 @@ _FC_NARRATION = "narration"
 _FC_CARD = "screen_card"
 #: 「这一镜画面到底拍什么」的自由文本——载体文本一致性判据的取数面
 _FC_VISUAL_TEXT_FIELDS = ("ff_desc", "lf_desc", "motion_desc", "prompt", "content")
-#: 本镜**播出正文**（Step03 按它合成、Step04 按它出字幕）——声音承载的同一份口径
-_FC_VOICE_TEXT_FIELDS = ("narration_segment", "subtitle")
 #: 修复授权面：只点名该镜**真实存在**的字段（`validate_repair_targets` 判死路径）
 _FC_VISUAL_REPAIR_FIELDS = ("motion_desc", "prompt", "ff_desc", "lf_desc")
 _FC_VOICE_REPAIR_FIELDS = ("narration_segment", "subtitle")
@@ -2405,11 +2403,12 @@ def _fc_from_view(plan: dict, n_facts: int):
             beat_of_voice.setdefault(str(voice.get("uid")), i)
     card_beat: dict = {}
     card_index: dict = {}
+    card_text: dict = {}
     for i, card in enumerate(view.get("screen_cards") or [], 1):
-        if isinstance(card, dict) and str(card.get("uid") or ""):
-            card_beat[str(card.get("uid"))] = beat_index.get(
-                str(card.get("beat_uid") or ""))
-            card_index[str(card.get("uid"))] = i
+        if isinstance(card, dict) and (uid := pc.ref_uid(card)):
+            card_beat[uid] = beat_index.get(str(card.get("beat_uid") or ""))
+            card_index[uid] = i
+            card_text[uid] = str(card.get("text") or "")
     by_uid: dict = {}
     for binding in view.get("fact_bindings") or []:
         if not isinstance(binding, dict):
@@ -2443,7 +2442,7 @@ def _fc_from_view(plan: dict, n_facts: int):
                 beat = card_beat.get(uid)
                 index = card_index.get(uid)
                 carriers.append(_fc_carrier_item(
-                    kind, uid, beat=beat, index=index,
+                    kind, uid, beat=beat, index=index, text=card_text.get(uid, ""),
                     label=("B%d/卡片%d" % (beat, index or 0)) if beat else uid))
         by_uid[str(binding.get("fact_uid") or "")] = carriers
     return [by_uid.get(str(f.get("uid") or ""), []) for f in frozen]
@@ -2524,7 +2523,7 @@ def _fc_carrier_shots(carrier: dict, refs_rows: list, voice_texts: dict) -> list
     交付判据由强到弱，全部是**既有声明/既有保真键**：
     - 画面 / 文字卡：承载节拍被该镜 `plan_refs.beats` 声明；
     - 声音：`plan_refs.lines` 声明该台词编号，或承载它的节拍被声明，或**播出正文**
-      已由该镜 `narration_segment`/`subtitle` 按既有保真键承载
+      已由该镜 `narration_segment` 按既有保真键承载
       （`_speech_text_carried`：逐字包含 / `voice_text_key` 两级，无相似度）。
     """
     kind = str(carrier.get("kind") or "")
@@ -2541,25 +2540,47 @@ def _fc_carrier_shots(carrier: dict, refs_rows: list, voice_texts: dict) -> list
                 text = voice_texts.get((_FC_DIALOGUE, index), "")
                 if text:
                     hit = _speech_text_carried(
-                        text, (str(shot.get("narration_segment") or ""),
-                               str(shot.get("subtitle") or "")))
+                        text, (str(shot.get("narration_segment") or ""),))
         elif kind == _FC_NARRATION:
             hit = bool(beat) and beat in beats
             if not hit and index:
                 text = voice_texts.get((_FC_NARRATION, index), "")
                 if text:
                     hit = _speech_text_carried(
-                        text, (str(shot.get("narration_segment") or ""),
-                               str(shot.get("subtitle") or "")))
+                        text, (str(shot.get("narration_segment") or ""),))
         if hit:
             out.append(shot)
     return out
 
 
-def _fc_shot_text(shot: dict) -> str:
-    """交付文本：本镜画面自由文本 + 播出正文（事实词在**任意**一处有映射即可）."""
-    return "".join(str(shot.get(field) or "")
-                   for field in _FC_VISUAL_TEXT_FIELDS + _FC_VOICE_TEXT_FIELDS)
+def _fc_carrier_text(carrier: dict, shots: list, voice_texts: dict,
+                     speech_windows: "dict | None") -> str:
+    """只从声明的载体取证；画面、字幕和别的声音不能代替这条声音。"""
+    kind, index = carrier["kind"], carrier.get("index")
+    if kind == _FC_VISUAL:
+        return "；".join(str(s.get(field) or "") for s in shots
+                         for field in _FC_VISUAL_TEXT_FIELDS)
+    if kind == _FC_CARD:
+        return str(carrier.get("text") or "") if shots else ""
+    if kind not in (_FC_DIALOGUE, _FC_NARRATION) or not index:
+        return ""
+    planned = voice_texts.get((kind, index), "")
+    if speech_windows is None:
+        # 旧旁白由 Step03 按计划生成、按声明承载节拍挂载，不必写在镜内对白字段。
+        if kind == _FC_NARRATION:
+            return planned if shots else ""
+        return planned if planned and any(_speech_text_carried(
+            planned, (str(s.get("narration_segment") or ""),)) for s in shots) else ""
+    ref = ("D" if kind == _FC_DIALOGUE else "N") + str(index)
+    slices = []
+    for s in shots:
+        segment = str(s.get("narration_segment") or "")
+        for window in speech_windows.get(s.get("index"), {}).get("windows") or []:
+            part = str(window.get("text") or "")
+            if (window.get("voice_ref") == ref and part
+                    and (kind == _FC_NARRATION or _speech_text_carried(part, (segment,)))):
+                slices.append((window["text_span"][0], part))
+    return "".join(part for _, part in sorted(set(slices)))
 
 
 def _fc_fact_units(fact: str) -> list:
@@ -2654,10 +2675,9 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
        由某镜承载。整稿无 `plan_refs`（旧稿）或计划整体无承载机制（旧计划）→ `[]`，
        与事件履约契约「整稿未声明 = 无可核 ≠ 被破坏」同口径；某条事实单独缺承载声明
        是计划层 `carrier_fact_missing` 的契约缺口，质量门不重复报。
-    2. **载体文本一致性（visual_risk `required_fact_carrier_mismatch`）**：引用存在时，
-       事实的主张/原文证据分句必须能在交付镜头的画面自由文本或播出正文里找到**至少
-       一处**关键词映射（`shares_terms` ≥2 个不同二字要素，既有口径）；零映射才报，
-       不设模糊相似度阈值。文字卡内容由计划直接渲染，不做本项文本核对。
+    2. **载体文本一致性（visual_risk `required_fact_carrier_mismatch`）**：只在所声明
+       的载体中找事实要素。声明发声契约时取对应声音的实际窗口文本；画面、字幕和其他
+       声音不替代台词。仍使用既有 `shares_terms`，文字卡由计划直接渲染。
     3. 旧稿（无 plan / 无 required_facts）→ `[]`。
 
     检测器自身异常 = 该章没有被检测（`collect_structured_issues` 记 `CHECK_FAILED`）。
@@ -2680,6 +2700,14 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
     if bindings is None:
         return []
     voice_texts = _fc_voice_texts(plan)
+    speech_windows = None
+    if any(c.get("kind") in (_FC_DIALOGUE, _FC_NARRATION)
+           for carriers in bindings for c in carriers):
+        from shared.speech_execution import STATUS_LEGACY, resolve_speech_execution
+
+        speech = resolve_speech_execution(script, plan=plan)
+        if speech["status"] != STATUS_LEGACY:
+            speech_windows = speech["shots"]
     fact_uids = _fc_fact_uids(plan, len(facts))
     issues: list[Issue] = []
     for pos, fact in enumerate(facts):
@@ -2718,15 +2746,12 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
                 related_shot_ids=([shot_id] if shot_id is not None else []),
                 repair_targets=targets, repairable=bool(targets)))
             continue
-        blob = "".join(_fc_shot_text(shot) for shot in delivered)
-        if not blob.strip():
-            continue
-        judged = mapped = 0
-        for unit in _fc_fact_units(fact):
-            judged += 1
-            if shares_terms(unit, blob, 2):
-                mapped += 1
-        if judged and not mapped:
+        carrier_texts = [_fc_carrier_text(c, hits, voice_texts, speech_windows)
+                         for c, hits in per_carrier if hits]
+        fact_units = _fc_fact_units(fact)
+        if not any(text.strip() for text in carrier_texts) or (
+                fact_units and not any(shares_terms(unit, text, 2)
+                                       for text in carrier_texts for unit in fact_units)):
             kinds = {str(c.get("kind") or "") for c in carriers}
             primary = next((s for s in delivered if s.get("index") is not None),
                            delivered[0])
@@ -2738,14 +2763,13 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
                 code="required_fact_carrier_mismatch", severity="visual_risk",
                 message=(
                     f"必达信息 F{pos + 1}（{claim[:26]}…）声明由 {labels} 承载，"
-                    f"但交付镜头 {shot_ids} 的画面/正文里找不到这条事实的**任何**"
-                    "关键词映射——承载存在但载体文本讲的是另一件事（或该镜根本没"
-                    "拍到/说到它）。修法：让承载镜头的画面描述/播出正文表达这条"
+                    f"但交付镜头 {shot_ids} 的指定载体没有充分的画面/播出正文证据。"
+                    "修法：让承载镜头的画面描述或实际发声窗口表达这条"
                     "信息，或把承载改指向真正表达它的镜头。"),
                 shot_id=primary.get("index") if isinstance(primary, dict) else None,
                 entity_id=fact_uids[pos], field_path=field_path,
-                evidence=("承载=%s；交付镜头=%s；镜头文本=%s"
-                          % (labels, shot_ids, blob[:100]))[:200],
+                evidence=("承载=%s；交付镜头=%s；实际载体=%s"
+                          % (labels, shot_ids, "｜".join(carrier_texts)[:100]))[:200],
                 related_shot_ids=shot_ids,
                 repair_targets=targets, repairable=bool(targets)))
     return issues

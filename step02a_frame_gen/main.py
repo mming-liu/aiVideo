@@ -951,6 +951,8 @@ def main(ctx=None):
                         help="零生成/零视觉 QC：按锁定且通过 QC 的资产重建并合并产品验收报告")
     parser.add_argument("--recheck-failed-qc", action="store_true",
                         help="零生图 POST：只读扫描并重检处于 qc_call_failed 状态的已生成帧")
+    parser.add_argument("--recheck-qc-rules", action="store_true",
+                        help="仅重验 compare_v2 规则过期的既有帧（需要 --shots；可能消耗视觉 QC 调用，不生图）")
     parser.add_argument("--verify-shots", default="1,2",
                         help="--verify-only 的镜头范围（默认 1,2）")
     parser.add_argument("--verify-policies", default="1:auto,2:first_only",
@@ -962,6 +964,11 @@ def main(ctx=None):
                         help="--style-anchor-only 的环境描述（不含人物）；缺省用通用空镜描述")
     add_scope_arguments(parser)
     args = parser.parse_args()
+    if (args.recheck_failed_qc or args.recheck_qc_rules) and args.plan_only:
+        parser.error("QC 重验可能调用视觉模型，不能与 --plan-only 同用")
+    if args.recheck_qc_rules and (not args.shots or args.verify_only or args.recheck_failed_qc
+                                  or args.portraits_only or args.assets_only or args.style_anchor_only):
+        parser.error("--recheck-qc-rules 需要 --shots，不能与其它工作模式同用")
     if args.style_anchor_only and (args.portraits_only or args.assets_only or args.verify_only
                                    or args.recheck_failed_qc or args.frames or args.all_frames
                                    or args.shots):
@@ -1008,12 +1015,13 @@ def main(ctx=None):
     script_path = script_file()
     work_dir = wd()
 
-    if getattr(args, "recheck_failed_qc", False):
+    if args.recheck_failed_qc or args.recheck_qc_rules:
         from step02a_frame_gen.verify_acceptance import run_recheck_failed_qc
         raise SystemExit(run_recheck_failed_qc(
             script_path, work_dir,
             shots=only_indices,
             frames=parse_frame_selector(args.frames) if args.frames else ({"ff", "lf", "kf"} if args.all_frames else None),
+            rules_only=args.recheck_qc_rules,
         ))
 
     if getattr(args, "verify_only", False):

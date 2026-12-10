@@ -454,8 +454,16 @@ def frame_review_context(shot: dict | None, frame_kind: str,
     except Exception:
         pass
     if kinds:
+        from shared.frame_spec import shot_scale_evidence
+
         objects = _match_capacity_objects(spatial_context, kinds, shot)
-        ctx["vehicle"] = {"applicable": True, "kinds": kinds, "objects": objects}
+        scale = shot_scale_evidence(shot or {})
+        ctx["vehicle"] = {
+            "applicable": True,
+            "kinds": kinds,
+            "objects": objects,
+            "hull_crop_allowed": scale in ("medium_long", "medium", "close_up", "extreme_close_up"),
+        }
         ctx["capacity_available"] = any(_capacity_fields(o) for o in objects)
         if not ctx["capacity_available"]:
             ctx["capacity_missing_reasons"].append(
@@ -509,6 +517,11 @@ def _review_context_lines(ctx: dict | None) -> list[str]:
                          "不得仅凭 1.5 倍肩宽一类的经验提示判 fail。")
     else:
         lines.append("本帧 frame spec 未声明载具/承载空间：vehicle_scale_shrunk 不适用，判 pass。")
+    if vehicle.get("applicable"):
+        lines.append(
+            "载具裁切口径：允许船体/车身沿长轴出画（不豁免马头等关键结构）。"
+            if vehicle.get("hull_crop_allowed")
+            else "载具裁切口径：本帧未授权船体/车身出画，整车/整船构图不得套用局部豁免。")
     lines.append(
         "比例对照口径：只比较**同一景深（同深度处）**TARGET 中可见的横向空间"
         "（船体可见宽度/舱面横向跨度等）与人物体量（身高/肩宽占幅）是否与资产容量"
@@ -918,6 +931,8 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
             f"compare_v2 人形清点与总数不一致：列举 {len(breakdown)} 条 vs "
             f"person_count_target={seen}")
 
+    ctx = review_context if isinstance(review_context, dict) else {}
+    vehicle = ctx.get("vehicle") if isinstance(ctx.get("vehicle"), dict) else {}
     issues: list[QcIssue] = []
     # 旧协议 8 项：{pass: bool, reason} 严格解析（缺字段/类型非法 = ok=False）。
     for field in _LEGACY_CHECK_FIELDS:
@@ -930,7 +945,7 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
         if passed:
             continue
         # WP2b 显式豁免：构图允许出画的载具船体/车体不算主体切边。
-        if field == "subject_edge_crop" and str(
+        if field == "subject_edge_crop" and vehicle.get("hull_crop_allowed") is True and str(
                 item.get("crop_subject") or "").strip().lower() in _EDGE_CROP_EXEMPT_SUBJECTS:
             continue
         reason = str(item.get("reason") or "").strip() or "未通过（模型未给出原因）"
@@ -941,9 +956,7 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
         ))
 
     # WP2b 证据门槛化 3 项：缺字段按适用性处理（旧响应兼容），结构非法 = ok=False。
-    ctx = review_context if isinstance(review_context, dict) else {}
     support_facts = [s for s in (ctx.get("support") or []) if isinstance(s, dict)]
-    vehicle = ctx.get("vehicle") if isinstance(ctx.get("vehicle"), dict) else {}
     vehicle_applicable = bool(vehicle.get("applicable"))
     capacity_available = bool(ctx.get("capacity_available"))
     review_entries: list[dict] = []

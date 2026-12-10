@@ -236,11 +236,18 @@ def test_episode_run_plan_only_and_step04_dry_run_e2e(ep_env, monkeypatch):
     monkeypatch.setenv("TTS_PROVIDER", "dashscope_sdk")
     monkeypatch.setenv("OUTPUT_RUNTIME_IN_WORK", "1")
     monkeypatch.setenv("TTS_MIX_ALLOW_MISSING", "1")
+    monkeypatch.setenv("STEP02A_IMAGE_BUDGET_TOTAL", "12")  # 只用于本离线夹具
 
     ch1 = shared_paths.base_chapter_dir(1, 1)
     ep1 = ch1 / "ep_01"
     pack = build_anonymous_story_pack("compact", chapter=1, book_name="匿名卷", book_index=1, novel_name="匿名测试作品")
-    installed = _install_ep_step01(ep1, pack, run_id="r-ep1")
+    episode_band = {"min": 60.0, "max": 180.0, "target_min": 90.0, "target_max": 150.0}
+    with monkeypatch.context() as fixture_cfg:
+        fixture_cfg.setattr(shared_config, "duration_band", lambda: episode_band)
+        fixture_cfg.setattr("shared.quality_gate.duration_band", lambda: episode_band)
+        installed = _install_ep_step01(ep1, pack, run_id="r-ep1")
+    # 模拟 .env.content 整章默认值；子进程必须改用已通过 Step01 的分集口径。
+    monkeypatch.setenv("DURATION_MAX_SEC", "170")
 
     atomic_dump_json(ch1 / "episode_plan.json", {
         "episode_count": 1,
