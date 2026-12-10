@@ -908,7 +908,11 @@ def test_collect_scene_asset_refs_routes_oblique_lateral_to_side_png(tmp_path, m
         Image.new("RGB", (64, 64), (10, 20, 60)).save(sdir / fname)
 
     bank = SceneAssetsBank(bank_dir=bank_dir)
-    bank.register_scene({"identifier": "庄园大门", "location": "庄园大门", "time_of_day": "night", "wide_desc": "夜色大门"}, chapter_num=1)
+    # 2. wide_desc 含「严禁白天或黄昏」不得被误判为日/昏景
+    bank.register_scene({
+        "identifier": "庄园大门", "location": "庄园大门", "time_of_day": "night",
+        "wide_desc": "深夜月夜大门，严禁白天或黄昏",
+    }, chapter_num=1)
     bank.set_assets(
         "庄园大门",
         {
@@ -919,12 +923,12 @@ def test_collect_scene_asset_refs_routes_oblique_lateral_to_side_png(tmp_path, m
         source="generated",
         stamp_views=["wide", "near", "side"],
     )
+    # 1. period_images.night 缺 side 时，基础 side.png 同属夜景 → 允许回退命中 side.png
     bank._data["scenes"]["庄园大门"]["period_images"] = {
         "night": {
             "video_style": "anime",
             "wide": str((sdir / "wide.png").resolve()),
             "near": str((sdir / "near.png").resolve()),
-            "side": str((sdir / "side.png").resolve()),
         }
     }
     bank.save()
@@ -934,15 +938,23 @@ def test_collect_scene_asset_refs_routes_oblique_lateral_to_side_png(tmp_path, m
 
     oblique_refs = _collect_scene_asset_refs({
         "index": 22, "location": "庄园大门", "time_of_day": "night", "shot_scale": "wide",
-        "ff_desc": "门外斜侧3/4视角，马车朝画左前方青石路驶出",
+        "ff_desc": "门外斜侧3/4视角，马车驶离",
     })
     assert oblique_refs and oblique_refs[0].endswith("side.png")
 
-    frontal_refs = _collect_scene_asset_refs({
-        "index": 5, "location": "庄园大门", "time_of_day": "night", "shot_scale": "medium",
-        "ff_desc": "正面大门阶前站着一人",
+    # 3. 白天 + 斜侧严禁跨时段回退夜景 side.png
+    day_oblique_refs = _collect_scene_asset_refs({
+        "index": 23, "location": "庄园大门", "time_of_day": "day", "shot_scale": "wide",
+        "ff_desc": "门外斜侧3/4视角，日光下大门敞开",
     })
-    assert frontal_refs and frontal_refs[0].endswith("near.png")
+    assert day_oblique_refs == []
+
+    # 4. 正面中景 + 人物朝画左看 → 不误判为 side.png
+    frontal_look_refs = _collect_scene_asset_refs({
+        "index": 5, "location": "庄园大门", "time_of_day": "night", "shot_scale": "medium",
+        "ff_desc": "正面中景，人物朝画左看",
+    })
+    assert frontal_look_refs and frontal_look_refs[0].endswith("near.png")
 
     wide_frontal_refs = _collect_scene_asset_refs({
         "index": 6, "location": "庄园大门", "time_of_day": "night", "shot_scale": "wide",

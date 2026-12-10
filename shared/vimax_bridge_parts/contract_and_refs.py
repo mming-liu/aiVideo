@@ -616,7 +616,31 @@ def _explicit_shot_period(shot: dict) -> str:
     return tod if tod in ("day", "dusk", "night") else ""
 
 
-def _collect_scene_asset_refs(shot: dict) -> list[str]:
+_CLAUSE_SPLIT_RE = re.compile(r"[，。；、,;.!?！？\n]+")
+_CLAUSE_LEADING_NEG_RE = re.compile(r"^\s*(?:非|无|勿|禁|别)")
+_NEGATION_CLAUSE_MARKERS = (
+    "严禁", "禁止", "不得", "不可", "不能", "不要", "避免",
+    "杜绝", "而非", "并非", "不是", "没有出现", "不含", "切勿", "勿使",
+)
+
+
+def _negation_free_text(text) -> str:
+    """去掉否定分句后的文本（只保留正向时段/环境陈述）."""
+    parts = _CLAUSE_SPLIT_RE.split(str(text or ""))
+    kept = []
+    for part in parts:
+        clause = part.strip()
+        if not clause:
+            continue
+        if any(marker in clause for marker in _NEGATION_CLAUSE_MARKERS):
+            continue
+        if _CLAUSE_LEADING_NEG_RE.match(clause):
+            continue
+        kept.append(clause)
+    return " ".join(kept)
+
+
+def _collect_scene_asset_refs(shot: dict, *, frame_desc: str | None = None) -> list[str]:
     """为本镜头匹配场景资产图（scenes_bank wide/near）作环境参考.
 
     用于 step02a 首帧图生图：注入与 r2v 同源的场景资产图，保证首帧的
@@ -696,18 +720,27 @@ def _collect_scene_asset_refs(shot: dict) -> list[str]:
             target_period = "night" if is_night else ("dusk" if is_dusk else "day")
 
         entry = sbank.get_scene(sid) or {}
-        view_probe = " ".join([
-            str(shot.get("shot_scale") or ""),
-            str(shot.get("camera_movement") or ""),
-            str(shot.get("ff_desc") or ""),
-            str(shot.get("motion_desc") or ""),
-            str(shot.get("lf_desc") or ""),
-            str(shot.get("prompt") or ""),
-        ])
+        if frame_desc is None and isinstance(shot, dict):
+            frame_desc = shot.get("_active_frame_desc")
+        if frame_desc is not None:
+            view_probe = " ".join([
+                str(shot.get("shot_scale") or ""),
+                str(shot.get("camera_movement") or ""),
+                str(frame_desc or ""),
+            ])
+        else:
+            view_probe = " ".join([
+                str(shot.get("shot_scale") or ""),
+                str(shot.get("camera_movement") or ""),
+                str(shot.get("ff_desc") or ""),
+                str(shot.get("motion_desc") or ""),
+                str(shot.get("lf_desc") or ""),
+                str(shot.get("prompt") or ""),
+            ])
         _side_kw = (
-            "斜侧", "侧视", "侧角", "3/4", "三四视角", "侧面视角",
-            "向画左驶", "向画右驶", "朝画左", "朝画右", "沿画左", "沿画右",
-            "驶出", "沿路远去",
+            "斜侧视角", "斜侧3/4视角", "斜侧 3/4 视角",
+            "侧视角", "侧拍", "3/4视角", "3/4 视角",
+            "三四视角", "侧面视角", "侧面机位", "斜侧",
         )
         want_side = any(k in view_probe for k in _side_kw)
         want_wide = any(k in view_probe for k in ("wide", "远景", "大远景", "全景", "超广角"))
@@ -725,12 +758,22 @@ def _collect_scene_asset_refs(shot: dict) -> list[str]:
                 return side_p
             return None
 
-        entry_tod = " ".join([
+        entry_clean_tod = _negation_free_text(" ".join([
             str(entry.get("time_of_day") or ""),
             str(entry.get("color_tone") or ""),
             str(entry.get("wide_desc") or ""),
-        ])
-        has_dusk_or_day = any(k in entry_tod for k in dusk_kw + ("白天", "晴日", "日照", "正午"))
+        ]))
+        has_dusk_or_day = any(k in entry_clean_tod for k in dusk_kw + ("白天", "晴日", "日照", "正午", "day"))
+        has_night = any(k in entry_clean_tod for k in ("深夜", "夜色", "月夜", "月光", "入夜", "夜晚", "night"))
+
+        def _base_period_compatible() -> bool:
+            if target_period == "night":
+                return not has_dusk_or_day
+            if target_period == "day":
+                return not has_night and not any(k in entry_clean_tod for k in dusk_kw)
+            if target_period == "dusk":
+                return not has_night
+            return True
 
         period_images = entry.get("period_images") if isinstance(entry, dict) else None
         picked = None
@@ -742,7 +785,7 @@ def _collect_scene_asset_refs(shot: dict) -> list[str]:
                 rec_style = normalize_video_style(p_rec.get("video_style")) if p_rec.get("video_style") else ""
                 if (not style_strict()) or (cur_style and rec_style == cur_style):
                     p_side = p_rec.get("side")
-                    if not p_side and not (is_night and has_dusk_or_day):
+                    if not p_side and _base_period_compatible():
                         p_side = (resolved.get("images") or {}).get("side")
                     picked = _pick_scene_view(p_rec.get("wide"), p_rec.get("near"), p_side)
                     if picked:
@@ -754,9 +797,9 @@ def _collect_scene_asset_refs(shot: dict) -> list[str]:
         wide = (resolved.get("images") or {}).get("wide")
         near = (resolved.get("images") or {}).get("near")
         side = (resolved.get("images") or {}).get("side")
-        if is_night and has_dusk_or_day:
+        if not _base_period_compatible():
             _proxy__bridge_log(
-                f"  [bridge] 镜头{shot.get('index','?')}: 深夜镜头跳过非夜专图场景 {sid}（防白天/黄昏图污染夜景）"
+                f"  [bridge] 镜头{shot.get('index','?')}: {target_period}镜头跳过跨时段场景 {sid}（防昼夜/黄昏混用）"
             )
             return []
         picked = _pick_scene_view(wide, near, side)

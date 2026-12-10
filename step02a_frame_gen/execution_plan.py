@@ -240,7 +240,7 @@ def _keyframe_plan_refs(unit: dict, characters: list[dict], kf_index: int | None
         unit, characters, kf_index,
         base_refs=base or None, portrait_refs=portraits or None, prop_refs=props or None,
         ff_image_path=ff_path, lf_image_path=lf_path,
-        scene_alt_refs=_collect_scene_asset_refs(unit),
+        scene_alt_refs=_collect_scene_asset_refs({**unit, "_active_frame_desc": str(kf.get("desc") or "").strip()}),
         kf_desc_raw=str(kf.get("desc") or "").strip(), kf_stage=kf.get("stage"),
         closeup=_frame_spec_closeup(unit, "keyframe", kf_index),
         spatial_context=spatial_context, ref_limit=ref_limit,

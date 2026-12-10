@@ -190,20 +190,7 @@ _PERIOD_ALIASES = (
 )
 
 
-def _negation_free_text(text) -> str:
-    """去掉否定分句后的文本（只保留正向时段陈述）."""
-    parts = _CLAUSE_SPLIT.split(str(text or ""))
-    kept = []
-    for part in parts:
-        clause = part.strip()
-        if not clause:
-            continue
-        if any(marker in clause for marker in _NEGATION_MARKERS):
-            continue
-        if _CLAUSE_LEADING_NEGATION.match(clause):
-            continue
-        kept.append(clause)
-    return " ".join(kept)
+from shared.vimax_bridge_parts.contract_and_refs import _negation_free_text
 
 
 def _explicit_period(value) -> str:

@@ -694,7 +694,18 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
     按该关键帧自己的 frame_layouts.kfs[kf_index] 判定特写门控、出镜名单与描述。
     """
     empty_scene = is_empty_scene(shot, characters or [])
-    scene_refs = _collect_scene_asset_refs(shot)
+    _fdesc = None
+    if for_frame == "首帧":
+        _fdesc = str(shot.get("ff_desc") or "")
+    elif for_frame == "尾帧":
+        _fdesc = str(shot.get("lf_desc") or "")
+    elif for_frame == "关键帧" and kf_index is not None:
+        _kfs = shot.get("keyframes") or []
+        if 0 <= kf_index < len(_kfs) and isinstance(_kfs[kf_index], dict):
+            _fdesc = str(_kfs[kf_index].get("desc") or "")
+    _scene_shot = ({**shot, "_active_frame_desc": _fdesc}
+                   if (_fdesc is not None and isinstance(shot, dict)) else shot)
+    scene_refs = _collect_scene_asset_refs(_scene_shot)
     omissions: list[dict] = []
     if scene_refs and for_frame in ("首帧", "尾帧", "关键帧"):
         if for_frame == "首帧":
