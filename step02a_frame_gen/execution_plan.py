@@ -518,7 +518,7 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
     if not isinstance(script, dict):
         raise VisualPlanError("script_invalid", "script 必须是对象", path="script")
     scope_norm = _scope_of(scope)
-    from shared.spatial_contract import build_spatial_context
+    from shared.frame_world_projection import build_step02a_spatial_context
     digest = source_digest or script_digest(script)
     binding = build_execution_binding(
         script, scope=scope_norm, stage=stage, source_digest=digest)
@@ -537,7 +537,7 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
     planned = apply_execution_candidate(script, candidate)
     # S04：空间上下文取**计划所用的稿件**（候选运行即候选规格），随计划落盘，
     # 供发送前复算与生成侧比对。
-    spatial_context = build_spatial_context(planned)
+    spatial_context = build_step02a_spatial_context(planned)
     # 2026-11-12 复核：候选相对原稿改了哪些路径必须写进绑定——消费前的
     # `validate_execution_changes` 要求每条合法变化都带理由，否则一律
     # `change_reason_missing`。差异实现与校验同一份（`diff_script_paths`）。
@@ -651,6 +651,9 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
             "contract_version": spatial_context["contract_version"] if spatial_context else None,
             "scene_objects": spatial_context["scene_objects"] if spatial_context else {},
             "spaces": spatial_context["spaces"] if spatial_context else [],
+            **({"world_state_shots": spatial_context["world_state_shots"],
+                "world_state_digest": script_digest(spatial_context["world_state_shots"])}
+               if spatial_context and "world_state_shots" in spatial_context else {}),
         },
         "checks": {
             "binding": binding_issues,
@@ -723,7 +726,7 @@ def _restore_plan_spatial_context(plan: dict, issues: list[dict]) -> dict | None
 
     缺失或 digest 与内容不符时登记 reject，并返回 None；调用方不得回退读取其他脚本。
     """
-    from shared.spatial_contract import build_spatial_context
+    from shared.frame_world_projection import build_step02a_spatial_context
     stored = (plan or {}).get("spatial_context")
     if not isinstance(stored, dict) or not stored.get("digest"):
         issues.append({"code": "plan_spatial_context_missing", "severity": "reject",
@@ -735,12 +738,28 @@ def _restore_plan_spatial_context(plan: dict, issues: list[dict]) -> dict | None
     if version is not None:
         pseudo["spatial_contract"] = {"version": version,
                                       "spaces": stored.get("spaces") or []}
-    rebuilt = build_spatial_context(pseudo)
+    rebuilt = build_step02a_spatial_context(pseudo)
     if rebuilt is None or rebuilt["digest"] != stored.get("digest"):
         issues.append({"code": "plan_spatial_context_drift", "severity": "reject",
                        "path": "visual_plan.spatial_context.digest",
                        "message": "空间上下文快照与其 digest 不一致（计划被改过）"})
         return None
+    # Replay spans predecessor shots even for a subset plan; do not reconstruct
+    # it from selected execution units. Keep its integrity separate from the
+    # established spatial/execution binding digest.
+    if "world_state_shots" in rebuilt and "world_state_shots" not in stored:
+        issues.append({"code": "plan_world_state_missing", "severity": "reject",
+                       "path": "visual_plan.spatial_context.world_state_shots",
+                       "message": "Typed visual plan must be rebuilt with its world-state replay"})
+        return None
+    world = stored.get("world_state_shots")
+    if "world_state_shots" in stored or "world_state_digest" in stored:
+        if not isinstance(world, dict) or script_digest(world) != stored.get("world_state_digest"):
+            issues.append({"code": "plan_world_state_drift", "severity": "reject",
+                           "path": "visual_plan.spatial_context.world_state_digest",
+                           "message": "Persisted world-state replay fingerprint changed"})
+            return None
+        rebuilt["world_state_shots"] = world
     return rebuilt
 
 

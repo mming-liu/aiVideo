@@ -951,7 +951,7 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
                 script, scope=_plan_scope, only_indices=only_indices)
         except Exception:
             visual_plan = None
-    from shared.spatial_contract import build_spatial_context as _bsc
+    from shared.frame_world_projection import build_step02a_spatial_context as _bsc
 
     _spatial_ctx = _bsc(script)
     _script_characters = list(script.get("characters") or [])

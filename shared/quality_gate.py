@@ -1348,7 +1348,7 @@ def _validate_step02a_qc_binding(
 
     units_by_id: dict[str, dict] = {}
     characters: list = []
-    from shared.spatial_contract import build_spatial_context as _bsc
+    from shared.frame_world_projection import build_step02a_spatial_context as _bsc
     spatial_context = _bsc(script) if isinstance(script, dict) else None
     if isinstance(script, dict):
         characters = list(script.get("characters") or [])
