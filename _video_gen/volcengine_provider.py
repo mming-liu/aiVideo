@@ -29,7 +29,6 @@ from .media_io import encode_media as _encode_media, media_kind as _media_kind
 from .models import (
     OBS_EXPIRED,
     OBS_FAILED,
-    MaterialRef,
     PreparedVideoRequest,
     TaskObservation,
     VideoCapabilityError,
@@ -590,7 +589,6 @@ class VolcengineVideoService(VideoGenerationService):
         # 旧实现在这里二次裁剪：kf 存在时用 kf[0]/kf[-1] 顶替首尾帧、丢掉 ff/lf，
         # 而提示词仍按"ff 首帧 + lf 尾帧 + 3 过程帧"声明——两边对不上。
         # 现在只认一份计划：有真正的 ff/lf 就用它们，关键帧显式丢弃并记账。
-        from shared.video_media_plan import plan_image_media
         kfs = [p for p in (req.extra_keyframe_paths or []) if p and Path(p).is_file()]
         ff = req.image_path if req.image_path and Path(req.image_path).is_file() else None
         lf = (req.last_frame_image_path
@@ -604,7 +602,25 @@ class VolcengineVideoService(VideoGenerationService):
             _b = plan["blocked"]
             raise VideoCapabilityError(_b["code"], _b["message"],
                                        field_path=_b["field_path"])
-        for item in plan["items"]:
+        # 2026-12-11：请求必须严格按上游 `media_selection.items` 的 path/role/顺序
+        # 下发；provider 的二次计划只用于表达素材语义，不能悄悄改写顺序或数量。
+        # 无 items（旧请求/非 Seedance 通道）时保持按 plan 输出。
+        from shared.video_media_plan import media_item_drift, media_selection_items
+        try:
+            _selected_items = media_selection_items(getattr(req, "media_selection", None))
+        except ValueError as _ms_exc:
+            raise VideoCapabilityError(
+                "invalid_media_selection", str(_ms_exc),
+                field_path="media_selection") from None
+        if _selected_items is not None:
+            _drift = media_item_drift(_selected_items, plan["items"])
+            if _drift:
+                raise VideoCapabilityError(
+                    "media_selection_mismatch",
+                    "provider 素材计划与 media_selection.items 不一致："
+                    + "；".join(str(d.get("message")) for d in _drift[:3]),
+                    field_path="media_selection")
+        for item in (_selected_items if _selected_items is not None else plan["items"]):
             _image(item["path"], item["role"])
         modifications.extend(plan["modifications"])
         if plan["dropped"]:

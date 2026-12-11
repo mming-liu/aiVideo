@@ -98,8 +98,14 @@ def _verify_shot(
 
 
 def merge_acceptances(payloads: dict[int, dict], policies: dict[int, str],
-                      script: dict) -> dict:
-    """把逐镜 payload 合并成支持逐镜策略的一份验收报告."""
+                      script: dict, *, work_dir: Path | None = None,
+                      only_shot_ids=None) -> dict:
+    """把逐镜 payload 合并成支持逐镜策略的一份验收报告.
+
+    P0（2026-12-11）：合并报告同时输出 ``cut_continuity_warnings``——同场景相邻
+    镜头 `S[i].lf -> S[i+1].ff` 的切点衔接预检（advisory，不改变 status）。
+    ``work_dir`` 给出时才读首/尾帧 sidecar 的 QC 证据。
+    """
     base = payloads[sorted(payloads)[0]]
     merged = {k: v for k, v in base.items()
               if k not in ("outputs", "issues_by_shot", "scope", "status",
@@ -119,6 +125,7 @@ def merge_acceptances(payloads: dict[int, dict], policies: dict[int, str],
         "missing": [m for p in payloads.values() for m in (p.get("missing") or [])],
         "outputs": outputs,
         "issues_by_shot": issues_by_shot,
+        "cut_continuity_warnings": [],
         "scope": {
             "shots": sorted(int(i) for i in payloads),
             "media_policy": "per_shot",
@@ -127,7 +134,58 @@ def merge_acceptances(payloads: dict[int, dict], policies: dict[int, str],
             "keyframes_required": False,
         },
     })
+    # P0（2026-12-11）：切点预检失败不改变验收 status（advisory），但必须与
+    # "检查通过且无断链" 区分——失败时写空列表 + 显式 error，供报告读者审计。
+    try:
+        merged["cut_continuity_warnings"] = _cut_continuity_warnings(
+            script, work_dir=work_dir, only_shot_ids=only_shot_ids,
+            frame_state=_frame_state_from_payloads(payloads))
+        merged.pop("cut_continuity_error", None)
+    except Exception as exc:                                 # noqa: BLE001
+        merged["cut_continuity_warnings"] = []
+        merged["cut_continuity_error"] = str(exc)[:300]
     return merged
+
+
+def _frame_state_from_payloads(payloads: dict[int, dict]) -> dict:
+    """把逐镜验收 outputs 里的 ``qc_states`` 抽成切点预检的帧状态映射.
+
+    `compare_input_changed` 可能只保留在（子集）验收报告里而 sidecar 已不可读；
+    验收报告自身就是本次评审的输入事实，不能要求读者再翻磁盘。
+    """
+    out: dict = {}
+    for idx, payload in (payloads or {}).items():
+        if not isinstance(payload, dict):
+            continue
+        outputs = payload.get("outputs")
+        if not isinstance(outputs, dict):
+            continue
+        entry = outputs.get(str(idx))
+        if entry is None:
+            entry = outputs.get(idx)
+        if not isinstance(entry, dict):
+            continue
+        qc_states = entry.get("qc_states")
+        if not isinstance(qc_states, dict):
+            continue
+        try:
+            shot_id = int(idx)
+        except (TypeError, ValueError):
+            continue
+        for kind in ("ff", "lf"):
+            state = qc_states.get(kind)
+            if isinstance(state, dict):
+                out[(shot_id, kind)] = state
+    return out
+
+
+def _cut_continuity_warnings(script: dict, *, work_dir: Path | None,
+                             only_shot_ids=None, frame_state=None) -> list[dict]:
+    """验收报告的切点衔接预检（纯离线；异常上抛由调用方显式记账）."""
+    from shared.video_media_plan import cut_continuity_warnings
+    return cut_continuity_warnings(
+        script, shots_dir=(Path(work_dir) / "shots") if work_dir is not None else None,
+        only_shot_ids=only_shot_ids, frame_state=frame_state)
 
 
 def _merge_visual_plan(work_dir: Path, script: dict,
@@ -247,7 +305,8 @@ def run_verify_only(script_path: Path, work_dir: Path, *,
                          ensure_ascii=False))
         return 1
 
-    merged = merge_acceptances(payloads, policies, script)
+    merged = merge_acceptances(payloads, policies, script,
+                               work_dir=work_dir, only_shot_ids=shots)
     target = chapter_dir() / "step02a_quality.json"
     visual_target = Path(work_dir) / "visual_plan.json"
     stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
@@ -268,7 +327,10 @@ def run_verify_only(script_path: Path, work_dir: Path, *,
         "visual_plan": str(visual_target),
         "visual_backup": str(visual_backup) if visual_backup else None,
         "status": merged["status"], "shots": merged["scope"]["shots"],
-        "policies": merged["scope"]["policies"], "model_sends": 0,
+        "policies": merged["scope"]["policies"],
+        "cut_continuity_warnings": merged.get("cut_continuity_warnings") or [],
+        "cut_continuity_error": merged.get("cut_continuity_error"),
+        "model_sends": 0,
         "image_posts": 0, "vision_qc_calls": 0,
     }, ensure_ascii=False))
     return 0

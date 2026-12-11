@@ -274,3 +274,198 @@ def test_tampered_or_missing_material_is_rejected_before_send(tmp_path, monkeypa
         provider.create_prepared_task(prepared2)
     assert getattr(exc2.value, "code", "") == "material_missing"
     assert calls["n"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-11（P0）：首尾帧 vs 中间关键帧无痛切换
+# ---------------------------------------------------------------------------
+
+def _shot4() -> dict:
+    return {"index": 1, "duration_sec": 4, "ff_desc": "角色甲立在船头",
+            "lf_desc": "角色甲收刀", "motion_desc": "0-2秒：挥刀；2-4秒：收刀",
+            "prompt": "角色甲在船头挥刀", "keyframes": []}
+
+
+def _offline_seedance(monkeypatch, model: str):
+    from _video_gen import volcengine_provider as vp
+    monkeypatch.setenv("VIDEO_PROVIDER", "volcengine")
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
+    monkeypatch.setenv("VOLCENGINE_I2V_MODEL", model)
+    monkeypatch.setattr(vp, "VOLCENGINE_API_KEY", "offline-fixture")
+    monkeypatch.setattr(vp.config, "validate", lambda: True)
+    return vp
+
+
+def test_three_keyframes_only_reference_sends_all_three_in_order(tmp_path, monkeypatch):
+    """3 张 kf + 无 ff/lf：reference 请求必须完整按 items 原序下发（P0 回归）."""
+    from pathlib import Path
+    from step02_video_gen.prompt_builder import _make_request
+    from step02_video_gen import request_plan as rp
+
+    vp = _offline_seedance(monkeypatch, "doubao-seedance-2-0-fast-260128")
+    kfs = [_png(tmp_path / ("keyframe_%d.png" % i), (i * 20, i * 5, 30))
+           for i in (1, 2, 3)]
+    req = _make_request(None, "p", kfs, _shot4(), characters=[],
+                        media_policy="reference")
+    assert req.image_path is None and req.last_frame_image_path is None
+    assert list(req.extra_keyframe_paths) == kfs
+    assert [i["role"] for i in req.media_selection["items"]] == ["reference_image"] * 3
+    assert [i["path"] for i in req.media_selection["items"]] == kfs
+    assert "参考图3：" in req.prompt
+    # 参考绑定段也必须使用最终 items 的 path/role/顺序，不能把 3 张参考图
+    # 写成过程关键帧（否则提示词语义与真实 role 分叉）。
+    assert [(i["path"], i["role"]) for i in req.ref_binding["items"]] == \
+           [(p, "reference_image") for p in kfs]
+
+    provider = vp.VolcengineVideoService()
+    prepared = provider.prepare_request(req)
+    assert [(str(Path(m.source_path)), m.role) for m in prepared.materials] == \
+           [(p, "reference_image") for p in kfs]
+    assert rp.verify_prepared_media_selection(req, prepared) == []
+
+    frozen = rp.build_frozen_request(
+        req, shot={"index": 1}, scope={"chapter": 1}, script_revision="rev-3kf",
+        provider="volcengine", model_id=prepared.model_id, prepared=prepared)
+    assert frozen.media_mode == "reference"
+    assert [r.role for r in frozen.references] == ["reference"] * 3
+
+    # 真正序列化的请求体：3 张图按 items 顺序送出，且 role 都是 reference_image。
+    monkeypatch.setattr(vp, "_encode_media", lambda p: "data:test:" + Path(p).name)
+    captured = {}
+
+    class _Resp:
+        status_code = 200
+        text = '{"id": "task-3kf"}'
+
+        @staticmethod
+        def json():
+            return {"id": "task-3kf"}
+
+    monkeypatch.setattr(vp.requests, "post",
+                        lambda url, json=None, headers=None, timeout=None:
+                        captured.update(payload=json) or _Resp())
+    assert provider.create_prepared_task(prepared) == "task-3kf"
+    media = [c for c in captured["payload"]["content"] if c["type"] != "text"]
+    assert [c["role"] for c in media] == ["reference_image"] * 3
+    assert [c["image_url"]["url"] for c in media] == \
+           ["data:test:keyframe_1.png", "data:test:keyframe_2.png",
+            "data:test:keyframe_3.png"]
+
+
+def test_legacy_kf_names_are_keyframes_not_first_last(tmp_path, monkeypatch):
+    """旧式 `kf1.png` 命名也必须识别为关键帧：3 张 kf 不得被位置语义吃掉 2 张."""
+    from step02_video_gen.prompt_builder import _make_request
+    from shared.video_media_plan import classify_frame_paths, split_frame_paths_by_role
+
+    _offline_seedance(monkeypatch, "doubao-seedance-2-0-fast-260128")
+    kfs = [_png(tmp_path / ("kf%d.png" % i), (i * 20, i * 5, 30))
+           for i in (1, 2, 3)]
+    assert [e["role"] for e in classify_frame_paths(kfs)] == ["keyframe"] * 3
+    assert split_frame_paths_by_role(kfs) == (None, None, kfs)
+
+    req = _make_request(None, "p", kfs, _shot4(), characters=[],
+                        media_policy="reference")
+    assert req.image_path is None and req.last_frame_image_path is None
+    assert list(req.extra_keyframe_paths) == kfs
+    assert [i["path"] for i in req.media_selection["items"]] == kfs
+    assert [i["role"] for i in req.media_selection["items"]] == ["reference_image"] * 3
+
+
+def test_first_last_drops_keyframes_and_reference_without_capability_blocks(
+        tmp_path, monkeypatch):
+    from _video_gen.models import VideoCapabilityError
+    from step02_video_gen.prompt_builder import _make_request
+
+    vp = _offline_seedance(monkeypatch, "doubao-seedance-2-0-fast-260128")
+    ff, lf, k1, k2, k3 = _files(tmp_path, "first_frame.png", "last_frame.png",
+                                "keyframe_1.png", "keyframe_2.png", "keyframe_3.png")
+    req = _make_request(None, "p", [ff, lf, k1, k2, k3], _shot4(), characters=[],
+                        media_policy="first_last")
+    assert [(i["path"], i["role"]) for i in req.media_selection["items"]] == \
+           [(ff, "first_frame"), (lf, "last_frame")]
+    assert {str(Path(d["path"])) for d in req.media_selection["dropped"]} == {k1, k2, k3}
+    assert all(d["reason"] == "policy_dropped_keyframes"
+               for d in req.media_selection["dropped"])
+    assert req.extra_keyframe_paths == []
+    prepared = vp.VolcengineVideoService().prepare_request(req)
+    assert [m.role for m in prepared.materials] == ["first_frame", "last_frame"]
+
+    # 模型不支持 reference_image：reference 策略必须明确 blocked，不得静默降级。
+    monkeypatch.setenv("VOLCENGINE_I2V_MODEL", "doubao-seedance-1-0-pro-250528")
+    with pytest.raises(VideoCapabilityError) as excinfo:
+        _make_request(None, "p", [k1, k2, k3], _shot4(), characters=[],
+                      media_policy="reference")
+    assert excinfo.value.code == "media_policy_unsupported"
+
+
+def test_media_selection_drift_is_blocked_by_provider_and_frozen_request(
+        tmp_path, monkeypatch):
+    """入口声称 3 张、实际只发 1 张：provider 预检与冻结入口都必须硬阻断."""
+    from _video_gen.models import VideoCapabilityError
+    from step02_video_gen.prompt_builder import _make_request
+    from step02_video_gen import request_plan as rp
+
+    vp = _offline_seedance(monkeypatch, "doubao-seedance-2-0-fast-260128")
+    kfs = [_files(tmp_path, "keyframe_%d.png" % i)[0] for i in (1, 2, 3)]
+    req = _make_request(None, "p", kfs, _shot4(), characters=[],
+                        media_policy="reference")
+    provider = vp.VolcengineVideoService()
+    prepared = provider.prepare_request(req)
+
+    # 篡改上游计划（模拟旧入口按位置拆分后只剩第 3 张）：
+    req.media_selection["items"] = req.media_selection["items"][2:]
+    with pytest.raises(VideoCapabilityError) as excinfo:
+        rp.build_frozen_request(
+            req, shot={"index": 1}, scope={"chapter": 1}, script_revision="rev",
+            provider="volcengine", model_id=prepared.model_id, prepared=prepared)
+    assert excinfo.value.code == "media_selection_mismatch"
+
+    # provider 侧：items 与按字段重新计划的素材不一致也必须拒收。
+    req2 = _make_request(None, "p", kfs, _shot4(), characters=[],
+                         media_policy="reference")
+    req2.media_selection["items"] = req2.media_selection["items"][:1]
+    with pytest.raises(VideoCapabilityError) as exc2:
+        provider.prepare_request(req2)
+    assert exc2.value.code == "media_selection_mismatch"
+
+    # 显式空 items 代表「上游选择零张图」：provider 不能按旧字段偷偷补回 3 张。
+    req_empty = _make_request(None, "p", kfs, _shot4(), characters=[],
+                              media_policy="reference")
+    req_empty.media_selection["items"] = []
+    with pytest.raises(VideoCapabilityError) as exc_empty:
+        provider.prepare_request(req_empty)
+    assert exc_empty.value.code == "media_selection_mismatch"
+
+    # content_plan 才是真正进入请求体的有序素材：即使 materials 未变，
+    # 也不能让被截断的 content_plan 在「冻结核对」时蒙混过关。
+    req3 = _make_request(None, "p", kfs, _shot4(), characters=[],
+                         media_policy="reference")
+    prepared3 = provider.prepare_request(req3)
+    prepared3.content_plan = [
+        item for item in prepared3.content_plan
+        if item.get("type") != "image" or item.get("source_path") != kfs[-1]]
+    with pytest.raises(VideoCapabilityError) as exc3:
+        rp.build_frozen_request(
+            req3, shot={"index": 1}, scope={"chapter": 1}, script_revision="rev",
+            provider="volcengine", model_id=prepared3.model_id, prepared=prepared3)
+    assert exc3.value.code == "media_selection_mismatch"
+
+    # content_plan 为显式空列表（实际下发 0 张）时，即使 materials 仍在也不得回退通过。
+    prepared_empty_plan = provider.prepare_request(req3)
+    prepared_empty_plan.content_plan = []
+    with pytest.raises(VideoCapabilityError) as exc_empty_plan:
+        rp.build_frozen_request(
+            req3, shot={"index": 1}, scope={"chapter": 1}, script_revision="rev",
+            provider="volcengine", model_id=prepared_empty_plan.model_id,
+            prepared=prepared_empty_plan)
+    assert exc_empty_plan.value.code == "media_selection_mismatch"
+
+    # 非 r2v 请求即使带有 reference_paths，也不得绕过 media_selection 一致性核对。
+    req4 = _make_request(None, "p", kfs, _shot4(), characters=[],
+                         media_policy="reference")
+    prepared4 = provider.prepare_request(req4)
+    req4.reference_paths = [kfs[0]]
+    req4.media_selection["items"] = req4.media_selection["items"][:1]
+    problems4 = rp.verify_prepared_media_selection(req4, prepared4)
+    assert problems4, "非 r2v 请求带 reference_paths 不得绕过硬断言"
+

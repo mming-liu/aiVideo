@@ -1634,15 +1634,24 @@ def _make_request(video_adapter, prompt: str, frame_paths: list, shot: dict,
                 if fp and Path(fp).exists() and i >= 1:
                     last_frame_image_path = fp
                     break
+        elif _kf_enabled:
+            # 2026-12-11：按**文件名角色**拆首尾帧/中间关键帧，不再按列表下标。
+            # 旧实现 `i==0→ff, i==1→lf, i>=2→kf` 会把「只有 3 张 kf、没有 ff/lf」
+            # 误拆成 ff=kf0/lf=kf1/kf=[kf2]，下游 plan 于是只送第 3 张。
+            from shared.video_media_plan import split_frame_paths_by_role
+            _existing = [fp for fp in (frame_paths or []) if fp and Path(fp).exists()]
+            _ff, _lf, _kfs = split_frame_paths_by_role(_existing)
+            image_path = _ff
+            last_frame_image_path = _lf
+            extra_keyframe_paths = _kfs
         else:
+            # bailian 不消费中间关键帧：保留旧的位置语义（它只认首/尾两槽）。
             for i, fp in enumerate((frame_paths or [])):
                 if fp and Path(fp).exists():
                     if i == 0:
                         image_path = fp
                     elif i == 1:
                         last_frame_image_path = fp
-                    elif i >= 2 and _kf_enabled:
-                        extra_keyframe_paths.append(fp)
 
     # 模式A下如果没有有效帧图片，不注入任何参考图（纯 text-to-video）
     # 避免角色肖像参考图误导视频模型生成错误内容
@@ -1743,6 +1752,7 @@ def _make_request(video_adapter, prompt: str, frame_paths: list, shot: dict,
             last_frame_image_path=last_frame_image_path,
             extra_keyframe_paths=extra_keyframe_paths,
             reference_paths=reference_paths,
+            media_items=_media_items,
             registry=_load_character_registry(), characters=characters or [])
         full_prompt, _ref_block = _ref_manifest.apply_binding(full_prompt, _ref_items)
         _ref_binding = {

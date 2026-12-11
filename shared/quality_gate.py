@@ -1083,10 +1083,13 @@ def _verify_kf_consumption_gate(chapter_dir: Path, manifest: dict, stage: str, *
 
     - 本次运行不消费任何镜头的 keyframes ⇒ 不拦（首尾帧主线下 advisory 是
       合法记录，即使本章还有别处的 kf 降级也不误杀）；
-    - 消费集合非空且 `kf_gate_mode == "strict"` ⇒ 放行（strict 稿无未闭合项）；
+    - 消费集合非空且当次质量报告在消费镜头上无未闭合项 ⇒ 放行（strict 与
+      advisory 均可：严格度只约束**实际消费 kf** 的镜头，first_last 镜头的
+      历史 kf 遗留不升级为 mismatch）；
     - 否则，只有**未闭合 kf 问题与消费镜头有交集**（或存在无法归属镜头的
       kf 问题）才硬拦，并在文案里写明触发来源（全局 reference / auto 实际
-      落到 reference / 逐镜 reference 覆写）。
+      落到 reference / 逐镜 reference 覆写）。strict 签发也以当次质量报告
+      为准复核，避免旧报告/手工重签把 strict 洗白。
     """
     if stage not in ("step02a", "step02b"):
         return
@@ -1098,11 +1101,24 @@ def _verify_kf_consumption_gate(chapter_dir: Path, manifest: dict, stage: str, *
 
     kf_mode = str(manifest.get("kf_gate_mode") or "").strip().lower()
     invalid_mode = kf_mode not in ("", "advisory", "strict")
-    if kf_mode == "strict" and not invalid_mode:
-        return
     manifest_shots = _normalize_kf_shot_ids(manifest.get("kf_advisory_shots") or [])
     quality_path = chapter_dir / "step01_quality.json"
     if not quality_path.exists():
+        if kf_mode == "strict" and not invalid_mode:
+            # 旧章未必留下 step01_quality.json；strict 签发本身已是「已闭合」的
+            # 声明，无质量报告可核时不追加阻断（保持既有行为）。但不静默放行：
+            # 在返回的 manifest 上留下结构化审计条目，报告/调用方可区分
+            # 「有质量报告且已闭合」与「strict 签发但缺报告」。
+            audit = manifest.setdefault("kf_gate_audit", [])
+            if isinstance(audit, list):
+                audit.append({
+                    "code": "strict_without_quality_report",
+                    "stage": stage,
+                    "message": ("step01_commit.json 已按 strict 签发，但本章缺失 "
+                                "step01_quality.json，无法复核中间关键帧闭合证据；"
+                                "按旧章兼容放行"),
+                })
+            return
         raise QualityGateError(
             f"kf_gate_mode_mismatch: {stage} 本次运行将消费中间关键帧（{note}），"
             "但缺失 step01_quality.json 无法核验中间关键帧状态"
@@ -1114,6 +1130,9 @@ def _verify_kf_consumption_gate(chapter_dir: Path, manifest: dict, stage: str, *
         affected = list(all_shots)
         unattributable = bool(quality_has_kf and not quality_shots)
     else:
+        # 2026-12-11（逐镜混合策略 P0）：只有**本次实际消费 kf** 的镜头才要求
+        # strict 闭合；first_last / first_only 镜头的历史 kf 未闭合项是合法的
+        # advisory 记录，不得把整章挡在 kf_gate_mode_mismatch 之外。
         affected = [s for s in all_shots if s in set(consuming)]
         unattributable = bool(quality_has_kf and not quality_shots)
     if not invalid_mode and not affected and not unattributable:
