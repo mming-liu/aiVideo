@@ -169,6 +169,12 @@ def merge_acceptances(payloads: dict[int, dict], policies: dict[int, str],
     except Exception as exc:                                 # noqa: BLE001
         merged["cut_continuity_warnings"] = []
         merged["cut_continuity_error"] = str(exc)[:300]
+    both_endpoints = {idx for idx in payloads
+                      if {"ff", "lf"} <= set(requirements[str(idx)].get("frames") or [])}
+    if work_dir is not None and both_endpoints:
+        from step02a_frame_gen.continuity_acceptance import apply_continuity_gate
+
+        apply_continuity_gate(merged, script, work_dir, both_endpoints)
     return merged
 
 
@@ -302,7 +308,7 @@ def run_verify_only(script_path: Path, work_dir: Path, *,
         if isinstance(s, dict) and s.get("index") is not None:
             units_by_idx[int(s["index"])] = s
     characters = list(script.get("characters") or [])
-    from shared.spatial_contract import build_spatial_context as _bsc
+    from shared.frame_world_projection import build_step02a_spatial_context as _bsc
     spatial_context = _bsc(script)
 
     from shared.video_media_plan import kf_consumption_enabled
@@ -335,6 +341,12 @@ def run_verify_only(script_path: Path, work_dir: Path, *,
 
     merged = merge_acceptances(payloads, policies, script,
                                work_dir=work_dir, only_shot_ids=shots)
+    if merged.get("status") != "PASS":
+        print(json.dumps({"ok": False, "code": "continuity_not_admitted",
+                          "problems": merged.get("missing") or [],
+                          "visual_continuity": merged.get("visual_continuity"),
+                          "image_posts": 0, "vision_qc_calls": 0}, ensure_ascii=False))
+        return 1
     target = chapter_dir() / "step02a_quality.json"
     visual_target = Path(work_dir) / "visual_plan.json"
     stamp = datetime.now().strftime("%Y%m%dT%H%M%S")
@@ -389,7 +401,7 @@ def recheck_failed_qc(
     work_dir = Path(work_dir)
     script = json.loads(script_path.read_text(encoding="utf-8"))
     chars = list(script.get("characters") or [])
-    from shared.spatial_contract import build_spatial_context as _bsc
+    from shared.frame_world_projection import build_step02a_spatial_context as _bsc
     spatial_context = _bsc(script)
     units: list[dict] = []
     if isinstance(script.get("hook"), dict):

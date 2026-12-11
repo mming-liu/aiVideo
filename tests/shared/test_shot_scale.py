@@ -192,10 +192,13 @@ def test_qc_keeps_gaze_question_for_unlabeled_legacy_shot():
 # ---------------------------------------------------------------------------
 # SC4：隔离刷新只允许 .tmp/ 下的章节
 # ---------------------------------------------------------------------------
-def test_isolated_refresh_refuses_paths_outside_tmp(tmp_path):
+def test_isolated_refresh_refuses_paths_outside_tmp():
+    from pathlib import Path
     from tools import production_context as pc
+    # The pytest basetemp can legitimately live under the repository's .tmp.
+    never_allowed = Path(pc.__file__).resolve().parent.parent / "not-under-dot-tmp"
     with pytest.raises(pc.ContextError) as exc:
-        pc.refresh_isolated_quality(tmp_path / "anything")
+        pc.refresh_isolated_quality(never_allowed)
     assert exc.value.code == "isolated_refresh_outside_tmp"
 
 

@@ -129,7 +129,7 @@ QC_CONTRACT_VERSION = 3
 QC_PROMPT_VERSION = "2026-11-27.f2"
 # compare_v2 新增了载具、承载面和串物检查。旧 compare_v2 PASS 不能替代这些检查；
 # legacy 协议没有变化，不能连带使它的 sidecar 过期。
-COMPARE_QC_PROTOCOL = "vehicle_scope_v3"
+COMPARE_QC_PROTOCOL = "visual_evidence_v4"
 REQUEST_SNAPSHOT_SCHEMA = 1
 
 #: 图片 QC 模式（Q05）：`compare_v2` = **默认**单次多图并排对比路径；
@@ -478,37 +478,42 @@ def frame_qc_contract_digest(
         payload["spatial_facts"] = spatial
     # 尺寸行只对带空间字段的镜头入指纹：旧格式镜头的文本匹配尺寸不参与指纹，
     # 否则写侧与读侧是否带上下文不同就会误判失效（旧记录会被冒充无效）。
-    from shared.spatial_contract import _has_spatial_fields
-    if spatial_context is not None and _has_spatial_fields(shot):
-        from shared.spatial_contract import SpatialBindingError
+    from shared.frame_world_projection import frame_world_props
+    from shared.spatial_contract import SpatialBindingError, _has_spatial_fields
+
+    if frame_kind == "first_frame":
+        fid = "ff"
+    elif frame_kind == "last_frame":
+        fid = "lf"
+    elif frame_kind == "keyframe" and kf_index is not None:
+        fid = f"kf{kf_index}"
+    else:
+        fid = None
+    props = frame_world_props(shot, fid, spatial_context)
+    if props:
+        payload["world_props"] = props
+    if spatial_context is not None and (
+        _has_spatial_fields(shot) or isinstance(shot.get("frame_assets"), dict)
+    ):
         from shared.vimax_bridge import _inject_object_size_anchor
-        if frame_kind == "first_frame":
-            fid = "ff"
-        elif frame_kind == "last_frame":
-            fid = "lf"
-        elif frame_kind == "keyframe" and kf_index is not None:
-            fid = f"kf{kf_index}"
-        else:
-            fid = None
+        from shared.vimax_bridge_parts.contract_and_refs import _current_asset_specs
+
         try:
             size = (_inject_object_size_anchor(shot, "", spatial_context=spatial_context,
                                                frame_id=fid) or "").strip("。")
         except SpatialBindingError as exc:
-            # 绑定非法时把错误本身写进指纹：旧验收必然失效，不会把错误当作无尺寸通过
+            # A failed binding changes identity too: never reuse a prior PASS.
             size = f"BINDING_ERROR:{exc}"
         if size:
             payload["size_anchor"] = size
-        # 本帧实际绑定空间的参考策略（required / preferred / text_only）入指纹：
-        # 策略变化决定是否必须带参考图，旧的无参考记录因此失效。只取本帧绑定的空间，
-        # 全章其他无关空间的改动不影响本帧。
-        from shared.spatial_contract import bound_space_specs
         try:
-            policy = [[s["space_id"], s["reference"]]
-                      for s in bound_space_specs(shot, spatial_context, fid)]
+            specs, authoritative = _current_asset_specs(shot, spatial_context, fid)
+            if authoritative:
+                payload["reference_policy"] = [
+                    [row["space_id"], row["scene_object"], row["reference"]] for row in specs
+                ]
         except SpatialBindingError as exc:
-            policy = f"BINDING_ERROR:{exc}"
-        if policy:
-            payload["reference_policy"] = policy
+            payload["reference_policy"] = f"BINDING_ERROR:{exc}"
     canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 

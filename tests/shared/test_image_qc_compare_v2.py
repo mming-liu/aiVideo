@@ -86,6 +86,11 @@ def _pass_payload(person_count: int = 1) -> dict:
         "duplicate_character_clone": {"pass": True, "reason": ""},
         "subject_edge_crop": {"pass": True, "reason": ""},
         "body_overlap_trample": {"pass": True, "reason": ""},
+        "held_prop_unsupported": {
+            "verdict": "pass", "confidence": 0.95,
+            "evidence": {"subject": "桨", "location_in_frame": "手部",
+                         "observation": "手指握桨", "visibility": "visible"},
+        },
     }
 
 
@@ -496,7 +501,7 @@ def test_current_qc_rule_version_mode_segment_follows_default(monkeypatch):
 
     monkeypatch.delenv("QC_IMAGE_MODE", raising=False)
     default_fp = iq.current_qc_rule_version()
-    assert default_fp == base + "|review:vehicle_scope_v3|mode:compare_v2"
+    assert default_fp == base + "|review:visual_evidence_v4|mode:compare_v2"
     # 默认与显式 compare_v2 必须等价。
     monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
     assert iq.current_qc_rule_version() == default_fp
@@ -536,7 +541,7 @@ def test_mode_switch_invalidates_sidecar_both_ways(tmp_path, monkeypatch):
 
     base = _legacy_base_fingerprint()
     default_fp = iq.current_qc_rule_version()
-    assert default_fp == base + "|review:vehicle_scope_v3|mode:compare_v2"
+    assert default_fp == base + "|review:visual_evidence_v4|mode:compare_v2"
     assert iq.qc_image_mode() == "compare_v2"
 
     # 显式 legacy：指纹恢复基线公式（Q04/Q05 硬约束），写出的通过 sidecar 有效

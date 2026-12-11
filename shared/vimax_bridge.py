@@ -222,7 +222,7 @@ async def build_working_dir(
     if not shots:
         raise ValueError("script_result.json 中无 shots")
     # S04：空间上下文只来自本次运行的 script_path，不回退读取其他脚本
-    from shared.spatial_contract import build_spatial_context
+    from shared.frame_world_projection import build_step02a_spatial_context as build_spatial_context
     spatial_context = build_spatial_context(script)
 
     working_dir = Path(working_dir)
@@ -734,32 +734,37 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
             })
             scene_refs = []
             _bridge_log(f"  [bridge] 镜头{shot.get('index','?')}: 特写帧跳过场景资产图（防广角拉构图）")
+    _ref_frame_id = ("ff" if for_frame == "首帧" else "lf" if for_frame == "尾帧"
+                     else (f"kf{kf_index}" if kf_index is not None else None))
+    from shared.vimax_bridge_parts.contract_and_refs import _current_asset_specs
+
+    _, authoritative_assets = _current_asset_specs(shot, spatial_context, _ref_frame_id)
+    if empty_scene and not authoritative_assets:
+        space_refs = []
+    else:
+        space_refs = _collect_space_object_refs(
+            shot, spatial_context=spatial_context, frame_id=_ref_frame_id)
     if empty_scene:
         style_anchor_used = False
         if not scene_refs:
             _sa = _resolve_style_anchor_path()
-            if _sa and _sa not in scene_refs:
-                scene_refs.append(_sa)
+            if _sa:
+                scene_refs = [_sa]
                 style_anchor_used = True
+        ordered = list(dict.fromkeys([*space_refs, *scene_refs]))[:limit]
         if return_buckets:
-            return {"refs": scene_refs[:limit],
-                    "buckets": [("scene", scene_refs[:limit])],
-                    "omissions": omissions,
-                    "missing": [],
+            return {"refs": ordered, "buckets": [("scene", ordered)],
+                    "omissions": omissions, "missing": [],
                     "identity_reference": "empty_scene",
                     "style_anchor_used": style_anchor_used}
-        return scene_refs[:limit]
+        return ordered
 
-    _ref_frame_id = ("ff" if for_frame == "首帧" else "lf" if for_frame == "尾帧"
-                     else (f"kf{kf_index}" if kf_index is not None else None))
-    space_refs = _collect_space_object_refs(shot, spatial_context=spatial_context,
-                                            frame_id=_ref_frame_id)
     # WP2：组内人-载具比例母帧（scale_anchor）——同组已有 QC 通过的实景基准帧时，
     # 用它替代无人的白底载具道具图，给模型「人相对载具应占多大」的比例依据。
     # 空镜在函数前半段已提前返回，不会走到这里（人物不会被母帧引回画面）。
     # include_scale_anchor=False 时不挂载（基础集用于缓存身份/计划状态）。
     _scale_anchor_used = ""
-    if include_scale_anchor:
+    if include_scale_anchor and not authoritative_assets:
         try:
             from shared.scale_anchor import (anchor_ref_for_shot, space_kinds_of,
                                              is_frame_usable)
@@ -2926,6 +2931,7 @@ def _inject_frame_spec(
     characters: list | None,
     frame_kind: str,
     kf_index: int | None = None,
+    world_props: dict | None = None,
 ) -> str:
     """v6.57+ per-frame spec 驱动的角色锚定注入（替代 _inject_character_costume）.
 
@@ -2972,6 +2978,16 @@ def _inject_frame_spec(
             current = ent.get("current") or {}
             static = str(ent.get("identity") or "").strip()
             bank_dynamic = str(ent.get("dynamic_bank") or "").strip()
+            if world_props:
+                from shared.frame_world_projection import owned_world_appearance
+
+                aliases = {ident, *(_char_aliases(ident, characters) or [])}
+                static, bank_dynamic, overrides = owned_world_appearance(
+                    static, bank_dynamic, aliases, world_props)
+                if overrides:
+                    lead = f"【当前帧外观】{ident}：" + "，".join(overrides)
+                    if lead not in desc:
+                        desc = f"{lead}。{desc}"
             explicit_states = current.get("states")
             _current_state_text = " ".join(filter(None, [
                 str(current.get("pose") or ""),
@@ -3031,10 +3047,11 @@ def _inject_frame_spec(
 
 
 def _inject_frame_spec_and_closeup(desc: str, shot: dict, characters: list | None,
-                                   frame_kind: str, kf_index: int | None = None) -> str:
+                                   frame_kind: str, kf_index: int | None = None,
+                                   world_props: dict | None = None) -> str:
     """_inject_frame_spec + 特写构图指令（统一注入点，生成链/QC 重建链同走）."""
     text = _inject_frame_spec(desc, shot, characters,
-                              frame_kind=frame_kind, kf_index=kf_index)
+                              frame_kind=frame_kind, kf_index=kf_index, world_props=world_props)
     if "特写" not in text:
         directive = _closeup_directive(shot, frame_kind, kf_index)
         if directive:
@@ -3164,10 +3181,25 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
     # 尺寸绑定按帧解析：首帧 ff、尾帧 lf、关键帧 kf{索引}（与 frame_layouts 口径一致）
     _frame_id = ("ff" if frame_kind == "first_frame" else "lf" if frame_kind == "last_frame"
                  else (f"kf{kf_index}" if kf_index is not None else None))
+    from shared.frame_world_projection import frame_world_props, visible_placed_world_props, visible_world_holds
+
+    world_props = frame_world_props(shot, _frame_id, spatial_context)
+    placed = visible_placed_world_props(shot, _frame_id, world_props) if world_props and _frame_id else []
+    holds = visible_world_holds(shot, frame_kind, kf_index, world_props) if world_props else []
+
+    def stateful_description(base):
+        parts = [base.rstrip("。")]
+        if placed:
+            parts.append(f"【当前取景内留置物件】{'、'.join(placed)}仍在原位置，不增加无关道具")
+        if holds:
+            parts.append(f"【当前取景内手持物件】按原持有人保持{'、'.join(holds)}")
+        return "。".join(parts) if len(parts) > 1 else base
+
     if frame_kind == "first_frame":
         base = desc if desc is not None else (shot.get("ff_desc") or shot.get("prompt") or "")
-        text = preprocess_prompt_for_image(base)
-        text = _inject_frame_spec_and_closeup(text, shot, chars, frame_kind="first_frame")
+        text = preprocess_prompt_for_image(stateful_description(base))
+        text = _inject_frame_spec_and_closeup(text, shot, chars, frame_kind="first_frame",
+                                             world_props=world_props)
         text = _inject_object_size_anchor(shot, text, spatial_context=spatial_context, frame_id=_frame_id)
         text = _inject_tone_anchor(shot, text)
         anchor = _extract_char_layout(shot, chars,
@@ -3181,11 +3213,11 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
             text = f"{text}。{prop}"
         text = sanitize_prompt(ensure_prefix(text, style_prefix_for_canvas(frame_canvas_ratio(), orient=True)), verbose=False)
         return _dedupe_prompt_clauses(
-            add_image_strict_constraints(text, "首帧", shot=shot, characters=chars))
+            add_image_strict_constraints(text, "首帧", shot=shot, characters=chars, declared_holds=holds))
 
     if frame_kind == "last_frame":
         base = desc if desc is not None else (shot.get("lf_desc") or shot.get("prompt") or "")
-        text = preprocess_prompt_for_image(base)
+        text = preprocess_prompt_for_image(stateful_description(base))
         _ff_core = str(shot.get("ff_desc") or "").strip()
         _lf_core = str(shot.get("lf_desc") or "").strip()
         if _ff_core and _lf_core and _ff_core != _lf_core:
@@ -3221,7 +3253,8 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
                     f"{bg_lock}{plaque_keep}。\n%s"
                     % text
                 )
-        text = _inject_frame_spec_and_closeup(text, shot, chars, frame_kind="last_frame")
+        text = _inject_frame_spec_and_closeup(text, shot, chars, frame_kind="last_frame",
+                                             world_props=world_props)
         text = fix_lf_desc_gaze(text, shot, chars)
         text = _inject_object_size_anchor(shot, text, spatial_context=spatial_context, frame_id=_frame_id)
         text = _inject_tone_anchor(shot, text)
@@ -3254,7 +3287,7 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
                     f"可与首帧/参考图的景别、机位、人物位置不同，表现动作演变的最终状态。")
         text = sanitize_prompt(ensure_prefix(text, style_prefix_for_canvas(frame_canvas_ratio(), orient=True)), verbose=False)
         return _dedupe_prompt_clauses(
-            add_image_strict_constraints(text, "尾帧", shot=shot, characters=chars))
+            add_image_strict_constraints(text, "尾帧", shot=shot, characters=chars, declared_holds=holds))
 
     if frame_kind == "keyframe":
         kfs = shot.get("keyframes") or []
@@ -3268,9 +3301,9 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
         else:
             base = str(shot.get("prompt") or "").strip()
             kf_raw = base
-        text = preprocess_prompt_for_image(base)
+        text = preprocess_prompt_for_image(stateful_description(base))
         text = _inject_frame_spec_and_closeup(
-            text, shot, chars, frame_kind="keyframe", kf_index=kf_index)
+            text, shot, chars, frame_kind="keyframe", kf_index=kf_index, world_props=world_props)
         text = _inject_object_size_anchor(shot, text, spatial_context=spatial_context, frame_id=_frame_id)
         text = _inject_tone_anchor(shot, text)
         role_scan = " ".join(filter(None, [
@@ -3303,7 +3336,7 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
         text = sanitize_prompt(ensure_prefix(text, style_prefix_for_canvas(frame_canvas_ratio(), orient=True)), verbose=False)
         return _dedupe_prompt_clauses(
             add_image_strict_constraints(
-                text, "关键帧", shot=shot, characters=chars, kf_index=kf_index))
+                text, "关键帧", shot=shot, characters=chars, declared_holds=holds, kf_index=kf_index))
 
     raise ValueError("frame_kind 必须是 first_frame / last_frame / keyframe")
 

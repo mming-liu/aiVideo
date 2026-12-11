@@ -1710,7 +1710,8 @@ def _legal_handheld_props(shot: dict, frame_type: str, proj: dict | None,
 def add_image_strict_constraints(prompt: str, frame_type: str = "首帧",
                                  shot: dict | None = None,
                                  characters: list | None = None,
-                                 kf_index: int | None = None) -> str:
+                                 kf_index: int | None = None,
+                                 declared_holds: list[str] | None = None) -> str:
     """为图片生成添加严格约束，防止 AI 幻觉生成错误画面。
 
     frame_type: "首帧"、"尾帧" 或 "关键帧"
@@ -1970,7 +1971,9 @@ def add_image_strict_constraints(prompt: str, frame_type: str = "首帧",
         if not has_threat and not any(w in shot_text for w in WEAPON_WORDS) \
                 and not any(w in prompt for w in WEAPON_WORDS):
             _props_desc = _frame_props_scan_text(shot, frame_type)
-            _legal_hold = _legal_handheld_props(shot, frame_type, _proj, kf_index)
+            _legal_hold = list(dict.fromkeys([
+                *_legal_handheld_props(shot, frame_type, _proj, kf_index), *(declared_holds or []),
+            ]))
             _explicit_empty_hand = any(
                 w in _props_desc for w in ("空手", "徒手", "赤手", "两手空空"))
             if _legal_hold and not _explicit_empty_hand:
@@ -2029,6 +2032,19 @@ def add_image_strict_constraints(prompt: str, frame_type: str = "首帧",
                 )
             ]
             char_names = list(dict.fromkeys(_display_name(e) for e in _count_entities))
+            from shared.frame_spec import get_frame_spec
+
+            for covered in get_frame_spec(shot, _frame_kind, kf_index):
+                name = str(covered.get("name") or "").strip()
+                occluder = str(covered.get("occluded_by") or "").strip()
+                if (name and name not in char_names and occluder
+                        and covered.get("presence") == "present"
+                        and covered.get("visibility_reason") == "occluded"):
+                    char_names.append(name)
+                    strict_constraints += (
+                        f"【遮挡人物】{name}仍在画内，由{occluder}遮挡；"
+                        "按本帧位置与遮挡证据保留对应轮廓，不强求露脸，不补成另一个人。"
+                    )
             if not char_names:
                 strict_constraints += (
                     "【人物数量限制】本帧画面无人出镜（总共0人），"

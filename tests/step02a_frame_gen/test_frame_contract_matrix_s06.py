@@ -170,7 +170,20 @@ def test_domain_a_indoor_repair_titles_states_portraits_and_qc_lifecycle(tmp_pat
     assert len(ff_call["refs"]) == 3  # scene + p1 + p2
     assert p1 in ff_call["refs"] and p2 in ff_call["refs"]
 
-    # Final acceptance PASS after retry passed QC
+    # Per-frame retry succeeds, but final admission also needs pair evidence.
+    before_pair = ipq.build_image_product_quality(script, work_dir, media_policy="first_last")
+    assert before_pair["qc_ok"] and before_pair["status"] == "BLOCK"
+    from step02a_frame_gen.continuity_acceptance import build_continuity_acceptance
+
+    pair = build_continuity_acceptance(script, work_dir)["within_shot"][0]
+    pair_evidence = {
+        "source": "human", "left_sha256": pair["left"]["sha256"],
+        "right_sha256": pair["right"]["sha256"], "contract_sha256": pair["contract_sha256"],
+        "checks": {k: {"status": "pass", "observation": "测试冻结的镜内动作证据"}
+                   for k in pair["required_checks"]},
+    }
+    (work_dir / "visual_continuity_evidence.json").write_text(
+        json.dumps({"pairs": {pair["pair_id"]: pair_evidence}}), encoding="utf-8")
     rep = ipq.write_image_product_quality(script, work_dir, media_policy="first_last")
     assert rep["status"] == "PASS"
     assert rep["file_ok"] is True and rep["qc_ok"] is True

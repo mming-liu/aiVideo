@@ -141,7 +141,7 @@ def test_compare_v2_closeup_allows_out_of_frame_feet_and_blocks_scale_bypass():
         support_surface_mismatch={
             "verdict": "needs_review",
             "reason": "特写仅见胸肩以上，脚部与船板的接触关系被裁切遮挡，无法确认",
-            "evidence": {"visible_contact": "", "expected_surface": "船板"},
+            "evidence": {"visible_contact": "", "expected_surface": "船板", "contact_visibility": "cropped"},
             "confidence": 0.6,
         },
     ), ensure_ascii=False)
@@ -230,8 +230,8 @@ def build_review_context_for_test(shot: dict) -> dict:
 
 
 def test_old_vehicle_scope_v2_sidecar_becomes_qc_stale(tmp_path):
-    """升级到 vehicle_scope_v3 后，旧版 vehicle_scope_v2 放行的 sidecar 必须自动判为 qc_stale."""
-    from shared.image_qc_parts.contract_and_sidecar import (
+    """升级到 visual_evidence_v4 后，旧版 vehicle_scope_v2 放行的 sidecar 必须自动判为 qc_stale."""
+    from shared.image_qc import (
         build_qc_frame_meta,
         frame_identity,
         qc_state,
@@ -243,7 +243,7 @@ def test_old_vehicle_scope_v2_sidecar_becomes_qc_stale(tmp_path):
     shot = {"index": 1, "ff_desc": "方辰立于船头", "frame_layouts": {"ff": [{"name": "方辰"}]}}
     meta = build_qc_frame_meta(shot, "first_frame", [{"identifier": "方辰"}], frame_path=img)
     old_meta = dict(meta)
-    old_meta["qc_rule_version"] = str(meta["qc_rule_version"]).replace("vehicle_scope_v3", "vehicle_scope_v2")
+    old_meta["qc_rule_version"] = str(meta["qc_rule_version"]).replace("visual_evidence_v4", "vehicle_scope_v2")
     sidecar_path(img).write_text(json.dumps({
         "schema_version": 2,
         "status": "qc_passed",

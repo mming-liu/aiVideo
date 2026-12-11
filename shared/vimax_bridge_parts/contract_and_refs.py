@@ -826,8 +826,31 @@ def _is_space_object_prop(entry: dict) -> bool:
         w in category for w in ("船", "车", "轿", "辇", "舟")
     )
 
-def _bound_space_object_refs(shot: dict, specs: list[dict], frame_id: str | None) -> list[str]:
-    """按空间绑定精确取道具资产图（scene_object 名 = 道具库 identifier，不做文本猜测）。
+def _space_asset_terms(entry: dict) -> set[str]:
+    terms = [entry.get("subtype")]
+    for field in ("aliases", "consistent_terms"):
+        value = entry.get(field)
+        if isinstance(value, (list, tuple)):
+            terms.extend(value)
+    return {term.strip() for term in terms if isinstance(term, str) and term.strip()}
+
+
+def _space_asset_candidates(bank, name: str, obj: dict, known: set[str]) -> list[str]:
+    """Match only canonical identifiers or whole producer-declared terms."""
+    if name in known:
+        return [name]
+    wanted = {name} | _space_asset_terms(obj)
+    matches = []
+    for identifier in sorted(known):
+        entry = bank.get_prop(identifier) or {}
+        if _is_space_object_prop(entry) and wanted & ({identifier} | _space_asset_terms(entry)):
+            matches.append(identifier)
+    return matches
+
+
+def _bound_space_object_refs(shot: dict, specs: list[dict], frame_id: str | None, *,
+                             spatial_context: dict | None = None) -> list[tuple[str, str]]:
+    """按空间绑定取道具资产图：优先同名，否则仅接受明确称呼或形制的唯一精确匹配。
 
     每个绑定经现有 `resolve_prop` 核对画风判据与选中图可用性。`required` 缺失抛
     `SpatialBindingError` 阻断该帧；`preferred` 缺失登记降级并跳过；`text_only` 不取图。
@@ -848,15 +871,20 @@ def _bound_space_object_refs(shot: dict, specs: list[dict], frame_id: str | None
             raise SpatialBindingError(f"帧 {frame_id or '?'} 的必需空间参考无法读取道具资产库：{exc}") from exc
         note_degraded("shared/vimax_bridge_parts/contract_and_refs.py:spatial_bank_unreadable", exc)
         return []
-    refs: list[str] = []
+    refs: list[tuple[str, str]] = []
+    objects = (spatial_context or {}).get("scene_objects") or {}
     for spec in needed:
         name = spec["scene_object"]
         img = None
         problem = None
-        if name not in known:
-            problem = f"空间 {spec['space_id']} 绑定的 {name} 在道具资产库中没有同名条目"
+        obj = objects.get(name)
+        candidates = _space_asset_candidates(bank=pbank, name=name,
+                                             obj=obj if isinstance(obj, dict) else {}, known=known)
+        if len(candidates) != 1:
+            problem = (f"空间 {spec['space_id']} 绑定的 {name} 没有唯一的道具库精确匹配"
+                       f"（候选：{candidates}）")
         else:
-            resolved = pbank.resolve_prop(name)
+            resolved = pbank.resolve_prop(candidates[0])
             if not resolved.get("ok"):
                 problem = f"画风判据未通过（{resolved.get('reason')}）"
             else:
@@ -903,17 +931,88 @@ def allocate_frame_refs(*, space_tiers: list[tuple[str, str]], identity_refs: li
     return out
 
 
+def _current_asset_specs(shot, spatial_context, frame_id):
+    """Return (bindings, authoritative frame evidence) shared by refs and dimensions."""
+    from shared.frame_spec import is_on_screen
+    from shared.spatial_contract import bound_space_specs, frame_entries_of
+
+    declared = shot.get("frame_assets")
+    declared = declared if isinstance(declared, dict) else {}
+    if frame_id is None:
+        buckets = [declared.get("ff"), declared.get("lf"), *(declared.get("kfs") or [])]
+    elif frame_id.startswith("kf") and frame_id[2:].isdigit():
+        items = declared.get("kfs") or []
+        index = int(frame_id[2:])
+        buckets = [items[index]] if index < len(items) else []
+    else:
+        buckets = [declared.get(frame_id)]
+    explicit = any(isinstance(bucket, list) for bucket in buckets)
+    ids = list(dict.fromkeys(a.strip() for b in buckets if isinstance(b, list)
+                            for a in b if isinstance(a, str) and a.strip()))
+    entries = [e for fid, rows in frame_entries_of(shot) if frame_id is None or fid == frame_id
+               for e in rows if isinstance(e, dict)]
+    supports = [e.get("support") for e in entries if (
+        e.get("presence") not in ("absent", "departed")
+        and e.get("visibility_reason") != "outside_frame"
+        and (is_on_screen(e) or e.get("visibility_reason") == "occluded")
+        and isinstance(e.get("support"), dict))]
+    supports = [{"id": sid} for sid in ids] + supports
+    if explicit and spatial_context is None:
+        raise SpatialBindingError(f"帧 {frame_id or '?'} 登记了空间资产但未提供空间上下文")
+    spaces = (spatial_context or {}).get("spaces") or []
+    registered = {sp.get("id") for sp in spaces if isinstance(sp, dict)}
+    missing = set(ids) - registered
+    if missing:
+        raise SpatialBindingError(f"帧 {frame_id or '?'} 登记了未知空间实例 {sorted(missing)}")
+
+    # Reuse the existing strict ID/reference-policy validator on the selected frame only.
+    bound_space_specs(shot, spatial_context, frame_id)
+    synthetic = {"frame_layouts": {"ff": [{"support": support} for support in supports]}}
+    specs = bound_space_specs(synthetic, spatial_context, "ff")
+    objects = (spatial_context or {}).get("scene_objects") or {}
+    if not explicit:
+        # Legacy support.kind can identify a vehicle only when the asset bank is unambiguous.
+        kind_map = {"船": "boat", "舟": "boat", "boat": "boat", "车": "carriage",
+                    "马车": "carriage", "carriage": "carriage"}
+        for support in supports:
+            kind = kind_map.get(support.get("kind"))
+            if support.get("id") or not kind:
+                continue
+            if any(_object_visual_category(x["scene_object"], objects.get(x["scene_object"]) or {})
+                   == kind for x in specs):
+                continue
+            names = [name for name, obj in objects.items() if isinstance(obj, dict)
+                     and _object_visual_category(name, obj) == kind]
+            if len(names) == 1:
+                specs.append({"space_id": "", "scene_object": names[0], "reference": "preferred"})
+    has_ids = any(isinstance(e.get("support"), dict) and e["support"].get("id") for e in entries)
+    return specs, explicit or has_ids or bool(specs)
+
+
+def _legacy_asset_frame(shot: dict, frame_id: str | None) -> dict:
+    if frame_id is None:
+        return shot
+    key = {"ff": "ff_desc", "lf": "lf_desc"}.get(frame_id)
+    desc = shot.get(key, "") if key else ""
+    if frame_id.startswith("kf") and frame_id[2:].isdigit():
+        frames = shot.get("keyframes") or []
+        index = int(frame_id[2:])
+        if index < len(frames) and isinstance(frames[index], dict):
+            desc = frames[index].get("desc") or ""
+    return {**shot, "ff_desc": desc or "", "lf_desc": "", "motion_desc": "",
+            "prompt": "", "main_subject": ""}
+
+
 def _collect_space_refs_tiered(shot: dict, *, spatial_context: dict | None = None,
                                frame_id: str | None = None) -> list[tuple[str, str]]:
     """空间参考及其策略：[(required|preferred, 图片路径)]。
 
     绑定路径保留每个空间的策略；旧文本匹配路径无策略信息，统一按 preferred 处理。
     """
-    from shared.spatial_contract import bound_space_specs
-    specs = bound_space_specs(shot, spatial_context, frame_id)
-    if specs:
-        return _bound_space_object_refs(shot, specs, frame_id)
-    return [("preferred", p) for p in _legacy_space_object_refs(shot)]
+    specs, authoritative = _current_asset_specs(shot, spatial_context, frame_id)
+    if authoritative:
+        return _bound_space_object_refs(shot, specs, frame_id, spatial_context=spatial_context)
+    return [("preferred", p) for p in _legacy_space_object_refs(_legacy_asset_frame(shot, frame_id))]
 
 
 def _collect_space_object_refs(shot: dict, *, spatial_context: dict | None = None,
@@ -1292,7 +1391,8 @@ def _object_visual_category(name: str, obj: dict) -> str:
     return ""
 
 
-def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True) -> str:
+def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True,
+                 whole_asset: bool = True) -> str:
     """单个场景物体的视觉比例子句（按实参 subtype/length_m/width_m/structure 动态生成）.
 
     WP2b（2026-12-10）：`capacity` 是资产属性（如「可容2-3人，舱中可生炭炉、
@@ -1360,7 +1460,9 @@ def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True) -> st
                     "在船人物的脚或坐姿落在船舱木板内侧，不悬空、不落到船外水面"
                 )
         if is_open_deck:
-            size_desc += "，平底敞口木舟，严禁出现船篷、乌篷或遮棚顶，敞口无遮挡，舱面完全敞开可见"
+            size_desc += "，平底敞口木舟，严禁出现船篷、乌篷或遮棚顶"
+            if whole_asset:
+                size_desc += "，舱面完全敞开可见"
         return size_desc
 
     if kind == "carriage":
@@ -1404,7 +1506,7 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
     """
     if spatial_context is None:
         from shared.spatial_contract import _has_spatial_fields
-        if isinstance(shot, dict) and _has_spatial_fields(shot):
+        if isinstance(shot, dict) and (_has_spatial_fields(shot) or "frame_assets" in shot):
             # 带空间字段的镜头缺上下文：明确阻断，不回退读取任何其他脚本（含正式章）
             raise SpatialBindingError("镜头带空间字段但缺少空间上下文（候选或正式脚本未提供），拒绝补缺")
         from shared.degrade import note_degraded
@@ -1414,8 +1516,10 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
     objs = spatial_context.get("scene_objects") or {}
     if not isinstance(objs, dict):
         objs = {}
-    from shared.spatial_contract import bound_scene_object_names
-    bound = bound_scene_object_names(shot, spatial_context, frame_id)
+    specs, authoritative = _current_asset_specs(shot, spatial_context, frame_id)
+    bound = list(dict.fromkeys(spec["scene_object"] for spec in specs))
+    from shared.frame_spec import resolve_shot_scale
+    is_wide = resolve_shot_scale(shot) == "wide"
     if bound:
         missing = [n for n in bound if not isinstance(objs.get(n), dict)]
         if missing:
@@ -1423,9 +1527,6 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
                 f"帧 {frame_id or '?'} 绑定的 scene_object {missing} 不在 scene_objects 中")
         clauses = []
         seen_kinds: set[str] = set()
-        _non_wide_boat = False
-        from shared.frame_spec import resolve_shot_scale
-        _is_wide_shot = (resolve_shot_scale(shot) == "wide")
         _has_large_obj = False
         for n in bound:
             obj = objs[n]
@@ -1434,12 +1535,12 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
                 _len = float(obj.get("length_m") or 0)
             except (TypeError, ValueError):
                 _len = 0.0
-            if _len >= 2.5 and not _is_wide_shot:
+            if _len >= 2.5 and not is_wide:
                 _has_large_obj = True
             include_tail = (not kind) or (kind not in seen_kinds)
             if kind:
                 seen_kinds.add(kind)
-            c = _size_clause(n, obj, include_scale_tail=include_tail)
+            c = _size_clause(n, obj, include_scale_tail=include_tail, whole_asset=is_wide)
             if c:
                 clauses.append(c)
         if not clauses:
@@ -1456,6 +1557,9 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
         text = re.sub(r"[（(][^（）()]*\d+(?:\.\d+)?米[^（）()]*[）)]", "", text)
         addition = "。".join(c for c in clauses if c not in text)
         return f"{text}。{addition}" if addition else text
+    if authoritative:
+        return text
+    shot = _legacy_asset_frame(shot, frame_id)
     loc = shot.get("location", "") or shot.get("scene", "") or ""
     if not loc or not objs:
         return text
@@ -1468,7 +1572,7 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
             shot.get("main_subject", ""),
         ]))
         for name, obj in iter_matched_scene_objects(objs, loc, probe):
-            clause = _size_clause(name, obj)
+            clause = _size_clause(name, obj, whole_asset=is_wide)
             if not clause:
                 continue
             # 幂等判重先于剥离（同 bound 路径）：剥离正则会剥掉子句自带的

@@ -132,7 +132,16 @@ def _pass_payload(*, new_checks: bool = True, person_count: int = 1) -> dict:
         payload["vehicle_scale_shrunk"] = _vehicle_pass()
         payload["support_surface_mismatch"] = _support_pass()
         payload["unspecified_prop_visible"] = _prop_pass()
+        payload["held_prop_unsupported"] = _held_pass()
     return payload
+
+
+def _held_pass() -> dict:
+    return {
+        "verdict": "pass", "confidence": 0.95,
+        "evidence": {"subject": "桨", "location_in_frame": "右手",
+                     "observation": "手指握住桨柄", "visibility": "visible"},
+    }
 
 
 def _vehicle_pass() -> dict:
@@ -141,7 +150,8 @@ def _vehicle_pass() -> dict:
 
 
 def _support_pass() -> dict:
-    return {"verdict": "pass", "reason": "", "evidence": {}, "confidence": 0.0}
+    return {"verdict": "pass", "reason": "", "confidence": 0.95,
+            "evidence": {"contact_visibility": "visible", "visible_contact": "坐骨接触船头板"}}
 
 
 def _prop_pass() -> dict:
@@ -158,6 +168,7 @@ def _vehicle_fail(*, evidence: dict | None = None, confidence=0.85,
             "visible_span": "同深度船体可见宽度不足人物肩宽两倍",
             "person_volume": "人物身高约为可见船长的 1.1 倍",
             "reference": "船舱横向木板只容一人跪坐",
+            "reference_type": "target_same_plane",
         },
         "confidence": confidence,
         "mitigated_by": list(mitigated_by or []),
@@ -642,13 +653,14 @@ def test_missing_new_fields_on_vehicle_frame_is_needs_review_not_clean():
     assert res.needs_review is True
     assert res.has_hallucination is True
     assert any(i.category == "needs_review" for i in res.issues)
+    assert "held_prop_unsupported" in {row["field"] for row in res.review["fields"]}
 
 
 @pytest.mark.parametrize("field", ["vehicle_scale_shrunk", "support_surface_mismatch",
                                    "unspecified_prop_visible"])
 def test_evidence_gated_field_accepts_legacy_pass_bool(field):
     """兼容模型按旧协议返回 {pass: true}：仍判通过."""
-    payload = _pass_payload(new_checks=False)
+    payload = _pass_payload()
     payload[field] = {"pass": True, "reason": ""}
     if field == "vehicle_scale_shrunk":
         payload["support_surface_mismatch"] = _support_pass()

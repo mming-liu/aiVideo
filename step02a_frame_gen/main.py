@@ -71,7 +71,7 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
     with open(script_path, "r", encoding="utf-8") as f:
         script = json.load(f)
     # S04：尺寸锚点只读本次运行的 script_path 快照，预检与发送共用同一上下文
-    from shared.spatial_contract import build_spatial_context
+    from shared.frame_world_projection import build_step02a_spatial_context as build_spatial_context
     spatial_context = build_spatial_context(script)
 
     # S03：发送前消费画面执行计划并重验输入身份。计划由 main() 统一构建；
@@ -636,26 +636,29 @@ def _portrait_anchor_problem() -> str:
     return ""
 
 
-_OFFSCREEN_CONTEXT_KEYWORDS = (
-    "画外音", "在画外", "位于画外", "画外", "不出镜", "不入镜", "未入画", "仅声音", "(OS)", "（OS）",
-)
-
-
 def _is_offscreen_mention(desc_text: str, mention: str) -> bool:
-    """判断角色名在描述文本中的提及是否全部处于画外/不出镜语境."""
-    pos = 0
+    """Only waive an offscreen predicate attached to the named role."""
+    import re
+    local_predicate = re.compile(
+        r"^\s*(?:[（(]\s*)?(?:(?:仍|始终|现在)\s*)?"
+        r"(?:在画外|位于画外|处于画外|画外音|画外[）)]|不出镜|不入镜|未入画|仅有声音|仅声音|OS[）)])",
+        re.IGNORECASE,
+    )
+    local_prefix = re.compile(
+        r"(?:画外音\s*[:：]?\s*|(?:画外|场外)\s*(?:传来|响起)\s*|只听到)\s*$")
+    audible = re.compile(r"^\s*(?:的)?(?:话音|声音|喊声|叫声|说话|说|喊|呼喊|问道|答道)")
     found = False
-    while True:
-        idx = desc_text.find(mention, pos)
-        if idx < 0:
-            break
-        found = True
-        left = max(0, idx - 14)
-        right = min(len(desc_text), idx + len(mention) + 18)
-        window = desc_text[left:right]
-        if not any(kw in window for kw in _OFFSCREEN_CONTEXT_KEYWORDS):
+    for clause in re.split(r"[，、。；！？,;!?\n]", desc_text):
+        for hit in re.finditer(re.escape(mention), clause):
+            found = True
+            before, after = clause[:hit.start()], clause[hit.end():]
+            if local_predicate.match(after):
+                continue
+            if local_prefix.search(before) and (
+                audible.match(after) or before.rstrip().endswith((":", "："))
+            ):
+                continue
             return False
-        pos = idx + len(mention)
     return found
 
 
@@ -664,6 +667,8 @@ def check_frame_layout_roster_consistency(
     frame_kind: str,
     frame_desc: str,
     characters: list | None,
+    *,
+    kf_index: int | None = None,
 ) -> list[dict]:
     """核对单帧描述文本提及的已登记角色/别名是否完整出现在 frame_layouts[frame_kind] 中."""
     if not isinstance(unit, dict) or not str(frame_desc or "").strip():
@@ -675,38 +680,34 @@ def check_frame_layout_roster_consistency(
     from shared.frame_spec import get_frame_spec, is_on_screen
 
     layout_tokens: set[str] = set()
-    explicit_offscreen_tokens: set[str] = set()
-    # 优先走真实生产数据结构：frame_layouts={"ff": [...], "lf": [...], "kfs": [...]} + on_screen
+    offscreen_tokens: set[str] = set()
     short_key = {"first_frame": "ff", "last_frame": "lf", "keyframe": "kfs"}.get(frame_kind, frame_kind)
     raw_bucket = layouts.get(short_key) if short_key in layouts else layouts.get(frame_kind)
     if isinstance(raw_bucket, list):
-        entries = get_frame_spec(unit, frame_kind)
-        for entry in entries:
-            target = layout_tokens if is_on_screen(entry) else explicit_offscreen_tokens
-            for k in ("identifier", "id", "name", "character", "label"):
-                v = str(entry.get(k) or "").strip()
-                if v:
-                    target.add(v)
+        entries = get_frame_spec(unit, frame_kind, kf_index=kf_index)
     elif isinstance(raw_bucket, dict):
-        # 兼容旧 dict 形状兜底
-        raw_entries = raw_bucket.get("characters")
-        if not isinstance(raw_entries, list):
-            raw_entries = raw_bucket.get("present") or raw_bucket.get("roster") or []
-        for entry in raw_entries:
-            if isinstance(entry, str) and entry.strip():
-                layout_tokens.add(entry.strip())
-            elif isinstance(entry, dict):
-                target = layout_tokens if is_on_screen(entry) else explicit_offscreen_tokens
-                for k in ("identifier", "id", "name", "character", "label"):
-                    v = str(entry.get(k) or "").strip()
-                    if v:
-                        target.add(v)
+        entries = raw_bucket.get("characters")
+        if not isinstance(entries, list):
+            entries = raw_bucket.get("present") or raw_bucket.get("roster") or []
     else:
         return []
+    for entry in entries:
+        if isinstance(entry, str) and entry.strip():
+            layout_tokens.add(entry.strip())
+        elif isinstance(entry, dict):
+            covered = (entry.get("presence") == "present"
+                       and entry.get("visibility_reason") == "occluded"
+                       and bool(str(entry.get("occluded_by") or "").strip()))
+            visible = entry.get("presence") != "absent" and (is_on_screen(entry) or covered)
+            target = layout_tokens if visible else offscreen_tokens
+            for k in ("identifier", "id", "name", "character", "label"):
+                val = str(entry.get(k) or "").strip()
+                if val:
+                    target.add(val)
 
     desc_text = str(frame_desc)
     shot_idx = unit.get("index")
-    frame_short = "lf" if frame_kind == "last_frame" else ("ff" if frame_kind == "first_frame" else frame_kind)
+    frame_short = short_key if kf_index is None else f"kf{kf_index}"
     problems: list[dict] = []
     seen_chars: set[str] = set()
     for char in (characters or []):
@@ -727,11 +728,14 @@ def check_frame_layout_roster_consistency(
         mentioned = [n for n in names if n in desc_text]
         if not mentioned:
             continue
-        if any(n in layout_tokens or n in explicit_offscreen_tokens for n in names):
+        if any(n in layout_tokens for n in names):
             continue
         if all(_is_offscreen_mention(desc_text, m) for m in mentioned):
             continue
         seen_chars.add(canon)
+        reason = ("布局标为画外或离场，但描述未将该角色置于画外"
+                  if any(n in offscreen_tokens for n in names)
+                  else f"frame_layouts.{frame_kind} 缺失该角色")
         problems.append({
             "code": "frame_layout_roster_mismatch",
             "shot": shot_idx,
@@ -740,7 +744,7 @@ def check_frame_layout_roster_consistency(
             "mentioned_as": mentioned[0],
             "message": (
                 f"第{shot_idx}镜 {frame_short} 描述提及已登记角色「{canon}」"
-                f"（命中「{mentioned[0]}」），但 frame_layouts.{frame_kind} 缺失该角色"
+                f"（命中「{mentioned[0]}」），但{reason}"
             ),
         })
     return problems
@@ -814,7 +818,7 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
     from shared.paths import FIRST_FRAME_FILENAME, LAST_FRAME_FILENAME
     from shared.assets_bank import PropAssetsBank, SceneAssetsBank
     from shared.character_bank import CharacterBank
-    from shared.spatial_contract import build_spatial_context
+    from shared.frame_world_projection import build_step02a_spatial_context as build_spatial_context
     _spatial_ctx = build_spatial_context(script)
     from shared.config import SCENE_NEAR_SHOT_ENABLED
     from shared.vimax_bridge import _augment_portrait_characters, _characters_in_units, _units_for_indices
@@ -946,7 +950,7 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
                 if frames is None or _field in frames:
                     prompt_problems.extend(
                         check_frame_layout_roster_consistency(
-                            _u, _kind, str(_raw_desc), characters))
+                            _u, _kind, str(_raw_desc), _hash_characters))
                 try:
                     _entry[_field] = compose_frame_prompt(
                         _u, characters, _kind, spatial_context=_spatial_ctx)
@@ -954,6 +958,19 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
                     _entry[_field + "_error"] = str(_exc)[:500]
                     prompt_problems.append({"shot": _idx, "frame": _field,
                                             "message": str(_exc)[:500]})
+            if frames is None or any(str(f).startswith("kf") for f in frames):
+                from shared.video_media_plan import kf_consumption_enabled
+
+                policy = (scope or {}).get("media_policy")
+                if frames is not None or kf_consumption_enabled(policy):
+                    for k, layout in enumerate(_u.get("keyframes") or []):
+                        if not isinstance(layout, dict) or not layout.get("desc"):
+                            continue
+                        label = f"kf{k}"
+                        if frames is not None and label not in frames and "kf" not in frames:
+                            continue
+                        prompt_problems.extend(check_frame_layout_roster_consistency(
+                            _u, "keyframe", str(layout["desc"]), _hash_characters, kf_index=k))
             if _entry:
                 assembled_prompts[str(_idx)] = _entry
     except Exception as _exc:  # noqa: BLE001 - 预检失败要显式报出，不静默

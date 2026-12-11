@@ -60,7 +60,7 @@ def _lint_final_prompt(prompt: str, shot: dict, frame_kind: str) -> list[dict]:
 
 
 def collect_image_prompt_quality(script: dict, *, write: bool = True) -> dict:
-    from shared.spatial_contract import build_spatial_context
+    from shared.frame_world_projection import build_step02a_spatial_context as build_spatial_context
     spatial_context = build_spatial_context(script)
     warnings: list[dict] = []
     targets = ([script.get("hook")] if isinstance(script.get("hook"), dict) else []) + list(script.get("shots") or [])
@@ -251,7 +251,7 @@ def build_image_product_quality(script: dict, work_dir: Path, *,
             names = ()
         return any((shot_dir_obj / nm).exists() for nm in names)
 
-    from shared.spatial_contract import build_spatial_context as _bsc
+    from shared.frame_world_projection import build_step02a_spatial_context as _bsc
     spatial_context = _bsc(script)
 
     def _check_frame_qc(
@@ -413,6 +413,10 @@ def build_image_product_quality(script: dict, work_dir: Path, *,
                   "partial_frames": set(need) != full_need,
                   "required_frames": sorted(full_need)},
     }
+    if {"ff", "lf"} <= set(need):
+        from step02a_frame_gen.continuity_acceptance import apply_continuity_gate
+
+        apply_continuity_gate(payload, script, work_dir, only_indices)
     attach_gate_metadata(payload, script, stage="step02a.product_acceptance")
     return payload
 

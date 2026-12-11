@@ -33,6 +33,7 @@ WP2b（2026-12-10 补充工单第 3 项）：比例/落脚/串物分开判——
 from __future__ import annotations
 
 import json
+import re
 import os
 import tempfile
 from pathlib import Path
@@ -102,6 +103,8 @@ _EVIDENCE_GATED_FIELDS = (
     "vehicle_scale_shrunk",
     "support_surface_mismatch",
     "unspecified_prop_visible",
+    "required_detail_missing",
+    "held_prop_unsupported",
 )
 
 #: WP1-2：compare_v2 的人数硬判容差（默认 0——与期望名单不一致即 REJECT）。
@@ -392,6 +395,8 @@ def frame_review_context(shot: dict | None, frame_kind: str,
     ctx: dict = {
         "support": [],
         "allowed_props": [],
+        "held_props": [],
+        "required_details": [],
         "vehicle": {"applicable": False, "kinds": [], "objects": []},
         "capacity_available": False,
         "capacity_missing_reasons": [],
@@ -410,6 +415,9 @@ def frame_review_context(shot: dict | None, frame_kind: str,
             prop = str(prop or "").strip()
             if prop and prop not in ctx["allowed_props"]:
                 ctx["allowed_props"].append(prop)
+        for state in (current.get("states") or []):
+            if isinstance(state, str) and re.search(r"伤口|血迹|血痕|血渍|流血|创口|中刃|插着|插入", state):
+                ctx["required_details"].append({"name": name, "appearance": state})
         support = current.get("support") if isinstance(current.get("support"), dict) else {}
         surface = str(support.get("surface") or "").strip()
         kind = str(support.get("kind") or "").strip()
@@ -439,6 +447,38 @@ def frame_review_context(shot: dict | None, frame_kind: str,
                         ctx["allowed_props"].append(prop)
         except Exception:
             pass
+
+    short = {"first_frame": "ff", "last_frame": "lf", "keyframe": "kfs"}.get(frame_kind, frame_kind)
+    unit = shot if isinstance(shot, dict) else {}
+    from shared.spatial_contract import frame_spatial_facts
+
+    visibility = frame_spatial_facts(unit, frame_kind, kf_index)
+    for row in visibility.get("entries") or []:
+        if (row["presence"] == "present" and row["on_screen"] is False
+                and row["visibility_reason"] == "occluded" and row["occluded_by"]):
+            where = row["region_id"] or row["space_id"] or "本帧声明的位置"
+            ctx["required_details"].append({
+                "name": row["name"],
+                "appearance": f"{where}：{row['occluded_by']}遮挡，核对位置或可见轮廓，不要求露脸",
+            })
+    book = unit.get("frame_prop_states")
+    rows = book.get(short) if isinstance(book, dict) else None
+    if short == "kfs":
+        rows = rows[kf_index] if isinstance(rows, list) and isinstance(kf_index, int) and 0 <= kf_index < len(rows) else None
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        prop = str(row.get("name") or row["id"])
+        if row.get("state") == "held" and row.get("holder"):
+            ctx["held_props"].append({"name": prop, "holder": str(row["holder"])})
+        elif row.get("state") == "altered" and row.get("appearance"):
+            ctx["required_details"].append({"name": prop, "appearance": str(row["appearance"])})
+    if not ctx["held_props"]:
+        desc = str(unit.get(f"{short}_desc") or "")
+        # Legacy props alone are an allowlist; require same-frame holding text.
+        for prop in ctx["allowed_props"]:
+            if re.search(r"(?:手持|手提|举着|握着|拿着|攥着|手握|手拿|手托|手端|提|握)[^，。；、]{0,8}" + re.escape(prop), desc):
+                ctx["held_props"].append({"name": prop})
 
     kinds: list[str] = []
     for support in ctx["support"]:
@@ -496,6 +536,16 @@ def _review_context_lines(ctx: dict | None) -> list[str]:
                 "遮挡或斜视看不清时判 needs_review）：" + "；".join(parts))
     else:
         lines.append("本帧 frame spec 未指定承载面：support_surface_mismatch 不适用，判 pass。")
+    if ctx.get("held_props"):
+        lines.append("本帧持物必须有可见接触：" + "；".join(
+            f"{p.get('holder', '持有人')}→{p['name']}" for p in ctx["held_props"]))
+    if ctx.get("required_details"):
+        lines.append("本帧显式外观证据（只审核预期可见区域）：" + "；".join(
+            f"{p['name']}→{p['appearance']}" for p in ctx["required_details"]))
+    lines.append("仅可把明确标为 CLEAN_SCALE 的参考格作图像尺度基准；普通 REF/上游剧情格不得作尺度证据。"
+                 "没有 CLEAN_SCALE 时仅可用 TARGET 同景深人物与资产尺寸/容量直接核对。")
+    if ctx.get("clean_scale_ref"):
+        lines.append(f"参考图{ctx['clean_scale_ref']} = CLEAN_SCALE（经校验的同组干净尺度母帧）。")
     allowed = [str(p) for p in (ctx.get("allowed_props") or []) if str(p or "").strip()]
     if allowed:
         lines.append("本帧允许入画道具（frame spec props）：" + "、".join(allowed[:8]))
@@ -732,13 +782,14 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
         "「1.5 倍肩宽」只是经验提示，**不是硬线**，不得仅因此判 fail；斜视透视、遮挡、"
         "主体局部出画、资产容量本就允许的合法单人舟一律判 pass。证据不足/看不清 → `verdict=needs_review`。"
         "fail 时必须给出 `evidence`（visible_span 可见横向空间、person_volume 人物体量、"
-        "reference 参照物）与 0~1 的 `confidence`。",
+        "reference 参照物、reference_type 为 clean_scale 或 target_same_plane；用 clean_scale 时填 reference_index）与 0~1 的 `confidence`。",
         "12. support_surface_mismatch：人物脚/身体是否落在本帧**指定承载面**上"
         "（不要求整个人全入画）。特写/近景（close_up/extreme_close_up）时脚部与下身位于画外"
         "属于正常裁切，直接判 `verdict=pass`（不要判 `needs_review`）；"
         "只有画面内明确看到悬空、踩在错误物体上、或落到承载面之外（如船外水面）才 `verdict=fail`，"
         "并给出 `evidence`（visible_contact 可见接触关系、expected_surface 期望承载面）与 `confidence`；"
-        "非特写景别下看不清/被遮挡 → `verdict=needs_review`。",
+        "若预期看到落点但被遮挡、模糊或斜视不清，任意景别均判 needs_review。"
+        "evidence.contact_visibility 只能为 visible（清楚）、cropped（明确合法画外）、obscured（入镜但看不清）。",
         "13. unspecified_prop_visible：TARGET 是否出现本帧**未允许的盘/碗/碟/炉/酒菜等"
         "「容量举例物件」**（资产容量描述里提到不等于本帧允许入画；只有 frame spec 道具清单"
         "或空间绑定允许的才合法）。`verdict=fail` 时给出 `evidence`（visible_object、"
@@ -746,6 +797,13 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
         "（前景/中景、占据视觉注意力），显著且证据充分才判严重；不显著 → `verdict=pass` 或"
         "在 reason 说明疑似即可。",
         "",
+        "14. required_detail_missing：按本帧显式外观证据核对伤口、伤痕或剧情物件。"
+        "预期位置清楚、明确缺失才 fail；半遮挡看不清为 needs_review；确定合法画外才 pass。",
+        "15. held_prop_unsupported：点出本帧持物及接触位置。只有手与物之间清楚可见间隙且没有其他承托才 fail；"
+        "手遮挡、轮廓重叠无法判断则 needs_review；确定合法画外才 pass。",
+        "第14/15项 evidence: subject（对应本帧登记名称）、location_in_frame、observation、"
+        "visibility（visible / obscured / cropped）。适用而无法确认不得默认 pass。"
+        "与14/15重复的现象只由专项裁决，不得在 action_and_props_match 再判 fail。",
         "判定口径（重要，避免误报）：",
         "- 忽略轻微二次元画风差异、线条/上色差异、轻微手指姿态与轻微比例偏差，"
         "不得因此判 fail；但「肢体/持物手与道具融合粘连」不属于轻微细节，必须判 fail。",
@@ -772,8 +830,10 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
         '"evidence": {"visible_contact": "", "expected_surface": ""}, "confidence": 0.0}, '
         '"unspecified_prop_visible": {"verdict": "pass", "reason": "", '
         '"evidence": {"visible_object": "", "location_in_frame": ""}, '
-        '"confidence": 0.0, "salient": false}}',
-        "其中 1~10 项各为 {pass: 布尔, reason: 中文短句}；11~13 项各为 "
+        '"confidence": 0.0, "salient": false}, '
+        '"required_detail_missing": {"verdict": "pass", "reason": "", "evidence": {}, "confidence": 0.0}, '
+        '"held_prop_unsupported": {"verdict": "pass", "reason": "", "evidence": {}, "confidence": 0.0}}',
+        "其中 1~10 项各为 {pass: 布尔, reason: 中文短句}；11~15 项各为 "
         "{verdict: \"pass\"|\"fail\"|\"needs_review\", reason: 中文短句, evidence: 对象, "
         "confidence: 0~1 小数}；不通过时 reason 必须写明具体问题；证据不足或看不清时"
         "输出 verdict=needs_review 并说明缺什么可见证据；"
@@ -1065,7 +1125,12 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
             })
         review_entries.append(entry)
 
+    detail_facts = {"required_detail_missing": ctx.get("required_details") or [],
+                    "held_prop_unsupported": ctx.get("held_props") or []}
     for field in _EVIDENCE_GATED_FIELDS:
+        expected_details = detail_facts.get(field)
+        if expected_details is not None and not expected_details:
+            continue
         item = data.get(field)
         if item is None:
             # 旧响应无该字段：只在「本帧确有可查对象」时判待复核（不 clean_pass），
@@ -1074,6 +1139,8 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
                 _add_review(field, "VLM 未返回该判定（旧协议响应）；载具比例无法确认，待复核")
             elif field == "support_surface_mismatch" and support_facts:
                 _add_review(field, "VLM 未返回该判定（旧协议响应）；承载面落点无法确认，待复核")
+            elif expected_details:
+                _add_review(field, "VLM 未返回本帧适用的专项判定")
             continue
         try:
             parsed = _parse_review_item(field, item)
@@ -1081,10 +1148,45 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
             return _failed(f"compare_v2 检查项 {field} 结构非法：{exc}")
         verdict = parsed["verdict"]
         reason = parsed["reason"]
+        evidence = parsed["evidence"]
+        if field == "support_surface_mismatch":
+            contact = evidence.get("contact_visibility")
+            if contact == "obscured" or ("遮挡" in reason and verdict != "fail" and contact != "cropped"):
+                _add_review(field, reason or "落点被遮挡", parsed)
+                continue
+            if (contact == "cropped" and lower_body_crop_allowed
+                    and not _is_explicit_reverse_clip(reason, evidence)):
+                continue
+            if (ctx.get("verify_visual_evidence") and support_facts and verdict == "pass"
+                    and (contact != "visible" or not evidence.get("visible_contact"))):
+                _add_review(field, "未明确正向接触或合法画外证据", parsed)
+                continue
+        if expected_details:
+            visibility = evidence.get("visibility")
+            if visibility == "cropped":
+                if verdict == "fail":
+                    _add_review(field, "局部画外不足以确认缺陷", parsed)
+            elif visibility != "visible" or verdict == "needs_review" or not any(
+                    evidence.get("subject") == row["name"] for row in expected_details):
+                _add_review(field, reason or "未明确对应的可见主体", parsed)
+            elif verdict == "fail":
+                keys = ("subject", "location_in_frame", "observation")
+                if not _evidence_sufficient(parsed, keys):
+                    _add_review(field, reason or "无完整像素位置与观察证据", parsed)
+                else:
+                    issues.append(QcIssue(
+                        category=field, severity="critical",
+                        description=f"compare_v2 {field} 不通过：{reason}；"
+                                    + _evidence_text(evidence, dict(zip(keys, ("主体", "位置", "观察"))))))
+            elif not _evidence_complete(evidence, ("location_in_frame", "observation")):
+                _add_review(field, "可见判定未给定位和观察证据", parsed)
+            continue
         if verdict == "pass":
             continue
         if verdict == "needs_review":
-            if field == "support_surface_mismatch" and lower_body_crop_allowed:
+            if (field == "support_surface_mismatch" and lower_body_crop_allowed
+                    and not contact and _is_out_of_frame_or_insufficient_reason(reason)
+                    and "遮挡" not in reason):
                 continue
             _add_review(field, reason or "模型自判证据不足", parsed)
             continue
@@ -1102,6 +1204,14 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
             elif not capacity_available:
                 _add_review(field, "疑似载具缩水但缺少 scene_objects 资产容量投影，"
                                    "无法按资产容量定论，待复核", parsed)
+            elif (ctx.get("verify_scale_reference")
+                    and not (
+                        evidence.get("reference_type") == "target_same_plane"
+                        or (evidence.get("reference_type") == "clean_scale"
+                            and ctx.get("clean_scale_ref")
+                            and evidence.get("reference_index") == str(ctx["clean_scale_ref"]))
+                    )):
+                _add_review(field, "未使用已核验干净参照或 TARGET 同景深证据", parsed)
             elif not _evidence_sufficient(parsed, required):
                 _add_review(field, "载具缩水证据不完整或置信度不足（"
                                    f"confidence={parsed['confidence']}），待复核", parsed)
@@ -1310,11 +1420,22 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
         # 解析层据此决定「证据充分才 hard、缺投影转 needs_review」）。
         review_context = frame_review_context(
             shot, frame_kind, characters, kf_index, spatial_context)
-        review_lines = _review_context_lines(review_context)
         # Q05 审阅 P2：先把实际送入画布的输入固定下来，随结果写进 sidecar，
         # 供 qc_state 在回读时核对"对比证据"是否已变化（上游帧不在 effective_refs
         # 时同样要被绑定）。
         ref_paths = _collect_snapshot_refs(frame_path)
+        review_context["verify_scale_reference"] = True
+        review_context["verify_visual_evidence"] = True
+        if (review_context.get("vehicle") or {}).get("applicable"):
+            from shared.scale_anchor import anchor_ref_for_shot
+
+            work_dir = Path(frame_path).parent.parent.parent
+            clean = anchor_ref_for_shot(shot, work_dir=work_dir, characters=characters)
+            if clean and Path(clean).resolve() != Path(frame_path).resolve():
+                anchor = Path(clean)
+                ref_paths = [anchor, *(p for p in ref_paths if p.resolve() != anchor.resolve())][:2]
+                review_context["clean_scale_ref"] = 1
+        review_lines = _review_context_lines(review_context)
         prev_frame = _resolve_prev_frame(frame_path, shot, frame_kind)
         compare_inputs = _comparison_inputs(ref_paths, prev_frame)
         sheet_path = compose_qc_comparison_sheet(

@@ -113,6 +113,19 @@ def test_product_acceptance_blocks_qc_rejected_call_failed_stale_and_unrun(tmp_p
 
     # 4. Both qc_passed, then contract/image mutation -> qc_stale -> BLOCK
     _write_qc(lf, shot, "last_frame", script["characters"], has_hallucination=False)
+    before_pair = q.build_image_product_quality(script, work, media_policy="first_last")
+    assert before_pair["qc_ok"] and before_pair["status"] == "BLOCK"
+    from step02a_frame_gen.continuity_acceptance import build_continuity_acceptance
+
+    pair = build_continuity_acceptance(script, work)["within_shot"][0]
+    pair_evidence = {
+        "source": "human", "left_sha256": pair["left"]["sha256"],
+        "right_sha256": pair["right"]["sha256"], "contract_sha256": pair["contract_sha256"],
+        "checks": {k: {"status": "pass", "observation": "测试冻结的镜内动作证据"}
+                   for k in pair["required_checks"]},
+    }
+    (work / "visual_continuity_evidence.json").write_text(
+        json.dumps({"pairs": {pair["pair_id"]: pair_evidence}}), encoding="utf-8")
     rep_ok = q.build_image_product_quality(script, work, media_policy="first_last")
     assert rep_ok["status"] == "PASS"
     assert rep_ok["schema_version"] == "step02a.product_acceptance/2"

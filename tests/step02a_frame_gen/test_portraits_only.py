@@ -247,6 +247,7 @@ def test_plan_only_combined_with_portraits_only_prints_portrait_plan(isolated, t
                                                                      monkeypatch):
     _write_portrait_bank(isolated)
     _write_anchor(isolated)
+    monkeypatch.setenv("STEP02A_IMAGE_BUDGET_TOTAL", "8")
     m = _run_main(monkeypatch, ["--plan-only", "--portraits-only", "--chapter", "1",
                                 "--book", "1", "--book-name", "第一部"],
                   _script_file(tmp_path), tmp_path / "work")
