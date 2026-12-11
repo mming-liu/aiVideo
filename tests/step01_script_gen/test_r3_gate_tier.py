@@ -18,7 +18,7 @@ if str(_ROOT) not in sys.path:
 
 from step01_script_gen.orchestrator.final_audit import (   # noqa: E402
     _TIER1_BLOCKING_CODES, _audit_blocking_records,
-    _downgrade_tier2_advisories,
+    _dedupe_issue_key, _downgrade_tier2_advisories, _matches_pending_issue,
 )
 
 
@@ -88,6 +88,28 @@ def test_tier1_codes_stay_blocking_with_and_without_prefix():
     out, info = _downgrade_tier2_advisories(issues)
     assert info == {"count": 0, "codes": []}
     assert all(str(i["severity"]).lower() == "blocking" for i in out)
+
+
+def test_subject_missing_alias_preserves_block_and_matches_pending():
+    original = _issue("model_audit_subject_missing_in_frame")
+    canonical = _issue("SUBJECT_MISSING_FROM_LAYOUT")
+    ordinary = _issue("PLACEHOLDER_TEXT", evidence="not independently verified")
+    out, info = _downgrade_tier2_advisories([original, ordinary])
+    assert info == {"count": 1, "codes": ["PLACEHOLDER_TEXT"]}
+    assert [i["severity"] for i in out] == ["blocking", "advisory"]
+    assert original["code"] == "model_audit_subject_missing_in_frame"
+    assert _dedupe_issue_key(original) == _dedupe_issue_key(canonical)
+    assert _matches_pending_issue(original, [canonical])
+
+
+def test_spatial_ledger_inputs_invalidate_semantic_digest():
+    from step01_script_gen.orchestrator.final_audit import _shot_semantic_digest
+
+    shot = {"index": 1, "ff_desc": "Opening"}
+    digest = _shot_semantic_digest(shot)
+    for field in ("spatial_continuity", "spatial_transitions", "frame_coverage",
+                  "frame_assets", "frame_prop_states"):
+        assert _shot_semantic_digest({**shot, field: {"ff": ["changed"]}}) != digest
 
 
 def test_non_blocking_severity_is_untouched():

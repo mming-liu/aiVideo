@@ -64,7 +64,8 @@ def _delta_reaudit_scope(script: dict, prev_script: "dict | None",
     """
     if not isinstance(prev_script, dict) or not isinstance(script, dict):
         return None
-    changed = _mfa._changed_shot_ids(script, prev_script)
+    from step01_script_gen.constraints.world_state import changed_world_shots
+    changed = _mfa._changed_shot_ids(script, prev_script) | changed_world_shots(script, prev_script)
     _hook_changed = (
         _mfa._shot_semantic_digest(script.get("hook") or {})
         != _mfa._shot_semantic_digest(prev_script.get("hook") or {}))

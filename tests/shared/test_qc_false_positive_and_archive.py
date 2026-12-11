@@ -22,7 +22,7 @@ from step02a_frame_gen.main import (
 def _base_v2_payload(**overrides) -> dict:
     payload = {
         "person_count_target": 1,
-        "person_count_breakdown": ["画面中央：杨旭（青衣）"],
+        "person_count_breakdown": ["画面中央：方辰（青衣）"],
         "identity_match": {"pass": True, "reason": ""},
         "scale_and_space_match": {"pass": True, "reason": ""},
         "action_and_props_match": {"pass": True, "reason": ""},
@@ -59,19 +59,19 @@ def _base_v2_payload(**overrides) -> dict:
 def test_preflight_roster_consistency_catches_missing_character_and_alias():
     """复现 S22_lf：真实漏写必拦；显式 on_screen=False 或画外/不出镜语境不误报."""
     characters = [
-        {"identifier": "听香", "name": "听香", "aliases": []},
-        {"identifier": "张十三", "name": "张十三", "aliases": []},
-        {"identifier": "杨旭", "name": "杨旭", "aliases": ["公子", "少爷"]},
+        {"identifier": "林月", "name": "林月", "aliases": []},
+        {"identifier": "陆九安", "name": "陆九安", "aliases": []},
+        {"identifier": "方辰", "name": "方辰", "aliases": ["公子", "少爷"]},
     ]
-    # 1. 真正入画却漏写公子（lf 列表中根本无杨旭条目）⇒ 必须检出
+    # 1. 真正入画却漏写公子（lf 列表中根本无方辰条目）⇒ 必须检出
     unit = {
         "index": 22,
-        "lf_desc": "马车旁听香与张十三正将素布遮盖的公子扶上车厢。",
+        "lf_desc": "马车旁林月与陆九安正将素布遮盖的公子扶上车厢。",
         "frame_layouts": {
-            "ff": [{"name": "听香", "on_screen": True}, {"name": "张十三", "on_screen": True}],
+            "ff": [{"name": "林月", "on_screen": True}, {"name": "陆九安", "on_screen": True}],
             "lf": [
-                {"name": "听香", "on_screen": True},
-                {"name": "张十三", "on_screen": True},
+                {"name": "林月", "on_screen": True},
+                {"name": "陆九安", "on_screen": True},
             ],
         },
     }
@@ -80,18 +80,18 @@ def test_preflight_roster_consistency_catches_missing_character_and_alias():
     )
     assert len(problems) == 1
     assert problems[0]["code"] == "frame_layout_roster_mismatch"
-    assert problems[0]["character"] == "杨旭"
+    assert problems[0]["character"] == "方辰"
     assert problems[0]["mentioned_as"] == "公子"
 
     # 2. 合同显式声明 on_screen=False（明确不出镜）⇒ 不误报
     unit_offscreen_layout = {
         "index": 22,
-        "lf_desc": "听香在画外、不出镜，仅见马车旁张十三照看公子。",
+        "lf_desc": "林月在画外、不出镜，仅见马车旁陆九安照看公子。",
         "frame_layouts": {
             "lf": [
-                {"name": "听香", "on_screen": False},
-                {"name": "张十三", "on_screen": True},
-                {"name": "杨旭", "on_screen": True},
+                {"name": "林月", "on_screen": False},
+                {"name": "陆九安", "on_screen": True},
+                {"name": "方辰", "on_screen": True},
             ],
         },
     }
@@ -99,12 +99,12 @@ def test_preflight_roster_consistency_catches_missing_character_and_alias():
         unit_offscreen_layout, "last_frame", unit_offscreen_layout["lf_desc"], characters,
     ) == []
 
-    # 3. 即使布局未列听香，但描述明确处于「画外/不出镜」语境 ⇒ 不误报
+    # 3. 即使布局未列林月，但描述明确处于「画外/不出镜」语境 ⇒ 不误报
     unit_offscreen_text = {
         "index": 22,
-        "lf_desc": "听香在画外、不出镜，仅张十三一人站在车旁。",
+        "lf_desc": "林月在画外、不出镜，仅陆九安一人站在车旁。",
         "frame_layouts": {
-            "lf": [{"name": "张十三", "on_screen": True}],
+            "lf": [{"name": "陆九安", "on_screen": True}],
         },
     }
     assert check_frame_layout_roster_consistency(
@@ -117,11 +117,11 @@ def test_compare_v2_closeup_allows_out_of_frame_feet_and_blocks_scale_bypass():
     closeup_shot = {
         "index": 14,
         "shot_scale": "close_up",
-        "frame_layouts": {"last_frame": {"support": [{"name": "杨旭", "surface": "船板"}]}},
+        "frame_layouts": {"last_frame": {"support": [{"name": "方辰", "surface": "船板"}]}},
     }
     ctx_cu = frame_review_context(
         closeup_shot, "last_frame",
-        {"scene_objects": {}, "shot_bindings": {"14": {"support": [{"name": "杨旭", "surface": "船板"}]}}},
+        {"scene_objects": {}, "shot_bindings": {"14": {"support": [{"name": "方辰", "surface": "船板"}]}}},
     )
     assert ctx_cu["shot_scale"] == "close_up"
     assert ctx_cu["lower_body_crop_allowed"] is True
@@ -188,7 +188,7 @@ def test_compare_v2_closeup_allows_out_of_frame_feet_and_blocks_scale_bypass():
 def test_compare_v2_does_not_swallow_real_space_defects_or_evidence_backed_closeup_fail():
     """vehicle_scale_shrunk=pass 时真穿帮不得被吞；close_up 证据充分的 fail 必须判 critical."""
     # 1. vehicle_scale_shrunk=pass 但 scale_and_space_match 报「画外角色误入船头」或「无马孤立车架」
-    shot_boat = {"index": 12, "shot_scale": "medium", "frame_layouts": {"lf": [{"name": "杨旭", "support": "小舟"}]}}
+    shot_boat = {"index": 12, "shot_scale": "medium", "frame_layouts": {"lf": [{"name": "方辰", "support": "小舟"}]}}
     ctx_boat = build_review_context_for_test(shot_boat)
     for defect_reason in ("画外角色误入船头站立", "无马孤立车架停在路中"):
         raw = json.dumps(_base_v2_payload(
@@ -225,7 +225,7 @@ def build_review_context_for_test(shot: dict) -> dict:
     return frame_review_context(
         shot, "last_frame",
         {"scene_objects": {"小舟": {"name": "小舟", "category": "船", "length_m": 4.0, "width_m": 1.2}},
-         "shot_bindings": {str(shot["index"]): {"support": [{"name": "杨旭", "surface": "小舟"}]}}},
+         "shot_bindings": {str(shot["index"]): {"support": [{"name": "方辰", "surface": "小舟"}]}}},
     )
 
 
@@ -240,8 +240,8 @@ def test_old_vehicle_scope_v2_sidecar_becomes_qc_stale(tmp_path):
 
     img = tmp_path / "first_frame.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
-    shot = {"index": 1, "ff_desc": "杨旭立于船头", "frame_layouts": {"ff": [{"name": "杨旭"}]}}
-    meta = build_qc_frame_meta(shot, "first_frame", [{"identifier": "杨旭"}], frame_path=img)
+    shot = {"index": 1, "ff_desc": "方辰立于船头", "frame_layouts": {"ff": [{"name": "方辰"}]}}
+    meta = build_qc_frame_meta(shot, "first_frame", [{"identifier": "方辰"}], frame_path=img)
     old_meta = dict(meta)
     old_meta["qc_rule_version"] = str(meta["qc_rule_version"]).replace("vehicle_scope_v3", "vehicle_scope_v2")
     sidecar_path(img).write_text(json.dumps({
@@ -276,7 +276,7 @@ def test_reference_keyframe_completeness_and_qc_blocked_in_step02a_and_step02b(t
         "chapter": 1,
         "book_index": 1,
         "book_name": "b",
-        "characters": [{"identifier": "杨旭", "name": "杨旭"}],
+        "characters": [{"identifier": "方辰", "name": "方辰"}],
         "shots": [{
             "index": 12,
             "visual_desc": "落水",
@@ -387,7 +387,7 @@ def test_rejected_frame_and_full_qc_response_archived_before_unlink(tmp_path):
     raw_payload = _base_v2_payload(
         person_count_target=4,
         person_count_breakdown=[
-            "左：听香", "中：张十三", "右：马车车夫", "背景：路人甲",
+            "左：林月", "中：陆九安", "右：马车车夫", "背景：路人甲",
         ],
     )
     qc_res = QcResult(

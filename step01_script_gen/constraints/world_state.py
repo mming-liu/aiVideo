@@ -1,0 +1,272 @@
+"""Deterministic, read-only Step01 continuity replay.
+
+Reuse spatial_contract's space/region IDs and presence/coverage. Omission
+never means departure; only an explicit absent state or a justified reset
+ends the carry. Uncertain legacy prose does not create authoritative events.
+"""
+from __future__ import annotations
+
+import re
+
+from shared.spatial_contract import is_v1
+
+PROP_STATES = frozenset({"held", "placed", "lost", "altered"})
+GENERATION_CONTRACT = """
+【跨镜空间与持久状态】有明确空间/事件依据时，声明 spatial_contract.version=1，使用已登记的空间实例 id。连续空间用 spatial_continuity 指向前序；
+只有明确跳时/转场才用 reset 并写依据。人物在场不等于出镜：可见为 present/on_screen=true；
+遮挡或画外为 present/on_screen=false 并填 visibility_reason（occluded 另填遮挡物和位置）；
+明确离场才标 absent 并记录转移。不把没动作的人写成离场。frame_coverage 记录实际覆盖区域。
+frame_assets 的 ff/lf/kfs 分别登记各帧实拍到的空间实例 id，空载具同样登记；
+未到场的资产不提前写入。frame_prop_states 分帧记录关键道具 id 和持有、放置、遗失或战损；
+写明谁持有或放在哪一空间/区域，失物重现需写明确拾回/替换事件。没有证据不编造事件。
+""".strip()
+
+_STANDING = re.compile(r"站起|站立|直起身")
+_KNEELING = re.compile(r"半跪|跪坐|跪地|屈膝下跪|跪着")
+_POSE_EXCEPTION = re.compile(r"并未|没有|不曾|未能|尚未|再次|重新|又|回忆|倒叙|回放")
+
+
+def _obj(value):
+    return value if isinstance(value, dict) else {}
+
+
+def _seq(value):
+    return value if isinstance(value, list) else []
+
+
+def _s(value):
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _at(shot, field, fid):
+    table = _obj(shot.get(field))
+    if not fid.startswith("kf"):
+        return table.get(fid)
+    entries = _seq(table.get("kfs"))
+    index = int(fid[2:])
+    return entries[index] if index < len(entries) else None
+
+
+def _space(entry):
+    support = _obj(entry.get("support"))
+    return _s(support.get("id")), _s(support.get("region_id"))
+
+
+def _covered(cov, space, region, register):
+    if not space or space not in register or _s(cov.get("space_id")) != space:
+        return False
+    if region and region in _seq(cov.get("excluded_regions")):
+        return False
+    return cov.get("coverage") == "full" or (
+        cov.get("coverage") == "partial" and bool(region)
+        and region in _seq(cov.get("included_regions"))
+    )
+
+
+def _registrations(script):
+    return {_s(row.get("id")) for row in _seq(_obj(script.get("spatial_contract")).get("spaces"))
+            if isinstance(row, dict) and _s(row.get("id"))}
+
+
+def _declared_names(script):
+    aliases = {}
+    for row in _seq(script.get("characters")):
+        if not isinstance(row, dict):
+            continue
+        name = _s(row.get("name")) or _s(row.get("identifier"))
+        if not name:
+            continue
+        for label in {name, *(_s(a) for a in _seq(row.get("aliases")))} - {""}:
+            if len(label) >= 2:
+                aliases.setdefault(label, set()).add(name)
+    return {label: next(iter(owners)) for label, owners in aliases.items() if len(owners) == 1}
+
+
+def _explicitly_visible(desc, aliases):
+    """Narrow named visible-actor or explicitly handled/covered actor evidence."""
+    for text in re.split(r"[。；，、！？;\n]", desc):
+        if re.search(r"画外音|位于画外|在画外|不入镜|未入画|无人出镜|未曾", text):
+            continue
+        for alias, name in aliases.items():
+            token = re.escape(alias)
+            if re.match(rf"^\s*{token}(?:仰卧|站在|跪在|坐在|躺在|立于)", text) or re.search(
+                rf"(?:把|将)[^，。；]{{0,15}}{token}(?:扶|搀|抬|托|抱)", text
+            ):
+                yield name
+
+
+def _view(entry):
+    if entry.get("presence") == "absent":
+        return "departed"
+    if entry.get("on_screen") is True:
+        return "on_screen"
+    if entry.get("visibility_reason") == "occluded":
+        return "occluded"
+    if entry.get("visibility_reason") == "outside_frame":
+        return "off_screen"
+    return "unknown"
+
+
+def _pose(entry):
+    text = _s(entry.get("pose"))
+    if _POSE_EXCEPTION.search(text):
+        return ""
+    stand, kneel = bool(_STANDING.search(text)), bool(_KNEELING.search(text))
+    return "standing" if stand and not kneel else "kneeling" if kneel and not stand else ""
+
+
+def replay_world_state(script: dict) -> dict:
+    """Replay all linked shots; return JSON-serializable snapshots/findings.
+
+    The temporal join is an explicit predecessor; carry is not inferred from
+    an editorial cut or a similar place name. On legacy shots, report only
+    advisory posture observations, never new hard present/absent assumptions.
+    """
+    script = _obj(script)
+    typed = is_v1(script)
+    register = _registrations(script)
+    aliases = _declared_names(script)
+    shots, findings = {}, []
+    previous = {}
+    for order, shot in enumerate(_seq(script.get("shots")), 1):
+        if not isinstance(shot, dict):
+            continue
+        sid = shot.get("index", order)
+        if not isinstance(sid, (str, int)) or isinstance(sid, bool):
+            continue
+        edge = _obj(shot.get("spatial_continuity"))
+        linked = typed and edge.get("mode") == "continuous"
+        prior_id = edge.get("prev_shot")
+        prior = (shots.get(str(prior_id), {}).get("lf", {})
+                 if linked and isinstance(prior_id, int) and not isinstance(prior_id, bool) else {})
+        scene = (_s(shot.get("scene")), _s(shot.get("location")))
+        frame_ids = ["ff", *(f"kf{i}" for i, _ in enumerate(_seq(shot.get("keyframes")))), "lf"]
+        space_ids = {
+            _space(row)[0] for fid in frame_ids
+            for row in _seq(_at(shot, "frame_layouts", fid))
+            if isinstance(row, dict)
+        } | {
+            _s(_obj(_at(shot, "frame_coverage", fid)).get("space_id")) for fid in frame_ids
+        } | {_s(a) for fid in frame_ids for a in _seq(_at(shot, "frame_assets", fid))}
+        space_ids &= register
+        # Dropping an edge must not silently clear a known shared vehicle.
+        link_missing = (typed and not edge and any(scene) and scene == previous.get("scene")
+                        and bool(space_ids & previous.get("spaces", set())))
+        if link_missing:
+            prior = previous["lf"]
+        people = dict(prior.get("people", {}))
+        props = dict(prior.get("props", {}))
+        shots[str(sid)] = frames = {}
+        same_legacy_scene = (not typed and any(scene) and scene == previous.get("scene"))
+        prev_poses = prior.get("poses", {}) if linked else (
+            previous.get("poses", {}) if same_legacy_scene else {})
+        reset = (typed and edge.get("mode") == "reset" and bool(_s(edge.get("basis"))))
+        for fid in frame_ids:
+            layout = {row["name"].strip(): row for row in _seq(_at(shot, "frame_layouts", fid))
+                      if isinstance(row, dict) and _s(row.get("name"))}
+            coverage = _obj(_at(shot, "frame_coverage", fid))
+            poses = {name: _pose(row) for name, row in layout.items()
+                     if row.get("on_screen") is True}
+            shot_context = " ".join(_s(shot.get(k)) for k in ("ff_desc", "context_bridge"))
+
+            def add(code, entity, path, reason, *, advisory=False):
+                findings.append({
+                    "code": code, "severity": "advisory" if advisory else "hard",
+                    "message": f"镜 {sid}/{fid}：{entity} {reason}",
+                    "shot_id": sid, "frame_id": fid, "entity_id": entity,
+                    "field_path": path, "repairable": not advisory,
+                })
+
+            if fid == "ff" and link_missing:
+                add("world_continuity_link_missing", "空间状态", "spatial_continuity",
+                    "同一场景继续拍已登记空间，但未声明前序或有依据的 reset")
+
+            if fid == "ff" and not reset and not _POSE_EXCEPTION.search(shot_context):
+                for name in sorted(poses):
+                    if poses[name] == "kneeling" and prev_poses.get(name) == "standing":
+                        add("world_pose_rewind", name, "frame_layouts.ff",
+                            "由前镜尾帧站姿回到跪姿，未注明再次跪下", advisory=not linked)
+
+            desc = _s(shot.get(f"{fid}_desc")) if fid in ("ff", "lf") else ""
+            for name in sorted(set(_explicitly_visible(desc, aliases))):
+                if _view(layout.get(name, {})) not in ("on_screen", "occluded"):
+                    add("world_described_person_missing", name, f"frame_layouts.{fid}",
+                        "帧描述明确入画或被扶/抬，但布局没有可见或遮挡记录",
+                        advisory=not typed)
+
+            if typed:
+                for name, (space, region) in sorted(people.items()):
+                    if name not in layout and _covered(coverage, space, region, register):
+                        add("world_visible_person_missing", name, f"frame_layouts.{fid}",
+                            f"仍在 {space}/{region}，本帧拍到该区域但没有布局或遮挡记录")
+                for name, row in sorted(layout.items()):
+                    if row.get("presence") == "present":
+                        space, region = _space(row)
+                        if space in register:
+                            people[name] = (space, region)
+                    elif row.get("presence") == "absent" and name in people:
+                        space, region = people[name]
+                        origin = f"{space}:{region}" if region else space
+                        event = any(
+                            isinstance(t, dict) and t.get("name") == name and t.get("end") == fid
+                            and t.get("to") == "absent" and t.get("from") == origin
+                            and bool(_s(t.get("event")))
+                            for t in _seq(shot.get("spatial_transitions"))
+                        )
+                        if event:
+                            people.pop(name, None)
+                        else:
+                            add("world_departure_unverified", name, "spatial_transitions",
+                                "直接标为离场但缺少同一实例的离场转移，保留上一已知在场状态")
+                    if _view(row) == "off_screen" and _covered(coverage, *_space(row), register):
+                        add("world_offscreen_inside_coverage", name, f"frame_layouts.{fid}",
+                            "所处区域明确入镜，但角色被标为画外；若遮挡，注明遮挡物和位置")
+                    # unknown does not erase a previously known location.
+                visible_props = {}
+                for row in _seq(_at(shot, "frame_prop_states", fid)):
+                    if not isinstance(row, dict):
+                        continue
+                    pid = _s(row.get("id"))
+                    state = _s(row.get("state"))
+                    if not pid or state not in PROP_STATES:
+                        continue
+                    path = f"frame_prop_states.{fid}"
+                    if pid in visible_props:
+                        add("world_prop_duplicate", pid, path, "同一实例在本帧有两条状态记录")
+                        continue
+                    data = {k: _s(row.get(k)) for k in ("holder", "space_id", "region_id", "appearance")}
+                    data["state"] = state
+                    if state == "held" and not data["holder"]:
+                        add("world_prop_holder_missing", pid, path, "手持状态缺少持有人")
+                    if state == "placed" and data["space_id"] not in register:
+                        add("world_prop_space_unknown", pid, path, "放置状态缺少登记的空间实例")
+                    if (props.get(pid, {}).get("state") == "lost" and state != "lost"
+                            and not _s(row.get("event"))):
+                        add("world_lost_prop_reappeared", pid, path, "上一已知状态为遗失，本帧恢复却缺拾回或替换事件")
+                        continue
+                    visible_props[pid] = data
+                for pid, prop in sorted(props.items()):
+                    if pid not in visible_props and prop["state"] == "placed" and _covered(
+                        coverage, prop["space_id"], prop["region_id"], register
+                    ):
+                        add("world_placed_prop_missing", pid, f"frame_prop_states.{fid}",
+                            "仍在本帧取景覆盖的区域，但未记录保留或变化")
+                props.update(visible_props)
+            assets = sorted({_s(x) for x in _seq(_at(shot, "frame_assets", fid)) if _s(x)})
+            if typed:
+                for asset in assets:
+                    if asset not in register:
+                        add("world_asset_unknown", asset, f"frame_assets.{fid}", "未登记空间实例")
+            frames[fid] = {
+                "people": dict(people), "props": dict(props), "assets": assets, "poses": poses,
+                "visibility": {name: _view(row) for name, row in sorted(layout.items())},
+            }
+        previous = {"scene": scene, "poses": frames["lf"]["poses"],
+                    "spaces": space_ids, "lf": frames["lf"]}
+    return {"typed": typed, "shots": shots, "findings": findings}
+
+
+def changed_world_shots(script, baseline) -> set[str]:
+    """Compare propagated snapshots, not just the edited descriptions."""
+    after, before = (replay_world_state(s)["shots"] for s in (script, baseline))
+    return {key for key in set(after) | set(before) if after.get(key) != before.get(key)}

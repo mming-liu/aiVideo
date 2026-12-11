@@ -3595,6 +3595,8 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
     # 旧格式脚本（无 spatial_contract）不产生 finding，不推定空间关系已验证。
     from shared.spatial_contract import spatial_contract_findings
     issues.extend(Issue(**record) for record in spatial_contract_findings(script))
+    from step01_script_gen.constraints.world_state import replay_world_state
+    issues.extend(Issue(**record) for record in replay_world_state(script)["findings"])
     if _cf_failures:
         # 检测器异常 = 该镜头**没有被检测**，不能当成「没问题」（审核 P1-2）。
         checker_failed = True

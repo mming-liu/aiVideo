@@ -325,7 +325,8 @@ def _repair_shot_warnings(
                 for tid in picked
             },
         }
-        input_turn = _mrp.build_input_turn(picked, shots_by_id, bank, novel_text, blocking_audit)
+        input_turn = _mrp.build_input_turn(picked, shots_by_id, bank, novel_text, blocking_audit,
+                                           script=script)
         repair_turn = _mrp.build_repair_turn(
             feedback_json, "", retry_feedback, "", shots_by_id, picked,
         )
@@ -333,6 +334,9 @@ def _repair_shot_warnings(
             "", parts, _mrp.build_global_block(label_total), "", retry_feedback, "",
             shots_by_id, picked,
         )
+        if world_state := _mrp.build_world_state_context(script, picked):
+            fallback_prompt += "\n\n## 跨镜状态账本（只读）\n" + json.dumps(
+                world_state, ensure_ascii=False, separators=(",", ":"))
 
         try:
             from _text_gen.deepseek_schema import REPAIR_SHOT_REPLACEMENT_SCHEMA

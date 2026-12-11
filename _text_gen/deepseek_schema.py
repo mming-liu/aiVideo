@@ -136,7 +136,35 @@ _FRAME_LAYOUTS = {
 }
 
 # S02 跨镜空间契约（镜级，可选；空间契约 version=1 的脚本才会检查这些字段）
+def _spatial_frame_buckets(items, description):
+    frame = {"type": "array", "items": items}
+    return {
+        "type": "object",
+        "description": description,
+        "properties": {"ff": frame, "lf": frame, "kfs": {"type": "array", "items": frame}},
+        "additionalProperties": False,
+    }
+
+
+_FRAME_PROP_STATE = {
+    "type": "object",
+    "properties": {
+        "id": {"type": "string", "description": "稳定道具实例 id；沿同一事件链不更换"},
+        "state": {"type": "string", "enum": ["held", "placed", "lost", "altered"]},
+        "holder": {"type": "string"},
+        "space_id": {"type": "string"},
+        "region_id": {"type": "string"},
+        "appearance": {"type": "string"},
+        "event": {"type": "string", "description": "道具状态发生变化的已知剧情依据"},
+    },
+    "required": ["id", "state"],
+    "additionalProperties": False,
+}
+
+
 _SPATIAL_SHOT_PROPS = {
+    "frame_assets": _spatial_frame_buckets({"type": "string"}, "各帧独立入镜的已登记空间实例 id；含空载具"),
+    "frame_prop_states": _spatial_frame_buckets(_FRAME_PROP_STATE, "各帧关键道具的持续状态、承载位置与变更依据"),
     "spatial_continuity": {
         "type": "object",
         "properties": {

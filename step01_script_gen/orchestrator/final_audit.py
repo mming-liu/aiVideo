@@ -47,7 +47,9 @@ def _shot_semantic_digest(shot: dict) -> str:
     import json as _json
     fields = ("ff_desc", "motion_desc", "lf_desc", "prompt", "camera_movement",
               "keyframes", "frame_layouts", "narration_segment", "subtitle",
-              "duration_sec", "scene", "location", "main_subject", "plan_refs")
+              "duration_sec", "scene", "location", "main_subject", "plan_refs",
+              "spatial_continuity", "spatial_transitions", "frame_coverage",
+              "frame_assets", "frame_prop_states")
     payload = {k: shot.get(k) for k in fields}
     blob = _json.dumps(payload, ensure_ascii=False, sort_keys=True)
     return _hashlib.sha256(blob.encode("utf-8")).hexdigest()
@@ -830,12 +832,18 @@ _TIER1_BLOCKING_CODES = frozenset({
 })
 
 
+_AUDIT_CODE_ALIASES = {
+    "SUBJECT_MISSING_IN_FRAME": "SUBJECT_MISSING_FROM_LAYOUT",
+}
+
+
 def _bare_audit_code(code: object) -> str:
     """审计 code 去掉 `model_audit_` 前缀并转大写，供 Tier-1/2 判别共用."""
     raw = str(code or "").strip()
     while raw.lower().startswith("model_audit_"):
         raw = raw[12:]
-    return raw.upper()
+    normalized = raw.strip().upper()
+    return _AUDIT_CODE_ALIASES.get(normalized, normalized)
 
 
 def _is_tier1_audit_code(code: object) -> bool:
@@ -901,7 +909,7 @@ def _all_issue_shot_ids(issue: dict) -> set[str]:
 def _dedupe_issue_key(issue: dict) -> tuple:
     """issue 去重键：同 (code, 落点镜, 字段) 视为同一问题（新结论为准）."""
     _t = sorted(_issue_scope_ids(issue))
-    return (str(issue.get("code") or ""), tuple(_t),
+    return (_bare_audit_code(issue.get("code")), tuple(_t),
             str(issue.get("field_path") or ""))
 
 

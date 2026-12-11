@@ -158,6 +158,8 @@ def gen_spy_script(novel_text: str, bank=None, objects_bank=None,
         _main_builder(novel_text, bank, objects_bank, outline_anchor,
                       prop_anchor_block=prop_anchor_block),
         contract_block)
+    from step01_script_gen.constraints.world_state import GENERATION_CONTRACT
+    prompt += "\n\n" + GENERATION_CONTRACT
     # 前章交接只读事实块（已故角色/失落道具/章末场景）——跨章生成不得与之矛盾。
     _handoff_block = _handoff_generation_block()
     if _handoff_block:

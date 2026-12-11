@@ -45,6 +45,8 @@ _SEMANTIC_SHOT_FIELDS = (
     # 详见 docs/step01-temporal-writers-implementation-review-2026-09-19.md 发现 11。
     "temporal_plan",
 )
+_WORLD_SHOT_FIELDS = ("spatial_continuity", "spatial_transitions", "frame_coverage",
+                      "frame_assets", "frame_prop_states")
 
 # `temporal_plan` 里**会影响结构行为**的字段。其余（派生诊断、模型自报元数据）
 # 不入哈希——它们不改变任何消费方的决策，进了哈希只会让 revision 抖动。
@@ -89,10 +91,11 @@ def _canonical_temporal_plan(plan):
     return out
 
 
-def _semantic_shot(shot) -> dict:
+def _semantic_shot(shot, *, include_world=True) -> dict:
     if not isinstance(shot, dict):
         return {}
-    out = {k: shot.get(k) for k in _SEMANTIC_SHOT_FIELDS if k in shot}
+    fields = _SEMANTIC_SHOT_FIELDS + (_WORLD_SHOT_FIELDS if include_world else ())
+    out = {k: shot[k] for k in fields if k in shot}
     kfs = out.get("keyframes")
     if isinstance(kfs, list):
         out["keyframes"] = [
@@ -116,18 +119,19 @@ def _semantic_character(char) -> dict:
     return {k: char.get(k) for k in keep if k in char}
 
 
-def _stable_payload(script: dict) -> dict:
+def _stable_payload(script: dict, *, include_world=True) -> dict:
     keys = (
         "title", "chapter_index", "chapter_title", "book_name",
         "outline", "chapter_outline", "characters", "shots", "hook", "narration",
         "negative_prompt", "scene_objects", "resolution", "ratio", "fps",
         "render_style",
-    )
+    ) + (("spatial_contract",) if include_world else ())
     payload = {k: script.get(k) for k in keys if k in script}
     if "shots" in payload:
-        payload["shots"] = [_semantic_shot(s) for s in (payload.get("shots") or [])]
+        payload["shots"] = [_semantic_shot(s, include_world=include_world)
+                            for s in (payload.get("shots") or [])]
     if "hook" in payload:
-        payload["hook"] = _semantic_shot(payload.get("hook"))
+        payload["hook"] = _semantic_shot(payload.get("hook"), include_world=include_world)
     if "characters" in payload:
         payload["characters"] = [_semantic_character(c) for c in (payload.get("characters") or [])]
     return payload
@@ -143,9 +147,9 @@ def semantic_payload(script: dict) -> dict:
     return _stable_payload(script)
 
 
-def semantic_payload_json(script: dict) -> str:
+def semantic_payload_json(script: dict, *, include_world=True) -> str:
     """语义 payload 的规范 JSON 文本——**逐字节可比**（排序键、无多余空白）."""
-    return json.dumps(_stable_payload(script), ensure_ascii=False,
+    return json.dumps(_stable_payload(script, include_world=include_world), ensure_ascii=False,
                       sort_keys=True, separators=(",", ":"), default=str)
 
 
@@ -180,7 +184,7 @@ def payload_diff(before: dict, after: dict, *, max_items: int = 12) -> list[str]
 #: 版本升级时**未解决的欠账不能因换哈希消失**——台账读写两侧一律用
 #: `script_revision_aliases()` 的全部版本做匹配（见 `main._load_blocked_revisions`
 #: 与 BEST-GUARD 候选筛选）。
-SCRIPT_REVISION_VERSION = 2
+SCRIPT_REVISION_VERSION = 3
 
 #: 「字段不存在」的显式标记。**不能**用 `None` 代替——`null` 与缺失在事件契约里
 #: 判据不同（`null`/标量 = 声明形态非法 → `plan_refs_missing`；缺失 = 没声明）。
@@ -259,7 +263,7 @@ def contract_fingerprint(script: dict) -> str:
 
 
 #: 各版 revision 算法的**已知版本号**（新增版本时往后追加；逐版一起算）
-KNOWN_REVISION_VERSIONS = (1, 2)
+KNOWN_REVISION_VERSIONS = (1, 2, 3)
 
 
 def script_revision_for_version(script: dict, version: int) -> str:
@@ -268,8 +272,14 @@ def script_revision_for_version(script: dict, version: int) -> str:
     版本 1 = 只 hash 语义 payload（历史算法，值逐字保持不变）；
     版本 2 = 语义 payload + 契约指纹（带 `v2|` 标签，避免与将来版本串号）。
     """
-    _payload = semantic_payload_json(script)
-    if int(version) <= 1:
+    version = int(version)
+    _payload = semantic_payload_json(script, include_world=False)
+    if version >= 3:
+        complete = semantic_payload_json(script)
+        # Leave byte-for-byte legacy revisions alone if they have no world-state fields.
+        version = version if complete != _payload else 2
+        _payload = complete
+    if version <= 1:
         return hashlib.sha256(_payload.encode("utf-8")).hexdigest()
     return hashlib.sha256(
         ("v%d|%s|%s" % (int(version), _payload,

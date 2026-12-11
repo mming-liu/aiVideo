@@ -72,13 +72,26 @@ def build_global_block(label_total) -> str:
     )
 
 
+def build_world_state_context(script: dict | None, picked) -> dict:
+    if not isinstance(script, dict):
+        return {}
+    from step01_script_gen.constraints.world_state import replay_world_state
+    replay = replay_world_state(script)
+    if not replay["typed"]:
+        return {}
+    ids = {str(tid).removeprefix("shot_") for tid in picked}
+    return {k: v for k, v in replay["shots"].items() if k in ids}
+
+
 def build_input_turn(picked: dict, shots_by_id: dict, bank, novel_text: str,
-                     audit_issues) -> str:
+                     audit_issues, *, script: dict | None = None) -> str:
     """INPUT 回合：待修当前分镜 JSON + 角色锚点 + skills + 原文切片."""
     repair_context = {
         "hook": shots_by_id.get("hook") if "hook" in picked else None,
         "shots": {tid: shots_by_id[tid] for tid in picked if tid in shots_by_id},
     }
+    if world_state := build_world_state_context(script, picked):
+        repair_context["world_state_read_only"] = world_state
     current_script_json = _json.dumps(
         repair_context, ensure_ascii=False, indent=1, default=str,
     )
