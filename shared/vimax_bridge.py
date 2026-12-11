@@ -1792,6 +1792,61 @@ _LAND_VEHICLE_SURFACE_WORDS = tuple(dict.fromkeys(
 _EXPLICIT_WATER_WORDS = ("水面", "水中", "水下", "潜")
 _NARROW_SINGLE_VEHICLE_WORDS = ("单人", "窄", "独木", "独轮", "小轿", "肩舆", "一乘")
 _WIDE_MULTI_VEHICLE_WORDS = ("双人", "多人", "宽", "大船", "画舫", "楼船", "大车", "大轿", "双马车")
+#: 米制宽度窄载具阈值：车厢/船板宽度 ≤1m 物理上容不下两名成人并坐
+#（0.62m 独轮车、0.7m 独木舟等），按单人窄载具处理，不加宽度倍数下限。
+_NARROW_SINGLE_WIDTH_M = 1.0
+#: 资产容量描述的结构化兜底字段（capacity 之外的中文容量描述来源）。
+_CAPACITY_DESC_FIELDS = ("description", "desc", "notes")
+#: 中文容量人数提取：`仅容一人`→1、`可容1人`→1、`可容2-3人乘坐`→3、`可容3-4人 + 炭炉酒菜`→4；
+#: 「可载货」等无数值描述返回 None（不冒充证据）。区间取上限（能容下的最大人数）。
+_CAPACITY_PERSON_RE = re.compile(
+    r"(?:[仅只]?容|可容|可乘|乘坐|可坐|[载乘坐])"
+    r"\s*([0-9]+|[一二两三四五六七八九十]+)"
+    r"(?:\s*[-—~到至]\s*([0-9]+|[一二两三四五六七八九十]+))?\s*人")
+_CN_NUMERAL_CHARS = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
+                     "六": 6, "七": 7, "八": 8, "九": 9, "十": 10}
+
+
+def _cn_person_count(token) -> "int | None":
+    """单个数字 token（阿拉伯或中文数字）→ 人数；解析不了返回 None."""
+    token = str(token or "").strip()
+    if not token:
+        return None
+    if token.isdigit():
+        return int(token)
+    if token in _CN_NUMERAL_CHARS:
+        return _CN_NUMERAL_CHARS[token]
+    if token.endswith("十"):
+        return _CN_NUMERAL_CHARS.get(token[:-1], 1) * 10
+    if "十" in token:
+        high, _, low = token.partition("十")
+        h = _CN_NUMERAL_CHARS.get(high)
+        if h is not None:
+            return h * 10 + _CN_NUMERAL_CHARS.get(low, 0)
+    return None
+
+
+def _parse_capacity_persons(text: str) -> "int | None":
+    """从资产容量描述提取最大可容人数；无数值证据返回 None（绝不猜）。
+
+    除「动词+数字+人」句式外，也接受纯数字/区间串（如 `"3"`、`"2-3"`）。
+    """
+    s = str(text or "").strip()
+    if re.fullmatch(r"[0-9]+", s):
+        return int(s)
+    m = re.fullmatch(r"([0-9]+|[一二两三四五六七八九十]+)\s*[-—~到至]\s*([0-9]+|[一二两三四五六七八九十]+)", s)
+    if m:
+        nums = [_cn_person_count(m.group(1)), _cn_person_count(m.group(2))]
+        nums = [n for n in nums if n is not None]
+        if nums:
+            return max(nums)
+    best: "int | None" = None
+    for m in _CAPACITY_PERSON_RE.finditer(s):
+        for group in m.groups():
+            n = _cn_person_count(group)
+            if n is not None:
+                best = n if best is None else max(best, n)
+    return best
 
 
 def _is_water_blocked_vehicle_probe(probe: str) -> bool:
@@ -1834,11 +1889,31 @@ def _vehicle_capacity_width_ratio(
         raw_ratio = meta.get("width_ratio")
         if isinstance(raw_ratio, (int, float)) and not isinstance(raw_ratio, bool) and raw_ratio > 1:
             return f"{raw_ratio:g}"
+        # 容量证据（按本辆已绑定资产判断，同镜总人数不当同车容量）：
+        # `capacity` 支持 int 与中文描述串（「仅容一人」「可容1人」「可容2-3人」），
+        # 缺失时再读 description/desc/notes 兜底字段。
+        cap: "int | None" = None
         raw_cap = meta.get("capacity")
         if isinstance(raw_cap, int) and not isinstance(raw_cap, bool):
-            if raw_cap <= 1:
+            cap = raw_cap
+        elif isinstance(raw_cap, str) and raw_cap.strip():
+            cap = _parse_capacity_persons(raw_cap)
+        if cap is None:
+            for field in _CAPACITY_DESC_FIELDS:
+                cap = _parse_capacity_persons(str(meta.get(field) or ""))
+                if cap is not None:
+                    break
+        if cap is not None:
+            # 与 int 口径一致：明确单人 → 立即不加宽度倍数；
+            # 明确可容 ≥2 人 → 宽载具倍数（不受散落场景窄词稀释）。
+            if cap <= 1:
                 return None
             return "2.5" if role == "boat" else "2"
+        raw_width_m = meta.get("width_m")
+        if (isinstance(raw_width_m, (int, float)) and not isinstance(raw_width_m, bool)
+                and raw_width_m <= _NARROW_SINGLE_WIDTH_M):
+            # 米制宽度 ≤1m（0.62m 窄车、0.7m 独木舟…）：物理上容不下两人并坐
+            return None
         if any(w in probe for w in _NARROW_SINGLE_VEHICLE_WORDS):
             matched_narrow = True
         if any(w in probe for w in _WIDE_MULTI_VEHICLE_WORDS):

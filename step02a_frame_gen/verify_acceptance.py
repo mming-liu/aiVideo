@@ -316,9 +316,51 @@ def recheck_failed_qc(
 
     checked: list[dict] = []
     skipped_frames: list[dict] = []
+    missing_targets: list[dict] = []
     counts = {"checked": 0, "qc_passed": 0, "qc_rejected": 0,
-              "qc_call_failed": 0, "qc_needs_review": 0, "skipped": 0}
+              "qc_call_failed": 0, "qc_needs_review": 0, "qc_stale": 0,
+              "skipped": 0}
     target_statuses = set(statuses)
+
+    # 显式指定的镜头/帧必须逐一有着落：目标缺失（目录/帧文件不存在、脚本无此镜）时
+    # 如实记入 missing_targets，由 run_recheck_failed_qc 返回非零——「检查 0 张」
+    # 绝不能伪装成空成功（2026-12-11 P2）。
+    if shots is not None:
+        shots_by_idx: dict[int, dict] = {}
+        for unit in units:
+            if not isinstance(unit, dict):
+                continue
+            try:
+                shots_by_idx[int(unit.get("index", 0))] = unit
+            except (TypeError, ValueError):
+                continue
+        for idx in sorted(shots):
+            unit = shots_by_idx.get(idx)
+            if unit is None:
+                missing_targets.append({"shot_index": idx, "frame": "", "path": "",
+                                        "reason": "shot_not_in_script"})
+                continue
+            sdir = work_dir / "shots" / str(idx)
+            if not sdir.is_dir():
+                missing_targets.append({"shot_index": idx, "frame": "", "path": str(sdir),
+                                        "reason": "shot_dir_missing"})
+                continue
+            audit_candidates: list[tuple[str, Path]] = []
+            if want_ff:
+                audit_candidates.append(("first_frame", sdir / FIRST_FRAME_FILENAME))
+            if want_lf:
+                audit_candidates.append(("last_frame", sdir / LAST_FRAME_FILENAME))
+            if want_kf:
+                for kf_i in range(len(unit.get("keyframes") or [])):
+                    if kf_only is not None and kf_i not in kf_only:
+                        continue
+                    audit_candidates.append(
+                        (f"keyframe_{kf_i}", sdir / f"keyframe_{kf_i}.png"))
+            for role, fpath in audit_candidates:
+                if not fpath.is_file():
+                    missing_targets.append({"shot_index": idx, "frame": role,
+                                            "path": str(fpath),
+                                            "reason": "frame_file_missing"})
 
     for shot in units:
         idx = int(shot.get("index", 0))
@@ -427,7 +469,7 @@ def recheck_failed_qc(
                 except Exception:
                     pass
             defect_cls = (
-                "qc_dispute" if after_status == "qc_call_failed"
+                "qc_dispute" if after_status in ("qc_call_failed", "qc_stale")
                 else "stochastic_miss" if after_status == "qc_rejected"
                 else "none"
             )
@@ -437,7 +479,8 @@ def recheck_failed_qc(
                 action_type="qc_recheck",
                 defect_class=defect_cls,
                 qc_verdict=after_status,
-                detail=verdict_detail or str(getattr(res, "error", "") or ""),
+                detail=verdict_detail or str(after.get("reason") or "")
+                or str(getattr(res, "error", "") or ""),
             )
             checked.append({
                 "shot_index": idx,
@@ -454,6 +497,7 @@ def recheck_failed_qc(
         "counts": counts,
         "frames": checked,
         "skipped_frames": skipped_frames,
+        "missing_targets": missing_targets,
     }
 
 
@@ -468,10 +512,19 @@ def run_recheck_failed_qc(
     report = recheck_failed_qc(script_path, work_dir, shots=shots, frames=frames,
                                rules_only=rules_only)
     print(json.dumps(report, ensure_ascii=False, indent=2))
+    # 显式指定的目标缺失（帧文件不在、目录缺失、脚本无此镜）：本次什么都没验到，
+    # 空成功即假绿 —— 结构性缺失返回 3，与判定类失败（2）区分（2026-12-11 P2）。
+    if report.get("missing_targets"):
+        return 3
     if rules_only:
+        if report["counts"].get("qc_stale", 0) > 0:
+            # 重验后仍 qc_stale（图片被替换等）：结论不归属当前图，按失败退出
+            return 2
         if any(report["counts"][s] for s in ("qc_rejected", "qc_needs_review")):
             return 2
         if any(str(item.get("status") or "") != "qc_passed"
                for item in (report.get("skipped_frames") or [])):
             return 2
+    if report["counts"].get("qc_stale", 0) > 0:
+        return 1
     return 1 if report["counts"]["qc_call_failed"] > 0 else 0

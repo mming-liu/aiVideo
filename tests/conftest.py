@@ -80,6 +80,11 @@ for _k, _v in (
         # fail-closed「已用 10/10」（2026-12-10 实测）。预算行为类测试一律
         # 自带 setenv/delenv，不受此钉住影响；需要门禁的用例自行 setenv。
         ("STEP02A_IMAGE_BUDGET_TOTAL", "0"),
+        # 素材模式钉回代码默认 auto（2026-12-11）：生产 `.env.content` 已显式
+        # `VIDEO_MEDIA_POLICY=first_last`（第一章首尾帧主线），泄进测试会把
+        # 全部「默认 auto」契约测试打红（kf 消费/逐镜策略/provider content 计划
+        # 共 78 处，2026-12-11 实测）。first_last 行为类测试各自 setenv。
+        ("VIDEO_MEDIA_POLICY", "auto"),
 ):
     os.environ[_k] = _v
 

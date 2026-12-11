@@ -1164,13 +1164,124 @@ def _prior_identity_problem(handoff: dict, prior: Path, expected_index: int) -> 
     return ""
 
 
+def _rev_or_empty(value) -> str:
+    return str(value or "").strip()
+
+
+def _episode_chain_staleness_reason(base: Path, ep_count: int) -> str:
+    """多集分集链混版检测（只读、离线；缺证据跳过、有矛盾即拒）。
+
+    对 ``ep_01..ep_0N`` 逐集核对，专治「只重跑前序集导致旧终集过期仍被下一章消费」：
+
+      A. 交接 vs 提交清单：``ep_k`` 交接的 ``script_revision`` 与其 COMMITTED 提交清单
+         不一致 ⇒ 重签后交接未重导出；
+      B. 交接集号 vs 目录：交接声明 ``episode_index`` 与 ``ep_k`` 不符 ⇒ 分集计划可能
+         已重排，交接为旧版残留；
+      C. 链式消费绑定：``ep_k``（k≥2）提交清单记录的 ``prior_handoff_revision`` 与
+         ``ep_(k-1)`` 当前修订号不符 ⇒ 前集已在终集之后重跑，本集及其后均已过期；
+      D. 时间戳兜底：修订链无法核验（旧格式清单缺 ``prior_handoff_revision``）时，
+         任一 ``ep_01..ep_0(N-1)`` 的提交时间晚于终集 ⇒ 终集可能在旧前集上构建，
+         fail-closed（时间戳为 ISO 字符串按字典序比较；不可比则跳过）。
+
+    链接已被 C 核验一致的（如同 revision 重跑）不做 D 兜底，避免把内容相同的重提交
+    误判为混版。返回非空 reason 表示链已混版；空串表示一致或无法核验。
+    """
+    commits: dict = {}
+    handoffs: dict = {}
+    timestamps: dict = {}
+    for k in range(1, ep_count + 1):
+        ep_dir = base / ("ep_%02d" % k)
+        commit = _read_json_dict(ep_dir / FORMAL_COMMIT_FILENAME)
+        if str(commit.get("status") or "") == "COMMITTED":
+            commits[k] = commit
+            timestamps[k] = _rev_or_empty(
+                commit.get("created_at") or commit.get("committed_at"))
+        handoff = _read_json_dict(ep_dir / HANDOFF_FILENAME)
+        if handoff_schema_supported(handoff):
+            handoffs[k] = handoff
+    terminal_ts = timestamps.get(ep_count, "")
+
+    # A/B：逐集自洽（交接是当前提交的投影、集号与目录一致）
+    for k in sorted(commits):
+        crev = _rev_or_empty(commits[k].get("script_revision"))
+        handoff = handoffs.get(k)
+        if handoff is None:
+            continue
+        hrev = _rev_or_empty(handoff.get("script_revision"))
+        if crev and hrev and hrev != crev:
+            return ("ep_%02d 交接修订号 %s 与其提交清单修订号 %s 不符（重签后交接未重导出，"
+                    "分集链已混版）" % (k, hrev, crev))
+        ep_idx = handoff.get("episode_index")
+        if isinstance(ep_idx, int) and not isinstance(ep_idx, bool) and ep_idx != k:
+            return ("ep_%02d 交接声明集号 %s 与目录不符（分集计划可能已重排，交接为旧版残留）"
+                    % (k, ep_idx))
+    # C：链式消费绑定（前集重跑 ⇒ 终集过期）
+    link_verified: set = set()
+    for k in range(2, ep_count + 1):
+        commit = commits.get(k)
+        if commit is None:
+            continue
+        consumed = _rev_or_empty(commit.get("prior_handoff_revision"))
+        if not consumed:
+            continue
+        prev_handoff = handoffs.get(k - 1)
+        prev_commit = commits.get(k - 1)
+        prev_revs = []
+        if prev_handoff is not None and _rev_or_empty(prev_handoff.get("script_revision")):
+            prev_revs.append(_rev_or_empty(prev_handoff.get("script_revision")))
+        if prev_commit is not None and _rev_or_empty(prev_commit.get("script_revision")):
+            prev_revs.append(_rev_or_empty(prev_commit.get("script_revision")))
+        if not prev_revs:
+            continue  # 无法核验：交给 D 兜底
+        if all(rev == consumed for rev in prev_revs):
+            link_verified.add(k)
+        else:
+            return ("ep_%02d 提交清单记录消费的前集交接修订号 %s，与 ep_%02d 当前修订号 %s 不符"
+                    "（前集已在终集之后重跑，旧终集及其后均已过期）"
+                    % (k, consumed, k - 1, prev_revs[0]))
+    # D：时间戳兜底（仅终集已提交、对应链接无法按修订核验时）
+    if terminal_ts:
+        for k in range(1, ep_count):
+            kts = timestamps.get(k, "")
+            if not kts or (k + 1) in link_verified:
+                continue
+            if kts > terminal_ts:
+                return ("ep_%02d 提交时间（%s）晚于终集 ep_%02d（%s），且该修订链接无法按清单核验"
+                        "（旧格式清单缺 prior_handoff_revision）：终集可能在旧前集上构建，按混版拒收"
+                        % (k, kts, ep_count, terminal_ts))
+    return ""
+
+
+def prior_episode_chain_staleness_reason(prior) -> str:
+    """前章交接来源为多集章终集时，穿透核验整条分集链是否混版（P1，只读）。
+
+    · prior 是章根：整章整章血缘回落是既有产品决策（部分拆分回落整章），不在此拒收；
+    · prior 是中间集（章内 ep_k→ep_(k+1) 消费）：单跳身份校验已覆盖，链检查不适用；
+    · prior 是终集（``ep == episode_count``）：整链 A–D 检查（见
+      `_episode_chain_staleness_reason`）。
+    """
+    prior = Path(prior)
+    ep = episode_index_of(prior)
+    if ep is None:
+        return ""
+    base = prior.parent
+    if chapter_index_of(base) is None:
+        return ""
+    plan = _read_json_dict(base / "episode_plan.json")
+    ep_count = plan.get("episode_count")
+    if type(ep_count) is not int or ep_count < 1 or ep != ep_count:
+        return ""
+    return _episode_chain_staleness_reason(base, ep_count)
+
+
 def load_prior_handoff(chapter_dir) -> dict:
     """读取前章/前集交接状态。返回 {status, handoff, prior_dir, reason}.
 
     · first_chapter：第一章且未设置 STEP01_PRIOR_EPISODE_DIR，无前章；
     · loaded：交接存在且身份核对通过；
     · missing：交接缺失或不可读（fail-closed）；
-    · mismatch：交接存在但不属于前一章/前集（章号错、修订号与前章正式提交不符等，fail-closed）。
+    · mismatch：交接存在但不属于前一章/前集（章号错、修订号与前章正式提交不符、
+      多集章终集所在的分集链已混版等，fail-closed）。
     """
     try:
         prior = resolve_prior_handoff_dir(chapter_dir)
@@ -1179,6 +1290,10 @@ def load_prior_handoff(chapter_dir) -> dict:
                 "reason": str(exc)}
     if prior is None:
         return {"status": "first_chapter", "handoff": None, "prior_dir": None, "reason": ""}
+    stale_reason = prior_episode_chain_staleness_reason(prior)
+    if stale_reason:
+        return {"status": "mismatch", "handoff": None, "prior_dir": str(prior),
+                "reason": stale_reason}
     path = prior / HANDOFF_FILENAME
     try:
         handoff = json.loads(path.read_text(encoding="utf-8"))

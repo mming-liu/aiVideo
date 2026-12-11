@@ -291,6 +291,60 @@ def test_land_vehicle_half_body_pose_not_treated_as_water():
     assert "水中角色" not in block
 
 
+def test_capacity_width_ratio_parses_cn_capacity_and_width_m():
+    """P2：容量锚按每辆已绑定资产形制/容量判断——中文容量描述与 width_m 必须被解析.
+
+    反例：两人各驾一辆单人车（仅容一人、宽 0.62m）——同镜总人数不得被当成同车容量
+    而误加「2 倍宽度」下限。
+    """
+    profile = next(p for p in bridge._VEHICLE_SCOPE_PROFILES if p["role"] == "cart")
+    scan = "官道 甲、乙各自驾一辆手推车沿官道前行"
+    single_cart = {"category": "车", "subtype": "人力手推车",
+                   "width_m": 0.62, "capacity": "仅容一人"}
+
+    # ① 中文容量描述「仅容一人」→ 单人 → None（旧实现只认 int，会误判为 2 倍宽）
+    shot = {"index": 1, "scene_objects": {"手推车": single_cart}}
+    assert bridge._vehicle_capacity_width_ratio(profile, shot, ["甲", "乙"], scan) is None
+
+    # ② 「可容1人」同理
+    shot = {"index": 1, "scene_objects": {"手推车": {**single_cart, "capacity": "可容1人"}}}
+    assert bridge._vehicle_capacity_width_ratio(profile, shot, ["甲", "乙"], scan) is None
+
+    # ③ 「可容2-3人」→ 区间上限 ≥2 → 宽载具倍数
+    shot = {"index": 1, "scene_objects": {"马车": {
+        "category": "车", "subtype": "载客马车", "capacity": "可容2-3人"}}}
+    assert bridge._vehicle_capacity_width_ratio(profile, shot, ["甲", "乙"], scan) == "2"
+
+    # ④ width_m 单独作窄证据（capacity 无人数：「可载货」）
+    shot = {"index": 1, "scene_objects": {"手推车": {
+        "category": "车", "subtype": "人力手推车", "width_m": 0.8, "capacity": "可载货"}}}
+    assert bridge._vehicle_capacity_width_ratio(profile, shot, ["甲", "乙"], scan) is None
+
+    # ⑤ capacity 缺失时读 description 兜底字段
+    shot = {"index": 1, "scene_objects": {"手推车": {
+        "category": "车", "subtype": "人力手推车", "description": "仅容一人"}}}
+    assert bridge._vehicle_capacity_width_ratio(profile, shot, ["甲", "乙"], scan) is None
+
+    # ⑥ 资产命中但无任何容量/宽度/形制证据 → 保持既有兜底（按人数给倍数）
+    shot = {"index": 1, "scene_objects": {"马车": {
+        "category": "车", "subtype": "载客马车"}}}
+    assert bridge._vehicle_capacity_width_ratio(profile, shot, ["甲", "乙"], scan) == "2"
+
+
+def test_two_single_person_carts_do_not_get_double_width_negative():
+    """P2 端到端反例：两人各驾一辆单人车（仅容一人、宽 0.62m）→ 不加宽度倍数下限."""
+    shot = _shot(
+        ("车板中央", "车板右侧", "远处道旁"),
+        ("坐在车板上", "坐在车板上", "站立"),
+        location="官道", ff_desc="甲、乙各自驾一辆手推车沿官道前行。")
+    shot["scene_objects"] = {"手推车": {
+        "category": "车", "subtype": "人力手推车",
+        "width_m": 0.62, "capacity": "仅容一人"}}
+    block = bridge._extract_char_layout(shot, _chars(), frame_kind="first_frame")
+    assert "车上角色甲、乙" in block
+    assert "宽度至少为单人居坐宽度的" not in block, block
+
+
 def test_capacity_anchor_no_boat_collector_residual():
     """S25 遗留的船类收集器（`_boat_bound`）已并入 `_vehicle_bound`，不再残留."""
     source = inspect.getsource(bridge._extract_char_layout)

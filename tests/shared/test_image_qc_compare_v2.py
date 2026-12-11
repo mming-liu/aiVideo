@@ -660,6 +660,75 @@ def test_recheck_qc_rules_reports_compare_input_changed_and_returns_nonzero(tmp_
     assert skip["status"] != "qc_passed"
 
 
+def test_recheck_qc_rules_missing_target_frames_reported_and_nonzero(tmp_path, monkeypatch, capsys):
+    """P2 边界①：显式指定的目标帧缺失（检查 0 张）必须明示记录并返回非零，不得假绿。"""
+    from step02a_frame_gen.verify_acceptance import run_recheck_failed_qc
+
+    chars = _chars()
+    shot1 = _shot(index=1)
+    shot2 = _shot(index=2)
+    work = tmp_path / "work"
+    _frame(work, index=1, kind="last_frame")  # 只有尾帧；首帧缺失
+    script = tmp_path / "script_result.json"
+    script.write_text(json.dumps({"shots": [shot1, shot2], "characters": chars}),
+                      encoding="utf-8")
+
+    # ① 显式请求的 ff 缺失：本次什么都没验到，退出码非零且报告点名缺失目标
+    rc = run_recheck_failed_qc(script, work, shots={1}, frames={"ff"}, rules_only=True)
+    assert rc == 3
+    out = json.loads(capsys.readouterr().out)
+    assert out["counts"]["checked"] == 0
+    missing = out["missing_targets"]
+    assert len(missing) == 1
+    assert missing[0]["shot_index"] == 1
+    assert missing[0]["frame"] == "first_frame"
+    assert missing[0]["reason"] == "frame_file_missing"
+
+    # ② 镜目录缺失与脚本无此镜：同样逐项明示
+    rc = run_recheck_failed_qc(script, work, shots={2, 9}, rules_only=True)
+    assert rc == 3
+    out = json.loads(capsys.readouterr().out)
+    reasons = {(m["shot_index"], m["reason"]) for m in out["missing_targets"]}
+    assert (2, "shot_dir_missing") in reasons
+    assert (9, "shot_not_in_script") in reasons
+
+
+def test_recheck_qc_rules_image_replaced_during_recheck_returns_nonzero(tmp_path, monkeypatch, capsys):
+    """P2 边界②：重验期间图片被替换 → 重验后仍 qc_stale，必须入账并返回非零。"""
+    from step02a_frame_gen.verify_acceptance import run_recheck_failed_qc
+
+    _set_compare_mode(monkeypatch)
+    monkeypatch.setattr(iq, "QC_ENABLED", True)
+    chars = _chars()
+    shot = _shot(index=1)
+    work = tmp_path / "work"
+    ff = _frame(work, index=1, kind="first_frame")
+    iq.write_frame_request_snapshot(ff, shot=shot, frame_kind="first_frame", prompt="固定首帧")
+    meta = iq.build_qc_frame_meta(shot, "first_frame", chars, frame_path=ff)
+    old = {**meta, "qc_rule_version": _legacy_base_fingerprint() + "|mode:compare_v2"}
+    iq.write_sidecar(ff, iq.QcResult(has_hallucination=False, issues=[], ok=True),
+                     frame_meta=old)
+    original_bytes = ff.read_bytes()
+    script = tmp_path / "script_result.json"
+    script.write_text(json.dumps({"shots": [shot], "characters": chars}), encoding="utf-8")
+
+    def _replace_and_pass(path, *a, **k):
+        _png(Path(path), (9, 9, 9))  # 重验期间图片被替换
+        return iq.QcResult(has_hallucination=False, issues=[], ok=True)
+
+    monkeypatch.setattr(iq, "maybe_qc_sync", _replace_and_pass)
+    monkeypatch.setattr("shared.vimax_bridge._emit_stage4_ledger", lambda *a, **k: None)
+
+    rc = run_recheck_failed_qc(script, work, shots={1}, frames={"ff"}, rules_only=True)
+    assert rc != 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["counts"]["checked"] == 1
+    assert out["counts"]["qc_stale"] == 1
+    assert out["counts"]["qc_passed"] == 0
+    assert out["frames"][0]["after"] == "qc_stale"
+    assert ff.read_bytes() != original_bytes
+
+
 # ============================================================================
 # 5) 未知模式 / provider 门控
 # ============================================================================

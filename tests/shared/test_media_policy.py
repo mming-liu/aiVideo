@@ -360,19 +360,20 @@ def test_record_submitted_duration_rules():
 
 # ---------------------------------------------------------------- S05 一致性
 
-def test_two_providers_share_media_roles(tmp_path):
+def test_two_providers_share_media_roles(tmp_path, monkeypatch):
     from _video_gen.agent_plan_provider import AgentPlanVideoService
     from _video_gen.volcengine_provider import VolcengineVideoService
     ff, lf = _png(tmp_path / "ff.png"), _png(tmp_path / "lf.png")
     k0 = _png(tmp_path / "kf0.png")
     req = _req(image_path=ff, last_frame_image_path=lf, extra_keyframe_paths=[k0])
     model = "doubao-seedance-2-0-fast-260128"
-    os.environ["VIDEO_MEDIA_POLICY"] = "first_last"
-    try:
-        a, _ = VolcengineVideoService._plan_content(None, req, model)
-        b, _ = AgentPlanVideoService._plan_content(None, req, model)
-    finally:
-        os.environ.pop("VIDEO_MEDIA_POLICY", None)
+    # 必须用 monkeypatch 还原（2026-12-11）：该键写在 `.env.content`（现为
+    # first_last），`os.environ.pop` 还原成「无键」后，全量运行中任何后续
+    # load_dotenv 都会把文件值写回，污染后续所有「默认 auto」契约用例
+    # （实测 39 处顺序性失败）。monkeypatch 结束时还原为 conftest 钉住的 auto。
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "first_last")
+    a, _ = VolcengineVideoService._plan_content(None, req, model)
+    b, _ = AgentPlanVideoService._plan_content(None, req, model)
     assert [(i["role"], Path(i["source_path"]).name) for i in a] == \
            [(i["role"], Path(i["source_path"]).name) for i in b]
     assert [i["role"] for i in a] == ["first_frame", "last_frame"]

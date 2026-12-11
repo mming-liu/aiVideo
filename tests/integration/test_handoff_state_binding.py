@@ -398,6 +398,97 @@ def test_episode_level_handoff_chain_binds_current_episode_positive(tmp_path):
     assert blocked["severity"] == "hard" and blocked["blocking"] is True
 
 
+def _write_episode_commit(ep_dir: Path, revision: str, *, prior_revision: str = "",
+                          created_at: str = "") -> None:
+    """覆写集目录提交清单：可带 prior_handoff_revision / created_at 供链式混版检测用."""
+    payload = {"status": "COMMITTED", "script_revision": revision,
+               "rule_source_fingerprint": "fp-1"}
+    if prior_revision:
+        payload["prior_handoff_revision"] = prior_revision
+    if created_at:
+        payload["created_at"] = created_at
+    _write(ep_dir / "step01_commit.json", payload)
+
+
+def _rerun_episode(base: Path, *, episode: int, revision: str) -> Path:
+    """整集重跑：脚本/交接/收据/提交一起换到新 revision（夹具级原子重装）."""
+    _part, ep_dir, _script_obj, _sha, _handoff = _install_formal_chapter(
+        base, chapter=1, episode=episode, revision=revision)
+    return ep_dir
+
+
+def test_stale_terminal_chain_rejected_after_prior_episode_rerun(tmp_path):
+    """P1 分集混版：只重跑 ep_01（revision 变更）后，旧终集 ep_02 不得通过交接。
+
+    ep_02 提交清单记录消费 prior_handoff_revision=rev-ep1；ep_01 重跑到 rev-ep1b 后
+    链式绑定断裂 —— 入口第 0 秒 mismatch fail-fast，门禁给 visual_risk。
+    """
+    part, ep2 = _install_split_episodes(tmp_path)
+    _write_episode_commit(ep2, "rev-ep2", prior_revision="rev-ep1")
+    consumer = part / "chapter_002" / "ep_01"
+    _write_consumer_commit(consumer, "rev-ep2")
+
+    _rerun_episode(tmp_path, episode=1, revision="rev-ep1b")
+
+    with pytest.raises(ch.PriorHandoffMissingError) as excinfo:
+        ch.ensure_prior_handoff_ready(consumer, novel_chapter=2)
+    assert excinfo.value.status == "mismatch"
+    assert "ep_02" in str(excinfo.value.reason)
+    assert "rev-ep1" in str(excinfo.value.reason)
+    problems = ch.handoff_gate_problems(_consumer_script("河心"), consumer)
+    assert problems and problems[0]["code"] == "handoff_prior_mismatch"
+    assert problems[0]["severity"] == "visual_risk"
+
+
+def test_terminal_chain_rejected_when_intermediate_handoff_not_reexported(tmp_path):
+    """P1 自洽检查：前集重签提交了新 revision，但交接仍是旧版（未重导出）→ 拒收。"""
+    part, ep2 = _install_split_episodes(tmp_path)
+    ep1 = ep2.parent / "ep_01"
+    _write_episode_commit(ep2, "rev-ep2", prior_revision="rev-ep1")
+    consumer = part / "chapter_002" / "ep_01"
+    _write_consumer_commit(consumer, "rev-ep2")
+
+    _write_episode_commit(ep1, "rev-ep1b")  # 只重签提交，交接/脚本仍是 rev-ep1
+
+    with pytest.raises(ch.PriorHandoffMissingError) as excinfo:
+        ch.ensure_prior_handoff_ready(consumer, novel_chapter=2)
+    assert excinfo.value.status == "mismatch"
+    assert "未重导出" in str(excinfo.value.reason)
+
+
+def test_stale_terminal_chain_rejected_by_timestamp_backstop(tmp_path):
+    """P1 时间戳兜底：旧格式清单（缺 prior_handoff_revision）且前集提交晚于终集 → fail-closed。"""
+    part, ep2 = _install_split_episodes(tmp_path)
+    _write_episode_commit(ep2, "rev-ep2", created_at="2026-12-11T08:00:00+08:00")
+    consumer = part / "chapter_002" / "ep_01"
+    _write_consumer_commit(consumer, "rev-ep2")
+
+    _rerun_episode(tmp_path, episode=1, revision="rev-ep1b")
+    _write_episode_commit(ep2.parent / "ep_01", "rev-ep1b",
+                          created_at="2026-12-11T09:00:00+08:00")
+
+    with pytest.raises(ch.PriorHandoffMissingError) as excinfo:
+        ch.ensure_prior_handoff_ready(consumer, novel_chapter=2)
+    assert excinfo.value.status == "mismatch"
+    assert "旧格式" in str(excinfo.value.reason)
+
+
+def test_identical_revision_episode_rerun_keeps_terminal_chain_loaded(tmp_path):
+    """P1 防误伤：同 revision 重提交前集（内容不变、时间更晚），链按修订一致放行。"""
+    part, ep2 = _install_split_episodes(tmp_path)
+    ep1 = ep2.parent / "ep_01"
+    _write_episode_commit(ep2, "rev-ep2", prior_revision="rev-ep1")
+    consumer = part / "chapter_002" / "ep_01"
+    _write_consumer_commit(consumer, "rev-ep2")
+
+    _rerun_episode(tmp_path, episode=1, revision="rev-ep1")  # 同 revision 重跑
+    _write_episode_commit(ep1, "rev-ep1", created_at="2026-12-11T23:00:00+08:00")
+
+    loaded = ch.ensure_prior_handoff_ready(consumer, novel_chapter=2)
+    assert loaded["status"] == "loaded"
+    assert check_stale_prior_handoff(consumer) is None
+
+
 def test_split_compat_path_checks_actual_predecessor(tmp_path, monkeypatch):
     from tools.episode_run import _create_dir_link, _remove_dir_link
 
