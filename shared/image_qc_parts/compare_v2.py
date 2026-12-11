@@ -909,10 +909,12 @@ _REVERSE_CLIP_KEYWORDS = (
     "悬空", "漂浮", "踩水面", "踩在水面", "踏在水面",
     "踩错", "踩在错误", "落到承载面之外", "穿帮",
 )
+_INTRUSION_OR_DEFECT_KEYWORDS = ("误入", "多出", "多余", "孤立", "无马")
 _OUT_OF_FRAME_OR_INSUFFICIENT_KEYWORDS = (
-    "画外", "出画", "不可见", "看不见", "看不到", "看不清",
-    "未入画", "未露出", "遮挡", "裁切", "特写", "close_up",
-    "证据不足", "无法确认", "无法判断", "脚部", "下身",
+    "位于画外", "处于画外", "在画外", "画外裁切", "画外不可见", "正常裁切",
+    "出画", "不可见", "看不见", "看不到", "看不清",
+    "未入画", "未露出", "遮挡", "裁切",
+    "证据不足", "无法确认", "无法判断",
 )
 _VEHICLE_SCALE_KEYWORDS = ("缩水", "载具", "船", "马车", "车厢", "比例", "容纳", "窄小")
 _SUPPORT_SURFACE_KEYWORDS = ("承载", "落点", "脚", "站立", "接触", "船板", "甲板", "地面")
@@ -929,6 +931,8 @@ def _is_out_of_frame_or_insufficient_reason(reason: str) -> bool:
     s = str(reason or "")
     if not s or _is_explicit_reverse_clip(s):
         return False
+    if any(kw in s for kw in _INTRUSION_OR_DEFECT_KEYWORDS):
+        return False
     return any(kw in s for kw in _OUT_OF_FRAME_OR_INSUFFICIENT_KEYWORDS)
 
 
@@ -942,27 +946,27 @@ def _scale_and_space_delegated_to_specialist(
 ) -> bool:
     """判断 scale_and_space_match.pass=False 是否应服从 11/12 专项证据门槛."""
     s = str(reason or "")
-    if _is_explicit_reverse_clip(s):
+    if _is_explicit_reverse_clip(s) or any(kw in s for kw in _INTRUSION_OR_DEFECT_KEYWORDS):
         return False
     if _is_out_of_frame_or_insufficient_reason(s):
         return True
+    # 仅在对应专项本身已给出 needs_review / fail（已由专项接管）时去重委托，
+    # 绝不在专项 verdict == "pass" 时仅因命中名词就吞掉 scale_and_space_match。
     if any(kw in s for kw in _SUPPORT_SURFACE_KEYWORDS):
         sup_raw = data.get("support_surface_mismatch")
         if isinstance(sup_raw, dict):
             sup_verdict = str(sup_raw.get("verdict") or "").strip().lower()
-            if sup_verdict in ("pass", "needs_review"):
+            if sup_verdict == "needs_review":
                 return True
             if sup_verdict == "fail" and not _is_explicit_reverse_clip(
                 str(sup_raw.get("reason") or ""), sup_raw.get("evidence")
             ):
                 return True
-        if ctx.get("lower_body_crop_allowed"):
-            return True
     if any(kw in s for kw in _VEHICLE_SCALE_KEYWORDS) and vehicle_applicable:
         veh_raw = data.get("vehicle_scale_shrunk")
         if isinstance(veh_raw, dict):
             veh_verdict = str(veh_raw.get("verdict") or "").strip().lower()
-            if veh_verdict in ("pass", "needs_review"):
+            if veh_verdict == "needs_review":
                 return True
             if veh_verdict == "fail":
                 if veh_raw.get("mitigated_by") or not capacity_available:
@@ -1117,8 +1121,6 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
             labels = {"visible_contact": "可见接触关系",
                       "expected_surface": "期望承载面"}
             evidence = parsed["evidence"]
-            if lower_body_crop_allowed and not _is_explicit_reverse_clip(reason, evidence):
-                continue
             if not _evidence_sufficient(parsed, required):
                 if lower_body_crop_allowed and _is_out_of_frame_or_insufficient_reason(reason):
                     continue

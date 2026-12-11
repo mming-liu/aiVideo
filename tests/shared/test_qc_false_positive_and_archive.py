@@ -57,7 +57,7 @@ def _base_v2_payload(**overrides) -> dict:
 
 
 def test_preflight_roster_consistency_catches_missing_character_and_alias():
-    """复现 S22_lf：描述含公子/别名但 frame_layouts.last_frame 漏公子时必须检出."""
+    """复现 S22_lf：真实 frame_layouts={'ff': [...], 'lf': [...]} 含 on_screen=False 时必须检出."""
     characters = [
         {"identifier": "听香", "name": "听香", "aliases": []},
         {"identifier": "张十三", "name": "张十三", "aliases": []},
@@ -67,9 +67,12 @@ def test_preflight_roster_consistency_catches_missing_character_and_alias():
         "index": 22,
         "lf_desc": "马车旁听香与张十三正将素布遮盖的公子扶上车厢。",
         "frame_layouts": {
-            "last_frame": {
-                "characters": ["听香", "张十三"],
-            },
+            "ff": [{"name": "听香", "on_screen": True}, {"name": "张十三", "on_screen": True}],
+            "lf": [
+                {"name": "听香", "on_screen": True},
+                {"name": "张十三", "on_screen": True},
+                {"name": "杨旭", "on_screen": False},
+            ],
         },
     }
     problems = check_frame_layout_roster_consistency(
@@ -80,8 +83,8 @@ def test_preflight_roster_consistency_catches_missing_character_and_alias():
     assert problems[0]["character"] == "杨旭"
     assert problems[0]["mentioned_as"] == "公子"
 
-    # 补齐 frame_layouts.last_frame 后通过
-    unit["frame_layouts"]["last_frame"]["characters"].append("杨旭")
+    # 将杨旭标记为 on_screen=True 后通过
+    unit["frame_layouts"]["lf"][2]["on_screen"] = True
     assert check_frame_layout_roster_consistency(
         unit, "last_frame", unit["lf_desc"], characters,
     ) == []
@@ -158,6 +161,50 @@ def test_compare_v2_closeup_allows_out_of_frame_feet_and_blocks_scale_bypass():
     assert res_clip.has_hallucination is True
     assert any(i.severity == "critical" and i.category == "support_surface_mismatch"
                for i in res_clip.issues)
+
+
+def test_compare_v2_does_not_swallow_real_space_defects_or_evidence_backed_closeup_fail():
+    """vehicle_scale_shrunk=pass 时真穿帮不得被吞；close_up 证据充分的 fail 必须判 critical."""
+    # 1. vehicle_scale_shrunk=pass 但 scale_and_space_match 报「画外角色误入船头」或「无马孤立车架」
+    shot_boat = {"index": 12, "shot_scale": "medium", "frame_layouts": {"lf": [{"name": "杨旭", "support": "小舟"}]}}
+    ctx_boat = build_review_context_for_test(shot_boat)
+    for defect_reason in ("画外角色误入船头站立", "无马孤立车架停在路中"):
+        raw = json.dumps(_base_v2_payload(
+            scale_and_space_match={"pass": False, "reason": defect_reason},
+            vehicle_scale_shrunk={
+                "verdict": "pass", "reason": "",
+                "evidence": {"visible_span": "", "person_volume": "", "reference": ""},
+                "confidence": 0.9, "mitigated_by": [],
+            },
+        ), ensure_ascii=False)
+        res = parse_compare_v2_verdict(raw, expected_count=1, review_context=ctx_boat)
+        assert res.ok is True
+        assert res.has_hallucination is True
+        assert any(i.severity == "critical" for i in res.issues), defect_reason
+
+    # 2. close_up 下 support_surface_mismatch=fail 且证据充分（不含「悬空」二字）必须判 critical
+    ctx_cu = frame_review_context({"index": 14, "shot_scale": "close_up"}, "last_frame", {})
+    raw_cu_fail = json.dumps(_base_v2_payload(
+        support_surface_mismatch={
+            "verdict": "fail",
+            "reason": "人物身体明显偏向岸边石阶而非船舱内",
+            "evidence": {"visible_contact": "肩背倚靠岸边石阶", "expected_surface": "船板"},
+            "confidence": 0.92,
+        },
+    ), ensure_ascii=False)
+    res_cu_fail = parse_compare_v2_verdict(raw_cu_fail, expected_count=1, review_context=ctx_cu)
+    assert res_cu_fail.ok is True
+    assert res_cu_fail.has_hallucination is True
+    assert any(i.severity == "critical" and i.category == "support_surface_mismatch"
+               for i in res_cu_fail.issues)
+
+
+def build_review_context_for_test(shot: dict) -> dict:
+    return frame_review_context(
+        shot, "last_frame",
+        {"scene_objects": {"小舟": {"name": "小舟", "category": "船", "length_m": 4.0, "width_m": 1.2}},
+         "shot_bindings": {str(shot["index"]): {"support": [{"name": "杨旭", "surface": "小舟"}]}}},
+    )
 
 
 def test_format_product_acceptance_block_message_classifies_real_reasons():

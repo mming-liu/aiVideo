@@ -648,22 +648,37 @@ def check_frame_layout_roster_consistency(
     layouts = unit.get("frame_layouts")
     if not isinstance(layouts, dict):
         return []
-    layout = layouts.get(frame_kind)
-    if not isinstance(layout, dict):
-        return []
+
+    from shared.frame_spec import get_frame_spec, is_on_screen
 
     layout_tokens: set[str] = set()
-    raw_entries = layout.get("characters")
-    if not isinstance(raw_entries, list):
-        raw_entries = layout.get("present") or layout.get("roster") or []
-    for entry in raw_entries:
-        if isinstance(entry, str) and entry.strip():
-            layout_tokens.add(entry.strip())
-        elif isinstance(entry, dict):
+    # 优先走真实生产数据结构：frame_layouts={"ff": [...], "lf": [...], "kfs": [...]} + on_screen
+    short_key = {"first_frame": "ff", "last_frame": "lf", "keyframe": "kfs"}.get(frame_kind, frame_kind)
+    raw_bucket = layouts.get(short_key) if short_key in layouts else layouts.get(frame_kind)
+    if isinstance(raw_bucket, list):
+        entries = get_frame_spec(unit, frame_kind)
+        for entry in entries:
+            if not is_on_screen(entry):
+                continue
             for k in ("identifier", "id", "name", "character", "label"):
                 v = str(entry.get(k) or "").strip()
                 if v:
                     layout_tokens.add(v)
+    elif isinstance(raw_bucket, dict):
+        # 兼容旧 dict 形状兜底
+        raw_entries = raw_bucket.get("characters")
+        if not isinstance(raw_entries, list):
+            raw_entries = raw_bucket.get("present") or raw_bucket.get("roster") or []
+        for entry in raw_entries:
+            if isinstance(entry, str) and entry.strip():
+                layout_tokens.add(entry.strip())
+            elif isinstance(entry, dict) and is_on_screen(entry):
+                for k in ("identifier", "id", "name", "character", "label"):
+                    v = str(entry.get(k) or "").strip()
+                    if v:
+                        layout_tokens.add(v)
+    else:
+        return []
 
     desc_text = str(frame_desc)
     shot_idx = unit.get("index")
