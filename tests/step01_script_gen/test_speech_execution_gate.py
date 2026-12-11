@@ -653,3 +653,30 @@ def test_wp3_consistent_sample_produces_no_new_blocking_codes():
     assert codes.isdisjoint({
         _WP3_SPEECH_CODE, _WP3_MOUTH_CODE, _WP3_TEXT_CODE,
         _WP3_SUBTITLE_CODE, _WP3_CONFLICT_CODE}), codes
+
+
+def test_empty_speech_block_on_visual_shot_keeps_real_speech_gate():
+    from step01_script_gen import main
+
+    plan = make_plan()
+    script = make_script(plan=plan)
+    script["shots"].append({
+        "index": 80, "duration_sec": 3.0, "narration_segment": "",
+        "plan_refs": {"beats": [], "lines": []}, "speech": {},
+    })
+    original = copy.deepcopy(script)
+    assert main._speech_gate(script, plan, None)["status"] == se.STATUS_RESOLVED
+    assert script == original
+
+    # At minimum, explicitly planned or written speech must still have windows.
+    for shot_changes in (
+        {"narration_segment": "桥修好了吗？"},
+        {"plan_refs": {"beats": [], "lines": [1]}},
+        {"plan_refs": {"beats": [], "voices": ["D1"]}},
+        {"speech": {"windows": None}},
+        {"speech": {"mouth_blocks": []}},
+    ):
+        invalid = copy.deepcopy(script)
+        invalid["shots"][-1].update(shot_changes)
+        with pytest.raises(se.SpeechExecutionBlocked):
+            main._speech_gate(invalid, plan, None)

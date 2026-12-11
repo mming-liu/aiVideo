@@ -1275,8 +1275,16 @@ def main() -> None:
         _normalize_speech_text_spans(script, pre_extracted_outline)
         _mps._fill_missing_narration_windows(script, pre_extracted_outline)
         _speech_gate(script, pre_extracted_outline, _mrt.CHAPTER_DIR)
+        from step01_script_gen.constraints.world_state import (
+            generated_world_state_findings, requires_generated_world_state,
+        )
+        _require_world_state = requires_generated_world_state(script)
         _bg_selected, _bg_meta = _mbg._cross_run_best_guard(script, novel_text,
                                                        plan=pre_extracted_outline)
+        if (_bg_selected is not None and _require_world_state
+                and generated_world_state_findings(_bg_selected)):
+            _bg_selected = None
+            _bg_meta = {"selected": False, "reason": "historical_world_state_incomplete"}
         if _bg_selected is not None:
             script = _bg_selected
         if pre_extracted_outline:
@@ -1309,7 +1317,8 @@ def main() -> None:
             # v6.129：选稿边界记录的快照自身 revision（见 `_cross_run_best_guard`）
             source_revision=str(_bg_meta.get("selected_revision") or ""),
             source_aliases=dict(_bg_meta.get("selected_revision_aliases") or {}),
-            bind_identity=True, prior_handoff_revision=_consumed_prior_handoff_revision)
+            bind_identity=True, prior_handoff_revision=_consumed_prior_handoff_revision,
+            require_world_state=_require_world_state)
         # C1：提交结果 → 运行终局（**与缓存命中路径同一投影**）
         _mrt._project_commit_outcome(_commit_summary)
         # C5 修复（08-11）：fps 一致性校验（finalize 之后 timeline 已存在）

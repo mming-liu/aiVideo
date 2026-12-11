@@ -530,7 +530,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                            source_revision: str = "",
                            source_aliases: "dict | None" = None,
                            bind_identity: bool = False,
-                           prior_handoff_revision: "str | None" = None) -> tuple:
+                           prior_handoff_revision: "str | None" = None,
+                           require_world_state: bool = False) -> tuple:
     """**唯一最终提交点**：三条入口（正常 / 缓存 / BEST-GUARD）都只走这里.
 
     `source_revision` / `source_aliases`：BEST-GUARD 选中的**历史快照自身**的
@@ -588,6 +589,24 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                                 blocking=_identity_issues, audit_status="not_run")
         summary["blocking"] = _identity_issues
         summary["detail"] = detail
+        return script, summary
+
+    # Fresh recurring-vehicle work must never silently take the legacy path.
+    # Reject before CP2 (not a resumable validated draft) or another model call.
+    from step01_script_gen.constraints.world_state import (
+        generated_world_state_findings, requires_generated_world_state,
+    )
+    from shared.spatial_contract import is_v1
+    if not require_world_state and is_v1(script) and requires_generated_world_state(script):
+        # Keep the same protection when resuming an already complete typed draft.
+        require_world_state = not generated_world_state_findings(script)
+    if require_world_state and (_world_blocks := generated_world_state_findings(script)):
+        detail = "新版跨镜状态声明不完整：%s" % _world_blocks[0]["message"]
+        _mrt._logger.error(f"[COMMIT] x {detail}")
+        _write_blocked_manifest(compute_script_revision(script), run_id=run_id,
+                                detail=detail, blocking=_world_blocks, audit_status="not_run")
+        summary.update(blocking=_world_blocks, detail=detail, audit_status="not_run",
+                       repair_outcome="world_generation_contract_incomplete")
         return script, summary
 
     # M2.3 / CP2（2026-11-16）：**候选已生成并 finalize**——阶段边界即落盘。
@@ -667,6 +686,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         )
         if _errs:
             raise _mfz.FinalizeError("; ".join(_errs))
+        if require_world_state and (_missing := generated_world_state_findings(_out)):
+            raise _mfz.FinalizeError(_missing[0]["message"])
         if compress_minor_overtime_silent_shots(_out):
             from step01_script_gen.quality_issues import final_time_invariant_issues
             _inv = final_time_invariant_issues(_out)
@@ -1653,6 +1674,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         require_semantic_gate(
             staged["step01_quality.json"], staged["step01_audit.json"],
             staged_script, stage="step01")
+        if require_world_state and (_missing := generated_world_state_findings(staged_script)):
+            raise ValueError(_missing[0]["message"])
     except Exception as exc:
         summary["detail"] = f"staged 自验失败：{exc}"
         _mrt._metrics_inc("commit.blocked")

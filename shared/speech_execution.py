@@ -582,6 +582,15 @@ def _shot_speech_block(script, plan) -> list:
         blocks_raw = raw.get("mouth_blocks", [])
         windows: list = []
         mouth: list = []
+        # Some JSON-object producers emit speech={} for a visual-only shot.
+        # Treat it as empty windows only when neither the shot nor its plan
+        # carries speech; malformed/nonempty blocks still get the usual check.
+        refs = shot.get("plan_refs")
+        if (raw == {} and isinstance(refs, dict)
+                and not (refs.get("lines") or refs.get("voices"))
+                and not str(shot.get("narration_segment") or "").strip()
+                and not _carried_refs(shot, plan)):
+            windows_raw = []
         if windows_raw is None:
             problems.append(_rec("speech_window_missing", path + ".windows",
                                  "镜头发声块缺少 windows（出声镜头必须声明开口区间）",

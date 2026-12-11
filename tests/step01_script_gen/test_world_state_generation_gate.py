@@ -1,0 +1,119 @@
+"""Real-output regression: a generated vehicle sequence cannot choose legacy silently."""
+from __future__ import annotations
+
+import copy
+import json
+
+from step01_script_gen.constraints.world_state import (
+    generated_world_state_findings,
+    requires_generated_world_state,
+)
+
+
+def _shot(index, *, rid="skiff_1", kind="小舟"):
+    row = {"name": "甲", "on_screen": True, "presence": "present",
+           "support": {"id": rid, "kind": kind, "region_id": "deck"}}
+    coverage = {"coverage": "full", "space_id": rid, "included_regions": ["deck"]}
+    return {
+        "index": index,
+        "frame_layouts": {"ff": [copy.deepcopy(row)], "lf": [copy.deepcopy(row)]},
+        "frame_coverage": {"ff": dict(coverage), "lf": dict(coverage)},
+        "frame_assets": {"ff": [rid], "lf": [rid]},
+        "frame_prop_states": {"ff": [], "lf": []},
+    }
+
+
+def _script():
+    first = _shot(1)
+    next_shot = _shot(2)
+    next_shot["spatial_continuity"] = {"mode": "continuous", "prev_shot": 1}
+    return {
+        "spatial_contract": {"version": 1, "spaces": [
+            {"id": "skiff_1", "name": "小舟", "regions": [{"id": "deck", "name": "中舱"}]},
+        ]},
+        "shots": [first, next_shot],
+    }
+
+
+def _codes(script):
+    return {row["code"] for row in generated_world_state_findings(script)}
+
+
+def test_fresh_repeat_without_v1_blocks_instead_of_legacy_replay():
+    script = _script()
+    script.pop("spatial_contract")
+    for shot in script["shots"]:
+        for field in ("frame_coverage", "frame_assets", "frame_prop_states", "spatial_continuity"):
+            shot.pop(field, None)
+    assert requires_generated_world_state(script)
+    assert _codes(script) == {"world_generation_contract_missing"}
+
+
+def test_nonrecurring_or_ground_layouts_do_not_opt_in():
+    assert not requires_generated_world_state({"shots": [_shot(1), _shot(2, rid="other")]})
+    assert not requires_generated_world_state({"shots": [
+        _shot(1, kind="湾堤"), _shot(2, kind="湾堤"), None, "bad",
+    ]})
+
+
+def test_typed_needs_actual_buckets_but_explicit_empty_is_allowed():
+    script = _script()
+    assert not _codes(script)
+    # View obscured or not established: empty asset list is legitimate here.
+    one = script["shots"][1]
+    one["frame_coverage"]["ff"] = {"coverage": "unknown"}
+    one["frame_assets"]["ff"] = []
+    assert not _codes(script)
+    del one["frame_coverage"]["lf"]
+    del one["frame_assets"]["lf"]
+    one["frame_prop_states"]["lf"] = [{}]
+    assert _codes(script) == {
+        "world_generation_coverage_missing", "world_generation_assets_missing",
+        "world_generation_props_missing",
+    }
+
+
+def test_disconnected_valid_index_cannot_fake_carry():
+    script = _script()
+    unrelated = {"index": 2}
+    script["shots"][1]["index"] = 3
+    script["shots"].insert(1, unrelated)
+    script["shots"][2]["spatial_continuity"]["prev_shot"] = 2
+    assert _codes(script) == {"world_generation_edge_missing"}
+    unrelated["spatial_continuity"] = {"mode": "continuous", "prev_shot": 1}
+    assert not _codes(script)
+    script["shots"][2]["spatial_continuity"] = {"mode": "reset", "basis": "次日时间跳跃"}
+    assert not _codes(script)
+
+
+def test_incomplete_registration_cannot_be_hidden_by_typed_shell():
+    script = _script()
+    script["spatial_contract"]["spaces"] = []
+    assert "world_generation_space_missing" in _codes(script)
+    script["shots"] = []
+    assert _codes(script) == {"world_generation_contract_missing"}
+
+
+def test_commit_blocks_fresh_candidate_before_checkpoint_or_audit(tmp_path, monkeypatch):
+    from shared import step01_checkpoint
+    from step01_script_gen.orchestrator import commit, final_audit, runtime
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("incomplete world contract reached checkpoint or audit")
+
+    monkeypatch.setattr(runtime, "CHAPTER_DIR", tmp_path)
+    old_script = tmp_path / "script_result.json"
+    old_script.write_text('{"keep": true}', encoding="utf-8")
+    monkeypatch.setattr(runtime, "OUTPUT_FILE", old_script)
+    monkeypatch.setattr(step01_checkpoint, "write", unexpected)
+    monkeypatch.setattr(final_audit, "_final_audit_focus", unexpected)
+    fresh = _script()
+    fresh.pop("spatial_contract")
+    snapshot = copy.deepcopy(fresh)
+    _, report = commit._commit_step01_outputs(fresh, "", require_world_state=True)
+    assert fresh == snapshot
+    manifest = json.loads((tmp_path / "step01_commit.json").read_text(encoding="utf-8"))
+    assert report["status"] == manifest["status"] == "BLOCK"
+    assert manifest["blocking"][0]["code"] == "world_generation_contract_missing"
+    assert old_script.read_text(encoding="utf-8") == '{"keep": true}'
+    assert not (tmp_path / "step01_audit.json").exists()

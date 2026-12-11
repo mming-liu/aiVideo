@@ -974,6 +974,8 @@ def render_speech_contract(plan) -> str:
         "- **`voice_ref` 可以是 `Dk` 或 `Nk`**：`narration` / `inner_monologue` 同样要写 "
         "`speech.windows[]`（`sync_requirement` 填 `none`）——**没有台词、只有旁白/心声的镜头"
         "也要写**；承载了某条声音却不写窗口，终稿发声门会判 `speech_window_missing` 并阻断提交。",
+        "- 确无对白、旁白或心声的纯画面镜，写 `{\"windows\":[],\"mouth_blocks\":[]}`；"
+        "若有占嘴动作，仍照实记录 mouth_blocks。",
         # 2026-12-04（同日第二次实跑）：模型写了 N1 窗口但把 `mouth_visibility` 填成
         # `hidden`——本通道恒发 `json_object`、**不下发** JSON schema，合法枚举只写在
         # 结构定义里等于没写给模型（与 2026-10-08 `verdict` 自造取值同一根因）。

@@ -1861,3 +1861,38 @@ def test_compress_minor_overtime_respects_min_shot_duration_bound(monkeypatch):
     assert compress_minor_overtime_silent_shots(too_long, max_sec=170.0) is False
     assert too_long["shots"][16]["duration_sec"] == 4.0
     assert too_long["shots"][17]["duration_sec"] == 4.0
+
+
+@pytest.mark.parametrize("typed", [True, False])
+def test_commit_spatial_admission_round_trip(chapter, monkeypatch, typed):
+    """Fresh typed and existing legacy producers both write verifiable manifests."""
+    import step01_script_gen.main as m
+    from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
+
+    script = _script()
+    for i, shot in enumerate(script["shots"], 1):
+        for row in [*shot["frame_layouts"]["ff"], *shot["frame_layouts"]["lf"],
+                    *shot["frame_layouts"]["kfs"][0]]:
+            row["support"] = {"id": "boat_a", "kind": "小舟", "region_id": "deck"}
+            if typed:
+                row["presence"] = "present"
+        if typed:
+            if i > 1:
+                shot["spatial_continuity"] = {"mode": "continuous", "prev_shot": i - 1}
+            coverage = {"coverage": "full", "space_id": "boat_a", "included_regions": ["deck"]}
+            shot["frame_coverage"] = {"ff": dict(coverage), "lf": dict(coverage),
+                                      "kfs": [dict(coverage)]}
+            shot["frame_assets"] = {"ff": ["boat_a"], "lf": ["boat_a"], "kfs": [["boat_a"]]}
+            shot["frame_prop_states"] = {"ff": [], "lf": [], "kfs": [[]]}
+    if typed:
+        script["spatial_contract"] = {"version": 1, "spaces": [
+            {"id": "boat_a", "name": "小舟", "regions": [{"id": "deck", "name": "船板"}]},
+        ]}
+    _fake_audit(monkeypatch, lambda s, n: _audit_payload(
+        s, scope=m.STEP01_AUDIT_SCOPE, fingerprint=RULE_SOURCE_FINGERPRINT))
+
+    _, summary = m._commit_step01_outputs(script, "", require_world_state=typed)
+    assert summary["status"] == "COMMITTED", summary
+    on_disk = json.loads((chapter / "script_result.json").read_text(encoding="utf-8"))
+    verify_step01_commit_manifest(chapter, on_disk, stage="step01")
+    assert ("spatial_contract" in on_disk) is typed

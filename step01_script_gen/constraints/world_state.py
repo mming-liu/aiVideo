@@ -8,11 +8,14 @@ from __future__ import annotations
 
 import re
 
-from shared.spatial_contract import is_v1
+from shared.spatial_contract import frame_entries_of, is_v1
 
 PROP_STATES = frozenset({"held", "placed", "lost", "altered"})
 GENERATION_CONTRACT = """
-【跨镜空间与持久状态】有明确空间/事件依据时，声明 spatial_contract.version=1，使用已登记的空间实例 id。连续空间用 spatial_continuity 指向前序；
+【跨镜空间与持久状态】同一载具实例出现在多镜时，必须输出 spatial_contract={"version":1,"spaces":[...]}，
+为每个实例登记稳定 id、name、regions；support.id 引用该 id，support.region_id 对应所在区域。
+相关帧必须逐帧写 frame_coverage、frame_assets、frame_prop_states；确实没有入画资产或持久道具才写空数组，
+不能省字段；无法确定取景时 coverage 写 unknown，不能把画外当作离场。连续空间用 spatial_continuity 指向前序；
 只有明确跳时/转场才用 reset 并写依据。人物在场不等于出镜：可见为 present/on_screen=true；
 遮挡或画外为 present/on_screen=false 并填 visibility_reason（occluded 另填遮挡物和位置）；
 明确离场才标 absent 并记录转移。不把没动作的人写成离场。frame_coverage 记录实际覆盖区域。
@@ -23,6 +26,7 @@ frame_assets 的 ff/lf/kfs 分别登记各帧实拍到的空间实例 id，空�
 
 _STANDING = re.compile(r"站起|站立|直起身")
 _KNEELING = re.compile(r"半跪|跪坐|跪地|屈膝下跪|跪着")
+_VEHICLE_SUPPORT_KINDS = ("船", "舟", "车", "轿", "筏", "辇", "载具")
 _POSE_EXCEPTION = re.compile(r"并未|没有|不曾|未能|尚未|再次|重新|又|回忆|倒叙|回放")
 
 
@@ -264,6 +268,109 @@ def replay_world_state(script: dict) -> dict:
         previous = {"scene": scene, "poses": frames["lf"]["poses"],
                     "spaces": space_ids, "lf": frames["lf"]}
     return {"typed": typed, "shots": shots, "findings": findings}
+
+
+def _recurring_vehicle_frames(script):
+    """Repeated structured bearing evidence, not a match on scene/shot prose."""
+    frames: dict = {}
+    shot_ids_by_space: dict = {}
+    for shot in _seq(_obj(script).get("shots")):
+        sid = _obj(shot).get("index")
+        if type(sid) is not int:
+            continue
+        for fid, entries in frame_entries_of(shot):
+            for row in entries:
+                support = _obj(_obj(row).get("support"))
+                space = _s(support.get("id"))
+                if space and any(k in _s(support.get("kind")) for k in _VEHICLE_SUPPORT_KINDS):
+                    frames.setdefault((sid, fid), set()).add(space)
+                    shot_ids_by_space.setdefault(space, set()).add(sid)
+    recurring = {space for space, shot_ids in shot_ids_by_space.items() if len(shot_ids) >= 2}
+    return {key: ids & recurring for key, ids in frames.items() if ids & recurring}
+
+
+def _linked_predecessors(shots, sid):
+    """Walk the explicit chain; a reset or malformed pointer breaks the carry."""
+    while (edge := _obj(shots.get(sid, {}).get("spatial_continuity"))).get("mode") == "continuous":
+        prev = edge.get("prev_shot")
+        if type(prev) is not int or prev >= sid or prev not in shots:
+            break
+        yield prev
+        sid = prev
+
+
+def requires_generated_world_state(script: dict) -> bool:
+    """Only fresh candidates with evidence of a recurring vehicle need this opt-in."""
+    return bool(_recurring_vehicle_frames(script))
+
+
+def generated_world_state_findings(script: dict) -> list[dict]:
+    """Fresh-entry admission: an explicit contract must make the replay applicable.
+
+    Scope is frozen by the caller from the generated candidate. Do not call
+    this gate for legacy read-only consumption. Do not infer missing events,
+    or require a role, asset or prop to be visible just because it is present.
+    """
+    frames = _recurring_vehicle_frames(script)
+    findings: list[dict] = []
+
+    def add(code, path, message, *, sid=None, fid=""):
+        findings.append({"code": code, "severity": "blocking", "message": message,
+                         "field_path": path, "shot_id": sid, "frame_id": fid})
+
+    if not is_v1(script) or not frames:
+        add("world_generation_contract_missing", "spatial_contract",
+            "新稿有跨镜载具承接证据：须输出 v1 空间登记及相关帧的状态；不能降回旧格式。")
+        return findings
+
+    registered = _registrations(script)
+    shots = {s["index"]: s for s in _seq(script.get("shots"))
+             if isinstance(s, dict) and type(s.get("index")) is int}
+    prev_by_space = {}
+    checked_edges = set()
+    predecessors: dict = {}
+    for (sid, fid), spaces in frames.items():
+        shot = shots[sid]
+        edge = _obj(shot.get("spatial_continuity"))
+        reset = edge.get("mode") == "reset" and _s(edge.get("basis"))
+        for space in sorted(spaces):
+            if (sid, space) in checked_edges:
+                continue
+            checked_edges.add((sid, space))
+            prev = prev_by_space.get(space)
+            if prev is not None and not reset:
+                if sid not in predecessors:
+                    predecessors[sid] = set(_linked_predecessors(shots, sid))
+                if prev not in predecessors[sid]:
+                    add("world_generation_edge_missing", "spatial_continuity",
+                        f"镜 {sid} 再次使用空间 {space}，须承接镜 {prev} 或注明重置依据。", sid=sid)
+            prev_by_space[space] = sid
+
+        for space in sorted(spaces - registered):
+            add("world_generation_space_missing", "spatial_contract.spaces",
+                f"镜 {sid}/{fid} 的载具空间 {space} 未登记。", sid=sid, fid=fid)
+        cov = _obj(_at(shot, "frame_coverage", fid))
+        mode = cov.get("coverage")
+        if mode not in ("full", "partial", "unknown") or (
+            mode != "unknown" and _s(cov.get("space_id")) not in registered
+        ):
+            add("world_generation_coverage_missing", f"frame_coverage.{fid}",
+                f"镜 {sid}/{fid} 须显式记录取景覆盖；不能确定时注明 unknown。", sid=sid, fid=fid)
+        assets = _at(shot, "frame_assets", fid)
+        if (not isinstance(assets, list)
+                or any(_s(asset) not in registered for asset in assets)
+                or (mode == "full" and _s(cov.get("space_id")) in spaces
+                    and _s(cov.get("space_id")) not in assets)):
+            add("world_generation_assets_missing", f"frame_assets.{fid}",
+                f"镜 {sid}/{fid} 须记录已登记的入画资产（包括完整入画的载具）。", sid=sid, fid=fid)
+        props = _at(shot, "frame_prop_states", fid)
+        if not isinstance(props, list) or any(
+            not _s(_obj(row).get("id")) or _s(_obj(row).get("state")) not in PROP_STATES
+            for row in props
+        ):
+            add("world_generation_props_missing", f"frame_prop_states.{fid}",
+                f"镜 {sid}/{fid} 须显式记录已知持续道具，确无才填空数组。", sid=sid, fid=fid)
+    return findings
 
 
 def changed_world_shots(script, baseline) -> set[str]:
