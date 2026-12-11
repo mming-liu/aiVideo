@@ -789,7 +789,9 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
         "只有画面内明确看到悬空、踩在错误物体上、或落到承载面之外（如船外水面）才 `verdict=fail`，"
         "并给出 `evidence`（visible_contact 可见接触关系、expected_surface 期望承载面）与 `confidence`；"
         "若预期看到落点但被遮挡、模糊或斜视不清，任意景别均判 needs_review。"
-        "evidence.contact_visibility 只能为 visible（清楚）、cropped（明确合法画外）、obscured（入镜但看不清）。",
+        "evidence.contact_visibility 只能为 visible（清楚）、cropped（明确画外）、obscured（入镜但看不清）；"
+        "同时以 evidence.contact_region 标出 lower_body（脚/下肢）或 body（肩背等其他承载区域）。"
+        "未见悬空不等于确认接触；特写的裁切豁免仅限确实在画外的下肢。",
         "13. unspecified_prop_visible：TARGET 是否出现本帧**未允许的盘/碗/碟/炉/酒菜等"
         "「容量举例物件」**（资产容量描述里提到不等于本帧允许入画；只有 frame spec 道具清单"
         "或空间绑定允许的才合法）。`verdict=fail` 时给出 `evidence`（visible_object、"
@@ -977,6 +979,14 @@ _OUT_OF_FRAME_OR_INSUFFICIENT_KEYWORDS = (
     "证据不足", "无法确认", "无法判断",
 )
 _VEHICLE_SCALE_KEYWORDS = ("缩水", "载具", "船", "马车", "车厢", "比例", "容纳", "窄小")
+_WRONG_SUPPORT_RE = re.compile(
+    r"(?:本应|应当|应该|预期)[^。；]{0,32}(?:却|实际)[^，。；]{0,14}"
+    r"(?:站|踩|踏|坐|躺|倚|靠|落)"
+)
+_UNCLEAR_CONTACT = ("遮挡", "看不清", "无法确认", "无法判断", "不可辨", "未见", "不清楚")
+_BODY_SUPPORT_WORDS = ("肩背", "背部", "肩部", "躯干", "上身", "上半身", "手肘", "手臂")
+_LOWER_BODY_WORDS = ("脚", "腿", "足", "下身", "下肢", "鞋")
+_CROP_WORDS = ("画外", "出画", "裁切", "未入画")
 _SUPPORT_SURFACE_KEYWORDS = ("承载", "落点", "脚", "站立", "接触", "船板", "甲板", "地面")
 
 
@@ -984,7 +994,14 @@ def _is_explicit_reverse_clip(reason: str, evidence: dict | None = None) -> bool
     blob = str(reason or "")
     if isinstance(evidence, dict):
         blob += " " + " ".join(str(v or "") for v in evidence.values())
-    return any(kw in blob for kw in _REVERSE_CLIP_KEYWORDS)
+    # Negated or unobserved defects are not positive visual evidence.
+    for clause in re.split(r"[，。；！？;,.]", blob):
+        for kw in _REVERSE_CLIP_KEYWORDS:
+            for match in re.finditer(re.escape(kw), clause):
+                prefix = clause[max(0, match.start() - 16):match.start()]
+                if not re.search(r"未见|没见|未发现|不存在|没有|并无|无法|不能|看不|不确定|疑似|疑为|是否|无明显|并未|没有明显", prefix):
+                    return True
+    return False
 
 
 def _is_out_of_frame_or_insufficient_reason(reason: str) -> bool:
@@ -994,6 +1011,25 @@ def _is_out_of_frame_or_insufficient_reason(reason: str) -> bool:
     if any(kw in s for kw in _INTRUSION_OR_DEFECT_KEYWORDS):
         return False
     return any(kw in s for kw in _OUT_OF_FRAME_OR_INSUFFICIENT_KEYWORDS)
+
+
+def _legal_lower_body_crop(reason: str, evidence: dict) -> bool:
+    """Do not apply a feet-only exemption to a cropped/unclear shoulder contact."""
+    contact = evidence.get("contact_visibility")
+    region = evidence.get("contact_region")
+    facts = " ".join((str(reason or ""), str(evidence.get("visible_contact") or "")))
+    if _is_explicit_reverse_clip(reason, evidence) or _WRONG_SUPPORT_RE.search(facts):
+        return False
+    if any(word in facts for word in _BODY_SUPPORT_WORDS):
+        return False
+    if region is not None:
+        return contact == "cropped" and region == "lower_body"
+    if contact == "cropped":
+        return True
+    lower_body_named = any(word in facts for word in _LOWER_BODY_WORDS)
+    return contact is None and lower_body_named and any(word in facts for word in _CROP_WORDS) and (
+        "遮挡" not in facts or "裁切遮挡" in facts
+    )
 
 
 def _scale_and_space_delegated_to_specialist(
@@ -1006,10 +1042,9 @@ def _scale_and_space_delegated_to_specialist(
 ) -> bool:
     """判断 scale_and_space_match.pass=False 是否应服从 11/12 专项证据门槛."""
     s = str(reason or "")
-    if _is_explicit_reverse_clip(s) or any(kw in s for kw in _INTRUSION_OR_DEFECT_KEYWORDS):
+    if (_is_explicit_reverse_clip(s) or _WRONG_SUPPORT_RE.search(s)
+            or any(kw in s for kw in _INTRUSION_OR_DEFECT_KEYWORDS)):
         return False
-    if _is_out_of_frame_or_insufficient_reason(s):
-        return True
     # 仅在对应专项本身已给出 needs_review / fail（已由专项接管）时去重委托，
     # 绝不在专项 verdict == "pass" 时仅因命中名词就吞掉 scale_and_space_match。
     if any(kw in s for kw in _SUPPORT_SURFACE_KEYWORDS):
@@ -1079,6 +1114,7 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
     capacity_available = bool(ctx.get("capacity_available"))
     lower_body_crop_allowed = bool(ctx.get("lower_body_crop_allowed"))
     issues: list[QcIssue] = []
+    unresolved_space: list[str] = []
     # 旧协议 8 项：{pass: bool, reason} 严格解析（缺字段/类型非法 = ok=False）。
     for field in _LEGACY_CHECK_FIELDS:
         item = data.get(field)
@@ -1102,6 +1138,11 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
             capacity_available=capacity_available,
         ):
             continue
+        if (field == "scale_and_space_match" and _is_out_of_frame_or_insufficient_reason(reason)
+                and not _WRONG_SUPPORT_RE.search(reason)):
+            if not (lower_body_crop_allowed and _legal_lower_body_crop(reason, {})):
+                unresolved_space.append(reason)
+            continue
         issues.append(QcIssue(
             category=_FIELD_ISSUE_CATEGORIES[field],
             description=f"compare_v2 {field} 不通过：{reason}",
@@ -1124,6 +1165,9 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
                 "evidence": parsed.get("evidence") or {},
             })
         review_entries.append(entry)
+
+    for reason in unresolved_space:
+        _add_review("scale_and_space_match", reason)
 
     detail_facts = {"required_detail_missing": ctx.get("required_details") or [],
                     "held_prop_unsupported": ctx.get("held_props") or []}
@@ -1151,11 +1195,14 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
         evidence = parsed["evidence"]
         if field == "support_surface_mismatch":
             contact = evidence.get("contact_visibility")
-            if contact == "obscured" or ("遮挡" in reason and verdict != "fail" and contact != "cropped"):
-                _add_review(field, reason or "落点被遮挡", parsed)
+            if lower_body_crop_allowed and _legal_lower_body_crop(reason, evidence):
                 continue
-            if (contact == "cropped" and lower_body_crop_allowed
-                    and not _is_explicit_reverse_clip(reason, evidence)):
+            contact_observation = str(evidence.get("visible_contact") or "")
+            uncertainty = any(word in f"{reason} {contact_observation}" for word in _UNCLEAR_CONTACT)
+            if (contact in ("obscured", "cropped") or (uncertainty and not (
+                    contact == "visible" and (_is_explicit_reverse_clip(contact_observation)
+                                             or _WRONG_SUPPORT_RE.search(contact_observation))))):
+                _add_review(field, reason or "落点不在可确认范围内", parsed)
                 continue
             if (ctx.get("verify_visual_evidence") and support_facts and verdict == "pass"
                     and (contact != "visible" or not evidence.get("visible_contact"))):
@@ -1184,10 +1231,6 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
         if verdict == "pass":
             continue
         if verdict == "needs_review":
-            if (field == "support_surface_mismatch" and lower_body_crop_allowed
-                    and not contact and _is_out_of_frame_or_insufficient_reason(reason)
-                    and "遮挡" not in reason):
-                continue
             _add_review(field, reason or "模型自判证据不足", parsed)
             continue
         # verdict == "fail"：按字段各自的证据/显著性门槛决定 critical 还是待复核。
@@ -1232,8 +1275,6 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
                       "expected_surface": "期望承载面"}
             evidence = parsed["evidence"]
             if not _evidence_sufficient(parsed, required):
-                if lower_body_crop_allowed and _is_out_of_frame_or_insufficient_reason(reason):
-                    continue
                 _add_review(field, "承载面落点异常证据不完整或置信度不足（"
                                    f"confidence={parsed['confidence']}），待复核", parsed)
             else:

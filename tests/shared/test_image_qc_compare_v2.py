@@ -501,7 +501,7 @@ def test_current_qc_rule_version_mode_segment_follows_default(monkeypatch):
 
     monkeypatch.delenv("QC_IMAGE_MODE", raising=False)
     default_fp = iq.current_qc_rule_version()
-    assert default_fp == base + "|review:visual_evidence_v4|mode:compare_v2"
+    assert default_fp == base + "|review:visual_evidence_v5|mode:compare_v2"
     # 默认与显式 compare_v2 必须等价。
     monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
     assert iq.current_qc_rule_version() == default_fp
@@ -541,7 +541,7 @@ def test_mode_switch_invalidates_sidecar_both_ways(tmp_path, monkeypatch):
 
     base = _legacy_base_fingerprint()
     default_fp = iq.current_qc_rule_version()
-    assert default_fp == base + "|review:visual_evidence_v4|mode:compare_v2"
+    assert default_fp == base + "|review:visual_evidence_v5|mode:compare_v2"
     assert iq.qc_image_mode() == "compare_v2"
 
     # 显式 legacy：指纹恢复基线公式（Q04/Q05 硬约束），写出的通过 sidecar 有效
@@ -1027,3 +1027,49 @@ def test_compare_v2_forbid_all_omits_conservative_plaque_exemption():
     )
     assert "本帧严禁出现任何文字" in prompt
     assert "conservative 豁免" not in prompt
+
+
+@pytest.mark.parametrize("case,expected", [
+    ("obscured_negative", "review"),
+    ("wrong_surface_despite_occlusion", "reject"),
+    ("closeup_upper_body_unknown", "review"),
+    ("closeup_lower_body_crop", "pass"),
+    ("visible_wrong_support", "reject"),
+])
+def test_compare_v2_support_evidence_through_qc_entry(tmp_path, monkeypatch, case, expected):
+    _set_compare_mode(monkeypatch)
+    shot = _shot()
+    shot["shot_scale"] = "close_up" if case.startswith("closeup") else "medium"
+    shot["frame_layouts"]["ff"][0]["support"] = {"surface": "船板"}
+    payload = _pass_payload()
+    general = payload["scale_and_space_match"]
+    support = {"verdict": "pass", "confidence": 0.99, "evidence": {
+        "contact_visibility": "visible", "visible_contact": "双脚在甲板上", "expected_surface": "船板",
+    }}
+    if case == "obscured_negative":
+        general.update({"pass": False, "reason": "被荷叶遮挡，未见悬空"})
+        support = {"verdict": "fail", "confidence": 0.99, "reason": "被荷叶遮挡，未见悬空", "evidence": {
+            "visible_contact": "未见悬空", "expected_surface": "船板",
+        }}
+    elif case == "wrong_surface_despite_occlusion":
+        general.update({"pass": False, "reason": "本应在船舱却站岸边，船体被遮挡"})
+    elif case == "closeup_upper_body_unknown":
+        general.update({"pass": False, "reason": "肩背承载关系看不清"})
+        support = {"verdict": "needs_review", "reason": "肩背承载关系看不清",
+                   "evidence": {"contact_visibility": "cropped", "contact_region": "body"}}
+    elif case == "closeup_lower_body_crop":
+        general.update({"pass": False, "reason": "脚部明确在画外裁切"})
+        support = {"verdict": "needs_review", "reason": "脚部明确在画外裁切",
+                   "evidence": {"contact_visibility": "cropped", "contact_region": "lower_body"}}
+    else:
+        support = {"verdict": "fail", "confidence": 0.99, "reason": "双脚踩在船外水面", "evidence": {
+            "contact_visibility": "visible", "visible_contact": "双脚踩在水面波纹上",
+            "expected_surface": "船板",
+        }}
+    payload["support_surface_mismatch"] = support
+    monkeypatch.setattr(iq, "_opencode_vision_chat", lambda *a: json.dumps(payload, ensure_ascii=False))
+    result = iq.maybe_qc_sync(_frame(tmp_path), shot, "first_frame", _chars())
+    assert result.ok, result.error
+    assert any(issue.severity == "critical" for issue in result.issues) is (expected == "reject")
+    if expected != "reject":
+        assert result.needs_review is (expected == "review")
