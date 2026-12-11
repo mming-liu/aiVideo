@@ -331,6 +331,34 @@ def anchor_ref_for_shot(shot: dict, *, work_dir: str | Path | None = None,
     return str(Path(str(record.get("anchor_path"))))
 
 
+def anchor_ref_for_frame(shot: dict, frame_kind: str, *,
+                         kf_index: int | None = None, spatial_context: dict | None = None,
+                         work_dir: str | Path | None = None, characters: list | None = None) -> str:
+    """Use the same clean anchor in generation and QC, scoped to authoritative frame assets."""
+    from shared.vimax_bridge_parts.contract_and_refs import _current_asset_specs, _object_visual_category
+
+    fid = {"first_frame": "ff", "last_frame": "lf"}.get(frame_kind)
+    if frame_kind == "keyframe" and kf_index is not None:
+        fid = f"kf{kf_index}"
+    specs, authoritative = _current_asset_specs(shot, spatial_context, fid)
+    if authoritative:
+        objects = (spatial_context or {}).get("scene_objects") or {}
+        frame_kinds = {
+            kind for spec in specs
+            if (kind := _object_visual_category(spec["scene_object"], objects.get(spec["scene_object"]) or {}))
+        }
+        group_kinds = {
+            kind for name in space_kinds_of(shot)
+            if (kind := _object_visual_category(name, {}))
+        }
+        # The registry key is currently shot-wide. Do not use a grouped anchor
+        # if the concrete frame does not show all of that group's vehicles.
+        if not frame_kinds or not group_kinds or frame_kinds != group_kinds:
+            return ""
+    anchor = anchor_ref_for_shot(shot, work_dir=work_dir, characters=characters)
+    return anchor if anchor and is_frame_usable(Path(anchor)) else ""
+
+
 def describe_if_anchor(path: str | Path,
                        work_dir: str | Path | None = None) -> str:
     """若该路径是本组有效 scale_anchor，返回参考图说明文案；否则返回 ""."""

@@ -75,3 +75,49 @@ def test_world_held_prop_prevents_conflicting_empty_hands_default():
     final = compose_frame_prompt(shot, [{"identifier": "甲某"}], "first_frame", spatial_context=context)
     assert "皮箱" in final
     assert "手中禁止握持任何物品" not in final
+
+
+def test_v1_vehicle_uses_clean_anchor_without_displacing_required_reference(tmp_path, monkeypatch):
+    from shared import assets_bank, ref_compose, scale_anchor, vimax_bridge as vb
+
+    images = {label: str(tmp_path / f"{label}.png") for label in ("asset", "anchor", "identity")}
+    for path in images.values():
+        (tmp_path / path).touch()
+
+    class Bank:
+        def load(self, *, read_only):
+            assert read_only
+
+        def get_all_identifiers(self):
+            return ["参考船"]
+
+        def resolve_prop(self, name):
+            assert name == "参考船"
+            return {"ok": True, "images": {"image": images["asset"]}}
+
+    shot = {"index": 2, "frame_assets": {"ff": ["vessel"], "lf": []},
+            "frame_layouts": {"ff": [{"name": "甲某", "on_screen": True,
+                                      "support": {"id": "vessel", "kind": "船"}}]}}
+    context = {"contract_version": 1,
+               "spaces": [{"id": "vessel", "scene_object": "参考船", "reference": "required"}],
+               "scene_objects": {"参考船": {"category": "船"}}}
+    monkeypatch.setattr(assets_bank, "PropAssetsBank", Bank)
+    monkeypatch.setattr(vb, "is_empty_scene", lambda *_: False)
+    monkeypatch.setattr(vb, "_collect_scene_asset_refs", lambda *_: [])
+    monkeypatch.setattr(vb, "_collect_portrait_refs_for_shot", lambda *a, **kw: [images["identity"]])
+    monkeypatch.setattr(vb, "_collect_prop_asset_refs", lambda *a, **kw: [])
+    monkeypatch.setattr(scale_anchor, "anchor_ref_for_shot", lambda *a, **kw: images["anchor"])
+    monkeypatch.setattr(scale_anchor, "is_frame_usable", lambda p: p.exists())
+    monkeypatch.setattr(ref_compose, "active_image_ref_limit", lambda: 3)
+    monkeypatch.setattr(vb, "shot_work_dir", lambda *_: tmp_path)
+    # Actual generation reference selector, with a stubbed local asset bank.
+    chosen = vb._collect_frame_refs_for_shot(
+        shot, [], for_frame="首帧", limit=3, spatial_context=context)
+    assert set(chosen) == set(images.values())
+    assert scale_anchor.anchor_ref_for_frame(
+        shot, "first_frame", spatial_context=context) == images["anchor"]
+    assert scale_anchor.anchor_ref_for_frame(shot, "last_frame", spatial_context=context) == ""
+    monkeypatch.setattr(ref_compose, "active_image_ref_limit", lambda: 2)
+    chosen = vb._collect_frame_refs_for_shot(
+        shot, [], for_frame="首帧", limit=2, spatial_context=context)
+    assert chosen == [images["asset"], images["identity"]]

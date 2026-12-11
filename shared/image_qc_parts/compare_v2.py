@@ -1427,10 +1427,13 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
         review_context["verify_scale_reference"] = True
         review_context["verify_visual_evidence"] = True
         if (review_context.get("vehicle") or {}).get("applicable"):
-            from shared.scale_anchor import anchor_ref_for_shot
+            from shared.scale_anchor import anchor_ref_for_frame
 
             work_dir = Path(frame_path).parent.parent.parent
-            clean = anchor_ref_for_shot(shot, work_dir=work_dir, characters=characters)
+            clean = anchor_ref_for_frame(
+                shot, frame_kind, kf_index=kf_index, spatial_context=spatial_context,
+                work_dir=work_dir, characters=characters,
+            )
             if clean and Path(clean).resolve() != Path(frame_path).resolve():
                 anchor = Path(clean)
                 ref_paths = [anchor, *(p for p in ref_paths if p.resolve() != anchor.resolve())][:2]

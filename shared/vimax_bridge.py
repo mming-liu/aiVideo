@@ -759,32 +759,30 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
                     "style_anchor_used": style_anchor_used}
         return ordered
 
-    # WP2：组内人-载具比例母帧（scale_anchor）——同组已有 QC 通过的实景基准帧时，
-    # 用它替代无人的白底载具道具图，给模型「人相对载具应占多大」的比例依据。
-    # 空镜在函数前半段已提前返回，不会走到这里（人物不会被母帧引回画面）。
-    # include_scale_anchor=False 时不挂载（基础集用于缓存身份/计划状态）。
-    _scale_anchor_used = ""
-    if include_scale_anchor and not authoritative_assets:
+    # The authoritative frame keeps all of its own references. A clean
+    # scale anchor is supplemental and may only use a spare slot.
+    _scale_anchor = ""
+    if include_scale_anchor:
         try:
-            from shared.scale_anchor import (anchor_ref_for_shot, space_kinds_of,
-                                             is_frame_usable)
-            _anchor = anchor_ref_for_shot(shot)
-            if _anchor and is_frame_usable(Path(_anchor)):
+            from shared.scale_anchor import anchor_ref_for_frame, space_kinds_of
+
+            _kind = {"首帧": "first_frame", "尾帧": "last_frame",
+                     "关键帧": "keyframe"}.get(for_frame, "")
+            _scale_anchor = anchor_ref_for_frame(
+                shot, _kind, kf_index=kf_index, spatial_context=spatial_context,
+                characters=characters,
+            )
+            if _scale_anchor and not authoritative_assets:
                 _kinds = space_kinds_of(shot)
-                _kept: list[str] = []
-                for _p in space_refs:
-                    _ps = str(_p).replace("\\", "/")
-                    if "/props_bank/" in _ps and any(k and k in _ps for k in _kinds):
-                        continue  # 同载具白底道具图让位给实景母帧（省槽位）
-                    _kept.append(_p)
-                space_refs = [_anchor] + [p for p in _kept if p != _anchor]
-                _scale_anchor_used = _anchor
-                _bridge_log(
-                    f"  [bridge] 镜头{shot.get('index', '?')} {for_frame}: "
-                    f"参考图=组内人-载具比例母帧 {Path(_anchor).parent.parent.name}"
-                    f"/{Path(_anchor).parent.name}/{Path(_anchor).name}")
+                space_refs = [
+                    _scale_anchor,
+                    *(p for p in space_refs if p != _scale_anchor and not (
+                        "/props_bank/" in p.replace("\\", "/")
+                        and any(k and k in p.replace("\\", "/") for k in _kinds)
+                    )),
+                ]
         except Exception:
-            _scale_anchor_used = ""
+            _scale_anchor = ""
     if for_frame == "首帧":
         frame_desc = shot.get("ff_desc", "") or ""
     elif for_frame == "尾帧":
@@ -855,6 +853,16 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
         if _sa and _sa not in scene_refs:
             scene_refs = list(scene_refs) + [_sa]
             style_anchor_used = True
+
+    if _scale_anchor and authoritative_assets:
+        from shared.ref_compose import active_image_ref_limit
+
+        current_refs = set(scene_refs + space_refs + portrait_refs + prop_refs)
+        # Tail generation can also insert this shot's first frame later.
+        reserved = int(for_frame == "尾帧")
+        if len(current_refs) + reserved < min(limit, active_image_ref_limit()):
+            if _scale_anchor not in current_refs:
+                space_refs = [*space_refs, _scale_anchor]
 
     bucket_list = [("scene", list(scene_refs) + list(space_refs)),
                    ("chars", list(portrait_refs)),
