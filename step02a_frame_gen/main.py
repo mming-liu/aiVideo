@@ -1142,7 +1142,7 @@ def main(ctx=None):
         if (_report.get("prompt_preflight") or {}).get("status") == "blocked" \
                 or _report.get("visual_plan_status") == "blocked":
             raise SystemExit(2)
-        if (_report.get("image_budget_check") or {}).get("status") == "exceeded":
+        if (_report.get("image_budget_check") or {}).get("status") in ("exceeded", "blocked"):
             logger.error("[BUDGET] %s" % _report["image_budget_check"].get("message"))
             raise SystemExit(2)
         return

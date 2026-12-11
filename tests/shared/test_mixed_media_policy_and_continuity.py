@@ -445,3 +445,40 @@ def test_reference_policy_fallback_keeps_unspecified_shots_first_last():
         resolve_shot_media_policy_detail(
             1, qa_report={"scope": {"policies": {"2": "reference"}}},
             policy_source="step02a")
+
+
+def test_step02a_plan_only_exits_2_when_budget_status_is_blocked(tmp_path, monkeypatch):
+    """--plan-only 遇到 image_budget_check.status == 'blocked' 时必须返回退出码 2."""
+    import sys
+    from shared import env_guard, paths as sp, publish_txn, quality_gate, run_scope
+    from step02a_frame_gen import image_prompt_quality, main as s2a_main
+
+    ch_dir = tmp_path / "chapter_001"
+    work = ch_dir / "work"
+    work.mkdir(parents=True)
+    script = {"chapter": 1, "book_index": 1, "book_name": "b", "shots": []}
+    script_path = ch_dir / "script_result.json"
+    script_path.write_text(json.dumps(script), encoding="utf-8")
+
+    monkeypatch.setattr(run_scope, "apply_scope",
+                        lambda *a, **kw: {"chapter": 1, "book_index": 1, "book_name": "b"})
+    monkeypatch.setattr(env_guard, "assert_config_consistent", lambda **kw: None)
+    monkeypatch.setattr(s2a_main, "chapter_dir", lambda: ch_dir)
+    monkeypatch.setattr(sp, "script_file", lambda: script_path)
+    monkeypatch.setattr(sp, "vimax_working_dir", lambda: work)
+    monkeypatch.setattr(quality_gate, "require_semantic_gate", lambda *a, **kw: None)
+    monkeypatch.setattr(quality_gate, "verify_step01_commit_manifest", lambda *a, **kw: {})
+    monkeypatch.setattr(publish_txn, "check_stale_prior_handoff", lambda *a, **kw: None)
+    monkeypatch.setattr(image_prompt_quality, "collect_image_prompt_quality",
+                        lambda *a, **kw: {"warning_count": 0})
+    monkeypatch.setattr(s2a_main, "_plan_only_report", lambda *a, **kw: {
+        "prompt_preflight": {"status": "ok"},
+        "visual_plan_status": "ok",
+        "visual_plan": {},
+        "image_budget_check": {"status": "blocked", "message": "budget_conflict"},
+    })
+    monkeypatch.setattr(sys, "argv", ["step02a_frame_gen.main", "--plan-only"])
+
+    with pytest.raises(SystemExit) as excinfo:
+        s2a_main.main()
+    assert excinfo.value.code == 2
