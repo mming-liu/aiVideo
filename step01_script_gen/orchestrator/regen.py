@@ -249,7 +249,11 @@ def _content_degradation(before: dict, after: dict, novel_text: str) -> list:
     v6.98（2026-09-22 审核 P0-2）：四条判据的分母/清单**全部取自 `before`**，
     且任何检查器异常一律按**退化**处理（fail-closed）。
     """
+    from shared.spatial_contract import is_v1
+
     reasons: list = []
+    if is_v1(before) and not is_v1(after):
+        reasons.append("重生成候选删除已声明的空间/跨镜状态契约")
     # 1) 结构非法镜头数不增加（合并会减少镜头数，但不会让单镜重新超载）
     try:
         _b = len(_structural_shot_issues(before))

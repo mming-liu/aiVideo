@@ -673,6 +673,7 @@ def test_every_prompt_profile_carries_the_full_execution_contract(model):
     prompt = append_execution_contract(
         builder("原文" * 60, None, None, outline_to_anchor(plan, _SOURCE)), contract)
     assert prompt.endswith(contract), "契约块必须在提示**最末尾**（%r）" % model
+    assert prompt.count("【跨镜空间与持久状态】") == 1
     block = _contract_block(prompt)
     assert block, "剖面 %r 的提示里没有生成执行契约块" % model
     for line in _LINES:                       # 7 句**逐句**都在块内（不得只列前 N 句）

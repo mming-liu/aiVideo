@@ -1049,6 +1049,9 @@ def append_execution_contract(prompt: str, contract: str) -> str:
     `_structural_feedback`、超限收敛的时长反馈），放在 builder 里就等于契约**不在末尾**
     ——长 prompt 后段易失声（实测提示 3.4 万字符），"块在提示里"不等于"块在最后一眼"。
     """
+    from step01_script_gen.constraints.world_state import GENERATION_CONTRACT
+
+    prompt += "\n\n" + GENERATION_CONTRACT
     if not contract:
         return prompt
     return prompt + "\n\n" + contract

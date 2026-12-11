@@ -161,3 +161,18 @@ def test_typed_revisions_preserve_historical_lookup_and_legacy_bytes():
     assert compute_script_revision(old) != compute_script_revision(new)
     legacy = {"shots": [{"index": 1, "ff_desc": "Empty"}]}
     assert compute_script_revision(legacy) == script_revision_for_version(legacy, 2)
+
+
+
+def test_regen_cannot_drop_typed_contract(monkeypatch):
+    from step01_script_gen.orchestrator import regen
+
+    monkeypatch.setattr(regen, "_structural_shot_issues", lambda _: [])
+    monkeypatch.setattr(regen, "_narration_anchors", lambda _: [])
+    monkeypatch.setattr(regen, "_covered_keywords", lambda *_: set())
+    monkeypatch.setattr(regen, "_grounding_rate", lambda *_: None)
+    typed = {"spatial_contract": {"version": 1}, "shots": []}
+    legacy = {"shots": []}
+    assert "重生成候选删除已声明的空间/跨镜状态契约" in regen._content_degradation(
+        typed, legacy, "")
+    assert not regen._content_degradation(legacy, typed, "")
