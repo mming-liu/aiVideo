@@ -951,6 +951,10 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
                 script, scope=_plan_scope, only_indices=only_indices)
         except Exception:
             visual_plan = None
+    from shared.spatial_contract import build_spatial_context as _bsc
+
+    _spatial_ctx = _bsc(script)
+    _script_characters = list(script.get("characters") or [])
     entries: list[dict] = []
     shots = list(script.get("shots") or [])
     hook = script.get("hook")
@@ -1059,6 +1063,61 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
                 entries.append(entry)
                 continue
             entry["keyframes"] = _planned_keyframe_count(frame_paths)
+            from shared.video_media_plan import kf_consumption_enabled as _kf_enabled
+            if _kf_enabled(_shot_policy):
+                from shared.image_qc import build_qc_frame_meta as _bqfm, qc_state as _qc_state
+                _declared_kf_indices = [
+                    kf_i for kf_i, kf_item in enumerate(shot.get("keyframes") or [])
+                    if isinstance(kf_item, dict) and str(kf_item.get("desc") or "").strip()
+                ]
+                _missing_kfs = [
+                    f"keyframe_{kf_i}.png" for kf_i in _declared_kf_indices
+                    if not (dd / f"keyframe_{kf_i}.png").is_file()
+                ]
+                if _missing_kfs:
+                    entry.update({
+                        "verdict": "blocked",
+                        "code": "keyframes_incomplete",
+                        "field_path": f"shots[{idx}].keyframes",
+                        "message": (
+                            f"[Shot {idx}] 策略 {_shot_policy} 声明 {len(_declared_kf_indices)} 张关键帧，"
+                            f"缺失：{', '.join(_missing_kfs)}"
+                        ),
+                        "needed_change": "先跑 step02a_frame_gen 补齐全部关键帧后再提交",
+                    })
+                    entries.append(entry)
+                    continue
+                _selected_kfs = [
+                    Path(p) for p in frame_paths if is_core_keyframe_file(Path(p))
+                ]
+                _kf_qc_problems: list[str] = []
+                for kf_path in _selected_kfs:
+                    try:
+                        kf_i = int(kf_path.stem.split("_")[1])
+                    except (IndexError, ValueError):
+                        kf_i = None
+                    _exp_kf = _bqfm(
+                        shot, "keyframe", _script_characters,
+                        kf_index=kf_i, frame_path=kf_path,
+                        spatial_context=_spatial_ctx,
+                    )
+                    _st = _qc_state(
+                        kf_path, expected_frame=_exp_kf, require_request_snapshot=True,
+                    )
+                    if _st.get("status") != "qc_passed":
+                        _kf_qc_problems.append(
+                            f"{kf_path.name}:{_st.get('status')}({_st.get('reason') or ''})"
+                        )
+                if _kf_qc_problems:
+                    entry.update({
+                        "verdict": "blocked",
+                        "code": "keyframe_qc_blocked",
+                        "field_path": f"shots[{idx}].keyframes",
+                        "message": f"[Shot {idx}] 关键帧 QC/摘要未通过：{'; '.join(_kf_qc_problems)}",
+                        "needed_change": "重检或重新生成未通过 QC 的关键帧后再提交",
+                    })
+                    entries.append(entry)
+                    continue
             # M4：first/last-frame hash + difference precheck（纯本地，零网络）。
             # 只在策略**同时要求** ff/lf 时做 pair 预检；first_only/reference
             # 没有尾帧，不能按「缺尾帧」误判 blocked。

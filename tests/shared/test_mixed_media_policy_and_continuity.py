@@ -57,8 +57,11 @@ def _script(count: int = 23, ref_shot: int = 23) -> dict:
             "lf_desc": "角色甲收刀垂手",
             "motion_desc": "0-2秒：举刀；2-4秒：收刀",
             "duration_sec": 4,
-            "keyframes": ([{"desc": "角色甲挥刀中段", "t_sec": 2}]
-                          if i == ref_shot else []),
+            "keyframes": ([
+                {"desc": "角色甲起势", "t_sec": 1},
+                {"desc": "角色甲挥刀中段", "t_sec": 2},
+                {"desc": "角色甲收势", "t_sec": 3},
+            ] if i == ref_shot else []),
         })
     return {
         "chapter_index": 1,
@@ -67,16 +70,46 @@ def _script(count: int = 23, ref_shot: int = 23) -> dict:
     }
 
 
-def _write_frames(shots_dir: Path, *, count: int = 23, ref_shot: int = 23) -> None:
+def _write_frames(shots_dir: Path, *, count: int = 23, ref_shot: int = 23,
+                  script: dict | None = None) -> None:
+    from shared.image_qc import build_qc_frame_meta
+    from shared.image_qc_parts.contract_and_sidecar import (
+        frame_identity,
+        sidecar_path,
+        write_frame_request_snapshot,
+    )
+    from shared.spatial_contract import build_spatial_context
+
+    shots_by_idx = {int(s["index"]): s for s in ((script or {}).get("shots") or [])}
+    chars = list((script or {}).get("characters") or [])
+    spatial_ctx = build_spatial_context(script) if script else {}
     for i in range(1, count + 1):
         d = shots_dir / str(i)
         d.mkdir(parents=True, exist_ok=True)
         Image.new("RGB", (48, 48), (i * 7, 30, 50)).save(d / "first_frame.png")
         Image.new("RGB", (48, 48), (i * 7, 140, 60)).save(d / "last_frame.png")
         if i == ref_shot:
-            for k in (1, 2, 3):
-                Image.new("RGB", (48, 48), (k * 40, i * 3, 80)).save(
-                    d / ("keyframe_%d.png" % k))
+            shot = shots_by_idx.get(i) or {"index": i, "keyframes": [{"desc": "a"}, {"desc": "b"}, {"desc": "c"}]}
+            for k in (0, 1, 2):
+                kf = d / ("keyframe_%d.png" % k)
+                Image.new("RGB", (48, 48), ((k + 1) * 40, i * 3, 80)).save(kf)
+                write_frame_request_snapshot(
+                    kf, shot=shot, frame_kind="keyframe", kf_index=k,
+                    prompt=f"kf_{k}", refs=[],
+                )
+                meta = build_qc_frame_meta(
+                    shot, "keyframe", chars, kf_index=k,
+                    frame_path=kf, spatial_context=spatial_ctx,
+                )
+                ident = frame_identity(kf)
+                sidecar_path(kf).write_text(json.dumps({
+                    "schema_version": 2,
+                    "status": "qc_passed",
+                    "has_hallucination": False,
+                    "issues": [],
+                    "image": ident,
+                    "frame": meta,
+                }, ensure_ascii=False), encoding="utf-8")
 
 
 # ---------------------------------------------------------------------------
@@ -90,7 +123,7 @@ def test_mixed_plan_keeps_only_target_shot_reference_and_other_keys_stable(
     _env(monkeypatch, tmp_path)
     script = _script()
     shots_dir = tmp_path / "shots"
-    _write_frames(shots_dir)
+    _write_frames(shots_dir, script=script)
 
     uniform = step02b_main.build_plan(
         script, shots_dir, only_indices=None, chapter=1, provider="volcengine",
@@ -122,7 +155,7 @@ def test_mixed_plan_keeps_only_target_shot_reference_and_other_keys_stable(
     items = by_idx[23]["request"]["media_selection"]["items"]
     assert [i["role"] for i in items] == ["reference_image"] * 3
     assert [Path(i["path"]).name for i in items] == [
-        "keyframe_1.png", "keyframe_2.png", "keyframe_3.png"]
+        "keyframe_0.png", "keyframe_1.png", "keyframe_2.png"]
     assert [r["role"] for r in by_idx[23]["request"]["references"]] == ["reference"] * 3
     assert [r["role"] for r in by_idx[1]["request"]["references"]] == [
         "first_frame", "last_frame"]
@@ -142,7 +175,7 @@ def test_reference_shot_with_only_three_keyframes_is_planned_intact(tmp_path, mo
     _env(monkeypatch, tmp_path)
     script = _script()
     shots_dir = tmp_path / "shots"
-    _write_frames(shots_dir)
+    _write_frames(shots_dir, script=script)
     for name in ("first_frame.png", "last_frame.png"):
         (shots_dir / "23" / name).unlink()
 
@@ -158,7 +191,7 @@ def test_reference_shot_with_only_three_keyframes_is_planned_intact(tmp_path, mo
     items = entry["request"]["media_selection"]["items"]
     assert [i["role"] for i in items] == ["reference_image"] * 3
     assert [Path(i["path"]).name for i in items] == [
-        "keyframe_1.png", "keyframe_2.png", "keyframe_3.png"]
+        "keyframe_0.png", "keyframe_1.png", "keyframe_2.png"]
     assert plan["keyframes"] == 3
     assert plan["estimated_generations"] == 1
 

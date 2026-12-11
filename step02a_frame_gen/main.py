@@ -636,6 +636,29 @@ def _portrait_anchor_problem() -> str:
     return ""
 
 
+_OFFSCREEN_CONTEXT_KEYWORDS = (
+    "画外音", "在画外", "位于画外", "画外", "不出镜", "不入镜", "未入画", "仅声音", "(OS)", "（OS）",
+)
+
+
+def _is_offscreen_mention(desc_text: str, mention: str) -> bool:
+    """判断角色名在描述文本中的提及是否全部处于画外/不出镜语境."""
+    pos = 0
+    found = False
+    while True:
+        idx = desc_text.find(mention, pos)
+        if idx < 0:
+            break
+        found = True
+        left = max(0, idx - 14)
+        right = min(len(desc_text), idx + len(mention) + 18)
+        window = desc_text[left:right]
+        if not any(kw in window for kw in _OFFSCREEN_CONTEXT_KEYWORDS):
+            return False
+        pos = idx + len(mention)
+    return found
+
+
 def check_frame_layout_roster_consistency(
     unit: dict,
     frame_kind: str,
@@ -652,18 +675,18 @@ def check_frame_layout_roster_consistency(
     from shared.frame_spec import get_frame_spec, is_on_screen
 
     layout_tokens: set[str] = set()
+    explicit_offscreen_tokens: set[str] = set()
     # 优先走真实生产数据结构：frame_layouts={"ff": [...], "lf": [...], "kfs": [...]} + on_screen
     short_key = {"first_frame": "ff", "last_frame": "lf", "keyframe": "kfs"}.get(frame_kind, frame_kind)
     raw_bucket = layouts.get(short_key) if short_key in layouts else layouts.get(frame_kind)
     if isinstance(raw_bucket, list):
         entries = get_frame_spec(unit, frame_kind)
         for entry in entries:
-            if not is_on_screen(entry):
-                continue
+            target = layout_tokens if is_on_screen(entry) else explicit_offscreen_tokens
             for k in ("identifier", "id", "name", "character", "label"):
                 v = str(entry.get(k) or "").strip()
                 if v:
-                    layout_tokens.add(v)
+                    target.add(v)
     elif isinstance(raw_bucket, dict):
         # 兼容旧 dict 形状兜底
         raw_entries = raw_bucket.get("characters")
@@ -672,11 +695,12 @@ def check_frame_layout_roster_consistency(
         for entry in raw_entries:
             if isinstance(entry, str) and entry.strip():
                 layout_tokens.add(entry.strip())
-            elif isinstance(entry, dict) and is_on_screen(entry):
+            elif isinstance(entry, dict):
+                target = layout_tokens if is_on_screen(entry) else explicit_offscreen_tokens
                 for k in ("identifier", "id", "name", "character", "label"):
                     v = str(entry.get(k) or "").strip()
                     if v:
-                        layout_tokens.add(v)
+                        target.add(v)
     else:
         return []
 
@@ -703,7 +727,9 @@ def check_frame_layout_roster_consistency(
         mentioned = [n for n in names if n in desc_text]
         if not mentioned:
             continue
-        if any(n in layout_tokens for n in names):
+        if any(n in layout_tokens or n in explicit_offscreen_tokens for n in names):
+            continue
+        if all(_is_offscreen_mention(desc_text, m) for m in mentioned):
             continue
         seen_chars.add(canon)
         problems.append({

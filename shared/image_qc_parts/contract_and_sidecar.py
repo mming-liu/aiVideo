@@ -129,7 +129,7 @@ QC_CONTRACT_VERSION = 3
 QC_PROMPT_VERSION = "2026-11-27.f2"
 # compare_v2 新增了载具、承载面和串物检查。旧 compare_v2 PASS 不能替代这些检查；
 # legacy 协议没有变化，不能连带使它的 sidecar 过期。
-COMPARE_QC_PROTOCOL = "vehicle_scope_v2"
+COMPARE_QC_PROTOCOL = "vehicle_scope_v3"
 REQUEST_SNAPSHOT_SCHEMA = 1
 
 #: 图片 QC 模式（Q05）：`compare_v2` = **默认**单次多图并排对比路径；

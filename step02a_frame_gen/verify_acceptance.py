@@ -43,9 +43,19 @@ def _qc_passed(
     role: str,
     *,
     expected_frame: dict | None = None,
+    kf_index: int | None = None,
 ) -> bool:
     from shared.image_qc import qc_state
     from shared.paths import FIRST_FRAME_FILENAME, LAST_FRAME_FILENAME
+
+    if role == "keyframe":
+        if kf_index is None:
+            return False
+        fpath = shot_dir / f"keyframe_{kf_index}.png"
+        if not fpath.is_file():
+            return False
+        st = qc_state(fpath, expected_frame=expected_frame, require_request_snapshot=True)
+        return st.get("status") == "qc_passed"
 
     filename = {
         "first_frame": FIRST_FRAME_FILENAME,
@@ -94,6 +104,21 @@ def _verify_shot(
         )
         if not _qc_passed(shot_dir, role, expected_frame=exp):
             problems.append("shot %s %s QC not passed" % (idx, role))
+    _reqs = (payload.get("scope") or {}).get("requirements") or {}
+    if _reqs.get("keyframes") and isinstance(shot, dict):
+        for kf_i, kf_item in enumerate(shot.get("keyframes") or []):
+            if not (isinstance(kf_item, dict) and str(kf_item.get("desc") or "").strip()):
+                continue
+            kf_path = shot_dir / f"keyframe_{kf_i}.png"
+            if not kf_path.is_file():
+                problems.append("shot %s keyframe_%s missing" % (idx, kf_i))
+                continue
+            kf_exp = build_qc_frame_meta(
+                shot, "keyframe", characters, kf_index=kf_i,
+                spatial_context=spatial_context, frame_path=kf_path,
+            )
+            if not _qc_passed(shot_dir, "keyframe", expected_frame=kf_exp, kf_index=kf_i):
+                problems.append("shot %s keyframe_%s QC not passed" % (idx, kf_i))
     return problems
 
 
@@ -280,12 +305,15 @@ def run_verify_only(script_path: Path, work_dir: Path, *,
     from shared.spatial_contract import build_spatial_context as _bsc
     spatial_context = _bsc(script)
 
+    from shared.video_media_plan import kf_consumption_enabled
+
     payloads: dict[int, dict] = {}
     problems: list[str] = []
     for idx in sorted(shots):
+        _req_kf = kf_consumption_enabled(policies[idx])
         payload = build_image_product_quality(
             script, work_dir, only_indices={idx},
-            media_policy=policies[idx], require_keyframes=False)
+            media_policy=policies[idx], require_keyframes=_req_kf)
         payloads[idx] = payload
         problems.extend(_verify_shot(
             payload, idx, work_dir, shot=units_by_idx.get(idx), characters=characters,
@@ -384,10 +412,10 @@ def recheck_failed_qc(
               "skipped": 0}
     target_statuses = set(statuses)
 
-    # 显式指定的镜头/帧必须逐一有着落：目标缺失（目录/帧文件不存在、脚本无此镜）时
-    # 如实记入 missing_targets，由 run_recheck_failed_qc 返回非零——「检查 0 张」
-    # 绝不能伪装成空成功（2026-12-11 P2）。
-    if shots is not None:
+    # 显式指定的镜头/帧必须逐一有着落：目标缺失（目录/帧文件不存在、脚本无此镜、
+    # 关键帧下标越界）时如实记入 missing_targets，由 run_recheck_failed_qc 返回非零——
+    # 「检查 0 张」绝不能伪装成空成功（2026-12-11 P2）。
+    if shots is not None or kf_only:
         shots_by_idx: dict[int, dict] = {}
         for unit in units:
             if not isinstance(unit, dict):
@@ -396,7 +424,8 @@ def recheck_failed_qc(
                 shots_by_idx[int(unit.get("index", 0))] = unit
             except (TypeError, ValueError):
                 continue
-        for idx in sorted(shots):
+        target_shot_ids = sorted(shots) if shots is not None else sorted(shots_by_idx)
+        for idx in target_shot_ids:
             unit = shots_by_idx.get(idx)
             if unit is None:
                 missing_targets.append({"shot_index": idx, "frame": "", "path": "",
@@ -413,11 +442,23 @@ def recheck_failed_qc(
             if want_lf:
                 audit_candidates.append(("last_frame", sdir / LAST_FRAME_FILENAME))
             if want_kf:
-                for kf_i in range(len(unit.get("keyframes") or [])):
-                    if kf_only is not None and kf_i not in kf_only:
-                        continue
-                    audit_candidates.append(
-                        (f"keyframe_{kf_i}", sdir / f"keyframe_{kf_i}.png"))
+                kf_count = len(unit.get("keyframes") or [])
+                if kf_only is not None:
+                    for kf_i in sorted(kf_only):
+                        if kf_i < 0 or kf_i >= kf_count:
+                            missing_targets.append({
+                                "shot_index": idx,
+                                "frame": f"keyframe_{kf_i}",
+                                "path": str(sdir / f"keyframe_{kf_i}.png"),
+                                "reason": "keyframe_index_out_of_range",
+                            })
+                        else:
+                            audit_candidates.append(
+                                (f"keyframe_{kf_i}", sdir / f"keyframe_{kf_i}.png"))
+                else:
+                    for kf_i in range(kf_count):
+                        audit_candidates.append(
+                            (f"keyframe_{kf_i}", sdir / f"keyframe_{kf_i}.png"))
             for role, fpath in audit_candidates:
                 if not fpath.is_file():
                     missing_targets.append({"shot_index": idx, "frame": role,

@@ -57,12 +57,13 @@ def _base_v2_payload(**overrides) -> dict:
 
 
 def test_preflight_roster_consistency_catches_missing_character_and_alias():
-    """复现 S22_lf：真实 frame_layouts={'ff': [...], 'lf': [...]} 含 on_screen=False 时必须检出."""
+    """复现 S22_lf：真实漏写必拦；显式 on_screen=False 或画外/不出镜语境不误报."""
     characters = [
         {"identifier": "听香", "name": "听香", "aliases": []},
         {"identifier": "张十三", "name": "张十三", "aliases": []},
         {"identifier": "杨旭", "name": "杨旭", "aliases": ["公子", "少爷"]},
     ]
+    # 1. 真正入画却漏写公子（lf 列表中根本无杨旭条目）⇒ 必须检出
     unit = {
         "index": 22,
         "lf_desc": "马车旁听香与张十三正将素布遮盖的公子扶上车厢。",
@@ -71,7 +72,6 @@ def test_preflight_roster_consistency_catches_missing_character_and_alias():
             "lf": [
                 {"name": "听香", "on_screen": True},
                 {"name": "张十三", "on_screen": True},
-                {"name": "杨旭", "on_screen": False},
             ],
         },
     }
@@ -83,10 +83,32 @@ def test_preflight_roster_consistency_catches_missing_character_and_alias():
     assert problems[0]["character"] == "杨旭"
     assert problems[0]["mentioned_as"] == "公子"
 
-    # 将杨旭标记为 on_screen=True 后通过
-    unit["frame_layouts"]["lf"][2]["on_screen"] = True
+    # 2. 合同显式声明 on_screen=False（明确不出镜）⇒ 不误报
+    unit_offscreen_layout = {
+        "index": 22,
+        "lf_desc": "听香在画外、不出镜，仅见马车旁张十三照看公子。",
+        "frame_layouts": {
+            "lf": [
+                {"name": "听香", "on_screen": False},
+                {"name": "张十三", "on_screen": True},
+                {"name": "杨旭", "on_screen": True},
+            ],
+        },
+    }
     assert check_frame_layout_roster_consistency(
-        unit, "last_frame", unit["lf_desc"], characters,
+        unit_offscreen_layout, "last_frame", unit_offscreen_layout["lf_desc"], characters,
+    ) == []
+
+    # 3. 即使布局未列听香，但描述明确处于「画外/不出镜」语境 ⇒ 不误报
+    unit_offscreen_text = {
+        "index": 22,
+        "lf_desc": "听香在画外、不出镜，仅张十三一人站在车旁。",
+        "frame_layouts": {
+            "lf": [{"name": "张十三", "on_screen": True}],
+        },
+    }
+    assert check_frame_layout_roster_consistency(
+        unit_offscreen_text, "last_frame", unit_offscreen_text["lf_desc"], characters,
     ) == []
 
 
@@ -205,6 +227,123 @@ def build_review_context_for_test(shot: dict) -> dict:
         {"scene_objects": {"小舟": {"name": "小舟", "category": "船", "length_m": 4.0, "width_m": 1.2}},
          "shot_bindings": {str(shot["index"]): {"support": [{"name": "杨旭", "surface": "小舟"}]}}},
     )
+
+
+def test_old_vehicle_scope_v2_sidecar_becomes_qc_stale(tmp_path):
+    """升级到 vehicle_scope_v3 后，旧版 vehicle_scope_v2 放行的 sidecar 必须自动判为 qc_stale."""
+    from shared.image_qc_parts.contract_and_sidecar import (
+        build_qc_frame_meta,
+        frame_identity,
+        qc_state,
+        sidecar_path,
+    )
+
+    img = tmp_path / "first_frame.png"
+    img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
+    shot = {"index": 1, "ff_desc": "杨旭立于船头", "frame_layouts": {"ff": [{"name": "杨旭"}]}}
+    meta = build_qc_frame_meta(shot, "first_frame", [{"identifier": "杨旭"}], frame_path=img)
+    old_meta = dict(meta)
+    old_meta["qc_rule_version"] = str(meta["qc_rule_version"]).replace("vehicle_scope_v3", "vehicle_scope_v2")
+    sidecar_path(img).write_text(json.dumps({
+        "schema_version": 2,
+        "status": "qc_passed",
+        "has_hallucination": False,
+        "issues": [],
+        "image": frame_identity(img),
+        "frame": old_meta,
+    }, ensure_ascii=False), encoding="utf-8")
+
+    st = qc_state(img, expected_frame=meta)
+    assert st["status"] == "qc_stale"
+    assert st["reason"] == "frame_qc_rule_version_mismatch"
+
+
+def test_reference_keyframe_completeness_and_qc_blocked_in_step02a_and_step02b(tmp_path, monkeypatch):
+    """policy=reference 要求 3 张关键帧但磁盘只有 1 张或未 QC 时，verify_only 与 Step02b 必须阻断."""
+    from PIL import Image
+    from step02a_frame_gen import verify_acceptance as va
+    from step02b_video_gen import main as s2b_main
+
+    monkeypatch.setenv("VIDEO_REFERENCE_MODE", "image")
+    monkeypatch.setenv("VOLCENGINE_I2V_MODEL", "doubao-seedance-2-0-fast-260128")
+    work = tmp_path / "vimax_working"
+    sdir = work / "shots" / "12"
+    sdir.mkdir(parents=True)
+    # 写 1 张真实可解码图片 keyframe_0.png（但缺 keyframe_1/2，且无 QC）
+    Image.new("RGB", (64, 64), (10, 20, 30)).save(sdir / "keyframe_0.png")
+
+    script = {
+        "chapter": 1,
+        "book_index": 1,
+        "book_name": "b",
+        "characters": [{"identifier": "杨旭", "name": "杨旭"}],
+        "shots": [{
+            "index": 12,
+            "visual_desc": "落水",
+            "ff_desc": "起势",
+            "lf_desc": "落水",
+            "duration_sec": 4.0,
+            "keyframes": [
+                {"desc": "帧0"},
+                {"desc": "帧1"},
+                {"desc": "帧2"},
+            ],
+        }],
+    }
+    script_path = tmp_path / "script_result.json"
+    script_path.write_text(json.dumps(script, ensure_ascii=False), encoding="utf-8")
+
+    # 1. Step02a --verify-only 必须返回非零（BLOCK）
+    rc = va.run_verify_only(script_path, work, shots={12}, policies={12: "reference"})
+    assert rc != 0
+
+    # 2. Step02b build_plan 必须判 blocked（keyframes_incomplete）
+    plan = s2b_main.build_plan(
+        script, work / "shots", only_indices={12},
+        chapter=1, provider="volcengine", model_id="doubao-seedance-2-0-fast-260128",
+        qa_report={"scope": {"media_policy": "first_last", "policies": {"12": "reference"}}},
+        policy_source="step02a",
+        visual_plan={"schema": "step02a.visual_plan.v1", "status": "planned",
+                     "shots": [{"shot_index": 12}], "frames": []},
+    )
+    assert plan["shots"][0]["verdict"] == "blocked"
+    assert plan["shots"][0]["code"] == "keyframes_incomplete"
+
+    # 补齐 3 张图片但未做 QC ⇒ Step02b 仍必须判 blocked（keyframe_qc_blocked）
+    Image.new("RGB", (64, 64), (20, 30, 40)).save(sdir / "keyframe_1.png")
+    Image.new("RGB", (64, 64), (30, 40, 50)).save(sdir / "keyframe_2.png")
+    plan2 = s2b_main.build_plan(
+        script, work / "shots", only_indices={12},
+        chapter=1, provider="volcengine", model_id="doubao-seedance-2-0-fast-260128",
+        qa_report={"scope": {"media_policy": "first_last", "policies": {"12": "reference"}}},
+        policy_source="step02a",
+        visual_plan={"schema": "step02a.visual_plan.v1", "status": "planned",
+                     "shots": [{"shot_index": 12}], "frames": []},
+    )
+    assert plan2["shots"][0]["verdict"] == "blocked"
+    assert plan2["shots"][0]["code"] == "keyframe_qc_blocked"
+
+
+def test_recheck_qc_rules_out_of_range_keyframe_returns_nonzero(tmp_path):
+    """--recheck-qc-rules 指定越界关键帧 kf99 时，记入 missing_targets 并返回非零退出码."""
+    from step02a_frame_gen.verify_acceptance import recheck_failed_qc, run_recheck_failed_qc
+
+    work = tmp_path / "vimax_working"
+    (work / "shots" / "12").mkdir(parents=True)
+    script_path = tmp_path / "script_result.json"
+    script_path.write_text(json.dumps({
+        "chapter": 1,
+        "shots": [{"index": 12, "keyframes": [{"desc": "帧0"}]}],
+    }, ensure_ascii=False), encoding="utf-8")
+
+    rep = recheck_failed_qc(script_path, work, shots={12}, frames={"kf99"}, rules_only=True)
+    assert any(
+        m["shot_index"] == 12 and m["frame"] == "keyframe_99"
+        and m["reason"] == "keyframe_index_out_of_range"
+        for m in rep["missing_targets"]
+    )
+    rc = run_recheck_failed_qc(script_path, work, shots={12}, frames={"kf99"}, rules_only=True)
+    assert rc != 0
 
 
 def test_format_product_acceptance_block_message_classifies_real_reasons():
