@@ -636,6 +636,130 @@ def _portrait_anchor_problem() -> str:
     return ""
 
 
+def check_frame_layout_roster_consistency(
+    unit: dict,
+    frame_kind: str,
+    frame_desc: str,
+    characters: list | None,
+) -> list[dict]:
+    """核对单帧描述文本提及的已登记角色/别名是否完整出现在 frame_layouts[frame_kind] 中."""
+    if not isinstance(unit, dict) or not str(frame_desc or "").strip():
+        return []
+    layouts = unit.get("frame_layouts")
+    if not isinstance(layouts, dict):
+        return []
+    layout = layouts.get(frame_kind)
+    if not isinstance(layout, dict):
+        return []
+
+    layout_tokens: set[str] = set()
+    raw_entries = layout.get("characters")
+    if not isinstance(raw_entries, list):
+        raw_entries = layout.get("present") or layout.get("roster") or []
+    for entry in raw_entries:
+        if isinstance(entry, str) and entry.strip():
+            layout_tokens.add(entry.strip())
+        elif isinstance(entry, dict):
+            for k in ("identifier", "id", "name", "character", "label"):
+                v = str(entry.get(k) or "").strip()
+                if v:
+                    layout_tokens.add(v)
+
+    desc_text = str(frame_desc)
+    shot_idx = unit.get("index")
+    frame_short = "lf" if frame_kind == "last_frame" else ("ff" if frame_kind == "first_frame" else frame_kind)
+    problems: list[dict] = []
+    seen_chars: set[str] = set()
+    for char in (characters or []):
+        if not isinstance(char, dict):
+            continue
+        names: list[str] = []
+        primary = str(char.get("name") or char.get("identifier") or "").strip()
+        ident = str(char.get("identifier") or "").strip()
+        for cand in [primary, ident, *(char.get("aliases") or [])]:
+            s = str(cand or "").strip()
+            if len(s) >= 2 and s not in names:
+                names.append(s)
+        if not names:
+            continue
+        canon = primary or ident
+        if canon in seen_chars:
+            continue
+        mentioned = [n for n in names if n in desc_text]
+        if not mentioned:
+            continue
+        if any(n in layout_tokens for n in names):
+            continue
+        seen_chars.add(canon)
+        problems.append({
+            "code": "frame_layout_roster_mismatch",
+            "shot": shot_idx,
+            "frame": frame_short,
+            "character": canon,
+            "mentioned_as": mentioned[0],
+            "message": (
+                f"第{shot_idx}镜 {frame_short} 描述提及已登记角色「{canon}」"
+                f"（命中「{mentioned[0]}」），但 frame_layouts.{frame_kind} 缺失该角色"
+            ),
+        })
+    return problems
+
+
+def format_product_acceptance_block_message(pq: dict | None) -> str:
+    """按 _pq 实际阻断项分类生成 Step02a 验收失败退出文案."""
+    pq = pq if isinstance(pq, dict) else {}
+    missing = [str(x) for x in (pq.get("missing") or []) if x is not None]
+    decode_failed = [str(x) for x in (pq.get("decode_failed") or []) if x is not None]
+    counts: dict[str, int] = {}
+    details: list[str] = []
+
+    if missing:
+        counts["missing"] = len(missing)
+        details.append("missing=" + ",".join(missing[:6]) + ("..." if len(missing) > 6 else ""))
+    if decode_failed:
+        counts["decode_failed"] = len(decode_failed)
+        details.append("decode_failed=" + ",".join(decode_failed[:6])
+                       + ("..." if len(decode_failed) > 6 else ""))
+
+    outputs = pq.get("outputs") if isinstance(pq.get("outputs"), dict) else {}
+    for shot_key, entry in sorted(
+        outputs.items(),
+        key=lambda kv: (int(kv[0]) if str(kv[0]).isdigit() else 999999, str(kv[0])),
+    ):
+        if not isinstance(entry, dict):
+            continue
+        qc_states = entry.get("qc_states") if isinstance(entry.get("qc_states"), dict) else {}
+        for fk, st in qc_states.items():
+            if not isinstance(st, dict):
+                continue
+            status = str(st.get("status") or "").strip()
+            reason = str(st.get("reason") or "").strip()
+            if status in ("qc_needs_review", "qc_stale", "qc_rejected",
+                          "qc_call_failed", "qc_not_run"):
+                counts[status] = counts.get(status, 0) + 1
+                if len(details) < 10:
+                    details.append(f"{shot_key}_{fk}:{status}" + (f"({reason})" if reason else ""))
+            if reason == "request_snapshot_shot_mismatch" or "request_snapshot_shot_mismatch" in reason:
+                counts["request_snapshot_shot_mismatch"] = (
+                    counts.get("request_snapshot_shot_mismatch", 0) + 1
+                )
+
+    for br in (pq.get("blocking_reasons") or []):
+        s = str(br or "").strip()
+        if not s:
+            continue
+        if "request_snapshot_shot_mismatch" in s and "request_snapshot_shot_mismatch" not in counts:
+            counts["request_snapshot_shot_mismatch"] = 1
+        if len(details) < 10 and s not in details:
+            details.append(s[:120])
+
+    if not counts:
+        return f"[IMAGE-PRODUCT] BLOCK：验收未通过（status={pq.get('status')!r}），按失败退出"
+    summary = ", ".join(f"{k}={v}" for k, v in counts.items())
+    detail_str = ("；明细：" + "；".join(details)) if details else ""
+    return f"[IMAGE-PRODUCT] BLOCK（{summary}）{detail_str}，按失败退出"
+
+
 def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
                       scope: dict | None = None, *, portraits_only: bool = False) -> dict:
     """零网络账单预检：列出本次会生成多少张肖像/场景/道具/分镜帧.
@@ -774,8 +898,14 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
             _idx = int(_u.get("index", 0))
             _entry: dict = {}
             for _kind, _field in (("first_frame", "ff"), ("last_frame", "lf")):
-                if not _u.get("lf_desc" if _kind == "last_frame" else "ff_desc"):
+                _desc_key = "lf_desc" if _kind == "last_frame" else "ff_desc"
+                _raw_desc = _u.get(_desc_key)
+                if not _raw_desc:
                     continue
+                if frames is None or _field in frames:
+                    prompt_problems.extend(
+                        check_frame_layout_roster_consistency(
+                            _u, _kind, str(_raw_desc), characters))
                 try:
                     _entry[_field] = compose_frame_prompt(
                         _u, characters, _kind, spatial_context=_spatial_ctx)
@@ -1350,8 +1480,8 @@ def main(ctx=None):
             logger.warn(f"[IMAGE-PRODUCT] 验收报告回写失败（不影响验收结论）: {_cut_write_err}")
         logger.info(f"[IMAGE-PRODUCT] status={_pq.get('status')} missing={len(_pq.get('missing') or [])}")
         if _pq.get("status") != "PASS":
-            # S22-4：缺帧/不可解码默认非零退出，不能"报告 BLOCK 但 exit 0"。
-            logger.error("[IMAGE-PRODUCT] BLOCK：缺帧或不可解码，按失败退出")
+            # S22-4：按实际阻断项分类打印，不再硬编码为「缺帧或不可解码」。
+            logger.error(format_product_acceptance_block_message(_pq))
             raise SystemExit(1)
     except Exception as _pq_err:
         logger.error(f"[IMAGE-PRODUCT] product acceptance failed: {_pq_err}")

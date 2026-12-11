@@ -14,6 +14,7 @@ import fnmatch
 import json
 import os
 import re
+import shutil
 import time
 from collections import OrderedDict
 from pathlib import Path
@@ -637,10 +638,90 @@ def _frame_is_protected(shot: dict, frame_path, frame_kind: str = "",
             return True
     return False
 
+def _parse_qc_raw_response(raw_result: str) -> dict | None:
+    text = str(raw_result or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = json.loads(text)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start != -1 and end > start:
+        try:
+            parsed = json.loads(text[start:end + 1])
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
+    return None
+
+
+def archive_rejected_frame(
+    frame_path,
+    shot: dict | None = None,
+    *,
+    frame_kind: str = "",
+    attempt: int = 1,
+    qc_result=None,
+) -> dict | None:
+    """在 QC 拒收删帧重抽前，归档被拒图片与完整 compare_v2 响应到该镜 rejected/ 目录."""
+    src = Path(frame_path)
+    qc = qc_result if qc_result is not None else (
+        shot.get("_qc_last") if isinstance(shot, dict) else None
+    )
+    if qc is None and not src.is_file():
+        return None
+    rejected_dir = src.parent / "rejected"
+    rejected_dir.mkdir(parents=True, exist_ok=True)
+    ts = time.strftime("%Y%m%dT%H%M%S")
+    stem = src.stem or (frame_kind or "frame")
+    prefix = f"attempt_{int(attempt):02d}_{ts}_{stem}"
+
+    archived_img = None
+    if src.is_file():
+        dst_img = rejected_dir / f"{prefix}{src.suffix or '.png'}"
+        shutil.copy2(src, dst_img)
+        archived_img = str(dst_img)
+
+    raw_text = str(getattr(qc, "raw_result", "") or "") if qc is not None else ""
+    issues_list = []
+    for iss in (getattr(qc, "issues", None) or []):
+        if isinstance(iss, dict):
+            issues_list.append(dict(iss))
+        else:
+            issues_list.append({
+                "category": str(getattr(iss, "category", "") or ""),
+                "description": str(getattr(iss, "description", "") or ""),
+                "severity": str(getattr(iss, "severity", "") or ""),
+            })
+    payload = {
+        "schema_version": 1,
+        "shot_index": shot.get("index") if isinstance(shot, dict) else None,
+        "frame_kind": str(frame_kind or ""),
+        "attempt": int(attempt),
+        "archived_at": ts,
+        "source_path": str(src),
+        "archived_image": archived_img,
+        "ok": getattr(qc, "ok", None) if qc is not None else None,
+        "has_hallucination": getattr(qc, "has_hallucination", None) if qc is not None else None,
+        "error": getattr(qc, "error", None) if qc is not None else None,
+        "issues": issues_list,
+        "parsed_response": _parse_qc_raw_response(raw_text),
+        "raw_result": raw_text,
+    }
+    resp_path = rejected_dir / f"{prefix}_qc_response.json"
+    resp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    return {"image_path": archived_img, "response_path": str(resp_path)}
+
+
 def _del_frame_unless_protected(shot, frame_path, hash_path, label, idx, logger,
                                 frame_kind: str = "",
-                                kf_index: int | None = None) -> bool:
-    """QC critical 的删帧动作：受保护帧只告警、不删；返回是否真的删除.
+                                kf_index: int | None = None,
+                                *, attempt: int | None = None,
+                                qc_result=None) -> bool:
+    """QC critical 的删帧动作：受保护帧只告警、不删；删除前归档被拒图片与完整 QC 响应.
 
     返回 True = 已删除（调用方继续重抽）；False = 受保护，调用方必须保留原图。
     """
@@ -649,6 +730,17 @@ def _del_frame_unless_protected(shot, frame_path, hash_path, label, idx, logger,
             f"  [FRAME] {label} shot_{idx} 受保护，QC critical 不删原图"
             "（sidecar 已记录，交人工复核）")
         return False
+    _qc = qc_result if qc_result is not None else (
+        shot.get("_qc_last") if isinstance(shot, dict) else None
+    )
+    if _qc is not None or attempt is not None:
+        try:
+            archive_rejected_frame(
+                frame_path, shot=shot, frame_kind=frame_kind,
+                attempt=attempt or 1, qc_result=_qc,
+            )
+        except Exception as _arch_exc:
+            logger.verbose(f"  [QC-ARCHIVE] 归档被拒帧失败（不阻断清理）: {_arch_exc}")
     _del_frame_and_hash(frame_path, hash_path, label, idx, logger)
     return True
 

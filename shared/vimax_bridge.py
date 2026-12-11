@@ -3614,7 +3614,8 @@ async def _gen_first_frame_async(
                 elif attempt < max_retries:
                     if not _del_frame_unless_protected(
                             shot, ff_path, ff_hash_path, "首帧", idx, logger,
-                            "first_frame"):
+                            "first_frame", attempt=attempt + 1,
+                            qc_result=shot.get("_qc_last")):
                         return str(ff_path)
                     continue
                 else:
@@ -3945,7 +3946,8 @@ async def _gen_last_frame_async(
                 elif attempt < max_retries:
                     if not _del_frame_unless_protected(
                             shot, lf_path, lf_hash_path, "尾帧", idx, logger,
-                            "last_frame"):
+                            "last_frame", attempt=attempt + 1,
+                            qc_result=shot.get("_qc_last")):
                         return str(lf_path)
                     continue
                 else:
@@ -4507,7 +4509,8 @@ async def _gen_keyframes_async(
                     if attempt < max_retries:
                         if not _del_frame_unless_protected(
                                 shot, kf_path, kf_hash_path, f"关键帧{i}", idx,
-                                _kf_logger, "keyframe", i):
+                                _kf_logger, "keyframe", i, attempt=attempt + 1,
+                                qc_result=shot.get("_qc_last")):
                             kf_paths.append(str(kf_path))
                             break
                         continue

@@ -453,16 +453,18 @@ def frame_review_context(shot: dict | None, frame_kind: str,
                 kinds.append(kind)
     except Exception:
         pass
-    if kinds:
-        from shared.frame_spec import shot_scale_evidence
+    from shared.frame_spec import shot_scale_evidence
 
+    _shot_scale = shot_scale_evidence(shot or {})
+    ctx["shot_scale"] = _shot_scale
+    ctx["lower_body_crop_allowed"] = _shot_scale in ("close_up", "extreme_close_up")
+    if kinds:
         objects = _match_capacity_objects(spatial_context, kinds, shot)
-        scale = shot_scale_evidence(shot or {})
         ctx["vehicle"] = {
             "applicable": True,
             "kinds": kinds,
             "objects": objects,
-            "hull_crop_allowed": scale in ("medium_long", "medium", "close_up", "extreme_close_up"),
+            "hull_crop_allowed": _shot_scale in ("medium_long", "medium", "close_up", "extreme_close_up"),
         }
         ctx["capacity_available"] = any(_capacity_fields(o) for o in objects)
         if not ctx["capacity_available"]:
@@ -482,9 +484,16 @@ def _review_context_lines(ctx: dict | None) -> list[str]:
             where = str(item.get("surface") or item.get("kind") or item.get("id") or "").strip()
             name = str(item.get("name") or "").strip() or "（未命名）"
             parts.append(f"{name}→{where}" if where else name)
-        lines.append(
-            "本帧指定承载面（frame spec support，脚/身体应落在其上；不要求整个人全入画；"
-            "遮挡或斜视看不清时判 needs_review）：" + "；".join(parts))
+        if ctx.get("lower_body_crop_allowed"):
+            lines.append(
+                "本帧指定承载面（frame spec support，当前景别为特写/近景，"
+                "脚部与下身合法位于画外；看不到脚与承载面接触属于正常裁切，"
+                "support_surface_mismatch 直接判 pass、不得判 needs_review；"
+                "仅画面内明确可见悬空/踩错物体/踩水面等反向穿帮才判 fail）：" + "；".join(parts))
+        else:
+            lines.append(
+                "本帧指定承载面（frame spec support，脚/身体应落在其上；不要求整个人全入画；"
+                "遮挡或斜视看不清时判 needs_review）：" + "；".join(parts))
     else:
         lines.append("本帧 frame spec 未指定承载面：support_surface_mismatch 不适用，判 pass。")
     allowed = [str(p) for p in (ctx.get("allowed_props") or []) if str(p or "").strip()]
@@ -691,9 +700,11 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
         "（必须与第 1 项总数严格等长）。",
         "3. identity_match：角色身份/外观是否与规格一致且未与画外/其他角色错乱互换"
         "（脸型、发色、服装主色、蒙面等关键身份锚点，并拦截跨镜配角/刺客换人及 3D 写实与 2D 卡通画风跳变）。",
-        "4. scale_and_space_match：载具/场景物体相对人物的尺度是否合理、无严重缩水/畸变，"
-        "空间位置/承载关系是否与规格一致，画外角色是否误入画面、排除区域是否被展示"
-        "（重点拦截：船只缩水成单人澡盆、人物悬空/落于船外水面、无马孤立或悬空车架）。",
+        "4. scale_and_space_match：载具/场景物体相对人物的尺度是否合理、无明显畸变，"
+        "空间位置与规格是否一致，画外角色是否误入画面、排除区域是否被展示"
+        "（如无马孤立或悬空车架；不重复裁决已由第 11 项 vehicle_scale_shrunk（如船只缩水成单人澡盆）、"
+        "第 12 项 support_surface_mismatch 专项覆盖的载具缩水与承载面画外不可见问题；"
+        "特写/近景脚部画外正常裁切不得判 false）。",
         "5. action_and_props_match：人物动作、朝向/视线、手持道具是否与规格一致"
         "（重点：持物手与道具是否自然分离——若手/手臂与道具融合粘连、或道具由错误角色持握，判 false）。",
         "6. text_watermark_clean：文字合同是否满足——" + (
@@ -723,9 +734,11 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
         "fail 时必须给出 `evidence`（visible_span 可见横向空间、person_volume 人物体量、"
         "reference 参照物）与 0~1 的 `confidence`。",
         "12. support_surface_mismatch：人物脚/身体是否落在本帧**指定承载面**上"
-        "（不要求整个人全入画）。只有明确看到悬空、踩在错误物体上、或落到承载面之外"
-        "（如船外水面）才 `verdict=fail`，并给出 `evidence`（visible_contact 可见接触关系、"
-        "expected_surface 期望承载面）与 `confidence`；看不清/被遮挡 → `verdict=needs_review`。",
+        "（不要求整个人全入画）。特写/近景（close_up/extreme_close_up）时脚部与下身位于画外"
+        "属于正常裁切，直接判 `verdict=pass`（不要判 `needs_review`）；"
+        "只有画面内明确看到悬空、踩在错误物体上、或落到承载面之外（如船外水面）才 `verdict=fail`，"
+        "并给出 `evidence`（visible_contact 可见接触关系、expected_surface 期望承载面）与 `confidence`；"
+        "非特写景别下看不清/被遮挡 → `verdict=needs_review`。",
         "13. unspecified_prop_visible：TARGET 是否出现本帧**未允许的盘/碗/碟/炉/酒菜等"
         "「容量举例物件」**（资产容量描述里提到不等于本帧允许入画；只有 frame spec 道具清单"
         "或空间绑定允许的才合法）。`verdict=fail` 时给出 `evidence`（visible_object、"
@@ -892,6 +905,71 @@ def _evidence_sufficient(parsed: dict, required_keys: tuple[str, ...]) -> bool:
     return confidence is not None and confidence >= _min_evidence_confidence()
 
 
+_REVERSE_CLIP_KEYWORDS = (
+    "悬空", "漂浮", "踩水面", "踩在水面", "踏在水面",
+    "踩错", "踩在错误", "落到承载面之外", "穿帮",
+)
+_OUT_OF_FRAME_OR_INSUFFICIENT_KEYWORDS = (
+    "画外", "出画", "不可见", "看不见", "看不到", "看不清",
+    "未入画", "未露出", "遮挡", "裁切", "特写", "close_up",
+    "证据不足", "无法确认", "无法判断", "脚部", "下身",
+)
+_VEHICLE_SCALE_KEYWORDS = ("缩水", "载具", "船", "马车", "车厢", "比例", "容纳", "窄小")
+_SUPPORT_SURFACE_KEYWORDS = ("承载", "落点", "脚", "站立", "接触", "船板", "甲板", "地面")
+
+
+def _is_explicit_reverse_clip(reason: str, evidence: dict | None = None) -> bool:
+    blob = str(reason or "")
+    if isinstance(evidence, dict):
+        blob += " " + " ".join(str(v or "") for v in evidence.values())
+    return any(kw in blob for kw in _REVERSE_CLIP_KEYWORDS)
+
+
+def _is_out_of_frame_or_insufficient_reason(reason: str) -> bool:
+    s = str(reason or "")
+    if not s or _is_explicit_reverse_clip(s):
+        return False
+    return any(kw in s for kw in _OUT_OF_FRAME_OR_INSUFFICIENT_KEYWORDS)
+
+
+def _scale_and_space_delegated_to_specialist(
+    reason: str,
+    data: dict,
+    ctx: dict,
+    *,
+    vehicle_applicable: bool,
+    capacity_available: bool,
+) -> bool:
+    """判断 scale_and_space_match.pass=False 是否应服从 11/12 专项证据门槛."""
+    s = str(reason or "")
+    if _is_explicit_reverse_clip(s):
+        return False
+    if _is_out_of_frame_or_insufficient_reason(s):
+        return True
+    if any(kw in s for kw in _SUPPORT_SURFACE_KEYWORDS):
+        sup_raw = data.get("support_surface_mismatch")
+        if isinstance(sup_raw, dict):
+            sup_verdict = str(sup_raw.get("verdict") or "").strip().lower()
+            if sup_verdict in ("pass", "needs_review"):
+                return True
+            if sup_verdict == "fail" and not _is_explicit_reverse_clip(
+                str(sup_raw.get("reason") or ""), sup_raw.get("evidence")
+            ):
+                return True
+        if ctx.get("lower_body_crop_allowed"):
+            return True
+    if any(kw in s for kw in _VEHICLE_SCALE_KEYWORDS) and vehicle_applicable:
+        veh_raw = data.get("vehicle_scale_shrunk")
+        if isinstance(veh_raw, dict):
+            veh_verdict = str(veh_raw.get("verdict") or "").strip().lower()
+            if veh_verdict in ("pass", "needs_review"):
+                return True
+            if veh_verdict == "fail":
+                if veh_raw.get("mitigated_by") or not capacity_available:
+                    return True
+    return False
+
+
 def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
                              review_context: dict | None = None) -> QcResult:
     """严格解析 compare_v2 判定 JSON；字段缺失/类型非法一律 ok=False（不冒充通过）.
@@ -933,6 +1011,9 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
 
     ctx = review_context if isinstance(review_context, dict) else {}
     vehicle = ctx.get("vehicle") if isinstance(ctx.get("vehicle"), dict) else {}
+    vehicle_applicable = bool(vehicle.get("applicable"))
+    capacity_available = bool(ctx.get("capacity_available"))
+    lower_body_crop_allowed = bool(ctx.get("lower_body_crop_allowed"))
     issues: list[QcIssue] = []
     # 旧协议 8 项：{pass: bool, reason} 严格解析（缺字段/类型非法 = ok=False）。
     for field in _LEGACY_CHECK_FIELDS:
@@ -949,6 +1030,14 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
                 item.get("crop_subject") or "").strip().lower() in _EDGE_CROP_EXEMPT_SUBJECTS:
             continue
         reason = str(item.get("reason") or "").strip() or "未通过（模型未给出原因）"
+        # 统一空间问题裁决入口：scale_and_space_match 若属于画外裁切/证据不足或与 11/12 专项重叠，
+        # 服从专项证据门槛（或特写合法画外放行），不得绕过专项直接升 critical。
+        if field == "scale_and_space_match" and _scale_and_space_delegated_to_specialist(
+            reason, data, ctx,
+            vehicle_applicable=vehicle_applicable,
+            capacity_available=capacity_available,
+        ):
+            continue
         issues.append(QcIssue(
             category=_FIELD_ISSUE_CATEGORIES[field],
             description=f"compare_v2 {field} 不通过：{reason}",
@@ -957,8 +1046,6 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
 
     # WP2b 证据门槛化 3 项：缺字段按适用性处理（旧响应兼容），结构非法 = ok=False。
     support_facts = [s for s in (ctx.get("support") or []) if isinstance(s, dict)]
-    vehicle_applicable = bool(vehicle.get("applicable"))
-    capacity_available = bool(ctx.get("capacity_available"))
     review_entries: list[dict] = []
     review_reasons: list[str] = []
 
@@ -993,6 +1080,8 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
         if verdict == "pass":
             continue
         if verdict == "needs_review":
+            if field == "support_surface_mismatch" and lower_body_crop_allowed:
+                continue
             _add_review(field, reason or "模型自判证据不足", parsed)
             continue
         # verdict == "fail"：按字段各自的证据/显著性门槛决定 critical 还是待复核。
@@ -1027,11 +1116,15 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
             required = ("visible_contact", "expected_surface")
             labels = {"visible_contact": "可见接触关系",
                       "expected_surface": "期望承载面"}
+            evidence = parsed["evidence"]
+            if lower_body_crop_allowed and not _is_explicit_reverse_clip(reason, evidence):
+                continue
             if not _evidence_sufficient(parsed, required):
+                if lower_body_crop_allowed and _is_out_of_frame_or_insufficient_reason(reason):
+                    continue
                 _add_review(field, "承载面落点异常证据不完整或置信度不足（"
                                    f"confidence={parsed['confidence']}），待复核", parsed)
             else:
-                evidence = parsed["evidence"]
                 issues.append(QcIssue(
                     category="support_surface_mismatch",
                     description=(
