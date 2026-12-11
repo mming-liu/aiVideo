@@ -6,7 +6,7 @@ import pytest
 from PIL import Image
 
 from shared.frame_world_projection import build_step02a_spatial_context
-from shared.quality_gate import ensure_script_revision, require_gate
+from shared.quality_gate import QualityGateError, ensure_script_revision, require_gate
 from shared.spatial_contract import build_spatial_context
 from shared.vimax_bridge import compose_frame_prompt
 from step02a_frame_gen.execution_plan import build_visual_plan, verify_plan_execution
@@ -58,7 +58,10 @@ def test_v1_execution_plan_precomposes_the_real_current_prompt(monkeypatch):
     }
 
 
-@pytest.mark.parametrize("consumer", ["product_gate", "video_plan"])
+@pytest.mark.parametrize("consumer", [
+    "product_gate", "kf_map_removed", "kf_map_empty", "kf_map_incomplete", "scope_reference",
+    "continuity_blocked", "legacy_advisory", "video_plan",
+])
 def test_v1_sidecar_passes_real_consumer(tmp_path, monkeypatch, consumer):
     from shared.image_qc import (QcResult, build_qc_frame_meta, write_frame_request_snapshot,
                                  write_sidecar)
@@ -73,9 +76,17 @@ def test_v1_sidecar_passes_real_consumer(tmp_path, monkeypatch, consumer):
     directory = work / "shots" / "1"
     directory.mkdir(parents=True)
     ctx = build_step02a_spatial_context(script)
-    for i, kind in enumerate(("first_frame", "last_frame", "keyframe")):
-        kf_index = 0 if kind == "keyframe" else None
-        png = directory / f"{kind if kf_index is None else 'keyframe_0'}.png"
+    if consumer == "kf_map_incomplete":
+        shot["keyframes"].append({"desc": "Different intermediate frame", "t_sec": 3.5})
+        shot["frame_layouts"]["kfs"].append(shot["frame_layouts"]["kfs"][0])
+        shot["frame_prop_states"]["kfs"].append(shot["frame_prop_states"]["kfs"][0])
+        ensure_script_revision(script)
+        ctx = build_step02a_spatial_context(script)
+    frames = [("first_frame", None), ("last_frame", None), ("keyframe", 0)]
+    if consumer == "kf_map_incomplete":
+        frames.append(("keyframe", 1))
+    for i, (kind, kf_index) in enumerate(frames):
+        png = directory / f"{kind if kf_index is None else f'keyframe_{kf_index}'}.png"
         Image.new("RGB", (16, 16), (20 * i, 0, 0)).save(png)
         write_frame_request_snapshot(png, shot=shot, frame_kind=kind, prompt="test",
                                      refs=[], kf_index=kf_index)
@@ -83,15 +94,41 @@ def test_v1_sidecar_passes_real_consumer(tmp_path, monkeypatch, consumer):
                                    frame_path=png, spatial_context=ctx)
         write_sidecar(png, QcResult(has_hallucination=False, issues=[], ok=True), frame_meta=meta)
 
-    if consumer == "product_gate":
+    if consumer != "video_plan":
         # Pair admission is independent of this sidecar-binding regression.
         monkeypatch.setattr(continuity_acceptance, "apply_continuity_gate", lambda *args: None)
         monkeypatch.setattr(image_prompt_quality, "chapter_dir", lambda: tmp_path)
         report = image_prompt_quality.write_image_product_quality(
             script, work, media_policy="first_last", require_keyframes=True)
         assert report["status"] == "PASS", report["missing"]
-        require_gate(tmp_path / "step02a_quality.json", script, stage="step02a",
-                     required_report_type="product_acceptance", verify_outputs=True, output_indices={1})
+        expected_error = None
+        if consumer in ("kf_map_removed", "kf_map_empty", "scope_reference"):
+            if consumer == "kf_map_removed":
+                del report["outputs"]["1"]["keyframes"]
+            else:
+                report["outputs"]["1"]["keyframes"] = {}
+            expected_error = "required keyframes missing: keyframe_0.png"
+            if consumer == "scope_reference":
+                report["scope"].update(media_policy="per_shot", policies={"1": "reference"},
+                                       keyframes_required=False,
+                                       requirements={"1": {"frames": ["ff", "lf"], "keyframes": False}})
+        if consumer == "kf_map_incomplete":
+            del report["outputs"]["1"]["keyframes"]["keyframe_1.png"]
+            expected_error = "required keyframes missing: keyframe_1.png"
+        if consumer == "continuity_blocked":
+            report["visual_continuity"] = {"status": "BLOCK"}
+            expected_error = "visual_continuity BLOCK"
+        if consumer == "legacy_advisory":
+            report["visual_continuity"] = {"status": "NEEDS_REVIEW"}
+        report_path = tmp_path / "step02a_quality.json"
+        report_path.write_text(json.dumps(report), encoding="utf-8")
+        gate = dict(stage="step02a", required_report_type="product_acceptance",
+                    verify_outputs=True, output_indices={1})
+        if expected_error:
+            with pytest.raises(QualityGateError, match=expected_error):
+                require_gate(report_path, script, **gate)
+        else:
+            require_gate(report_path, script, **gate)
         return
 
     # Stop before service construction, after the real build_plan QC precheck.

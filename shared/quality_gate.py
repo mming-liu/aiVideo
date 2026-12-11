@@ -1330,6 +1330,9 @@ def _validate_step02a_qc_binding(
             "step02a quality gate is legacy/unbound (missing schema_version="
             "'step02a.product_acceptance/2'); re-run step02a acceptance."
         )
+    continuity = report.get("visual_continuity")
+    if isinstance(continuity, dict) and str(continuity.get("status") or "").strip().upper() == "BLOCK":
+        raise QualityGateError("step02a visual_continuity BLOCK; resolve the blocked frame pairs")
     outputs = report.get("outputs") or {}
     scope = report.get("scope") or {}
     if scope.get("partial_frames") is True:
@@ -1400,9 +1403,27 @@ def _validate_step02a_qc_binding(
                         f"step02a shot {shot_id} {fk} on-disk QC stale/rejected/incomplete "
                         f"(status={disk_qc.get('status')}, reason={disk_qc.get('reason')})"
                     )
-        if shot_req.get("keyframes") and isinstance(row.get("keyframes"), dict):
-            kf_qcs = qc_states.get("keyframes") or {}
-            for kname, kinfo in row["keyframes"].items():
+        kf_required = (bool(shot_req.get("keyframes"))
+                       or (not is_per_shot_req and bool(scope.get("keyframes_required")))
+                       or _shot_policy.strip().lower() == "reference")
+        if kf_required:
+            expected_kfs = {f"keyframe_{i}.png" for i, item in enumerate(
+                (shot_obj or {}).get("keyframes") or [])
+                if isinstance(item, dict) and str(item.get("desc") or "").strip()}
+            files = row.get("keyframes")
+            kf_qcs = qc_states.get("keyframes")
+            if expected_kfs:
+                present = set(files) if isinstance(files, dict) else set()
+                missing_kfs = sorted(expected_kfs - present)
+                if missing_kfs:
+                    raise QualityGateError(
+                        f"step02a shot {shot_id} required keyframes missing: {', '.join(missing_kfs)}")
+            elif shot_obj is None and not files:
+                raise QualityGateError(f"step02a shot {shot_id} required keyframes not bound")
+            if files is not None and not isinstance(files, dict):
+                raise QualityGateError(f"step02a shot {shot_id} invalid keyframes map")
+            kf_qcs = kf_qcs if isinstance(kf_qcs, dict) else {}
+            for kname, kinfo in (files or {}).items():
                 k_qc = kf_qcs.get(kname)
                 if not isinstance(k_qc, dict) or k_qc.get("status") != "qc_passed":
                     raise QualityGateError(
@@ -1412,6 +1433,9 @@ def _validate_step02a_qc_binding(
                     kf_path = Path(str((kinfo or {}).get("path") or "")) if isinstance(kinfo, dict) else None
                     if not kf_path or not kf_path.is_file():
                         raise QualityGateError(f"step02a shot {shot_id} {kname} missing")
+                    if kf_path.name != kname:
+                        raise QualityGateError(
+                            f"step02a shot {shot_id} {kname} path does not match frame slot")
                     try:
                         kf_i = int(kf_path.stem.split("_")[1])
                     except (IndexError, ValueError):
