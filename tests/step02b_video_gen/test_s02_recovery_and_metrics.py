@@ -61,6 +61,10 @@ class _StubService:
             prompt=req.prompt,
             parameters={"duration": int(req.duration or 5), "resolution": "720p", "ratio": "9:16"},
             materials=mats,
+            # The prepared payload is authoritative, including an empty list.
+            # Mirror what this stub actually sends, rather than relying on materials alone.
+            content_plan=[{"type": "image", "source_path": m.source_path, "role": m.role}
+                          for m in mats],
             credential_profile_ref="env:VOLCENGINE_API_KEY#slot0",
             key_slot=0,
             capability_revision="caps-test-1",
