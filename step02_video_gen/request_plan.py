@@ -217,6 +217,87 @@ def _references_from_materials(materials: list) -> list[ReferenceBinding]:
     return refs
 
 
+def _prepared_material_items(prepared) -> list[dict]:
+    """从 prepared.materials 取图片素材（path + role），供冻结身份核对."""
+    actual: list[dict] = []
+    for material in (getattr(prepared, "materials", None) or []):
+        path = getattr(material, "source_path", None)
+        if not path:
+            continue
+        # 只比对图片素材；音频/视频参考不属于 plan_image_media 的 items 合同，
+        # 未来 provider 扩展 material 类型时不得被误报为「图片数量不一致」。
+        kind = str(getattr(material, "kind", "") or "").strip().lower()
+        if kind and kind != "image":
+            continue
+        actual.append({"path": path, "role": getattr(material, "role", "")})
+    return actual
+
+
+def _prepared_image_items(prepared) -> list[dict]:
+    """从 prepared 的**最终 content_plan** 取实际下发的图片（path + role）.
+
+    优先 content_plan（真正进入请求体的那一份），缺失时退回 materials。
+    只取图片项：音频/视频参考不属于 `plan_image_media` 的 items 合同。
+    """
+    content_plan = getattr(prepared, "content_plan", None)
+    if isinstance(content_plan, list):
+        # content_plan 为 list（含显式空列表 []）即权威：即使图片项被删到 0 张，
+        # 也必须按「数量不一致」阻断，不能退回 materials 把同一份请求“核”成通过。
+        actual: list[dict] = []
+        for item in content_plan:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("type") or "").strip().lower() not in ("image", "image_url"):
+                continue
+            path = item.get("source_path")
+            if not path:
+                continue
+            actual.append({"path": path, "role": str(item.get("role") or "")})
+        return actual
+    return _prepared_material_items(prepared)
+
+
+def verify_prepared_media_selection(req, prepared) -> list[dict]:
+    """硬核对：provider **实际下发**的图片与 `media_selection["items"]` 完全一致.
+
+    对齐项：数量、顺序、path、role（逐项）。任何偏差都返回结构化 problem，调用方
+    必须阻断（不得把「提示词/冻结记录声称 3 张、实际只发 1 张」当成功）。
+    ``prepared.content_plan`` 是真正进入请求体的有序素材，优先用它核对；同时
+    核对 ``prepared.materials``（冻结 references 的来源），防止「请求体 3 张、
+    冻结记录 1 张」这类两边分叉。缺失时退回 materials。
+
+    该核对只适用于图片计划（`media_selection.items` 存在且请求不走 r2v）。r2v 的
+    `reference_paths` 会经 provider 拼表（compose）改写物理文件，不在本核对范围。
+    """
+    from shared.video_media_plan import media_item_drift, media_selection_items
+
+    try:
+        expected = media_selection_items(getattr(req, "media_selection", None))
+    except ValueError as exc:
+        return [{"code": "invalid_media_selection", "field_path": "media_selection",
+                 "message": str(exc)}]
+    if expected is None:
+        return []
+    media_sel = getattr(req, "media_selection", None)
+    sel_mode = (str(media_sel.get("mode") or "").strip().lower()
+                if isinstance(media_sel, dict) else "")
+    prep_mode = str(getattr(prepared, "mode", "") or "").strip().lower()
+    if prep_mode == "r2v" or sel_mode == "r2v":
+        return []
+    problems = media_item_drift(expected, _prepared_image_items(prepared))
+    # 冻结身份同样必须与 items 一致；与 content_plan 重复的偏差不重复报。
+    seen = {(p.get("code"), p.get("index"), p.get("message")) for p in problems}
+    for problem in media_item_drift(expected, _prepared_material_items(prepared)):
+        key = (problem.get("code"), problem.get("index"), problem.get("message"))
+        if key not in seen:
+            seen.add(key)
+            problems.append(problem)
+    for problem in problems:
+        problem.setdefault("field_path", "media_selection.items")
+    return problems
+
+
+
 def build_frozen_request(req, *, shot: dict, scope: dict | None, script_revision: str,
                          provider: str, model_id: str, capability_revision: str | None = None,
                          requirements: dict | None = None,
@@ -251,6 +332,18 @@ def build_frozen_request(req, *, shot: dict, scope: dict | None, script_revision
         mode = str(getattr(prepared, "mode", None) or mode) or mode
     media_selection = dict(getattr(req, "media_selection", None) or {})
     if prepared is not None:
+        # 2026-12-11（首尾帧/关键帧切换 P0）：实际下发给 provider 的图片必须与
+        # `media_selection.items` 的数量/顺序/path/role 100% 一致。旧链路只比较
+        # frozen 引用（由同一份 prepared 派生），**不核对上游计划**，于是 3 张 kf
+        # 被入口拆成 ff/lf/kf 后只剩 1 张也能“一致”地通过。此处硬断言并阻断。
+        _media_problems = verify_prepared_media_selection(req, prepared)
+        if _media_problems:
+            from _video_gen.models import VideoCapabilityError
+            raise VideoCapabilityError(
+                "media_selection_mismatch",
+                "provider 实际下发素材与 media_selection.items 不一致："
+                + "；".join(str(p.get("message")) for p in _media_problems[:3]),
+                field_path="media_selection.items")
         _mods = list(getattr(prepared, "modifications", None) or [])
         if _mods:
             _merged = list(media_selection.get("modifications") or [])

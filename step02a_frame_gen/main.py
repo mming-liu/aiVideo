@@ -834,6 +834,18 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
     elif _budget.get("remaining") is not None and total > int(_budget["remaining"]):
         _budget_check.update(status="exceeded",
                              message="计划 %d 张 > 剩余 %d 张" % (total, int(_budget["remaining"])))
+    # P0（2026-12-11）：同场景相邻镜头切点衔接预检（纯离线；只读首/尾帧 sidecar）。
+    _cut_warnings: list = []
+    _cut_error = ""
+    try:
+        from shared.video_media_plan import cut_continuity_warnings
+        _cut_warnings = cut_continuity_warnings(
+            script, shots_dir=Path(work_dir) / "shots",
+            only_shot_ids=only_indices if only_indices is not None else None)
+    except Exception as _cut_exc:                            # noqa: BLE001
+        # 预检本身失败不改变可生成性；显式记录错误，供报告读者区分
+        # 「无断链」与「没检成」。
+        _cut_error = str(_cut_exc)[:300]
     _report = {
         "schema": "step02a.plan/1",
         "mode": "portraits_only" if portraits_only else "full",
@@ -869,6 +881,8 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
         "visual_plan_status": visual_plan.get("status", "blocked"),
         "visual_plan_issues": plan_issues,
         "execution_binding": visual_plan.get("execution_binding"),
+        "cut_continuity_warnings": _cut_warnings,
+        "cut_continuity_error": _cut_error or None,
         "note": "分镜帧按文件存在 + 内容哈希判断；哈希不匹配的旧帧计为 generate；"
                 "锁保帧（.lock_frame）计为 locked（真实运行保留原图，零 POST）",
     }
@@ -1315,6 +1329,25 @@ def main(ctx=None):
             require_keyframes=any(f.startswith("kf") for f in _effective_frames),
             media_policy=_policy,
             requested_frames=frames)
+        # P0（2026-12-11）：验收报告附同场景切点衔接告警（advisory，不改 status）。
+        # 预检失败也必须把空列表 + 显式 error 落盘，不能把「没检成」写成「无断链」。
+        try:
+            from shared.video_media_plan import cut_continuity_warnings as _cut_fn
+            _pq["cut_continuity_warnings"] = _cut_fn(
+                _script_final, shots_dir=work_dir / "shots", only_shot_ids=only_indices)
+            _pq.pop("cut_continuity_error", None)
+        except Exception as _cut_err:                        # noqa: BLE001
+            _pq["cut_continuity_warnings"] = []
+            _pq["cut_continuity_error"] = str(_cut_err)[:300]
+            logger.warn(f"[IMAGE-PRODUCT] 切点衔接预检失败（不影响验收结论）: {_cut_err}")
+        try:
+            from shared.json_io import atomic_dump_json as _atomic_dump
+            _atomic_dump(chapter_dir() / "step02a_quality.json", _pq,
+                         ensure_ascii=False, indent=2)
+            logger.info("[IMAGE-PRODUCT] cut_continuity_warnings=%d"
+                        % len(_pq.get("cut_continuity_warnings") or []))
+        except Exception as _cut_write_err:                  # noqa: BLE001
+            logger.warn(f"[IMAGE-PRODUCT] 验收报告回写失败（不影响验收结论）: {_cut_write_err}")
         logger.info(f"[IMAGE-PRODUCT] status={_pq.get('status')} missing={len(_pq.get('missing') or [])}")
         if _pq.get("status") != "PASS":
             # S22-4：缺帧/不可解码默认非零退出，不能"报告 BLOCK 但 exit 0"。

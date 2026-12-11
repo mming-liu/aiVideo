@@ -36,6 +36,7 @@ provider 随后按模型能力把素材裁成 2 张（甚至用 kf0/kf2 顶替�
 from __future__ import annotations
 
 import os
+import re
 from pathlib import Path
 
 #: 合法策略值。非法值在解析期抛 ValueError（配置错误，确定性失败，不静默降级）。
@@ -185,8 +186,16 @@ def resolve_shot_media_policy_detail(
         if raw_policy is None:
             raw_policy = policies.get(shot_idx)
         if raw_policy is None:
-            raise ValueError(
-                f"step02a 验收缺少 shot {shot_idx} 的逐镜策略（报告覆盖 {sorted(policies)}）")
+            # 2026-12-11（首尾帧/关键帧无痛切换）：报告允许**只列被覆盖的镜头**，
+            # 其余镜头按 `scope.media_policy` 的统一默认放行（通常是 first_last）。
+            # 此前一律 "缺少 shot N" 硬拒，混合章节因此无法只声明 1 镜 reference。
+            # 没有统一默认（如 merge_acceptances 的 "per_shot"）时仍 fail-closed。
+            fallback = scope.get("media_policy")
+            if (fallback is None or str(fallback).strip().lower() == "per_shot"):
+                raise ValueError(
+                    f"step02a 验收缺少 shot {shot_idx} 的逐镜策略（报告覆盖 {sorted(policies)}）")
+            raw_policy = fallback
+            explicit_per_shot = False
     else:
         raw_policy = scope.get("media_policy")
         if raw_policy is None:
@@ -308,6 +317,165 @@ def derive_media_mode(roles) -> str:
     if "keyframe" in norm:
         return "keyframe_fallback"
     return "mixed"
+
+
+# ---------------------------------------------------------------------------
+# 首尾帧 vs 中间关键帧：按**文件名角色**拆分调用方传入的 frame_paths
+# ---------------------------------------------------------------------------
+#: 生产文件名（`shared.paths`）：`first_frame.png` / `last_frame.png` /
+#: `keyframe_<N>.png`。用文件名而不是列表下标，才能表达「只有 3 张 kf、没有
+#: ff/lf」这种合法状态——按下标拆会把 kf0/kf1 冒充首尾帧，再被 plan 当成
+#: `ff/lf` 而不是 3 张参考图（2026-12-11 复现：3 张 kf 只剩第 3 张下发）。
+_FRAME_ROLE_MARKERS = (
+    ("first_frame", "first_frame"),
+    ("last_frame", "last_frame"),
+    ("keyframe", "keyframe"),
+)
+#: 旧版/测试夹具常用的 `kf1.png` / `kf_1.png` / `kf-1.png`，也兼容
+#: `shot_01_kf_2.png` 这类带前缀的命名。只认「独立 kf token + 分隔符/数字」，
+#: 避免把 `kfc.png` 之类的普通文件名误判成关键帧。
+_KF_BASENAME_RE = re.compile(r"(?:^|[_\-.])kf(?:[_\-.].*|\d.*)?$")
+
+
+def _frame_role_from_name(name: str) -> str:
+    lowered = (name or "").lower()
+    for marker, candidate in _FRAME_ROLE_MARKERS:
+        if marker in lowered:
+            return candidate
+    if (_KF_BASENAME_RE.search(Path(lowered).stem)
+            or _KF_BASENAME_RE.search(lowered)):
+        return "keyframe"
+    return ""
+
+
+def classify_frame_paths(frame_paths) -> list[dict]:
+    """给 frame_paths 逐项标 role（`first_frame`/`last_frame`/`keyframe`/空串）.
+
+    顺序严格保留；空串表示文件名没有角色信息（工具/旧测试常用 `ff.png` 这类
+    任意命名），由 `split_frame_paths_by_role` 按旧的位置语义兜底。
+    `kf1.png` / `kf_1.png` 等旧式关键帧命名显式识别为 keyframe，不能再被位置
+    语义冒充首/尾帧（这正是「3 张 kf 只剩第 3 张」的入口根因）。
+    """
+    out: list[dict] = []
+    for raw in frame_paths or []:
+        path = str(raw)
+        out.append({"path": path, "role": _frame_role_from_name(Path(path).name)})
+    return out
+
+
+def split_frame_paths_by_role(frame_paths) -> tuple[str | None, str | None, list[str]]:
+    """把 frame_paths 拆成 `(first_frame, last_frame, keyframes)`，顺序保留.
+
+    - 文件名显式含 `first_frame` / `last_frame` / `keyframe` 时以文件名为准；
+    - 没有角色信息的路径按旧位置语义兜底：第一个未占用槽位 → ff，第二个 → lf，
+      其余 → kf。这样 `["ff.png", "lf.png", "kf0.png"]` 的旧调用行为不变；
+    - 只有 3 张 `keyframe_N.png` 时返回 `(None, None, [kf0, kf1, kf2])`，绝不
+      再把前两张冒充首尾帧。
+    """
+    entries = classify_frame_paths(frame_paths)
+    ff: str | None = None
+    lf: str | None = None
+    kfs: list[str] = []
+    unresolved: list[str] = []
+    for entry in entries:
+        role = entry["role"]
+        if role == "first_frame" and ff is None:
+            ff = entry["path"]
+        elif role == "last_frame" and lf is None:
+            lf = entry["path"]
+        elif role == "keyframe":
+            kfs.append(entry["path"])
+        elif role in ("first_frame", "last_frame"):
+            # 重复显式角色：不静默丢弃，降级为过程帧（下游 plan 会再按策略裁决）。
+            kfs.append(entry["path"])
+        else:
+            unresolved.append(entry["path"])
+    for path in unresolved:
+        if ff is None:
+            ff = path
+        elif lf is None:
+            lf = path
+        else:
+            kfs.append(path)
+    return ff, lf, kfs
+
+
+#: 图片素材计划的合法 role（provider 请求必须与之一致）。
+MEDIA_ITEM_ROLES = ("first_frame", "last_frame", "reference_image")
+
+
+def media_selection_items(media_selection: dict | None) -> list[dict] | None:
+    """取出 `media_selection["items"]` 的规范化副本；缺失/非图片计划返回 None.
+
+    items 是 `plan_image_media` 的**唯一有序事实**（path + role）。provider 与
+    预检都必须以它为准，不能再按位置二次拆分。结构非法时抛 ValueError
+    （确定性配置/调用错误，不静默忽略）。
+
+    ``items`` 是**显式空列表**时返回 ``[]``（而不是 None）：这代表上游明确
+    选择了零张图片，provider 若仍按旧字段拼出素材就必须被数量核对拦下；
+    只有 `media_selection` 缺失/不是对象/走 r2v・text 时才返回 None。
+    """
+    if not isinstance(media_selection, dict):
+        return None
+    raw_items = media_selection.get("items")
+    if not isinstance(raw_items, list):
+        return None
+    if str(media_selection.get("mode") or "").strip().lower() in ("r2v", "none", "text"):
+        return None
+    out: list[dict] = []
+    for pos, item in enumerate(raw_items):
+        if not isinstance(item, dict):
+            raise ValueError(f"media_selection.items[{pos}] 不是对象: {item!r}")
+        path = str(item.get("path") or "")
+        role = str(item.get("role") or "")
+        if not path or role not in MEDIA_ITEM_ROLES:
+            raise ValueError(
+                f"media_selection.items[{pos}] 非法 path={path!r} role={role!r}；"
+                f"合法 role：{', '.join(MEDIA_ITEM_ROLES)}")
+        out.append({"path": path, "role": role})
+    return out
+
+
+def _norm_media_path(path) -> str:
+    return os.path.normcase(os.path.abspath(str(path or "")))
+
+
+def media_item_drift(expected_items, actual_items) -> list[dict]:
+    """比较两份有序素材清单（path + role），返回逐项偏差（空 = 完全一致）.
+
+    用于「提示词/冻结请求声称的素材」与「provider 实际下发的素材」之间的硬核对。
+    数量、顺序、路径、role 任一不同都算偏差；同一批文件换顺序也算（参考图编号
+    语义依赖顺序）。
+    """
+    expected = list(expected_items or [])
+    actual = list(actual_items or [])
+    drift: list[dict] = []
+    if len(expected) != len(actual):
+        drift.append({
+            "code": "media_item_count_mismatch",
+            "message": "素材数量不一致：计划 %d 张，实际下发 %d 张"
+                       % (len(expected), len(actual)),
+            "expected_count": len(expected), "actual_count": len(actual),
+        })
+    for pos in range(min(len(expected), len(actual))):
+        exp = expected[pos] or {}
+        act = actual[pos] or {}
+        if _norm_media_path(exp.get("path")) != _norm_media_path(act.get("path")):
+            drift.append({
+                "code": "media_item_path_mismatch", "index": pos,
+                "message": "第 %d 张素材路径不一致：计划 %s，实际 %s"
+                           % (pos + 1, exp.get("path"), act.get("path")),
+                "expected": exp.get("path"), "actual": act.get("path"),
+            })
+        if str(exp.get("role") or "") != str(act.get("role") or ""):
+            drift.append({
+                "code": "media_item_role_mismatch", "index": pos,
+                "message": "第 %d 张素材 role 不一致：计划 %r，实际 %r"
+                           % (pos + 1, exp.get("role"), act.get("role")),
+                "expected": exp.get("role"), "actual": act.get("role"),
+            })
+    return drift
+
 
 
 def plan_image_media(*, supports_reference_image: bool, image_path=None,
@@ -572,18 +740,10 @@ def filter_frame_paths_by_policy(frame_paths, policy: str | None = None) -> list
     """
     policy = (policy or active_media_policy()).strip().lower()
     entries = []
-    for raw in frame_paths or []:
-        path = str(raw)
-        name = Path(path).name.lower()
-        if "first_frame" in name:
-            role = "first_frame"
-        elif "last_frame" in name:
-            role = "last_frame"
-        elif "keyframe" in name:
-            role = "keyframe"
-        else:
-            role = "reference"
-        entries.append((role, path))
+    for entry in classify_frame_paths(frame_paths):
+        # 没有角色信息的旧命名按 reference 处理（保持 2026-11-18 的旧行为）。
+        role = entry["role"] or "reference"
+        entries.append((role, entry["path"]))
 
     if policy == "first_only":
         keep = {"first_frame"}
@@ -618,6 +778,347 @@ def default_frame_selection(policy: str | None = None) -> set[str]:
     if policy == "auto":
         return {"ff", "lf", "kf"} if auto_consumes_intermediate_frames() else {"ff", "lf"}
     return {"ff", "lf", "kf"} if video_consumes_intermediate_frames() else {"ff", "lf"}
+
+
+# ---------------------------------------------------------------------------
+# 跨镜切点衔接预检（S[i].lf -> S[i+1].ff，2026-12-11）
+# ---------------------------------------------------------------------------
+#: 同场景连续镜头切点检查的字段标签（报告里按这些标签回查具体断链）。
+CUT_CONTINUITY_SCHEMA = "video_cut_continuity.v1"
+
+#: 伤势/污损/穿戴类状态词；只有这些状态才在切点做「不可无依据复原」提示，
+#: 普通姿态词（站立/回头）本就会随动作变化，不做告警。
+_INJURY_STATE_MARKERS = (
+    "伤", "血", "湿", "破", "裂", "痕", "污", "泥", "焦", "肿", "疤",
+    "插", "刺", "绷带", "淤", "折断", "撕裂", "暗红", "发红", "青紫",
+)
+
+#: 时间词 → 归一桶（与 `shared.chapter_continuity._TIME_TOKENS` 同一口径；
+#: 此处只判同一章相邻镜头，不跨章取状态）。
+_CONTINUITY_TIME_TOKENS = (
+    ("凌晨", "凌晨"), ("深夜", "夜"), ("夜色", "夜"), ("夜晚", "夜"),
+    ("正午", "正午"), ("午后", "午后"), ("清晨", "晨"), ("黎明", "晨"),
+    ("黄昏", "昏"), ("傍晚", "昏"), ("白天", "白天"), ("夜", "夜"),
+    ("晨", "晨"), ("昏", "昏"),
+)
+_CONTINUITY_PUNCT_RE = re.compile(r"[\s，。、；：！？,.!?;:·…—\-—]+")
+
+
+def _continuity_text(value) -> str:
+    return str(value or "").strip()
+
+
+def _continuity_norm(value) -> str:
+    return _CONTINUITY_PUNCT_RE.sub("", _continuity_text(value))
+
+
+def _continuity_time_bucket(shot: dict) -> str:
+    """镜头文本里归一后的时刻桶（夜/晨/昏/…）；识别不到返回空串.
+
+    优先读显式时段字段（``time_of_day`` / ``time`` / ``period``），没有再按
+    prompt / 首尾帧描述里的时间词推断。显式字段本身无时间词时原样归一返回，
+    这样「白天 → 正午」这类同字段不同表述也能被切点预检发现。
+    """
+    shot = shot or {}
+    explicit = ""
+    for key in ("time_of_day", "time", "period"):
+        value = _continuity_norm(shot.get(key))
+        if value:
+            explicit = value
+            break
+    text = " ".join(_continuity_text(shot.get(key)) for key in
+                    ("prompt", "lf_desc", "ff_desc", "context_bridge"))
+    if explicit:
+        text = "%s %s" % (explicit, text)
+    best = None
+    for token, bucket in _CONTINUITY_TIME_TOKENS:
+        index = text.find(token)
+        if index >= 0 and (best is None or index < best[0]
+                           or (index == best[0] and len(token) > len(best[1]))):
+            best = (index, token, bucket)
+    if best:
+        return best[2]
+    return explicit
+
+
+def _continuity_scene_key(shot: dict) -> str:
+    """同场景判定键：显式 scene_id > scene > location（归一后比较）."""
+    for key in ("scene_asset_id", "scene_id", "scene", "location"):
+        value = _continuity_norm((shot or {}).get(key))
+        if value:
+            return value
+    return ""
+
+
+def _continuity_shot_id(shot: dict, position: int) -> int | str | None:
+    raw = (shot or {}).get("index", position + 1)
+    if isinstance(raw, bool):
+        return None
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        text = _continuity_text(raw)
+        if text.startswith("shot_") and text[5:].isdigit():
+            return int(text[5:])
+        return text or None
+
+
+def _continuity_scope_ids(only_shot_ids) -> set | None:
+    if only_shot_ids is None:
+        return None
+    out: set = set()
+    for raw in only_shot_ids:
+        if isinstance(raw, bool):
+            continue
+        try:
+            out.add(int(raw))
+        except (TypeError, ValueError):
+            text = _continuity_text(raw)
+            if text:
+                out.add(text)
+    return out
+
+
+def _frame_entries(shot: dict, frame_kind: str, kf_index: int | None = None) -> list[dict]:
+    """取一帧的在场实体条目（on_screen=False 的不参与切点比对）."""
+    try:
+        from shared.frame_spec import get_frame_spec, is_on_screen
+        entries = get_frame_spec(shot, frame_kind, kf_index)
+    except Exception:                                        # noqa: BLE001
+        return []
+    return [entry for entry in entries or []
+            if isinstance(entry, dict) and is_on_screen(entry)]
+
+
+def _frame_contract_declared(shot: dict, frame_kind: str) -> bool:
+    """该帧在 `frame_layouts` 中是否有显式合同（即使是空列表）.
+
+    用于区分「reference 镜没有 lf，退回最后一个 kf」与「lf 明确为空/无人」
+    ——后者不能拿 kf 冒充切点尾态，否则会把显式空帧的断链掩盖掉。
+    """
+    layouts = (shot or {}).get("frame_layouts")
+    if not isinstance(layouts, dict):
+        return False
+    keys = {"last_frame": ("lf", "last_frame"),
+            "first_frame": ("ff", "first_frame")}.get(frame_kind, ())
+    return any(key in layouts for key in keys)
+
+
+def shot_cut_tail_entries(shot: dict) -> list[dict]:
+    """本镜切点尾态：优先 lf；lf 无合约束时退回最后一个关键帧."""
+    entries = _frame_entries(shot, "last_frame")
+    if entries:
+        return entries
+    if _frame_contract_declared(shot, "last_frame"):
+        return []
+    kf_count = len([k for k in (shot.get("keyframes") or []) if isinstance(k, dict)])
+    if kf_count:
+        return _frame_entries(shot, "keyframe", kf_count - 1)
+    return []
+
+
+def shot_cut_head_entries(shot: dict) -> list[dict]:
+    """下一镜切点头态：优先 ff；ff 无合约束时退回第一个关键帧."""
+    entries = _frame_entries(shot, "first_frame")
+    if entries:
+        return entries
+    if _frame_contract_declared(shot, "first_frame"):
+        return []
+    if any(isinstance(k, dict) for k in (shot.get("keyframes") or [])):
+        return _frame_entries(shot, "keyframe", 0)
+    return []
+
+
+def _cut_state(entries: list[dict]) -> dict:
+    """把在场条目汇总成 {names, props: {char: set}, states: {char: list}}.
+
+    同名条目按集合/序列合并（不覆盖前一条目），素材合同允许同一角色出现多条
+    （例如肖像与道具分开描述）时不会漏掉后一条的道具/伤势状态。
+    """
+    names: list[str] = []
+    props: dict[str, set] = {}
+    states: dict[str, list] = {}
+    for entry in entries or []:
+        name = _continuity_text(entry.get("name"))
+        if not name:
+            continue
+        if name not in names:
+            names.append(name)
+        raw_props = entry.get("props")
+        raw_states = entry.get("states")
+        bucket = props.setdefault(name, set())
+        for prop in (raw_props if isinstance(raw_props, list) else []):
+            text = _continuity_text(prop)
+            if text:
+                bucket.add(text)
+        state_bucket = states.setdefault(name, [])
+        for state in (raw_states if isinstance(raw_states, list) else []):
+            text = _continuity_text(state)
+            if text and text not in state_bucket:
+                state_bucket.append(text)
+    return {"names": names, "props": props, "states": states}
+
+
+def _injury_states(values) -> set:
+    return {value for value in values or ()
+            if any(marker in value for marker in _INJURY_STATE_MARKERS)}
+
+
+def _frame_state_reason(frame_state, shots_dir, shot_idx, frame_kind: str) -> dict:
+    """读一帧的 QC 状态（可注入；默认读 sidecar 的 qc_state）."""
+    if callable(frame_state):
+        try:
+            return dict(frame_state(shot_idx, frame_kind) or {})
+        except Exception:                                    # noqa: BLE001
+            return {}
+    if isinstance(frame_state, dict):
+        # 契约之外的便捷注入：``{(shot_idx, "ff"|"lf"): {...}}`` 或
+        # ``{"shot:kind": {...}}``。命中即用；未命中继续读 sidecar（不因
+        # 只注入了一部分镜头就丢掉磁盘上的 QC 证据）。
+        for key in ((shot_idx, frame_kind), "%s:%s" % (shot_idx, frame_kind),
+                    (str(shot_idx), frame_kind)):
+            value = frame_state.get(key)
+            if isinstance(value, dict):
+                return dict(value)
+    if shots_dir is None:
+        return {}
+    from shared.paths import FIRST_FRAME_FILENAME, LAST_FRAME_FILENAME
+    name = {"ff": FIRST_FRAME_FILENAME, "lf": LAST_FRAME_FILENAME}.get(frame_kind)
+    if not name:
+        return {}
+    path = Path(shots_dir) / str(shot_idx) / name
+    if not path.is_file():
+        return {}
+    try:
+        from shared.image_qc import qc_state
+        state = qc_state(path)
+        return dict(state) if isinstance(state, dict) else {}
+    except Exception:                                        # noqa: BLE001
+        return {}
+
+
+def cut_continuity_warnings(script: dict | None, *, shots_dir=None,
+                            only_shot_ids=None, frame_state=None) -> list[dict]:
+    """同场景连续镜头 `S[i].lf -> S[i+1].ff` 的切点衔接告警（纯离线，advisory）.
+
+    自动比较相邻帧合同（`frame_layouts`）与可观察元数据：
+
+    - 出镜角色集合（消失/新增）；
+    - 关键道具归属（消失/换手）；
+    - 伤势/污损状态（不可无依据复原）；
+    - 时段（夜/晨/昏…）与 `color_tone` 跳变；
+    - 切点两帧未闭合的 QC 证据 `compare_input_changed`（只读 sidecar；也可用
+      ``frame_state(idx, kind) -> dict`` 注入，供无落盘的离线预检/测试）。
+
+    只在**同场景**相邻镜头之间告警；不同场景视为转场，不误报。所有条目都是
+    ``severity="advisory"``，不阻断生成。
+
+    Args:
+        script: 已提交脚本（`shots`）。
+        shots_dir: `vimax_working/shots`；给出时读取首/尾帧 sidecar 的 QC 状态。
+        only_shot_ids: 本次运行实际请求的镜头范围；切点任一端在范围内即检查
+            （单镜重抽仍要看它进入/离开的切点）。
+        frame_state: 可选的 QC 状态读取器，签名 ``(shot_idx, "ff"|"lf") -> dict``。
+    """
+    if not isinstance(script, dict):
+        return []
+    shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
+    scope = _continuity_scope_ids(only_shot_ids)
+    warnings: list[dict] = []
+    for position, (prev, nxt) in enumerate(zip(shots, shots[1:])):
+        prev_id = _continuity_shot_id(prev, position)
+        next_id = _continuity_shot_id(nxt, position + 1)
+        if prev_id is None or next_id is None:
+            continue
+        if scope is not None and prev_id not in scope and next_id not in scope:
+            continue
+        scene_key = _continuity_scene_key(prev)
+        if not scene_key or scene_key != _continuity_scene_key(nxt):
+            continue
+        scene = _continuity_text(prev.get("scene") or prev.get("location"))
+
+        def _add(code: str, message: str, **fields) -> None:
+            warnings.append({
+                "schema": CUT_CONTINUITY_SCHEMA,
+                "code": code,
+                "severity": "advisory",
+                "prev_shot": prev_id,
+                "next_shot": next_id,
+                "scene": scene,
+                "message": message,
+                **fields,
+            })
+
+        before = _cut_state(shot_cut_tail_entries(prev))
+        after = _cut_state(shot_cut_head_entries(nxt))
+        before_names, after_names = set(before["names"]), set(after["names"])
+        for name in sorted(before_names - after_names):
+            _add("cut_character_missing",
+                 "切点角色断链：镜%s尾帧在场角色「%s」在镜%s首帧消失"
+                 % (prev_id, name, next_id), character=name)
+        for name in sorted(after_names - before_names):
+            _add("cut_character_added",
+                 "切点角色变化：镜%s首帧新增角色「%s」，请确认是入场而非误换人"
+                 % (next_id, name), character=name)
+
+        shared_names = sorted(before_names & after_names)
+        for name in shared_names:
+            missing_props = sorted(before["props"].get(name, set())
+                                   - after["props"].get(name, set()))
+            for prop in missing_props:
+                _add("cut_prop_missing",
+                     "切点道具断链：角色「%s」在镜%s尾帧持有/使用「%s」，镜%s首帧却不在其手中"
+                     % (name, prev_id, prop, next_id), character=name, prop=prop)
+        owners_before: dict[str, set] = {}
+        owners_after: dict[str, set] = {}
+        for name, props in before["props"].items():
+            for prop in props:
+                owners_before.setdefault(prop, set()).add(name)
+        for name, props in after["props"].items():
+            for prop in props:
+                owners_after.setdefault(prop, set()).add(name)
+        for prop in sorted(set(owners_before) & set(owners_after)):
+            if not (owners_before[prop] & owners_after[prop]):
+                _add("cut_prop_owner_changed",
+                     "切点道具归属改变：「%s」在镜%s属于 %s，镜%s却属于 %s"
+                     % (prop, prev_id, "、".join(sorted(owners_before[prop])),
+                        next_id, "、".join(sorted(owners_after[prop]))),
+                     prop=prop, previous_owner=sorted(owners_before[prop]),
+                     current_owner=sorted(owners_after[prop]))
+
+        for name in shared_names:
+            lost = sorted(_injury_states(before["states"].get(name, []))
+                          - _injury_states(after["states"].get(name, [])))
+            for state in lost:
+                _add("cut_injury_state_missing",
+                     "切点状态断链：角色「%s」在镜%s尾帧的伤势/污损状态「%s」在镜%s首帧无依据复原"
+                     % (name, prev_id, state, next_id), character=name, state=state)
+
+        prev_time = _continuity_time_bucket(prev)
+        next_time = _continuity_time_bucket(nxt)
+        if prev_time and next_time and prev_time != next_time:
+            _add("cut_time_of_day_jump",
+                 "切点时段跳变：镜%s=%s，镜%s=%s" % (prev_id, prev_time, next_id, next_time),
+                 previous=prev_time, current=next_time)
+
+        prev_tone = _continuity_text(prev.get("color_tone"))
+        next_tone = _continuity_text(nxt.get("color_tone"))
+        if prev_tone and next_tone and _continuity_norm(prev_tone) != _continuity_norm(next_tone):
+            _add("cut_color_tone_jump",
+                 "切点色调跳变：镜%s=%s，镜%s=%s" % (prev_id, prev_tone, next_id, next_tone),
+                 previous=prev_tone, current=next_tone)
+
+        for shot_id, kind in ((prev_id, "lf"), (next_id, "ff")):
+            state = _frame_state_reason(frame_state, shots_dir, shot_id, kind)
+            reason = _continuity_text(state.get("reason"))
+            if reason.strip().lower() == "compare_input_changed":
+                _add("cut_frame_state_unclosed",
+                     "切点帧 QC 证据未闭合：镜%s 的 %s 存在 compare_input_changed"
+                     "（对比输入已变，旧 QC 结论不可继续作为衔接依据）"
+                     % (shot_id, "尾帧" if kind == "lf" else "首帧"),
+                     frame_shot=shot_id, frame_kind=kind, reason=reason)
+    return warnings
+
 
 
 # ---------------------------------------------------------------------------

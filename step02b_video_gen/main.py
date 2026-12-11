@@ -106,6 +106,104 @@ def _collect_frame_paths(idx: int, frames_dir: Path, policy: str) -> list[str]:
     return paths
 
 
+def _planned_keyframe_count(frame_paths) -> int:
+    """本镜请求计划里的中间关键帧张数（first_last/first_only 恒为 0）."""
+    from shared.video_media_plan import classify_frame_paths
+    return sum(1 for entry in classify_frame_paths(frame_paths)
+               if entry.get("role") == "keyframe")
+
+
+def _policy_uses_reference_media(policy: str | None, reference_mode: str | None) -> bool:
+    """该逐镜策略在 image 通道下是否实际按 reference（参考图）模式生成视频."""
+    if (reference_mode or "").strip().lower() != "image":
+        return False
+    try:
+        from shared.video_media_plan import kf_consumption_enabled
+        return bool(kf_consumption_enabled(policy))
+    except Exception:                                        # noqa: BLE001
+        return str(policy or "").strip().lower() == "reference"
+
+
+def _frozen_media_mode(shot_dir: Path) -> str:
+    """从本镜冻结快照读取实际素材模式（无快照/不可读返回空串）."""
+    snapshot = read_frozen_snapshot(Path(shot_dir))
+    if not isinstance(snapshot, dict) or snapshot.get("_unparsable"):
+        return ""
+    selection = snapshot.get("media_selection")
+    if isinstance(selection, dict) and selection.get("mode"):
+        return str(selection.get("mode") or "").strip().lower()
+    return str(snapshot.get("media_mode") or "").strip().lower()
+
+
+def _annotate_video_acceptance(report: dict, script: dict, work_dir: Path, *,
+                               only_indices=None, qa_report: dict | None = None,
+                               policy_source: str | None = None) -> dict:
+    """Step02b 验收清单：标注 reference 模式视频 + 跨镜切点衔接告警（P0 离线）.
+
+    `reference` 模式没有可对齐的首/尾帧，切点是否可直拼必须人工复核；这里对
+    「实际经 reference 生成」的镜头逐条写 `requires_cut_splice_review: true`。
+    素材模式优先取冻结快照（实际下发事实），无快照才按逐镜策略推断。
+    """
+    if not isinstance(report, dict):
+        return report
+    from shared.video_media_plan import cut_continuity_warnings, resolve_shot_media_policy
+
+    shots_dir = Path(work_dir) / "shots"
+    only = None
+    if only_indices is not None:
+        try:
+            only = {int(i) for i in only_indices}
+        except (TypeError, ValueError):
+            only = None
+    mode = os.getenv("VIDEO_REFERENCE_MODE", "").strip().lower()
+    outputs = report.get("outputs")
+    if not isinstance(outputs, dict):
+        outputs = {}
+    flagged: list[int] = []
+    units = ([script["hook"]] if isinstance(script.get("hook"), dict) else [])
+    units.extend(script.get("shots") or [])
+    for shot in units:
+        if not isinstance(shot, dict) or shot.get("index") is None:
+            continue
+        try:
+            idx = int(shot.get("index"))
+        except (TypeError, ValueError):
+            continue
+        if only is not None and idx not in only:
+            continue
+        entry = outputs.get(str(idx))
+        if entry is None:
+            entry = outputs.get(idx)
+        if not isinstance(entry, dict):
+            # 没有产物的镜头由 `missing` 记录，不属于「已生成的 reference 视频」。
+            continue
+        used_reference = _frozen_media_mode(shots_dir / str(idx)) == "reference"
+        if not used_reference:
+            try:
+                policy = resolve_shot_media_policy(
+                    idx, qa_report=qa_report, policy_source=policy_source)
+            except Exception:                                # noqa: BLE001
+                policy = ""
+            used_reference = _policy_uses_reference_media(policy, mode)
+        if not used_reference:
+            entry.pop("requires_cut_splice_review", None)
+            continue
+        flagged.append(idx)
+        entry["requires_cut_splice_review"] = True
+    report["outputs"] = outputs
+    report["requires_cut_splice_review"] = bool(flagged)
+    report["requires_cut_splice_review_shots"] = sorted(flagged)
+    try:
+        report["cut_continuity_warnings"] = cut_continuity_warnings(
+            script, shots_dir=shots_dir, only_shot_ids=only_indices)
+        report.pop("cut_continuity_error", None)
+    except Exception as exc:                                # noqa: BLE001
+        report["cut_continuity_warnings"] = []
+        report["cut_continuity_error"] = str(exc)[:300]
+    return report
+
+
+
 def _load_optional_step02a_qa_report(anchor: Path) -> dict | None:
     """Best-effort 加载同章 step02a_quality.json；缺失或不可读返回 None."""
     candidates: list[Path] = [
@@ -887,6 +985,13 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
             "mode": mode,
             "media_policy": _shot_policy,
             "media_policy_source": _shot_policy_source,
+            # 本镜请求实际计划下发的中间关键帧张数（首尾帧镜头恒为 0；参考图
+            # 镜头为实际 kf 张数）。plan-only 消费方据此核对「只计划目标镜的 3 张」。
+            "keyframes": 0,
+            # reference 模式没有首/尾帧可对齐，切点必须人工复核（P0 验收清单）。
+            # 初始按逐镜策略预判；请求真正组装后以 frozen.media_mode 的实际素材
+            # 模式覆盖（auto 未落到 reference 时不能误标）。
+            "requires_cut_splice_review": _policy_uses_reference_media(_shot_policy, mode),
             "generations": 0,
             # 契约：request 键**始终存在**。只有走到下方冻结请求组装完成的分支才覆盖
             # 为 frozen.to_dict()；提前 blocked/pending 的 entry 显式为 None，消费方
@@ -953,6 +1058,7 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
                               "needed_change": "先跑 step02a_frame_gen 补齐所需帧"})
                 entries.append(entry)
                 continue
+            entry["keyframes"] = _planned_keyframe_count(frame_paths)
             # M4：first/last-frame hash + difference precheck（纯本地，零网络）。
             # 只在策略**同时要求** ff/lf 时做 pair 预检；first_only/reference
             # 没有尾帧，不能按「缺尾帧」误判 blocked。
@@ -1082,6 +1188,12 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
             "semantic_preflight": "unverified",
             "generations": 0 if problems else 1,
         })
+        # 以实际冻结请求的素材模式为准：`auto` 可能在无 kf / 模型不支持时落到
+        # first_last，此时不应要求切点人工复核。
+        if str(getattr(frozen, "media_mode", "") or "").strip().lower() == "reference":
+            entry["requires_cut_splice_review"] = True
+        elif _prepared_status == "prepared":
+            entry["requires_cut_splice_review"] = False
         entries.append(entry)
     ready = [e for e in entries if e.get("verdict") == "ready"]
     blocked = [e for e in entries if e.get("verdict") == "blocked"]
@@ -1119,12 +1231,31 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
         import warnings as _warnings
         _warnings.warn(_stale_handoff["message"], UserWarning, stacklevel=2)
         _plan_warnings.append(_stale_handoff)
+    # P0（2026-12-11）：同场景连续镜头的切点衔接预检——纯离线、只读 sidecar。
+    from shared.video_media_plan import cut_continuity_warnings as _cut_warnings_fn
+    _cut_error = None
+    try:
+        _cut_warnings = _cut_warnings_fn(
+            script, shots_dir=Path(shots_dir), only_shot_ids=only_indices)
+    except Exception as _cut_exc:                            # noqa: BLE001
+        _cut_warnings = []
+        _cut_error = str(_cut_exc)[:300]
+        _plan_warnings.append({
+            "code": "cut_continuity_precheck_failed",
+            "message": "跨镜切点预检失败（不阻断规划）: %s" % _cut_error,
+        })
     plan_out = {"schema_version": "video_reroll_plan.v1", "chapter": chapter, "provider": provider,
                 "model_id": resolved_model,
                 "shots": entries, "ready": len(ready), "blocked": len(blocked),
                 "pending": len(pending),
                 "audio_audit": _audio_summary,
                 "speech_execution": _speech_summary,
+                "keyframes": sum(int(e.get("keyframes") or 0) for e in entries),
+                "requires_cut_splice_review_shots": sorted(
+                    int(e["shot_index"]) for e in entries
+                    if e.get("requires_cut_splice_review") and e.get("shot_index") is not None),
+                "cut_continuity_warnings": _cut_warnings,
+                "cut_continuity_error": _cut_error,
                 "estimated_generations": sum(int(e.get("generations") or 0) for e in entries),
                 "network_calls": 0}
     if _plan_warnings:
@@ -1200,6 +1331,11 @@ def _plan_only(options, script: dict, shots_dir: Path, chapter: int,
         payload = {"plan": str(path), "ready": plan["ready"], "blocked": plan["blocked"],
                    "frame_precheck_ledger": str(ledger),
                    "estimated_generations": plan["estimated_generations"],
+                   "keyframes": plan.get("keyframes", 0),
+                   "requires_cut_splice_review_shots":
+                       plan.get("requires_cut_splice_review_shots") or [],
+                   "cut_continuity_warnings": plan.get("cut_continuity_warnings") or [],
+                   "cut_continuity_error": plan.get("cut_continuity_error"),
                    # S04：发声预检摘要（reject 已在逐镜 blocked 中；advisory 只记录）
                    "speech_execution": plan.get("speech_execution"),
                    "production_unchanged": not any(changes.values()),
@@ -1741,6 +1877,23 @@ def main(options=None, ctx=None):
             script, work_dir, only_indices=only_indices,
             failed_count=failed, quota_tripped=_quota_tripped,
         )
+        # P0（2026-12-11）：验收清单显式标注 reference 模式视频的切点人工复核要求，
+        # 并附同场景切点衔接告警。报告由 write_video_product_quality 落盘后按同一
+        # 事实补写；注解失败只告警，不把已通过的产物验收伪造成失败。
+        try:
+            _annotated = _annotate_video_acceptance(
+                _pq, script, work_dir, only_indices=only_indices,
+                qa_report=_qa_report, policy_source=_policy_source)
+            from shared.json_io import atomic_dump_json as _atomic_dump
+            _atomic_dump(chapter_dir() / "step02b_quality.json", _annotated,
+                         ensure_ascii=False, indent=2)
+            _pq = _annotated
+            logger.info(
+                "[VIDEO-PRODUCT] requires_cut_splice_review=%s cut_warnings=%d"
+                % (_pq.get("requires_cut_splice_review_shots"),
+                   len(_pq.get("cut_continuity_warnings") or [])))
+        except Exception as _cut_err:                        # noqa: BLE001
+            logger.warn(f"[VIDEO-PRODUCT] 切点复核标注失败（不影响验收结论）: {_cut_err}")
         logger.info(f"[VIDEO-PRODUCT] status={_pq.get('status')} missing={len(_pq.get('missing') or [])}")
     except Exception as _pq_err:
         logger.error(f"[VIDEO-PRODUCT] product acceptance failed: {_pq_err}")

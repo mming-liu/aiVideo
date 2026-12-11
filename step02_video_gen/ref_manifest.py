@@ -35,12 +35,14 @@ ROLE_FIRST_FRAME = "first_frame"
 ROLE_LAST_FRAME = "last_frame"
 ROLE_KEYFRAME = "keyframe"
 ROLE_REFERENCE = "reference"
+ROLE_REFERENCE_IMAGE = "reference_image"
 
 _ROLE_LABEL = {
     ROLE_FIRST_FRAME: "本镜首帧（起始构图）",
     ROLE_LAST_FRAME: "本镜尾帧（终态）",
     ROLE_KEYFRAME: "过程关键帧（中间时刻）",
     ROLE_REFERENCE: "参考素材（角色/场景外观）",
+    ROLE_REFERENCE_IMAGE: "参考图（角色/场景/道具以它为准）",
 }
 
 #: 「不出图、只为身份」的通用兜底——不编造具体角色名。
@@ -77,12 +79,15 @@ def _identity_of(path: str, role: str, *, index: int, registry_index: dict[str, 
     name = Path(str(path)).name
     norm = _norm(path)
     ff, lf = _frame_paths(index)
-    if role == ROLE_FIRST_FRAME or (ff and norm == ff):
-        return _ROLE_LABEL[ROLE_FIRST_FRAME]
-    if role == ROLE_LAST_FRAME or (lf and norm == lf):
-        return _ROLE_LABEL[ROLE_LAST_FRAME]
-    if role == ROLE_KEYFRAME or name.startswith("keyframe"):
-        return _ROLE_LABEL[ROLE_KEYFRAME]
+    # 最终 role 是 reference/reference_image 时，路径即使命中生产首/尾帧/关键帧
+    # 文件名也不能改写成时间语义——provider 收到的是「按图参考」而非首尾帧约束。
+    if role not in (ROLE_REFERENCE, ROLE_REFERENCE_IMAGE):
+        if role == ROLE_FIRST_FRAME or (ff and norm == ff):
+            return _ROLE_LABEL[ROLE_FIRST_FRAME]
+        if role == ROLE_LAST_FRAME or (lf and norm == lf):
+            return _ROLE_LABEL[ROLE_LAST_FRAME]
+        if role == ROLE_KEYFRAME or name.startswith("keyframe"):
+            return _ROLE_LABEL[ROLE_KEYFRAME]
     ident = registry_index.get(norm)
     if ident:
         return "角色%s外观" % ident
@@ -101,6 +106,7 @@ def collect_manifest(*, shot: dict, image_path: str | None = None,
                      last_frame_image_path: str | None = None,
                      extra_keyframe_paths: list | None = None,
                      reference_paths: list | None = None,
+                     media_items: list | None = None,
                      registry: dict | None = None, characters: list | None = None
                      ) -> list[dict]:
     """按**实际下发顺序**枚举参考素材及其身份.
@@ -108,6 +114,10 @@ def collect_manifest(*, shot: dict, image_path: str | None = None,
     顺序与 provider 收到的素材顺序一致（``step02_video_gen.request_plan.
     collect_references`` 同一套字段），因此 ``k`` 直接就是「参考图k」。
     只为图片建条目；视频参考（``reference_video``）不占图片编号，单独标注。
+
+    ``media_items`` 给定时以它为准（``plan_image_media`` 的最终 ``items``，
+    保留 path/role/顺序）：此时不再按 first/last/kf/reference 字段二次拼表，
+    避免「计划把 3 张 kf 定为 reference_image，绑定段却写成过程关键帧」。
     """
     try:
         from _video_gen.media_io import media_kind as _media_kind
@@ -137,6 +147,13 @@ def collect_manifest(*, shot: dict, image_path: str | None = None,
                                       registry_index=reg_index)
                          if kind == "image" else "视频参考（运镜/动作/光影）"),
         })
+
+    if media_items is not None:
+        for item in media_items:
+            if not isinstance(item, dict):
+                continue
+            _add(str(item.get("role") or ""), item.get("path"))
+        return items
 
     _add(ROLE_FIRST_FRAME, image_path)
     _add(ROLE_LAST_FRAME, last_frame_image_path)

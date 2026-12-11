@@ -449,7 +449,24 @@ class AgentPlanVideoService(VideoGenerationService):
             _b = plan["blocked"]
             raise VideoCapabilityError(_b["code"], _b["message"],
                                        field_path=_b["field_path"])
-        for item in plan["items"]:
+        # 2026-12-11：与 volcengine 同一合同——严格按 media_selection.items
+        # 的 path/role/顺序下发；任何偏差 fail-closed，不静默改图。
+        from shared.video_media_plan import media_item_drift, media_selection_items
+        try:
+            _selected_items = media_selection_items(getattr(req, "media_selection", None))
+        except ValueError as _ms_exc:
+            raise VideoCapabilityError(
+                "invalid_media_selection", str(_ms_exc),
+                field_path="media_selection") from None
+        if _selected_items is not None:
+            _drift = media_item_drift(_selected_items, plan["items"])
+            if _drift:
+                raise VideoCapabilityError(
+                    "media_selection_mismatch",
+                    "provider 素材计划与 media_selection.items 不一致："
+                    + "；".join(str(d.get("message")) for d in _drift[:3]),
+                    field_path="media_selection")
+        for item in (_selected_items if _selected_items is not None else plan["items"]):
             _image(item["path"], item["role"])
         modifications.extend(plan["modifications"])
         if plan["dropped"]:
