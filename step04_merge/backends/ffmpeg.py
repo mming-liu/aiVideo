@@ -433,8 +433,14 @@ def compile_graph(timeline: MergeTimeline, settings: EncodeSettings, *,
         parts.append(f"{chain}[nv{position}]")
 
         if clip.has_audio:
+            # S05/M1：原声链与 TTS 链同语义 apad——源容器音频受编码包量化影响
+            # 逐镜普遍比声明时长短几毫秒（实测 6s 片段 5.990s），多镜拼接累计
+            # 会越过终检 100ms 音画容差（23 镜实测 106.7ms）。段内补齐到本镜
+            # 声明时长（尾部静音），拼接后总长与视频时间线精确一致；真实人声
+            # 截断仍由发声窗口/audio_fit 硬门把守，不在此处掩盖。
             audio_chain = (
                 f"[{in_index}:a]atrim=duration={duration:.6f},asetpts=PTS-STARTPTS,"
+                f"apad=whole_dur={duration:.6f},"
                 f"aformat=sample_fmts=fltp:channel_layouts=stereo,aresample={AUDIO_SAMPLE_RATE}"
             )
         else:

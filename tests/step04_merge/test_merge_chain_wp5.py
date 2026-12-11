@@ -61,7 +61,7 @@ def _tts(path: Path, seconds: float) -> None:
     subprocess.run(
         [FFMPEG, "-y", "-v", "error", "-f", "lavfi",
          "-i", "sine=frequency=440:sample_rate=24000:d=%.3f" % seconds,
-         "-c:a", "libmp3lame", "-b:a", "64k", str(path)],
+         "-c:a", "libmp3lame", "-b:a", "128k", str(path)],
         check=True)
 
 
@@ -191,8 +191,16 @@ def test_step04_merge_produces_final_mp4(tmp_path, monkeypatch):
         if not text:
             continue
         audio = paths.audio_file(shot["index"])
-        # 消费侧要求 >10240 字节，64kbps 下约需 1.3s；取 2.0s 且不超过本镜可用时长
-        _tts(audio, min(2.0, max(1.5, float(shot["duration_sec"]) - 0.5)))
+        # 消费侧要求 >10240 字节；128k 码率下 1.3s 约 21KB，全时长段都达标。
+        audio_sec = min(2.0, max(1.5, float(shot["duration_sec"]) - 0.5))
+        # S05 语音窗口是硬边界（audio_fit 按窗口拒收超窗音频）：真实 TTS 时长由
+        # 文本估时决定（窗口本就按估时留量），桩必须同样把音频压进声明的
+        # 对白发声窗口内，否则桩比真实合成更「长」会造成假阳性阻断。
+        _wins = ((shot.get("speech") or {}).get("windows") or [])
+        if _wins:
+            _span = float(_wins[0]["end_sec"]) - float(_wins[0]["start_sec"])
+            audio_sec = min(audio_sec, max(0.8, _span))
+        _tts(audio, audio_sec)
         _voice(audio, text, "stub-voice")
         dialogue_shots.append(shot["index"])
     # 内容无关性（2026-12-10 复核）：正式稿随轮次合法演进，对白镜头分布不是常量
