@@ -25,6 +25,20 @@ frame_assets 的 ff/lf/kfs 分别登记各帧实拍到的空间实例 id，空�
 声明具体事件与终态，不能省略一条布局记录就视为释放；仍是手持的道具不能停在持有人已离开的区域。
 同一载具的承载面、船头/中舱/尾部或座舱分区须跨镜一致；镜头局部裁切时不要为省事把必要反应角色
 排出画面，动作受影响的角色可只见局部或由紧邻反应镜承载。没有证据不编造事件。
+**仅写根级 spatial_contract 不算完成**：重复出现的载具在每个相关镜头都要有下列镜级字段，
+和 frame_layouts 并列，不写进 prompt 字符串。以下是假设只有一个关键帧、仅尾帧放下物件的结构示例；
+请换成实际的镜号、空间/区域 id、持有人和动作，不能照抄示例事实：
+{"spatial_continuity":{"mode":"continuous","prev_shot":1},
+ "frame_coverage":{"ff":{"coverage":"partial","space_id":"v1","included_regions":["a"]},
+                   "lf":{"coverage":"partial","space_id":"v1","included_regions":["a"]},
+                   "kfs":[{"coverage":"partial","space_id":"v1","included_regions":["a"]}]},
+ "frame_assets":{"ff":["v1"],"lf":["v1"],"kfs":[["v1"]]},
+ "frame_prop_states":{"ff":[{"id":"p1","state":"held","holder":"甲","space_id":"v1","region_id":"a"}],
+                      "lf":[{"id":"p1","state":"placed","space_id":"v1","region_id":"a","event":"甲将它放在原位"}],
+                      "kfs":[[{"id":"p1","state":"held","holder":"甲","space_id":"v1","region_id":"a"}]]},
+ "spatial_transitions":[]}
+交稿前逐镜逐帧核对：三个分帧字段的 ff、lf、kfs 均在；三个 kfs 都与 keyframes 等长、同序；
+不是把全镜压成一份清单。没有空间转移可写 spatial_transitions=[]；有则按实写人物、from/to、start/end 与 event。
 """.strip()
 
 _STANDING = re.compile(r"站起|站立|直起身")
