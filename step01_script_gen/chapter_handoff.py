@@ -8,7 +8,7 @@
     （刺入心口、遇刺身亡、咽气、毙命…），或章纲显式 `fatal_victims`/`fatal_victim`
     标注；后续镜写明复活/重生则不予判定。`persistent_states`/`carried_props` 取自
     该角色最后一次出现的帧。
-  - `lost_props`：全章出现过、正文中被写成「落水/脱手/掉落…」、且章末 lf 不再持有的道具。
+  - `lost_props`：v1 结构化账本中最后仍为遗失的道具；旧稿才从正文与布局取证。
   - `scene_tail`：章末镜头的地点与在场角色。
 
 入场校验（`check_entry`，第 N+1 章）：
@@ -53,6 +53,10 @@ _INJURY_SITE_RE = re.compile(_INJURY_SITE)
 _INJURY_RESET_RE = re.compile(
     rf"(?P<site>{_INJURY_SITE})(?:上)?(?:仍|依旧|完全)?"
     r"(?:完好(?:无伤)?|没有(?:任何)?伤(?:口|痕)?|毫无伤(?:口|痕)?|无伤(?:口|痕)?)"
+)
+_INJURY_HEALED_RE = re.compile(
+    rf"(?P<site>{_INJURY_SITE})(?:上|的)?(?:旧伤|伤口|伤势)?"
+    r"(?:已经|已|完全|彻底)?(?:痊愈|愈合|康复)(?!中|过程|了一半)"
 )
 _ENTRY_ELAPSED_RE = re.compile(r"(?:数|几|[一二三四五六七八九十百]+|\d+)(?:天|日|周|个月|年)(?:之)?后")
 
@@ -542,20 +546,138 @@ def _persistent_source(obs: dict, leaf: str) -> str:
     return "%s.%s[%d].%s" % (root, obs["frame"], obs["index"], leaf)
 
 
-def extract_persistent_states(script: dict) -> dict:
+def _tail_chain(shots: list) -> set[int]:
+    """Only the final shot and its explicit predecessor chain can carry a held prop out."""
+    by_id = {shot.get("index"): pos for pos, shot in enumerate(shots)
+             if type(shot.get("index")) is int}
+    pos = len(shots) - 1
+    chain = set()
+    while pos >= 0:
+        chain.add(pos)
+        edge = shots[pos].get("spatial_continuity")
+        if not isinstance(edge, dict) or edge.get("mode") != "continuous":
+            break
+        prev = edge.get("prev_shot")
+        previous = by_id.get(prev, -1) if type(prev) is int else -1
+        if previous >= pos:
+            break
+        pos = previous
+    return chain
+
+
+def _typed_prop_handoff(script: dict, shots: list) -> "dict | None":
+    """Project authored prop state (not last visual mention), across scene resets.
+
+    Loss is global for the same prop ID; an earlier scene's held artifact does
+    not, by itself, establish possession when the chapter ends somewhere else.
+    """
+    from shared.spatial_contract import is_v1
+    from step01_script_gen.constraints.world_state import PROP_STATES
+
+    if not is_v1(script):
+        return None
+    ledger_present = False
+    last: dict = {}
+    transfers: list = []
+    for pos, shot in enumerate(shots):
+        buckets = shot.get("frame_prop_states")
+        if not isinstance(buckets, dict):
+            continue
+        kfs = buckets.get("kfs")
+        ordered = [("ff", buckets.get("ff"))]
+        if isinstance(kfs, list):
+            ordered.extend((f"kf{i}", rows) for i, rows in enumerate(kfs))
+        ordered.append(("lf", buckets.get("lf")))
+        for frame, rows in ordered:
+            if not isinstance(rows, list):
+                continue
+            ledger_present = True
+            current: dict = {}
+            for index, row in enumerate(rows):
+                if not isinstance(row, dict):
+                    continue
+                prop, state = row.get("id"), row.get("state")
+                if (not isinstance(prop, str) or not prop.strip()
+                        or not isinstance(state, str) or state not in PROP_STATES):
+                    continue
+                prop = prop.strip()
+                holder = row.get("holder")
+                owner = holder.strip() if state == "held" and isinstance(holder, str) else ""
+                leaf = f"kfs[{frame[2:]}]" if frame.startswith("kf") else frame
+                observation = (state, owner, bool(str(row.get("event") or "").strip()))
+                item = {"prop": prop, "owner": owner, "shot": shot.get("index", pos + 1),
+                        "frame": frame, "source": f"frame_prop_states.{leaf}[{index}]"}
+                if prop not in current:
+                    current[prop] = (observation, item)
+                elif current[prop][0][:2] != observation[:2]:
+                    # Conflicting simultaneous ownership must never become a
+                    # transfer or a fabricated winner based on array order.
+                    current[prop] = (("", "", False), {**item, "owner": ""})
+            for prop, ((state, owner, has_event), item) in current.items():
+                previous_state, previous_owner, _, _ = last.get(prop, ("", "", -1, {}))
+                if previous_state == "lost" and state != "lost" and not has_event:
+                    continue
+                if previous_state == state == "held" and previous_owner and owner and previous_owner != owner:
+                    transfers.append({"prop": prop, "from": previous_owner, "to": owner,
+                                      **{k: item[k] for k in ("shot", "frame", "source")}})
+                last[prop] = (state, owner, pos, item)
+    if not ledger_present:
+        return None
+    tail = _tail_chain(shots)
+    owners = [item for state, owner, pos, item in last.values()
+              if state == "held" and owner and pos in tail]
+    return {
+        "lost": sorted(prop for prop, row in last.items() if row[0] == "lost"),
+        "owners": sorted(owners, key=lambda item: item["prop"]),
+        "transfers": transfers,
+    }
+
+
+def _latest_injury_rows(observations: list) -> list:
+    """A generic or covered pose is not positive evidence that an injury healed."""
+    latest: dict = {}
+    for obs in observations:
+        entry = obs["entry"]
+        name = str(entry.get("name") or "").strip()
+        states = entry.get("states")
+        if not name or entry.get("on_screen") is False or not isinstance(states, list):
+            continue
+        hits = []
+        healed = set()
+        for state in states:
+            if not isinstance(state, str):
+                continue
+            recoveries = [match for pattern in (_INJURY_RESET_RE, _INJURY_HEALED_RE)
+                          for match in pattern.finditer(state) if not _negated_at(state, match.start())]
+            if recoveries:
+                healed.update(m.group("site") for m in recoveries)
+            elif _affirmed(state, INJURY_STATE_MARKERS):
+                hits.append(state.strip())
+        if healed and name in latest:
+            sites = _injury_sites(latest[name]["states"])
+            if sites and sites <= _injury_sites(healed):
+                latest.pop(name)
+        if hits:
+            latest[name] = {"character": name, "states": hits, "shot": obs["shot"],
+                            "frame": obs["frame"], "source": _persistent_source(obs, "states")}
+    return [latest[name] for name in sorted(latest)]
+
+
+def extract_persistent_states(script: dict, *, _typed_props: dict | None = None) -> dict:
     """从脚本的**结构化字段**确定性抽取跨集持久状态（纯函数，不写盘、不猜）.
 
     来源与取舍（无字段时返回空列表并把缺失写入 `missing_source`，绝不从散文猜）：
-      · `injuries` ← 每个角色**章内最后一次在场**的帧条目 `states`，只取命中通用伤势
-        语义标记的状态（来源是结构化 states，不匹配作品词表）；
+      · `injuries` ← 每个角色最后一次**有明确伤势**的可见帧条目 `states`；
+        后续通用或遮盖姿态不重置伤势（来源是结构化 states，不匹配作品词表）；
       · `vehicles` ← 帧条目 `support` 的 `kind`/`surface`（承载面 = 载具位置）与
         `spatial_transitions`（去向）；另从 `scene_objects[*].category` 登记载具。
         载具类别只按通用类别标记判断，不按作品命名；
-      · `prop_owners` ← 逐帧条目的 `props` 持有关系：最后持有者 + 持有者变化（转移）。
+      · `prop_owners` ← v1 `frame_prop_states` 的持有关系；旧稿无有效账本时才读布局 `props`。
     角色最后观测口径与 `export_handoff` 的 characters 一致（`on_screen=False` 不算在场）。
     """
     shots = _shots(script)
     observations = _persistent_observations(shots)
+    typed_props = _typed_props if _typed_props is not None else _typed_prop_handoff(script, shots)
     scene_objects = script.get("scene_objects") if isinstance(script.get("scene_objects"), dict) else {}
     has_frame_layouts = any(isinstance(s.get("frame_layouts"), dict) for s in shots)
     has_char_layout = any(isinstance(s.get("char_layout"), list) and s.get("char_layout")
@@ -566,7 +688,8 @@ def extract_persistent_states(script: dict) -> dict:
             for obs in observations)
         or any(isinstance(obs["entry"].get("surface"), str) and obs["entry"].get("surface").strip()
                for obs in observations))
-    has_props = (any(isinstance(obs["entry"].get("props"), list) for obs in observations)
+    has_props = (typed_props is not None
+                 or any(isinstance(obs["entry"].get("props"), list) for obs in observations)
                  or isinstance(script.get("props"), list))
     has_transitions = any(obs["transitions"] for obs in observations)
     registered_vehicles = []
@@ -599,19 +722,7 @@ def extract_persistent_states(script: dict) -> dict:
             holder_transitions[holder] = {key: tr.get(key) for key in
                                           ("name", "event", "from", "to", "start", "end")}
 
-    injuries = []
-    for name in sorted(last_seen):
-        obs = last_seen[name]
-        states = [str(s).strip() for s in (obs["entry"].get("states") or []) if str(s).strip()]
-        hits = [state for state in states if _affirmed(state, INJURY_STATE_MARKERS)]
-        if hits:
-            injuries.append({
-                "character": name,
-                "states": hits,
-                "shot": obs["shot"],
-                "frame": obs["frame"],
-                "source": _persistent_source(obs, "states"),
-            })
+    injuries = _latest_injury_rows(observations)
 
     vehicles = []
     for name in sorted(last_seen):
@@ -653,30 +764,34 @@ def extract_persistent_states(script: dict) -> dict:
 
     owners: dict = {}
     transfers = []
-    for obs in observations:
-        holder = str(obs["entry"].get("name") or "").strip()
-        props = obs["entry"].get("props")
-        if not holder or not isinstance(props, list):
-            continue
-        for prop_raw in props:
-            prop = str(prop_raw).strip()
-            if not prop:
+    if typed_props is not None:
+        owners = {row["prop"]: row for row in typed_props["owners"]}
+        transfers = typed_props["transfers"]
+    else:
+        for obs in observations:
+            holder = str(obs["entry"].get("name") or "").strip()
+            props = obs["entry"].get("props")
+            if not holder or not isinstance(props, list):
                 continue
-            current = {
-                "prop": prop, "owner": holder, "shot": obs["shot"],
-                "frame": obs["frame"], "source": _persistent_source(obs, "props"),
-            }
-            previous = owners.get(prop)
-            if previous is None:
+            for prop_raw in props:
+                prop = str(prop_raw).strip()
+                if not prop:
+                    continue
+                current = {
+                    "prop": prop, "owner": holder, "shot": obs["shot"],
+                    "frame": obs["frame"], "source": _persistent_source(obs, "props"),
+                }
+                previous = owners.get(prop)
+                if previous is None:
+                    owners[prop] = current
+                    continue
+                if previous["owner"] != holder:
+                    transfers.append({
+                        "prop": prop, "from": previous["owner"], "to": holder,
+                        "shot": obs["shot"], "frame": obs["frame"],
+                        "source": _persistent_source(obs, "props"),
+                    })
                 owners[prop] = current
-                continue
-            if previous["owner"] != holder:
-                transfers.append({
-                    "prop": prop, "from": previous["owner"], "to": holder,
-                    "shot": obs["shot"], "frame": obs["frame"],
-                    "source": _persistent_source(obs, "props"),
-                })
-            owners[prop] = current
 
     missing_source = []
     if not has_frame_layouts and not has_char_layout:
@@ -704,6 +819,7 @@ def extract_persistent_states(script: dict) -> dict:
                 "states": has_states,
                 "support": has_support,
                 "props": has_props,
+                **({"frame_prop_states": True} if typed_props is not None else {}),
                 "scene_objects": bool(scene_objects),
                 "spatial_transitions": has_transitions,
             },
@@ -810,17 +926,26 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
             "alive": name in resurrected,
             "persistent_states": [], "carried_props": [], "pose": "",
         }
-    held_at_end = {p for c in characters.values() for p in c["carried_props"]}
     lf = _layout(last, "lf")
-    all_props = set()
-    for shot in shots:
-        for frame in ("ff", "lf"):
-            for e in _layout(shot, frame):
-                all_props.update(str(p) for p in e.get("props") or [] if str(p).strip())
-    release_clauses = [c for shot in shots for c in _clauses(_shot_text(shot))]
-    lost = sorted(p for p in all_props
-                  if p not in held_at_end and any(p in c and any(m in c for m in RELEASE_MARKERS)
-                                                  for c in release_clauses))
+    typed_props = _typed_prop_handoff(script, shots)
+    if typed_props is not None:
+        for character in characters.values():
+            character["carried_props"] = []
+        for item in typed_props["owners"]:
+            if item["owner"] in characters:
+                characters[item["owner"]]["carried_props"].append(item["prop"])
+        lost = typed_props["lost"]
+    else:
+        held_at_end = {p for c in characters.values() for p in c["carried_props"]}
+        all_props = set()
+        for shot in shots:
+            for frame in ("ff", "lf"):
+                for e in _layout(shot, frame):
+                    all_props.update(str(p) for p in e.get("props") or [] if str(p).strip())
+        release_clauses = [c for shot in shots for c in _clauses(_shot_text(shot))]
+        lost = sorted(p for p in all_props
+                      if p not in held_at_end and any(p in c and any(m in c for m in RELEASE_MARKERS)
+                                                      for c in release_clauses))
     tail_location = str(last.get("location") or last.get("scene") or "")
     tail_text = " ".join(str(last.get(field) or "") for field in ("prompt", "ff_desc", "lf_desc"))
     # D1：章末地点也可能被全章单地点污染 —— 末镜画面明确写着另一处强地标时记下冲突，
@@ -845,7 +970,7 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
             script, revision=revision, rule_fingerprint=rule_fingerprint,
             chapter=chapter_index, exported_at=exported_at,
             episode=episode_index, script_sha256=script_sha256),
-        "persistent_states": extract_persistent_states(script),
+        "persistent_states": extract_persistent_states(script, _typed_props=typed_props),
     }
     if death_evidence:
         # 取证用：记录每条死亡判定落到哪一镜、哪个标记、哪句话（纯函数，不影响校验分支）

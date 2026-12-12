@@ -15,7 +15,7 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from step01_script_gen.chapter_handoff import (  # noqa: E402
-    check_entry, check_entry_detailed, export_handoff,
+    check_entry, check_entry_detailed, export_handoff, handoff_prompt_block,
 )
 
 
@@ -55,6 +55,92 @@ def test_export_records_death_props_and_scene_tail_positive():
     assert h["characters"]["乙"]["carried_props"] == ["寒刃"]
     assert "步摇" in h["lost_props"] and "寒刃" not in h["lost_props"]
     assert h["scene_tail"]["location"] == "湾"
+
+
+
+def _prop(pid, state, holder="", event=""):
+    return {"id": pid, "state": state, "holder": holder, "event": event}
+
+
+def _typed(shot, *, ff=(), kfs=(), lf=(), prev=None):
+    edge = ({"mode": "reset", "basis": "切至另一场景"} if prev is None
+            else {"mode": "continuous", "prev_shot": prev})
+    return {**shot, "spatial_continuity": edge,
+            "frame_prop_states": {"ff": list(ff), "kfs": list(kfs), "lf": list(lf)}}
+
+
+def _typed_handoff(*shots):
+    script = {"spatial_contract": {"version": 1, "spaces": []}, "shots": list(shots)}
+    return export_handoff(script, chapter_index=1, revision="r", rule_fingerprint="f")
+
+
+def test_typed_handoff_exports_latest_loss_and_only_terminal_possession():
+    pier = _typed(_shot(
+        1, location="渡口", ff=[_e("甲", props=["斗笠", "长绳"]), _e("乙", props=["旧伞"]), _e("丙")],
+        lf=[_e("甲", props=["斗笠", "长绳"]), _e("乙", props=["旧伞"]), _e("丙", states=["左臂刀伤"])]),
+        ff=[_prop("斗笠", "held", "甲"), _prop("长绳", "held", "甲"),
+            _prop("旧伞", "held", "乙"), _prop("信封", "held", "乙")],
+        kfs=[[_prop("斗笠", "lost")]],  # 只有中间帧记了遗失，布局仍留旧引用。
+        lf=[_prop("长绳", "held", "甲"), _prop("旧伞", "placed"),
+            _prop("信封", "altered", "丙")])
+    exit_shot = _typed(_shot(
+        2, location="驿道", ff=[_e("丙", states=["裹着披风"])],
+        lf=[_e("丙", on=False, pose="离开画面")]),
+        ff=[_prop("马鞭", "held", "丙")])
+    state = _typed_handoff(pier, exit_shot)
+    assert state["lost_props"] == ["斗笠"]
+    assert state["characters"]["甲"]["carried_props"] == []
+    assert state["characters"]["乙"]["carried_props"] == []
+    assert state["characters"]["丙"]["carried_props"] == ["马鞭"]
+    assert state["persistent_states"]["prop_owners"]["owners"] == [
+        {"prop": "马鞭", "owner": "丙", "shot": 2, "frame": "ff", "source": "frame_prop_states.ff[0]"}]
+    injuries = state["persistent_states"]["injuries"]
+    assert [(row["character"], row["states"], row["shot"], row["frame"]) for row in injuries] == [
+        ("丙", ["左臂刀伤"], 1, "lf")]
+    prompt = handoff_prompt_block(state)
+    assert "斗笠" in prompt and "左臂刀伤" in prompt
+    assert not any(prop in prompt for prop in ("长绳", "旧伞", "信封"))
+    nxt = {"shots": [_shot(1, location="驿道",
+                           ff=[_e("丙", props=["斗笠"], states=["左臂完好无伤"])],
+                           lf=[_e("丙")])]}
+    codes = {x["code"] for x in check_entry_detailed(state, nxt)}
+    assert {"lost_prop_reappears", "persistent_injury_reset"} <= codes
+
+
+def test_explicit_empty_typed_ledger_does_not_fall_back_to_layout():
+    shot = _shot(1, location="驿道", ff=[_e("甲", props=["旧伞"])], lf=[_e("甲", props=["旧伞"])])
+    assert _typed_handoff(shot)["characters"]["甲"]["carried_props"] == ["旧伞"]
+    assert _typed_handoff(_typed(shot))["characters"]["甲"]["carried_props"] == []
+
+
+def test_typed_handoff_uses_last_explicit_reacquisition_even_across_reset():
+    low = _typed(_shot(1, location="湾", ff=[_e("甲")], lf=[_e("甲")]),
+                 lf=[_prop("玉佩", "lost"), _prop("卷轴", "lost")])
+    high = _typed(_shot(2, location="岸", ff=[_e("甲")], lf=[_e("甲")]),
+                  ff=[_prop("玉佩", "held", "甲", "甲拾回由水冲回来的玉佩"),
+                      _prop("卷轴", "held", "甲")])  # 没有明确拾回依据，不覆盖遗失。
+    state = _typed_handoff(low, high)
+    assert state["lost_props"] == ["卷轴"]
+    assert state["characters"]["甲"]["carried_props"] == ["玉佩"]
+    re_lost = _typed(_shot(3, location="岸", ff=[_e("甲")], lf=[_e("甲")]),
+                     lf=[_prop("玉佩", "lost")], prev=2)
+    assert _typed_handoff(low, high, re_lost)["lost_props"] == ["卷轴", "玉佩"]
+
+
+def test_typed_handoff_does_not_guess_conflicting_owner_or_clear_explicit_wound_early():
+    first = _typed(_shot(1, location="室内", ff=[_e("甲", states=["左臂刀伤"])],
+                        lf=[_e("甲", states=["裹着外衣"])]),
+                   ff=[_prop("信物", "held", "甲")])
+    second = _typed(_shot(2, location="室内", ff=[_e("甲"), _e("乙")],
+                         lf=[_e("甲", states=["左臂被衣袖遮住"]), _e("乙")]),
+                    ff=[_prop("信物", "held", "甲"), _prop("信物", "held", "乙"),
+                        _prop("无效项", [])], prev=1)
+    state = _typed_handoff(first, second)
+    assert state["persistent_states"]["prop_owners"] == {"owners": [], "transfers": []}
+    assert state["persistent_states"]["injuries"][0]["states"] == ["左臂刀伤"]
+    third = _typed(_shot(3, location="室内", ff=[_e("甲")],
+                        lf=[_e("甲", states=["左臂伤口已愈合"])]), prev=2)
+    assert _typed_handoff(first, second, third)["persistent_states"]["injuries"] == []
 
 
 def test_export_rejects_empty_script_negative():
