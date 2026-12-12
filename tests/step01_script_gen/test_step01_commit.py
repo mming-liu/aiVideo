@@ -802,7 +802,7 @@ def test_audit_is_reused_only_when_everything_matches(chapter, monkeypatch):
     m._commit_step01_outputs(script, "")
     assert calls["n"] == 1
 
-    # 同一对象再提交一次：revision + 指纹 + scope 全同且 ok → 复用，不再调模型
+    # 稿件、语义合同与 scope 不变，复用模型审计。
     same = json.loads((chapter / "script_result.json").read_text(encoding="utf-8"))
     m._commit_step01_outputs(same, "")
     assert calls["n"] == 1, "三者全同且 ok 时必须复用审计"
@@ -815,12 +815,18 @@ def test_audit_is_reused_only_when_everything_matches(chapter, monkeypatch):
     m._commit_step01_outputs(same, "")
     assert calls["n"] == 2, "scope 不同必须重新审计"
 
-    # 指纹变了 → 必须重新审计
-    payload["audit_scope"] = m.STEP01_AUDIT_SCOPE
+    # Reload the freshly audited payload; only deterministic provenance changes.
+    payload = json.loads(audit_path.read_text(encoding="utf-8"))
     payload["rule_source_fingerprint"] = "deadbeefdeadbeef"
     audit_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
     m._commit_step01_outputs(same, "")
-    assert calls["n"] == 3, "规则指纹不同必须重新审计"
+    assert calls["n"] == 2, "deterministic provenance alone must not repeat model audit"
+
+    # A different semantic contract still makes the existing audit stale.
+    payload["semantic_standard"] = "stale-semantic-standard"
+    audit_path.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    m._commit_step01_outputs(same, "")
+    assert calls["n"] == 3, "a semantic contract change must trigger model audit"
 
 
 def test_audit_reuse_ignores_non_ok_status(chapter, monkeypatch):
