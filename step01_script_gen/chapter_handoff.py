@@ -668,6 +668,14 @@ def _latest_injury_rows(observations: list) -> list:
     return [latest[name] for name in sorted(latest)]
 
 
+
+def _handoff_present_positions(script, shots):
+    from shared.spatial_contract import is_v1
+    from step01_script_gen.constraints.world_state import present_timeline_shot_positions
+
+    return tuple(present_timeline_shot_positions(shots) if is_v1(script) else range(len(shots)))
+
+
 def extract_persistent_states(script: dict, *, _typed_props: dict | None = None) -> dict:
     """从脚本的**结构化字段**确定性抽取跨集持久状态（纯函数，不写盘、不猜）.
 
@@ -681,7 +689,8 @@ def extract_persistent_states(script: dict, *, _typed_props: dict | None = None)
     角色最后观测口径与 `export_handoff` 的 characters 一致（`on_screen=False` 不算在场）。
     """
     shots = _shots(script)
-    observations = _persistent_observations(shots)
+    present = set(_handoff_present_positions(script, shots))
+    observations = [r for r in _persistent_observations(shots) if r["shot"] - 1 in present]
     typed_props = _typed_props if _typed_props is not None else _typed_prop_handoff(script, shots)
     scene_objects = script.get("scene_objects") if isinstance(script.get("scene_objects"), dict) else {}
     has_frame_layouts = any(isinstance(s.get("frame_layouts"), dict) for s in shots)
@@ -727,14 +736,7 @@ def extract_persistent_states(script: dict, *, _typed_props: dict | None = None)
             holder_transitions[holder] = {key: tr.get(key) for key in
                                           ("name", "event", "from", "to", "start", "end")}
 
-    from shared.spatial_contract import is_v1
-    from step01_script_gen.constraints.world_state import present_timeline_shot_positions
-
-    if is_v1(script):
-        present = set(present_timeline_shot_positions(shots))
-        injuries = _latest_injury_rows([row for row in observations if row["shot"] - 1 in present])
-    else:
-        injuries = _latest_injury_rows(observations)
+    injuries = _latest_injury_rows(observations)
 
     vehicles = []
     for name in sorted(last_seen):
@@ -847,6 +849,21 @@ def extract_persistent_states(script: dict, *, _typed_props: dict | None = None)
     }
 
 
+
+def _handoff_scene_tail(shot):
+    location = str(shot.get("location") or shot.get("scene") or "")
+    tail_text = " ".join(str(shot.get(field) or "") for field in ("prompt", "ff_desc", "lf_desc"))
+    from step01_script_gen.cross_field_checks import mutually_exclusive_place_terms
+    conflict = mutually_exclusive_place_terms(location, tail_text)
+    record = {
+        "location": location,
+        "present": [str(e.get("name")) for e in _layout(shot, "lf") if e.get("on_screen") is not False],
+    }
+    if conflict:
+        record["location_conflict"] = conflict
+    return record
+
+
 def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
                          rule_fingerprint: str, script_sha256: str = "",
                          exported_at: str = "",
@@ -861,7 +878,9 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
     shots = _shots(script)
     if not shots:
         raise ValueError("script has no shots")
-    last = shots[-1]
+    positions = _handoff_present_positions(script, shots)
+    present_shots = [shots[i] for i in positions]
+    last_present = present_shots[-1] if present_shots else {}
     # review P6：全章扫描。死亡一经出现即记为已故（回忆/闪回另行放行）；持久状态与持有道具取
     # 该角色最后一次出现的帧，不再只看末镜 lf（否则前镜已死的角色会被遗忘）。
     # D1：死亡证据不再只认帧布局的 pose/states —— 尸身只写在 prompt/subtitle/关键帧描述里
@@ -873,7 +892,7 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
     ever_dead: dict = {}          # 角色 -> 首见死亡证据的镜序（0 基）
     death_evidence: dict = {}     # 角色 -> {"shot","marker","clause"}，仅记录正文归因成功的
     pending_death_review: list = []  # 有死亡字样但受害者绑定失败 → 交语义核验，不判死
-    for idx, shot in enumerate(shots):
+    for idx, shot in zip(positions, present_shots):
         for frame in _all_frame_entries(shot):
             for e in frame:
                 name = str(e.get("name") or "").strip()
@@ -903,15 +922,17 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
                 death_evidence.setdefault(who, {
                     "shot": idx + 1, "marker": marker, "clause": clause[:80],
                 })
-    for name in _explicit_fatal_victims(script, shots):
-        ever_dead.setdefault(name, len(shots) - 1)
+    for name in _explicit_fatal_victims(script, present_shots) if positions else ():
+        ever_dead.setdefault(name, positions[-1])
         death_evidence.setdefault(name, {
-            "shot": len(shots), "marker": "fatal_victim", "clause": "章纲显式标注",
+            "shot": positions[-1] + 1, "marker": "fatal_victim", "clause": "章纲显式标注",
         })
     # 复活/重生：仅在**死亡之后**的镜里写明才撤销死亡判定（回忆/闪回不撤销）
     resurrected: set = set()
     for name, dead_at in ever_dead.items():
-        for idx in range(dead_at + 1, len(shots)):
+        for idx in positions:
+            if idx <= dead_at:
+                continue
             hit = any(name in clause and _affirmed_markers(clause, RESURRECTION_MARKERS)
                       for clause in _shot_text_clauses(shots[idx]))
             if hit:
@@ -938,7 +959,6 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
             "alive": name in resurrected,
             "persistent_states": [], "carried_props": [], "pose": "",
         }
-    lf = _layout(last, "lf")
     typed_props = _typed_prop_handoff(script, shots)
     if typed_props is not None:
         for character in characters.values():
@@ -950,26 +970,14 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
     else:
         held_at_end = {p for c in characters.values() for p in c["carried_props"]}
         all_props = set()
-        for shot in shots:
+        for shot in present_shots:
             for frame in ("ff", "lf"):
                 for e in _layout(shot, frame):
                     all_props.update(str(p) for p in e.get("props") or [] if str(p).strip())
-        release_clauses = [c for shot in shots for c in _clauses(_shot_text(shot))]
+        release_clauses = [c for shot in present_shots for c in _clauses(_shot_text(shot))]
         lost = sorted(p for p in all_props
                       if p not in held_at_end and any(p in c and any(m in c for m in RELEASE_MARKERS)
                                                       for c in release_clauses))
-    tail_location = str(last.get("location") or last.get("scene") or "")
-    tail_text = " ".join(str(last.get(field) or "") for field in ("prompt", "ff_desc", "lf_desc"))
-    # D1：章末地点也可能被全章单地点污染 —— 末镜画面明确写着另一处强地标时记下冲突，
-    # 让下一章知道 `tail_location` 不可信（不猜替代值，也不据此硬拦）。
-    from step01_script_gen.cross_field_checks import mutually_exclusive_place_terms
-    tail_conflict = mutually_exclusive_place_terms(tail_location, tail_text)
-    scene_tail = {
-        "location": tail_location,
-        "present": [str(e.get("name")) for e in lf if e.get("on_screen") is not False],
-    }
-    if tail_conflict:
-        scene_tail["location_conflict"] = tail_conflict
     handoff = {
         "schema": HANDOFF_SCHEMA,
         "chapter_index": int(chapter_index),
@@ -977,13 +985,18 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
         "rule_source_fingerprint": rule_fingerprint,
         "characters": characters,
         "lost_props": lost,
-        "scene_tail": scene_tail,
+        "scene_tail": _handoff_scene_tail(last_present),
         "source_binding": build_source_binding(
             script, revision=revision, rule_fingerprint=rule_fingerprint,
             chapter=chapter_index, exported_at=exported_at,
             episode=episode_index, script_sha256=script_sha256),
         "persistent_states": extract_persistent_states(script, _typed_props=typed_props),
     }
+    if not positions or positions[-1] != len(shots) - 1:
+        # Editorial tail and present-world handoff are different when a
+        # chapter ends inside a flashback. Do not feed the former to the
+        # next chapter as if it were the present location.
+        handoff["rendered_scene_tail"] = {"timeline": "flashback", **_handoff_scene_tail(shots[-1])}
     if death_evidence:
         # 取证用：记录每条死亡判定落到哪一镜、哪个标记、哪句话（纯函数，不影响校验分支）
         handoff["death_evidence"] = {n: death_evidence[n] for n in sorted(death_evidence)}

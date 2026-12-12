@@ -56,3 +56,10 @@ def test_ordinary_action_verbs_are_reactive_only_after_ws3():
     assert "割喉" not in sanitize("一记割喉")
     assert "刺向心口" not in sanitize("短刃刺向心口")
     assert check_chain_safety() == []
+
+
+def test_pale_complexion_is_not_sanitized_into_a_color_absence():
+    from shared.content_safety import sanitize
+
+    assert sanitize("露出的脸毫无血色") == "露出的脸苍白"
+    assert sanitize("脸上没有血色，手边有淡淡血迹") == "脸上苍白，手边有淡淡暗红痕迹"

@@ -94,9 +94,12 @@ def test_subject_missing_alias_preserves_block_and_matches_pending():
     original = _issue("model_audit_subject_missing_in_frame")
     canonical = _issue("SUBJECT_MISSING_FROM_LAYOUT")
     ordinary = _issue("PLACEHOLDER_TEXT", evidence="not independently verified")
-    out, info = _downgrade_tier2_advisories([original, ordinary])
+    plain = _issue("model_audit_SUBJECT_MISSING")
+    advisory = _issue("model_audit_SUBJECT_MISSING", severity="advisory")
+    out, info = _downgrade_tier2_advisories([original, ordinary, plain, advisory])
     assert info == {"count": 1, "codes": ["PLACEHOLDER_TEXT"]}
-    assert [i["severity"] for i in out] == ["blocking", "advisory"]
+    assert [i["severity"] for i in out] == ["blocking", "advisory", "blocking", "advisory"]
+    assert _dedupe_issue_key(plain) == _dedupe_issue_key(canonical)
     assert original["code"] == "model_audit_subject_missing_in_frame"
     assert _dedupe_issue_key(original) == _dedupe_issue_key(canonical)
     assert _matches_pending_issue(original, [canonical])

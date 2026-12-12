@@ -327,3 +327,34 @@ def test_typed_handoff_shares_recovery_and_flashback_boundary_with_replay():
     at_present = _typed_handoff(lost, attempted, historical, present)
     assert at_present["lost_props"] == []
     assert at_present["characters"]["甲"]["carried_props"] == ["玉佩"]
+
+
+def test_typed_handoff_does_not_export_flashback_as_present_world():
+    from step01_script_gen.chapter_handoff import handoff_prompt_block
+
+    before = _typed(_shot(1, location="驿站",
+                           ff=[_e("甲", pose="坐定"), _e("乙", pose="气绝")],
+                           lf=[_e("甲", pose="坐定"), _e("乙", pose="气绝")]))
+    past = _typed(_shot(2, location="旧宅", ff=[_e("甲", pose="气绝"), _e("乙")],
+                         lf=[_e("甲", pose="气绝"), _e("乙")],
+                         ff_desc="乙复活，甲气绝"))
+    past["spatial_continuity"]["basis"] = "闪回：回到过去"
+    before["frame_layouts"]["lf"][0]["support"] = {"kind": "马车", "surface": "车座"}
+    before["spatial_transitions"] = [{"name": "甲", "to": "cart:seat"}]
+    past["frame_layouts"]["lf"][0]["support"] = {"kind": "小舟", "surface": "船舷"}
+    past["spatial_transitions"] = [{"name": "甲", "to": "boat:bow"}]
+    h = _typed_handoff(before, past)
+    assert h["characters"]["甲"]["alive"] is True and h["characters"]["甲"]["pose"] == "坐定"
+    assert h["characters"]["乙"]["alive"] is False
+    assert h["scene_tail"]["location"] == "驿站"
+    assert h["rendered_scene_tail"]["location"] == "旧宅"
+    assert "旧宅" not in handoff_prompt_block(h)
+    assert h["persistent_states"]["vehicles"][0]["destination"] == "cart:seat"
+
+    back = _typed(_shot(3, location="驿站", ff=[], lf=[]))
+    back["spatial_continuity"]["basis"] = "回到现在，驿站空镜"
+    h = _typed_handoff(before, past, back)
+    assert h["characters"]["甲"]["pose"] == "坐定"
+    assert h["characters"]["乙"]["alive"] is False
+    assert h["persistent_states"]["vehicles"][0]["shot"] == 1
+    assert "rendered_scene_tail" not in h

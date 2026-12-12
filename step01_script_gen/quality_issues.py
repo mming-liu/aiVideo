@@ -82,6 +82,7 @@ def _compute_rule_source_fingerprint() -> str:
         project / "shared" / "script_preflight.py",
         # S03 跨镜空间契约判据：改动即改变 blocking 口径，旧报告必须失效
         project / "shared" / "spatial_contract.py",
+        project / "shared" / "frame_spec.py",
         project / "shared" / "prompt_contradiction.py",
         project / "shared" / "prompt_contradiction_lexicon.py",
     ]
