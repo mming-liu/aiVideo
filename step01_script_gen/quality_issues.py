@@ -72,6 +72,8 @@ def _compute_rule_source_fingerprint() -> str:
         # 改动后旧报告必须失效：纳入闭包。
         root / "chapter_handoff.py",
         root / "director_projection.py",
+        root / "director_closure.py",
+        project / "step01_v2" / "handoff_evidence.py",
         project / "shared" / "speech_execution.py",
         project / "shared" / "shot_ledger.py",
         project / "shared" / "motion_segments.py",
@@ -126,6 +128,7 @@ def _compute_rule_source_fingerprint() -> str:
         (project / "shared" / "style_prefix.py", _STEP01_STYLE_PREFIX_SYMBOLS),
         (project / "shared" / "vimax_bridge.py", _STEP01_VIMAX_BRIDGE_SYMBOLS),
         (project / "shared" / "video_media_plan.py", _STEP01_VIDEO_MEDIA_PLAN_SYMBOLS),
+        (project / "step01_v2" / "frame_protocol.py", ("parse_handoff_marks",)),
     ):
         digest.update(_module_symbol_digest(module_path, names))
     return digest.hexdigest()[:16]
