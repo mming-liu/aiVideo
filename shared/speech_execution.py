@@ -406,11 +406,16 @@ def _plan_voices(plan) -> list:
 def _voice_speaker(entry: dict, plan) -> str:
     """声音的**发声角色**：对白取计划声明的 speaker，旁白取 voice_role（缺省=叙述者）."""
     if str(entry.get("kind")) == "dialogue":
-        from step01_script_gen.lightweight_plan import dialogue_speakers
-        speaker = str((dialogue_speakers(plan) or {}).get(str(entry.get("text") or "")) or "")
+        speaker = str(entry.get("speaker") or "")
         if speaker:
             return speaker
-        return str(entry.get("speaker") or "")
+        # Historical plans may lack UID linkage. Never guess an identity from
+        # text shared by multiple speakers.
+        text = str(entry.get("text") or "")
+        matches = {str(unit.get("speaker") or "").strip() for unit in (plan.get("voice_units") or [])
+                   if isinstance(unit, dict) and unit.get("source_kind") == "novel_speech"
+                   and str(unit.get("echo_text") or "") == text}
+        return next(iter(matches)) if len(matches) == 1 else ""
     from shared.dialogue import is_narrator_identity
     role = entry.get("voice_role")
     if isinstance(role, str) and role.strip():
@@ -1379,7 +1384,60 @@ def render_director_speech_text(fragments) -> tuple[str, str]:
     return " ".join(narration), " ".join(subtitle)
 
 
-def resolve_speech_execution(script: dict, *, plan: dict | None = None) -> dict:
+def _resolve_broadcast_text(record, indexed_windows, shots, problems, *, require_broadcast):
+    """Bind approved compliance text once, retaining the authored span coordinate system."""
+    from shared.content_safety import sanitize_narration
+
+    source = record["text"]
+    broadcast = sanitize_narration(source)
+    if broadcast == source or not indexed_windows:
+        return
+    # Match only the known safe form. Never use approximate text or normalize by
+    # overwriting the locked author text. A historical unsanitized script keeps
+    # its raw output and identity even if the current process enables filtering.
+    def _has_mapped_text(index, window):
+        piece = window["text"]
+        safe = sanitize_narration(piece)
+        if safe == piece:
+            return False
+        shot = shots[index]
+        return any(safe in str(shot.get(k) or "") and piece not in str(shot.get(k) or "")
+                   for k in ("narration_segment", "subtitle"))
+
+    already_applied = any(_has_mapped_text(index, w) for index, w in indexed_windows)
+    if not require_broadcast and not already_applied:
+        return
+    ends = {pos for _, w in indexed_windows for pos in w["text_span"]}
+    # Sanitizing each side of any boundary must produce the full safe text.
+    # Otherwise that boundary cuts through a substituted phrase; there is no
+    # uniquely sound way to allocate the new characters between shots/windows.
+    boundaries = {pos: len(sanitize_narration(source[:pos])) for pos in ends}
+    valid = all(sanitize_narration(source[:pos]) + sanitize_narration(source[pos:]) == broadcast
+                for pos in ends)
+    valid = valid and all(
+        boundaries[a] < boundaries[b]
+        and broadcast[boundaries[a]:boundaries[b]] == sanitize_narration(source[a:b])
+        for _, w in indexed_windows for a, b in [w["text_span"]])
+    if not valid:
+        ref = record["voice_ref"]
+        problems.append(_rec(
+            "speech_broadcast_split_ambiguous", f"plan.{ref}.speech_windows.text_span",
+            f"声音 {ref} 的发声窗口切开了合规替换词，不能无损映射分段；请调整切分边界",
+            voice_ref=ref))
+        return
+    record["source_text"] = source
+    record["text"] = broadcast
+    record["spans"] = []
+    for _, window in indexed_windows:
+        a, b = window["text_span"]
+        window["source_text_span"] = [a, b]
+        window["text_span"] = [boundaries[a], boundaries[b]]
+        window["text"] = broadcast[boundaries[a]:boundaries[b]]
+        record["spans"].append(list(window["text_span"]))
+
+
+def resolve_speech_execution(script: dict, *, plan: dict | None = None,
+                             require_broadcast: bool = False) -> dict:
     """脚本 + 计划 → **下游唯一消费形态**（Step02a/02b 请求、SpeechUnit、时间线共用）.
 
     返回：
@@ -1404,8 +1462,8 @@ def resolve_speech_execution(script: dict, *, plan: dict | None = None) -> dict:
     - `invalid`：声明了契约但字段/引用/覆盖/冲突有问题——**拒收**，不许降级回旧路径；
     - `resolved`：结构完整、可交给下游。
 
-    窗口里补齐 `voice_delivery` / `speaker` / `text`（按 `text_span` 切片），下游不必
-    再读计划；但**不改写任何文本**。
+    窗口里补齐 `voice_delivery` / `speaker` / `text`。若输出已采用授权合规词表，
+    坐标映射只发生在返回的播出投影；原稿、计划及原始窗口切片不改写。
     """
     plan = plan if isinstance(plan, dict) else (
         script.get("chapter_outline") if isinstance(script, dict) else None)
@@ -1555,7 +1613,13 @@ def resolve_speech_execution(script: dict, *, plan: dict | None = None) -> dict:
                     "speech_window_missing", "%s.voices[%s]" % (PLAN_KEY, ref),
                     "声音 %s 没有任何发声窗口" % ref, voice_ref=ref))
                 continue
-            problems.extend(_coverage_problems(record, windows))
+            coverage = _coverage_problems(record, windows)
+            problems.extend(coverage)
+            if not coverage and not plan.get("voice_adaptations") and all(w["text"] for w in windows):
+                indexed = [(index, w) for index, entry in shots_out.items()
+                           for w in entry["windows"] if w["voice_ref"] == ref]
+                _resolve_broadcast_text(record, indexed, _shot_map(script), problems,
+                                        require_broadcast=require_broadcast)
 
     # ④ 不需要时长的**结构冲突**在这里判完：同一镜两条声音时间窗重叠、spoken 的说话人
     #    与实际开口区间重叠、语义与同步要求矛盾。带时长的（越界/实测）留给
@@ -1702,8 +1766,7 @@ def planned_fit_problems(execution: dict, *, durations: dict,
         spans = record.get("spans") or []
         if not spans:
             continue
-        total_est = round(sum(float(estimator(record.get("text") or "[%d:%d]" % tuple(s)) or 0)
-                              for s in spans), 3)
+        total_est = round(float(estimator(record.get("text") or "") or 0), 3)
         items = by_voice.get(ref) or []
         for index, window in items:
             piece = (record.get("text") or "")[window["text_span"][0]:window["text_span"][1]]
@@ -1732,13 +1795,13 @@ def planned_fit_problems(execution: dict, *, durations: dict,
 
 
 def gate_problems(script: dict, *, plan: dict | None = None,
-                  include_planned: bool = True) -> tuple:
+                  include_planned: bool = True, require_broadcast: bool = False) -> tuple:
     """Step01 落盘门 / Step02b 预检的**单一入口** → `(execution, problems)`.
 
     只返回 `reject` 级问题（advisory 进报告，不阻断）；旧稿返回
     `legacy_unclassified` 且不产生阻断项。
     """
-    execution = resolve_speech_execution(script, plan=plan)
+    execution = resolve_speech_execution(script, plan=plan, require_broadcast=require_broadcast)
     durations = {}
     for index, shot in _shot_map(script).items():
         value = _shot_duration(shot)

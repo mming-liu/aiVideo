@@ -152,7 +152,8 @@ def _speech_gate(script, plan, chapter_dir, *, logger=None):
     """
     from shared.speech_execution import SpeechExecutionBlocked, gate_problems, rejects
     _log = logger if logger is not None else _mrt._logger
-    _execution, _problems = gate_problems(script, plan=plan)
+    _execution, _problems = gate_problems(
+        script, plan=plan, require_broadcast=_mrt.COMPLIANCE_AUTO_FIX)
     _bad = rejects(_problems)
     # advisory 级只记录，不阻断（估时装不下、可见说话人标 none 等规划风险）
     for _p in _problems:
@@ -954,7 +955,7 @@ def main() -> int:
             _mrt._console("  [预算] 未给最终审计留下完整时间，跳过定向修复轮")
 
         # 后处理：注入全局配置 + 合规过滤 + 敏感词校验
-        script = _mgn._post_process(script)
+        script = _mgn._post_process(script, plan=pre_extracted_outline)
 
         # 脚本已更新：**先算逐镜保留范围，不在提交前删任何媒体**（S12，2026-11-21）。
         # 旧实现此处就删除音频/vimax/stretched/成片：提交门一旦 BLOCK，正式稿仍是旧版，

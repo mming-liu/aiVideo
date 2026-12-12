@@ -292,7 +292,7 @@ def _collect_narration_tracks(script, valid_shots, clip_windows, resolve=None,
     plan = plan if isinstance(plan, dict) else {}
     # S22-5：与 step03 同源——开启声音改编时，step04 的旁白文本/签名必须读改编层，
     # 否则 step03 签的是改编文本、step04 拿原文核对，必然判"与当前计划不符"。
-    entries = broadcast_narration_entries(plan)
+    entries = broadcast_narration_entries(plan, script=script)
     from shared.narration_voice import narration_role
     _roles = [narration_role(e, script.get("characters") or []) for e in entries]
     if not entries:

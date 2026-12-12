@@ -45,7 +45,7 @@ def speech_execution_for(script: dict, *, plan=None) -> dict:
 
 
 def speech_binding_for_text(execution: dict, *, shot_index, kind: str,
-                            text: str) -> dict:
+                            text: str, voice_ref: str = "") -> dict:
     """按**精确文本**把一条声音绑到契约里的语义/窗口（不按相似度猜）.
 
     返回 `{"voice_ref", "voice_delivery", "speech_window"}`。对不上就保持空值：
@@ -58,13 +58,14 @@ def speech_binding_for_text(execution: dict, *, shot_index, kind: str,
         return out
     voices = execution.get("voices") or {}
     if str(kind) == "narration":
-        for ref, record in voices.items():
-            if str(record.get("kind") or "") != "narration":
-                continue
-            if str(record.get("text") or "").strip() == text:
-                out["voice_ref"] = str(ref)
-                out["voice_delivery"] = str(record.get("voice_delivery") or "")
-                return out
+        matches = [(ref, record) for ref, record in voices.items()
+                   if record.get("kind") == "narration"
+                   and (not voice_ref or ref == voice_ref)
+                   and str(record.get("text") or "").strip() == text]
+        if len(matches) == 1:
+            ref, record = matches[0]
+            out["voice_ref"] = str(ref)
+            out["voice_delivery"] = str(record.get("voice_delivery") or "")
         return out
     try:
         index_key = int(shot_index)
@@ -81,13 +82,14 @@ def speech_binding_for_text(execution: dict, *, shot_index, kind: str,
         out["voice_delivery"] = str(window.get("voice_delivery") or "")
         out["speech_window"] = (float(window["start_sec"]), float(window["end_sec"]))
         return out
-    for ref, record in voices.items():
-        if str(record.get("kind") or "") != "dialogue":
-            continue
-        if str(record.get("text") or "").strip() == text:
-            out["voice_ref"] = str(ref)
-            out["voice_delivery"] = str(record.get("voice_delivery") or "")
-            return out
+    # Multiple exact matches are not permission to pick a different actor's voice.
+    candidates = [(ref, record) for ref, record in voices.items()
+                  if str(record.get("kind") or "") == "dialogue"
+                  and str(record.get("text") or "").strip() == text]
+    if not matched and len(candidates) == 1:
+        ref, record = candidates[0]
+        out["voice_ref"] = str(ref)
+        out["voice_delivery"] = str(record.get("voice_delivery") or "")
     return out
 
 
@@ -134,7 +136,7 @@ def _build_speech_units_body(script: dict, *, scope: dict | None = None,
     revision = str(script_revision or _pc("script_revision_of", script))
     name = str(provider_name or tts_config.PROVIDER)
     caps = _pc("provider_capabilities", name)
-    entries = broadcast_narration_entries(plan)
+    entries = broadcast_narration_entries(plan, script=script)
     roles = [narration_role(e, characters) for e in entries]
     _subset_shots = full_shots if full_shots is not None else shots
     _kept_narr = {i for i, _e in _pc("narration_subset_entries", plan, _subset_shots, only_indices)}
@@ -205,7 +207,7 @@ def _build_speech_units_body(script: dict, *, scope: dict | None = None,
             start = float(tr.get("start") or 0.0)
             window = (start, float(end)) if run and float(end) > start else None
             binding = speech_binding_for_text(
-                execution, shot_index=None, kind="narration", text=text)
+                execution, shot_index=None, kind="narration", text=text, voice_ref=f"N{i}")
             out.append(_pc("narration_speech_unit", i, text=text, scope=scope, script_revision=revision,
                                              voice=_voice_for(role), provider_name=name,
                                              window=window,

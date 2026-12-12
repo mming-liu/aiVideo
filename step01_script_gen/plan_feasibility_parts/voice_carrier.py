@@ -125,11 +125,26 @@ def plan_voice_entries(plan, *, novel_text: str = "") -> list:
             _idx, _name = _e.get("index"), str(_e.get("speaker") or "").strip()
             if isinstance(_idx, int) and _name:
                 _spk[_idx] = _name
+    # Lightweight plans bind speaker with the voice UID, not the line text:
+    # two people can legitimately say the same words, including after compliance mapping.
+    speech = plan.get("speech")
+    by_ref = (speech or {}).get("voices") if isinstance(speech, dict) else {}
+    by_uid: dict = {}
+    for item in plan.get("voice_units") or []:
+        if not isinstance(item, dict) or item.get("source_kind") != "novel_speech":
+            continue
+        uid, speaker = item.get("unit_uid"), item.get("speaker")
+        if isinstance(uid, str) and uid and isinstance(speaker, str) and speaker.strip():
+            by_uid.setdefault(uid, set()).add(speaker.strip())
     entries: list = []
     for _i, _t in enumerate(_dlg, 1):
+        declared = (by_ref or {}).get(f"D{_i}") if isinstance(by_ref, dict) else {}
+        unit_uid = declared.get("unit_uid") if isinstance(declared, dict) else None
+        speakers = by_uid.get(unit_uid, set()) if isinstance(unit_uid, str) else set()
+        speaker = _spk.get(_i) or (next(iter(speakers)) if len(speakers) == 1 else "")
         entries.append({"kind": VOICE_KIND_DIALOGUE, "index": _i, "id": "D%d" % _i,
                         "text": _t, "source": "", "fact_refs": [], "beats": [],
-                        **({"speaker": _spk[_i]} if _i in _spk else {})})
+                        **({"speaker": speaker} if speaker else {})})
     for _i, _e in enumerate(_narr_base, 1):
         _bc = _narr_bc[_i - 1] if _i <= len(_narr_bc) else _e
         entries.append({"kind": VOICE_KIND_NARRATION, "index": _i, "id": "N%d" % _i,
@@ -144,11 +159,17 @@ def plan_voice_entries(plan, *, novel_text: str = "") -> list:
         if _ent is not None:
             _ent["beats"].append(_b)
     return entries
-def broadcast_narration_entries(plan, novel_text: str = "") -> list:
-    """旁白**播出文本**；无改编时直接返回原有规范化结果."""
-    if not isinstance(plan, dict) or not plan.get("voice_adaptations"):
-        return plan_narration_entries(plan)
-    return _va.broadcast_narration_entries(plan, novel_text)
+def broadcast_narration_entries(plan, novel_text: str = "", *, script=None) -> list:
+    """旁白播出文本；有已投影的执行稿时，按固定声音编号消费合规形式。"""
+    if isinstance(plan, dict) and plan.get("voice_adaptations"):
+        return _va.broadcast_narration_entries(plan, novel_text)
+    entries = plan_narration_entries(plan)
+    if not entries or not isinstance(script, dict):
+        return entries
+    from shared.speech_execution import resolve_speech_execution
+    voices = resolve_speech_execution(script, plan=plan)["voices"]
+    return [{**entry, "text": (voices.get(f"N{index}") or {}).get("text", entry["text"])}
+            for index, entry in enumerate(entries, 1)]
 def broadcast_dialogue_lines(plan, novel_text: str = "") -> list:
     """对白**播出文本**；无改编时直接返回原有规范化结果."""
     if not isinstance(plan, dict) or not plan.get("voice_adaptations"):
@@ -281,6 +302,9 @@ def voice_units(plan, shots) -> list:
     if not entries:
         return []
     _shots = [s for s in (shots or []) if isinstance(s, dict)]
+    from shared.speech_execution import plan_declares_contract, resolve_speech_execution
+    playback = (resolve_speech_execution({"shots": _shots}, plan=plan)["voices"]
+                if plan_declares_contract(plan) else {})
     # **两套坐标并存，不许混用**（复核第 8 轮 P1）：
     #   镜头坐标 `_shot_pos`：镜头序号 → 在完整镜头列表里的位置（判「连续片段」用）；
     #   单元坐标 `_unit_pos`：镜头序号 → 在**文本单元序列**里的下标（喂匹配器用）。
@@ -347,8 +371,9 @@ def voice_units(plan, shots) -> list:
         _override = _voice_span_override(plan, e, _shots, _sids)
         if _override is not None:
             _span = _override
+        text = (playback.get(e["id"]) or {}).get("text", e["text"])
         out.append({"kind": e["kind"], "index": e["index"], "id": e["id"],
-                    "text": e["text"], "source": e["source"],
+                    "text": text, "source": e["source"],
                     "fact_refs": list(e["fact_refs"]),
                     **({"voice_role": e["voice_role"]} if "voice_role" in e else {}),
                     # 最早声明承载它的那条节拍的镜头（None = 没有任何镜头声明：
@@ -357,7 +382,7 @@ def voice_units(plan, shots) -> list:
                     "start_shot": _span[0] if _span else None,
                     "end_shot": _span[-1] if _span else None,
                     "shot_indexes": _span, "n_shots": len(_span),
-                    "est_sec": round(_estimate_duration(e["text"]), 2)})
+                    "est_sec": round(_estimate_duration(text), 2)})
     return out
 #: 省略号折叠（`_source_norm` 与切片映射必须**同一条**正则）
 _ELLIPSIS_RE = re.compile(r"\.{2,}|…{1,}")
@@ -478,9 +503,16 @@ def shot_voice_parts(shot, plan) -> dict:
     norm_body, idx = _norm_index_map(body)
     found: list = []          # [(起始归一化下标, 结束, 条目)]
     missing: list = []
+    from shared.content_safety import sanitize_narration
+    from shared.speech_execution import plan_declares_contract
+    can_project = plan_declares_contract(plan) and not plan.get("voice_adaptations")
     for e in entries:
-        _ne = _source_norm(str(e.get("text") or ""))
+        raw = str(e.get("text") or "")
+        _ne = _source_norm(raw)
         _p = norm_body.find(_ne) if _ne else -1
+        if _p < 0 and can_project:
+            _ne = _source_norm(sanitize_narration(raw))
+            _p = norm_body.find(_ne) if _ne else -1
         if _p >= 0:
             found.append((_p, _p + len(_ne), e))
         else:

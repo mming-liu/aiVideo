@@ -756,3 +756,125 @@ def test_single_window_derivation_is_idempotent():
     assert se.normalize_single_window_text_spans(script, plan=plan)
     assert se.normalize_single_window_text_spans(script, plan=plan) == []
     assert script["shots"][0]["speech"]["windows"][0]["text_span"] == [0, 4]
+
+
+# Scoped compliance projection: frozen source plan and raw span coordinates never change.
+def test_approved_compliance_text_reaches_quality_tts_and_subtitle(monkeypatch):
+    from shared.audio_identity import dialogue_speech_text
+    from shared.subtitle_contract import build_subtitle_plan
+    from step01_script_gen.orchestrator import generation
+    from step01_script_gen.quality_issues import _speech_layout_sync_issues
+
+    monkeypatch.setattr(generation._mrt, "COMPLIANCE_AUTO_FIX", True)
+    raw = "对面杀人啦。"
+    safe = "对面出人命啦。"
+    shot = make_shot(segment="甲道：" + raw, windows=[make_window(span=(0, len(raw)))])
+    shot["subtitle"] = "甲道：" + raw
+    script = make_script(shot=shot, plan=make_plan(text=raw))
+    original_plan = copy.deepcopy(script["chapter_outline"])
+    generation._post_process(script)
+    frozen = copy.deepcopy(script)
+    assert generation._post_process(script) == frozen
+    assert script["chapter_outline"] == original_plan
+    assert script["shots"][0]["speech"]["windows"][0]["text_span"] == [0, len(raw)]
+    execution = se.resolve_speech_execution(script)
+    window = execution["shots"][5]["windows"][0]
+    assert (window["speaker"], window["text"], window["text_span"]) == ("甲", safe, [0, len(safe)])
+    assert window["source_text_span"] == [0, len(raw)]
+    assert not _speech_layout_sync_issues(script)
+    tts = dialogue_speech_text(script["shots"][0], original_plan, script["characters"])
+    assert tts[1] == safe
+    cue = build_subtitle_plan(script["shots"], {5: 8.0}).cues[0]
+    assert safe in cue.text and raw not in cue.text
+
+    script["shots"][0].update(narration_segment="甲道：改了正文。", subtitle="甲道：改了正文。")
+    assert "speech_window_text_not_in_shot_text" in {i.code for i in _speech_layout_sync_issues(script)}
+
+
+def test_broadcast_preserves_cross_shot_and_multiwindow_fraction_boundaries():
+    a, b, c = "出事了。", "有人杀人啦。", "快来。"
+    text = a + b + c
+    script = make_script(plan=make_plan(text=text))
+    script["shots"] = [
+        make_shot(index=5, segment="甲道：" + a + "有人出人命啦。",
+                  windows=[make_window(span=(0, len(a)), start=2.0, end=4.0),
+                           make_window(span=(len(a), len(a + b)), start=4.0, end=7.0)]),
+        make_shot(index=6, segment="甲道：" + c,
+                  windows=[make_window(span=(len(a + b), len(text)))]),
+    ]
+    frozen = copy.deepcopy(script)
+    e = se.resolve_speech_execution(script)
+    assert e["status"] == se.STATUS_RESOLVED, e["problems"]
+    assert [w["text"] for i in (5, 6) for w in e["shots"][i]["windows"]] == [
+        a, "有人出人命啦。", c]
+    assert e["shots"][6]["windows"][0]["text_span"] == [len(a + b) + 1, len(text) + 1]
+    assert script == frozen
+    assert e == se.resolve_speech_execution(script)
+
+
+def test_broadcast_fail_closed_when_window_splits_a_substituted_word():
+    text = "有人杀人啦。"
+    script = make_script(plan=make_plan(text=text))
+    script["shots"] = [
+        make_shot(index=5, segment="甲道：有人杀", windows=[make_window(span=(0, 3))]),
+        make_shot(index=6, segment="甲道：人啦。", windows=[make_window(span=(3, len(text)))]),
+    ]
+    frozen = copy.deepcopy(script)
+    e, issues = se.gate_problems(script, require_broadcast=True)
+    assert se.STATUS_INVALID == e["status"]
+    assert "speech_broadcast_split_ambiguous" in se.codes_of(issues)
+    assert script == frozen
+    assert se.resolve_speech_execution(script)["voices"]["D1"]["text"] == text
+
+
+def test_same_words_still_bind_two_different_voice_identities():
+    from step03_tts_audio.parts.speakers import resolve_shot_speaker
+    from step03_tts_audio.parts.units import speech_binding_for_text
+
+    raw, safe = "杀人啦。", "出人命啦。"
+    plan = make_plan(text=raw)
+    plan["dialogue_lines"].append(raw)
+    plan["shot_beats"].append(plan["shot_beats"][0].replace("台词1", "台词2"))
+    plan["voice_units"].append({**plan["voice_units"][0], "unit_uid": "d02", "speaker": "乙"})
+    plan["speech"]["voices"]["D2"] = {**plan["speech"]["voices"]["D1"], "unit_uid": "d02"}
+    script = make_script(plan=plan)
+    script["characters"].append({"identifier": "乙"})
+    script["shots"] = [
+        make_shot(index=i, segment=f"{actor}道：{safe}", plan_refs={"beats": [ref], "lines": [ref]},
+                  windows=[make_window(ref=f"D{ref}", span=(0, len(raw)))], blocks=[])
+        for i, actor, ref in ((5, "甲", 1), (6, "乙", 2))
+    ]
+    e = se.resolve_speech_execution(script)
+    assert e["status"] == se.STATUS_RESOLVED, e["problems"]
+    assert [e["voices"][k]["speaker"] for k in ("D1", "D2")] == ["甲", "乙"]
+    for shot, ref, actor in zip(script["shots"], ("D1", "D2"), ("甲", "乙")):
+        binding = speech_binding_for_text(e, shot_index=shot["index"], kind="dialogue", text=safe)
+        assert binding["voice_ref"] == ref
+        assert resolve_shot_speaker(shot, shot["narration_segment"], script["characters"], plan)["role"] == actor
+    assert not speech_binding_for_text(e, shot_index=7, kind="dialogue", text=safe)["voice_ref"]
+
+
+def test_broadcast_narration_tracks_and_estimator_consume_playback_text():
+    from step01_script_gen.plan_feasibility import broadcast_narration_entries, voice_units
+
+    raw, safe = "对面杀人啦。", "对面出人命啦。"
+    plan = make_plan(narration=True, delivery=se.DELIVERY_NARRATION, text=raw)
+    script = make_script(plan=plan, shot=make_shot(
+        plan_refs={"beats": [1], "lines": []}, segment=safe, blocks=[],
+        windows=[make_window(ref="N1", span=(0, len(raw)), sync=se.SYNC_NONE)]))
+    execution = se.resolve_speech_execution(script)
+    assert execution["status"] == se.STATUS_RESOLVED, execution["problems"]
+    assert broadcast_narration_entries(plan, script=script)[0]["text"] == safe
+    assert voice_units(plan, script["shots"])[0]["text"] == safe
+    assert broadcast_narration_entries(plan)[0]["text"] == raw
+
+
+def test_estimator_counts_each_playback_voice_once():
+    text = "出事了。有人杀人啦。"
+    script = make_script(plan=make_plan(text=text), shot=make_shot(
+        duration=14, segment="甲道：出事了。有人出人命啦。",
+        windows=[make_window(span=(0, 4), start=1, end=5),
+                 make_window(span=(4, len(text)), start=5, end=13)], blocks=[]))
+    execution = se.resolve_speech_execution(script)
+    assert execution["status"] == se.STATUS_RESOLVED, execution["problems"]
+    assert not se.planned_fit_problems(execution, durations={5: 14}, estimator=len)

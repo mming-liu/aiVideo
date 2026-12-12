@@ -189,7 +189,7 @@ def gen_spy_script(novel_text: str, bank=None, objects_bank=None,
 # 3. 后处理：注入全局配置 + 合规过滤 + 敏感词校验（v6增强）
 # ============================================================================
 
-def _post_process(script: dict) -> dict:
+def _post_process(script: dict, *, plan: dict | None = None) -> dict:
     """增强：注入全局渲染配置 + 合规过滤 + 敏感词校验."""
     # 注入全局渲染参数（若 LLM 未输出则补上）
     script = _mrt.style_prefix.inject_global_config_into_script(script)
@@ -202,10 +202,26 @@ def _post_process(script: dict) -> dict:
         # 语义风险词表里的词（如「杀人」→「出人命」），不套用画面 prompt 的全表
         # （「死了→倒了」「杀了→击了」会把对话语义改碎，step01.log 镜头16/18 实测）。
         # 让「杀人」类风险词不再触发 semantic_risk 硬检查，同时保留对话原意。
-        for _shot in script.get("shots", []):
-            for _f in ("narration_segment", "subtitle"):
-                if _shot.get(_f):
-                    _shot[_f] = _mrt.content_safety.sanitize_narration(_shot[_f])
+        from shared.dialogue import speaker_prefix
+        from shared.speech_execution import plan_declares_contract
+
+        approved_plan = plan if isinstance(plan, dict) else script.get("chapter_outline")
+        locked_adaptation = (plan_declares_contract(approved_plan)
+                             and bool(approved_plan.get("voice_adaptations")))
+        if not locked_adaptation:
+            chars = script.get("characters") or []
+            for _shot in script.get("shots", []):
+                for _f in ("narration_segment", "subtitle"):
+                    value = _shot.get(_f)
+                    if not value:
+                        continue
+                    head, sep, payload = value.partition("：")
+                    if not sep:
+                        head, sep, payload = value.partition(":")
+                    if sep and speaker_prefix(head + sep, chars):
+                        _shot[_f] = head + sep + _mrt.content_safety.sanitize_narration(payload)
+                    else:
+                        _shot[_f] = _mrt.content_safety.sanitize_narration(value)
 
     # v6 新增：敏感词校验（强制级）
     validation_result = _mrt.style_prefix.validate_sensitive_words(script, verbose=True)

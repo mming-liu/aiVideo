@@ -621,7 +621,7 @@ def gen_narration_tts(script: dict, output_dir: Path, provider=None, *,
                                                     voice_units)
     plan = plan if isinstance(plan, dict) and plan else script.get("chapter_outline")
     plan = plan if isinstance(plan, dict) else {}
-    entries = broadcast_narration_entries(plan)
+    entries = broadcast_narration_entries(plan, script=script)
     if not entries:
         return []
     shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
