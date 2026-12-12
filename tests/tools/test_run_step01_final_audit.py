@@ -237,7 +237,7 @@ def test_parse_args_ledger_flag_positive():
 def test_attach_ledger_registers_pass_and_block_positive(monkeypatch):
     import shared.shot_ledger as sl
     monkeypatch.setattr(sl, "current_semantic_identity",
-                        lambda: {"audit_prompt_version": "v1",
+                        lambda _script=None: {"audit_prompt_version": "v1",
                                  "audit_sources": {"a.py": "d"}})
     script = {"shots": [{"index": 1, "prompt": "p1"},
                         {"index": 2, "prompt": "p2"}]}
@@ -263,7 +263,7 @@ def test_ledger_mode_writes_candidate_audit_without_diagnostic_markers_positive(
     monkeypatch.setattr(rfa, "_read_raw_chapter", lambda *a, **k: "原文")
     monkeypatch.setattr(rfa, "_final_audit_focus", lambda *a, **k: [])
     monkeypatch.setattr(sl, "current_semantic_identity",
-                        lambda: {"audit_prompt_version": "v1",
+                        lambda _script=None: {"audit_prompt_version": "v1",
                                  "audit_sources": {"a.py": "d"}})
     cand = _candidate_script_dir(tmp_path)
     seen = {}

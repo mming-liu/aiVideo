@@ -37,7 +37,7 @@ SEM = {"audit_prompt_version": "test-v1", "prompt_source_fingerprint": "sem-test
 @pytest.fixture(autouse=True)
 def _fixed_semantic_identity(monkeypatch):
     import shared.shot_ledger as sl
-    monkeypatch.setattr(sl, "current_semantic_identity", lambda: SEM)
+    monkeypatch.setattr(sl, "current_semantic_identity", lambda _script=None: SEM)
 
 
 def _good(script=None, issues=None):

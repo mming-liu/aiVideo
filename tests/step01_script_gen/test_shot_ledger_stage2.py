@@ -176,7 +176,7 @@ def test_merge_full_scope_clears_whole_chapter_blocking_when_resolved_positive()
 @pytest.fixture
 def gate_env(monkeypatch):
     import shared.shot_ledger as sl
-    monkeypatch.setattr(sl, "current_semantic_identity", lambda: SEM)
+    monkeypatch.setattr(sl, "current_semantic_identity", lambda _script=None: SEM)
     monkeypatch.setattr(qg, "_require_duration_band", lambda record, stage: None)
     state = {}
 
