@@ -255,14 +255,96 @@ def test_bound_cross_shot_placement_keeps_the_legitimate_original_path():
     assert prop["state"] == "placed" and prop["space_id"] == "station"
 
 
+def _retiming_trial(mode):
+    _, plan, _, ir = _staging_trial()
+    goal, = plan["required_handoffs"]
+    loc = goal["reach"]["receiver"]
+    goal["allow_followup_placement"] = {"beat_ref": goal["beat_ref"], "location": loc}
+    ir["plan_sha256"] = plan_digest(plan)
+    ir["initial"]["props"]["tray"] = {"state": "placed", "location": {"space_id": "hall", "region_id": "bench"}}
+    frames = ir["shots"][0]["frames"]
+    for frame in [frames["first"], *frames["samples"], frames["last"]]:
+        frame["events"] = [event for event in frame["events"] if event.get("prop_id") != "tray"]
+    frames["last"].update(events=[_followup_event({"state": "placed", "location": loc})],
+                          visual_note="值班员将袋平放在柜台，抽开双手。")
+    frames["samples"][2]["visual_note"] = "视点对准柜台边缘，交接的双手都在画面内。"
+    frames["samples"][3]["visual_note"] = "交接双方的手指分开，镜头跟着袋口逐渐稳定。"
+    joint = frames["samples"][1].pop("handoff_marks")
+    release = copy.deepcopy(frames["samples"][2]["handoff_marks"])
+    transfer = copy.deepcopy(frames["samples"][2]["events"])
+    if mode == "overwrite_without_release_mark":
+        frames["samples"][2].pop("handoff_marks")
+    valid = copy.deepcopy(ir)
+    result_frames = valid["shots"][0]["frames"]
+    ops = []
+
+    def edit(frame, leaf, value):
+        target = result_frames[frame] if isinstance(frame, str) else result_frames["samples"][frame]
+        target[leaf] = value
+        name = frame if isinstance(frame, str) else f"samples[{frame}]"
+        ops.append({"path": f"shots[0].frames.{name}.{leaf}", "value": value})
+
+    edit(1, "handoff_marks", joint)
+    if mode != "add_joint_only":
+        edit(2, "handoff_marks", [])
+        edit(2, "events", [])
+        if mode == "earlier_preserve":
+            frame = {"segment_index": 1, "offset_ms": 600, "framing": frames["first"]["framing"],
+                     "events": transfer, "handoff_marks": release, "visual_note": "访客松指，值班员独自承稳。"}
+            result_frames["samples"].insert(2, frame)
+            ops.append({"path": "shots[0].frames.samples", "insert": 2, "value": frame})
+        else:
+            target = "last" if mode in {"overwrite_placement", "overwrite_without_release_mark"} else 3
+            edit(target, "events", transfer)
+            edit(target, "handoff_marks", release)
+    return ir, plan, {"operations": ops}, valid
+
+
+def test_retiming_cannot_move_release_behind_the_unchanged_followup():
+    ir, plan, _, _ = _retiming_trial("add_joint_only")
+    frames = ir["shots"][0]["frames"]
+    placement = frames["last"]["events"].pop()
+    frames["samples"][3]["events"] = [placement]
+    release_mark = frames["samples"][2]["handoff_marks"]
+    transfer = frames["samples"][2]["events"]
+    ready = frames["first"]["handoff_marks"]
+    joint = [{"id": "handoff", "phase": "joint", "basis": "双方同托袋底"}]
+
+    def op(token, field, value):
+        return {"path": f"shots[0].frames.{token}.{field}", "value": value}
+
+    reply = {"operations": [op("first", "handoff_marks", []),
+                            op("samples[2]", "handoff_marks", []), op("samples[2]", "events", []),
+                            op("last", "handoff_marks", release_mark), op("last", "events", transfer)]}
+    for i, offset, marks, events in (
+        (4, 2500, ready, [_followup_event({"state": "held", "actor_id": "guest"})]),
+        (5, 2700, joint, []),
+    ):
+        reply["operations"].append({"path": "shots[0].frames.samples", "insert": i, "value": {
+            "segment_index": 1, "offset_ms": offset, "framing": frames["first"]["framing"],
+            "events": events, "handoff_marks": marks, "visual_note": "交接参与者在柜台旁就位",
+        }})
+    recorded = []
+    repair = DirectorRepair(ir, plan, request_compile_patch=pytest.fail,
+                            request_audit_patch=lambda _: reply, record=lambda *items: recorded.append(items))
+    draft = repair.compile_initial()
+    assert repair.repair_audit_candidate(draft, list(required_handoff_findings(draft)), round_no=1) is None
+    assert recorded[-1][1]["diagnostic"]["code"] == "UNAUTHORIZED_HANDOFF_FOLLOWUP_EDIT"
+    assert recorded[-1][1]["diagnostic"]["evidence"]["at_ms"] == 5250
+
+
 @pytest.mark.parametrize("mode", [
     "abstain", "transfer", "temporary_staging", "return", "third_party", "no_op_write", "frozen_relay",
+    "add_joint_only", "overwrite_placement", "overwrite_without_release_mark", "later_preserve", "earlier_preserve",
 ])
 def test_required_goal_through_actual_repair_commit_and_readback(tmp_path, mode):
     if mode == "frozen_relay":
         ir, plan, reply, valid = _relay_trial()
     elif mode in {"abstain", "transfer"}:
         ir, plan, reply, valid = _without_witness("remove_transfer")
+    elif mode in {"add_joint_only", "overwrite_placement", "overwrite_without_release_mark",
+                  "later_preserve", "earlier_preserve"}:
+        ir, plan, reply, valid = _retiming_trial(mode)
     else:
         ir, plan, reply, valid = _staging_trial()
     recipient = {"return": "guest", "third_party": "tech", "no_op_write": "staff"}.get(mode)
@@ -301,7 +383,9 @@ from step01_v2.repair import DirectorRepair
 
 source, plan, reply, expected, mode = json.loads(Path("trial.json").read_text(encoding="utf-8"))
 reject = {"return": "HANDOFF_POST_RELEASE_CONFLICT", "third_party": "HANDOFF_POST_RELEASE_CONFLICT",
-          "no_op_write": "UNAUTHORIZED_HANDOFF_FOLLOWUP_EDIT"}.get(mode)
+          "no_op_write": "UNAUTHORIZED_HANDOFF_FOLLOWUP_EDIT",
+          "overwrite_placement": "UNAUTHORIZED_HANDOFF_FOLLOWUP_EDIT",
+          "overwrite_without_release_mark": "UNAUTHORIZED_HANDOFF_FOLLOWUP_EDIT"}.get(mode)
 adopt = mode != "abstain" and reject is None
 recorded = []
 directory = Path(rt.CHAPTER_DIR).resolve()
@@ -318,6 +402,11 @@ def respond(packet):
     if mode != "abstain":
         assert all(op["path"] in packet["allow_samples_insert" if "insert" in op else "allowed_updates"]
                    for op in reply["operations"]), packet
+    if "allow_followup_placement" in plan["required_handoffs"][0]:
+        lock, = packet["protected_handoff_events"]
+        assert lock["path"] == "shots[0].frames.last" and lock["at_ms"] == 6000
+        assert lock["event"] == source["shots"][0]["frames"]["last"]["events"][0]
+        lock["event"]["to"] = {}  # Mutating the request copy must not affect the actual authority.
     if source["initial"]["props"]["tray"].get("actor_id") == "staff":
         conflict, = packet["handoff_staging_conflicts"]["shots[0]"]
         assert (conflict["goal_id"], conflict["prop_id"], conflict["receiver_id"]) == ("handoff", "tray", "staff")
@@ -359,6 +448,10 @@ else:
         assert receipt["props"]["folder"]["actor_id"] == "guest"
     if mode == "temporary_staging":
         assert receipt["props"]["folder"]["actor_id"] == "staff"
+    if mode in {"add_joint_only", "later_preserve", "earlier_preserve"}:
+        assert receipt["props"]["folder"]["state"] == "placed"
+        assert receipt["props"]["folder"]["location"] == {"space_id": "hall", "region_id": "counter"}
+        assert session.source_for(saved)["shots"][0]["frames"]["last"]["events"] == source["shots"][0]["frames"]["last"]["events"]
     # Same baseline, frozen authorization and payload must yield the same result twice.
     again = DirectorRepair(source, plan, request_compile_patch=offline, request_audit_patch=respond, audit_limit=1)
     before = again.compile_initial()

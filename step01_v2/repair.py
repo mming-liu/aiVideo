@@ -10,7 +10,9 @@ from .authoring import compile_with_local_repair
 from .chapter import _compile, compile_chapter
 from .compiler import DIRECTOR_SCHEMA, SpatialIrError, _framing, _list, _object, _registry, _space_data, _text
 from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE, parse_handoff_marks
-from .handoff_evidence import handoff_staging_conflicts, verify_handoff_repair, verify_handoff_staging
+from .handoff_evidence import (
+    freeze_handoff_repair_boundary, handoff_staging_conflicts, verify_handoff_repair, verify_handoff_staging,
+)
 from .repair_event_scope import EventScopes, target_entity
 
 AUDIT_REPAIR_PROMPT = """
@@ -26,7 +28,8 @@ AUDIT_REPAIR_PROMPT += (
     "\n" + FRAME_GUIDANCE + "\n" + HANDOFF_GUIDANCE
     + "\nOnly add or change marks for the goal IDs in handoff_mark_scopes; preserve every other mark. "
     "The goal rows themselves are never writable. Do not add, remove or change independent events "
-    "after the authorized release; preserve the receiver until an independently frozen change."
+    "after the authorized release; preserve the receiver until an independently frozen change. "
+    "Preserve protected_handoff_events at their original timestamps even when release moves."
     "\nFor handoff_staging_conflicts, an occupied prop may be placed only at the listed receiver position "
     "before joint support, then picked up by the same receiver after release, with visible, plausible actions. "
     "Preserve the first-frame state and later transfers. If no supported staging is possible, abstain. "
@@ -349,9 +352,11 @@ class DirectorRepair:
         shots = sorted({p[1] for p in allowed})
         handoffs = _handoff_scopes(candidate, scopes)
         conflicts = {}
+        boundary = None
         if handoffs:
             canonical, old_ledger = _compile(original, self._plan)
             handoffs = _handoff_scopes(canonical, scopes)
+            boundary = freeze_handoff_repair_boundary(original, old_ledger, canonical["shots"], self._plan, handoffs)
             for i, goals in handoffs.items():
                 if deps := handoff_staging_conflicts(original["shots"][i], old_ledger.shots[i], goals):
                     conflicts[i] = deps
@@ -367,6 +372,7 @@ class DirectorRepair:
                   "allow_samples_insert": sorted(map(_path, insert)),
                   "handoff_mark_scopes": {f"shots[{i}]": goals for i, goals in handoffs.items()},
                   "event_scopes": event_scopes.packet(_path),
+                  "protected_handoff_events": list(boundary.events) if boundary else [],
                   "handoff_staging_conflicts": {f"shots[{i}]": list(items.values())
                                                 for i, items in conflicts.items()},
                   "target_shots": {f"shots[{i}]": original["shots"][i] for i in shots},
@@ -389,8 +395,8 @@ class DirectorRepair:
             updated = _apply(original, response, allowed, insert, event_scopes,
                              handoffs=handoffs, known_handoffs=known_handoffs)
             compiled, ledger = _compile(updated, self._plan)
-            if handoffs:
-                verify_handoff_repair(original, updated, old_ledger, ledger, compiled["shots"], handoffs)
+            if boundary is not None:
+                verify_handoff_repair(original, updated, old_ledger, ledger, compiled["shots"], handoffs, boundary)
             verify_handoff_staging(updated, compiled, ledger, conflicts)
             from step01_script_gen.constraints.world_state import replay_world_state
 

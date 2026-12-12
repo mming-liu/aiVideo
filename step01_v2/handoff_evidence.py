@@ -1,7 +1,8 @@
 """Evidence for an explicitly required visible transfer; not a physics simulator."""
 from __future__ import annotations
 
-from dataclasses import asdict
+from copy import deepcopy
+from dataclasses import asdict, dataclass
 
 from .compiler import Location, Prop, SpatialIrError, _location, _object, _ref, _registry
 from .frame_protocol import HANDOFF_PHASES as _PHASES, parse_handoff_marks
@@ -133,22 +134,91 @@ def verify_handoff_postconditions(ledger, projected_shots, required, placements)
             active.update(now)
 
 
-def verify_handoff_repair(original, updated, old_ledger, new_ledger, projected_shots, scoped):
-    """Do not let a handoff repair add/delete independent events after its release."""
-    def events_by_time(raw, shot, prop):
-        return {frame.t_ms: event for item, frame in zip(_source_frames(raw), shot.frames, strict=True)
-                for event in item["events"] if event["op"] == "set_prop" and event["prop_id"] == prop}
+def _events_by_time(raw, shot, prop):
+    return {frame.t_ms: event for item, frame in zip(_source_frames(raw), shot.frames, strict=True)
+            for event in item["events"] if event["op"] == "set_prop" and event["prop_id"] == prop}
+
+
+@dataclass(frozen=True)
+class HandoffRepairBoundary:
+    events: tuple[dict, ...]
+    landings: dict[tuple[int, str, int], frozenset[str]]
+
+
+def freeze_handoff_repair_boundary(original, ledger, projected_shots, plan, scoped):
+    """Derive protections from the original timeline, never from proposed marks."""
+    required, placements = bind_required_handoffs(plan, projected_shots, ledger)
+    placement_targets = {}
+    for goals in required.values():
+        for goal in goals:
+            if target := placements.get(goal["id"]):
+                index, loc = target
+                placement_targets.setdefault((index, goal["prop_id"]), set()).add(loc)
+
+    protected, movable = [], {}
+    for index, requested in scoped.items():
+        raw, shot = original["shots"][index], ledger.shots[index]
+        frames = tuple(zip(_source_frames(raw), shot.frames, strict=True))
+        paths = {frame.t_ms: frame.source_path for _, frame in frames}
+        for prop in sorted({goal["prop_id"] for goal in requested.values()}):
+            events = _events_by_time(raw, shot, prop)
+            changes = {frame.t_ms for prev, frame in zip(shot.frames, shot.frames[1:])
+                       if prev.props[prop] != frame.props[prop]}
+            owners = {}
+            for goal in required.get(index, ()):
+                if goal["prop_id"] != prop:
+                    continue
+                anchor = next((f.t_ms for item, f in frames if any(
+                    m["id"] == goal["id"] and m["phase"] == "release" for m in item.get("handoff_marks", ())
+                )), None)
+                expected = Prop("held", actor_id=goal["receiver_id"]).to_ir()
+                if anchor is None:
+                    anchor = next((t for t, event in events.items() if t in changes and event["to"] == expected), None)
+                if anchor is not None:
+                    owners.setdefault(anchor, set()).add(goal["id"])
+                    if goal["id"] in requested and anchor in changes and events.get(anchor, {}).get("to") == expected:
+                        key = (index, prop, anchor)
+                        movable[key] = movable.get(key, frozenset()) | {goal["id"]}
+
+            earliest = min((t for t, ids in owners.items() if ids & requested.keys()), default=None)
+            planned = placement_targets.get((index, prop), ())
+            for t, event in events.items():
+                ids = owners.get(t, set())
+                if ((event["to"]["state"] == "placed" and Location(**event["to"]["location"]) in planned)
+                        or ids - requested.keys()
+                        or (earliest is not None and t > earliest and not ids)):
+                    preceding = sorted({goal for when, goals in owners.items() if when < t
+                                        for goal in goals if goal in requested})
+                    protected.append({"shot_index": index, "prop_id": prop, "at_ms": t,
+                                      "path": paths[t], "event": deepcopy(event), "after_goals": preceding})
+    return HandoffRepairBoundary(tuple(protected), movable)
+
+
+def verify_handoff_repair(original, updated, old_ledger, new_ledger, projected_shots, scoped, boundary):
+    """Keep the pre-repair grant fixed while verifying the revised release timing."""
+    releases_by_shot = {
+        index: _verified_releases(new_ledger.shots[index], projected_shots[index].get("director_handoffs", ()), goals)
+        for index, goals in scoped.items()
+    }
+    for lock in boundary.events:
+        index, prop, t = lock["shot_index"], lock["prop_id"], lock["at_ms"]
+        shot = new_ledger.shots[index]
+        revised = _events_by_time(updated["shots"][index], shot, prop)
+        releases_before = {proof["id"] for i, row in releases_by_shot[index].items() if shot.frames[i].t_ms < t
+                           for proof in row.values()}
+        if revised.get(t) != lock["event"] or set(lock["after_goals"]) - releases_before:
+            raise SpatialIrError("UNAUTHORIZED_HANDOFF_FOLLOWUP_EDIT", lock["path"],
+                                 "Handoff repair cannot edit or reorder an event protected by the original timeline",
+                                 evidence={"prop_id": prop, "at_ms": t})
 
     for index, goals in scoped.items():
         before, after = old_ledger.shots[index], new_ledger.shots[index]
         raw_before, raw_after = original["shots"][index], updated["shots"][index]
-        releases = _verified_releases(after, projected_shots[index].get("director_handoffs", ()), goals)
+        releases = releases_by_shot[index]
         for prop in {goal["prop_id"] for goal in goals.values()}:
             times = {after.frames[i].t_ms: release[prop] for i, release in releases.items() if prop in release}
-            old = events_by_time(raw_before, before, prop)
-            new = events_by_time(raw_after, after, prop)
-            genuinely_changed = {current.t_ms for prev, current in zip(before.frames, before.frames[1:])
-                                 if prev.props[prop] != current.props[prop]}
+            old = _events_by_time(raw_before, before, prop)
+            new = _events_by_time(raw_after, after, prop)
             if old == new:
                 continue
             first = min(times, default=-1)
@@ -159,9 +229,9 @@ def verify_handoff_repair(original, updated, old_ledger, new_ledger, projected_s
                 # carried unchanged by the earlier certified release.
                 frame = next(f for f in reversed(after.frames) if f.t_ms <= t)
                 previous = [k for k in times if k < t]
-                receiver = times[max(previous)]["receiver_id"] if previous else None
-                if (t not in new and t in genuinely_changed and receiver
-                        and frame.props[prop] == Prop("held", actor_id=receiver)
+                release = times[max(previous)] if previous else None
+                if (t not in new and release and release["id"] in boundary.landings.get((index, prop, t), ())
+                        and frame.props[prop] == Prop("held", actor_id=release["receiver_id"])
                         and old[t]["to"] == frame.props[prop].to_ir()):
                     continue
                 raise SpatialIrError("UNAUTHORIZED_HANDOFF_FOLLOWUP_EDIT", frame.source_path,
