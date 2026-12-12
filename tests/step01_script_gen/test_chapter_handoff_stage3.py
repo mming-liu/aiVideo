@@ -304,3 +304,26 @@ def test_export_handoff_sanitizes_truncated_cross_character_pose_and_preserves_v
     assert chars["丙"]["pose"] == "站立"
     assert chars["丁"]["pose"] == "跪在甲的尸体旁"
     assert chars["戊"]["pose"] == "持刀与丙对峙"
+
+
+def test_typed_handoff_shares_recovery_and_flashback_boundary_with_replay():
+    lost = _typed(_shot(1, location="江边", ff=[_e("甲")], lf=[_e("甲", states=["左臂刀伤"])]),
+                  lf=[_prop("玉佩", "lost")])
+    attempted = _typed(_shot(2, location="驿站", ff=[_e("甲")], lf=[_e("甲")]),
+                       ff=[_prop("玉佩", "held", "甲", "甲准备捞回玉佩"),
+                           _prop("旧靴", "held", "甲")])
+    historical = _typed(_shot(3, location="旧宅", ff=[_e("甲", states=["右腿划伤"])],
+                              lf=[_e("甲", states=["左臂伤口已痊愈"])]),
+                        ff=[_prop("玉佩", "held", "甲", "甲拾回玉佩"),
+                            _prop("信封", "lost")])
+    historical["spatial_continuity"]["basis"] = "闪回：回到过去"
+    end_in_flashback = _typed_handoff(lost, attempted, historical)
+    assert end_in_flashback["lost_props"] == ["玉佩"]
+    assert end_in_flashback["characters"]["甲"]["carried_props"] == ["旧靴"]
+    assert end_in_flashback["persistent_states"]["injuries"][0]["states"] == ["左臂刀伤"]
+    present = _typed(_shot(4, location="驿站", ff=[_e("甲")], lf=[_e("甲")]),
+                     ff=[_prop("玉佩", "held", "甲", "甲拾回玉佩")])
+    present["spatial_continuity"]["basis"] = "回到现在，驿站门口"
+    at_present = _typed_handoff(lost, attempted, historical, present)
+    assert at_present["lost_props"] == []
+    assert at_present["characters"]["甲"]["carried_props"] == ["玉佩"]

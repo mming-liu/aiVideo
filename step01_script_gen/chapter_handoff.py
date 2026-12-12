@@ -546,11 +546,11 @@ def _persistent_source(obs: dict, leaf: str) -> str:
     return "%s.%s[%d].%s" % (root, obs["frame"], obs["index"], leaf)
 
 
-def _tail_chain(shots: list) -> set[int]:
+def _tail_chain(shots: list, *, end: int) -> set[int]:
     """Only the final shot and its explicit predecessor chain can carry a held prop out."""
     by_id = {shot.get("index"): pos for pos, shot in enumerate(shots)
              if type(shot.get("index")) is int}
-    pos = len(shots) - 1
+    pos = end
     chain = set()
     while pos >= 0:
         chain.add(pos)
@@ -572,10 +572,13 @@ def _typed_prop_handoff(script: dict, shots: list) -> "dict | None":
     not, by itself, establish possession when the chapter ends somewhere else.
     """
     from shared.spatial_contract import is_v1
-    from step01_script_gen.constraints.world_state import PROP_STATES
+    from step01_script_gen.constraints.world_state import (
+        PROP_STATES, present_timeline_shot_positions, prop_recovery_event,
+    )
 
     if not is_v1(script):
         return None
+    present = set(present_timeline_shot_positions(shots))
     ledger_present = False
     last: dict = {}
     transfers: list = []
@@ -592,6 +595,8 @@ def _typed_prop_handoff(script: dict, shots: list) -> "dict | None":
             if not isinstance(rows, list):
                 continue
             ledger_present = True
+            if pos not in present:
+                continue
             current: dict = {}
             for index, row in enumerate(rows):
                 if not isinstance(row, dict):
@@ -604,10 +609,10 @@ def _typed_prop_handoff(script: dict, shots: list) -> "dict | None":
                 holder = row.get("holder")
                 owner = holder.strip() if state == "held" and isinstance(holder, str) else ""
                 leaf = f"kfs[{frame[2:]}]" if frame.startswith("kf") else frame
-                observation = (state, owner, bool(str(row.get("event") or "").strip()))
+                observation = (state, owner, prop_recovery_event(row.get("event")))
                 item = {"prop": prop, "owner": owner, "shot": shot.get("index", pos + 1),
                         "frame": frame, "source": f"frame_prop_states.{leaf}[{index}]"}
-                if prop not in current:
+                if prop not in current or (observation[2] and current[prop][0][:2] == observation[:2]):
                     current[prop] = (observation, item)
                 elif current[prop][0][:2] != observation[:2]:
                     # Conflicting simultaneous ownership must never become a
@@ -623,7 +628,7 @@ def _typed_prop_handoff(script: dict, shots: list) -> "dict | None":
                 last[prop] = (state, owner, pos, item)
     if not ledger_present:
         return None
-    tail = _tail_chain(shots)
+    tail = _tail_chain(shots, end=max(present, default=-1)) & present
     owners = [item for state, owner, pos, item in last.values()
               if state == "held" and owner and pos in tail]
     return {
@@ -722,7 +727,14 @@ def extract_persistent_states(script: dict, *, _typed_props: dict | None = None)
             holder_transitions[holder] = {key: tr.get(key) for key in
                                           ("name", "event", "from", "to", "start", "end")}
 
-    injuries = _latest_injury_rows(observations)
+    from shared.spatial_contract import is_v1
+    from step01_script_gen.constraints.world_state import present_timeline_shot_positions
+
+    if is_v1(script):
+        present = set(present_timeline_shot_positions(shots))
+        injuries = _latest_injury_rows([row for row in observations if row["shot"] - 1 in present])
+    else:
+        injuries = _latest_injury_rows(observations)
 
     vehicles = []
     for name in sorted(last_seen):

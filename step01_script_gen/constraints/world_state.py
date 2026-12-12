@@ -144,7 +144,7 @@ _RESTYLED = re.compile(r"(?:重新|再次)(?:梳|挽|盘|束|扎|绾)[^，。；
 _RECOVERED = re.compile(r"找回|寻回|拾回|捡回|拾获|拾起|捡起|捞回|捞起|取回|拿回|领回|取来.{0,4}新的|补买|换上|换成|购入新的|替换|归还|重新获得|reacquir|retriev|replac", re.I)
 
 
-def _recovered_event(value):
+def prop_recovery_event(value):
     for clause in re.split(r"[。；，！？;,.]", _s(value)):
         for match in _RECOVERED.finditer(clause):
             if not re.search(r"未能|没有|尚未|未|没|不曾|无法|不能|未曾|不再|计划|准备|想要|打算|尝试|试图|设法|不许|禁止",
@@ -178,6 +178,30 @@ def _person_appearance(layout, aliases, appearance):
             appearance[ident] = data
         else:
             appearance.pop(ident, None)
+
+
+def temporal_reset_transition(edge):
+    """Explicit temporal boundary, separate from an ordinary scene reset."""
+    edge = _obj(edge)
+    basis = _s(edge.get("basis"))
+    if edge.get("mode") != "reset" or not basis:
+        return ""
+    for label, marker in (("present", _PRESENT), ("rewind", _REWIND)):
+        if any(not re.search(r"不(?:是|做|会)?|未|无|非|没有|避免", basis[max(0, m.start() - 4):m.start()])
+               for m in marker.finditer(basis)):
+            return label
+    return ""
+
+
+def present_timeline_shot_positions(shots):
+    """Zero-based shot positions that may contribute to the present handoff."""
+    historical = False
+    for position, shot in enumerate(shots):
+        boundary = temporal_reset_transition(_obj(shot).get("spatial_continuity"))
+        if boundary:
+            historical = boundary == "rewind"
+        if not historical:
+            yield position
 
 
 def replay_world_state(script: dict) -> dict:
@@ -223,16 +247,13 @@ def replay_world_state(script: dict) -> dict:
         if link_missing:
             prior = previous["lf"]
         reset = (typed and edge.get("mode") == "reset" and bool(_s(edge.get("basis"))))
-        basis = _s(edge.get("basis"))
-        if reset and _PRESENT.search(basis):
+        temporal = temporal_reset_transition(edge) if reset else ""
+        if temporal == "present":
             if present_timeline is not None:
                 appearance, lost, worn = present_timeline
                 present_timeline = None
                 timeline = 0
-        elif reset and any(
-            not re.search(r"不(?:是|做|会)?|未|无|非|没有|避免", basis[max(0, m.start() - 4):m.start()])
-            for m in _REWIND.finditer(basis)
-        ):
+        elif temporal == "rewind":
             if present_timeline is None:
                 present_timeline = (appearance, lost, worn)
             appearance, lost, worn = {}, {}, {}
@@ -330,7 +351,7 @@ def replay_world_state(script: dict) -> dict:
                         add("world_prop_holder_missing", pid, path, "手持状态缺少持有人")
                     if state == "placed" and data["space_id"] not in register:
                         add("world_prop_space_unknown", pid, path, "放置状态缺少登记的空间实例")
-                    if pid in lost and state != "lost" and not _recovered_event(row.get("event")):
+                    if pid in lost and state != "lost" and not prop_recovery_event(row.get("event")):
                         add("world_lost_prop_reappeared", pid, path, "上一已知状态为遗失，本帧恢复却缺拾回或替换事件")
                         continue
                     holder = aliases.get(data["holder"], data["holder"])
