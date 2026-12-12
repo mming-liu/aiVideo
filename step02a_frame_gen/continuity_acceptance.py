@@ -3,16 +3,60 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 from shared.frame_precheck import precheck_pair
+from shared.motion_segments import atoms, raw_atom_span, strip_time_label
+from step01_script_gen.weapon_states import asserted_marker
 from step01_script_gen.constraints.world_state import replay_world_state
 
-SCHEMA = "step02a.visual_continuity/2"
+SCHEMA = "step02a.visual_continuity/3"
 _VALID_CHECKS = frozenset(("pass", "needs_review", "reject"))
 _CAMERA_STATIC = frozenset(("locked", "static", "fixed", "固定", "固定机位", "镜头固定"))
 _CAMERA_DYNAMIC = frozenset(("push_in", "pull_out", "pan", "tracking", "zoom", "推镜", "拉镜",
                             "推进", "拉远", "横移", "摇镜", "跟拍"))
+
+# Compare affirmative *endpoint* evidence, not general motion anywhere in a
+# video. A movement that returns to its start pose between the two frames
+# cannot reliably be verified by just those frames.
+_ENDPOINT_ACTIONS = (
+    "侧头", "扭头", "转头", "回头", "转身", "抬手", "伸手", "收手", "挥手", "举起",
+    "探向", "挪动", "迈步", "走向", "跑向", "后退", "俯身", "站起", "跪下",
+    "合上", "打开", "放下", "松手", "落下", "脱手", "滑落", "坠落",
+    "晃动", "摇摆", "浮沉", "荡开", "洒出", "哄笑", "笑起来", "张口", "闭上眼",
+    "turns", "raises", "lowers", "steps", "laughs", "drops",
+)
+_CLAUSE_SPLIT = re.compile(r"[，。；;！?！？,\n]")
+_NONVISUAL = re.compile(r"^(?:画外|只闻|只听|闻声|环境音|旁白|内心|OS\b)|(?:没有入画|未入画|画外传来)", re.I)
+_UNCONFIRMED_MOTION = re.compile(
+    r"未(?:核对|验收|验证|检查|确认|观察|比较)|没(?:有)?(?:核对|检查|验证|确认)"
+    r"|(?:无法|难以|不能)(?:确认|辨认|判断|核对|验证)|看不清|not (?:checked|verified|assessed)",
+    re.I,
+)
+
+
+def _visible_action_markers(text):
+    return {
+        marker
+        for clause in _CLAUSE_SPLIT.split(text.lower())
+        if not _NONVISUAL.search(clause.strip())
+        for marker in _ENDPOINT_ACTIONS
+        if asserted_marker(clause, (marker,))
+    }
+
+
+def _planned_endpoint_motion(shot):
+    first = str(shot.get("ff_desc") or "").strip()
+    last = str(shot.get("lf_desc") or "").strip()
+    if not first or not last or first == last:
+        return []
+    segments = atoms(str(shot.get("motion_desc") or ""))
+    timed = [strip_time_label(part) for part in segments if raw_atom_span(part)]
+    later = timed[1:] if len(timed) > 1 else [strip_time_label(part) for part in segments]
+    planned = _visible_action_markers("；".join(later))
+    return sorted((planned & _visible_action_markers(last)) - _visible_action_markers(first))
+
 
 
 _PAIR_SHOT_FIELDS = (
@@ -148,6 +192,11 @@ def _pair(work, pair_id, left, right, checks, contract, evidence, world_issues=(
             report["issues"].append({"code": "pair_check_unanswered", "check": key,
                                      "status": "needs_review"})
             continue
+        if (key == "required_motion" and result["status"] == "pass"
+                and _UNCONFIRMED_MOTION.search(str(result["observation"]))):
+            report["issues"].append({"code": "pair_motion_unconfirmed", "check": key,
+                                     "status": "needs_review"})
+            continue
         if result["status"] != "pass":
             report["issues"].append({"code": "pair_check_" + result["status"], "check": key,
                                      "status": result["status"], "observation": result["observation"]})
@@ -179,12 +228,16 @@ def build_continuity_acceptance(script, work_dir, *, only_indices=None, evidence
             frames = replay["shots"].get(str(sid), {})
             before, after = frames.get("ff", {}), frames.get("lf", {})
             first, last = before.get("poses", {}), after.get("poses", {})
+            endpoint_motion = _planned_endpoint_motion(shot)
             if "required_motion" not in expected and (
+                endpoint_motion or
                 any(first[n] and last[n] and first[n] != last[n] for n in first.keys() & last.keys())
                 or _visible_prop_changes(before, after)
             ):
                 expected.append("required_motion")
             pair_contract = _pair_shot_contract(shot)
+            if endpoint_motion:
+                pair_contract["endpoint_motion"] = endpoint_motion
             vehicles = _common_visible_vehicles(before, after, script) if replay["typed"] else {}
             if vehicles:
                 expected.append("vehicle_geometry_continuity")

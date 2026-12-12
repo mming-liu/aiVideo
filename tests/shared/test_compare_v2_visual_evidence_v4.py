@@ -156,3 +156,28 @@ def test_character_states_bind_visible_actor_and_exact_worn_accessory_history():
     assert any(i.category == "character_state_mismatch" and i.severity == "critical" for i in result.issues)
     two["evidence"]["visibility"] = "obscured"
     assert _check({"character_states": states}, character_state_mismatch={"checks": [one, two]}).needs_review
+
+
+def test_required_details_bind_each_appearance_and_never_clear_uncertain_crop():
+    ctx = {"required_details": [
+        {"name": "甲", "appearance": "额角有伤痕"},
+        {"name": "甲", "appearance": "左臂包扎"},
+        {"name": "乙", "appearance": "右手戴护套"},
+    ]}
+    f = "required_detail_missing"
+    def row(subject, state, position, verdict="pass", visibility="visible"):
+        return _item(verdict, subject=subject, expected_state=state, location_in_frame=position,
+                     observation="对应部位可核查", visibility=visibility)
+    a = row("甲", "额角有伤痕", "画左额角")
+    b = row("甲", "左臂包扎", "画左小臂")
+    c = row("乙", "右手戴护套", "画右手部")
+    assert _check(ctx, **{f: a}).needs_review
+    assert _check(ctx, **{f: {"checks": [a, a, c]}}).needs_review
+    assert _check(ctx, **{f: {"checks": [a, b, c]}}).needs_review is False
+    assert _check(ctx, **{f: {"checks": [a, b, row("乙", "右手戴护套", "画右手部",
+                                                verdict="needs_review", visibility="cropped")]}}).needs_review
+    assert _check(ctx, **{f: _item("needs_review", visibility="cropped")}).needs_review
+    assert _check(ctx, **{f: {"checks": [a, b, row("乙", "右手戴护套", "画右边界",
+                                                visibility="cropped")]}}).needs_review is False
+    fail = _check(ctx, **{f: {"checks": [a, b, row("乙", "右手戴护套", "画右手部", verdict="fail")]}})
+    assert any(i.category == f and i.severity == "critical" for i in fail.issues)

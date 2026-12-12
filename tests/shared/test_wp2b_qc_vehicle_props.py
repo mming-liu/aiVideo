@@ -705,3 +705,34 @@ def test_production_qc_hard_rejects_visible_character_state_change(tmp_path, mon
     result = compare_v2_qc(frame, shot, "first_frame", characters=_CHARS, spatial_context=ctx)
     assert len(calls) == 1 and result.ok and not result.needs_review and result.has_hallucination
     assert [i.category for i in result.issues if i.severity == "critical"] == ["character_state_mismatch"]
+
+
+def test_production_qc_requires_evidence_for_each_required_detail(tmp_path, monkeypatch):
+    from shared.image_qc_parts.compare_v2 import compare_v2_qc
+
+    _wire_compare_mode(monkeypatch)
+    frame = _png(tmp_path / "shots" / "12" / "first_frame.png")
+    _write_snapshot(frame)
+    shot = _shot()
+    shot["frame_layouts"]["ff"][0]["states"] = ["额头有血迹", "左臂有伤口"]
+    payload = _pass_payload()
+    def observation(detail, position, status="pass", visibility="visible"):
+        return {"verdict": status, "confidence": 0.98,
+                "evidence": {"subject": "甲", "expected_state": detail, "location_in_frame": position,
+                             "observation": "对应位置可见", "visibility": visibility}}
+    forehead = observation("额头有血迹", "画左额角")
+    arm = observation("左臂有伤口", "画左手臂")
+    cases = iter([{"checks": [forehead]}, {"checks": [forehead, arm]},
+                  {"verdict": "needs_review", "evidence": {"visibility": "cropped"}}])
+    def chat(path, prompt):
+        assert "甲→额头有血迹" in prompt and "甲→左臂有伤口" in prompt
+        payload["required_detail_missing"] = next(cases)
+        return json.dumps(payload, ensure_ascii=False)
+
+    monkeypatch.setattr(iq, "_opencode_vision_chat", chat)
+    for needs_review in (True, False, True):
+        result = compare_v2_qc(frame, shot, "first_frame", characters=_CHARS,
+                               spatial_context=_spatial_context())
+        assert result.ok and result.needs_review is needs_review
+        if needs_review:
+            assert "required_detail_missing" in {r["field"] for r in result.review["fields"]}

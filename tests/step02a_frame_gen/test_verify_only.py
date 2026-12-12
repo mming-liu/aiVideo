@@ -74,6 +74,16 @@ def _fixture(tmp_path, monkeypatch):
     (d1 / ".lock_frame_first_frame").write_text("", encoding="utf-8")
     (d1 / ".lock_frame_last_frame").write_text("", encoding="utf-8")
     (d2 / ".lock_frame_first_frame").write_text("", encoding="utf-8")
+    from step02a_frame_gen.continuity_acceptance import build_continuity_acceptance
+
+    pair = build_continuity_acceptance(script, work, only_indices={1})["within_shot"][0]
+    (work / "visual_continuity_evidence.json").write_text(json.dumps({"pairs": {
+        pair["pair_id"]: {
+            "source": "human", "left_sha256": pair["left"]["sha256"],
+            "right_sha256": pair["right"]["sha256"], "contract_sha256": pair["contract_sha256"],
+            "checks": {"required_motion": {"status": "pass", "observation": "测试夹具：首帧站定，尾帧已转身"}},
+        },
+    }}, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr(va, "chapter_dir", lambda *a, **k: ch)
     monkeypatch.setenv("NOVEL_CHAPTER", "1")
     monkeypatch.setenv("BOOK_INDEX", "1")
@@ -136,3 +146,11 @@ def test_per_shot_scope_gate(monkeypatch):
     monkeypatch.setenv("VIDEO_MEDIA_POLICY", "auto")
     with pytest.raises(QualityGateError):
         m._assert_step02a_scope(report, {2}, script)      # auto ≠ shot2 first_only
+
+
+def test_verify_only_blocks_when_requested_motion_has_no_pair_evidence(tmp_path, monkeypatch):
+    ch, work = _fixture(tmp_path, monkeypatch)
+    (work / "visual_continuity_evidence.json").unlink()
+    assert va.run_verify_only(ch / "script_result.json", work,
+                              shots={1, 2}, policies={1: "auto", 2: "first_only"}) == 1
+    assert not (ch / "step02a_quality.json").exists()

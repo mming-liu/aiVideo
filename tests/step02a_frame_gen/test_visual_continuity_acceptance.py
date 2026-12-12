@@ -112,3 +112,32 @@ def test_typed_prop_loss_requires_motion_and_same_boat_requires_geometry(tmp_pat
     assert "required_motion" not in build_continuity_acceptance(script, tmp_path)["within_shot"][0][
         "required_checks"
     ]
+
+
+def test_fixed_camera_still_requires_explicit_visible_endpoint_change(tmp_path):
+    _frames(tmp_path, 1, different=True)
+    shot = {"index": 1, "camera_movement": "固定机位",
+            "ff_desc": "她手执伞站定，伞坠静止",
+            "lf_desc": "她侧头望向窗外，伞坠晃动",
+            "motion_desc": "前2秒：她执伞站定不动；2-5秒：她侧头，伞坠晃动"}
+    script = {"shots": [shot]}
+    r = build_continuity_acceptance(script, tmp_path)["within_shot"][0]
+    assert r["required_checks"] == ["fixed_camera_geometry", "required_motion"]
+    e = {"source": "human", "left_sha256": r["left"]["sha256"],
+         "right_sha256": r["right"]["sha256"], "contract_sha256": r["contract_sha256"],
+         "checks": {"fixed_camera_geometry": {"status": "pass", "observation": "同机位"}}}
+    evidence = {r["pair_id"]: e}
+    assert build_continuity_acceptance(script, tmp_path, evidence=evidence)["status"] == "NEEDS_REVIEW"
+    e["checks"]["required_motion"] = {"status": "pass", "observation": "动作未核对"}
+    assert build_continuity_acceptance(script, tmp_path, evidence=evidence)["status"] == "NEEDS_REVIEW"
+    e["checks"]["required_motion"]["observation"] = "她尾帧侧脸朝窗，伞坠偏向画左"
+    assert build_continuity_acceptance(script, tmp_path, evidence=evidence)["status"] == "PASS"
+
+
+def test_fixed_camera_offscreen_and_negated_motion_do_not_require_different_pixels(tmp_path):
+    _frames(tmp_path, 1)
+    shot = {"index": 1, "camera_movement": "固定机位",
+            "ff_desc": "她站在窗边", "lf_desc": "她没有侧头，画外传来哄笑",
+            "motion_desc": "前2秒：她不动；2-5秒：她没有侧头，画外传来哄笑"}
+    item = build_continuity_acceptance({"shots": [shot]}, tmp_path)["within_shot"][0]
+    assert item["required_checks"] == ["fixed_camera_geometry"]

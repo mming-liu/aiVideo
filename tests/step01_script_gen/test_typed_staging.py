@@ -191,3 +191,16 @@ def test_inventory_mention_is_not_a_whole_vehicle_camera_instruction():
     s = _sample()
     s["shots"][-1]["ff_desc"] = "阿淮压低声音，说今天装了整船货"
     assert not _findings(s)
+
+
+@pytest.mark.parametrize("prompt,wrong", [
+    ("不要画成木船（长3米），应按登记的5米木船绘制", False),
+    ("不得把木船（长3米）画进来；木船（长5米）入画", False),
+    ("不要画成木船（长3米），应该画木船（长4米）", True),
+    ("岸上没有人，木船（长3米）入画", True),
+    ("不要画近景但木船（长3米）仍须入画", True),
+])
+def test_vehicle_dimensions_ignore_negated_examples_only(prompt, wrong):
+    s = _sample()
+    s["shots"][-1]["prompt"] = prompt
+    assert (("world_vehicle_dimensions_conflict", "", "launch") in _findings(s)) is wrong

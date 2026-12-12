@@ -35,6 +35,9 @@ _DIMENSION = re.compile(
     r"(?:[、，, ×x]*宽\s*(?P<width>[0-9]+(?:\.[0-9]+)?)\s*米)?"
 )
 
+_SIZE_NEGATED = re.compile(r"不要|不应|不该|不得|不可|不能|禁止|切勿|避免|并非|不是|别(?:画|把|写|做)")
+_SIZE_BOUNDARY = re.compile(CLAUSES + r"|但是|但|不过|而是")
+
 
 def _cropped_vehicle(text):
     return any(_CROPPED.search(c) and _VEHICLE.search(c) for c in re.split(CLAUSES, text))
@@ -162,6 +165,9 @@ def staging_findings(shot, frame_text, coverage, assets, layout, spaces, scene_o
     if len(used_vehicles) == 1:
         space_id, (obj, _) = next(iter(used_vehicles.items()))
         for match in _DIMENSION.finditer(prompt):
+            before = _SIZE_BOUNDARY.split(prompt[:match.start()])[-1]
+            if _SIZE_NEGATED.search(before):
+                continue
             if ("车" in match["kind"]) != ("车" in str(obj.get("category") or "")):
                 continue
             changed = [(field, match[field], obj.get(f"{field}_m")) for field in ("length", "width")
