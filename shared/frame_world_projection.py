@@ -35,7 +35,7 @@ def _label(prop_id, row):
     return appearance if appearance else ""
 
 
-_LOOSE_HAIR = re.compile(r"披头散发|(?:长发|头发)(?:已)?(?:披散|披落|散开)|发髻(?:已)?(?:散乱|散开)|披散长发|(?<![\w])(?:散发|披发)$")
+_LOOSE_HAIR = re.compile(r"披头散发|(?:长发|头发|秀发)(?:已)?(?:披散|披落|披肩|散开|散乱)|发髻(?:已)?(?:散乱|散开)|披散长发|^(?:散发|披发|披散)$")
 
 
 def frame_hair_override(states):
