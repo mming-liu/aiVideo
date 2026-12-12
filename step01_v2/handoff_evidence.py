@@ -3,9 +3,9 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from .compiler import SpatialIrError, _list, _location, _object, _ref, _registry, _text
+from .compiler import SpatialIrError, _location, _object, _ref, _registry
+from .frame_protocol import HANDOFF_PHASES as _PHASES, parse_handoff_marks
 
-_PHASES = ("ready", "joint", "release")
 _GOAL_FIELDS = ("prop_id", "giver_id", "receiver_id", "reach")
 _REQUIRED_CODE = "DIRECTOR_REQUIRED_HANDOFF_UNPROVEN"
 
@@ -95,14 +95,10 @@ def verify_handoffs(raw, shot, ledger, path, *, required=(), locked_ids=()):
     marked = {key: {} for key in goals}
     for i, frame in enumerate(raw_frames):
         at = shot.frames[i].source_path + ".handoff_marks"
-        for j, raw_mark in enumerate(_list(frame.get("handoff_marks", []), at)):
-            item_path = f"{at}[{j}]"
-            mark = _object(raw_mark, item_path, required=("id", "phase", "basis"))
-            key = _ref(mark["id"], goals, item_path + ".id")
-            phase = _ref(mark["phase"], _PHASES, item_path + ".phase")
+        for key, phase, basis, item_path in parse_handoff_marks(frame.get("handoff_marks", []), goals, at):
             if phase in marked[key]:
                 raise SpatialIrError("HANDOFF_SEQUENCE_CONFLICT", item_path, "Each handoff phase needs one frame")
-            marked[key][phase] = (i, _text(mark["basis"], item_path + ".basis"))
+            marked[key][phase] = (i, basis)
     if not goals:
         return []
 
@@ -140,6 +136,8 @@ def verify_handoffs(raw, shot, ledger, path, *, required=(), locked_ids=()):
                               for p, s in shot.frames[joint].props.items()):
             raise SpatialIrError("HANDOFF_HANDS_OCCUPIED", shot.frames[joint].source_path,
                                  "The two-handed receiver must not still hold another registered prop")
-        results.append({**goal, "observations": [{"phase": phase, "frame": _frame_id(evidence[phase][0], len(shot.frames)),
-                                          "basis": evidence[phase][1]} for phase in _PHASES]})
+        results.append({**goal, "observations": [
+            {"phase": phase, "frame": _frame_id(evidence[phase][0], len(shot.frames)), "basis": evidence[phase][1]}
+            for phase in _PHASES
+        ]})
     return results
