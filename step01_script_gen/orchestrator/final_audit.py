@@ -996,6 +996,104 @@ def _blocking_shot_advisories(audit: "dict | None", blocking_records: "list | No
     return out
 
 
+
+_VERIFY_PROP_AVAILABILITY = re.compile(r"director_prop_availability\[\d+\]\.state")
+_VERIFY_PROP_OCCUPANCY = re.compile(r"frame_prop_states\.(ff|lf|kfs\[(\d+)\])\[\d+\]\.state")
+_VERIFY_UNLOCATED = frozenset(("not_present", "unknown"))
+_VERIFY_LOCATED = frozenset(("held", "placed"))
+
+
+def _director_prop_verify_refutations(issues, script, *, changed_shots, pending_issues):
+    """Disprove a replayed state assertion, without deciding G1 closure.
+
+    A broken index, missing field or absent entity alone is never a rebuttal.
+    The same prop and frame must have a unique contradictory typed state in
+    the new projection. Only exact repetitions of pending blocking evidence
+    and only changed Director shots are in scope.
+    """
+    if not script.get("step01_v2_source_sha256") or not changed_shots:
+        return issues, []
+
+    def _claim(issue):
+        return (_bare_audit_code(issue.get("code")),
+                _shot_index_of(issue.get("shot_id")),
+                str(issue.get("frame_id") or ""),
+                str(issue.get("entity_id") or ""),
+                str(issue.get("field_path") or ""),
+                str(issue.get("evidence") or "").strip())
+
+    changed = {_shot_index_of(sid) for sid in changed_shots}
+    pending = {_claim(issue) for issue in _audit_blocking_records({"issues": pending_issues})
+               if _all_issue_shot_ids(issue) == {_shot_index_of(issue.get("shot_id"))}}
+    shots = {str(shot.get("index")): shot for shot in script.get("shots", ())
+             if isinstance(shot, dict)}
+
+    def _rebut(issue):
+        if not isinstance(issue, dict):
+            return None
+        claim = _claim(issue)
+        code, shot_id, frame_id, prop_id, path, alleged = claim
+        if (code != "PROP_CONTINUITY" or claim not in pending or not prop_id
+                or shot_id not in changed or _all_issue_shot_ids(issue) != {shot_id}
+                or not re.fullmatch(r"(?:ff|lf|kf(?:0|[1-9][0-9]{0,5}))", frame_id)):
+            return None
+        shot = shots.get(shot_id)
+        if shot is None or "director_state_delta" not in shot:
+            return None
+        cited_missing = _VERIFY_PROP_AVAILABILITY.fullmatch(path)
+        cited_located = _VERIFY_PROP_OCCUPANCY.fullmatch(path)
+        if cited_missing and alleged in _VERIFY_UNLOCATED:
+            cited_table = "director_prop_availability"
+        elif cited_located and alleged in _VERIFY_LOCATED:
+            selected_frame = f"kf{cited_located[2]}" if cited_located[2] is not None else cited_located[1]
+            if selected_frame != frame_id:
+                return None
+            cited_table = "frame_prop_states"
+        else:
+            return None
+
+        occupancy = shot.get("frame_prop_states")
+        availability = shot.get("director_prop_availability", [])
+        if not isinstance(occupancy, dict) or not isinstance(availability, list):
+            return None
+        if frame_id in ("ff", "lf"):
+            rows = occupancy.get(frame_id)
+            row_base = f"frame_prop_states.{frame_id}"
+        else:
+            kfs = occupancy.get("kfs")
+            index = int(frame_id[2:])
+            rows = kfs[index] if isinstance(kfs, list) and index < len(kfs) else None
+            row_base = f"frame_prop_states.kfs[{index}]"
+        if not isinstance(rows, list):
+            return None
+        facts = [(f"{row_base}[{i}].state", row.get("state"))
+                 for i, row in enumerate(rows) if isinstance(row, dict) and row.get("id") == prop_id]
+        facts += [(f"director_prop_availability[{i}].state", row.get("state"))
+                  for i, row in enumerate(availability) if isinstance(row, dict)
+                  and row.get("id") == prop_id and row.get("frame") == frame_id]
+        if len(facts) != 1:
+            return None
+        actual_path, actual = facts[0]
+        authoritative_table = ("director_prop_availability"
+                               if actual_path.startswith("director_prop_availability") else "frame_prop_states")
+        domain = _VERIFY_UNLOCATED if authoritative_table == "director_prop_availability" else _VERIFY_LOCATED
+        if not isinstance(actual, str) or actual not in domain or actual == alleged:
+            return None
+        if str(issue.get("severity") or "").strip() not in ("hard", "visual_risk", "blocking"):
+            return None
+        return {"code": "stale_projection_prop_state", "issue": issue,
+                "cited_table": cited_table, "actual_path": actual_path, "actual_value": actual}
+
+    kept, rejected = [], []
+    for issue in issues:
+        proof = _rebut(issue)
+        if proof is None:
+            kept.append(issue)
+        else:
+            rejected.append(proof)
+    return kept, rejected
+
+
 def _merge_delta_issues(prev_issues: list, new_issues: list,
                         delta_scope: "set | None", *,
                         verify_only: bool = False,
@@ -1281,6 +1379,15 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
         pending_issues=pending_issues)
     payload["source_identity"] = _final_audit_source_identity(
         script, novel_text, plan, model)
+    # Only fresh verify-only output is rebutted. G1 still independently sees
+    # the original pending issue: no field disappearance is taken as closure.
+    if verify_only and str(result.status).strip().lower() == "ok":
+        payload["issues"], rebutted = _director_prop_verify_refutations(
+            payload["issues"], script,
+            changed_shots=changed_shots if changed_shots is not None else delta_scope,
+            pending_issues=pending_issues)
+        if rebutted:
+            payload["verify_projection_refutations"] = {"count": len(rebutted), "items": rebutted}
     # R2 / verify_only：增量终审与窄化验修合并——保留未改动镜头旧结论，
     # 在 verify_only=True 时由确定性兜底过滤未改动邻镜翻案与非 Tier-1 新条目。
     if (delta_scope or verify_only) and isinstance(prev_audit, dict) \
@@ -1433,7 +1540,7 @@ def _record_audit_diag(audit: "dict | None", *, phase: str, round_index: int,
     # v6.133：审计**失败**轮带上原始响应头与总长（成功轮不带这两个键）；
     # v6.134：parse_failed 重试发生时带真实调用次数（payload 仅 ≠1 时携带）；
     # v6.134.1：被重试覆盖的失败尝试留档（payload 仅非空时携带）
-    for _k in ("raw_text_head", "raw_text_len", "attempts", "failed_attempts"):
+    for _k in ("raw_text_head", "raw_text_len", "attempts", "failed_attempts", "verify_projection_refutations"):
         if _payload.get(_k) is not None:
             rec[_k] = _payload.get(_k)
     # v6.153（复核之十九 P1）：复用**来源**——`in_loop` = 本次提交循环里沿用上一轮

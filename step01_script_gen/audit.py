@@ -201,7 +201,13 @@ _COMPACT_SHOT_FIELDS: tuple = (
 )
 
 
-_OPTIONAL_DIRECTOR_FIELDS = ("director_prop_availability", "director_state_delta")
+_OPTIONAL_DIRECTOR_FIELDS = ("director_prop_availability", "director_state_delta", "director_vehicle_locations")
+_DIRECTOR_VERIFY_PROJECTION_RULE = (
+    "验修以本轮提交的镜头投影为准：旧 pending_issues 及其路径、数组下标、值仅是历史线索。"
+    "引用新的当前镜头时，先按实体 ID 和帧号复核实际字段及字段值；"
+    "无定位道具表可能已不再有该实体，应核对同帧道具状态表。不要把已不存在的旧值当现有证据。"
+    "真正的缺失、未见所需动作或仍未解决的问题应照常报告，明确引用当前存在的反证，明明是缺项时不得伪造值。"
+)
 _DIRECTOR_STATE_RULE = (
     "有 director_state_delta 时，逐镜把 ff_desc、motion_desc、keyframes、lf_desc 和该状态变化清单并列核对。"
     "status=unchanged 明确表示账本无状态变化，不代表文案没有动作。"
@@ -300,6 +306,7 @@ def audit_prompt_version() -> str:
          "rules": _AUDIT_RULES_TEMPLATE, "compact_fields": list(_COMPACT_SHOT_FIELDS),
          "optional_director_fields": list(_OPTIONAL_DIRECTOR_FIELDS),
          "director_state_rule": _DIRECTOR_STATE_RULE,
+         "director_verify_projection_rule": _DIRECTOR_VERIFY_PROJECTION_RULE,
          # 送审顶层键也是审查对象的一部分（2026-10-28：新增 body_duration /
          # hook_duration——时长口径变了，旧结论不得复用）。
          "payload_keys": ["hook", "shots", "total_duration", "body_duration", "hook_duration"],
@@ -733,6 +740,8 @@ def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
     if any(isinstance(s, dict) and "director_state_delta" in s for s in script.get("shots") or []):
         focus_lines += "\n- " + _DIRECTOR_STATE_RULE
     if verify_only:
+        if script.get("step01_v2_source_sha256"):
+            focus_lines += "\n- " + _DIRECTOR_VERIFY_PROJECTION_RULE
         context = _verify_only_context_block(
             novel_text, plan, script,
             changed_shots=changed_shots,
