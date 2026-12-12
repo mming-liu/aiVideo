@@ -1,0 +1,325 @@
+"""Phase 2: deterministic voice, frame timing, and independent timeline state."""
+import copy
+import json
+from pathlib import Path
+
+import pytest
+
+from shared import speech_execution as speech
+from shared.motion_segments import build_motion_segments
+from shared.plan_cache import plan_digest
+from shared.spatial_contract import VISIBILITY_REASONS, spatial_contract_findings
+from step01_script_gen.constraints.world_state import present_timeline_shot_positions, replay_world_state
+from step01_v2.chapter import compile_chapter
+from step01_v2.compiler import CHAPTER_SCHEMA, SpatialIrError
+
+FIXTURES = Path(__file__).with_name("fixtures")
+
+
+def _trial():
+    ir = json.loads((FIXTURES / "area.json").read_text(encoding="utf-8"))
+    lines = ["封条还在吗？", "在。"]
+    plan = {
+        "main_events": ["值班员甲问封条是否完好", "技术员丙回答"],
+        "required_facts": [],
+        "shot_beats": ["节拍：甲问封条｜载体：台词1", "节拍：取景回忆｜载体：画面",
+                       "节拍：丙确认｜载体：台词2"],
+        "dialogue_lines": lines,
+        "narration_lines": [],
+        "hook_spoken": [],
+        "lightweight_plan": {"contract_version": "lightweight_outline.v1"},
+        "voice_units": [
+            {"unit_uid": f"voice{i}", "source_kind": "novel_speech", "echo_text": text,
+             "speaker": name, "voice_delivery": "spoken"}
+            for i, (text, name) in enumerate(zip(lines, ("值班员甲", "技术员丙")), 1)
+        ],
+        "speech": {"schema": speech.SCHEMA, "version": speech.CONTRACT_VERSION,
+                   "voices": {f"D{i}": {"voice_delivery": "spoken", "unit_uid": f"voice{i}"}
+                              for i in (1, 2)}},
+    }
+    ir.update(schema=CHAPTER_SCHEMA, identity={"book_name": "匿名样例", "book_index": 1, "chapter_index": 1},
+              plan_sha256=plan_digest(plan))
+    motion = (("柜台上的反光逐渐收窄。", "值班员转头发问。"),
+              ("焦点由门框移至桌边。", "机位停在工作桌边。"),
+              ("画面稳定，值班员垂下手。", "画外传来短答，焦点回到柜台。"))
+    for i, (row, pair) in enumerate(zip(ir["shots"], motion)):
+        row.pop("duration_sec")
+        row["duration_ms"] = 6000
+        row["beat_refs"] = [i + 1]
+        location = "前厅" if i != 1 else "工作站"
+        row["visual"] = {
+            "prompt": f"[中景] {location}的镜头观察，构图稳定，焦点落在门框旁的轮廓。",
+            "main_subject": "值班员甲",
+            "scene": location,
+            "location": location,
+        }
+        first, last = row["frames"]
+        first["t_ms"] = 0
+        mid_a = {**first, "t_ms": 1500, "visual_note": pair[0]}
+        mid_b = {**first, "t_ms": 4500, "visual_note": pair[1]}
+        last["t_ms"] = 6000
+        row["frames"] = [first, mid_a, mid_b, last]
+        row["segments"] = [{"end_ms": 3000, "motion": pair[0]},
+                           {"end_ms": 6000, "motion": pair[1]}]
+    ir["shots"][0]["speech"] = [_window("D1", lines[0])]
+    ir["shots"][2]["speech"] = [_window("D2", lines[1], visible=False)]
+    return ir, plan
+
+
+def _window(ref, text, *, visible=True):
+    return {"voice_ref": ref, "text_span": [0, len(text)], "start_ms": 3000, "end_ms": 6000,
+            "speaker_visibility": "on_screen" if visible else "unknown",
+            "mouth_visibility": "visible" if visible else "out_of_frame",
+            "sync_requirement": "performance" if visible else "none"}
+
+
+def test_voice_schedule_carries_exact_spans_and_legacy_consumers_agree():
+    ir, plan = _trial()
+    snapshot = copy.deepcopy((ir, plan))
+    compiled = compile_chapter(ir, plan)
+    assert (ir, plan) == snapshot
+    assert compiled == compile_chapter(ir, plan)
+    first, second, third = compiled["shots"]
+    assert [shot["subtitle"] for shot in (first, second, third)] == ["封条还在吗？", "", "在。"]
+    assert first["narration_segment"] == "值班员甲：“封条还在吗？”"
+    assert first["keyframes"][0]["t_sec"] == 1.5
+    assert build_motion_segments(first) == [
+        {"start": 0.0, "end": 3.0, "text": "柜台上的反光逐渐收窄"},
+        {"start": 3.0, "end": 6.0, "text": "值班员转头发问"},
+    ]
+    report, issues = speech.gate_problems(compiled)
+    assert not issues
+    assert report["status"] == speech.STATUS_RESOLVED
+    assert report["shots"][1]["windows"][0]["text"] == "封条还在吗？"
+    assert report["shots"][3]["windows"][0]["text"] == "在。"
+    assert not replay_world_state(compiled)["findings"]
+
+
+def test_held_geometry_follows_owner_and_cross_space_keeps_unknown():
+    ir, plan = _trial()
+    script = compile_chapter(ir, plan)
+    earlier, cut = script["shots"][:2]
+    tail = next(p for p in earlier["frame_prop_states"]["lf"] if p["id"] == "folder")
+    head = next(p for p in cut["frame_prop_states"]["ff"] if p["id"] == "folder")
+    assert (tail["holder"], tail["space_id"], tail["region_id"]) == ("值班员甲", "hall", "counter")
+    assert (head["holder"], head["space_id"], head["region_id"]) == ("值班员甲", "station", "door")
+    guest = next(p for p in cut["frame_layouts"]["ff"] if p["name"] == "访客乙")
+    assert "unknown" in VISIBILITY_REASONS
+    assert (guest["presence"], guest["on_screen"], guest["visibility_reason"]) == ("present", False, "unknown")
+    findings = spatial_contract_findings(script)
+    assert not [f for f in findings if f["severity"] == "hard"]
+    assert any(f["code"] == "spatial_visibility_unverified" for f in findings)
+
+
+def test_flashback_uses_its_own_start_and_does_not_replace_present_tail():
+    ir, plan = _trial()
+    past_state = copy.deepcopy(ir["initial"])
+    past_state["actors"]["staff"] = {"space_id": "station", "region_id": "door"}
+    past_state["props"]["tray"]["location"] = {"space_id": "station", "region_id": "table"}
+    ir["flashbacks"] = [{"id": "memory", "initial": past_state}]
+    historical = ir["shots"][1]
+    historical["timeline"] = "memory"
+    historical["events"] = [event for event in historical["events"] if event["at"] != "ff"]
+    present = ir["shots"][2]
+    present["events"] = [event for event in present["events"] if event["at"] != "ff"]
+    compiled = compile_chapter(ir, plan)
+    assert list(present_timeline_shot_positions(compiled["shots"])) == [0, 2]
+    report = replay_world_state(compiled)
+    assert not report["findings"]
+    assert report["shots"]["2"]["ff"]["props"]["tray"]["space_id"] == "station"
+    assert report["shots"]["3"]["ff"]["props"]["tray"]["space_id"] == "hall"
+    assert report["shots"]["3"]["ff"]["props"]["folder"]["state"] == "held"
+
+
+@pytest.mark.parametrize(("path", "field", "value", "expected"), [
+    (("speech", 0), "voice_ref", "D99", "UNKNOWN_REFERENCE"),
+    (("speech", 0), "text_span", [0, 50], "INVALID_TEXT_SPAN"),
+    (("speech", 0), "text", "unlocked rewrite", "INVALID_IR"),
+    (("speech", 0), "start_ms", 6000, "INVALID_TIME"),
+    (("speech", 0), "end_ms", 6001, "INVALID_TIME"),
+    (("speech", 0), "end_ms", 3101, "speech_window_overflow_planned"),
+    (("speech", 0), "speaker_visibility", "off_screen", "SPEAKER_VISIBILITY_CONFLICT"),
+    (("frames", 0), "t_ms", False, "INVALID_TIME"),
+    (("frames", 1), "t_ms", 0, "INVALID_TIME"),
+    (("frames", 3), "t_ms", 5900, "INVALID_TIME"),
+    (("frames", 1), "t_ms", 3000, "LEGACY_KEYFRAME_AT_BOUNDARY"),
+    (("segments", 1), "end_ms", 5000, "INVALID_SEGMENT"),
+])
+def test_single_source_diagnostic(path, field, value, expected):
+    ir, plan = _trial()
+    ir["shots"][0][path[0]][path[1]][field] = value
+    with pytest.raises(SpatialIrError) as exc:
+        compile_chapter(ir, plan)
+    assert exc.value.code == expected
+    assert exc.value.path
+
+
+def test_identical_voice_id_from_another_plan_is_not_interchangeable():
+    ir, plan = _trial()
+    plan["dialogue_lines"][0] = "门关了吗？"
+    with pytest.raises(SpatialIrError, match="not the plan frozen") as exc:
+        compile_chapter(ir, plan)
+    assert (exc.value.code, exc.value.path) == ("PLAN_BINDING_MISMATCH", "plan_sha256")
+
+
+def test_missing_window_cannot_be_replaced_by_motion_prose():
+    ir, plan = _trial()
+    ir["shots"][0]["segments"][1]["motion"] = "画面聚焦封条，内部注释记下需要问的对象"
+    ir["shots"][0]["speech"] = []
+    with pytest.raises(SpatialIrError) as exc:
+        compile_chapter(ir, plan)
+    assert exc.value.code == "speech_window_missing"
+
+
+def test_conflicting_mouth_action_is_blocked_by_existing_speech_gate():
+    ir, plan = _trial()
+    ir["shots"][0]["mouth_blocks"] = [{"actor_id": "staff", "start_ms": 3400, "end_ms": 4000,
+                                       "reason": "嘴叼夹子"}]
+    with pytest.raises(SpatialIrError) as exc:
+        compile_chapter(ir, plan)
+    assert exc.value.code == "speech_mouth_conflict"
+
+
+
+def test_real_isolated_commit_binds_versioned_handoff(tmp_path):
+    """The semantic service alone is stubbed; no stub files can reach formal output."""
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    ir, plan = _trial()
+    # This positive control keeps coverage full throughout the first shot so
+    # legacy entry/occlusion semantics cannot confuse the compatibility test.
+    for frame in ir["shots"][0]["frames"]:
+        frame["framing"] = {"space_id": "hall", "coverage": "full"}
+    (tmp_path / "trial.json").write_text(json.dumps([ir, plan], ensure_ascii=False), encoding="utf-8")
+    env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
+               OUTPUT_BASE=str(tmp_path / "output"), BOOK_NAME=ir["identity"]["book_name"],
+               NOVEL_NAME="isolated_phase2_test", BOOK_INDEX="1", NOVEL_CHAPTER="1",
+               HOOK_ENABLED="0", STEP01_AUDIT_ONLY="1", EPISODE_SPLIT_ENABLED="0",
+               DURATION_MIN_SEC="12", DURATION_TARGET_MIN_SEC="15",
+               DURATION_TARGET_MAX_SEC="22", DURATION_MAX_SEC="30",
+               STEP01_LOG_PATH=str(tmp_path / "step01.log"), FORCE_REGEN="1")
+    proc = subprocess.run([sys.executable, "-B", "-c", _COMMIT_CHILD], cwd=tmp_path,
+                          env=env, capture_output=True, text=True, encoding="utf-8", timeout=90)
+    assert proc.returncode == 0, proc.stdout[-2500:] + proc.stderr[-4000:]
+
+
+_COMMIT_CHILD = """
+import copy
+import json
+import socket
+from pathlib import Path
+from unittest.mock import patch
+from shared.quality_gate import compute_script_revision
+from step01_script_gen import audit
+from step01_script_gen import main
+from step01_script_gen.orchestrator import runtime as rt
+from step01_v2.chapter import compile_chapter
+from step01_v2.compiler import SpatialIrError
+from step01_v2.handoff import build_bound_handoff, verify_next_initial
+
+ir, plan = json.loads(Path("trial.json").read_text(encoding="utf-8"))
+root = Path.cwd() / "output"
+directory = Path(rt.CHAPTER_DIR).resolve()
+assert directory.is_relative_to(root.resolve()), directory
+directory.mkdir(parents=True, exist_ok=True)
+calls = []
+
+def offline(*args, **kwargs):
+    raise AssertionError("Network forbidden in offline commit test")
+
+def audit_stub(novel, plan, script, **kw):
+    calls.append(compute_script_revision(script))
+    return audit.AuditResult("ok", [], "")
+
+source_text = '值班员甲问：“封条还在吗？”技术员丙答：“在。”'
+candidate = compile_chapter(ir, plan)
+with patch.object(socket.socket, "connect", offline), patch.object(audit, "run_same_model_audit_with_status", audit_stub):
+    saved, result = main._commit_step01_outputs(candidate, source_text, plan=plan, bind_identity=True,
+                                                prior_handoff_revision="")
+assert result["status"] == "COMMITTED", (result["detail"], result.get("blocking"))
+assert len(calls) == 1, calls
+verified = build_bound_handoff(ir, plan, directory)
+assert verified["source_binding"]["script_revision"] == result["revision"]
+assert verified["source_binding"]["chapter_index"] == 1
+assert verified["props"]["tray"]["location"]["space_id"] == "hall"
+
+following = copy.deepcopy(ir)
+following["identity"]["chapter_index"] = 2
+following["initial"]["actors"] = {key: actor["location"] for key, actor in verified["actors"].items()}
+following["initial"]["props"] = {
+    key: {k: v for k, v in prop.items() if k != "label"} for key, prop in verified["props"].items()
+}
+args = dict(prior_source=ir, prior_plan=plan, prior_dir=directory)
+assert verify_next_initial(following, verified, **args) == result["revision"]
+for field, bad, expected in (
+    ("identity", {**following["identity"], "chapter_index": 3}, "HANDOFF_IDENTITY_MISMATCH"),
+    ("identity", {**following["identity"], "book_name": "other"}, "HANDOFF_IDENTITY_MISMATCH"),
+    ("identity", {**following["identity"], "book_index": 2}, "HANDOFF_IDENTITY_MISMATCH"),
+    ("initial", ir["initial"], "HANDOFF_STATE_MISMATCH"),
+):
+    changed = copy.deepcopy(following)
+    changed[field] = bad
+    try:
+        verify_next_initial(changed, verified, **args)
+    except SpatialIrError as exc:
+        assert exc.code == expected, exc.as_dict()
+    else:
+        raise AssertionError("accepted wrong predecessor or initial state")
+
+damaged = copy.deepcopy(verified)
+damaged["source_binding"]["script_revision"] = "different"
+try:
+    verify_next_initial(following, damaged, **args)
+except SpatialIrError as exc:
+    assert exc.code == "STALE_OR_TAMPERED_HANDOFF", exc.as_dict()
+else:
+    raise AssertionError("accepted tampered handoff")
+changed_source = copy.deepcopy(ir)
+changed_source["shots"][0]["frames"][0]["visual_note"] += "另一个修订"
+try:
+    build_bound_handoff(changed_source, plan, directory)
+except SpatialIrError as exc:
+    assert exc.code == "HANDOFF_SOURCE_MISMATCH", exc.as_dict()
+else:
+    raise AssertionError("accepted a mismatched IR with identical spatial state")
+with (directory / "chapter_outline.cache.json").open("a", encoding="utf-8") as stream:
+    stream.write(" ")
+try:
+    build_bound_handoff(ir, plan, directory)
+except SpatialIrError as exc:
+    assert exc.code == "HANDOFF_COMMIT_UNVERIFIED", exc.as_dict()
+else:
+    raise AssertionError("accepted tampered legacy plan cache")
+"""
+
+
+def test_same_dialogue_text_cannot_silently_change_speaker_in_legacy():
+    ir, plan = _trial()
+    plan["dialogue_lines"][1] = plan["dialogue_lines"][0]
+    plan["voice_units"][1]["echo_text"] = plan["voice_units"][0]["echo_text"]
+    ir["plan_sha256"] = plan_digest(plan)
+    with pytest.raises(SpatialIrError) as exc:
+        compile_chapter(ir, plan)
+    assert exc.value.code == "LEGACY_VOICE_AMBIGUOUS"
+
+
+def test_rendered_flashback_tail_cannot_be_handed_to_next_chapter():
+    from step01_script_gen.chapter_handoff import export_handoff
+
+    ir, plan = _trial()
+    past = copy.deepcopy(ir["initial"])
+    past["props"]["tray"]["location"] = {"space_id": "station", "region_id": "table"}
+    ir["flashbacks"] = [{"id": "ending_memory", "initial": past}]
+    past_shot = copy.deepcopy(ir["shots"][1])
+    past_shot["timeline"] = "ending_memory"
+    past_shot["events"] = []
+    ir["shots"].append(past_shot)
+    script = compile_chapter(ir, plan)
+    assert list(present_timeline_shot_positions(script["shots"])) == [0, 1, 2]
+    prior = export_handoff(script, chapter_index=1, revision="isolated", rule_fingerprint="offline")
+    assert prior["scene_tail"]["location"] == "前厅"
+    assert prior["rendered_scene_tail"]["location"] == "工作站"
+    assert prior["rendered_scene_tail"]["timeline"] == "flashback"

@@ -1,7 +1,7 @@
 """Replay explicitly authored spatial facts; project only the safe v1 subset.
 
-Phase 1 intentionally has two endpoints, one framed space per endpoint, and no
-audio, time jumps, chapter publication, or prose-based state inference.
+One framed space per timestamp. The spatial-slice entry keeps its original
+two-endpoint contract; the chapter entry adds a typed clock and timeline lanes.
 """
 from __future__ import annotations
 
@@ -13,6 +13,8 @@ from shared.spatial_contract import SPACE_KINDS
 
 SCHEMA = "step01.spatial-slice/1"
 FRAME_IDS = ("ff", "lf")
+CHAPTER_SCHEMA = "step01.director-chapter/1"
+PRESENT = "present"
 
 
 class SpatialIrError(ValueError):
@@ -131,13 +133,16 @@ class Frame:
     visual_note: str
     actors: dict[str, Location]
     props: dict[str, Prop]
+    t_ms: int | None = None
 
 
 @dataclass(frozen=True)
 class Shot:
     duration_sec: float
-    frames: tuple[Frame, Frame]
+    frames: tuple[Frame, ...]
     transitions: tuple[dict, ...]
+    timeline: str = PRESENT
+    timeline_changed: bool = False
 
 
 @dataclass(frozen=True)
@@ -249,49 +254,107 @@ def _apply_events(events, actors, props, names, regions, transitions, path, fram
             props[prop] = target
 
 
-def replay_slice(source: dict) -> Replay:
-    """Validate/replay the input without mutating it or reading any external files."""
-    root = _object(deepcopy(source), "$", required=("schema", "spaces", "actors", "props", "initial", "shots"),
-                   optional=("scene_objects",))
-    if root["schema"] != SCHEMA:
-        raise SpatialIrError("INVALID_IR", "schema", f"Expected {SCHEMA}")
+def _initial_state(raw, names, labels, regions, path):
+    initial = _object(raw, path, required=("actors", "props"))
+    places = _object(initial["actors"], f"{path}.actors", required=names)
+    items = _object(initial["props"], f"{path}.props", required=labels)
+    actors = {n: _location(v, regions, f"{path}.actors.{n}") for n, v in places.items()}
+    props = {n: _prop(v, actors, regions, f"{path}.props.{n}") for n, v in items.items()}
+    return actors, props
+
+
+def _clock(value, path, *, minimum=0):
+    if type(value) is not int or not minimum <= value <= 3_600_000:
+        raise SpatialIrError("INVALID_TIME", path, f"Expected integer milliseconds in [{minimum}, 3600000]")
+    return value
+
+
+def _replay(source, *, chapter=False) -> Replay:
+    required = ("schema", "spaces", "actors", "props", "initial", "shots")
+    chapter_fields = ("identity", "plan_sha256")
+    root = _object(deepcopy(source), "$", required=required + (chapter_fields if chapter else ()),
+                   optional=("scene_objects", "flashbacks") if chapter else ("scene_objects",))
+    schema = CHAPTER_SCHEMA if chapter else SCHEMA
+    if root["schema"] != schema:
+        raise SpatialIrError("INVALID_IR", "schema", f"Expected {schema}")
     assets, spaces, regions = _space_data(root)
     names = _registry(root["actors"], "actors", required=("name",), display="name")
     labels = _registry(root["props"], "props", required=("label",))
-    initial = _object(root["initial"], "initial", required=("actors", "props"))
-    actor_places = _object(initial["actors"], "initial.actors", required=names)
-    prop_places = _object(initial["props"], "initial.props", required=labels)
-    actors = {n: _location(v, regions, f"initial.actors.{n}") for n, v in actor_places.items()}
-    props = {n: _prop(v, actors, regions, f"initial.props.{n}") for n, v in prop_places.items()}
+    states = {PRESENT: _initial_state(root["initial"], names, labels, regions, "initial")}
+    flashbacks = _registry(root.get("flashbacks", []), "flashbacks", required=("initial",))
+    for i, (lane, data) in enumerate(flashbacks.items()):
+        path = f"flashbacks[{i}]"
+        if lane == PRESENT:
+            raise SpatialIrError("DUPLICATE_ID", path + ".id", "present is reserved")
+        states[lane] = _initial_state(data["initial"], names, labels, regions, path + ".initial")
+    used_flashbacks = set()
+    previous_lane = PRESENT
     shots = []
     for index, raw in enumerate(_list(root["shots"], "shots")):
         path = f"shots[{index}]"
-        shot = _object(raw, path, required=("duration_sec", "frames"), optional=("events",))
-        duration = _positive(shot["duration_sec"], path + ".duration_sec")
+        if chapter:
+            shot = _object(raw, path, required=("duration_ms", "frames", "segments", "beat_refs", "visual"),
+                           optional=("events", "timeline", "speech", "mouth_blocks"))
+            end_ms = _clock(shot["duration_ms"], path + ".duration_ms", minimum=1)
+            duration = end_ms / 1000
+        else:
+            shot = _object(raw, path, required=("duration_sec", "frames"), optional=("events",))
+            duration = _positive(shot["duration_sec"], path + ".duration_sec")
+        lane = _ref(shot.get("timeline", PRESENT), states, path + ".timeline")
+        switch = lane != previous_lane
+        if switch and lane != PRESENT:
+            # Legacy reset supports entering a past lane from the present,
+            # not nesting or resuming a past lane without a present transition.
+            if not index or previous_lane != PRESENT or lane in used_flashbacks:
+                raise SpatialIrError("LEGACY_TIMELINE_UNREPRESENTABLE", path + ".timeline",
+                                     "Each flashback is one contiguous block entered from the present")
+            used_flashbacks.add(lane)
+        previous_lane = lane
+        actors, props = states[lane]
         shots_frames = _list(shot["frames"], path + ".frames")
-        if len(shots_frames) != len(FRAME_IDS):
-            raise SpatialIrError("INVALID_IR", path + ".frames", "Phase 1 requires exactly ff and lf")
-        by_frame: dict[str, list] = {fid: [] for fid in FRAME_IDS}
+        if (chapter and len(shots_frames) < 2) or (not chapter and len(shots_frames) != 2):
+            raise SpatialIrError("INVALID_IR", path + ".frames", "Expected ordered ff through lf")
+        frame_ids = ("ff", *(f"kf{i}" for i in range(len(shots_frames) - 2)), "lf")
+        by_frame: dict[str, list] = {fid: [] for fid in frame_ids}
         for i, event in enumerate(_list(shot.get("events", []), path + ".events")):
-            if not isinstance(event, dict) or event.get("at") not in FRAME_IDS or "op" not in event:
-                raise SpatialIrError("INVALID_IR", f"{path}.events[{i}]", "A defined event needs op and ff/lf")
-            if index == 0 and event["at"] == "ff":
-                raise SpatialIrError("INVALID_IR", f"{path}.events[{i}].at", "Use initial state for the first ff")
+            where = f"{path}.events[{i}]"
+            if not isinstance(event, dict) or event.get("at") not in frame_ids or "op" not in event:
+                raise SpatialIrError("INVALID_IR", where, "A defined event needs op and an existing frame ID")
+            if (index == 0 or switch) and event["at"] == "ff":
+                raise SpatialIrError("INVALID_IR", where + ".at",
+                                     "The first frame of a timeline boundary uses its own frozen state")
             by_frame[event["at"]].append((i, event))
         frames = []
         transitions: list[dict] = []
-        for i, (fid, frame_raw) in enumerate(zip(FRAME_IDS, shots_frames)):
+        for i, (fid, frame_raw) in enumerate(zip(frame_ids, shots_frames)):
             where = f"{path}.frames[{i}]"
-            frame = _object(frame_raw, where, required=("framing", "visual_note"))
+            required = ("framing", "visual_note") + (("t_ms",) if chapter else ())
+            frame = _object(frame_raw, where, required=required)
             framing = _framing(frame["framing"], regions, where + ".framing")
             note = _text(frame["visual_note"], where + ".visual_note")
+            t_ms = None
+            if chapter:
+                t_ms = _clock(frame["t_ms"], where + ".t_ms")
+                if ((fid == "ff" and t_ms != 0) or (fid == "lf" and t_ms != end_ms)
+                        or (fid not in FRAME_IDS and t_ms >= end_ms)
+                        or (frames and t_ms <= frames[-1].t_ms)):
+                    raise SpatialIrError("INVALID_TIME", where + ".t_ms",
+                                         "Expected strict chronological order from 0 to duration_ms")
             _apply_events(by_frame[fid], actors, props, names, regions, transitions,
-                          path, fid, "prev" if fid == "ff" else "ff")
-            frames.append(Frame(framing, note, dict(actors), dict(props)))
-        shots.append(Shot(duration, (frames[0], frames[1]), tuple(transitions)))
+                          path, fid, frame_ids[i - 1] if i else "prev")
+            frames.append(Frame(framing, note, dict(actors), dict(props), t_ms))
+        shots.append(Shot(duration, tuple(frames), tuple(transitions), lane, switch))
     if not shots:
         raise SpatialIrError("INVALID_IR", "shots", "Expected at least one shot")
+    unused = flashbacks.keys() - used_flashbacks
+    if unused:
+        raise SpatialIrError("UNUSED_TIMELINE", "flashbacks", f"Unused flashback lanes: {sorted(unused)}")
     return Replay(names, labels, spaces, assets, tuple(shots))
+
+
+def replay_slice(source: dict) -> Replay:
+    """Validate/replay a Phase 1 slice without mutating it or reading any files."""
+    return _replay(source)
 
 
 def _project_frame(ledger: Replay, frame: Frame, path: str) -> dict:
@@ -313,6 +376,7 @@ def _project_frame(ledger: Replay, frame: Frame, path: str) -> dict:
             row.update(asdict(state.location))
         else:
             row["holder"] = ledger.actors[state.actor_id]["name"]
+            row.update(asdict(frame.actors[state.actor_id]))
         props.append(row)
     sid = frame.framing.space_id
     has_asset = "scene_object" in ledger.spaces[sid] and bool(frame.framing.included_regions)
@@ -320,9 +384,7 @@ def _project_frame(ledger: Replay, frame: Frame, path: str) -> dict:
             "frame_assets": [sid] if has_asset else []}
 
 
-def compile_slice(source: dict) -> dict:
-    """Produce an isolated script fragment, never a commit or production manifest."""
-    ledger = replay_slice(source)
+def _project(ledger: Replay) -> dict:
     spaces = []
     for item in ledger.spaces.values():
         out = deepcopy(item)
@@ -334,16 +396,34 @@ def compile_slice(source: dict) -> dict:
     shots = []
     for index, shot in enumerate(ledger.shots):
         buckets = {}
-        for i, (fid, frame) in enumerate(zip(FRAME_IDS, shot.frames)):
+        for i, frame in enumerate(shot.frames):
+            first = i == 0
+            last = i == len(shot.frames) - 1
+            fid = "ff" if first else "lf" if last else "kfs"
             path = f"shots[{index}].frames[{i}].framing"
             for key, value in _project_frame(ledger, frame, path).items():
-                buckets.setdefault(key, {})[fid] = value
+                bucket = buckets.setdefault(key, {})
+                if fid == "kfs":
+                    bucket.setdefault(fid, []).append(value)
+                else:
+                    bucket[fid] = value
         out = {"index": index + 1, "duration_sec": shot.duration_sec,
-               "ff_desc": shot.frames[0].visual_note, "lf_desc": shot.frames[1].visual_note,
+               "ff_desc": shot.frames[0].visual_note, "lf_desc": shot.frames[-1].visual_note,
                "spatial_transitions": list(shot.transitions), **buckets}
-        if index:
+        if shot.timeline_changed:
+            # Adapter constants: existing temporal_reset_transition() recognizes these.
+            out["spatial_continuity"] = {
+                "mode": "reset",
+                "basis": "return to present" if shot.timeline == PRESENT else "flashback",
+            }
+        elif index:
             out["spatial_continuity"] = {"mode": "continuous", "prev_shot": index}
         shots.append(out)
     return {"spatial_contract": {"version": 1, "spaces": spaces}, "scene_objects": assets,
             "characters": [{"identifier": a["name"]} for a in ledger.actors.values()],
             "shots": shots}
+
+
+def compile_slice(source: dict) -> dict:
+    """Produce an isolated script fragment, never a commit or production manifest."""
+    return _project(replay_slice(source))

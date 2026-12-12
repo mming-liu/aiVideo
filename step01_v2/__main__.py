@@ -10,9 +10,16 @@ from .compiler import SpatialIrError, compile_slice
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("input", type=Path)
+    parser.add_argument("--plan", type=Path, help="Frozen plan JSON for a Phase 2 chapter")
     args = parser.parse_args()
     try:
-        result = compile_slice(json.loads(args.input.read_text(encoding="utf-8-sig")))
+        source = json.loads(args.input.read_text(encoding="utf-8-sig"))
+        if args.plan:
+            from .chapter import compile_chapter
+
+            result = compile_chapter(source, json.loads(args.plan.read_text(encoding="utf-8-sig")))
+        else:
+            result = compile_slice(source)
     except SpatialIrError as exc:
         print(json.dumps({"status": "BLOCK", "error": exc.as_dict()}, ensure_ascii=False), file=sys.stderr)
         return 2
