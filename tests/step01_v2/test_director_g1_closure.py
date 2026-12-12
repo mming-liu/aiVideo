@@ -148,4 +148,3 @@ def test_director_g1_rejects_stale_reused_index_and_other_entity():
     assert g1._director_g1_repair_targets(before, before, issue) == [target]
     assert g1._director_g1_repair_targets(before, script([row("Y"), row("X")]), issue) == []
     assert g1._director_g1_repair_targets(before, script([]), issue) == []
-
