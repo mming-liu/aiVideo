@@ -1,11 +1,13 @@
+import json
 from collections import Counter
 from copy import deepcopy
 from types import SimpleNamespace
 
 import pytest
 
+from _text_gen.agent_plan_provider import preview_wire
 from step01_script_gen import main
-from step01_script_gen.orchestrator import repair_feedback
+from step01_script_gen.orchestrator import repair_feedback, repair_prompt
 from step01_script_gen.orchestrator.repair_feedback import coded_line
 from step01_script_gen.quality_issues import Issue, _persistent_state_dropped_issues
 
@@ -97,3 +99,37 @@ def test_one_frame_with_same_code_but_different_context_is_not_absorbed(separate
     assert len(tasks) == 1
     assert shown == {"shot_1": ["[persistent_state_dropped] distinct frame"]}
     assert len(tasks[0]["targets"]["shot_1"]) == 2
+
+
+def test_structured_repair_wire_compacts_json_without_changing_evidence(monkeypatch):
+    shot = _shot(1, a=["case stays attached"], b=["case stays attached"])
+    shot["shot_note"] = 'Keep  original spacing and "quoted text".'
+    shots = {"shot_1": shot}
+    picked = {"shot_1": ["[rule] keep state"]}
+    state = {"1": {"support": "seat", "before": ["carrier", "case"]}}
+    feedback = {
+        "shots": {"shot_1": {"warnings": picked["shot_1"], "audit_issues": [
+            {"field_path": "frame_layouts.ff", "evidence": "line one\nline two"},
+        ]}},
+    }
+    monkeypatch.setattr(repair_prompt, "build_world_state_context", lambda *_: state)
+    turns = [
+        repair_prompt.build_input_turn(picked, shots, None, "", [], script={}),
+        repair_prompt.build_repair_turn(feedback, "", "", "", shots, picked),
+    ]
+    payloads = [{"hook": None, "shots": shots, "world_state_read_only": state}, feedback]
+    versions = []
+    for compact in (True, False):
+        user_inputs = []
+        for content, expected in zip(turns, payloads, strict=True):
+            start, remainder = content.split("```json\n", 1)
+            block, end = remainder.split("\n```", 1)
+            assert json.loads(block) == expected
+            if not compact:
+                block = json.dumps(expected, ensure_ascii=False, indent=1)
+            user_inputs.append({"role": "user", "content": start + "```json\n" + block + "\n```" + end})
+        req = main.TextGenerationRequest(system_prompt="repair", user_prompt="fallback", user_inputs=user_inputs)
+        payload, wire = preview_wire(req)
+        assert payload["messages"][1:] == user_inputs
+        versions.append(len(wire))
+    assert versions[0] < versions[1]

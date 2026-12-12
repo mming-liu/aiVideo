@@ -93,7 +93,7 @@ def build_input_turn(picked: dict, shots_by_id: dict, bank, novel_text: str,
     if world_state := build_world_state_context(script, picked):
         repair_context["world_state_read_only"] = world_state
     current_script_json = _json.dumps(
-        repair_context, ensure_ascii=False, indent=1, default=str,
+        repair_context, ensure_ascii=False, separators=(",", ":"), default=str,
     )
 
     char_anchors_str = ""
@@ -167,7 +167,7 @@ def build_repair_turn(feedback_json: dict, top3_hint: str, retry_feedback: str,
     return (
         "## REPAIR FEEDBACK（按 shot 分组）\n"
         "```json\n"
-        f"{_json.dumps(feedback_json, ensure_ascii=False, indent=1)}\n"
+        f"{_json.dumps(feedback_json, ensure_ascii=False, separators=(',', ':'))}\n"
         "```\n\n"
         + top3_hint + retry_feedback + effect_conflict_block +
         "## TASK（整镜替换修复）\n"
