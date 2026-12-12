@@ -19,7 +19,7 @@ def _pending_scope():
 
 def test_only_frozen_target_authorizes_mark_without_making_goals_writable():
     source, derived, issue = _pending_scope()
-    allowed, insert, scopes = _allowed(source, derived, [issue])
+    allowed, insert, scopes, event_scopes = _allowed(source, derived, [issue])
     handoffs = _handoff_scopes(derived, scopes)
     assert set(handoffs[0]) == {"required"}
     assert _parts("shots[0].handoffs[0]") not in allowed
@@ -28,25 +28,25 @@ def test_only_frozen_target_authorizes_mark_without_making_goals_writable():
     current = source["shots"][0]["frames"]["last"]["handoff_marks"]
     value = [*current, {"id": "required", "phase": "release", "basis": "Only the receiver supports the prop."}]
     proposal = {"operations": [{"path": path, "value": value}]}
-    updated = _apply(source, proposal, allowed, insert, handoffs=handoffs, known_handoffs={0: {"required"}})
+    updated = _apply(source, proposal, allowed, insert, event_scopes, handoffs=handoffs, known_handoffs={0: {"required"}})
     assert updated["shots"][0]["frames"]["last"]["handoff_marks"] == value
     assert source["shots"][0]["frames"]["last"]["handoff_marks"] == current
 
     bad = deepcopy(proposal)
     bad["operations"][0]["value"].pop(0)
     with pytest.raises(SpatialIrError) as caught:
-        _apply(source, bad, allowed, insert, handoffs=handoffs, known_handoffs={0: {"required"}})
+        _apply(source, bad, allowed, insert, event_scopes, handoffs=handoffs, known_handoffs={0: {"required"}})
     assert caught.value.code == "UNAUTHORIZED_HANDOFF_MARK"
 
 
 def test_proposed_sample_mark_uses_exact_parser_path():
     source, derived, issue = _pending_scope()
-    allowed, insert, scopes = _allowed(source, derived, [issue])
+    allowed, insert, scopes, event_scopes = _allowed(source, derived, [issue])
     handoffs = _handoff_scopes(derived, scopes)
     sample = deepcopy(source["shots"][0]["frames"]["samples"][0])
     sample["handoff_marks"] = [{"id": "required", "phase": "wrong", "basis": "Invalid stage."}]
     proposal = {"operations": [{"path": "shots[0].frames.samples", "insert": 0, "value": sample}]}
     with pytest.raises(SpatialIrError) as caught:
-        _apply(source, proposal, allowed, insert, handoffs=handoffs, known_handoffs={0: {"required"}})
+        _apply(source, proposal, allowed, insert, event_scopes, handoffs=handoffs, known_handoffs={0: {"required"}})
     assert caught.value.code == "UNKNOWN_REFERENCE"
     assert caught.value.path == "shots[0].frames.samples[0].handoff_marks[0].phase"

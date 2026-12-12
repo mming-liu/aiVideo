@@ -10,8 +10,10 @@ from .authoring import compile_with_local_repair
 from .chapter import compile_chapter
 from .compiler import DIRECTOR_SCHEMA, SpatialIrError, _framing, _list, _object, _registry, _space_data, _text
 from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE, parse_handoff_marks
+from .repair_event_scope import EventScopes, target_entity
 
 AUDIT_REPAIR_PROMPT = """
+只修改 event_scopes 在该路径授权的实体与事件类型。其他事件不得增删、改写或重排。
 你修复已经通过编译、但被终审阻断的 Authoring IR。修复真实矛盾而非把句子删掉；保留原文因果、时间线和全部台词。
 仅输出 {"operations":[{"path":"白名单中的 exact_path","value":替换值}]}；若无证据或可执行范围，输出 {"abstain":true}。
 只修改 allowed_updates 明列的路径。仅对 allow_samples_insert 明列的路径可改用 {"path":"...frames.samples","insert":整数下标,"value":新的一帧}。
@@ -78,6 +80,7 @@ def _allowed(source, projected, blockers):
     allowed = set()
     insert = set()
     scopes = []
+    event_scopes = EventScopes()
     for issue in blockers:
         if not isinstance(issue, dict) or issue.get("repairable") is False:
             continue
@@ -103,6 +106,7 @@ def _allowed(source, projected, blockers):
             prefix = ("shots", shot_id - 1)
             frames = _frames(raw)
             touches = set()
+            entity = target_entity(source, derived, key, target.get("entity_id") or issue.get("entity_id"))
             if root in {"ff_desc", "lf_desc"}:
                 touches.add((*prefix, "frames", "first" if root == "ff_desc" else "last", "visual_note"))
             elif root == "prompt":
@@ -112,14 +116,26 @@ def _allowed(source, projected, blockers):
                 touches.update((*prefix, "segments", i, "motion") for i in indexes if i < len(raw["segments"]))
                 # Motion suggesting an already audited state change may require
                 # a matching event, but cannot change shot time or another shot.
-                if str(issue.get("code", "")).upper().endswith(("PROP_CONTINUITY", "FACT_MISSING")):
-                    touches.update((*prefix, "frames", *f, "events") for f in frames.values())
-                    insert.add((*prefix, "frames", "samples"))
+                if entity is not None and str(issue.get("code", "")).upper().endswith(("PROP_CONTINUITY", "FACT_MISSING")):
+                    frame = issue.get("frame_id") if _shot_id(issue.get("shot_id")) == shot_id else None
+                    affected = [frames[frame]] if frame in frames else list(frames.values())
+                    touches.update((*prefix, "frames", *f, "events") for f in affected)
+                    if frame not in frames:
+                        sample_path = (*prefix, "frames", "samples")
+                        insert.add(sample_path)
+                        event_scopes.grant(sample_path, entity)
             elif root == "director_required_handoffs":
-                if _handoff_goal(issue, key, derived):
+                # The issue entity is the goal ID, not an actor/prop ID.
+                entity = None
+                if goal := _handoff_goal(issue, key, derived):
                     touches.update((*prefix, "frames", *frame, leaf) for frame in frames.values()
                                    for leaf in ("framing", "events", "handoff_marks"))
-                    insert.add((*prefix, "frames", "samples"))
+                    sample_path = (*prefix, "frames", "samples")
+                    insert.add(sample_path)
+                    for path in [sample_path, *(p for p in touches if p[-1] == "events")]:
+                        event_scopes.grant(path, ("prop", goal["prop_id"]))
+                        for role in ("giver_id", "receiver_id"):
+                            event_scopes.grant(path, ("actor", goal[role]), ops={"move"})
             elif root in _STATE_FIELDS:
                 frame = None
                 if len(key) > 1 and key[1] in ("ff", "lf"):
@@ -133,21 +149,29 @@ def _allowed(source, projected, blockers):
                         frame = row.get("frame") if isinstance(row, dict) else None
                     except (KeyError, TypeError, IndexError):
                         pass
+                if frame not in frames and _shot_id(issue.get("shot_id")) == shot_id:
+                    frame = issue.get("frame_id")
                 affected = [frames[frame]] if frame in frames else list(frames.values())
                 if root == "director_frame_views":
                     touches.update((*prefix, "frames", *f, "framing") for f in affected)
                 else:
                     fields = ("events", "framing", "visual_note") if root in {"frame_layouts", "frame_coverage"} else ("events",)
                     touches.update((*prefix, "frames", *f, leaf) for f in affected for leaf in fields)
-                    insert.add((*prefix, "frames", "samples"))
+                    if frame not in frames and entity is not None:
+                        sample_path = (*prefix, "frames", "samples")
+                        insert.add(sample_path)
+                        event_scopes.grant(sample_path, entity)
             elif root == "keyframes" and len(key) >= 2 and isinstance(key[1], int) and f"kf{key[1]}" in frames:
                 touches.add((*prefix, "frames", *frames[f"kf{key[1]}"], "visual_note"))
             if touches:
                 mapped_issue = True
                 allowed.update(touches)
+                for path in touches:
+                    if path[-1] == "events":
+                        event_scopes.grant(path, entity)
         if mapped_issue:
             scopes.append(deepcopy(issue))
-    return allowed, insert, scopes
+    return allowed, insert, scopes, event_scopes
 
 
 def _handoff_scopes(candidate, scopes):
@@ -170,7 +194,7 @@ def _protected_marks(shot, allowed):
             (protected := [mark for mark in frame.get("handoff_marks", []) if mark["id"] not in allowed])}
 
 
-def _apply(source, response, allowed, insert, *, handoffs=None, known_handoffs=None):
+def _apply(source, response, allowed, insert, event_scopes, *, handoffs=None, known_handoffs=None):
     if not isinstance(response, dict) or response.keys() != {"operations"}:
         raise ValueError("Expected only operations")
     ops = response["operations"]
@@ -207,6 +231,8 @@ def _apply(source, response, allowed, insert, *, handoffs=None, known_handoffs=N
 
     for where, value in edited:
         validate(where, value)
+        if where[-1] == "events":
+            event_scopes.verify(where, _get(source, where), value, _path(where))
     # Apply insertions after edits so an insertion cannot redirect a subsequent
     # path to a different sample. A new sample is fully checked by recompilation.
     for where, index, sample in additions:
@@ -220,6 +246,7 @@ def _apply(source, response, allowed, insert, *, handoffs=None, known_handoffs=N
             validate((*sample_path, field), sample[field])
         if "handoff_marks" in sample:
             validate((*sample_path, "handoff_marks"), sample["handoff_marks"])
+        event_scopes.verify(where, [], sample["events"], _path((*sample_path, "events")))
         samples.insert(index, deepcopy(sample))
     for i, (before, after) in enumerate(zip(source["shots"], current["shots"], strict=True)):
         goal_ids = handoffs.get(i, {})
@@ -296,7 +323,7 @@ class DirectorRepair:
         if self.audit_calls >= self.audit_limit:
             self.last_rejection = "audit_repair_cap"
             return None
-        allowed, insert, scopes = _allowed(original, candidate, blocking)
+        allowed, insert, scopes, event_scopes = _allowed(original, candidate, blocking)
         if not allowed:
             self.last_rejection = "no_executable_audit_targets"
             return None
@@ -306,6 +333,7 @@ class DirectorRepair:
                   "allowed_updates": sorted(map(_path, allowed)),
                   "allow_samples_insert": sorted(map(_path, insert)),
                   "handoff_mark_scopes": {f"shots[{i}]": goals for i, goals in handoffs.items()},
+                  "event_scopes": event_scopes.packet(_path),
                   "target_shots": {f"shots[{i}]": original["shots"][i] for i in shots},
                   "unchanged_context": {f"shots[{j}]": original["shots"][j]
                                         for i in shots for j in (i - 1, i + 1)
@@ -323,7 +351,8 @@ class DirectorRepair:
         try:
             known_handoffs = {i: {row["id"] for row in shot.get("director_required_handoffs", [])}
                               for i, shot in enumerate(candidate["shots"])}
-            updated = _apply(original, response, allowed, insert, handoffs=handoffs, known_handoffs=known_handoffs)
+            updated = _apply(original, response, allowed, insert, event_scopes,
+                             handoffs=handoffs, known_handoffs=known_handoffs)
             compiled = compile_chapter(updated, self._plan)
             from step01_script_gen.constraints.world_state import replay_world_state
 

@@ -291,6 +291,12 @@ def _location_state(place):
     return asdict(place) if place is not None else {"state": "absent"}
 
 
+EVENT_ID_FIELDS = {
+    "enter": ("actor", "actor_id"), "move": ("actor", "actor_id"), "exit": ("actor", "actor_id"),
+    "set_prop": ("prop", "prop_id"), "move_vehicle": ("vehicle", "space_id"),
+}
+
+
 def _apply_events(events, actors, props, vehicles, origins, names, spaces, regions, transitions, frame_id, prev_id):
     seen = set()
     for where, raw, frame_owned in events:
@@ -298,23 +304,22 @@ def _apply_events(events, actors, props, vehicles, origins, names, spaces, regio
             raise SpatialIrError("INVALID_IR", where, "A defined event needs an operation")
         fields = ("op", "basis") + (() if frame_owned else ("at",))
         op = raw["op"]
-        if op == "move" or (frame_owned and op in ("enter", "exit")):
-            data = _object(raw, where, required=(*fields, "actor_id") + (() if op == "exit" else ("to",)))
-            entity = _ref(data["actor_id"], actors, where + ".actor_id")
-            key = "actor", entity
+        kind, id_field = EVENT_ID_FIELDS.get(op, (None, None)) if isinstance(op, str) else (None, None)
+        if kind == "actor" and (op == "move" or frame_owned):
+            data = _object(raw, where, required=(*fields, id_field) + (() if op == "exit" else ("to",)))
+            entity = _ref(data[id_field], actors, f"{where}.{id_field}")
             target = None if op == "exit" else _location(data["to"], regions, where + ".to")
-        elif op == "set_prop":
-            data = _object(raw, where, required=(*fields, "to", "prop_id"))
-            entity = _ref(data["prop_id"], props, where + ".prop_id")
-            key = "prop", entity
+        elif kind == "prop":
+            data = _object(raw, where, required=(*fields, "to", id_field))
+            entity = _ref(data[id_field], props, f"{where}.{id_field}")
             target = _prop(data["to"], actors, regions, where + ".to")
-        elif frame_owned and op == "move_vehicle":
-            data = _object(raw, where, required=(*fields, "space_id", "to"), optional=("from",))
-            entity = _phase2_vehicle(data["space_id"], spaces, where + ".space_id")
-            key = "vehicle", entity
+        elif frame_owned and kind == "vehicle":
+            data = _object(raw, where, required=(*fields, id_field, "to"), optional=("from",))
+            entity = _phase2_vehicle(data[id_field], spaces, f"{where}.{id_field}")
             target = _vehicle_location(data["to"], spaces, regions, where + ".to")
         else:
             raise SpatialIrError("UNSUPPORTED_EVENT", where + ".op", "Unsupported operation for this IR version")
+        key = kind, entity
         basis = _text(data["basis"], where + ".basis")
         if key in seen:
             raise SpatialIrError("CONFLICTING_EVENTS", where, "Only one change per entity and frame")
