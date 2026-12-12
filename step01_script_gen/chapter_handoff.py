@@ -435,7 +435,7 @@ def _attribute(clause: str, start: int, end: int, cls: str, names) -> str:
     return n
 
 
-def _is_dead(entry: dict) -> bool:
+def _is_dead(entry: dict, cast=()) -> bool:
     """帧布局条目**本身**是否已是尸身（不是"贴身守着具尸体"）.
 
     2026-12-06 复核 P1：旧实现直接对 `pose + states` 跑全部三轨，于是
@@ -449,10 +449,23 @@ def _is_dead(entry: dict) -> bool:
     """
     if not isinstance(entry, dict):
         return False
-    blob = " ".join([str(entry.get("pose") or "")]
-                    + [str(s) for s in entry.get("states") or []])
-    cleaned = _strip_observed_corpse(blob)
-    return any(cls == "result" for _, _, _, cls in _death_hits(cleaned))
+    owner = str(entry.get("name") or "").strip()
+    names = {name for name in (*cast, owner) if name}
+    descriptions = [str(entry.get("pose") or ""), *(str(s) for s in entry.get("states") or [])]
+    for text in descriptions:
+        for clause in _clauses(_strip_observed_corpse(text)):
+            for start, end, _, cls in _death_hits(clause):
+                if cls != "result":
+                    continue
+                # 条目可以记录观察者的动作，例如「俯身确认另一人气绝」。
+                # 不把宾语的状态转给条目所有者；即使宾语没点名，观察本身也不是自体死亡。
+                before = clause[:start]
+                if re.search(r"确认|发现|得知|察觉|看见|听闻|目睹|判定", before):
+                    continue
+                who = _attribute(clause, start, end, cls, names)
+                if not who or who == owner:
+                    return True
+    return False
 
 
 def _explicit_fatal_victims(script: dict, shots: list) -> set:
@@ -738,7 +751,7 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
                 name = str(e.get("name") or "").strip()
                 if not name:
                     continue
-                if _is_dead(e):
+                if _is_dead(e, known_names):
                     ever_dead.setdefault(name, idx)
                     death_evidence.setdefault(name, {
                         "shot": idx + 1, "marker": "帧布局pose/states",
@@ -933,11 +946,13 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
                                          for c in ff_clauses)}
     problems = []
     ff = _layout(first, "ff")
+    cast = {str(entry.get("name") or "").strip() for entry in ff}
+    cast.update((handoff.get("characters") or {}).keys())
     if not flashback:
         for _i, e in enumerate(ff):
             name = str(e.get("name") or "")
             # 尸身连续入镜是连续性正确；只有写成活着的样子才是穿帮
-            if name in dead and e.get("on_screen") is not False and not _is_dead(e):
+            if name in dead and e.get("on_screen") is not False and not _is_dead(e, cast):
                 problems.append(_issue(
                     "dead_on_screen", "hard",
                     "已故角色 %s 在开篇首帧以活人样子在场，且开篇无回忆/闪回标记" % name,

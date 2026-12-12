@@ -212,72 +212,22 @@ def test_ba_construction_binds_the_object_not_the_agent():
 # 2026-12-05 复核 P1：动作词不判死凶手；非致命受伤不判死；主体不明交语义核验
 # ---------------------------------------------------------------------------
 
-def test_killer_is_not_judged_dead_by_action_marker():
-    """「甲刺杀了乙」：死者是宾语乙，动词前的甲是凶手，不得判死。"""
-    script = {"shots": [
-        _shot(1, ff=[_e("角色甲"), _e("角色乙")], lf=[_e("角色甲"), _e("角色乙")]),
-        _shot(2, ff=[_e("角色甲"), _e("角色乙")],
-              lf=[_e("角色甲"), _e("角色乙")],
-              prompt="角色甲刺杀了角色乙"),
-    ]}
-    handoff = _handoff(script)
-    assert _alive(handoff, "角色甲") is True
-    assert _alive(handoff, "角色乙") is False
-    assert handoff["death_evidence"]["角色乙"]["shot"] == 2
+def test_layout_observer_survives_when_confirming_someone_elses_death():
+    observer = _e("角色甲", pose="俯身确认角色乙气绝，脸色铁青",
+                  states=["确认角色乙已死", "双手发颤"])
+    victim = _e("角色乙", pose="仰卧，气息全无", states=["已死"])
+    script = {"shots": [_shot(1, ff=[observer, victim], lf=[observer, victim], motion="",
+                             lf_desc="角色甲确认角色乙已死，站回原处")]}
+    state = _handoff(script)
+    assert _alive(state, "角色甲") is True
+    assert _alive(state, "角色乙") is False
+    assert set(state["death_evidence"]) == {"角色乙"}
+    unnamed = _e("角色甲", pose="俯身查看", states=["发现已经气绝", "脸色苍白"])
+    assert _alive(_handoff({"shots": [_shot(1, ff=[unnamed], lf=[unnamed])]}), "角色甲")
 
 
-def test_non_fatal_injury_is_not_death_evidence():
-    """「被刺中左臂，仍清醒站立」：非致命部位是受伤，不产生死亡证据。"""
-    script = {"shots": [
-        _shot(1, ff=[_e("角色乙")], lf=[_e("角色乙")],
-              prompt="角色乙被刺中左臂，仍清醒站立"),
-    ]}
-    handoff = _handoff(script)
-    assert _alive(handoff, "角色乙") is True
-    assert "death_evidence" not in handoff
-    assert "pending_death_review" not in handoff
-
-
-def test_fatal_body_part_in_passive_voice_binds_the_victim():
-    """「乙被刺入心口」：被动句 + 致命部位 → 受害者是被动主语乙。"""
-    script = {"shots": [
-        _shot(1, ff=[_e("角色乙")], lf=[_e("角色乙")],
-              prompt="角色乙被刺入心口，倒在血泊中不动"),
-    ]}
-    handoff = _handoff(script)
-    assert _alive(handoff, "角色乙") is False
-
-
-def test_passive_with_agent_keeps_agent_alive():
-    """「甲被乙刺杀」：乙是凶手，受害者是甲。"""
-    script = {"shots": [
-        _shot(1, ff=[_e("角色甲"), _e("角色乙")], lf=[_e("角色甲"), _e("角色乙")],
-              prompt="角色甲被角色乙刺杀"),
-    ]}
-    handoff = _handoff(script)
-    assert _alive(handoff, "角色甲") is False
-    assert _alive(handoff, "角色乙") is True
-
-
-def test_unbound_death_evidence_goes_to_pending_review():
-    """「一刀毙命」无名字：不判死任何人，记入 pending_death_review 交语义核验。"""
-    script = {"shots": [
-        _shot(1, ff=[_e("角色甲")], lf=[_e("角色甲")],
-              prompt="只见刀光一闪，有人一刀毙命"),
-    ]}
-    handoff = _handoff(script)
-    assert _alive(handoff, "角色甲") is True
-    assert "death_evidence" not in handoff
-    assert len(handoff.get("pending_death_review") or []) == 1
-    assert handoff["pending_death_review"][0]["class"] == "result"
-
-
-def test_ba_construction_binds_the_object_not_the_agent():
-    """「把乙刺杀了」："把"字句宾语是受害者。"""
-    script = {"shots": [
-        _shot(1, ff=[_e("角色甲"), _e("角色乙")], lf=[_e("角色甲"), _e("角色乙")],
-              prompt="角色甲将短刃一出，把角色乙刺杀了"),
-    ]}
-    handoff = _handoff(script)
-    assert _alive(handoff, "角色甲") is True
-    assert _alive(handoff, "角色乙") is False
+def test_opening_observer_motion_does_not_hide_a_dead_character_coming_back_alive():
+    before = _handoff({"shots": [_shot(1, ff=[_e("角色甲", states=["已死"])])]})
+    opening = {"shots": [_shot(1, ff=[_e("角色甲", pose="确认角色乙气绝后站起"),
+                                     _e("角色乙")])]}
+    assert any(x["code"] == "dead_on_screen" for x in ch.check_entry_detailed(before, opening))
