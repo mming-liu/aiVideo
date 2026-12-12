@@ -40,6 +40,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
+from shared.frame_world_projection import frame_hair_override
 from shared.image_qc_parts._facade import facade
 from shared.image_qc_parts.contract_and_sidecar import (
     QcIssue,
@@ -377,7 +378,7 @@ def _match_capacity_objects(spatial_context: dict | None, kinds: list[str],
 
 def _lost_worn_accessories(shot, frame_id, spatial_context):
     """Trace a lost item's last typed ownership; do not guess ownership from its label."""
-    from shared.frame_world_projection import frame_hair_override, frame_world_props
+    from shared.frame_world_projection import frame_world_props
 
     lost = {name for name, row in frame_world_props(shot, frame_id, spatial_context).items()
             if isinstance(row, dict) and row.get("state") == "lost"}
