@@ -943,6 +943,39 @@ def _restore_failed_shots(script: dict, before_script: dict, targets: set) -> di
     return out
 
 
+def _planned_fit_by_target(script: dict) -> dict:
+    """Reuse the executable speech plan, including overflow across carrier shots."""
+    from shared.speech_execution import gate_problems
+    from step01_script_gen.repair_fields import _target_id_of
+
+    execution, problems = gate_problems(script, plan=script.get("chapter_outline"))
+    carriers = {}
+    for index, entry in (execution.get("shots") or {}).items():
+        for window in entry.get("windows") or ():
+            carriers.setdefault(window["voice_ref"], set()).add(_target_id_of(index))
+    by_target = {}
+    for problem in problems:
+        if problem["code"] != "speech_window_overflow_planned":
+            continue
+        index = problem.get("shot_index")
+        ref = problem["voice_ref"]
+        key = (problem["path"], ref)
+        shortfall = problem["declared_sec"] - problem["window_sec"]
+        for tid in (carriers.get(ref, ()) if index is None else (_target_id_of(index),)):
+            old = by_target.setdefault(tid, {}).get(key, 0.0)
+            by_target[tid][key] = max(old, shortfall)
+    return by_target
+
+
+def _changes_speech_timing(before: dict, after: dict) -> bool:
+    def windows(shot):
+        speech = shot.get("speech")
+        return speech.get("windows") if isinstance(speech, dict) else None
+
+    return (before.get("duration_sec", before.get("duration")) != after.get("duration_sec", after.get("duration"))
+            or windows(before) != windows(after))
+
+
 def evaluate_per_shot_commit(
     before_script: dict,
     after_script: dict,
@@ -951,6 +984,8 @@ def evaluate_per_shot_commit(
     novel_text: str = "",
     before_state: dict | None = None,
     collect_fn=None,
+    repair_groups=(),
+    submitted_targets=None,
 ) -> dict:
     """Phase 1 按镜独立提交验收（Per-Shot Commit）.
 
@@ -1033,6 +1068,24 @@ def evaluate_per_shot_commit(
     b_by_tid = _group_keys_by_target(b_keys)
     a_by_tid = _group_keys_by_target(a_keys)
 
+    timing = {tid for tid in changed_targets if _changes_speech_timing(b_shots[tid], a_shots[tid])}
+    b_fit = _planned_fit_by_target(before_script) if timing else {}
+    a_fit = _planned_fit_by_target(after_script) if timing else {}
+
+    def speech_unfit(tid, fit):
+        if tid not in timing or not fit.get(tid):
+            return False
+        fixed_duration_block = any(
+            key[0] == "speech_duration_over_shot_duration"
+            for key in b_by_tid.get(tid, set()) - a_by_tid.get(tid, set())
+        )
+        return fixed_duration_block or any(
+            gap > b_fit.get(tid, {}).get(key, 0) + 1e-6 for key, gap in fit[tid].items()
+        )
+
+    units = {tid: group for group in repair_groups for tid in group}
+    submitted = set(changed_targets if submitted_targets is None else submitted_targets)
+    incomplete = {tid for tid, group in units.items() if not group <= submitted}
     passed: list[str] = []
     failed: list[str] = []
     per_shot: dict[str, dict] = {}
@@ -1040,7 +1093,13 @@ def evaluate_per_shot_commit(
         bt = b_by_tid.get(tid, set())
         at = a_by_tid.get(tid, set())
         nt = at - bt
-        if nt:
+        if tid in incomplete or speech_unfit(tid, a_fit):
+            failed.append(tid)
+            per_shot[tid] = {
+                "before": len(bt), "after": len(at), "new": len(nt), "status": "reverted",
+                "reason": "repair_group_incomplete" if tid in incomplete else "speech_window_overflow_planned",
+            }
+        elif nt:
             failed.append(tid)
             per_shot[tid] = {
                 "before": len(bt), "after": len(at), "new": len(nt),
@@ -1060,6 +1119,15 @@ def evaluate_per_shot_commit(
                 "status": "accepted", "reason": reason,
             }
 
+    failed_scope = set(failed)
+    for tid in failed:
+        failed_scope.update(units.get(tid, ()))
+    for tid in list(passed):
+        if tid in failed_scope:
+            passed.remove(tid)
+            failed.append(tid)
+            per_shot[tid].update(status="reverted", reason="repair_group_rolled_back")
+
     cand_script = (
         _restore_failed_shots(after_script, before_script, set(failed))
         if failed else _copy.deepcopy(after_script)
@@ -1072,24 +1140,39 @@ def evaluate_per_shot_commit(
         recheck_keys = _blocking_record_keys(
             recheck_state, reindexed=_reindexed_kf_shots(before_script, cand_script),
         )
-        outside_new = {
-            k for k in (recheck_keys - b_keys)
-            if _key_target_id(k) not in surviving
-        }
-        while surviving and outside_new:
+        subset_new = recheck_keys - b_keys
+        # A rollback can change shared voice windows or a cut-point rule.
+        while surviving:
+            if failed and timing.intersection(surviving):
+                fit = _planned_fit_by_target(cand_script)
+                failing = {tid for tid in surviving if speech_unfit(tid, fit)}
+                if failing:
+                    rollback = {mem for tid in failing for mem in units.get(tid, {tid})}
+                    for tid in list(surviving):
+                        if tid in rollback:
+                            surviving.remove(tid)
+                            failed.append(tid)
+                            per_shot[tid].update(status="reverted", reason="speech_window_overflow_planned")
+                    cand_script = _restore_failed_shots(cand_script, before_script, rollback)
+                    recheck_keys = _blocking_record_keys(
+                        _norm_state(collect_fn(cand_script)),
+                        reindexed=_reindexed_kf_shots(before_script, cand_script),
+                    )
+                    subset_new = recheck_keys - b_keys
+                    continue
+            if not subset_new:
+                break
             culprit = None
             for tid in list(surviving):
-                trial = _restore_failed_shots(cand_script, before_script, {tid})
+                rollback = units.get(tid, {tid})
+                trial = _restore_failed_shots(cand_script, before_script, rollback)
                 trial_state = _norm_state(collect_fn(trial))
                 trial_keys = _blocking_record_keys(
                     trial_state, reindexed=_reindexed_kf_shots(before_script, trial),
                 )
-                trial_outside = {
-                    k for k in (trial_keys - b_keys)
-                    if _key_target_id(k) not in (set(surviving) - {tid})
-                }
-                if len(trial_outside) < len(outside_new):
-                    culprit = (tid, trial, trial_keys, trial_outside)
+                trial_new = trial_keys - b_keys
+                if len(trial_new) < len(subset_new):
+                    culprit = (rollback, trial, trial_keys, trial_new)
                     break
             if culprit is None:
                 for tid in surviving:
@@ -1099,11 +1182,12 @@ def evaluate_per_shot_commit(
                 surviving = []
                 cand_script = _copy.deepcopy(before_script)
                 break
-            c_tid, cand_script, recheck_keys, outside_new = culprit
-            surviving.remove(c_tid)
-            failed.append(c_tid)
-            per_shot[c_tid]["status"] = "reverted"
-            per_shot[c_tid]["reason"] = "cross_shot_new_blocking"
+            rollback, cand_script, recheck_keys, subset_new = culprit
+            for tid in list(surviving):
+                if tid in rollback:
+                    surviving.remove(tid)
+                    failed.append(tid)
+                    per_shot[tid].update(status="reverted", reason="cross_shot_new_blocking")
         final_keys = (
             recheck_keys if surviving else b_keys
         )
@@ -1121,6 +1205,10 @@ def evaluate_per_shot_commit(
             summary_reason = "new_blocking"
         elif "cross_shot_new_blocking" in reasons:
             summary_reason = "cross_shot_new_blocking"
+        elif "speech_window_overflow_planned" in reasons:
+            summary_reason = "speech_window_overflow_planned"
+        elif "repair_group_incomplete" in reasons:
+            summary_reason = "repair_group_incomplete"
         else:
             summary_reason = "no_net_reduction"
 

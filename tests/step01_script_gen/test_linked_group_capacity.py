@@ -202,8 +202,8 @@ def test_member_without_own_warnings_gets_the_issue_context(monkeypatch):
     assert "跨镜状态矛盾" in _h.prompt_text()
 
 
-def test_per_shot_commit_keeps_good_shots_and_reverts_only_bad_shot(monkeypatch):
-    """Phase 1 按镜独立提交：shot 8 引入新阻塞 → 仅回退 shot 8，其余 4/5/7/9 保留提交."""
+def test_per_shot_commit_reverts_an_atomic_group_if_one_member_breaks(monkeypatch):
+    """独立镜头仍按镜验收；真联动组中任一镜引入新阻塞，必须整组回退。"""
     _h = _Harness(
         monkeypatch, audit_issues=[_group_issue()],
         indexes=(4, 5, 7, 8, 9),
@@ -213,14 +213,12 @@ def test_per_shot_commit_keeps_good_shots_and_reverts_only_bad_shot(monkeypatch)
 
     assert _h.calls["n"] == 1
     tx = _tx(_h.diag)
-    assert tx and tx[0]["accepted"] is True
-    assert tx[0]["rejected_targets"] == ["shot_8"]
-    assert set(tx[0]["accepted_targets"]) == {"shot_4", "shot_5", "shot_7", "shot_9"}
-    shots = _h.shots()
-    assert "触发新阻塞" not in shots["8"]["prompt"]
-    assert "圆睁" in shots["4"]["ff_desc"]
-    for sid in ("5", "7", "9"):
-        assert "圆睁" in shots[sid]["prompt"]
+    assert tx and tx[0]["accepted"] is False
+    assert set(tx[0]["rejected_targets"]) == {f"shot_{sid}" for sid in REAL_GROUP}
+    assert not tx[0]["accepted_targets"]
+    assert tx[0]["per_shot"]["shot_8"]["reason"].startswith("new_blocking:")
+    assert tx[0]["per_shot"]["shot_4"]["reason"] == "repair_group_rolled_back"
+    assert _h.out == _h.script
 
 
 def test_two_independent_groups_big_one_takes_the_round(monkeypatch):

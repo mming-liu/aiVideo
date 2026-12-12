@@ -26,6 +26,13 @@ _FRAME_COUPLING_REDLINE = (
 )
 
 
+_CUT_AND_TIMING_REDLINE = (
+    "相邻切点与状态账本只作证据，不赋予写权。只改解决本轮问题所需的字段，"
+    "保持原有动作先后、状态与转移时点；不得把后镜才发生的变化提前。\n"
+    "修复发声时长时同时检查镜长和原台词所占发声窗口，不以延长镜头代替调整窗口。\n"
+)
+
+
 def build_shot_block(tid: str, warns: list, shots_by_id: dict, label_total) -> str | None:
     """渲染单镜修复问题摘要."""
     s = shots_by_id.get(tid)
@@ -83,6 +90,24 @@ def build_world_state_context(script: dict | None, picked) -> dict:
     return {k: v for k, v in replay["shots"].items() if k in ids}
 
 
+def build_cut_context(shots_by_id, picked) -> dict:
+    """Only the established cut endpoints, not writable replacement targets."""
+    neighbors = _mtg._target_neighbors(shots_by_id)
+    context = {}
+    for tid in picked:
+        chain = neighbors.get(tid, [tid])
+        pos = chain.index(tid)
+        cuts = {}
+        for index, side, field in ((pos - 1, "previous", "lf_desc"), (pos + 1, "next", "ff_desc")):
+            if 0 <= index < len(chain):
+                adjacent = chain[index]
+                if value := shots_by_id[adjacent].get(field):
+                    cuts[side] = {"shot_id": adjacent, field: value}
+        if cuts:
+            context[tid] = cuts
+    return context
+
+
 def build_input_turn(picked: dict, shots_by_id: dict, bank, novel_text: str,
                      audit_issues, *, script: dict | None = None) -> str:
     """INPUT 回合：待修当前分镜 JSON + 角色锚点 + skills + 原文切片."""
@@ -92,6 +117,8 @@ def build_input_turn(picked: dict, shots_by_id: dict, bank, novel_text: str,
     }
     if world_state := build_world_state_context(script, picked):
         repair_context["world_state_read_only"] = world_state
+    if cut_context := build_cut_context(shots_by_id, picked):
+        repair_context["cut_context_read_only"] = cut_context
     current_script_json = _json.dumps(
         repair_context, ensure_ascii=False, separators=(",", ":"), default=str,
     )
@@ -184,7 +211,8 @@ def build_repair_turn(feedback_json: dict, top3_hint: str, retry_feedback: str,
         + _C6_CROSS_FIELD_REDLINE
         + _FRAME_COUPLING_REDLINE
         + f"{auth_guidance}"
-        "严禁输出未被点名的镜头，严禁删改既定剧情/台词文本与致命伤/服装色 anchor。\n"
+        + _CUT_AND_TIMING_REDLINE
+        + "严禁输出未被点名的镜头，严禁删改既定剧情/台词文本与致命伤/服装色 anchor。\n"
     )
 
 
@@ -201,6 +229,7 @@ def build_fallback_prompt(base_prompt: str, parts: list, global_block: str,
         "duration_sec 与 duration 一致且不超单镜上限；frame_layouts 的 ff/lf/kfs 与实体 name 完整。"
         + _C6_CROSS_FIELD_REDLINE
         + _FRAME_COUPLING_REDLINE
+        + _CUT_AND_TIMING_REDLINE
         + f"{global_block}"
         + top3_hint
         + auth_guidance

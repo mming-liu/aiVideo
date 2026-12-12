@@ -383,7 +383,7 @@ def test_pick_repair_targets_backfills_quota_after_exclusion():
     from step01_script_gen.main import _pick_repair_targets
 
     shot_items = {f"shot_{i}": [f"w{i}"] for i in range(1, 6)}   # shot_1..shot_5
-    picked = _pick_repair_targets(shot_items, set(), 4,
+    picked = _pick_repair_targets(shot_items, {}, 4,
                                   excluded={"shot_1", "shot_2"})
     # 剩余 3 个可用目标全部入选（不超过名额 4），被排除的两个绝不出现
     assert set(picked) == {"shot_3", "shot_4", "shot_5"}
@@ -395,10 +395,10 @@ def test_pick_repair_targets_exclusion_preserves_priority():
 
     shot_items = {"shot_1": ["w"] * 5, "shot_2": ["w"] * 9, "shot_3": ["w"],
                   "shot_4": ["w"] * 2, "shot_5": ["w"] * 7}
-    picked = _pick_repair_targets(shot_items, {"shot_4", "shot_5"}, 3,
+    picked = _pick_repair_targets(shot_items, {"shot_4": 1, "shot_5": 1}, 3,
                                   excluded={"shot_5"})
-    # 确定性目标 shot_4 优先；shot_5 被排除 → 名额落回按告警数的 shot_2
-    assert set(picked) == {"shot_4", "shot_2", "shot_1"}
+    # 确定性目标 shot_4 优先；其他同分保留结构化输入顺序，与告警长度无关。
+    assert list(picked) == ["shot_4", "shot_1", "shot_2"]
 
 
 # ---------------------------------------------------------------------------

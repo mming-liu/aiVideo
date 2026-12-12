@@ -109,6 +109,26 @@ def _apply_retry_state(
     return out
 
 
+def _target_signatures(shots_by_id, pool, det, model_keys, groups, references):
+    """A retry becomes fresh only when its local problem or inputs change."""
+    from shared.quality_gate import shot_semantic_digest
+
+    neighbors = _mtg._target_neighbors(shots_by_id)
+    local = {tid: shot_semantic_digest(shot) for tid, shot in shots_by_id.items()}
+    partners = {tid: group for group in groups for tid in group}
+    out = {}
+    for tid in pool:
+        members = sorted(partners.get(tid, {tid}))
+        dependencies = sorted({
+            dep for member in members for dep in (*neighbors[member], *references.get(member, ()))
+            if dep in local
+        })
+        out[tid] = (tuple((dep, local[dep]) for dep in dependencies),
+                    tuple((member, frozenset(det.get(member, ())),
+                           frozenset(model_keys.get(member, ()))) for member in members))
+    return out
+
+
 def _repair_shot_warnings(
     script: dict,
     novel_text: str,
@@ -147,7 +167,7 @@ def _repair_shot_warnings(
         retry_state.clear()
 
     defer = set(defer_targets or ())
-    carry_deferred: set[str] = set()
+    failures = effect_state.setdefault("failed_attempts", {}) if effect_state is not None else {}
     partial_accepted_targets: set[str] = set()
     committed_indices: set = set((effect_state or {}).get("repaired_shot_indices") or ())
     plan = script.get("chapter_outline") if isinstance(script.get("chapter_outline"), dict) else None
@@ -178,11 +198,27 @@ def _repair_shot_warnings(
             for i in (audit_issues or ())
         ]
 
-        shot_items = _mrf.deterministic_lines(per_shot_dict["issues"], per_shot_dict.get("shots"), shots_by_id)
-
-        audit_by_shot: dict[str, list[dict]] = {}
+        records = per_shot_dict["issues"]
+        det = _mrc._group_keys_by_target(
+            key for key in (_mrc._blocking_record_key(rec) for rec in records
+                            if isinstance(rec, dict) and rec.get("severity") in ("hard", "visual_risk")
+                            and rec.get("code") != "model_audit_issue")
+            if _mrc._key_target_id(key) in shots_by_id
+        )
+        pool = dict.fromkeys(det)
+        model_keys = {}
+        references = {}
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            key = _mrc._blocking_record_key(rec)
+            tid = _mrc._key_target_id(key)
+            if key in det.get(tid, ()):
+                references.setdefault(tid, set()).update(
+                    _target_id_of(related) for related in rec.get("related_shot_ids") or ())
+        audit_by_shot: dict[str, list[tuple[str, dict]]] = {}
         blocking_audit: list = []
-        for ai in (audit_issues or ()):
+        for ai in per_shot_dict["audit_issues"]:
             sev = str(getattr(ai, "severity", "") or "").strip()
             primary_tid = _target_id_of(getattr(ai, "shot_id", ""))
             member_tids = []
@@ -197,6 +233,17 @@ def _repair_shot_warnings(
                 continue
             if sev in ("hard", "visual_risk", "blocking"):
                 blocking_audit.append(ai)
+                for tid in member_tids:
+                    if tid not in partial_accepted_targets:
+                        pool.setdefault(tid, None)
+                        targets = tuple(sorted(
+                            (_target_id_of(t.get("shot_id")), str(t.get("field_path") or ""))
+                            for t in (getattr(ai, "repair_targets", None) or ()) if isinstance(t, dict)
+                        ))
+                        model_keys.setdefault(tid, set()).add(
+                            (_mrc._audit_issue_identity(ai), getattr(ai, "field_path", ""), targets))
+                        references.setdefault(tid, set()).update(
+                            _target_id_of(other) for other in getattr(ai, "related_shot_ids", None) or ())
             msg_line = f"{_mrt.MODEL_AUDIT_WARNING_PREFIX}[{getattr(ai, 'code', 'audit')}] {getattr(ai, 'message', '')}"
             ai_rec = {
                 "code": getattr(ai, "code", ""),
@@ -210,78 +257,80 @@ def _repair_shot_warnings(
             for tid in member_tids:
                 if tid in partial_accepted_targets:
                     continue
-                if tid == primary_tid or not shot_items.get(tid):
-                    shot_items.setdefault(tid, [])
-                    if msg_line not in shot_items[tid]:
-                        shot_items[tid].append(msg_line)
-                audit_by_shot.setdefault(tid, []).append(ai_rec)
+                audit_by_shot.setdefault(tid, []).append((msg_line, ai_rec))
+
+        # Legacy callers may provide targets without structured records. Their
+        # insertion order is preserved; the contents of their warnings never vote.
+        if not records:
+            for tid in per_shot_dict.get("shots") or ():
+                if tid in shots_by_id:
+                    pool.setdefault(tid, None)
 
         excluded_all = rejected_targets | defer
-        if excluded_all:
-            for ex in list(excluded_all):
-                shot_items.pop(ex, None)
-
-        if not shot_items:
+        if not (pool.keys() - excluded_all):
             _mrt._logger.info(f"[REPAIR R{rnd}/{rounds}] 无可修复目标，结束修复循环")
             break
 
-        det_targets = _mtg._deterministic_targets(per_shot_dict.get("issues"))
         limit = _mrc._REPAIR_MAX_SHOTS_PER_ROUND
-        picked = _mtg._pick_repair_targets(
-            shot_items, det_targets, limit,
-            excluded=excluded_all,
+        groups, _, oversize = _mtg._linked_repair_groups(
+            blocking_audit, shots_by_id, pool.keys() - excluded_all, cap=_mrc._REPAIR_MAX_SHOTS_PER_GROUP,
         )
-        if not picked:
-            break
+        signatures = _target_signatures(shots_by_id, pool, det, model_keys, groups, references)
+        delayed = {tid for tid, sig in signatures.items() if failures.get(tid) == sig}
+        # Shared dependencies reopen a failed group together; one unchanged
+        # failed member is enough to put a whole group behind untried work.
+        for group in groups:
+            if group & delayed:
+                delayed.update(group)
 
-        oversize_groups = []
-        repair_groups = []
-        if blocking_audit:
-            repair_groups, _pair_rejects, oversize_groups = _mtg._linked_repair_groups(
-                blocking_audit, shots_by_id, picked, cap=_mrc._REPAIR_MAX_SHOTS_PER_GROUP,
-            )
-        if oversize_groups:
-            _og = oversize_groups[0]
-            msg = (
-                f"联动修复目标（{len(_og)} 镜）超过单轮上限 {_mrc._REPAIR_MAX_SHOTS_PER_GROUP} 镜，"
-                f"无法整组修复：{sorted(_og)}"
-            )
+        ranked = _mtg._pick_repair_targets(
+            pool, {tid: len(keys) for tid, keys in det.items()}, len(pool),
+            excluded=excluded_all, delayed=delayed,
+        )
+        # Budget against canonical issue messages, not how the prompt groups or
+        # repeats them. Budget remains a separate admission check after ranking.
+        messages = {tid: {} for tid in pool}
+        for rec in records:
+            if isinstance(rec, dict):
+                key = _mrc._blocking_record_key(rec)
+                tid = _mrc._key_target_id(key)
+                if key in det.get(tid, ()):
+                    messages[tid].setdefault(key, rec.get("message", ""))
+        for tid, entries in audit_by_shot.items():
+            if tid in messages:
+                for _, rec in entries:
+                    if rec["severity"] in ("hard", "visual_risk", "blocking"):
+                        key = (rec["code"], rec["frame_id"], rec["field_path"])
+                        messages[tid].setdefault(key, rec["message"])
+        budget = (max(0, _mtg._REPAIR_MAX_REQUEST_BYTES - _mtg._REPAIR_FIXED_OVERHEAD_BYTES)
+                  if _mtg._REPAIR_MAX_REQUEST_BYTES > 0 else None)
+        picked, budget_deferred, oversized = _mtg._pack_repair_targets(
+            ranked, groups=groups, oversize=oversize, excluded=excluded_all, limit=limit, budget=budget,
+            estimate=lambda tid: _mtg._estimate_repair_target_bytes(
+                shots_by_id[tid], messages.get(tid, {}).values()),
+        )
+        if oversized:
+            msg = (f"联动修复目标（{len(oversized)} 镜）超过上限 "
+                   f"{_mrc._REPAIR_MAX_SHOTS_PER_GROUP} 镜，无法整组修复：{sorted(oversized)}")
             _mrt._logger.error("[REPAIR] " + msg)
             if block_reasons is not None:
                 block_reasons.append(msg)
             break
-        for grp in repair_groups:
-            if grp & excluded_all:
-                continue
-            if len(grp) > limit:
-                # >4 且 <=6 的原子联动组独占本轮名额
-                grp_picked = {mem: shot_items[mem] for mem in sorted(grp) if mem in shot_items}
-                if grp_picked:
-                    picked = grp_picked
-                    _mrt._logger.info(
-                        f"[REPAIR R{rnd}/{rounds}] 联动组（{len(picked)} 镜）独占本轮名额：{sorted(picked)}"
-                    )
-                break
-            if len(picked) + len(grp - set(picked)) <= _mrc._REPAIR_MAX_SHOTS_PER_GROUP:
-                for mem in sorted(grp):
-                    if mem not in picked and mem in shot_items:
-                        picked[mem] = shot_items[mem]
-
-        if _mtg._REPAIR_MAX_REQUEST_BYTES > 0 and len(picked) > 1:
-            budget = max(0, _mtg._REPAIR_MAX_REQUEST_BYTES - _mtg._REPAIR_FIXED_OVERHEAD_BYTES)
-            kept: dict[str, list[str]] = {}
-            used = 0
-            for tid, warns in picked.items():
-                sz = _mtg._estimate_repair_target_bytes(shots_by_id.get(tid) or {}, warns)
-                if not kept or used + sz <= budget:
-                    kept[tid] = warns
-                    used += sz
-                else:
-                    carry_deferred.add(tid)
-            picked = kept
-
+        if repair_diag is not None:
+            repair_diag.append({"kind": "repair_schedule", "repair_round": rnd,
+                                "ranked": list(ranked), "picked": list(picked),
+                                "unchanged_failures": sorted(delayed),
+                                "budget_deferred": sorted(budget_deferred)})
         if not picked:
             break
+        shot_items = _mrf.deterministic_lines(records, per_shot_dict.get("shots"), shots_by_id)
+        for tid, entries in audit_by_shot.items():
+            lines = shot_items.setdefault(tid, [])
+            lines.extend(line for line, _ in entries if line not in lines)
+        picked = {tid: shot_items.get(tid, []) for tid in picked}
+        repair_groups = [group for group in groups if group <= picked.keys()]
+        if len(picked) > limit:
+            _mrt._logger.info(f"[REPAIR R{rnd}/{rounds}] 联动组（{len(picked)} 镜）独占本轮名额：{sorted(picked)}")
 
         label_total = Counter()
         for warns in shot_items.values():
@@ -300,7 +349,7 @@ def _repair_shot_warnings(
             "shots": {
                 tid: {
                     "warnings": rendered_warnings[tid],
-                    "audit_issues": audit_by_shot.get(tid, []),
+                    "audit_issues": [rec for _, rec in audit_by_shot.get(tid, ())],
                 }
                 for tid in picked
             },
@@ -318,6 +367,9 @@ def _repair_shot_warnings(
             state_feedback = _mrp.build_inheritance_block(inheritance)
             repair_turn += state_feedback
             fallback_prompt += state_feedback
+        if neighbors := _mrp.build_cut_context(shots_by_id, picked):
+            fallback_prompt += "\n\n## 相邻切点（只读）\n" + json.dumps(
+                neighbors, ensure_ascii=False, separators=(",", ":"))
         if world_state := _mrp.build_world_state_context(script, picked):
             fallback_prompt += "\n\n## 跨镜状态账本（只读）\n" + json.dumps(
                 world_state, ensure_ascii=False, separators=(",", ":"))
@@ -469,6 +521,8 @@ def _repair_shot_warnings(
                     ),
                     "feedback_records": _recs,
                 })
+            for tid in {r["id"] for r in rep_rejected} & signatures.keys() & picked.keys():
+                failures[tid] = signatures[tid]
             break
 
         # 确定哪些目标实际发生了替换写入
@@ -489,12 +543,21 @@ def _repair_shot_warnings(
             merged, changed_tids=applied_tids, frozen_untargeted=frozen, bank=bank,
         )
 
+        submitted = {
+            _target_id_of(item.get("shot_id") or item.get("id"))
+            for item in replacements if isinstance(item, dict)
+        }
+        if isinstance(hook_rep, dict):
+            submitted.add("hook")
+        submitted -= {entry["id"] for entry in rep_rejected}
         decision = _mrc.evaluate_per_shot_commit(
             before_round,
             merged,
             sorted(applied_tids),
             novel_text=novel_text,
             before_state=per_shot_dict,
+            repair_groups=repair_groups,
+            submitted_targets=submitted,
         )
 
         if repair_diag is not None:
@@ -512,6 +575,12 @@ def _repair_shot_warnings(
                 "resolved": decision["resolved_count"],
                 "invalid_replacements": rep_rejected,
             })
+
+        failed = set(decision["rejected_targets"]) | {r["id"] for r in rep_rejected}
+        for tid in failed & signatures.keys() & picked.keys():
+            failures[tid] = signatures[tid]
+        for tid in decision["accepted_targets"]:
+            failures.pop(tid, None)
 
         if not decision["accepted"]:
             all_bad = sorted(set(decision.get("rejected_targets") or applied_tids))

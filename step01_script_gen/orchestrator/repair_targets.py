@@ -113,47 +113,64 @@ def _restore_untargeted(script: dict, snapshot: dict) -> int:
     return n
 
 
-def _deterministic_targets(issues) -> set:
-    """本轮带**确定性**阻塞的目标 id 集合（`shot_<id>` / `hook`）.
+def _pick_repair_targets(pool: dict, counts: dict, limit: int, excluded=(), *, delayed=()) -> dict:
+    """Rank structured blockers, not feedback. Keep source order on ties."""
+    candidates = (tid for tid in pool if tid not in excluded)
+    ordered = sorted(candidates, key=lambda tid: (tid in delayed, -counts.get(tid, 0)))
+    return {tid: pool[tid] for tid in ordered[:limit]}
 
-    `model_audit_issue` 是模型审计条目，不算确定性阻塞——验收里 `resolved`
-    计量的是前者（`audit_resolved` 是另一条并行判据），质量门也按前者判 BLOCK。
-    """
-    out: set = set()
-    for rec in issues or ():
-        if not isinstance(rec, dict):
-            continue
-        if str(rec.get("code") or "") == "model_audit_issue":
-            continue
-        if str(rec.get("severity") or "") not in ("hard", "visual_risk"):
-            continue
-        sid = rec.get("shot_id")
-        if sid is None:
-            continue
-        out.add("hook" if str(sid) in ("0", "hook") else f"shot_{sid}")
+
+def _target_neighbors(shots_by_id):
+    ordered = [tid for tid in shots_by_id if tid != "hook"]
+    out = {tid: ordered[max(0, idx - 1):idx + 2] for idx, tid in enumerate(ordered)}
+    if "hook" in shots_by_id:
+        out["hook"] = ["hook", *ordered[:1]]
     return out
 
 
-def _pick_repair_targets(shot_items: dict, deterministic: set, limit: int,
-                         excluded=()) -> dict:
-    """本轮修复目标（v6.107）：**带确定性阻塞的镜头优先**，其次按告警条数.
+def _pack_repair_targets(ordered, *, groups, oversize, excluded, limit, budget, estimate):
+    """Fit whole repair units. A deferred unit never counts as an attempt."""
+    group_for = {tid: grp for grp in [*groups, *oversize] for tid in grp}
+    order = list(ordered)
+    deferred = set()
 
-    实测（第二十九次重跑）：提交点第 1 轮有 1 条确定性阻塞 + 4 条审计问题，4 个名额
-    按告警条数排序时两类打平 → 带确定性阻塞的那一镜掉出前 4 → 该轮**根本没尝试**
-    它，`resolved=0` → 停止修复 → BLOCK。质量门计量的是确定性阻塞，名额分配必须
-    先满足它，否则修复预算花在计量不到的目标上。
+    def unit_for(tid):
+        return group_for.get(tid, frozenset({tid}))
 
-    v6.138（九审 P1-2）：`excluded`（上轮肇事目标）在**排序取名额之前**过滤——
-    旧实现"取前 4 再剔除"会让被剔除目标的名额空转（后续目标补不上来）。反例：
-    5 个目标、前 2 个被排除 → 旧实现本轮只修 2 镜；本实现修满 4 镜。
-    """
-    import itertools as _it
-    _ex = set(excluded or ())
-    _pool = {k: v for k, v in shot_items.items() if k not in _ex}
-    return dict(_it.islice(
-        sorted(_pool.items(),
-               key=lambda kv: (0 if kv[0] in deterministic else 1, -len(kv[1]))),
-        limit))
+    def members_for(tid, unit):
+        return [tid, *sorted(unit - {tid})]
+
+    # Preserve the existing exception: if a group of 5–6 intersects the
+    # ordinary shortlist, it gets the round alone or is deferred whole.
+    for tid in order[:limit]:
+        unit = unit_for(tid)
+        if len(unit) <= limit or unit & (excluded | deferred):
+            continue
+        if unit in oversize:
+            return {}, deferred, unit
+        members = members_for(tid, unit)
+        if budget is None or sum(estimate(mem) for mem in members) <= budget:
+            return dict.fromkeys(members), deferred, None
+        deferred.update(unit)
+
+    picked = {}
+    used = 0
+    for tid in order:
+        if tid in picked or tid in deferred:
+            continue
+        unit = unit_for(tid)
+        if unit & excluded or len(picked) + len(unit) > limit:
+            continue
+        members = members_for(tid, unit)
+        size = sum(estimate(mem) for mem in members) if budget is not None else 0
+        if budget is not None and used + size > budget and (picked or len(unit) > 1):
+            deferred.update(unit)
+            continue
+        picked.update(dict.fromkeys(members))
+        used += size
+        if len(picked) >= limit:
+            break
+    return picked, deferred, None
 
 
 def _new_blocking_targets(keys, picked) -> set:

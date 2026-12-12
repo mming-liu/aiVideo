@@ -1,0 +1,149 @@
+"""Offline regressions for repair scheduling, repair scope and effective speech fit."""
+from copy import deepcopy
+import json
+from types import SimpleNamespace
+
+from shared.quality_gate import compute_script_revision
+from shared.speech_execution import gate_problems, rejects
+from step01_script_gen.orchestrator import repair_round as rr
+from step01_script_gen.orchestrator import repair_targets as rt
+from step01_script_gen.quality_issues import Issue
+from tests.shared.test_speech_execution import make_script, make_shot, make_window
+from tests.step01_script_gen.test_repair_acceptance import _collect_by_tags, _shot
+
+
+def _run(monkeypatch, script, replacements, *, effect=None, audit=()):
+    diag, requests = [], []
+
+    def generate(req):
+        requests.append(req)
+        data = {"shot_replacements": [
+            {"shot_id": str(s["index"]), "shot": s} for s in replacements
+        ]}
+        return SimpleNamespace(success=True, text=json.dumps(data, ensure_ascii=False), usage={})
+
+    monkeypatch.setattr(rr._mrt, "create_service", lambda *_: SimpleNamespace(generate=generate))
+    after = rr._repair_shot_warnings(
+        script, "", max_rounds=1, effect_state=effect, repair_diag=diag, audit_issues=list(audit),
+    )
+    schedule = next(d for d in diag if d["kind"] == "repair_schedule")
+    return after, schedule, diag, requests
+
+
+def test_actual_entry_ranks_issue_identity_before_feedback(monkeypatch):
+    script = {"shots": [_shot(i) for i in range(1, 7)]}
+    raw = [Issue("a", "hard", "defect", shot_id=i, field_path="prompt").to_dict()
+           for i in range(1, 7)]
+    # One independent blocker on a different field has a vote; echoes don't.
+    raw += [Issue("a", "visual_risk", "local defect", shot_id=6, field_path="ff_desc").to_dict()]
+    advisory = Issue("advice", "advisory", "model note", shot_id=5)
+    for echo in (False, True):
+        record = deepcopy(raw)
+        if echo:
+            record.extend(dict(r, message="reworded") for r in raw)
+            record.append(Issue("style", "warning", "optional", shot_id=5).to_dict())
+        monkeypatch.setattr(rr._msc, "_collect_repair_warnings", lambda *_:
+                            {"issues": record, "shots": {"shot_5": ["line"] * (100 if echo else 1)}})
+        _, schedule, _, _ = _run(monkeypatch, script, [], audit=[advisory])
+        assert schedule["picked"] == ["shot_6", "shot_1", "shot_2", "shot_3"]
+
+
+def test_actual_entry_keeps_partial_failure_until_local_inputs_change(monkeypatch):
+    script = {"shots": [_shot(i, bad_tag="[BAD_A][BAD_B]" if i == 1 else "[BAD_A]")
+                        for i in range(1, 7)]}
+    def collect(s, *_):
+        findings = _collect_by_tags(s)
+        for rec in findings["issues"]:
+            if rec["shot_id"] == "1":
+                rec["related_shot_ids"] = ["5"]  # explicit dependency beyond neighboring cut
+        return findings
+
+    monkeypatch.setattr(rr._msc, "_collect_repair_warnings", collect)
+    bad = dict(script["shots"][0], prompt="[NEW_HARD]")
+    good = dict(script["shots"][2], prompt="Character now visible.")
+    effect = {}
+    after, schedule, diag, _ = _run(monkeypatch, script, [bad, good], effect=effect)
+    assert "shot_1" in schedule["picked"]
+    decision = next(d for d in diag if d["kind"] == "per_shot_commit")
+    assert decision["accepted_targets"] == ["shot_3"] and decision["rejected_targets"] == ["shot_1"]
+    assert compute_script_revision(script) != compute_script_revision(after)
+    assert set(effect["failed_attempts"]) == {"shot_1"}
+
+    _, schedule, _, _ = _run(monkeypatch, after, [], effect=effect)
+    assert schedule["unchanged_failures"] == ["shot_1"]
+    assert schedule["picked"] == ["shot_2", "shot_4", "shot_5", "shot_6"]
+    for index in (1, 4):
+        changed = deepcopy(after)
+        changed["shots"][index]["lf_desc"] = "Relevant evidence changed."
+        _, schedule, _, _ = _run(monkeypatch, changed, [], effect=effect)
+        assert not schedule["unchanged_failures"]
+        assert schedule["picked"][0] == "shot_1"
+
+
+def test_budget_group_is_whole_and_unsent_is_not_a_failure(monkeypatch):
+    script = {"shots": [_shot(i, bad_tag="[BAD_A]") for i in range(1, 5)]}
+    monkeypatch.setattr(rr._msc, "_collect_repair_warnings", lambda s, *_: _collect_by_tags(s))
+    issue = Issue("PROP_CONTINUITY", "visual_risk", "Two endpoints must agree.", shot_id=2,
+                  repair_targets=[{"shot_id": str(i), "field_path": "prompt"} for i in (2, 3)])
+    monkeypatch.setattr(rt, "_REPAIR_MAX_REQUEST_BYTES", 25)
+    monkeypatch.setattr(rt, "_REPAIR_FIXED_OVERHEAD_BYTES", 0)
+    monkeypatch.setattr(rt, "_estimate_repair_target_bytes", lambda *_: 10)
+    effect = {}
+    attempted_unauthorized = dict(script["shots"][1], prompt="Outside writable scope.")
+    after, schedule, diag, _ = _run(
+        monkeypatch, script, [attempted_unauthorized], effect=effect, audit=[issue],
+    )
+    assert schedule["picked"] == ["shot_1", "shot_4"]
+    assert schedule["budget_deferred"] == ["shot_2", "shot_3"]
+    assert not effect["failed_attempts"]
+    assert any(d.get("reason") == "rejected_by_validation" for d in diag)
+    assert after == script
+    monkeypatch.setattr(rt, "_REPAIR_MAX_REQUEST_BYTES", 40)
+    good = dict(script["shots"][1], prompt="One side fixed.")
+    bad = dict(script["shots"][2], prompt="[NEW_HARD]")
+    for replacements in ([good], [good, bad]):
+        after, schedule, diag, requests = _run(
+            monkeypatch, script, replacements, effect=effect, audit=[issue],
+        )
+        assert set(schedule["picked"]) == {"shot_1", "shot_2", "shot_3", "shot_4"}
+        assert after == script
+        record = next(d for d in diag if d["kind"] == "per_shot_commit")
+        assert record["groups"] == [["shot_2", "shot_3"]]
+        assert not record["accepted_targets"]
+        assert '"cut_context_read_only"' in requests[0].user_inputs[0]["content"]
+    both = [good, dict(script["shots"][2], prompt="Other side fixed.")]
+    after, _, diag, _ = _run(monkeypatch, script, both, effect=effect, audit=[issue])
+    assert [s["prompt"] for s in after["shots"][1:3]] == [s["prompt"] for s in both]
+    assert not effect["failed_attempts"]
+
+
+def test_timing_repair_cannot_hide_preexisting_window_shortfall(monkeypatch):
+    base = make_shot(windows=[make_window(start=1.0, end=1.5)], blocks=[])
+    base["frame_layouts"] = {"ff": [], "lf": [], "kfs": []}
+    base["keyframes"] = []
+    base["duration"] = base["duration_sec"]
+    base["prompt"] = "Original visual."
+    script = make_script(shot=base)
+    issue = Issue("speech_duration_over_shot_duration", "hard", "needs more speaking time",
+                  shot_id=base["index"], field_path="duration_sec").to_dict()
+    monkeypatch.setattr(rr._msc, "_collect_repair_warnings",
+                        lambda s, *_: {"issues": [issue] if s["shots"][0]["duration_sec"]
+                                       == base["duration_sec"] else []})
+    _, planned = gate_problems(script)
+    assert any(p["code"] == "speech_window_overflow_planned" for p in planned)
+    assert not rejects(planned)
+    half = deepcopy(base)
+    half["duration"] = half["duration_sec"] = base["duration_sec"] + 0.5
+    rejected, _, diag, _ = _run(monkeypatch, script, [half])
+    assert rejected == script
+    record = next(d for d in diag if d["kind"] == "per_shot_commit")
+    assert record["per_shot"][f'shot_{base["index"]}']["reason"] == "speech_window_overflow_planned"
+    full = deepcopy(half)
+    full["speech"]["windows"][0]["end_sec"] = base["duration_sec"]
+    accepted, _, _, _ = _run(monkeypatch, script, [full])
+    assert accepted["shots"][0]["speech"] == full["speech"]
+    before_exec, _ = gate_problems(script)
+    after_exec, _ = gate_problems(accepted)
+    assert before_exec["voices"]["D1"]["text"] == after_exec["voices"]["D1"]["text"]
+    assert accepted["shots"][0]["duration_sec"] == full["duration_sec"]
+    assert not [p for p in gate_problems(accepted)[1] if p["code"] == "speech_window_overflow_planned"]
