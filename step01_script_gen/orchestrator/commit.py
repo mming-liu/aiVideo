@@ -64,6 +64,8 @@ def _delta_reaudit_scope(script: dict, prev_script: "dict | None",
     """
     if not isinstance(prev_script, dict) or not isinstance(script, dict):
         return None
+    if _mfa._audit_registry_changed(script, prev_script):
+        return None
     from step01_script_gen.constraints.world_state import changed_world_shots
     changed = _mfa._changed_shot_ids(script, prev_script) | changed_world_shots(script, prev_script)
     _hook_changed = (
@@ -649,7 +651,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     _active_audit_scope: set = set()
     try:
         _baseline_script = _mfa._committed_baseline_script()
-        if _baseline_script is not None:
+        if _baseline_script is not None and not _mfa._audit_registry_changed(script, _baseline_script):
             _changed = _mfa._changed_shot_ids(script, _baseline_script)
             if 0 < len(_changed) < len(_baseline_script.get("shots") or []):
                 _active_audit_scope = _changed
@@ -712,6 +714,20 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         _write_blocked_manifest(_entry_revision, run_id=run_id, detail=str(exc),
                                 blocking=summary["blocking"])
         _mrt._console(f"  [COMMIT] finalize 未通过：{str(exc)[:160]}")
+        return script, summary
+
+    # Missing identities are not a creative-semantic disagreement. Stop before
+    # sending an audit on an unusable spatial contract; CP2 remains resumable.
+    from step01_script_gen.constraints.world_state import spatial_binding_findings
+
+    if _binding_blocks := spatial_binding_findings(script):
+        detail = f"空间引用预检失败（{len(_binding_blocks)} 项）：{_binding_blocks[0]['message']}"
+        _mrt._logger.error(f"[COMMIT] x {detail}")
+        _mfa._clear_staged_dir()
+        _write_blocked_manifest(compute_script_revision(script), run_id=run_id, detail=detail,
+                                blocking=_binding_blocks, audit_status="not_run")
+        summary.update(blocking=_binding_blocks, detail=detail, audit_status="not_run",
+                       repair_outcome="spatial_binding_invalid")
         return script, summary
 
     audit = None
@@ -882,7 +898,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         _delta_scope: "set | None" = None
         _pending_for_audit: "list | None" = None
         if (_attempt > 0 and _prev_full_audit is not None
-                and isinstance(_prev_full_script, dict)):
+                and isinstance(_prev_full_script, dict)
+                and not _mfa._audit_registry_changed(script, _prev_full_script)):
             _changed_shots_now = _mfa._changed_shot_ids(script, _prev_full_script)
             _hook_chg = (
                 _mfa._shot_semantic_digest(script.get("hook") or {})

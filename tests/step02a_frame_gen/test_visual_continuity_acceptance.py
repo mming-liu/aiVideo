@@ -1,3 +1,4 @@
+import pytest
 from PIL import Image
 from PIL.PngImagePlugin import PngInfo
 
@@ -25,7 +26,7 @@ def test_identical_pixels_require_motion_but_do_not_invent_motion_for_static(tmp
     shot["visual_pair_contract"] = {"camera": "fixed", "motion_required": False}
     r = build_continuity_acceptance({"shots": [shot]}, tmp_path)
     assert r["status"] == "NEEDS_REVIEW"
-    assert r["within_shot"][0]["required_checks"] == ["fixed_camera_geometry"]
+    assert r["within_shot"][0]["required_checks"] == ["fixed_camera_geometry", "endpoint_intent"]
 
 
 def test_pixel_difference_is_not_a_pass_and_evidence_is_digest_bound(tmp_path):
@@ -37,7 +38,10 @@ def test_pixel_difference_is_not_a_pass_and_evidence_is_digest_bound(tmp_path):
     evidence = {item["pair_id"]: {
         "source": "human", "left_sha256": item["left"]["sha256"],
         "right_sha256": item["right"]["sha256"], "contract_sha256": item["contract_sha256"],
-        "checks": {"required_motion": {"status": "pass", "observation": "Raises arm."}},
+        "checks": {"required_motion": {
+            "status": "pass", "observation": "Endpoints match the specified change.",
+            "assessment": "change_visible",
+            "evidence": {"expected": "signal changes color", "left": "red signal", "right": "blue signal"}}},
     }}
     assert report["status"] == "NEEDS_REVIEW"
     assert build_continuity_acceptance(script, tmp_path, evidence=evidence)["status"] == "PASS"
@@ -114,30 +118,70 @@ def test_typed_prop_loss_requires_motion_and_same_boat_requires_geometry(tmp_pat
     ]
 
 
-def test_fixed_camera_still_requires_explicit_visible_endpoint_change(tmp_path):
+@pytest.mark.parametrize("verb", ["打开", "开启", "解除闭锁后推至尽头"])
+def test_fixed_camera_needs_independent_endpoint_assessment_without_verb_matching(tmp_path, verb):
     _frames(tmp_path, 1, different=True)
     shot = {"index": 1, "camera_movement": "固定机位",
-            "ff_desc": "她手执伞站定，伞坠静止",
-            "lf_desc": "她侧头望向窗外，伞坠晃动",
-            "motion_desc": "前2秒：她执伞站定不动；2-5秒：她侧头，伞坠晃动"}
+            "ff_desc": "检修门闭合", "lf_desc": "检修门完全敞开",
+            "motion_desc": f"工程师{verb}检修门"}
     script = {"shots": [shot]}
-    r = build_continuity_acceptance(script, tmp_path)["within_shot"][0]
-    assert r["required_checks"] == ["fixed_camera_geometry", "required_motion"]
-    e = {"source": "human", "left_sha256": r["left"]["sha256"],
+    r = build_continuity_acceptance(
+        script, tmp_path, include_review_prompts=True)["within_shot"][0]
+    assert r["required_checks"] == ["fixed_camera_geometry", "endpoint_intent"]
+    assert f"工程师{verb}检修门" in r["review_prompt"]
+    assert "先说明依据合同" in r["review_prompt"]
+    e = {"source": "vision", "left_sha256": r["left"]["sha256"],
          "right_sha256": r["right"]["sha256"], "contract_sha256": r["contract_sha256"],
          "checks": {"fixed_camera_geometry": {"status": "pass", "observation": "同机位"}}}
     evidence = {r["pair_id"]: e}
     assert build_continuity_acceptance(script, tmp_path, evidence=evidence)["status"] == "NEEDS_REVIEW"
-    e["checks"]["required_motion"] = {"status": "pass", "observation": "动作未核对"}
+    e["checks"]["endpoint_intent"] = {"status": "pass", "observation": "动作完成"}
     assert build_continuity_acceptance(script, tmp_path, evidence=evidence)["status"] == "NEEDS_REVIEW"
-    e["checks"]["required_motion"]["observation"] = "她尾帧侧脸朝窗，伞坠偏向画左"
+    e["checks"]["endpoint_intent"].update(
+        assessment="change_visible",
+        evidence={"expected": "检修门由闭合到完全敞开", "left": "首帧门缝闭合", "right": "尾帧门后空间完全可见"})
     assert build_continuity_acceptance(script, tmp_path, evidence=evidence)["status"] == "PASS"
 
 
-def test_fixed_camera_offscreen_and_negated_motion_do_not_require_different_pixels(tmp_path):
+def test_legitimate_static_pair_passes_only_with_observed_static_evidence(tmp_path):
     _frames(tmp_path, 1)
-    shot = {"index": 1, "camera_movement": "固定机位",
-            "ff_desc": "她站在窗边", "lf_desc": "她没有侧头，画外传来哄笑",
-            "motion_desc": "前2秒：她不动；2-5秒：她没有侧头，画外传来哄笑"}
-    item = build_continuity_acceptance({"shots": [shot]}, tmp_path)["within_shot"][0]
-    assert item["required_checks"] == ["fixed_camera_geometry"]
+    shot = {"index": 1, "visual_pair_contract": {"motion_required": False},
+            "ff_desc": "陈列品不动", "lf_desc": "陈列品不动；画外有脚步",
+            "motion_desc": "画面保持，声音在画外"}
+    script = {"shots": [shot]}
+    row = build_continuity_acceptance(script, tmp_path)["within_shot"][0]
+    assert row["required_checks"] == ["endpoint_intent"]
+    proof = {"status": "pass", "observation": "合同允许可见状态相同",
+             "assessment": "change_visible",
+             "evidence": {"expected": "端点可相同", "left": "静止陈列品", "right": "静止陈列品"}}
+    evidence = {row["pair_id"]: {"source": "vision", "left_sha256": row["left"]["sha256"],
+                                "right_sha256": row["right"]["sha256"],
+                                "contract_sha256": row["contract_sha256"],
+                                "checks": {"endpoint_intent": proof}}}
+    assert build_continuity_acceptance(script, tmp_path, evidence=evidence)["status"] == "NEEDS_REVIEW"
+    proof["assessment"] = "intentional_static"
+    assert build_continuity_acceptance(script, tmp_path, evidence=evidence)["status"] == "PASS"
+
+
+def test_explicit_required_motion_cannot_pass_as_intentionally_static(tmp_path):
+    _frames(tmp_path, 1, different=True)
+    shot = {"index": 1, "visual_pair_contract": {"motion_required": True}}
+    script = {"shots": [shot]}
+    row = build_continuity_acceptance(script, tmp_path)["within_shot"][0]
+    evidence = {row["pair_id"]: {"source": "human", "left_sha256": row["left"]["sha256"],
+                                "right_sha256": row["right"]["sha256"],
+                                "contract_sha256": row["contract_sha256"],
+                                "checks": {"required_motion": {
+                                    "status": "pass", "observation": "静止",
+                                    "assessment": "intentional_static", "evidence": {
+                                        "expected": "实际变化", "left": "初态", "right": "终态"}}}}}
+    assert build_continuity_acceptance(script, tmp_path, evidence=evidence)["status"] == "NEEDS_REVIEW"
+
+
+def test_previous_pair_protocol_cannot_admit_current_media():
+    from shared.quality_gate import QualityGateError, _validate_step02a_qc_binding
+
+    report = {"schema_version": "step02a.product_acceptance/2",
+              "visual_continuity": {"schema": "step02a.visual_continuity/3", "status": "PASS"}}
+    with pytest.raises(QualityGateError, match="evidence version changed"):
+        _validate_step02a_qc_binding(report)

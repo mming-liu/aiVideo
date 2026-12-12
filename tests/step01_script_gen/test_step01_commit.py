@@ -1896,3 +1896,24 @@ def test_commit_spatial_admission_round_trip(chapter, monkeypatch, typed):
     on_disk = json.loads((chapter / "script_result.json").read_text(encoding="utf-8"))
     verify_step01_commit_manifest(chapter, on_disk, stage="step01")
     assert ("spatial_contract" in on_disk) is typed
+
+
+def test_unknown_frame_asset_blocks_before_paid_semantic_audit(chapter, monkeypatch):
+    import step01_script_gen.main as m
+
+    script = _script()
+    script["spatial_contract"] = {"version": 1, "spaces": [
+        {"id": "entrance", "name": "入口", "regions": ["front"]},
+    ]}
+    script["shots"][0]["frame_assets"] = {"ff": ["unregistered"]}
+    def no_audit(*_args):
+        raise AssertionError("deterministic identity errors must not call semantic audit")
+
+    call = _fake_audit(monkeypatch, no_audit)
+    _, summary = m._commit_step01_outputs(script, "")
+    assert call["n"] == 0
+    assert summary["status"] == "BLOCK"
+    assert summary["audit_status"] == "not_run"
+    assert summary["repair_outcome"] == "spatial_binding_invalid"
+    assert any(r["code"] == "world_asset_unknown" for r in summary["blocking"])
+    assert not (chapter / "script_result.json").exists()

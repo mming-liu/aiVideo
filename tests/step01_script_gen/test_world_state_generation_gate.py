@@ -29,7 +29,8 @@ def _script():
     next_shot["spatial_continuity"] = {"mode": "continuous", "prev_shot": 1}
     return {
         "spatial_contract": {"version": 1, "spaces": [
-            {"id": "skiff_1", "name": "小舟", "regions": [{"id": "deck", "name": "中舱"}]},
+            {"id": "skiff_1", "name": "通行设备", "kind": "vehicle",
+             "regions": [{"id": "deck", "name": "平台"}]},
         ]},
         "shots": [first, next_shot],
     }

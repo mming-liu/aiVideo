@@ -90,30 +90,15 @@ def test_moved_loss_rescans_until_retrieval_and_honors_independent_assets():
     assert newer["shots"][1]["frame_prop_states"]["lf"] == [held]
 
 
-def test_posture_rewind_and_explicit_covered_person_alias():
-    a = person("阿青")
-    b = person("阿青", pose="半跪")
-    s1 = shot(1, [a], [a])
-    s2 = shot(2, [b], [b], prev=1)
-    s3 = shot(3, prev=2)
-    s3["lf_desc"] = "佃仆将素布遮盖的少东家抬上马车"
-    s4 = shot(4, prev=3)
-    s4["lf_desc"] = "佃仆将素布遮盖的少东家抬上马车"
-    s4["frame_layouts"]["lf"] = [person("阿青", view="occluded")]
-    result = replay_world_state(script(s1, s2, s3, s4))
-    assert ("world_pose_rewind", 2, "ff", "阿青") in keys(result)
-    assert ("world_described_person_missing", 3, "lf", "阿青") in keys(result)
-    assert ("world_described_person_missing", 4, "lf", "阿青") not in keys(result)
-
-
-def test_legacy_keeps_uncertain_observations_advisory():
-    s = script(shot(1), shot(2))
-    del s["spatial_contract"]
-    s["shots"][0]["ff_desc"] = "阿青站在船头"
-    s["shots"][1]["ff_desc"] = "少东家在画外呼喊"
-    result = replay_world_state(s)
-    assert len(result["findings"]) == 1
-    assert result["findings"][0]["severity"] == "advisory"
+def test_prose_and_pose_are_review_inputs_not_state_transitions():
+    person_a = person("访客", pose="立在台边")
+    person_b = person("访客", pose="伏在台边")
+    first = shot(1, [person_a], [person_a])
+    second = shot(2, [person_b], [person_b], prev=1)
+    second["ff_desc"] = "访客恢复原动作"
+    result = replay_world_state(script(first, second))
+    assert not keys(result)
+    assert result["shots"]["2"]["ff"]["poses"]["访客"] == "伏在台边"
 
 
 def test_world_state_changes_invalidate_script_and_shot_identities():

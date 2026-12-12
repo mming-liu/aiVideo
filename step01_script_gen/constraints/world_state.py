@@ -10,16 +10,21 @@ import re
 
 from shared.frame_world_projection import frame_hair_override, persistent_injury_state
 from shared.spatial_contract import frame_entries_of, is_v1
-from step01_script_gen.constraints.staging import registered_vehicle_asset, staging_findings
-from step01_script_gen.weapon_states import asserted_marker
+from step01_script_gen.constraints.staging import is_vehicle_category, registered_vehicle_asset
 
 PROP_STATES = frozenset({"held", "placed", "lost", "altered"})
 GENERATION_CONTRACT = """
 【跨镜空间与持久状态】同一载具实例出现在多镜时，必须输出 spatial_contract={"version":1,"spaces":[...]}，
-为每个实例登记稳定 id、name、regions；support.id 引用该 id，support.region_id 对应所在区域。
+为所有使用到的空间实例登记稳定 id、name、regions（包括非载具的环境、承载实体或可见空间）。
+regions 必须是 [{"id":"zone_1","name":"区域显示名"}] 这样的对象数组，使用 id 而非 region_id 作登记键。
+support.id、frame_assets、frame_coverage.space_id 引用已登记的实例 id；support.region_id、
+included_regions、excluded_regions 与 frame_prop_states 的区域必须引用同一实例下已登记的区域 id。
+不要把区域显示名、空间与区域的拼接串或未登记实例写进引用字段。载具类型使用 scene_objects 的类别，
+或在空间登记里显式写 kind="vehicle"，不要靠实例名称暗示。首尾必须表现可见状态差才填写 visual_pair_contract.motion_required=true；
+中段发生但两端合法相同、纯画外动作或仅有声音变化不算首尾必须不同。
 相关帧必须逐帧写 frame_coverage、frame_assets、frame_prop_states；确实没有入画资产或持久道具才写空数组，
 不能省字段；无法确定取景时 coverage 写 unknown，不能把画外当作离场。连续空间用 spatial_continuity 指向前序；
-只有明确跳时/转场才用 reset 并写依据。普通空间切换不重置人物已发生的外貌改变、伤势或遗失记录；
+只有明确跳时/转场才用 reset，并在 basis 写依据。普通空间切换不重置人物已发生的外貌改变、伤势或遗失记录；
 明确回到过去的镜头写明是闪回/倒叙，回到当前时间线时明确注明。人物在场不等于出镜：可见为 present/on_screen=true；
 遮挡或画外为 present/on_screen=false 并填 visibility_reason（occluded 另填遮挡物和位置）；
 明确离场才标 absent 并记录转移。不把没动作的人写成离场。frame_coverage 记录实际覆盖区域。
@@ -27,10 +32,10 @@ frame_assets 的 ff/lf/kfs 分别登记各帧实拍到的空间实例 id，空�
 未到场的资产不提前写入。frame_prop_states 分帧记录关键道具 id；state 只能是 held、placed、lost、altered。佩戴用 placed 加持有人及佩戴位置；嵌入或破损用 altered 加外观，不自造 worn/embedded 等状态。
 写明谁持有或放在哪一空间/区域，失物重现需写明确拾回/替换事件。角色放下、交接或失去关键道具，
 声明具体事件与终态，不能省略一条布局记录就视为释放；仍是手持的道具不能停在持有人已离开的区域。
-小舟/马车等载具的尺寸以 scene_objects 登记为准，禁止在每镜写另一套尺寸。全景建立镜与景别标签必须一致；
+载具的尺寸以 scene_objects 登记为准，禁止在每镜写另一套尺寸。全景建立镜与景别标签必须一致；
 明确拍到载具全貌或前后两端时，取景须覆盖可见的中段并承接其中的道具；局部裁剪/真实遮挡写清是哪一区和原因。
 需要触碰、搀扶等近身动作时，不能让人物始终留在相反区域；在动作发生前用关键帧的位置和 spatial_transitions 写明靠近。
-同一载具的承载面、船头/中舱/尾部或座舱分区须跨镜一致；镜头局部裁切时不要为省事把必要反应角色
+同一载具的承载面与已登记分区须跨镜一致；镜头局部裁切时不要为省事把必要反应角色
 排出画面，动作受影响的角色可只见局部或由紧邻反应镜承载。没有证据不编造事件。
 **每条 frame_layouts 人物都须填 presence：可见 on_screen=true 时写 present 并填本帧 support；
 仍在场但裁切/遮挡写 present + on_screen=false + visibility_reason，确实离开才写 absent。
@@ -39,6 +44,9 @@ coverage 只认 full/partial/unknown；远景 wide 属于景别，不是覆盖�
 仅写根级 spatial_contract 不算完成**：重复出现的载具在每个相关镜头都要有下列镜级字段，
 和 frame_layouts 并列，不写进 prompt 字符串。以下是假设只有一个关键帧、仅尾帧放下物件的结构示例；
 请换成实际的镜号、空间/区域 id、持有人和动作，不能照抄示例事实：
+根级登记示例：{"spatial_contract":{"version":1,"spaces":[{"id":"v1","name":"空间示例",
+ "regions":[{"id":"a","name":"区域示例"}]}]}}。
+镜级字段示例：
 {"spatial_continuity":{"mode":"continuous","prev_shot":1},
  "frame_coverage":{"ff":{"coverage":"partial","space_id":"v1","included_regions":["a"]},
                    "lf":{"coverage":"partial","space_id":"v1","included_regions":["a"]},
@@ -51,12 +59,6 @@ coverage 只认 full/partial/unknown；远景 wide 属于景别，不是覆盖�
 交稿前逐镜逐帧核对：三个分帧字段的 ff、lf、kfs 均在；三个 kfs 都与 keyframes 等长、同序；
 不是把全镜压成一份清单。没有空间转移可写 spatial_transitions=[]；有则按实写人物、from/to、start/end 与 event。
 """.strip()
-
-_STANDING = re.compile(r"站起|站立|直起身")
-_KNEELING = re.compile(r"半跪|跪坐|跪地|屈膝下跪|跪着")
-_VEHICLE_SUPPORT_KINDS = ("船", "舟", "车", "轿", "筏", "辇", "载具")
-_POSE_EXCEPTION = re.compile(r"并未|没有|不曾|未能|尚未|再次|重新|又|回忆|倒叙|回放")
-
 
 def _obj(value):
     return value if isinstance(value, dict) else {}
@@ -114,19 +116,6 @@ def _declared_names(script):
     return {label: next(iter(owners)) for label, owners in aliases.items() if len(owners) == 1}
 
 
-def _explicitly_visible(desc, aliases):
-    """Narrow named visible-actor or explicitly handled/covered actor evidence."""
-    for text in re.split(r"[。；，、！？;\n]", desc):
-        if re.search(r"画外音|位于画外|在画外|不入镜|未入画|无人出镜|未曾", text):
-            continue
-        for alias, name in aliases.items():
-            token = re.escape(alias)
-            if re.match(rf"^\s*{token}(?:仰卧|站在|跪在|坐在|躺在|立于)", text) or re.search(
-                rf"(?:把|将)[^，。；]{{0,15}}{token}(?:扶|搀|抬|托|抱)", text
-            ):
-                yield name
-
-
 def _view(entry):
     if entry.get("presence") == "absent":
         return "departed"
@@ -137,14 +126,6 @@ def _view(entry):
     if entry.get("visibility_reason") == "outside_frame":
         return "off_screen"
     return "unknown"
-
-
-def _pose(entry):
-    text = _s(entry.get("pose"))
-    if _POSE_EXCEPTION.search(text):
-        return ""
-    stand, kneel = bool(_STANDING.search(text)), bool(_KNEELING.search(text))
-    return "standing" if stand and not kneel else "kneeling" if kneel and not stand else ""
 
 
 _REWIND = re.compile(r"闪回|倒叙|回到过去|回到事发前|回忆中的|flashback|rewind", re.I)
@@ -214,51 +195,12 @@ def present_timeline_shot_positions(shots):
 
 
 
-_GRIP_ACTION = r"(?:抓紧|紧抓|抓住|抓着|攥住|攥紧|拉住|揪住|拽住|扣住)"
-_GRIP_PART = r"(?:头发|长发|衣袖|袖口|衣襟|手腕|胳膊|手臂)"
-_GRIP_END = ("松手", "放手", "抽回手", "松开", "放开", "抽出", "挣脱", "甩开")
-_CUT_TIME = re.compile(r"片刻后|过了一会儿|转眼已|半晌后|一炷香后|一会儿后|许久后|随后过了")
-
-
-def _unresolved_contact_cut(previous, shot, current_names):
-    # Absence of grip evidence warrants review, not a hard conclusion that
-    # contact broke. Require a previously asserted owner, recipient and part.
-    previous_names = {row["name"] for row in _seq(_at(previous, "frame_layouts", "lf"))
-                      if isinstance(row, dict) and _s(row.get("name")) and _view(row) == "on_screen"}
-    names = sorted(previous_names & current_names, key=lambda name: (-len(name), name))
-    if len(names) < 2:
-        return
-    current = [_s(shot.get(k)) for k in ("ff_desc", "context_bridge", "motion_desc")]
-    if any(_CUT_TIME.search(text) for text in current[:2]):
-        return
-    tokens = "|".join(re.escape(n) for n in names)
-    grip = re.compile(rf"^(?P<actor>{tokens})(?P<body>[^，。；]{{0,10}}?){_GRIP_ACTION}"
-                      rf"\s*(?P<target>{tokens})(?:的)?(?P<part>{_GRIP_PART})")
-    for clause in re.split(r"[，。；！？]", _s(previous.get("lf_desc"))):
-        m = grip.match(clause.strip())
-        if not m or m["actor"] == m["target"] or re.search(r"未|没|不|想|准备|差点", m["body"]):
-            continue
-        actor, target, part = m["actor"], m["target"], m["part"]
-        parts = ("头发", "长发") if part in ("头发", "长发") else (part,)
-        sentences = re.split(r"[，。；！？]", "。".join(current))
-        released = any(asserted_marker(c, _GRIP_END) and (
-            c.strip().startswith(actor) and not any(
-                n in c for n in names if n not in (actor, target)
-            )
-            or target in c and any(p in c for p in parts)
-        ) for c in sentences)
-        retained = any(found and (found["actor"], found["target"]) == (actor, target)
-                       and found["part"] in parts
-                       for c in re.split(r"[，。；！？]", current[0]) if (found := grip.match(c.strip())))
-        if not (released or retained):
-            yield actor, target, part
-
 def replay_world_state(script: dict) -> dict:
     """Replay all linked shots; return JSON-serializable snapshots/findings.
 
     The temporal join is an explicit predecessor; carry is not inferred from
-    an editorial cut or a similar place name. On legacy shots, report only
-    advisory posture observations, never new hard present/absent assumptions.
+    an editorial cut or a similar place name. Descriptions are evidence for
+    semantic review, not a source of inferred contact, focus or body movement.
     """
     script = _obj(script)
     typed = is_v1(script)
@@ -266,7 +208,6 @@ def replay_world_state(script: dict) -> dict:
               _seq(_obj(script.get("spatial_contract")).get("spaces"))
               if isinstance(row, dict) and _s(row.get("id"))}
     register = set(spaces)
-    objects = _obj(script.get("scene_objects"))
     aliases = _declared_names(script)
     shots, findings = {}, []
     previous = {}
@@ -286,27 +227,6 @@ def replay_world_state(script: dict) -> dict:
                  if linked and isinstance(prior_id, int) and not isinstance(prior_id, bool) else {})
         scene = (_s(shot.get("scene")), _s(shot.get("location")))
         frame_ids = ["ff", *(f"kf{i}" for i, _ in enumerate(_seq(shot.get("keyframes")))), "lf"]
-        if typed:
-            staging = staging_findings(
-                shot,
-                {fid: _s(_obj(_seq(shot.get("keyframes"))[int(fid[2:])]).get("desc"))
-                 if fid.startswith("kf") else _s(shot.get(f"{fid}_desc")) for fid in frame_ids},
-                {fid: _obj(_at(shot, "frame_coverage", fid)) for fid in frame_ids},
-                {fid: _seq(_at(shot, "frame_assets", fid)) for fid in frame_ids},
-                {fid: {_s(row.get("name")): {
-                    "space": _space(row)[0], "region": _space(row)[1],
-                    "gaze": _s(row.get("gaze_target")),
-                }
-                       for row in _seq(_at(shot, "frame_layouts", fid))
-                       if isinstance(row, dict) and _view(row) == "on_screen" and _s(row.get("name"))}
-                 for fid in frame_ids},
-                spaces, objects,
-            )
-            for code, fid, entity, path, reason in staging:
-                findings.append({"code": code, "severity": "hard",
-                                 "message": f"镜 {sid}/{fid or 'shot'}：{reason}",
-                                 "shot_id": sid, "frame_id": fid, "entity_id": entity,
-                                 "field_path": path, "repairable": True})
         space_ids = {
             _space(row)[0] for fid in frame_ids
             for row in _seq(_at(shot, "frame_layouts", fid))
@@ -342,47 +262,24 @@ def replay_world_state(script: dict) -> dict:
         # overrides a stale linked spatial predecessor and never carries geography.
         props.update(lost)
         shots[str(sid)] = frames = {}
-        same_legacy_scene = (not typed and any(scene) and scene == previous.get("scene"))
-        prev_poses = prior.get("poses", {}) if linked else (
-            previous.get("poses", {}) if same_legacy_scene else {})
         for fid in frame_ids:
             layout = {row["name"].strip(): row for row in _seq(_at(shot, "frame_layouts", fid))
                       if isinstance(row, dict) and _s(row.get("name"))}
             coverage = _obj(_at(shot, "frame_coverage", fid))
-            poses = {name: _pose(row) for name, row in layout.items()
-                     if row.get("on_screen") is True}
-            shot_context = " ".join(_s(shot.get(k)) for k in ("ff_desc", "context_bridge"))
+            poses = {name: _s(row.get("pose")) for name, row in layout.items()
+                     if _view(row) == "on_screen" and _s(row.get("pose"))}
 
-            def add(code, entity, path, reason, *, advisory=False):
+            def add(code, entity, path, reason):
                 findings.append({
-                    "code": code, "severity": "advisory" if advisory else "hard",
+                    "code": code, "severity": "hard",
                     "message": f"镜 {sid}/{fid}：{entity} {reason}",
                     "shot_id": sid, "frame_id": fid, "entity_id": entity,
-                    "field_path": path, "repairable": not advisory,
+                    "field_path": path, "repairable": True,
                 })
 
-            if fid == "ff" and linked and previous and prior_id == previous.get("index"):
-                names_in_frame = {n for n, row in layout.items() if _view(row) == "on_screen"}
-                for actor, target, part in _unresolved_contact_cut(previous["source"], shot, names_in_frame):
-                    add("world_contact_carry_unresolved", f"{actor}→{target}", "ff_desc",
-                        f"上一镜尾帧明确抓着对方的{part}；核对本镜是否仍抓着，或写明对应人物何时松开",
-                        advisory=True)
             if fid == "ff" and link_missing:
                 add("world_continuity_link_missing", "空间状态", "spatial_continuity",
                     "同一场景继续拍已登记空间，但未声明前序或有依据的 reset")
-
-            if fid == "ff" and not reset and not _POSE_EXCEPTION.search(shot_context):
-                for name in sorted(poses):
-                    if poses[name] == "kneeling" and prev_poses.get(name) == "standing":
-                        add("world_pose_rewind", name, "frame_layouts.ff",
-                            "由前镜尾帧站姿回到跪姿，未注明再次跪下", advisory=not linked)
-
-            desc = _s(shot.get(f"{fid}_desc")) if fid in ("ff", "lf") else ""
-            for name in sorted(set(_explicitly_visible(desc, aliases))):
-                if _view(layout.get(name, {})) not in ("on_screen", "occluded"):
-                    add("world_described_person_missing", name, f"frame_layouts.{fid}",
-                        "帧描述明确入画或被扶/抬，但布局没有可见或遮挡记录",
-                        advisory=not typed)
 
             if typed:
                 _person_appearance(layout, aliases, appearance)
@@ -427,10 +324,6 @@ def replay_world_state(script: dict) -> dict:
                         continue
                     data = {k: _s(row.get(k)) for k in ("holder", "space_id", "region_id", "appearance")}
                     data["state"] = state
-                    if state == "held" and any(asserted_marker(clause, ("脱手", "离手", "掉落", "坠地"))
-                                                for clause in re.split(r"[，。；！？]", data["appearance"])):
-                        add("world_held_prop_release_conflict", pid, path,
-                            "本帧仍标手持，但外观已发生脱手/落地，须对齐动作阶段；不能把尾帧终态抄回首帧")
                     if state == "held" and not data["holder"]:
                         add("world_prop_holder_missing", pid, path, "手持状态缺少持有人")
                     if state == "placed" and data["space_id"] not in register:
@@ -470,8 +363,7 @@ def replay_world_state(script: dict) -> dict:
                 **({"persistent_appearance": dict(appearance)} if appearance else {}),
                 "visibility": {name: _view(row) for name, row in sorted(layout.items())},
             }
-        previous = {"index": sid, "source": shot, "scene": scene, "poses": frames["lf"]["poses"],
-                    "spaces": space_ids, "lf": frames["lf"]}
+        previous = {"scene": scene, "spaces": space_ids, "lf": frames["lf"]}
     return {"typed": typed, "shots": shots, "findings": findings}
 
 
@@ -509,8 +401,7 @@ def _recurring_vehicle_frames(script):
                     continue
                 support = _obj(row.get("support"))
                 space = _s(support.get("id"))
-                if space and (space in registered_vehicles
-                              or any(k in _s(support.get("kind")) for k in _VEHICLE_SUPPORT_KINDS)):
+                if space and (space in registered_vehicles or is_vehicle_category(support.get("kind"))):
                     vehicles.add(space)
             if vehicles:
                 frames[sid, fid] = vehicles
@@ -602,6 +493,24 @@ def generated_world_state_findings(script: dict) -> list[dict]:
             add("world_generation_props_missing", f"frame_prop_states.{fid}",
                 f"镜 {sid}/{fid} 须显式记录已知持续道具，确无才填空数组。", sid=sid, fid=fid)
     return findings
+
+
+_SPATIAL_BINDING_CODES = frozenset({
+    "spatial_contract_version_invalid", "spatial_space_invalid", "spatial_region_id_conflict",
+    "spatial_space_kind_invalid",
+    "spatial_scene_object_unknown", "spatial_ref_unknown", "spatial_coverage_region_unknown",
+    "world_asset_unknown", "world_prop_space_unknown",
+})
+
+
+def spatial_binding_findings(script: dict) -> list[dict]:
+    """Deterministic registry errors that make a semantic audit premature."""
+    from shared.spatial_contract import spatial_contract_findings
+
+    records = spatial_contract_findings(script)
+    if is_v1(script):
+        records += replay_world_state(script)["findings"]
+    return [r for r in records if r["code"] in _SPATIAL_BINDING_CODES and r["severity"] == "hard"]
 
 
 def changed_world_shots(script, baseline) -> set[str]:

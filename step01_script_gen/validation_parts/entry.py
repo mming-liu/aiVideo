@@ -1406,6 +1406,9 @@ def parse_response(raw_text: str, novel_text: str = "", *, plan=None) -> dict:
         raise ValueError(
             f"shots 结构非法（{len(_shots_raw)} 元素中 {_bad_shots} 个非 dict）——按解析失败重试")
 
+    from .spatial_draft import normalize_spatial_draft
+    normalize_spatial_draft(script)
+
     # v6.4 新增：补全新添加的字段（如果 LLM 没有返回）
     _fill_missing_new_fields(script)
 

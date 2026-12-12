@@ -927,7 +927,10 @@ def project_for_commit(script: dict, novel_text: str = "", *, label: str = "落�
     Returns `(projected, errors)`；`errors` 非空表示 finalize **报告了错误**，调用方
     必须拒收（提交入口据此 BLOCK/finalize_failed）。异常不被折算成错误字符串。
     """
+    from step01_script_gen.validation_parts.spatial_draft import normalize_spatial_draft
+
     _s = copy.deepcopy(script)
+    normalize_spatial_draft(_s)
     if not _is_hook_enabled():
         _s.pop("hook", None)
     _s, _errs = (
@@ -941,20 +944,10 @@ def project_for_commit(script: dict, novel_text: str = "", *, label: str = "落�
     # 布局自愈：已由修复轮改写提交的镜头跳过启发式补齐，防止覆写模型的整镜修复决策。
     _autofill = str(os.getenv("STEP01_LAYOUT_AUTOFILL", "1")).strip().lower() not in (
         "0", "false", "off", "no")
-    from shared.spatial_contract import frame_entries_of, is_v1
+    from shared.spatial_contract import is_v1
 
-    if is_v1(_s):
-        # A visible subject is necessarily present. Never infer hidden/departed,
-        # invent support, or overwrite an explicit (even conflicting) value.
-        for shot in [*(_s.get("shots") or []), _s.get("hook")]:
-            for _, rows in frame_entries_of(shot):
-                for row in rows:
-                    if isinstance(row, dict) and row.get("on_screen") is True and "presence" not in row:
-                        row["presence"] = "present"
-        _added = 0
-    else:
-        _added = (0 if not _autofill else _sync_missing_onscreen_layout_entries(
-            _s, skip_shot_indices=repair_shot_indices))
+    _added = (0 if is_v1(_s) or not _autofill
+              else _sync_missing_onscreen_layout_entries(_s, skip_shot_indices=repair_shot_indices))
     if _added:
         _mrt._logger.info("[FINALIZE] 布局自愈共补齐 %d 条在场角色条目" % _added)
     _s = _msc._strip_runtime_fields(_s)

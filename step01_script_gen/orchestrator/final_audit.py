@@ -45,14 +45,18 @@ def _shot_semantic_digest(shot: dict) -> str:
     """镜头内容摘要（排除 revision/hash 等运行字段），用于增量审计作用域."""
     import hashlib as _hashlib
     import json as _json
-    fields = ("ff_desc", "motion_desc", "lf_desc", "prompt", "camera_movement",
-              "keyframes", "frame_layouts", "narration_segment", "subtitle",
-              "duration_sec", "scene", "location", "main_subject", "plan_refs",
-              "spatial_continuity", "spatial_transitions", "frame_coverage",
-              "frame_assets", "frame_prop_states")
-    payload = {k: shot.get(k) for k in fields}
-    blob = _json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    return _hashlib.sha256(blob.encode("utf-8")).hexdigest()
+    from step01_script_gen.audit import _COMPACT_SHOT_FIELDS
+
+    payload = {k: shot.get(k) for k in _COMPACT_SHOT_FIELDS}
+    blob = _json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return _hashlib.sha256(blob).hexdigest()
+
+
+def _audit_registry_changed(script: dict, baseline: dict) -> bool:
+    """Any changed shared physical reference invalidates a local semantic scope."""
+    from step01_script_gen.audit import _audit_spatial_registry
+
+    return _audit_spatial_registry(script) != _audit_spatial_registry(baseline)
 
 
 def _baseline_chapter_dir():

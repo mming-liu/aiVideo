@@ -46,7 +46,7 @@ _SEMANTIC_SHOT_FIELDS = (
     "temporal_plan",
 )
 _WORLD_SHOT_FIELDS = ("spatial_continuity", "spatial_transitions", "frame_coverage",
-                      "frame_assets", "frame_prop_states")
+                      "frame_assets", "frame_prop_states", "visual_pair_contract")
 
 # `temporal_plan` 里**会影响结构行为**的字段。其余（派生诊断、模型自报元数据）
 # 不入哈希——它们不改变任何消费方的决策，进了哈希只会让 revision 抖动。
@@ -1331,8 +1331,13 @@ def _validate_step02a_qc_binding(
             "'step02a.product_acceptance/2'); re-run step02a acceptance."
         )
     continuity = report.get("visual_continuity")
-    if isinstance(continuity, dict) and str(continuity.get("status") or "").strip().upper() == "BLOCK":
-        raise QualityGateError("step02a visual_continuity BLOCK; resolve the blocked frame pairs")
+    if isinstance(continuity, dict):
+        if str(continuity.get("status") or "").strip().upper() == "BLOCK":
+            raise QualityGateError("step02a visual_continuity BLOCK; resolve the blocked frame pairs")
+        from step02a_frame_gen.continuity_acceptance import SCHEMA as continuity_schema
+
+        if continuity.get("schema") != continuity_schema:
+            raise QualityGateError("step02a visual_continuity evidence version changed; re-run pair acceptance")
     outputs = report.get("outputs") or {}
     scope = report.get("scope") or {}
     if scope.get("partial_frames") is True:

@@ -120,6 +120,7 @@ def test_v1_sidecar_passes_real_consumer(tmp_path, monkeypatch, consumer):
             expected_error = "visual_continuity BLOCK"
         if consumer == "legacy_advisory":
             report["visual_continuity"] = {"status": "NEEDS_REVIEW"}
+            expected_error = "visual_continuity evidence version changed"
         report_path = tmp_path / "step02a_quality.json"
         report_path.write_text(json.dumps(report), encoding="utf-8")
         gate = dict(stage="step02a", required_report_type="product_acceptance",

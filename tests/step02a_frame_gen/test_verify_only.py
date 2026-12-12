@@ -18,7 +18,8 @@ def _shot(idx: int, *, narration: str = "") -> dict:
             "ff_desc": "甲站立", "lf_desc": "甲转身", "motion_desc": "甲转身",
             "prompt": "[中景] 甲转身", "narration_segment": narration,
             "scene": "院内", "location": "院中", "clip_transition": "硬切",
-            "context_bridge": "", "frame_layouts": {}, "keyframes": []}
+            "context_bridge": "", "frame_layouts": {}, "keyframes": [],
+            "visual_pair_contract": {"motion_required": True}}
 
 
 def _script() -> dict:
@@ -81,7 +82,10 @@ def _fixture(tmp_path, monkeypatch):
         pair["pair_id"]: {
             "source": "human", "left_sha256": pair["left"]["sha256"],
             "right_sha256": pair["right"]["sha256"], "contract_sha256": pair["contract_sha256"],
-            "checks": {"required_motion": {"status": "pass", "observation": "测试夹具：首帧站定，尾帧已转身"}},
+            "checks": {"required_motion": {"status": "pass", "observation": "测试夹具：两端动作不同",
+                                           "assessment": "change_visible", "evidence": {
+                                               "expected": "由站定转身",
+                                               "left": "首帧站定", "right": "尾帧转身"}}},
         },
     }}, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr(va, "chapter_dir", lambda *a, **k: ch)

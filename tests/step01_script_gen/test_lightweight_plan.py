@@ -1004,47 +1004,66 @@ def test_first_sentence_window_survives_pool_and_menu():
     assert first in row["replacements"]
 
 
-def test_answer_needs_the_answer_voice_not_the_question(tmp_path):
-    bad = _answer()
-    bad["facts"][0].update(claim="阿青回答自己要过河送药", beat=2)
-    plan, problems = lw.build_plan(bad, NOVEL)
+def test_plan_admission_checks_declared_bindings_but_defers_speech_meaning_to_audit():
+    answer = _answer()
+    # This is structurally bound even though only the original ask is selected
+    # by this fact. The final semantic reviewer, not a phrase list, judges it.
+    claim = "来访者回答自己要去另一个入口"
+    answer["facts"][0].update(claim=claim, beat=2)
+    plan, problems = lw.build_plan(answer, NOVEL)
     assert not problems
-    findings = plan_acceptance_problems(plan, NOVEL)
-    mismatch = next(p for p in findings if p["code"] == "carrier_fact_speech_act_mismatch")
-    assert mismatch["path"] == "required_facts[0].承载"
-    assert "你要去哪里" in mismatch["reason"]
-    good = copy.deepcopy(bad)
-    good["facts"][0]["beat"] = 3
-    svc = _Svc([bad, good])
-    result = _gen(svc, tmp_path)
+    assert not plan_acceptance_problems(plan, NOVEL)
+    from step01_script_gen.audit import build_audit_prompt
+    prompt = build_audit_prompt(NOVEL, plan, {"shots": []})
+    assert claim in prompt
+    assert "问句不能充当答复" in prompt
+    assert "未发声的口部动作不能证明说了什么" in prompt
+
+
+def _unrelated_review_input(line, claim):
+    prose = [
+        "巡检员用卡片打开观测室的门。",
+        "值班主任走向控制台并向巡检员宣读通知。",
+        "巡检员将卡片放回墙边的盒子。",
+        "值班主任打开提示灯。",
+        "巡检员在记录表上签名。",
+        "值班主任拉下遮光板。"
+    ]
+    source = "“" + line + "”" + "\n".join(prose)
+    beats = [{"text": text, "purpose": "交代观察室工作",
+              "source": text, "voice_kind": "none", "voice_text": "", "speaker": ""}
+             for text in prose]
+    beats[1].update(voice_kind="dialogue", voice_text=line, speaker="值班主任")
+    answer = {"characters": ["巡检员", "值班主任"], "emotional_arc": "平静到确认",
+              "climax": "值班主任宣读通知", "end_hook": "交班结束", "omittable": [],
+              "events": [{"summary": summary, "beats": beats[i:i + 2]}
+                         for i, summary in zip((0, 2, 4), ("交班开始", "设备检查", "交班结束"))],
+              "facts": [
+                  {"claim": claim, "evidence": line, "event": 1, "beat": 2, "carrier": "voice"},
+                  {"claim": prose[2], "evidence": prose[2], "event": 2, "beat": 1, "carrier": "visual"},
+                  {"claim": prose[4], "evidence": prose[4], "event": 3, "beat": 1, "carrier": "visual"},
+              ]}
+    return source, answer
+
+
+@pytest.mark.parametrize("line", ["这台望远镜谁都可以用。", "这台望远镜人人都可以用。"])
+def test_indefinite_pronoun_never_invalidates_a_structurally_valid_outline(line):
+    source, answer = _unrelated_review_input(line, "值班主任回答这台望远镜都可以用")
+    svc = _Svc([answer])
+    result = lw.generate_lightweight_outline_result(source, service=svc)
     assert result["executable"], result["failure"]
-    assert svc.schemas == ["lightweight_outline", "lightweight_outline"]
-    for acceptable in (
-        {"claim": "船夫问阿青要去哪里", "carrier": "voice", "beat": 2},
-        {"claim": "阿青回答自己要过河送药", "carrier": "visual", "beat": 3},
-        {"claim": "阿青回答自己要过河送药", "carrier": "voice", "beat": 2,
-         "carriers": [{"event": 1, "beat": 2}, {"event": 1, "beat": 3}]},
-    ):
-        case = _answer()
-        case["facts"][0].update(acceptable)
-        candidate, problems = lw.build_plan(case, NOVEL)
-        assert not problems
-        assert not any(p["code"] == "carrier_fact_speech_act_mismatch"
-                       for p in plan_acceptance_problems(candidate, NOVEL))
+    assert svc.schemas == ["lightweight_outline"]
 
 
-def test_report_does_not_implicitly_carry_the_followup_order():
-    from step01_script_gen.plan_feasibility_parts.contract_checks import lightweight_voice_fact_records
+def test_negative_source_and_conflicting_fact_both_reach_semantic_review():
+    from step01_script_gen.audit import build_audit_prompt
 
-    report = "粮食已经全部运抵仓库。"
-    order = "马上叫人去封仓门！"
-    claim = "主事人告知伙计粮食已经抵达，并让他们去封仓门"
-    plan = {"lightweight_plan": {"content_verification": "not_run"},
-            "dialogue_lines": [report, order],
-            "required_facts": [claim + "｜承载：B1/台词1"]}
-    assert [p["code"] for p in lightweight_voice_fact_records(plan)] == [
-        "carrier_fact_speech_act_mismatch"]
-    plan["required_facts"] = [claim + "｜承载：B1/台词1、B2/台词2"]
-    assert not lightweight_voice_fact_records(plan)
-    plan["required_facts"] = ["主事人告知伙计粮食已抵达｜承载：B1/台词1"]
-    assert not lightweight_voice_fact_records(plan)
+    line = "从今晚起，未登记的人不得进入设备间。"
+    claim = "未登记的人夜间可以进入设备间"
+    source, answer = _unrelated_review_input(line, claim)
+    result = lw.generate_lightweight_outline_result(source, service=_Svc([answer]))
+    assert result["executable"], result["failure"]  # structural only, not an approval of meaning
+    review = build_audit_prompt(source, result["plan"], {"shots": [
+        {"index": 1, "narration_segment": line, "plan_refs": {"beats": [2], "lines": [1]}}]})
+    assert line in review and claim in review
+    assert "肯定与否定、条件、范围和量词" in review

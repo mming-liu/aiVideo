@@ -26,6 +26,7 @@ PRESENCE_VALUES = ("present", "absent", "unknown")
 VISIBILITY_REASONS = ("outside_frame", "occluded", "unknown")
 COVERAGE_VALUES = ("full", "partial", "unknown")
 CONTINUITY_MODES = ("continuous", "reset")
+SPACE_KINDS = ("vehicle", "area", "support")
 ABSENT = "absent"
 
 
@@ -193,6 +194,10 @@ def _register_spaces(script: dict, findings: list[dict]) -> dict[str, set]:
                 "spatial_space_invalid", "hard", f"空间实例 id 重复：{sid}",
                 entity_id=sid, field_path=field + ".id"))
             continue
+        if "kind" in space and space["kind"] not in SPACE_KINDS:
+            findings.append(_finding(
+                "spatial_space_kind_invalid", "hard", f"空间 {sid} 的 kind 必须为 {SPACE_KINDS}",
+                entity_id=sid, field_path=field + ".kind"))
         obj_ref = space.get("scene_object")
         if obj_ref is not None:
             if not _nonblank(obj_ref):
@@ -220,6 +225,11 @@ def _register_spaces(script: dict, findings: list[dict]) -> dict[str, set]:
                     entity_id=sid, field_path=rfield + ".id"))
                 continue
             rid = rid.strip()
+            alias = region.get("region_id")
+            if _nonblank(alias) and alias.strip() != rid:
+                findings.append(_finding(
+                    "spatial_region_id_conflict", "hard", f"空间 {sid} 的区域 id 与 region_id 不一致",
+                    entity_id=sid, field_path=rfield + ".id"))
             if rid in regions:
                 findings.append(_finding(
                     "spatial_space_invalid", "hard", f"空间 {sid} 的区域 id 重复：{rid}",

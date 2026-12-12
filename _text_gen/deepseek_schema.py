@@ -366,7 +366,15 @@ _SHOT = {
         "core_keywords": {"type": "array", "items": {"type": "string"}},
         "prompt": {"type": "string"},
         "motion_desc": {"type": "string"},
-        "ff_desc": {"type": "string", "description": "首帧静态画面描述。必须定格在 motion 第一个动作的「前一刻」（动作尚未发生、可画出的静止画面），禁止动作进行态（破水而出/正在刺向/张嘴尖叫）；破水而出→潜伏水下/水面微澜、刺向→刀尖抵近/即将触及、尖叫→张嘴欲呼；禁止时间推进/多动作堆叠、禁止完成态动词（已刺中/倒地，动作结果只能在lf_desc）；多人视线用画左/画右/画上方锚定并汇聚到同一焦点。用短句动词前置、一角色一短句，普通镜头 ≤120 字符；只删冗余不删角色/前一刻/明确朝向/服装色。"},
+        "visual_pair_contract": {
+            "type": "object",
+            "properties": {
+                "motion_required": {"type": "boolean", "description": "只有首尾必须表现可见的状态差时才标 true；不凭中段动作或画外声音标记。"},
+            },
+            "required": ["motion_required"],
+            "additionalProperties": False,
+        },
+        "ff_desc": {"type": "string", "description": "定格在本镜第一个动作开始前的可观察状态。不要在首帧提前写本镜动作的过程或结果；允许保留此前已经成立的状态。多人视线给出实际焦点。用短句表达出镜主体、方位和必要可见信息，普通镜头不超过120字。"},
         "lf_desc": {"type": "string", "description": "尾帧静态画面描述"},
         "context_bridge": {"type": "string"},
         "audio_cue": {"type": "string"},
@@ -535,6 +543,8 @@ SCRIPT_SCHEMA = {
                                 "id": {"type": "string", "description": "空间实例 id（同类空间也须各自唯一）"},
                                 "name": {"type": "string", "description": "空间名称（来自原文）"},
                                 "scene_object": {"type": "string", "description": "对应 scene_objects 中的条目名（可选）"},
+                                "kind": {"type": "string", "enum": ["vehicle", "area", "support"],
+                                         "description": "空间实例类型；没有绑定资产类别时仍可声明载具。"},
                                 "reference": {"type": "string", "enum": ["required", "preferred", "text_only"],
                                               "description": "空间参考策略：required 缺失阻断、preferred 缺失降级、text_only 不取图（缺省 preferred）"},
                                 "regions": {

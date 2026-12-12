@@ -179,7 +179,10 @@ def test_domain_a_indoor_repair_titles_states_portraits_and_qc_lifecycle(tmp_pat
     pair_evidence = {
         "source": "human", "left_sha256": pair["left"]["sha256"],
         "right_sha256": pair["right"]["sha256"], "contract_sha256": pair["contract_sha256"],
-        "checks": {k: {"status": "pass", "observation": "测试冻结的镜内动作证据"}
+        "checks": {k: {"status": "pass", "observation": "模拟的镜内双端证据",
+                       "assessment": "change_visible", "evidence": {
+                           "expected": "首尾状态差", "left": "已观察首端状态",
+                           "right": "已观察对应尾端状态"}}
                    for k in pair["required_checks"]},
     }
     (work_dir / "visual_continuity_evidence.json").write_text(

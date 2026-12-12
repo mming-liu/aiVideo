@@ -103,3 +103,43 @@ def test_delta_context_block_matches_compacted_plan_json():
     ctx = _delta_audit_context_block("原文", _plan(), _script(), {2})
     expected = json.dumps(_compact_plan_for_audit(_plan()), ensure_ascii=False)
     assert expected in ctx
+
+
+def test_staging_and_speech_evidence_are_present_in_each_audit_mode():
+    from step01_script_gen.audit import build_audit_prompt
+
+    scene_objects = {"检测装置": {"category": "support", "width_m": 3.17}}
+    script = {"spatial_contract": {"version": 1, "spaces": [
+        {"id": "test-zone", "name": "检测区", "scene_object": "检测装置"}]},
+        "scene_objects": scene_objects,
+        "shots": [{"index": 1, "camera_movement": "固定机位", "shot_scale": "wide",
+                   "visual_pair_contract": {"motion_required": True},
+                   "subtitle": "已执行。", "speech": {"windows": [{"speaker": "工作人员"}]}}]}
+    modes = ({}, {"audit_shot_indices": {1}}, {"verify_only": True, "changed_shots": {1}})
+    for kwargs in modes:
+        prompt = build_audit_prompt("通用测试输入。", {}, script, **kwargs)
+        assert '"width_m": 3.17' in prompt
+        assert '"test-zone"' in prompt
+        assert '"camera_movement": "固定机位"' in prompt
+        assert '"已执行。"' in prompt
+        assert '"speaker": "工作人员"' in prompt
+
+
+def test_audited_contract_changes_invalidate_revision_and_delta():
+    from copy import deepcopy
+    from shared.quality_gate import compute_script_revision
+    from step01_script_gen.orchestrator.commit import _delta_reaudit_scope
+    from step01_script_gen.orchestrator.final_audit import _changed_shot_ids
+
+    baseline = {"shots": [{"index": i} for i in range(1, 9)],
+                "scene_objects": {"registered": {"category": "support", "width_m": 4}}}
+    changed = deepcopy(baseline)
+    changed["shots"][3]["visual_pair_contract"] = {"motion_required": True}
+    assert compute_script_revision(baseline) != compute_script_revision(changed)
+    assert _changed_shot_ids(changed, baseline) == {"4"}
+    assert _delta_reaudit_scope(changed, baseline) == {3, 4, 5}
+    changed = deepcopy(baseline)
+    changed["shots"][3]["speech"] = {"windows": [{"speaker": "值班者"}]}
+    assert _changed_shot_ids(changed, baseline) == {"4"}
+    changed["scene_objects"]["registered"]["width_m"] = 5
+    assert _delta_reaudit_scope(changed, baseline) is None

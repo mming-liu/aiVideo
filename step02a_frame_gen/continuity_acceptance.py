@@ -3,60 +3,45 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from pathlib import Path
 
 from shared.frame_precheck import precheck_pair
-from shared.motion_segments import atoms, raw_atom_span, strip_time_label
-from step01_script_gen.weapon_states import asserted_marker
 from step01_script_gen.constraints.world_state import replay_world_state
 
-SCHEMA = "step02a.visual_continuity/3"
+SCHEMA = "step02a.visual_continuity/4"
 _VALID_CHECKS = frozenset(("pass", "needs_review", "reject"))
 _CAMERA_STATIC = frozenset(("locked", "static", "fixed", "固定", "固定机位", "镜头固定"))
-_CAMERA_DYNAMIC = frozenset(("push_in", "pull_out", "pan", "tracking", "zoom", "推镜", "拉镜",
-                            "推进", "拉远", "横移", "摇镜", "跟拍"))
 
-# Compare affirmative *endpoint* evidence, not general motion anywhere in a
-# video. A movement that returns to its start pose between the two frames
-# cannot reliably be verified by just those frames.
-_ENDPOINT_ACTIONS = (
-    "侧头", "扭头", "转头", "回头", "转身", "抬手", "伸手", "收手", "挥手", "举起",
-    "探向", "挪动", "迈步", "走向", "跑向", "后退", "俯身", "站起", "跪下",
-    "合上", "打开", "放下", "松手", "落下", "脱手", "滑落", "坠落",
-    "晃动", "摇摆", "浮沉", "荡开", "洒出", "哄笑", "笑起来", "张口", "闭上眼",
-    "turns", "raises", "lowers", "steps", "laughs", "drops",
-)
-_CLAUSE_SPLIT = re.compile(r"[，。；;！?！？,\n]")
-_NONVISUAL = re.compile(r"^(?:画外|只闻|只听|闻声|环境音|旁白|内心|OS\b)|(?:没有入画|未入画|画外传来)", re.I)
-_UNCONFIRMED_MOTION = re.compile(
-    r"未(?:核对|验收|验证|检查|确认|观察|比较)|没(?:有)?(?:核对|检查|验证|确认)"
-    r"|(?:无法|难以|不能)(?:确认|辨认|判断|核对|验证)|看不清|not (?:checked|verified|assessed)",
-    re.I,
-)
+_ENDPOINT_CHECKS = frozenset(("required_motion", "endpoint_intent"))
+
+_PAIR_REVIEW_INSTRUCTIONS = """审查这两张实际图片与镜头合同。先说明依据合同，两个端点是否应有可见变化；
+再分别写清首端和尾端图上看到了什么。不因某个动词、画外声音、中途发生但已复位的动作、合法裁切或固定机位而推定端点必须不同。
+机位一致不等于动作正确；与预期无关的像素变化也不算动作完成。看不清、帧证据不足时标 needs_review，不猜。
+每个要求项使用 status（pass / needs_review / reject）及 observation。
+端点项通过时另给 assessment（change_visible 或 intentional_static）和 evidence 对象，
+其中 expected、left、right 分别为合同预期、首端观察、尾端观察，均须有内容。
+仅在合同允许并且有两幅图的证据时用 intentional_static；required_motion 不得用静止通过。
+视觉拒绝必须指明可见冲突和它违反的合同，不能把没有核对当成失败。"""
 
 
-def _visible_action_markers(text):
-    return {
-        marker
-        for clause in _CLAUSE_SPLIT.split(text.lower())
-        if not _NONVISUAL.search(clause.strip())
-        for marker in _ENDPOINT_ACTIONS
-        if asserted_marker(clause, (marker,))
-    }
+def render_pair_review_prompt(contract, checks):
+    """Prompt for a human or VLM reviewing the actual evidence pair."""
+    return _PAIR_REVIEW_INSTRUCTIONS + "\n" + json.dumps(
+        {"checks": checks, "contract": contract}, ensure_ascii=False, sort_keys=True)
 
 
-def _planned_endpoint_motion(shot):
-    first = str(shot.get("ff_desc") or "").strip()
-    last = str(shot.get("lf_desc") or "").strip()
-    if not first or not last or first == last:
-        return []
-    segments = atoms(str(shot.get("motion_desc") or ""))
-    timed = [strip_time_label(part) for part in segments if raw_atom_span(part)]
-    later = timed[1:] if len(timed) > 1 else [strip_time_label(part) for part in segments]
-    planned = _visible_action_markers("；".join(later))
-    return sorted((planned & _visible_action_markers(last)) - _visible_action_markers(first))
-
+def _endpoint_pass_has_evidence(key, result, *, identical_pixels):
+    assessment = result.get("assessment")
+    if assessment == "change_visible":
+        if identical_pixels:
+            return False
+    elif assessment != "intentional_static" or key == "required_motion":
+        return False
+    evidence = result.get("evidence")
+    return isinstance(evidence, dict) and all(
+        isinstance(evidence.get(field), str) and evidence[field].strip()
+        for field in ("expected", "left", "right")
+    )
 
 
 _PAIR_SHOT_FIELDS = (
@@ -100,7 +85,7 @@ def _within_requirements(shot):
     contract = contract if isinstance(contract, dict) else {}
     camera = str(contract.get("camera") or shot.get("camera_movement") or "").strip().lower()
     expected = []
-    if contract.get("motion_required") is True or camera in _CAMERA_DYNAMIC:
+    if contract.get("motion_required") is True:
         expected.append("required_motion")
     if camera in _CAMERA_STATIC:
         expected.append("fixed_camera_geometry")
@@ -122,7 +107,7 @@ def _visible_prop_changes(before, after):
 
 def _common_visible_vehicles(left, right, script):
     """Same registered asset in both views, not two unrelated boats/cars."""
-    from shared.vimax_bridge_parts.contract_and_refs import _object_visual_category
+    from step01_script_gen.constraints.staging import registered_vehicle_asset
 
     shared = set(left.get("assets") or ()) & set(right.get("assets") or ())
     if not shared:
@@ -136,9 +121,8 @@ def _common_visible_vehicles(left, right, script):
     for space in spaces:
         if not isinstance(space, dict) or space.get("id") not in shared:
             continue
-        name = space.get("scene_object")
-        spec = objects.get(name)
-        if isinstance(spec, dict) and _object_visual_category(name, spec) in ("boat", "carriage"):
+        spec = registered_vehicle_asset(space, objects)
+        if spec is not None:
             result[space["id"]] = spec
     return result
 
@@ -148,7 +132,8 @@ def _local_world_findings(replay, shot_id, frame):
             and f.get("frame_id") == frame and f.get("severity") == "hard"]
 
 
-def _pair(work, pair_id, left, right, checks, contract, evidence, world_issues=()):
+def _pair(work, pair_id, left, right, checks, contract, evidence, world_issues=(),
+          *, include_review_prompt=False):
     left_id, left_role = left
     right_id, right_role = right
     report = {
@@ -159,6 +144,8 @@ def _pair(work, pair_id, left, right, checks, contract, evidence, world_issues=(
     }
     if not checks and not world_issues:
         return report
+    if include_review_prompt:
+        report["review_prompt"] = render_pair_review_prompt(contract, checks)
 
     paths = [work / "shots" / str(sid) / ("first_frame.png" if role == "ff" else "last_frame.png")
              for sid, role in (left, right)]
@@ -171,7 +158,8 @@ def _pair(work, pair_id, left, right, checks, contract, evidence, world_issues=(
         return {**report, "status": "reject", "issues": list(world_issues)}
     if any(not f.get("sha256") or f.get("error") for f in (a, b)):
         return {**report, "status": "needs_review", "issues": [{"code": "pair_frame_unavailable"}]}
-    if "required_motion" in checks and _same_pixels(a, b):
+    identical_pixels = bool(_ENDPOINT_CHECKS.intersection(checks)) and _same_pixels(a, b)
+    if "required_motion" in checks and identical_pixels:
         return {**report, "status": "reject", "issues": [{"code": "required_motion_identical_pixels"}]}
     # A low-level pixel metric never proves action, geometry, or continuity.
     entry = (evidence or {}).get(pair_id)
@@ -192,9 +180,9 @@ def _pair(work, pair_id, left, right, checks, contract, evidence, world_issues=(
             report["issues"].append({"code": "pair_check_unanswered", "check": key,
                                      "status": "needs_review"})
             continue
-        if (key == "required_motion" and result["status"] == "pass"
-                and _UNCONFIRMED_MOTION.search(str(result["observation"]))):
-            report["issues"].append({"code": "pair_motion_unconfirmed", "check": key,
+        if (key in _ENDPOINT_CHECKS and result["status"] == "pass"
+                and not _endpoint_pass_has_evidence(key, result, identical_pixels=identical_pixels)):
+            report["issues"].append({"code": "pair_endpoint_evidence_incomplete", "check": key,
                                      "status": "needs_review"})
             continue
         if result["status"] != "pass":
@@ -205,12 +193,15 @@ def _pair(work, pair_id, left, right, checks, contract, evidence, world_issues=(
     return report
 
 
-def build_continuity_acceptance(script, work_dir, *, only_indices=None, evidence=None):
+def build_continuity_acceptance(script, work_dir, *, only_indices=None, evidence=None,
+                                include_review_prompts=False):
     """Build a report without launching vision or writing outputs.
 
     Evidence is keyed by pair_id, with source=human/vision, left_sha256,
     right_sha256, contract_sha256, and checks={name: {status, observation}}.
-    Only cuts entirely covered by the requested set are blocking candidates.
+    Endpoint checks also require assessment and per-frame evidence for PASS.
+    Optionally include prompts to send with the actual image pairs; no calls
+    are made here. Only cuts entirely in scope are blocking candidates.
     """
     work = Path(work_dir)
     replay = replay_world_state(script)
@@ -227,25 +218,17 @@ def build_continuity_acceptance(script, work_dir, *, only_indices=None, evidence
             expected = _within_requirements(shot)
             frames = replay["shots"].get(str(sid), {})
             before, after = frames.get("ff", {}), frames.get("lf", {})
-            first, last = before.get("poses", {}), after.get("poses", {})
-            endpoint_motion = _planned_endpoint_motion(shot)
-            if "required_motion" not in expected and (
-                endpoint_motion or
-                any(first[n] and last[n] and first[n] != last[n] for n in first.keys() & last.keys())
-                or _visible_prop_changes(before, after)
-            ):
-                expected.append("required_motion")
+            if "required_motion" not in expected:
+                expected.append("required_motion" if _visible_prop_changes(before, after)
+                                else "endpoint_intent")
             pair_contract = _pair_shot_contract(shot)
-            if endpoint_motion:
-                pair_contract["endpoint_motion"] = endpoint_motion
             vehicles = _common_visible_vehicles(before, after, script) if replay["typed"] else {}
             if vehicles:
                 expected.append("vehicle_geometry_continuity")
                 pair_contract["vehicle_specs"] = vehicles
-            if not expected and not replay["typed"]:
-                expected.append("motion_contract_unknown")
             within.append(_pair(work, f"shot-{sid}:ff-lf", (sid, "ff"), (sid, "lf"),
-                                expected, pair_contract, evidence))
+                                expected, pair_contract, evidence,
+                                include_review_prompt=include_review_prompts))
     for (pid, prev), (sid, shot) in zip(shots, shots[1:]):
         if not (in_scope(pid) and in_scope(sid)):
             continue
@@ -268,7 +251,8 @@ def build_continuity_acceptance(script, work_dir, *, only_indices=None, evidence
             checks.append("vehicle_geometry_continuity")
             context["vehicle_specs"] = vehicles
         adjacent.append(_pair(work, f"cut-{pid}-{sid}:lf-ff", (pid, "lf"), (sid, "ff"),
-                              checks, context, evidence, issues))
+                              checks, context, evidence, issues,
+                              include_review_prompt=include_review_prompts))
     counts = {status: sum(row["status"] == status for row in within + adjacent)
               for status in ("pass", "needs_review", "reject", "not_applicable")}
     status = "BLOCK" if counts["reject"] else "NEEDS_REVIEW" if counts["needs_review"] else "PASS"
@@ -299,7 +283,11 @@ def apply_continuity_gate(payload, script, work_dir, only_indices):
             if isinstance(s, dict)
         }
     )
-    unknown = {"motion_contract_unknown", "continuity_scope"}
+    from shared.spatial_contract import is_v1
+
+    unknown = {"continuity_scope"}
+    if not is_v1(script):
+        unknown.add("endpoint_intent")
     blocked = []
     for row in report["within_shot"] + report["adjacent_cuts"]:
         strict = bool(set(row["required_checks"]) - unknown) or signed_full

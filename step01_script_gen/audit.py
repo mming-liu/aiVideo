@@ -183,7 +183,14 @@ _COMPACT_SHOT_FIELDS: tuple = (
     # 计划声明只能定位承载镜；覆盖、道具与空间事件才是验证画面兑现的输入。
     "plan_refs", "frame_coverage", "frame_assets", "frame_prop_states",
     "spatial_continuity", "spatial_transitions",
+    "shot_scale", "camera_movement", "visual_pair_contract",
+    "subtitle", "speech", "dialogue_windows", "narration_windows",
 )
+
+
+def _audit_spatial_registry(script: dict) -> dict:
+    return {key: script[key] for key in ("spatial_contract", "scene_objects")
+            if isinstance(script.get(key), dict)}
 
 
 def _compact_script(script: dict) -> dict:
@@ -202,6 +209,7 @@ def _compact_script(script: dict) -> dict:
     hook = script.get("hook") if isinstance(script.get("hook"), dict) else None
     hook_duration = _num(hook.get("duration_sec") or hook.get("duration")) if hook else 0.0
     return {"hook": script.get("hook"), "shots": shots,
+            **_audit_spatial_registry(script),
             # total = 正片 + 钩子（时间轴事实）；上限只作用于 body_duration。
             "total_duration": script.get("total_duration"),
             "body_duration": body,
@@ -306,7 +314,8 @@ _AUDIT_RULES_TEMPLATE = """# 审查规则
 - **缺失即未知**：字段缺失或为空**只表示未知**。不得据此推断「紧接着」「同一时刻」「同一空间」，也不得因为字段缺失本身判缺陷；缺失时只能按已有 `ff_desc` / `lf_desc` / `narration_segment` / 原文能证明的内容下判断。
 - **必要事实的实际承载**：逐条核对故事规划的 `required_facts`，包括同一条事实中的每个必要分句。用 `plan_refs` 定位镜头，核对实际台词、旁白或可见的前态→动作→后态；节拍编号、内部衔接说明、资产名或场景重置本身都不向观众传递该事实。必要的指令/反应、谁与什么被转移、结局状态若既无可见证据也无法从上下文唯一推出，必须用现有 Tier-1 `FACT_MISSING` + `severity="blocking"`，**不要**用会降级的 `ACTION_OMISSION`；在 impact 标明缺失的必要分句及其原文/规划出处，指出相邻镜为什么不能交代，repair_targets 指向现有承载镜字段。不可把非必要的走位或布置过程升格为必要事实。
 - **载具与道具的画内/画外**：对照 `frame_coverage`、人物位置和状态账本。人物合理画外不等于离开，车厢遮住乘员不等于无人；只在必要反应或去向没有其他承载时报告剧情缺失。检查可见范围内道具的持有、放置、遗失或外观变化，不能用下一镜未提及道具来暗中完成交接，也不能在没有恢复依据时重现已失道具。
-- **调度和切点**：核对实际景别模板、同一资产的登记尺寸、取景覆盖及各帧空间。固定机位看整辆载具但漏了中段，不是道具消失的合法理由；明示被挡的区域才可豁免。需要接触的角色若在分开的区域，找接触前有证据的靠近，不用缩小载具或删除动作。比对前镜 lf、本镜 ff 和 motion 各阶段：点名同一主体/对象及已发生的动作或显式释放过程；其他人松手不能解除原接触。不把合法留白、人物画外或刻意静止判为掉人或死帧。
+- **调度、视线和切点**：用登记尺寸、所拍区域、机位与各帧位置作证据；区分全貌、局部裁切和实遮挡。核对视线是否落在上下文所要求的实际对象，而不是匹配地点关键词。若动作要求接触，核对双方是否可达、谁发起、作用于谁，以及相邻镜何时延续或终止同一接触；不能用其他人物的动作代替。姿势、持物和结果也按实际时间阶段核对。不把画外、假设、否定、意图、合法跳切或刻意静止判成已完成的动作或穿帮。
+- **听得到的内容**：对照事实的说话人、具体内容和实际台词/旁白；逐项核对肯定与否定、条件、范围和量词，不以句子里几个相同的字作证。问句不能充当答复，别人的台词不能充当本人发言，未发声的口部动作不能证明说了什么。若可见行为本身完整表达必要结果，可以无声承载；否则按必要事实缺失报告，不能为了通过而补写无来源台词。
 - **只报有效层的可见约束**：同一帧的持久伤势、留置/遗失道具可由空间账本和人物状态承载，描述字段未重复不是自动缺失。若事件在首帧已发生而过程在后面仍被要求，区分合法切到结果、冗余重复与无其他承载的必要动作缺失。
 - **合法省略**：跨场景、跨时间的跳跃，以及常规过程（赶路、等待、准备、重复劳作、布置场面）**不需要**逐拍补写。观众能从已有前后文与原文推出必要信息时，省略是合法剪辑，不是缺陷。
 - **信息缺失的举证责任**：报「动作/信息缺失」时必须同时写清两件事——观众缺少的是哪一项**理解剧情所必需**的信息；已有前文（`context_bridge` / 上一镜 `lf_desc` / `scene` / `location` / `narration_segment` / 原文）**为什么不足以**提供它。写不出这两点的，不得判 blocking。
@@ -486,6 +495,7 @@ def _delta_audit_context_block(novel_text: str, plan: dict | None, script: dict,
 # **不得**用 `total_duration` 判超限。增量复查只重审上述范围内镜头的语义问题，
 # **不重复判定全章总时长**（总体时长已由首轮全章审计与确定性门核定）。
 {json.dumps({"hook": script.get("hook"), "shots": in_scope,
+             **_audit_spatial_registry(script),
              "total_duration": _totals.get("total_duration"),
              "body_duration": _totals.get("body_duration"),
              "hook_duration": _totals.get("hook_duration")},
@@ -668,6 +678,7 @@ def _verify_only_context_block(novel_text: str, plan: dict | None, script: dict,
 
 # 本轮改动镜头（changed_shots）完整内容
 {json.dumps({"hook": hook_payload, "shots": changed_list,
+             **_audit_spatial_registry(script),
              "total_duration": totals.get("total_duration"),
              "body_duration": totals.get("body_duration"),
              "hook_duration": totals.get("hook_duration")},
