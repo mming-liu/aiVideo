@@ -212,7 +212,8 @@ def _period_from_text(text) -> str:
     return ""
 
 
-def _detect_scene_periods(ident: str, entry: dict, script: dict | None = None) -> list[str]:
+def _detect_scene_periods(ident: str, entry: dict, script: dict | None = None,
+                          *, only_shot_ids: set[int] | None = None) -> list[str]:
     """检测场景是否横跨多个时段（day / dusk / night）；单时段返回空列表.
 
     2026-12-09（用户指令）：时段需求**优先严格从剧本 `(scene/location, time_of_day)`
@@ -232,9 +233,12 @@ def _detect_scene_periods(ident: str, entry: dict, script: dict | None = None) -
     if isinstance(script, dict):
         aid = str(entry.get("asset_id") or "").strip()
         terms = [ident] + [str(t) for t in (entry.get("consistent_terms") or []) if t]
-        for sh in script.get("shots") or []:
-            if not isinstance(sh, dict):
-                continue
+        units = [sh for sh in script.get("shots") or [] if isinstance(sh, dict)]
+        if only_shot_ids is not None:
+            from shared.vimax_bridge import _units_for_indices
+
+            units = _units_for_indices({**script, "shots": units}, only_shot_ids)
+        for sh in units:
             sh_scene = str(sh.get("scene") or "")
             sh_loc = str(sh.get("location") or "")
             sh_aid = str(sh.get("scene_asset_id") or "")
@@ -267,7 +271,13 @@ def _detect_scene_periods(ident: str, entry: dict, script: dict | None = None) -
                 str(entry.get("color_tone") or ""),
                 str(entry.get("wide_desc") or ""),
             ])))
-    return periods if (len(periods) >= 2 or any(p in ("night", "dusk") for p in periods)) else []
+    if len(periods) >= 2 or any(p in ("night", "dusk") for p in periods):
+        return periods
+    if (periods == ["day"] and only_shot_ids is not None
+            and "day" in _detect_scene_periods(ident, entry, script=script)):
+        # 原本跨时段的场景即使只选白天镜，也不能退回可能是夜景的通用图。
+        return periods
+    return []
 
 
 def _build_period_scene(scene, period: str):
@@ -310,7 +320,8 @@ def _build_period_scene(scene, period: str):
 async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids: set | None = None,
                            concurrency: int | None = None,
                            only_identifiers: "set | None" = None,
-                           script: "dict | None" = None) -> int:
+                           script: "dict | None" = None,
+                           only_shot_ids: set[int] | None = None) -> int:
     """为场景资产库生成**缺失或未核准**的视图（wide / near / side）.
 
     逐视图决策：`resolve_scene()` 已核准的视图直接复用，其余才生成；生成成功后
@@ -354,7 +365,7 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
         entry = bank.get_scene(ident)
         if not entry:
             continue
-        periods = _detect_scene_periods(ident, entry, script=script)
+        periods = _detect_scene_periods(ident, entry, script=script, only_shot_ids=only_shot_ids)
         missing_periods: list[str] = []
         p_imgs = entry.get("period_images") if isinstance(entry.get("period_images"), dict) else {}
         for p in periods:
@@ -618,7 +629,8 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
 
 
 async def gen_all_assets(force: bool = False, concurrency: int | None = None,
-                         only_identifiers: "dict | None" = None) -> dict:
+                         only_identifiers: "dict | None" = None,
+                         only_shot_ids: set[int] | None = None) -> dict:
     """step02a 入口：生成全部场景/道具资产图.
 
     使用专用横屏适配器（资产图是横屏参考，不加风格前缀，不做合规清洗——
@@ -696,7 +708,7 @@ async def gen_all_assets(force: bool = False, concurrency: int | None = None,
                                       hallucinated_ids=_hallucinated,
                                       concurrency=concurrency,
                                       only_identifiers=_scenes,
-                                      script=_script)
+                                      script=_script, only_shot_ids=only_shot_ids)
     n_props = await gen_prop_assets(asset_adapter, force=force,
                                     hallucinated_ids=_hallucinated,
                                     concurrency=concurrency,

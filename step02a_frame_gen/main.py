@@ -515,7 +515,8 @@ def _report_image_budget() -> dict:
 
 def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
                             scene_views: list[str],
-                            script: dict | None = None) -> tuple[list[dict], list[dict]]:
+                            script: dict | None = None,
+                            only_shot_ids: set[int] | None = None) -> tuple[list[dict], list[dict]]:
     """plan-only 的场景/道具计划：只把当前画风**已核准**的图片算作已有.
 
     旧实现只看 `wide.png` / `prop.png` 是否存在，切画风后会把盘上旧图算成
@@ -554,7 +555,7 @@ def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
                 reasons[view] = "missing"
         # 与 gen_scene_assets 同一判据：时段命中但对应图缺/异画风/未核准 → 要补画。
         entry = sbank.get_scene(sid) or {}
-        periods = _detect_scene_periods(sid, entry, script=script)
+        periods = _detect_scene_periods(sid, entry, script=script, only_shot_ids=only_shot_ids)
         _p_imgs = entry.get("period_images") if isinstance(entry, dict) else {}
         missing_periods: list[str] = []
         for period in periods:
@@ -871,7 +872,7 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
         scene_plan, prop_plan = [], []
     else:
         scene_plan, prop_plan = _plan_scene_prop_assets(
-            scoped, sbank, pbank, scene_views=views, script=script)
+            scoped, sbank, pbank, scene_views=views, script=script, only_shot_ids=only_indices)
 
     frame_plan = []
     # 哈希必须用与生成链相同的完整角色表；characters 变量按 --shots 过滤过，
@@ -1478,7 +1479,8 @@ def main(ctx=None):
         _scoped_assets = _asset_scope_for_run(script_path, only_indices)
         asset_result = asyncio.run(gen_all_assets(force=args.force,
                                                   concurrency=args.concurrency,
-                                                  only_identifiers=_scoped_assets))
+                                                  only_identifiers=_scoped_assets,
+                                                  only_shot_ids=only_indices))
         logger.info(f"[ASSET] 资产图: 场景{asset_result.get('scenes', 0)} / 道具{asset_result.get('props', 0)}")
     except Exception as e:
         logger.warn(f"[ASSET] 资产图生成失败（不阻断帧生成）: {e}")

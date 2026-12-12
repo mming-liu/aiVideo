@@ -488,3 +488,36 @@ def test_gen_scene_assets_reuses_when_all_views_approved(tmp_path, monkeypatch):
     total = asyncio.run(asset_gen.gen_scene_assets(object(), force=False))
     assert total == 1
     assert holder["gen"].calls == []
+
+
+def test_selected_shots_only_plan_and_generate_selected_scene_periods(tmp_path, monkeypatch):
+    from step02a_frame_gen import asset_gen
+    from step02a_frame_gen.main import _plan_scene_prop_assets
+
+    monkeypatch.setenv("VIDEO_STYLE", "gufeng")
+    monkeypatch.setattr("shared.config.SCENE_NEAR_SHOT_ENABLED", False)
+    bank = _scene_bank(tmp_path / "global", style="gufeng")
+    bank.load()
+    ident = "示例场景甲"
+    script = {"shots": [
+        {"index": 1, "scene": ident, "time_of_day": "dusk"},
+        {"index": 2, "scene": ident, "time_of_day": "night"},
+        {"index": 3, "scene": ident, "time_of_day": "day"},
+    ]}
+    scoped = {"scenes": {ident}, "props": set()}
+    full, _ = _plan_scene_prop_assets(
+        scoped, bank, None, scene_views=["wide"], script=script)
+    scoped_plan, _ = _plan_scene_prop_assets(
+        scoped, bank, None, scene_views=["wide"], script=script, only_shot_ids={1})
+    daylight, _ = _plan_scene_prop_assets(
+        scoped, bank, None, scene_views=["wide"], script=script, only_shot_ids={3})
+    assert full[0]["to_generate"] == ["wide_dusk", "wide_night", "wide_day"]
+    assert scoped_plan[0]["to_generate"] == ["wide_dusk"]
+    assert daylight[0]["to_generate"] == ["wide_day"]
+
+    holder = _install_fake_gen(monkeypatch, bank)
+    monkeypatch.setattr(asset_gen, "SCENE_NEAR_SHOT_ENABLED", False)
+    assert asyncio.run(asset_gen.gen_scene_assets(
+        object(), script=script, only_shot_ids={1})) == 1
+    assert [(view, path.name) for view, path in holder["gen"].calls] == [("wide", "wide_dusk.png")]
+    assert "night" not in bank.get_scene(ident)["period_images"]
