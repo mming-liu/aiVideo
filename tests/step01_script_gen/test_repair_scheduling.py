@@ -12,7 +12,7 @@ from tests.shared.test_speech_execution import make_script, make_shot, make_wind
 from tests.step01_script_gen.test_repair_acceptance import _collect_by_tags, _shot
 
 
-def _run(monkeypatch, script, replacements, *, effect=None, audit=()):
+def _run(monkeypatch, script, replacements, *, effect=None, audit=(), retry=None):
     diag, requests = [], []
 
     def generate(req):
@@ -24,7 +24,7 @@ def _run(monkeypatch, script, replacements, *, effect=None, audit=()):
 
     monkeypatch.setattr(rr._mrt, "create_service", lambda *_: SimpleNamespace(generate=generate))
     after = rr._repair_shot_warnings(
-        script, "", max_rounds=1, effect_state=effect, repair_diag=diag, audit_issues=list(audit),
+        script, "", max_rounds=1, effect_state=effect, repair_diag=diag, audit_issues=list(audit), retry_state=retry,
     )
     schedule = next(d for d in diag if d["kind"] == "repair_schedule")
     return after, schedule, diag, requests
@@ -84,7 +84,8 @@ def test_budget_group_is_whole_and_unsent_is_not_a_failure(monkeypatch):
     script = {"shots": [_shot(i, bad_tag="[BAD_A]") for i in range(1, 5)]}
     monkeypatch.setattr(rr._msc, "_collect_repair_warnings", lambda s, *_: _collect_by_tags(s))
     issue = Issue("PROP_CONTINUITY", "visual_risk", "Two endpoints must agree.", shot_id=2,
-                  repair_targets=[{"shot_id": str(i), "field_path": "prompt"} for i in (2, 3)])
+                  repair_targets=[{"shot_id": str(i), "field_path": "prompt"} for i in (2, 3)],
+                  related_shot_ids=["1"])
     monkeypatch.setattr(rt, "_REPAIR_MAX_REQUEST_BYTES", 25)
     monkeypatch.setattr(rt, "_REPAIR_FIXED_OVERHEAD_BYTES", 0)
     monkeypatch.setattr(rt, "_estimate_repair_target_bytes", lambda *_: 10)
@@ -101,7 +102,9 @@ def test_budget_group_is_whole_and_unsent_is_not_a_failure(monkeypatch):
     monkeypatch.setattr(rt, "_REPAIR_MAX_REQUEST_BYTES", 40)
     good = dict(script["shots"][1], prompt="One side fixed.")
     bad = dict(script["shots"][2], prompt="[NEW_HARD]")
-    for replacements in ([good], [good, bad]):
+    echo = deepcopy(script["shots"][2])
+    bookkeeping_only = dict(echo, timecode={"start": 80.0, "end": 85.0})
+    for replacements in ([good], [good, echo], [good, bookkeeping_only], [good, bad]):
         after, schedule, diag, requests = _run(
             monkeypatch, script, replacements, effect=effect, audit=[issue],
         )
@@ -147,3 +150,54 @@ def test_timing_repair_cannot_hide_preexisting_window_shortfall(monkeypatch):
     assert before_exec["voices"]["D1"]["text"] == after_exec["voices"]["D1"]["text"]
     assert accepted["shots"][0]["duration_sec"] == full["duration_sec"]
     assert not [p for p in gate_problems(accepted)[1] if p["code"] == "speech_window_overflow_planned"]
+
+
+def test_shape_correction_gets_its_slot_and_resolved_shot_stays_out(monkeypatch):
+    from tests.step01_script_gen._repair_test_helpers import complete_shot
+
+    script = {"shots": [_shot(i, bad_tag="[BAD_A]") for i in range(1, 7)]}
+    shape = complete_shot(6)
+    shape["prompt"] = "[BAD_A][BAD_B]"
+    script["shots"][-1] = shape
+    monkeypatch.setattr(rr._msc, "_collect_repair_warnings", lambda s, *_: _collect_by_tags(s))
+    bad = deepcopy(shape)
+    bad["frame_layouts"]["kfs"] = bad["frame_layouts"]["kfs"][:1]
+    effect, retry = {}, {}
+
+    after1, first, _, _ = _run(monkeypatch, script, [bad], effect=effect, retry=retry)
+    assert after1 == script and "shot_6" in first["picked"]
+    assert retry["correction_granted"] and retry["used_correction"]
+    assert "shot_6" not in effect["failed_attempts"]
+
+    # A conflicting failure entry already exists when the grant is consumed.
+    original = rr._target_signatures
+    def inject_old_failure(*args):
+        signatures = original(*args)
+        effect["failed_attempts"]["shot_6"] = signatures["shot_6"]
+        return signatures
+    fixed = dict(shape, prompt="Both visual blockers are corrected.")
+    with monkeypatch.context() as mp:
+        mp.setattr(rr, "_target_signatures", inject_old_failure)
+        after2, second, diag, reqs = _run(mp, after1, [fixed], effect=effect, retry=retry)
+    assert second["picked"][0] == "shot_6"
+    assert second["correction_targets"] == ["shot_6"]
+    assert "shot_6" not in second["unchanged_failures"]
+    assert "本轮配对纠错目标：shot_6" in reqs[0].user_inputs[-1]["content"]
+    transaction = next(d for d in diag if d["kind"] == "per_shot_commit")
+    assert transaction["accepted_targets"] == ["shot_6"]
+    assert compute_script_revision(after1) != compute_script_revision(after2)
+    assert "shot_6" not in effect["failed_attempts"]
+
+    after3, third, _, _ = _run(monkeypatch, after2, [], effect=effect, retry=retry)
+    assert after3 == after2 and "shot_6" not in third["ranked"]
+    assert not third["correction_targets"]
+
+
+def test_unrelated_exclusive_group_cannot_take_a_corrective_slot():
+    group = frozenset({"shot_2", "shot_3", "shot_4", "shot_5", "shot_6"})
+    ranked = ["shot_1", *sorted(group), "shot_7"]
+    args = dict(groups=[group], oversize=[], excluded=set(), limit=4, budget=None, estimate=lambda _: 0)
+    picked, _, _ = rt._pack_repair_targets(ranked, **args)
+    assert set(picked) == group
+    picked, _, _ = rt._pack_repair_targets(ranked, **args, correct={"shot_1"})
+    assert list(picked) == ["shot_1", "shot_7"]

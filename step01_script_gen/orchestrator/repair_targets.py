@@ -113,10 +113,10 @@ def _restore_untargeted(script: dict, snapshot: dict) -> int:
     return n
 
 
-def _pick_repair_targets(pool: dict, counts: dict, limit: int, excluded=(), *, delayed=()) -> dict:
+def _pick_repair_targets(pool: dict, counts: dict, limit: int, excluded=(), *, delayed=(), correct=()) -> dict:
     """Rank structured blockers, not feedback. Keep source order on ties."""
     candidates = (tid for tid in pool if tid not in excluded)
-    ordered = sorted(candidates, key=lambda tid: (tid in delayed, -counts.get(tid, 0)))
+    ordered = sorted(candidates, key=lambda tid: (tid not in correct, tid in delayed, -counts.get(tid, 0)))
     return {tid: pool[tid] for tid in ordered[:limit]}
 
 
@@ -128,7 +128,7 @@ def _target_neighbors(shots_by_id):
     return out
 
 
-def _pack_repair_targets(ordered, *, groups, oversize, excluded, limit, budget, estimate):
+def _pack_repair_targets(ordered, *, groups, oversize, excluded, limit, budget, estimate, correct=()):
     """Fit whole repair units. A deferred unit never counts as an attempt."""
     group_for = {tid: grp for grp in [*groups, *oversize] for tid in grp}
     order = list(ordered)
@@ -146,6 +146,8 @@ def _pack_repair_targets(ordered, *, groups, oversize, excluded, limit, budget, 
         unit = unit_for(tid)
         if len(unit) <= limit or unit & (excluded | deferred):
             continue
+        if correct and not unit.intersection(correct):
+            continue  # an unrelated exclusive group cannot take the corrective slot
         if unit in oversize:
             return {}, deferred, unit
         members = members_for(tid, unit)

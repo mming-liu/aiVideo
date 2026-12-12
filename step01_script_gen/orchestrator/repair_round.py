@@ -163,6 +163,10 @@ def _repair_shot_warnings(
         f"\n[上一轮拒收纠偏] {retry_snap['feedback']}\n"
         if same_rev and retry_snap.get("feedback") else ""
     )
+    correction_targets = {
+        rec["target"] for rec in retry_snap.get("feedback_records") or ()
+        if isinstance(rec, dict) and rec.get("code") == "pair_shape_invalid" and rec.get("target")
+    } if same_rev and retry_snap.get("correction_granted") else set()
     if retry_state is not None:
         retry_state.clear()
 
@@ -277,15 +281,19 @@ def _repair_shot_warnings(
         )
         signatures = _target_signatures(shots_by_id, pool, det, model_keys, groups, references)
         delayed = {tid for tid, sig in signatures.items() if failures.get(tid) == sig}
+        correct = correction_targets & (pool.keys() - excluded_all)
         # Shared dependencies reopen a failed group together; one unchanged
         # failed member is enough to put a whole group behind untried work.
         for group in groups:
             if group & delayed:
                 delayed.update(group)
+            if group & correct and not group & excluded_all:
+                correct.update(group)
+        delayed.difference_update(correct)
 
         ranked = _mtg._pick_repair_targets(
             pool, {tid: len(keys) for tid, keys in det.items()}, len(pool),
-            excluded=excluded_all, delayed=delayed,
+            excluded=excluded_all, delayed=delayed, correct=correct,
         )
         # Budget against canonical issue messages, not how the prompt groups or
         # repeats them. Budget remains a separate admission check after ranking.
@@ -308,6 +316,7 @@ def _repair_shot_warnings(
             ranked, groups=groups, oversize=oversize, excluded=excluded_all, limit=limit, budget=budget,
             estimate=lambda tid: _mtg._estimate_repair_target_bytes(
                 shots_by_id[tid], messages.get(tid, {}).values()),
+            correct=correct,
         )
         if oversized:
             msg = (f"联动修复目标（{len(oversized)} 镜）超过上限 "
@@ -316,11 +325,13 @@ def _repair_shot_warnings(
             if block_reasons is not None:
                 block_reasons.append(msg)
             break
+        scheduled_corrections = correction_targets & picked.keys()
         if repair_diag is not None:
             repair_diag.append({"kind": "repair_schedule", "repair_round": rnd,
                                 "ranked": list(ranked), "picked": list(picked),
                                 "unchanged_failures": sorted(delayed),
-                                "budget_deferred": sorted(budget_deferred)})
+                                "budget_deferred": sorted(budget_deferred),
+                                "correction_targets": sorted(scheduled_corrections)})
         if not picked:
             break
         shot_items = _mrf.deterministic_lines(records, per_shot_dict.get("shots"), shots_by_id)
@@ -356,11 +367,17 @@ def _repair_shot_warnings(
         }
         input_turn = _mrp.build_input_turn(picked, shots_by_id, bank, novel_text, blocking_audit,
                                            script=script)
+        round_feedback = retry_feedback
+        if correction_targets:
+            round_feedback = (
+                f"{retry_feedback}本轮配对纠错目标：{', '.join(sorted(scheduled_corrections))}。\n"
+                if scheduled_corrections else ""
+            )
         repair_turn = _mrp.build_repair_turn(
-            feedback_json, "", retry_feedback, "", shots_by_id, picked,
+            feedback_json, "", round_feedback, "", shots_by_id, picked,
         )
         fallback_prompt = _mrp.build_fallback_prompt(
-            "", parts, _mrp.build_global_block(label_total), "", retry_feedback, "",
+            "", parts, _mrp.build_global_block(label_total), "", round_feedback, "",
             shots_by_id, picked,
         )
         if inheritance:
@@ -481,7 +498,6 @@ def _repair_shot_warnings(
             break
 
         before_round = copy.deepcopy(script)
-        frozen = _mtg._snapshot_untargeted(script, set(picked))
         merged, applied_cnt, rep_rejected = _mra._apply_shot_replacements(
             before_round,
             replacements,
@@ -497,16 +513,20 @@ def _repair_shot_warnings(
                 raw_head=resp.text,
                 extra={"rejected_replacements": rep_rejected},
             )
+            granted_targets = set()
             if retry_state is not None and rep_rejected:
                 _recs = [
-                    {"code": ("pair_shape_invalid" if "长度" in str(r.get("reason") or "")
-                              else "rejected_by_validation"),
+                    {"code": ("pair_shape_invalid" if all(
+                        token in str(r.get("reason") or "") for token in ("长度", "keyframes", "frame_layouts.kfs")
+                    ) else "rejected_by_validation"),
                      "target": r.get("id"), "detail": r.get("reason")}
                     for r in rep_rejected
                 ]
-                _has_shape = any(r["code"] == "pair_shape_invalid" for r in _recs)
+                shape_targets = {r["target"] for r in _recs if r["code"] == "pair_shape_invalid"} & picked.keys()
                 _used_prev = bool(retry_snap.get("used_correction")) and same_rev
-                _grant = _has_shape and not _used_prev
+                _grant = bool(shape_targets) and not _used_prev
+                if _grant:
+                    granted_targets = shape_targets
                 retry_state.clear()
                 retry_state.update({
                     "source_revision": cur_rev,
@@ -522,7 +542,10 @@ def _repair_shot_warnings(
                     "feedback_records": _recs,
                 })
             for tid in {r["id"] for r in rep_rejected} & signatures.keys() & picked.keys():
-                failures[tid] = signatures[tid]
+                if tid in granted_targets:
+                    failures.pop(tid, None)
+                else:
+                    failures[tid] = signatures[tid]
             break
 
         # 确定哪些目标实际发生了替换写入
@@ -539,17 +562,11 @@ def _repair_shot_warnings(
             break
 
         # 仅运行 3 个纯确定性同步，保护非目标镜头不被误改，然后统一重算 timecode
+        frozen = _mtg._snapshot_untargeted(before_round, applied_tids)
         _apply_repair_deterministic_syncs(
             merged, changed_tids=applied_tids, frozen_untargeted=frozen, bank=bank,
         )
 
-        submitted = {
-            _target_id_of(item.get("shot_id") or item.get("id"))
-            for item in replacements if isinstance(item, dict)
-        }
-        if isinstance(hook_rep, dict):
-            submitted.add("hook")
-        submitted -= {entry["id"] for entry in rep_rejected}
         decision = _mrc.evaluate_per_shot_commit(
             before_round,
             merged,
@@ -557,7 +574,7 @@ def _repair_shot_warnings(
             novel_text=novel_text,
             before_state=per_shot_dict,
             repair_groups=repair_groups,
-            submitted_targets=submitted,
+            invalid_replacements={entry["id"] for entry in rep_rejected},
         )
 
         if repair_diag is not None:
@@ -619,5 +636,6 @@ def _repair_shot_warnings(
             f"(resolved={decision['resolved_count']})"
         )
         retry_feedback = ""
+        correction_targets.clear()
 
     return script

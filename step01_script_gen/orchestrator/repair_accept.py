@@ -985,7 +985,7 @@ def evaluate_per_shot_commit(
     before_state: dict | None = None,
     collect_fn=None,
     repair_groups=(),
-    submitted_targets=None,
+    invalid_replacements=(),
 ) -> dict:
     """Phase 1 按镜独立提交验收（Per-Shot Commit）.
 
@@ -1083,9 +1083,17 @@ def evaluate_per_shot_commit(
             gap > b_fit.get(tid, {}).get(key, 0) + 1e-6 for key, gap in fit[tid].items()
         )
 
-    units = {tid: group for group in repair_groups for tid in group}
-    submitted = set(changed_targets if submitted_targets is None else submitted_targets)
-    incomplete = {tid for tid, group in units.items() if not group <= submitted}
+    # A linked write target must contribute a real, valid edit. An echoed
+    # original or a timecode-only change cannot complete the transaction.
+    from shared.quality_gate import shot_semantic_digest
+
+    units = {tid: group for group in repair_groups if len(group) >= 2 for tid in group}
+    invalid = set(invalid_replacements)
+    changed_members = {
+        tid for tid in changed_targets if tid in units and tid not in invalid
+        and shot_semantic_digest(b_shots[tid]) != shot_semantic_digest(a_shots[tid])
+    }
+    incomplete = {tid for tid, group in units.items() if not group <= changed_members}
     passed: list[str] = []
     failed: list[str] = []
     per_shot: dict[str, dict] = {}
