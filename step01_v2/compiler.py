@@ -117,6 +117,8 @@ class Framing:
     included_regions: tuple[str, ...]
     excluded_regions: tuple[str, ...]
     unknown_regions: tuple[str, ...]
+    additional_views: tuple[Framing, ...] = ()
+    visible_actor_ids: tuple[str, ...] = ()
 
     def view_of(self, place: Location) -> str:
         if place.space_id != self.space_id:
@@ -155,8 +157,12 @@ class Frame:
         vehicle = self.vehicles.get(place.space_id)
         if vehicle is not None and self.framing.view_of(vehicle) == "outside_frame":
             return "outside_frame"
-        # Seeing a vehicle exterior does not establish visibility into its cabin.
-        return self.framing.view_of(place)
+        primary = self.framing.view_of(place)
+        # Additional coverage never implies that every occupant is visible.
+        if (primary == "unknown" and actor_id in self.framing.visible_actor_ids
+                and any(view.view_of(place) == "on_screen" for view in self.framing.additional_views)):
+            return "on_screen"
+        return primary
 
 
 @dataclass(frozen=True)
@@ -183,9 +189,10 @@ def _location(value, regions: dict, path) -> Location:
     return Location(sid, _ref(data["region_id"], regions[sid], path + ".region_id"))
 
 
-def _framing(raw, regions: dict, path) -> Framing:
+def _framing(raw, regions: dict, path, *, actor_names=None) -> Framing:
+    extra_fields = ("additional_views", "visible_actor_ids") if actor_names is not None else ()
     data = _object(raw, path, required=("coverage", "space_id"),
-                   optional=("included_regions", "regions_complete"))
+                   optional=("included_regions", "regions_complete", *extra_fields))
     sid = _ref(data["space_id"], regions, path + ".space_id")
     universe = set(regions[sid])
     mode = data["coverage"]
@@ -208,8 +215,20 @@ def _framing(raw, regions: dict, path) -> Framing:
         raise SpatialIrError("INVALID_COVERAGE", path + ".included_regions",
                              "partial needs a nonempty list; unknown cannot assert visible regions")
     excluded = universe - listed if mode == "partial" and complete else set()
+    extra_path = path + ".additional_views"
+    extra = tuple(_framing(item, regions, f"{extra_path}[{i}]")
+                  for i, item in enumerate(_list(data.get("additional_views", []), extra_path)))
+    if len({sid, *(view.space_id for view in extra)}) != 1 + len(extra):
+        raise SpatialIrError("DUPLICATE_VIEW_SPACE", extra_path, "Each visible space has one coverage declaration")
+    for i, view in enumerate(extra):
+        view.to_legacy(f"{extra_path}[{i}]")
+    visible_path = path + ".visible_actor_ids"
+    visible = tuple(_ref(actor, actor_names, f"{visible_path}[{i}]")
+                    for i, actor in enumerate(_list(data.get("visible_actor_ids", []), visible_path)))
+    if len(set(visible)) != len(visible):
+        raise SpatialIrError("DUPLICATE_VISIBLE_ACTOR", visible_path, "List an explicitly visible actor only once")
     return Framing(sid, mode, tuple(sorted(listed)), tuple(sorted(excluded)),
-                   tuple(sorted(universe - listed - excluded)))
+                   tuple(sorted(universe - listed - excluded)), extra, visible)
 
 
 def _prop(raw, actors, regions, path, *, allow_unlocated=False) -> Prop:
@@ -416,7 +435,7 @@ def _replay(source, *, chapter=False) -> Replay:
         path = f"shots[{index}]"
         if chapter:
             shot = _object(raw, path, required=("duration_ms", "frames", "segments", "beat_refs", "visual"),
-                           optional=("timeline", "speech", "mouth_blocks") + (() if frame_owned else ("events",)))
+                           optional=("timeline", "speech", "mouth_blocks") + (("handoffs",) if frame_owned else ("events",)))
             end_ms = _clock(shot["duration_ms"], path + ".duration_ms", minimum=1)
             duration = end_ms / 1000
         else:
@@ -460,10 +479,10 @@ def _replay(source, *, chapter=False) -> Replay:
         transitions: list[dict] = []
         for i, (fid, (where, frame_raw)) in enumerate(zip(frame_ids, entries)):
             required = ("framing", "visual_note")
-            optional = ()
+            optional = ("handoff_marks",) if frame_owned else ()
             if frame_owned and fid not in FRAME_IDS:
                 required += ("segment_index",)
-                optional = ("position", "offset_ms")
+                optional += ("position", "offset_ms")
             elif chapter and not frame_owned:
                 required += ("t_ms",)
             frame = _object(frame_raw, where, required=required + (("events",) if frame_owned else ()),
@@ -475,7 +494,8 @@ def _replay(source, *, chapter=False) -> Replay:
                     raise SpatialIrError("INVALID_IR", events_path,
                                          "The first frame of a timeline boundary uses its own frozen state")
                 by_frame[fid] = [(f"{events_path}[{n}]", event, True) for n, event in enumerate(events)]
-            framing = _framing(frame["framing"], regions, where + ".framing")
+            framing = _framing(frame["framing"], regions, where + ".framing",
+                               actor_names=names if frame_owned else None)
             note = _text(frame["visual_note"], where + ".visual_note")
             t_ms = None
             if chapter:
@@ -496,7 +516,12 @@ def _replay(source, *, chapter=False) -> Replay:
             origins = {}
             _apply_events(by_frame[fid], actors, props, vehicles, origins, names, spaces, regions, transitions,
                           fid, frame_ids[i - 1] if i else "prev")
-            frames.append(Frame(framing, note, dict(actors), dict(props), t_ms, where, dict(vehicles), origins))
+            snapshot = Frame(framing, note, dict(actors), dict(props), t_ms, where, dict(vehicles), origins)
+            for visible in framing.visible_actor_ids:
+                if snapshot.view_of_actor(visible) != "on_screen":
+                    raise SpatialIrError("VISIBLE_ACTOR_WITHOUT_COVERAGE", where + ".framing.visible_actor_ids",
+                                         "Explicit visibility needs a present actor at a covered region")
+            frames.append(snapshot)
         shots.append(Shot(duration, tuple(frames), tuple(transitions), lane, switch))
     if not shots:
         raise SpatialIrError("INVALID_IR", "shots", "Expected at least one shot")
@@ -544,6 +569,8 @@ def _project_frame(ledger: Replay, frame: Frame, path: str) -> dict:
     assets = {sid} if "scene_object" in ledger.spaces[sid] and frame.framing.included_regions else set()
     assets.update(vehicle for vehicle, place in frame.vehicles.items()
                   if frame.framing.view_of(place) == "on_screen")
+    assets.update(view.space_id for view in frame.framing.additional_views
+                  if view.included_regions and "scene_object" in ledger.spaces[view.space_id])
     return {"frame_layouts": layout, "frame_coverage": coverage, "frame_prop_states": props,
             "frame_assets": sorted(assets)}
 
@@ -611,6 +638,12 @@ def _project(ledger: Replay, *, expose_state_delta=False) -> dict:
             vehicles = [{sid: asdict(place) for sid, place in sorted(f.vehicles.items())}
                         for f in shot.frames]
             out["director_vehicle_locations"] = {"ff": vehicles[0], "lf": vehicles[-1], "kfs": vehicles[1:-1]}
+        if any(f.framing.additional_views or f.framing.visible_actor_ids for f in shot.frames):
+            views = [{"scopes": [v.to_legacy(f.source_path + ".framing")
+                                 for v in (f.framing, *f.framing.additional_views)],
+                      "explicit_visible_actor_ids": list(f.framing.visible_actor_ids)}
+                     for f in shot.frames]
+            out["director_frame_views"] = {"ff": views[0], "lf": views[-1], "kfs": views[1:-1]}
         if expose_state_delta:
             baseline = shot.frames[0] if previous is None or shot.timeline_changed else previous
             out["director_state_delta"] = _state_delta(ledger, shot, baseline)

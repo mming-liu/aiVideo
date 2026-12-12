@@ -201,7 +201,8 @@ _COMPACT_SHOT_FIELDS: tuple = (
 )
 
 
-_OPTIONAL_DIRECTOR_FIELDS = ("director_prop_availability", "director_state_delta", "director_vehicle_locations")
+_OPTIONAL_DIRECTOR_FIELDS = ("director_prop_availability", "director_state_delta", "director_vehicle_locations",
+                             "director_frame_views", "director_handoffs")
 _DIRECTOR_VERIFY_PROJECTION_RULE = (
     "验修以本轮提交的镜头投影为准：旧 pending_issues 及其路径、数组下标、值仅是历史线索。"
     "引用新的当前镜头时，先按实体 ID 和帧号复核实际字段及字段值；"

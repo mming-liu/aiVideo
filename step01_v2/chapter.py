@@ -217,6 +217,11 @@ def _compile(source, plan):
         path = f"shots[{i}]"
         target.update(_timing(raw, shot, path, structured=source['schema'] == DIRECTOR_SCHEMA))
         target.update(_speech_projection(raw, shot, names, voices, len(plan.get("shot_beats") or []), path))
+        if source["schema"] == DIRECTOR_SCHEMA:
+            from .handoff_evidence import verify_handoffs
+
+            if transfers := verify_handoffs(raw, shot, ledger, path):
+                target["director_handoffs"] = transfers
     write_timeline_from_durations(script)
     execution, problems = speech.gate_problems(script, plan=plan)
     if problems or execution["status"] != speech.STATUS_RESOLVED:
