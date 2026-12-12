@@ -1,0 +1,192 @@
+{
+  "schema": "step01.spatial-slice/1",
+  "spaces": [
+    {
+      "id": "hall",
+      "kind": "area",
+      "regions": [
+        {
+          "id": "counter"
+        },
+        {
+          "id": "bench"
+        }
+      ]
+    },
+    {
+      "id": "station",
+      "kind": "area",
+      "regions": [
+        {
+          "id": "door"
+        },
+        {
+          "id": "table"
+        }
+      ]
+    }
+  ],
+  "actors": [
+    {
+      "id": "staff",
+      "name": "值班员甲"
+    },
+    {
+      "id": "guest",
+      "name": "访客乙"
+    },
+    {
+      "id": "tech",
+      "name": "技术员丙"
+    }
+  ],
+  "props": [
+    {
+      "id": "tray",
+      "label": "灰色托盘"
+    },
+    {
+      "id": "folder",
+      "label": "封口文件袋"
+    }
+  ],
+  "initial": {
+    "actors": {
+      "staff": {
+        "space_id": "hall",
+        "region_id": "counter"
+      },
+      "guest": {
+        "space_id": "hall",
+        "region_id": "bench"
+      },
+      "tech": {
+        "space_id": "station",
+        "region_id": "table"
+      }
+    },
+    "props": {
+      "tray": {
+        "state": "placed",
+        "location": {
+          "space_id": "hall",
+          "region_id": "bench"
+        }
+      },
+      "folder": {
+        "state": "held",
+        "actor_id": "staff"
+      }
+    }
+  },
+  "shots": [
+    {
+      "duration_sec": 4,
+      "frames": [
+        {
+          "framing": {
+            "space_id": "hall",
+            "coverage": "partial",
+            "included_regions": [
+              "counter"
+            ],
+            "regions_complete": true
+          },
+          "visual_note": "固定机位只取前厅柜台一侧。"
+        },
+        {
+          "framing": {
+            "space_id": "hall",
+            "coverage": "full"
+          },
+          "visual_note": "拉远，前厅两侧均入镜。"
+        }
+      ]
+    },
+    {
+      "duration_sec": 5,
+      "frames": [
+        {
+          "framing": {
+            "space_id": "station",
+            "coverage": "full"
+          },
+          "visual_note": "走道与设备工作桌同框。"
+        },
+        {
+          "framing": {
+            "space_id": "station",
+            "coverage": "full"
+          },
+          "visual_note": "机位固定，保持工作桌与门口同框。"
+        }
+      ],
+      "events": [
+        {
+          "at": "ff",
+          "op": "move",
+          "actor_id": "staff",
+          "to": {
+            "space_id": "station",
+            "region_id": "door"
+          },
+          "basis": "从前厅沿走道到达设备室。"
+        },
+        {
+          "at": "lf",
+          "op": "move",
+          "actor_id": "staff",
+          "to": {
+            "space_id": "station",
+            "region_id": "table"
+          },
+          "basis": "从门口走到设备工作桌。"
+        },
+        {
+          "at": "lf",
+          "op": "set_prop",
+          "prop_id": "folder",
+          "to": {
+            "state": "placed",
+            "location": {
+              "space_id": "station",
+              "region_id": "table"
+            }
+          },
+          "basis": "把封口文件袋放到设备工作桌。"
+        }
+      ]
+    },
+    {
+      "duration_sec": 4,
+      "frames": [
+        {
+          "framing": {
+            "space_id": "hall",
+            "coverage": "full"
+          },
+          "visual_note": "切回前厅的完整空间。"
+        },
+        {
+          "framing": {
+            "space_id": "hall",
+            "coverage": "full"
+          },
+          "visual_note": "保持前厅的固定机位。"
+        }
+      ],
+      "events": [
+        {
+          "at": "ff",
+          "op": "move",
+          "actor_id": "staff",
+          "to": {
+            "space_id": "hall",
+            "region_id": "counter"
+          },
+          "basis": "离开设备室，回到前厅柜台。"
+        }
+      ]
+    }
+  ]
+}

@@ -1,0 +1,349 @@
+"""Replay explicitly authored spatial facts; project only the safe v1 subset.
+
+Phase 1 intentionally has two endpoints, one framed space per endpoint, and no
+audio, time jumps, chapter publication, or prose-based state inference.
+"""
+from __future__ import annotations
+
+from copy import deepcopy
+from dataclasses import asdict, dataclass
+from math import isfinite
+
+from shared.spatial_contract import SPACE_KINDS
+
+SCHEMA = "step01.spatial-slice/1"
+FRAME_IDS = ("ff", "lf")
+
+
+class SpatialIrError(ValueError):
+    """One primary diagnostic; never return a partial legacy candidate."""
+
+    def __init__(self, code: str, path: str, message: str):
+        self.code = code
+        self.path = path
+        super().__init__(message)
+
+    def as_dict(self) -> dict:
+        return {"code": self.code, "path": self.path, "message": str(self)}
+
+
+def _object(value, path, *, required=(), optional=()) -> dict:
+    if not isinstance(value, dict):
+        raise SpatialIrError("INVALID_IR", path, "Expected an object")
+    extra = value.keys() - set(required) - set(optional)
+    missing = set(required) - value.keys()
+    if extra or missing:
+        raise SpatialIrError("INVALID_IR", path,
+                             f"Missing fields {sorted(missing)}; unsupported fields {sorted(extra)}")
+    return value
+
+
+def _list(value, path) -> list:
+    if not isinstance(value, list):
+        raise SpatialIrError("INVALID_IR", path, "Expected an array")
+    return value
+
+
+def _text(value, path) -> str:
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        raise SpatialIrError("INVALID_IR", path, "Expected nonblank text without outer whitespace")
+    return value
+
+
+def _ref(value, registered, path) -> str:
+    value = _text(value, path)
+    if value not in registered:
+        raise SpatialIrError("UNKNOWN_REFERENCE", path, f"Unregistered ID: {value}")
+    return value
+
+
+def _positive(value, path):
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not isfinite(value) or value <= 0:
+        raise SpatialIrError("INVALID_IR", path, "Expected a finite positive number")
+    return value
+
+
+def _registry(items, path, *, required, optional=(), display=None) -> dict:
+    found = {}
+    labels = set()
+    for i, item in enumerate(_list(items, path)):
+        where = f"{path}[{i}]"
+        item = _object(item, where, required=("id", *required), optional=optional)
+        key = _text(item["id"], where + ".id")
+        if key in found:
+            raise SpatialIrError("DUPLICATE_ID", where + ".id", f"Duplicate ID: {key}")
+        if display:
+            label = _text(item[display], f"{where}.{display}")
+            if label in labels:
+                raise SpatialIrError("DUPLICATE_DISPLAY", f"{where}.{display}",
+                                     f"Legacy binding needs an unambiguous label: {label}")
+            labels.add(label)
+        found[key] = item
+    return found
+
+
+@dataclass(frozen=True)
+class Location:
+    space_id: str
+    region_id: str
+
+    def legacy_key(self) -> str:
+        return f"{self.space_id}:{self.region_id}"
+
+
+@dataclass(frozen=True)
+class Prop:
+    state: str
+    location: Location | None = None
+    actor_id: str | None = None
+
+
+@dataclass(frozen=True)
+class Framing:
+    space_id: str
+    coverage: str
+    included_regions: tuple[str, ...]
+    excluded_regions: tuple[str, ...]
+    unknown_regions: tuple[str, ...]
+
+    def view_of(self, place: Location) -> str:
+        if place.space_id != self.space_id:
+            return "unknown"
+        if place.region_id in self.included_regions:
+            return "on_screen"
+        if place.region_id in self.excluded_regions:
+            return "outside_frame"
+        return "unknown"
+
+    def to_legacy(self, path: str) -> dict:
+        # Old partial implicitly excludes any non-listed region even with [] exclusions.
+        if self.coverage == "partial" and self.unknown_regions:
+            raise SpatialIrError("LEGACY_COVERAGE_UNREPRESENTABLE", path + ".regions_complete",
+                                 "v1 partial would turn unlisted regions into definite off-screen")
+        return {"space_id": self.space_id, "coverage": self.coverage,
+                "included_regions": list(self.included_regions),
+                "excluded_regions": list(self.excluded_regions)}
+
+
+@dataclass(frozen=True)
+class Frame:
+    framing: Framing
+    visual_note: str
+    actors: dict[str, Location]
+    props: dict[str, Prop]
+
+
+@dataclass(frozen=True)
+class Shot:
+    duration_sec: float
+    frames: tuple[Frame, Frame]
+    transitions: tuple[dict, ...]
+
+
+@dataclass(frozen=True)
+class Replay:
+    actors: dict
+    props: dict
+    spaces: dict
+    scene_objects: dict
+    shots: tuple[Shot, ...]
+
+
+def _location(value, regions: dict, path) -> Location:
+    data = _object(value, path, required=("space_id", "region_id"))
+    sid = _ref(data["space_id"], regions, path + ".space_id")
+    return Location(sid, _ref(data["region_id"], regions[sid], path + ".region_id"))
+
+
+def _framing(raw, regions: dict, path) -> Framing:
+    data = _object(raw, path, required=("coverage", "space_id"),
+                   optional=("included_regions", "regions_complete"))
+    sid = _ref(data["space_id"], regions, path + ".space_id")
+    universe = set(regions[sid])
+    mode = data["coverage"]
+    if mode not in ("full", "partial", "unknown"):
+        raise SpatialIrError("INVALID_COVERAGE", path + ".coverage", "Unsupported coverage mode")
+    complete = data.get("regions_complete", False)
+    if type(complete) is not bool or (mode != "partial" and "regions_complete" in data):
+        raise SpatialIrError("INVALID_COVERAGE", path + ".regions_complete",
+                             "Expected a boolean for partial coverage only")
+    raw_regions = _list(data.get("included_regions", []), path + ".included_regions")
+    listed = {_ref(r, universe, path + ".included_regions") for r in raw_regions}
+    if len(raw_regions) != len(listed):
+        raise SpatialIrError("INVALID_COVERAGE", path + ".included_regions", "Duplicate region")
+    if mode == "full":
+        if "included_regions" in data and listed != universe:
+            raise SpatialIrError("COVERAGE_CONFLICT", path + ".included_regions",
+                                 "full covers every registered region of this space")
+        listed = universe
+    if (mode == "partial" and not listed) or (mode == "unknown" and listed):
+        raise SpatialIrError("INVALID_COVERAGE", path + ".included_regions",
+                             "partial needs a nonempty list; unknown cannot assert visible regions")
+    excluded = universe - listed if mode == "partial" and complete else set()
+    return Framing(sid, mode, tuple(sorted(listed)), tuple(sorted(excluded)),
+                   tuple(sorted(universe - listed - excluded)))
+
+
+def _prop(raw, actors, regions, path) -> Prop:
+    if isinstance(raw, dict) and raw.get("state") == "held":
+        item = _object(raw, path, required=("state", "actor_id"))
+        return Prop("held", actor_id=_ref(item["actor_id"], actors, path + ".actor_id"))
+    item = _object(raw, path, required=("state", "location"))
+    if item["state"] != "placed":
+        raise SpatialIrError("INVALID_IR", path + ".state", "Phase 1 supports held and placed only")
+    return Prop("placed", location=_location(item["location"], regions, path + ".location"))
+
+
+def _space_data(root):
+    assets = _registry(root.get("scene_objects", []), "scene_objects",
+                       required=("name", "category", "length_m", "width_m"),
+                       optional=("subtype",), display="name")
+    for i, item in enumerate(assets.values()):
+        for field in ("length_m", "width_m"):
+            _positive(item[field], f"scene_objects[{i}].{field}")
+        _text(item["category"], f"scene_objects[{i}].category")
+        if "subtype" in item:
+            _text(item["subtype"], f"scene_objects[{i}].subtype")
+    spaces = _registry(root["spaces"], "spaces", required=("kind", "regions"),
+                       optional=("scene_object",))
+    regions = {}
+    for i, (sid, item) in enumerate(spaces.items()):
+        path = f"spaces[{i}]"
+        if ":" in sid or item["kind"] not in SPACE_KINDS:
+            raise SpatialIrError("INVALID_SPACE", path, "Unsupported v1 space ID or kind")
+        if "scene_object" in item or item["kind"] == "vehicle":
+            _ref(item.get("scene_object"), assets, path + ".scene_object")
+        local = _registry(item["regions"], path + ".regions", required=())
+        if not local or any(":" in key for key in local):
+            raise SpatialIrError("INVALID_SPACE", path + ".regions", "Expected nonempty, simple region IDs")
+        regions[sid] = local
+    return assets, spaces, regions
+
+
+def _apply_events(events, actors, props, names, regions, transitions, path, frame_id, prev_id):
+    seen = set()
+    for i, raw in events:
+        where = f"{path}.events[{i}]"
+        if raw["op"] == "move":
+            data = _object(raw, where, required=("at", "op", "actor_id", "to", "basis"))
+            actor = _ref(data["actor_id"], actors, where + ".actor_id")
+            key = "actor", actor
+            target = _location(data["to"], regions, where + ".to")
+            basis = _text(data["basis"], where + ".basis")
+        elif raw["op"] == "set_prop":
+            data = _object(raw, where, required=("at", "op", "prop_id", "to", "basis"))
+            prop = _ref(data["prop_id"], props, where + ".prop_id")
+            key = "prop", prop
+            target = _prop(data["to"], actors, regions, where + ".to")
+            basis = _text(data["basis"], where + ".basis")
+        else:
+            raise SpatialIrError("UNSUPPORTED_EVENT", where + ".op", "Phase 1 supports move and set_prop")
+        if key in seen:
+            raise SpatialIrError("CONFLICTING_EVENTS", where, "Only one change per entity and frame")
+        seen.add(key)
+        if key[0] == "actor" and target != actors[actor]:
+            transitions.append({"name": names[actor]["name"], "start": prev_id, "end": frame_id,
+                                "from": actors[actor].legacy_key(), "to": target.legacy_key(), "event": basis})
+            actors[actor] = target
+        elif key[0] == "prop":
+            props[prop] = target
+
+
+def replay_slice(source: dict) -> Replay:
+    """Validate/replay the input without mutating it or reading any external files."""
+    root = _object(deepcopy(source), "$", required=("schema", "spaces", "actors", "props", "initial", "shots"),
+                   optional=("scene_objects",))
+    if root["schema"] != SCHEMA:
+        raise SpatialIrError("INVALID_IR", "schema", f"Expected {SCHEMA}")
+    assets, spaces, regions = _space_data(root)
+    names = _registry(root["actors"], "actors", required=("name",), display="name")
+    labels = _registry(root["props"], "props", required=("label",))
+    initial = _object(root["initial"], "initial", required=("actors", "props"))
+    actor_places = _object(initial["actors"], "initial.actors", required=names)
+    prop_places = _object(initial["props"], "initial.props", required=labels)
+    actors = {n: _location(v, regions, f"initial.actors.{n}") for n, v in actor_places.items()}
+    props = {n: _prop(v, actors, regions, f"initial.props.{n}") for n, v in prop_places.items()}
+    shots = []
+    for index, raw in enumerate(_list(root["shots"], "shots")):
+        path = f"shots[{index}]"
+        shot = _object(raw, path, required=("duration_sec", "frames"), optional=("events",))
+        duration = _positive(shot["duration_sec"], path + ".duration_sec")
+        shots_frames = _list(shot["frames"], path + ".frames")
+        if len(shots_frames) != len(FRAME_IDS):
+            raise SpatialIrError("INVALID_IR", path + ".frames", "Phase 1 requires exactly ff and lf")
+        by_frame: dict[str, list] = {fid: [] for fid in FRAME_IDS}
+        for i, event in enumerate(_list(shot.get("events", []), path + ".events")):
+            if not isinstance(event, dict) or event.get("at") not in FRAME_IDS or "op" not in event:
+                raise SpatialIrError("INVALID_IR", f"{path}.events[{i}]", "A defined event needs op and ff/lf")
+            if index == 0 and event["at"] == "ff":
+                raise SpatialIrError("INVALID_IR", f"{path}.events[{i}].at", "Use initial state for the first ff")
+            by_frame[event["at"]].append((i, event))
+        frames = []
+        transitions: list[dict] = []
+        for i, (fid, frame_raw) in enumerate(zip(FRAME_IDS, shots_frames)):
+            where = f"{path}.frames[{i}]"
+            frame = _object(frame_raw, where, required=("framing", "visual_note"))
+            framing = _framing(frame["framing"], regions, where + ".framing")
+            note = _text(frame["visual_note"], where + ".visual_note")
+            _apply_events(by_frame[fid], actors, props, names, regions, transitions,
+                          path, fid, "prev" if fid == "ff" else "ff")
+            frames.append(Frame(framing, note, dict(actors), dict(props)))
+        shots.append(Shot(duration, (frames[0], frames[1]), tuple(transitions)))
+    if not shots:
+        raise SpatialIrError("INVALID_IR", "shots", "Expected at least one shot")
+    return Replay(names, labels, spaces, assets, tuple(shots))
+
+
+def _project_frame(ledger: Replay, frame: Frame, path: str) -> dict:
+    coverage = frame.framing.to_legacy(path)
+    layout = []
+    for actor_id, place in sorted(frame.actors.items()):
+        view = frame.framing.view_of(place)
+        row = {"name": ledger.actors[actor_id]["name"], "presence": "present",
+               "support": {"id": place.space_id, "region_id": place.region_id},
+               "on_screen": view == "on_screen"}
+        if view != "on_screen":
+            row["visibility_reason"] = view
+        layout.append(row)
+    props = []
+    for prop_id, state in sorted(frame.props.items()):
+        spec = ledger.props[prop_id]
+        row = {"id": prop_id, "state": state.state, "appearance": spec["label"]}
+        if state.state == "placed":
+            row.update(asdict(state.location))
+        else:
+            row["holder"] = ledger.actors[state.actor_id]["name"]
+        props.append(row)
+    sid = frame.framing.space_id
+    has_asset = "scene_object" in ledger.spaces[sid] and bool(frame.framing.included_regions)
+    return {"frame_layouts": layout, "frame_coverage": coverage, "frame_prop_states": props,
+            "frame_assets": [sid] if has_asset else []}
+
+
+def compile_slice(source: dict) -> dict:
+    """Produce an isolated script fragment, never a commit or production manifest."""
+    ledger = replay_slice(source)
+    spaces = []
+    for item in ledger.spaces.values():
+        out = deepcopy(item)
+        if "scene_object" in out:
+            out["scene_object"] = ledger.scene_objects[out["scene_object"]]["name"]
+        spaces.append(out)
+    assets = {item["name"]: {k: v for k, v in item.items() if k not in ("id", "name")}
+              for item in ledger.scene_objects.values()}
+    shots = []
+    for index, shot in enumerate(ledger.shots):
+        buckets = {}
+        for i, (fid, frame) in enumerate(zip(FRAME_IDS, shot.frames)):
+            path = f"shots[{index}].frames[{i}].framing"
+            for key, value in _project_frame(ledger, frame, path).items():
+                buckets.setdefault(key, {})[fid] = value
+        out = {"index": index + 1, "duration_sec": shot.duration_sec,
+               "ff_desc": shot.frames[0].visual_note, "lf_desc": shot.frames[1].visual_note,
+               "spatial_transitions": list(shot.transitions), **buckets}
+        if index:
+            out["spatial_continuity"] = {"mode": "continuous", "prev_shot": index}
+        shots.append(out)
+    return {"spatial_contract": {"version": 1, "spaces": spaces}, "scene_objects": assets,
+            "characters": [{"identifier": a["name"]} for a in ledger.actors.values()],
+            "shots": shots}

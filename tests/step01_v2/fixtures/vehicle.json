@@ -1,0 +1,92 @@
+{
+  "schema": "step01.spatial-slice/1",
+  "spaces": [
+    {
+      "id": "cart",
+      "kind": "vehicle",
+      "regions": [
+        {
+          "id": "driver"
+        },
+        {
+          "id": "cargo"
+        }
+      ],
+      "scene_object": "cart_model"
+    }
+  ],
+  "scene_objects": [
+    {
+      "id": "cart_model",
+      "name": "巡检车",
+      "category": "车",
+      "subtype": "小型厢式车",
+      "length_m": 4.2,
+      "width_m": 1.8
+    }
+  ],
+  "actors": [
+    {
+      "id": "operator",
+      "name": "驾驶员甲"
+    }
+  ],
+  "props": [],
+  "initial": {
+    "actors": {
+      "operator": {
+        "space_id": "cart",
+        "region_id": "driver"
+      }
+    },
+    "props": {}
+  },
+  "shots": [
+    {
+      "duration_sec": 4,
+      "frames": [
+        {
+          "framing": {
+            "space_id": "cart",
+            "coverage": "full"
+          },
+          "visual_note": "斜侧机位交代车辆全貌。"
+        },
+        {
+          "framing": {
+            "space_id": "cart",
+            "coverage": "full"
+          },
+          "visual_note": "保持同一侧机位。"
+        }
+      ]
+    },
+    {
+      "duration_sec": 4,
+      "frames": [
+        {
+          "framing": {
+            "space_id": "cart",
+            "coverage": "partial",
+            "included_regions": [
+              "cargo"
+            ],
+            "regions_complete": true
+          },
+          "visual_note": "切近，只拍车尾货位。"
+        },
+        {
+          "framing": {
+            "space_id": "cart",
+            "coverage": "partial",
+            "included_regions": [
+              "cargo"
+            ],
+            "regions_complete": true
+          },
+          "visual_note": "保持车尾货位构图。"
+        }
+      ]
+    }
+  ]
+}
