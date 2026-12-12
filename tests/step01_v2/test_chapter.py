@@ -862,7 +862,7 @@ def test_director_first_vehicle_move_needs_explicit_origin_and_disallows_nested_
 
 def test_director_projection_preserves_explicit_fields_and_fills_missing_defaults(monkeypatch):
     from step01_script_gen.orchestrator import finalize
-    from step01_script_gen.orchestrator.director_projection import projection_drift
+    from step01_script_gen.director_projection import projection_drift
 
     ir, plan = _director2()
     ir["shots"][0]["visual"]["camera_movement"] = "远景转拐角后视点"

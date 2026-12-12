@@ -113,7 +113,7 @@ def heal_pre_audit_hard(script: dict, *, novel_text: str = "",
     if not hard_before:
         return out
 
-    from step01_script_gen.orchestrator.director_projection import is_director_projection
+    from step01_script_gen.director_projection import is_director_projection
 
     if is_director_projection(script):
         out.update(status="needs_llm_repair", ok=False, hard_after=hard_before,

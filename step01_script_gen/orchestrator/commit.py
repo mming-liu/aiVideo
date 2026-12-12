@@ -561,7 +561,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         `(script, summary)`。`summary["status"]` 是 `COMMITTED` / `BLOCK`；
         BLOCK 时正式三份产物**未被替换**，只写了 BLOCK manifest 与诊断快照。
     """
-    from .director_projection import is_director_projection
+    from step01_script_gen.director_projection import is_director_projection
 
     from shared.quality_gate import (SCRIPT_REVISION_VERSION,
                                      build_step01_commit_manifest,

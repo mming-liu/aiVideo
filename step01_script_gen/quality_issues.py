@@ -71,7 +71,7 @@ def _compute_rule_source_fingerprint() -> str:
         # 跨章交接门禁（前章身份、否定与拾回时序）与台账身份/增量关联口径决定 blocking，
         # 改动后旧报告必须失效：纳入闭包。
         root / "chapter_handoff.py",
-        root / "orchestrator" / "director_projection.py",
+        root / "director_projection.py",
         project / "shared" / "speech_execution.py",
         project / "shared" / "shot_ledger.py",
         project / "shared" / "motion_segments.py",
@@ -2194,7 +2194,7 @@ def _speech_layout_sync_issues(script: dict) -> list[Issue]:
     """
     from shared import speech_execution as _se
 
-    from step01_script_gen.orchestrator.director_projection import is_director_projection
+    from step01_script_gen.director_projection import is_director_projection
 
     director = is_director_projection(script)
     plan = script.get("chapter_outline") if isinstance(script, dict) else None

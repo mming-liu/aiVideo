@@ -929,7 +929,7 @@ def project_for_commit(script: dict, novel_text: str = "", *, label: str = "ËêΩÁ
     """
     from step01_script_gen.validation_parts.spatial_draft import normalize_spatial_draft
 
-    from .director_projection import is_director_projection
+    from step01_script_gen.director_projection import is_director_projection
 
     _s = copy.deepcopy(script)
     director = is_director_projection(_s)
@@ -1025,7 +1025,7 @@ def finalize_step01_script(script: dict, *, novel_text: str = "",
     if _voice_errors:
         return script, _voice_errors
 
-    from .director_projection import add_compat_defaults, is_director_projection, projection_drift
+    from step01_script_gen.director_projection import add_compat_defaults, is_director_projection, projection_drift
 
     if is_director_projection(script):
         # Apply only additive adapter defaults. Legacy heuristics repair model
