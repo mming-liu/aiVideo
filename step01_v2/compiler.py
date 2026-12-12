@@ -6,7 +6,7 @@ two-endpoint contract; the chapter entry adds a typed clock and timeline lanes.
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from math import isfinite
 
 from shared.spatial_contract import SPACE_KINDS
@@ -141,10 +141,22 @@ class Framing:
 class Frame:
     framing: Framing
     visual_note: str
-    actors: dict[str, Location]
+    actors: dict[str, Location | None]
     props: dict[str, Prop]
     t_ms: int | None = None
     source_path: str = ""
+    vehicles: dict[str, Location] = field(default_factory=dict)
+    vehicle_origins: dict[str, Location] = field(default_factory=dict)
+
+    def view_of_actor(self, actor_id: str) -> str:
+        place = self.actors[actor_id]
+        if place is None:
+            return "outside_frame"
+        vehicle = self.vehicles.get(place.space_id)
+        if vehicle is not None and self.framing.view_of(vehicle) == "outside_frame":
+            return "outside_frame"
+        # Seeing a vehicle exterior does not establish visibility into its cabin.
+        return self.framing.view_of(place)
 
 
 @dataclass(frozen=True)
@@ -241,45 +253,92 @@ def _space_data(root):
     return assets, spaces, regions
 
 
-def _apply_events(events, actors, props, names, regions, transitions, frame_id, prev_id):
+def _vehicle_location(value, spaces, regions, path):
+    loc = _location(value, regions, path)
+    if spaces[loc.space_id]["kind"] == "vehicle":
+        raise SpatialIrError("INVALID_VEHICLE_LOCATION", path,
+                             "A vehicle must be anchored to a nonvehicle surrounding space")
+    return loc
+
+
+def _phase2_vehicle(sid, spaces, path):
+    sid = _ref(sid, spaces, path)
+    if spaces[sid]["kind"] != "vehicle":
+        raise SpatialIrError("INVALID_VEHICLE_REFERENCE", path, "Expected a declared vehicle space")
+    return sid
+
+
+def _location_state(place):
+    return asdict(place) if place is not None else {"state": "absent"}
+
+
+def _apply_events(events, actors, props, vehicles, origins, names, spaces, regions, transitions, frame_id, prev_id):
     seen = set()
     for where, raw, frame_owned in events:
         if not isinstance(raw, dict) or "op" not in raw:
             raise SpatialIrError("INVALID_IR", where, "A defined event needs an operation")
-        event_fields = ("op", "to", "basis") + (() if frame_owned else ("at",))
-        if raw["op"] == "move":
-            data = _object(raw, where, required=(*event_fields, "actor_id"))
-            actor = _ref(data["actor_id"], actors, where + ".actor_id")
-            key = "actor", actor
-            target = _location(data["to"], regions, where + ".to")
-            basis = _text(data["basis"], where + ".basis")
-        elif raw["op"] == "set_prop":
-            data = _object(raw, where, required=(*event_fields, "prop_id"))
-            prop = _ref(data["prop_id"], props, where + ".prop_id")
-            key = "prop", prop
+        fields = ("op", "basis") + (() if frame_owned else ("at",))
+        op = raw["op"]
+        if op == "move" or (frame_owned and op in ("enter", "exit")):
+            data = _object(raw, where, required=(*fields, "actor_id") + (() if op == "exit" else ("to",)))
+            entity = _ref(data["actor_id"], actors, where + ".actor_id")
+            key = "actor", entity
+            target = None if op == "exit" else _location(data["to"], regions, where + ".to")
+        elif op == "set_prop":
+            data = _object(raw, where, required=(*fields, "to", "prop_id"))
+            entity = _ref(data["prop_id"], props, where + ".prop_id")
+            key = "prop", entity
             target = _prop(data["to"], actors, regions, where + ".to")
-            basis = _text(data["basis"], where + ".basis")
+        elif frame_owned and op == "move_vehicle":
+            data = _object(raw, where, required=(*fields, "space_id", "to"), optional=("from",))
+            entity = _phase2_vehicle(data["space_id"], spaces, where + ".space_id")
+            key = "vehicle", entity
+            target = _vehicle_location(data["to"], spaces, regions, where + ".to")
         else:
-            raise SpatialIrError("UNSUPPORTED_EVENT", where + ".op", "Phase 1 supports move and set_prop")
+            raise SpatialIrError("UNSUPPORTED_EVENT", where + ".op", "Unsupported operation for this IR version")
+        basis = _text(data["basis"], where + ".basis")
         if key in seen:
             raise SpatialIrError("CONFLICTING_EVENTS", where, "Only one change per entity and frame")
         seen.add(key)
-        if key[0] == "actor" and target != actors[actor]:
-            transitions.append({"name": names[actor]["name"], "start": prev_id, "end": frame_id,
-                                "from": actors[actor].legacy_key(), "to": target.legacy_key(), "event": basis})
-            actors[actor] = target
+        if key[0] == "actor":
+            before = actors[entity]
+            if (op == "enter") != (before is None):
+                raise SpatialIrError("INVALID_ACTOR_LIFECYCLE", where,
+                                     "Only enter may change an absent actor; move and exit require presence")
+            if target != before:
+                transitions.append({"name": names[entity]["name"], "start": prev_id, "end": frame_id,
+                                    "from": before.legacy_key() if before else "absent",
+                                    "to": target.legacy_key() if target else "absent", "event": basis})
+                actors[entity] = target
         elif key[0] == "prop":
-            props[prop] = target
+            props[entity] = target
+        else:
+            origin = (_vehicle_location(data["from"], spaces, regions, where + ".from")
+                      if "from" in data else None)
+            known = vehicles.get(entity)
+            if (known is None and origin is None) or (known is not None and origin is not None and origin != known):
+                raise SpatialIrError("INVALID_VEHICLE_ORIGIN", where + ".from",
+                                     "Declare a first vehicle origin or match its last known location")
+            if known is None:
+                origins[entity] = origin
+            vehicles[entity] = target
 
 
-def _initial_state(raw, names, labels, regions, path, *, allow_unlocated=False):
-    initial = _object(raw, path, required=("actors", "props"))
+def _initial_state(raw, names, labels, spaces, regions, path, *, allow_unlocated=False):
+    initial = _object(raw, path, required=("actors", "props"),
+                      optional=("vehicle_locations",) if allow_unlocated else ())
     places = _object(initial["actors"], f"{path}.actors", required=names)
     items = _object(initial["props"], f"{path}.props", required=labels)
-    actors = {n: _location(v, regions, f"{path}.actors.{n}") for n, v in places.items()}
+    actors = {n: None if allow_unlocated and v == {"state": "absent"}
+              else _location(v, regions, f"{path}.actors.{n}") for n, v in places.items()}
     props = {n: _prop(v, actors, regions, f"{path}.props.{n}", allow_unlocated=allow_unlocated)
              for n, v in items.items()}
-    return actors, props
+    vehicles_path = path + ".vehicle_locations"
+    vehicles = _object(initial.get("vehicle_locations", {}), vehicles_path, optional=spaces)
+    locations = {_phase2_vehicle(sid, spaces, f"{vehicles_path}.{sid}"):
+                 _vehicle_location(loc, spaces, regions, f"{vehicles_path}.{sid}")
+                 for sid, loc in vehicles.items()}
+    return actors, props, locations
 
 
 def _clock(value, path, *, minimum=0):
@@ -341,14 +400,14 @@ def _replay(source, *, chapter=False) -> Replay:
     assets, spaces, regions = _space_data(root)
     names = _registry(root["actors"], "actors", required=("name",), display="name")
     labels = _registry(root["props"], "props", required=("label",))
-    states = {PRESENT: _initial_state(root["initial"], names, labels, regions, "initial",
+    states = {PRESENT: _initial_state(root["initial"], names, labels, spaces, regions, "initial",
                                       allow_unlocated=frame_owned)}
     flashbacks = _registry(root.get("flashbacks", []), "flashbacks", required=("initial",))
     for i, (lane, data) in enumerate(flashbacks.items()):
         path = f"flashbacks[{i}]"
         if lane == PRESENT:
             raise SpatialIrError("DUPLICATE_ID", path + ".id", "present is reserved")
-        states[lane] = _initial_state(data["initial"], names, labels, regions, path + ".initial",
+        states[lane] = _initial_state(data["initial"], names, labels, spaces, regions, path + ".initial",
                                       allow_unlocated=frame_owned)
     used_flashbacks = set()
     previous_lane = PRESENT
@@ -373,7 +432,7 @@ def _replay(source, *, chapter=False) -> Replay:
                                      "Each flashback is one contiguous block entered from the present")
             used_flashbacks.add(lane)
         previous_lane = lane
-        actors, props = states[lane]
+        actors, props, vehicles = states[lane]
         frames_path = path + ".frames"
         if frame_owned:
             packet = _object(shot["frames"], frames_path, required=("first", "last"), optional=("samples",))
@@ -434,9 +493,10 @@ def _replay(source, *, chapter=False) -> Replay:
                     time_field = ("offset_ms" if "offset_ms" in frame else "position") if frame_owned else "t_ms"
                     raise SpatialIrError("INVALID_TIME", f"{where}.{time_field}",
                                          "Expected strict chronological order from 0 to duration_ms")
-            _apply_events(by_frame[fid], actors, props, names, regions, transitions,
+            origins = {}
+            _apply_events(by_frame[fid], actors, props, vehicles, origins, names, spaces, regions, transitions,
                           fid, frame_ids[i - 1] if i else "prev")
-            frames.append(Frame(framing, note, dict(actors), dict(props), t_ms, where))
+            frames.append(Frame(framing, note, dict(actors), dict(props), t_ms, where, dict(vehicles), origins))
         shots.append(Shot(duration, tuple(frames), tuple(transitions), lane, switch))
     if not shots:
         raise SpatialIrError("INVALID_IR", "shots", "Expected at least one shot")
@@ -455,8 +515,12 @@ def _project_frame(ledger: Replay, frame: Frame, path: str) -> dict:
     coverage = frame.framing.to_legacy(path)
     layout = []
     for actor_id, place in sorted(frame.actors.items()):
-        view = frame.framing.view_of(place)
-        row = {"name": ledger.actors[actor_id]["name"], "presence": "present",
+        name = ledger.actors[actor_id]["name"]
+        if place is None:
+            layout.append({"name": name, "presence": "absent", "on_screen": False})
+            continue
+        view = frame.view_of_actor(actor_id)
+        row = {"name": name, "presence": "present",
                "support": {"id": place.space_id, "region_id": place.region_id},
                "on_screen": view == "on_screen"}
         if view != "on_screen":
@@ -473,12 +537,15 @@ def _project_frame(ledger: Replay, frame: Frame, path: str) -> dict:
             row.update(asdict(state.location))
         else:
             row["holder"] = ledger.actors[state.actor_id]["name"]
-            row.update(asdict(frame.actors[state.actor_id]))
+            if (holder_location := frame.actors[state.actor_id]) is not None:
+                row.update(asdict(holder_location))
         props.append(row)
     sid = frame.framing.space_id
-    has_asset = "scene_object" in ledger.spaces[sid] and bool(frame.framing.included_regions)
+    assets = {sid} if "scene_object" in ledger.spaces[sid] and frame.framing.included_regions else set()
+    assets.update(vehicle for vehicle, place in frame.vehicles.items()
+                  if frame.framing.view_of(place) == "on_screen")
     return {"frame_layouts": layout, "frame_coverage": coverage, "frame_prop_states": props,
-            "frame_assets": [sid] if has_asset else []}
+            "frame_assets": sorted(assets)}
 
 
 def _state_delta(ledger: Replay, shot: Shot, previous: Frame) -> dict:
@@ -489,7 +556,15 @@ def _state_delta(ledger: Replay, shot: Shot, previous: Frame) -> dict:
         for key, new in sorted(frame.actors.items()):
             if (old := previous.actors[key]) != new:
                 changes.append({"frame": frame_id, "kind": "actor_location", "id": key,
-                                "label": ledger.actors[key]["name"], "before": asdict(old), "after": asdict(new)})
+                                "label": ledger.actors[key]["name"],
+                                "before": _location_state(old), "after": _location_state(new)})
+        for key, new in sorted(frame.vehicles.items()):
+            old = previous.vehicles.get(key) or frame.vehicle_origins.get(key)
+            if old is not None and old != new:
+                asset = ledger.spaces[key]["scene_object"]
+                changes.append({"frame": frame_id, "kind": "vehicle_location", "id": key,
+                                "label": ledger.scene_objects[asset]["name"],
+                                "before": asdict(old), "after": asdict(new)})
         for key, new in sorted(frame.props.items()):
             if (old := previous.props[key]) != new:
                 changes.append({"frame": frame_id, "kind": "prop_state", "id": key,
@@ -532,6 +607,10 @@ def _project(ledger: Replay, *, expose_state_delta=False) -> dict:
                      if prop.state in UNLOCATED]
         if unlocated:
             out["director_prop_availability"] = unlocated
+        if any(frame.vehicles for frame in shot.frames):
+            vehicles = [{sid: asdict(place) for sid, place in sorted(f.vehicles.items())}
+                        for f in shot.frames]
+            out["director_vehicle_locations"] = {"ff": vehicles[0], "lf": vehicles[-1], "kfs": vehicles[1:-1]}
         if expose_state_delta:
             baseline = shot.frames[0] if previous is None or shot.timeline_changed else previous
             out["director_state_delta"] = _state_delta(ledger, shot, baseline)

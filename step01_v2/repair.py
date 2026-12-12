@@ -14,12 +14,13 @@ AUDIT_REPAIR_PROMPT = """你修复已经通过编译、但被终审阻断的 Aut
 仅输出 {"operations":[{"path":"白名单中的 exact_path","value":替换值}]}；若无证据或可执行范围，输出 {"abstain":true}。
 只修改 allowed_updates 明列的路径。仅对 allow_samples_insert 明列的路径可改用 {"path":"...frames.samples","insert":整数下标,"value":新的一帧}。
 不写完整剧本或派生字段。不得修改角色、资产、声音、节拍、时长、事件顺序之外的事实。人物移动的画面与真实位置一致；说话者若确在画外，画面不出现其名字，台词保留。
-每一帧中同一实体只能有一个终态。需要中间状态时使用真实可见的段内采样，保留所有必要的交接，不挪用台词时间。"""
+真正离开本段叙事空间且不再在场的人用 exit；只是出画或遮挡不能 exit，重新到场用 enter。
+随车移动用 move_vehicle 更新车的外部位置，人在车内保持原座位，不把驾驶人 move 到道路。每一帧中同一实体只能有一个终态。需要中间状态时使用真实可见的段内采样，保留所有必要的交接，不挪用台词时间。"""
 
 _PATH = re.compile(r"(?:[A-Za-z_]\w*)(?:\.[A-Za-z_]\w*|\[\d{1,5}\])*")
 _TOKEN = re.compile(r"[A-Za-z_]\w*|\d+")
 _STATE_FIELDS = {"frame_prop_states", "director_prop_availability", "director_state_delta",
-                 "frame_layouts", "frame_coverage", "frame_assets", "spatial_transitions"}
+                 "frame_layouts", "frame_coverage", "frame_assets", "spatial_transitions", "director_vehicle_locations"}
 
 
 def _parts(path):

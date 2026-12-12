@@ -19,7 +19,7 @@ from step01_script_gen.chapter_handoff import (
 from step01_script_gen.constraints.world_state import replay_world_state
 
 from .chapter import _compile
-from .compiler import PRESENT, UNLOCATED, SpatialIrError, _object, _replay
+from .compiler import PRESENT, UNLOCATED, SpatialIrError, _location_state, _object, _replay
 
 HANDOFF_SCHEMA = "step01.director-handoff/1"
 
@@ -35,9 +35,9 @@ def _read(path):
 def _terminal_state(ledger):
     shot = next(s for s in reversed(ledger.shots) if s.timeline == PRESENT)
     tail = shot.frames[-1]
-    actors = {key: asdict(location) for key, location in sorted(tail.actors.items())}
+    actors = {key: _location_state(location) for key, location in sorted(tail.actors.items())}
     props = {key: prop.to_ir() for key, prop in sorted(tail.props.items())}
-    return actors, props
+    return actors, props, {key: asdict(place) for key, place in sorted(tail.vehicles.items())}
 
 
 def build_bound_handoff(source, plan, chapter_dir):
@@ -88,20 +88,21 @@ def build_bound_handoff(source, plan, chapter_dir):
     for i, (planned, actual) in enumerate(zip(candidate["shots"], accepted["shots"])):
         for field in ("duration_sec", "spatial_continuity", "spatial_transitions",
                       "frame_coverage", "frame_assets", "frame_prop_states", "director_prop_availability",
-                      "director_state_delta", "motion_segments", "speech"):
+                      "director_state_delta", "director_vehicle_locations", "motion_segments", "speech"):
             if planned.get(field) != actual.get(field):
                 raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", f"shots[{i}].{field}",
                                      "Committed executable field differs from the frozen projection")
     states = replay_world_state(accepted)
     last_index = next(i for i in range(len(ledger.shots) - 1, -1, -1)
                       if ledger.shots[i].timeline == PRESENT)
-    actors, props = _terminal_state(ledger)
+    actors, props, vehicles = _terminal_state(ledger)
     if states["findings"]:
         raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", "handoff", "Committed world replay has findings")
     tail = states["shots"][str(last_index + 1)]["lf"]
     for key, loc in actors.items():
         name = ledger.actors[key]["name"]
-        if tail["people"].get(name) != (loc["space_id"], loc["region_id"]):
+        position = None if loc == {"state": "absent"} else (loc["space_id"], loc["region_id"])
+        if tail["people"].get(name) != position:
             raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", f"handoff.actors.{key}",
                                  "Committed present timeline disagrees with the source")
     for key, prop in props.items():
@@ -121,6 +122,7 @@ def build_bound_handoff(source, plan, chapter_dir):
         "actors": {key: {"name": ledger.actors[key]["name"], "location": loc}
                    for key, loc in actors.items()},
         "props": {key: {"label": ledger.props[key]["label"], **state} for key, state in props.items()},
+        **({"vehicle_locations": vehicles} if vehicles else {}),
     }
 
 
@@ -145,7 +147,7 @@ def verify_next_initial(source, handoff, *, prior_source, prior_plan, prior_dir)
     opening = ledger.shots[0].frames[0]
     for key, actor in expected["actors"].items():
         location = opening.actors.get(key)
-        if (not location or asdict(location) != actor["location"]
+        if (key not in opening.actors or _location_state(location) != actor["location"]
                 or ledger.actors[key]["name"] != actor["name"]):
             raise SpatialIrError("HANDOFF_STATE_MISMATCH", f"initial.actors.{key}",
                                  "Opening must retain the handed-off identity and position")
@@ -158,4 +160,8 @@ def verify_next_initial(source, handoff, *, prior_source, prior_plan, prior_dir)
         if projected != {k: v for k, v in prop.items() if k != "label"}:
             raise SpatialIrError("HANDOFF_STATE_MISMATCH", f"initial.props.{key}",
                                  "Opening cannot silently change ownership or placement")
+    for key, place in expected.get("vehicle_locations", {}).items():
+        if key not in opening.vehicles or asdict(opening.vehicles[key]) != place:
+            raise SpatialIrError("HANDOFF_STATE_MISMATCH", f"initial.vehicle_locations.{key}",
+                                 "Opening cannot silently relocate a tracked vehicle")
     return binding["script_revision"]

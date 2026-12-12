@@ -47,7 +47,7 @@ _SEMANTIC_SHOT_FIELDS = (
 )
 _WORLD_SHOT_FIELDS = ("spatial_continuity", "spatial_transitions", "frame_coverage",
                       "frame_assets", "frame_prop_states", "visual_pair_contract", "director_prop_availability",
-                      "director_state_delta", "motion_segments")
+                      "director_state_delta", "director_vehicle_locations", "motion_segments")
 
 # `temporal_plan` 里**会影响结构行为**的字段。其余（派生诊断、模型自报元数据）
 # 不入哈希——它们不改变任何消费方的决策，进了哈希只会让 revision 抖动。

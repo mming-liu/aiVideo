@@ -746,3 +746,93 @@ assert result["audit_repair_rounds"] == repair.audit_calls == 1
 assert repair.source_for(saved)["shots"][0]["visual"]["prompt"] != ir["shots"][0]["visual"]["prompt"]
 assert result["revision"] == build_bound_handoff(repair.source_for(saved), plan, directory)["source_binding"]["script_revision"]
 """
+
+
+def _role(shot, frame, name):
+    return next(row for row in shot["frame_layouts"][frame] if row["name"] == name)
+
+
+def test_director_exit_reenter_and_keep_carried_prop_ownership():
+    ir, plan = _director2()
+    ir["initial"]["props"]["tray"] = {"state":"held","actor_id":"guest"}
+    ir["shots"][0]["frames"]["last"]["events"].append(
+        {"op":"exit","actor_id":"guest","basis":"访客离开建筑，不再在场"})
+    ir["shots"][2]["frames"]["last"]["events"].append(
+        {"op":"enter","actor_id":"guest","to":{"space_id":"hall","region_id":"bench"},"basis":"访客返回前厅"})
+    result = compile_chapter(ir,plan)
+    a,b,c = result["shots"]
+    ff = _role(a,"ff","访客乙")
+    assert ff["presence"] == "present" and ff["visibility_reason"] == "outside_frame"
+    assert _role(a,"lf","访客乙") == {"name":"访客乙","presence":"absent","on_screen":False}
+    assert _role(b,"ff","访客乙")["presence"] == "absent"
+    assert _role(c,"lf","访客乙")["on_screen"] is True
+    assert any(t["from"] == "hall:bench" and t["to"] == "absent" for t in a["spatial_transitions"])
+    assert any(t["from"] == "absent" and t["to"] == "hall:bench" for t in c["spatial_transitions"])
+    assert not [x for x in spatial_contract_findings(result) if x["severity"] == "hard"]
+    world = replay_world_state(result)
+    assert not world["findings"]
+    assert "访客乙" not in world["shots"]["2"]["ff"]["people"]
+    assert world["shots"]["2"]["ff"]["props"]["tray"]["holder"] == "访客乙"
+    assert not world["shots"]["2"]["ff"]["props"]["tray"]["space_id"]
+
+
+@pytest.mark.parametrize("op,before", [("move","absent"),("exit","absent"),("enter","present")])
+def test_director_invalid_presence_transition_fails_closed(op,before):
+    ir, plan = _director2()
+    if before == "absent":
+        ir["initial"]["actors"]["guest"] = {"state":"absent"}
+    event = {"op":op,"actor_id":"guest","basis":"访客走动"}
+    if op != "exit":
+        event["to"] = {"space_id":"hall","region_id":"bench"}
+    ir["shots"][0]["frames"]["last"]["events"].append(event)
+    with pytest.raises(SpatialIrError) as caught:
+        compile_chapter(ir,plan)
+    assert caught.value.code == "INVALID_ACTOR_LIFECYCLE"
+
+
+def _moving_vehicle_trial():
+    ir, plan = _director2()
+    ir["scene_objects"] = [{"id":"van","name":"小客车","category":"vehicle","length_m":4.2,"width_m":1.7}]
+    ir["spaces"].append({"id":"cabin","kind":"vehicle","scene_object":"van","regions":[{"id":"rear"}]})
+    ir["initial"]["actors"]["guest"] = {"space_id":"cabin","region_id":"rear"}
+    ir["initial"]["props"]["tray"] = {"state":"held","actor_id":"guest"}
+    ir["initial"]["vehicle_locations"] = {"cabin":{"space_id":"hall","region_id":"bench"}}
+    event = {"op":"move_vehicle","space_id":"cabin","to":{"space_id":"hall","region_id":"counter"},
+             "basis":"车身沿通道移动，乘客仍坐后排"}
+    ir["shots"][0]["frames"]["last"]["events"].append(event)
+    return ir,plan
+
+
+def test_director_move_vehicle_updates_exterior_not_cabin_occupants():
+    ir,plan = _moving_vehicle_trial()
+    script = compile_chapter(ir,plan)
+    shot = script["shots"][0]
+    assert shot["director_vehicle_locations"]["lf"]["cabin"] == {"space_id":"hall","region_id":"counter"}
+    assert shot["frame_assets"]["ff"] == [] and shot["frame_assets"]["lf"] == ["cabin"]
+    assert _role(shot,"ff","访客乙")["visibility_reason"] == "outside_frame"
+    lf = _role(shot,"lf","访客乙")
+    assert lf["presence"] == "present" and lf["support"] == {"id":"cabin","region_id":"rear"}
+    assert lf["on_screen"] is False  # exterior framing doesn't claim interior visibility
+    assert any(x["kind"]=="vehicle_location" for x in shot["director_state_delta"]["changes"])
+    assert not any(t["name"] == "访客乙" for t in shot["spatial_transitions"])
+    world = replay_world_state(script)
+    assert not world["findings"]
+    assert world["shots"]["1"]["lf"]["props"]["tray"]["space_id"] == "cabin"
+    assert not [x for x in spatial_contract_findings(script) if x["severity"] == "hard"]
+
+
+def test_director_first_vehicle_move_needs_explicit_origin_and_disallows_nested_vehicle():
+    ir,plan = _moving_vehicle_trial()
+    event = ir["shots"][0]["frames"]["last"]["events"][-1]
+    del ir["initial"]["vehicle_locations"]
+    with pytest.raises(SpatialIrError) as caught:
+        compile_chapter(ir,plan)
+    assert caught.value.code == "INVALID_VEHICLE_ORIGIN"
+    event["from"]={"space_id":"hall","region_id":"bench"}
+    compiled=compile_chapter(ir,plan)
+    d=compiled["shots"][0]["director_state_delta"]["changes"][0]
+    assert d["before"]==event["from"]
+    event["to"]={"space_id":"cabin","region_id":"rear"}
+    with pytest.raises(SpatialIrError) as caught:
+        compile_chapter(ir,plan)
+    assert caught.value.code == "INVALID_VEHICLE_LOCATION"

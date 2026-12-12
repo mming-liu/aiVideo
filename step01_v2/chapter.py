@@ -82,7 +82,7 @@ def _speaker_visible(shot, token, actor_id, path):
     for a, b in zip(shot.frames, shot.frames[1:]):
         if not (a.t_ms / 1000 < end and start < b.t_ms / 1000):
             continue
-        view = a.framing.view_of(a.actors[actor_id])
+        view = a.view_of_actor(actor_id)
         claimed = token["speaker_visibility"]
         bad = ((view == "on_screen" and claimed == speech.SPEAKER_OFF_SCREEN)
                or (view == "outside_frame" and claimed == speech.SPEAKER_ON_SCREEN))

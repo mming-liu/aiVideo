@@ -31,7 +31,11 @@ samples 每项 {segment_index,position,framing,visual_note,events}。segment_ind
 framing 为 {space_id,coverage,included_regions?,regions_complete?}。full 覆盖该空间全部区域；
 partial 要列同一空间可见区并设 regions_complete:true；不知道覆盖时用 unknown，不把未知写成出画。
 另一空间未列为覆盖不等于人物离场；重要主体、道具、动作须用可见构图或声音承载。
-事件放在观察到动作结果的帧内：{op:"move",actor_id,to:位置,basis} 或 {op:"set_prop",prop_id,to:状态,basis}，不写 at。
+事件放在观察到动作结果的帧内，不写 at：
+- {op:"enter",actor_id,to:位置,basis} 从不在场进入；初态未到场的角色写 {state:"absent"}。{op:"move",actor_id,to:位置,basis} 只用于在场角色的真实换位。
+- {op:"exit",actor_id,basis} 明确离场且位置不再由当前叙事跟踪；仅出画、遮挡或仍在车内不能写 exit。
+- {op:"move_vehicle",space_id:载具ID,from?:外部起点,to:外部终点,basis} 移动载具，载具内人和物留在原局部位置。外部位置引用已登记的非载具区域；首次未定位时必须写 from，或在 initial.vehicle_locations 登记起点。不能把乘员 move 到道路来表示随车离开。
+- {op:"set_prop",prop_id,to:状态,basis} 改道具状态。
 events 是每帧必填数组。只有状态确实未变时才填 []；先对齐本帧动作结果和事件，再写下一帧。每实体每帧最多一条。全章首帧或切换时间线首帧由初态决定，events 必须为 []。
 人跨区域接近、递/接物、离开或重新确认位置时，应先有可达过程，画面与事件账本须一致。
 物件封装后若内容无需单独出镜，可用一个资产追踪；若分别登记，搬移时状态应同步，不把内容遗在原处。
