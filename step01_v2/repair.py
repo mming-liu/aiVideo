@@ -8,10 +8,10 @@ from shared.plan_cache import plan_digest
 
 from .authoring import compile_with_local_repair
 from .chapter import compile_chapter
-from .compiler import DIRECTOR_SCHEMA, SpatialIrError, _framing, _list, _object, _space_data, _text
+from .compiler import DIRECTOR_SCHEMA, SpatialIrError, _framing, _list, _object, _registry, _space_data, _text
+from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE, parse_handoff_marks
 
 AUDIT_REPAIR_PROMPT = """
-The framing rules are exact: regions_complete is allowed only for partial coverage. Omit it for full or unknown coverage.
 你修复已经通过编译、但被终审阻断的 Authoring IR。修复真实矛盾而非把句子删掉；保留原文因果、时间线和全部台词。
 仅输出 {"operations":[{"path":"白名单中的 exact_path","value":替换值}]}；若无证据或可执行范围，输出 {"abstain":true}。
 只修改 allowed_updates 明列的路径。仅对 allow_samples_insert 明列的路径可改用 {"path":"...frames.samples","insert":整数下标,"value":新的一帧}。
@@ -19,10 +19,17 @@ events 的 value 必须是 JSON 数组，framing 的 value 必须是 JSON 对象
 真正离开本段叙事空间且不再在场的人用 exit；只是出画或遮挡不能 exit，重新到场用 enter。
 随车移动用 move_vehicle 更新车的外部位置，人在车内保持原座位，不把驾驶人 move 到道路。每一帧中同一实体只能有一个终态。需要中间状态时使用真实可见的段内采样，保留所有必要的交接，不挪用台词时间。"""
 
+AUDIT_REPAIR_PROMPT += (
+    "\n" + FRAME_GUIDANCE + "\n" + HANDOFF_GUIDANCE
+    + "\nOnly add or change marks for the goal IDs in handoff_mark_scopes; preserve every other mark. "
+    "The goal rows themselves are never writable."
+)
+
 _PATH = re.compile(r"(?:[A-Za-z_]\w*)(?:\.[A-Za-z_]\w*|\[\d{1,5}\])*")
 _TOKEN = re.compile(r"[A-Za-z_]\w*|\d+")
 _STATE_FIELDS = {"frame_prop_states", "director_prop_availability", "director_state_delta",
-                 "frame_layouts", "frame_coverage", "frame_assets", "spatial_transitions", "director_vehicle_locations"}
+                 "frame_layouts", "frame_coverage", "frame_assets", "spatial_transitions", "director_vehicle_locations",
+                 "director_frame_views", "director_required_handoffs"}
 
 
 def _parts(path):
@@ -51,6 +58,19 @@ def _frames(shot):
     frames = shot["frames"]
     return {"ff": ("first",), "lf": ("last",),
             **{f"kf{i}": ("samples", i) for i, _ in enumerate(frames.get("samples", ()))} }
+
+
+def _handoff_goal(issue, key, derived):
+    if (str(issue.get("code", "")).upper() != "DIRECTOR_REQUIRED_HANDOFF_UNPROVEN"
+            or len(key) != 2 or key[0] != "director_required_handoffs" or type(key[1]) is not int):
+        return None
+    try:
+        goal = _get(derived, key)
+    except (KeyError, IndexError, TypeError):
+        return None
+    if isinstance(goal, dict) and goal.get("id") == issue.get("entity_id") and goal.get("id"):
+        return goal
+    return None
 
 
 def _allowed(source, projected, blockers):
@@ -95,6 +115,11 @@ def _allowed(source, projected, blockers):
                 if str(issue.get("code", "")).upper().endswith(("PROP_CONTINUITY", "FACT_MISSING")):
                     touches.update((*prefix, "frames", *f, "events") for f in frames.values())
                     insert.add((*prefix, "frames", "samples"))
+            elif root == "director_required_handoffs":
+                if _handoff_goal(issue, key, derived):
+                    touches.update((*prefix, "frames", *frame, leaf) for frame in frames.values()
+                                   for leaf in ("framing", "events", "handoff_marks"))
+                    insert.add((*prefix, "frames", "samples"))
             elif root in _STATE_FIELDS:
                 frame = None
                 if len(key) > 1 and key[1] in ("ff", "lf"):
@@ -109,9 +134,12 @@ def _allowed(source, projected, blockers):
                     except (KeyError, TypeError, IndexError):
                         pass
                 affected = [frames[frame]] if frame in frames else list(frames.values())
-                fields = ("events", "framing", "visual_note") if root in {"frame_layouts", "frame_coverage"} else ("events",)
-                touches.update((*prefix, "frames", *f, leaf) for f in affected for leaf in fields)
-                insert.add((*prefix, "frames", "samples"))
+                if root == "director_frame_views":
+                    touches.update((*prefix, "frames", *f, "framing") for f in affected)
+                else:
+                    fields = ("events", "framing", "visual_note") if root in {"frame_layouts", "frame_coverage"} else ("events",)
+                    touches.update((*prefix, "frames", *f, leaf) for f in affected for leaf in fields)
+                    insert.add((*prefix, "frames", "samples"))
             elif root == "keyframes" and len(key) >= 2 and isinstance(key[1], int) and f"kf{key[1]}" in frames:
                 touches.add((*prefix, "frames", *frames[f"kf{key[1]}"], "visual_note"))
             if touches:
@@ -122,12 +150,34 @@ def _allowed(source, projected, blockers):
     return allowed, insert, scopes
 
 
-def _apply(source, response, allowed, insert):
+def _handoff_scopes(candidate, scopes):
+    allowed = {}
+    for issue in scopes:
+        for target in issue.get("repair_targets", ()):
+            i = _shot_id(target.get("shot_id")) - 1
+            if 0 <= i < len(candidate["shots"]):
+                if goal := _handoff_goal(issue, _parts(target.get("field_path")), candidate["shots"][i]):
+                    allowed.setdefault(i, {})[goal["id"]] = goal
+    return allowed
+
+
+def _protected_marks(shot, allowed):
+    frames = shot["frames"]
+    entries = [("first", frames["first"]), ("last", frames["last"])]
+    entries.extend((("sample", frame["segment_index"], frame.get("position", "mid"),
+                     frame.get("offset_ms")), frame) for frame in frames.get("samples", []))
+    return {key: protected for key, frame in entries if
+            (protected := [mark for mark in frame.get("handoff_marks", []) if mark["id"] not in allowed])}
+
+
+def _apply(source, response, allowed, insert, *, handoffs=None, known_handoffs=None):
     if not isinstance(response, dict) or response.keys() != {"operations"}:
         raise ValueError("Expected only operations")
     ops = response["operations"]
     if not isinstance(ops, list) or not 1 <= len(ops) <= 32:
         raise ValueError("Expected between 1 and 32 exact operations")
+    handoffs = handoffs or {}
+    known_handoffs = known_handoffs or {}
     current = deepcopy(source)
     seen = set()
     additions = []
@@ -149,8 +199,14 @@ def _apply(source, response, allowed, insert):
     # The registry is read-only. Parse proposal shapes before compiling the
     # merged chapter, so an invalid replacement reports its exact authored path.
     _, _, regions = _space_data(source)
+    names = _registry(source["actors"], "actors", required=("name",), display="name")
+
+    def validate(where, value):
+        goals = {row["id"] for row in source["shots"][where[1]].get("handoffs", [])}
+        _validate_leaf(where, value, regions, names, goals | known_handoffs.get(where[1], set()))
+
     for where, value in edited:
-        _validate_leaf(where, value, regions)
+        validate(where, value)
     # Apply insertions after edits so an insertion cannot redirect a subsequent
     # path to a different sample. A new sample is fully checked by recompilation.
     for where, index, sample in additions:
@@ -159,20 +215,29 @@ def _apply(source, response, allowed, insert):
             raise ValueError("Invalid sample insertion index")
         sample_path = (*where, index)
         _object(sample, _path(sample_path), required=("segment_index", "framing", "visual_note", "events"),
-                optional=("position", "offset_ms"))
+                optional=("position", "offset_ms", "handoff_marks"))
         for field in ("framing", "visual_note", "events"):
-            _validate_leaf((*sample_path, field), sample[field], regions)
+            validate((*sample_path, field), sample[field])
+        if "handoff_marks" in sample:
+            validate((*sample_path, "handoff_marks"), sample["handoff_marks"])
         samples.insert(index, deepcopy(sample))
+    for i, (before, after) in enumerate(zip(source["shots"], current["shots"], strict=True)):
+        goal_ids = handoffs.get(i, {})
+        if _protected_marks(before, goal_ids) != _protected_marks(after, goal_ids):
+            raise SpatialIrError("UNAUTHORIZED_HANDOFF_MARK", f"shots[{i}].frames",
+                                 "Cannot add, remove or alter marks for a different handoff")
     if current == source:
         raise ValueError("No IR changes")
     return current
 
 
-def _validate_leaf(where, value, regions):
+def _validate_leaf(where, value, regions, names, goals):
     leaf = where[-1]
     path = _path(where)
     if leaf == "framing":
-        _framing(value, regions, path)
+        _framing(value, regions, path, actor_names=names)
+    elif leaf == "handoff_marks":
+        tuple(parse_handoff_marks(value, goals, path))
     elif leaf == "events":
         _list(value, path)
     else:
@@ -236,9 +301,11 @@ class DirectorRepair:
             self.last_rejection = "no_executable_audit_targets"
             return None
         shots = sorted({p[1] for p in allowed})
+        handoffs = _handoff_scopes(candidate, scopes)
         packet = {"round": round_no, "blocking": scopes,
                   "allowed_updates": sorted(map(_path, allowed)),
                   "allow_samples_insert": sorted(map(_path, insert)),
+                  "handoff_mark_scopes": {f"shots[{i}]": goals for i, goals in handoffs.items()},
                   "target_shots": {f"shots[{i}]": original["shots"][i] for i in shots},
                   "unchanged_context": {f"shots[{j}]": original["shots"][j]
                                         for i in shots for j in (i - 1, i + 1)
@@ -254,7 +321,9 @@ class DirectorRepair:
             self.last_rejection = "model_abstained"
             return None
         try:
-            updated = _apply(original, response, allowed, insert)
+            known_handoffs = {i: {row["id"] for row in shot.get("director_required_handoffs", [])}
+                              for i, shot in enumerate(candidate["shots"])}
+            updated = _apply(original, response, allowed, insert, handoffs=handoffs, known_handoffs=known_handoffs)
             compiled = compile_chapter(updated, self._plan)
             from step01_script_gen.constraints.world_state import replay_world_state
 

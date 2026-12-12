@@ -10,6 +10,7 @@ from step01_script_gen.timecode import _estimate_duration
 
 from .chapter import _locked_voices, compile_chapter
 from .compiler import DIRECTOR_SCHEMA, SpatialIrError, _segment_sample, _segments
+from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE
 from .preflight import BATCH_REPAIR_PROMPT as BATCH_REPAIR_PROMPT
 from .preflight import IndependentIrErrors, _event_entity, apply_batch_response, build_batch_request, collect_independent_targets
 
@@ -64,6 +65,7 @@ sync_requirement 取 performance/precise/none，旁白/心声用 none。占嘴�
 镜2首帧继承上一镜已到台边的结果，不再重复 move；镜2尾帧的放置不能只写 visual_note。
 visual_note 只写当帧覆盖实际可见的角色名；prompt 只写本镜至少一帧可见的角色名。画外发声的原名留在声音表，视觉用无名的画外提示。如果人物确会出镜，按原文的实际走位和时间登记到对应帧与可见区域，不删除必要动作，也不要硬搬到画内。
 只输出一个 JSON 对象，严格按字段定义。"""
+AUTHOR_PROMPT += "\n" + FRAME_GUIDANCE + "\n" + HANDOFF_GUIDANCE
 
 REPAIR_PROMPT = """你只修一个导演 IR 的局部引用错误。只输出 {"path":"与诊断完全相同的路径","replace":"冻结声音索引中的一个 id"}。
 只选能由本镜节拍、发声窗、上下文及原文支持的台词 ID；若没有唯一依据，输出 {"abstain":true}。
