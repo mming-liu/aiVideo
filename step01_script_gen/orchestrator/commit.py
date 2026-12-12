@@ -985,7 +985,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             if _audit_reused:
                 _reuse_source = "disk"
                 _mrt._logger.info(
-                    "[COMMIT] 复用已有 final audit（revision + 规则指纹 + scope 全同且为 ok）"
+                    "[COMMIT] 复用已有 final audit（稿件、语义标准、送审身份与 scope 一致）"
                 )
             else:
                 # R2 + verify_only：Round 0 开放初审；Round 1+ 若零改动直接复用，
@@ -1826,7 +1826,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         from step01_script_gen.chapter_handoff import export_handoff as _export_handoff
         _handoff_obj = _export_handoff(
             _committed_script, chapter_index=int(_mrt.NOVEL_CHAPTER),
-            revision=revision, rule_fingerprint=_mrt.RULE_SOURCE_FINGERPRINT)
+            revision=revision, rule_fingerprint=_msc._quality_rule_sources(script))
         _ep_idx = _episode_index_of(_mrt.CHAPTER_DIR)
         if _ep_idx is not None:
             _handoff_obj["episode_index"] = int(_ep_idx)
@@ -1868,7 +1868,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         _kf_advisory_shots, _ = _collect_kf_gated_issues(quality)
         manifest = build_step01_commit_manifest(
             run_id=run_id, created_at=_mrt._step01_now(), revision=revision,
-            rule_source_fingerprint=_mrt.RULE_SOURCE_FINGERPRINT,
+            rule_source_fingerprint=_msc._quality_rule_sources(script),
             rule_version=_mrt.RULE_VERSION, audit_scope=_mrt.STEP01_AUDIT_SCOPE,
             prompt_source_fingerprint=_mrt.PROMPT_SOURCE_FINGERPRINT,
             chapter_dir=_mrt.CHAPTER_DIR, status="COMMITTED",

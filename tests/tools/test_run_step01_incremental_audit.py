@@ -16,7 +16,7 @@ _PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
-from shared.shot_ledger import build_ledger, current_semantic_identity, verify_ledger  # noqa: E402
+from shared.shot_ledger import audit_inputs_hash, build_ledger, current_semantic_identity, verify_ledger  # noqa: E402
 from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT as FP  # noqa: E402
 from tools import run_step01_final_audit as rfa  # noqa: E402
 
@@ -29,7 +29,7 @@ def _script():
 def _base_audit(tmp_path: Path, script: dict, issues=None) -> Path:
     issues = issues or []
     ledger = build_ledger(script, issues, rule_fingerprint=FP, audit_run="base",
-                          semantic_identity=current_semantic_identity())
+                          semantic_identity=current_semantic_identity(script), audit_inputs=audit_inputs_hash("原文", {}))
     audit = {"status": "ok", "issues": issues, "shot_ledger": ledger,
              "rule_source_fingerprint": FP, "audit_scope": "final_after_deterministic_fixes"}
     p = tmp_path / "base_audit.json"

@@ -46,18 +46,40 @@ SEMANTIC_AUDIT_SOURCES = ("step01_script_gen/audit.py",
                           "step01_script_gen/orchestrator/final_audit.py")
 
 
-def current_semantic_identity() -> dict:
+_DIRECTOR_SEMANTIC_SOURCES = ("step01_script_gen/director_closure.py",
+                              "step01_v2/handoff_evidence.py")
+_DIRECTOR_PRIVATE_PREFIXES = ("_director_", "_DIRECTOR_", "_OPTIONAL_DIRECTOR_", "_VERIFY_PROP_",
+                               "_VERIFY_UNLOCATED", "_VERIFY_LOCATED")
+
+
+def current_semantic_identity(script: dict | None = None) -> dict:
     """语义判定身份：审计提示词版本 + 审计源文件（AST 归一化）摘要。审计口径变即变。"""
     from step01_script_gen.audit import audit_prompt_version
     from step01_script_gen.quality_issues import _module_ast_digest
     root = Path(__file__).resolve().parent.parent
-    digests = {rel: _module_ast_digest(root / rel).hex() for rel in SEMANTIC_AUDIT_SOURCES}
-    return {"audit_prompt_version": str(audit_prompt_version()), "audit_sources": digests}
+    from step01_script_gen.director_projection import is_director_projection
+    director = is_director_projection(script or {})
+    paths = SEMANTIC_AUDIT_SOURCES + (_DIRECTOR_SEMANTIC_SOURCES if director else ())
+    digests = {rel: _module_ast_digest(
+        root / rel, omit_prefixes=() if director else _DIRECTOR_PRIVATE_PREFIXES,
+    ).hex() for rel in paths}
+    return {"profile": "director" if director else "default",
+            "audit_prompt_version": str(audit_prompt_version(director=director)),
+            "audit_sources": digests}
+
+
+def current_semantic_standard(script: dict) -> str:
+    return semantic_hash(current_semantic_identity(script))
 
 
 def semantic_hash(identity: dict) -> str:
     text = json.dumps(identity or {}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def audit_inputs_hash(novel_text: str, plan: dict | None) -> str:
+    """Freeze original text and the concrete planning input independently of shot revisions."""
+    return semantic_hash({"novel_text": novel_text or "", "plan": plan or {}})
 
 
 def _norm_key(value) -> str:
@@ -162,7 +184,8 @@ def _blocking_by_scope(issues: list, scope: set):
 
 
 def build_ledger(script: dict, issues: list, *, rule_fingerprint: str,
-                 audit_run: str = "", semantic_identity: dict | None = None) -> dict:
+                 audit_run: str = "", semantic_identity: dict | None = None,
+                 audit_inputs: str = "") -> dict:
     """整章审计后生成台账（每镜 PASS/BLOCK + 整章级 blocking）。"""
     blocked, global_open = _blocking_by_key(issues)
     shots = {}
@@ -175,6 +198,7 @@ def build_ledger(script: dict, issues: list, *, rule_fingerprint: str,
         }
     return {"schema": LEDGER_SCHEMA, "rule_source_fingerprint": rule_fingerprint,
             "context_hash": context_hash(script),
+            **({"audit_inputs_hash": audit_inputs} if audit_inputs else {}),
             "semantic_hash": semantic_hash(semantic_identity) if semantic_identity is not None else None,
             "shots": shots, "global_blocking": global_open, "audit_run": audit_run}
 
@@ -186,7 +210,8 @@ def _neighbors(key: str, present: set) -> set:
     return {str(x) for x in (n - 1, n + 1) if str(x) in present}
 
 
-def plan_incremental(ledger: dict, script: dict, *, semantic_identity: dict | None = None) -> dict:
+def plan_incremental(ledger: dict, script: dict, *, semantic_identity: dict | None = None,
+                     audit_inputs: str = "") -> dict:
     """决定本轮送审集合。返回 {to_audit, locked, changed, blocked, removed, global_open}。"""
     current = {k: shot_hash(v) for k, v in _script_entries(script).items()}
     recorded = (ledger or {}).get("shots") or {}
@@ -198,7 +223,8 @@ def plan_incremental(ledger: dict, script: dict, *, semantic_identity: dict | No
     to_audit = set(seeds)
     for key in seeds:
         to_audit |= _neighbors(key, set(current))
-    context_changed = (ledger or {}).get("context_hash") != context_hash(script)
+    context_changed = ((ledger or {}).get("context_hash") != context_hash(script)
+                       or bool(audit_inputs and (ledger or {}).get("audit_inputs_hash") != audit_inputs))
     semantic_changed = (semantic_identity is not None and
                         (ledger or {}).get("semantic_hash") != semantic_hash(semantic_identity))
     if context_changed or semantic_changed:
@@ -225,10 +251,10 @@ def _sort_key(key: str):
 
 def merge_incremental(ledger: dict, script: dict, issues: list, to_audit,
                       *, rule_fingerprint: str, audit_run: str = "",
-                      semantic_identity: dict | None = None) -> dict:
+                      semantic_identity: dict | None = None, audit_inputs: str = "") -> dict:
     """合并增量复审：送审镜采纳新结论，锁定镜沿用原台账，其余新波动丢弃。"""
     scope = {audit_key(k) for k in to_audit}
-    plan = plan_incremental(ledger, script, semantic_identity=semantic_identity)
+    plan = plan_incremental(ledger, script, semantic_identity=semantic_identity, audit_inputs=audit_inputs)
     all_keys = set(_script_entries(script))
     if (plan["context_changed"] or plan["semantic_changed"]) and not scope >= all_keys:
         raise ValueError("chapter context or semantic identity changed: merge must cover the whole chapter")
@@ -258,6 +284,7 @@ def merge_incremental(ledger: dict, script: dict, issues: list, to_audit,
         new_global += [g for g in global_open if g not in new_global]
     return {"schema": LEDGER_SCHEMA, "rule_source_fingerprint": rule_fingerprint,
             "context_hash": context_hash(script),
+            **({"audit_inputs_hash": audit_inputs} if audit_inputs else {}),
             "semantic_hash": semantic_hash(semantic_identity) if semantic_identity is not None else None,
             "shots": shots, "global_blocking": new_global, "audit_run": audit_run}
 

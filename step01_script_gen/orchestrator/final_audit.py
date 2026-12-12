@@ -722,12 +722,16 @@ def _final_audit_metadata(script: dict, *, run_id: str = "") -> dict:
     "请求逐字相同"分家，而复用判据的全部依据就是后者。
     """
     from shared.quality_gate import compute_script_revision
-    from step01_script_gen.audit import AUDIT_TEMPERATURE, audit_prompt_version
+    from shared.shot_ledger import current_semantic_identity, semantic_hash
+    from step01_script_gen.audit import AUDIT_TEMPERATURE
+    from step01_script_gen.quality_issues import rule_source_fingerprint_for
+
+    standard = current_semantic_identity(script)
 
     return {
         "input_revision": compute_script_revision(script),
         "rule_version": _mrt.RULE_VERSION,
-        "rule_source_fingerprint": _mrt.RULE_SOURCE_FINGERPRINT,
+        "rule_source_fingerprint": rule_source_fingerprint_for(script),
         "duration_band": _mrt.duration_band(),
         # v6.112：生成/修复提示词版本——**诊断字段**，不参与复用判定
         # （改提示词改变的是稿件内容，内容变化已由 revision 覆盖）。
@@ -736,7 +740,8 @@ def _final_audit_metadata(script: dict, *, run_id: str = "") -> dict:
         # v6.111（审核 P2-5 / 总计划 §1.3）：模型、温度与 prompt 版本都要进元数据，
         # 并参与复用判定——只比 revision + 规则指纹 + scope 时，改了审计提示词
         # 旧结论仍会被复用。
-        "audit_prompt_version": audit_prompt_version(),
+        "audit_prompt_version": standard["audit_prompt_version"],
+        "semantic_standard": semantic_hash(standard),
         "audit_focus_version": _audit_focus_version(),
         "audit_temperature": AUDIT_TEMPERATURE,
         "run_id": run_id,
@@ -777,17 +782,15 @@ def _final_audit_source_identity(script: dict, novel_text: str, plan: "dict | No
     import hashlib as _hashlib
     import json as _json
     from shared.quality_gate import compute_script_revision
-    from step01_script_gen.audit import audit_prompt_version, resolve_audit_channel
+    from step01_script_gen.audit import resolve_audit_channel
+    from shared.shot_ledger import audit_inputs_hash, current_semantic_standard
 
     _provider, _chan_model = resolve_audit_channel()
     blob = {
-        "novel_sha256": _hashlib.sha256((novel_text or "").encode("utf-8")).hexdigest(),
-        "plan": plan or {},
+        "audit_inputs_hash": audit_inputs_hash(novel_text, plan),
         "script_revision": compute_script_revision(script),
-        "rule_source_fingerprint": _mrt.RULE_SOURCE_FINGERPRINT,
-        "prompt_source_fingerprint": _mrt.PROMPT_SOURCE_FINGERPRINT,
+        "semantic_standard": current_semantic_standard(script),
         "audit_scope": _mrt.STEP01_AUDIT_SCOPE,
-        "audit_prompt_version": audit_prompt_version(),
         "duration_band": _mrt.duration_band(),
         "channel_provider": _provider or "",
         "model": _chan_model or model or "",
@@ -1387,6 +1390,8 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
         pending_issues=pending_issues)
     payload["source_identity"] = _final_audit_source_identity(
         script, novel_text, plan, model)
+    from shared.shot_ledger import audit_inputs_hash
+    payload["audit_inputs_hash"] = audit_inputs_hash(novel_text, plan)
     # Only fresh verify-only output is rebutted. G1 still independently sees
     # the original pending issue: no field disappearance is taken as closure.
     if verify_only and str(result.status).strip().lower() == "ok":
@@ -1530,6 +1535,7 @@ def _record_audit_diag(audit: "dict | None", *, phase: str, round_index: int,
         "prompt_source_fingerprint": _mrt.PROMPT_SOURCE_FINGERPRINT,
         "audit_scope": _payload.get("audit_scope"),
         "audit_prompt_version": _payload.get("audit_prompt_version"),
+        "semantic_standard": _payload.get("semantic_standard"),
         "audit_focus_version": _payload.get("audit_focus_version"),
         "audit_temperature": _payload.get("audit_temperature"),
         "issue_count": len(issues),
@@ -1622,7 +1628,9 @@ def _record_repair_diag(*, run_id: str, attempt: int, records: list) -> None:
 def _reuse_miss_key(audit: dict, *, revision: str,
                     expected_identity: "str | None",
                     expected_source_identity: "str | None",
-                    expected_identity_without_focus: "str | None") -> str:
+                    expected_identity_without_focus: "str | None",
+                    expected_standard: str = "",
+                    expected_prompt_version: str = "") -> str:
     """**复用失配键**（M2.3，2026-11-16）："" = 可复用；否则第一个失配项的名字.
 
     只做判定与命名，不写日志、不读盘——这样单测能直接钉住"到底哪一项不符"。
@@ -1642,7 +1650,12 @@ def _reuse_miss_key(audit: dict, *, revision: str,
     # 只在其余项全同、仍不相等时才作为「原文/计划/契约内容变化」的兜底。
     if str(audit.get("input_revision") or "").strip() != revision:
         return "input_revision"
-    if str(audit.get("rule_source_fingerprint") or "").strip() != _mrt.RULE_SOURCE_FINGERPRINT:
+    if expected_standard:
+        if not audit.get("semantic_standard"):
+            return "semantic_standard_missing"
+        if audit["semantic_standard"] != expected_standard:
+            return "semantic_standard"
+    elif str(audit.get("rule_source_fingerprint") or "").strip() != _mrt.RULE_SOURCE_FINGERPRINT:
         return "rule_source_fingerprint"
     if not _mrt.duration_band_matches(audit):
         return "duration_band"
@@ -1650,7 +1663,7 @@ def _reuse_miss_key(audit: dict, *, revision: str,
         return "audit_scope"
     # v6.111：提示词/focus 版本也要一致（改提示词后旧结论不得复用）。
     from step01_script_gen.audit import audit_prompt_version as _apv
-    if str(audit.get("audit_prompt_version") or "") != _apv():
+    if str(audit.get("audit_prompt_version") or "") != (expected_prompt_version or _apv()):
         return "audit_prompt_version"
     if str(audit.get("audit_focus_version") or "") != _audit_focus_version():
         return "audit_focus_version"
@@ -1690,12 +1703,15 @@ def last_reuse_miss() -> dict:
     return dict(_LAST_REUSE_MISS)
 
 
-def _record_reuse_miss(key: str, audit: dict, *, src, revision: str = "") -> None:
+def _record_reuse_miss(key: str, audit: dict, *, src, revision: str = "", standard: dict | None = None) -> None:
     """把失配键与**两边读数**记进 `_LAST_REUSE_MISS`，并留一行可检索日志."""
     from step01_script_gen.audit import audit_prompt_version as _apv
     from step01_script_gen.audit import resolve_audit_channel as _rac
+    from shared.shot_ledger import semantic_hash
     _cp, _cm = _rac()
     _vals = {
+        "semantic_standard": {"audit": str(audit.get("semantic_standard") or ""),
+                              "expected": semantic_hash(standard) if standard else ""},
         "input_revision": {"audit": str(audit.get("input_revision") or "")[:16],
                            "expected": str(revision or "")[:16]},
         "rule_source_fingerprint": {
@@ -1705,7 +1721,7 @@ def _record_reuse_miss(key: str, audit: dict, *, src, revision: str = "") -> Non
                         "expected": str(_mrt.STEP01_AUDIT_SCOPE)},
         "duration_band": {"audit": dict(audit.get("duration_band") or {})},
         "audit_prompt_version": {"audit": str(audit.get("audit_prompt_version") or ""),
-                                 "expected": str(_apv())},
+                                 "expected": str((standard or {}).get("audit_prompt_version") or _apv())},
         "audit_focus_version": {"audit": str(audit.get("audit_focus_version") or ""),
                                 "expected": str(_audit_focus_version())},
         "channel_provider": {"audit": str(audit.get("channel_provider") or ""),
@@ -1749,7 +1765,11 @@ def _reusable_final_audit(script: dict, *, expected_identity: "str | None" = Non
     """
     from shared.quality_gate import compute_script_revision
 
+    from shared.shot_ledger import current_semantic_identity, semantic_hash
+
     revision = compute_script_revision(script)
+    scoped = expected_identity is not None or expected_source_identity is not None
+    standard = current_semantic_identity(script) if scoped else {}
     _reject_reason = ""
     # v6.109（总计划 §1.3「同一 revision 不通过反复调用 full audit 获取一次偶然
     # PASS」）：BLOCK 时审计其实**已经跑过**并给出了未决条目，只是没写成正式产物。
@@ -1773,9 +1793,11 @@ def _reusable_final_audit(script: dict, *, expected_identity: "str | None" = Non
         _miss = _reuse_miss_key(
             audit, revision=revision, expected_identity=expected_identity,
             expected_source_identity=expected_source_identity,
-            expected_identity_without_focus=expected_identity_without_focus)
+            expected_identity_without_focus=expected_identity_without_focus,
+            expected_standard=semantic_hash(standard) if scoped else "",
+            expected_prompt_version=standard.get("audit_prompt_version", ""))
         if _miss:
-            _record_reuse_miss(_miss, audit, src=_src, revision=revision)
+            _record_reuse_miss(_miss, audit, src=_src, revision=revision, standard=standard)
             _reject_reason = _reject_reason or _mrt._REUSE_MISS_TEXT.get(_miss, _miss)
             continue
         _LAST_REUSE_MISS.clear()

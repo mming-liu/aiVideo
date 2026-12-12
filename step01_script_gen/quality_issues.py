@@ -24,7 +24,7 @@ RULE_VERSION = "2026-11-14.2"
 RULE_IMPLEMENTATION = "evidence-gated-writes-v1"
 
 
-def _compute_rule_source_fingerprint() -> str:
+def _compute_rule_source_fingerprint(*, director: bool = False) -> str:
     """**判定版本**指纹：决定「什么算 blocking / 什么能修 / 旧报告是否仍然有效」.
 
     只有会改变旧报告有效性的代码才进这里。**生成/修复提示词不进**——改提示词
@@ -57,7 +57,6 @@ def _compute_rule_source_fingerprint() -> str:
         # v6.111（审核 P2-5）：这三份**直接决定「什么算 blocking / 什么能修」**，
         # 却不在指纹里——改了检测器或审计实现，旧质量报告/审计结论会被错误地
         # 当成仍然有效。
-        root / "audit.py",
         root / "cross_field_checks.py",
         # U2（2026-11-09）：运镜/状态判据拆到独立模块——只改提取与冲突判定
         # （主体/否定/分段/实体匹配）也必须让旧报告失效。
@@ -71,9 +70,6 @@ def _compute_rule_source_fingerprint() -> str:
         # 跨章交接门禁（前章身份、否定与拾回时序）与台账身份/增量关联口径决定 blocking，
         # 改动后旧报告必须失效：纳入闭包。
         root / "chapter_handoff.py",
-        root / "director_projection.py",
-        root / "director_closure.py",
-        project / "step01_v2" / "handoff_evidence.py",
         project / "shared" / "speech_execution.py",
         project / "shared" / "shot_ledger.py",
         project / "shared" / "motion_segments.py",
@@ -108,6 +104,9 @@ def _compute_rule_source_fingerprint() -> str:
         _dir = root / _sub
         if _dir.is_dir():
             files.extend(p for p in sorted(_dir.rglob("*.py")) if p.is_file())
+    if director:
+        files.extend((root / "director_projection.py",
+                      project / "step01_v2" / "handoff_evidence.py"))
     digest = hashlib.sha256()
     for path in files:
         # 2026-11-28 O2：此前是 `path.read_bytes()` 整文件字节哈希——改一句注释、
@@ -128,7 +127,7 @@ def _compute_rule_source_fingerprint() -> str:
         (project / "shared" / "style_prefix.py", _STEP01_STYLE_PREFIX_SYMBOLS),
         (project / "shared" / "vimax_bridge.py", _STEP01_VIMAX_BRIDGE_SYMBOLS),
         (project / "shared" / "video_media_plan.py", _STEP01_VIDEO_MEDIA_PLAN_SYMBOLS),
-        (project / "step01_v2" / "frame_protocol.py", ("parse_handoff_marks",)),
+        *(((project / "step01_v2" / "frame_protocol.py", ("parse_handoff_marks",)),) if director else ()),
     ):
         digest.update(_module_symbol_digest(module_path, names))
     return digest.hexdigest()[:16]
@@ -171,7 +170,7 @@ _STEP01_VIMAX_BRIDGE_SYMBOLS = (
 )
 
 
-def _module_ast_digest(module_path) -> bytes:
+def _module_ast_digest(module_path, *, omit_prefixes=()) -> bytes:
     """整文件 **AST 归一化**摘要：免疫注释、空行、CRLF/LF 与行尾空白差异.
 
     保留规范 AST（`_canonical_ast_text`）里的一切逻辑结构、常量、正则与词表；
@@ -189,6 +188,18 @@ def _module_ast_digest(module_path) -> bytes:
         tree = ast.parse(source)
     except (OSError, SyntaxError, UnicodeDecodeError):
         return b"<unreadable>"
+    if omit_prefixes:
+        def private(node):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                return node.name.startswith(omit_prefixes)
+            if isinstance(node, ast.Assign):
+                return all(isinstance(t, ast.Name) and t.id.startswith(omit_prefixes)
+                           for t in node.targets)
+            if isinstance(node, ast.AnnAssign):
+                return isinstance(node.target, ast.Name) and node.target.id.startswith(omit_prefixes)
+            return False
+
+        tree.body = [node for node in tree.body if not private(node)]
     return hashlib.sha256(_canonical_ast_text(tree).encode("utf-8")).digest()
 
 
@@ -301,6 +312,13 @@ def _compute_prompt_source_fingerprint() -> str:
 
 
 RULE_SOURCE_FINGERPRINT = _compute_rule_source_fingerprint()
+DIRECTOR_RULE_SOURCE_FINGERPRINT = _compute_rule_source_fingerprint(director=True)
+
+
+def rule_source_fingerprint_for(script: dict) -> str:
+    from step01_script_gen.director_projection import is_director_projection
+
+    return DIRECTOR_RULE_SOURCE_FINGERPRINT if is_director_projection(script) else RULE_SOURCE_FINGERPRINT
 PROMPT_SOURCE_FINGERPRINT = _compute_prompt_source_fingerprint()
 
 

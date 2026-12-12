@@ -51,6 +51,13 @@ def _blocking_identity(issue) -> str:
     return "|".join(parts)
 
 
+def _quality_rule_sources(script: dict) -> str:
+    from step01_script_gen.director_projection import is_director_projection
+    from step01_script_gen.quality_issues import DIRECTOR_RULE_SOURCE_FINGERPRINT
+
+    return DIRECTOR_RULE_SOURCE_FINGERPRINT if is_director_projection(script) else _mrt.RULE_SOURCE_FINGERPRINT
+
+
 def _collect_repair_warnings(script: dict, novel_text: str) -> dict:
     """Return structured blocking issues for targeted repair.
 
@@ -85,7 +92,7 @@ def _collect_repair_warnings(script: dict, novel_text: str) -> dict:
         "shots": per_shot,
         "checker_failed": checker_failed,
         "rule_version": rule_version,
-        "rule_source_fingerprint": _mrt.RULE_SOURCE_FINGERPRINT,
+        "rule_source_fingerprint": _quality_rule_sources(script),
         "duration_band": _mrt.duration_band(),
         "issues": [i.to_dict() for i in issues],
     }
@@ -269,7 +276,7 @@ def _candidate_quality_summary(script: dict, novel_text: str = "") -> dict:
         "integrity_ok": not checker_failed and not integrity_issues,
         "integrity_issues": [i.message for i in integrity_issues],
         "rule_version": rule_version,
-        "rule_source_fingerprint": _mrt.RULE_SOURCE_FINGERPRINT,
+        "rule_source_fingerprint": _quality_rule_sources(script),
         "duration_band": _mrt.duration_band(),
         "checker_failed": checker_failed,
         "structured_issues": [i.to_dict() for i in issues if _mrt.is_blocking(i)],
@@ -398,7 +405,7 @@ def _build_step01_quality_gate(script: dict, novel_text: str) -> dict:
         "blocking_categories": sorted({x["code"] for x in hard + visual}),
         "checker_failed": checker_failed,
         "rule_version": rule_version,
-        "rule_source_fingerprint": _mrt.RULE_SOURCE_FINGERPRINT,
+        "rule_source_fingerprint": _quality_rule_sources(script),
         "duration_band": _mrt.duration_band(),
         "kf_gate_mode": _active_kf_gate_mode(),
         "status": "BLOCK" if (hard or visual or checker_failed) else "PASS",

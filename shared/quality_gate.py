@@ -568,8 +568,9 @@ def require_semantic_gate(quality_path: Path, audit_path: Path, script: dict,
         from shared.shot_ledger import current_semantic_identity, verify_ledger
         problems = verify_ledger(
             ledger, script,
-            rule_fingerprint=str(quality.get("rule_source_fingerprint") or "").strip(),
-            semantic_identity=current_semantic_identity())
+            rule_fingerprint=(None if audit.get("semantic_standard") else
+                              str(quality.get("rule_source_fingerprint") or "").strip()),
+            semantic_identity=current_semantic_identity(script))
         if problems:
             raise QualityGateError(
                 f"{stage} shot ledger rejected: " + "; ".join(problems[:5]))
@@ -579,7 +580,19 @@ def require_semantic_gate(quality_path: Path, audit_path: Path, script: dict,
         )
     audit_fp = str(audit.get("rule_source_fingerprint") or "").strip()
     quality_fp = str(quality.get("rule_source_fingerprint") or "").strip()
-    if audit_fp != quality_fp:
+    # A current deterministic PASS and a source-bound semantic verdict are
+    # independent receipts. Keep old audit provenance, don't restamp it.
+    scoped_standard = str(audit.get("semantic_standard") or "").strip()
+    if scoped_standard:
+        from shared.shot_ledger import current_semantic_standard
+        if scoped_standard != current_semantic_standard(script):
+            raise QualityGateError(f"{stage} semantic audit standard is stale")
+    independent = (bool(scoped_standard)
+                   and audit.get("audit_scope") == "final_after_deterministic_fixes"
+                   and all(isinstance(value, str) and len(value) == 64
+                           and set(value) <= set("0123456789abcdef")
+                           for value in (audit.get("content_identity"), audit.get("source_identity"))))
+    if audit_fp != quality_fp and not independent:
         compat = quality.get("rule_source_compat")
         if not rule_source_compat_ok(compat, audit_fp=audit_fp, quality_fp=quality_fp):
             raise QualityGateError(
@@ -588,14 +601,15 @@ def require_semantic_gate(quality_path: Path, audit_path: Path, script: dict,
             )
     if stage == "step01":
         try:
-            from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
-        except Exception:
-            RULE_SOURCE_FINGERPRINT = ""
+            from step01_script_gen.quality_issues import rule_source_fingerprint_for
+            current_rule_fp = rule_source_fingerprint_for(script)
+        except ImportError:
+            current_rule_fp = ""
         report_fp = str(quality.get("rule_source_fingerprint") or "").strip()
-        if RULE_SOURCE_FINGERPRINT and report_fp != RULE_SOURCE_FINGERPRINT:
+        if current_rule_fp and report_fp != current_rule_fp:
             raise QualityGateError(
                 f"{stage} quality gate was produced by different rule sources: "
-                f"report={report_fp or 'missing'} current={RULE_SOURCE_FINGERPRINT}"
+                f"report={report_fp or 'missing'} current={current_rule_fp}"
             )
     if not str(audit.get("audit_scope") or "").strip():
         raise QualityGateError(f"{stage} semantic audit scope is missing")

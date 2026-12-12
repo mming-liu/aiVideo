@@ -39,6 +39,7 @@ def _payload(script: dict, *, content_identity="", source_identity="") -> dict:
     import step01_script_gen.main as m
     from shared.config import duration_band as _db
     from shared.quality_gate import compute_script_revision
+    from shared.shot_ledger import current_semantic_standard
     from step01_script_gen.audit import audit_prompt_version
 
     payload = {
@@ -46,6 +47,7 @@ def _payload(script: dict, *, content_identity="", source_identity="") -> dict:
         "input_revision": compute_script_revision(script),
         "rule_source_fingerprint": m.RULE_SOURCE_FINGERPRINT,
         "audit_scope": m.STEP01_AUDIT_SCOPE,
+        "semantic_standard": current_semantic_standard(script),
         "duration_band": _db(),
         "audit_prompt_version": audit_prompt_version(),
         "audit_focus_version": m._audit_focus_version(),
@@ -145,3 +147,108 @@ def test_source_identity_reuse_path(chapter):
                      ensure_ascii=False, indent=2)
     assert m._reusable_final_audit(script, expected_source_identity=src) is not None
     assert m._reusable_final_audit(script, expected_source_identity="other") is None
+
+def test_scoped_rules_actual_wire_reuse_and_fresh_deterministic_gate(chapter, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from _text_gen.models import TextGenerationResult
+    from shared.quality_gate import QualityGateError, attach_gate_metadata, require_semantic_gate
+    from shared.shot_ledger import build_ledger, current_semantic_identity, plan_incremental
+    from step01_script_gen import audit, commit_gate, quality_issues
+    from step01_script_gen.orchestrator import final_audit as fa
+
+    requests = []
+
+    def offline(request):
+        requests.append((request.system_prompt, request.user_prompt, request.json_schema))
+        return TextGenerationResult(success=True, text=json.dumps({"issues": []}))
+
+    monkeypatch.setattr(audit, "create_service", lambda *_: SimpleNamespace(generate=offline))
+    monkeypatch.setattr(commit_gate, "pre_audit_enabled", lambda: False)
+    monkeypatch.setenv("STEP01_AUDIT_ADJUDICATION", "0")
+    monkeypatch.delenv("STEP01_AUDIT_SOURCE", raising=False)
+    default = _script()
+    director = _script()
+    director["step01_v2_source_sha256"] = "x"
+    director["shots"][0]["director_state_delta"] = {"status": "unchanged", "changes": []}
+    plan = {"required_facts": ["甲转身"]}
+    novel, focus, model = "原文", ["f"], "m"
+
+    def produce(s):
+        return fa._run_final_semantic_audit(s, novel, plan, model=model, focus=focus, run_id="x")
+
+    def reusable(s):
+        return fa._reusable_final_audit(
+            s, expected_identity=fa._final_audit_identity(s, novel, plan, focus, model, "other"),
+            expected_source_identity=fa._final_audit_source_identity(s, novel, plan, model),
+        )
+
+    legacy_result, director_result = produce(default), produce(director)
+    assert legacy_result["status"] == director_result["status"] == "ok"
+    old = [current_semantic_identity(s) for s in (default, director)]
+    ledgers = [build_ledger(s, [], rule_fingerprint="old", semantic_identity=identity)
+               for s, identity in zip((default, director), old)]
+
+    # A changed private source alters the actual Director deterministic and
+    # semantic consumers; the default chapter can't consume this source.
+    canonical_digest = quality_issues._module_ast_digest
+    def simulate_private_source(path, **kwargs):
+        return (b"new Director evidence" if Path(path).name == "handoff_evidence.py"
+                else canonical_digest(path, **kwargs))
+    monkeypatch.setattr(quality_issues, "_module_ast_digest", simulate_private_source)
+    assert quality_issues._compute_rule_source_fingerprint() == quality_issues.RULE_SOURCE_FINGERPRINT
+    assert quality_issues._compute_rule_source_fingerprint(director=True) != quality_issues.DIRECTOR_RULE_SOURCE_FINGERPRINT
+    monkeypatch.setattr(audit, "_DIRECTOR_STATE_RULE", "new Director audit criterion")
+    assert not plan_incremental(ledgers[0], default, semantic_identity=current_semantic_identity(default))["to_audit"]
+    assert plan_incremental(ledgers[1], director, semantic_identity=current_semantic_identity(director))["to_audit"] == ["1", "2"]
+    assert produce(default)["content_identity"] == legacy_result["content_identity"]
+    assert produce(director)["content_identity"] != director_result["content_identity"]
+    assert requests[0] == requests[2]
+    assert requests[1] != requests[3]
+
+    path = chapter / "step01_audit.json"
+    path.write_text(json.dumps(legacy_result), encoding="utf-8")
+    assert reusable(default) == legacy_result
+    path.write_text(json.dumps(director_result), encoding="utf-8")
+    assert reusable(director) is None
+    assert fa.last_reuse_miss()["key"] == "semantic_standard"
+
+    # Same semantic contract under a new deterministic standard: reuse the
+    # receipt unchanged, rerun/publish the deterministic receipt separately.
+    path.write_text(json.dumps(legacy_result), encoding="utf-8")
+    audit_bytes = path.read_bytes()
+    new_fp = "f" * 16
+    monkeypatch.setattr(quality_issues, "RULE_SOURCE_FINGERPRINT", new_fp)
+    assert produce(default)["content_identity"] == legacy_result["content_identity"]
+    assert requests[0] == requests[-1] and reusable(default) == legacy_result
+    quality = attach_gate_metadata(
+        {"status": "PASS", "blocking": False, "rule_source_fingerprint": new_fp},
+        default, stage="step01.quality_gate")
+    qp = chapter / "step01_quality.json"
+    qp.write_text(json.dumps(quality), encoding="utf-8")
+    require_semantic_gate(qp, path, default, stage="step01")
+    assert path.read_bytes() == audit_bytes
+
+    # An unbound or semantically stale receipt cannot use that shortcut.
+    unbound = dict(legacy_result)
+    unbound.pop("semantic_standard")
+    path.write_text(json.dumps(unbound), encoding="utf-8")
+    assert reusable(default) is None
+    with pytest.raises(QualityGateError, match="fingerprint mismatch"):
+        require_semantic_gate(qp, path, default, stage="step01")
+
+
+def test_incremental_source_change_reaudits_whole_chapter():
+    from shared.shot_ledger import audit_inputs_hash, build_ledger, current_semantic_identity, plan_incremental
+
+    script = _script(4)
+    identity = current_semantic_identity(script)
+    ledger = build_ledger(script, [], rule_fingerprint="fp", semantic_identity=identity,
+                          audit_inputs=audit_inputs_hash("original", {"facts": [1]}))
+    cases = [audit_inputs_hash("original", {"facts": [1]}),
+             audit_inputs_hash("different", {"facts": [1]}),
+             audit_inputs_hash("original", {"facts": [2]})]
+    for i, source in enumerate(cases):
+        scope = plan_incremental(ledger, script, semantic_identity=identity, audit_inputs=source)
+        assert scope["to_audit"] == (["1", "2", "3", "4"] if i else [])

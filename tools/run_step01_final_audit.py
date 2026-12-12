@@ -213,14 +213,17 @@ def attach_audit_ledger(payload: dict, script: dict) -> dict:
     """
     from shared.shot_ledger import (build_ledger, current_semantic_identity,
                                     verify_ledger)
-    identity = current_semantic_identity()
+    from step01_script_gen.quality_issues import rule_source_fingerprint_for
+    fp = rule_source_fingerprint_for(script)
+    identity = current_semantic_identity(script)
     ledger = build_ledger(script, payload.get("issues") or [],
-                          rule_fingerprint=RULE_SOURCE_FINGERPRINT,
+                          rule_fingerprint=fp,
                           audit_run="run_step01_final_audit",
-                          semantic_identity=identity)
+                          semantic_identity=identity,
+                          audit_inputs=str(payload.get("audit_inputs_hash") or ""))
     payload["shot_ledger"] = ledger
     payload["ledger_problems"] = verify_ledger(
-        ledger, script, rule_fingerprint=RULE_SOURCE_FINGERPRINT,
+        ledger, script, rule_fingerprint=fp,
         semantic_identity=identity)
     return payload
 
@@ -272,15 +275,17 @@ def _run_incremental_ledger_audit(out_path: Path, novel_text: str, plan: dict, s
     · 否则只调用一次生产同源审计，只采纳送审范围内的问题与台账结论；
     · 章级上下文或语义判定身份变化：计划自动扩为整章，合并拒绝部分范围。
     """
-    from shared.shot_ledger import (current_semantic_identity, merge_incremental,
-                                    plan_incremental, verify_ledger)
-    from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT as FP
+    from shared.shot_ledger import (audit_inputs_hash, current_semantic_identity,
+                                    merge_incremental, plan_incremental, verify_ledger)
+    from step01_script_gen.quality_issues import rule_source_fingerprint_for
+    fp = rule_source_fingerprint_for(script)
     base = json.loads(Path(base_audit_path).read_text(encoding="utf-8"))
     base_ledger = base.get("shot_ledger")
     if not isinstance(base_ledger, dict):
         raise SystemExit("ABORT: 基线审计不含 shot_ledger，不能做增量")
-    identity = current_semantic_identity()
-    inc = plan_incremental(base_ledger, script, semantic_identity=identity)
+    identity = current_semantic_identity(script)
+    inputs = audit_inputs_hash(novel_text, plan)
+    inc = plan_incremental(base_ledger, script, semantic_identity=identity, audit_inputs=inputs)
     # 删除镜头会改变章节的叙事结构：若仍按基线沿用问题，删除前后相邻镜的因果与承接不再被复审。
     # 拒收并要求整章重审，不静默零调用沿用基线。
     if inc.get("removed"):
@@ -306,20 +311,22 @@ def _run_incremental_ledger_audit(out_path: Path, novel_text: str, plan: dict, s
     else:
         payload = dict(base)
         issues = list(base.get("issues") or [])
-    merged = merge_incremental(base_ledger, script, issues, scope, rule_fingerprint=FP,
-                               audit_run=run_id, semantic_identity=identity)
+    record_fp = fp if scope else str(base_ledger.get("rule_source_fingerprint") or "")
+    merged = merge_incremental(base_ledger, script, issues, scope, rule_fingerprint=record_fp,
+                               audit_run=run_id, semantic_identity=identity, audit_inputs=inputs)
     kept = [i for i in issues if (not scope) or _issue_in_scope(i, scope)]
     payload = dict(payload)
     payload["issues"] = kept
     payload["shot_ledger"] = merged
-    payload["rule_source_fingerprint"] = FP
+    if scope:
+        payload["rule_source_fingerprint"] = fp
     payload["audit_scope"] = "final_after_deterministic_fixes"
     payload["incremental"] = {"to_audit": inc["to_audit"], "locked": inc["locked"],
                               "context_changed": inc["context_changed"],
                               "semantic_changed": inc["semantic_changed"],
                               "model_call": bool(scope),
                               "dropped_issue_count": len(issues) - len(kept)}
-    payload["ledger_problems"] = verify_ledger(merged, script, rule_fingerprint=FP,
+    payload["ledger_problems"] = verify_ledger(merged, script, rule_fingerprint=record_fp,
                                                semantic_identity=identity)
     atomic_dump_json(out_path, payload, ensure_ascii=False, indent=2)
     return payload

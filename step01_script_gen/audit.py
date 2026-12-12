@@ -223,9 +223,15 @@ _DIRECTOR_STATE_RULE = (
 )
 
 
-def _compact_audit_shot(shot: dict) -> dict:
+def _uses_director_audit(script: dict) -> bool:
+    from step01_script_gen.director_projection import is_director_projection
+
+    return is_director_projection(script)
+
+
+def _compact_audit_shot(shot: dict, *, director: bool = True) -> dict:
     return {**{key: shot.get(key) for key in _COMPACT_SHOT_FIELDS},
-            **{key: shot[key] for key in _OPTIONAL_DIRECTOR_FIELDS if key in shot}}
+            **({key: shot[key] for key in _OPTIONAL_DIRECTOR_FIELDS if key in shot} if director else {})}
 
 
 def _audit_spatial_registry(script: dict) -> dict:
@@ -235,10 +241,11 @@ def _audit_spatial_registry(script: dict) -> dict:
 
 def _compact_script(script: dict) -> dict:
     shots = []
+    director = _uses_director_audit(script)
     for s in script.get("shots") or []:
         if not isinstance(s, dict):
             continue
-        shots.append(_compact_audit_shot(s))
+        shots.append(_compact_audit_shot(s, director=director))
     def _num(value):
         try:
             return round(float(value or 0), 2)
@@ -321,7 +328,7 @@ def _director_audit_schema():
     return schema
 
 
-def audit_prompt_version() -> str:
+def audit_prompt_version(*, director: bool = False) -> str:
     """审计提示词版本独立标记送审提示和输出契约，供审计复用判定与诊断使用。
 
     只覆盖**提示词与输出契约**；调用参数（温度/超时/token 上限）用元数据里的
@@ -335,12 +342,12 @@ def audit_prompt_version() -> str:
          # v6.114（审核）：四条来源都要覆盖，否则「只改其中一条」时旧审计仍被复用：
          #   system prompt / 输出 schema / build_audit_prompt 的审查规则 / 送审字段范围
          "rules": _AUDIT_RULES_TEMPLATE, "compact_fields": list(_COMPACT_SHOT_FIELDS),
-         "optional_director_fields": list(_OPTIONAL_DIRECTOR_FIELDS),
+         **({"optional_director_fields": list(_OPTIONAL_DIRECTOR_FIELDS),
          "director_state_rule": _DIRECTOR_STATE_RULE,
          "director_verify_projection_rule": _DIRECTOR_VERIFY_PROJECTION_RULE,
          "director_exit_condition_rule": _DIRECTOR_EXIT_CONDITION_RULE,
          "director_placement_condition_rule": _DIRECTOR_PLACEMENT_CONDITION_RULE,
-         "director_schema": _director_audit_schema(),
+         "director_schema": _director_audit_schema()} if director else {}),
          # 送审顶层键也是审查对象的一部分（2026-10-28：新增 body_duration /
          # hook_duration——时长口径变了，旧结论不得复用）。
          "payload_keys": ["hook", "shots", "total_duration", "body_duration", "hook_duration"],
@@ -533,6 +540,7 @@ def _delta_audit_context_block(novel_text: str, plan: dict | None, script: dict,
     """
     idx = {int(i) for i in audit_shot_indices if _is_int(i)}
     in_scope, index_rows = [], []
+    director = _uses_director_audit(script)
     for s in script.get("shots") or []:
         if not isinstance(s, dict):
             continue
@@ -541,7 +549,7 @@ def _delta_audit_context_block(novel_text: str, plan: dict | None, script: dict,
         except (TypeError, ValueError):
             continue
         if _n in idx:
-            in_scope.append(_compact_audit_shot(s))
+            in_scope.append(_compact_audit_shot(s, director=director))
         else:
             index_rows.append("镜%s: " % _n + "；".join(
                 "%s=%s" % (_f, s.get(_f))
@@ -624,7 +632,9 @@ def render_audit_rules(*, hook_present: bool) -> str:
 #: 每轮都不一样：`final_audit_request_identity` 跟着变，磁盘上的审计结论永远无法
 #: 按内容身份复用（只能靠 revision + 指纹那几条弱判据）。把诊断字段从**请求字节**
 #: 里拿掉，内容身份才等于「将要发出的那条请求」的身份，同时 payload 仍保留 run_id。
-_DIAGNOSTIC_METADATA_KEYS = ("run_id",)
+_DIAGNOSTIC_METADATA_KEYS = (
+    "run_id", "rule_version", "rule_source_fingerprint", "prompt_source_fingerprint",
+)
 
 
 def content_metadata(metadata: "dict | None") -> dict:
@@ -711,13 +721,14 @@ def _verify_only_context_block(novel_text: str, plan: dict | None, script: dict,
     neighbor_ints -= chg_ints
 
     changed_list, neighbor_lines, other_lines = [], [], []
+    director = _uses_director_audit(script)
     for s in shots:
         try:
             idx = int(s.get("index"))
         except (TypeError, ValueError):
             continue
         if idx in chg_ints:
-            changed_list.append(_compact_audit_shot(s))
+            changed_list.append(_compact_audit_shot(s, director=director))
         elif idx in neighbor_ints:
             neighbor_lines.append(_summarize_neighbor_shot(s))
         else:
@@ -775,13 +786,13 @@ def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
                        pending_issues: "list | None" = None) -> str:
     focus_lines = "\n".join(f"- {item}" for item in (audit_focus or [])) or "- 无额外定向项"
     metadata_text = json.dumps(content_metadata(metadata), ensure_ascii=False, indent=2)
-    if any(isinstance(s, dict) and "director_state_delta" in s for s in script.get("shots") or []):
+    director = _uses_director_audit(script)
+    if director:
         focus_lines += "\n- " + _DIRECTOR_STATE_RULE
-        if script.get("step01_v2_source_sha256"):
-            focus_lines += "\n- " + _DIRECTOR_EXIT_CONDITION_RULE
-            focus_lines += "\n- " + _DIRECTOR_PLACEMENT_CONDITION_RULE
+        focus_lines += "\n- " + _DIRECTOR_EXIT_CONDITION_RULE
+        focus_lines += "\n- " + _DIRECTOR_PLACEMENT_CONDITION_RULE
     if verify_only:
-        if script.get("step01_v2_source_sha256"):
+        if director:
             focus_lines += "\n- " + _DIRECTOR_VERIFY_PROJECTION_RULE
         context = _verify_only_context_block(
             novel_text, plan, script,
@@ -1196,7 +1207,7 @@ def final_audit_request_identity(novel_text: str, plan: dict | None, script: dic
             reasoning_effort=reasoning_effort,
             audit_shot_indices=audit_shot_indices,
             verify_only=verify_only,
-            director_closure=bool(script.get("step01_v2_source_sha256")),
+            director_closure=_uses_director_audit(script),
         ),
         "user_prompt": build_audit_prompt(novel_text, plan, script,
                                           audit_focus=audit_focus, metadata=metadata,
@@ -1500,7 +1511,7 @@ def run_same_model_audit_with_status(
         reasoning_effort=reasoning_effort,
         audit_shot_indices=audit_shot_indices,
         verify_only=verify_only,
-        director_closure=bool(script.get("step01_v2_source_sha256")),
+        director_closure=_uses_director_audit(script),
     )
     channel_provider = _params["channel_provider"] or None
     channel_model = _params["channel_model"] or None
@@ -1761,7 +1772,7 @@ def run_same_model_audit_with_status(
             repair_targets=_rt,
             repairable=True,
             closure_condition=(normalize_director_closure(d.get("closure_condition"))
-                               if script.get("step01_v2_source_sha256") else ""),
+                               if _uses_director_audit(script) else ""),
         ))
     # A3（复核 2026-10-04）：blocking 条目缺 `repair_targets` 时，向**同一个审计者**
     # 追一次**只补这一个字段**的请求——否则整份可用审计会因缺一个字段被判成
