@@ -114,6 +114,9 @@ def test_handoff_requires_visible_contact_joint_and_release_with_owner_change():
     with pytest.raises(SpatialIrError) as err:
         compile_chapter(ir, plan)
     assert err.value.code == "HANDOFF_HANDS_OCCUPIED"
+    assert err.value.as_dict()["evidence"] == {
+        "goal_id": "handoff", "receiver_id": "staff", "prop_ids": ["tray"],
+    }
 
 
 def test_mixed_handoff_persists_under_the_real_isolated_commit_gate(tmp_path):

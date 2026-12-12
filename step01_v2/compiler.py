@@ -22,13 +22,17 @@ PRESENT = "present"
 class SpatialIrError(ValueError):
     """One primary diagnostic; never return a partial legacy candidate."""
 
-    def __init__(self, code: str, path: str, message: str):
+    def __init__(self, code: str, path: str, message: str, *, evidence=None):
         self.code = code
         self.path = path
+        self.evidence = evidence
         super().__init__(message)
 
     def as_dict(self) -> dict:
-        return {"code": self.code, "path": self.path, "message": str(self)}
+        row = {"code": self.code, "path": self.path, "message": str(self)}
+        if self.evidence is not None:
+            row["evidence"] = self.evidence
+        return row
 
 
 def _object(value, path, *, required=(), optional=()) -> dict:

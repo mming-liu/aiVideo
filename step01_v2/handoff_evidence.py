@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from .compiler import SpatialIrError, _location, _object, _ref, _registry
+from .compiler import Location, SpatialIrError, _location, _object, _ref, _registry
 from .frame_protocol import HANDOFF_PHASES as _PHASES, parse_handoff_marks
 
 _GOAL_FIELDS = ("prop_id", "giver_id", "receiver_id", "reach")
@@ -75,6 +75,62 @@ def _frame_id(index, count):
     return "ff" if index == 0 else "lf" if index == count - 1 else f"kf{index - 1}"
 
 
+def _occupied_props(frame, goal):
+    return {prop for prop, state in frame.props.items() if prop != goal["prop_id"]
+            and state.state == "held" and state.actor_id == goal["receiver_id"]}
+
+
+def _source_frames(shot):
+    frames = shot["frames"]
+    return (frames["first"], *frames.get("samples", ()), frames["last"])
+
+
+def handoff_staging_conflicts(raw, shot, goals):
+    """Scope only demonstrably held props with no authored state change in this shot."""
+    authored_props = {event["prop_id"] for frame in _source_frames(raw)
+                      for event in frame["events"] if event["op"] == "set_prop"}
+    by_prop = {}
+    for goal in goals.values():
+        if goal.get("receiver_both_hands"):
+            occupied = set.intersection(*(_occupied_props(frame, goal) for frame in shot.frames))
+            for prop in sorted(occupied - authored_props):
+                by_prop.setdefault(prop, []).append({
+                    "code": "HANDOFF_HANDS_OCCUPIED", "goal_id": goal["id"], "prop_id": prop,
+                    "receiver_id": goal["receiver_id"], "placement": goal["reach"]["receiver"],
+                    "held_in": [frame.source_path for frame in shot.frames],
+                })
+    # Do not infer which obligation may change a shared dependency.
+    return {prop: rows[0] for prop, rows in by_prop.items() if len(rows) == 1}
+
+
+def verify_handoff_staging(raw, projected, ledger, conflicts):
+    """A dependency grant is only a same-shot temporary placement and restoration."""
+    for index, items in conflicts.items():
+        frames = _source_frames(raw["shots"][index])
+        certificates = {row["id"]: row for row in projected["shots"][index].get("director_handoffs", ())}
+        for prop, conflict in items.items():
+            writes = [(i, event["to"]) for i, frame in enumerate(frames) for event in frame["events"]
+                      if event["op"] == "set_prop" and event["prop_id"] == prop]
+            if not writes:
+                continue
+            proof = certificates.get(conflict["goal_id"], {})
+            order = {_frame_id(i, len(frames)): i for i in range(len(frames))}
+            observations = {mark["phase"]: order[mark["frame"]] for mark in proof.get("observations", ())}
+            receiver = conflict["receiver_id"]
+            location = Location(**conflict["placement"])
+            expected = ({"state": "placed", "location": conflict["placement"]},
+                        {"state": "held", "actor_id": receiver})
+            touched = [ledger.shots[index].frames[i] for i, _ in writes]
+            if (len(writes) != 2 or tuple(state for _, state in writes) != expected
+                    or any(f.actors[receiver] != location or f.view_of_actor(receiver) != "on_screen" for f in touched)
+                    or not 0 < writes[0][0] < observations.get("joint", -1)
+                    or not observations.get("release", len(frames)) < writes[1][0]):
+                raise SpatialIrError("UNAUTHORIZED_HANDOFF_STAGING", f"shots[{index}].frames",
+                                     "A dependent prop may only be staged at the receiver position before joint "
+                                     "support and restored to the same receiver after release",
+                                     evidence=conflict)
+
+
 def verify_handoffs(raw, shot, ledger, path, *, required=(), locked_ids=()):
     """Validate authored observations against ordered, already replayed states."""
     where = path + ".handoffs"
@@ -90,8 +146,7 @@ def verify_handoffs(raw, shot, ledger, path, *, required=(), locked_ids=()):
         if key in locked_ids and (key not in frozen or normalized != frozen[key]):
             raise SpatialIrError("HANDOFF_GOAL_DRIFT", at, "Authoring cannot replace or move a frozen transfer goal")
         goals.setdefault(key, (normalized, at))
-    frames = raw["frames"]
-    raw_frames = (frames["first"], *frames.get("samples", ()), frames["last"])
+    raw_frames = _source_frames(raw)
     marked = {key: {} for key in goals}
     for i, frame in enumerate(raw_frames):
         at = shot.frames[i].source_path + ".handoff_marks"
@@ -132,10 +187,10 @@ def verify_handoffs(raw, shot, ledger, path, *, required=(), locked_ids=()):
             if held.state != "held" or held.actor_id != expected:
                 raise SpatialIrError("HANDOFF_OWNERSHIP_CONFLICT", shot.frames[i].source_path,
                                      "The giver remains the owner through joint support; transfer occurs at release")
-        if both_hands and any(p != prop and s.state == "held" and s.actor_id == receiver
-                              for p, s in shot.frames[joint].props.items()):
+        if both_hands and (occupied := _occupied_props(shot.frames[joint], goal)):
             raise SpatialIrError("HANDOFF_HANDS_OCCUPIED", shot.frames[joint].source_path,
-                                 "The two-handed receiver must not still hold another registered prop")
+                                 "The two-handed receiver must not still hold another registered prop",
+                                 evidence={"goal_id": key, "receiver_id": receiver, "prop_ids": sorted(occupied)})
         results.append({**goal, "observations": [
             {"phase": phase, "frame": _frame_id(evidence[phase][0], len(shot.frames)), "basis": evidence[phase][1]}
             for phase in _PHASES
