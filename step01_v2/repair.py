@@ -8,9 +8,11 @@ from shared.plan_cache import plan_digest
 
 from .authoring import compile_with_local_repair
 from .chapter import compile_chapter
-from .compiler import DIRECTOR_SCHEMA, SpatialIrError
+from .compiler import DIRECTOR_SCHEMA, SpatialIrError, _framing, _list, _object, _space_data, _text
 
-AUDIT_REPAIR_PROMPT = """你修复已经通过编译、但被终审阻断的 Authoring IR。修复真实矛盾而非把句子删掉；保留原文因果、时间线和全部台词。
+AUDIT_REPAIR_PROMPT = """
+The framing rules are exact: regions_complete is allowed only for partial coverage. Omit it for full or unknown coverage.
+你修复已经通过编译、但被终审阻断的 Authoring IR。修复真实矛盾而非把句子删掉；保留原文因果、时间线和全部台词。
 仅输出 {"operations":[{"path":"白名单中的 exact_path","value":替换值}]}；若无证据或可执行范围，输出 {"abstain":true}。
 只修改 allowed_updates 明列的路径。仅对 allow_samples_insert 明列的路径可改用 {"path":"...frames.samples","insert":整数下标,"value":新的一帧}。
 events 的 value 必须是 JSON 数组，framing 的 value 必须是 JSON 对象；不能给它们加一层引号。不写完整剧本或派生字段。不得修改角色、资产、声音、节拍、时长、事件顺序之外的事实。人物移动的画面与真实位置一致；说话者若确在画外，画面不出现其名字，台词保留。
@@ -129,6 +131,7 @@ def _apply(source, response, allowed, insert):
     current = deepcopy(source)
     seen = set()
     additions = []
+    edited = []
     for op in ops:
         if not isinstance(op, dict):
             raise ValueError("Operation must be an object")
@@ -138,20 +141,42 @@ def _apply(source, response, allowed, insert):
         seen.add(where)
         if op.keys() == {"path", "value"} and where in allowed:
             _get(current, where[:-1])[where[-1]] = deepcopy(op["value"])
+            edited.append((where, op["value"]))
         elif op.keys() == {"path", "insert", "value"} and where in insert:
             additions.append((where, op["insert"], op["value"]))
         else:
             raise ValueError("Operation is outside the exact IR allowlist")
+    # The registry is read-only. Parse proposal shapes before compiling the
+    # merged chapter, so an invalid replacement reports its exact authored path.
+    _, _, regions = _space_data(source)
+    for where, value in edited:
+        _validate_leaf(where, value, regions)
     # Apply insertions after edits so an insertion cannot redirect a subsequent
     # path to a different sample. A new sample is fully checked by recompilation.
     for where, index, sample in additions:
         samples = _get(current, where[:-1]).setdefault(where[-1], [])
         if type(index) is not int or not 0 <= index <= len(samples):
             raise ValueError("Invalid sample insertion index")
+        sample_path = (*where, index)
+        _object(sample, _path(sample_path), required=("segment_index", "framing", "visual_note", "events"),
+                optional=("position", "offset_ms"))
+        for field in ("framing", "visual_note", "events"):
+            _validate_leaf((*sample_path, field), sample[field], regions)
         samples.insert(index, deepcopy(sample))
     if current == source:
         raise ValueError("No IR changes")
     return current
+
+
+def _validate_leaf(where, value, regions):
+    leaf = where[-1]
+    path = _path(where)
+    if leaf == "framing":
+        _framing(value, regions, path)
+    elif leaf == "events":
+        _list(value, path)
+    else:
+        _text(value, path)
 
 
 class DirectorRepair:
@@ -192,6 +217,7 @@ class DirectorRepair:
         return deepcopy(self._sources[digest])
 
     def repair_audit_candidate(self, candidate, blocking, *, round_no):
+        self.last_rejection = ""
         original = self.source_for(candidate)
         if self.audit_calls >= self.audit_limit:
             self.last_rejection = "audit_repair_cap"
@@ -228,5 +254,8 @@ class DirectorRepair:
             return self._register(compiled, updated)
         except (SpatialIrError, ValueError, TypeError, IndexError, KeyError) as exc:
             self.last_rejection = str(exc)
-            self._record("rejected_patch", {"reason": self.last_rejection})
+            rejection = {"reason": self.last_rejection}
+            if isinstance(exc, SpatialIrError):
+                rejection["diagnostic"] = exc.as_dict()
+            self._record("rejected_patch", rejection)
             return None
