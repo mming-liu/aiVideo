@@ -327,7 +327,7 @@ class Issue:
     #   - 非空   ：成对模式，**只有**这些 (镜头, 字段) 进授权面。
     repair_targets: "list | None" = None
     repairable: bool = False
-    closure_condition: str = ""
+    closure_condition: str | dict = ""
 
     def to_dict(self) -> dict:
         return {

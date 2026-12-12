@@ -859,6 +859,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     # 直接覆盖丢弃（A2a），且比对基准随轮漂移（A2b）。追踪表只在获得**明确
     # 关闭证据**时移除条目，未获证据的条目连同首报基线一直保留到终局。
     _tracked_unclosed: dict = {}
+    _tracked_director_closed: dict = {}
     _prev_audit_temp = None
     # G1 的**独立关闭依据**：上一轮确定性质量门的 blocking 身份 `(镜头, family)`
     # 与"那一轮检查是否真的跑完"。只有「同一问题的确定性检查由报出转为干净」才算
@@ -1171,6 +1172,12 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         _g1_flaky: list = []
         _g1_unclosed: list = []
         _g1_director_records: list = []
+        if director_repair is not None:
+            # Later repairs can undo a previously witnessed ledger fact. Recheck
+            # all watched bindings on each new revision, not just residual issues.
+            _tracked_unclosed.update(_tracked_director_closed)
+            _tracked_director_closed.clear()
+            summary.pop("g1_director_closures", None)
         for _g1_key, _g1_entry in list(_tracked_unclosed.items()):
             _g1_issue = _g1_entry.get("issue")
             if _g1_issue is None:
@@ -1207,6 +1214,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 director_closures=_g1_proofs,
             )
             if _g1_proofs:
+                _tracked_director_closed[_g1_key] = _g1_entry
                 summary.setdefault("g1_director_closures", []).extend(
                     dict(proof, source_revision=_g1_entry["source_revision"])
                     for proof in _g1_proofs

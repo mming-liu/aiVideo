@@ -457,8 +457,12 @@ def _audit_payload_to_issues(payload: "dict | None") -> list:
     超限声明就会带着 7-14 个镜头进分组、被判 `oversize` 后整轮 BLOCK。
     """
     out: list = []
+    from step01_script_gen.director_closure import normalize_director_closure
+
     _split_n = 0
     for rec in _audit_blocking_records(payload):
+        _closure = normalize_director_closure(rec.get("closure_condition"))
+        _related = rec.get("related_shot_ids") or []
         _rt = rec.get("repair_targets")
         if _rt is not None and not isinstance(_rt, list):
             _rt = []          # 形状非法 → 按「显式无目标」处理（fail-closed）
@@ -481,11 +485,12 @@ def _audit_payload_to_issues(payload: "dict | None") -> list:
                 entity_id=str(rec.get("entity_id") or ""),
                 field_path=str(rec.get("field_path") or ""),
                 evidence=str(rec.get("evidence") or ""),
-                related_shot_ids=list(rec.get("related_shot_ids") or [])
-                if rec.get("closure_condition") == "actor_exit" else [],
+                related_shot_ids=_related if _closure and isinstance(_related, list) else [],
+                # Splitting a multi-shot or malformed declaration cannot
+                # turn it into valid single-shot closure authority.
                 repair_targets=_chunk,
                 repairable=True,
-                closure_condition=("actor_exit" if rec.get("closure_condition") == "actor_exit" else ""),
+                closure_condition=_closure if len(_chunks) == 1 and isinstance(_related, list) else "",
             ))
     if _split_n:
         _mrt._metrics_inc("commit.audit_targets_split", _split_n)

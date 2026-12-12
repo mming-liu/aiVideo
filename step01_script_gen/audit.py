@@ -301,13 +301,23 @@ _DIRECTOR_EXIT_CONDITION_RULE = (
 )
 
 
+_DIRECTOR_PLACEMENT_CONDITION_RULE = (
+    '仅当 PROP_CONTINUITY 的唯一缺陷是单一指定道具没有处于明确放置位置，'
+    '可用 closure_condition={version:1,kind:"prop_placement",expected:{space_id,region_id},watch_frames:["ff","kf0","lf"]}。'
+    '目标空间和区域必须来自原文或已冻结的计划及当前空间登记；entity_id 用道具 ID。'
+    'watch_frames 必须与该镜 repair_targets 指定的全部账本帧一致且包含问题所在帧。'
+    '涉及动作过程、接触、可见性或观众理解的阻断不能用位置终态代替。'
+)
+
+
 def _director_audit_schema():
     from copy import deepcopy
 
+    from step01_script_gen.director_closure import DIRECTOR_CLOSURE_SCHEMA
+
     schema = deepcopy(AUDIT_SCHEMA)
-    schema["schema"]["properties"]["issues"]["items"]["properties"]["closure_condition"] = {
-        "type": "string", "enum": ["actor_exit"],
-    }
+    schema["schema"]["properties"]["issues"]["items"]["properties"]["closure_condition"] = deepcopy(
+        DIRECTOR_CLOSURE_SCHEMA)
     return schema
 
 
@@ -329,6 +339,7 @@ def audit_prompt_version() -> str:
          "director_state_rule": _DIRECTOR_STATE_RULE,
          "director_verify_projection_rule": _DIRECTOR_VERIFY_PROJECTION_RULE,
          "director_exit_condition_rule": _DIRECTOR_EXIT_CONDITION_RULE,
+         "director_placement_condition_rule": _DIRECTOR_PLACEMENT_CONDITION_RULE,
          "director_schema": _director_audit_schema(),
          # 送审顶层键也是审查对象的一部分（2026-10-28：新增 body_duration /
          # hook_duration——时长口径变了，旧结论不得复用）。
@@ -664,6 +675,8 @@ def _strip_model_audit_prefix(raw: object) -> str:
 
 
 def _compact_pending_issues(pending_issues: "list | None") -> list[dict]:
+    from step01_script_gen.director_closure import normalize_director_closure
+
     out: list[dict] = []
     for p in (pending_issues or ()):
         if not isinstance(p, dict):
@@ -676,7 +689,8 @@ def _compact_pending_issues(pending_issues: "list | None") -> list[dict]:
             "field_path": str(p.get("field_path") or ""),
             "evidence": str(p.get("evidence") or ""),
             "message": str(p.get("message") or ""),
-            **({"closure_condition": "actor_exit"} if p.get("closure_condition") == "actor_exit" else {}),
+            **({"closure_condition": condition}
+               if (condition := normalize_director_closure(p.get("closure_condition"))) else {}),
             "repair_targets": p.get("repair_targets") if isinstance(p.get("repair_targets"), list) else [],
         })
     return out
@@ -765,6 +779,7 @@ def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
         focus_lines += "\n- " + _DIRECTOR_STATE_RULE
         if script.get("step01_v2_source_sha256"):
             focus_lines += "\n- " + _DIRECTOR_EXIT_CONDITION_RULE
+            focus_lines += "\n- " + _DIRECTOR_PLACEMENT_CONDITION_RULE
     if verify_only:
         if script.get("step01_v2_source_sha256"):
             focus_lines += "\n- " + _DIRECTOR_VERIFY_PROJECTION_RULE
@@ -1709,6 +1724,8 @@ def run_same_model_audit_with_status(
                        if _fell_back else "同请求重采样重试")
         print(f"[AUDIT] 第 {_attempts} 次审计输出不可解析（{status}），"
               f"{_retry_desc}（还剩 {_parse_retries + 1 - _attempts} 次机会）")
+    from step01_script_gen.director_closure import normalize_director_closure
+
     _deviations = _schema_deviations(parsed)
     out: list[Issue] = []
     for d in parsed:
@@ -1743,8 +1760,8 @@ def run_same_model_audit_with_status(
             evidence=str(d.get("evidence") or ""),
             repair_targets=_rt,
             repairable=True,
-            closure_condition=("actor_exit" if script.get("step01_v2_source_sha256")
-                               and d.get("closure_condition") == "actor_exit" else ""),
+            closure_condition=(normalize_director_closure(d.get("closure_condition"))
+                               if script.get("step01_v2_source_sha256") else ""),
         ))
     # A3（复核 2026-10-04）：blocking 条目缺 `repair_targets` 时，向**同一个审计者**
     # 追一次**只补这一个字段**的请求——否则整份可用审计会因缺一个字段被判成

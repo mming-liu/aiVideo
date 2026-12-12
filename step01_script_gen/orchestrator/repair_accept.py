@@ -11,6 +11,8 @@ from __future__ import annotations
 import json
 import re
 
+from step01_script_gen.director_closure import normalize_director_closure
+
 from step01_script_gen.orchestrator import runtime as _mrt
 from step01_script_gen.orchestrator import scoring as _msc
 # </split:generated>
@@ -394,7 +396,7 @@ def _det_going_clean(ident: tuple, prev_det, now_det) -> bool:
 def _director_g1_identity(issue) -> tuple:
     return (*_audit_issue_identity(issue), _identity_code(issue),
             getattr(issue, "field_path", ""), getattr(issue, "evidence", ""),
-            getattr(issue, "closure_condition", ""))
+            json.dumps(normalize_director_closure(getattr(issue, "closure_condition", "")), sort_keys=True))
 
 
 def _director_g1_frame_anchor(shot: dict, frame: str):
@@ -407,36 +409,21 @@ def _director_g1_frame_anchor(shot: dict, frame: str):
     return None
 
 
-def _director_g1_actor_row(shot: dict, frame: str, name: str) -> dict | None:
-    path = f"frame_layouts.kfs[{frame[2:]}]" if frame.startswith("kf") else f"frame_layouts.{frame}"
-    rows = _get_path_values(shot, path)[0][1]
+def _director_frame_path(root: str, frame: str) -> str:
+    return f"{root}.kfs[{frame[2:]}]" if frame.startswith("kf") else f"{root}.{frame}"
+
+
+def _director_frame_entity(shot: dict, root: str, frame: str, key: str, entity: str) -> dict | None:
+    rows = _get_path_values(shot, _director_frame_path(root, frame))[0][1]
     if not isinstance(rows, list):
         return None
-    matches = [r for r in rows if isinstance(r, dict) and r.get("name") == name]
+    matches = [r for r in rows if isinstance(r, dict) and r.get(key) == entity]
     return matches[0] if len(matches) == 1 else None
 
 
-def _director_g1_actor_exit(before, script, issue) -> dict | None:
-    # This optional criterion describes *only* a missing physical exit. A
-    # broader story/audience-facing defect stays pending on model silence.
-    if (getattr(issue, "closure_condition", "") != "actor_exit"
-            or _identity_code(issue).removeprefix("model_audit_") not in
-            {"FACT_MISSING", "STATE_CHAIN_CONFLICT"}
-            or getattr(issue, "related_shot_ids", None)):
-        return None
-    frame, name = _identity_frame_entity(issue)
-    old = _issue_target_shot(before or {}, issue)
-    new = _issue_target_shot(script, issue)
-    if not name or not isinstance(old, dict) or not isinstance(new, dict):
-        return None
-    if not _director_g1_frame_anchor(old, frame) or (
-            _director_g1_frame_anchor(old, frame) != _director_g1_frame_anchor(new, frame)):
-        return None
-    targets = getattr(issue, "repair_targets", None) or []
-    if not targets or any(not isinstance(t, dict) or
-                          _shot_by_id_value(before, t.get("shot_id")) is not old
-                          for t in targets):
-        return None
+def _director_g1_actor_exit(issue, old, new, frame, name, targets, _condition) -> dict | None:
+    # This predicate can prove only the physical transition, not what the
+    # audience understood or whether a physically different action was needed.
     # Require a retained exact binding to the affected actor's physical row,
     # not just the model's entity name or a requested free-text edit.
     if not any(isinstance(path := t.get("field_path"), str)
@@ -445,8 +432,8 @@ def _director_g1_actor_exit(before, script, issue) -> dict | None:
                and _director_g1_target_owner(old, path) == (frame, name)
                and _get_path_values(old, path)[0][0] for t in targets):
         return None
-    old_actor = _director_g1_actor_row(old, frame, name)
-    new_actor = _director_g1_actor_row(new, frame, name)
+    old_actor = _director_frame_entity(old, "frame_layouts", frame, "name", name)
+    new_actor = _director_frame_entity(new, "frame_layouts", frame, "name", name)
     if not old_actor or old_actor.get("presence") != "present" or not new_actor:
         return None
     if new_actor.get("presence") != "absent" or new_actor.get("on_screen") is not False:
@@ -470,10 +457,7 @@ def _director_g1_actor_exit(before, script, issue) -> dict | None:
                 and event.get("end") == frame and event.get("to") == "absent"
                 and event.get("from") == f"{origin['space_id']}:{origin['region_id']}"
                 and isinstance(event.get("event"), str) and event["event"].strip()):
-            return {"shot_id": getattr(issue, "shot_id", ""), "frame_id": frame,
-                    "entity_id": name, "code": _identity_code(issue),
-                    "criterion": "actor_exit",
-                    "baseline_presence": old_actor["presence"], "current_presence": new_actor["presence"],
+            return {"baseline_presence": old_actor["presence"], "current_presence": new_actor["presence"],
                     "exit_event": dict(event), "state_change": dict(exits[0])}
     return None
 
@@ -508,6 +492,100 @@ def _director_g1_target_owner(shot: dict, path: str) -> tuple[str, str] | None:
         identity_fields = ("label",)
     owner = next((str(row[key]) for key in identity_fields if row.get(key)), "")
     return str(row.get("frame") or frame), owner
+
+
+def _director_g1_placement(issue, old, new, frame, entity, targets, condition) -> dict | None:
+    root = "frame_prop_states"
+    expected = {"state": "placed", **condition["expected"]}
+    watched = condition["watch_frames"]
+    if frame not in watched:
+        return None
+    previous_frames = ["ff", *(f"kf{i}" for i in range(len(old.get("keyframes") or []))), "lf"]
+    current_frames = ["ff", *(f"kf{i}" for i in range(len(new.get("keyframes") or []))), "lf"]
+    paths = {_director_frame_path(root, name): name for name in previous_frames}
+    declared_frames = set()
+    for target in targets:
+        path = target.get("field_path")
+        if not isinstance(path, str):
+            return None
+        present, _ = _get_path_values(old, path)[0]
+        if not present:
+            return None
+        if path in paths and _director_frame_entity(old, root, paths[path], "id", entity):
+            declared_frames.add(paths[path])
+        elif path.startswith(root + ".") and (owner := _director_g1_target_owner(old, path)):
+            if owner[1] != entity:
+                return None
+            declared_frames.add(owner[0])
+        else:
+            return None
+    if declared_frames != set(watched) or any(f not in current_frames for f in watched):
+        return None
+    if any(_director_g1_frame_anchor(old, f) != _director_g1_frame_anchor(new, f) for f in watched):
+        return None
+    if paths.get(getattr(issue, "field_path", "")) != frame and (
+            not str(getattr(issue, "field_path", "")).startswith(root + ".")
+            or _director_g1_target_owner(old, issue.field_path) != (frame, entity)):
+        return None
+
+    def satisfies(row):
+        return row is not None and all(row.get(k) == v for k, v in expected.items()) and row.get("holder") is None
+
+    # Reject an invented condition for an issue whose original focal state
+    # already met it. Identity comes from the row ID, never from a text fragment.
+    baseline = _director_frame_entity(old, root, frame, "id", entity)
+    if not baseline or satisfies(baseline):
+        return None
+    # Check every frame in the explicitly anchored interval, including any
+    # newly inserted sample that a model might otherwise leave unexamined.
+    positions = [current_frames.index(f) for f in watched]
+    observed = {}
+    for name in current_frames[min(positions):max(positions) + 1]:
+        row = _director_frame_entity(new, root, name, "id", entity)
+        if not satisfies(row):
+            return None
+        observed[name] = {key: row.get(key) for key in (*expected, "holder")}
+    return {"expected": expected, "watch_frames": watched,
+            "baseline": {key: baseline.get(key) for key in (*expected, "holder")},
+            "observed": observed}
+
+
+_DIRECTOR_G1_PREDICATES = {
+    "actor_exit": ({"FACT_MISSING", "STATE_CHAIN_CONFLICT"}, _director_g1_actor_exit),
+    "prop_placement": ({"PROP_CONTINUITY"}, _director_g1_placement),
+}
+
+
+def _director_g1_closure(before, script, issue) -> dict | None:
+    condition = normalize_director_closure(getattr(issue, "closure_condition", ""))
+    kind = condition.get("kind") if isinstance(condition, dict) else condition
+    if kind not in _DIRECTOR_G1_PREDICATES or getattr(issue, "related_shot_ids", None):
+        return None
+    codes, predicate = _DIRECTOR_G1_PREDICATES[kind]
+    raw_code = _identity_code(issue)
+    if raw_code.removeprefix("model_audit_") not in codes:
+        return None
+    frame, entity = _identity_frame_entity(issue)
+    old = _issue_target_shot(before or {}, issue)
+    new = _issue_target_shot(script, issue)
+    if not entity or not isinstance(old, dict) or not isinstance(new, dict):
+        return None
+    if not all(isinstance(s.get("director_state_delta"), dict) for s in (old, new)):
+        return None
+    if not _director_g1_frame_anchor(old, frame) or (
+            _director_g1_frame_anchor(old, frame) != _director_g1_frame_anchor(new, frame)):
+        return None
+    targets = getattr(issue, "repair_targets", None) or []
+    if not targets or any(not isinstance(t, dict) or
+                          _shot_by_id_value(before, t.get("shot_id")) is not old
+                          for t in targets):
+        return None
+    evidence = predicate(issue, old, new, frame, entity, targets, condition)
+    if evidence is None:
+        return None
+    return {"shot_id": getattr(issue, "shot_id", ""), "frame_id": frame,
+            "entity_id": entity, "code": raw_code, "criterion": kind,
+            "condition_version": condition.get("version") if isinstance(condition, dict) else 1, **evidence}
 
 
 def _director_g1_repair_targets(before, script, issue) -> list[dict]:
@@ -589,7 +667,7 @@ def _g1_unclosed_issues(prev_issues, now_ids, script, *,
         if director:
             # No silence-based downgrade, changed-text shortcut, coincidental
             # deterministic family match, or field-touch closure for Director.
-            proof = _director_g1_actor_exit(prev_script, script, issue)
+            proof = _director_g1_closure(prev_script, script, issue)
             if proof is None:
                 out.append(issue)
             elif director_closures is not None:
