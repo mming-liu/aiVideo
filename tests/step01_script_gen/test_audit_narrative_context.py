@@ -17,7 +17,9 @@ import pytest
 from step01_script_gen import audit
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures" / "audit_narrative_families"
-CONTEXT_FIELDS = ("scene", "location", "clip_transition", "context_bridge")
+CONTEXT_FIELDS = ("scene", "location", "clip_transition", "context_bridge",
+                  "plan_refs", "frame_coverage", "frame_assets", "frame_prop_states",
+                  "spatial_continuity", "spatial_transitions")
 
 
 def _cases() -> list[dict]:
@@ -62,6 +64,24 @@ def test_rules_state_time_ellipsis_and_evidence_burden():
     # 转场是剪辑表达：硬切合法，淡入淡出不能证明因果
     assert "硬切是合法表达" in prompt
     assert "不能证明" in prompt and "淡入淡出" in prompt
+
+
+@pytest.mark.parametrize("mode", ["full", "delta", "verify"])
+def test_required_fact_carrier_and_ledger_reach_auditor(mode):
+    plan = {"required_facts": ["甲交出文书并指示乙把文书送出城"]}
+    shot = {"index": 1, "duration_sec": 5.0, "plan_refs": {"beats": [1], "lines": []},
+            "frame_prop_states": {"lf": [{"id": "文书", "holder": "乙"}]},
+            "frame_coverage": {"lf": {"coverage": "partial", "space_id": "room"}}}
+    settings = ({"audit_shot_indices": {1}} if mode == "delta" else
+                {"verify_only": True, "changed_shots": {1}} if mode == "verify" else {})
+    prompt = audit.build_audit_prompt("匿名原文", plan, {"shots": [shot]}, **settings)
+    assert plan["required_facts"][0] in prompt
+    for field in ("plan_refs", "frame_prop_states", "frame_coverage"):
+        assert json.dumps({field: shot[field]}, ensure_ascii=False)[1:-1] in prompt
+    if mode != "verify":
+        assert 'FACT_MISSING` + `severity="blocking"' in prompt
+        assert "不要**用会降级的 `ACTION_OMISSION`" in prompt
+        assert "不能用下一镜未提及道具来暗中完成交接" in prompt
 
 
 def test_prompt_version_covers_compact_field_scope(monkeypatch):

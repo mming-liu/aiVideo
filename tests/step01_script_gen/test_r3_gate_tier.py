@@ -149,6 +149,15 @@ def test_downgraded_entries_leave_blocking_view_and_enter_payload_diag(monkeypat
                   message="道具矛盾", shot_id="8", field_path="prompt",
                   evidence="斜插一枝步摇", repair_targets=[{"shot_id": "8", "field_path": "prompt"}],
                   repairable=True),
+            Issue(code="model_audit_ACTION_OMISSION", severity="visual_risk",
+                  message="省略可推知的赶路过程", shot_id="9", field_path="motion_desc",
+                  repair_targets=[{"shot_id": "9", "field_path": "motion_desc"}],
+                  repairable=True),
+            Issue(code="model_audit_FACT_MISSING", severity="visual_risk",
+                  message="锁定事实称要交付文书，但切走前没有可见或可听证据",
+                  shot_id="10", field_path="motion_desc",
+                  repair_targets=[{"shot_id": "10", "field_path": "motion_desc"}],
+                  repairable=True),
         ]
         res.usage = tm.TextGenerationResult(success=True, text="{}").usage
         return res
@@ -156,9 +165,9 @@ def test_downgraded_entries_leave_blocking_view_and_enter_payload_diag(monkeypat
     monkeypatch.setattr(au, "run_same_model_audit_with_status", fake_audit)
     payload = fa._run_final_semantic_audit({"shots": [], "characters": []}, "原文", {})
     assert payload["tier2_downgrades"] == {
-        "count": 2,
-        "codes": ["FF_RESULT_LEAK", "KF_STAGE_MISMATCH"],
+        "count": 3,
+        "codes": ["FF_RESULT_LEAK", "KF_STAGE_MISMATCH", "ACTION_OMISSION"],
     }
     blocking = {str(i.get("code")) for i in _audit_blocking_records(payload)}
-    assert blocking == {"model_audit_PROP_CONTINUITY"}
+    assert blocking == {"model_audit_PROP_CONTINUITY", "model_audit_FACT_MISSING"}
     assert [i["severity"] for i in payload["issues"] if "FF_RESULT_LEAK" in i["code"]][0] == "advisory"

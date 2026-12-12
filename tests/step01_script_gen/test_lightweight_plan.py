@@ -130,6 +130,8 @@ def test_success_is_one_request_and_consumable(tmp_path):
     res = _gen(svc, tmp_path)
     assert res["executable"] is True, res["failure"]
     assert svc.schemas == ["lightweight_outline"]   # 无 delta、无计划层内容核验
+    assert "不能只引用同场景的另一件事" in svc.prompts[0]
+    assert "不能只留在事件摘要里" in svc.prompts[0]
     plan = res["plan"]
     assert "plan_verification" not in plan
     assert plan["lightweight_plan"]["content_verification"] == "not_run"
