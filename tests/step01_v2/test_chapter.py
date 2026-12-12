@@ -618,3 +618,131 @@ def test_director_time_enum_and_offscreen_contract_keep_dialogue_separate():
     ir["shots"][2]["visual"]["time_of_day"] = "雨后白天"
     with pytest.raises(SpatialIrError, match="Expected one of day"):
         compile_chapter(ir, plan)
+
+def test_millisecond_end_survives_both_timeline_and_speech_gate():
+    from step01_script_gen.timecode import write_timeline_from_durations
+
+    ir, plan = _director2()
+    shot = ir["shots"][0]
+    shot["duration_ms"] = shot["segments"][-1]["end_ms"] = shot["speech"][0]["end_ms"] = 6034
+    compiled = compile_chapter(ir, plan)
+    write_timeline_from_durations(compiled)
+    assert compiled["shots"][0]["duration_sec"] == compiled["shots"][0]["speech"]["windows"][0]["end_sec"] == 6.034
+    assert compiled["timeline"][1]["start"] == 6.034
+    assert not speech.gate_problems(compiled, plan=plan)[1]
+    shot["speech"][0]["end_ms"] = 6035
+    with pytest.raises(SpatialIrError) as caught:
+        compile_chapter(ir, plan)
+    assert caught.value.code == "INVALID_TIME"
+    assert caught.value.path == "shots[0].speech[0].end_ms"
+
+
+def test_compile_local_repair_splits_earlier_event_without_rewriting_it():
+    from step01_v2.authoring import compile_with_local_repair
+
+    ir, plan = _director2()
+    frames = ir["shots"][0]["frames"]
+    earlier = {"op": "set_prop", "prop_id": "folder", "to": {"state":"held","actor_id":"staff"},
+               "basis": "接住文件夹"}
+    later = {"op": "set_prop", "prop_id": "folder",
+             "to": {"state":"placed","location":{"space_id":"hall","region_id":"counter"}}, "basis":"放在柜台"}
+    frames["last"]["events"] += [earlier, later]
+    with pytest.raises(SpatialIrError, match="one change"):
+        compile_chapter(ir, plan)
+
+    calls = []
+
+    def suggest(packet):
+        calls.append(packet)
+        assert packet["earlier_event"] == earlier
+        assert packet["later_event"] == later
+        return {"path": packet["error"]["path"],
+                "sample":{"segment_index":0,"position":"late",
+                          "framing":{"space_id":"hall","coverage":"full"},"visual_note":"手持文件夹。"}}
+
+    script, repaired = compile_with_local_repair(ir, plan, suggest, limit=1)
+    assert len(calls) == 1
+    assert len(ir["shots"][0]["frames"]["samples"]) == 2
+    assert repaired["shots"][0]["frames"]["samples"][1]["events"] == [earlier]
+    assert repaired["shots"][0]["frames"]["last"]["events"][-1] == later
+    assert script["shots"][0]["frame_prop_states"]["lf"][0]["state"] == "placed"
+
+
+def test_terminal_repair_rejects_derived_fields_and_unrelated_temporal_changes():
+    from step01_v2.repair import DirectorRepair
+
+    ir, plan = _director2()
+    issue = {"shot_id":"1","code":"PROP_CONTINUITY","repair_targets":[{"shot_id":"1","field_path":"ff_desc"}]}
+    for path in ("shots[0].frame_prop_states.ff", "shots[0].duration_ms", "shots[1].frames.first.visual_note"):
+        repair = DirectorRepair(ir, plan, request_compile_patch=None,
+                                request_audit_patch=lambda _: {"operations":[{"path":path,"value":"changed"}]})
+        initial = repair.compile_initial()
+        assert repair.repair_audit_candidate(initial, [issue], round_no=1) is None
+        assert repair.source_for(initial) == ir
+        assert repair.audit_calls == 1
+
+
+def test_real_opt_in_commit_reaudits_only_changed_scope_and_binds_repaired_source(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    ir, plan = _director2()
+    frames = ir["shots"][0]["frames"]
+    for frame in (frames["first"], *frames["samples"], frames["last"]):
+        frame["framing"] = {"space_id": "hall", "coverage": "full"}
+    ir["shots"][0]["visual"]["prompt"] += " 技术员丙在画外。"
+    (tmp_path / "trial.json").write_text(json.dumps([ir, plan], ensure_ascii=False), encoding="utf-8")
+    env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
+               OUTPUT_BASE=str(tmp_path / "output"), BOOK_NAME=ir["identity"]["book_name"],
+               NOVEL_NAME="isolated_phase2_repair", BOOK_INDEX="1", NOVEL_CHAPTER="1",
+               HOOK_ENABLED="0", STEP01_AUDIT_ONLY="0", EPISODE_SPLIT_ENABLED="0",
+               DURATION_MIN_SEC="12", DURATION_TARGET_MIN_SEC="15",
+               DURATION_TARGET_MAX_SEC="22", DURATION_MAX_SEC="30",
+               STEP01_LOG_PATH=str(tmp_path / "step01.log"), FORCE_REGEN="1")
+    proc = subprocess.run([sys.executable, "-B", "-c", _REPAIR_CHILD], cwd=tmp_path,
+                          env=env, capture_output=True, text=True, encoding="utf-8", timeout=90)
+    assert proc.returncode == 0, proc.stdout[-4500:] + proc.stderr[-5000:]
+
+
+_REPAIR_CHILD = """
+import json
+import socket
+from pathlib import Path
+from unittest.mock import patch
+from step01_script_gen import audit, main
+from step01_script_gen.orchestrator import runtime as rt
+from step01_v2.repair import DirectorRepair
+from step01_v2.handoff import build_bound_handoff
+
+ir, plan = json.loads(Path("trial.json").read_text(encoding="utf-8"))
+directory = Path(rt.CHAPTER_DIR).resolve()
+assert directory.is_relative_to((Path.cwd() / "output").resolve())
+directory.mkdir(parents=True, exist_ok=True)
+calls = []
+
+def offline(*args, **kwargs):
+    raise AssertionError("Network forbidden")
+
+def audit_stub(novel, plan, script, **kw):
+    calls.append((bool(kw.get("verify_only")), kw.get("changed_shots")))
+    return audit.AuditResult("ok", [], "")
+
+def response(packet):
+    assert packet["allowed_updates"] == ["shots[0].visual.prompt"], packet
+    return {"operations": [{"path": "shots[0].visual.prompt",
+                            "value": "[中景] 前厅的值班员面对柜台，窗边能看到门框。"}]}
+
+repair = DirectorRepair(ir, plan, request_compile_patch=offline, request_audit_patch=response, audit_limit=1)
+candidate = repair.compile_initial()
+with patch.object(socket.socket, "connect", offline), patch.object(audit, "run_same_model_audit_with_status", audit_stub):
+    saved, result = main._commit_step01_outputs(
+        candidate, '值班员甲问：“封条还在吗？”技术员丙答：“在。”',
+        plan=plan, bind_identity=True, prior_handoff_revision="", director_repair=repair)
+assert result["status"] == "COMMITTED", (result["detail"], result.get("blocking"))
+assert calls == [(False, None), (True, {"1"})], calls
+assert result["audit_repair_rounds"] == repair.audit_calls == 1
+assert repair.source_for(saved)["shots"][0]["visual"]["prompt"] != ir["shots"][0]["visual"]["prompt"]
+assert result["revision"] == build_bound_handoff(repair.source_for(saved), plan, directory)["source_binding"]["script_revision"]
+"""

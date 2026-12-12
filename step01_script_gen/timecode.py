@@ -712,6 +712,8 @@ def write_timeline_from_durations(script: dict) -> None:
     }
     timeline: list[dict] = []
     current = 0.0
+    # Director IR is authored on a millisecond clock; preserve it on every rewrite.
+    digits = 3 if script.get('step01_v2_source_sha256') else 2
 
     if hook:
         try:
@@ -719,7 +721,7 @@ def write_timeline_from_durations(script: dict) -> None:
         except (TypeError, ValueError):
             hook_duration = 0.0
         if hook_duration > 0:
-            hook_duration = round(hook_duration, 2)
+            hook_duration = round(hook_duration, digits)
             hook["duration"] = hook_duration
             hook["duration_sec"] = hook_duration
             hook["timecode"] = {"start": 0.0, "end": hook_duration}
@@ -745,18 +747,18 @@ def write_timeline_from_durations(script: dict) -> None:
             duration = 0.0
         if duration <= 0:
             raise ValueError(f"shot {idx} has invalid duration_sec={duration!r}")
-        duration = round(duration, 2)
+        duration = round(duration, digits)
         shot["duration"] = duration
         shot["duration_sec"] = duration
         shot["timecode"] = {
-            "start": round(current, 2),
-            "end": round(current + duration, 2),
+            "start": round(current, digits),
+            "end": round(current + duration, digits),
         }
         entry = dict(old_timeline.get(idx) or {})
         entry.update({
             "index": idx,
-            "start": round(current, 2),
-            "end": round(current + duration, 2),
+            "start": round(current, digits),
+            "end": round(current + duration, digits),
             "duration": duration,
             "effective_duration": duration,
         })
@@ -768,8 +770,8 @@ def write_timeline_from_durations(script: dict) -> None:
         current += duration
 
     script["timeline"] = timeline
-    script["total_duration"] = round(current, 2)
-    script["total_effective_duration"] = round(current, 2)
+    script["total_duration"] = round(current, digits)
+    script["total_effective_duration"] = round(current, digits)
 
 
 def timeline_consistency_errors(script: dict) -> list[str]:

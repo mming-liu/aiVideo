@@ -1,0 +1,231 @@
+"""Opt-in scoped repair: Authoring IR remains the only writable source."""
+from __future__ import annotations
+
+import re
+from copy import deepcopy
+
+from shared.plan_cache import plan_digest
+
+from .authoring import compile_with_local_repair
+from .chapter import compile_chapter
+from .compiler import DIRECTOR_SCHEMA, SpatialIrError
+
+AUDIT_REPAIR_PROMPT = """你修复已经通过编译、但被终审阻断的 Authoring IR。修复真实矛盾而非把句子删掉；保留原文因果、时间线和全部台词。
+仅输出 {"operations":[{"path":"白名单中的 exact_path","value":替换值}]}；若无证据或可执行范围，输出 {"abstain":true}。
+只修改 allowed_updates 明列的路径。仅对 allow_samples_insert 明列的路径可改用 {"path":"...frames.samples","insert":整数下标,"value":新的一帧}。
+不写完整剧本或派生字段。不得修改角色、资产、声音、节拍、时长、事件顺序之外的事实。人物移动的画面与真实位置一致；说话者若确在画外，画面不出现其名字，台词保留。
+每一帧中同一实体只能有一个终态。需要中间状态时使用真实可见的段内采样，保留所有必要的交接，不挪用台词时间。"""
+
+_PATH = re.compile(r"(?:[A-Za-z_]\w*)(?:\.[A-Za-z_]\w*|\[\d{1,5}\])*")
+_TOKEN = re.compile(r"[A-Za-z_]\w*|\d+")
+_STATE_FIELDS = {"frame_prop_states", "director_prop_availability", "director_state_delta",
+                 "frame_layouts", "frame_coverage", "frame_assets", "spatial_transitions"}
+
+
+def _parts(path):
+    if not isinstance(path, str) or len(path) > 150 or not _PATH.fullmatch(path):
+        return ()
+    return tuple(int(p) if p.isdecimal() else p for p in _TOKEN.findall(path))
+
+
+def _get(obj, parts):
+    for key in parts:
+        obj = obj[key]
+    return obj
+
+
+def _path(parts):
+    return "".join(f"[{x}]" if isinstance(x, int) else ("." if i else "") + x
+                   for i, x in enumerate(parts))
+
+
+def _shot_id(value):
+    match = re.fullmatch(r"(?:shot_?)?([1-9]\d{0,3})", str(value), flags=re.IGNORECASE)
+    return int(match[1]) if match else 0
+
+
+def _frames(shot):
+    frames = shot["frames"]
+    return {"ff": ("first",), "lf": ("last",),
+            **{f"kf{i}": ("samples", i) for i, _ in enumerate(frames.get("samples", ()))} }
+
+
+def _allowed(source, projected, blockers):
+    """Map named, existing derived leaves to a limited set of authoritative fields."""
+    allowed = set()
+    insert = set()
+    scopes = []
+    for issue in blockers:
+        if not isinstance(issue, dict) or issue.get("repairable") is False:
+            continue
+        mapped_issue = False
+        for target in issue.get("repair_targets") or []:
+            if not isinstance(target, dict):
+                continue
+            shot_id = _shot_id(target.get("shot_id"))
+            if not 0 < shot_id <= min(len(source["shots"]), len(projected["shots"])):
+                continue
+            raw = source["shots"][shot_id - 1]
+            derived = projected["shots"][shot_id - 1]
+            if derived.get("index") != shot_id:
+                continue
+            key = _parts(target.get("field_path"))
+            if not key:
+                continue
+            try:
+                _get(derived, key)
+            except (KeyError, TypeError, IndexError):
+                continue
+            root = key[0]
+            prefix = ("shots", shot_id - 1)
+            frames = _frames(raw)
+            touches = set()
+            if root in {"ff_desc", "lf_desc"}:
+                touches.add((*prefix, "frames", "first" if root == "ff_desc" else "last", "visual_note"))
+            elif root == "prompt":
+                touches.add((*prefix, "visual", "prompt"))
+            elif root in {"motion_desc", "motion_segments"}:
+                indexes = [key[1]] if len(key) > 1 and type(key[1]) is int else range(len(raw["segments"]))
+                touches.update((*prefix, "segments", i, "motion") for i in indexes if i < len(raw["segments"]))
+                # Motion suggesting an already audited state change may require
+                # a matching event, but cannot change shot time or another shot.
+                if str(issue.get("code", "")).upper().endswith(("PROP_CONTINUITY", "FACT_MISSING")):
+                    touches.update((*prefix, "frames", *f, "events") for f in frames.values())
+                    insert.add((*prefix, "frames", "samples"))
+            elif root in _STATE_FIELDS:
+                frame = None
+                if len(key) > 1 and key[1] in ("ff", "lf"):
+                    frame = key[1]
+                elif len(key) > 2 and key[1] == "kfs" and isinstance(key[2], int):
+                    frame = f"kf{key[2]}"
+                elif root in {"director_prop_availability", "director_state_delta"}:
+                    row_path = key[:2] if root == "director_prop_availability" else key[:3]
+                    try:
+                        row = _get(derived, row_path)
+                        frame = row.get("frame") if isinstance(row, dict) else None
+                    except (KeyError, TypeError, IndexError):
+                        pass
+                affected = [frames[frame]] if frame in frames else list(frames.values())
+                fields = ("events", "framing", "visual_note") if root in {"frame_layouts", "frame_coverage"} else ("events",)
+                touches.update((*prefix, "frames", *f, leaf) for f in affected for leaf in fields)
+                insert.add((*prefix, "frames", "samples"))
+            elif root == "keyframes" and len(key) >= 2 and isinstance(key[1], int) and f"kf{key[1]}" in frames:
+                touches.add((*prefix, "frames", *frames[f"kf{key[1]}"], "visual_note"))
+            if touches:
+                mapped_issue = True
+                allowed.update(touches)
+        if mapped_issue:
+            scopes.append(deepcopy(issue))
+    return allowed, insert, scopes
+
+
+def _apply(source, response, allowed, insert):
+    if not isinstance(response, dict) or response.keys() != {"operations"}:
+        raise ValueError("Expected only operations")
+    ops = response["operations"]
+    if not isinstance(ops, list) or not 1 <= len(ops) <= 32:
+        raise ValueError("Expected between 1 and 32 exact operations")
+    current = deepcopy(source)
+    seen = set()
+    additions = []
+    for op in ops:
+        if not isinstance(op, dict):
+            raise ValueError("Operation must be an object")
+        where = _parts(op.get("path"))
+        if where in seen:
+            raise ValueError("Duplicate repair target")
+        seen.add(where)
+        if op.keys() == {"path", "value"} and where in allowed:
+            _get(current, where[:-1])[where[-1]] = deepcopy(op["value"])
+        elif op.keys() == {"path", "insert", "value"} and where in insert:
+            additions.append((where, op["insert"], op["value"]))
+        else:
+            raise ValueError("Operation is outside the exact IR allowlist")
+    # Apply insertions after edits so an insertion cannot redirect a subsequent
+    # path to a different sample. A new sample is fully checked by recompilation.
+    for where, index, sample in additions:
+        samples = _get(current, where[:-1]).setdefault(where[-1], [])
+        if type(index) is not int or not 0 <= index <= len(samples):
+            raise ValueError("Invalid sample insertion index")
+        samples.insert(index, deepcopy(sample))
+    if current == source:
+        raise ValueError("No IR changes")
+    return current
+
+
+class DirectorRepair:
+    """Adapter for the existing commit/audit loop; no model or file API inside."""
+
+    def __init__(self, source, plan, *, request_compile_patch, request_audit_patch,
+                 compile_limit=2, audit_limit=2, record=None):
+        if source.get("schema") != DIRECTOR_SCHEMA or type(audit_limit) is not int or not 0 <= audit_limit <= 2:
+            raise ValueError("Director repair requires IR/2 and a maximum of two audit repair rounds")
+        self._initial = deepcopy(source)
+        self._plan = deepcopy(plan)
+        self._request_compile = request_compile_patch
+        self._request_audit = request_audit_patch
+        self._record = record or (lambda *_: None)
+        self._compile_limit = compile_limit
+        self.audit_limit = audit_limit
+        self._sources = {}
+        self.audit_calls = 0
+        self.last_rejection = ""
+
+    def _register(self, candidate, source):
+        digest = plan_digest(source)
+        if candidate.get("step01_v2_source_sha256") != digest:
+            raise ValueError("Projection is not bound to the proposed IR")
+        self._record("compiled_source", {"ir_sha256": digest, "source": deepcopy(source)})
+        self._sources[digest] = deepcopy(source)
+        return candidate
+
+    def compile_initial(self):
+        candidate, source = compile_with_local_repair(
+            self._initial, self._plan, self._request_compile, limit=self._compile_limit)
+        return self._register(candidate, source)
+
+    def source_for(self, candidate):
+        digest = candidate.get("step01_v2_source_sha256")
+        if digest not in self._sources:
+            raise ValueError("No verified Authoring IR for this candidate revision")
+        return deepcopy(self._sources[digest])
+
+    def repair_audit_candidate(self, candidate, blocking, *, round_no):
+        original = self.source_for(candidate)
+        if self.audit_calls >= self.audit_limit:
+            self.last_rejection = "audit_repair_cap"
+            return None
+        allowed, insert, scopes = _allowed(original, candidate, blocking)
+        if not allowed:
+            self.last_rejection = "no_executable_audit_targets"
+            return None
+        shots = sorted({p[1] for p in allowed})
+        packet = {"round": round_no, "blocking": scopes,
+                  "allowed_updates": sorted(map(_path, allowed)),
+                  "allow_samples_insert": sorted(map(_path, insert)),
+                  "target_shots": {f"shots[{i}]": original["shots"][i] for i in shots},
+                  "unchanged_context": {f"shots[{j}]": original["shots"][j]
+                                        for i in shots for j in (i - 1, i + 1)
+                                        if 0 <= j < len(original["shots"]) and j not in shots},
+                  "read_only_frame_evidence": {
+                      str(i + 1): {k: projected for k, projected in candidate["shots"][i].items()
+                                   if k in _STATE_FIELDS}
+                      for i in shots},
+                  "spaces": original["spaces"], "actors": original["actors"], "props": original["props"]}
+        self.audit_calls += 1
+        response = self._request_audit(deepcopy(packet))
+        if response == {"abstain": True}:
+            self.last_rejection = "model_abstained"
+            return None
+        try:
+            updated = _apply(original, response, allowed, insert)
+            compiled = compile_chapter(updated, self._plan)
+            from step01_script_gen.constraints.world_state import replay_world_state
+
+            if replay_world_state(compiled)["findings"]:
+                raise ValueError("Proposal does not pass deterministic world replay")
+            return self._register(compiled, updated)
+        except (SpatialIrError, ValueError, TypeError, IndexError, KeyError) as exc:
+            self.last_rejection = str(exc)
+            self._record("rejected_patch", {"reason": self.last_rejection})
+            return None

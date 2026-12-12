@@ -9,7 +9,7 @@ from shared.plan_cache import plan_digest
 from step01_script_gen.timecode import _estimate_duration
 
 from .chapter import _locked_voices, compile_chapter
-from .compiler import DIRECTOR_SCHEMA, SpatialIrError
+from .compiler import DIRECTOR_SCHEMA, SpatialIrError, _segment_sample, _segments
 
 AUTHOR_PROMPT = """你为同一条通用中文短视频流水线编写导演 IR。只输出一个 JSON 对象，不用围栏。
 按原文和冻结的节拍、必要事实和声音表编完整章，不改台词、不改因果；内部注释不是观众证据。
@@ -64,6 +64,12 @@ REPAIR_PROMPT = """你只修一个导演 IR 的局部引用错误。只输出 {"
 禁止改剧本内容、说话者、时间、切镜和世界事件；禁止输出整稿或额外字段。"""
 
 
+SPLIT_EVENT_PROMPT = """你修复一个导演 IR 的重复终态错误。诊断中的尾帧同一实体有两次先后变化。
+只输出 {"path":"诊断原路径","sample":{"segment_index":0,"position":"late","framing":{},"visual_note":"对应先发生状态的真实可见画面"}}。
+编译器会把原始第一条事件原样移入这个样本，第二条仍在尾帧。不得重写事件、台词、编号，不能把晚发生的动作搬进前段。
+framing 从该镜真实空间选择，结构与现有帧相同。若没有证据或空间，输出 {"abstain":true}。"""
+
+
 def authoring_voice_index(plan):
     """Expose the same full-span time estimate used by the compiler's speech gate."""
     voices = _locked_voices({"plan_sha256": plan_digest(plan)}, plan)
@@ -83,8 +89,46 @@ def _voice_target(source, exc):
                  and isinstance(window.get("voice_ref"), str)), None)
 
 
+def _tail_event_conflict(source, exc):
+    if exc.code != "CONFLICTING_EVENTS" or source.get("schema") != DIRECTOR_SCHEMA:
+        return None
+    for i, shot in enumerate(source["shots"]):
+        events = shot["frames"]["last"]["events"]
+        for j, event in enumerate(events):
+            if exc.path != f"shots[{i}].frames.last.events[{j}]":
+                continue
+            field = "actor_id" if event["op"] == "move" else "prop_id"
+            pairs = [k for k, e in enumerate(events[:j])
+                     if e.get("op") == event["op"] and e.get(field) == event[field]]
+            if len(pairs) == 1:
+                return i, pairs[0], j
+    return None
+
+
+def _split_tail_event(source, target, exc, request_patch):
+    i, first, last = target
+    shot = source["shots"][i]
+    frames = shot["frames"]
+    events = frames["last"]["events"]
+    packet = {"error": exc.as_dict(), "shot": shot,
+              "earlier_event": events[first], "later_event": events[last]}
+    edit = request_patch(deepcopy(packet))
+    if edit == {"abstain": True}:
+        raise exc
+    if (not isinstance(edit, dict) or edit.keys() != {"path", "sample"} or edit["path"] != exc.path
+            or not isinstance(edit["sample"], dict)
+            or edit["sample"].keys() != {"segment_index", "position", "framing", "visual_note"}):
+        raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path,
+                             "Only a new sample for the earlier event is allowed") from exc
+    sample = {**deepcopy(edit["sample"]), "events": [events.pop(first)]}
+    where = f"shots[{i}]"
+    segments = _segments(shot, where)
+    samples = [*frames.get("samples", ()), sample]
+    frames["samples"] = sorted(samples, key=lambda item: _segment_sample(item, segments, where + ".frames.samples"))
+
+
 def compile_with_local_repair(source, plan, request_patch, *, limit=2):
-    """Only replace a rejected voice ID; recompile globally before accepting anything.
+    """Repair a rejected voice ID or split an exact tail collision; always recompile.
 
     The injected callback receives a JSON-safe packet. No provider, file or
     default-entry side effects. The original IR and frozen plan stay unchanged.
@@ -97,8 +141,14 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2):
         try:
             return compile_chapter(current, plan), current
         except SpatialIrError as exc:
+            if exc.path in seen or attempt >= limit:
+                raise
+            if conflict := _tail_event_conflict(current, exc):
+                _split_tail_event(current, conflict, exc, request_patch)
+                seen.add(exc.path)
+                continue
             target = _voice_target(current, exc)
-            if target is None or exc.path in seen or attempt >= limit:
+            if target is None:
                 raise
             i, j = target
             shot = current["shots"][i]

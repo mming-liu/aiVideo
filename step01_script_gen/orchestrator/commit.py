@@ -533,7 +533,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                            source_aliases: "dict | None" = None,
                            bind_identity: bool = False,
                            prior_handoff_revision: "str | None" = None,
-                           require_world_state: bool = False) -> tuple:
+                           require_world_state: bool = False,
+                           director_repair=None) -> tuple:
     """**唯一最终提交点**：三条入口（正常 / 缓存 / BEST-GUARD）都只走这里.
 
     `source_revision` / `source_aliases`：BEST-GUARD 选中的**历史快照自身**的
@@ -563,6 +564,10 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     # 一次 finalize 失败就会把被保护基线换成「改了一半」的版本。返回值是副本，
     # 调用方必须使用返回值（三条入口本来就只看返回值）。
     script = copy.deepcopy(script)
+    repair_limit = _msc.STEP01_AUDIT_REPAIR_MAX_ROUNDS
+    if director_repair is not None:
+        director_repair.source_for(script)
+        repair_limit = min(repair_limit, director_repair.audit_limit)
 
     run_id = _mrt._step01_run_id()
     summary: dict = {"status": "BLOCK", "run_id": run_id, "audit_repair_rounds": 0,
@@ -888,7 +893,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     # T2（2026-11-18）：strict 预审门的「healed」修复稿由**调用方显式决定**是否
     # 消费。这里只允许每轮提交消费一次，避免自愈→送审→又自愈的循环。
     _pre_audit_heal_used = False
-    for _attempt in range(0 if _dlg_skip_audit else _msc.STEP01_AUDIT_REPAIR_MAX_ROUNDS + 1):
+    for _attempt in range(0 if _dlg_skip_audit else repair_limit + 1):
         quality = _msc._build_step01_quality_gate(script, novel_text)
         _mrt._timing_mark("commit_quality", status=quality.get("status"))
         _q_blocking = _mfa._quality_blocking_records(quality)
@@ -1195,7 +1200,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 % len(_flaky_recs))
         if _g1_unclosed:
             # R03 修正：G1 未闭合必须加入 blocking，有其余可修项时不掐死中间轮；终局轮或无其余可修项时判 G1 BLOCK
-            is_final_round = (_attempt >= _msc.STEP01_AUDIT_REPAIR_MAX_ROUNDS)
+            is_final_round = (_attempt >= repair_limit)
             has_other_repairable = bool(_mfa._audit_blocking_records(audit) or _q_blocking)
             for _pi in _g1_unclosed:
                 blocking.append(_g1_unclosed_record(_pi))
@@ -1270,11 +1275,11 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         # 只有"确定性检查由报出转为干净"才算有依据关闭。
         _prev_det_families = _mrc.det_identities_for_g1(_q_blocking, quality)
         _prev_det_checked = not bool(quality.get("checker_failed"))
-        if _attempt >= _msc.STEP01_AUDIT_REPAIR_MAX_ROUNDS:
+        if _attempt >= repair_limit:
             summary["detail"] = (
                 "达到 %d 个修复轮上限后仍有 %d 条 blocking"
                 "（审计 %d + 确定性质量门 %d）"
-                % (_msc.STEP01_AUDIT_REPAIR_MAX_ROUNDS, len(blocking),
+                % (repair_limit, len(blocking),
                    len(_mfa._audit_blocking_records(audit)), len(_q_blocking))
             )
             break
@@ -1387,23 +1392,30 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     % [(i.code, i.shot_id) for i in _g1_inject[:4]])
                 _repair_audit_issues = _repair_audit_issues + _g1_inject
         with _mrt._timing_span("repair_sec", phase="repair"):
-            repaired = _mrr._repair_shot_warnings(
-                script, novel_text,
-                bank=(hook_ctx or {}).get("bank"),
-                objects_bank=(hook_ctx or {}).get("objects_bank"),
-                model=audit_model,
-                audit_issues=_repair_audit_issues,
-                max_rounds=1,          # §1.1：提交点每一轮只发一次修复调用
-                repair_diag=_repair_diag,
-                block_reasons=_repair_block_reasons,
-                retry_state=_retry_state,
-                audit_attempted=_audit_attempted,
-                defer_targets=_deferred_targets,
-                effect_state=_effect_state,
-                # §14 P2 窄协议：审计产出的「称谓 → 已在场人物」显式关系。
-                # 修复端**只**用它裁决「这条删除该不该保留」；缺它 = 未声明 ⇒ 不猜。
-                audit_relations=_mfa._audit_payload_to_relations(audit),
-            )
+            if director_repair is not None:
+                repaired = director_repair.repair_audit_candidate(script, blocking, round_no=_attempt + 1)
+                if repaired is None:
+                    repaired = script
+                    _repair_diag.append({"kind": "patch_unusable",
+                                         "reason": director_repair.last_rejection})
+            else:
+                repaired = _mrr._repair_shot_warnings(
+                    script, novel_text,
+                    bank=(hook_ctx or {}).get("bank"),
+                    objects_bank=(hook_ctx or {}).get("objects_bank"),
+                    model=audit_model,
+                    audit_issues=_repair_audit_issues,
+                    max_rounds=1,          # §1.1：提交点每一轮只发一次修复调用
+                    repair_diag=_repair_diag,
+                    block_reasons=_repair_block_reasons,
+                    retry_state=_retry_state,
+                    audit_attempted=_audit_attempted,
+                    defer_targets=_deferred_targets,
+                    effect_state=_effect_state,
+                    # §14 P2 窄协议：审计产出的「称谓 → 已在场人物」显式关系。
+                    # 修复端**只**用它裁决「这条删除该不该保留」；缺它 = 未声明 ⇒ 不猜。
+                    audit_relations=_mfa._audit_payload_to_relations(audit),
+                )
         # v6.119：修复事务诊断立刻落台账（不等提交结果）——BLOCK 路径正是最需要它
         # 的时候，而 BLOCK 时后续代码可能直接 break/return。
         _mfa._record_repair_diag(run_id=run_id, attempt=_attempt + 1,
@@ -1446,7 +1458,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             _grant = (bool(_retry_state.get("correction_granted"))
                       or _legacy_pending)
             if (_grant and not _retry_state.get("terminal")
-                    and _attempt + 1 < _msc.STEP01_AUDIT_REPAIR_MAX_ROUNDS):
+                    and _attempt + 1 < repair_limit):
                 _mrt._logger.warn(
                     "[COMMIT] 修复轮带结构化反馈重试待跑"
                     "（codes=%s，剔除 %s，revision=%s）→ 下一轮继续"
@@ -1502,7 +1514,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                             _outside_exists = True
                             break
                 if (_grp_members and _outside_exists
-                        and _attempt + 1 < _msc.STEP01_AUDIT_REPAIR_MAX_ROUNDS):
+                        and _attempt + 1 < repair_limit):
                     _deferred_targets |= _grp_members
                     _mrt._logger.warn(
                         "[COMMIT] 联动组 %s 本轮零解决（reason=%s）→ 整组暂缓"
