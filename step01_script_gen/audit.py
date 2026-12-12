@@ -206,8 +206,9 @@ _DIRECTOR_STATE_RULE = (
     "有 director_state_delta 时，逐镜把 ff_desc、motion_desc、keyframes、lf_desc 和该状态变化清单并列核对。"
     "status=unchanged 明确表示账本无状态变化，不代表文案没有动作。"
     "已完成的必要位移、持有转移、放置等若只写在文案中但账本无对应事件，"
-    "结合前后帧、原文和账本定位冲突并判 blocking（用现有 STATE_CHAIN_CONFLICT 或 PROP_CONTINUITY）。"
-    "指出实体、发生帧和实际观测结果；修复对象应是源 IR 对应帧事件，不得覆写派生摘要来掩盖矛盾。"
+    "结合前后帧、原文和账本核证：道具归属或去向冲突用 PROP_CONTINUITY；画面必需的主体与布局不相容用 SUBJECT_MISSING_FROM_LAYOUT；"
+    "无法兑现必要因果或行动结果用 FACT_MISSING。只在证据成立时给 severity=blocking，次要走位问题仍是提示。"
+    "指出实体、发生帧及送审中的证据字段；修复建议指向源 IR 帧事件，不得覆写派生摘要来掩盖矛盾。"
     "不要把未完成意图、合法画外、只改姿态、机位切换或闪回独立初态当成必有状态变化；"
     "列表是支撑合同比较，不是观众已经看见或听见的证据。"
 )

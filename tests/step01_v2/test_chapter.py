@@ -496,8 +496,8 @@ def test_director_requires_a_frame_event_array_even_for_static_observations():
 
 def test_director_state_delta_uses_before_during_after_and_is_bound_to_the_audit():
     from shared.quality_gate import compute_script_revision
-    from step01_script_gen.audit import _compact_script, build_audit_prompt
-    from step01_script_gen.orchestrator.final_audit import _shot_semantic_digest
+    from step01_script_gen.audit import _DIRECTOR_STATE_RULE, _compact_script, build_audit_prompt
+    from step01_script_gen.orchestrator.final_audit import _TIER1_BLOCKING_CODES, _shot_semantic_digest
 
     ir, plan = _director2()
     script = compile_chapter(ir, plan)
@@ -511,6 +511,9 @@ def test_director_state_delta_uses_before_during_after_and_is_bound_to_the_audit
         request = build_audit_prompt("样例原文", plan, script, **flags)
         assert "账本无状态变化" in request
         assert '"director_state_delta"' in request
+    codes = {"PROP_CONTINUITY", "SUBJECT_MISSING_FROM_LAYOUT", "FACT_MISSING"}
+    assert codes <= _TIER1_BLOCKING_CODES and all(code in _DIRECTOR_STATE_RULE for code in codes)
+    assert "STATE_CHAIN_CONFLICT" not in _DIRECTOR_STATE_RULE
     changed = copy.deepcopy(script)
     changed["shots"][1]["director_state_delta"] = {"status": "unchanged", "changes": []}
     assert compute_script_revision(script) != compute_script_revision(changed)
