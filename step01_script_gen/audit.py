@@ -142,6 +142,19 @@ AUDIT_SCHEMA = {
 }
 
 
+# JSON-object transports do not receive AUDIT_SCHEMA. Put a copyable shape
+# after the evidence and rules, without replacing the fail-closed parser.
+_AUDIT_OUTPUT_CONTRACT_TAIL = (
+    '只返回一个 JSON 对象。示例只示格式，不复制内容；确无问题返回 {"issues":[]}。\n'
+    '每条问题写齐示例键；severity 只能是 blocking、warning、info 之一，'
+    '不得省略、为 null 或写到 impact。\n'
+    '{"issues":[{"severity":"blocking","code":"FACT_MISSING","shot_id":"1","frame_id":"lf",'
+    '"stage":"result","entity_id":"","field_path":"lf_desc","evidence":"证据片段",'
+    '"impact":"对观众的影响","minimal_fix":"最小修法",'
+    '"repair_targets":[{"shot_id":"1","field_path":"lf_desc"}]}]}'
+)
+
+
 _AUDIT_SYSTEM = """你是独立分镜审查员。不要证明脚本优秀，只找可验证的问题。
 **只输出 JSON**（严格遵守给定 schema：不要 markdown 报告、不要标题、不要项目符号列表、不要在 JSON 之外写任何说明）。
 先逐镜扫描全章，再统一输出问题，避免修复一处后才发现下一处。优先报告所有确定影响剧情或可执行性的 blocking，再报告 warning/info；总数最多 20 条，数量不足时舍弃 warning/info。每条 evidence/impact/minimal_fix 尽量控制在 80 字以内。每个问题必须给出镜头、字段、证据和最小修复建议。程序检查是最终权威。
@@ -254,12 +267,7 @@ def resolve_audit_channel() -> tuple:
 
 
 def audit_prompt_version() -> str:
-    """审计提示词版本 = hash(system prompt + 输出 schema)（v6.111，审核 P2-5）.
-
-    为什么必须显式记录：`_reusable_final_audit` 的复用条件只有
-    revision + 规则指纹 + scope，而规则指纹**不含本文件**——改了审计提示词或
-    输出契约，旧审计结论仍会被复用，等于拿旧规则的结论给新稿盖章。把版本写进
-    元数据并纳入复用判定，prompt 一变就自动失效。
+    """审计提示词版本独立标记送审提示和输出契约，供审计复用判定与诊断使用。
 
     只覆盖**提示词与输出契约**；调用参数（温度/超时/token 上限）用元数据里的
     显式字段记录，不混进版本哈希。
@@ -268,6 +276,7 @@ def audit_prompt_version() -> str:
     import json as _json
     blob = _json.dumps(
         {"system": _AUDIT_SYSTEM, "schema": AUDIT_SCHEMA,
+         "output_contract_tail": _AUDIT_OUTPUT_CONTRACT_TAIL,
          # v6.114（审核）：四条来源都要覆盖，否则「只改其中一条」时旧审计仍被复用：
          #   system prompt / 输出 schema / build_audit_prompt 的审查规则 / 送审字段范围
          "rules": _AUDIT_RULES_TEMPLATE, "compact_fields": list(_COMPACT_SHOT_FIELDS),
@@ -717,6 +726,8 @@ def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
 {context}
 
 {_repair_targets_rule_block()}
+
+{_AUDIT_OUTPUT_CONTRACT_TAIL}
 """
     # R2（2026-12-06）：`audit_shot_indices` 非空 = 增量终审——只给这些镜头的
     # 完整 JSON（默认 `None` = 全章，行为与旧版逐字一致）。
@@ -734,6 +745,8 @@ def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
 {context}
 
 {render_audit_rules(hook_present=isinstance(script.get("hook"), dict))}
+
+{_AUDIT_OUTPUT_CONTRACT_TAIL}
 """
 
 
