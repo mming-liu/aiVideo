@@ -151,6 +151,14 @@ def build_input_turn(picked: dict, shots_by_id: dict, bank, novel_text: str,
     return input_turn
 
 
+def build_inheritance_block(tasks: list) -> str:
+    """Shared instructions for the structured and fallback feedback transports."""
+    return (
+        "\n\nSTATE INHERITANCE ([persistent_state_dropped]): Restore the origin state at each listed frame field. "
+        "Do not edit the origin for this task.\n" + _json.dumps(tasks, ensure_ascii=False, separators=(",", ":"))
+    )
+
+
 def build_repair_turn(feedback_json: dict, top3_hint: str, retry_feedback: str,
                       effect_conflict_block: str, shots_by_id: dict, picked: dict,
                       allowed_by_target: dict | None = None,

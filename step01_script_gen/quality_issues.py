@@ -331,6 +331,7 @@ class Issue:
     repair_targets: "list | None" = None
     repairable: bool = False
     closure_condition: str | dict = ""
+    repair_group: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -346,6 +347,7 @@ class Issue:
             "repair_targets": self.repair_targets,
             "repairable": self.repairable,
             **({"closure_condition": self.closure_condition} if self.closure_condition else {}),
+            **({"repair_group": self.repair_group} if self.repair_group else {}),
         }
 
 
@@ -3204,6 +3206,8 @@ def _clear_persistent_from_text(text: str, active: dict[str, dict[str, tuple[str
 
 def _persistent_state_dropped_issues(script: dict) -> list[Issue]:
     """P0-2: 同场景跨镜持久伤情与嵌入式道具单调继承校验（镜中拔出时 ff 仍须保留）."""
+    from step01_script_gen.constraints.world_state import temporal_reset_transition
+
     shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
     if len(shots) < 2:
         return []
@@ -3212,7 +3216,10 @@ def _persistent_state_dropped_issues(script: dict) -> list[Issue]:
     active: dict[str, dict[str, tuple[str, object]]] = {}
     prev_shot: dict | None = None
 
+    lane_epoch = 0
     for s_idx, shot in enumerate(shots):
+        if temporal_reset_transition(shot.get("spatial_continuity")):
+            lane_epoch = s_idx
         shot_id = shot.get("index", s_idx + 1)
         if prev_shot is not None:
             prev_scene = str(prev_shot.get("scene") or "").strip()
@@ -3266,6 +3273,8 @@ def _persistent_state_dropped_issues(script: dict) -> list[Issue]:
                                 {"shot_id": str(shot_id), "field_path": f"frame_layouts.{frame_id}[{idx}].states"},
                             ],
                             repairable=True,
+                            repair_group={"origin_shot": str(orig_sid), "kind": family, "state": orig_tok,
+                                          "lane_epoch": lane_epoch},
                         ))
 
         # 登记本镜 lf 新获得的持久状态/嵌入式道具

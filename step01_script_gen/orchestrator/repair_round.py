@@ -21,6 +21,7 @@ from step01_script_gen.orchestrator import repair_accept as _mrc
 from step01_script_gen.orchestrator import finalize as _mfz
 from step01_script_gen.orchestrator import repair_targets as _mtg
 from step01_script_gen.orchestrator import repair_prompt as _mrp
+from step01_script_gen.orchestrator import repair_feedback as _mrf
 # </split:generated>
 
 
@@ -177,29 +178,7 @@ def _repair_shot_warnings(
             for i in (audit_issues or ())
         ]
 
-        shot_items: dict[str, list[str]] = {}
-        shots_raw = (per_shot_dict.get("shots") or {})
-        for rec in per_shot_dict.get("issues") or []:
-            if not isinstance(rec, dict):
-                continue
-            sev = str(rec.get("severity") or "").strip()
-            if sev not in ("hard", "visual_risk", "blocking", "warning", "warn"):
-                continue
-            tid = _target_id_of(rec.get("shot_id"))
-            if tid not in shots_by_id:
-                continue
-            shot_items.setdefault(tid, []).append(
-                f"[{rec.get('code')}] {rec.get('message')}"
-            )
-        if isinstance(shots_raw, dict):
-            for raw_tid, msgs in shots_raw.items():
-                tid = _target_id_of(raw_tid) if raw_tid != "global" else "global"
-                if tid not in shots_by_id:
-                    continue
-                for msg in (msgs or ()):
-                    s_msg = str(msg or "").strip()
-                    if s_msg and s_msg not in shot_items.get(tid, ()):
-                        shot_items.setdefault(tid, []).append(s_msg)
+        shot_items = _mrf.deterministic_lines(per_shot_dict["issues"], per_shot_dict.get("shots"), shots_by_id)
 
         audit_by_shot: dict[str, list[dict]] = {}
         blocking_audit: list = []
@@ -310,8 +289,9 @@ def _repair_shot_warnings(
                 if w.startswith("[") and "]" in w:
                     label_total[w[1:w.find("]")]] += 1
 
+        rendered_warnings, inheritance = _mrf.group_state_inheritance(picked, per_shot_dict["issues"])
         parts = []
-        for tid, warns in picked.items():
+        for tid, warns in rendered_warnings.items():
             blk = _mrp.build_shot_block(tid, warns, shots_by_id, label_total)
             if blk:
                 parts.append(blk)
@@ -319,7 +299,7 @@ def _repair_shot_warnings(
         feedback_json = {
             "shots": {
                 tid: {
-                    "warnings": picked[tid],
+                    "warnings": rendered_warnings[tid],
                     "audit_issues": audit_by_shot.get(tid, []),
                 }
                 for tid in picked
@@ -334,6 +314,10 @@ def _repair_shot_warnings(
             "", parts, _mrp.build_global_block(label_total), "", retry_feedback, "",
             shots_by_id, picked,
         )
+        if inheritance:
+            state_feedback = _mrp.build_inheritance_block(inheritance)
+            repair_turn += state_feedback
+            fallback_prompt += state_feedback
         if world_state := _mrp.build_world_state_context(script, picked):
             fallback_prompt += "\n\n## 跨镜状态账本（只读）\n" + json.dumps(
                 world_state, ensure_ascii=False, separators=(",", ":"))
