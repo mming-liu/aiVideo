@@ -325,6 +325,7 @@ class Issue:
     #   - 非空   ：成对模式，**只有**这些 (镜头, 字段) 进授权面。
     repair_targets: "list | None" = None
     repairable: bool = False
+    closure_condition: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -339,6 +340,7 @@ class Issue:
             "related_shot_ids": self.related_shot_ids,
             "repair_targets": self.repair_targets,
             "repairable": self.repairable,
+            **({"closure_condition": self.closure_condition} if self.closure_condition else {}),
         }
 
 

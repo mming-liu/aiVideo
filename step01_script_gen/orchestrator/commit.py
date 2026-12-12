@@ -148,10 +148,20 @@ def _g1_baseline_snapshot(script: dict, issue) -> dict:
     return snapshot
 
 
-def _g1_unclosed_record(issue) -> dict:
+def _g1_unclosed_record(issue, *, targets=None, source_revision=None) -> dict:
     """未闭合追踪条目 → blocking 记录（终盘/G1 两处共用同一形状）."""
     return {
         "code": _G1_UNCLOSED_CODE,
+        **({
+            "original_code": issue.code,
+            "original_message": issue.message,
+            "evidence": issue.evidence,
+            "closure_condition": issue.closure_condition,
+            "source_revision": source_revision,
+            "original_repair_targets": copy.deepcopy(issue.repair_targets),
+            "repair_targets": targets,
+            "repairable": bool(targets),
+        } if targets is not None else {}),
         "severity": "visual_risk",
         "shot_id": getattr(issue, "shot_id", ""),
         "frame_id": getattr(issue, "frame_id", "") or "",
@@ -1136,8 +1146,10 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         # 不会随轮漂移（A2b）。`flaky_downgraded` 是唯一例外，但要求该镜自首报
         # 起**从未被改过**（首报基线、上一轮快照都与当前稿字节一致）——中途改动
         # 过又改回原样的，不得按审计波动降级。
+        _g1_identity = (_mrc._director_g1_identity if director_repair is not None
+                        else _mrc._audit_issue_identity)
         _now_ids_g1 = {
-            _mrc._audit_issue_identity(_i)
+            _g1_identity(_i)
             for _i in _mfa._audit_payload_to_issues(audit) if _mrt.is_blocking(_i)}
         _now_det_families = _mrc.det_identities_for_g1(_q_blocking, quality)
         _now_det_checked = not bool(quality.get("checker_failed"))
@@ -1145,6 +1157,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                                            if isinstance(audit, dict) else None))
         _g1_flaky: list = []
         _g1_unclosed: list = []
+        _g1_director_records: list = []
         for _g1_key, _g1_entry in list(_tracked_unclosed.items()):
             _g1_issue = _g1_entry.get("issue")
             if _g1_issue is None:
@@ -1168,6 +1181,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 _g1_flaky_eligible = False
                 _mrt._logger.warn(
                     "[COMMIT] G1 flaky 判定失败（按未闭合处理）: %s" % _g1_flaky_err)
+            _g1_proofs: list = []
             _g1_still = _mrc._g1_unclosed_issues(
                 [_g1_issue], _now_ids_g1, script,
                 prev_det_families=_prev_det_families,
@@ -1176,12 +1190,24 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 prev_script=_g1_baseline,
                 same_temperature=_g1_flaky_eligible,
                 flaky_downgraded=_g1_flaky,
+                director=director_repair is not None,
+                director_closures=_g1_proofs,
             )
+            if _g1_proofs:
+                summary.setdefault("g1_director_closures", []).extend(
+                    dict(proof, source_revision=_g1_entry["source_revision"])
+                    for proof in _g1_proofs
+                )
             if not _g1_still:
                 # 明确闭合证据（含合规 flaky 降级）⇒ 移出追踪表。
                 _tracked_unclosed.pop(_g1_key, None)
                 continue
             _g1_unclosed.extend(_g1_still)
+            if director_repair is not None:
+                _g1_director_records.append(_g1_unclosed_record(
+                    _g1_issue, targets=_mrc._director_g1_repair_targets(_g1_baseline, script, _g1_issue),
+                    source_revision=_g1_entry["source_revision"],
+                ))
             # 未闭合：保留首报基线，仅更新"上一轮快照"。
             _g1_entry["last_script"] = (
                 _g1_baseline_snapshot(script, _g1_issue) or _g1_last)
@@ -1202,8 +1228,17 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             # R03 修正：G1 未闭合必须加入 blocking，有其余可修项时不掐死中间轮；终局轮或无其余可修项时判 G1 BLOCK
             is_final_round = (_attempt >= repair_limit)
             has_other_repairable = bool(_mfa._audit_blocking_records(audit) or _q_blocking)
-            for _pi in _g1_unclosed:
-                blocking.append(_g1_unclosed_record(_pi))
+            if director_repair is not None:
+                blocking.extend(_g1_director_records)
+                has_other_repairable = has_other_repairable or any(
+                    rec["repairable"] for rec in _g1_director_records)
+                _pending_audit_issues.extend(
+                    dict(rec, code=rec["original_code"], message=rec["original_message"])
+                    for rec in _g1_director_records
+                )
+            else:
+                for _pi in _g1_unclosed:
+                    blocking.append(_g1_unclosed_record(_pi))
             if is_final_round or not has_other_repairable:
                 summary["detail"] = (
                     "G1：%d 条跨轮 blocking 本轮未再报出且无确定性关闭依据"
@@ -1260,7 +1295,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         for _new_issue in _audit_issue_recs:
             if not _mrt.is_blocking(_new_issue):
                 continue
-            _new_key = _mrc._audit_issue_identity(_new_issue)
+            _new_key = _g1_identity(_new_issue)
             if _new_key in _tracked_unclosed:
                 continue
             _new_snapshot = _g1_baseline_snapshot(script, _new_issue)
@@ -1269,6 +1304,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 "baseline_script": _new_snapshot,
                 "last_script": _new_snapshot,
                 "first_seen_attempt": _attempt,
+                "source_revision": compute_script_revision(script) if director_repair is not None else None,
             }
         # G1 的独立关闭依据基线：本轮（修复前）确定性质量门的 blocking 身份，
         # 以及检查是否真的跑完。下一轮审计若对同一 (镜头, family) 沉默，
@@ -1371,7 +1407,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         _same_shot_advisories = _mfa._blocking_shot_advisories(audit, blocking)
         if _same_shot_advisories:
             _repair_audit_issues = _repair_audit_issues + _same_shot_advisories
-        if _g1_unclosed:
+        if _g1_unclosed and director_repair is None:
             from step01_script_gen.repair_fields import validate_repair_targets as _vrt
             _g1_inject: list = []
             for _gi in _g1_unclosed:
@@ -1393,7 +1429,13 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 _repair_audit_issues = _repair_audit_issues + _g1_inject
         with _mrt._timing_span("repair_sec", phase="repair"):
             if director_repair is not None:
-                repaired = director_repair.repair_audit_candidate(script, blocking, round_no=_attempt + 1)
+                _director_blocking = [
+                    dict(rec, code=rec["original_code"], message=rec["original_message"])
+                    if rec.get("code") == _G1_UNCLOSED_CODE and rec.get("original_code") else rec
+                    for rec in blocking
+                ]
+                repaired = director_repair.repair_audit_candidate(
+                    script, _director_blocking, round_no=_attempt + 1)
                 if repaired is None:
                     repaired = script
                     _repair_diag.append({"kind": "patch_unusable",

@@ -481,8 +481,11 @@ def _audit_payload_to_issues(payload: "dict | None") -> list:
                 entity_id=str(rec.get("entity_id") or ""),
                 field_path=str(rec.get("field_path") or ""),
                 evidence=str(rec.get("evidence") or ""),
+                related_shot_ids=list(rec.get("related_shot_ids") or [])
+                if rec.get("closure_condition") == "actor_exit" else [],
                 repair_targets=_chunk,
                 repairable=True,
+                closure_condition=("actor_exit" if rec.get("closure_condition") == "actor_exit" else ""),
             ))
     if _split_n:
         _mrt._metrics_inc("commit.audit_targets_split", _split_n)

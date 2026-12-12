@@ -292,6 +292,24 @@ def resolve_audit_channel() -> tuple:
         hint="原生 DeepSeek 只认 deepseek-flash / deepseek-v4-pro。")
 
 
+_DIRECTOR_EXIT_CONDITION_RULE = (
+    '仅对 Director 的单镜单帧、单一人物、且唯一缺陷是缺少物理离场事件的 '
+    'FACT_MISSING / STATE_CHAIN_CONFLICT，可加 closure_condition="actor_exit"。'
+    '用 frame_id、entity_id（frame_layouts 内人物全名）精确定位；repair_targets 用该人现存的结构化帧字段。'
+    '若还需证明观众看到或听到重要事实，不得用该条件替代对事实的复审。'
+)
+
+
+def _director_audit_schema():
+    from copy import deepcopy
+
+    schema = deepcopy(AUDIT_SCHEMA)
+    schema["schema"]["properties"]["issues"]["items"]["properties"]["closure_condition"] = {
+        "type": "string", "enum": ["actor_exit"],
+    }
+    return schema
+
+
 def audit_prompt_version() -> str:
     """审计提示词版本独立标记送审提示和输出契约，供审计复用判定与诊断使用。
 
@@ -309,6 +327,8 @@ def audit_prompt_version() -> str:
          "optional_director_fields": list(_OPTIONAL_DIRECTOR_FIELDS),
          "director_state_rule": _DIRECTOR_STATE_RULE,
          "director_verify_projection_rule": _DIRECTOR_VERIFY_PROJECTION_RULE,
+         "director_exit_condition_rule": _DIRECTOR_EXIT_CONDITION_RULE,
+         "director_schema": _director_audit_schema(),
          # 送审顶层键也是审查对象的一部分（2026-10-28：新增 body_duration /
          # hook_duration——时长口径变了，旧结论不得复用）。
          "payload_keys": ["hook", "shots", "total_duration", "body_duration", "hook_duration"],
@@ -655,6 +675,7 @@ def _compact_pending_issues(pending_issues: "list | None") -> list[dict]:
             "field_path": str(p.get("field_path") or ""),
             "evidence": str(p.get("evidence") or ""),
             "message": str(p.get("message") or ""),
+            **({"closure_condition": "actor_exit"} if p.get("closure_condition") == "actor_exit" else {}),
             "repair_targets": p.get("repair_targets") if isinstance(p.get("repair_targets"), list) else [],
         })
     return out
@@ -741,6 +762,8 @@ def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
     metadata_text = json.dumps(content_metadata(metadata), ensure_ascii=False, indent=2)
     if any(isinstance(s, dict) and "director_state_delta" in s for s in script.get("shots") or []):
         focus_lines += "\n- " + _DIRECTOR_STATE_RULE
+        if script.get("step01_v2_source_sha256"):
+            focus_lines += "\n- " + _DIRECTOR_EXIT_CONDITION_RULE
     if verify_only:
         if script.get("step01_v2_source_sha256"):
             focus_lines += "\n- " + _DIRECTOR_VERIFY_PROJECTION_RULE
@@ -1100,6 +1123,7 @@ def _audit_request_params(
     reasoning_effort: "str | None" = None,
     audit_shot_indices: "set | None" = None,
     verify_only: bool = False,
+    director_closure: bool = False,
 ) -> dict:
     """**进请求**、且参与「是不是同一份请求」判定的那部分参数（**唯一源**）.
 
@@ -1117,7 +1141,7 @@ def _audit_request_params(
     return {
         "system_prompt": _VERIFY_ONLY_AUDIT_SYSTEM if verify_only else _AUDIT_SYSTEM,
         "verify_only": bool(verify_only),
-        "schema": AUDIT_SCHEMA,
+        "schema": _director_audit_schema() if director_closure else AUDIT_SCHEMA,
         "temperature": AUDIT_TEMPERATURE,
         "max_tokens": _env_int("AUDIT_MAX_OUTPUT_TOKENS", 16000, minimum=1),
         "reasoning_effort": _resolve_audit_reasoning_effort(
@@ -1156,6 +1180,7 @@ def final_audit_request_identity(novel_text: str, plan: dict | None, script: dic
             reasoning_effort=reasoning_effort,
             audit_shot_indices=audit_shot_indices,
             verify_only=verify_only,
+            director_closure=bool(script.get("step01_v2_source_sha256")),
         ),
         "user_prompt": build_audit_prompt(novel_text, plan, script,
                                           audit_focus=audit_focus, metadata=metadata,
@@ -1459,6 +1484,7 @@ def run_same_model_audit_with_status(
         reasoning_effort=reasoning_effort,
         audit_shot_indices=audit_shot_indices,
         verify_only=verify_only,
+        director_closure=bool(script.get("step01_v2_source_sha256")),
     )
     channel_provider = _params["channel_provider"] or None
     channel_model = _params["channel_model"] or None
@@ -1716,6 +1742,8 @@ def run_same_model_audit_with_status(
             evidence=str(d.get("evidence") or ""),
             repair_targets=_rt,
             repairable=True,
+            closure_condition=("actor_exit" if script.get("step01_v2_source_sha256")
+                               and d.get("closure_condition") == "actor_exit" else ""),
         ))
     # A3（复核 2026-10-04）：blocking 条目缺 `repair_targets` 时，向**同一个审计者**
     # 追一次**只补这一个字段**的请求——否则整份可用审计会因缺一个字段被判成
