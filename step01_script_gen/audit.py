@@ -201,6 +201,14 @@ _COMPACT_SHOT_FIELDS: tuple = (
 )
 
 
+_OPTIONAL_DIRECTOR_FIELDS = ("director_past_prop_states",)
+
+
+def _compact_audit_shot(shot: dict) -> dict:
+    return {**{key: shot.get(key) for key in _COMPACT_SHOT_FIELDS},
+            **{key: shot[key] for key in _OPTIONAL_DIRECTOR_FIELDS if key in shot}}
+
+
 def _audit_spatial_registry(script: dict) -> dict:
     return {key: script[key] for key in ("spatial_contract", "scene_objects")
             if isinstance(script.get(key), dict)}
@@ -211,7 +219,7 @@ def _compact_script(script: dict) -> dict:
     for s in script.get("shots") or []:
         if not isinstance(s, dict):
             continue
-        shots.append({_f: s.get(_f) for _f in _COMPACT_SHOT_FIELDS})
+        shots.append(_compact_audit_shot(s))
     def _num(value):
         try:
             return round(float(value or 0), 2)
@@ -280,6 +288,7 @@ def audit_prompt_version() -> str:
          # v6.114（审核）：四条来源都要覆盖，否则「只改其中一条」时旧审计仍被复用：
          #   system prompt / 输出 schema / build_audit_prompt 的审查规则 / 送审字段范围
          "rules": _AUDIT_RULES_TEMPLATE, "compact_fields": list(_COMPACT_SHOT_FIELDS),
+         "optional_director_fields": list(_OPTIONAL_DIRECTOR_FIELDS),
          # 送审顶层键也是审查对象的一部分（2026-10-28：新增 body_duration /
          # hook_duration——时长口径变了，旧结论不得复用）。
          "payload_keys": ["hook", "shots", "total_duration", "body_duration", "hook_duration"],
@@ -480,7 +489,7 @@ def _delta_audit_context_block(novel_text: str, plan: dict | None, script: dict,
         except (TypeError, ValueError):
             continue
         if _n in idx:
-            in_scope.append({_f: s.get(_f) for _f in _COMPACT_SHOT_FIELDS})
+            in_scope.append(_compact_audit_shot(s))
         else:
             index_rows.append("镜%s: " % _n + "；".join(
                 "%s=%s" % (_f, s.get(_f))
@@ -652,7 +661,7 @@ def _verify_only_context_block(novel_text: str, plan: dict | None, script: dict,
         except (TypeError, ValueError):
             continue
         if idx in chg_ints:
-            changed_list.append({_f: s.get(_f) for _f in _COMPACT_SHOT_FIELDS})
+            changed_list.append(_compact_audit_shot(s))
         elif idx in neighbor_ints:
             neighbor_lines.append(_summarize_neighbor_shot(s))
         else:

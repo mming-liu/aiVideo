@@ -181,14 +181,15 @@ def test_conflicting_mouth_action_is_blocked_by_existing_speech_gate():
 
 
 
-def test_real_isolated_commit_binds_versioned_handoff(tmp_path):
+@pytest.mark.parametrize("version", [1, 2])
+def test_real_isolated_commit_binds_versioned_handoff(tmp_path, version):
     """The semantic service alone is stubbed; no stub files can reach formal output."""
     import os
     import subprocess
     import sys
 
     root = Path(__file__).resolve().parents[2]
-    ir, plan = _trial()
+    ir, plan = _trial() if version == 1 else _director2()
     # This positive control keeps coverage full throughout the first shot so
     # legacy entry/occlusion semantics cannot confuse the compatibility test.
     for frame in ir["shots"][0]["frames"]:
@@ -323,3 +324,132 @@ def test_rendered_flashback_tail_cannot_be_handed_to_next_chapter():
     assert prior["scene_tail"]["location"] == "前厅"
     assert prior["rendered_scene_tail"]["location"] == "工作站"
     assert prior["rendered_scene_tail"]["timeline"] == "flashback"
+
+
+def _director2():
+    from step01_v2.compiler import DIRECTOR_SCHEMA
+
+    ir, plan = _trial()
+    ir["schema"] = DIRECTOR_SCHEMA
+    for shot in ir["shots"]:
+        frames = shot["frames"]
+        old_events = shot.pop("events", [])
+        frame_ids = ("ff", "kf0", "kf1", "lf")
+        for frame, fid in zip(frames, frame_ids):
+            time = frame.pop("t_ms")
+            if fid in ("kf0", "kf1"):
+                index = (time >= 3000)
+                frame.update(segment_index=int(index), offset_ms=time - 3000 * index)
+            frame["events"] = [{k: v for k, v in e.items() if k != "at"}
+                               for e in old_events if e["at"] == fid]
+    return ir, plan
+
+
+def test_director2_keeps_legacy_times_and_event_geometry():
+    old, plan = _trial()
+    new, _ = _director2()
+    a, b = compile_chapter(old, plan), compile_chapter(new, plan)
+    a.pop("step01_v2_source_sha256")
+    b.pop("step01_v2_source_sha256")
+    assert a == b
+    assert not replay_world_state(b)["findings"]
+    assert not [f for f in spatial_contract_findings(b) if f["severity"] == "hard"]
+
+
+@pytest.mark.parametrize(("target", "key", "value", "code"), [
+    (("frames", 1), "segment_index", 2, "INVALID_SEGMENT_REFERENCE"),
+    (("frames", 1), "segment_index", True, "INVALID_SEGMENT_REFERENCE"),
+    (("frames", 1), "offset_ms", 0, "INVALID_TIME"),
+    (("frames", 1), "offset_ms", 3000, "KEYFRAME_OUTSIDE_SEGMENT"),
+    (("frames", 1), "t_ms", 3000, "INVALID_IR"),
+    (("frames", 1), "events", [{"at": "kf9", "op": "move", "actor_id": "staff",
+                                "to": {"space_id": "hall", "region_id": "counter"},
+                                "basis": "walk"}], "INVALID_IR"),
+    (("frames", 2), "segment_index", 0, "INVALID_TIME"),
+    ((), "events", [], "INVALID_IR"),
+])
+def test_director2_framing_and_events_reject_mixed_or_invalid_protocol(target, key, value, code):
+    ir, plan = _director2()
+    shot = ir["shots"][0]
+    (shot[target[0]][target[1]] if target else shot)[key] = value
+    with pytest.raises(SpatialIrError) as caught:
+        compile_chapter(ir, plan)
+    assert caught.value.code == code
+
+
+def test_director2_flashback_does_not_fabricate_a_position_or_leak_into_present():
+    from step01_script_gen.audit import _compact_script
+
+    ir, plan = _director2()
+    state = copy.deepcopy(ir["initial"])
+    state["actors"]["staff"] = {"space_id": "station", "region_id": "door"}
+    state["props"] = {"tray": {"state": "not_present"}, "folder": {"state": "unknown"}}
+    ir["flashbacks"] = [{"id": "then", "initial": state}]
+    ir["shots"][1]["timeline"] = "then"
+    for i in (1, 2):
+        ir["shots"][i]["frames"][0]["events"] = []
+    script = compile_chapter(ir, plan)
+    report = replay_world_state(script)
+    assert not report["findings"]
+    assert not [f for f in spatial_contract_findings(script) if f["severity"] == "hard"]
+    assert report["shots"]["2"]["ff"]["props"] == {}
+    assert report["shots"]["3"]["ff"]["props"]["tray"]["space_id"] == "hall"
+    past = _compact_script(script)["shots"][1]["director_past_prop_states"]
+    assert {(row["id"], row["state"]) for row in past} == {("tray", "not_present"), ("folder", "unknown")}
+    assert "director_past_prop_states" not in script["shots"][2]
+    state["props"]["folder"]["actor_id"] = "staff"
+    with pytest.raises(SpatialIrError) as caught:
+        compile_chapter(ir, plan)
+    assert caught.value.path == "flashbacks[0].initial.props.folder"
+
+
+def test_director2_repair_only_known_scalar_then_rechecks_full_chapter():
+    from step01_v2.authoring import compile_with_local_repair
+
+    ir, plan = _director2()
+    ir["shots"][0]["speech"][0]["voice_ref"] = "staff"
+    ir["shots"][2]["speech"][0]["voice_ref"] = "tech"
+    baseline = copy.deepcopy(ir)
+    packets = []
+
+    def patch(packet):
+        packets.append(packet)
+        assert len(packet["legal_voices"]) == 1
+        return {"path": packet["error"]["path"], "replace": next(iter(packet["legal_voices"]))}
+
+    script, final = compile_with_local_repair(ir, plan, patch)
+    assert ir == baseline
+    assert len(packets) == 2
+    assert script["shots"][2]["subtitle"] == "在。"
+    assert final == _director2()[0]
+    packets.clear()
+    with pytest.raises(SpatialIrError) as caught:
+        compile_with_local_repair(ir, plan, patch, limit=1)
+    assert caught.value.path == "shots[2].speech[0].voice_ref"
+    assert len(packets) == 1 and ir == baseline
+
+
+@pytest.mark.parametrize("edit", [
+    {"path": "shots[0].speech[0].start_ms", "replace": "D1"},
+    {"path": "shots[0].speech[0].voice_ref", "replace": "D2"},
+    {"path": "shots[0].speech[0].voice_ref", "replace": "D1", "extra": []},
+])
+def test_director2_repair_rejects_wrong_path_and_wrong_voice(edit):
+    from step01_v2.authoring import compile_with_local_repair
+
+    ir, plan = _director2()
+    ir["shots"][0]["speech"][0]["voice_ref"] = "staff"
+    with pytest.raises(SpatialIrError) as caught:
+        compile_with_local_repair(ir, plan, lambda _: edit)
+    assert caught.value.code == "LOCAL_REPAIR_REJECTED"
+    assert ir["shots"][0]["speech"][0]["voice_ref"] == "staff"
+
+
+def test_director2_does_not_repair_keyframe_boundary_by_moving_it():
+    from step01_v2.authoring import compile_with_local_repair
+
+    ir, plan = _director2()
+    ir["shots"][0]["frames"][1]["offset_ms"] = 3000
+    with pytest.raises(SpatialIrError) as caught:
+        compile_with_local_repair(ir, plan, lambda _: pytest.fail("must not edit timing"))
+    assert caught.value.code == "KEYFRAME_OUTSIDE_SEGMENT"

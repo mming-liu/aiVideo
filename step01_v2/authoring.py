@@ -1,0 +1,106 @@
+"""Opt-in /2 authoring contract and bounded reference repair, with no provider dependency."""
+from __future__ import annotations
+
+import json
+from copy import deepcopy
+
+from .chapter import compile_chapter
+from .compiler import DIRECTOR_SCHEMA, SpatialIrError
+
+AUTHOR_PROMPT = """你为同一条通用中文短视频流水线编写导演 IR。只输出一个 JSON 对象，不用围栏。
+按原文和冻结的节拍、必要事实和声音表编完整章，不改台词、不改因果；内部注释不是观众证据。
+根键必填 spaces, actors, props, initial, shots；scene_objects、flashbacks 可选；绑定字段由调用方提供。
+spaces 每项 {id,kind,regions:[{id},...]}，kind 只能 area/vehicle/support；vehicle 还须 scene_object 指向已登记的资产 ID。
+scene_objects 每项 {id,name,category,length_m,width_m,subtype?}，物理尺寸须全章一致。
+actors 每项 {id,name}，props 每项 {id,label}；initial 为 {actors:{角色ID:位置},props:{道具ID:状态}}，登记初态必须全。
+位置为 {space_id,region_id}，道具状态为 {state:"held",actor_id} 或 {state:"placed",location:位置}。未变自动延续，切镜不清空。
+故事确有回忆才写 flashbacks:[{id,initial}]，过去镜注明 timeline:id。每段回忆连续，从现在进入；回当前回到原有状态。
+仅过去 initial.props 允许 {state:"not_present"}（该时点明确不存在）或 {state:"unknown"}（历史状态无证据）。
+为两种未定位状态编造位置或持有人是错误；后续确需首次确认占位时，用正常事件记录并交代依据。
+shots 每项 {duration_ms,frames,segments,beat_refs,visual,timeline?,speech?,mouth_blocks?}；镜头上不写 events。
+segments 每项 {end_ms,motion}，首段从 0 开始，段尾严格递增，末段恰好等于 duration_ms；motion 只写该段画面动作，不另写时标。
+frames 首尾只需 {framing,visual_note,events?}，自动取 0 和 duration_ms；可按叙事需要加中间帧。
+中间帧写 {segment_index,offset_ms,framing,visual_note,events?}；segment_index 从 0 编号，
+offset_ms 是距那一段起点的正整数毫秒，必须小于该段长度，所有帧按时间严格递增。
+例如两段分别结束于 3000、6000，取第二段内部 4500ms 的样本写 {"segment_index":1,"offset_ms":1500}；不写 t_ms 或帧下标。
+framing 为 {space_id,coverage,included_regions?,regions_complete?}。full 覆盖该空间全部区域；
+partial 要列同一空间可见区并设 regions_complete:true；不知道覆盖时用 unknown，不把未知写成出画。
+另一空间未列为覆盖不等于人物离场；重要主体、道具、动作须用可见构图或声音承载。
+事件放在观察到动作结果的帧内：{op:"move",actor_id,to:位置,basis} 或 {op:"set_prop",prop_id,to:状态,basis}，不写 at。
+同实体每帧最多一条。全章首帧或切换时间线首帧由初态决定，不可加事件。
+人跨区域接近、递/接物、离开或重新确认位置时，应先有可达过程，画面与事件账本须一致。
+物件封装后若内容无需单独出镜，可用一个资产追踪；若分别登记，搬移时状态应同步，不把内容遗在原处。
+beat_refs 用计划中的一基整数；visual 为 {prompt,scene,location,main_subject,camera_movement?,time_of_day?,clip_transition?,context_bridge?}。
+speech 每项 {voice_ref,text_span:[起,止],start_ms,end_ms,speaker_visibility,mouth_visibility,sync_requirement}。
+voice_ref 原样复制冻结声音索引的 id，不是人物 ID。text_span 按 Unicode 字符计数左闭右开，完整覆盖原台词，不重复或漏读。
+发声不重叠，留足时长（每个字幕片段至少 3 秒，长句按字数增加）；本地从冻结声音文本派生字幕，不另输出台词。
+speaker_visibility 取 on_screen/off_screen/unknown；mouth_visibility 取 visible/obscured/out_of_frame/unknown；
+sync_requirement 取 performance/precise/none，旁白/心声用 none。占嘴动作窗口可用 mouth_blocks:[{actor_id,start_ms,end_ms,reason}]。
+保留原文明确的否定、条件、权限、可达接触与因果，不用无声口型或内部备注替代观众必须知道的事实。
+只输出一个 JSON 对象，严格按字段定义。"""
+
+REPAIR_PROMPT = """你只修一个导演 IR 的局部引用错误。只输出 {"path":"与诊断完全相同的路径","replace":"冻结声音索引中的一个 id"}。
+只选能由本镜节拍、发声窗、上下文及原文支持的台词 ID；若没有唯一依据，输出 {"abstain":true}。
+禁止改剧本内容、说话者、时间、切镜和世界事件；禁止输出整稿或额外字段。"""
+
+
+def _voice_target(source, exc):
+    if (exc.code != "UNKNOWN_REFERENCE" or not exc.path.endswith(".voice_ref")
+            or source.get("schema") != DIRECTOR_SCHEMA):
+        return None
+    # Match only existing scalar leaves, not an arbitrary path from a model.
+    return next(((i, j) for i, shot in enumerate(source["shots"])
+                 for j, window in enumerate(shot.get("speech", []))
+                 if exc.path == f"shots[{i}].speech[{j}].voice_ref"
+                 and isinstance(window.get("voice_ref"), str)), None)
+
+
+def compile_with_local_repair(source, plan, request_patch, *, limit=2):
+    """Only replace a rejected voice ID; recompile globally before accepting anything.
+
+    The injected callback receives a JSON-safe packet. No provider, file or
+    default-entry side effects. The original IR and frozen plan stay unchanged.
+    """
+    if type(limit) is not int or not 0 <= limit <= 2:
+        raise ValueError("Repair limit must be 0, 1, or 2")
+    current = deepcopy(source)
+    seen = set()
+    for attempt in range(limit + 1):
+        try:
+            return compile_chapter(current, plan), current
+        except SpatialIrError as exc:
+            target = _voice_target(current, exc)
+            if target is None or exc.path in seen or attempt >= limit:
+                raise
+            from .chapter import _locked_voices
+
+            i, j = target
+            shot = current["shots"][i]
+            window = shot["speech"][j]
+            voices = _locked_voices(current, plan)
+            candidates = {ref: dict(voice) for ref, voice in voices.items()
+                          if set(shot["beat_refs"]).intersection(voice["beats"])
+                          and voice.get("speaker_name") in {a["name"] for a in current["actors"]}
+                          and voice["delivery"] == "spoken"}
+            # A speaker ID in a voice slot must not be rebound to someone else.
+            actor = next((a for a in current["actors"] if a["id"] == window["voice_ref"]), None)
+            if actor:
+                candidates = {ref: v for ref, v in candidates.items() if v["speaker_name"] == actor["name"]}
+            if not candidates:
+                raise
+            packet = {"error": exc.as_dict(), "shot": shot, "window_index": j, "legal_voices": candidates}
+            edit = request_patch(deepcopy(packet))
+            if edit == {"abstain": True}:
+                raise
+            if (not isinstance(edit, dict) or edit.keys() != {"path", "replace"}
+                    or edit["path"] != exc.path or not isinstance(edit["replace"], str)
+                    or edit["replace"] not in candidates):
+                raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path,
+                                     "Patch must replace exactly this scalar with an eligible frozen voice ID") from exc
+            window["voice_ref"] = edit["replace"]
+            seen.add(exc.path)
+    raise AssertionError("Unreachable")
+
+
+def repair_request_json(packet, original_text):
+    return json.dumps({"原文": original_text, "局部诊断": packet}, ensure_ascii=False)

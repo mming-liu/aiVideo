@@ -12,7 +12,7 @@ from step01_script_gen.lightweight_plan import dialogue_speakers
 from step01_script_gen.plan_feasibility import bind_plan_identity, plan_voice_entries
 from step01_script_gen.timecode import write_timeline_from_durations
 
-from .compiler import SpatialIrError, _clock, _list, _object, _project, _ref, _replay, _text
+from .compiler import SpatialIrError, _clock, _list, _object, _project, _ref, _replay, _segments, _text
 
 _WINDOW_FIELDS = ("voice_ref", "text_span", "start_ms", "end_ms",
                   "speaker_visibility", "mouth_visibility", "sync_requirement")
@@ -39,23 +39,13 @@ def _time_text(ms):
 def _timing(source_shot, shot, path):
     expected = []
     labels = []
-    left = 0
-    duration_ms = source_shot["duration_ms"]
-    for i, raw in enumerate(_list(source_shot["segments"], path + ".segments")):
+    for i, (left, end, text) in enumerate(_segments(source_shot, path)):
         where = f"{path}.segments[{i}]"
-        segment = _object(raw, where, required=("end_ms", "motion"))
-        end = _clock(segment["end_ms"], where + ".end_ms")
-        if not left < end <= duration_ms:
-            raise SpatialIrError("INVALID_SEGMENT", where + ".end_ms", "Segment ends must be strictly ordered in-shot")
-        text = _text(segment["motion"], where + ".motion")
         meaningful = text.strip("，。；、 ")
         if not meaningful:
             raise SpatialIrError("INVALID_SEGMENT", where + ".motion", "Expected visible motion or a hold")
         labels.append(f"{_time_text(left)}-{_time_text(end)}秒：{text}")
         expected.append({"start": left / 1000, "end": end / 1000, "text": meaningful})
-        left = end
-    if left != duration_ms:
-        raise SpatialIrError("INVALID_SEGMENT", path + ".segments", "Segments must cover the entire shot")
     motion = "；".join(labels)
     observed = build_motion_segments({"motion_desc": motion, "duration_sec": shot.duration_sec})
     if observed != expected:

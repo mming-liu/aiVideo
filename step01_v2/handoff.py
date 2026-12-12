@@ -89,7 +89,7 @@ def build_bound_handoff(source, plan, chapter_dir):
         raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", "shots", "Committed shot count differs")
     for i, (planned, actual) in enumerate(zip(candidate["shots"], accepted["shots"])):
         for field in ("duration_sec", "spatial_continuity", "spatial_transitions",
-                      "frame_coverage", "frame_assets", "frame_prop_states", "speech"):
+                      "frame_coverage", "frame_assets", "frame_prop_states", "director_past_prop_states", "speech"):
             if planned.get(field) != actual.get(field):
                 raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", f"shots[{i}].{field}",
                                      "Committed executable field differs from the frozen projection")
