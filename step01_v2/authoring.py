@@ -10,6 +10,8 @@ from step01_script_gen.timecode import _estimate_duration
 
 from .chapter import _locked_voices, compile_chapter
 from .compiler import DIRECTOR_SCHEMA, SpatialIrError, _segment_sample, _segments
+from .preflight import BATCH_REPAIR_PROMPT as BATCH_REPAIR_PROMPT
+from .preflight import IndependentIrErrors, _event_entity, apply_batch_response, build_batch_request, collect_independent_targets
 
 AUTHOR_PROMPT = """你为同一条通用中文短视频流水线编写导演 IR。只输出一个 JSON 对象，不用围栏。
 按原文和冻结的节拍、必要事实和声音表编完整章，不改台词、不改因果；内部注释不是观众证据。
@@ -101,9 +103,8 @@ def _tail_event_conflict(source, exc):
         for j, event in enumerate(events):
             if exc.path != f"shots[{i}].frames.last.events[{j}]":
                 continue
-            field = "actor_id" if event["op"] == "move" else "prop_id"
-            pairs = [k for k, e in enumerate(events[:j])
-                     if e.get("op") == event["op"] and e.get(field) == event[field]]
+            entity = _event_entity(event)
+            pairs = [k for k, e in enumerate(events[:j]) if entity and _event_entity(e) == entity]
             if len(pairs) == 1:
                 return i, pairs[0], j
     return None
@@ -145,7 +146,18 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2):
         try:
             return compile_chapter(current, plan), current
         except SpatialIrError as exc:
-            if exc.path in seen or attempt >= limit:
+            diagnostics = collect_independent_targets(current)
+            if attempt >= limit:
+                if len(diagnostics) > 1:
+                    raise IndependentIrErrors(exc, diagnostics) from exc
+                raise
+            match = next((item for item in diagnostics if item.error.path == exc.path
+                          and item.error.code == exc.code), None)
+            if match and (len(diagnostics) > 1 or match.kind == "replace_visual_text"):
+                requested = build_batch_request(current, diagnostics, exc)
+                current = apply_batch_response(current, diagnostics, request_patch(requested), exc)
+                continue
+            if exc.path in seen:
                 raise
             if conflict := _tail_event_conflict(current, exc):
                 _split_tail_event(current, conflict, exc, request_patch)
