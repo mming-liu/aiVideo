@@ -218,9 +218,9 @@ def _compile(source, plan):
         target.update(_timing(raw, shot, path, structured=source['schema'] == DIRECTOR_SCHEMA))
         target.update(_speech_projection(raw, shot, names, voices, len(plan.get("shot_beats") or []), path))
     if source["schema"] == DIRECTOR_SCHEMA:
-        from .handoff_evidence import bind_required_handoffs, verify_handoffs
+        from .handoff_evidence import bind_required_handoffs, verify_handoff_postconditions, verify_handoffs
 
-        required = bind_required_handoffs(plan, script["shots"], ledger)
+        required, placements = bind_required_handoffs(plan, script["shots"], ledger)
         locked_ids = {goal["id"] for goals in required.values() for goal in goals}
         for i, (raw, shot, target) in enumerate(zip(source["shots"], ledger.shots, script["shots"])):
             goals = required.get(i, ())
@@ -229,6 +229,7 @@ def _compile(source, plan):
             if transfers := verify_handoffs(raw, shot, ledger, f"shots[{i}]",
                                             required=goals, locked_ids=locked_ids):
                 target["director_handoffs"] = transfers
+        verify_handoff_postconditions(ledger, script["shots"], required, placements)
     elif "required_handoffs" in plan:
         raise SpatialIrError("DIRECTOR_HANDOFF_VERSION", "plan.required_handoffs",
                              "Frozen handoff requirements need Director IR /2")

@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from dataclasses import asdict
 
-from .compiler import Location, SpatialIrError, _location, _object, _ref, _registry
+from .compiler import Location, Prop, SpatialIrError, _location, _object, _ref, _registry
 from .frame_protocol import HANDOFF_PHASES as _PHASES, parse_handoff_marks
 
 _GOAL_FIELDS = ("prop_id", "giver_id", "receiver_id", "reach")
@@ -32,21 +32,33 @@ def bind_required_handoffs(plan, projected_shots, ledger):
     """Resolve plan-owned obligations without trusting any authored goal or mark."""
     origin = "plan.required_handoffs"
     requirements = _registry(plan.get("required_handoffs", []), origin,
-                             required=("beat_ref", *_GOAL_FIELDS), optional=("receiver_both_hands",))
+                             required=("beat_ref", *_GOAL_FIELDS),
+                             optional=("receiver_both_hands", "allow_followup_placement"))
     by_shot = {}
+    placements = {}
     regions = _region_index(ledger)
     for i, (key, goal) in enumerate(requirements.items()):
         path = f"{origin}[{i}]"
-        beat = goal["beat_ref"]
-        if type(beat) is not int or not 1 <= beat <= len(plan.get("shot_beats") or []):
-            raise SpatialIrError("INVALID_HANDOFF_BEAT", path + ".beat_ref",
-                                 "Expected a registered frozen beat")
-        linked = [j for j, row in enumerate(projected_shots) if beat in row["plan_refs"]["beats"]]
-        if len(linked) != 1:
-            raise SpatialIrError("HANDOFF_BEAT_NOT_UNIQUE", path + ".beat_ref",
-                                 "The required transfer must bind to exactly one authored shot")
-        by_shot.setdefault(linked[0], []).append(_goal_payload(key, goal, ledger, regions, path))
-    return by_shot
+        shot = _bound_shot(goal["beat_ref"], plan, projected_shots, path + ".beat_ref")
+        by_shot.setdefault(shot, []).append(_goal_payload(key, goal, ledger, regions, path))
+        if "allow_followup_placement" in goal:
+            at = path + ".allow_followup_placement"
+            follow = _object(goal["allow_followup_placement"], at, required=("beat_ref", "location"))
+            follow_shot = _bound_shot(follow["beat_ref"], plan, projected_shots, at + ".beat_ref")
+            if follow_shot < shot or ledger.shots[follow_shot].timeline != ledger.shots[shot].timeline:
+                raise SpatialIrError("INVALID_HANDOFF_FOLLOWUP", at + ".beat_ref",
+                                     "Placement must follow release in the same timeline")
+            placements[key] = (follow_shot, _location(follow["location"], regions, at + ".location"))
+    return by_shot, placements
+
+
+def _bound_shot(beat, plan, projected_shots, path):
+    if type(beat) is not int or not 1 <= beat <= len(plan.get("shot_beats") or []):
+        raise SpatialIrError("INVALID_HANDOFF_BEAT", path, "Expected a registered frozen beat")
+    linked = [j for j, row in enumerate(projected_shots) if beat in row["plan_refs"]["beats"]]
+    if len(linked) != 1:
+        raise SpatialIrError("HANDOFF_BEAT_NOT_UNIQUE", path, "The beat must bind to exactly one authored shot")
+    return linked[0]
 
 
 def required_handoff_findings(script):
@@ -73,6 +85,88 @@ def required_handoff_findings(script):
 
 def _frame_id(index, count):
     return "ff" if index == 0 else "lf" if index == count - 1 else f"kf{index - 1}"
+
+
+def _verified_releases(shot, certificates, goal_ids):
+    """Index compiler-verified releases by frame, not authored marks or reasons."""
+    frame_indexes = {_frame_id(i, len(shot.frames)): i for i in range(len(shot.frames))}
+    releases = {}
+    for proof in certificates:
+        if proof["id"] in goal_ids:
+            release = next(row for row in proof["observations"] if row["phase"] == "release")
+            i = frame_indexes[release["frame"]]
+            by_prop = releases.setdefault(i, {})
+            if proof["prop_id"] in by_prop:
+                raise SpatialIrError("HANDOFF_RELEASE_AMBIGUOUS", shot.frames[i].source_path,
+                                     "One prop change cannot prove multiple independent releases")
+            by_prop[proof["prop_id"]] = proof
+    return releases
+
+
+def verify_handoff_postconditions(ledger, projected_shots, required, placements):
+    """A certified frozen transfer keeps ownership until its own authorized successor."""
+    if not required:
+        return
+    tracked = {}
+    for index, (shot, projected) in enumerate(zip(ledger.shots, projected_shots, strict=True)):
+        active = tracked.setdefault(shot.timeline, {})
+        releases = _verified_releases(shot, projected.get("director_handoffs", ()),
+                                      {g["id"] for g in required.get(index, ())})
+        for i, frame in enumerate(shot.frames):
+            now = releases.get(i, {})
+            for prop, prior in tuple(active.items()):
+                receiver = prior["receiver_id"]
+                state = frame.props[prop]
+                if state.state == "held" and state.actor_id == receiver:
+                    continue
+                if prop in now and now[prop]["giver_id"] == receiver:
+                    continue  # A separately frozen and verified handoff replaces the obligation.
+                approved = placements.get(prior["id"])
+                if (approved and approved == (index, state.location) and state.state == "placed"
+                        and frame.actors[receiver] == state.location and frame.view_of_actor(receiver) == "on_screen"):
+                    del active[prop]
+                    continue
+                raise SpatialIrError("HANDOFF_POST_RELEASE_CONFLICT", frame.source_path,
+                                     "No independently authorized state change after this required release",
+                                     evidence={"goal_id": prior["id"], "prop_id": prop,
+                                               "receiver_id": receiver, "observed": state.to_ir()})
+            active.update(now)
+
+
+def verify_handoff_repair(original, updated, old_ledger, new_ledger, projected_shots, scoped):
+    """Do not let a handoff repair add/delete independent events after its release."""
+    def events_by_time(raw, shot, prop):
+        return {frame.t_ms: event for item, frame in zip(_source_frames(raw), shot.frames, strict=True)
+                for event in item["events"] if event["op"] == "set_prop" and event["prop_id"] == prop}
+
+    for index, goals in scoped.items():
+        before, after = old_ledger.shots[index], new_ledger.shots[index]
+        raw_before, raw_after = original["shots"][index], updated["shots"][index]
+        releases = _verified_releases(after, projected_shots[index].get("director_handoffs", ()), goals)
+        for prop in {goal["prop_id"] for goal in goals.values()}:
+            times = {after.frames[i].t_ms: release[prop] for i, release in releases.items() if prop in release}
+            old = events_by_time(raw_before, before, prop)
+            new = events_by_time(raw_after, after, prop)
+            genuinely_changed = {current.t_ms for prev, current in zip(before.frames, before.frames[1:])
+                                 if prev.props[prop] != current.props[prop]}
+            if old == new:
+                continue
+            first = min(times, default=-1)
+            for t in sorted(old.keys() | new.keys()):
+                if old.get(t) == new.get(t) or t <= first or t in times:
+                    continue
+                # A former late transfer may be removed if its result is now
+                # carried unchanged by the earlier certified release.
+                frame = next(f for f in reversed(after.frames) if f.t_ms <= t)
+                previous = [k for k in times if k < t]
+                receiver = times[max(previous)]["receiver_id"] if previous else None
+                if (t not in new and t in genuinely_changed and receiver
+                        and frame.props[prop] == Prop("held", actor_id=receiver)
+                        and old[t]["to"] == frame.props[prop].to_ir()):
+                    continue
+                raise SpatialIrError("UNAUTHORIZED_HANDOFF_FOLLOWUP_EDIT", frame.source_path,
+                                     "Handoff repair cannot edit an independent post-release event",
+                                     evidence={"prop_id": prop, "at_ms": t})
 
 
 def _occupied_props(frame, goal):

@@ -21,6 +21,10 @@ def _required_trial():
     shot = valid["shots"][0]
     plan["required_handoffs"] = [{**shot.pop("handoffs")[0], "beat_ref": shot["beat_refs"][0]}]
     valid["plan_sha256"] = plan_digest(plan)
+    # This trial ends in continued custody. Placement has its own explicit
+    # positive/negative cases below rather than inheriting an unbound action.
+    events = valid["shots"][1]["frames"]["last"]["events"]
+    events[:] = [row for row in events if row.get("prop_id") != "folder"]
     return valid, plan
 
 
@@ -133,11 +137,139 @@ def test_handoff_dependency_grant_is_limited(mutation, code):
     assert session.source_for(candidate) == ir
 
 
-@pytest.mark.parametrize("mode", ["abstain", "transfer", "temporary_staging"])
+def _followup_event(to):
+    return {"op": "set_prop", "prop_id": "folder", "basis": "后续动作证据", "to": to}
+
+
+def _relay_trial(*, bound=True):
+    ir, plan, reply, valid = _staging_trial()
+    goal, = plan["required_handoffs"]
+    relay = {**goal, "id": "independent_relay", "giver_id": goal["receiver_id"],
+             "receiver_id": goal["giver_id"],
+             "reach": {"giver": goal["reach"]["receiver"], "receiver": goal["reach"]["giver"]}}
+    relay.pop("receiver_both_hands")
+    if bound:
+        plan["required_handoffs"].append(relay)
+        ir["plan_sha256"] = valid["plan_sha256"] = plan_digest(plan)
+    else:
+        valid["shots"][0]["handoffs"] = [{key: val for key, val in relay.items() if key != "beat_ref"}]
+    frames = valid["shots"][0]["frames"]
+
+    notes = {"ready": "值班员举起文件袋，访客伸手靠近，还未碰到袋底。",
+             "joint": "访客掌心托牢袋底，值班员的指尖仍捏着袋口。",
+             "release": "值班员松开指尖收手，访客把文件袋稳稳抱在身前。"}
+
+    def mark(phase):
+        return {"id": relay["id"], "phase": phase, "basis": notes[phase]}
+
+    for phase, offset in (("ready", 2450), ("joint", 2675)):
+        frame = {"segment_index": 1, "offset_ms": offset, "framing": frames["first"]["framing"],
+                 "visual_note": notes[phase], "events": [], "handoff_marks": [mark(phase)]}
+        reply["operations"].append({"path": "shots[0].frames.samples", "insert": len(frames["samples"]),
+                                    "value": frame})
+        frames["samples"].append(frame)
+    frames["last"].update(events=[_followup_event({"state": "held", "actor_id": relay["receiver_id"]})],
+                          handoff_marks=[mark("release")], visual_note=notes["release"])
+    reply["operations"].extend({"path": f"shots[0].frames.last.{leaf}", "value": frames["last"][leaf]}
+                               for leaf in ("events", "handoff_marks", "visual_note"))
+    return ir, plan, reply, valid
+
+
+@pytest.mark.parametrize("recipient", ["guest", "tech"])
+def test_required_handoff_carries_across_cut(recipient):
+    _, plan, _, valid = _staging_trial()
+    valid["shots"][1]["frames"]["first"]["events"].append(
+        _followup_event({"state": "held", "actor_id": recipient}))
+    with pytest.raises(SpatialIrError) as err:
+        compile_chapter(valid, plan)
+    assert err.value.code == "HANDOFF_POST_RELEASE_CONFLICT"
+    assert err.value.path == "shots[1].frames.first"
+    assert err.value.evidence["receiver_id"] == "staff"
+
+
+def test_unfrozen_relay_cannot_unlock_a_frozen_receipt():
+    _, plan, _, valid = _relay_trial(bound=False)
+    with pytest.raises(SpatialIrError) as err:
+        compile_chapter(valid, plan)
+    assert err.value.code == "HANDOFF_POST_RELEASE_CONFLICT"
+
+
+def test_replaying_another_timeline_does_not_erase_post_release_obligation():
+    _, plan, _, valid = _staging_trial()
+    valid["flashbacks"] = [{"id": "past", "initial": copy.deepcopy(valid["initial"])}]
+    valid["shots"][1]["timeline"] = "past"
+    past_start = valid["shots"][1]["frames"]["first"]["events"].pop()
+    valid["flashbacks"][0]["initial"]["actors"]["staff"] = past_start["to"]
+    valid["shots"][2]["frames"]["first"]["events"].clear()
+    checked = compile_chapter(valid, plan)
+    prop = lambda shot: next(row for row in shot["frame_prop_states"]["lf"] if row["id"] == "folder")
+    assert prop(checked["shots"][1])["holder"] == "访客乙"
+    assert prop(checked["shots"][2])["holder"] == "值班员甲"
+    valid["shots"][2]["frames"]["last"]["events"].append(
+        _followup_event({"state": "held", "actor_id": "guest"}))
+    with pytest.raises(SpatialIrError) as err:
+        compile_chapter(valid, plan)
+    assert err.value.code == "HANDOFF_POST_RELEASE_CONFLICT"
+    assert err.value.path == "shots[2].frames.last"
+
+
+@pytest.mark.parametrize("mode", ["no_permission", "wrong_region", "valid", "repair_cannot_remove"])
+def test_followup_placement_requires_its_own_frozen_permission(mode):
+    ir, plan, reply, valid = _staging_trial()
+    goal, = plan["required_handoffs"]
+    loc = goal["reach"]["receiver"]
+    actual = {"space_id": "hall", "region_id": "bench"} if mode == "wrong_region" else loc
+    event = _followup_event({"state": "placed", "location": actual})
+    valid["shots"][0]["frames"]["last"]["events"].append(event)
+    if mode != "no_permission":
+        goal["allow_followup_placement"] = {"beat_ref": goal["beat_ref"], "location": loc}
+        ir["plan_sha256"] = valid["plan_sha256"] = plan_digest(plan)
+    if mode in {"no_permission", "wrong_region"}:
+        with pytest.raises(SpatialIrError) as err:
+            compile_chapter(valid, plan)
+        assert err.value.code == "HANDOFF_POST_RELEASE_CONFLICT"
+    else:
+        compiled = compile_chapter(valid, plan)
+        prop = next(row for row in compiled["shots"][0]["frame_prop_states"]["lf"] if row["id"] == "folder")
+        assert prop["state"] == "placed"
+    if mode == "repair_cannot_remove":
+        ir["shots"][0]["frames"]["last"]["events"].append(event)
+        reply["operations"].append({"path": "shots[0].frames.last.events", "value": []})
+        recorded = []
+        session = DirectorRepair(ir, plan, request_compile_patch=pytest.fail, request_audit_patch=lambda _: reply,
+                                 record=lambda *args: recorded.append(args))
+        draft = session.compile_initial()
+        assert session.repair_audit_candidate(draft, list(required_handoff_findings(draft)), round_no=1) is None
+        assert recorded[-1][1]["diagnostic"]["code"] == "UNAUTHORIZED_HANDOFF_FOLLOWUP_EDIT"
+        assert session.source_for(draft) == ir
+
+
+def test_bound_cross_shot_placement_keeps_the_legitimate_original_path():
+    _, plan, _, valid = _staging_trial()
+    loc = {"space_id": "station", "region_id": "table"}
+    valid["shots"][1]["frames"]["last"]["events"].append(_followup_event({"state": "placed", "location": loc}))
+    plan["required_handoffs"][0]["allow_followup_placement"] = {"beat_ref": 2, "location": loc}
+    valid["plan_sha256"] = plan_digest(plan)
+    checked = compile_chapter(valid, plan)
+    prop = next(row for row in checked["shots"][1]["frame_prop_states"]["lf"] if row["id"] == "folder")
+    assert prop["state"] == "placed" and prop["space_id"] == "station"
+
+
+@pytest.mark.parametrize("mode", [
+    "abstain", "transfer", "temporary_staging", "return", "third_party", "no_op_write", "frozen_relay",
+])
 def test_required_goal_through_actual_repair_commit_and_readback(tmp_path, mode):
-    adopt = mode != "abstain"
-    ir, plan, reply, valid = _staging_trial() if mode == "temporary_staging" else _without_witness("remove_transfer")
-    (tmp_path / "trial.json").write_text(json.dumps([ir, plan, reply, valid, adopt], ensure_ascii=False),
+    if mode == "frozen_relay":
+        ir, plan, reply, valid = _relay_trial()
+    elif mode in {"abstain", "transfer"}:
+        ir, plan, reply, valid = _without_witness("remove_transfer")
+    else:
+        ir, plan, reply, valid = _staging_trial()
+    recipient = {"return": "guest", "third_party": "tech", "no_op_write": "staff"}.get(mode)
+    if recipient:
+        reply["operations"].append({"path": "shots[0].frames.last.events",
+                                    "value": [_followup_event({"state": "held", "actor_id": recipient})]})
+    (tmp_path / "trial.json").write_text(json.dumps([ir, plan, reply, valid, mode], ensure_ascii=False),
                                          encoding="utf-8")
     root = Path(__file__).resolve().parents[2]
     env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
@@ -167,7 +299,11 @@ from step01_v2.handoff import build_bound_handoff
 from step01_v2.handoff_evidence import required_handoff_findings
 from step01_v2.repair import DirectorRepair
 
-source, plan, reply, expected, adopt = json.loads(Path("trial.json").read_text(encoding="utf-8"))
+source, plan, reply, expected, mode = json.loads(Path("trial.json").read_text(encoding="utf-8"))
+reject = {"return": "HANDOFF_POST_RELEASE_CONFLICT", "third_party": "HANDOFF_POST_RELEASE_CONFLICT",
+          "no_op_write": "UNAUTHORIZED_HANDOFF_FOLLOWUP_EDIT"}.get(mode)
+adopt = mode != "abstain" and reject is None
+recorded = []
 directory = Path(rt.CHAPTER_DIR).resolve()
 assert directory.is_relative_to((Path.cwd() / "output").resolve())
 directory.mkdir(parents=True, exist_ok=True)
@@ -179,7 +315,7 @@ def audit_stub(novel, plan, script, **kw):
 def respond(packet):
     calls.append(copy.deepcopy(packet))
     assert packet["blocking"][0]["entity_id"] == "handoff"
-    if adopt:
+    if mode != "abstain":
         assert all(op["path"] in packet["allow_samples_insert" if "insert" in op else "allowed_updates"]
                    for op in reply["operations"]), packet
     if source["initial"]["props"]["tray"].get("actor_id") == "staff":
@@ -190,10 +326,11 @@ def respond(packet):
             if scope["entity_id"] == "tray":
                 assert scope["path"] != "shots[0].frames.first.events"
                 assert scope["allowed_ops"] == ["set_prop"]
-    return reply if adopt else {"abstain": True}
+    return {"abstain": True} if mode == "abstain" else reply
 
 source_before = copy.deepcopy(source)
-session = DirectorRepair(source, plan, request_compile_patch=offline, request_audit_patch=respond, audit_limit=1)
+session = DirectorRepair(source, plan, request_compile_patch=offline, request_audit_patch=respond,
+                         audit_limit=1, record=lambda *record: recorded.append(record))
 candidate = session.compile_initial()
 assert list(required_handoff_findings(candidate))
 with (patch.object(socket.socket, "connect", offline), patch.object(socket.socket, "connect_ex", offline),
@@ -206,6 +343,9 @@ assert session.audit_calls == 1 and len(calls) == 1, (session.last_rejection, re
 if not adopt:
     assert result["status"] == "BLOCK" and not rt.OUTPUT_FILE.is_file(), result
     assert any(i["code"] == "DIRECTOR_REQUIRED_HANDOFF_UNPROVEN" for i in result["blocking"]), result
+    if reject:
+        failed, = [payload for key, payload in recorded if key == "rejected_patch"]
+        assert failed["diagnostic"]["code"] == reject, failed
 else:
     assert result["status"] == "COMMITTED", (session.last_rejection, result)
     assert session.source_for(saved) == expected
@@ -214,6 +354,11 @@ else:
     receipt = build_bound_handoff(expected, plan, directory)
     assert receipt["source_binding"]["script_revision"] == result["revision"]
     assert on_disk["shots"][0]["director_handoffs"] == compile_chapter(expected, plan)["shots"][0]["director_handoffs"]
+    if mode == "frozen_relay":
+        assert [p["id"] for p in on_disk["shots"][0]["director_handoffs"]] == ["handoff", "independent_relay"]
+        assert receipt["props"]["folder"]["actor_id"] == "guest"
+    if mode == "temporary_staging":
+        assert receipt["props"]["folder"]["actor_id"] == "staff"
     # Same baseline, frozen authorization and payload must yield the same result twice.
     again = DirectorRepair(source, plan, request_compile_patch=offline, request_audit_patch=respond, audit_limit=1)
     before = again.compile_initial()

@@ -10,7 +10,7 @@ from .authoring import compile_with_local_repair
 from .chapter import _compile, compile_chapter
 from .compiler import DIRECTOR_SCHEMA, SpatialIrError, _framing, _list, _object, _registry, _space_data, _text
 from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE, parse_handoff_marks
-from .handoff_evidence import handoff_staging_conflicts, verify_handoff_staging
+from .handoff_evidence import handoff_staging_conflicts, verify_handoff_repair, verify_handoff_staging
 from .repair_event_scope import EventScopes, target_entity
 
 AUDIT_REPAIR_PROMPT = """
@@ -25,7 +25,8 @@ events 的 value 必须是 JSON 数组，framing 的 value 必须是 JSON 对象
 AUDIT_REPAIR_PROMPT += (
     "\n" + FRAME_GUIDANCE + "\n" + HANDOFF_GUIDANCE
     + "\nOnly add or change marks for the goal IDs in handoff_mark_scopes; preserve every other mark. "
-    "The goal rows themselves are never writable."
+    "The goal rows themselves are never writable. Do not add, remove or change independent events "
+    "after the authorized release; preserve the receiver until an independently frozen change."
     "\nFor handoff_staging_conflicts, an occupied prop may be placed only at the listed receiver position "
     "before joint support, then picked up by the same receiver after release, with visible, plausible actions. "
     "Preserve the first-frame state and later transfers. If no supported staging is possible, abstain. "
@@ -349,10 +350,10 @@ class DirectorRepair:
         handoffs = _handoff_scopes(candidate, scopes)
         conflicts = {}
         if handoffs:
-            canonical, ledger = _compile(original, self._plan)
+            canonical, old_ledger = _compile(original, self._plan)
             handoffs = _handoff_scopes(canonical, scopes)
             for i, goals in handoffs.items():
-                if deps := handoff_staging_conflicts(original["shots"][i], ledger.shots[i], goals):
+                if deps := handoff_staging_conflicts(original["shots"][i], old_ledger.shots[i], goals):
                     conflicts[i] = deps
                     allowed.add(("shots", i, "frames", "last", "visual_note"))
                     for path in allowed | insert:
@@ -388,6 +389,8 @@ class DirectorRepair:
             updated = _apply(original, response, allowed, insert, event_scopes,
                              handoffs=handoffs, known_handoffs=known_handoffs)
             compiled, ledger = _compile(updated, self._plan)
+            if handoffs:
+                verify_handoff_repair(original, updated, old_ledger, ledger, compiled["shots"], handoffs)
             verify_handoff_staging(updated, compiled, ledger, conflicts)
             from step01_script_gen.constraints.world_state import replay_world_state
 
