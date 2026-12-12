@@ -6,18 +6,90 @@ from dataclasses import asdict
 from .compiler import SpatialIrError, _list, _location, _object, _ref, _registry, _text
 
 _PHASES = ("ready", "joint", "release")
+_GOAL_FIELDS = ("prop_id", "giver_id", "receiver_id", "reach")
+_REQUIRED_CODE = "DIRECTOR_REQUIRED_HANDOFF_UNPROVEN"
+
+
+def _goal_payload(key, goal, ledger, regions, path):
+    prop = _ref(goal["prop_id"], ledger.props, path + ".prop_id")
+    giver = _ref(goal["giver_id"], ledger.actors, path + ".giver_id")
+    receiver = _ref(goal["receiver_id"], ledger.actors, path + ".receiver_id")
+    reach = _object(goal["reach"], path + ".reach", required=("giver", "receiver"))
+    both_hands = goal.get("receiver_both_hands", False)
+    if giver == receiver or type(both_hands) is not bool:
+        raise SpatialIrError("INVALID_HANDOFF", path, "A transfer needs distinct participants and a boolean hands rule")
+    return {"id": key, "prop_id": prop, "giver_id": giver, "receiver_id": receiver,
+            "reach": {role: asdict(_location(reach[role], regions, path + ".reach." + role))
+                      for role in ("giver", "receiver")},
+            **({"receiver_both_hands": True} if both_hands else {})}
+
+
+def _region_index(ledger):
+    return {sid: {r["id"] for r in spec["regions"]} for sid, spec in ledger.spaces.items()}
+
+
+def bind_required_handoffs(plan, projected_shots, ledger):
+    """Resolve plan-owned obligations without trusting any authored goal or mark."""
+    origin = "plan.required_handoffs"
+    requirements = _registry(plan.get("required_handoffs", []), origin,
+                             required=("beat_ref", *_GOAL_FIELDS), optional=("receiver_both_hands",))
+    by_shot = {}
+    regions = _region_index(ledger)
+    for i, (key, goal) in enumerate(requirements.items()):
+        path = f"{origin}[{i}]"
+        beat = goal["beat_ref"]
+        if type(beat) is not int or not 1 <= beat <= len(plan.get("shot_beats") or []):
+            raise SpatialIrError("INVALID_HANDOFF_BEAT", path + ".beat_ref",
+                                 "Expected a registered frozen beat")
+        linked = [j for j, row in enumerate(projected_shots) if beat in row["plan_refs"]["beats"]]
+        if len(linked) != 1:
+            raise SpatialIrError("HANDOFF_BEAT_NOT_UNIQUE", path + ".beat_ref",
+                                 "The required transfer must bind to exactly one authored shot")
+        by_shot.setdefault(linked[0], []).append(_goal_payload(key, goal, ledger, regions, path))
+    return by_shot
+
+
+def required_handoff_findings(script):
+    """Keep a missing certificate blocking even when an independent audit is silent."""
+    for shot in script.get("shots") or ():
+        if not isinstance(shot, dict):
+            continue
+        required = shot.get("director_required_handoffs") or ()
+        if not required:
+            continue
+        certificates = {row["id"]: row for row in shot.get("director_handoffs") or ()}
+        for i, goal in enumerate(required):
+            certificate = certificates.get(goal["id"], {})
+            if (all(certificate.get(k) == v for k, v in goal.items())
+                    and tuple(o.get("phase") for o in certificate.get("observations") or ()) == _PHASES):
+                continue
+            idx = shot["index"]
+            path = f"director_required_handoffs[{i}]"
+            yield {"code": _REQUIRED_CODE, "severity": "hard",
+                   "message": "冻结计划要求此交接，但缺少有效的可达、共持和松手证据。",
+                   "shot_id": idx, "entity_id": goal["id"], "field_path": path,
+                   "repair_targets": [{"shot_id": str(idx), "field_path": path}], "repairable": True}
 
 
 def _frame_id(index, count):
     return "ff" if index == 0 else "lf" if index == count - 1 else f"kf{index - 1}"
 
 
-def verify_handoffs(raw, shot, ledger, path):
+def verify_handoffs(raw, shot, ledger, path, *, required=(), locked_ids=()):
     """Validate authored observations against ordered, already replayed states."""
     where = path + ".handoffs"
-    goals = _registry(raw.get("handoffs", []), where,
-                      required=("prop_id", "giver_id", "receiver_id", "reach"),
-                      optional=("receiver_both_hands",))
+    regions = _region_index(ledger)
+    frozen = {row["id"]: row for row in required}
+    authored = _registry(raw.get("handoffs", []), where,
+                         required=_GOAL_FIELDS, optional=("receiver_both_hands",))
+    goals = {key: (goal, f"{path}.director_required_handoffs[{i}]")
+             for i, (key, goal) in enumerate(frozen.items())}
+    for i, (key, goal) in enumerate(authored.items()):
+        at = f"{where}[{i}]"
+        normalized = _goal_payload(key, goal, ledger, regions, at)
+        if key in locked_ids and (key not in frozen or normalized != frozen[key]):
+            raise SpatialIrError("HANDOFF_GOAL_DRIFT", at, "Authoring cannot replace or move a frozen transfer goal")
+        goals.setdefault(key, (normalized, at))
     frames = raw["frames"]
     raw_frames = (frames["first"], *frames.get("samples", ()), frames["last"])
     marked = {key: {} for key in goals}
@@ -34,21 +106,19 @@ def verify_handoffs(raw, shot, ledger, path):
     if not goals:
         return []
 
-    regions = {sid: {r["id"] for r in spec["regions"]} for sid, spec in ledger.spaces.items()}
     results = []
-    for goal_index, (key, goal) in enumerate(goals.items()):
-        at = f"{where}[{goal_index}]"
-        prop = _ref(goal["prop_id"], ledger.props, at + ".prop_id")
-        giver = _ref(goal["giver_id"], ledger.actors, at + ".giver_id")
-        receiver = _ref(goal["receiver_id"], ledger.actors, at + ".receiver_id")
-        reach = _object(goal["reach"], at + ".reach", required=("giver", "receiver"))
-        positions = {giver: _location(reach["giver"], regions, at + ".reach.giver"),
-                     receiver: _location(reach["receiver"], regions, at + ".reach.receiver")}
+    for key, (goal, at) in goals.items():
+        prop, giver, receiver = (goal[k] for k in ("prop_id", "giver_id", "receiver_id"))
+        reach = goal["reach"]
+        positions = {actor: _location(reach[role], regions, at + ".reach." + role)
+                     for role, actor in (("giver", giver), ("receiver", receiver))}
         both_hands = goal.get("receiver_both_hands", False)
-        if giver == receiver or type(both_hands) is not bool:
-            raise SpatialIrError("INVALID_HANDOFF", at, "A transfer needs distinct participants and a boolean hands rule")
         evidence = marked[key]
         if not all(x in evidence for x in _PHASES):
+            if key in frozen:
+                # Drafts can enter the existing bounded repair path. The actual
+                # quality/commit gate blocks until the certificate exists.
+                continue
             raise SpatialIrError("HANDOFF_SEQUENCE_MISSING", at,
                                  "Visible ready, joint support and release need separate frame evidence")
         begin, joint, end = (evidence[x][0] for x in _PHASES)
@@ -70,8 +140,6 @@ def verify_handoffs(raw, shot, ledger, path):
                               for p, s in shot.frames[joint].props.items()):
             raise SpatialIrError("HANDOFF_HANDS_OCCUPIED", shot.frames[joint].source_path,
                                  "The two-handed receiver must not still hold another registered prop")
-        results.append({"id": key, "prop_id": prop, "giver_id": giver, "receiver_id": receiver,
-                        "reach": {k: asdict(v) for k, v in positions.items()},
-                        "observations": [{"phase": phase, "frame": _frame_id(evidence[phase][0], len(shot.frames)),
+        results.append({**goal, "observations": [{"phase": phase, "frame": _frame_id(evidence[phase][0], len(shot.frames)),
                                           "basis": evidence[phase][1]} for phase in _PHASES]})
     return results

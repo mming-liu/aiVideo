@@ -89,7 +89,7 @@ def build_bound_handoff(source, plan, chapter_dir):
         for field in ("duration_sec", "spatial_continuity", "spatial_transitions",
                       "frame_coverage", "frame_assets", "frame_prop_states", "director_prop_availability",
                       "director_state_delta", "director_vehicle_locations", "motion_segments", "speech",
-                      "director_frame_views", "director_handoffs"):
+                      "director_frame_views", "director_handoffs", "director_required_handoffs"):
             if planned.get(field) != actual.get(field):
                 raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", f"shots[{i}].{field}",
                                      "Committed executable field differs from the frozen projection")

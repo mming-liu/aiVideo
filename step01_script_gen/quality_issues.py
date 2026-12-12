@@ -3612,6 +3612,11 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
     # 旧格式脚本（无 spatial_contract）不产生 finding，不推定空间关系已验证。
     from shared.spatial_contract import spatial_contract_findings
     issues.extend(Issue(**record) for record in spatial_contract_findings(script))
+    if any(isinstance(row, dict) and row.get("director_required_handoffs")
+           for row in script.get("shots") or ()):
+        from step01_v2.handoff_evidence import required_handoff_findings
+
+        issues.extend(Issue(**record) for record in required_handoff_findings(script))
     from step01_script_gen.constraints.world_state import replay_world_state
     issues.extend(Issue(**record) for record in replay_world_state(script)["findings"])
     if _cf_failures:
