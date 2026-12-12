@@ -221,6 +221,8 @@ import socket
 from pathlib import Path
 from unittest.mock import patch
 from shared.quality_gate import compute_script_revision
+from shared.plan_cache import plan_digest
+from step01_script_gen.plan_feasibility_parts.contract_checks import plan_identity
 from step01_script_gen import audit
 from step01_script_gen import main
 from step01_script_gen.orchestrator import runtime as rt
@@ -262,7 +264,22 @@ with patch.object(socket.socket, "connect", offline), patch.object(audit, "run_s
         assert tampered["status"] == "BLOCK", tampered
         assert "director_projection_drift: shots[0].subtitle" in tampered["detail"], tampered
         assert not calls, calls
-    saved, result = main._commit_step01_outputs(candidate, source_text, plan=plan, bind_identity=True,
+        other = copy.deepcopy(plan)
+        other["required_handoffs"] = [{"id": "new-goal", "beat_ref": 1, "prop_id": "folder",
+            "giver_id": "guest", "receiver_id": "staff", "reach": {
+                "giver": {"space_id": "hall", "region_id": "bench"},
+                "receiver": {"space_id": "hall", "region_id": "counter"}}}]
+        assert plan_identity(other) == plan_identity(plan)
+        assert plan_digest(other) != plan_digest(plan)
+        for mismatch in (other, None):
+            _, blocked = main._commit_step01_outputs(candidate, source_text, plan=mismatch, bind_identity=True,
+                                                      prior_handoff_revision="", director_repair=session)
+            assert blocked["status"] == "BLOCK", blocked
+            assert blocked["blocking"][0]["code"] == "PLAN_BINDING_MISMATCH", blocked
+            assert blocked["audit_status"] == "not_run" and "checkpoint_cp2" not in blocked, blocked
+            assert not calls and session.audit_calls == 0 and not rt.OUTPUT_FILE.is_file()
+    supplied = {k: copy.deepcopy(plan[k]) for k in reversed(plan)}
+    saved, result = main._commit_step01_outputs(candidate, source_text, plan=supplied, bind_identity=True,
                                                 prior_handoff_revision="", director_repair=session)
 assert result["status"] == "COMMITTED", (result["detail"], result.get("blocking"))
 assert len(calls) == 1, calls

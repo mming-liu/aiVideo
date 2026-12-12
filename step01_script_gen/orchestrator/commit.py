@@ -589,6 +589,23 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                      "blocking": [], "reused_audit": False, "detail": ""}
     _mrt._metrics_inc("commit.attempts")
 
+    if director_repair is not None:
+        # The same snapshot is used by the audit, cache and publication. A
+        # stale submission must not write CP2 or enter the repair loop.
+        from step01_v2.compiler import SpatialIrError
+
+        plan = copy.deepcopy(plan)
+        try:
+            director_repair.verify_commit_plan(script, plan)
+        except ValueError as exc:
+            code = exc.code if isinstance(exc, SpatialIrError) else "director_source_unverified"
+            blocking = [{"code": code, "severity": "blocking", "message": str(exc)}]
+            summary.update(blocking=blocking, detail=f"{code}: {exc}",
+                           audit_status="not_run", repair_outcome="director_binding_failed")
+            _write_blocked_manifest(compute_script_revision(script), run_id=run_id,
+                                    detail=summary["detail"], blocking=blocking, audit_status="not_run")
+            return script, summary
+
     # S36：提交前硬门。身份缺失可由此刻生效 scope 补齐；已有值与 scope 冲突
     # 必须拒收，不能用「补正确值」覆盖错章/错部。此检查在质量门与审计之前，
     # 保证三份产物、revision 与执行绑定看到同一身份。

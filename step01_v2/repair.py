@@ -308,6 +308,15 @@ class DirectorRepair:
             raise ValueError("No verified Authoring IR for this candidate revision")
         return deepcopy(self._sources[digest])
 
+    def verify_commit_plan(self, candidate, plan):
+        """Bind the submission, session and registered IR before any audit."""
+        source = self.source_for(candidate)
+        if not isinstance(plan, dict) or not plan or not (
+            plan_digest(plan) == plan_digest(self._plan) == source["plan_sha256"]
+        ):
+            raise SpatialIrError("PLAN_BINDING_MISMATCH", "plan_sha256",
+                                 "The submission, repair session and Authoring IR must share one frozen plan")
+
     def verify_candidate(self, candidate):
         """Commit may accept only a fresh projection of a verified source."""
         from step01_script_gen.director_projection import projection_drift
