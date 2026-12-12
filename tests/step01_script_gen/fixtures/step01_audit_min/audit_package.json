@@ -1,4 +1,4 @@
-{
+﻿{
  "schema": "step01.audit_package/1",
  "created_at": "2026-10-30",
  "status": "fixture_self_contained",
@@ -34,7 +34,7 @@
   "status": "fixture"
  },
  "audit_contract": {
-  "rule_source_fingerprint": "cbedda63e7ad83f8",
+  "rule_source_fingerprint": "86aae63543ddbd75",
   "audit_prompt_version": "0cdbab36086d",
   "duration_band": {
    "min": 60,
