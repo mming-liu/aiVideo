@@ -123,7 +123,8 @@ def _state_of(entry) -> str | None:
     if presence == "absent":
         return ABSENT
     sid, rid = _support_ids(entry)
-    sid = sid or "?"
+    if not sid:
+        return None
     return f"{sid}:{rid}" if rid else sid
 
 
@@ -439,8 +440,28 @@ def _check_continuity_fields(shot: dict, shot_id, by_index: dict, findings: list
             shot_id=shot_id, field_path="spatial_continuity.prev_shot"))
 
 
+def _outside_frame(framing: dict, state: str) -> bool:
+    """Omission is justified only when explicit coverage excludes this location."""
+    cov, assets = framing.get("coverage"), framing.get("assets")
+    if not isinstance(cov, dict) or cov.get("coverage") not in ("full", "partial"):
+        return False
+    space, _, region = state.partition(":")
+    scoped_space = cov.get("space_id")
+    if not _nonblank(scoped_space):
+        return False
+    if scoped_space != space:
+        return isinstance(assets, list) and space not in assets
+    excluded = cov.get("excluded_regions")
+    included = cov.get("included_regions")
+    return bool(region and (
+        isinstance(excluded, list) and region in excluded
+        or cov["coverage"] == "partial" and isinstance(included, list)
+        and included and region not in included
+    ))
+
+
 def _check_timeline(shot_id, timeline: list[tuple[str, dict]], raw_transitions,
-                    findings: list[dict]) -> None:
+                    findings: list[dict], *, framing: dict) -> None:
     """时间线 = [(帧 id, {人名: 状态})]。检查每次状态改变是否由合法转移覆盖。"""
     if raw_transitions is None:
         raw_transitions = []
@@ -484,7 +505,7 @@ def _check_timeline(shot_id, timeline: list[tuple[str, dict]], raw_transitions,
         seq: list = []
         unknown = False
         for j in range(i0, i1 + 1):
-            st = timeline[j][1].get(name, ABSENT)
+            st = timeline[j][1].get(name)
             if st is None:
                 unknown = True
                 break
@@ -509,19 +530,29 @@ def _check_timeline(shot_id, timeline: list[tuple[str, dict]], raw_transitions,
     for _, states in timeline:
         names.update(states)
     for name in sorted(names):
-        for i in range(len(timeline) - 1):
-            a = timeline[i][1].get(name, ABSENT)
-            b = timeline[i + 1][1].get(name, ABSENT)
-            if a is None or b is None or a == b:
+        last = None
+        for i, (fid, states) in enumerate(timeline):
+            b = states.get(name)
+            if b is None:
+                if (last is not None and last[0] == i - 1 and last[1] != ABSENT
+                        and name not in states and not _outside_frame(framing.get(fid, {}), last[1])):
+                    findings.append(_finding(
+                        "spatial_transition_missing", "hard",
+                        f"{name} 在 {fid} 未记录，不能推定离场。请交代仍在场但出画/遮挡，"
+                        "或明确离场与转移依据。",
+                        shot_id=shot_id, frame_id=fid, entity_id=name,
+                        field_path=f"frame_layouts.{fid}"))
                 continue
-            if any(s <= i and e >= i + 1 for s, e in covers.get(name, [])):
-                continue
-            findings.append(_finding(
-                "spatial_transition_missing", "hard",
-                f"{name} 在 {timeline[i][0]}→{timeline[i + 1][0]} 的空间状态由 {a} 变为 {b}，"
-                f"但没有覆盖该段的转移记录（须写明 start/end、from/to 与 event）",
-                shot_id=shot_id, frame_id=timeline[i + 1][0], entity_id=name,
-                field_path="spatial_transitions"))
+            if last is not None:
+                j, a = last
+                if a != b and not any(s <= j and e >= i for s, e in covers.get(name, [])):
+                    findings.append(_finding(
+                        "spatial_transition_missing", "hard",
+                        f"{name} 在 {timeline[j][0]}→{fid} 的已知空间状态由 {a} 变为 {b}，"
+                        "但没有覆盖该段的转移记录（须写明 start/end、from/to 与 event）",
+                        shot_id=shot_id, frame_id=fid, entity_id=name,
+                        field_path="spatial_transitions"))
+            last = (i, b)
 
 
 def _last_frame_states(shot: dict) -> dict[str, str | None] | None:
@@ -586,7 +617,24 @@ def spatial_contract_findings(script: dict) -> list[dict]:
             if prev_states is not None:
                 timeline.append(("prev", prev_states))
         timeline += [(fid, _states_of_frame(entries)) for fid, entries in frame_entries_of(shot)]
-        _check_timeline(shot_id, timeline, shot.get("spatial_transitions"), findings)
+        coverage = shot.get("frame_coverage")
+        assets = shot.get("frame_assets")
+        framing = {}
+        for fid, _ in timeline:
+            if fid == "prev":
+                continue
+            row = {}
+            for key, table in (("coverage", coverage), ("assets", assets)):
+                if not isinstance(table, dict):
+                    continue
+                if fid.startswith("kf"):
+                    kfs = table.get("kfs")
+                    i = int(fid[2:])
+                    row[key] = kfs[i] if isinstance(kfs, list) and i < len(kfs) else None
+                else:
+                    row[key] = table.get(fid)
+            framing[fid] = row
+        _check_timeline(shot_id, timeline, shot.get("spatial_transitions"), findings, framing=framing)
     return findings
 
 

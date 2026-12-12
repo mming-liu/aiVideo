@@ -852,7 +852,7 @@ def test_all_entry_points_route_through_one_commit_function():
     assert src.count("_commit_step01_outputs(") >= 3, "三条入口都要调它"
     # BEST-GUARD 体内不得出现落盘调用
     start = src.index("def _cross_run_best_guard(")
-    end = src.index("def main() -> None:")
+    end = src.index("def main(")
     body = src[start:end]
     for forbidden in ("atomic_dump_json", "_adj(", "finalize_step01_script",
                       "_ensure_hook_quality", "_write_step01_quality_gate"):

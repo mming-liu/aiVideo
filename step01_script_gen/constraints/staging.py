@@ -22,7 +22,7 @@ _ZONES = (
     re.compile(r"中舱|中段|中部|^(?:cabin|midship|middle)(?:_|$)", re.I),
     re.compile(r"船尾|船梢|舟尾|车尾|^(?:stern|rear)(?:_|$)", re.I),
 )
-_VEHICLE = re.compile(r"[船舟车筏轿]|skiff|boat|cart|carriage", re.I)
+_VEHICLE = re.compile(r"[船舟车筏轿]|载具|\b(?:vehicle|skiff|boat|cart|carriage)\b", re.I)
 _HIDDEN = re.compile(r"收纳|暗格|座(?:板|位)?下|坐板下|板下|甲板下|车底")
 _CONTACT = r"(?:掌掴|一掌(?:打|击)|扇(?:了)?(?:一个|一记|一)?(?:耳光|巴掌)|搀扶|扶住|抱住|握住[^，。；]{0,6}(?:手|腕))"
 _LOOK = re.compile(r"(?:看向|望向|瞥向|转眼望向|目光投向|视线落向)")
@@ -94,6 +94,19 @@ def _pair(text, layouts):
                 yield actor, target
 
 
+def registered_vehicle_asset(registered, scene_objects):
+    """A space's registered scene object, or None for non-vehicle spaces."""
+    asset_id = registered.get("scene_object") or registered.get("name") or ""
+    obj = scene_objects.get(asset_id) if isinstance(asset_id, str) else None
+    obj = obj if isinstance(obj, dict) else {}
+    category = str(obj.get("category") or "").strip()
+    # A declared category outranks descriptive names (e.g. 车站 is a location).
+    if category:
+        return obj if _VEHICLE.search(category) else None
+    names = "%s %s" % (asset_id, registered.get("name") or "")
+    return obj if _VEHICLE.search(names) else None
+
+
 def staging_findings(shot, frame_text, coverage, assets, layout, spaces, scene_objects):
     """Yield (code, frame, entity, field, message) for one v1 shot."""
     fixed = str(shot.get("camera_movement") or "").strip().lower() in _FIXED
@@ -109,11 +122,8 @@ def staging_findings(shot, frame_text, coverage, assets, layout, spaces, scene_o
     used_spaces.update(a for at in assets.values() for a in at if isinstance(a, str))
     for space_id in sorted(used_spaces & spaces.keys()):
         registered = spaces[space_id]
-        asset_id = registered.get("scene_object") or registered.get("name") or ""
-        obj = scene_objects.get(asset_id) if isinstance(asset_id, str) else None
-        obj = obj if isinstance(obj, dict) else {}
-        names = "%s %s %s" % (asset_id, registered.get("name") or "", obj.get("category") or "")
-        if not _VEHICLE.search(names):
+        obj = registered_vehicle_asset(registered, scene_objects)
+        if obj is None:
             continue
         regions = registered.get("regions")
         labels = {r["id"]: str(r.get("name") or r["id"]) for r in regions

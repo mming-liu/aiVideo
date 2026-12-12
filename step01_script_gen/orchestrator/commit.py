@@ -597,9 +597,9 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         generated_world_state_findings, requires_generated_world_state,
     )
     from shared.spatial_contract import is_v1
-    if not require_world_state and is_v1(script) and requires_generated_world_state(script):
-        # Keep the same protection when resuming an already complete typed draft.
-        require_world_state = not generated_world_state_findings(script)
+    if is_v1(script) and requires_generated_world_state(script):
+        # Cached typed drafts must satisfy the same admission as fresh drafts.
+        require_world_state = True
     if require_world_state and (_world_blocks := generated_world_state_findings(script)):
         detail = "新版跨镜状态声明不完整：%s" % _world_blocks[0]["message"]
         _mrt._logger.error(f"[COMMIT] x {detail}")

@@ -382,8 +382,10 @@ def _normalize_static_subject_frames(script: dict) -> int:
     from step01_script_gen.cross_field_checks import (
         _name_in_frame_entries,
         _norm_name,
+        _static_subject_coverage,
         _static_subject_frame_gap_issues,
     )
+    from shared.spatial_contract import is_v1
 
     if not isinstance(script, dict):
         return 0
@@ -393,10 +395,15 @@ def _normalize_static_subject_frames(script: dict) -> int:
         targets.append(("hook", script["hook"]))
     targets.extend((s.get("index"), s) for s in (script.get("shots") or []) if isinstance(s, dict))
 
+    typed = is_v1(script)
+
     def _sig(entry: dict) -> tuple:
+        support = entry.get("support")
+        support = support if isinstance(support, dict) else {}
         return (str(entry.get("pose") or ""),
                 tuple(sorted(str(s) for s in entry.get("states") or [])),
-                tuple(sorted(str(p) for p in entry.get("props") or [])))
+                tuple(sorted(str(p) for p in entry.get("props") or [])),
+                support.get("id"), support.get("region_id"), entry.get("position"))
 
     for shot_id, shot in targets:
         layouts = shot.get("frame_layouts")
@@ -419,15 +426,20 @@ def _normalize_static_subject_frames(script: dict) -> int:
             if not seen:
                 continue
             first, last = seen[0][1], seen[-1][1]
-            if _sig(first) != _sig(last):
-                continue                      # 中途有变化 → 不自动补，留给 visual_risk
-            bucket = layouts.get("lf" if str(issue.frame_id) == "lf" else "ff")
+            if any(_sig(e) != _sig(first) or e.get("on_screen") is False
+                   or e.get("presence") == "absent" for _, e in seen):
+                continue  # changed position, support or visibility: do not invent an endpoint
+            fid = str(issue.frame_id)
+            bucket = layouts.get(fid)
             if not isinstance(bucket, list) or not bucket:
                 continue
             if _name_in_frame_entries(bucket, name) is not None:
                 continue
-            seed = copy.deepcopy(last if str(issue.frame_id) == "lf" else first)
-            bucket.append(seed)
+            seed = last if fid == "lf" else first
+            covered = _static_subject_coverage(shot, fid, seed)
+            if covered is False or (typed and covered is not True):
+                continue
+            bucket.append(copy.deepcopy(seed))
             shot_changed = True
         if shot_changed:
             changed += 1
@@ -929,8 +941,20 @@ def project_for_commit(script: dict, novel_text: str = "", *, label: str = "落�
     # 布局自愈：已由修复轮改写提交的镜头跳过启发式补齐，防止覆写模型的整镜修复决策。
     _autofill = str(os.getenv("STEP01_LAYOUT_AUTOFILL", "1")).strip().lower() not in (
         "0", "false", "off", "no")
-    _added = (0 if not _autofill
-              else _sync_missing_onscreen_layout_entries(_s, skip_shot_indices=repair_shot_indices))
+    from shared.spatial_contract import frame_entries_of, is_v1
+
+    if is_v1(_s):
+        # A visible subject is necessarily present. Never infer hidden/departed,
+        # invent support, or overwrite an explicit (even conflicting) value.
+        for shot in [*(_s.get("shots") or []), _s.get("hook")]:
+            for _, rows in frame_entries_of(shot):
+                for row in rows:
+                    if isinstance(row, dict) and row.get("on_screen") is True and "presence" not in row:
+                        row["presence"] = "present"
+        _added = 0
+    else:
+        _added = (0 if not _autofill else _sync_missing_onscreen_layout_entries(
+            _s, skip_shot_indices=repair_shot_indices))
     if _added:
         _mrt._logger.info("[FINALIZE] 布局自愈共补齐 %d 条在场角色条目" % _added)
     _s = _msc._strip_runtime_fields(_s)

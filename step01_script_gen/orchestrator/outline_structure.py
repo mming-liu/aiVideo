@@ -331,6 +331,8 @@ def plan_acceptance_problems(plan, novel_text: str = "", *,
     # 身份与路径由生产者给出（工作包 §2.2）：这里只**组合**记录，
     # 不再用正则从问题文案里认编号（复核第 33 轮 P1 的"从正文猜编号"）。
     _out.extend(plan_contract_records(plan, novel_text=novel_text))
+    from step01_script_gen.plan_feasibility_parts.contract_checks import lightweight_voice_fact_records
+    _out.extend(lightweight_voice_fact_records(plan))
     _out.extend(carrier_relation_records(
         plan.get("shot_beats") or [], len(plan_dialogue_lines(plan)),
         len(plan_narration_entries(plan))))

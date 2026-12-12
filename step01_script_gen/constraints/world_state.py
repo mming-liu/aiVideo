@@ -10,7 +10,7 @@ import re
 
 from shared.frame_world_projection import frame_hair_override, persistent_injury_state
 from shared.spatial_contract import frame_entries_of, is_v1
-from step01_script_gen.constraints.staging import staging_findings
+from step01_script_gen.constraints.staging import registered_vehicle_asset, staging_findings
 from step01_script_gen.weapon_states import asserted_marker
 
 PROP_STATES = frozenset({"held", "placed", "lost", "altered"})
@@ -32,7 +32,11 @@ frame_assets 的 ff/lf/kfs 分别登记各帧实拍到的空间实例 id，空�
 需要触碰、搀扶等近身动作时，不能让人物始终留在相反区域；在动作发生前用关键帧的位置和 spatial_transitions 写明靠近。
 同一载具的承载面、船头/中舱/尾部或座舱分区须跨镜一致；镜头局部裁切时不要为省事把必要反应角色
 排出画面，动作受影响的角色可只见局部或由紧邻反应镜承载。没有证据不编造事件。
-**仅写根级 spatial_contract 不算完成**：重复出现的载具在每个相关镜头都要有下列镜级字段，
+**每条 frame_layouts 人物都须填 presence：可见 on_screen=true 时写 present 并填本帧 support；
+仍在场但裁切/遮挡写 present + on_screen=false + visibility_reason，确实离开才写 absent。
+coverage 只认 full/partial/unknown；远景 wide 属于景别，不是覆盖类型。不把前镜/中间帧的人塞进画外。
+仍在可见范围的 placed 道具必须逐帧续记原 id、位置与状态，只有明确转移、遗失或出画才停止续记。
+仅写根级 spatial_contract 不算完成**：重复出现的载具在每个相关镜头都要有下列镜级字段，
 和 frame_layouts 并列，不写进 prompt 字符串。以下是假设只有一个关键帧、仅尾帧放下物件的结构示例；
 请换成实际的镜号、空间/区域 id、持有人和动作，不能照抄示例事实：
 {"spatial_continuity":{"mode":"continuous","prev_shot":1},
@@ -472,19 +476,45 @@ def replay_world_state(script: dict) -> dict:
 
 
 def _recurring_vehicle_frames(script):
-    """Repeated structured bearing evidence, not a match on scene/shot prose."""
+    """Collect repeated IDs from registered frame assets, coverage and support."""
+    script = _obj(script)
+    objects = _obj(script.get("scene_objects"))
+    registry = _seq(_obj(script.get("spatial_contract")).get("spaces"))
+    registered_vehicles = {
+        _s(row.get("id")) for row in registry
+        if isinstance(row, dict) and _s(row.get("id"))
+        and registered_vehicle_asset(row, objects) is not None
+    }
     frames: dict = {}
     shot_ids_by_space: dict = {}
-    for shot in _seq(_obj(script).get("shots")):
+    for shot in _seq(script.get("shots")):
         sid = _obj(shot).get("index")
         if type(sid) is not int:
             continue
-        for fid, entries in frame_entries_of(shot):
-            for row in entries:
-                support = _obj(_obj(row).get("support"))
+        layouts = dict(frame_entries_of(shot))
+        kf_count = max(
+            len(_seq(shot.get("keyframes"))),
+            *(len(_seq(_obj(shot.get(field)).get("kfs")))
+              for field in ("frame_layouts", "frame_assets", "frame_coverage")),
+        )
+        for fid in ("ff", *(f"kf{i}" for i in range(kf_count)), "lf"):
+            ids = {_s(asset) for asset in _seq(_at(shot, "frame_assets", fid))}
+            cov = _obj(_at(shot, "frame_coverage", fid))
+            if cov.get("coverage") in ("full", "partial"):
+                ids.add(_s(cov.get("space_id")))
+            vehicles = ids & registered_vehicles
+            for row in layouts.get(fid, []):
+                row = _obj(row)
+                if row.get("presence") == "absent":
+                    continue
+                support = _obj(row.get("support"))
                 space = _s(support.get("id"))
-                if space and any(k in _s(support.get("kind")) for k in _VEHICLE_SUPPORT_KINDS):
-                    frames.setdefault((sid, fid), set()).add(space)
+                if space and (space in registered_vehicles
+                              or any(k in _s(support.get("kind")) for k in _VEHICLE_SUPPORT_KINDS)):
+                    vehicles.add(space)
+            if vehicles:
+                frames[sid, fid] = vehicles
+                for space in vehicles:
                     shot_ids_by_space.setdefault(space, set()).add(sid)
     recurring = {space for space, shot_ids in shot_ids_by_space.items() if len(shot_ids) >= 2}
     return {key: ids & recurring for key, ids in frames.items() if ids & recurring}

@@ -1002,3 +1002,49 @@ def test_first_sentence_window_survives_pool_and_menu():
     (row,) = [r for r in ctx["rows"] if r["editable"]]
     assert any(c["text"] == first for c in row["_pool"])
     assert first in row["replacements"]
+
+
+def test_answer_needs_the_answer_voice_not_the_question(tmp_path):
+    bad = _answer()
+    bad["facts"][0].update(claim="阿青回答自己要过河送药", beat=2)
+    plan, problems = lw.build_plan(bad, NOVEL)
+    assert not problems
+    findings = plan_acceptance_problems(plan, NOVEL)
+    mismatch = next(p for p in findings if p["code"] == "carrier_fact_speech_act_mismatch")
+    assert mismatch["path"] == "required_facts[0].承载"
+    assert "你要去哪里" in mismatch["reason"]
+    good = copy.deepcopy(bad)
+    good["facts"][0]["beat"] = 3
+    svc = _Svc([bad, good])
+    result = _gen(svc, tmp_path)
+    assert result["executable"], result["failure"]
+    assert svc.schemas == ["lightweight_outline", "lightweight_outline"]
+    for acceptable in (
+        {"claim": "船夫问阿青要去哪里", "carrier": "voice", "beat": 2},
+        {"claim": "阿青回答自己要过河送药", "carrier": "visual", "beat": 3},
+        {"claim": "阿青回答自己要过河送药", "carrier": "voice", "beat": 2,
+         "carriers": [{"event": 1, "beat": 2}, {"event": 1, "beat": 3}]},
+    ):
+        case = _answer()
+        case["facts"][0].update(acceptable)
+        candidate, problems = lw.build_plan(case, NOVEL)
+        assert not problems
+        assert not any(p["code"] == "carrier_fact_speech_act_mismatch"
+                       for p in plan_acceptance_problems(candidate, NOVEL))
+
+
+def test_report_does_not_implicitly_carry_the_followup_order():
+    from step01_script_gen.plan_feasibility_parts.contract_checks import lightweight_voice_fact_records
+
+    report = "粮食已经全部运抵仓库。"
+    order = "马上叫人去封仓门！"
+    claim = "主事人告知伙计粮食已经抵达，并让他们去封仓门"
+    plan = {"lightweight_plan": {"content_verification": "not_run"},
+            "dialogue_lines": [report, order],
+            "required_facts": [claim + "｜承载：B1/台词1"]}
+    assert [p["code"] for p in lightweight_voice_fact_records(plan)] == [
+        "carrier_fact_speech_act_mismatch"]
+    plan["required_facts"] = [claim + "｜承载：B1/台词1、B2/台词2"]
+    assert not lightweight_voice_fact_records(plan)
+    plan["required_facts"] = ["主事人告知伙计粮食已抵达｜承载：B1/台词1"]
+    assert not lightweight_voice_fact_records(plan)

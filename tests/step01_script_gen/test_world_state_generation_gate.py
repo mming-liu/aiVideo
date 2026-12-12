@@ -117,3 +117,51 @@ def test_commit_blocks_fresh_candidate_before_checkpoint_or_audit(tmp_path, monk
     assert manifest["blocking"][0]["code"] == "world_generation_contract_missing"
     assert old_script.read_text(encoding="utf-8") == '{"keep": true}'
     assert not (tmp_path / "step01_audit.json").exists()
+
+
+def test_registered_empty_vehicle_and_id_only_support_require_typed_state():
+    for empty in (True, False):
+        script = _script()
+        script["spatial_contract"]["spaces"][0].update(name="甲号", scene_object="A")
+        script["scene_objects"] = {"A": {"category": "载具"}}
+        for shot in script["shots"]:
+            for fid in ("ff", "lf"):
+                if empty:
+                    shot["frame_layouts"][fid] = []
+                else:
+                    shot["frame_layouts"][fid][0]["support"].pop("kind")
+                    shot["frame_assets"][fid] = []
+                del shot["frame_prop_states"][fid]
+                del shot["frame_coverage"][fid]
+        assert requires_generated_world_state(script)
+        assert _codes(script) == {"world_generation_coverage_missing",
+                                  "world_generation_props_missing"}
+
+
+def test_absent_subject_and_unshown_registered_vehicle_do_not_opt_in():
+    script = _script()
+    for shot in script["shots"]:
+        for fid in ("ff", "lf"):
+            shot["frame_layouts"][fid][0]["presence"] = "absent"
+            shot["frame_layouts"][fid][0]["on_screen"] = False
+            shot["frame_assets"][fid] = []
+            shot["frame_coverage"][fid] = {"coverage": "unknown"}
+    assert not requires_generated_world_state(script)
+
+
+def test_cached_typed_empty_vehicle_still_blocks_incomplete_buckets(tmp_path, monkeypatch):
+    from shared import step01_checkpoint
+    from step01_script_gen.orchestrator import commit, runtime
+
+    def unexpected(*_args, **_kwargs):
+        raise AssertionError("incomplete typed draft reached checkpoint")
+
+    monkeypatch.setattr(runtime, "CHAPTER_DIR", tmp_path)
+    monkeypatch.setattr(step01_checkpoint, "write", unexpected)
+    script = _script()
+    for shot in script["shots"]:
+        shot["frame_layouts"] = {"ff": [], "lf": []}
+        shot.pop("frame_prop_states")
+    _, report = commit._commit_step01_outputs(script, "")
+    assert report["status"] == "BLOCK"
+    assert report["blocking"][0]["code"] == "world_generation_props_missing"

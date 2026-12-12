@@ -779,3 +779,30 @@ def test_unknown_reference_is_rejected_when_no_object_mapping_exists():
          "support": {"id": "UNKNOWN", "region_id": "R1"}}]]}}
     with pytest.raises(SpatialBindingError):
         bound_space_specs(shot, ctx, "kf0")
+
+
+def test_cut_to_other_space_does_not_turn_omission_into_departure_or_entry():
+    from shared.spatial_contract import spatial_contract_findings
+
+    def cut(index, space, person):
+        shot = _shot(index, ff=[_e(person, space=space, region="R1")],
+                     lf=[_e(person, space=space, region="R1")],
+                     cont={"mode": "continuous", "prev_shot": index - 1} if index > 1 else None)
+        shot["frame_assets"] = {"ff": [space], "lf": [space]}
+        shot["frame_coverage"] = {
+            fid: {"coverage": "full", "space_id": space} for fid in ("ff", "lf")}
+        return shot
+
+    cutaway = _script([cut(1, "V", "A"), cut(2, "V2", "B"), cut(3, "V", "A")])
+    assert not _hard(cutaway)
+    cutaway["shots"][1]["frame_coverage"]["ff"] = {"coverage": "unknown"}
+    missing = [i for i in spatial_contract_findings(cutaway) if i["code"] == "spatial_transition_missing"]
+    assert [i["entity_id"] for i in missing] == ["A"]
+    assert "不能推定离场" in missing[0]["message"]
+
+
+def test_known_space_change_cannot_be_hidden_by_an_unobserved_frame():
+    shot = _shot(1, ff=[_e("A", space="V", region="R1")],
+                 kfs=[[_e("B", space="V", region="R1")]],
+                 lf=[_e("A", space="V2", region="R1")])
+    assert "spatial_transition_missing" in _hard(_script([shot]))

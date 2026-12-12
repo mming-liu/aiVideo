@@ -182,7 +182,7 @@ def _cleanup_stale_media_after_commit(status, *, preserve_shots=(),
     )
 
 
-def main() -> None:
+def main() -> int:
     """主流程：读取章节 → 生成脚本 → 生成钩子 → 验证 → 后处理 → 保存.
 
     控制台静默策略：运行期间所有 print()（校验 WARN、LLM 推理过程等）
@@ -210,7 +210,7 @@ def main() -> None:
     # v6.70.2：章节级 single-flight 锁——禁止两个 step01 并发写同一章
     # （09-14 实测两个 Python 进程交错写 step01.log/script_result.json）。
     if not _mrt._acquire_step01_lock():
-        return
+        return 1
 
     _mrt._timing_start()  # v6.70.3: 阶段计时起点（拿锁成功 = 本 run 独占计时器）
     # 每次模型调用记一条**带 run_id** 的台账（2026-10-02 复核：metrics.calls 全空、
@@ -418,7 +418,7 @@ def main() -> None:
                     console_func=_mrt._console,
                     timing_mark_func=_mrt._timing_mark,
                 )
-                return
+                return 0
             from step01_script_gen.outline import plan_acceptance_problems as _plan_acc
             _single_probs = list(_plan_acc(pre_extracted_outline, novel_text) or [])
             if _single_probs:
@@ -531,7 +531,7 @@ def main() -> None:
             if _sa or _pa:
                 _mrt._console(f"  资产: 场景{len(_sa)} / 道具{len(_pa)}")
             _mrt._console("=" * 56)
-            return
+            return _commit_exit_code(_commit_summary)
 
         # 生成脚本（含 JSON 解析重试）
         # LLM 偶发输出损坏的 JSON（DeepSeek 尤甚：内部中文引号未转义/缺逗号等）。
@@ -1447,6 +1447,7 @@ def main() -> None:
         # 恢复 stdout
         sys.stdout = _mrt._REAL_STDOUT
         _mrt._logger.console_silent = False
+        return _commit_exit_code(_commit_summary)
     finally:
         sys.stdout = _mrt._REAL_STDOUT
         _mrt._logger.console_silent = False
@@ -1461,9 +1462,13 @@ def main() -> None:
         _mrt._metrics_dump(_mrt._runtime_path("step01_metrics.json"))  # 调用/修复/时长结构化指标
 
 
+def _commit_exit_code(summary: dict) -> int:
+    return 0 if summary.get("status") == "COMMITTED" else 1
+
+
 if __name__ == "__main__":
     try:
-        main()
+        sys.exit(main())
     except Exception:
         import traceback
         tb = traceback.format_exc()

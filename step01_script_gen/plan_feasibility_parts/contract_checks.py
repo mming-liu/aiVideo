@@ -52,6 +52,7 @@ from .evidence_diag import (
     hook_spoken_quotes,
     parse_carrier_decl,
     shares_terms,
+    shares_run,
     strip_fact_carrier,
     uncovered_fact_clauses
 )
@@ -347,6 +348,63 @@ def _lightweight_multi_carrier_records(facts, beats, lines, narration_count: int
                                                % (i, b, k, beats[b - 1]),
                                                "计划契约：事实承载与节拍载体必须互指"))
     return out
+# Narrow speech-act contradictions only. Similar words or being in the same
+# scene cannot make an interrogative an answer. Leave other semantic judgments
+# to the final audit; a plausible visual/mixed carrier is not rejected here.
+_ASK = re.compile(r"是否|是不是|谁|哪|何(?:人|时|处|故)|怎么|如何|[吗么]\s*$")
+_ASK_ACTION = re.compile(r"追问|询问|逼问|质问|问起|问道|问他|问她|问其|问.+(?:谁|哪|何|吗)")
+_ANSWER_ACTION = re.compile(r"回答|答道|答称|答说|回应|回话|解释|供述|只说|坦言|否认|承认")
+_ANSWER_CONTENT = re.compile(r"(?:未能|没能|没有|没)看清|(?:无法|不能)提供|不知道|不清楚")
+_QUESTION_FOLLOWUP = re.compile(r"(?:快|请|如实|老实|赶紧)?(?:说|回答|告诉我)(?:吧|啊)?")
+_ORDER_CLAIM = re.compile(r"^(?:并(?:让|叫|命|吩咐)|[^，。；]{0,10}打发).{1,36}$")
+_REPORT_CLAIM = re.compile(r"谎称|声称|宣称|解释|报告|告知|说(?:道|是)|告诉")
+_ORDER_VOICE = re.compile(r"奉命|命令|吩咐|下令|务必|快去|赶紧|立刻|马上|(?:让|叫|命|令|请).{1,10}去")
+
+
+def _question_without_answer(line: str) -> bool:
+    sentences = [c.strip() for c in re.split(r"[。；;！!？?]", line) if c.strip()]
+    return bool(sentences and any(_ASK.search(c) for c in sentences)
+                and all((_ASK.search(c) and not _ANSWER_CONTENT.search(c))
+                        or _QUESTION_FOLLOWUP.fullmatch(c) for c in sentences))
+
+
+def lightweight_voice_fact_records(plan: dict) -> list[dict]:
+    """Verify narrowly provable mismatches using the actual referenced audio."""
+    from shared.fact_metadata import split_claim_evidence
+
+    if not plan.get("lightweight_plan") or plan.get("presentation"):
+        return []
+    lines = plan_dialogue_lines(plan)
+    narrations = [str(e.get("text") or "") for e in plan_narration_entries(plan)]
+    out = []
+    for i, fact in enumerate(plan.get("required_facts") or [], 1):
+        refs = [parse_carrier_decl(p) for p in fact_carrier(fact).split("、")]
+        choices = {"台词": lines, "旁白": narrations}
+        if not refs or any(not r or r[1] not in choices or not 1 <= r[2] <= len(choices[r[1]])
+                           for r in refs):
+            continue
+        voices = [str(choices[r[1]][r[2] - 1]) for r in refs]
+        claim, _ = split_claim_evidence(fact)
+        clauses = [c.strip() for c in re.split(r"[，。；,;]", claim) if c.strip()]
+        answer = any(not _ASK_ACTION.search(c) and
+                     (_ANSWER_ACTION.search(c) or _ANSWER_CONTENT.search(c)) for c in clauses)
+        reason = ""
+        if answer and all(_question_without_answer(v) for v in voices):
+            reason = "事实声明回答或获知结果，但已绑定的声音只有提问；不能用提问代替回答。"
+        elif len(clauses) > 1 and _REPORT_CLAIM.search(clauses[0]):
+            order = next((c for c in clauses[1:] if _ORDER_CLAIM.fullmatch(c)), "")
+            if order and not any(_ORDER_VOICE.search(v) or shares_run(order, v, 2) for v in voices):
+                reason = "事实同时声明了通报和另一个指令，已绑定的声音未给出该指令。"
+        if reason:
+            out.append(_problem_record(
+                "carrier_fact_speech_act_mismatch", "fact", i,
+                f"required_facts[{i - 1}].承载",
+                f"F{i}：{reason} 实际声音：「{' / '.join(voices)[:120]}」",
+                "声音承载对照被引用的实际台词/旁白，不对照剧情摘要。",
+                fix="重新规划：拆开问与答、通报与指令，选实际原文声音或具体可观察画面。"))
+    return out
+
+
 def plan_contract_records(plan, *, novel_text: str = "") -> list:
     """**计划契约**验收：必保留事实与钩子是否有**有效承载**；返回问题清单（空=通过）.
 

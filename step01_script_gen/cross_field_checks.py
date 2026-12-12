@@ -1090,6 +1090,34 @@ def _shot_has_camera_movement(shot: dict) -> bool:
     return False
 
 
+def _static_subject_coverage(shot: dict, frame_id: str, entry: dict) -> bool | None:
+    """True only with positive coverage evidence; False only for a known crop."""
+    support = entry.get("support")
+    coverage = shot.get("frame_coverage")
+    assets = shot.get("frame_assets")
+    cov = coverage.get(frame_id) if isinstance(coverage, dict) else None
+    current_assets = assets.get(frame_id) if isinstance(assets, dict) else None
+    if not isinstance(support, dict) or not support.get("id") or not isinstance(cov, dict):
+        return None
+    mode, space = cov.get("coverage"), cov.get("space_id")
+    if mode not in ("full", "partial") or not space:
+        return None
+    if space != support["id"]:
+        # Coverage describes one space. Another explicitly in-frame asset may
+        # also be in the composition, but its precise region is not confirmed.
+        if isinstance(current_assets, list) and support["id"] not in current_assets:
+            return False
+        return None
+    region = support.get("region_id")
+    excluded = cov.get("excluded_regions")
+    if isinstance(excluded, list) and region in excluded:
+        return False
+    if mode == "full":
+        return True if region or not excluded else None
+    included = cov.get("included_regions")
+    return region in included if region and isinstance(included, list) and included else None
+
+
 def _static_subject_frame_gap_issues(shot: dict, shot_id) -> list[Issue]:
     issues: list[Issue] = []
     layouts = shot.get("frame_layouts")
@@ -1126,6 +1154,13 @@ def _static_subject_frame_gap_issues(shot: dict, shot_id) -> list[Issue]:
                          if e.get("name")}
         for name in sorted(kf_names - present):
             if name not in blob:
+                continue
+            observations = [e for bucket in kf_buckets
+                            if (e := _name_in_frame_entries(bucket, name)) is not None]
+            visible = [e for e in observations if e.get("on_screen") is not False
+                       and e.get("presence") != "absent"]
+            if not visible or all(_static_subject_coverage(shot, frame_id, e) is False
+                                  for e in visible):
                 continue
             if frame_id == "ff" and _enters_frame(clauses, name):
                 continue
