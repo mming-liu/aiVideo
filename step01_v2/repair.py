@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import re
 from copy import deepcopy
+from functools import cache
 
 from shared.plan_cache import plan_digest
 
@@ -84,12 +85,13 @@ def _handoff_goal(issue, key, derived):
     return None
 
 
-def _allowed(source, projected, blockers):
+def _allowed(source, projected, blockers, frozen_projection):
     """Map named, existing derived leaves to a limited set of authoritative fields."""
     allowed = set()
     insert = set()
     scopes = []
     event_scopes = EventScopes()
+    handoffs = {}
     for issue in blockers:
         if not isinstance(issue, dict) or issue.get("repairable") is False:
             continue
@@ -108,7 +110,7 @@ def _allowed(source, projected, blockers):
             if not key:
                 continue
             try:
-                _get(derived, key)
+                observed = _get(derived, key)
             except (KeyError, TypeError, IndexError):
                 continue
             root = key[0]
@@ -136,7 +138,10 @@ def _allowed(source, projected, blockers):
             elif root == "director_required_handoffs":
                 # The issue entity is the goal ID, not an actor/prop ID.
                 entity = None
-                if goal := _handoff_goal(issue, key, derived):
+                canonical, _ = frozen_projection()
+                goal = _handoff_goal(issue, key, canonical["shots"][shot_id - 1])
+                if goal is not None and goal == observed:
+                    handoffs.setdefault(shot_id - 1, {})[goal["id"]] = goal
                     touches.update((*prefix, "frames", *frame, leaf) for frame in frames.values()
                                    for leaf in ("framing", "events", "handoff_marks"))
                     sample_path = (*prefix, "frames", "samples")
@@ -180,18 +185,7 @@ def _allowed(source, projected, blockers):
                         event_scopes.grant(path, entity)
         if mapped_issue:
             scopes.append(deepcopy(issue))
-    return allowed, insert, scopes, event_scopes
-
-
-def _handoff_scopes(candidate, scopes):
-    allowed = {}
-    for issue in scopes:
-        for target in issue.get("repair_targets", ()):
-            i = _shot_id(target.get("shot_id")) - 1
-            if 0 <= i < len(candidate["shots"]):
-                if goal := _handoff_goal(issue, _parts(target.get("field_path")), candidate["shots"][i]):
-                    allowed.setdefault(i, {})[goal["id"]] = goal
-    return allowed
+    return allowed, insert, scopes, event_scopes, handoffs
 
 
 def _protected_marks(shot, allowed):
@@ -345,17 +339,23 @@ class DirectorRepair:
         if self.audit_calls >= self.audit_limit:
             self.last_rejection = "audit_repair_cap"
             return None
-        allowed, insert, scopes, event_scopes = _allowed(original, candidate, blocking)
+        @cache
+        def frozen_projection():
+            # Recompile the registered source only if the repair touches a
+            # handoff. Every event grant and downstream guard shares this goal.
+            return _compile(original, self._plan)
+
+        allowed, insert, scopes, event_scopes, handoffs = _allowed(
+            original, candidate, blocking, frozen_projection,
+        )
         if not allowed:
             self.last_rejection = "no_executable_audit_targets"
             return None
         shots = sorted({p[1] for p in allowed})
-        handoffs = _handoff_scopes(candidate, scopes)
         conflicts = {}
         boundary = None
         if handoffs:
-            canonical, old_ledger = _compile(original, self._plan)
-            handoffs = _handoff_scopes(canonical, scopes)
+            canonical, old_ledger = frozen_projection()
             boundary = freeze_handoff_repair_boundary(original, old_ledger, canonical["shots"], self._plan, handoffs)
             for i, goals in handoffs.items():
                 if deps := handoff_staging_conflicts(original["shots"][i], old_ledger.shots[i], goals):

@@ -60,6 +60,21 @@ def test_registered_goal_cannot_disappear_when_author_omits_it():
     assert err.value.code == "HANDOFF_GOAL_DRIFT"
 
 
+def test_repair_authority_never_accepts_a_drifted_projected_handoff_goal():
+    ir, plan, _, _ = _without_witness("remove_transfer")
+    session = DirectorRepair(ir, plan, request_compile_patch=pytest.fail,
+                             request_audit_patch=lambda _: pytest.fail("Unverified target must not be sent"))
+    authoritative = session.compile_initial()
+    drifted = copy.deepcopy(authoritative)
+    goal, = drifted["shots"][0]["director_required_handoffs"]
+    goal["prop_id"] = "tray"
+    findings = list(required_handoff_findings(drifted))
+    assert findings and session.repair_audit_candidate(drifted, findings, round_no=1) is None
+    assert session.last_rejection == "no_executable_audit_targets"
+    assert session.audit_calls == 0
+    assert session.source_for(authoritative) == ir
+
+
 def test_required_beat_cannot_be_dropped_or_made_ambiguous():
     ir, plan, _, _ = _without_witness("keep_transfer")
     ir["shots"][1]["beat_refs"].append(ir["shots"][0]["beat_refs"][0])

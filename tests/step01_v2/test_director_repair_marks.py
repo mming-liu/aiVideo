@@ -4,7 +4,7 @@ import pytest
 from test_mixed_space_handoff import _transfer
 
 from step01_v2.compiler import SpatialIrError
-from step01_v2.repair import _allowed, _apply, _handoff_scopes, _parts
+from step01_v2.repair import _allowed, _apply, _parts
 
 
 def _pending_scope():
@@ -19,11 +19,10 @@ def _pending_scope():
 
 def test_only_frozen_target_authorizes_mark_without_making_goals_writable():
     source, derived, issue = _pending_scope()
-    allowed, insert, scopes, event_scopes = _allowed(source, derived, [issue])
-    handoffs = _handoff_scopes(derived, scopes)
+    allowed, insert, _, event_scopes, handoffs = _allowed(source, derived, [issue], lambda: (derived, None))
     assert set(handoffs[0]) == {"required"}
     assert _parts("shots[0].handoffs[0]") not in allowed
-    assert not _allowed(source, derived, [{**issue, "entity_id": "handoff"}])[0]
+    assert not _allowed(source, derived, [{**issue, "entity_id": "handoff"}], lambda: (derived, None))[0]
     path = "shots[0].frames.last.handoff_marks"
     current = source["shots"][0]["frames"]["last"]["handoff_marks"]
     value = [*current, {"id": "required", "phase": "release", "basis": "Only the receiver supports the prop."}]
@@ -41,8 +40,7 @@ def test_only_frozen_target_authorizes_mark_without_making_goals_writable():
 
 def test_proposed_sample_mark_uses_exact_parser_path():
     source, derived, issue = _pending_scope()
-    allowed, insert, scopes, event_scopes = _allowed(source, derived, [issue])
-    handoffs = _handoff_scopes(derived, scopes)
+    allowed, insert, _, event_scopes, handoffs = _allowed(source, derived, [issue], lambda: (derived, None))
     sample = deepcopy(source["shots"][0]["frames"]["samples"][0])
     sample["handoff_marks"] = [{"id": "required", "phase": "wrong", "basis": "Invalid stage."}]
     proposal = {"operations": [{"path": "shots[0].frames.samples", "insert": 0, "value": sample}]}
