@@ -227,6 +227,7 @@ from step01_script_gen.orchestrator import runtime as rt
 from step01_v2.chapter import compile_chapter
 from step01_v2.compiler import SpatialIrError
 from step01_v2.handoff import build_bound_handoff, verify_next_initial
+from step01_v2.repair import DirectorRepair
 
 ir, plan = json.loads(Path("trial.json").read_text(encoding="utf-8"))
 root = Path.cwd() / "output"
@@ -243,10 +244,26 @@ def audit_stub(novel, plan, script, **kw):
     return audit.AuditResult("ok", [], "")
 
 source_text = '值班员甲问：“封条还在吗？”技术员丙答：“在。”'
-candidate = compile_chapter(ir, plan)
+session = None
+if ir["schema"].endswith("/2"):
+    session = DirectorRepair(ir, plan, request_compile_patch=offline, request_audit_patch=offline,
+                             compile_limit=0, audit_limit=0)
+candidate = compile_chapter(ir, plan) if session is None else session.compile_initial()
 with patch.object(socket.socket, "connect", offline), patch.object(audit, "run_same_model_audit_with_status", audit_stub):
-    saved, result = main._commit_step01_outputs(candidate, source_text, plan=plan, bind_identity=True,
+    if session:
+        _, unbound = main._commit_step01_outputs(candidate, source_text, plan=plan, bind_identity=True,
                                                 prior_handoff_revision="")
+        assert unbound["status"] == "BLOCK", unbound
+        assert "verified Authoring IR session" in unbound["detail"], unbound
+        spoiled = copy.deepcopy(candidate)
+        spoiled["shots"][0]["subtitle"] = "错误字幕"
+        _, tampered = main._commit_step01_outputs(spoiled, source_text, plan=plan, bind_identity=True,
+                                                 prior_handoff_revision="", director_repair=session)
+        assert tampered["status"] == "BLOCK", tampered
+        assert "director_projection_drift: shots[0].subtitle" in tampered["detail"], tampered
+        assert not calls, calls
+    saved, result = main._commit_step01_outputs(candidate, source_text, plan=plan, bind_identity=True,
+                                                prior_handoff_revision="", director_repair=session)
 assert result["status"] == "COMMITTED", (result["detail"], result.get("blocking"))
 assert len(calls) == 1, calls
 verified = build_bound_handoff(ir, plan, directory)
@@ -693,6 +710,7 @@ def test_real_opt_in_commit_reaudits_only_changed_scope_and_binds_repaired_sourc
     for frame in (frames["first"], *frames["samples"], frames["last"]):
         frame["framing"] = {"space_id": "hall", "coverage": "full"}
     ir["shots"][0]["visual"]["prompt"] += " 技术员丙在画外。"
+    ir["shots"][0]["visual"]["camera_movement"] = "远景转拐角后视点"
     (tmp_path / "trial.json").write_text(json.dumps([ir, plan], ensure_ascii=False), encoding="utf-8")
     env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
                OUTPUT_BASE=str(tmp_path / "output"), BOOK_NAME=ir["identity"]["book_name"],
@@ -727,6 +745,9 @@ def offline(*args, **kwargs):
 
 def audit_stub(novel, plan, script, **kw):
     calls.append((bool(kw.get("verify_only")), kw.get("changed_shots")))
+    assert script["shots"][0]["camera_movement"] == "远景转拐角后视点"
+    assert script["shots"][0]["subtitle"] == "封条还在吗？"
+    assert script["shots"][0]["narration_segment"] == '值班员甲：“封条还在吗？”'
     return audit.AuditResult("ok", [], "")
 
 def response(packet):
@@ -836,3 +857,58 @@ def test_director_first_vehicle_move_needs_explicit_origin_and_disallows_nested_
     with pytest.raises(SpatialIrError) as caught:
         compile_chapter(ir,plan)
     assert caught.value.code == "INVALID_VEHICLE_LOCATION"
+
+
+
+def test_director_projection_preserves_explicit_fields_and_fills_missing_defaults(monkeypatch):
+    from step01_script_gen.orchestrator import finalize
+    from step01_script_gen.orchestrator.director_projection import projection_drift
+
+    ir, plan = _director2()
+    ir["shots"][0]["visual"]["camera_movement"] = "远景转拐角后视点"
+    candidate = compile_chapter(ir, plan)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Legacy layout/prose writers must not receive Director output")
+
+    monkeypatch.setattr(finalize, "apply_layer1_deterministic_sync", forbidden)
+    projected, errors = finalize.project_for_commit(candidate)
+    assert not errors, errors
+    assert projected["shots"][0]["camera_movement"] == "远景转拐角后视点"
+    assert not projection_drift(candidate, {key: val for key, val in projected.items()
+                                            if key != "script_revision"}, allow_defaults=True)
+    assert "camera_movement" not in candidate["shots"][1]
+    assert projected["shots"][1]["camera_movement"]
+    assert finalize.project_for_commit(projected) == (projected, [])
+
+
+def test_director_subtitle_mismatch_remains_hard_without_repairing_text():
+    from step01_script_gen.quality_issues import _speech_layout_sync_issues
+
+    ir, plan = _director2()
+    script = compile_chapter(ir, plan)
+    assert not any(issue.code == "subtitle_narration_mismatch"
+                   for issue in _speech_layout_sync_issues(script))
+    for field in ("subtitle", "narration_segment"):
+        altered = copy.deepcopy(script)
+        altered["shots"][0][field] = "意外篡改"
+        issues = _speech_layout_sync_issues(altered)
+        assert any(issue.code == "subtitle_narration_mismatch" and issue.severity == "hard"
+                   for issue in issues)
+
+
+def test_director_pre_audit_cannot_adopt_legacy_healer(monkeypatch):
+    from step01_script_gen import commit_gate
+
+    ir, plan = _director2()
+    script = compile_chapter(ir, plan)
+    monkeypatch.setattr(commit_gate, "pre_audit_gate",
+                        lambda *a, **kw: {"hard": [{"code": "subtitle_narration_mismatch"}]})
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Legacy healer must not run")
+
+    verdict = commit_gate.heal_pre_audit_hard(script, runner=forbidden)
+    assert verdict["status"] == "needs_llm_repair"
+    assert verdict["script"] is None
+    assert verdict["hard_after"] == verdict["hard_before"]

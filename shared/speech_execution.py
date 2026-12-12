@@ -1365,6 +1365,20 @@ def _structural_problems(shots_out, voice_records, problems) -> None:
                     overlap_start=hit[0], overlap_end=hit[1]))
 
 
+def render_director_speech_text(fragments) -> tuple[str, str]:
+    """Project ordered (text, kind, speaker) fragments to TTS text and subtitles.
+
+    Speaker metadata disambiguates TTS routing, but is not spoken subtitle text.
+    """
+    narration, subtitle = [], []
+    for text, kind, speaker in fragments:
+        if not text:
+            continue
+        narration.append(f'{speaker}：“{text}”' if kind == "dialogue" and speaker else text)
+        subtitle.append(text)
+    return " ".join(narration), " ".join(subtitle)
+
+
 def resolve_speech_execution(script: dict, *, plan: dict | None = None) -> dict:
     """脚本 + 计划 → **下游唯一消费形态**（Step02a/02b 请求、SpeechUnit、时间线共用）.
 

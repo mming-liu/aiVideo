@@ -113,6 +113,13 @@ def heal_pre_audit_hard(script: dict, *, novel_text: str = "",
     if not hard_before:
         return out
 
+    from step01_script_gen.orchestrator.director_projection import is_director_projection
+
+    if is_director_projection(script):
+        out.update(status="needs_llm_repair", ok=False, hard_after=hard_before,
+                   reason="Director projections must be repaired in Authoring IR, not by legacy heal")
+        return out
+
     # 注入重复有独立的写回硬拒绝契约：不在本函数里尝试自动消除。
     _no_heal = sorted({str(f.get("code") or "") for f in hard_before}
                       & NO_AUTO_HEAL_CODES)

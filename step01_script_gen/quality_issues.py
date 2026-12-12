@@ -71,6 +71,8 @@ def _compute_rule_source_fingerprint() -> str:
         # 跨章交接门禁（前章身份、否定与拾回时序）与台账身份/增量关联口径决定 blocking，
         # 改动后旧报告必须失效：纳入闭包。
         root / "chapter_handoff.py",
+        root / "orchestrator" / "director_projection.py",
+        project / "shared" / "speech_execution.py",
         project / "shared" / "shot_ledger.py",
         project / "shared" / "motion_segments.py",
         project / "shared" / "quality_gate.py",
@@ -2178,8 +2180,9 @@ def _speech_layout_sync_issues(script: dict) -> list[Issue]:
     3. `speech_window_text_not_in_shot_text`（hard）：窗口播出文本（`text_span` 的
        切片）在本镜 `narration_segment` / `subtitle` 里都找不到。承载判据见
        `_speech_text_carried`（复用既有保真键，不做相似度匹配）。
-    4. `subtitle_narration_mismatch`（hard）：`subtitle` 非空且与
-       `narration_segment` 不一致。字幕是播出文本的字面投影，两份口径不允许分叉
+    4. `subtitle_narration_mismatch`（hard）：Director 两个字段须分别等于冻结发声窗口
+       的字幕与旁白投影，旧路径则要求非空 `subtitle` 与 `narration_segment` 一致。
+       字幕是播出文本的字面投影，两份口径不允许分叉
        （确定性归一 + 镜像由 `constraints/narration_subtitle_consistency` 负责；
        走到质量门仍不一致说明该归一没有作用到本稿）。
     5. `speech_mouth_conflict`（visual_risk）：同一 actor 的占嘴区间与 `spoken`
@@ -2191,6 +2194,9 @@ def _speech_layout_sync_issues(script: dict) -> list[Issue]:
     """
     from shared import speech_execution as _se
 
+    from step01_script_gen.orchestrator.director_projection import is_director_projection
+
+    director = is_director_projection(script)
     plan = script.get("chapter_outline") if isinstance(script, dict) else None
     execution = _se.resolve_speech_execution(script, plan=plan)
     status = str((execution or {}).get("status") or "")
@@ -2271,13 +2277,21 @@ def _speech_layout_sync_issues(script: dict) -> list[Issue]:
                 repair_targets=[{"shot_id": str(index),
                                  "field_path": "speech.mouth_blocks"}],
                 repairable=True))
-        if subtitle.strip() and subtitle.strip() != narration.strip():
+        if director:
+            expected_narration, expected_subtitle = _se.render_director_speech_text(
+                (window.get("text", ""), execution["voices"].get(window.get("voice_ref"), {}).get("kind"),
+                 window.get("speaker", ""))
+                for window in entry.get("windows") or []
+            )
+            mismatch = (narration, subtitle) != (expected_narration, expected_subtitle)
+            detail = "字幕和旁白须准确投影冻结发声窗口；字幕不包含说话人标签。"
+        else:
+            mismatch = subtitle.strip() and subtitle.strip() != narration.strip()
+            detail = "（字幕是播出文本的字面投影，Step04 会按字幕出片、Step03 按正文合成）——须让两者逐字一致（以 narration_segment 为准镜像到 subtitle）。"
+        if mismatch:
             issues.append(Issue(
                 code="subtitle_narration_mismatch", severity="hard",
-                message=(
-                    f"{label} 的 subtitle 与 narration_segment 不是同一份播出文本"
-                    "（字幕是播出文本的字面投影，Step04 会按字幕出片、Step03 按正文合成）——"
-                    "须让两者逐字一致（以 narration_segment 为准镜像到 subtitle）。"),
+                message=f"{label} 的 subtitle 与 narration_segment 不是同一份播出文本" + detail,
                 shot_id=index, field_path="subtitle",
                 evidence=("subtitle=%r narration=%r" % (subtitle[:60], narration[:60]))[:200],
                 repair_targets=[{"shot_id": str(index), "field_path": "subtitle"},

@@ -561,6 +561,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         `(script, summary)`。`summary["status"]` 是 `COMMITTED` / `BLOCK`；
         BLOCK 时正式三份产物**未被替换**，只写了 BLOCK manifest 与诊断快照。
     """
+    from .director_projection import is_director_projection
+
     from shared.quality_gate import (SCRIPT_REVISION_VERSION,
                                      build_step01_commit_manifest,
                                      compute_script_revision,
@@ -576,7 +578,6 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     script = copy.deepcopy(script)
     repair_limit = _msc.STEP01_AUDIT_REPAIR_MAX_ROUNDS
     if director_repair is not None:
-        director_repair.source_for(script)
         repair_limit = min(repair_limit, director_repair.audit_limit)
 
     run_id = _mrt._step01_run_id()
@@ -680,7 +681,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     # `project_for_commit` 里做（唯一实现）；这里只保证禁用时不跑钩子质量门。
 
     # ---- 1. hook QC / 必要的 hook regen（允许语义写入的最后阶段之前）----
-    if (_mfz._is_hook_enabled() and hook_ctx is not None and isinstance(script.get("hook"), dict)):
+    if (not is_director_projection(script) and _mfz._is_hook_enabled()
+            and hook_ctx is not None and isinstance(script.get("hook"), dict)):
         try:
             _ensure_hook_quality(script, novel_text=novel_text, **hook_ctx)
         except Exception as exc:
@@ -694,6 +696,13 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     _effect_state: dict = {"repaired_shot_indices": set(), "revision": ""}
 
     def _finalize(_s):
+        if is_director_projection(_s) and director_repair is None:
+            raise _mfz.FinalizeError("Director commit requires a verified Authoring IR session")
+        if director_repair is not None:
+            try:
+                director_repair.verify_candidate(_s)
+            except ValueError as exc:
+                raise _mfz.FinalizeError(str(exc)) from exc
         _repaired = frozenset(_effect_state.get("repaired_shot_indices") or ())
         # 投影算法只此一份（离线交付工具调同一个函数）：复制、hook 归一、finalize、
         # 剥运行字段、绑 revision。返回错误 ⇒ 由调用方决定 BLOCK。
@@ -705,7 +714,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             raise _mfz.FinalizeError("; ".join(_errs))
         if require_world_state and (_missing := generated_world_state_findings(_out)):
             raise _mfz.FinalizeError(_missing[0]["message"])
-        if compress_minor_overtime_silent_shots(_out):
+        if not is_director_projection(_out) and compress_minor_overtime_silent_shots(_out):
             from step01_script_gen.quality_issues import final_time_invariant_issues
             _inv = final_time_invariant_issues(_out)
             if _inv:
@@ -994,7 +1003,11 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 # 质量门/定向项/审计身份再送审，避免拿旧身份复用或错配 CP3。
                 if str(audit.get("status") or "") == "pre_audit_healed":
                     _healed_script = audit.get("healed_script")
-                    if isinstance(_healed_script, dict) and not _pre_audit_heal_used:
+                    if is_director_projection(script):
+                        audit = {**audit, "status": "blocked", "audit_status": "blocked",
+                                 "error": "pre_audit_hard: Director IR required; legacy heal not adopted",
+                                 "pre_audit_status": "needs_llm_repair"}
+                    elif isinstance(_healed_script, dict) and not _pre_audit_heal_used:
                         _pre_audit_heal_used = True
                         script = _healed_script
                         _healed_meta = {

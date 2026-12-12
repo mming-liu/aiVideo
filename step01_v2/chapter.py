@@ -92,9 +92,8 @@ def _speaker_visible(shot, token, actor_id, path):
 
 
 def _speech_projection(raw, shot, actors, voices, beat_count, path):
-    spans = []
+    fragments = []
     lines = []
-    subtitles = []
     windows = []
     for i, token in enumerate(_list(raw.get("speech", []), path + ".speech")):
         where = f"{path}.speech[{i}]"
@@ -136,8 +135,7 @@ def _speech_projection(raw, shot, actors, voices, beat_count, path):
             _speaker_visible(shot, row, actors[speaker], where)
         windows.append(row)
         part = text[span[0]:span[1]]
-        spans.append(f"{speaker}：“{part}”" if voice["kind"] == "dialogue" and speaker else part)
-        subtitles.append(part)
+        fragments.append((part, voice["kind"], speaker))
         if voice["kind"] == "dialogue" and voice["index"] not in lines:
             lines.append(voice["index"])
 
@@ -161,9 +159,10 @@ def _speech_projection(raw, shot, actors, voices, beat_count, path):
         if not set(beats).intersection(voice["beats"]):
             raise SpatialIrError("SPEECH_CARRIER_MISMATCH", f"{path}.speech[{i}].voice_ref",
                                  "Window must carry a voice assigned to one of this shot's beats")
+    narration, subtitle = speech.render_director_speech_text(fragments)
     return {"speech": {"windows": windows, "mouth_blocks": blocks},
             "plan_refs": {"beats": list(beats), "lines": lines},
-            "narration_segment": " ".join(spans), "subtitle": " ".join(subtitles)}
+            "narration_segment": narration, "subtitle": subtitle}
 
 
 def _locked_voices(source, plan):

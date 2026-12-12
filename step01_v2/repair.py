@@ -216,6 +216,15 @@ class DirectorRepair:
             raise ValueError("No verified Authoring IR for this candidate revision")
         return deepcopy(self._sources[digest])
 
+    def verify_candidate(self, candidate):
+        """Commit may accept only a fresh projection of a verified source."""
+        from step01_script_gen.orchestrator.director_projection import projection_drift
+
+        source = self.source_for(candidate)
+        compiled = compile_chapter(source, self._plan)
+        if paths := projection_drift(compiled, candidate):
+            raise ValueError("director_projection_drift: " + ", ".join(paths))
+
     def repair_audit_candidate(self, candidate, blocking, *, round_no):
         self.last_rejection = ""
         original = self.source_for(candidate)

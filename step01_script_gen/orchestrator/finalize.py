@@ -929,8 +929,14 @@ def project_for_commit(script: dict, novel_text: str = "", *, label: str = "落�
     """
     from step01_script_gen.validation_parts.spatial_draft import normalize_spatial_draft
 
+    from .director_projection import is_director_projection
+
     _s = copy.deepcopy(script)
-    normalize_spatial_draft(_s)
+    director = is_director_projection(_s)
+    if not director:
+        normalize_spatial_draft(_s)
+    if director and "hook" in _s:
+        return _s, ["director_projection_drift: hook is not part of the Director IR"]
     if not _is_hook_enabled():
         _s.pop("hook", None)
     _s, _errs = (
@@ -1019,14 +1025,25 @@ def finalize_step01_script(script: dict, *, novel_text: str = "",
     if _voice_errors:
         return script, _voice_errors
 
+    from .director_projection import add_compat_defaults, is_director_projection, projection_drift
+
+    if is_director_projection(script):
+        # Apply only additive adapter defaults. Legacy heuristics repair model
+        # output, so running them here would create a second author of the IR.
+        baseline = copy.deepcopy(script)
+        add_compat_defaults(script, _sync_char_layout_from_frame_layouts)
+        errors = _final_time_errors(script, label)
+        drift = projection_drift(baseline, script, allow_defaults=True)
+        if drift:
+            return script, ["director_projection_drift: " + ", ".join(drift)]
+        return script, errors
+
     # v6.115 + R02（2026-12-04）：早段确定性清理与 Layer 1 派生同步（时间派生前；幂等）
     # 直接复用 `apply_layer1_deterministic_sync()`，与修复事务验收前保持单源一致。
     apply_layer1_deterministic_sync(script, label=label)
 
     from step01_script_gen.constraints import run_hard_fix as _hfix_final
     from shared.semantic_barrier import TimeFieldWriteTracker
-    from step01_script_gen.quality_issues import final_time_invariant_issues
-
     tracker = TimeFieldWriteTracker(script)
     try:
         script = (
@@ -1059,6 +1076,12 @@ def finalize_step01_script(script: dict, *, novel_text: str = "",
     # v6.98（审核 P0-3）：时间字段之外，审计段的**语义/结构**写入同样要收口。
     _mra._record_semantic_write_audit(script, tracker, label=label)
 
+    return script, _final_time_errors(script, label)
+
+
+def _final_time_errors(script: dict, label: str) -> list[str]:
+    from step01_script_gen.quality_issues import final_time_invariant_issues
+
     errors: list[str] = []
     try:
         _mrt.write_timeline_from_durations(script)
@@ -1078,4 +1101,4 @@ def finalize_step01_script(script: dict, *, novel_text: str = "",
         )
     if errors and not _inv:
         _mrt._logger.warn(f"[WARN] {label} 最终时间轴归一失败: {'; '.join(errors[:3])}")
-    return script, errors
+    return errors
