@@ -478,7 +478,7 @@ def frame_qc_contract_digest(
         payload["spatial_facts"] = spatial
     # 尺寸行只对带空间字段的镜头入指纹：旧格式镜头的文本匹配尺寸不参与指纹，
     # 否则写侧与读侧是否带上下文不同就会误判失效（旧记录会被冒充无效）。
-    from shared.frame_world_projection import frame_world_props
+    from shared.frame_world_projection import frame_persistent_appearance, frame_world_props, visible_persistent_states
     from shared.spatial_contract import SpatialBindingError, _has_spatial_fields
 
     if frame_kind == "first_frame":
@@ -492,6 +492,18 @@ def frame_qc_contract_digest(
     props = frame_world_props(shot, fid, spatial_context)
     if props:
         payload["world_props"] = props
+    appearance = frame_persistent_appearance(shot, fid, spatial_context)
+    if appearance:
+        projected = {}
+        for ent in entities_sig:
+            name = ent.get("name")
+            current = ent.get("current") or {}
+            if name in appearance:
+                states = visible_persistent_states(current, appearance[name])
+                if states != (current.get("states") or []):
+                    projected[name] = states
+        if projected:
+            payload["world_appearance"] = projected
     if spatial_context is not None and (
         _has_spatial_fields(shot) or isinstance(shot.get("frame_assets"), dict)
     ):

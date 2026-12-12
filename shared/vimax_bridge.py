@@ -2940,6 +2940,7 @@ def _inject_frame_spec(
     frame_kind: str,
     kf_index: int | None = None,
     world_props: dict | None = None,
+    persistent_appearance: dict | None = None,
 ) -> str:
     """v6.57+ per-frame spec 驱动的角色锚定注入（替代 _inject_character_costume）.
 
@@ -2987,8 +2988,13 @@ def _inject_frame_spec(
             static = str(ent.get("identity") or "").strip()
             bank_dynamic = str(ent.get("dynamic_bank") or "").strip()
             explicit_states = current.get("states")
-            from shared.frame_world_projection import frame_hair_override, owned_world_appearance
+            from shared.frame_world_projection import (
+                frame_hair_override, owned_world_appearance, visible_persistent_states,
+            )
 
+            prior = (persistent_appearance or {}).get(ident) or {}
+            if prior:
+                explicit_states = visible_persistent_states(current, prior)
             loose_hair = frame_hair_override(explicit_states)
             if world_props or loose_hair:
                 aliases = {ident, *(_char_aliases(ident, characters) or [])}
@@ -3059,10 +3065,12 @@ def _inject_frame_spec(
 
 def _inject_frame_spec_and_closeup(desc: str, shot: dict, characters: list | None,
                                    frame_kind: str, kf_index: int | None = None,
-                                   world_props: dict | None = None) -> str:
+                                   world_props: dict | None = None,
+                                   persistent_appearance: dict | None = None) -> str:
     """_inject_frame_spec + 特写构图指令（统一注入点，生成链/QC 重建链同走）."""
     text = _inject_frame_spec(desc, shot, characters,
-                              frame_kind=frame_kind, kf_index=kf_index, world_props=world_props)
+                              frame_kind=frame_kind, kf_index=kf_index, world_props=world_props,
+                              persistent_appearance=persistent_appearance)
     if "特写" not in text:
         directive = _closeup_directive(shot, frame_kind, kf_index)
         if directive:
@@ -3192,8 +3200,11 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
     # 尺寸绑定按帧解析：首帧 ff、尾帧 lf、关键帧 kf{索引}（与 frame_layouts 口径一致）
     _frame_id = ("ff" if frame_kind == "first_frame" else "lf" if frame_kind == "last_frame"
                  else (f"kf{kf_index}" if kf_index is not None else None))
-    from shared.frame_world_projection import frame_world_props, visible_placed_world_props, visible_world_holds
+    from shared.frame_world_projection import (
+        frame_persistent_appearance, frame_world_props, visible_placed_world_props, visible_world_holds,
+    )
 
+    persistent_appearance = frame_persistent_appearance(shot, _frame_id, spatial_context)
     world_props = frame_world_props(shot, _frame_id, spatial_context)
     placed = visible_placed_world_props(shot, _frame_id, world_props) if world_props and _frame_id else []
     holds = visible_world_holds(shot, frame_kind, kf_index, world_props) if world_props else []
@@ -3210,7 +3221,8 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
         base = desc if desc is not None else (shot.get("ff_desc") or shot.get("prompt") or "")
         text = preprocess_prompt_for_image(stateful_description(base))
         text = _inject_frame_spec_and_closeup(text, shot, chars, frame_kind="first_frame",
-                                             world_props=world_props)
+                                             world_props=world_props,
+                                             persistent_appearance=persistent_appearance)
         text = _inject_object_size_anchor(shot, text, spatial_context=spatial_context, frame_id=_frame_id)
         text = _inject_tone_anchor(shot, text)
         anchor = _extract_char_layout(shot, chars,
@@ -3265,7 +3277,8 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
                     % text
                 )
         text = _inject_frame_spec_and_closeup(text, shot, chars, frame_kind="last_frame",
-                                             world_props=world_props)
+                                             world_props=world_props,
+                                             persistent_appearance=persistent_appearance)
         text = fix_lf_desc_gaze(text, shot, chars)
         text = _inject_object_size_anchor(shot, text, spatial_context=spatial_context, frame_id=_frame_id)
         text = _inject_tone_anchor(shot, text)
@@ -3314,7 +3327,8 @@ def compose_frame_prompt(shot: dict, characters: list | None, frame_kind: str,
             kf_raw = base
         text = preprocess_prompt_for_image(stateful_description(base))
         text = _inject_frame_spec_and_closeup(
-            text, shot, chars, frame_kind="keyframe", kf_index=kf_index, world_props=world_props)
+            text, shot, chars, frame_kind="keyframe", kf_index=kf_index,
+            world_props=world_props, persistent_appearance=persistent_appearance)
         text = _inject_object_size_anchor(shot, text, spatial_context=spatial_context, frame_id=_frame_id)
         text = _inject_tone_anchor(shot, text)
         role_scan = " ".join(filter(None, [

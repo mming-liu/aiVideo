@@ -176,3 +176,45 @@ def test_regen_cannot_drop_typed_contract(monkeypatch):
     assert "重生成候选删除已声明的空间/跨镜状态契约" in regen._content_degradation(
         typed, legacy, "")
     assert not regen._content_degradation(legacy, typed, "")
+
+
+def test_spatial_reset_carries_lost_wearer_and_appearance_not_scene_occupancy():
+    grown = dict(person("阿青"), states=["长发披散", "胸口受伤"], pose="站立")
+    worn = {"id": "木簪", "holder": "少东家", "state": "placed",
+            "space_id": "skiff", "region_id": "bow", "appearance": "戴于发髻"}
+    scene_prop = {"id": "石炉", "state": "placed", "space_id": "skiff", "region_id": "bow"}
+    loss = {"id": "木簪", "state": "lost", "space_id": "skiff", "region_id": "bow"}
+    start = shot(1, lf=[grown], props=[worn, scene_prop])
+    lost = shot(2, lf=[grown], prev=1, props=[loss])
+    gate = shot(3)
+    gate["spatial_continuity"] = {"mode": "reset", "basis": "同一晚场景转到大门"}
+    gate["frame_prop_states"]["ff"] = [{**worn, "event": "尚未找回，准备寻找"}]
+    result = replay_world_state(script(start, lost, gate))
+    next_frame = result["shots"]["3"]["ff"]
+    assert next_frame["people"] == {} and next_frame["poses"] == {}
+    assert next_frame["props"]["木簪"] == {"state": "lost", "holder": "", "space_id": "",
+                                         "region_id": "", "appearance": "", "worn_by": "阿青"}
+    assert "石炉" not in next_frame["props"]
+    assert next_frame["persistent_appearance"] == {"阿青": {"hair": "长发披散", "injuries": ["胸口受伤"]}}
+    assert ("world_lost_prop_reappeared", 3, "ff", "木簪") in keys(result)
+    gate["frame_prop_states"]["ff"] = [{**worn, "event": "仆人在石缝中找回原簪"}]
+    assert replay_world_state(script(start, lost, gate))["shots"]["3"]["ff"]["props"]["木簪"]["state"] == "placed"
+
+
+def test_flashback_does_not_inject_future_state_and_explicit_return_restores_present():
+    worn = {"id": "木簪", "holder": "阿青", "state": "placed",
+            "space_id": "skiff", "appearance": "戴于发髻"}
+    loss = {"id": "木簪", "state": "lost"}
+    start = shot(1, props=[worn])
+    s2 = shot(2, lf=[dict(person("阿青"), states=["长发披散"])], props=[loss], prev=1)
+    past = shot(3, props=[worn])
+    past["spatial_continuity"] = {"mode": "reset", "basis": "闪回：回到过去"}
+    past["frame_layouts"]["lf"] = [dict(person("阿青"), states=["胸口受伤"])]
+    present = shot(4)
+    present["spatial_continuity"] = {"mode": "reset", "basis": "结束闪回，回到现在"}
+    result = replay_world_state(script(start, s2, past, present))
+    assert not result["findings"]
+    assert "木簪" not in result["shots"]["3"]["ff"]["props"]
+    assert not result["shots"]["3"]["ff"].get("persistent_appearance")
+    assert result["shots"]["4"]["ff"]["props"]["木簪"]["worn_by"] == "阿青"
+    assert result["shots"]["4"]["ff"]["persistent_appearance"] == {"阿青": {"hair": "长发披散"}}

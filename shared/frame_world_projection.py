@@ -28,6 +28,50 @@ def frame_world_props(shot, frame_id, spatial_context):
     return props if isinstance(props, dict) else {}
 
 
+def frame_persistent_appearance(shot, frame_id, spatial_context):
+    if not isinstance(shot, dict) or not isinstance(spatial_context, dict):
+        return {}
+    world = spatial_context.get("world_state_shots") or {}
+    frame = (world.get(str(shot.get("index"))) or {}).get(frame_id) or {}
+    return frame.get("persistent_appearance") or {}
+
+
+def persistent_injury_state(text):
+    """Keep affirmative bodily injury assertions, not emotional or pose prose."""
+    if isinstance(text, str) and not re.search(r"未见|没有|并无|无伤|未受伤|毫发无损|已愈", text):
+        if re.search(r"伤口|创口|心口中刃|胸口受伤|心口暗红洇痕|(?:脸|唇)边暗红", text):
+            return text.strip()
+    return ""
+
+
+def visible_persistent_states(current, prior):
+    """Exposure is a local fact: carry truth, not visibility of a covered injury."""
+    values = current.get("states")
+    values = [s for s in values if isinstance(s, str)] if isinstance(values, list) else []
+    body = "；".join([str(current.get("pose") or ""), *values])
+    hair = frame_hair_override(values)
+    if not hair and prior.get("hair") and not re.search(r"头部被遮|只露背影|脸和头发均不入画|头发遮住", body):
+        values.append(prior["hair"])
+    injuries = prior.get("injuries", [])
+    if re.search(r"胸口可见|胸前入镜|露出胸口|露出伤口", body) and not re.search(
+        r"覆布|布下|胸口被遮|胸前被遮|只露脸|仅露脸|仅见脸|只见脸", body
+    ):
+        values.extend(x for x in injuries if re.search(r"胸|心口", x))
+    if re.search(r"露脸|脸部可见|仅见脸|只见脸", body) and not re.search(
+        r"未露脸|脸部被遮|面部被遮|遮住脸|遮住面容", body
+    ):
+        values.extend(x for x in injuries if re.search(r"脸|唇|面部", x))
+    return list(dict.fromkeys(values))
+
+
+def frame_lost_accessories(props):
+    """Owner-bound wearable losses only; generic missing scene props are not appearance."""
+    return [(row["worn_by"], tag) for key, row in props.items()
+            if isinstance(row, dict) and row.get("state") == "lost" and row.get("worn_by")
+            and (tag := _label(key, row))]
+
+
+
 def _label(prop_id, row):
     if re.search(r"[\u4e00-\u9fff]", str(prop_id)):
         return str(prop_id).strip()
@@ -56,13 +100,13 @@ def owned_world_appearance(static, dynamic, aliases, props, *, states=()):
         if not isinstance(row, dict):
             continue
         holder = str(row.get("holder") or "").strip()
-        if holder and holder not in aliases:
-            continue
         if row.get("state") == "lost":
+            owner = row.get("worn_by")
             label = _label(prop_id, row)
-            if label:
+            if owner in aliases and label:
                 lost.add(label)
-        elif holder and row.get("state") == "altered":
+                current.append(f"不得佩戴已遗失的{label}")
+        elif holder in aliases and row.get("state") == "altered":
             appearance = str(row.get("appearance") or "").strip()
             if appearance:
                 current.append(appearance)

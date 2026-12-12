@@ -40,7 +40,14 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from shared.frame_world_projection import frame_hair_override
+from shared.frame_world_projection import (
+    frame_hair_override,
+    frame_lost_accessories,
+    frame_persistent_appearance,
+    frame_world_props,
+    persistent_injury_state,
+    visible_persistent_states,
+)
 from shared.image_qc_parts._facade import facade
 from shared.image_qc_parts.contract_and_sidecar import (
     QcIssue,
@@ -376,44 +383,6 @@ def _match_capacity_objects(spatial_context: dict | None, kinds: list[str],
     return matched
 
 
-def _lost_worn_accessories(shot, frame_id, spatial_context):
-    """Trace a lost item's last typed ownership; do not guess ownership from its label."""
-    from shared.frame_world_projection import frame_world_props
-
-    lost = {name for name, row in frame_world_props(shot, frame_id, spatial_context).items()
-            if isinstance(row, dict) and row.get("state") == "lost"}
-    if not lost:
-        return []
-    ordered = []
-    for index, frames in (spatial_context.get("world_state_shots") or {}).items():
-        if str(index).isdigit() and isinstance(frames, dict):
-            for fid, row in frames.items():
-                if isinstance(row, dict) and (fid in ("ff", "lf") or
-                        fid.startswith("kf") and fid[2:].isdigit()):
-                    order = -1 if fid == "ff" else float("inf") if fid == "lf" else int(fid[2:])
-                    ordered.append((int(index), order, fid, row))
-    worn = {}
-    for index, _, fid, row in sorted(ordered, key=lambda item: item[:2]):
-        if str(index) == str(shot.get("index")) and fid == frame_id:
-            break
-        for name in lost:
-            prev = (row.get("props") or {}).get(name)
-            if not isinstance(prev, dict) or prev.get("state") == "lost":
-                continue
-            mark = str(prev.get("appearance") or "")
-            holder = str(prev.get("holder") or "")
-            # Only an affirmative, typed placement on the head establishes a wearer.
-            if (holder and re.search(r"[\u4e00-\u9fff]", name) and re.fullmatch(
-                r"(?:佩戴|戴于|佩于|插在|簪在)(?:其|角色的)?(?:发髻|头上|头发|发间|发上)(?:上|中)?", mark
-            )):
-                worn[name] = holder
-            elif not (prev.get("state") == "altered" and holder == worn.get(name)):
-                # Interim alteration by the same owner is not a transfer; any
-                # other affirmative state supersedes the historical wear event.
-                worn.pop(name, None)
-    return [(holder, name) for name, holder in sorted(worn.items())]
-
-
 def frame_review_context(shot: dict | None, frame_kind: str,
                          characters: list | None = None,
                          kf_index: int | None = None,
@@ -449,6 +418,10 @@ def frame_review_context(shot: dict | None, frame_kind: str,
         entities = [e for e in (proj.get("entities") or []) if isinstance(e, dict)]
     except Exception:
         entities = []
+    short = {"first_frame": "ff", "last_frame": "lf", "keyframe": "kfs"}.get(frame_kind, frame_kind)
+    fid = f"kf{kf_index}" if short == "kfs" and isinstance(kf_index, int) else short
+    unit = shot if isinstance(shot, dict) else {}
+    appearance = frame_persistent_appearance(unit, fid, spatial_context)
     for ent in entities:
         current = ent.get("current") if isinstance(ent.get("current"), dict) else {}
         name = str(ent.get("name") or "").strip()
@@ -456,10 +429,10 @@ def frame_review_context(shot: dict | None, frame_kind: str,
             prop = str(prop or "").strip()
             if prop and prop not in ctx["allowed_props"]:
                 ctx["allowed_props"].append(prop)
-        for state in (current.get("states") or []):
+        for state in visible_persistent_states(current, appearance.get(name) or {}):
             if not isinstance(state, str):
                 continue
-            if re.search(r"伤口|血迹|血痕|血渍|流血|创口|中刃|插着|插入", state):
+            if persistent_injury_state(state) or re.search(r"血迹|血痕|血渍|流血|中刃|插着|插入", state):
                 ctx["required_details"].append({"name": name, "appearance": state})
             if frame_hair_override([state]):
                 ctx["character_states"].append({"name": name, "appearance": state.strip()})
@@ -493,8 +466,6 @@ def frame_review_context(shot: dict | None, frame_kind: str,
         except Exception:
             pass
 
-    short = {"first_frame": "ff", "last_frame": "lf", "keyframe": "kfs"}.get(frame_kind, frame_kind)
-    unit = shot if isinstance(shot, dict) else {}
     from shared.spatial_contract import frame_spatial_facts
 
     visibility = frame_spatial_facts(unit, frame_kind, kf_index)
@@ -506,9 +477,8 @@ def frame_review_context(shot: dict | None, frame_kind: str,
                 "name": row["name"],
                 "appearance": f"{where}：{row['occluded_by']}遮挡，核对位置或可见轮廓，不要求露脸",
             })
-    fid = f"kf{kf_index}" if short == "kfs" and isinstance(kf_index, int) else short
     visible = {str(e.get("name") or "").strip() for e in entities}
-    for holder, prop in _lost_worn_accessories(unit, fid, spatial_context):
+    for holder, prop in frame_lost_accessories(frame_world_props(unit, fid, spatial_context)):
         if holder in visible:
             ctx["character_states"].append({"name": holder, "appearance": f"不得佩戴已遗失的{prop}"})
     book = unit.get("frame_prop_states")

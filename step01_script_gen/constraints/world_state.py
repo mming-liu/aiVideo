@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import re
 
+from shared.frame_world_projection import frame_hair_override, persistent_injury_state
 from shared.spatial_contract import frame_entries_of, is_v1
 
 PROP_STATES = frozenset({"held", "placed", "lost", "altered"})
@@ -16,7 +17,8 @@ GENERATION_CONTRACT = """
 为每个实例登记稳定 id、name、regions；support.id 引用该 id，support.region_id 对应所在区域。
 相关帧必须逐帧写 frame_coverage、frame_assets、frame_prop_states；确实没有入画资产或持久道具才写空数组，
 不能省字段；无法确定取景时 coverage 写 unknown，不能把画外当作离场。连续空间用 spatial_continuity 指向前序；
-只有明确跳时/转场才用 reset 并写依据。人物在场不等于出镜：可见为 present/on_screen=true；
+只有明确跳时/转场才用 reset 并写依据。普通空间切换不重置人物已发生的外貌改变、伤势或遗失记录；
+明确回到过去的镜头写明是闪回/倒叙，回到当前时间线时明确注明。人物在场不等于出镜：可见为 present/on_screen=true；
 遮挡或画外为 present/on_screen=false 并填 visibility_reason（occluded 另填遮挡物和位置）；
 明确离场才标 absent 并记录转移。不把没动作的人写成离场。frame_coverage 记录实际覆盖区域。
 frame_assets 的 ff/lf/kfs 分别登记各帧实拍到的空间实例 id，空载具同样登记；
@@ -136,6 +138,48 @@ def _pose(entry):
     return "standing" if stand and not kneel else "kneeling" if kneel and not stand else ""
 
 
+_REWIND = re.compile(r"闪回|倒叙|回到过去|回到事发前|回忆中的|flashback|rewind", re.I)
+_PRESENT = re.compile(r"回到现在|回到现实|回到当下|切回现实|切回当下|回到当前时间线|回忆结束|闪回结束|结束闪回|结束回忆|return to present", re.I)
+_RESTYLED = re.compile(r"(?:重新|再次)(?:梳|挽|盘|束|扎|绾)[^，。；]{0,8}(?:发|髻|辫)")
+_RECOVERED = re.compile(r"找回|寻回|拾回|捡回|拾获|拾起|捡起|捞回|捞起|取回|拿回|领回|取来.{0,4}新的|补买|换上|换成|购入新的|替换|归还|重新获得|reacquir|retriev|replac", re.I)
+
+
+def _recovered_event(value):
+    for clause in re.split(r"[。；，！？;,.]", _s(value)):
+        for match in _RECOVERED.finditer(clause):
+            if not re.search(r"未能|没有|尚未|未|没|不曾|无法|不能|未曾|不再|计划|准备|想要|打算|尝试|试图|设法|不许|禁止",
+                             clause[max(0, match.start() - 8):match.start()]):
+                return True
+    return False
+
+
+_WORN = re.compile(r"(?:佩戴|戴于|佩于|插在|簪在)(?:其|角色的)?(?:发髻|头上|头发|发间|发上)(?:上|中)?")
+
+
+def _person_appearance(layout, aliases, appearance):
+    """Appearance/injury only; no reuse of pose, emotion or location."""
+    for name, row in layout.items():
+        if row.get("presence") == "absent":
+            continue
+        facts = [s for s in _seq(row.get("states")) if isinstance(s, str)]
+        hair = frame_hair_override(facts)
+        injuries = list(dict.fromkeys(x for s in facts if (x := persistent_injury_state(s))))
+        if not (hair or injuries or any(_RESTYLED.search(s) for s in facts)):
+            continue
+        ident = aliases.get(name, name)
+        data = dict(appearance.get(ident) or {})
+        if hair:
+            data["hair"] = hair
+        elif any(_RESTYLED.search(s) and not re.search(r"未|没|尚未|并非", s) for s in facts):
+            data.pop("hair", None)
+        if injuries:
+            data["injuries"] = list(dict.fromkeys((*data.get("injuries", ()), *injuries)))
+        if data:
+            appearance[ident] = data
+        else:
+            appearance.pop(ident, None)
+
+
 def replay_world_state(script: dict) -> dict:
     """Replay all linked shots; return JSON-serializable snapshots/findings.
 
@@ -149,6 +193,9 @@ def replay_world_state(script: dict) -> dict:
     aliases = _declared_names(script)
     shots, findings = {}, []
     previous = {}
+    appearance, lost, worn = {}, {}, {}
+    present_timeline = None
+    timeline, lanes = 0, {}
     for order, shot in enumerate(_seq(script.get("shots")), 1):
         if not isinstance(shot, dict):
             continue
@@ -175,13 +222,34 @@ def replay_world_state(script: dict) -> dict:
                         and bool(space_ids & previous.get("spaces", set())))
         if link_missing:
             prior = previous["lf"]
+        reset = (typed and edge.get("mode") == "reset" and bool(_s(edge.get("basis"))))
+        basis = _s(edge.get("basis"))
+        if reset and _PRESENT.search(basis):
+            if present_timeline is not None:
+                appearance, lost, worn = present_timeline
+                present_timeline = None
+                timeline = 0
+        elif reset and any(
+            not re.search(r"不(?:是|做|会)?|未|无|非|没有|避免", basis[max(0, m.start() - 4):m.start()])
+            for m in _REWIND.finditer(basis)
+        ):
+            if present_timeline is None:
+                present_timeline = (appearance, lost, worn)
+            appearance, lost, worn = {}, {}, {}
+            timeline = order
+        if linked and lanes.get(str(prior_id)) != timeline:
+            prior = {}
+        lanes[str(sid)] = timeline
         people = dict(prior.get("people", {}))
-        props = dict(prior.get("props", {}))
+        inherited_props = prior.get("props", {})
+        props = {pid: row for pid, row in inherited_props.items() if row.get("state") != "lost"}
+        # Loss is a chronological fact, not occupancy. The chronological lane
+        # overrides a stale linked spatial predecessor and never carries geography.
+        props.update(lost)
         shots[str(sid)] = frames = {}
         same_legacy_scene = (not typed and any(scene) and scene == previous.get("scene"))
         prev_poses = prior.get("poses", {}) if linked else (
             previous.get("poses", {}) if same_legacy_scene else {})
-        reset = (typed and edge.get("mode") == "reset" and bool(_s(edge.get("basis"))))
         for fid in frame_ids:
             layout = {row["name"].strip(): row for row in _seq(_at(shot, "frame_layouts", fid))
                       if isinstance(row, dict) and _s(row.get("name"))}
@@ -216,6 +284,7 @@ def replay_world_state(script: dict) -> dict:
                         advisory=not typed)
 
             if typed:
+                _person_appearance(layout, aliases, appearance)
                 for name, (space, region) in sorted(people.items()):
                     if name not in layout and _covered(coverage, space, region, register):
                         add("world_visible_person_missing", name, f"frame_layouts.{fid}",
@@ -261,10 +330,23 @@ def replay_world_state(script: dict) -> dict:
                         add("world_prop_holder_missing", pid, path, "手持状态缺少持有人")
                     if state == "placed" and data["space_id"] not in register:
                         add("world_prop_space_unknown", pid, path, "放置状态缺少登记的空间实例")
-                    if (props.get(pid, {}).get("state") == "lost" and state != "lost"
-                            and not _s(row.get("event"))):
+                    if pid in lost and state != "lost" and not _recovered_event(row.get("event")):
                         add("world_lost_prop_reappeared", pid, path, "上一已知状态为遗失，本帧恢复却缺拾回或替换事件")
                         continue
+                    holder = aliases.get(data["holder"], data["holder"])
+                    if state == "lost":
+                        # Only a typed prior placement that indicated wearing (or
+                        # an established lost record) binds an accessory to its wearer.
+                        owner = worn.pop(pid, "") or lost.get(pid, {}).get("worn_by", "")
+                        if owner:
+                            data["worn_by"] = owner
+                        lost[pid] = {**data, "holder": "", "space_id": "", "region_id": ""}
+                    else:
+                        lost.pop(pid, None)
+                        if holder and _WORN.fullmatch(data["appearance"]):
+                            worn[pid] = holder
+                        elif not (state == "altered" and holder == worn.get(pid)):
+                            worn.pop(pid, None)
                     visible_props[pid] = data
                 for pid, prop in sorted(props.items()):
                     if pid not in visible_props and prop["state"] == "placed" and _covered(
@@ -280,6 +362,7 @@ def replay_world_state(script: dict) -> dict:
                         add("world_asset_unknown", asset, f"frame_assets.{fid}", "未登记空间实例")
             frames[fid] = {
                 "people": dict(people), "props": dict(props), "assets": assets, "poses": poses,
+                **({"persistent_appearance": dict(appearance)} if appearance else {}),
                 "visibility": {name: _view(row) for name, row in sorted(layout.items())},
             }
         previous = {"scene": scene, "poses": frames["lf"]["poses"],

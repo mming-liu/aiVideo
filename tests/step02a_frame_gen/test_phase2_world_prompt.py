@@ -8,14 +8,16 @@ from shared.frame_world_projection import (
 
 def test_lost_accessory_and_disheveled_hair_override_only_owner():
     props = {
-        "银簪": {"state": "lost", "holder": "甲某"},
+        "银簪": {"state": "lost", "worn_by": "甲某"},
+        "布包": {"state": "lost", "holder": "甲某"},
         "hair": {"state": "altered", "holder": "甲某", "appearance": "发髻散乱"},
     }
     static, dynamic, changes = owned_world_appearance(
         "眉目清秀，挽着发髻", "蓝色上衣，发间别银簪", {"甲某"}, props)
     assert static == "眉目清秀"
     assert dynamic == "蓝色上衣"
-    assert changes == ["发髻散乱"]
+    assert changes == ["不得佩戴已遗失的银簪", "发髻散乱"]
+    assert owned_world_appearance("", "手提布包", {"甲某"}, props)[1] == "手提布包"
     assert owned_world_appearance("", "发间别银簪", {"乙某"}, props)[1] == "发间别银簪"
 
 
@@ -159,3 +161,45 @@ def test_vehicle_frame_gives_visual_hull_shape_and_same_depth_width_instead_of_n
     assert "同一载具参考保留可见船头形状、船舷线和舱板布局" in p
     assert "同一景深保证甲板横向余量" in p
     assert "近处可裁船体但不缩窄" in p
+
+
+def test_reset_prompt_and_qc_share_actor_loss_and_do_not_force_covered_injury():
+    from shared.image_qc_parts.compare_v2 import frame_review_context
+    from shared.image_qc_parts.contract_and_sidecar import frame_qc_contract_digest
+    from shared.vimax_bridge import compose_frame_prompt
+
+    actor = {"identifier": "甲某", "static_features": "杏眼，黑发挽慵懒，发间别木簪"}
+    other = {"identifier": "乙某", "static_features": "蓝衣，戴着木簪"}
+    def person(name, pose, states):
+        return {"name": name, "on_screen": True, "presence": "present", "position": "座位",
+                "pose": pose, "props": [], "states": states}
+
+    source = {"index": 1, "frame_layouts": {"lf": [
+        person("甲某", "立姿", ["长发披散", "胸口受伤"]),
+    ]}, "frame_prop_states": {
+        "ff": [{"id": "木簪", "holder": "甲某", "state": "placed", "appearance": "戴于发髻",
+                "space_id": "bank"}],
+        "lf": [{"id": "木簪", "state": "lost"},
+               {"id": "小炉", "state": "placed", "space_id": "bank"}],
+    }}
+    target = {"index": 2, "spatial_continuity": {"mode": "reset", "basis": "同夜换到大门"},
+              "ff_desc": "甲某在车厢内覆布仰卧，只露脸；乙某坐在另一侧。",
+              "frame_layouts": {"ff": [person("甲某", "覆布仰卧只露脸", []), person("乙某", "坐姿", [])]}}
+    characters = [actor, other]
+    ctx = build_step02a_spatial_context({
+        "spatial_contract": {"version": 1, "spaces": [{"id": "bank"}]},
+        "characters": characters, "shots": [source, target],
+    })
+    p = compose_frame_prompt(target, characters, "first_frame", spatial_context=ctx)
+    assert "甲某：不得佩戴已遗失的木簪，长发披散" in p
+    assert "黑发挽慵懒" not in p and "发间别木簪" not in p
+    assert "戴着木簪" in p
+    assert "胸口受伤" not in p and "小炉" not in p
+    qc = frame_review_context(target, "first_frame", characters, spatial_context=ctx)
+    assert qc["character_states"] == [
+        {"name": "甲某", "appearance": "长发披散"},
+        {"name": "甲某", "appearance": "不得佩戴已遗失的木簪"},
+    ]
+    assert qc["required_details"] == []
+    assert frame_qc_contract_digest(target, "first_frame", characters, spatial_context=ctx) != (
+        frame_qc_contract_digest(target, "first_frame", characters))

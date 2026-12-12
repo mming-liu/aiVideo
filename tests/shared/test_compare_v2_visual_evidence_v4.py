@@ -131,9 +131,20 @@ def test_character_states_bind_visible_actor_and_exact_worn_accessory_history():
               "玉簪": {"holder": "乙", "state": "placed", "appearance": "戴于发髻"},
               "布包": {"holder": "甲", "state": "held", "appearance": "拿在手中"}}
     lost = {name: {"holder": "", "state": "lost", "appearance": "落水"} for name in before}
+    from shared.frame_world_projection import build_step02a_spatial_context
+
+    def rows(mapping):
+        return [dict(entry, id=name, space_id="bank") for name, entry in mapping.items()]
+
     intermediate = {**before, "木簪": {"holder": "甲", "state": "altered", "appearance": "被碰落"}}
-    spatial = {"world_state_shots": {"1": {"ff": {"props": before},
-        "kf0": {"props": intermediate}, "lf": {"props": lost}}, "2": {"ff": {"props": lost}}}}
+    changes = {"index": 1, "keyframes": [{}], "frame_prop_states": {
+        "ff": rows(before), "kfs": [rows(intermediate)], "lf": rows(lost),
+    }}
+    shot["spatial_continuity"] = {"mode": "reset", "basis": "同一夜转到远处大门"}
+    spatial = build_step02a_spatial_context({
+        "spatial_contract": {"version": 1, "spaces": [{"id": "bank"}]},
+        "shots": [changes, shot],
+    })
     states = frame_review_context(shot, "first_frame", spatial_context=spatial)["character_states"]
     assert states == [{"name": "甲", "appearance": "长发披散"},
                       {"name": "甲", "appearance": "不得佩戴已遗失的木簪"}]
