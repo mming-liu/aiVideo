@@ -145,8 +145,10 @@ def _held_pass() -> dict:
 
 
 def _vehicle_pass() -> dict:
-    return {"verdict": "pass", "reason": "", "evidence": {}, "confidence": 0.0,
-            "mitigated_by": []}
+    return {"verdict": "pass", "reason": "", "confidence": 0.95, "mitigated_by": [],
+            "evidence": {"visible_span": "同一排坐板跨度", "person_volume": "同深度成人肩背",
+                         "reference": "横跨的坐板和同排成年人", "reference_type": "target_same_plane",
+                         "structure_observation": "可见低船舷和敞口舱板"}}
 
 
 def _support_pass() -> dict:
@@ -675,3 +677,31 @@ def test_evidence_gated_field_accepts_legacy_pass_bool(field):
     assert res.ok is True
     assert res.has_hallucination is False
     assert res.needs_review is False
+
+def test_production_qc_hard_rejects_visible_character_state_change(tmp_path, monkeypatch):
+    from shared.image_qc_parts.compare_v2 import compare_v2_qc
+
+    _wire_compare_mode(monkeypatch)
+    ctx = _spatial_context()
+    frame = _png(tmp_path / "shots" / "12" / "first_frame.png")
+    _write_snapshot(frame)
+    shot = _shot()
+    shot["frame_layouts"]["ff"][0]["states"] = ["长发披散"]
+    payload = _pass_payload()
+    payload["character_state_mismatch"] = {"checks": [{
+        "verdict": "fail", "confidence": 0.98,
+        "evidence": {"subject": "甲", "expected_state": "长发披散",
+                     "location_in_frame": "画左头部", "observation": "头发盘成发髻",
+                     "visibility": "visible"},
+    }]}
+    calls = []
+
+    def chat(path, prompt):
+        calls.append(path)
+        assert "甲→长发披散" in prompt
+        return json.dumps(payload, ensure_ascii=False)
+
+    monkeypatch.setattr(iq, "_opencode_vision_chat", chat)
+    result = compare_v2_qc(frame, shot, "first_frame", characters=_CHARS, spatial_context=ctx)
+    assert len(calls) == 1 and result.ok and not result.needs_review and result.has_hallucination
+    assert [i.category for i in result.issues if i.severity == "critical"] == ["character_state_mismatch"]

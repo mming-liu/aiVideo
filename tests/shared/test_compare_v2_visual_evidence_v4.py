@@ -73,3 +73,75 @@ def test_declared_occluded_actor_keeps_location_without_becoming_on_screen():
     assert [entry["name"] for entry in ctx["required_details"]] == ["covered subject"]
     assert "front" in ctx["required_details"][0]["appearance"]
     assert "cover" in ctx["required_details"][0]["appearance"]
+
+@pytest.mark.parametrize("observation,needs_review", [
+    ("背部贴住船板，未见悬空或落水", False),
+    ("背部贴住船板，但脚被遮挡，未见明确落脚点", True),
+    ("人物坐本应在舱内却实际坐在水边", True),
+    ("未见明确接触点", True),
+])
+def test_contact_pass_negated_defect_is_not_missing_evidence(observation, needs_review):
+    ctx = {"support": [{"name": "actor", "surface": "deck"}], "verify_visual_evidence": True}
+    verdict = _check(ctx, support_surface_mismatch=_item(
+        "pass", contact_visibility="visible", visible_contact=observation))
+    assert verdict.needs_review is needs_review
+
+
+def test_held_item_resolves_unique_holder_only_and_requires_each_item():
+    facts = [{"name": "竹杖", "holder": "甲"}]
+    evidence = {"subject": "甲", "location_in_frame": "画右手部",
+                "observation": "手指围合竹杖", "visibility": "visible"}
+    legacy = _check({"held_props": facts}, held_prop_unsupported=_item("pass", **evidence))
+    assert legacy.ok and not legacy.has_hallucination
+    facts.append({"name": "杯", "holder": "甲"})
+    ambiguous = _check({"held_props": facts}, held_prop_unsupported=_item("pass", **evidence))
+    assert ambiguous.needs_review
+    first = _item("pass", **{**evidence, "subject": "竹杖", "actor": "甲"})
+    incomplete = _check({"held_props": facts}, held_prop_unsupported={"checks": [first]})
+    assert incomplete.needs_review
+    second = _item("pass", **{**evidence, "subject": "杯", "actor": "甲", "observation": "手端杯底"})
+    confirmed = _check({"held_props": facts}, held_prop_unsupported={"checks": [first, second]})
+    assert confirmed.ok and not confirmed.has_hallucination
+    misbound = _check({"held_props": facts}, held_prop_unsupported={"checks": [
+        first, _item("pass", **{**second["evidence"], "actor": "乙"})]})
+    assert misbound.needs_review
+
+
+def test_vehicle_pass_requires_positive_verified_evidence_and_visible_structure():
+    ctx = {"vehicle": {"applicable": True, "objects": [{"structure": "低船舷"}]},
+           "capacity_available": True, "verify_scale_reference": True}
+    field = "vehicle_scale_shrunk"
+    assert _check(ctx, **{field: _item("pass")}).needs_review
+    facts = {"visible_span": "船舱横板", "person_volume": "同一舱成人", "reference": "横板对照肩背"}
+    assert _check(ctx, **{field: _item("pass", reference_type="target_same_plane", **facts)}).needs_review
+    facts["structure_observation"] = "可见的低船舷与舱板吻合"
+    assert _check(ctx, **{field: _item("pass", reference_type="clean_scale", **facts)}).needs_review
+    confirmed = _check(ctx, **{field: _item("pass", reference_type="target_same_plane", **facts)})
+    assert confirmed.ok and not confirmed.has_hallucination
+
+
+def test_character_states_bind_visible_actor_and_exact_worn_accessory_history():
+    from shared.image_qc_parts.compare_v2 import frame_review_context
+
+    shot = {"index": 2, "frame_layouts": {"ff": [
+        {"name": "甲", "presence": "present", "on_screen": True, "states": ["长发披散"]},
+        {"name": "乙", "presence": "present", "on_screen": False, "states": ["长发披散"]},
+    ]}}
+    before = {"木簪": {"holder": "甲", "state": "placed", "appearance": "戴于发髻"},
+              "玉簪": {"holder": "乙", "state": "placed", "appearance": "戴于发髻"},
+              "布包": {"holder": "甲", "state": "held", "appearance": "拿在手中"}}
+    lost = {name: {"holder": "", "state": "lost", "appearance": "落水"} for name in before}
+    intermediate = {**before, "木簪": {"holder": "甲", "state": "altered", "appearance": "被碰落"}}
+    spatial = {"world_state_shots": {"1": {"ff": {"props": before},
+        "kf0": {"props": intermediate}, "lf": {"props": lost}}, "2": {"ff": {"props": lost}}}}
+    states = frame_review_context(shot, "first_frame", spatial_context=spatial)["character_states"]
+    assert states == [{"name": "甲", "appearance": "长发披散"},
+                      {"name": "甲", "appearance": "不得佩戴已遗失的木簪"}]
+    appearance = {"subject": "甲", "location_in_frame": "右侧头部", "visibility": "visible"}
+    one = _item("pass", **appearance, expected_state="长发披散", observation="长发散落在肩后")
+    assert _check({"character_states": states}, character_state_mismatch={"checks": [one]}).needs_review
+    two = _item("fail", **appearance, expected_state="不得佩戴已遗失的木簪", observation="木簪仍插在头上")
+    result = _check({"character_states": states}, character_state_mismatch={"checks": [one, two]})
+    assert any(i.category == "character_state_mismatch" and i.severity == "critical" for i in result.issues)
+    two["evidence"]["visibility"] = "obscured"
+    assert _check({"character_states": states}, character_state_mismatch={"checks": [one, two]}).needs_review
