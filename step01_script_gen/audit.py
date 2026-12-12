@@ -201,7 +201,7 @@ _COMPACT_SHOT_FIELDS: tuple = (
 )
 
 
-_OPTIONAL_DIRECTOR_FIELDS = ("director_past_prop_states",)
+_OPTIONAL_DIRECTOR_FIELDS = ("director_prop_availability",)
 
 
 def _compact_audit_shot(shot: dict) -> dict:

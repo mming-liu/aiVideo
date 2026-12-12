@@ -190,9 +190,15 @@ def test_real_isolated_commit_binds_versioned_handoff(tmp_path, version):
 
     root = Path(__file__).resolve().parents[2]
     ir, plan = _trial() if version == 1 else _director2()
+    if version == 2:
+        ir["props"].append({"id": "future", "label": "新设备"})
+        ir["initial"]["props"]["future"] = {"state": "not_present"}
     # This positive control keeps coverage full throughout the first shot so
     # legacy entry/occlusion semantics cannot confuse the compatibility test.
-    for frame in ir["shots"][0]["frames"]:
+    source_frames = ir["shots"][0]["frames"]
+    if version == 2:
+        source_frames = [source_frames["first"], *source_frames["samples"], source_frames["last"]]
+    for frame in source_frames:
         frame["framing"] = {"space_id": "hall", "coverage": "full"}
     (tmp_path / "trial.json").write_text(json.dumps([ir, plan], ensure_ascii=False), encoding="utf-8")
     env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
@@ -247,6 +253,9 @@ assert verified["source_binding"]["script_revision"] == result["revision"]
 assert verified["source_binding"]["chapter_index"] == 1
 assert verified["props"]["tray"]["location"]["space_id"] == "hall"
 
+if ir["schema"].endswith("/2"):
+    assert verified["props"]["future"] == {"label": "新设备", "state": "not_present"}
+
 following = copy.deepcopy(ir)
 following["identity"]["chapter_index"] = 2
 following["initial"]["actors"] = {key: actor["location"] for key, actor in verified["actors"].items()}
@@ -279,7 +288,8 @@ except SpatialIrError as exc:
 else:
     raise AssertionError("accepted tampered handoff")
 changed_source = copy.deepcopy(ir)
-changed_source["shots"][0]["frames"][0]["visual_note"] += "另一个修订"
+frames = changed_source["shots"][0]["frames"]
+(frames["first"] if isinstance(frames, dict) else frames[0])["visual_note"] += "另一个修订"
 try:
     build_bound_handoff(changed_source, plan, directory)
 except SpatialIrError as exc:
@@ -342,6 +352,7 @@ def _director2():
                 frame.update(segment_index=int(index), offset_ms=time - 3000 * index)
             frame["events"] = [{k: v for k, v in e.items() if k != "at"}
                                for e in old_events if e["at"] == fid]
+        shot["frames"] = {"first": frames[0], "last": frames[-1], "samples": frames[1:-1]}
     return ir, plan
 
 
@@ -357,21 +368,24 @@ def test_director2_keeps_legacy_times_and_event_geometry():
 
 
 @pytest.mark.parametrize(("target", "key", "value", "code"), [
-    (("frames", 1), "segment_index", 2, "INVALID_SEGMENT_REFERENCE"),
-    (("frames", 1), "segment_index", True, "INVALID_SEGMENT_REFERENCE"),
-    (("frames", 1), "offset_ms", 0, "INVALID_TIME"),
-    (("frames", 1), "offset_ms", 3000, "KEYFRAME_OUTSIDE_SEGMENT"),
-    (("frames", 1), "t_ms", 3000, "INVALID_IR"),
-    (("frames", 1), "events", [{"at": "kf9", "op": "move", "actor_id": "staff",
+    (("frames", "samples", 0), "segment_index", 2, "INVALID_SEGMENT_REFERENCE"),
+    (("frames", "samples", 0), "segment_index", True, "INVALID_SEGMENT_REFERENCE"),
+    (("frames", "samples", 0), "offset_ms", 0, "INVALID_TIME"),
+    (("frames", "samples", 0), "offset_ms", 3000, "KEYFRAME_OUTSIDE_SEGMENT"),
+    (("frames", "samples", 0), "t_ms", 3000, "INVALID_IR"),
+    (("frames", "samples", 0), "events", [{"at": "kf9", "op": "move", "actor_id": "staff",
                                 "to": {"space_id": "hall", "region_id": "counter"},
                                 "basis": "walk"}], "INVALID_IR"),
-    (("frames", 2), "segment_index", 0, "INVALID_TIME"),
+    (("frames", "samples", 1), "segment_index", 0, "INVALID_TIME"),
     ((), "events", [], "INVALID_IR"),
+    (("frames",), "last", None, "INVALID_IR"),
 ])
 def test_director2_framing_and_events_reject_mixed_or_invalid_protocol(target, key, value, code):
     ir, plan = _director2()
     shot = ir["shots"][0]
-    (shot[target[0]][target[1]] if target else shot)[key] = value
+    for part in target:
+        shot = shot[part]
+    shot[key] = value
     with pytest.raises(SpatialIrError) as caught:
         compile_chapter(ir, plan)
     assert caught.value.code == code
@@ -387,16 +401,16 @@ def test_director2_flashback_does_not_fabricate_a_position_or_leak_into_present(
     ir["flashbacks"] = [{"id": "then", "initial": state}]
     ir["shots"][1]["timeline"] = "then"
     for i in (1, 2):
-        ir["shots"][i]["frames"][0]["events"] = []
+        ir["shots"][i]["frames"]["first"]["events"] = []
     script = compile_chapter(ir, plan)
     report = replay_world_state(script)
     assert not report["findings"]
     assert not [f for f in spatial_contract_findings(script) if f["severity"] == "hard"]
     assert report["shots"]["2"]["ff"]["props"] == {}
     assert report["shots"]["3"]["ff"]["props"]["tray"]["space_id"] == "hall"
-    past = _compact_script(script)["shots"][1]["director_past_prop_states"]
+    past = _compact_script(script)["shots"][1]["director_prop_availability"]
     assert {(row["id"], row["state"]) for row in past} == {("tray", "not_present"), ("folder", "unknown")}
-    assert "director_past_prop_states" not in script["shots"][2]
+    assert "director_prop_availability" not in script["shots"][2]
     state["props"]["folder"]["actor_id"] = "staff"
     with pytest.raises(SpatialIrError) as caught:
         compile_chapter(ir, plan)
@@ -449,7 +463,23 @@ def test_director2_does_not_repair_keyframe_boundary_by_moving_it():
     from step01_v2.authoring import compile_with_local_repair
 
     ir, plan = _director2()
-    ir["shots"][0]["frames"][1]["offset_ms"] = 3000
+    ir["shots"][0]["frames"]["samples"][0]["offset_ms"] = 3000
     with pytest.raises(SpatialIrError) as caught:
         compile_with_local_repair(ir, plan, lambda _: pytest.fail("must not edit timing"))
     assert caught.value.code == "KEYFRAME_OUTSIDE_SEGMENT"
+
+
+def test_unlocated_available_state_is_bound_to_full_and_delta_revision():
+    from shared.quality_gate import compute_script_revision, shot_semantic_digest
+    from step01_script_gen.orchestrator.final_audit import _shot_semantic_digest
+
+    ir, plan = _director2()
+    ir["props"].append({"id": "new_asset", "label": "组件"})
+    ir["initial"]["props"]["new_asset"] = {"state": "not_present"}
+    a = compile_chapter(ir, plan)
+    assert all(p["id"] != "new_asset" for p in a["shots"][0]["frame_prop_states"]["ff"])
+    b = copy.deepcopy(a)
+    b["shots"][0]["director_prop_availability"][0]["state"] = "unknown"
+    assert compute_script_revision(a) != compute_script_revision(b)
+    assert shot_semantic_digest(a["shots"][0]) != shot_semantic_digest(b["shots"][0])
+    assert _shot_semantic_digest(a["shots"][0]) != _shot_semantic_digest(b["shots"][0])

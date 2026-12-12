@@ -19,7 +19,7 @@ from step01_script_gen.chapter_handoff import (
 from step01_script_gen.constraints.world_state import replay_world_state
 
 from .chapter import _compile
-from .compiler import PRESENT, SpatialIrError, _object, _replay
+from .compiler import PRESENT, UNLOCATED, SpatialIrError, _object, _replay
 
 HANDOFF_SCHEMA = "step01.director-handoff/1"
 
@@ -32,13 +32,19 @@ def _read(path):
     return row, hashlib.sha256(raw).hexdigest()
 
 
+def _prop_identity(prop):
+    if prop.state == "held":
+        return {"state": "held", "actor_id": prop.actor_id}
+    if prop.state == "placed":
+        return {"state": "placed", "location": asdict(prop.location)}
+    return {"state": prop.state}
+
+
 def _terminal_state(ledger):
     shot = next(s for s in reversed(ledger.shots) if s.timeline == PRESENT)
     tail = shot.frames[-1]
     actors = {key: asdict(location) for key, location in sorted(tail.actors.items())}
-    props = {key: ({"state": "held", "actor_id": prop.actor_id} if prop.state == "held"
-                   else {"state": "placed", "location": asdict(prop.location)})
-             for key, prop in sorted(tail.props.items())}
+    props = {key: _prop_identity(prop) for key, prop in sorted(tail.props.items())}
     return actors, props
 
 
@@ -89,7 +95,7 @@ def build_bound_handoff(source, plan, chapter_dir):
         raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", "shots", "Committed shot count differs")
     for i, (planned, actual) in enumerate(zip(candidate["shots"], accepted["shots"])):
         for field in ("duration_sec", "spatial_continuity", "spatial_transitions",
-                      "frame_coverage", "frame_assets", "frame_prop_states", "director_past_prop_states", "speech"):
+                      "frame_coverage", "frame_assets", "frame_prop_states", "director_prop_availability", "speech"):
             if planned.get(field) != actual.get(field):
                 raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", f"shots[{i}].{field}",
                                      "Committed executable field differs from the frozen projection")
@@ -105,6 +111,13 @@ def build_bound_handoff(source, plan, chapter_dir):
         if tail["people"].get(name) != (loc["space_id"], loc["region_id"]):
             raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", f"handoff.actors.{key}",
                                  "Committed present timeline disagrees with the source")
+    for key, prop in props.items():
+        seen = tail["props"].get(key)
+        known = ((seen or {}).get("state") == prop["state"]
+                 if prop["state"] not in UNLOCATED else seen is None)
+        if not known:
+            raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", f"handoff.props.{key}",
+                                 "Committed present timeline changes prop availability")
     return {
         "schema": HANDOFF_SCHEMA,
         "source_binding": {"book_name": book, "book_index": part, "chapter_index": chapter,
@@ -148,8 +161,7 @@ def verify_next_initial(source, handoff, *, prior_source, prior_plan, prior_dir)
         if state is None or ledger.props[key]["label"] != prop["label"]:
             raise SpatialIrError("HANDOFF_STATE_MISMATCH", f"initial.props.{key}",
                                  "Opening must retain the handed-off prop identity")
-        projected = ({"state": "held", "actor_id": state.actor_id} if state.state == "held"
-                     else {"state": "placed", "location": asdict(state.location)})
+        projected = _prop_identity(state)
         if projected != {k: v for k, v in prop.items() if k != "label"}:
             raise SpatialIrError("HANDOFF_STATE_MISMATCH", f"initial.props.{key}",
                                  "Opening cannot silently change ownership or placement")

@@ -45,9 +45,9 @@ def _shot_semantic_digest(shot: dict) -> str:
     """镜头内容摘要（排除 revision/hash 等运行字段），用于增量审计作用域."""
     import hashlib as _hashlib
     import json as _json
-    from step01_script_gen.audit import _COMPACT_SHOT_FIELDS
+    from step01_script_gen.audit import _compact_audit_shot
 
-    payload = {k: shot.get(k) for k in _COMPACT_SHOT_FIELDS}
+    payload = _compact_audit_shot(shot)
     blob = _json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
     return _hashlib.sha256(blob).hexdigest()
 

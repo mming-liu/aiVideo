@@ -15,12 +15,13 @@ scene_objects 每项 {id,name,category,length_m,width_m,subtype?}，物理尺寸
 actors 每项 {id,name}，props 每项 {id,label}；initial 为 {actors:{角色ID:位置},props:{道具ID:状态}}，登记初态必须全。
 位置为 {space_id,region_id}，道具状态为 {state:"held",actor_id} 或 {state:"placed",location:位置}。未变自动延续，切镜不清空。
 故事确有回忆才写 flashbacks:[{id,initial}]，过去镜注明 timeline:id。每段回忆连续，从现在进入；回当前回到原有状态。
-仅过去 initial.props 允许 {state:"not_present"}（该时点明确不存在）或 {state:"unknown"}（历史状态无证据）。
-为两种未定位状态编造位置或持有人是错误；后续确需首次确认占位时，用正常事件记录并交代依据。
+每条时间线的 initial.props 均允许 {state:"not_present"}（该时点明确不存在）或 {state:"unknown"}（状态无证据）。
+为两种未定位状态编造位置或持有人是错误；制成或首次确认占位时，用正常事件记录并交代依据。
 shots 每项 {duration_ms,frames,segments,beat_refs,visual,timeline?,speech?,mouth_blocks?}；镜头上不写 events。
 segments 每项 {end_ms,motion}，首段从 0 开始，段尾严格递增，末段恰好等于 duration_ms；motion 只写该段画面动作，不另写时标。
-frames 首尾只需 {framing,visual_note,events?}，自动取 0 和 duration_ms；可按叙事需要加中间帧。
-中间帧写 {segment_index,offset_ms,framing,visual_note,events?}；segment_index 从 0 编号，
+frames 是对象，必须有 first 和 last 两个独立端点，不是数组。每个端点 {framing,visual_note,events?}，自动取 0 和 duration_ms。
+即使固定机位也须同时给出 first 与 last，描述各自观察到的时点，不得只写一帧。frames.samples 可选，为中间帧数组。
+samples 每项 {segment_index,offset_ms,framing,visual_note,events?}；segment_index 从 0 编号，
 offset_ms 是距那一段起点的正整数毫秒，必须小于该段长度，所有帧按时间严格递增。
 例如两段分别结束于 3000、6000，取第二段内部 4500ms 的样本写 {"segment_index":1,"offset_ms":1500}；不写 t_ms 或帧下标。
 framing 为 {space_id,coverage,included_regions?,regions_complete?}。full 覆盖该空间全部区域；
@@ -37,6 +38,10 @@ voice_ref 原样复制冻结声音索引的 id，不是人物 ID。text_span 按
 speaker_visibility 取 on_screen/off_screen/unknown；mouth_visibility 取 visible/obscured/out_of_frame/unknown；
 sync_requirement 取 performance/precise/none，旁白/心声用 none。占嘴动作窗口可用 mouth_blocks:[{actor_id,start_ms,end_ms,reason}]。
 保留原文明确的否定、条件、权限、可达接触与因果，不用无声口型或内部备注替代观众必须知道的事实。
+格式例（仅一镜的 frames 对象，空间和人物始终使用你从输入登记的 ID）：
+{"first":{"framing":{"space_id":"room","coverage":"full"},"visual_note":"人物站定，门关着。"},
+ "samples":[],
+ "last":{"framing":{"space_id":"room","coverage":"full"},"visual_note":"人物拉开门，停在门内。"}}
 只输出一个 JSON 对象，严格按字段定义。"""
 
 REPAIR_PROMPT = """你只修一个导演 IR 的局部引用错误。只输出 {"path":"与诊断完全相同的路径","replace":"冻结声音索引中的一个 id"}。

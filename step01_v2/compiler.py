@@ -15,7 +15,7 @@ SCHEMA = "step01.spatial-slice/1"
 FRAME_IDS = ("ff", "lf")
 CHAPTER_SCHEMA = "step01.director-chapter/1"
 DIRECTOR_SCHEMA = "step01.director-chapter/2"
-PAST_UNLOCATED = ("not_present", "unknown")
+UNLOCATED = ("not_present", "unknown")
 PRESENT = "present"
 
 
@@ -136,6 +136,7 @@ class Frame:
     actors: dict[str, Location]
     props: dict[str, Prop]
     t_ms: int | None = None
+    source_path: str = ""
 
 
 @dataclass(frozen=True)
@@ -191,11 +192,11 @@ def _framing(raw, regions: dict, path) -> Framing:
                    tuple(sorted(universe - listed - excluded)))
 
 
-def _prop(raw, actors, regions, path, *, past_initial=False) -> Prop:
-    if isinstance(raw, dict) and raw.get("state") in PAST_UNLOCATED:
-        if not past_initial:
+def _prop(raw, actors, regions, path, *, allow_unlocated=False) -> Prop:
+    if isinstance(raw, dict) and raw.get("state") in UNLOCATED:
+        if not allow_unlocated:
             raise SpatialIrError("INVALID_PROP_STATE", path + ".state",
-                                 "Unlocated props are only supported in a director/2 flashback initial state")
+                                 "An unlocated prop must be declared in a director/2 timeline initial state")
         return Prop(_object(raw, path, required=("state",))["state"])
     if isinstance(raw, dict) and raw.get("state") == "held":
         item = _object(raw, path, required=("state", "actor_id"))
@@ -263,12 +264,12 @@ def _apply_events(events, actors, props, names, regions, transitions, frame_id, 
             props[prop] = target
 
 
-def _initial_state(raw, names, labels, regions, path, *, past_initial=False):
+def _initial_state(raw, names, labels, regions, path, *, allow_unlocated=False):
     initial = _object(raw, path, required=("actors", "props"))
     places = _object(initial["actors"], f"{path}.actors", required=names)
     items = _object(initial["props"], f"{path}.props", required=labels)
     actors = {n: _location(v, regions, f"{path}.actors.{n}") for n, v in places.items()}
-    props = {n: _prop(v, actors, regions, f"{path}.props.{n}", past_initial=past_initial)
+    props = {n: _prop(v, actors, regions, f"{path}.props.{n}", allow_unlocated=allow_unlocated)
              for n, v in items.items()}
     return actors, props
 
@@ -321,14 +322,15 @@ def _replay(source, *, chapter=False) -> Replay:
     assets, spaces, regions = _space_data(root)
     names = _registry(root["actors"], "actors", required=("name",), display="name")
     labels = _registry(root["props"], "props", required=("label",))
-    states = {PRESENT: _initial_state(root["initial"], names, labels, regions, "initial")}
+    states = {PRESENT: _initial_state(root["initial"], names, labels, regions, "initial",
+                                      allow_unlocated=frame_owned)}
     flashbacks = _registry(root.get("flashbacks", []), "flashbacks", required=("initial",))
     for i, (lane, data) in enumerate(flashbacks.items()):
         path = f"flashbacks[{i}]"
         if lane == PRESENT:
             raise SpatialIrError("DUPLICATE_ID", path + ".id", "present is reserved")
         states[lane] = _initial_state(data["initial"], names, labels, regions, path + ".initial",
-                                      past_initial=frame_owned)
+                                      allow_unlocated=frame_owned)
     used_flashbacks = set()
     previous_lane = PRESENT
     shots = []
@@ -353,10 +355,19 @@ def _replay(source, *, chapter=False) -> Replay:
             used_flashbacks.add(lane)
         previous_lane = lane
         actors, props = states[lane]
-        shots_frames = _list(shot["frames"], path + ".frames")
-        if (chapter and len(shots_frames) < 2) or (not chapter and len(shots_frames) != 2):
-            raise SpatialIrError("INVALID_IR", path + ".frames", "Expected ordered ff through lf")
-        frame_ids = ("ff", *(f"kf{i}" for i in range(len(shots_frames) - 2)), "lf")
+        frames_path = path + ".frames"
+        if frame_owned:
+            packet = _object(shot["frames"], frames_path, required=("first", "last"), optional=("samples",))
+            samples = _list(packet.get("samples", []), frames_path + ".samples")
+            entries = [(frames_path + ".first", packet["first"]),
+                       *((f"{frames_path}.samples[{i}]", sample) for i, sample in enumerate(samples)),
+                       (frames_path + ".last", packet["last"])]
+        else:
+            items = _list(shot["frames"], frames_path)
+            if len(items) < 2 or (not chapter and len(items) != 2):
+                raise SpatialIrError("INVALID_IR", frames_path, "Expected ordered ff through lf")
+            entries = [(f"{frames_path}[{i}]", frame) for i, frame in enumerate(items)]
+        frame_ids = ("ff", *(f"kf{i}" for i in range(len(entries) - 2)), "lf")
         by_frame: dict[str, list] = {fid: [] for fid in frame_ids}
         for i, event in enumerate(_list(shot.get("events", []), path + ".events")):
             where = f"{path}.events[{i}]"
@@ -369,8 +380,7 @@ def _replay(source, *, chapter=False) -> Replay:
         segments = _segments(shot, path) if frame_owned else ()
         frames = []
         transitions: list[dict] = []
-        for i, (fid, frame_raw) in enumerate(zip(frame_ids, shots_frames)):
-            where = f"{path}.frames[{i}]"
+        for i, (fid, (where, frame_raw)) in enumerate(zip(frame_ids, entries)):
             required = ("framing", "visual_note")
             if frame_owned and fid not in FRAME_IDS:
                 required += ("segment_index", "offset_ms")
@@ -403,7 +413,7 @@ def _replay(source, *, chapter=False) -> Replay:
                                          "Expected strict chronological order from 0 to duration_ms")
             _apply_events(by_frame[fid], actors, props, names, regions, transitions,
                           fid, frame_ids[i - 1] if i else "prev")
-            frames.append(Frame(framing, note, dict(actors), dict(props), t_ms))
+            frames.append(Frame(framing, note, dict(actors), dict(props), t_ms, where))
         shots.append(Shot(duration, tuple(frames), tuple(transitions), lane, switch))
     if not shots:
         raise SpatialIrError("INVALID_IR", "shots", "Expected at least one shot")
@@ -431,7 +441,7 @@ def _project_frame(ledger: Replay, frame: Frame, path: str) -> dict:
         layout.append(row)
     props = []
     for prop_id, state in sorted(frame.props.items()):
-        if state.state in PAST_UNLOCATED:
+        if state.state in UNLOCATED:
             # Occupancy consumers must not be given a made-up holder or place.
             continue
         spec = ledger.props[prop_id]
@@ -464,8 +474,7 @@ def _project(ledger: Replay) -> dict:
             first = i == 0
             last = i == len(shot.frames) - 1
             fid = "ff" if first else "lf" if last else "kfs"
-            path = f"shots[{index}].frames[{i}].framing"
-            for key, value in _project_frame(ledger, frame, path).items():
+            for key, value in _project_frame(ledger, frame, frame.source_path + ".framing").items():
                 bucket = buckets.setdefault(key, {})
                 if fid == "kfs":
                     bucket.setdefault(fid, []).append(value)
@@ -474,15 +483,14 @@ def _project(ledger: Replay) -> dict:
         out = {"index": index + 1, "duration_sec": shot.duration_sec,
                "ff_desc": shot.frames[0].visual_note, "lf_desc": shot.frames[-1].visual_note,
                "spatial_transitions": list(shot.transitions), **buckets}
-        if shot.timeline != PRESENT:
-            # Keep past claims distinct for evidence consumers, outside the v1
-            # occupancy records (where neither state has a valid enum value).
-            past = [{"id": pid, "label": ledger.props[pid]["label"], "state": prop.state,
-                     "frame": "ff" if i == 0 else "lf" if i == len(shot.frames) - 1 else f"kf{i - 1}"}
-                    for i, frame in enumerate(shot.frames) for pid, prop in sorted(frame.props.items())
-                    if prop.state in PAST_UNLOCATED]
-            if past:
-                out["director_past_prop_states"] = past
+        # This evidence is not occupancy and has no compatible v1 enum.
+        # Preserve it explicitly without feeding it to the v1 occupancy consumer.
+        unlocated = [{"id": pid, "label": ledger.props[pid]["label"], "state": prop.state,
+                      "frame": "ff" if i == 0 else "lf" if i == len(shot.frames) - 1 else f"kf{i - 1}"}
+                     for i, frame in enumerate(shot.frames) for pid, prop in sorted(frame.props.items())
+                     if prop.state in UNLOCATED]
+        if unlocated:
+            out["director_prop_availability"] = unlocated
         if shot.timeline_changed:
             # Adapter constants: existing temporal_reset_transition() recognizes these.
             out["spatial_continuity"] = {
