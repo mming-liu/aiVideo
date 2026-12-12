@@ -362,6 +362,7 @@ def test_director2_keeps_legacy_times_and_event_geometry():
     a, b = compile_chapter(old, plan), compile_chapter(new, plan)
     a.pop("step01_v2_source_sha256")
     b.pop("step01_v2_source_sha256")
+    assert all(shot.pop("director_state_delta")["status"] in {"changed", "unchanged"} for shot in b["shots"])
     assert a == b
     assert not replay_world_state(b)["findings"]
     assert not [f for f in spatial_contract_findings(b) if f["severity"] == "hard"]
@@ -483,3 +484,56 @@ def test_unlocated_available_state_is_bound_to_full_and_delta_revision():
     assert compute_script_revision(a) != compute_script_revision(b)
     assert shot_semantic_digest(a["shots"][0]) != shot_semantic_digest(b["shots"][0])
     assert _shot_semantic_digest(a["shots"][0]) != _shot_semantic_digest(b["shots"][0])
+
+
+def test_director_requires_a_frame_event_array_even_for_static_observations():
+    ir, plan = _director2()
+    ir["shots"][0]["frames"]["first"].pop("events")
+    with pytest.raises(SpatialIrError) as error:
+        compile_chapter(ir, plan)
+    assert error.value.path == "shots[0].frames.first"
+
+
+def test_director_state_delta_uses_before_during_after_and_is_bound_to_the_audit():
+    from shared.quality_gate import compute_script_revision
+    from step01_script_gen.audit import _compact_script, build_audit_prompt
+    from step01_script_gen.orchestrator.final_audit import _shot_semantic_digest
+
+    ir, plan = _director2()
+    script = compile_chapter(ir, plan)
+    first, second, _ = _compact_script(script)["shots"]
+    assert first["director_state_delta"] == {"status": "unchanged", "changes": []}
+    changes = second["director_state_delta"]["changes"]
+    assert any(c["kind"] == "actor_location" and c["frame"] == "ff"
+               and c["after"]["space_id"] == "station" for c in changes)
+    assert any(c["kind"] == "prop_state" and c["before"] != c["after"] for c in changes)
+    for flags in ({}, {"verify_only": True, "changed_shots": {2}}, {"audit_shot_indices": {2}}):
+        request = build_audit_prompt("样例原文", plan, script, **flags)
+        assert "账本无状态变化" in request
+        assert '"director_state_delta"' in request
+    changed = copy.deepcopy(script)
+    changed["shots"][1]["director_state_delta"] = {"status": "unchanged", "changes": []}
+    assert compute_script_revision(script) != compute_script_revision(changed)
+    assert _shot_semantic_digest(script["shots"][1]) != _shot_semantic_digest(changed["shots"][1])
+
+
+def test_director_authoring_voice_estimate_reuses_planned_speech_estimator():
+    from math import ceil
+
+    from step01_script_gen.timecode import _estimate_duration
+    from step01_v2.authoring import authoring_voice_index
+
+    _, plan = _director2()
+    for voice in authoring_voice_index(plan):
+        assert voice["symbol_count"] == len(voice["text"])
+        assert voice["estimated_full_duration_ms"] == ceil(_estimate_duration(voice["text"]) * 1000)
+
+
+def test_director_bare_compile_never_calls_repair():
+    from step01_v2.authoring import compile_with_local_repair
+
+    ir, plan = _director2()
+    ir["shots"][0]["speech"][0]["voice_ref"] = "staff"
+    with pytest.raises(SpatialIrError) as error:
+        compile_with_local_repair(ir, plan, lambda _: pytest.fail("repair not authorized"), limit=0)
+    assert error.value.path == "shots[0].speech[0].voice_ref"

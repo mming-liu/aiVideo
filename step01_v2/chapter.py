@@ -12,7 +12,7 @@ from step01_script_gen.lightweight_plan import dialogue_speakers
 from step01_script_gen.plan_feasibility import bind_plan_identity, plan_voice_entries
 from step01_script_gen.timecode import write_timeline_from_durations
 
-from .compiler import SpatialIrError, _clock, _list, _object, _project, _ref, _replay, _segments, _text
+from .compiler import DIRECTOR_SCHEMA, SpatialIrError, _clock, _list, _object, _project, _ref, _replay, _segments, _text
 
 _WINDOW_FIELDS = ("voice_ref", "text_span", "start_ms", "end_ms",
                   "speaker_visibility", "mouth_visibility", "sync_requirement")
@@ -197,7 +197,7 @@ def _compile(source, plan):
     chapter = identity["chapter_index"]
     if type(chapter) is not int or chapter < 1:
         raise SpatialIrError("INVALID_CHAPTER_IDENTITY", "identity.chapter_index", "Expected a positive chapter index")
-    script = _project(ledger)
+    script = _project(ledger, expose_state_delta=source["schema"] == DIRECTOR_SCHEMA)
     script.update(book_name=book, book_index=part, chapter_index=chapter, chapter_outline=deepcopy(plan),
                   step01_v2_source_sha256=plan_digest(source))
     # Supply explicit arguments so this pass never silently binds to the machine's

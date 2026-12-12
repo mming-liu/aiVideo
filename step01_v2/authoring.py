@@ -3,8 +3,12 @@ from __future__ import annotations
 
 import json
 from copy import deepcopy
+from math import ceil
 
-from .chapter import compile_chapter
+from shared.plan_cache import plan_digest
+from step01_script_gen.timecode import _estimate_duration
+
+from .chapter import _locked_voices, compile_chapter
 from .compiler import DIRECTOR_SCHEMA, SpatialIrError
 
 AUTHOR_PROMPT = """你为同一条通用中文短视频流水线编写导演 IR。只输出一个 JSON 对象，不用围栏。
@@ -19,34 +23,52 @@ actors 每项 {id,name}，props 每项 {id,label}；initial 为 {actors:{角色I
 为两种未定位状态编造位置或持有人是错误；制成或首次确认占位时，用正常事件记录并交代依据。
 shots 每项 {duration_ms,frames,segments,beat_refs,visual,timeline?,speech?,mouth_blocks?}；镜头上不写 events。
 segments 每项 {end_ms,motion}，首段从 0 开始，段尾严格递增，末段恰好等于 duration_ms；motion 只写该段画面动作，不另写时标。
-frames 是对象，必须有 first 和 last 两个独立端点，不是数组。每个端点 {framing,visual_note,events?}，自动取 0 和 duration_ms。
+frames 是对象，必须有 first 和 last 两个独立端点，不是数组。每个端点 {framing,visual_note,events}，自动取 0 和 duration_ms。
 即使固定机位也须同时给出 first 与 last，描述各自观察到的时点，不得只写一帧。frames.samples 可选，为中间帧数组。
-samples 每项 {segment_index,offset_ms,framing,visual_note,events?}；segment_index 从 0 编号，
+samples 每项 {segment_index,offset_ms,framing,visual_note,events}；segment_index 从 0 编号，
 offset_ms 是距那一段起点的正整数毫秒，必须小于该段长度，所有帧按时间严格递增。
 例如两段分别结束于 3000、6000，取第二段内部 4500ms 的样本写 {"segment_index":1,"offset_ms":1500}；不写 t_ms 或帧下标。
 framing 为 {space_id,coverage,included_regions?,regions_complete?}。full 覆盖该空间全部区域；
 partial 要列同一空间可见区并设 regions_complete:true；不知道覆盖时用 unknown，不把未知写成出画。
 另一空间未列为覆盖不等于人物离场；重要主体、道具、动作须用可见构图或声音承载。
 事件放在观察到动作结果的帧内：{op:"move",actor_id,to:位置,basis} 或 {op:"set_prop",prop_id,to:状态,basis}，不写 at。
-同实体每帧最多一条。全章首帧或切换时间线首帧由初态决定，不可加事件。
+events 是每帧必填数组。只有状态确实未变时才填 []；先对齐本帧动作结果和事件，再写下一帧。每实体每帧最多一条。全章首帧或切换时间线首帧由初态决定，events 必须为 []。
 人跨区域接近、递/接物、离开或重新确认位置时，应先有可达过程，画面与事件账本须一致。
 物件封装后若内容无需单独出镜，可用一个资产追踪；若分别登记，搬移时状态应同步，不把内容遗在原处。
-beat_refs 用计划中的一基整数；visual 为 {prompt,scene,location,main_subject,camera_movement?,time_of_day?,clip_transition?,context_bridge?}。
+beat_refs 用计划中的一基整数；visual 为 {prompt,scene,location,main_subject,time_of_day,camera_movement?,clip_transition?,context_bridge?}；time_of_day 只能 day/dusk/night，具体光感写入 prompt。。
 speech 每项 {voice_ref,text_span:[起,止],start_ms,end_ms,speaker_visibility,mouth_visibility,sync_requirement}。
 voice_ref 原样复制冻结声音索引的 id，不是人物 ID。text_span 按 Unicode 字符计数左闭右开，完整覆盖原台词，不重复或漏读。
-发声不重叠，留足时长（每个字幕片段至少 3 秒，长句按字数增加）；本地从冻结声音文本派生字幕，不另输出台词。
+发声不重叠，保留原文句末可合法拆分的边界。完整播放某条时，窗口至少覆盖声音索引中 estimated_full_duration_ms；不要把 12 秒的发声硬塞进 8 秒。本地从冻结声音文本派生字幕，不另输出台词。
 speaker_visibility 取 on_screen/off_screen/unknown；mouth_visibility 取 visible/obscured/out_of_frame/unknown；
 sync_requirement 取 performance/precise/none，旁白/心声用 none。占嘴动作窗口可用 mouth_blocks:[{actor_id,start_ms,end_ms,reason}]。
 保留原文明确的否定、条件、权限、可达接触与因果，不用无声口型或内部备注替代观众必须知道的事实。
-格式例（仅一镜的 frames 对象，空间和人物始终使用你从输入登记的 ID）：
-{"first":{"framing":{"space_id":"room","coverage":"full"},"visual_note":"人物站定，门关着。"},
+两镜结构示例（只说明事件与采样；在实际输出中须补齐其他镜头字段、从输入登记 ID）：
+初态：actor_a 在 room/entry，prop_a 由 actor_a 持有。
+镜1 duration_ms=6000，单段 end_ms=6000：
+{"first":{"framing":{"space_id":"room","coverage":"full"},"visual_note":"人物在入口，手持物件。","events":[]},
+ "samples":[{"segment_index":0,"offset_ms":3500,"framing":{"space_id":"room","coverage":"full"},
+             "visual_note":"人物走到台边，仍持物件。",
+             "events":[{"op":"move","actor_id":"actor_a","to":{"space_id":"room","region_id":"bench"},"basis":"人物由入口走到台边"}]}],
+ "last":{"framing":{"space_id":"room","coverage":"full"},"visual_note":"人物站在台边，仍持物件。","events":[]}}
+镜2 duration_ms=5000，单段 end_ms=5000：
+{"first":{"framing":{"space_id":"room","coverage":"full"},"visual_note":"人物在台边，手持物件。","events":[]},
  "samples":[],
- "last":{"framing":{"space_id":"room","coverage":"full"},"visual_note":"人物拉开门，停在门内。"}}
+ "last":{"framing":{"space_id":"room","coverage":"full"},"visual_note":"物件已放在台面，人物松手。",
+         "events":[{"op":"set_prop","prop_id":"prop_a","to":{"state":"placed","location":{"space_id":"room","region_id":"bench"}},"basis":"物件落到台面后人物松手"}]}}
+镜2首帧继承上一镜已到台边的结果，不再重复 move；镜2尾帧的放置不能只写 visual_note。
 只输出一个 JSON 对象，严格按字段定义。"""
 
 REPAIR_PROMPT = """你只修一个导演 IR 的局部引用错误。只输出 {"path":"与诊断完全相同的路径","replace":"冻结声音索引中的一个 id"}。
 只选能由本镜节拍、发声窗、上下文及原文支持的台词 ID；若没有唯一依据，输出 {"abstain":true}。
 禁止改剧本内容、说话者、时间、切镜和世界事件；禁止输出整稿或额外字段。"""
+
+
+def authoring_voice_index(plan):
+    """Expose the same full-span time estimate used by the compiler's speech gate."""
+    voices = _locked_voices({"plan_sha256": plan_digest(plan)}, plan)
+    return [{**voice, "speaker": voice["speaker_name"], "symbol_count": len(voice["text"]),
+             "estimated_full_duration_ms": ceil(float(_estimate_duration(voice["text"]) or 0) * 1000)}
+            for voice in voices.values()]
 
 
 def _voice_target(source, exc):
@@ -77,8 +99,6 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2):
             target = _voice_target(current, exc)
             if target is None or exc.path in seen or attempt >= limit:
                 raise
-            from .chapter import _locked_voices
-
             i, j = target
             shot = current["shots"][i]
             window = shot["speech"][j]

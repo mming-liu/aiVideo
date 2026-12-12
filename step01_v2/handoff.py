@@ -32,19 +32,11 @@ def _read(path):
     return row, hashlib.sha256(raw).hexdigest()
 
 
-def _prop_identity(prop):
-    if prop.state == "held":
-        return {"state": "held", "actor_id": prop.actor_id}
-    if prop.state == "placed":
-        return {"state": "placed", "location": asdict(prop.location)}
-    return {"state": prop.state}
-
-
 def _terminal_state(ledger):
     shot = next(s for s in reversed(ledger.shots) if s.timeline == PRESENT)
     tail = shot.frames[-1]
     actors = {key: asdict(location) for key, location in sorted(tail.actors.items())}
-    props = {key: _prop_identity(prop) for key, prop in sorted(tail.props.items())}
+    props = {key: prop.to_ir() for key, prop in sorted(tail.props.items())}
     return actors, props
 
 
@@ -95,7 +87,8 @@ def build_bound_handoff(source, plan, chapter_dir):
         raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", "shots", "Committed shot count differs")
     for i, (planned, actual) in enumerate(zip(candidate["shots"], accepted["shots"])):
         for field in ("duration_sec", "spatial_continuity", "spatial_transitions",
-                      "frame_coverage", "frame_assets", "frame_prop_states", "director_prop_availability", "speech"):
+                      "frame_coverage", "frame_assets", "frame_prop_states", "director_prop_availability",
+                      "director_state_delta", "speech"):
             if planned.get(field) != actual.get(field):
                 raise SpatialIrError("HANDOFF_PROJECTION_MISMATCH", f"shots[{i}].{field}",
                                      "Committed executable field differs from the frozen projection")
@@ -161,7 +154,7 @@ def verify_next_initial(source, handoff, *, prior_source, prior_plan, prior_dir)
         if state is None or ledger.props[key]["label"] != prop["label"]:
             raise SpatialIrError("HANDOFF_STATE_MISMATCH", f"initial.props.{key}",
                                  "Opening must retain the handed-off prop identity")
-        projected = _prop_identity(state)
+        projected = state.to_ir()
         if projected != {k: v for k, v in prop.items() if k != "label"}:
             raise SpatialIrError("HANDOFF_STATE_MISMATCH", f"initial.props.{key}",
                                  "Opening cannot silently change ownership or placement")

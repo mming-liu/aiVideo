@@ -101,6 +101,14 @@ class Prop:
     location: Location | None = None
     actor_id: str | None = None
 
+    def to_ir(self) -> dict:
+        state = {"state": self.state}
+        if self.actor_id is not None:
+            state["actor_id"] = self.actor_id
+        if self.location is not None:
+            state["location"] = asdict(self.location)
+        return state
+
 
 @dataclass(frozen=True)
 class Framing:
@@ -386,10 +394,10 @@ def _replay(source, *, chapter=False) -> Replay:
                 required += ("segment_index", "offset_ms")
             elif chapter and not frame_owned:
                 required += ("t_ms",)
-            frame = _object(frame_raw, where, required=required, optional=("events",) if frame_owned else ())
+            frame = _object(frame_raw, where, required=required + (("events",) if frame_owned else ()))
             if frame_owned:
                 events_path = where + ".events"
-                events = _list(frame.get("events", []), events_path)
+                events = _list(frame["events"], events_path)
                 if events and fid == "ff" and (index == 0 or switch):
                     raise SpatialIrError("INVALID_IR", events_path,
                                          "The first frame of a timeline boundary uses its own frozen state")
@@ -458,7 +466,24 @@ def _project_frame(ledger: Replay, frame: Frame, path: str) -> dict:
             "frame_assets": [sid] if has_asset else []}
 
 
-def _project(ledger: Replay) -> dict:
+def _state_delta(ledger: Replay, shot: Shot, previous: Frame) -> dict:
+    changes = []
+    for i, frame in enumerate(shot.frames):
+        samples = len(shot.frames) - 2
+        frame_id = "ff" if not i else "lf" if i == samples + 1 else f"kf{i - 1}"
+        for key, new in sorted(frame.actors.items()):
+            if (old := previous.actors[key]) != new:
+                changes.append({"frame": frame_id, "kind": "actor_location", "id": key,
+                                "label": ledger.actors[key]["name"], "before": asdict(old), "after": asdict(new)})
+        for key, new in sorted(frame.props.items()):
+            if (old := previous.props[key]) != new:
+                changes.append({"frame": frame_id, "kind": "prop_state", "id": key,
+                                "label": ledger.props[key]["label"], "before": old.to_ir(), "after": new.to_ir()})
+        previous = frame
+    return {"status": "changed" if changes else "unchanged", "changes": changes}
+
+
+def _project(ledger: Replay, *, expose_state_delta=False) -> dict:
     spaces = []
     for item in ledger.spaces.values():
         out = deepcopy(item)
@@ -468,6 +493,7 @@ def _project(ledger: Replay) -> dict:
     assets = {item["name"]: {k: v for k, v in item.items() if k not in ("id", "name")}
               for item in ledger.scene_objects.values()}
     shots = []
+    previous = None
     for index, shot in enumerate(ledger.shots):
         buckets = {}
         for i, frame in enumerate(shot.frames):
@@ -491,6 +517,10 @@ def _project(ledger: Replay) -> dict:
                      if prop.state in UNLOCATED]
         if unlocated:
             out["director_prop_availability"] = unlocated
+        if expose_state_delta:
+            baseline = shot.frames[0] if previous is None or shot.timeline_changed else previous
+            out["director_state_delta"] = _state_delta(ledger, shot, baseline)
+        previous = shot.frames[-1]
         if shot.timeline_changed:
             # Adapter constants: existing temporal_reset_transition() recognizes these.
             out["spatial_continuity"] = {

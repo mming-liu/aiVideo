@@ -201,7 +201,16 @@ _COMPACT_SHOT_FIELDS: tuple = (
 )
 
 
-_OPTIONAL_DIRECTOR_FIELDS = ("director_prop_availability",)
+_OPTIONAL_DIRECTOR_FIELDS = ("director_prop_availability", "director_state_delta")
+_DIRECTOR_STATE_RULE = (
+    "有 director_state_delta 时，逐镜把 ff_desc、motion_desc、keyframes、lf_desc 和该状态变化清单并列核对。"
+    "status=unchanged 明确表示账本无状态变化，不代表文案没有动作。"
+    "已完成的必要位移、持有转移、放置等若只写在文案中但账本无对应事件，"
+    "结合前后帧、原文和账本定位冲突并判 blocking（用现有 STATE_CHAIN_CONFLICT 或 PROP_CONTINUITY）。"
+    "指出实体、发生帧和实际观测结果；修复对象应是源 IR 对应帧事件，不得覆写派生摘要来掩盖矛盾。"
+    "不要把未完成意图、合法画外、只改姿态、机位切换或闪回独立初态当成必有状态变化；"
+    "列表是支撑合同比较，不是观众已经看见或听见的证据。"
+)
 
 
 def _compact_audit_shot(shot: dict) -> dict:
@@ -289,6 +298,7 @@ def audit_prompt_version() -> str:
          #   system prompt / 输出 schema / build_audit_prompt 的审查规则 / 送审字段范围
          "rules": _AUDIT_RULES_TEMPLATE, "compact_fields": list(_COMPACT_SHOT_FIELDS),
          "optional_director_fields": list(_OPTIONAL_DIRECTOR_FIELDS),
+         "director_state_rule": _DIRECTOR_STATE_RULE,
          # 送审顶层键也是审查对象的一部分（2026-10-28：新增 body_duration /
          # hook_duration——时长口径变了，旧结论不得复用）。
          "payload_keys": ["hook", "shots", "total_duration", "body_duration", "hook_duration"],
@@ -719,6 +729,8 @@ def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
                        pending_issues: "list | None" = None) -> str:
     focus_lines = "\n".join(f"- {item}" for item in (audit_focus or [])) or "- 无额外定向项"
     metadata_text = json.dumps(content_metadata(metadata), ensure_ascii=False, indent=2)
+    if any(isinstance(s, dict) and "director_state_delta" in s for s in script.get("shots") or []):
+        focus_lines += "\n- " + _DIRECTOR_STATE_RULE
     if verify_only:
         context = _verify_only_context_block(
             novel_text, plan, script,
