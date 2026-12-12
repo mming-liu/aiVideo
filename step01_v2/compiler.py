@@ -311,10 +311,21 @@ def _segment_sample(frame, segments, path):
         raise SpatialIrError("INVALID_SEGMENT_REFERENCE", path + ".segment_index",
                              f"Expected a zero-based segment index in [0, {len(segments) - 1}]")
     start, end, _ = segments[index]
-    offset = _clock(frame["offset_ms"], path + ".offset_ms", minimum=1)
-    if offset >= end - start:
-        raise SpatialIrError("KEYFRAME_OUTSIDE_SEGMENT", path + ".offset_ms",
-                             f"Expected 1 <= offset_ms < {end - start}; no boundary sampling")
+    span = end - start
+    if "offset_ms" in frame:
+        if "position" in frame:
+            raise SpatialIrError("INVALID_SEGMENT_POSITION", path, "Specify position or offset_ms, not both")
+        offset = _clock(frame["offset_ms"], path + ".offset_ms", minimum=1)
+        if offset >= span:
+            raise SpatialIrError("KEYFRAME_OUTSIDE_SEGMENT", path + ".offset_ms",
+                                 f"Expected 1 <= offset_ms < {span}; no boundary sampling")
+    else:
+        positions = {"early": 1, "mid": 2, "late": 3}
+        pos = _ref(frame.get("position", "mid"), positions, path + ".position")
+        if span < 2:
+            raise SpatialIrError("KEYFRAME_SEGMENT_TOO_SHORT", path + ".position",
+                                 "No interior whole millisecond exists in this segment")
+        offset = min(span - 1, max(1, (span * positions[pos] + 2) // 4))
     return start + offset
 
 
@@ -390,11 +401,14 @@ def _replay(source, *, chapter=False) -> Replay:
         transitions: list[dict] = []
         for i, (fid, (where, frame_raw)) in enumerate(zip(frame_ids, entries)):
             required = ("framing", "visual_note")
+            optional = ()
             if frame_owned and fid not in FRAME_IDS:
-                required += ("segment_index", "offset_ms")
+                required += ("segment_index",)
+                optional = ("position", "offset_ms")
             elif chapter and not frame_owned:
                 required += ("t_ms",)
-            frame = _object(frame_raw, where, required=required + (("events",) if frame_owned else ()))
+            frame = _object(frame_raw, where, required=required + (("events",) if frame_owned else ()),
+                            optional=optional)
             if frame_owned:
                 events_path = where + ".events"
                 events = _list(frame["events"], events_path)
@@ -417,7 +431,8 @@ def _replay(source, *, chapter=False) -> Replay:
                 if ((fid == "ff" and t_ms != 0) or (fid == "lf" and t_ms != end_ms)
                         or (fid not in FRAME_IDS and t_ms >= end_ms)
                         or (frames and t_ms <= frames[-1].t_ms)):
-                    raise SpatialIrError("INVALID_TIME", where + (".offset_ms" if frame_owned else ".t_ms"),
+                    time_field = ("offset_ms" if "offset_ms" in frame else "position") if frame_owned else "t_ms"
+                    raise SpatialIrError("INVALID_TIME", f"{where}.{time_field}",
                                          "Expected strict chronological order from 0 to duration_ms")
             _apply_events(by_frame[fid], actors, props, names, regions, transitions,
                           fid, frame_ids[i - 1] if i else "prev")

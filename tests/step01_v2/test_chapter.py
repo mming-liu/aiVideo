@@ -52,6 +52,7 @@ def _trial():
             "main_subject": "值班员甲",
             "scene": location,
             "location": location,
+            "time_of_day": "day",
         }
         first, last = row["frames"]
         first["t_ms"] = 0
@@ -363,6 +364,7 @@ def test_director2_keeps_legacy_times_and_event_geometry():
     a.pop("step01_v2_source_sha256")
     b.pop("step01_v2_source_sha256")
     assert all(shot.pop("director_state_delta")["status"] in {"changed", "unchanged"} for shot in b["shots"])
+    assert all(shot.pop("motion_segments") for shot in b["shots"])
     assert a == b
     assert not replay_world_state(b)["findings"]
     assert not [f for f in spatial_contract_findings(b) if f["severity"] == "hard"]
@@ -540,3 +542,79 @@ def test_director_bare_compile_never_calls_repair():
     with pytest.raises(SpatialIrError) as error:
         compile_with_local_repair(ir, plan, lambda _: pytest.fail("repair not authorized"), limit=0)
     assert error.value.path == "shots[0].speech[0].voice_ref"
+
+
+def test_director_structured_action_roundtrip_keeps_punctuation_and_time():
+    from shared.quality_gate import compute_script_revision
+
+    ir, plan = _director2()
+    text = "他合上图册；灯光变暗。第二个人停在窗口。"
+    ir["shots"][0]["segments"][0]["motion"] = text
+    script = compile_chapter(ir, plan)
+    loaded = json.loads(json.dumps(script, ensure_ascii=False))
+    shot = loaded["shots"][0]
+    expected = {"start": 0.0, "end": 3.0, "text": text}
+    assert expected == build_motion_segments(shot)[0]
+    assert text in shot["motion_desc"]
+    legacy_reader = build_motion_segments({k: v for k, v in shot.items() if k != "motion_segments"})
+    assert legacy_reader[0]["text"] != text
+
+    before = compute_script_revision(loaded)
+    shot["motion_segments"][0]["text"] = "变化后。"
+    assert compute_script_revision(loaded) != before
+    shot["motion_segments"][1]["start"] = 3.01
+    with pytest.raises(ValueError, match="contiguous"):
+        build_motion_segments(shot)
+
+
+@pytest.mark.parametrize(("position", "expected_time"), [("early", 0.75), ("mid", 1.5), ("late", 2.25), (None, 1.5)])
+def test_director_relative_positions_and_default_are_inside_segment(position, expected_time):
+    ir, plan = _director2()
+    sample = ir["shots"][0]["frames"]["samples"][0]
+    del sample["offset_ms"]
+    if position is not None:
+        sample["position"] = position
+    assert compile_chapter(ir, plan)["shots"][0]["keyframes"][0]["t_sec"] == expected_time
+
+
+@pytest.mark.parametrize(("case", "code"), [
+    ("unknown_position", "UNKNOWN_REFERENCE"), ("ambiguous", "INVALID_SEGMENT_POSITION"),
+    ("one_millisecond", "KEYFRAME_SEGMENT_TOO_SHORT"), ("colliding_positions", "INVALID_TIME"),
+])
+def test_director_relative_positions_reject_unrepresentable_times(case, code):
+    ir, plan = _director2()
+    shot = ir["shots"][0]
+    a, b = shot["frames"]["samples"]
+    if case == "unknown_position":
+        del a["offset_ms"]
+        a["position"] = "end"
+    elif case == "ambiguous":
+        a["position"] = "late"
+    elif case == "one_millisecond":
+        del a["offset_ms"]
+        a["position"] = "early"
+        shot["segments"][0]["end_ms"] = 1
+    elif case == "colliding_positions":
+        del a["offset_ms"]
+        del b["offset_ms"]
+        a["position"] = b["position"] = "mid"
+        b["segment_index"] = 0
+    with pytest.raises(SpatialIrError) as caught:
+        compile_chapter(ir, plan)
+    assert caught.value.code == code
+
+
+def test_director_time_enum_and_offscreen_contract_keep_dialogue_separate():
+    from step01_script_gen.quality_issues import _offscreen_name_leak_issues
+
+    ir, plan = _director2()
+    script = compile_chapter(ir, plan)
+    third = script["shots"][2]
+    assert third["time_of_day"] == "day"
+    assert "技术员丙" in third["narration_segment"]
+    assert not _offscreen_name_leak_issues(script, third, 3)
+    third["ff_desc"] += "技术员丙。"
+    assert [f.code for f in _offscreen_name_leak_issues(script, third, 3)] == ["offscreen_character_name_leak"]
+    ir["shots"][2]["visual"]["time_of_day"] = "雨后白天"
+    with pytest.raises(SpatialIrError, match="Expected one of day"):
+        compile_chapter(ir, plan)

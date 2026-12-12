@@ -49,6 +49,7 @@
 from __future__ import annotations
 
 import re
+from math import isfinite
 from typing import NamedTuple, TypedDict
 
 # ===========================================================================
@@ -857,8 +858,29 @@ def _get_duration(shot: dict) -> float:
     return 0.0
 
 
+def _read_structured_segments(rows: object, duration: float) -> list[MotionSegment]:
+    """Read a complete canonical timeline. An invalid typed payload must not fall back."""
+    if not isinstance(rows, list) or not rows or not isfinite(duration) or duration <= 0:
+        raise ValueError("motion_segments needs a finite shot duration and a nonempty array")
+    cursor = 0.0
+    result: list[MotionSegment] = []
+    for index, row in enumerate(rows):
+        if not isinstance(row, dict) or row.keys() != {"start", "end", "text"}:
+            raise ValueError(f"motion_segments[{index}] must specify start, end, text")
+        start, end, text = row["start"], row["end"], row["text"]
+        if (type(start) not in (int, float) or type(end) not in (int, float)
+                or not cursor == start < end <= duration
+                or not isinstance(text, str) or not text.strip()):
+            raise ValueError(f"motion_segments[{index}] is not a contiguous in-shot action segment")
+        result.append({"start": float(start), "end": float(end), "text": text})
+        cursor = end
+    if cursor != duration:
+        raise ValueError("motion_segments must cover the whole shot")
+    return result
+
+
 def build_motion_segments(shot: dict) -> list[MotionSegment]:
-    """从 shot.motion_desc 解析时间分段.
+    """优先读取完整结构化动作；旧稿没有此键才解析 shot.motion_desc。
 
     返回:
       - []：motion_desc 为空 / 无时段标记 / duration 缺失
@@ -867,11 +889,11 @@ def build_motion_segments(shot: dict) -> list[MotionSegment]:
 
     幂等：纯函数，无副作用。
     """
-    motion = (shot.get("motion_desc") or "").strip()
-    if not motion:
-        return []
     dur = _get_duration(shot)
-    if dur <= 0:
+    if "motion_segments" in shot:
+        return _read_structured_segments(shot["motion_segments"], dur)
+    motion = (shot.get("motion_desc") or "").strip()
+    if not motion or dur <= 0:
         return []
 
     segs = parse_segments(motion, dur, implicit_tail=True)

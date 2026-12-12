@@ -10,6 +10,7 @@ from shared.plan_cache import plan_digest
 from shared.run_scope import ensure_script_identity
 from step01_script_gen.lightweight_plan import dialogue_speakers
 from step01_script_gen.plan_feasibility import bind_plan_identity, plan_voice_entries
+from step01_script_gen.quality_issues import _VALID_TIME_OF_DAY
 from step01_script_gen.timecode import write_timeline_from_durations
 
 from .compiler import DIRECTOR_SCHEMA, SpatialIrError, _clock, _list, _object, _project, _ref, _replay, _segments, _text
@@ -36,7 +37,7 @@ def _time_text(ms):
     return f"{ms / 1000:.3f}".rstrip("0").rstrip(".")
 
 
-def _timing(source_shot, shot, path):
+def _timing(source_shot, shot, path, *, structured=False):
     expected = []
     labels = []
     for i, (left, end, text) in enumerate(_segments(source_shot, path)):
@@ -45,9 +46,13 @@ def _timing(source_shot, shot, path):
         if not meaningful:
             raise SpatialIrError("INVALID_SEGMENT", where + ".motion", "Expected visible motion or a hold")
         labels.append(f"{_time_text(left)}-{_time_text(end)}秒：{text}")
-        expected.append({"start": left / 1000, "end": end / 1000, "text": meaningful})
+        expected.append({"start": left / 1000, "end": end / 1000, "text": text if structured else meaningful})
     motion = "；".join(labels)
-    observed = build_motion_segments({"motion_desc": motion, "duration_sec": shot.duration_sec})
+    typed = {"motion_segments": expected} if structured else {}
+    try:
+        observed = build_motion_segments({"motion_desc": motion, "duration_sec": shot.duration_sec, **typed})
+    except ValueError as exc:
+        raise SpatialIrError("LEGACY_MOTION_UNREPRESENTABLE", path + ".segments", str(exc)) from exc
     if observed != expected:
         mismatch = next((i for i, (actual, planned) in enumerate(zip(observed, expected))
                          if actual != planned), min(len(observed), len(expected) - 1))
@@ -58,12 +63,15 @@ def _timing(source_shot, shot, path):
         if frame.t_ms / 1000 in boundaries:
             raise SpatialIrError("LEGACY_KEYFRAME_AT_BOUNDARY", f"{path}.frames[{i}].t_ms",
                                  "Legacy keyframes must lie strictly inside a motion segment")
-    result = {"duration": shot.duration_sec, "motion_desc": motion, "keyframes": [
+    result = {"duration": shot.duration_sec, "motion_desc": motion, **typed, "keyframes": [
         {"t_sec": frame.t_ms / 1000, "desc": frame.visual_note} for frame in shot.frames[1:-1]
     ]}
     visual = _object(source_shot["visual"], path + ".visual", required=_VISUAL_REQUIRED,
                      optional=_VISUAL_OPTIONAL)
     result.update({key: _text(value, f"{path}.visual.{key}") for key, value in visual.items()})
+    if structured and result.get("time_of_day") not in _VALID_TIME_OF_DAY:
+        raise SpatialIrError("INVALID_TIME_OF_DAY", path + ".visual.time_of_day",
+                             "Expected one of day, dusk, night; describe local lighting in prompt")
     return result
 
 
@@ -208,7 +216,7 @@ def _compile(source, plan):
     names = {item["name"]: n for n, item in ledger.actors.items()}
     for i, (raw, shot, target) in enumerate(zip(source["shots"], ledger.shots, script["shots"])):
         path = f"shots[{i}]"
-        target.update(_timing(raw, shot, path))
+        target.update(_timing(raw, shot, path, structured=source['schema'] == DIRECTOR_SCHEMA))
         target.update(_speech_projection(raw, shot, names, voices, len(plan.get("shot_beats") or []), path))
     write_timeline_from_durations(script)
     execution, problems = speech.gate_problems(script, plan=plan)

@@ -25,9 +25,9 @@ shots 每项 {duration_ms,frames,segments,beat_refs,visual,timeline?,speech?,mou
 segments 每项 {end_ms,motion}，首段从 0 开始，段尾严格递增，末段恰好等于 duration_ms；motion 只写该段画面动作，不另写时标。
 frames 是对象，必须有 first 和 last 两个独立端点，不是数组。每个端点 {framing,visual_note,events}，自动取 0 和 duration_ms。
 即使固定机位也须同时给出 first 与 last，描述各自观察到的时点，不得只写一帧。frames.samples 可选，为中间帧数组。
-samples 每项 {segment_index,offset_ms,framing,visual_note,events}；segment_index 从 0 编号，
-offset_ms 是距那一段起点的正整数毫秒，必须小于该段长度，所有帧按时间严格递增。
-例如两段分别结束于 3000、6000，取第二段内部 4500ms 的样本写 {"segment_index":1,"offset_ms":1500}；不写 t_ms 或帧下标。
+samples 每项 {segment_index,position,framing,visual_note,events}。segment_index 从 0 编号；position 使用 early/mid/late，
+即该段内部约 25%/50%/75%，缺省为 mid。只采样该段实际可见内容。例：第二段居中写 {"segment_index":1,"position":"mid"}。
+不手算毫秒；如确有精确时标，仅可用严格小于段长的正整数 offset_ms 代替 position，不能同时给两个键或放在段界。
 framing 为 {space_id,coverage,included_regions?,regions_complete?}。full 覆盖该空间全部区域；
 partial 要列同一空间可见区并设 regions_complete:true；不知道覆盖时用 unknown，不把未知写成出画。
 另一空间未列为覆盖不等于人物离场；重要主体、道具、动作须用可见构图或声音承载。
@@ -35,7 +35,7 @@ partial 要列同一空间可见区并设 regions_complete:true；不知道覆�
 events 是每帧必填数组。只有状态确实未变时才填 []；先对齐本帧动作结果和事件，再写下一帧。每实体每帧最多一条。全章首帧或切换时间线首帧由初态决定，events 必须为 []。
 人跨区域接近、递/接物、离开或重新确认位置时，应先有可达过程，画面与事件账本须一致。
 物件封装后若内容无需单独出镜，可用一个资产追踪；若分别登记，搬移时状态应同步，不把内容遗在原处。
-beat_refs 用计划中的一基整数；visual 为 {prompt,scene,location,main_subject,time_of_day,camera_movement?,clip_transition?,context_bridge?}；time_of_day 只能 day/dusk/night，具体光感写入 prompt。。
+beat_refs 用计划中的一基整数；visual 为 {prompt,scene,location,main_subject,time_of_day,camera_movement?,clip_transition?,context_bridge?}；time_of_day 只能 day/dusk/night，具体光感写入 prompt。
 speech 每项 {voice_ref,text_span:[起,止],start_ms,end_ms,speaker_visibility,mouth_visibility,sync_requirement}。
 voice_ref 原样复制冻结声音索引的 id，不是人物 ID。text_span 按 Unicode 字符计数左闭右开，完整覆盖原台词，不重复或漏读。
 发声不重叠，保留原文句末可合法拆分的边界。完整播放某条时，窗口至少覆盖声音索引中 estimated_full_duration_ms；不要把 12 秒的发声硬塞进 8 秒。本地从冻结声音文本派生字幕，不另输出台词。
@@ -46,7 +46,7 @@ sync_requirement 取 performance/precise/none，旁白/心声用 none。占嘴�
 初态：actor_a 在 room/entry，prop_a 由 actor_a 持有。
 镜1 duration_ms=6000，单段 end_ms=6000：
 {"first":{"framing":{"space_id":"room","coverage":"full"},"visual_note":"人物在入口，手持物件。","events":[]},
- "samples":[{"segment_index":0,"offset_ms":3500,"framing":{"space_id":"room","coverage":"full"},
+ "samples":[{"segment_index":0,"position":"mid","framing":{"space_id":"room","coverage":"full"},
              "visual_note":"人物走到台边，仍持物件。",
              "events":[{"op":"move","actor_id":"actor_a","to":{"space_id":"room","region_id":"bench"},"basis":"人物由入口走到台边"}]}],
  "last":{"framing":{"space_id":"room","coverage":"full"},"visual_note":"人物站在台边，仍持物件。","events":[]}}
@@ -56,6 +56,7 @@ sync_requirement 取 performance/precise/none，旁白/心声用 none。占嘴�
  "last":{"framing":{"space_id":"room","coverage":"full"},"visual_note":"物件已放在台面，人物松手。",
          "events":[{"op":"set_prop","prop_id":"prop_a","to":{"state":"placed","location":{"space_id":"room","region_id":"bench"}},"basis":"物件落到台面后人物松手"}]}}
 镜2首帧继承上一镜已到台边的结果，不再重复 move；镜2尾帧的放置不能只写 visual_note。
+visual_note 只写当帧覆盖实际可见的角色名；prompt 只写本镜至少一帧可见的角色名。画外发声的原名留在声音表，视觉用无名的画外提示。如果人物确会出镜，按原文的实际走位和时间登记到对应帧与可见区域，不删除必要动作，也不要硬搬到画内。
 只输出一个 JSON 对象，严格按字段定义。"""
 
 REPAIR_PROMPT = """你只修一个导演 IR 的局部引用错误。只输出 {"path":"与诊断完全相同的路径","replace":"冻结声音索引中的一个 id"}。
