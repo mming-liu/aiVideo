@@ -7,7 +7,11 @@ import pytest
 from step01_script_gen.audit import _compact_pending_issues, _director_audit_schema
 from step01_script_gen.director_closure import normalize_director_closure
 from step01_script_gen.orchestrator.final_audit import _audit_payload_to_issues
-from step01_script_gen.orchestrator.repair_accept import _director_g1_closure, _g1_unclosed_issues
+from step01_script_gen.orchestrator.repair_accept import (
+    _director_g1_closure,
+    _director_g1_repair_targets,
+    _g1_unclosed_issues,
+)
 from step01_script_gen.quality_issues import Issue
 
 
@@ -104,3 +108,12 @@ def test_unrecognized_protocol_cannot_close_issue(key, value):
     _, _, issue = _fixture()
     bad = dict(issue.closure_condition, **{key: value})
     assert normalize_director_closure(bad) == ""
+
+
+def test_placement_repair_targets_are_retained_only_for_matching_bound_entities():
+    before, candidate, issue = _fixture()
+    assert _director_g1_repair_targets(before, candidate, issue) == issue.repair_targets
+    candidate["shots"][0]["frame_prop_states"]["lf"][0]["id"] = "other_folder"
+    assert _director_g1_repair_targets(before, candidate, issue) == [issue.repair_targets[0]]
+    issue.closure_condition = ""
+    assert _director_g1_repair_targets(before, candidate, issue) == []

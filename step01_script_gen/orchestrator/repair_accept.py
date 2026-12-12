@@ -601,6 +601,14 @@ def _director_g1_repair_targets(before, script, issue) -> list[dict]:
     anchor = _director_g1_frame_anchor(old, frame)
     if not anchor or anchor != _director_g1_frame_anchor(new, frame):
         return []
+    condition = normalize_director_closure(getattr(issue, "closure_condition", ""))
+    watch = set()
+    if (isinstance(condition, dict) and condition["kind"] == "prop_placement"
+            and _identity_code(issue).removeprefix("model_audit_") == "PROP_CONTINUITY"
+            and frame in condition["watch_frames"]):
+        watch = {f for f in condition["watch_frames"] if _director_g1_frame_anchor(old, f)
+                 and _director_g1_frame_anchor(old, f) == _director_g1_frame_anchor(new, f)}
+    collections = {_director_frame_path("frame_prop_states", f): f for f in watch}
     result = []
     for target in getattr(issue, "repair_targets", None) or []:
         if not isinstance(target, dict):
@@ -617,6 +625,16 @@ def _director_g1_repair_targets(before, script, issue) -> list[dict]:
         old_owner = _director_g1_target_owner(old, path)
         new_owner = _director_g1_target_owner(new, path)
         if old_owner == new_owner == expected:
+            result.append({"shot_id": str(target_sid), "field_path": path})
+        elif (path.startswith("frame_prop_states.") and old_owner == new_owner
+              and old_owner is not None and old_owner[0] in watch and old_owner[1] == entity):
+            result.append({"shot_id": str(target_sid), "field_path": path})
+        elif ((at := collections.get(path)) is not None
+              and all(_director_frame_entity(shot, "frame_prop_states", at, "id", entity)
+                      for shot in (old, new))):
+            # A collection path is valid only for this same uniquely identified
+            # prop in a typed watched frame. DirectorRepair scopes the array edit
+            # to this identity rather than granting every prop in the frame.
             result.append({"shot_id": str(target_sid), "field_path": path})
         elif (old_owner is None and new_owner is None
               and path in {"ff_desc" if frame == "ff" else "lf_desc" if frame == "lf" else "",
