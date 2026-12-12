@@ -121,3 +121,41 @@ def test_v1_vehicle_uses_clean_anchor_without_displacing_required_reference(tmp_
     chosen = vb._collect_frame_refs_for_shot(
         shot, [], for_frame="首帧", limit=2, spatial_context=context)
     assert chosen == [images["asset"], images["identity"]]
+
+
+def test_explicit_frame_hair_overrides_portrait_and_default_without_prop_record():
+    from shared.frame_world_projection import frame_hair_override
+    from shared.ref_compose import describe_ref
+    from shared.vimax_bridge import compose_frame_prompt
+
+    actor = {"identifier": "甲某", "static_features": "杏眼，黑发挽慵懒，蓝衣"}
+    def shot(states):
+        return {"index": 1, "lf_desc": "甲某扶住舷边。", "frame_layouts": {
+            "lf": [{"name": "甲某", "on_screen": True, "position": "近舷",
+                    "pose": "扶住舷边", "props": [], "states": states}]
+        }}
+    fixed = compose_frame_prompt(shot(["长发披散"]), [actor], "last_frame")
+    assert "长发披散" in fixed
+    assert "本帧发型优先" in fixed
+    assert "黑发挽慵懒" not in fixed
+    assert "帧级变化以本帧为准" in describe_ref("output/characters_bank/甲某/face.png")
+    assert "黑发挽慵懒" in compose_frame_prompt(shot(["若有所思"]), [actor], "last_frame")
+    assert not frame_hair_override(["发髻未散开", "散发光芒"])
+    assert frame_hair_override(["伏身长发披落"]) == "长发披落"
+
+
+def test_vehicle_frame_gives_visual_hull_shape_and_same_depth_width_instead_of_numbers_only():
+    from shared.vimax_bridge import compose_frame_prompt
+
+    shot = {"index": 2, "ff_desc": "甲某伏在近舷。", "shot_scale": "medium",
+            "frame_assets": {"ff": ["boat"]}, "frame_layouts": {"ff": [
+                {"name": "甲某", "on_screen": True, "support": {"id": "boat", "kind": "船"}}
+            ]}}
+    script = {"spatial_contract": {"version": 1, "spaces": [{"id": "boat", "scene_object": "木舟"}]},
+              "scene_objects": {"木舟": {"category": "船", "subtype": "平底敞口舟", "length_m": 4.5,
+                                          "width_m": 1.3}}, "shots": [shot]}
+    ctx = build_step02a_spatial_context(script)
+    p = compose_frame_prompt(shot, [{"identifier": "甲某"}], "first_frame", spatial_context=ctx)
+    assert "同一载具参考保留可见船头形状、船舷线和舱板布局" in p
+    assert "同一景深保证甲板横向余量" in p
+    assert "近处可裁船体但不缩窄" in p

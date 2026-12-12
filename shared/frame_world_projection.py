@@ -35,7 +35,20 @@ def _label(prop_id, row):
     return appearance if appearance else ""
 
 
-def owned_world_appearance(static, dynamic, aliases, props):
+_LOOSE_HAIR = re.compile(r"披头散发|(?:长发|头发)(?:已)?(?:披散|披落|散开)|发髻(?:已)?(?:散乱|散开)|披散长发|(?<![\w])(?:散发|披发)$")
+
+
+def frame_hair_override(states):
+    """Visible loose hair from a frame assertion, not from adjacent action prose."""
+    for value in states if isinstance(states, (list, tuple)) else ():
+        text = str(value).strip()
+        for match in _LOOSE_HAIR.finditer(text):
+            if not re.search(r"(?:未|没|没有|并非|不再)$", text[:match.start()]):
+                return match.group()
+    return ""
+
+
+def owned_world_appearance(static, dynamic, aliases, props, *, states=()):
     """Drop only default clauses that contradict an affected owner's state."""
     lost = set()
     current = []
@@ -56,8 +69,11 @@ def owned_world_appearance(static, dynamic, aliases, props):
 
     state = "；".join(dict.fromkeys(current))
     remove_patterns = []
-    if any(word in state for word in ("散发", "发髻散乱", "披发", "头发散开")):
-        remove_patterns.append(r"(?:挽|梳|盘|束).{0,8}(?:髻|发|冠)|(?:发髻|束发|盘发)")
+    loose_hair = frame_hair_override(states) or frame_hair_override(current)
+    if loose_hair:
+        if loose_hair not in current:
+            current.append(loose_hair)
+        remove_patterns.append(r"^(?=.*(?:挽|梳|盘|束|发髻))(?=.*(?:发|髻|鬓|簪|冠)).+$")
     if any(word in state for word in ("胸口受伤", "衣襟敞开", "衣襟撕开", "心口中刃")):
         remove_patterns.append(r"(?:衣襟|袍襟).{0,5}(?:整齐|闭合|合拢|扣紧)|(?:衣服|白袍|衣衫).{0,4}完好")
     if any(word in state for word in ("血染", "伤口可见", "胸口受伤", "心口中刃")):

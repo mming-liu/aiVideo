@@ -1463,6 +1463,12 @@ def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True,
             size_desc += "，平底敞口木舟，严禁出现船篷、乌篷或遮棚顶"
             if whole_asset:
                 size_desc += "，舱面完全敞开可见"
+        if include_scale_tail:
+            size_desc += (
+                "；按同一载具参考保留可见船头形状、船舷线和舱板布局；"
+                "在乘员所在的同一景深保证甲板横向余量，近处可裁船体但不缩窄，"
+                "不要把远处透视收尖的船头当作乘员所在舱段的宽度"
+            )
         return size_desc
 
     if kind == "carriage":
@@ -1902,7 +1908,7 @@ def _dedupe_prompt_clauses(text: str) -> str:
     from shared.content_safety import finalize_prompt_text
     return finalize_prompt_text(text)
 
-PROMPT_TEMPLATE_VERSION = "step02a.prompt/v2"
+PROMPT_TEMPLATE_VERSION = "step02a.prompt/v3"
 
 def _resolve_missing_lf_desc(shot: dict) -> str | None:
     """Return a lossless static fallback for a missing ``lf_desc``.

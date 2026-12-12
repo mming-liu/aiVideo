@@ -2986,17 +2986,20 @@ def _inject_frame_spec(
             current = ent.get("current") or {}
             static = str(ent.get("identity") or "").strip()
             bank_dynamic = str(ent.get("dynamic_bank") or "").strip()
-            if world_props:
-                from shared.frame_world_projection import owned_world_appearance
+            explicit_states = current.get("states")
+            from shared.frame_world_projection import frame_hair_override, owned_world_appearance
 
+            loose_hair = frame_hair_override(explicit_states)
+            if world_props or loose_hair:
                 aliases = {ident, *(_char_aliases(ident, characters) or [])}
                 static, bank_dynamic, overrides = owned_world_appearance(
-                    static, bank_dynamic, aliases, world_props)
+                    static, bank_dynamic, aliases, world_props or {}, states=explicit_states)
+                if loose_hair:
+                    overrides.append("本帧发型优先，保留身份，不沿用定妆或首帧中的盘发")
                 if overrides:
                     lead = f"【当前帧外观】{ident}：" + "，".join(overrides)
                     if lead not in desc:
                         desc = f"{lead}。{desc}"
-            explicit_states = current.get("states")
             _current_state_text = " ".join(filter(None, [
                 str(current.get("pose") or ""),
                 str(current.get("position") or ""),

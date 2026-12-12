@@ -8,7 +8,7 @@ from pathlib import Path
 from shared.frame_precheck import precheck_pair
 from step01_script_gen.constraints.world_state import replay_world_state
 
-SCHEMA = "step02a.visual_continuity/1"
+SCHEMA = "step02a.visual_continuity/2"
 _VALID_CHECKS = frozenset(("pass", "needs_review", "reject"))
 _CAMERA_STATIC = frozenset(("locked", "static", "fixed", "固定", "固定机位", "镜头固定"))
 _CAMERA_DYNAMIC = frozenset(("push_in", "pull_out", "pan", "tracking", "zoom", "推镜", "拉镜",
@@ -61,6 +61,42 @@ def _within_requirements(shot):
     if camera in _CAMERA_STATIC:
         expected.append("fixed_camera_geometry")
     return expected
+
+
+def _visible_prop_changes(before, after):
+    """Changes such as a held object falling/lost, only with visible prior use."""
+    initial = before.get("props") or {}
+    final = after.get("props") or {}
+    visible = before.get("visibility") or {}
+    for name in initial.keys() & final.keys():
+        old, new = initial[name], final[name]
+        if (old["state"] in ("held", "placed") and new["state"] in ("lost", "altered")
+                and visible.get(old["holder"]) == "on_screen"):
+            return True
+    return False
+
+
+def _common_visible_vehicles(left, right, script):
+    """Same registered asset in both views, not two unrelated boats/cars."""
+    from shared.vimax_bridge_parts.contract_and_refs import _object_visual_category
+
+    shared = set(left.get("assets") or ()) & set(right.get("assets") or ())
+    if not shared:
+        return {}
+    objects = script.get("scene_objects")
+    contract = script.get("spatial_contract")
+    spaces = contract.get("spaces") if isinstance(contract, dict) else None
+    if not isinstance(objects, dict) or not isinstance(spaces, list):
+        return {}
+    result = {}
+    for space in spaces:
+        if not isinstance(space, dict) or space.get("id") not in shared:
+            continue
+        name = space.get("scene_object")
+        spec = objects.get(name)
+        if isinstance(spec, dict) and _object_visual_category(name, spec) in ("boat", "carriage"):
+            result[space["id"]] = spec
+    return result
 
 
 def _local_world_findings(replay, shot_id, frame):
@@ -141,16 +177,22 @@ def build_continuity_acceptance(script, work_dir, *, only_indices=None, evidence
         if in_scope(sid):
             expected = _within_requirements(shot)
             frames = replay["shots"].get(str(sid), {})
-            first = frames.get("ff", {}).get("poses", {})
-            last = frames.get("lf", {}).get("poses", {})
-            if ("required_motion" not in expected and any(
-                first[n] and last[n] and first[n] != last[n] for n in first.keys() & last.keys()
-            )):
+            before, after = frames.get("ff", {}), frames.get("lf", {})
+            first, last = before.get("poses", {}), after.get("poses", {})
+            if "required_motion" not in expected and (
+                any(first[n] and last[n] and first[n] != last[n] for n in first.keys() & last.keys())
+                or _visible_prop_changes(before, after)
+            ):
                 expected.append("required_motion")
+            pair_contract = _pair_shot_contract(shot)
+            vehicles = _common_visible_vehicles(before, after, script) if replay["typed"] else {}
+            if vehicles:
+                expected.append("vehicle_geometry_continuity")
+                pair_contract["vehicle_specs"] = vehicles
             if not expected and not replay["typed"]:
                 expected.append("motion_contract_unknown")
             within.append(_pair(work, f"shot-{sid}:ff-lf", (sid, "ff"), (sid, "lf"),
-                                expected, _pair_shot_contract(shot), evidence))
+                                expected, pair_contract, evidence))
     for (pid, prev), (sid, shot) in zip(shots, shots[1:]):
         if not (in_scope(pid) and in_scope(sid)):
             continue
@@ -162,10 +204,16 @@ def build_continuity_acceptance(script, work_dir, *, only_indices=None, evidence
         reset = replay["typed"] and edge.get("mode") == "reset" and str(edge.get("basis") or "").strip()
         issues = (_local_world_findings(replay, sid, "ff") if linked or matches and not reset else [])
         checks = ["cast_and_prop_continuity"] if linked else ["continuity_scope"] if matches and not reset else []
+        before = replay["shots"].get(str(pid), {}).get("lf", {})
+        after = replay["shots"].get(str(sid), {}).get("ff", {})
         context = {"previous_shot": _pair_shot_contract(prev),
                    "current_shot": _pair_shot_contract(shot),
-                   "before": replay["shots"].get(str(pid), {}).get("lf"),
-                   "after": replay["shots"].get(str(sid), {}).get("ff")}
+                   "before": before,
+                   "after": after}
+        vehicles = _common_visible_vehicles(before, after, script) if linked else {}
+        if vehicles:
+            checks.append("vehicle_geometry_continuity")
+            context["vehicle_specs"] = vehicles
         adjacent.append(_pair(work, f"cut-{pid}-{sid}:lf-ff", (pid, "lf"), (sid, "ff"),
                               checks, context, evidence, issues))
     counts = {status: sum(row["status"] == status for row in within + adjacent)

@@ -74,3 +74,41 @@ def test_cut_rejects_replayed_covered_prop_loss_and_allows_review_after_crop(tmp
     b["frame_coverage"]["ff"].update(coverage="partial", excluded_regions=["bow"])
     report = build_continuity_acceptance(script, tmp_path)
     assert report["adjacent_cuts"][0]["status"] == "needs_review"
+
+
+def test_typed_prop_loss_requires_motion_and_same_boat_requires_geometry(tmp_path):
+    _frames(tmp_path, 1, different=True)
+    _frames(tmp_path, 2, different=True)
+    prop = {"id": "rod", "holder": "a", "state": "held", "space_id": "boat-a", "region_id": "bow"}
+    bystander = {"name": "a", "on_screen": True, "presence": "present",
+                 "support": {"id": "boat-a", "region_id": "bow"}}
+    shot = {"index": 1, "camera_movement": "fixed", "frame_assets": {"ff": ["boat-a"], "lf": ["boat-a"]},
+            "frame_layouts": {"ff": [bystander], "lf": [bystander]}, "frame_prop_states": {
+                "ff": [prop],
+                "lf": [{**prop, "holder": "", "state": "lost", "space_id": "water"}],
+            }}
+    after = {"index": 2, "frame_assets": {"ff": ["boat-a"], "lf": []},
+             "spatial_continuity": {"mode": "continuous", "prev_shot": 1}}
+    script = {"spatial_contract": {"version": 1, "spaces": [
+        {"id": "boat-a", "scene_object": "skiff"}, {"id": "boat-b", "scene_object": "skiff"},
+        {"id": "water"},
+    ]}, "scene_objects": {"skiff": {"category": "船", "width_m": 1.3}}, "shots": [shot, after]}
+    rows = build_continuity_acceptance(script, tmp_path)
+    within = rows["within_shot"][0]
+    cut = rows["adjacent_cuts"][0]
+    assert within["required_checks"] == [
+        "fixed_camera_geometry", "required_motion", "vehicle_geometry_continuity"
+    ]
+    assert cut["required_checks"] == ["cast_and_prop_continuity", "vehicle_geometry_continuity"]
+    script["scene_objects"]["skiff"]["width_m"] = 1.6
+    assert build_continuity_acceptance(script, tmp_path)["within_shot"][0]["contract_sha256"] != within[
+        "contract_sha256"
+    ]
+    after["frame_assets"]["ff"] = ["boat-b"]
+    assert build_continuity_acceptance(script, tmp_path)["adjacent_cuts"][0]["required_checks"] == [
+        "cast_and_prop_continuity"
+    ]
+    bystander["on_screen"] = False
+    assert "required_motion" not in build_continuity_acceptance(script, tmp_path)["within_shot"][0][
+        "required_checks"
+    ]
