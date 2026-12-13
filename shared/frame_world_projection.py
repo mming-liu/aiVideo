@@ -13,9 +13,43 @@ def build_step02a_spatial_context(script):
         return context
     from step01_script_gen.constraints.world_state import replay_world_state
 
-    context["world_state_shots"] = replay_world_state(script)["shots"]
+    names = _root_prop_names(script.get("props"))
+    projectable = {} if names else None
+    world = replay_world_state(script, _projectable_placed=projectable)["shots"]
+    if projectable:
+        _project_placed_names(world, names, projectable)
+    context["world_state_shots"] = world
     return context
 
+
+def _root_prop_names(rows):
+    """Require one exact root declaration; do not infer names from identifiers."""
+    names = {}
+    for row in rows if isinstance(rows, list) else ():
+        identifier = row.get("id") if isinstance(row, dict) else None
+        if isinstance(identifier, str) and identifier.strip():
+            key = identifier.strip()
+            names[key] = None if key in names else row.get("name")
+    return names
+
+
+def _static_placement(row):
+    return row.get("state") == "placed" and not (row.get("holder") or row.get("worn_by"))
+
+
+def _project_placed_names(world, names, projectable):
+    for (sid, fid), ids in projectable.items():
+        props = world[sid][fid]["props"]
+        present_labels = {_label(pid, props[pid]) for pid in ids}
+        for pid, row in props.items():
+            if pid not in ids or _label(pid, row):
+                continue
+            raw_name = names.get(pid)
+            name = raw_name.strip() if isinstance(raw_name, str) else ""
+            if name and name not in present_labels:
+                # Each frame owns a visual copy; plan replay and QC both digest it.
+                props[pid] = {**row, "projected_placed_name": name}
+                present_labels.add(name)
 
 def frame_world_props(shot, frame_id, spatial_context):
     if not isinstance(spatial_context, dict) or not isinstance(shot, dict) or not frame_id:
@@ -76,7 +110,7 @@ def _label(prop_id, row):
     if re.search(r"[\u4e00-\u9fff]", str(prop_id)):
         return str(prop_id).strip()
     appearance = str(row.get("appearance") or "").strip()
-    return appearance if appearance else ""
+    return appearance or (str(row.get("projected_placed_name") or "").strip() if _static_placement(row) else "")
 
 
 _LOOSE_HAIR = re.compile(r"披头散发|(?:长发|头发|秀发)(?:已)?(?:披散|披落|披肩|散开|散乱)|发髻(?:已)?(?:散乱|散开)|披散长发|^(?:散发|披发|披散)$")
@@ -136,38 +170,39 @@ def owned_world_appearance(static, dynamic, aliases, props, *, states=()):
     return clean(static), clean(dynamic), current
 
 
-def visible_placed_world_props(shot, frame_id, props):
-    """Do not resurrect placed items in an unframed part of the set."""
+def _frame_coverage(shot, frame_id):
     bucket = shot.get("frame_coverage") or {}
     if not isinstance(bucket, dict):
-        return []
+        return {}
     if frame_id.startswith("kf") and frame_id[2:].isdigit():
         rows = bucket.get("kfs") or []
         k = int(frame_id[2:])
         coverage = rows[k] if isinstance(rows, list) and k < len(rows) else {}
     else:
         coverage = bucket.get(frame_id)
-    if not isinstance(coverage, dict):
-        return []
-    space = coverage.get("space_id")
-    if not space:
-        return []
-    seen = []
-    for key, row in props.items():
-        if not isinstance(row, dict) or row.get("state") != "placed" or row.get("space_id") != space:
-            continue
-        region = row.get("region_id")
-        in_frame = (not region or region not in (coverage.get("excluded_regions") or [])) and (
-            coverage.get("coverage") == "full" or (
-                coverage.get("coverage") == "partial" and region
-                and region in (coverage.get("included_regions") or [])
-            )
-        )
-        label = _label(key, row)
-        if in_frame and label and label not in seen:
-            seen.append(label)
-    return seen
+    return coverage if isinstance(coverage, dict) else {}
 
+
+def _placed_in_frame(row, coverage):
+    space = coverage.get("space_id")
+    if not space or not isinstance(row, dict) or row.get("state") != "placed" or row.get("space_id") != space:
+        return False
+    region = row.get("region_id")
+    return (not region or region not in (coverage.get("excluded_regions") or [])) and (
+        coverage.get("coverage") == "full" or (
+            coverage.get("coverage") == "partial" and region
+            and region in (coverage.get("included_regions") or [])
+        )
+    )
+
+
+def visible_placed_world_props(shot, frame_id, props):
+    """Do not resurrect placed items in an unframed part of the set."""
+    coverage = _frame_coverage(shot, frame_id)
+    return list(dict.fromkeys(
+        label for key, row in props.items()
+        if _placed_in_frame(row, coverage) and (label := _label(key, row))
+    ))
 
 
 def visible_world_holds(shot, frame_kind, kf_index, props):

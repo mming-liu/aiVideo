@@ -80,6 +80,35 @@ def test_placed_prop_requires_state_only_when_its_region_is_covered():
     assert keys(result) == {("world_placed_prop_missing", 3, "ff", "炉")}
 
 
+@pytest.mark.parametrize("case", ["ok", "holder", "worn", "missing", "dangling", "coverage", "region", "duplicate"])
+def test_only_verified_static_placement_may_omit_a_frame_row(case):
+    prop = {"id": "token", "state": "placed", "space_id": "skiff", "region_id": "bow"}
+    if case == "holder":
+        prop["holder"] = "阿青"
+    elif case == "worn":
+        prop["worn_by"] = "阿青"
+    elif case == "region":
+        prop["region_id"] = "unregistered"
+    start = shot(1, props=[prop] * (2 if case == "duplicate" else 1), assets=["skiff"])
+    end = shot(2, prev=1, full=True, assets=["skiff"])
+    if case != "missing":
+        end["frame_prop_states"]["ff"] = []
+    if case == "dangling":
+        del end["spatial_continuity"]
+    if case == "coverage":
+        end["frame_coverage"]["ff"]["included_regions"] = ["unregistered"]
+    data = script(start, end)
+    data["spatial_contract"]["spaces"][0]["regions"] = [{"id": "bow"}]
+    before = deepcopy(data)
+    projectable = {}
+    result = replay_world_state(data, _projectable_placed=projectable)
+    assert result == replay_world_state(data)
+    assert projectable.get(("2", "ff")) == (frozenset({"token"}) if case == "ok" else None)
+    assert (("world_placed_prop_missing", 2, "ff", "token") in keys(result)) == (case != "ok")
+    assert result["shots"]["2"]["ff"]["props"]["token"]["state"] == "placed"
+    assert data == before
+
+
 def test_moved_loss_rescans_until_retrieval_and_honors_independent_assets():
     lost = {"id": "簪", "state": "lost"}
     held = {"id": "簪", "state": "held", "holder": "阿青"}

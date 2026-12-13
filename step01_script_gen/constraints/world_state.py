@@ -6,11 +6,14 @@ ends the carry. Uncertain legacy prose does not create authoritative events.
 """
 from __future__ import annotations
 
+from collections import Counter
 import re
 from typing import NamedTuple
 
 from shared.frame_world_projection import frame_hair_override, persistent_injury_state
-from shared.spatial_contract import frame_entries_of, is_v1, verified_spatial_transition_indexes
+from shared.spatial_contract import (
+    _check_coverage, _register_spaces, frame_entries_of, is_v1, verified_spatial_transition_indexes,
+)
 from step01_script_gen.constraints.staging import is_vehicle_category, registered_vehicle_asset
 
 PROP_STATES = frozenset({"held", "placed", "lost", "altered"})
@@ -24,7 +27,7 @@ support.region_id、included_regions、excluded_regions 与 frame_prop_states.re
 载具用资产库类别识别或在空间登记写 kind="vehicle"，不得只把被引用的载具登记成别的空间的分区。
 首尾必须表现可见状态差才填写 visual_pair_contract.motion_required=true；
 中段发生但两端合法相同、纯画外动作或仅有声音变化不算首尾必须不同。
-相关帧必须逐帧写 frame_coverage、frame_assets、frame_prop_states；确实没有入画资产或持久道具才写空数组，
+相关帧必须逐帧写 frame_coverage、frame_assets、frame_prop_states；没有入画资产、没有需要在本帧明记的道具时，分别写空数组，
 不能省字段；无法确定取景时 coverage 写 unknown，不能把画外当作离场。连续空间用 spatial_continuity 指向前序；
 只有明确跳时/转场才用 reset，并在 basis 写依据。普通空间切换不重置人物已发生的外貌改变、伤势或遗失记录；
 明确回到过去的镜头写明是闪回/倒叙，回到当前时间线时明确注明。人物在场不等于出镜：可见为 present/on_screen=true；
@@ -44,7 +47,7 @@ frame_assets 的 ff/lf/kfs 分别登记各帧实拍到的空间实例 id，空�
 coverage 只认 full/partial/unknown；远景 wide 属于景别，不是覆盖类型。不把前镜/中间帧的人塞进画外。
 coverage 为 "full" 或 "partial" 时必须同时填写已登记的 space_id；
 画面不对应任何已登记空间实例或无法确定取景覆盖时，coverage 一律写 "unknown"，不填 space_id。
-仍在可见范围的 placed 道具必须逐帧续记原 id、位置与状态，只有明确转移、遗失或出画才停止续记。
+已有可信来源、同一时空且未变化的无持有人/非穿戴 placed 道具可继承，不必复抄；每帧道具数组槽不得省略。首次放置及持有、转移、遗失、恢复等真实变化必须显式记录。
 仅写根级 spatial_contract 不算完成**：重复出现的载具在每个相关镜头都要有下列镜级字段，
 和 frame_layouts 并列，不写进 prompt 字符串。示例中镜 1 只明确载具入画，镜 2 以一个关键帧承接、尾帧放下物件。
 替换为实际镜号、空间/区域 id、持有人和动作，不能照抄示例事实。
@@ -263,7 +266,8 @@ def summarize_world_state_sources(script: dict, records: list[dict]) -> list[dic
     return trace.summary()
 
 
-def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None) -> dict:
+def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
+                       _projectable_placed: dict | None = None) -> dict:
     """Replay all linked shots; return JSON-serializable snapshots/findings.
 
     The temporal join is an explicit predecessor; carry is not inferred from
@@ -283,6 +287,13 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None)
     appearance, lost, worn = {}, {}, {}
     present_timeline = None
     timeline, lanes = 0, {}
+    static_tails = {}
+    authored_ids = Counter(s["index"] for s in _seq(script.get("shots"))
+                           if isinstance(s, dict) and type(s.get("index")) is int)
+    registration_findings = []
+    regions = _register_spaces(script, registration_findings) if typed else {}
+    if registration_findings:
+        regions = {}
     for order, shot in enumerate(_seq(script.get("shots")), 1):
         if not isinstance(shot, dict):
             continue
@@ -328,6 +339,13 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None)
             # The missing-link fallback preserves occupancy for validation, but
             # it is not an explicit chain and cannot supply a source citation.
             sources = dict(_trace.tails.get(str(prior_id), {})) if prior and not link_missing else {}
+        unique_shot = type(sid) is int and authored_ids[sid] == 1
+        static_props = (set(static_tails.get(prior_id, ()))
+                        if regions and unique_shot and prior and linked and not link_missing else set())
+        coverage_findings = []
+        if regions:
+            _check_coverage(shot, sid, regions, coverage_findings)
+        bad_coverage = {row.get("frame_id") for row in coverage_findings}
         people = dict(prior.get("people", {}))
         inherited_props = prior.get("props", {})
         props = {pid: row for pid, row in inherited_props.items() if row.get("state") != "lost"}
@@ -405,11 +423,23 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None)
                             "所处区域明确入镜，但角色被标为画外；若遮挡，注明遮挡物和位置")
                     # unknown does not erase a previously known location.
                 visible_props = {}
-                for row in _seq(_at(shot, "frame_prop_states", fid)):
+                prop_slot = _at(shot, "frame_prop_states", fid)
+                valid_prop_slot = isinstance(prop_slot, list) and all(
+                    isinstance(row, dict) and _s(row.get("id")) and _s(row.get("state")) in PROP_STATES
+                    for row in prop_slot
+                )
+                authored_props = set()
+                duplicate_props = set()
+                for row in _seq(prop_slot):
                     if not isinstance(row, dict):
                         continue
                     pid = _s(row.get("id"))
                     state = _s(row.get("state"))
+                    if pid:
+                        static_props.discard(pid)
+                        if pid in authored_props:
+                            duplicate_props.add(pid)
+                        authored_props.add(pid)
                     if not pid or state not in PROP_STATES:
                         continue
                     path = f"frame_prop_states.{fid}"
@@ -440,6 +470,11 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None)
                         elif not (state == "altered" and holder == worn.get(pid)):
                             worn.pop(pid, None)
                     visible_props[pid] = data
+                    region = data["region_id"]
+                    if (valid_prop_slot and state == "placed" and not data["holder"]
+                            and not row.get("worn_by") and pid not in worn
+                            and data["space_id"] in regions and (not region or region in regions[data["space_id"]])):
+                        static_props.add(pid)
                     if _trace is not None:
                         key = ("prop", pid)
                         if state == "placed" and data["space_id"] in register:
@@ -449,10 +484,14 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None)
                             sources[key] = _Source(first or point, point)
                         else:
                             sources.pop(key, None)
+                static_props.difference_update(duplicate_props)
                 for pid, prop in sorted(props.items()):
                     if pid not in visible_props and prop["state"] == "placed" and _covered(
                         coverage, prop["space_id"], prop["region_id"], register
                     ):
+                        if (pid in static_props and valid_prop_slot
+                                and None not in bad_coverage and fid not in bad_coverage):
+                            continue
                         add("world_placed_prop_missing", pid, f"frame_prop_states.{fid}",
                             "仍在本帧取景覆盖的区域，但未记录保留或变化")
                         if _trace is not None:
@@ -460,6 +499,14 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None)
                                            (prop["space_id"], prop["region_id"]),
                                            sources.get(("prop", pid), _Source()))
                 props.update(visible_props)
+                if (_projectable_placed is not None and unique_shot and valid_prop_slot
+                        and None not in bad_coverage and fid not in bad_coverage):
+                    candidates = frozenset(
+                        pid for pid in static_props
+                        if _covered(coverage, props[pid]["space_id"], props[pid]["region_id"], register)
+                    )
+                    if candidates:
+                        _projectable_placed[(str(sid), fid)] = candidates
             assets = sorted({_s(x) for x in _seq(_at(shot, "frame_assets", fid)) if _s(x)})
             if typed:
                 for asset in assets:
@@ -472,6 +519,8 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None)
             }
         if _trace is not None:
             _trace.tails[str(sid)] = sources
+        if unique_shot:
+            static_tails[sid] = static_props
         previous = {"scene": scene, "spaces": space_ids, "lf": frames["lf"]}
     return {"typed": typed, "shots": shots, "findings": findings}
 
