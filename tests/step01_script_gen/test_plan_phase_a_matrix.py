@@ -510,14 +510,15 @@ def test_a08_every_record_carries_the_six_fields(build):
 # A09′ 时间计量：分项与合计，消费同一预算下界
 # ---------------------------------------------------------------------------
 def test_a09_voice_lower_bound_counts_narration_once():
-    """`lower_bound_sec` 是**合计**（对白+旁白），`dialogue_sec` 与它同值；
-    消费它就不会把旁白加两次（复核 phase-a P2：实际 49.15s 被算成 94.15s）."""
+    """对白与旁白分账，合计只计一次；旁白不再混入对白的报告字段。"""
     p = _plan(narration_lines=[{"text": _CITE2, "source": _CITE2, "fact_refs": []}],
               shot_beats=[_beat("甲喝止", "画面"), _beat("丙把茶壶踢翻了", "台词1"),
                           _beat("旁白段", "旁白1")])
     _rep = pf.evaluate_plan(p, novel_text=_SRC)
-    assert _rep["lower_bound_sec"] == _rep["dialogue_sec"], _rep
-    assert _rep["narration_sec"] > 0 and _rep["lower_bound_sec"] <= _rep["budget"]["max"], _rep
+    assert _rep["dialogue_sec"] == pf.dialogue_seconds([_CITE1]), _rep
+    assert _rep["narration_sec"] == pf.narration_seconds(p["narration_lines"]) > 0, _rep
+    assert _rep["lower_bound_sec"] == pytest.approx(_rep["dialogue_sec"] + _rep["narration_sec"]), _rep
+    assert _rep["lower_bound_sec"] <= _rep["budget"]["max"], _rep
     assert not [x for x in o.plan_acceptance_problems(p, _SRC)
                 if x["code"] == "budget_infeasible"], "旁白不许被加两次"
 

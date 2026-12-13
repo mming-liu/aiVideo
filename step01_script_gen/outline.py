@@ -32,12 +32,9 @@ from _text_gen import create_service  # noqa: F401 —— 通道工厂（工具/
 
 from .orchestrator.outline_structure import (  # noqa: F401
     PRESENTATION_MODE_ENV,
-    _BUDGET_NUM_RE,
     _POSITIONAL_FIELDS,
     _POSITIONAL_NAMES,
     _SENTENCE_RE,
-    _TARGET_MAX_SEC,
-    _TARGET_MIN_SEC,
     _brief_value,
     _outline_max_tokens,
     _parse_outline_json,

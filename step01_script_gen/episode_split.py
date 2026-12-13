@@ -812,7 +812,8 @@ def build_episode_subplan(
                       or ""),
           "echo_text": u["text"], "declared_by": "episode_split"}
          for u in ep_dlg]
-        + [{"unit_uid": u["uid"], "source_kind": "novel_narration", "speaker": "",
+        + [{"unit_uid": u["uid"], "source_kind": "novel_narration",
+            "speaker": str(u.get("voice_role") or "") if u.get("voice_delivery") == "inner_monologue" else "",
             "echo_text": u["text"], "declared_by": "episode_split"}
            for u in ep_nar]
     )

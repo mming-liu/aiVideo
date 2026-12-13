@@ -2,35 +2,40 @@
 """审核第 1、2 项：修复提示词的自相矛盾 + 大纲时间预算与重生复用（v6.116）."""
 from __future__ import annotations
 
-import io
-from pathlib import Path
-
-_ROOT = Path(__file__).resolve().parent.parent.parent
-
 
 # --------------------------------------------------------------- 2) 大纲预算
 
 
 
 
-def test_anchor_injects_calibrated_budget():
-    from shared.config import (DURATION_MAX_SEC, DURATION_TARGET_MAX_SEC,
-                               DURATION_TARGET_MIN_SEC)
+def test_generation_contract_is_the_only_source_of_voice_duration():
     from step01_script_gen.outline import outline_to_anchor
+    from step01_script_gen.prompts import append_execution_contract, render_execution_contract
+    from step01_script_gen.plan_feasibility import evaluate_plan
 
-    over = float(DURATION_MAX_SEC) + 60.0
-    anchor = outline_to_anchor({
-        "main_events": ["甲与乙对峙", "乙揭穿甲的身份", "甲被逼入死角"],
-        "climax": "乙亮出信物",
-        "required_facts": ["甲持信物"],
-        "causal_chain": ["对峙→揭穿→逼入死角"],
-        "shot_beats": ["甲与乙对峙", "乙揭穿甲的身份", "甲被逼入死角"],
-        "time_budget": f"对白约30s；动作约{over:g}s；反应约30s",
-    })
-    assert "【时间预算】" in anchor
-    assert "对白约30s" not in anchor          # 超上限版本不得原样注入
-    assert ("已按目标 %g-%g 秒校准"
-            % (DURATION_TARGET_MIN_SEC, DURATION_TARGET_MAX_SEC)) in anchor
+    line = "先把仓门关上。"
+    narration = "雨水沿着屋檐落下来。"
+    novel = f"甲道：“{line}”{narration}"
+    plan = {
+        "main_events": ["甲出声", "仓门关闭", "屋檐滴水"],
+        "climax": "仓门关闭",
+        "required_facts": ["甲请关门"],
+        "causal_chain": ["甲出声→仓门关闭"],
+        "shot_beats": ["节拍：甲请关门｜载体：台词1",
+                       "节拍：雨水落下来｜载体：旁白1"],
+        "dialogue_lines": [line],
+        "narration_lines": [{"text": narration, "fact_refs": []}],
+        "time_budget": "台词约97.5秒；旁白约70秒",
+    }
+    anchor = outline_to_anchor(plan, novel)
+    prompt = append_execution_contract(anchor, render_execution_contract(plan))
+    rep = evaluate_plan(plan, novel_text=novel)
+
+    assert "【时间预算】" not in prompt
+    assert "校准" not in anchor and "97.5" not in anchor
+    assert prompt.count("全章声音合计约") == 1
+    assert ("全章声音合计约 %.2fs（台词 %.2fs + 旁白 %.2fs）"
+            % (rep["lower_bound_sec"], rep["dialogue_sec"], rep["narration_sec"])) in prompt
 
 
 # --------------------------------------------------------------- 重生复用大纲

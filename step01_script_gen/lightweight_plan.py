@@ -165,7 +165,8 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
      `narration`（原文叙述句作旁白）；
    - `voice_text`：有声音时，**逐字**取自原文、一字不改的那句话（台词只取引号里说出口的
      内容，不带「某某道：」）；没有声音时给空串；
-   - `speaker`：台词的说话人（原文里是谁说的）；旁白与纯画面给空串。
+   - `speaker`：台词的说话人，或 `inner_monologue` 对应的内心发声角色；按原文依据填角色名，
+     普通叙述旁白与纯画面给空串。
    - `voice_delivery`：这条声音在故事世界里怎么被听见。默认值：`dialogue` → `spoken`
      （人物真的说出口，在场者能听见）；`narration` → `narration`（叙述旁白，画面人物
      不因它张口）。**只有 `source` 原文明确是心想/暗忖/内心（或已获改编授权）时**才可写
@@ -393,7 +394,11 @@ def build_view(answer) -> dict:
                 _ref = {"kind": pc.KIND_DIALOGUE, "uid": _vu}
             elif _vk == "narration":
                 _vu = "n%02d" % (len(_nar) + 1)
-                _nar.append({"uid": _vu, "text": _vt, "source": {"text": _vt}})
+                _unit = {"uid": _vu, "text": _vt, "source": {"text": _vt}}
+                _speaker = _s(_b.get("speaker"))
+                if _b.get("voice_delivery") == "inner_monologue" and _speaker:
+                    _unit["voice_role"] = _speaker
+                _nar.append(_unit)
                 _ref = {"kind": pc.KIND_NARRATION, "uid": _vu}
             else:
                 _ref = {"kind": pc.KIND_VISUAL, "uid": _uid}
@@ -563,8 +568,9 @@ def build_plan(answer, novel_text: str) -> tuple:
         [{"unit_uid": u["uid"], "source_kind": "novel_speech",
           "speaker": _speakers.get(u["text"], ""), "echo_text": u["text"],
           "declared_by": "lightweight_outline"} for u in _view["dialogue_units"]]
-        + [{"unit_uid": u["uid"], "source_kind": "novel_narration", "speaker": "",
-            "echo_text": u["text"], "declared_by": "lightweight_outline"}
+        + [{"unit_uid": u["uid"], "source_kind": "novel_narration",
+            "speaker": u.get("voice_role", ""), "echo_text": u["text"],
+            "declared_by": "lightweight_outline"}
            for u in _view["narration_units"]])
     _plan["lightweight_plan"] = {"contract_version": CONTRACT_VERSION,
                                  "novel_digest": _novel_digest(novel_text),
@@ -768,8 +774,8 @@ def compile_reallocated_plan(base_plan, candidate_view, *, novel_text):
           "echo_text": str(u.get("text") or ""), "declared_by": "reallocated_view"}
          for u in (candidate_view.get("dialogue_units") or [])]
         + [{"unit_uid": str(u.get("uid") or ""), "source_kind": "novel_narration",
-            "speaker": "", "echo_text": str(u.get("text") or ""),
-            "declared_by": "reallocated_view"}
+            "speaker": _s(u.get("voice_role")) if u.get("voice_delivery") == "inner_monologue" else "",
+            "echo_text": str(u.get("text") or ""), "declared_by": "reallocated_view"}
            for u in (candidate_view.get("narration_units") or [])])
     _plan["lightweight_plan"] = {"contract_version": CONTRACT_VERSION,
                                  "novel_digest": _novel_digest(novel_text),

@@ -213,6 +213,115 @@ def test_build_plan_carries_inner_monologue_into_plan_block():
     assert built["speech"]["voices"]["N2"]["voice_delivery"] == se.DELIVERY_INNER
 
 
+def test_lightweight_inner_speaker_reaches_execution_and_prompt():
+    from shared import presentation_contract as pc
+    from step01_script_gen.prompts import render_execution_contract
+
+    answer = _answer(narration_delivery=se.DELIVERY_INNER)
+    # The same explicit speaker field is ignored on ordinary narration.
+    answer["events"][0]["beats"][1]["speaker"] = "甲"
+    answer["events"][2]["beats"][1]["speaker"] = "乙"
+    built, problems = lw.build_plan(answer, NOVEL)
+    assert built is not None, problems
+    assert "voice_role" not in built["narration_lines"][0]
+    assert built["narration_lines"][1]["voice_role"] == "乙"
+    assert [u["speaker"] for u in built["voice_units"]
+            if u["source_kind"] == "novel_narration"] == ["", "乙"]
+
+    view, problems = pc.view_from_plan(built)
+    assert not problems
+    restored = pc.plan_from_view(view)
+    assert restored["narration_lines"][1]["voice_role"] == "乙"
+    execution = se.resolve_speech_execution({"chapter_outline": built, "shots": []})
+    assert execution["voices"]["N1"]["speaker"] == ""
+    assert execution["voices"]["N2"]["speaker"] == "乙"
+    assert execution["voices"]["N2"]["voice_delivery"] == se.DELIVERY_INNER
+
+    speech = render_execution_contract(built).split("七、发声与口型", 1)[1]
+    assert "N1｜旁白｜narration" in speech
+    assert "N2｜乙｜inner_monologue" in speech
+
+
+@pytest.mark.parametrize("role", ["甲", "乙"])
+def test_lightweight_inner_speaker_survives_voice_revision_and_execution(role):
+    from shared import presentation_contract as pc
+    from step01_script_gen import lightweight_voice_repair as vr
+    from step01_script_gen.plan_feasibility_parts.beat_carrier import BeatRecord
+    from step01_script_gen.prompts import render_execution_contract
+
+    answer = _answer(narration_delivery=se.DELIVERY_INNER)
+    short = "黄昏时分，甲走进院子。"
+    long = short + "院墙被斜阳照得斑驳，" * 8 + "四周渐渐安静下来。"
+    novel = NOVEL.replace(short, long).replace("乙心里暗想", role + "心里暗想")
+    first = answer["events"][0]["beats"][1]
+    first.update(source=long, voice_text=long)
+    inner = answer["events"][2]["beats"][1]
+    inner_text = inner["voice_text"].replace("乙心里暗想", role + "心里暗想")
+    inner.update(source=inner_text, voice_text=inner_text, speaker=role)
+
+    scope = vr.prepare(answer, novel)
+    row = next(r for r in scope["rows"] if r["id"] == "N1")
+    assert short in row["replacements"]
+    revised = vr.apply(answer, scope, {"edits": [{"id": "N1", "text": short}], "unfixable": []})
+    built, problems = lw.build_plan(revised, novel)
+    assert built is not None, problems
+    view, problems = pc.view_from_plan(built)
+    assert not problems, problems
+    view["voice_speakers"] = {u["unit_uid"]: u["speaker"] for u in built["voice_units"]
+                              if u["source_kind"] == "novel_speech"}
+    plan, problems, changes = lw.compile_reallocated_plan(built, view, novel_text=novel)
+    assert plan is not None, problems
+    assert changes["plan_identity"]["before"] == changes["plan_identity"]["after"]
+    without_role = copy.deepcopy(plan)
+    del without_role["narration_lines"][1]["voice_role"]
+    # A duplicate speaker in voice_units is not the ownership contract for narration.
+    assert without_role["voice_units"] == plan["voice_units"]
+    assert pf.plan_identity(without_role) != pf.plan_identity(plan)
+    for variant, expected in ((without_role, ""), (plan, role)):
+        shots = []
+        for entry in pf.plan_voice_entries(variant):
+            ref, text = entry["id"], entry["text"]
+            spoken = entry["kind"] == "dialogue"
+            if spoken:
+                segment = lw.dialogue_speakers(variant)[text] + "道：" + text
+            else:
+                segment = "旁白：" + text
+            beats = [i for i, beat in enumerate(variant["shot_beats"], 1)
+                     if BeatRecord.parse(beat).carrier() == (entry["kind"], entry["index"])]
+            shots.append(make_shot(
+                index=len(shots) + 1, duration=15, segment=segment, blocks=[],
+                plan_refs={"beats": beats, "lines": [entry["index"]] if spoken else []},
+                windows=[make_window(ref=ref, span=(0, len(text)), start=0, end=15,
+                                     speaker=se.SPEAKER_ON_SCREEN if spoken else se.SPEAKER_OFF_SCREEN,
+                                     mouth=se.MOUTH_VISIBLE if spoken else se.MOUTH_OUT_OF_FRAME,
+                                     sync=se.SYNC_PERFORMANCE if spoken else se.SYNC_NONE)],
+            ))
+        execution, diagnostics = se.gate_problems(
+            {"chapter_outline": variant, "shots": shots}, require_broadcast=True, include_planned=True)
+        assert not diagnostics, diagnostics
+        assert execution["status"] == se.STATUS_RESOLVED
+        windows = {w["voice_ref"]: w for shot in execution["shots"].values() for w in shot["windows"]}
+        assert set(windows) == {"D1", "D2", "N1", "N2"}
+        assert windows["D1"]["speaker"] == "乙"
+        assert windows["D2"]["speaker"] == "甲"
+        assert windows["N1"]["speaker"] == ""
+        assert windows["N2"]["speaker"] == expected
+        assert windows["N2"]["text"] == inner_text
+        speaker_label = expected or "（说话人未声明）"
+        assert f"N2｜{speaker_label}｜inner_monologue" in render_execution_contract(variant)
+
+
+def test_lightweight_legacy_inner_speaker_is_not_guessed():
+    from step01_script_gen.prompts import render_execution_contract
+
+    built, problems = lw.build_plan(_answer(narration_delivery=se.DELIVERY_INNER), NOVEL)
+    assert built is not None, problems
+    assert "voice_role" not in built["narration_lines"][1]
+    execution = se.resolve_speech_execution({"chapter_outline": built, "shots": []})
+    assert execution["voices"]["N2"]["speaker"] == ""
+    assert "N2｜（说话人未声明）｜inner_monologue" in render_execution_contract(built)
+
+
 def test_unmatched_delivery_fails_instead_of_silently_defaulting():
     """精确匹配失败（0 条或多条）⇒ 计划问题；非默认语义绝不能静默退默认."""
     plan = {"dialogue_lines": ["桥已修好。"], "narration_lines": [],

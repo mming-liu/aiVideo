@@ -13,8 +13,6 @@ Phase 2（2026-12-07）：规划层收敛为单一 `lightweight_plan` 主线—�
 """
 from __future__ import annotations
 
-from shared.config import (DURATION_MIN_SEC, DURATION_MAX_SEC,
-                           DURATION_TARGET_MIN_SEC, DURATION_TARGET_MAX_SEC)
 import copy
 import json
 import os
@@ -29,11 +27,6 @@ PRESENTATION_MODE_ENV = "STEP01_PRESENTATION_MODE"
 _POSITIONAL_FIELDS = (("shot_beats", "B"), ("dialogue_lines", "D"),
                       ("required_facts", "F"))
 _POSITIONAL_NAMES = tuple(_f for _f, _ in _POSITIONAL_FIELDS)
-#: 「30s」「30秒」「30 s」（原 `outline_entry._BUDGET_NUM_RE`）。
-_BUDGET_NUM_RE = re.compile(r"(\d+(?:\.\d+)?)(\s*[sS秒])")
-#: 目标时长带（与 prompts.py「总时长合同」同源；原 `outline_entry._TARGET_*`）。
-_TARGET_MIN_SEC = DURATION_TARGET_MIN_SEC
-_TARGET_MAX_SEC = DURATION_TARGET_MAX_SEC
 #: 句子切分正则（`_sentence_alternatives` 与重选提示共用一份）。
 _SENTENCE_RE = re.compile(r"[^。！？!?…]+[。！？!?…]+|[^。！？!?…]+$")
 
@@ -561,34 +554,6 @@ def _uid_for(rec, tables) -> str:
         return ""
     return _t[_i - 1]
 
-def _calibrate_time_budget(budget: str) -> str:
-    """把大纲的时间预算**校准到目标区间**（v6.116，审核）.
-
-    实测缓存大纲写「对白约30s；动作约60s；反应约30s」≈ **120s**，而生成约束的规划
-    目标带（70-80s 或 85-110s）只是优先：**落在合法区间内就不校准**。只有总量
-    超出 `[DURATION_MIN, DURATION_MAX]` 时才按原比例收到目标中点；其余文字不变。
-    解析不出数字时原样返回（自由文本没有矛盾数字，注入无害）。
-    """
-    text = str(budget or "").strip()
-    if not text:
-        return ""
-    nums = [float(m.group(1)) for m in _pv("_BUDGET_NUM_RE").finditer(text)]
-    total = sum(nums)
-    if not nums or (DURATION_MIN_SEC <= total <= DURATION_MAX_SEC):
-        return text
-    target = (_pv("_TARGET_MIN_SEC") + _pv("_TARGET_MAX_SEC")) / 2.0
-    scaled = iter(round(n * target / total, 1) for n in nums)
-
-    def _rep(m):
-        try:
-            v = next(scaled)
-        except StopIteration:
-            return m.group(0)
-        return ("%g" % v) + m.group(2)
-
-    return _pv("_BUDGET_NUM_RE").sub(_rep, text) + (
-        "（已按目标 %g-%g 秒校准）" % (_pv("_TARGET_MIN_SEC"), _pv("_TARGET_MAX_SEC")))
-
 def _validate_outline(outline: dict | None, novel_text: str = "") -> dict | None:
     """大纲合法性校验（C2 修复 08-11）.
 
@@ -827,10 +792,7 @@ def outline_to_anchor(outline: dict | None, novel_text: str = "") -> str:
                      + "；".join(outline["dialogue_lines"]))
     if outline.get("shot_beats"):
         parts.append("【镜头节拍】" + "；".join(outline["shot_beats"]))
-    # v6.116：预算先校准——大纲写 120s 而生成目标 70-80s 会让模型超配时长
-    _budget = _calibrate_time_budget(outline.get("time_budget"))
-    if _budget:
-        parts.append(f"【时间预算】{_budget}")
+    # 声音时长只由生成执行契约给出；正片目标不用于放大朗读估时。
     return "\n".join(parts)
 
 def presentation_mode(explicit: str | None = None) -> str:

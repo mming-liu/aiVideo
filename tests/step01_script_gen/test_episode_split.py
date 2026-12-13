@@ -347,6 +347,32 @@ def test_build_episode_subplan_preserves_speech_deliveries():
     assert sub2["speech"]["voices"]["D1"]["voice_delivery"] == "spoken"
 
 
+def test_episode_subplan_preserves_inner_role_and_separate_voice_budget():
+    from shared.speech_execution import resolve_speech_execution
+    from step01_script_gen.plan_feasibility import evaluate_plan
+
+    spoken = "先把门外的木箱搬到干燥的屋里。"
+    thought = "我去库房看看还有多少空位。"
+    novel, plan = _make_outline_from_events([
+        ("交代搬运", [(f"甲说道：“{spoken}”", "甲交代搬运", "dialogue", spoken, "甲")]),
+        ("察看库房", [(f"乙心想：“{thought}”", "乙转向库房", "narration", thought, "")]),
+    ])
+    plan["narration_lines"][0]["voice_role"] = "乙"
+    write_plan_deliveries(plan, {"N1": "inner_monologue"})
+    spec = es.plan_episodes(novel, plan)
+    assert spec["episode_count"] == 1
+    sub = es.build_episode_subplan(plan, spec["episodes"][0], novel, episode_count=1)
+
+    rep = evaluate_plan(sub, novel_text=novel)
+    assert rep["dialogue_sec"] == pytest.approx(_estimate_duration(spoken), abs=0.0051)
+    assert rep["narration_sec"] == pytest.approx(_estimate_duration(thought), abs=0.0051)
+    assert rep["lower_bound_sec"] == pytest.approx(rep["dialogue_sec"] + rep["narration_sec"], abs=0.01)
+    assert sub["time_budget"].startswith("台词约%.0f秒，旁白约%.0f秒" %
+                                        (rep["dialogue_sec"], rep["narration_sec"]))
+    assert sub["voice_units"][1]["speaker"] == "乙"
+    assert resolve_speech_execution({"chapter_outline": sub, "shots": []})["voices"]["N1"]["speaker"] == "乙"
+
+
 def test_lightweight_plan_budget_max_isolation(isolated_env):
     class _Svc:
         def __init__(self):

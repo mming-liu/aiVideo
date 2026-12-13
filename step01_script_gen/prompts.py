@@ -956,9 +956,10 @@ def render_speech_contract(plan) -> str:
         _text = str(_e.get("text") or "")
         _explicit = declared.get(_ref)
         _delivery = _explicit or ("spoken" if _kind == "dialogue" else "narration")
-        _who = speakers.get(_text) or str(_e.get("speaker") or "")
-        if not _who:
-            _who = "旁白" if _kind == "narration" else "（说话人未声明）"
+        _who = (str(_e.get("voice_role") or "") if _kind == "narration"
+                else speakers.get(_text) or str(_e.get("speaker") or ""))
+        if not _who or (_kind == "narration" and _who == "narrator"):
+            _who = ("旁白" if _delivery == "narration" else "（说话人未声明）")
         _label = {"spoken": "说出口", "inner_monologue": "心声（不张口）",
                   "narration": "叙述旁白（画面人物不因它张口）"}.get(_delivery, _delivery)
         rows.append("- %s｜%s｜%s（%s%s）"

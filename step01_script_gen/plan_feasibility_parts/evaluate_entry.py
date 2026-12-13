@@ -22,7 +22,6 @@ from .voice_carrier import (
     VOICE_KIND_NARRATION,
     beats_floor_basis,
     dialogue_seconds,
-    narration_seconds,
     plan_dialogue_lines,
     plan_narration_entries,
     plan_voice_entries
@@ -79,7 +78,7 @@ def evaluate_plan(plan: dict | None, *, novel_text: str = "",
     "dialogue_rejected", "beats_floor_basis", "lower_bound_basis",
     "lower_bound_sec",
     "additive_sum_sec", "budget", "reasons", "suggestions", "note"}`。
-    其中 `dialogue_lines`/`dialogue_sec` 口径是**核验通过**的那一组。
+    对白与旁白分项只算核验通过的播出文本；`lower_bound_sec` 才是声音合计。
     """
     from .decl_ops import PRESENTATION_MIN_VERSION  # R4-2.2 懒加载（循环引用消解/FORCE_LAZY）
     from .pf_common import _REQUIRED_PLAN_FIELDS, budget_band  # R4-2.2 懒加载（循环引用消解/FORCE_LAZY）
@@ -218,14 +217,14 @@ def evaluate_plan(plan: dict | None, *, novel_text: str = "",
     _voice_bc = plan_voice_entries(plan, novel_text=novel_text)
     _bc_dlg = [e for e in _voice_bc if e["kind"] == VOICE_KIND_DIALOGUE]
     _bc_narr = [e for e in _voice_bc if e["kind"] == VOICE_KIND_NARRATION]
-    _dlg = round(
-        dialogue_seconds([_bc_dlg[x["index"] - 1]["text"] for x in _kept_ix])
-        + sum(_estimate_duration(_bc_narr[ni - 1]["text"])
-              for ni in _narr_kept_ix), 2)
+    _dlg = dialogue_seconds([_bc_dlg[x["index"] - 1]["text"] for x in _kept_ix])
+    _narr_est = sum(_estimate_duration(_bc_narr[ni - 1]["text"])
+                    for ni in _narr_kept_ix)
+    _narr_sec = round(_narr_est, 2)
     # 下界 = **发声预算**（对白 + 旁白，逐句估时器算出来的真实量）。节拍**不算时间**：
     # 见 `beats_floor_basis` 的说明（第 16 轮复核：9 镜 × 10 秒 36 节拍的稿被判 108 秒）。
     _basis = beats_floor_basis(plan)
-    lower = round(_dlg, 2)
+    lower = round(_dlg + _narr_est, 2)
     # ⑤ 单镜**可表示性**（v6.136 A 判据，2026-09-26 用户决策）：逐句检查"整条装进
     # 单镜，或存在句末合法切分"。这是**计划层**的检查——不可表示的台词进入生成后
     # 必然"拆分成功、终稿门失败"（09-26 三次实跑复现），必须前移到规划层。
@@ -358,8 +357,7 @@ def evaluate_plan(plan: dict | None, *, novel_text: str = "",
         reasons.append(
             "必保留内容的估算下界 %.2fs 已超预算上限 %.0fs（发声：对白 %.2fs / %d 句 + "
             "旁白 %.2fs / %d 条；画面节拍 %d 个**不构成时间下界**——镜数由时长预算决定）"
-            % (lower, bmax, dialogue_seconds(kept), len(kept),
-               narration_seconds(_narr_kept), len(_narr_kept), _basis["beats"]))
+            % (lower, bmax, _dlg, len(kept), _narr_sec, len(_narr_kept), _basis["beats"]))
         reasons.append("下界已超上限 ⇒ 无论怎么排都装不下（不是靠排布/剪辑能救的）")
         suggestions.append("在规划层**重选**：按 `omittable` 换掉次要内容后重新规划")
         suggestions.append("或报告**本集需拆集**（本章内容超出单集预算）")
@@ -385,8 +383,7 @@ def evaluate_plan(plan: dict | None, *, novel_text: str = "",
             "budget_infeasible", "plan", None, "",
             "发声下界（对白 %.2fs / %d 句 + 旁白 %.2fs / %d 条 = **合计 %.2fs**）"
             "已超预算上限 %.0fs（画面节拍 %d 个**不构成时间下界**）"
-            % (dialogue_seconds(kept), len(kept), narration_seconds(_narr_kept),
-               len(_narr_kept), lower, bmax, _basis["beats"]),
+            % (_dlg, len(kept), _narr_sec, len(_narr_kept), lower, bmax, _basis["beats"]),
             # **总量超限只有内容取舍能解**（逐句替换解决不了总量）：这是"必须删/换选
             # 条目"的修法，操作协议表达不了（它只能替换已有编号）
             fix="reselect_dialogue"))
@@ -431,7 +428,7 @@ def evaluate_plan(plan: dict | None, *, novel_text: str = "",
             # 旁白分账（复核第 7 轮）：发声预算 = 对白 + 旁白，重选反馈要看得见两项，
             # 否则「取材」只能砍台词、砍不掉占了大头的旁白。
             "narration_lines": len(_narr_kept),
-            "narration_sec": narration_seconds(_narr_kept),
+            "narration_sec": _narr_sec,
             "narration_orphan": [x for x in _orphan if str(x).startswith("N")],
             "dialogue_verified": kept, "dialogue_rejected": rejected,
             # 旁白（复核第 6 轮）：与对白同样逐字核验；`_drop_unverified` 据这两个
