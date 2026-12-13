@@ -3,6 +3,8 @@ from copy import deepcopy
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from shared.quality_gate import compute_script_revision
 from shared.speech_execution import gate_problems, rejects
 from step01_script_gen.orchestrator import repair_round as rr
@@ -201,3 +203,63 @@ def test_unrelated_exclusive_group_cannot_take_a_corrective_slot():
     assert set(picked) == group
     picked, _, _ = rt._pack_repair_targets(ranked, **args, correct={"shot_1"})
     assert list(picked) == ["shot_1", "shot_7"]
+
+
+def test_world_sources_at_send_are_read_only_and_do_not_change_scheduling(monkeypatch):
+    from step01_script_gen.constraints import world_state
+    from tests.step01_script_gen.test_world_state_replay import person, script, shot
+
+    actor = person("旅客")
+    placed = {"id": "crate", "state": "placed", "space_id": "skiff", "region_id": "bow"}
+    doc = script(shot(1, [actor], [actor], props=[placed]),
+                 shot(2, prev=1, full=True), shot(3, prev=2, full=True))
+    # Two targets share evidence, but the source is not itself a repair target.
+    monkeypatch.setattr(rr._msc, "_collect_repair_warnings",
+                        lambda s, *_: {"issues": world_state.replay_world_state(s)["findings"]})
+    unauthorized = dict(doc["shots"][0], prompt="Outside writable scope.")
+    with monkeypatch.context() as baseline:
+        baseline.setattr(world_state, "summarize_world_state_sources", lambda *_: [])
+        before, old_schedule, old_diag, [old_req] = _run(monkeypatch, doc, [unauthorized])
+    after, schedule, diag, [req] = _run(monkeypatch, doc, [unauthorized])
+
+    assert schedule == old_schedule
+    assert schedule["picked"] == schedule["ranked"] == ["shot_2", "shot_3"]
+    assert after == before == doc
+    assert diag == old_diag
+    assert any(d.get("reason") == "rejected_by_validation" for d in diag)
+    assert req.user_inputs[1] == old_req.user_inputs[1]
+    header = "\n\n## 状态来源（只读，不扩大写权）\n"
+    for new, old in ((req.user_inputs[0]["content"], old_req.user_inputs[0]["content"]),
+                     (req.user_prompt, old_req.user_prompt)):
+        body, sep, snapshot = new.partition(header)
+        assert sep and body == old
+        rows = json.loads(snapshot)
+        assert len(rows) == 2
+        assert {row["实体"] for row in rows} == {"人物：旅客", "道具：crate"}
+        assert all(row["最后显式确认"] == "1/lf" and row["继承待核帧"] == ["2/ff", "3/ff"]
+                   for row in rows)
+
+
+def test_world_sources_not_computed_for_unselected_or_nonblocking_records(monkeypatch):
+    from step01_script_gen.constraints import world_state
+
+    doc = {"shots": [_shot(i) for i in range(1, 6)]}
+    raw = [Issue("defect", "hard", "local defect", shot_id=i, field_path=path).to_dict()
+           for i in range(1, 5) for path in ("prompt", "lf_desc")]
+    monkeypatch.setattr(rr._msc, "_collect_repair_warnings", lambda *_: {"issues": raw})
+    _, schedule, _, [old_req] = _run(monkeypatch, doc, [])
+    assert schedule["picked"] == ["shot_1", "shot_2", "shot_3", "shot_4"]
+    monkeypatch.setattr(world_state, "summarize_world_state_sources",
+                        lambda *_: pytest.fail("trace ran without a selected world-state blocker"))
+    raw.extend(Issue("world_visible_person_missing", severity, "not eligible", shot_id=i,
+                     field_path="frame_layouts.ff", frame_id="ff", entity_id="旅客").to_dict()
+               for i, severity in ((5, "hard"), (1, "advisory")))
+    # This additional advisory may have other prompt effects; none may come from state sources.
+    _, schedule, _, [req] = _run(monkeypatch, doc, [])
+    assert schedule["picked"] == ["shot_1", "shot_2", "shot_3", "shot_4"]
+    assert "状态来源（只读" not in req.user_prompt
+    assert "状态来源（只读" not in req.user_inputs[0]["content"]
+    del raw[-2:]
+    _, _, _, [no_source] = _run(monkeypatch, doc, [])
+    assert no_source.user_prompt == old_req.user_prompt
+    assert no_source.user_inputs == old_req.user_inputs

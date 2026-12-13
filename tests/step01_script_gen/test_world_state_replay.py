@@ -4,7 +4,12 @@ from copy import deepcopy
 import pytest
 
 from shared.spatial_contract import spatial_contract_findings
-from step01_script_gen.constraints.world_state import changed_world_shots, replay_world_state
+from step01_script_gen.constraints.world_state import (
+    WORLD_SOURCE_CODES,
+    changed_world_shots,
+    replay_world_state,
+    summarize_world_state_sources,
+)
 
 
 def person(name, *, view="on_screen", pose="站立"):
@@ -299,3 +304,83 @@ def test_flashback_does_not_inject_future_state_and_explicit_return_restores_pre
     assert not result["shots"]["3"]["ff"].get("persistent_appearance")
     assert result["shots"]["4"]["ff"]["props"]["木簪"]["worn_by"] == "阿青"
     assert result["shots"]["4"]["ff"]["persistent_appearance"] == {"阿青": {"hair": "长发披散"}}
+
+
+def _selected_sources(candidate, *targets):
+    before = deepcopy(candidate)
+    baseline = replay_world_state(candidate)
+    rows = [r for r in baseline["findings"] if r["code"] in WORLD_SOURCE_CODES and r["shot_id"] in targets]
+    sources = summarize_world_state_sources(candidate, rows)
+    assert candidate == before
+    assert replay_world_state(candidate) == baseline
+    return sources
+
+
+def test_sources_keep_explicit_confirmation_separate_from_inheritance_and_unverified_exit():
+    actor = person("旅客")
+    placed = {"id": "crate", "state": "placed", "space_id": "skiff", "region_id": "bow"}
+    later = shot(3, [person("旅客", view="departed")], prev=2, full=True)
+    later["frame_coverage"]["lf"] = later["frame_coverage"]["ff"]
+    doc = script(shot(1, [actor], [actor], props=[placed]),
+                 shot(2, [actor], prev=1, props=[placed]), later, shot(4, prev=3, full=True))
+    rows = _selected_sources(doc, 3, 4)
+    who, prop = ({row["实体"]: row for row in rows}[k] for k in ("人物：旅客", "道具：crate"))
+    assert len(rows) == 2
+    assert who == {
+        "实体": "人物：旅客", "占用位置": "skiff/bow", "首次显式在场": "1/ff",
+        "最后显式确认": "2/ff", "仅继承始于": "2/lf", "未核实离场始于": "3/ff",
+        "未核实离场帧": ["3/ff"], "继承待核帧": ["3/lf", "4/ff"],
+    }
+    assert prop == {
+        "实体": "道具：crate", "占用位置": "skiff/bow", "首次显式放置": "1/lf",
+        "最后显式确认": "2/lf", "仅继承始于": "3/ff", "继承待核帧": ["3/ff,lf", "4/ff"],
+    }
+
+
+def test_sources_follow_explicit_predecessor_and_do_not_cross_resets():
+    actor = person("旅客")
+    reset = shot(2, [actor], [actor])
+    reset["spatial_continuity"] = {"mode": "reset", "basis": "下一场"}
+    new_scene = shot(4, full=True)
+    new_scene["spatial_continuity"] = {"mode": "reset", "basis": "移至另一场景"}
+    doc = script(shot(1, [actor], [actor]), reset, shot(3, prev=1, full=True), new_scene)
+    rows = _selected_sources(doc, 3, 4)
+    assert len(rows) == 1
+    assert rows[0]["首次显式在场"] == "1/ff"
+    assert rows[0]["最后显式确认"] == "1/lf"
+    assert rows[0]["继承待核帧"] == ["3/ff"]
+
+    # Dropping the explicit edge preserves the diagnostic, not a source citation.
+    doc["shots"][2].pop("spatial_continuity")
+    assert _selected_sources(doc, 3)[0]["最后显式确认"] == "无可证实的显式来源"
+
+
+def test_sources_do_not_borrow_an_explicit_predecessor_from_another_timeline():
+    actor = person("旅客")
+    flashback = shot(2, [actor], [actor])
+    flashback["spatial_continuity"] = {"mode": "reset", "basis": "闪回"}
+    current = shot(4, [actor], [actor])
+    current["spatial_continuity"] = {"mode": "reset", "basis": "回到现在"}
+    doc = script(shot(1, [actor], [actor]), flashback, shot(3, prev=1, full=True),
+                 current, shot(5, prev=2, full=True), shot(6, prev=4, full=True))
+    rows = _selected_sources(doc, 3, 5, 6)
+    assert len(rows) == 1
+    assert rows[0]["首次显式在场"] == "4/ff"
+    assert rows[0]["继承待核帧"] == ["6/ff"]
+
+
+def test_sources_restart_after_verified_departure_and_new_placement():
+    actor = person("旅客")
+    absent = person("旅客", view="departed")
+    prop = {"id": "crate", "state": "placed", "space_id": "skiff", "region_id": "bow"}
+    leave = shot(2, [absent], [absent], prev=1, props=[{"id": "crate", "state": "held", "holder": "旅客"}])
+    leave["spatial_transitions"] = [
+        {"name": "旅客", "start": "prev", "end": "ff", "from": "skiff:bow",
+         "to": "absent", "event": "登岸"},
+    ]
+    doc = script(shot(1, [actor], [actor], props=[prop]), leave,
+                 shot(3, [actor], [actor], prev=2, props=[prop]), shot(4, prev=3, full=True))
+    rows = {row["实体"]: row for row in _selected_sources(doc, 2, 4)}
+    assert rows["人物：旅客"]["首次显式在场"] == "3/ff"
+    assert "未核实离场始于" not in rows["人物：旅客"]
+    assert rows["道具：crate"]["首次显式放置"] == "3/lf"

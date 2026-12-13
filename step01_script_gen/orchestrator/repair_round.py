@@ -150,6 +150,7 @@ def _repair_shot_warnings(
     if not isinstance(script, dict):
         return script
     from shared.quality_gate import compute_script_revision
+    from step01_script_gen.constraints.world_state import WORLD_SOURCE_CODES, summarize_world_state_sources
     from step01_script_gen.repair_fields import _target_id_of
 
     rounds = max(1, int(max_rounds))
@@ -395,6 +396,17 @@ def _repair_shot_warnings(
         if world_state := _mrp.build_world_state_context(script, picked):
             fallback_prompt += "\n\n## 跨镜状态账本（只读）\n" + json.dumps(
                 world_state, ensure_ascii=False, separators=(",", ":"))
+
+        source_records = [
+            rec for rec in records if isinstance(rec, dict)
+            and rec.get("code") in WORLD_SOURCE_CODES and rec.get("severity") == "hard"
+            and _target_id_of(rec.get("shot_id")) in picked
+        ]
+        if source_records and (sources := summarize_world_state_sources(script, source_records)):
+            source_block = "\n\n## 状态来源（只读，不扩大写权）\n" + json.dumps(
+                sources, ensure_ascii=False, separators=(",", ":"))
+            input_turn += source_block
+            fallback_prompt += source_block
 
         try:
             from _text_gen.deepseek_schema import REPAIR_SHOT_REPLACEMENT_SCHEMA
