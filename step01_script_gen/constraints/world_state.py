@@ -42,6 +42,8 @@ frame_assets 的 ff/lf/kfs 分别登记各帧实拍到的空间实例 id，空�
 **每条 frame_layouts 人物都须填 presence：可见 on_screen=true 时写 present 并填本帧 support；
 仍在场但裁切/遮挡写 present + on_screen=false + visibility_reason，确实离开才写 absent。
 coverage 只认 full/partial/unknown；远景 wide 属于景别，不是覆盖类型。不把前镜/中间帧的人塞进画外。
+coverage 为 "full" 或 "partial" 时必须同时填写已登记的 space_id；
+画面不对应任何已登记空间实例或无法确定取景覆盖时，coverage 一律写 "unknown"，不填 space_id。
 仍在可见范围的 placed 道具必须逐帧续记原 id、位置与状态，只有明确转移、遗失或出画才停止续记。
 仅写根级 spatial_contract 不算完成**：重复出现的载具在每个相关镜头都要有下列镜级字段，
 和 frame_layouts 并列，不写进 prompt 字符串。示例中镜 1 只明确载具入画，镜 2 以一个关键帧承接、尾帧放下物件。

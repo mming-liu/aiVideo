@@ -425,9 +425,16 @@ def test_prompt_world_state_example_is_an_executable_contract():
     from shared.spatial_contract import SPACE_KINDS, spatial_contract_findings
     from step01_script_gen.constraints.world_state import GENERATION_CONTRACT, replay_world_state
 
+    assert (
+        'coverage 为 "full" 或 "partial" 时必须同时填写已登记的 space_id；\n'
+        '画面不对应任何已登记空间实例或无法确定取景覆盖时，coverage 一律写 "unknown"，不填 space_id。'
+    ) in GENERATION_CONTRACT
     # Validate the exact JSON shown to the model, without supplementing any fields.
     doc, _ = json.JSONDecoder().raw_decode(GENERATION_CONTRACT.split("两镜空间示例：", 1)[1].lstrip())
-    _, shot = doc["shots"]
+    first, shot = doc["shots"]
+    assert first["frame_coverage"] == {
+        "ff": {"coverage": "unknown"}, "lf": {"coverage": "unknown"}, "kfs": [],
+    }
     space, = doc["spatial_contract"]["spaces"]
     region, = space["regions"]
     sid, rid = space["id"], region["id"]
@@ -446,7 +453,8 @@ def test_prompt_world_state_example_is_an_executable_contract():
         assert {"name", "on_screen", "position", "pose", "gaze_target", "props"} <= actor.keys()
         assert actor["presence"] == "present" and actor["on_screen"] is True
         assert actor["support"] == {"id": sid, "region_id": rid}
-        assert coverage["space_id"] == sid and coverage["included_regions"] == [rid]
+        assert coverage["coverage"] == "partial" and coverage["space_id"] == sid == "v1"
+        assert coverage["included_regions"] == [rid]
         assert assets == [sid]
         prop, = prop_states
         assert prop["id"] != sid
