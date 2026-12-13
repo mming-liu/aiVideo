@@ -59,11 +59,24 @@ def test_area_replay_keeps_occupancy_and_props_across_camera_cuts():
     ]
 
 
-def test_compatibility_gate_detects_tampered_visible_placed_record():
-    # This test tampers only with derived legacy JSON, not the source event list.
+def test_compatibility_gate_allows_static_placed_record_to_be_inherited():
     script = compile_slice(_fixture("area"))
+    baseline = replay_world_state(script)
     frame = script["shots"][2]["frame_prop_states"]["ff"]
     frame.remove(_by_id(frame, "tray"))
+
+    world = replay_world_state(script)
+    assert not world["findings"]
+    assert world["shots"] == baseline["shots"]
+    tray = world["shots"]["3"]["ff"]["props"]["tray"]
+    assert (tray["state"], tray["space_id"], tray["region_id"]) == ("placed", "hall", "bench")
+
+
+def test_compatibility_gate_detects_missing_visible_placed_slot():
+    # Removing the required array is not equivalent to omitting a redundant row.
+    script = compile_slice(_fixture("area"))
+    del script["shots"][2]["frame_prop_states"]["ff"]
+
     observed = [(r["code"], r["shot_id"], r["frame_id"], r["entity_id"])
                 for r in replay_world_state(script)["findings"]]
     assert observed == [("world_placed_prop_missing", 3, "ff", "tray")]
