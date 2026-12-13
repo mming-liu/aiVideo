@@ -111,6 +111,8 @@ def gen_spy_script(novel_text: str, bank=None, objects_bank=None,
     # v6.23：大纲两阶段（ShortVideoDirector director-outline 吸收）——大纲作分镜
     # 锚点，保证冲突/高潮分布。
     # v6.132（用户 2026-09-25）：构造失败**不再降级为「无锚点继续生成」**——见下方 except。
+    # 提示剖面随实际模型解析；压缩剖面的锚点要保留原来的选行。
+    _main_builder, _system = _mrt.resolve_model_prompt_profile(model)
     outline_anchor = ""
     prop_anchor_block = ""
     contract_block = ""
@@ -122,12 +124,14 @@ def gen_spy_script(novel_text: str, bank=None, objects_bank=None,
         # 已并发调用过，所以不是"任何模型调用之前"）。
         try:
             from step01_script_gen.outline import _render_outline_anchor, _validate_outline
+            from step01_script_gen.prompts import outline_dedup_contract
             validated = _validate_outline(outline, novel_text)
             # v6.132（用户 2026-09-25）：**生成执行契约**（不压缩）——本集选用的全部台词 +
             # 必保留事实 + 事件顺序。200 字大纲摘要（doubao/agent_plan 剖面）只能装摘要，
             # 选材必须走这一块；四个完整稿生成入口共用。
             contract_block = _mrt.render_execution_contract(outline)
-            outline_anchor = _render_outline_anchor(validated, contract_block)
+            outline_anchor = _render_outline_anchor(
+                validated, outline_dedup_contract(contract_block, _main_builder))
             # v6.128（用户 2026-09-25 决定）：道具候选短提示**默认不再注入**。
             # 两次诊断生成都没过验收（提前释放且布局不跟随 / 连释放都不写），提示词
             # 路线暂停；离线代码与取证保留，`STEP01_PROP_ANCHOR_BLOCK=1` 可复测。
@@ -151,10 +155,6 @@ def gen_spy_script(novel_text: str, bank=None, objects_bank=None,
             raise PlanInfeasibleError(
                 "计划锚点／执行契约构造失败 ⇒ 不生成（否则稿件不受选材约束）：%s" % e
             ) from e
-    # v6.68: prompt/system 跟着实际模型走——deepseek-v4-flash → deepseek 剖面；
-    # doubao → doubao 剖面。两者都保留完整 novel，由 PROMPT_MAX_CHARS 统一控上限。
-    # 此前 agent_plan 下所有模型共用 doubao prompt，是候选结构性零高潮的根因。
-    _main_builder, _system = _mrt.resolve_model_prompt_profile(model)
     prompt = _mrt.append_execution_contract(
         _main_builder(novel_text, bank, objects_bank, outline_anchor,
                       prop_anchor_block=prop_anchor_block),

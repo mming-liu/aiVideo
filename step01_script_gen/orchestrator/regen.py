@@ -431,11 +431,13 @@ def _build_gap_regen_prompt(novel_text: str, bank, objects_bank, outline, contra
     _gap_builder, _gap_system = _mrt.resolve_model_prompt_profile(None)
     # v6.116（审核）：GAP 重生同样复用大纲锚点
     from step01_script_gen.outline import outline_to_anchor as _o2a
+    from step01_script_gen.prompts import outline_dedup_contract
+    _anchor_contract = outline_dedup_contract(contract, _gap_builder)
     # v6.128：道具候选短提示默认关闭（用户 2026-09-25 决定）
     from step01_script_gen.prop_state_anchor import prop_anchor_block_for as _pabf
     prompt = _gap_builder(
         novel_text, bank, objects_bank,
-        _o2a(outline, novel_text, execution_contract=contract),
+        _o2a(outline, novel_text, execution_contract=_anchor_contract),
         prop_anchor_block=_pabf(outline))
     prompt = prompt + gap_context
     return _mrt.append_execution_contract(prompt, contract), _gap_system

@@ -541,9 +541,9 @@ def test_all_four_full_draft_entries_carry_the_execution_contract():
     assert "_build_gap_regen_prompt(" in _main, "GAP 重生必须走统一组装（契约在末尾）"
     assert _main.count("contract_block=_contract") == 2, (
         "超限收敛 / 结构收敛两处都要带契约块")
-    assert _main.count("_o2a(pre_extracted_outline, novel_text, execution_contract=_contract)") == 2, (
+    assert _main.count("_o2a(pre_extracted_outline, novel_text, execution_contract=_regen_anchor_contract)") == 2, (
         "结构收敛 / 超限收敛两处锚点渲染都要带**核验过**的原文")
-    assert "_o2a(outline, novel_text, execution_contract=contract)" in step01_getsource(m._build_gap_regen_prompt), (
+    assert "_o2a(outline, novel_text, execution_contract=_anchor_contract)" in step01_getsource(m._build_gap_regen_prompt), (
         "GAP 那处的锚点渲染同样要带核验过的原文")
 
 

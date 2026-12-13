@@ -778,6 +778,10 @@ def main() -> int:
                     f"  [接力] 修复轮改用 {_repair_model}（产出模型 {_producer_model} 的互补模型）"
                 )
 
+        from step01_script_gen.prompts import outline_dedup_contract
+        _regen_anchor_contract = outline_dedup_contract(
+            _contract, _mrt.resolve_model_prompt_profile(_repair_model)[0])
+
         # v6.7: 镜头数严重超限时收敛重生成（独立于 gap_analysis，默认开启）
         # v6.70.3: 超总预算 → 跳过可选修复轮（失败即保留原版语义，跳过无数据风险）
         # M04：额外动作启动**之前**为最终审计预留完整时间（不是等到审计开始时
@@ -793,7 +797,7 @@ def main() -> int:
                 bank=character_bank, objects_bank=scene_objects_bank,
                 model=_repair_model,
                 # v6.131：与 GAP 重生/结构收敛同源——带上大纲锚点（含核验过的选用台词）
-                outline_anchor=_o2a(pre_extracted_outline, novel_text, execution_contract=_contract),
+                outline_anchor=_o2a(pre_extracted_outline, novel_text, execution_contract=_regen_anchor_contract),
                 contract_block=_contract,
                 # 2026-09-30 复核第 5 轮 P1-1：**本请求的权威计划**显式交给采纳入口
                 # （不能让它去基线里翻 `chapter_outline`——候选阶段它还没写入）
@@ -826,7 +830,7 @@ def main() -> int:
                 script, novel_text,
                 bank=character_bank, objects_bank=scene_objects_bank,
                 model=_repair_model,
-                outline_anchor=_o2a(pre_extracted_outline, novel_text, execution_contract=_contract),
+                outline_anchor=_o2a(pre_extracted_outline, novel_text, execution_contract=_regen_anchor_contract),
                 prop_anchor_block=_pabf(pre_extracted_outline),
                 contract_block=_contract,
                 plan=pre_extracted_outline,      # 同上（复核第 5 轮 P1-1）

@@ -1229,6 +1229,11 @@ MODEL_PROMPT_PROFILES = [
 ]
 
 
+def outline_dedup_contract(contract: str, prompt_builder) -> str:
+    """只让完整剖面预先去重，保留压缩剖面原有的逐行选择。"""
+    return contract if prompt_builder is build_prompt else ""
+
+
 def resolve_model_prompt_profile(model: str | None = None):
     """按实际模型解析 (main_builder, system_prompt)，prompt 跟着模型走.
 
