@@ -299,7 +299,7 @@ def _gaze_issue() -> Issue:
     return Issue(code="model_audit_gaze_state_conflict", severity="visual_risk",
                  message="视线状态矛盾", shot_id="4", frame_id="ff", entity_id="",
                  field_path="frame_layouts", evidence="ff 与 lf 视线冲突",
-                 repair_targets=[{"shot_id": "4", "field_path": "frame_layouts"}])
+                 repair_targets=[{"shot_id": "4", "field_path": "frame_layouts"}], repairable=True)
 
 
 def _length_mismatch_replacement(index: int) -> dict:

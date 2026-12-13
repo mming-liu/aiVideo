@@ -954,8 +954,8 @@ def _parse_issues(text: str) -> list[dict]:
 def _normalize_repair_targets(item: dict) -> "list | None":
     """把一条 issue 的 `repair_targets` 规整成 `[{"shot_id": str, "field_path": str}]`.
 
-    **三态必须保住**（v6.119 审核）：字段**缺** → `None`（旧条目，走兼容路径）；
-    字段在但为空/null/非数组 → `[]`（**显式**「无修复目标」→ 不授权）。
+    **三态必须保住**（v6.119 审核）：字段**缺 / null** → `None`（未声明，可补全）；
+    显式空列表 → `[]`（「无修复目标」→ 不授权）；非法形状同样 fail-closed。
     把两者都归一成 `[]`，会让「模型明确说不修」被当成「旧条目没提供」而回退到定位
     字段推导——正是这次要修掉的那类静默降级。
 
@@ -969,9 +969,9 @@ def _normalize_repair_targets(item: dict) -> "list | None":
     「任一成员无效则整条零授权」这条边界因此**可绕**。
     现在：**先整组看一遍，有一个坏成员就整条返回 `[]`**（显式零授权；三态不变）。
     """
-    if "repair_targets" not in (item or {}):
-        return None
     raw = (item or {}).get("repair_targets")
+    if raw is None:
+        return None
     if not isinstance(raw, list):
         return []
     out: list = []
@@ -1770,7 +1770,7 @@ def run_same_model_audit_with_status(
             field_path=str(d.get("field_path") or ""),
             evidence=str(d.get("evidence") or ""),
             repair_targets=_rt,
-            repairable=True,
+            repairable=_rt != [],
             closure_condition=(normalize_director_closure(d.get("closure_condition"))
                                if _uses_director_audit(script) else ""),
         ))

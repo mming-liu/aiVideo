@@ -85,7 +85,7 @@ def test_budget_group_is_whole_and_unsent_is_not_a_failure(monkeypatch):
     monkeypatch.setattr(rr._msc, "_collect_repair_warnings", lambda s, *_: _collect_by_tags(s))
     issue = Issue("PROP_CONTINUITY", "visual_risk", "Two endpoints must agree.", shot_id=2,
                   repair_targets=[{"shot_id": str(i), "field_path": "prompt"} for i in (2, 3)],
-                  related_shot_ids=["1"])
+                  related_shot_ids=["1"], repairable=True)
     monkeypatch.setattr(rt, "_REPAIR_MAX_REQUEST_BYTES", 25)
     monkeypatch.setattr(rt, "_REPAIR_FIXED_OVERHEAD_BYTES", 0)
     monkeypatch.setattr(rt, "_estimate_repair_target_bytes", lambda *_: 10)

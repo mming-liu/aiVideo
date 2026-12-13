@@ -198,7 +198,7 @@ def _repair_shot_warnings(
             i.to_dict() if hasattr(i, "to_dict") else i for i in raw_issues
         ]
         per_shot_dict["audit_issues"] = [
-            _mrt.Issue.from_dict(i) if isinstance(i, dict) else i
+            _msc._issue_from_record({"repairable": True, **i}) if isinstance(i, dict) else i
             for i in (audit_issues or ())
         ]
 
@@ -224,25 +224,30 @@ def _repair_shot_warnings(
         blocking_audit: list = []
         for ai in per_shot_dict["audit_issues"]:
             sev = str(getattr(ai, "severity", "") or "").strip()
+            is_blocking = sev in ("hard", "visual_risk", "blocking")
+            targets = getattr(ai, "repair_targets", None)
+            if is_blocking and (getattr(ai, "repairable", None) is False or targets == []):
+                # 提交层保留阻断；观察落点不能触发分镜修复，也不混入同镜反馈。
+                continue
             primary_tid = _target_id_of(getattr(ai, "shot_id", ""))
             member_tids = []
             if primary_tid in shots_by_id:
                 member_tids.append(primary_tid)
-            for rt in (getattr(ai, "repair_targets", None) or ()):
+            for rt in targets or ():
                 if isinstance(rt, dict):
                     mtid = _target_id_of(rt.get("shot_id"))
                     if mtid in shots_by_id and mtid not in member_tids:
                         member_tids.append(mtid)
             if not member_tids:
                 continue
-            if sev in ("hard", "visual_risk", "blocking"):
+            if is_blocking:
                 blocking_audit.append(ai)
                 for tid in member_tids:
                     if tid not in partial_accepted_targets:
                         pool.setdefault(tid, None)
                         targets = tuple(sorted(
                             (_target_id_of(t.get("shot_id")), str(t.get("field_path") or ""))
-                            for t in (getattr(ai, "repair_targets", None) or ()) if isinstance(t, dict)
+                            for t in targets or () if isinstance(t, dict)
                         ))
                         model_keys.setdefault(tid, set()).add(
                             (_mrc._audit_issue_identity(ai), getattr(ai, "field_path", ""), targets))

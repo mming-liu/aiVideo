@@ -27,6 +27,7 @@ def _group_issue(targets=None, *, located: str = "4") -> Issue:
         field_path="ff_desc",
         evidence="shot3 lf_desc与shot4 ff_desc状态矛盾",
         repair_targets=[{"shot_id": s, "field_path": f} for s, f in pairs],
+        repairable=True,
     )
 
 

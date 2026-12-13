@@ -28,17 +28,22 @@ def _audit_blocking_records(payload: "dict | None") -> list:
 
 
 def _audit_issue_allowed_fields(issue: dict) -> list[str]:
-    """审计条目声明的可执行目标字段（field_path + repair_targets 的并集）."""
-    out: list[str] = []
-    fp = str(issue.get("field_path") or "").strip()
-    if fp:
-        out.append(fp)
-    for target in issue.get("repair_targets") or []:
-        if isinstance(target, dict):
-            path = str(target.get("field_path") or "").strip()
-            if path:
-                out.append(path)
-    return out
+    """已声明的目标优先；只有未声明目标时，才用旧条目的 field_path。"""
+    targets = issue.get("repair_targets")
+    if targets is None:
+        path = str(issue.get("field_path") or "").strip()
+        return [path] if path else []
+    if not isinstance(targets, list):
+        return []
+    return [path for target in targets
+            if isinstance(target, dict) and (path := str(target.get("field_path") or "").strip())]
+
+
+def _is_planning_audit_blocker(issue: dict) -> bool:
+    """冻结规划缺失，无已声明的分镜修改；不能靠窄验修静默核销。"""
+    return (issue.get("repair_targets") == []
+            and str(issue.get("severity") or "").strip() in ("hard", "visual_risk", "blocking")
+            and _bare_audit_code(issue.get("code")) == "FACT_MISSING")
 
 
 def _shot_semantic_digest(shot: dict) -> str:
@@ -125,6 +130,8 @@ def _downgrade_out_of_delta_audit_issues(audit, active_scope, *,
         if not isinstance(issue, dict):
             continue
         if str(issue.get("severity") or "").strip() not in ("hard", "visual_risk", "blocking"):
+            continue
+        if _is_planning_audit_blocker(issue):
             continue
         ids = {str(t.get("shot_id") or "").strip()
                for t in (issue.get("repair_targets") or []) if isinstance(t, dict)}
@@ -367,7 +374,7 @@ def _downgrade_locked_only_audit_issues(audit: "dict | None", *,
     前置台词完整性门与事件履约契约门已通过时，`narration_segment` / `subtitle`
     等轮级锁定字段不可能再被修复轮修改。若审计仍把它列为 blocking 且没有任何可执行画面/结构字段，
     保留 blocking 会形成「改则破前置门、不改则 0 轮修复必 BLOCK」的死锁。
-    此处只降级这类**零可执行目标**条目；仍有可执行字段的条目原样保留 blocking。
+    仅降级**确实要求修改**锁定字段的条目；显式空列表的定位不是修改要求。
     """
     if not contracts_ok or not isinstance(audit, dict):
         return 0
@@ -377,7 +384,14 @@ def _downgrade_locked_only_audit_issues(audit: "dict | None", *,
             continue
         if str(issue.get("severity") or "").strip() not in ("hard", "visual_risk", "blocking"):
             continue
-        fields = [f for f in _audit_issue_allowed_fields(issue) if f]
+        if issue.get("repair_targets") == []:
+            issue["repairable"] = False
+            if _is_planning_audit_blocker(issue):
+                _mrt._logger.warn(
+                    "[COMMIT] 审计项 %s@shot%s 保留 blocking：需回规划层，未授权分镜修复"
+                    % (issue.get("code"), issue.get("shot_id")))
+            continue
+        fields = _audit_issue_allowed_fields(issue)
         executable = [f for f in fields if f.split(".", 1)[0] not in _LOCKED_CONTRACT_FIELDS]
         locked = [f for f in fields if f.split(".", 1)[0] in _LOCKED_CONTRACT_FIELDS]
         if locked and not executable:
@@ -489,7 +503,7 @@ def _audit_payload_to_issues(payload: "dict | None") -> list:
                 # Splitting a multi-shot or malformed declaration cannot
                 # turn it into valid single-shot closure authority.
                 repair_targets=_chunk,
-                repairable=True,
+                repairable=rec.get("repairable") is not False and _chunk != [],
                 closure_condition=_closure if len(_chunks) == 1 and isinstance(_related, list) else "",
             ))
     if _split_n:
@@ -1184,6 +1198,15 @@ def _merge_delta_issues(prev_issues: list, new_issues: list,
     dropped_dup = 0
     for issue in prev_issues or []:
         if not isinstance(issue, dict):
+            continue
+        if _is_planning_audit_blocker(issue):
+            # 窄验修只改分镜，不重选冻结规划。同镜的合法补丁或模型沉默不能核销它。
+            if not any(_is_planning_audit_blocker(new)
+                       and _dedupe_issue_key(new) == _dedupe_issue_key(issue)
+                       for new in accepted_new):
+                carried.append(issue)
+            else:
+                dropped_dup += 1
             continue
         ids = _all_issue_shot_ids(issue)
         if not ids:
