@@ -420,3 +420,54 @@ def test_main_gap_report_passes_current_source_without_reader(monkeypatch, tmp_p
     assert report["meta"]["shot_count"] == len(first["shots"])
     assert report["summary"]["arc_valid"]
     assert not (tmp_path / "script_result.partial.json").exists()
+
+def test_prompt_world_state_example_is_an_executable_contract():
+    from shared.spatial_contract import SPACE_KINDS, spatial_contract_findings
+    from step01_script_gen.constraints.world_state import GENERATION_CONTRACT, replay_world_state
+
+    # Validate the exact JSON shown to the model, without supplementing any fields.
+    doc, _ = json.JSONDecoder().raw_decode(GENERATION_CONTRACT.split("两镜空间示例：", 1)[1].lstrip())
+    _, shot = doc["shots"]
+    space, = doc["spatial_contract"]["spaces"]
+    region, = space["regions"]
+    sid, rid = space["id"], region["id"]
+    assert space["kind"] == "vehicle"
+    assert " | ".join(json.dumps(kind) for kind in SPACE_KINDS) in GENERATION_CONTRACT
+    assert len(shot["keyframes"]) == len(shot["frame_layouts"]["kfs"]) == 1
+    for layout, coverage, assets, prop_states in (
+        (shot["frame_layouts"]["ff"], shot["frame_coverage"]["ff"],
+         shot["frame_assets"]["ff"], shot["frame_prop_states"]["ff"]),
+        (shot["frame_layouts"]["kfs"][0], shot["frame_coverage"]["kfs"][0],
+         shot["frame_assets"]["kfs"][0], shot["frame_prop_states"]["kfs"][0]),
+        (shot["frame_layouts"]["lf"], shot["frame_coverage"]["lf"],
+         shot["frame_assets"]["lf"], shot["frame_prop_states"]["lf"]),
+    ):
+        actor, = layout
+        assert {"name", "on_screen", "position", "pose", "gaze_target", "props"} <= actor.keys()
+        assert actor["presence"] == "present" and actor["on_screen"] is True
+        assert actor["support"] == {"id": sid, "region_id": rid}
+        assert coverage["space_id"] == sid and coverage["included_regions"] == [rid]
+        assert assets == [sid]
+        prop, = prop_states
+        assert prop["id"] != sid
+        assert (prop["space_id"], prop["region_id"]) == (sid, rid)
+
+    assert spatial_contract_findings(doc) == []
+    assert requires_generated_world_state(doc)
+    assert generated_world_state_findings(doc) == []
+    assert replay_world_state(doc)["findings"] == []
+
+
+def test_full_generation_prompt_has_one_world_state_contract_and_no_stale_support_example():
+    from step01_script_gen.constraints.world_state import GENERATION_CONTRACT
+    from step01_script_gen.orchestrator import runtime
+    from step01_script_gen.prompts import append_execution_contract
+
+    builder, system = runtime.resolve_model_prompt_profile("deepseek-v4.1-flash")
+    assert builder.__name__ == "build_prompt"
+    rendered = append_execution_contract(builder("甲查看设备。"), "")
+    assert rendered.count(GENERATION_CONTRACT) == 1
+    assert (system + "\n" + rendered).count("【跨镜空间与持久状态】") == 1
+    assert "boat_demo_1" not in rendered
+    assert "6 字段全必填" in system
+    assert "presence" in system and "support" in system

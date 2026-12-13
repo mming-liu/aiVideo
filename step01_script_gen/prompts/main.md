@@ -99,7 +99,7 @@
 - ✅ 正例：kf2 散文"酒盏倾倒在案上"→ props=`[]`（长杖不在手中）
 
 ## 输出 JSON 骨架
-请严格输出一个 JSON 对象，不要包含任何 Markdown 标记（如 ```json），结构如下：
+请严格输出一个 JSON 对象，不要包含任何 Markdown 标记（如 ```json）。下方是基础骨架，空间字段按文末「跨镜空间与持久状态」示例补齐：
 
 ```json
 {{
@@ -134,9 +134,9 @@
       "duration_sec": 6.0,
       "variation_type": "small|medium|large",
       "frame_layouts": {{
-        "ff":  [{{"name": "角色甲", "on_screen": true, "position": "画中", "pose": "盘坐", "gaze_target": "无", "props": ["酒壶"], "support": {{"id": "boat_demo_1", "kind": "敞口木船", "surface": "前舱木甲板内侧"}}, "states": ["盘坐", "衣衫整洁"]}}],
-        "lf":  [{{"name": "角色甲", "on_screen": true, "position": "画中", "pose": "仰卧", "gaze_target": "无", "props": [], "support": {{"id": "boat_demo_1", "kind": "敞口木船", "surface": "前舱木甲板内侧"}}, "states": ["仰卧"]}}],
-        "kfs": [[{{"name": "角色甲", "on_screen": true, "position": "画中", "pose": "盘坐", "gaze_target": "无", "props": [], "support": {{"id": "boat_demo_1", "kind": "敞口木船", "surface": "前舱木甲板内侧"}}, "states": ["盘坐"]}}]]
+        "ff":  [{{"name": "角色甲", "on_screen": true, "position": "画中", "pose": "盘坐", "gaze_target": "无", "props": ["物件甲"], "states": ["盘坐", "衣衫整洁"]}}],
+        "lf":  [{{"name": "角色甲", "on_screen": true, "position": "画中", "pose": "仰卧", "gaze_target": "无", "props": [], "states": ["仰卧"]}}],
+        "kfs": [[{{"name": "角色甲", "on_screen": true, "position": "画中", "pose": "盘坐", "gaze_target": "无", "props": [], "states": ["盘坐"]}}]]
       }},
       "keyframes": [
         {{"desc": "静态构图定格，**自描述本帧完整画面**（含本镜全部角色姿态 + 关键武器/道具位置 + 伤处状态；独立生图，模型看不到 ff/lf，禁写「不重复本镜 ff_desc」「前一刻画面定格」等占位措辞）", "stage": "pre|approach|climax|react|exit|after", "t_sec": 1.5}}
