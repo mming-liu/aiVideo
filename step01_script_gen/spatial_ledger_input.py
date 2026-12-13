@@ -90,23 +90,26 @@ def decode_input(encoded: dict) -> dict:
     return payload
 
 
-_SYSTEM_PROMPT = """只编制已有分镜的空间台账；不重写分镜、布局、根登记、镜号、关键帧、时间或声音。
-source_revision 原样回填。输入布局 ff/lf/kfs 各帧的人物行用整数引用 layout_rows（从0开始）；
-表项为[十六进制列位图,按列升序的值,可选原列序]，第i位对应 layout_columns[i]。未置位是缺键，null是显式值。非整数单元素数组保留了不规范原值。
-只返回JSON对象，顶层恰为 source_revision、shots、layout_fills、unresolved。
-shots 每镜恰为 shot_id、frame_rows、frame_refs、spatial_continuity、spatial_transitions。
-shot_id 使用原镜号；frame_rows 每行恰为 coverage、assets、props，值使用原生逐帧台账格式；
-frame_refs 必须精确包含 ff、按实际关键帧顺序的 kf0/kf1…、lf，值为零基 frame_rows 索引；仅完整事实逐字段相同的帧可以复用同一行，不得用空数组或 unknown 遮掉可见证据。
-coverage 为 full/partial 时引用已登记空间；不确定用 unknown、不填 space_id。保留已有台账，不得替换；镜未声明承接时可返回 null，不能用 null 清除已存在的承接。
-离场仅用已有动作和可核实状态；不能从画外、缺席或缺行推断离场，不编造承接、状态变化、恢复或根登记。
-layout_fills 只补缺键，条目恰为 shot_id、frame_id、name、field、value、evidence；
-field 仅 support 或 visibility_reason；evidence 必须是同镜对应帧描述（ff_desc、lf_desc、关键帧 desc/description）或 motion_desc 中的原文子串；同名歧义不能作为证据。
-新增离场/转移事件引用终止帧描述或同镜动作原句；新增 reset 必须引用同镜明确的时间切换原句。补空间支撑的引用须同时指明角色与已登记位置；道具仅用唯一登记 ID，不用别名猜测。证据不足用 unresolved，不猜测或隐藏问题；条目恰为 shot_id、frame_id（镜级时为 null）、code、evidence。"""
+_SYSTEM_PROMPT = """只补全已有分镜的空间台账。人物身份、画面、台词/旁白、时间、镜号、关键帧和根登记均只读。
+输入 frame_layouts 的整数是零基 layout_rows 行号；行格式为[十六进制列位图,按列升序的值,可选原列序]。位图第i位对应 layout_columns[i]；未置位是缺键，null 是显式值。非整数单元素数组保留异常原值。
+只返回一个裸 JSON 对象。原样回填输入的 source_revision，不抄示例的 revision 或 ID。shots 必须覆盖输入的全部镜号，每镜键与示例相同；不得改动已存在的台账记录。
+七条禁止项：
+1. coverage 禁止用裸字符串。full/partial 必须是带 coverage 与已登记 space_id 的对象；unknown 仅填 {"coverage":"unknown"}，不能遮掉已知画面。
+2. assets 禁止填人物名、道具名或空间名称；仅填已登记空间 ID，确无才填 []。
+3. props 禁止填字符串或别名；逐物填对象，必须有唯一登记 id 和 state（held/placed/lost/altered），有据才填写持有人、位置和变化事件。
+4. 禁止用空间位置替代 spatial_continuity。未声明承接填 null；连续用 {"mode":"continuous","prev_shot":1} 这样的对象，必须填写真实前序镜号，不能猜测。新 reset 必须有同镜时间切换原句作 basis；不得覆盖已有承接。
+5. 禁止缺帧槽、越界引用或留下未引用的 frame_rows。frame_refs 要覆盖 ff、实际出现的每个 kf0/kf1…、lf，零基索引；仅全行事实相同才可复用。
+6. spatial_transitions 禁止 null，确无才填 []；有转移须填 name/from/to/start/end/event 六键。event 引用终止帧或同镜动作原句。禁止由画外或缺席推断离场。
+7. layout_fills 禁止 null、占位、覆盖已有值或改其他字段。仅补唯一既有角色行缺失的 support/visibility_reason，引用该帧或同镜动作原句并指明角色；补支撑还须指明登记空间/区域。证据不足只列入 unresolved，引用原画面依据；其 frame_id 镜级时可为 null。
+两镜完整输出示例（s/r/p 是匿名空间/区域/道具 ID；围栏只用于展示，实际答卷不要围栏）：
+```json
+{"source_revision":"2b4fbeff0ef38539ab61b0fe66aea6f65d1ed38dba9056b6932700987e25f002","shots":[{"shot_id":1,"frame_rows":[{"coverage":{"coverage":"full","space_id":"s"},"assets":["s"],"props":[{"id":"p","state":"placed","space_id":"s","region_id":"r"}]}],"frame_refs":{"ff":0,"kf0":0,"lf":0},"spatial_continuity":null,"spatial_transitions":[]},{"shot_id":2,"frame_rows":[{"coverage":{"coverage":"partial","space_id":"s","included_regions":["r"]},"assets":["s"],"props":[]}],"frame_refs":{"ff":0,"lf":0},"spatial_continuity":{"mode":"continuous","prev_shot":1},"spatial_transitions":[{"name":"甲","from":"s:r","to":"absent","start":"ff","end":"lf","event":"甲离台"}]}],"layout_fills":[{"shot_id":1,"frame_id":"ff","name":"甲","field":"support","value":{"id":"s","region_id":"r"},"evidence":"甲站台边"}],"unresolved":[{"shot_id":2,"frame_id":"lf","code":"bg_view","evidence":"远处不清"}]}
+```"""
 
 
 def build_request(script: dict) -> TextGenerationRequest:
     """Only construct the request; never resolve a provider or send."""
     return TextGenerationRequest(
-        system_prompt=_SYSTEM_PROMPT, user_prompt=_json(encode_input(script)), max_tokens=8192,
+        system_prompt=_SYSTEM_PROMPT, user_prompt=_json(encode_input(script)), max_tokens=24576,
         json_schema={"name": "spatial_ledger", "schema": {"type": "object"}},
     )
