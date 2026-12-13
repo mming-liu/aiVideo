@@ -249,13 +249,20 @@ def test_gap_non_soft_warning_still_requires_full_regen():
         (False, False, 3, False, False, (False, False)),
         (False, True, 0, False, False, (False, True)),
         (False, True, 2, False, False, (False, True)),
-        (False, True, 3, False, True, (False, True)),
+        (False, True, 3, False, True, (True, False)),
+        (True, True, 3, False, True, (True, False)),
+        (False, True, 0, False, True, (False, True)),
+        (False, True, 2, False, True, (False, True)),
+        (False, True, 3, True, True, (False, True)),
+        (True, False, 3, False, True, (False, True)),
         (False, True, 3, True, False, (False, True)),
         (True, True, 3, False, False, (True, False)),
     ],
     ids=[
         "only-opening", "only-anchor", "opening-and-anchor", "zero-climax",
-        "insufficient-climax", "low-coverage", "silent-climax", "legal",
+        "insufficient-climax", "low-coverage", "low-coverage-with-opening",
+        "low-coverage-zero-climax", "low-coverage-insufficient-climax",
+        "low-coverage-silent-climax", "low-coverage-anchor", "silent-climax", "legal",
     ],
 )
 def test_gap_opening_composition_does_not_control_full_regen(
@@ -274,6 +281,9 @@ def test_gap_opening_composition_does_not_control_full_regen(
         )
         for i in range(1, 5)
     ]
+    # The keyword can be present in a keyframe but absent from the coverage search pool.
+    if low_coverage:
+        shots[3]["keyframes"] = [{"desc": "应急指示灯亮起", "t_sec": 1.0}]
     script = make_script(shots, characters=[{"identifier": subject}])
     script["meta"] = {"climax_keywords": [action]}
     validation = validate_script_gap(script, "")

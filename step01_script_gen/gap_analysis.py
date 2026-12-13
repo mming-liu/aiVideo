@@ -564,7 +564,7 @@ def validate_script_gap(script: dict, novel_text: str) -> dict:
                 else ""
             ),
         },
-        "overall_pass": status == "pass" and not has_messages and not low_coverage_shots,
+        "overall_pass": status == "pass" and not has_messages,
     }
 
 
