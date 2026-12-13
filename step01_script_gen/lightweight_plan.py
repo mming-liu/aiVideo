@@ -147,6 +147,9 @@ LIGHTWEIGHT_SCHEMA = {
 
 LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计划**（只做内容取舍，编号由代码生成）
 
+先按播放顺序从原文挑出观众必须知道的因果，再选能交代这些信息的画面或原话。
+能听见的回答、判断或指令要先选好原话，勿先把它写进节拍目的、最后才用别人的话凑载体。
+
 ## 要给出的内容
 1. `events`：本章主要事件，**按时间顺序**（建议 4–6 个：太少推进不足，太多会稀释节奏；
    按内容自然决定）。每个事件写 `summary`（一句话）和 `beats`
@@ -176,25 +179,16 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
    原因、转折、确认、指代所依赖的前文：前提已由前镜声音或明确画面交代的，可保留承接表达；
    前提未呈现时，另选可独立理解的原文片段，并重新核对时长预算。保留主体、否定、条件、因果
    及必保留事实；不得为独立而改写原文。
-3. `facts`：观众必须得到的关键事实（3–12 条）。每条：
-   - `claim`：一句话原子事实（必须为单条节拍或单句声音就能完整证明的原子事实；严禁把多个
-     并列动作或长跨度背景打包进同一条 `claim`；主体、对象、先后、因果写清楚）；
-   - `evidence`：**逐字**取自原文，必须直接证明该条 `claim`，不能只引用同场景的另一件事；
-     若一句声音只讲出前半件事，拆为两个独立事实并分别选承载节拍，不要把后半件事挂在这句上；
-     问句不是答句，通报不是随后下达的指令。逐条只读声明的 voice_text，确认能完整听出该事实。
-     不得用“画面”绕过选句：凡保留谁说了什么、回答了什么或具体的指令内容，须选能实际听到该内容的原文声音。
-     若必要事实只是可观察结果，才可用清晰的无声行为表达；此时把 claim 写成观众看得到的行为和结果，
-     不再声称某句未被选用的话已被说出。其他人物的问句、反应及泛化动作不能替代该内容；
-   - **收束核对**：原文支持且决定结局或下一段因果的信息（如关键判断、瞒报决定、指令及其落点），
-     要有独立的可见动作或可听声音，不能只留在事件摘要里。有证据交代谁/什么被移走即可，
-     不必增拍全部运输或准备过程。
-   - `event` / `beat`：由哪个事件的第几条节拍承载（都从 1 开始数）；
-   - `carrier`：`voice` = 由该节拍的声音说出来（该节拍必须有声音）；`visual` = 由该节拍的
-     画面演出来。`carrier="voice"` 的事实总数控制在 ≤ 8 条，其余用 `carrier="visual"`
-     （防止声音条数全部绑死超过上限）。**一致性**：`carrier="voice"` 的事实，其
-     event/beat 指向的节拍必须真的有声音；`carrier="visual"` 必须落在画面上可演的节拍。
-     每条事实给一个主 `carrier` 即可（只有确实由多个既有节拍共同承载时才用 `carriers`），
-     不得漏掉任何一条事实的承载。
+3. `facts`：观众必须得到的关键事实（3–12 条）。每条给一个原子事实 `claim`（主体、对象、
+   先后、因果清楚），和一段直接证明它的原文逐字 `evidence`；不要拿同场的别件事作依据。
+   - 从原文的因果反查覆盖：下一动作取决于哪条答复、判断、指令或可见结果？若结尾涉及转移，
+     交代清楚谁/什么被带走即可，不必拍全准备和途中。别把必要信息只留在事件摘要或节拍目的里。
+   - `voice`：只听所选 `voice_text` 就能听懂该事实，包括谁说、说了什么、否定或条件。问句
+     不是答句，通报不是下一条指令；一段话只覆盖前半件事，就分开选承载，不把后半件挂上去。
+   - `visual`：只看具体动作和可见结果便能理解该事实；不能把泛化反应当作具体答复或指令。
+   - 核对每条节拍的 `purpose` 与实选载体一致。给主承载的 `event` / `beat`（从 1 起）和
+     `carrier`（`voice` 对应有原话的节拍，`visual` 对应可拍动作）。只有多个既有节拍确实
+     共同证明才填 `carriers`，每条事实都须有承载；`carrier="voice"` 的事实总数控制在 ≤ 8 条。
 4. `climax`、`end_hook`、`emotional_arc`、`characters`（出场角色）、`omittable`（可省略的内容）。
 
 ## 总时长（硬约束，代码会逐句估时核算）
@@ -222,6 +216,12 @@ def _rec(code, path, reason) -> dict:
 
 def _s(value) -> str:
     return value.strip() if isinstance(value, str) else ""
+
+
+def _omittable_items(value) -> list[str]:
+    # 保留一整条可省略说明；JSON object 通道可能返回单个字符串。
+    items = [value] if isinstance(value, str) else value
+    return [text for item in items if (text := _s(item))] if isinstance(items, list) else []
 
 
 #: 句内（非句末）标点：`voice_text` 以这些结尾 = 半句截断，不是可选的声音。
@@ -430,7 +430,7 @@ def build_view(answer) -> dict:
         "emotional_arc": _s(answer.get("emotional_arc")),
         "end_hook": _s(answer.get("end_hook")),
         "key_scenes": list(_events),
-        "omittable": [_s(x) for x in (answer.get("omittable") or []) if _s(x)],
+        "omittable": _omittable_items(answer.get("omittable")),
     }
     if answer.get("source_splits"):
         _basis["source_splits"] = copy.deepcopy(answer["source_splits"])

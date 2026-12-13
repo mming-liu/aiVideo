@@ -130,8 +130,11 @@ def test_success_is_one_request_and_consumable(tmp_path):
     res = _gen(svc, tmp_path)
     assert res["executable"] is True, res["failure"]
     assert svc.schemas == ["lightweight_outline"]   # 无 delta、无计划层内容核验
-    assert "不能只引用同场景的另一件事" in svc.prompts[0]
-    assert "不能只留在事件摘要里" in svc.prompts[0]
+    prompt = svc.prompts[0]
+    assert prompt.index("从原文挑出观众必须知道的因果") < prompt.index("## 要给出的内容")
+    assert "不要拿同场的别件事作依据" in prompt
+    assert "别把必要信息只留在事件摘要或节拍目的里" in prompt
+    assert "问句" in prompt and "通报不是下一条指令" in prompt
     plan = res["plan"]
     assert "plan_verification" not in plan
     assert plan["lightweight_plan"]["content_verification"] == "not_run"
@@ -150,6 +153,23 @@ def test_success_is_one_request_and_consumable(tmp_path):
     svc2 = _Svc([])
     res2 = _gen(svc2, tmp_path)
     assert res2["executable"] and res2["source"] == "cache" and svc2.schemas == []
+
+
+@pytest.mark.parametrize(("raw", "expected"), [
+    ("  可略去等待  ", ["可略去等待"]),
+    ([" 等候片刻 ", "重复打量"], ["等候片刻", "重复打量"]),
+    ("  ", []),
+    (None, []),
+    ({"旧稿": "非列表元数据"}, []),
+])
+def test_omittable_normalization_preserves_the_rest_of_the_plan(raw, expected):
+    base = _gen(_Svc([_answer(omittable=expected)]))
+    svc = _Svc([_answer(omittable=raw)])
+    actual = _gen(svc)
+    assert base["executable"] and actual["executable"], actual["failure"]
+    assert svc.schemas == ["lightweight_outline"]
+    assert actual["plan"] == base["plan"]
+    assert actual["plan"]["omittable"] == expected
 
 
 def test_source_error_without_a_local_voice_fix_regenerates_outline():

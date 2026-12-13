@@ -257,10 +257,17 @@ def test_execution_contract_has_speech_section_and_order_rule(plan):
     assert "先…再…" in block
     assert "mouth_blocks" in block and "windows" in block
     assert "sync_requirement" in block and "none" in block
-    # 逐声音列 Dn/Nn、说话人、voice_delivery 与播出文本
-    assert "D1｜乙｜spoken" in block
-    assert "桥修好了吗？" in block
-    assert "N2｜旁白｜narration" in block
+    from step01_script_gen.plan_feasibility import plan_voice_entries
+
+    story, speech = block.split("七、发声与口型", 1)
+    # 只压去发声节的第二份正文；各声明仍按同编号引用前面原文。
+    assert "D1｜乙｜spoken" in speech
+    assert "N2｜旁白｜narration" in speech
+    assert "Dk/Nk 按同编号对应" in speech
+    for entry in plan_voice_entries(plan):
+        assert entry["text"] in story
+        assert entry["text"] not in speech
+    assert "end_sec - start_sec" in speech and "第六节正文估时" in speech
     # 2026-12-04（第 1 章实跑）：Nk（旁白/心声）同样要写窗口——只有旁白的镜头也要写，
     # 否则终稿发声门判 `speech_window_missing` 并阻断提交。
     assert "`voice_ref` 可以是 `Dk` 或 `Nk`" in block

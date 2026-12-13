@@ -961,12 +961,12 @@ def render_speech_contract(plan) -> str:
             _who = "旁白" if _kind == "narration" else "（说话人未声明）"
         _label = {"spoken": "说出口", "inner_monologue": "心声（不张口）",
                   "narration": "叙述旁白（画面人物不因它张口）"}.get(_delivery, _delivery)
-        rows.append("- %s｜%s｜%s（%s%s）｜播出文本：“%s”"
+        rows.append("- %s｜%s｜%s（%s%s）"
                     % (_ref, _who, _delivery, _label,
-                       "" if _explicit else "，按默认", _text))
+                       "" if _explicit else "，按默认"))
     out = ["七、发声与口型（每镜写 `speech` 字段；本块只定结构与语义，时间窗由你按本镜时间轴分配）：",
-           "逐声音语义（`voice_delivery` 是故事世界里怎么被听见，不得改写；未声明按默认，"
-           "心声必须由计划显式声明）："]
+           "逐声音语义（播出正文只看前面的全部台词或图外旁白，Dk/Nk 按同编号对应；"
+           "`voice_delivery` 是故事世界里怎么被听见，未声明按默认，心声明确声明）："]
     out += rows
     out += [
         "- 出声镜头必须写 `speech.windows[]`，每条："
@@ -1000,8 +1000,8 @@ def render_speech_contract(plan) -> str:
         "`windows`），**再**开口对白镜（写 `windows`、无占嘴）；不要在同一镜里边占嘴边满时长说话。",
         "- `inner_monologue` / `narration` 的 `sync_requirement` 必须写 `none`；"
         "`spoken` 且人在画内、嘴可见时写 `performance`（需要精准口型才写 `precise`）。",
-        "- 逐镜窗口这里不给：镜头尚未生成，开口秒数由你按本镜动作与时长自行分配；"
-        "台词仍须逐字落在承载它的镜头里。",
+        "- 按第六节正文估时为每个实际发声窗口留够时间：看 `end_sec - start_sec`，"
+        "不是只看镜长；不能靠删字、截句或加速。",
     ]
     return "\n".join(out)
 

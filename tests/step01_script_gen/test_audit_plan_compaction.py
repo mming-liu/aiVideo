@@ -86,6 +86,24 @@ def test_delta_audit_prompt_excludes_internal_logs_and_keeps_plan_content():
         assert marker in text, marker
 
 
+def test_story_review_uses_only_viewer_evidence_without_unfreezing_audio():
+    # 独立原文的答复不在单独的规划事实里；不能把镜头的泛化反应当成这句答案。
+    novel = "甲问：“留在这里吗？”乙说：“不，我先去通知值班室。”甲随后独自关门。"
+    plan = _plan()
+    script = _script()
+    script["shots"][0]["narration_segment"] = "甲道：留在这里吗？"
+    script["shots"][0]["motion_desc"] = "乙向门外看。"
+    rules = build_audit_prompt(novel, plan, script).split("# 审查规则", 1)[1]
+    assert rules.index("不从 `required_facts` 倒推") < rules.index("首帧→动作")
+    assert "原文和内部说明是审查依据" in rules
+    assert '`FACT_MISSING` + `severity="blocking"`' in rules
+    assert "`repair_targets` 给 `[]`，不授权分镜补写声音" in rules
+
+    # 窄验修仍只核已有待销项，不引入一次全章剧情扫描。
+    narrow = build_audit_prompt(novel, plan, script, verify_only=True, changed_shots={1})
+    assert "不从 `required_facts` 倒推" not in narrow
+
+
 def test_internal_logs_do_not_change_prompt_bytes_at_all():
     """核验日志多大都不影响请求字节：两个只差 `plan_verification` 的计划同提示."""
     small = _plan()
