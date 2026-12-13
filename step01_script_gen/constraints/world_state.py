@@ -1,7 +1,7 @@
 """Deterministic, read-only Step01 continuity replay.
 
 Reuse spatial_contract's space/region IDs and presence/coverage. Omission
-never means departure; only an explicit absent state or a justified reset
+never means departure; only a verified departure or a justified reset
 ends the carry. Uncertain legacy prose does not create authoritative events.
 """
 from __future__ import annotations
@@ -9,7 +9,7 @@ from __future__ import annotations
 import re
 
 from shared.frame_world_projection import frame_hair_override, persistent_injury_state
-from shared.spatial_contract import frame_entries_of, is_v1
+from shared.spatial_contract import frame_entries_of, is_v1, verified_spatial_transition_indexes
 from step01_script_gen.constraints.staging import is_vehicle_category, registered_vehicle_asset
 
 PROP_STATES = frozenset({"held", "placed", "lost", "altered"})
@@ -204,6 +204,7 @@ def replay_world_state(script: dict) -> dict:
     """
     script = _obj(script)
     typed = is_v1(script)
+    verified_transitions = verified_spatial_transition_indexes(script) if typed else {}
     spaces = {_s(row.get("id")): row for row in
               _seq(_obj(script.get("spatial_contract")).get("spaces"))
               if isinstance(row, dict) and _s(row.get("id"))}
@@ -261,6 +262,12 @@ def replay_world_state(script: dict) -> dict:
         # Loss is a chronological fact, not occupancy. The chronological lane
         # overrides a stale linked spatial predecessor and never carries geography.
         props.update(lost)
+        transitions = _seq(shot.get("spatial_transitions"))
+        departures = {
+            (tr["name"], tr["end"], tr["from"])
+            for i, tr in enumerate(transitions)
+            if i in verified_transitions.get(sid, ()) and tr["to"] == "absent"
+        }
         shots[str(sid)] = frames = {}
         for fid in frame_ids:
             layout = {row["name"].strip(): row for row in _seq(_at(shot, "frame_layouts", fid))
@@ -295,13 +302,7 @@ def replay_world_state(script: dict) -> dict:
                     elif row.get("presence") == "absent" and name in people:
                         space, region = people[name]
                         origin = f"{space}:{region}" if region else space
-                        event = any(
-                            isinstance(t, dict) and t.get("name") == name and t.get("end") == fid
-                            and t.get("to") == "absent" and t.get("from") == origin
-                            and bool(_s(t.get("event")))
-                            for t in _seq(shot.get("spatial_transitions"))
-                        )
-                        if event:
+                        if (name, fid, origin) in departures:
                             people.pop(name, None)
                         else:
                             add("world_departure_unverified", name, "spatial_transitions",

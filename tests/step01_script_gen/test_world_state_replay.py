@@ -1,6 +1,9 @@
 """World ledger regressions separated from visual inference and live models."""
 from copy import deepcopy
 
+import pytest
+
+from shared.spatial_contract import spatial_contract_findings
 from step01_script_gen.constraints.world_state import changed_world_shots, replay_world_state
 
 
@@ -50,7 +53,7 @@ def test_roster_persists_until_departure_and_only_blocks_covered_region():
     result = replay_world_state(script(
         shot(1, [a], [a]),
         shot(2, [obscured], [person("阿青", view="off_screen")], prev=1),
-        shot(3, prev=2, full=True),
+        shot(3, lf=[a], prev=2, full=True),
         exit_shot,
         shot(5, prev=4, full=True),
     ))
@@ -59,6 +62,8 @@ def test_roster_persists_until_departure_and_only_blocks_covered_region():
     assert result["shots"]["2"]["ff"]["visibility"]["阿青"] == "occluded"
     assert result["shots"]["2"]["lf"]["visibility"]["阿青"] == "off_screen"
     assert result["shots"]["4"]["ff"]["visibility"]["阿青"] == "departed"
+    assert result["shots"]["4"]["ff"]["people"] == {}
+    assert not any(row[0] == "world_departure_unverified" for row in keys(result))
 
 
 def test_placed_prop_requires_state_only_when_its_region_is_covered():
@@ -123,6 +128,97 @@ def test_marking_absent_without_a_departure_event_preserves_known_presence():
     ))
     assert ("world_departure_unverified", 2, "ff", "阿青") in keys(result)
     assert ("world_visible_person_missing", 3, "ff", "阿青") in keys(result)
+
+
+@pytest.mark.parametrize("previous_tail", ["unknown", "missing"])
+def test_cross_cut_departure_needs_explicit_predecessor_tail(previous_tail):
+    present = person("阿青")
+    departed = person("阿青", view="departed")
+    last = [dict(present, presence="unknown", on_screen=False)] if previous_tail == "unknown" else []
+    leaving = shot(3, [departed], [departed], prev=2, full=True)
+    leaving["spatial_transitions"] = [
+        {"name": "阿青", "start": "prev", "end": "ff", "from": "skiff:bow",
+         "to": "absent", "event": "登岸"},
+    ]
+    candidate = script(shot(1, [present], [present]),
+                       shot(2, [present], last, prev=1), leaving,
+                       shot(4, prev=3, full=True))
+    result = replay_world_state(candidate)
+    assert result["shots"]["3"]["ff"]["people"]["阿青"] == ("skiff", "bow")
+    assert ("world_departure_unverified", 3, "ff", "阿青") in keys(result)
+    assert ("world_visible_person_missing", 4, "ff", "阿青") in keys(result)
+    if previous_tail == "unknown":
+        shared = [f for f in spatial_contract_findings(candidate)
+                  if f["code"] == "spatial_transition_unverified"]
+        assert [(f["shot_id"], f["frame_id"], f["severity"]) for f in shared] == [
+            (3, "ff", "advisory"),
+        ]
+
+
+@pytest.mark.parametrize(
+    "case", ["verified", "missing-start", "reversed", "same-frame", "unknown", "empty-frame", "detour"],
+)
+def test_same_shot_departure_must_match_the_whole_verified_interval(case):
+    present = person("阿青")
+    departed = person("阿青", view="departed")
+    leaving = shot(1, [present], [departed])
+    leaving["keyframes"] = [{}, {}, {}]
+    intermediate = [present]
+    if case == "unknown":
+        intermediate = [dict(present, presence="unknown", on_screen=False)]
+    elif case == "empty-frame":
+        intermediate = []
+    elif case == "detour":
+        intermediate = [dict(present, support={"id": "cart"})]
+    leaving["frame_layouts"]["kfs"] = [intermediate, [present], [departed]]
+    tr = {"name": "阿青", "start": "kf1", "end": "kf2", "from": "skiff:bow",
+          "to": "absent", "event": "登岸"}
+    if case == "missing-start":
+        del tr["start"]
+    elif case == "reversed":
+        tr["start"] = "lf"
+    elif case == "same-frame":
+        tr["start"] = "kf2"
+    elif case in ("unknown", "empty-frame", "detour"):
+        tr["start"] = "ff"
+    leaving["spatial_transitions"] = [tr]
+
+    original = script(leaving, shot(2, prev=1, full=True))
+    freeze = deepcopy(original)
+    result = replay_world_state(original)
+    assert original == freeze
+    if case == "verified":
+        assert result["shots"]["1"]["kf2"]["people"] == {}
+        assert not result["findings"]
+    else:
+        assert result["shots"]["1"]["kf2"]["people"]["阿青"] == ("skiff", "bow")
+        assert ("world_departure_unverified", 1, "kf2", "阿青") in keys(result)
+        assert ("world_visible_person_missing", 2, "ff", "阿青") in keys(result)
+
+
+def test_wp8_does_not_accept_a_borrowed_departure_with_unknown_prev():
+    from step01_script_gen.orchestrator.repair_accept import evaluate_per_shot_commit
+
+    present = person("阿青")
+    departed = person("阿青", view="departed")
+    start = shot(1, [present], [present])
+    previous = shot(2, [present], [dict(present, presence="unknown", on_screen=False)], prev=1)
+    before = script(start, previous, shot(3, prev=2, full=True), shot(4, prev=3, full=True))
+    before["spatial_contract"]["spaces"] = [
+        {"id": "skiff", "name": "通行平台", "kind": "vehicle",
+         "regions": [{"id": "bow", "name": "前区"}]},
+    ]
+    departed.pop("support")
+    after = deepcopy(before)
+    after["shots"][2]["frame_layouts"].update(ff=[departed], lf=[departed])
+    after["shots"][2]["spatial_transitions"] = [
+        {"name": "阿青", "start": "prev", "end": "ff", "from": "skiff:bow",
+         "to": "absent", "event": "登岸"},
+    ]
+    decision = evaluate_per_shot_commit(before, after, ["shot_3"], novel_text="阿青先前已经登岸。")
+    assert decision["per_shot"]["shot_3"]["reason"].startswith("new_blocking")
+    assert decision["accepted_targets"] == []
+    assert decision["script"] == before
 
 
 def test_missing_link_cannot_clear_the_known_vehicle_inventory():

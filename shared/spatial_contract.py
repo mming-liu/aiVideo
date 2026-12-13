@@ -470,18 +470,9 @@ def _outside_frame(framing: dict, state: str) -> bool:
     ))
 
 
-def _check_timeline(shot_id, timeline: list[tuple[str, dict]], raw_transitions,
-                    findings: list[dict], *, framing: dict) -> None:
-    """时间线 = [(帧 id, {人名: 状态})]。检查每次状态改变是否由合法转移覆盖。"""
-    if raw_transitions is None:
-        raw_transitions = []
-    if not isinstance(raw_transitions, list):
-        findings.append(_finding(
-            "spatial_transition_invalid", "hard", "spatial_transitions 必须是列表",
-            shot_id=shot_id, field_path="spatial_transitions"))
-        return
+def _verified_transition_ranges(shot_id, timeline, raw_transitions, findings):
+    """Yield only records whose declared interval has exactly the declared states."""
     index_of = {fid: i for i, (fid, _) in enumerate(timeline)}
-    covers: dict[str, list[tuple[int, int]]] = {}
     for idx, tr in enumerate(raw_transitions):
         field = f"spatial_transitions.{idx}"
         if not isinstance(tr, dict):
@@ -534,7 +525,22 @@ def _check_timeline(shot_id, timeline: list[tuple[str, dict]], raw_transitions,
                 f"区间内实际状态序列为 {seq}；途经或往返的状态须按每段分别写记录",
                 shot_id=shot_id, frame_id=end, entity_id=name, field_path=field))
             continue
-        covers.setdefault(name, []).append((i0, i1))
+        yield idx, name, i0, i1
+
+
+def _check_timeline(shot_id, timeline: list[tuple[str, dict]], raw_transitions,
+                    findings: list[dict], *, framing: dict) -> None:
+    """时间线 = [(帧 id, {人名: 状态})]。检查每次状态改变是否由合法转移覆盖。"""
+    if raw_transitions is None:
+        raw_transitions = []
+    if not isinstance(raw_transitions, list):
+        findings.append(_finding(
+            "spatial_transition_invalid", "hard", "spatial_transitions 必须是列表",
+            shot_id=shot_id, field_path="spatial_transitions"))
+        return
+    covers: dict[str, list[tuple[int, int]]] = {}
+    for _, name, first, last in _verified_transition_ranges(shot_id, timeline, raw_transitions, findings):
+        covers.setdefault(name, []).append((first, last))
 
     names: set[str] = set()
     for _, states in timeline:
@@ -572,6 +578,46 @@ def _last_frame_states(shot: dict) -> dict[str, str | None] | None:
     return _states_of_frame(frames[-1][1])
 
 
+def _spatial_shots(script: dict) -> tuple[list[tuple[object, dict]], dict]:
+    shots: list[tuple[object, dict]] = []
+    if isinstance(script.get("hook"), dict):
+        shots.append(("hook", script["hook"]))
+    for i, shot in enumerate(script.get("shots") or []):
+        if isinstance(shot, dict):
+            shots.append((shot.get("index", i + 1), shot))
+    by_index: dict = {}
+    for sid, shot in shots:
+        if isinstance(sid, int) and not isinstance(sid, bool):
+            by_index.setdefault(sid, shot)
+    return shots, by_index
+
+
+def _shot_timeline(shot_id, shot, by_index, *, proof=False) -> list[tuple[str, dict]]:
+    timeline: list[tuple[str, dict]] = []
+    cont = shot.get("spatial_continuity")
+    ok_prev = (isinstance(cont, dict) and cont.get("mode") == "continuous"
+               and isinstance(cont.get("prev_shot"), int)
+               and not isinstance(cont.get("prev_shot"), bool)
+               and cont.get("prev_shot") in by_index
+               and isinstance(shot_id, int) and cont["prev_shot"] < shot_id)
+    if ok_prev:
+        prev = by_index[cont["prev_shot"]]
+        prev_states = (_states_of_frame(dict(frame_entries_of(prev)).get("lf", []))
+                       if proof else _last_frame_states(prev))
+        if prev_states is not None:
+            timeline.append(("prev", prev_states))
+    frames = frame_entries_of(shot)
+    if proof:
+        # Missing layout at an actual frame is unknown, not continuity evidence.
+        known = dict(frames)
+        kfs = shot.get("keyframes")
+        count = len(kfs) if isinstance(kfs, list) else 0
+        ids = ["ff", *(f"kf{i}" for i in range(count)), "lf"]
+        frames = [(fid, known.get(fid, [])) for fid in ids]
+    timeline.extend((fid, _states_of_frame(entries)) for fid, entries in frames)
+    return timeline
+
+
 # ---------------------------------------------------------------------------
 # 对外入口
 # ---------------------------------------------------------------------------
@@ -595,16 +641,7 @@ def spatial_contract_findings(script: dict) -> list[dict]:
         return findings
     spaces = _register_spaces(script, findings)
 
-    shots: list[tuple[object, dict]] = []
-    if isinstance(script.get("hook"), dict):
-        shots.append(("hook", script["hook"]))
-    for i, shot in enumerate(script.get("shots") or []):
-        if isinstance(shot, dict):
-            shots.append((shot.get("index", i + 1), shot))
-    by_index: dict = {}
-    for sid, shot in shots:
-        if isinstance(sid, int) and not isinstance(sid, bool):
-            by_index.setdefault(sid, shot)
+    shots, by_index = _spatial_shots(script)
 
     for shot_id, shot in shots:
         excluded, modes = _check_coverage(shot, shot_id, spaces, findings)
@@ -615,18 +652,7 @@ def spatial_contract_findings(script: dict) -> list[dict]:
         _check_continuity_fields(shot, shot_id, by_index, findings)
 
     for shot_id, shot in shots:
-        timeline: list[tuple[str, dict]] = []
-        cont = shot.get("spatial_continuity")
-        ok_prev = (isinstance(cont, dict) and cont.get("mode") == "continuous"
-                   and isinstance(cont.get("prev_shot"), int)
-                   and not isinstance(cont.get("prev_shot"), bool)
-                   and cont.get("prev_shot") in by_index
-                   and isinstance(shot_id, int) and cont["prev_shot"] < shot_id)
-        if ok_prev:
-            prev_states = _last_frame_states(by_index[cont["prev_shot"]])
-            if prev_states is not None:
-                timeline.append(("prev", prev_states))
-        timeline += [(fid, _states_of_frame(entries)) for fid, entries in frame_entries_of(shot)]
+        timeline = _shot_timeline(shot_id, shot, by_index)
         coverage = shot.get("frame_coverage")
         assets = shot.get("frame_assets")
         framing = {}
@@ -646,6 +672,30 @@ def spatial_contract_findings(script: dict) -> list[dict]:
             framing[fid] = row
         _check_timeline(shot_id, timeline, shot.get("spatial_transitions"), findings, framing=framing)
     return findings
+
+
+def verified_spatial_transition_indexes(script: dict) -> dict[int | str, frozenset[int]]:
+    """Return verified original transition indexes per shot, without changing the draft.
+
+    Unlike the diagnostic view, proof cannot skip an unknown frame or borrow
+    an earlier observation as the predecessor's tail.
+    """
+    if not is_v1(script):
+        return {}
+    shots, by_index = _spatial_shots(script)
+    verified = {}
+    for shot_id, shot in shots:
+        if not isinstance(shot_id, (int, str)) or isinstance(shot_id, bool):
+            continue
+        transitions = shot.get("spatial_transitions")
+        if not isinstance(transitions, list) or not transitions:
+            continue
+        timeline = _shot_timeline(shot_id, shot, by_index, proof=True)
+        indexes = frozenset(i for i, _, _, _ in
+                            _verified_transition_ranges(shot_id, timeline, transitions, []))
+        if indexes:
+            verified[shot_id] = indexes
+    return verified
 
 
 def build_spatial_context(script: dict | None) -> dict | None:
@@ -844,7 +894,7 @@ __all__ = [
     "SPATIAL_CONTRACT_VERSION", "PRESENCE_VALUES", "VISIBILITY_REASONS",
     "COVERAGE_VALUES", "CONTINUITY_MODES", "contract_version", "is_v1",
     "spatial_contract_verified", "entry_in_scene", "entry_visible",
-    "frame_entries_of", "spatial_contract_findings",
+    "frame_entries_of", "spatial_contract_findings", "verified_spatial_transition_indexes",
     "build_spatial_context", "load_spatial_context", "bound_scene_object_names",
     "frame_spatial_facts", "spatial_claim_questions",
     "bound_space_specs", "SpatialBindingError", "REFERENCE_POLICIES",
