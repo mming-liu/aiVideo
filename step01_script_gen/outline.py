@@ -38,6 +38,7 @@ from .orchestrator.outline_structure import (  # noqa: F401
     _brief_value,
     _outline_max_tokens,
     _parse_outline_json,
+    _render_outline_anchor,
     _validate_outline,
     outline_structure_problems,
     outline_to_anchor,

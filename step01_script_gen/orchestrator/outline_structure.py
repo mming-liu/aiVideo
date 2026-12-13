@@ -752,7 +752,7 @@ def _reject_malformed_numbered_items(outline: dict, field: str, tag: str) -> boo
     """
     return _malformed_numbered_item(outline, field, tag) is not None
 
-def outline_to_anchor(outline: dict | None, novel_text: str = "") -> str:
+def outline_to_anchor(outline: dict | None, novel_text: str = "", *, execution_contract: str = "") -> str:
     """把大纲 dict 转成可注入分镜 prompt 的锚点文本.
 
     C2 修复：内部先过 _validate_outline——无效大纲（空 main_events/空 climax）
@@ -761,10 +761,17 @@ def outline_to_anchor(outline: dict | None, novel_text: str = "") -> str:
     v6.131：`novel_text` 透传给 `_validate_outline`，使**任何**渲染锚点的路径都做同一次
     原文核验（GAP 重生/结构收敛/超限收敛各自渲染时不会再出现未核验的台词）。默认空
     = 已验证过（主流程在候选扇出前已核验并就地收窄），此时不重复核验。
+    只在调用方确实追加同一份完整执行契约时，才去掉锚点中重复的事实和节拍。
     """
-    outline = _pc("_validate_outline")(outline, novel_text)
+    return _render_outline_anchor(_pc("_validate_outline")(outline, novel_text), execution_contract)
+
+
+def _render_outline_anchor(outline: dict | None, execution_contract: str = "") -> str:
+    """渲染已核验的锚点，供主生成在同一次校验后生成契约和摘要。"""
     if not outline:
         return ""
+    from step01_script_gen.prompts import execution_contract_covers_outline
+    omit_duplicate_details = execution_contract_covers_outline(outline, execution_contract)
     parts = []
     if outline.get("main_events"):
         parts.append("【本章主要事件】" + "；".join(outline["main_events"]))
@@ -776,7 +783,7 @@ def outline_to_anchor(outline: dict | None, novel_text: str = "") -> str:
         parts.append(f"【结尾钩子】{outline['end_hook']}")
     if outline.get("characters"):
         parts.append("【出场角色】" + "、".join(outline["characters"]))
-    if outline.get("required_facts"):
+    if not omit_duplicate_details and outline.get("required_facts"):
         parts.append("【必须保留事实】" + "；".join(outline["required_facts"]))
     if outline.get("causal_chain"):
         parts.append("【因果链】" + "；".join(outline["causal_chain"]))
@@ -790,7 +797,7 @@ def outline_to_anchor(outline: dict | None, novel_text: str = "") -> str:
         # 混进说明文字会被切成假条目。
         parts.append("【选用台词·逐字，本集只拍这些，不得替换或另编；增减须回规划层】"
                      + "；".join(outline["dialogue_lines"]))
-    if outline.get("shot_beats"):
+    if not omit_duplicate_details and outline.get("shot_beats"):
         parts.append("【镜头节拍】" + "；".join(outline["shot_beats"]))
     # 声音时长只由生成执行契约给出；正片目标不用于放大朗读估时。
     return "\n".join(parts)

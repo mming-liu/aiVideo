@@ -121,12 +121,13 @@ def gen_spy_script(novel_text: str, bank=None, objects_bank=None,
         # 一轮只验算一次、在**完整分镜生成之前**（角色/场景物体/大纲三个提取模型此前
         # 已并发调用过，所以不是"任何模型调用之前"）。
         try:
-            from step01_script_gen.outline import outline_to_anchor
-            outline_anchor = outline_to_anchor(outline, novel_text)
+            from step01_script_gen.outline import _render_outline_anchor, _validate_outline
+            validated = _validate_outline(outline, novel_text)
             # v6.132（用户 2026-09-25）：**生成执行契约**（不压缩）——本集选用的全部台词 +
             # 必保留事实 + 事件顺序。200 字大纲摘要（doubao/agent_plan 剖面）只能装摘要，
             # 选材必须走这一块；四个完整稿生成入口共用。
             contract_block = _mrt.render_execution_contract(outline)
+            outline_anchor = _render_outline_anchor(validated, contract_block)
             # v6.128（用户 2026-09-25 决定）：道具候选短提示**默认不再注入**。
             # 两次诊断生成都没过验收（提前释放且布局不跟随 / 连释放都不写），提示词
             # 路线暂停；离线代码与取证保留，`STEP01_PROP_ANCHOR_BLOCK=1` 可复测。

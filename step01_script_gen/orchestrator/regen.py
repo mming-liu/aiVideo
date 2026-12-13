@@ -435,7 +435,7 @@ def _build_gap_regen_prompt(novel_text: str, bank, objects_bank, outline, contra
     from step01_script_gen.prop_state_anchor import prop_anchor_block_for as _pabf
     prompt = _gap_builder(
         novel_text, bank, objects_bank,
-        _o2a(outline, novel_text),
+        _o2a(outline, novel_text, execution_contract=contract),
         prop_anchor_block=_pabf(outline))
     prompt = prompt + gap_context
     return _mrt.append_execution_contract(prompt, contract), _gap_system

@@ -10,7 +10,9 @@ from __future__ import annotations
 
 def test_generation_contract_is_the_only_source_of_voice_duration():
     from step01_script_gen.outline import outline_to_anchor
-    from step01_script_gen.prompts import append_execution_contract, render_execution_contract
+    from step01_script_gen.prompts import (
+        append_execution_contract, build_doubao_prompt, build_prompt, render_execution_contract,
+    )
     from step01_script_gen.plan_feasibility import evaluate_plan
 
     line = "先把仓门关上。"
@@ -22,20 +24,28 @@ def test_generation_contract_is_the_only_source_of_voice_duration():
         "required_facts": ["甲请关门"],
         "causal_chain": ["甲出声→仓门关闭"],
         "shot_beats": ["节拍：甲请关门｜载体：台词1",
+                       "节拍：仓门扣紧｜载体：画面",
                        "节拍：雨水落下来｜载体：旁白1"],
         "dialogue_lines": [line],
-        "narration_lines": [{"text": narration, "fact_refs": []}],
+        "narration_lines": [{"text": narration, "source": narration, "fact_refs": []}],
         "time_budget": "台词约97.5秒；旁白约70秒",
     }
-    anchor = outline_to_anchor(plan, novel)
-    prompt = append_execution_contract(anchor, render_execution_contract(plan))
+    contract = render_execution_contract(plan)
+    anchor = outline_to_anchor(plan, novel, execution_contract=contract)
     rep = evaluate_plan(plan, novel_text=novel)
 
-    assert "【时间预算】" not in prompt
+    assert "【高潮事件】" in anchor
+    assert "【必须保留事实】" not in anchor and "【镜头节拍】" not in anchor
     assert "校准" not in anchor and "97.5" not in anchor
-    assert prompt.count("全章声音合计约") == 1
-    assert ("全章声音合计约 %.2fs（台词 %.2fs + 旁白 %.2fs）"
-            % (rep["lower_bound_sec"], rep["dialogue_sec"], rep["narration_sec"])) in prompt
+    for builder in (build_prompt, build_doubao_prompt):
+        prompt = append_execution_contract(builder(novel, outline_anchor=anchor), contract)
+        assert prompt.endswith(contract)
+        assert "【时间预算】" not in prompt
+        assert "B3. 节拍：雨水落下来｜载体：旁白1" in contract
+        assert "N1. “雨水沿着屋檐落下来。”" in contract
+        assert prompt.count("全章声音合计约") == 1
+        assert ("全章声音合计约 %.2fs（台词 %.2fs + 旁白 %.2fs）"
+                % (rep["lower_bound_sec"], rep["dialogue_sec"], rep["narration_sec"])) in prompt
 
 
 # --------------------------------------------------------------- 重生复用大纲
@@ -57,7 +67,82 @@ def test_both_regen_paths_reuse_the_outline_anchor():
     assert "contract_block: str = " in src
     assert "append_execution_contract(prompt, contract_block)" in src
     assert "_gap_builder(" in src
-    assert "outline_anchor=_o2a(pre_extracted_outline, novel_text)" in src, (
+    assert "outline_anchor=_o2a(pre_extracted_outline, novel_text, execution_contract=_contract)" in src, (
         "两条重生路径的锚点渲染必须带原文——v6.131 起锚点渲染会做同一次"
         "台词逐字核验，不带原文等于少一道核验")
     assert "prop_anchor_block=_pabf(pre_extracted_outline)" in src
+
+
+
+def test_outline_details_are_suppressed_only_by_the_same_complete_contract():
+    from copy import deepcopy
+    from step01_script_gen.outline import outline_to_anchor
+    from step01_script_gen.prompts import render_execution_contract
+
+    plan = {
+        "main_events": ["甲送包", "乙核签", "乙关柜"],
+        "climax": "乙签收包裹",
+        "required_facts": ["收件人验过签名", "包裹进入柜内"],
+        "causal_chain": ["送达→验签→收妥"],
+        "shot_beats": ["甲把包递过去", "乙核对回执", "乙把包推进柜内"],
+        "dialogue_lines": [],
+    }
+    canonical = deepcopy(plan)
+    contract = render_execution_contract(plan)
+    summary = outline_to_anchor(plan, execution_contract=contract)
+    assert "【必须保留事实】" not in summary and "【镜头节拍】" not in summary
+    assert "【本章主要事件】" in summary and "【高潮事件】" in summary
+    assert plan["required_facts"] == canonical["required_facts"]
+    assert plan["shot_beats"] == canonical["shot_beats"]
+
+    altered = {**plan, "required_facts": list(reversed(plan["required_facts"]))}
+    extra = {**plan, "required_facts": [*plan["required_facts"], "需要额外登记"]}
+    missing = {**plan, "shot_beats": []}
+    for other in (None, "", "仅事件摘要", contract.split("五、事件履约声明", 1)[0],
+                  contract[:-5], render_execution_contract(altered),
+                  render_execution_contract(missing), render_execution_contract(extra)):
+        full = outline_to_anchor(plan, execution_contract=other)
+        assert "【必须保留事实】" in full
+        assert "【镜头节拍】" in full
+    assert outline_to_anchor({}) == ""
+    assert outline_to_anchor(missing, execution_contract=contract) == ""
+
+
+
+def test_compact_outline_keeps_unique_content_for_short_and_near_limit_plans():
+    from step01_script_gen.outline import outline_to_anchor
+    from step01_script_gen.prompts import (
+        append_execution_contract, build_doubao_prompt, build_prompt,
+        render_execution_contract, resolve_model_prompt_profile,
+    )
+
+    short = {
+        "main_events": ["领包", "核签", "收柜"],
+        "climax": "验签无误",
+        "end_hook": "留一格空柜",
+        "characters": ["甲", "乙"],
+        "emotional_arc": "谨慎转为放心",
+        "required_facts": ["乙验签", "包裹存好"],
+        "causal_chain": ["领包→验签→入柜"],
+        "shot_beats": ["甲送包", "乙核签", "乙关柜"],
+        "dialogue_lines": [],
+    }
+    compressed, _ = resolve_model_prompt_profile("doubao-seed-2-1-turbo")
+    full, _ = resolve_model_prompt_profile("deepseek-v4.1-flash")
+    assert compressed is build_doubao_prompt and full is build_prompt
+    short_size = len(outline_to_anchor(short))
+    edge = {**short, "emotional_arc": short["emotional_arc"] + "稳" * (206 - short_size)}
+    assert len(outline_to_anchor(short)) <= 200 and len(outline_to_anchor(edge)) == 206
+    header = "### 本章大纲（分镜必须覆盖以下事件与高潮）" + chr(10)
+    for plan in (short, edge):
+        contract = render_execution_contract(plan)
+        original = outline_to_anchor(plan)
+        trimmed = outline_to_anchor(plan, execution_contract=contract)
+        assert len(trimmed) <= 200
+        before = append_execution_contract(compressed("乙核对签名后收妥包裹。", outline_anchor=original), contract)
+        after = append_execution_contract(compressed("乙核对签名后收妥包裹。", outline_anchor=trimmed), contract)
+        assert before != after and after.endswith(contract)
+        visible = after.split(header, 1)[1].split(chr(10) * 2, 1)[0]
+        assert set(trimmed.splitlines()) <= set(visible.splitlines())
+        assert "【高潮事件】验签无误" in visible
+        assert "【必须保留事实】" not in visible and "【镜头节拍】" not in visible

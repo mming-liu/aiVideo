@@ -447,7 +447,12 @@ def test_selected_dialogue_reaches_the_initial_generation_prompt(tmp_path, monke
     assert block, "初始生成入口没有带生成执行契约块"
     for line in plan["dialogue_lines"]:
         assert line in block, "契约块缺台词：%s" % line
-    assert "【必须保留事实】" in _prompt and "【镜头节拍】" in _prompt
+    assert "【必须保留事实】" not in _prompt and "【镜头节拍】" not in _prompt
+    for i, fact in enumerate(plan["required_facts"], 1):
+        assert f"{i}. {fact}" in block
+    for i, beat in enumerate(plan["shot_beats"], 1):
+        assert f"B{i}. {beat}" in block
+    assert "【高潮事件】" in _prompt
 
 
 def test_contract_construction_failure_stops_before_any_model_call(tmp_path, monkeypatch):
@@ -536,9 +541,9 @@ def test_all_four_full_draft_entries_carry_the_execution_contract():
     assert "_build_gap_regen_prompt(" in _main, "GAP 重生必须走统一组装（契约在末尾）"
     assert _main.count("contract_block=_contract") == 2, (
         "超限收敛 / 结构收敛两处都要带契约块")
-    assert _main.count("_o2a(pre_extracted_outline, novel_text)") == 2, (
+    assert _main.count("_o2a(pre_extracted_outline, novel_text, execution_contract=_contract)") == 2, (
         "结构收敛 / 超限收敛两处锚点渲染都要带**核验过**的原文")
-    assert "_o2a(outline, novel_text)" in step01_getsource(m._build_gap_regen_prompt), (
+    assert "_o2a(outline, novel_text, execution_contract=contract)" in step01_getsource(m._build_gap_regen_prompt), (
         "GAP 那处的锚点渲染同样要带核验过的原文")
 
 

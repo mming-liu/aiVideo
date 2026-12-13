@@ -793,7 +793,7 @@ def main() -> int:
                 bank=character_bank, objects_bank=scene_objects_bank,
                 model=_repair_model,
                 # v6.131：与 GAP 重生/结构收敛同源——带上大纲锚点（含核验过的选用台词）
-                outline_anchor=_o2a(pre_extracted_outline, novel_text),
+                outline_anchor=_o2a(pre_extracted_outline, novel_text, execution_contract=_contract),
                 contract_block=_contract,
                 # 2026-09-30 复核第 5 轮 P1-1：**本请求的权威计划**显式交给采纳入口
                 # （不能让它去基线里翻 `chapter_outline`——候选阶段它还没写入）
@@ -826,7 +826,7 @@ def main() -> int:
                 script, novel_text,
                 bank=character_bank, objects_bank=scene_objects_bank,
                 model=_repair_model,
-                outline_anchor=_o2a(pre_extracted_outline, novel_text),
+                outline_anchor=_o2a(pre_extracted_outline, novel_text, execution_contract=_contract),
                 prop_anchor_block=_pabf(pre_extracted_outline),
                 contract_block=_contract,
                 plan=pre_extracted_outline,      # 同上（复核第 5 轮 P1-1）

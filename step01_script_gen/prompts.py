@@ -765,6 +765,13 @@ def _slice_by_plot_unit(text: str, max_chars: int) -> str:
 CONTRACT_BLOCK_HEADER = "### 本集生成执行契约（计划已定，只能展开，不得重新选材）"
 
 
+def execution_contract_covers_outline(outline: dict, contract: str) -> bool:
+    """只有实际追加块等于本计划的完整合同，才允许省略锚点中的重复详情。"""
+    return bool(isinstance(contract, str) and contract
+                and outline.get("required_facts") and outline.get("shot_beats")
+                and contract == render_execution_contract(outline))
+
+
 def render_execution_contract(plan) -> str:
     """渲染**生成执行契约**块（完整、不压缩），四个完整稿生成入口共用.
 
