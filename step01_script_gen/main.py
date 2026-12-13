@@ -743,6 +743,10 @@ def main() -> int:
                                      % "；".join(_id_why[:2]))
                         _mrt._console("  [GAP] 重生成稿未保住计划身份/契约，回退保留上一版")
                         break
+                    if _world_problem := _mrg._regen_world_state_problem(script, new_script):
+                        _mrt._logger.warn(f"[GAP] {_world_problem}，回退保留上一版")
+                        _mrt._console("  [GAP] 未通过生成态世界状态检查，回退保留上一版")
+                        break
                     if _climax_rescue:
                         _mrt._logger.warn(
                             f"[GAP] 零高潮救援：上一版 0 个高潮镜 → 重试版 {_new_climax} 个，"

@@ -369,9 +369,25 @@ def _bind_regen_plan_identity(baseline: dict, candidate: dict, *, plan) -> list:
     return reasons
 
 
+def _regen_world_state_problem(before: dict, candidate: dict) -> str:
+    """Apply fresh-world admission without letting a replacement opt out."""
+    from step01_script_gen.constraints.world_state import (
+        generated_world_state_findings, requires_generated_world_state,
+    )
+
+    try:
+        if requires_generated_world_state(before) or requires_generated_world_state(candidate):
+            findings = generated_world_state_findings(candidate)
+            if findings:
+                return f"生成态世界状态不完整（{len(findings)} 项）：{findings[0]['message']}"
+    except Exception as exc:
+        return f"生成态世界状态检查异常：{exc}"
+    return ""
+
+
 def _accept_regen_candidate(before: dict, candidate: dict, novel_text: str, *,
                             plan) -> tuple:
-    """**统一候选验收入口**：任何「重生成稿 → 是否采纳」都必须从这一个出口过.
+    """时长和结构整稿重生成的统一候选验收入口.
 
     v6.98（2026-09-22 审核 P0-1）：结构收敛轮的采纳逻辑被**复制成两条分支**——
     「新稿结构非法数 = 0」走一条直接 `return new_script` 的快速返回，完整性比较
@@ -393,6 +409,8 @@ def _accept_regen_candidate(before: dict, candidate: dict, novel_text: str, *,
     Returns:
         `(是否采纳, 拒绝原因列表)`；原因列表为空即采纳。
     """
+    if problem := _regen_world_state_problem(before, candidate):
+        return False, [problem]
     try:
         old_q = _msc._candidate_quality_summary(before, novel_text)
     except Exception as e:

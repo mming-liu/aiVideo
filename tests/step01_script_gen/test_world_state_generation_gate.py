@@ -3,6 +3,10 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
+from types import SimpleNamespace
+
+import pytest
 
 from step01_script_gen.constraints.world_state import (
     generated_world_state_findings,
@@ -166,3 +170,229 @@ def test_cached_typed_empty_vehicle_still_blocks_incomplete_buckets(tmp_path, mo
     _, report = commit._commit_step01_outputs(script, "")
     assert report["status"] == "BLOCK"
     assert report["blocking"][0]["code"] == "world_generation_props_missing"
+
+# Exercise the actual parse, trigger, adoption and rollback; only the reply is scripted.
+def _regen_example(*, climax_count=3, durations=(6, 6, 6, 6)):
+    script = _script()
+    script.update(title="设备演练", characters=[], meta={"climax_keywords": ["总闸落下"]})
+    script["shots"] = [_shot(i, kind="检修车") for i in range(1, 5)]
+    for i, (row, seconds) in enumerate(zip(script["shots"], durations), 1):
+        action = "总闸落下" if i <= climax_count else "记录读数"
+        row.update(main_subject="巡检员", duration_sec=seconds, duration=seconds,
+                   location="检修区", prompt="中景，巡检员查看表盘",
+                   ff_desc="巡检员面朝表盘", lf_desc="巡检员查看数值",
+                   motion_desc=f"0-{seconds}秒：{action}", narration_segment="继续演练",
+                   subtitle="继续演练", keyframes=[])
+        if i > 1:
+            row["spatial_continuity"] = {"mode": "continuous", "prev_shot": i - 1}
+    return script
+
+
+def _drop_world(script, *, keep_support=False):
+    script.pop("spatial_contract")
+    for row in script["shots"]:
+        for field in ("frame_assets", "frame_coverage", "frame_prop_states", "spatial_continuity"):
+            row.pop(field, None)
+        if not keep_support:
+            row["frame_layouts"] = {"ff": [], "lf": []}
+
+
+def _main_gap(monkeypatch, tmp_path, first, novel, seen, *, plan=None):
+    """Stop at the next native phase, after GAP has chosen a whole draft."""
+    from shared import chapter_reader
+    from step01_script_gen import concurrent_extract, main
+    from step01_script_gen.orchestrator import generation, regen, runtime
+
+    class AfterGap(Exception):
+        pass
+
+    def next_phase(script, *_args, **_kwargs):
+        seen["chosen"] = script
+        raise AfterGap
+
+    class Bank:
+        _data = {}
+
+        def load(self):
+            pass
+
+    for key, value in {
+        "CHAPTER_DIR": tmp_path, "SCRIPT_FILE": tmp_path / "script_result.json",
+        "NOVEL_CHAPTER": 1, "CharacterBank": Bank, "SceneObjectsBank": Bank,
+        "OUTLINE_ENABLED": bool(plan), "CHARACTER_EXTRACTION_ENABLED": False,
+        "SCENE_OBJECT_EXTRACTION_ENABLED": False, "GAP_ANALYSIS_ENABLED": True,
+        "GAP_MAX_REGEN_ATTEMPTS": 1, "SHOT_COUNT_REGEN_ENABLED": True,
+        "_prompt_changed": lambda *a, **k: True, "_redirect_to_log": lambda: sys.stdout,
+        "_action_budget_admission": lambda *a, **k: {"allowed": True},
+        "_timing_dump": lambda *a, **k: None, "_metrics_dump": lambda *a, **k: None,
+    }.items():
+        monkeypatch.setattr(runtime, key, value)
+    monkeypatch.setattr(runtime, "_runtime_path", lambda name: tmp_path / name)
+    monkeypatch.setattr(runtime, "_REAL_STDOUT", sys.stdout)
+    monkeypatch.setattr(sys, "argv", ["step01_script_gen.main"])
+    monkeypatch.delenv("STEP01_EPISODE", raising=False)
+    monkeypatch.setattr(generation, "read_chapter", lambda *a, **k: novel)
+    monkeypatch.setattr(chapter_reader, "extract_section", lambda *a, **k: novel)
+    if plan:
+        monkeypatch.setattr(
+            concurrent_extract, "extract_all_concurrent",
+            lambda *a, **k: {"outline": {"executable": True, "plan": plan}},
+        )
+    monkeypatch.setattr(generation, "_generate_script_candidates",
+                        lambda *a, **k: [({"total": 100, "_model": "initial"}, first)])
+    monkeypatch.setattr(regen, "_regen_over_limit", next_phase)
+
+    def capture_producer(model):
+        seen["producer"] = model
+
+    monkeypatch.setattr(regen, "_complementary_repair_model", capture_producer)
+    with pytest.raises(AfterGap):
+        main.main()
+    return seen["chosen"]
+
+
+@pytest.mark.parametrize("route", ["gap", "duration", "structure"])
+@pytest.mark.parametrize(
+    ("case", "accept"),
+    [
+        ("clean", True),
+        ("missing-frame", False),
+        ("corrected", True),
+        ("still-invalid", False),
+        ("delete-v1", False),
+        ("delete-trigger", False),
+        ("newly-applicable", False),
+        ("legacy", True),
+        ("exception", False),
+        ("content", False),
+        ("locked-voice", False),
+        ("renamed", True),
+    ],
+)
+def test_whole_regeneration_reuses_world_admission(
+    monkeypatch, tmp_path, route, case, accept,
+):
+    from shared import config
+    from step01_script_gen.constraints import world_state
+    from step01_script_gen.orchestrator import regen, runtime
+
+    base_sec = (6, 6, 6, 6)
+    new_sec = base_sec
+    if route == "duration":
+        base_sec = (10, 10, 10, 10)
+        new_sec = (8, 8, 8, 8)
+    elif route == "structure":
+        base_sec = (2, 2, 6, 6)
+        if case == "clean":
+            new_sec = (2, 6, 6, 6)  # N→M path, not just N→0.
+    old_raw = _regen_example(climax_count=0 if route == "gap" else 3, durations=base_sec)
+    new_raw = _regen_example(durations=new_sec)
+    new_raw["title"] = "重生候选"
+    if case in ("corrected", "still-invalid"):
+        for i in (0, 1):
+            del old_raw["shots"][i]["frame_prop_states"]["ff"]
+    if case in ("missing-frame", "still-invalid", "newly-applicable"):
+        del new_raw["shots"][0]["frame_prop_states"]["ff"]
+    if case in ("newly-applicable", "legacy"):
+        _drop_world(old_raw)
+    if case in ("legacy", "delete-v1", "delete-trigger"):
+        contract = new_raw["spatial_contract"]
+        _drop_world(new_raw, keep_support=case == "delete-v1")
+        if case == "delete-trigger":
+            new_raw["spatial_contract"] = contract
+    if case == "renamed":
+        rid = new_raw["spatial_contract"]["spaces"][0]["id"]
+        new_raw = json.loads(json.dumps(new_raw).replace(f'"{rid}"', '"vehicle_alt"'))
+    if case == "content" and route == "gap":
+        # Zero-climax rescue still has to reject a jump of three or more shots.
+        for i in range(5, 8):
+            extra = copy.deepcopy(new_raw["shots"][-1])
+            extra.update(index=i, spatial_continuity={"mode": "continuous", "prev_shot": i - 1})
+            new_raw["shots"].append(extra)
+    elif case == "content":
+        for row in old_raw["shots"]:
+            row["narration_segment"] = row["subtitle"] = "现在切换备用线路"
+        for row in new_raw["shots"]:
+            row["narration_segment"] = row["subtitle"] = "收到"
+    novel = "巡检员查看表盘。总闸落下。现在切换备用线路。继续演练。收到。"
+    first = runtime.parse_response(json.dumps(old_raw, ensure_ascii=False), novel_text=novel)
+    plan = None
+    if case == "locked-voice":
+        from step01_script_gen.plan_feasibility import plan_identity
+
+        plan = {"dialogue_lines": ["现在切换备用线路"]}
+        first["chapter_outline"] = plan
+        first["plan_id"] = plan_identity(plan)
+        first["shots"][0].update(narration_segment=plan["dialogue_lines"][0],
+                                 subtitle=plan["dialogue_lines"][0], plan_refs={"lines": [1]})
+    before = copy.deepcopy(first)
+    reply = json.dumps(new_raw, ensure_ascii=False)
+    if case == "exception":
+        def fail(_script):
+            raise ValueError("injected checker failure")
+
+        monkeypatch.setattr(world_state, "generated_world_state_findings", fail)
+    monkeypatch.setattr(config, "SHOT_COUNT_MAX", 0)
+    monkeypatch.setattr(runtime, "DURATION_MAX_SEC", 36.0)
+    monkeypatch.setattr(runtime, "resolve_model_prompt_profile",
+                        lambda *a, **k: (lambda *a, **k: "prompt", "system"))
+    monkeypatch.setattr(runtime, "build_regen_feedback", lambda *a, **k: "")
+    calls = []
+    notes = []
+    monkeypatch.setattr(runtime._logger, "warn", lambda msg: notes.append(str(msg)))
+
+    def generate(request):
+        calls.append(request.json_schema["name"])
+        assert request.json_schema["name"] != "split_over_cap_shot"
+        return SimpleNamespace(success=True, text=reply)
+
+    monkeypatch.setattr(runtime, "create_service", lambda: SimpleNamespace(generate=generate))
+    if route == "gap":
+        seen = {}
+        actual = _main_gap(monkeypatch, tmp_path, first, novel, seen, plan=plan)
+        assert seen["producer"] == (None if accept else "initial")
+    elif route == "duration":
+        actual = regen._regen_over_limit(first, novel, max_attempts=1, plan=plan)
+    else:
+        actual = regen._regen_structural_over_limit(first, novel, max_attempts=1, plan=plan)
+
+    assert len(calls) == 1
+    assert (actual.get("title") == "重生候选") is accept, notes
+    if case == "locked-voice":
+        assert any("选用台词未逐字保住" in note for note in notes), notes
+    elif not accept and case != "content":
+        assert any("生成态世界状态" in note for note in notes), notes
+    if not accept:
+        assert actual is first
+        assert actual == before
+
+def test_duration_world_rejection_keeps_existing_count_truncation(monkeypatch):
+    from shared import config
+    from step01_script_gen.orchestrator import regen, runtime
+
+    old_raw = _regen_example(durations=(10, 10, 10, 10))
+    new_raw = _regen_example(durations=(7, 7, 7, 7))
+    del new_raw["shots"][0]["frame_prop_states"]["ff"]
+    new_raw["shots"].pop()
+
+    def encode(script):
+        return json.dumps(script, ensure_ascii=False)
+
+    before = runtime.parse_response(encode(old_raw))
+    monkeypatch.setattr(config, "SHOT_COUNT_MAX", 3)
+    monkeypatch.setattr(runtime, "resolve_model_prompt_profile",
+                        lambda *a, **k: (lambda *a, **k: "prompt", "system"))
+    monkeypatch.setattr(runtime, "build_regen_feedback", lambda *a, **k: "")
+    calls = []
+
+    def generate(request):
+        calls.append(request)
+        return SimpleNamespace(success=True, text=encode(new_raw))
+
+    monkeypatch.setattr(runtime, "create_service", lambda: SimpleNamespace(generate=generate))
+    actual = regen._regen_over_limit(before, "", max_attempts=1)
+    assert len(calls) == 1
+    assert actual is before
+    assert [row["index"] for row in actual["shots"]] == [1, 2, 3]
+    assert regen._actual_shots_total(actual) == 30
+    assert generated_world_state_findings(actual) == []
