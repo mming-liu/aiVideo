@@ -238,17 +238,77 @@ def build_fallback_prompt(base_prompt: str, parts: list, global_block: str,
     )
 
 
-def build_local_contract_turns(shots_by_id, picked, feedback, evidence) -> tuple[str, str]:
-    """Only structured contract evidence and the specific observed target clips."""
-    fields = ("index", "spatial_continuity", "spatial_transitions", "frame_coverage",
-              "frame_assets", "frame_prop_states", "frame_layouts", "keyframes",
-              "ff_desc", "lf_desc", "motion_desc")
-    context = {"evidence_read_only": evidence, "shots": {
-        tid: {f: shots_by_id[tid][f] for f in fields if f in shots_by_id[tid]} for tid in picked
-    }, "findings": feedback}
+_LOCAL_EXIT_EXAMPLE = {
+    "shot_replacements": [{
+        "shot_id": "1",
+        "updates": {"spatial_transitions": [{
+            "name": "甲",
+            "from": "v1:a",
+            "to": "absent",
+            "start": "kf0",
+            "end": "lf",
+            "event": "甲跨出平台，离开平台。",
+        }]},
+    }],
+}
+
+
+def _local_layout_row(row):
+    return {key: row[key] for key in ("name", "presence", "on_screen", "visibility_reason", "support") if key in row}
+
+
+def _local_frame_rows(table, *, actors=None, frames=None):
+    """Keep existing frame positions; omit unneeded layout details, not state."""
+    def project(rows, fid):
+        if frames is not None and fid not in frames:
+            return None
+        if not isinstance(rows, list):
+            return rows
+        return [_local_layout_row(row) for row in rows if isinstance(row, dict)
+                and (actors is None or row.get("name") in actors)]
+
+    return {key: [project(rows, f"kf{i}") for i, rows in enumerate(value)]
+            if key == "kfs" and isinstance(value, list) else project(value, key)
+            for key, value in table.items() if key in ("ff", "kfs", "lf")
+            and (frames is None or key == "kfs" or key in frames)}
+
+
+def build_local_contract_turns(shots_by_id, picked, _feedback, evidence) -> tuple[str, str]:
+    """Provide scoped evidence and only the target state needed to repair it."""
+    shots = {}
+    for tid in picked:
+        shot = shots_by_id[tid]
+        sid = shot["index"]
+        fields = evidence["fields"][str(sid)]
+        view = {field: shot[field] for field in ("index", *fields) if field in shot}
+        slots = {fid for f, fids in fields.items() if f.startswith("frame_") for fid in fids}
+        actors = {row["name"] for row in evidence.get("departures", ()) if row["shot_id"] == sid}
+        if actors or slots:
+            if isinstance(shot.get("frame_layouts"), dict):
+                view["frame_layouts"] = _local_frame_rows(
+                    shot["frame_layouts"], actors=actors if not slots else None,
+                    frames=None if actors else slots,
+                )
+            keyframes = shot.get("keyframes", [])
+            if actors:
+                view.update({f: shot[f] for f in ("ff_desc", "lf_desc", "motion_desc") if shot.get(f)})
+                view["keyframe_actions_read_only"] = [
+                    kf.get("desc", "") if isinstance(kf, dict) else "" for kf in keyframes
+                ]
+            if slots:
+                view["keyframe_count_read_only"] = len(keyframes)
+                for f in ("spatial_continuity", "frame_coverage", "frame_assets", "frame_prop_states"):
+                    if f in shot:
+                        view.setdefault(f, shot[f])
+        shots[tid] = view
+    context = {"evidence_read_only": evidence, "shots": shots}
     return (
         "## 镜级契约恢复依据\n" + _json.dumps(context, ensure_ascii=False, separators=(",", ":")),
         "仅返回 shot_replacements，每项是 {shot_id, updates}。只修改 fields 明示的帧槽或字段；"
-        "kf 数组缺项请返回该 kfs 的完整数组，保留其余位置。不改根登记、关键帧、镜长、台词、"
-        "画面或未授权镜头，禁止编造离场/重置；无证据就不提交。联动目标必须整组给出。",
+        "kf 数组缺项请用字段名.kfs 返回完整数组，保留其余位置。不改根登记、关键帧、镜长、台词、"
+        "画面或未授权镜头，禁止编造离场/重置；无证据就不提交。联动目标必须整组给出。\n"
+        "离场只追加，不改原有转移；按 departures 原样用 name（不用 character）、from（有分区为 "
+        "space_id:region_id，否则为 space_id）、start/end（帧标识，不是秒数），to 固定为 absent。"
+        "event 必须引用本镜已有画面动作。例如（本镜动作已写明「甲跨出平台，离开平台。」）："
+        + _json.dumps(_LOCAL_EXIT_EXAMPLE, ensure_ascii=False, separators=(",", ":")),
     )

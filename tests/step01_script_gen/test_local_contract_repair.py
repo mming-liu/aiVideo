@@ -11,6 +11,7 @@ from shared import outbound_guard, step01_checkpoint
 from shared.spatial_contract import verified_spatial_transition_indexes
 from step01_script_gen.constraints import world_state as ws
 from step01_script_gen.orchestrator import commit, local_contract_repair as local, repair_accept, repair_round, repair_targets, runtime
+from step01_script_gen.orchestrator.repair_prompt import _LOCAL_EXIT_EXAMPLE, build_local_contract_turns
 
 
 def _actor(name, where="v1"):
@@ -88,7 +89,10 @@ def test_complete_buckets_before_cp2(monkeypatch, setup):
     with pytest.raises(ReachedCP2):
         commit._commit_step01_outputs(script, "", require_world_state=True)
     assert script == original and len(calls) == 1
-    assert "world_generation_coverage_missing" in calls[0].user_inputs[0]["content"]
+    content = calls[0].user_inputs[0]["content"]
+    assert "world_generation_coverage_missing" in content
+    context, _ = json.JSONDecoder().raw_decode(content.split("\n", 1)[1])
+    assert [sp["id"] for sp in context["evidence_read_only"]["registered_spaces_read_only"]] == ["v1"]
 
 
 @pytest.mark.parametrize("bad", ["out_of_bounds", "retime", "nested_registry"])
@@ -112,7 +116,7 @@ def test_reject_non_edit_and_unauthorized_change(setup, monkeypatch, bad):
         assert diagnostics[-1]["reason"] == "no_change"
 
 
-def test_carry_requires_verified_upstream_exit(setup):
+def test_carry_requires_verified_upstream_exit(setup, monkeypatch):
     calls, respond = setup
     a, b = _actor("甲"), _actor("乙")
     origin = _shot(1, [a, b])
@@ -130,13 +134,72 @@ def test_carry_requires_verified_upstream_exit(setup):
     decision = repair_accept.evaluate_per_shot_commit(
         s, wrong, ["shot_3"], collect_fn=lambda draft: local._collect(draft, ""))
     assert decision["per_shot"]["shot_3"]["reason"].startswith("new_blocking:")
+    diagnostics = []
+    actual = repair_round._repair_shot_warnings
+    monkeypatch.setattr(repair_round, "_repair_shot_warnings",
+                        lambda *a, **kw: actual(*a, repair_diag=diagnostics, **kw))
     respond(edge)
     assert _recover(s) is None  # No partial group, even though the edge itself is corrected.
+    assert diagnostics[-1]["reason"] == "local_contract_scope"
+    missing_event = deepcopy(exit_)
+    del missing_event["updates"]["spatial_transitions"][0]["event"]
+    respond(edge, missing_event)
+    assert _recover(s) is None
+    assert diagnostics[-1]["reason"] == "local_contract_scope"
     respond(edge, exit_)
     healed = _recover(s)
-    assert healed and not ws.generated_world_state_findings(healed) and len(calls) == 2
+    assert healed and not ws.generated_world_state_findings(healed) and len(calls) == 3
+    assert "仅内存：空间闭包预检占位" not in calls[0].user_inputs[0]["content"]
     assert verified_spatial_transition_indexes(healed)[1] == {0}
     assert not any(r["code"] == "world_visible_person_missing" for r in ws.replay_world_state(healed)["findings"])
+
+
+def test_unclosed_edge_does_not_send_or_write_cp2(setup, monkeypatch):
+    calls, respond = setup
+    origin = _shot(1, [_actor("甲"), _actor("乙")])
+    cut = _shot(2, [_actor("丙", "a1")], where="a1")
+    cut["spatial_continuity"] = {"mode": "reset", "basis": "切到另一处"}
+    script = _draft(origin, cut, _shot(3, [_actor("甲")], prev=2), _shot(4, [_actor("甲")], prev=3))
+    original = deepcopy(script)
+    scope = local._scope(script, ws.generated_world_state_findings(script))
+    assert scope.targets == {"shot_3"} and not scope.departures
+    probe = deepcopy(script)
+    probe["shots"][2]["spatial_continuity"]["prev_shot"] = 1
+    assert not ws.generated_world_state_findings(probe)
+    assert any(r["shot_id"] == 4 and r["code"] == "world_visible_person_missing"
+               for r in ws.replay_world_state(probe)["findings"])
+
+    respond({"shot_id": "3", "updates": {"spatial_continuity.prev_shot": 1}})
+    monkeypatch.setattr(step01_checkpoint, "write", lambda *a, **kw: pytest.fail("unclosed CP2"))
+    saved, summary = commit._commit_step01_outputs(script, "", require_world_state=True)
+    assert not calls and script == original and saved == original
+    assert summary["repair_outcome"] == "world_generation_contract_incomplete"
+
+
+def test_prompt_demonstrates_verified_nonempty_exit():
+    replacement = _LOCAL_EXIT_EXAMPLE["shot_replacements"][-1]
+    events = replacement["updates"]["spatial_transitions"]
+    event, = events
+    space, region = event["from"].split(":")
+    row = _actor(event["name"], space)
+    row["support"]["region_id"] = region
+    sid = int(replacement["shot_id"])
+    shot = _shot(sid, [row], where=space, kfs=(2,))
+    shot["frame_layouts"]["lf"] = [
+        {"name": event["name"], "on_screen": False, "presence": "absent"},
+    ]
+    shot["spatial_transitions"] = deepcopy(events)
+    script = _draft(shot)
+    script["spatial_contract"]["spaces"] = [
+        {"id": space, "kind": "vehicle", "regions": [{"id": region}]},
+    ]
+    assert verified_spatial_transition_indexes(script)[sid] == {0}
+    assert not ws.replay_world_state(script)["findings"]
+    _, instructions = build_local_contract_turns({}, [], {}, {})
+    assert json.dumps(_LOCAL_EXIT_EXAMPLE, ensure_ascii=False, separators=(",", ":")) in instructions
+    del shot["spatial_transitions"][0]["event"]
+    assert not verified_spatial_transition_indexes(script)
+    assert any(f["code"] == "world_departure_unverified" for f in ws.replay_world_state(script)["findings"])
 
 
 @pytest.mark.parametrize("bad", ["legacy", "many_edges", "missing_root", "short_budget"])

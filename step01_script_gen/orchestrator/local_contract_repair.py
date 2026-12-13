@@ -10,7 +10,8 @@ from typing import NamedTuple
 
 from shared.outbound_guard import SendBlocked
 from shared.spatial_contract import (
-    contract_version, spatial_contract_findings, verified_spatial_transition_indexes,
+    ABSENT, _shot_timeline, contract_version, spatial_contract_findings,
+    verified_spatial_transition_indexes,
 )
 from step01_script_gen.constraints import world_state as ws
 from step01_script_gen.orchestrator import repair_accept as accept, scoring, runtime
@@ -112,7 +113,8 @@ def _scope(script, findings):
     replay = ws.replay_world_state(script, _trace=trace)
     exit_findings = {(_r["shot_id"], _r["frame_id"], _r["entity_id"]): _r
                      for _r in replay["findings"] if _r["code"] == _EXIT}
-    evidence = []
+    reasons = list(findings)
+    used_spaces = set()
     for row in findings:
         sid, code = row["shot_id"], row["code"]
         if sid not in shots:
@@ -122,8 +124,16 @@ def _scope(script, findings):
             if fid not in {"ff", "lf", *(f"kf{i}" for i in range(len(shots[sid].get("keyframes") or [])))}:
                 return None
             fields[sid].setdefault(_BUCKETS[code], set()).add(fid)
+            used_spaces.update(frames.get((sid, fid), ()))
+            shot = shots[sid]
+            used_spaces.add(ws._s(ws._obj(ws._at(shot, "frame_coverage", fid)).get("space_id")))
+            used_spaces.update(ws._s(x) for x in ws._seq(ws._at(shot, "frame_assets", fid)))
+            used_spaces.update(ws._space(ws._obj(x))[0] for x in ws._seq(ws._at(shot, "frame_layouts", fid)))
+            used_spaces.update(ws._s(ws._obj(x).get("space_id"))
+                               for x in ws._seq(ws._at(shot, "frame_prop_states", fid)))
         elif code == _EDGE:
             spaces = set().union(*(ids for (s, _), ids in frames.items() if s == sid))
+            used_spaces.update(spaces)
             prior_ids = {max((s for (s, _), ids in frames.items() if s < sid and x in ids), default=0)
                          for x in spaces} - {0}
             if len(prior_ids) != 1:
@@ -135,8 +145,6 @@ def _scope(script, findings):
             fields[sid]["spatial_continuity"] = set()
             predecessors[sid] = prev
             tail = replay["shots"][str(prev)]["lf"]
-            evidence.append({"target": sid, "prior": prev, "lf_desc": shots[prev].get("lf_desc"),
-                             "lf_state_read_only": tail})
             for (kind, actor), source in trace.tails.get(str(prev), {}).items():
                 if (kind != "person" or not source.unverified_since
                         or tail["people"].get(actor, ("", ""))[0] not in spaces):
@@ -147,14 +155,128 @@ def _scope(script, findings):
                     return None
                 fields[origin]["spatial_transitions"] = set()
                 departures[origin].add((actor, end))
-                evidence.append(exit_findings[(origin, end, actor)])
+                reason = exit_findings[(origin, end, actor)]
+                if reason not in reasons:
+                    reasons.append(reason)
         else:
             return None
     if not fields or len(fields) > accept._REPAIR_MAX_SHOTS_PER_ROUND:
         return None
     allowed = {str(sid): {f: sorted(slots) for f, slots in fs.items()} for sid, fs in fields.items()}
-    return _Scope(fields, predecessors, departures, {"fields": allowed, "sources": evidence,
-                   "registered_spaces_read_only": script["spatial_contract"]["spaces"]})
+    evidence = {
+        "fields": allowed,
+        "predecessors": {str(sid): prev for sid, prev in predecessors.items()},
+        "findings": [{key: row[key] for key in ("code", "shot_id", "frame_id", "entity_id", "field_path", "message")
+                      if row.get(key) not in (None, "")} for row in reasons],
+        "registered_spaces_read_only": [space for space in script["spatial_contract"]["spaces"]
+                                       if space["id"] in used_spaces],
+    }
+    return _Scope(fields, predecessors, departures, evidence)
+
+
+def _probe_slot(shot, field, fid, value):
+    """Set only an authorized slot on a private preflight copy."""
+    table = shot.setdefault(field, {})
+    if not isinstance(table, dict):
+        return False
+    if fid in ("ff", "lf"):
+        table[fid] = value
+        return True
+    kfs = table.setdefault("kfs", [])
+    index = int(fid[2:])
+    if not isinstance(kfs, list) or index > len(kfs):
+        return False
+    if index == len(kfs):
+        kfs.append(value)
+    else:
+        kfs[index] = value
+    return True
+
+
+def _departure_anchor(timeline, name, end):
+    """Find an explicit start without crossing an unknown frame."""
+    for i, (fid, states) in enumerate(timeline):
+        if fid != end:
+            continue
+        if states.get(name) != ABSENT:
+            return None
+        for earlier, rows in reversed(timeline[:i]):
+            state = rows.get(name)
+            if state is None:
+                return None
+            if state != ABSENT:
+                return earlier, state
+        return None
+    return None
+
+
+def _closure_precheck(script, novel, scope, before):
+    """Verify a structural witness on a disposable copy; never return that copy."""
+    probe = deepcopy(script)
+    shots = {shot["index"]: shot for shot in probe["shots"]}
+    for sid, prev in scope.predecessors.items():
+        shots[sid]["spatial_continuity"] = {"mode": "continuous", "prev_shot": prev}
+
+    anchors = []
+    for sid, exits in sorted(scope.departures.items()):
+        shot = shots[sid]
+        timeline = _shot_timeline(sid, shot, shots, proof=True)
+        for name, end in sorted(exits):
+            if (anchor := _departure_anchor(timeline, name, end)) is None:
+                return None
+            start, origin = anchor
+            anchors.append({"shot_id": sid, "name": name, "start": start, "end": end, "from": origin})
+            shot.setdefault("spatial_transitions", []).append({
+                "name": name, "start": start, "end": end, "from": origin, "to": ABSENT,
+                "event": "仅内存：空间闭包预检占位",
+            })
+
+    registered = ws._registrations(probe)
+    frames = ws._recurring_vehicle_frames(probe)
+    prop_slots = []
+    for sid, fields in scope.fields.items():
+        shot = shots[sid]
+        order = ("ff", *(f"kf{i}" for i, _ in enumerate(shot.get("keyframes") or [])), "lf")
+        for field in ("frame_coverage", "frame_assets", "frame_prop_states"):
+            for fid in order:
+                if fid not in fields.get(field, ()):
+                    continue
+                if field == "frame_prop_states":
+                    prop_slots.append((sid, fid))
+                    continue
+                if field == "frame_coverage":
+                    value = {"coverage": "unknown"}  # Shape witness only, not a framing inference.
+                else:
+                    value = [x for x in ws._seq(ws._at(shot, field, fid)) if ws._s(x) in registered]
+                    cov = ws._obj(ws._at(shot, "frame_coverage", fid))
+                    space = cov.get("space_id")
+                    if cov.get("coverage") == "full" and space in frames.get((sid, fid), ()) and space not in value:
+                        value.append(space)
+                if not _probe_slot(shot, field, fid, value):
+                    return None
+
+    if prop_slots:
+        snapshots = ws.replay_world_state(probe)["shots"]
+        for sid, fid in prop_slots:
+            shot = shots[sid]
+            rows = ws._seq(ws._at(shot, "frame_prop_states", fid))
+            kept = {}
+            for row in rows:
+                row = ws._obj(row)
+                if (name := ws._s(row.get("id"))) and ws._s(row.get("state")) in ws.PROP_STATES:
+                    kept.setdefault(name, row)
+            cov = ws._obj(ws._at(shot, "frame_coverage", fid))
+            for pid, prop in snapshots[str(sid)][fid]["props"].items():
+                if prop["state"] == "placed" and ws._covered(cov, prop["space_id"], prop["region_id"], registered):
+                    kept.setdefault(pid, {"id": pid, **prop})
+            if not _probe_slot(shot, "frame_prop_states", fid, list(kept.values())):
+                return None
+    if not scope.allows(script, probe) or ws.generated_world_state_findings(probe) or ws.spatial_binding_findings(probe):
+        return None
+    after = _collect(probe, novel)
+    if after.get("checker_failed") or not accept._blocking_record_keys(after) < accept._blocking_record_keys(before):
+        return None
+    return anchors
 
 
 def recover(script, novel, findings, *, bank=None, objects_bank=None, model=None):
@@ -176,6 +298,11 @@ def recover(script, novel, findings, *, bank=None, objects_bank=None, model=None
         before = _collect(script, novel)
         if before.get("checker_failed"):
             return None
+        anchors = _closure_precheck(script, novel, scope, before)
+        if anchors is None:
+            runtime._logger.info("[LOCAL-CONTRACT-REPAIR] 依赖未闭合：授权范围内的预演未通过；不发送")
+            return None
+        scope = scope._replace(evidence={**scope.evidence, "departures": anchors})
         with bind_send_guard(_OnePost()):
             repaired = repair_round._repair_shot_warnings(
                 deepcopy(script), novel, bank=bank, objects_bank=objects_bank,
