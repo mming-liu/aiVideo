@@ -13,7 +13,6 @@ import sys
 from pathlib import Path
 import json
 import re
-from typing import Optional
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(_PROJECT_ROOT))
@@ -345,23 +344,6 @@ def analyze_shot_distribution(script: dict, novel_text: str) -> dict:
     if not consistency_check_passed:
         consistency_message = f"⚠️ 警告：镜头 {missing_anchor_shots} 的主体是已知角色，但 Prompt 中缺少 [角色名: 特征] 格式的锚点，可能导致 Agnes AI 生成的人物不一致。"
 
-    # 5. 校验“蒙太奇空镜”规则（防止流水账）
-    # 规则：前 3 个镜头中，至少要有 1 个是环境空镜（main_subject 包含“空镜”、“特写”或不含人名）
-    opening_check_passed = True
-    opening_message = ""
-
-    first_three_shots = shots[:3]
-    has_opening_shot = any(
-        "空镜" in shot.get("main_subject", "") or
-        "特写" in shot.get("main_subject", "") or
-        shot.get("main_subject", "") not in defined_characters
-        for shot in first_three_shots
-    )
-
-    if not has_opening_shot and len(shots) > 3:
-        opening_check_passed = False
-        opening_message = "⚠️ 建议：开篇前 3 个镜头建议增加环境空镜或特写（如：烈日、知了、荷叶），避免直接切入人物导致节奏过快。"
-
     # 5.5 高潮镜对白覆盖（v6.62.8，09-09）——doubao_system.md R1(c)
     # 「高潮镜（climax kf）必有对白，禁止全镜沉默」此前**只写在 prompt 里、
     # 无任何检查**，于是规则形同虚设：09-09 实跑正片终于拍出高潮（镜 5/6/10
@@ -394,9 +376,6 @@ def analyze_shot_distribution(script: dict, novel_text: str) -> dict:
     if not consistency_check_passed:
         overall_status = "warning" if overall_status == "pass" else "fail"
         messages.append(consistency_message)
-    if not opening_check_passed:
-        overall_status = "warning" if overall_status == "pass" else "fail"
-        messages.append(opening_message)
 
     if overall_status == "pass":
         messages.append("✅ 分镜脚本质量优秀，符合蒙太奇拆分与角色一致性标准。")
@@ -588,7 +567,7 @@ def validate_script_gap(script: dict, novel_text: str) -> dict:
                 else ""
             ),
         },
-        "overall_pass": status == "pass" and not has_messages,
+        "overall_pass": status == "pass" and not has_messages and not low_coverage_shots,
     }
 
 

@@ -21,11 +21,15 @@ from __future__ import annotations
 import sys
 from pathlib import Path
 
+import pytest
+
 _ROOT = Path(__file__).resolve().parent.parent.parent
 if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
-from step01_script_gen.gap_analysis import analyze_shot_distribution, gap_needs_full_regen
+from step01_script_gen.gap_analysis import (
+    analyze_shot_distribution, gap_needs_full_regen, validate_script_gap,
+)
 from step01_script_gen.prompts import _load_gap_analysis_context
 from tests.step01_script_gen.conftest import make_script, make_shot
 
@@ -230,6 +234,48 @@ def test_gap_zero_climax_still_requires_full_regen():
 
 
 def test_gap_non_soft_warning_still_requires_full_regen():
-    """台词全哑、开篇空镜等非软告警仍走整稿重生."""
+    """高潮全哑不是软告警，仍走整稿重生."""
     v = _validation(["⚠️ 警告：高潮镜全部无台词，违反 R1(c)"])
     assert gap_needs_full_regen(v) is True
+
+
+@pytest.mark.parametrize(
+    ("opening_texture", "has_anchor", "climax_count", "silent", "low_coverage", "expected"),
+    [
+        (False, True, 3, False, False, (True, False)),
+        (True, False, 3, False, False, (False, False)),
+        (False, False, 3, False, False, (False, False)),
+        (False, True, 0, False, False, (False, True)),
+        (False, True, 2, False, False, (False, True)),
+        (False, True, 3, False, True, (False, True)),
+        (False, True, 3, True, False, (False, True)),
+        (True, True, 3, False, False, (True, False)),
+    ],
+    ids=[
+        "only-opening", "only-anchor", "opening-and-anchor", "zero-climax",
+        "insufficient-climax", "low-coverage", "silent-climax", "legal",
+    ],
+)
+def test_gap_opening_composition_does_not_control_full_regen(
+    opening_texture, has_anchor, climax_count, silent, low_coverage, expected,
+):
+    subject = "演练员"
+    action = "总闸落下"
+    shots = [
+        make_shot(
+            index=i,
+            main_subject="表盘特写" if opening_texture and i == 1 else subject,
+            prompt=f"[{subject}: 工装]" if has_anchor else "近景",
+            motion_desc=action if i <= climax_count else "查看仪表",
+            narration_segment="启动备用电路" if i <= climax_count and not silent else "",
+            core_keywords=["应急指示灯"] if i == 4 and low_coverage else [],
+        )
+        for i in range(1, 5)
+    ]
+    script = make_script(shots, characters=[{"identifier": subject}])
+    script["meta"] = {"climax_keywords": [action]}
+    validation = validate_script_gap(script, "")
+    assert validation["distribution"]["climax_shots"] == climax_count
+    assert bool(validation["low_coverage_shots"]) is low_coverage
+    assert (validation["overall_pass"], gap_needs_full_regen(validation)) == expected
+    assert not any("开篇前 3 个镜头" in m for m in validation["distribution"]["messages"])
