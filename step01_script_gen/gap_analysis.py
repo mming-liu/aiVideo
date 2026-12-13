@@ -397,25 +397,22 @@ def analyze_shot_distribution(script: dict, novel_text: str) -> dict:
 # ========================================================================
 
 def generate_gap_report(script_path: str, novel_path: str, chapter: int = 1) -> dict:
-    """Generate complete gap analysis report.
-
-    Args:
-        script_path: script_result.json path
-        novel_path: Novel file path
-        chapter: Chapter number
-
-    Returns:
-        Complete gap analysis report
-    """
+    """Standalone report: read the script and source from their given paths."""
     from shared.chapter_reader import extract_section
 
-    # Read script
     with open(script_path, "r", encoding="utf-8") as f:
         script = json.load(f)
+    return build_gap_report(
+        script, extract_section(novel_path, chapter),
+        chapter=chapter, script_path=script_path, novel_path=novel_path,
+    )
 
-    # Read novel chapter
-    novel_text = extract_section(novel_path, chapter)
 
+def build_gap_report(
+    script: dict, novel_text: str, *, chapter: int = 1,
+    script_path: str | None = None, novel_path: str | None = None,
+) -> dict:
+    """Report on the supplied draft and exact source, without reading either again."""
     report = {
         "meta": {
             "script_path": script_path,

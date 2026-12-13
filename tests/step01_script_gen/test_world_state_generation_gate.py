@@ -232,7 +232,12 @@ def _main_gap(monkeypatch, tmp_path, first, novel, seen, *, plan=None):
     monkeypatch.setattr(sys, "argv", ["step01_script_gen.main"])
     monkeypatch.delenv("STEP01_EPISODE", raising=False)
     monkeypatch.setattr(generation, "read_chapter", lambda *a, **k: novel)
-    monkeypatch.setattr(chapter_reader, "extract_section", lambda *a, **k: novel)
+    def unexpected_read(*_args, **_kwargs):
+        raise AssertionError("GAP report must not read or analyze the source again")
+
+    monkeypatch.setattr(chapter_reader, "extract_section", unexpected_read)
+    monkeypatch.setattr(chapter_reader, "_analyze_chapter_scenes", unexpected_read)
+    monkeypatch.setattr(runtime, "print_gap_report", lambda report: seen.update(report=report))
     if plan:
         monkeypatch.setattr(
             concurrent_extract, "extract_all_concurrent",
@@ -396,3 +401,22 @@ def test_duration_world_rejection_keeps_existing_count_truncation(monkeypatch):
     assert [row["index"] for row in actual["shots"]] == [1, 2, 3]
     assert regen._actual_shots_total(actual) == 30
     assert generated_world_state_findings(actual) == []
+
+
+@pytest.mark.parametrize("novel", ["巡检员逐项读出备用线路。", ""])
+def test_main_gap_report_passes_current_source_without_reader(monkeypatch, tmp_path, novel):
+    from step01_script_gen.orchestrator import runtime
+
+    first = _regen_example()
+    seen = {}
+
+    def no_regen():
+        raise AssertionError("the passing first draft must not regenerate")
+
+    monkeypatch.setattr(runtime, "create_service", no_regen)
+    assert _main_gap(monkeypatch, tmp_path, first, novel, seen) is first
+    report = seen["report"]
+    assert report["meta"]["novel_length"] == len(novel)
+    assert report["meta"]["shot_count"] == len(first["shots"])
+    assert report["summary"]["arc_valid"]
+    assert not (tmp_path / "script_result.partial.json").exists()

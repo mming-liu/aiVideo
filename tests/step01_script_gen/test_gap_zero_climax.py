@@ -18,6 +18,7 @@
 """
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -28,7 +29,8 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from step01_script_gen.gap_analysis import (
-    analyze_shot_distribution, gap_needs_full_regen, validate_script_gap,
+    analyze_shot_distribution, build_gap_report, gap_needs_full_regen, generate_gap_report,
+    validate_script_gap,
 )
 from step01_script_gen.prompts import _load_gap_analysis_context
 from tests.step01_script_gen.conftest import make_script, make_shot
@@ -279,3 +281,24 @@ def test_gap_opening_composition_does_not_control_full_regen(
     assert bool(validation["low_coverage_shots"]) is low_coverage
     assert (validation["overall_pass"], gap_needs_full_regen(validation)) == expected
     assert not any("开篇前 3 个镜头" in m for m in validation["distribution"]["messages"])
+
+
+def test_gap_standalone_path_reader_matches_in_memory_report(tmp_path, monkeypatch):
+    from shared import chapter_reader
+
+    source = "倒计时结束，机房备用电路切换完成。"
+    draft = make_script([make_shot(index=1, narration_segment=source)])
+    script_path, novel_path = str(tmp_path / "draft.json"), str(tmp_path / "source.txt")
+    Path(script_path).write_text(json.dumps(draft, ensure_ascii=False), encoding="utf-8")
+    reads = []
+
+    def read(path, chapter):
+        reads.append((path, chapter))
+        return source
+
+    monkeypatch.setattr(chapter_reader, "extract_section", read)
+    expected = build_gap_report(
+        draft, source, chapter=2, script_path=script_path, novel_path=novel_path)
+    assert reads == []
+    assert generate_gap_report(script_path, novel_path, 2) == expected
+    assert reads == [(novel_path, 2)]

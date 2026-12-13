@@ -611,21 +611,10 @@ def main() -> int:
                 if validation["overall_pass"]:
                     _mrt._logger.info(f"[GAP] 差距分析通过 (尝试 {attempt + 1}/{_gap_budget})")
                     with _mrt._timing_span("gap_analysis_sec", phase="gap_analysis"):
-                        # 保存脚本并生成完整报告
-                        partial_path = _mrt.CHAPTER_DIR / "script_result.partial.json"
-                        from shared.json_io import atomic_dump_json as _adj
-                        _adj(partial_path, _msc._strip_runtime_fields(script),
-                             ensure_ascii=False, indent=2)
-                        report = _mrt.generate_gap_report(
-                            str(partial_path),
-                            _mrt.resolve_novel_file(),
-                            _mrt.NOVEL_CHAPTER
-                        )
-                        # 打印报告摘要
-                        _mrt.print_gap_report(report)
-                        # 清理临时文件
-                        if partial_path.exists():
-                            partial_path.unlink()
+                        from step01_script_gen.gap_analysis import build_gap_report
+
+                        _mrt.print_gap_report(
+                            build_gap_report(script, novel_text, chapter=_mrt.NOVEL_CHAPTER))
                     break
                 if not _mrt.gap_needs_full_regen(validation):
                     _mrt._logger.warn(
