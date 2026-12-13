@@ -45,10 +45,14 @@ def test_router_whitelist(codes, voice_ctx, expected):
 
 
 def test_regeneration_feedback_lists_every_rejected_reason():
-    problems = [{"code": "main_events", "reason": "`main_events` 第 2 条不是字符串（int）"}]
+    problems = [
+        {"code": "main_events", "reason": "`main_events` 第 2 条不是字符串（int）"},
+        {"code": "lightweight_fact_carrier_invalid", "reason": "事实 5 绑定的节拍没有声音"},
+    ]
     block = lw._build_regen_feedback(problems)
-    assert "整稿重新输出" in block and "第 2 条不是字符串" in block
-    assert "合并节拍" in block and 'carrier="visual"' in block
+    assert "整稿重新输出" in block
+    assert block.splitlines()[3:] == [f"- {p['reason']}" for p in problems]
+    assert "合并节拍" not in block and 'carrier="visual"' not in block
     assert lw._build_regen_feedback([]) == ""
 
 

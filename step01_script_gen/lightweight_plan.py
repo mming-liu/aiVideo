@@ -1086,7 +1086,6 @@ def _build_regen_feedback(problems) -> str:
     return (
         "\n\n# 上一版未通过确定性校验，请整稿重新输出（不是只改声音）\n"
         + "\n".join(lines)
-        + '\n修正时必须同时满足全部约束：请合并节拍，并将非必须人声事实改为 carrier="visual"（无法放进约束内的内容，改由画面承载或并入其他事件）。'
     )
 
 
