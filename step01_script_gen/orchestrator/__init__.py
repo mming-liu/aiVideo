@@ -15,7 +15,7 @@ MODULE_ORDER = (
     "finalize", "repair_targets",
     # R4-2.5（2026-12-06）：repair_round 的提示词拼装/回滚记账辅助，先于 repair_round
     "repair_prompt", "repair_feedback", "repair_round", "persist", "blocked_ledger",
-    "generation", "commit", "best_guard",
+    "generation", "local_contract_repair", "commit", "best_guard",
 )
 
 #: `outline.py` 的辅助模块（2026-11-28 S09）：不导入本包任何模块，也不进入

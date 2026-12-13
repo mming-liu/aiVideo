@@ -236,3 +236,19 @@ def build_fallback_prompt(base_prompt: str, parts: list, global_block: str,
         + retry_feedback
         + "\n".join(parts)
     )
+
+
+def build_local_contract_turns(shots_by_id, picked, feedback, evidence) -> tuple[str, str]:
+    """Only structured contract evidence and the specific observed target clips."""
+    fields = ("index", "spatial_continuity", "spatial_transitions", "frame_coverage",
+              "frame_assets", "frame_prop_states", "frame_layouts", "keyframes",
+              "ff_desc", "lf_desc", "motion_desc")
+    context = {"evidence_read_only": evidence, "shots": {
+        tid: {f: shots_by_id[tid][f] for f in fields if f in shots_by_id[tid]} for tid in picked
+    }, "findings": feedback}
+    return (
+        "## 镜级契约恢复依据\n" + _json.dumps(context, ensure_ascii=False, separators=(",", ":")),
+        "仅返回 shot_replacements，每项是 {shot_id, updates}。只修改 fields 明示的帧槽或字段；"
+        "kf 数组缺项请返回该 kfs 的完整数组，保留其余位置。不改根登记、关键帧、镜长、台词、"
+        "画面或未授权镜头，禁止编造离场/重置；无证据就不提交。联动目标必须整组给出。",
+    )

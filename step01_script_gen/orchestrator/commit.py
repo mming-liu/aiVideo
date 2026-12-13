@@ -635,7 +635,20 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     if is_v1(script) and requires_generated_world_state(script):
         # Cached typed drafts must satisfy the same admission as fresh drafts.
         require_world_state = True
-    if require_world_state and (_world_blocks := generated_world_state_findings(script)):
+    if (require_world_state and (_world_blocks := generated_world_state_findings(script))
+            and director_repair is None and not is_director_projection(script)):
+        from step01_script_gen.orchestrator import local_contract_repair as _mlc
+
+        _recovered = _mlc.recover(
+            script, novel_text, _world_blocks, bank=(hook_ctx or {}).get("bank"),
+            objects_bank=(hook_ctx or {}).get("objects_bank"), model=audit_model,
+        )
+        if _recovered is not None and not generated_world_state_findings(_recovered):
+            if not source_revision:
+                source_revision = compute_script_revision(script)
+                source_aliases = _mbl._revision_aliases_or_empty(script)
+            script, _world_blocks = _recovered, []
+    if require_world_state and _world_blocks:
         detail = "新版跨镜状态声明不完整：%s" % _world_blocks[0]["message"]
         _mrt._logger.error(f"[COMMIT] x {detail}")
         _write_blocked_manifest(compute_script_revision(script), run_id=run_id,

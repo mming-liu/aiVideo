@@ -145,6 +145,7 @@ def _repair_shot_warnings(
     defer_targets: set | None = None,
     effect_state: dict | None = None,
     audit_relations: dict | None = None,
+    local_contract=None,
 ) -> dict:
     """整镜替换 + 按镜独立提交（Per-Shot Commit）定向修复循环."""
     if not isinstance(script, dict):
@@ -153,7 +154,9 @@ def _repair_shot_warnings(
     from step01_script_gen.constraints.world_state import WORLD_SOURCE_CODES, summarize_world_state_sources
     from step01_script_gen.repair_fields import _target_id_of
 
-    rounds = max(1, int(max_rounds))
+    _collect = local_contract.collect if local_contract is not None else _msc._collect_repair_warnings
+
+    rounds = 1 if local_contract is not None else max(1, int(max_rounds))
     retry_snap = dict(retry_state or {})
     prior_rev = str(retry_snap.get("source_revision") or "")
     cur_rev = compute_script_revision(script)
@@ -192,7 +195,7 @@ def _repair_shot_warnings(
         if isinstance(script.get("hook"), dict):
             shots_by_id["hook"] = script["hook"]
 
-        per_shot_raw = _msc._collect_repair_warnings(script, novel_text)
+        per_shot_raw = _collect(script, novel_text)
         raw_issues = (per_shot_raw or {}).get("issues") or []
         per_shot_dict = dict(per_shot_raw or {})
         per_shot_dict["issues"] = [
@@ -277,6 +280,8 @@ def _repair_shot_warnings(
                     pool.setdefault(tid, None)
 
         excluded_all = rejected_targets | defer
+        if local_contract is not None:
+            excluded_all |= pool.keys() - local_contract.targets
         if not (pool.keys() - excluded_all):
             _mrt._logger.info(f"[REPAIR R{rnd}/{rounds}] 无可修复目标，结束修复循环")
             break
@@ -285,6 +290,8 @@ def _repair_shot_warnings(
         groups, _, oversize = _mtg._linked_repair_groups(
             blocking_audit, shots_by_id, pool.keys() - excluded_all, cap=_mrc._REPAIR_MAX_SHOTS_PER_GROUP,
         )
+        if local_contract is not None:
+            groups = [frozenset(local_contract.targets)]
         signatures = _target_signatures(shots_by_id, pool, det, model_keys, groups, references)
         delayed = {tid for tid, sig in signatures.items() if failures.get(tid) == sig}
         correct = correction_targets & (pool.keys() - excluded_all)
@@ -338,7 +345,7 @@ def _repair_shot_warnings(
                                 "unchanged_failures": sorted(delayed),
                                 "budget_deferred": sorted(budget_deferred),
                                 "correction_targets": sorted(scheduled_corrections)})
-        if not picked:
+        if not picked or (local_contract is not None and set(picked) != local_contract.targets):
             break
         shot_items = _mrf.deterministic_lines(records, per_shot_dict.get("shots"), shots_by_id)
         for tid, entries in audit_by_shot.items():
@@ -371,21 +378,26 @@ def _repair_shot_warnings(
                 for tid in picked
             },
         }
-        input_turn = _mrp.build_input_turn(picked, shots_by_id, bank, novel_text, blocking_audit,
-                                           script=script)
         round_feedback = retry_feedback
         if correction_targets:
             round_feedback = (
                 f"{retry_feedback}本轮配对纠错目标：{', '.join(sorted(scheduled_corrections))}。\n"
                 if scheduled_corrections else ""
             )
-        repair_turn = _mrp.build_repair_turn(
-            feedback_json, "", round_feedback, "", shots_by_id, picked,
-        )
-        fallback_prompt = _mrp.build_fallback_prompt(
-            "", parts, _mrp.build_global_block(label_total), "", round_feedback, "",
-            shots_by_id, picked,
-        )
+        if local_contract is not None:
+            input_turn, repair_turn = _mrp.build_local_contract_turns(
+                shots_by_id, picked, feedback_json, local_contract.evidence)
+            fallback_prompt = input_turn + "\n\n" + repair_turn
+        else:
+            input_turn = _mrp.build_input_turn(picked, shots_by_id, bank, novel_text, blocking_audit,
+                                               script=script)
+            repair_turn = _mrp.build_repair_turn(
+                feedback_json, "", round_feedback, "", shots_by_id, picked,
+            )
+            fallback_prompt = _mrp.build_fallback_prompt(
+                "", parts, _mrp.build_global_block(label_total), "", round_feedback, "",
+                shots_by_id, picked,
+            )
         if inheritance:
             state_feedback = _mrp.build_inheritance_block(inheritance)
             repair_turn += state_feedback
@@ -451,6 +463,7 @@ def _repair_shot_warnings(
                 temperature=0.0,
                 max_tokens=repair_cap,
                 json_schema=schema_obj,
+                **({"timeout_sec": _mrt._repair_timeout_sec()} if local_contract is not None else {}),
             )
             resp = service.generate(req)
         except Exception as exc:
@@ -579,10 +592,14 @@ def _repair_shot_warnings(
             break
 
         # 仅运行 3 个纯确定性同步，保护非目标镜头不被误改，然后统一重算 timecode
-        frozen = _mtg._snapshot_untargeted(before_round, applied_tids)
-        _apply_repair_deterministic_syncs(
-            merged, changed_tids=applied_tids, frozen_untargeted=frozen, bank=bank,
-        )
+        if local_contract is None:
+            frozen = _mtg._snapshot_untargeted(before_round, applied_tids)
+            _apply_repair_deterministic_syncs(
+                merged, changed_tids=applied_tids, frozen_untargeted=frozen, bank=bank,
+            )
+        elif rep_rejected or not local_contract.allows(before_round, merged):
+            _mtg._record_repair_unusable(repair_diag, rnd, reason="local_contract_scope")
+            break
 
         decision = _mrc.evaluate_per_shot_commit(
             before_round,
@@ -592,6 +609,7 @@ def _repair_shot_warnings(
             before_state=per_shot_dict,
             repair_groups=repair_groups,
             invalid_replacements={entry["id"] for entry in rep_rejected},
+            **({"collect_fn": lambda s: _collect(s, novel_text)} if local_contract is not None else {}),
         )
 
         if repair_diag is not None:
