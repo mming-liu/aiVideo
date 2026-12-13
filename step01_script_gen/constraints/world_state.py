@@ -70,6 +70,8 @@ coverage 为 "full" 或 "partial" 时必须同时填写已登记的 space_id；
  "spatial_transitions":[]}]}
 交稿前逐镜逐帧核对：三个分帧字段的 ff、lf、kfs 均在；三个 kfs 都与 keyframes 等长、同序；
 不是把全镜压成一份清单。没有空间转移可写 spatial_transitions=[]；有则按实写人物、from/to、start/end 与 event。
+再次出现同一载具或空间时必须填 spatial_continuity：{"mode":"continuous","prev_shot":上一次使用该空间的镜号}；
+中间穿插其他空间镜时仍指向该空间的上一次使用镜；仅明确跳时/转场才填 {"mode":"reset","basis":"具体依据"}，不得省略。
 """.strip()
 
 def _obj(value):

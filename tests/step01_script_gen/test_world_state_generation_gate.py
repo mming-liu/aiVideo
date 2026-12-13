@@ -429,6 +429,12 @@ def test_prompt_world_state_example_is_an_executable_contract():
         'coverage 为 "full" 或 "partial" 时必须同时填写已登记的 space_id；\n'
         '画面不对应任何已登记空间实例或无法确定取景覆盖时，coverage 一律写 "unknown"，不填 space_id。'
     ) in GENERATION_CONTRACT
+    assert (
+        '再次出现同一载具或空间时必须填 spatial_continuity：'
+        '{"mode":"continuous","prev_shot":上一次使用该空间的镜号}；\n'
+        '中间穿插其他空间镜时仍指向该空间的上一次使用镜；'
+        '仅明确跳时/转场才填 {"mode":"reset","basis":"具体依据"}，不得省略。'
+    ) in GENERATION_CONTRACT.partition("交稿前逐镜逐帧核对：")[2]
     # Validate the exact JSON shown to the model, without supplementing any fields.
     doc, _ = json.JSONDecoder().raw_decode(GENERATION_CONTRACT.split("两镜空间示例：", 1)[1].lstrip())
     first, shot = doc["shots"]
