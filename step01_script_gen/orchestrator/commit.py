@@ -534,6 +534,31 @@ def compress_minor_overtime_silent_shots(script: dict, *, max_sec: "float | None
     return True
 
 
+def project_submission_candidate(script, novel_text, *, label, repaired_shot_indices=(), require_world_state=False):
+    """Single deterministic projection for submission and resume preflight."""
+    from step01_script_gen.constraints.world_state import blocking_generated_world_state_findings
+    from step01_script_gen.director_projection import is_director_projection
+    # 投影算法只此一份（离线交付工具调同一个函数）：复制、hook 归一、finalize、
+    # 剥运行字段、绑 revision。返回错误 ⇒ 由调用方决定 BLOCK。
+    _out, _errs = _mfz.project_for_commit(
+        script, novel_text, label=label,
+        repair_shot_indices=repaired_shot_indices or None,
+    )
+    if _errs:
+        raise _mfz.FinalizeError("; ".join(_errs))
+    if require_world_state and (_missing := blocking_generated_world_state_findings(_out)):
+        raise _mfz.FinalizeError(_missing[0]["message"])
+    if not is_director_projection(_out) and compress_minor_overtime_silent_shots(_out):
+        from step01_script_gen.quality_issues import final_time_invariant_issues
+        _inv = final_time_invariant_issues(_out)
+        if _inv:
+            raise _mfz.FinalizeError(
+                "; ".join(f"{i.code}@shot{i.shot_id}: {i.message}" for i in _inv)
+            )
+        _mrt.ensure_script_revision(_out)
+    return _out
+
+
 def _commit_step01_outputs(script: dict, novel_text: str, *,
                            plan: "dict | None" = None,
                            hook_ctx: "dict | None" = None,
@@ -544,7 +569,9 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                            bind_identity: bool = False,
                            prior_handoff_revision: "str | None" = None,
                            require_world_state: bool = False,
-                           director_repair=None) -> tuple:
+                           director_repair=None,
+                           restored_shot_indices=(),
+                           expected_resume_revision=None) -> tuple:
     """**唯一最终提交点**：三条入口（正常 / 缓存 / BEST-GUARD）都只走这里.
 
     `source_revision` / `source_aliases`：BEST-GUARD 选中的**历史快照自身**的
@@ -712,6 +739,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
 
     # ---- 1. hook QC / 必要的 hook regen（允许语义写入的最后阶段之前）----
     if (not is_director_projection(script) and _mfz._is_hook_enabled()
+            and expected_resume_revision is None
             and hook_ctx is not None and isinstance(script.get("hook"), dict)):
         try:
             _ensure_hook_quality(script, novel_text=novel_text, **hook_ctx)
@@ -723,7 +751,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     # 重建」这条规则因此要在**两个 pass** 上都成立，而不是只在修复轮内成立。
     # （必须声明在 `_finalize` **之前**：闭包按调用时解析，而 `_finalize` 在下面
     #   就被调了一次。）
-    _effect_state: dict = {"repaired_shot_indices": set(), "revision": ""}
+    _effect_state: dict = {"repaired_shot_indices": set(restored_shot_indices), "revision": ""}
 
     def _finalize(_s):
         if is_director_projection(_s) and director_repair is None:
@@ -733,29 +761,14 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 director_repair.verify_candidate(_s)
             except ValueError as exc:
                 raise _mfz.FinalizeError(str(exc)) from exc
-        _repaired = frozenset(_effect_state.get("repaired_shot_indices") or ())
-        # 投影算法只此一份（离线交付工具调同一个函数）：复制、hook 归一、finalize、
-        # 剥运行字段、绑 revision。返回错误 ⇒ 由调用方决定 BLOCK。
-        _out, _errs = _mfz.project_for_commit(
-            _s, novel_text, label=label,
-            repair_shot_indices=_repaired or None,
-        )
-        if _errs:
-            raise _mfz.FinalizeError("; ".join(_errs))
-        if require_world_state and (_missing := blocking_generated_world_state_findings(_out)):
-            raise _mfz.FinalizeError(_missing[0]["message"])
-        if not is_director_projection(_out) and compress_minor_overtime_silent_shots(_out):
-            from step01_script_gen.quality_issues import final_time_invariant_issues
-            _inv = final_time_invariant_issues(_out)
-            if _inv:
-                raise _mfz.FinalizeError(
-                    "; ".join(f"{i.code}@shot{i.shot_id}: {i.message}" for i in _inv)
-                )
-            _mrt.ensure_script_revision(_out)
-        return _out
+        return project_submission_candidate(
+            _s, novel_text, label=label, require_world_state=require_world_state,
+            repaired_shot_indices=_effect_state["repaired_shot_indices"])
 
     try:
         script = _finalize(script)
+        if expected_resume_revision is not None and compute_script_revision(script) != expected_resume_revision:
+            raise _mfz.FinalizeError("resume_projection_drift: preflight and commit do not match")
     except _mfz.FinalizeError as exc:
         # finalize **正常返回但报告了错误**：不审计、不建 staged、不写三份产物，
         # 只写 BLOCK manifest 让下游知道这一版没有通过。`script` 仍是进入时的基线
@@ -1430,7 +1443,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         _paired = _mps._paired_repair_budget()
         if _paired["short"]:
             _mps._persist_repair_round(script, round_no=_attempt, audit=audit,
-                                  novel_text=novel_text)
+                                  novel_text=novel_text,
+                                  repaired_shot_indices=_effect_state["repaired_shot_indices"])
             summary["repair_outcome"] = "budget_exhausted"
             summary["budget_paired_precheck"] = _paired
             summary["detail"] = (
@@ -1660,7 +1674,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         # M2.2（2026-11-16）：**先落盘再复审**——采纳即快照。修复已经花钱且通过
         # finalize/契约两道门，若随后的复审被发送上限或网络拦下，本轮成果不得丢失。
         summary["repair_round_snapshot"] = _mps._persist_repair_round(
-            _cand, round_no=_attempt + 1, audit=audit, novel_text=novel_text)
+            _cand, round_no=_attempt + 1, audit=audit, novel_text=novel_text,
+             repaired_shot_indices=_effect_state["repaired_shot_indices"])
         # M-A2（2026-11-17，用户复核第 3 条）：**采纳稿持久化失败必须阻断后续调用**。
         # "写失败只告警"对辅助检查点可以，对"已花钱且已采纳的修复稿"不行——继续发
         # 修后复审，只会产出一份无法恢复的结论。这里直接停，并把原因写进终局。
@@ -1705,6 +1720,21 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         _mrt._logger.warn(f"[COMMIT] x {summary['detail']}")
         blocking = blocking or [{"code": "revision_changed_after_audit",
                                  "severity": "blocking", "message": summary["detail"]}]
+
+    # Candidate admission is not publication admission. Re-read the actual
+    # candidate after all normalization, repairs, and semantic review.
+    from shared.speech_execution import gate_problems, rejects
+    _speech_execution, _speech_problems = gate_problems(
+        script, plan=plan, require_broadcast=_mrt.COMPLIANCE_AUTO_FIX)
+    _speech_rejects = rejects(_speech_problems)
+    if _speech_rejects:
+        _mps.dump_speech_blocked(_mrt.CHAPTER_DIR, script=script, plan=plan,
+                                 execution=_speech_execution, problems=_speech_problems,
+                                 where="提交发声验收")
+        blocking.extend({**p, "severity": "blocking", "shot_id": p.get("shot_index"),
+                         "message": p.get("reason", "")} for p in _speech_rejects
+                        if not any(b.get("code") == p.get("code")
+                                   and str(b.get("shot_id")) == str(p.get("shot_index")) for b in blocking))
 
     # S05（2026-11-11）：审计的**实际结论状态**贯通到提交摘要、提交清单与额度收据。
     # 此前它只在 BLOCK 分支里作为局部变量存在，COMMITTED 的 `step01_commit.json`

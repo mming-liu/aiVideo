@@ -734,8 +734,7 @@ def test_wp3_mouth_conflict_is_projected_as_visual_risk_with_location():
     assert issue.shot_id == 5 and issue.entity_id == "甲"
     assert "voice_ref=D1" in issue.evidence
     assert issue.repairable is True
-    assert {t["field_path"] for t in issue.repair_targets} == {
-        "speech.windows", "speech.mouth_blocks"}
+    assert {t["field_path"] for t in issue.repair_targets} == {"speech.windows"}
 
 
 def test_wp3_no_mouth_conflict_when_intervals_do_not_overlap():
@@ -796,3 +795,24 @@ def test_empty_speech_block_on_visual_shot_keeps_real_speech_gate():
         invalid["shots"][-1].update(shot_changes)
         with pytest.raises(se.SpeechExecutionBlocked):
             main._speech_gate(invalid, plan, None)
+
+
+def test_candidate_admission_does_not_authorize_deleting_mouth_facts():
+    from copy import deepcopy
+
+    from step01_script_gen.main import _speech_gate
+    from step01_script_gen.repair_fields import validate_shot_replacement_invariants
+
+    original = make_shot(windows=[make_window(start=1.0, end=5.0)])
+    original["frame_layouts"] = {"ff": [], "lf": [], "kfs": []}
+    script = make_script(shot=original)
+    plan = script["chapter_outline"]
+    assert _speech_gate(script, plan, None, allow_candidate_repair=True)["status"] == se.STATUS_INVALID
+    dropped = deepcopy(original)
+    dropped["speech"]["mouth_blocks"] = []
+    result, why = validate_shot_replacement_invariants(original, dropped, script_before=script)
+    assert result is None and "占嘴事实只读" in why
+    shifted = deepcopy(original)
+    shifted["speech"]["windows"][0].update(start_sec=3.0, end_sec=8.0)
+    result, why = validate_shot_replacement_invariants(original, shifted, script_before=script)
+    assert result is not None, why

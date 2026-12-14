@@ -85,3 +85,5 @@ ZCode 与 OpenCode 已于 2026-12-05 从本机卸载，其在项目内遗留的�
 ## 7. Step01 冻结稿恢复核验
 
 - [2026-12-14：cd0f7faf 禁网核验](step01-cd0f7faf-offline-restore-2026-12-14.md)：同稿 WP8 请求可构建，原生断点恢复身份未闭合。
+
+- [2026-12-15：架构减法第 4–6 步](step01-architecture-reduction-offline-2026-12-15.md)：发声候选与交付分离、根因调度、候选恢复投影对齐。

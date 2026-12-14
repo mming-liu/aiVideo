@@ -13,7 +13,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
@@ -105,7 +104,8 @@ def test_run_dry_run_pending_candidate_skips_reuse(chapter, monkeypatch, capsys)
     assert data["ok"] is True
     assert data["audit_reusable"] is False
     assert data["next_action"] == "reaudit_pending_candidate"
-    assert data["script_revision"] == chapter["pending_revision"]
+    assert data["snapshot_revision"] == chapter["pending_revision"]
+    assert len(data["script_revision"]) == 64
     assert data["pending_candidate"] == str(chapter["pending"].resolve())
 
     # 只在临时章节落 CP1 检查点；没有正式产物路径参与。

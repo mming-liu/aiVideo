@@ -124,7 +124,7 @@ def _normalize_speech_text_spans(script, plan, *, logger=None):
     return _changes
 
 
-def _speech_gate(script, plan, chapter_dir, *, logger=None):
+def _speech_gate(script, plan, chapter_dir, *, logger=None, allow_candidate_repair=False):
     """终稿**发声契约门**（S03）：reject 级阻断，advisory 只记录，诊断落盘.
 
     位置：`check_event_contract` / `check_script_dialogue_integrity` **之后**、
@@ -166,6 +166,10 @@ def _speech_gate(script, plan, chapter_dir, *, logger=None):
     for _p in _bad:
         _log.error("[SPEECH] reject %s@%s %s" % (
             _p.get("code"), _p.get("shot_index", "-"), str(_p.get("reason"))[:80]))
+    # Only the conflict already collected by WP8 may reach candidate repair.
+    # All speech rejects still block final publication.
+    if allow_candidate_repair and all(p["code"] == "speech_mouth_conflict" for p in _bad):
+        return _execution
     # 结构化诊断在 `orchestrator/persist.py` 落盘（原子写、失败只告警）：
     # main.py 的 BEST-GUARD→main() 区间禁止出现落盘调用（既有静态守卫）。
     _mps.dump_speech_blocked(chapter_dir, script=script, plan=plan,
@@ -1272,7 +1276,8 @@ def main() -> int:
         # 承载声音（旁白/心声/对白）补窗口、旁白重复承载撤节拍（`persist._fill_…`）。
         _normalize_speech_text_spans(script, pre_extracted_outline)
         _mps._fill_missing_narration_windows(script, pre_extracted_outline)
-        _speech_gate(script, pre_extracted_outline, _mrt.CHAPTER_DIR)
+        _speech_gate(script, pre_extracted_outline, _mrt.CHAPTER_DIR,
+                     allow_candidate_repair=True)
         from step01_script_gen.constraints.world_state import (
             blocking_generated_world_state_findings, requires_generated_world_state,
         )

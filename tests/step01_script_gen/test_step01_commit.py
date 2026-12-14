@@ -1923,3 +1923,21 @@ def test_unknown_frame_asset_blocks_before_paid_semantic_audit(chapter, monkeypa
     assert summary["repair_outcome"] == "spatial_binding_invalid"
     assert any(r["code"] == "world_asset_unknown" for r in summary["blocking"])
     assert not (chapter / "script_result.json").exists()
+
+
+def test_final_speech_reject_blocks_even_after_clean_audit(chapter, monkeypatch):
+    import step01_script_gen.main as m
+    from shared import speech_execution
+
+    from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
+
+    _fake_audit(monkeypatch, lambda script, _round: _audit_payload(
+        script, scope=m.STEP01_AUDIT_SCOPE, fingerprint=RULE_SOURCE_FINGERPRINT))
+    problem = {"code": "speech_mouth_conflict", "severity": "reject",
+               "shot_index": 1, "reason": "overlap", "path": "shots[1].speech"}
+    monkeypatch.setattr(speech_execution, "gate_problems",
+                        lambda *args, **kwargs: ({"status": "invalid"}, [problem]))
+    _, summary = m._commit_step01_outputs(_script(), "")
+    assert summary["status"] == "BLOCK"
+    assert "speech_mouth_conflict" in {v["code"] for v in summary["blocking"]}
+    assert not m.OUTPUT_FILE.exists()

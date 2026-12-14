@@ -200,7 +200,8 @@ def test_auto_pointer_dry_run_zero_formal_artifacts_and_calls(chapter, monkeypat
     assert data["discovery"] == "auto_pointer"
     assert data["next_action"] == "reaudit_pending_candidate"
     assert data["pending_candidate"] == str(chapter["pending"].resolve())
-    assert data["script_revision"] == chapter["pending_revision"]
+    assert data["snapshot_revision"] == chapter["pending_revision"]
+    assert len(data["script_revision"]) == 64
 
     after = {p.name for p in chapter["dir"].iterdir()}
     assert "step01_resume.json" not in after

@@ -248,7 +248,6 @@ def _snapshot_run_artifacts(script: dict | None = None, *, audit: dict | None = 
     配对删除同名 step01_*.log）。快照失败只告警，不影响主流程。
     """
     try:
-        import shutil
         import time as _time
         from shared.paths import snapshots_dir_for
         snap_dir = snapshots_dir_for(_mrt.OUTPUT_FILE.parent)
@@ -318,7 +317,7 @@ REPAIR_ROUND_POINTER = "_repair_round_pointer.json"
 
 
 def _persist_repair_round(script: dict, *, round_no: int, audit: "dict | None" = None,
-                          novel_text: str = "") -> dict:
+                          novel_text: str = "", repaired_shot_indices=()) -> dict:
     """**修复轮落盘不变量**（M2.2，2026-11-16）：采纳即落盘，先落盘再复审.
 
     实测教训（2026-11-16 19:01 与 22:35 两次）：定向修复已经花钱且
@@ -361,6 +360,7 @@ def _persist_repair_round(script: dict, *, round_no: int, audit: "dict | None" =
             "audit_path": str((audit or {}).get("_path") or ""),
             "audit_revision": str((audit or {}).get("input_revision") or ""),
             "novel_chars": len(novel_text or ""),
+            "repaired_shot_indices": sorted(repaired_shot_indices),
         })
         _adj(snap_dir / REPAIR_ROUND_POINTER, rec, ensure_ascii=False, indent=2)
         # M2.3 / CP4：第 k 轮修复已完成——同一份稿同时进检查点索引
@@ -369,7 +369,8 @@ def _persist_repair_round(script: dict, *, round_no: int, audit: "dict | None" =
             rec["checkpoint"] = _ckpt.write(
                 _mrt.OUTPUT_FILE.parent, _ckpt.CP4_REPAIR_ROUND_K_DONE, script=script,
                 audit=audit, round_no=int(round_no),
-                extra={"run_id": _mrt._step01_run_id()}, log=_mrt._logger)
+                extra={"run_id": _mrt._step01_run_id(),
+                       "repaired_shot_indices": rec["repaired_shot_indices"]}, log=_mrt._logger)
         except Exception as _degrade_exc:  # noqa: BLE001
             from shared.degrade import note_degraded as _note_degraded
             _note_degraded("step01_script_gen/main.py:_persist_repair_round", _degrade_exc)
@@ -411,7 +412,8 @@ def _persist_repair_round(script: dict, *, round_no: int, audit: "dict | None" =
                 _man = _resume.build_pending_manifest(
                     _mrt.OUTPUT_FILE.parent, audited_snapshot_path=_audited,
                     audit_path=_audit_path, pending_path=path,
-                    round_no=int(round_no), novel_text_path=_novel_src)
+                    round_no=int(round_no), novel_text_path=_novel_src,
+                    repaired_shot_indices=rec["repaired_shot_indices"])
                 _mp = _mrt.OUTPUT_FILE.parent / _resume.MANIFEST_NAME
                 _adj(_mp, _man, ensure_ascii=False, indent=2)
                 rec["resume_manifest"] = {"path": str(_mp), "written": True,

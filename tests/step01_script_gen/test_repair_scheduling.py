@@ -47,7 +47,7 @@ def test_actual_entry_ranks_issue_identity_before_feedback(monkeypatch):
         monkeypatch.setattr(rr._msc, "_collect_repair_warnings", lambda *_:
                             {"issues": record, "shots": {"shot_5": ["line"] * (100 if echo else 1)}})
         _, schedule, _, _ = _run(monkeypatch, script, [], audit=[advisory])
-        assert schedule["picked"] == ["shot_6", "shot_1", "shot_2", "shot_3"]
+        assert schedule["picked"] == ["shot_1", "shot_2", "shot_3", "shot_4"]
 
 
 def test_actual_entry_keeps_partial_failure_until_local_inputs_change(monkeypatch):
@@ -263,3 +263,14 @@ def test_world_sources_not_computed_for_unselected_or_nonblocking_records(monkey
     _, _, _, [no_source] = _run(monkeypatch, doc, [])
     assert no_source.user_prompt == old_req.user_prompt
     assert no_source.user_inputs == old_req.user_inputs
+
+
+def test_scheduling_weights_each_root_once_and_prioritizes_speech():
+    from step01_script_gen.orchestrator import repair_targets as targets
+
+    records = {"shot_12": {("spatial_support_missing", "12", str(i), "extra", "support")
+                           for i in range(5)},
+               "shot_3": {("speech_mouth_conflict", "3", "", "actor", "speech.windows")}}
+    counts, executable = targets.repair_scheduling_weights(records)
+    assert counts == {"shot_12": 1, "shot_3": 1}
+    assert list(targets._pick_repair_targets(records, counts, 2, executable=executable)) == ["shot_3", "shot_12"]

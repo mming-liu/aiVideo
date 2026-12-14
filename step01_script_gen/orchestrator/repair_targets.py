@@ -113,10 +113,20 @@ def _restore_untargeted(script: dict, snapshot: dict) -> int:
     return n
 
 
-def _pick_repair_targets(pool: dict, counts: dict, limit: int, excluded=(), *, delayed=(), correct=()) -> dict:
+def repair_scheduling_weights(det):
+    """Collapse repeated frame reports only for scheduling, never for acceptance."""
+    executable = {"speech_mouth_conflict", "speech_duration_over_shot_duration"}
+    counts = {tid: len({(code, entity) for code, _, _, entity, _ in keys})
+              for tid, keys in det.items()}
+    priority = {tid for tid, keys in det.items() if any(k[0] in executable for k in keys)}
+    return counts, priority
+
+
+def _pick_repair_targets(pool: dict, counts: dict, limit: int, excluded=(), *,
+                         delayed=(), correct=(), executable=()) -> dict:
     """Rank structured blockers, not feedback. Keep source order on ties."""
     candidates = (tid for tid in pool if tid not in excluded)
-    ordered = sorted(candidates, key=lambda tid: (tid not in correct, tid in delayed, -counts.get(tid, 0)))
+    ordered = sorted(candidates, key=lambda tid: (tid not in correct, tid in delayed, tid not in executable, -counts.get(tid, 0)))
     return {tid: pool[tid] for tid in ordered[:limit]}
 
 

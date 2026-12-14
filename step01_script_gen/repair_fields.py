@@ -320,11 +320,18 @@ def _pick_effective_duration(orig: dict, cand: dict) -> float | None:
         return None
 
 
-def _speech_problem_key(problem: dict) -> tuple[str, str, str]:
+def _speech_problem_target(problem: dict) -> str:
+    index = problem.get("shot_index")
+    return _target_id_of(index if index is not None else problem.get("shot_id"))
+
+
+def _speech_problem_key(problem: dict) -> tuple[str, ...]:
     return (
         str(problem.get("code") or ""),
-        str(problem.get("shot_id") or ""),
-        str(problem.get("message") or ""),
+        _speech_problem_target(problem),
+        str(problem.get("path") or ""),
+        str(problem.get("voice_ref") or ""),
+        str(problem.get("reason") or problem.get("message") or ""),
     )
 
 
@@ -405,6 +412,21 @@ def validate_shot_replacement_invariants(
         before_s = {"hook": copy.deepcopy(orig)} if is_hook else {"shots": [copy.deepcopy(orig)]}
         after_s = {"hook": copy.deepcopy(cand)} if is_hook else {"shots": [copy.deepcopy(cand)]}
 
+    # The declared action intervals are the baseline shared with speech validation.
+    # A repair can move a window; erasing the action ledger is not a repair.
+    old_speech, new_speech = orig.get("speech") or {}, cand.get("speech") or {}
+    old_mouth = old_speech.get("mouth_blocks") if isinstance(old_speech, dict) else None
+    if old_mouth and (not isinstance(new_speech, dict) or new_speech.get("mouth_blocks") != old_mouth):
+        return None, "speech_execution: 已有占嘴事实只读，请调整发声窗口，不得删改事实"
+
+    if old_mouth:
+        def window_bindings(speech):
+            return [{k: v for k, v in w.items() if k not in ("start_sec", "end_sec")}
+                    if isinstance(w, dict) else w for w in speech.get("windows") or ()]
+
+        if window_bindings(old_speech) != window_bindings(new_speech):
+            return None, "speech_execution: 发声归属、文本范围、可见性和同步要求只读"
+
     eff_plan = plan if isinstance(plan, dict) else (after_s.get("chapter_outline") or {})
     _, before_probs = gate_problems(before_s, plan=eff_plan, include_planned=True)
     _, after_probs = gate_problems(after_s, plan=eff_plan, include_planned=True)
@@ -416,7 +438,7 @@ def validate_shot_replacement_invariants(
     target_sid = "hook" if is_hook else f"shot_{orig.get('index')}"
     shot_rej = [
         p for p in rejects(after_probs)
-        if _target_id_of(p.get("shot_id")) == target_sid
+        if _speech_problem_target(p) == target_sid
     ]
     blocking_speech = shot_rej or new_rej
     if blocking_speech:

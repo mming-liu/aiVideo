@@ -47,7 +47,7 @@ def _narrow_modes(script, picked, groups, det, model_keys, audit_by_shot, witnes
         audit_codes = {r["code"].removeprefix("model_audit_") for _, r in audit_by_shot.get(tid, ())
                        if r["severity"] in ("hard", "visual_risk", "blocking")}
         if (len(hard) == 1 and tid not in audit_hard_targets
-                and next(iter(hard))[0] == "time_of_day_jump"):
+                and next(iter(hard))[0] == _mra.UPDATE_POLICIES["time_of_day"].deterministic_root):
             modes[tid] = "time_of_day"
         elif typed and not hard and audit_codes and audit_codes <= _SUBJECT_AUDIT_CODES:
             modes[tid] = "subject"
@@ -375,9 +375,10 @@ def _repair_shot_warnings(
                     correct.difference_update(group)
         delayed.difference_update(correct)
 
+        counts, executable = _mtg.repair_scheduling_weights(det)
         ranked = _mtg._pick_repair_targets(
-            pool, {tid: len(keys) for tid, keys in det.items()}, len(pool),
-            excluded=excluded_all, delayed=delayed, correct=correct,
+            pool, counts, len(pool), excluded=excluded_all,
+            delayed=delayed, correct=correct, executable=executable,
         )
         # Budget against canonical issue messages, not how the prompt groups or
         # repeats them. Budget remains a separate admission check after ranking.
@@ -438,13 +439,18 @@ def _repair_shot_warnings(
         narrow_modes = (_narrow_modes(script, picked, repair_groups, det, model_keys, audit_by_shot,
                                      prop_witnesses, audit_hard_targets=audit_hard_targets)
                         if local_contract is None else {})
-        time_targets = {tid for tid, mode in narrow_modes.items() if mode == "time_of_day"}
+        updates = {tid: _mra.UPDATE_POLICIES[mode] for tid, mode in narrow_modes.items()
+                   if mode in _mra.UPDATE_POLICIES}
+        time_targets = {tid for tid, policy in updates.items() if policy.preserve_untouched}
 
         shot_items = _mrf.deterministic_lines(records, per_shot_dict.get("shots"), shots_by_id)
-        for tid in time_targets:
-            # Adjacent optional fixes stay in audit output, not the writable repair task.
+        for tid, policy in updates.items():
+            if not policy.deterministic_root:
+                continue
+            # Optional fixes stay in the audit, not in this writable scope.
             audit_by_shot.pop(tid, None)
-            shot_items[tid] = [line for line in shot_items.get(tid, ()) if line.startswith("[time_of_day_jump]")]
+            prefix = f"[{policy.deterministic_root}]"
+            shot_items[tid] = [line for line in shot_items.get(tid, ()) if line.startswith(prefix)]
         for tid, entries in audit_by_shot.items():
             lines = shot_items.setdefault(tid, [])
             lines.extend(line for line, _ in entries if line not in lines)
@@ -522,6 +528,12 @@ def _repair_shot_warnings(
             and rec.get("code") in WORLD_SOURCE_CODES and rec.get("severity") == "hard"
             and _target_id_of(rec.get("shot_id")) in picked
         ]
+        if any(k[0] == "speech_mouth_conflict" for tid in picked for k in det.get(tid, ())):
+            guard = ("\n\n占嘴事实、台词正文、说话人和已登记的 mouth_blocks 只读。"
+                     "用原有 updates 修改 speech.windows，保留 voice_ref 和 text_span；"
+                     "只能把开口移到同镜可执行的非占嘴区间，不能改成旁白或删占嘴声明。")
+            input_turn += guard
+            fallback_prompt += guard
         if source_records and (sources := summarize_world_state_sources(script, source_records)):
             source_block = "\n\n## 状态来源（只读，不扩大写权）\n" + json.dumps(
                 sources, ensure_ascii=False, separators=(",", ":"))

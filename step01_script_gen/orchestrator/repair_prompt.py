@@ -103,8 +103,9 @@ def build_cut_context(shots_by_id, picked, *, narrow_modes=None) -> dict:
                 adjacent = chain[index]
                 shot = shots_by_id[adjacent]
                 fields = {field: shot[field]} if shot.get(field) else {}
-                if (narrow_modes or {}).get(tid) == "time_of_day":
-                    fields["time_of_day"] = shot.get("time_of_day")
+                policy = _mra.UPDATE_POLICIES.get((narrow_modes or {}).get(tid))
+                if policy:
+                    fields.update({name: shot.get(name) for name in policy.context_fields})
                 if fields:
                     cuts[side] = {"shot_id": adjacent, **fields}
         if cuts:

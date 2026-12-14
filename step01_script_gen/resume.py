@@ -173,7 +173,7 @@ PENDING_STATUS = "pending_reaudit"
 
 def build_pending_manifest(chapter_dir, *, audited_snapshot_path, audit_path,
                            pending_path, round_no: int, novel_text_path=None,
-                           plan_path=None, run_id: str = "") -> dict:
+                           plan_path=None, run_id: str = "", repaired_shot_indices=None) -> dict:
     """生成「**已审稿** + **待复审稿**」双块清单（M-A2，2026-11-17）.
 
     保留原硬约束：`audit` 只能证明 `snapshot_path` 那一份稿——两者 revision
@@ -207,6 +207,8 @@ def build_pending_manifest(chapter_dir, *, audited_snapshot_path, audit_path,
         "requires_fresh_audit": True,
         "status": "pending_reaudit",
     }
+    if repaired_shot_indices is not None:
+        man["pending_candidate"]["repaired_shot_indices"] = sorted(repaired_shot_indices)
     man["next_action"] = "reaudit_pending_candidate"
     man["audited"] = {
         "snapshot_path": man["snapshot_path"],
@@ -512,7 +514,8 @@ def build_auto_pointer_manifest(chapter_dir) -> dict:
     man = build_pending_manifest(
         chapter, audited_snapshot_path=audited_snapshot, audit_path=audit_path,
         pending_path=pending, round_no=round_no, novel_text_path=novel_text,
-        plan_path=plan_path, run_id=identity["run_id"])
+        plan_path=plan_path, run_id=identity["run_id"],
+        repaired_shot_indices=pointer.get("repaired_shot_indices"))
     man["auto_pointer"] = {
         "source": "repair_round_pointer",
         "pointer_path": str(pointer_path),
@@ -693,8 +696,6 @@ def run(manifest, *, dry_run: bool = False, max_sends: int = 0,
 
     import step01_script_gen.main as m
     from shared.config import duration_band
-    # 续验只允许“1 次修复 + 1 次最终审计”：显式覆盖 import 期常量。
-    m.STEP01_AUDIT_REPAIR_MAX_ROUNDS = max(0, int(audit_repair_rounds))
 
     chapter = Path(man["chapter_dir"]).resolve()
     got = Path(str(m.CHAPTER_DIR)).resolve()
@@ -755,6 +756,27 @@ def run(manifest, *, dry_run: bool = False, max_sends: int = 0,
     if not isinstance(plan, dict):
         raise ResumeError("冻结计划文件里没有 outline（plan_path 不是大纲缓存？）")
 
+    from step01_script_gen.orchestrator import commit, final_audit, finalize, scoring
+    from shared.quality_gate import compute_script_revision
+    _state = _pending if _pending_script is not None else man
+    _indices = _state.get("repaired_shot_indices", [])
+    _valid = {s.get("index") for s in script.get("shots") or [] if isinstance(s, dict)}
+    if (not isinstance(_indices, list)
+            or any(type(i) is not int or i not in _valid for i in _indices)
+            or len(set(_indices)) != len(_indices)):
+        raise ResumeError("复原的已接纳镜头集合无效")
+    try:
+        projected = commit.project_submission_candidate(
+            script, novel_text, label="恢复运行", repaired_shot_indices=_indices)
+    except finalize.FinalizeError as exc:
+        raise ResumeError(f"恢复投影失败: {exc}") from exc
+    projected_revision = compute_script_revision(projected)
+    # Legacy pending manifests already request a new audit, not a cache hit.
+    # Checkpoint manifests with explicit effect state are identity-bound.
+    _exact = _pending_script is None or "repaired_shot_indices" in _state
+    if _exact and projected_revision != compute_script_revision(script) and not accept_fresh_audit:
+        raise ResumeError("恢复投影改变 revision；不能从该断点继续；若确需转为新稿重审请显式授权")
+
     # M2.3 / CP1（2026-11-16）：**计划已核验**（静态 + 语义 + 冻结身份全过）——
     # 阶段边界即落盘。恢复入口从这里往下才可能花调用，落一个检查点让"卡在哪一步"
     # 变成可读数据。
@@ -783,9 +805,14 @@ def run(manifest, *, dry_run: bool = False, max_sends: int = 0,
             "next_action": man.get("next_action") or "reaudit_pending_candidate",
         }, ensure_ascii=False, indent=1))
     else:
-        expected_source = m._final_audit_source_identity(
-            script, novel_text, plan, man.get("channel_model"))
-        reusable = m._reusable_final_audit(script, expected_source_identity=expected_source)
+        model = man.get("channel_model")
+        expected_source = final_audit._final_audit_source_identity(projected, novel_text, plan, model)
+        quality = scoring._build_step01_quality_gate(projected, novel_text)
+        focus = final_audit._final_audit_focus(projected, quality)
+        identity = final_audit._final_audit_identity(
+            projected, novel_text, plan, focus, model, m._mrt._step01_run_id())
+        reusable = final_audit._reusable_final_audit(
+            projected, expected_identity=identity, expected_source_identity=expected_source)
         if reusable is None:
             # M2.3（2026-11-16）：**代码变更后必然走到这里**。`PROMPT_SOURCE_FINGERPRINT`
             # 哈希整个 `main.py`，改一行注释就换身份——旧审计按契约确实不可复用。此前
@@ -806,7 +833,8 @@ def run(manifest, *, dry_run: bool = False, max_sends: int = 0,
                     if _pending_note else str(man["script_revision"]))
         _dry = {
             "ok": True, "chapter_dir": str(chapter), "run_id": man["run_id"],
-            "script_revision": _rev_out,
+            "script_revision": projected_revision,
+            "snapshot_revision": _rev_out,
             # M2.3：不可复用时如实报 false（旧实现硬写 True，等于让预检表撒谎）
             "audit_reusable": reusable is not None,
             "audit_issues": len((reusable or {}).get("issues") or []),
@@ -831,6 +859,8 @@ def run(manifest, *, dry_run: bool = False, max_sends: int = 0,
         print(json.dumps(_dry, ensure_ascii=False, indent=1))
         return 0
 
+    from shared.send_cap import SendBudgetExceeded
+
     if not m._acquire_step01_lock():
         raise ResumeError("章节锁被占用（另有 Step01 在跑同一章）")
     # 2026-11-16：冻结续验的发送边界上限（总尝试 + 钩子分类尝试；0=不限）。
@@ -839,7 +869,7 @@ def run(manifest, *, dry_run: bool = False, max_sends: int = 0,
     _prev_guard = None
     if max_sends and int(max_sends) > 0:
         import requests as _requests
-        from shared.send_cap import CallCounter, SendBudgetExceeded
+        from shared.send_cap import CallCounter
         from shared.outbound_guard import install as _install_guard
         _real_post = _requests.post
         # M3.2：`transport=None` ⇒ 守卫内部持有 `requests.Session`（连接池复用 +
@@ -852,6 +882,8 @@ def run(manifest, *, dry_run: bool = False, max_sends: int = 0,
         # M2.1：装进进程内安装点——`_text_gen` 的**逻辑调用层**才会登记
         # （未安装时 `begin_for_schema` 是 no-op，计数只剩尝试层）。
         _prev_guard = _install_guard(_guard.guard)
+    previous_limit = scoring.STEP01_AUDIT_REPAIR_MAX_ROUNDS
+    scoring.STEP01_AUDIT_REPAIR_MAX_ROUNDS = max(0, int(audit_repair_rounds))
     try:
         from shared.call_ledger import set_ledger_path
         from shared.paths import chapter_runtime_dir_at
@@ -863,7 +895,8 @@ def run(manifest, *, dry_run: bool = False, max_sends: int = 0,
                 script, novel_text,
                 plan=plan, hook_ctx={"bank": bank, "objects_bank": objects},
                 audit_model=man["channel_model"] or None,
-                label="恢复运行", source_revision=man["script_revision"])
+                label="恢复运行", source_revision=man["script_revision"],
+                restored_shot_indices=_indices, expected_resume_revision=projected_revision)
         except SendBudgetExceeded as exc:
             print(json.dumps({
                 "status": "BLOCK", "reason": "send_budget_exhausted",
@@ -892,6 +925,7 @@ def run(manifest, *, dry_run: bool = False, max_sends: int = 0,
         print(json.dumps(out, ensure_ascii=False, indent=1))
         return 0 if out["status"] == "COMMITTED" else 2
     finally:
+        scoring.STEP01_AUDIT_REPAIR_MAX_ROUNDS = previous_limit
         if _prev_guard is not None or _guard is not None:
             from shared.outbound_guard import install as _install_guard
             _install_guard(_prev_guard)

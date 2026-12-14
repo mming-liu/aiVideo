@@ -2337,9 +2337,7 @@ def _speech_layout_sync_issues(script: dict) -> list[Issue]:
                 problem.get("actor"), problem.get("voice_ref"),
                 problem.get("overlap_start"), problem.get("overlap_end"))),
             repair_targets=[{"shot_id": str(shot_index),
-                             "field_path": "speech.windows"},
-                            {"shot_id": str(shot_index),
-                             "field_path": "speech.mouth_blocks"}],
+                             "field_path": "speech.windows"}],
             repairable=True))
     return issues
 

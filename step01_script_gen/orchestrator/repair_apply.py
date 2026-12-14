@@ -13,6 +13,8 @@ from __future__ import annotations
 import copy
 import json as _json
 import re
+from dataclasses import dataclass
+from typing import Callable
 
 from step01_script_gen.orchestrator import repair_props as _mrprop
 
@@ -209,10 +211,11 @@ def _check_subject_updates(shot, updates):
     if not isinstance(updates, dict) or not updates:
         raise ValueError("subject-only repair requires a nonempty updates object")
     frames = shot.get("keyframes") or []
+    policy = UPDATE_POLICIES["subject"]
     for key, value in updates.items():
-        if key in ("frame_layouts.ff", "frame_layouts.lf") and isinstance(value, list):
+        if key in policy.layouts and isinstance(value, list):
             continue
-        if key in ("ff_desc", "lf_desc", "prompt") and isinstance(value, str) and value.strip():
+        if key in policy.text_fields and isinstance(value, str) and value.strip():
             continue
         m = _SUBJECT_KF_PATH.fullmatch(key)
         if m and len(m[2]) < 6 and int(m[2]) < len(frames):
@@ -223,19 +226,38 @@ def _check_subject_updates(shot, updates):
         raise ValueError(f"subject-only repair cannot write {key!r}")
 
 
-_TIME_OF_DAY_WRITES = frozenset({"context_bridge", "time_of_day", "ff_desc", "motion_desc"})
-
-
-def _check_time_of_day_updates(updates):
+def _check_time_of_day_updates(_shot, updates):
     if not isinstance(updates, dict) or not updates:
         raise ValueError("time-of-day repair requires a nonempty updates object")
     from step01_script_gen.quality_issues import _VALID_TIME_OF_DAY
 
     for key, value in updates.items():
-        if key not in _TIME_OF_DAY_WRITES or not isinstance(value, str) or not value.strip():
+        if key not in UPDATE_POLICIES["time_of_day"].text_fields or not isinstance(value, str) or not value.strip():
             raise ValueError(f"time-of-day repair cannot write {key!r}")
         if key == "time_of_day" and value not in _VALID_TIME_OF_DAY:
             raise ValueError("time_of_day must be day, dusk or night")
+
+
+# Narrow updates use one envelope and compiler. Rules only define the writable
+# paths and value shape; root prop additions still use their atomic transaction.
+@dataclass(frozen=True)
+class UpdatePolicy:
+    validate: Callable
+    text_fields: tuple[str, ...]
+    layouts: tuple[str, ...] = ()
+    context_fields: tuple[str, ...] = ()
+    deterministic_root: str = ""  # A sole deterministic root excludes unrelated advisories.
+    preserve_untouched: bool = False
+
+
+UPDATE_POLICIES = {
+    "subject": UpdatePolicy(_check_subject_updates, ("ff_desc", "lf_desc", "prompt"),
+                            layouts=("frame_layouts.ff", "frame_layouts.lf")),
+    "time_of_day": UpdatePolicy(_check_time_of_day_updates,
+                                ("context_bridge", "time_of_day", "ff_desc", "motion_desc"),
+                                context_fields=("time_of_day",), deterministic_root="time_of_day_jump",
+                                preserve_untouched=True),
+}
 
 
 def prepare_narrow_replacements(replacements, script, shots, modes, witnesses, source_by_shot):
@@ -248,14 +270,10 @@ def prepare_narrow_replacements(replacements, script, shots, modes, witnesses, s
         try:
             if mode and ids.count(tid) != 1:
                 raise ValueError("duplicate narrow repair target")
-            if mode == "subject":
+            if policy := UPDATE_POLICIES.get(mode):
                 if item.keys() != {"shot_id", "updates"}:
-                    raise ValueError("subject-only repair accepts updates, not a whole shot")
-                _check_subject_updates(shots[tid], item["updates"])
-            elif mode == "time_of_day":
-                if item.keys() != {"shot_id", "updates"}:
-                    raise ValueError("time-of-day repair accepts updates only")
-                _check_time_of_day_updates(item["updates"])
+                    raise ValueError(f"{mode} repair accepts updates only, not a whole shot")
+                policy.validate(shots[tid], item["updates"])
             elif mode == "prop":
                 if item.keys() != {"shot_id", "prop_split"}:
                     raise ValueError("prop-only repair requires a prop_split decision")
@@ -357,7 +375,8 @@ def _apply_shot_replacements(
             rejected.append({"id": tid, "reason": err})
             continue
 
-        if (narrow_modes or {}).get(tid) == "time_of_day":
+        policy = UPDATE_POLICIES.get((narrow_modes or {}).get(tid))
+        if policy and policy.preserve_untouched:
             # The ordinary validator also normalizes duration fields. Keep that
             # validation, but don't write its normalization on a time-only job.
             validated = {**orig, **{key: validated[key] for key in item["updates"]}}
