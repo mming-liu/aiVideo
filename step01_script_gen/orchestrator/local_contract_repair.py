@@ -44,7 +44,7 @@ def _collect(script, novel):
     state = scoring._build_step01_quality_gate(deepcopy(script), novel)
     return {"checker_failed": state["checker_failed"], "issues": [
         *state["hard"], *state["visual_risk"],
-        *({**row, "severity": "hard"} for row in ws.generated_world_state_findings(script)),
+        *({**row, "severity": "hard"} for row in ws.blocking_generated_world_state_findings(script)),
     ]}
 
 
@@ -271,7 +271,7 @@ def _closure_precheck(script, novel, scope, before):
                     kept.setdefault(pid, {"id": pid, **prop})
             if not _probe_slot(shot, "frame_prop_states", fid, list(kept.values())):
                 return None
-    if not scope.allows(script, probe) or ws.generated_world_state_findings(probe) or ws.spatial_binding_findings(probe):
+    if not scope.allows(script, probe) or ws.blocking_generated_world_state_findings(probe) or ws.spatial_binding_findings(probe):
         return None
     after = _collect(probe, novel)
     if after.get("checker_failed") or not accept._blocking_record_keys(after) < accept._blocking_record_keys(before):
@@ -308,7 +308,7 @@ def recover(script, novel, findings, *, bank=None, objects_bank=None, model=None
                 deepcopy(script), novel, bank=bank, objects_bank=objects_bank,
                 model=model, max_rounds=1, local_contract=scope,
             )
-        if (not scope.allows(script, repaired) or ws.generated_world_state_findings(repaired)
+        if (not scope.allows(script, repaired) or ws.blocking_generated_world_state_findings(repaired)
                 or ws.spatial_binding_findings(repaired)):
             return None
         after = _collect(repaired, novel)

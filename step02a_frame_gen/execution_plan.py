@@ -899,9 +899,18 @@ def verify_plan_changes(plan: dict, script: dict, *,
         after["hook"] = {k: v for k, v in units[0].items()
                          if not str(k).startswith("_")}
     allowed = list((plan or {}).get("allowed_changes") or VISUAL_ALLOWED_CHANGES)
-    return validate_execution_changes(script, after, binding=binding,
-                                      allowed_changes=allowed,
-                                      protection=protection)
+    issues = validate_execution_changes(script, after, binding=binding,
+                                        allowed_changes=allowed, protection=protection)
+    stored = (plan or {}).get("spatial_context")
+    if not issues and isinstance(stored, dict) and "world_state_digest" in stored:
+        from shared.frame_world_projection import build_step02a_spatial_context
+
+        current = build_step02a_spatial_context(after) or {}
+        if script_digest(current.get("world_state_shots")) != stored["world_state_digest"]:
+            issues.append({"code": "plan_world_state_drift", "severity": "reject",
+                           "path": "visual_plan.spatial_context.world_state_digest",
+                           "message": "Current world-state replay changed; rebuild the visual plan"})
+    return issues
 
 
 def verify_plan_coverage(plan: dict, *, only_indices: set | None = None,

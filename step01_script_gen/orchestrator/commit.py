@@ -629,13 +629,13 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     # Fresh recurring-vehicle work must never silently take the legacy path.
     # Reject before CP2 (not a resumable validated draft) or another model call.
     from step01_script_gen.constraints.world_state import (
-        generated_world_state_findings, requires_generated_world_state,
+        blocking_generated_world_state_findings, requires_generated_world_state,
     )
     from shared.spatial_contract import is_v1
     if is_v1(script) and requires_generated_world_state(script):
         # Cached typed drafts must satisfy the same admission as fresh drafts.
         require_world_state = True
-    if (require_world_state and (_world_blocks := generated_world_state_findings(script))
+    if (require_world_state and (_world_blocks := blocking_generated_world_state_findings(script))
             and director_repair is None and not is_director_projection(script)):
         from step01_script_gen.orchestrator import local_contract_repair as _mlc
 
@@ -643,7 +643,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             script, novel_text, _world_blocks, bank=(hook_ctx or {}).get("bank"),
             objects_bank=(hook_ctx or {}).get("objects_bank"), model=audit_model,
         )
-        if _recovered is not None and not generated_world_state_findings(_recovered):
+        if _recovered is not None and not blocking_generated_world_state_findings(_recovered):
             if not source_revision:
                 source_revision = compute_script_revision(script)
                 source_aliases = _mbl._revision_aliases_or_empty(script)
@@ -742,7 +742,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         )
         if _errs:
             raise _mfz.FinalizeError("; ".join(_errs))
-        if require_world_state and (_missing := generated_world_state_findings(_out)):
+        if require_world_state and (_missing := blocking_generated_world_state_findings(_out)):
             raise _mfz.FinalizeError(_missing[0]["message"])
         if not is_director_projection(_out) and compress_minor_overtime_silent_shots(_out):
             from step01_script_gen.quality_issues import final_time_invariant_issues
@@ -1796,7 +1796,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         require_semantic_gate(
             staged["step01_quality.json"], staged["step01_audit.json"],
             staged_script, stage="step01")
-        if require_world_state and (_missing := generated_world_state_findings(staged_script)):
+        if require_world_state and (_missing := blocking_generated_world_state_findings(staged_script)):
             raise ValueError(_missing[0]["message"])
     except Exception as exc:
         summary["detail"] = f"staged 自验失败：{exc}"

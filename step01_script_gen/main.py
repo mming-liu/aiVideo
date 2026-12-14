@@ -1274,13 +1274,13 @@ def main() -> int:
         _mps._fill_missing_narration_windows(script, pre_extracted_outline)
         _speech_gate(script, pre_extracted_outline, _mrt.CHAPTER_DIR)
         from step01_script_gen.constraints.world_state import (
-            generated_world_state_findings, requires_generated_world_state,
+            blocking_generated_world_state_findings, requires_generated_world_state,
         )
         _require_world_state = requires_generated_world_state(script)
         _bg_selected, _bg_meta = _mbg._cross_run_best_guard(script, novel_text,
                                                        plan=pre_extracted_outline)
         if (_bg_selected is not None and _require_world_state
-                and generated_world_state_findings(_bg_selected)):
+                and blocking_generated_world_state_findings(_bg_selected)):
             _bg_selected = None
             _bg_meta = {"selected": False, "reason": "historical_world_state_incomplete"}
         if _bg_selected is not None:

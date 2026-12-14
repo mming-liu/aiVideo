@@ -372,12 +372,12 @@ def _bind_regen_plan_identity(baseline: dict, candidate: dict, *, plan) -> list:
 def _regen_world_state_problem(before: dict, candidate: dict) -> str:
     """Apply fresh-world admission without letting a replacement opt out."""
     from step01_script_gen.constraints.world_state import (
-        generated_world_state_findings, requires_generated_world_state,
+        blocking_generated_world_state_findings, requires_generated_world_state,
     )
 
     try:
         if requires_generated_world_state(before) or requires_generated_world_state(candidate):
-            findings = generated_world_state_findings(candidate)
+            findings = blocking_generated_world_state_findings(candidate)
             if findings:
                 return f"生成态世界状态不完整（{len(findings)} 项）：{findings[0]['message']}"
     except Exception as exc:

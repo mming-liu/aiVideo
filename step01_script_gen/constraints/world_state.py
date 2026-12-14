@@ -242,8 +242,9 @@ def summarize_world_state_sources(script: dict, records: list[dict]) -> list[dic
     return trace.summary()
 
 
-def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
-                       _projectable_placed: dict | None = None) -> dict:
+def _replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
+                        _projectable_placed: dict | None = None,
+                        _local_shots: frozenset[int] = frozenset()) -> dict:
     """Replay all linked shots; return JSON-serializable snapshots/findings.
 
     The temporal join is an explicit predecessor; carry is not inferred from
@@ -294,7 +295,7 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
         # Dropping an edge must not silently clear a known shared vehicle.
         link_missing = (typed and not edge and any(scene) and scene == previous.get("scene")
                         and bool(space_ids & previous.get("spaces", set())))
-        if link_missing:
+        if link_missing and sid not in _local_shots:
             prior = previous["lf"]
         reset = (typed and edge.get("mode") == "reset" and bool(_s(edge.get("basis"))))
         temporal = temporal_reset_transition(edge) if reset else ""
@@ -561,7 +562,7 @@ def requires_generated_world_state(script: dict) -> bool:
 
 
 def generated_world_state_findings(script: dict) -> list[dict]:
-    """Fresh-entry admission: an explicit contract must make the replay applicable.
+    """Raw generated-contract findings, including every structural missing edge.
 
     Scope is frozen by the caller from the generated candidate. Do not call
     this gate for legacy read-only consumption. Do not infer missing events,
@@ -627,6 +628,111 @@ def generated_world_state_findings(script: dict) -> list[dict]:
             add("world_generation_props_missing", f"frame_prop_states.{fid}",
                 f"镜 {sid}/{fid} 须显式记录已知持续道具，确无才填空数组。", sid=sid, fid=fid)
     return findings
+
+
+_EDGE_MISSING = "world_generation_edge_missing"
+_LINK_MISSING = "world_continuity_link_missing"
+_PERSON_MISSING = "world_visible_person_missing"
+
+
+def _local_candidates(script, generation):
+    """An absent key is not the same thing as an authored, invalid edge."""
+    missing = {r["shot_id"] for r in generation if r["code"] == _EDGE_MISSING}
+    if not missing:
+        return frozenset()
+    registration_findings = []
+    regions = _register_spaces(script, registration_findings)
+    if registration_findings:
+        return frozenset()
+    shots = [s for s in _seq(script.get("shots")) if isinstance(s, dict)]
+    ids = Counter(s["index"] for s in shots if type(s.get("index")) is int)
+
+    def bound(endpoint):
+        if endpoint == "absent":
+            return True
+        space, sep, region = _s(endpoint).partition(":")
+        return space in regions and (not sep or region in regions[space])
+
+    return frozenset(
+        shot["index"] for shot in shots
+        if type(shot.get("index")) is int and ids[shot["index"]] == 1
+        and shot["index"] in missing and "spatial_continuity" not in shot
+        # Do not let the missing-edge exception hide an authored unbound
+        # transition whose interval checker stopped at an unknown frame.
+        and all(isinstance(tr, dict) and bound(tr.get("from")) and bound(tr.get("to"))
+                for tr in _seq(shot.get("spatial_transitions")))
+    )
+
+
+def _finding_key(row):
+    return tuple(row.get(k) for k in ("code", "shot_id", "frame_id", "entity_id", "field_path"))
+
+
+def _consumer_state(replay):
+    # The immutable authored frame drives cast, space bindings, reference
+    # specs and coverage/QC questions. Replay contributes props (including
+    # held/lost/worn state) and appearance; comparing the full payload except
+    # raw occupancy is stronger than comparing those rendered lines.
+    # Raw occupancy remains in the real replay: plan and pair digests still
+    # change when an unconfirmed carry is dropped and must be revalidated.
+    return {
+        (sid, fid): {k: v for k, v in frame.items() if k != "people"}
+        for sid, frames in replay["shots"].items() for fid, frame in frames.items()
+    }
+
+
+def _admit_local_shots(script, candidates):
+    if not candidates:
+        return frozenset(), []
+    placed = {}
+    baseline = _replay_world_state(script, _projectable_placed=placed)
+    material = _consumer_state(baseline)
+    keys = {_finding_key(r) for r in baseline["findings"]}
+
+    def compare(local, eligible):
+        projectable = {}
+        alternative = _replay_world_state(script, _local_shots=local, _projectable_placed=projectable)
+        after = {_finding_key(r) for r in alternative["findings"]}
+        removed = keys - after
+        if (projectable != placed or _consumer_state(alternative) != material or after - keys
+                or any(k[0] != _PERSON_MISSING or k[1] not in eligible for k in removed)):
+            return None
+        return [row for row in baseline["findings"] if _finding_key(row) in removed]
+
+    # A guessed carry can propagate through other guessed cuts. A single
+    # check may remove their derivative rows, but the combined check may
+    # waive only findings inside the final admitted set, never an explicit link.
+    admitted = frozenset(sid for sid in candidates if compare(frozenset({sid}), candidates) is not None)
+    if not admitted:
+        return admitted, []
+    removed = compare(admitted, admitted)
+    return (admitted, removed) if removed is not None else (frozenset(), [])
+
+
+def blocking_generated_world_state_findings(script: dict) -> list[dict]:
+    """Blocking findings shared by entry, regen, recovery and staged commit."""
+    generation = generated_world_state_findings(script)
+    local, _ = _admit_local_shots(script, _local_candidates(script, generation))
+    return [r for r in generation if r["code"] != _EDGE_MISSING or r["shot_id"] not in local]
+
+
+def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
+                       _projectable_placed: dict | None = None) -> dict:
+    """Use shot-local replay only for proven projection-neutral missing edges."""
+    generation = generated_world_state_findings(script) if is_v1(_obj(script)) else []
+    local, removed = _admit_local_shots(script, _local_candidates(script, generation))
+    result = _replay_world_state(script, _trace=_trace, _projectable_placed=_projectable_placed,
+                                 _local_shots=local)
+    findings = result["findings"]
+    result["findings"] = [
+        {**r, "severity": "advisory", "repairable": False}
+        if r["code"] == _LINK_MISSING and r["shot_id"] in local else r
+        for r in findings
+    ] + [
+        {**r, "severity": "advisory", "repairable": False}
+        for r in [*removed, *(r for r in generation if r["code"] == _EDGE_MISSING and r["shot_id"] in local)]
+    ]
+    return result
 
 
 _SPATIAL_BINDING_CODES = frozenset({

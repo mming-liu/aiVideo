@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 
 from step01_script_gen.constraints.world_state import (
-    generated_world_state_findings,
+    blocking_generated_world_state_findings,
     requires_generated_world_state,
 )
 
@@ -42,7 +42,168 @@ def _script():
 
 
 def _codes(script):
-    return {row["code"] for row in generated_world_state_findings(script)}
+    return {row["code"] for row in blocking_generated_world_state_findings(script)}
+
+
+def _absent_edge_scene():
+    doc = _script()
+    left, right = doc["shots"]
+    for shot in (left, right):
+        shot.update(scene="检修间", location="前舱", ff_desc="操作员就位", lf_desc="操作员观察仪表")
+    del right["spatial_continuity"]
+    for rows in right["frame_layouts"].values():
+        rows[0]["name"] = "乙"
+    return doc
+
+
+def test_neutral_missing_edge_uses_local_occupancy_and_preserves_frame_contract():
+    from shared.frame_world_projection import build_step02a_spatial_context
+    from shared.image_qc_parts.contract_and_sidecar import frame_qc_contract_digest
+    from shared.vimax_bridge import compose_frame_prompt
+    from step01_script_gen.constraints import world_state as ws
+    from step01_script_gen.orchestrator import regen, scoring
+    from unittest.mock import patch
+
+    script = _absent_edge_scene()
+    snapshot = copy.deepcopy(script)
+    shot = script["shots"][1]
+    with patch.object(ws, "replay_world_state", ws._replay_world_state):
+        old = build_step02a_spatial_context(script)
+    new = build_step02a_spatial_context(script)
+    assert "甲" in old["world_state_shots"]["2"]["ff"]["people"]
+    assert new["world_state_shots"]["2"]["ff"]["people"] == {"乙": ("skiff_1", "deck")}
+    records = ws.replay_world_state(script)["findings"]
+    assert {r["code"] for r in records} == {
+        "world_generation_edge_missing", "world_continuity_link_missing", "world_visible_person_missing"}
+    assert len(records) == 4 and all(r["severity"] == "advisory" and not r["repairable"] for r in records)
+    assert not _codes(script)
+    assert not regen._regen_world_state_problem(script, script)
+    quality = scoring._build_step01_quality_gate(copy.deepcopy(script), "")
+    assert {r["code"] for r in records} <= {r["code"] for r in quality["advisory"]}
+    for frame in ("first_frame", "last_frame"):
+        assert compose_frame_prompt(shot, [], frame, spatial_context=old) == (
+            compose_frame_prompt(shot, [], frame, spatial_context=new))
+        assert frame_qc_contract_digest(shot, frame, spatial_context=old) == (
+            frame_qc_contract_digest(shot, frame, spatial_context=new))
+    assert script == snapshot
+
+
+def test_neutral_missing_edge_reaches_cp2_without_repair(tmp_path, monkeypatch):
+    from shared import step01_checkpoint
+    from step01_script_gen.orchestrator import commit, local_contract_repair, runtime
+
+    script = _absent_edge_scene()
+    monkeypatch.setattr(runtime, "CHAPTER_DIR", tmp_path)
+    monkeypatch.setattr(runtime, "OUTPUT_FILE", tmp_path / "script_result.json")
+    monkeypatch.setattr(local_contract_repair, "recover", lambda *a, **kw: pytest.fail("unexpected repair"))
+
+    class ReachedCP2(BaseException):
+        pass
+
+    def checkpoint(_store, stage, **_):
+        assert stage == step01_checkpoint.CP2_CANDIDATE_GENERATED
+        raise ReachedCP2
+
+    monkeypatch.setattr(step01_checkpoint, "write", checkpoint)
+    with pytest.raises(ReachedCP2):
+        commit._commit_step01_outputs(script, "", require_world_state=True)
+
+
+@pytest.mark.parametrize("edge", [None, {}, {"mode": "continuous", "prev_shot": 0}, {"mode": "reset"}])
+def test_authored_missing_or_invalid_edge_cannot_use_local_exception(edge):
+    script = _absent_edge_scene()
+    script["shots"][1]["spatial_continuity"] = edge
+    assert _codes(script) == {"world_generation_edge_missing"}
+
+
+def test_unregistered_transition_endpoint_cannot_use_local_exception():
+    from shared.spatial_contract import spatial_contract_findings
+
+    script = _absent_edge_scene()
+    script["shots"][1]["frame_layouts"]["ff"][0].pop("support")
+    script["shots"][1]["spatial_transitions"] = [
+        {"name": "乙", "start": "ff", "end": "lf", "from": "未登记",
+         "to": "skiff_1:deck", "event": "乙进入作业区"},
+    ]
+    assert _codes(script) == {"world_generation_edge_missing"}
+    assert "spatial_transition_unverified" in {r["code"] for r in spatial_contract_findings(script)}
+
+
+def test_consumed_hold_keeps_missing_edge_hard():
+    from shared.frame_world_projection import build_step02a_spatial_context, frame_world_props, visible_world_holds
+    from step01_script_gen.constraints.world_state import replay_world_state
+
+    script = _absent_edge_scene()
+    shot = script["shots"][1]
+    for rows in shot["frame_layouts"].values():
+        rows[0]["name"] = "甲"
+    script["props"] = [{"id": "token", "name": "铜环"}]
+    script["shots"][0]["frame_prop_states"]["lf"] = [
+        {"id": "token", "state": "held", "holder": "甲", "appearance": "铜环"},
+    ]
+    assert _codes(script) == {"world_generation_edge_missing"}
+    assert any(r["code"] == "world_continuity_link_missing" and r["severity"] == "hard"
+               for r in replay_world_state(script)["findings"])
+    ctx = build_step02a_spatial_context(script)
+    assert visible_world_holds(shot, "first_frame", None, frame_world_props(shot, "ff", ctx)) == ["铜环"]
+
+
+def test_only_guessed_cuts_can_drop_a_chain_of_derived_findings():
+    from step01_script_gen.constraints.world_state import replay_world_state
+
+    script = _absent_edge_scene()
+    third = copy.deepcopy(script["shots"][1])
+    third["index"] = 3
+    script["shots"].append(third)
+    assert not _codes(script)
+    rows = replay_world_state(script)["findings"]
+    assert {(r["shot_id"], r["frame_id"], r["severity"]) for r in rows
+            if r["code"] == "world_visible_person_missing"} == {
+               (n, frame, "advisory") for n in (2, 3) for frame in ("ff", "lf")}
+
+
+
+def test_missing_person_from_explicit_chain_or_local_ledger_cannot_be_hidden():
+    from step01_script_gen.constraints.world_state import replay_world_state
+
+    script = _absent_edge_scene()
+    left, middle = script["shots"]
+    final = copy.deepcopy(middle)
+    final.update(index=3, spatial_continuity={"mode": "continuous", "prev_shot": 2})
+    script["shots"].append(final)
+    assert _codes(script) == {"world_generation_edge_missing"}
+    records = replay_world_state(script)["findings"]
+    assert {(r["shot_id"], r["frame_id"], r["entity_id"]) for r in records
+            if r["code"] == "world_visible_person_missing" and r["severity"] == "hard"} == {
+               (n, fid, "甲") for n in (2, 3) for fid in ("ff", "lf")}
+    middle["frame_layouts"]["ff"] += copy.deepcopy(left["frame_layouts"]["ff"])
+    script["shots"].pop()
+    records = replay_world_state(script)["findings"]
+    assert not _codes(script)
+    assert {(r["shot_id"], r["frame_id"], r["entity_id"]) for r in records
+            if r["code"] == "world_visible_person_missing" and r["severity"] == "hard"} == {(2, "lf", "甲")}
+
+
+def test_old_internally_consistent_visual_plan_rejects_changed_occupancy(monkeypatch):
+    from step01_script_gen.constraints import world_state as ws
+    from step02a_frame_gen.execution_plan import build_visual_plan, verify_plan_changes
+    from shared.quality_gate import ensure_script_revision
+
+    monkeypatch.setenv("VIDEO_MEDIA_POLICY", "first_last")
+    script = _absent_edge_scene()
+    for shot in script["shots"]:
+        shot.update(duration=5.0, duration_sec=5.0, motion_desc="站在原处观察仪表")
+    scope = {"book_index": 1, "book_name": "fixture", "chapter": 1}
+    script.update(book_index=1, book_name="fixture", chapter_index=1)
+    ensure_script_revision(script)
+    with monkeypatch.context() as old:
+        old.setattr(ws, "replay_world_state", ws._replay_world_state)
+        old_plan = build_visual_plan(script, scope=scope)
+    new = build_visual_plan(script, scope=scope)
+    assert new["source"] == old_plan["source"]
+    assert new["spatial_context"]["world_state_digest"] != old_plan["spatial_context"]["world_state_digest"]
+    assert not verify_plan_changes(new, script)
+    assert [r["code"] for r in verify_plan_changes(old_plan, script)] == ["plan_world_state_drift"]
 
 
 def test_fresh_repeat_without_v1_blocks_instead_of_legacy_replay():
@@ -337,7 +498,7 @@ def test_whole_regeneration_reuses_world_admission(
         def fail(_script):
             raise ValueError("injected checker failure")
 
-        monkeypatch.setattr(world_state, "generated_world_state_findings", fail)
+        monkeypatch.setattr(world_state, "blocking_generated_world_state_findings", fail)
     monkeypatch.setattr(config, "SHOT_COUNT_MAX", 0)
     monkeypatch.setattr(runtime, "DURATION_MAX_SEC", 36.0)
     monkeypatch.setattr(runtime, "resolve_model_prompt_profile",
@@ -401,7 +562,7 @@ def test_duration_world_rejection_keeps_existing_count_truncation(monkeypatch):
     assert actual is before
     assert [row["index"] for row in actual["shots"]] == [1, 2, 3]
     assert regen._actual_shots_total(actual) == 30
-    assert generated_world_state_findings(actual) == []
+    assert blocking_generated_world_state_findings(actual) == []
 
 
 @pytest.mark.parametrize("novel", ["巡检员逐项读出备用线路。", ""])
@@ -491,7 +652,7 @@ def test_prompt_world_state_example_is_an_executable_contract():
     assert spatial_binding_findings(doc) == []
     assert spatial_contract_findings(doc) == []
     assert requires_generated_world_state(doc)
-    assert generated_world_state_findings(doc) == []
+    assert blocking_generated_world_state_findings(doc) == []
     replay = replay_world_state(doc)
     assert replay["findings"] == []
     assert _evidence_coverage(doc, doc, replay["shots"]) == []
@@ -545,7 +706,7 @@ def test_prompt_world_state_empty_shell_keeps_shape_but_loses_evidence():
             empty = {"coverage": "unknown"} if field == "frame_coverage" else []
             shot[field] = {"ff": empty, "lf": empty, "kfs": [empty for _ in shot["keyframes"]]}
 
-    assert generated_world_state_findings(shell) == []
+    assert blocking_generated_world_state_findings(shell) == []
     assert spatial_binding_findings(shell) == []
     assert spatial_contract_findings(shell) == []
     replay = replay_world_state(shell)
