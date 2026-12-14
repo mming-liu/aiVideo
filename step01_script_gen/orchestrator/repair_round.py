@@ -33,9 +33,10 @@ _SUBJECT_AUDIT_CODES = frozenset({
 })
 
 
-def _narrow_modes(script, picked, groups, det, model_keys, audit_by_shot, witnesses):
-    if not is_v1(script):
-        return {}
+def _narrow_modes(script, picked, groups, det, model_keys, audit_by_shot, witnesses, *,
+                  audit_hard_targets=None):
+    typed = is_v1(script)
+    audit_hard_targets = set(model_keys) if audit_hard_targets is None else audit_hard_targets
     linked = {tid for group in groups if len(group) > 1 for tid in group}
     modes = {}
     # Keep the scheduled order in the serialized repair prompt.
@@ -45,9 +46,12 @@ def _narrow_modes(script, picked, groups, det, model_keys, audit_by_shot, witnes
         hard = det.get(tid, ())
         audit_codes = {r["code"].removeprefix("model_audit_") for _, r in audit_by_shot.get(tid, ())
                        if r["severity"] in ("hard", "visual_risk", "blocking")}
-        if not hard and audit_codes and audit_codes <= _SUBJECT_AUDIT_CODES:
+        if (len(hard) == 1 and tid not in audit_hard_targets
+                and next(iter(hard))[0] == "time_of_day_jump"):
+            modes[tid] = "time_of_day"
+        elif typed and not hard and audit_codes and audit_codes <= _SUBJECT_AUDIT_CODES:
             modes[tid] = "subject"
-        elif (hard and not model_keys.get(tid)
+        elif (typed and hard and not model_keys.get(tid)
               and all(code == "world_lost_prop_reappeared" and (tid, fid, prop) in witnesses
                       for code, _, fid, prop, _ in hard)):
             modes[tid] = "prop"
@@ -97,45 +101,80 @@ def _apply_repair_deterministic_syncs(
     _mrt.write_timeline_from_durations(script)
 
 
-def _apply_retry_state(
-    retry_state: dict | None,
-    *,
-    source_revision: str,
-    rejected_targets: list[str],
-    reason: str,
-) -> dict:
-    """记录跨 attempt 结构化重试状态."""
-    snap = dict(retry_state or {})
-    if reason in ("new_blocking", "cross_shot_new_blocking"):
-        already_used = bool(snap.get("used")) and snap.get("source_revision") == source_revision
-        out = {
-            "source_revision": source_revision,
-            "excluded": sorted(set(snap.get("excluded") or ()) | set(rejected_targets)),
-            "used": True,
-            "correction_granted": not already_used,
-            "terminal": already_used,
-            "stop_reason": "retry_exhausted" if already_used else "",
-            "feedback": (
-                f"上一轮以下镜头修复引入新阻塞已单独回退：{sorted(rejected_targets)}；"
-                "请保持其余特征完整再试" if not already_used else ""
-            ),
-            "feedback_records": [{"code": reason, "targets": sorted(rejected_targets)}],
-        }
-    else:
-        out = {
-            "source_revision": source_revision,
-            "excluded": sorted(set(snap.get("excluded") or ()) | set(rejected_targets)),
-            "used": bool(snap.get("used")),
-            "correction_granted": False,
-            "terminal": True,
-            "stop_reason": reason or "no_progress",
-            "feedback": "",
-            "feedback_records": [{"code": reason or "no_progress", "targets": sorted(rejected_targets)}],
-        }
-    if retry_state is not None:
-        retry_state.clear()
-        retry_state.update(out)
-    return out
+def _replacement_feedback(rejected, picked):
+    for row in rejected:
+        target = row.get("id")
+        if target not in picked:
+            continue
+        detail = str(row.get("reason") or "")
+        shape = all(token in detail for token in ("长度", "keyframes", "frame_layouts.kfs"))
+        if shape and "keyframe_additions" not in detail:
+            detail += "；请对齐两表，新增关键帧用 keyframe_additions 同序对应。"
+        yield {"target": target, "role": "rejected",
+               "code": "pair_shape_invalid" if shape else "rejected_by_validation", "detail": detail}
+
+
+def _transaction_feedback(decision, rejected, picked, groups):
+    feedback = list(_replacement_feedback(rejected, picked))
+    invalid = {r["target"] for r in feedback}
+    for tid in picked:
+        if tid in decision["accepted_targets"] or tid in invalid:
+            continue
+        row = decision["per_shot"].get(tid, {})
+        group = next((sorted(g) for g in groups if tid in g and len(g) > 1), [])
+        code = row.get("reason", "replacement_missing")
+        evidence = row.get("new_blocking_records")
+        if evidence:
+            role = "responsible" if row.get("attribution", "target") == "target" else "shared_rollback"
+        elif code in ("repair_group_rolled_back", "repair_group_incomplete") or (group and not row):
+            role = "related_rollback"
+        else:
+            role = "rejected"
+        record = {"target": tid, "role": role, "code": code}
+        if evidence:
+            record["new_blocking_records"] = evidence
+        if group:
+            record["group"] = group
+        feedback.append(record)
+    return feedback
+
+
+def _remember_feedback(state, previous, *, revision, source_revision, feedback, signatures,
+                       groups, scheduled, progressed, reason):
+    """Store evidence independently of the single corrective slot for this revision."""
+    failed = {row["target"] for row in feedback}
+    exhausted = {**previous.get("exhausted", {}),
+                 **{tid: signatures[tid] for tid in scheduled & failed}}
+    eligible = {row["target"] for row in feedback
+                if row.get("new_blocking_records") or row["code"] == "pair_shape_invalid"}
+    for group in groups:
+        if group & eligible:
+            eligible.update(group)
+    eligible -= {tid for tid in eligible if exhausted.get(tid) == signatures.get(tid)}
+    # On partial success the output revision may change. The failed group only
+    # inherits evidence (or exhaustion) if its local inputs still match.
+    same_rev = previous.get("source_revision") == source_revision
+    used = revision == source_revision and (
+        bool(scheduled) or (same_rev and bool(previous.get("used") or previous.get("used_correction")))
+    )
+    pending = eligible if not used else set()
+    spent = used or bool(pending)
+    state.clear()
+    state.update({
+        "source_revision": revision,
+        "excluded": sorted(failed - pending) if not progressed else [],
+        "used": spent,
+        "used_correction": spent,
+        "correction_granted": bool(pending),
+        "correction_targets": sorted(pending),
+        "terminal": not progressed and not pending,
+        "stop_reason": (("retry_exhausted" if used else reason) if not progressed and not pending else ""),
+        "feedback": "\n".join(row["detail"] for row in feedback
+                              if row["code"] == "pair_shape_invalid" and row["target"] in pending),
+        "feedback_records": feedback,
+        "feedback_signatures": {tid: signatures[tid] for tid in failed},
+        "exhausted": exhausted,
+    })
 
 
 def _target_signatures(shots_by_id, pool, det, model_keys, groups, references):
@@ -186,22 +225,7 @@ def _repair_shot_warnings(
     _collect = local_contract.collect if local_contract is not None else _msc._collect_repair_warnings
 
     rounds = 1 if local_contract is not None else max(1, int(max_rounds))
-    retry_snap = dict(retry_state or {})
-    prior_rev = str(retry_snap.get("source_revision") or "")
-    cur_rev = compute_script_revision(script)
-    same_rev = bool(prior_rev) and prior_rev == cur_rev
-    rejected_targets: set[str] = set(retry_snap.get("excluded") or ()) if same_rev else set()
-    retry_terminal = bool(retry_snap.get("terminal")) and same_rev
-    retry_feedback = (
-        f"\n[上一轮拒收纠偏] {retry_snap['feedback']}\n"
-        if same_rev and retry_snap.get("feedback") else ""
-    )
-    correction_targets = {
-        rec["target"] for rec in retry_snap.get("feedback_records") or ()
-        if isinstance(rec, dict) and rec.get("code") == "pair_shape_invalid" and rec.get("target")
-    } if same_rev and retry_snap.get("correction_granted") else set()
-    if retry_state is not None:
-        retry_state.clear()
+    retry = retry_state if retry_state is not None else {}
 
     defer = set(defer_targets or ())
     failures = effect_state.setdefault("failed_attempts", {}) if effect_state is not None else {}
@@ -210,12 +234,17 @@ def _repair_shot_warnings(
     plan = script.get("chapter_outline") if isinstance(script.get("chapter_outline"), dict) else None
 
     for rnd in range(1, rounds + 1):
-        if retry_terminal:
-            msg = f"修复反馈终局（{retry_snap.get('stop_reason') or 'terminal'}），不再重发修复请求"
-            _mrt._logger.error("[REPAIR] " + msg)
-            if block_reasons is not None:
-                block_reasons.append(msg)
-            return script
+        cur_rev = compute_script_revision(script)
+        retry_snap = dict(retry)
+        same_rev = retry_snap.get("source_revision") == cur_rev
+        if same_rev and retry_snap.get("terminal"):
+            _mrt._logger.warn(f"[REPAIR] 修复反馈终局（{retry_snap.get('stop_reason')}），不再重发")
+            break
+        if retry_snap:
+            # A global revision change does not invalidate matching local
+            # feedback. Only the snapshot may schedule it; don't advertise
+            # another outer retry if this attempt exits before sending.
+            retry.update(correction_granted=False, correction_targets=[])
 
         shots_by_id = {
             f"shot_{s.get('index')}": s
@@ -255,14 +284,17 @@ def _repair_shot_warnings(
                     _target_id_of(related) for related in rec.get("related_shot_ids") or ())
         audit_by_shot: dict[str, list[tuple[str, dict]]] = {}
         blocking_audit: list = []
+        audit_hard_targets = set()
         for ai in per_shot_dict["audit_issues"]:
             sev = str(getattr(ai, "severity", "") or "").strip()
             is_blocking = sev in ("hard", "visual_risk", "blocking")
             targets = getattr(ai, "repair_targets", None)
+            primary_tid = _target_id_of(getattr(ai, "shot_id", ""))
+            if is_blocking:
+                audit_hard_targets.add(primary_tid)
             if is_blocking and (getattr(ai, "repairable", None) is False or targets == []):
                 # 提交层保留阻断；观察落点不能触发分镜修复，也不混入同镜反馈。
                 continue
-            primary_tid = _target_id_of(getattr(ai, "shot_id", ""))
             member_tids = []
             if primary_tid in shots_by_id:
                 member_tids.append(primary_tid)
@@ -275,15 +307,16 @@ def _repair_shot_warnings(
                 continue
             if is_blocking:
                 blocking_audit.append(ai)
+                audit_hard_targets.update(member_tids)
+                target_paths = tuple(sorted(
+                    (_target_id_of(t.get("shot_id")), str(t.get("field_path") or ""))
+                    for t in targets or () if isinstance(t, dict)
+                ))
                 for tid in member_tids:
                     if tid not in partial_accepted_targets:
                         pool.setdefault(tid, None)
-                        targets = tuple(sorted(
-                            (_target_id_of(t.get("shot_id")), str(t.get("field_path") or ""))
-                            for t in targets or () if isinstance(t, dict)
-                        ))
                         model_keys.setdefault(tid, set()).add(
-                            (_mrc._audit_issue_identity(ai), getattr(ai, "field_path", ""), targets))
+                            (_mrc._audit_issue_identity(ai), getattr(ai, "field_path", ""), target_paths))
                         references.setdefault(tid, set()).update(
                             _target_id_of(other) for other in getattr(ai, "related_shot_ids", None) or ())
             msg_line = f"{_mrt.MODEL_AUDIT_WARNING_PREFIX}[{getattr(ai, 'code', 'audit')}] {getattr(ai, 'message', '')}"
@@ -308,7 +341,7 @@ def _repair_shot_warnings(
                 if tid in shots_by_id:
                     pool.setdefault(tid, None)
 
-        excluded_all = rejected_targets | defer
+        excluded_all = defer | (set(retry_snap.get("excluded") or ()) if same_rev else set())
         if local_contract is not None:
             # A dependency may contribute evidence without owning a hard finding.
             pool.update((tid, pool.get(tid)) for tid in shots_by_id if tid in local_contract.targets)
@@ -324,15 +357,22 @@ def _repair_shot_warnings(
         if local_contract is not None:
             groups = [frozenset(local_contract.targets)]
         signatures = _target_signatures(shots_by_id, pool, det, model_keys, groups, references)
+        matched_feedback = {tid for tid, sig in signatures.items()
+                            if retry_snap.get("feedback_signatures", {}).get(tid) == sig}
+        excluded_all |= {tid for tid, sig in signatures.items() if retry_snap.get("exhausted", {}).get(tid) == sig}
+        pending = set(retry_snap.get("correction_targets") or ())
+        correct = (pending & matched_feedback) - excluded_all
         delayed = {tid for tid, sig in signatures.items() if failures.get(tid) == sig}
-        correct = correction_targets & (pool.keys() - excluded_all)
         # Shared dependencies reopen a failed group together; one unchanged
         # failed member is enough to put a whole group behind untried work.
         for group in groups:
             if group & delayed:
                 delayed.update(group)
-            if group & correct and not group & excluded_all:
-                correct.update(group)
+            if group & correct:
+                if group <= matched_feedback and not group & excluded_all:
+                    correct.update(group)
+                else:
+                    correct.difference_update(group)
         delayed.difference_update(correct)
 
         ranked = _mtg._pick_repair_targets(
@@ -354,6 +394,10 @@ def _repair_shot_warnings(
                     if rec["severity"] in ("hard", "visual_risk", "blocking"):
                         key = (rec["code"], rec["frame_id"], rec["field_path"])
                         messages[tid].setdefault(key, rec["message"])
+        matched_records = [row for row in retry_snap.get("feedback_records", ())
+                           if row["target"] in matched_feedback]
+        for n, row in enumerate(matched_records):
+            messages[row["target"]][("rollback", n)] = json.dumps(row, ensure_ascii=False, separators=(",", ":"))
         budget = (max(0, _mtg._REPAIR_MAX_REQUEST_BYTES - _mtg._REPAIR_FIXED_OVERHEAD_BYTES)
                   if _mtg._REPAIR_MAX_REQUEST_BYTES > 0 else None)
         picked, budget_deferred, oversized = _mtg._pack_repair_targets(
@@ -369,7 +413,7 @@ def _repair_shot_warnings(
             if block_reasons is not None:
                 block_reasons.append(msg)
             break
-        scheduled_corrections = correction_targets & picked.keys()
+        scheduled_corrections = correct & picked.keys()
         if repair_diag is not None:
             repair_diag.append({"kind": "repair_schedule", "repair_round": rnd,
                                 "ranked": list(ranked), "picked": list(picked),
@@ -378,12 +422,33 @@ def _repair_shot_warnings(
                                 "correction_targets": sorted(scheduled_corrections)})
         if not picked or (local_contract is not None and set(picked) != local_contract.targets):
             break
+        repair_groups = [group for group in groups if group <= picked.keys()]
+        prop_witnesses = (_mrprop.addition_witnesses(script, records, picked)
+                          if local_contract is None else set())
+        prop_sources = {}
+        for tid in sorted({tid for tid, _, _ in prop_witnesses}):
+            # A held prop may be introduced before the selected dialogue starts.
+            try:
+                excerpt = _mra._build_novel_slice_for_picked({tid: []}, shots_by_id, novel_text, ctx=650)
+            except (AttributeError, TypeError, ValueError):
+                continue  # An unavailable source cannot authorize a new root instance.
+            if excerpt and (body := excerpt.partition("\n")[2].strip()):
+                prop_sources[tid] = body.removesuffix("...")
+        prop_witnesses = {slot for slot in prop_witnesses if slot[0] in prop_sources}
+        narrow_modes = (_narrow_modes(script, picked, repair_groups, det, model_keys, audit_by_shot,
+                                     prop_witnesses, audit_hard_targets=audit_hard_targets)
+                        if local_contract is None else {})
+        time_targets = {tid for tid, mode in narrow_modes.items() if mode == "time_of_day"}
+
         shot_items = _mrf.deterministic_lines(records, per_shot_dict.get("shots"), shots_by_id)
+        for tid in time_targets:
+            # Adjacent optional fixes stay in audit output, not the writable repair task.
+            audit_by_shot.pop(tid, None)
+            shot_items[tid] = [line for line in shot_items.get(tid, ()) if line.startswith("[time_of_day_jump]")]
         for tid, entries in audit_by_shot.items():
             lines = shot_items.setdefault(tid, [])
             lines.extend(line for line, _ in entries if line not in lines)
         picked = {tid: shot_items.get(tid, []) for tid in picked}
-        repair_groups = [group for group in groups if group <= picked.keys()]
         if len(picked) > limit:
             _mrt._logger.info(f"[REPAIR R{rnd}/{rounds}] 联动组（{len(picked)} 镜）独占本轮名额：{sorted(picked)}")
 
@@ -409,33 +474,23 @@ def _repair_shot_warnings(
                 for tid in picked
             },
         }
-        round_feedback = retry_feedback
-        if correction_targets:
+        feedback = [row for row in matched_records if row["target"] in picked]
+        round_feedback = ""
+        if feedback:
             round_feedback = (
-                f"{retry_feedback}本轮配对纠错目标：{', '.join(sorted(scheduled_corrections))}。\n"
-                if scheduled_corrections else ""
+                "\n[上一轮拒收纠偏] 以下是被回退候选的实际拒因，不是现稿状态。"
+                "按原文重判终态与因果，不要机械补字段，且不得扩大本轮写权。\n"
+                + json.dumps(feedback, ensure_ascii=False, separators=(",", ":")) + "\n"
             )
-        prop_witnesses = (_mrprop.addition_witnesses(script, records, picked)
-                          if local_contract is None else set())
-        prop_sources = {}
-        for tid in sorted({tid for tid, _, _ in prop_witnesses}):
-            # A held prop may be introduced before the selected dialogue starts.
-            try:
-                excerpt = _mra._build_novel_slice_for_picked({tid: picked[tid]}, shots_by_id, novel_text, ctx=650)
-            except (AttributeError, TypeError, ValueError):
-                continue  # An unavailable source cannot authorize a new root instance.
-            if excerpt and (body := excerpt.partition("\n")[2].strip()):
-                prop_sources[tid] = body.removesuffix("...")
-        prop_witnesses = {slot for slot in prop_witnesses if slot[0] in prop_sources}
-        narrow_modes = (_narrow_modes(script, picked, repair_groups, det, model_keys, audit_by_shot, prop_witnesses)
-                        if local_contract is None else {})
+        if scheduled_corrections:
+            round_feedback += f"本轮配对纠错目标：{', '.join(sorted(scheduled_corrections))}。\n"
         if local_contract is not None:
             input_turn, repair_turn = _mrp.build_local_contract_turns(
                 shots_by_id, picked, feedback_json, local_contract.evidence)
             fallback_prompt = input_turn + "\n\n" + repair_turn
         else:
             input_turn = _mrp.build_input_turn(picked, shots_by_id, bank, novel_text, blocking_audit,
-                                               script=script)
+                                               script=script, narrow_modes=narrow_modes)
             prop_guidance = (_mrp.build_narrow_guidance(narrow_modes, prop_witnesses)
                              + _mrp.build_prop_addition_guidance(script, prop_witnesses, prop_sources, narrow_modes))
             repair_turn = _mrp.build_repair_turn(
@@ -446,11 +501,16 @@ def _repair_shot_warnings(
                 "", parts, _mrp.build_global_block(label_total), "", round_feedback, prop_guidance,
                 shots_by_id, picked, narrow_modes=narrow_modes,
             )
+            if literal := _mrp.build_literal_repair_source(
+                script, shots_by_id, time_targets | scheduled_corrections, novel_text,
+            ):
+                input_turn += literal
+                fallback_prompt += literal
         if inheritance:
             state_feedback = _mrp.build_inheritance_block(inheritance)
             repair_turn += state_feedback
             fallback_prompt += state_feedback
-        if neighbors := _mrp.build_cut_context(shots_by_id, picked):
+        if neighbors := _mrp.build_cut_context(shots_by_id, picked, narrow_modes=narrow_modes):
             fallback_prompt += "\n\n## 相邻切点（只读）\n" + json.dumps(
                 neighbors, ensure_ascii=False, separators=(",", ":"))
         if world_state := _mrp.build_world_state_context(script, picked):
@@ -519,6 +579,9 @@ def _repair_shot_warnings(
                 json_schema=schema_obj,
                 **({"timeout_sec": _mrt._repair_timeout_sec()} if local_contract is not None else {}),
             )
+            # Reserve at most one follow-up even if sending/parsing fails.
+            if scheduled_corrections:
+                retry.update(source_revision=cur_rev, terminal=True, stop_reason="retry_exhausted")
             resp = service.generate(req)
         except Exception as exc:
             _mtg._record_repair_call_failure(
@@ -563,6 +626,11 @@ def _repair_shot_warnings(
             )
             break
 
+        if time_targets and parsed.keys() - {"shot_replacements", "hook_replacement", "prop_additions"}:
+            _mtg._record_repair_unusable(repair_diag, rnd, reason="invalid_structure",
+                                         detail="unauthorized top-level field beside time-of-day updates")
+            break
+
         raw_replacements = parsed.get("shot_replacements")
         hook_rep = parsed.get("hook_replacement")
         if raw_replacements is not None and not isinstance(raw_replacements, list):
@@ -591,6 +659,7 @@ def _repair_shot_warnings(
             hook_replacement=hook_rep,
             allowed_targets=set(picked),
             plan=plan,
+            narrow_modes=narrow_modes,
         )
         rep_rejected += narrow_rejected
         if applied_cnt <= 0:
@@ -601,39 +670,29 @@ def _repair_shot_warnings(
                 raw_head=resp.text,
                 extra={"rejected_replacements": rep_rejected},
             )
-            granted_targets = set()
-            if retry_state is not None and rep_rejected:
-                _recs = [
-                    {"code": ("pair_shape_invalid" if all(
-                        token in str(r.get("reason") or "") for token in ("长度", "keyframes", "frame_layouts.kfs")
-                    ) else "rejected_by_validation"),
-                     "target": r.get("id"), "detail": r.get("reason")}
-                    for r in rep_rejected
-                ]
-                shape_targets = {r["target"] for r in _recs if r["code"] == "pair_shape_invalid"} & picked.keys()
-                _used_prev = bool(retry_snap.get("used_correction")) and same_rev
-                _grant = bool(shape_targets) and not _used_prev
-                if _grant:
-                    granted_targets = shape_targets
-                retry_state.clear()
-                retry_state.update({
-                    "source_revision": cur_rev,
-                    "excluded": [],
-                    "used": _grant or _used_prev,
-                    "used_correction": _grant or _used_prev,
-                    "correction_granted": _grant,
-                    "terminal": not _grant,
-                    "feedback": (
-                        "上一轮替换的 keyframes 与 frame_layouts.kfs 长度不一致（或需用成对 keyframe_additions 同序对应），请补全对齐后重试"
-                        if _grant else ""
-                    ),
-                    "feedback_records": _recs,
-                })
-            for tid in {r["id"] for r in rep_rejected} & signatures.keys() & picked.keys():
-                if tid in granted_targets:
-                    failures.pop(tid, None)
-                else:
-                    failures[tid] = signatures[tid]
+            if local_contract is None:
+                feedback = list(_replacement_feedback(rep_rejected, picked))
+                seen = {row["target"] for row in feedback}
+                shape_targets = {row["target"] for row in feedback if row["code"] == "pair_shape_invalid"}
+                for group in repair_groups:
+                    if group & shape_targets:
+                        feedback.extend({"target": tid, "role": "related_rollback",
+                                         "code": "repair_group_incomplete", "group": sorted(group)}
+                                        for tid in sorted(group - seen))
+                _remember_feedback(
+                    retry, retry_snap, revision=cur_rev, source_revision=cur_rev,
+                    feedback=feedback, signatures=signatures, groups=repair_groups,
+                    scheduled=scheduled_corrections, progressed=False, reason="rejected_by_validation",
+                )
+                granted = set(retry["correction_targets"])
+                for row in feedback:
+                    tid = row["target"]
+                    if tid in granted:
+                        failures.pop(tid, None)
+                    else:
+                        failures[tid] = signatures[tid]
+                if retry["correction_granted"]:
+                    continue
             break
 
         # 确定哪些目标实际发生了替换写入
@@ -651,10 +710,11 @@ def _repair_shot_warnings(
 
         # 仅运行 3 个纯确定性同步，保护非目标镜头不被误改，然后统一重算 timecode
         if local_contract is None:
-            frozen = _mtg._snapshot_untargeted(before_round, applied_tids)
-            _apply_repair_deterministic_syncs(
-                merged, changed_tids=applied_tids, frozen_untargeted=frozen, bank=bank,
-            )
+            if sync_tids := applied_tids - time_targets:
+                frozen = _mtg._snapshot_untargeted(merged, sync_tids)
+                _apply_repair_deterministic_syncs(
+                    merged, changed_tids=sync_tids, frozen_untargeted=frozen, bank=bank,
+                )
         elif rep_rejected or not local_contract.allows(before_round, merged):
             _mtg._record_repair_unusable(repair_diag, rnd, reason="local_contract_scope")
             break
@@ -693,6 +753,14 @@ def _repair_shot_warnings(
                if local_contract is not None else {}),
         )
 
+        feedback = _transaction_feedback(decision, rep_rejected, picked, repair_groups)
+        if local_contract is None:
+            _remember_feedback(
+                retry, retry_snap,
+                revision=compute_script_revision(decision["script"]), source_revision=cur_rev,
+                feedback=feedback, signatures=signatures, groups=repair_groups,
+                scheduled=scheduled_corrections, progressed=decision["accepted"], reason=decision["reason"],
+            )
         if repair_diag is not None:
             repair_diag.append({
                 "repair_round": rnd,
@@ -707,6 +775,7 @@ def _repair_shot_warnings(
                 "after_blocking": decision["after_blocking_count"],
                 "resolved": decision["resolved_count"],
                 "invalid_replacements": rep_rejected,
+                "feedback_records": feedback,
             })
 
         failed = set(decision["rejected_targets"]) | {r["id"] for r in rep_rejected}
@@ -717,17 +786,12 @@ def _repair_shot_warnings(
 
         if not decision["accepted"]:
             all_bad = sorted(set(decision.get("rejected_targets") or applied_tids))
-            rejected_targets.update(all_bad)
-            _apply_retry_state(
-                retry_state,
-                source_revision=cur_rev,
-                rejected_targets=all_bad,
-                reason=decision["reason"],
-            )
             _mrt._logger.warn(
                 f"[REPAIR R{rnd}/{rounds}] 本轮无可提交镜头（reason={decision['reason']}，"
                 f"targets={all_bad}），保留基线"
             )
+            if retry.get("correction_granted"):
+                continue
             break
 
         # 锁定接收已通过的镜头，仅回退坏镜头
@@ -742,16 +806,11 @@ def _repair_shot_warnings(
         if effect_state is not None:
             effect_state["repaired_shot_indices"] = set(committed_indices)
             effect_state["revision"] = compute_script_revision(script)
-        if decision["rejected_targets"]:
-            rejected_targets.update(decision["rejected_targets"])
-
         _mrt._logger.info(
             f"[REPAIR R{rnd}/{rounds}] 按镜提交完成：accepted={decision['accepted_targets']} "
             f"reverted={decision['rejected_targets']} blocking "
             f"{decision['before_blocking_count']}->{decision['after_blocking_count']} "
             f"(resolved={decision['resolved_count']})"
         )
-        retry_feedback = ""
-        correction_targets.clear()
 
     return script

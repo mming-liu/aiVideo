@@ -34,6 +34,22 @@ def _blocking_record_key(rec: dict) -> tuple:
     )
 
 
+def _new_blocking_records(state: dict, keys: set[tuple]) -> list[dict]:
+    """Capture concrete findings while the rejected candidate is still available."""
+    out = {}
+    for rec in state["issues"]:
+        if not isinstance(rec, dict) or rec.get("severity") not in ("hard", "visual_risk"):
+            continue
+        key = _blocking_record_key(rec)
+        if key not in keys and not (key[2].startswith("kf") and (*key[:2], "*", *key[3:]) in keys):
+            continue
+        out.setdefault(key, {
+            k: rec.get(k, "") for k in ("code", "severity", "shot_id", "frame_id", "entity_id",
+                                       "field_path", "message", "evidence")
+        })
+    return [out[key] for key in sorted(out)]
+
+
 def _reindexed_kf_shots(script_before: dict | None,
                         script_after: dict | None) -> set[str]:
     """本轮 KF 列表长度发生变化的镜头集合（v6.104.1）.
@@ -1116,6 +1132,7 @@ def evaluate_per_shot_commit(
             per_shot[tid] = {
                 "before": len(bt), "after": len(at), "new": len(nt),
                 "status": "reverted", "reason": f"new_blocking:{len(nt)}",
+                "new_blocking_records": _new_blocking_records(a_state, nt),
             }
         elif (atomic_strict and not a_keys < b_keys) or (not atomic_strict and 0 < len(bt) <= len(at)):
             failed.append(tid)
@@ -1176,9 +1193,9 @@ def evaluate_per_shot_commit(
                             failed.append(tid)
                             per_shot[tid].update(status="reverted", reason="speech_window_overflow_planned")
                     cand_script = restore_failed(cand_script, rollback)
+                    recheck_state = _norm_state(collect_fn(cand_script))
                     recheck_keys = _blocking_record_keys(
-                        _norm_state(collect_fn(cand_script)),
-                        reindexed=_reindexed_kf_shots(before_script, cand_script),
+                        recheck_state, reindexed=_reindexed_kf_shots(before_script, cand_script),
                     )
                     subset_new = recheck_keys - b_keys
                     continue
@@ -1194,22 +1211,27 @@ def evaluate_per_shot_commit(
                 )
                 trial_new = trial_keys - b_keys
                 if len(trial_new) < len(subset_new):
-                    culprit = (rollback, trial, trial_keys, trial_new)
+                    culprit = (rollback, trial, trial_state, trial_keys, trial_new)
                     break
             if culprit is None:
+                evidence = _new_blocking_records(recheck_state, subset_new)
                 for tid in surviving:
                     failed.append(tid)
-                    per_shot[tid]["status"] = "reverted"
-                    per_shot[tid]["reason"] = "cross_shot_new_blocking"
+                    per_shot[tid].update(status="reverted", reason="cross_shot_new_blocking",
+                                         new_blocking_records=evidence, attribution="unresolved")
                 surviving = []
                 cand_script = _copy.deepcopy(before_script)
                 break
-            rollback, cand_script, recheck_keys, subset_new = culprit
+            rollback, trial, trial_state, trial_keys, trial_new = culprit
+            evidence = _new_blocking_records(recheck_state, subset_new - trial_new)
             for tid in list(surviving):
                 if tid in rollback:
                     surviving.remove(tid)
                     failed.append(tid)
-                    per_shot[tid].update(status="reverted", reason="cross_shot_new_blocking")
+                    per_shot[tid].update(status="reverted", reason="cross_shot_new_blocking",
+                                         new_blocking_records=evidence,
+                                         attribution="linked_group" if len(rollback) > 1 else "target")
+            cand_script, recheck_state, recheck_keys, subset_new = trial, trial_state, trial_keys, trial_new
         final_keys = (
             recheck_keys if surviving else b_keys
         )

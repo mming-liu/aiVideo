@@ -90,7 +90,7 @@ def build_world_state_context(script: dict | None, picked) -> dict:
     return {k: v for k, v in replay["shots"].items() if k in ids}
 
 
-def build_cut_context(shots_by_id, picked) -> dict:
+def build_cut_context(shots_by_id, picked, *, narrow_modes=None) -> dict:
     """Only the established cut endpoints, not writable replacement targets."""
     neighbors = _mtg._target_neighbors(shots_by_id)
     context = {}
@@ -101,15 +101,50 @@ def build_cut_context(shots_by_id, picked) -> dict:
         for index, side, field in ((pos - 1, "previous", "lf_desc"), (pos + 1, "next", "ff_desc")):
             if 0 <= index < len(chain):
                 adjacent = chain[index]
-                if value := shots_by_id[adjacent].get(field):
-                    cuts[side] = {"shot_id": adjacent, field: value}
+                shot = shots_by_id[adjacent]
+                fields = {field: shot[field]} if shot.get(field) else {}
+                if (narrow_modes or {}).get(tid) == "time_of_day":
+                    fields["time_of_day"] = shot.get("time_of_day")
+                if fields:
+                    cuts[side] = {"shot_id": adjacent, **fields}
         if cuts:
             context[tid] = cuts
     return context
 
 
+def build_literal_repair_source(script, shots_by_id, targets, novel_text) -> str:
+    """Ground silent shots in uniquely matched plan evidence, not generated narration."""
+    if not targets or not novel_text:
+        return ""
+    from step01_script_gen.plan_feasibility import BeatRecord
+
+    plan = script.get("chapter_outline")
+    beats = plan.get("shot_beats") if isinstance(plan, dict) else None
+    if not isinstance(beats, list):
+        return ""
+    excerpts = {}
+    for tid in sorted(targets):
+        refs = shots_by_id[tid].get("plan_refs")
+        ids = refs.get("beats") if isinstance(refs, dict) else None
+        if not isinstance(ids, list):
+            continue
+        for idx in ids:
+            if type(idx) is not int or not 0 < idx <= len(beats):
+                continue
+            evidence = BeatRecord.parse(beats[idx - 1]).evidence.strip("“”\"")
+            pos = novel_text.find(evidence) if evidence else -1
+            if pos >= 0 and novel_text.find(evidence, pos + 1) < 0:
+                end = pos + min(len(evidence), 400) + 240
+                excerpts[tid] = novel_text[max(0, pos - 240):end]
+                break
+    if not excerpts:
+        return ""
+    return "\n\n## 已定位的原文依据及附近上下文（只读）\n" + _json.dumps(
+        excerpts, ensure_ascii=False, separators=(",", ":"))
+
+
 def build_input_turn(picked: dict, shots_by_id: dict, bank, novel_text: str,
-                     audit_issues, *, script: dict | None = None) -> str:
+                     audit_issues, *, script: dict | None = None, narrow_modes=None) -> str:
     """INPUT 回合：待修当前分镜 JSON + 角色锚点 + skills + 原文切片."""
     repair_context = {
         "hook": shots_by_id.get("hook") if "hook" in picked else None,
@@ -117,7 +152,7 @@ def build_input_turn(picked: dict, shots_by_id: dict, bank, novel_text: str,
     }
     if world_state := build_world_state_context(script, picked):
         repair_context["world_state_read_only"] = world_state
-    if cut_context := build_cut_context(shots_by_id, picked):
+    if cut_context := build_cut_context(shots_by_id, picked, narrow_modes=narrow_modes):
         repair_context["cut_context_read_only"] = cut_context
     current_script_json = _json.dumps(
         repair_context, ensure_ascii=False, separators=(",", ":"), default=str,
@@ -214,6 +249,12 @@ def build_narrow_guidance(modes, witnesses):
            '{"name":"甲","on_screen":true,"presence":"unknown","position":"画中偏右，坐在石凳上",'
            '"pose":"坐姿","support":{"surface":"石凳座面"}}。\n'
            if "subject" in modes.values() else "")
+        + ("- time_of_day：仅返回 shot_id 与 updates 对象，例如 "
+           '{"shot_id":"1","updates":{"context_bridge":"暮色渐深，转入夜景。"}}。'
+           "根据本镜原文与只读相邻切点，优先用 context_bridge 交代已有依据的时间推移，不凭空编造。"
+           "只有必要时才写 time_of_day、ff_desc 或 motion_desc，并同时核对前后切点；不能把跳变挪给下一镜。"
+           "上面四项之外全部只读，包括 prompt、四张逐帧表、道具登记、音频、时长和时间轴。\n"
+           if "time_of_day" in modes.values() else "")
         + ("- prop：只决定哪几个旧实例槽位确属另一件实体，例如 "
            '{"shot_id":"2","prop_split":{"old_id":"p_old","frames":["ff","kf0"],'
            '"new_prop":{"id":"p_new","name":"布包"}}}。'

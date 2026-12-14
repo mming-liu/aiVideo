@@ -30,8 +30,9 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 # 与 `test_step01_commit` **共用同一套**夹具（同源）：脚本构造、审计桩、章节隔离。
-from tests.step01_script_gen.test_step01_commit import (      # noqa: E402
-    _audit_payload, _fake_audit, _script, chapter)
+from step01_script_gen.orchestrator.repair_round import _repair_shot_warnings as native_repair_round  # noqa: E402
+from tests.step01_script_gen.test_step01_commit import _audit_payload, _fake_audit, _script  # noqa: E402
+from tests.step01_script_gen.test_step01_commit import chapter as chapter  # noqa: E402
 
 _BLOCKING = {
     "code": "model_audit_PROMPT_INCOMPLETE", "shot_id": "1", "severity": "visual_risk",
@@ -97,6 +98,40 @@ def test_same_script_rollback_retry_reuses_the_completed_audit(chapter, monkeypa
     assert rows[1]["blocking_count"] == rows[0]["blocking_count"] == 1
     assert summary["status"] == "BLOCK"
     assert summary["reused_audit"] is True
+
+
+def test_native_commit_schedules_one_structured_correction_and_stops(chapter, monkeypatch):
+    from types import SimpleNamespace
+
+    import step01_script_gen.main as m
+    from step01_script_gen.orchestrator import repair_round
+    from step01_script_gen.quality_issues import Issue
+
+    calls = _fake_audit(monkeypatch, _one_blocking)
+    requests = []
+
+    def collect(script, _):
+        if "演练回退" not in script["shots"][0]["prompt"]:
+            return {"issues": []}
+        return {"issues": [Issue("det_test_reject", "hard", "解释实际冲突", shot_id=1,
+                                 frame_id="ff", entity_id="群演", field_path="prompt").to_dict()]}
+
+    def generate(req):
+        requests.append(req)
+        shot = dict(_script()["shots"][0], prompt="演练回退")
+        payload = {"shot_replacements": [{"shot_id": "1", "shot": shot}]}
+        return SimpleNamespace(success=True, text=json.dumps(payload, ensure_ascii=False), usage={})
+
+    monkeypatch.setattr(m, "_repair_shot_warnings", native_repair_round)
+    monkeypatch.setattr(repair_round._mrt, "create_service", lambda *_: SimpleNamespace(generate=generate))
+    monkeypatch.setattr(repair_round._msc, "_collect_repair_warnings", collect)
+    _, summary = m._commit_step01_outputs(_script(), "")
+    assert summary["status"] == "BLOCK"
+    assert len(requests) == 2 and summary["audit_repair_rounds"] == 2
+    assert calls["n"] == 1 and _records(chapter)[1]["reused"] is True
+    assert "det_test_reject" in requests[1].user_inputs[-1]["content"]
+    assert "解释实际冲突" in requests[1].user_inputs[-1]["content"]
+    assert not (chapter / "script_result.json").exists()
 
 
 # --------------------------------------------------------------------------

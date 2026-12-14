@@ -223,6 +223,21 @@ def _check_subject_updates(shot, updates):
         raise ValueError(f"subject-only repair cannot write {key!r}")
 
 
+_TIME_OF_DAY_WRITES = frozenset({"context_bridge", "time_of_day", "ff_desc", "motion_desc"})
+
+
+def _check_time_of_day_updates(updates):
+    if not isinstance(updates, dict) or not updates:
+        raise ValueError("time-of-day repair requires a nonempty updates object")
+    from step01_script_gen.quality_issues import _VALID_TIME_OF_DAY
+
+    for key, value in updates.items():
+        if key not in _TIME_OF_DAY_WRITES or not isinstance(value, str) or not value.strip():
+            raise ValueError(f"time-of-day repair cannot write {key!r}")
+        if key == "time_of_day" and value not in _VALID_TIME_OF_DAY:
+            raise ValueError("time_of_day must be day, dusk or night")
+
+
 def prepare_narrow_replacements(replacements, script, shots, modes, witnesses, source_by_shot):
     """Keep the existing replacement/rollback pipeline; only compile authorized replies."""
     ids = [_norm_target_id(item.get("shot_id") or item.get("id"))
@@ -237,6 +252,10 @@ def prepare_narrow_replacements(replacements, script, shots, modes, witnesses, s
                 if item.keys() != {"shot_id", "updates"}:
                     raise ValueError("subject-only repair accepts updates, not a whole shot")
                 _check_subject_updates(shots[tid], item["updates"])
+            elif mode == "time_of_day":
+                if item.keys() != {"shot_id", "updates"}:
+                    raise ValueError("time-of-day repair accepts updates only")
+                _check_time_of_day_updates(item["updates"])
             elif mode == "prop":
                 if item.keys() != {"shot_id", "prop_split"}:
                     raise ValueError("prop-only repair requires a prop_split decision")
@@ -259,6 +278,7 @@ def _apply_shot_replacements(
     hook_replacement: dict | None = None,
     allowed_targets: set[str] | None = None,
     plan: dict | None = None,
+    narrow_modes: dict | None = None,
 ) -> tuple[dict, int, list[dict]]:
     """逐镜应用整镜替换，每镜独立校验 4 条硬结构不变量（坏镜单镜跳过，不连坐他镜）.
 
@@ -337,6 +357,10 @@ def _apply_shot_replacements(
             rejected.append({"id": tid, "reason": err})
             continue
 
+        if (narrow_modes or {}).get(tid) == "time_of_day":
+            # The ordinary validator also normalizes duration fields. Keep that
+            # validation, but don't write its normalization on a time-only job.
+            validated = {**orig, **{key: validated[key] for key in item["updates"]}}
         if is_hook:
             merged["hook"] = validated
         else:
