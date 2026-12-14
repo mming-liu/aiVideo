@@ -217,7 +217,8 @@ def build_narrow_guidance(modes, witnesses):
         + ("- prop：只决定哪几个旧实例槽位确属另一件实体，例如 "
            '{"shot_id":"2","prop_split":{"old_id":"p_old","frames":["ff","kf0"],'
            '"new_prop":{"id":"p_new","name":"布包"}}}。'
-           "frames 只能用授权槽位，名称和别名必须见原文，不确定就不提交。"
+           "frames 只能用授权槽位。new_prop.name 和别名必须逐字取自 source_excerpts 中该目标镜的实物名称；"
+           "不要沿用旧实例的名称或别名，不要从其他镜取名。该镜原文无法区分新旧实例时不提交。"
            "程序同步帧道具 ID、持有人布局展示名和根 props；不另交整镜、prop_additions 或拾回事件。\n"
            if "prop" in modes.values() else "")
         + _json.dumps({"write_mode": modes, "prop_split_slots": sorted(

@@ -95,8 +95,11 @@ def test_native_round_can_append_and_resolve_without_rewriting_lost_prop(monkeyp
     assert decision["accepted_targets"] == ["shot_2"] and decision["resolved"] == 1
     assert len(requests) == 1 and requests[0].json_schema is REPAIR_SHOT_PROP_SPLIT_SCHEMA
     assert result["shots"][1] == _candidate(before)["shots"][1]
-    assert all("prop_split" in form and "source_excerpts" in form and "布包" in form for form in
-               (requests[0].user_prompt, requests[0].user_inputs[-1]["content"]))
+    for form in (requests[0].user_prompt, requests[0].user_inputs[-1]["content"]):
+        assert "prop_split" in form and "布包" in form
+        assert "new_prop.name 和别名必须逐字取自 source_excerpts 中该目标镜" in form
+        assert "不要沿用旧实例的名称或别名，不要从其他镜取名" in form
+        assert "该镜原文无法区分新旧实例时不提交" in form
     assert audit._audit_spatial_registry(result)["props"] == [_OLD, _NEW]
 
 
