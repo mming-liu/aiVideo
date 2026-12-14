@@ -90,6 +90,7 @@ def _patch(monkeypatch, new_script, *, integrity_ok=True,
     class _Svc:
         def generate(self, req):
             calls["n"] += 1
+            calls["req"] = req
             return _R()
 
     monkeypatch.setattr(m, "create_service", lambda *a, **k: _Svc())
@@ -145,6 +146,37 @@ def test_b1_triggers_on_actual_duration_even_when_projection_is_small(monkeypatc
     out = m._regen_over_limit(script, "novel", max_attempts=1)
     assert calls["n"] == 1, "实际 96s > 90s 必须触发收敛（旧口径下不会）"
     assert m._actual_shots_total(out) == 77.0, "严格改善且无退化 → 采纳"
+
+
+@pytest.mark.parametrize(("full_timeout", "expected"), [(None, 300), ("600", 600)])
+def test_duration_regen_uses_full_script_timeout(monkeypatch, full_timeout, expected):
+    from dataclasses import replace
+
+    from _text_gen.agent_plan_provider import preview_wire
+    from _text_gen.deadline import TransportGate
+    from step01_script_gen.main import _regen_over_limit
+
+    monkeypatch.setenv("REPAIR_TIMEOUT_SEC", "180")
+    if full_timeout is None:
+        monkeypatch.delenv("FULL_SCRIPT_TIMEOUT_SEC", raising=False)
+    else:
+        monkeypatch.setenv("FULL_SCRIPT_TIMEOUT_SEC", full_timeout)
+    script = _script([_shot(i, 8.0) for i in range(1, 13)])
+    shorter = _script([_shot(i, 7.0) for i in range(1, 13)])
+    calls = _patch(monkeypatch, shorter)
+    model = "deepseek-v4.1-flash"
+
+    assert _regen_over_limit(script, "novel", model=model, max_attempts=1) is shorter
+    assert calls["n"] == 1
+    req = calls["req"]
+    assert req.json_schema["name"] == "storyboard_script"
+    assert TransportGate(req, default_timeout=300, where="agent_plan").limit() == (expected, "")
+
+    # The wait budget is local, not a change to the model request.
+    endpoint = "https://opencode.ai/inference/go/openai/v1"
+    _, wire = preview_wire(req, model=model, base_url=endpoint)
+    _, previous_wire = preview_wire(replace(req, timeout_sec=180), model=model, base_url=endpoint)
+    assert wire == previous_wire
 
 
 # --------------------------------------------------- B2：严格改善 + 完整性守卫

@@ -587,7 +587,7 @@ def _regen_over_limit(script: dict, novel_text: str, bank=None, objects_bank=Non
             user_prompt=prompt,
             json_schema=SCRIPT_SCHEMA,
             model=model,  # v6.67 接力修复：None=provider 默认（零行为变化）
-            timeout_sec=_mrt._repair_timeout_sec(),  # v6.70.3: 超限收敛 180s
+            timeout_sec=_mrt._full_script_timeout_sec(),  # 超限收敛生成完整脚本，与 GAP / 结构收敛同档
         )
         try:
             result = service.generate(req)
