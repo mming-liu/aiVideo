@@ -204,8 +204,15 @@ def build_narrow_guidance(modes, witnesses):
            "可写 ff_desc、lf_desc、prompt、keyframes.N.desc、frame_layouts.ff、"
            "frame_layouts.lf 或 frame_layouts.kfs.N。布局槽位给该帧完整人物列表，其余不重写。"
            "frame_coverage、frame_assets、frame_prop_states、音频和时间一律只读。"
-           "可见主体写 on_screen=true；无已登记承载空间时，可写 presence=unknown，"
-           "并用 position、pose 与 support.surface 保留真实接触面和画内站位。\n"
+           "on_screen 表示画内可见性；presence 表示登记空间中的在场状态，两者不是同一件事。"
+           "主体明确可见时写 on_screen=true。有登记空间证据时按事实填写 presence 与合法 support.id；"
+           "明确是未登记的局部接触面、且不依赖任何已登记空间时，写 presence=unknown，"
+           "用 pose 和 support.surface 保留已知接触事实，不造 id/region_id；"
+           "不能用 unknown 代替本应绑定的登记空间。"
+           "多人同框时，position 同时写画内方位（画左/画右/画中/前景/中景/后景）与实际接触关系，"
+           "不要只写相对位置。未登记局部接触面示例（沿用该帧实际构图）："
+           '{"name":"甲","on_screen":true,"presence":"unknown","position":"画中偏右，坐在石凳上",'
+           '"pose":"坐姿","support":{"surface":"石凳座面"}}。\n'
            if "subject" in modes.values() else "")
         + ("- prop：只决定哪几个旧实例槽位确属另一件实体，例如 "
            '{"shot_id":"2","prop_split":{"old_id":"p_old","frames":["ff","kf0"],'

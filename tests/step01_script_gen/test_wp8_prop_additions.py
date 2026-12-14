@@ -283,3 +283,17 @@ def test_other_native_issues_keep_legacy_full_shot_path(monkeypatch):
     result, _, requests = _round(monkeypatch, draft, payload, extra_issues=lambda _: [_issue("other", 2)])
     assert len(requests) == 1 and requests[0].json_schema is REPAIR_SHOT_PROP_ADDITION_SCHEMA
     assert result["props"] == [_OLD, _NEW]
+
+@pytest.mark.parametrize("ids", [("shot_2", "shot_3"), ("shot_3", "shot_2")])
+def test_narrow_guidance_preserves_target_order(ids):
+    picked = dict.fromkeys(ids)
+    audit_issues = {
+        "shot_3": [(0, {"code": "model_audit_SUBJECT_MISSING", "severity": "visual_risk"})],
+    }
+    det = {"shot_2": [("world_lost_prop_reappeared", 2, "ff", "old", "")]}
+    witnesses = {("shot_2", "ff", "old")}
+    modes = repair_round._narrow_modes(_draft(), picked, [], det, {}, audit_issues, witnesses)
+    guidance = repair_round._mrp.build_narrow_guidance(modes, witnesses)
+    wire = json.loads(guidance.splitlines()[-1])
+    assert tuple(wire["write_mode"]) == ids
+    assert wire["write_mode"] == {"shot_2": "prop", "shot_3": "subject"}

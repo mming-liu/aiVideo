@@ -684,6 +684,66 @@ def _collect_prop_asset_refs(shot: dict, limit: int = 2,
 
 
 
+def _active_frame_prop_reference_names(shot, frame_id, spatial_context):
+    from shared.frame_world_projection import frame_world_props
+
+    return {
+        row["reference_name"]: row["reference_name_unique"]
+        for row in frame_world_props(shot, frame_id, spatial_context).values()
+        if row.get("reference_name")
+    }
+
+
+def _frame_instance_prop_refs(shot, characters, frame_desc, frame_id, spatial_context, legacy, limit):
+    """Resolve visible root instances against existing assets, never create a bank entry."""
+    from shared.assets_bank import PropAssetsBank
+    active = _active_frame_prop_reference_names(shot, frame_id, spatial_context)
+    names = set(active)
+    if not names:
+        return legacy, []
+    try:
+        bank = PropAssetsBank()
+        bank.load(read_only=True)
+    except Exception as exc:
+        _bridge_log(f"  [bridge] prop reference bank unavailable: {exc}")
+        return legacy, [{"kind": "props", "reason": "prop_reference_bank_unreadable",
+                         "detail": name, "reviewed": False} for name in sorted(active)]
+    candidates = {name: [] for name in names}
+    old_refs = list(legacy)
+    for pid in bank.get_all_identifiers():
+        entry = bank.get_prop(pid) or {}
+        if _is_space_object_prop(entry):
+            continue
+        terms = entry.get("consistent_terms")
+        aliases = [term for term in terms if isinstance(term, str)] if isinstance(terms, list) else []
+        matches = names.intersection([pid, *aliases])
+        if not matches:
+            continue
+        for name in matches:
+            candidates[name].append(pid)
+        image = bank.get_asset_image(pid)
+        if image in old_refs:
+            old_refs.remove(image)
+    refs, omissions = [], []
+    for name in sorted(active):
+        if not active[name] or len(candidates[name]) != 1:
+            reason = ("prop_reference_ambiguous" if not active[name] or candidates[name]
+                      else "prop_reference_missing")
+        else:
+            pid = candidates[name][0]
+            if frame_desc is not None and characters and _is_threat_weapon_prop(pid):
+                if _threat_visible_in(frame_desc, characters) is not True:
+                    continue
+            resolved = bank.resolve_prop(pid)
+            image = (resolved.get("images") or {}).get("image") if resolved.get("ok") else None
+            if image and Path(image).is_file():
+                refs.append(image)
+                continue
+            reason = resolved.get("reason") or "prop_reference_missing"
+        omissions.append({"kind": "props", "reason": reason, "detail": name, "reviewed": False})
+    return list(dict.fromkeys(old_refs + refs))[:max(0, limit)], omissions
+
+
 def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
                                  limit: int = 5, for_frame: str = "首帧",
                                  return_buckets: bool = False,
@@ -844,6 +904,9 @@ def _collect_frame_refs_for_shot(shot: dict, characters: list | None = None,
         missing_refs = []
         id_ref_state = "verified" if portrait_refs else "unverified"
     prop_refs = _collect_prop_asset_refs(shot, limit=3, frame_desc=frame_desc, characters=characters)
+    prop_refs, prop_omissions = _frame_instance_prop_refs(
+        shot, characters, frame_desc, _ref_frame_id, spatial_context, prop_refs, 3)
+    omissions.extend(prop_omissions)
 
     # G3: inject global style_anchor.png when portraits are missing/unregistered
     # so cross-chapter text_only renders keep the book's locked visual style.
@@ -4062,7 +4125,9 @@ def _compose_kf_refs(base_refs: list, *, kf_desc_raw: str, ff_desc: str,
                      shot: dict | None = None,
                      characters: list | None = None,
                      ref_limit: int | None = None,
-                     logger=None) -> list:
+                     logger=None,
+                     spatial_context: dict | None = None, frame_id: str | None = None,
+                     prop_omissions: list[dict] | None = None) -> list:
     """逐帧组装 kf 参考图（09-13 悬空匕首 / ff-kf0 同源双根因修复）.
 
     (a) 微动作帧去 ff 整图锚：mid 阶段（approach/climax/react）kf desc 与
@@ -4083,7 +4148,8 @@ def _compose_kf_refs(base_refs: list, *, kf_desc_raw: str, ff_desc: str,
     base_refs 不变时原样返回（保持哈希/缓存语义不变）。
     """
     refs = list(base_refs) if base_refs else []
-    if not refs or (not ff_image_path and not prop_ref_paths and not portrait_ref_paths):
+    active_prop_refs = bool(_active_frame_prop_reference_names(shot, frame_id, spatial_context))
+    if not active_prop_refs and (not refs or (not ff_image_path and not prop_ref_paths and not portrait_ref_paths)):
         return refs
     if ref_limit is None:
         from shared.ref_compose import active_image_ref_limit
@@ -4132,15 +4198,17 @@ def _compose_kf_refs(base_refs: list, *, kf_desc_raw: str, ff_desc: str,
                 logger.verbose("  [KEYFRAME] kf 与 ff 高相似：ff 整图锚→场景资产图"
                                "（防复刻锁死）")
 
-    if prop_ref_paths:
-        # 有意只减不加（09-13 审查确认）：prop_ref_paths 为空（合并文本无道具
-        # 命中）时整个分支跳过——即使本帧 desc 独有道具词也不补参图。防误加
-        # 优先（08-16 钓竿幻觉教训：道具参图本身会诱导模型画道具）；漏补的
-        # 代价仅是本帧道具外观与 bank 略漂移，可接受。
-        base = [r for r in refs if r not in prop_ref_paths]
-        per_kf = _collect_prop_asset_refs(
-            shot or {}, limit=max(0, ref_limit - len(base)),
-            frame_desc=prop_scan, characters=characters) or []
+    if prop_ref_paths or active_prop_refs:
+        base = [r for r in refs if r not in (prop_ref_paths or ())]
+        capacity = max(0, ref_limit - len(base))
+        # Keep legacy prose matching gated on the original base prop set.
+        per_kf = (_collect_prop_asset_refs(
+            shot or {}, limit=capacity, frame_desc=prop_scan, characters=characters) or []
+            if prop_ref_paths and capacity else [])
+        per_kf, omitted = _frame_instance_prop_refs(
+            shot, characters, prop_scan, frame_id, spatial_context, per_kf, capacity)
+        if prop_omissions is not None:
+            prop_omissions.extend(omitted)
         new_refs = base + [p for p in per_kf if p not in base]
         if new_refs != refs:
             refs = new_refs
@@ -4182,7 +4250,8 @@ def assemble_keyframe_refs(shot: dict, characters: list | None, kf_index: int | 
                            base_refs, portrait_refs, prop_refs, ff_image_path,
                            lf_image_path, scene_alt_refs, kf_desc_raw: str,
                            kf_stage, closeup: bool, spatial_context: dict | None,
-                           ref_limit: int, logger=None) -> list[str]:
+                           ref_limit: int, logger=None,
+                           prop_omissions: list[dict] | None = None) -> list[str]:
     """单个关键帧的最终参考列表（生成端与执行计划共用）。
 
     顺序：逐帧重配（肖像名单、ff/场景替换、道具）→ 空间参考与人物身份参考按
@@ -4191,7 +4260,9 @@ def assemble_keyframe_refs(shot: dict, characters: list | None, kf_index: int | 
     refs = list(base_refs or [])
     kf_prop_scan = _build_kf_prop_scan(shot, kf_index, kf_desc_raw)
     kf_portraits = None
-    if refs and (ff_image_path or prop_refs or portrait_refs):
+    frame_id = f"kf{kf_index}" if kf_index is not None else None
+    if ((refs and (ff_image_path or prop_refs or portrait_refs))
+            or _active_frame_prop_reference_names(shot, frame_id, spatial_context)):
         if portrait_refs is not None:
             roster = _frame_spec_roster(shot, "keyframe", kf_index)
             if roster is not None:
@@ -4207,8 +4278,8 @@ def assemble_keyframe_refs(shot: dict, characters: list | None, kf_index: int | 
             portrait_replacements=kf_portraits,
             lf_image_path=lf_image_path,
             closeup=closeup,
-            shot=shot, characters=characters, logger=logger)
-    frame_id = f"kf{kf_index}" if kf_index is not None else None
+            shot=shot, characters=characters, logger=logger,
+            spatial_context=spatial_context, frame_id=frame_id, prop_omissions=prop_omissions)
     tiers = _collect_space_refs_tiered(shot, spatial_context=spatial_context, frame_id=frame_id)
     if tiers:
         identity_set = set(portrait_refs or []) | set(kf_portraits or [])

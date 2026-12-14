@@ -38,7 +38,10 @@ def _narrow_modes(script, picked, groups, det, model_keys, audit_by_shot, witnes
         return {}
     linked = {tid for group in groups if len(group) > 1 for tid in group}
     modes = {}
-    for tid in picked.keys() - linked - {"hook"}:
+    # Keep the scheduled order in the serialized repair prompt.
+    for tid in picked:
+        if tid == "hook" or tid in linked:
+            continue
         hard = det.get(tid, ())
         audit_codes = {r["code"].removeprefix("model_audit_") for _, r in audit_by_shot.get(tid, ())
                        if r["severity"] in ("hard", "visual_risk", "blocking")}

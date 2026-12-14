@@ -18,6 +18,7 @@ def build_step02a_spatial_context(script):
     world = replay_world_state(script, _projectable_placed=projectable)["shots"]
     if projectable:
         _project_placed_names(world, names, projectable)
+    _project_prop_reference_names(world, names, script.get("shots"))
     context["world_state_shots"] = world
     return context
 
@@ -31,6 +32,43 @@ def _root_prop_names(rows):
             key = identifier.strip()
             names[key] = None if key in names else row.get("name")
     return names
+
+
+def _project_prop_reference_names(world, names, shots):
+    """Carry exact instance names (including collisions) into the verified frame snapshot."""
+    if not names:
+        return
+    counts = {}
+    for name in names.values():
+        if isinstance(name, str) and name.strip():
+            name = name.strip()
+            counts[name] = counts.get(name, 0) + 1
+    from shared.frame_spec import get_frame_spec, is_on_screen
+
+    for shot in shots or ():
+        if not isinstance(shot, dict):
+            continue
+        for fid, frame in world.get(str(shot.get("index")), {}).items():
+            if fid in ("ff", "lf"):
+                kind, kf = ("first_frame" if fid == "ff" else "last_frame"), None
+            elif fid.startswith("kf") and fid[2:].isdigit():
+                kind, kf = "keyframe", int(fid[2:])
+            else:
+                continue
+            visible = {
+                (entry.get("name"), name)
+                for entry in get_frame_spec(shot, kind, kf)
+                if is_on_screen(entry) and entry.get("presence") != "absent"
+                and isinstance(entry.get("props"), list)
+                for name in entry["props"] if isinstance(name, str)
+            }
+            props = frame.get("props", {})
+            for pid, row in props.items():
+                raw = names.get(pid)
+                name = raw.strip() if isinstance(raw, str) else ""
+                if name and row.get("state") == "held" and (row.get("holder"), name) in visible:
+                    props[pid] = {**row, "reference_name": name,
+                                  "reference_name_unique": counts[name] == 1}
 
 
 def _static_placement(row):

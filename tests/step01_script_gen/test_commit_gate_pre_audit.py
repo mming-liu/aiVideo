@@ -263,3 +263,33 @@ def test_default_off_does_not_enter_heal(monkeypatch):
                                         run_id="test")
     assert result["status"] == "ok"
     assert called["n"] == 1
+
+
+def test_enabled_pre_audit_surfaces_native_rule_hard_finding(monkeypatch):
+    from step01_script_gen import audit
+    from step01_script_gen.orchestrator import final_audit
+
+    monkeypatch.setenv("STEP01_PRE_AUDIT_GATE", "1")
+
+    def no_model(*args, **kwargs):
+        pytest.fail("pre-audit hard finding must prevent the model call")
+
+    monkeypatch.setattr(audit, "run_same_model_audit_with_status", no_model)
+    script = {
+        "shots": [{
+            "index": 1,
+            "duration_sec": 5,
+            "char_layout": [{"name": "阿青"}],
+            "keyframes": [{"t_sec": 2, "desc": "阿青静立于画面中央。"}],
+            "frame_layouts": {"kfs": [[]]},
+        }],
+    }
+    result = final_audit._run_final_semantic_audit(script, "", None)
+    assert result["status"] == "blocked"
+    assert result["error"].startswith("pre_audit_hard")
+    finding = next(
+        issue for issue in result["issues"]
+        if issue["code"] == "rule:kf_person_missing_in_layout"
+    )
+    assert (finding["severity"], finding["shot"], finding["frame"]) == ("hard", 1, "kf0")
+    assert "阿青" in finding["message"]

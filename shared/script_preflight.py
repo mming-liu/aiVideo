@@ -482,11 +482,11 @@ def check_rules(shot: dict) -> list[dict]:
             continue
         for item in found:
             out.append({
-                "code": "rule:" + _norm(item.get("code") or name),
-                "severity": _norm(item.get("severity") or "advisory"),
+                "code": "rule:" + _norm(item.code or name),
+                "severity": _norm(item.severity or "advisory"),
                 "shot": idx,
-                "frame": _norm(item.get("frame_id")),
-                "message": _norm(item.get("message")),
+                "frame": _norm(item.frame_id),
+                "message": _norm(item.message),
             })
     return out
 

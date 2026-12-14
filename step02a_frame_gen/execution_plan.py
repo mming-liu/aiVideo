@@ -210,7 +210,9 @@ def _frame_prompt(
 
 def _keyframe_plan_refs(unit: dict, characters: list[dict], kf_index: int | None,
                         spatial_context: dict | None,
-                        planned_frames: set[str] | None = None) -> list[dict]:
+                        planned_frames: set[str] | None = None,
+                        prop_omissions: list[dict] | None = None,
+) -> list[dict]:
     """关键帧参考清单：与生成端共用 keyframe_base_refs / assemble_keyframe_refs。
 
     首帧/尾帧路径：本次计划要生成的帧视为存在（生成端先于关键帧生成它们）；
@@ -243,7 +245,7 @@ def _keyframe_plan_refs(unit: dict, characters: list[dict], kf_index: int | None
         scene_alt_refs=_collect_scene_asset_refs({**unit, "_active_frame_desc": str(kf.get("desc") or "").strip()}),
         kf_desc_raw=str(kf.get("desc") or "").strip(), kf_stage=kf.get("stage"),
         closeup=_frame_spec_closeup(unit, "keyframe", kf_index),
-        spatial_context=spatial_context, ref_limit=ref_limit,
+        spatial_context=spatial_context, ref_limit=ref_limit, prop_omissions=prop_omissions,
     )
     return _ref_entries(list(paths or []))
 
@@ -251,6 +253,7 @@ def _keyframe_plan_refs(unit: dict, characters: list[dict], kf_index: int | None
 def _frame_refs(
     unit: dict, characters: list[dict], kind: str, kf_index: int | None = None,
     *, spatial_context: dict | None = None, planned_frames: set[str] | None = None,
+    prop_omissions: list[dict] | None = None,
 ) -> list[dict]:
     """画面计划里的参考图清单（**只读**：不拼图、不写报告）.
 
@@ -258,7 +261,8 @@ def _frame_refs(
     计划看到的列表即发送给适配器的列表（同一磁盘状态下）。
     """
     if kind == "kf":
-        return _keyframe_plan_refs(unit, characters, kf_index, spatial_context, planned_frames)
+        return _keyframe_plan_refs(unit, characters, kf_index, spatial_context, planned_frames,
+                                   prop_omissions)
 
     from shared.paths import FIRST_FRAME_FILENAME
     from shared.vimax_bridge import _collect_frame_refs_for_shot, shot_work_dir
@@ -271,6 +275,8 @@ def _frame_refs(
         apply_head_crop=False, spatial_context=spatial_context,
     )
     shot_dir = shot_work_dir(unit.get("index", 0))
+    if prop_omissions is not None:
+        prop_omissions.extend(o for o in data.get("omissions") or () if o.get("kind") == "props")
     buckets = list(data["buckets"])
     if kind == "lf":
         first_frame = shot_dir / FIRST_FRAME_FILENAME
@@ -425,9 +431,10 @@ def _frame_entry(unit: dict, characters: list[dict], kind: str, model: str,
                                          spatial_context=spatial_context)
     from shared.spatial_contract import SpatialBindingError
     binding_error: str | None = None
+    prop_omissions: list[dict] = []
     try:
         refs = _frame_refs(unit, characters, kind, kf_index=kf_index, planned_frames=planned_frames,
-                           spatial_context=spatial_context)
+                           spatial_context=spatial_context, prop_omissions=prop_omissions)
     except SpatialBindingError as exc:
         # 空间绑定非法或必需参考缺失：该帧阻断，不得以空参考继续进入 ready
         refs = []
@@ -465,7 +472,12 @@ def _frame_entry(unit: dict, characters: list[dict], kind: str, model: str,
     if binding_error:
         unresolved.append({"code": "spatial_binding_blocked", "path": f"shots[{idx}].{kind}",
                            "message": binding_error})
-    frame_advisories: list[dict] = []
+    frame_advisories: list[dict] = [
+        {"code": o["reason"], "severity": "advisory", "blocking": False,
+         "shot_index": idx, "frame": label, "entity": o["detail"],
+         "message": "未找到唯一可复用的道具参考图，保留文字描述。"}
+        for o in prop_omissions
+    ]
     try:
         from shared.prompt_facts import project_frame_facts
         _fk = {"ff": "first_frame", "lf": "last_frame", "kf": "keyframe"}[kind]
@@ -808,7 +820,22 @@ def verify_plan_execution(plan: dict, *, characters: list | None = None,
                 # 只有需要复算提示时才核对空间快照（无执行单元的计划不要求它）
                 spatial_ctx = _restore_plan_spatial_context(plan, issues)
                 spatial_loaded = True
-            prompt, err = _frame_prompt(unit, chars, str(kind), spatial_context=spatial_ctx)
+            kf_index = None
+            if kind == "kf":
+                label = str(frame.get("frame") or "")
+                kfs = unit.get("keyframes")
+                if isinstance(kfs, list):
+                    kf_index = next((i for i, row in enumerate(kfs)
+                                     if isinstance(row, dict) and label == f"kf{i}"), None)
+                if kf_index is None:
+                    issues.append({
+                        "code": "plan_execution_identity", "severity": "reject",
+                        "path": f"visual_plan.{frame.get('frame_id')}.frame",
+                        "message": "计划关键帧不对应执行参数中的槽位",
+                    })
+                    continue
+            prompt, err = _frame_prompt(unit, chars, str(kind), kf_index=kf_index,
+                                        spatial_context=spatial_ctx)
             if err or prompt != frame.get("prompt"):
                 issues.append({
                     "code": "plan_prompt_drift", "severity": "reject",
