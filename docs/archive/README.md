@@ -81,3 +81,7 @@ ZCode 与 OpenCode 已于 2026-12-05 从本机卸载，其在项目内遗留的�
 | `references/ai-scene-prop-asset-guide.md` | `.aiVideo/references/ai-scene-prop-asset-guide.md` | `step01_script_gen/asset_extractor.py` docstring 保留原路径作溯源标签 |
 | `references/ai-character-asset-creation-guide.md` | `.aiVideo/references/ai-character-asset-creation-guide.md` | `docs/archive/skill_character_asset.txt` 保留原路径 |
 | `references/decision-tree-qc-repair.md`、`references/qc-reliability-calibration.md` | `.aiVideo/references/` 同名文件 | 原 `problems.md`/`docs/memory-archive/README.md` 历史记录保留原路径 |
+
+## 7. Step01 冻结稿恢复核验
+
+- [2026-12-14：cd0f7faf 禁网核验](step01-cd0f7faf-offline-restore-2026-12-14.md)：同稿 WP8 请求可构建，原生断点恢复身份未闭合。
