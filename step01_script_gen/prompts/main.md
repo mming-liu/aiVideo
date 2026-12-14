@@ -104,6 +104,7 @@
 - prompt 只写静态构图，不写运镜、转场、时长或视频限制；ff/lf 是动作前后各一个静态定格，单帧自描述；main_subject 禁填景别或状态词；audio_cue 分人声、环境/动作音、配乐，narration_segment 与 subtitle 逐字相同。
 - 涉及跨镜空间契约时，根登记实际使用的实例，正片镜级空间字段与 frame_layouts 并列。每个相关人物行写 presence；在场填有据的已登记 support，画外/遮挡仍可在场。首次使用某实例且无可承接前序时省略 spatial_continuity；重复使用须 continuous 指向同实例的前序正片镜（穿插其他空间也一样）；只有明确跳时/转场才用带依据的 reset。
 - frame_coverage、frame_assets、frame_prop_states 各写 ff/lf/kfs，kfs 与 keyframes 同序等长。仅有据才填覆盖、资产及道具状态；未知取景写 unknown 且不填 space_id，确无才写空数组。真实转移写原文支持的事件；没有转移写 spatial_transitions=[]。
+- frame_prop_states 引用的每个道具须在根级 props 登记。同名不同件使用不同的稳定 id；frame_layouts 内的 props 保留展示名称。
 - hook 是独立 index: 0，只用自身原有字段与基础 frame_layouts，不写上述五个正片空间字段，不进入承接链；任何正片镜不得用 prev_shot: 0。
 
 ```json
@@ -111,6 +112,7 @@
   "title": "匿名结构示例",
   "characters": [{{"identifier":"甲","gender":"male","age_range":"young","static_features":"短发",
     "dynamic_features":"本章常服基线与常规发饰：便装；禁写瞬态、伤口、手持道具、动作","is_visible":true,"is_new":true}}],
+  "props": [{{"id":"p1","name":"盒"}}],
   "spatial_contract": {{"version":1,"spaces":[{{"id":"v1","name":"承载体","kind":"vehicle","regions":[{{"id":"a","name":"甲区"}},{{"id":"b","name":"乙区"}}]}}]}},
   "shots": [
     {{

@@ -262,6 +262,9 @@ def expand_private(script, answer):
     _require(patches.keys() == orig.keys(), "shots", "must cover the frozen shot set")
 
     spaces, props = registries(script)
+    for pid, declarations in props.items():
+        _require(pid == pid.strip(), "source.props", "prop ID cannot have surrounding whitespace")
+        _require(len(declarations) == 1, "source.props", "duplicate prop ID")
     actors = set(ws._declared_names(script))
     actors.update(ws._s(r.get("name")) or ws._s(r.get("identifier"))
                   for r in ws._seq(script.get("characters")) if isinstance(r, dict))

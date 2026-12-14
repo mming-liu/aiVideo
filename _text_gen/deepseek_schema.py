@@ -530,6 +530,20 @@ SCRIPT_SCHEMA = {
                 "additionalProperties": False,
             },
             "battle_asset_group": {"type": "string", "description": "战场资产组ID（复用预制盾牌/头盔/旗帜资产，禁止自由随机设计军备）"},
+            "props": {
+                "type": "array",
+                "description": "道具物理实例登记；同名不同件使用不同 ID，帧状态引用该 ID。",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "id": {"type": "string", "minLength": 1},
+                        "name": {"type": "string", "minLength": 1},
+                        "aliases": {"type": "array", "items": {"type": "string"}},
+                    },
+                    "required": ["id", "name"],
+                    "additionalProperties": False,
+                },
+            },
             # S02 跨镜空间契约（根级，可选）：空间实例登记。version=1 才启用 presence 口径。
             "spatial_contract": {
                 "type": "object",

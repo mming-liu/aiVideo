@@ -482,11 +482,39 @@ def test_prompt_world_state_example_is_an_executable_contract():
             assert actor["support"]["id"] == space["id"]
             assert actor["support"]["region_id"] in {region["id"] for region in space["regions"]}
 
+    from step01_script_gen.constraints.world_state import spatial_binding_findings
+    from step01_script_gen.spatial_ledger_accept import _evidence_coverage
+
+    prop, = doc["props"]
+    assert prop["id"] == first["frame_prop_states"]["ff"][0]["id"]
+    assert first["frame_layouts"]["ff"][0]["props"] == [prop["name"]]
+    assert spatial_binding_findings(doc) == []
     assert spatial_contract_findings(doc) == []
     assert requires_generated_world_state(doc)
     assert generated_world_state_findings(doc) == []
-    assert replay_world_state(doc)["findings"] == []
+    replay = replay_world_state(doc)
+    assert replay["findings"] == []
+    assert _evidence_coverage(doc, doc, replay["shots"]) == []
+    unregistered = copy.deepcopy(doc)
+    del unregistered["props"]
+    assert [row["code"] for row in _evidence_coverage(unregistered, unregistered, replay["shots"])] == [
+        "unregistered_prop_anchor",
+    ] * 4
     assert verified_spatial_transition_indexes(doc)[repeated["index"]] == {0}
+
+
+def test_storyboard_schema_declares_optional_root_prop_instances():
+    from _text_gen.deepseek_schema import SCRIPT_SCHEMA
+
+    schema = SCRIPT_SCHEMA["schema"]
+    assert "props" not in schema["required"]
+    prop_catalog = schema["properties"]["props"]
+    assert prop_catalog["type"] == "array"
+    item = prop_catalog["items"]
+    assert item["type"] == "object" and item["additionalProperties"] is False
+    assert set(item["required"]) == {"id", "name"}
+    assert all(item["properties"][k]["type"] == "string" for k in ("id", "name"))
+    assert set(_main_spatial_example()["props"][0]) == set(item["required"])
 
 
 def test_prompt_world_state_hook_is_not_a_spatial_predecessor():
@@ -509,11 +537,6 @@ def test_prompt_world_state_empty_shell_keeps_shape_but_loses_evidence():
     from step01_script_gen.spatial_ledger_accept import _evidence_coverage
 
     source = _main_spatial_example()
-    initial = source["shots"][0]
-    prop, = initial["frame_prop_states"]["ff"]
-    label, = initial["frame_layouts"]["ff"][0]["props"]
-    # The evidence checker consumes the resolved prop catalog, downstream of the prompt.
-    source["props"] = [{"id": prop["id"], "name": label}]
     assert _evidence_coverage(source, source, replay_world_state(source)["shots"]) == []
 
     shell = copy.deepcopy(source)

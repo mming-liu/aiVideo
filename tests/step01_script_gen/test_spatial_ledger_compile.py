@@ -10,7 +10,7 @@ from shared.quality_gate import compute_script_revision
 from shared.spatial_contract import spatial_contract_findings, verified_spatial_transition_indexes
 from step01_script_gen.constraints import world_state as ws
 from step01_script_gen.spatial_ledger_accept import compile_ledger
-from step01_script_gen.spatial_ledger_compile import expand_private, frame_ids
+from step01_script_gen.spatial_ledger_compile import expand_private, frame_ids, registries
 from step01_script_gen.validation_parts import state as validation_state
 from step01_v2 import compile_slice
 
@@ -239,16 +239,65 @@ def test_unproven_in_between_state_remains_unresolved(isolate_quality):
     assert any(x["code"] == "new_transition_unverified" for x in r.diagnostics["evidence_findings"])
 
 
-def test_ambiguous_prop_label_is_not_an_instance_and_no_guess_is_accepted(isolate_quality):
-    g = _fixture("area")
-    g["props"].extend([{"id": "badge_a", "name": "徽章"}, {"id": "badge_b", "name": "徽章"}])
-    visible = next(row for row in g["shots"][0]["frame_layouts"]["ff"] if row["on_screen"])
-    visible["props"] = ["徽章"]
-    source = _bare(g)
-    r = _submit(source, _wire(source, g))
+@pytest.mark.parametrize(("second_id", "error"), [
+    ("p1", "duplicate prop ID"),
+    (" p1 ", "prop ID cannot have surrounding whitespace"),
+])
+def test_unused_conflicting_root_prop_id_rejects_entire_compilation(second_id, error, isolate_quality):
+    golden = _fixture("area")
+    golden["props"].extend([{"id": "p1", "name": "盒"}, {"id": second_id, "name": "另一只盒"}])
+    source = _bare(golden)
+    result = _submit(source, _wire(source, golden))
+    assert not result.admitted
+    assert result.diagnostics["contract_error"] == f"source.props: {error}"
+
+
+@pytest.mark.parametrize("reference", ["unlisted_id", "灰色托盘"])
+def test_frame_prop_reference_requires_exact_registered_id(reference, isolate_quality):
+    golden = _fixture("area")
+    source = _bare(golden)
+    packet = _wire(source, golden)
+    row = next(p for s in packet["shots"] for f in s["frame_rows"] for p in f["props"] if p["id"] == "tray")
+    row["id"] = reference
+    r = _submit(source, packet)
+    assert not r.admitted and "expected a unique registered prop ID" in r.diagnostics["contract_error"]
+
+
+def test_same_prop_display_name_does_not_merge_distinct_instances_or_guess_a_binding(isolate_quality):
+    golden = _fixture("area")
+    golden["props"].extend([{"id": "p1", "name": "盒"}, {"id": "p2", "name": "盒"}])
+    first = golden["shots"][0]
+    for pid, region in (("p1", "counter"), ("p2", "bench")):
+        first["frame_prop_states"]["ff"].append(
+            {"id": pid, "state": "placed", "space_id": "hall", "region_id": region}
+        )
+    visible = next(row for row in first["frame_layouts"]["ff"] if row["on_screen"])
+    visible["props"] = ["盒"]
+    source = _bare(golden)
+    packet = _wire(source, golden)
+    compiled, _, _ = expand_private(source, json.dumps(packet))
+    props = ws.replay_world_state(compiled)["shots"]["1"]["ff"]["props"]
+    assert {pid: (props[pid]["state"], props[pid]["region_id"]) for pid in ("p1", "p2")} == {
+        "p1": ("placed", "counter"), "p2": ("placed", "bench"),
+    }
+    assert next(row for row in compiled["shots"][0]["frame_layouts"]["ff"] if row["on_screen"])["props"] == ["盒"]
+    r = _submit(source, packet)
     assert not r.admitted
-    assert any(row["code"] == "ambiguous_prop_anchor" for row in r.diagnostics["evidence_findings"])
-    assert not [row for row in spatial_contract_findings(g) if row["severity"] == "hard"]
+    assert [row["entity_id"] for row in r.diagnostics["evidence_findings"]
+            if row["code"] == "ambiguous_prop_anchor"] == ["盒"]
+    assert not [row for row in spatial_contract_findings(golden) if row["severity"] == "hard"]
+
+
+def test_legacy_root_prop_names_are_readable_in_handoff_but_never_become_ids():
+    from step01_script_gen.chapter_handoff import export_handoff_state
+
+    actor = {"name": "甲", "on_screen": True, "props": ["盒"]}
+    script = {"props": ["盒"], "shots": [{"index": 1, "frame_layouts": {"ff": [actor], "lf": [actor]}}]}
+    original = deepcopy(script)
+    handoff = export_handoff_state(script, chapter_index=1, revision="legacy", rule_fingerprint="rules")
+    assert handoff["characters"]["甲"]["carried_props"] == ["盒"]
+    assert registries(script)[1] == {}
+    assert script == original
 
 def test_unknown_holder_and_evidenceless_loss_cannot_be_invented(isolate_quality):
     g = _fixture("area")
@@ -263,10 +312,11 @@ def test_unknown_holder_and_evidenceless_loss_cannot_be_invented(isolate_quality
     assert "lacks frame evidence" in _submit(source, packet).diagnostics["contract_error"]
 
 
-def test_legitimate_unknown_and_empty_assets_still_admit(isolate_quality):
+@pytest.mark.parametrize("root_catalog", [{}, {"props": []}, {"props": ["旧稿名称"]}])
+def test_legitimate_unknown_and_empty_assets_still_admit(root_catalog, isolate_quality):
     script = {"spatial_contract": {"version": 1, "spaces": []}, "shots": [
         {"index": 1, "keyframes": [], "frame_layouts": {"ff": [], "lf": []}},
-    ]}
+    ], **root_catalog}
     answer = _wire(script, script)
     answer["shots"][0]["frame_rows"] = [{"coverage": {"coverage": "unknown"}, "assets": [], "props": []}]
     answer["shots"][0]["frame_refs"] = {"ff": 0, "lf": 0}
