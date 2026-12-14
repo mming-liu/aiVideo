@@ -968,7 +968,7 @@ def _current_asset_specs(shot, spatial_context, frame_id):
     # Reuse the existing strict ID/reference-policy validator on the selected frame only.
     bound_space_specs(shot, spatial_context, frame_id)
     synthetic = {"frame_layouts": {"ff": [{"support": support} for support in supports]}}
-    specs = bound_space_specs(synthetic, spatial_context, "ff")
+    specs = bound_space_specs(synthetic, spatial_context, "ff", require_reference=True)
     objects = (spatial_context or {}).get("scene_objects") or {}
     if not explicit:
         # Legacy support.kind can identify a vehicle only when the asset bank is unambiguous.

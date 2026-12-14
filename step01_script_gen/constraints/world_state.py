@@ -12,7 +12,8 @@ from typing import NamedTuple
 
 from shared.frame_world_projection import frame_hair_override, persistent_injury_state
 from shared.spatial_contract import (
-    _check_coverage, _register_spaces, frame_entries_of, is_v1, verified_spatial_transition_indexes,
+    _check_coverage, _register_spaces, frame_entries_of, is_v1, spatial_contract_findings,
+    verified_spatial_transition_indexes,
 )
 from step01_script_gen.constraints.staging import is_vehicle_category, registered_vehicle_asset
 
@@ -28,29 +29,30 @@ support.region_id、included_regions、excluded_regions 与 frame_prop_states.re
 首尾必须表现可见状态差才填写 visual_pair_contract.motion_required=true；
 中段发生但两端合法相同、纯画外动作或仅有声音变化不算首尾必须不同。
 相关帧必须逐帧写 frame_coverage、frame_assets、frame_prop_states；没有入画资产、没有需要在本帧明记的道具时，分别写空数组，
-不能省字段；无法确定取景时 coverage 写 unknown，不能把画外当作离场。连续空间用 spatial_continuity 指向前序；
+不能省字段；无法确定取景时 coverage 写 unknown，不能把画外当作离场。不要求逐镜写 spatial_continuity；依据不足时省略，不猜前序。
 只有明确跳时/转场才用 reset，并在 basis 写依据。普通空间切换不重置人物已发生的外貌改变、伤势或遗失记录；
 明确回到过去的镜头写明是闪回/倒叙，回到当前时间线时明确注明。人物在场不等于出镜：可见为 present/on_screen=true；
 遮挡或画外为 present/on_screen=false 并填 visibility_reason（occluded 另填遮挡物和位置）；
-明确离场才标 absent 并记录转移。不把没动作的人写成离场。frame_coverage 记录实际覆盖区域。
+明确离场才标 absent，并在画面或动作中交代离场。不把没动作的人写成离场。frame_coverage 记录实际覆盖区域。
 frame_assets 的 ff/lf/kfs 分别登记各帧实拍到的空间实例 id，空载具同样登记；
 未到场的资产不提前写入。frame_prop_states.id 记录关键道具自身 id，道具登记不替代空间实例登记；state 只能是 held、placed、lost、altered。佩戴用 placed 加持有人及佩戴位置；嵌入或破损用 altered 加外观，不自造 worn/embedded 等状态。
 写明谁持有或放在哪一空间/区域，失物重现需写明确拾回/替换事件。角色放下、交接或失去关键道具，
 声明具体事件与终态，不能省略一条布局记录就视为释放；仍是手持的道具不能停在持有人已离开的区域。
 载具的尺寸以 scene_objects 登记为准，禁止在每镜写另一套尺寸。全景建立镜与景别标签必须一致；
 明确拍到载具全貌或前后两端时，取景须覆盖可见的中段并承接其中的道具；局部裁剪/真实遮挡写清是哪一区和原因。
-需要触碰、搀扶等近身动作时，不能让人物始终留在相反区域；在动作发生前用关键帧的位置和 spatial_transitions 写明靠近。
+需要触碰、搀扶等近身动作时，不能让人物始终留在相反区域；在动作发生前用关键帧的位置写明靠近。
 同一载具的承载面与已登记分区须跨镜一致；镜头局部裁切时不要为省事把必要反应角色
 排出画面，动作受影响的角色可只见局部或由紧邻反应镜承载。没有证据不编造事件。
-每条 frame_layouts 人物都须填 presence：可见 on_screen=true 时写 present 并填本帧 support；
+每条 frame_layouts 人物都须填 presence：依赖已登记空间的在场人物要绑定 support；
+已明确站在普通独立地面且本帧不依赖登记空间，可用 support={"kind":"ground"}（不填 id/region_id）。不确定的位置不编造支撑；
 仍在场但裁切/遮挡写 present + on_screen=false + visibility_reason，确实离开才写 absent。
 coverage 只认 full/partial/unknown；远景 wide 属于景别，不是覆盖类型。不把前镜/中间帧的人塞进画外。
 coverage 为 "full" 或 "partial" 时必须同时填写已登记的 space_id；
 画面不对应任何已登记空间实例或无法确定取景覆盖时，coverage 一律写 "unknown"，不填 space_id。
 已有可信来源、同一时空且未变化的无持有人/非穿戴 placed 道具可继承，不必复抄；每帧道具数组槽不得省略。首次放置及持有、转移、遗失、恢复等真实变化必须显式记录。
 交稿前逐镜逐帧核对：正片：frame_coverage、frame_assets、frame_prop_states 各有 ff/lf/kfs，三个 kfs 都与 keyframes 等长、同序。
-首现无前序省略 spatial_continuity；重复同实例指真正前序正片镜，仅有据跳时/转场用带 basis 的 reset；spatial_transitions 无转移写 []、有则写实。
-仅写根级 spatial_contract 不算完成；hook 不写这五个字段，不进承接链；禁止 prev_shot: 0。
+仅有据且准确的承接才写 spatial_continuity，跳时/转场用有据且带 basis 的 reset；spatial_transitions 仅写可核实的真实事件，非整章必填。
+仅写根级 spatial_contract 不算完成；hook 不写正片镜级空间字段，不进承接链；禁止 prev_shot: 0。
 """.strip()
 
 def _obj(value):
@@ -242,9 +244,8 @@ def summarize_world_state_sources(script: dict, records: list[dict]) -> list[dic
     return trace.summary()
 
 
-def _replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
-                        _projectable_placed: dict | None = None,
-                        _local_shots: frozenset[int] = frozenset()) -> dict:
+def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
+                       _projectable_placed: dict | None = None) -> dict:
     """Replay all linked shots; return JSON-serializable snapshots/findings.
 
     The temporal join is an explicit predecessor; carry is not inferred from
@@ -292,11 +293,12 @@ def _replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None
             _s(_obj(_at(shot, "frame_coverage", fid)).get("space_id")) for fid in frame_ids
         } | {_s(a) for fid in frame_ids for a in _seq(_at(shot, "frame_assets", fid))}
         space_ids &= register
-        # Dropping an edge must not silently clear a known shared vehicle.
-        link_missing = (typed and not edge and any(scene) and scene == previous.get("scene")
-                        and bool(space_ids & previous.get("spaces", set())))
-        if link_missing and sid not in _local_shots:
-            prior = previous["lf"]
+        # Nearby use is a diagnostic candidate, never a source of occupancy
+        # or held/placed state. An explicit link is the only spatial carry.
+        shared_spaces = space_ids & previous.get("spaces", set())
+        link_missing = (typed and shot.get("spatial_continuity") is None and any(scene)
+                        and scene == previous.get("scene") and bool(shared_spaces))
+        possible_people = dict(previous["lf"]["people"]) if link_missing else {}
         reset = (typed and edge.get("mode") == "reset" and bool(_s(edge.get("basis"))))
         temporal = temporal_reset_transition(edge) if reset else ""
         if temporal == "present":
@@ -309,16 +311,21 @@ def _replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None
                 present_timeline = (appearance, lost, worn)
             appearance, lost, worn = {}, {}, {}
             timeline = order
+        crosses_timeline = (linked and str(prior_id) in lanes and lanes[str(prior_id)] != timeline)
         if linked and lanes.get(str(prior_id)) != timeline:
             prior = {}
         lanes[str(sid)] = timeline
+        if crosses_timeline:
+            findings.append({
+                "code": "world_continuity_timeline_conflict", "severity": "hard",
+                "message": f"镜 {sid} 声明承接镜 {prior_id}，但两镜属于不同的已声明时间线。",
+                "shot_id": sid, "field_path": "spatial_continuity", "repairable": True,
+            })
         if _trace is not None:
-            # The missing-link fallback preserves occupancy for validation, but
-            # it is not an explicit chain and cannot supply a source citation.
-            sources = dict(_trace.tails.get(str(prior_id), {})) if prior and not link_missing else {}
+            sources = dict(_trace.tails.get(str(prior_id), {})) if prior else {}
         unique_shot = type(sid) is int and authored_ids[sid] == 1
         static_props = (set(static_tails.get(prior_id, ()))
-                        if regions and unique_shot and prior and linked and not link_missing else set())
+                        if regions and unique_shot and prior and linked else set())
         coverage_findings = []
         if regions:
             _check_coverage(shot, sid, regions, coverage_findings)
@@ -342,25 +349,36 @@ def _replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None
                 for key, source in sources.items():
                     if not source.inherited_since:
                         sources[key] = source._replace(inherited_since=point)
+            # A local observation supersedes a prior-cut candidate for the rest of this shot.
             layout = {row["name"].strip(): row for row in _seq(_at(shot, "frame_layouts", fid))
                       if isinstance(row, dict) and _s(row.get("name"))}
             coverage = _obj(_at(shot, "frame_coverage", fid))
             poses = {name: _s(row.get("pose")) for name, row in layout.items()
                      if _view(row) == "on_screen" and _s(row.get("pose"))}
 
-            def add(code, entity, path, reason):
-                findings.append({
+            def add(code, entity, path, reason, *, unconfirmed=False):
+                row = {
                     "code": code, "severity": "hard",
                     "message": f"镜 {sid}/{fid}：{entity} {reason}",
                     "shot_id": sid, "frame_id": fid, "entity_id": entity,
                     "field_path": path, "repairable": True,
-                })
+                }
+                findings.append(_advisory(row) if unconfirmed else row)
 
             if fid == "ff" and link_missing:
                 add("world_continuity_link_missing", "空间状态", "spatial_continuity",
-                    "同一场景继续拍已登记空间，但未声明前序或有依据的 reset")
+                    "相邻镜使用同一已登记空间，但未声明承接；本镜独立回放", unconfirmed=True)
 
             if typed:
+                for name, (space, region) in sorted(possible_people.items()):
+                    if (name not in layout and name not in people and space in shared_spaces
+                            and _covered(coverage, space, region, register)):
+                        add("world_visible_person_missing", name, f"frame_layouts.{fid}",
+                            f"相邻镜在 {space}/{region}，本帧拍到该区域但承接未确认",
+                            unconfirmed=True)
+                        if _trace is not None:
+                            _trace.observe(sid, fid, "world_visible_person_missing", name,
+                                           (space, region), _Source())
                 _person_appearance(layout, aliases, appearance)
                 for name, (space, region) in sorted(people.items()):
                     if name not in layout and _covered(coverage, space, region, register):
@@ -370,6 +388,7 @@ def _replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None
                             _trace.observe(sid, fid, "world_visible_person_missing", name, (space, region),
                                            sources.get(("person", name), _Source()))
                 for name, row in sorted(layout.items()):
+                    possible_people.pop(name, None)
                     if row.get("presence") == "present":
                         space, region = _space(row)
                         if space in register:
@@ -387,7 +406,8 @@ def _replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None
                                 sources.pop(("person", name), None)
                         else:
                             add("world_departure_unverified", name, "spatial_transitions",
-                                "直接标为离场但缺少同一实例的离场转移，保留上一已知在场状态")
+                                "直接标为离场但缺少同一实例的离场转移，保留上一已知在场状态",
+                                unconfirmed=True)
                             if _trace is not None:
                                 key = ("person", name)
                                 source = sources.get(key, _Source())
@@ -499,6 +519,8 @@ def _replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None
         if unique_shot:
             static_tails[sid] = static_props
         previous = {"scene": scene, "spaces": space_ids, "lf": frames["lf"]}
+    if typed:
+        findings.extend(row for row in _generation_admission(script) if row["severity"] == "advisory")
     return {"typed": typed, "shots": shots, "findings": findings}
 
 
@@ -630,124 +652,124 @@ def generated_world_state_findings(script: dict) -> list[dict]:
     return findings
 
 
-_EDGE_MISSING = "world_generation_edge_missing"
-_LINK_MISSING = "world_continuity_link_missing"
-_PERSON_MISSING = "world_visible_person_missing"
+def _advisory(row):
+    return {**row, "severity": "advisory", "repairable": False}
 
 
-def _local_candidates(script, generation):
-    """An absent key is not the same thing as an authored, invalid edge."""
-    missing = {r["shot_id"] for r in generation if r["code"] == _EDGE_MISSING}
-    if not missing:
-        return frozenset()
-    registration_findings = []
-    regions = _register_spaces(script, registration_findings)
-    if registration_findings:
-        return frozenset()
-    shots = [s for s in _seq(script.get("shots")) if isinstance(s, dict)]
-    ids = Counter(s["index"] for s in shots if type(s.get("index")) is int)
-
-    def bound(endpoint):
-        if endpoint == "absent":
-            return True
-        space, sep, region = _s(endpoint).partition(":")
-        return space in regions and (not sep or region in regions[space])
-
-    return frozenset(
-        shot["index"] for shot in shots
-        if type(shot.get("index")) is int and ids[shot["index"]] == 1
-        and shot["index"] in missing and "spatial_continuity" not in shot
-        # Do not let the missing-edge exception hide an authored unbound
-        # transition whose interval checker stopped at an unknown frame.
-        and all(isinstance(tr, dict) and bound(tr.get("from")) and bound(tr.get("to"))
-                for tr in _seq(shot.get("spatial_transitions")))
-    )
-
-
-def _finding_key(row):
-    return tuple(row.get(k) for k in ("code", "shot_id", "frame_id", "entity_id", "field_path"))
-
-
-def _consumer_state(replay):
-    # The immutable authored frame drives cast, space bindings, reference
-    # specs and coverage/QC questions. Replay contributes props (including
-    # held/lost/worn state) and appearance; comparing the full payload except
-    # raw occupancy is stronger than comparing those rendered lines.
-    # Raw occupancy remains in the real replay: plan and pair digests still
-    # change when an unconfirmed carry is dropped and must be revalidated.
-    return {
-        (sid, fid): {k: v for k, v in frame.items() if k != "people"}
-        for sid, frames in replay["shots"].items() for fid, frame in frames.items()
-    }
-
-
-def _admit_local_shots(script, candidates):
-    if not candidates:
-        return frozenset(), []
-    placed = {}
-    baseline = _replay_world_state(script, _projectable_placed=placed)
-    material = _consumer_state(baseline)
-    keys = {_finding_key(r) for r in baseline["findings"]}
-
-    def compare(local, eligible):
-        projectable = {}
-        alternative = _replay_world_state(script, _local_shots=local, _projectable_placed=projectable)
-        after = {_finding_key(r) for r in alternative["findings"]}
-        removed = keys - after
-        if (projectable != placed or _consumer_state(alternative) != material or after - keys
-                or any(k[0] != _PERSON_MISSING or k[1] not in eligible for k in removed)):
-            return None
-        return [row for row in baseline["findings"] if _finding_key(row) in removed]
-
-    # A guessed carry can propagate through other guessed cuts. A single
-    # check may remove their derivative rows, but the combined check may
-    # waive only findings inside the final admitted set, never an explicit link.
-    admitted = frozenset(sid for sid in candidates if compare(frozenset({sid}), candidates) is not None)
-    if not admitted:
-        return admitted, []
-    removed = compare(admitted, admitted)
-    return (admitted, removed) if removed is not None else (frozenset(), [])
+def _generation_admission(script):
+    declared = {s.get("index") for s in _seq(_obj(script).get("shots"))
+                if isinstance(s, dict) and type(s.get("index")) is int
+                and s.get("spatial_continuity") is not None}
+    return [
+        _advisory(row) if row["code"] == "world_generation_edge_missing"
+        and row["shot_id"] not in declared else row
+        for row in generated_world_state_findings(script)
+    ]
 
 
 def blocking_generated_world_state_findings(script: dict) -> list[dict]:
-    """Blocking findings shared by entry, regen, recovery and staged commit."""
-    generation = generated_world_state_findings(script)
-    local, _ = _admit_local_shots(script, _local_candidates(script, generation))
-    return [r for r in generation if r["code"] != _EDGE_MISSING or r["shot_id"] not in local]
+    """Shared admission for entry, regen, recovery and staged commit."""
+    return [r for r in _generation_admission(script) if r["severity"] == "blocking"]
 
 
-def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
-                       _projectable_placed: dict | None = None) -> dict:
-    """Use shot-local replay only for proven projection-neutral missing edges."""
-    generation = generated_world_state_findings(script) if is_v1(_obj(script)) else []
-    local, removed = _admit_local_shots(script, _local_candidates(script, generation))
-    result = _replay_world_state(script, _trace=_trace, _projectable_placed=_projectable_placed,
-                                 _local_shots=local)
-    findings = result["findings"]
-    result["findings"] = [
-        {**r, "severity": "advisory", "repairable": False}
-        if r["code"] == _LINK_MISSING and r["shot_id"] in local else r
-        for r in findings
-    ] + [
-        {**r, "severity": "advisory", "repairable": False}
-        for r in [*removed, *(r for r in generation if r["code"] == _EDGE_MISSING and r["shot_id"] in local)]
+def _local_ground(shot, fid, name, registered):
+    """Positive local evidence, not a blanket exemption for null/empty support."""
+    entries = _seq(_at(shot, "frame_layouts", fid))
+    matching = [row for row in entries if _s(_obj(row).get("name")) == name]
+    if len(matching) != 1:
+        return False
+    support = _obj(matching[0].get("support"))
+    if support.get("kind") != "ground" or any(support.get(k) is not None for k in ("id", "region_id")):
+        return False
+    coverage = _obj(_at(shot, "frame_coverage", fid))
+    return (coverage.get("coverage") in (None, "unknown")
+            and not coverage.get("space_id")
+            and not _seq(_at(shot, "frame_assets", fid))
+            and not any(_space(row)[0] for row in entries if isinstance(row, dict))
+            and not any(_s(_obj(row).get("space_id")) in registered
+                        for row in _seq(_at(shot, "frame_prop_states", fid))))
+
+
+def _ledger_structure_findings(script, shots, regions):
+    """Validate authored slot/instance identity, without converting legacy names to IDs."""
+    raw_props = script.get("props")
+
+    def finding(code, message, path, *, sid=None, fid="", entity=""):
+        return {"code": code, "severity": "hard", "message": message, "field_path": path,
+                "shot_id": sid, "frame_id": fid, "entity_id": entity, "repairable": False}
+
+    prop_ids = Counter()
+    if raw_props is not None and not isinstance(raw_props, list):
+        yield finding("world_prop_registry_invalid", "根级 props 必须是登记列表。", "props")
+    for i, prop in enumerate(_seq(raw_props)):
+        if isinstance(prop, str):  # Read-only compatibility; these are display names, not IDs.
+            continue
+        pid = _s(_obj(prop).get("id"))
+        if (not pid or prop["id"] != pid or not _s(prop.get("name"))):
+            yield finding("world_prop_registry_invalid", "道具实例须有非空且无首尾空格的 id 和非空 name。",
+                          f"props.{i}")
+            continue
+        prop_ids[pid] += 1
+        if prop_ids[pid] > 1:
+            yield finding("world_prop_registry_duplicate", f"根级道具实例 id 重复：{pid}。",
+                          f"props.{i}.id", entity=pid)
+    for sid, shot in shots.items():
+        frame_ids = ("ff", *(f"kf{i}" for i, _ in enumerate(_seq(shot.get("keyframes")))), "lf")
+        for field in ("frame_layouts", "frame_coverage", "frame_assets", "frame_prop_states"):
+            table = _obj(shot.get(field))
+            if "kfs" in table and (
+                not isinstance(table["kfs"], list) or len(table["kfs"]) != len(frame_ids) - 2
+            ):
+                yield finding("spatial_kfs_misaligned", "kfs 必须与 keyframes 等长同序。",
+                              f"{field}.kfs", sid=sid)
+        for fid in frame_ids:
+            path = f"frame_prop_states.{fid}"
+            for row in _seq(_at(shot, "frame_prop_states", fid)):
+                prop = _obj(row)
+                pid = _s(prop.get("id"))
+                if not pid or prop.get("id") != pid or not prop_ids[pid]:
+                    yield finding("world_prop_id_unknown", f"帧道具引用未登记实例 id：{pid!r}。",
+                                  path, sid=sid, fid=fid, entity=pid)
+                space, region = _s(prop.get("space_id")), _s(prop.get("region_id"))
+                if space and space not in regions and prop.get("state") != "placed":
+                    yield finding("world_prop_space_unknown", f"帧道具 {pid} 的空间 {space!r} 未登记。",
+                                  path, sid=sid, fid=fid, entity=pid)
+                if region and (space not in regions or region not in regions[space]):
+                    yield finding("spatial_ref_unknown", f"帧道具 {pid} 的区域 {region!r} 不属于空间 {space!r}。",
+                                  path + ".region_id", sid=sid, fid=fid, entity=pid)
+
+
+def spatial_admission_findings(script: dict) -> list[dict]:
+    """Classify for Step01 without changing raw spatial proof/legacy verification."""
+    records = spatial_contract_findings(script)
+    if not is_v1(script):
+        return records
+    shots = {s.get("index", i): s for i, s in enumerate(_seq(script.get("shots")), 1)
+             if isinstance(s, dict) and type(s.get("index", i)) is int}
+    if isinstance(script.get("hook"), dict):
+        shots["hook"] = script["hook"]
+    regions = _register_spaces(script, [])
+    return [
+        *(_advisory(row) if row["code"] == "spatial_transition_missing" or (
+            row["code"] == "spatial_support_missing"
+            and _local_ground(shots.get(row["shot_id"], {}), row["frame_id"], row["entity_id"], regions)
+        ) else row for row in records),
+        *_ledger_structure_findings(script, shots, regions),
     ]
-    return result
 
 
 _SPATIAL_BINDING_CODES = frozenset({
     "spatial_contract_version_invalid", "spatial_space_invalid", "spatial_region_id_conflict",
     "spatial_space_kind_invalid",
     "spatial_scene_object_unknown", "spatial_ref_unknown", "spatial_coverage_region_unknown",
-    "world_asset_unknown", "world_prop_space_unknown",
+    "world_asset_unknown", "world_prop_space_unknown", "spatial_transition_endpoint_unknown",
+    "world_prop_registry_invalid", "world_prop_registry_duplicate", "world_prop_id_unknown",
 })
 
 
 def spatial_binding_findings(script: dict) -> list[dict]:
     """Deterministic registry errors that make a semantic audit premature."""
-    from shared.spatial_contract import spatial_contract_findings
-
-    records = spatial_contract_findings(script)
+    records = spatial_admission_findings(script)
     if is_v1(script):
         records += replay_world_state(script)["findings"]
     return [r for r in records if r["code"] in _SPATIAL_BINDING_CODES and r["severity"] == "hard"]

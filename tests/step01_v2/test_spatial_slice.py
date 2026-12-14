@@ -36,7 +36,12 @@ def _v1_prompt(script, index, kind):
 
 
 def test_area_replay_keeps_occupancy_and_props_across_camera_cuts():
-    script = compile_slice(_fixture("area"))
+    from step01_script_gen.constraints.world_state import spatial_binding_findings
+
+    source = _fixture("area")
+    script = compile_slice(source)
+    assert script["props"] == [{"id": p["id"], "name": p["label"]} for p in source["props"]]
+    assert not spatial_binding_findings(script)
     assert not [r for r in spatial_contract_findings(script) if r["severity"] == "hard"]
     world = replay_world_state(script)
     assert not world["findings"]

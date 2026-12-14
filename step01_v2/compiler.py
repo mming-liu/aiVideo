@@ -668,6 +668,7 @@ def _project(ledger: Replay, *, expose_state_delta=False) -> dict:
         shots.append(out)
     return {"spatial_contract": {"version": 1, "spaces": spaces}, "scene_objects": assets,
             "characters": [{"identifier": a["name"]} for a in ledger.actors.values()],
+            "props": [{"id": pid, "name": spec["label"]} for pid, spec in ledger.props.items()],
             "shots": shots}
 
 

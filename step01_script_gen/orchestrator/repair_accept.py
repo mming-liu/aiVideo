@@ -986,6 +986,7 @@ def evaluate_per_shot_commit(
     collect_fn=None,
     repair_groups=(),
     invalid_replacements=(),
+    atomic_strict: bool = False,
 ) -> dict:
     """Phase 1 按镜独立提交验收（Per-Shot Commit）.
 
@@ -994,6 +995,8 @@ def evaluate_per_shot_commit(
          或者纯模型审计目标（确定性 before=0）修改后仍保持 0 新增 blocking → **独立锁定接收该镜**；
       2. 某镜新增 blocking 或未实现净减少 → **仅回退该坏镜**，同轮其余已修好镜头照常保留提交；
       3. 若保留的好镜组合在跨镜/全局仍引入新 blocking，仅剥离肇事镜头直至全局无新增阻塞。
+
+    空间局修已锁定完整组和字段；按全组硬阻断严格子集验收，不要求证据依赖镜单独净减。
     """
     import copy as _copy
     from step01_script_gen.repair_fields import validate_script_invariants
@@ -1113,7 +1116,7 @@ def evaluate_per_shot_commit(
                 "before": len(bt), "after": len(at), "new": len(nt),
                 "status": "reverted", "reason": f"new_blocking:{len(nt)}",
             }
-        elif len(bt) > 0 and len(at) >= len(bt):
+        elif (atomic_strict and not a_keys < b_keys) or (not atomic_strict and 0 < len(bt) <= len(at)):
             failed.append(tid)
             per_shot[tid] = {
                 "before": len(bt), "after": len(at), "new": 0,
@@ -1122,6 +1125,8 @@ def evaluate_per_shot_commit(
         else:
             passed.append(tid)
             reason = f"reduced:{len(bt)}->{len(at)}" if len(bt) > 0 else "audit_target_clean"
+            if atomic_strict and bt == at:
+                reason = "verified_group_dependency"
             per_shot[tid] = {
                 "before": len(bt), "after": len(at), "new": 0,
                 "status": "accepted", "reason": reason,

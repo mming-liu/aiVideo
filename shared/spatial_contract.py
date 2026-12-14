@@ -153,7 +153,8 @@ def contract_version(script: dict):
 
 
 def is_v1(script: dict) -> bool:
-    return contract_version(script) == SPATIAL_CONTRACT_VERSION
+    version = contract_version(script)
+    return type(version) is int and version == SPATIAL_CONTRACT_VERSION
 
 
 def spatial_contract_verified(script: dict) -> bool:
@@ -376,7 +377,8 @@ def _check_coverage(shot: dict, shot_id, spaces: dict, findings: list[dict]) -> 
                 shot_id=shot_id, frame_id=fid, field_path=field))
             continue
         space_id = item.get("space_id")
-        if mode != "unknown" and (not _nonblank(space_id) or space_id.strip() not in spaces):
+        if (mode != "unknown" or space_id is not None or inc or exc) and (
+                not _nonblank(space_id) or space_id.strip() not in spaces):
             findings.append(_finding(
                 "spatial_ref_unknown", "hard",
                 f"{fid} 的取景覆盖缺少有效 space_id（{space_id!r}）",
@@ -470,7 +472,7 @@ def _outside_frame(framing: dict, state: str) -> bool:
     ))
 
 
-def _verified_transition_ranges(shot_id, timeline, raw_transitions, findings):
+def _verified_transition_ranges(shot_id, timeline, raw_transitions, findings, spaces):
     """Yield only records whose declared interval has exactly the declared states."""
     index_of = {fid: i for i, (fid, _) in enumerate(timeline)}
     for idx, tr in enumerate(raw_transitions):
@@ -490,6 +492,18 @@ def _verified_transition_ranges(shot_id, timeline, raw_transitions, findings):
                 shot_id=shot_id, field_path=field))
             continue
         name = name.strip()
+        unbound = []
+        for key in ("from", "to"):
+            endpoint = tr[key]
+            space, separator, region = endpoint.partition(":")
+            if endpoint != ABSENT and (space not in spaces or (separator and region not in spaces[space])):
+                unbound.append(f"{key}={endpoint!r}")
+        if unbound:
+            findings.append(_finding(
+                "spatial_transition_endpoint_unknown", "hard",
+                f"{name} 的转移端点未绑定：{'、'.join(unbound)}",
+                shot_id=shot_id, entity_id=name, field_path=field))
+            continue
         # 先校验类型再查索引：非字符串（如列表）不可哈希，不能直接作字典键
         if not (isinstance(start, str) and isinstance(end, str)) \
                 or start not in index_of or end not in index_of \
@@ -503,33 +517,37 @@ def _verified_transition_ranges(shot_id, timeline, raw_transitions, findings):
         # 区间内逐帧状态折叠（去掉相邻重复）后必须恰为 [from, to]：
         #   A→A→B→B 可由一条 A→B 覆盖；A→C→B、A→B→A→B 必须按每段分别写记录。
         # 未知状态（None）不能充当已核实的转移证据。
-        seq: list = []
-        unknown = False
-        for j in range(i0, i1 + 1):
-            st = timeline[j][1].get(name)
-            if st is None:
-                unknown = True
-                break
-            if not seq or seq[-1] != st:
-                seq.append(st)
-        if unknown:
+        statuses = [timeline[j][1].get(name) for j in range(i0, i1 + 1)]
+        seq = []
+        for state in statuses:
+            if state is not None and (not seq or seq[-1] != state):
+                seq.append(state)
+        origin, destination = tr["from"], tr["to"]
+        # Unknown frames cannot prove a claim or hide a contradiction already
+        # visible at a known endpoint / known intermediate frame.
+        mismatch = (
+            origin == destination
+            or statuses[0] not in (None, origin) or statuses[-1] not in (None, destination)
+            or seq not in ([], [origin], [destination], [origin, destination])
+        )
+        if mismatch:
+            findings.append(_finding(
+                "spatial_transition_mismatch", "hard",
+                f"{name} 的转移 {start}→{end} 写的是 {origin}→{destination}，"
+                f"区间内实际已知状态序列为 {seq}；途经或往返的状态须按每段分别写记录",
+                shot_id=shot_id, frame_id=end, entity_id=name, field_path=field))
+            continue
+        if None in statuses:
             findings.append(_finding(
                 "spatial_transition_unverified", "advisory",
                 f"{name} 的转移 {start}→{end} 区间含未知空间状态，不能作为已核实的转移证据",
-                shot_id=shot_id, frame_id=end, entity_id=name, field_path=field))
-            continue
-        if seq != [tr["from"], tr["to"]]:
-            findings.append(_finding(
-                "spatial_transition_mismatch", "hard",
-                f"{name} 的转移 {start}→{end} 写的是 {tr['from']}→{tr['to']}，"
-                f"区间内实际状态序列为 {seq}；途经或往返的状态须按每段分别写记录",
                 shot_id=shot_id, frame_id=end, entity_id=name, field_path=field))
             continue
         yield idx, name, i0, i1
 
 
 def _check_timeline(shot_id, timeline: list[tuple[str, dict]], raw_transitions,
-                    findings: list[dict], *, framing: dict) -> None:
+                    findings: list[dict], *, framing: dict, spaces: dict) -> None:
     """时间线 = [(帧 id, {人名: 状态})]。检查每次状态改变是否由合法转移覆盖。"""
     if raw_transitions is None:
         raw_transitions = []
@@ -539,7 +557,7 @@ def _check_timeline(shot_id, timeline: list[tuple[str, dict]], raw_transitions,
             shot_id=shot_id, field_path="spatial_transitions"))
         return
     covers: dict[str, list[tuple[int, int]]] = {}
-    for _, name, first, last in _verified_transition_ranges(shot_id, timeline, raw_transitions, findings):
+    for _, name, first, last in _verified_transition_ranges(shot_id, timeline, raw_transitions, findings, spaces):
         covers.setdefault(name, []).append((first, last))
 
     names: set[str] = set()
@@ -633,7 +651,7 @@ def spatial_contract_findings(script: dict) -> list[dict]:
     if sc is None:
         return []
     findings: list[dict] = []
-    if not isinstance(sc, dict) or sc.get("version") != SPATIAL_CONTRACT_VERSION:
+    if not is_v1(script):
         findings.append(_finding(
             "spatial_contract_version_invalid", "hard",
             f"spatial_contract.version 必须为 {SPATIAL_CONTRACT_VERSION}",
@@ -670,7 +688,7 @@ def spatial_contract_findings(script: dict) -> list[dict]:
                 else:
                     row[key] = table.get(fid)
             framing[fid] = row
-        _check_timeline(shot_id, timeline, shot.get("spatial_transitions"), findings, framing=framing)
+        _check_timeline(shot_id, timeline, shot.get("spatial_transitions"), findings, framing=framing, spaces=spaces)
     return findings
 
 
@@ -683,6 +701,7 @@ def verified_spatial_transition_indexes(script: dict) -> dict[int | str, frozens
     if not is_v1(script):
         return {}
     shots, by_index = _spatial_shots(script)
+    spaces = _register_spaces(script, [])
     verified = {}
     for shot_id, shot in shots:
         if not isinstance(shot_id, (int, str)) or isinstance(shot_id, bool):
@@ -692,10 +711,32 @@ def verified_spatial_transition_indexes(script: dict) -> dict[int | str, frozens
             continue
         timeline = _shot_timeline(shot_id, shot, by_index, proof=True)
         indexes = frozenset(i for i, _, _, _ in
-                            _verified_transition_ranges(shot_id, timeline, transitions, []))
+                            _verified_transition_ranges(shot_id, timeline, transitions, [], spaces))
         if indexes:
             verified[shot_id] = indexes
     return verified
+
+
+def space_scene_object_name(space: dict, objects: dict) -> str | None:
+    """Explicit names never fall back; implicit identity needs exactly one asset."""
+    if "scene_object" in space:
+        name = space["scene_object"]
+        return name.strip() if _nonblank(name) else None
+    from shared.scene_identity import resolve_scene_identity
+
+    assets = {k: v for k, v in objects.items() if isinstance(k, str) and isinstance(v, dict)}
+    return resolve_scene_identity(assets, scene_name=space.get("name")).scene_id
+
+
+def _inferred_scene_objects(spaces, objects) -> dict[str, str]:
+    inferred = {}
+    for space in spaces:
+        if not isinstance(space, dict) or not _nonblank(space.get("id")) or "scene_object" in space:
+            continue
+        asset = space_scene_object_name(space, objects)
+        if asset is not None:
+            inferred[space["id"].strip()] = asset
+    return inferred
 
 
 def build_spatial_context(script: dict | None) -> dict | None:
@@ -716,10 +757,12 @@ def build_spatial_context(script: dict | None) -> dict | None:
     sc = script.get("spatial_contract")
     spaces = copy.deepcopy(sc.get("spaces")) if isinstance(sc, dict) and isinstance(
         sc.get("spaces"), list) else []
-    payload = json.dumps(
-        {"scene_objects": scene_objects, "spaces": spaces,
-         "contract_version": contract_version(script)},
-        sort_keys=True, ensure_ascii=False, default=str)
+    identity = {"scene_objects": scene_objects, "spaces": spaces,
+                "contract_version": contract_version(script)}
+    # Existing plans without newly resolved bindings keep their prior identity.
+    if inferred := _inferred_scene_objects(spaces, scene_objects):
+        identity["inferred_scene_objects"] = inferred
+    payload = json.dumps(identity, sort_keys=True, ensure_ascii=False, default=str)
     return {
         "scene_objects": scene_objects,
         "spaces": spaces,
@@ -736,33 +779,44 @@ class SpatialBindingError(ValueError):
 
 
 def bound_space_specs(shot: dict, spatial_context: dict | None,
-                      frame_id: str | None = None) -> list[dict]:
+                      frame_id: str | None = None, *,
+                      require_reference: bool = False) -> list[dict]:
     """帧条目经 `support.id` 绑定到的空间实例规格，按出现顺序去重。
 
     每项为 `{"space_id", "scene_object", "reference"}`。`frame_id` 给出时只看该帧
     （`ff`、`lf`、`kf{i}`），首尾帧各取各的载具；缺省时汇总整镜（仅供不区分帧的调用方）。
     `reference` 缺省为 `preferred`；取值不在 REFERENCE_POLICIES 内抛 `SpatialBindingError`。
-    旧格式脚本、无 `support.id` 或空间实例未声明 scene_object 时返回空列表。
+    未显式绑定时，按空间名称在资产键和别名中查找唯一完整匹配。
     """
     if not isinstance(spatial_context, dict) or not isinstance(shot, dict):
         return []
     # 只有 v1 契约才对引用做强校验：未声明契约的旧脚本不存在“非法绑定”，保持旧口径
-    strict = spatial_context.get("contract_version") == SPATIAL_CONTRACT_VERSION
+    version = spatial_context.get("contract_version")
+    strict = type(version) is int and version == SPATIAL_CONTRACT_VERSION
+    objects = spatial_context.get("scene_objects")
+    spaces = spatial_context.get("spaces") or []
+    inferred = _inferred_scene_objects(spaces, objects if isinstance(objects, dict) else {})
     declared: set[str] = set()
     by_space: dict[str, dict] = {}
-    for sp in spatial_context.get("spaces") or []:
+    unresolved_required: set[str] = set()
+    for sp in spaces:
         if isinstance(sp, dict) and _nonblank(sp.get("id")):
             declared.add(sp["id"].strip())
-        if not (isinstance(sp, dict) and _nonblank(sp.get("id"))
-                and _nonblank(sp.get("scene_object"))):
+        if not isinstance(sp, dict) or not _nonblank(sp.get("id")):
             continue
         policy = sp.get("reference", "preferred")
         if policy not in REFERENCE_POLICIES:
             raise SpatialBindingError(
                 f"空间 {sp['id'].strip()} 的 reference={policy!r} 不在 {REFERENCE_POLICIES} 内")
-        by_space[sp["id"].strip()] = {
-            "space_id": sp["id"].strip(),
-            "scene_object": sp["scene_object"].strip(),
+        sid = sp["id"].strip()
+        name = space_scene_object_name(sp, {}) if "scene_object" in sp else inferred.get(sid)
+        if name is None:
+            if policy == "required":
+                unresolved_required.add(sid)
+            continue
+        by_space[sid] = {
+            "space_id": sid,
+            "scene_object": name,
             "reference": policy,
         }
     # 注意：不能在这里因“没有可选物体映射”提前返回——引用校验必须对所有帧条目执行。
@@ -777,6 +831,8 @@ def bound_space_specs(shot: dict, spatial_context: dict | None,
                 # 声明了绑定却指向未登记的空间实例：非法引用，不能当作“没有绑定”降级
                 raise SpatialBindingError(
                     f"帧条目引用未登记的空间实例 {sid!r}（{fid}），绑定非法")
+            if require_reference and sid in unresolved_required:
+                raise SpatialBindingError(f"空间 {sid!r} 缺少唯一的必需参考资产绑定（{fid}）")
             spec = by_space.get(sid)
             if spec and sid not in seen:
                 seen.add(sid)

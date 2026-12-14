@@ -39,7 +39,11 @@ def shot(index, ff=(), lf=(), *, prev=None, full=False, props=(), assets=()):
 
 
 def script(*shots):
-    return {"spatial_contract": {"version": 1, "spaces": [{"id": "skiff"}, {"id": "cart"}]},
+    props = {row["id"] for s in shots for slot in s.get("frame_prop_states", {}).values()
+             for row in slot if isinstance(row, dict) and row.get("id")}
+    return {"spatial_contract": {"version": 1, "spaces": [
+                {"id": "skiff", "regions": [{"id": "bow"}]}, {"id": "cart"}]},
+            "props": [{"id": pid, "name": pid} for pid in sorted(props)],
             "characters": [{"identifier": "阿青", "aliases": ["少东家"]}], "shots": list(shots)}
 
 
@@ -104,8 +108,11 @@ def test_only_verified_static_placement_may_omit_a_frame_row(case):
     result = replay_world_state(data, _projectable_placed=projectable)
     assert result == replay_world_state(data)
     assert projectable.get(("2", "ff")) == (frozenset({"token"}) if case == "ok" else None)
-    assert (("world_placed_prop_missing", 2, "ff", "token") in keys(result)) == (case != "ok")
-    assert result["shots"]["2"]["ff"]["props"]["token"]["state"] == "placed"
+    assert (("world_placed_prop_missing", 2, "ff", "token") in keys(result)) == (case not in ("ok", "dangling"))
+    if case == "dangling":
+        assert result["shots"]["2"]["ff"]["props"] == {}
+    else:
+        assert result["shots"]["2"]["ff"]["props"]["token"]["state"] == "placed"
     assert data == before
 
 
@@ -230,7 +237,7 @@ def test_same_shot_departure_must_match_the_whole_verified_interval(case):
         assert ("world_visible_person_missing", 2, "ff", "阿青") in keys(result)
 
 
-def test_wp8_does_not_accept_a_borrowed_departure_with_unknown_prev():
+def test_wp8_can_reduce_hard_keys_but_cannot_verify_a_borrowed_departure():
     from step01_script_gen.orchestrator.repair_accept import evaluate_per_shot_commit
 
     present = person("阿青")
@@ -250,9 +257,16 @@ def test_wp8_does_not_accept_a_borrowed_departure_with_unknown_prev():
          "to": "absent", "event": "登岸"},
     ]
     decision = evaluate_per_shot_commit(before, after, ["shot_3"], novel_text="阿青先前已经登岸。")
-    assert decision["per_shot"]["shot_3"]["reason"].startswith("new_blocking")
-    assert decision["accepted_targets"] == []
-    assert decision["script"] == before
+    from shared.spatial_contract import verified_spatial_transition_indexes
+
+    assert decision["accepted_targets"] == ["shot_3"]
+    candidate = decision["script"]
+    assert not verified_spatial_transition_indexes(candidate)
+    replayed = replay_world_state(candidate)
+    assert "阿青" in replayed["shots"]["3"]["ff"]["people"]
+    assert ("world_visible_person_missing", 4, "ff", "阿青") in keys(replayed)
+    assert any(row["severity"] == "advisory" and row["code"] == "world_departure_unverified"
+               for row in replayed["findings"])
 
 
 def test_missing_link_cannot_clear_the_known_vehicle_inventory():
@@ -347,7 +361,7 @@ def _selected_sources(candidate, *targets):
 
 def test_sources_keep_explicit_confirmation_separate_from_inheritance_and_unverified_exit():
     actor = person("旅客")
-    placed = {"id": "crate", "state": "placed", "space_id": "skiff", "region_id": "bow"}
+    placed = {"id": "crate", "state": "placed", "space_id": "skiff", "region_id": "bow", "holder": "旅客"}
     later = shot(3, [person("旅客", view="departed")], prev=2, full=True)
     later["frame_coverage"]["lf"] = later["frame_coverage"]["ff"]
     doc = script(shot(1, [actor], [actor], props=[placed]),

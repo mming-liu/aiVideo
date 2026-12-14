@@ -14,8 +14,9 @@ def is_vehicle_category(value) -> bool:
 
 def registered_vehicle_asset(registered, scene_objects):
     """Read the category from a referenced object or an explicit space type."""
-    asset_id = registered.get("scene_object") or registered.get("name")
-    obj = scene_objects.get(asset_id) if isinstance(asset_id, str) else None
+    from shared.spatial_contract import space_scene_object_name
+
+    obj = scene_objects.get(space_scene_object_name(registered, scene_objects))
     if isinstance(obj, dict) and obj.get("category"):
         return obj if is_vehicle_category(obj["category"]) else None
     return (obj if isinstance(obj, dict) else {}) if is_vehicle_category(registered.get("kind")) else None

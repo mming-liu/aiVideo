@@ -1,0 +1,126 @@
+"""Freeze hard admission vs uncertainty, independently from raw v1 proof."""
+from copy import deepcopy
+
+import pytest
+
+from shared.spatial_contract import spatial_contract_verified, verified_spatial_transition_indexes
+from step01_script_gen.constraints import world_state as ws
+from step01_script_gen.orchestrator import repair_accept
+
+
+def draft(*, support=None, assets=None):
+    row = {"name": "访客", "presence": "present", "on_screen": True}
+    if support is not None:
+        row["support"] = support
+    return {
+        "spatial_contract": {"version": 1, "spaces": [
+            {"id": "carrier", "kind": "vehicle", "regions": [{"id": "seat"}]},
+            {"id": "bay", "kind": "area"},
+        ]},
+        "shots": [{
+            "index": 1, "keyframes": [],
+            "frame_layouts": {"ff": [row], "lf": []},
+            "frame_coverage": {"ff": {"coverage": "unknown"}},
+            "frame_assets": {"ff": assets or []}, "frame_prop_states": {"ff": []},
+        }],
+    }
+
+
+def verdict(doc, code):
+    rows = ws.spatial_admission_findings(doc) + ws.replay_world_state(doc)["findings"]
+    return {r["severity"] for r in rows if r["code"] == code}
+
+
+@pytest.mark.parametrize(("support", "assets", "severity"), [
+    ({"kind": "ground"}, [], "advisory"),
+    ({"kind": "ground"}, ["carrier"], "hard"),
+    ({}, [], "hard"),
+    (None, [], "hard"),
+    ({"kind": "airborne"}, [], "hard"),
+])
+def test_ground_is_evidence_not_an_empty_field_exemption(support, assets, severity):
+    doc = draft(support=support, assets=assets)
+    assert verdict(doc, "spatial_support_missing") == {severity}
+    # An admission diagnostic is not a newly proven v1 claim.
+    assert not spatial_contract_verified(doc)
+
+
+def test_invalid_support_and_malformed_version_still_block():
+    doc = draft(support={"id": "unregistered", "kind": "ground"})
+    assert verdict(doc, "spatial_ref_unknown") == {"hard"}
+    doc["spatial_contract"]["version"] = True
+    assert verdict(doc, "spatial_contract_version_invalid") == {"hard"}
+
+
+def test_missing_formal_transition_is_advice_but_an_explicit_mismatch_is_hard():
+    doc = draft(support={"id": "carrier", "region_id": "seat"})
+    shot = doc["shots"][0]
+    actor = shot["frame_layouts"]["ff"][0]
+    shot["keyframes"].append({"t_sec": 1, "desc": "经过遮蔽物"})
+    shot["frame_layouts"]["kfs"] = [[dict(actor, presence="unknown")]]
+    shot["frame_layouts"]["lf"] = [dict(actor, support={"id": "bay"})]
+    assert verdict(doc, "spatial_transition_missing") == {"advisory"}
+    event = {"name": actor["name"], "start": "ff", "end": "lf", "from": "carrier:seat",
+             "to": "absent", "event": "到达下一处"}
+    shot["spatial_transitions"] = [event]
+    assert verdict(doc, "spatial_transition_mismatch") == {"hard"}
+    assert not verified_spatial_transition_indexes(doc)
+    event["to"] = "bay"
+    assert verdict(doc, "spatial_transition_unverified") == {"advisory"}
+    assert not verified_spatial_transition_indexes(doc)
+    event["to"] = "anonymous-unregistered"
+    assert verdict(doc, "spatial_transition_endpoint_unknown") == {"hard"}
+    assert not verified_spatial_transition_indexes(doc)
+
+
+def test_registry_identity_and_exact_kfs_are_hard():
+    doc = draft(support={"id": "bay"})
+    doc["props"] = [{"id": "r", "name": "工具"}, {"id": "r", "name": "工具"}]
+    shot = doc["shots"][0]
+    shot["frame_prop_states"] = {"ff": [
+        {"id": "unknown", "state": "held"},
+        {"id": "r", "state": "lost"}, {"id": "r", "state": "lost"},
+    ], "kfs": [[]]}
+    for code in ("world_prop_registry_duplicate", "world_prop_id_unknown", "world_prop_holder_missing",
+                 "world_prop_duplicate", "spatial_kfs_misaligned"):
+        assert verdict(doc, code) == {"hard"}
+    for legacy in (None, ["r"]):
+        doc["props"] = legacy
+        assert verdict(doc, "world_prop_id_unknown") == {"hard"}
+        assert ws.replay_world_state(doc)["shots"]["1"]["ff"]["props"]["r"]["state"] == "lost"
+
+
+def test_linked_across_declared_time_boundary_is_hard_and_does_not_inherit():
+    doc = draft(support={"id": "carrier"})
+    first = doc["shots"][0]
+    first["frame_layouts"]["lf"] = deepcopy(first["frame_layouts"]["ff"])
+    second = deepcopy(first)
+    second.update(index=2, spatial_continuity={"mode": "reset", "basis": "回到过去"})
+    third = deepcopy(first)
+    third.update(index=3, spatial_continuity={"mode": "continuous", "prev_shot": 1})
+    third["frame_layouts"] = {"ff": [], "lf": []}
+    doc["shots"].extend((second, third))
+    assert verdict(doc, "world_continuity_timeline_conflict") == {"hard"}
+    assert not ws.replay_world_state(doc)["shots"]["3"]["ff"]["people"]
+
+
+def test_atomic_repair_uses_strict_group_keys_not_diagnostics_or_per_shot_quota():
+    before = {"shots": [{"index": 1, "ff_desc": "操作前"}, {"index": 2, "ff_desc": "前序未对齐"}]}
+    after = {"shots": [{"index": 1, "ff_desc": "补证"}, {"index": 2, "ff_desc": "已对齐"}]}
+    retained = {"code": "not_eased", "severity": "hard", "shot_id": 1}
+
+    def collect(script):
+        if script == before:
+            return {"issues": [retained, {"code": "wrong_link", "severity": "hard", "shot_id": 2}]}
+        return {"issues": [retained, {"code": "unproven", "severity": "advisory", "shot_id": 1}]}
+
+    opts = {"repair_groups": [{"shot_1", "shot_2"}], "collect_fn": collect}
+    assert not repair_accept.evaluate_per_shot_commit(before, after, ["shot_1", "shot_2"], **opts)["accepted"]
+    accepted = repair_accept.evaluate_per_shot_commit(before, after, ["shot_1", "shot_2"],
+                                                       atomic_strict=True, **opts)
+    assert accepted["accepted_targets"] == ["shot_1", "shot_2"]
+    assert not repair_accept.evaluate_per_shot_commit(
+        before, after, ["shot_1"], atomic_strict=True, **opts)["accepted"]
+    opts["collect_fn"] = lambda s: {"issues": [retained, {"code": "new", "severity": "hard", "shot_id": 2}]}
+    assert not repair_accept.evaluate_per_shot_commit(
+        before, after, ["shot_1", "shot_2"], atomic_strict=True, **opts)["accepted"]

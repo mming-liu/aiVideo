@@ -281,6 +281,8 @@ def _repair_shot_warnings(
 
         excluded_all = rejected_targets | defer
         if local_contract is not None:
+            # A dependency may contribute evidence without owning a hard finding.
+            pool.update((tid, pool.get(tid)) for tid in shots_by_id if tid in local_contract.targets)
             excluded_all |= pool.keys() - local_contract.targets
         if not (pool.keys() - excluded_all):
             _mrt._logger.info(f"[REPAIR R{rnd}/{rounds}] 无可修复目标，结束修复循环")
@@ -609,7 +611,8 @@ def _repair_shot_warnings(
             before_state=per_shot_dict,
             repair_groups=repair_groups,
             invalid_replacements={entry["id"] for entry in rep_rejected},
-            **({"collect_fn": lambda s: _collect(s, novel_text)} if local_contract is not None else {}),
+            **({"collect_fn": lambda s: _collect(s, novel_text), "atomic_strict": True}
+               if local_contract is not None else {}),
         )
 
         if repair_diag is not None:

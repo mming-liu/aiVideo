@@ -10,7 +10,7 @@ from typing import NamedTuple
 
 from shared.outbound_guard import SendBlocked
 from shared.spatial_contract import (
-    ABSENT, _shot_timeline, contract_version, spatial_contract_findings,
+    ABSENT, _shot_timeline, contract_version,
     verified_spatial_transition_indexes,
 )
 from step01_script_gen.constraints import world_state as ws
@@ -104,7 +104,7 @@ def _scope(script, findings):
     version = contract_version(script)
     if (type(version) is not int or not ws.is_v1(script) or ws.spatial_binding_findings(script)
             or any(r["severity"] == "hard" and r["field_path"].startswith("spatial_contract")
-                   for r in spatial_contract_findings(script))):
+                   for r in ws.spatial_admission_findings(script))):
         return None
     shots = {s["index"]: s for s in script["shots"]}
     fields, predecessors, departures = defaultdict(dict), {}, defaultdict(set)

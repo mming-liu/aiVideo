@@ -3640,14 +3640,13 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
     issues.extend(_cf_issues)
     # S03（跨镜空间契约）：在场/出镜/取景覆盖/空间引用/转移的确定性检查，纯计算。
     # 旧格式脚本（无 spatial_contract）不产生 finding，不推定空间关系已验证。
-    from shared.spatial_contract import spatial_contract_findings
-    issues.extend(Issue(**record) for record in spatial_contract_findings(script))
+    from step01_script_gen.constraints.world_state import replay_world_state, spatial_admission_findings
+    issues.extend(Issue(**record) for record in spatial_admission_findings(script))
     if any(isinstance(row, dict) and row.get("director_required_handoffs")
            for row in script.get("shots") or ()):
         from step01_v2.handoff_evidence import required_handoff_findings
 
         issues.extend(Issue(**record) for record in required_handoff_findings(script))
-    from step01_script_gen.constraints.world_state import replay_world_state
     issues.extend(Issue(**record) for record in replay_world_state(script)["findings"])
     if _cf_failures:
         # 检测器异常 = 该镜头**没有被检测**，不能当成「没问题」（审核 P1-2）。
