@@ -186,6 +186,28 @@ def build_inheritance_block(tasks: list) -> str:
     )
 
 
+_VISIBLE_SUBJECT_REPAIR = (
+    "补画面漏掉的动物或人物：在相应帧的 frame_layouts 写明可见主体、画面站位及真实接触面，"
+    "与画面描述一致。没有登记空间证据的普通落地可写 support.kind=ground；未绑定登记空间时可保留 presence=unknown，"
+    "不要把可见主体写成画外。禁止在 frame_prop_states、frame_coverage 或 support 编造未登记引用。\n"
+)
+
+
+def build_prop_addition_guidance(script, witnesses, source_by_shot):
+    if not witnesses:
+        return ""
+    readonly = {"allowed_slots": sorted(witnesses), "props": script.get("props", []),
+                "source_excerpts": source_by_shot}
+    return (
+        "\n仅在下列已核定槽位确实缺独立的可见持有物实例，且已登记实例不适用时，可选顶层 "
+        'prop_additions，例如 [{"id":"p_new","name":"新物件"}]（name/aliases 必须可在该镜的只读原文切片中找到）。'
+        "只替换获准槽位中原道具的 id，并用画面布局中的展示名标明；每个新 id 只能由一镜引用，"
+        "不改持有人、状态或原实例历史，不写拾回事件，不改删旧登记。无须追加则省略字段。"
+        "\n只读槽位（镜、帧、旧 ID）与原登记："
+        + _json.dumps(readonly, ensure_ascii=False, separators=(",", ":")) + "\n"
+    )
+
+
 def build_repair_turn(feedback_json: dict, top3_hint: str, retry_feedback: str,
                       effect_conflict_block: str, shots_by_id: dict, picked: dict,
                       allowed_by_target: dict | None = None,
@@ -210,6 +232,7 @@ def build_repair_turn(feedback_json: dict, top3_hint: str, retry_feedback: str,
         "  4) `frame_layouts` 合法（`ff`/`lf`/`kfs` 均为列表、`len(kfs)==len(keyframes)` 且每个条目含非空 `name`）。\n"
         + _C6_CROSS_FIELD_REDLINE
         + _FRAME_COUPLING_REDLINE
+        + _VISIBLE_SUBJECT_REPAIR
         + f"{auth_guidance}"
         + _CUT_AND_TIMING_REDLINE
         + "严禁输出未被点名的镜头，严禁删改既定剧情/台词文本与致命伤/服装色 anchor。\n"
@@ -230,6 +253,7 @@ def build_fallback_prompt(base_prompt: str, parts: list, global_block: str,
         + _C6_CROSS_FIELD_REDLINE
         + _FRAME_COUPLING_REDLINE
         + _CUT_AND_TIMING_REDLINE
+        + _VISIBLE_SUBJECT_REPAIR
         + f"{global_block}"
         + top3_hint
         + auth_guidance

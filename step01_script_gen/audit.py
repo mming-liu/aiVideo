@@ -235,8 +235,14 @@ def _compact_audit_shot(shot: dict, *, director: bool = True) -> dict:
 
 
 def _audit_spatial_registry(script: dict) -> dict:
-    return {key: script[key] for key in ("spatial_contract", "scene_objects")
-            if isinstance(script.get(key), dict)}
+    registry = {key: script[key] for key in ("spatial_contract", "scene_objects")
+                if isinstance(script.get(key), dict)}
+    # A repaired reference is not reviewable without its physical instance.
+    # Reuse the shared-register scope guard; name-only legacy lists are not a binding.
+    props = script.get("props")
+    if isinstance(props, list) and (typed := [p for p in props if isinstance(p, dict)]):
+        registry["props"] = typed
+    return registry
 
 
 def _compact_script(script: dict) -> dict:

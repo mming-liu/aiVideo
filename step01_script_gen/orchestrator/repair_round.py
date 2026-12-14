@@ -21,6 +21,7 @@ from step01_script_gen.orchestrator import repair_accept as _mrc
 from step01_script_gen.orchestrator import finalize as _mfz
 from step01_script_gen.orchestrator import repair_targets as _mtg
 from step01_script_gen.orchestrator import repair_prompt as _mrp
+from step01_script_gen.orchestrator import repair_props as _mrprop
 from step01_script_gen.orchestrator import repair_feedback as _mrf
 # </split:generated>
 
@@ -386,6 +387,18 @@ def _repair_shot_warnings(
                 f"{retry_feedback}本轮配对纠错目标：{', '.join(sorted(scheduled_corrections))}。\n"
                 if scheduled_corrections else ""
             )
+        prop_witnesses = (_mrprop.addition_witnesses(script, records, picked)
+                          if local_contract is None else set())
+        prop_sources = {}
+        for tid in sorted({tid for tid, _, _ in prop_witnesses}):
+            # A held prop may be introduced before the selected dialogue starts.
+            try:
+                excerpt = _mra._build_novel_slice_for_picked({tid: picked[tid]}, shots_by_id, novel_text, ctx=650)
+            except (AttributeError, TypeError, ValueError):
+                continue  # An unavailable source cannot authorize a new root instance.
+            if excerpt and (body := excerpt.partition("\n")[2].strip()):
+                prop_sources[tid] = body.removesuffix("...")
+        prop_witnesses = {slot for slot in prop_witnesses if slot[0] in prop_sources}
         if local_contract is not None:
             input_turn, repair_turn = _mrp.build_local_contract_turns(
                 shots_by_id, picked, feedback_json, local_contract.evidence)
@@ -393,11 +406,12 @@ def _repair_shot_warnings(
         else:
             input_turn = _mrp.build_input_turn(picked, shots_by_id, bank, novel_text, blocking_audit,
                                                script=script)
+            prop_guidance = _mrp.build_prop_addition_guidance(script, prop_witnesses, prop_sources)
             repair_turn = _mrp.build_repair_turn(
-                feedback_json, "", round_feedback, "", shots_by_id, picked,
+                feedback_json, "", round_feedback, "", shots_by_id, picked, auth_guidance=prop_guidance,
             )
             fallback_prompt = _mrp.build_fallback_prompt(
-                "", parts, _mrp.build_global_block(label_total), "", round_feedback, "",
+                "", parts, _mrp.build_global_block(label_total), "", round_feedback, prop_guidance,
                 shots_by_id, picked,
             )
         if inheritance:
@@ -423,8 +437,8 @@ def _repair_shot_warnings(
             fallback_prompt += source_block
 
         try:
-            from _text_gen.deepseek_schema import REPAIR_SHOT_REPLACEMENT_SCHEMA
-            schema_obj = REPAIR_SHOT_REPLACEMENT_SCHEMA
+            from _text_gen.deepseek_schema import REPAIR_SHOT_PROP_ADDITION_SCHEMA, REPAIR_SHOT_REPLACEMENT_SCHEMA
+            schema_obj = REPAIR_SHOT_PROP_ADDITION_SCHEMA if prop_witnesses else REPAIR_SHOT_REPLACEMENT_SCHEMA
         except Exception:
             schema_obj = None
 
@@ -603,6 +617,20 @@ def _repair_shot_warnings(
             _mtg._record_repair_unusable(repair_diag, rnd, reason="local_contract_scope")
             break
 
+        prop_addition_owners = {}
+        if "prop_additions" in parsed and parsed["prop_additions"] != []:
+            try:
+                if parsed.keys() - {"shot_replacements", "hook_replacement", "prop_additions"}:
+                    raise ValueError("unauthorized property beside prop_additions")
+                prop_addition_owners = _mrprop.stage_prop_additions(
+                    before_round, merged, parsed["prop_additions"], prop_witnesses, applied_tids, prop_sources,
+                )
+            except ValueError as exc:
+                _mtg._record_repair_unusable(
+                    repair_diag, rnd, reason="invalid_prop_additions", detail=str(exc),
+                )
+                break
+
         decision = _mrc.evaluate_per_shot_commit(
             before_round,
             merged,
@@ -611,6 +639,7 @@ def _repair_shot_warnings(
             before_state=per_shot_dict,
             repair_groups=repair_groups,
             invalid_replacements={entry["id"] for entry in rep_rejected},
+            **({"prop_addition_owners": prop_addition_owners} if prop_addition_owners else {}),
             **({"collect_fn": lambda s: _collect(s, novel_text), "atomic_strict": True}
                if local_contract is not None else {}),
         )

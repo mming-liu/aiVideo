@@ -987,6 +987,7 @@ def evaluate_per_shot_commit(
     repair_groups=(),
     invalid_replacements=(),
     atomic_strict: bool = False,
+    prop_addition_owners: dict[str, str] | None = None,
 ) -> dict:
     """Phase 1 按镜独立提交验收（Per-Shot Commit）.
 
@@ -1141,10 +1142,18 @@ def evaluate_per_shot_commit(
             failed.append(tid)
             per_shot[tid].update(status="reverted", reason="repair_group_rolled_back")
 
-    cand_script = (
-        _restore_failed_shots(after_script, before_script, set(failed))
-        if failed else _copy.deepcopy(after_script)
-    )
+    def restore_failed(script, targets):
+        restored = _restore_failed_shots(script, before_script, targets)
+        if removed := {pid for pid, owner in (prop_addition_owners or {}).items() if owner in targets}:
+            kept = [row for row in restored["props"]
+                    if not isinstance(row, dict) or row.get("id") not in removed]
+            if kept or "props" in before_script:
+                restored["props"] = kept
+            else:
+                restored.pop("props", None)
+        return restored
+
+    cand_script = restore_failed(after_script, set(failed)) if failed else _copy.deepcopy(after_script)
 
     # 校验存活子集是否引入了跨镜/全局新 blocking；若引入则仅剥离肇事镜头
     surviving = list(passed)
@@ -1166,7 +1175,7 @@ def evaluate_per_shot_commit(
                             surviving.remove(tid)
                             failed.append(tid)
                             per_shot[tid].update(status="reverted", reason="speech_window_overflow_planned")
-                    cand_script = _restore_failed_shots(cand_script, before_script, rollback)
+                    cand_script = restore_failed(cand_script, rollback)
                     recheck_keys = _blocking_record_keys(
                         _norm_state(collect_fn(cand_script)),
                         reindexed=_reindexed_kf_shots(before_script, cand_script),
@@ -1178,7 +1187,7 @@ def evaluate_per_shot_commit(
             culprit = None
             for tid in list(surviving):
                 rollback = units.get(tid, {tid})
-                trial = _restore_failed_shots(cand_script, before_script, rollback)
+                trial = restore_failed(cand_script, rollback)
                 trial_state = _norm_state(collect_fn(trial))
                 trial_keys = _blocking_record_keys(
                     trial_state, reindexed=_reindexed_kf_shots(before_script, trial),

@@ -1138,6 +1138,28 @@ for _replacement_key in ("shot_replacements", "hook_replacement"):
         REPAIR_SHOT_REPLACEMENT_SCHEMA["schema"]["properties"][_replacement_key] = {"oneOf": _branches}
 REPAIR_SHOT_REPLACEMENT_SCHEMA["strict"] = False
 
+# Only WP8 requests with an independently witnessed identity blocker opt in.
+# Keep the ordinary/local recovery schema byte-for-byte unchanged.
+REPAIR_SHOT_PROP_ADDITION_SCHEMA = {
+    **REPAIR_SHOT_REPLACEMENT_SCHEMA,
+    "schema": {
+        **REPAIR_SHOT_REPLACEMENT_SCHEMA["schema"],
+        "properties": {
+            **REPAIR_SHOT_REPLACEMENT_SCHEMA["schema"]["properties"],
+            "prop_additions": {"type": "array", "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$"},
+                    "name": {"type": "string", "minLength": 1},
+                    "aliases": {"type": "array", "items": {"type": "string", "minLength": 1}},
+                },
+                "required": ["id", "name"],
+                "additionalProperties": False,
+            }},
+        },
+    },
+}
+
 
 REPAIR_PATCH_SCHEMA = {
     "name": "repair_patches",
