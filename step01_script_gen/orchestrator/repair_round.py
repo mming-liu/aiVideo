@@ -14,6 +14,8 @@ from collections import Counter
 import copy
 import json
 
+from shared.spatial_contract import is_v1
+
 from step01_script_gen.orchestrator import runtime as _mrt
 from step01_script_gen.orchestrator import scoring as _msc
 from step01_script_gen.orchestrator import repair_apply as _mra
@@ -24,6 +26,29 @@ from step01_script_gen.orchestrator import repair_prompt as _mrp
 from step01_script_gen.orchestrator import repair_props as _mrprop
 from step01_script_gen.orchestrator import repair_feedback as _mrf
 # </split:generated>
+
+
+_SUBJECT_AUDIT_CODES = frozenset({
+    "SUBJECT_MISSING", "SUBJECT_MISSING_IN_FRAME", "SUBJECT_MISSING_FROM_LAYOUT",
+})
+
+
+def _narrow_modes(script, picked, groups, det, model_keys, audit_by_shot, witnesses):
+    if not is_v1(script):
+        return {}
+    linked = {tid for group in groups if len(group) > 1 for tid in group}
+    modes = {}
+    for tid in picked.keys() - linked - {"hook"}:
+        hard = det.get(tid, ())
+        audit_codes = {r["code"].removeprefix("model_audit_") for _, r in audit_by_shot.get(tid, ())
+                       if r["severity"] in ("hard", "visual_risk", "blocking")}
+        if not hard and audit_codes and audit_codes <= _SUBJECT_AUDIT_CODES:
+            modes[tid] = "subject"
+        elif (hard and not model_keys.get(tid)
+              and all(code == "world_lost_prop_reappeared" and (tid, fid, prop) in witnesses
+                      for code, _, fid, prop, _ in hard)):
+            modes[tid] = "prop"
+    return modes
 
 
 def _shot_index_from_tid(tid: str):
@@ -399,6 +424,8 @@ def _repair_shot_warnings(
             if excerpt and (body := excerpt.partition("\n")[2].strip()):
                 prop_sources[tid] = body.removesuffix("...")
         prop_witnesses = {slot for slot in prop_witnesses if slot[0] in prop_sources}
+        narrow_modes = (_narrow_modes(script, picked, repair_groups, det, model_keys, audit_by_shot, prop_witnesses)
+                        if local_contract is None else {})
         if local_contract is not None:
             input_turn, repair_turn = _mrp.build_local_contract_turns(
                 shots_by_id, picked, feedback_json, local_contract.evidence)
@@ -406,13 +433,15 @@ def _repair_shot_warnings(
         else:
             input_turn = _mrp.build_input_turn(picked, shots_by_id, bank, novel_text, blocking_audit,
                                                script=script)
-            prop_guidance = _mrp.build_prop_addition_guidance(script, prop_witnesses, prop_sources)
+            prop_guidance = (_mrp.build_narrow_guidance(narrow_modes, prop_witnesses)
+                             + _mrp.build_prop_addition_guidance(script, prop_witnesses, prop_sources, narrow_modes))
             repair_turn = _mrp.build_repair_turn(
                 feedback_json, "", round_feedback, "", shots_by_id, picked, auth_guidance=prop_guidance,
+                narrow_modes=narrow_modes,
             )
             fallback_prompt = _mrp.build_fallback_prompt(
                 "", parts, _mrp.build_global_block(label_total), "", round_feedback, prop_guidance,
-                shots_by_id, picked,
+                shots_by_id, picked, narrow_modes=narrow_modes,
             )
         if inheritance:
             state_feedback = _mrp.build_inheritance_block(inheritance)
@@ -437,8 +466,14 @@ def _repair_shot_warnings(
             fallback_prompt += source_block
 
         try:
-            from _text_gen.deepseek_schema import REPAIR_SHOT_PROP_ADDITION_SCHEMA, REPAIR_SHOT_REPLACEMENT_SCHEMA
-            schema_obj = REPAIR_SHOT_PROP_ADDITION_SCHEMA if prop_witnesses else REPAIR_SHOT_REPLACEMENT_SCHEMA
+            from _text_gen.deepseek_schema import (
+                REPAIR_SHOT_PROP_ADDITION_SCHEMA,
+                REPAIR_SHOT_PROP_SPLIT_SCHEMA,
+                REPAIR_SHOT_REPLACEMENT_SCHEMA,
+            )
+            schema_obj = (REPAIR_SHOT_PROP_SPLIT_SCHEMA if "prop" in narrow_modes.values()
+                          else REPAIR_SHOT_PROP_ADDITION_SCHEMA if prop_witnesses
+                          else REPAIR_SHOT_REPLACEMENT_SCHEMA)
         except Exception:
             schema_obj = None
 
@@ -457,7 +492,7 @@ def _repair_shot_warnings(
 
         _mrt._console(f"  [REPAIR R{rnd}/{rounds}] {len(picked)} 镜待修: {sorted(picked)}")
         _mrt._logger.info(
-            f"[REPAIR R{rnd}/{rounds}] 发送整镜替换请求（目标 {len(picked)} 镜: {sorted(picked)}）"
+            f"[REPAIR R{rnd}/{rounds}] 发送修复请求（目标 {len(picked)} 镜: {sorted(picked)}，窄修: {narrow_modes}）"
         )
         try:
             service = _mrt.create_service(channel_provider)
@@ -543,6 +578,9 @@ def _repair_shot_warnings(
             )
             break
 
+        replacements, compiled_additions, narrow_rejected = _mra.prepare_narrow_replacements(
+            replacements, script, shots_by_id, narrow_modes, prop_witnesses, prop_sources,
+        )
         before_round = copy.deepcopy(script)
         merged, applied_cnt, rep_rejected = _mra._apply_shot_replacements(
             before_round,
@@ -551,6 +589,7 @@ def _repair_shot_warnings(
             allowed_targets=set(picked),
             plan=plan,
         )
+        rep_rejected += narrow_rejected
         if applied_cnt <= 0:
             _det = "; ".join(f"{r.get('id')}:{r.get('reason')}" for r in rep_rejected[:3])
             _mtg._record_repair_unusable(
@@ -618,12 +657,19 @@ def _repair_shot_warnings(
             break
 
         prop_addition_owners = {}
-        if "prop_additions" in parsed and parsed["prop_additions"] != []:
+        legacy_additions = parsed.get("prop_additions", [])
+        additions = [row for tid, row in compiled_additions.items() if tid in applied_tids]
+        if legacy_additions != [] or additions:
             try:
                 if parsed.keys() - {"shot_replacements", "hook_replacement", "prop_additions"}:
-                    raise ValueError("unauthorized property beside prop_additions")
+                    raise ValueError("unauthorized property beside prop additions")
+                if not isinstance(legacy_additions, list):
+                    raise ValueError("prop_additions must be a list")
+                if legacy_additions and not any(tid not in narrow_modes for tid, _, _ in prop_witnesses):
+                    raise ValueError("top-level prop_additions are not authorized for narrow targets")
                 prop_addition_owners = _mrprop.stage_prop_additions(
-                    before_round, merged, parsed["prop_additions"], prop_witnesses, applied_tids, prop_sources,
+                    before_round, merged, [*legacy_additions, *additions],
+                    prop_witnesses, applied_tids, prop_sources,
                 )
             except ValueError as exc:
                 _mtg._record_repair_unusable(

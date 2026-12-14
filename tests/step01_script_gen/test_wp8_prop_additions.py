@@ -5,7 +5,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from _text_gen.deepseek_schema import REPAIR_SHOT_PROP_ADDITION_SCHEMA, REPAIR_SHOT_REPLACEMENT_SCHEMA
+from _text_gen.deepseek_schema import REPAIR_SHOT_PROP_ADDITION_SCHEMA, REPAIR_SHOT_PROP_SPLIT_SCHEMA, REPAIR_SHOT_REPLACEMENT_SCHEMA
 from step01_script_gen import audit
 from step01_script_gen.constraints import world_state as ws
 from step01_script_gen.orchestrator import repair_accept, repair_props, repair_round
@@ -23,7 +23,9 @@ def _draft():
         actor = {"name": name, "presence": "present", "on_screen": True,
                  "position": "画中", "pose": "站立", "props": list(label),
                  "support": {"id": "yard"}}
-        s.update(keyframes=[], frame_layouts={"ff": [actor], "lf": [deepcopy(actor)], "kfs": []},
+        s.update(timecode={"start": 6.0 * (index - 1), "end": 6.0 * index},
+                 char_layout=[{"name": name, "position": "画中"}],
+                 keyframes=[], frame_layouts={"ff": [actor], "lf": [deepcopy(actor)], "kfs": []},
                  frame_prop_states={"ff": rows, "lf": [], "kfs": []},
                  frame_coverage={"ff": {"coverage": "unknown"}, "lf": {"coverage": "unknown"}, "kfs": []},
                  frame_assets={"ff": ["yard"], "lf": ["yard"], "kfs": []})
@@ -60,7 +62,12 @@ def _issue(code, shot_id=3):
     return {"code": code, "severity": "hard", "shot_id": shot_id}
 
 
-def _round(monkeypatch, draft, payload, *, local_contract=None, extra_issues=None):
+def _split(frames=("ff",), new=None):
+    return {"shot_id": "2", "prop_split": {"old_id": "old", "frames": list(frames),
+                                          "new_prop": deepcopy(_NEW if new is None else new)}}
+
+
+def _round(monkeypatch, draft, payload, *, local_contract=None, extra_issues=None, audit_issues=()):
     request = []
     def mocked_collect(doc, _):
         return {"issues": [*_native(doc), *(extra_issues(doc) if extra_issues else [])]}
@@ -71,16 +78,14 @@ def _round(monkeypatch, draft, payload, *, local_contract=None, extra_issues=Non
     monkeypatch.setattr(repair_round._mrt, "create_service", lambda *_: SimpleNamespace(generate=generate))
     diag = []
     result = repair_round._repair_shot_warnings(
-        draft, _TEXT, max_rounds=1, repair_diag=diag, local_contract=local_contract)
+        draft, _TEXT, max_rounds=1, repair_diag=diag, local_contract=local_contract, audit_issues=audit_issues)
     return result, diag, request
 
 
 def test_native_round_can_append_and_resolve_without_rewriting_lost_prop(monkeypatch):
     draft = _draft()
     before = deepcopy(draft)
-    after = _candidate(draft)
-    payload = {"shot_replacements": [{"shot_id": "2", "shot": after["shots"][1]}],
-               "prop_additions": [dict(_NEW)]}
+    payload = {"shot_replacements": [_split()]}
     result, diag, requests = _round(monkeypatch, draft, payload)
     assert draft == before
     assert result["props"] == [_OLD, _NEW]
@@ -88,8 +93,9 @@ def test_native_round_can_append_and_resolve_without_rewriting_lost_prop(monkeyp
     assert not any(r["severity"] == "hard" for r in _native(result))
     decision = next(row for row in diag if row["kind"] == "per_shot_commit")
     assert decision["accepted_targets"] == ["shot_2"] and decision["resolved"] == 1
-    assert len(requests) == 1 and requests[0].json_schema is REPAIR_SHOT_PROP_ADDITION_SCHEMA
-    assert all("prop_additions" in form and "source_excerpts" in form and "布包" in form for form in
+    assert len(requests) == 1 and requests[0].json_schema is REPAIR_SHOT_PROP_SPLIT_SCHEMA
+    assert result["shots"][1] == _candidate(before)["shots"][1]
+    assert all("prop_split" in form and "source_excerpts" in form and "布包" in form for form in
                (requests[0].user_prompt, requests[0].user_inputs[-1]["content"]))
     assert audit._audit_spatial_registry(result)["props"] == [_OLD, _NEW]
 
@@ -150,10 +156,9 @@ def test_unauthorized_round_and_missing_root_remain_fail_closed(monkeypatch):
     payload = {"shot_replacements": [{"shot_id": "2", "shot": after["shots"][1]}]}
     result, diag, _ = _round(monkeypatch, draft, payload)
     assert result == draft
-    assert next(row for row in diag if row["kind"] == "per_shot_commit")["per_shot"]["shot_2"]["new"] == 1
+    assert any("prop-only repair requires" in row.get("detail", "") for row in diag)
 
-    payload["prop_additions"] = [_NEW]
-    payload["props"] = []
+    payload = {"shot_replacements": [_split()], "props": []}
     result, diag, _ = _round(monkeypatch, draft, payload)
     assert result == draft and any(row.get("reason") == "invalid_prop_additions" for row in diag)
     assert "prop_additions" not in REPAIR_SHOT_REPLACEMENT_SCHEMA["schema"]["properties"]
@@ -168,8 +173,7 @@ def test_mixed_batch_rolls_back_prop_with_owner_even_during_global_trial(monkeyp
     draft = _draft()
     after = _candidate(draft)
     after["shots"][2]["ff_desc"] = "丙看向院门"
-    payload = {"shot_replacements": [{"shot_id": str(s["index"]), "shot": s} for s in after["shots"][1:]],
-               "prop_additions": [_NEW]}
+    payload = {"shot_replacements": [_split(), {"shot_id": "3", "shot": after["shots"][2]}]}
     seen = []
     def issues(doc):
         active = doc["shots"][1]["frame_prop_states"]["ff"][0]["id"] == _NEW["id"]
@@ -217,3 +221,65 @@ def test_no_local_excerpt_keeps_legacy_schema_and_disallows_append(monkeypatch):
     assert result == draft and any(row.get("reason") == "invalid_prop_additions" for row in diag)
     assert len(requests) == 1 and requests[0].json_schema is REPAIR_SHOT_REPLACEMENT_SCHEMA
     assert "prop_additions" not in requests[0].user_prompt
+
+
+@pytest.mark.parametrize("intent", [
+    _split(("ff", "lf")), _split(("ff", "ff")), _split((), _NEW),
+    _split(new={**_NEW, "name": "源文没有的布包"}), _split(new={**_NEW, "id": "old"}),
+    _split(new={**_NEW, "aliases": ["木盒"]}),
+])
+def test_invalid_split_does_not_leave_a_root_append(monkeypatch, intent):
+    draft = _draft()
+    result, _, _ = _round(monkeypatch, draft, {"shot_replacements": [intent]})
+    assert result == draft
+
+
+def test_mixed_subject_patch_locks_ledgers_and_does_not_rewrite_other_targets(monkeypatch):
+    draft = _draft()
+    assert not any(r.get("shot_id") == 3 and r["severity"] == "hard" for r in _native(draft))
+    audit_issue = {"code": "model_audit_SUBJECT_MISSING", "severity": "visual_risk", "shot_id": 3,
+                   "message": "构图缺少羊和骑在羊背上的孩子"}
+    original = draft["shots"][2]
+    entries = deepcopy(original["frame_layouts"]["ff"]) + [
+        {"name": "羊", "on_screen": True, "presence": "unknown", "position": "画左"},
+        {"name": "孩子", "on_screen": True, "presence": "unknown", "position": "画左羊背上",
+         "support": {"surface": "羊背"}},
+    ]
+    patch = {"shot_id": "3", "updates": {"ff_desc": "画左，孩子坐在羊背上。", "frame_layouts.ff": entries}}
+
+    result, diag, req = _round(monkeypatch, draft, {"shot_replacements": [_split(), patch]},
+                               audit_issues=[audit_issue])
+    committed = next(x for x in diag if x["kind"] == "per_shot_commit")
+    assert committed["accepted_targets"] == ["shot_2", "shot_3"]
+    assert result["shots"][2]["frame_layouts"]["ff"] == entries
+    assert result["shots"][2]["frame_layouts"]["lf"] == original["frame_layouts"]["lf"]
+    assert result["props"] == [_OLD, _NEW] and len(req) == 1
+    for field in ("frame_coverage", "frame_assets", "frame_prop_states", "keyframes", "duration_sec", "speech"):
+        assert result["shots"][2].get(field) == original.get(field)
+
+    for bad in (
+        {**patch, "updates": {**patch["updates"], "frame_coverage.ff": {}}},
+        {**patch, "updates": {"keyframes.0.desc": "凭空插入"}},
+        {"shot_id": "3", "shot": {**original, "ff_desc": "画左"}},
+    ):
+        result, diag, _ = _round(monkeypatch, draft, {"shot_replacements": [_split(), bad]},
+                                 audit_issues=[audit_issue])
+        decision = next(x for x in diag if x["kind"] == "per_shot_commit")
+        assert decision["accepted_targets"] == ["shot_2"]
+        assert result["shots"][2] == original
+
+    result, diag, _ = _round(
+        monkeypatch, draft, {"shot_replacements": [_split(new={**_NEW, "name": "源文没有的布包"}), patch]},
+        audit_issues=[audit_issue],
+    )
+    assert next(x for x in diag if x["kind"] == "per_shot_commit")["accepted_targets"] == ["shot_3"]
+    assert result["props"] == [_OLD] and result["shots"][1] == draft["shots"][1]
+
+
+def test_other_native_issues_keep_legacy_full_shot_path(monkeypatch):
+    draft = _draft()
+    payload = {"shot_replacements": [{"shot_id": "2", "shot": _candidate(draft)["shots"][1]}],
+               "prop_additions": [_NEW]}
+    result, _, requests = _round(monkeypatch, draft, payload, extra_issues=lambda _: [_issue("other", 2)])
+    assert len(requests) == 1 and requests[0].json_schema is REPAIR_SHOT_PROP_ADDITION_SCHEMA
+    assert result["props"] == [_OLD, _NEW]

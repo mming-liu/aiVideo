@@ -60,6 +60,58 @@ def _labels(row):
     return []
 
 
+def _check_addition_shape(row):
+    if (not isinstance(row, dict) or row.keys() - {"id", "name", "aliases"}
+            or not _clean(row.get("id")) or not _ID.fullmatch(row["id"])
+            or not _clean(row.get("name"))
+            or not isinstance(row.get("aliases", []), list)
+            or not all(_clean(v) for v in row.get("aliases", []))):
+        raise ValueError("invalid prop addition shape")
+
+
+def _require_literal_labels(names, excerpt):
+    if any(v not in excerpt for v in names):
+        raise ValueError("prop addition labels lack literal source evidence in the owner's excerpt")
+
+
+def compile_prop_split(shot, target, intent, registry, witnesses, excerpt):
+    """Compile one semantic decision into exact frame-owned edits, without guessing."""
+    if (not isinstance(intent, dict) or intent.keys() != {"old_id", "frames", "new_prop"}
+            or not _clean(old := intent["old_id"]) or not isinstance(frames := intent["frames"], list)
+            or not frames or not all(_clean(f) for f in frames) or len(set(frames)) != len(frames)):
+        raise ValueError("invalid prop_split shape")
+    new = intent["new_prop"]
+    _check_addition_shape(new)
+    _require_literal_labels(_labels(new), excerpt)
+    entries = [r for r in _rows(registry) if isinstance(r, dict) and r.get("id") == old]
+    if len(entries) != 1:
+        raise ValueError("prop_split requires a unique registered old ID")
+    display_names = {v.casefold() for v in _labels(entries[0])}
+    ambiguous = {v.casefold() for r in _rows(registry) if r is not entries[0] for v in _labels(r)}
+    compiled = deepcopy(shot)
+    states = dict(_frames({"shots": [compiled]}, "frame_prop_states"))
+    layouts = dict(_frames({"shots": [compiled]}, "frame_layouts"))
+    for fid in frames:
+        slot = (target, fid)
+        if (*slot, old) not in witnesses:
+            raise ValueError("prop_split cannot write an unwitnessed frame")
+        rows = [r for r in states.get(slot, ()) if r.get("id") == old]
+        if len(rows) != 1 or rows[0].get("state") != "held" or not _clean(rows[0].get("holder")):
+            raise ValueError("prop_split requires one existing held reference in each frame")
+        holders = [r for r in layouts.get(slot, ()) if
+                   r.get("name") == rows[0]["holder"] and is_on_screen(r)]
+        if len(holders) != 1:
+            raise ValueError("prop_split requires a unique on-screen holder")
+        props = holders[0].get("props")
+        hits = [i for i, p in enumerate(_rows(props))
+                if isinstance(p, str) and p.casefold() in display_names]
+        if len(hits) != 1 or props[hits[0]].casefold() in ambiguous:
+            raise ValueError("prop_split cannot infer an ambiguous display label")
+        rows[0]["id"] = new["id"]
+        props[hits[0]] = new["name"]
+    return compiled, new
+
+
 def stage_prop_additions(before, candidate, additions, witnesses, applied_targets, source_by_shot):
     """Validate the whole proposal before appending to the private candidate.
 
@@ -84,12 +136,7 @@ def stage_prop_additions(before, candidate, additions, witnesses, applied_target
     replaced_ids = set()
     checked = []
     for row in additions:
-        if (not isinstance(row, dict) or row.keys() - {"id", "name", "aliases"}
-                or not _clean(row.get("id")) or not _ID.fullmatch(row["id"])
-                or not _clean(row.get("name"))
-                or not isinstance(row.get("aliases", []), list)
-                or not all(_clean(v) for v in row.get("aliases", []))):
-            raise ValueError("invalid prop addition shape")
+        _check_addition_shape(row)
         pid = row["id"]
         names = _labels(row)
         folded = {v.casefold() for v in names}
@@ -120,8 +167,7 @@ def stage_prop_additions(before, candidate, additions, witnesses, applied_target
         if len(usages) != 1:
             raise ValueError("new prop must belong to exactly one approved replacement shot")
         owner = usages.pop()
-        if any(v not in source_by_shot.get(owner, "") for v in names):
-            raise ValueError("prop addition labels lack literal source evidence in the owner's excerpt")
+        _require_literal_labels(names, source_by_shot.get(owner, ""))
         owners[pid] = owner
         checked.append(deepcopy(row))
 

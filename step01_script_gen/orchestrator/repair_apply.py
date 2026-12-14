@@ -12,6 +12,9 @@ from __future__ import annotations
 
 import copy
 import json as _json
+import re
+
+from step01_script_gen.orchestrator import repair_props as _mrprop
 
 from step01_script_gen.orchestrator import runtime as _mrt
 from step01_script_gen.repair_fields import (
@@ -197,6 +200,56 @@ def _repair_answer_example(shots_by_id: dict, picked, allowed_by_target=None,
         {"shot_replacements": [{"shot_id": str(raw_sid), "shot": sample}]},
         ensure_ascii=False,
     )
+
+
+_SUBJECT_KF_PATH = re.compile(r"(frame_layouts\.kfs|keyframes)\.(0|[1-9][0-9]*)(\.desc)?$")
+
+
+def _check_subject_updates(shot, updates):
+    if not isinstance(updates, dict) or not updates:
+        raise ValueError("subject-only repair requires a nonempty updates object")
+    frames = shot.get("keyframes") or []
+    for key, value in updates.items():
+        if key in ("frame_layouts.ff", "frame_layouts.lf") and isinstance(value, list):
+            continue
+        if key in ("ff_desc", "lf_desc", "prompt") and isinstance(value, str) and value.strip():
+            continue
+        m = _SUBJECT_KF_PATH.fullmatch(key)
+        if m and len(m[2]) < 6 and int(m[2]) < len(frames):
+            if m[1] == "frame_layouts.kfs" and m[3] is None and isinstance(value, list):
+                continue
+            if m[1] == "keyframes" and m[3] and isinstance(value, str) and value.strip():
+                continue
+        raise ValueError(f"subject-only repair cannot write {key!r}")
+
+
+def prepare_narrow_replacements(replacements, script, shots, modes, witnesses, source_by_shot):
+    """Keep the existing replacement/rollback pipeline; only compile authorized replies."""
+    ids = [_norm_target_id(item.get("shot_id") or item.get("id"))
+           if isinstance(item, dict) else "" for item in replacements]
+    compiled, additions, rejected = [], {}, []
+    for tid, item in zip(ids, replacements):
+        mode = modes.get(tid)
+        try:
+            if mode and ids.count(tid) != 1:
+                raise ValueError("duplicate narrow repair target")
+            if mode == "subject":
+                if item.keys() != {"shot_id", "updates"}:
+                    raise ValueError("subject-only repair accepts updates, not a whole shot")
+                _check_subject_updates(shots[tid], item["updates"])
+            elif mode == "prop":
+                if item.keys() != {"shot_id", "prop_split"}:
+                    raise ValueError("prop-only repair requires a prop_split decision")
+                shot, addition = _mrprop.compile_prop_split(
+                    shots[tid], tid, item["prop_split"], script.get("props"), witnesses, source_by_shot.get(tid, ""))
+                additions[tid] = addition
+                item = {"shot_id": item["shot_id"], "shot": shot}
+            elif isinstance(item, dict) and "prop_split" in item:
+                raise ValueError("prop_split is not authorized for this target")
+            compiled.append(item)
+        except ValueError as exc:
+            rejected.append({"id": tid, "reason": str(exc)})
+    return compiled, additions, rejected
 
 
 def _apply_shot_replacements(

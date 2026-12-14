@@ -193,13 +193,41 @@ _VISIBLE_SUBJECT_REPAIR = (
 )
 
 
-def build_prop_addition_guidance(script, witnesses, source_by_shot):
+def build_narrow_guidance(modes, witnesses):
+    if not modes:
+        return ""
+    return (
+        "\n## 指定镜头的窄修复格式（优先于普通整镜格式）\n"
+        "同样放在 shot_replacements；按下列每镜 write_mode 严格选格式，禁止混用完整 shot。\n"
+        + ("- subject：仅返回 shot_id 与 updates 对象，例如 "
+           '{"shot_id":"1","updates":{"ff_desc":"中景，甲牵着羊入画。"}}。'
+           "可写 ff_desc、lf_desc、prompt、keyframes.N.desc、frame_layouts.ff、"
+           "frame_layouts.lf 或 frame_layouts.kfs.N。布局槽位给该帧完整人物列表，其余不重写。"
+           "frame_coverage、frame_assets、frame_prop_states、音频和时间一律只读。"
+           "可见主体写 on_screen=true；无已登记承载空间时，可写 presence=unknown，"
+           "并用 position、pose 与 support.surface 保留真实接触面和画内站位。\n"
+           if "subject" in modes.values() else "")
+        + ("- prop：只决定哪几个旧实例槽位确属另一件实体，例如 "
+           '{"shot_id":"2","prop_split":{"old_id":"p_old","frames":["ff","kf0"],'
+           '"new_prop":{"id":"p_new","name":"布包"}}}。'
+           "frames 只能用授权槽位，名称和别名必须见原文，不确定就不提交。"
+           "程序同步帧道具 ID、持有人布局展示名和根 props；不另交整镜、prop_additions 或拾回事件。\n"
+           if "prop" in modes.values() else "")
+        + _json.dumps({"write_mode": modes, "prop_split_slots": sorted(
+            (tid, fid, pid) for tid, fid, pid in witnesses if modes.get(tid) == "prop")},
+            ensure_ascii=False, separators=(",", ":")) + "\n"
+    )
+
+
+def build_prop_addition_guidance(script, witnesses, source_by_shot, narrow_modes=None):
     if not witnesses:
         return ""
     readonly = {"allowed_slots": sorted(witnesses), "props": script.get("props", []),
                 "source_excerpts": source_by_shot}
+    if narrow_modes and all(narrow_modes.get(tid) == "prop" for tid, _, _ in witnesses):
+        return "\n道具原文及只读根登记：" + _json.dumps(readonly, ensure_ascii=False, separators=(",", ":")) + "\n"
     return (
-        "\n仅在下列已核定槽位确实缺独立的可见持有物实例，且已登记实例不适用时，可选顶层 "
+        "\n仅在未标为窄修的下列核定槽位确实缺独立的可见持有物实例，且已登记实例不适用时，可选顶层 "
         'prop_additions，例如 [{"id":"p_new","name":"新物件"}]（name/aliases 必须可在该镜的只读原文切片中找到）。'
         "只替换获准槽位中原道具的 id，并用画面布局中的展示名标明；每个新 id 只能由一镜引用，"
         "不改持有人、状态或原实例历史，不写拾回事件，不改删旧登记。无须追加则省略字段。"
@@ -211,8 +239,9 @@ def build_prop_addition_guidance(script, witnesses, source_by_shot):
 def build_repair_turn(feedback_json: dict, top3_hint: str, retry_feedback: str,
                       effect_conflict_block: str, shots_by_id: dict, picked: dict,
                       allowed_by_target: dict | None = None,
-                      auth_guidance: str = "") -> str:
+                      auth_guidance: str = "", narrow_modes=None) -> str:
     """整镜替换任务回合：按镜输出完整替换后的 `shot` 对象."""
+    ordinary = {t: picked[t] for t in picked if t not in (narrow_modes or {})}
     return (
         "## REPAIR FEEDBACK（按 shot 分组）\n"
         "```json\n"
@@ -220,11 +249,13 @@ def build_repair_turn(feedback_json: dict, top3_hint: str, retry_feedback: str,
         "```\n\n"
         + top3_hint + retry_feedback + effect_conflict_block +
         "## TASK（整镜替换修复）\n"
-        "请对 `REPAIR FEEDBACK` 点名的每个镜头进行**整镜协调修复**，直接返回完整替换后的镜头对象：\n"
-        "- 普通镜头放入 `shot_replacements`：`[{\"shot_id\": \"<裸镜号如 4>\", \"shot\": {<完整镜头对象>}}]`；\n"
+        + ("请按每镜授权格式修复 `REPAIR FEEDBACK` 点名的镜头；未标窄修的目标返回完整替换镜头对象：\n"
+           if narrow_modes else "请对 `REPAIR FEEDBACK` 点名的每个镜头进行**整镜协调修复**，直接返回完整替换后的镜头对象：\n")
+        + "- 普通镜头放入 `shot_replacements`：`[{\"shot_id\": \"<裸镜号如 4>\", \"shot\": {<完整镜头对象>}}]`；\n"
         "- `hook` 放入 `hook_replacement`：`{\"shot_id\": \"hook\", \"shot\": {<完整 hook 对象>}}`（未点名勿输出）；\n"
-        f"- 响应格式示例：{_mra._repair_answer_example(shots_by_id, picked)}\n"
-        "- 修复结果按镜独立验收：某镜问题减少且不引入新阻塞即独立提交锁定；"
+        + (f"- 响应格式示例：{_mra._repair_answer_example(shots_by_id, ordinary)}\n"
+           if ordinary or not narrow_modes else "")
+        + "- 修复结果按镜独立验收：某镜问题减少且不引入新阻塞即独立提交锁定；"
         "单镜必须同时满足 4 条硬不变量：\n"
         "  1) 保持镜头 `index` 与总镜数不变；\n"
         "  2) 台词文本（`narration_segment`/`subtitle`）与 `speech.windows` 不违反音频执行合同；\n"
@@ -242,13 +273,16 @@ def build_repair_turn(feedback_json: dict, top3_hint: str, retry_feedback: str,
 def build_fallback_prompt(base_prompt: str, parts: list, global_block: str,
                           top3_hint: str, retry_feedback: str, auth_guidance: str,
                           shots_by_id: dict, picked: dict,
-                          allowed_by_target: dict | None = None) -> str:
-    """非结构化回退单段 prompt（同样走整镜替换口径）."""
+                          allowed_by_target: dict | None = None, narrow_modes=None) -> str:
+    """非结构化回退单段 prompt，与结构化请求使用同样写入限制。"""
+    ordinary = {t: picked[t] for t in picked if t not in (narrow_modes or {})}
     return base_prompt + (
         "\n\n# 定向整镜替换修复\n"
-        "针对下方待修镜头输出 `shot_replacements`（普通镜头用裸镜号如 \"4\"）或 `hook_replacement` 完整 `shot` 对象。"
-        f"格式示例：{_mra._repair_answer_example(shots_by_id, picked)}\n"
-        "硬约束：保持 index 与镜数不变；台词与 speech.windows 满足语音合同；"
+        + ("按每镜授权格式返回 `shot_replacements` 或 `hook_replacement`；只有未标窄修的镜头返回完整 `shot` 对象。"
+           if narrow_modes else '针对下方待修镜头输出 `shot_replacements`（普通镜头用裸镜号如 "4"）或 `hook_replacement` 完整 `shot` 对象。')
+        + (f"格式示例：{_mra._repair_answer_example(shots_by_id, ordinary)}\n"
+           if ordinary or not narrow_modes else "\n")
+        + "硬约束：保持 index 与镜数不变；台词与 speech.windows 满足语音合同；"
         "duration_sec 与 duration 一致且不超单镜上限；frame_layouts 的 ff/lf/kfs 与实体 name 完整。"
         + _C6_CROSS_FIELD_REDLINE
         + _FRAME_COUPLING_REDLINE

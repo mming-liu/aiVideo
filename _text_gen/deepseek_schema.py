@@ -1161,6 +1161,39 @@ REPAIR_SHOT_PROP_ADDITION_SCHEMA = {
 }
 
 
+# Same shot envelope; only a server-authorized prop target may choose this branch.
+_REPAIR_PROP_SPLIT_FIELDS = REPAIR_SHOT_PROP_ADDITION_SCHEMA["schema"]["properties"]
+_REPAIR_SPLIT_REPLACEMENTS = _REPAIR_PROP_SPLIT_FIELDS["shot_replacements"]
+REPAIR_SHOT_PROP_SPLIT_SCHEMA = {
+    **REPAIR_SHOT_PROP_ADDITION_SCHEMA,
+    "schema": {
+        **REPAIR_SHOT_PROP_ADDITION_SCHEMA["schema"],
+        "properties": {
+            **_REPAIR_PROP_SPLIT_FIELDS,
+            "shot_replacements": {
+                **_REPAIR_SPLIT_REPLACEMENTS,
+                "description": "Each target must use its authorized format in the request.",
+                "items": {"oneOf": [
+                    *_REPAIR_SPLIT_REPLACEMENTS["items"]["oneOf"],
+                    {"type": "object", "properties": {
+                        "shot_id": {"type": "string"},
+                        "prop_split": {
+                            "type": "object", "properties": {
+                                "old_id": {"type": "string", "minLength": 1},
+                                "frames": {"type": "array", "minItems": 1, "uniqueItems": True,
+                                           "items": {"type": "string", "pattern": "^(ff|lf|kf[0-9]+)$"}},
+                                "new_prop": _REPAIR_PROP_SPLIT_FIELDS["prop_additions"]["items"],
+                            },
+                            "required": ["old_id", "frames", "new_prop"], "additionalProperties": False,
+                        },
+                    }, "required": ["shot_id", "prop_split"], "additionalProperties": False},
+                ]},
+            },
+        },
+    },
+}
+
+
 REPAIR_PATCH_SCHEMA = {
     "name": "repair_patches",
     "strict": True,
