@@ -26,6 +26,32 @@ def test_copyable_schema_is_last_in_each_audit_prompt(kwargs):
     assert audit.parse_audit_payload(json.dumps(sample))[1] == "ok"
 
 
+@pytest.mark.parametrize("scope", [None, {1}], ids=["full", "delta"])
+def test_go_audit_wire_uses_zero_based_keyframe_numbers(monkeypatch, scope):
+    systems = []
+    service = AgentPlanTextService.__new__(AgentPlanTextService)
+    service._base_url = "https://opencode.ai/inference/go/openai/v1"
+    service._model = "deepseek-v4.1-flash"
+
+    def generate(req):
+        messages = service._build_payload(req)["messages"]
+        systems.append(next(message["content"] for message in messages if message["role"] == "system"))
+        return TextGenerationResult(success=True, text='{"issues":[]}')
+
+    monkeypatch.setattr(service, "generate", generate)
+    monkeypatch.setattr(audit, "create_service", lambda *args: service)
+    script = {"shots": [{"index": 1, "keyframes": [{"desc": "起身"}, {"desc": "迈步"}]}]}
+    result = audit.run_same_model_audit_with_status("匿名短章", {}, script, audit_shot_indices=scope)
+
+    assert result.status == "ok"
+    [system] = systems
+    kf_rule = next(line for line in system.splitlines() if line.startswith("- frame_id=kfN"))
+    assert "kf0 对应 keyframes[0] / kfs[0]" in kf_rule
+    assert "kf1 对应 keyframes[1] / kfs[1]" in kf_rule
+    assert "field_path、repair_targets 和 minimal_fix" in kf_rule
+    assert "不加 1" in kf_rule
+
+
 def test_schema_tail_change_invalidates_both_identities(monkeypatch):
     args = ("匿名短章", {}, {"shots": []})
     old_version = audit.audit_prompt_version()

@@ -163,7 +163,7 @@ _AUDIT_SYSTEM = """你是独立分镜审查员。不要证明脚本优秀，只�
 
 帧职责边界（必须遵守）：
 - frame_id=ff：只审「动作开始前的准备态」。不得要求 ff 已经完成 motion_desc 中的过程动作或 lf_desc 中的结果动作。
-- frame_id=kfN：只审该关键帧应呈现的中间过程态。
+- frame_id=kfN：只审该关键帧应呈现的中间过程态。 编号从 0 开始：kf0 对应 keyframes[0] / kfs[0]，kf1 对应 keyframes[1] / kfs[1]。field_path、repair_targets 和 minimal_fix 引用关键帧时都按此编号，不加 1。
 - frame_id=lf：只审动作结束后的结果态。
 - 如果后续动作缺失，field_path 应指向 motion_desc 或对应 kf/lf，不得要求把它补进 ff。
 - severity 必须填写 blocking/warning/info；impact 只写影响，不要把 blocking/warning 写进 impact。
