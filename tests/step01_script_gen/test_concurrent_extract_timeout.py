@@ -57,3 +57,48 @@ def test_env_seconds_reads_override_and_rejects_bad_value(monkeypatch):
     for bad in ("", "abc", "0", "-5"):
         monkeypatch.setenv("PRE_EXTRACT_WAIT_TIMEOUT_SEC", bad)
         assert _env_seconds("PRE_EXTRACT_WAIT_TIMEOUT_SEC", 600.0) == 600.0
+
+
+
+def test_extracted_props_are_written_to_script_and_asset_bank(monkeypatch, tmp_path):
+    from shared.assets_bank import PropAssetsBank, SceneAssetsBank
+    from step01_script_gen import asset_extractor
+    from step01_script_gen.orchestrator import persist
+
+    names = [f"道具样件{i:02d}" for i in range(13)]
+    extracted = [
+        {
+            "identifier": name,
+            "category": "道具",
+            "appearance": f"{name}的外观",
+            "consistent_terms": [name],
+            "is_new": True,
+        }
+        for name in names
+    ]
+    script = {"props": ["原有道具声明"], "shots": [{"prompt": "、".join(names)}]}
+    prop_dir = tmp_path / "props"
+    monkeypatch.setattr(persist._mrt, "PropAssetsBank", lambda: PropAssetsBank(str(prop_dir)))
+    monkeypatch.setattr(
+        persist._mrt, "SceneAssetsBank", lambda: SceneAssetsBank(str(tmp_path / "scenes")),
+    )
+    monkeypatch.setattr(persist._mrt, "PROP_ASSET_EXTRACTION_ENABLED", True)
+    monkeypatch.setattr(persist._mrt, "SCENE_ASSET_EXTRACTION_ENABLED", False)
+    monkeypatch.setattr(persist._mrt, "NOVEL_CHAPTER", 1)
+    # Stub only the model-facing extraction; retain concurrent dispatch,
+    # registration, script writeback and real disk persistence.
+    monkeypatch.setattr(asset_extractor, "extract_props", lambda *_: extracted)
+
+    persist._extract_assets_and_update_script(script)
+
+    assert script["props"] == ["原有道具声明"]
+    assert set(script["prop_assets"]) == set(names)
+    reloaded = PropAssetsBank(str(prop_dir))
+    reloaded.load(read_only=True)
+    assert set(reloaded.get_all_identifiers()) == set(names)
+    for row in extracted:
+        name = row["identifier"]
+        fields = {key: row[key] for key in ("category", "appearance", "consistent_terms")}
+        assert script["prop_assets"][name] == fields
+        saved = reloaded.get_prop(name)
+        assert {key: saved[key] for key in fields} == fields

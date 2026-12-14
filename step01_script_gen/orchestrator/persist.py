@@ -56,8 +56,8 @@ def _extract_assets_and_update_script(script: dict) -> None:
             scene_assets_bank.save()
             _mrt._logger.info(f"[INFO] 已提取 {len(_scene_assets)} 个场景资产（已保存到场景资产库）")
 
-        if _asset_results.get("prop_assets") is not None:
-            _prop_assets = _asset_results["prop_assets"]
+        if _asset_results.get("props") is not None:
+            _prop_assets = _asset_results["props"]
             for _pa in _prop_assets:
                 prop_assets_bank.register_prop(_pa, _mrt.NOVEL_CHAPTER)
             prop_assets_bank.save()
