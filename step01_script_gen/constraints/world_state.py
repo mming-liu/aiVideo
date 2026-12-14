@@ -42,39 +42,15 @@ frame_assets 的 ff/lf/kfs 分别登记各帧实拍到的空间实例 id，空�
 需要触碰、搀扶等近身动作时，不能让人物始终留在相反区域；在动作发生前用关键帧的位置和 spatial_transitions 写明靠近。
 同一载具的承载面与已登记分区须跨镜一致；镜头局部裁切时不要为省事把必要反应角色
 排出画面，动作受影响的角色可只见局部或由紧邻反应镜承载。没有证据不编造事件。
-**每条 frame_layouts 人物都须填 presence：可见 on_screen=true 时写 present 并填本帧 support；
+每条 frame_layouts 人物都须填 presence：可见 on_screen=true 时写 present 并填本帧 support；
 仍在场但裁切/遮挡写 present + on_screen=false + visibility_reason，确实离开才写 absent。
 coverage 只认 full/partial/unknown；远景 wide 属于景别，不是覆盖类型。不把前镜/中间帧的人塞进画外。
 coverage 为 "full" 或 "partial" 时必须同时填写已登记的 space_id；
 画面不对应任何已登记空间实例或无法确定取景覆盖时，coverage 一律写 "unknown"，不填 space_id。
 已有可信来源、同一时空且未变化的无持有人/非穿戴 placed 道具可继承，不必复抄；每帧道具数组槽不得省略。首次放置及持有、转移、遗失、恢复等真实变化必须显式记录。
-仅写根级 spatial_contract 不算完成**：重复出现的载具在每个相关镜头都要有下列镜级字段，
-和 frame_layouts 并列，不写进 prompt 字符串。示例中镜 1 只明确载具入画，镜 2 以一个关键帧承接、尾帧放下物件。
-替换为实际镜号、空间/区域 id、持有人和动作，不能照抄示例事实。
-两镜空间示例：
-{"spatial_contract":{"version":1,"spaces":[{"id":"v1","name":"承载体示例","kind":"vehicle",
- "regions":[{"id":"a","name":"区域示例"}]}]},
- "shots":[
- {"index":1,"keyframes":[],"frame_layouts":{"ff":[],"lf":[],"kfs":[]},
-  "frame_coverage":{"ff":{"coverage":"unknown"},"lf":{"coverage":"unknown"},"kfs":[]},
-  "frame_assets":{"ff":["v1"],"lf":["v1"],"kfs":[]},"frame_prop_states":{"ff":[],"lf":[],"kfs":[]}},
- {"index":2,"spatial_continuity":{"mode":"continuous","prev_shot":1},"keyframes":[{"t_sec":1.5}],
- "frame_layouts":{
-   "ff":[{"name":"甲","on_screen":true,"position":"画中","pose":"站立","gaze_target":"无","props":["物件甲"],"presence":"present","support":{"id":"v1","region_id":"a"}}],
-   "lf":[{"name":"甲","on_screen":true,"position":"画中","pose":"站立","gaze_target":"无","props":[],"presence":"present","support":{"id":"v1","region_id":"a"}}],
-   "kfs":[[{"name":"甲","on_screen":true,"position":"画中","pose":"站立","gaze_target":"无","props":["物件甲"],"presence":"present","support":{"id":"v1","region_id":"a"}}]]},
- "frame_coverage":{"ff":{"coverage":"partial","space_id":"v1","included_regions":["a"]},
-                   "lf":{"coverage":"partial","space_id":"v1","included_regions":["a"]},
-                   "kfs":[{"coverage":"partial","space_id":"v1","included_regions":["a"]}]},
- "frame_assets":{"ff":["v1"],"lf":["v1"],"kfs":[["v1"]]},
- "frame_prop_states":{"ff":[{"id":"p1","state":"held","holder":"甲","space_id":"v1","region_id":"a"}],
-                      "lf":[{"id":"p1","state":"placed","space_id":"v1","region_id":"a","event":"甲将它放在原位"}],
-                      "kfs":[[{"id":"p1","state":"held","holder":"甲","space_id":"v1","region_id":"a"}]]},
- "spatial_transitions":[]}]}
-交稿前逐镜逐帧核对：三个分帧字段的 ff、lf、kfs 均在；三个 kfs 都与 keyframes 等长、同序；
-不是把全镜压成一份清单。没有空间转移可写 spatial_transitions=[]；有则按实写人物、from/to、start/end 与 event。
-再次出现同一载具或空间时必须填 spatial_continuity：{"mode":"continuous","prev_shot":上一次使用该空间的镜号}；
-中间穿插其他空间镜时仍指向该空间的上一次使用镜；仅明确跳时/转场才填 {"mode":"reset","basis":"具体依据"}，不得省略。
+交稿前逐镜逐帧核对：正片：frame_coverage、frame_assets、frame_prop_states 各有 ff/lf/kfs，三个 kfs 都与 keyframes 等长、同序。
+首现无前序省略 spatial_continuity；重复同实例指真正前序正片镜，仅有据跳时/转场用带 basis 的 reset；spatial_transitions 无转移写 []、有则写实。
+仅写根级 spatial_contract 不算完成；hook 不写这五个字段，不进承接链；禁止 prev_shot: 0。
 """.strip()
 
 def _obj(value):

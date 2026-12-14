@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import copy
 import json
+from pathlib import Path
 import sys
 from types import SimpleNamespace
 
@@ -421,67 +422,131 @@ def test_main_gap_report_passes_current_source_without_reader(monkeypatch, tmp_p
     assert report["summary"]["arc_valid"]
     assert not (tmp_path / "script_result.partial.json").exists()
 
+_SPATIAL_BUCKETS = ("frame_coverage", "frame_assets", "frame_prop_states")
+_SPATIAL_SHOT_KEYS = {*_SPATIAL_BUCKETS, "spatial_continuity", "spatial_transitions"}
+
+
+def _json_from_main_prompt(text):
+    section = text.split("## 输出 JSON 骨架\n", 1)[1].split("## 输入小说文本", 1)[0]
+    start, example, after = section.partition("```json\n")
+    assert "唯一完整输出骨架" in start and example
+    example, end, rest = after.partition("\n```")
+    assert end and "```" not in rest
+    return example
+
+
+def _main_spatial_example():
+    path = Path(__file__).resolve().parents[2] / "step01_script_gen/prompts/main.md"
+    # Unescape only the template's braces. Do not supplement or repair the JSON.
+    return json.loads(_json_from_main_prompt(path.read_text(encoding="utf-8")).format())
+
+
 def test_prompt_world_state_example_is_an_executable_contract():
-    from shared.spatial_contract import SPACE_KINDS, spatial_contract_findings
+    from shared.spatial_contract import (
+        SPACE_KINDS,
+        spatial_contract_findings,
+        verified_spatial_transition_indexes,
+    )
     from step01_script_gen.constraints.world_state import GENERATION_CONTRACT, replay_world_state
 
     assert (
         'coverage 为 "full" 或 "partial" 时必须同时填写已登记的 space_id；\n'
         '画面不对应任何已登记空间实例或无法确定取景覆盖时，coverage 一律写 "unknown"，不填 space_id。'
     ) in GENERATION_CONTRACT
-    assert (
-        '再次出现同一载具或空间时必须填 spatial_continuity：'
-        '{"mode":"continuous","prev_shot":上一次使用该空间的镜号}；\n'
-        '中间穿插其他空间镜时仍指向该空间的上一次使用镜；'
-        '仅明确跳时/转场才填 {"mode":"reset","basis":"具体依据"}，不得省略。'
-    ) in GENERATION_CONTRACT.partition("交稿前逐镜逐帧核对：")[2]
-    # Validate the exact JSON shown to the model, without supplementing any fields.
-    doc, _ = json.JSONDecoder().raw_decode(GENERATION_CONTRACT.split("两镜空间示例：", 1)[1].lstrip())
-    first, shot = doc["shots"]
-    assert first["frame_coverage"] == {
-        "ff": {"coverage": "unknown"}, "lf": {"coverage": "unknown"}, "kfs": [],
-    }
-    space, = doc["spatial_contract"]["spaces"]
-    region, = space["regions"]
-    sid, rid = space["id"], region["id"]
-    assert space["kind"] == "vehicle"
     assert " | ".join(json.dumps(kind) for kind in SPACE_KINDS) in GENERATION_CONTRACT
-    assert len(shot["keyframes"]) == len(shot["frame_layouts"]["kfs"]) == 1
-    for layout, coverage, assets, prop_states in (
-        (shot["frame_layouts"]["ff"], shot["frame_coverage"]["ff"],
-         shot["frame_assets"]["ff"], shot["frame_prop_states"]["ff"]),
-        (shot["frame_layouts"]["kfs"][0], shot["frame_coverage"]["kfs"][0],
-         shot["frame_assets"]["kfs"][0], shot["frame_prop_states"]["kfs"][0]),
-        (shot["frame_layouts"]["lf"], shot["frame_coverage"]["lf"],
-         shot["frame_assets"]["lf"], shot["frame_prop_states"]["lf"]),
-    ):
-        actor, = layout
-        assert {"name", "on_screen", "position", "pose", "gaze_target", "props"} <= actor.keys()
-        assert actor["presence"] == "present" and actor["on_screen"] is True
-        assert actor["support"] == {"id": sid, "region_id": rid}
-        assert coverage["coverage"] == "partial" and coverage["space_id"] == sid == "v1"
-        assert coverage["included_regions"] == [rid]
-        assert assets == [sid]
-        prop, = prop_states
-        assert prop["id"] != sid
-        assert (prop["space_id"], prop["region_id"]) == (sid, rid)
+    assert "两镜空间示例：" not in GENERATION_CONTRACT
+    _, marker, checklist = GENERATION_CONTRACT.partition("交稿前逐镜逐帧核对：")
+    assert marker and len(checklist.splitlines()) == 3
+    assert all(field in checklist for field in _SPATIAL_SHOT_KEYS)
+    assert "带 basis 的 reset" in checklist
+
+    doc = _main_spatial_example()
+    first, repeated = doc["shots"]
+    assert doc["spatial_contract"]["version"] == 1
+    space, = doc["spatial_contract"]["spaces"]
+    assert space["kind"] == "vehicle"
+    assert first["index"] == 1 and "spatial_continuity" not in first
+    assert first["frame_coverage"]["ff"] == {"coverage": "unknown"}
+    assert first["spatial_transitions"] == []
+    assert repeated["spatial_continuity"] == {"mode": "continuous", "prev_shot": first["index"]}
+    assert len(repeated["keyframes"]) == 1
+    for shot in (first, repeated):
+        for field in ("frame_layouts", *_SPATIAL_BUCKETS):
+            assert set(shot[field]) == {"ff", "lf", "kfs"}
+            assert len(shot[field]["kfs"]) == len(shot["keyframes"])
+        layouts = [shot["frame_layouts"][f] for f in ("ff", "lf")] + shot["frame_layouts"]["kfs"]
+        for layout in layouts:
+            actor, = layout
+            assert {"name", "on_screen", "position", "pose", "gaze_target", "props"} <= actor.keys()
+            assert actor["on_screen"] is True and actor["presence"] == "present"
+            assert actor["support"]["id"] == space["id"]
+            assert actor["support"]["region_id"] in {region["id"] for region in space["regions"]}
 
     assert spatial_contract_findings(doc) == []
     assert requires_generated_world_state(doc)
     assert generated_world_state_findings(doc) == []
     assert replay_world_state(doc)["findings"] == []
+    assert verified_spatial_transition_indexes(doc)[repeated["index"]] == {0}
 
 
-def test_full_generation_prompt_has_one_world_state_contract_and_no_stale_support_example():
+def test_prompt_world_state_hook_is_not_a_spatial_predecessor():
+    from shared.spatial_contract import spatial_contract_findings
+
+    doc = _main_spatial_example()
+    assert doc["hook"]["index"] == 0
+    assert "frame_layouts" in doc["hook"]
+    assert not _SPATIAL_SHOT_KEYS.intersection(doc["hook"])
+    assert all(shot["index"] > 0 for shot in doc["shots"])
+    doc["shots"][0]["spatial_continuity"] = {"mode": "continuous", "prev_shot": 0}
+    assert {row["code"] for row in spatial_contract_findings(doc)} == {"spatial_continuity_prev_unknown"}
+
+
+def test_prompt_world_state_empty_shell_keeps_shape_but_loses_evidence():
+    from collections import Counter
+
+    from shared.spatial_contract import spatial_contract_findings
+    from step01_script_gen.constraints.world_state import replay_world_state, spatial_binding_findings
+    from step01_script_gen.spatial_ledger_accept import _evidence_coverage
+
+    source = _main_spatial_example()
+    initial = source["shots"][0]
+    prop, = initial["frame_prop_states"]["ff"]
+    label, = initial["frame_layouts"]["ff"][0]["props"]
+    # The evidence checker consumes the resolved prop catalog, downstream of the prompt.
+    source["props"] = [{"id": prop["id"], "name": label}]
+    assert _evidence_coverage(source, source, replay_world_state(source)["shots"]) == []
+
+    shell = copy.deepcopy(source)
+    for shot in shell["shots"]:
+        for field in _SPATIAL_BUCKETS:
+            empty = {"coverage": "unknown"} if field == "frame_coverage" else []
+            shot[field] = {"ff": empty, "lf": empty, "kfs": [empty for _ in shot["keyframes"]]}
+
+    assert generated_world_state_findings(shell) == []
+    assert spatial_binding_findings(shell) == []
+    assert spatial_contract_findings(shell) == []
+    replay = replay_world_state(shell)
+    assert replay["findings"] == []
+    assert Counter(row["code"] for row in _evidence_coverage(source, shell, replay["shots"])) == {
+        "empty_visible_space_ledger": 5,
+        "missing_visible_prop_ledger": 4,
+    }
+
+
+@pytest.mark.parametrize(
+    ("model", "builder_name"),
+    [("deepseek-v4.1-flash", "build_prompt"), ("doubao-seed-2-1-turbo", "build_doubao_prompt")],
+)
+def test_full_generation_prompt_has_one_world_state_contract_and_no_stale_support_example(model, builder_name):
     from step01_script_gen.constraints.world_state import GENERATION_CONTRACT
     from step01_script_gen.orchestrator import runtime
     from step01_script_gen.prompts import append_execution_contract
 
-    builder, system = runtime.resolve_model_prompt_profile("deepseek-v4.1-flash")
-    assert builder.__name__ == "build_prompt"
+    builder, system = runtime.resolve_model_prompt_profile(model)
+    assert builder.__name__ == builder_name
     rendered = append_execution_contract(builder("甲查看设备。"), "")
-    assert rendered.count(GENERATION_CONTRACT) == 1
+    assert json.loads(_json_from_main_prompt(rendered)) == _main_spatial_example()
+    assert rendered.endswith(GENERATION_CONTRACT) and rendered.count(GENERATION_CONTRACT) == 1
     assert (system + "\n" + rendered).count("【跨镜空间与持久状态】") == 1
-    assert "boat_demo_1" not in rendered
-    assert "6 字段全必填" in system
-    assert "presence" in system and "support" in system
+    assert "输出 JSON 骨架" in system
+    assert "boat_demo_1" not in rendered and "platform_demo_1" not in system

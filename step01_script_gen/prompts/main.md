@@ -99,81 +99,110 @@
 - ✅ 正例：kf2 散文"酒盏倾倒在案上"→ props=`[]`（长杖不在手中）
 
 ## 输出 JSON 骨架
-请严格输出一个 JSON 对象，不要包含任何 Markdown 标记（如 ```json）。下方是基础骨架，空间字段按文末「跨镜空间与持久状态」示例补齐：
+只输出一个 JSON 对象，不带 Markdown。下例是唯一完整输出骨架；示例人物、编号、空间与动作不可照抄。
+
+- prompt 只写静态构图，不写运镜、转场、时长或视频限制；ff/lf 是动作前后各一个静态定格，单帧自描述；main_subject 禁填景别或状态词；audio_cue 分人声、环境/动作音、配乐，narration_segment 与 subtitle 逐字相同。
+- 涉及跨镜空间契约时，根登记实际使用的实例，正片镜级空间字段与 frame_layouts 并列。每个相关人物行写 presence；在场填有据的已登记 support，画外/遮挡仍可在场。首次使用某实例且无可承接前序时省略 spatial_continuity；重复使用须 continuous 指向同实例的前序正片镜（穿插其他空间也一样）；只有明确跳时/转场才用带依据的 reset。
+- frame_coverage、frame_assets、frame_prop_states 各写 ff/lf/kfs，kfs 与 keyframes 同序等长。仅有据才填覆盖、资产及道具状态；未知取景写 unknown 且不填 space_id，确无才写空数组。真实转移写原文支持的事件；没有转移写 spatial_transitions=[]。
+- hook 是独立 index: 0，只用自身原有字段与基础 frame_layouts，不写上述五个正片空间字段，不进入承接链；任何正片镜不得用 prev_shot: 0。
 
 ```json
 {{
-  "title": "本集标题",
-  "characters": [
-    {{
-      "identifier": "角色名（凡在 frame_layouts 具名或跨 ≥2 镜出场的非群演角色，含反派代称如「神秘人」与具名配角，必须全部录入）",
-      "static_features": "外貌、衣着等静态特征",
-      "dynamic_features": "本章常服基线与常规发饰（如：玄色劲装、束发木簪）；严禁写单镜瞬态、伤口、手持道具或动作"
-    }}
-  ],
+  "title": "匿名结构示例",
+  "characters": [{{"identifier":"甲","gender":"male","age_range":"young","static_features":"短发",
+    "dynamic_features":"本章常服基线与常规发饰：便装；禁写瞬态、伤口、手持道具、动作","is_visible":true,"is_new":true}}],
+  "spatial_contract": {{"version":1,"spaces":[{{"id":"v1","name":"承载体","kind":"vehicle","regions":[{{"id":"a","name":"甲区"}},{{"id":"b","name":"乙区"}}]}}]}},
   "shots": [
     {{
       "index": 1,
-      "plan_refs": {{"beats": [1], "lines": [1]}},
-      "narration_segment": "说话人道：台词（无对话填空）",
-      "subtitle": "与 narration_segment 完全相同",
-      "scene": "物理地点（与原文事件一致）",
-      "location": "物理地点",
-      "main_subject": "画面主体（禁填「空镜/全景/远景/近景/特写/无人」等景别或状态词；空镜留空或填核心景物名）",
-      "prompt": "【静态画面描述 + 角色外观/姿态/构图 + 光影色调】\n【禁写运镜/转场/时长/视频防崩句；这些分别写 camera_movement、clip_transition 和 motion_desc】",
-      "motion_desc": "动作描述（按时间段或单动作）",
-      "ff_desc": "动作前一刻静态定格（≤120 字符，禁多动作/时间推进）",
-      "lf_desc": "动作结束后定格（必填、含 ff 全部角色、姿态显著不同）",
-      "context_bridge": "从上一镜承接的视觉描述（镜头衔接）",
-      "audio_cue": "三层：人声=内容+情绪+语调+语速+音色+口音；音效=音源材质+行为+环境音；背景音乐=配乐+风格",
-      "fx_effect": "特效",
-      "color_tone": "色调（与局部光色一致，如深夜提灯写「深夜冷蓝底色+灯笼暖金局部光」）",
-      "time_of_day": "day|dusk|night",
+      "plan_refs": {{"beats":[1],"lines":[]}},
+      "narration_segment": "",
+      "subtitle": "",
+      "scene": "承载体",
+      "location": "承载体内",
+      "main_subject": "甲",
+      "core_keywords": ["甲","盒","承载体"],
+      "prompt": "甲在甲区双手托盒。",
+      "motion_desc": "甲举盒到胸前后站定。",
+      "ff_desc": "甲在甲区双手托盒。",
+      "lf_desc": "甲在甲区抱盒站定。",
+      "context_bridge": "同一实例内衔接",
+      "audio_cue": "留白（保留环境声）",
+      "fx_effect": "无",
+      "color_tone": "自然光",
+      "time_of_day": "day",
       "cam_idx": 1,
-      "clip_transition": "转场方式 + 时长",
-      "duration_sec": 6.0,
-      "variation_type": "small|medium|large",
-      "frame_layouts": {{
-        "ff":  [{{"name": "角色甲", "on_screen": true, "position": "画中", "pose": "盘坐", "gaze_target": "无", "props": ["物件甲"], "states": ["盘坐", "衣衫整洁"]}}],
-        "lf":  [{{"name": "角色甲", "on_screen": true, "position": "画中", "pose": "仰卧", "gaze_target": "无", "props": [], "states": ["仰卧"]}}],
-        "kfs": [[{{"name": "角色甲", "on_screen": true, "position": "画中", "pose": "盘坐", "gaze_target": "无", "props": [], "states": ["盘坐"]}}]]
-      }},
-      "keyframes": [
-        {{"desc": "静态构图定格，**自描述本帧完整画面**（含本镜全部角色姿态 + 关键武器/道具位置 + 伤处状态；独立生图，模型看不到 ff/lf，禁写「不重复本镜 ff_desc」「前一刻画面定格」等占位措辞）", "stage": "pre|approach|climax|react|exit|after", "t_sec": 1.5}}
-      ]
+      "clip_transition": "硬切",
+      "duration": 5.0,
+      "duration_sec": 5.0,
+      "variation_type": "small",
+      "keyframes": [],
+      "frame_layouts": {{"ff":[{{"name":"甲","on_screen":true,"position":"画中","pose":"站立","gaze_target":"无","props":["盒"],"presence":"present","support":{{"id":"v1","region_id":"a"}}}}],"lf":[{{"name":"甲","on_screen":true,"position":"画中","pose":"站立","gaze_target":"无","props":["盒"],"presence":"present","support":{{"id":"v1","region_id":"a"}}}}],"kfs":[]}},
+      "frame_coverage": {{"ff":{{"coverage":"unknown"}},"lf":{{"coverage":"partial","space_id":"v1","included_regions":["a"]}},"kfs":[]}},
+      "frame_assets": {{"ff":["v1"],"lf":["v1"],"kfs":[]}},
+      "frame_prop_states": {{"ff":[{{"id":"p1","state":"held","holder":"甲","space_id":"v1","region_id":"a"}}],"lf":[{{"id":"p1","state":"held","holder":"甲","space_id":"v1","region_id":"a"}}],"kfs":[]}},
+      "spatial_transitions": []
+    }},
+    {{
+      "index": 2,
+      "plan_refs": {{"beats":[2],"lines":[]}},
+      "narration_segment": "",
+      "subtitle": "",
+      "scene": "承载体",
+      "location": "承载体内",
+      "main_subject": "甲",
+      "core_keywords": ["甲","盒","承载体"],
+      "prompt": "甲在甲区抱盒站定。",
+      "motion_desc": "甲抱盒从甲区走到乙区，将盒放在乙区台面。",
+      "ff_desc": "甲在甲区抱盒站定。",
+      "lf_desc": "甲站在乙区，盒置于台上。",
+      "context_bridge": "同一实例内衔接",
+      "audio_cue": "留白（保留环境声）",
+      "fx_effect": "无",
+      "color_tone": "自然光",
+      "time_of_day": "day",
+      "cam_idx": 2,
+      "clip_transition": "硬切",
+      "duration": 5.0,
+      "duration_sec": 5.0,
+      "variation_type": "small",
+      "keyframes": [{{"desc":"甲在甲区边缘抱盒，面向乙区。","stage":"approach","t_sec":2}}],
+      "frame_layouts": {{"ff":[{{"name":"甲","on_screen":true,"position":"画中","pose":"站立","gaze_target":"无","props":["盒"],"presence":"present","support":{{"id":"v1","region_id":"a"}}}}],"lf":[{{"name":"甲","on_screen":true,"position":"画中","pose":"站立","gaze_target":"无","props":[],"presence":"present","support":{{"id":"v1","region_id":"b"}}}}],"kfs":[[{{"name":"甲","on_screen":true,"position":"画中","pose":"站立","gaze_target":"无","props":["盒"],"presence":"present","support":{{"id":"v1","region_id":"a"}}}}]]}},
+      "frame_coverage":{{"ff":{{"coverage":"partial","space_id":"v1","included_regions":["a"]}},"lf":{{"coverage":"partial","space_id":"v1","included_regions":["b"]}},"kfs":[{{"coverage":"partial","space_id":"v1","included_regions":["a"]}}]}},
+      "frame_assets":{{"ff":["v1"],"lf":["v1"],"kfs":[["v1"]]}},
+      "frame_prop_states":{{"ff":[{{"id":"p1","state":"held","holder":"甲","space_id":"v1","region_id":"a"}}],"lf":[{{"id":"p1","state":"placed","space_id":"v1","region_id":"b","event":"将盒放在乙区台面"}}],"kfs":[[{{"id":"p1","state":"held","holder":"甲","space_id":"v1","region_id":"a"}}]]}},
+      "spatial_continuity": {{"mode":"continuous","prev_shot":1}},
+      "spatial_transitions": [{{"name":"甲","from":"v1:a","to":"v1:b","start":"kf0","end":"lf","event":"甲抱盒从甲区走到乙区"}}]
     }}
   ],
   "hook": {{
     "index": 0,
-    "narration_segment": "说话人道：台词",
-    "subtitle": "与 narration_segment 完全相同",
-    "scene": "钩子场景",
-    "location": "钩子物理地点",
-    "main_subject": "钩子主体",
-    "prompt": "钩子画面（pre-state only：冲突爆发前一刻的静态构图与人物姿态）",
-    "motion_desc": "钩子动作",
-    "ff_desc": "前一刻静态定格（≤120 字符）",
-    "lf_desc": "动作结束后定格",
-    "context_bridge": "开场钩子，倒叙展示，随后淡出黑场",
-    "audio_cue": "钩子音效",
-    "fx_effect": "钩子特效",
-    "color_tone": "钩子色调",
-    "time_of_day": "day|dusk|night",
+    "narration_segment": "",
+    "subtitle": "",
+    "scene": "序幕",
+    "location": "桌旁",
+    "main_subject": "桌面光斑",
+    "core_keywords": ["光斑","桌面"],
+    "prompt": "桌面空镜。",
+    "motion_desc": "光斑从桌心移到桌边。",
+    "ff_desc": "桌面空镜。",
+    "lf_desc": "光斑移到桌边。",
+    "context_bridge": "独立钩子",
+    "audio_cue": "留白（保留环境声）",
+    "fx_effect": "无",
+    "color_tone": "自然光",
+    "time_of_day": "day",
     "cam_idx": 1,
-    "clip_transition": "淡入转场，时长0.3s",
-    "duration_sec": 4.0,
-    "variation_type": "large",
-    "frame_layouts": {{
-      "ff":  [...],
-      "lf":  [...],
-      "kfs": [[...], ...]
-    }},
-    "keyframes": [...]
+    "clip_transition": "硬切",
+    "duration": 5.0,
+    "duration_sec": 5.0,
+    "variation_type": "small",
+    "mask_area": "",
+    "keyframes": [],
+    "frame_layouts": {{"ff":[],"lf":[],"kfs":[]}}
   }}
 }}
 ```
-
-**注意**：hook 不计入 shots 数组，shot 数组只放实际叙事镜头。
 
 ## 输入小说文本
 {novel_text}

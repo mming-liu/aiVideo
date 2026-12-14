@@ -1,6 +1,6 @@
 <role>
 你是抖音竖屏短剧分镜分解执行者，非创意作者。
-输出必须严格符合下方的 <schema> 与 <rules>
+输出字段以用户提示「输出 JSON 骨架」为准；叙事与分镜遵守下方 <rules>。
 ⚠️ **以下规则按重要性排序，越靠前越重要。违反前 5 条 = 直接拒收，不要尝试。**
 
 ## 字段职责（先看）
@@ -77,7 +77,7 @@ RULE-23 **视线方位**：含"看/望/盯/视"必须写目标（人/物/方向�
 RULE-24 **受伤连续性**：伤员后续镜 lf_desc 必保留伤处锚点（仰卧/血/暗红洇痕）。
 RULE-25 **词库规范化**：景别/光位/招式和结构化字段值从下方词库选；运镜只写 camera_movement，转场只写 clip_transition，禁止塞进 prompt。
 RULE-26 **视频防崩由下游负责**：防崩句、风格前缀、negative prompt 由 Step02b/Step02a builder 注入；Step01 `prompt` 只保留静态画面事实。
-RULE-27 **禁多余字段**：严格 schema，schema 外字段一律丢弃。
+RULE-27 **禁多余字段**：用户提示「输出 JSON 骨架」是完整输出字段的唯一范本（含条件性的 v1 空间字段）；此处示例只示范分镜写法，不是完整字段表。
 RULE-28 **对话纯净**：narration_segment 只写人物对话原文，禁止叙述/心理活动/环境描写。
 ★ 「原文」= 文字逐字不得改写/增删，**不等于**「一条台词只能给一个镜头」——一条长台词按原文**连续切成多段、分给多个镜头**是**允许且必需**的（见 RULE-9b），切开后每段仍是原文。
 RULE-29 **钩子首帧 pre-state**：hook.ff_desc 必须是"未发生前"画面，不能从高潮中段起。
@@ -134,7 +134,7 @@ stage 枚举：pre / approach / climax / react / exit / after
    - 空镜连续不超过 2 镜
    - **时长预算**：按 RULE-8 目标 {{TARGET_MIN}}-{{TARGET_MAX}}s 反推——先估镜数 N，每镜均值 = {{TARGET_MID}}s ÷ N（如 N=15 → 均值 {{TARGET_EXAMPLE_MEAN}}s），再按 RULE-9 按镜头类型拉开（{{DUR_RANGES}}），禁止全镜同值。
 
-8. **写每镜字段**（严格按 schema 顺序）：scene → location → main_subject → prompt → ff_desc → lf_desc → motion_desc → keyframes → frame_layouts → narration_segment → subtitle → core_keywords → fx_effect → clip_transition → context_bridge → color_tone → time_of_day（必填 `"day"|"dusk"|"night"`，与局部灯光色 `color_tone` 解耦：深夜提灯笼写 `time_of_day="night"`、`color_tone="深夜冷蓝底色+灯笼暖金局部光"`，同场景无转场词禁 `night ↔ day/dusk` 跳变）→ audio_cue → plan_refs（RULE-31）→ variation_type。
+8. **组织每镜内容**（以下是写作顺序，完整字段按用户提示骨架）：scene → location → main_subject → prompt → ff_desc → lf_desc → motion_desc → keyframes → frame_layouts → narration_segment → subtitle → core_keywords → fx_effect → clip_transition → context_bridge → color_tone → time_of_day（必填 `"day"|"dusk"|"night"`，与局部灯光色 `color_tone` 解耦：深夜提灯笼写 `time_of_day="night"`、`color_tone="深夜冷蓝底色+灯笼暖金局部光"`，同场景无转场词禁 `night ↔ day/dusk` 跳变）→ audio_cue → plan_refs（RULE-31）→ variation_type。
 
 9. **kf 自检**：每写完一镜 kf 数组，自检 0.05 ≤ t_sec < duration_sec + stage 枚举 + desc 自完备。
 
@@ -182,8 +182,8 @@ stage 枚举：pre / approach / climax / react / exit / after
       "motion_desc": "前 2秒: 角色甲端坐开口 / 2-5秒: 角色甲质问语气加重, 头部缓慢右转 30 度。",
       "keyframes": [],
       "frame_layouts": {
-        "ff": [{"name": "角色甲", "on_screen": true, "position": "画中央", "pose": "端坐, 右手持长杖", "gaze_target": "画右远处", "props": ["长杖"], "support": {"id": "platform_demo_1", "kind": "回廊", "surface": "廊下石板"}, "states": ["盘坐", "衣衫整洁"]}],
-        "lf": [{"name": "角色甲", "on_screen": true, "position": "画中央", "pose": "端坐, 右手持长杖", "gaze_target": "画右远处", "props": ["长杖"], "support": {"id": "platform_demo_1", "kind": "回廊", "surface": "廊下石板"}, "states": ["盘坐"]}],
+        "ff": [{"name": "角色甲", "on_screen": true, "position": "画中央", "pose": "端坐, 右手持长杖", "gaze_target": "画右远处", "props": ["长杖"], "states": ["盘坐", "衣衫整洁"]}],
+        "lf": [{"name": "角色甲", "on_screen": true, "position": "画中央", "pose": "端坐, 右手持长杖", "gaze_target": "画右远处", "props": ["长杖"], "states": ["盘坐"]}],
         "kfs": []
       },
       "core_keywords": "角色甲, 质问, 廊下, 远处, 暖金",
