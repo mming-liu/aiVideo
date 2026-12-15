@@ -274,3 +274,37 @@ def test_scheduling_weights_each_root_once_and_prioritizes_speech():
     counts, executable = targets.repair_scheduling_weights(records)
     assert counts == {"shot_12": 1, "shot_3": 1}
     assert list(targets._pick_repair_targets(records, counts, 2, executable=executable)) == ["shot_3", "shot_12"]
+
+
+def test_speech_timing_updates_scope_and_fit():
+    from step01_script_gen.orchestrator import repair_apply as app
+    from step01_script_gen.orchestrator import repair_accept as accept
+
+    shot = make_shot(windows=[make_window(start=1.0, end=5.0)])
+    shot["duration"] = shot["duration_sec"]
+    shot["frame_layouts"] = {"ff": [], "lf": [], "kfs": []}
+    script = make_script(shot=shot)
+    tid = f"shot_{shot['index']}"
+    modes = {tid: "speech_timing"}
+    windows = deepcopy(shot["speech"]["windows"])
+    windows[0].update(start_sec=3.0, end_sec=8.0)
+    update = {"shot_id": str(shot["index"]), "updates": {"speech.windows": windows, "duration_sec": 8.5}}
+    rows, _, bad = app.prepare_narrow_replacements([update], script, {tid: shot}, modes, set(), {})
+    assert rows and not bad
+    result, n, bad = app._apply_shot_replacements(script, rows, narrow_modes=modes)
+    assert n == 1 and not bad
+    assert result["shots"][0]["duration"] == result["shots"][0]["duration_sec"] == 8.5
+    assert result["shots"][0]["speech"]["mouth_blocks"] == shot["speech"]["mouth_blocks"]
+    assert not rejects(gate_problems(result)[1])
+    for bad_field in ({"speech.mouth_blocks": []}, {"duration": 9.0},
+                      {"duration_sec": 100}, {"duration_sec": True}, {"prompt": "unrelated"}):
+        rows, _, bad = app.prepare_narrow_replacements(
+            [dict(update, updates=bad_field)], script, {tid: shot}, modes, set(), {})
+        assert not rows and bad
+    short = deepcopy(shot)
+    short["speech"]["windows"][0].update(start_sec=3.0, end_sec=3.5)
+    decision = accept.evaluate_per_shot_commit(script, make_script(shot=short), [tid],
+                                              collect_fn=lambda _: {"issues": []})
+    row = decision["per_shot"][tid]
+    assert row["reason"] == "speech_window_overflow_planned"
+    assert any(v["declared_sec"] > v["window_sec"] == 0.5 for v in row["speech_fit"])

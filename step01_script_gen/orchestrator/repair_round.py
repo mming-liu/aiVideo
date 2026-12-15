@@ -46,10 +46,14 @@ def _narrow_modes(script, picked, groups, det, model_keys, audit_by_shot, witnes
         hard = det.get(tid, ())
         audit_codes = {r["code"].removeprefix("model_audit_") for _, r in audit_by_shot.get(tid, ())
                        if r["severity"] in ("hard", "visual_risk", "blocking")}
-        if (len(hard) == 1 and tid not in audit_hard_targets
-                and next(iter(hard))[0] == _mra.UPDATE_POLICIES["time_of_day"].deterministic_root):
-            modes[tid] = "time_of_day"
-        elif typed and not hard and audit_codes and audit_codes <= _SUBJECT_AUDIT_CODES:
+        if len(hard) == 1 and tid not in audit_hard_targets:
+            root = next(iter(hard))[0]
+            mode = next((name for name, policy in _mra.UPDATE_POLICIES.items()
+                         if policy.deterministic_root == root), "")
+            if mode:
+                modes[tid] = mode
+                continue
+        if typed and not hard and audit_codes and audit_codes <= _SUBJECT_AUDIT_CODES:
             modes[tid] = "subject"
         elif (typed and hard and not model_keys.get(tid)
               and all(code == "world_lost_prop_reappeared" and (tid, fid, prop) in witnesses
@@ -133,6 +137,8 @@ def _transaction_feedback(decision, rejected, picked, groups):
         record = {"target": tid, "role": role, "code": code}
         if evidence:
             record["new_blocking_records"] = evidence
+        if row.get("speech_fit"):
+            record["speech_fit"] = row["speech_fit"]
         if group:
             record["group"] = group
         feedback.append(record)
@@ -140,13 +146,14 @@ def _transaction_feedback(decision, rejected, picked, groups):
 
 
 def _remember_feedback(state, previous, *, revision, source_revision, feedback, signatures,
-                       groups, scheduled, progressed, reason):
+                       groups, scheduled, progressed, reason, speech_timing_targets=()):
     """Store evidence independently of the single corrective slot for this revision."""
     failed = {row["target"] for row in feedback}
     exhausted = {**previous.get("exhausted", {}),
                  **{tid: signatures[tid] for tid in scheduled & failed}}
     eligible = {row["target"] for row in feedback
-                if row.get("new_blocking_records") or row["code"] == "pair_shape_invalid"}
+                if row.get("new_blocking_records") or row["code"] == "pair_shape_invalid"
+                or (row["target"] in speech_timing_targets and row.get("speech_fit"))}
     for group in groups:
         if group & eligible:
             eligible.update(group)
@@ -508,7 +515,8 @@ def _repair_shot_warnings(
                 shots_by_id, picked, narrow_modes=narrow_modes,
             )
             if literal := _mrp.build_literal_repair_source(
-                script, shots_by_id, time_targets | scheduled_corrections, novel_text,
+                script, shots_by_id, {tid for tid in time_targets if narrow_modes[tid] == "time_of_day"}
+                | scheduled_corrections, novel_text,
             ):
                 input_turn += literal
                 fallback_prompt += literal
@@ -532,6 +540,16 @@ def _repair_shot_warnings(
             guard = ("\n\n占嘴事实、台词正文、说话人和已登记的 mouth_blocks 只读。"
                      "用原有 updates 修改 speech.windows，保留 voice_ref 和 text_span；"
                      "只能把开口移到同镜可执行的非占嘴区间，不能改成旁白或删占嘴声明。")
+            from step01_script_gen.timecode import active_shot_cap
+            targets = {tid for tid in picked if any(k[0] == "speech_mouth_conflict" for k in det.get(tid, ()))}
+            facts = _mrp.speech_timing_context(script, targets)
+            if facts:
+                guard += ("\n发声估时与当前可用空档（秒，只读）："
+                          + json.dumps(facts, ensure_ascii=False, separators=(",", ":")))
+            if "speech_timing" in narrow_modes.values():
+                guard += (f"\n仅 speech_timing：现有连续空档短于 declared_sec 时，可同步延长 duration_sec"
+                          f"（单镜上限 {active_shot_cap():.2f}s），并把窗口移到足够的空档。"
+                          "延长本身不能代替平移窗口；禁止改动其他字段。")
             input_turn += guard
             fallback_prompt += guard
         if source_records and (sources := summarize_world_state_sources(script, source_records)):
@@ -552,8 +570,8 @@ def _repair_shot_warnings(
         except Exception:
             schema_obj = None
 
-        repair_cap = _mtg._repair_max_output_tokens()
         channel_provider, channel_model = _mtg.resolve_repair_channel()
+        repair_cap = _mtg._repair_max_output_tokens(channel_provider)
         eff_model = channel_model or model
 
         try:
@@ -772,6 +790,7 @@ def _repair_shot_warnings(
                 revision=compute_script_revision(decision["script"]), source_revision=cur_rev,
                 feedback=feedback, signatures=signatures, groups=repair_groups,
                 scheduled=scheduled_corrections, progressed=decision["accepted"], reason=decision["reason"],
+                speech_timing_targets={tid for tid, mode in narrow_modes.items() if mode == "speech_timing"},
             )
         if repair_diag is not None:
             repair_diag.append({

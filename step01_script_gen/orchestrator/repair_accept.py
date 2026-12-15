@@ -978,8 +978,12 @@ def _planned_fit_by_target(script: dict) -> dict:
         key = (problem["path"], ref)
         shortfall = problem["declared_sec"] - problem["window_sec"]
         for tid in (carriers.get(ref, ()) if index is None else (_target_id_of(index),)):
-            old = by_target.setdefault(tid, {}).get(key, 0.0)
-            by_target[tid][key] = max(old, shortfall)
+            rows = by_target.setdefault(tid, {})
+            old_gap, _ = rows.get(key, (0.0, None))
+            if shortfall > old_gap:
+                rows[key] = (shortfall, {
+                    k: problem[k] for k in ("path", "voice_ref", "declared_sec", "window_sec")
+                })
     return by_target
 
 
@@ -1094,14 +1098,13 @@ def evaluate_per_shot_commit(
 
     def speech_unfit(tid, fit):
         if tid not in timing or not fit.get(tid):
-            return False
+            return []
         fixed_duration_block = any(
             key[0] == "speech_duration_over_shot_duration"
             for key in b_by_tid.get(tid, set()) - a_by_tid.get(tid, set())
         )
-        return fixed_duration_block or any(
-            gap > b_fit.get(tid, {}).get(key, 0) + 1e-6 for key, gap in fit[tid].items()
-        )
+        return [evidence for key, (gap, evidence) in sorted(fit[tid].items())
+                if fixed_duration_block or gap > b_fit.get(tid, {}).get(key, (0, None))[0] + 1e-6]
 
     # A linked write target must contribute a real, valid edit. An echoed
     # original or a timecode-only change cannot complete the transaction.
@@ -1121,12 +1124,15 @@ def evaluate_per_shot_commit(
         bt = b_by_tid.get(tid, set())
         at = a_by_tid.get(tid, set())
         nt = at - bt
-        if tid in incomplete or speech_unfit(tid, a_fit):
+        fit_evidence = speech_unfit(tid, a_fit)
+        if tid in incomplete or fit_evidence:
             failed.append(tid)
             per_shot[tid] = {
                 "before": len(bt), "after": len(at), "new": len(nt), "status": "reverted",
                 "reason": "repair_group_incomplete" if tid in incomplete else "speech_window_overflow_planned",
             }
+            if fit_evidence:
+                per_shot[tid]["speech_fit"] = fit_evidence
         elif nt:
             failed.append(tid)
             per_shot[tid] = {
@@ -1184,7 +1190,8 @@ def evaluate_per_shot_commit(
         while surviving:
             if failed and timing.intersection(surviving):
                 fit = _planned_fit_by_target(cand_script)
-                failing = {tid for tid in surviving if speech_unfit(tid, fit)}
+                failures = {tid: rows for tid in surviving if (rows := speech_unfit(tid, fit))}
+                failing = set(failures)
                 if failing:
                     rollback = {mem for tid in failing for mem in units.get(tid, {tid})}
                     for tid in list(surviving):
@@ -1192,6 +1199,8 @@ def evaluate_per_shot_commit(
                             surviving.remove(tid)
                             failed.append(tid)
                             per_shot[tid].update(status="reverted", reason="speech_window_overflow_planned")
+                            if tid in failures:
+                                per_shot[tid]["speech_fit"] = failures[tid]
                     cand_script = restore_failed(cand_script, rollback)
                     recheck_state = _norm_state(collect_fn(cand_script))
                     recheck_keys = _blocking_record_keys(

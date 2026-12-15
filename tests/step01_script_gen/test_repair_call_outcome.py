@@ -132,15 +132,15 @@ def test_applied_patch_records_no_unusable(monkeypatch):
 # ---------------------------------------------------------------------------
 # 上限与余量口径
 # ---------------------------------------------------------------------------
-def test_repair_cap_defaults_to_none_and_env_only_narrows(monkeypatch):
+def test_repair_cap_defaults_to_16k_and_accepts_valid_override(monkeypatch):
     """默认**不传**上限（跟随通道全局值）；`REPAIR_MAX_OUTPUT_TOKENS` 只作显式收窄."""
     monkeypatch.delenv("REPAIR_MAX_OUTPUT_TOKENS", raising=False)
     _h = _Harness(monkeypatch, audit_issues=[_group_issue()],
                   indexes=(4, 5, 7, 8, 9), warnings_fn=_warnings_fn()).run()
     assert _h.reqs, "没有发出修复请求"
-    assert _h.reqs[-1].max_tokens is None, _h.reqs[-1].max_tokens
+    assert _h.reqs[-1].max_tokens == 16384, _h.reqs[-1].max_tokens
     _ok = [r for r in _h.diag if r.get("kind") == "call_ok"]
-    assert _ok and _ok[-1]["max_tokens"] is None, _ok
+    assert _ok and _ok[-1]["max_tokens"] == 16384, _ok
 
     monkeypatch.setenv("REPAIR_MAX_OUTPUT_TOKENS", "20000")
     _h2 = _Harness(monkeypatch, audit_issues=[_group_issue()],
@@ -205,19 +205,20 @@ def test_repair_cap_rejects_non_positive_and_widening_values(monkeypatch):
     _log = _Log()
     monkeypatch.setattr(m, "_logger", _log)
 
+    default = min(m._channel_text_max_tokens() or 16384, 16384)
     monkeypatch.setenv("REPAIR_MAX_OUTPUT_TOKENS", "0")
-    assert m._repair_max_output_tokens() is None, "0 不是合法上限"
+    assert m._repair_max_output_tokens() == default, "0 不是合法上限"
     monkeypatch.setenv("REPAIR_MAX_OUTPUT_TOKENS", "-5")
-    assert m._repair_max_output_tokens() is None, "负数不是合法上限"
+    assert m._repair_max_output_tokens() == default, "负数不是合法上限"
     monkeypatch.setenv("REPAIR_MAX_OUTPUT_TOKENS", "abc")
-    assert m._repair_max_output_tokens() is None, "非整数不是合法上限"
+    assert m._repair_max_output_tokens() == default, "非整数不是合法上限"
     assert len(_log.lines) == 3, _log.lines
 
     _chan = m._channel_text_max_tokens()
     monkeypatch.setenv("REPAIR_MAX_OUTPUT_TOKENS", str((_chan or 1000) + 1000))
-    assert m._repair_max_output_tokens() is None, (
+    assert m._repair_max_output_tokens() == default, (
         "高于通道项目上限（%s）的值会放宽上限，必须拒绝" % _chan)
-    assert any("只用于收窄" in l for l in _log.lines), _log.lines
+    assert any("忽略非法" in l for l in _log.lines), _log.lines
 
     _narrow = max(1, (_chan or 1000) - 1000)
     monkeypatch.setenv("REPAIR_MAX_OUTPUT_TOKENS", str(_narrow))

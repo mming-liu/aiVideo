@@ -29,7 +29,8 @@ _FRAME_COUPLING_REDLINE = (
 _CUT_AND_TIMING_REDLINE = (
     "相邻切点与状态账本只作证据，不赋予写权。只改解决本轮问题所需的字段，"
     "保持原有动作先后、状态与转移时点；不得把后镜才发生的变化提前。\n"
-    "修复发声时长时同时检查镜长和原台词所占发声窗口，不以延长镜头代替调整窗口。\n"
+    "修复发声时长时同时检查镜长和原台词所占发声窗口，不以延长镜头代替调整窗口；"
+    "仅 speech_timing 目标若现有空档不足，可按该镜只读估时和上限同步延长。\n"
 )
 
 
@@ -256,6 +257,11 @@ def build_narrow_guidance(modes, witnesses):
            "只有必要时才写 time_of_day、ff_desc 或 motion_desc，并同时核对前后切点；不能把跳变挪给下一镜。"
            "上面四项之外全部只读，包括 prompt、四张逐帧表、道具登记、音频、时长和时间轴。\n"
            if "time_of_day" in modes.values() else "")
+        + ("- speech_timing：只返回 shot_id 与 updates，不返回整镜或 duration 别名。"
+           '格式：{"shot_id":"<镜号>","updates":{"speech.windows":[<原窗口记录，只改 start_sec/end_sec>],'
+           '"duration_sec":<必要时的新时长>}}。'
+           "数组保留原有全部窗口和顺序；原台词、发声绑定、口型与占嘴事实一律只读。\n"
+           if "speech_timing" in modes.values() else "")
         + ("- prop：只决定哪几个旧实例槽位确属另一件实体，例如 "
            '{"shot_id":"2","prop_split":{"old_id":"p_old","frames":["ff","kf0"],'
            '"new_prop":{"id":"p_new","name":"布包"}}}。'
@@ -420,3 +426,49 @@ def build_local_contract_turns(shots_by_id, picked, _feedback, evidence) -> tupl
         "event 必须引用本镜已有画面动作。例如（本镜动作已写明「甲跨出平台，离开平台。」）："
         + _json.dumps(_LOCAL_EXIT_EXAMPLE, ensure_ascii=False, separators=(",", ":")),
     )
+
+
+def speech_timing_context(script, targets):
+    """Read-only timing facts from the original voice binding, even before it fits."""
+    from shared.speech_execution import gate_problems
+    from step01_script_gen.repair_fields import _target_id_of
+    from step01_script_gen.timecode import _estimate_duration
+
+    execution, problems = gate_problems(script, plan=script.get("chapter_outline"))
+    conflicts = {(str(p.get("shot_index")), p.get("voice_ref")) for p in problems
+                 if p.get("code") == "speech_mouth_conflict"}
+    voices = execution.get("voices", {})
+    output = {}
+    for idx, entry in execution.get("shots", {}).items():
+        tid = _target_id_of(idx)
+        if tid not in targets:
+            continue
+        shot = _mtg._shot_by_target_id(script, tid)
+        limit = float(shot.get("duration_sec") or shot.get("duration") or 0)
+        windows = entry.get("windows") or []
+        for window in windows:
+            ref = window["voice_ref"]
+            if (str(idx), ref) not in conflicts:
+                continue
+            voice = voices.get(ref) or {}
+            start, end = window["text_span"]
+            piece = (voice.get("text") or "")[start:end]
+            if not piece or limit <= 0:
+                continue
+            actor = window.get("speaker") or voice.get("speaker")
+            occupied = [b for b in entry.get("mouth_blocks") or () if b["actor"] == actor]
+            occupied += [w for w in windows if w is not window]
+            cursor, gaps = 0.0, []
+            for b in sorted(occupied, key=lambda row: row["start_sec"]):
+                a, z = min(limit, b["start_sec"]), min(limit, b["end_sec"])
+                if a > cursor:
+                    gaps.append([round(cursor, 3), round(a, 3)])
+                cursor = max(cursor, z)
+            if cursor < limit:
+                gaps.append([round(cursor, 3), round(limit, 3)])
+            output.setdefault(tid, []).append({
+                "voice_ref": ref, "text_span": [start, end], "declared_sec": round(_estimate_duration(piece), 3),
+                "window_sec": round(window["end_sec"] - window["start_sec"], 3),
+                "duration_sec": limit, "available_gaps": gaps,
+            })
+    return output

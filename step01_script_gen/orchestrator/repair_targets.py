@@ -404,68 +404,34 @@ def _record_repair_unusable(repair_diag: list | None, repair_round: int, *,
     repair_diag.append(_rec)
 
 
-def _repair_max_output_tokens() -> int | None:
-    """修复轮的输出上限：**默认为 `None`** = 跟随所在文本通道的全局上限（不额外收窄）.
+_DEFAULT_WP8_MAX_OUTPUT_TOKENS = 16_384
 
-    v6.133（用户 2026-09-25，实跑 BLOCK 根因）：这里原来硬编码 `16000`，注释理由是
-    "agent_plan 的全局上限是 32768，16k 不触顶，留了 2 倍余量"——该假设在**文本通道切到
-    原生 DeepSeek 后不再成立**，而 `.env.content` 对修复轮的推荐值本来就是 **50000**：
 
-      - `DEEPSEEK_MAX_TOKENS=50000`，其注释写明"推荐分镜生成场景：40000-50000；
-        钩子：8000；**修复轮：50000**"；
-      - 且 `max_output_tokens` **包含思维链 token**（provider 注释与审计路径实测同证）。
-
-    ⚠️ **适用范围**（2026-09-26 复核）：只有 **DeepSeek**（`req.max_tokens or
-    config.DEEPSEEK_MAX_TOKENS`）与 **AgentPlan**（`AGENT_PLAN_TEXT_MAX_TOKENS`）
-    这两条通道有项目级回退，默认 `None` 才等于"跟随通道全局值"；**DashScope / Agnes
-    把 `req.max_tokens` 原样透传**，`None` 不会回退到任何项目上限（交给服务端默认）。
-    文本通道切到这两条时，下面这段的前提不成立。
-
-    实测（2026-09-25，`.tmp/repair_truncation_probe.py`，真实修复路径两次调用）：
-    同一请求同一 16000 上限，**一次截断**（`incomplete_details.reason=max_output_tokens`，
-    整份 JSON 丢弃 → 稿件零变化 → 提交层报"零改善"→ BLOCK）、**一次成功**，
-    成功那次 `output_tokens=8172`（其中思维链 3695；**余量按 `output_tokens` 算**：
-    16000−8172≈7.8k，不能再减一次 `reasoning_tokens`）；把上限放到
-    32768 后两次都成功（`output 7553 / reasoning 2380`）。⇒ 16k 只是"典型调用的 2 倍"，
-    思维链一长就踩线；这跟同一天审计路径 17:33 的截断是**同一个根因**（当时 16000 → 32000）。
-
-    保留 `REPAIR_MAX_OUTPUT_TOKENS` 作为**显式收窄**的手段（设了才生效，值非法则 WARN 后
-    回退为不传——宁可放宽也不要因为一个手误把上限变小）。
-    """
-    _v = os.getenv("REPAIR_MAX_OUTPUT_TOKENS", "").strip()
-    if not _v:
-        return None
+def _repair_max_output_tokens(provider=None) -> int:
+    """Bound a WP8 response without changing generation or audit budgets."""
+    channel_cap = _channel_text_max_tokens(provider) if provider else _channel_text_max_tokens()
+    default = min(_DEFAULT_WP8_MAX_OUTPUT_TOKENS, channel_cap) if channel_cap else _DEFAULT_WP8_MAX_OUTPUT_TOKENS
+    value = os.getenv("REPAIR_MAX_OUTPUT_TOKENS", "").strip()
+    if not value:
+        return default
     try:
-        _n = int(_v)
+        requested = int(value)
     except ValueError:
-        _mrt._logger.warn(f"[WARN] REPAIR_MAX_OUTPUT_TOKENS={_v!r} 不是整数，本轮不设上限"
-                     f"（跟随文本通道全局值）")
-        return None
-    # v6.133（2026-09-26 用户复核）：本变量**只用于收窄**——`0`/负数不是合法上限，
-    # 高于当前通道项目上限的值会**放宽**上限（与说明矛盾）。两者都不接受：
-    # 记 WARN 后当作"未设置"，跟随通道全局值（宁可放宽也不因手误把上限变小，
-    # 更不能因为一个手误把契约说反）。
-    if _n <= 0:
-        _mrt._logger.warn(f"[WARN] REPAIR_MAX_OUTPUT_TOKENS={_v!r} 不是正数，本轮不设上限"
-                     f"（跟随文本通道全局值）")
-        return None
-    _chan_cap = _channel_text_max_tokens()
-    if _chan_cap and _n > _chan_cap:
-        _mrt._logger.warn(f"[WARN] REPAIR_MAX_OUTPUT_TOKENS={_n} 高于当前文本通道"
-                     f"（{_mfa._active_text_provider() or '未知'}）的项目上限 {_chan_cap}——"
-                     f"该变量只用于收窄，本轮忽略它（跟随通道全局值 {_chan_cap}）")
-        return None
-    return _n
+        requested = 0
+    if requested <= 0 or (channel_cap and requested > channel_cap):
+        _mrt._logger.warn(f"[WARN] 忽略非法 REPAIR_MAX_OUTPUT_TOKENS={value!r}，使用修复默认上限 {default}")
+        return default
+    return requested
 
 
-def _channel_text_max_tokens() -> int | None:
+def _channel_text_max_tokens(provider=None) -> int | None:
     """当前文本通道的**项目级**输出上限；该通道没有项目级上限时返回 `None`.
 
     DeepSeek / AgentPlan 在 provider 里做 `req.max_tokens or config.X` 回退；
     DashScope / Agnes 把 `req.max_tokens` 原样透传（没有项目级上限）——
     对它们而言"收窄"没有可比较的基准，`REPAIR_MAX_OUTPUT_TOKENS` 原样生效。
     """
-    _p = (_mfa._active_text_provider() or "").strip().lower()
+    _p = (provider or _mfa._active_text_provider() or "").strip().lower()
     try:
         from _text_gen.config import config as _tcfg
     except Exception:

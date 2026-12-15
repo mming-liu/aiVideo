@@ -24,15 +24,17 @@ from tests.step01_script_gen._repair_test_helpers import (  # noqa: F401
 )
 
 
-def test_repair_cap_defaults_to_the_channels_global_not_a_hardcoded_16k(monkeypatch):
+def test_repair_cap_defaults_to_16k_and_respects_lower_channel_cap(monkeypatch):
     import step01_script_gen.main as m
 
     monkeypatch.delenv("REPAIR_MAX_OUTPUT_TOKENS", raising=False)
-    assert m._repair_max_output_tokens() is None
+    assert m._repair_max_output_tokens() == 16384
     monkeypatch.setenv("REPAIR_MAX_OUTPUT_TOKENS", "16000")
     assert m._repair_max_output_tokens() == 16000
     monkeypatch.setenv("REPAIR_MAX_OUTPUT_TOKENS", "abc")
-    assert m._repair_max_output_tokens() is None
+    assert m._repair_max_output_tokens() == 16384
+    monkeypatch.setattr(m, "_channel_text_max_tokens", lambda: 8192)
+    assert m._repair_max_output_tokens() == 8192
 
 
 def test_validate_repair_targets_checks_shot_and_path():

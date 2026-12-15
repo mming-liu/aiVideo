@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import copy
 import json as _json
+import math
 import re
 from dataclasses import dataclass
 from typing import Callable
@@ -238,6 +239,18 @@ def _check_time_of_day_updates(_shot, updates):
             raise ValueError("time_of_day must be day, dusk or night")
 
 
+def _check_speech_timing_updates(_shot, updates):
+    if not isinstance(updates, dict) or not updates or updates.keys() - {"speech.windows", "duration_sec"}:
+        raise ValueError("speech timing accepts only speech.windows and duration_sec")
+    if "speech.windows" in updates and not isinstance(updates["speech.windows"], list):
+        raise ValueError("speech.windows must be an array")
+    if "duration_sec" in updates:
+        from step01_script_gen.timecode import active_shot_cap
+        value = updates["duration_sec"]
+        if type(value) not in (int, float) or not 0 < value <= active_shot_cap() or not math.isfinite(value):
+            raise ValueError("duration_sec must be positive and within the active shot cap")
+
+
 # Narrow updates use one envelope and compiler. Rules only define the writable
 # paths and value shape; root prop additions still use their atomic transaction.
 @dataclass(frozen=True)
@@ -251,6 +264,8 @@ class UpdatePolicy:
 
 
 UPDATE_POLICIES = {
+    "speech_timing": UpdatePolicy(_check_speech_timing_updates, (),
+                                  deterministic_root="speech_mouth_conflict", preserve_untouched=True),
     "subject": UpdatePolicy(_check_subject_updates, ("ff_desc", "lf_desc", "prompt"),
                             layouts=("frame_layouts.ff", "frame_layouts.lf")),
     "time_of_day": UpdatePolicy(_check_time_of_day_updates,
@@ -287,6 +302,11 @@ def prepare_narrow_replacements(replacements, script, shots, modes, witnesses, s
         except ValueError as exc:
             rejected.append({"id": tid, "reason": str(exc)})
     return compiled, additions, rejected
+
+
+def _was_duration_updated(before, after, tid, positions):
+    pos = positions[tid]
+    return before["shots"][pos].get("duration_sec") != after["shots"][pos].get("duration_sec")
 
 
 def _apply_shot_replacements(
@@ -377,15 +397,22 @@ def _apply_shot_replacements(
 
         policy = UPDATE_POLICIES.get((narrow_modes or {}).get(tid))
         if policy and policy.preserve_untouched:
-            # The ordinary validator also normalizes duration fields. Keep that
-            # validation, but don't write its normalization on a time-only job.
-            validated = {**orig, **{key: validated[key] for key in item["updates"]}}
+            # Copy only authorized paths; duration is a program-derived alias.
+            narrow = copy.deepcopy(orig)
+            _apply_updates_dict(narrow, item["updates"])
+            if "duration_sec" in item["updates"]:
+                narrow["duration_sec"] = narrow["duration"] = validated["duration_sec"]
+            validated = narrow
         if is_hook:
             merged["hook"] = validated
         else:
             shots[pos_by_tid[tid]] = validated
         applied += 1
 
+    if any((narrow_modes or {}).get(tid) == "speech_timing"
+           and _was_duration_updated(script, merged, tid, pos_by_tid)
+           for tid in pos_by_tid):
+        _mrt.write_timeline_from_durations(merged)
     struct_err = validate_script_invariants(script, merged)
     if struct_err:
         return copy.deepcopy(script), 0, [{"id": "script", "reason": struct_err}]
