@@ -304,11 +304,6 @@ def prepare_narrow_replacements(replacements, script, shots, modes, witnesses, s
     return compiled, additions, rejected
 
 
-def _was_duration_updated(before, after, tid, positions):
-    pos = positions[tid]
-    return before["shots"][pos].get("duration_sec") != after["shots"][pos].get("duration_sec")
-
-
 def _apply_shot_replacements(
     script: dict,
     replacements: list,
@@ -409,10 +404,6 @@ def _apply_shot_replacements(
             shots[pos_by_tid[tid]] = validated
         applied += 1
 
-    if any((narrow_modes or {}).get(tid) == "speech_timing"
-           and _was_duration_updated(script, merged, tid, pos_by_tid)
-           for tid in pos_by_tid):
-        _mrt.write_timeline_from_durations(merged)
     struct_err = validate_script_invariants(script, merged)
     if struct_err:
         return copy.deepcopy(script), 0, [{"id": "script", "reason": struct_err}]

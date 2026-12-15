@@ -745,6 +745,13 @@ def _repair_shot_warnings(
                 _apply_repair_deterministic_syncs(
                     merged, changed_tids=sync_tids, frozen_untargeted=frozen, bank=bank,
                 )
+            elif any(
+                narrow_modes.get(tid) == "speech_timing"
+                and _mtg._shot_by_target_id(merged, tid).get("duration_sec") != shots_by_id[tid].get("duration_sec")
+                for tid in applied_tids
+            ):
+                # Rebuild derived timecodes only after identifying the actual writes.
+                _mrt.write_timeline_from_durations(merged)
         elif rep_rejected or not local_contract.allows(before_round, merged):
             _mtg._record_repair_unusable(repair_diag, rnd, reason="local_contract_scope")
             break

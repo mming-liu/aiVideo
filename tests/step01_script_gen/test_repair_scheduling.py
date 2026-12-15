@@ -308,3 +308,45 @@ def test_speech_timing_updates_scope_and_fit():
     row = decision["per_shot"][tid]
     assert row["reason"] == "speech_window_overflow_planned"
     assert any(v["declared_sec"] > v["window_sec"] == 0.5 for v in row["speech_fit"])
+
+
+def test_speech_duration_shift_does_not_mark_unreturned_shots_as_applied(monkeypatch):
+    from step01_script_gen.timecode import timeline_consistency_errors, write_timeline_from_durations
+
+    first = make_shot(duration=6.0, windows=[make_window(start=1.0, end=5.0)])
+    first["frame_layouts"] = {"ff": [], "lf": [], "kfs": []}
+    doc = make_script(shot=first)
+    doc["shots"].extend(_shot(i, bad_tag="[BAD_A]") for i in (6, 7, 8))
+    write_timeline_from_durations(doc)
+
+    def collect(candidate, *_):
+        state = _collect_by_tags(candidate)
+        if rejects(gate_problems(candidate)[1]):
+            state["issues"].append(Issue("speech_mouth_conflict", "hard", "Mouth action overlaps dialogue",
+                                         shot_id=5, field_path="speech.windows").to_dict())
+        return state
+
+    windows = deepcopy(first["speech"]["windows"])
+    windows[0].update(start_sec=3.0, end_sec=8.0)
+    reply = {"shot_replacements": [{"shot_id": "5", "updates": {
+        "speech.windows": windows, "duration_sec": 8.5,
+    }}]}
+    monkeypatch.setattr(rr._msc, "_collect_repair_warnings", collect)
+    monkeypatch.setattr(rr._mrt, "create_service", lambda *_: SimpleNamespace(
+        generate=lambda _: SimpleNamespace(success=True, text=json.dumps(reply), usage={}),
+    ))
+    effect, diag = {}, []
+    out = rr._repair_shot_warnings(doc, "", max_rounds=1, effect_state=effect, repair_diag=diag)
+    schedule = next(row for row in diag if row["kind"] == "repair_schedule")
+    assert schedule["picked"] == ["shot_5", "shot_6", "shot_7", "shot_8"]
+    decision = next(row for row in diag if row["kind"] == "per_shot_commit")
+    assert set(decision["per_shot"]) == {"shot_5"}
+    assert decision["accepted_targets"] == ["shot_5"]
+    assert not effect["failed_attempts"]
+    for before, after in zip(doc["shots"][1:], out["shots"][1:]):
+        assert after["timecode"] == {key: value + 2.5 for key, value in before["timecode"].items()}
+        assert {k: v for k, v in after.items() if k != "timecode"} == {
+            k: v for k, v in before.items() if k != "timecode"
+        }
+    assert out["total_duration"] == doc["total_duration"] + 2.5
+    assert not timeline_consistency_errors(out)
