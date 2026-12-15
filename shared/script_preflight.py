@@ -347,6 +347,8 @@ _CROSS_FIELD_EXEMPT_PAIRS = frozenset({
     frozenset(("ff_desc", "lf_desc")),
     frozenset(("prompt", "ff_desc")),
     frozenset(("prompt", "lf_desc")),
+    frozenset(("ff_desc", "motion_desc")),
+    frozenset(("lf_desc", "motion_desc")),
 })
 
 

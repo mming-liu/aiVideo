@@ -187,6 +187,42 @@ def _cleanup_stale_media_after_commit(status, *, preserve_shots=(),
     )
 
 
+def _apply_extracted_characters_to_bank(
+    chars: list[dict],
+    character_bank,
+    chapter_num: int,
+    *,
+    prior_dead_characters: set[str] | frozenset[str] = frozenset(),
+    logger=None,
+) -> list[dict]:
+    """将预提取角色写入角色库，跳过前章已故且已在库角色的常服覆写."""
+    dead_set = {str(name or "").strip() for name in (prior_dead_characters or ()) if str(name or "").strip()}
+    for c in chars:
+        ident = str(c.get("identifier") or "").strip()
+        if not ident:
+            continue
+        if ident in dead_set and character_bank.get_character(ident) is not None:
+            if logger is not None:
+                logger.warn(
+                    f"[WARN] 角色「{ident}」在前章已故（alive=false）且已存在于角色库，"
+                    "跳过本章常服覆写与新注册，保留既有常服基线"
+                )
+            continue
+        if c.get("is_new", True):
+            character_bank.register_character(
+                ident,
+                c.get("static_features", ""),
+                c.get("dynamic_features", ""),
+                chapter_num,
+            )
+        elif c.get("dynamic_features"):
+            character_bank.update_dynamic_features(
+                ident, c.get("dynamic_features", ""),
+            )
+            character_bank.update_character_chapter(ident, chapter_num)
+    return chars
+
+
 def main() -> int:
     """主流程：读取章节 → 生成脚本 → 生成钩子 → 验证 → 后处理 → 保存.
 
@@ -320,30 +356,13 @@ def main() -> int:
             if chars is None:
                 _mrt._logger.warn("[WARN] 角色预提取未产出（不写库；既有角色库原样保留）")
             else:
-                pre_extracted_chars = chars
-                prior_dead_chars = set(pre_results.get("prior_dead_characters") or ())
-                for c in chars:
-                    ident = c.get("identifier", "")
-                    if not ident:
-                        continue
-                    if ident in prior_dead_chars and character_bank.get_character(ident) is not None:
-                        _mrt._logger.warn(
-                            f"[WARN] 角色「{ident}」在前章已故（alive=false）且已存在于角色库，"
-                            "跳过本章常服覆写与新注册，保留既有常服基线"
-                        )
-                        continue
-                    if c.get("is_new", True):
-                        character_bank.register_character(
-                            ident,
-                            c.get("static_features", ""),
-                            c.get("dynamic_features", ""),
-                            _mrt.NOVEL_CHAPTER,
-                        )
-                    elif c.get("dynamic_features"):
-                        character_bank.update_dynamic_features(
-                            ident, c.get("dynamic_features", ""),
-                        )
-                        character_bank.update_character_chapter(ident, _mrt.NOVEL_CHAPTER)
+                pre_extracted_chars = _apply_extracted_characters_to_bank(
+                    chars,
+                    character_bank,
+                    _mrt.NOVEL_CHAPTER,
+                    prior_dead_characters=set(pre_results.get("prior_dead_characters") or ()),
+                    logger=_mrt._logger,
+                )
                 # 来源=**这一轮确实发生**的调用（从台账取，复核之七）：条目上记
                 # `last_call_ids`（最近若干次）+ `last_source`，不编造模型调用；
                 # 写盘**成功**才说"已保存"（旧写法无条件报成功）。

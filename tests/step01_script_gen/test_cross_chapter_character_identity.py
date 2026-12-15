@@ -2,8 +2,11 @@
 import json
 from types import SimpleNamespace
 
+from shared import script_preflight
 from shared.character_bank import CharacterBank
-from step01_script_gen import character_extractor, concurrent_extract, lightweight_plan
+from step01_script_gen import character_extractor, concurrent_extract, lightweight_plan, main as step01_main
+from step01_script_gen.orchestrator import repair_round
+from step01_script_gen.validation_parts.props_weapons import _check_weapon_holder
 
 
 def test_extract_characters_annotates_deceased_and_dynamic_features(monkeypatch, tmp_path):
@@ -41,40 +44,34 @@ def test_extract_characters_annotates_deceased_and_dynamic_features(monkeypatch,
 def test_deceased_character_dynamic_features_not_overwritten_on_writeback(tmp_path):
     bank = CharacterBank(str(tmp_path / "characters_bank.json"))
     bank.register_character("角色甲", "方脸，剑眉", "素白长袍，束发玉冠", chapter_num=1)
-    prior_dead = {"角色甲"}
 
     extracted = [
         {
-            "identifier": "角色甲",
+            "identifier": " 角色甲 ",
             "static_features": "方脸，剑眉",
             "dynamic_features": "破旧短褐，草绳系腰",
             "is_new": False,
         },
         {
-            "identifier": "卖鱼乞丐",
+            "identifier": "临街茶摊伙计",
             "static_features": "方脸，剑眉",
             "dynamic_features": "破旧短褐，草绳系腰",
             "is_new": True,
         },
     ]
 
-    for c in extracted:
-        ident = c.get("identifier", "")
-        if not ident:
-            continue
-        if ident in prior_dead and bank.get_character(ident) is not None:
-            continue
-        if c.get("is_new", True):
-            bank.register_character(ident, c.get("static_features", ""), c.get("dynamic_features", ""), 2)
-        elif c.get("dynamic_features"):
-            bank.update_dynamic_features(ident, c.get("dynamic_features", ""))
-            bank.update_character_chapter(ident, 2)
+    step01_main._apply_extracted_characters_to_bank(
+        extracted,
+        bank,
+        2,
+        prior_dead_characters={"角色甲"},
+    )
 
     orig = bank.get_character("角色甲")
     assert orig is not None
     assert orig["dynamic_features"] == "素白长袍，束发玉冠"
     assert orig["last_chapter"] == 1
-    assert bank.get_character("卖鱼乞丐") is not None
+    assert bank.get_character("临街茶摊伙计") is not None
 
 
 def test_concurrent_extract_passes_prior_handoff_and_exposes_prior_dead(monkeypatch, tmp_path):
@@ -123,3 +120,53 @@ def test_prompts_forbid_bare_generic_placeholders_and_merging_deceased():
     outline_prompt = lightweight_plan.LIGHTWEIGHT_PROMPT
     assert "无区分度的裸泛指代称" in outline_prompt
     assert "带限定词、不用裸泛指代称" in outline_prompt
+
+
+def test_weapon_holder_allows_put_down_and_rested_anchors_but_catches_floating():
+    ok_shot = {
+        "index": 1,
+        "ff_desc": "人物右手菜刀已放下，神色平淡",
+        "lf_desc": "菜刀已搁在画中桌案上，人物双手垂落",
+        "keyframes": [{"desc": "菜刀平放在木案上"}],
+        "frame_layouts": {"ff": [], "lf": [], "kfs": [[]]},
+    }
+    res_ok = _check_weapon_holder([ok_shot])
+    assert res_ok["issues"] == []
+
+    bad_shot = {
+        "index": 2,
+        "ff_desc": "一把菜刀悬在半空，寒光闪烁",
+        "lf_desc": "",
+        "keyframes": [],
+        "frame_layouts": {"ff": [], "lf": [], "kfs": []},
+    }
+    res_bad = _check_weapon_holder([bad_shot])
+    assert len(res_bad["issues"]) == 1
+
+
+def test_duplicate_cross_field_exempts_ff_lf_with_motion_desc_but_catches_prompt_motion():
+    shared_block = "人物双手停在胸前，嘴唇合拢，目光缓缓转向画左的木门边"
+    ok = script_preflight._duplicate_cross_field({
+        "prompt": "店内全景，两人对坐交谈。",
+        "ff_desc": shared_block,
+        "lf_desc": shared_block,
+        "motion_desc": f"前4秒：两人对坐；4-8秒：{shared_block}",
+    })
+    assert ok == []
+
+    bad = script_preflight._duplicate_cross_field({
+        "prompt": f"店内全景，{shared_block}",
+        "ff_desc": "",
+        "lf_desc": "",
+        "motion_desc": f"前4秒：{shared_block}",
+    })
+    assert len(bad) == 1 and bad[0][0] == "prompt↔motion_desc"
+
+
+def test_transaction_feedback_distinguishes_no_change_from_replacement_missing():
+    decision = {"accepted_targets": [], "per_shot": {}}
+    fb = repair_round._transaction_feedback(
+        decision, [], {"shot_15", "shot_16"}, [], unchanged_targets={"shot_15"},
+    )
+    by_target = {row["target"]: row["code"] for row in fb}
+    assert by_target == {"shot_15": "no_change", "shot_16": "replacement_missing"}

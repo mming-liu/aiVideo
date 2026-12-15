@@ -104,15 +104,17 @@ def _replacement_feedback(rejected, picked):
                "code": "pair_shape_invalid" if shape else "rejected_by_validation", "detail": detail}
 
 
-def _transaction_feedback(decision, rejected, picked, groups):
+def _transaction_feedback(decision, rejected, picked, groups, *, unchanged_targets=()):
     feedback = list(_replacement_feedback(rejected, picked))
     invalid = {r["target"] for r in feedback}
+    unchanged = set(unchanged_targets or ())
     for tid in picked:
         if tid in decision["accepted_targets"] or tid in invalid:
             continue
         row = decision["per_shot"].get(tid, {})
         group = next((sorted(g) for g in groups if tid in g and len(g) > 1), [])
-        code = row.get("reason", "replacement_missing")
+        default_code = "no_change" if tid in unchanged else "replacement_missing"
+        code = row.get("reason", default_code)
         evidence = row.get("new_blocking_records")
         if evidence:
             role = "responsible" if row.get("attribution", "target") == "target" else "shared_rollback"
@@ -716,6 +718,13 @@ def _repair_shot_warnings(
             tid for tid in picked
             if (_mtg._shot_by_target_id(merged, tid) != _mtg._shot_by_target_id(before_round, tid))
         }
+        submitted_tids = {
+            _mra._norm_target_id(item.get("shot_id") or item.get("id"))
+            for item in replacements if isinstance(item, dict)
+        }
+        if isinstance(hook_rep, dict):
+            submitted_tids.add("hook")
+        unchanged_tids = (submitted_tids & set(picked)) - applied_tids - {r.get("id") for r in rep_rejected}
         if not applied_tids:
             _mtg._record_repair_unusable(
                 repair_diag, rnd, reason="no_change",
@@ -820,7 +829,9 @@ def _repair_shot_warnings(
                if local_contract is not None else {}),
         )
 
-        feedback = _transaction_feedback(decision, rep_rejected, picked, repair_groups)
+        feedback = _transaction_feedback(
+            decision, rep_rejected, picked, repair_groups, unchanged_targets=unchanged_tids,
+        )
         if local_contract is None:
             _remember_feedback(
                 retry, retry_snap,
