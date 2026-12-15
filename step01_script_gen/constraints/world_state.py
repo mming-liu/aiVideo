@@ -705,12 +705,14 @@ def normalize_unique_spatial_supports(script: dict) -> list[dict]:
     units = [(shot.get("index", idx), shot)
              for idx, shot in enumerate(_seq(script.get("shots")), 1)
              if isinstance(shot, dict)]
-    if isinstance(script.get("hook"), dict):
-        units.append(("hook", script["hook"]))
 
     changes: list[dict] = []
     for shot_idx, shot in units:
-        frame_ids = ("ff", *(f"kf{i}" for i, _ in enumerate(_seq(shot.get("keyframes")))), "lf")
+        kf_count = max(
+            len(_seq(shot.get("keyframes"))),
+            len(_seq(_obj(shot.get("frame_layouts")).get("kfs"))),
+        )
+        frame_ids = ("ff", *(f"kf{i}" for i in range(kf_count)), "lf")
         for fid in frame_ids:
             entries = _seq(_at(shot, "frame_layouts", fid))
             if not entries:
@@ -729,8 +731,17 @@ def normalize_unique_spatial_supports(script: dict) -> list[dict]:
                     continue
                 sup = row.get("support")
                 if sup is None:
-                    sup = {}
-                    row["support"] = sup
+                    inferred = cov_space or unique_other
+                    if inferred:
+                        row["support"] = {"id": inferred}
+                        changes.append({
+                            "shot_index": shot_idx,
+                            "frame_id": fid,
+                            "entity": _s(row.get("name")),
+                            "action": "fill_space_id",
+                            "space_id": inferred,
+                        })
+                    continue
                 if not isinstance(sup, dict):
                     continue
                 sid_val = _s(sup.get("id"))

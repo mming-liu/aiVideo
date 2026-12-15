@@ -391,10 +391,10 @@ def normalize_invalid_motion_time_labels(text: str, duration_sec: float) -> str:
         return text
     bodies = [strip_time_label(a) or a.strip() for a in parts]
     if len(bodies) == 1 or duration_sec < 0.4:
-        return f"0-{fmt_time(duration_sec)}秒：{'；'.join(bodies)}"
+        return f"0-{fmt_time(duration_sec)}秒：{'，'.join(bodies)}"
     if duration_sec < 0.2 * len(bodies):
         max_n = max(1, int(duration_sec / 0.2))
-        bodies = bodies[:max_n - 1] + ["；".join(bodies[max_n - 1:])]
+        bodies = bodies[:max_n - 1] + ["，".join(bodies[max_n - 1:])]
     n = len(bodies)
     cuts = [round(duration_sec * i / n, 2) for i in range(n + 1)]
     out: list[str] = []

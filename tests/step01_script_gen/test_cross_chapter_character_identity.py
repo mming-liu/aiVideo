@@ -862,3 +862,11 @@ def test_normalize_invalid_motion_time_labels_fixes_out_of_range_and_preserves_v
     for part in atoms(fixed):
         hl = head_label(part, 4.0)
         assert not hl.error, (part, hl)
+
+    dense_motion = "前0.2秒：抬手；0.2-0.4秒：转身；0.4-0.8秒：推门；0.8秒后：离去"
+    dense_fixed = normalize_invalid_motion_time_labels(dense_motion, 0.5)
+    dense_parts = atoms(dense_fixed)
+    assert len(dense_parts) >= 1
+    for part in dense_parts:
+        hl = head_label(part, 0.5)
+        assert hl.kind != "none" and not hl.error, (part, hl)

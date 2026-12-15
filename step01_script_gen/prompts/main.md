@@ -102,7 +102,7 @@
 只输出一个 JSON 对象，不带 Markdown。下例是唯一完整输出骨架；示例人物、编号、空间与动作不可照抄。
 
 - prompt 只写静态构图，不写运镜、转场、时长或视频限制；ff/lf 是动作前后各一个静态定格，单帧自描述；main_subject 禁填景别或状态词；audio_cue 分人声、环境/动作音、配乐，narration_segment 与 subtitle 逐字相同。
-- 涉及跨镜空间契约时，根登记实际使用的实例，正片镜级空间字段与 frame_layouts 并列。每个相关人物行写 presence；画外/遮挡仍可在场。依赖已登记空间或区域时，写有据的 support；仅在确认站在普通独立地面且本帧没有已登记空间依据（取景、入画资产、人物支撑或道具放置）时，写 support: {{"kind":"ground"}}，不填 id 或 region_id；未知或腾空不可标 ground，不虚构支撑。spatial_continuity 不要求逐镜填写：仅有明确承接且确认前序镜号时才写 continuous；明确跳时/转场才用带依据的 reset；证据不足时省略，不猜前序。
+- 涉及跨镜空间契约时，根登记实际使用的实例，正片镜级空间字段与 frame_layouts 并列。每个相关人物行写 presence；画外/遮挡仍可在场。在场角色的 support.id 必须逐字取自 spatial_contract.spaces[].id（区域名填 region_id）；仅在确认站在普通独立地面且本帧没有已登记空间依据（取景、入画资产、人物支撑或道具放置）时，写 support: {{"kind":"ground"}}，不填 id 或 region_id；未知或腾空不可标 ground，不虚构支撑。spatial_continuity 不要求逐镜填写：仅有明确承接且确认前序镜号时才写 continuous；明确跳时/转场才用带依据的 reset；证据不足时省略，不猜前序。
 - frame_coverage、frame_assets、frame_prop_states 各写 ff/lf/kfs，kfs 与 keyframes 同序等长。仅有据才填覆盖、资产及道具状态；未知取景写 unknown 且不填 space_id，确无才写空数组。先在帧描述和动作里交代实际移动、离场及关键道具终态；仅当原文与帧状态能核实端点和时间窗时才写 spatial_transitions。无需为每镜填写转移表；未核实的事件或道具终态不补猜。
 - frame_prop_states 引用的每个道具须在根级 props 登记。同名不同件使用不同的稳定 id；frame_layouts 内的 props 保留展示名称。
 - hook 是独立 index: 0，只用自身原有字段与基础 frame_layouts，不写上述五个正片空间字段，不进入承接链；任何正片镜不得用 prev_shot: 0。
@@ -114,7 +114,6 @@
     "dynamic_features":"本章常服基线与常规发饰：便装；禁写瞬态、伤口、手持道具、动作","is_visible":true,"is_new":true}}],
   "props": [{{"id":"p1","name":"盒"}}],
   "spatial_contract": {{"version":1,"spaces":[{{"id":"v1","name":"承载体","kind":"vehicle","regions":[{{"id":"a","name":"甲区"}},{{"id":"b","name":"乙区"}}]}}]}},
-  "_spatial_rule": "在场角色的 support.id 必须逐字取自 spatial_contract.spaces[].id（区域名填 region_id），开阔地面无登记空间时写 {{\"kind\":\"ground\"}}",
   "shots": [
     {{
       "index": 1,
