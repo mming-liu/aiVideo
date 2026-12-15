@@ -124,3 +124,52 @@ def test_atomic_repair_uses_strict_group_keys_not_diagnostics_or_per_shot_quota(
     opts["collect_fn"] = lambda s: {"issues": [retained, {"code": "new", "severity": "hard", "shot_id": 2}]}
     assert not repair_accept.evaluate_per_shot_commit(
         before, after, ["shot_1", "shot_2"], atomic_strict=True, **opts)["accepted"]
+
+
+def test_non_spatial_frame_assets_do_not_block_local_ground():
+    doc = draft(support={"kind": "ground"})
+    doc["shots"][0]["frame_coverage"] = {"ff": {"coverage": "unknown"}, "lf": {"coverage": "unknown"}}
+    doc["shots"][0]["frame_assets"] = {"ff": ["p_tea_cup"], "lf": []}
+    doc["shots"][0]["frame_prop_states"] = {"ff": [], "lf": []}
+    assert verdict(doc, "spatial_support_missing") == {"advisory"}
+
+
+def test_normalize_unique_spatial_supports_fills_and_migrates_without_guessing():
+    doc = draft(support={"id": "carrier", "region_id": "deck"})
+    doc["spatial_contract"]["spaces"] = [
+        {"id": "room_a", "name": "客栈", "kind": "room", "regions": [{"id": "corner", "name": "墙角"}]},
+    ]
+    doc["shots"][0]["frame_coverage"] = {"ff": {"coverage": "partial", "space_id": "room_a"}}
+    doc["shots"][0]["frame_layouts"] = {
+        "ff": [
+            {"name": "甲", "presence": "present", "support": {}},
+            {"name": "乙", "presence": "present", "support": {"id": "corner"}},
+        ],
+        "lf": [
+            {"name": "甲", "presence": "present", "support": {"id": "room_a"}},
+        ],
+    }
+    changes = ws.normalize_unique_spatial_supports(doc)
+    assert len(changes) == 2
+    assert doc["shots"][0]["frame_layouts"]["ff"][0]["support"]["id"] == "room_a"
+    assert doc["shots"][0]["frame_layouts"]["ff"][1]["support"] == {"id": "room_a", "region_id": "corner"}
+
+    # Multi-space ambiguity must not guess
+    doc2 = draft(support={"id": "carrier", "region_id": "deck"})
+    doc2["spatial_contract"]["spaces"] = [
+        {"id": "room_a", "name": "客栈", "kind": "room", "regions": [{"id": "shared_r", "name": "区"}]},
+        {"id": "room_b", "name": "庭院", "kind": "room", "regions": [{"id": "shared_r", "name": "区"}]},
+    ]
+    doc2["shots"][0]["frame_coverage"] = {"ff": {"coverage": "unknown"}}
+    doc2["shots"][0]["frame_layouts"] = {
+        "ff": [
+            {"name": "甲", "presence": "present", "support": {"id": "room_a"}},
+            {"name": "乙", "presence": "present", "support": {"id": "room_b"}},
+            {"name": "丙", "presence": "present", "support": {}},
+            {"name": "丁", "presence": "present", "support": {"id": "shared_r"}},
+        ],
+        "lf": [],
+    }
+    assert ws.normalize_unique_spatial_supports(doc2) == []
+    assert doc2["shots"][0]["frame_layouts"]["ff"][2]["support"] == {}
+    assert doc2["shots"][0]["frame_layouts"]["ff"][3]["support"] == {"id": "shared_r"}

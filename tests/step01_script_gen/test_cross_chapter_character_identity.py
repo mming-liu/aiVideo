@@ -848,3 +848,17 @@ def test_offscreen_name_leak_uses_character_canonical_map():
     }
     issues = qi._offscreen_name_leak_issues(script["shots"][0], script, 1)
     assert issues == []
+
+
+def test_normalize_invalid_motion_time_labels_fixes_out_of_range_and_preserves_valid():
+    from shared.motion_segments import head_label, atoms, normalize_invalid_motion_time_labels
+
+    valid_motion = "前2秒：角色甲推门而入；2秒后：角色甲环顾四周"
+    assert normalize_invalid_motion_time_labels(valid_motion, 4.0) == valid_motion
+
+    invalid_motion = "前2秒：角色甲推门而入；4秒后：角色甲环顾四周"
+    fixed = normalize_invalid_motion_time_labels(invalid_motion, 4.0)
+    assert fixed != invalid_motion
+    for part in atoms(fixed):
+        hl = head_label(part, 4.0)
+        assert not hl.error, (part, hl)

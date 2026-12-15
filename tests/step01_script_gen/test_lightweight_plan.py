@@ -1029,7 +1029,11 @@ def test_plan_admission_checks_declared_bindings_but_defers_speech_meaning_to_au
     # This is structurally bound even though only the original ask is selected
     # by this fact. The final semantic reviewer, not a phrase list, judges it.
     claim = "来访者回答自己要去另一个入口"
-    answer["facts"][0].update(claim=claim, beat=2)
+    answer["facts"][0].update(
+        claim=claim,
+        evidence="渡口的老船夫问道：这么晚了，你要去哪里？",
+        beat=2,
+    )
     plan, problems = lw.build_plan(answer, NOVEL)
     assert not problems
     assert not plan_acceptance_problems(plan, NOVEL)
@@ -1087,3 +1091,17 @@ def test_negative_source_and_conflicting_fact_both_reach_semantic_review():
         {"index": 1, "narration_segment": line, "plan_refs": {"beats": [2], "lines": [1]}}]})
     assert line in review and claim in review
     assert "肯定与否定、条件、范围和量词" in review
+
+
+def test_voice_fact_uncovered_by_bound_voice_text_is_rejected_and_retried():
+    bad = _answer()
+    # Beat 2 is "这么晚了，你要去哪里？", which does not cover facts[0] claim/evidence
+    bad["facts"][0]["beat"] = 2
+    probs = lw.answer_problems(bad)
+    assert any(p["code"] == "lightweight_fact_voice_uncovered" for p in probs)
+
+    good = _answer()
+    svc = _Svc([bad, good])
+    result = lw.generate_lightweight_outline_result(NOVEL, service=svc)
+    assert result["executable"], result["failure"]
+    assert len(svc.schemas) == 2

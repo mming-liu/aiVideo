@@ -379,6 +379,35 @@ def head_label(atom: str, total_sec: float = 0.0) -> HeadLabel:
     return HeadLabel(raw, label, span, kind, start, end, "")
 
 
+def normalize_invalid_motion_time_labels(text: str, duration_sec: float) -> str:
+    """等比修复含 zero_length/reversed/out_of_range/negative 的 motion_desc 时间标签；合法稿原样返回."""
+    if not text or not isinstance(text, str) or duration_sec <= 0:
+        return text
+    parts = atoms(text)
+    if not parts:
+        return text
+    labels = [head_label(a, duration_sec) for a in parts]
+    if not any(hl.error in ("zero_length", "reversed", "out_of_range", "negative") for hl in labels):
+        return text
+    bodies = [strip_time_label(a) or a.strip() for a in parts]
+    if len(bodies) == 1 or duration_sec < 0.4:
+        return f"0-{fmt_time(duration_sec)}秒：{'；'.join(bodies)}"
+    if duration_sec < 0.2 * len(bodies):
+        max_n = max(1, int(duration_sec / 0.2))
+        bodies = bodies[:max_n - 1] + ["；".join(bodies[max_n - 1:])]
+    n = len(bodies)
+    cuts = [round(duration_sec * i / n, 2) for i in range(n + 1)]
+    out: list[str] = []
+    for i, body in enumerate(bodies):
+        if i == 0:
+            out.append(f"前{fmt_time(cuts[1])}秒：{body}")
+        elif i == n - 1:
+            out.append(f"{fmt_time(cuts[n - 1])}秒后：{body}")
+        else:
+            out.append(f"{fmt_time(cuts[i])}-{fmt_time(cuts[i + 1])}秒：{body}")
+    return "；".join(out)
+
+
 def overlapping_labels(labels, *, tol: float = 0.05) -> list:
     """列出**严格重叠**的标签对 → `[(HeadLabel, HeadLabel), ...]`.
 

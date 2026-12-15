@@ -11,7 +11,6 @@ if str(_PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(_PROJECT_ROOT))
 
 from shared.kf_time import get_kf_t_sec
-from shared.utils.text import text_integrity_errors
 from .base import Constraint
 from .types import RepairRecord, Severity
 
@@ -34,6 +33,15 @@ class FinalQualityNormalizerConstraint(Constraint):
 
     def apply(self, ctx) -> list[RepairRecord]:
         repairs: list[RepairRecord] = []
+        from .world_state import normalize_unique_spatial_supports
+        for ch in normalize_unique_spatial_supports(ctx.script):
+            repairs.append(RepairRecord(
+                constraint_name="final_quality_normalizer",
+                shot_index=ch["shot_index"],
+                action="rewrite",
+                target=f"frame_layouts.{ch['frame_id']}",
+                detail=f"{ch['action']}:{ch['entity']}->{ch['space_id']}",
+            ))
         for shot, is_hook, idx in self.iter_shots_and_hook(ctx):
             sid = None if is_hook else shot.get("index", idx)
             repairs.extend(self._collapse_repetition(shot, sid))

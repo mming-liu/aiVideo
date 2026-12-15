@@ -684,10 +684,83 @@ def _local_ground(shot, fid, name, registered):
     coverage = _obj(_at(shot, "frame_coverage", fid))
     return (coverage.get("coverage") in (None, "unknown")
             and not coverage.get("space_id")
-            and not _seq(_at(shot, "frame_assets", fid))
+            and not any(_s(a) in registered for a in _seq(_at(shot, "frame_assets", fid)))
             and not any(_space(row)[0] for row in entries if isinstance(row, dict))
             and not any(_s(_obj(row).get("space_id")) in registered
                         for row in _seq(_at(shot, "frame_prop_states", fid))))
+
+
+def normalize_unique_spatial_supports(script: dict) -> list[dict]:
+    """严格唯一推导的确定性空间归位（仅处理 v1 且 presence=='present' 的条目）."""
+    if not isinstance(script, dict) or not is_v1(script):
+        return []
+    regions = _register_spaces(script, [])
+    if not regions:
+        return []
+    region_to_spaces: dict[str, set[str]] = {}
+    for sid, rset in regions.items():
+        for rid in rset:
+            region_to_spaces.setdefault(rid, set()).add(sid)
+
+    units = [(shot.get("index", idx), shot)
+             for idx, shot in enumerate(_seq(script.get("shots")), 1)
+             if isinstance(shot, dict)]
+    if isinstance(script.get("hook"), dict):
+        units.append(("hook", script["hook"]))
+
+    changes: list[dict] = []
+    for shot_idx, shot in units:
+        frame_ids = ("ff", *(f"kf{i}" for i, _ in enumerate(_seq(shot.get("keyframes")))), "lf")
+        for fid in frame_ids:
+            entries = _seq(_at(shot, "frame_layouts", fid))
+            if not entries:
+                continue
+            cov = _obj(_at(shot, "frame_coverage", fid))
+            cov_space = _s(cov.get("space_id"))
+            if cov_space not in regions:
+                cov_space = ""
+            other_spaces = {
+                _space(r)[0] for r in entries
+                if isinstance(r, dict) and _space(r)[0] in regions
+            }
+            unique_other = next(iter(other_spaces)) if len(other_spaces) == 1 else ""
+            for row in entries:
+                if not isinstance(row, dict) or row.get("presence") != "present":
+                    continue
+                sup = row.get("support")
+                if sup is None:
+                    sup = {}
+                    row["support"] = sup
+                if not isinstance(sup, dict):
+                    continue
+                sid_val = _s(sup.get("id"))
+                if not sid_val and sup.get("kind") != "ground":
+                    inferred = cov_space or unique_other
+                    if inferred:
+                        sup["id"] = inferred
+                        changes.append({
+                            "shot_index": shot_idx,
+                            "frame_id": fid,
+                            "entity": _s(row.get("name")),
+                            "action": "fill_space_id",
+                            "space_id": inferred,
+                        })
+                elif sid_val and sid_val not in regions:
+                    cand_spaces = region_to_spaces.get(sid_val) or set()
+                    if len(cand_spaces) == 1:
+                        target_space = next(iter(cand_spaces))
+                        sup["id"] = target_space
+                        if not _s(sup.get("region_id")):
+                            sup["region_id"] = sid_val
+                        changes.append({
+                            "shot_index": shot_idx,
+                            "frame_id": fid,
+                            "entity": _s(row.get("name")),
+                            "action": "migrate_region_to_space",
+                            "space_id": target_space,
+                            "region_id": sid_val,
+                        })
+    return changes
 
 
 def _ledger_structure_findings(script, shots, regions):

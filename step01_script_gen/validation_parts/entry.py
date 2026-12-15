@@ -1063,6 +1063,11 @@ def post_fix_shot_prompts(script: dict, plan=None) -> dict:
         except Exception as _degrade_exc:
             from shared.degrade import note_degraded as _note_degraded
             _note_degraded("step01_script_gen/validation.py:post_fix_shot_prompts", _degrade_exc)
+        from shared.motion_segments import normalize_invalid_motion_time_labels
+        _shot_dur = float(shot.get("duration_sec") or shot.get("duration") or 0.0)
+        _norm_motion = normalize_invalid_motion_time_labels(motion_desc, _shot_dur)
+        if _norm_motion != motion_desc:
+            shot["motion_desc"] = motion_desc = _norm_motion
         # 3.2（2026-09-12 P1 修正）：prompt 末尾截断残片——只针对**已知残片形态**
         # 精确剔除。此前的「最后一个句读后 ≤30 字一律截除」会误删合法短句
         # （实测误删：「角色C站在船头。他看向远方」「张三拔刀。刀光一闪」）。

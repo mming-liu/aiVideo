@@ -187,6 +187,7 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
      交代清楚谁/什么被带走即可，不必拍全准备和途中。别把必要信息只留在事件摘要或节拍目的里。
    - `voice`：只听所选 `voice_text` 就能听懂该事实，包括谁说、说了什么、否定或条件。问句
      不是答句，通报不是下一条指令；一段话只覆盖前半件事，就分开选承载，不把后半件挂上去。
+      当一条必达事实的原文证据包含「前置提醒/提问 + 回应」两句关键对话时，必须将前提句一并写入对应节拍台词并通过 `carriers` 绑定，严禁只留回应句而省略前提。
    - `visual`：只看具体动作和可见结果便能理解该事实；不能把泛化反应当作具体答复或指令。
    - 核对每条节拍的 `purpose` 与实选载体一致。给主承载的 `event` / `beat`（从 1 起）和
      `carrier`（`voice` 对应有原话的节拍，`visual` 对应可拍动作）。只有多个既有节拍确实
@@ -374,6 +375,36 @@ def answer_problems(answer) -> list:
                     _p.append(_rec("lightweight_fact_carriers_invalid",
                                    _fp + ".carriers[%d]" % (_ci - 1),
                                    "承载项节拍没有声音"))
+        if _car == "voice" and _beats_per_event[_e - 1][_b - 1] != "none":
+            from step01_script_gen.plan_feasibility import shares_terms
+            _pair_list = [(_e, _b)]
+            if isinstance(_cars, list):
+                for _c in _cars:
+                    if isinstance(_c, dict):
+                        _ce, _cb = _c.get("event"), _c.get("beat")
+                        if (not isinstance(_ce, bool) and not isinstance(_cb, bool)
+                                and isinstance(_ce, int) and isinstance(_cb, int)
+                                and 1 <= _ce <= len(_beats_per_event)
+                                and 1 <= _cb <= len(_beats_per_event[_ce - 1])
+                                and (_ce, _cb) not in _pair_list):
+                            _pair_list.append((_ce, _cb))
+            _vtexts = [
+                _s(_events[_pe - 1]["beats"][_pb - 1].get("voice_text"))
+                for _pe, _pb in _pair_list
+                if _beats_per_event[_pe - 1][_pb - 1] != "none"
+            ]
+            _combined_voice = " ".join(vt for vt in _vtexts if vt)
+            _claim_txt = _s(_f.get("claim"))
+            _evid_txt = _s(_f.get("evidence"))
+            if _combined_voice and not (
+                    shares_terms(_claim_txt, _combined_voice, 2)
+                    or shares_terms(_evid_txt, _combined_voice, 2)):
+                _p.append(_rec(
+                    "lightweight_fact_voice_uncovered",
+                    _fp + ".carrier",
+                    "事实 %d 声明由声音承载，但绑定节拍的 voice_text 未覆盖其 claim 或 evidence 核心词；"
+                    "若原文包含前置提醒/提问+回应，须将前提句一并写入节拍台词并通过 carriers 绑定" % _fi,
+                ))
     return _p
 
 

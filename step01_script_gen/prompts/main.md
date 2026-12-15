@@ -114,6 +114,7 @@
     "dynamic_features":"本章常服基线与常规发饰：便装；禁写瞬态、伤口、手持道具、动作","is_visible":true,"is_new":true}}],
   "props": [{{"id":"p1","name":"盒"}}],
   "spatial_contract": {{"version":1,"spaces":[{{"id":"v1","name":"承载体","kind":"vehicle","regions":[{{"id":"a","name":"甲区"}},{{"id":"b","name":"乙区"}}]}}]}},
+  "_spatial_rule": "在场角色的 support.id 必须逐字取自 spatial_contract.spaces[].id（区域名填 region_id），开阔地面无登记空间时写 {{\"kind\":\"ground\"}}",
   "shots": [
     {{
       "index": 1,
