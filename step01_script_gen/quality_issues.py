@@ -2083,7 +2083,10 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
     chapter_names = {
         str(item.get("identifier") or item.get("name") or "").strip()
         for item in (script.get("characters") or []) if isinstance(item, dict)}
-    known = (roster | chapter_names) - {""}
+    canon_map = _build_character_canonical_map(
+        script.get("characters") if isinstance(script, dict) else None
+    )
+    known = (roster | chapter_names | set(canon_map.keys())) - {""}
     label = f"镜头{shot.get('index')}"
     issues: list[Issue] = []
     for frame_id, field_path in (("ff", "ff_desc"), ("lf", "lf_desc")):
@@ -2093,9 +2096,15 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
             continue
         present = {str(entry.get("name") or "").strip()
                    for entry in entries if is_on_screen(entry)}
-        for name in sorted(known - present):
+        present_entities = {canon_map.get(n, n) for n in present}
+        seen_entities: set[str] = set()
+        for name in sorted(known):
+            entity = canon_map.get(name, name)
+            if entity in present_entities or entity in seen_entities:
+                continue
             if name not in text:
                 continue
+            seen_entities.add(entity)
             issues.append(Issue(
                 code="offscreen_character_name_leak", severity="visual_risk",
                 message=(
@@ -2111,9 +2120,15 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
                 repairable=True))
     prompt = str(shot.get("prompt") or "").strip()
     if prompt:
-        for name in sorted(known - on_screen_any):
+        on_screen_entities = {canon_map.get(n, n) for n in on_screen_any}
+        seen_prompt_entities: set[str] = set()
+        for name in sorted(known):
+            entity = canon_map.get(name, name)
+            if entity in on_screen_entities or entity in seen_prompt_entities:
+                continue
             if name not in prompt:
                 continue
+            seen_prompt_entities.add(entity)
             issues.append(Issue(
                 code="offscreen_character_name_leak", severity="visual_risk",
                 message=(
@@ -2876,6 +2891,7 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
             kinds = {str(c.get("kind") or "") for c in carriers}
             primary = next((s for s in delivered if s.get("index") is not None),
                            delivered[0])
+            pure_voice = bool(kinds) and not (kinds - {_FC_DIALOGUE, _FC_NARRATION})
             targets = _fc_repair_targets(primary, kinds, with_ref=False)
             field_path = (targets[0]["field_path"] if targets else "motion_desc")
             shot_ids = [s.get("index") for s in delivered
@@ -2892,7 +2908,7 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
                 evidence=("承载=%s；交付镜头=%s；实际载体=%s"
                           % (labels, shot_ids, "｜".join(carrier_texts)[:100]))[:200],
                 related_shot_ids=shot_ids,
-                repair_targets=targets, repairable=bool(targets)))
+                repair_targets=targets, repairable=bool(targets) and not pure_voice))
     return issues
 
 
@@ -3204,8 +3220,8 @@ _LOCAL_IMMERSE_BODY_PARTS = (
 
 
 def _is_local_body_immerse(tail: str, hit: str) -> bool:
-    """命中「没入」时，若前 4 字内紧邻局部身体部位词则视为局部入物（人仍在画内）."""
-    if hit != "没入":
+    """命中「没入」/「没入水中」时，若前 4 字内紧邻局部身体部位词则视为局部入物（人仍在画内）."""
+    if hit not in ("没入", "没入水中"):
         return False
     pos = tail.find("没入")
     while pos >= 0:

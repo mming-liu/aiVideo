@@ -756,3 +756,95 @@ def test_subject_only_repair_accepts_nested_frame_layouts_and_rejects_invalid():
         _check_subject_updates(shot, {"frame_layouts": {"ff": "not-a-list"}})
     with pytest.raises(ValueError):
         _check_subject_updates(shot, {"frame_layouts": {"kfs": [[{"name": "角色甲"}]]}})
+
+
+def test_prompts_build_character_anchors_strips_cross_character_comparisons(tmp_path):
+    from step01_script_gen.prompts import _build_character_anchors
+
+    bank = CharacterBank(str(tmp_path / "characters_bank.json"))
+    bank.register_character("角色甲", "国字脸，剑眉星目", "素白轻袍", chapter_num=1)
+    bank.register_character(
+        "角色乙",
+        "五官相貌与角色甲一般无二，剑眉星目，比角色甲结实",
+        "破旧短褐",
+        chapter_num=2,
+    )
+    rendered = _build_character_anchors(bank)
+    eth_line = next(line for line in rendered.splitlines() if line.startswith("角色乙，"))
+    assert "角色甲" not in eth_line
+    assert "剑眉星目" in eth_line
+    assert "破旧短褐" in eth_line
+
+
+def test_required_fact_voice_carrier_mismatch_is_not_repairable():
+    from step01_script_gen import quality_issues as qi
+
+    script = {
+        "chapter_outline": {
+            "required_facts": ["角色甲交代秘密计划。｜原文证据：“此事绝不可外传”｜承载：B1/台词1"],
+            "fact_uids": ["f01"],
+            "shot_beats": ["节拍：角色甲开口｜载体：台词1"],
+            "dialogue_lines": ["此事绝不可外传"],
+            "narration_lines": [],
+            "plan_contract_version": 5,
+        },
+        "shots": [
+            {
+                "index": 2,
+                "narration_segment": "角色甲道：今天天气不错",
+                "subtitle": "角色甲道：今天天气不错",
+                "motion_desc": "画面动作",
+                "plan_refs": {"beats": [1], "lines": []},
+            },
+        ],
+    }
+    issues = qi._required_fact_delivery_issues(script)
+    mismatches = [i for i in issues if i.code == "required_fact_carrier_mismatch"]
+    assert len(mismatches) == 1
+    assert mismatches[0].field_path == "narration_segment"
+    assert mismatches[0].repairable is False
+
+
+def test_frame_layout_desc_contradiction_allows_local_body_immerse_into_water():
+    from step01_script_gen import quality_issues as qi
+
+    ok_shot = {
+        "index": 1,
+        "lf_desc": "角色乙上半身没入水中，双手扑腾",
+        "frame_layouts": {
+            "ff": [],
+            "lf": [{"name": "角色乙", "presence": "present", "on_screen": True}],
+            "kfs": [],
+        },
+    }
+    assert qi._frame_layout_desc_contradiction_issues(ok_shot, 1) == []
+
+
+def test_offscreen_name_leak_uses_character_canonical_map():
+    from step01_script_gen import quality_issues as qi
+
+    script = {
+        "characters": [
+            {
+                "identifier": "角色甲",
+                "aliases": ["甲检校"],
+                "address_forms": [{"term": "甲检校", "by": "", "context": "官职"}],
+            },
+            {"identifier": "角色乙"},
+        ],
+        "shots": [
+            {
+                "index": 1,
+                "prompt": "甲检校站在门边",
+                "ff_desc": "甲检校站在门边",
+                "lf_desc": "甲检校站在门边",
+                "frame_layouts": {
+                    "ff": [{"name": "角色甲", "presence": "present", "on_screen": True}],
+                    "lf": [{"name": "角色甲", "presence": "present", "on_screen": True}],
+                    "kfs": [],
+                },
+            },
+        ],
+    }
+    issues = qi._offscreen_name_leak_issues(script["shots"][0], script, 1)
+    assert issues == []

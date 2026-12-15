@@ -134,15 +134,21 @@ def _build_character_anchors(bank) -> str:
         if not chars:
             return "无已知角色"
 
+        from step01_script_gen.constraints.role_anchor import RoleAnchorConstraint
+
+        all_known_names = {str(i).strip() for i in chars if str(i).strip()}
         anchors = []
         for ident in chars:
             char = bank.get_character(ident)
             if char:
-                static = char.get("static_features", "")
-                dynamic = char.get("dynamic_features", "")
-                # D5：全局前缀只带常服基线。已落库的历史角色卡可能带着单镜瞬态
-                # （「赤着双脚」），注入前统一剥离——单镜状态由各镜 prompt/states 表达。
-                dynamic = strip_transient_states(str(dynamic or ""))
+                other_names = {n for n in all_known_names if n != str(ident).strip()}
+                static = RoleAnchorConstraint._strip_cross_character_comparisons(
+                    str(char.get("static_features", "") or ""), other_names,
+                )
+                dynamic = RoleAnchorConstraint._strip_cross_character_comparisons(
+                    strip_transient_states(str(char.get("dynamic_features", "") or "")),
+                    other_names,
+                )
                 if static or dynamic:
                     features = f"{static} {dynamic}".strip()
                     anchors.append(f"{ident}，{features}")
