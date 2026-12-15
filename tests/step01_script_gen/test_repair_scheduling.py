@@ -315,7 +315,8 @@ def test_speech_timing_updates_scope_and_fit():
     assert any(v["declared_sec"] > v["window_sec"] == 0.5 for v in row["speech_fit"])
 
 
-def test_speech_duration_shift_does_not_mark_unreturned_shots_as_applied(monkeypatch):
+@pytest.mark.parametrize("extra_field", [False, True])
+def test_speech_duration_shift_does_not_mark_unreturned_shots_as_applied(monkeypatch, extra_field):
     from step01_script_gen.timecode import timeline_consistency_errors, write_timeline_from_durations
 
     first = make_shot(duration=6.0, windows=[make_window(start=1.0, end=5.0)])
@@ -336,6 +337,8 @@ def test_speech_duration_shift_does_not_mark_unreturned_shots_as_applied(monkeyp
     reply = {"shot_replacements": [{"shot_id": "5", "updates": {
         "speech.windows": windows, "duration_sec": 8.5,
     }}]}
+    if extra_field:
+        reply["extra"] = []
     monkeypatch.setattr(rr._msc, "_collect_repair_warnings", collect)
     monkeypatch.setattr(rr._mrt, "create_service", lambda *_: SimpleNamespace(
         generate=lambda _: SimpleNamespace(success=True, text=json.dumps(reply), usage={}),
@@ -344,6 +347,12 @@ def test_speech_duration_shift_does_not_mark_unreturned_shots_as_applied(monkeyp
     out = rr._repair_shot_warnings(doc, "", max_rounds=1, effect_state=effect, repair_diag=diag)
     schedule = next(row for row in diag if row["kind"] == "repair_schedule")
     assert schedule["picked"] == ["shot_5", "shot_6", "shot_7", "shot_8"]
+    if extra_field:
+        error = next(row for row in diag if row["kind"] == "patch_unusable")
+        assert error["reason"] == "invalid_structure"
+        assert error["detail"] == "unauthorized top-level field beside preserve_untouched updates"
+        assert out == doc
+        return
     decision = next(row for row in diag if row["kind"] == "per_shot_commit")
     assert set(decision["per_shot"]) == {"shot_5"}
     assert decision["accepted_targets"] == ["shot_5"]

@@ -22,12 +22,17 @@ from tests.step01_script_gen.test_step01_commit import _audit_payload, _fake_aud
 def test_valid_example_preserves_bare_ids(sid):
     shot = {"index": int(sid), "prompt": "人物\"静坐\"",
             "duration": 5.0, "duration_sec": 5.0,
-            "frame_layouts": {"ff": [], "lf": [], "kfs": []}}
+            "keyframes": [{"desc": "原镜" * 1000}],
+            "frame_layouts": {"ff": [{"name": "原镜角色"}], "lf": [], "kfs": [[]]}}
     source = {"shot_" + sid: shot, "hook": {"prompt": "开场"}, "shot_99": {"prompt": "未授权"}}
     before = copy.deepcopy(source)
     answer = json.loads(m._repair_answer_example(source, ["shot_" + sid, "hook"]))
     assert answer["shot_replacements"][0]["shot_id"] == sid
-    assert "shot" in answer["shot_replacements"][0]
+    item = answer["shot_replacements"][0]
+    assert set(item) == {"shot_id", "updates"}
+    assert item["updates"] == {"duration_sec": 5.0, "keyframes": [],
+                               "frame_layouts": {"ff": [], "lf": [], "kfs": []}}
+    assert len(json.dumps(answer)) < 200
     assert source == before
 
 
@@ -67,3 +72,17 @@ def test_actual_repair_request_consumes_shot_replacement_example(commit_env, mon
             task = req.user_inputs[-1]["content"]
             assert "shot_replacements" in task
             assert "格式示例：" in task
+
+
+def test_hook_and_fallback_use_the_same_compact_envelope():
+    from step01_script_gen.orchestrator import repair_prompt
+
+    source = {"hook": {"duration": 4, "keyframes": [{"desc": "未授权回填"}]}}
+    text = m._repair_answer_example(source, ["hook"])
+    item = json.loads(text)["hook_replacement"]
+    assert item["shot_id"] == "hook" and item["updates"]["duration_sec"] == 4
+    assert "duration" not in item["updates"] and "未授权回填" not in text
+    args = (source, {"hook": []})
+    for prompt in (repair_prompt.build_repair_turn({}, "", "", "", *args),
+                   repair_prompt.build_fallback_prompt("", [], "", "", "", "", *args)):
+        assert "优先用 updates" in prompt and text in prompt

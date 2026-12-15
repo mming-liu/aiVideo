@@ -13,6 +13,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -113,3 +114,94 @@ def test_run_dry_run_pending_candidate_skips_reuse(chapter, monkeypatch, capsys)
     assert ckpt.is_file()
     assert json.loads(ckpt.read_text(encoding="utf-8"))["stage"] == "CP1_PLAN_VERIFIED"
     assert str(chapter["dir"]) in str(ckpt)
+
+
+@pytest.mark.parametrize("fault", ["", "wrong_audit", "wrong_snapshot", "wrong_cp_audit", "failed_audit",
+                                   "no_cache", "plan_drift"])
+def test_fresh_round_resumes_from_cp3_only_with_matching_audit(chapter, monkeypatch, fault):
+    from shared import step01_checkpoint as cp
+    from shared.quality_gate import compute_script_revision
+    from step01_script_gen.orchestrator import commit
+    from step01_script_gen import main as m, resume
+
+    ch = chapter["dir"]
+    monkeypatch.setattr(m, "OUTPUT_FILE", ch / "script_result.json")
+    monkeypatch.setattr(m, "CHAPTER_DIR", ch)
+    monkeypatch.delenv("STEP01_AUDIT_SOURCE", raising=False)
+    audit = json.loads(chapter["audit"].read_bytes())
+    for name in ("audit", "audited", "pending"):
+        chapter[name].unlink()
+    if fault in ("no_cache", "plan_drift"):
+        (ch / "chapter_outline.cache.json").unlink()
+        for name in ("audited_script", "pending_script"):
+            chapter[name]["chapter_outline"] = {"scenes": ["开场"]}
+        if fault == "plan_drift":
+            chapter["pending_script"]["chapter_outline"] = {"scenes": ["换场"]}
+        chapter["revision"] = audit["input_revision"] = compute_script_revision(chapter["audited_script"])
+    check = cp.write(ch, cp.CP3_INITIAL_AUDIT_DONE,
+                     script=_script("C") if fault == "wrong_snapshot" else chapter["audited_script"],
+                     audit=dict(audit, input_revision="bad") if fault == "wrong_cp_audit" else audit,
+                     extra={"run_id": audit["run_id"]})
+    assert check["written"]
+    if fault == "wrong_audit":
+        audit["input_revision"] = chapter["pending_revision"]
+    elif fault == "failed_audit":
+        audit["status"] = "failed"
+    audit["issues"] = [{"code": "pending_check"}]
+    novel = chapter["novel"].read_text(encoding="utf-8")
+    pending = commit.project_submission_candidate(
+        chapter["pending_script"], novel, label="修后稿", repaired_shot_indices=[1])
+    rec = m._persist_repair_round(pending, round_no=1, audit=audit,
+                                  novel_text=novel, repaired_shot_indices=[1])
+    assert rec["written"] and rec["checkpoint"]["written"]
+    manifest_path = ch / resume.MANIFEST_NAME
+    if fault not in ("", "no_cache"):
+        assert not rec["resume_manifest"]["written"] and not manifest_path.exists()
+        return
+    assert rec["resume_manifest"]["written"], rec
+    man = json.loads(manifest_path.read_bytes())
+    resume.validate_static(man)
+    resume.validate_semantic(man)
+    assert man["audited"]["audit_revision"] == man["audited"]["script_revision"] == chapter["revision"]
+    assert json.loads(Path(man["audited"]["audit_path"]).read_bytes()) == audit
+    assert man["pending_candidate"]["requires_fresh_audit"] is True
+    assert man["pending_candidate"]["script_revision"] == compute_script_revision(pending)
+    assert man["next_action"] == "reaudit_pending_candidate"
+    assert resume.load_pending_script(man)[0] == pending
+    if fault == "no_cache":
+        assert not (ch / "chapter_outline.cache.json").exists()
+        assert json.loads(Path(man["plan_path"]).read_bytes())["outline"] == pending["chapter_outline"]
+        assert resume.build_auto_pointer_manifest(ch)["pending_candidate"]["script_revision"] == (
+            man["pending_candidate"]["script_revision"])
+    assert resume.run(manifest_path, dry_run=True) == 0
+
+
+def test_resume_send_budget_block_without_counter(chapter, monkeypatch, capsys):
+    from shared import call_ledger
+    from shared.send_cap import SendBudgetExceeded
+    from step01_script_gen import main as m, resume
+
+    monkeypatch.setattr(m, "CHAPTER_DIR", chapter["dir"])
+    monkeypatch.setenv("STEP01_SEND_BUDGET_FILE", str(chapter["dir"] / "step01_send_budget.json"))
+    monkeypatch.setattr(m, "_acquire_step01_lock", lambda: True)
+    released = []
+    monkeypatch.setattr(m, "_release_step01_lock", lambda: released.append(True))
+    monkeypatch.setattr(m.CharacterBank, "load", lambda self: None)
+    monkeypatch.setattr(m.SceneObjectsBank, "load", lambda self: None)
+    monkeypatch.setattr(call_ledger, "set_ledger_path", lambda *_: None)
+
+    def blocked(*args, **kwargs):
+        raise SendBudgetExceeded("no sends remaining")
+
+    monkeypatch.setattr(m, "_commit_step01_outputs", blocked)
+    man = resume.build_pending_manifest(
+        chapter["dir"], audited_snapshot_path=chapter["audited"],
+        audit_path=chapter["audit"], pending_path=chapter["pending"],
+        round_no=1, novel_text_path=chapter["novel"])
+    path = chapter["dir"] / resume.MANIFEST_NAME
+    path.write_text(json.dumps(man), encoding="utf-8")
+    assert resume.run(path, max_sends=0) == 2
+    out = capsys.readouterr().out
+    assert json.loads(out[out.rindex('{\n "status"'):]) == {
+        "status": "BLOCK", "reason": "send_budget_exhausted", "detail": "no sends remaining"}
+    assert released == [True]

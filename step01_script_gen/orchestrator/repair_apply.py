@@ -177,32 +177,20 @@ def _assemble_keyframe_additions(cand: dict, additions) -> tuple[dict | None, st
 
 def _repair_answer_example(shots_by_id: dict, picked, allowed_by_target=None,
                            compact: bool = True) -> str:
-    """生成整镜替换回复示例."""
-    tids = [t for t in (picked or ()) if t != "global" and t in (shots_by_id or {})]
-    if not tids:
-        return '{"shot_replacements":[{"shot_id":"1","shot":{...}}]}'
-    tid = tids[0]
-    if tid == "hook":
-        return '{"hook_replacement":{"shot_id":"hook","shot":{...}}}'
-    raw_sid = tid[5:] if tid.startswith("shot_") else tid
-    shot = shots_by_id[tid]
+    """只示意补丁结构，避免把原镜画面、台词及整帧布局重复塞进请求。"""
+    tid = next((t for t in (picked or ()) if t != "global" and t in (shots_by_id or {})), "shot_1")
+    from step01_script_gen.timecode import effective_duration_sec
+
     sample = {
-        "index": shot.get("index"),
-        "narration_segment": shot.get("narration_segment", ""),
-        "subtitle": shot.get("subtitle", ""),
-        "duration": shot.get("duration_sec") or shot.get("duration"),
-        "duration_sec": shot.get("duration_sec") or shot.get("duration"),
-        "prompt": "...",
-        "ff_desc": "...",
-        "lf_desc": "...",
-        "motion_desc": "...",
-        "keyframes": shot.get("keyframes", []),
-        "frame_layouts": shot.get("frame_layouts", {"ff": [], "lf": [], "kfs": []}),
+        "shot_id": tid.removeprefix("shot_"),
+        "updates": {
+            "duration_sec": effective_duration_sec((shots_by_id or {}).get(tid, {})) or "<秒数>",
+            "keyframes": [],
+            "frame_layouts": {"ff": [], "lf": [], "kfs": []},
+        },
     }
-    return _json.dumps(
-        {"shot_replacements": [{"shot_id": str(raw_sid), "shot": sample}]},
-        ensure_ascii=False,
-    )
+    reply = {"hook_replacement": sample} if tid == "hook" else {"shot_replacements": [sample]}
+    return _json.dumps(reply, ensure_ascii=False, separators=(",", ":"))
 
 
 _SUBJECT_KF_PATH = re.compile(r"(frame_layouts\.kfs|keyframes)\.(0|[1-9][0-9]*)(\.desc)?$")

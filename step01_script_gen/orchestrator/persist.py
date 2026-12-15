@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import os
 import json
+from pathlib import Path
 
 from step01_script_gen.orchestrator import runtime as _mrt
 # </split:generated>
@@ -316,6 +317,47 @@ REPAIR_ROUND_PREFIX = "repair_round_"
 REPAIR_ROUND_POINTER = "_repair_round_pointer.json"
 
 
+def _cp3_resume_sources(chapter, snap_dir, audit, pending):
+    """从同一修订点的 CP3 冻结恢复输入，避免后续检查点轮转改写已审依据。"""
+    import hashlib
+
+    from shared import step01_checkpoint as ckpt
+    from shared.json_io import atomic_dump_json
+    from shared.plan_cache import write_plan_cache
+    from shared.quality_gate import compute_script_revision
+
+    stage = ckpt.CP3_INITIAL_AUDIT_DONE
+    cp = ckpt.read(chapter, stage) or {}
+    script = cp.get("script")
+    proof = cp.get("audit") or {}
+    rev = audit["input_revision"]
+    if (cp.get("stage") != stage or not isinstance(script, dict)
+            or compute_script_revision(script) != rev
+            or proof.get("input_revision", rev) != rev
+            or (proof.get("run_id") and proof["run_id"] != audit.get("run_id"))):
+        raise ValueError("CP3 已审稿与内存审计身份不符或缺失")
+
+    def freeze(label, data):
+        digest = hashlib.sha256(json.dumps(data, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
+        target = snap_dir / f"repair_{label}_{digest[:16]}.json"
+        atomic_dump_json(target, data, ensure_ascii=False, indent=2)
+        return target
+
+    # 全新运行也可能尚未发布计划缓存。只能使用已审稿与待审稿共有的原计划。
+    plan_path = None
+    plan = script.get("chapter_outline")
+    if plan:
+        if pending.get("chapter_outline") != plan:
+            raise ValueError("CP3 与待复审稿的计划不一致")
+        plan_path = write_plan_cache(
+            snap_dir / f"repair_plan_{rev[:16]}.json", plan,
+            scope={"book_name": script.get("book_name") or os.getenv("BOOK_NAME"),
+                   "chapter": script.get("chapter_index") or int(os.getenv("NOVEL_CHAPTER") or _mrt.NOVEL_CHAPTER)},
+            script_revision=rev)
+    return (freeze("audited", script), freeze("audit", audit), plan_path,
+            str((cp.get("extra") or {}).get("run_id") or ""))
+
+
 def _persist_repair_round(script: dict, *, round_no: int, audit: "dict | None" = None,
                           novel_text: str = "", repaired_shot_indices=()) -> dict:
     """**修复轮落盘不变量**（M2.2，2026-11-16）：采纳即落盘，先落盘再复审.
@@ -326,11 +368,8 @@ def _persist_repair_round(script: dict, *, round_no: int, audit: "dict | None" =
     `script = _cand` **之前**把它原子写入 `snapshots/repair_round_{k}.json`，
     并原子写指针 `snapshots/_repair_round_pointer.json`。
 
-    为什么不直接改 `step01_resume.json`：`resume.build_manifest` 有一条硬不变量
-    ——快照与审计必须同一 revision（`resume.py` 的 `build_manifest` 会直接抛
-    `ResumeError`）。修后稿 revision 已变、盘上审计仍是修前那份，写进正式清单会
-    让 `resume --dry-run` 失败。因此这里只落「快照 + 指针」，并把
-    `requires_fresh_audit=True` 写成**数据**（"这份稿必须重审"），而不是靠人记。
+    恢复清单单独记录已审稿与待复审稿。常规快照尚未发布时，从 CP3 冻结已审稿，
+    旧审计只能证明旧 revision，采纳稿仍须重新审计。
 
     返回写入记录；**任何失败都不抛**（快照是保护性副作用，不能反过来打断提交）。
     """
@@ -399,6 +438,10 @@ def _persist_repair_round(script: dict, *, round_no: int, audit: "dict | None" =
                     if _p.is_file():
                         _audit_path = str(_p)
                         break
+            _run_id, _plan_path = "", None
+            if _aud_rev and (not _audited or not _audit_path or not Path(_audit_path).is_file()):
+                _audited, _audit_path, _plan_path, _run_id = _cp3_resume_sources(
+                    _mrt.OUTPUT_FILE.parent, snap_dir, audit, script)
             _novel_src = ""
             if novel_text:
                 _nd = _mrt.OUTPUT_FILE.parent / "_resume"
@@ -411,9 +454,13 @@ def _persist_repair_round(script: dict, *, round_no: int, audit: "dict | None" =
             if _audited and _audit_path and _novel_src:
                 _man = _resume.build_pending_manifest(
                     _mrt.OUTPUT_FILE.parent, audited_snapshot_path=_audited,
-                    audit_path=_audit_path, pending_path=path,
-                    round_no=int(round_no), novel_text_path=_novel_src,
+                    audit_path=_audit_path, pending_path=path, run_id=_run_id,
+                    round_no=int(round_no), novel_text_path=_novel_src, plan_path=_plan_path,
                     repaired_shot_indices=rec["repaired_shot_indices"])
+                _resume.validate_static(_man)
+                _resume.validate_semantic(_man)
+                _resume.load_pending_script(_man)
+                rec["audit_path"] = _man["audit_path"]
                 _mp = _mrt.OUTPUT_FILE.parent / _resume.MANIFEST_NAME
                 _adj(_mp, _man, ensure_ascii=False, indent=2)
                 rec["resume_manifest"] = {"path": str(_mp), "written": True,

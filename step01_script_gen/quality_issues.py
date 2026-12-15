@@ -2168,6 +2168,42 @@ def _shot_on_screen_names(shot: dict) -> set:
     return names
 
 
+def _removable_mouth_actor(shot, actor, characters, execution) -> bool:
+    """仅凭完整布局与明确身份确认离画。缺数据、别名在场或窗口声明在场时保留事实。"""
+    from shared import speech_execution as se
+    from shared.dialogue import character_name_map
+    from step01_script_gen.repair_fields import _validate_frame_layouts_invariant
+
+    if (execution.get("status") != se.STATUS_RESOLVED or not isinstance(actor, str)
+            or not actor.strip() or _validate_frame_layouts_invariant(shot)):
+        return False
+    entry = execution["shots"].get(shot.get("index"), {})
+    if not any(b["actor"] == actor for b in entry.get("mouth_blocks", ())):
+        return False
+    try:
+        names = character_name_map(characters)
+    except ValueError:
+        return False
+    layout = shot["frame_layouts"]
+    rows = [item for frame in (layout["ff"], *layout["kfs"], layout["lf"]) for item in frame]
+    if not rows or any(not isinstance(item["name"], str)
+                       or not isinstance(item.get("on_screen", True), bool) for item in rows):
+        return False
+    if actor not in names and not any(item["name"] == actor for item in rows):
+        return False
+    identity = names.get(actor, actor)
+    if identity in {names.get(name, name) for name in _shot_on_screen_names(shot)}:
+        return False
+    for window in entry.get("windows", ()):
+        speaker = window.get("speaker")
+        if (names.get(speaker, speaker) == identity
+                and window.get("voice_delivery") == se.DELIVERY_SPOKEN
+                and (window.get("speaker_visibility") == se.SPEAKER_ON_SCREEN
+                     or window.get("mouth_visibility") in _SPEECH_IN_FRAME_MOUTH)):
+            return False
+    return True
+
+
 def _speech_text_carried(text: str, shot_texts) -> bool:
     """播出文本能否在本镜正文里找到（**确定性、无相似度匹配**）.
 
@@ -2295,15 +2331,16 @@ def _speech_layout_sync_issues(script: dict) -> list[Issue]:
             actor = str(block.get("actor") or "").strip()
             if not actor or not declared_layout or actor in roster:
                 continue
+            removable = _removable_mouth_actor(shot, actor, script.get("characters"), execution)
             issues.append(Issue(
                 code="mouth_block_actor_not_on_screen", severity="hard",
                 message=(
                     f"{label} 的占嘴区间 actor={actor}（{block.get('start_sec')}–"
                     f"{block.get('end_sec')} 秒「{block.get('reason')}」）不在本镜 "
                     "frame_layouts 出镜名单里（出镜："
-                    f"{'、'.join(sorted(roster)) or '无'}）。占嘴区间只对画面内的人"
-                    "有意义；须二选一：①把该角色登记进对应帧 frame_layouts（on_screen=true）"
-                    "并让动作可见；②删掉这条与画面无关的占嘴声明。"),
+                    f"{'、'.join(sorted(roster)) or '无'}）。请核实并补齐对应帧的在场角色与动作。"
+                    + ("若确与画面无关，也可只删该角色的无效占嘴声明，保留其他条目与窗口归属。"
+                       if removable else "现有证据不足以删除占嘴声明，须保留占嘴事实。")),
                 shot_id=index, entity_id=actor, field_path="speech.mouth_blocks",
                 evidence=str(block.get("reason") or "")[:120],
                 repair_targets=[{"shot_id": str(index),

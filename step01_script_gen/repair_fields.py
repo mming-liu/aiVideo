@@ -327,6 +327,25 @@ def _speech_problem_key(problem: dict) -> tuple[str, ...]:
     )
 
 
+def _only_removed_offscreen_blocks(old, new, original, candidate, characters, execution):
+    """只能从修前列表按原顺序删除已核实的无效项，不能靠本次改布局取得授权。"""
+    from step01_script_gen.quality_issues import _removable_mouth_actor
+
+    if not isinstance(old, list) or not isinstance(new, list):
+        return False
+    pos = 0
+    for block in old:
+        if pos < len(new) and block == new[pos]:
+            pos += 1
+            continue
+        if not isinstance(block, dict) or not all(
+            _removable_mouth_actor(shot, block.get("actor"), characters, execution)
+            for shot in (original, candidate)
+        ):
+            return False
+    return pos == len(new)
+
+
 def validate_shot_replacement_invariants(
     orig: dict,
     new: dict,
@@ -412,10 +431,14 @@ def validate_shot_replacement_invariants(
     # A repair can move a window; erasing the action ledger is not a repair.
     old_speech, new_speech = orig.get("speech") or {}, cand.get("speech") or {}
     old_mouth = old_speech.get("mouth_blocks") if isinstance(old_speech, dict) else None
-    if old_mouth and (not isinstance(new_speech, dict) or new_speech.get("mouth_blocks") != old_mouth):
-        return None, "speech_execution: 已有占嘴事实只读，请调整发声窗口，不得删改事实"
-
+    eff_plan = plan if isinstance(plan, dict) else (after_s.get("chapter_outline") or {})
+    execution, before_probs = gate_problems(before_s, plan=eff_plan, include_planned=True)
     if old_mouth:
+        new_mouth = new_speech.get("mouth_blocks") if isinstance(new_speech, dict) else None
+        if new_mouth != old_mouth and (is_hook or not _only_removed_offscreen_blocks(
+                old_mouth, new_mouth, orig, cand, before_s.get("characters"), execution)):
+            return None, "speech_execution: 已有占嘴事实只读，仅可删除已核实未出镜角色的无效声明"
+
         def window_bindings(speech):
             return [{k: v for k, v in w.items() if k not in ("start_sec", "end_sec")}
                     if isinstance(w, dict) else w for w in speech.get("windows") or ()]
@@ -423,8 +446,6 @@ def validate_shot_replacement_invariants(
         if window_bindings(old_speech) != window_bindings(new_speech):
             return None, "speech_execution: 发声归属、文本范围、可见性和同步要求只读"
 
-    eff_plan = plan if isinstance(plan, dict) else (after_s.get("chapter_outline") or {})
-    _, before_probs = gate_problems(before_s, plan=eff_plan, include_planned=True)
     _, after_probs = gate_problems(after_s, plan=eff_plan, include_planned=True)
     before_rej_keys = {_speech_problem_key(p) for p in rejects(before_probs)}
     new_rej = [

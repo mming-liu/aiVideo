@@ -898,15 +898,12 @@ def run(manifest, *, dry_run: bool = False, max_sends: int = 0,
                 label="恢复运行", source_revision=man["script_revision"],
                 restored_shot_indices=_indices, expected_resume_revision=projected_revision)
         except SendBudgetExceeded as exc:
-            print(json.dumps({
-                "status": "BLOCK", "reason": "send_budget_exhausted",
-                "detail": str(exc),
-                "attempts": _guard.attempts,
-                "responses_received": _guard.responses_received,
-                "hook_attempts": _guard.hook_attempts,
-                "hook_responses": _guard.hook_responses,
-                "hook_blocked": _guard.hook_blocked,
-            }, ensure_ascii=False, indent=1))
+            blocked = {"status": "BLOCK", "reason": "send_budget_exhausted", "detail": str(exc)}
+            if _guard is not None:
+                blocked.update(attempts=_guard.attempts, responses_received=_guard.responses_received,
+                               hook_attempts=_guard.hook_attempts, hook_responses=_guard.hook_responses,
+                               hook_blocked=_guard.hook_blocked)
+            print(json.dumps(blocked, ensure_ascii=False, indent=1))
             return 2
         out = {"status": summary.get("status"), "run_id": summary.get("run_id"),
                "repair_outcome": summary.get("repair_outcome"),

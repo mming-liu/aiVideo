@@ -292,11 +292,19 @@ def build_prop_addition_guidance(script, witnesses, source_by_shot, narrow_modes
     )
 
 
+_REPLY_GUIDANCE = (
+    "只修被点名的镜头。指定 write_mode 时严格遵守该镜授权，普通镜头优先用 updates 只交变化字段，"
+    "未改字段省略。仅在确需整镜替换且获准时改用完整 shot，二者不混用。\n"
+    "普通镜头放入 shot_replacements，shot_id 用裸镜号字符串；开场放入 hook_replacement，"
+    "shot_id 为 hook。示例空列表仅表示结构，不得照抄清空原帧或布局。\n"
+)
+
+
 def build_repair_turn(feedback_json: dict, top3_hint: str, retry_feedback: str,
                       effect_conflict_block: str, shots_by_id: dict, picked: dict,
                       allowed_by_target: dict | None = None,
                       auth_guidance: str = "", narrow_modes=None) -> str:
-    """整镜替换任务回合：按镜输出完整替换后的 `shot` 对象."""
+    """按镜授权修复，优先提交变化字段。"""
     ordinary = {t: picked[t] for t in picked if t not in (narrow_modes or {})}
     return (
         "## REPAIR FEEDBACK（按 shot 分组）\n"
@@ -304,11 +312,8 @@ def build_repair_turn(feedback_json: dict, top3_hint: str, retry_feedback: str,
         f"{_json.dumps(feedback_json, ensure_ascii=False, separators=(',', ':'))}\n"
         "```\n\n"
         + top3_hint + retry_feedback + effect_conflict_block +
-        "## TASK（整镜替换修复）\n"
-        + ("请按每镜授权格式修复 `REPAIR FEEDBACK` 点名的镜头；未标窄修的目标返回完整替换镜头对象：\n"
-           if narrow_modes else "请对 `REPAIR FEEDBACK` 点名的每个镜头进行**整镜协调修复**，直接返回完整替换后的镜头对象：\n")
-        + "- 普通镜头放入 `shot_replacements`：`[{\"shot_id\": \"<裸镜号如 4>\", \"shot\": {<完整镜头对象>}}]`；\n"
-        "- `hook` 放入 `hook_replacement`：`{\"shot_id\": \"hook\", \"shot\": {<完整 hook 对象>}}`（未点名勿输出）；\n"
+        "## TASK（按镜定向修复）\n"
+        + _REPLY_GUIDANCE
         + (f"- 响应格式示例：{_mra._repair_answer_example(shots_by_id, ordinary)}\n"
            if ordinary or not narrow_modes else "")
         + "- 修复结果按镜独立验收：某镜问题减少且不引入新阻塞即独立提交锁定；"
@@ -333,9 +338,8 @@ def build_fallback_prompt(base_prompt: str, parts: list, global_block: str,
     """非结构化回退单段 prompt，与结构化请求使用同样写入限制。"""
     ordinary = {t: picked[t] for t in picked if t not in (narrow_modes or {})}
     return base_prompt + (
-        "\n\n# 定向整镜替换修复\n"
-        + ("按每镜授权格式返回 `shot_replacements` 或 `hook_replacement`；只有未标窄修的镜头返回完整 `shot` 对象。"
-           if narrow_modes else '针对下方待修镜头输出 `shot_replacements`（普通镜头用裸镜号如 "4"）或 `hook_replacement` 完整 `shot` 对象。')
+        "\n\n# 定向修复\n"
+        + _REPLY_GUIDANCE
         + (f"格式示例：{_mra._repair_answer_example(shots_by_id, ordinary)}\n"
            if ordinary or not narrow_modes else "\n")
         + "硬约束：保持 index 与镜数不变；台词与 speech.windows 满足语音合同；"

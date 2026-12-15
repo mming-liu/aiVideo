@@ -434,7 +434,7 @@ def _repair_shot_warnings(
                         if local_contract is None else {})
         updates = {tid: _mra.UPDATE_POLICIES[mode] for tid, mode in narrow_modes.items()
                    if mode in _mra.UPDATE_POLICIES}
-        time_targets = {tid for tid, policy in updates.items() if policy.preserve_untouched}
+        preserve_untouched_targets = {tid for tid, policy in updates.items() if policy.preserve_untouched}
 
         shot_items = _mrf.deterministic_lines(records, per_shot_dict.get("shots"), shots_by_id)
         for tid, policy in updates.items():
@@ -501,7 +501,7 @@ def _repair_shot_warnings(
                 shots_by_id, picked, narrow_modes=narrow_modes,
             )
             if literal := _mrp.build_literal_repair_source(
-                script, shots_by_id, {tid for tid in time_targets if narrow_modes[tid] == "time_of_day"}
+                script, shots_by_id, {tid for tid in preserve_untouched_targets if narrow_modes[tid] == "time_of_day"}
                 | scheduled_corrections, novel_text,
             ):
                 input_turn += literal
@@ -523,7 +523,7 @@ def _repair_shot_warnings(
             and _target_id_of(rec.get("shot_id")) in picked
         ]
         if any(k[0] == "speech_mouth_conflict" for tid in picked for k in det.get(tid, ())):
-            guard = ("\n\n占嘴事实、台词正文、说话人和已登记的 mouth_blocks 只读。"
+            guard = ("\n\n对于发声与占嘴冲突的镜头，台词正文、说话人和已登记的 mouth_blocks 只读。"
                      "用原有 updates 修改 speech.windows，保留 voice_ref 和 text_span；"
                      "只能把开口移到同镜可执行的非占嘴区间，不能改成旁白或删占嘴声明。")
             targets = {tid for tid in picked if any(k[0] == "speech_mouth_conflict" for k in det.get(tid, ()))}
@@ -642,9 +642,9 @@ def _repair_shot_warnings(
             )
             break
 
-        if time_targets and parsed.keys() - {"shot_replacements", "hook_replacement", "prop_additions"}:
+        if preserve_untouched_targets and parsed.keys() - {"shot_replacements", "hook_replacement", "prop_additions"}:
             _mtg._record_repair_unusable(repair_diag, rnd, reason="invalid_structure",
-                                         detail="unauthorized top-level field beside time-of-day updates")
+                                         detail="unauthorized top-level field beside preserve_untouched updates")
             break
 
         raw_replacements = parsed.get("shot_replacements")
@@ -726,7 +726,7 @@ def _repair_shot_warnings(
 
         # 仅运行 3 个纯确定性同步，保护非目标镜头不被误改，然后统一重算 timecode
         if local_contract is None:
-            if sync_tids := applied_tids - time_targets:
+            if sync_tids := applied_tids - preserve_untouched_targets:
                 frozen = _mtg._snapshot_untargeted(merged, sync_tids)
                 _apply_repair_deterministic_syncs(
                     merged, changed_tids=sync_tids, frozen_untargeted=frozen, bank=bank,

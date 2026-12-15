@@ -816,3 +816,60 @@ def test_candidate_admission_does_not_authorize_deleting_mouth_facts():
     shifted["speech"]["windows"][0].update(start_sec=3.0, end_sec=8.0)
     result, why = validate_shot_replacement_invariants(original, shifted, script_before=script)
     assert result is not None, why
+
+
+@pytest.mark.parametrize("case", ["offscreen", "onscreen", "alias", "unknown", "incomplete",
+                                  "newly_visible", "ambiguous", "binding", "edited", "in_frame_voice",
+                                  "offscreen_conflict", "empty", "invalid_flag"])
+def test_mouth_deletion_needs_confirmed_original_absence(case):
+    from copy import deepcopy
+
+    from step01_script_gen.orchestrator.repair_apply import _apply_shot_replacements
+
+    window = make_window(speaker=se.SPEAKER_OFF_SCREEN, mouth=se.MOUTH_OUT_OF_FRAME, sync=se.SYNC_NONE)
+    if case == "offscreen_conflict":
+        window.update(start_sec=1.0, end_sec=5.0)
+    shot = make_shot(windows=[make_window() if case == "in_frame_voice" else window])
+    shot["frame_layouts"] = _layout("乙")
+    other = {"actor": "乙", "start_sec": 0.0, "end_sec": 1.0, "reason": "饮水"}
+    shot["speech"]["mouth_blocks"].append(other)
+    script = make_script(shot=shot)
+    script["characters"].append({"identifier": "乙"})
+    if case == "onscreen":
+        shot["frame_layouts"]["lf"] = [{"name": "甲"}]  # on_screen 缺省在场
+    elif case == "alias":
+        script["characters"][0]["aliases"] = ["别名"]
+        shot["frame_layouts"]["kfs"] = [[{"name": "别名"}]]
+        shot["keyframes"] = [{"desc": "画内动作"}]
+    elif case == "unknown":
+        shot["speech"]["mouth_blocks"][0]["actor"] = "身份未明"
+    elif case == "incomplete":
+        del shot["frame_layouts"]["lf"]
+    elif case == "empty":
+        shot["frame_layouts"] = _layout()
+    elif case == "invalid_flag":
+        shot["frame_layouts"]["ff"].append({"name": "甲", "on_screen": None})
+    elif case == "ambiguous":
+        script["characters"][1]["aliases"] = ["甲"]
+
+    updates = {"speech.mouth_blocks": [deepcopy(other)]}
+    if case in ("onscreen", "incomplete"):
+        updates["frame_layouts"] = _layout("乙")
+    elif case == "newly_visible":
+        updates["frame_layouts"] = _layout("甲", "乙")
+    elif case == "binding":
+        updates["speech.windows"] = [make_window()]
+    elif case == "edited":
+        updates["speech.mouth_blocks"][0]["reason"] = "改写"
+    before = deepcopy(script)
+    candidate, count, rejected = _apply_shot_replacements(
+        script, [{"shot_id": str(shot["index"]), "updates": updates}])
+    assert script == before
+    if case == "offscreen":
+        assert "也可只删" in _code_issues(script, _WP3_MOUTH_CODE)[0].message
+        assert count == 1 and not rejected
+        assert candidate["shots"][0]["speech"] == {"mouth_blocks": [other], "windows": [window]}
+        assert not _code_issues(candidate, _WP3_MOUTH_CODE)
+    else:
+        assert count == 0 and candidate == before
+        assert ("发声归属" if case == "binding" else "占嘴事实只读") in rejected[0]["reason"]
