@@ -1124,7 +1124,8 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                                         deadline_monotonic=None, run_deadline_at=None,
                                         service=None,
                                         prior_handoff: dict | None = None,
-                                        budget_max: float | None = None) -> dict:
+                                        budget_max: float | None = None,
+                                        known_characters: "list[str] | tuple[str, ...] | None" = None) -> dict:
     """轻量大纲：至多 `MAX_ATTEMPTS` 次请求；返回与 `generate_outline_result` 同形的结果.
 
     失败（调用失败 / 局部修订未通过 / 过截止）不发分镜请求：`executable=False`，
@@ -1151,6 +1152,15 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     if prior_handoff:  # 前章交接事实只读注入；无前章时提示词保持不变
         from step01_script_gen.chapter_handoff import handoff_prompt_block
         prompt = prompt + "\n" + handoff_prompt_block(prior_handoff)
+    _canonical_chars = list(dict.fromkeys(
+        str(n).strip() for n in (known_characters or ()) if str(n).strip()
+    ))
+    if _canonical_chars:
+        prompt = (
+            prompt
+            + "\n\n## 本章规范角色名册（`speaker` 与 `characters` 必须严格复用以下称谓，严禁另起同义新名）\n"
+            + "、".join(_canonical_chars)
+        )
     _cpath = cache_path_for(cache_path)
     _key = _cache_key(prompt, model)
     res["cache"]["key"] = _key

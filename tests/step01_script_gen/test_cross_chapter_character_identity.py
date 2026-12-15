@@ -170,3 +170,61 @@ def test_transaction_feedback_distinguishes_no_change_from_replacement_missing()
     )
     by_target = {row["target"]: row["code"] for row in fb}
     assert by_target == {"shot_15": "no_change", "shot_16": "replacement_missing"}
+
+
+def test_concurrent_extract_runs_characters_before_outline_and_passes_canonical_roster(monkeypatch, tmp_path):
+    bank = CharacterBank(str(tmp_path / "characters_bank.json"))
+    bank.register_character("已有角色", "方脸", "青袍", chapter_num=1)
+    call_order = []
+    seen = {}
+
+    def fake_extract_chars(novel_text, character_bank, *, prior_handoff=None):
+        call_order.append("characters")
+        return [{"identifier": "临街茶摊伙计", "is_new": True}, {"identifier": "已有角色", "is_new": False}]
+
+    def fake_outline(novel_text, **kwargs):
+        call_order.append("outline")
+        seen["known_characters"] = kwargs.get("known_characters")
+        return {"executable": True, "plan": {}}
+
+    monkeypatch.setattr(character_extractor, "extract_characters", fake_extract_chars)
+    monkeypatch.setattr(lightweight_plan, "generate_lightweight_outline_result", fake_outline)
+    monkeypatch.setattr(lightweight_plan, "plan_mode_setting", lambda: "lightweight")
+    monkeypatch.setattr(lightweight_plan, "preflight_problems", lambda: [])
+
+    concurrent_extract.extract_all_concurrent(
+        "原文",
+        bank,
+        tmp_path / "objects_bank.json",
+        enable_characters=True,
+        enable_scene_objects=False,
+        enable_outline=True,
+    )
+    assert call_order == ["characters", "outline"]
+    assert seen["known_characters"] == ["临街茶摊伙计", "已有角色"]
+
+
+def test_lightweight_outline_injects_known_characters_and_preserves_cache_when_empty():
+    captured_prompts = []
+
+    class _FakeService:
+        def generate(self, req):
+            captured_prompts.append(req.user_prompt)
+            return SimpleNamespace(success=False, text="", error="stop_after_capture")
+
+    lightweight_plan.generate_lightweight_outline_result(
+        "测试原文。",
+        service=_FakeService(),
+        known_characters=["角色甲", "临街茶摊伙计", "角色甲"],
+    )
+    assert len(captured_prompts) == 1
+    assert "## 本章规范角色名册" in captured_prompts[0]
+    assert "角色甲、临街茶摊伙计" in captured_prompts[0]
+
+    res_empty = lightweight_plan.generate_lightweight_outline_result(
+        "测试原文。",
+        service=_FakeService(),
+        known_characters=None,
+    )
+    assert "## 本章规范角色名册" not in captured_prompts[1]
+    assert res_empty["cache"]["key"]

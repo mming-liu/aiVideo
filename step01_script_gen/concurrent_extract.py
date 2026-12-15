@@ -191,6 +191,7 @@ def extract_all_concurrent(
             _outline_budget_max = float(_split_cfg["max_count"] * _split_cfg["hard_max_sec"])
 
     _outline_elapsed: list[float | None] = [None]
+    _canonical_characters: list[str] = []
 
     def _do_outline() -> dict:
         """**结构化**大纲结果（唯一生产入口：紧凑规划 + 确定性验收）."""
@@ -209,6 +210,8 @@ def extract_all_concurrent(
                 }
                 if _outline_budget_max is not None:
                     _kwargs["budget_max"] = _outline_budget_max
+                if _canonical_characters:
+                    _kwargs["known_characters"] = list(_canonical_characters)
                 return generate_lightweight_outline_result(novel_text, **_kwargs)
         except Exception as exc:                       # noqa: BLE001
             _log("[ERROR] 大纲预提取异常: %s: %s" % (type(exc).__name__, exc))
@@ -229,16 +232,31 @@ def extract_all_concurrent(
         else:
             wait_timeout_sec = DEFAULT_WAIT_TIMEOUT_SEC
 
-    tasks = []
+    pre_tasks = []
     if enable_characters:
-        tasks.append(("characters", _do_characters))
+        pre_tasks.append(("characters", _do_characters))
     if enable_scene_objects:
-        tasks.append(("scene_objects", _do_scene_objects))
-    if enable_outline:
-        tasks.append(("outline", _do_outline))
+        pre_tasks.append(("scene_objects", _do_scene_objects))
     _pre_t0 = time.monotonic()
-    results = _run_tasks(tasks, timeout_sec=float(wait_timeout_sec), log=_log)
+    results = _run_tasks(pre_tasks, timeout_sec=float(wait_timeout_sec), log=_log) if pre_tasks else {}
+
+    _seen_chars: list[str] = []
+    for _c in (results.get("characters") or []):
+        if isinstance(_c, dict) and str(_c.get("identifier") or "").strip():
+            _seen_chars.append(str(_c["identifier"]).strip())
+    if character_bank is not None and hasattr(character_bank, "get_all_identifiers"):
+        for _ident in (character_bank.get_all_identifiers() or ()):
+            if str(_ident or "").strip():
+                _seen_chars.append(str(_ident).strip())
+    _canonical_characters[:] = list(dict.fromkeys(_seen_chars))
+
     if enable_outline:
+        outline_results = _run_tasks(
+            [("outline", _do_outline)],
+            timeout_sec=float(wait_timeout_sec),
+            log=_log,
+        )
+        results.update(outline_results)
         results["outline_elapsed_sec"] = (
             _outline_elapsed[0] if _outline_elapsed[0] is not None
             else round(time.monotonic() - _pre_t0, 3)
