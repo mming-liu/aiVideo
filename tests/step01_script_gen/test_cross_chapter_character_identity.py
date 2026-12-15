@@ -679,3 +679,80 @@ def test_duplicate_injection_prompt_motion_guides_single_side_repair():
     assert issue.repair_targets == [{"shot_id": "16", "field_path": "motion_desc"}]
     assert "严禁将两侧字段同步改写成同一句新话" in issue.message
     assert "保留 prompt 静态总构图不动" in issue.message
+
+
+def test_role_anchor_strips_cross_character_comparison_clauses():
+    from types import SimpleNamespace
+    from step01_script_gen.constraints.role_anchor import RoleAnchorConstraint
+
+    ctx = SimpleNamespace(
+        script={
+            "characters": [
+                {"identifier": "角色甲", "static_features": "国字脸，剑眉星目"},
+                {
+                    "identifier": "角色乙",
+                    "static_features": "五官相貌与角色甲一般无二，剑眉星目，比角色甲结实，短褐",
+                },
+            ],
+            "shots": [],
+        },
+        characters_bank={"角色甲": {"static_features": "国字脸，剑眉星目"}},
+    )
+    anchors = RoleAnchorConstraint._anchor_map(ctx)
+    assert anchors["角色甲"] == "国字脸，剑眉星目"
+    assert "角色甲" not in anchors["角色乙"]
+    assert "剑眉星目" in anchors["角色乙"]
+    assert "短褐" in anchors["角色乙"]
+
+
+def test_subject_only_repair_accepts_nested_frame_layouts_and_rejects_invalid():
+    import pytest
+    from step01_script_gen.orchestrator.repair_apply import (
+        _apply_updates_dict,
+        _check_subject_updates,
+        prepare_narrow_replacements,
+    )
+
+    shot = {
+        "index": 7,
+        "ff_desc": "室内炕边",
+        "lf_desc": "室内炕边",
+        "keyframes": [{"desc": "kf0"}, {"desc": "kf1"}],
+        "frame_layouts": {
+            "ff": [{"name": "角色甲", "presence": "present", "on_screen": True}],
+            "lf": [{"name": "角色甲", "presence": "present", "on_screen": True}],
+            "kfs": [[{"name": "角色甲"}], [{"name": "角色甲"}]],
+        },
+    }
+    valid_updates = {
+        "frame_layouts": {
+            "ff": [{"name": "角色甲", "on_screen": True}, {"name": "角色乙", "on_screen": True}],
+            "lf": [{"name": "角色甲", "on_screen": True}, {"name": "角色乙", "on_screen": True}],
+            "kfs": [
+                [{"name": "角色甲"}, {"name": "角色乙"}],
+                [{"name": "角色甲"}, {"name": "角色乙"}],
+            ],
+        },
+    }
+    _check_subject_updates(shot, valid_updates)
+
+    compiled, _, rejected = prepare_narrow_replacements(
+        [{"shot_id": "7", "updates": valid_updates}],
+        {"shots": [shot]},
+        {"7": shot},
+        {"7": "subject"},
+        {"7": []},
+        {"7": "SUBJECT_MISSING"},
+    )
+    assert not rejected
+    assert len(compiled) == 1
+    _apply_updates_dict(shot, compiled[0]["updates"])
+    assert len(shot["frame_layouts"]["ff"]) == 2
+    assert len(shot["frame_layouts"]["kfs"][0]) == 2
+
+    with pytest.raises(ValueError):
+        _check_subject_updates(shot, {"frame_layouts": {"unknown_slot": []}})
+    with pytest.raises(ValueError):
+        _check_subject_updates(shot, {"frame_layouts": {"ff": "not-a-list"}})
+    with pytest.raises(ValueError):
+        _check_subject_updates(shot, {"frame_layouts": {"kfs": [[{"name": "角色甲"}]]}})

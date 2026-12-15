@@ -256,9 +256,38 @@ def _repair_answer_example(shots_by_id: dict, picked, allowed_by_target=None,
 _SUBJECT_KF_PATH = re.compile(r"(frame_layouts\.kfs|keyframes)\.(0|[1-9][0-9]*)(\.desc)?$")
 
 
+def _expand_subject_nested_frame_layouts(shot: dict, updates: dict) -> dict:
+    """将 subject-only 修复中的嵌套 `frame_layouts` 字典展平为合法槽位路径."""
+    if not isinstance(updates, dict) or "frame_layouts" not in updates:
+        return updates
+    fl_patch = updates["frame_layouts"]
+    if not isinstance(fl_patch, dict) or not fl_patch:
+        raise ValueError("subject-only repair cannot write 'frame_layouts'")
+    fl = shot.get("frame_layouts")
+    fl_kfs = fl.get("kfs") if isinstance(fl, dict) else None
+    expanded = {k: v for k, v in updates.items() if k != "frame_layouts"}
+    for subkey, subval in fl_patch.items():
+        sk = str(subkey)
+        if sk in ("ff", "lf"):
+            if not isinstance(subval, list):
+                raise ValueError(f"subject-only repair frame_layouts.{sk} must be a list")
+            expanded[f"frame_layouts.{sk}"] = subval
+        elif sk == "kfs":
+            if (not isinstance(subval, list) or not isinstance(fl_kfs, list)
+                    or len(subval) != len(fl_kfs)
+                    or not all(isinstance(elem, list) for elem in subval)):
+                raise ValueError("subject-only repair frame_layouts.kfs must match keyframe list length")
+            for idx, elem in enumerate(subval):
+                expanded[f"frame_layouts.kfs.{idx}"] = elem
+        else:
+            raise ValueError(f"subject-only repair cannot write 'frame_layouts.{sk}'")
+    return expanded
+
+
 def _check_subject_updates(shot, updates):
     if not isinstance(updates, dict) or not updates:
         raise ValueError("subject-only repair requires a nonempty updates object")
+    updates = _expand_subject_nested_frame_layouts(shot, updates)
     frames = shot.get("keyframes") or []
     fl = shot.get("frame_layouts")
     fl_kfs = fl.get("kfs") if isinstance(fl, dict) else []
@@ -343,6 +372,11 @@ def prepare_narrow_replacements(replacements, script, shots, modes, witnesses, s
             if policy := UPDATE_POLICIES.get(mode):
                 if item.keys() != {"shot_id", "updates"}:
                     raise ValueError(f"{mode} repair accepts updates only, not a whole shot")
+                if mode == "subject" and isinstance(item["updates"], dict) and "frame_layouts" in item["updates"]:
+                    item = {
+                        **item,
+                        "updates": _expand_subject_nested_frame_layouts(shots[tid], item["updates"]),
+                    }
                 policy.validate(shots[tid], item["updates"])
                 if mode == "speech_timing" and "duration_sec" in item["updates"]:
                     from step01_script_gen.timecode import speech_duration_limit, speech_extension_room

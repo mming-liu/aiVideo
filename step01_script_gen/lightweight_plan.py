@@ -1166,7 +1166,8 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             _roster_items.append(f"{_cn}（{_hint}）" if _hint else _cn)
         prompt = (
             prompt
-            + "\n\n## 本章规范角色名册（`characters` 优先写规范名，`speaker` 可按原文场景使用规范名或已登记的通用称谓，"
+            + "\n\n## 本章规范角色名册（`characters` 优先写规范名，`speaker` 可按原文场景使用规范名或已登记的通用称谓；"
+            + "所有角色名必须逐字精确复制本名册 `identifier` 或已登记 `address_forms`，严禁改写同音字或异体字，"
             + "注意区分不同人物/场景的称谓，严禁另起未登记新名）\n"
             + "、".join(_roster_items)
         )

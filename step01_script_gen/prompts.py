@@ -146,7 +146,10 @@ def _build_character_anchors(bank) -> str:
                 if static or dynamic:
                     features = f"{static} {dynamic}".strip()
                     anchors.append(f"{ident}，{features}")
-        return "\n".join(anchors) if anchors else "无已知角色"
+        if not anchors:
+            return "无已知角色"
+        header = "（以下角色名在 main_subject、frame_layouts[].name、speech.windows 中必须逐字精确复制，严禁改写同音字或异体字）"
+        return f"{header}\n" + "\n".join(anchors)
     except Exception:
         return "无已知角色"
 

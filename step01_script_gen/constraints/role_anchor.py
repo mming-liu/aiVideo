@@ -191,6 +191,7 @@ class RoleAnchorConstraint(Constraint):
             if name:
                 bank[name] = character
 
+        all_known_names = {str(n).strip() for n in bank.keys() if str(n).strip()}
         anchors: dict[str, str] = {}
         for name, character in bank.items():
             if isinstance(character, dict):
@@ -205,9 +206,24 @@ class RoleAnchorConstraint(Constraint):
                 )
             features = str(features or "").strip()
             if features:
+                other_names = {n for n in all_known_names if n != str(name).strip()}
+                features = RoleAnchorConstraint._strip_cross_character_comparisons(
+                    features, other_names
+                )
                 # Identity descriptions must retain complete source phrases.
                 anchors[str(name)] = features
         return anchors
+
+    @staticmethod
+    def _strip_cross_character_comparisons(features: str, other_names: set[str]) -> str:
+        """剔除特征描述中引用其他角色名的比较性分句，避免触发画外角色名泄漏."""
+        if not features or not other_names:
+            return features
+        clauses = [c.strip() for c in re.split(r"[，,；;]+", features) if c.strip()]
+        if not clauses:
+            return features
+        kept = [c for c in clauses if not any(other in c for other in other_names)]
+        return "，".join(kept) if kept else features
 
     @staticmethod
     def _on_screen_names(shot: dict) -> "tuple[set, bool]":
