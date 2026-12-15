@@ -3216,6 +3216,22 @@ def _is_local_body_immerse(tail: str, hit: str) -> bool:
     return False
 
 
+_IN_FRAME_WALK_FOLLOWERS = frozenset({"到", "向", "近", "进", "入", "出", "至", "回", "来"})
+
+
+def _is_in_frame_walk(tail: str, hit: str) -> bool:
+    """命中「已走」时，若后紧跟趋向/位置词（如「已走到门边」）则视为画内走动."""
+    if hit != "已走":
+        return False
+    pos = tail.find("已走")
+    while pos >= 0:
+        next_idx = pos + 2
+        if next_idx < len(tail) and tail[next_idx] in _IN_FRAME_WALK_FOLLOWERS:
+            return True
+        pos = tail.find("已走", pos + 2)
+    return False
+
+
 def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
     """P0-1: frame_layouts ff/lf on_screen 与 ff_desc/lf_desc 空镜/离场语义矛盾硬门."""
     layouts = shot.get("frame_layouts")
@@ -3245,7 +3261,7 @@ def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
                     continue
                 tail = clause[pos + len(name):]
                 hit = _has_unnegated_marker(tail, _EXIT_HIDDEN_MARKERS)
-                if hit and not _is_local_body_immerse(tail, hit):
+                if hit and not _is_local_body_immerse(tail, hit) and not _is_in_frame_walk(tail, hit):
                     flagged_indices.add(idx)
                     issues.append(Issue(
                         code="frame_layout_desc_contradiction",
@@ -3611,12 +3627,18 @@ def _script_preflight_issues(script: dict) -> list[Issue]:
         if code not in _PREFLIGHT_GATE_CODES:
             continue
         severity = str(rec.get("severity") or "advisory")
+        shot_id = rec.get("shot")
+        frame_id = str(rec.get("frame") or "")
+        repair_targets = None
+        if code == "duplicate_injection" and frame_id == "prompt↔motion_desc" and shot_id is not None:
+            repair_targets = [{"shot_id": str(shot_id), "field_path": "motion_desc"}]
         out.append(Issue(
             code=code, severity=severity,
             message=str(rec.get("message") or ""),
-            shot_id=rec.get("shot"),
-            frame_id=str(rec.get("frame") or ""),
+            shot_id=shot_id,
+            frame_id=frame_id,
             field_path=code,
+            repair_targets=repair_targets,
             repairable=severity in ("hard", "visual_risk")))
     return out
 

@@ -626,3 +626,56 @@ def test_frame_layout_desc_contradiction_allows_local_body_immerse_but_catches_f
     bad_issues = qi._frame_layout_desc_contradiction_issues(bad_shot, 2)
     assert len(bad_issues) == 1
     assert bad_issues[0].code == "frame_layout_desc_contradiction"
+
+
+def test_frame_layout_desc_contradiction_allows_in_frame_walk_but_catches_walk_away():
+    from step01_script_gen import quality_issues as qi
+
+    ok_shot = {
+        "index": 1,
+        "lf_desc": "角色甲已走到门边，角色乙跟在他身后",
+        "frame_layouts": {
+            "ff": [],
+            "lf": [{"name": "角色甲", "presence": "present", "on_screen": True}],
+            "kfs": [],
+        },
+    }
+    assert qi._frame_layout_desc_contradiction_issues(ok_shot, 1) == []
+
+    bad_shot = {
+        "index": 2,
+        "lf_desc": "角色甲已走远，巷口只余空荡青石板路",
+        "frame_layouts": {
+            "ff": [],
+            "lf": [{"name": "角色甲", "presence": "present", "on_screen": True}],
+            "kfs": [],
+        },
+    }
+    bad_issues = qi._frame_layout_desc_contradiction_issues(bad_shot, 2)
+    assert len(bad_issues) == 1
+    assert bad_issues[0].code == "frame_layout_desc_contradiction"
+
+
+def test_duplicate_injection_prompt_motion_guides_single_side_repair():
+    from step01_script_gen import quality_issues as qi
+
+    shared_text = "仰面躺在杂草堆上，头枕手臂，目光投向庙顶破洞透下的阳光"
+    script = {
+        "shots": [
+            {
+                "index": 16,
+                "prompt": f"中景，{shared_text}，画面光影柔和",
+                "motion_desc": f"0-3秒：{shared_text}，镜头缓缓上摇",
+                "ff_desc": "中景，人物立于门边",
+                "lf_desc": "中景，人物仰卧草堆",
+            },
+        ],
+    }
+    issues = qi._script_preflight_issues(script)
+    dup_issues = [i for i in issues if i.code == "duplicate_injection"]
+    assert len(dup_issues) == 1
+    issue = dup_issues[0]
+    assert issue.frame_id == "prompt↔motion_desc"
+    assert issue.repair_targets == [{"shot_id": "16", "field_path": "motion_desc"}]
+    assert "严禁将两侧字段同步改写成同一句新话" in issue.message
+    assert "保留 prompt 静态总构图不动" in issue.message

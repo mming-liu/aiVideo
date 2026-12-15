@@ -382,10 +382,22 @@ def _duplicate_cross_field(texts: dict) -> list[tuple[str, str]]:
             for p in range(0, max(0, len(ta) - 24 + 1)):
                 win = ta[p:p + 24]
                 if win and win in tb:
+                    pair_label = f"{a}↔{b}"
+                    if pair_label == "prompt↔motion_desc":
+                        guidance = (
+                            "；严禁将两侧字段同步改写成同一句新话，"
+                            "请保留 prompt 静态总构图不动，仅用时间段与镜头运动语言改写 motion_desc，"
+                            "确保与 prompt 无 ≥24 字连续相同文本"
+                        )
+                    else:
+                        guidance = (
+                            "；严禁将两侧字段同步改写成同一句新话，"
+                            "请仅改写其中一侧，确保无 ≥24 字连续相同文本"
+                        )
                     issues.append((
-                        f"{a}↔{b}",
-                        "描述块跨字段重复注入（%s ↔ %s）：「%s…」整块搬运"
-                        % (a, b, win[:24])))
+                        pair_label,
+                        "描述块跨字段重复注入（%s ↔ %s）：「%s…」整块搬运%s"
+                        % (a, b, win[:24], guidance)))
                     break
     return issues
 
