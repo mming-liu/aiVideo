@@ -140,7 +140,7 @@ def extract_all_concurrent(
                       or episode_index_of(_cur_dir) is not None)
     _prior_handoff_revision = ""
     _prior_handoff_facts = None
-    if enable_outline or _is_sub_ep:
+    if enable_outline or enable_characters or _is_sub_ep:
         try:
             _prior = load_prior_handoff(_cur_dir)
         except Exception as _prior_exc:  # noqa: BLE001 - 读取失败=不注入（与旧行为一致）
@@ -153,11 +153,17 @@ def extract_all_concurrent(
             _prior_handoff_revision = str(
                 _prior_handoff.get("script_revision") or "").strip()
 
+    _prior_dead_characters: set[str] = set()
+    if isinstance(_prior_handoff_facts, dict):
+        for _cname, _cstate in (_prior_handoff_facts.get("characters") or {}).items():
+            if isinstance(_cstate, dict) and _cstate.get("alive") is False and str(_cname).strip():
+                _prior_dead_characters.add(str(_cname).strip())
+
     def _do_characters() -> list[dict] | None:
         from shared.call_ledger import call_phase
         from step01_script_gen.character_extractor import extract_characters
         with call_phase("characters"):
-            return extract_characters(novel_text, character_bank)
+            return extract_characters(novel_text, character_bank, prior_handoff=_prior_handoff_facts)
 
     def _do_scene_objects() -> list[dict] | None:
         from shared.call_ledger import call_phase
@@ -242,6 +248,7 @@ def extract_all_concurrent(
     # A3：把**冻结**的前章交接修订号随预提取结果一起交还入口；commit 阶段用它
     # 写 `step01_commit.json`，不再重新读盘。空串 = 本轮没有注入前章事实。
     results["prior_handoff_revision"] = _prior_handoff_revision
+    results["prior_dead_characters"] = _prior_dead_characters
     return results
 
 

@@ -321,9 +321,16 @@ def main() -> int:
                 _mrt._logger.warn("[WARN] 角色预提取未产出（不写库；既有角色库原样保留）")
             else:
                 pre_extracted_chars = chars
+                prior_dead_chars = set(pre_results.get("prior_dead_characters") or ())
                 for c in chars:
                     ident = c.get("identifier", "")
                     if not ident:
+                        continue
+                    if ident in prior_dead_chars and character_bank.get_character(ident) is not None:
+                        _mrt._logger.warn(
+                            f"[WARN] 角色「{ident}」在前章已故（alive=false）且已存在于角色库，"
+                            "跳过本章常服覆写与新注册，保留既有常服基线"
+                        )
                         continue
                     if c.get("is_new", True):
                         character_bank.register_character(
