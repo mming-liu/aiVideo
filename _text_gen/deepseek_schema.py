@@ -476,6 +476,17 @@ _HOOK = {
 # 角色提取
 # ========================================================================
 
+_ADDRESS_FORM = {
+    "type": "object",
+    "properties": {
+        "term": {"type": "string"},
+        "by": {"type": "string"},
+        "context": {"type": "string"},
+    },
+    "required": ["term", "by", "context"],
+    "additionalProperties": False,
+}
+
 _CHARACTER = {
     "type": "object",
     "properties": {
@@ -484,12 +495,13 @@ _CHARACTER = {
         "age_range": {"type": "string", "enum": ["young", "middle", "old"]},
         "static_features": {"type": "string"},
         "dynamic_features": {"type": "string"},
+        "address_forms": {"type": "array", "items": _ADDRESS_FORM},
         "is_visible": {"type": "boolean"},
         "is_new": {"type": "boolean"},
     },
     "required": [
         "identifier", "gender", "age_range",
-        "static_features", "dynamic_features",
+        "static_features", "dynamic_features", "address_forms",
         "is_visible", "is_new",
     ],
     "additionalProperties": False,

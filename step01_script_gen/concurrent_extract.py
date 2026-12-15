@@ -192,6 +192,7 @@ def extract_all_concurrent(
 
     _outline_elapsed: list[float | None] = [None]
     _canonical_characters: list[str] = []
+    _character_address_forms: dict[str, list[dict]] = {}
 
     def _do_outline() -> dict:
         """**结构化**大纲结果（唯一生产入口：紧凑规划 + 确定性验收）."""
@@ -212,6 +213,10 @@ def extract_all_concurrent(
                     _kwargs["budget_max"] = _outline_budget_max
                 if _canonical_characters:
                     _kwargs["known_characters"] = list(_canonical_characters)
+                if _character_address_forms:
+                    _kwargs["character_address_forms"] = {
+                        k: [dict(f) for f in v] for k, v in _character_address_forms.items()
+                    }
                 return generate_lightweight_outline_result(novel_text, **_kwargs)
         except Exception as exc:                       # noqa: BLE001
             _log("[ERROR] 大纲预提取异常: %s: %s" % (type(exc).__name__, exc))
@@ -240,15 +245,36 @@ def extract_all_concurrent(
     _pre_t0 = time.monotonic()
     results = _run_tasks(pre_tasks, timeout_sec=float(wait_timeout_sec), log=_log) if pre_tasks else {}
 
+    from shared.character_bank import CharacterBank
+
     _seen_chars: list[str] = []
+    _forms_acc: dict[str, list[dict]] = {}
     for _c in (results.get("characters") or []):
         if isinstance(_c, dict) and str(_c.get("identifier") or "").strip():
-            _seen_chars.append(str(_c["identifier"]).strip())
+            _cid = str(_c["identifier"]).strip()
+            _seen_chars.append(_cid)
+            _c_forms = CharacterBank._normalize_address_forms(_c.get("address_forms"), canonical=_cid)
+            if _c_forms:
+                _forms_acc[_cid] = CharacterBank._normalize_address_forms(
+                    [*(_forms_acc.get(_cid) or []), *_c_forms], canonical=_cid,
+                )
     if character_bank is not None and hasattr(character_bank, "get_all_identifiers"):
         for _ident in (character_bank.get_all_identifiers() or ()):
             if str(_ident or "").strip():
-                _seen_chars.append(str(_ident).strip())
+                _bid = str(_ident).strip()
+                _seen_chars.append(_bid)
+                _bchar = character_bank.get_character(_bid) if hasattr(character_bank, "get_character") else None
+                if isinstance(_bchar, dict):
+                    _b_forms = CharacterBank._normalize_address_forms(
+                        _bchar.get("address_forms"), canonical=_bid,
+                    )
+                    if _b_forms:
+                        _forms_acc[_bid] = CharacterBank._normalize_address_forms(
+                            [*(_forms_acc.get(_bid) or []), *_b_forms], canonical=_bid,
+                        )
     _canonical_characters[:] = list(dict.fromkeys(_seen_chars))
+    _character_address_forms.clear()
+    _character_address_forms.update({k: v for k, v in _forms_acc.items() if v})
 
     if enable_outline:
         outline_results = _run_tasks(

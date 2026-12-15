@@ -228,3 +228,231 @@ def test_lightweight_outline_injects_known_characters_and_preserves_cache_when_e
     )
     assert "## 本章规范角色名册" not in captured_prompts[1]
     assert res_empty["cache"]["key"]
+
+
+def test_character_bank_address_forms_disambiguation_and_global_map(tmp_path):
+    bank = CharacterBank(str(tmp_path / "characters_bank.json"))
+    bank.register_character(
+        "角色甲",
+        "方脸",
+        "青袍",
+        chapter_num=1,
+        address_forms=[
+            {"term": "甲检校", "by": "", "context": "官职通用"},
+            {"term": "大人", "by": "角色丙", "context": "下属敬称"},
+            {"term": "角色甲", "by": "", "context": "自身名称应被过滤"},
+        ],
+    )
+    bank.register_character(
+        "角色乙",
+        "圆脸",
+        "紫袍",
+        chapter_num=1,
+        address_forms=[
+            {"term": "大人", "by": "角色甲", "context": "下属敬称"},
+        ],
+    )
+    # 增量合并去重，不覆盖既有条目
+    bank.update_address_forms("角色甲", [
+        {"term": "甲检校", "by": "", "context": "重复应去重"},
+        {"term": "大人", "by": "角色丁", "context": "下属敬称"},
+    ])
+    char_a = bank.get_character("角色甲")
+    assert len(char_a["address_forms"]) == 3
+    assert bank.resolve_character("大人", addressed_by="角色丙")["identifier"] == "角色甲"
+    assert bank.resolve_character("大人", addressed_by="角色甲")["identifier"] == "角色乙"
+    assert bank.resolve_character("大人") is None
+    assert bank.get_character("甲检校")["identifier"] == "角色甲"
+    assert bank.resolve_canonical_name("甲检校") == "角色甲"
+    assert bank.get_unique_alias_map() == {"甲检校": "角色甲"}
+
+
+def test_extractor_and_writeback_preserve_address_forms_and_deceased_baseline(monkeypatch, tmp_path):
+    bank = CharacterBank(str(tmp_path / "characters_bank.json"))
+    bank.register_character("已故角色", "方脸", "素白长袍", chapter_num=1)
+    bank.register_character(
+        "角色甲",
+        "剑眉",
+        "玄衣",
+        chapter_num=1,
+        address_forms=[
+            {"term": "甲检校", "by": "", "context": "官职"},
+            {"term": "大人", "by": "角色乙", "context": "敬称"},
+        ],
+    )
+    captured = {}
+
+    def fake_generate(req):
+        captured["prompt"] = req.user_prompt
+        return SimpleNamespace(success=True, text=json.dumps({"characters": []}, ensure_ascii=False), error="")
+
+    monkeypatch.setattr(character_extractor, "create_service", lambda: SimpleNamespace(generate=fake_generate))
+    character_extractor.extract_characters(
+        "原文", bank, prior_handoff={"characters": {"已故角色": {"alive": False}}},
+    )
+    assert "通用称谓：甲检校；角色乙称「大人」" in captured["prompt"]
+    assert "已故角色【已故】" in captured["prompt"]
+
+    extracted = [
+        {"identifier": "已故角色", "dynamic_features": "破旧短褐", "is_new": False, "address_forms": []},
+        {
+            "identifier": "角色甲",
+            "dynamic_features": "常服紫袍",
+            "is_new": False,
+            "address_forms": [{"term": "老甲", "by": "角色丙", "context": "直呼"}],
+        },
+    ]
+    step01_main._apply_extracted_characters_to_bank(
+        extracted, bank, 2, prior_dead_characters={"已故角色"},
+    )
+    assert bank.get_character("已故角色")["dynamic_features"] == "素白长袍"
+    synced = step01_main._sync_script_characters_address_forms(
+        [{"identifier": "角色甲", "address_forms": []}], bank,
+    )
+    assert synced[0]["aliases"] == ["甲检校"]
+    assert len(synced[0]["address_forms"]) == 3
+
+
+def test_quality_issues_accepts_registered_general_address_form_and_rejects_shared_or_unknown():
+    from step01_script_gen import quality_issues as qi
+
+    script = {
+        "chapter_outline": {
+            "dialogue_lines": ["开始。", "停下。"],
+            "narration_lines": [],
+            "lightweight_plan": {"contract_version": "lightweight_outline.v1"},
+            "voice_units": [
+                {"unit_uid": "d01", "source_kind": "novel_speech", "speaker": "甲检校", "echo_text": "开始。", "voice_delivery": "spoken"},
+                {"unit_uid": "d02", "source_kind": "novel_speech", "speaker": "大人", "echo_text": "停下。", "voice_delivery": "spoken"},
+            ],
+            "speech": {
+                "schema": "speech_execution.v1",
+                "version": 1,
+                "voices": {
+                    "D1": {"voice_delivery": "spoken", "unit_uid": "d01"},
+                    "D2": {"voice_delivery": "spoken", "unit_uid": "d02"},
+                },
+            },
+        },
+        "characters": [
+            {
+                "identifier": "角色甲",
+                "address_forms": [
+                    {"term": "甲检校", "by": "", "context": "官职"},
+                    {"term": "大人", "by": "角色乙", "context": "敬称"},
+                ],
+            },
+            {
+                "identifier": "角色丙",
+                "address_forms": [
+                    {"term": "大人", "by": "角色甲", "context": "敬称"},
+                ],
+            },
+        ],
+        "shots": [
+            {
+                "index": 1,
+                "duration_sec": 4.0,
+                "narration_segment": "开始。",
+                "subtitle": "开始。",
+                "plan_refs": {"voice_refs": ["D1"]},
+                "frame_layouts": {
+                    "ff": [{"name": "角色甲", "presence": "present", "on_screen": True}],
+                    "lf": [{"name": "角色甲", "presence": "present", "on_screen": True}],
+                    "kfs": [],
+                },
+                "speech": {
+                    "version": "speech_execution.v1",
+                    "windows": [{
+                        "voice_ref": "D1",
+                        "speaker": "甲检校",
+                        "voice_delivery": "spoken",
+                        "speaker_visibility": "on_screen",
+                        "mouth_visibility": "visible",
+                        "start_sec": 0.5,
+                        "end_sec": 2.0,
+                        "text_span": [0, 3],
+                        "sync_requirement": "precise",
+                        "text": "开始。",
+                    }],
+                    "mouth_blocks": [{"actor": "甲检校", "start_sec": 2.1, "end_sec": 2.8, "reason": "饮茶"}],
+                },
+            },
+            {
+                "index": 2,
+                "duration_sec": 4.0,
+                "narration_segment": "停下。",
+                "subtitle": "停下。",
+                "plan_refs": {"voice_refs": ["D2"]},
+                "frame_layouts": {
+                    "ff": [{"name": "角色甲", "presence": "present", "on_screen": True}],
+                    "lf": [{"name": "角色甲", "presence": "present", "on_screen": True}],
+                    "kfs": [],
+                },
+                "speech": {
+                    "version": "speech_execution.v1",
+                    "windows": [{
+                        "voice_ref": "D2",
+                        "speaker": "大人",
+                        "voice_delivery": "spoken",
+                        "speaker_visibility": "on_screen",
+                        "mouth_visibility": "visible",
+                        "start_sec": 0.5,
+                        "end_sec": 2.0,
+                        "text_span": [0, 3],
+                        "sync_requirement": "precise",
+                        "text": "停下。",
+                    }],
+                },
+            },
+            {
+                "index": 3,
+                "narration_segment": "路人甲说话。",
+                "subtitle": "路人甲说话。",
+                "frame_layouts": {
+                    "ff": [{"name": "无关路人", "presence": "present", "on_screen": True}],
+                    "lf": [{"name": "无关路人", "presence": "present", "on_screen": True}],
+                    "kfs": [],
+                },
+            },
+            {
+                "index": 4,
+                "narration_segment": "继续。",
+                "subtitle": "继续。",
+                "frame_layouts": {
+                    "ff": [{"name": "无关路人", "presence": "present", "on_screen": True}],
+                    "lf": [{"name": "无关路人", "presence": "present", "on_screen": True}],
+                    "kfs": [],
+                },
+            },
+        ],
+    }
+
+    speech_issues = qi._speech_layout_sync_issues(script)
+    assert [i.shot_id for i in speech_issues if i.code == "speech_speaker_not_on_screen"] == [2]
+    assert [i.code for i in speech_issues if i.code == "mouth_block_actor_not_on_screen"] == []
+
+    roster_issues = qi._character_roster_and_subject_issues(script)
+    assert [i.entity_id for i in roster_issues if i.code == "character_missing_from_roster"] == ["无关路人"]
+
+
+def test_lightweight_outline_renders_address_forms_hint():
+    captured_prompts = []
+
+    class _FakeService:
+        def generate(self, req):
+            captured_prompts.append(req.user_prompt)
+            return SimpleNamespace(success=False, text="", error="stop_after_capture")
+
+    lightweight_plan.generate_lightweight_outline_result(
+        "测试原文。",
+        service=_FakeService(),
+        known_characters=["角色甲"],
+        character_address_forms={
+            "角色甲": [
+                {"term": "甲检校", "by": "", "context": "官职"},
+                {"term": "大人", "by": "角色乙", "context": "敬称"},
+            ],
+        },
+    )
+    assert "角色甲（通用称谓：甲检校；角色乙称「大人」）" in captured_prompts[0]

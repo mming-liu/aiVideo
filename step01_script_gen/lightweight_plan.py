@@ -1125,7 +1125,8 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                                         service=None,
                                         prior_handoff: dict | None = None,
                                         budget_max: float | None = None,
-                                        known_characters: "list[str] | tuple[str, ...] | None" = None) -> dict:
+                                        known_characters: "list[str] | tuple[str, ...] | None" = None,
+                                        character_address_forms: "dict[str, list[dict]] | None" = None) -> dict:
     """轻量大纲：至多 `MAX_ATTEMPTS` 次请求；返回与 `generate_outline_result` 同形的结果.
 
     失败（调用失败 / 局部修订未通过 / 过截止）不发分镜请求：`executable=False`，
@@ -1155,11 +1156,19 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _canonical_chars = list(dict.fromkeys(
         str(n).strip() for n in (known_characters or ()) if str(n).strip()
     ))
+    _addr_forms = character_address_forms if isinstance(character_address_forms, dict) else {}
     if _canonical_chars:
+        from shared.character_bank import CharacterBank
+
+        _roster_items = []
+        for _cn in _canonical_chars:
+            _hint = CharacterBank.format_address_forms_hint(_addr_forms.get(_cn))
+            _roster_items.append(f"{_cn}（{_hint}）" if _hint else _cn)
         prompt = (
             prompt
-            + "\n\n## 本章规范角色名册（`speaker` 与 `characters` 必须严格复用以下称谓，严禁另起同义新名）\n"
-            + "、".join(_canonical_chars)
+            + "\n\n## 本章规范角色名册（`characters` 优先写规范名，`speaker` 可按原文场景使用规范名或已登记的通用称谓，"
+            + "注意区分不同人物/场景的称谓，严禁另起未登记新名）\n"
+            + "、".join(_roster_items)
         )
     _cpath = cache_path_for(cache_path)
     _key = _cache_key(prompt, model)

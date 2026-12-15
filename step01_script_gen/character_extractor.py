@@ -38,6 +38,7 @@ CHARACTER_EXTRACTION_PROMPT = """
       "age_range": "young(青年) / middle(中年) / old(老年)，表示大致年龄段",
       "static_features": "外貌、体型等不变特征（如：剑眉星目，黑发束冠，身姿挺拔）",
       "dynamic_features": "本章常服基线与常规发饰（如：玄色劲装，束发木簪）",
+      "address_forms": [{{"term": "称呼", "by": "谁这么称呼（旁白/通用官职留空串）", "context": "关系或场景"}}],
       "is_visible": true,
       "is_new": true
     }}
@@ -59,6 +60,7 @@ CHARACTER_EXTRACTION_PROMPT = """
   妖妃/宠姬→眼尾微挑+尖下巴+眉眼妩媚；名门闺秀→修长鹅蛋脸+高鼻梁+清晰下颌线；山野配角→圆脸+自然肤色+质朴五官
   示例：'鹅蛋脸，大而清澈的杏眼，眼神温润，黑发挽髻，身姿袅娜'
 - is_new: 该人物是否不在已知角色库中
+- address_forms: 不同人物或场景下对同一角色的不同称呼（官职、敬称、直呼、仇称等）必须绑定 `by` 与 `context` 写入 `address_forms`，严禁另建重复角色。
 - **已故角色禁止合并**：已知角色库中标明「【已故】」的角色在前章已经死亡，严禁将本章新出场的活人（包括外貌极似者、替身或尚未报出真名者）合并到已故角色名下；新出场的活人必须作为独立新角色建档（is_new: true）。
 - 提取所有核心角色、具名重要配角以及跨镜出场的关键反派/代称角色（供下游统一建肖像库），忽略纯粹无名背景路人/群演。**未具名角色严禁使用无区分度的裸泛指代称**（如「神秘人」「黑衣人」「刺客」「乞丐」「男子」「女子」等通用词），必须带原文身份、行为或场景限定词（如「戴斗笠的来客」「临街茶摊伙计」），避免跨章复用撞车。
 
@@ -163,9 +165,11 @@ def extract_characters(
             if char:
                 sf = str(char.get("static_features") or "").strip()
                 df = str(char.get("dynamic_features") or "").strip()
+                hint = CharacterBank.format_address_forms_hint(char.get("address_forms"))
+                hint_tag = f"（{hint}）" if hint else ""
                 desc = f"{sf}；常服：{df[:60]}" if df else sf
                 dead_tag = "【已故】" if ident in dead_chars else ""
-                lines.append(f"  - {ident}{dead_tag}: {desc}")
+                lines.append(f"  - {ident}{hint_tag}{dead_tag}: {desc}")
         if lines:
             known_text = "\n".join(lines)
 

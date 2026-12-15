@@ -214,12 +214,46 @@ def _apply_extracted_characters_to_bank(
                 c.get("static_features", ""),
                 c.get("dynamic_features", ""),
                 chapter_num,
+                address_forms=c.get("address_forms"),
             )
-        elif c.get("dynamic_features"):
-            character_bank.update_dynamic_features(
-                ident, c.get("dynamic_features", ""),
-            )
-            character_bank.update_character_chapter(ident, chapter_num)
+        else:
+            if c.get("address_forms"):
+                character_bank.update_address_forms(ident, c.get("address_forms"))
+            if c.get("dynamic_features"):
+                character_bank.update_dynamic_features(
+                    ident, c.get("dynamic_features", ""),
+                )
+                character_bank.update_character_chapter(ident, chapter_num)
+    return chars
+
+
+def _sync_script_characters_address_forms(chars: list[dict], character_bank) -> list[dict]:
+    """同步角色库 address_forms 及无歧义派生 aliases 到 script['characters']."""
+    if not isinstance(chars, list) or character_bank is None:
+        return chars
+    unique_map = character_bank.get_unique_alias_map() if hasattr(character_bank, "get_unique_alias_map") else {}
+    for c in chars:
+        if not isinstance(c, dict):
+            continue
+        ident = str(c.get("identifier") or c.get("name") or "").strip()
+        if not ident:
+            continue
+        bank_char = character_bank.get_character(ident)
+        if not isinstance(bank_char, dict):
+            continue
+        canon = str(bank_char.get("identifier") or ident).strip()
+        merged_forms = character_bank._normalize_address_forms(
+            [*(bank_char.get("address_forms") or []), *(c.get("address_forms") or [])],
+            canonical=canon,
+        )
+        if merged_forms or "address_forms" in c or "address_forms" in bank_char:
+            c["address_forms"] = merged_forms
+        derived_aliases = [
+            f["term"] for f in merged_forms
+            if not f.get("by") and unique_map.get(f["term"]) == canon
+        ]
+        if derived_aliases or "aliases" in c:
+            c["aliases"] = derived_aliases
     return chars
 
 
@@ -1169,7 +1203,7 @@ def main() -> int:
                         f"[WARN] 角色提取失败（不阻断）: {_char_err}，"
                         f"回退使用脚本内已有 characters")
                     chars = script.get("characters", []) or []
-            script["characters"] = chars
+            script["characters"] = _sync_script_characters_address_forms(chars, character_bank)
             # 注意：角色库已在预提取阶段保存，无需重复保存
             _mrt._logger.info(f"[INFO] 已提取 {len(chars)} 个角色")
 

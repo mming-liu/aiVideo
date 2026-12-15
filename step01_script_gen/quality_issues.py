@@ -2226,6 +2226,38 @@ def _speech_text_carried(text: str, shot_texts) -> bool:
     return any(key in voice_text_key(candidate) for candidate in candidates)
 
 
+def _build_character_canonical_map(characters) -> dict[str, str]:
+    """根据 script['characters'] 的 identifier、aliases 与全局唯一 address_forms(by=='') 构造实体等价映射."""
+    canon_map: dict[str, str] = {}
+    term_owners: dict[str, list[str]] = {}
+    for c in (characters or []):
+        if not isinstance(c, dict):
+            continue
+        ident = str(c.get("identifier") or c.get("name") or "").strip()
+        if not ident:
+            continue
+        canon_map.setdefault(ident, ident)
+        for alias in (c.get("aliases") or []):
+            a = str(alias or "").strip()
+            if a and a != ident:
+                owners = term_owners.setdefault(a, [])
+                if ident not in owners:
+                    owners.append(ident)
+        for form in (c.get("address_forms") or []):
+            if not isinstance(form, dict):
+                continue
+            t = str(form.get("term") or "").strip()
+            b = str(form.get("by") or "").strip()
+            if t and b == "" and t != ident:
+                owners = term_owners.setdefault(t, [])
+                if ident not in owners:
+                    owners.append(ident)
+    for term, owners in term_owners.items():
+        if len(owners) == 1 and term not in canon_map:
+            canon_map[term] = owners[0]
+    return canon_map
+
+
 def _speech_layout_sync_issues(script: dict) -> list[Issue]:
     """同镜发声/出镜/播出文本一致性（**只在脚本声明 `speech_execution.v1` 时启用**）.
 
@@ -2274,6 +2306,9 @@ def _speech_layout_sync_issues(script: dict) -> list[Issue]:
     for shot in (script or {}).get("shots") or []:
         if isinstance(shot, dict) and shot.get("index") is not None:
             shot_map[shot.get("index")] = shot
+    canon_map = _build_character_canonical_map(
+        script.get("characters") if isinstance(script, dict) else None
+    )
     issues: list[Issue] = []
     for index, entry in (execution.get("shots") or {}).items():
         shot = shot_map.get(index)
@@ -2281,6 +2316,7 @@ def _speech_layout_sync_issues(script: dict) -> list[Issue]:
             continue
         label = "镜头%s" % index
         roster = _shot_on_screen_names(shot)
+        roster_entities = {canon_map.get(n, n) for n in roster}
         declared_layout = isinstance(shot.get("frame_layouts"), dict)
         narration = str(shot.get("narration_segment") or "")
         subtitle = str(shot.get("subtitle") or "")
@@ -2293,7 +2329,8 @@ def _speech_layout_sync_issues(script: dict) -> list[Issue]:
                 str(window.get("speaker_visibility") or "") == _se.SPEAKER_ON_SCREEN
                 or str(window.get("mouth_visibility") or "") in _SPEECH_IN_FRAME_MOUTH)
             if (speaker and delivery == _se.DELIVERY_SPOKEN and claims_in_frame
-                    and declared_layout and speaker not in roster):
+                    and declared_layout
+                    and canon_map.get(speaker, speaker) not in roster_entities):
                 issues.append(Issue(
                     code="speech_speaker_not_on_screen", severity="hard",
                     message=(
@@ -2329,7 +2366,7 @@ def _speech_layout_sync_issues(script: dict) -> list[Issue]:
             if not isinstance(block, dict):
                 continue
             actor = str(block.get("actor") or "").strip()
-            if not actor or not declared_layout or actor in roster:
+            if not actor or not declared_layout or canon_map.get(actor, actor) in roster_entities:
                 continue
             removable = _removable_mouth_actor(shot, actor, script.get("characters"), execution)
             issues.append(Issue(
@@ -3385,17 +3422,7 @@ def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
     if not isinstance(chars, list) or not chars:
         return issues
 
-    roster: set[str] = set()
-    for c in chars:
-        if not isinstance(c, dict):
-            continue
-        ident = str(c.get("identifier") or c.get("name") or "").strip()
-        if ident:
-            roster.add(ident)
-        for alias in (c.get("aliases") or []):
-            a = str(alias or "").strip()
-            if a:
-                roster.add(a)
+    roster = set(_build_character_canonical_map(chars).keys())
 
     excluded = set(_CROWD_ROSTER_WHITELIST) | roster
     scene_objs = script.get("scene_objects") or {}

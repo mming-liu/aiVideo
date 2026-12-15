@@ -550,20 +550,90 @@ class CharacterBank:
             for k in self._data.get("characters", {})
         )
 
-    def get_character(self, identifier: str) -> dict | None:
-        """获取角色条目（含肖像），不存在返回 None.
-
-        B2 修复：先精确匹配；未命中时按规范化名匹配（旧数据「杨旭。」vs
-        新名「杨旭」→ 命中间接规范化 key），消除双角色分裂。
-        """
+    def resolve_character(self, name: str, *, addressed_by: str = "") -> dict | None:
+        """按「精确 -> 规范化 -> (term, by) 说话人定向 -> 全局唯一 by==''」解析角色条目."""
+        raw = str(name or "").strip()
+        if not raw:
+            return None
         chars = self._data.get("characters", {})
-        if identifier in chars:
-            return chars[identifier]
-        norm = normalize_identifier(identifier)
+        if raw in chars:
+            return chars[raw]
+        norm = normalize_identifier(raw)
         for k, v in chars.items():
             if normalize_identifier(k) == norm:
                 return v
+
+        by_raw = str(addressed_by or "").strip()
+        by_norm = normalize_identifier(by_raw) if by_raw else ""
+        if by_raw:
+            directed: list[dict] = []
+            for v in chars.values():
+                if not isinstance(v, dict):
+                    continue
+                for form in (v.get("address_forms") or []):
+                    if not isinstance(form, dict):
+                        continue
+                    t = str(form.get("term") or "").strip()
+                    b = str(form.get("by") or "").strip()
+                    if not t or not b:
+                        continue
+                    if (t == raw or normalize_identifier(t) == norm) and (
+                        b == by_raw or normalize_identifier(b) == by_norm
+                    ):
+                        directed.append(v)
+                        break
+            if len(directed) == 1:
+                return directed[0]
+
+        global_hits: list[dict] = []
+        for v in chars.values():
+            if not isinstance(v, dict):
+                continue
+            for form in (v.get("address_forms") or []):
+                if not isinstance(form, dict):
+                    continue
+                t = str(form.get("term") or "").strip()
+                b = str(form.get("by") or "").strip()
+                if t and b == "" and (t == raw or normalize_identifier(t) == norm):
+                    global_hits.append(v)
+                    break
+        if len(global_hits) == 1:
+            return global_hits[0]
         return None
+
+    def resolve_canonical_name(self, name: str, *, addressed_by: str = "") -> str:
+        """将称谓解析为规范 `identifier`（未命中时返回原去空白串）."""
+        raw = str(name or "").strip()
+        if not raw:
+            return ""
+        char = self.resolve_character(raw, addressed_by=addressed_by)
+        if isinstance(char, dict):
+            return str(char.get("identifier") or raw).strip()
+        return raw
+
+    def get_character(self, identifier: str) -> dict | None:
+        """获取角色条目（含肖像与全局唯一称谓回退），不存在返回 None."""
+        return self.resolve_character(identifier)
+
+    def get_unique_alias_map(self) -> dict[str, str]:
+        """仅导出全局无歧义的 `by == ''` 称谓映射 `{term: canonical_identifier}`."""
+        counts: dict[str, list[str]] = {}
+        for ident, char in self._data.get("characters", {}).items():
+            if not isinstance(char, dict):
+                continue
+            canon = str(char.get("identifier") or ident).strip()
+            if not canon:
+                continue
+            for form in (char.get("address_forms") or []):
+                if not isinstance(form, dict):
+                    continue
+                t = str(form.get("term") or "").strip()
+                b = str(form.get("by") or "").strip()
+                if t and b == "" and t != canon:
+                    owners = counts.setdefault(t, [])
+                    if canon not in owners:
+                        owners.append(canon)
+        return {term: owners[0] for term, owners in counts.items() if len(owners) == 1}
 
     def get_all_identifiers(self) -> list[str]:
         """返回所有已注册角色名."""
@@ -698,6 +768,50 @@ class CharacterBank:
 
     # -- 修改 ----------------------------------------------------------------
 
+    @staticmethod
+    def format_address_forms_hint(forms: list[dict] | None) -> str:
+        """格式化角色称谓提示（如 `通用称谓：某官职；角色B称「大人」`）."""
+        parts: list[str] = []
+        general: list[str] = []
+        directed: list[str] = []
+        for form in (forms or []):
+            if not isinstance(form, dict):
+                continue
+            term = str(form.get("term") or "").strip()
+            by = str(form.get("by") or "").strip()
+            if not term:
+                continue
+            if by:
+                directed.append(f"{by}称「{term}」")
+            else:
+                general.append(term)
+        if general:
+            parts.append("通用称谓：" + "、".join(dict.fromkeys(general)))
+        if directed:
+            parts.extend(dict.fromkeys(directed))
+        return "；".join(parts)
+
+    @staticmethod
+    def _normalize_address_forms(forms, *, canonical: str = "") -> list[dict]:
+        canon_raw = str(canonical or "").strip()
+        canon_norm = normalize_identifier(canon_raw) if canon_raw else ""
+        out: list[dict] = []
+        seen: set[tuple[str, str]] = set()
+        for item in (forms or []):
+            if not isinstance(item, dict):
+                continue
+            term = str(item.get("term") or "").strip()
+            by = str(item.get("by") or "").strip()
+            context = str(item.get("context") or "").strip()
+            if not term or term == canon_raw or (canon_norm and normalize_identifier(term) == canon_norm):
+                continue
+            key = (term, by)
+            if key in seen:
+                continue
+            seen.add(key)
+            out.append({"term": term, "by": by, "context": context})
+        return out
+
     def register_character(
         self,
         identifier: str,
@@ -705,6 +819,7 @@ class CharacterBank:
         dynamic_features: str,
         chapter_num: int,
         *,
+        address_forms: list[dict] | None = None,
         video_style: str | None = None,
     ) -> None:
         """注册新角色（尚无肖像）.
@@ -714,6 +829,7 @@ class CharacterBank:
         跨章只占一个 key，肖像/特征不分裂。
         """
         identifier = normalize_identifier(identifier)
+        norm_forms = self._normalize_address_forms(address_forms, canonical=identifier)
         # 合并旧化名条目：若规范化后与已有 key 一致，把新特征并入已有条目
         for k in list(self._data["characters"].keys()):
             if normalize_identifier(k) == identifier and k != identifier:
@@ -724,6 +840,10 @@ class CharacterBank:
                     newv = static_features if field == "static_features" else dynamic_features
                     if newv and newv not in str(cur):
                         existing[field] = (str(cur) + "，" + newv).strip("，")
+                existing["address_forms"] = self._normalize_address_forms(
+                    [*(existing.get("address_forms") or []), *norm_forms],
+                    canonical=identifier,
+                )
                 self._data["characters"][identifier] = existing
                 self._data["characters"][identifier]["identifier"] = identifier
                 self._touched.add(identifier)
@@ -742,11 +862,16 @@ class CharacterBank:
         # **首次来源**——`first_run_id` 必须从旧条目上带过来，否则"首次"被重写成本轮。
         _old = self._data["characters"].get(identifier)
         _existed = isinstance(_old, dict)
+        merged_forms = self._normalize_address_forms(
+            [*((_old or {}).get("address_forms") or []), *norm_forms],
+            canonical=identifier,
+        )
         self._data["characters"][identifier] = {
             "identifier": identifier,
             "asset_id": f"C{max_n + 1:02d}",
             "static_features": static_features,
             "dynamic_features": dynamic_features,
+            "address_forms": merged_forms,
             "first_chapter": chapter_num,
             "last_chapter": chapter_num,
             "portraits": {},
@@ -760,6 +885,22 @@ class CharacterBank:
         self._touched.add(identifier)
         if not _existed:
             self._created.add(identifier)
+
+    def update_address_forms(self, identifier: str, forms: list[dict] | None) -> None:
+        """按 `(term, by)` 增量合并角色称谓（不覆盖既有条目）."""
+        if not forms:
+            return
+        char = self.get_character(identifier)
+        if not char:
+            return
+        canon = str(char.get("identifier") or identifier).strip()
+        merged = self._normalize_address_forms(
+            [*(char.get("address_forms") or []), *forms],
+            canonical=canon,
+        )
+        if merged != (char.get("address_forms") or []):
+            char["address_forms"] = merged
+            self._touched.add(canon)
 
     def update_character_chapter(self, identifier: str, chapter_num: int) -> None:
         """更新角色最后出场章节."""
