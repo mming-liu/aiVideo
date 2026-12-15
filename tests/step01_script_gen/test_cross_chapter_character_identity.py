@@ -547,3 +547,82 @@ def test_reverse_alias_in_roster_with_canonical_layout_and_alias_speech_zero_fal
 
     roster_issues = qi._character_roster_and_subject_issues(script)
     assert [i for i in roster_issues if i.code == "character_missing_from_roster"] == []
+
+
+def test_apply_extracted_characters_reverse_lookup_via_address_forms_and_no_silent_drop(tmp_path):
+    bank = CharacterBank(str(tmp_path / "characters_bank.json"))
+    bank.register_character("角色甲", "方脸", "玄衣", chapter_num=1)
+
+    warns = []
+
+    class _Logger:
+        def warn(self, msg):
+            warns.append(msg)
+
+    extracted = [
+        {
+            "identifier": "甲检校",
+            "static_features": "方脸",
+            "dynamic_features": "深青官服",
+            "is_new": False,
+            "address_forms": [{"term": "角色甲", "by": "", "context": "本名"}],
+        },
+        {
+            "identifier": "未入库角色",
+            "static_features": "圆脸",
+            "dynamic_features": "短褐",
+            "is_new": False,
+            "address_forms": [],
+        },
+    ]
+    step01_main._apply_extracted_characters_to_bank(
+        extracted, bank, 2, prior_dead_characters=set(), logger=_Logger(),
+    )
+    assert extracted[0]["identifier"] == "角色甲"
+    char_a = bank.get_character("角色甲")
+    assert char_a["dynamic_features"] == "深青官服"
+    assert char_a["last_chapter"] == 2
+    assert bank.get_character("甲检校")["identifier"] == "角色甲"
+    assert bank.get_character("未入库角色") is not None
+    assert any("回退为新建注册" in w for w in warns)
+
+
+def test_normalize_address_forms_filters_personal_pronouns():
+    forms = CharacterBank._normalize_address_forms(
+        [
+            {"term": "你", "by": "角色甲", "context": "对话"},
+            {"term": "我", "by": "", "context": "自称"},
+            {"term": "他们", "by": "", "context": "复数"},
+            {"term": "甲检校", "by": "", "context": "官职"},
+        ],
+        canonical="角色甲",
+    )
+    assert forms == [{"term": "甲检校", "by": "", "context": "官职"}]
+
+
+def test_frame_layout_desc_contradiction_allows_local_body_immerse_but_catches_full_exit():
+    from step01_script_gen import quality_issues as qi
+
+    ok_shot = {
+        "index": 1,
+        "ff_desc": "角色乙在画左上半身没入缸口，双手抓着缸沿",
+        "frame_layouts": {
+            "ff": [{"name": "角色乙", "presence": "present", "on_screen": True}],
+            "lf": [],
+            "kfs": [],
+        },
+    }
+    assert qi._frame_layout_desc_contradiction_issues(ok_shot, 1) == []
+
+    bad_shot = {
+        "index": 2,
+        "lf_desc": "角色乙整个人没入水中，水面只余涟漪",
+        "frame_layouts": {
+            "ff": [],
+            "lf": [{"name": "角色乙", "presence": "present", "on_screen": True}],
+            "kfs": [],
+        },
+    }
+    bad_issues = qi._frame_layout_desc_contradiction_issues(bad_shot, 2)
+    assert len(bad_issues) == 1
+    assert bad_issues[0].code == "frame_layout_desc_contradiction"

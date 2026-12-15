@@ -195,12 +195,15 @@ def _apply_extracted_characters_to_bank(
     prior_dead_characters: set[str] | frozenset[str] = frozenset(),
     logger=None,
 ) -> list[dict]:
-    """将预提取角色写入角色库，跳过前章已故且已在库角色的常服覆写."""
+    """将预提取角色写入角色库，跳过前章已故且已在库角色的常服覆写，并做称谓反查归一."""
     dead_set = {str(name or "").strip() for name in (prior_dead_characters or ()) if str(name or "").strip()}
     for c in chars:
-        ident = str(c.get("identifier") or "").strip()
-        if not ident:
+        orig_ident = str(c.get("identifier") or "").strip()
+        if not orig_ident:
             continue
+        ident = orig_ident
+        forms = list(c.get("address_forms") or [])
+
         if ident in dead_set and character_bank.get_character(ident) is not None:
             if logger is not None:
                 logger.warn(
@@ -208,22 +211,70 @@ def _apply_extracted_characters_to_bank(
                     "跳过本章常服覆写与新注册，保留既有常服基线"
                 )
             continue
-        if c.get("is_new", True):
-            character_bank.register_character(
-                ident,
-                c.get("static_features", ""),
-                c.get("dynamic_features", ""),
-                chapter_num,
-                address_forms=c.get("address_forms"),
-            )
-        else:
-            if c.get("address_forms"):
-                character_bank.update_address_forms(ident, c.get("address_forms"))
+
+        existing_char = character_bank.get_character(ident)
+        if existing_char is None and hasattr(character_bank, "resolve_canonical_name"):
+            resolved = character_bank.resolve_canonical_name(ident)
+            resolved_char = character_bank.get_character(resolved) if resolved else None
+            if resolved_char is not None:
+                ident = str(resolved_char.get("identifier") or resolved).strip()
+                existing_char = resolved_char
+                if ident != orig_ident:
+                    c["identifier"] = ident
+                    forms.append({"term": orig_ident, "by": "", "context": ""})
+
+        if existing_char is None and forms:
+            matched_canons: list[str] = []
+            for form in forms:
+                if not isinstance(form, dict):
+                    continue
+                term = str(form.get("term") or "").strip()
+                if not term:
+                    continue
+                hit = character_bank.get_character(term)
+                if hit is None and hasattr(character_bank, "resolve_canonical_name"):
+                    rname = character_bank.resolve_canonical_name(term)
+                    hit = character_bank.get_character(rname) if rname else None
+                if isinstance(hit, dict):
+                    canon = str(hit.get("identifier") or "").strip()
+                    if canon and canon not in dead_set and canon not in matched_canons:
+                        matched_canons.append(canon)
+            if len(matched_canons) == 1:
+                ident = matched_canons[0]
+                existing_char = character_bank.get_character(ident)
+                if ident != orig_ident:
+                    c["identifier"] = ident
+                    forms.append({"term": orig_ident, "by": "", "context": ""})
+
+        if ident in dead_set and existing_char is not None:
+            if logger is not None:
+                logger.warn(
+                    f"[WARN] 角色「{ident}」在前章已故（alive=false）且已存在于角色库，"
+                    "跳过本章常服覆写与新注册，保留既有常服基线"
+                )
+            continue
+
+        if existing_char is not None:
+            if forms:
+                character_bank.update_address_forms(ident, forms)
             if c.get("dynamic_features"):
                 character_bank.update_dynamic_features(
                     ident, c.get("dynamic_features", ""),
                 )
                 character_bank.update_character_chapter(ident, chapter_num)
+        else:
+            if c.get("is_new") is False and logger is not None:
+                logger.warn(
+                    f"[WARN] 角色「{ident}」标记 is_new=false 但未在角色库或称谓映射中命中，"
+                    "回退为新建注册（避免静默丢弃）"
+                )
+            character_bank.register_character(
+                ident,
+                c.get("static_features", ""),
+                c.get("dynamic_features", ""),
+                chapter_num,
+                address_forms=forms,
+            )
     return chars
 
 

@@ -3197,6 +3197,25 @@ def _has_unnegated_marker(text: str, markers: tuple[str, ...]) -> str | None:
     return None
 
 
+_LOCAL_IMMERSE_BODY_PARTS = (
+    "上半身", "下半身", "半身", "头部", "头",
+    "双手", "手", "双脚", "脚", "双腿", "腿", "手臂", "臂", "指",
+)
+
+
+def _is_local_body_immerse(tail: str, hit: str) -> bool:
+    """命中「没入」时，若前 4 字内紧邻局部身体部位词则视为局部入物（人仍在画内）."""
+    if hit != "没入":
+        return False
+    pos = tail.find("没入")
+    while pos >= 0:
+        prefix = tail[max(0, pos - 4):pos]
+        if any(part in prefix for part in _LOCAL_IMMERSE_BODY_PARTS):
+            return True
+        pos = tail.find("没入", pos + 2)
+    return False
+
+
 def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
     """P0-1: frame_layouts ff/lf on_screen 与 ff_desc/lf_desc 空镜/离场语义矛盾硬门."""
     layouts = shot.get("frame_layouts")
@@ -3225,7 +3244,8 @@ def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
                 if pos < 0:
                     continue
                 tail = clause[pos + len(name):]
-                if _has_unnegated_marker(tail, _EXIT_HIDDEN_MARKERS):
+                hit = _has_unnegated_marker(tail, _EXIT_HIDDEN_MARKERS)
+                if hit and not _is_local_body_immerse(tail, hit):
                     flagged_indices.add(idx)
                     issues.append(Issue(
                         code="frame_layout_desc_contradiction",

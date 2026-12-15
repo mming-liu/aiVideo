@@ -791,6 +791,12 @@ class CharacterBank:
             parts.extend(dict.fromkeys(directed))
         return "；".join(parts)
 
+    _PERSONAL_PRONOUNS = frozenset({
+        "你", "我", "他", "她", "它",
+        "你们", "我们", "他们", "她们", "它们",
+        "咱", "咱们", "尔", "汝",
+    })
+
     @staticmethod
     def _normalize_address_forms(forms, *, canonical: str = "") -> list[dict]:
         canon_raw = str(canonical or "").strip()
@@ -803,7 +809,8 @@ class CharacterBank:
             term = str(item.get("term") or "").strip()
             by = str(item.get("by") or "").strip()
             context = str(item.get("context") or "").strip()
-            if not term or term == canon_raw or (canon_norm and normalize_identifier(term) == canon_norm):
+            if (not term or term in CharacterBank._PERSONAL_PRONOUNS
+                    or term == canon_raw or (canon_norm and normalize_identifier(term) == canon_norm)):
                 continue
             key = (term, by)
             if key in seen:
