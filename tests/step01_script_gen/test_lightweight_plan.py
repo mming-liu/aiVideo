@@ -1105,3 +1105,25 @@ def test_voice_fact_uncovered_by_bound_voice_text_is_rejected_and_retried():
     result = lw.generate_lightweight_outline_result(NOVEL, service=svc)
     assert result["executable"], result["failure"]
     assert len(svc.schemas) == 2
+
+
+def test_over_limits_and_regen_feedback_include_id_seconds_and_text():
+    from step01_script_gen import lightweight_voice_repair as vr
+
+    cap = float(vr.voice_limits()["single_shot_sec"])
+    ctx = {
+        "seconds": 30.0,
+        "ceiling": 120.0,
+        "rows": [
+            {"id": "N2", "single_sec": cap + 2.5, "text": "这是一句明显超过单条时限的长旁白原文"},
+        ],
+    }
+    msg = lw._over_limits(ctx)
+    assert "N2" in msg
+    assert f"{cap + 2.5:.1f}s>{cap:g}s" in msg
+    assert "这是一句明显超过单条时限的长旁白原文" in msg
+    assert f"≤{cap:g}s" in msg
+
+    fb = lw._build_regen_feedback([{"code": "lightweight_voice_budget", "reason": msg}])
+    assert "N2" in fb
+    assert "这是一句明显超过单条时限的长旁白原文" in fb

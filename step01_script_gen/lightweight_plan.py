@@ -1131,9 +1131,13 @@ def _over_limits(ctx, *, budget_max: float | None = None) -> str:
     if float(ctx.get("seconds") or 0) > ceiling + 0.01:
         parts.append("总时长 %.2fs > %.0fs" % (ctx["seconds"], ceiling))
     # Phase 2（2026-12-07）：条数/汉字只是 Prompt 软建议，不再进入问题明细。
-    over = [r["id"] for r in rows if float(r.get("single_sec") or 0) > float(_lim["single_shot_sec"])]
+    cap = float(_lim["single_shot_sec"])
+    over = [
+        f"{r['id']}({float(r.get('single_sec') or 0):.1f}s>{cap:g}s:「{str(r.get('text') or '')[:40]}」)"
+        for r in rows if float(r.get("single_sec") or 0) > cap
+    ]
     if over:
-        parts.append("单条超限 %s" % "、".join(over))
+        parts.append("单条超限 %s，请缩短或拆分为多条≤%gs的声音" % ("、".join(over), cap))
     return "；".join(parts) or "声音超限"
 
 
