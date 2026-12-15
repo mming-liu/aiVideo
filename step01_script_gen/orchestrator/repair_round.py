@@ -752,16 +752,54 @@ def _repair_shot_warnings(
                 if not isinstance(legacy_additions, list):
                     raise ValueError("prop_additions must be a list")
                 if legacy_additions and not any(tid not in narrow_modes for tid, _, _ in prop_witnesses):
-                    raise ValueError("top-level prop_additions are not authorized for narrow targets")
-                prop_addition_owners = _mrprop.stage_prop_additions(
-                    before_round, merged, [*legacy_additions, *additions],
-                    prop_witnesses, applied_tids, prop_sources,
-                )
+                    effective_witnesses = set()
+                    prop_addition_owners, prop_rolled_back, prop_rejected, prop_stripped = (
+                        _mrprop.stage_prop_additions_isolated(
+                            before_round, merged, [*legacy_additions, *additions],
+                            effective_witnesses, applied_tids, prop_sources,
+                        )
+                    )
+                else:
+                    prop_addition_owners, prop_rolled_back, prop_rejected, prop_stripped = (
+                        _mrprop.stage_prop_additions_isolated(
+                            before_round, merged, [*legacy_additions, *additions],
+                            prop_witnesses, applied_tids, prop_sources,
+                        )
+                    )
             except ValueError as exc:
                 _mtg._record_repair_unusable(
                     repair_diag, rnd, reason="invalid_prop_additions", detail=str(exc),
                 )
                 break
+
+            if prop_rolled_back or prop_stripped:
+                applied_tids -= prop_rolled_back
+                rep_rejected.extend(prop_rejected)
+                if repair_diag is not None:
+                    repair_diag.append({
+                        "repair_round": rnd,
+                        "kind": "prop_additions_isolated",
+                        "rolled_back_targets": sorted(prop_rolled_back),
+                        "stripped": prop_stripped,
+                    })
+                if not applied_tids:
+                    _det = "; ".join(
+                        f"{r.get('id')}:{r.get('reason')}"
+                        for r in (rep_rejected or [{"id": "prop_additions", "reason": "; ".join(prop_stripped)}])[:3]
+                    )
+                    _mtg._record_repair_unusable(
+                        repair_diag, rnd, reason="invalid_prop_additions", detail=_det,
+                    )
+                    if local_contract is None:
+                        feedback = list(_replacement_feedback(rep_rejected, picked))
+                        _remember_feedback(
+                            retry, retry_snap, revision=cur_rev, source_revision=cur_rev,
+                            feedback=feedback, signatures=signatures, groups=repair_groups,
+                            scheduled=scheduled_corrections, progressed=False, reason="invalid_prop_additions",
+                        )
+                        if retry["correction_granted"]:
+                            continue
+                    break
 
         decision = _mrc.evaluate_per_shot_commit(
             before_round,

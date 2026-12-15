@@ -21,8 +21,9 @@ from step01_script_gen.orchestrator import repair_props as _mrprop
 
 from step01_script_gen.orchestrator import runtime as _mrt
 from step01_script_gen.repair_fields import (
-    _norm_keep_index,
+    FRAME_SLOT_TABLES,
     _target_id_of,
+    normalize_frame_slot_path,
     validate_script_invariants,
     validate_shot_replacement_invariants,
 )
@@ -90,40 +91,99 @@ def _norm_target_id(raw) -> str:
     return _target_id_of(raw)
 
 
+_FRAME_TABLE_ALLOWED_KEYS = frozenset({"ff", "lf", "kfs"})
+_FRAME_KF_KEY_RE = re.compile(r"^kf(0|[1-9][0-9]*)$")
+
+
+def _merge_frame_slot_table(cand: dict, table: str, patch: dict) -> None:
+    """按槽位安全合并四张逐帧表之一，禁止整表覆盖、混写或越界."""
+    if not isinstance(patch, dict):
+        raise ValueError(f"{table} 更新必须为对象")
+    has_kfs = "kfs" in patch
+    kf_keys = [k for k in patch if _FRAME_KF_KEY_RE.fullmatch(str(k))]
+    if has_kfs and kf_keys:
+        raise ValueError(f"{table} 禁止同时混写 'kfs' 与 'kf<N>'")
+    for raw_key in patch:
+        k = str(raw_key)
+        if k not in _FRAME_TABLE_ALLOWED_KEYS and not _FRAME_KF_KEY_RE.fullmatch(k):
+            raise ValueError(f"{table} 存在非法槽位键 {k!r}")
+
+    existing = cand.get(table)
+    if existing is None:
+        if kf_keys:
+            raise ValueError(f"{table} 不存在，无法按下标写入 {kf_keys[0]!r}")
+        target: dict = {}
+        cand[table] = target
+    elif isinstance(existing, dict):
+        target = existing
+    else:
+        raise ValueError(f"{table} 目标不是对象")
+
+    for raw_key, slot_val in patch.items():
+        k = str(raw_key)
+        if k in ("ff", "lf"):
+            target[k] = copy.deepcopy(slot_val)
+        elif k == "kfs":
+            if not isinstance(slot_val, list):
+                raise ValueError(f"{table}.kfs 必须为数组")
+            target["kfs"] = copy.deepcopy(slot_val)
+        else:
+            m = _FRAME_KF_KEY_RE.fullmatch(k)
+            assert m is not None
+            idx = int(m.group(1))
+            kfs = target.get("kfs")
+            if not isinstance(kfs, list) or not (0 <= idx < len(kfs)):
+                raise ValueError(f"{table}.{k} 下标越界")
+            kfs[idx] = copy.deepcopy(slot_val)
+
+
 def _apply_updates_dict(cand: dict, updates) -> None:
-    """将可选的 `updates` 字典/列表直接落入目标镜头副本（无字段白名单拦截）."""
+    """将 `updates` 经统一槽位归一化后安全写入目标镜头副本；非法路径显式报错."""
+    if updates is None:
+        return
     if isinstance(updates, list):
-        items = [
-            (str(u.get("field_path") or "").strip(), u.get("value"))
-            for u in updates if isinstance(u, dict) and u.get("field_path")
-        ]
+        items = []
+        for idx, u in enumerate(updates):
+            if not isinstance(u, dict) or not str(u.get("field_path") or "").strip():
+                raise ValueError(f"updates[{idx}] 缺少有效 field_path")
+            items.append((str(u["field_path"]).strip(), u.get("value")))
     elif isinstance(updates, dict):
         items = list(updates.items())
     else:
-        return
+        raise ValueError("updates 必须为对象或路径列表")
 
     for raw_path, val in items:
-        norm = _norm_keep_index(str(raw_path or ""))
+        norm = normalize_frame_slot_path(str(raw_path or ""))
         if not norm:
-            continue
+            raise ValueError(f"无效的 updates 路径: {raw_path!r}")
         segs = [s for s in norm.split(".") if s]
+        if not segs:
+            raise ValueError(f"无效的 updates 路径: {raw_path!r}")
+
+        if len(segs) == 1 and segs[0] in FRAME_SLOT_TABLES and isinstance(val, dict):
+            _merge_frame_slot_table(cand, segs[0], val)
+            continue
+
         cur = cand
-        ok = True
         for seg in segs[:-1]:
             if isinstance(cur, dict) and seg in cur:
                 cur = cur[seg]
             elif isinstance(cur, list) and seg.isdigit() and 0 <= int(seg) < len(cur):
                 cur = cur[int(seg)]
             else:
-                ok = False
-                break
-        if not ok:
-            continue
+                raise ValueError(f"updates 路径不可达或越界: {raw_path!r}")
         last = segs[-1]
+        if len(segs) == 2 and segs[0] in FRAME_SLOT_TABLES:
+            if last not in _FRAME_TABLE_ALLOWED_KEYS:
+                raise ValueError(f"{segs[0]} 禁止写入非规范槽位键 {last!r}")
+            if last == "kfs" and not isinstance(val, list):
+                raise ValueError(f"{segs[0]}.kfs 必须为数组")
         if isinstance(cur, dict):
             cur[last] = copy.deepcopy(val)
         elif isinstance(cur, list) and last.isdigit() and 0 <= int(last) < len(cur):
             cur[int(last)] = copy.deepcopy(val)
+        else:
+            raise ValueError(f"updates 目标不可写或越界: {raw_path!r}")
 
 
 def _assemble_keyframe_additions(cand: dict, additions) -> tuple[dict | None, str]:
@@ -200,17 +260,25 @@ def _check_subject_updates(shot, updates):
     if not isinstance(updates, dict) or not updates:
         raise ValueError("subject-only repair requires a nonempty updates object")
     frames = shot.get("keyframes") or []
+    fl = shot.get("frame_layouts")
+    fl_kfs = fl.get("kfs") if isinstance(fl, dict) else []
     policy = UPDATE_POLICIES["subject"]
     for key, value in updates.items():
-        if key in policy.layouts and isinstance(value, list):
+        norm_key = normalize_frame_slot_path(str(key or ""))
+        if norm_key in policy.layouts and isinstance(value, list):
             continue
-        if key in policy.text_fields and isinstance(value, str) and value.strip():
+        if norm_key in policy.text_fields and isinstance(value, str) and value.strip():
             continue
-        m = _SUBJECT_KF_PATH.fullmatch(key)
-        if m and len(m[2]) < 6 and int(m[2]) < len(frames):
-            if m[1] == "frame_layouts.kfs" and m[3] is None and isinstance(value, list):
+        m = _SUBJECT_KF_PATH.fullmatch(norm_key)
+        if m and len(m[2]) < 6:
+            idx = int(m[2])
+            if (m[1] == "frame_layouts.kfs" and m[3] is None
+                    and isinstance(fl_kfs, list) and idx < len(fl_kfs)
+                    and isinstance(value, list)):
                 continue
-            if m[1] == "keyframes" and m[3] and isinstance(value, str) and value.strip():
+            if (m[1] == "keyframes" and m[3]
+                    and idx < len(frames)
+                    and isinstance(value, str) and value.strip()):
                 continue
         raise ValueError(f"subject-only repair cannot write {key!r}")
 
@@ -373,7 +441,11 @@ def _apply_shot_replacements(
                     cand[meta_key] = copy.deepcopy(orig[meta_key])
         elif "updates" in item or "keyframe_additions" in item:
             cand = copy.deepcopy(orig)
-            _apply_updates_dict(cand, item.get("updates"))
+            try:
+                _apply_updates_dict(cand, item.get("updates"))
+            except ValueError as exc:
+                rejected.append({"id": tid, "reason": str(exc)})
+                continue
         else:
             rejected.append({"id": tid, "reason": "缺少 shot 替换对象"})
             continue

@@ -20,6 +20,16 @@ from typing import Any
 
 DERIVED_FIELDS: tuple = ("duration", "timecode")
 MODEL_AUDIT_WARNING_PREFIX = "[model_audit]"
+FRAME_SLOT_TABLES: tuple[str, ...] = (
+    "frame_layouts",
+    "frame_prop_states",
+    "frame_coverage",
+    "frame_assets",
+)
+_FRAME_TABLE_KF_RE = re.compile(
+    r"^(" + "|".join(FRAME_SLOT_TABLES) + r")\.kf(0|[1-9][0-9]*)(?=\.|$)"
+)
+_KEYFRAMES_KF_RE = re.compile(r"^keyframes\.kf(0|[1-9][0-9]*)(?=\.|$)")
 
 _KF_STRUCTURAL_CODES: tuple = (
     "result_action_support",
@@ -45,9 +55,21 @@ def _norm(path: str) -> str:
     return re.sub(r"(^|\.)\d+(?=\.|$)", r"\1*", p)
 
 
+def normalize_frame_slot_path(path: str) -> str:
+    """统一归一逐帧表与 `keyframes` 的 `kf<N>` / `[N]` 槽位路径.
+
+    - `<table>.kf<N>(.<rest>)?` / `<table>.kfs[<N>](.<rest>)?` -> `<table>.kfs.<N>(.<rest>)?`
+    - `keyframes.kf<N>(.<rest>)?` / `keyframes[<N>](.<rest>)?` -> `keyframes.<N>(.<rest>)?`
+    """
+    p = re.sub(r"\[(\d+|\*)\]", r".\1", str(path or "").strip())
+    p = _FRAME_TABLE_KF_RE.sub(r"\1.kfs.\2", p)
+    p = _KEYFRAMES_KF_RE.sub(r"keyframes.\1", p)
+    return p
+
+
 def _norm_keep_index(path: str) -> str:
-    """`keyframes[2].desc` -> `keyframes.2.desc`（保留显式下标）."""
-    return re.sub(r"\[(\d+|\*)\]", r".\1", str(path or "").strip())
+    """`keyframes[2].desc` / `frame_prop_states.kf0` -> 保留显式下标的规范路径."""
+    return normalize_frame_slot_path(path)
 
 
 def _has_explicit_index(path: str) -> bool:
