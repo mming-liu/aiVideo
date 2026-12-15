@@ -149,8 +149,12 @@ _inherit_adoption_duration_band()
 # `_inherit_adoption_duration_band()` / `production_context` 继承收据历史配置。
 DURATION_MIN_SEC = _duration_setting("DURATION_MIN_SEC", 60)
 DURATION_MAX_SEC = _duration_setting("DURATION_MAX_SEC", 120)
-DURATION_TARGET_MIN_SEC = _duration_setting("DURATION_TARGET_MIN_SEC", 85)
-DURATION_TARGET_MAX_SEC = _duration_setting("DURATION_TARGET_MAX_SEC", 110)
+# Longer episodes: observed first candidates clustered around 145 s. Keep
+# room for local extensions. Explicit settings (including resume) take priority.
+_long_episode = DURATION_MAX_SEC >= 170
+_target_lo, _target_hi = (125, 160) if _long_episode else (85, 110)
+DURATION_TARGET_MAX_SEC = _duration_setting("DURATION_TARGET_MAX_SEC", _target_hi)
+DURATION_TARGET_MIN_SEC = _duration_setting("DURATION_TARGET_MIN_SEC", min(_target_lo, DURATION_TARGET_MAX_SEC))
 if not (DURATION_MIN_SEC <= DURATION_TARGET_MIN_SEC <= DURATION_TARGET_MAX_SEC <= DURATION_MAX_SEC):
     raise ValueError(
         "duration constraint requires DURATION_MIN_SEC <= DURATION_TARGET_MIN_SEC "

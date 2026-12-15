@@ -427,7 +427,7 @@ def compress_minor_overtime_silent_shots(script: dict, *, max_sec: "float | None
     """进终审前确定性压缩小幅超时的纯画面镜头.
 
     当正片 ``body_duration > DURATION_MAX_SEC`` 时，优先按比例下调无发声窗口
-    （``speech.windows`` 为空且无旁白）的纯画面镜头 ``duration``/``duration_sec``，
+    （``speech.windows`` 为空且无旁白）的纯画面镜头 ``duration_sec``，
     同步缩放镜内 ``motion_desc`` 时段标签与 ``keyframes[].t_sec`` 并重算时间轴；
     守住 ``MIN_SHOT_DURATION`` 下限（有余量时优先守住 3.5s/4.0s 非阻断下限）。
     返回是否实际执行了压缩。
@@ -441,10 +441,12 @@ def compress_minor_overtime_silent_shots(script: dict, *, max_sec: "float | None
     if not math.isfinite(limit) or limit <= 0:
         return False
 
+    from step01_script_gen.timecode import effective_duration_sec
+
     orig_durs: list[float] = []
     for s in shots:
         try:
-            d = float(s.get("duration_sec") or s.get("duration") or 0)
+            d = effective_duration_sec(s)
         except (TypeError, ValueError):
             return False
         if not math.isfinite(d) or d <= 0:
@@ -514,7 +516,6 @@ def compress_minor_overtime_silent_shots(script: dict, *, max_sec: "float | None
         orig_segs = _kf_segments(orig_motion, orig_d) if orig_motion else []
         new_motion = _scale_motion_desc_times(orig_motion, orig_dur=orig_d, new_dur=new_d)
         new_segs = _kf_segments(new_motion, new_d) if new_motion else []
-        shot["duration"] = new_d
         shot["duration_sec"] = new_d
         if orig_motion:
             shot["motion_desc"] = new_motion

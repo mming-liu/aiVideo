@@ -45,7 +45,7 @@ def test_only_needed_seconds_are_authorized_above_the_floor():
     need = sum(s["duration"] for s in shots) - DURATION_MAX_SEC
     assert 0 < need <= 3.0
     issue = _duration_budget_issues(_script(shots))[0]
-    assert issue.repairable and issue.repair_targets == [{"shot_id": "2", "field_path": "duration"}]
+    assert issue.repairable and issue.repair_targets == [{"shot_id": "2", "field_path": "duration_sec"}]
     assert "镜2 7.00s→%.2fs" % (7.0 - need) in issue.message
 
 

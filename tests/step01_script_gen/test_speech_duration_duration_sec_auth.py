@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Phase 1 时长不变量测试：单镜 duration_sec <= active_shot_cap() 且同步写回 duration."""
+"""Phase 1 时长不变量测试：单镜 duration_sec <= active_shot_cap() ，别名在时间轴投影时更新."""
 from __future__ import annotations
 
 import copy
@@ -30,7 +30,7 @@ def _shot(duration: float = 14.5) -> dict:
     }
 
 
-def test_duration_update_within_cap_syncs_duration_and_duration_sec():
+def test_duration_alias_cannot_override_a_canonical_duration():
     orig = _shot(14.5)
     cap = float(active_shot_cap())
     cand = copy.deepcopy(orig)
@@ -40,8 +40,7 @@ def test_duration_update_within_cap_syncs_duration_and_duration_sec():
     validated, err = validate_shot_replacement_invariants(orig, cand)
     assert err == ""
     assert validated is not None
-    assert validated["duration"] == round(min(cap, 15.0), 2)
-    assert validated["duration_sec"] == validated["duration"]
+    assert validated == orig
 
 
 def test_duration_over_cap_is_rejected():
@@ -56,7 +55,9 @@ def test_duration_over_cap_is_rejected():
     assert "超上限" in err
 
 
-def test_apply_shot_replacements_syncs_duration_fields_for_valid_target():
+def test_replacement_projects_alias_and_total_only_after_identifying_writes():
+    from step01_script_gen.timecode import write_timeline_from_durations
+
     orig = _shot(12.0)
     script = {"shots": [orig], "hook": None, "fps": 24, "total_duration": 12.0}
     rep_shot = copy.deepcopy(orig)
@@ -70,4 +71,7 @@ def test_apply_shot_replacements_syncs_duration_fields_for_valid_target():
     )
     assert applied == 1 and not rejected
     assert merged["shots"][0]["duration_sec"] == 13.5
-    assert merged["shots"][0]["duration"] == 13.5
+    assert merged["shots"][0]["duration"] == merged["total_duration"] == 12.0
+    write_timeline_from_durations(merged)
+    assert merged["shots"][0]["duration"] == merged["total_duration"] == 13.5
+    assert merged["shots"][0]["timecode"] == {"start": 0.0, "end": 13.5}

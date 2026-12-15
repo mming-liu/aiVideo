@@ -961,10 +961,15 @@ def _restore_failed_shots(script: dict, before_script: dict, targets: set) -> di
 
 def _planned_fit_by_target(script: dict) -> dict:
     """Reuse the executable speech plan, including overflow across carrier shots."""
-    from shared.speech_execution import gate_problems
+    from shared.speech_execution import estimate_window_shortfalls, gate_problems, rejects
     from step01_script_gen.repair_fields import _target_id_of
 
-    execution, problems = gate_problems(script, plan=script.get("chapter_outline"))
+    execution, problems = gate_problems(script, plan=script.get("chapter_outline"), include_planned=False)
+    # A pre-existing mouth conflict suppresses planned advisories in the gate,
+    # but its parsed window lengths still provide the comparison baseline.
+    if any(p["code"] != "speech_mouth_conflict" for p in rejects(problems)):
+        return {}
+    problems = estimate_window_shortfalls(execution)
     carriers = {}
     for index, entry in (execution.get("shots") or {}).items():
         for window in entry.get("windows") or ():
@@ -975,7 +980,7 @@ def _planned_fit_by_target(script: dict) -> dict:
             continue
         index = problem.get("shot_index")
         ref = problem["voice_ref"]
-        key = (problem["path"], ref)
+        key = (problem["path"], ref, tuple(problem.get("text_span") or ()))
         shortfall = problem["declared_sec"] - problem["window_sec"]
         for tid in (carriers.get(ref, ()) if index is None else (_target_id_of(index),)):
             rows = by_target.setdefault(tid, {})
@@ -1099,12 +1104,8 @@ def evaluate_per_shot_commit(
     def speech_unfit(tid, fit):
         if tid not in timing or not fit.get(tid):
             return []
-        fixed_duration_block = any(
-            key[0] == "speech_duration_over_shot_duration"
-            for key in b_by_tid.get(tid, set()) - a_by_tid.get(tid, set())
-        )
         return [evidence for key, (gap, evidence) in sorted(fit[tid].items())
-                if fixed_duration_block or gap > b_fit.get(tid, {}).get(key, (0, None))[0] + 1e-6]
+                if gap > b_fit.get(tid, {}).get(key, (0, None))[0] + 1e-6]
 
     # A linked write target must contribute a real, valid edit. An echoed
     # original or a timecode-only change cannot complete the transaction.

@@ -76,8 +76,9 @@ def _actual_shots_total(script: dict) -> float:
     （`timecode.py` 的 `allow_split=False`），所以投影描述的是**不会发生的剧本**。
     投影口径保留给**候选打分**（那里确实要在拆镜前预估），时长收敛与质量门统一用实际值。
     """
-    return sum(float(s.get("duration_sec") or s.get("duration") or 0)
-               for s in (script.get("shots") or []) if isinstance(s, dict))
+    from step01_script_gen.timecode import body_duration_sec
+
+    return body_duration_sec(script.get("shots") or [])
 
 
 def _blocking_not_degraded(old_q: dict, new_q: dict) -> tuple:
@@ -1114,7 +1115,6 @@ def _scoped_split_one(shot: dict, novel_text: str, *, cap: float, fps: float,
             if _kf_max and dur < _kf_max:
                 # 帧对齐可能取整到**略小于** KF 时刻（发现 18 同类）→ 覆盖优先
                 dur = round(dur + 1.0 / _fps, 6)
-            sub["duration"] = dur
             sub["duration_sec"] = dur
             out.append(sub)
 
@@ -1230,7 +1230,7 @@ def _scoped_split_over_cap_shots(script: dict, novel_text: str, *, model=None) -
             _mrt._logger.info(
                 "[SPLIT] 镜头%s 已拆为 %d 镜：%s（映射 %s，台词逐字连续 ✓）"
                 % (item["parent_index"], len(item["children"]),
-                   [round(float(s.get("duration") or 0), 2) for s in item["children"]],
+                   [round(s["duration_sec"], 2) for s in item["children"]],
                    item["mapping"]["children"]))
             _mrt._console("  [拆分] 镜头%s → %d 镜（超载已消）"
                           % (item["parent_index"], len(item["children"])))

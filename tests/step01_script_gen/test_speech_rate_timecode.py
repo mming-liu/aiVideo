@@ -69,3 +69,26 @@ def test_prompt_speech_budget_follows_rate(monkeypatch):
     monkeypatch.setenv("DASHSCOPE_TTS_RATE", "0.8")
     assert render_prompt_template("{{SPEECH_CHARS_PER_SEC}}|{{NARR_MAX_CHARS}}") == \
         "3.2|%d" % (int(cap * 3.2) - 4)
+
+
+def test_voice_floor_is_independent_of_picture_and_applies_per_span(monkeypatch):
+    from shared.speech_execution import STATUS_RESOLVED, planned_fit_problems
+    from step01_script_gen import timecode as tc
+
+    monkeypatch.setattr(tc, "speech_rate_scale", lambda: 1.0)
+    assert tc.estimate_speech_duration("") == 0
+    assert tc.estimate_speech_duration("甲道：好") == 0.5
+    assert tc._estimate_duration("好") == tc.MIN_SHOT_DURATION
+    assert tc.estimate_speech_duration("甲道：快，走。") == pytest.approx(2 / 3 + 0.9)
+    execution = {
+        "status": STATUS_RESOLVED,
+        "voices": {"D1": {"text": "桥已修好", "spans": [[0, 2], [2, 4]]}},
+        "shots": {idx: {"windows": [{"voice_ref": "D1", "text_span": [pos, pos + 2],
+                                     "start_sec": 0, "end_sec": 0.75}]}
+                  for idx, pos in [(3, 0), (8, 2)]},
+    }
+    assert not planned_fit_problems(execution, durations={3: 4.0, 8: 5.0})
+    monkeypatch.setattr(tc, "speech_rate_scale", lambda: 0.5)
+    rows = planned_fit_problems(execution, durations={3: 4.0, 8: 5.0})
+    assert len(rows) == 3 and all(r["severity"] == "advisory" for r in rows)
+    assert rows[0]["declared_sec"] == pytest.approx(4 / 3)

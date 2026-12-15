@@ -5,7 +5,7 @@
 Phase 1：
 - 彻底废除字段微创锁与部分路径白名单；
 - 按目标镜头独立执行整镜替换，仅校验 4 条硬结构不变量（index/镜数、speech_execution、
-  duration_sec <= cap 且同步 duration、frame_layouts ff/lf/kfs 与 name 完整）；
+  duration_sec <= cap、frame_layouts ff/lf/kfs 与 name 完整）；
 - 保留时间与语义阶段屏障记录函数供 `finalize.py` 消费。
 """
 from __future__ import annotations
@@ -245,10 +245,9 @@ def _check_speech_timing_updates(_shot, updates):
     if "speech.windows" in updates and not isinstance(updates["speech.windows"], list):
         raise ValueError("speech.windows must be an array")
     if "duration_sec" in updates:
-        from step01_script_gen.timecode import active_shot_cap
         value = updates["duration_sec"]
-        if type(value) not in (int, float) or not 0 < value <= active_shot_cap() or not math.isfinite(value):
-            raise ValueError("duration_sec must be positive and within the active shot cap")
+        if type(value) not in (int, float) or value <= 0 or not math.isfinite(value):
+            raise ValueError("duration_sec must be positive and finite")
 
 
 # Narrow updates use one envelope and compiler. Rules only define the writable
@@ -289,6 +288,12 @@ def prepare_narrow_replacements(replacements, script, shots, modes, witnesses, s
                 if item.keys() != {"shot_id", "updates"}:
                     raise ValueError(f"{mode} repair accepts updates only, not a whole shot")
                 policy.validate(shots[tid], item["updates"])
+                if mode == "speech_timing" and "duration_sec" in item["updates"]:
+                    from step01_script_gen.timecode import speech_duration_limit, speech_extension_room
+
+                    limit = speech_duration_limit(shots[tid], speech_extension_room(script))
+                    if item["updates"]["duration_sec"] > limit + 1e-6:
+                        raise ValueError(f"duration_sec 超出本镜可用上限 {limit:g}s")
             elif mode == "prop":
                 if item.keys() != {"shot_id", "prop_split"}:
                     raise ValueError("prop-only repair requires a prop_split decision")
@@ -336,6 +341,14 @@ def _apply_shot_replacements(
             tid = _norm_target_id(item.get("shot_id") or item.get("id"))
             entries.append((tid, item))
 
+    # Reserve only validated extensions. A shortening may be rolled back and
+    # cannot finance another edit. Ordinary writes consume room before timing.
+    from step01_script_gen.timecode import effective_duration_sec, speech_duration_limit, speech_extension_room
+
+    timing = {tid for tid, mode in (narrow_modes or {}).items() if mode == "speech_timing"}
+    room = speech_extension_room(script) if timing else 0.0
+    if timing:
+        entries.sort(key=lambda pair: pair[0] in timing)
     applied = 0
     rejected: list[dict] = []
     seen_targets: set[str] = set()
@@ -396,8 +409,14 @@ def _apply_shot_replacements(
             narrow = copy.deepcopy(orig)
             _apply_updates_dict(narrow, item["updates"])
             if "duration_sec" in item["updates"]:
-                narrow["duration_sec"] = narrow["duration"] = validated["duration_sec"]
+                narrow["duration_sec"] = validated["duration_sec"]
             validated = narrow
+        if timing and not is_hook:
+            duration = effective_duration_sec(validated)
+            if tid in timing and duration > speech_duration_limit(orig, room) + 1e-6:
+                rejected.append({"id": tid, "reason": f"duration_sec 超出本镜或全批剩余延长预算 ({room:g}s)"})
+                continue
+            room = max(0.0, room - max(0.0, duration - effective_duration_sec(orig)))
         if is_hook:
             merged["hook"] = validated
         else:

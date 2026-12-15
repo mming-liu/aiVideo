@@ -1748,14 +1748,19 @@ def planned_fit_problems(execution: dict, *, durations: dict,
                          estimator=None) -> list:
     """**估时**层面的规划检查（真实音频出来之前的结论，明确标 advisory）.
 
-    与 `check_speech_execution` 分开：这一步用的是代码估时（`timecode._estimate_duration`
+    与 `check_speech_execution` 分开：这一步用的是代码估时（`timecode.estimate_speech_duration`
     同一入口），只能说明"计划读数装不装得下"，**不能**冒充实测结论。
     """
-    problems: list = []
     if str((execution or {}).get("status") or "") != STATUS_RESOLVED:
-        return problems
+        return []
+    return estimate_window_shortfalls(execution, estimator=estimator)
+
+
+def estimate_window_shortfalls(execution: dict, *, estimator=None) -> list:
+    """Measure parsed spans independently of other checks, without changing the verdict."""
+    problems: list = []
     if estimator is None:
-        from step01_script_gen.timecode import _estimate_duration as estimator
+        from step01_script_gen.timecode import estimate_speech_duration as estimator
     shots = (execution or {}).get("shots") or {}
     voices = (execution or {}).get("voices") or {}
     by_voice: dict = {}
@@ -1780,7 +1785,7 @@ def planned_fit_problems(execution: dict, *, durations: dict,
                     "（这是估时结论，真实音频出来还要再验）"
                     % (ref, need, room),
                     shot_index=index, voice_ref=ref, declared_sec=need,
-                    window_sec=round(room, 6)))
+                    text_span=list(window["text_span"]), window_sec=round(room, 6)))
         if items:
             room_total = sum(w["end_sec"] - w["start_sec"] for _i, w in items)
             if total_est > room_total + 1e-6:

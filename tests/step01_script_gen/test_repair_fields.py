@@ -48,7 +48,8 @@ def test_invariants_accept_valid_full_shot_replacement():
     assert err == ""
     assert validated is not None
     assert validated["index"] == 3
-    assert validated["duration"] == 6.5 and validated["duration_sec"] == 6.5
+    assert validated["duration_sec"] == 6.5
+    assert validated["duration"] == orig["duration"]  # not projected yet
 
 
 def test_invariant_1_rejects_index_change_and_shot_count_change():
@@ -106,7 +107,7 @@ def test_invariant_2_rejects_speech_execution_contract_violation():
     assert "speech_execution" in err
 
 
-def test_invariant_3_enforces_duration_cap_and_syncs_duration():
+def test_invariant_3_enforces_duration_cap_and_ignores_derived_alias():
     orig = _base_shot(2)
     cap = float(active_shot_cap())
     too_long = copy.deepcopy(orig)
@@ -120,8 +121,11 @@ def test_invariant_3_enforces_duration_cap_and_syncs_duration():
     ok["duration_sec"] = 5.0
     validated, err = validate_shot_replacement_invariants(orig, ok)
     assert err == ""
-    assert validated["duration"] == min(cap, 8.0)
-    assert validated["duration_sec"] == validated["duration"]
+    assert validated == orig
+    legacy = copy.deepcopy(orig)
+    legacy.pop("duration_sec")
+    validated, err = validate_shot_replacement_invariants(legacy, legacy)
+    assert not err and validated["duration_sec"] == legacy["duration"]
 
 
 def test_invariant_4_rejects_invalid_frame_layouts():

@@ -247,7 +247,7 @@ def test_s1_3_dialogue_estimate_exceeds_shot_duration():
     assert issue.severity == "hard" and is_blocking(issue)
     assert issue.repairable is True
     assert issue.shot_id == 1
-    assert issue.field_path == "duration"
+    assert issue.field_path == "duration_sec"
     assert "estimate=" in issue.evidence and "duration=" in issue.evidence
 
 

@@ -1588,10 +1588,12 @@ def _duration_budget_issues(script: dict) -> list[Issue]:
     shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
     if not shots:
         return []
+    from step01_script_gen.timecode import effective_duration_sec
+
     durations = []
     for shot in shots:
         try:
-            durations.append(float(shot.get("duration_sec") or shot.get("duration") or 0))
+            durations.append(effective_duration_sec(shot))
         except (TypeError, ValueError):
             return []
     total = sum(durations)
@@ -1634,13 +1636,13 @@ def _duration_budget_issues(script: dict) -> list[Issue]:
                 if _room <= _eps:
                     continue
                 _take = min(_room, _left)
-                targets.append({"shot_id": _sid, "field_path": "duration"})
+                targets.append({"shot_id": _sid, "field_path": "duration_sec"})
                 _hints.append("镜%s %.2fs→%.2fs（内容下限 %.2fs）"
                               % (_sid, _d, _d - _take, _floor))
                 _left -= _take
-            hint = ("；**修法（本轮已按镜授权 duration）**：只下调下列镜头的空余时长，"
+            hint = ("；**修法（本轮已按镜授权 duration_sec）**：只下调下列镜头的空余时长，"
                     "不得低于括号里的内容下限（实际发声/动作时段/关键帧）——代码会同步 "
-                    "duration_sec，镜内 motion 时段与 kf 的 t_sec 保持不变；低于下限的"
+                    "duration 与时间轴，镜内 motion 时段与 kf 的 t_sec 保持不变；低于下限的"
                     "答卷整镜拒收：" + "、".join(_hints))
         else:
             hint = ("；各镜已贴近内容下限（实际发声/动作时段/关键帧），可安全省出的时长合计 "
@@ -2002,7 +2004,14 @@ def _speech_duration_issues(script: dict, shot: dict, shot_id) -> list[Issue]:
     估时推导，本项不重复判定；估时触到 `MIN_SHOT_DURATION` 下限时余量无意义，跳过。
     """
     from shared.dialogue import has_dialogue, strip_narration_label
+    from shared.speech_execution import plan_declares_contract
     from step01_script_gen.timecode import MIN_SHOT_DURATION, _estimate_duration
+
+    # v1 的播出文本按窗口分片，整句不一定由本镜独自承担。结构和覆盖仍由原生发声门校验。
+    speech = shot.get("speech")
+    windows = speech.get("windows") if isinstance(speech, dict) else None
+    if isinstance(windows, list) and windows and plan_declares_contract(script.get("chapter_outline")):
+        return []
 
     narration = str(shot.get("narration_segment") or "")
     text = strip_narration_label(narration)
@@ -2031,9 +2040,9 @@ def _speech_duration_issues(script: dict, shot: dict, shot_id) -> list[Issue]:
             f"镜头{shot.get('index')} 台词（已剥离说话人前缀）估时 {estimate:.2f}s + "
             f"{S1_SPEECH_DURATION_MARGIN_SEC:.1f}s 余量 = {needed:.2f}s > 本镜时长 "
             f"{duration:.2f}s——Step03 TTS 会超出镜窗被截断/被迫加速。"
-            f"修法二选一：①把本镜 duration 提到 ≥ {needed:.2f}s（不超过单镜上限）；"
+            f"修法二选一：①把本镜 duration_sec 提到 ≥ {needed:.2f}s（不超过单镜上限）；"
             "②拆镜或精简台词（不得静默截断发声）。"),
-        shot_id=shot_id, field_path="duration",
+        shot_id=shot_id, field_path="duration_sec",
         evidence=(f"estimate={estimate:.2f} margin={S1_SPEECH_DURATION_MARGIN_SEC} "
                   f"duration={duration:.2f}"),
         repairable=True)]

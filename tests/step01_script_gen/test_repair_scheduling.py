@@ -122,7 +122,7 @@ def test_budget_group_is_whole_and_unsent_is_not_a_failure(monkeypatch):
     assert not effect["failed_attempts"]
 
 
-def test_timing_repair_cannot_hide_preexisting_window_shortfall(monkeypatch):
+def test_timing_repair_compares_shortfall_without_promoting_existing_advisory(monkeypatch):
     base = make_shot(windows=[make_window(start=1.0, end=1.5)], blocks=[])
     base["frame_layouts"] = {"ff": [], "lf": [], "kfs": []}
     base["keyframes"] = []
@@ -139,7 +139,11 @@ def test_timing_repair_cannot_hide_preexisting_window_shortfall(monkeypatch):
     assert not rejects(planned)
     half = deepcopy(base)
     half["duration"] = half["duration_sec"] = base["duration_sec"] + 0.5
-    rejected, _, diag, _ = _run(monkeypatch, script, [half])
+    unchanged_gap, _, _, _ = _run(monkeypatch, script, [half])
+    assert unchanged_gap["shots"][0]["duration_sec"] == half["duration_sec"]
+    worse = deepcopy(half)
+    worse["speech"]["windows"][0]["end_sec"] = 1.25
+    rejected, _, diag, _ = _run(monkeypatch, script, [worse])
     assert rejected == script
     record = next(d for d in diag if d["kind"] == "per_shot_commit")
     assert record["per_shot"][f'shot_{base["index"]}']["reason"] == "speech_window_overflow_planned"
@@ -293,7 +297,8 @@ def test_speech_timing_updates_scope_and_fit():
     assert rows and not bad
     result, n, bad = app._apply_shot_replacements(script, rows, narrow_modes=modes)
     assert n == 1 and not bad
-    assert result["shots"][0]["duration"] == result["shots"][0]["duration_sec"] == 8.5
+    assert result["shots"][0]["duration"] == shot["duration"]
+    assert result["shots"][0]["duration_sec"] == 8.5
     assert result["shots"][0]["speech"]["mouth_blocks"] == shot["speech"]["mouth_blocks"]
     assert not rejects(gate_problems(result)[1])
     for bad_field in ({"speech.mouth_blocks": []}, {"duration": 9.0},
@@ -350,3 +355,73 @@ def test_speech_duration_shift_does_not_mark_unreturned_shots_as_applied(monkeyp
         }
     assert out["total_duration"] == doc["total_duration"] + 2.5
     assert not timeline_consistency_errors(out)
+
+
+def test_only_declared_windows_replace_the_legacy_duration_check():
+    from step01_script_gen.quality_issues import _speech_duration_issues
+    from tests.shared.test_speech_execution import make_plan
+
+    body = "桥已经修好了，我们现在可以过河了。"
+    shot = make_shot(segment="甲道：" + body, duration=4.0, blocks=[],
+                     windows=[make_window(span=(0, len(body)), start=0, end=4)])
+    doc = make_script(shot=shot, plan=make_plan(text=body))
+    assert not rejects(gate_problems(doc)[1])
+    assert not _speech_duration_issues(doc, shot, shot["index"])
+    assert _speech_duration_issues({}, shot, shot["index"])[0].code == "speech_duration_over_shot_duration"
+    shot["speech"]["windows"] = []
+    assert _speech_duration_issues(doc, shot, shot["index"])
+    assert rejects(gate_problems(doc)[1])
+
+
+def test_speech_timing_budget_is_shared_and_excludes_hook_and_stale_alias(monkeypatch):
+    from shared import config
+    from step01_script_gen.orchestrator import repair_apply as app, repair_prompt
+    from step01_script_gen.timecode import write_timeline_from_durations
+
+    monkeypatch.setattr(config, "DURATION_MAX_SEC", 15.0)
+    first = make_shot(index=1, duration=6, windows=[make_window(start=1, end=5)])
+    first.update(duration=80, frame_layouts={"ff": [], "lf": [], "kfs": []})
+    doc = make_script(shot=first)
+    doc.update(total_duration=90, hook={"duration_sec": 4})
+    second = deepcopy(first)
+    second.update(index=2, duration=6, speech={}, plan_refs={}, narration_segment="")
+    doc["shots"].append(second)
+    shots = {"shot_1": first, "shot_2": second}
+    modes = dict.fromkeys(shots, "speech_timing")
+    fact = repair_prompt.speech_timing_context(doc, modes)["shot_1"][0]
+    assert fact["chapter_remaining_sec"] == 3 and fact["max_duration_sec"] == 9
+    assert 0.5 < fact["declared_sec"] < 3
+    row = {"shot_id": "1", "updates": {"speech.windows": [make_window()], "duration_sec": 8}}
+    other = {"shot_id": "2", "updates": {"duration_sec": 8}}
+    over = dict(row, updates={"duration_sec": 9.01})
+    assert app.prepare_narrow_replacements([over], doc, shots, modes, {}, {})[2]
+    result, count, bad = app._apply_shot_replacements(doc, [row, other], narrow_modes=modes)
+    assert count == 1 and [r["id"] for r in bad] == ["shot_2"]
+    write_timeline_from_durations(result)
+    assert result["total_duration"] == 18 and doc["total_duration"] == 90
+    other["updates"]["duration_sec"] = 7
+    result, count, bad = app._apply_shot_replacements(doc, [other, row], narrow_modes=modes)
+    assert count == 2 and not bad
+    write_timeline_from_durations(result)
+    assert result["total_duration"] == 19
+
+
+def test_mouth_fix_may_keep_but_not_worsen_a_preexisting_fit_gap():
+    from step01_script_gen.orchestrator.repair_accept import evaluate_per_shot_commit
+
+    before = make_script(shot=make_shot(windows=[make_window(start=1, end=2)]))
+    assert {p["code"] for p in rejects(gate_problems(before)[1])} == {"speech_mouth_conflict"}
+    for end, expected in ((4.0, True), (4.2, True), (3.5, False)):
+        after = deepcopy(before)
+        after["shots"][0]["speech"]["windows"][0].update(start_sec=3, end_sec=end)
+        assert not rejects(gate_problems(after)[1])
+        verdict = evaluate_per_shot_commit(
+            before, after, ["shot_5"],
+            collect_fn=lambda doc: {"issues": [Issue("speech_mouth_conflict", "visual_risk",
+                                                       "overlap", shot_id=5).to_dict()]
+                                     if rejects(gate_problems(doc)[1]) else []},
+        )
+        assert verdict["accepted"] is expected
+        if not expected:
+            assert verdict["script"] == before
+            assert verdict["per_shot"]["shot_5"]["reason"] == "speech_window_overflow_planned"

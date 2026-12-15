@@ -339,11 +339,9 @@ def _build_total_duration_constraint(shot_count_min: int, shot_count_max: int) -
 
     unlimited = shot_count_min <= 0 or shot_count_max <= 0
     if unlimited:
-        _lo = max(1, int(DURATION_TARGET_MIN_SEC / 5.0))
-        _hi = max(_lo, int(DURATION_TARGET_MAX_SEC / 4.5))
         plan_line = (
-            f"**镜头数不限**，按内容与动作密度自然安排；若按每镜平均 4.5-5s 反推，"
-            f"目标带约 ≈ {_lo}-{_hi} 镜——这只是参考，不是必须凑到的镜数。"
+            "**镜头数不限**，按内容、发声窗口与动作密度自然安排。"
+            "优先规划范围只用于估算正片总长，禁止为凑目标增删剧情或拉长空镜。"
             f"单镜 ≤ {max_per_shot:.0f}s（硬上限）。\n"
         )
     else:
@@ -358,7 +356,7 @@ def _build_total_duration_constraint(shot_count_min: int, shot_count_max: int) -
         f"正片分镜（不含钩子；钩子单独计时并另行报告）duration_sec 之和必须落在 "
         f"**{DURATION_MIN_SEC:g}-{DURATION_MAX_SEC:g}s 合法区间**。"
         f"**{DURATION_TARGET_MIN_SEC:g}-{DURATION_TARGET_MAX_SEC:g}s 是优先规划范围，不是硬门**："
-        f"内容充分、节奏合理时，处于目标带之外（例如 84s 或 116s）不因时长数字被自动填充或压缩。\n"
+        f"内容充分、节奏合理时，处于合法区间但在目标带之外不因时长数字被自动填充或压缩。\n"
         f"{plan_line}"
         f"\n**时长分配原则**：\n"
         f"- 先按实际发声（逐句估时）和动作/反应需要分配，再核对总和；\n"

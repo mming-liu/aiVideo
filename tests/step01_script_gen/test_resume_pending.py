@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import json
-from pathlib import Path
 
 import pytest
 
@@ -31,7 +30,6 @@ def _script(marker: str = "A", n: int = 2) -> dict:
 def chapter(tmp_path, monkeypatch):
     """一个最小章节目录：计划缓存 + 原文 + 已审快照 + 审计 + 待复审稿."""
     from shared.quality_gate import compute_script_revision
-    from step01_script_gen import resume
     from step01_script_gen.quality_issues import RULE_SOURCE_FINGERPRINT
 
     ch = tmp_path / "chapter_001"
@@ -84,6 +82,7 @@ def test_manifest_has_both_blocks_and_next_action(chapter):
     from step01_script_gen import resume
 
     man = _build(chapter)
+    assert man["duration_band"] == {"min": 60, "max": 90, "target_min": 70, "target_max": 80}
     assert man["next_action"] == "reaudit_pending_candidate"
     assert man["audited"]["script_revision"] == chapter["revision"]
     assert man["audited"]["audit_path"] == str(chapter["audit"].resolve())

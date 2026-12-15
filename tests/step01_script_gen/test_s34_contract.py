@@ -111,3 +111,18 @@ def test_shot_design_result_has_explicit_mapping(monkeypatch):
     assert out["replacements"][0]["mapping"]["plan_refs_inherited"] is True
 
 
+def test_long_episode_targets_follow_capacity_without_changing_acceptance(tmp_path):
+    code = """
+        from shared.config import duration_band
+        from step01_script_gen.prompts import _build_total_duration_constraint
+        from step01_script_gen.quality_issues import _duration_budget_issues
+        assert not _duration_budget_issues({"shots": [{"duration_sec": 5}] * 20})
+        assert _duration_budget_issues({"shots": [{"duration_sec": 10}] * 18})
+        print("RESULT:" + json.dumps([duration_band(), _build_total_duration_constraint(0, 0)]))
+    """
+    env = dict(NEW, DURATION_MAX_SEC="170", DURATION_TARGET_MIN_SEC="", DURATION_TARGET_MAX_SEC="")
+    band, prompt = _run(tmp_path, code, env)
+    assert band == {"min": 60, "max": 170, "target_min": 125, "target_max": 160}
+    assert "125-160s" in prompt and "60-170s" in prompt
+    _, prompt = _run(tmp_path, code, dict(NEW, DURATION_MAX_SEC="170"))
+    assert "85-110s" in prompt

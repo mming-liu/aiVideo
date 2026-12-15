@@ -315,7 +315,7 @@ def build_repair_turn(feedback_json: dict, top3_hint: str, retry_feedback: str,
         "单镜必须同时满足 4 条硬不变量：\n"
         "  1) 保持镜头 `index` 与总镜数不变；\n"
         "  2) 台词文本（`narration_segment`/`subtitle`）与 `speech.windows` 不违反音频执行合同；\n"
-        "  3) 单镜 `duration_sec <= 上限` 且与 `duration` 一致；\n"
+        "  3) 只写单镜 `duration_sec <= 上限`，duration 由程序派生；\n"
         "  4) `frame_layouts` 合法（`ff`/`lf`/`kfs` 均为列表、`len(kfs)==len(keyframes)` 且每个条目含非空 `name`）。\n"
         + _C6_CROSS_FIELD_REDLINE
         + _FRAME_COUPLING_REDLINE
@@ -339,7 +339,7 @@ def build_fallback_prompt(base_prompt: str, parts: list, global_block: str,
         + (f"格式示例：{_mra._repair_answer_example(shots_by_id, ordinary)}\n"
            if ordinary or not narrow_modes else "\n")
         + "硬约束：保持 index 与镜数不变；台词与 speech.windows 满足语音合同；"
-        "duration_sec 与 duration 一致且不超单镜上限；frame_layouts 的 ff/lf/kfs 与实体 name 完整。"
+        "只写 duration_sec 且不超单镜上限；frame_layouts 的 ff/lf/kfs 与实体 name 完整。"
         + _C6_CROSS_FIELD_REDLINE
         + _FRAME_COUPLING_REDLINE
         + _CUT_AND_TIMING_REDLINE
@@ -432,7 +432,11 @@ def speech_timing_context(script, targets):
     """Read-only timing facts from the original voice binding, even before it fits."""
     from shared.speech_execution import gate_problems
     from step01_script_gen.repair_fields import _target_id_of
-    from step01_script_gen.timecode import _estimate_duration
+    from step01_script_gen.timecode import (
+        effective_duration_sec, estimate_speech_duration, speech_duration_limit, speech_extension_room,
+    )
+
+    room = speech_extension_room(script)
 
     execution, problems = gate_problems(script, plan=script.get("chapter_outline"))
     conflicts = {(str(p.get("shot_index")), p.get("voice_ref")) for p in problems
@@ -444,7 +448,7 @@ def speech_timing_context(script, targets):
         if tid not in targets:
             continue
         shot = _mtg._shot_by_target_id(script, tid)
-        limit = float(shot.get("duration_sec") or shot.get("duration") or 0)
+        limit = effective_duration_sec(shot)
         windows = entry.get("windows") or []
         for window in windows:
             ref = window["voice_ref"]
@@ -467,8 +471,9 @@ def speech_timing_context(script, targets):
             if cursor < limit:
                 gaps.append([round(cursor, 3), round(limit, 3)])
             output.setdefault(tid, []).append({
-                "voice_ref": ref, "text_span": [start, end], "declared_sec": round(_estimate_duration(piece), 3),
+                "voice_ref": ref, "text_span": [start, end], "declared_sec": round(estimate_speech_duration(piece), 3),
                 "window_sec": round(window["end_sec"] - window["start_sec"], 3),
                 "duration_sec": limit, "available_gaps": gaps,
+                "chapter_remaining_sec": room, "max_duration_sec": speech_duration_limit(shot, room),
             })
     return output

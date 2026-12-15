@@ -4,7 +4,7 @@
 
 Phase 1：
 - 修复模式为整镜替换（`shot_replacements` / `hook_replacement`），合并仅校验 4 条硬结构不变量；
-- 合并后仅运行 3 个纯确定性同步（`duration/duration_sec` 同步、`char_layout` 派生、
+- 合并后仅运行 3 个纯确定性同步（从 `duration_sec` 派生时间轴、`char_layout` 派生、
   `role_anchor` 散发/失物前缀清洗），不运行 `group_actor_continuity` 等猜测型后处理；
 - 使用 `evaluate_per_shot_commit` 按镜独立锁定接收（好镜独立提交、坏镜单独回退，废除整轮全撤）。
 """
@@ -82,20 +82,6 @@ def _apply_repair_deterministic_syncs(
     bank=None,
 ) -> None:
     """修复轮合并后仅运行 3 个纯确定性同步，禁止猜测型后处理重写."""
-    for tid in changed_tids:
-        shot = _mtg._shot_by_target_id(script, tid)
-        if not isinstance(shot, dict):
-            continue
-        dur = shot.get("duration_sec")
-        if dur is None:
-            dur = shot.get("duration")
-        if dur is not None:
-            try:
-                val = round(float(dur), 2)
-                shot["duration_sec"] = val
-                shot["duration"] = val
-            except (TypeError, ValueError):
-                pass
     _mfz._sync_char_layout_from_frame_layouts(script)
     from step01_script_gen.constraints.role_anchor import clean_role_anchor_prefixes
     target_indices = {_shot_index_from_tid(tid) for tid in changed_tids}
@@ -540,15 +526,15 @@ def _repair_shot_warnings(
             guard = ("\n\n占嘴事实、台词正文、说话人和已登记的 mouth_blocks 只读。"
                      "用原有 updates 修改 speech.windows，保留 voice_ref 和 text_span；"
                      "只能把开口移到同镜可执行的非占嘴区间，不能改成旁白或删占嘴声明。")
-            from step01_script_gen.timecode import active_shot_cap
             targets = {tid for tid in picked if any(k[0] == "speech_mouth_conflict" for k in det.get(tid, ()))}
             facts = _mrp.speech_timing_context(script, targets)
             if facts:
                 guard += ("\n发声估时与当前可用空档（秒，只读）："
                           + json.dumps(facts, ensure_ascii=False, separators=(",", ":")))
             if "speech_timing" in narrow_modes.values():
-                guard += (f"\n仅 speech_timing：现有连续空档短于 declared_sec 时，可同步延长 duration_sec"
-                          f"（单镜上限 {active_shot_cap():.2f}s），并把窗口移到足够的空档。"
+                guard += ("\n仅 speech_timing：现有连续空档短于 declared_sec 时，可同步延长 duration_sec"
+                          "（每镜不超过 max_duration_sec，全批延长量合计不超过共享的 chapter_remaining_sec），"
+                          "并把窗口移到足够的空档。"
                           "延长本身不能代替平移窗口；禁止改动其他字段。")
             input_turn += guard
             fallback_prompt += guard

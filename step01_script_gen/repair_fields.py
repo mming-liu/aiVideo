@@ -8,16 +8,17 @@ Phase 1（整镜替换 + 按镜独立提交）：
   1. 镜头 `index` 与镜数不变；
   2. 台词文本（`narration_segment` / `subtitle`）逐字不变，且 `speech.windows`
      满足 `speech_execution` 合同；
-  3. 单镜 `duration_sec <= active_shot_cap()` 且同步写回 `duration`；
+  3. 单镜 `duration_sec <= active_shot_cap()`，别名在时间轴边界派生；
   4. `frame_layouts` 合法（`ff`/`lf`/`kfs` 列表与实体 `name` 完整）。
 """
 from __future__ import annotations
 
 import copy
+import math
 import re
 from typing import Any
 
-DERIVED_FIELDS: tuple = ("duration_sec", "timecode")
+DERIVED_FIELDS: tuple = ("duration", "timecode")
 MODEL_AUDIT_WARNING_PREFIX = "[model_audit]"
 
 _KF_STRUCTURAL_CODES: tuple = (
@@ -301,21 +302,12 @@ def _validate_frame_layouts_invariant(shot: dict) -> str:
 
 
 def _pick_effective_duration(orig: dict, cand: dict) -> float | None:
-    o_sec = orig.get("duration_sec")
-    o_dur = orig.get("duration")
-    c_sec = cand.get("duration_sec")
-    c_dur = cand.get("duration")
-    raw = None
-    if c_sec is not None and c_sec != o_sec and (c_dur is None or c_dur == o_dur):
-        raw = c_sec
-    elif c_dur is not None and c_dur != o_dur and (c_sec is None or c_sec == o_sec):
-        raw = c_dur
-    else:
-        raw = c_sec if c_sec is not None else c_dur
-    if raw is None:
-        raw = o_sec if o_sec is not None else o_dur
+    from step01_script_gen.timecode import effective_duration_sec
+
+    # Legacy aliases are input only. Never let a replacement's stale copy
+    # change the authoritative duration, even when the replacement omits it.
     try:
-        return float(raw)
+        return effective_duration_sec(cand if "duration_sec" in cand else orig)
     except (TypeError, ValueError):
         return None
 
@@ -359,18 +351,22 @@ def validate_shot_replacement_invariants(
                 return None, f"禁止修改镜头 index ({orig.get('index')} -> {cand.get('index')})"
         cand["index"] = orig.get("index")
 
-    # 3. 单镜 duration_sec <= active_shot_cap() 且同步写回 duration
+    # 3. 单镜 duration_sec <= active_shot_cap()，别名在时间轴边界派生
     from step01_script_gen.timecode import active_shot_cap
 
     dur_val = _pick_effective_duration(orig, cand)
-    if dur_val is None or dur_val <= 0:
+    if dur_val is None or not math.isfinite(dur_val) or dur_val <= 0:
         return None, f"非法单镜时长: {dur_val!r}"
     cap = float(active_shot_cap())
     if dur_val > cap + 1e-6:
         return None, f"单镜 duration_sec 超上限 ({dur_val:.2f}s > {cap:.2f}s)"
-    dur_rounded = round(dur_val, 2)
-    cand["duration_sec"] = dur_rounded
-    cand["duration"] = dur_rounded
+    cand["duration_sec"] = dur_val
+    # Keep derived metadata at baseline until applied targets have been identified.
+    for key in DERIVED_FIELDS:
+        if key in orig:
+            cand[key] = copy.deepcopy(orig[key])
+        else:
+            cand.pop(key, None)
 
     # 4. frame_layouts 合法（ff / lf / kfs 列表与实体 name 完整）
     fl_err = _validate_frame_layouts_invariant(cand)

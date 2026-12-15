@@ -88,6 +88,11 @@ def speech_rate_scale() -> float:
 
 
 def _estimate_duration(text: str) -> float:
+    """整镜估算保留画面下限，分段发声不使用该下限。"""
+    return max(estimate_speech_duration(text), MIN_SHOT_DURATION)
+
+
+def estimate_speech_duration(text: str) -> float:
     """优化后的时长估算函数（v6.1 新增）
 
     策略：
@@ -106,7 +111,7 @@ def _estimate_duration(text: str) -> float:
     旁白不受影响：没有冒号前缀时 `split_speaker_prefix` 原样返回。
     """
     if not text:
-        return MIN_SHOT_DURATION
+        return 0.0
 
     text = str(text)
     # 0. 剥离头部说话人前缀（TTS 不念它）——停顿缓冲也只按播出正文算
@@ -114,14 +119,14 @@ def _estimate_duration(text: str) -> float:
     if _prefix:
         text = body
         if not text.strip():
-            return MIN_SHOT_DURATION
+            return 0.0
 
     # 1. 剔除标点符号，只计算有效汉字
     clean_text = re.sub(r'[^\w一-鿿]', '', text)
     char_count = len(clean_text)
 
     if char_count == 0:
-        return MIN_SHOT_DURATION
+        return 0.0
 
     # 2. 动态语速：短句慢读，长句快读（rate=1.0 的中性基准）
     base_rate = SPEECH_RATE_NOMINAL
@@ -141,8 +146,8 @@ def _estimate_duration(text: str) -> float:
     if rate > 0 and abs(rate - 1.0) > 1e-9:
         duration = duration / rate
 
-    # 5. 确保最小时长
-    return max(duration, MIN_SHOT_DURATION)
+    return max(duration, 0.5)
+
 
 # variation_type → 运镜速度倍率 / 关键帧数量
 _SPEED_MAP = {"small": 1.0, "medium": 0.5, "large": 0.3}
@@ -577,11 +582,8 @@ def _shot_content_duration(shot: dict, fps: float, shot_cap: float) -> float:
     text = strip_narration_label(str(shot.get("narration_segment") or ""))
     motion = _extract_motion_duration(str(shot.get("motion_desc") or "")) or 0.0
     speech = _estimate_duration(text) if text.strip() else 0.0
-    declared = shot.get("duration_sec")
-    if declared is None:
-        declared = shot.get("duration")
     try:
-        declared = float(declared)
+        declared = effective_duration_sec(shot)
     except (TypeError, ValueError):
         declared = 0.0
     if not math.isfinite(declared) or declared < 0:
@@ -694,6 +696,37 @@ def project_post_split_metrics(shots: list, *, fps=None, shot_cap=None) -> dict:
     }
 
 
+def effective_duration_sec(shot: dict) -> float:
+    """旧稿缺少 duration_sec 时才读取 duration，不用旧别名掩盖非法值。"""
+    value = shot.get("duration_sec")
+    if value is None:
+        value = shot.get("duration")
+    if isinstance(value, bool):
+        raise ValueError("duration must be numeric")
+    return float(value if value is not None else 0)
+
+
+def body_duration_sec(shots) -> float:
+    """正片预算不含钩子，也不读可能尚未重建的 total_duration。"""
+    return math.fsum(effective_duration_sec(s) for s in shots if isinstance(s, dict))
+
+
+def speech_extension_room(script: dict) -> float:
+    from shared.config import DURATION_MAX_SEC
+
+    return max(0.0, round(DURATION_MAX_SEC - body_duration_sec(script.get("shots") or ()), 6))
+
+
+def speech_duration_limit(shot: dict, room: float) -> float:
+    return min(active_shot_cap(), round(effective_duration_sec(shot) + room, 6))
+
+
+def _write_hook_clock(hook: dict, duration: float) -> None:
+    hook["duration_sec"] = duration
+    hook["duration"] = duration
+    hook["timecode"] = {"start": 0.0, "end": duration}
+
+
 def write_timeline_from_durations(script: dict) -> None:
     """Rebuild timecodes/timeline from the final authoritative durations.
 
@@ -717,14 +750,12 @@ def write_timeline_from_durations(script: dict) -> None:
 
     if hook:
         try:
-            hook_duration = float(hook.get("duration_sec") or hook.get("duration") or 0)
+            hook_duration = effective_duration_sec(hook)
         except (TypeError, ValueError):
             hook_duration = 0.0
         if hook_duration > 0:
             hook_duration = round(hook_duration, digits)
-            hook["duration"] = hook_duration
-            hook["duration_sec"] = hook_duration
-            hook["timecode"] = {"start": 0.0, "end": hook_duration}
+            _write_hook_clock(hook, hook_duration)
             entry = dict(old_timeline.get(0) or {})
             entry.update({
                 "index": 0,
@@ -742,12 +773,13 @@ def write_timeline_from_durations(script: dict) -> None:
             continue
         idx = shot.get("index", len(timeline))
         try:
-            duration = float(shot.get("duration_sec") or shot.get("duration") or 0)
+            duration = effective_duration_sec(shot)
         except (TypeError, ValueError):
             duration = 0.0
-        if duration <= 0:
+        if not math.isfinite(duration) or duration <= 0:
             raise ValueError(f"shot {idx} has invalid duration_sec={duration!r}")
-        duration = round(duration, digits)
+        # Preserve frame-aligned duration_sec (e.g. 4.875 at 24 fps). Only
+        # displayed endpoints round to the timeline clock.
         shot["duration"] = duration
         shot["duration_sec"] = duration
         shot["timecode"] = {
@@ -781,7 +813,7 @@ def timeline_consistency_errors(script: dict) -> list[str]:
     errors: list[str] = []
     expected = []
     hook = script.get("hook") if isinstance(script.get("hook"), dict) else None
-    if hook and float(hook.get("duration_sec") or hook.get("duration") or 0) > 0:
+    if hook and effective_duration_sec(hook) > 0:
         expected.append(0)
     expected.extend(s.get("index") for s in shots)
     timeline_indexes = [e.get("index") for e in timeline]
@@ -791,8 +823,8 @@ def timeline_consistency_errors(script: dict) -> list[str]:
     if timeline and abs(float(timeline[-1].get("end") or 0) - total) > 0.011:
         timeline_end = timeline[-1].get("end")
         errors.append(f"timeline end {timeline_end}s != total_duration {total}s")
-    if abs(sum(float(s.get("duration_sec") or 0) for s in shots)
-           + (float(hook.get("duration_sec") or 0) if hook else 0.0) - total) > 0.011:
+    if abs(body_duration_sec(shots)
+           + (effective_duration_sec(hook) if hook else 0.0) - total) > 0.011:
         errors.append("sum(duration_sec) != total_duration")
     return errors
 
@@ -942,9 +974,7 @@ def sync_hook_timeline(script: dict) -> float:
     dur_cap = active_video_duration_cap()
     if dur_cap and dur > dur_cap:
         dur = _align_frame_duration(dur_cap, fps)
-    hook["duration"] = round(dur, 2)
-    hook["duration_sec"] = round(dur, 2)
-    hook["timecode"] = {"start": 0.0, "end": round(dur, 2)}
+    _write_hook_clock(hook, round(dur, 2))
     return dur
 
 
@@ -1042,21 +1072,20 @@ def _compute_timecodes(script: dict, *, allow_split: bool = False) -> None:
         hook_duration = _align_frame_duration(hook_duration, fps)
         if dur_cap and hook_duration > dur_cap:
             hook_duration = _align_frame_duration(dur_cap, fps)
-        hook["duration"] = round(hook_duration, 2)
         hook["duration_sec"] = round(hook_duration, 2)
-        # 钩子 timecode 放在播放顺序头部（0..hook_duration）
-        hook["timecode"] = {
-            "start": 0.0,
-            "end": round(hook_duration, 2),
-        }
     else:
-        hook["duration"] = 0.0
-        hook["duration_sec"] = 0.0
-        hook["timecode"] = {"start": 0.0, "end": 0.0}
+        _write_hook_clock(hook, 0.0)
 
-    # v6.43：正片 shots 起始时间 = hook_duration（钩子在播放顺序头部）
-    current_time = hook_duration
-    timeline = []
+    # Full recomputation discards stale timeline metadata. Repair rewrites preserve it.
+    script["timeline"] = []
+    if hook and hook_duration > 0:
+        variation = hook.get("variation_type", "large")
+        script["timeline"].append({
+            "index": 0, "variation_type": variation,
+            "keyframe_sample_count": _KEYFRAME_MAP.get(variation, 3),
+            "movement_speed_multiplier": _SPEED_MAP.get(variation, 0.3),
+            "blank_hold_duration": round(PAUSE_PER_SHOT, 1),
+        })
     for shot in shots:
         var_type = shot.get("variation_type", "small")
         # Preserve authored timing and content bounds, as candidate projection does.
@@ -1067,58 +1096,17 @@ def _compute_timecodes(script: dict, *, allow_split: bool = False) -> None:
             duration = _align_frame_duration(shot_cap, fps)
             clamped_count += 1
 
-        shot["duration"] = duration
-        # duration_sec：视频时长的权威来源（剥离 TTS 后由它驱动），
-        # 与 duration 同值；LLM 的 duration 仅作参考，此处覆盖。
         shot["duration_sec"] = duration
-        shot["timecode"] = {
-            "start": round(current_time, 2),
-            "end": round(current_time + duration, 2),
-        }
-
         # v5.0: 运镜量化参数
         shot["keyframe_sample_count"] = _KEYFRAME_MAP.get(var_type, 1)
         shot["movement_speed_multiplier"] = _SPEED_MAP.get(var_type, 1.0)
         shot["blank_hold_duration"] = round(PAUSE_PER_SHOT, 1)
 
-        timeline.append({
-            "index": shot.get("index", 0),
-            "start": round(current_time, 2),
-            "end": round(current_time + duration, 2),
-            "duration": duration,
-            "effective_duration": round(duration, 2),
-            "variation_type": var_type,
-            "keyframe_sample_count": shot["keyframe_sample_count"],
-            "movement_speed_multiplier": shot["movement_speed_multiplier"],
-            "blank_hold_duration": shot["blank_hold_duration"],
-        })
+        script["timeline"].append({"index": shot.get("index"), "variation_type": var_type})
 
-        current_time += duration
-
-    # v6.43：timeline 列表前置钩子条目（播放顺序：hook → shots）
-    if hook and isinstance(hook, dict) and hook_duration > 0:
-        timeline.insert(0, {
-            "index": 0,
-            "is_hook": True,
-            "start": 0.0,
-            "end": round(hook_duration, 2),
-            "duration": hook_duration,
-            "effective_duration": round(hook_duration, 2),
-            "variation_type": hook.get("variation_type", "large"),
-            "keyframe_sample_count": _KEYFRAME_MAP.get(hook.get("variation_type", "large"), 3),
-            "movement_speed_multiplier": _SPEED_MAP.get(hook.get("variation_type", "large"), 0.3),
-            "blank_hold_duration": round(PAUSE_PER_SHOT, 1),
-        })
-
-    script["timeline"] = timeline
-
-    # 计算正片分镜总时长（08-23 用户规则：≥60s 下限只算正片分镜，钩子另算）
-    shots_total = sum(s.get("duration", 0) for s in shots)
-    # v6.43：total = hook_duration + shots_total（钩子在播放顺序头部）
-    total = hook_duration + shots_total
-
-    script["total_duration"] = round(total, 2)
-    script["total_effective_duration"] = round(total, 2)
+    write_timeline_from_durations(script)
+    shots_total = body_duration_sec(shots)
+    total = script["total_duration"]
     # 08-23 用户规则日志：正片分镜时长（不含钩子）与钩子时长分开报
     _log().info(f"时间轴计算完成: {len(shots)} 镜 {shots_total:.1f}s（不含钩子）"
           + (f" + 1 钩子 {hook_duration:.1f}s（另算，开场在头部）" if hook and hook_duration > 0 else "")

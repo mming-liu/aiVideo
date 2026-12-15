@@ -507,10 +507,7 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         severity="visual_risk",
         layer="Layer2",
         convergence_mode="llm_repair",
-        # 2026-12-05（S07）：定位字段 `duration_sec` 是**轮级锁定字段**，只授权它
-        # 等于零授权（`_split_executable_allowed` 整条摘掉）⇒ 硬阻塞修不掉。
-        # 可执行面 = 缩短镜头（`duration`，timecode 统一回写 duration_sec）+
-        # 精简动作（`motion_desc`）；与 `repair_fields._REPAIR_CODE_FIELDS` 同源。
+        # 修改 duration_sec 或动作描述，时间轴边界统一派生 duration。
         note="Shot duration exceeds maximum for single shot type; may need split",
     ),
     RuleConvergenceSpec(
