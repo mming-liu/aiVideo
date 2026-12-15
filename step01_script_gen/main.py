@@ -232,29 +232,56 @@ def _sync_script_characters_address_forms(chars: list[dict], character_bank) -> 
     if not isinstance(chars, list) or character_bank is None:
         return chars
     unique_map = character_bank.get_unique_alias_map() if hasattr(character_bank, "get_unique_alias_map") else {}
+    out: list[dict] = []
+    by_canon: dict[str, dict] = {}
     for c in chars:
         if not isinstance(c, dict):
             continue
         ident = str(c.get("identifier") or c.get("name") or "").strip()
         if not ident:
+            out.append(c)
             continue
         bank_char = character_bank.get_character(ident)
         if not isinstance(bank_char, dict):
+            out.append(c)
             continue
         canon = str(bank_char.get("identifier") or ident).strip()
+        extra_forms = list(c.get("address_forms") or [])
+        if canon and canon != ident:
+            c["identifier"] = canon
+            if "name" in c:
+                c["name"] = canon
+            extra_forms.append({"term": ident, "by": "", "context": ""})
         merged_forms = character_bank._normalize_address_forms(
-            [*(bank_char.get("address_forms") or []), *(c.get("address_forms") or [])],
+            [*(bank_char.get("address_forms") or []), *extra_forms],
             canonical=canon,
         )
-        if merged_forms or "address_forms" in c or "address_forms" in bank_char:
-            c["address_forms"] = merged_forms
         derived_aliases = [
             f["term"] for f in merged_forms
-            if not f.get("by") and unique_map.get(f["term"]) == canon
+            if not f.get("by") and (unique_map.get(f["term"]) == canon or f["term"] == ident)
         ]
+        if canon in by_canon:
+            existing = by_canon[canon]
+            combined_forms = character_bank._normalize_address_forms(
+                [*(existing.get("address_forms") or []), *merged_forms],
+                canonical=canon,
+            )
+            if combined_forms or "address_forms" in existing:
+                existing["address_forms"] = combined_forms
+            combined_aliases = list(dict.fromkeys([
+                *(existing.get("aliases") or []),
+                *derived_aliases,
+            ]))
+            if combined_aliases or "aliases" in existing:
+                existing["aliases"] = combined_aliases
+            continue
+        if merged_forms or "address_forms" in c or "address_forms" in bank_char:
+            c["address_forms"] = merged_forms
         if derived_aliases or "aliases" in c:
-            c["aliases"] = derived_aliases
-    return chars
+            c["aliases"] = list(dict.fromkeys(derived_aliases))
+        by_canon[canon] = c
+        out.append(c)
+    return out
 
 
 def main() -> int:
@@ -899,6 +926,11 @@ def main() -> int:
                 script, action="regen_structural_over_limit",
                 admission=_adm_structural)
             _mrt._metrics_set("budget.frozen_candidate", _freeze_structural)
+
+        if isinstance(script, dict):
+            script["characters"] = _sync_script_characters_address_forms(
+                script.get("characters") or [], character_bank,
+            )
 
         # v6.73: same-model independent audit before targeted repair.
         _audit_issues = []

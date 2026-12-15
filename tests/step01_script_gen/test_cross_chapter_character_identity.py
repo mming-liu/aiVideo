@@ -456,3 +456,94 @@ def test_lightweight_outline_renders_address_forms_hint():
         },
     )
     assert "角色甲（通用称谓：甲检校；角色乙称「大人」）" in captured_prompts[0]
+
+
+def test_sync_script_characters_normalizes_reverse_alias_and_dedups(tmp_path):
+    bank = CharacterBank(str(tmp_path / "characters_bank.json"))
+    bank.register_character(
+        "角色甲",
+        "方脸",
+        "青袍",
+        chapter_num=1,
+        address_forms=[{"term": "甲检校", "by": "", "context": "官职"}],
+    )
+    synced = step01_main._sync_script_characters_address_forms(
+        [
+            {"identifier": "甲检校", "address_forms": []},
+            {"identifier": "角色甲", "address_forms": [{"term": "老甲", "by": "角色乙", "context": "直呼"}]},
+        ],
+        bank,
+    )
+    assert len(synced) == 1
+    assert synced[0]["identifier"] == "角色甲"
+    assert synced[0]["aliases"] == ["甲检校"]
+    assert {(f["term"], f["by"]) for f in synced[0]["address_forms"]} == {("甲检校", ""), ("老甲", "角色乙")}
+
+
+def test_reverse_alias_in_roster_with_canonical_layout_and_alias_speech_zero_false_positives(tmp_path):
+    from step01_script_gen import quality_issues as qi
+
+    bank = CharacterBank(str(tmp_path / "characters_bank.json"))
+    bank.register_character(
+        "角色甲",
+        "方脸",
+        "青袍",
+        chapter_num=1,
+        address_forms=[{"term": "甲检校", "by": "", "context": "官职"}],
+    )
+    script = {
+        "chapter_outline": {
+            "dialogue_lines": ["开始。"],
+            "narration_lines": [],
+            "lightweight_plan": {"contract_version": "lightweight_outline.v1"},
+            "voice_units": [
+                {"unit_uid": "d01", "source_kind": "novel_speech", "speaker": "甲检校", "echo_text": "开始。", "voice_delivery": "spoken"},
+            ],
+            "speech": {
+                "schema": "speech_execution.v1",
+                "version": 1,
+                "voices": {"D1": {"voice_delivery": "spoken", "unit_uid": "d01"}},
+            },
+        },
+        "characters": [{"identifier": "甲检校"}],
+        "shots": [
+            {
+                "index": 1,
+                "duration_sec": 4.0,
+                "narration_segment": "开始。",
+                "subtitle": "开始。",
+                "plan_refs": {"voice_refs": ["D1"]},
+                "frame_layouts": {
+                    "ff": [{"name": "角色甲", "presence": "present", "on_screen": True}],
+                    "lf": [{"name": "角色甲", "presence": "present", "on_screen": True}],
+                    "kfs": [],
+                },
+                "speech": {
+                    "version": "speech_execution.v1",
+                    "windows": [{
+                        "voice_ref": "D1",
+                        "speaker": "甲检校",
+                        "voice_delivery": "spoken",
+                        "speaker_visibility": "on_screen",
+                        "mouth_visibility": "visible",
+                        "start_sec": 0.5,
+                        "end_sec": 2.0,
+                        "text_span": [0, 3],
+                        "sync_requirement": "precise",
+                        "text": "开始。",
+                    }],
+                },
+            },
+        ],
+    }
+    script["characters"] = step01_main._sync_script_characters_address_forms(
+        script["characters"], bank,
+    )
+    assert script["characters"][0]["identifier"] == "角色甲"
+    assert "甲检校" in script["characters"][0]["aliases"]
+
+    speech_issues = qi._speech_layout_sync_issues(script)
+    assert [i for i in speech_issues if i.code in ("speech_speaker_not_on_screen", "mouth_block_actor_not_on_screen")] == []
+
+    roster_issues = qi._character_roster_and_subject_issues(script)
+    assert [i for i in roster_issues if i.code == "character_missing_from_roster"] == []
