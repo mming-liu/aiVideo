@@ -278,3 +278,112 @@ def test_invalid_prop_addition_does_not_block_other_valid_shots_or_next_round(mo
     assert result["shots"][0]["ff_desc"] == "fixed"
     assert result["shots"][3]["frame_prop_states"]["ff"] == []
     assert [p["id"] for p in result["props"]] == ["p_old"]
+
+
+def test_narrow_prop_split_not_blocked_by_extra_top_level_prop_additions(monkeypatch):
+    novel = "甲遗落木盒，后来乙提着布包走近。他说：“请留步。”"
+    s1 = complete_shot(1)
+    s1.update(
+        narration_segment="甲遗落木盒，",
+        timecode={"start": 0.0, "end": 6.0},
+        keyframes=[],
+        frame_layouts={"ff": [{"name": "甲", "presence": "present", "on_screen": True, "support": {"id": "yard"}}], "lf": [], "kfs": []},
+        frame_prop_states={"ff": [{"id": "old", "state": "lost"}], "lf": [], "kfs": []},
+        frame_coverage={"ff": {"coverage": "unknown"}, "lf": {"coverage": "unknown"}, "kfs": []},
+        frame_assets={"ff": ["yard"], "lf": ["yard"], "kfs": []},
+    )
+    s2 = complete_shot(2)
+    s2.update(
+        narration_segment="后来乙提着布包走近。他说：“请留步。”",
+        timecode={"start": 6.0, "end": 12.0},
+        keyframes=[],
+        frame_layouts={"ff": [{"name": "乙", "presence": "present", "on_screen": True, "props": ["木盒"], "support": {"id": "yard"}}], "lf": [], "kfs": []},
+        frame_prop_states={"ff": [{"id": "old", "state": "held", "holder": "乙"}], "lf": [], "kfs": []},
+        frame_coverage={"ff": {"coverage": "unknown"}, "lf": {"coverage": "unknown"}, "kfs": []},
+        frame_assets={"ff": ["yard"], "lf": ["yard"], "kfs": []},
+    )
+    draft = {
+        "spatial_contract": {"version": 1, "spaces": [{"id": "yard", "kind": "area", "name": "院"}]},
+        "props": [{"id": "old", "name": "木盒"}],
+        "shots": [s1, s2],
+    }
+    payload = {
+        "shot_replacements": [
+            {"shot_id": "2", "prop_split": {"old_id": "old", "frames": ["ff"], "new_prop": {"id": "new_bag", "name": "布包"}}},
+        ],
+        "prop_additions": [{"id": "stray_extra", "name": "多余道具"}],
+    }
+    monkeypatch.setattr(
+        repair_round._msc, "_collect_repair_warnings",
+        lambda doc, _: {"issues": ws.spatial_admission_findings(doc) + ws.replay_world_state(doc)["findings"]},
+    )
+    monkeypatch.setattr(
+        repair_round._mrt, "create_service",
+        lambda *_: SimpleNamespace(generate=lambda _req: SimpleNamespace(success=True, text=json.dumps(payload, ensure_ascii=False), usage=None)),
+    )
+    diag = []
+    result = repair_round._repair_shot_warnings(draft, novel, max_rounds=1, repair_diag=diag)
+    decision = next(row for row in diag if row["kind"] == "per_shot_commit")
+    assert decision["accepted_targets"] == ["shot_2"]
+    assert [p["id"] for p in result["props"]] == ["old", "new_bag"]
+    assert result["shots"][1]["frame_prop_states"]["ff"][0]["id"] == "new_bag"
+
+
+def test_same_old_id_second_prop_addition_succeeds_after_first_rolls_back():
+    from step01_script_gen.orchestrator import repair_props
+
+    novel_s2 = "乙在院中。"
+    novel_s3 = "丙提着布包。"
+    s1 = complete_shot(1)
+    s1.update(
+        timecode={"start": 0.0, "end": 6.0},
+        keyframes=[],
+        frame_layouts={"ff": [{"name": "甲", "presence": "present", "on_screen": True, "support": {"id": "yard"}}], "lf": [], "kfs": []},
+        frame_prop_states={"ff": [{"id": "old", "state": "lost"}], "lf": [], "kfs": []},
+        frame_coverage={"ff": {"coverage": "unknown"}, "lf": {"coverage": "unknown"}, "kfs": []},
+        frame_assets={"ff": ["yard"], "lf": ["yard"], "kfs": []},
+    )
+    s2 = complete_shot(2)
+    s2.update(
+        timecode={"start": 6.0, "end": 12.0},
+        keyframes=[],
+        frame_layouts={"ff": [{"name": "乙", "presence": "present", "on_screen": True, "props": ["不存在的包"], "support": {"id": "yard"}}], "lf": [], "kfs": []},
+        frame_prop_states={"ff": [{"id": "old", "state": "held", "holder": "乙"}], "lf": [], "kfs": []},
+        frame_coverage={"ff": {"coverage": "unknown"}, "lf": {"coverage": "unknown"}, "kfs": []},
+        frame_assets={"ff": ["yard"], "lf": ["yard"], "kfs": []},
+    )
+    s3 = complete_shot(3)
+    s3.update(
+        timecode={"start": 12.0, "end": 18.0},
+        keyframes=[],
+        frame_layouts={"ff": [{"name": "丙", "presence": "present", "on_screen": True, "props": ["布包"], "support": {"id": "yard"}}], "lf": [], "kfs": []},
+        frame_prop_states={"ff": [{"id": "old", "state": "held", "holder": "丙"}], "lf": [], "kfs": []},
+        frame_coverage={"ff": {"coverage": "unknown"}, "lf": {"coverage": "unknown"}, "kfs": []},
+        frame_assets={"ff": ["yard"], "lf": ["yard"], "kfs": []},
+    )
+    before = {
+        "spatial_contract": {"version": 1, "spaces": [{"id": "yard", "kind": "area", "name": "院"}]},
+        "props": [{"id": "old", "name": "木盒"}],
+        "shots": [s1, s2, s3],
+    }
+    candidate = deepcopy(before)
+    candidate["shots"][1]["frame_prop_states"]["ff"][0]["id"] = "bad_2"
+    candidate["shots"][2]["frame_prop_states"]["ff"][0]["id"] = "good_3"
+
+    witnesses = repair_props.addition_witnesses(
+        before, ws.replay_world_state(before)["findings"], ("shot_2", "shot_3"),
+    )
+    owners, rolled_back, rejected, _stripped = repair_props.stage_prop_additions_isolated(
+        before,
+        candidate,
+        [{"id": "bad_2", "name": "不存在的包"}, {"id": "good_3", "name": "布包"}],
+        witnesses,
+        {"shot_2", "shot_3"},
+        {"shot_2": novel_s2, "shot_3": novel_s3},
+    )
+    assert rolled_back == {"shot_2"}
+    assert [r["id"] for r in rejected] == ["shot_2"]
+    assert owners == {"good_3": "shot_3"}
+    assert [p["id"] for p in candidate["props"]] == ["old", "good_3"]
+    assert candidate["shots"][1] == before["shots"][1]
+    assert candidate["shots"][2]["frame_prop_states"]["ff"][0]["id"] == "good_3"

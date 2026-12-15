@@ -279,6 +279,9 @@ def stage_prop_additions_isolated(before, candidate, additions, witnesses, appli
                     _restore_shot_from_before(before, candidate, tid)
                     rolled_back.add(tid)
                     prop_rejected.append({"id": tid, "reason": reason})
+            if touched:
+                new_frames = dict(_frames(candidate, "frame_prop_states"))
+                layouts = dict(_frames(candidate, "frame_layouts"))
             continue
 
         old_ids.add(valid_pid.casefold())

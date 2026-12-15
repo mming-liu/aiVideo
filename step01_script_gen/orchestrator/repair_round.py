@@ -752,13 +752,17 @@ def _repair_shot_warnings(
                 if not isinstance(legacy_additions, list):
                     raise ValueError("prop_additions must be a list")
                 if legacy_additions and not any(tid not in narrow_modes for tid, _, _ in prop_witnesses):
-                    effective_witnesses = set()
-                    prop_addition_owners, prop_rolled_back, prop_rejected, prop_stripped = (
-                        _mrprop.stage_prop_additions_isolated(
-                            before_round, merged, [*legacy_additions, *additions],
-                            effective_witnesses, applied_tids, prop_sources,
-                        )
+                    _, legacy_rb, legacy_rej, legacy_strip = _mrprop.stage_prop_additions_isolated(
+                        before_round, merged, legacy_additions,
+                        set(), applied_tids, prop_sources,
                     )
+                    prop_addition_owners, add_rb, add_rej, add_strip = _mrprop.stage_prop_additions_isolated(
+                        before_round, merged, additions,
+                        prop_witnesses, applied_tids - legacy_rb, prop_sources,
+                    )
+                    prop_rolled_back = legacy_rb | add_rb
+                    prop_rejected = [*legacy_rej, *add_rej]
+                    prop_stripped = [*legacy_strip, *add_strip]
                 else:
                     prop_addition_owners, prop_rolled_back, prop_rejected, prop_stripped = (
                         _mrprop.stage_prop_additions_isolated(
@@ -775,6 +779,8 @@ def _repair_shot_warnings(
             if prop_rolled_back or prop_stripped:
                 applied_tids -= prop_rolled_back
                 rep_rejected.extend(prop_rejected)
+                if prop_rolled_back and applied_tids and local_contract is None:
+                    _mrt.write_timeline_from_durations(merged)
                 if repair_diag is not None:
                     repair_diag.append({
                         "repair_round": rnd,
