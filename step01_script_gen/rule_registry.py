@@ -1019,6 +1019,16 @@ def classify_issue_responsibility(issue: dict, *, check_repairable_flag: bool = 
     code = str(issue.get("code") or "").strip()
     bare_code = code.removeprefix("model_audit_").upper()
     field_path = str(issue.get("field_path") or "").strip()
+    targets = issue.get("repair_targets")
+    has_visual_targets = (
+        isinstance(targets, list)
+        and len(targets) > 0
+        and all(
+            isinstance(t, dict)
+            and str(t.get("field_path") or "").strip() not in ("narration_segment", "subtitle", "duration_sec")
+            for t in targets
+        )
+    )
 
     if code in _ENTITY_ROSTER_CODES or field_path == "characters":
         return {
@@ -1026,9 +1036,19 @@ def classify_issue_responsibility(issue: dict, *, check_repairable_flag: bool = 
             "shot_repairable": False,
             "return_path": "roster_entity_sync",
         }
-    if bare_code in _BARE_PLAN_BUDGET_CODES or (
-        code == "required_fact_carrier_mismatch"
-        and field_path in ("narration_segment", "subtitle", "duration_sec")
+    if bare_code in _BARE_PLAN_BUDGET_CODES:
+        if bare_code == "FACT_MISSING" and has_visual_targets and (
+            not check_repairable_flag or issue.get("repairable") is not False
+        ):
+            pass
+        else:
+            return {
+                "responsibility_layer": "plan_budget",
+                "shot_repairable": False,
+                "return_path": "replan_or_voice_budget",
+            }
+    if code == "required_fact_carrier_mismatch" and field_path in (
+        "narration_segment", "subtitle", "duration_sec",
     ):
         return {
             "responsibility_layer": "plan_budget",

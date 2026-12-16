@@ -1672,6 +1672,19 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                        _retry_state.get("excluded"),
                        str(_retry_state.get("source_revision") or "")[:12]))
                 continue
+            _deferred_recs = [r for r in _repair_diag if r.get("kind") == "group_deferred"]
+            if _deferred_recs and _attempt + 1 < repair_limit:
+                _new_defer = []
+                for _dr in _deferred_recs:
+                    for _t in (_dr.get("targets") or []):
+                        if _t not in _deferred_targets:
+                            _deferred_targets.add(_t)
+                            _new_defer.append(_t)
+                _retry_state["terminal"] = False
+                _mrt._logger.warn(
+                    f"[COMMIT] 失败组 {_new_defer or _deferred_recs[-1].get('targets')} 已暂缓，继续处理其余可修目标"
+                )
+                continue
             _call_failed = [r for r in _repair_diag if r.get("kind") == "call_failed"]
             # v6.133（2026-09-26 复核补口）：**"响应不可用"与"没改动稿件"也要分开**。
             # API 调用成功但补丁 JSON 解析失败 / envelope 结构无效 / 没返回替换 /

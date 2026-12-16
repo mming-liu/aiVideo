@@ -1030,16 +1030,37 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
         )
         frame_ids = ("ff", *(f"kf{i}" for i in range(kf_count)), "lf")
 
-        def _person_endpoint(name: str, fid_hint: str) -> str:
+        def _person_endpoint(name: str, fid_hint: str, *, allow_absent: bool = False) -> str:
             order = [fid_hint, *frame_ids] if fid_hint in frame_ids else list(frame_ids)
             for fid in order:
-                for row in _seq(_at(shot, "frame_layouts", fid)):
+                cov_f = _obj(_at(shot, "frame_coverage", fid))
+                cov_sp = _s(cov_f.get("space_id"))
+                if cov_sp not in regions:
+                    cov_sp = ""
+                entries_f = _seq(_at(shot, "frame_layouts", fid))
+                l_spaces = {_space(r)[0] for r in entries_f if isinstance(r, dict) and _space(r)[0] in regions}
+                u_lsp = next(iter(l_spaces)) if len(l_spaces) == 1 else ""
+                sc_sp = unique_scene_spaces.get(_s(shot.get("scene")), "")
+                f_sp = cov_sp or u_lsp or sc_sp
+                for row in entries_f:
                     if not isinstance(row, dict) or _s(row.get("name")) != name:
                         continue
                     sp_sid, sp_rid = _space(row)
                     if sp_sid in regions:
                         return f"{sp_sid}:{sp_rid}" if sp_rid and sp_rid in regions[sp_sid] else sp_sid
-                    if row.get("presence") == "absent":
+                    if row.get("presence") == "present" and f_sp and (
+                        space_kinds.get(f_sp) != "vehicle" or cov_f.get("coverage") == "full"
+                    ):
+                        sup = row.get("support")
+                        if sup is None or (isinstance(sup, dict) and sup.get("kind") == "ground" and not sup.get("id")):
+                            row["support"] = {"id": f_sp}
+                            changes.append({
+                                "shot_id": sid_shot, "frame_id": fid,
+                                "field": "frame_layouts.support",
+                                "entity": name, "to": f_sp,
+                            })
+                        return f_sp
+                    if allow_absent and fid == fid_hint and row.get("presence") == "absent":
                         return ABSENT
             return ""
 
@@ -1102,7 +1123,7 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
             fr = _s(tr.get("from"))
             fr_was_state = fr.lower() in _TRANSITION_STATE_PLACEHOLDERS
             if fr_was_state and fr not in valid_endpoints:
-                inferred_from = _person_endpoint(name, _s(tr.get("start")) or "ff")
+                inferred_from = _person_endpoint(name, _s(tr.get("start")) or "ff", allow_absent=False)
                 if inferred_from:
                     tr["from"] = inferred_from
                     changes.append({
@@ -1112,7 +1133,7 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
             to = _s(tr.get("to"))
             to_was_state = to.lower() in _TRANSITION_STATE_PLACEHOLDERS
             if to_was_state and to not in valid_endpoints:
-                inferred_to = _person_endpoint(name, _s(tr.get("end")) or "lf")
+                inferred_to = _person_endpoint(name, _s(tr.get("end")) or "lf", allow_absent=True)
                 if inferred_to:
                     tr["to"] = inferred_to
                     changes.append({

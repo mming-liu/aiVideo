@@ -1,0 +1,86 @@
+{
+  "schema": "step01.commit_convergence.fixtures/1",
+  "cases": [
+    {
+      "id": "vehicle_partial_shore_ground_coexistence",
+      "description": "Vehicle partial coverage shot must allow shore ground character alongside vehicle occupant.",
+      "script": {
+        "spatial_contract": {
+          "version": 1,
+          "spaces": [
+            {"id": "s_boat", "kind": "vehicle", "regions": [{"id": "bow"}]}
+          ]
+        },
+        "props": [{"id": "p_oar", "name": "木桨"}],
+        "shots": [
+          {
+            "index": 1,
+            "keyframes": [],
+            "frame_layouts": {
+              "ff": [
+                {"name": "角色甲", "presence": "present", "on_screen": true, "support": {"id": "s_boat", "region_id": "bow"}},
+                {"name": "角色乙", "presence": "present", "on_screen": true, "support": {"kind": "ground"}}
+              ],
+              "lf": [
+                {"name": "角色甲", "presence": "present", "on_screen": true, "support": {"id": "s_boat", "region_id": "bow"}},
+                {"name": "角色乙", "presence": "present", "on_screen": true, "support": {"kind": "ground"}}
+              ]
+            },
+            "frame_coverage": {
+              "ff": {"coverage": "partial", "space_id": "s_boat", "included_regions": ["bow"]},
+              "lf": {"coverage": "partial", "space_id": "s_boat", "included_regions": ["bow"]}
+            },
+            "frame_assets": {"ff": ["s_boat"], "lf": ["s_boat"]},
+            "frame_prop_states": {
+              "ff": [{"id": "p_oar", "state": "placed"}],
+              "lf": [{"id": "p_oar", "state": "placed", "space_id": "s_boat"}]
+            }
+          }
+        ]
+      },
+      "expect_hard_admission": 0,
+      "expect_binding_after_repair": 0,
+      "expect_shore_support_kind": "ground"
+    },
+    {
+      "id": "departure_transition_ground_to_absent",
+      "description": "P0-A: Departure transition from scene-resolved area space to absent must not borrow absent for from-endpoint.",
+      "script": {
+        "spatial_contract": {
+          "version": 1,
+          "spaces": [
+            {"id": "sp_inn", "name": "客栈大堂", "kind": "area", "regions": [{"id": "hall"}]}
+          ]
+        },
+        "props": [{"id": "p_cup", "name": "茶杯"}],
+        "shots": [
+          {
+            "index": 1,
+            "scene": "客栈大堂",
+            "keyframes": [],
+            "frame_layouts": {
+              "ff": [{"name": "角色甲", "presence": "present", "on_screen": true, "support": {"kind": "ground"}}],
+              "lf": [{"name": "角色甲", "presence": "absent", "on_screen": false}]
+            },
+            "frame_coverage": {
+              "ff": {"coverage": "unknown"},
+              "lf": {"coverage": "unknown"}
+            },
+            "frame_assets": {"ff": [], "lf": []},
+            "frame_prop_states": {
+              "ff": [{"id": "p_cup", "state": "placed"}],
+              "lf": [{"id": "p_cup", "state": "placed"}]
+            },
+            "spatial_transitions": [
+              {"name": "角色甲", "event": "离去", "start": "ff", "end": "lf"}
+            ]
+          }
+        ]
+      },
+      "expect_hard_admission": 0,
+      "expect_binding_after_repair": 0,
+      "expect_transition_from": "sp_inn",
+      "expect_transition_to": "absent"
+    }
+  ]
+}

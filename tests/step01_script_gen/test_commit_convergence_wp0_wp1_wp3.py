@@ -53,6 +53,16 @@ def test_wp1_classify_issue_responsibility_routes_non_shot_issues():
         r_nr = classify_issue_responsibility(non_rep)
         assert r_nr["shot_repairable"] is False
 
+    # P0-C: FACT_MISSING with non-empty visual repair_targets MUST stay shot-repairable
+    r_fact_visual = classify_issue_responsibility({
+        "code": "model_audit_FACT_MISSING",
+        "field_path": "prompt",
+        "repair_targets": [{"shot_id": "4", "field_path": "prompt"}],
+        "repairable": True,
+    })
+    assert r_fact_visual["responsibility_layer"] == "shot"
+    assert r_fact_visual["shot_repairable"] is True
+
 
 def test_wp3_vehicle_partial_coverage_allows_shore_ground_coexistence():
     doc = {
@@ -243,6 +253,10 @@ def test_wp0_frozen_scratch_replay_when_available():
         ws.repair_linked_spatial_bindings(s2)
         after_s2 = ws.spatial_binding_findings(s2)
         assert after_s2 == []
+        # P0-A: Shot 16 departure transition must be preserved as sp_inn -> absent (not pruned!)
+        s2_s16_trs = s2["shots"][15].get("spatial_transitions") or []
+        assert len(s2_s16_trs) == 1
+        assert s2_s16_trs[0]["from"] == "sp_inn" and s2_s16_trs[0]["to"] == "absent"
         assert not any(r["code"] == "spatial_support_missing" and r["severity"] == "hard" for r in ws.spatial_admission_findings(s2))
 
     if p3.is_file():
@@ -251,3 +265,23 @@ def test_wp0_frozen_scratch_replay_when_available():
         assert ws.spatial_binding_findings(s3) == []
         s3_hard = [r for r in ws.spatial_admission_findings(s3) if r.get("severity") == "hard"]
         assert len(s3_hard) == 1 and s3_hard[0]["code"] == "spatial_transition_mismatch"
+
+
+def test_wp0_sanitized_fixtures_replay():
+    repo_root = Path(__file__).resolve().parents[2]
+    fx_path = repo_root / "tests/fixtures/step01_commit_convergence/replay_cases.json"
+    data = json.loads(fx_path.read_text(encoding="utf-8"))
+    for case in data["cases"]:
+        doc = copy.deepcopy(case["script"])
+        ws.repair_linked_spatial_bindings(doc)
+        assert len(ws.spatial_binding_findings(doc)) == case["expect_binding_after_repair"], case["id"]
+        hard = [r for r in ws.spatial_admission_findings(doc) if r.get("severity") == "hard"]
+        assert len(hard) == case["expect_hard_admission"], case["id"]
+        if "expect_shore_support_kind" in case:
+            ff_rows = {r["name"]: r for r in doc["shots"][0]["frame_layouts"]["ff"]}
+            assert ff_rows["角色乙"]["support"]["kind"] == case["expect_shore_support_kind"]
+        if "expect_transition_from" in case:
+            tr = doc["shots"][0]["spatial_transitions"][0]
+            assert tr["from"] == case["expect_transition_from"]
+            assert tr["to"] == case["expect_transition_to"]
+

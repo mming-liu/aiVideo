@@ -418,10 +418,10 @@ def test_non_executable_repair_targets_degrade_to_warning_not_early_block(
         scope=m.STEP01_AUDIT_SCOPE, fingerprint=RULE_SOURCE_FINGERPRINT))
     _, summary = m._commit_step01_outputs(_script(), "")
 
-    # 坏目标必须**显式**留痕（准则 7），但不再就地 BLOCK
-    assert any("缺少可执行的定向修复目标" in x for x in logs), logs[:6]
-    assert summary["audit_repair_rounds"] >= 1, "坏目标不得再掐掉修复轮"
-    # 终局仍是 BLOCK：条目一直没被修好，零改善判据收口（失败照常显式）
+    # 坏目标必须**显式**留痕（准则 7），且 WP1 在无任何可修目标时 0 轮早停
+    assert any("unroutable_responsibility" in str(summary.get("repair_outcome")) or "不可由分镜局部修复" in x for x in logs), (summary, logs[:6])
+    assert summary["audit_repair_rounds"] == 0
+    assert summary["repair_outcome"] == "unroutable_responsibility"
     assert summary["status"] == "BLOCK", summary
     assert calls["n"] >= 1
 

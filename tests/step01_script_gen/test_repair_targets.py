@@ -153,8 +153,9 @@ def test_planning_blocker_survives_real_audit_and_commit_without_repair(
     _, summary = m._commit_step01_outputs(script, _BRIDGE_NOVEL)
     _assert_planning_block(a3_commit_env, summary, shot_id=sid, field_path=field_path)
     assert svc.kinds == ["audit"], "显式空列表不得触发补全或修复请求"
-    assert len(watched) == 1 and watched[0]["diag"] == []
-    assert watched[0]["issues"][0]["repairable"] is False
+    # WP1: non-repairable planning blockers short-circuit with 0 repair rounds instead of wasting shot repair
+    assert len(watched) == 0
+    assert summary["repair_outcome"] == "unroutable_responsibility"
 
 
 @pytest.mark.parametrize("same_shot", [False, True])
