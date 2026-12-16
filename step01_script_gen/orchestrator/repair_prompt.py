@@ -156,6 +156,26 @@ def build_input_turn(picked: dict, shots_by_id: dict, bank, novel_text: str,
         repair_context["world_state_read_only"] = world_state
     if cut_context := build_cut_context(shots_by_id, picked, narrow_modes=narrow_modes):
         repair_context["cut_context_read_only"] = cut_context
+    if isinstance(script, dict):
+        reg_spaces = [
+            {
+                "id": sp.get("id"),
+                "kind": sp.get("kind"),
+                "regions": [r.get("id") for r in (sp.get("regions") or []) if isinstance(r, dict) and r.get("id")],
+            }
+            for sp in ((script.get("spatial_contract") or {}).get("spaces") or [])
+            if isinstance(sp, dict) and sp.get("id")
+        ]
+        reg_props = [
+            {"id": p.get("id"), "name": p.get("name")}
+            for p in (script.get("props") or [])
+            if isinstance(p, dict) and p.get("id")
+        ]
+        if reg_spaces or reg_props:
+            repair_context["registered_entities_read_only"] = {
+                "spaces": reg_spaces,
+                "props": reg_props,
+            }
     current_script_json = _json.dumps(
         repair_context, ensure_ascii=False, separators=(",", ":"), default=str,
     )

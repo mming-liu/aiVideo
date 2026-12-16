@@ -2111,6 +2111,9 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
                 continue
             if name not in masked_text:
                 continue
+            _dep_re = re.compile(rf"{re.escape(name)}的?(?:遗像|画像|肖像|牌位|灵位|雕像|塑像|铜像|石像|剪影|倒影)")
+            if not _dep_re.sub("", masked_text).count(name):
+                continue
             seen_entities.add(entity)
             issues.append(Issue(
                 code="offscreen_character_name_leak", severity="visual_risk",
@@ -2135,6 +2138,9 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
             if entity in on_screen_entities or entity in seen_prompt_entities:
                 continue
             if name not in masked_prompt:
+                continue
+            _dep_re = re.compile(rf"{re.escape(name)}的?(?:遗像|画像|肖像|牌位|灵位|雕像|塑像|铜像|石像|剪影|倒影)")
+            if not _dep_re.sub("", masked_prompt).count(name):
                 continue
             seen_prompt_entities.add(entity)
             issues.append(Issue(

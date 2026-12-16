@@ -396,8 +396,30 @@ _RESULT_ACTIONS: tuple = (
     ("劈下", "砍下", "劈向"),
     ("搂住", "抱住", "抱起"),
     ("按倒", "按住", "压下"),
-    ("击飞", "砸在", "砸向"),
+    ("击飞", "砸在", "砸向", "捶在", "捶向", "拍在"),
 )
+
+_ACTION_NEGATION_RE = re.compile(r"(?:没有|并未|未曾|并非|绝非|[没未不])[^，。；！？]{0,4}$")
+_OTHER_ACTOR_MARKERS = ("另一个人", "另一人", "别人", "旁人", "他人")
+
+
+def _motion_clause_supports_action(
+    m_clause: str, group: tuple, lf_actors: set[str], cast_names: set[str],
+) -> bool:
+    for w in group:
+        idx = m_clause.find(w)
+        if idx < 0:
+            continue
+        if _ACTION_NEGATION_RE.search(m_clause[:idx]):
+            continue
+        if lf_actors:
+            if any(m in m_clause for m in _OTHER_ACTOR_MARKERS):
+                continue
+            m_actors = {n for n in cast_names if n in m_clause}
+            if m_actors and not (m_actors & lf_actors):
+                continue
+        return True
+    return False
 
 
 def _result_action_issues(shot: dict, shot_id) -> list[Issue]:
@@ -405,18 +427,28 @@ def _result_action_issues(shot: dict, shot_id) -> list[Issue]:
     if not text:
         return []
     motion = str(shot.get("motion_desc") or "")
+    motion_clauses = _clauses(motion)
     kf_text = " ".join(frame_text(shot, f) for f in frame_ids(shot)
                        if f.startswith("kf"))
+    cast_names: set[str] = set()
+    layouts = shot.get("frame_layouts")
+    if isinstance(layouts, dict):
+        for fr in (layouts.get("ff"), *(layouts.get("kfs") or []), layouts.get("lf")):
+            if isinstance(fr, list):
+                for row in fr:
+                    if isinstance(row, dict) and str(row.get("name") or "").strip():
+                        cast_names.add(str(row["name"]).strip())
     clauses = _clauses(text)
     missing: list[str] = []
     seen: set[str] = set()
     for group in _RESULT_ACTIONS:
         if not any(w in text for w in group):
             continue
-        if any(w in motion for w in group):
-            continue
         action = next(w for w in group if w in text)
         clause = next((c for c in clauses if action in c), text[-80:])
+        lf_actors = {n for n in cast_names if n in clause}
+        if any(_motion_clause_supports_action(mc, group, lf_actors, cast_names) for mc in motion_clauses):
+            continue
         if clause in seen:
             continue
         seen.add(clause)
