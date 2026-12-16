@@ -251,9 +251,19 @@ def extract_all_concurrent(
     _forms_acc: dict[str, list[dict]] = {}
     for _c in (results.get("characters") or []):
         if isinstance(_c, dict) and str(_c.get("identifier") or "").strip():
-            _cid = str(_c["identifier"]).strip()
+            _raw_cid = str(_c["identifier"]).strip()
+            _cid = (
+                character_bank.resolve_canonical_name(_raw_cid)
+                if character_bank is not None and hasattr(character_bank, "resolve_canonical_name")
+                else _raw_cid
+            )
             _seen_chars.append(_cid)
             _c_forms = CharacterBank._normalize_address_forms(_c.get("address_forms"), canonical=_cid)
+            if _cid != _raw_cid:
+                _c_forms = CharacterBank._normalize_address_forms(
+                    [*_c_forms, {"term": _raw_cid, "by": "", "context": ""}],
+                    canonical=_cid,
+                )
             if _c_forms:
                 _forms_acc[_cid] = CharacterBank._normalize_address_forms(
                     [*(_forms_acc.get(_cid) or []), *_c_forms], canonical=_cid,

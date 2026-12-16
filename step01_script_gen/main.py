@@ -187,152 +187,11 @@ def _cleanup_stale_media_after_commit(status, *, preserve_shots=(),
     )
 
 
-def _apply_extracted_characters_to_bank(
-    chars: list[dict],
-    character_bank,
-    chapter_num: int,
-    *,
-    prior_dead_characters: set[str] | frozenset[str] = frozenset(),
-    logger=None,
-) -> list[dict]:
-    """将预提取角色写入角色库，跳过前章已故且已在库角色的常服覆写，并做称谓反查归一."""
-    dead_set = {str(name or "").strip() for name in (prior_dead_characters or ()) if str(name or "").strip()}
-    for c in chars:
-        orig_ident = str(c.get("identifier") or "").strip()
-        if not orig_ident:
-            continue
-        ident = orig_ident
-        forms = list(c.get("address_forms") or [])
-
-        if ident in dead_set and character_bank.get_character(ident) is not None:
-            if logger is not None:
-                logger.warn(
-                    f"[WARN] 角色「{ident}」在前章已故（alive=false）且已存在于角色库，"
-                    "跳过本章常服覆写与新注册，保留既有常服基线"
-                )
-            continue
-
-        existing_char = character_bank.get_character(ident)
-        if existing_char is None and hasattr(character_bank, "resolve_canonical_name"):
-            resolved = character_bank.resolve_canonical_name(ident)
-            resolved_char = character_bank.get_character(resolved) if resolved else None
-            if resolved_char is not None:
-                ident = str(resolved_char.get("identifier") or resolved).strip()
-                existing_char = resolved_char
-                if ident != orig_ident:
-                    c["identifier"] = ident
-                    forms.append({"term": orig_ident, "by": "", "context": ""})
-
-        if existing_char is None and forms:
-            matched_canons: list[str] = []
-            for form in forms:
-                if not isinstance(form, dict):
-                    continue
-                term = str(form.get("term") or "").strip()
-                if not term:
-                    continue
-                hit = character_bank.get_character(term)
-                if hit is None and hasattr(character_bank, "resolve_canonical_name"):
-                    rname = character_bank.resolve_canonical_name(term)
-                    hit = character_bank.get_character(rname) if rname else None
-                if isinstance(hit, dict):
-                    canon = str(hit.get("identifier") or "").strip()
-                    if canon and canon not in dead_set and canon not in matched_canons:
-                        matched_canons.append(canon)
-            if len(matched_canons) == 1:
-                ident = matched_canons[0]
-                existing_char = character_bank.get_character(ident)
-                if ident != orig_ident:
-                    c["identifier"] = ident
-                    forms.append({"term": orig_ident, "by": "", "context": ""})
-
-        if ident in dead_set and existing_char is not None:
-            if logger is not None:
-                logger.warn(
-                    f"[WARN] 角色「{ident}」在前章已故（alive=false）且已存在于角色库，"
-                    "跳过本章常服覆写与新注册，保留既有常服基线"
-                )
-            continue
-
-        if existing_char is not None:
-            if forms:
-                character_bank.update_address_forms(ident, forms)
-            if c.get("dynamic_features"):
-                character_bank.update_dynamic_features(
-                    ident, c.get("dynamic_features", ""),
-                )
-                character_bank.update_character_chapter(ident, chapter_num)
-        else:
-            if c.get("is_new") is False and logger is not None:
-                logger.warn(
-                    f"[WARN] 角色「{ident}」标记 is_new=false 但未在角色库或称谓映射中命中，"
-                    "回退为新建注册（避免静默丢弃）"
-                )
-            character_bank.register_character(
-                ident,
-                c.get("static_features", ""),
-                c.get("dynamic_features", ""),
-                chapter_num,
-                address_forms=forms,
-            )
-    return chars
-
-
-def _sync_script_characters_address_forms(chars: list[dict], character_bank) -> list[dict]:
-    """同步角色库 address_forms 及无歧义派生 aliases 到 script['characters']."""
-    if not isinstance(chars, list) or character_bank is None:
-        return chars
-    unique_map = character_bank.get_unique_alias_map() if hasattr(character_bank, "get_unique_alias_map") else {}
-    out: list[dict] = []
-    by_canon: dict[str, dict] = {}
-    for c in chars:
-        if not isinstance(c, dict):
-            continue
-        ident = str(c.get("identifier") or c.get("name") or "").strip()
-        if not ident:
-            out.append(c)
-            continue
-        bank_char = character_bank.get_character(ident)
-        if not isinstance(bank_char, dict):
-            out.append(c)
-            continue
-        canon = str(bank_char.get("identifier") or ident).strip()
-        extra_forms = list(c.get("address_forms") or [])
-        if canon and canon != ident:
-            c["identifier"] = canon
-            if "name" in c:
-                c["name"] = canon
-            extra_forms.append({"term": ident, "by": "", "context": ""})
-        merged_forms = character_bank._normalize_address_forms(
-            [*(bank_char.get("address_forms") or []), *extra_forms],
-            canonical=canon,
-        )
-        derived_aliases = [
-            f["term"] for f in merged_forms
-            if not f.get("by") and (unique_map.get(f["term"]) == canon or f["term"] == ident)
-        ]
-        if canon in by_canon:
-            existing = by_canon[canon]
-            combined_forms = character_bank._normalize_address_forms(
-                [*(existing.get("address_forms") or []), *merged_forms],
-                canonical=canon,
-            )
-            if combined_forms or "address_forms" in existing:
-                existing["address_forms"] = combined_forms
-            combined_aliases = list(dict.fromkeys([
-                *(existing.get("aliases") or []),
-                *derived_aliases,
-            ]))
-            if combined_aliases or "aliases" in existing:
-                existing["aliases"] = combined_aliases
-            continue
-        if merged_forms or "address_forms" in c or "address_forms" in bank_char:
-            c["address_forms"] = merged_forms
-        if derived_aliases or "aliases" in c:
-            c["aliases"] = list(dict.fromkeys(derived_aliases))
-        by_canon[canon] = c
-        out.append(c)
-    return out
+from step01_script_gen.character_identity import (
+    apply_extracted_characters_to_bank as _apply_extracted_characters_to_bank,
+    commit_candidate_character_bank as _commit_candidate_character_bank,
+    sync_script_characters_address_forms as _sync_script_characters_address_forms,
+)
 
 
 def main() -> int:
@@ -422,8 +281,9 @@ def main() -> int:
             _mrt.CHAPTER_DIR, novel_text) if _ep_idx_now is not None else (None, "")
 
         # 加载角色库（v6.1 新增）
-        character_bank = _mrt.CharacterBank()
-        character_bank.load()
+        _baseline_character_bank = _mrt.CharacterBank()
+        _baseline_character_bank.load()
+        character_bank = _baseline_character_bank.clone_in_memory()
 
         # 加载场景物体库（v6.6 新增）
         scene_objects_bank = _mrt.SceneObjectsBank()
@@ -475,18 +335,9 @@ def main() -> int:
                     prior_dead_characters=set(pre_results.get("prior_dead_characters") or ()),
                     logger=_mrt._logger,
                 )
-                # 来源=**这一轮确实发生**的调用（从台账取，复核之七）：条目上记
-                # `last_call_ids`（最近若干次）+ `last_source`，不编造模型调用；
-                # 写盘**成功**才说"已保存"（旧写法无条件报成功）。
-                from shared import call_ledger as _cl
-                _ok = character_bank.save(
-                    run_id=_mrt._step01_run_id(),
-                    call_ids=_cl.call_ids_for(schema="characters"))
-                if _ok:
-                    _mrt._logger.info(f"[INFO] 预提取到 {len(chars)} 个角色特征（已保存到角色库）")
-                else:
-                    _mrt._logger.warn("[WARN] 角色库**未写入**（保存失败，盘上原样保留）——"
-                                 "本次预提取结果未留档")
+                _mrt._logger.info(
+                    f"[INFO] 预提取到 {len(chars)} 个角色特征（已写入运行级内存候选角色库，待提交采纳后落盘）"
+                )
             # === 场景物体：注册到 bank ===
             objs = pre_results.get("scene_objects")
             if objs is None:
@@ -1471,6 +1322,15 @@ def main() -> int:
         _mgn._check_fps_consistency(script)
         # 提交成功后留档（失败时提交点自己会写诊断快照）
         if _commit_summary.get("status") == "COMMITTED":
+            from shared import call_ledger as _cl
+            _commit_candidate_character_bank(
+                character_bank,
+                status=_commit_summary.get("status"),
+                best_guard_selected=bool(_bg_meta.get("selected")),
+                run_id=_mrt._step01_run_id(),
+                call_ids=_cl.call_ids_for(schema="characters"),
+                logger=_mrt._logger,
+            )
             _mps._snapshot_run_artifacts(script)
         # S12（2026-11-21）：媒体清理只在 COMMITTED 之后执行；BLOCK 时媒体原样保留。
         _cleanup_stale_media_after_commit(

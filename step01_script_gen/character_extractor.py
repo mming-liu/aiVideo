@@ -39,6 +39,7 @@ CHARACTER_EXTRACTION_PROMPT = """
       "static_features": "外貌、体型等不变特征（如：剑眉星目，黑发束冠，身姿挺拔）",
       "dynamic_features": "本章常服基线与常规发饰（如：玄色劲装，束发木簪）",
       "address_forms": [{{"term": "称呼", "by": "谁这么称呼（旁白/通用官职留空串）", "context": "关系或场景"}}],
+      "revealed_from": "若该角色在前章使用临时代称而本章揭晓真名，填前章临时代称，否则空串",
       "is_visible": true,
       "is_new": true
     }}

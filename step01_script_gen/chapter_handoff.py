@@ -321,6 +321,9 @@ def _negated_at(text: str, start: int) -> bool:
     return any(token in text[max(0, start - 4):start] for token in NEGATION_TOKENS)
 
 
+_NON_FATAL_CLAUSE_MARKERS = ("装死", "假死", "昏迷", "获救", "救起", "救活", "梦中", "梦境", "梦见", "噩梦", "未遂")
+
+
 def _death_hits(text: str) -> list:
     """一句文本里以**肯定**形式出现的死亡证据，返回排序后的
     `(start, end, 标记原文, 证据类别)`；类别 ∈ {result, action, passive}.
@@ -328,6 +331,8 @@ def _death_hits(text: str) -> list:
     三轨并行（见模块头注释的证据分级）：结果性标记/模式（主体绑定归因）、
     动作性标记/模式（受害者=动作对象）、被动模式（受害者=被动主语）。
     """
+    if any(m in (text or "") for m in _NON_FATAL_CLAUSE_MARKERS):
+        return []
     hits = set()
 
     def _scan(marker: str, cls: str) -> None:
@@ -669,11 +674,22 @@ def _latest_injury_rows(observations: list) -> list:
 
 
 
+def _is_explicit_flashback_shot(shot: dict) -> bool:
+    if not isinstance(shot, dict):
+        return False
+    probe = " ".join(
+        str(shot.get(k) or "") for k in ("context_bridge", "scene", "prompt", "ff_desc")
+    )
+    return any(m in probe for m in ("闪回", "回忆画面", "回忆片段", "倒叙"))
+
+
 def _handoff_present_positions(script, shots):
     from shared.spatial_contract import is_v1
     from step01_script_gen.constraints.world_state import present_timeline_shot_positions
 
-    return tuple(present_timeline_shot_positions(shots) if is_v1(script) else range(len(shots)))
+    base = tuple(present_timeline_shot_positions(shots) if is_v1(script) else range(len(shots)))
+    filtered = tuple(i for i in base if not _is_explicit_flashback_shot(shots[i]))
+    return filtered or base
 
 
 def extract_persistent_states(script: dict, *, _typed_props: dict | None = None) -> dict:
@@ -867,7 +883,8 @@ def _handoff_scene_tail(shot):
 def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
                          rule_fingerprint: str, script_sha256: str = "",
                          exported_at: str = "",
-                         episode_index: "int | None" = None) -> dict:
+                         episode_index: "int | None" = None,
+                         prior_handoff: "dict | None" = None) -> dict:
     """从已采纳的整章脚本导出章末交接（纯函数，不写盘）.
 
     /2 格式在 /1 的 `characters` / `lost_props` / `scene_tail` 之上追加：
@@ -978,6 +995,29 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
         lost = sorted(p for p in all_props
                       if p not in held_at_end and any(p in c and any(m in c for m in RELEASE_MARKERS)
                                                       for c in release_clauses))
+    if isinstance(prior_handoff, dict):
+        prior_chars = prior_handoff.get("characters") or {}
+        prior_ev = prior_handoff.get("death_evidence") or {}
+        for pname, pentry in prior_chars.items():
+            if not isinstance(pentry, dict):
+                continue
+            if pentry.get("alive", True) is False and pname not in characters:
+                characters[pname] = {
+                    "alive": False,
+                    "persistent_states": [],
+                    "carried_props": [],
+                    "pose": "",
+                    "carried_from_chapter": prior_handoff.get("chapter_index"),
+                }
+                if pname in prior_ev and pname not in death_evidence:
+                    death_evidence[pname] = dict(prior_ev[pname])
+        prior_lost = [str(p) for p in (prior_handoff.get("lost_props") or []) if str(p).strip()]
+        if prior_lost:
+            reacq_clauses = [c for shot in present_shots for c in _clauses(_shot_text(shot))]
+            for lp in prior_lost:
+                if lp not in lost and not any(lp in c and _affirmed(c, REACQUIRE_MARKERS) for c in reacq_clauses):
+                    lost.append(lp)
+            lost = sorted(set(lost))
     handoff = {
         "schema": HANDOFF_SCHEMA,
         "chapter_index": int(chapter_index),
@@ -1116,6 +1156,34 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
                     "已失落道具 %s 出现在开篇首帧持有列表（%s）" % (prop, e.get("name")),
                     shot_id=first_id, frame_id="ff",
                     repair_targets=_entry_targets(_i, "props")))
+    # 扩展检查：非开篇的当前时间线镜头（S08 才入镜或 S16 才重现的道具）同样核对
+    for _s_idx, _s in enumerate(shots[1:], 2):
+        if not isinstance(_s, dict) or _is_explicit_flashback_shot(_s):
+            continue
+        _s_text = _shot_text(_s)
+        if any(m in _s_text for m in FLASHBACK_MARKERS):
+            continue
+        _sid = _s.get("index", _s_idx)
+        for _fid in ("ff", "lf"):
+            _f_entries = _layout(_s, _fid)
+            _f_cast = {str(x.get("name") or "").strip() for x in _f_entries} | cast
+            for _ei, _ent in enumerate(_f_entries):
+                _ename = str(_ent.get("name") or "")
+                if _ename in dead and _ent.get("on_screen") is not False and not _is_dead(_ent, _f_cast):
+                    problems.append(_issue(
+                        "dead_on_screen", "hard",
+                        "已故角色 %s 在镜头%s %s 以活人样子在场，且无回忆/闪回标记" % (_ename, _sid, _fid),
+                        shot_id=_sid, frame_id=_fid,
+                        repair_targets=[{"shot_id": str(_sid), "field_path": f"frame_layouts.{_fid}.{_ei}.on_screen"}]))
+                for _prop in (_ent.get("props") or []):
+                    if str(_prop) in lost and not any(
+                        str(_prop) in _c and _affirmed(_c, REACQUIRE_MARKERS) for _c in _clauses(_s_text)
+                    ):
+                        problems.append(_issue(
+                            "lost_prop_reappears", "hard",
+                            "已失落道具 %s 出现在镜头%s %s 持有列表（%s）" % (_prop, _sid, _fid, _ename),
+                            shot_id=_sid, frame_id=_fid,
+                            repair_targets=[{"shot_id": str(_sid), "field_path": f"frame_layouts.{_fid}.{_ei}.props"}]))
     # 只核首帧明确推翻的既有伤势，不把伤势没有被重复描写当成痊愈。
     # 仅开篇已建立的时空切换/恢复可解释改变，不能借用后续动作或尾帧的事件。
     opening_text = "；".join(str(first.get(k) or "") for k in ("context_bridge", "ff_desc"))

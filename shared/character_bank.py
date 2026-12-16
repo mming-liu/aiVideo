@@ -541,14 +541,57 @@ class CharacterBank:
     # -- 查询 ----------------------------------------------------------------
 
     def has_character(self, identifier: str) -> bool:
-        """角色是否已在 bank 中（先精确，再归一化匹配——旧数据可能带尾部标点）."""
-        if identifier in self._data.get("characters", {}):
-            return True
-        norm = normalize_identifier(identifier)
-        return any(
-            k == norm or normalize_identifier(k) == norm
-            for k in self._data.get("characters", {})
+        """角色是否已在 bank 中（与 resolve_character 同口径，支持归一化与全局唯一称谓）."""
+        return self.resolve_character(identifier) is not None
+
+    def clone_in_memory(self) -> "CharacterBank":
+        """创建运行级内存候选副本，供预提取/大纲/生成/修复消费，提交前不写盘."""
+        import copy
+        clone = CharacterBank(str(self._bank_dir))
+        clone._bank_path = self._bank_path
+        clone._data = copy.deepcopy(self._data)
+        clone._touched = set(self._touched)
+        clone.load_state = self.load_state
+        return clone
+
+    def upgrade_canonical_identifier(
+        self,
+        old_identifier: str,
+        new_identifier: str,
+        *,
+        chapter_num: int | None = None,
+    ) -> dict | None:
+        """临时称谓揭晓真名时升级规范名，锁定原 asset_id 与肖像路径不变并保留旧称兼容."""
+        old_entry = self.resolve_character(old_identifier)
+        if not isinstance(old_entry, dict):
+            return None
+        old_key = str(old_entry.get("identifier") or old_identifier).strip()
+        new_key = normalize_identifier(new_identifier) or str(new_identifier or "").strip()
+        if not new_key:
+            return old_entry
+        chars = self._data.setdefault("characters", {})
+        if new_key == old_key:
+            return old_entry
+        # 若新名已独立存在且不是同一条目，不强行覆盖，交给调用方处理
+        if new_key in chars and chars[new_key] is not old_entry:
+            return old_entry
+        chars.pop(old_key, None)
+        old_entry["identifier"] = new_key
+        extra_forms = [{"term": old_key, "by": "", "context": "身份揭晓前称谓"}]
+        old_entry["address_forms"] = self._normalize_address_forms(
+            [*(old_entry.get("address_forms") or []), *extra_forms],
+            canonical=new_key,
         )
+        history = list(old_entry.get("identity_history") or [])
+        rec = {"previous_identifier": old_key}
+        if chapter_num is not None:
+            rec["chapter"] = int(chapter_num)
+        if rec not in history:
+            history.append(rec)
+        old_entry["identity_history"] = history
+        chars[new_key] = old_entry
+        self._touched.add(new_key)
+        return old_entry
 
     def resolve_character(self, name: str, *, addressed_by: str = "") -> dict | None:
         """按「精确 -> 规范化 -> (term, by) 说话人定向 -> 全局唯一 by==''」解析角色条目."""

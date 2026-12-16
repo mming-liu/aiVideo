@@ -1,0 +1,227 @@
+"""Unified character identity resolution, order-independent dedup, and candidate bank commit."""
+from __future__ import annotations
+
+
+def _resolve_entry_identity(
+    c: dict,
+    character_bank,
+    dead_set: set[str],
+) -> tuple[str, dict | None, list[dict]]:
+    """先解析规范身份（含 revealed_from 揭晓升级与称谓反查），再供死活保护与去重消费."""
+    orig_ident = str(c.get("identifier") or c.get("name") or "").strip()
+    forms = list(c.get("address_forms") or [])
+    if not orig_ident:
+        return "", None, forms
+
+    revealed_from = str(c.get("revealed_from") or "").strip()
+    if revealed_from and revealed_from not in dead_set:
+        rev_char = character_bank.get_character(revealed_from)
+        if isinstance(rev_char, dict):
+            rev_canon = str(rev_char.get("identifier") or revealed_from).strip()
+            if rev_canon and rev_canon not in dead_set:
+                upgraded = (
+                    character_bank.upgrade_canonical_identifier(rev_canon, orig_ident)
+                    if hasattr(character_bank, "upgrade_canonical_identifier")
+                    else rev_char
+                )
+                if isinstance(upgraded, dict):
+                    canon = str(upgraded.get("identifier") or orig_ident).strip()
+                    forms.append({"term": revealed_from, "by": "", "context": "身份揭晓前称谓"})
+                    return canon, upgraded, forms
+
+    existing_char = character_bank.get_character(orig_ident)
+    if existing_char is not None:
+        canon = str(existing_char.get("identifier") or orig_ident).strip()
+        if canon != orig_ident:
+            c["identifier"] = canon
+            forms.append({"term": orig_ident, "by": "", "context": ""})
+        return canon, existing_char, forms
+
+    if hasattr(character_bank, "resolve_canonical_name"):
+        resolved = character_bank.resolve_canonical_name(orig_ident)
+        resolved_char = character_bank.get_character(resolved) if resolved else None
+        if isinstance(resolved_char, dict):
+            canon = str(resolved_char.get("identifier") or resolved).strip()
+            if canon != orig_ident:
+                c["identifier"] = canon
+                forms.append({"term": orig_ident, "by": "", "context": ""})
+            return canon, resolved_char, forms
+
+    if forms:
+        matched_canons: list[str] = []
+        for form in forms:
+            if not isinstance(form, dict):
+                continue
+            term = str(form.get("term") or "").strip()
+            if not term:
+                continue
+            hit = character_bank.get_character(term)
+            if hit is None and hasattr(character_bank, "resolve_canonical_name"):
+                rname = character_bank.resolve_canonical_name(term)
+                hit = character_bank.get_character(rname) if rname else None
+            if isinstance(hit, dict):
+                canon = str(hit.get("identifier") or "").strip()
+                if canon and canon not in dead_set and canon not in matched_canons:
+                    matched_canons.append(canon)
+        if len(matched_canons) == 1:
+            canon = matched_canons[0]
+            existing = character_bank.get_character(canon)
+            if canon != orig_ident:
+                c["identifier"] = canon
+                forms.append({"term": orig_ident, "by": "", "context": ""})
+            return canon, existing, forms
+
+    return orig_ident, None, forms
+
+
+def apply_extracted_characters_to_bank(
+    chars: list[dict],
+    character_bank,
+    chapter_num: int,
+    *,
+    prior_dead_characters: set[str] | None = None,
+    logger=None,
+) -> list[dict]:
+    """将提取结果安全写入候选角色库：先归一规范身份再检查已故保护，避免别名绕过."""
+    dead_set = {str(n).strip() for n in (prior_dead_characters or ()) if str(n).strip()}
+    for c in chars:
+        if not isinstance(c, dict):
+            continue
+        ident, existing_char, forms = _resolve_entry_identity(c, character_bank, dead_set)
+        if not ident:
+            continue
+
+        is_dead = ident in dead_set or (
+            isinstance(existing_char, dict) and existing_char.get("alive") is False
+        )
+        if is_dead and existing_char is not None:
+            if logger is not None:
+                logger.warn(
+                    f"[WARN] 角色「{ident}」在前章已故（alive=false）且已存在于角色库，"
+                    "跳过本章常服覆写与新注册，保留既有常服基线"
+                )
+            continue
+
+        if existing_char is not None:
+            if forms:
+                character_bank.update_address_forms(ident, forms)
+            if c.get("dynamic_features"):
+                character_bank.update_dynamic_features(
+                    ident, c.get("dynamic_features", ""),
+                )
+                character_bank.update_character_chapter(ident, chapter_num)
+        else:
+            if c.get("is_new") is False and logger is not None:
+                logger.warn(
+                    f"[WARN] 角色「{ident}」标记 is_new=false 但未在角色库或称谓映射中命中，"
+                    "回退为新建注册（避免静默丢弃）"
+                )
+            character_bank.register_character(
+                ident,
+                c.get("static_features", ""),
+                c.get("dynamic_features", ""),
+                chapter_num,
+                address_forms=forms,
+            )
+    return chars
+
+
+def sync_script_characters_address_forms(
+    chars: list[dict],
+    character_bank,
+    *,
+    baseline_bank=None,
+) -> list[dict]:
+    """顺序无关地同步与归并 script['characters']：属性按规范源与确定性规则裁决."""
+    if not isinstance(chars, list) or character_bank is None:
+        return chars
+    unique_map = (
+        character_bank.get_unique_alias_map()
+        if hasattr(character_bank, "get_unique_alias_map")
+        else {}
+    )
+    base_ref = baseline_bank if baseline_bank is not None else character_bank
+    grouped: dict[str, list[tuple[str, dict, dict]]] = {}
+    passthrough: list[dict] = []
+
+    for c in chars:
+        if not isinstance(c, dict):
+            continue
+        ident = str(c.get("identifier") or c.get("name") or "").strip()
+        if not ident:
+            passthrough.append(c)
+            continue
+        bank_char = character_bank.get_character(ident)
+        if not isinstance(bank_char, dict):
+            passthrough.append(c)
+            continue
+        canon = str(bank_char.get("identifier") or ident).strip()
+        grouped.setdefault(canon, []).append((ident, c, bank_char))
+
+    out: list[dict] = list(passthrough)
+    for canon in sorted(grouped):
+        items = grouped[canon]
+        # 确定性主条目选择：优先原始 identifier == canon，其次按原始名排序
+        items_sorted = sorted(items, key=lambda it: (it[0] != canon, it[0]))
+        _, primary_src, bank_char = items_sorted[0]
+        merged = dict(primary_src)
+        merged["identifier"] = canon
+        if "name" in merged:
+            merged["name"] = canon
+
+        all_forms = list(bank_char.get("address_forms") or [])
+        all_aliases: list[str] = []
+        any_visible = False
+        for orig_ident, src, _ in items_sorted:
+            if src.get("is_visible") is True:
+                any_visible = True
+            all_forms.extend(src.get("address_forms") or [])
+            if orig_ident != canon:
+                all_forms.append({"term": orig_ident, "by": "", "context": ""})
+                all_aliases.append(orig_ident)
+            all_aliases.extend(src.get("aliases") or [])
+
+        merged_forms = character_bank._normalize_address_forms(all_forms, canonical=canon)
+        derived_aliases = [
+            f["term"] for f in merged_forms
+            if not f.get("by") and (unique_map.get(f["term"]) == canon or f["term"] in all_aliases)
+        ]
+        if merged_forms or "address_forms" in merged or "address_forms" in bank_char:
+            merged["address_forms"] = merged_forms
+        if derived_aliases or "aliases" in merged:
+            merged["aliases"] = list(dict.fromkeys([*derived_aliases, *all_aliases]))
+        if "is_visible" in merged or any_visible:
+            merged["is_visible"] = any_visible
+        # is_new 由基线库是否存在该实体决定（存在则为 False）
+        in_baseline = (
+            base_ref.has_character(canon)
+            if hasattr(base_ref, "has_character")
+            else False
+        )
+        if "is_new" in merged or in_baseline:
+            merged["is_new"] = not in_baseline
+        out.append(merged)
+    return out
+
+
+def commit_candidate_character_bank(
+    candidate_bank,
+    *,
+    status: str,
+    best_guard_selected: bool,
+    run_id: str,
+    call_ids: list[str] | tuple[str, ...],
+    logger=None,
+) -> bool:
+    """仅当本轮正式 COMMITTED 且未回退到历史 BEST-GUARD 旧稿时，才落盘候选角色库."""
+    if str(status or "") != "COMMITTED" or best_guard_selected:
+        if logger is not None:
+            logger.info(
+                "[INFO] 本轮未采纳新稿（status=%s, best_guard=%s）⇒ 候选角色库不写盘，保留既有基线"
+                % (status, best_guard_selected)
+            )
+        return False
+    ok = bool(candidate_bank.save(run_id=run_id, call_ids=list(call_ids or ())))
+    if not ok and logger is not None:
+        logger.warn("[WARN] 角色库提交写盘失败（盘上原样保留）")
+    return ok
