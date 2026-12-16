@@ -391,6 +391,37 @@ def _local_frame_rows(table, *, actors=None, frames=None):
             and (frames is None or key == "kfs" or key in frames)}
 
 
+def _spatial_continuity_instructions(evidence) -> str:
+    """State the exact replacement shape for authorized spatial_continuity repairs."""
+    predecessors = evidence.get("predecessors") if isinstance(evidence, dict) else None
+    if not isinstance(predecessors, dict) or not predecessors:
+        return ""
+    rows = []
+    for sid, prev in predecessors.items():
+        if type(prev) is not int:
+            continue
+        try:
+            order = int(sid)
+        except (TypeError, ValueError):
+            continue
+        rows.append((order, str(sid), prev))
+    if not rows:
+        return ""
+    rows.sort()
+    pairs = "、".join(f"镜 {sid} 的 prev_shot={prev}" for _, sid, prev in rows)
+    example = _json.dumps({"shot_replacements": [
+        {"shot_id": sid, "updates": {"spatial_continuity": {"mode": "continuous", "prev_shot": prev}}}
+        for _, sid, prev in rows
+    ]}, ensure_ascii=False, separators=(",", ":"))
+    return (
+        "【空间承接声明】predecessors 已指定每镜必须承接的前镜（" + pairs + "）。"
+        "spatial_continuity 必须整对象返回 {\"mode\":\"continuous\",\"prev_shot\":<对应整数>}，"
+        "prev_shot 必须等于 predecessors 的值（不得沿用镜内旧 prev_shot），"
+        "禁止附加 space_id/regions/note 等任何额外字段（精确等值校验，多字段即拒收）。"
+        "示例：" + example + "。"
+    )
+
+
 def build_local_contract_turns(shots_by_id, picked, _feedback, evidence) -> tuple[str, str]:
     """Provide scoped evidence and only the target state needed to repair it."""
     shots = {}
@@ -420,6 +451,7 @@ def build_local_contract_turns(shots_by_id, picked, _feedback, evidence) -> tupl
                         view.setdefault(f, shot[f])
         shots[tid] = view
     context = {"evidence_read_only": evidence, "shots": shots}
+    continuity = _spatial_continuity_instructions(evidence)
     return (
         "## 镜级契约恢复依据\n" + _json.dumps(context, ensure_ascii=False, separators=(",", ":")),
         "仅返回 shot_replacements，每项是 {shot_id, updates}。只修改 fields 明示的帧槽或字段；"
@@ -428,7 +460,8 @@ def build_local_contract_turns(shots_by_id, picked, _feedback, evidence) -> tupl
         "离场只追加，不改原有转移；按 departures 原样用 name（不用 character）、from（有分区为 "
         "space_id:region_id，否则为 space_id）、start/end（帧标识，不是秒数），to 固定为 absent。"
         "event 必须引用本镜已有画面动作。例如（本镜动作已写明「甲跨出平台，离开平台。」）："
-        + _json.dumps(_LOCAL_EXIT_EXAMPLE, ensure_ascii=False, separators=(",", ":")),
+        + _json.dumps(_LOCAL_EXIT_EXAMPLE, ensure_ascii=False, separators=(",", ":"))
+        + (("\n" + continuity) if continuity else ""),
     )
 
 

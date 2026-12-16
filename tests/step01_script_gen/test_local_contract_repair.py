@@ -113,7 +113,7 @@ def test_reject_non_edit_and_unauthorized_change(setup, monkeypatch, bad):
     assert _recover(s) is None and len(calls) == 1
     assert len(ws.generated_world_state_findings(s)) == 3
     if bad == "out_of_bounds":
-        assert diagnostics[-1]["reason"] == "no_change"
+        assert diagnostics[-1]["reason"] == "rejected_by_validation"
 
 
 def test_carry_requires_verified_upstream_exit(setup, monkeypatch):
@@ -197,9 +197,52 @@ def test_prompt_demonstrates_verified_nonempty_exit():
     assert not ws.replay_world_state(script)["findings"]
     _, instructions = build_local_contract_turns({}, [], {}, {})
     assert json.dumps(_LOCAL_EXIT_EXAMPLE, ensure_ascii=False, separators=(",", ":")) in instructions
+    assert "空间承接声明" not in instructions
     del shot["spatial_transitions"][0]["event"]
     assert not verified_spatial_transition_indexes(script)
     assert any(f["code"] == "world_departure_unverified" for f in ws.replay_world_state(script)["findings"])
+
+
+def test_spatial_continuity_instructions_target_predecessor_only():
+    shot = {"index": 11, "spatial_continuity": {"mode": "continuous", "prev_shot": 10}}
+    evidence = {
+        "fields": {"11": {"spatial_continuity": []}},
+        "predecessors": {"11": 9},
+        "findings": [],
+        "registered_spaces_read_only": [],
+        "departures": [],
+    }
+    _, instructions = build_local_contract_turns({"shot_11": shot}, ["shot_11"], {}, evidence)
+    assert "predecessors 已指定" in instructions and "镜 11 的 prev_shot=9" in instructions
+    assert '{"shot_replacements":[{"shot_id":"11","updates":{"spatial_continuity":{"mode":"continuous","prev_shot":9}}}]}' in instructions
+    assert "禁止附加 space_id/regions/note 等任何额外字段" in instructions
+    assert json.dumps(_LOCAL_EXIT_EXAMPLE, ensure_ascii=False, separators=(",", ":")) in instructions
+
+
+def _edge_chain():
+    cut = _shot(2, [_actor("甲", "a1")], where="a1")
+    cut["spatial_continuity"] = {"mode": "reset", "basis": "由船上切至岸上"}
+    return _draft(_shot(1, [_actor("甲")]), cut, _shot(3, [_actor("甲")], prev=2))
+
+
+@pytest.mark.parametrize("updates, accepted", [
+    ({"spatial_continuity": {"mode": "continuous", "prev_shot": 1}}, True),
+    ({"spatial_continuity": {"mode": "continuous", "prev_shot": 2}}, False),
+    ({"spatial_continuity": {"mode": "continuous", "prev_shot": 1, "note": "承接镜 1"}}, False),
+])
+def test_spatial_continuity_repair_requires_exact_predecessor(setup, updates, accepted):
+    calls, respond = setup
+    script = _edge_chain()
+    assert [f["code"] for f in ws.generated_world_state_findings(script)] == ["world_generation_edge_missing"]
+    respond({"shot_id": "3", "updates": updates})
+    healed = _recover(script)
+    assert (healed is not None) is accepted, updates
+    assert len(calls) == 1
+    instructions = calls[0].user_inputs[1]["content"]
+    assert "镜 3 的 prev_shot=1" in instructions
+    if accepted:
+        assert healed["shots"][2]["spatial_continuity"] == {"mode": "continuous", "prev_shot": 1}
+        assert not ws.generated_world_state_findings(healed)
 
 
 @pytest.mark.parametrize("bad", ["legacy", "many_edges", "missing_root", "short_budget"])
