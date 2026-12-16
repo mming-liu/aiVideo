@@ -310,14 +310,19 @@ async def _generate_missing_portraits(
 
 def _commit_produced(bank, identifier: str, char: dict, produced: dict, chapter_idx: int) -> None:
     """把本次可用视图（含新生成）写回角色库。只接收 produced，拒收的旧图不进入记录。"""
-    if not bank.has_character(identifier):
+    target_id = (
+        bank.resolve_canonical_name(identifier)
+        if hasattr(bank, "resolve_canonical_name")
+        else identifier
+    ) or identifier
+    if not bank.has_character(target_id):
         bank.register_character(
-            identifier=identifier,
+            identifier=target_id,
             static_features=char.get("static_features", ""),
             dynamic_features=char.get("dynamic_features", ""),
             chapter_num=chapter_idx,
         )
-    bank.set_portraits(identifier, _registry_entry(produced))
+    bank.set_portraits(target_id, _registry_entry(produced))
     bank.save()
 
 

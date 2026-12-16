@@ -615,6 +615,18 @@ def _typed_prop_handoff(script: dict, shots: list) -> "dict | None":
                 prop = prop.strip()
                 holder = row.get("holder")
                 owner = holder.strip() if state == "held" and isinstance(holder, str) else ""
+                event_text = str(row.get("event") or "")
+                _CARRY_OFFSCREEN_MARKERS = ("走出画面", "离开画面", "带离画面", "远去", "携带", "随身")
+                _TRUE_LOSS_MARKERS = ("丢失", "遗失", "掉落", "脱手", "落水", "滑落", "坠入", "沉入", "丢弃", "遗落", "碎")
+                if (state == "lost" and event_text
+                        and any(m in event_text for m in _CARRY_OFFSCREEN_MARKERS)
+                        and not any(m in event_text for m in _TRUE_LOSS_MARKERS)):
+                    prev_st, prev_own, _, _ = last.get(prop, ("", "", -1, {}))
+                    carried_owner = (
+                        holder.strip() if isinstance(holder, str) and holder.strip() else prev_own
+                    )
+                    if carried_owner:
+                        state, owner = "held", carried_owner
                 leaf = f"kfs[{frame[2:]}]" if frame.startswith("kf") else frame
                 observation = (state, owner, prop_recovery_event(row.get("event")))
                 item = {"prop": prop, "owner": owner, "shot": shot.get("index", pos + 1),

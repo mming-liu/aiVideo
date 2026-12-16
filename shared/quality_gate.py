@@ -117,7 +117,7 @@ def _semantic_character(char) -> dict:
     if not isinstance(char, dict):
         return {}
     keep = ("identifier", "gender", "age_range", "static_features",
-            "dynamic_features", "is_visible", "is_new")
+            "dynamic_features", "is_visible", "is_new", "aliases", "address_forms")
     return {k: char.get(k) for k in keep if k in char}
 
 
@@ -126,7 +126,7 @@ def _stable_payload(script: dict, *, include_world=True) -> dict:
         "title", "chapter_index", "chapter_title", "book_name",
         "outline", "chapter_outline", "characters", "shots", "hook", "narration",
         "negative_prompt", "scene_objects", "resolution", "ratio", "fps",
-        "render_style",
+        "render_style", "fatal_victims", "fatal_victim",
     ) + (("spatial_contract",) if include_world else ())
     payload = {k: script.get(k) for k in keys if k in script}
     if "shots" in payload:

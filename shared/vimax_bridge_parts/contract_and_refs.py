@@ -335,7 +335,19 @@ def _augment_portrait_characters(script: dict) -> list[dict]:
     导致 characters_bank 无肖像参考、跨镜换人的问题。排除 scene_objects 与群演占位词。
     """
     base = [dict(c) for c in (script.get("characters") or []) if isinstance(c, dict)]
-    known = {str(c.get("identifier") or "").strip() for c in base if str(c.get("identifier") or "").strip()}
+    known: set[str] = set()
+    for c in base:
+        cid = str(c.get("identifier") or "").strip()
+        if cid:
+            known.add(cid)
+        for al in (c.get("aliases") or []):
+            if str(al or "").strip():
+                known.add(str(al).strip())
+        for fm in (c.get("address_forms") or []):
+            if isinstance(fm, dict) and not str(fm.get("by") or "").strip():
+                tm = str(fm.get("term") or "").strip()
+                if tm:
+                    known.add(tm)
 
     # 排除场景物体名称与别名，避免把马车/小舟等载具误当成角色建肖像库
     excluded: set[str] = {

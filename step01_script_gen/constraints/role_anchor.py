@@ -215,6 +215,15 @@ class RoleAnchorConstraint(Constraint):
         return anchors
 
     @staticmethod
+    def _is_flashback_shot(shot: dict) -> bool:
+        if not isinstance(shot, dict):
+            return False
+        probe = " ".join(
+            str(shot.get(k) or "") for k in ("context_bridge", "scene", "prompt", "ff_desc")
+        )
+        return any(m in probe for m in ("闪回", "回忆画面", "回忆片段", "倒叙", "穿越前", "前世", "多年前"))
+
+    @staticmethod
     def _strip_cross_character_comparisons(features: str, other_names: set[str]) -> str:
         """剔除特征描述中引用其他角色名的比较性分句，避免触发画外角色名泄漏."""
         if not features or not other_names:
