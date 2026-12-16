@@ -95,3 +95,45 @@ def test_other_shots_are_not_touched_when_not_present():
     _apply(script, {"灯笼人": "甲"})
     assert script["shots"][1]["main_subject"] == "甲"
     assert [e["name"] for e in script["shots"][1]["frame_layouts"]["ff"]] == ["甲"]
+
+
+def test_offscreen_name_leak_masks_present_long_name_substrings():
+    from step01_script_gen import quality_issues as qi
+
+    script = {
+        "characters": [
+            {
+                "identifier": "提鱼卖菜汉",
+                "aliases": ["卖菜汉"],
+                "address_forms": [{"term": "卖菜汉", "by": "", "context": "旁白"}],
+            },
+        ],
+        "shots": [
+            {
+                "index": 1,
+                "prompt": "提鱼卖菜汉站在门边",
+                "ff_desc": "提鱼卖菜汉站在门边",
+                "lf_desc": "提鱼卖菜汉站在门边",
+                "frame_layouts": {
+                    "ff": [{"name": "提鱼卖菜汉", "presence": "present", "on_screen": True}],
+                    "lf": [{"name": "提鱼卖菜汉", "presence": "present", "on_screen": True}],
+                    "kfs": [],
+                },
+            },
+            {
+                "index": 2,
+                "prompt": "空荡门廊，门外传来卖菜汉的声音",
+                "ff_desc": "路人站在空荡门廊，门外传来卖菜汉的声音",
+                "lf_desc": "路人站在空荡门廊",
+                "frame_layouts": {
+                    "ff": [{"name": "路人", "presence": "present", "on_screen": True}],
+                    "lf": [{"name": "路人", "presence": "present", "on_screen": True}],
+                    "kfs": [],
+                },
+            },
+        ],
+    }
+    assert qi._offscreen_name_leak_issues(script, script["shots"][0], 1) == []
+    leaks = qi._offscreen_name_leak_issues(script, script["shots"][1], 2)
+    assert len(leaks) >= 1
+    assert all(i.code == "offscreen_character_name_leak" for i in leaks)

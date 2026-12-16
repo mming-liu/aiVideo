@@ -243,7 +243,12 @@ def _voice_tail_char(text) -> str:
     return tail[-1] if tail else ""
 
 
-def answer_problems(answer) -> list:
+def answer_problems(
+    answer,
+    *,
+    known_characters=None,
+    character_address_forms=None,
+) -> list:
     """回答形状与引用的确定性检查（agent_plan 可能把 json_schema 降成 json_object）."""
     _p: list = []
     if not isinstance(answer, dict):
@@ -376,7 +381,12 @@ def answer_problems(answer) -> list:
                                    _fp + ".carriers[%d]" % (_ci - 1),
                                    "承载项节拍没有声音"))
         if _car == "voice" and _beats_per_event[_e - 1][_b - 1] != "none":
-            from step01_script_gen.plan_feasibility import shares_terms
+            import re
+            from step01_script_gen.plan_feasibility import (
+                CARRIER_RUN,
+                shares_run,
+                shares_terms,
+            )
             _pair_list = [(_e, _b)]
             if isinstance(_cars, list):
                 for _c in _cars:
@@ -405,7 +415,88 @@ def answer_problems(answer) -> list:
                     "事实 %d 声明由声音承载，但绑定节拍的 voice_text 未覆盖其 claim 或 evidence 核心词；"
                     "若原文包含前置提醒/提问+回应，须将前提句一并写入节拍台词并通过 carriers 绑定" % _fi,
                 ))
+            elif _combined_voice and _evid_txt:
+                _quotes = _extract_evidence_quotes(_evid_txt)
+                if len(_quotes) >= 2:
+                    _missing_quotes = [
+                        q for q in _quotes
+                        if len(re.sub(r"[\W_]+", "", q)) >= CARRIER_RUN
+                        and not shares_run(q, _combined_voice, CARRIER_RUN)
+                    ]
+                    if _missing_quotes:
+                        _p.append(_rec(
+                            "lightweight_fact_voice_uncovered",
+                            _fp + ".carrier",
+                            "事实 %d 的原文证据包含多句独立引文，但绑定声音遗漏「%s」；"
+                            "请将缺失的前置提醒/提问句一并写入节拍 voice_text 并通过 carriers 绑定"
+                            % (_fi, _missing_quotes[0][:30]),
+                        ))
+    if known_characters:
+        _allowed = {str(n).strip() for n in known_characters if str(n).strip()}
+        for _k, _forms in (character_address_forms or {}).items():
+            if str(_k).strip():
+                _allowed.add(str(_k).strip())
+            for _fm in (_forms or []):
+                if isinstance(_fm, dict):
+                    _tm = str(_fm.get("term") or "").strip()
+                    if _tm:
+                        _allowed.add(_tm)
+        _idents = []
+        for _n in known_characters:
+            _sn = str(_n).strip()
+            if len(_sn) >= 3 and _sn not in _idents:
+                _idents.append(_sn)
+        _typo_candidates: list[tuple[str, str]] = []
+        for _ch in (answer.get("characters") or []):
+            _cn = _s(_ch)
+            if _cn:
+                _typo_candidates.append(("characters", _cn))
+        for _ei, _ev in enumerate(_events, 1):
+            if not isinstance(_ev, dict):
+                continue
+            for _bi, _b in enumerate(_ev.get("beats") or [], 1):
+                if not isinstance(_b, dict):
+                    continue
+                _sp = _s(_b.get("speaker"))
+                if _sp:
+                    _typo_candidates.append((f"events[{_ei - 1}].beats[{_bi - 1}].speaker", _sp))
+        for _tpath, _tname in _typo_candidates:
+            if _tname in _allowed:
+                continue
+            _matches = [
+                _id for _id in _idents
+                if len(_id) == len(_tname) and sum(a != b for a, b in zip(_id, _tname)) == 1
+            ]
+            if len(_matches) == 1:
+                _matched_ident = _matches[0]
+                _p.append(_rec(
+                    "lightweight_character_typo_drift",
+                    _tpath,
+                    f"「{_tname}」不在本章权威名册中，疑似「{_matched_ident}」的同音/错字漂移，"
+                    f"请逐字使用规范名「{_matched_ident}」",
+                ))
     return _p
+
+
+def _extract_evidence_quotes(evid: str) -> list[str]:
+    """从 evidence 中提取成对引号内的独立引文（含剥除外层引号后的句首引文）."""
+    import re
+    s = str(evid or "").strip()
+    if len(s) >= 2 and ((s[0] == "“" and s[-1] == "”") or (s[0] == '"' and s[-1] == '"')):
+        inner = s[1:-1].strip()
+        if any(q in inner for q in ("“", "”", '"')):
+            s = inner
+    quotes: list[str] = []
+    lead_m = re.match(r"^\s*([^“”\"]+?[。！？…])", s)
+    if lead_m:
+        lead = lead_m.group(1).strip()
+        if len(lead) >= 4 and not re.search(r"(?:道|说|问|答|叫|喊|喝|笑|叹|嘱|咐)[:：]$", lead):
+            quotes.append(lead)
+    for m in re.finditer(r"“([^”]+)”|\"([^\"]+)\"", s):
+        q = (m.group(1) if m.group(1) is not None else m.group(2) or "").strip()
+        if len(q) >= 4 and q not in quotes:
+            quotes.append(q)
+    return quotes
 
 
 def build_view(answer) -> dict:
@@ -567,7 +658,13 @@ def _speech_deliveries(plan, answer) -> tuple:
     return deliveries, uids, problems
 
 
-def build_plan(answer, novel_text: str) -> tuple:
+def build_plan(
+    answer,
+    novel_text: str,
+    *,
+    known_characters=None,
+    character_address_forms=None,
+) -> tuple:
     """回答 → 可消费的 `chapter_outline`；返回 `(plan | None, problems)`.
 
     problems 为空只说明**编译成功**；可执行性由统一验收链判（见 `generate_*`）。
@@ -575,7 +672,11 @@ def build_plan(answer, novel_text: str) -> tuple:
     from shared import presentation_contract as pc
     from shared.fact_metadata import LEGACY_ACCEPTANCE_FIELD, LIGHTWEIGHT_ACCEPTANCE_VERSION
     from step01_script_gen.plan_coherence import mark_plan
-    _p = answer_problems(answer)
+    _p = answer_problems(
+        answer,
+        known_characters=known_characters,
+        character_address_forms=character_address_forms,
+    )
     if _p:
         return None, _p
     _view = build_view(answer)
@@ -1322,13 +1423,21 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             if not isinstance(_data, dict):
                 _last_problems = [_rec("response_not_json", "", "回答不是可解析的 JSON 对象")]
             else:
-                _plan, _last_problems = build_plan(_data, novel_text)
+                _plan, _last_problems = build_plan(
+                    _data, novel_text,
+                    known_characters=_canonical_chars,
+                    character_address_forms=_addr_forms,
+                )
                 if _plan is not None:
                     _plan["prop_state_candidates"] = _anchors
                     _last_problems = list(
                         plan_acceptance_problems(_plan, novel_text, budget_max=budget_max) or []
                     )
-                if not answer_problems(_data):
+                if not answer_problems(
+                    _data,
+                    known_characters=_canonical_chars,
+                    character_address_forms=_addr_forms,
+                ):
                     remaining = vr.prepare(
                         _data, novel_text, scope["ids"] if scope else None,
                         budget_max=budget_max,

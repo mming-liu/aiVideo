@@ -1127,3 +1127,53 @@ def test_over_limits_and_regen_feedback_include_id_seconds_and_text():
     fb = lw._build_regen_feedback([{"code": "lightweight_voice_budget", "reason": msg}])
     assert "N2" in fb
     assert "这是一句明显超过单条时限的长旁白原文" in fb
+
+
+def test_character_typo_drift_caught_in_outline_while_extras_and_siblings_pass():
+    roster = ["冯西辉", "提鱼叫化子", "林大牛", "林二牛"]
+    ans_bad_char = _answer(characters=["提鱼叫花子", "老农", "林大牛", "林二牛"])
+    probs1 = lw.answer_problems(ans_bad_char, known_characters=roster)
+    drift1 = [p for p in probs1 if p["code"] == "lightweight_character_typo_drift"]
+    assert len(drift1) == 1
+    assert "提鱼叫化子" in drift1[0]["reason"]
+
+    ans_bad_speaker = _answer(characters=["冯西辉", "老农"])
+    ans_bad_speaker["events"][0]["beats"][1]["speaker"] = "冯希辉"
+    probs2 = lw.answer_problems(ans_bad_speaker, known_characters=roster)
+    drift2 = [p for p in probs2 if p["code"] == "lightweight_character_typo_drift"]
+    assert len(drift2) == 1
+    assert "冯西辉" in drift2[0]["reason"]
+
+    ans_ok = _answer(characters=["冯西辉", "提鱼叫化子", "老农", "林大牛", "林二牛"])
+    probs_ok = lw.answer_problems(ans_ok, known_characters=roster)
+    assert not any(p["code"] == "lightweight_character_typo_drift" for p in probs_ok)
+
+
+def test_multi_quote_evidence_requires_all_quotes_covered_by_voice_carriers():
+    ans = _answer()
+    ans["events"][0]["beats"][1].update(
+        voice_kind="dialogue",
+        speaker="老船夫",
+        voice_text="这么晚了，你要去哪里？",
+    )
+    ans["events"][0]["beats"][2].update(
+        voice_kind="dialogue",
+        speaker="阿青",
+        voice_text="我要连夜过河，给东岸的姐姐送药。",
+    )
+    ans["facts"][0] = {
+        "claim": "老船夫询问去向后阿青答称连夜过河送药",
+        "evidence": "“这么晚了，你要去哪里？老船夫问道：“我要连夜过河，给东岸的姐姐送药。””",
+        "event": 1,
+        "beat": 3,
+        "carrier": "voice",
+    }
+    probs_missing = lw.answer_problems(ans)
+    assert any(p["code"] == "lightweight_fact_voice_uncovered" for p in probs_missing)
+
+    ans["facts"][0]["carriers"] = [
+        {"event": 1, "beat": 3},
+        {"event": 1, "beat": 2},
+    ]
+    probs_covered = lw.answer_problems(ans)
+    assert not any(p["code"] == "lightweight_fact_voice_uncovered" for p in probs_covered)

@@ -2086,6 +2086,12 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
     canon_map = _build_character_canonical_map(
         script.get("characters") if isinstance(script, dict) else None
     )
+    def _mask_present_names(txt: str, names: set[str]) -> str:
+        out = txt
+        for pn in sorted((n for n in names if n), key=len, reverse=True):
+            out = out.replace(pn, "\x00")
+        return out
+
     known = (roster | chapter_names | set(canon_map.keys())) - {""}
     label = f"镜头{shot.get('index')}"
     issues: list[Issue] = []
@@ -2097,12 +2103,13 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
         present = {str(entry.get("name") or "").strip()
                    for entry in entries if is_on_screen(entry)}
         present_entities = {canon_map.get(n, n) for n in present}
+        masked_text = _mask_present_names(text, present)
         seen_entities: set[str] = set()
         for name in sorted(known):
             entity = canon_map.get(name, name)
             if entity in present_entities or entity in seen_entities:
                 continue
-            if name not in text:
+            if name not in masked_text:
                 continue
             seen_entities.add(entity)
             issues.append(Issue(
@@ -2121,12 +2128,13 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
     prompt = str(shot.get("prompt") or "").strip()
     if prompt:
         on_screen_entities = {canon_map.get(n, n) for n in on_screen_any}
+        masked_prompt = _mask_present_names(prompt, on_screen_any)
         seen_prompt_entities: set[str] = set()
         for name in sorted(known):
             entity = canon_map.get(name, name)
             if entity in on_screen_entities or entity in seen_prompt_entities:
                 continue
-            if name not in prompt:
+            if name not in masked_prompt:
                 continue
             seen_prompt_entities.add(entity)
             issues.append(Issue(
