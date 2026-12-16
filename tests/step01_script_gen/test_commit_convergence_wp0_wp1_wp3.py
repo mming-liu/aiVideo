@@ -242,7 +242,7 @@ def test_wp0_frozen_scratch_replay_when_available():
         assert len(before_s2) == 7
         ws.repair_linked_spatial_bindings(s2)
         after_s2 = ws.spatial_binding_findings(s2)
-        assert not any(r["code"] == "spatial_transition_endpoint_unknown" for r in after_s2)
+        assert after_s2 == []
         assert not any(r["code"] == "spatial_support_missing" and r["severity"] == "hard" for r in ws.spatial_admission_findings(s2))
 
     if p3.is_file():

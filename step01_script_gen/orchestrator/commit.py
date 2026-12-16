@@ -423,6 +423,44 @@ def _is_silent_visual_shot(shot: dict) -> bool:
     return True
 
 
+def assess_duration_budget(script: dict, *, max_sec: "float | None" = None) -> dict:
+    """WP4：生成后/终审前时长预算可行性判定，区分可确定性压缩 vs 必须回规划重分."""
+    if not isinstance(script, dict):
+        return {"feasible": True, "total_sec": 0.0, "hard_cap_sec": 0.0,
+                "excess_sec": 0.0, "reclaimable_sec": 0.0, "shortfall_sec": 0.0}
+    shots = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
+    limit = float(_mrt.DURATION_MAX_SEC if max_sec is None else max_sec)
+    if not shots or not math.isfinite(limit) or limit <= 0:
+        return {"feasible": True, "total_sec": 0.0, "hard_cap_sec": limit,
+                "excess_sec": 0.0, "reclaimable_sec": 0.0, "shortfall_sec": 0.0}
+    from step01_script_gen.timecode import MIN_SHOT_DURATION, effective_duration_sec
+
+    hard_floor = float(MIN_SHOT_DURATION)
+    total_sec = 0.0
+    reclaimable_sec = 0.0
+    for s in shots:
+        try:
+            d = float(effective_duration_sec(s))
+        except (TypeError, ValueError):
+            d = float(s.get("duration_sec") or 0.0)
+        if not math.isfinite(d) or d <= 0:
+            continue
+        total_sec += d
+        if _is_silent_visual_shot(s) and d > hard_floor:
+            reclaimable_sec += d - hard_floor
+    excess_sec = max(0.0, total_sec - limit)
+    shortfall_sec = max(0.0, excess_sec - reclaimable_sec)
+    feasible = total_sec <= limit + 0.01 or excess_sec <= reclaimable_sec + 1e-6
+    return {
+        "feasible": feasible,
+        "total_sec": round(total_sec, 2),
+        "hard_cap_sec": round(limit, 2),
+        "excess_sec": round(excess_sec, 2),
+        "reclaimable_sec": round(reclaimable_sec, 2),
+        "shortfall_sec": round(shortfall_sec, 2),
+    }
+
+
 def compress_minor_overtime_silent_shots(script: dict, *, max_sec: "float | None" = None) -> bool:
     """进终审前确定性压缩小幅超时的纯画面镜头.
 
@@ -806,6 +844,30 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                                 blocking=_binding_blocks, audit_status="not_run")
         summary.update(blocking=_binding_blocks, detail=detail, audit_status="not_run",
                        repair_outcome="spatial_binding_invalid")
+        return script, summary
+
+    _dur_budget = assess_duration_budget(script)
+    if not _dur_budget["feasible"]:
+        detail = (
+            f"正片总时长 {_dur_budget['total_sec']}s 超硬上限 {_dur_budget['hard_cap_sec']}s"
+            f"（超额 {_dur_budget['excess_sec']}s > 纯画面可压缩余量 {_dur_budget['reclaimable_sec']}s，"
+            f"缺口 {_dur_budget['shortfall_sec']}s），须回规划层重分镜头"
+        )
+        _dur_block = [{
+            "code": "duration_budget",
+            "severity": "hard",
+            "field_path": "duration_sec",
+            "repairable": False,
+            "message": detail,
+        }]
+        _mrt._logger.error(f"[COMMIT] x {detail}")
+        _mfa._clear_staged_dir()
+        _write_blocked_manifest(compute_script_revision(script), run_id=run_id, detail=detail,
+                                blocking=_dur_block, audit_status="not_run")
+        summary.update(
+            blocking=_dur_block, detail=detail, audit_status="not_run",
+            repair_outcome="duration_budget_infeasible", duration_budget=_dur_budget,
+        )
         return script, summary
 
     audit = None

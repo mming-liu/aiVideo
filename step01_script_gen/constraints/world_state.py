@@ -1004,6 +1004,15 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
         for sp in _seq(_obj(script.get("spatial_contract")).get("spaces"))
         if isinstance(sp, dict) and _s(sp.get("id"))
     }
+    scene_name_to_ids: dict[str, list[str]] = {}
+    for sp in _seq(_obj(script.get("spatial_contract")).get("spaces")):
+        if isinstance(sp, dict) and sp.get("kind") != "vehicle":
+            sp_id, sp_name = _s(sp.get("id")), _s(sp.get("name"))
+            if sp_id and sp_name:
+                scene_name_to_ids.setdefault(sp_name, []).append(sp_id)
+    unique_scene_spaces = {
+        sname: ids[0] for sname, ids in scene_name_to_ids.items() if len(ids) == 1
+    }
     valid_endpoints = set(regions) | {ABSENT}
     for sid, rset in regions.items():
         valid_endpoints.update(f"{sid}:{rid}" for rid in rset)
@@ -1045,7 +1054,8 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
                 if isinstance(r, dict) and _space(r)[0] in regions
             }
             unique_layout_space = next(iter(layout_spaces)) if len(layout_spaces) == 1 else ""
-            frame_space = cov_space or unique_layout_space
+            scene_space = unique_scene_spaces.get(_s(shot.get("scene")), "")
+            frame_space = cov_space or unique_layout_space or scene_space
 
             prop_rows = _seq(_at(shot, "frame_prop_states", fid))
             placed_linked = False

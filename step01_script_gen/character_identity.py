@@ -401,3 +401,129 @@ def commit_candidate_character_bank(
         if raise_on_failure:
             raise RuntimeError("候选角色库提交写盘失败，中止 COMMITTED 发布")
     return ok
+
+
+def _collect_script_used_character_names(script: dict) -> list[str]:
+    """按出现顺序收集剧本中实际出镜/主语/发声的角色名（去重保序）."""
+    if not isinstance(script, dict):
+        return []
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(val: object) -> None:
+        s = str(val or "").strip()
+        if s and s not in seen:
+            seen.add(s)
+            ordered.append(s)
+
+    units = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
+    if isinstance(script.get("hook"), dict):
+        units.append(script["hook"])
+
+    for shot in units:
+        layouts = shot.get("frame_layouts")
+        if isinstance(layouts, dict):
+            frames = [layouts.get("ff"), *(layouts.get("kfs") or []), layouts.get("lf")]
+            for fr in frames:
+                if not isinstance(fr, list):
+                    continue
+                for row in fr:
+                    if isinstance(row, dict) and row.get("presence") != "absent":
+                        _add(row.get("name"))
+        speech = shot.get("speech")
+        if isinstance(speech, dict):
+            for w in speech.get("windows") or []:
+                if isinstance(w, dict):
+                    _add(w.get("speaker"))
+    return ordered
+
+
+def reconcile_candidate_characters_with_bank(
+    script: dict,
+    extracted_chars: list[dict],
+    character_bank,
+    *,
+    chapter_num: int = 1,
+    baseline_bank=None,
+    logger=None,
+) -> tuple[list[dict], dict]:
+    """WP2：统一实体登记与名册对齐（协调 预提取/候选名册/角色库/镜头布局 三方差异）.
+
+    - 剧本实际出镜/发声但预提取遗漏的已知库角色：自动补入名册；
+    - 剧本实际出镜/发声且未入库的新主体：受控补录到候选角色库（保留 baseline_bank 的 is_new 语义）；
+    - 返回 `(对齐后的 script['characters'], roster_diff 诊断摘要)`。
+    """
+    if not isinstance(script, dict) or character_bank is None:
+        return list(extracted_chars or []), {"added_from_script": [], "resolved_aliases": []}
+
+    raw_by_ident: dict[str, dict] = {}
+    for c in (script.get("characters") or []):
+        if isinstance(c, dict):
+            ident = str(c.get("identifier") or c.get("name") or "").strip()
+            if ident and ident not in raw_by_ident:
+                raw_by_ident[ident] = c
+
+    working: list[dict] = [dict(c) for c in (extracted_chars or []) if isinstance(c, dict)]
+    present_idents: set[str] = set()
+    for c in working:
+        ident = str(c.get("identifier") or c.get("name") or "").strip()
+        if ident:
+            bchar = character_bank.get_character(ident)
+            canon = str((bchar or {}).get("identifier") or ident).strip()
+            present_idents.add(canon)
+
+    used_names = _collect_script_used_character_names(script)
+    added_from_script: list[str] = []
+    resolved_aliases: list[tuple[str, str]] = []
+
+    for name in used_names:
+        bchar = character_bank.get_character(name)
+        if not isinstance(bchar, dict) and hasattr(character_bank, "resolve_canonical_name"):
+            rname = character_bank.resolve_canonical_name(name)
+            if rname and rname != name:
+                bchar = character_bank.get_character(rname)
+        if isinstance(bchar, dict):
+            canon = str(bchar.get("identifier") or name).strip()
+            if canon != name:
+                resolved_aliases.append((name, canon))
+            if canon not in present_idents:
+                working.append({
+                    "identifier": canon,
+                    "static_features": bchar.get("static_features", ""),
+                    "dynamic_features": bchar.get("dynamic_features", ""),
+                    "address_forms": list(bchar.get("address_forms") or []),
+                    "is_visible": True,
+                })
+                present_idents.add(canon)
+                added_from_script.append(canon)
+        elif name not in present_idents:
+            raw_entry = dict(raw_by_ident.get(name) or {})
+            static_f = str(raw_entry.get("static_features") or "").strip()
+            dyn_f = str(raw_entry.get("dynamic_features") or "").strip()
+            forms = list(raw_entry.get("address_forms") or [])
+            character_bank.register_character(
+                name, static_f, dyn_f, chapter_num, address_forms=forms,
+            )
+            working.append({
+                "identifier": name,
+                "static_features": static_f,
+                "dynamic_features": dyn_f,
+                "address_forms": forms,
+                "is_visible": True,
+                "is_new": True,
+            })
+            present_idents.add(name)
+            added_from_script.append(name)
+
+    if added_from_script and logger is not None:
+        logger.info(
+            f"[WP2] 实体名册对齐补录 {len(added_from_script)} 个剧本在场角色：{added_from_script}"
+        )
+
+    synced = sync_script_characters_address_forms(
+        working, character_bank, baseline_bank=baseline_bank,
+    )
+    return synced, {
+        "added_from_script": added_from_script,
+        "resolved_aliases": resolved_aliases,
+    }

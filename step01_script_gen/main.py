@@ -1138,8 +1138,14 @@ def main() -> int:
                         f"[WARN] 角色提取失败（不阻断）: {_char_err}，"
                         f"回退使用脚本内已有 characters")
                     chars = script.get("characters", []) or []
-            script["characters"] = _sync_script_characters_address_forms(
-                chars, character_bank, baseline_bank=_baseline_character_bank,
+            from step01_script_gen.character_identity import reconcile_candidate_characters_with_bank
+            script["characters"], _roster_diff = reconcile_candidate_characters_with_bank(
+                script,
+                chars,
+                character_bank,
+                chapter_num=int(getattr(_mrt, "CHAPTER_INDEX", 1) or 1),
+                baseline_bank=_baseline_character_bank,
+                logger=_mrt._logger,
             )
             # 注意：角色库已在预提取阶段保存，无需重复保存
             _mrt._logger.info(f"[INFO] 已提取 {len(chars)} 个角色")
