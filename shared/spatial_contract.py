@@ -299,7 +299,8 @@ def _check_entry(entry: dict, shot_id, fid: str, spaces: dict,
     if presence == "present" and not sid:
         findings.append(_finding(
             "spatial_support_missing", "hard",
-            f"{name} 在 {fid} 在场但未给出 support.id（空间实例），无法判定位置",
+            f'{name} 在 {fid} 在场但未给出 support：若位于 spatial_contract 已登记空间请填 {{"id": "<已登记space_id>"}}；'
+            f'未登记空间的普通地面/室内站位请只填 {{"kind": "ground"}}（严禁编造未登记的 support.id）',
             field_path=f"frame_layouts.{fid}.support", **base))
     if presence == "absent" and entry.get("on_screen") is True:
         findings.append(_finding(
