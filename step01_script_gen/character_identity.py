@@ -39,19 +39,32 @@ def merge_same_batch_alias_entries(
     chars: list[dict],
     character_bank,
 ) -> list[dict]:
-    """同批提取强证据归并：同姓(2-4字中文名)+性别年龄一致+静态特征完全一致+known.address_forms.context指认."""
+    """同批与库内强证据归并：同姓(2-4字中文名)+静态特征全同+(常服全同或context指认)."""
     if not isinstance(chars, list) or character_bank is None:
         return chars
-    known_entries: list[tuple[str, dict]] = []
+
+    batch_known: dict[str, dict] = {}
     for c in chars:
         if not isinstance(c, dict):
             continue
         ident = str(c.get("identifier") or c.get("name") or "").strip()
-        if not ident:
+        if ident and character_bank.get_character(ident) is not None:
+            batch_known[ident] = c
+
+    bank_ids = (
+        list(character_bank.get_all_identifiers() or [])
+        if hasattr(character_bank, "get_all_identifiers")
+        else list(batch_known.keys())
+    )
+    known_candidates: list[tuple[str, dict | None, dict]] = []
+    for kid in bank_ids:
+        kstr = str(kid).strip()
+        if not kstr or not re.fullmatch(r"[\u4e00-\u9fff]{2,4}", kstr):
             continue
-        if character_bank.get_character(ident) is not None:
-            known_entries.append((ident, c))
-    if not known_entries:
+        kbank = character_bank.get_character(kstr)
+        if isinstance(kbank, dict):
+            known_candidates.append((kstr, batch_known.get(kstr), kbank))
+    if not known_candidates:
         return chars
 
     merged_drop: set[int] = set()
@@ -73,30 +86,46 @@ def merge_same_batch_alias_entries(
         static_b = _norm_static(b.get("static_features"))
         if not static_b:
             continue
-        gender_b = str(b.get("gender") or "").strip()
-        age_b = str(b.get("age_range") or "").strip()
-        if not gender_b or not age_b:
-            continue
+        dyn_b = _norm_static(b.get("dynamic_features"))
 
-        for ident_a, a in known_entries:
-            if not re.fullmatch(r"[\u4e00-\u9fff]{2,4}", ident_a):
-                continue
+        matched: list[tuple[str, dict | None]] = []
+        for ident_a, batch_a, bank_a in known_candidates:
             if ident_a == ident_b or ident_a[0] != ident_b[0]:
                 continue
-            if str(a.get("gender") or "").strip() != gender_b or str(a.get("age_range") or "").strip() != age_b:
+            ref_static = _norm_static((batch_a or {}).get("static_features") or bank_a.get("static_features"))
+            if not ref_static or ref_static != static_b:
                 continue
-            if _norm_static(a.get("static_features")) != static_b:
+            ref_dyn = _norm_static(bank_a.get("dynamic_features") or (batch_a or {}).get("dynamic_features"))
+            dyn_match = bool(dyn_b and ref_dyn and dyn_b == ref_dyn)
+            ctx_match = bool(
+                batch_a is not None
+                and any(
+                    isinstance(fm, dict) and ident_b in str(fm.get("context") or "")
+                    for fm in (batch_a.get("address_forms") or [])
+                )
+            )
+            if not (dyn_match or ctx_match):
                 continue
-            a_forms = list(a.get("address_forms") or [])
-            if not any(isinstance(fm, dict) and ident_b in str(fm.get("context") or "") for fm in a_forms):
-                continue
-            a_forms.append({"term": ident_b, "by": "", "context": "同批强证据归并异称"})
-            for fm in (b.get("address_forms") or []):
-                if isinstance(fm, dict):
-                    a_forms.append(fm)
-            a["address_forms"] = a_forms
-            merged_drop.add(idx_b)
-            break
+            matched.append((ident_a, batch_a))
+
+        if len(matched) == 1:
+            ident_a, batch_a = matched[0]
+            if batch_a is not None:
+                a_forms = list(batch_a.get("address_forms") or [])
+                a_forms.append({"term": ident_b, "by": "", "context": "同批强证据归并异称"})
+                for fm in (b.get("address_forms") or []):
+                    if isinstance(fm, dict):
+                        a_forms.append(fm)
+                batch_a["address_forms"] = a_forms
+                merged_drop.add(idx_b)
+            else:
+                b_forms = list(b.get("address_forms") or [])
+                b_forms.append({"term": ident_b, "by": "", "context": "库内强证据归并异称"})
+                b["identifier"] = ident_a
+                if "name" in b:
+                    b["name"] = ident_a
+                b["is_new"] = False
+                b["address_forms"] = b_forms
 
     if not merged_drop:
         return chars
@@ -211,6 +240,8 @@ def apply_extracted_characters_to_bank(
             isinstance(existing_char, dict) and existing_char.get("alive") is False
         )
         if is_dead and existing_char is not None:
+            if forms:
+                character_bank.update_address_forms(ident, forms)
             if logger is not None:
                 logger.warn(
                     f"[WARN] 角色「{ident}」在前章已故（alive=false）且已存在于角色库，"

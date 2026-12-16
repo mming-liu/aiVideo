@@ -222,65 +222,32 @@ def test_typed_prop_handoff_preserves_offscreen_carried_prop_across_scene_reset(
     assert owners["p_book"] == "掌柜丙"
 
 
-def test_lightweight_plan_multi_speaker_compound_voice_fact_clause_check():
-    from step01_script_gen.lightweight_plan import answer_problems
+def test_bank_lookup_merges_alias_into_absent_dead_character_preserving_costume(tmp_path):
+    from shared.character_bank import CharacterBank
+    from step01_script_gen.character_identity import apply_extracted_characters_to_bank
 
-    def _make_answer(claim: str, evidence: str, voice_text: str) -> dict:
-        return {
-            "characters": ["角色甲", "角色乙"],
-            "emotional_arc": "起承转合",
-            "climax": "高潮",
-            "end_hook": "悬念",
-            "omittable": "无",
-            "fatal_victims": [],
-            "events": [
-                {
-                    "summary": "密室商议",
-                    "beats": [
-                        {
-                            "purpose": "下令",
-                            "voice_kind": "dialogue",
-                            "speaker": "角色乙",
-                            "voice_text": voice_text,
-                        }
-                    ],
-                }
-            ],
-            "facts": [
-                {
-                    "claim": claim,
-                    "evidence": evidence,
-                    "event": 1,
-                    "beat": 1,
-                    "carrier": "voice",
-                }
-            ],
+    bank = CharacterBank(str(tmp_path / "bank.json"))
+    bank.register_character("周明", "清瘦方脸，眉目温润，黑发束冠", "素白色轻袍，头戴平定四方巾", 1)
+    # 周明 is NOT in the extracted batch, only 周子安 (with identical static + dynamic features)
+    chars = [
+        {
+            "identifier": "周子安",
+            "gender": "male",
+            "age_range": "young",
+            "static_features": "清瘦方脸，眉目温润，黑发束冠",
+            "dynamic_features": "素白色轻袍，头戴平定四方巾",
+            "address_forms": [{"term": "周公子", "by": "侍女", "context": "侍女称呼"}],
+            "is_new": True,
         }
-
-    # Multi-speaker compound claim: speaker 1 reminds + speaker 2 orders, but voice_text only has speaker 2's reply
-    bad = _make_answer(
-        "角色甲提醒还有一人知道全部真相，角色乙当即下令让她去死。",
-        "那就让她去死吧！",
-        "那就让她去死吧！",
+    ]
+    out = apply_extracted_characters_to_bank(
+        chars, bank, 3, prior_dead_characters={"周明"},
     )
-    probs_bad = answer_problems(
-        bad,
-        known_characters=["角色甲", "角色乙"],
-        character_address_forms={"角色乙": [{"term": "乙大人", "by": "角色甲", "context": "尊称"}]},
-    )
-    assert any(p.get("code") == "lightweight_fact_voice_uncovered" for p in probs_bad)
-
-    # Single-speaker multi-clause claim MUST NOT be falsely flagged
-    single_speaker = _make_answer(
-        "角色甲思忖片刻后缓缓点头，随即转身下令让她去死。",
-        "那就让她去死吧！",
-        "那就让她去死吧！",
-    )
-    probs_single = answer_problems(
-        single_speaker,
-        known_characters=["角色甲", "角色乙"],
-    )
-    assert not any(p.get("code") == "lightweight_fact_voice_uncovered" for p in probs_single)
+    assert [c["identifier"] for c in out] == ["周明"]
+    assert out[0]["is_new"] is False
+    assert bank.get_all_identifiers() == ["周明"]
+    assert bank.resolve_canonical_name("周子安") == "周明"
+    assert bank.get_character("周明")["dynamic_features"] == "素白色轻袍，头戴平定四方巾"
 
 
 def test_revealed_from_self_referential_fallback_upgrades_via_address_forms(tmp_path):

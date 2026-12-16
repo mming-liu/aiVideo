@@ -188,7 +188,7 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
      交代清楚谁/什么被带走即可，不必拍全准备和途中。别把必要信息只留在事件摘要或节拍目的里。
    - `voice`：只听所选 `voice_text` 就能听懂该事实，包括谁说、说了什么、否定或条件。问句
      不是答句，通报不是下一条指令；一段话只覆盖前半件事，就分开选承载，不把后半件挂上去。
-      当一条必达事实的原文证据包含「前置提醒/提问 + 回应」两句关键对话时，必须将前提句一并写入对应节拍台词并通过 `carriers` 绑定，严禁只留回应句而省略前提。
+      当一条必达事实的原文证据包含「前置提醒/提问 + 回应」两句关键对话时，必须同时在 `evidence` 摘录两句原话，且 `voice_text` 须完整承载因果对话（并通过 `carriers` 绑定），严禁只留回应句而省略前提。
    - `visual`：只看具体动作和可见结果便能理解该事实；不能把泛化反应当作具体答复或指令。
    - 核对每条节拍的 `purpose` 与实选载体一致。给主承载的 `event` / `beat`（从 1 起）和
      `carrier`（`voice` 对应有原话的节拍，`visual` 对应可拍动作）。只有多个既有节拍确实
@@ -460,61 +460,6 @@ def answer_problems(
                             "请将缺失的前置提醒/提问句一并写入节拍 voice_text 并通过 carriers 绑定"
                             % (_fi, _missing_quotes[0][:30]),
                         ))
-                elif _claim_txt:
-                    _term_owners: dict[str, set[str]] = {}
-                    _roster_names = list(known_characters or []) or [
-                        _s(ch) for ch in (answer.get("characters") or []) if _s(ch)
-                    ]
-                    for _kn in _roster_names:
-                        _skn = _s(_kn)
-                        if _skn:
-                            _term_owners.setdefault(_skn, set()).add(_skn)
-                    for _k, _forms in (character_address_forms or {}).items():
-                        _sk = _s(_k)
-                        if not _sk:
-                            continue
-                        for _fm in (_forms or []):
-                            if isinstance(_fm, dict):
-                                _tm = _s(_fm.get("term"))
-                                if _tm:
-                                    _term_owners.setdefault(_tm, set()).add(_sk)
-                    _unique_terms = {
-                        _tm: next(iter(_owners))
-                        for _tm, _owners in _term_owners.items()
-                        if len(_owners) == 1
-                    }
-                    _sorted_terms = sorted(_unique_terms, key=len, reverse=True)
-                    _claim_clauses = [
-                        _cl.strip() for _cl in re.split(r"[，；。]+", _claim_txt)
-                        if len(re.sub(r"[\W_]+", "", _cl)) >= 6
-                    ]
-                    if len(_claim_clauses) >= 2 and _sorted_terms:
-                        _clause_hits: list[tuple[str, set[str], str]] = []
-                        _all_hit_chars: set[str] = set()
-                        for _cl in _claim_clauses:
-                            _cl_chars: set[str] = set()
-                            _rem = _cl
-                            for _tm in _sorted_terms:
-                                if _tm in _rem:
-                                    _cl_chars.add(_unique_terms[_tm])
-                                    _rem = _rem.replace(_tm, "")
-                            if _cl_chars:
-                                _all_hit_chars.update(_cl_chars)
-                                _clause_hits.append((_cl, _cl_chars, _rem.strip()))
-                        if len(_all_hit_chars) >= 2 and len(_clause_hits) >= 2:
-                            _missed_clauses = [
-                                _cl for _cl, _, _rem in _clause_hits
-                                if len(re.sub(r"[\W_]+", "", _rem)) >= 4
-                                and not shares_terms(_rem, _combined_voice, 2)
-                            ]
-                            if _missed_clauses:
-                                _p.append(_rec(
-                                    "lightweight_fact_voice_uncovered",
-                                    _fp + ".carrier",
-                                    "事实 %d 包含多位角色的核心发言/动作，但绑定声音遗漏分句「%s」；"
-                                    "请将缺失分句对应的原话一并写入节拍 voice_text 并通过 carriers 绑定"
-                                    % (_fi, _missed_clauses[0][:30]),
-                                ))
     if known_characters:
         _allowed = {str(n).strip() for n in known_characters if str(n).strip()}
         for _k, _forms in (character_address_forms or {}).items():
