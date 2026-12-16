@@ -52,6 +52,47 @@ def _canonical(name: str, identifiers: set[str],
     return name
 
 
+def _roster_alias_relations(script: dict | None,
+                            identifiers: set[str]) -> dict[str, str]:
+    """名册 aliases 与全局唯一 address_forms(by=='') → identifier.
+
+    单一来源复用 `quality_issues._build_character_canonical_map`（与质量门同口径）：
+    多角色共享同一称呼时不猜；已登记 identifier 优先，不覆盖身份本身。
+    """
+    from step01_script_gen.quality_issues import _build_character_canonical_map
+
+    chars = script.get("characters") if isinstance(script, dict) else None
+    canon = _build_character_canonical_map(chars or [])
+    return {
+        term: target
+        for term, target in canon.items()
+        if term not in identifiers and target in identifiers
+    }
+
+
+def _replace_registered_terms(value: str, mapping: dict[str, str],
+                              identifiers: set[str]) -> str:
+    """单遍最长优先改写表层称谓；已登记 identifier 整段命中时原样保留."""
+    if not mapping or not value:
+        return value
+    tokens = sorted({*mapping.keys(), *(i for i in identifiers if i)},
+                    key=len, reverse=True)
+    out: list[str] = []
+    i, total = 0, len(value)
+    while i < total:
+        matched = next((tok for tok in tokens if value.startswith(tok, i)), "")
+        if not matched:
+            out.append(value[i])
+            i += 1
+            continue
+        if matched in mapping and matched not in identifiers:
+            out.append(mapping[matched])
+        else:
+            out.append(matched)
+        i += len(matched)
+    return "".join(out)
+
+
 def _replace_threat_aliases(value: str, identifiers: set[str],
                             relations: dict | None = None) -> str:
     """单遍把 main_subject 中的威胁泛称折叠到唯一威胁登记名.
@@ -144,12 +185,16 @@ class IdentityUnificationConstraint(Constraint):
         # S12-2：审计声明的 `{表层称谓: identifier}`（结构化 `character_aliases`）。
         # 只保留目标真在注册表里的条目；其余不猜（与「未声明」等价）。
         _relations_raw = getattr(ctx, "audit_relations", None) or {}
-        relations = {
+        explicit = {
             str(k).strip(): str(v).strip()
             for k, v in dict(_relations_raw).items()
             if str(k).strip() and str(v).strip()
             and str(v).strip() in identifiers
         }
+        # 名册 aliases 与全局唯一 address_forms(by=="") 对齐 quality_issues 规范名口径；
+        # 显式审计声明优先于名册自动推断。
+        relations = _roster_alias_relations(ctx.script, identifiers)
+        relations.update(explicit)
         repairs: list[RepairRecord] = []
         for shot, is_hook, idx in self.iter_shots_and_hook(ctx):
             layouts = shot.get("frame_layouts")
@@ -304,11 +349,9 @@ class IdentityUnificationConstraint(Constraint):
             main_subject = str(shot.get("main_subject") or "")
             if main_subject:
                 new_main = main_subject
-                # S12-2：先按审计**声明**的身份关系改写表层称谓（长称谓优先，
-                # 避免子串顺序吃掉长词），再走威胁别名归一。
-                for alias in sorted(relations, key=len, reverse=True):
-                    if alias != relations[alias] and alias in new_main:
-                        new_main = new_main.replace(alias, relations[alias])
+                # S12-2：先按审计**声明**/名册别名与称呼的身份关系改写表层称谓
+                # （长称谓优先，已登记 identifier 原样保留），再走威胁别名归一。
+                new_main = _replace_registered_terms(new_main, relations, identifiers)
                 new_main = _replace_threat_aliases(new_main, identifiers, relations)
                 if any(x in new_main for x in _COLLECTIVES) and (layouts.get("ff") or []):
                     first = next((str(e.get("name") or "") for e in layouts["ff"]

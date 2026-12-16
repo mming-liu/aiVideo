@@ -528,14 +528,15 @@ def sanitize_script_shots(script: dict, verbose: bool = True) -> dict:
     targets = list(script.get("shots", []) or [])
     if isinstance(script.get("hook"), dict):
         targets.append(script["hook"])
+    from shared.alias_map import alias_walk_shot, registered_identifiers
+    protected = registered_identifiers(script)
     for shot in targets:
         for field in ("prompt", "ff_desc", "lf_desc", "motion_desc"):
             val = shot.get(field, "")
             if val:
                 shot[field] = sanitize_prompt(val, verbose=verbose)
-        from shared.alias_map import alias_walk_shot
         try:
-            alias_walk_shot(shot)
+            alias_walk_shot(shot, protected_names=protected)
         except Exception as _degrade_exc:
             from shared.degrade import note_degraded as _note_degraded
             _note_degraded("shared/style_prefix.py:sanitize_script_shots", _degrade_exc)

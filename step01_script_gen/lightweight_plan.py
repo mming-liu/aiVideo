@@ -135,6 +135,16 @@ LIGHTWEIGHT_SCHEMA = {
                     "event": {"type": "integer"},
                     "beat": {"type": "integer"},
                     "carrier": {"type": "string", "enum": ["visual", "voice"]},
+                    # 多句引文跨多个有声节拍时的全部承载节拍；第一项与顶层 event/beat 一致。
+                    "carriers": {"type": "array", "items": {
+                        "type": "object",
+                        "properties": {
+                            "event": {"type": "integer"},
+                            "beat": {"type": "integer"},
+                        },
+                        "required": ["event", "beat"],
+                        "additionalProperties": False,
+                    }},
                 },
                 "required": ["claim", "evidence", "event", "beat", "carrier"],
                 "additionalProperties": False}},
@@ -193,6 +203,10 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
    - 核对每条节拍的 `purpose` 与实选载体一致。给主承载的 `event` / `beat`（从 1 起）和
      `carrier`（`voice` 对应有原话的节拍，`visual` 对应可拍动作）。只有多个既有节拍确实
      共同证明才填 `carriers`，每条事实都须有承载；`carrier="voice"` 的事实总数控制在 ≤ 8 条。
+   - 多句引文跨节拍硬规则：当一条 `fact` 的 `evidence` 含多句独立引文（如提问+回应、
+     提醒+回应）且分别落在同一 `event` 的多个有声节拍时，**必须**填 `carriers` 数组，
+     逐项列出全部承载节拍的 `event` 与 `beat` 整数（如 event=1, beat=2 与 event=1, beat=3），
+     第一项必须与顶层 `event`/`beat` 相同；只填顶层 `event`/`beat` 会判漏句。
 4. `climax`、`end_hook`、`emotional_arc`、`characters`（出场角色，未具名角色同样带限定词、不用裸泛指代称）、`omittable`（可省略的内容）。
 5. `fatal_victims`：仅填本章原文中**确定死亡**的角色规范名列表（如溺毙/被杀/身亡）；装死、昏迷、获救、梦境或未遂者严禁填入；无确定死亡角色时返回空数组 `[]`。
 
@@ -453,12 +467,33 @@ def answer_problems(
                         and not shares_run(q, _combined_voice, CARRIER_RUN)
                     ]
                     if _missing_quotes:
+                        _miss_q = _missing_quotes[0]
+                        _sibling_beats = [
+                            _bi2 for _bi2, _b2 in enumerate(
+                                _events[_e - 1].get("beats") or [], 1)
+                            if _bi2 != _b and isinstance(_b2, dict)
+                            and _s(_b2.get("voice_text"))
+                            and shares_run(_miss_q, _s(_b2.get("voice_text")),
+                                           CARRIER_RUN)
+                        ]
+                        if _sibling_beats:
+                            _carriers_hint = (
+                                "；同事件 %d 第 %s 条节拍的有声台词已含该引文，请用 `carriers` "
+                                "列出全部承载节拍（第一项与顶层 event/beat 一致）："
+                                '[{"event": %d, "beat": %d}%s]'
+                                % (_e, "、".join(str(x) for x in _sibling_beats),
+                                   _e, _b,
+                                   "".join(', {"event": %d, "beat": %d}' % (_e, _b2)
+                                           for _b2 in _sibling_beats)))
+                        else:
+                            _carriers_hint = (
+                                "；请将缺失的前置提醒/提问句一并写入节拍 voice_text 并通过 "
+                                "`carriers` 列出全部承载节拍（第一项与顶层 event/beat 一致）")
                         _p.append(_rec(
                             "lightweight_fact_voice_uncovered",
                             _fp + ".carrier",
-                            "事实 %d 的原文证据包含多句独立引文，但绑定声音遗漏「%s」；"
-                            "请将缺失的前置提醒/提问句一并写入节拍 voice_text 并通过 carriers 绑定"
-                            % (_fi, _missing_quotes[0][:30]),
+                            "事实 %d 的原文证据包含多句独立引文，但绑定声音遗漏「%s」%s"
+                            % (_fi, _miss_q[:30], _carriers_hint),
                         ))
     if known_characters:
         _allowed = {str(n).strip() for n in known_characters if str(n).strip()}

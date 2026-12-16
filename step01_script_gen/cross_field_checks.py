@@ -39,8 +39,13 @@ blocking（目录 12）此前**只有 model audit 能发现**：结构化质量�
 from __future__ import annotations
 
 import re
+from contextvars import ContextVar
 
-from shared.alias_map import CHARACTER_ALIASES, apply_char_alias
+from shared.alias_map import (
+    CHARACTER_ALIASES,
+    apply_char_alias,
+    registered_identifiers,
+)
 from step01_script_gen.continuity_semantics import (
     TIME_JUMP_MARKERS as _TIME_JUMP_MARKERS,
     camera_conflicts,
@@ -49,6 +54,9 @@ from step01_script_gen.continuity_semantics import (
 from shared.spatial_contract import entry_in_scene, spatial_contract_verified
 from step01_script_gen.quality_issues import Issue
 from step01_script_gen.weapon_states import asserted_marker, prop_state_owner
+
+#: 当前脚本顶层 characters[].identifier；跨字段检查期间保护已登记具名不被别名折叠。
+_NORM_PROTECTED: ContextVar[tuple] = ContextVar("cross_field_norm_protected", default=())
 
 
 # ---------------------------------------------------------------------------
@@ -122,9 +130,11 @@ def _clauses(text: str) -> list[str]:
     return [c.strip() for c in re.split(r"[，。；！？]", text or "") if c.strip()]
 
 
-def _norm_name(value) -> str:
+def _norm_name(value, protected_names=None) -> str:
     """布局里的角色名归一（`apply_char_alias` 幂等，与 char_layout 折叠同向）."""
-    return apply_char_alias(str(value or "").strip())
+    protected = (_NORM_PROTECTED.get() if protected_names is None
+                 else protected_names)
+    return apply_char_alias(str(value or "").strip(), protected_names=protected)
 
 
 # ---------------------------------------------------------------------------
@@ -1370,6 +1380,14 @@ _VERIFIED_AWARE = (_sandwich_issues, _sandwich_prop_issues)
 
 def cross_field_issues(script: dict) -> tuple:
     """对整个脚本（含 hook）跑四类跨字段检查，返回 Issue 列表（不改写任何字段）."""
+    token = _NORM_PROTECTED.set(registered_identifiers(script))
+    try:
+        return _cross_field_issues(script)
+    finally:
+        _NORM_PROTECTED.reset(token)
+
+
+def _cross_field_issues(script: dict) -> tuple:
     issues: list[Issue] = []
     targets: list[tuple] = []
     hook = script.get("hook")

@@ -835,7 +835,12 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
     from shared.frame_spec import inspect_frame_spec, is_on_screen
 
     issues, warnings, structured = [], [], []
+    from step01_script_gen.quality_issues import _build_character_canonical_map
+
+    canon = _build_character_canonical_map(characters or [])
     known = {c.get("identifier") for c in (characters or []) if c.get("identifier") and c.get("identifier") not in set(COLLECTIVE_NAMES)}
+    # 与质量门共用同一等价口径：aliases 与全局唯一 address_forms(by=="") 属于合法名。
+    known |= {name for name in canon if name not in set(COLLECTIVE_NAMES)}
     # Plan A（2026-08-14）：hook 同为 index=0 的镜头，必须一并检查站位蓝图
     targets = list(shots) + ([hook] if hook and isinstance(hook, dict) else [])
 

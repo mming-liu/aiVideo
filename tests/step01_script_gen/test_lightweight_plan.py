@@ -1196,6 +1196,38 @@ def test_multi_quote_evidence_requires_all_quotes_covered_by_voice_carriers():
     assert not any(p["code"] == "lightweight_fact_voice_uncovered" for p in probs_single)
 
 
+def test_multi_quote_uncovered_error_names_carrier_beats_and_prompt_requires_carriers():
+    ans = _answer()
+    ans["events"][0]["beats"][1].update(
+        voice_kind="dialogue", speaker="老船夫",
+        voice_text="这么晚了，你要去哪里？")
+    ans["events"][0]["beats"][2].update(
+        voice_kind="dialogue", speaker="阿青",
+        voice_text="我要连夜过河，给东岸的姐姐送药。")
+    ans["facts"][0] = {
+        "claim": "老船夫询问去向后阿青答称连夜过河送药",
+        "evidence": "“这么晚了，你要去哪里？老船夫问道：“我要连夜过河，给东岸的姐姐送药。””",
+        "event": 1, "beat": 3, "carrier": "voice",
+    }
+    probs = lw.answer_problems(ans)
+    hit = [p for p in probs if p["code"] == "lightweight_fact_voice_uncovered"]
+    assert len(hit) == 1
+    reason = hit[0]["reason"]
+    assert "carriers" in reason
+    assert "同事件 1 第 2 条节拍" in reason
+    assert '{"event": 1, "beat": 2}' in reason
+    assert "第一项与顶层 event/beat 一致" in reason
+
+    # 提示词与 schema 必须同时声明多句引文的 carriers 硬规则与结构。
+    assert "多句引文跨节拍硬规则" in lw.LIGHTWEIGHT_PROMPT
+    assert "`carriers` 数组" in lw.LIGHTWEIGHT_PROMPT
+    assert "event=1, beat=2 与 event=1, beat=3" in lw.LIGHTWEIGHT_PROMPT
+    assert "第一项必须与顶层 `event`/`beat` 相同" in lw.LIGHTWEIGHT_PROMPT
+    fact_props = lw.LIGHTWEIGHT_SCHEMA["schema"]["properties"]["facts"]["items"]["properties"]
+    assert "carriers" in fact_props
+    assert fact_props["carriers"]["items"]["required"] == ["event", "beat"]
+
+
 def test_backfill_fact_targets_from_carriers_and_explicit_target_error():
     ans = _answer()
     f0 = ans["facts"][0]

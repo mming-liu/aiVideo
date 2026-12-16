@@ -5,6 +5,7 @@ import re
 
 from shared.alias_map import CHARACTER_ALIASES
 from shared.frame_spec import is_on_screen
+from shared.spatial_contract import is_v1
 from .base import Constraint
 from .types import RepairRecord, Severity
 
@@ -182,6 +183,11 @@ class GroupActorContinuityConstraint(Constraint):
         repairs: list[RepairRecord] = []
         if getattr(ctx, "is_in_repair_loop", False):
             return repairs
+        script = getattr(ctx, "script", None)
+        # spatial_contract v1：任何追加的合成条目都不带 presence/support，必然触发
+        # 空间契约硬门（spatial_presence_missing / spatial_support_missing）。v1 稿件
+        # 禁止自动追加新行；仅非 v1 旧稿件保留既有兼容行为。
+        v1_contract = isinstance(script, dict) and is_v1(script)
         for shot, is_hook, idx in self.iter_shots_and_hook(ctx):
             if _is_repaired_shot(ctx, shot, is_hook, idx):
                 continue
@@ -251,6 +257,8 @@ class GroupActorContinuityConstraint(Constraint):
                 pose = _pose_for(text)
                 on_screen = pose not in _EXIT_POSES
                 if existing is None:
+                    if v1_contract:
+                        continue
                     _new_name = source.get("name", label)
                     existing = {
                         "name": _new_name,
@@ -302,6 +310,8 @@ class GroupActorContinuityConstraint(Constraint):
                 pose = _pose_for(text)
                 on_screen = pose not in _EXIT_POSES
                 if existing is None:
+                    if v1_contract:
+                        continue
                     _new_name = source.get("name", label)
                     existing = {
                         "name": _new_name,

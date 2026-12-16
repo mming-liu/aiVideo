@@ -52,46 +52,88 @@ CHARACTER_ALIASES: dict[str, str] = {
 }
 
 
-def apply_char_alias(name: str) -> str:
-    """单名折叠：全字匹配优先，子串包含次之（"刺客从水中跃出"→"神秘人从水中跃出"）."""
+def registered_identifiers(script: dict) -> tuple[str, ...]:
+    """顶层 characters[].identifier（已登记具名角色，禁止被子串别名折叠）."""
+    chars = script.get("characters") if isinstance(script, dict) else None
+    out: list[str] = []
+    for c in chars or []:
+        if isinstance(c, dict):
+            ident = str(c.get("identifier") or "").strip()
+            if ident and ident not in out:
+                out.append(ident)
+    return tuple(out)
+
+
+def apply_char_alias(name: str, protected_names=None) -> str:
+    """单名折叠：全字匹配优先，子串包含次之（"刺客从水中跃出"→"神秘人从水中跃出"）.
+
+    `protected_names` 为顶层 characters[].identifier：完整命中、或作为更长
+    字符串里的主体片段时原样保留，不被子串折叠为「群演/神秘人」；不带该参数
+    时行为与旧实现逐字一致。
+    """
     if not name:
         return name
-    if name in CHARACTER_ALIASES:
+    protected = [
+        str(x).strip() for x in (protected_names or ()) if str(x).strip()
+    ]
+    if not protected:
+        if name in CHARACTER_ALIASES:
+            return CHARACTER_ALIASES[name]
+        for old, new in CHARACTER_ALIASES.items():
+            if old in name:
+                return name.replace(old, new)
+        return name
+    if name in protected:
+        return name
+    if name in CHARACTER_ALIASES and name not in protected:
         return CHARACTER_ALIASES[name]
-    for old, new in CHARACTER_ALIASES.items():
-        if old in name:
-            return name.replace(old, new)
-    return name
+    token_map: dict[str, str] = dict(CHARACTER_ALIASES)
+    for p in protected:
+        token_map[p] = p
+    tokens = sorted(token_map, key=len, reverse=True)
+    out: list[str] = []
+    i, total = 0, len(name)
+    while i < total:
+        matched = next((tok for tok in tokens if name.startswith(tok, i)), "")
+        if not matched:
+            out.append(name[i])
+            i += 1
+            continue
+        out.append(token_map[matched])
+        i += len(matched)
+    return "".join(out)
 
 
-def alias_walk_shot(shot: dict) -> int:
+def alias_walk_shot(shot: dict, protected_names=None) -> int:
     """就地折叠 shot 的 main_subject + char_layout[].name，返回改动数."""
     changed = 0
     if shot.get("main_subject"):
         old = shot["main_subject"]
-        new = apply_char_alias(old)
+        new = apply_char_alias(old, protected_names=protected_names)
         if new != old:
             shot["main_subject"] = new
             changed += 1
     for item in shot.get("char_layout") or []:
         if isinstance(item, dict) and item.get("name"):
             old = item["name"]
-            new = apply_char_alias(old)
+            new = apply_char_alias(old, protected_names=protected_names)
             if new != old:
                 item["name"] = new
                 changed += 1
     return changed
 
 
-def alias_walk_script(script: dict, verbose: bool = False) -> dict:
+def alias_walk_script(script: dict, verbose: bool = False, protected_names=None) -> dict:
     """折叠 script 全部 shots + hook 的 main_subject / char_layout[].name."""
     from shared.log_utils import verbose_write
+    protected = (registered_identifiers(script)
+                 if protected_names is None else protected_names)
     changed = 0
     for shot in script.get("shots", []) or []:
-        changed += alias_walk_shot(shot)
+        changed += alias_walk_shot(shot, protected_names=protected)
     hook = script.get("hook")
     if isinstance(hook, dict):
-        changed += alias_walk_shot(hook)
+        changed += alias_walk_shot(hook, protected_names=protected)
     if changed and verbose:
         verbose_write(f"[alias] main_subject/char_layout 折叠 {changed} 处（→神秘人/群演）",
                       log_file="step01.log")

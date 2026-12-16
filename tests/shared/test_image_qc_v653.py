@@ -271,6 +271,50 @@ def test_alias_walk_shot_updates_main_subject_and_layout():
     assert shot["char_layout"][1]["name"] == "群演"
 
 
+def test_apply_char_alias_preserves_registered_identifiers():
+    """已登记 identifier（含带限定词角色名）禁止被子串折叠为群演/神秘人."""
+    assert apply_char_alias("牵牛老农", ["牵牛老农"]) == "牵牛老农"
+    assert apply_char_alias("水中刺客", ["水中刺客"]) == "水中刺客"
+    assert apply_char_alias("渡口船夫转身离开", ["渡口船夫"]) == "渡口船夫转身离开"
+    # 未登记裸词仍按旧规则折叠；受保护名字之外的其他别名照常折叠。
+    assert apply_char_alias("渡口船夫", []) == "渡口群演"
+    assert apply_char_alias("牵牛老农和刺客", ["牵牛老农"]) == "牵牛老农和神秘人"
+
+
+def test_alias_walk_shot_protects_registered_identifiers():
+    shot = {
+        "main_subject": "渡口船夫",
+        "char_layout": [
+            {"name": "牵牛老农", "position": "画左"},
+            {"name": "船夫", "position": "船尾"},
+        ],
+    }
+    n = alias_walk_shot(shot, protected_names=("牵牛老农", "渡口船夫"))
+    assert shot["main_subject"] == "渡口船夫"
+    assert shot["char_layout"][0]["name"] == "牵牛老农"
+    assert shot["char_layout"][1]["name"] == "群演"
+    assert n == 1
+
+
+def test_sanitize_script_shots_protects_registered_identifiers():
+    from shared.style_prefix import sanitize_script_shots
+
+    script = {
+        "characters": [{"identifier": "牵牛老农"}, {"identifier": "渡口船夫"}],
+        "shots": [{
+            "index": 1,
+            "main_subject": "渡口船夫",
+            "char_layout": [{"name": "牵牛老农", "position": "画左"},
+                            {"name": "船夫", "position": "船尾"}],
+        }],
+    }
+    sanitize_script_shots(script, verbose=False)
+    shot = script["shots"][0]
+    assert shot["main_subject"] == "渡口船夫"
+    assert shot["char_layout"][0]["name"] == "牵牛老农"
+    assert shot["char_layout"][1]["name"] == "群演"
+
+
 def test_threat_not_folded_to_weiyuan():
     """威胁源折叠到「神秘人」而非「威胁源」——desc/char_layout/identifier 三方一致.
 

@@ -77,3 +77,54 @@ def test_present_group_entry_is_left_alone():
     _run(script)
     lf = script["shots"][0]["frame_layouts"]["lf"]
     assert all(e["on_screen"] is True for e in lf if e.get("name") == "群演")
+
+
+def test_v1_contract_never_appends_synthetic_group_rows():
+    """v1 合约下禁止向 frame_layouts 追加任何无 presence/support 的合成群体行."""
+    from shared.spatial_contract import SPATIAL_CONTRACT_VERSION
+
+    for word in ("老农", "船夫", "小厮"):
+        shot = {
+            "index": 2,
+            "prompt": f"{word}牵着牛走在田埂上",
+            "ff_desc": f"薄雾里{word}牵着牛慢慢走过田埂。",
+            "lf_desc": f"{word}回头望了一眼，继续走远。",
+            "motion_desc": "",
+            "keyframes": [{"desc": f"{word}牵着牛走在田埂上。"}],
+            "frame_layouts": {
+                "ff": [{"name": "牵牛老农", "on_screen": True, "position": "画左",
+                        "pose": "行走", "gaze_target": "无", "props": ["牛"],
+                        "presence": "present", "support": {"kind": "ground"}}],
+                "lf": [],
+                "kfs": [[]],
+            },
+        }
+        script = {
+            "spatial_contract": {"version": SPATIAL_CONTRACT_VERSION},
+            "characters": [{"identifier": "牵牛老农"}],
+            "shots": [shot],
+        }
+        _run(script)
+        ff_names = [e.get("name") for e in shot["frame_layouts"]["ff"]]
+        lf_names = [e.get("name") for e in shot["frame_layouts"]["lf"]]
+        kf_names = [e.get("name") for e in shot["frame_layouts"]["kfs"][0]]
+        assert ff_names == ["牵牛老农"], (word, ff_names)
+        assert lf_names == [], (word, lf_names)
+        assert kf_names == [], (word, kf_names)
+
+
+def test_non_v1_legacy_shot_still_appends_group_row():
+    """对照：非 v1 旧稿件保留既有群体补齐行为（旧单测兼容）."""
+    shot = {
+        "index": 3,
+        "prompt": "岸上群演围观",
+        "ff_desc": "岸上群演围观。",
+        "lf_desc": "群演渐渐散去。",
+        "motion_desc": "",
+        "keyframes": [{"desc": "岸上群演围观。"}],
+        "frame_layouts": {"ff": [], "lf": [], "kfs": [[]]},
+    }
+    script = {"characters": [{"identifier": "甲"}], "shots": [shot]}
+    _run(script)
+    assert [e.get("name") for e in shot["frame_layouts"]["ff"]] == ["群演"]
+    assert [e.get("name") for e in shot["frame_layouts"]["lf"]] == ["群演"]

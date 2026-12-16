@@ -227,6 +227,9 @@ _VISIBLE_SUBJECT_REPAIR = (
     "补画面漏掉的动物或人物：在相应帧的 frame_layouts 写明可见主体、画面站位及真实接触面，"
     "与画面描述一致。没有登记空间证据的普通落地可写 support.kind=ground；未绑定登记空间时可保留 presence=unknown，"
     "不要把可见主体写成画外。禁止在 frame_prop_states、frame_coverage 或 support 编造未登记引用。\n"
+    "若报错（如 spatial_support_missing）已指明须改填具体已登记空间 {\"id\": \"<space_id>\"}"
+    "（可按需补 region_id），必须把对应 frame_layouts.*.support 从 {\"kind\": \"ground\"} 改写为该 "
+    "{\"id\": \"<space_id>\"}，禁止原样保留 ground；仅在报错未指明任何已登记空间时才可保留 ground。\n"
 )
 
 
