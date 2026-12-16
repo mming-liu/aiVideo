@@ -68,7 +68,6 @@
 
 **`on_screen` 决定 QC 期望人数（治 lf 互斥与静止复制根因）**：
 - ✅ 正例（离场/隐退/空镜）：
-  - `lf_desc`「神秘人没入水中不见踪影」→ `lf`: `{{"name": "神秘人", "on_screen": false, "pose": "没入水中", "props": []}}`
   - `lf_desc`「角色甲身影隐于门内」→ `lf`: `{{"name": "角色甲", "on_screen": false, "pose": "隐于门内", "props": []}}`
   - `ff_desc`「水面平静，微风拂过」→ `ff`: `[]`（或全员 `on_screen: false`）
   - `lf_desc`「马车远去，大门空荡」→ `lf`: `{{"name": "车夫", "on_screen": false, "pose": "驾车远去", "props": []}}`

@@ -143,6 +143,37 @@ def test_doubao_system_prompt_is_clean_and_consistent():
     assert "刺客：受死吧" not in DOUBAO_SYSTEM_PROMPT
 
 
+def test_prompt_placeholders_use_neutral_role_jia_only():
+    """提示词人物占位统一为「角色甲」，不得出现具体虚构人物例词或旧「神秘人/袭击者」示例."""
+    from step01_script_gen.character_extractor import CHARACTER_EXTRACTION_PROMPT
+    from step01_script_gen.lightweight_plan import LIGHTWEIGHT_PROMPT
+    from step01_script_gen.prompts import (
+        DOUBAO_SYSTEM_PROMPT,
+        HOOK_PROMPT_TEMPLATE,
+        PROMPT_TEMPLATE,
+    )
+
+    for name, text in (
+        ("main.md", PROMPT_TEMPLATE),
+        ("hook.md", HOOK_PROMPT_TEMPLATE),
+        ("doubao_system.md", DOUBAO_SYSTEM_PROMPT),
+    ):
+        for banned in ("水中刺客", "戴笠来客", "戴斗笠的来客", "临街茶摊伙计"):
+            assert banned not in text, "%s 仍含具体人物例词 %s" % (name, banned)
+    for name, text in (("main.md", PROMPT_TEMPLATE), ("hook.md", HOOK_PROMPT_TEMPLATE)):
+        for banned in ("神秘人", "袭击者"):
+            assert banned not in text, "%s 仍含旧虚构人物示例 %s" % (name, banned)
+    assert "角色甲退离画面" in DOUBAO_SYSTEM_PROMPT
+    assert "角色甲" in HOOK_PROMPT_TEMPLATE
+    for name, text in (
+        ("CHARACTER_EXTRACTION_PROMPT", CHARACTER_EXTRACTION_PROMPT),
+        ("LIGHTWEIGHT_PROMPT", LIGHTWEIGHT_PROMPT),
+    ):
+        for banned in ("戴斗笠的来客", "临街茶摊伙计"):
+            assert banned not in text, "%s 仍含具体人物例词 %s" % (name, banned)
+        assert "必须带原文身份、行为或场景限定词" in text
+
+
 def test_system_prompt_split_examples_match_shot_cap():
     """system.md 的切分示例必须与**当前**单镜上限自洽（09-26 实缺陷）.
 
