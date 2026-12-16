@@ -6,6 +6,8 @@ def _resolve_entry_identity(
     c: dict,
     character_bank,
     dead_set: set[str],
+    *,
+    chapter_num: int | None = None,
 ) -> tuple[str, dict | None, list[dict]]:
     """先解析规范身份（含 revealed_from 揭晓升级与称谓反查），再供死活保护与去重消费."""
     orig_ident = str(c.get("identifier") or c.get("name") or "").strip()
@@ -20,12 +22,16 @@ def _resolve_entry_identity(
             rev_canon = str(rev_char.get("identifier") or revealed_from).strip()
             if rev_canon and rev_canon not in dead_set:
                 upgraded = (
-                    character_bank.upgrade_canonical_identifier(rev_canon, orig_ident)
+                    character_bank.upgrade_canonical_identifier(
+                        rev_canon, orig_ident, chapter_num=chapter_num,
+                    )
                     if hasattr(character_bank, "upgrade_canonical_identifier")
                     else rev_char
                 )
                 if isinstance(upgraded, dict):
                     canon = str(upgraded.get("identifier") or orig_ident).strip()
+                    if canon != orig_ident:
+                        c["identifier"] = canon
                     forms.append({"term": revealed_from, "by": "", "context": "身份揭晓前称谓"})
                     return canon, upgraded, forms
 
@@ -87,7 +93,9 @@ def apply_extracted_characters_to_bank(
     for c in chars:
         if not isinstance(c, dict):
             continue
-        ident, existing_char, forms = _resolve_entry_identity(c, character_bank, dead_set)
+        ident, existing_char, forms = _resolve_entry_identity(
+            c, character_bank, dead_set, chapter_num=chapter_num,
+        )
         if not ident:
             continue
 
@@ -204,6 +212,27 @@ def sync_script_characters_address_forms(
     return out
 
 
+def resolve_extracted_characters_for_outline(
+    chars: list[dict],
+    character_bank,
+    *,
+    prior_dead_characters: set[str] | None = None,
+) -> list[dict]:
+    """大纲消费前先对提取角色做统一身份解析（含 revealed_from 升级与称谓反查），避免分裂名册."""
+    if not isinstance(chars, list) or character_bank is None:
+        return chars or []
+    dead_set = {str(n).strip() for n in (prior_dead_characters or ()) if str(n).strip()}
+    for c in chars:
+        if not isinstance(c, dict):
+            continue
+        ident, _, forms = _resolve_entry_identity(c, character_bank, dead_set)
+        if ident:
+            c["identifier"] = ident
+            if forms:
+                c["address_forms"] = forms
+    return chars
+
+
 def commit_candidate_character_bank(
     candidate_bank,
     *,
@@ -212,6 +241,7 @@ def commit_candidate_character_bank(
     run_id: str,
     call_ids: list[str] | tuple[str, ...],
     logger=None,
+    raise_on_failure: bool = False,
 ) -> bool:
     """仅当本轮正式 COMMITTED 且未回退到历史 BEST-GUARD 旧稿时，才落盘候选角色库."""
     if str(status or "") != "COMMITTED" or best_guard_selected:
@@ -222,6 +252,9 @@ def commit_candidate_character_bank(
             )
         return False
     ok = bool(candidate_bank.save(run_id=run_id, call_ids=list(call_ids or ())))
-    if not ok and logger is not None:
-        logger.warn("[WARN] 角色库提交写盘失败（盘上原样保留）")
+    if not ok:
+        if logger is not None:
+            logger.warn("[WARN] 角色库提交写盘失败（盘上原样保留）")
+        if raise_on_failure:
+            raise RuntimeError("候选角色库提交写盘失败，中止 COMMITTED 发布")
     return ok

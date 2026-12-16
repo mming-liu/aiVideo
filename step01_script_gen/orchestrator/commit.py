@@ -1893,6 +1893,18 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 _mrt.CHAPTER_DIR / _PLAN_CACHE_FILENAME, _plan_for_cache,
                 scope={"book_name": _cache_book, "chapter": _cache_chapter},
                 script_revision=revision)
+        _cand_bank = (hook_ctx or {}).get("bank") if isinstance(hook_ctx, dict) else None
+        if _cand_bank is not None and hasattr(_cand_bank, "save"):
+            from step01_script_gen.character_identity import commit_candidate_character_bank
+            commit_candidate_character_bank(
+                _cand_bank,
+                status="COMMITTED",
+                best_guard_selected=bool((hook_ctx or {}).get("best_guard_selected")),
+                run_id=run_id,
+                call_ids=list((hook_ctx or {}).get("character_call_ids") or ()),
+                logger=_mrt._logger,
+                raise_on_failure=True,
+            )
         # A3（2026-12-04）：`prior_handoff_revision` 由**输入读取时冻结**并透传
         # （Step01 入口 = `concurrent_extract` 读前章交接注入 prompt 的那一刻）。
         # `None` 只用于旧调用方（resume/离线工具）——它们没有冻结值，保留一次

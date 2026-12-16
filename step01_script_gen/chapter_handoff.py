@@ -491,6 +491,8 @@ def _explicit_fatal_victims(script: dict, shots: list) -> set:
                     out.add(name)
 
     _collect(script.get("fatal_victims") or script.get("fatal_victim"))
+    outline = script.get("chapter_outline") if isinstance(script.get("chapter_outline"), dict) else {}
+    _collect(outline.get("fatal_victims") or outline.get("fatal_victim"))
     for shot in shots:
         _collect(shot.get("fatal_victim"))
     return out
@@ -674,13 +676,19 @@ def _latest_injury_rows(observations: list) -> list:
 
 
 
+_FLASHBACK_BLOCK_START_MARKERS = (
+    "闪回", "回忆画面", "回忆片段", "倒叙", "穿越前", "前世", "多年前", "六百多年后",
+)
+_FLASHBACK_PRESENT_RETURN_MARKERS = ("回到现实", "回到当下", "回到现在")
+
+
 def _is_explicit_flashback_shot(shot: dict) -> bool:
     if not isinstance(shot, dict):
         return False
     probe = " ".join(
         str(shot.get(k) or "") for k in ("context_bridge", "scene", "prompt", "ff_desc")
     )
-    return any(m in probe for m in ("闪回", "回忆画面", "回忆片段", "倒叙"))
+    return any(m in probe for m in _FLASHBACK_BLOCK_START_MARKERS)
 
 
 def _handoff_present_positions(script, shots):
@@ -688,8 +696,27 @@ def _handoff_present_positions(script, shots):
     from step01_script_gen.constraints.world_state import present_timeline_shot_positions
 
     base = tuple(present_timeline_shot_positions(shots) if is_v1(script) else range(len(shots)))
-    filtered = tuple(i for i in base if not _is_explicit_flashback_shot(shots[i]))
-    return filtered or base
+    present_places: set[str] = set()
+    in_flashback = False
+    kept: list[int] = []
+    for i in base:
+        shot = shots[i] if 0 <= i < len(shots) and isinstance(shots[i], dict) else {}
+        probe = " ".join(
+            str(shot.get(k) or "") for k in ("context_bridge", "scene", "prompt", "ff_desc")
+        )
+        loc = str(shot.get("location") or shot.get("scene") or "").strip()
+        if any(m in probe for m in _FLASHBACK_BLOCK_START_MARKERS):
+            in_flashback = True
+        elif in_flashback:
+            if any(m in probe for m in _FLASHBACK_PRESENT_RETURN_MARKERS) or (
+                loc and loc in present_places and not any(m in probe for m in FLASHBACK_MARKERS)
+            ):
+                in_flashback = False
+        if not in_flashback:
+            kept.append(i)
+            if loc:
+                present_places.add(loc)
+    return tuple(kept) if kept else base
 
 
 def extract_persistent_states(script: dict, *, _typed_props: dict | None = None) -> dict:
@@ -940,9 +967,17 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
                     "shot": idx + 1, "marker": marker, "clause": clause[:80],
                 })
     for name in _explicit_fatal_victims(script, present_shots) if positions else ():
-        ever_dead.setdefault(name, positions[-1])
+        victim_pos = positions[-1]
+        for idx, shot in zip(positions, present_shots):
+            fv = shot.get("fatal_victim")
+            if (isinstance(fv, str) and fv.strip() == name) or (
+                isinstance(fv, (list, tuple)) and name in [str(x or "").strip() for x in fv]
+            ):
+                victim_pos = idx
+                break
+        ever_dead.setdefault(name, victim_pos)
         death_evidence.setdefault(name, {
-            "shot": positions[-1] + 1, "marker": "fatal_victim", "clause": "章纲显式标注",
+            "shot": victim_pos + 1, "marker": "fatal_victim", "clause": "章纲/分镜显式标注",
         })
     # 复活/重生：仅在**死亡之后**的镜里写明才撤销死亡判定（回忆/闪回不撤销）
     resurrected: set = set()
@@ -1001,14 +1036,17 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
         for pname, pentry in prior_chars.items():
             if not isinstance(pentry, dict):
                 continue
-            if pentry.get("alive", True) is False and pname not in characters:
-                characters[pname] = {
-                    "alive": False,
-                    "persistent_states": [],
-                    "carried_props": [],
-                    "pose": "",
-                    "carried_from_chapter": prior_handoff.get("chapter_index"),
-                }
+            if pentry.get("alive", True) is False and pname not in resurrected:
+                if pname in characters:
+                    characters[pname]["alive"] = False
+                else:
+                    characters[pname] = {
+                        "alive": False,
+                        "persistent_states": [],
+                        "carried_props": [],
+                        "pose": "",
+                        "carried_from_chapter": prior_handoff.get("chapter_index"),
+                    }
                 if pname in prior_ev and pname not in death_evidence:
                     death_evidence[pname] = dict(prior_ev[pname])
         prior_lost = [str(p) for p in (prior_handoff.get("lost_props") or []) if str(p).strip()]
@@ -1169,7 +1207,15 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
             _f_cast = {str(x.get("name") or "").strip() for x in _f_entries} | cast
             for _ei, _ent in enumerate(_f_entries):
                 _ename = str(_ent.get("name") or "")
-                if _ename in dead and _ent.get("on_screen") is not False and not _is_dead(_ent, _f_cast):
+                _corpse_in_text = bool(_ename) and any(
+                    _ename in _c and (
+                        _is_dead({"pose": _c}, _f_cast)
+                        or any(m in _c for m in (*_CORPSE_NOUNS, "身亡", "已死", "死去"))
+                    )
+                    for _c in _clauses(_s_text)
+                )
+                if (_ename in dead and _ent.get("on_screen") is not False
+                        and not _is_dead(_ent, _f_cast) and not _corpse_in_text):
                     problems.append(_issue(
                         "dead_on_screen", "hard",
                         "已故角色 %s 在镜头%s %s 以活人样子在场，且无回忆/闪回标记" % (_ename, _sid, _fid),

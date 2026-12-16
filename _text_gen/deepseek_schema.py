@@ -614,6 +614,16 @@ HOOK_SCHEMA = {
     },
 }
 
+_EXTRACTED_CHARACTER = {
+    "type": "object",
+    "properties": {
+        **_CHARACTER["properties"],
+        "revealed_from": {"type": "string"},
+    },
+    "required": [*_CHARACTER["required"], "revealed_from"],
+    "additionalProperties": False,
+}
+
 CHARACTERS_SCHEMA = {
     "name": "characters",
     "strict": True,
@@ -622,7 +632,7 @@ CHARACTERS_SCHEMA = {
         "properties": {
             "characters": {
                 "type": "array",
-                "items": _CHARACTER,
+                "items": _EXTRACTED_CHARACTER,
             },
         },
         "required": ["characters"],

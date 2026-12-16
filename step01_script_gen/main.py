@@ -189,7 +189,6 @@ def _cleanup_stale_media_after_commit(status, *, preserve_shots=(),
 
 from step01_script_gen.character_identity import (
     apply_extracted_characters_to_bank as _apply_extracted_characters_to_bank,
-    commit_candidate_character_bank as _commit_candidate_character_bank,
     sync_script_characters_address_forms as _sync_script_characters_address_forms,
 )
 
@@ -832,6 +831,7 @@ def main() -> int:
         if isinstance(script, dict):
             script["characters"] = _sync_script_characters_address_forms(
                 script.get("characters") or [], character_bank,
+                baseline_bank=_baseline_character_bank,
             )
 
         # v6.73: same-model independent audit before targeted repair.
@@ -1137,7 +1137,9 @@ def main() -> int:
                         f"[WARN] 角色提取失败（不阻断）: {_char_err}，"
                         f"回退使用脚本内已有 characters")
                     chars = script.get("characters", []) or []
-            script["characters"] = _sync_script_characters_address_forms(chars, character_bank)
+            script["characters"] = _sync_script_characters_address_forms(
+                chars, character_bank, baseline_bank=_baseline_character_bank,
+            )
             # 注意：角色库已在预提取阶段保存，无需重复保存
             _mrt._logger.info(f"[INFO] 已提取 {len(chars)} 个角色")
 
@@ -1302,10 +1304,13 @@ def main() -> int:
         # audit → （有 blocking 则受限修复 ≤2 轮）→ staged 三件套自验 →
         # audit → quality → script 依次原子替换 → step01_commit.json。
         # 三条入口（正常生成 / 缓存命中 / BEST-GUARD 选中）都只走这里。
+        from shared import call_ledger as _cl
         script, _commit_summary = _mcm._commit_step01_outputs(
             script, novel_text,
             plan=script.get("chapter_outline") or pre_extracted_outline,
             hook_ctx={"bank": character_bank,
+                      "best_guard_selected": bool(_bg_meta.get("selected")),
+                      "character_call_ids": _cl.call_ids_for(schema="characters"),
                       "objects_bank": scene_objects_bank,
                       "forbidden_lines": _forbidden_lines,
                       "producer_model": _producer_model},
@@ -1322,15 +1327,6 @@ def main() -> int:
         _mgn._check_fps_consistency(script)
         # 提交成功后留档（失败时提交点自己会写诊断快照）
         if _commit_summary.get("status") == "COMMITTED":
-            from shared import call_ledger as _cl
-            _commit_candidate_character_bank(
-                character_bank,
-                status=_commit_summary.get("status"),
-                best_guard_selected=bool(_bg_meta.get("selected")),
-                run_id=_mrt._step01_run_id(),
-                call_ids=_cl.call_ids_for(schema="characters"),
-                logger=_mrt._logger,
-            )
             _mps._snapshot_run_artifacts(script)
         # S12（2026-11-21）：媒体清理只在 COMMITTED 之后执行；BLOCK 时媒体原样保留。
         _cleanup_stale_media_after_commit(

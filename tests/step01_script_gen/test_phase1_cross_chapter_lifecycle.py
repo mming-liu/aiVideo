@@ -232,3 +232,141 @@ def test_wp3_persistent_death_across_absent_chapter_flashback_isolation_and_nonf
     }
     probs = check_entry_detailed(hf2, ch3_bad)
     assert any(p["code"] == "dead_on_screen" and p["shot_id"] == 2 for p in probs)
+
+
+def test_wp1_baseline_bank_keeps_new_character_is_new_true(tmp_path):
+    baseline = CharacterBank(str(tmp_path))
+    baseline.register_character("老角色", "方脸", "青袍", chapter_num=1)
+
+    cand = baseline.clone_in_memory()
+    apply_extracted_characters_to_bank(
+        [{"identifier": "新角色", "static_features": "圆脸", "dynamic_features": "短褐", "is_new": True}],
+        cand, 2,
+    )
+    synced = sync_script_characters_address_forms(
+        [
+            {"identifier": "老角色", "is_new": True, "is_visible": True},
+            {"identifier": "新角色", "is_new": False, "is_visible": True},
+        ],
+        cand,
+        baseline_bank=baseline,
+    )
+    by_id = {c["identifier"]: c for c in synced}
+    assert by_id["老角色"]["is_new"] is False
+    assert by_id["新角色"]["is_new"] is True
+
+
+def test_wp3_prior_dead_character_in_supine_corpse_pose_stays_dead_and_not_flagged():
+    hf1 = export_handoff_state(
+        {
+            "characters": [{"identifier": "死者甲"}],
+            "shots": [
+                _make_shot(
+                    1, location="江船", text="死者甲中刀身亡",
+                    ff_entries=[{"name": "死者甲", "on_screen": True, "pose": "身亡", "states": ["已死"]}],
+                    lf_entries=[{"name": "死者甲", "on_screen": True, "pose": "身亡", "states": ["已死"]}],
+                ),
+            ],
+        },
+        chapter_index=1, revision="r1", rule_fingerprint="fp1",
+    )
+    ch3_corpse = {
+        "characters": [{"identifier": "死者甲"}, {"identifier": "活人乙"}],
+        "shots": [
+            _make_shot(
+                1, location="客栈", text="活人乙独自在客栈",
+                ff_entries=[{"name": "活人乙", "on_screen": True, "pose": "站立", "states": []}],
+                lf_entries=[{"name": "活人乙", "on_screen": True, "pose": "站立", "states": []}],
+            ),
+            _make_shot(
+                2, location="客栈", text="死者甲的尸体仰卧在车厢内",
+                ff_entries=[{"name": "死者甲", "on_screen": True, "pose": "仰卧", "states": []}],
+                lf_entries=[{"name": "死者甲", "on_screen": True, "pose": "仰卧", "states": []}],
+            ),
+        ],
+    }
+    hf3 = export_handoff_state(ch3_corpse, chapter_index=3, revision="r3", rule_fingerprint="fp1", prior_handoff=hf1)
+    assert hf3["characters"]["死者甲"]["alive"] is False
+    assert "死者甲" in hf3["death_evidence"]
+    probs = check_entry_detailed(hf1, ch3_corpse)
+    assert not any(p["code"] == "dead_on_screen" for p in probs)
+
+
+def test_wp1_concurrent_extract_resolves_revealed_from_before_outline(tmp_path):
+    from step01_script_gen.character_identity import resolve_extracted_characters_for_outline
+
+    bank = CharacterBank(str(tmp_path))
+    bank.register_character("代称甲", "剑眉", "短褐", chapter_num=2)
+    resolved = resolve_extracted_characters_for_outline(
+        [{"identifier": "真名乙", "revealed_from": "代称甲", "is_new": False}],
+        bank,
+    )
+    assert resolved[0]["identifier"] == "真名乙"
+    assert bank.get_all_identifiers() == ["真名乙"]
+
+
+def test_wp1_deepseek_characters_schema_declares_revealed_from():
+    from _text_gen.deepseek_schema import CHARACTERS_SCHEMA
+
+    item_schema = CHARACTERS_SCHEMA["schema"]["properties"]["characters"]["items"]
+    assert "revealed_from" in item_schema["properties"]
+    assert "revealed_from" in item_schema["required"]
+
+
+def test_wp2_clone_preserves_created_and_save_failure_raises_when_strict(tmp_path, monkeypatch):
+    import pytest
+
+    baseline = CharacterBank(str(tmp_path))
+    baseline.register_character("甲", "方脸", "青袍", chapter_num=1)
+    assert "甲" in baseline._created
+    cand = baseline.clone_in_memory()
+    assert "甲" in cand._created
+
+    monkeypatch.setattr(cand, "save", lambda **kw: False)
+    with pytest.raises(RuntimeError, match="候选角色库提交写盘失败"):
+        commit_candidate_character_bank(
+            cand, status="COMMITTED", best_guard_selected=False,
+            run_id="r2", call_ids=["c1"], raise_on_failure=True,
+        )
+
+
+def test_wp3_ch3_structure_multi_shot_flashback_and_explicit_fatal_victim():
+    ch3 = {
+        "characters": [{"identifier": "主角乙"}, {"identifier": "受害者丙"}],
+        "chapter_outline": {"fatal_victims": ["受害者丙"]},
+        "shots": [
+            _make_shot(
+                1, location="后院", text="受害者丙在水缸边挣扎后趴在缸口不动",
+                ff_entries=[{"name": "受害者丙", "on_screen": True, "pose": "趴在缸口", "states": []}],
+                lf_entries=[{"name": "受害者丙", "on_screen": True, "pose": "趴在缸口", "states": []}],
+            ),
+            _make_shot(
+                2, location="古庙", text="主角乙躺在古庙草堆上",
+                ff_entries=[{"name": "主角乙", "on_screen": True, "pose": "仰卧", "states": []}],
+                lf_entries=[{"name": "主角乙", "on_screen": True, "pose": "仰卧", "states": []}],
+            ),
+            _make_shot(
+                3, location="现代街道", context_bridge="六百多年后现代经历闪回",
+                text="闪回画面：主角乙在现代街道",
+                ff_entries=[{"name": "主角乙", "on_screen": True, "pose": "站立", "states": []}],
+                lf_entries=[{"name": "主角乙", "on_screen": True, "pose": "站立", "states": []}],
+            ),
+            _make_shot(
+                4, location="旧村口", context_bridge="闪回结束，回到某旧村",
+                text="主角乙站在旧村口",
+                ff_entries=[{"name": "主角乙", "on_screen": True, "pose": "站立", "states": []}],
+                lf_entries=[{"name": "主角乙", "on_screen": True, "pose": "站立", "states": []}],
+            ),
+            _make_shot(
+                5, location="旧村口", context_bridge="承接主角乙环顾旧村",
+                text="主角乙望向旧村远方",
+                ff_entries=[{"name": "主角乙", "on_screen": True, "pose": "站立", "states": []}],
+                lf_entries=[{"name": "主角乙", "on_screen": True, "pose": "站立", "states": []}],
+            ),
+        ],
+    }
+    ch3["shots"][0]["fatal_victim"] = "受害者丙"
+    hf = export_handoff_state(ch3, chapter_index=3, revision="r3", rule_fingerprint="fp1")
+    assert hf["characters"]["受害者丙"]["alive"] is False
+    assert hf["death_evidence"]["受害者丙"]["shot"] == 1
+    assert hf["scene_tail"]["location"] == "古庙"

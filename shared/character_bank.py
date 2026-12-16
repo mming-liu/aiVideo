@@ -551,6 +551,7 @@ class CharacterBank:
         clone._bank_path = self._bank_path
         clone._data = copy.deepcopy(self._data)
         clone._touched = set(self._touched)
+        clone._created = set(self._created)
         clone.load_state = self.load_state
         return clone
 

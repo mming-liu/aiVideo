@@ -246,10 +246,16 @@ def extract_all_concurrent(
     results = _run_tasks(pre_tasks, timeout_sec=float(wait_timeout_sec), log=_log) if pre_tasks else {}
 
     from shared.character_bank import CharacterBank
+    from step01_script_gen.character_identity import resolve_extracted_characters_for_outline
 
+    _extracted_chars = resolve_extracted_characters_for_outline(
+        list(results.get("characters") or []),
+        character_bank,
+        prior_dead_characters=_prior_dead_characters,
+    )
     _seen_chars: list[str] = []
     _forms_acc: dict[str, list[dict]] = {}
-    for _c in (results.get("characters") or []):
+    for _c in _extracted_chars:
         if isinstance(_c, dict) and str(_c.get("identifier") or "").strip():
             _raw_cid = str(_c["identifier"]).strip()
             _cid = (
