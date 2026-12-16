@@ -31,8 +31,6 @@ def test_spatial_binding_hard_rules_are_present_in_both_profiles(model):
     assert '`spatial_transitions` 的 `from`/`to` 只能填 `"absent"`、已登记 `space_id` 或 `<space_id>:<region_id>`' in body
     assert '严禁填 `"present"`、`"ground"` 或任何未登记名称' in body
     assert "本镜没有把道具或人物绑定到已登记空间时 `spatial_transitions` 写 `[]`" in body
-    assert "`spatial_contract.spaces` 登记的空间必须在其出现的镜头通过 `frame_coverage.space_id`、`frame_layouts.support.id` 或 `frame_assets` 实际绑定" in body
-    assert "不得登记空间后全篇写 `coverage=\"unknown\"`" in body
     # 模板 `{{...}}` 必须已被 .format 还原成可读 JSON 片段
     assert 'support={"kind":"ground"}' in body
 

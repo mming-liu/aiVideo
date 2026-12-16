@@ -105,7 +105,6 @@
 - **空间绑定硬约束**（违者直接阻断提交，不进入修复轮）：
   - `frame_prop_states` 中 `state="placed"` 的条目必须同时填已登记的 `space_id`（可加 `region_id` 落点）；本章没有可承载它的已登记空间时不得写 `placed`，按实际写 held 或省略。
   - `spatial_transitions` 的 `from`/`to` 只能填 `"absent"`、已登记 `space_id` 或 `<space_id>:<region_id>`，严禁填 `"present"`、`"ground"` 或任何未登记名称；本镜没有把道具或人物绑定到已登记空间时 `spatial_transitions` 写 `[]`。
-  - `spatial_contract.spaces` 登记的空间必须在其出现的镜头通过 `frame_coverage.space_id`、`frame_layouts.support.id` 或 `frame_assets` 实际绑定；不得登记空间后全篇写 `coverage="unknown"` + `support={{"kind":"ground"}}` 使其悬空。
 - hook 是独立 index: 0，只用自身原有字段与基础 frame_layouts，不写上述五个正片空间字段，不进入承接链；任何正片镜不得用 prev_shot: 0。
 - **闪回/跨时代镜头服装独立**：当镜头为闪回、回忆、倒叙或跨时代画面时，严禁照抄角色当前时代的 dynamic_features（常服/发式/随身装备），只保留面部/体型等静态特征，服装与发式必须按该回忆时代另行描写。
 
