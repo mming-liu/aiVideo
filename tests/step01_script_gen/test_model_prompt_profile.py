@@ -135,6 +135,14 @@ def test_doubao_system_prompt_is_clean_and_consistent():
     assert "0.05 ≤ t_sec" in DOUBAO_SYSTEM_PROMPT
     assert "威胁角色同样使用名册里带限定词的登记称谓" in DOUBAO_SYSTEM_PROMPT
     assert "威胁源统一写「神秘人」" not in DOUBAO_SYSTEM_PROMPT
+    # 提示示例不得带当前小说剧情色彩（曾把「水中刺客」原样抄进分镜 frame_layouts）
+    assert "水中刺客" not in DOUBAO_SYSTEM_PROMPT
+    assert "戴笠来客" in DOUBAO_SYSTEM_PROMPT
+    assert "未入册" in DOUBAO_SYSTEM_PROMPT and "群演" in DOUBAO_SYSTEM_PROMPT
+    from step01_script_gen.prompts import PROMPT_TEMPLATE
+    assert "水中刺客" not in PROMPT_TEMPLATE
+    assert "戴笠来客" in PROMPT_TEMPLATE
+    assert "未入册" in PROMPT_TEMPLATE and "群演" in PROMPT_TEMPLATE
     assert "刺客：受死吧" not in DOUBAO_SYSTEM_PROMPT
 
 
