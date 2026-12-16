@@ -105,6 +105,10 @@
 - 涉及跨镜空间契约时，根登记实际使用的实例，正片镜级空间字段与 frame_layouts 并列。每个相关人物行写 presence；画外/遮挡仍可在场。在场角色的 support.id 必须逐字取自 spatial_contract.spaces[].id（区域名填 region_id）；仅在确认站在普通独立地面且本帧没有已登记空间依据（取景、入画资产、人物支撑或道具放置）时，写 support: {{"kind":"ground"}}，不填 id 或 region_id；未知或腾空不可标 ground，不虚构支撑。spatial_continuity 不要求逐镜填写：仅有明确承接且确认前序镜号时才写 continuous；明确跳时/转场才用带依据的 reset；证据不足时省略，不猜前序。
 - frame_coverage、frame_assets、frame_prop_states 各写 ff/lf/kfs，kfs 与 keyframes 同序等长。仅有据才填覆盖、资产及道具状态；未知取景写 unknown 且不填 space_id，确无才写空数组。先在帧描述和动作里交代实际移动、离场及关键道具终态；仅当原文与帧状态能核实端点和时间窗时才写 spatial_transitions。无需为每镜填写转移表；未核实的事件或道具终态不补猜。
 - frame_prop_states 引用的每个道具须在根级 props 登记。同名不同件使用不同的稳定 id；frame_layouts 内的 props 保留展示名称。
+- **空间绑定硬约束**（违者直接阻断提交，不进入修复轮）：
+  - `frame_prop_states` 中 `state="placed"` 的条目必须同时填已登记的 `space_id`（可加 `region_id` 落点）；本章没有可承载它的已登记空间时不得写 `placed`，按实际写 held 或省略。
+  - `spatial_transitions` 的 `from`/`to` 只能填 `"absent"`、已登记 `space_id` 或 `<space_id>:<region_id>`，严禁填 `"present"`、`"ground"` 或任何未登记名称；本镜没有把道具或人物绑定到已登记空间时 `spatial_transitions` 写 `[]`。
+  - `spatial_contract.spaces` 登记的空间必须在其出现的镜头通过 `frame_coverage.space_id`、`frame_layouts.support.id` 或 `frame_assets` 实际绑定；不得登记空间后全篇写 `coverage="unknown"` + `support={{"kind":"ground"}}` 使其悬空。
 - hook 是独立 index: 0，只用自身原有字段与基础 frame_layouts，不写上述五个正片空间字段，不进入承接链；任何正片镜不得用 prev_shot: 0。
 - **闪回/跨时代镜头服装独立**：当镜头为闪回、回忆、倒叙或跨时代画面时，严禁照抄角色当前时代的 dynamic_features（常服/发式/随身装备），只保留面部/体型等静态特征，服装与发式必须按该回忆时代另行描写。
 
