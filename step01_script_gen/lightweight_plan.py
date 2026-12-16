@@ -138,6 +138,7 @@ LIGHTWEIGHT_SCHEMA = {
                 },
                 "required": ["claim", "evidence", "event", "beat", "carrier"],
                 "additionalProperties": False}},
+            "fatal_victims": {"type": "array", "items": {"type": "string"}},
         },
         "required": ["characters", "emotional_arc", "climax", "end_hook", "omittable",
                      "events", "facts"],
@@ -193,6 +194,7 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
      `carrier`（`voice` 对应有原话的节拍，`visual` 对应可拍动作）。只有多个既有节拍确实
      共同证明才填 `carriers`，每条事实都须有承载；`carrier="voice"` 的事实总数控制在 ≤ 8 条。
 4. `climax`、`end_hook`、`emotional_arc`、`characters`（出场角色，未具名角色同样带限定词、不用裸泛指代称）、`omittable`（可省略的内容）。
+5. `fatal_victims`（可选）：仅填本章原文中**确定死亡**的角色规范名列表（如溺毙/被杀/身亡）；装死、昏迷、获救、梦境或未遂者严禁填入。
 
 ## 总时长（硬约束，代码会逐句估时核算）
 正片 {band_min:g}–{band_max:g} 秒。**硬门**：单条声音必须能在 {cap:g} 秒内说完、
@@ -726,6 +728,11 @@ def build_plan(
             if (_s(_b.get("voice_kind")) or "none") != "none":
                 _speakers[_s(_b.get("voice_text"))] = _s(_b.get("speaker"))
     _plan = dict(_plan)
+    _raw_fvs = answer.get("fatal_victims")
+    if isinstance(_raw_fvs, list):
+        _fvs = list(dict.fromkeys(_s(x) for x in _raw_fvs if _s(x)))
+        if _fvs:
+            _plan["fatal_victims"] = _fvs
     _strip_retired_verification(_plan)  # Phase 2：不再携带旧核验记录
     _plan[LEGACY_ACCEPTANCE_FIELD] = LIGHTWEIGHT_ACCEPTANCE_VERSION
     #: 声音单位的**声明**（说话人来自模型回答，不是核验结论；无 verdict / verified）

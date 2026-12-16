@@ -677,7 +677,7 @@ def _latest_injury_rows(observations: list) -> list:
 
 
 _FLASHBACK_BLOCK_START_MARKERS = (
-    "闪回", "回忆画面", "回忆片段", "倒叙", "穿越前", "前世", "多年前", "六百多年后",
+    "闪回", "回忆画面", "回忆片段", "倒叙", "穿越前", "前世", "多年前",
 )
 _FLASHBACK_PRESENT_RETURN_MARKERS = ("回到现实", "回到当下", "回到现在")
 

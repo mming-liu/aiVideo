@@ -216,6 +216,7 @@ def resolve_extracted_characters_for_outline(
     chars: list[dict],
     character_bank,
     *,
+    chapter_num: int | None = None,
     prior_dead_characters: set[str] | None = None,
 ) -> list[dict]:
     """大纲消费前先对提取角色做统一身份解析（含 revealed_from 升级与称谓反查），避免分裂名册."""
@@ -225,7 +226,9 @@ def resolve_extracted_characters_for_outline(
     for c in chars:
         if not isinstance(c, dict):
             continue
-        ident, _, forms = _resolve_entry_identity(c, character_bank, dead_set)
+        ident, _, forms = _resolve_entry_identity(
+            c, character_bank, dead_set, chapter_num=chapter_num,
+        )
         if ident:
             c["identifier"] = ident
             if forms:

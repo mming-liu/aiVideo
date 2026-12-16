@@ -370,3 +370,68 @@ def test_wp3_ch3_structure_multi_shot_flashback_and_explicit_fatal_victim():
     assert hf["characters"]["受害者丙"]["alive"] is False
     assert hf["death_evidence"]["受害者丙"]["shot"] == 1
     assert hf["scene_tail"]["location"] == "古庙"
+
+
+def test_wp1_outline_and_bank_chain_preserves_chapter_in_identity_history(tmp_path):
+    from step01_script_gen.character_identity import resolve_extracted_characters_for_outline
+
+    bank = CharacterBank(str(tmp_path))
+    bank.register_character("代称甲", "剑眉", "短褐", chapter_num=2)
+    extracted = [{"identifier": "真名乙", "revealed_from": "代称甲", "is_new": False, "dynamic_features": "短褐"}]
+    resolved = resolve_extracted_characters_for_outline(extracted, bank, chapter_num=3)
+    apply_extracted_characters_to_bank(resolved, bank, 3)
+    entry = bank.get_character("真名乙")
+    assert entry["identity_history"] == [{"previous_identifier": "代称甲", "chapter": 3}]
+
+
+def test_wp3_lightweight_plan_fatal_victims_projects_and_exports_dead():
+    from step01_script_gen import lightweight_plan as lw
+
+    ans = {
+        "characters": ["受害者丙"],
+        "emotional_arc": "紧张",
+        "climax": "落水",
+        "end_hook": "悬念",
+        "omittable": [],
+        "fatal_victims": ["受害者丙", " 受害者丙 "],
+        "events": [
+            {
+                "summary": "受害者丙遇害",
+                "beats": [
+                    {
+                        "text": "受害者丙在水缸边挣扎后静止",
+                        "purpose": "交代遇害",
+                        "source": "天快亮时，小船终于靠上了东岸。",
+                        "voice_kind": "none",
+                        "voice_text": "",
+                        "speaker": "",
+                    },
+                ],
+            },
+        ],
+        "facts": [
+            {
+                "claim": "小船靠岸",
+                "evidence": "天快亮时，小船终于靠上了东岸。",
+                "event": 1,
+                "beat": 1,
+                "carrier": "visual",
+            },
+        ],
+    }
+    plan, probs = lw.build_plan(ans, "天快亮时，小船终于靠上了东岸。")
+    assert not probs
+    assert plan["fatal_victims"] == ["受害者丙"]
+    ch3 = {
+        "characters": [{"identifier": "受害者丙"}],
+        "chapter_outline": plan,
+        "shots": [
+            _make_shot(
+                1, location="后院", text="受害者丙在水缸边静止",
+                ff_entries=[{"name": "受害者丙", "on_screen": True, "pose": "趴在缸口", "states": []}],
+                lf_entries=[{"name": "受害者丙", "on_screen": True, "pose": "趴在缸口", "states": []}],
+            ),
+        ],
+    }
+    hf = export_handoff_state(ch3, chapter_index=3, revision="r3", rule_fingerprint="fp1")
+    assert hf["characters"]["受害者丙"]["alive"] is False

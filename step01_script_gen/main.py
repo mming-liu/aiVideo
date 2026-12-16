@@ -316,6 +316,7 @@ def main() -> int:
                 outline_cache_path=_mrt.CHAPTER_DIR / "chapter_outline.cache.json",
                 outline_deadline_monotonic=_deadline_monotonic,
                 log_func=_mrt._logger.info,
+                chapter_num=_mrt.NOVEL_CHAPTER,
             )
             _mrt._record_pre_extract_timing(pre_results)
             _consumed_prior_handoff_revision = str(pre_results.get("prior_handoff_revision") or "")

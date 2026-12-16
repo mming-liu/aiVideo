@@ -117,6 +117,7 @@ def extract_all_concurrent(
     outline_deadline_monotonic: float | None = None,
     log_func=None,
     wait_timeout_sec: float | None = None,
+    chapter_num: int | None = None,
 ) -> dict[str, Any]:
     """并发跑 3 个 LLM 预提取（角色/场景物体/大纲），返回 dict 各项.
 
@@ -251,6 +252,7 @@ def extract_all_concurrent(
     _extracted_chars = resolve_extracted_characters_for_outline(
         list(results.get("characters") or []),
         character_bank,
+        chapter_num=chapter_num,
         prior_dead_characters=_prior_dead_characters,
     )
     _seen_chars: list[str] = []
@@ -321,6 +323,7 @@ def extract_assets_concurrent(
     enable_props: bool = True,
     log_func=None,
     wait_timeout_sec: float | None = None,
+    chapter_num: int | None = None,
 ) -> dict[str, Any]:
     """并发跑 2 个 LLM 资产提取（场景/道具）；同样有界等待."""
     _log = log_func or (lambda msg: print(msg))
