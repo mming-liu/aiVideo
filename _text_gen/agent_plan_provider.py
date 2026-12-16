@@ -229,14 +229,25 @@ def _api_dialect(base_url: str) -> str:
     return "openai" if any(_h in _u for _h in _OPENAI_DIALECT_HOSTS) else "doubao"
 
 
+def _structured_mode() -> str:
+    """结构化输出模式：默认 json_object，设为 tool 时对 strict schema 下发强制单工具调用."""
+    mode = os.environ.get("AGENT_PLAN_STRUCTURED_MODE", "json_object").strip().lower()
+    return "tool" if mode == "tool" else "json_object"
+
+
 def sent_structured_output(payload: dict) -> str:
     """**实发的**结构化输出格式（脱敏：只报类型与 schema 名）.
 
     D（复核 2026-10-06 第八轮）：「请求被接受 / schema 被遵守 / 候选通过验收」必须
-    **分别记账**。这条给出中间那一项的事实依据——本通道恒发 `json_object`，
-    调用方给的 `json_schema` **不下发**，所以**不得**据此声称响应受 strict 约束。
+    **分别记账**。这条给出中间那一项的事实依据——本通道默认发 `json_object`，
+    `AGENT_PLAN_STRUCTURED_MODE=tool` 时对符合条件的 schema 发 `tool:<name>`。
     """
-    _rf = (payload or {}).get("response_format") or {}
+    _p = payload or {}
+    if _p.get("tools") and isinstance(_p.get("tool_choice"), dict):
+        _fn = (_p["tool_choice"].get("function") or {}).get("name") or ""
+        if _fn:
+            return "tool:%s" % _fn
+    _rf = _p.get("response_format") or {}
     _t = str(_rf.get("type") or "（未发）")
     if _t == "json_schema":
         _n = str((_rf.get("json_schema") or {}).get("name") or "")
@@ -403,10 +414,33 @@ class AgentPlanTextService(TextGenerationService):
         # 结构化输出：方舟 Doubao 稳定支持 json_object；json_schema strict 视模型而定，
         # 当前 doubao-seed-2-1-turbo 走 json_object 强约束 + 解析端 schema 二次校验
         if req.json_schema or req.user_prompt:
-            # 保留该端点可用的 JSON 模式。OpenCode Go 的 strict 请求在同日对照中
-            # 先接受、后连最小 schema 也返回 400；不能把一次成功当成稳定能力。
-            # 业务调用方须把内部契约交给模型并在本地验收；不在 400 后隐式重发。
-            payload["response_format"] = {"type": "json_object"}
+            _js = req.json_schema
+            _use_tool = (
+                _structured_mode() == "tool"
+                and isinstance(_js, dict)
+                and _js.get("strict") is not False
+                and isinstance(_js.get("schema"), dict)
+                and bool(_js["schema"].get("properties"))
+            )
+            if _use_tool:
+                _fn_name = re.sub(
+                    r"[^a-zA-Z0-9_-]", "_",
+                    str(_js.get("name") or "submit_structured_output"),
+                )[:64] or "submit_structured_output"
+                payload["tools"] = [{
+                    "type": "function",
+                    "function": {
+                        "name": _fn_name,
+                        "description": "Submit the structured JSON result strictly matching the schema.",
+                        "parameters": _js["schema"],
+                    },
+                }]
+                payload["tool_choice"] = {"type": "function", "function": {"name": _fn_name}}
+            else:
+                # 保留该端点可用的 JSON 模式。OpenCode Go 的 strict 请求在同日对照中
+                # 先接受、后连最小 schema 也返回 400；不能把一次成功当成稳定能力。
+                # 业务调用方须把内部契约交给模型并在本地验收；不在 400 后隐式重发。
+                payload["response_format"] = {"type": "json_object"}
         if _stream_requested(req):
             # 协议层流式（不是客户端读取方式）：显式开关全开；auto 只对长请求开。
             payload["stream"] = True
@@ -555,6 +589,7 @@ class AgentPlanTextService(TextGenerationService):
         buf = ""
         content: list = []
         reasoning: list = []
+        tool_calls_acc: dict[int, dict] = {}
         usage: dict = {}
         finish = None
         saw_done = False
@@ -610,6 +645,26 @@ class AgentPlanTextService(TextGenerationService):
                     content.append(str(delta["content"]))
                 if delta.get("reasoning_content"):
                     reasoning.append(str(delta["reasoning_content"]))
+                for tc in (delta.get("tool_calls") or []):
+                    if not isinstance(tc, dict):
+                        continue
+                    tc_idx = tc.get("index", 0)
+                    if not isinstance(tc_idx, int):
+                        tc_idx = 0
+                    slot = tool_calls_acc.setdefault(
+                        tc_idx,
+                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                    )
+                    if tc.get("id"):
+                        slot["id"] = str(tc["id"])
+                    if tc.get("type"):
+                        slot["type"] = str(tc["type"])
+                    fn = tc.get("function")
+                    if isinstance(fn, dict):
+                        if fn.get("name"):
+                            slot["function"]["name"] = str(fn["name"])
+                        if fn.get("arguments") is not None:
+                            slot["function"]["arguments"] += str(fn["arguments"])
                 if choice.get("finish_reason"):
                     finish = str(choice["finish_reason"])
             if isinstance(obj.get("usage"), dict):
@@ -682,8 +737,11 @@ class AgentPlanTextService(TextGenerationService):
             raise _SseIncomplete("[DONE] 之前没有业务终态 finish_reason（不补造终态）")
         if len(indexes) > 1:
             raise _SseIncomplete("单输出合同下收到多个 choice: %s" % sorted(indexes))
+        msg: dict = {"role": "assistant", "content": "".join(content)}
+        if tool_calls_acc:
+            msg["tool_calls"] = [tool_calls_acc[k] for k in sorted(tool_calls_acc)]
         return {"choices": [{"index": 0,
-                             "message": {"role": "assistant", "content": "".join(content)},
+                             "message": msg,
                              "finish_reason": finish}],
                 "usage": usage}
 
@@ -1085,6 +1143,12 @@ class AgentPlanTextService(TextGenerationService):
             ))
         message = choices[0].get("message") or {}
         text = message.get("content") or ""
+        if not text:
+            _tcs = message.get("tool_calls") or []
+            if isinstance(_tcs, list) and _tcs and isinstance(_tcs[0], dict):
+                _fn = _tcs[0].get("function") or {}
+                if isinstance(_fn, dict) and _fn.get("arguments"):
+                    text = str(_fn["arguments"])
         finish = choices[0].get("finish_reason")
         usage = _usage_dict(data)
 
