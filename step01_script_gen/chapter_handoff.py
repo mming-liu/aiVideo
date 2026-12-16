@@ -588,6 +588,7 @@ def _typed_prop_handoff(script: dict, shots: list) -> "dict | None":
     present = set(present_timeline_shot_positions(shots))
     ledger_present = False
     last: dict = {}
+    carried_offscreen: set = set()
     transfers: list = []
     for pos, shot in enumerate(shots):
         buckets = shot.get("frame_prop_states")
@@ -618,6 +619,7 @@ def _typed_prop_handoff(script: dict, shots: list) -> "dict | None":
                 event_text = str(row.get("event") or "")
                 _CARRY_OFFSCREEN_MARKERS = ("走出画面", "离开画面", "带离画面", "远去", "携带", "随身")
                 _TRUE_LOSS_MARKERS = ("丢失", "遗失", "掉落", "脱手", "落水", "滑落", "坠入", "沉入", "丢弃", "遗落", "碎")
+                carried_this = False
                 if (state == "lost" and event_text
                         and any(m in event_text for m in _CARRY_OFFSCREEN_MARKERS)
                         and not any(m in event_text for m in _TRUE_LOSS_MARKERS)):
@@ -625,31 +627,56 @@ def _typed_prop_handoff(script: dict, shots: list) -> "dict | None":
                     carried_owner = (
                         holder.strip() if isinstance(holder, str) and holder.strip() else prev_own
                     )
+                    if not carried_owner:
+                        layouts = shot.get("frame_layouts")
+                        if isinstance(layouts, dict):
+                            frame_rows = (
+                                layouts.get("kfs")[int(frame[2:])]
+                                if frame.startswith("kf") and isinstance(layouts.get("kfs"), list)
+                                and int(frame[2:]) < len(layouts.get("kfs"))
+                                else layouts.get(frame)
+                            )
+                            if isinstance(frame_rows, list):
+                                names = [
+                                    str(r.get("name") or "").strip()
+                                    for r in frame_rows
+                                    if isinstance(r, dict) and str(r.get("name") or "").strip()
+                                ]
+                                matched = [n for n in names if n in event_text]
+                                if len(matched) == 1:
+                                    carried_owner = matched[0]
+                                elif len(names) == 1:
+                                    carried_owner = names[0]
                     if carried_owner:
                         state, owner = "held", carried_owner
+                        carried_this = True
                 leaf = f"kfs[{frame[2:]}]" if frame.startswith("kf") else frame
                 observation = (state, owner, prop_recovery_event(row.get("event")))
                 item = {"prop": prop, "owner": owner, "shot": shot.get("index", pos + 1),
                         "frame": frame, "source": f"frame_prop_states.{leaf}[{index}]"}
                 if prop not in current or (observation[2] and current[prop][0][:2] == observation[:2]):
-                    current[prop] = (observation, item)
+                    current[prop] = (observation, item, carried_this)
                 elif current[prop][0][:2] != observation[:2]:
                     # Conflicting simultaneous ownership must never become a
                     # transfer or a fabricated winner based on array order.
-                    current[prop] = (("", "", False), {**item, "owner": ""})
-            for prop, ((state, owner, has_event), item) in current.items():
+                    current[prop] = (("", "", False), {**item, "owner": ""}, False)
+            for prop, ((state, owner, has_event), item, carried_this) in current.items():
                 previous_state, previous_owner, _, _ = last.get(prop, ("", "", -1, {}))
                 if previous_state == "lost" and state != "lost" and not has_event:
                     continue
                 if previous_state == state == "held" and previous_owner and owner and previous_owner != owner:
                     transfers.append({"prop": prop, "from": previous_owner, "to": owner,
                                       **{k: item[k] for k in ("shot", "frame", "source")}})
+                if carried_this:
+                    carried_offscreen.add(prop)
+                else:
+                    carried_offscreen.discard(prop)
                 last[prop] = (state, owner, pos, item)
     if not ledger_present:
         return None
     tail = _tail_chain(shots, end=max(present, default=-1)) & present
-    owners = [item for state, owner, pos, item in last.values()
-              if state == "held" and owner and pos in tail]
+    owners = [item for prop, (state, owner, pos, item) in last.items()
+              if state == "held" and owner and (pos in tail or prop in carried_offscreen)]
     return {
         "lost": sorted(prop for prop, row in last.items() if row[0] == "lost"),
         "owners": sorted(owners, key=lambda item: item["prop"]),

@@ -163,6 +163,29 @@ def _strip_lost_segments(segments: list, lost: set) -> list:
     return [s for s in segments if not any(t in s for t in lost)]
 
 
+def _strip_dynamic_segments(segments: list, dyn_segs: list[str]) -> list:
+    """闪回/跨时代镜头剥离当前时代 dynamic_features 分句."""
+    if not dyn_segs:
+        return segments
+    return [s for s in segments if not any(d in s or s in d for d in dyn_segs)]
+
+
+def _strip_inline_dynamic_text(text: str, dyn_segs: list[str]) -> str:
+    """从闪回镜头正文中剥离照抄的当前时代 dynamic_features 短语，并清理空括号/多余标点."""
+    if not text or not dyn_segs:
+        return text
+    out = text
+    for seg in sorted(dyn_segs, key=len, reverse=True):
+        if seg in out:
+            out = out.replace(seg, "")
+    out = re.sub(r"[，,、；;]{2,}", "，", out)
+    out = re.sub(r"([（(])[，,、；;\s]+", r"\1", out)
+    out = re.sub(r"[，,、；;\s]+([）)])", r"\1", out)
+    out = re.sub(r"[（(]\s*[）)]", "", out)
+    out = re.sub(r"([：:])[，,、；;\s]+", r"\1 ", out)
+    return out.strip()
+
+
 class RoleAnchorConstraint(Constraint):
     """Add `[name: feature]` to prompt and replace generic subjects."""
 
@@ -171,11 +194,7 @@ class RoleAnchorConstraint(Constraint):
     fields = ("prompt",)
 
     @staticmethod
-    def _anchor_map(ctx) -> dict[str, str]:
-        # 角色库有两种投喂形态：修复/提交流程传的是 `CharacterBank` 实例（有
-        # get_all_identifiers/get_character），离线单测与旧调用点传 dict。
-        # 旧实现只做 `dict(...)`，于是真实提交点在确定性同步阶段抛
-        # `TypeError: 'CharacterBank' object is not iterable`（第 1 章实跑命中）。
+    def _load_bank_dict(ctx) -> dict[str, object]:
         _raw = ctx.characters_bank
         if hasattr(_raw, "get_all_identifiers") and hasattr(_raw, "get_character"):
             _ids = _raw.get_all_identifiers() or []
@@ -190,7 +209,15 @@ class RoleAnchorConstraint(Constraint):
             name = str(character.get("identifier") or character.get("name") or "").strip()
             if name:
                 bank[name] = character
+        return bank
 
+    @staticmethod
+    def _anchor_map(ctx) -> dict[str, str]:
+        # 角色库有两种投喂形态：修复/提交流程传的是 `CharacterBank` 实例（有
+        # get_all_identifiers/get_character），离线单测与旧调用点传 dict。
+        # 旧实现只做 `dict(...)`，于是真实提交点在确定性同步阶段抛
+        # `TypeError: 'CharacterBank' object is not iterable`（第 1 章实跑命中）。
+        bank = RoleAnchorConstraint._load_bank_dict(ctx)
         all_known_names = {str(n).strip() for n in bank.keys() if str(n).strip()}
         anchors: dict[str, str] = {}
         for name, character in bank.items():
@@ -213,6 +240,28 @@ class RoleAnchorConstraint(Constraint):
                 # Identity descriptions must retain complete source phrases.
                 anchors[str(name)] = features
         return anchors
+
+    @staticmethod
+    def _dynamic_features_map(ctx, static_anchors: dict[str, str]) -> dict[str, list[str]]:
+        bank = RoleAnchorConstraint._load_bank_dict(ctx)
+        dyn_map: dict[str, list[str]] = {}
+        for name, character in bank.items():
+            raw_dyn = (
+                character.get("dynamic_features")
+                if isinstance(character, dict)
+                else getattr(character, "dynamic_features", None)
+            )
+            dyn_text = str(raw_dyn or "").strip()
+            if not dyn_text:
+                continue
+            static_segs = set(_feature_segments(static_anchors.get(str(name), "")))
+            segs = [
+                s for s in _feature_segments(dyn_text)
+                if len(s) >= 2 and s not in static_segs
+            ]
+            if segs:
+                dyn_map[str(name)] = segs
+        return dyn_map
 
     @staticmethod
     def _is_flashback_shot(shot: dict) -> bool:
@@ -272,6 +321,7 @@ class RoleAnchorConstraint(Constraint):
         anchors = self._anchor_map(ctx)
         if not anchors:
             return repairs
+        dyn_map = self._dynamic_features_map(ctx, anchors)
 
         names = sorted(anchors, key=len, reverse=True)
         #: 前镜文本累计（丢失事件时间线）；hook 是预告位，不参与丢失累积/剥离。
@@ -315,7 +365,11 @@ class RoleAnchorConstraint(Constraint):
             # 模型生成后续镜头时整段抄进 `[角色名: ...]`，而正文已写「披头散发」
             # ——同镜两套造型（第 1 章镜 11/13 的步摇残留）。清洗只删**饰物/发式**
             # 分句，脸型肤色与衣着保留。
+            is_flashback = self._is_flashback_shot(shot)
+            dyn_segs = dyn_map.get(name, []) if is_flashback else []
             segments = _feature_segments(base_features)
+            if is_flashback and dyn_segs:
+                segments = _strip_dynamic_segments(segments, dyn_segs)
             if _declares_loose_hair(shot, name):
                 segments = _strip_hair_ornaments(segments)
             lost = set() if is_hook else _lost_terms(
@@ -346,6 +400,8 @@ class RoleAnchorConstraint(Constraint):
                 # 重复块 ⇒ 身份描述已存在，不再前置。
                 if _adds_duplicate_block(prompt, candidate):
                     candidate = prompt
+            if is_flashback and dyn_segs:
+                candidate = _strip_inline_dynamic_text(candidate, dyn_segs)
             if candidate != prompt:
                 shot["prompt"] = candidate
                 repairs.append(

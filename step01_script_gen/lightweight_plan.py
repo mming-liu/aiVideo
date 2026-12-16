@@ -141,7 +141,7 @@ LIGHTWEIGHT_SCHEMA = {
             "fatal_victims": {"type": "array", "items": {"type": "string"}},
         },
         "required": ["characters", "emotional_arc", "climax", "end_hook", "omittable",
-                     "events", "facts"],
+                     "events", "facts", "fatal_victims"],
         "additionalProperties": False,
     },
 }
@@ -194,7 +194,7 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
      `carrier`（`voice` 对应有原话的节拍，`visual` 对应可拍动作）。只有多个既有节拍确实
      共同证明才填 `carriers`，每条事实都须有承载；`carrier="voice"` 的事实总数控制在 ≤ 8 条。
 4. `climax`、`end_hook`、`emotional_arc`、`characters`（出场角色，未具名角色同样带限定词、不用裸泛指代称）、`omittable`（可省略的内容）。
-5. `fatal_victims`（可选）：仅填本章原文中**确定死亡**的角色规范名列表（如溺毙/被杀/身亡）；装死、昏迷、获救、梦境或未遂者严禁填入。
+5. `fatal_victims`：仅填本章原文中**确定死亡**的角色规范名列表（如溺毙/被杀/身亡）；装死、昏迷、获救、梦境或未遂者严禁填入；无确定死亡角色时返回空数组 `[]`。
 
 ## 总时长（硬约束，代码会逐句估时核算）
 正片 {band_min:g}–{band_max:g} 秒。**硬门**：单条声音必须能在 {cap:g} 秒内说完、

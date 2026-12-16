@@ -106,6 +106,7 @@
 - frame_coverage、frame_assets、frame_prop_states 各写 ff/lf/kfs，kfs 与 keyframes 同序等长。仅有据才填覆盖、资产及道具状态；未知取景写 unknown 且不填 space_id，确无才写空数组。先在帧描述和动作里交代实际移动、离场及关键道具终态；仅当原文与帧状态能核实端点和时间窗时才写 spatial_transitions。无需为每镜填写转移表；未核实的事件或道具终态不补猜。
 - frame_prop_states 引用的每个道具须在根级 props 登记。同名不同件使用不同的稳定 id；frame_layouts 内的 props 保留展示名称。
 - hook 是独立 index: 0，只用自身原有字段与基础 frame_layouts，不写上述五个正片空间字段，不进入承接链；任何正片镜不得用 prev_shot: 0。
+- **闪回/跨时代镜头服装独立**：当镜头为闪回、回忆、倒叙或跨时代画面时，严禁照抄角色当前时代的 dynamic_features（常服/发式/随身装备），只保留面部/体型等静态特征，服装与发式必须按该回忆时代另行描写。
 
 ```json
 {{

@@ -132,3 +132,91 @@ def test_wp7_revision_invalidates_on_identity_or_death_changes_but_not_diag_note
     diff_death = copy.deepcopy(base)
     diff_death["fatal_victims"] = ["角色甲"]
     assert compute_script_revision(diff_death) != rev_base
+
+
+def test_lightweight_schema_strict_required_matches_properties():
+    from step01_script_gen.lightweight_plan import LIGHTWEIGHT_SCHEMA
+
+    schema = LIGHTWEIGHT_SCHEMA["schema"]
+    assert LIGHTWEIGHT_SCHEMA.get("strict") is True
+    assert set(schema["properties"].keys()) == set(schema["required"])
+    assert "fatal_victims" in schema["required"]
+
+
+def test_role_anchor_strips_dynamic_features_on_flashback_shot():
+    from step01_script_gen.constraints.context import ConstraintContext
+    from step01_script_gen.constraints.role_anchor import RoleAnchorConstraint
+
+    script = {
+        "characters": [
+            {
+                "identifier": "角色甲",
+                "static_features": "剑眉星目，轮廓分明",
+                "dynamic_features": "破旧短褐，草绳系腰，破草鞋",
+            }
+        ],
+        "shots": [
+            {
+                "index": 1,
+                "scene": "现代操场（闪回）",
+                "context_bridge": "闪回回忆片段",
+                "main_subject": "角色甲",
+                "prompt": "[角色甲: 剑眉星目，轮廓分明，破旧短褐，草绳系腰] 角色甲（破旧短褐，破草鞋）身穿现代制服站在操场中央",
+                "frame_layouts": {"ff": [{"name": "角色甲", "on_screen": True}], "kfs": [], "lf": []},
+            }
+        ],
+    }
+    ctx = ConstraintContext(script=script, characters_bank={})
+    RoleAnchorConstraint().apply(ctx)
+    prompt = script["shots"][0]["prompt"]
+    assert "破旧短褐" not in prompt
+    assert "草绳系腰" not in prompt
+    assert "破草鞋" not in prompt
+    assert "剑眉星目" in prompt
+    assert "身穿现代制服" in prompt
+
+
+def test_typed_prop_handoff_preserves_offscreen_carried_prop_across_scene_reset():
+    from step01_script_gen.chapter_handoff import _typed_prop_handoff
+
+    script = {
+        "spatial_contract": {"version": 1, "spaces": [{"id": "s1", "name": "客栈", "kind": "room"}]},
+        "props": [{"id": "p_bag", "name": "布袋"}],
+        "shots": [
+            {
+                "index": 1,
+                "scene": "客栈门口",
+                "frame_layouts": {
+                    "ff": [{"name": "过客乙", "on_screen": True}],
+                    "kfs": [],
+                    "lf": [{"name": "过客乙", "on_screen": False}],
+                },
+                "frame_prop_states": {
+                    "ff": [{"id": "p_bag", "state": "held", "holder": "过客乙"}],
+                    "kfs": [],
+                    "lf": [{"id": "p_bag", "state": "lost", "event": "随过客乙走出画面"}],
+                },
+            },
+            {
+                "index": 2,
+                "scene": "客栈内堂",
+                "spatial_continuity": "reset",
+                "frame_layouts": {
+                    "ff": [{"name": "掌柜丙", "on_screen": True}],
+                    "kfs": [],
+                    "lf": [{"name": "掌柜丙", "on_screen": True}],
+                },
+                "frame_prop_states": {
+                    "ff": [{"id": "p_book", "state": "held", "holder": "掌柜丙"}],
+                    "kfs": [],
+                    "lf": [{"id": "p_book", "state": "held", "holder": "掌柜丙"}],
+                },
+            },
+        ],
+    }
+    res = _typed_prop_handoff(script, script["shots"])
+    assert res is not None
+    assert res["lost"] == []
+    owners = {row["prop"]: row["owner"] for row in res["owners"]}
+    assert owners["p_bag"] == "过客乙"
+    assert owners["p_book"] == "掌柜丙"
