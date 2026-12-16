@@ -1177,3 +1177,20 @@ def test_multi_quote_evidence_requires_all_quotes_covered_by_voice_carriers():
     ]
     probs_covered = lw.answer_problems(ans)
     assert not any(p["code"] == "lightweight_fact_voice_uncovered" for p in probs_covered)
+
+    # Narrative sentence before single quote (without outer quotes) must NOT trigger multi-quote uncovered
+    ans_single = _answer()
+    ans_single["events"][0]["beats"][2].update(
+        voice_kind="dialogue",
+        speaker="冯检校",
+        voice_text="那就让她去死吧！",
+    )
+    ans_single["facts"][0] = {
+        "claim": "冯检校下令处死知情人",
+        "evidence": "张十三思忖片刻后缓缓点头。冯检校淡淡地道：“那就让她去死吧！”",
+        "event": 1,
+        "beat": 3,
+        "carrier": "voice",
+    }
+    probs_single = lw.answer_problems(ans_single)
+    assert not any(p["code"] == "lightweight_fact_voice_uncovered" for p in probs_single)

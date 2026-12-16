@@ -447,10 +447,12 @@ def answer_problems(
             if len(_sn) >= 3 and _sn not in _idents:
                 _idents.append(_sn)
         _typo_candidates: list[tuple[str, str]] = []
-        for _ch in (answer.get("characters") or []):
-            _cn = _s(_ch)
-            if _cn:
-                _typo_candidates.append(("characters", _cn))
+        _raw_chars = answer.get("characters")
+        if isinstance(_raw_chars, list):
+            for _ch in _raw_chars:
+                _cn = _s(_ch)
+                if _cn:
+                    _typo_candidates.append(("characters", _cn))
         for _ei, _ev in enumerate(_events, 1):
             if not isinstance(_ev, dict):
                 continue
@@ -482,16 +484,19 @@ def _extract_evidence_quotes(evid: str) -> list[str]:
     """从 evidence 中提取成对引号内的独立引文（含剥除外层引号后的句首引文）."""
     import re
     s = str(evid or "").strip()
+    stripped_outer = False
     if len(s) >= 2 and ((s[0] == "“" and s[-1] == "”") or (s[0] == '"' and s[-1] == '"')):
         inner = s[1:-1].strip()
         if any(q in inner for q in ("“", "”", '"')):
             s = inner
+            stripped_outer = True
     quotes: list[str] = []
-    lead_m = re.match(r"^\s*([^“”\"]+?[。！？…])", s)
-    if lead_m:
-        lead = lead_m.group(1).strip()
-        if len(lead) >= 4 and not re.search(r"(?:道|说|问|答|叫|喊|喝|笑|叹|嘱|咐)[:：]$", lead):
-            quotes.append(lead)
+    if stripped_outer:
+        lead_m = re.match(r"^\s*([^“”\"]+?[。！？…])", s)
+        if lead_m:
+            lead = lead_m.group(1).strip()
+            if len(lead) >= 4 and not re.search(r"(?:道|说|问|答|叫|喊|喝|笑|叹|嘱|咐)[:：]$", lead):
+                quotes.append(lead)
     for m in re.finditer(r"“([^”]+)”|\"([^\"]+)\"", s):
         q = (m.group(1) if m.group(1) is not None else m.group(2) or "").strip()
         if len(q) >= 4 and q not in quotes:
