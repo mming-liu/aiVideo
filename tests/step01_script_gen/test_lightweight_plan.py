@@ -1194,3 +1194,24 @@ def test_multi_quote_evidence_requires_all_quotes_covered_by_voice_carriers():
     }
     probs_single = lw.answer_problems(ans_single)
     assert not any(p["code"] == "lightweight_fact_voice_uncovered" for p in probs_single)
+
+
+def test_backfill_fact_targets_from_carriers_and_explicit_target_error():
+    ans = _answer()
+    f0 = ans["facts"][0]
+    ev_idx, bt_idx = f0.pop("event"), f0.pop("beat")
+    f0["carriers"] = [{"event": ev_idx, "beat": bt_idx}]
+    lw._backfill_fact_targets_from_carriers(ans)
+    assert f0["event"] == ev_idx and f0["beat"] == bt_idx
+    assert lw.answer_problems(ans) == []
+
+    bad = _answer()
+    bad["facts"][0].pop("event")
+    bad["facts"][0].pop("beat")
+    bad["facts"][0]["event_index"] = 1
+    bad["facts"][0]["beat_index"] = 1
+    probs = lw.answer_problems(bad)
+    target_probs = [p for p in probs if p["code"] == "lightweight_fact_target_invalid"]
+    assert len(target_probs) == 1
+    assert "收到字段=" in target_probs[0]["reason"]
+    assert "event" in target_probs[0]["reason"] and "beat" in target_probs[0]["reason"]

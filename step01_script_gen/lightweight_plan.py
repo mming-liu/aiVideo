@@ -243,6 +243,26 @@ def _voice_tail_char(text) -> str:
     return tail[-1] if tail else ""
 
 
+def _backfill_fact_targets_from_carriers(data: dict) -> None:
+    """当 fact 缺少顶层 event/beat 但 carriers[0] 含合法整数 event/beat 时无歧义补齐."""
+    if not isinstance(data, dict):
+        return
+    facts = data.get("facts")
+    if not isinstance(facts, list):
+        return
+    for fact in facts:
+        if not isinstance(fact, dict):
+            continue
+        if fact.get("event") is None and fact.get("beat") is None:
+            cars = fact.get("carriers")
+            if isinstance(cars, list) and cars and isinstance(cars[0], dict):
+                ce, cb = cars[0].get("event"), cars[0].get("beat")
+                if (not isinstance(ce, bool) and not isinstance(cb, bool)
+                        and isinstance(ce, int) and isinstance(cb, int)):
+                    fact["event"] = ce
+                    fact["beat"] = cb
+
+
 def answer_problems(
     answer,
     *,
@@ -341,8 +361,15 @@ def answer_problems(
         if (isinstance(_e, bool) or isinstance(_b, bool) or not isinstance(_e, int)
                 or not isinstance(_b, int) or not 1 <= _e <= len(_beats_per_event)
                 or not 1 <= _b <= len(_beats_per_event[_e - 1])):
-            _p.append(_rec("lightweight_fact_target_invalid", _fp + ".beat",
-                           "事实 %d 指向的事件/节拍不存在（event=%r beat=%r）" % (_fi, _e, _b)))
+            _got_keys = sorted(str(k) for k in _f.keys())
+            _p.append(_rec(
+                "lightweight_fact_target_invalid",
+                _fp + ".beat",
+                "事实 %d 缺少或越界顶层整数键 event / beat（从 1 起；当前 event=%r beat=%r，"
+                "收到字段=%s；共 %d 个事件）——每条 fact 必须显式给出顶层整数 \"event\" 与 \"beat\""
+                "（即使已填 carriers 也须同时给顶层 event/beat）"
+                % (_fi, _e, _b, _got_keys, len(_beats_per_event)),
+            ))
             continue
         _car = _s(_f.get("carrier"))
         if _car not in ("visual", "voice"):
@@ -1428,6 +1455,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             if not isinstance(_data, dict):
                 _last_problems = [_rec("response_not_json", "", "回答不是可解析的 JSON 对象")]
             else:
+                _backfill_fact_targets_from_carriers(_data)
                 _plan, _last_problems = build_plan(
                     _data, novel_text,
                     known_characters=_canonical_chars,
