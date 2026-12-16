@@ -111,3 +111,76 @@ def test_wp5_round_stop_classification_and_group_deferral_continues_to_other_tar
     assert out["shots"][1]["prompt"] == "fixed_2"
     stops = [d for d in diag if d.get("kind") == "round_stop_classification"]
     assert stops and stops[0]["stop_reason"] == "no_patch_returned"
+
+
+def test_wp2_p01_skips_narrator_and_unfeatured_hallucinated_names(tmp_path):
+    bank = CharacterBank(str(tmp_path / "bank.json"))
+    bank.register_character("甲", "剑眉星目", "玄色劲装", 1)
+
+    script = {
+        "characters": [
+            {"identifier": "甲", "static_features": "剑眉星目", "dynamic_features": "玄色劲装"},
+        ],
+        "shots": [
+            {
+                "index": 1,
+                "frame_layouts": {
+                    "ff": [
+                        {"name": "甲", "presence": "present", "on_screen": True},
+                        {"name": "幻觉错字乙", "presence": "present", "on_screen": True},
+                    ],
+                    "lf": [],
+                },
+                "speech": {
+                    "windows": [
+                        {"speaker": "旁白", "text": "夜色渐深。", "start": 0.0, "end": 2.0},
+                        {"speaker": "narrator", "text": "风起。", "start": 2.0, "end": 3.0},
+                    ]
+                },
+            }
+        ],
+    }
+    synced, diff = reconcile_candidate_characters_with_bank(script, [], bank, chapter_num=1)
+    idents = {c["identifier"] for c in synced}
+    assert "旁白" not in idents and not bank.has_character("旁白")
+    assert "narrator" not in idents and not bank.has_character("narrator")
+    assert "幻觉错字乙" not in idents and not bank.has_character("幻觉错字乙")
+    assert diff["unregistered_missing"] == ["幻觉错字乙"]
+
+
+def test_wp5_p11_unauthorized_field_rejected_still_defers_picked_group(monkeypatch):
+    script = {"shots": [_shot(1), _shot(2)]}
+    calls = []
+
+    def collect(s, *_):
+        issues = []
+        if s["shots"][0].get("prompt") != "fixed_1":
+            issues.append(Issue("a", "hard", "defect 1", shot_id=1, field_path="prompt").to_dict())
+        if s["shots"][1].get("prompt") != "fixed_2":
+            issues.append(Issue("a", "hard", "defect 2", shot_id=2, field_path="prompt").to_dict())
+        return {"issues": issues, "shots": {}}
+
+    def generate(req):
+        calls.append(req.user_prompt)
+        if len(calls) == 1:
+            # Unauthorized updates field triggers rejected_by_validation with applied_tids=[]
+            return SimpleNamespace(
+                success=True,
+                text=json.dumps({"shot_replacements": [{"shot_id": "1", "updates": {"narration_segment": "篡改台词"}}]}, ensure_ascii=False),
+                usage={},
+            )
+        fixed_2 = dict(script["shots"][1], prompt="fixed_2")
+        return SimpleNamespace(
+            success=True,
+            text=json.dumps({"shot_replacements": [{"shot_id": "2", "shot": fixed_2}]}, ensure_ascii=False),
+            usage={},
+        )
+
+    monkeypatch.setattr(rr._msc, "_collect_repair_warnings", collect)
+    monkeypatch.setattr(rr._mrt, "create_service", lambda *_: SimpleNamespace(generate=generate))
+    monkeypatch.setattr(rr._mrc, "_REPAIR_MAX_SHOTS_PER_ROUND", 1)
+
+    diag = []
+    out = rr._repair_shot_warnings(script, "", max_rounds=2, repair_diag=diag)
+    assert len(calls) == 2
+    assert out["shots"][1]["prompt"] == "fixed_2"

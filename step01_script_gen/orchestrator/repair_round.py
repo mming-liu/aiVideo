@@ -697,6 +697,7 @@ def _repair_shot_warnings(
             remaining_untried = (pool.keys() - excluded_all) - set(picked)
             if remaining_untried and rnd < rounds:
                 defer.update(picked)
+                retry["terminal"] = False
                 _mrt._logger.info(
                     f"[REPAIR R{rnd}/{rounds}] 本组返回空补丁，暂缓 {sorted(picked)} 并继续处理其余 {len(remaining_untried)} 个目标"
                 )
@@ -747,6 +748,21 @@ def _repair_shot_warnings(
                         failures[tid] = signatures[tid]
                 if retry["correction_granted"]:
                     continue
+            if repair_diag is not None:
+                repair_diag.append({
+                    "repair_round": rnd,
+                    "kind": "round_stop_classification",
+                    "stop_reason": "unauthorized_field_rejected",
+                    "targets": sorted(picked),
+                })
+            remaining_untried = (pool.keys() - excluded_all) - set(picked)
+            if remaining_untried and rnd < rounds:
+                defer.update(picked)
+                retry["terminal"] = False
+                _mrt._logger.info(
+                    f"[REPAIR R{rnd}/{rounds}] 本组补丁被校验拒收，暂缓 {sorted(picked)} 并继续处理其余 {len(remaining_untried)} 个目标"
+                )
+                continue
             break
 
         # 确定哪些目标实际发生了替换写入
@@ -901,6 +917,7 @@ def _repair_shot_warnings(
 
         if not decision["accepted"]:
             all_bad = sorted(set(decision.get("rejected_targets") or applied_tids))
+            failed_group = sorted(set(all_bad) | set(picked))
             if not raw_replacements:
                 stop_reason = "no_patch_returned"
             elif unchanged_tids and len(unchanged_tids) == len(picked):
@@ -913,22 +930,23 @@ def _repair_shot_warnings(
                 stop_reason = str(decision.get("reason") or "no_progress")
             _mrt._logger.warn(
                 f"[REPAIR R{rnd}/{rounds}] 本轮无可提交镜头（reason={stop_reason}，"
-                f"targets={all_bad}），保留基线"
+                f"targets={failed_group}），保留基线"
             )
             if repair_diag is not None:
                 repair_diag.append({
                     "repair_round": rnd,
                     "kind": "round_stop_classification",
                     "stop_reason": stop_reason,
-                    "targets": all_bad,
+                    "targets": failed_group,
                 })
             if retry.get("correction_granted"):
                 continue
-            remaining_untried = (pool.keys() - excluded_all) - set(all_bad) - set(picked)
+            remaining_untried = (pool.keys() - excluded_all) - set(failed_group)
             if remaining_untried and rnd < rounds:
-                defer.update(all_bad)
+                defer.update(failed_group)
+                retry["terminal"] = False
                 _mrt._logger.info(
-                    f"[REPAIR R{rnd}/{rounds}] 暂缓失败组 {all_bad}，继续处理其余 {len(remaining_untried)} 个可修目标"
+                    f"[REPAIR R{rnd}/{rounds}] 暂缓失败组 {failed_group}，继续处理其余 {len(remaining_untried)} 个可修目标"
                 )
                 continue
             break

@@ -403,18 +403,33 @@ def commit_candidate_character_bank(
     return ok
 
 
+_NON_CHARACTER_SPEAKER_LABELS = frozenset({
+    "旁白", "画外音", "内心旁白", "内心独白", "独白", "解说", "系统",
+})
+
+
+def _is_non_character_speaker(name: str) -> bool:
+    from shared.dialogue import is_narrator_identity
+
+    s = str(name or "").strip()
+    return not s or is_narrator_identity(s) or s in _NON_CHARACTER_SPEAKER_LABELS
+
+
 def _collect_script_used_character_names(script: dict) -> list[str]:
-    """按出现顺序收集剧本中实际出镜/主语/发声的角色名（去重保序）."""
+    """按出现顺序收集剧本中实际出镜/主语/发声的角色名（过滤非角色声源，去重保序）."""
     if not isinstance(script, dict):
         return []
     ordered: list[str] = []
     seen: set[str] = set()
 
-    def _add(val: object) -> None:
+    def _add(val: object, *, speaker: bool = False) -> None:
         s = str(val or "").strip()
-        if s and s not in seen:
-            seen.add(s)
-            ordered.append(s)
+        if not s or s in seen:
+            return
+        if speaker and _is_non_character_speaker(s):
+            return
+        seen.add(s)
+        ordered.append(s)
 
     units = [s for s in (script.get("shots") or []) if isinstance(s, dict)]
     if isinstance(script.get("hook"), dict):
@@ -434,7 +449,7 @@ def _collect_script_used_character_names(script: dict) -> list[str]:
         if isinstance(speech, dict):
             for w in speech.get("windows") or []:
                 if isinstance(w, dict):
-                    _add(w.get("speaker"))
+                    _add(w.get("speaker"), speaker=True)
     return ordered
 
 
@@ -450,11 +465,14 @@ def reconcile_candidate_characters_with_bank(
     """WP2：统一实体登记与名册对齐（协调 预提取/候选名册/角色库/镜头布局 三方差异）.
 
     - 剧本实际出镜/发声但预提取遗漏的已知库角色：自动补入名册；
-    - 剧本实际出镜/发声且未入库的新主体：受控补录到候选角色库（保留 baseline_bank 的 is_new 语义）；
+    - 剧本实际出镜/发声且在原始候选名册中有非空外貌特征的新主体：受控补录至候选库；
+    - 无库记录且无外貌特征的幻觉/错字裸名：禁止写库，记入 `unregistered_missing` 留待门禁阻断；
     - 返回 `(对齐后的 script['characters'], roster_diff 诊断摘要)`。
     """
     if not isinstance(script, dict) or character_bank is None:
-        return list(extracted_chars or []), {"added_from_script": [], "resolved_aliases": []}
+        return list(extracted_chars or []), {
+            "added_from_script": [], "resolved_aliases": [], "unregistered_missing": [],
+        }
 
     raw_by_ident: dict[str, dict] = {}
     for c in (script.get("characters") or []):
@@ -475,8 +493,11 @@ def reconcile_candidate_characters_with_bank(
     used_names = _collect_script_used_character_names(script)
     added_from_script: list[str] = []
     resolved_aliases: list[tuple[str, str]] = []
+    unregistered_missing: list[str] = []
 
     for name in used_names:
+        if _is_non_character_speaker(name):
+            continue
         bchar = character_bank.get_character(name)
         if not isinstance(bchar, dict) and hasattr(character_bank, "resolve_canonical_name"):
             rname = character_bank.resolve_canonical_name(name)
@@ -497,27 +518,34 @@ def reconcile_candidate_characters_with_bank(
                 present_idents.add(canon)
                 added_from_script.append(canon)
         elif name not in present_idents:
-            raw_entry = dict(raw_by_ident.get(name) or {})
-            static_f = str(raw_entry.get("static_features") or "").strip()
-            dyn_f = str(raw_entry.get("dynamic_features") or "").strip()
-            forms = list(raw_entry.get("address_forms") or [])
-            character_bank.register_character(
-                name, static_f, dyn_f, chapter_num, address_forms=forms,
-            )
-            working.append({
-                "identifier": name,
-                "static_features": static_f,
-                "dynamic_features": dyn_f,
-                "address_forms": forms,
-                "is_visible": True,
-                "is_new": True,
-            })
-            present_idents.add(name)
-            added_from_script.append(name)
+            raw_entry = raw_by_ident.get(name)
+            static_f = str((raw_entry or {}).get("static_features") or "").strip()
+            dyn_f = str((raw_entry or {}).get("dynamic_features") or "").strip()
+            if isinstance(raw_entry, dict) and (static_f or dyn_f):
+                forms = list(raw_entry.get("address_forms") or [])
+                character_bank.register_character(
+                    name, static_f, dyn_f, chapter_num, address_forms=forms,
+                )
+                working.append({
+                    "identifier": name,
+                    "static_features": static_f,
+                    "dynamic_features": dyn_f,
+                    "address_forms": forms,
+                    "is_visible": True,
+                    "is_new": True,
+                })
+                present_idents.add(name)
+                added_from_script.append(name)
+            else:
+                unregistered_missing.append(name)
 
     if added_from_script and logger is not None:
         logger.info(
             f"[WP2] 实体名册对齐补录 {len(added_from_script)} 个剧本在场角色：{added_from_script}"
+        )
+    if unregistered_missing and logger is not None:
+        logger.warn(
+            f"[WP2] 发现 {len(unregistered_missing)} 个无库记录且无外貌特征的未登记裸名（禁止写库）：{unregistered_missing}"
         )
 
     synced = sync_script_characters_address_forms(
@@ -526,4 +554,5 @@ def reconcile_candidate_characters_with_bank(
     return synced, {
         "added_from_script": added_from_script,
         "resolved_aliases": resolved_aliases,
+        "unregistered_missing": unregistered_missing,
     }
