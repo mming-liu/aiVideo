@@ -220,3 +220,151 @@ def test_typed_prop_handoff_preserves_offscreen_carried_prop_across_scene_reset(
     owners = {row["prop"]: row["owner"] for row in res["owners"]}
     assert owners["p_bag"] == "过客乙"
     assert owners["p_book"] == "掌柜丙"
+
+
+def test_lightweight_plan_multi_speaker_compound_voice_fact_clause_check():
+    from step01_script_gen.lightweight_plan import answer_problems
+
+    def _make_answer(claim: str, evidence: str, voice_text: str) -> dict:
+        return {
+            "characters": ["角色甲", "角色乙"],
+            "emotional_arc": "起承转合",
+            "climax": "高潮",
+            "end_hook": "悬念",
+            "omittable": "无",
+            "fatal_victims": [],
+            "events": [
+                {
+                    "summary": "密室商议",
+                    "beats": [
+                        {
+                            "purpose": "下令",
+                            "voice_kind": "dialogue",
+                            "speaker": "角色乙",
+                            "voice_text": voice_text,
+                        }
+                    ],
+                }
+            ],
+            "facts": [
+                {
+                    "claim": claim,
+                    "evidence": evidence,
+                    "event": 1,
+                    "beat": 1,
+                    "carrier": "voice",
+                }
+            ],
+        }
+
+    # Multi-speaker compound claim: speaker 1 reminds + speaker 2 orders, but voice_text only has speaker 2's reply
+    bad = _make_answer(
+        "角色甲提醒还有一人知道全部真相，角色乙当即下令让她去死。",
+        "那就让她去死吧！",
+        "那就让她去死吧！",
+    )
+    probs_bad = answer_problems(
+        bad,
+        known_characters=["角色甲", "角色乙"],
+        character_address_forms={"角色乙": [{"term": "乙大人", "by": "角色甲", "context": "尊称"}]},
+    )
+    assert any(p.get("code") == "lightweight_fact_voice_uncovered" for p in probs_bad)
+
+    # Single-speaker multi-clause claim MUST NOT be falsely flagged
+    single_speaker = _make_answer(
+        "角色甲思忖片刻后缓缓点头，随即转身下令让她去死。",
+        "那就让她去死吧！",
+        "那就让她去死吧！",
+    )
+    probs_single = answer_problems(
+        single_speaker,
+        known_characters=["角色甲", "角色乙"],
+    )
+    assert not any(p.get("code") == "lightweight_fact_voice_uncovered" for p in probs_single)
+
+
+def test_revealed_from_self_referential_fallback_upgrades_via_address_forms(tmp_path):
+    from shared.character_bank import CharacterBank
+    from step01_script_gen.character_identity import apply_extracted_characters_to_bank
+
+    bank = CharacterBank(str(tmp_path / "bank.json"))
+    bank.register_character("临时甲", "剑眉星目", "短褐草鞋", 2)
+    chars = [
+        {
+            "identifier": "临时甲",
+            "revealed_from": "临时甲",
+            "static_features": "剑眉星目",
+            "dynamic_features": "短褐草鞋",
+            "address_forms": [
+                {"term": "真名乙", "by": "", "context": "旁白揭示其真名"},
+                {"term": "叫花子", "by": "", "context": "旁白称呼"},
+            ],
+            "is_new": False,
+        }
+    ]
+    apply_extracted_characters_to_bank(chars, bank, 3)
+    assert bank.get_all_identifiers() == ["真名乙"]
+    assert chars[0]["identifier"] == "真名乙"
+    assert bank.resolve_canonical_name("临时甲") == "真名乙"
+
+
+def test_same_batch_strong_evidence_merge_and_negative_boundaries(tmp_path):
+    from shared.character_bank import CharacterBank
+    from step01_script_gen.character_identity import apply_extracted_characters_to_bank
+
+    bank = CharacterBank(str(tmp_path / "bank.json"))
+    bank.register_character("周明", "清瘦方脸，眉目温润", "素色长衫", 1)
+    bank.register_character("韩立", "圆脸微胖，神态和气", "锦缎员外袍", 1)
+    chars = [
+        {
+            "identifier": "周明",
+            "gender": "male",
+            "age_range": "young",
+            "static_features": "清瘦方脸，眉目温润",
+            "dynamic_features": "粗布短褐",
+            "address_forms": [
+                {"term": "公子", "by": "侍女", "context": "侍女对周子安的称呼，实指周明"},
+            ],
+            "is_new": False,
+        },
+        {
+            # Should merge into 周明 (same surname 周, same gender/age/static, context mentions 周子安)
+            "identifier": "周子安",
+            "gender": "male",
+            "age_range": "young",
+            "static_features": "清瘦方脸，眉目温润",
+            "dynamic_features": "粗布短褐",
+            "address_forms": [],
+            "is_new": True,
+        },
+        {
+            # Different surname lookalike (替身) -> MUST NOT merge into 周明
+            "identifier": "林清",
+            "gender": "male",
+            "age_range": "young",
+            "static_features": "清瘦方脸，眉目温润",
+            "dynamic_features": "粗布短褐",
+            "address_forms": [{"term": "大人", "by": "随从", "context": "敬称"}],
+            "is_new": True,
+        },
+        {
+            # Different character sharing honorific 大人 -> MUST NOT merge
+            "identifier": "韩立",
+            "gender": "male",
+            "age_range": "middle",
+            "static_features": "圆脸微胖，神态和气",
+            "dynamic_features": "锦缎员外袍",
+            "address_forms": [{"term": "大人", "by": "下属", "context": "敬称"}],
+            "is_new": False,
+        },
+    ]
+    out = apply_extracted_characters_to_bank(
+        chars, bank, 3, prior_dead_characters={"周明"},
+    )
+    idents = [c["identifier"] for c in out]
+    assert "周子安" not in idents
+    assert "林清" in idents
+    assert "周明" in idents
+    assert "韩立" in idents
+    # Dead 周明 must NOT have dynamic_features overwritten
+    assert bank.get_character("周明")["dynamic_features"] == "素色长衫"

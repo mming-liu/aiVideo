@@ -1,6 +1,107 @@
 """Unified character identity resolution, order-independent dedup, and candidate bank commit."""
 from __future__ import annotations
 
+import re
+
+_REVEAL_CONTEXT_MARKERS = ("真名", "本名", "揭晓")
+
+
+def _infer_revealed_new_ident(
+    orig_ident: str,
+    forms: list,
+    character_bank,
+) -> str | None:
+    """当模型把 revealed_from 与 identifier 填成同一旧名时，从 address_forms 找唯一揭晓真名."""
+    candidates: list[str] = []
+    for fm in forms:
+        if not isinstance(fm, dict):
+            continue
+        if str(fm.get("by") or "").strip():
+            continue
+        ctx = str(fm.get("context") or "")
+        if not any(m in ctx for m in _REVEAL_CONTEXT_MARKERS):
+            continue
+        term = str(fm.get("term") or "").strip()
+        if not term or term == orig_ident:
+            continue
+        if character_bank.get_character(term) is not None:
+            continue
+        if term not in candidates:
+            candidates.append(term)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _norm_static(text: object) -> str:
+    return re.sub(r"[\s，,、；;。！!？?]+", "", str(text or ""))
+
+
+def merge_same_batch_alias_entries(
+    chars: list[dict],
+    character_bank,
+) -> list[dict]:
+    """同批提取强证据归并：同姓(2-4字中文名)+性别年龄一致+静态特征完全一致+known.address_forms.context指认."""
+    if not isinstance(chars, list) or character_bank is None:
+        return chars
+    known_entries: list[tuple[str, dict]] = []
+    for c in chars:
+        if not isinstance(c, dict):
+            continue
+        ident = str(c.get("identifier") or c.get("name") or "").strip()
+        if not ident:
+            continue
+        if character_bank.get_character(ident) is not None:
+            known_entries.append((ident, c))
+    if not known_entries:
+        return chars
+
+    merged_drop: set[int] = set()
+    for idx_b, b in enumerate(chars):
+        if not isinstance(b, dict):
+            continue
+        ident_b = str(b.get("identifier") or b.get("name") or "").strip()
+        if not ident_b or not re.fullmatch(r"[\u4e00-\u9fff]{2,4}", ident_b):
+            continue
+        if character_bank.get_character(ident_b) is not None:
+            continue
+        resolved_b = (
+            character_bank.resolve_canonical_name(ident_b)
+            if hasattr(character_bank, "resolve_canonical_name")
+            else ""
+        )
+        if resolved_b and resolved_b != ident_b and character_bank.get_character(resolved_b) is not None:
+            continue
+        static_b = _norm_static(b.get("static_features"))
+        if not static_b:
+            continue
+        gender_b = str(b.get("gender") or "").strip()
+        age_b = str(b.get("age_range") or "").strip()
+        if not gender_b or not age_b:
+            continue
+
+        for ident_a, a in known_entries:
+            if not re.fullmatch(r"[\u4e00-\u9fff]{2,4}", ident_a):
+                continue
+            if ident_a == ident_b or ident_a[0] != ident_b[0]:
+                continue
+            if str(a.get("gender") or "").strip() != gender_b or str(a.get("age_range") or "").strip() != age_b:
+                continue
+            if _norm_static(a.get("static_features")) != static_b:
+                continue
+            a_forms = list(a.get("address_forms") or [])
+            if not any(isinstance(fm, dict) and ident_b in str(fm.get("context") or "") for fm in a_forms):
+                continue
+            a_forms.append({"term": ident_b, "by": "", "context": "同批强证据归并异称"})
+            for fm in (b.get("address_forms") or []):
+                if isinstance(fm, dict):
+                    a_forms.append(fm)
+            a["address_forms"] = a_forms
+            merged_drop.add(idx_b)
+            break
+
+    if not merged_drop:
+        return chars
+    return [c for i, c in enumerate(chars) if i not in merged_drop]
+
 
 def _resolve_entry_identity(
     c: dict,
@@ -21,19 +122,25 @@ def _resolve_entry_identity(
         if isinstance(rev_char, dict):
             rev_canon = str(rev_char.get("identifier") or revealed_from).strip()
             if rev_canon and rev_canon not in dead_set:
-                upgraded = (
-                    character_bank.upgrade_canonical_identifier(
-                        rev_canon, orig_ident, chapter_num=chapter_num,
+                target_ident = orig_ident
+                if revealed_from == orig_ident:
+                    inferred = _infer_revealed_new_ident(orig_ident, forms, character_bank)
+                    if inferred:
+                        target_ident = inferred
+                if target_ident != rev_canon or revealed_from != orig_ident:
+                    upgraded = (
+                        character_bank.upgrade_canonical_identifier(
+                            rev_canon, target_ident, chapter_num=chapter_num,
+                        )
+                        if hasattr(character_bank, "upgrade_canonical_identifier")
+                        else rev_char
                     )
-                    if hasattr(character_bank, "upgrade_canonical_identifier")
-                    else rev_char
-                )
-                if isinstance(upgraded, dict):
-                    canon = str(upgraded.get("identifier") or orig_ident).strip()
-                    if canon != orig_ident:
-                        c["identifier"] = canon
-                    forms.append({"term": revealed_from, "by": "", "context": "身份揭晓前称谓"})
-                    return canon, upgraded, forms
+                    if isinstance(upgraded, dict):
+                        canon = str(upgraded.get("identifier") or target_ident).strip()
+                        if canon != orig_ident:
+                            c["identifier"] = canon
+                        forms.append({"term": revealed_from, "by": "", "context": "身份揭晓前称谓"})
+                        return canon, upgraded, forms
 
     existing_char = character_bank.get_character(orig_ident)
     if existing_char is not None:
@@ -90,6 +197,7 @@ def apply_extracted_characters_to_bank(
 ) -> list[dict]:
     """将提取结果安全写入候选角色库：先归一规范身份再检查已故保护，避免别名绕过."""
     dead_set = {str(n).strip() for n in (prior_dead_characters or ()) if str(n).strip()}
+    chars = merge_same_batch_alias_entries(chars, character_bank)
     for c in chars:
         if not isinstance(c, dict):
             continue
@@ -223,6 +331,7 @@ def resolve_extracted_characters_for_outline(
     if not isinstance(chars, list) or character_bank is None:
         return chars or []
     dead_set = {str(n).strip() for n in (prior_dead_characters or ()) if str(n).strip()}
+    chars = merge_same_batch_alias_entries(chars, character_bank)
     for c in chars:
         if not isinstance(c, dict):
             continue
