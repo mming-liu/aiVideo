@@ -699,6 +699,20 @@ def test_wp3_window_text_carried_by_fidelity_key_is_clean():
     assert _code_issues(make_script(shot=shot), _WP3_TEXT_CODE) == []
 
 
+def test_wp3_window_text_carried_after_same_direction_sanitize():
+    """原文词经合规替换（杀人→出人命）后，两侧同向归一仍算承载；真实漏词仍报."""
+    plan = make_plan(text="凶手杀人啦")
+    shot = make_shot(segment="甲道：凶手出人命啦", blocks=[],
+                     windows=[make_window(span=(0, 5))])
+    shot["frame_layouts"] = _layout("甲")
+    assert _code_issues(make_script(shot=shot, plan=plan), _WP3_TEXT_CODE) == []
+
+    missing = make_shot(segment="甲道：凶手跑啦", blocks=[],
+                        windows=[make_window(span=(0, 5))])
+    missing["frame_layouts"] = _layout("甲")
+    assert len(_code_issues(make_script(shot=missing, plan=plan), _WP3_TEXT_CODE)) == 1
+
+
 def test_wp3_subtitle_narration_mismatch_is_hard():
     """正例：subtitle 非空且与 narration_segment 不一致 → hard + 两侧目标."""
     shot = make_shot(segment="甲道：桥已修好", blocks=[])

@@ -823,6 +823,91 @@ def _ledger_structure_findings(script, shots, regions):
                                   path + ".region_id", sid=sid, fid=fid, entity=pid)
 
 
+def _explicit_ground_support(shot: dict, fid: str, name: str) -> bool:
+    """条目已显式声明 support={\"kind\": \"ground\"}（不含 id/region_id）."""
+    entries = _seq(_at(shot, "frame_layouts", fid))
+    matching = [row for row in entries if _s(_obj(row).get("name")) == name]
+    if not matching:
+        return False
+    for row in matching:
+        support = _obj(row.get("support"))
+        if support.get("kind") != "ground":
+            return False
+        if any(support.get(key) is not None for key in ("id", "region_id")):
+            return False
+    return True
+
+
+def _ground_rejection_message(shot: dict, fid: str, name: str, registered: dict) -> str:
+    """已填 ground 却仍被拒时，列出本帧命中的已登记空间依据并给精确改法."""
+    entries = _seq(_at(shot, "frame_layouts", fid))
+    matching = [row for row in entries if _s(_obj(row).get("name")) == name]
+    reasons: list[str] = []
+    candidates: list[str] = []
+
+    def _add_space(space_id: str) -> None:
+        if space_id and space_id not in candidates:
+            candidates.append(space_id)
+
+    if len(matching) != 1:
+        reasons.append(f"本帧同名条目重复（{name} 出现 {len(matching)} 条），无法唯一定位")
+    coverage = _obj(_at(shot, "frame_coverage", fid))
+    cov_mode = coverage.get("coverage")
+    cov_space = _s(coverage.get("space_id"))
+    if cov_space:
+        if cov_space in registered:
+            reasons.append(f"frame_coverage.{fid}.space_id 已声明已登记空间「{cov_space}」")
+            _add_space(cov_space)
+        else:
+            reasons.append(f"frame_coverage.{fid}.space_id={cov_space!r} 非空且未登记")
+    if cov_mode not in (None, "unknown"):
+        reasons.append(f"frame_coverage.{fid}.coverage={cov_mode!r} 非空/unknown")
+    assets: list[str] = []
+    for raw in _seq(_at(shot, "frame_assets", fid)):
+        asset = _s(raw)
+        if asset in registered and asset not in assets:
+            assets.append(asset)
+            _add_space(asset)
+    if assets:
+        reasons.append(f"frame_assets.{fid} 已引用已登记空间 {assets}")
+    other_spaces: list[str] = []
+    for row in entries:
+        if not isinstance(row, dict) or _s(row.get("name")) == name:
+            continue
+        sid = _space(row)[0]
+        if sid:
+            if sid not in other_spaces:
+                other_spaces.append(sid)
+            if sid in registered:
+                _add_space(sid)
+    if other_spaces:
+        reasons.append(f"同帧其他角色的 support.id 已引用空间 {other_spaces}")
+    prop_spaces: list[str] = []
+    for row in _seq(_at(shot, "frame_prop_states", fid)):
+        sid = _s(_obj(row).get("space_id"))
+        if sid in registered and sid not in prop_spaces:
+            prop_spaces.append(sid)
+            _add_space(sid)
+    if prop_spaces:
+        reasons.append(f"frame_prop_states.{fid} 已引用已登记空间 {prop_spaces}")
+    if not reasons:
+        reasons.append("本帧存在已登记空间依据，不满足 ground 豁免条件")
+    if len(candidates) == 1:
+        fix = (f'请将本帧 {name} 的 support 改为 {{"id": "{candidates[0]}"}}'
+               "（按需补 region_id；不得编造未登记的 id）")
+    elif candidates:
+        listed = "、".join(f'{{"id": "{cid}"}}' for cid in candidates)
+        fix = (f"请按本帧实际归属将 support 改填已登记空间 id 之一（候选：{listed}，"
+               "按需补 region_id；不得编造未登记的 id），或修正本帧取景/资产/他角色空间字段")
+    else:
+        fix = ("请先修正本帧 frame_coverage / frame_assets / 他角色 support 等空间字段，"
+               '使本帧只对应已登记空间后，再为该角色填 {"id": "<space_id>"}')
+    return (
+        f'{name} 在 {fid} 已显式填 support={{"kind": "ground"}}，'
+        "但本帧存在已登记空间依据，ground 不成立：" + "；".join(reasons) + "。" + fix
+    )
+
+
 def spatial_admission_findings(script: dict) -> list[dict]:
     """Classify for Step01 without changing raw spatial proof/legacy verification."""
     records = spatial_contract_findings(script)
@@ -833,13 +918,25 @@ def spatial_admission_findings(script: dict) -> list[dict]:
     if isinstance(script.get("hook"), dict):
         shots["hook"] = script["hook"]
     regions = _register_spaces(script, [])
-    return [
-        *(_advisory(row) if row["code"] == "spatial_transition_missing" or (
-            row["code"] == "spatial_support_missing"
-            and _local_ground(shots.get(row["shot_id"], {}), row["frame_id"], row["entity_id"], regions)
-        ) else row for row in records),
-        *_ledger_structure_findings(script, shots, regions),
-    ]
+    rows: list[dict] = []
+    for row in records:
+        if row["code"] == "spatial_transition_missing":
+            rows.append(_advisory(row))
+            continue
+        if row["code"] == "spatial_support_missing":
+            shot = shots.get(row["shot_id"], {})
+            if _local_ground(shot, row["frame_id"], row["entity_id"], regions):
+                rows.append(_advisory(row))
+                continue
+            if _explicit_ground_support(shot, row["frame_id"], row["entity_id"]):
+                row = {
+                    **row,
+                    "message": _ground_rejection_message(
+                        shot, row["frame_id"], row["entity_id"], regions
+                    ),
+                }
+        rows.append(row)
+    return [*rows, *_ledger_structure_findings(script, shots, regions)]
 
 
 _SPATIAL_BINDING_CODES = frozenset({

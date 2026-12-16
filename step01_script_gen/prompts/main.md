@@ -35,8 +35,8 @@
   - **按大区域归并 `scene` 不是「把不同场所改名合并」**：同一大区域内的不同具体位置归到同一个 `scene`，同时 `location` 保持具体、互不重合（例：`scene=城西别院` + `location=院前水湾` / `location=别院大门`）。
   - **原文确有多少个互不相通的大区域就写多少个**：`scene`/`location` 都按实际写，不为凑数合并互不相通场所，也不因数量删改剧情。
 - **非核心配角统一命名**：所有非核心配角（无名的家丁/路人/随从等）统一 alias 为「群演」（main_subject 与 frame_layouts.*.name 都用「群演」名）。
-- **威胁源统一写「神秘人」**：main_subject 与 frame_layouts 的 name 字段写「神秘人」（代码层会把「刺客/杀手/黑衣人/蒙面人」折叠为「神秘人」，与 ff_desc 合规形态一致）。
-- **代码层会自动改写**：main_subject + frame_layouts.*.name 命中 alias 表（无名随从→群演、敌对者→神秘人）会被直接替换，ff_desc 不动。
+- **威胁角色逐字对齐名册**：main_subject 与 frame_layouts.*.name 必须逐字对齐顶层 `characters[].identifier`；威胁角色同样使用名册里带限定词的登记称谓（如「水中刺客」），不再强行改写成裸「神秘人」。
+- **代码层只按名册归一**：main_subject + frame_layouts.*.name 命中顶层 characters 别名或威胁泛称、且名册中恰有唯一对应威胁登记名时，会折叠到该 identifier（无名随从不入册时统一为「群演」），ff_desc 不动；名册无对应威胁登记名时不得自造名字。
 
 ### ⚠️ v6.51 时序三铁律（HARD 级，代码层校验）
 1. **FF 前一刻**：ff_desc 定格在核心动作发生前的静止瞬间，禁「正在/已跃出/已刺入/渐渐/逐渐」等进行时/完成时词

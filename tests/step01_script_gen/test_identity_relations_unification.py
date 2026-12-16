@@ -86,7 +86,7 @@ def test_compound_subject_replaces_only_the_declared_alias():
     assert script["shots"][0]["main_subject"] == "甲、乙"
 
 
-def test_other_shots_are_not_touched_when_not_present():
+def test_other_shots_are_not_untouched_when_not_present():
     script = _script()
     script["shots"].append({
         "index": 13, "prompt": "甲站在船头", "main_subject": "甲",
@@ -95,6 +95,53 @@ def test_other_shots_are_not_touched_when_not_present():
     _apply(script, {"灯笼人": "甲"})
     assert script["shots"][1]["main_subject"] == "甲"
     assert [e["name"] for e in script["shots"][1]["frame_layouts"]["ff"]] == ["甲"]
+
+
+def _threat_script(identifiers, *, names=("神秘人",), main_subject="神秘人"):
+    from tests.step01_script_gen.conftest import make_script, make_shot
+
+    shot = make_shot(
+        index=12, prompt="中景", main_subject=main_subject,
+        frame_layouts={
+            "ff": [_entry(n) for n in names],
+            "lf": [], "kfs": [[_entry(n) for n in names]],
+        },
+    )
+    return make_script(
+        [shot], characters=[{"identifier": ident} for ident in identifiers])
+
+
+def test_bare_threat_alias_folds_to_unique_qualified_roster_identifier():
+    """WP2 名册只登记带限定词威胁名（如「水中刺客」）时，裸「神秘人」确定性折叠到它."""
+    from step01_script_gen.quality_issues import _character_roster_and_subject_issues
+
+    script = _threat_script(["甲", "水中刺客"])
+    _apply(script, {})
+    shot = script["shots"][0]
+    assert shot["main_subject"] == "水中刺客"
+    assert [e["name"] for e in shot["frame_layouts"]["ff"]] == ["水中刺客"]
+    assert [e["name"] for e in shot["frame_layouts"]["kfs"][0]] == ["水中刺客"]
+    assert "character_missing_from_roster" not in {
+        i.code for i in _character_roster_and_subject_issues(script)}
+
+
+def test_bare_threat_alias_does_not_fold_with_ambiguous_threat_roster():
+    """名册有多个威胁身份时不猜：保持原样，避免把不同威胁角色混成一人."""
+    script = _threat_script(["水中刺客", "黑衣杀手"])
+    _apply(script, {})
+    shot = script["shots"][0]
+    assert shot["main_subject"] == "神秘人"
+    assert [e["name"] for e in shot["frame_layouts"]["ff"]] == ["神秘人"]
+
+
+def test_registered_threat_names_are_kept_verbatim():
+    """已登记威胁名（含带限定词）是权威 identifier，不因别名集合被误改写."""
+    script = _threat_script(
+        ["甲", "水中刺客"], names=("水中刺客",), main_subject="水中刺客")
+    _apply(script, {})
+    shot = script["shots"][0]
+    assert shot["main_subject"] == "水中刺客"
+    assert [e["name"] for e in shot["frame_layouts"]["ff"]] == ["水中刺客"]
 
 
 def test_offscreen_name_leak_masks_present_long_name_substrings():

@@ -2246,7 +2246,18 @@ def _speech_text_carried(text: str, shot_texts) -> bool:
     key = voice_text_key(text)
     if not key:
         return True
-    return any(key in voice_text_key(candidate) for candidate in candidates)
+    if any(key in voice_text_key(candidate) for candidate in candidates):
+        return True
+    # 正文写入前经 `sanitize_narration` 做合规替换（如「杀人」→「出人命」），窗口
+    # 播出文本取自原稿；两侧做同向合规归一后再比保真键，避免词表命中导致逐字比对
+    # 必死锁。只做既有合规归一，不删词、不做近似匹配。
+    from shared.content_safety import sanitize_narration
+
+    safe_key = voice_text_key(sanitize_narration(text))
+    if not safe_key:
+        return True
+    return any(safe_key in voice_text_key(sanitize_narration(candidate))
+               for candidate in candidates)
 
 
 def _build_character_canonical_map(characters) -> dict[str, str]:

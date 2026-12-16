@@ -45,6 +45,53 @@ def test_ground_is_evidence_not_an_empty_field_exemption(support, assets, severi
     assert not spatial_contract_verified(doc)
 
 
+def test_explicit_ground_rejected_by_frame_asset_reports_hit_space():
+    """已显式填 ground 但被拒：文案必须点出命中的已登记 space_id 与改法，不得再说“未给出/请只填 ground”."""
+    doc = draft(support={"kind": "ground"}, assets=["carrier"])
+    rows = [r for r in ws.spatial_admission_findings(doc)
+            if r["code"] == "spatial_support_missing"]
+    assert len(rows) == 1
+    hit = rows[0]
+    assert hit["severity"] == "hard"
+    assert '已显式填 support={"kind": "ground"}' in hit["message"]
+    assert "frame_assets.ff" in hit["message"]
+    assert "carrier" in hit["message"]
+    assert '{"id": "carrier"}' in hit["message"]
+    assert "未给出 support" not in hit["message"]
+    assert "请只填" not in hit["message"]
+
+
+def test_explicit_ground_rejected_by_coverage_or_peer_reports_all_evidence():
+    doc = draft(support={"kind": "ground"})
+    shot = doc["shots"][0]
+    shot["frame_coverage"] = {
+        "ff": {"coverage": "partial", "space_id": "carrier", "included_regions": ["seat"]},
+    }
+    shot["frame_layouts"]["ff"].append({
+        "name": "同伴", "presence": "present", "on_screen": True,
+        "support": {"id": "bay"},
+    })
+    rows = [r for r in ws.spatial_admission_findings(doc)
+            if r["code"] == "spatial_support_missing"]
+    assert len(rows) == 1
+    message = rows[0]["message"]
+    assert "frame_coverage.ff.space_id" in message
+    assert "同帧其他角色" in message
+    assert '{"id": "carrier"}' in message and '{"id": "bay"}' in message
+    assert "请只填" not in message
+
+
+def test_explicit_ground_rejected_by_duplicate_entry_is_reported_without_guessing():
+    doc = draft(support={"kind": "ground"})
+    doc["shots"][0]["frame_layouts"]["ff"].append(dict(doc["shots"][0]["frame_layouts"]["ff"][0]))
+    rows = [r for r in ws.spatial_admission_findings(doc)
+            if r["code"] == "spatial_support_missing"]
+    assert len(rows) == 2
+    for row in rows:
+        assert "同名条目重复" in row["message"]
+        assert "请只填" not in row["message"]
+
+
 def test_invalid_support_and_malformed_version_still_block():
     doc = draft(support={"id": "unregistered", "kind": "ground"})
     assert verdict(doc, "spatial_ref_unknown") == {"hard"}

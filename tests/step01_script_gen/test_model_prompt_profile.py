@@ -133,7 +133,8 @@ def test_doubao_system_prompt_is_clean_and_consistent():
             / "step01_script_gen" / "prompts" / "doubao_system.md")
     assert "\x00" not in path.read_text(encoding="utf-8")
     assert "0.05 ≤ t_sec" in DOUBAO_SYSTEM_PROMPT
-    assert "威胁源统一写「神秘人」" in DOUBAO_SYSTEM_PROMPT
+    assert "威胁角色同样使用名册里带限定词的登记称谓" in DOUBAO_SYSTEM_PROMPT
+    assert "威胁源统一写「神秘人」" not in DOUBAO_SYSTEM_PROMPT
     assert "刺客：受死吧" not in DOUBAO_SYSTEM_PROMPT
 
 
@@ -206,8 +207,6 @@ def test_agent_plan_log_line_names_the_actual_model_profile():
     实测 764 次提交**全是** deepseek-v4-flash。**日志主动误导比日志缺失更糟**：
     它会把排障引到错误的模型上。
     """
-    from pathlib import Path
-
     from tests.verification_helpers import step01_source_text
     src = step01_source_text()
     for line in src.splitlines():

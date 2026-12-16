@@ -24,8 +24,6 @@ from step01_script_gen.prompt_semantic.registry import (
 # shared/style_prefix 与 validation 各持 5 词字面量，成员不一致——同一个「蒙面人」
 # 在那边算威胁源、在这里不算，属同一事实两套裁决。
 _THREAT_ALIASES = _REGISTRY_THREAT_ALIASES
-# 归一时的**规范名优选顺序**（裁决指定；命中即折叠成靠前的那个）。
-_CANONICAL_THREAT_ORDER = ("刺客", "神秘人", "杀手", "黑衣人", "蒙面人")
 _COLLECTIVES = ("群演", "众佃仆", "佃仆", "庄仆", "村民", "路人")
 
 
@@ -41,19 +39,51 @@ def _canonical(name: str, identifiers: set[str],
     _declared = str((relations or {}).get(name) or "").strip()
     if _declared and _declared in identifiers:
         return _declared
-    threat_idents = {
+    # 威胁泛称（刺客/神秘人/杀手/黑衣人/蒙面人/蒙面黑影/黑影等）只在名册存在
+    # **唯一**威胁身份时折叠到它：含 WP2 产出的带限定词威胁登记名（如「水中刺客」
+    # 「黑衣蒙面人」），不再要求 identifier 必须是裸词。多威胁角色或无名册威胁
+    # 角色时保持原样不猜，避免把不同威胁角色混成一人。
+    threat_idents = sorted(
         ident for ident in identifiers
-        if any(ident == a or ident.startswith(a) for a in _THREAT_ALIASES)
-        or ident in _CANONICAL_THREAT_ORDER
-    }
-    # Ambiguous threat rosters must not be collapsed by generic aliases.
-    if len(threat_idents) > 1:
-        return name
-    if name in _THREAT_ALIASES:
-        for candidate in _CANONICAL_THREAT_ORDER:
-            if candidate in identifiers:
-                return candidate
+        if any(alias in ident for alias in _THREAT_ALIASES)
+    )
+    if name in _THREAT_ALIASES and len(threat_idents) == 1:
+        return threat_idents[0]
     return name
+
+
+def _replace_threat_aliases(value: str, identifiers: set[str],
+                            relations: dict | None = None) -> str:
+    """单遍把 main_subject 中的威胁泛称折叠到唯一威胁登记名.
+
+    已登记 identifier（含带限定词威胁名）整段命中时原样保留，避免
+    「神秘人→水中刺客」后又被「刺客→水中刺客」二次改写成「水中水中刺客」。
+    """
+    replacements = {
+        alias: canon
+        for alias in _THREAT_ALIASES
+        if (canon := _canonical(alias, identifiers, relations)) != alias
+    }
+    if not replacements or not value:
+        return value
+    tokens = sorted(
+        {*replacements.keys(), *(ident for ident in identifiers if ident)},
+        key=len, reverse=True,
+    )
+    out: list[str] = []
+    i, total = 0, len(value)
+    while i < total:
+        matched = next((tok for tok in tokens if value.startswith(tok, i)), "")
+        if not matched:
+            out.append(value[i])
+            i += 1
+            continue
+        if matched in replacements and matched not in identifiers:
+            out.append(replacements[matched])
+        else:
+            out.append(matched)
+        i += len(matched)
+    return "".join(out)
 
 
 def _merge_entry(dst: dict, src: dict, location: str = "") -> list[str]:
@@ -279,8 +309,7 @@ class IdentityUnificationConstraint(Constraint):
                 for alias in sorted(relations, key=len, reverse=True):
                     if alias != relations[alias] and alias in new_main:
                         new_main = new_main.replace(alias, relations[alias])
-                for alias in _THREAT_ALIASES:
-                    new_main = new_main.replace(alias, _canonical(alias, identifiers, relations))
+                new_main = _replace_threat_aliases(new_main, identifiers, relations)
                 if any(x in new_main for x in _COLLECTIVES) and (layouts.get("ff") or []):
                     first = next((str(e.get("name") or "") for e in layouts["ff"]
                                   if isinstance(e, dict) and str(e.get("name") or "") not in _COLLECTIVES), "")
