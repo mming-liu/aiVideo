@@ -250,6 +250,60 @@ def test_bank_lookup_merges_alias_into_absent_dead_character_preserving_costume(
     assert bank.get_character("周明")["dynamic_features"] == "素白色轻袍，头戴平定四方巾"
 
 
+def test_drowning_and_asphyxiation_death_detection_positive_and_negative():
+    from step01_script_gen.chapter_handoff import export_handoff_state
+
+    def _run(shots, chars):
+        script = {
+            "title": "测试",
+            "chapter_index": 3,
+            "characters": [{"identifier": n} for n in chars],
+            "shots": shots,
+        }
+        return export_handoff_state(
+            script, chapter_index=3, revision="rev", rule_fingerprint="fp",
+        )
+
+    # Positive cases: water struggle stop / drowning / strangled / silenced
+    pos = _run(
+        [
+            {
+                "index": 1,
+                "prompt": "甲按住乙的头没入水中，乙不再挣扎，一动不动。",
+                "lf_desc": "丙已溺亡在河边。",
+                "motion_desc": "丁被凶手勒死，戊遭灭口。",
+                "frame_layouts": {
+                    "ff": [{"name": n, "on_screen": True} for n in ("甲", "乙", "丙", "丁", "戊")],
+                    "kfs": [],
+                    "lf": [{"name": n, "on_screen": True} for n in ("甲", "乙", "丙", "丁", "戊")],
+                },
+            }
+        ],
+        ("甲", "乙", "丙", "丁", "戊"),
+    )
+    assert pos["characters"]["甲"]["alive"] is True
+    for victim in ("乙", "丙", "丁", "戊"):
+        assert pos["characters"][victim]["alive"] is False
+
+    # Negative cases: rescued, nearly drowned, fainted still, sitting still, bystander
+    neg = _run(
+        [
+            {
+                "index": 1,
+                "prompt": "乙落水后被甲救起获救，甲险些溺死，丙昏迷不动，丁静坐不动，戊旁观他人溺亡。",
+                "frame_layouts": {
+                    "ff": [{"name": n, "on_screen": True} for n in ("甲", "乙", "丙", "丁", "戊")],
+                    "kfs": [],
+                    "lf": [{"name": n, "on_screen": True} for n in ("甲", "乙", "丙", "丁", "戊")],
+                },
+            }
+        ],
+        ("甲", "乙", "丙", "丁", "戊"),
+    )
+    for name in ("甲", "乙", "丙", "丁", "戊"):
+        assert neg["characters"][name]["alive"] is True
+
+
 def test_revealed_from_self_referential_fallback_upgrades_via_address_forms(tmp_path):
     from shared.character_bank import CharacterBank
     from step01_script_gen.character_identity import apply_extracted_characters_to_bank

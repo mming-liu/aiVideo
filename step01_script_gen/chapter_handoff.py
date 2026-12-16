@@ -156,10 +156,14 @@ def sanitize_layout_pose(
 DEATH_RESULT_MARKERS = (
     "气息全无", "已死", "死去", "身亡", "尸身", "尸体", "尸首", "断气", "气绝",
     "咽气", "没了气息", "绝气", "毙命", "双目圆睁无息",
+    "溺亡", "溺死", "淹死", "窒息身亡", "绝命", "丧命", "气绝身亡", "再无生息",
+    "停止呼吸", "失去呼吸",
 )
-#: 结果性模式：倒地不动的尸身状态（归因同结果性标记）。
+#: 结果性模式：倒地不动或涉水/窒息不再挣扎的尸身状态（归因同结果性标记）。
 DEATH_RESULT_PATTERNS = (
     r"倒在血泊(?:中|里)[^，。；！？]{0,6}?(?:不动|不再动弹|再无动静)",
+    r"(?:按入|按进|沉入|没入|浸在|埋在|埋进)[^。！？]{0,18}?水(?:中|下|里|缸|池|河|湖)?[^。！？]{0,24}?(?:不再动弹|不再挣扎|再无动静|没了动静|一动不动|停止挣扎|挣扎(?:渐渐)?停止)",
+    r"(?:不再挣扎|停止挣扎|挣扎(?:渐渐)?停止)[^。！？]{0,36}?(?:一动不动|不再动弹|再无动静|没了动静|沉寂|静止|死去|气绝)",
 )
 #: **动作性**标记：只陈述致死动作（"甲刺杀了乙"）；受害者是动作**对象**
 #（标记后紧随的名字），动词前的名字是施动者——绝不据此判死。
@@ -175,6 +179,7 @@ DEATH_PASSIVE_PATTERNS = (
     r"(?:被|遭)[^，.。；！？]{0,6}?刺[入穿进][^，.。；！？]{0,4}?(?:心口|胸口|咽喉|要害|后心)",
     r"(?:被|遭)刺[中杀][^，.。；！？]{0,4}?(?:心口|胸口|咽喉|要害|后心)",
     r"(?:被|遭)[^，.。；！？]{0,6}?刺杀了?",   # "被刺杀/被X刺杀"（可夹施动者）——刺杀含致死语义
+    r"(?:被|遭)[^，.。；！？]{0,8}?(?:溺死|淹死|勒死|掐死|杀害|灭口)",
 )
 # 死亡取自正文时的扫描字段（`narration_segment` 是叙述摘要，不作死亡确证）
 DEATH_TEXT_FIELDS = ("prompt", "lf_desc", "ff_desc", "motion_desc", "subtitle")
@@ -321,7 +326,7 @@ def _negated_at(text: str, start: int) -> bool:
     return any(token in text[max(0, start - 4):start] for token in NEGATION_TOKENS)
 
 
-_NON_FATAL_CLAUSE_MARKERS = ("装死", "假死", "昏迷", "获救", "救起", "救活", "梦中", "梦境", "梦见", "噩梦", "未遂")
+_NON_FATAL_CLAUSE_MARKERS = ("装死", "假死", "昏迷", "获救", "救起", "救活", "梦中", "梦境", "梦见", "噩梦", "未遂", "旁观他人")
 
 
 def _death_hits(text: str) -> list:
@@ -361,12 +366,16 @@ def _death_hits(text: str) -> list:
 
 
 def _shot_text_clauses(shot: dict) -> list:
-    """本镜可用于确认死亡的短句（按标点切分，供逐句归因）."""
+    """本镜可用于确认死亡的短句（按标点切分，供逐句归因，兼顾跨逗号结果性模式）."""
     parts = [str(shot.get(field) or "") for field in DEATH_TEXT_FIELDS]
     parts += [str(k.get("desc") or "") for k in shot.get("keyframes") or [] if isinstance(k, dict)]
     out = []
     for part in parts:
         out.extend(_clauses(part))
+        for sent in re.split(r"[。！？\n]+", part):
+            s = sent.strip()
+            if s and any(re.search(pat, s) for pat in DEATH_RESULT_PATTERNS):
+                out.append(s)
     return out
 
 
