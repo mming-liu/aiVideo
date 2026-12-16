@@ -989,8 +989,11 @@ def changed_world_shots(script, baseline) -> set[str]:
     return {key for key in set(after) | set(before) if after.get(key) != before.get(key)}
 
 
+_TRANSITION_STATE_PLACEHOLDERS = frozenset({"", "present", "on_screen", "off_screen", "ground"})
+
+
 def repair_linked_spatial_bindings(script: dict) -> list[dict]:
-    """确定性联动修复：补齐唯一可推导的道具 space_id（同步对齐同帧 ground 人物）与转移端点."""
+    """确定性联动修复：仅补齐空缺道具 space_id（同步对齐非载具/full 同帧 ground 人物）与状态词转移端点."""
     if not isinstance(script, dict) or not is_v1(script):
         return []
     regions = _register_spaces(script, [])
@@ -1005,11 +1008,13 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
     for sid, rset in regions.items():
         valid_endpoints.update(f"{sid}:{rid}" for rid in rset)
 
+    units = [s for s in _seq(script.get("shots")) if isinstance(s, dict)]
+    if isinstance(script.get("hook"), dict):
+        units.append(script["hook"])
+
     changes: list[dict] = []
-    for shot in _seq(script.get("shots")):
-        if not isinstance(shot, dict):
-            continue
-        sid_shot = shot.get("index")
+    for shot in units:
+        sid_shot = "hook" if shot is script.get("hook") else shot.get("index")
         kf_count = max(
             len(_seq(shot.get("keyframes"))),
             len(_seq(_obj(shot.get("frame_layouts")).get("kfs"))),
@@ -1040,8 +1045,7 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
                 if isinstance(r, dict) and _space(r)[0] in regions
             }
             unique_layout_space = next(iter(layout_spaces)) if len(layout_spaces) == 1 else ""
-            single_registered = next(iter(regions)) if len(regions) == 1 else ""
-            frame_space = cov_space or unique_layout_space or single_registered
+            frame_space = cov_space or unique_layout_space
 
             prop_rows = _seq(_at(shot, "frame_prop_states", fid))
             placed_linked = False
@@ -1049,7 +1053,8 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
                 if not isinstance(prow, dict) or _s(prow.get("state")) != "placed":
                     continue
                 cur_sp = _s(prow.get("space_id"))
-                if cur_sp in regions:
+                # Only backfill missing/empty space_id; preserve unknown/fabricated IDs for hard rejection.
+                if cur_sp:
                     continue
                 if frame_space:
                     prow["space_id"] = frame_space
@@ -1061,7 +1066,7 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
                     })
 
             if placed_linked and frame_space and (
-                space_kinds.get(frame_space) != "vehicle" or cov_space == frame_space
+                space_kinds.get(frame_space) != "vehicle" or cov.get("coverage") == "full"
             ):
                 for lrow in entries:
                     if not isinstance(lrow, dict) or lrow.get("presence") != "present":
@@ -1085,8 +1090,8 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
                 pruned_trs.append(tr)
                 continue
             fr = _s(tr.get("from"))
-            fr_was_invalid = fr not in valid_endpoints
-            if fr_was_invalid:
+            fr_was_state = fr.lower() in _TRANSITION_STATE_PLACEHOLDERS
+            if fr_was_state and fr not in valid_endpoints:
                 inferred_from = _person_endpoint(name, _s(tr.get("start")) or "ff")
                 if inferred_from:
                     tr["from"] = inferred_from
@@ -1095,7 +1100,8 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
                         "entity": name, "from": fr, "to": inferred_from,
                     })
             to = _s(tr.get("to"))
-            if to not in valid_endpoints:
+            to_was_state = to.lower() in _TRANSITION_STATE_PLACEHOLDERS
+            if to_was_state and to not in valid_endpoints:
                 inferred_to = _person_endpoint(name, _s(tr.get("end")) or "lf")
                 if inferred_to:
                     tr["to"] = inferred_to
@@ -1103,7 +1109,7 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
                         "shot_id": sid_shot, "field": "spatial_transitions.to",
                         "entity": name, "from": to, "to": inferred_to,
                     })
-            if fr_was_invalid and _s(tr.get("from")) == ABSENT and _s(tr.get("to")) == ABSENT:
+            if (fr_was_state or to_was_state) and _s(tr.get("from")) == ABSENT and _s(tr.get("to")) == ABSENT:
                 changes.append({
                     "shot_id": sid_shot, "field": "spatial_transitions",
                     "entity": name, "action": "prune_noop_absent_transition",

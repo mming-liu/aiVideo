@@ -995,7 +995,7 @@ RESPONSIBILITY_LAYERS = (
 )
 
 _ENTITY_ROSTER_CODES = frozenset({"character_missing_from_roster"})
-_PLAN_BUDGET_CODES = frozenset({"model_audit_FACT_MISSING", "duration_budget"})
+_BARE_PLAN_BUDGET_CODES = frozenset({"FACT_MISSING", "DURATION_OVER_LIMIT", "DURATION_BUDGET"})
 _SPATIAL_CODES = frozenset({
     "spatial_support_missing",
     "world_prop_space_unknown",
@@ -1008,7 +1008,7 @@ _SPATIAL_CODES = frozenset({
 })
 
 
-def classify_issue_responsibility(issue: dict) -> dict:
+def classify_issue_responsibility(issue: dict, *, check_repairable_flag: bool = True) -> dict:
     """将任意 blocking/issue 路由到唯一责任层，并判定是否允许进入镜头级修复."""
     if not isinstance(issue, dict):
         return {
@@ -1017,6 +1017,7 @@ def classify_issue_responsibility(issue: dict) -> dict:
             "return_path": "hard_block",
         }
     code = str(issue.get("code") or "").strip()
+    bare_code = code.removeprefix("model_audit_").upper()
     field_path = str(issue.get("field_path") or "").strip()
 
     if code in _ENTITY_ROSTER_CODES or field_path == "characters":
@@ -1025,7 +1026,7 @@ def classify_issue_responsibility(issue: dict) -> dict:
             "shot_repairable": False,
             "return_path": "roster_entity_sync",
         }
-    if code in _PLAN_BUDGET_CODES or (
+    if bare_code in _BARE_PLAN_BUDGET_CODES or (
         code == "required_fact_carrier_mismatch"
         and field_path in ("narration_segment", "subtitle", "duration_sec")
     ):
@@ -1033,6 +1034,29 @@ def classify_issue_responsibility(issue: dict) -> dict:
             "responsibility_layer": "plan_budget",
             "shot_repairable": False,
             "return_path": "replan_or_voice_budget",
+        }
+    spec = None
+    try:
+        spec = by_code(code)
+    except KeyError:
+        spec = None
+    if (
+        spec is not None
+        and spec.convergence_mode == "non_repairable"
+        and (check_repairable_flag or code != "speech_duration_over_shot_duration")
+    ):
+        return {
+            "responsibility_layer": "non_repairable",
+            "shot_repairable": False,
+            "return_path": "hard_block",
+        }
+    if issue.get("repair_targets") == [] or (
+        check_repairable_flag and issue.get("repairable") is False
+    ):
+        return {
+            "responsibility_layer": "non_repairable",
+            "shot_repairable": False,
+            "return_path": "hard_block",
         }
     if code in _SPATIAL_CODES:
         return {

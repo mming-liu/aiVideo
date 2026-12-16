@@ -791,7 +791,13 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         spatial_binding_findings,
     )
 
-    repair_linked_spatial_bindings(script)
+    _linked_spatial_changes = repair_linked_spatial_bindings(script)
+    if _linked_spatial_changes:
+        summary["linked_spatial_repairs"] = _linked_spatial_changes
+        _mrt._logger.info(
+            f"[COMMIT] 确定性空间联动修补 {len(_linked_spatial_changes)} 处："
+            f"{[(c.get('shot_id'), c.get('field')) for c in _linked_spatial_changes[:5]]}"
+        )
     if _binding_blocks := spatial_binding_findings(script):
         detail = f"空间引用预检失败（{len(_binding_blocks)} 项）：{_binding_blocks[0]['message']}"
         _mrt._logger.error(f"[COMMIT] x {detail}")
@@ -1298,8 +1304,11 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             is_final_round = (_attempt >= repair_limit)
             from step01_script_gen.rule_registry import classify_issue_responsibility
             has_other_repairable = any(
-                classify_issue_responsibility(rec)["shot_repairable"]
-                for rec in (*_mfa._audit_blocking_records(audit), *_q_blocking)
+                classify_issue_responsibility(rec, check_repairable_flag=True)["shot_repairable"]
+                for rec in _mfa._audit_blocking_records(audit)
+            ) or any(
+                classify_issue_responsibility(rec, check_repairable_flag=False)["shot_repairable"]
+                for rec in _q_blocking
             )
             if director_repair is not None:
                 blocking.extend(_g1_director_records)
@@ -1344,8 +1353,14 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             _mrt._logger.warn(f"[COMMIT] {summary['detail']}")
             break
         from step01_script_gen.rule_registry import classify_issue_responsibility
-        _routed = [classify_issue_responsibility(b) for b in blocking]
-        if not any(r["shot_repairable"] for r in _routed):
+        _routed = [
+            classify_issue_responsibility(b, check_repairable_flag=True)
+            for b in _mfa._audit_blocking_records(audit)
+        ] + [
+            classify_issue_responsibility(b, check_repairable_flag=False)
+            for b in _q_blocking
+        ]
+        if _routed and not any(r["shot_repairable"] for r in _routed):
             _layers = sorted({r["responsibility_layer"] for r in _routed})
             summary["unroutable_responsibilities"] = _layers
             summary["repair_outcome"] = "unroutable_responsibility"

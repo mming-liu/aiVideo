@@ -268,10 +268,15 @@ def _repair_shot_warnings(
             if not isinstance(rec, dict):
                 continue
             if rec.get("severity") in ("hard", "visual_risk") and rec.get("code") != "model_audit_issue":
-                if not classify_issue_responsibility(rec)["shot_repairable"]:
+                if not classify_issue_responsibility(rec, check_repairable_flag=False)["shot_repairable"]:
                     unroutable_records.append(rec)
                     continue
                 routable_records.append(rec)
+        if unroutable_records:
+            _mrt._logger.info(
+                f"[REPAIR R{rnd}/{rounds}] 跳过 {len(unroutable_records)} 条非分镜可修问题："
+                f"{[(r.get('shot_id'), r.get('code')) for r in unroutable_records[:5]]}"
+            )
 
         det = _mrc._group_keys_by_target(
             key for key in (_mrc._blocking_record_key(rec) for rec in routable_records)
@@ -298,8 +303,14 @@ def _repair_shot_warnings(
             primary_tid = _target_id_of(getattr(ai, "shot_id", ""))
             if is_blocking:
                 audit_hard_targets.add(primary_tid)
-            if is_blocking and (getattr(ai, "repairable", None) is False or targets == []):
-                # 提交层保留阻断；观察落点不能触发分镜修复，也不混入同镜反馈。
+            _ai_route = classify_issue_responsibility({
+                "code": getattr(ai, "code", ""),
+                "field_path": getattr(ai, "field_path", ""),
+                "repairable": getattr(ai, "repairable", None),
+                "repair_targets": targets,
+            })
+            if is_blocking and not _ai_route["shot_repairable"]:
+                # 提交层保留阻断；观察落点或非分镜责任层不能触发分镜修复，也不混入同镜反馈。
                 continue
             member_tids = []
             if primary_tid in shots_by_id:
