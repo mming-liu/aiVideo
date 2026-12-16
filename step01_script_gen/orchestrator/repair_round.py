@@ -259,11 +259,22 @@ def _repair_shot_warnings(
             for i in (audit_issues or ())
         ]
 
+        from step01_script_gen.rule_registry import classify_issue_responsibility
+
         records = per_shot_dict["issues"]
+        routable_records = []
+        unroutable_records = []
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            if rec.get("severity") in ("hard", "visual_risk") and rec.get("code") != "model_audit_issue":
+                if not classify_issue_responsibility(rec)["shot_repairable"]:
+                    unroutable_records.append(rec)
+                    continue
+                routable_records.append(rec)
+
         det = _mrc._group_keys_by_target(
-            key for key in (_mrc._blocking_record_key(rec) for rec in records
-                            if isinstance(rec, dict) and rec.get("severity") in ("hard", "visual_risk")
-                            and rec.get("code") != "model_audit_issue")
+            key for key in (_mrc._blocking_record_key(rec) for rec in routable_records)
             if _mrc._key_target_id(key) in shots_by_id
         )
         pool = dict.fromkeys(det)

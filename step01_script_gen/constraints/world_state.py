@@ -12,7 +12,7 @@ from typing import NamedTuple
 
 from shared.frame_world_projection import frame_hair_override, persistent_injury_state
 from shared.spatial_contract import (
-    _check_coverage, _register_spaces, frame_entries_of, is_v1, spatial_contract_findings,
+    ABSENT, _check_coverage, _register_spaces, frame_entries_of, is_v1, spatial_contract_findings,
     verified_spatial_transition_indexes,
 )
 from step01_script_gen.constraints.staging import is_vehicle_category, registered_vehicle_asset
@@ -672,8 +672,14 @@ def blocking_generated_world_state_findings(script: dict) -> list[dict]:
     return [r for r in _generation_admission(script) if r["severity"] == "blocking"]
 
 
-def _local_ground(shot, fid, name, registered):
-    """Positive local evidence, not a blanket exemption for null/empty support."""
+def _local_ground(shot, fid, name, registered, *, vehicle_spaces=()):
+    """Positive local evidence, not a blanket exemption for null/empty support.
+
+    Mixed-space framing (e.g. boat/vehicle passengers + shore/road characters in
+    the same shot) allows `kind="ground"` alongside `vehicle` peers as long as
+    frame_coverage / frame_assets / frame_prop_states do not force the whole
+    frame inside a registered space.
+    """
     entries = _seq(_at(shot, "frame_layouts", fid))
     matching = [row for row in entries if _s(_obj(row).get("name")) == name]
     if len(matching) != 1:
@@ -682,10 +688,25 @@ def _local_ground(shot, fid, name, registered):
     if support.get("kind") != "ground" or any(support.get(k) is not None for k in ("id", "region_id")):
         return False
     coverage = _obj(_at(shot, "frame_coverage", fid))
-    return (coverage.get("coverage") in (None, "unknown")
-            and not coverage.get("space_id")
+    v_set = set(vehicle_spaces or ())
+    peer_spaces = {_space(row)[0] for row in entries if isinstance(row, dict) and _space(row)[0]}
+    non_vehicle_peers = peer_spaces - v_set
+    if non_vehicle_peers:
+        return False
+    cov_sp = _s(coverage.get("space_id"))
+    cov_kind = coverage.get("coverage")
+    if cov_kind == "partial" and cov_sp in v_set:
+        # Partial framing of a vehicle (e.g. boat/carriage + shore/road):
+        # allow ground coexistence unless a non-vehicle registered space is referenced.
+        non_v_assets = [a for a in _seq(_at(shot, "frame_assets", fid)) if _s(a) in registered and _s(a) not in v_set]
+        non_v_props = [
+            row for row in _seq(_at(shot, "frame_prop_states", fid))
+            if _s(_obj(row).get("space_id")) in registered and _s(_obj(row).get("space_id")) not in v_set
+        ]
+        return not non_v_assets and not non_v_props
+    return (cov_kind in (None, "unknown")
+            and not cov_sp
             and not any(_s(a) in registered for a in _seq(_at(shot, "frame_assets", fid)))
-            and not any(_space(row)[0] for row in entries if isinstance(row, dict))
             and not any(_s(_obj(row).get("space_id")) in registered
                         for row in _seq(_at(shot, "frame_prop_states", fid))))
 
@@ -918,6 +939,11 @@ def spatial_admission_findings(script: dict) -> list[dict]:
     if isinstance(script.get("hook"), dict):
         shots["hook"] = script["hook"]
     regions = _register_spaces(script, [])
+    vehicle_spaces = {
+        _s(sp.get("id"))
+        for sp in _seq(_obj(script.get("spatial_contract")).get("spaces"))
+        if isinstance(sp, dict) and sp.get("kind") == "vehicle" and _s(sp.get("id"))
+    }
     rows: list[dict] = []
     for row in records:
         if row["code"] == "spatial_transition_missing":
@@ -925,7 +951,8 @@ def spatial_admission_findings(script: dict) -> list[dict]:
             continue
         if row["code"] == "spatial_support_missing":
             shot = shots.get(row["shot_id"], {})
-            if _local_ground(shot, row["frame_id"], row["entity_id"], regions):
+            if _local_ground(shot, row["frame_id"], row["entity_id"], regions,
+                             vehicle_spaces=vehicle_spaces):
                 rows.append(_advisory(row))
                 continue
             if _explicit_ground_support(shot, row["frame_id"], row["entity_id"]):
@@ -960,3 +987,130 @@ def changed_world_shots(script, baseline) -> set[str]:
     """Compare propagated snapshots, not just the edited descriptions."""
     after, before = (replay_world_state(s)["shots"] for s in (script, baseline))
     return {key for key in set(after) | set(before) if after.get(key) != before.get(key)}
+
+
+def repair_linked_spatial_bindings(script: dict) -> list[dict]:
+    """确定性联动修复：补齐唯一可推导的道具 space_id（同步对齐同帧 ground 人物）与转移端点."""
+    if not isinstance(script, dict) or not is_v1(script):
+        return []
+    regions = _register_spaces(script, [])
+    if not regions:
+        return []
+    space_kinds = {
+        _s(sp.get("id")): _s(sp.get("kind"))
+        for sp in _seq(_obj(script.get("spatial_contract")).get("spaces"))
+        if isinstance(sp, dict) and _s(sp.get("id"))
+    }
+    valid_endpoints = set(regions) | {ABSENT}
+    for sid, rset in regions.items():
+        valid_endpoints.update(f"{sid}:{rid}" for rid in rset)
+
+    changes: list[dict] = []
+    for shot in _seq(script.get("shots")):
+        if not isinstance(shot, dict):
+            continue
+        sid_shot = shot.get("index")
+        kf_count = max(
+            len(_seq(shot.get("keyframes"))),
+            len(_seq(_obj(shot.get("frame_layouts")).get("kfs"))),
+        )
+        frame_ids = ("ff", *(f"kf{i}" for i in range(kf_count)), "lf")
+
+        def _person_endpoint(name: str, fid_hint: str) -> str:
+            order = [fid_hint, *frame_ids] if fid_hint in frame_ids else list(frame_ids)
+            for fid in order:
+                for row in _seq(_at(shot, "frame_layouts", fid)):
+                    if not isinstance(row, dict) or _s(row.get("name")) != name:
+                        continue
+                    sp_sid, sp_rid = _space(row)
+                    if sp_sid in regions:
+                        return f"{sp_sid}:{sp_rid}" if sp_rid and sp_rid in regions[sp_sid] else sp_sid
+                    if row.get("presence") == "absent":
+                        return ABSENT
+            return ""
+
+        for fid in frame_ids:
+            cov = _obj(_at(shot, "frame_coverage", fid))
+            cov_space = _s(cov.get("space_id"))
+            if cov_space not in regions:
+                cov_space = ""
+            entries = _seq(_at(shot, "frame_layouts", fid))
+            layout_spaces = {
+                _space(r)[0] for r in entries
+                if isinstance(r, dict) and _space(r)[0] in regions
+            }
+            unique_layout_space = next(iter(layout_spaces)) if len(layout_spaces) == 1 else ""
+            single_registered = next(iter(regions)) if len(regions) == 1 else ""
+            frame_space = cov_space or unique_layout_space or single_registered
+
+            prop_rows = _seq(_at(shot, "frame_prop_states", fid))
+            placed_linked = False
+            for prow in prop_rows:
+                if not isinstance(prow, dict) or _s(prow.get("state")) != "placed":
+                    continue
+                cur_sp = _s(prow.get("space_id"))
+                if cur_sp in regions:
+                    continue
+                if frame_space:
+                    prow["space_id"] = frame_space
+                    placed_linked = True
+                    changes.append({
+                        "shot_id": sid_shot, "frame_id": fid,
+                        "field": "frame_prop_states.space_id",
+                        "entity": _s(prow.get("id")), "to": frame_space,
+                    })
+
+            if placed_linked and frame_space and (
+                space_kinds.get(frame_space) != "vehicle" or cov_space == frame_space
+            ):
+                for lrow in entries:
+                    if not isinstance(lrow, dict) or lrow.get("presence") != "present":
+                        continue
+                    sup = lrow.get("support")
+                    if sup is None or (isinstance(sup, dict) and sup.get("kind") == "ground" and not sup.get("id")):
+                        lrow["support"] = {"id": frame_space}
+                        changes.append({
+                            "shot_id": sid_shot, "frame_id": fid,
+                            "field": "frame_layouts.support",
+                            "entity": _s(lrow.get("name")), "to": frame_space,
+                        })
+
+        pruned_trs = []
+        for tr in _seq(shot.get("spatial_transitions")):
+            if not isinstance(tr, dict):
+                pruned_trs.append(tr)
+                continue
+            name = _s(tr.get("name"))
+            if not name:
+                pruned_trs.append(tr)
+                continue
+            fr = _s(tr.get("from"))
+            fr_was_invalid = fr not in valid_endpoints
+            if fr_was_invalid:
+                inferred_from = _person_endpoint(name, _s(tr.get("start")) or "ff")
+                if inferred_from:
+                    tr["from"] = inferred_from
+                    changes.append({
+                        "shot_id": sid_shot, "field": "spatial_transitions.from",
+                        "entity": name, "from": fr, "to": inferred_from,
+                    })
+            to = _s(tr.get("to"))
+            if to not in valid_endpoints:
+                inferred_to = _person_endpoint(name, _s(tr.get("end")) or "lf")
+                if inferred_to:
+                    tr["to"] = inferred_to
+                    changes.append({
+                        "shot_id": sid_shot, "field": "spatial_transitions.to",
+                        "entity": name, "from": to, "to": inferred_to,
+                    })
+            if fr_was_invalid and _s(tr.get("from")) == ABSENT and _s(tr.get("to")) == ABSENT:
+                changes.append({
+                    "shot_id": sid_shot, "field": "spatial_transitions",
+                    "entity": name, "action": "prune_noop_absent_transition",
+                })
+                continue
+            pruned_trs.append(tr)
+        if isinstance(shot.get("spatial_transitions"), list) and len(pruned_trs) != len(shot["spatial_transitions"]):
+            shot["spatial_transitions"] = pruned_trs
+
+    return changes

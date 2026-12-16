@@ -786,8 +786,12 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
 
     # Missing identities are not a creative-semantic disagreement. Stop before
     # sending an audit on an unusable spatial contract; CP2 remains resumable.
-    from step01_script_gen.constraints.world_state import spatial_binding_findings
+    from step01_script_gen.constraints.world_state import (
+        repair_linked_spatial_bindings,
+        spatial_binding_findings,
+    )
 
+    repair_linked_spatial_bindings(script)
     if _binding_blocks := spatial_binding_findings(script):
         detail = f"空间引用预检失败（{len(_binding_blocks)} 项）：{_binding_blocks[0]['message']}"
         _mrt._logger.error(f"[COMMIT] x {detail}")
@@ -1292,7 +1296,11 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         if _g1_unclosed:
             # R03 修正：G1 未闭合必须加入 blocking，有其余可修项时不掐死中间轮；终局轮或无其余可修项时判 G1 BLOCK
             is_final_round = (_attempt >= repair_limit)
-            has_other_repairable = bool(_mfa._audit_blocking_records(audit) or _q_blocking)
+            from step01_script_gen.rule_registry import classify_issue_responsibility
+            has_other_repairable = any(
+                classify_issue_responsibility(rec)["shot_repairable"]
+                for rec in (*_mfa._audit_blocking_records(audit), *_q_blocking)
+            )
             if director_repair is not None:
                 blocking.extend(_g1_director_records)
                 has_other_repairable = has_other_repairable or any(
@@ -1334,6 +1342,18 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 "STEP01_AUDIT_ONLY=1：保留 %d 条 blocking，未进入修复轮（不再发调用/审计）"
                 % len(blocking))
             _mrt._logger.warn(f"[COMMIT] {summary['detail']}")
+            break
+        from step01_script_gen.rule_registry import classify_issue_responsibility
+        _routed = [classify_issue_responsibility(b) for b in blocking]
+        if not any(r["shot_repairable"] for r in _routed):
+            _layers = sorted({r["responsibility_layer"] for r in _routed})
+            summary["unroutable_responsibilities"] = _layers
+            summary["repair_outcome"] = "unroutable_responsibility"
+            summary["detail"] = (
+                "剩余 %d 条 blocking 均属于不可由分镜局部修复解决的责任层 %s，停止无效修镜"
+                % (len(blocking), _layers)
+            )
+            _mrt._logger.warn(f"[COMMIT] x {summary['detail']}")
             break
         # v6.139（修复 2）：审计问题**跨轮身份比对**——按 (shot, family) 归并措辞
         # 漂移（同一问题四轮四名是实测常态），跨轮追踪「具体哪些事件矛盾还在」，
