@@ -681,6 +681,13 @@ def _repair_shot_warnings(
             )
             break
         replacements = raw_replacements if raw_replacements is not None else []
+        submitted_tids = {
+            _mra._norm_target_id(item.get("shot_id") or item.get("id"))
+            for item in replacements if isinstance(item, dict)
+        }
+        if isinstance(hook_rep, dict):
+            submitted_tids.add("hook")
+        defer_targets = sorted(submitted_tids & set(picked)) or sorted(picked)
         if not replacements and not isinstance(hook_rep, dict):
             if repair_diag is not None:
                 repair_diag.append({
@@ -694,21 +701,21 @@ def _repair_shot_warnings(
                 detail="响应缺少 shot_replacements / hook_replacement",
                 raw_head=resp.text,
             )
-            remaining_untried = (pool.keys() - excluded_all) - set(picked)
+            remaining_untried = (pool.keys() - excluded_all) - set(defer_targets)
             if remaining_untried:
-                defer.update(picked)
+                defer.update(defer_targets)
                 retry["terminal"] = False
                 if repair_diag is not None:
                     repair_diag.append({
                         "repair_round": rnd,
                         "kind": "group_deferred",
                         "stop_reason": "no_patch_returned",
-                        "targets": sorted(picked),
+                        "targets": defer_targets,
                         "remaining_untried": sorted(remaining_untried),
                     })
                 if rnd < rounds:
                     _mrt._logger.info(
-                        f"[REPAIR R{rnd}/{rounds}] 本组返回空补丁，暂缓 {sorted(picked)} 并继续处理其余 {len(remaining_untried)} 个目标"
+                        f"[REPAIR R{rnd}/{rounds}] 本组返回空补丁，暂缓 {defer_targets} 并继续处理其余 {len(remaining_untried)} 个目标"
                     )
                     continue
             break
@@ -764,21 +771,21 @@ def _repair_shot_warnings(
                         failures[tid] = signatures[tid]
                 if retry["correction_granted"]:
                     continue
-            remaining_untried = (pool.keys() - excluded_all) - set(picked)
+            remaining_untried = (pool.keys() - excluded_all) - set(defer_targets)
             if remaining_untried:
-                defer.update(picked)
+                defer.update(defer_targets)
                 retry["terminal"] = False
                 if repair_diag is not None:
                     repair_diag.append({
                         "repair_round": rnd,
                         "kind": "group_deferred",
                         "stop_reason": "unauthorized_field_rejected",
-                        "targets": sorted(picked),
+                        "targets": defer_targets,
                         "remaining_untried": sorted(remaining_untried),
                     })
                 if rnd < rounds:
                     _mrt._logger.info(
-                        f"[REPAIR R{rnd}/{rounds}] 本组补丁被校验拒收，暂缓 {sorted(picked)} 并继续处理其余 {len(remaining_untried)} 个目标"
+                        f"[REPAIR R{rnd}/{rounds}] 本组补丁被校验拒收，暂缓 {defer_targets} 并继续处理其余 {len(remaining_untried)} 个目标"
                     )
                     continue
             break
@@ -788,12 +795,6 @@ def _repair_shot_warnings(
             tid for tid in picked
             if (_mtg._shot_by_target_id(merged, tid) != _mtg._shot_by_target_id(before_round, tid))
         }
-        submitted_tids = {
-            _mra._norm_target_id(item.get("shot_id") or item.get("id"))
-            for item in replacements if isinstance(item, dict)
-        }
-        if isinstance(hook_rep, dict):
-            submitted_tids.add("hook")
         unchanged_tids = (submitted_tids & set(picked)) - applied_tids - {r.get("id") for r in rep_rejected}
         if not applied_tids:
             _mtg._record_repair_unusable(
@@ -959,21 +960,21 @@ def _repair_shot_warnings(
                 })
             if retry.get("correction_granted"):
                 continue
-            remaining_untried = (pool.keys() - excluded_all) - set(failed_group)
+            remaining_untried = (pool.keys() - excluded_all) - set(defer_targets)
             if remaining_untried:
-                defer.update(failed_group)
+                defer.update(defer_targets)
                 retry["terminal"] = False
                 if repair_diag is not None:
                     repair_diag.append({
                         "repair_round": rnd,
                         "kind": "group_deferred",
                         "stop_reason": stop_reason,
-                        "targets": failed_group,
+                        "targets": defer_targets,
                         "remaining_untried": sorted(remaining_untried),
                     })
                 if rnd < rounds:
                     _mrt._logger.info(
-                        f"[REPAIR R{rnd}/{rounds}] 暂缓失败组 {failed_group}，继续处理其余 {len(remaining_untried)} 个可修目标"
+                        f"[REPAIR R{rnd}/{rounds}] 暂缓失败组 {defer_targets}，继续处理其余 {len(remaining_untried)} 个可修目标"
                     )
                     continue
             break

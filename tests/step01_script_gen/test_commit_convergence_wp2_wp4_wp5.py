@@ -210,3 +210,41 @@ def test_wp5_p0b_max_rounds_1_emits_group_deferred_for_outer_commit_loop(monkeyp
     rr._repair_shot_warnings(script, "", max_rounds=1, repair_diag=diag)
     deferred = [d for d in diag if d.get("kind") == "group_deferred"]
     assert deferred and deferred[0]["targets"] == ["shot_1"]
+
+
+def test_group_deferred_excludes_replacement_missing_targets(monkeypatch):
+    """P1-1: group_deferred must only defer submitted targets, not replacement_missing peers."""
+    script = {"shots": [_shot(1), _shot(2), _shot(3)]}
+
+    def collect(s, *_):
+        return {
+            "issues": [
+                Issue("a", "hard", "defect 1", shot_id=1, field_path="prompt").to_dict(),
+                Issue("a", "hard", "defect 2", shot_id=2, field_path="prompt").to_dict(),
+                Issue("a", "hard", "defect 3", shot_id=3, field_path="prompt").to_dict(),
+            ],
+            "shots": {},
+        }
+
+    calls = []
+
+    def generate(req):
+        calls.append(req)
+        # Round 1 picks shot_1 & shot_2, but only returns an invalid patch for shot_1 (shot_2 is replacement_missing).
+        if len(calls) == 1:
+            return SimpleNamespace(
+                success=True,
+                text=json.dumps({"shot_replacements": [{"id": "shot_1", "unauthorized_field": "x"}]}),
+                usage={},
+            )
+        return SimpleNamespace(success=True, text=json.dumps({"shot_replacements": []}), usage={})
+
+    monkeypatch.setattr(rr._msc, "_collect_repair_warnings", collect)
+    monkeypatch.setattr(rr._mrt, "create_service", lambda *_: SimpleNamespace(generate=generate))
+    monkeypatch.setattr(rr._mrc, "_REPAIR_MAX_SHOTS_PER_ROUND", 2)
+
+    diag = []
+    rr._repair_shot_warnings(script, "", max_rounds=2, repair_diag=diag)
+    deferred = [d for d in diag if d.get("kind") == "group_deferred"]
+    assert deferred and deferred[0]["targets"] == ["shot_1"]
+    assert "shot_2" in deferred[0]["remaining_untried"]

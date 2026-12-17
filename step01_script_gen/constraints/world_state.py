@@ -383,7 +383,8 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
                 for name, (space, region) in sorted(people.items()):
                     if name not in layout and _covered(coverage, space, region, register):
                         add("world_visible_person_missing", name, f"frame_layouts.{fid}",
-                            f"仍在 {space}/{region}，本帧拍到该区域但没有布局或遮挡记录")
+                            f"仍在 {space}/{region}，本帧拍到该区域但没有布局或遮挡记录",
+                            unconfirmed=(coverage.get("coverage") == "partial"))
                         if _trace is not None:
                             _trace.observe(sid, fid, "world_visible_person_missing", name, (space, region),
                                            sources.get(("person", name), _Source()))
@@ -417,7 +418,8 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
                                                evidence)
                     if _view(row) == "off_screen" and _covered(coverage, *_space(row), register):
                         add("world_offscreen_inside_coverage", name, f"frame_layouts.{fid}",
-                            "所处区域明确入镜，但角色被标为画外；若遮挡，注明遮挡物和位置")
+                            "所处区域明确入镜，但角色被标为画外；若遮挡，注明遮挡物和位置",
+                            unconfirmed=(coverage.get("coverage") == "partial"))
                     # unknown does not erase a previously known location.
                 visible_props = {}
                 prop_slot = _at(shot, "frame_prop_states", fid)
@@ -1079,7 +1081,6 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
             frame_space = cov_space or unique_layout_space or scene_space
 
             prop_rows = _seq(_at(shot, "frame_prop_states", fid))
-            placed_linked = False
             for prow in prop_rows:
                 if not isinstance(prow, dict) or _s(prow.get("state")) != "placed":
                     continue
@@ -1089,14 +1090,13 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
                     continue
                 if frame_space:
                     prow["space_id"] = frame_space
-                    placed_linked = True
                     changes.append({
                         "shot_id": sid_shot, "frame_id": fid,
                         "field": "frame_prop_states.space_id",
                         "entity": _s(prow.get("id")), "to": frame_space,
                     })
 
-            if placed_linked and frame_space and (
+            if frame_space and (
                 space_kinds.get(frame_space) != "vehicle" or cov.get("coverage") == "full"
             ):
                 for lrow in entries:

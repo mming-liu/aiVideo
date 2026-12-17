@@ -220,3 +220,82 @@ def test_normalize_unique_spatial_supports_fills_and_migrates_without_guessing()
     assert ws.normalize_unique_spatial_supports(doc2) == []
     assert doc2["shots"][0]["frame_layouts"]["ff"][2]["support"] == {}
     assert doc2["shots"][0]["frame_layouts"]["ff"][3]["support"] == {"id": "shared_r"}
+
+
+@pytest.mark.parametrize(("coverage", "expected_severity"), [
+    ("partial", "advisory"),
+    ("full", "hard"),
+])
+def test_partial_coverage_softens_world_missing_and_offscreen_to_advisory(coverage, expected_severity):
+    doc = {
+        "characters": [{"name": "甲"}, {"name": "乙"}],
+        "spatial_contract": {"version": 1, "spaces": [
+            {"id": "room_a", "kind": "room", "regions": [{"id": "corner"}]},
+        ]},
+        "shots": [
+            {
+                "index": 1, "keyframes": [],
+                "frame_coverage": {
+                    "ff": {"coverage": "full", "space_id": "room_a"},
+                    "lf": {"coverage": "full", "space_id": "room_a"},
+                },
+                "frame_layouts": {
+                    "ff": [
+                        {"name": "甲", "presence": "present", "on_screen": True,
+                         "support": {"id": "room_a", "region_id": "corner"}},
+                        {"name": "乙", "presence": "present", "on_screen": True,
+                         "support": {"id": "room_a", "region_id": "corner"}},
+                    ],
+                    "lf": [
+                        {"name": "甲", "presence": "present", "on_screen": True,
+                         "support": {"id": "room_a", "region_id": "corner"}},
+                        {"name": "乙", "presence": "present", "on_screen": True,
+                         "support": {"id": "room_a", "region_id": "corner"}},
+                    ],
+                },
+                "frame_prop_states": {"ff": [], "lf": []},
+            },
+            {
+                "index": 2, "keyframes": [],
+                "spatial_continuity": {"mode": "continuous", "prev_shot": 1},
+                "frame_coverage": {
+                    "ff": {"coverage": coverage, "space_id": "room_a", "included_regions": ["corner"]},
+                    "lf": {"coverage": "unknown"},
+                },
+                "frame_layouts": {
+                    "ff": [
+                        {"name": "乙", "presence": "present", "on_screen": False,
+                         "visibility_reason": "outside_frame",
+                         "support": {"id": "room_a", "region_id": "corner"}},
+                    ],
+                    "lf": [],
+                },
+                "frame_prop_states": {"ff": [], "lf": []},
+            },
+        ],
+    }
+    findings = [r for r in ws.replay_world_state(doc)["findings"] if r["shot_id"] == 2]
+    assert {r["severity"] for r in findings if r["code"] == "world_visible_person_missing"} == {expected_severity}
+    assert {r["severity"] for r in findings if r["code"] == "world_offscreen_inside_coverage"} == {expected_severity}
+
+
+def test_repair_linked_spatial_bindings_aligns_non_vehicle_without_placed_props_and_skips_vehicle_partial():
+    # Non-vehicle area with partial coverage and no placed props: ground aligns to bay
+    doc_area = draft(support={"kind": "ground"})
+    doc_area["shots"][0]["frame_coverage"] = {"ff": {"coverage": "partial", "space_id": "bay"}}
+    changes = ws.repair_linked_spatial_bindings(doc_area)
+    assert len(changes) == 1
+    assert doc_area["shots"][0]["frame_layouts"]["ff"][0]["support"] == {"id": "bay"}
+
+    # Vehicle with partial coverage and no placed props: ground must NOT be aligned
+    doc_vehicle_partial = draft(support={"kind": "ground"})
+    doc_vehicle_partial["shots"][0]["frame_coverage"] = {"ff": {"coverage": "partial", "space_id": "carrier"}}
+    assert ws.repair_linked_spatial_bindings(doc_vehicle_partial) == []
+    assert doc_vehicle_partial["shots"][0]["frame_layouts"]["ff"][0]["support"] == {"kind": "ground"}
+
+    # Vehicle with full coverage and no placed props: ground aligns to carrier
+    doc_vehicle_full = draft(support={"kind": "ground"})
+    doc_vehicle_full["shots"][0]["frame_coverage"] = {"ff": {"coverage": "full", "space_id": "carrier"}}
+    changes_full = ws.repair_linked_spatial_bindings(doc_vehicle_full)
+    assert len(changes_full) == 1
+    assert doc_vehicle_full["shots"][0]["frame_layouts"]["ff"][0]["support"] == {"id": "carrier"}
