@@ -735,7 +735,7 @@ def _final_audit_metadata(script: dict, *, run_id: str = "") -> dict:
     必须用同一份——元数据会**逐字进提示**，两边各写一份就会让"身份相同"与
     "请求逐字相同"分家，而复用判据的全部依据就是后者。
     """
-    from shared.quality_gate import compute_script_revision
+    from shared.quality_gate import SCRIPT_REVISION_VERSION, compute_script_revision
     from shared.shot_ledger import current_semantic_identity, semantic_hash
     from step01_script_gen.audit import AUDIT_TEMPERATURE
     from step01_script_gen.quality_issues import rule_source_fingerprint_for
@@ -744,7 +744,7 @@ def _final_audit_metadata(script: dict, *, run_id: str = "") -> dict:
 
     return {
         "input_revision": compute_script_revision(script),
-        "script_revision_version": _mrt.SCRIPT_REVISION_VERSION,
+        "script_revision_version": SCRIPT_REVISION_VERSION,
         "rule_version": _mrt.RULE_VERSION,
         "rule_source_fingerprint": rule_source_fingerprint_for(script),
         "duration_band": _mrt.duration_band(),
