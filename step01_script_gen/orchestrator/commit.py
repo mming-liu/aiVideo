@@ -581,10 +581,13 @@ def project_submission_candidate(script, novel_text, *, label, repaired_shot_ind
         repair_linked_spatial_bindings,
     )
     from step01_script_gen.director_projection import is_director_projection
-    # 投影算法只此一份（离线交付工具调同一个函数）：复制、hook 归一、finalize、
-    # 剥运行字段、绑 revision。返回错误 ⇒ 由调用方决定 BLOCK。
+    from step01_script_gen.scene_anchors import normalize_frame_layouts_positions
+    # 投影算法只此一份（离线交付工具调同一个函数）：先在副本规范化站位别名，再
+    # 复制、hook 归一、finalize、剥运行字段、绑 revision。返回错误 ⇒ 由调用方决定 BLOCK。
+    _pre = copy.deepcopy(script) if isinstance(script, dict) else script
+    normalize_frame_layouts_positions(_pre)
     _out, _errs = _mfz.project_for_commit(
-        script, novel_text, label=label,
+        _pre, novel_text, label=label,
         repair_shot_indices=repaired_shot_indices or None,
     )
     if _errs:
@@ -598,6 +601,7 @@ def project_submission_candidate(script, novel_text, *, label, repaired_shot_ind
             raise _mfz.FinalizeError(
                 "; ".join(f"{i.code}@shot{i.shot_id}: {i.message}" for i in _inv)
             )
+    normalize_frame_layouts_positions(_out)
     _linked = repair_linked_spatial_bindings(_out)
     if linked_changes_out is not None and _linked:
         linked_changes_out.extend(_linked)

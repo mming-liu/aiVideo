@@ -844,7 +844,7 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
     # Plan A（2026-08-14）：hook 同为 index=0 的镜头，必须一并检查站位蓝图
     targets = list(shots) + ([hook] if hook and isinstance(hook, dict) else [])
 
-    def _emit_staging(msg: str, sid, *, sev: str = "visual_risk"):
+    def _emit_staging(msg: str, sid, *, sev: str = "visual_risk", field_path: str = "frame_layouts"):
         warnings.append(msg)
         structured.append({
             "code": "multi_person_staging",
@@ -854,9 +854,9 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
             # 2026-12-05（Wave 1）：授权面跟随唯一事实源。`frame_layouts` 是模型
             # 真正写出、下游真正读取的字段（`_CREATABLE_SHOT_FIELDS` 允许整块新建），
             # 只授权该镜这一块，不顺手放宽到渲染文本。
-            "field_path": "frame_layouts",
-            # 精确成对目标：只授权该镜的 frame_layouts。
-            "repair_targets": [{"shot_id": sid, "field_path": "frame_layouts"}],
+            "field_path": field_path,
+            # 精确成对目标：默认授权该镜的 frame_layouts，可细化到具体帧的 position。
+            "repair_targets": [{"shot_id": sid, "field_path": field_path}],
             "repairable": sev == "visual_risk",
         })
     _static_staging = (
@@ -967,12 +967,18 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
             if pos and not is_valid_position(pos, shot_location):
                 # 按 scene 类型给具体提示（具象词空间锚点 / 画X 空间锚点）
                 if shot_scene:
-                    hint = f"（{shot_scene}场景可用：{_format_anchors_hint(shot_location)}）"
+                    hint = (
+                        f"（{shot_scene}场景可用：{_format_anchors_hint(shot_location)}"
+                        f"，或画左/画右/画中/画上方/画下方/前景/中景/后景）"
+                    )
                 else:
-                    hint = "（画左/画右/画中/前景/中景/后景），规则51"
+                    hint = "（画左/画右/画中/画上方/画下方/前景/中景/后景），规则51"
+                _pos_target = f"{frame_ref}.position" if layout_frame else "frame_layouts"
                 _emit_staging(
-                    f"{label}: {name} 站位「{pos}」缺空间词{hint}",
-                    sid)
+                    f"{label}: {frame_ref} {name} position「{pos}」缺空间词{hint}",
+                    sid,
+                    field_path=_pos_target,
+                )
             if (facing and not is_valid_facing(facing)
                     and not any(w in facing for w in _static_staging)
                     and name not in set(COLLECTIVE_NAMES)

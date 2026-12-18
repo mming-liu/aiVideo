@@ -296,7 +296,7 @@ def test_w15_2_physical_identity_prop_not_misclassified_as_non_visual():
 
     assert _check("甲把身份证放到桌上。｜承载：B1/画面") is True
     assert _check("甲把证件放到桌上。｜承载：B1/画面") is True
-    assert _check("杨旭十六岁接掌家业，三年暴富并考中秀才，媒人蜂拥上门。｜承载：B1/画面") is False
+    assert _check("甲十六岁接掌家业，三年暴富并考中秀才，媒人蜂拥上门。｜承载：B1/画面") is False
 
 
 def test_w15_3_plan_acceptance_catches_infeasible_pure_visual_fact_before_generation():
@@ -350,3 +350,86 @@ def test_r2_publish_bundle_rollback_and_readback_verification(tmp_path, monkeypa
     assert json.loads((ch_dir / "script_result.json").read_text(encoding="utf-8")) == orig_script
     assert json.loads((ch_dir / "step01_quality.json").read_text(encoding="utf-8")) == orig_quality
     assert json.loads((ch_dir / "step01_audit.json").read_text(encoding="utf-8")) == orig_audit
+
+
+def test_w16_1_normalize_position_alias_boundaries():
+    from step01_script_gen.scene_anchors import is_valid_position, normalize_position_alias
+
+    assert normalize_position_alias("画上") == "画上方"
+    assert normalize_position_alias("画下") == "画下方"
+    assert normalize_position_alias("画上方") == "画上方"
+    assert normalize_position_alias("画下方") == "画下方"
+    assert is_valid_position(normalize_position_alias("画下")) is True
+    assert is_valid_position(normalize_position_alias("画上")) is True
+    for non_pos in ("画外", "水下", "离场", "船头", "画中"):
+        assert normalize_position_alias(non_pos) == non_pos
+    assert is_valid_position("画外") is False
+    assert is_valid_position("水下") is False
+    assert is_valid_position("离场") is False
+
+
+def test_w16_2_normalize_frame_layouts_positions_all_frames_and_idempotent():
+    from step01_script_gen.scene_anchors import normalize_frame_layouts_positions
+
+    script = {
+        "shots": [
+            {
+                "index": 8,
+                "prompt": "甲在画下仰望画上",
+                "frame_layouts": {
+                    "ff": [
+                        {"name": "甲", "position": "画下", "gaze_target": "画上", "pose": "仰卧", "support": {"id": "sp_a"}},
+                        {"name": "乙", "position": "画中", "gaze_target": "画下"},
+                    ],
+                    "kfs": [
+                        [{"name": "甲", "position": "画上", "gaze_target": "画下"}],
+                    ],
+                    "lf": [
+                        {"name": "甲", "position": "画下", "gaze_target": "画上"},
+                    ],
+                },
+            }
+        ]
+    }
+    first = normalize_frame_layouts_positions(script)
+    assert len(first) == 3
+    fl = script["shots"][0]["frame_layouts"]
+    assert fl["ff"][0]["position"] == "画下方"
+    assert fl["kfs"][0][0]["position"] == "画上方"
+    assert fl["lf"][0]["position"] == "画下方"
+    # gaze_target / pose / support / natural-language prompt untouched
+    assert fl["ff"][0]["gaze_target"] == "画上"
+    assert fl["ff"][0]["pose"] == "仰卧"
+    assert fl["ff"][0]["support"] == {"id": "sp_a"}
+    assert script["shots"][0]["prompt"] == "甲在画下仰望画上"
+    assert normalize_frame_layouts_positions(script) == []
+
+
+def test_w16_3_multi_person_staging_position_reports_frame_and_field_path():
+    from step01_script_gen.validation_parts.staging_layout import _check_multi_person_staging
+
+    shots = [
+        {
+            "index": 8,
+            "location": "竹林",
+            "ff_desc": "甲和乙在林中",
+            "lf_desc": "甲和乙在林中",
+            "prompt": "甲和乙",
+            "frame_layouts": {
+                "ff": [
+                    {"name": "甲", "on_screen": True, "position": "桌边", "pose": "站立", "gaze_target": "乙"},
+                    {"name": "乙", "on_screen": True, "position": "画中", "pose": "站立", "gaze_target": "甲"},
+                ],
+                "lf": [],
+            },
+        }
+    ]
+    chars = [{"identifier": "甲"}, {"identifier": "乙"}]
+    res = _check_multi_person_staging(shots, characters=chars)
+    items = [s for s in res["structured_issues"] if "position" in s["message"]]
+    assert len(items) == 1
+    assert items[0]["severity"] == "visual_risk"
+    assert items[0]["field_path"] == "frame_layouts.ff.position"
+    assert items[0]["repair_targets"] == [{"shot_id": 8, "field_path": "frame_layouts.ff.position"}]
+    assert "frame_layouts.ff" in items[0]["message"]
+    assert "画上方/画下方" in items[0]["message"]

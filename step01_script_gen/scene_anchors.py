@@ -25,6 +25,70 @@ BASE_POS_WORDS: Tuple[str, ...] = (
     "前景", "中景", "后景",
 )
 
+# 仅规范化明确等价的竖向方位简称，不强转「画外/水下/离场」等状态词。
+POSITION_ALIAS_MAP: dict[str, str] = {
+    "画上": "画上方",
+    "画下": "画下方",
+}
+
+
+def normalize_position_alias(pos: str) -> str:
+    """Normalize exact shorthand spatial position aliases without altering other text."""
+    if not isinstance(pos, str):
+        return pos
+    stripped = pos.strip()
+    return POSITION_ALIAS_MAP.get(stripped, pos)
+
+
+def normalize_frame_layouts_positions(script: dict) -> list[dict]:
+    """Deterministically normalize structured frame_layouts position aliases across ff/kfs/lf."""
+    changes: list[dict] = []
+    if not isinstance(script, dict):
+        return changes
+    targets: list[tuple[str, dict]] = []
+    for idx, shot in enumerate(script.get("shots") or []):
+        if isinstance(shot, dict):
+            sid = str(shot.get("index", shot.get("shot_id", idx + 1)))
+            targets.append((sid, shot))
+    hook = script.get("hook")
+    if isinstance(hook, dict):
+        targets.append(("hook", hook))
+
+    def _norm_entries(sid: str, frame_key: str, entries: list) -> None:
+        for ent in entries:
+            if not isinstance(ent, dict):
+                continue
+            raw = ent.get("position")
+            if not isinstance(raw, str) or not raw:
+                continue
+            norm = normalize_position_alias(raw)
+            if norm != raw:
+                ent["position"] = norm
+                changes.append({
+                    "shot_id": sid,
+                    "frame": frame_key,
+                    "entity": str(ent.get("name") or ""),
+                    "from": raw,
+                    "to": norm,
+                })
+
+    for sid, shot in targets:
+        fl = shot.get("frame_layouts")
+        if not isinstance(fl, dict):
+            continue
+        for key in ("ff", "lf"):
+            entries = fl.get(key)
+            if isinstance(entries, list):
+                _norm_entries(sid, key, entries)
+        kfs = fl.get("kfs")
+        if isinstance(kfs, list):
+            for k_idx, kf in enumerate(kfs):
+                if isinstance(kf, list):
+                    _norm_entries(sid, f"kf{k_idx}", kf)
+                elif isinstance(kf, dict) and isinstance(kf.get("entries"), list):
+                    _norm_entries(sid, f"kf{k_idx}", kf["entries"])
+    return changes
+
 # 远景/画远处是合法的构图位置提示，不应被当成“缺空间词”。
 # 09-19 真实产物「群演 站位 画远处」曾被 multi_person_staging 误报。
 DISTANT_POS_WORDS: Tuple[str, ...] = (

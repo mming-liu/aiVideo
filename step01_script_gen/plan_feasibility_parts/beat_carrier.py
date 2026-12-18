@@ -518,17 +518,14 @@ def apply_voice_order_projection(plan) -> tuple:
                   "mapping": {str(o): _old_to_new[o] for o in _new_order}}
 
 
-_PHYSICAL_IDENTITY_PROPS = ("身份证", "身份牌", "身份玉佩", "身份令牌")
 _NON_VISUAL_FACT_MARKERS = (
     "期满", "考中", "未婚", "已婚", "多年", "自幼", "实则", "暗中",
     "假装", "谎称", "心想", "心中", "暗自", "以为", "得知", "听说",
-    "暴富", "接掌家业",
+    "暴富", "接掌家业", "真实身份", "隐瞒身份",
 )
 
 
 def is_pure_visual_fact_infeasible(claim: str) -> bool:
     """Single source of truth: whether a claim cannot be conveyed by pure visual carrier alone."""
     text = str(claim or "")
-    for prop in _PHYSICAL_IDENTITY_PROPS:
-        text = text.replace(prop, "")
     return any(m in text for m in _NON_VISUAL_FACT_MARKERS)
