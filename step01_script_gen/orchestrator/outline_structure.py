@@ -285,6 +285,154 @@ def outline_structure_problems(plan) -> list:
                      % (_unk, _known))
     return _with_protocol_fields(_out)
 
+
+_VOICE_EVIDENCE_CLAUSE_SPLIT = re.compile(r"[，。；：、！？,.;:!?]+")
+_VOICE_EVIDENCE_SENTENCE_ENDS = frozenset("。！？!?…")
+_VOICE_EVIDENCE_WRAPPERS = " \t\r\n“”‘’「」『』\"'()（）"
+#: 只用结构与既有重合判据，不接作品词表：截断丢失核心由头通常表现为
+#: 缺失前缀命中主张要素，或载体从一个极短残句起头且前文还有完整分句。
+_VOICE_EVIDENCE_MIN_PREFIX = 3
+_VOICE_EVIDENCE_MIN_MID_CLAUSE_PREFIX = 2
+_VOICE_EVIDENCE_MAX_FRAGMENT_CLAUSE = 4
+
+
+def _voice_carrier_truncation_records(plan) -> list:
+    """声载体（台词/旁白）不得从必达事实原文证据的半句处起头、截掉关键前提."""
+    from shared.fact_metadata import split_claim_evidence
+    from step01_script_gen.plan_feasibility import (
+        CARRIER_RUN,
+        CARRIER_TERMS,
+        evidence_quotes,
+        fact_carrier,
+        iter_decl_refs,
+        norm_carrier_text,
+        plan_dialogue_lines,
+        plan_narration_entries,
+        shares_terms,
+    )
+
+    dialogue = plan_dialogue_lines(plan)
+    narration = plan_narration_entries(plan)
+    records: list = []
+
+    def _norm_projection(text: str) -> tuple[str, list[int]]:
+        kept: list[str] = []
+        offsets: list[int] = []
+        for pos, ch in enumerate(text):
+            if norm_carrier_text(ch):
+                kept.append(ch)
+                offsets.append(pos)
+        return "".join(kept), offsets
+
+    for fi, raw_fact in enumerate(plan.get("required_facts") or [], 1):
+        fact = str(raw_fact or "")
+        declaration = fact_carrier(fact)
+        if not declaration:
+            continue
+        carriers: list[tuple[str, int, str, str]] = []
+        seen: set[tuple[str, int]] = set()
+        for _a, _b, _ns, _ne, _beat, mode, idx in iter_decl_refs(declaration):
+            if mode == "台词" and isinstance(idx, int) and 1 <= idx <= len(dialogue):
+                key, text = ("dialogue", idx), dialogue[idx - 1]
+            elif mode == "旁白" and isinstance(idx, int) and 1 <= idx <= len(narration):
+                key, text = ("narration", idx), str(narration[idx - 1].get("text") or "")
+            else:
+                continue
+            if key in seen:
+                continue
+            seen.add(key)
+            normalized = norm_carrier_text(text)
+            if normalized:
+                carriers.append((key[0], key[1], text, normalized))
+        if not carriers:
+            continue
+        claim, evidence = split_claim_evidence(fact)
+        quotes = [str(q).strip() for q in evidence_quotes(evidence) if str(q).strip()]
+        if not quotes and evidence.strip():
+            quotes = [evidence.strip()]
+        for quote in quotes:
+            q_norm, offsets = _norm_projection(quote)
+            if not q_norm:
+                continue
+            hits = [
+                (q_norm.find(normalized), kind, idx, text)
+                for kind, idx, text, normalized in carriers
+                if normalized in q_norm
+            ]
+            if not hits:
+                continue
+            first_start = min(start for start, _kind, _idx, _text in hits)
+            if first_start <= 0:
+                continue
+            raw_prefix = quote[:offsets[first_start]]
+            clauses = _VOICE_EVIDENCE_CLAUSE_SPLIT.split(raw_prefix)
+            clause_norms = [norm_carrier_text(clause) for clause in clauses]
+            has_boundary = len(clauses) > 1
+            if has_boundary:
+                substantive = any(
+                    len(clause_norm) >= _VOICE_EVIDENCE_MIN_PREFIX
+                    for clause_norm in clause_norms
+                )
+            else:
+                substantive = (
+                    len(norm_carrier_text(raw_prefix))
+                    >= _VOICE_EVIDENCE_MIN_MID_CLAUSE_PREFIX
+                )
+            if not substantive:
+                continue
+            tail = raw_prefix.rstrip(_VOICE_EVIDENCE_WRAPPERS)
+            if (not tail or tail[-1] in _VOICE_EVIDENCE_SENTENCE_ENDS
+                    or tail[-1] in "：:"):
+                continue
+            claim_core_missing = bool(claim) and shares_terms(
+                raw_prefix, claim, CARRIER_TERMS
+            )
+            first_clause = _VOICE_EVIDENCE_CLAUSE_SPLIT.split(str(text))[0]
+            fragment_start = (
+                len(norm_carrier_text(first_clause))
+                <= _VOICE_EVIDENCE_MAX_FRAGMENT_CLAUSE
+            )
+            # 仅当被截掉的开头确实触及事实主张，或台词从极短残句起头且
+            # 前文还有完整内容时拦截；合法长台词的中段完整分句替换不误报。
+            if not (
+                claim_core_missing
+                or (
+                    fragment_start
+                    and any(len(clause_norm) >= CARRIER_RUN for clause_norm in clause_norms)
+                )
+            ):
+                continue
+            prefix_show = " ".join(raw_prefix.strip().split())
+            if len(prefix_show) > 48:
+                prefix_show = prefix_show[:48] + "…"
+            for start, kind, idx, text in hits:
+                if start != first_start:
+                    continue
+                line_show = " ".join(str(text).strip().split())
+                if len(line_show) > 28:
+                    line_show = line_show[:28] + "…"
+                label = ("台词 D%d" if kind == "dialogue" else "旁白 N%d") % idx
+                records.append({
+                    "code": "carrier_fact_voice_truncated",
+                    "kind": kind,
+                    "index": idx,
+                    "path": ("dialogue_lines[%d]" if kind == "dialogue"
+                             else "narration_lines[%d]") % (idx - 1),
+                    "required_fact_index": fi,
+                    "reason": (
+                        "F%d 的声载体 %s 从原文证据的半句处起头，丢失了该必达事实的关键前半段"
+                        "（被截去的开头：「%s」；载体起句：「%s」）。须补全为从完整句首开始的"
+                        "连续原文，或改由能覆盖该事实的载体承载"
+                        % (fi, label, prefix_show, line_show)
+                    ),
+                    "basis": (
+                        "必达事实的声载体完整性：台词/旁白须保留原文证据的完整句首与关键前提，"
+                        "不得截去承载事实所需的开头信息"
+                    ),
+                })
+    return records
+
+
 def plan_acceptance_problems(plan, novel_text: str = "", *,
                              budget_max: float | None = None) -> list:
     """**唯一的计划验收入口**（复核第 31 轮第 2 条）：结构 / 原文 / 承载 / 预算.
@@ -343,6 +491,7 @@ def plan_acceptance_problems(plan, novel_text: str = "", *,
     _out.extend(carrier_relation_records(
         plan.get("shot_beats") or [], len(plan_dialogue_lines(plan)),
         len(plan_narration_entries(plan))))
+    _out.extend(_voice_carrier_truncation_records(plan))
     _out = _with_protocol_fields(_out)
     _rep = evaluate_plan(plan, novel_text=novel_text, budget_max=budget_max)
     # ---- R3：给每条记录补上**实体稳定身份**（编号域明确时才补，不猜）----

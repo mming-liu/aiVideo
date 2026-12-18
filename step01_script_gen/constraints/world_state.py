@@ -12,8 +12,8 @@ from typing import NamedTuple
 
 from shared.frame_world_projection import frame_hair_override, persistent_injury_state
 from shared.spatial_contract import (
-    ABSENT, _check_coverage, _register_spaces, frame_entries_of, is_v1, spatial_contract_findings,
-    verified_spatial_transition_indexes,
+    ABSENT, _check_coverage, _register_spaces, _shot_timeline, _spatial_shots,
+    frame_entries_of, is_v1, spatial_contract_findings, verified_spatial_transition_indexes,
 )
 from step01_script_gen.constraints.staging import is_vehicle_category, registered_vehicle_asset
 
@@ -994,8 +994,21 @@ def changed_world_shots(script, baseline) -> set[str]:
 _TRANSITION_STATE_PLACEHOLDERS = frozenset({"", "present", "on_screen", "off_screen", "ground"})
 
 
+def _parent_child_space_states(first: str, second: str, regions: dict[str, set]) -> bool:
+    """Whether two concrete states are only parent space vs one of its regions."""
+    if first in regions and second.startswith(first + ":"):
+        return second[len(first) + 1:] in regions[first]
+    if second in regions and first.startswith(second + ":"):
+        return first[len(second) + 1:] in regions[second]
+    return False
+
+
 def repair_linked_spatial_bindings(script: dict) -> list[dict]:
-    """确定性联动修复：仅补齐空缺道具 space_id（同步对齐非载具/full 同帧 ground 人物）与状态词转移端点."""
+    """确定性联动修复：补齐空缺空间绑定，收口已核实无位移的同域转移自环.
+
+    只处理空缺 props/ground support、状态词转移端点，以及可从实际起止帧状态
+    确定收口的 ``from == to`` 自环；其余跨空间矛盾原样留给空间契约硬拦截。
+    """
     if not isinstance(script, dict) or not is_v1(script):
         return []
     regions = _register_spaces(script, [])
@@ -1112,6 +1125,7 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
                         })
 
         pruned_trs = []
+        timeline_lookup = None
         for tr in _seq(shot.get("spatial_transitions")):
             if not isinstance(tr, dict):
                 pruned_trs.append(tr)
@@ -1146,6 +1160,46 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
                     "entity": name, "action": "prune_noop_absent_transition",
                 })
                 continue
+            origin, destination = _s(tr.get("from")), _s(tr.get("to"))
+            if origin and origin == destination and origin in valid_endpoints:
+                if timeline_lookup is None:
+                    _shots, by_index = _spatial_shots(script)
+                    timeline = _shot_timeline(sid_shot, shot, by_index)
+                    timeline_lookup = (
+                        {fid: i for i, (fid, _states) in enumerate(timeline)},
+                        {fid: states for fid, states in timeline},
+                    )
+                order, frame_states = timeline_lookup
+                start_fid, end_fid = _s(tr.get("start")), _s(tr.get("end"))
+                if (start_fid in order and end_fid in order
+                        and order[start_fid] < order[end_fid]):
+                    actual_from = frame_states[start_fid].get(name)
+                    actual_to = frame_states[end_fid].get(name)
+                    if actual_from not in valid_endpoints:
+                        actual_from = None
+                    if actual_to not in valid_endpoints:
+                        actual_to = None
+                    if actual_from is not None and actual_to is not None:
+                        if actual_from == actual_to:
+                            changes.append({
+                                "shot_id": sid_shot, "field": "spatial_transitions",
+                                "entity": name, "action": "prune_noop_self_loop",
+                                "from": origin, "to": destination,
+                            })
+                            continue
+                        if _parent_child_space_states(actual_from, actual_to, regions):
+                            if origin != actual_from:
+                                tr["from"] = actual_from
+                                changes.append({
+                                    "shot_id": sid_shot, "field": "spatial_transitions.from",
+                                    "entity": name, "from": origin, "to": actual_from,
+                                })
+                            if destination != actual_to:
+                                tr["to"] = actual_to
+                                changes.append({
+                                    "shot_id": sid_shot, "field": "spatial_transitions.to",
+                                    "entity": name, "from": destination, "to": actual_to,
+                                })
             pruned_trs.append(tr)
         if isinstance(shot.get("spatial_transitions"), list) and len(pruned_trs) != len(shot["spatial_transitions"]):
             shot["spatial_transitions"] = pruned_trs

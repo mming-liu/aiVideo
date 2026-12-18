@@ -3229,6 +3229,12 @@ _TIME_TRANSITION_MARKERS = (
     "清晨", "黄昏", "日落", "西下", "时辰已过", "转眼", "片刻后入夜",
     "淡入", "淡出", "叠化", "闪黑", "黑场",
 )
+#: W17.1：自然中文时段过渡的**结构**补充，不再逐词穷举短语。
+#: 例：由傍晚做晚餐「推进至夜色」；保留上面的既有标记表以兼容历史稿件。
+_TIME_TRANSITION_RE = re.compile(
+    r"(?:推进|过渡|转|进入|步入|渐|已)(?:至|入|成|为)?"
+    r"(?:夜|夜色|黑夜|夜晚|暮|暮色|黄昏|清晨|黎明|白天|天明)"
+)
 
 
 _NEG_PREFIXES = ("没有", "未曾", "并未", "不曾", "绝不", "没", "未", "勿", "不")
@@ -3645,7 +3651,8 @@ def _time_of_day_issues(script: dict) -> list[Issue]:
             prev_s.get("lf_desc"), prev_s.get("clip_transition"),
             cur_s.get("context_bridge"), cur_s.get("ff_desc"), cur_s.get("motion_desc"),
         ))
-        if any(m in trans_text for m in _TIME_TRANSITION_MARKERS):
+        if (any(m in trans_text for m in _TIME_TRANSITION_MARKERS)
+                or _TIME_TRANSITION_RE.search(trans_text)):
             continue
         prev_sid = prev_s.get("index", i)
         cur_sid = cur_s.get("index", i + 1)

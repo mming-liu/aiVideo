@@ -465,3 +465,290 @@ def test_w16_3_multi_person_staging_position_reports_frame_and_field_path():
         assert "画上方/画下方" in items[0]["message"]
         valid, invalid = validate_repair_targets(items[0]["repair_targets"], {"shot_8": shot})
         assert len(valid) == 1 and not invalid
+
+
+def test_w17_1_time_transition_structural_pattern_and_true_jump_rejection():
+    from step01_script_gen.quality_issues import _time_of_day_issues
+
+    def _scene(bridge):
+        return {
+            "shots": [
+                {"index": 3, "scene": "荷塘", "time_of_day": "dusk",
+                 "ff_desc": "黄昏荷塘", "lf_desc": "余晖渐暗"},
+                {"index": 4, "scene": "荷塘", "time_of_day": "night",
+                 "context_bridge": bridge, "ff_desc": "月下荷塘", "lf_desc": "月色清照"},
+            ]
+        }
+
+    for bridge in (
+        "由傍晚做晚餐推进至夜色，弦月斜挑",
+        "镜头过渡入夜",
+        "画面渐成夜色",
+        "时间已至夜晚",
+        "转入黑夜",
+    ):
+        assert _time_of_day_issues(_scene(bridge)) == [], bridge
+    jumps = _time_of_day_issues(_scene("仍在小舟上，延续前镜动作与构图"))
+    assert [issue.code for issue in jumps] == ["time_of_day_jump"]
+
+
+def _w17_spatial_doc(*, prev_lf, current_ff, current_lf, transitions):
+    def _support(state):
+        if ":" in state:
+            space, region = state.split(":", 1)
+            return {"id": space, "region_id": region}
+        return {"id": state}
+
+    def _coverage(state):
+        space, separator, region = state.partition(":")
+        included = [region] if separator else ["bank"]
+        return {
+            "coverage": "partial",
+            "space_id": space,
+            "included_regions": included,
+        }
+
+    shot1 = {
+        "index": 1,
+        "duration_sec": 6.0,
+        "prompt": "甲在湾堤",
+        "ff_desc": "甲在湾堤",
+        "lf_desc": "甲在湾堤",
+        "motion_desc": "甲在湾堤",
+        "frame_coverage": {"ff": _coverage(prev_lf), "lf": _coverage(prev_lf)},
+        "frame_layouts": {
+            "ff": [{"name": "甲", "presence": "present", "on_screen": True,
+                    "support": _support(prev_lf)}],
+            "lf": [{"name": "甲", "presence": "present", "on_screen": True,
+                    "support": _support(prev_lf)}],
+        },
+        "frame_prop_states": {"ff": [], "lf": []},
+        "spatial_transitions": [],
+    }
+    shot2 = {
+        "index": 2,
+        "duration_sec": 6.0,
+        "prompt": "甲行动",
+        "ff_desc": "甲在画面中",
+        "lf_desc": "甲在画面中",
+        "motion_desc": "甲行动",
+        "spatial_continuity": {"mode": "continuous", "prev_shot": 1},
+        "frame_coverage": {"ff": _coverage(current_ff), "lf": _coverage(current_lf)},
+        "frame_layouts": {
+            "ff": [{"name": "甲", "presence": "present", "on_screen": True,
+                    "support": _support(current_ff)}],
+            "lf": [{"name": "甲", "presence": "present", "on_screen": True,
+                    "support": _support(current_lf)}],
+        },
+        "frame_prop_states": {"ff": [], "lf": []},
+        "spatial_transitions": copy.deepcopy(transitions),
+    }
+    return {
+        "title": "t",
+        "chapter_index": 1,
+        "characters": [{"identifier": "甲"}],
+        "spatial_contract": {
+            "version": 1,
+            "spaces": [
+                {"id": "sp_bay", "kind": "area", "name": "湾堤",
+                 "regions": [{"id": "bank", "name": "堤岸"}]},
+                {"id": "sp_boat", "kind": "vehicle", "name": "小舟",
+                 "regions": [{"id": "stern", "name": "船梢"}]},
+            ],
+        },
+        "shots": [shot1, shot2],
+    }
+
+
+def test_w17_2_self_loop_same_actual_state_is_pruned_and_idempotent():
+    from step01_script_gen.constraints import world_state as ws
+
+    doc = _w17_spatial_doc(
+        prev_lf="sp_bay:bank", current_ff="sp_bay:bank", current_lf="sp_bay:bank",
+        transitions=[{
+            "name": "甲", "event": "原地停留", "start": "prev", "end": "ff",
+            "from": "sp_bay:bank", "to": "sp_bay:bank",
+        }],
+    )
+    changes = ws.repair_linked_spatial_bindings(doc)
+    assert doc["shots"][1]["spatial_transitions"] == []
+    assert any(c.get("action") == "prune_noop_self_loop" for c in changes)
+    assert [r for r in ws.spatial_admission_findings(doc)
+            if r["severity"] in ("hard", "visual_risk")] == []
+    assert ws.repair_linked_spatial_bindings(doc) == []
+
+
+@pytest.mark.parametrize(
+    "prev_lf,current_ff,current_lf,expected",
+    [
+        ("sp_bay", "sp_bay:bank", "sp_bay:bank", ("sp_bay", "sp_bay:bank")),
+        ("sp_bay:bank", "sp_bay", "sp_bay", ("sp_bay:bank", "sp_bay")),
+    ],
+)
+def test_w17_2_parent_child_self_loop_aligns_to_actual_endpoints(
+    prev_lf, current_ff, current_lf, expected
+):
+    from step01_script_gen.constraints import world_state as ws
+
+    doc = _w17_spatial_doc(
+        prev_lf=prev_lf, current_ff=current_ff, current_lf=current_lf,
+        transitions=[{
+            "name": "甲", "event": "同域移动", "start": "prev", "end": "ff",
+            "from": "sp_bay:bank", "to": "sp_bay:bank",
+        }],
+    )
+    changes = ws.repair_linked_spatial_bindings(doc)
+    transition = doc["shots"][1]["spatial_transitions"][0]
+    assert (transition["from"], transition["to"]) == expected
+    assert changes
+    assert [r for r in ws.spatial_admission_findings(doc)
+            if r["severity"] in ("hard", "visual_risk")] == []
+    assert ws.repair_linked_spatial_bindings(doc) == []
+
+
+def test_w17_2_cross_space_self_loop_remains_for_spatial_contract_rejection():
+    from shared.spatial_contract import spatial_contract_findings
+    from step01_script_gen.constraints import world_state as ws
+
+    doc = _w17_spatial_doc(
+        prev_lf="sp_bay:bank", current_ff="sp_boat:stern", current_lf="sp_boat:stern",
+        transitions=[{
+            "name": "甲", "event": "跨空间移动", "start": "prev", "end": "ff",
+            "from": "sp_bay:bank", "to": "sp_bay:bank",
+        }],
+    )
+    before = copy.deepcopy(doc["shots"][1]["spatial_transitions"])
+    assert ws.repair_linked_spatial_bindings(doc) == []
+    assert doc["shots"][1]["spatial_transitions"] == before
+    hard = [r for r in spatial_contract_findings(doc) if r["severity"] == "hard"]
+    assert any(r["code"] == "spatial_transition_mismatch" and r["shot_id"] == 2 for r in hard)
+
+
+def test_w17_2_projection_aligns_domain_self_loop_and_second_projection_is_idempotent():
+    doc = _w17_spatial_doc(
+        prev_lf="sp_bay", current_ff="sp_bay:bank", current_lf="sp_bay:bank",
+        transitions=[{
+            "name": "甲", "event": "同域移动", "start": "prev", "end": "ff",
+            "from": "sp_bay:bank", "to": "sp_bay:bank",
+        }],
+    )
+    changes = []
+    projected = mcm.project_submission_candidate(
+        doc, "", label="w17-test", linked_changes_out=changes
+    )
+    transition = projected["shots"][1]["spatial_transitions"][0]
+    assert (transition["from"], transition["to"]) == ("sp_bay", "sp_bay:bank")
+    assert any(c.get("shot_id") == 2 and c.get("to") == "sp_bay" for c in changes)
+    assert projected["script_revision"] == compute_script_revision(projected)
+
+    changes2 = []
+    projected2 = mcm.project_submission_candidate(
+        projected, "", label="w17-test", linked_changes_out=changes2
+    )
+    assert changes2 == []
+    assert projected2 == projected
+    assert compute_script_revision(projected2) == compute_script_revision(projected)
+
+
+def _w17_dialogue_plan(voice_text):
+    from step01_script_gen.lightweight_plan import build_plan
+
+    novel = "甲说道：“我要连夜过河，给东岸的姐姐送药。”乙点头。\n"
+    answer = {
+        "characters": ["甲", "乙"],
+        "emotional_arc": "急切",
+        "climax": "甲要连夜过河送药",
+        "end_hook": "甲请求连夜送药",
+        "omittable": [],
+        "events": [{"summary": "甲请求连夜送药", "beats": [{
+            "text": "甲开口请求连夜过河送药",
+            "purpose": "说明必须连夜过河",
+            "source": "甲说道：“我要连夜过河，给东岸的姐姐送药。”",
+            "voice_kind": "dialogue",
+            "voice_text": voice_text,
+            "speaker": "甲",
+        }]}],
+        "facts": [{
+            "claim": "甲要连夜过河给东岸的姐姐送药",
+            "evidence": "甲说道：“我要连夜过河，给东岸的姐姐送药。”",
+            "event": 1,
+            "beat": 1,
+            "carrier": "voice",
+        }],
+        "fatal_victims": [],
+    }
+    plan, problems = build_plan(answer, novel)
+    assert problems == [] and plan is not None
+    return plan, novel
+
+
+def _w17_narration_plan(voice_text):
+    from step01_script_gen.lightweight_plan import build_plan
+
+    novel = "甲说：“快走。”\n船到河心，忽然起了大风，船身摇晃。\n"
+    answer = {
+        "characters": ["甲"],
+        "emotional_arc": "危急",
+        "climax": "河心大风",
+        "end_hook": "船身摇晃",
+        "omittable": [],
+        "events": [{"summary": "催促后遇风", "beats": [
+            {
+                "text": "甲催促快走",
+                "purpose": "发出指令",
+                "source": "甲说：“快走。”",
+                "voice_kind": "dialogue",
+                "voice_text": "快走。",
+                "speaker": "甲",
+            },
+            {
+                "text": "河心大风，船身摇晃",
+                "purpose": "交代险情",
+                "source": "船到河心，忽然起了大风，船身摇晃。",
+                "voice_kind": "narration",
+                "voice_text": voice_text,
+                "speaker": "",
+            },
+        ]}],
+        "facts": [{
+            "claim": "船到河心忽然起大风，船身摇晃",
+            "evidence": "船到河心，忽然起了大风，船身摇晃。",
+            "event": 1,
+            "beat": 2,
+            "carrier": "voice",
+        }],
+        "fatal_victims": [],
+    }
+    plan, problems = build_plan(answer, novel)
+    assert problems == [] and plan is not None
+    return plan, novel
+
+
+def test_w17_3_plan_acceptance_blocks_dialogue_prefix_truncation_and_allows_complete_line():
+    from step01_script_gen.outline import plan_acceptance_problems
+
+    complete, novel = _w17_dialogue_plan("我要连夜过河，给东岸的姐姐送药。")
+    assert plan_acceptance_problems(complete, novel) == []
+
+    truncated, novel = _w17_dialogue_plan("给东岸的姐姐送药。")
+    problems = plan_acceptance_problems(truncated, novel)
+    assert [p.get("code") for p in problems] == ["carrier_fact_voice_truncated"]
+    hit = problems[0]
+    assert hit.get("kind") == "dialogue" and hit.get("index") == 1
+    assert hit.get("path") == "dialogue_lines[0]"
+    assert "F1" in hit.get("reason", "") and "关键前半段" in hit.get("reason", "")
+
+
+def test_w17_3_plan_acceptance_blocks_narration_prefix_truncation_and_allows_complete_line():
+    from step01_script_gen.outline import plan_acceptance_problems
+
+    complete, novel = _w17_narration_plan("船到河心，忽然起了大风，船身摇晃。")
+    assert plan_acceptance_problems(complete, novel) == []
+
+    truncated, novel = _w17_narration_plan("忽然起了大风，船身摇晃。")
+    problems = plan_acceptance_problems(truncated, novel)
+    assert [p.get("code") for p in problems] == ["carrier_fact_voice_truncated"]
+    hit = problems[0]
+    assert hit.get("kind") == "narration" and hit.get("index") == 1
+    assert hit.get("path") == "narration_lines[0]"
+    assert "F1" in hit.get("reason", "") and "关键前半段" in hit.get("reason", "")
