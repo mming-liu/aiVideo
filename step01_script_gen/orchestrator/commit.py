@@ -573,9 +573,13 @@ def compress_minor_overtime_silent_shots(script: dict, *, max_sec: "float | None
     return True
 
 
-def project_submission_candidate(script, novel_text, *, label, repaired_shot_indices=(), require_world_state=False):
+def project_submission_candidate(script, novel_text, *, label, repaired_shot_indices=(), require_world_state=False,
+                               linked_changes_out=None):
     """Single deterministic projection for submission and resume preflight."""
-    from step01_script_gen.constraints.world_state import blocking_generated_world_state_findings
+    from step01_script_gen.constraints.world_state import (
+        blocking_generated_world_state_findings,
+        repair_linked_spatial_bindings,
+    )
     from step01_script_gen.director_projection import is_director_projection
     # 投影算法只此一份（离线交付工具调同一个函数）：复制、hook 归一、finalize、
     # 剥运行字段、绑 revision。返回错误 ⇒ 由调用方决定 BLOCK。
@@ -594,7 +598,10 @@ def project_submission_candidate(script, novel_text, *, label, repaired_shot_ind
             raise _mfz.FinalizeError(
                 "; ".join(f"{i.code}@shot{i.shot_id}: {i.message}" for i in _inv)
             )
-        _mrt.ensure_script_revision(_out)
+    _linked = repair_linked_spatial_bindings(_out)
+    if linked_changes_out is not None and _linked:
+        linked_changes_out.extend(_linked)
+    _mrt.ensure_script_revision(_out)
     return _out
 
 
@@ -792,6 +799,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     #   就被调了一次。）
     _effect_state: dict = {"repaired_shot_indices": set(restored_shot_indices), "revision": ""}
 
+    _linked_spatial_changes: list = []
+
     def _finalize(_s):
         if is_director_projection(_s) and director_repair is None:
             raise _mfz.FinalizeError("Director commit requires a verified Authoring IR session")
@@ -802,7 +811,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 raise _mfz.FinalizeError(str(exc)) from exc
         return project_submission_candidate(
             _s, novel_text, label=label, require_world_state=require_world_state,
-            repaired_shot_indices=_effect_state["repaired_shot_indices"])
+            repaired_shot_indices=_effect_state["repaired_shot_indices"],
+            linked_changes_out=_linked_spatial_changes)
 
     try:
         script = _finalize(script)
@@ -824,12 +834,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
 
     # Missing identities are not a creative-semantic disagreement. Stop before
     # sending an audit on an unusable spatial contract; CP2 remains resumable.
-    from step01_script_gen.constraints.world_state import (
-        repair_linked_spatial_bindings,
-        spatial_binding_findings,
-    )
+    from step01_script_gen.constraints.world_state import spatial_binding_findings
 
-    _linked_spatial_changes = repair_linked_spatial_bindings(script)
     if _linked_spatial_changes:
         summary["linked_spatial_repairs"] = _linked_spatial_changes
         _mrt._logger.info(

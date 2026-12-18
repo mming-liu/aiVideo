@@ -479,7 +479,58 @@ def attach_gate_metadata(payload: dict, script: dict, *, stage: str) -> dict:
     if "blocking" in payload and "status" not in payload:
         payload["status"] = "BLOCK" if payload.get("blocking") else "PASS"
     payload["script_revision"] = revision
+    payload["script_revision_version"] = SCRIPT_REVISION_VERSION
     return payload
+
+
+def _verified_legacy_v3_artifact(artifact_path: Path | None, script: dict) -> bool:
+    """True only when `artifact_path` is an untampered pre-v4 artifact signed by a COMMITTED manifest."""
+    if artifact_path is None or artifact_path.name not in STEP01_ARTIFACT_FILES:
+        return False
+    ch_dir = artifact_path.parent
+    manifest_path = ch_dir / STEP01_COMMIT_FILENAME
+    script_path = ch_dir / "script_result.json"
+    if not manifest_path.is_file() or not artifact_path.is_file() or not script_path.is_file():
+        return False
+    try:
+        manifest = load_gate(manifest_path)
+    except QualityGateError:
+        return False
+    if str(manifest.get("status") or "").strip().upper() != "COMMITTED":
+        return False
+    if manifest.get("script_revision_version") is not None:
+        return False
+    artifacts = manifest.get("artifacts") or {}
+    art_item = artifacts.get(artifact_path.name)
+    scr_item = artifacts.get("script_result.json")
+    if not isinstance(art_item, dict) or not isinstance(scr_item, dict):
+        return False
+    if sha1_file(artifact_path) != str(art_item.get("sha1") or ""):
+        return False
+    if sha1_file(script_path) != str(scr_item.get("sha1") or ""):
+        return False
+    try:
+        import json as _json
+        disk_script = _json.loads(script_path.read_text(encoding="utf-8"))
+    except Exception:
+        return False
+    return compute_script_revision(script) == compute_script_revision(disk_script)
+
+
+def _resolve_expected_revision(record: dict, script: dict, *, stage: str,
+                               artifact_path: Path | None = None) -> str:
+    raw_ver = record.get("script_revision_version")
+    if raw_ver is not None:
+        try:
+            ver = int(raw_ver)
+        except (TypeError, ValueError) as exc:
+            raise QualityGateError(f"{stage} invalid script_revision_version: {raw_ver!r}") from exc
+        if ver not in KNOWN_REVISION_VERSIONS:
+            raise QualityGateError(f"{stage} unsupported script_revision_version: {ver}")
+        return script_revision_for_version(script, ver)
+    if _verified_legacy_v3_artifact(artifact_path, script):
+        return script_revision_for_version(script, 3)
+    return ensure_script_revision(script)
 
 
 def load_gate(report_path: Path) -> dict:
@@ -567,7 +618,7 @@ def require_semantic_gate(quality_path: Path, audit_path: Path, script: dict,
     _require_duration_band(quality, stage)
     audit = load_gate(audit_path)
     _require_duration_band(audit, stage)
-    revision = ensure_script_revision(script)
+    revision = _resolve_expected_revision(audit, script, stage=stage, artifact_path=audit_path)
     if str(audit.get("status") or "").strip().lower() != "ok":
         raise QualityGateError(
             f"{stage} semantic audit is not ok: status={audit.get('status') or 'missing'}"
@@ -1024,7 +1075,19 @@ def verify_step01_commit_manifest(chapter_dir: Path, script: dict,
             )
         revision = script_revision_for_version(script, ver)
     else:
-        # Pre-v4 historical manifests did not record script_revision_version; verify under v3.
+        # Pre-v4 historical manifests did not record script_revision_version; verify under v3
+        # only when in-memory script matches on-disk script_result.json (prevents speech tampering).
+        script_path = Path(chapter_dir) / "script_result.json"
+        if script_path.is_file():
+            import json as _json
+            try:
+                disk_script = _json.loads(script_path.read_text(encoding="utf-8"))
+            except Exception as exc:
+                raise QualityGateError(f"{stage} script_result.json unreadable: {exc}") from exc
+            if compute_script_revision(script) != compute_script_revision(disk_script):
+                raise QualityGateError(
+                    f"{stage} script differs from committed script_result.json under current revision"
+                )
         revision = script_revision_for_version(script, 3)
     manifest_rev = str(manifest.get("script_revision") or "").strip()
     if manifest_rev != revision:
@@ -1326,7 +1389,7 @@ def require_gate(report_path: Path, script: dict, *, stage: str,
     if (stage.startswith("step01") or str(report.get("source") or "").startswith("step01")
             or Path(report_path).name == "step01_quality.json"):
         _require_duration_band(report, stage)
-    revision = ensure_script_revision(script)
+    revision = _resolve_expected_revision(report, script, stage=stage, artifact_path=Path(report_path))
     report_revision = str(report.get("script_revision") or "").strip()
     if not report_revision or report_revision != revision:
         raise QualityGateError(

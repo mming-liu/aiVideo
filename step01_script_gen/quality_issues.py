@@ -2918,10 +2918,12 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
                            delivered[0])
             pure_voice = bool(kinds) and not (kinds - {_FC_DIALOGUE, _FC_NARRATION})
             pure_visual = bool(kinds) and not (kinds & {_FC_DIALOGUE, _FC_NARRATION})
-            claim_clauses = [p.strip() for p in re.split(r"[，,；;。、]+", claim) if len(p.strip()) >= 3]
-            unexpressible_visual = pure_visual and (
-                len(claim_clauses) >= 4 or (len(claim_clauses) >= 3 and len(claim) >= 30)
+            _non_visual_markers = (
+                "期满", "考中", "未婚", "已婚", "出身", "身份",
+                "多年来", "自幼", "原本", "实则", "暗中", "假装", "谎称",
+                "心想", "心中", "暗自", "以为", "得知", "听说",
             )
+            unexpressible_visual = pure_visual and any(m in claim for m in _non_visual_markers)
             targets = _fc_repair_targets(primary, kinds, with_ref=False)
             field_path = (targets[0]["field_path"] if targets else "motion_desc")
             shot_ids = [s.get("index") for s in delivered
@@ -3335,7 +3337,11 @@ def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
                 k in desc for k in ("前行", "划", "坐", "立", "卧", "船上", "二人", "众人")
             )
             _visible_back_only = empty_hit == "只剩" and any(
-                k in desc for k in ("背影", "身影", "人影")
+                "只剩" in c
+                and any(k in c for k in ("背影", "身影", "人影"))
+                and not _has_unnegated_marker(c, _EXIT_HIDDEN_MARKERS)
+                and not any(neg in c for neg in ("没有", "无", "不见", "不再"))
+                for c in clauses
             )
             active_clauses = [c for c in clauses if not _has_unnegated_marker(c, _EXIT_HIDDEN_MARKERS)]
             any_named_active = any(

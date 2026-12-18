@@ -1143,7 +1143,7 @@ def main() -> int:
                 script,
                 chars,
                 character_bank,
-                chapter_num=int(getattr(_mrt, "CHAPTER_INDEX", 1) or 1),
+                chapter_num=int(getattr(_mrt, "NOVEL_CHAPTER", 1) or 1),
                 baseline_bank=_baseline_character_bank,
                 logger=_mrt._logger,
             )

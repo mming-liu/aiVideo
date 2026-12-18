@@ -1,0 +1,219 @@
+"""W14 regression tests: cross-chapter registration, projection consistency, v3/v4 downstream gates, back-figure scope, punctuation-invariant routing."""
+from __future__ import annotations
+
+import copy
+import json
+
+import pytest
+
+from shared.character_bank import CharacterBank
+from shared.quality_gate import (
+    QUALITY_RULE_VERSION,
+    SCRIPT_REVISION_VERSION,
+    QualityGateError,
+    attach_gate_metadata,
+    build_step01_commit_manifest,
+    compute_script_revision,
+    require_step01_upstream,
+    script_revision_for_version,
+    verify_step01_commit_manifest,
+    write_step01_commit_manifest,
+)
+from step01_script_gen.character_identity import reconcile_candidate_characters_with_bank
+from step01_script_gen.orchestrator import commit as mcm
+from step01_script_gen.quality_issues import (
+    _frame_layout_desc_contradiction_issues,
+    _required_fact_delivery_issues,
+)
+from step01_script_gen.rule_registry import classify_issue_responsibility
+
+
+def test_w14_1_cross_chapter_first_chapter_and_block_isolation(tmp_path):
+    disk_path = tmp_path / "bank.json"
+    disk_bank = CharacterBank(str(disk_path))
+    disk_bank.register_character("甲", "黑衣", "冷峻", 1)
+    disk_bank.save()
+
+    mem_bank = disk_bank.clone_in_memory()
+    script = {
+        "characters": [
+            {"identifier": "乙", "static_features": "白衣", "dynamic_features": "沉稳"},
+        ],
+        "shots": [{
+            "index": 1,
+            "frame_layouts": {"ff": [{"name": "乙", "presence": "present"}], "lf": []},
+        }],
+    }
+    chars, diff = reconcile_candidate_characters_with_bank(
+        script, [], mem_bank, chapter_num=2, baseline_bank=disk_bank,
+    )
+    assert any(c["identifier"] == "乙" for c in chars)
+    assert mem_bank.get_character("乙")["first_chapter"] == 2
+    # Disk bank must remain untouched (e.g. if BLOCK occurs before commit)
+    reloaded = CharacterBank(str(disk_path))
+    assert reloaded.get_character("乙") is None
+
+
+def test_w14_2_project_submission_candidate_includes_linked_spatial_and_is_idempotent():
+    script = {
+        "title": "t",
+        "chapter_index": 1,
+        "characters": [{"identifier": "甲"}],
+        "spatial_contract": {
+            "version": 1,
+            "spaces": [{"id": "sp_yard", "kind": "area", "name": "庭院"}],
+        },
+        "shots": [{
+            "index": 1,
+            "duration_sec": 3.0,
+            "prompt": "p",
+            "ff_desc": "甲站在庭院中",
+            "lf_desc": "甲站在庭院中",
+            "motion_desc": "甲站在庭院中",
+            "frame_coverage": {
+                "ff": {"coverage": "partial", "space_id": "sp_yard"},
+                "lf": {"coverage": "partial", "space_id": "sp_yard"},
+            },
+            "frame_layouts": {
+                "ff": [{"name": "甲", "presence": "present", "on_screen": True, "support": {"kind": "ground"}}],
+                "lf": [{"name": "甲", "presence": "present", "on_screen": True, "support": {"kind": "ground"}}],
+            },
+            "frame_prop_states": {"ff": [], "lf": []},
+        }],
+    }
+    changes = []
+    projected = mcm.project_submission_candidate(script, "", label="test", linked_changes_out=changes)
+    assert changes
+    assert projected["shots"][0]["frame_layouts"]["ff"][0]["support"] == {"id": "sp_yard"}
+    assert projected["script_revision"] == compute_script_revision(projected)
+
+    # Idempotent second projection (e.g. resume preflight vs commit)
+    changes2 = []
+    projected2 = mcm.project_submission_candidate(projected, "", label="test", linked_changes_out=changes2)
+    assert changes2 == []
+    assert compute_script_revision(projected2) == compute_script_revision(projected)
+
+
+def _write_step01_bundle(ch_dir, script, *, legacy_v3: bool, monkeypatch):
+    from shared.config import duration_band
+    from step01_script_gen.orchestrator.scoring import _quality_rule_sources
+
+    band = duration_band()
+    fp = _quality_rule_sources(script)
+    rev = script_revision_for_version(script, 3) if legacy_v3 else compute_script_revision(script)
+    quality = {
+        "status": "PASS",
+        "blocking": False,
+        "issues": [],
+        "source": "step01.quality_gate",
+        "report_type": "quality_gate",
+        "rule_version": QUALITY_RULE_VERSION,
+        "rule_source_fingerprint": fp,
+        "duration_band": band,
+        "script_revision": rev,
+    }
+    audit = {
+        "status": "ok",
+        "audit_scope": "full",
+        "issues": [],
+        "input_revision": rev,
+        "rule_source_fingerprint": fp,
+        "duration_band": band,
+    }
+    if not legacy_v3:
+        attach_gate_metadata(quality, script, stage="step01.quality_gate")
+        audit["script_revision_version"] = SCRIPT_REVISION_VERSION
+
+    (ch_dir / "script_result.json").write_text(json.dumps(script, ensure_ascii=False), encoding="utf-8")
+    (ch_dir / "step01_quality.json").write_text(json.dumps(quality, ensure_ascii=False), encoding="utf-8")
+    (ch_dir / "step01_audit.json").write_text(json.dumps(audit, ensure_ascii=False), encoding="utf-8")
+
+    manifest = build_step01_commit_manifest(
+        run_id="r1", created_at="2026-01-01T00:00:00", revision=rev,
+        rule_source_fingerprint=fp, rule_version="1", audit_scope="full",
+        chapter_dir=ch_dir, status="COMMITTED",
+    )
+    if legacy_v3:
+        manifest.pop("script_revision_version", None)
+    write_step01_commit_manifest(ch_dir, manifest)
+
+
+def test_w14_3_downstream_admission_legacy_v3_and_v4_speech_tamper_rejection(tmp_path, monkeypatch):
+    script = {
+        "title": "t",
+        "chapter_index": 1,
+        "characters": [{"identifier": "甲"}],
+        "shots": [{
+            "index": 1,
+            "prompt": "p",
+            "duration_sec": 90.0,
+            "speech": {"windows": [{"voice_ref": "D1", "speaker": "甲", "speaker_visibility": "on_screen"}]},
+        }],
+    }
+    # 1. Signed legacy v3 bundle passes both step01 and step02a downstream gates
+    legacy_dir = tmp_path / "legacy" / "chapter_001"
+    legacy_dir.mkdir(parents=True)
+    _write_step01_bundle(legacy_dir, script, legacy_v3=True, monkeypatch=monkeypatch)
+    require_step01_upstream(legacy_dir, script, stage="step01", expected_chapter=1)
+    verify_step01_commit_manifest(legacy_dir, script, stage="step02a", expected_chapter=1)
+
+    # Tampering speech in memory or on disk MUST fail even for legacy v3 bundle
+    tampered = copy.deepcopy(script)
+    tampered["shots"][0]["speech"]["windows"][0]["speaker_visibility"] = "off_screen"
+    with pytest.raises(QualityGateError):
+        require_step01_upstream(legacy_dir, tampered, stage="step01", expected_chapter=1)
+    with pytest.raises(QualityGateError):
+        verify_step01_commit_manifest(legacy_dir, tampered, stage="step02a", expected_chapter=1)
+
+    # 2. New v4 bundle records script_revision_version=4 and rejects speech mutation
+    v4_dir = tmp_path / "v4" / "chapter_001"
+    v4_dir.mkdir(parents=True)
+    _write_step01_bundle(v4_dir, script, legacy_v3=False, monkeypatch=monkeypatch)
+    require_step01_upstream(v4_dir, script, stage="step02a", expected_chapter=1)
+    with pytest.raises(QualityGateError):
+        require_step01_upstream(v4_dir, tampered, stage="step02a", expected_chapter=1)
+
+
+def test_w14_4_visible_back_exemption_scoped_to_same_positive_clause():
+    def _check(desc):
+        shot = {
+            "index": 2,
+            "lf_desc": desc,
+            "frame_layouts": {"ff": [], "lf": [{"name": "老农", "presence": "present", "on_screen": True}]},
+        }
+        return [i for i in _frame_layout_desc_contradiction_issues(shot, 2) if "空镜" in i.message]
+
+    assert _check("老农低头快步向画左走远，老牛与牛背小娃娃随行，田埂上只剩背影") == []
+    assert _check("背影已消失，路上只剩一辆空车")
+    assert _check("路上只剩一辆空车")
+
+
+def test_w14_5_punctuation_and_length_invariant_fact_routing():
+    def _route(fact_text):
+        script = {
+            "chapter_outline": {
+                "required_facts": [fact_text],
+                "shot_beats": ["节拍：院中景象｜载体：画面"],
+                "dialogue_lines": [],
+                "plan_contract_version": 5,
+            },
+            "shots": [{
+                "index": 1,
+                "plan_refs": {"beats": [1], "lines": []},
+                "ff_desc": "庭院", "motion_desc": "庭院", "lf_desc": "庭院", "prompt": "庭院",
+            }],
+        }
+        hits = _required_fact_delivery_issues(script)
+        assert len(hits) == 1
+        return hits[0].repairable, classify_issue_responsibility(hits[0].to_dict(), check_repairable_flag=False)
+
+    # Equivalent punctuation on concrete long visual action must stay visual-repairable
+    r1, route1 = _route("甲解下腰间玉佩，迈步穿过庭院，走到石桌旁，把玉佩放在桌上。｜承载：B1/画面")
+    r2, route2 = _route("甲解下腰间玉佩；迈步穿过庭院；走到石桌旁；把玉佩放在桌上。｜承载：B1/画面")
+    assert r1 is True and r2 is True
+    assert route1 == route2 and route1["shot_repairable"] is True
+
+    # Abstract non-visual fact routes to plan_budget regardless of punctuation
+    r3, route3 = _route("甲守孝期满，考中诸生，是未婚青年。｜承载：B1/画面")
+    assert r3 is False
+    assert route3["responsibility_layer"] == "plan_budget"

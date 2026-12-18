@@ -744,6 +744,7 @@ def _final_audit_metadata(script: dict, *, run_id: str = "") -> dict:
 
     return {
         "input_revision": compute_script_revision(script),
+        "script_revision_version": _mrt.SCRIPT_REVISION_VERSION,
         "rule_version": _mrt.RULE_VERSION,
         "rule_source_fingerprint": rule_source_fingerprint_for(script),
         "duration_band": _mrt.duration_band(),
