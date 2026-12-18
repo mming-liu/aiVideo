@@ -609,6 +609,33 @@ def project_submission_candidate(script, novel_text, *, label, repaired_shot_ind
     return _out
 
 
+def _prepare_audit_context(
+    script: dict,
+    novel_text: str,
+    plan: "dict | None",
+    audit_model: "str | None",
+    run_id: str,
+    *,
+    delta_scope: "set | None" = None,
+    verify_only: bool = False,
+    changed_shots: "set | None" = None,
+    pending_issues: "list | None" = None,
+) -> tuple[dict, list, list, str]:
+    """Build quality gate, blocking records, audit focus, and audit identity."""
+    quality = _msc._build_step01_quality_gate(script, novel_text)
+    _mrt._timing_mark("commit_quality", status=quality.get("status"))
+    q_blocking = _mfa._quality_blocking_records(quality)
+    audit_focus = _mfa._final_audit_focus(script, quality)
+    audit_identity = _mfa._final_audit_identity(
+        script, novel_text, plan, audit_focus, audit_model, run_id,
+        delta_scope=delta_scope,
+        verify_only=verify_only,
+        changed_shots=(changed_shots if verify_only else None),
+        pending_issues=pending_issues,
+    )
+    return quality, q_blocking, audit_focus, audit_identity
+
+
 def _commit_step01_outputs(script: dict, novel_text: str, *,
                            plan: "dict | None" = None,
                            hook_ctx: "dict | None" = None,
@@ -1036,10 +1063,6 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     # 消费。这里只允许每轮提交消费一次，避免自愈→送审→又自愈的循环。
     _pre_audit_heal_used = False
     for _attempt in range(0 if _dlg_skip_audit else repair_limit + 1):
-        quality = _msc._build_step01_quality_gate(script, novel_text)
-        _mrt._timing_mark("commit_quality", status=quality.get("status"))
-        _q_blocking = _mfa._quality_blocking_records(quality)
-        _audit_focus_now = _mfa._final_audit_focus(script, quality)
         _verify_only_now = False
         _changed_shots_now: "set | None" = None
         _delta_scope: "set | None" = None
@@ -1062,12 +1085,13 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     if not _mfa._all_issue_shot_ids(p)
                     or (_mfa._all_issue_shot_ids(p) & _changed_shots_now)
                 ]
-        _audit_identity = _mfa._final_audit_identity(
-            script, novel_text, plan, _audit_focus_now, audit_model, run_id,
+        quality, _q_blocking, _audit_focus_now, _audit_identity = _prepare_audit_context(
+            script, novel_text, plan, audit_model, run_id,
             delta_scope=_delta_scope,
             verify_only=_verify_only_now,
-            changed_shots=(_changed_shots_now if _verify_only_now else None),
-            pending_issues=_pending_for_audit)
+            changed_shots=_changed_shots_now,
+            pending_issues=_pending_for_audit,
+        )
         _reuse_source = ""
         audit = _audit_memo.get(_audit_identity)
         if audit is not None:
@@ -1143,13 +1167,9 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                             "[COMMIT] 送审前确定性局部自愈已消费到本轮内存稿"
                             "（不写正式产物）：hard %d→0，repairs=%d；重算身份后送审"
                             % (_healed_meta["hard_before"], _healed_meta["repairs"]))
-                        quality = _msc._build_step01_quality_gate(script, novel_text)
-                        _mrt._timing_mark("commit_quality", status=quality.get("status"))
-                        _q_blocking = _mfa._quality_blocking_records(quality)
-                        _audit_focus_now = _mfa._final_audit_focus(script, quality)
-                        _audit_identity = _mfa._final_audit_identity(
-                            script, novel_text, plan, _audit_focus_now,
-                            audit_model, run_id)
+                        quality, _q_blocking, _audit_focus_now, _audit_identity = _prepare_audit_context(
+                            script, novel_text, plan, audit_model, run_id,
+                        )
                         with _mrt._timing_span("final_audit_sec", phase="final_audit"):
                             audit = _mfa._run_final_semantic_audit(
                                 script, novel_text, plan, model=audit_model,
