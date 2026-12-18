@@ -324,6 +324,22 @@ def plan_acceptance_problems(plan, novel_text: str = "", *,
     # 身份与路径由生产者给出（工作包 §2.2）：这里只**组合**记录，
     # 不再用正则从问题文案里认编号（复核第 33 轮 P1 的"从正文猜编号"）。
     _out.extend(plan_contract_records(plan, novel_text=novel_text))
+    from shared.fact_metadata import split_claim_evidence
+    from step01_script_gen.plan_feasibility import fact_carrier, is_pure_visual_fact_infeasible
+    for _fi, _fact in enumerate(plan.get("required_facts") or []):
+        _fstr = str(_fact or "")
+        _fc = fact_carrier(_fstr)
+        if _fc and "画面" in _fc and "台词" not in _fc and "旁白" not in _fc:
+            _claim, _ = split_claim_evidence(_fstr)
+            if is_pure_visual_fact_infeasible(_claim):
+                _out.append({
+                    "code": "carrier_visual_infeasible",
+                    "kind": "fact",
+                    "index": _fi + 1,
+                    "path": f"required_facts[{_fi}].承载",
+                    "reason": f"F{_fi + 1} 含非纯画面可表达的抽象/背景/心理事实，不得仅配「{_fc}」，须改配或补充旁白/台词",
+                    "basis": "承载可行性：纯画面载体不得承载无法直观可视化的背景/心理/履历事实",
+                })
     _out.extend(carrier_relation_records(
         plan.get("shot_beats") or [], len(plan_dialogue_lines(plan)),
         len(plan_narration_entries(plan))))

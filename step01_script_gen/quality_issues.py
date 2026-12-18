@@ -2916,14 +2916,11 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
             kinds = {str(c.get("kind") or "") for c in carriers}
             primary = next((s for s in delivered if s.get("index") is not None),
                            delivered[0])
+            from step01_script_gen.plan_feasibility import is_pure_visual_fact_infeasible
+
             pure_voice = bool(kinds) and not (kinds - {_FC_DIALOGUE, _FC_NARRATION})
             pure_visual = bool(kinds) and not (kinds & {_FC_DIALOGUE, _FC_NARRATION})
-            _non_visual_markers = (
-                "期满", "考中", "未婚", "已婚", "出身", "身份",
-                "多年来", "自幼", "原本", "实则", "暗中", "假装", "谎称",
-                "心想", "心中", "暗自", "以为", "得知", "听说",
-            )
-            unexpressible_visual = pure_visual and any(m in claim for m in _non_visual_markers)
+            unexpressible_visual = pure_visual and is_pure_visual_fact_infeasible(claim)
             targets = _fc_repair_targets(primary, kinds, with_ref=False)
             field_path = (targets[0]["field_path"] if targets else "motion_desc")
             shot_ids = [s.get("index") for s in delivered
@@ -3719,14 +3716,16 @@ def _script_preflight_issues(script: dict) -> list[Issue]:
         shot_id = rec.get("shot")
         frame_id = str(rec.get("frame") or "")
         repair_targets = None
+        field_path = code
         if code == "duplicate_injection" and frame_id == "prompt↔motion_desc" and shot_id is not None:
             repair_targets = [{"shot_id": str(shot_id), "field_path": "motion_desc"}]
+            field_path = "motion_desc"
         out.append(Issue(
             code=code, severity=severity,
             message=str(rec.get("message") or ""),
             shot_id=shot_id,
             frame_id=frame_id,
-            field_path=code,
+            field_path=field_path,
             repair_targets=repair_targets,
             repairable=severity in ("hard", "visual_risk")))
     return out

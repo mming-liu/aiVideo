@@ -599,8 +599,8 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         code="duplicate_injection",
         severity="hard",
         layer="Layer2",
-        convergence_mode="non_repairable",
-        note="24-char intra-field duplicate or cross-field verbatim injection",
+        convergence_mode="llm_repair",
+        note="Cross-field verbatim injection with explicit repair_targets is shot-repairable; untargeted duplicates stay non-repairable",
     ),
     RuleConvergenceSpec(
         code="prop_release_missing",
@@ -772,6 +772,13 @@ _REGISTRY: list[RuleConvergenceSpec] = [
         layer="Layer2",
         convergence_mode="non_repairable",
         note="Named/cross-shot non-crowd character in frame_layouts/main_subject missing from top-level characters",
+    ),
+    RuleConvergenceSpec(
+        code="frame_layout_subject_missing",
+        severity="hard",
+        layer="Layer2",
+        convergence_mode="llm_repair",
+        note="main_subject character is in roster but completely missing from shot frame_layouts",
     ),
     RuleConvergenceSpec(
         code="main_subject_shot_type_word",
@@ -1055,6 +1062,12 @@ def classify_issue_responsibility(issue: dict, *, check_repairable_flag: bool = 
             "responsibility_layer": "plan_budget",
             "shot_repairable": False,
             "return_path": "replan_or_voice_budget",
+        }
+    if code == "duplicate_injection" and not has_visual_targets:
+        return {
+            "responsibility_layer": "non_repairable",
+            "shot_repairable": False,
+            "return_path": "hard_block",
         }
     spec = None
     try:

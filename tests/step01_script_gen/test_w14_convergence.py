@@ -248,3 +248,105 @@ def test_r2_time_of_day_jump_accepts_gradual_dusk_markers():
         ],
     }
     assert _time_of_day_issues(script) == []
+
+
+def test_w15_1_duplicate_injection_with_repair_targets_is_shot_repairable():
+    from step01_script_gen.quality_issues import _script_preflight_issues
+
+    dup_text = "一道人影自画右水中窜出，按船舷跃上船头，蹲踞船舷紧盯对面来人"
+    script = {
+        "shots": [{
+            "index": 11,
+            "prompt": dup_text,
+            "motion_desc": dup_text,
+            "ff_desc": "水面平静",
+            "lf_desc": "船头蹲踞",
+        }],
+    }
+    hits = [i for i in _script_preflight_issues(script) if i.code == "duplicate_injection"]
+    assert hits and hits[0].repair_targets == [{"shot_id": "11", "field_path": "motion_desc"}]
+    assert classify_issue_responsibility(hits[0].to_dict(), check_repairable_flag=False)["shot_repairable"] is True
+
+    # Untargeted duplicate_injection must stay non_repairable
+    untargeted = classify_issue_responsibility(
+        {"code": "duplicate_injection", "field_path": "duplicate_injection", "repairable": True},
+        check_repairable_flag=False,
+    )
+    assert untargeted["shot_repairable"] is False
+
+
+def test_w15_2_physical_identity_prop_not_misclassified_as_non_visual():
+    def _check(fact_text):
+        script = {
+            "chapter_outline": {
+                "required_facts": [fact_text],
+                "shot_beats": ["节拍：桌边画面｜载体：画面"],
+                "dialogue_lines": [],
+                "plan_contract_version": 5,
+            },
+            "shots": [{
+                "index": 1,
+                "plan_refs": {"beats": [1], "lines": []},
+                "ff_desc": "空桌", "motion_desc": "空桌", "lf_desc": "空桌", "prompt": "空桌",
+            }],
+        }
+        hits = _required_fact_delivery_issues(script)
+        assert len(hits) == 1
+        return hits[0].repairable
+
+    assert _check("甲把身份证放到桌上。｜承载：B1/画面") is True
+    assert _check("甲把证件放到桌上。｜承载：B1/画面") is True
+    assert _check("杨旭十六岁接掌家业，三年暴富并考中秀才，媒人蜂拥上门。｜承载：B1/画面") is False
+
+
+def test_w15_3_plan_acceptance_catches_infeasible_pure_visual_fact_before_generation():
+    from step01_script_gen.orchestrator.outline_structure import plan_acceptance_problems
+
+    base_plan = {
+        "main_events": ["事件一"],
+        "climax": "高潮",
+        "causal_chain": ["事件一"],
+        "characters": [{"identifier": "甲"}],
+        "shot_beats": ["节拍：门前宾客盈门｜本镜信息目的：交代背景｜原文依据：“媒人上门”｜载体：画面"],
+        "dialogue_lines": [],
+        "narration_lines": [],
+        "hook_spoken": [],
+        "hook_carrier": "",
+        "plan_contract_version": 5,
+        "required_facts": [
+            "甲十六岁接掌家业，三年暴富并考中秀才，媒人蜂拥上门。｜原文证据：“媒人上门”｜承载：B1/画面",
+        ],
+    }
+    probs = plan_acceptance_problems(base_plan, "媒人上门")
+    assert any(p.get("code") == "carrier_visual_infeasible" and p.get("path") == "required_facts[0].承载" for p in probs)
+
+
+def test_r2_publish_bundle_rollback_and_readback_verification(tmp_path, monkeypatch):
+    from step01_script_gen import main as m
+
+    ch_dir = tmp_path / "chapter_001"
+    ch_dir.mkdir(parents=True)
+    orig_script = {"title": "old", "shots": [{"index": 1}]}
+    orig_quality = {"status": "PASS", "marker": "old_q"}
+    orig_audit = {"status": "ok", "marker": "old_a"}
+    (ch_dir / "script_result.json").write_text(json.dumps(orig_script), encoding="utf-8")
+    (ch_dir / "step01_quality.json").write_text(json.dumps(orig_quality), encoding="utf-8")
+    (ch_dir / "step01_audit.json").write_text(json.dumps(orig_audit), encoding="utf-8")
+
+    monkeypatch.setattr(m._mrt, "CHAPTER_DIR", ch_dir)
+    monkeypatch.setattr(m._mrt, "OUTPUT_FILE", ch_dir / "script_result.json")
+    monkeypatch.setattr(m._mrt, "NOVEL_CHAPTER", 1)
+    monkeypatch.setattr("shared.quality_gate.verify_step01_commit_manifest",
+                        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("simulated readback failure")))
+
+    new_script = {"title": "new", "chapter_index": 1, "shots": [{"index": 1, "prompt": "new"}]}
+    manifest, err = mcm._publish_committed_bundle(
+        new_script, {"status": "ok"}, {"status": "PASS"},
+        plan=None, hook_ctx=None, run_id="r-test", revision="rev-new",
+        summary={"audit_status": "ok"}, prior_handoff_revision="",
+    )
+    assert manifest is None
+    assert err and "提交后自验失败" in err
+    assert json.loads((ch_dir / "script_result.json").read_text(encoding="utf-8")) == orig_script
+    assert json.loads((ch_dir / "step01_quality.json").read_text(encoding="utf-8")) == orig_quality
+    assert json.loads((ch_dir / "step01_audit.json").read_text(encoding="utf-8")) == orig_audit

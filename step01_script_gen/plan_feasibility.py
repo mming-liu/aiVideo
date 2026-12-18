@@ -116,6 +116,7 @@ from .plan_feasibility_parts.beat_carrier import (  # noqa: F401
     carrier_relation_problems,
     carrier_relation_records,
     copy,
+    is_pure_visual_fact_infeasible,
     parse_beat_carrier,
     safe_decl_int,
     voice_order_records,
