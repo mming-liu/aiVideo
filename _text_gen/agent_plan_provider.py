@@ -305,6 +305,8 @@ class AgentPlanTextService(TextGenerationService):
       - reasoning_effort 思考模式档位
     """
 
+    _outbound_tl = threading.local()
+
     def __init__(self) -> None:
         config.validate()
         if not config.AGENT_PLAN_API_KEY:
@@ -323,6 +325,7 @@ class AgentPlanTextService(TextGenerationService):
         self._key_scheduler = KeyScheduler(
             n_keys=1, cooldown=60.0 / rpm, name="agent_plan_text"
         )
+        self._outbound_tl = threading.local()
 
     @property
     def _headers(self) -> dict:
@@ -468,10 +471,18 @@ class AgentPlanTextService(TextGenerationService):
         _tl = getattr(self, "_outbound_tl", None)
         _og = getattr(_tl, "guard", None) if _tl is not None else None
         _op = getattr(_tl, "phase", "") if _tl is not None else ""
+        if _og is None:
+            from shared.outbound_guard import current as _current_outbound_guard
+            _og = _current_outbound_guard()
+        _reserved_box = getattr(_tl, "reserved_box", None) if _tl is not None else None
         if _og is not None:
+            _use_reserved = bool(_reserved_box and _reserved_box[0])
+            if _reserved_box:
+                _reserved_box[0] = False
             resp = _og(
                 url,
                 phase=_op or "other",
+                reserved=_use_reserved,
                 data=body,
                 headers=self._headers,
                 timeout=timeout,
@@ -927,14 +938,16 @@ class AgentPlanTextService(TextGenerationService):
             current as _current_outbound_guard,
             phase_of_schema as _phase_of_schema,
         )
-        _outbound_guard = getattr(req, "outbound_guard", None)
+        _outbound_guard = _current_outbound_guard()
         if _outbound_guard is None:
-            _outbound_guard = _current_outbound_guard()
+            _outbound_guard = getattr(req, "outbound_guard", None)
         _schema = getattr(req, "json_schema", None)
         _schema_name = (_schema or {}).get("name") if isinstance(_schema, dict) else ""
+        _schema_phase = _phase_of_schema(_schema_name) if _schema_name else ""
         _outbound_phase = (
-            str(getattr(req, "outbound_phase", "") or "")
-            or _phase_of_schema(_schema_name)
+            _schema_phase
+            or str(getattr(req, "outbound_phase", "") or "")
+            or "other"
         )
         for attempt in range(1, 1 + _attempts):
             _timeout, _deny = _gate.limit()
@@ -956,24 +969,32 @@ class AgentPlanTextService(TextGenerationService):
             _stop = threading.Event()
 
             def _guarded(_t, _trace=_trace, _attempt=_attempt, _stop=_stop):
-                if _guard is not None:
-                    _attempt["id"] = _guard.before_send(
-                        provider="agent_plan", model=model, endpoint="chat.completions")
-                    _attempt["made"] = True
+                _reserved_box = [False]
+                if _outbound_guard is not None:
+                    _outbound_guard.reserve(_outbound_phase)
+                    _reserved_box[0] = True
                 _tl = getattr(self, "_outbound_tl", None)
                 if _tl is None:
                     _tl = threading.local()
                     self._outbound_tl = _tl
                 _tl.guard = _outbound_guard
                 _tl.phase = _outbound_phase
+                _tl.reserved_box = _reserved_box
                 try:
+                    if _guard is not None:
+                        _attempt["id"] = _guard.before_send(
+                            provider="agent_plan", model=model, endpoint="chat.completions")
+                        _attempt["made"] = True
                     if _stream_requested(req):
                         return self._send_sse(url, payload, _t, gate=_gate, trace=_trace,
                                               stop=_stop, body=_pre_body)
                     return self._send_once(url, payload, _t, _trace, body=_pre_body)
                 finally:
+                    if _reserved_box[0] and _outbound_guard is not None:
+                        _outbound_guard.release(_outbound_phase)
                     _tl.guard = None
                     _tl.phase = ""
+                    _tl.reserved_box = None
 
             try:
                 # 2026-11-08（WP1）：连接级重试**不再在此层叠加**。

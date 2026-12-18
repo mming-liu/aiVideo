@@ -132,6 +132,7 @@ class OutboundGuard:
         self.blocked = 0
         self.blocked_by_phase: dict = {}
         self.calls: list = []
+        self._reserved_attempts: dict = {}
         self._session_dirty = False
         self._lock = threading.Lock()
 
@@ -182,7 +183,38 @@ class OutboundGuard:
         return phase
 
     # ---- 第 2 层：网络尝试 ----------------------------------------------
-    def charge(self, phase: str) -> int:
+    def reserve(self, phase: str = "other") -> str:
+        """原子预留一次网络尝试名额（触顶抛 `SendBlocked`），防止先扣其他授权后再被拒发."""
+        phase = str(phase or "other")
+        with self._lock:
+            used = (
+                int(self.http_attempts.get(phase) or 0)
+                + int(self._reserved_attempts.get(phase) or 0)
+            )
+            cap = self.phase_attempts.get(phase)
+            if cap is not None and used >= int(cap):
+                self._block("网络尝试上限阻断：%s 已用 %d/%s" % (phase, used, cap), phase)
+            total_used = (
+                sum(int(v or 0) for v in self.http_attempts.values())
+                + sum(int(v or 0) for v in self._reserved_attempts.values())
+            )
+            if self.total_attempts is not None and total_used >= self.total_attempts:
+                self._block("网络尝试总量上限阻断：%d/%d"
+                            % (total_used, self.total_attempts), phase)
+            self._reserved_attempts[phase] = int(self._reserved_attempts.get(phase) or 0) + 1
+        return phase
+
+    def release(self, phase: str = "other") -> None:
+        """释放未进入发送阶段的原子预留."""
+        phase = str(phase or "other")
+        with self._lock:
+            cur = int(self._reserved_attempts.get(phase) or 0)
+            if cur > 1:
+                self._reserved_attempts[phase] = cur - 1
+            elif cur == 1:
+                self._reserved_attempts.pop(phase, None)
+
+    def charge(self, phase: str, *, consume_reserved: bool = False) -> int:
         """记账一次网络尝试并返回序号（触顶抛 `SendBlocked`，**在发送之前**）.
 
         2026-11-28 O3：给**不经过本模块 transport** 的发送方用（直接调 SDK、
@@ -190,22 +222,41 @@ class OutboundGuard:
         它们在自己的发送边界调用本方法，就能和文本通道记在同一本账上。
         """
         with self._lock:
-            used = int(self.http_attempts.get(phase) or 0)
+            if consume_reserved and int(self._reserved_attempts.get(phase) or 0) > 0:
+                cur = int(self._reserved_attempts[phase])
+                if cur > 1:
+                    self._reserved_attempts[phase] = cur - 1
+                else:
+                    self._reserved_attempts.pop(phase, None)
+                used = int(self.http_attempts.get(phase) or 0)
+                total_used = sum(int(v or 0) for v in self.http_attempts.values())
+                self.http_attempts[phase] = used + 1
+                return total_used + 1
+            used = (
+                int(self.http_attempts.get(phase) or 0)
+                + int(self._reserved_attempts.get(phase) or 0)
+            )
             cap = self.phase_attempts.get(phase)
             if cap is not None and used >= int(cap):
                 self._block("网络尝试上限阻断：%s 已用 %d/%s" % (phase, used, cap), phase)
-            total_used = sum(int(v or 0) for v in self.http_attempts.values())
-            if self.total_attempts and total_used >= self.total_attempts:
+            total_used = (
+                sum(int(v or 0) for v in self.http_attempts.values())
+                + sum(int(v or 0) for v in self._reserved_attempts.values())
+            )
+            if self.total_attempts is not None and total_used >= self.total_attempts:
                 self._block("网络尝试总量上限阻断：%d/%d"
                             % (total_used, self.total_attempts), phase)
-            self.http_attempts[phase] = used + 1
-            return total_used + 1
+            committed_phase = int(self.http_attempts.get(phase) or 0)
+            committed_total = sum(int(v or 0) for v in self.http_attempts.values())
+            self.http_attempts[phase] = committed_phase + 1
+            return committed_total + 1
 
     def __call__(self, url, **kw):
         phase = str(kw.pop("phase", "") or "other")
-        if phase == "other" and is_hook_request(kw):
+        reserved = bool(kw.pop("reserved", False))
+        if not reserved and phase == "other" and is_hook_request(kw):
             phase = "hook"
-        n = self.charge(phase)
+        n = self.charge(phase, consume_reserved=reserved)
         t0 = time.monotonic()
         try:
             if self._transport is not None:
