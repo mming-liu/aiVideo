@@ -18,10 +18,6 @@
 """
 from __future__ import annotations
 
-import copy
-import io
-import json
-import re
 import sys
 from pathlib import Path
 
@@ -37,7 +33,7 @@ if str(_HERE) not in sys.path:                                                # 
 
 from shared import call_ledger as cl                                          # noqa: E402
 from step01_script_gen import outline as o                                    # noqa: E402
-from step01_script_gen.plan_revision import RevisionBudget, RevisionController  # noqa: E402
+from step01_script_gen.plan_revision import RevisionBudget  # noqa: E402
 from test_plan_phase_g_rejection_feedback import (                            # noqa: E402
     _LINE, _SRC, _Svc, _legal_plan,
 )

@@ -21,9 +21,7 @@ if str(_ROOT) not in sys.path:
     sys.path.insert(0, str(_ROOT))
 
 from step01_script_gen import outline as o                                   # noqa: E402
-from step01_script_gen import plan_feasibility as pf                         # noqa: E402
-from step01_script_gen.plan_revision import (RevisionBudget, RevisionController,  # noqa: E402
-                                             residual_class, revision_fingerprint)
+from step01_script_gen.plan_revision import (residual_class, revision_fingerprint)  # noqa: E402
 
 _CITE = "丙把茶壶踢翻了，茶水流了一地。"
 _SRC = "甲道：“%s”乙道：“丁吓得发抖。”" % _CITE
@@ -109,150 +107,6 @@ def test_fingerprint_covers_carrier_and_hook_declarations():
 
 
 # ---------------------------------------------------------------------------
-# ③ 12 格矩阵：情形 → 期望停止原因
-# ---------------------------------------------------------------------------
-def _ctl(accept, revise, max_calls=3, deadline_sec=None):
-    return RevisionController(accept=accept, revise=revise,
-                              budget=RevisionBudget(max_calls=max_calls,
-                                                    deadline_sec=deadline_sec))
-
-
-def _fixed_accept(_problems_fn):
-    # **必须把 novel_text 透下去**：原文核验缺了它，合法台词会被判"不在原文里"
-    return lambda plan, novel_text="": _problems_fn(plan, novel_text)
-
-
-def test_case_legal_plan_costs_zero_calls():
-    _calls = []
-    _r = _ctl(_fixed_accept(lambda p, nt="": []),
-              lambda p, pr, bg, rj=None: _calls.append(1) or {"kind": "applied", "plan": p}).run({"a": 1})
-    assert _r["stop_reason"] == "ok" and _calls == [] and _r["calls"] == 0
-
-
-def test_case_normalization_already_fixed_it():
-    """规范化就能修好的计划：验收链直接通过 ⇒ 0 次调用（规范化不属于"修订调用"）."""
-    from step01_script_gen.plan_feasibility import normalize_plan_ranges
-    _p = {"shot_beats": [_beat("开场", "画面"), _beat("旁白块", "旁白1-2")],
-          "required_facts": [], "dialogue_lines": ["甲"],
-          "narration_lines": [{"text": "n1", "source": "s1", "fact_refs": []},
-                              {"text": "n2", "source": "s2", "fact_refs": []}]}
-    _new, _ch = normalize_plan_ranges(_p)
-    assert _ch, "区间应当被展开"
-    _r = _ctl(_fixed_accept(lambda x, nt="": []),
-              lambda p, pr, bg, rj=None: {"kind": "applied", "plan": p}).run(_new)
-    assert _r["stop_reason"] == "ok" and _r["calls"] == 0
-
-
-def test_case_carrier_only_revision():
-    """只改承载声明（应用器给出的新计划只动了 `承载：`） ⇒ 1 次调用后通过."""
-    _bad = _plan()
-    _good = _plan(required_facts=[_FACT_OK])
-
-    def _revise(plan, pr, bg, rejections=None):
-        return {"kind": "applied", "plan": _good}
-
-    _r = _ctl(_fixed_accept(_problems), _revise).run(_bad, _SRC)
-    assert _r["stop_reason"] == "ok" and _r["calls"] == 1, _r
-
-
-def test_case_contract_and_budget_fail_together():
-    """契约 + 预算**同时**不满足：停止后残余类别记 `mixed`（不把两者混成一类）."""
-    _ps = [{"code": "carrier", "detail": "x"}, {"code": "budget_infeasible", "detail": "y"}]
-    _r = _ctl(_fixed_accept(lambda p, nt="": _ps),
-              lambda p, pr, bg, rj=None: {"kind": "no_change"}).run({"a": 1})
-    assert _r["stop_reason"] == "no_change" and _r["residual_class"] == "mixed", _r
-
-
-def test_case_budget_reselect_breaks_the_carrier():
-    """预算重选把承载改坏 ⇒ 重验出来，继续修；额度用尽后残余仍是契约类."""
-    _states = []
-
-    def _accept(plan, nt=""):
-        return [] if plan.get("ok") else [{"code": "carrier", "detail": "承载坏了"}]
-
-    def _revise(plan, pr, bg, rejections=None):
-        _states.append(bg.calls_used)
-        # 每轮都改**修订状态里的字段**（否则指纹不变 ⇒ 判循环，而不是次数耗尽）
-        return {"kind": "applied", "plan": {"ok": False, "shot_beats": ["B%d" % bg.calls_used]}}
-
-    _r = _ctl(_accept, _revise, max_calls=3).run({"ok": False})
-    assert _r["stop_reason"] == "calls_exhausted" and _r["calls"] == 3, _r
-    assert _r["residual_class"] == "contract" and _r["plan_level_conclusion"] is True
-
-
-def test_case_source_violation_is_still_a_problem():
-    """原文违规（台词不在原文里）由验收链报出来（`evaluate_plan` 一侧）."""
-    _p = _plan(required_facts=[_FACT_OK],
-               dialogue_lines=["这句台词原文里根本没有。"])
-    _ps = _problems(_p, _SRC)
-    assert _ps, "原文违规必须报出来"
-
-
-def test_case_call_failed_is_not_a_plan_level_conclusion():
-    _r = _ctl(_fixed_accept(lambda p, nt="": [{"code": "carrier", "detail": "x"}]),
-              lambda p, pr, bg, rj=None: {"kind": "call_failed", "detail": "boom"}).run({"a": 1})
-    assert _r["stop_reason"] == "call_failed" and _r["calls"] == 1
-    assert _r["plan_level_conclusion"] is False, "调用失败不是「计划不可用」的结论"
-
-
-def test_case_illegal_response():
-    _r = _ctl(_fixed_accept(lambda p, nt="": [{"code": "carrier", "detail": "x"}]),
-              lambda p, pr, bg, rj=None: {"kind": "illegal", "detail": "不是 JSON"}).run({"a": 1})
-    assert _r["stop_reason"] == "illegal_response" and _r["plan_level_conclusion"] is False
-
-
-def test_case_no_change_is_recorded_and_counts_as_a_call():
-    _r = _ctl(_fixed_accept(lambda p, nt="": [{"code": "carrier", "detail": "x"}]),
-              lambda p, pr, bg, rj=None: {"kind": "no_change"}).run({"a": 1})
-    assert _r["stop_reason"] == "no_change" and _r["calls"] == 1
-
-
-def test_case_unchanged_content_is_no_change_not_loop():
-    """**应用后内容没变**记 `no_change`（工作包 §4 C：与"回到旧版本"分开）."""
-    _p = _plan()
-    _r = _ctl(_fixed_accept(_problems),
-              lambda p, pr, bg, rj=None: {"kind": "applied", "plan": _plan()}).run(_p, _SRC)
-    assert _r["stop_reason"] == "no_change" and _r["calls"] == 1, _r
-
-
-def test_case_loop_is_detected():
-    """改回**已经出现过的更早版本** ⇒ 记 `loop`，不无限跑（两种都扣次数）."""
-    _v1 = _plan()
-    _v2 = dict(_v1, main_events=list(_v1.get("main_events") or []) + ["第二版新增事件"])
-    _rounds = iter([{"kind": "applied", "plan": _v2},
-                    {"kind": "applied", "plan": _v1}])
-    _r = _ctl(_fixed_accept(_problems), lambda p, pr, bg, rj=None: next(_rounds)).run(_v1, _SRC)
-    assert _r["stop_reason"] == "loop" and _r["calls"] == 2, _r
-
-
-def test_case_calls_exhausted_counts_failures_and_illegal_too():
-    """失败/非法/无变化**都扣次数**（复核第 3 条）."""
-    _kinds = iter(["call_failed", "illegal", "no_change"])
-
-    def _revise(plan, pr, bg, rejections=None):
-        return {"kind": next(_kinds)}
-
-    _r = _ctl(_fixed_accept(lambda p, nt="": [{"code": "carrier", "detail": "x"}]), _revise,
-              max_calls=3).run({"a": 1})
-    assert _r["calls"] == 1 and _r["stop_reason"] == "call_failed", _r
-
-
-def test_case_deadline_exhausted():
-    _b = RevisionBudget(max_calls=3, deadline_sec=0.0)
-    _r = RevisionController(accept=_fixed_accept(lambda p, nt="": [{"code": "carrier"}]),
-                            revise=lambda p, pr, bg, rj=None: {"kind": "applied", "plan": {"n": 1}},
-                            budget=_b).run({"a": 1})
-    assert _r["stop_reason"] == "deadline_exhausted" and _r["calls"] == 0, _r
-
-
-def test_case_cache_entry_goes_through_the_same_chain():
-    """缓存入口：一份**已通过**的计划（缓存里的那一份）同样走这条链 ⇒ 0 次调用."""
-    _p = _plan(required_facts=[_FACT_OK])
-    _r = _ctl(_fixed_accept(_problems), lambda p, pr, bg, rj=None: pytest.fail("不该调用")).run(_p, _SRC)
-    assert _r["stop_reason"] == "ok" and _r["calls"] == 0
-
-
-# ---------------------------------------------------------------------------
 # ④ 离线贯通：反馈 → 应用 → 重验 → 生成契约 → 提交前门
 # ---------------------------------------------------------------------------
 
@@ -280,10 +134,7 @@ def test_ungrounded_lines_are_an_incomplete_acceptance_not_a_pass():
     _ps = _problems(_p, _SRC)
     _codes = {x["code"] for x in _ps}
     assert _ps and ("acceptance_incomplete" in _codes or "source_not_in_novel" in _codes), _codes
-    _r = _ctl(_fixed_accept(_problems),
-              lambda p, pr, bg, rj=None: {"kind": "no_change"}).run(_p, _SRC)
-    assert _r["stop_reason"] != "ok", _r
-    assert _r["residual_class"] != "none", _r
+    assert residual_class(_ps) != "none", _ps
 
 
 def test_the_report_layer_only_combines_producer_records():

@@ -406,19 +406,9 @@ def test_a06_narration_grounding_failure_is_recorded():
 
 
 def test_a06_a_plan_with_a_bad_narration_is_never_reported_ok():
-    """控制器不许在"旁白不在原文里"时回 `ok`／零次修订（复核实测的正是这一条）."""
-    from step01_script_gen.plan_revision import RevisionBudget, RevisionController
-    _calls = []
-
-    def _revise(plan, problems, budget, rejections=None):
-        _calls.append(1)
-        return {"kind": "no_change"}
-
-    _ctl = RevisionController(accept=lambda _p, _nt="": o.plan_acceptance_problems(_p, _nt),
-                              revise=_revise, budget=RevisionBudget(max_calls=3))
-    _r = _ctl.run(_carried_narration("这句话原文里根本没有出现过。"), _SRC)
-    assert _r["stop_reason"] != "ok" and _r["problems"], _r
-    assert len(_calls) == 1 and _r["calls"] == 1, _r
+    """生产验收入口不许在"旁白不在原文里"时返回空问题."""
+    _ps = o.plan_acceptance_problems(_carried_narration("这句话原文里根本没有出现过。"), _SRC)
+    assert any(x.get("code") == "source_narration_not_in_novel" for x in _ps), _ps
 
 
 # ---------------------------------------------------------------------------

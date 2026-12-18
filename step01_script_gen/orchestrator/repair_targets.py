@@ -28,44 +28,6 @@ def _shot_by_target_id(script: dict, tid: str):
     return None
 
 
-def _shot_field_diff(before: dict, after: dict, *, limit: int = 8) -> list:
-    """两个脚本之间**语义字段**发生变化的 `镜头.字段` 列表（最多 `limit` 条）.
-
-    v6.92：诊断细化的第二步。原先回退日志只说「哪些镜头变了」——
-    2026-09-22 20:54 实测 `非目标镜头被改动 3 处: [12, 12.333, 18]`，要定位到底是
-    哪个字段被动过只能重新复现一次运行（且未必复现）。这里直接给出字段名。
-
-    只比语义白名单（`shared.quality_gate._SEMANTIC_SHOT_FIELDS`，与逐镜 revision
-    同一份定义）——派生字段 `timecode` 不在其中，不会误报。
-    """
-    from shared.quality_gate import _SEMANTIC_SHOT_FIELDS
-
-    def _by_key(script: dict) -> dict:
-        out: dict = {}
-        for s in (script.get("shots") or []):
-            if isinstance(s, dict):
-                out[str(s.get("index"))] = s
-        if isinstance(script.get("hook"), dict):
-            out["hook"] = script["hook"]
-        return out
-
-    b, a = _by_key(before), _by_key(after)
-    out: list = []
-    for k in sorted(set(b) | set(a), key=str):
-        sb, sa = b.get(k), a.get(k)
-        if not isinstance(sb, dict) or not isinstance(sa, dict):
-            out.append(f"{k}:新增/删除")
-            if len(out) >= limit:
-                return out
-            continue
-        for f in _SEMANTIC_SHOT_FIELDS:
-            if sb.get(f) != sa.get(f):
-                out.append(f"{k}.{f}")
-                if len(out) >= limit:
-                    return out
-    return out
-
-
 def _snapshot_untargeted(script: dict, picked: set) -> dict:
     """快照**未被点名**的镜头（含 hook）→ `{位置: deepcopy}`（含 `"hook"` 键）.
 
@@ -185,39 +147,6 @@ def _pack_repair_targets(ordered, *, groups, oversize, excluded, limit, budget, 
     return picked, deferred, None
 
 
-def _new_blocking_targets(keys, picked) -> set:
-    """新增 blocking 落在哪些**本轮点名的**目标上（v6.105）.
-
-    返回空集表示**无法定位**：出现了全局问题（`shot_id` 为空）或落在非目标镜头上
-    ——后者不是本轮写入造成的，回退被点名的镜头解决不了它，只能整轮回退。
-    """
-    out: set = set()
-    for key in keys or ():
-        try:
-            sid = str(key[1])
-        except Exception:
-            return set()
-        if not sid:
-            return set()
-        tid = "hook" if sid in ("0", "hook") else f"shot_{sid}"
-        if tid not in picked:
-            return set()
-        out.add(tid)
-    return out
-
-
-def _norm_target_name(raw) -> str:
-    """把目标名归一到 `shot_<id>` / `hook`."""
-    _t = str(raw or "").strip()
-    if not _t:
-        return ""
-    if _t in ("0", "hook"):
-        return "hook"
-    if _t.startswith("shot_"):
-        return _t
-    return f"shot_{_t}"
-
-
 def _linked_repair_groups(audit_issues, shots_by_id: dict, picked, *, cap: int) -> tuple:
     """把审计的**成对修复目标**折成「联动组」（v6.119，纯函数）.
 
@@ -295,47 +224,6 @@ def _linked_repair_groups(audit_issues, shots_by_id: dict, picked, *, cap: int) 
         groups.append(frozenset(_cur))
     oversize = [g for g in groups if len(g) > cap]
     return [g for g in groups if len(g) <= cap], rejects, oversize
-
-
-def _expand_rollback_by_groups(offend: set, groups) -> tuple:
-    """把「回退目标集」按联动组补全：组内任一镜肇事 → 整组回退（v6.119，纯函数）.
-
-    Returns `(补全后的目标集, 被整组回退的组列表)`。
-    """
-    hit: list = []
-    out = set(offend or ())
-    for _grp in (groups or ()):
-        if out & _grp:
-            hit.append(sorted(_grp))
-            out |= _grp
-    return out, hit
-
-
-def _restore_targets(script: dict, before_script: dict, targets: set) -> dict:
-    """返回副本：把 `targets` 里的镜头还原为本轮开始前的版本，其余保持现状（v6.105）.
-
-    与 `_restore_untargeted` 的分工：那个用于**未点名**镜头（后处理副作用），
-    本函数用于**被点名但引入了新阻塞**的目标——「逐目标提交」要成立，验收侧也必须
-    能只回退坏的那个目标，而不是连坐同轮其它合法修复。
-    """
-    import copy as _c
-    out = _c.deepcopy(script)
-    if "hook" in targets:
-        old_hook = before_script.get("hook")
-        if isinstance(out.get("hook"), dict) and isinstance(old_hook, dict):
-            out["hook"] = _c.deepcopy(old_hook)
-    want = {str(t)[5:] for t in (targets or ()) if str(t).startswith("shot_")}
-    if not want:
-        return out
-    old_by_id = {str(b.get("index")): b
-                 for b in (before_script.get("shots") or []) if isinstance(b, dict)}
-    shots = out.get("shots") or []
-    for i, sh in enumerate(shots):
-        if isinstance(sh, dict) and str(sh.get("index")) in want:
-            old = old_by_id.get(str(sh.get("index")))
-            if isinstance(old, dict):
-                shots[i] = _c.deepcopy(old)
-    return out
 
 
 def _record_repair_call_failure(repair_diag: list | None, repair_round: int, *,
