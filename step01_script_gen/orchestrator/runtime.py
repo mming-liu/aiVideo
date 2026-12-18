@@ -1046,6 +1046,61 @@ def _candidate_is_early_stop(score: dict, script: dict) -> bool:
 
 # <split:generated>
 # 项目内导入的名字由其他编排模块经 `_rt.X` 使用（门面打桩的落点）。
+def _strip_json_fences(text: str) -> str:
+    """Strip leading/trailing markdown code fences around JSON output."""
+    import re
+
+    raw = str(text or "").strip()
+    raw = re.sub(r"^```json\s*", "", raw, flags=re.MULTILINE)
+    raw = re.sub(r"^```\s*", "", raw, flags=re.MULTILINE)
+    raw = re.sub(r"```\s*$", "", raw, flags=re.MULTILINE)
+    return raw
+
+
+def _generate_and_parse_script(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    metric_key: str,
+    warn_label: str,
+    novel_text: str,
+    plan: dict | None,
+    model: str | None = None,
+    timeout_sec: float | None = None,
+) -> dict | None:
+    """Shared full-script LLM regeneration + fence strip + parse + non-empty shots check."""
+    import json
+
+    _metrics_inc(metric_key)
+    service = create_service()
+    from _text_gen.deepseek_schema import SCRIPT_SCHEMA
+    req = TextGenerationRequest(
+        system_prompt=system_prompt,
+        user_prompt=user_prompt,
+        json_schema=SCRIPT_SCHEMA,
+        model=model,
+        timeout_sec=timeout_sec,
+    )
+    try:
+        result = service.generate(req)
+    except Exception as e:
+        _logger.warn(f"[WARN] {warn_label}重生成失败: {e}，保留原版")
+        return None
+    if not result.success:
+        _logger.warn(f"[WARN] {warn_label}重生成失败: {result.error}，保留原版")
+        return None
+    raw = _strip_json_fences(result.text)
+    try:
+        new_script = parse_response(raw, novel_text=novel_text, plan=plan)
+    except (ValueError, json.JSONDecodeError) as e:
+        _logger.warn(f"[WARN] {warn_label} JSON 解析失败，保留原版: {e}")
+        return None
+    if not new_script.get("shots"):
+        _logger.warn(f"[WARN] {warn_label}返回空 shots，保留原版")
+        return None
+    return new_script
+
+
 __all__ = [
     "CHARACTER_EXTRACTION_ENABLED",
     "COMPLIANCE_AUTO_FIX",
@@ -1080,6 +1135,7 @@ __all__ = [
     "_build_character_anchors",
     "_build_regen_iron_rules",
     "_compute_timecodes",
+    "_generate_and_parse_script",
     "_hash_source",
     "_load_gap_analysis_context",
     "_load_knowledge_skills",
@@ -1088,6 +1144,7 @@ __all__ = [
     "_prompt_changed",
     "_run_prompt_checklist",
     "_set_novel_text",
+    "_strip_json_fences",
     "append_execution_contract",
     "attach_gate_metadata",
     "audio_dir",

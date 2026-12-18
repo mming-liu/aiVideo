@@ -62,6 +62,41 @@ def _narrow_modes(script, picked, groups, det, model_keys, audit_by_shot, witnes
     return modes
 
 
+def _defer_failed_group(
+    pool: dict,
+    excluded_all: set,
+    defer_targets: list[str],
+    defer: set,
+    retry: dict,
+    repair_diag: list | None,
+    *,
+    rnd: int,
+    rounds: int,
+    stop_reason: str,
+    log_prefix: str,
+) -> bool:
+    """Defer `defer_targets` when untried targets remain; return True if caller should continue."""
+    remaining_untried = (pool.keys() - excluded_all) - set(defer_targets)
+    if not remaining_untried:
+        return False
+    defer.update(defer_targets)
+    retry["terminal"] = False
+    if repair_diag is not None:
+        repair_diag.append({
+            "repair_round": rnd,
+            "kind": "group_deferred",
+            "stop_reason": stop_reason,
+            "targets": defer_targets,
+            "remaining_untried": sorted(remaining_untried),
+        })
+    if rnd < rounds:
+        _mrt._logger.info(
+            f"[REPAIR R{rnd}/{rounds}] {log_prefix} {defer_targets}，继续处理其余 {len(remaining_untried)} 个目标"
+        )
+        return True
+    return False
+
+
 def _shot_index_from_tid(tid: str):
     if str(tid) == "hook":
         return "hook"
@@ -701,23 +736,12 @@ def _repair_shot_warnings(
                 detail="响应缺少 shot_replacements / hook_replacement",
                 raw_head=resp.text,
             )
-            remaining_untried = (pool.keys() - excluded_all) - set(defer_targets)
-            if remaining_untried:
-                defer.update(defer_targets)
-                retry["terminal"] = False
-                if repair_diag is not None:
-                    repair_diag.append({
-                        "repair_round": rnd,
-                        "kind": "group_deferred",
-                        "stop_reason": "no_patch_returned",
-                        "targets": defer_targets,
-                        "remaining_untried": sorted(remaining_untried),
-                    })
-                if rnd < rounds:
-                    _mrt._logger.info(
-                        f"[REPAIR R{rnd}/{rounds}] 本组返回空补丁，暂缓 {defer_targets} 并继续处理其余 {len(remaining_untried)} 个目标"
-                    )
-                    continue
+            if _defer_failed_group(
+                pool, excluded_all, defer_targets, defer, retry, repair_diag,
+                rnd=rnd, rounds=rounds, stop_reason="no_patch_returned",
+                log_prefix="本组返回空补丁，暂缓",
+            ):
+                continue
             break
 
         replacements, compiled_additions, narrow_rejected = _mra.prepare_narrow_replacements(
@@ -771,23 +795,12 @@ def _repair_shot_warnings(
                         failures[tid] = signatures[tid]
                 if retry["correction_granted"]:
                     continue
-            remaining_untried = (pool.keys() - excluded_all) - set(defer_targets)
-            if remaining_untried:
-                defer.update(defer_targets)
-                retry["terminal"] = False
-                if repair_diag is not None:
-                    repair_diag.append({
-                        "repair_round": rnd,
-                        "kind": "group_deferred",
-                        "stop_reason": "unauthorized_field_rejected",
-                        "targets": defer_targets,
-                        "remaining_untried": sorted(remaining_untried),
-                    })
-                if rnd < rounds:
-                    _mrt._logger.info(
-                        f"[REPAIR R{rnd}/{rounds}] 本组补丁被校验拒收，暂缓 {defer_targets} 并继续处理其余 {len(remaining_untried)} 个目标"
-                    )
-                    continue
+            if _defer_failed_group(
+                pool, excluded_all, defer_targets, defer, retry, repair_diag,
+                rnd=rnd, rounds=rounds, stop_reason="unauthorized_field_rejected",
+                log_prefix="本组补丁被校验拒收，暂缓",
+            ):
+                continue
             break
 
         # 确定哪些目标实际发生了替换写入
@@ -960,23 +973,12 @@ def _repair_shot_warnings(
                 })
             if retry.get("correction_granted"):
                 continue
-            remaining_untried = (pool.keys() - excluded_all) - set(defer_targets)
-            if remaining_untried:
-                defer.update(defer_targets)
-                retry["terminal"] = False
-                if repair_diag is not None:
-                    repair_diag.append({
-                        "repair_round": rnd,
-                        "kind": "group_deferred",
-                        "stop_reason": stop_reason,
-                        "targets": defer_targets,
-                        "remaining_untried": sorted(remaining_untried),
-                    })
-                if rnd < rounds:
-                    _mrt._logger.info(
-                        f"[REPAIR R{rnd}/{rounds}] 暂缓失败组 {defer_targets}，继续处理其余 {len(remaining_untried)} 个可修目标"
-                    )
-                    continue
+            if _defer_failed_group(
+                pool, excluded_all, defer_targets, defer, retry, repair_diag,
+                rnd=rnd, rounds=rounds, stop_reason=stop_reason,
+                log_prefix="暂缓失败组",
+            ):
+                continue
             break
 
         # 锁定接收已通过的镜头，仅回退坏镜头

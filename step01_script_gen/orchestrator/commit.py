@@ -1367,17 +1367,20 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             _mrt._logger.warn(
                 "[COMMIT] G1 检测到 %d 条整镜未改的同温审计波动项，已分流为 flaky_downgraded (advisory)"
                 % len(_flaky_recs))
+        def _route_round_blocking():
+            from step01_script_gen.rule_registry import classify_issue_responsibility
+            return [
+                (b, classify_issue_responsibility(b, check_repairable_flag=True))
+                for b in _mfa._audit_blocking_records(audit)
+            ] + [
+                (b, classify_issue_responsibility(b, check_repairable_flag=False))
+                for b in _q_blocking
+            ]
+
         if _g1_unclosed:
             # R03 修正：G1 未闭合必须加入 blocking，有其余可修项时不掐死中间轮；终局轮或无其余可修项时判 G1 BLOCK
             is_final_round = (_attempt >= repair_limit)
-            from step01_script_gen.rule_registry import classify_issue_responsibility
-            has_other_repairable = any(
-                classify_issue_responsibility(rec, check_repairable_flag=True)["shot_repairable"]
-                for rec in _mfa._audit_blocking_records(audit)
-            ) or any(
-                classify_issue_responsibility(rec, check_repairable_flag=False)["shot_repairable"]
-                for rec in _q_blocking
-            )
+            has_other_repairable = any(r["shot_repairable"] for _, r in _route_round_blocking())
             if director_repair is not None:
                 blocking.extend(_g1_director_records)
                 has_other_repairable = has_other_repairable or any(
@@ -1420,14 +1423,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 % len(blocking))
             _mrt._logger.warn(f"[COMMIT] {summary['detail']}")
             break
-        from step01_script_gen.rule_registry import classify_issue_responsibility
-        _all_blocking_for_route = [
-            (b, classify_issue_responsibility(b, check_repairable_flag=True))
-            for b in _mfa._audit_blocking_records(audit)
-        ] + [
-            (b, classify_issue_responsibility(b, check_repairable_flag=False))
-            for b in _q_blocking
-        ]
+        _all_blocking_for_route = _route_round_blocking()
         _routed = [r for _, r in _all_blocking_for_route]
         _replan_reqs = [
             {

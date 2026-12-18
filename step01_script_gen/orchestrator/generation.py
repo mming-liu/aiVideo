@@ -178,12 +178,7 @@ def gen_spy_script(novel_text: str, bank=None, objects_bank=None,
     result = service.generate(req)
     if not result.success:
         raise RuntimeError(f"LLM 生成失败: {result.error}")
-    import re
-    raw = result.text.strip()
-    raw = re.sub(r"^```json\s*", "", raw, flags=re.MULTILINE)
-    raw = re.sub(r"^```\s*", "", raw, flags=re.MULTILINE)
-    raw = re.sub(r"```\s*$", "", raw, flags=re.MULTILINE)
-    return raw
+    return _mrt._strip_json_fences(result.text)
 
 
 # ============================================================================
@@ -286,11 +281,7 @@ def gen_hook_script(novel_text: str, bank=None, objects_bank=None,
         _mrt._logger.warn(f"[WARN] 钩子分镜生成失败: {result.error}，跳过钩子")
         return None
 
-    import re
-    raw = result.text.strip()
-    raw = re.sub(r"^```json\s*", "", raw, flags=re.MULTILINE)
-    raw = re.sub(r"^```\s*", "", raw, flags=re.MULTILINE)
-    raw = re.sub(r"```\s*$", "", raw, flags=re.MULTILINE)
+    raw = _mrt._strip_json_fences(result.text)
 
     try:
         hook_data = _mrt.parse_hook_response(raw)

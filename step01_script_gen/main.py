@@ -678,11 +678,7 @@ def main() -> int:
                         _mrt._console("  [GAP] 重生成失败（详见 step01.log），保留上一版")
                         break
 
-                    import re
-                    raw = result.text.strip()
-                    raw = re.sub(r"^```json\s*", "", raw, flags=re.MULTILINE)
-                    raw = re.sub(r"^```\s*", "", raw, flags=re.MULTILINE)
-                    raw = re.sub(r"```\s*$", "", raw, flags=re.MULTILINE)
+                    raw = _mrt._strip_json_fences(result.text)
 
                     try:
                         new_script = _mrt.parse_response(

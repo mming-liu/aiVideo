@@ -8,7 +8,6 @@
 """
 from __future__ import annotations
 
-import json
 import re
 from collections import Counter as _Counter
 
@@ -580,42 +579,19 @@ def _regen_over_limit(script: dict, novel_text: str, bank=None, objects_bank=Non
         # 契约**最后**追加（用户 2026-09-25）：反馈之后才是模型最后一眼看到的内容
         prompt = _mrt.append_execution_contract(prompt, contract_block)
 
-        _mrt._metrics_inc("calls.regen_over_limit")
-        service = _mrt.create_service()
-        from _text_gen.deepseek_schema import SCRIPT_SCHEMA
-        req = _mrt.TextGenerationRequest(
+        new_script = _mrt._generate_and_parse_script(
             system_prompt=_rl_system,
             user_prompt=prompt,
-            json_schema=SCRIPT_SCHEMA,
-            model=model,  # v6.67 接力修复：None=provider 默认（零行为变化）
-            timeout_sec=_mrt._full_script_timeout_sec(),  # 超限收敛生成完整脚本，与 GAP / 结构收敛同档
+            metric_key="calls.regen_over_limit",
+            warn_label="收敛",
+            novel_text=novel_text,
+            plan=plan or script.get("chapter_outline"),
+            model=model,
+            timeout_sec=_mrt._full_script_timeout_sec(),
         )
-        try:
-            result = service.generate(req)
-        except Exception as e:
-            _mrt._logger.warn(f"[WARN] 收敛重生成失败: {e}，保留原版")
+        if new_script is None:
             break
-        if not result.success:
-            _mrt._logger.warn(f"[WARN] 收敛重生成失败: {result.error}，保留原版")
-            break
-
-        import re
-        raw = result.text.strip()
-        raw = re.sub(r"^```json\s*", "", raw, flags=re.MULTILINE)
-        raw = re.sub(r"^```\s*", "", raw, flags=re.MULTILINE)
-        raw = re.sub(r"```\s*$", "", raw, flags=re.MULTILINE)
-
-        try:
-            new_script = _mrt.parse_response(raw, novel_text=novel_text,
-                                             plan=plan or script.get("chapter_outline"))
-        except (ValueError, json.JSONDecodeError) as e:
-            _mrt._logger.warn(f"[WARN] 收敛重生成 JSON 解析失败，保留原版: {e}")
-            break
-
         new_shots = new_script.get("shots", [])
-        if not new_shots:
-            _mrt._logger.warn("[WARN] 收敛重生成返回空 shots，保留原版")
-            break
 
         # v6.86（**用户决定 B2**，2026-09-21）：采纳判据——**严格改善 + 内容完整性**。
         #
@@ -1304,43 +1280,17 @@ def _regen_structural_over_limit(script: dict, novel_text: str, bank=None,
         # 契约**最后**追加（用户 2026-09-25）：所有反馈之后
         prompt = _mrt.append_execution_contract(prompt, contract_block)
 
-        _mrt._metrics_inc("calls.regen_structural")
-        service = _mrt.create_service()
-        from _text_gen.deepseek_schema import SCRIPT_SCHEMA
-        # v6.101（2026-09-23 第十四次重跑实测）：结构收敛轮是**全脚本级**请求
-        # （输入整章原文 + 反馈，输出 ~26k token），却一直用**修复轮**的 180s 超时。
-        # 第十四次实测直接 `Agent Plan 客户端超时 (180s)` → 连候选都没拿到，
-        # 「2 个超载镜重做 shot-plan」这条路整轮作废（第七次重跑时它能产出 → 属延迟波动）。
-        # 改走与 GAP 重生同档的 `_full_script_timeout_sec()`（默认 300s）。
-        req = _mrt.TextGenerationRequest(
+        new_script = _mrt._generate_and_parse_script(
             system_prompt=_sb_system,
             user_prompt=prompt,
-            json_schema=SCRIPT_SCHEMA,
+            metric_key="calls.regen_structural",
+            warn_label="结构收敛",
+            novel_text=novel_text,
+            plan=plan or script.get("chapter_outline"),
             model=model,
             timeout_sec=_mrt._full_script_timeout_sec(),
         )
-        try:
-            result = service.generate(req)
-        except Exception as e:
-            _mrt._logger.warn(f"[WARN] 结构收敛重生成失败: {e}，保留原版")
-            return script
-        if not result.success:
-            _mrt._logger.warn(f"[WARN] 结构收敛重生成失败: {result.error}，保留原版")
-            return script
-
-        import re as _sb_re
-        raw = result.text.strip()
-        raw = _sb_re.sub(r"^```json\s*", "", raw, flags=_sb_re.MULTILINE)
-        raw = _sb_re.sub(r"^```\s*", "", raw, flags=_sb_re.MULTILINE)
-        raw = _sb_re.sub(r"```\s*$", "", raw, flags=_sb_re.MULTILINE)
-        try:
-            new_script = _mrt.parse_response(raw, novel_text=novel_text,
-                                             plan=plan or script.get("chapter_outline"))
-        except (ValueError, json.JSONDecodeError) as e:
-            _mrt._logger.warn(f"[WARN] 结构收敛 JSON 解析失败，保留原版: {e}")
-            return script
-        if not new_script.get("shots"):
-            _mrt._logger.warn("[WARN] 结构收敛返回空 shots，保留原版")
+        if new_script is None:
             return script
 
         _mrt._compute_timecodes(new_script)
