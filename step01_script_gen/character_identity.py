@@ -435,6 +435,33 @@ def _collect_script_used_character_names(script: dict) -> list[str]:
     if isinstance(script.get("hook"), dict):
         units.append(script["hook"])
 
+    roster_names = {
+        str(c.get("identifier") or c.get("name") or "").strip()
+        for c in (script.get("characters") or []) if isinstance(c, dict)
+    }
+    scene_excluded: set[str] = set()
+    scene_objs = script.get("scene_objects") or {}
+    if isinstance(scene_objs, dict):
+        for k, obj in scene_objs.items():
+            if k:
+                scene_excluded.add(str(k).strip())
+            if isinstance(obj, dict):
+                for term in (obj.get("consistent_terms") or []):
+                    if term:
+                        scene_excluded.add(str(term).strip())
+    for p in (script.get("props") or []):
+        if isinstance(p, dict):
+            for pk in (p.get("id"), p.get("name")):
+                if pk:
+                    scene_excluded.add(str(pk).strip())
+    for sp in ((script.get("spatial_contract") or {}).get("spaces") or []):
+        if isinstance(sp, dict):
+            for sk in (sp.get("id"), sp.get("name")):
+                if sk:
+                    scene_excluded.add(str(sk).strip())
+
+    subject_counts: dict[str, int] = {}
+    subject_tokens_by_shot: list[list[str]] = []
     for shot in units:
         layouts = shot.get("frame_layouts")
         if isinstance(layouts, dict):
@@ -445,11 +472,24 @@ def _collect_script_used_character_names(script: dict) -> list[str]:
                 for row in fr:
                     if isinstance(row, dict) and row.get("presence") != "absent":
                         _add(row.get("name"))
+        ms = str(shot.get("main_subject") or "").strip()
+        toks: list[str] = []
+        if ms:
+            for part in re.split(r"[、，,/与和]+", ms):
+                tok = part.strip()
+                if tok and not _is_non_character_speaker(tok) and tok not in scene_excluded:
+                    toks.append(tok)
+                    subject_counts[tok] = subject_counts.get(tok, 0) + 1
+        subject_tokens_by_shot.append(toks)
         speech = shot.get("speech")
         if isinstance(speech, dict):
             for w in speech.get("windows") or []:
                 if isinstance(w, dict):
                     _add(w.get("speaker"), speaker=True)
+    for toks in subject_tokens_by_shot:
+        for tok in toks:
+            if tok in roster_names or subject_counts.get(tok, 0) >= 2:
+                _add(tok)
     return ordered
 
 

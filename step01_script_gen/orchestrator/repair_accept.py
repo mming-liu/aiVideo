@@ -1001,6 +1001,43 @@ def _changes_speech_timing(before: dict, after: dict) -> bool:
             or windows(before) != windows(after))
 
 
+def _target_field_keys_for_shot(b_state: dict, tid: str) -> set[str]:
+    """Extract top-level shot field keys from blocking issues targeting `tid`."""
+    from step01_script_gen.repair_fields import _target_id_of
+
+    keys: set[str] = set()
+    for rec in (b_state or {}).get("issues") or []:
+        if not isinstance(rec, dict) or str(rec.get("severity") or "") not in ("hard", "visual_risk"):
+            continue
+        if _target_id_of(rec.get("shot_id")) == tid:
+            fp = str(rec.get("field_path") or "").strip()
+            if fp:
+                keys.add(fp.split(".", 1)[0].split("[", 1)[0])
+        for rt in rec.get("repair_targets") or ():
+            if isinstance(rt, dict) and _target_id_of(rt.get("shot_id")) == tid:
+                fp = str(rt.get("field_path") or "").strip()
+                if fp:
+                    keys.add(fp.split(".", 1)[0].split("[", 1)[0])
+    return {k for k in keys if k}
+
+
+def _replace_shot_in_script(script: dict, tid: str, new_shot: dict) -> dict:
+    import copy as _copy
+    from step01_script_gen.repair_fields import _target_id_of
+
+    out = _copy.deepcopy(script)
+    if tid == "hook":
+        out["hook"] = _copy.deepcopy(new_shot)
+        return out
+    shots = out.get("shots")
+    if isinstance(shots, list):
+        for i, sh in enumerate(shots):
+            if isinstance(sh, dict) and _target_id_of(sh.get("index")) == tid:
+                shots[i] = _copy.deepcopy(new_shot)
+                break
+    return out
+
+
 def evaluate_per_shot_commit(
     before_script: dict,
     after_script: dict,
@@ -1121,11 +1158,53 @@ def evaluate_per_shot_commit(
     passed: list[str] = []
     failed: list[str] = []
     per_shot: dict[str, dict] = {}
+    work_after = _copy.deepcopy(after_script)
+    any_salvaged = False
     for tid in changed_targets:
         bt = b_by_tid.get(tid, set())
         at = a_by_tid.get(tid, set())
         nt = at - bt
         fit_evidence = speech_unfit(tid, a_fit)
+        salvaged = False
+        if (
+            (nt or (0 < len(bt) <= len(at)))
+            and not atomic_strict
+            and tid not in units
+            and tid not in timing
+            and tid not in invalid
+            and not fit_evidence
+        ):
+            b_sh, a_sh = b_shots[tid], a_shots[tid]
+            changed_keys = {k for k in (set(b_sh) | set(a_sh)) if b_sh.get(k) != a_sh.get(k)}
+            target_keys = _target_field_keys_for_shot(b_state, tid) & changed_keys
+            if 0 < len(target_keys) < len(changed_keys):
+                sliced_sh = _copy.deepcopy(b_sh)
+                for k in target_keys:
+                    if k in a_sh:
+                        sliced_sh[k] = _copy.deepcopy(a_sh[k])
+                    else:
+                        sliced_sh.pop(k, None)
+                trial = _replace_shot_in_script(before_script, tid, sliced_sh)
+                trial_state = _norm_state(collect_fn(trial))
+                if not trial_state.get("checker_failed"):
+                    trial_keys = _blocking_record_keys(
+                        trial_state, reindexed=_reindexed_kf_shots(before_script, trial),
+                    )
+                    trial_bt = _group_keys_by_target(trial_keys).get(tid, set())
+                    trial_nt = trial_bt - bt
+                    if not trial_nt and (len(trial_bt) < len(bt) or len(bt) == 0):
+                        work_after = _replace_shot_in_script(work_after, tid, sliced_sh)
+                        a_shots[tid] = sliced_sh
+                        passed.append(tid)
+                        per_shot[tid] = {
+                            "before": len(bt), "after": len(trial_bt), "new": 0,
+                            "status": "accepted",
+                            "reason": f"field_slice:{','.join(sorted(target_keys))}",
+                        }
+                        salvaged = True
+                        any_salvaged = True
+        if salvaged:
+            continue
         if tid in incomplete or fit_evidence:
             failed.append(tid)
             per_shot[tid] = {
@@ -1177,12 +1256,12 @@ def evaluate_per_shot_commit(
                 restored.pop("props", None)
         return restored
 
-    cand_script = restore_failed(after_script, set(failed)) if failed else _copy.deepcopy(after_script)
+    cand_script = restore_failed(work_after, set(failed)) if failed else _copy.deepcopy(work_after)
 
     # 校验存活子集是否引入了跨镜/全局新 blocking；若引入则仅剥离肇事镜头
     surviving = list(passed)
     if surviving:
-        recheck_state = a_state if not failed else _norm_state(collect_fn(cand_script))
+        recheck_state = a_state if (not failed and not any_salvaged) else _norm_state(collect_fn(cand_script))
         recheck_keys = _blocking_record_keys(
             recheck_state, reindexed=_reindexed_kf_shots(before_script, cand_script),
         )

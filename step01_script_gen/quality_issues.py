@@ -2823,6 +2823,13 @@ def _fc_repair_targets(shot: dict, kinds: set, *, with_ref: bool) -> list:
     return targets
 
 
+_ABSTRACT_NON_VISUAL_FACT_MARKERS = (
+    "期满", "考中", "未婚", "已婚", "出身", "身份", "家主", "主人",
+    "多年来", "自幼", "原本", "实则", "暗中", "假装", "谎称",
+    "心想", "心中", "暗自", "以为", "得知", "听说",
+)
+
+
 def _required_fact_delivery_issues(script: dict) -> list[Issue]:
     """WP3-G3：大纲必达信息交付校验（`plan.required_facts` → 承载镜头 → 载体文本）.
 
@@ -2917,6 +2924,10 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
             primary = next((s for s in delivered if s.get("index") is not None),
                            delivered[0])
             pure_voice = bool(kinds) and not (kinds - {_FC_DIALOGUE, _FC_NARRATION})
+            pure_visual = bool(kinds) and not (kinds & {_FC_DIALOGUE, _FC_NARRATION})
+            unexpressible_visual = pure_visual and any(
+                m in claim for m in _ABSTRACT_NON_VISUAL_FACT_MARKERS
+            )
             targets = _fc_repair_targets(primary, kinds, with_ref=False)
             field_path = (targets[0]["field_path"] if targets else "motion_desc")
             shot_ids = [s.get("index") for s in delivered
@@ -2926,14 +2937,17 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
                 message=(
                     f"必达信息 F{pos + 1}（{claim[:26]}…）声明由 {labels} 承载，"
                     f"但交付镜头 {shot_ids} 的指定载体没有充分的画面/播出正文证据。"
-                    "修法：让承载镜头的画面描述或实际发声窗口表达这条"
-                    "信息，或把承载改指向真正表达它的镜头。"),
+                    + ("该事实含抽象/多段背景信息，纯画面载体无法单独表达，须回规划层改配旁白/对白。"
+                       if unexpressible_visual else
+                       "修法：让承载镜头的画面描述或实际发声窗口表达这条"
+                       "信息，或把承载改指向真正表达它的镜头。")),
                 shot_id=primary.get("index") if isinstance(primary, dict) else None,
                 entity_id=fact_uids[pos], field_path=field_path,
                 evidence=("承载=%s；交付镜头=%s；实际载体=%s"
                           % (labels, shot_ids, "｜".join(carrier_texts)[:100]))[:200],
                 related_shot_ids=shot_ids,
-                repair_targets=targets, repairable=bool(targets) and not pure_voice))
+                repair_targets=targets,
+                repairable=bool(targets) and not pure_voice and not unexpressible_visual))
     return issues
 
 
@@ -3326,6 +3340,9 @@ def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
             _ambient_only = empty_hit == "水面平静" and any(
                 k in desc for k in ("前行", "划", "坐", "立", "卧", "船上", "二人", "众人")
             )
+            _visible_back_only = empty_hit == "只剩" and any(
+                k in desc for k in ("背影", "身影", "人影")
+            )
             active_clauses = [c for c in clauses if not _has_unnegated_marker(c, _EXIT_HIDDEN_MARKERS)]
             any_named_active = any(
                 str(item.get("name") or "").strip() and any(
@@ -3333,7 +3350,7 @@ def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
                 )
                 for _idx, item in onscreen_items
             )
-            if not any_named_active and not _ambient_only:
+            if not any_named_active and not _ambient_only and not _visible_back_only:
                 for idx, item in onscreen_items:
                     if idx in flagged_indices:
                         continue
@@ -3512,30 +3529,68 @@ def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
                     if term:
                         excluded.add(str(term).strip())
 
+    for p in (script.get("props") or []):
+        if isinstance(p, dict):
+            for pk in (p.get("id"), p.get("name")):
+                if pk:
+                    excluded.add(str(pk).strip())
+    for sp in ((script.get("spatial_contract") or {}).get("spaces") or []):
+        if isinstance(sp, dict):
+            for sk in (sp.get("id"), sp.get("name")):
+                if sk:
+                    excluded.add(str(sk).strip())
+
     appearances: dict[str, set[str]] = {}
     first_sid: dict[str, object] = {}
     subject_named: set[str] = set()
+    subject_sids: dict[str, set[str]] = {}
 
     for sid, shot in targets:
         fl = shot.get("frame_layouts")
         shot_names: set[str] = set()
+        all_layout_names: set[str] = set()
+        has_any_layout = False
         if isinstance(fl, dict):
             buckets = [fl.get("ff"), fl.get("lf")] + list(fl.get("kfs") or [])
             for frame_list in buckets:
                 if not isinstance(frame_list, list):
                     continue
+                if frame_list:
+                    has_any_layout = True
                 for ent in frame_list:
                     if not isinstance(ent, dict):
                         continue
                     name = str(ent.get("name") or "").strip()
-                    if name and name not in excluded:
-                        shot_names.add(name)
+                    if name:
+                        all_layout_names.add(name)
+                        if name not in excluded:
+                            shot_names.add(name)
         ms = str(shot.get("main_subject") or "").strip()
         if ms:
-            for part in re.split(r"[、，,/]+", ms):
+            for part in re.split(r"[、，,/与和]+", ms):
                 tok = part.strip()
+                if not tok:
+                    continue
                 if tok in shot_names:
                     subject_named.add(tok)
+                if tok not in excluded:
+                    subject_sids.setdefault(tok, set()).add(str(sid))
+                    first_sid.setdefault(tok, sid)
+                elif tok in roster and has_any_layout and tok not in all_layout_names:
+                    issues.append(Issue(
+                        code="frame_layout_subject_missing",
+                        severity="hard",
+                        message=f"镜头{sid} main_subject 声明主体「{tok}」，但本镜 frame_layouts 中完全缺失该角色",
+                        shot_id=sid,
+                        entity_id=tok,
+                        field_path="frame_layouts.ff",
+                        evidence=ms,
+                        repair_targets=[
+                            {"shot_id": str(sid), "field_path": "frame_layouts.ff"},
+                            {"shot_id": str(sid), "field_path": "frame_layouts.lf"},
+                        ],
+                        repairable=True,
+                    ))
         for name in shot_names:
             appearances.setdefault(name, set()).add(str(sid))
             first_sid.setdefault(name, sid)
@@ -3550,6 +3605,18 @@ def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
                 entity_id=name,
                 field_path="characters",
                 evidence=f"出场镜数={len(sids)}",
+                repairable=False,
+            ))
+    for name, sids in subject_sids.items():
+        if name not in appearances and len(sids) >= 2:
+            issues.append(Issue(
+                code="character_missing_from_roster",
+                severity="hard",
+                message=f"主体角色「{name}」在 main_subject 中跨 {len(sids)} 镜出现，但既未录入顶层 characters 名册也未写入 frame_layouts",
+                shot_id=first_sid[name],
+                entity_id=name,
+                field_path="characters",
+                evidence=f"main_subject 镜数={len(sids)}",
                 repairable=False,
             ))
     return issues
