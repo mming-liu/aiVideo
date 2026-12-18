@@ -465,8 +465,22 @@ class AgentPlanTextService(TextGenerationService):
         # 额度用完或状态不可读即抛错，POST 不会发生。未设 TEXT_SEND_QUOTA_FILE 时为 no-op。
         from _text_gen.send_quota import reserve as _reserve_send
         _reserve_send(provider="agent_plan", endpoint=url)
-        resp = requests.post(url, data=body, headers=self._headers,
-                             timeout=timeout, stream=True, allow_redirects=False)
+        _tl = getattr(self, "_outbound_tl", None)
+        _og = getattr(_tl, "guard", None) if _tl is not None else None
+        _op = getattr(_tl, "phase", "") if _tl is not None else ""
+        if _og is not None:
+            resp = _og(
+                url,
+                phase=_op or "other",
+                data=body,
+                headers=self._headers,
+                timeout=timeout,
+                stream=True,
+                allow_redirects=False,
+            )
+        else:
+            resp = requests.post(url, data=body, headers=self._headers,
+                                 timeout=timeout, stream=True, allow_redirects=False)
         return resp, body
 
     @staticmethod
@@ -909,6 +923,19 @@ class AgentPlanTextService(TextGenerationService):
         # 占用一次性授权并落 attempt；守卫报错即上抛，requests.post 不会发生（零发送）。
         # 受控审计只允许一次发送，因此重试在第 2 次 attempt 前被拒绝（不静默补发）。
         _guard = getattr(req, "send_guard", None)
+        from shared.outbound_guard import (
+            current as _current_outbound_guard,
+            phase_of_schema as _phase_of_schema,
+        )
+        _outbound_guard = getattr(req, "outbound_guard", None)
+        if _outbound_guard is None:
+            _outbound_guard = _current_outbound_guard()
+        _schema = getattr(req, "json_schema", None)
+        _schema_name = (_schema or {}).get("name") if isinstance(_schema, dict) else ""
+        _outbound_phase = (
+            str(getattr(req, "outbound_phase", "") or "")
+            or _phase_of_schema(_schema_name)
+        )
         for attempt in range(1, 1 + _attempts):
             _timeout, _deny = _gate.limit()
             if _deny:
@@ -933,10 +960,20 @@ class AgentPlanTextService(TextGenerationService):
                     _attempt["id"] = _guard.before_send(
                         provider="agent_plan", model=model, endpoint="chat.completions")
                     _attempt["made"] = True
-                if _stream_requested(req):
-                    return self._send_sse(url, payload, _t, gate=_gate, trace=_trace,
-                                          stop=_stop, body=_pre_body)
-                return self._send_once(url, payload, _t, _trace, body=_pre_body)
+                _tl = getattr(self, "_outbound_tl", None)
+                if _tl is None:
+                    _tl = threading.local()
+                    self._outbound_tl = _tl
+                _tl.guard = _outbound_guard
+                _tl.phase = _outbound_phase
+                try:
+                    if _stream_requested(req):
+                        return self._send_sse(url, payload, _t, gate=_gate, trace=_trace,
+                                              stop=_stop, body=_pre_body)
+                    return self._send_once(url, payload, _t, _trace, body=_pre_body)
+                finally:
+                    _tl.guard = None
+                    _tl.phase = ""
 
             try:
                 # 2026-11-08（WP1）：连接级重试**不再在此层叠加**。

@@ -139,9 +139,20 @@ class _LedgeredService(TextGenerationService):
         # M2.1：**逻辑调用层**在这里登记（一次 generate = 一次逻辑调用；provider
         # 内部的重试由发送边界记成多次 http_attempts）。未安装 `OutboundGuard`
         # 时 `begin_for_schema` 直接返回，零行为变化。
-        from shared.outbound_guard import begin_for_schema as _begin_phase
+        from dataclasses import replace as _dc_replace
+        from shared.outbound_guard import (
+            begin_for_schema as _begin_phase,
+            current as _current_outbound_guard,
+            phase_of_schema as _phase_of_schema,
+        )
         _begin_phase(_schema_name)
         _req = bind_request(req, _cid)
+        _og = getattr(_req, "outbound_guard", None)
+        if _og is None:
+            _og = _current_outbound_guard()
+        _op = str(getattr(_req, "outbound_phase", "") or "") or _phase_of_schema(_schema_name)
+        if _og is not None or _op:
+            _req = _dc_replace(_req, outbound_guard=_og, outbound_phase=_op)
         _t0 = _t.monotonic()
         _res = None
         try:

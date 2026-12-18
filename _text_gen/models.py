@@ -75,6 +75,10 @@ class TextGenerationRequest:
     # 由调用方（修复轮）在 preview_wire() 之后用 dataclasses.replace 带上。
     prebuilt_payload: Optional[dict] = field(default=None, repr=False, compare=False)
     prebuilt_body: Optional[bytes] = field(default=None, repr=False, compare=False)
+    # 2026-12-18（OG2）：出站发送守卫与阶段（由 _LedgeredService 在调用线程捕获并绑定，
+    # 确保跨 TransportGate 工作线程与 HTTP 尝试记账唯一且阶段准确）。
+    outbound_guard: Optional[object] = field(default=None, repr=False, compare=False)
+    outbound_phase: str = field(default="", repr=False, compare=False)
 
 
 @dataclass
