@@ -771,6 +771,195 @@ def _classify_zero_revision_repair_outcome(
     }
 
 
+def _resolve_or_run_audit_pass(
+    script: dict,
+    novel_text: str,
+    plan: "dict | None",
+    *,
+    audit_model: "str | None",
+    run_id: str,
+    quality: dict,
+    q_blocking: list,
+    audit_focus_now: list,
+    audit_identity: str,
+    delta_scope: "set | None",
+    verify_only_now: bool,
+    changed_shots_now: "set | None",
+    pending_for_audit: "list | None",
+    audit_memo: dict,
+    prev_full_audit: "dict | None",
+    prev_full_script: "dict | None",
+    prev_full_focus: list,
+    pre_audit_heal_used: bool,
+    summary: dict,
+):
+    """Resolve final semantic audit via in-loop/disk/zero-delta reuse or fresh execution."""
+    reuse_source = ""
+    audit = audit_memo.get(audit_identity)
+    if audit is not None:
+        reuse_source = "in_loop"
+        audit_reused = True
+    else:
+        audit = _mfa._reusable_final_audit(
+            script, expected_identity=audit_identity,
+            expected_source_identity=_mfa._final_audit_source_identity(
+                script, novel_text, plan, audit_model),
+            expected_identity_without_focus=_mfa._final_audit_identity(
+                script, novel_text, plan, [], audit_model, run_id,
+                delta_scope=delta_scope,
+                verify_only=verify_only_now,
+                changed_shots=(changed_shots_now if verify_only_now else None),
+                pending_issues=pending_for_audit))
+        audit_reused = audit is not None
+        if audit_reused:
+            reuse_source = "disk"
+            _mrt._logger.info(
+                "[COMMIT] 复用已有 final audit（稿件、语义标准、送审身份与 scope 一致）"
+            )
+        else:
+            _delta_prev = prev_full_audit if (delta_scope or verify_only_now) else None
+            if (delta_scope is not None and not delta_scope
+                    and prev_full_audit is not None
+                    and sorted(audit_focus_now or []) == sorted(prev_full_focus)):
+                audit = {**prev_full_audit,
+                         "created_at": _mrt._step01_now(),
+                         "audit_delta": {"scope": [], "reuse": "zero_changed"}}
+                reuse_source = "zero_delta"
+                audit_reused = True
+                _mrt._logger.info(
+                    "[COMMIT][DELTA] 稿件与上次终审逐字未变 → 零 LLM 复用结论"
+                    "（上次 %s，%d 条 issue）"
+                    % (str(prev_full_audit.get("created_at") or ""),
+                       len(prev_full_audit.get("issues") or [])))
+            else:
+                with _mrt._timing_span("final_audit_sec", phase="final_audit"):
+                    audit = _mfa._run_final_semantic_audit(
+                        script, novel_text, plan, model=audit_model,
+                        focus=audit_focus_now, run_id=run_id,
+                        delta_scope=delta_scope, prev_audit=_delta_prev,
+                        verify_only=verify_only_now,
+                        changed_shots=changed_shots_now,
+                        pending_issues=pending_for_audit)
+            if str(audit.get("status") or "") == "pre_audit_healed":
+                from step01_script_gen.director_projection import is_director_projection
+                _healed_script = audit.get("healed_script")
+                if is_director_projection(script):
+                    audit = {**audit, "status": "blocked", "audit_status": "blocked",
+                             "error": "pre_audit_hard: Director IR required; legacy heal not adopted",
+                             "pre_audit_status": "needs_llm_repair"}
+                elif isinstance(_healed_script, dict) and not pre_audit_heal_used:
+                    pre_audit_heal_used = True
+                    script = _healed_script
+                    _healed_meta = {
+                        "hard_before": len(audit.get("issues") or []),
+                        "repairs": len((audit.get("healed_report") or {}).get("repairs") or []),
+                    }
+                    summary["pre_audit_healed"] = _healed_meta
+                    _mrt._logger.warn(
+                        "[COMMIT] 送审前确定性局部自愈已消费到本轮内存稿"
+                        "（不写正式产物）：hard %d→0，repairs=%d；重算身份后送审"
+                        % (_healed_meta["hard_before"], _healed_meta["repairs"]))
+                    quality, q_blocking, audit_focus_now, audit_identity = _prepare_audit_context(
+                        script, novel_text, plan, audit_model, run_id,
+                    )
+                    with _mrt._timing_span("final_audit_sec", phase="final_audit"):
+                        audit = _mfa._run_final_semantic_audit(
+                            script, novel_text, plan, model=audit_model,
+                            focus=audit_focus_now, run_id=run_id)
+                    if str(audit.get("status") or "") == "pre_audit_healed":
+                        audit = {
+                            **audit,
+                            "status": "blocked",
+                            "audit_status": "blocked",
+                            "error": "pre_audit_hard: 自愈后再次要求自愈（拒绝循环，保持 blocked）",
+                            "pre_audit_status": "unresolved",
+                        }
+                else:
+                    audit = {
+                        **audit,
+                        "status": "blocked",
+                        "audit_status": "blocked",
+                        "error": "pre_audit_hard: 自愈稿不可用或本轮已自愈过（拒绝循环，保持 blocked）",
+                        "pre_audit_status": "unresolved",
+                    }
+            _mrt._timing_mark("commit_audit", status=audit.get("status"))
+            _memo = _mfa._memoizable_final_audit(audit)
+            if _memo is not None:
+                audit_memo[audit_identity] = _memo
+                prev_full_audit = _memo
+                prev_full_script = copy.deepcopy(script)
+                prev_full_focus = list(audit_focus_now or [])
+    return (
+        audit, script, quality, q_blocking, audit_focus_now, audit_identity,
+        audit_reused, reuse_source, pre_audit_heal_used,
+        prev_full_audit, prev_full_script, prev_full_focus,
+    )
+
+
+def _finalize_terminal_blocked_commit(
+    script: dict,
+    audit: dict,
+    *,
+    novel_text: str,
+    summary: dict,
+    blocking: list,
+    revision: str,
+    entry_revision: str,
+    entry_aliases: dict,
+    source_revision: str,
+    source_aliases: "dict | None",
+    run_id: str,
+) -> tuple:
+    """Record terminal BLOCK state, debt ledger (only on semantic conclusions), sidecar, and manifest."""
+    _stale_blocking = blocking
+    blocking, _audit_status, _audit_call_failed = _mfa._terminal_blocking_records(
+        audit, blocking)
+    summary["blocking"] = blocking
+    summary["audit_status"] = _audit_status
+    if _audit_call_failed:
+        summary["last_known_blocking"] = _stale_blocking
+        summary["last_known_blocking_note"] = (
+            "审计调用失败（%s）——上述清单来自**上一次成功审计那一轮**，"
+            "仅作诊断，不是本次结论" % _audit_status)
+    _mrt._metrics_inc("commit.blocked")
+    if _audit_call_failed:
+        _mrt._logger.warn(
+            "[COMMIT] 审计调用失败（%s）——本次**不登记欠账台账**："
+            "「没有可用审计结论」不是稿件的语义欠账，登记会污染选稿台账；"
+            "陈旧清单已降级为诊断字段 last_known_blocking（%d 条）"
+            % (_audit_status, len(_stale_blocking)))
+    else:
+        _debt_issues = _mbl._debt_issue_records(blocking)
+        _mbl._record_blocked_revision(revision, issues=_debt_issues,
+                                 versions=_mbl._revision_aliases_or_empty(script))
+        if entry_revision and entry_revision != revision:
+            _mbl._record_blocked_revision(entry_revision, issues=_debt_issues,
+                                     versions=entry_aliases)
+            _mrt._logger.warn(
+                "[COMMIT] 欠账台账同时登记进入提交点的原稿 revision %s"
+                "（修后 %s）——否则该历史稿会因漏记而在后续选稿中再次入选"
+                % (entry_revision[:12], revision[:12]))
+        if source_revision and source_revision not in (revision, entry_revision):
+            _mbl._record_blocked_revision(source_revision, issues=_debt_issues,
+                                     versions=dict(source_aliases or {}))
+            _mrt._logger.warn(
+                "[COMMIT] 欠账台账登记**被选中的历史快照自身** revision %s"
+                "（提交入口 %s / 修后 %s）——BEST-GUARD 用快照自身 revision 判欠账"
+                % (source_revision[:12], (entry_revision or "")[:12], revision[:12]))
+    _mfa._write_blocked_audit_sidecar(audit)
+    _write_blocked_manifest(revision, run_id=run_id,
+                           detail=summary["detail"], blocking=blocking,
+                           audit_status=_audit_status)
+    _mfa._clear_staged_dir()
+    try:
+        _mps._snapshot_run_artifacts(script, audit=audit, novel_text=novel_text)
+    except Exception:
+        pass
+    _mrt._console(f"  [COMMIT] x BLOCK：{summary['detail']}")
+    _mrt._console("  [COMMIT] 三份正式产物未替换（step01_commit.json 标记为 BLOCK）")
+    return script, summary
+
+
 def _commit_step01_outputs(script: dict, novel_text: str, *,
                            plan: "dict | None" = None,
                            hook_ctx: "dict | None" = None,
@@ -1242,119 +1431,29 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             changed_shots=_changed_shots_now,
             pending_issues=_pending_for_audit,
         )
-        _reuse_source = ""
-        audit = _audit_memo.get(_audit_identity)
-        if audit is not None:
-            _reuse_source = "in_loop"
-            _audit_reused = True
-        else:
-            # S05：把**内容身份**一起交给复用判定（原文/计划/定向项/契约都要对上）
-            audit = _mfa._reusable_final_audit(
-                script, expected_identity=_audit_identity,
-                expected_source_identity=_mfa._final_audit_source_identity(
-                    script, novel_text, plan, audit_model),
-                # M2.3：同稿同契约、仅定向项不同时把失配点精确归到 audit_focus
-                expected_identity_without_focus=_mfa._final_audit_identity(
-                    script, novel_text, plan, [], audit_model, run_id,
-                    delta_scope=_delta_scope,
-                    verify_only=_verify_only_now,
-                    changed_shots=(_changed_shots_now if _verify_only_now else None),
-                    pending_issues=_pending_for_audit))
-            _audit_reused = audit is not None
-            if _audit_reused:
-                _reuse_source = "disk"
-                _mrt._logger.info(
-                    "[COMMIT] 复用已有 final audit（稿件、语义标准、送审身份与 scope 一致）"
-                )
-            else:
-                # R2 + verify_only：Round 0 开放初审；Round 1+ 若零改动直接复用，
-                # 否则按 verify_only=True 窄化验修（仅核销 pending_issues + 改动镜 Tier-1）。
-                _delta_prev = (
-                    _prev_full_audit if (_delta_scope or _verify_only_now) else None
-                )
-                if _delta_scope is not None and not _delta_scope \
-                        and _prev_full_audit is not None \
-                        and sorted(_audit_focus_now or []) == sorted(_prev_full_focus):
-                    audit = {**_prev_full_audit,
-                             "created_at": _mrt._step01_now(),
-                             "audit_delta": {"scope": [],
-                                             "reuse": "zero_changed"}}
-                    _reuse_source = "zero_delta"
-                    _audit_reused = True
-                    _mrt._logger.info(
-                        "[COMMIT][DELTA] 稿件与上次终审逐字未变 → 零 LLM 复用结论"
-                        "（上次 %s，%d 条 issue）"
-                        % (str(_prev_full_audit.get("created_at") or ""),
-                           len(_prev_full_audit.get("issues") or [])))
-                else:
-                    with _mrt._timing_span("final_audit_sec", phase="final_audit"):
-                        audit = _mfa._run_final_semantic_audit(
-                            script, novel_text, plan, model=audit_model,
-                            focus=_audit_focus_now, run_id=run_id,
-                            delta_scope=_delta_scope, prev_audit=_delta_prev,
-                            verify_only=_verify_only_now,
-                            changed_shots=_changed_shots_now,
-                            pending_issues=_pending_for_audit)
-                # T2（2026-11-18）：strict 预审门报告 `healed` 时，修复稿只是
-                # **建议**——由这里显式决定是否消费到本轮内存稿。消费后必须重算
-                # 质量门/定向项/审计身份再送审，避免拿旧身份复用或错配 CP3。
-                if str(audit.get("status") or "") == "pre_audit_healed":
-                    _healed_script = audit.get("healed_script")
-                    if is_director_projection(script):
-                        audit = {**audit, "status": "blocked", "audit_status": "blocked",
-                                 "error": "pre_audit_hard: Director IR required; legacy heal not adopted",
-                                 "pre_audit_status": "needs_llm_repair"}
-                    elif isinstance(_healed_script, dict) and not _pre_audit_heal_used:
-                        _pre_audit_heal_used = True
-                        script = _healed_script
-                        _healed_meta = {
-                            "hard_before": len(audit.get("issues") or []),
-                            "repairs": len((audit.get("healed_report") or {})
-                                           .get("repairs") or []),
-                        }
-                        summary["pre_audit_healed"] = _healed_meta
-                        _mrt._logger.warn(
-                            "[COMMIT] 送审前确定性局部自愈已消费到本轮内存稿"
-                            "（不写正式产物）：hard %d→0，repairs=%d；重算身份后送审"
-                            % (_healed_meta["hard_before"], _healed_meta["repairs"]))
-                        quality, _q_blocking, _audit_focus_now, _audit_identity = _prepare_audit_context(
-                            script, novel_text, plan, audit_model, run_id,
-                        )
-                        with _mrt._timing_span("final_audit_sec", phase="final_audit"):
-                            audit = _mfa._run_final_semantic_audit(
-                                script, novel_text, plan, model=audit_model,
-                                focus=_audit_focus_now, run_id=run_id)
-                        if str(audit.get("status") or "") == "pre_audit_healed":
-                            audit = {
-                                **audit,
-                                "status": "blocked",
-                                "audit_status": "blocked",
-                                "error": ("pre_audit_hard: 自愈后再次要求自愈"
-                                          "（拒绝循环，保持 blocked）"),
-                                "pre_audit_status": "unresolved",
-                            }
-                    else:
-                        audit = {
-                            **audit,
-                            "status": "blocked",
-                            "audit_status": "blocked",
-                            "error": ("pre_audit_hard: 自愈稿不可用或本轮已自愈过"
-                                      "（拒绝循环，保持 blocked）"),
-                            "pre_audit_status": "unresolved",
-                        }
-                _mrt._timing_mark("commit_audit", status=audit.get("status"))
-                # 只把**真的跑出结论**、且身份可复核的审计放进 memo。
-                _memo = _mfa._memoizable_final_audit(audit)
-                if _memo is not None:
-                    _audit_memo[_audit_identity] = _memo
-                    # R2：真实跑完（全章或增量合并）的结论即「完整 issue 集」，
-                    # 作为下一次增量决策的 prev（增量链式：合并后 payload 覆盖
-                    # 全部镜头的当前结论）。
-                    _prev_full_audit = _memo
-                    _prev_full_script = copy.deepcopy(script)
-                    # R2：prev 缓存必须连同**定向项**一起记——稿未变但 focus 变了
-                    # 是另一份请求（v6.153），零改动复用不得吞掉这条语义。
-                    _prev_full_focus = list(_audit_focus_now or [])
+        (
+            audit, script, quality, _q_blocking, _audit_focus_now, _audit_identity,
+            _audit_reused, _reuse_source, _pre_audit_heal_used,
+            _prev_full_audit, _prev_full_script, _prev_full_focus,
+        ) = _resolve_or_run_audit_pass(
+            script, novel_text, plan,
+            audit_model=audit_model,
+            run_id=run_id,
+            quality=quality,
+            q_blocking=_q_blocking,
+            audit_focus_now=_audit_focus_now,
+            audit_identity=_audit_identity,
+            delta_scope=_delta_scope,
+            verify_only_now=_verify_only_now,
+            changed_shots_now=_changed_shots_now,
+            pending_for_audit=_pending_for_audit,
+            audit_memo=_audit_memo,
+            prev_full_audit=_prev_full_audit,
+            prev_full_script=_prev_full_script,
+            prev_full_focus=_prev_full_focus,
+            pre_audit_heal_used=_pre_audit_heal_used,
+            summary=summary,
+        )
         if _reuse_source == "in_loop":
             summary["reused_audit"] = True
             _mrt._logger.info(
@@ -1978,59 +2077,18 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         #      ③ **不登记欠账**——「没有可用审计结论」不等于「稿件有这些欠账」。
         # 正式产物 `step01_audit.json` 依旧不动（与另两份同 revision）；本次是否
         # 审出来了由 manifest 的 `audit_status` 与 blocked sidecar 承担。
-        _stale_blocking = blocking          # 只在审计调用失败时降级为诊断字段
-        blocking, _audit_status, _audit_call_failed = _mfa._terminal_blocking_records(
-            audit, blocking)
-        summary["blocking"] = blocking
-        # S05：终局状态以**本次实际审计**为准（含「调用失败」这类非 ok 值）
-        summary["audit_status"] = _audit_status
-        if _audit_call_failed:
-            summary["last_known_blocking"] = _stale_blocking
-            summary["last_known_blocking_note"] = (
-                "审计调用失败（%s）——上述清单来自**上一次成功审计那一轮**，"
-                "仅作诊断，不是本次结论" % _audit_status)
-        _mrt._metrics_inc("commit.blocked")
-        if _audit_call_failed:
-            _mrt._logger.warn(
-                "[COMMIT] 审计调用失败（%s）——本次**不登记欠账台账**："
-                "「没有可用审计结论」不是稿件的语义欠账，登记会污染选稿台账；"
-                "陈旧清单已降级为诊断字段 last_known_blocking（%d 条）"
-                % (_audit_status, len(_stale_blocking)))
-        else:
-            _debt_issues = _mbl._debt_issue_records(blocking)
-            _mbl._record_blocked_revision(revision, issues=_debt_issues,
-                                     versions=_mbl._revision_aliases_or_empty(script))
-            # v6.125（第 1 项）：同时登记**原稿** revision——被选中的历史稿本身才是
-            # 「已知欠账的那一份」，只记修后版本等于把它留在候选池里反复入选。
-            if _entry_revision and _entry_revision != revision:
-                _mbl._record_blocked_revision(_entry_revision, issues=_debt_issues,
-                                         versions=_entry_aliases)
-                _mrt._logger.warn(
-                    "[COMMIT] 欠账台账同时登记进入提交点的原稿 revision %s"
-                    "（修后 %s）——否则该历史稿会因漏记而在后续选稿中再次入选"
-                    % (_entry_revision[:12], revision[:12]))
-            # v6.129（用户 2026-09-25 根因）：**选稿边界**记录的快照自身 revision 也要
-            # 登记。它与入口/修后 revision 都可能不同（大纲覆盖参与哈希），而 guard 下次
-            # 恰恰是用这个值查台账——不记它，同一份欠账稿会第三次被选中。
-            if source_revision and source_revision not in (revision, _entry_revision):
-                _mbl._record_blocked_revision(source_revision, issues=_debt_issues,
-                                         versions=dict(source_aliases or {}))
-                _mrt._logger.warn(
-                    "[COMMIT] 欠账台账登记**被选中的历史快照自身** revision %s"
-                    "（提交入口 %s / 修后 %s）——BEST-GUARD 用快照自身 revision 判欠账"
-                    % (source_revision[:12], (_entry_revision or "")[:12], revision[:12]))
-        _mfa._write_blocked_audit_sidecar(audit)
-        _write_blocked_manifest(revision, run_id=run_id,
-                               detail=summary["detail"], blocking=blocking,
-                               audit_status=_audit_status)
-        _mfa._clear_staged_dir()
-        try:
-            _mps._snapshot_run_artifacts(script, audit=audit, novel_text=novel_text)  # 诊断证据 + 不可变配对
-        except Exception:
-            pass
-        _mrt._console(f"  [COMMIT] x BLOCK：{summary['detail']}")
-        _mrt._console("  [COMMIT] 三份正式产物未替换（step01_commit.json 标记为 BLOCK）")
-        return script, summary
+        return _finalize_terminal_blocked_commit(
+            script, audit,
+            novel_text=novel_text,
+            summary=summary,
+            blocking=blocking,
+            revision=revision,
+            entry_revision=_entry_revision,
+            entry_aliases=_entry_aliases,
+            source_revision=source_revision,
+            source_aliases=source_aliases,
+            run_id=run_id,
+        )
 
     # ---- staged 三件套 + 真自验 ----
     try:
