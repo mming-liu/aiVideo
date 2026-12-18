@@ -636,6 +636,104 @@ def _prepare_audit_context(
     return quality, q_blocking, audit_focus, audit_identity
 
 
+def _classify_zero_revision_repair_outcome(
+    *,
+    retry_state: dict,
+    repair_diag: list[dict],
+    blocking: list[dict],
+    attempt: int,
+    repair_limit: int,
+) -> dict:
+    """Pure decision classifier when a repair round leaves script revision unchanged."""
+    _legacy_pending = (
+        bool(retry_state.get("feedback"))
+        and not retry_state.get("feedback_records")
+        and not retry_state.get("terminal")
+    )
+    _grant = bool(retry_state.get("correction_granted")) or _legacy_pending
+    if _grant and not retry_state.get("terminal") and attempt + 1 < repair_limit:
+        return {"action": "continue_correction"}
+
+    _deferred_recs = [r for r in repair_diag if r.get("kind") == "group_deferred"]
+    if _deferred_recs and attempt + 1 < repair_limit:
+        return {
+            "action": "continue_group_deferred",
+            "targets": list(_deferred_recs[-1].get("targets") or []),
+            "all_targets": [t for dr in _deferred_recs for t in (dr.get("targets") or [])],
+        }
+
+    _call_failed = [r for r in repair_diag if r.get("kind") == "call_failed"]
+    if _call_failed:
+        return {
+            "action": "stop",
+            "repair_outcome": "call_failed",
+            "detail": (
+                "修复调用失败/响应不完整（未得到完整结果，不是「修复无进展」）：%s"
+                % str(_call_failed[-1].get("error") or "调用失败")[:200]
+            ),
+            "log_level": "error",
+        }
+
+    _unusable = [r for r in repair_diag if r.get("kind") == "patch_unusable"]
+    if _unusable:
+        _u_last = _unusable[-1]
+        return {
+            "action": "stop",
+            "repair_outcome": "patch_unusable",
+            "detail": (
+                "修复响应不可用（拿到了完整响应、但补丁不可用，不是「修复无进展」）：%s%s"
+                % (_u_last.get("reason") or "unknown",
+                   ("｜%s" % _u_last.get("detail")) if _u_last.get("detail") else "")
+            ),
+            "log_level": "error",
+        }
+
+    _tx = [r for r in repair_diag if "accepted" in r]
+    _grp_members: set = set()
+    if _tx:
+        for _g in (_tx[-1].get("groups") or []):
+            if len(_g) >= 2:
+                _grp_members.update(_g)
+    _outside_preview: list = []
+    if _grp_members:
+        from step01_script_gen.repair_fields import _target_id_of
+        for _b in blocking:
+            _tid = _target_id_of(str(_b.get("shot_id") or ""))
+            if _tid and _tid not in _grp_members:
+                _outside_preview.append(_b.get("shot_id"))
+    if _grp_members and _outside_preview and attempt + 1 < repair_limit:
+        return {
+            "action": "continue_linked_group_deferred",
+            "grp_members": _grp_members,
+            "reason": _tx[-1].get("reason"),
+            "outside_preview": _outside_preview[:3],
+        }
+
+    _has_g1_block = any(
+        isinstance(_b, dict) and _b.get("code") == "blocking_unclosed_without_evidence"
+        for _b in (blocking or [])
+    )
+    _g1_tag = "（含 G1 未闭合阻断）" if _has_g1_block else ""
+    if _tx:
+        detail = (
+            "提交前修复轮零改善%s（稿件未变；上一轮事务 accepted=%s resolved=%s "
+            "reason=%s），停止修复"
+            % (_g1_tag, bool(_tx[-1].get("accepted")), _tx[-1].get("resolved"),
+               str(_tx[-1].get("reason") or "-")[:80])
+        )
+    else:
+        detail = (
+            "提交前修复轮零改善%s（稿件未变；台账中无调用失败/不可用补丁记录），停止修复"
+            % _g1_tag
+        )
+    return {
+        "action": "stop",
+        "repair_outcome": "no_progress",
+        "detail": detail,
+        "log_level": "warn",
+    }
+
+
 def _commit_step01_outputs(script: dict, novel_text: str, *,
                            plan: "dict | None" = None,
                            hook_ctx: "dict | None" = None,
@@ -1679,121 +1777,47 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         # 思维链 token）→ 整份丢弃 → 稿件一个字没变 → 这里只报"零改善"，把调用失败说成了
         # 内容结论。现在按台账里的 `kind="call_failed"` 记录区分，并把原因写进 detail。
         if compute_script_revision(repaired) == _before_rev:
-            # v6.137：new_blocking 被拒 → 重试状态已导出（脚本回到基线，revision
-            # 与被审计稿一致 ⇒ 下一轮审计**零审计调用**）。只在
-            # 下一次 attempt 仍属修复预算（§1.1 最多 2 轮）时续跑。
-            # v6.153：这句此前是**空头承诺**——盘上的 `_reusable_final_audit` 读的是
-            # 正式产物/sidecar，而本轮刚跑完的审计**根本没写盘**，于是下一轮照旧
-            # POST（实测同指纹两次调用、白花 133.5 秒）。现在由循环内的
-            # `_audit_memo`（按**请求身份**索引）兜住这条路径。
-            # M03：只有**结构化状态明确发放了一次答卷纠正机会**、且不是终局时
-            # 才续跑。`feedback` 文本只作展示，不再充当判据；工程故障 / 重复
-            # 拒因 / 一次机会已用完都在发请求之前终局。
-            # 窄兼容通道：只有 v6.137 遗留格式（外部桩手写 `feedback`、完全
-            # 没有 `feedback_records`）才按旧信号续跑。生产路径的
-            # `_repair_shot_warnings` 一律写结构化状态，不会走这条，也不把文本
-            # 当分类依据。
-            _legacy_pending = (bool(_retry_state.get("feedback"))
-                               and not _retry_state.get("feedback_records")
-                               and not _retry_state.get("terminal"))
-            _grant = (bool(_retry_state.get("correction_granted"))
-                      or _legacy_pending)
-            if (_grant and not _retry_state.get("terminal")
-                    and _attempt + 1 < repair_limit):
+            _decision = _classify_zero_revision_repair_outcome(
+                retry_state=_retry_state,
+                repair_diag=_repair_diag,
+                blocking=blocking,
+                attempt=_attempt,
+                repair_limit=repair_limit,
+            )
+            _action = _decision["action"]
+            if _action == "continue_correction":
                 _mrt._logger.warn(
                     "[COMMIT] 修复轮带结构化反馈重试待跑"
                     "（codes=%s，剔除 %s，revision=%s）→ 下一轮继续"
-                    % ([r.get("code") for r in
-                        (_retry_state.get("feedback_records") or [])],
+                    % ([r.get("code") for r in (_retry_state.get("feedback_records") or [])],
                        _retry_state.get("excluded"),
                        str(_retry_state.get("source_revision") or "")[:12]))
                 continue
-            _deferred_recs = [r for r in _repair_diag if r.get("kind") == "group_deferred"]
-            if _deferred_recs and _attempt + 1 < repair_limit:
+            if _action == "continue_group_deferred":
                 _new_defer = []
-                for _dr in _deferred_recs:
-                    for _t in (_dr.get("targets") or []):
-                        if _t not in _deferred_targets:
-                            _deferred_targets.add(_t)
-                            _new_defer.append(_t)
+                for _t in _decision["all_targets"]:
+                    if _t not in _deferred_targets:
+                        _deferred_targets.add(_t)
+                        _new_defer.append(_t)
                 _retry_state["terminal"] = False
                 _mrt._logger.warn(
-                    f"[COMMIT] 失败组 {_new_defer or _deferred_recs[-1].get('targets')} 已暂缓，继续处理其余可修目标"
+                    f"[COMMIT] 失败组 {_new_defer or _decision['targets']} 已暂缓，继续处理其余可修目标"
                 )
                 continue
-            _call_failed = [r for r in _repair_diag if r.get("kind") == "call_failed"]
-            # v6.133（2026-09-26 复核补口）：**"响应不可用"与"没改动稿件"也要分开**。
-            # API 调用成功但补丁 JSON 解析失败 / envelope 结构无效 / 没返回替换 /
-            # 替换全被校验拒——这四条此前只打日志，提交层看不见记录，于是与
-            # "补丁有效但零改善"共用一个 `no_progress`，把"收到不可用响应"说成了
-            # "修复没进展"。现在它们各自落 `kind="patch_unusable"` + `reason`。
-            _unusable = [r for r in _repair_diag if r.get("kind") == "patch_unusable"]
-            if _call_failed:
-                summary["repair_outcome"] = "call_failed"
-                summary["detail"] = ("修复调用失败/响应不完整（未得到完整结果，"
-                                     "不是「修复无进展」）：%s"
-                                     % str(_call_failed[-1].get("error") or "调用失败")[:200])
-                _mrt._logger.error(f"[COMMIT] {summary['detail']}")
-            elif _unusable:
-                _u_last = _unusable[-1]
-                summary["repair_outcome"] = "patch_unusable"
-                summary["detail"] = (
-                    "修复响应不可用（拿到了完整响应、但补丁不可用，不是「修复无进展」）："
-                    "%s%s" % (_u_last.get("reason") or "unknown",
-                              ("｜%s" % _u_last.get("detail"))
-                              if _u_last.get("detail") else ""))
+            if _action == "continue_linked_group_deferred":
+                _deferred_targets |= _decision["grp_members"]
+                _mrt._logger.warn(
+                    "[COMMIT] 联动组 %s 本轮零解决（reason=%s）→ 整组暂缓"
+                    "（本 run 后续轮次不再选它）；组外目标（如 %s）继续用剩余"
+                    "预算修复；组的 blocking 保留、仍会照常 BLOCK"
+                    % (sorted(_decision["grp_members"]), _decision["reason"],
+                       _decision["outside_preview"]))
+                continue
+            summary["repair_outcome"] = _decision["repair_outcome"]
+            summary["detail"] = _decision["detail"]
+            if _decision.get("log_level") == "error":
                 _mrt._logger.error(f"[COMMIT] {summary['detail']}")
             else:
-                # `no_progress` 只表示**稿件没有改动**（且台账里没有调用失败/不可用补丁
-                # 记录）；能取到上一轮事务时把它的结论一并写出，便于分辨"改完被回滚"
-                # 与"根本没动"。
-                _tx = [r for r in _repair_diag if "accepted" in r]
-                # v6.140（修复 3，九审根因 3）：零解决发生在**真联动组**（≥2 成员，
-                # `_linked_repair_groups` 会把单镜问题也折成单成员组）身上 → 止损
-                # 局部化——组整组暂缓（本 run 后续轮次不再选它），剩余预算继续修
-                # 其他目标；组的 blocking 保留，仍会照常 BLOCK（不做半条修复）。
-                # 只有当 blocking 里还存在**组外**目标时才值得续跑，否则与直接
-                # 停止等价、白烧一轮。
-                _grp_members: set = set()
-                if _tx:
-                    for _g in (_tx[-1].get("groups") or []):
-                        if len(_g) >= 2:
-                            _grp_members.update(_g)
-                _outside_exists = False
-                if _grp_members:
-                    from step01_script_gen.repair_fields import _target_id_of
-                    for _b in blocking:
-                        _tid = _target_id_of(str(_b.get("shot_id") or ""))
-                        if _tid and _tid not in _grp_members:
-                            _outside_exists = True
-                            break
-                if (_grp_members and _outside_exists
-                        and _attempt + 1 < repair_limit):
-                    _deferred_targets |= _grp_members
-                    _mrt._logger.warn(
-                        "[COMMIT] 联动组 %s 本轮零解决（reason=%s）→ 整组暂缓"
-                        "（本 run 后续轮次不再选它）；组外目标（如 %s）继续用剩余"
-                        "预算修复；组的 blocking 保留、仍会照常 BLOCK"
-                        % (sorted(_grp_members), _tx[-1].get("reason"),
-                           [b.get("shot_id") for b in blocking
-                            if _target_id_of(str(b.get("shot_id") or ""))
-                            not in _grp_members][:3]))
-                    continue
-                summary["repair_outcome"] = "no_progress"
-                _has_g1_block = any(
-                    isinstance(_b, dict) and _b.get("code") == "blocking_unclosed_without_evidence"
-                    for _b in (blocking or [])
-                )
-                _g1_tag = "（含 G1 未闭合阻断）" if _has_g1_block else ""
-                if _tx:
-                    summary["detail"] = (
-                        "提交前修复轮零改善%s（稿件未变；上一轮事务 accepted=%s resolved=%s "
-                        "reason=%s），停止修复"
-                        % (_g1_tag, bool(_tx[-1].get("accepted")), _tx[-1].get("resolved"),
-                           str(_tx[-1].get("reason") or "-")[:80]))
-                else:
-                    summary["detail"] = ("提交前修复轮零改善%s（稿件未变；台账中无调用失败/"
-                                         "不可用补丁记录），停止修复" % _g1_tag)
                 _mrt._logger.warn(f"[COMMIT] {summary['detail']}")
             script = repaired
             break
