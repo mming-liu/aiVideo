@@ -323,3 +323,44 @@ def test_r3_equiv_candidate_pool_single_and_concurrent(monkeypatch):
     cands_multi = gen._run_candidate_pool("novel", None, None)
     assert len(cands_multi) == 2
     assert len(calls) == 2
+
+
+def test_r3_equiv_candidate_pool_all_fail_dialogue_incomplete(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from step01_script_gen.orchestrator import generation as gen
+    from step01_script_gen.plan_feasibility import DialogueIncompleteError
+
+    monkeypatch.setattr(gen._mrt, "CHAPTER_DIR", tmp_path)
+    monkeypatch.setattr(gen._mrt, "_metrics_update", lambda *a, **kw: None)
+    monkeypatch.setattr(gen._mrt, "SCRIPT_PARSE_RETRIES", 2)
+    monkeypatch.setattr("shared.config.SCRIPT_CANDIDATE_TOPK", 1)
+    monkeypatch.setattr("shared.config.SCRIPT_CANDIDATE_MODELS", [])
+    monkeypatch.setattr(gen._mrt, "SCRIPT_CANDIDATE_TOPK", 1)
+    monkeypatch.setattr(gen._mrt, "build_prompt", lambda *a, **kw: "prompt")
+    monkeypatch.setattr(gen._mrt, "parse_response", lambda raw, *a, **kw: _sample_script("坏稿"))
+    monkeypatch.setattr(
+        gen._mrt,
+        "create_service",
+        lambda *a, **kw: SimpleNamespace(
+            generate=lambda req: SimpleNamespace(text="{}", usage={}, success=True, error="")
+        ),
+    )
+    monkeypatch.setattr("step01_script_gen.plan_feasibility.plan_dialogue_lines", lambda o: ["台词1"])
+    monkeypatch.setattr(
+        "step01_script_gen.plan_feasibility.check_script_dialogue_integrity",
+        lambda s, o: (False, [{"line": "台词1", "reason": "missing"}]),
+    )
+    dumped = []
+    monkeypatch.setattr(
+        "step01_script_gen.plan_feasibility.dump_dialogue_incomplete",
+        lambda ch_dir, batches, **kw: dumped.append(kw.get("attempt_stats")),
+    )
+    with pytest.raises(DialogueIncompleteError):
+        gen._run_candidate_pool("novel", None, None)
+    assert dumped == [{
+        "total": 2,
+        "dialogue_broken": 2,
+        "gate_errors": 0,
+        "contract_broken": 0,
+        "other_failed": 0,
+    }]

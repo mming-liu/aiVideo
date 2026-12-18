@@ -463,6 +463,127 @@ def _generate_script_candidates(
         _mrt._timing_accum("first_gen_sec", _time.monotonic() - _fg_t0)
 
 
+def _record_candidate_attempt_error(
+    exc: Exception,
+    *,
+    attempt: int,
+    max_attempts: int,
+    dlg_total: int,
+    dialogue_broken: list,
+    dialogue_gate_errs: list,
+    contract_broken: list,
+    dialogue_broken_cls: type,
+    gate_err_cls: type,
+    contract_broken_cls: type,
+    on_runtime_error=None,
+) -> Exception | None:
+    """Classify and log a failed candidate attempt; return last_err if retryable."""
+    if isinstance(exc, dialogue_broken_cls):
+        dialogue_broken.append(exc.broken)
+        _mrt._logger.warn(
+            "[CANDIDATE] dialogue integrity failed（台词完整性硬门，判无效不进池，"
+            f"{len(exc.broken)}/{dlg_total} 句破损）："
+            + "；".join("%s（%s）" % (b.get("line", "")[:40], b.get("reason"))
+                        for b in exc.broken[:3]))
+        _mrt._console(f"  [候选] 台词破损（{len(exc.broken)}/{dlg_total} 句），判无效"
+                 f"（{attempt}/{max_attempts}）...")
+        return None
+    if isinstance(exc, gate_err_cls):
+        dialogue_gate_errs.append(str(exc))
+        _mrt._logger.error(
+            "[CANDIDATE] dialogue gate error（台词门自身异常，fail-closed 判无效"
+            f"不进池，{attempt}/{max_attempts}）：{exc}")
+        _mrt._console(f"  [候选] 台词门异常（fail-closed，{attempt}/{max_attempts}）...")
+        return None
+    if isinstance(exc, contract_broken_cls):
+        contract_broken.append(exc.violations)
+        _mrt._logger.warn(
+            "[CANDIDATE] event contract failed（事件履约契约，判无效不进池，"
+            f"{attempt}/{max_attempts}）："
+            + "；".join("%s@%s:%s" % (v.get("code"), v.get("shot"),
+                                     str(v.get("detail"))[:60])
+                        for v in exc.violations[:3]))
+        _mrt._console(f"  [候选] 事件契约破损（{len(exc.violations)} 条），判无效"
+                 f"（{attempt}/{max_attempts}）...")
+        return None
+    if isinstance(exc, RuntimeError):
+        if on_runtime_error is not None:
+            on_runtime_error(exc)
+        _mrt._logger.warn(f"[WARN] LLM 生成失败（尝试 {attempt}/{max_attempts}）: {exc}")
+        _mrt._console(f"  [重试] LLM 生成失败（{attempt}/{max_attempts}）...")
+        return exc
+    if isinstance(exc, (ValueError, json.JSONDecodeError)):
+        _mrt._logger.warn(f"[WARN] 分镜 JSON 解析失败（尝试 {attempt}/{max_attempts}）: {exc}")
+        _mrt._console(f"  [重试] JSON 解析失败（{attempt}/{max_attempts}）...")
+        return exc
+    raise exc
+
+
+def _raise_no_candidate_error(
+    *,
+    attempt: int,
+    max_attempts: int,
+    last_err: Exception | None,
+    dlg_total: int,
+    outline: dict | None,
+    dialogue_broken: list,
+    dialogue_gate_errs: list,
+    contract_broken: list,
+    dump_dialogue_incomplete,
+    dialogue_incomplete_cls: type,
+    event_contract_broken_cls: type,
+    dialogue_gate_err_cls: type,
+) -> None:
+    """Raise structured failure when candidate pool produces zero valid candidates."""
+    if dialogue_broken or dialogue_gate_errs or contract_broken:
+        _n_broken = len(dialogue_broken)
+        _n_gate = len(dialogue_gate_errs)
+        _n_contract = len(contract_broken)
+        _n_other = max(0, attempt - _n_broken - _n_gate - _n_contract)
+        _stats = {"total": attempt, "dialogue_broken": _n_broken,
+                  "gate_errors": _n_gate, "contract_broken": _n_contract,
+                  "other_failed": _n_other}
+        _mix = ("%d 次台词破损、%d 次台词门异常、%d 次事件契约破损、%d 次生成/解析失败"
+                % (_n_broken, _n_gate, _n_contract, _n_other))
+        if dialogue_broken:
+            _dump_batches = dialogue_broken
+            _first = dialogue_broken[0][0] if dialogue_broken[0] else {}
+            _exc_cls = dialogue_incomplete_cls
+            _head = "候选层台词完整性硬门"
+            _tail = "（破损稿在提交门不可修复，见 09-26 实跑 locked_changed 死锁）"
+        elif contract_broken:
+            _dump_batches = [[{"line": "",
+                               "reason": "event_contract: %s"
+                                         % contract_broken[0][0].get("code")}]]
+            _first = {"line": "事件履约契约违规（%s…）"
+                              % str(contract_broken[0][0].get("detail"))[:40],
+                      "reason": "event_contract: %s"
+                                % contract_broken[0][0].get("code")}
+            _exc_cls = event_contract_broken_cls
+            _head = "候选层事件履约契约（节拍承载/声明顺序）"
+            _tail = "（无承载节拍的稿子在提交门不可修复，见 09-26 实跑 MISSING_PLOT 死锁）"
+        else:
+            _first = {"line": "",
+                      "reason": "gate_error: %s" % dialogue_gate_errs[0]}
+            _dump_batches = [[_first]]
+            _exc_cls = dialogue_gate_err_cls
+            _head = "候选层台词完整性门自身异常"
+            _tail = "（fail-closed 不进入选稿/提交）"
+        dump_dialogue_incomplete(_mrt.CHAPTER_DIR, _dump_batches,
+                                 total_lines=dlg_total, attempt_stats=_stats,
+                                 plan=outline,
+                                 conclusion=("event_contract_broken"
+                                             if _exc_cls is event_contract_broken_cls
+                                             else None))
+        raise _exc_cls(
+            "%s：%d 次尝试中 %s"
+            "（计划 %d 句；示例：%s…［%s］）⇒ 无合格候选，不进入选稿/提交%s"
+            % (_head, attempt, _mix, dlg_total,
+               str(_first.get("line") or "")[:40], _first.get("reason"), _tail),
+            broken_batches=_dump_batches)
+    raise RuntimeError(f"分镜 JSON 连续 {max_attempts} 次解析失败: {last_err}")
+
+
 def _run_candidate_pool(
     novel_text: str,
     character_bank=None,
@@ -620,8 +741,27 @@ def _run_candidate_pool(
         _scr["_model"] = _model
         return _scr, _cand
 
+    def _handle_attempt_err(exc: Exception, *, on_runtime_error=None) -> None:
+        nonlocal _last_err
+        err = _record_candidate_attempt_error(
+            exc,
+            attempt=_attempt,
+            max_attempts=_mrt.SCRIPT_PARSE_RETRIES if SCRIPT_CANDIDATE_TOPK <= 1 else _max_attempts,
+            dlg_total=_dlg_total,
+            dialogue_broken=_dialogue_broken,
+            dialogue_gate_errs=_dialogue_gate_errs,
+            contract_broken=_contract_broken,
+            dialogue_broken_cls=_CandidateDialogueBroken,
+            gate_err_cls=_CandidateGateError,
+            contract_broken_cls=_CandidateContractBroken,
+            on_runtime_error=on_runtime_error,
+        )
+        if err is not None:
+            _last_err = err
+
     if SCRIPT_CANDIDATE_TOPK <= 1:
         # TOPK=1：原串行路径零变化（deepseek 默认，含重试 sleep 语义）
+        import time as _t
         while _attempt < _mrt.SCRIPT_PARSE_RETRIES:
             _attempt += 1
             try:
@@ -629,21 +769,6 @@ def _run_candidate_pool(
                 _candidates.append((_scr, _cand))
                 _mrt._logger.info(f"[CANDIDATE] 候选 1/1: {_scr.get('detail', '')}")
                 _mrt._console(f"  [候选] 1/1: {_scr.get('detail', '')}")
-                # v6.84（二次审核发现 1）：**结构不合法的候选要拒收**，不是「先收下
-                # 再在末尾抱怨」。候选在结构上不合法（内容需求超 cap / 时长低于
-                # 下限）时，只要还有生成预算就继续取下一个候选；预算用尽则明确
-                # 结束为 BLOCK——由质量门判定，不假装收敛成功。
-                # v6.102（第十六次修复项 #2）：**只有「超载」一类结构问题时提前采纳**。
-                #
-                # 实测（第十二～十五次每轮都一样）：同两条长台词（原文 50 / 59 字）
-                # 让候选 1、2、3 全部结构不合法，每次白烧 3 个候选（各 ~26k token），
-                # 而第三个候选手上已经是 100 分。而 `shot_content_over_cap` **有确定性
-                # 修复路径**——后面的定向拆分（`_scoped_split_over_cap_shots`）会把它
-                # 按时长上限切开，拆完照样过验收。既然问题一定能被修掉，就没必要为了
-                # 「结构干净」再抽两次卡。
-                #
-                # 只放行这一类：`shot_duration_below_min`（过短）**没有**确定性路径
-                # （要靠整脚本 regen 合并），所以仍然拒收重取。
                 if _msc._candidate_only_splittable(_scr):
                     _mrt._logger.info(
                         "[CANDIDATE] 候选只有「内容超载」（可被定向拆分确定性修掉）→ "
@@ -670,47 +795,11 @@ def _run_candidate_pool(
                     )
                     _mrt._console("  [候选] 预算用尽，结构仍不合法（结果将判 BLOCK）")
                 break
-            except RuntimeError as e:
-                _last_err = e
-                _mrt._logger.warn(f"[WARN] LLM 生成失败（尝试 {_attempt}/{_mrt.SCRIPT_PARSE_RETRIES}）: {e}")
-                _mrt._console(f"  [重试] LLM 生成失败，重新调用（{_attempt}/{_mrt.SCRIPT_PARSE_RETRIES}）...")
-                import time as _t
-                _t.sleep(_mrt.SCRIPT_PARSE_RETRY_SLEEP_SEC)
-            except _CandidateDialogueBroken as _e:
-                # v6.135：台词破损 = 内容结论，与"生成失败"分开计数分开报告；
-                # 尝试名额照常消耗（预算语义见 _gen_one_candidate 注释）
-                _dialogue_broken.append(_e.broken)
-                _mrt._logger.warn(
-                    "[CANDIDATE] dialogue integrity failed（台词完整性硬门，判无效不进池，"
-                    f"{len(_e.broken)}/{_dlg_total} 句破损）："
-                    + "；".join("%s（%s）" % (b.get("line", "")[:40], b.get("reason"))
-                                for b in _e.broken[:3]))
-                _mrt._console(f"  [候选] 台词破损（{len(_e.broken)}/{_dlg_total} 句），判无效"
-                         f"（{_attempt}/{_mrt.SCRIPT_PARSE_RETRIES}）...")
-            except _CandidateGateError as _e:
-                # v6.135 四审 P1：门自身异常 fail-closed——判无效不进池、名额消耗，
-                # 与"台词破损"分账（attempt_stats.gate_errors），不裸崩不放行
-                _dialogue_gate_errs.append(str(_e))
-                _mrt._logger.error(
-                    "[CANDIDATE] dialogue gate error（台词门自身异常，fail-closed 判无效"
-                    f"不进池，{_attempt}/{_mrt.SCRIPT_PARSE_RETRIES}）：{_e}")
-                _mrt._console(f"  [候选] 台词门异常（fail-closed，"
-                         f"{_attempt}/{_mrt.SCRIPT_PARSE_RETRIES}）...")
-            except _CandidateContractBroken as _e:
-                # v6.138：事件契约破损 = 内容结论，独立分账（attempt_stats.contract_broken）
-                _contract_broken.append(_e.violations)
-                _mrt._logger.warn(
-                    "[CANDIDATE] event contract failed（事件履约契约，判无效不进池，"
-                    f"{_attempt}/{_mrt.SCRIPT_PARSE_RETRIES}）："
-                    + "；".join("%s@%s:%s" % (v.get("code"), v.get("shot"),
-                                             str(v.get("detail"))[:60])
-                                for v in _e.violations[:3]))
-                _mrt._console(f"  [候选] 事件契约破损（{len(_e.violations)} 条），判无效"
-                         f"（{_attempt}/{_mrt.SCRIPT_PARSE_RETRIES}）...")
-            except (ValueError, json.JSONDecodeError) as e:
-                _last_err = e
-                _mrt._logger.warn(f"[WARN] 分镜 JSON 解析失败（尝试 {_attempt}/{_mrt.SCRIPT_PARSE_RETRIES}）: {e}")
-                _mrt._console(f"  [重试] JSON 解析失败，重新调用 LLM（{_attempt}/{_mrt.SCRIPT_PARSE_RETRIES}）...")
+            except Exception as _exc:
+                _handle_attempt_err(
+                    _exc,
+                    on_runtime_error=lambda _e: _t.sleep(_mrt.SCRIPT_PARSE_RETRY_SLEEP_SEC),
+                )
     else:
         import concurrent.futures as _fut
         _early_stop_hit = False
@@ -737,9 +826,6 @@ def _run_candidate_pool(
                             f"[CANDIDATE] 候选 {len(_candidates)}/{SCRIPT_CANDIDATE_TOPK}: "
                             f"{_scr['detail']}"
                         )
-                        # v6.68：高分早停。批量提交仍保留（不额外发请求），当前批剩余
-                        # 未完成候选不再阻塞等待；provider 请求无法可靠取消，已发出的
-                        # 调用会自然结束。
                         if _mrt._candidate_is_early_stop(_scr, _cand):
                             _remaining = len(_futs) - _batch_done
                             _mrt._logger.info(
@@ -749,110 +835,27 @@ def _run_candidate_pool(
                             )
                             _early_stop_hit = True
                             break
-                    except _CandidateDialogueBroken as _e:
-                        # v6.135：同串行路径——破损候选不进池，尝试名额照常消耗
-                        _dialogue_broken.append(_e.broken)
-                        _mrt._logger.warn(
-                            "[CANDIDATE] dialogue integrity failed（台词完整性硬门，"
-                            f"判无效不进池，{len(_e.broken)}/{_dlg_total} 句破损）："
-                            + "；".join("%s（%s）" % (b.get("line", "")[:40], b.get("reason"))
-                                        for b in _e.broken[:3]))
-                    except _CandidateGateError as _e:
-                        # v6.135 四审 P1：同串行路径——门自身异常 fail-closed 分账
-                        _dialogue_gate_errs.append(str(_e))
-                        _mrt._logger.error(
-                            "[CANDIDATE] dialogue gate error（台词门自身异常，"
-                            f"fail-closed 判无效不进池，{_attempt}/{_max_attempts}）：{_e}")
-                        _mrt._console(f"  [候选] 台词门异常（fail-closed，"
-                                 f"{_attempt}/{_max_attempts}）...")
-                    except _CandidateContractBroken as _e:
-                        # v6.138：同串行路径——事件契约破损独立分账
-                        _contract_broken.append(_e.violations)
-                        _mrt._logger.warn(
-                            "[CANDIDATE] event contract failed（事件履约契约，判无效不进池，"
-                            f"{_attempt}/{_max_attempts}）："
-                            + "；".join("%s@%s:%s" % (v.get("code"), v.get("shot"),
-                                                     str(v.get("detail"))[:60])
-                                        for v in _e.violations[:3]))
-                        _mrt._console(f"  [候选] 事件契约破损（{len(_e.violations)} 条），判无效"
-                                 f"（{_attempt}/{_max_attempts}）...")
-                    except RuntimeError as e:
-                        _cool_model_after_timeout(e)
-                        _last_err = e
-                        _mrt._logger.warn(f"[WARN] LLM 生成失败（尝试 {_attempt}/{_max_attempts}）: {e}")
-                        _mrt._console(f"  [重试] LLM 生成失败（{_attempt}/{_max_attempts}）...")
-                    except (ValueError, json.JSONDecodeError) as e:
-                        _last_err = e
-                        _mrt._logger.warn(f"[WARN] 分镜 JSON 解析失败（尝试 {_attempt}/{_max_attempts}）: {e}")
-                        _mrt._console(f"  [重试] JSON 解析失败（{_attempt}/{_max_attempts}）...")
+                    except Exception as _exc:
+                        _handle_attempt_err(_exc, on_runtime_error=_cool_model_after_timeout)
             finally:
-                # v6.70.3（09-14）：早停必须真正不等慢线程——with 块退出会
-                # shutdown(wait=True)，09-14 实测 break 后仍被 600s 慢候选拖住
-                # （100 分候选 64s 到手，总耗时 17m38s）。wait=False 让
-                # _generate_script_candidates 立即返回；孤儿线程随进程退出，
-                # 不影响主流程（写盘都在主线程）。
                 _ex.shutdown(wait=not _early_stop_hit)
             if _early_stop_hit:
                 break
 
     if not _candidates:
-        # v6.135 四审 P1：门自身异常与"台词破损"都无合格候选 ⇒ 显式失败，
-        # 但三者在计数与文案里严格分账（检查故障 ≠ 稿件截断 ≠ 生成失败）。
-        # v6.135 五审：顶层结论随实际失败类型区分——纯门故障抛 `DialogueGateError`
-        # + 诊断 `conclusion=dialogue_gate_error`（稿件完整性未被判定）；
-        # 含真实破损（含混合失败）抛 `DialogueIncompleteError` + `dialogue_incomplete`，
-        # 各类计数留在 attempt_stats。
-        if _dialogue_broken or _dialogue_gate_errs or _contract_broken:
-            # v6.135（决策点 1，用户采纳审核建议）：存在台词破损且无合格候选 → **显式失败**，
-            # 不回退"最少破损"候选、不静默落回历史快照（破损稿进提交门 = 死锁）。
-            # v6.135 三审 P2-2：尝试构成**分开计数**——破损与生成/解析失败不得混写成
-            # "全部破损"（混合失败时那句结论会掩盖另一类故障）。
-            # v6.138：事件契约破损同样显式失败，第四个独立分账桶（contract_broken）。
-            _n_broken = len(_dialogue_broken)
-            _n_gate = len(_dialogue_gate_errs)
-            _n_contract = len(_contract_broken)
-            _n_other = max(0, _attempt - _n_broken - _n_gate - _n_contract)
-            _stats = {"total": _attempt, "dialogue_broken": _n_broken,
-                      "gate_errors": _n_gate, "contract_broken": _n_contract,
-                      "other_failed": _n_other}
-            _mix = ("%d 次台词破损、%d 次台词门异常、%d 次事件契约破损、%d 次生成/解析失败"
-                    % (_n_broken, _n_gate, _n_contract, _n_other))
-            if _dialogue_broken:
-                _dump_batches = _dialogue_broken
-                _first = _dialogue_broken[0][0] if _dialogue_broken[0] else {}
-                _exc_cls = DialogueIncompleteError
-                _head = "候选层台词完整性硬门"
-                _tail = "（破损稿在提交门不可修复，见 09-26 实跑 locked_changed 死锁）"
-            elif _contract_broken:
-                _dump_batches = [[{"line": "",
-                                   "reason": "event_contract: %s"
-                                             % _contract_broken[0][0].get("code")}]]
-                _first = {"line": "事件履约契约违规（%s…）"
-                                  % str(_contract_broken[0][0].get("detail"))[:40],
-                          "reason": "event_contract: %s"
-                                    % _contract_broken[0][0].get("code")}
-                _exc_cls = EventContractBrokenError
-                _head = "候选层事件履约契约（节拍承载/声明顺序）"
-                _tail = "（无承载节拍的稿子在提交门不可修复，见 09-26 实跑 MISSING_PLOT 死锁）"
-            else:
-                _first = {"line": "",
-                          "reason": "gate_error: %s" % _dialogue_gate_errs[0]}
-                _dump_batches = [[_first]]
-                _exc_cls = DialogueGateError
-                _head = "候选层台词完整性门自身异常"
-                _tail = "（fail-closed 不进入选稿/提交）"
-            dump_dialogue_incomplete(_mrt.CHAPTER_DIR, _dump_batches,
-                                     total_lines=_dlg_total, attempt_stats=_stats,
-                                     plan=outline,
-                                     conclusion=("event_contract_broken"
-                                                 if _exc_cls is EventContractBrokenError
-                                                 else None))
-            raise _exc_cls(
-                "%s：%d 次尝试中 %s"
-                "（计划 %d 句；示例：%s…［%s］）⇒ 无合格候选，不进入选稿/提交%s"
-                % (_head, _attempt, _mix, _dlg_total,
-                   str(_first.get("line") or "")[:40], _first.get("reason"), _tail),
-                broken_batches=_dump_batches)
-        raise RuntimeError(f"分镜 JSON 连续 {_max_attempts} 次解析失败: {_last_err}")
+        _raise_no_candidate_error(
+            attempt=_attempt,
+            max_attempts=_max_attempts,
+            last_err=_last_err,
+            dlg_total=_dlg_total,
+            outline=outline,
+            dialogue_broken=_dialogue_broken,
+            dialogue_gate_errs=_dialogue_gate_errs,
+            contract_broken=_contract_broken,
+            dump_dialogue_incomplete=dump_dialogue_incomplete,
+            dialogue_incomplete_cls=DialogueIncompleteError,
+            event_contract_broken_cls=EventContractBrokenError,
+            dialogue_gate_err_cls=DialogueGateError,
+        )
     _candidates.sort(key=_msc._candidate_sort_key)
     return _candidates
