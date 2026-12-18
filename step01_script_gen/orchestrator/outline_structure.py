@@ -387,10 +387,15 @@ def _voice_carrier_truncation_records(plan) -> list:
             claim_core_missing = bool(claim) and shares_terms(
                 raw_prefix, claim, CARRIER_TERMS
             )
-            first_clause = _VOICE_EVIDENCE_CLAUSE_SPLIT.split(str(text))[0]
-            fragment_start = (
-                len(norm_carrier_text(first_clause))
+            first_hits = [
+                (start, kind, idx, carrier_text)
+                for start, kind, idx, carrier_text in hits
+                if start == first_start
+            ]
+            fragment_start = any(
+                len(norm_carrier_text(_VOICE_EVIDENCE_CLAUSE_SPLIT.split(str(carrier_text))[0]))
                 <= _VOICE_EVIDENCE_MAX_FRAGMENT_CLAUSE
+                for _start, _kind, _idx, carrier_text in first_hits
             )
             # 仅当被截掉的开头确实触及事实主张，或台词从极短残句起头且
             # 前文还有完整内容时拦截；合法长台词的中段完整分句替换不误报。
@@ -405,10 +410,8 @@ def _voice_carrier_truncation_records(plan) -> list:
             prefix_show = " ".join(raw_prefix.strip().split())
             if len(prefix_show) > 48:
                 prefix_show = prefix_show[:48] + "…"
-            for start, kind, idx, text in hits:
-                if start != first_start:
-                    continue
-                line_show = " ".join(str(text).strip().split())
+            for _start, kind, idx, carrier_text in first_hits:
+                line_show = " ".join(str(carrier_text).strip().split())
                 if len(line_show) > 28:
                     line_show = line_show[:28] + "…"
                 label = ("台词 D%d" if kind == "dialogue" else "旁白 N%d") % idx

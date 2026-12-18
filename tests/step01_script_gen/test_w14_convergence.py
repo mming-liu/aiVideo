@@ -752,3 +752,63 @@ def test_w17_3_plan_acceptance_blocks_narration_prefix_truncation_and_allows_com
     assert hit.get("kind") == "narration" and hit.get("index") == 1
     assert hit.get("path") == "narration_lines[0]"
     assert "F1" in hit.get("reason", "") and "关键前半段" in hit.get("reason", "")
+
+
+def test_w17_3_multi_carrier_checks_first_matching_carrier_not_last_declared():
+    from step01_script_gen.lightweight_plan import build_plan
+    from step01_script_gen.outline import plan_acceptance_problems
+
+    quote = (
+        "我方才收到驿站送来的急信，家中有事，容我先行动身。"
+        "诸位赶紧去备好车马，我和同行的人要趁夜赶路。"
+    )
+    source = f"甲说道：“{quote}”"
+    novel = f"{source}乙点头。\n"
+    short_truncated = "动身。诸位赶紧去备好车马，我和同行的人要趁夜赶路。"
+    long_complete = "诸位赶紧去备好车马，我和同行的人要趁夜赶路。"
+    answer = {
+        "characters": ["甲", "乙"],
+        "emotional_arc": "急切",
+        "climax": "甲托乙备车",
+        "end_hook": "乙点头",
+        "omittable": [],
+        "events": [{"summary": "甲托乙备车", "beats": [
+            {
+                "text": "甲先说明缘由再托付",
+                "purpose": "交代离开缘由",
+                "source": source,
+                "voice_kind": "dialogue",
+                "voice_text": short_truncated,
+                "speaker": "甲",
+            },
+            {
+                "text": "甲请乙备好马车",
+                "purpose": "下达备车指令",
+                "source": source,
+                "voice_kind": "dialogue",
+                "voice_text": long_complete,
+                "speaker": "甲",
+            },
+        ]}],
+        "facts": [{
+            "claim": "甲托乙备车赶路",
+            "evidence": source,
+            "event": 1,
+            "beat": 1,
+            "carrier": "voice",
+            "carriers": [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}],
+        }],
+        "fatal_victims": [],
+    }
+    plan, problems = build_plan(answer, novel)
+    assert problems == [] and plan is not None
+    assert plan["dialogue_lines"] == [short_truncated, long_complete]
+    assert "台词1、B2/台词2" in plan["required_facts"][0]
+
+    acceptance = plan_acceptance_problems(plan, novel)
+    hits = [p for p in acceptance if p.get("code") == "carrier_fact_voice_truncated"]
+    assert len(hits) == 1
+    assert hits[0].get("kind") == "dialogue" and hits[0].get("index") == 1
+    assert hits[0].get("path") == "dialogue_lines[0]"
+    assert "F1" in hits[0].get("reason", "")
+    assert not any(p.get("path") == "dialogue_lines[1]" for p in acceptance)
