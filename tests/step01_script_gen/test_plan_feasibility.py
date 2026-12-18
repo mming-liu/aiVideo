@@ -536,8 +536,10 @@ def test_all_four_full_draft_entries_carry_the_execution_contract():
         assert "prompt = prompt +" not in _tail and "prompt +=" not in _tail, (
             "%s：契约追加之后又拼了内容，契约不在末尾" % _fn.__name__)
     _main = step01_getsource(m.main)
-    assert "_contract = render_execution_contract(pre_extracted_outline)" in _main, (
+    _sel = step01_getsource(m._select_initial_candidate)
+    assert "_contract = render_execution_contract(pre_extracted_outline)" in _sel, (
         "契约块要在扇出前算一次，四个入口共用同一份")
+    assert "_select_initial_candidate(" in _main
     assert "_build_gap_regen_prompt(" in _main, "GAP 重生必须走统一组装（契约在末尾）"
     assert _main.count("contract_block=_contract") == 2, (
         "超限收敛 / 结构收敛两处都要带契约块")

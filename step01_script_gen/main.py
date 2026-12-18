@@ -208,51 +208,7 @@ def _build_scene_objects_map(scene_objects_bank) -> dict:
     return out
 
 
-def _print_step01_final_summary(script: dict, commit_summary: dict) -> None:
-    """Log commit status and print final step01 console summary."""
-    committed = commit_summary.get("status") == "COMMITTED"
-    if committed:
-        _mrt._logger.info(f"[OK] 分镜脚本已提交至 {_mrt.OUTPUT_FILE}")
-    else:
-        _mrt._logger.error(
-            f"[BLOCK] 分镜脚本**未提交**（三份正式产物保持上一版）："
-            f"{commit_summary.get('detail')}"
-        )
-
-    shots = script.get("shots", [])
-    _mrt._console("")
-    _mrt._console("=" * 56)
-    _mrt._console("  [步骤1] " + ("完成 —— 分镜脚本摘要" if committed
-                              else "✗ BLOCK —— 正式产物未更新"))
-    _mrt._console("=" * 56)
-    if not committed:
-        _mrt._console(f"  [BLOCK] {commit_summary.get('detail')}")
-        _mrt._console("  step01_commit.json 标记为 BLOCK；下游（step02a）会拒绝启动")
-    _mrt._console(f"  输出: {_mrt.OUTPUT_FILE}")
-    _mrt._console(f"  镜头数: {len(shots)}" + ("  + 钩子" if script.get("hook") else ""))
-    _mrt._console(f"  总时长: {script.get('total_duration', 0):.1f}s")
-    scene_objs = script.get("scene_objects", {})
-    if scene_objs:
-        _mrt._console(f"  场景物体: {', '.join(scene_objs.keys())}")
-    sa = script.get("scene_assets", {})
-    pa = script.get("prop_assets", {})
-    if sa or pa:
-        _mrt._console(f"  资产: 场景{len(sa)}个 {', '.join(sa.keys())} / 道具{len(pa)}个 {', '.join(pa.keys())}")
-    for k in ("resolution", "ratio", "fps", "render_style"):
-        if k in script:
-            _mrt._console(f"  {k}: {script[k]}")
-    _mrt._console("  前 3 镜:")
-    for shot in shots[:3]:
-        idx = shot.get("index", "?")
-        sub = (shot.get("subtitle", "") or "").strip()
-        if sub:
-            _mrt._console(f"    - 镜{idx}: {sub[:42]}")
-        else:
-            ms = (shot.get("main_subject", "") or "").strip()
-            _mrt._console(f"    - 镜{idx}: [{ms[:42]}] （subtitle 空）" if ms else f"    - 镜{idx}: (无 main_subject)")
-    _mrt._console("=" * 56)
-    _mrt._console("  ⚠️ 详细校验 WARN 已写入 step01.log，控制台不再重复输出")
-    _mrt._console("=" * 56)
+_print_step01_final_summary = _mps._print_step01_final_summary
 
 
 def main() -> int:

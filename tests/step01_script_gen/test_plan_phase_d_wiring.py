@@ -14,7 +14,6 @@
 """
 from __future__ import annotations
 
-import inspect
 import json
 import re
 import sys
@@ -28,7 +27,6 @@ if str(_ROOT) not in sys.path:
 
 from step01_script_gen import outline as o                                    # noqa: E402
 from step01_script_gen import plan_feasibility as pf                          # noqa: E402
-from step01_script_gen.concurrent_extract import extract_all_concurrent       # noqa: E402
 from tests.verification_helpers import step01_getsource  # noqa: E402
 
 #: 规划额度**单一来源**（2026-11-15 用户批准 4→6；测试不再写字面量 3/4）
@@ -166,17 +164,22 @@ def test_d04_the_deadline_is_computed_once_and_checked_before_candidates():
     **候选生成之前**（⇒ executable=False 时候选生成调用次数为 0）."""
     from step01_script_gen import main as _m
     _src = step01_getsource(_m.main)
+    _pre_src = step01_getsource(_m._run_pre_extraction_and_subplan)
+    _sel_src = step01_getsource(_m._select_initial_candidate)
     assert _src.count("_planning_deadline_at()") == 1, (
         "同一次运行只许算一次绝对截止时刻（各处不得重算 now+cap）")
     assert _src.count("_deadline_monotonic = _planning_deadline_at()") == 1
+    assert "_planning_deadline_at()" not in _pre_src
+    assert "_planning_deadline_at()" not in _sel_src
     # 两条消费路径都**显式**带上它。注意不能用子串 `deadline_monotonic=_deadline_monotonic`：
     # `outline_deadline_monotonic=...` 也包含这段，撤掉候选入口的传参照样能"通过"。
-    assert "outline_deadline_monotonic=_deadline_monotonic" in _src
+    assert "deadline_monotonic=_deadline_monotonic" in _src
+    assert "outline_deadline_monotonic=deadline_monotonic" in _pre_src
     assert re.search(
-        r"_generate_script_candidates\([^)]*deadline_monotonic=_deadline_monotonic",
-        _src, re.S), "候选生成入口必须接同一份绝对截止"
-    _i_stop = _src.index("_stop_if_outline_unavailable(_outline_result")
-    _i_cand = _src.index("_candidates = _generate_script_candidates(")
+        r"_generate_script_candidates\([^)]*deadline_monotonic=deadline_monotonic",
+        _sel_src, re.S), "候选生成入口必须接同一份绝对截止"
+    _i_stop = _sel_src.index("_stop_if_outline_unavailable(outline_result")
+    _i_cand = _sel_src.index("_candidates = _generate_script_candidates(")
     assert _i_stop < _i_cand, "不可执行时必须**先停**，再谈候选生成"
 
 

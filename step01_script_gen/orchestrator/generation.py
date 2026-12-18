@@ -476,6 +476,7 @@ def _record_candidate_attempt_error(
     gate_err_cls: type,
     contract_broken_cls: type,
     on_runtime_error=None,
+    emit_dialogue_console: bool = True,
 ) -> Exception | None:
     """Classify and log a failed candidate attempt; return last_err if retryable."""
     if isinstance(exc, dialogue_broken_cls):
@@ -485,8 +486,9 @@ def _record_candidate_attempt_error(
             f"{len(exc.broken)}/{dlg_total} 句破损）："
             + "；".join("%s（%s）" % (b.get("line", "")[:40], b.get("reason"))
                         for b in exc.broken[:3]))
-        _mrt._console(f"  [候选] 台词破损（{len(exc.broken)}/{dlg_total} 句），判无效"
-                 f"（{attempt}/{max_attempts}）...")
+        if emit_dialogue_console:
+            _mrt._console(f"  [候选] 台词破损（{len(exc.broken)}/{dlg_total} 句），判无效"
+                     f"（{attempt}/{max_attempts}）...")
         return None
     if isinstance(exc, gate_err_cls):
         dialogue_gate_errs.append(str(exc))
@@ -507,10 +509,10 @@ def _record_candidate_attempt_error(
                  f"（{attempt}/{max_attempts}）...")
         return None
     if isinstance(exc, RuntimeError):
-        if on_runtime_error is not None:
-            on_runtime_error(exc)
         _mrt._logger.warn(f"[WARN] LLM 生成失败（尝试 {attempt}/{max_attempts}）: {exc}")
         _mrt._console(f"  [重试] LLM 生成失败（{attempt}/{max_attempts}）...")
+        if on_runtime_error is not None:
+            on_runtime_error(exc)
         return exc
     if isinstance(exc, (ValueError, json.JSONDecodeError)):
         _mrt._logger.warn(f"[WARN] 分镜 JSON 解析失败（尝试 {attempt}/{max_attempts}）: {exc}")
@@ -741,7 +743,7 @@ def _run_candidate_pool(
         _scr["_model"] = _model
         return _scr, _cand
 
-    def _handle_attempt_err(exc: Exception, *, on_runtime_error=None) -> None:
+    def _handle_attempt_err(exc: Exception, *, on_runtime_error=None, emit_dialogue_console: bool = True) -> None:
         nonlocal _last_err
         err = _record_candidate_attempt_error(
             exc,
@@ -755,6 +757,7 @@ def _run_candidate_pool(
             gate_err_cls=_CandidateGateError,
             contract_broken_cls=_CandidateContractBroken,
             on_runtime_error=on_runtime_error,
+            emit_dialogue_console=emit_dialogue_console,
         )
         if err is not None:
             _last_err = err
@@ -836,7 +839,11 @@ def _run_candidate_pool(
                             _early_stop_hit = True
                             break
                     except Exception as _exc:
-                        _handle_attempt_err(_exc, on_runtime_error=_cool_model_after_timeout)
+                        _handle_attempt_err(
+                            _exc,
+                            on_runtime_error=_cool_model_after_timeout,
+                            emit_dialogue_console=False,
+                        )
             finally:
                 _ex.shutdown(wait=not _early_stop_hit)
             if _early_stop_hit:

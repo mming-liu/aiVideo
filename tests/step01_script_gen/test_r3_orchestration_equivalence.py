@@ -302,27 +302,122 @@ def test_r3_equiv_candidate_pool_single_and_concurrent(monkeypatch):
     assert len(cands_single) == 1
     assert cands_single[0][1]["title"] == "稿_B"
 
-    # Concurrent candidates (TOPK=2)
+    # Concurrent candidates (TOPK=2): read req.model inside service.generate(req)
     monkeypatch.setattr("shared.config.SCRIPT_CANDIDATE_TOPK", 2)
     monkeypatch.setattr("shared.config.SCRIPT_CANDIDATE_MODELS", ["m1", "m2"])
     monkeypatch.setattr(gen._mrt, "SCRIPT_CANDIDATE_TOPK", 2)
-    calls = []
+    seen_models = []
 
-    def _fake_service(model_override=None, *a, **kw):
-        calls.append(model_override)
-        return SimpleNamespace(
-            generate=lambda req: SimpleNamespace(
-                text=("A" if model_override == "m1" else "B"),
+    def _fake_service(*a, **kw):
+        def _gen(req):
+            seen_models.append(req.model)
+            return SimpleNamespace(
+                text=("A" if req.model == "m1" else "B"),
                 usage={},
                 success=True,
                 error="",
             )
-        )
+
+        return SimpleNamespace(generate=_gen)
 
     monkeypatch.setattr(gen._mrt, "create_service", _fake_service)
     cands_multi = gen._run_candidate_pool("novel", None, None)
     assert len(cands_multi) == 2
-    assert len(calls) == 2
+    assert set(seen_models) == {"m1", "m2"}
+    assert cands_multi[0][0]["total"] == 95 and cands_multi[0][1]["title"] == "稿_B"
+    assert cands_multi[1][0]["total"] == 90 and cands_multi[1][1]["title"] == "稿_A"
+
+
+def test_r3_equiv_cache_and_new_script_block(tmp_path, monkeypatch):
+    m, ch_dir, script_file = _setup_main_env(tmp_path, monkeypatch)
+    cached = _sample_script("缓存阻塞稿", rev="rev_cached_block")
+    script_file.write_text(json.dumps(cached, ensure_ascii=False), encoding="utf-8")
+
+    # 1) Cache-hit BLOCK
+    monkeypatch.setattr(m._mrt, "_prompt_changed", lambda *a, **kw: False)
+    monkeypatch.setattr(
+        m._mcm,
+        "_commit_step01_outputs",
+        lambda s, novel, **kw: (s, {"status": "BLOCK", "detail": "cached_block"}),
+    )
+    assert m.main() == 1
+
+    # 2) New-script BLOCK: cleanup still called with BLOCK (no deletion), no snapshot
+    monkeypatch.setattr(m._mrt, "_prompt_changed", lambda *a, **kw: True)
+    cand = _sample_script("新稿阻塞", rev="rev_new_block")
+    monkeypatch.setattr(
+        m._mgn,
+        "_generate_script_candidates",
+        lambda *a, **kw: [({"total": 75, "detail": "block", "_model": "m1"}, copy.deepcopy(cand))],
+    )
+    snaps = []
+    cleanups = []
+    monkeypatch.setattr(m._mps, "_snapshot_run_artifacts", lambda s: snaps.append(s.get("script_revision")))
+    monkeypatch.setattr(m, "_cleanup_stale_media_after_commit", lambda st, **kw: cleanups.append(st))
+    assert m.main() == 1
+    assert snaps == []
+    assert cleanups == ["BLOCK"]
+
+
+def test_r3_equiv_non_executable_outline_stops_before_generation_and_passes_deadline(tmp_path, monkeypatch):
+    from step01_script_gen.plan_feasibility import PlanContractInvalidError
+
+    m, ch_dir, _ = _setup_main_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(m._mrt, "_prompt_changed", lambda *a, **kw: True)
+    monkeypatch.setattr(m._mrt, "OUTLINE_ENABLED", True)
+    monkeypatch.setattr(m._mrt, "_planning_deadline_at", lambda: 12345.0)
+    monkeypatch.setattr(m._mrt, "_record_pre_extract_timing", lambda *a, **kw: None)
+
+    seen_deadlines = []
+
+    def _fake_extract(novel, bank, obj_bank, **kw):
+        seen_deadlines.append(kw.get("outline_deadline_monotonic"))
+        return {
+            "outline": {
+                "executable": False,
+                "failure": {"code": "contract_unclosed", "detail": "invalid"},
+            }
+        }
+
+    monkeypatch.setattr("step01_script_gen.concurrent_extract.extract_all_concurrent", _fake_extract)
+    gen_called = []
+    monkeypatch.setattr(m._mgn, "_generate_script_candidates", lambda *a, **kw: gen_called.append(1))
+    monkeypatch.setattr(
+        m._mgn,
+        "_stop_if_outline_unavailable",
+        lambda res, novel, dl: (_ for _ in ()).throw(PlanContractInvalidError("stop"))
+        if not (res or {}).get("executable")
+        else None,
+    )
+
+    with pytest.raises(PlanContractInvalidError, match="stop"):
+        m.main()
+    assert seen_deadlines == [12345.0]
+    assert gen_called == []
+
+
+def test_r3_equiv_normal_gen_passes_deadline_and_preserves_revision(tmp_path, monkeypatch):
+    m, ch_dir, _ = _setup_main_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(m._mrt, "_prompt_changed", lambda *a, **kw: True)
+    monkeypatch.setattr(m._mrt, "_planning_deadline_at", lambda: 67890.0)
+
+    cand = _sample_script("携带修订号", rev="rev_exact_123")
+    seen_gen_deadlines = []
+
+    def _fake_gen(*a, **kw):
+        seen_gen_deadlines.append(kw.get("deadline_monotonic"))
+        return [({"total": 98, "detail": "ok", "_model": "m1"}, copy.deepcopy(cand))]
+
+    monkeypatch.setattr(m._mgn, "_generate_script_candidates", _fake_gen)
+    committed_revs = []
+    monkeypatch.setattr(
+        m._mcm,
+        "_commit_step01_outputs",
+        lambda s, novel, **kw: (committed_revs.append(s.get("script_revision")), (s, {"status": "COMMITTED", "quality": {"status": "PASS"}}))[1],
+    )
+    assert m.main() == 0
+    assert seen_gen_deadlines == [67890.0]
+    assert committed_revs == ["rev_exact_123"]
 
 
 def test_r3_equiv_candidate_pool_all_fail_dialogue_incomplete(tmp_path, monkeypatch):
