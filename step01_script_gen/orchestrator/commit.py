@@ -609,6 +609,43 @@ def project_submission_candidate(script, novel_text, *, label, repaired_shot_ind
     return _out
 
 
+def _record_pre_audit_blocked(
+    summary: dict,
+    *,
+    revision: str,
+    run_id: str,
+    detail: str,
+    blocking: list,
+    repair_outcome: str,
+) -> None:
+    """Write pre-audit BLOCK manifest and update summary with not_run audit status."""
+    _write_blocked_manifest(
+        revision, run_id=run_id, detail=detail, blocking=blocking, audit_status="not_run",
+    )
+    summary.update(
+        blocking=blocking,
+        detail=detail,
+        audit_status="not_run",
+        repair_outcome=repair_outcome,
+    )
+
+
+def _record_post_audit_blocked(
+    summary: dict,
+    *,
+    revision: str,
+    run_id: str,
+    detail: str,
+    manifest_blocking: list,
+) -> None:
+    """Record post-audit staged/publish BLOCK manifest, metric, staged cleanup, and console."""
+    summary["detail"] = detail
+    _mrt._metrics_inc("commit.blocked")
+    _write_blocked_manifest(revision, run_id=run_id, detail=detail, blocking=manifest_blocking)
+    _mfa._clear_staged_dir()
+    _mrt._console(f"  [COMMIT] x {detail}")
+
+
 def _prepare_audit_context(
     script: dict,
     novel_text: str,
@@ -798,10 +835,14 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         except ValueError as exc:
             code = exc.code if isinstance(exc, SpatialIrError) else "director_source_unverified"
             blocking = [{"code": code, "severity": "blocking", "message": str(exc)}]
-            summary.update(blocking=blocking, detail=f"{code}: {exc}",
-                           audit_status="not_run", repair_outcome="director_binding_failed")
-            _write_blocked_manifest(compute_script_revision(script), run_id=run_id,
-                                    detail=summary["detail"], blocking=blocking, audit_status="not_run")
+            _record_pre_audit_blocked(
+                summary,
+                revision=compute_script_revision(script),
+                run_id=run_id,
+                detail=f"{code}: {exc}",
+                blocking=blocking,
+                repair_outcome="director_binding_failed",
+            )
             return script, summary
 
     # S36：提交前硬门。身份缺失可由此刻生效 scope 补齐；已有值与 scope 冲突
@@ -849,10 +890,14 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     if require_world_state and _world_blocks:
         detail = "新版跨镜状态声明不完整：%s" % _world_blocks[0]["message"]
         _mrt._logger.error(f"[COMMIT] x {detail}")
-        _write_blocked_manifest(compute_script_revision(script), run_id=run_id,
-                                detail=detail, blocking=_world_blocks, audit_status="not_run")
-        summary.update(blocking=_world_blocks, detail=detail, audit_status="not_run",
-                       repair_outcome="world_generation_contract_incomplete")
+        _record_pre_audit_blocked(
+            summary,
+            revision=compute_script_revision(script),
+            run_id=run_id,
+            detail=detail,
+            blocking=_world_blocks,
+            repair_outcome="world_generation_contract_incomplete",
+        )
         return script, summary
 
     # M2.3 / CP2（2026-11-16）：**候选已生成并 finalize**——阶段边界即落盘。
@@ -971,10 +1016,14 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         detail = f"空间引用预检失败（{len(_binding_blocks)} 项）：{_binding_blocks[0]['message']}"
         _mrt._logger.error(f"[COMMIT] x {detail}")
         _mfa._clear_staged_dir()
-        _write_blocked_manifest(compute_script_revision(script), run_id=run_id, detail=detail,
-                                blocking=_binding_blocks, audit_status="not_run")
-        summary.update(blocking=_binding_blocks, detail=detail, audit_status="not_run",
-                       repair_outcome="spatial_binding_invalid")
+        _record_pre_audit_blocked(
+            summary,
+            revision=compute_script_revision(script),
+            run_id=run_id,
+            detail=detail,
+            blocking=_binding_blocks,
+            repair_outcome="spatial_binding_invalid",
+        )
         return script, summary
 
     _dur_budget = assess_duration_budget(script)
@@ -993,11 +1042,14 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         }]
         _mrt._logger.error(f"[COMMIT] x {detail}")
         _mfa._clear_staged_dir()
-        _write_blocked_manifest(compute_script_revision(script), run_id=run_id, detail=detail,
-                                blocking=_dur_block, audit_status="not_run")
-        summary.update(
-            blocking=_dur_block, detail=detail, audit_status="not_run",
-            repair_outcome="duration_budget_infeasible", duration_budget=_dur_budget,
+        summary["duration_budget"] = _dur_budget
+        _record_pre_audit_blocked(
+            summary,
+            revision=compute_script_revision(script),
+            run_id=run_id,
+            detail=detail,
+            blocking=_dur_block,
+            repair_outcome="duration_budget_infeasible",
         )
         return script, summary
 
@@ -1984,12 +2036,10 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     try:
         _stage_and_verify_outputs(audit, quality, script, require_world_state=require_world_state)
     except Exception as exc:
-        summary["detail"] = f"staged 自验失败：{exc}"
-        _mrt._metrics_inc("commit.blocked")
-        _write_blocked_manifest(revision, run_id=run_id,
-                               detail=summary["detail"], blocking=blocking)
-        _mfa._clear_staged_dir()
-        _mrt._console(f"  [COMMIT] x {summary['detail']}")
+        _record_post_audit_blocked(
+            summary, revision=revision, run_id=run_id,
+            detail=f"staged 自验失败：{exc}", manifest_blocking=blocking,
+        )
         return script, summary
 
     # ---- 发布事务（S06）：一次事务覆盖**全部**发布步骤 ----
@@ -2000,12 +2050,10 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         prior_handoff_revision=prior_handoff_revision,
     )
     if publish_err is not None:
-        summary["detail"] = publish_err
-        _mrt._metrics_inc("commit.blocked")
-        _write_blocked_manifest(revision, run_id=run_id,
-                               detail=summary["detail"], blocking=[])
-        _mfa._clear_staged_dir()
-        _mrt._console(f"  [COMMIT] x {summary['detail']}")
+        _record_post_audit_blocked(
+            summary, revision=revision, run_id=run_id,
+            detail=publish_err, manifest_blocking=[],
+        )
         return script, summary
     summary["status"] = "COMMITTED"
     summary["revision"] = revision
