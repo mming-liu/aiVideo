@@ -512,6 +512,112 @@ def test_r3d_character_extraction_paths(tmp_path, monkeypatch):
     assert timeout_fallback_calls == []
 
 
+def test_r3d_character_bank_registration_failure_aborts_commit(tmp_path, monkeypatch):
+    """Bank registration error on 2nd character must propagate and abort commit."""
+    import time as _time
+    from step01_script_gen.character_identity import apply_extracted_characters_to_bank
+
+    m, ch_dir, _ = _setup_main_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(m._mrt, "_prompt_changed", lambda *a, **kw: True)
+    monkeypatch.setattr(m._mrt, "CHARACTER_EXTRACTION_ENABLED", True)
+    monkeypatch.setattr(m._mrt, "_record_pre_extract_timing", lambda *a, **kw: None)
+    monkeypatch.setattr(m._mrt, "_planning_deadline_at", lambda: _time.monotonic() + 120.0)
+    monkeypatch.setattr(
+        "step01_script_gen.concurrent_extract.extract_all_concurrent",
+        lambda *a, **kw: {
+            "characters": None,
+            "prior_handoff_revision": "",
+            "prior_handoff_facts": None,
+            "prior_dead_characters": set(),
+            "characters_timed_out": False,
+        },
+    )
+    monkeypatch.setattr(
+        m._mgn,
+        "_generate_script_candidates",
+        lambda *a, **kw: [({"total": 95, "detail": "ok", "_model": "m1"}, _sample_script("半写入测试"))],
+    )
+    monkeypatch.setattr(
+        m._mrt,
+        "extract_characters",
+        lambda novel, bank, *, prior_handoff=None, deadline_monotonic=None: [
+            {"identifier": "角色一"},
+            {"identifier": "角色二"},
+        ],
+    )
+
+    registered = []
+
+    def _flaky_apply(raw_chars, bank, ch, **kw):
+        for idx, c in enumerate(raw_chars):
+            if idx == 1:
+                raise RuntimeError("bank_register_fail_on_second")
+            registered.append(c["identifier"])
+        return raw_chars
+
+    monkeypatch.setattr(m, "_apply_extracted_characters_to_bank", _flaky_apply)
+    commit_called = []
+    monkeypatch.setattr(
+        m._mcm,
+        "_commit_step01_outputs",
+        lambda *a, **kw: commit_called.append(1),
+    )
+
+    with pytest.raises(RuntimeError, match="bank_register_fail_on_second"):
+        m.main()
+    assert registered == ["角色一"]
+    assert commit_called == []
+    assert callable(apply_extracted_characters_to_bank)
+
+
+def test_r3d_concurrent_extract_timeout_freezes_snapshot_from_late_thread():
+    """Late daemon thread finishing after timeout must not mutate the returned snapshot."""
+    import threading
+    from step01_script_gen.concurrent_extract import _run_tasks
+
+    gate = threading.Event()
+    finished = threading.Event()
+
+    def _slow_chars():
+        gate.wait(timeout=2.0)
+        finished.set()
+        return [{"identifier": "late"}]
+
+    snap = _run_tasks([("characters", _slow_chars)], timeout_sec=0.05, log=lambda *a, **kw: None)
+    assert snap["characters"] is None
+    assert snap["characters_timed_out"] is True
+
+    gate.set()
+    assert finished.wait(timeout=2.0)
+    # Give _runner a brief moment to hit its lock-guarded write-back check
+    threading.Event().wait(0.05)
+    assert snap["characters"] is None
+    assert snap["characters_timed_out"] is True
+
+
+def test_r3d_character_fallback_passes_deadline_monotonic_to_request(monkeypatch):
+    """extract_characters forwards deadline_monotonic into TextGenerationRequest."""
+    from types import SimpleNamespace
+    from step01_script_gen import character_extractor as ce
+
+    seen_reqs = []
+
+    class _DummyBank:
+        def get_all_identifiers(self):
+            return []
+
+    class _FakeService:
+        def generate(self, req):
+            seen_reqs.append(req)
+            return SimpleNamespace(text='{"characters": []}', success=True, error="")
+
+    monkeypatch.setattr(ce, "create_service", lambda *a, **kw: _FakeService())
+    out = ce.extract_characters("测试原文", _DummyBank(), deadline_monotonic=98765.0)
+    assert out == []
+    assert len(seen_reqs) == 1
+    assert seen_reqs[0].deadline_monotonic == 98765.0
+
+
 def test_r3_equiv_candidate_pool_all_fail_dialogue_incomplete(tmp_path, monkeypatch):
     from types import SimpleNamespace
     from step01_script_gen.orchestrator import generation as gen

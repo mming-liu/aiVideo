@@ -146,6 +146,7 @@ def extract_characters(
     bank: CharacterBank,
     *,
     prior_handoff: dict | None = None,
+    deadline_monotonic: float | None = None,
 ) -> "list[dict] | None":
     """从小说原文提取角色， 已知角色只确认出场，新角色描述外貌.
 
@@ -195,6 +196,7 @@ def extract_characters(
         max_tokens=text_config.TEXT_EXTRACT_MAX_TOKENS,
         temperature=0.3,
         json_schema=CHARACTERS_SCHEMA,
+        deadline_monotonic=deadline_monotonic,
     )
     result = service.generate(req)
     if not result.success:

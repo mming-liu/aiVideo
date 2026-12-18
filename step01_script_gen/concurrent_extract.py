@@ -55,6 +55,7 @@ def _run_tasks(tasks, *, timeout_sec, log) -> dict:
     results: dict[str, Any] = {key: None for key, _fn in tasks}
     errors: dict[str, BaseException] = {}
     threads: dict[str, threading.Thread] = {}
+    timed_out: set[str] = set()
     lock = threading.Lock()
 
     def _runner(key, fn):
@@ -62,10 +63,12 @@ def _run_tasks(tasks, *, timeout_sec, log) -> dict:
             value = fn()
         except BaseException as exc:  # noqa: BLE001 - 失败要保真到调用方
             with lock:
-                errors[key] = exc
+                if key not in timed_out:
+                    errors[key] = exc
             return
         with lock:
-            results[key] = value
+            if key not in timed_out:
+                results[key] = value
 
     for key, fn in tasks:
         th = threading.Thread(target=_runner, args=(key, fn),
@@ -83,10 +86,13 @@ def _run_tasks(tasks, *, timeout_sec, log) -> dict:
         if th.is_alive():
             log("[WARN] 预提取 %s 超时（%.1fs），不等待卡住的 worker" % (
                 key, float(timeout_sec) if timeout_sec is not None else -1.0))
-            if key == "outline":
-                results[key] = _outline_timeout_result()
-            else:
-                results[f"{key}_timed_out"] = True
+            with lock:
+                timed_out.add(key)
+                if key == "outline":
+                    results[key] = _outline_timeout_result()
+                else:
+                    results[key] = None
+                    results[f"{key}_timed_out"] = True
             continue
         with lock:
             exc = errors.get(key)
@@ -100,10 +106,13 @@ def _run_tasks(tasks, *, timeout_sec, log) -> dict:
                     "detail": "%s: %s" % (type(exc).__name__, exc),
                     "source": "initial",
                 }
-                results[key] = _res
+                with lock:
+                    results[key] = _res
             else:
-                results[key] = None
-    return results
+                with lock:
+                    results[key] = None
+    with lock:
+        return dict(results)
 
 
 def extract_all_concurrent(

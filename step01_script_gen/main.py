@@ -1113,26 +1113,33 @@ def _resolve_final_characters(
         chars = script.get("characters", []) or []
     else:
         _mrt._logger.info("[INFO] 提取角色信息...")
+        raw_chars = None
+        _extract_failed = False
         try:
             _prior_facts = char_extract_ctx.get("prior_handoff_facts")
             _sig = _inspect.signature(_mrt.extract_characters)
-            _kw = {"prior_handoff": _prior_facts} if "prior_handoff" in _sig.parameters else {}
+            _kw = {}
+            if "prior_handoff" in _sig.parameters:
+                _kw["prior_handoff"] = _prior_facts
+            if "deadline_monotonic" in _sig.parameters:
+                _kw["deadline_monotonic"] = deadline_monotonic
             with _call_phase("characters"):
                 raw_chars = _mrt.extract_characters(novel_text, character_bank, **_kw)
-            if raw_chars is None:
-                _mrt._logger.warn("[WARN] 角色提取未产出（调用/解析失败）——回退使用脚本内已有 characters")
-                chars = script.get("characters", []) or []
-            else:
-                chars = _apply_extracted_characters_to_bank(
-                    raw_chars,
-                    character_bank,
-                    _mrt.NOVEL_CHAPTER,
-                    prior_dead_characters=set(char_extract_ctx.get("prior_dead_characters") or ()),
-                    logger=_mrt._logger,
-                )
         except Exception as _char_err:
+            _extract_failed = True
             _mrt._logger.warn(f"[WARN] 角色提取失败（不阻断）: {_char_err}，回退使用脚本内已有 characters")
+        if raw_chars is None:
+            if not _extract_failed:
+                _mrt._logger.warn("[WARN] 角色提取未产出（调用/解析失败）——回退使用脚本内已有 characters")
             chars = script.get("characters", []) or []
+        else:
+            chars = _apply_extracted_characters_to_bank(
+                raw_chars,
+                character_bank,
+                _mrt.NOVEL_CHAPTER,
+                prior_dead_characters=set(char_extract_ctx.get("prior_dead_characters") or ()),
+                logger=_mrt._logger,
+            )
 
     script["characters"], _ = reconcile_candidate_characters_with_bank(
         script,
