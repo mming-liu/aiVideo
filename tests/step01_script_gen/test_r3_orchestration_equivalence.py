@@ -323,7 +323,7 @@ def test_r3_equiv_candidate_pool_single_and_concurrent(monkeypatch):
     monkeypatch.setattr(gen._mrt, "create_service", _fake_service)
     cands_multi = gen._run_candidate_pool("novel", None, None)
     assert len(cands_multi) == 2
-    assert set(seen_models) == {"m1", "m2"}
+    assert sorted(seen_models) == ["m1", "m2"]
     assert cands_multi[0][0]["total"] == 95 and cands_multi[0][1]["title"] == "稿_B"
     assert cands_multi[1][0]["total"] == 90 and cands_multi[1][1]["title"] == "稿_A"
 
@@ -418,6 +418,98 @@ def test_r3_equiv_normal_gen_passes_deadline_and_preserves_revision(tmp_path, mo
     assert m.main() == 0
     assert seen_gen_deadlines == [67890.0]
     assert committed_revs == ["rev_exact_123"]
+
+
+def test_r3d_character_extraction_paths(tmp_path, monkeypatch):
+    """Verify character pre-extraction success, [], failure fallback (with prior_handoff & dead protection), and timeout skip."""
+    import time as _time
+    m, ch_dir, _ = _setup_main_env(tmp_path, monkeypatch)
+    monkeypatch.setattr(m._mrt, "_prompt_changed", lambda *a, **kw: True)
+    monkeypatch.setattr(m._mrt, "CHARACTER_EXTRACTION_ENABLED", True)
+    monkeypatch.setattr(m._mrt, "_record_pre_extract_timing", lambda *a, **kw: None)
+    monkeypatch.setattr(
+        m._mcm,
+        "_commit_step01_outputs",
+        lambda s, novel, **kw: (s, {"status": "COMMITTED", "quality": {"status": "PASS"}}),
+    )
+
+    # 1) Pre-extraction succeeds with a character -> 0 fallback calls
+    # 2) Pre-extraction returns [] -> 0 fallback calls
+    for pre_val in ([{"identifier": "乙"}], []):
+        fallback_calls = []
+        applied = []
+        monkeypatch.setattr(
+            "step01_script_gen.concurrent_extract.extract_all_concurrent",
+            lambda *a, **kw: {
+                "characters": pre_val,
+                "prior_handoff_revision": "ph_1",
+                "prior_handoff_facts": {"characters": {"死者": {"alive": False}}},
+                "prior_dead_characters": {"死者"},
+                "characters_timed_out": False,
+            },
+        )
+        monkeypatch.setattr(m, "_apply_extracted_characters_to_bank", lambda chars, bank, ch, **kw: (applied.append(set(kw.get("prior_dead_characters") or ())), chars)[1])
+        monkeypatch.setattr(m._mrt, "extract_characters", lambda *a, **kw: fallback_calls.append(1))
+        monkeypatch.setattr(
+            m._mgn,
+            "_generate_script_candidates",
+            lambda *a, **kw: [({"total": 95, "detail": "ok", "_model": "m1"}, _sample_script("角色测试"))],
+        )
+        monkeypatch.setattr("step01_script_gen.character_identity.reconcile_candidate_characters_with_bank", lambda s, c, b, **kw: (c, {}))
+        assert m.main() == 0
+        assert fallback_calls == []
+        assert applied == [{"死者"}]
+
+    # 3) Pre-extraction fails (None) -> 1 bounded fallback call with prior_handoff & prior_dead_characters
+    fallback_seen = []
+    applied_fallback = []
+    monkeypatch.setattr(m._mrt, "_planning_deadline_at", lambda: _time.monotonic() + 120.0)
+    monkeypatch.setattr(
+        "step01_script_gen.concurrent_extract.extract_all_concurrent",
+        lambda *a, **kw: {
+            "characters": None,
+            "prior_handoff_revision": "ph_2",
+            "prior_handoff_facts": {"characters": {"死者": {"alive": False}}},
+            "prior_dead_characters": {"死者"},
+            "characters_timed_out": False,
+        },
+    )
+    monkeypatch.setattr(
+        m._mrt,
+        "extract_characters",
+        lambda novel, bank, *, prior_handoff=None: (
+            fallback_seen.append(prior_handoff),
+            [{"identifier": "补提角色"}],
+        )[1],
+    )
+    monkeypatch.setattr(
+        m,
+        "_apply_extracted_characters_to_bank",
+        lambda chars, bank, ch, **kw: (applied_fallback.append(set(kw.get("prior_dead_characters") or ())), chars)[1],
+    )
+    assert m.main() == 0
+    assert fallback_seen == [{"characters": {"死者": {"alive": False}}}]
+    assert applied_fallback == [{"死者"}]
+
+    # 4) Pre-extraction timed out -> 0 fallback calls (no duplicate in-flight LLM call)
+    timeout_fallback_calls = []
+    monkeypatch.setattr(
+        "step01_script_gen.concurrent_extract.extract_all_concurrent",
+        lambda *a, **kw: {
+            "characters": None,
+            "prior_handoff_revision": "ph_3",
+            "prior_handoff_facts": {"characters": {}},
+            "prior_dead_characters": set(),
+            "characters_timed_out": True,
+        },
+    )
+    monkeypatch.setattr(
+        m._mrt,
+        "extract_characters",
+        lambda novel, bank, *, prior_handoff=None: timeout_fallback_calls.append(1),
+    )
+    assert m.main() == 0
+    assert timeout_fallback_calls == []
 
 
 def test_r3_equiv_candidate_pool_all_fail_dialogue_incomplete(tmp_path, monkeypatch):

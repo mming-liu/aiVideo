@@ -640,3 +640,20 @@ def _print_step01_final_summary(script: dict, commit_summary: dict) -> None:
     _mrt._console("=" * 56)
     _mrt._console("  ⚠️ 详细校验 WARN 已写入 step01.log，控制台不再重复输出")
     _mrt._console("=" * 56)
+
+
+def _normalize_speech_text_spans(script, plan, *, logger=None):
+    """**终稿前的确定性规范化**：单窗声音的 `text_span` 由代码派生."""
+    from shared.speech_execution import normalize_single_window_text_spans
+    _log = logger if logger is not None else _mrt._logger
+    try:
+        _changes = normalize_single_window_text_spans(script, plan=plan)
+    except Exception as _e:                                  # noqa: BLE001
+        _log.error("[SPEECH] 单窗 text_span 规范化异常（保留原值，交门禁判定）：%s" % _e)
+        return []
+    for _c in _changes:
+        _log.info("[SPEECH] 单窗 text_span 由代码派生：%s@%s %r → %r"
+                  "（播出文本 %d 字）"
+                  % (_c["voice_ref"], _c["shot_index"], _c["before"], _c["after"],
+                     _c["chars"]))
+    return _changes

@@ -91,37 +91,7 @@ def _presentation_mode_argv(argv=None) -> str:
     return _av[_i + 1]
 
 
-def _normalize_speech_text_spans(script, plan, *, logger=None):
-    """**终稿前的确定性规范化**：单窗声音的 `text_span` 由代码派生.
-
-    位置：终稿发声门 `_speech_gate` **之前**。模型负责内容取舍（拆几个窗口、各覆盖
-    哪一段），**不负责数汉字**——一条声音只有一个窗口时 `text_span` 恒等于整条播出
-    文本，由 `shared.speech_execution.normalize_single_window_text_spans` 统一派生。
-    多窗拆分、文本覆盖/重叠、时间窗与占嘴冲突仍由门禁按原严格口径判：本函数
-    **不放宽任何 reject**，也不改时间窗、可见性或 `mouth_blocks`。
-
-    Args:
-        script: 待提交稿（原地只改 `shots[].speech.windows[].text_span`）。
-        plan: 本轮计划（取播出文本；未声明 `speech_execution.v1` 的旧稿不改写）。
-        logger: 日志器（缺省 `_mrt._logger`）。
-
-    Returns:
-        改动清单（`normalize_single_window_text_spans` 的读数），供单测/日志核对。
-    """
-    from shared.speech_execution import normalize_single_window_text_spans
-    _log = logger if logger is not None else _mrt._logger
-    try:
-        _changes = normalize_single_window_text_spans(script, plan=plan)
-    except Exception as _e:                                  # noqa: BLE001
-        # 规范化只修派生字段：它出错**不得**变成新的崩溃点——保留原值，门禁照常判。
-        _log.error("[SPEECH] 单窗 text_span 规范化异常（保留原值，交门禁判定）：%s" % _e)
-        return []
-    for _c in _changes:
-        _log.info("[SPEECH] 单窗 text_span 由代码派生：%s@%s %r → %r"
-                  "（播出文本 %d 字）"
-                  % (_c["voice_ref"], _c["shot_index"], _c["before"], _c["after"],
-                     _c["chars"]))
-    return _changes
+_normalize_speech_text_spans = _mps._normalize_speech_text_spans
 
 
 def _speech_gate(script, plan, chapter_dir, *, logger=None, allow_candidate_repair=False):
@@ -314,6 +284,7 @@ def main() -> int:
             pre_extracted_outline,
             _outline_result,
             _consumed_prior_handoff_revision,
+            _char_extract_ctx,
         ) = _run_pre_extraction_and_subplan(
             novel_text,
             character_bank=character_bank,
@@ -878,40 +849,15 @@ def main() -> int:
 
         # 提取角色（跨章节一致性）
         if _mrt.CHARACTER_EXTRACTION_ENABLED:
-            if pre_extracted_chars is not None:
-                # 复用预提取结果，避免二次 LLM 调用（角色库已在预提取阶段保存）
-                chars = pre_extracted_chars
-                _mrt._logger.info(f"[INFO] 复用预提取的 {len(chars)} 个角色")
-            else:
-                # 预提取阶段失败时才重新提取
-                _mrt._logger.info("[INFO] 提取角色信息...")
-                # #26 修复 2026-08-14：LLM 提取失败不应中断整条流水线——
-                # 回退到脚本解析阶段已收集的 characters（可能为空），仅 WARN。
-                # 2026-10-02：提取器把"没产出"（调用/解析失败）与"真的没有角色"分开
-                # ——前者返回 `None`，这里同样按失败回退（旧实现两者都是 `[]`，
-                # 于是 `script["characters"]` 会被写成 None / 记成"0 个"）。
-                try:
-                    chars = _mrt.extract_characters(novel_text, character_bank)
-                    if chars is None:
-                        _mrt._logger.warn(
-                            "[WARN] 角色提取未产出（调用/解析失败）——回退使用脚本内已有 characters")
-                        chars = script.get("characters", []) or []
-                except Exception as _char_err:
-                    _mrt._logger.warn(
-                        f"[WARN] 角色提取失败（不阻断）: {_char_err}，"
-                        f"回退使用脚本内已有 characters")
-                    chars = script.get("characters", []) or []
-            from step01_script_gen.character_identity import reconcile_candidate_characters_with_bank
-            script["characters"], _roster_diff = reconcile_candidate_characters_with_bank(
+            _resolve_final_characters(
                 script,
-                chars,
-                character_bank,
-                chapter_num=int(getattr(_mrt, "NOVEL_CHAPTER", 1) or 1),
-                baseline_bank=_baseline_character_bank,
-                logger=_mrt._logger,
+                novel_text,
+                character_bank=character_bank,
+                baseline_character_bank=_baseline_character_bank,
+                pre_extracted_chars=pre_extracted_chars,
+                char_extract_ctx=_char_extract_ctx,
+                deadline_monotonic=_deadline_monotonic,
             )
-            # 注意：角色库已在预提取阶段保存，无需重复保存
-            _mrt._logger.info(f"[INFO] 已提取 {len(chars)} 个角色")
 
         # 写入场景物体锚定（v6.6）：供下游 step02/validation 引用统一尺寸
         script["scene_objects"] = _build_scene_objects_map(scene_objects_bank)
@@ -1010,6 +956,11 @@ def _run_pre_extraction_and_subplan(
     pre_extracted_outline = None
     pre_extracted_chars = None
     outline_result, consumed_prior_handoff_revision = None, ""
+    char_extract_ctx: dict = {
+        "prior_handoff_facts": None,
+        "prior_dead_characters": set(),
+        "timed_out": False,
+    }
     run_outline_extract = _mrt.OUTLINE_ENABLED and (preset_outline is None)
     if _mrt.CHARACTER_EXTRACTION_ENABLED or _mrt.SCENE_OBJECT_EXTRACTION_ENABLED or run_outline_extract:
         _mrt._logger.info("[INFO] 并发预提取 角色/场景物体/大纲（3 路并发）...")
@@ -1031,6 +982,11 @@ def _run_pre_extraction_and_subplan(
         )
         _mrt._record_pre_extract_timing(pre_results)
         consumed_prior_handoff_revision = str(pre_results.get("prior_handoff_revision") or "")
+        char_extract_ctx = {
+            "prior_handoff_facts": pre_results.get("prior_handoff_facts"),
+            "prior_dead_characters": set(pre_results.get("prior_dead_characters") or ()),
+            "timed_out": bool(pre_results.get("characters_timed_out")),
+        }
         chars = pre_results.get("characters")
         if chars is None:
             _mrt._logger.warn("[WARN] 角色预提取未产出（不写库；既有角色库原样保留）")
@@ -1112,7 +1068,7 @@ def _run_pre_extraction_and_subplan(
                 console_func=_mrt._console,
                 timing_mark_func=_mrt._timing_mark,
             )
-            return 0, pre_extracted_chars, pre_extracted_outline, outline_result, consumed_prior_handoff_revision
+            return 0, pre_extracted_chars, pre_extracted_outline, outline_result, consumed_prior_handoff_revision, char_extract_ctx
         from step01_script_gen.outline import plan_acceptance_problems as _plan_acc
         _single_probs = list(_plan_acc(pre_extracted_outline, novel_text) or [])
         if _single_probs:
@@ -1127,7 +1083,66 @@ def _run_pre_extraction_and_subplan(
             }
             pre_extracted_outline = None
 
-    return None, pre_extracted_chars, pre_extracted_outline, outline_result, consumed_prior_handoff_revision
+    return None, pre_extracted_chars, pre_extracted_outline, outline_result, consumed_prior_handoff_revision, char_extract_ctx
+
+
+def _resolve_final_characters(
+    script: dict,
+    novel_text: str,
+    *,
+    character_bank,
+    baseline_character_bank,
+    pre_extracted_chars,
+    char_extract_ctx: dict,
+    deadline_monotonic: float | None,
+) -> None:
+    """Resolve final script characters from pre-extraction or at most one bounded fallback call."""
+    import inspect as _inspect
+    import time as _time
+    from shared.call_ledger import call_phase as _call_phase
+    from step01_script_gen.character_identity import reconcile_candidate_characters_with_bank
+
+    if pre_extracted_chars is not None:
+        chars = pre_extracted_chars
+        _mrt._logger.info(f"[INFO] 复用预提取的 {len(chars)} 个角色")
+    elif char_extract_ctx.get("timed_out"):
+        _mrt._logger.warn("[WARN] 角色预提取仍在超时后台执行，跳过重复补提并回退既有角色")
+        chars = script.get("characters", []) or []
+    elif deadline_monotonic is not None and _time.monotonic() >= deadline_monotonic:
+        _mrt._logger.warn("[WARN] 规划/提取预算已耗尽，跳过角色补提并回退既有角色")
+        chars = script.get("characters", []) or []
+    else:
+        _mrt._logger.info("[INFO] 提取角色信息...")
+        try:
+            _prior_facts = char_extract_ctx.get("prior_handoff_facts")
+            _sig = _inspect.signature(_mrt.extract_characters)
+            _kw = {"prior_handoff": _prior_facts} if "prior_handoff" in _sig.parameters else {}
+            with _call_phase("characters"):
+                raw_chars = _mrt.extract_characters(novel_text, character_bank, **_kw)
+            if raw_chars is None:
+                _mrt._logger.warn("[WARN] 角色提取未产出（调用/解析失败）——回退使用脚本内已有 characters")
+                chars = script.get("characters", []) or []
+            else:
+                chars = _apply_extracted_characters_to_bank(
+                    raw_chars,
+                    character_bank,
+                    _mrt.NOVEL_CHAPTER,
+                    prior_dead_characters=set(char_extract_ctx.get("prior_dead_characters") or ()),
+                    logger=_mrt._logger,
+                )
+        except Exception as _char_err:
+            _mrt._logger.warn(f"[WARN] 角色提取失败（不阻断）: {_char_err}，回退使用脚本内已有 characters")
+            chars = script.get("characters", []) or []
+
+    script["characters"], _ = reconcile_candidate_characters_with_bank(
+        script,
+        chars,
+        character_bank,
+        chapter_num=int(getattr(_mrt, "NOVEL_CHAPTER", 1) or 1),
+        baseline_bank=baseline_character_bank,
+        logger=_mrt._logger,
+    )
+    _mrt._logger.info(f"[INFO] 已提取 {len(chars)} 个角色")
 
 
 def _compute_script_cache_state(

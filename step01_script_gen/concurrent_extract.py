@@ -85,6 +85,8 @@ def _run_tasks(tasks, *, timeout_sec, log) -> dict:
                 key, float(timeout_sec) if timeout_sec is not None else -1.0))
             if key == "outline":
                 results[key] = _outline_timeout_result()
+            else:
+                results[f"{key}_timed_out"] = True
             continue
         with lock:
             exc = errors.get(key)
@@ -310,6 +312,7 @@ def extract_all_concurrent(
     # A3：把**冻结**的前章交接修订号随预提取结果一起交还入口；commit 阶段用它
     # 写 `step01_commit.json`，不再重新读盘。空串 = 本轮没有注入前章事实。
     results["prior_handoff_revision"] = _prior_handoff_revision
+    results["prior_handoff_facts"] = _prior_handoff_facts
     results["prior_dead_characters"] = _prior_dead_characters
     return results
 

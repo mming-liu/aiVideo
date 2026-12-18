@@ -475,7 +475,8 @@ def _record_candidate_attempt_error(
     dialogue_broken_cls: type,
     gate_err_cls: type,
     contract_broken_cls: type,
-    on_runtime_error=None,
+    on_before_runtime_log=None,
+    on_after_runtime_log=None,
     emit_dialogue_console: bool = True,
 ) -> Exception | None:
     """Classify and log a failed candidate attempt; return last_err if retryable."""
@@ -509,10 +510,12 @@ def _record_candidate_attempt_error(
                  f"（{attempt}/{max_attempts}）...")
         return None
     if isinstance(exc, RuntimeError):
+        if on_before_runtime_log is not None:
+            on_before_runtime_log(exc)
         _mrt._logger.warn(f"[WARN] LLM 生成失败（尝试 {attempt}/{max_attempts}）: {exc}")
         _mrt._console(f"  [重试] LLM 生成失败（{attempt}/{max_attempts}）...")
-        if on_runtime_error is not None:
-            on_runtime_error(exc)
+        if on_after_runtime_log is not None:
+            on_after_runtime_log(exc)
         return exc
     if isinstance(exc, (ValueError, json.JSONDecodeError)):
         _mrt._logger.warn(f"[WARN] 分镜 JSON 解析失败（尝试 {attempt}/{max_attempts}）: {exc}")
@@ -743,7 +746,13 @@ def _run_candidate_pool(
         _scr["_model"] = _model
         return _scr, _cand
 
-    def _handle_attempt_err(exc: Exception, *, on_runtime_error=None, emit_dialogue_console: bool = True) -> None:
+    def _handle_attempt_err(
+        exc: Exception,
+        *,
+        on_before_runtime_log=None,
+        on_after_runtime_log=None,
+        emit_dialogue_console: bool = True,
+    ) -> None:
         nonlocal _last_err
         err = _record_candidate_attempt_error(
             exc,
@@ -756,7 +765,8 @@ def _run_candidate_pool(
             dialogue_broken_cls=_CandidateDialogueBroken,
             gate_err_cls=_CandidateGateError,
             contract_broken_cls=_CandidateContractBroken,
-            on_runtime_error=on_runtime_error,
+            on_before_runtime_log=on_before_runtime_log,
+            on_after_runtime_log=on_after_runtime_log,
             emit_dialogue_console=emit_dialogue_console,
         )
         if err is not None:
@@ -801,7 +811,7 @@ def _run_candidate_pool(
             except Exception as _exc:
                 _handle_attempt_err(
                     _exc,
-                    on_runtime_error=lambda _e: _t.sleep(_mrt.SCRIPT_PARSE_RETRY_SLEEP_SEC),
+                    on_after_runtime_log=lambda _e: _t.sleep(_mrt.SCRIPT_PARSE_RETRY_SLEEP_SEC),
                 )
     else:
         import concurrent.futures as _fut
@@ -841,7 +851,7 @@ def _run_candidate_pool(
                     except Exception as _exc:
                         _handle_attempt_err(
                             _exc,
-                            on_runtime_error=_cool_model_after_timeout,
+                            on_before_runtime_log=_cool_model_after_timeout,
                             emit_dialogue_console=False,
                         )
             finally:
