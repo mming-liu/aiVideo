@@ -406,30 +406,62 @@ def test_w16_2_normalize_frame_layouts_positions_all_frames_and_idempotent():
 
 
 def test_w16_3_multi_person_staging_position_reports_frame_and_field_path():
+    from step01_script_gen.repair_fields import validate_repair_targets
     from step01_script_gen.validation_parts.staging_layout import _check_multi_person_staging
 
-    shots = [
-        {
-            "index": 8,
-            "location": "竹林",
-            "ff_desc": "甲和乙在林中",
-            "lf_desc": "甲和乙在林中",
-            "prompt": "甲和乙",
-            "frame_layouts": {
+    chars = [{"identifier": "甲"}, {"identifier": "乙"}]
+    for frame_key, fl, expected_path in (
+        (
+            "ff",
+            {
                 "ff": [
+                    {"name": "乙", "on_screen": False, "position": "画中", "pose": "站立", "gaze_target": "甲"},
                     {"name": "甲", "on_screen": True, "position": "桌边", "pose": "站立", "gaze_target": "乙"},
                     {"name": "乙", "on_screen": True, "position": "画中", "pose": "站立", "gaze_target": "甲"},
                 ],
                 "lf": [],
             },
+            "frame_layouts.ff[1].position",
+        ),
+        (
+            "kf0",
+            {
+                "ff": [],
+                "kfs": [[
+                    {"name": "乙", "on_screen": True, "position": "画中", "pose": "站立", "gaze_target": "甲"},
+                    {"name": "甲", "on_screen": True, "position": "桌边", "pose": "站立", "gaze_target": "乙"},
+                ]],
+                "lf": [],
+            },
+            "frame_layouts.kfs[0][1].position",
+        ),
+        (
+            "lf",
+            {
+                "ff": [],
+                "lf": [
+                    {"name": "乙", "on_screen": True, "position": "画中", "pose": "站立", "gaze_target": "甲"},
+                    {"name": "甲", "on_screen": True, "position": "桌边", "pose": "站立", "gaze_target": "乙"},
+                ],
+            },
+            "frame_layouts.lf[1].position",
+        ),
+    ):
+        shot = {
+            "index": 8,
+            "location": "竹林",
+            "ff_desc": "甲和乙在林中",
+            "lf_desc": "甲和乙在林中",
+            "prompt": "甲和乙",
+            "frame_layouts": fl,
         }
-    ]
-    chars = [{"identifier": "甲"}, {"identifier": "乙"}]
-    res = _check_multi_person_staging(shots, characters=chars)
-    items = [s for s in res["structured_issues"] if "position" in s["message"]]
-    assert len(items) == 1
-    assert items[0]["severity"] == "visual_risk"
-    assert items[0]["field_path"] == "frame_layouts.ff.position"
-    assert items[0]["repair_targets"] == [{"shot_id": 8, "field_path": "frame_layouts.ff.position"}]
-    assert "frame_layouts.ff" in items[0]["message"]
-    assert "画上方/画下方" in items[0]["message"]
+        res = _check_multi_person_staging([shot], characters=chars)
+        items = [s for s in res["structured_issues"] if "position" in s["message"]]
+        assert len(items) == 1
+        assert items[0]["severity"] == "visual_risk"
+        assert items[0]["field_path"] == expected_path
+        assert items[0]["repair_targets"] == [{"shot_id": 8, "field_path": expected_path}]
+        assert f"frame_layouts.{frame_key}" in items[0]["message"]
+        assert "画上方/画下方" in items[0]["message"]
+        valid, invalid = validate_repair_targets(items[0]["repair_targets"], {"shot_8": shot})
+        assert len(valid) == 1 and not invalid

@@ -911,16 +911,30 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
         # 只看在场条目：on_screen=false 的角色本来就不该有站位（同
         # `derive_char_layout` 跳过非在场项的口径）。
         _fl = shot.get("frame_layouts")
-        _kf_rows = _fl.get("kfs") if isinstance(_fl, dict) else None
+        _has_fl = isinstance(_fl, dict)
+        _kf_rows = _fl.get("kfs") if _has_fl else None
         _kf_count = len(_kf_rows) if isinstance(_kf_rows, list) else 0
-        frames: list = [("ff", [e for e in record["entries"] if is_on_screen(e)])]
+        frames: list = [(
+            "ff",
+            "frame_layouts.ff" if _has_fl else "",
+            [(ri, e) for ri, e in enumerate(record["entries"]) if is_on_screen(e)],
+        )]
         for _i in range(_kf_count):
             _rec = inspect_frame_spec(shot, "kf", kf_index=_i)
-            frames.append((f"kf{_i}", [e for e in _rec["entries"] if is_on_screen(e)]))
+            frames.append((
+                f"kf{_i}",
+                f"frame_layouts.kfs[{_i}]" if _has_fl else "",
+                [(ri, e) for ri, e in enumerate(_rec["entries"]) if is_on_screen(e)],
+            ))
         _tail = inspect_frame_spec(shot, "last_frame")
-        frames.append(("lf", [e for e in _tail["entries"] if is_on_screen(e)]))
-        layout_frame, layout = next(
-            ((fid, entries) for fid, entries in frames if entries), ("", []))
+        frames.append((
+            "lf",
+            "frame_layouts.lf" if _has_fl else "",
+            [(ri, e) for ri, e in enumerate(_tail["entries"]) if is_on_screen(e)],
+        ))
+        layout_frame, raw_prefix, layout_pairs = next(
+            ((fid, pref, pairs) for fid, pref, pairs in frames if pairs), ("", "", []))
+        layout = [e for _, e in layout_pairs]
         # 报文口径跟实际检查的帧走，不写死 ff。
         frame_ref = f"frame_layouts.{layout_frame}" if layout_frame else "frame_layouts"
         # 出镜角色探测（文本匹配注册表角色名）：ff/lf/prompt/main_subject
@@ -945,7 +959,7 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
         # 本镜 location 决定 position 合法词表 + 纵深判定
         shot_location = str(shot.get("location", "") or shot.get("scene", "") or "")
         shot_scene = get_scene_type(shot_location)
-        for item in layout:
+        for raw_idx, item in layout_pairs:
             if not isinstance(item, dict):
                 continue
             name = str(item.get("name", "")).strip()
@@ -973,7 +987,7 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
                     )
                 else:
                     hint = "（画左/画右/画中/画上方/画下方/前景/中景/后景），规则51"
-                _pos_target = f"{frame_ref}.position" if layout_frame else "frame_layouts"
+                _pos_target = f"{raw_prefix}[{raw_idx}].position" if raw_prefix else "frame_layouts"
                 _emit_staging(
                     f"{label}: {frame_ref} {name} position「{pos}」缺空间词{hint}",
                     sid,
