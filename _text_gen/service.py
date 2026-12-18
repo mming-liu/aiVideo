@@ -148,10 +148,7 @@ class _LedgeredService(TextGenerationService):
         _begin_phase(_schema_name)
         _req = bind_request(req, _cid)
         _og = _current_outbound_guard()
-        if _og is None:
-            _og = getattr(_req, "outbound_guard", None)
-        _schema_phase = _phase_of_schema(_schema_name) if _schema_name else ""
-        _op = _schema_phase or str(getattr(_req, "outbound_phase", "") or "") or "other"
+        _op = _phase_of_schema(_schema_name)
         if _og is not None and _is_dataclass(_req):
             _req = _dc_replace(_req, outbound_guard=_og, outbound_phase=_op)
         _t0 = _t.monotonic()

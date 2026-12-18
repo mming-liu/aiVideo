@@ -182,23 +182,31 @@ class OutboundGuard:
             self.logical_calls[phase] = used + 1
         return phase
 
+    def _used_attempts_locked(self, phase: str | None = None) -> tuple[int, int]:
+        """在持有 `self._lock` 时返回 `(总已占用, 指定阶段已占用)`（含已预留）."""
+        total_used = (
+            sum(int(v or 0) for v in self.http_attempts.values())
+            + sum(int(v or 0) for v in self._reserved_attempts.values())
+        )
+        if phase is None:
+            return total_used, total_used
+        phase_key = str(phase)
+        phase_used = (
+            int(self.http_attempts.get(phase_key) or 0)
+            + int(self._reserved_attempts.get(phase_key) or 0)
+        )
+        return total_used, phase_used
+
     # ---- 第 2 层：网络尝试 ----------------------------------------------
     def reserve(self, phase: str = "other") -> str:
         """原子预留一次网络尝试名额（触顶抛 `SendBlocked`），防止先扣其他授权后再被拒发."""
         phase = str(phase or "other")
         with self._lock:
-            used = (
-                int(self.http_attempts.get(phase) or 0)
-                + int(self._reserved_attempts.get(phase) or 0)
-            )
+            total_used, used = self._used_attempts_locked(phase)
             cap = self.phase_attempts.get(phase)
             if cap is not None and used >= int(cap):
                 self._block("网络尝试上限阻断：%s 已用 %d/%s" % (phase, used, cap), phase)
-            total_used = (
-                sum(int(v or 0) for v in self.http_attempts.values())
-                + sum(int(v or 0) for v in self._reserved_attempts.values())
-            )
-            if self.total_attempts is not None and total_used >= self.total_attempts:
+            if self.total_attempts and total_used >= self.total_attempts:
                 self._block("网络尝试总量上限阻断：%d/%d"
                             % (total_used, self.total_attempts), phase)
             self._reserved_attempts[phase] = int(self._reserved_attempts.get(phase) or 0) + 1
@@ -232,18 +240,11 @@ class OutboundGuard:
                 total_used = sum(int(v or 0) for v in self.http_attempts.values())
                 self.http_attempts[phase] = used + 1
                 return total_used + 1
-            used = (
-                int(self.http_attempts.get(phase) or 0)
-                + int(self._reserved_attempts.get(phase) or 0)
-            )
+            total_used, used = self._used_attempts_locked(phase)
             cap = self.phase_attempts.get(phase)
             if cap is not None and used >= int(cap):
                 self._block("网络尝试上限阻断：%s 已用 %d/%s" % (phase, used, cap), phase)
-            total_used = (
-                sum(int(v or 0) for v in self.http_attempts.values())
-                + sum(int(v or 0) for v in self._reserved_attempts.values())
-            )
-            if self.total_attempts is not None and total_used >= self.total_attempts:
+            if self.total_attempts and total_used >= self.total_attempts:
                 self._block("网络尝试总量上限阻断：%d/%d"
                             % (total_used, self.total_attempts), phase)
             committed_phase = int(self.http_attempts.get(phase) or 0)
@@ -317,22 +318,25 @@ class OutboundGuard:
         return max(0, self.total_logical - sum(int(v or 0) for v in self.logical_calls.values()))
 
     def remaining_attempts(self, phase: str | None = None):
-        """剩余网络尝试额度（None = 不限）.
+        """剩余网络尝试额度（None = 不限，含已原子预留但尚未发出的名额）.
 
         给了 `phase` 时取「该阶段上限余额」与「全局余额」的**较小值**：两层都在
         发前判定，任一层先耗尽就会拦，所以余额必须按较紧的那层算。
         """
-        _total = None
-        if self.total_attempts:
-            _total = max(0, self.total_attempts
-                         - sum(int(v or 0) for v in self.http_attempts.values()))
-        if phase is None:
-            return _total
-        cap = self.phase_attempts.get(str(phase))
-        if cap is None:
-            return _total
-        _phase = max(0, int(cap) - int(self.http_attempts.get(str(phase)) or 0))
-        return _phase if _total is None else min(_phase, _total)
+        with self._lock:
+            total_used, phase_used = self._used_attempts_locked(
+                str(phase) if phase is not None else None
+            )
+            _total = None
+            if self.total_attempts:
+                _total = max(0, self.total_attempts - total_used)
+            if phase is None:
+                return _total
+            cap = self.phase_attempts.get(str(phase))
+            if cap is None:
+                return _total
+            _phase = max(0, int(cap) - phase_used)
+            return _phase if _total is None else min(_phase, _total)
 
 
 def _is_transient(exc: BaseException) -> bool:

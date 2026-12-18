@@ -938,17 +938,12 @@ class AgentPlanTextService(TextGenerationService):
             current as _current_outbound_guard,
             phase_of_schema as _phase_of_schema,
         )
-        _outbound_guard = _current_outbound_guard()
+        _outbound_guard = getattr(req, "outbound_guard", None)
         if _outbound_guard is None:
-            _outbound_guard = getattr(req, "outbound_guard", None)
+            _outbound_guard = _current_outbound_guard()
         _schema = getattr(req, "json_schema", None)
         _schema_name = (_schema or {}).get("name") if isinstance(_schema, dict) else ""
-        _schema_phase = _phase_of_schema(_schema_name) if _schema_name else ""
-        _outbound_phase = (
-            _schema_phase
-            or str(getattr(req, "outbound_phase", "") or "")
-            or "other"
-        )
+        _outbound_phase = _phase_of_schema(_schema_name)
         for attempt in range(1, 1 + _attempts):
             _timeout, _deny = _gate.limit()
             if _deny:

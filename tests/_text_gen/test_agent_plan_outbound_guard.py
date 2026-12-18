@@ -11,7 +11,7 @@ from types import SimpleNamespace
 import pytest
 import requests
 
-from _text_gen import agent_plan_provider
+from _text_gen import agent_plan_provider, send_quota
 from _text_gen.models import TextGenerationRequest
 from _text_gen.service import _LedgeredService
 from shared import outbound_guard
@@ -359,8 +359,8 @@ def test_12_concurrent_first_init_race_cannot_bypass_guard(monkeypatch):
 def test_13_blocked_guard_does_not_consume_send_guard_or_send_quota(monkeypatch, tmp_path):
     svc = _build_service(monkeypatch, stream="0")
     quota_file = tmp_path / "send_quota.json"
-    quota_snapshot = json.dumps({"remaining": 1, "used": 0, "limit": 1})
-    quota_file.write_text(quota_snapshot, encoding="utf-8")
+    send_quota.init_file(quota_file, 1)
+    quota_snapshot = quota_file.read_text(encoding="utf-8")
     monkeypatch.setenv("TEXT_SEND_QUOTA_FILE", str(quota_file))
 
     before_send_calls = {"n": 0}
@@ -469,3 +469,154 @@ def test_16_production_call_counter_none_with_default_session_single_charge(monk
     assert counter.guard.logical_calls == {"audit": 1}
     assert counter.guard.http_attempts == {"audit": 1}
     assert counter.guard.responses_received == {"audit": 1}
+
+
+def test_17_total_attempts_zero_unlimited_and_phase_zero_blocked(monkeypatch):
+    svc = _build_service(monkeypatch, stream="0")
+    guard_unlim = OutboundGuard(
+        transport=lambda url, **kw: _FakeResponse(200, body=_ok_json_bytes()),
+        total_attempts=0,
+    )
+    outbound_guard.install(guard_unlim)
+    try:
+        res = svc.generate(_make_req("script_audit"))
+    finally:
+        outbound_guard.install(None)
+    assert res.success is True
+    assert guard_unlim.http_attempts == {"audit": 1}
+
+    guard_phase_zero = OutboundGuard(
+        transport=lambda url, **kw: _FakeResponse(200, body=_ok_json_bytes()),
+        total_attempts=0,
+        phase_attempts={"audit": 0},
+    )
+    outbound_guard.install(guard_phase_zero)
+    try:
+        with pytest.raises(SendBlocked):
+            svc.generate(_make_req("script_audit"))
+    finally:
+        outbound_guard.install(None)
+    assert guard_phase_zero.http_attempts == {}
+
+
+def test_18_remaining_attempts_deducts_reserved_and_releases_on_pre_send_error():
+    from step01_script_gen.repair_loop import paired_repair_budget
+
+    guard = OutboundGuard(total_attempts=2, phase_attempts={"audit": 1})
+    outbound_guard.install(guard)
+    try:
+        assert guard.remaining_attempts() == 2
+        assert guard.remaining_attempts("audit") == 1
+        assert paired_repair_budget()["short"] is False
+
+        guard.reserve("audit")
+        assert guard.remaining_attempts() == 1
+        assert guard.remaining_attempts("audit") == 0
+        assert paired_repair_budget()["short"] is True
+
+        guard.release("audit")
+        assert guard.remaining_attempts() == 2
+        assert guard.remaining_attempts("audit") == 1
+        assert paired_repair_budget()["short"] is False
+
+        guard.reserve("audit")
+        n = guard.charge("audit", consume_reserved=True)
+        assert n == 1
+        assert guard.remaining_attempts() == 1
+        assert guard.remaining_attempts("audit") == 0
+    finally:
+        outbound_guard.install(None)
+
+
+def test_19_no_schema_conflicting_outbound_phase_cannot_bypass_other_cap(monkeypatch):
+    svc = _build_service(monkeypatch, stream="0")
+    transport_calls = {"n": 0}
+
+    def _transport(url, **kw):
+        transport_calls["n"] += 1
+        return _FakeResponse(200, body=_ok_json_bytes())
+
+    guard = OutboundGuard(transport=_transport, phase_attempts={"other": 0, "generate": 5})
+    outbound_guard.install(guard)
+    try:
+        req = TextGenerationRequest(
+            system_prompt="sys",
+            user_prompt="usr",
+            json_schema=None,
+            outbound_phase="generate",
+        )
+        with pytest.raises(SendBlocked):
+            svc.generate(req)
+    finally:
+        outbound_guard.install(None)
+
+    assert transport_calls["n"] == 0
+    assert guard.logical_calls == {"other": 1}
+    assert guard.http_attempts == {}
+    assert guard.blocked_by_phase == {"other": 1}
+
+
+def test_20_guard_switch_while_queued_keeps_logical_and_http_on_same_guard(monkeypatch):
+    svc = _build_service(monkeypatch, stream="0")
+    guard1 = OutboundGuard(transport=lambda url, **kw: _FakeResponse(200, body=_ok_json_bytes()))
+    guard2 = OutboundGuard(transport=lambda url, **kw: _FakeResponse(200, body=_ok_json_bytes()))
+
+    orig_inner_generate = svc._inner.generate
+
+    def _switch_during_queue(bound_req):
+        outbound_guard.install(guard2)
+        return orig_inner_generate(bound_req)
+
+    monkeypatch.setattr(svc._inner, "generate", _switch_during_queue)
+    outbound_guard.install(guard1)
+    try:
+        res = svc.generate(_make_req("script_audit"))
+    finally:
+        outbound_guard.install(None)
+
+    assert res.success is True
+    assert guard1.logical_calls == {"audit": 1}
+    assert guard1.http_attempts == {"audit": 1}
+    assert guard1.responses_received == {"audit": 1}
+    assert guard2.logical_calls == {}
+    assert guard2.http_attempts == {}
+
+
+def test_21_valid_quota_and_send_guard_positive_deduction_and_release(monkeypatch, tmp_path):
+    svc = _build_service(monkeypatch, stream="0")
+    quota_file = tmp_path / "send_quota.json"
+    send_quota.init_file(quota_file, 2)
+    monkeypatch.setenv("TEXT_SEND_QUOTA_FILE", str(quota_file))
+
+    outcomes = []
+
+    class _SpySendGuard:
+        def __init__(self, fail_before=False):
+            self.fail_before = fail_before
+
+        def before_send(self, **kw):
+            if self.fail_before:
+                raise RuntimeError("pre-send auth failure")
+            return "attempt-ok"
+
+        def record_send_outcome(self, attempt_id, status, detail):
+            outcomes.append((attempt_id, status))
+
+    guard = OutboundGuard(
+        transport=lambda url, **kw: _FakeResponse(200, body=_ok_json_bytes()),
+        phase_attempts={"audit": 1},
+    )
+    outbound_guard.install(guard)
+    try:
+        with pytest.raises(RuntimeError, match="pre-send auth failure"):
+            svc.generate(_make_req("script_audit", send_guard=_SpySendGuard(fail_before=True)))
+        assert guard.remaining_attempts("audit") == 1
+        assert json.loads(quota_file.read_text(encoding="utf-8"))["used"] == 0
+
+        res = svc.generate(_make_req("script_audit", send_guard=_SpySendGuard(fail_before=False)))
+        assert res.success is True
+        assert guard.remaining_attempts("audit") == 0
+        assert json.loads(quota_file.read_text(encoding="utf-8"))["used"] == 1
+        assert outcomes == [("attempt-ok", "returned")]
+    finally:
+        outbound_guard.install(None)
