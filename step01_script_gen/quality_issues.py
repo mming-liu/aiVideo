@@ -2823,13 +2823,6 @@ def _fc_repair_targets(shot: dict, kinds: set, *, with_ref: bool) -> list:
     return targets
 
 
-_ABSTRACT_NON_VISUAL_FACT_MARKERS = (
-    "期满", "考中", "未婚", "已婚", "出身", "身份", "家主", "主人",
-    "多年来", "自幼", "原本", "实则", "暗中", "假装", "谎称",
-    "心想", "心中", "暗自", "以为", "得知", "听说",
-)
-
-
 def _required_fact_delivery_issues(script: dict) -> list[Issue]:
     """WP3-G3：大纲必达信息交付校验（`plan.required_facts` → 承载镜头 → 载体文本）.
 
@@ -2925,8 +2918,9 @@ def _required_fact_delivery_issues(script: dict) -> list[Issue]:
                            delivered[0])
             pure_voice = bool(kinds) and not (kinds - {_FC_DIALOGUE, _FC_NARRATION})
             pure_visual = bool(kinds) and not (kinds & {_FC_DIALOGUE, _FC_NARRATION})
-            unexpressible_visual = pure_visual and any(
-                m in claim for m in _ABSTRACT_NON_VISUAL_FACT_MARKERS
+            claim_clauses = [p.strip() for p in re.split(r"[，,；;。、]+", claim) if len(p.strip()) >= 3]
+            unexpressible_visual = pure_visual and (
+                len(claim_clauses) >= 4 or (len(claim_clauses) >= 3 and len(claim) >= 30)
             )
             targets = _fc_repair_targets(primary, kinds, with_ref=False)
             field_path = (targets[0]["field_path"] if targets else "motion_desc")
@@ -3540,23 +3534,21 @@ def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
                 if sk:
                     excluded.add(str(sk).strip())
 
+    from step01_script_gen.character_identity import _extract_subject_tokens
+
     appearances: dict[str, set[str]] = {}
     first_sid: dict[str, object] = {}
     subject_named: set[str] = set()
-    subject_sids: dict[str, set[str]] = {}
 
     for sid, shot in targets:
         fl = shot.get("frame_layouts")
         shot_names: set[str] = set()
         all_layout_names: set[str] = set()
-        has_any_layout = False
         if isinstance(fl, dict):
             buckets = [fl.get("ff"), fl.get("lf")] + list(fl.get("kfs") or [])
             for frame_list in buckets:
                 if not isinstance(frame_list, list):
                     continue
-                if frame_list:
-                    has_any_layout = True
                 for ent in frame_list:
                     if not isinstance(ent, dict):
                         continue
@@ -3567,16 +3559,10 @@ def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
                             shot_names.add(name)
         ms = str(shot.get("main_subject") or "").strip()
         if ms:
-            for part in re.split(r"[、，,/与和]+", ms):
-                tok = part.strip()
-                if not tok:
-                    continue
+            for tok in _extract_subject_tokens(ms, roster | all_layout_names):
                 if tok in shot_names:
                     subject_named.add(tok)
-                if tok not in excluded:
-                    subject_sids.setdefault(tok, set()).add(str(sid))
-                    first_sid.setdefault(tok, sid)
-                elif tok in roster and has_any_layout and tok not in all_layout_names:
+                if tok in roster and isinstance(fl, dict) and tok not in all_layout_names:
                     issues.append(Issue(
                         code="frame_layout_subject_missing",
                         severity="hard",
@@ -3605,18 +3591,6 @@ def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
                 entity_id=name,
                 field_path="characters",
                 evidence=f"出场镜数={len(sids)}",
-                repairable=False,
-            ))
-    for name, sids in subject_sids.items():
-        if name not in appearances and len(sids) >= 2:
-            issues.append(Issue(
-                code="character_missing_from_roster",
-                severity="hard",
-                message=f"主体角色「{name}」在 main_subject 中跨 {len(sids)} 镜出现，但既未录入顶层 characters 名册也未写入 frame_layouts",
-                shot_id=first_sid[name],
-                entity_id=name,
-                field_path="characters",
-                evidence=f"main_subject 镜数={len(sids)}",
                 repairable=False,
             ))
     return issues

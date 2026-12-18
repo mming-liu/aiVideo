@@ -779,6 +779,7 @@ def build_step01_commit_manifest(*, run_id: str, created_at: str, revision: str,
         "run_id": run_id,
         "created_at": created_at,
         "script_revision": revision,
+        "script_revision_version": SCRIPT_REVISION_VERSION,
         "rule_source_fingerprint": rule_source_fingerprint,
         "rule_version": rule_version,
         "prompt_source_fingerprint": prompt_source_fingerprint,
@@ -1009,7 +1010,22 @@ def verify_step01_commit_manifest(chapter_dir: Path, script: dict,
             f"{stage} commit manifest is not COMMITTED (status={status or 'missing'}, "
             f"blocking={manifest.get('blocking_count')}): {manifest.get('detail') or ''}"
         )
-    revision = ensure_script_revision(script)
+    raw_ver = manifest.get("script_revision_version")
+    if raw_ver is not None:
+        try:
+            ver = int(raw_ver)
+        except (TypeError, ValueError) as exc:
+            raise QualityGateError(
+                f"{stage} commit manifest invalid script_revision_version: {raw_ver!r}"
+            ) from exc
+        if ver not in KNOWN_REVISION_VERSIONS:
+            raise QualityGateError(
+                f"{stage} commit manifest unsupported script_revision_version: {ver}"
+            )
+        revision = script_revision_for_version(script, ver)
+    else:
+        # Pre-v4 historical manifests did not record script_revision_version; verify under v3.
+        revision = script_revision_for_version(script, 3)
     manifest_rev = str(manifest.get("script_revision") or "").strip()
     if manifest_rev != revision:
         raise QualityGateError(
@@ -1053,10 +1069,16 @@ def verify_step01_commit_manifest(chapter_dir: Path, script: dict,
         if not isinstance(adoption, dict) or str(adoption.get("status") or "") != "adopted_and_verified":
             raise QualityGateError(f"{stage} adoption receipt invalid status")
         ad_rev = str(adoption.get("script_revision") or "").strip()
-        if ad_rev and ad_rev != revision:
+        ad_ver = adoption.get("script_revision_version")
+        ad_expected = (
+            script_revision_for_version(script, int(ad_ver))
+            if ad_ver is not None and str(ad_ver).isdigit()
+            else revision
+        )
+        if ad_rev and ad_rev != ad_expected:
             raise QualityGateError(
                 f"{stage} adoption receipt revision mismatch: "
-                f"adoption={ad_rev} current={revision}")
+                f"adoption={ad_rev} current={ad_expected}")
         if expected_chapter is not None:
             ad_ch = (adoption.get("scope") or {}).get("chapter") if isinstance(adoption.get("scope"), dict) else None
             if ad_ch is not None and int(ad_ch) != int(expected_chapter):

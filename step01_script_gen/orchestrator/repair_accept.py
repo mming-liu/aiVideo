@@ -1078,11 +1078,7 @@ def evaluate_per_shot_commit(
         out["issues"] = norm
         return out
 
-    b_state = _norm_state(before_state if isinstance(before_state, dict) else collect_fn(before_script))
-    a_state = _norm_state(collect_fn(after_script))
-    if (isinstance(a_state, dict) and a_state.get("checker_failed")) or (
-        isinstance(b_state, dict) and b_state.get("checker_failed")
-    ):
+    def _checker_failed_result():
         return {
             "accepted": False,
             "script": _copy.deepcopy(before_script),
@@ -1094,6 +1090,13 @@ def evaluate_per_shot_commit(
             "resolved_count": 0,
             "reason": "checker_failed",
         }
+
+    b_state = _norm_state(before_state if isinstance(before_state, dict) else collect_fn(before_script))
+    a_state = _norm_state(collect_fn(after_script))
+    if (isinstance(a_state, dict) and a_state.get("checker_failed")) or (
+        isinstance(b_state, dict) and b_state.get("checker_failed")
+    ):
+        return _checker_failed_result()
 
     struct_err = validate_script_invariants(before_script, after_script)
     if struct_err:
@@ -1262,6 +1265,8 @@ def evaluate_per_shot_commit(
     surviving = list(passed)
     if surviving:
         recheck_state = a_state if (not failed and not any_salvaged) else _norm_state(collect_fn(cand_script))
+        if recheck_state.get("checker_failed"):
+            return _checker_failed_result()
         recheck_keys = _blocking_record_keys(
             recheck_state, reindexed=_reindexed_kf_shots(before_script, cand_script),
         )
@@ -1283,6 +1288,8 @@ def evaluate_per_shot_commit(
                                 per_shot[tid]["speech_fit"] = failures[tid]
                     cand_script = restore_failed(cand_script, rollback)
                     recheck_state = _norm_state(collect_fn(cand_script))
+                    if recheck_state.get("checker_failed"):
+                        return _checker_failed_result()
                     recheck_keys = _blocking_record_keys(
                         recheck_state, reindexed=_reindexed_kf_shots(before_script, cand_script),
                     )
@@ -1295,6 +1302,8 @@ def evaluate_per_shot_commit(
                 rollback = units.get(tid, {tid})
                 trial = restore_failed(cand_script, rollback)
                 trial_state = _norm_state(collect_fn(trial))
+                if trial_state.get("checker_failed"):
+                    return _checker_failed_result()
                 trial_keys = _blocking_record_keys(
                     trial_state, reindexed=_reindexed_kf_shots(before_script, trial),
                 )

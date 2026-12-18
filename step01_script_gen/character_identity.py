@@ -415,6 +415,29 @@ def _is_non_character_speaker(name: str) -> bool:
     return not s or is_narrator_identity(s) or s in _NON_CHARACTER_SPEAKER_LABELS
 
 
+def _extract_subject_tokens(ms: str, known_names: set[str] | None = None) -> list[str]:
+    """Split `main_subject` without breaking registered names containing `与`/`和` (e.g. `郑和`)."""
+    text = str(ms or "").strip()
+    if not text:
+        return []
+    known = known_names or set()
+    out: list[str] = []
+    for seg in re.split(r"[、，,/]+", text):
+        s = seg.strip()
+        if not s:
+            continue
+        if s in known:
+            out.append(s)
+            continue
+        if "与" in s or "和" in s:
+            parts = [p.strip() for p in re.split(r"[与和]+", s)]
+            if len(parts) >= 2 and all(parts) and (any(p in known for p in parts) or all(len(p) >= 2 for p in parts)):
+                out.extend(parts)
+                continue
+        out.append(s)
+    return out
+
+
 def _collect_script_used_character_names(script: dict) -> list[str]:
     """按出现顺序收集剧本中实际出镜/主语/发声的角色名（过滤非角色声源，去重保序）."""
     if not isinstance(script, dict):
@@ -460,7 +483,7 @@ def _collect_script_used_character_names(script: dict) -> list[str]:
                 if sk:
                     scene_excluded.add(str(sk).strip())
 
-    subject_counts: dict[str, int] = {}
+    layout_and_speech_names: set[str] = set()
     subject_tokens_by_shot: list[list[str]] = []
     for shot in units:
         layouts = shot.get("frame_layouts")
@@ -471,24 +494,28 @@ def _collect_script_used_character_names(script: dict) -> list[str]:
                     continue
                 for row in fr:
                     if isinstance(row, dict) and row.get("presence") != "absent":
-                        _add(row.get("name"))
-        ms = str(shot.get("main_subject") or "").strip()
-        toks: list[str] = []
-        if ms:
-            for part in re.split(r"[、，,/与和]+", ms):
-                tok = part.strip()
-                if tok and not _is_non_character_speaker(tok) and tok not in scene_excluded:
-                    toks.append(tok)
-                    subject_counts[tok] = subject_counts.get(tok, 0) + 1
-        subject_tokens_by_shot.append(toks)
+                        nm = str(row.get("name") or "").strip()
+                        if nm:
+                            layout_and_speech_names.add(nm)
+                            _add(nm)
         speech = shot.get("speech")
         if isinstance(speech, dict):
             for w in speech.get("windows") or []:
                 if isinstance(w, dict):
-                    _add(w.get("speaker"), speaker=True)
+                    sp_nm = str(w.get("speaker") or "").strip()
+                    if sp_nm and not _is_non_character_speaker(sp_nm):
+                        layout_and_speech_names.add(sp_nm)
+                    _add(sp_nm, speaker=True)
+        ms = str(shot.get("main_subject") or "").strip()
+        toks = [
+            tok for tok in _extract_subject_tokens(ms, roster_names | layout_and_speech_names)
+            if tok and not _is_non_character_speaker(tok) and tok not in scene_excluded
+        ]
+        subject_tokens_by_shot.append(toks)
+    known_char_names = roster_names | layout_and_speech_names
     for toks in subject_tokens_by_shot:
         for tok in toks:
-            if tok in roster_names or subject_counts.get(tok, 0) >= 2:
+            if tok in known_char_names:
                 _add(tok)
     return ordered
 

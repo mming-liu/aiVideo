@@ -1415,13 +1415,27 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             _mrt._logger.warn(f"[COMMIT] {summary['detail']}")
             break
         from step01_script_gen.rule_registry import classify_issue_responsibility
-        _routed = [
-            classify_issue_responsibility(b, check_repairable_flag=True)
+        _all_blocking_for_route = [
+            (b, classify_issue_responsibility(b, check_repairable_flag=True))
             for b in _mfa._audit_blocking_records(audit)
         ] + [
-            classify_issue_responsibility(b, check_repairable_flag=False)
+            (b, classify_issue_responsibility(b, check_repairable_flag=False))
             for b in _q_blocking
         ]
+        _routed = [r for _, r in _all_blocking_for_route]
+        _replan_reqs = [
+            {
+                "code": b.get("code"),
+                "shot_id": b.get("shot_id"),
+                "entity_id": b.get("entity_id"),
+                "field_path": b.get("field_path"),
+                "return_path": r.get("return_path"),
+            }
+            for b, r in _all_blocking_for_route
+            if not r["shot_repairable"] and r.get("return_path") == "replan_or_voice_budget"
+        ]
+        if _replan_reqs:
+            summary["replan_requests"] = _replan_reqs
         if _routed and not any(r["shot_repairable"] for r in _routed):
             _layers = sorted({r["responsibility_layer"] for r in _routed})
             summary["unroutable_responsibilities"] = _layers

@@ -2,14 +2,24 @@
 from __future__ import annotations
 
 import copy
+import json
+from types import SimpleNamespace
+
+import pytest
 
 from shared.quality_gate import (
     SCRIPT_REVISION_VERSION,
+    QualityGateError,
+    build_step01_commit_manifest,
     compute_script_revision,
     script_revision_aliases,
     script_revision_for_version,
+    sha1_file,
+    verify_step01_commit_manifest,
+    write_step01_commit_manifest,
 )
 from step01_script_gen.character_identity import _collect_script_used_character_names
+from step01_script_gen.orchestrator import repair_round as rr
 from step01_script_gen.orchestrator.repair_accept import evaluate_per_shot_commit
 from step01_script_gen.quality_issues import (
     _character_roster_and_subject_issues,
@@ -50,6 +60,47 @@ def test_wp8_speech_mutation_changes_script_revision_and_keeps_v3_alias():
     no_speech = copy.deepcopy(base)
     del no_speech["shots"][0]["speech"]
     assert compute_script_revision(no_speech) == script_revision_for_version(no_speech, 3)
+
+
+def test_wp8_verify_manifest_accepts_legacy_v3_and_rejects_speech_tamper(tmp_path, monkeypatch):
+    from shared import quality_gate as qg
+
+    monkeypatch.setenv("DURATION_TARGET_MIN_SEC", "85")
+    monkeypatch.setenv("DURATION_TARGET_MAX_SEC", "110")
+
+    script = {
+        "title": "t",
+        "chapter_index": 1,
+        "characters": [{"identifier": "甲"}],
+        "shots": [{
+            "index": 1,
+            "prompt": "p",
+            "duration_sec": 90.0,
+            "speech": {"windows": [{"voice_ref": "D1", "speaker": "甲", "speaker_visibility": "on_screen"}]},
+        }],
+    }
+    for fname in qg.STEP01_ARTIFACT_FILES:
+        data = script if fname == "script_result.json" else {"status": "PASS", "issues": []}
+        (tmp_path / fname).write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+
+    # Legacy manifest: no script_revision_version, v3 revision
+    v3_rev = script_revision_for_version(script, 3)
+    legacy_manifest = build_step01_commit_manifest(
+        run_id="r1", created_at="2026-01-01T00:00:00", revision=v3_rev,
+        rule_source_fingerprint="fp", rule_version="1", audit_scope="full",
+        chapter_dir=tmp_path, status="COMMITTED",
+    )
+    legacy_manifest.pop("script_revision_version", None)
+    write_step01_commit_manifest(tmp_path, legacy_manifest)
+    verify_step01_commit_manifest(tmp_path, script, stage="step02a", expected_chapter=1)
+
+    # Tampering speech in script_result.json must still fail artifact sha1 check
+    tampered = copy.deepcopy(script)
+    tampered["shots"][0]["speech"]["windows"][0]["speaker_visibility"] = "off_screen"
+    (tmp_path / "script_result.json").write_text(json.dumps(tampered, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(QualityGateError, match="changed after commit"):
+        verify_step01_commit_manifest(tmp_path, tampered, stage="step02a", expected_chapter=1)
+    assert sha1_file(tmp_path / "script_result.json") != legacy_manifest["artifacts"]["script_result.json"]["sha1"]
 
 
 def test_wp9_evaluate_per_shot_commit_salvages_targeted_field_slice():
@@ -97,7 +148,46 @@ def test_wp9_evaluate_per_shot_commit_salvages_targeted_field_slice():
     assert res["script"]["shots"][0]["frame_layouts"]["ff"][0]["on_screen"] is True
 
 
-def test_wp10_abstract_pure_visual_fact_routes_to_plan_budget():
+def test_wp9_evaluate_per_shot_commit_rejects_combination_checker_failed():
+    before = {
+        "shots": [
+            {"index": 1, "motion_desc": "old1", "frame_layouts": {"ff": [], "lf": []}},
+            {"index": 2, "motion_desc": "old2", "frame_layouts": {"ff": [], "lf": []}},
+        ],
+    }
+    after = {
+        "shots": [
+            {"index": 1, "motion_desc": "new1", "frame_layouts": {"ff": [{"name": "甲"}], "lf": []}},
+            {"index": 2, "motion_desc": "new2", "frame_layouts": {"ff": [], "lf": []}},
+        ],
+    }
+    calls = {"n": 0}
+
+    def fake_collect(s):
+        calls["n"] += 1
+        # 1: before, 2: after (shot_1 has new_blocking on frame_layouts, shot_2 clean), 3: slice shot_1 clean, 4: combination recheck -> checker_failed!
+        if calls["n"] == 1:
+            return {"issues": [
+                {"code": "a", "severity": "hard", "shot_id": 1, "field_path": "motion_desc", "message": "m1"},
+                {"code": "a", "severity": "hard", "shot_id": 2, "field_path": "motion_desc", "message": "m2"},
+            ]}
+        if calls["n"] == 2:
+            return {"issues": [
+                {"code": "b", "severity": "hard", "shot_id": 1, "field_path": "frame_layouts.ff", "message": "bad"},
+            ]}
+        if calls["n"] == 3:
+            return {"issues": [
+                {"code": "a", "severity": "hard", "shot_id": 2, "field_path": "motion_desc", "message": "m2"},
+            ]}
+        return {"issues": [], "checker_failed": True}
+
+    res = evaluate_per_shot_commit(before, after, ["shot_1", "shot_2"], collect_fn=fake_collect)
+    assert res["accepted"] is False
+    assert res["reason"] == "checker_failed"
+    assert res["script"] == before
+
+
+def test_wp10_abstract_pure_visual_fact_routes_to_plan_budget_even_with_flag_false(monkeypatch):
     script = {
         "chapter_outline": {
             "required_facts": [
@@ -121,38 +211,53 @@ def test_wp10_abstract_pure_visual_fact_routes_to_plan_budget():
     issue = hits[0]
     assert issue.code == "required_fact_carrier_mismatch"
     assert issue.repairable is False
-    route = classify_issue_responsibility(issue.to_dict())
+    route = classify_issue_responsibility(issue.to_dict(), check_repairable_flag=False)
     assert route["responsibility_layer"] == "plan_budget"
     assert route["shot_repairable"] is False
 
+    # Verify _repair_shot_warnings does NOT send F2 to shot repair
+    called = []
+    monkeypatch.setattr(rr._msc, "_collect_repair_warnings", lambda s, *_: {"issues": [issue.to_dict()], "shots": {}})
+    monkeypatch.setattr(rr._mrt, "create_service", lambda *_: SimpleNamespace(generate=lambda req: called.append(req)))
+    rr._repair_shot_warnings(script, "", max_rounds=1)
+    assert called == []
 
-def test_wp11_recurring_main_subject_missing_from_roster_and_layout():
+
+def test_wp11_entity_splitting_empty_layout_and_scene_false_positive():
     script = {
-        "characters": [{"identifier": "甲"}],
-        "scene_objects": {"小舟": {"consistent_terms": ["一叶小舟"]}},
+        "characters": [{"identifier": "郑和"}, {"identifier": "阿岚"}],
         "shots": [
             {
                 "index": 1,
-                "main_subject": "荷塘与一叶小舟",
+                "main_subject": "石桥",
                 "frame_layouts": {"ff": [], "lf": []},
             },
             {
-                "index": 11,
-                "main_subject": "刺客",
-                "frame_layouts": {"ff": [{"name": "甲", "presence": "present"}], "lf": []},
+                "index": 2,
+                "main_subject": "石桥",
+                "frame_layouts": {"ff": [], "lf": []},
             },
             {
-                "index": 12,
-                "main_subject": "刺客与甲",
-                "frame_layouts": {"ff": [{"name": "甲", "presence": "present"}], "lf": []},
+                "index": 3,
+                "main_subject": "郑和与阿岚",
+                "frame_layouts": {"ff": [{"name": "郑和", "presence": "present"}], "lf": []},
+            },
+            {
+                "index": 4,
+                "main_subject": "阿岚",
+                "frame_layouts": {"ff": [], "lf": []},
             },
         ],
     }
     used = _collect_script_used_character_names(script)
-    assert "刺客" in used
-    assert "荷塘" not in used
+    assert "郑和" in used
+    assert "郑" not in used
+    assert "石桥" not in used
+
     issues = _character_roster_and_subject_issues(script)
-    assert any(i.code == "character_missing_from_roster" and i.entity_id == "刺客" for i in issues)
+    assert not any(i.code == "character_missing_from_roster" and i.entity_id in ("郑", "石桥") for i in issues)
+    missing_layout = [i for i in issues if i.code == "frame_layout_subject_missing" and i.entity_id == "阿岚"]
+    assert {i.shot_id for i in missing_layout} == {3, 4}
 
 
 def test_wp12_visible_back_desc_not_flagged_as_empty_shot():

@@ -1049,7 +1049,7 @@ def classify_issue_responsibility(issue: dict, *, check_repairable_flag: bool = 
             }
     if code == "required_fact_carrier_mismatch" and (
         field_path in ("narration_segment", "subtitle", "duration_sec")
-        or (check_repairable_flag and issue.get("repairable") is False)
+        or issue.get("repairable") is False
     ):
         return {
             "responsibility_layer": "plan_budget",
