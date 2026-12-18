@@ -193,6 +193,68 @@ from step01_script_gen.character_identity import (
 )
 
 
+def _build_scene_objects_map(scene_objects_bank) -> dict:
+    """Serialize scene_objects_bank entries into script['scene_objects'] format."""
+    out = {}
+    for oid in scene_objects_bank.get_all_identifiers():
+        obj = scene_objects_bank.get_object(oid)
+        if obj:
+            out[oid] = {
+                k: obj[k]
+                for k in ("category", "subtype", "length_m", "width_m",
+                          "height_m", "capacity", "structure", "consistent_terms")
+                if k in obj
+            }
+    return out
+
+
+def _print_step01_final_summary(script: dict, commit_summary: dict) -> None:
+    """Log commit status and print final step01 console summary."""
+    committed = commit_summary.get("status") == "COMMITTED"
+    if committed:
+        _mrt._logger.info(f"[OK] 分镜脚本已提交至 {_mrt.OUTPUT_FILE}")
+    else:
+        _mrt._logger.error(
+            f"[BLOCK] 分镜脚本**未提交**（三份正式产物保持上一版）："
+            f"{commit_summary.get('detail')}"
+        )
+
+    shots = script.get("shots", [])
+    _mrt._console("")
+    _mrt._console("=" * 56)
+    _mrt._console("  [步骤1] " + ("完成 —— 分镜脚本摘要" if committed
+                              else "✗ BLOCK —— 正式产物未更新"))
+    _mrt._console("=" * 56)
+    if not committed:
+        _mrt._console(f"  [BLOCK] {commit_summary.get('detail')}")
+        _mrt._console("  step01_commit.json 标记为 BLOCK；下游（step02a）会拒绝启动")
+    _mrt._console(f"  输出: {_mrt.OUTPUT_FILE}")
+    _mrt._console(f"  镜头数: {len(shots)}" + ("  + 钩子" if script.get("hook") else ""))
+    _mrt._console(f"  总时长: {script.get('total_duration', 0):.1f}s")
+    scene_objs = script.get("scene_objects", {})
+    if scene_objs:
+        _mrt._console(f"  场景物体: {', '.join(scene_objs.keys())}")
+    sa = script.get("scene_assets", {})
+    pa = script.get("prop_assets", {})
+    if sa or pa:
+        _mrt._console(f"  资产: 场景{len(sa)}个 {', '.join(sa.keys())} / 道具{len(pa)}个 {', '.join(pa.keys())}")
+    for k in ("resolution", "ratio", "fps", "render_style"):
+        if k in script:
+            _mrt._console(f"  {k}: {script[k]}")
+    _mrt._console("  前 3 镜:")
+    for shot in shots[:3]:
+        idx = shot.get("index", "?")
+        sub = (shot.get("subtitle", "") or "").strip()
+        if sub:
+            _mrt._console(f"    - 镜{idx}: {sub[:42]}")
+        else:
+            ms = (shot.get("main_subject", "") or "").strip()
+            _mrt._console(f"    - 镜{idx}: [{ms[:42]}] （subtitle 空）" if ms else f"    - 镜{idx}: (无 main_subject)")
+    _mrt._console("=" * 56)
+    _mrt._console("  ⚠️ 详细校验 WARN 已写入 step01.log，控制台不再重复输出")
+    _mrt._console("=" * 56)
+
+
 def main() -> int:
     """主流程：读取章节 → 生成脚本 → 生成钩子 → 验证 → 后处理 → 保存.
 
@@ -1147,17 +1209,7 @@ def main() -> int:
             _mrt._logger.info(f"[INFO] 已提取 {len(chars)} 个角色")
 
         # 写入场景物体锚定（v6.6）：供下游 step02/validation 引用统一尺寸
-        _scene_objects_out = {}
-        for _oid in scene_objects_bank.get_all_identifiers():
-            _obj = scene_objects_bank.get_object(_oid)
-            if _obj:
-                _scene_objects_out[_oid] = {
-                    k: _obj[k] for k in ("category", "subtype", "length_m", "width_m",
-                                         "height_m", "capacity", "structure",
-                                         "consistent_terms")
-                    if k in _obj
-                }
-        script["scene_objects"] = _scene_objects_out
+        script["scene_objects"] = _build_scene_objects_map(scene_objects_bank)
 
         # v7: 场景/道具资产提取（依赖 script 的 shots[].scene/location/prompt，
         # 必须在脚本生成/收敛之后执行；缓存命中路径也调用同一函数）
@@ -1403,51 +1455,7 @@ def main() -> int:
         # v6.103：**只有真的提交了**才能说「已保存」。提交点 BLOCK 时三份正式产物
         # 一个字都没换（旧脚本会被骗成「已保存」——真实重跑实测过：BLOCK 之后仍打
         # 了「[OK] 分镜脚本已保存至 …」，而文件时间戳还是上一版）。
-        _committed = _commit_summary.get("status") == "COMMITTED"
-        if _committed:
-            _mrt._logger.info(f"[OK] 分镜脚本已提交至 {_mrt.OUTPUT_FILE}")
-        else:
-            _mrt._logger.error(
-                f"[BLOCK] 分镜脚本**未提交**（三份正式产物保持上一版）："
-                f"{_commit_summary.get('detail')}"
-            )
-
-        # ---- 最终摘要：写真实 stdout（控制台），绕过重定向 ----
-        shots = script.get("shots", [])
-        _mrt._console("")
-        _mrt._console("=" * 56)
-        _mrt._console("  [步骤1] " + ("完成 —— 分镜脚本摘要" if _committed
-                                  else "✗ BLOCK —— 正式产物未更新"))
-        _mrt._console("=" * 56)
-        if not _committed:
-            _mrt._console(f"  [BLOCK] {_commit_summary.get('detail')}")
-            _mrt._console("  step01_commit.json 标记为 BLOCK；下游（step02a）会拒绝启动")
-        _mrt._console(f"  输出: {_mrt.OUTPUT_FILE}")
-        _mrt._console(f"  镜头数: {len(shots)}" + ("  + 钩子" if script.get("hook") else ""))
-        _mrt._console(f"  总时长: {script.get('total_duration', 0):.1f}s")
-        _scene_objs = script.get("scene_objects", {})
-        if _scene_objs:
-            _mrt._console(f"  场景物体: {', '.join(_scene_objs.keys())}")
-        _sa = script.get("scene_assets", {})
-        _pa = script.get("prop_assets", {})
-        if _sa or _pa:
-            _mrt._console(f"  资产: 场景{len(_sa)}个 {', '.join(_sa.keys())} / 道具{len(_pa)}个 {', '.join(_pa.keys())}")
-        for k in ("resolution", "ratio", "fps", "render_style"):
-            if k in script:
-                _mrt._console(f"  {k}: {script[k]}")
-        _mrt._console("  前 3 镜:")
-        for shot in shots[:3]:
-            idx = shot.get("index", "?")
-            sub = (shot.get('subtitle', '') or '').strip()
-            if sub:
-                _mrt._console(f"    - 镜{idx}: {sub[:42]}")
-            else:
-                # subtitle 为空时回退到 main_subject（避免误报"空镜"）
-                ms = (shot.get('main_subject', '') or '').strip()
-                _mrt._console(f"    - 镜{idx}: [{ms[:42]}] （subtitle 空）" if ms else f"    - 镜{idx}: (无 main_subject)")
-        _mrt._console("=" * 56)
-        _mrt._console("  ⚠️ 详细校验 WARN 已写入 step01.log，控制台不再重复输出")
-        _mrt._console("=" * 56)
+        _print_step01_final_summary(script, _commit_summary)
 
         # 恢复 stdout
         sys.stdout = _mrt._REAL_STDOUT

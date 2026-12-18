@@ -3227,7 +3227,8 @@ _CROWD_ROSTER_WHITELIST = frozenset({
 }) | _SHOT_TYPE_SUBJECTS
 _VALID_TIME_OF_DAY = frozenset({"day", "dusk", "night"})
 _TIME_TRANSITION_MARKERS = (
-    "入夜", "天黑", "暮色降临", "夜幕降临", "天明", "次日", "破晓", "黎明",
+    "入夜", "天黑", "暮色降临", "暮色渐深", "星光初起", "夜色渐浓",
+    "夜幕降临", "天明", "次日", "破晓", "黎明",
     "清晨", "黄昏", "日落", "西下", "时辰已过", "转眼", "片刻后入夜",
     "淡入", "淡出", "叠化", "闪黑", "黑场",
 )

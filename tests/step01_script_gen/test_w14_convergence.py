@@ -217,3 +217,34 @@ def test_w14_5_punctuation_and_length_invariant_fact_routing():
     r3, route3 = _route("甲守孝期满，考中诸生，是未婚青年。｜承载：B1/画面")
     assert r3 is False
     assert route3["responsibility_layer"] == "plan_budget"
+
+
+def test_r2_remember_feedback_does_not_exclude_replacement_missing():
+    from step01_script_gen.orchestrator.repair_round import _remember_feedback
+
+    state = {}
+    feedback = [
+        {"target": "shot_7", "role": "rejected", "code": "no_net_reduction"},
+        {"target": "shot_3", "role": "rejected", "code": "replacement_missing"},
+        {"target": "shot_1", "role": "rejected", "code": "replacement_missing"},
+    ]
+    sigs = {"shot_7": ("s7",), "shot_3": ("s3",), "shot_1": ("s1",)}
+    _remember_feedback(
+        state, {}, revision="r1", source_revision="r1",
+        feedback=feedback, signatures=sigs, groups=[], scheduled=set(),
+        progressed=False, reason="no_net_reduction",
+    )
+    assert state["excluded"] == ["shot_7"]
+
+
+def test_r2_time_of_day_jump_accepts_gradual_dusk_markers():
+    from step01_script_gen.quality_issues import _time_of_day_issues
+
+    script = {
+        "shots": [
+            {"index": 6, "scene": "荷塘", "time_of_day": "dusk"},
+            {"index": 7, "scene": "荷塘", "time_of_day": "night",
+             "context_bridge": "承接柳下晚餐，暮色渐深、星光初起，二人移舟荷塘。"},
+        ],
+    }
+    assert _time_of_day_issues(script) == []

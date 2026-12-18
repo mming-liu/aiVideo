@@ -637,12 +637,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
     from step01_script_gen.director_projection import is_director_projection
 
     from shared.quality_gate import (SCRIPT_REVISION_VERSION,
-                                     build_step01_commit_manifest,
                                      compute_script_revision,
-                                     ensure_script_revision,
-                                     require_semantic_gate,
-                                     verify_step01_commit_manifest,
-                                     write_step01_commit_manifest)
+                                     ensure_script_revision)
 
     # 入口即复制（2026-10-28）：本函数会就地规范化稿件（例如按开关 pop 掉 hook），
     # 而失败路径要求**调用方手里的基线一字不变**——原实现直接把调用方的 dict 改掉，
@@ -1937,24 +1933,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         return script, summary
 
     # ---- staged 三件套 + 真自验 ----
-    stage_dir = _mrt.CHAPTER_DIR / "_staged"
     try:
-        stage_dir.mkdir(parents=True, exist_ok=True)
-        from shared.json_io import atomic_dump_json
-        staged = {}
-        for _name, _payload in (("step01_audit.json", audit),
-                                ("step01_quality.json", quality),
-                                (_mrt.OUTPUT_FILE.name, _msc._strip_runtime_fields(script))):
-            _path = stage_dir / _name
-            atomic_dump_json(_path, _payload, ensure_ascii=False, indent=2)
-            staged[_name] = _path
-        # 用**真实** gate 函数读 staged 文件——不是 mock，也不是自己重写一遍判据。
-        staged_script = json.loads(staged[_mrt.OUTPUT_FILE.name].read_text(encoding="utf-8"))
-        require_semantic_gate(
-            staged["step01_quality.json"], staged["step01_audit.json"],
-            staged_script, stage="step01")
-        if require_world_state and (_missing := blocking_generated_world_state_findings(staged_script)):
-            raise ValueError(_missing[0]["message"])
+        _stage_and_verify_outputs(audit, quality, script, require_world_state=require_world_state)
     except Exception as exc:
         summary["detail"] = f"staged 自验失败：{exc}"
         _mrt._metrics_inc("commit.blocked")
@@ -1965,133 +1945,20 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         return script, summary
 
     # ---- 发布事务（S06）：一次事务覆盖**全部**发布步骤 ----
-    # 单个文件的原子写不能保证"整组同时切换"：进程在写之间被杀，会留下
-    # 新 audit + 旧 script 的身份不一致组合。这里先备份、再写、验完再 commit；
-    # **manifest 构造与写入也在事务内**——它抛错同样要回滚，不能留下半套发布。
-    from shared.publish_txn import PublishTransaction
-    _expected_old = None
-    if _mrt.OUTPUT_FILE.is_file():
-        try:
-            _old_obj = json.loads(_mrt.OUTPUT_FILE.read_text(encoding="utf-8"))
-            if isinstance(_old_obj, dict):
-                _expected_old = compute_script_revision(_old_obj)
-        except Exception:
-            _expected_old = None
-    _txn = PublishTransaction(_mrt.CHAPTER_DIR, expected_old=_expected_old,
-                              label="step01:%s" % run_id)
-    manifest = None
-    try:
-        _txn.begin()
-        from shared.json_io import atomic_dump_json
-        atomic_dump_json(_mrt.CHAPTER_DIR / "step01_audit.json", audit,
-                         ensure_ascii=False, indent=2)
-        atomic_dump_json(_mrt.CHAPTER_DIR / "step01_quality.json", quality,
-                         ensure_ascii=False, indent=2)
-        _committed_script = _msc._strip_runtime_fields(script)
-        atomic_dump_json(_mrt.OUTPUT_FILE, _committed_script,
-                         ensure_ascii=False, indent=2)
-        # 章末交接与正式脚本同批发布（同一事务、同一修订号）：下一章只认与本次提交一致的交接。
-        from step01_script_gen.chapter_handoff import HANDOFF_FILENAME as _HANDOFF_FILE
-        from step01_script_gen.chapter_handoff import ensure_prior_handoff_ready as _ensure_prior_hf
-        from step01_script_gen.chapter_handoff import episode_index_of as _episode_index_of
-        from step01_script_gen.chapter_handoff import export_handoff as _export_handoff
-        _prior_hf_res = _ensure_prior_hf(_mrt.CHAPTER_DIR, novel_chapter=int(_mrt.NOVEL_CHAPTER))
-        _prior_hf = _prior_hf_res.get("handoff") if isinstance(_prior_hf_res, dict) else None
-        _handoff_obj = _export_handoff(
-            _committed_script, chapter_index=int(_mrt.NOVEL_CHAPTER),
-            revision=revision, rule_fingerprint=_msc._quality_rule_sources(script),
-            prior_handoff=_prior_hf)
-        _ep_idx = _episode_index_of(_mrt.CHAPTER_DIR)
-        if _ep_idx is not None:
-            _handoff_obj["episode_index"] = int(_ep_idx)
-        atomic_dump_json(_mrt.CHAPTER_DIR / _HANDOFF_FILE, _handoff_obj,
-                         ensure_ascii=False, indent=2)
-        # S44/P1：必需计划缓存与三件套同事务发布；失败则回滚提交。
-        _plan_for_cache = plan if isinstance(plan, dict) and plan else script.get("chapter_outline")
-        _cache_book = str(script.get("book_name") or os.getenv("BOOK_NAME") or "").strip()
-        _cache_chapter = script.get("chapter_index")
-        if not isinstance(_cache_chapter, int) or isinstance(_cache_chapter, bool):
-            _cache_chapter = getattr(_mrt, "NOVEL_CHAPTER", None)
-        if (isinstance(_plan_for_cache, dict) and _plan_for_cache and _cache_book
-                and isinstance(_cache_chapter, int) and not isinstance(_cache_chapter, bool)):
-            from shared.plan_cache import FILENAME as _PLAN_CACHE_FILENAME, write_plan_cache
-            write_plan_cache(
-                _mrt.CHAPTER_DIR / _PLAN_CACHE_FILENAME, _plan_for_cache,
-                scope={"book_name": _cache_book, "chapter": _cache_chapter},
-                script_revision=revision)
-        _cand_bank = (hook_ctx or {}).get("bank") if isinstance(hook_ctx, dict) else None
-        if _cand_bank is not None and hasattr(_cand_bank, "save"):
-            from step01_script_gen.character_identity import commit_candidate_character_bank
-            commit_candidate_character_bank(
-                _cand_bank,
-                status="COMMITTED",
-                best_guard_selected=bool((hook_ctx or {}).get("best_guard_selected")),
-                run_id=run_id,
-                call_ids=list((hook_ctx or {}).get("character_call_ids") or ()),
-                logger=_mrt._logger,
-                raise_on_failure=True,
-            )
-        # A3（2026-12-04）：`prior_handoff_revision` 由**输入读取时冻结**并透传
-        # （Step01 入口 = `concurrent_extract` 读前章交接注入 prompt 的那一刻）。
-        # `None` 只用于旧调用方（resume/离线工具）——它们没有冻结值，保留一次
-        # "读当前盘"兜底；生产入口永远传显式字符串（含首章的空串），commit 阶段
-        # 不再重新读盘覆盖已冻结的修订号。
-        if prior_handoff_revision is None:
-            _prior_handoff_rev = ""
-            from step01_script_gen.chapter_handoff import load_prior_handoff as _load_prior_handoff
-            try:
-                _prior_info = _load_prior_handoff(_mrt.CHAPTER_DIR)
-            except Exception:                                  # noqa: BLE001 - 兜底路径不阻断
-                _prior_info = {}
-            if (_prior_info.get("status") == "loaded"
-                    and isinstance(_prior_info.get("handoff"), dict)):
-                _prior_handoff_rev = str(_prior_info["handoff"].get("script_revision") or "").strip()
-        else:
-            _prior_handoff_rev = str(prior_handoff_revision or "").strip()
-        # commit manifest 是「提交完成」的唯一标志
-        from shared.quality_gate import collect_kf_gated_issues as _collect_kf_gated_issues
-        from shared.video_media_plan import active_kf_gate_mode as _active_kf_gate_mode
-        _kf_advisory_shots, _ = _collect_kf_gated_issues(quality)
-        manifest = build_step01_commit_manifest(
-            run_id=run_id, created_at=_mrt._step01_now(), revision=revision,
-            rule_source_fingerprint=_msc._quality_rule_sources(script),
-            rule_version=_mrt.RULE_VERSION, audit_scope=_mrt.STEP01_AUDIT_SCOPE,
-            prompt_source_fingerprint=_mrt.PROMPT_SOURCE_FINGERPRINT,
-            chapter_dir=_mrt.CHAPTER_DIR, status="COMMITTED",
-            # S05：COMMITTED 也记审计实际状态——空字符串只表示「没有可用审计」，
-            # 不能和「审计跑成功」混为一谈。
-            audit_status=str(summary.get("audit_status") or ""),
-            kf_gate_mode=_active_kf_gate_mode(),
-            kf_advisory_shots=_kf_advisory_shots,
-            prior_handoff_revision=_prior_handoff_rev)
-        write_step01_commit_manifest(_mrt.CHAPTER_DIR, manifest)
-        # 语义门 + 凭据同步 + 完整新文件组最终核验（同事务内，任一步失败全量回滚）
-        committed_script = json.loads(_mrt.OUTPUT_FILE.read_text(encoding="utf-8"))
-        require_semantic_gate(_mrt.CHAPTER_DIR / "step01_quality.json",
-                              _mrt.CHAPTER_DIR / "step01_audit.json", committed_script,
-                              stage="step01")
-        summary["adoption"] = _sync_adoption_receipt(revision, run_id)
-        verify_step01_commit_manifest(_mrt.CHAPTER_DIR, committed_script, stage="step01",
-                                      expected_chapter=_mrt.NOVEL_CHAPTER)
-        if json.loads((_mrt.CHAPTER_DIR / _HANDOFF_FILE).read_text(encoding="utf-8")) != _handoff_obj:
-            raise RuntimeError("章末交接回读与提交内容不符")
-    except Exception as exc:
-        try:
-            _restored = _txn.rollback("发布失败: %s" % exc)
-            _rb = "已回滚 %d 个文件" % len(_restored)
-        except Exception as _rb_err:                             # noqa: BLE001
-            _rb = "回滚不完整（锁保留，待 recover_pending）：%s" % _rb_err
-        # 保持阶段语义：替换阶段失败 vs 提交后自验失败，调用方/测试都按它判读。
-        _stage = "提交后自验失败" if manifest is not None else "正式产物替换失败"
-        summary["detail"] = f"{_stage}：{exc}（{_rb}）"
+    manifest, publish_err = _publish_committed_bundle(
+        script, audit, quality,
+        plan=plan, hook_ctx=hook_ctx, run_id=run_id,
+        revision=revision, summary=summary,
+        prior_handoff_revision=prior_handoff_revision,
+    )
+    if publish_err is not None:
+        summary["detail"] = publish_err
         _mrt._metrics_inc("commit.blocked")
         _write_blocked_manifest(revision, run_id=run_id,
                                detail=summary["detail"], blocking=[])
         _mfa._clear_staged_dir()
         _mrt._console(f"  [COMMIT] x {summary['detail']}")
         return script, summary
-
-    _txn.commit()
     summary["status"] = "COMMITTED"
     summary["revision"] = revision
     summary["manifest"] = manifest
@@ -2112,6 +1979,173 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         f"复用审计 {'是' if summary['reused_audit'] else '否'}）"
     )
     return script, summary
+
+
+def _stage_and_verify_outputs(audit: dict, quality: dict, script: dict, *,
+                              require_world_state: bool = False) -> None:
+    """Write staged 3-piece bundle and run semantic/world-state verification before publish."""
+    from shared.json_io import atomic_dump_json
+    from shared.quality_gate import require_semantic_gate
+    from step01_script_gen.constraints.world_state import blocking_generated_world_state_findings
+
+    stage_dir = _mrt.CHAPTER_DIR / "_staged"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    staged = {}
+    for name, payload in (
+        ("step01_audit.json", audit),
+        ("step01_quality.json", quality),
+        (_mrt.OUTPUT_FILE.name, _msc._strip_runtime_fields(script)),
+    ):
+        path = stage_dir / name
+        atomic_dump_json(path, payload, ensure_ascii=False, indent=2)
+        staged[name] = path
+    staged_script = json.loads(staged[_mrt.OUTPUT_FILE.name].read_text(encoding="utf-8"))
+    require_semantic_gate(
+        staged["step01_quality.json"], staged["step01_audit.json"],
+        staged_script, stage="step01",
+    )
+    if require_world_state and (missing := blocking_generated_world_state_findings(staged_script)):
+        raise ValueError(missing[0]["message"])
+
+
+def _publish_committed_bundle(
+    script: dict,
+    audit: dict,
+    quality: dict,
+    *,
+    plan: "dict | None",
+    hook_ctx: "dict | None",
+    run_id: str,
+    revision: str,
+    summary: dict,
+    prior_handoff_revision: "str | None",
+) -> "tuple[dict | None, str | None]":
+    """Atomically publish formal step01 outputs, handoff, plan cache, and manifest."""
+    from shared.json_io import atomic_dump_json
+    from shared.publish_txn import PublishTransaction
+    from shared.quality_gate import (
+        build_step01_commit_manifest,
+        collect_kf_gated_issues,
+        compute_script_revision,
+        require_semantic_gate,
+        verify_step01_commit_manifest,
+        write_step01_commit_manifest,
+    )
+    from shared.video_media_plan import active_kf_gate_mode
+
+    expected_old = None
+    if _mrt.OUTPUT_FILE.is_file():
+        try:
+            old_obj = json.loads(_mrt.OUTPUT_FILE.read_text(encoding="utf-8"))
+            if isinstance(old_obj, dict):
+                expected_old = compute_script_revision(old_obj)
+        except Exception:
+            expected_old = None
+
+    txn = PublishTransaction(_mrt.CHAPTER_DIR, expected_old=expected_old, label=f"step01:{run_id}")
+    manifest = None
+    try:
+        txn.begin()
+        atomic_dump_json(_mrt.CHAPTER_DIR / "step01_audit.json", audit, ensure_ascii=False, indent=2)
+        atomic_dump_json(_mrt.CHAPTER_DIR / "step01_quality.json", quality, ensure_ascii=False, indent=2)
+        committed_script = _msc._strip_runtime_fields(script)
+        atomic_dump_json(_mrt.OUTPUT_FILE, committed_script, ensure_ascii=False, indent=2)
+
+        from step01_script_gen.chapter_handoff import (
+            HANDOFF_FILENAME as _HANDOFF_FILE,
+            ensure_prior_handoff_ready as _ensure_prior_hf,
+            episode_index_of as _episode_index_of,
+            export_handoff as _export_handoff,
+        )
+        prior_hf_res = _ensure_prior_hf(_mrt.CHAPTER_DIR, novel_chapter=int(_mrt.NOVEL_CHAPTER))
+        prior_hf = prior_hf_res.get("handoff") if isinstance(prior_hf_res, dict) else None
+        handoff_obj = _export_handoff(
+            committed_script, chapter_index=int(_mrt.NOVEL_CHAPTER),
+            revision=revision, rule_fingerprint=_msc._quality_rule_sources(script),
+            prior_handoff=prior_hf,
+        )
+        ep_idx = _episode_index_of(_mrt.CHAPTER_DIR)
+        if ep_idx is not None:
+            handoff_obj["episode_index"] = int(ep_idx)
+        atomic_dump_json(_mrt.CHAPTER_DIR / _HANDOFF_FILE, handoff_obj, ensure_ascii=False, indent=2)
+
+        plan_for_cache = plan if isinstance(plan, dict) and plan else script.get("chapter_outline")
+        cache_book = str(script.get("book_name") or os.getenv("BOOK_NAME") or "").strip()
+        cache_chapter = script.get("chapter_index")
+        if not isinstance(cache_chapter, int) or isinstance(cache_chapter, bool):
+            cache_chapter = getattr(_mrt, "NOVEL_CHAPTER", None)
+        if (isinstance(plan_for_cache, dict) and plan_for_cache and cache_book
+                and isinstance(cache_chapter, int) and not isinstance(cache_chapter, bool)):
+            from shared.plan_cache import FILENAME as _PLAN_CACHE_FILENAME, write_plan_cache
+            write_plan_cache(
+                _mrt.CHAPTER_DIR / _PLAN_CACHE_FILENAME, plan_for_cache,
+                scope={"book_name": cache_book, "chapter": cache_chapter},
+                script_revision=revision,
+            )
+
+        cand_bank = (hook_ctx or {}).get("bank") if isinstance(hook_ctx, dict) else None
+        if cand_bank is not None and hasattr(cand_bank, "save"):
+            from step01_script_gen.character_identity import commit_candidate_character_bank
+            commit_candidate_character_bank(
+                cand_bank,
+                status="COMMITTED",
+                best_guard_selected=bool((hook_ctx or {}).get("best_guard_selected")),
+                run_id=run_id,
+                call_ids=list((hook_ctx or {}).get("character_call_ids") or ()),
+                logger=_mrt._logger,
+                raise_on_failure=True,
+            )
+
+        if prior_handoff_revision is None:
+            prior_handoff_rev = ""
+            from step01_script_gen.chapter_handoff import load_prior_handoff as _load_prior_handoff
+            try:
+                prior_info = _load_prior_handoff(_mrt.CHAPTER_DIR)
+            except Exception:  # noqa: BLE001
+                prior_info = {}
+            if prior_info.get("status") == "loaded" and isinstance(prior_info.get("handoff"), dict):
+                prior_handoff_rev = str(prior_info["handoff"].get("script_revision") or "").strip()
+        else:
+            prior_handoff_rev = str(prior_handoff_revision or "").strip()
+
+        kf_advisory_shots, _ = collect_kf_gated_issues(quality)
+        manifest = build_step01_commit_manifest(
+            run_id=run_id, created_at=_mrt._step01_now(), revision=revision,
+            rule_source_fingerprint=_msc._quality_rule_sources(script),
+            rule_version=_mrt.RULE_VERSION, audit_scope=_mrt.STEP01_AUDIT_SCOPE,
+            prompt_source_fingerprint=_mrt.PROMPT_SOURCE_FINGERPRINT,
+            chapter_dir=_mrt.CHAPTER_DIR, status="COMMITTED",
+            audit_status=str(summary.get("audit_status") or ""),
+            kf_gate_mode=active_kf_gate_mode(),
+            kf_advisory_shots=kf_advisory_shots,
+            prior_handoff_revision=prior_handoff_rev,
+        )
+        write_step01_commit_manifest(_mrt.CHAPTER_DIR, manifest)
+
+        committed_readback = json.loads(_mrt.OUTPUT_FILE.read_text(encoding="utf-8"))
+        require_semantic_gate(
+            _mrt.CHAPTER_DIR / "step01_quality.json",
+            _mrt.CHAPTER_DIR / "step01_audit.json",
+            committed_readback, stage="step01",
+        )
+        summary["adoption"] = _sync_adoption_receipt(revision, run_id)
+        verify_step01_commit_manifest(
+            _mrt.CHAPTER_DIR, committed_readback, stage="step01",
+            expected_chapter=_mrt.NOVEL_CHAPTER,
+        )
+        if json.loads((_mrt.CHAPTER_DIR / _HANDOFF_FILE).read_text(encoding="utf-8")) != handoff_obj:
+            raise RuntimeError("章末交接回读与提交内容不符")
+    except Exception as exc:
+        try:
+            restored = txn.rollback(f"发布失败: {exc}")
+            rb = f"已回滚 {len(restored)} 个文件"
+        except Exception as rb_err:  # noqa: BLE001
+            rb = f"回滚不完整（锁保留，待 recover_pending）：{rb_err}"
+        stage_lbl = "提交后自验失败" if manifest is not None else "正式产物替换失败"
+        return None, f"{stage_lbl}：{exc}（{rb}）"
+
+    txn.commit()
+    return manifest, None
 
 
 def _prepare_hook_for_qc(script: dict) -> None:

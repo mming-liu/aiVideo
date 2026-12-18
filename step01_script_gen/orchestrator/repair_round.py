@@ -172,8 +172,11 @@ def _remember_feedback(state, previous, *, revision, source_revision, feedback, 
                        groups, scheduled, progressed, reason, speech_timing_targets=()):
     """Store evidence independently of the single corrective slot for this revision."""
     failed = {row["target"] for row in feedback}
+    submitted_failed = {
+        row["target"] for row in feedback if row.get("code") != "replacement_missing"
+    }
     exhausted = {**previous.get("exhausted", {}),
-                 **{tid: signatures[tid] for tid in scheduled & failed}}
+                 **{tid: signatures[tid] for tid in scheduled & submitted_failed}}
     eligible = {row["target"] for row in feedback
                 if row.get("new_blocking_records") or row["code"] == "pair_shape_invalid"
                 or (row["target"] in speech_timing_targets and row.get("speech_fit"))}
@@ -192,7 +195,7 @@ def _remember_feedback(state, previous, *, revision, source_revision, feedback, 
     state.clear()
     state.update({
         "source_revision": revision,
-        "excluded": sorted(failed - pending) if not progressed else [],
+        "excluded": sorted(submitted_failed - pending) if not progressed else [],
         "used": spent,
         "used_correction": spent,
         "correction_granted": bool(pending),
