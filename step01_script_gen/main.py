@@ -350,299 +350,48 @@ def main() -> int:
         scene_objects_bank = _mrt.SceneObjectsBank()
         scene_objects_bank.load()
 
-        # v6.43（08-25）：3 个 LLM 预提取并发跑（角色/场景物体/大纲）——
-        # 原来按顺序执行 = 3 × LLM 延迟（~16s 总耗时），并发后 = max(3) ≈ 5s，
-        # 节省 ~10s。3 个 extractor 各自独立 schema/服务/写入目标，并发安全。
-        pre_extracted_outline = None
-        # 工作包 §4 D / §7.4：**整次运行唯一的绝对截止时刻**在这里算一次，之后
-        # `extract_all_concurrent` → `generate_outline_result` → 修订控制器 → 生成前门
-        # 全部用它；任何一层都不许再算 `now + cap`（`_planning_deadline_at` 只在此处调用）。
+        # v6.43（08-25）：3 个 LLM 预提取并发跑（角色/场景物体/大纲）
         _deadline_monotonic = _mrt._planning_deadline_at()
-        # 结构化大纲结果（§7.2）：未启用大纲提取时为 None；失败原因从它读，不再丢成 None。
-        # A3：前章交接修订号在读取注入 prompt 时冻结，由两条提交入口原样透传。
-        _outline_result, _consumed_prior_handoff_revision = None, ""
-        _run_outline_extract = _mrt.OUTLINE_ENABLED and (_preset_outline is None)
-        if _mrt.CHARACTER_EXTRACTION_ENABLED or _mrt.SCENE_OBJECT_EXTRACTION_ENABLED or _run_outline_extract:
-            _mrt._logger.info("[INFO] 并发预提取 角色/场景物体/大纲（3 路并发）...")
-            from step01_script_gen.concurrent_extract import extract_all_concurrent
-            from shared.config import SCRIPT_CANDIDATE_MODELS as _pre_models
-            _pre_model = _pre_models[0] if len(_pre_models) == 1 else None
-            pre_results = extract_all_concurrent(
-                novel_text,
-                character_bank,
-                scene_objects_bank,
-                enable_characters=_mrt.CHARACTER_EXTRACTION_ENABLED,
-                enable_scene_objects=_mrt.SCENE_OBJECT_EXTRACTION_ENABLED,
-                enable_outline=_run_outline_extract,
-                model=_pre_model,
-                outline_cache_path=_mrt.CHAPTER_DIR / "chapter_outline.cache.json",
-                outline_deadline_monotonic=_deadline_monotonic,
-                log_func=_mrt._logger.info,
-                chapter_num=_mrt.NOVEL_CHAPTER,
-            )
-            _mrt._record_pre_extract_timing(pre_results)
-            _consumed_prior_handoff_revision = str(pre_results.get("prior_handoff_revision") or "")
-            # === 角色：注册到 bank（主流程后段仍可复用） ===
-            # `None` = **这次没产出**（调用/解析失败）⇒ **不写库、不报"已保存"**
-            # （2026-10-02 日志复核：鉴权失败那轮把 0 条写进库并报成功）。
-            # `[]` = 真的没有角色 ⇒ 正常保存（内容不变，仍留一次来源 run_id）。
-            chars = pre_results.get("characters")
-            if chars is None:
-                _mrt._logger.warn("[WARN] 角色预提取未产出（不写库；既有角色库原样保留）")
-            else:
-                pre_extracted_chars = _apply_extracted_characters_to_bank(
-                    chars,
-                    character_bank,
-                    _mrt.NOVEL_CHAPTER,
-                    prior_dead_characters=set(pre_results.get("prior_dead_characters") or ()),
-                    logger=_mrt._logger,
-                )
-                _mrt._logger.info(
-                    f"[INFO] 预提取到 {len(chars)} 个角色特征（已写入运行级内存候选角色库，待提交采纳后落盘）"
-                )
-            # === 场景物体：注册到 bank ===
-            objs = pre_results.get("scene_objects")
-            if objs is None:
-                _mrt._logger.warn("[WARN] 场景物体预提取未产出（不写库；既有物体库原样保留）")
-            else:
-                for o in objs:
-                    scene_objects_bank.register_object(o, _mrt.NOVEL_CHAPTER)
-                from shared import call_ledger as _cl
-                _ok = scene_objects_bank.save(
-                    run_id=_mrt._step01_run_id(),
-                    call_ids=_cl.call_ids_for(schema="scene_objects"))
-                if _ok:
-                    _mrt._logger.info(f"[INFO] 预提取到 {len(objs)} 个场景物体（已保存到场景物体库）")
-                else:
-                    _mrt._logger.warn("[WARN] 场景物体库**未写入**（保存失败，盘上原样保留）"
-                                 "——本次预提取结果未留档")
-            # === 大纲：预提取，主分镜生成时注入 prompt（**结构化结果**，§7.2） ===
-            _outline_result = pre_results.get("outline")
-            if isinstance(_outline_result, dict) and _outline_result.get("executable"):
-                pre_extracted_outline = _outline_result.get("plan")
-            # `executable=False` **不在这里停**（§7.6）：缓存命中路径不需要计划，停点放在
-            # 真正要用它的生成入口——见下方 `_stop_if_outline_unavailable` 的调用。
-
-        if _preset_outline is not None:
-            pre_extracted_outline = _preset_outline
-            _outline_result = {
-                "executable": True,
-                "source": "episode_split",
-                "plan": pre_extracted_outline,
-                "acceptance": {"problems": [], "codes": [], "residual_class": "none", "verdict": "ok"},
-                "revision": {"stop_reason": "ok", "problems": [], "residual_class": "none", "calls": 0, "rounds": 0},
-                "failure": None,
-                "cache": {"hit": True},
-            }
-            if not _consumed_prior_handoff_revision:
-                from step01_script_gen.chapter_handoff import load_prior_handoff as _lph_sub
-                try:
-                    _ph_sub = _lph_sub(_mrt.CHAPTER_DIR)
-                except Exception:  # noqa: BLE001
-                    _ph_sub = {}
-                if isinstance(_ph_sub, dict) and isinstance(_ph_sub.get("handoff"), dict):
-                    _consumed_prior_handoff_revision = str(
-                        _ph_sub["handoff"].get("script_revision") or "").strip()
-
-        # Stage 2：整章入口启用动态分集且产出可用全章规划时，按事件边界确定性装箱并路由：
-        # N=1 → 回落正常单集路径；N>=2 → 顺序执行 ep_01..ep_0N 并写 read-only episode_plan.json。
-        from shared.config import episode_split_enabled as _episode_split_enabled
-        if _ep_idx_now is None and _episode_split_enabled() and pre_extracted_outline is not None:
-            from shared.paths import episode_plan_file as _episode_plan_file
-            from step01_script_gen.episode_split import (
-                dispatch_split_episodes as _dispatch_split_episodes,
-                plan_episodes as _plan_episodes,
-                write_episode_plan as _write_episode_plan,
-            )
-            _ep_plan = _plan_episodes(novel_text, pre_extracted_outline)
-            _ep_plan_path = _episode_plan_file(_mrt.NOVEL_CHAPTER, _mrt.BOOK_INDEX)
-            _write_episode_plan(_ep_plan_path, _ep_plan)
-            _mrt._logger.info(
-                "[EPISODE-SPLIT] 分集方案: N=%d, total_est=%.1fs, reason=%s → %s"
-                % (_ep_plan["episode_count"], _ep_plan["total_est_sec"],
-                   _ep_plan["split_reason"], _ep_plan_path)
-            )
-            if int(_ep_plan["episode_count"]) > 1:
-                _dispatch_split_episodes(
-                    _ep_plan, pre_extracted_outline, novel_text,
-                    ep_plan_path=_ep_plan_path,
-                    chapter=_mrt.NOVEL_CHAPTER,
-                    book=_mrt.BOOK_INDEX,
-                    novel_file=_mrt.resolve_novel_file(),
-                    python_exe=sys.executable,
-                    presentation_mode=_cli_mode,
-                    console_func=_mrt._console,
-                    timing_mark_func=_mrt._timing_mark,
-                )
-                return 0
-            from step01_script_gen.outline import plan_acceptance_problems as _plan_acc
-            _single_probs = list(_plan_acc(pre_extracted_outline, novel_text) or [])
-            if _single_probs:
-                _outline_result = dict(_outline_result or {})
-                _outline_result["executable"] = False
-                _outline_result["failure"] = {
-                    "code": "outline_invalid",
-                    "detail": "单集路径未通过常规单集预算校验: %s"
-                              % "；".join(str(x.get("reason") or x.get("code"))
-                                        for x in _single_probs[:3]),
-                    "source": "single_episode_check",
-                }
-                pre_extracted_outline = None
-
-        # 检查缓存（场景物体库内容变化也视为源变更，v6.6）
-        objects_bank_data = json.dumps(
-            scene_objects_bank._data, ensure_ascii=False, sort_keys=True
-        )
-        # 唯一统一规划模式与生效配置进脚本缓存身份，避免历史旧稿缓存被误用为本轮结果。
-        from step01_script_gen.lightweight_plan import plan_mode_setting as _plan_mode
-        _pm_now = _plan_mode()
-        from shared.config import duration_band as _db, voice_allocation_limits as _vl
-        _config_identity = {"duration": _db(), "voice": _vl()}
-        if _preset_subplan_digest:
-            _config_identity["episode_subplan_digest"] = _preset_subplan_digest
-        _script_rule_version = "%s|plan_mode=%s|config=%s" % (
-            _mrt.RULE_VERSION, _pm_now,
-            json.dumps(_config_identity, ensure_ascii=False, sort_keys=True))
-        prompt_changed = _mrt._prompt_changed(
-            Path(__file__).parent / "prompts.py", _mrt.SCRIPT_FILE, novel_source_text, _mrt.NOVEL_CHAPTER,
-            objects_bank_data, rule_version=_script_rule_version,
-        )
-
-        if not prompt_changed:
-            _mrt._logger.info(f"[CACHE] 脚本已缓存: {_mrt.SCRIPT_FILE}")
-            with open(_mrt.SCRIPT_FILE, "r", encoding="utf-8") as f:
-                script = json.load(f)
-            if not _mrt.HOOK_ENABLED:
-                script.pop("hook", None)
-            # 补写章节元信息（部名/章名，老缓存可能缺失）
-            if not script.get("chapter_title"):
-                script.update(_mrt.get_chapter_meta(_mrt.resolve_novel_file(), _mrt.NOVEL_CHAPTER))
-            # 重新计算时间轴（使用增强算法）
-            _mrt._compute_timecodes(script)
-            # v7: 缓存命中时也要跑场景/道具资产提取（老缓存无 scene_assets/prop_assets），
-            # 结果写回 script 再落盘，保证 step02a 资产生成能拿到数据
-            _mps._extract_assets_and_update_script(script)
-            # v6.62.3（09-08）：缓存命中路径此前**漏跑 hard_fix** —— 只算时间轴+提资产就
-            # 落盘，导致两个落盘点行为不一致（正常生成路径见 line ~1926「每次落盘前跑一次
-            # hard_fix」，v6.41 P19 铁律）。后果 09-08 实测：命中缓存把 v6.61 期的节拍词
-            # 占位（「冲突，反转，真相，局势骤变」17 处）+ F8 合并标记（3 处）原样重新落盘，
-            # 且 log 承诺的 W6 时长拉伸（constraints/runtime_extend）从未执行（正片 54.9s
-            # < 60s 硬下限）。必须放在所有 transform 之后、dump 之前，且**不可**再调
-            # _compute_timecodes（会按 motion_desc 覆盖 W6 拉伸的 duration_sec）。
-            # v6.83（二次审核发现 1 实施 #3）：缓存命中路径此前直接跑 hard-fix、
-            # **没有接入阶段屏障**（发现 1 第 2 条失守点）。现在与正常生成路径走
-            # 同一个收口函数。
-            # v6.103：finalize 由唯一提交点统一执行（此处不再重复跑一遍，
-            # 避免同一个 run 里出现两个「最后一次时间写入者」）。
-            # C5 修复（08-11）：fps 一致性校验（timeline 由提交点的 finalize 产出）
-            # v6.62.3：必须晚于 hard_fix —— runtime_extend 会改 duration_sec，
-            # 早于 hard_fix 校验会拿到过期时长（与非缓存路径同序）。
-            _mgn._check_fps_consistency(script)
-            # v6.103（总计划阶段 4）：缓存命中路径此前**只写 script_result.json**
-            # ——不产 quality、不产 final audit、不写 commit manifest，于是「三份
-            # 产物同 revision」在缓存路径上从来不成立，下游 `require_semantic_gate`
-            # 必然拿到过期或缺失的审计。现在与正常生成路径共用唯一提交点。
-            # 钩子禁止台词清单：正常路径由钩子生成分支采集（在缓存分支**之后**的
-            # 代码里赋值）——缓存命中时那条分支根本不会执行，直接引用会
-            # UnboundLocalError。这里就地按同一口径重建（shots 已在缓存里）。
-            _cached_forbidden: list = []
-            for _cs in script.get("shots") or []:
-                _cb = _mrg._speech_body(_cs.get("narration_segment", ""))
-                if _cb:
-                    _cached_forbidden.append(_cb)
-            if pre_extracted_outline:
-                script["chapter_outline"] = pre_extracted_outline
-            script, _commit_summary = _mcm._commit_step01_outputs(
-                script, novel_text,
-                plan=script.get("chapter_outline") or {},
-                hook_ctx={"bank": character_bank,
-                          "objects_bank": scene_objects_bank,
-                          "forbidden_lines": _cached_forbidden,
-                          "producer_model": None},
-                audit_model=_mrg._candidate_model_for_audit(),
-                label="缓存命中提交", bind_identity=True, prior_handoff_revision=_consumed_prior_handoff_revision)
-            # C1：**两处提交返回走同一个投影**——提交 BLOCK 必须落到运行终局，
-            # 缓存路径此前只打了一行 console，metrics/timing 仍报 ok。
-            _mrt._project_commit_outcome(_commit_summary)
-            _mrt._timing_mark("commit", status=_commit_summary.get("status"))
-            _mps._snapshot_run_artifacts(script)
-            _mrt._logger.info("时间轴已重新计算")
-            # 缓存命中：恢复 stdout 并显示最终摘要
-            sys.stdout = _mrt._REAL_STDOUT
-            _mrt._logger.console_silent = False
-            shots = script.get("shots", [])
-            _mrt._console("")
-            _mrt._console("=" * 56)
-            _mrt._console("  [步骤1] 分镜脚本摘要（缓存命中，未重新生成）"
-                     if _commit_summary.get("status") == "COMMITTED"
-                     else "  [步骤1] ✗ BLOCK —— 正式产物未更新（缓存命中路径）")
-            _mrt._console("=" * 56)
-            if _commit_summary.get("status") != "COMMITTED":
-                _mrt._console(f"  [BLOCK] {_commit_summary.get('detail')}")
-            _mrt._console(f"  输出: {_mrt.SCRIPT_FILE}")
-            _mrt._console(f"  镜头数: {len(shots)}" + ("  + 钩子" if script.get("hook") else ""))
-            _mrt._console(f"  总时长: {script.get('total_duration', 0):.1f}s")
-            _sa = script.get("scene_assets", {})
-            _pa = script.get("prop_assets", {})
-            if _sa or _pa:
-                _mrt._console(f"  资产: 场景{len(_sa)} / 道具{len(_pa)}")
-            _mrt._console("=" * 56)
-            return _commit_exit_code(_commit_summary)
-
-        # 生成脚本（含 JSON 解析重试）
-        # LLM 偶发输出损坏的 JSON（DeepSeek 尤甚：内部中文引号未转义/缺逗号等）。
-        # 解析失败时重新调用 LLM 重试，而不是让整个流水线崩溃（每次约 3-6 分钟）。
-        # v6.64（P4.5，09-11）：多路径择优——生成 SCRIPT_CANDIDATE_TOPK 个独立候选，
-        # 取质量分最高的进入 GAP 循环。用 token 换稳定性，对冲模型方差。
-        # 默认 doubao=2 / deepseek=1（向下兼容：=1 时行为零变化）。
-        # v6.132（用户 2026-09-25）：生成执行契约（不压缩）——四个完整稿生成入口共用。
-        # 在这里算：计划已定稿（缓存命中或重选都已完成），后续 GAP/收敛轮直接复用。
-        # 工作包 §4 D / §7.6：真正要用计划时才判"能不能下发"——缓存命中路径已在上面
-        # 提前返回，不受影响；这里停下 ⇒ **零次候选生成**，且失败原因保真到 main。
-        _mgn._stop_if_outline_unavailable(_outline_result, novel_text, _deadline_monotonic)
-
-        _contract = _mrt.render_execution_contract(pre_extracted_outline)
-        _mrt._logger.info("[INFO] 生成执行契约 %d 字符（选用台词 %d 句）"
-                     % (len(_contract),
-                        len((pre_extracted_outline or {}).get("dialogue_lines") or [])))
-        _candidates = _mgn._generate_script_candidates(
-            novel_text, character_bank, scene_objects_bank, pre_extracted_outline,
+        (
+            _split_exit,
+            pre_extracted_chars,
+            pre_extracted_outline,
+            _outline_result,
+            _consumed_prior_handoff_revision,
+        ) = _run_pre_extraction_and_subplan(
+            novel_text,
+            character_bank=character_bank,
+            scene_objects_bank=scene_objects_bank,
+            preset_outline=_preset_outline,
+            ep_idx_now=_ep_idx_now,
+            cli_mode=_cli_mode,
             deadline_monotonic=_deadline_monotonic,
         )
-        _mrt._timing_mark("candidate_generation",
-                     n_candidates=len(_candidates),
-                     best_score=_candidates[0][0]["total"] if _candidates else None)
+        if _split_exit is not None:
+            return _split_exit
 
+        objects_bank_data, _script_rule_version, prompt_changed = _compute_script_cache_state(
+            novel_source_text,
+            scene_objects_bank=scene_objects_bank,
+            preset_subplan_digest=_preset_subplan_digest,
+        )
+        if not prompt_changed:
+            return _commit_cached_script(
+                novel_text,
+                character_bank=character_bank,
+                scene_objects_bank=scene_objects_bank,
+                pre_extracted_outline=pre_extracted_outline,
+                consumed_prior_handoff_revision=_consumed_prior_handoff_revision,
+            )
 
-        # 选总分最高的候选
-        _candidates.sort(key=_msc._candidate_sort_key)
-        _best_score, script = _candidates[0]
-        # v6.67 接力修复：记录当前稿件的产出模型。GAP 重生成若被采纳会重置为 None
-        #（产出者回到 provider 默认模型，接力标识失效）——见下方 GAP 循环。
-        _producer_model = _best_score.get("_model")
-        _mrt._logger.warn(f"[DEBUG-RELAY] _best_score keys={list(_best_score.keys())[:5]}, _producer_model={_producer_model!r}")
-        if _mrt.SCRIPT_CANDIDATE_TOPK > 1:
-            _mrt._logger.info(
-                f"[CANDIDATE] 多路径择优完成：{len(_candidates)} 个候选 → "
-                f"最优分 {_best_score['total']}（{_best_score['detail']}）"
-            )
-            _mrt._console(
-                f"  [择优] {len(_candidates)} 个候选 → 最优 {_best_score['total']}分 "
-                f"（{_best_score['detail']}）"
-            )
-            # 其余候选存盘供调试
-            import copy as _cp
-            try:
-                from shared.json_io import atomic_dump_json as _adj
-                _cand_dir = _mrt.CHAPTER_DIR / "candidates"
-                _cand_dir.mkdir(parents=True, exist_ok=True)
-                for _ci, (_cs, _cscript) in enumerate(_candidates):
-                    _cpath = _cand_dir / f"candidate_{_ci+1}_score{int(_cs['total'])}.json"
-                    _adj(_cpath, _msc._strip_runtime_fields(_cp.deepcopy(_cscript)),
-                         ensure_ascii=False, indent=2)
-            except Exception as _degrade_exc:
-                from shared.degrade import note_degraded as _note_degraded
-                _note_degraded("step01_script_gen/main.py:main", _degrade_exc)
+        script, _producer_model, _contract = _select_initial_candidate(
+            novel_text,
+            character_bank=character_bank,
+            scene_objects_bank=scene_objects_bank,
+            pre_extracted_outline=pre_extracted_outline,
+            outline_result=_outline_result,
+            deadline_monotonic=_deadline_monotonic,
+        )
 
         # ========== 差距分析（v5.0 新增）==========
         # 若差距过大，重新生成（最多2次）
@@ -1255,212 +1004,25 @@ def main() -> int:
         # v6.70.1（09-14）：BEST-GUARD 可能选中历史快照——v6.103 起它**只选候选**，
         # 不再落盘、不再 finalize、不再跑钩子门；被选中的快照与本次终稿走**同一条**
         # 公共提交管线（hook QC → finalize → revision → quality → final audit）。
-        if not _mrt.HOOK_ENABLED:
-            script.pop("hook", None)
-        # v6.135（工作包 sunny-kindling-wilkinson，审核约束③时序）：**终稿台词完整性门**
-        # ——盖在定向拆分（`_scoped_split_over_cap_shots` 会重排 narration）与
-        # finalize **之后**、BEST-GUARD 之前：这一版才是实际送入选稿/提交门的最终形态。
-        # 09-26 02:30 实损证明碎片可能由拆分层产生（候选层单镜完整、拆后句中截断），
-        # 只查候选会漏。破损 ⇒ 显式失败（决策点 1），不静默落回历史快照。
-        from step01_script_gen.plan_feasibility import (DialogueGateError,
-                                                        DialogueIncompleteError,
-                                                        check_script_dialogue_integrity,
-                                                        dump_dialogue_incomplete,
-                                                        plan_dialogue_lines)
-        # v6.156（2026-09-30 复核第 5 组）：事件履约契约**同源复核**——拆分层可能
-        # 让 plan_refs 的节拍/台词关系断开（覆盖门与台词门各自都能过），这里与台词门
-        # 同位置、同 fail-closed 口径再核一次。
-        try:
-            from step01_script_gen.plan_feasibility import (EventContractBrokenError,
-                                                           check_event_contract)
-            # 同上（P1-1）：拆分/finalize 之后的终稿层同样要求逐镜声明
-            _ct_ok, _ct_viol, _ = check_event_contract(
-                script, pre_extracted_outline, require_declaration=True)
-        except Exception as _e:
-            _ct_ok = False
-            _ct_viol = [{"code": "gate_error", "shot": "", "detail": str(_e)}]
-            _mrt._logger.error(f"[CANDIDATE] 事件履约契约门异常（终稿层，fail-closed）：{_e}")
-        if not _ct_ok:
-            _mrt._logger.error(
-                "[CANDIDATE] event contract failed（终稿层，拆分/finalize 后）："
-                + "；".join("%s@%s %s" % (v.get("code"), v.get("shot") or "-",
-                                          str(v.get("detail"))[:60])
-                            for v in _ct_viol[:3]))
-            raise EventContractBrokenError(_ct_viol)
-        try:
-            _dlg_ok, _dlg_broken = check_script_dialogue_integrity(script, pre_extracted_outline)
-        except Exception as _e:
-            # v6.135 四审 P1：门自身异常 = 无法证明台词完整 → fail-closed 显式 BLOCK
-            # （独立诊断），不裸崩、不退回原样匹配放行
-            _dlg_ok = False
-            _dlg_broken = [{"line": "", "reason": "gate_error: %s" % _e}]
-            _mrt._logger.error(f"[CANDIDATE] 台词门异常（终稿层，fail-closed BLOCK）：{_e}")
-        if not _dlg_ok:
-            _dlg_total = len(plan_dialogue_lines(pre_extracted_outline))
-            dump_dialogue_incomplete(_mrt.CHAPTER_DIR, [_dlg_broken], total_lines=_dlg_total,
-                                     layer="终稿层", plan=pre_extracted_outline)
-            _dlg_gate_err = str(_dlg_broken[0].get("reason") or "").startswith("gate_error")
-            _mrt._logger.error(
-                "[CANDIDATE] dialogue integrity failed（终稿台词完整性门，拆分/finalize 后）："
-                + "；".join("%s（%s）" % (b.get("line", "")[:40], b.get("reason"))
-                            for b in _dlg_broken[:3]))
-            if _dlg_gate_err:
-                # v6.135 五审：纯门故障 ≠ 稿件不完整——独立异常类 + 诊断
-                # conclusion=dialogue_gate_error（dump 按批次自动归类）
-                raise DialogueGateError(
-                    "终稿台词完整性硬门自身异常（fail-closed 不放行）：%s"
-                    % str(_dlg_broken[0].get("reason") or "")[:200],
-                    broken_batches=[_dlg_broken])
-            raise DialogueIncompleteError(
-                "终稿台词完整性硬门：%d/%d 句破损（示例：%s…［%s］）——"
-                "碎片大概率由定向拆分产生，破损稿不进入选稿/提交门"
-                % (len(_dlg_broken), _dlg_total,
-                   str(_dlg_broken[0].get("line") or "")[:40],
-                   _dlg_broken[0].get("reason")),
-                broken_batches=[_dlg_broken])
-        # S03 终稿**发声契约门**（`speech_execution.v1`）：与台词门/事件门同位置、
-        # 同 fail-closed 口径——占嘴冲突、窗口重叠、文本覆盖、语义矛盾在
-        # 选稿/提交前阻断；advisory 只记日志。计划未声明契约（旧稿）⇒ legacy，放行。
-        # 诊断落 `CHAPTER_DIR/step01_speech_blocked.json`（问题原样 + 稿件/计划身份）。
-        #
-        # 进门之前先做派生结构归一：① 单窗 text_span 由代码派生；② 漏写窗口的单镜
-        # 承载声音（旁白/心声/对白）补窗口、旁白重复承载撤节拍（`persist._fill_…`）。
-        _normalize_speech_text_spans(script, pre_extracted_outline)
-        _mps._fill_missing_narration_windows(script, pre_extracted_outline)
-        _speech_gate(script, pre_extracted_outline, _mrt.CHAPTER_DIR,
-                     allow_candidate_repair=True)
-        from step01_script_gen.constraints.world_state import (
-            blocking_generated_world_state_findings, requires_generated_world_state,
+        script, _bg_meta, _require_world_state = _run_final_gates_and_best_guard(
+            script, novel_text, pre_extracted_outline=pre_extracted_outline
         )
-        _require_world_state = requires_generated_world_state(script)
-        _bg_selected, _bg_meta = _mbg._cross_run_best_guard(script, novel_text,
-                                                       plan=pre_extracted_outline)
-        if (_bg_selected is not None and _require_world_state
-                and blocking_generated_world_state_findings(_bg_selected)):
-            _bg_selected = None
-            _bg_meta = {"selected": False, "reason": "historical_world_state_incomplete"}
-        if _bg_selected is not None:
-            script = _bg_selected
-        if pre_extracted_outline:
-            script["chapter_outline"] = pre_extracted_outline
-        _mrt._metrics_update("best_guard", {
-            "selected": bool(_bg_meta.get("selected")),
-            "reason": _bg_meta.get("reason"),
-            "new_score": _bg_meta.get("new_score"),
-            "best_score": _bg_meta.get("best_score"),
-            # v6.152（C5）：被初筛拒的快照清单落进产物（此前只在内存 meta 里，
-            # 日志又截断到 6 条 ⇒ 事后无从复核）
-            "prefilter_rejected": list(
-                _bg_meta.get("prefilter_rejected_snapshots") or []),
-        })
-
-        # ===== 唯一最终提交点（v6.103，总计划阶段 4）=====
-        # hook QC/重生 → finalize → revision → 确定性 quality → final semantic
-        # audit → （有 blocking 则受限修复 ≤2 轮）→ staged 三件套自验 →
-        # audit → quality → script 依次原子替换 → step01_commit.json。
-        # 三条入口（正常生成 / 缓存命中 / BEST-GUARD 选中）都只走这里。
-        from shared import call_ledger as _cl
-        script, _commit_summary = _mcm._commit_step01_outputs(
-            script, novel_text,
-            plan=script.get("chapter_outline") or pre_extracted_outline,
-            hook_ctx={"bank": character_bank,
-                      "best_guard_selected": bool(_bg_meta.get("selected")),
-                      "character_call_ids": _cl.call_ids_for(schema="characters"),
-                      "objects_bank": scene_objects_bank,
-                      "forbidden_lines": _forbidden_lines,
-                      "producer_model": _producer_model},
-            audit_model=_repair_model or _producer_model,
-            label="落盘前提交",
-            # v6.129：选稿边界记录的快照自身 revision（见 `_cross_run_best_guard`）
-            source_revision=str(_bg_meta.get("selected_revision") or ""),
-            source_aliases=dict(_bg_meta.get("selected_revision_aliases") or {}),
-            bind_identity=True, prior_handoff_revision=_consumed_prior_handoff_revision,
-            require_world_state=_require_world_state)
-        # C1：提交结果 → 运行终局（**与缓存命中路径同一投影**）
-        _mrt._project_commit_outcome(_commit_summary)
-        # C5 修复（08-11）：fps 一致性校验（finalize 之后 timeline 已存在）
-        _mgn._check_fps_consistency(script)
-        # 提交成功后留档（失败时提交点自己会写诊断快照）
-        if _commit_summary.get("status") == "COMMITTED":
-            _mps._snapshot_run_artifacts(script)
-        # S12（2026-11-21）：媒体清理只在 COMMITTED 之后执行；BLOCK 时媒体原样保留。
-        _cleanup_stale_media_after_commit(
-            _commit_summary.get("status"),
+        return _commit_and_finalize_main_output(
+            script,
+            novel_text,
+            pre_extracted_outline=pre_extracted_outline,
+            character_bank=character_bank,
+            scene_objects_bank=scene_objects_bank,
+            forbidden_lines=_forbidden_lines,
+            producer_model=_producer_model,
+            repair_model=_repair_model,
+            bg_meta=_bg_meta,
+            require_world_state=_require_world_state,
+            consumed_prior_handoff_revision=_consumed_prior_handoff_revision,
             preserve_shots=_preserve_shots,
             changed_shots=_changed_shots,
-            removed_shots=_removed_shots)
-        _mrt._timing_mark("commit", status=_commit_summary.get("status"))
-
-        # v6.70.1（09-13）：提交后未解决 issue 汇总——对最终写盘版本生效。
-        # 定向修复轮超时/失败走「保留原版」时只有一行 WARN，残伤数据静默落盘
-        # （09-13 hook 无主刀尖即此形态），这里显式打出（不阻塞；确定性护栏已在
-        # hard_fix 修过一轮，剩下的是 LLM 级）。
-        try:
-            _final_hook_issues = _msc._collect_hook_issues(script) if script.get("hook") else []
-            _final_hard = _msc._collect_repair_warnings(script, novel_text)
-            _n_hard_shots = len([k for k in (_final_hard.get("shots") or {})
-                                 if k not in ("_has_hard",)])
-            if _final_hard.get("_has_hard") or _final_hook_issues:
-                _mrt._logger.warn(
-                    f"[SAVE-WARN] ⚠️ 落盘脚本仍带未解决 issue：{_n_hard_shots} 镜 + "
-                    f"钩子 {len(_final_hook_issues)} 条——修复轮可能超时保留原版，"
-                    f"请过目 step01 日志再进 step02a")
-                _mrt._console(f"  ⚠️ 落盘前仍有未解决 issue（{_n_hard_shots} 镜 / 钩子 "
-                         f"{len(_final_hook_issues)} 条），详见日志")
-        except Exception as _e:
-            _mrt._logger.warn(f"[WARN] 落盘前 issue 汇总异常（不阻断）: {_e}")
-
-        # 质量报告由提交点产出（staged → 自验 → 原子替换），这里只消费它的结果。
-        _quality = _commit_summary.get("quality") or {}
-        _shot_total = sum(float(s.get("duration_sec") or 0) for s in script.get("shots", []))
-        _hook_total = float((script.get("hook") or {}).get("duration_sec") or 0)
-        _mrt._metrics_update("duration", {
-            "duration_band": _mrt.duration_band(),
-            "shots_total_sec": round(_shot_total, 3),
-            "hook_sec": round(_hook_total, 3),
-            "total_sec": round(_shot_total + _hook_total, 3),
-            "budget_status": (
-                "PASS" if _mrt.DURATION_MIN_SEC - 0.01 <= _shot_total <= _mrt.DURATION_MAX_SEC + 0.01 else "BLOCK"
-            ),
-        })
-        _mrt._metrics_update("quality", {
-            "status": _quality.get("status"),
-            "hard_count": _quality.get("hard_count", 0),
-            "visual_risk_count": _quality.get("visual_risk_count", 0),
-            "advisory_count": _quality.get("advisory_count", 0),
-            "video_advisory_count": _quality.get("video_advisory_count", 0),
-            "blocking_categories": _quality.get("blocking_categories", []),
-            "rule_version": _quality.get("rule_version"),
-        })
-        if not _quality or _quality.get("status") is None:
-            # 2026-09-27（复核三轮）：提交提前中止时（本轮实测：最终审计调用
-            # `request_failed: Connection error`）**根本没有产出质量报告**——
-            # `_commit_summary` 里没有 `quality` 键，于是下面那个 `else` 会打出
-            # 「PASS: 无 HARD / VisualRisk 阻塞项」。那是**没检出**被说成**没问题**
-            # （工作准则 7），而且同一个 run 的 manifest 里还列着 10 条 blocking。
-            # 「没有可用的质量判定」必须显式说出来。
-            _mrt._logger.warn(
-                "[QUALITY-GATE] 未产出质量报告（提交提前中止 / 审计未完成）——"
-                "本次没有可用的质量判定，不得据此认为无阻塞项"
-            )
-        elif _quality.get("blocking"):
-            _mrt._logger.warn(
-                f"[QUALITY-GATE] BLOCK: hard={_quality.get('hard_count', 0)}, "
-                f"visual={_quality.get('visual_risk_count', 0)}; "
-                f"categories={_quality.get('blocking_categories', [])}"
-            )
-            _mrt._console("  [QUALITY-GATE] BLOCK: 仍有生图阻塞告警，见 step01_quality.json")
-        else:
-            _mrt._logger.info("[QUALITY-GATE] PASS: 无 HARD / VisualRisk 阻塞项")
-        # v6.103：**只有真的提交了**才能说「已保存」。提交点 BLOCK 时三份正式产物
-        # 一个字都没换（旧脚本会被骗成「已保存」——真实重跑实测过：BLOCK 之后仍打
-        # 了「[OK] 分镜脚本已保存至 …」，而文件时间戳还是上一版）。
-        _print_step01_final_summary(script, _commit_summary)
-
-        # 恢复 stdout
-        sys.stdout = _mrt._REAL_STDOUT
-        _mrt._logger.console_silent = False
-        return _commit_exit_code(_commit_summary)
+            removed_shots=_removed_shots,
+        )
     finally:
         sys.stdout = _mrt._REAL_STDOUT
         _mrt._logger.console_silent = False
@@ -1477,6 +1039,464 @@ def main() -> int:
 
 def _commit_exit_code(summary: dict) -> int:
     return 0 if summary.get("status") == "COMMITTED" else 1
+
+def _run_pre_extraction_and_subplan(
+    novel_text: str,
+    *,
+    character_bank,
+    scene_objects_bank,
+    preset_outline,
+    ep_idx_now,
+    cli_mode: str,
+    deadline_monotonic: float,
+):
+    """Run 3-way concurrent pre-extraction and optional dynamic episode split."""
+    pre_extracted_outline = None
+    pre_extracted_chars = None
+    outline_result, consumed_prior_handoff_revision = None, ""
+    run_outline_extract = _mrt.OUTLINE_ENABLED and (preset_outline is None)
+    if _mrt.CHARACTER_EXTRACTION_ENABLED or _mrt.SCENE_OBJECT_EXTRACTION_ENABLED or run_outline_extract:
+        _mrt._logger.info("[INFO] 并发预提取 角色/场景物体/大纲（3 路并发）...")
+        from step01_script_gen.concurrent_extract import extract_all_concurrent
+        from shared.config import SCRIPT_CANDIDATE_MODELS as _pre_models
+        _pre_model = _pre_models[0] if len(_pre_models) == 1 else None
+        pre_results = extract_all_concurrent(
+            novel_text,
+            character_bank,
+            scene_objects_bank,
+            enable_characters=_mrt.CHARACTER_EXTRACTION_ENABLED,
+            enable_scene_objects=_mrt.SCENE_OBJECT_EXTRACTION_ENABLED,
+            enable_outline=run_outline_extract,
+            model=_pre_model,
+            outline_cache_path=_mrt.CHAPTER_DIR / "chapter_outline.cache.json",
+            outline_deadline_monotonic=deadline_monotonic,
+            log_func=_mrt._logger.info,
+            chapter_num=_mrt.NOVEL_CHAPTER,
+        )
+        _mrt._record_pre_extract_timing(pre_results)
+        consumed_prior_handoff_revision = str(pre_results.get("prior_handoff_revision") or "")
+        chars = pre_results.get("characters")
+        if chars is None:
+            _mrt._logger.warn("[WARN] 角色预提取未产出（不写库；既有角色库原样保留）")
+        else:
+            pre_extracted_chars = _apply_extracted_characters_to_bank(
+                chars,
+                character_bank,
+                _mrt.NOVEL_CHAPTER,
+                prior_dead_characters=set(pre_results.get("prior_dead_characters") or ()),
+                logger=_mrt._logger,
+            )
+            _mrt._logger.info(
+                f"[INFO] 预提取到 {len(chars)} 个角色特征（已写入运行级内存候选角色库，待提交采纳后落盘）"
+            )
+        objs = pre_results.get("scene_objects")
+        if objs is None:
+            _mrt._logger.warn("[WARN] 场景物体预提取未产出（不写库；既有物体库原样保留）")
+        else:
+            for o in objs:
+                scene_objects_bank.register_object(o, _mrt.NOVEL_CHAPTER)
+            from shared import call_ledger as _cl
+            _ok = scene_objects_bank.save(
+                run_id=_mrt._step01_run_id(),
+                call_ids=_cl.call_ids_for(schema="scene_objects"))
+            if _ok:
+                _mrt._logger.info(f"[INFO] 预提取到 {len(objs)} 个场景物体（已保存到场景物体库）")
+            else:
+                _mrt._logger.warn("[WARN] 场景物体库**未写入**（保存失败，盘上原样保留）——本次预提取结果未留档")
+        outline_result = pre_results.get("outline")
+        if isinstance(outline_result, dict) and outline_result.get("executable"):
+            pre_extracted_outline = outline_result.get("plan")
+
+    if preset_outline is not None:
+        pre_extracted_outline = preset_outline
+        outline_result = {
+            "executable": True,
+            "source": "episode_split",
+            "plan": pre_extracted_outline,
+            "acceptance": {"problems": [], "codes": [], "residual_class": "none", "verdict": "ok"},
+            "revision": {"stop_reason": "ok", "problems": [], "residual_class": "none", "calls": 0, "rounds": 0},
+            "failure": None,
+            "cache": {"hit": True},
+        }
+        if not consumed_prior_handoff_revision:
+            from step01_script_gen.chapter_handoff import load_prior_handoff as _lph_sub
+            try:
+                _ph_sub = _lph_sub(_mrt.CHAPTER_DIR)
+            except Exception:  # noqa: BLE001
+                _ph_sub = {}
+            if isinstance(_ph_sub, dict) and isinstance(_ph_sub.get("handoff"), dict):
+                consumed_prior_handoff_revision = str(
+                    _ph_sub["handoff"].get("script_revision") or "").strip()
+
+    from shared.config import episode_split_enabled as _episode_split_enabled
+    if ep_idx_now is None and _episode_split_enabled() and pre_extracted_outline is not None:
+        from shared.paths import episode_plan_file as _episode_plan_file
+        from step01_script_gen.episode_split import (
+            dispatch_split_episodes as _dispatch_split_episodes,
+            plan_episodes as _plan_episodes,
+            write_episode_plan as _write_episode_plan,
+        )
+        _ep_plan = _plan_episodes(novel_text, pre_extracted_outline)
+        _ep_plan_path = _episode_plan_file(_mrt.NOVEL_CHAPTER, _mrt.BOOK_INDEX)
+        _write_episode_plan(_ep_plan_path, _ep_plan)
+        _mrt._logger.info(
+            "[EPISODE-SPLIT] 分集方案: N=%d, total_est=%.1fs, reason=%s → %s"
+            % (_ep_plan["episode_count"], _ep_plan["total_est_sec"],
+               _ep_plan["split_reason"], _ep_plan_path)
+        )
+        if int(_ep_plan["episode_count"]) > 1:
+            _dispatch_split_episodes(
+                _ep_plan, pre_extracted_outline, novel_text,
+                ep_plan_path=_ep_plan_path,
+                chapter=_mrt.NOVEL_CHAPTER,
+                book=_mrt.BOOK_INDEX,
+                novel_file=_mrt.resolve_novel_file(),
+                python_exe=sys.executable,
+                presentation_mode=cli_mode,
+                console_func=_mrt._console,
+                timing_mark_func=_mrt._timing_mark,
+            )
+            return 0, pre_extracted_chars, pre_extracted_outline, outline_result, consumed_prior_handoff_revision
+        from step01_script_gen.outline import plan_acceptance_problems as _plan_acc
+        _single_probs = list(_plan_acc(pre_extracted_outline, novel_text) or [])
+        if _single_probs:
+            outline_result = dict(outline_result or {})
+            outline_result["executable"] = False
+            outline_result["failure"] = {
+                "code": "outline_invalid",
+                "detail": "单集路径未通过常规单集预算校验: %s"
+                          % "；".join(str(x.get("reason") or x.get("code"))
+                                    for x in _single_probs[:3]),
+                "source": "single_episode_check",
+            }
+            pre_extracted_outline = None
+
+    return None, pre_extracted_chars, pre_extracted_outline, outline_result, consumed_prior_handoff_revision
+
+
+def _compute_script_cache_state(
+    novel_source_text: str,
+    *,
+    scene_objects_bank,
+    preset_subplan_digest: str,
+):
+    """Compute script cache identity and whether prompt/source/config changed."""
+    objects_bank_data = json.dumps(
+        scene_objects_bank._data, ensure_ascii=False, sort_keys=True
+    )
+    from step01_script_gen.lightweight_plan import plan_mode_setting as _plan_mode
+    _pm_now = _plan_mode()
+    from shared.config import duration_band as _db, voice_allocation_limits as _vl
+    _config_identity = {"duration": _db(), "voice": _vl()}
+    if preset_subplan_digest:
+        _config_identity["episode_subplan_digest"] = preset_subplan_digest
+    _script_rule_version = "%s|plan_mode=%s|config=%s" % (
+        _mrt.RULE_VERSION, _pm_now,
+        json.dumps(_config_identity, ensure_ascii=False, sort_keys=True))
+    prompt_changed = _mrt._prompt_changed(
+        Path(__file__).parent / "prompts.py", _mrt.SCRIPT_FILE, novel_source_text, _mrt.NOVEL_CHAPTER,
+        objects_bank_data, rule_version=_script_rule_version,
+    )
+    return objects_bank_data, _script_rule_version, prompt_changed
+
+
+def _commit_cached_script(
+    novel_text: str,
+    *,
+    character_bank,
+    scene_objects_bank,
+    pre_extracted_outline,
+    consumed_prior_handoff_revision: str,
+) -> int:
+    """Commit cached script through the shared submission pipeline and report summary."""
+
+    _mrt._logger.info(f"[CACHE] 脚本已缓存: {_mrt.SCRIPT_FILE}")
+    with open(_mrt.SCRIPT_FILE, "r", encoding="utf-8") as f:
+        script = json.load(f)
+    if not _mrt.HOOK_ENABLED:
+        script.pop("hook", None)
+    if not script.get("chapter_title"):
+        script.update(_mrt.get_chapter_meta(_mrt.resolve_novel_file(), _mrt.NOVEL_CHAPTER))
+    _mrt._compute_timecodes(script)
+    _mps._extract_assets_and_update_script(script)
+    _mgn._check_fps_consistency(script)
+    _cached_forbidden: list = []
+    for _cs in script.get("shots") or []:
+        _cb = _mrg._speech_body(_cs.get("narration_segment", ""))
+        if _cb:
+            _cached_forbidden.append(_cb)
+    if pre_extracted_outline:
+        script["chapter_outline"] = pre_extracted_outline
+    script, _commit_summary = _mcm._commit_step01_outputs(
+        script, novel_text,
+        plan=script.get("chapter_outline") or {},
+        hook_ctx={"bank": character_bank,
+                  "objects_bank": scene_objects_bank,
+                  "forbidden_lines": _cached_forbidden,
+                  "producer_model": None},
+        audit_model=_mrg._candidate_model_for_audit(),
+        label="缓存命中提交", bind_identity=True, prior_handoff_revision=consumed_prior_handoff_revision)
+    _mrt._project_commit_outcome(_commit_summary)
+    _mrt._timing_mark("commit", status=_commit_summary.get("status"))
+    _mps._snapshot_run_artifacts(script)
+    _mrt._logger.info("时间轴已重新计算")
+    sys.stdout = _mrt._REAL_STDOUT
+    _mrt._logger.console_silent = False
+    shots = script.get("shots", [])
+    _mrt._console("")
+    _mrt._console("=" * 56)
+    _mrt._console("  [步骤1] 分镜脚本摘要（缓存命中，未重新生成）"
+             if _commit_summary.get("status") == "COMMITTED"
+             else "  [步骤1] ✗ BLOCK —— 正式产物未更新（缓存命中路径）")
+    _mrt._console("=" * 56)
+    if _commit_summary.get("status") != "COMMITTED":
+        _mrt._console(f"  [BLOCK] {_commit_summary.get('detail')}")
+    _mrt._console(f"  输出: {_mrt.SCRIPT_FILE}")
+    _mrt._console(f"  镜头数: {len(shots)}" + ("  + 钩子" if script.get("hook") else ""))
+    _mrt._console(f"  总时长: {script.get('total_duration', 0):.1f}s")
+    _sa = script.get("scene_assets", {})
+    _pa = script.get("prop_assets", {})
+    if _sa or _pa:
+        _mrt._console(f"  资产: 场景{len(_sa)} / 道具{len(_pa)}")
+    _mrt._console("=" * 56)
+    return _commit_exit_code(_commit_summary)
+
+
+def _select_initial_candidate(
+    novel_text: str,
+    *,
+    character_bank,
+    scene_objects_bank,
+    pre_extracted_outline,
+    outline_result,
+    deadline_monotonic: float,
+):
+    """Validate outline availability, generate candidate pool, and select top candidate."""
+    _mgn._stop_if_outline_unavailable(outline_result, novel_text, deadline_monotonic)
+
+    _contract = _mrt.render_execution_contract(pre_extracted_outline)
+    _mrt._logger.info("[INFO] 生成执行契约 %d 字符（选用台词 %d 句）"
+                 % (len(_contract),
+                    len((pre_extracted_outline or {}).get("dialogue_lines") or [])))
+    _candidates = _mgn._generate_script_candidates(
+        novel_text, character_bank, scene_objects_bank, pre_extracted_outline,
+        deadline_monotonic=deadline_monotonic,
+    )
+    _mrt._timing_mark("candidate_generation",
+                 n_candidates=len(_candidates),
+                 best_score=_candidates[0][0]["total"] if _candidates else None)
+
+    _candidates.sort(key=_msc._candidate_sort_key)
+    _best_score, script = _candidates[0]
+    _producer_model = _best_score.get("_model")
+    _mrt._logger.warn(f"[DEBUG-RELAY] _best_score keys={list(_best_score.keys())[:5]}, _producer_model={_producer_model!r}")
+    if _mrt.SCRIPT_CANDIDATE_TOPK > 1:
+        _mrt._logger.info(
+            f"[CANDIDATE] 多路径择优完成：{len(_candidates)} 个候选 → "
+            f"最优分 {_best_score['total']}（{_best_score['detail']}）"
+        )
+        _mrt._console(
+            f"  [择优] {len(_candidates)} 个候选 → 最优 {_best_score['total']}分 "
+            f"（{_best_score['detail']}）"
+        )
+        import copy as _cp
+        try:
+            from shared.json_io import atomic_dump_json as _adj
+            _cand_dir = _mrt.CHAPTER_DIR / "candidates"
+            _cand_dir.mkdir(parents=True, exist_ok=True)
+            for _ci, (_cs, _cscript) in enumerate(_candidates):
+                _cpath = _cand_dir / f"candidate_{_ci+1}_score{int(_cs['total'])}.json"
+                _adj(_cpath, _msc._strip_runtime_fields(_cp.deepcopy(_cscript)),
+                     ensure_ascii=False, indent=2)
+        except Exception as _degrade_exc:
+            from shared.degrade import note_degraded as _note_degraded
+            _note_degraded("step01_script_gen/main.py:main", _degrade_exc)
+    return script, _producer_model, _contract
+
+
+def _run_final_gates_and_best_guard(script: dict, novel_text: str, *, pre_extracted_outline):
+    """Run final contract/dialogue/speech gates and cross-run BEST-GUARD selection."""
+    if not _mrt.HOOK_ENABLED:
+        script.pop("hook", None)
+    from step01_script_gen.plan_feasibility import (DialogueGateError,
+                                                    DialogueIncompleteError,
+                                                    EventContractBrokenError,
+                                                    check_event_contract,
+                                                    check_script_dialogue_integrity,
+                                                    dump_dialogue_incomplete,
+                                                    plan_dialogue_lines)
+    try:
+        _ct_ok, _ct_viol, _ = check_event_contract(
+            script, pre_extracted_outline, require_declaration=True)
+    except Exception as _e:
+        _ct_ok = False
+        _ct_viol = [{"code": "gate_error", "shot": "", "detail": str(_e)}]
+        _mrt._logger.error(f"[CANDIDATE] 事件履约契约门异常（终稿层，fail-closed）：{_e}")
+    if not _ct_ok:
+        _mrt._logger.error(
+            "[CANDIDATE] event contract failed（终稿层，拆分/finalize 后）："
+            + "；".join("%s@%s %s" % (v.get("code"), v.get("shot") or "-",
+                                      str(v.get("detail"))[:60])
+                        for v in _ct_viol[:3]))
+        raise EventContractBrokenError(_ct_viol)
+    try:
+        _dlg_ok, _dlg_broken = check_script_dialogue_integrity(script, pre_extracted_outline)
+    except Exception as _e:
+        _dlg_ok = False
+        _dlg_broken = [{"line": "", "reason": "gate_error: %s" % _e}]
+        _mrt._logger.error(f"[CANDIDATE] 台词门异常（终稿层，fail-closed BLOCK）：{_e}")
+    if not _dlg_ok:
+        _dlg_total = len(plan_dialogue_lines(pre_extracted_outline))
+        dump_dialogue_incomplete(_mrt.CHAPTER_DIR, [_dlg_broken], total_lines=_dlg_total,
+                                 layer="终稿层", plan=pre_extracted_outline)
+        _dlg_gate_err = str(_dlg_broken[0].get("reason") or "").startswith("gate_error")
+        _mrt._logger.error(
+            "[CANDIDATE] dialogue integrity failed（终稿台词完整性门，拆分/finalize 后）："
+            + "；".join("%s（%s）" % (b.get("line", "")[:40], b.get("reason"))
+                        for b in _dlg_broken[:3]))
+        if _dlg_gate_err:
+            raise DialogueGateError(
+                "终稿台词完整性硬门自身异常（fail-closed 不放行）：%s"
+                % str(_dlg_broken[0].get("reason") or "")[:200],
+                broken_batches=[_dlg_broken])
+        raise DialogueIncompleteError(
+            "终稿台词完整性硬门：%d/%d 句破损（示例：%s…［%s］）——"
+            "碎片大概率由定向拆分产生，破损稿不进入选稿/提交门"
+            % (len(_dlg_broken), _dlg_total,
+               str(_dlg_broken[0].get("line") or "")[:40],
+               _dlg_broken[0].get("reason")),
+            broken_batches=[_dlg_broken])
+    _normalize_speech_text_spans(script, pre_extracted_outline)
+    _mps._fill_missing_narration_windows(script, pre_extracted_outline)
+    _speech_gate(script, pre_extracted_outline, _mrt.CHAPTER_DIR,
+                 allow_candidate_repair=True)
+    from step01_script_gen.constraints.world_state import (
+        blocking_generated_world_state_findings, requires_generated_world_state,
+    )
+    _require_world_state = requires_generated_world_state(script)
+    _bg_selected, _bg_meta = _mbg._cross_run_best_guard(script, novel_text,
+                                                   plan=pre_extracted_outline)
+    if (_bg_selected is not None and _require_world_state
+            and blocking_generated_world_state_findings(_bg_selected)):
+        _bg_selected = None
+        _bg_meta = {"selected": False, "reason": "historical_world_state_incomplete"}
+    if _bg_selected is not None:
+        script = _bg_selected
+    if pre_extracted_outline:
+        script["chapter_outline"] = pre_extracted_outline
+    _mrt._metrics_update("best_guard", {
+        "selected": bool(_bg_meta.get("selected")),
+        "reason": _bg_meta.get("reason"),
+        "new_score": _bg_meta.get("new_score"),
+        "best_score": _bg_meta.get("best_score"),
+        "prefilter_rejected": list(
+            _bg_meta.get("prefilter_rejected_snapshots") or []),
+    })
+    return script, _bg_meta, _require_world_state
+
+
+def _commit_and_finalize_main_output(
+    script: dict,
+    novel_text: str,
+    *,
+    pre_extracted_outline,
+    character_bank,
+    scene_objects_bank,
+    forbidden_lines,
+    producer_model,
+    repair_model,
+    bg_meta: dict,
+    require_world_state: bool,
+    consumed_prior_handoff_revision: str,
+    preserve_shots,
+    changed_shots,
+    removed_shots,
+) -> int:
+    """Commit final script through _commit_step01_outputs, run post-commit cleanup, and report."""
+    from shared import call_ledger as _cl
+    script, _commit_summary = _mcm._commit_step01_outputs(
+        script, novel_text,
+        plan=script.get("chapter_outline") or pre_extracted_outline,
+        hook_ctx={"bank": character_bank,
+                  "best_guard_selected": bool(bg_meta.get("selected")),
+                  "character_call_ids": _cl.call_ids_for(schema="characters"),
+                  "objects_bank": scene_objects_bank,
+                  "forbidden_lines": forbidden_lines,
+                  "producer_model": producer_model},
+        audit_model=repair_model or producer_model,
+        label="落盘前提交",
+        source_revision=str(bg_meta.get("selected_revision") or ""),
+        source_aliases=dict(bg_meta.get("selected_revision_aliases") or {}),
+        bind_identity=True, prior_handoff_revision=consumed_prior_handoff_revision,
+        require_world_state=require_world_state)
+    _mrt._project_commit_outcome(_commit_summary)
+    _mgn._check_fps_consistency(script)
+    if _commit_summary.get("status") == "COMMITTED":
+        _mps._snapshot_run_artifacts(script)
+    _cleanup_stale_media_after_commit(
+        _commit_summary.get("status"),
+        preserve_shots=preserve_shots,
+        changed_shots=changed_shots,
+        removed_shots=removed_shots)
+    _mrt._timing_mark("commit", status=_commit_summary.get("status"))
+
+    try:
+        _final_hook_issues = _msc._collect_hook_issues(script) if script.get("hook") else []
+        _final_hard = _msc._collect_repair_warnings(script, novel_text)
+        _n_hard_shots = len([k for k in (_final_hard.get("shots") or {})
+                             if k not in ("_has_hard",)])
+        if _final_hard.get("_has_hard") or _final_hook_issues:
+            _mrt._logger.warn(
+                f"[SAVE-WARN] ⚠️ 落盘脚本仍带未解决 issue：{_n_hard_shots} 镜 + "
+                f"钩子 {len(_final_hook_issues)} 条——修复轮可能超时保留原版，"
+                f"请过目 step01 日志再进 step02a")
+            _mrt._console(f"  ⚠️ 落盘前仍有未解决 issue（{_n_hard_shots} 镜 / 钩子 "
+                     f"{len(_final_hook_issues)} 条），详见日志")
+    except Exception as _e:
+        _mrt._logger.warn(f"[WARN] 落盘前 issue 汇总异常（不阻断）: {_e}")
+
+    _quality = _commit_summary.get("quality") or {}
+    _shot_total = sum(float(s.get("duration_sec") or 0) for s in script.get("shots", []))
+    _hook_total = float((script.get("hook") or {}).get("duration_sec") or 0)
+    _mrt._metrics_update("duration", {
+        "duration_band": _mrt.duration_band(),
+        "shots_total_sec": round(_shot_total, 3),
+        "hook_sec": round(_hook_total, 3),
+        "total_sec": round(_shot_total + _hook_total, 3),
+        "budget_status": (
+            "PASS" if _mrt.DURATION_MIN_SEC - 0.01 <= _shot_total <= _mrt.DURATION_MAX_SEC + 0.01 else "BLOCK"
+        ),
+    })
+    _mrt._metrics_update("quality", {
+        "status": _quality.get("status"),
+        "hard_count": _quality.get("hard_count", 0),
+        "visual_risk_count": _quality.get("visual_risk_count", 0),
+        "advisory_count": _quality.get("advisory_count", 0),
+        "video_advisory_count": _quality.get("video_advisory_count", 0),
+        "blocking_categories": _quality.get("blocking_categories", []),
+        "rule_version": _quality.get("rule_version"),
+    })
+    if not _quality or _quality.get("status") is None:
+        _mrt._logger.warn(
+            "[QUALITY-GATE] 未产出质量报告（提交提前中止 / 审计未完成）——"
+            "本次没有可用的质量判定，不得据此认为无阻塞项"
+        )
+    elif _quality.get("blocking"):
+        _mrt._logger.warn(
+            f"[QUALITY-GATE] BLOCK: hard={_quality.get('hard_count', 0)}, "
+            f"visual={_quality.get('visual_risk_count', 0)}; "
+            f"categories={_quality.get('blocking_categories', [])}"
+        )
+        _mrt._console("  [QUALITY-GATE] BLOCK: 仍有生图阻塞告警，见 step01_quality.json")
+    else:
+        _mrt._logger.info("[QUALITY-GATE] PASS: 无 HARD / VisualRisk 阻塞项")
+    _print_step01_final_summary(script, _commit_summary)
+
+    sys.stdout = _mrt._REAL_STDOUT
+    _mrt._logger.console_silent = False
+    return _commit_exit_code(_commit_summary)
+
+
 
 
 if __name__ == "__main__":

@@ -131,10 +131,8 @@ def test_committed_with_no_existing_media_creates_no_empty_backup(tmp_path, monk
 
 def test_main_calls_cleanup_only_via_the_post_commit_decision_point():
     """接线核对：主生成路径在提交点之后调用清理助手（不是提交前直接删）."""
-    src = inspect.getsource(m.main)
+    src = inspect.getsource(m._commit_and_finalize_main_output)
     commit_at = src.rindex("_commit_step01_outputs(")
-    # 用**调用形态**定位（注释里也提到助手名，不能用裸函数名）
-    cleanup_at = src.index("_cleanup_stale_media_after_commit(\n            "
-                          "_commit_summary.get(\"status\")")
+    cleanup_at = src.index("_cleanup_stale_media_after_commit(\n        _commit_summary.get(\"status\")")
     assert cleanup_at > commit_at, "媒体清理仍在提交点之前"
-    assert "preserve_shots=_preserve_shots" in src
+    assert "preserve_shots=preserve_shots" in src
