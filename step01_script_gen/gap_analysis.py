@@ -607,6 +607,55 @@ def gap_needs_full_regen(validation: dict) -> bool:
     )
 
 
+def gap_trigger_reasons(validation: dict) -> list[str]:
+    """提取 GAP 触发整稿重生的结构化原因列表（纯函数，用于消融与审计留痕）."""
+    if not isinstance(validation, dict) or validation.get("overall_pass"):
+        return []
+    reasons: list[str] = []
+    low_cov = validation.get("low_coverage_shots") or []
+    if low_cov:
+        reasons.append(f"low_coverage_shots:{len(low_cov)}")
+    dist = validation.get("distribution") or {}
+    if not dist.get("has_climax_coverage"):
+        reasons.append("no_climax_coverage")
+    try:
+        climax_n = int(dist.get("climax_shots", 0) or 0)
+        if climax_n < 3:
+            reasons.append(f"climax_shots_lt_3:{climax_n}")
+    except (TypeError, ValueError):
+        reasons.append("climax_shots_invalid")
+    messages = [
+        str(m).strip()
+        for m in (dist.get("messages") or [])
+        if str(m).strip()
+    ]
+    non_soft = [
+        m for m in messages
+        if not any(marker in m for marker in _GAP_SOFT_WARNING_MARKERS)
+    ]
+    if non_soft:
+        reasons.append(f"non_soft_messages:{len(non_soft)}")
+    elif not messages and not reasons:
+        reasons.append("unspecified_gap_failure")
+    return reasons
+
+
+def resolve_gap_regen_budget(shared_budget: int) -> int:
+    """解析 GAP 分支独立重生成预算（R5-A 消融隔离，不影响超镜数/结构重生成）."""
+    import os as _os
+    raw = _os.environ.get("STEP01_GAP_ONLY_MAX_REGEN_ATTEMPTS")
+    if raw is not None and str(raw).strip() != "":
+        try:
+            return max(0, int(str(raw).strip()))
+        except (TypeError, ValueError):
+            pass
+    try:
+        return max(0, int(shared_budget))
+    except (TypeError, ValueError):
+        return 0
+
+
+
 # ========================================================================
 # 5. CLI Entry
 # ========================================================================

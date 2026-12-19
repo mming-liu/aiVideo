@@ -327,22 +327,78 @@ def main() -> int:
         # 若差距过大，重新生成（最多2次）
 
         if _mrt.GAP_ANALYSIS_ENABLED:
-            # v6.62.4（09-08）预算动态化：原 `for attempt in range(GAP_MAX_REGEN_ATTEMPTS)`。
-            # agent_plan(doubao) 预算是 1（v6.62.1 实测「2 次重试全部劣化回退、白烧
-            # 5 分钟」刻意压到 1）。但「正片零高潮覆盖」是**结构性缺陷**（整段剧情没拍），
-            # 不是措辞问题，值得单独破例给 1 次。仅在预算即将耗尽时追加，且只追加一次；
-            # deepseek（预算 2）不会凭空变 3，除非它也零高潮。
-            # 追加那次自动受下方 v6.47 `_is_retry_degraded` 回退保护（时长塌缩/台词
-            # 失锚即回退上一版），所以多给一次不引入劣化风险。
-            _gap_budget = _mrt.GAP_MAX_REGEN_ATTEMPTS
+            from step01_script_gen.gap_analysis import (
+                gap_trigger_reasons as _gap_trigger_reasons,
+                resolve_gap_regen_budget as _resolve_gap_regen_budget,
+            )
+            from shared.quality_gate import compute_script_revision as _script_rev
+
+            def _safe_rev(s: dict | None) -> str:
+                try:
+                    return str(_script_rev(s)) if isinstance(s, dict) else ""
+                except Exception:
+                    return ""
+
+            _gap_budget = _resolve_gap_regen_budget(_mrt.GAP_MAX_REGEN_ATTEMPTS)
             _zero_climax_bonus_used = False
+            _gap_rounds: list[dict] = []
+            _gap_outcome = "budget_exhausted"
+            _gap_final_source = "initial"
+            _gap_final_rechecked = False
+            _gap_final_pass: bool | None = None
             attempt = 0
-            while attempt < _gap_budget:
-                # 快速校验
+
+            if _gap_budget <= 0:
                 with _mrt._timing_span("gap_analysis_sec", phase="gap_analysis"):
                     validation = _mrt.validate_script_gap(script, novel_text)
+                _gap_final_rechecked = True
+                _gap_final_pass = bool(validation.get("overall_pass"))
+                _gap_outcome = (
+                    "passed" if _gap_final_pass
+                    else ("soft_warning_skipped" if not _mrt.gap_needs_full_regen(validation)
+                          else "budget_exhausted")
+                )
+                _gap_rounds.append({
+                    "attempt": 0,
+                    "input_revision": _safe_rev(script),
+                    "output_revision": _safe_rev(script),
+                    "gap_result": {
+                        "overall_pass": _gap_final_pass,
+                        "low_coverage_count": len(validation.get("low_coverage_shots") or []),
+                        "climax_shots": int((validation.get("distribution") or {}).get("climax_shots", 0) or 0),
+                    },
+                    "trigger_reasons": _gap_trigger_reasons(validation),
+                    "regen_requested": False,
+                    "regen_succeeded": False,
+                    "regen_accepted": False,
+                    "reject_reason": "",
+                })
+            while attempt < _gap_budget:
+                _in_rev = _safe_rev(script)
+                with _mrt._timing_span("gap_analysis_sec", phase="gap_analysis"):
+                    validation = _mrt.validate_script_gap(script, novel_text)
+                _dist = validation.get("distribution", {}) or {}
+                _round_rec = {
+                    "attempt": attempt + 1,
+                    "input_revision": _in_rev,
+                    "output_revision": _in_rev,
+                    "gap_result": {
+                        "overall_pass": bool(validation.get("overall_pass")),
+                        "low_coverage_count": len(validation.get("low_coverage_shots") or []),
+                        "climax_shots": int(_dist.get("climax_shots", 0) or 0),
+                    },
+                    "trigger_reasons": _gap_trigger_reasons(validation),
+                    "regen_requested": False,
+                    "regen_succeeded": False,
+                    "regen_accepted": False,
+                    "reject_reason": "",
+                }
 
                 if validation["overall_pass"]:
+                    _gap_outcome = "passed"
+                    _gap_final_rechecked = True
+                    _gap_final_pass = True
+                    _gap_rounds.append(_round_rec)
                     _mrt._logger.info(f"[GAP] 差距分析通过 (尝试 {attempt + 1}/{_gap_budget})")
                     with _mrt._timing_span("gap_analysis_sec", phase="gap_analysis"):
                         from step01_script_gen.gap_analysis import build_gap_report
@@ -351,6 +407,10 @@ def main() -> int:
                             build_gap_report(script, novel_text, chapter=_mrt.NOVEL_CHAPTER))
                     break
                 if not _mrt.gap_needs_full_regen(validation):
+                    _gap_outcome = "soft_warning_skipped"
+                    _gap_final_rechecked = True
+                    _gap_final_pass = False
+                    _gap_rounds.append(_round_rec)
                     _mrt._logger.warn(
                         "[GAP] 仅软告警（角色特征锚点等确定性可修复项），"
                         "跳过整稿重生，转交下游约束修复"
@@ -358,9 +418,6 @@ def main() -> int:
                     _mrt._console("  [GAP] 仅软告警，跳过整稿重生")
                     break
 
-                # 发现问题，反馈给 LLM 重新生成
-                # v6.62.4：零高潮=结构性缺陷 → 预算耗尽前额外追加 1 次（只一次）
-                _dist = validation.get("distribution", {}) or {}
                 if (_dist.get("climax_shots", 0) == 0
                         and not _zero_climax_bonus_used
                         and attempt + 1 >= _gap_budget):
@@ -372,28 +429,16 @@ def main() -> int:
                     )
                     _mrt._console("  [GAP] 正片零高潮覆盖 → 额外追加 1 次重试")
 
+                _round_rec["regen_requested"] = True
                 _mrt._logger.warn(f"[GAP] 发现差距问题， 重新生成 (尝试 {attempt + 1}/{_gap_budget})...")
 
                 with _mrt._timing_span("gap_regen_sec", phase="gap_regen"):
-                    # 获取差距分析上下文并追加到 prompt（函数已在模块级导入）
                     gap_context = _mrt._load_gap_analysis_context(validation)
-                    # v6.47（08-27）反馈前置：重生成铁律放在反馈区**最前**——长 prompt 后段
-                    # 规则易失声（实测重试版把总时长写塌到 11s、编造原文没有的台词），
-                    # 必须在反馈前重申非协商规则作为拒收标准
                     gap_context = _mrt._build_regen_iron_rules() + gap_context
-                    # v6.33（08-12）：附加 checklist 聚合反馈——差距分析之外，把内容密度/景别
-                    # 跳跃/致命伤等真实缺陷也喂给重生成 LLM（此前只喂覆盖率/分布，重生成还是老问题）
                     _checklist_fb = _mrt.build_regen_feedback(script, novel_text)
                     if _checklist_fb:
                         gap_context = gap_context + _checklist_fb
 
-                    # 追加差距反馈到 prompt，重新生成
-                    # v6.68: GAP 重生成未指定模型（=provider 默认模型），prompt 剖面同步跟随。
-                    # 默认模型 deepseek-v4-flash → deepseek 剖面不截断，救援能直接看到原文高潮
-                    #（此前 1600 截断下救援只能靠 gap_context 里的高潮摘录）。
-                    # v6.132（用户 2026-09-25）：最终组装（锚点 → 反馈 → **契约在末尾**）
-                    # 抽成 `_build_gap_regen_prompt()`——"块在提示里"不等于"块在末尾"，
-                    # 抽出来才能对**最终请求**断言末尾位置。
                     prompt, _gap_system = _mrg._build_gap_regen_prompt(
                         novel_text, character_bank, scene_objects_bank,
                         pre_extracted_outline, _contract, gap_context)
@@ -404,60 +449,54 @@ def main() -> int:
                         metric_key="calls.gap_regen",
                         novel_text=novel_text,
                         plan=pre_extracted_outline or script.get("chapter_outline"),
-                        # v6.5: 降低温度防止幻觉；v6.64 多候选用不同温度增加多样性
                         temperature=0.2,
-                        # v6.70.3: GAP 重生 300s 分级
                         timeout_sec=_mrt._full_script_timeout_sec(),
                     )
                     if call_error is not None:
                         raise call_error
                     if not result.success:
-                        # v6.62.5（09-08）：原先这里 `raise RuntimeError` 会**穿出 GAP 循环
-                        # 直接崩掉 step01**（本循环只 catch ValueError/JSONDecodeError）。
-                        # v6.62.5 起 provider 把「输出截断」也判为 success=False，这条路径
-                        # 从罕见（网络错误）变常见（截断），必须与站点 422/1146 一致地软降级：
-                        # 保留上一版脚本继续跑，而不是让整个流水线挂掉。
+                        _gap_outcome = "regen_failed"
+                        _round_rec["reject_reason"] = f"request_failed:{result.error}"
+                        _gap_rounds.append(_round_rec)
                         _mrt._logger.warn(f"[WARN] GAP 重生成失败，保留上一版: {result.error}")
                         _mrt._console("  [GAP] 重生成失败（详见 step01.log），保留上一版")
                         break
                     if parse_error is not None:
-                        # 重生成结果 JSON 损坏 → 保留上一版，不中断流水线
+                        _gap_outcome = "regen_failed"
+                        _round_rec["reject_reason"] = f"parse_error:{parse_error}"
+                        _gap_rounds.append(_round_rec)
                         _mrt._logger.warn(
                             f"[WARN] 重生成 JSON 解析失败，保留上一版: {parse_error}")
                         break
-                    # v6.62.7（09-09）零高潮救援：先判断这次重试是不是**修好了结构性
-                    # 缺陷**。回退保护此前对「结构性缺陷 vs 措辞瑕疵」一视同仁，于是把
-                    # 唯一一次修好结构的重试也扔掉——09-08 实测链路：正片零高潮 →
-                    # v6.62.4 特批 1 次重试 → 23:31 重试版以「台词失锚 2 条」被判退化回退
-                    # → 终稿仍零高潮（原文 3100-4847 字的刺杀/尖叫/掩尸整段没拍，刺客与
-                    # 张十三被提取进 characters 却零出镜，成片是 63s 吹箫风光片配一个
-                    # 「公子遇刺」的钩子）。两个修复互相抵消，跟 v6.62.6 那次同构。
-                    _new_climax = ((_mrt.validate_script_gap(new_script, novel_text)
-                                    .get("distribution") or {}).get("climax_shots", 0))
+                    _round_rec["regen_succeeded"] = True
+                    _new_val = _mrt.validate_script_gap(new_script, novel_text)
+                    _new_climax = ((_new_val.get("distribution") or {}).get("climax_shots", 0))
                     _climax_rescue = _dist.get("climax_shots", 0) == 0 and _new_climax > 0
-                    # 救援态下被豁免的软判据仍要留痕，否则「放宽了什么」不可追溯
                     _waived = (_msc._retry_degrade_reason(script, new_script, novel_text)
                                if _climax_rescue else None)
-                    # v6.47（08-27）回退保护：重试版质量退化（时长塌缩/台词失锚变多）→
-                    # 保留上一版。GAP 通过≠质量好——08-27 重试版 11 镜×1s 靠加镜头骗过
-                    # 覆盖检查但时长崩了，事后 W6 把 1s 拉到 8s（8 倍慢动作）。
                     _reason = _msc._retry_degrade_reason(
                         script, new_script, novel_text, climax_rescue=_climax_rescue)
                     if _reason:
+                        _gap_outcome = "regen_rejected"
+                        _round_rec["reject_reason"] = f"degraded:{_reason}"
+                        _gap_rounds.append(_round_rec)
                         _mrt._logger.warn(f"[GAP] 重试版质量退化：{_reason}，回退保留上一版")
                         _mrt._console(f"  [GAP] 重试版质量退化，回退保留上一版（{_reason}）")
                         break
-                    # v6.157（2026-09-30 复核第 4 轮「重生成身份维护」）：GAP 重生成
-                    # 也是**整份替换**——采纳前绑定本轮计划身份并核完整契约，不合格保留
-                    # 上一版（此前这里只判「质量退化」，契约与身份都不在判据里）。
                     _id_why = _mrg._bind_regen_plan_identity(script, new_script,
                                                         plan=pre_extracted_outline)
                     if _id_why:
+                        _gap_outcome = "regen_rejected"
+                        _round_rec["reject_reason"] = "identity:" + "；".join(_id_why[:2])
+                        _gap_rounds.append(_round_rec)
                         _mrt._logger.warn("[GAP] 重生成稿未保住计划身份/契约：%s，回退保留上一版"
                                      % "；".join(_id_why[:2]))
                         _mrt._console("  [GAP] 重生成稿未保住计划身份/契约，回退保留上一版")
                         break
                     if _world_problem := _mrg._regen_world_state_problem(script, new_script):
+                        _gap_outcome = "regen_rejected"
+                        _round_rec["reject_reason"] = f"world_state:{_world_problem}"
+                        _gap_rounds.append(_round_rec)
                         _mrt._logger.warn(f"[GAP] {_world_problem}，回退保留上一版")
                         _mrt._console("  [GAP] 未通过生成态世界状态检查，回退保留上一版")
                         break
@@ -468,15 +507,36 @@ def main() -> int:
                         )
                         _mrt._console(f"  [GAP] 零高潮救援：采纳重试版（+{_new_climax} 高潮镜）")
                     script = new_script
-                    # v6.67 接力修复：GAP 重生成走的是 provider 默认模型，产出者标识重置
                     _producer_model = None
-                    # 不在循环内 post_process：循环退出后统一在 line 334 做一次
-                    # （code-audit 07-31 #7：原 :328 与 :334 重复调用 _post_process）
-                    attempt += 1   # v6.62.4：while 循环手动推进（原 for 由 range 推进）
+                    _gap_final_source = "gap_regen"
+                    _gap_outcome = "regen_accepted"
+                    _round_rec["regen_accepted"] = True
+                    _round_rec["output_revision"] = _safe_rev(script)
+                    _gap_rounds.append(_round_rec)
+                    attempt += 1
             else:
-                # 达到最大尝试次数仍有问题，记录但不中断
-                # while...else 与原 for...else 语义一致：无 break 走完才告警
-                _mrt._logger.warn("[GAP] 达到最大重试次数，仍有差距问题，将继续处理")
+                if _gap_budget > 0 and _gap_final_source == "gap_regen":
+                    with _mrt._timing_span("gap_analysis_sec", phase="gap_analysis"):
+                        _final_val = _mrt.validate_script_gap(script, novel_text)
+                    _gap_final_rechecked = True
+                    _gap_final_pass = bool(_final_val.get("overall_pass"))
+                    if _gap_final_pass:
+                        _mrt._logger.info("[GAP] 重生成稿已采纳且复检通过（达到预算上限）")
+                    else:
+                        _mrt._logger.warn(
+                            "[GAP] 重生成稿已采纳（达到预算上限，复检仍有差距项，将继续处理）"
+                        )
+                elif _gap_budget > 0:
+                    _gap_outcome = "budget_exhausted"
+                    _mrt._logger.warn("[GAP] 达到最大重试次数，仍有差距问题，将继续处理")
+            _mrt._metrics_update("gap.decision_summary", {
+                "outcome": _gap_outcome,
+                "budget": _gap_budget,
+                "final_script_source": _gap_final_source,
+                "final_rechecked": _gap_final_rechecked,
+                "final_validation_pass": _gap_final_pass,
+                "rounds": _gap_rounds,
+            })
             _mrt._timing_mark("gap_loop")  # v6.70.3: 通过/耗尽均在此收口（含 else 分支）
 
         # v6.67（09-12）接力修复：赢家生成、输家修复——修复轮用互补模型换视角。
