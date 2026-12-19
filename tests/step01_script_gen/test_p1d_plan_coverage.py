@@ -623,6 +623,24 @@ def test_ch04_gap2_non_verbatim_dialogue_reports_lightweight_voice_not_in_novel(
     plan_good, probs_good = lw.build_plan(ans_good, novel)
     assert plan_good is not None and probs_good == []
 
+    # 边界防碰撞：D1 非逐字且存在 D10 时，仅报 B1 不误报 B10
+    d_lines = [f"第{i}句回话无误。" for i in range(2, 11)]
+    novel_10 = (
+        f"管事开口询问。\n李明答道：“{verbatim}”\n"
+        + "\n".join(f"李明又道：“{s}”" for s in d_lines) + "\n"
+        + "\n".join(filler) + "\n"
+    )
+    ans_10 = copy.deepcopy(ans_bad)
+    ans_10["events"][0]["beats"] = [
+        _beat("追问", "李明答道", "dialogue", non_verbatim, "李明"),
+        *[_beat(f"回话{i}", "李明又道", "dialogue", s, "李明") for i, s in enumerate(d_lines, 2)],
+    ]
+    plan_10, probs_10 = lw.build_plan(ans_10, novel_10)
+    assert plan_10 is None
+    assert [p.get("code") for p in probs_10] == ["lightweight_voice_not_in_novel"]
+    assert "B1 的台词" in probs_10[0]["reason"]
+    assert "B10" not in probs_10[0]["reason"]
+
 
 def test_ch04_gap1_fact_bound_long_comma_sentence_blocked_reason_guides_carriers():
     """缺口 #1: 绑定事实的超长无句末标点独白 pool=0 时，_blocked_reason 应给出多节拍 carriers 拆分指引."""
@@ -669,4 +687,12 @@ def test_ch04_gap1_fact_bound_long_comma_sentence_blocked_reason_guides_carriers
     assert "拆成多条 ≤15s 的连续台词节拍并用 carriers 联合承载" in reason
     fb = lw._build_regen_feedback([], prep)
     assert "拆成多条 ≤15s 的连续台词节拍并用 carriers 联合承载" in fb
+    # 旁白超长受阻时措辞应为「连续旁白节拍」
+    narr_reason = vr._blocked_reason({
+        "kind": "narration",
+        "claims": ["示例事实"],
+        "evidence": [long_comma],
+        "_candidate_notes": [],
+    })
+    assert "连续旁白节拍" in narr_reason
 

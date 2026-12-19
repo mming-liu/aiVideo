@@ -940,10 +940,10 @@ def _compile_plan_answer(
         for _di, _dline in enumerate(_orig_dialogue, 1):
             if _dline in _kept_dialogue:
                 continue
-            _tag = f"｜载体：台词{_di}"
+            _tag_re = re.compile(rf"｜载体：台词{_di}(?=$|[｜\s])")
             _hit_beats = [
                 f"B{_bi}" for _bi, _bt in enumerate(_orig_beats, 1)
-                if _tag in str(_bt or "")
+                if _tag_re.search(str(_bt or ""))
             ]
             _who = "、".join(_hit_beats) if _hit_beats else f"台词{_di}"
             _dropped_probs.append(_rec(

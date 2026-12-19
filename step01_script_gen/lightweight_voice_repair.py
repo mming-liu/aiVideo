@@ -839,9 +839,10 @@ def _blocked_reason(row):
             return "本声音正文在原文里的归属与计划声明的说话人 %r 不一致：%s；不跨说话人替换" % (
                 row.get("speaker"), note["detail"])
     if row.get("claims") and (row.get("fact_bindings") or row.get("evidence")):
+        _kind_cn = "旁白" if row.get("kind") == "narration" else "台词"
         return ("超单镜上限 %.0fs 且绑定事实要求覆盖该长句不同位置，单条 ≤%.0fs 短句无法同时满足；"
-                "请将该长句拆成多条 ≤%.0fs 的连续台词节拍并用 carriers 联合承载该事实，或改选更精炼的事实/原文"
-                % (float(single_shot_sec()), float(single_shot_sec()), float(single_shot_sec())))
+                "请将该长句拆成多条 ≤%.0fs 的连续%s节拍并用 carriers 联合承载该事实，或改选更精炼的事实/原文"
+                % (float(single_shot_sec()), float(single_shot_sec()), float(single_shot_sec()), _kind_cn))
     return ("超单镜上限 %.0fs，被事实引用不能删，原文同段与绑定证据里都没有"
             "可表示的逐字短句" % float(single_shot_sec()))
 
