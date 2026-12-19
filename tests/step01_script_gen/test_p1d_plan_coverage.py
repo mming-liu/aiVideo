@@ -1,4 +1,4 @@
-"""P1-D content-neutral plan fact coverage & regenerate feedback regressions."""
+"""P1-D content-neutral plan fact coverage, cache versioning, routing & feedback regressions."""
 from __future__ import annotations
 
 import copy
@@ -8,8 +8,8 @@ from _text_gen.models import TextGenerationResult
 from step01_script_gen import lightweight_plan as lw
 
 
-def _beat(text, source, kind="none", voice_text="", speaker=""):
-    return {
+def _beat(text, source, kind="none", voice_text="", speaker="", voice_delivery=None):
+    b = {
         "text": text,
         "purpose": "推进",
         "source": source,
@@ -17,32 +17,36 @@ def _beat(text, source, kind="none", voice_text="", speaker=""):
         "voice_text": voice_text,
         "speaker": speaker,
     }
+    if kind != "none":
+        b["voice_delivery"] = voice_delivery or ("spoken" if kind == "dialogue" else "narration")
+    return b
 
 
-def test_p1d1_short_identity_and_numeric_answers_are_required_without_blocking_fillers():
-    """P1-D1: 必达事实要求的短姓名、数值回答遗漏必须拒收；无关短句/提问不误伤."""
-    qa_ev = (
-        "“姓名？”\n“李明。”\n“年龄？”\n“22岁。”\n“籍贯？”\n"
-        "“江南水乡小渔村。”\n“操持何业？”\n“草民随父打鱼，偶尔也帮人修补渔网。”"
-    )
+def test_p1d1_short_identity_numeric_position_and_unit_controls():
+    """P1-D1: 首/中/末短回答、双向数字、同数不同单位与无关短句对照."""
     filler = [
         f"第{i}更时分，码头外江风渐紧，巡夜人沿着石阶来回走动，灯影在水面上轻轻晃动。"
         for i in range(1, 10)
     ]
-    novel = (
-        "管事开口询问。\n" + qa_ev + "\n嗯。\n" + "\n".join(filler) + "\n"
-    )
     filler_beats = [
         _beat(f"夜色{i}", txt, "narration", txt, "")
         for i, txt in enumerate(filler, 1)
     ]
 
-    def _run_qa(kept_lines: list[str], *, extra_quote_in_ev: str = ""):
-        ev_used = qa_ev + extra_quote_in_ev
+    def _run(qa_pairs: list[tuple[str, str]], kept_answers: list[str], *,
+             claim_txt: str, extra_dialogue: str = ""):
+        qa_ev = "\n".join(f"“{q}”\n李明答道：“{a}”" for q, a in qa_pairs)
+        novel = (
+            "管事开口询问。\n" + qa_ev + "\n嗯。\n"
+            + (f"李明又道：“{extra_dialogue}”\n" if extra_dialogue else "")
+            + "\n".join(filler) + "\n"
+        )
         qa_beats = [
             _beat(f"回答{i}", "李明答道", "dialogue", line, "李明")
-            for i, line in enumerate(kept_lines, 1)
+            for i, line in enumerate(kept_answers, 1)
         ]
+        if extra_dialogue:
+            qa_beats.append(_beat("补充交代", "李明又道", "dialogue", extra_dialogue, "李明"))
         carriers = [{"event": 1, "beat": i} for i in range(1, len(qa_beats) + 1)]
         ans = {
             "characters": ["管事", "李明"],
@@ -50,19 +54,36 @@ def test_p1d1_short_identity_and_numeric_answers_are_required_without_blocking_f
             "climax": "核验身份",
             "end_hook": "继续盘问",
             "omittable": [],
+            "fatal_victims": [],
             "events": [
                 {"summary": "核验身份", "beats": qa_beats},
                 {"summary": "码头巡夜", "beats": filler_beats[:5]},
                 {"summary": "夜深收尾", "beats": filler_beats[5:]},
             ],
-            "facts": [{
-                "claim": "李明自报姓名李明、二十二岁、江南水乡小渔村人，随父打鱼。",
-                "evidence": ev_used,
-                "event": 1,
-                "beat": 1,
-                "carriers": carriers,
-                "carrier": "voice",
-            }],
+            "facts": [
+                {
+                    "claim": claim_txt,
+                    "evidence": qa_ev,
+                    "event": 1,
+                    "beat": 1,
+                    "carriers": carriers,
+                    "carrier": "voice",
+                },
+                {
+                    "claim": "巡夜人在第1更沿石阶巡逻",
+                    "evidence": filler[0],
+                    "event": 2,
+                    "beat": 1,
+                    "carrier": "voice",
+                },
+                {
+                    "claim": "巡夜人在第6更继续巡逻",
+                    "evidence": filler[5],
+                    "event": 3,
+                    "beat": 1,
+                    "carrier": "voice",
+                },
+            ],
         }
 
         class _Svc:
@@ -72,42 +93,128 @@ def test_p1d1_short_identity_and_numeric_answers_are_required_without_blocking_f
                     text=json.dumps(ans, ensure_ascii=False),
                 )
 
-        return lw.generate_lightweight_outline_result(novel, service=_Svc())
+        return lw.generate_lightweight_outline_result(novel, service=_Svc()), ans, novel
 
-    all_answers = [
-        "李明。",
-        "22岁。",
-        "江南水乡小渔村。",
-        "草民随父打鱼，偶尔也帮人修补渔网。",
+    pairs_mid = [
+        ("姓名？", "李明。"),
+        ("年龄？", "22岁。"),
+        ("籍贯？", "江南水乡小渔村。"),
+        ("操持何业？", "草民随父打鱼，偶尔也帮人修补渔网。"),
     ]
-    # 1. 完整保留（含无关短句「嗯。」未进入台词）-> 通过
-    res_ok = _run_qa(all_answers, extra_quote_in_ev="\n“嗯。”")
+    claim_zh = "李明自报姓名李明、二十二岁、江南水乡小渔村人，随父打鱼。"
+    all_mid = [a for _, a in pairs_mid]
+
+    # 1. 完整保留 -> PASS
+    res_ok, _, _ = _run(pairs_mid, all_mid, claim_txt=claim_zh)
     assert res_ok["executable"] is True and res_ok["acceptance"]["verdict"] == "ok", res_ok.get("failure")
 
-    # 2. 缺失年龄「22岁。」-> 拒收
-    res_no_age = _run_qa([all_answers[0], all_answers[2], all_answers[3]])
+    # 2. 原顺序删除年龄 / 姓名 -> BLOCK
+    res_no_age, _, _ = _run(pairs_mid, [all_mid[0], all_mid[2], all_mid[3]], claim_txt=claim_zh)
     assert res_no_age["executable"] is False
-    assert "lightweight_fact_voice_uncovered" in {
-        p.get("code") for p in (res_no_age.get("failure") or {}).get("problems") or []
-    }
-
-    # 3. 缺失姓名「李明。」-> 拒收
-    res_no_name = _run_qa([all_answers[1], all_answers[2], all_answers[3]])
+    res_no_name, _, _ = _run(pairs_mid, [all_mid[1], all_mid[2], all_mid[3]], claim_txt=claim_zh)
     assert res_no_name["executable"] is False
-    assert "lightweight_fact_voice_uncovered" in {
-        p.get("code") for p in (res_no_name.get("failure") or {}).get("problems") or []
+
+    # 3. 年龄移至末尾：完整保留 PASS，删除年龄 BLOCK（验证首中末无位置依赖）
+    pairs_end = [pairs_mid[0], pairs_mid[2], pairs_mid[3], pairs_mid[1]]
+    all_end = [a for _, a in pairs_end]
+    res_end_ok, _, _ = _run(pairs_end, all_end, claim_txt=claim_zh)
+    assert res_end_ok["executable"] is True, res_end_ok.get("failure")
+    res_end_bad, _, _ = _run(pairs_end, all_end[:-1], claim_txt=claim_zh)
+    assert res_end_bad["executable"] is False
+
+    # 4. 双向数值：原文用「二十二岁。」，claim 用「22岁」；删除年龄必须 BLOCK
+    pairs_zh_age = [
+        ("姓名？", "李明。"),
+        ("籍贯？", "江南水乡小渔村。"),
+        ("操持何业？", "草民随父打鱼，偶尔也帮人修补渔网。"),
+        ("年龄？", "二十二岁。"),
+    ]
+    claim_ar = "李明自报姓名李明、22岁、江南水乡小渔村人，随父打鱼。"
+    res_bi_ok, _, _ = _run(pairs_zh_age, [a for _, a in pairs_zh_age], claim_txt=claim_ar)
+    assert res_bi_ok["executable"] is True, res_bi_ok.get("failure")
+    res_bi_bad, _, _ = _run(pairs_zh_age, [a for _, a in pairs_zh_age[:-1]], claim_txt=claim_ar)
+    assert res_bi_bad["executable"] is False
+
+    # 5. 同数不同单位：额外出现无关「22两」且年龄已表达 -> PASS；删掉年龄只留「22两」-> BLOCK
+    res_unit_ok, _, _ = _run(
+        pairs_mid, all_mid, claim_txt=claim_zh,
+        extra_dialogue="昨日工钱一共二十二两，已经收妥。",
+    )
+    assert res_unit_ok["executable"] is True, res_unit_ok.get("failure")
+    res_unit_bad, _, _ = _run(
+        pairs_mid, [all_mid[0], all_mid[2], all_mid[3]], claim_txt=claim_zh,
+        extra_dialogue="昨日工钱一共二十二两，已经收妥。",
+    )
+    assert res_unit_bad["executable"] is False
+
+
+def test_p1d2_stale_cache_cannot_bypass_new_acceptance_while_valid_cache_hits(tmp_path):
+    """P1-2: 旧版缺失短事实的缓存无法命中新规则，合法新版缓存正常命中（0 次调用）."""
+    filler = [
+        f"第{i}更时分，码头外江风渐紧，巡夜人沿着石阶来回走动，灯影在水面上轻轻晃动。"
+        for i in range(1, 10)
+    ]
+    qa_ev = "“姓名？”\n李明答道：“李明。”\n“年龄？”\n李明答道：“22岁。”\n“籍贯？”\n李明答道：“江南水乡小渔村。”"
+    novel = "管事开口询问。\n" + qa_ev + "\n" + "\n".join(filler) + "\n"
+    filler_beats = [_beat(f"夜色{i}", txt, "narration", txt, "") for i, txt in enumerate(filler, 1)]
+    ans_bad = {
+        "characters": ["管事", "李明"],
+        "emotional_arc": "平静",
+        "climax": "核验身份",
+        "end_hook": "继续盘问",
+        "omittable": [],
+        "fatal_victims": [],
+        "events": [
+            {"summary": "核验身份", "beats": [
+                _beat("回答姓名", "李明答道", "dialogue", "李明。", "李明"),
+                _beat("回答籍贯", "李明答道", "dialogue", "江南水乡小渔村。", "李明"),
+            ]},
+            {"summary": "码头巡夜", "beats": filler_beats[:5]},
+            {"summary": "夜深收尾", "beats": filler_beats[5:]},
+        ],
+        "facts": [
+            {"claim": "李明自报姓名李明、二十二岁、江南水乡小渔村人", "evidence": qa_ev,
+             "event": 1, "beat": 1, "carriers": [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}], "carrier": "voice"},
+            {"claim": "巡夜人在第1更沿石阶巡逻", "evidence": filler[0], "event": 2, "beat": 1, "carrier": "voice"},
+            {"claim": "巡夜人在第6更继续巡逻", "evidence": filler[5], "event": 3, "beat": 1, "carrier": "voice"},
+        ],
     }
+    plan_bad, _ = lw.build_plan(ans_bad, novel)
+    cache_base = tmp_path / "outline_cache"
+    cpath = lw.cache_path_for(cache_base)
+    prompt = lw._prompt(novel)
+    new_key = lw._cache_key(prompt, None)
+    # 写入伪造的旧缓存（即使 source_hash 恰好相同，_read_cache 也必须因新验收拒收；同时验证新旧版本不同）
+    cpath.write_text(json.dumps({
+        "source_hash": new_key,
+        "plan_mode": lw.PLAN_MODE_LIGHTWEIGHT,
+        "outline": plan_bad,
+    }, ensure_ascii=False), encoding="utf-8")
+    assert lw._read_cache(cpath, new_key, novel) is None
 
-    # 4. 同时缺失姓名与年龄 -> 拒收
-    res_neither = _run_qa([all_answers[2], all_answers[3]])
-    assert res_neither["executable"] is False
-    assert "lightweight_fact_voice_uncovered" in {
-        p.get("code") for p in (res_neither.get("failure") or {}).get("problems") or []
-    }
+    # 合法新版回答写入缓存后，下次调用 0 次请求直接命中
+    ans_good = copy.deepcopy(ans_bad)
+    ans_good["events"][0]["beats"].insert(1, _beat("回答年龄", "李明答道", "dialogue", "22岁。", "李明"))
+    ans_good["facts"][0]["carriers"] = [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}, {"event": 1, "beat": 3}]
+
+    class _OnceSvc:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, req):
+            self.calls += 1
+            return TextGenerationResult(success=True, call_id="ok", text=json.dumps(ans_good, ensure_ascii=False))
+
+    svc1 = _OnceSvc()
+    res1 = lw.generate_lightweight_outline_result(novel, cache_path=cache_base, service=svc1)
+    assert res1["executable"] is True and svc1.calls == 1
+    svc2 = _OnceSvc()
+    res2 = lw.generate_lightweight_outline_result(novel, cache_path=cache_base, service=svc2)
+    assert res2["executable"] is True and res2["cache"]["hit"] is True and svc2.calls == 0
 
 
-def test_p1d3_p1d4_regen_feedback_carries_blocked_reason_and_round_summary(tmp_path, monkeypatch):
-    """P1-D3/D4: blocked 空候选池原因进入下一轮重生成反馈；逐轮记录含 schema_issues 与 next_action."""
+def test_p1d3_p1d4_regen_feedback_links_voice_fact_and_archives_final_next_action(tmp_path, monkeypatch):
+    """P1-D3/P2-1/P2-2: 反馈精确关联声音/事实/阻塞类别；next_action 与实际停机/改道一致."""
     monkeypatch.setattr(lw, "MAX_ATTEMPTS", 2)
     monkeypatch.setattr("shared.call_ledger.ledger_path", lambda: tmp_path / "ledger.jsonl")
     long_ev = (
@@ -121,7 +228,6 @@ def test_p1d3_p1d4_regen_feedback_carries_blocked_reason_and_round_summary(tmp_p
     ]
     novel = f"巡夜人说道：“{long_ev}”\n" + "\n".join(filler) + "\n"
     filler_beats = [_beat(f"搜查{i}", txt, "narration", txt, "") for i, txt in enumerate(filler, 1)]
-    # 构造 13 条 facts（超出 schema maxItems=12）且第 1 条绑定超限无短替换的 long_ev
     facts = [{
         "claim": "巡夜人禀报西门外脚印与船只离开方向",
         "evidence": long_ev,
@@ -151,34 +257,50 @@ def test_p1d3_p1d4_regen_feedback_carries_blocked_reason_and_round_summary(tmp_p
         "facts": facts,
     }
     ans_bad_r2 = copy.deepcopy(ans_bad)
-    ans_bad_r2["facts"] = facts[:2]
+    ans_bad_r2["facts"] = facts[:3]
 
     class _Svc:
-        def __init__(self):
+        def __init__(self, resps):
             self.reqs = []
-            self.resps = [ans_bad, ans_bad_r2]
+            self.resps = list(resps)
 
         def generate(self, req):
             self.reqs.append(req)
+            item = self.resps[len(self.reqs) - 1]
+            if item is None:
+                return TextGenerationResult(success=False, call_id="fail-call", error="timeout")
             return TextGenerationResult(
                 success=True, call_id=f"c-{len(self.reqs)}",
-                text=json.dumps(self.resps[len(self.reqs) - 1], ensure_ascii=False),
+                text=json.dumps(item, ensure_ascii=False),
             )
 
-    svc = _Svc()
+    # 1. R1 blocked -> regenerate_outline; R2 预算耗尽 -> stop（不再误记为 regenerate_outline）
+    svc = _Svc([ans_bad, ans_bad_r2])
     res = lw.generate_lightweight_outline_result(novel, service=svc)
     assert res["executable"] is False
-    # P1-D3: R1 的 blocked 原因进入 R2 prompt
-    assert len(svc.reqs) == 2
-    assert "空候选池" in svc.reqs[1].user_prompt
-    assert "D1" in svc.reqs[1].user_prompt
-    # P1-D4: attempts 与 replan_rounds 记录 schema_issues 与 next_action
+    r2_prompt = svc.reqs[1].user_prompt
+    assert any(
+        "D1" in line and "巡夜人禀报西门外脚印与船只离开方向" in line and "空候选池阻塞" in line
+        for line in r2_prompt.splitlines()
+    )
     attempts = res["failure"]["attempts"]
     assert attempts[0]["next_action"] == "regenerate_outline"
     assert attempts[0]["schema_issues"] == ["facts_exceeds_maxItems(13>12)"]
-    assert "逐轮：R1[" in res["failure"]["detail"]
-    rounds_file = tmp_path / "step01_replan_rounds.jsonl"
-    assert rounds_file.is_file()
-    round_rows = [json.loads(line) for line in rounds_file.read_text(encoding="utf-8").splitlines()]
-    assert round_rows[0]["next_action"] == "regenerate_outline"
-    assert round_rows[0]["schema_issues"] == ["facts_exceeds_maxItems(13>12)"]
+    assert attempts[1]["next_action"] == "stop"
+
+    # 2. call_failed 路径记录 next_action="stop"
+    svc_fail = _Svc([None])
+    res_fail = lw.generate_lightweight_outline_result(novel, service=svc_fail)
+    assert res_fail["failure"]["attempts"][0]["next_action"] == "stop"
+
+    # 3. 局部修订有残余（_n < MAX_ATTEMPTS）记 next_action="regenerate_outline"；模型显式 DeclaredUnfixable 记 "stop"
+    fb_budget = lw._build_regen_feedback([], {
+        "rows": [],
+        "blocked": [{"id": "*", "reason": "删光可删声音并全部换最短候选后仍超限：10 条 / 500 字 / 180.00s"}],
+    })
+    assert "总预算无解" in fb_budget
+    fb_menu = lw._build_regen_feedback([], {
+        "rows": [],
+        "blocked": [{"id": "*", "reason": "菜单无法同时保留预算解与身份约束：池内可行但展示菜单无解"}],
+    })
+    assert "菜单组合无解" in fb_menu

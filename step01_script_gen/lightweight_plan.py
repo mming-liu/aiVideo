@@ -20,6 +20,7 @@ import copy
 import hashlib
 import json
 import os
+import re
 import time
 from pathlib import Path
 
@@ -463,55 +464,15 @@ def answer_problems(
                 if len(_quotes) >= 2:
                     _combined_clean = re.sub(r"[\W_]+", "", _combined_voice)
                     _claim_clean = re.sub(r"[\W_]+", "", _claim_txt)
-
-                    def _num_zh(num_str: str) -> str:
-                        _digits = "零一二三四五六七八九"
-                        try:
-                            n = int(num_str)
-                        except ValueError:
-                            return ""
-                        if n < 0 or n >= 10000:
-                            return ""
-                        if n < 10:
-                            return _digits[n]
-                        if n < 100:
-                            t, o = divmod(n, 10)
-                            return ("" if t == 1 else _digits[t]) + "十" + (_digits[o] if o else "")
-                        units = [(1000, "千"), (100, "百"), (10, "十"), (1, "")]
-                        out, rem, zero = [], n, False
-                        for base, u in units:
-                            d, rem = divmod(rem, base)
-                            if d:
-                                if zero:
-                                    out.append("零")
-                                    zero = False
-                                out.append(_digits[d] + u)
-                            elif out:
-                                zero = True
-                        return "".join(out)
-
-                    def _short_required(q_txt: str) -> bool:
-                        qc = re.sub(r"[\W_]+", "", q_txt)
-                        if not (2 <= len(qc) < CARRIER_RUN):
-                            return False
-                        if q_txt.strip().endswith(("？", "?", "吗", "么", "呢")):
-                            return False
-                        if qc in _claim_clean:
-                            return True
-                        for num in re.findall(r"\d+", q_txt):
-                            zh = _num_zh(num)
-                            if num in _claim_txt or (zh and zh in _claim_txt):
-                                return True
-                        return False
-
                     _missing_quotes = []
                     for q in _quotes:
                         qc = re.sub(r"[\W_]+", "", q)
                         if len(qc) >= CARRIER_RUN:
                             if not shares_run(q, _combined_voice, CARRIER_RUN):
                                 _missing_quotes.append(q)
-                        elif _short_required(q) and qc not in _combined_clean:
-                            _missing_quotes.append(q)
+                        elif _short_quote_required(q, _claim_txt, _claim_clean):
+                            if not _short_quote_covered(q, _combined_voice, _combined_clean):
+                                _missing_quotes.append(q)
                     if _missing_quotes:
                         _miss_q = _missing_quotes[0]
                         _miss_qc = re.sub(r"[\W_]+", "", _miss_q)
@@ -594,16 +555,126 @@ def answer_problems(
     return _p
 
 
+_ZH_DIGITS = "零一二三四五六七八九"
+_ZH_DIGIT_VAL = {ch: i for i, ch in enumerate(_ZH_DIGITS)}
+_ZH_DIGIT_VAL["两"] = 2
+_ZH_UNIT_VAL = {"十": 10, "百": 100, "千": 1000}
+_NUM_UNIT_RE = re.compile(
+    r"(\d+|两(?=[十百千])[零一二三四五六七八九十百千]*|[零一二三四五六七八九十百千]+)\s*([岁年天日月个名人文两贯尺里斤斗石条次句段件批艘台])?"
+)
+
+
+def _int_to_zh(n: int) -> str:
+    if n < 0 or n >= 10000:
+        return ""
+    if n < 10:
+        return _ZH_DIGITS[n]
+    if n < 100:
+        t, o = divmod(n, 10)
+        return ("" if t == 1 else _ZH_DIGITS[t]) + "十" + (_ZH_DIGITS[o] if o else "")
+    units = [(1000, "千"), (100, "百"), (10, "十"), (1, "")]
+    out, rem, zero = [], n, False
+    for base, u in units:
+        d, rem = divmod(rem, base)
+        if d:
+            if zero:
+                out.append("零")
+                zero = False
+            out.append(_ZH_DIGITS[d] + u)
+        elif out:
+            zero = True
+    return "".join(out)
+
+
+def _zh_to_int(text: str) -> int | None:
+    if not text or not all(ch in _ZH_DIGIT_VAL or ch in _ZH_UNIT_VAL for ch in text):
+        return None
+    if text in _ZH_DIGIT_VAL:
+        return _ZH_DIGIT_VAL[text]
+    total, cur = 0, 0
+    for ch in text:
+        if ch in _ZH_DIGIT_VAL:
+            cur = _ZH_DIGIT_VAL[ch]
+        else:
+            u = _ZH_UNIT_VAL[ch]
+            total += (cur if cur else 1) * u
+            cur = 0
+    return total + cur
+
+
+def _extract_num_units(text: str) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for m in _NUM_UNIT_RE.finditer(str(text or "")):
+        raw_num, unit = m.group(1), m.group(2) or ""
+        if raw_num.isdigit():
+            val = int(raw_num)
+        else:
+            val = _zh_to_int(raw_num)
+        if val is not None:
+            out.append((val, unit))
+    return out
+
+
+def _num_unit_matches(target: tuple[int, str], pool: list[tuple[int, str]]) -> bool:
+    t_val, t_unit = target
+    for p_val, p_unit in pool:
+        if p_val != t_val:
+            continue
+        if not t_unit or t_unit == p_unit:
+            return True
+    return False
+
+
+def _short_quote_required(q_txt: str, claim_txt: str, claim_clean: str) -> bool:
+    qc = re.sub(r"[\W_]+", "", q_txt)
+    if not (2 <= len(qc) < 6):
+        return False
+    if q_txt.strip().endswith(("？", "?", "吗", "么", "呢")):
+        return False
+    q_nums = _extract_num_units(q_txt)
+    if q_nums:
+        c_nums = _extract_num_units(claim_txt)
+        return any(_num_unit_matches(pair, c_nums) for pair in q_nums)
+    return qc in claim_clean
+
+
+def _short_quote_covered(q_txt: str, combined_voice: str, combined_clean: str) -> bool:
+    qc = re.sub(r"[\W_]+", "", q_txt)
+    q_nums = _extract_num_units(q_txt)
+    if q_nums:
+        v_nums = _extract_num_units(combined_voice)
+        return all(_num_unit_matches(pair, v_nums) for pair in q_nums)
+    return qc in combined_clean
+
+
+def _has_outer_wrapper_quotes(s: str) -> bool:
+    """判断首尾引号是否真正包裹整段 `s`，避免把多个独立引文误当外层包装剥离."""
+    if len(s) < 2:
+        return False
+    if s[0] == "“" and s[-1] == "”":
+        depth = 0
+        for idx, ch in enumerate(s):
+            if ch == "“":
+                depth += 1
+            elif ch == "”":
+                depth -= 1
+                if depth == 0:
+                    return idx == len(s) - 1
+        return False
+    if s[0] == '"' and s[-1] == '"':
+        # 仅当内部至少有中文成对引号包裹（无裸双引号提前闭合）时才视作外层双引号
+        inner = s[1:-1]
+        return '"' not in inner and ("“" in inner or "”" in inner)
+    return False
+
+
 def _extract_evidence_quotes(evid: str) -> list[str]:
     """从 evidence 中提取成对引号内的独立引文（含剥除外层引号后的句首引文）."""
-    import re
     s = str(evid or "").strip()
     stripped_outer = False
-    if len(s) >= 2 and ((s[0] == "“" and s[-1] == "”") or (s[0] == '"' and s[-1] == '"')):
-        inner = s[1:-1].strip()
-        if any(q in inner for q in ("“", "”", '"')):
-            s = inner
-            stripped_outer = True
+    if _has_outer_wrapper_quotes(s):
+        s = s[1:-1].strip()
+        stripped_outer = True
     quotes: list[str] = []
     if stripped_outer:
         lead_m = re.match(r"^\s*([^“”\"]+?[。！？…])", s)
@@ -1181,6 +1252,9 @@ def _prompt(novel_text: str, *, allow_multi_episode: bool = False,
     return base
 
 
+_LOCAL_ACCEPTANCE_VERSION = "2026-12-19.p1d1"
+
+
 def _cache_key(prompt: str, model) -> str:
     from _text_gen.config import TextGenCfg
     from shared.fact_metadata import LIGHTWEIGHT_ACCEPTANCE_VERSION
@@ -1190,6 +1264,7 @@ def _cache_key(prompt: str, model) -> str:
     from shared.config import duration_band
     _src = {"plan_mode": PLAN_MODE_LIGHTWEIGHT, "contract_version": CONTRACT_VERSION,
             "acceptance_version": LIGHTWEIGHT_ACCEPTANCE_VERSION,
+            "local_acceptance_version": _LOCAL_ACCEPTANCE_VERSION,
             "coherence_version": COHERENCE_VERSION, "prompt": prompt,
             "schema": LIGHTWEIGHT_SCHEMA, "provider": TextGenCfg.PROVIDER,
             "model": model or TextGenCfg.default_text_model(), "temperature": 0.3,
@@ -1360,6 +1435,7 @@ def _build_regen_feedback(problems, voice_ctx=None) -> str:
         if reason:
             lines.append("- " + reason)
     if isinstance(voice_ctx, dict):
+        rows_by_id = {r["id"]: r for r in (voice_ctx.get("rows") or [])}
         fixable = [
             f"{r['id']}({r['sec']}s，可换短候选 {len(r.get('replacements') or [])} 个)"
             for r in (voice_ctx.get("rows") or [])
@@ -1367,8 +1443,20 @@ def _build_regen_feedback(problems, voice_ctx=None) -> str:
         ]
         if fixable:
             lines.append("- 已有合法短候选的声音（重生成时可直接采用更短完整句）：" + "、".join(fixable[:6]))
-        if voice_ctx.get("blocked"):
-            lines.append("- 存在空候选池阻塞项：请拆短超限台词、重选原文短句或改由多节拍/画面分担对应事实")
+        for b in (voice_ctx.get("blocked") or []):
+            bid = str(b.get("id") or "")
+            breason = str(b.get("reason") or "")
+            if bid == "*":
+                kind_label = "菜单组合无解" if "菜单" in breason else "总预算无解"
+                lines.append(f"- {kind_label}：{breason}")
+            else:
+                r = rows_by_id.get(bid) or {}
+                claims = [str(c) for c in (r.get("claims") or []) if c]
+                fact_note = f"（关联事实：{'；'.join(claims[:2])}）" if claims else ""
+                lines.append(
+                    f"- {bid}{fact_note} 空候选池阻塞：{breason}；"
+                    "请拆短该声音、重选原文短句或改由多节拍/画面分担对应事实"
+                )
     if not lines:
         return ""
     return (
@@ -1544,8 +1632,11 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         res["revision"]["calls"] = _n
         _cid = str(getattr(_r, "call_id", "") or "")
         if not getattr(_r, "success", False):
-            _attempts.append({"code": "call_failed", "detail": str(getattr(_r, "error", ""))})
-            _write_round(_archive, _n, "call_failed", _cid, [], None)
+            _attempts.append({"code": "call_failed", "call_id": _cid,
+                              "problems": ["call_failed"], "action": _action_kind,
+                              "next_action": "stop"})
+            _write_round(_archive, _n, "call_failed", _cid, [], None,
+                         action=_action_kind, next_action="stop")
             return _fail(res, "call_failed", str(getattr(_r, "error", "")), attempts=_attempts)
         _data = _parse_outline_json(getattr(_r, "text", ""))
         _plan = None
@@ -1641,40 +1732,44 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         _round_problems = list(_last_problems)
         if _action == ACTION_REGENERATE and remaining and remaining.get("blocked"):
             _round_problems = _round_problems + _blocked_stop(remaining)
+
+        _final_next = _action
+        _stop_now = False
+        if _kind == "ok":
+            _final_next = "accept"
+            _stop_now = True
+        elif _action == ACTION_REGENERATE and _action_kind == ACTION_VOICE_REPAIR and _plan is None:
+            if _n >= MAX_ATTEMPTS or _declared:
+                _final_next = "stop"
+                _stop_now = True
+        elif _action == ACTION_REGENERATE:
+            if _n >= MAX_ATTEMPTS:
+                _final_next = "stop"
+                _stop_now = True
+        elif (_action_kind == ACTION_VOICE_REPAIR and _plan is not None
+              and not _declared and not _voice_done and _n < MAX_ATTEMPTS):
+            _final_next = ACTION_REGENERATE
+        elif _action_kind == ACTION_VOICE_REPAIR or _declared or _voice_done:
+            _final_next = "stop"
+            _stop_now = True
+
         _write_round(_archive, _n, _kind, _cid, _round_problems, _plan,
-                     action=_action_kind, next_action=_action,
+                     action=_action_kind, next_action=_final_next,
                      schema_issues=_schema_issues)
         _attempts.append({"code": _kind, "call_id": _cid,
                           "problems": [str(x.get("code") or "") for x in _round_problems],
                           "action": _action_kind,
-                          "next_action": _action,
+                          "next_action": _final_next,
                           **({"schema_issues": _schema_issues} if _schema_issues else {})})
-        if _kind == "ok":
-            break
-        if _action == ACTION_REGENERATE and _action_kind == ACTION_VOICE_REPAIR and _plan is None:
-            # 声音修订应答本身不成立（协议拒收/无可应用修订）：Phase 2 起不再一次
-            # 拒收就终止——只要还有尝试额度，就退回整稿重生成，并把拒绝原因喂给下一版
-            # （"拆除制造内耗的防御层"：一次协议小错不该把整章卡死在计划层）。
-            # 模型**显式声明**不可修（DeclaredUnfixable）是内容结论，仍按原设计终止。
-            if _n >= MAX_ATTEMPTS or _declared:
-                break
-            _reset_regenerate_state(remaining)
-            continue
-        if _action == ACTION_REGENERATE:
-            if remaining and remaining.get("blocked"):
+        if _stop_now:
+            if _action == ACTION_REGENERATE and remaining and remaining.get("blocked"):
                 _last_problems = _last_problems + _blocked_stop(remaining)
-            if _n >= MAX_ATTEMPTS:
-                break
-            # 整稿链重新开始：下一次请求带上被拒原因与候选池阻塞诊断，首答与声音基线全部作废
+            break
+        if _final_next == ACTION_REGENERATE:
+            if _action == ACTION_REGENERATE and remaining and remaining.get("blocked"):
+                _last_problems = _last_problems + _blocked_stop(remaining)
             _reset_regenerate_state(remaining)
             continue
-        if (_action_kind == ACTION_VOICE_REPAIR and _plan is not None
-                and not _declared and not _voice_done and _n < MAX_ATTEMPTS):
-            # 第 2 轮声音修订后仍有残余超限（且非协议拒收）：第 3 轮转整稿重生成
-            _reset_regenerate_state(remaining)
-            continue
-        if _action_kind == ACTION_VOICE_REPAIR or _declared or _voice_done:
-            break                          # 声音修订轮结束：残余问题记入失败原因，不再循环
     else:
         if scope and scope.get("blocked") and _last_problems:
             _last_problems = _last_problems + _blocked_stop(scope)
