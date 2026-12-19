@@ -2206,6 +2206,7 @@ def _publish_committed_bundle(
     txn = PublishTransaction(
         _mrt.CHAPTER_DIR, expected_old=expected_old, label=f"step01:{run_id}",
         objects_bank_path=objects_bank_path,
+        objects_bank_expected=getattr(objects_bank, "baseline_state", None),
     )
     manifest = None
     try:
@@ -2247,9 +2248,10 @@ def _publish_committed_bundle(
                 script_revision=revision,
             )
 
-        # P1-A：候选物体库只在 COMMITTED 发布事务内落盘。保存失败立即中止发布，
-        # txn 回滚本章已替换文件；保存成功后若后续 manifest 自验失败，txn.rollback
-        # 会按原始字节恢复全局 objects_bank。BEST-GUARD 历史稿不发布被拒新稿的提取物。
+        # P1-A.1：候选物体库只在 COMMITTED 发布事务内落盘。事务持有全书写锁、
+        # 写前先持久化 expected digest，再替换并回读验证。保存失败立即中止发布；
+        # 保存成功后若后续角色库保存或 manifest 自验失败，txn.rollback 会按统一
+        # 恢复状态机还原原始字节。BEST-GUARD 历史稿不发布被拒新稿的提取物。
         if best_guard_selected and isinstance(hook_ctx, dict) and hook_ctx.get("objects_bank") is not None:
             _mrt._logger.info("[INFO] BEST-GUARD 选中历史稿 ⇒ 候选场景物体库不写盘，保留既有基线")
         if objects_bank is not None:
@@ -2258,13 +2260,10 @@ def _publish_committed_bundle(
                 from shared import call_ledger as _object_call_ledger
                 obj_call_ids = _object_call_ledger.call_ids_for(schema="scene_objects")
             try:
-                objects_ok = bool(objects_bank.save(
-                    run_id=run_id, call_ids=list(obj_call_ids or ())))
+                txn.write_objects_bank(
+                    objects_bank, run_id=run_id, call_ids=list(obj_call_ids or ()))
             except Exception as obj_exc:  # noqa: BLE001
                 raise RuntimeError("候选场景物体库提交写盘失败，中止 COMMITTED 发布: %s" % obj_exc) from obj_exc
-            if not objects_ok:
-                raise RuntimeError("候选场景物体库提交写盘失败，中止 COMMITTED 发布")
-            txn.note_objects_bank_written()
 
         cand_bank = (hook_ctx or {}).get("bank") if isinstance(hook_ctx, dict) else None
         if cand_bank is not None and hasattr(cand_bank, "save"):
