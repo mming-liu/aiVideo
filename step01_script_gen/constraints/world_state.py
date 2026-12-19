@@ -916,7 +916,15 @@ def _ground_rejection_message(shot: dict, fid: str, name: str, registered: dict)
         reasons.append(f"frame_prop_states.{fid} 已引用已登记空间 {prop_spaces}")
     if not reasons:
         reasons.append("本帧存在已登记空间依据，不满足 ground 豁免条件")
-    if len(candidates) == 1:
+    prop_only = bool(prop_spaces) and not cov_space and not assets and not other_spaces
+    if prop_only:
+        fix = (
+            f"本帧仅 frame_prop_states.{fid} 引用了空间 {prop_spaces}，"
+            f"请优先核对这些道具的 space_id/region_id 是否误绑到了他处空间"
+            f"（若是请清空道具的错误空间引用并保留 {name} 的 ground 站位）；"
+            f'仅当本帧确属该空间时，再将 {name} 的 support 改为 {{"id": "{candidates[0]}"}}'
+        )
+    elif len(candidates) == 1:
         fix = (f'请将本帧 {name} 的 support 改为 {{"id": "{candidates[0]}"}}'
                "（按需补 region_id；不得编造未登记的 id）")
     elif candidates:
@@ -1138,6 +1146,11 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
         for sp in _seq(_obj(script.get("spatial_contract")).get("spaces"))
         if isinstance(sp, dict) and _s(sp.get("id"))
     }
+    space_names = {
+        _s(sp.get("id")): _s(sp.get("name"))
+        for sp in _seq(_obj(script.get("spatial_contract")).get("spaces"))
+        if isinstance(sp, dict) and _s(sp.get("id"))
+    }
     scene_name_to_ids: dict[str, list[str]] = {}
     for sp in _seq(_obj(script.get("spatial_contract")).get("spaces")):
         if isinstance(sp, dict) and sp.get("kind") != "vehicle":
@@ -1240,6 +1253,12 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
             scene_space = unique_scene_spaces.get(_s(shot.get("scene")), "")
             frame_space = cov_space or unique_layout_space or scene_space
 
+            cov_unknown = cov.get("coverage") in (None, "unknown") and not cov_space
+            asset_spaces = {
+                _s(a) for a in _seq(_at(shot, "frame_assets", fid)) if _s(a) in regions
+            }
+            shot_scene = _s(shot.get("scene"))
+            shot_location = _s(shot.get("location"))
             prop_rows = _seq(_at(shot, "frame_prop_states", fid))
             for prow in prop_rows:
                 if not isinstance(prow, dict) or _s(prow.get("state")) != "placed":
@@ -1253,6 +1272,31 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
                     })
                     continue
                 cur_sp = _s(prow.get("space_id"))
+                # 若本帧无任何空间取景/资产/人物依据，且道具所绑空间名与镜头场景明显跨场冲突，
+                # 撤销该无依据的道具空间引用，避免污染同帧合法 ground 站位。
+                if cur_sp and cur_sp in regions:
+                    sp_name = space_names.get(cur_sp, "")
+                    scene_match = bool(
+                        sp_name and (
+                            (shot_scene and (sp_name in shot_scene or shot_scene in sp_name))
+                            or (shot_location and (sp_name in shot_location or shot_location in sp_name))
+                        )
+                    )
+                    if (cov_unknown and cur_sp not in asset_spaces
+                            and cur_sp not in layout_spaces
+                            and space_kinds.get(cur_sp) != "vehicle"
+                            and sp_name and (shot_scene or shot_location) and not scene_match):
+                        prow["space_id"] = ""
+                        if "region_id" in prow:
+                            prow["region_id"] = ""
+                        changes.append({
+                            "shot_id": sid_shot, "frame_id": fid,
+                            "field": "frame_prop_states.space_id",
+                            "entity": _s(prow.get("id")),
+                            "action": "clear_unfounded_prop_space",
+                            "from": cur_sp, "to": "",
+                        })
+                    continue
                 # Only backfill missing/empty space_id; preserve unknown/fabricated IDs for hard rejection.
                 if cur_sp:
                     continue

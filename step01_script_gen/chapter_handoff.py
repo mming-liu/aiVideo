@@ -486,6 +486,39 @@ def _is_dead(entry: dict, cast=()) -> bool:
     return False
 
 
+_PASSIVE_CORPSE_POSE_RE = re.compile(
+    r"仰面|横陈|平躺|躺|倒地|伏地|卧地|俯卧|被抬|抬着|架着|扛着|蜷缩|静止|一动不动|无声息"
+)
+_ACTIVE_LIVING_ACTION_RE = re.compile(
+    r"站立|站着|矗立|迈步|行走|走路|奔跑|跑|坐着|端坐|盘坐|开口|说话|笑道|大笑|微笑|喊|叫|唤|"
+    r"抬头|转头|转身|回头|瞪|盯|看去|望向|抬手|伸手|摆手|挥手|持|握|举|饮|喝|吃|跪|躬身|拱手|行礼"
+)
+
+
+def _is_passive_corpse_pose(entry: dict) -> bool:
+    """帧布局条目呈现被动/卧姿/被抬姿态且不含任何活人主动动作."""
+    if not isinstance(entry, dict):
+        return False
+    text = " ".join([str(entry.get("pose") or ""), *(str(s) for s in entry.get("states") or [])])
+    if not text.strip():
+        return False
+    if _ACTIVE_LIVING_ACTION_RE.search(text):
+        return False
+    return bool(_PASSIVE_CORPSE_POSE_RE.search(text))
+
+
+def _named_living_action_in_text(shot_text: str, name: str) -> bool:
+    """镜头文本中是否出现该角色作为主语执行活人动作."""
+    if not name or not shot_text:
+        return False
+    for clause in _clauses(shot_text):
+        if name not in clause:
+            continue
+        if _ACTIVE_LIVING_ACTION_RE.search(clause):
+            return True
+    return False
+
+
 def _explicit_fatal_victims(script: dict, shots: list) -> set:
     """章纲/规划层显式标注的致死角色（`fatal_victims` 全章、`fatal_victim` 单镜；可选字段）."""
     out: set = set()
@@ -1253,6 +1286,7 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
         for _fid in ("ff", "lf"):
             _f_entries = _layout(_s, _fid)
             _f_cast = {str(x.get("name") or "").strip() for x in _f_entries} | cast
+            _shot_has_corpse_noun = any(m in _s_text for m in _CORPSE_NOUNS)
             for _ei, _ent in enumerate(_f_entries):
                 _ename = str(_ent.get("name") or "")
                 _corpse_in_text = bool(_ename) and any(
@@ -1262,13 +1296,25 @@ def check_entry_detailed(handoff: dict, script: dict) -> list:
                     )
                     for _c in _clauses(_s_text)
                 )
+                _corpse_by_pose = (
+                    bool(_ename)
+                    and _shot_has_corpse_noun
+                    and _is_passive_corpse_pose(_ent)
+                    and not _named_living_action_in_text(_s_text, _ename)
+                )
                 if (_ename in dead and _ent.get("on_screen") is not False
-                        and not _is_dead(_ent, _f_cast) and not _corpse_in_text):
+                        and not _is_dead(_ent, _f_cast)
+                        and not _corpse_in_text
+                        and not _corpse_by_pose):
+                    _targets = [{"shot_id": str(_sid), "field_path": f"frame_layouts.{_fid}.{_ei}.on_screen"}]
+                    _msg = "已故角色 %s 在镜头%s %s 以活人样子在场，且无回忆/闪回标记" % (_ename, _sid, _fid)
+                    if _shot_has_corpse_noun:
+                        _targets.insert(0, {"shot_id": str(_sid), "field_path": f"frame_layouts.{_fid}.{_ei}.states"})
+                        _msg += "（若为遗体出镜，请在 states 补齐「尸身」状态而非删除角色）"
                     problems.append(_issue(
-                        "dead_on_screen", "hard",
-                        "已故角色 %s 在镜头%s %s 以活人样子在场，且无回忆/闪回标记" % (_ename, _sid, _fid),
+                        "dead_on_screen", "hard", _msg,
                         shot_id=_sid, frame_id=_fid,
-                        repair_targets=[{"shot_id": str(_sid), "field_path": f"frame_layouts.{_fid}.{_ei}.on_screen"}]))
+                        repair_targets=_targets))
                 for _prop in (_ent.get("props") or []):
                     if str(_prop) in lost and not any(
                         str(_prop) in _c and _affirmed(_c, REACQUIRE_MARKERS) for _c in _clauses(_s_text)

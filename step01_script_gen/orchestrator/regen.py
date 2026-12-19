@@ -968,8 +968,227 @@ def _build_split_prompt(shot: dict, novel_text: str, cap: float,
 _SPLIT_MAX_ATTEMPTS = 2      # 首次 + 一次带反馈重试（仅针对「视觉重复」这类写歪）
 
 
+def _lookup_plan_voice_text(plan, voice_ref: str) -> str:
+    """从计划中按 voice_ref 取原始播出正文（保留标点与省略号，无说话人前缀）."""
+    if not voice_ref or not isinstance(plan, dict):
+        return ""
+    try:
+        from shared.speech_execution import _plan_voices
+        for entry in _plan_voices(plan):
+            if isinstance(entry, dict) and str(entry.get("id") or "") == voice_ref:
+                txt = str(entry.get("text") or "")
+                if txt:
+                    return txt
+    except Exception:
+        pass
+    try:
+        from step01_script_gen.plan_feasibility import plan_voice_entries
+        for entry in plan_voice_entries(plan) or []:
+            if isinstance(entry, dict) and str(entry.get("id") or "") == voice_ref:
+                txt = str(entry.get("text") or "")
+                if txt:
+                    return txt
+    except Exception:
+        pass
+    return ""
+
+
+def _raw_spoken_segment(seg: str) -> str:
+    """仅剥除说话人前缀，完整保留标点与省略号，用于 Unicode 原文切片对齐."""
+    s = str(seg or "").strip()
+    s = re.sub(r"^[^：:]{1,12}[：:]\s*", "", s)
+    return s.strip()
+
+
+def _sync_split_subshot_speech(parent: dict, subs: list, segments: list, *,
+                               plan=None, cap: float, fps: float) -> None:
+    """拆镜后确定性派生子镜 speech.windows[].text_span 并核验发声窗口容量（P1-E1/E2）.
+
+    仅对由父镜单声源拆出的子镜生效；非拆镜多窗或无 speech 契约的旧稿原样保留。
+    字符偏移严格基于原始播出正文的 Unicode 切片（保留标点与省略号），不剥标点。
+    扩窗严格服从同镜其他发声窗、说话人占嘴时段（mouth_blocks）与单镜硬上限 cap。
+    """
+    import copy as _copy_mod
+    import math as _math
+    from step01_script_gen.timecode import (
+        _align_frame_duration,
+        estimate_speech_duration,
+    )
+
+    parent_speech = parent.get("speech") if isinstance(parent, dict) else None
+    parent_wins = (
+        [w for w in (parent_speech.get("windows") or []) if isinstance(w, dict)]
+        if isinstance(parent_speech, dict) else []
+    )
+    if not parent_wins and not any(isinstance(s.get("speech"), dict) for s in subs):
+        return
+
+    parent_refs = {str(w.get("voice_ref") or "").strip() for w in parent_wins if str(w.get("voice_ref") or "").strip()}
+    if len(parent_refs) != 1:
+        return
+    voice_ref = next(iter(parent_refs))
+    parent_win = next(w for w in parent_wins if str(w.get("voice_ref") or "").strip() == voice_ref)
+
+    voice_text = _lookup_plan_voice_text(plan, voice_ref)
+    seg_bodies = [_raw_spoken_segment(seg) for seg in segments]
+    if not voice_text:
+        voice_text = "".join(seg_bodies)
+    if not voice_text:
+        return
+
+    base_start = 0
+    p_span = parent_win.get("text_span")
+    if (isinstance(p_span, list) and len(p_span) == 2
+            and all(isinstance(v, int) and not isinstance(v, bool) for v in p_span)
+            and 0 <= p_span[0] < p_span[1] <= len(voice_text)):
+        first_body = seg_bodies[0] if seg_bodies else ""
+        if first_body and voice_text.find(first_body, p_span[0]) == p_span[0]:
+            base_start = p_span[0]
+
+    # 确定性计算每段在 voice_text 中的半开 Unicode 字符区间 [a, b)
+    spans: list[tuple[int, int]] = []
+    cursor = base_start
+    for body in seg_bodies:
+        if not body:
+            return
+        pos = voice_text.find(body, cursor)
+        if pos < 0:
+            stripped = body.strip("“”\"「」『』")
+            if stripped:
+                pos = voice_text.find(stripped, cursor)
+                if pos >= 0:
+                    body = stripped
+        if pos < 0 or (spans and pos != cursor):
+            return
+        end_pos = pos + len(body)
+        spans.append((pos, end_pos))
+        cursor = end_pos
+
+    if len(spans) != len(subs):
+        return
+    # 若父镜覆盖整条声音（base_start == 0），末段必须无缝覆盖到结尾
+    if base_start == 0 and spans[-1][1] != len(voice_text):
+        return
+
+    speaker = str(parent.get("speaker") or "").strip()
+    _fps = float(fps or 24.0)
+    win_meta: list[tuple[dict, dict, float]] = []  # (sub, win, max_end)
+
+    for sub, (a, b) in zip(subs, spans):
+        dur = float(sub.get("duration_sec") or 0.0)
+        speech = sub.get("speech")
+        if not isinstance(speech, dict):
+            speech = {"windows": [], "mouth_blocks": []}
+            sub["speech"] = speech
+        windows = speech.get("windows")
+        if not isinstance(windows, list):
+            windows = []
+            speech["windows"] = windows
+        mouth_blocks = speech.get("mouth_blocks")
+        if not isinstance(mouth_blocks, list):
+            mouth_blocks = []
+            speech["mouth_blocks"] = mouth_blocks
+
+        # 钳位 mouth_blocks 到子镜时长内
+        clamped_blocks = []
+        for mb in mouth_blocks:
+            if not isinstance(mb, dict):
+                continue
+            try:
+                ms = max(0.0, min(float(mb.get("start_sec", 0.0)), dur))
+                me = max(ms, min(float(mb.get("end_sec", dur)), dur))
+            except (TypeError, ValueError):
+                continue
+            if me > ms + 1e-6:
+                mb["start_sec"] = round(ms, 3)
+                mb["end_sec"] = round(me, 3)
+                clamped_blocks.append(mb)
+        speech["mouth_blocks"] = clamped_blocks
+
+        # 定位或继承目标 voice_ref 窗口
+        target_win = next(
+            (w for w in windows if isinstance(w, dict) and str(w.get("voice_ref") or "").strip() == voice_ref),
+            None,
+        )
+        if target_win is None:
+            target_win = _copy_mod.deepcopy(parent_win)
+            target_win["start_sec"] = 0.0
+            target_win["end_sec"] = round(dur, 3)
+            windows.append(target_win)
+
+        target_win["text_span"] = [a, b]
+        try:
+            w_start = max(0.0, min(float(target_win.get("start_sec", 0.0)), dur))
+        except (TypeError, ValueError):
+            w_start = 0.0
+        try:
+            w_end = max(w_start, min(float(target_win.get("end_sec", dur)), dur))
+        except (TypeError, ValueError):
+            w_end = dur
+
+        # 计算同镜其他发声窗与说话人占嘴时段的硬边界
+        hard_cap_end = None
+        for other in windows:
+            if other is target_win or not isinstance(other, dict):
+                continue
+            try:
+                os_ = float(other.get("start_sec", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if os_ >= w_start - 1e-6:
+                hard_cap_end = os_ if hard_cap_end is None else min(hard_cap_end, os_)
+        for mb in clamped_blocks:
+            mb_spk = str(mb.get("speaker") or mb.get("character") or "").strip()
+            if speaker and mb_spk and mb_spk != speaker:
+                continue
+            ms = float(mb["start_sec"])
+            if ms >= w_start - 1e-6:
+                hard_cap_end = ms if hard_cap_end is None else min(hard_cap_end, ms)
+
+        piece = voice_text[a:b]
+        need = float(estimate_speech_duration(piece) or 0.0)
+        desired_end = _math.ceil((w_start + need) * 1000.0) / 1000.0
+
+        # 若本镜内无后续阻挡窗/占嘴动作，且需要扩展镜长以装下发声窗（不超过 cap）
+        if desired_end > dur + 1e-6 and hard_cap_end is None and desired_end <= cap + 1e-6:
+            new_dur = min(_align_frame_duration(desired_end, _fps), cap)
+            if new_dur < desired_end and new_dur + 1.0 / _fps <= cap + 1e-6:
+                new_dur = round(new_dur + 1.0 / _fps, 6)
+            if new_dur > dur:
+                dur = new_dur
+                sub["duration_sec"] = dur
+
+        max_end = dur if hard_cap_end is None else min(dur, hard_cap_end)
+        if w_end - w_start < need - 1e-6:
+            w_end = min(max_end, max(w_end, desired_end))
+        else:
+            w_end = min(max_end, w_end)
+
+        target_win["start_sec"] = round(w_start, 3)
+        target_win["end_sec"] = round(max(w_start, w_end), 3)
+        win_meta.append((sub, target_win, max_end))
+
+    # 整条声音总估时对齐：若因分段取整导致合计略短于整条估时，在末子镜可用余量内补齐
+    if win_meta:
+        total_est = float(estimate_speech_duration(voice_text) or 0.0)
+        room_total = sum(float(w["end_sec"]) - float(w["start_sec"]) for _, w, _ in win_meta)
+        shortfall = total_est - room_total
+        if shortfall > 1e-6:
+            last_sub, last_win, last_max = win_meta[-1]
+            last_end = float(last_win["end_sec"])
+            target_end = _math.ceil((last_end + shortfall) * 1000.0) / 1000.0
+            if target_end <= last_max + 1e-6:
+                last_win["end_sec"] = round(min(last_max, target_end), 3)
+            elif last_max >= float(last_sub.get("duration_sec") or 0.0) - 1e-6 and target_end <= cap + 1e-6:
+                new_dur = min(_align_frame_duration(target_end, _fps), cap)
+                if new_dur < target_end and new_dur + 1.0 / _fps <= cap + 1e-6:
+                    new_dur = round(new_dur + 1.0 / _fps, 6)
+                last_sub["duration_sec"] = new_dur
+                last_win["end_sec"] = round(min(new_dur, target_end), 3)
+
+
 def _scoped_split_one(shot: dict, novel_text: str, *, cap: float, fps: float,
-                      model=None):
+                      model=None, plan=None):
     """为一个超载镜头请求定向拆分；返回子镜列表，或 None（失败/被拒）.
 
     被拒的每一种原因都打日志——只有「为什么拒」可见，这条路径才可运维。
@@ -1094,6 +1313,8 @@ def _scoped_split_one(shot: dict, novel_text: str, *, cap: float, fps: float,
             sub["duration_sec"] = dur
             out.append(sub)
 
+        _sync_split_subshot_speech(shot, out, segments, plan=plan, cap=cap, fps=_fps)
+
         ok, why = _split_within_cap(out, cap)
         if not ok:
             # v6.95（②）：容量/KF 覆盖不合格也是**可修**的一类（模型写歪），带反馈重试
@@ -1171,7 +1392,7 @@ def generate_shot_design_result(novel_text: str, plan, *, script: dict, issues: 
         parent = shots[pos]
         _mrt._logger.info("[DESIGN] 镜头%s 需要 %.1fs > %.1fs，请求重做该镜镜头设计…"
                           % (issue.shot_id, _content_need(parent), cap))
-        subs = _scoped_split_one(parent, novel_text, cap=cap, fps=fps, model=model)
+        subs = _scoped_split_one(parent, novel_text, cap=cap, fps=fps, model=model, plan=plan)
         if not subs:
             problems.append({"code": "shot_design_rejected", "shot": str(issue.shot_id),
                              "reason": "子镜未通过容量/连续性/视觉重复判据，保留基线"})
