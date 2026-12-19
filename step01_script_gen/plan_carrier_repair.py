@@ -157,7 +157,7 @@ def classify_carrier_problems(answer: dict | None, problems: list | None) -> dic
     for p in probs:
         code = str(p.get("code") or "")
         reason = _s(p.get("reason"))
-        idx0 = _extract_fact_index(p.get("ref"))
+        idx0 = _extract_fact_index(p.get("path") or p.get("ref"))
         if idx0 is None or not (0 <= idx0 < len(facts)) or not isinstance(facts[idx0], dict):
             return {
                 "eligible": False,

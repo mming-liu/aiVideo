@@ -228,11 +228,11 @@ def test_r5d_generate_lightweight_outline_uses_carrier_repair_without_full_regen
     def _fake_compile(data, novel_text, **kwargs):
         b2_text = (data["events"][0]["beats"][1].get("voice_text") or "").strip()
         if "我愿意" not in b2_text:
-            return None, [{
-                "code": "lightweight_fact_voice_uncovered",
-                "ref": "facts[0].carrier",
-                "reason": "事实 1 的原文证据包含多句独立引文，但绑定声音遗漏「我愿意。」",
-            }], []
+            return None, [lp._rec(
+                "lightweight_fact_voice_uncovered",
+                "facts[0].carrier",
+                "事实 1 的原文证据包含多句独立引文，但绑定声音遗漏「我愿意。」",
+            )], []
         return {"required_facts": ["f1"], "shot_beats": ["b1", "b2"]}, [], []
 
     monkeypatch.setattr(lp, "preflight_problems", lambda: "")
