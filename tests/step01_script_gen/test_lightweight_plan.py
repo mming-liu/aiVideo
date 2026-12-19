@@ -186,14 +186,14 @@ def test_source_error_without_a_local_voice_fix_regenerates_outline():
 
 
 def _long_n1_case():
-    """超**单镜上限**的旁白（P1/2026-12-07：判据只看秒数，不再看 42 字策略）.
+    """超单镜且**没有合法句末切分**的旁白：验证「局部替换」链路.
 
-    18.63s > 15s——用真实超时的样本验证「局部替换」链路；此前这条是 52 字
-    （13.96s）靠 42 字硬门才被判超限，字数门取消后必须换成真的装不下的样本。
+    P1-B：只有整条装不下且无合法句末切分的 playable=False 才送修；整段只在
+    末尾有一个句号，内部都是逗号——不能靠句末切分解决，替换候选 kept 在句尾。
     """
     kept = "小船行到河心，忽然起了大风，船身剧烈摇晃。"
-    line = ("河面的水波一层一层朝两岸铺开，两个人看着远处渐渐升起的白雾，谁都没有出声。"
-            + kept + "老船夫把橹摇得更急，浪头一次比一次高。")
+    line = ("河面的水波一层一层朝两岸铺开，两个人看着远处渐渐升起的白雾，谁都没有出声，"
+            "老船夫把橹摇得更急，浪头一次比一次高，" + kept)
     source = NOVEL.replace(kept, line)
     answer = _answer()
     answer["events"][1]["beats"][1]["voice_text"] = line
@@ -212,8 +212,10 @@ def test_only_long_voice_is_replaced_in_the_single_revision():
     assert "只有这一次修订机会" in svc.prompts[1]
     rows = vr.prepare(answer, source)["rows"]
     assert [r["id"] for r in rows if r["editable"]] == ["N1"]
-    assert all(t in line and vr._check("narration", t, 11)["est_sec"] <= 11
-               for t in rows[-1]["replacements"])
+    assert all(t in line and (
+        vr._check("narration", t, 11)["est_sec"] <= 11
+        or (kept in t and vr._check("narration", t, 15)["est_sec"] <= 15))
+        for t in rows[-1]["replacements"])
     expected, _ = lw.build_plan(_answer(), source)
     for field in ("dialogue_lines", "narration_lines", "shot_beats", "main_events", "voice_units"):
         assert res["plan"][field] == expected[field]
@@ -318,9 +320,10 @@ def test_partial_progress_turns_to_third_round_regenerate_without_cache(tmp_path
 def test_invalid_local_edit_falls_back_to_a_fresh_outline(edit, tmp_path):
     """越界修订（锁定/不存在/不在候选表）：逐条丢弃；全部不可用时退回整稿重生成."""
     answer = _answer()
-    # 17.9s > 单镜上限 15s（P1/2026-12-07：按秒数判，不再靠 42 字策略）
+    # 超单镜且内部只有逗号：无合法句末切分，必须走替换事务。
     line = ("屋檐的水滴落在青石板上，走廊的影子随着灯光晃动，守门人站在雨中又等了很久，"
-            "等到最后一个行人也离开了渡口。雨水顺着屋檐连成线，落在他肩头。")
+            "等到最后一个行人也离开了渡口，雨水顺着屋檐连成线，落在他肩头，"
+            "夜色更深了，渡口的灯一盏一盏暗下去。")
     answer["events"][0]["beats"][0].update(voice_kind="narration", voice_text=line)
     source = NOVEL + line
     clean = _answer()
@@ -655,8 +658,9 @@ def _answer_e(narration, evidence=PARA_B):
     }
 
 
-JOINED = (PARA_A + "那个人昨夜已经死了，此刻正躺在后院的马车里，天气太热，再拖下去就瞒不住了，"
-          "所有人都还以为他只是出门远行，谁也没有想到会有今天。")
+JOINED = ("那个人昨夜已经死了，此刻正躺在后院的马车里，天气太热，再拖下去就瞒不住了，"
+          "所有人都还以为他只是出门远行，谁也没有想到会有今天，"
+          "连院门也不敢再迈出一步，只能守在后院门口等到天亮。")
 
 
 def test_non_verbatim_voice_gets_candidates_from_its_bound_evidence():
@@ -842,7 +846,7 @@ def _answer_w():
 
 def test_non_verbatim_voice_does_not_borrow_another_speakers_quote():
     """正文不逐字时只能从**归属同一说话人**的证据引语取候选；归属不符就不给候选."""
-    joined = (OTHER_X + "你还是等天亮再去吧，这河水夜里实在走不得，我也不敢撑船，"
+    joined = (OTHER_X.rstrip("。") + "，你还是等天亮再去吧，这河水夜里实在走不得，我也不敢撑船，"
               "天色太晚，路上又起了大雾，连灯笼都照不出三步远，明早再说吧。")
     ans = _answer_x()
     beat = ans["events"][0]["beats"][1]
@@ -1014,7 +1018,9 @@ def test_first_sentence_window_survives_pool_and_menu():
     """首句也要有候选：长发言的第一句短句必须在池与菜单里（S10 窗口起点 0）."""
     first = "东家不会轻饶你们。"
     rest = ("后面那笔账还没算清，铺子里的人手也不够用，货还压在码头上，"
-            "你们倒先想着怎么分钱了，这事要是捅到衙门里去，谁担得起。")
+            "你们倒先想着怎么分钱了，这事要是捅到衙门里去，谁担得起，"
+            "账房的门已经落锁，钥匙还在掌柜手里，谁也不能悄悄把货挪出去，"
+            "伙计们今晚都留在后院听信，谁也不许离开半步，免得再添乱子。")
     text = first + rest
     novel = "掌柜道：“" + text + "”\n"
     ans = _answer_speaker(text, "掌柜", source="掌柜道")
