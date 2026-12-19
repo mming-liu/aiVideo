@@ -289,40 +289,181 @@ def outline_structure_problems(plan) -> list:
 _VOICE_EVIDENCE_CLAUSE_SPLIT = re.compile(r"[，。；：、！？,.;:!?]+")
 _VOICE_EVIDENCE_SENTENCE_ENDS = frozenset("。！？!?…")
 _VOICE_EVIDENCE_WRAPPERS = " \t\r\n“”‘’「」『』\"'()（）"
-#: 只用结构与既有重合判据，不接作品词表：截断丢失核心由头通常表现为
-#: 缺失前缀命中主张要素，或载体从一个极短残句起头且前文还有完整分句。
+#: 只用结构与既有重合判据，不接作品词表：截断丢失核心由头/结尾通常表现为
+#: 缺失前后文命中主张要素或逻辑标记，或载体从极短残句起头/收尾且外侧还有完整分句。
 _VOICE_EVIDENCE_MIN_PREFIX = 3
 _VOICE_EVIDENCE_MIN_MID_CLAUSE_PREFIX = 2
-_VOICE_EVIDENCE_MAX_FRAGMENT_CLAUSE = 4
+_VOICE_EVIDENCE_MAX_FRAGMENT_CLAUSE = 3
+_VOICE_LOGICAL_MARKERS = (
+    "不是", "没有", "并未", "并非", "未曾", "不能", "不可", "不得",
+    "如果", "若是", "假如", "倘若", "除非", "虽然", "尽管", "但是",
+    "可是", "然而", "否则", "不", "没", "未", "非", "无", "别", "莫", "勿", "却",
+)
+
+
+def _norm_projection(text: str, norm_fn) -> tuple[str, list[int]]:
+    kept: list[str] = []
+    offsets: list[int] = []
+    for pos, ch in enumerate(text):
+        if norm_fn(ch):
+            kept.append(ch)
+            offsets.append(pos)
+    return "".join(kept), offsets
+
+
+def _discarded_drops_claim(discarded: str, claim: str, missing_claim_terms: set,
+                           retained_joined: str, *, mid_sentence: bool) -> bool:
+    """被截掉的前/后文是否带走了支撑 claim 却未被保留载体覆盖的要素或逻辑标记."""
+    if not claim:
+        return False
+    from step01_script_gen.plan_feasibility import CARRIER_TERMS
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import carrier_terms
+    if missing_claim_terms:
+        hit_terms = carrier_terms(discarded) & missing_claim_terms
+        if len(hit_terms) >= CARRIER_TERMS:
+            return True
+    for marker in _VOICE_LOGICAL_MARKERS:
+        if marker in claim and marker in discarded and marker not in retained_joined:
+            return True
+    return False
+
+
+def _evaluate_quote_truncation(carriers: list[tuple[str, int, str, str]],
+                               claim: str, quote: str) -> list[dict]:
+    """对称检查声载体相对原文证据 quote 的前段/后段截断.
+
+    carriers: `[(kind, idx, text, normalized), ...]`。
+    返回命中截断的载体条目列表：`[{"kind", "idx", "text", "side", "discarded"}]`。
+    """
+    from step01_script_gen.plan_feasibility import CARRIER_RUN, norm_carrier_text
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import carrier_terms
+
+    q_norm, offsets = _norm_projection(quote, norm_carrier_text)
+    if not q_norm:
+        return []
+    hits = [
+        (q_norm.find(normalized), len(normalized), kind, idx, text)
+        for kind, idx, text, normalized in carriers
+        if normalized in q_norm
+    ]
+    if not hits:
+        return []
+
+    retained_joined = "\n".join(text for _k, _i, text, _n in carriers)
+    expected_claim_terms = (
+        (carrier_terms(claim) & carrier_terms(quote)) if claim else set()
+    )
+    missing_claim_terms = expected_claim_terms - carrier_terms(retained_joined)
+
+    out: list[dict] = []
+    seen_hits: set[tuple[str, int, str]] = set()
+
+    first_start = min(start for start, _ln, _k, _i, _t in hits)
+    if first_start > 0:
+        raw_prefix = quote[:offsets[first_start]]
+        clauses = _VOICE_EVIDENCE_CLAUSE_SPLIT.split(raw_prefix)
+        clause_norms = [norm_carrier_text(c) for c in clauses]
+        substantive = (
+            any(len(cn) >= _VOICE_EVIDENCE_MIN_PREFIX for cn in clause_norms)
+            if len(clauses) > 1
+            else len(norm_carrier_text(raw_prefix)) >= _VOICE_EVIDENCE_MIN_MID_CLAUSE_PREFIX
+        )
+        if substantive:
+            tail = raw_prefix.rstrip(_VOICE_EVIDENCE_WRAPPERS)
+            mid_sentence = bool(tail) and tail[-1] not in _VOICE_EVIDENCE_SENTENCE_ENDS and tail[-1] not in "：:"
+            claim_missing = _discarded_drops_claim(
+                raw_prefix, claim, missing_claim_terms, retained_joined,
+                mid_sentence=mid_sentence,
+            )
+            first_hits = [h for h in hits if h[0] == first_start]
+            fragment_start = any(
+                len(norm_carrier_text(_VOICE_EVIDENCE_CLAUSE_SPLIT.split(str(t))[0]))
+                <= _VOICE_EVIDENCE_MAX_FRAGMENT_CLAUSE
+                for _s, _ln, _k, _i, t in first_hits
+            )
+            if claim_missing or (
+                mid_sentence and fragment_start
+                and any(len(cn) >= CARRIER_RUN for cn in clause_norms)
+            ):
+                for _s, _ln, kind, idx, carrier_text in first_hits:
+                    if (kind, idx, "prefix") not in seen_hits:
+                        seen_hits.add((kind, idx, "prefix"))
+                        out.append({
+                            "kind": kind, "idx": idx, "text": carrier_text,
+                            "side": "prefix", "discarded": raw_prefix,
+                        })
+
+    last_end = max(start + length for start, length, _k, _i, _t in hits)
+    if last_end < len(q_norm):
+        raw_suffix = quote[offsets[last_end - 1] + 1:]
+        clauses = _VOICE_EVIDENCE_CLAUSE_SPLIT.split(raw_suffix)
+        clause_norms = [norm_carrier_text(c) for c in clauses]
+        substantive = (
+            any(len(cn) >= _VOICE_EVIDENCE_MIN_PREFIX for cn in clause_norms)
+            if len(clauses) > 1
+            else len(norm_carrier_text(raw_suffix)) >= _VOICE_EVIDENCE_MIN_MID_CLAUSE_PREFIX
+        )
+        if substantive:
+            head = raw_suffix.lstrip(_VOICE_EVIDENCE_WRAPPERS)
+            mid_sentence = bool(head) and head[0] not in _VOICE_EVIDENCE_SENTENCE_ENDS
+            claim_missing = _discarded_drops_claim(
+                raw_suffix, claim, missing_claim_terms, retained_joined,
+                mid_sentence=mid_sentence,
+            )
+            last_hits = [h for h in hits if h[0] + h[1] == last_end]
+            fragment_end = False
+            for _s, _ln, _k, _i, t in last_hits:
+                t_clauses = [norm_carrier_text(c) for c in _VOICE_EVIDENCE_CLAUSE_SPLIT.split(str(t))]
+                t_clauses = [c for c in t_clauses if c]
+                if t_clauses and len(t_clauses[-1]) <= _VOICE_EVIDENCE_MAX_FRAGMENT_CLAUSE:
+                    fragment_end = True
+                    break
+            if claim_missing or (
+                mid_sentence and fragment_end
+                and any(len(cn) >= CARRIER_RUN for cn in clause_norms)
+            ):
+                for _s, _ln, kind, idx, carrier_text in last_hits:
+                    if (kind, idx, "suffix") not in seen_hits:
+                        seen_hits.add((kind, idx, "suffix"))
+                        out.append({
+                            "kind": kind, "idx": idx, "text": carrier_text,
+                            "side": "suffix", "discarded": raw_suffix,
+                        })
+    return out
+
+
+def voice_carrier_truncation_reason(text: str, claim: str, evidence: str) -> str:
+    """单条声音候选与一条绑定事实 `(claim, evidence)` 的完整性校验（与验收同源）."""
+    from step01_script_gen.plan_feasibility import evidence_quotes, norm_carrier_text
+    normalized = norm_carrier_text(text)
+    if not normalized or not str(evidence or "").strip():
+        return ""
+    carriers = [("candidate", 1, str(text or ""), normalized)]
+    quotes = [str(q).strip() for q in evidence_quotes(evidence) if str(q).strip()]
+    if not quotes:
+        quotes = [str(evidence).strip()]
+    for quote in quotes:
+        hits = _evaluate_quote_truncation(carriers, str(claim or ""), quote)
+        if hits:
+            return hits[0]["side"]
+    return ""
 
 
 def _voice_carrier_truncation_records(plan) -> list:
-    """声载体（台词/旁白）不得从必达事实原文证据的半句处起头、截掉关键前提."""
+    """声载体（台词/旁白）不得从必达事实原文证据的半句处截头或去尾、丢失关键前提或结论."""
     from shared.fact_metadata import split_claim_evidence
     from step01_script_gen.plan_feasibility import (
-        CARRIER_RUN,
-        CARRIER_TERMS,
         evidence_quotes,
         fact_carrier,
         iter_decl_refs,
         norm_carrier_text,
         plan_dialogue_lines,
         plan_narration_entries,
-        shares_terms,
     )
 
     dialogue = plan_dialogue_lines(plan)
     narration = plan_narration_entries(plan)
     records: list = []
-
-    def _norm_projection(text: str) -> tuple[str, list[int]]:
-        kept: list[str] = []
-        offsets: list[int] = []
-        for pos, ch in enumerate(text):
-            if norm_carrier_text(ch):
-                kept.append(ch)
-                offsets.append(pos)
-        return "".join(kept), offsets
 
     for fi, raw_fact in enumerate(plan.get("required_facts") or [], 1):
         fact = str(raw_fact or "")
@@ -351,70 +492,30 @@ def _voice_carrier_truncation_records(plan) -> list:
         if not quotes and evidence.strip():
             quotes = [evidence.strip()]
         for quote in quotes:
-            q_norm, offsets = _norm_projection(quote)
-            if not q_norm:
-                continue
-            hits = [
-                (q_norm.find(normalized), kind, idx, text)
-                for kind, idx, text, normalized in carriers
-                if normalized in q_norm
-            ]
-            if not hits:
-                continue
-            first_start = min(start for start, _kind, _idx, _text in hits)
-            if first_start <= 0:
-                continue
-            raw_prefix = quote[:offsets[first_start]]
-            clauses = _VOICE_EVIDENCE_CLAUSE_SPLIT.split(raw_prefix)
-            clause_norms = [norm_carrier_text(clause) for clause in clauses]
-            has_boundary = len(clauses) > 1
-            if has_boundary:
-                substantive = any(
-                    len(clause_norm) >= _VOICE_EVIDENCE_MIN_PREFIX
-                    for clause_norm in clause_norms
-                )
-            else:
-                substantive = (
-                    len(norm_carrier_text(raw_prefix))
-                    >= _VOICE_EVIDENCE_MIN_MID_CLAUSE_PREFIX
-                )
-            if not substantive:
-                continue
-            tail = raw_prefix.rstrip(_VOICE_EVIDENCE_WRAPPERS)
-            if (not tail or tail[-1] in _VOICE_EVIDENCE_SENTENCE_ENDS
-                    or tail[-1] in "：:"):
-                continue
-            claim_core_missing = bool(claim) and shares_terms(
-                raw_prefix, claim, CARRIER_TERMS
-            )
-            first_hits = [
-                (start, kind, idx, carrier_text)
-                for start, kind, idx, carrier_text in hits
-                if start == first_start
-            ]
-            fragment_start = any(
-                len(norm_carrier_text(_VOICE_EVIDENCE_CLAUSE_SPLIT.split(str(carrier_text))[0]))
-                <= _VOICE_EVIDENCE_MAX_FRAGMENT_CLAUSE
-                for _start, _kind, _idx, carrier_text in first_hits
-            )
-            # 仅当被截掉的开头确实触及事实主张，或台词从极短残句起头且
-            # 前文还有完整内容时拦截；合法长台词的中段完整分句替换不误报。
-            if not (
-                claim_core_missing
-                or (
-                    fragment_start
-                    and any(len(clause_norm) >= CARRIER_RUN for clause_norm in clause_norms)
-                )
-            ):
-                continue
-            prefix_show = " ".join(raw_prefix.strip().split())
-            if len(prefix_show) > 48:
-                prefix_show = prefix_show[:48] + "…"
-            for _start, kind, idx, carrier_text in first_hits:
+            for hit in _evaluate_quote_truncation(carriers, claim, quote):
+                kind, idx, carrier_text = hit["kind"], hit["idx"], hit["text"]
+                side, discarded = hit["side"], hit["discarded"]
+                disc_show = " ".join(discarded.strip().split())
+                if len(disc_show) > 48:
+                    disc_show = disc_show[:48] + "…"
                 line_show = " ".join(str(carrier_text).strip().split())
                 if len(line_show) > 28:
                     line_show = line_show[:28] + "…"
                 label = ("台词 D%d" if kind == "dialogue" else "旁白 N%d") % idx
+                if side == "prefix":
+                    reason = (
+                        "F%d 的声载体 %s 从原文证据的半句处起头，丢失了该必达事实的关键前半段"
+                        "（被截去的开头：「%s」；载体起句：「%s」）。须补全为从完整句首开始的"
+                        "连续原文，或改由能覆盖该事实的载体承载"
+                        % (fi, label, disc_show, line_show)
+                    )
+                else:
+                    reason = (
+                        "F%d 的声载体 %s 截去了原文证据的后半段，丢失了该必达事实的关键结论或后续信息"
+                        "（被截去的后文：「%s」；载体正文：「%s」）。须保留覆盖该事实的完整原文，"
+                        "或改由能覆盖该事实的载体承载"
+                        % (fi, label, disc_show, line_show)
+                    )
                 records.append({
                     "code": "carrier_fact_voice_truncated",
                     "kind": kind,
@@ -422,15 +523,10 @@ def _voice_carrier_truncation_records(plan) -> list:
                     "path": ("dialogue_lines[%d]" if kind == "dialogue"
                              else "narration_lines[%d]") % (idx - 1),
                     "required_fact_index": fi,
-                    "reason": (
-                        "F%d 的声载体 %s 从原文证据的半句处起头，丢失了该必达事实的关键前半段"
-                        "（被截去的开头：「%s」；载体起句：「%s」）。须补全为从完整句首开始的"
-                        "连续原文，或改由能覆盖该事实的载体承载"
-                        % (fi, label, prefix_show, line_show)
-                    ),
+                    "reason": reason,
                     "basis": (
-                        "必达事实的声载体完整性：台词/旁白须保留原文证据的完整句首与关键前提，"
-                        "不得截去承载事实所需的开头信息"
+                        "必达事实的声载体完整性：台词/旁白须保留原文证据的完整前提与关键结论，"
+                        "不得截去承载事实所需的开头或结尾信息"
                     ),
                 })
     return records

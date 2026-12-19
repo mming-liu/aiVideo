@@ -139,6 +139,42 @@ def _fact_evidence_texts(row) -> list[str]:
     return [str(e).strip() for e in (row.get("evidence") or []) if str(e).strip()]
 
 
+def _passes_fact_carrier_check(text: str, row) -> bool:
+    """候选是否通过与验收同源的事实声载体完整性校验（防截头/去尾丢核心事实）."""
+    if not row.get("claims"):
+        return True
+    from step01_script_gen.orchestrator.outline_structure import (
+        voice_carrier_truncation_reason,
+    )
+    bindings = row.get("fact_bindings")
+    if isinstance(bindings, list) and bindings:
+        for binding in bindings:
+            if not isinstance(binding, dict):
+                continue
+            claim = str(binding.get("claim") or "")
+            for ev in (binding.get("evidence") or []):
+                ev_str = str(ev or "").strip()
+                if ev_str and voice_carrier_truncation_reason(text, claim, ev_str):
+                    return False
+        return True
+    claim_joined = "；".join(str(c) for c in (row.get("claims") or []) if c)
+    for ev in (row.get("evidence") or []):
+        ev_str = str(ev or "").strip()
+        if ev_str and voice_carrier_truncation_reason(text, claim_joined, ev_str):
+            return False
+    return True
+
+
+def _all_evidence_within_single_shot(row) -> bool:
+    """本条声音绑定的全部必达事实证据是否本身都能在单镜上限内播完."""
+    evs = _fact_evidence_texts(row)
+    if not evs:
+        return False
+    cap = single_shot_sec()
+    kind = str(row.get("kind") or "dialogue")
+    return all(_check(kind, ev, cap)["est_sec"] <= cap for ev in evs)
+
+
 def _covers_fact_evidence(text: str, row) -> bool:
     """候选是否逐字覆盖本条声音绑定的**全部**必达事实证据.
 
@@ -525,7 +561,7 @@ def _sources(row, novel, characters):
 
 
 def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, cap, evidence_texts,
-                    require_full_evidence_over=None):
+                    require_full_evidence_over=None, closed_grace_over=None):
     raw = paragraph[start:end]
     lead = len(raw) - len(raw.lstrip())
     trail = len(raw) - len(raw.rstrip())
@@ -550,12 +586,28 @@ def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, 
     check = _check(row["kind"], text, cap)
     if check["est_sec"] > cap:
         return None
-    if (require_full_evidence_over is not None
-            and check["est_sec"] > float(require_full_evidence_over) + 1e-9
-            and not _covers_fact_evidence(text, row)):
-        # replace-only 的扩展宽限只给完整覆盖必达事实证据的候选；普通候选仍守 11s 上限。
+    closed = _closed_at(paragraph, end)
+    if (closed_grace_over is not None
+            and check["est_sec"] > float(closed_grace_over) + 1e-9
+            and not closed):
         return None
-    fact_complete = _covers_fact_evidence(text, row)
+    if row.get("claims") and (row.get("fact_bindings") or row.get("evidence")):
+        if not _passes_fact_carrier_check(text, row):
+            return None
+    full_ev = _covers_fact_evidence(text, row)
+    in_or_covers_ev = any(text in ev or ev in text for ev in evidence_texts)
+    fact_complete = full_ev or (
+        bool(row.get("claims"))
+        and in_or_covers_ev
+        and not _all_evidence_within_single_shot(row)
+        and _passes_fact_carrier_check(text, row)
+    )
+    if (require_full_evidence_over is not None
+            and check["est_sec"] > float(require_full_evidence_over) + 1e-9):
+        if _all_evidence_within_single_shot(row) and not full_ev:
+            return None
+        if not fact_complete:
+            return None
     return {"text": text, "line": line_no, "start": start, "end": end, "quote": quote,
             "origin": origin, "anchor": anchor,
             "claim_aligned": any(text in ev for ev in evidence_texts),
@@ -563,7 +615,7 @@ def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, 
             "fact_exact": _is_exact_fact_evidence(text, row),
             "han": _han(text), "sec": round(_estimate_duration(text), 2),
             "single_sec": round(float(check["est_sec"]), 2),
-            "closed": _closed_at(paragraph, end),
+            "closed": closed,
             "sentence_start": _sentence_start_at(paragraph, start)}
 
 
@@ -581,7 +633,8 @@ def _trimmed_end(paragraph, start, end):
     return out
 
 
-def _candidate_records(row, novel, characters=None, cap=None, *, require_full_evidence_over=None):
+def _candidate_records(row, novel, characters=None, cap=None, *,
+                       require_full_evidence_over=None, closed_grace_over=None):
     """All legal replacement records for one voice (source identity preserved)."""
     cap = single_shot_sec() if cap is None else cap
     characters = ([row.get("speaker")] if characters is None and row.get("speaker")
@@ -598,7 +651,8 @@ def _candidate_records(row, novel, characters=None, cap=None, *, require_full_ev
                 continue
             cand = _make_candidate(lines[line_no], line_no, s, e, row, quote, origin,
                                    anchor, cap, evidence_texts,
-                                   require_full_evidence_over=require_full_evidence_over)
+                                   require_full_evidence_over=require_full_evidence_over,
+                                   closed_grace_over=closed_grace_over)
             if cand is not None:
                 seen.add(key)
                 out.append(cand)
@@ -639,11 +693,30 @@ def _dedupe_text(records):
     return out
 
 
-def _option_records(row, novel, cap, characters=None, *, require_full_evidence_over=None):
+_UNCLOSED_CONDITIONAL_MARKERS = (
+    "如果", "若是", "假如", "倘若", "虽然", "尽管", "因为", "由于",
+    "只要", "除非", "一旦", "可是若", "但是若",
+)
+
+
+def _is_incomplete_conditional_cut(c: dict) -> bool:
+    """无事实绑定且未句末收尾的半句，若含条件/让步/因果引导词则属残缺表达."""
+    if c.get("closed"):
+        return False
+    t = str(c.get("text") or "")
+    return any(m in t for m in _UNCLOSED_CONDITIONAL_MARKERS)
+
+
+def _option_records(row, novel, cap, characters=None, *,
+                    require_full_evidence_over=None, closed_grace_over=None,
+                    drop_incomplete_conditionals=False):
     records, notes = _candidate_records(
         row, novel, characters, cap,
         require_full_evidence_over=require_full_evidence_over,
+        closed_grace_over=closed_grace_over,
     )
+    if drop_incomplete_conditionals and any(c["closed"] for c in records):
+        records = [c for c in records if not _is_incomplete_conditional_cut(c)]
     ranked = _rank_records(records)
     return ranked, _dedupe_text(records), notes
 
@@ -690,6 +763,16 @@ def _menu_records(row, ranked, pool, *, trim=False):
                 continue
             _add(rec)
             used += 1
+        if used < EVIDENCE_SLOTS:
+            for rec in sorted(aligned, key=lambda c: (
+                    0 if c.get("fact_exact") else (1 if c.get("fact_complete") else 2),
+                    not c["closed"], -c["han"], c["line"], c["start"])):
+                if used >= EVIDENCE_SLOTS:
+                    break
+                if rec["text"] in [x["text"] for x in picks]:
+                    continue
+                _add(rec)
+                used += 1
     if trim and pool:
         # Budget witness only when the chapter is over budget: a replace-scope menu must not
         # push a shortest fragment to the front and invite content loss (S11 ch1 observed).
@@ -724,9 +807,8 @@ def _best_case(rows, ctx_trim, *, full=True):
 
 
 def _fits_budget(best, goal, ceiling):
-    # 目标只影响"是否值得修"，**不能**把软目标当硬门；合法解只看时长硬门
-    # （Phase 2：条数/汉字已降为 Prompt 软建议，不再参与可行性判定）。
-    return best["seconds"] <= min(float(goal), float(ceiling)) + 0.01
+    # 硬门只看时长硬上限 `ceiling`；软目标 `goal`/`target_sec()` 不得参与可行性判定或硬拒收。
+    return best["seconds"] <= float(ceiling) + 0.01
 
 
 def _blocked_reason(row):
@@ -755,26 +837,71 @@ def prepare(answer, novel, ids=None, *, budget_max: float | None = None):
     if not trim and not bad:
         return None
     cap = single_shot_sec() if trim else min(REPLACEMENT_SEC, single_shot_sec())
-    for r in rows:
-        r["editable"] = trim or r in bad
-        if r["editable"]:
-            # 整章未超总预算、仅个别声音不可表示时：默认仍用 11s 保守替换上限；
-            # 但带必达事实证据的行允许搜索到单镜真实上限，候选侧再严格限定
-            # “超过 11s 必须完整覆盖全部证据”，避免为凑短截断事实。
-            row_cap, evidence_grace = cap, None
-            if not trim and single_shot_sec() > REPLACEMENT_SEC and _fact_evidence_texts(r):
-                row_cap, evidence_grace = single_shot_sec(), REPLACEMENT_SEC
+
+    def _populate_row(r):
+        row_cap, evidence_grace, closed_grace = cap, None, None
+        drop_cond = False
+        if not trim and single_shot_sec() > REPLACEMENT_SEC and _fact_evidence_texts(r):
+            row_cap, evidence_grace = single_shot_sec(), REPLACEMENT_SEC
+        elif not trim and not r.get("claims"):
+            drop_cond = True
+        ranked, pool, notes = _option_records(
+            r, novel, row_cap, characters,
+            require_full_evidence_over=evidence_grace,
+            closed_grace_over=closed_grace,
+            drop_incomplete_conditionals=drop_cond,
+        )
+        if (not trim and not r.get("claims") and single_shot_sec() > REPLACEMENT_SEC
+                and not any(c["closed"] for c in pool)
+                and (not pool or any(_is_incomplete_conditional_cut(c) for c in pool))):
+            # 11s 内没有任何完整句末收尾候选时，放宽到单镜真实上限搜索完整句，
+            # 避免无事实绑定的长对白只剩「保留条件、丢失结论」的半句碎片。
             ranked, pool, notes = _option_records(
-                r, novel, row_cap, characters,
-                require_full_evidence_over=evidence_grace,
+                r, novel, single_shot_sec(), characters,
+                closed_grace_over=REPLACEMENT_SEC,
+                drop_incomplete_conditionals=True,
             )
-            r["_ranked"], r["_pool"] = ranked, pool
-            r["_candidate_notes"] = notes
-            r["_all_options"] = [c["text"] for c in pool]
-            r["replacements"] = _menu_records(r, ranked, pool, trim=trim)
-            r["deletable"] = trim and not r["claims"]
-    goal = (ceiling if (over_time and budget_max is not None and ceiling > float(default_ceiling))
-            else (min(target_sec(), ceiling) if over_time else seconds))
+        r["_ranked"], r["_pool"] = ranked, pool
+        r["_candidate_notes"] = notes
+        r["_all_options"] = [c["text"] for c in pool]
+        r["replacements"] = _menu_records(r, ranked, pool, trim=trim)
+        r["deletable"] = r["editable"] and trim and not r["claims"]
+
+    def _clear_row(r):
+        r["editable"] = False
+        r["deletable"] = False
+        for k in ("_ranked", "_pool", "_candidate_notes", "_all_options",
+                  "replacements"):
+            r.pop(k, None)
+
+    for r in rows:
+        r["editable"] = r in bad
+        r["deletable"] = r["editable"] and trim and not r["claims"]
+        if r["editable"]:
+            _populate_row(r)
+
+    if trim and not _fits_budget(_best_case(rows, trim, full=True), ceiling, ceiling):
+        candidates_extra = [r for r in rows if not r["editable"]]
+        savings: dict[int, float] = {}
+        for r in candidates_extra:
+            r["editable"] = True
+            _populate_row(r)
+            pool = r.get("_pool") or []
+            min_sec = min(c["sec"] for c in pool) if pool else r["sec"]
+            savings[id(r)] = (r["sec"] if r["deletable"]
+                              else max(0.0, r["sec"] - min_sec))
+            _clear_row(r)
+        candidates_extra.sort(
+            key=lambda r: (bool(r["claims"]), -savings[id(r)], -r["sec"], r["id"])
+        )
+        for r in candidates_extra:
+            r["editable"] = True
+            _populate_row(r)
+            if _fits_budget(_best_case(rows, trim, full=True), ceiling, ceiling):
+                break
+
+    goal = ceiling if over_time else seconds
+    soft_target = min(target_sec(), ceiling)
     blocked = []
     for r in bad:
         if r["replacements"] or (trim and r["deletable"]):
@@ -782,20 +909,21 @@ def prepare(answer, novel, ids=None, *, budget_max: float | None = None):
         blocked.append({"id": r["id"], "reason": _blocked_reason(r)})
     best = _best_case(rows, trim)
     if trim and not blocked:
-        if not _fits_budget(best, goal, ceiling):
+        if not _fits_budget(best, ceiling, ceiling):
             blocked.append({"id": "*", "reason": "删光可删声音并全部换最短候选后仍超限："
                             "%d 条 / %d 字 / %.2fs" % (best["lines"], best["han"], best["seconds"])})
-        elif not _fits_budget(_best_case(rows, trim, full=False), goal, ceiling):
+        elif not _fits_budget(_best_case(rows, trim, full=False), ceiling, ceiling):
             # The pool has a solution but the compressed menu does not: the menu must keep the
             # budget witness for every row (S10: "菜单压缩后必须再次验证").
             for r in rows:
                 if r.get("editable") and r.get("_pool"):
                     r["replacements"] = _menu_records(r, r["_ranked"], r["_pool"], trim=True)
-            if not _fits_budget(_best_case(rows, trim, full=False), goal, ceiling):
+            if not _fits_budget(_best_case(rows, trim, full=False), ceiling, ceiling):
                 blocked.append({"id": "*", "reason": "菜单无法同时保留预算解与身份约束："
                                 "池内可行但展示菜单无解"})
     return {"scope": "trim" if trim else "replace", "seconds": seconds, "goal": goal,
-            "ceiling": ceiling, "rows": rows, "ids": {(r["event"], r["beat"]): r["id"] for r in rows},
+            "soft_target": soft_target, "ceiling": ceiling, "rows": rows,
+            "ids": {(r["event"], r["beat"]): r["id"] for r in rows},
             "best_case": best, "blocked": blocked}
 
 def _row_view(r):
@@ -899,13 +1027,11 @@ def apply(answer, ctx, response):
             continue
         seen.add(uid)
         r = by_id[uid]
-        if not r["editable"]:
-            rejected.append(f"{uid} 已锁定")
-            continue
-        # E4：把「不可删」与「替换词不在候选里」拆成两类原因——重试轮拿到的反馈
-        # 必须可执行（第 2 章 D12 连错两次的成因）。禁止用空串删除时点名 deletable=false。
         if not text and not r["deletable"]:
             rejected.append(f"{uid} 不可删除（deletable=false）")
+            continue
+        if not r["editable"]:
+            rejected.append(f"{uid} 已锁定")
             continue
         if text and text not in r["replacements"]:
             rejected.append(f"{uid} 替换文本不在 replacements 候选列表内")

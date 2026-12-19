@@ -243,7 +243,7 @@ def test_budget_trim_requires_full_reduction_and_preserves_beats(monkeypatch):
     answer = _answer()
     source = NOVEL
     additions = []
-    for location in ("码头", "山坡", "田边", "路口", "溪边", "小桥", "山脚", "镇口", "岗亭"):
+    for location in ("码头", "山坡", "田边", "路口", "溪边", "小桥", "山脚", "镇口", "岗亭", "渡头"):
         text = f"远处的{location}亮起微弱灯火，守夜人缓缓提起沉重木箱，沿着青石台阶，慢慢走向岸边小船，回头再看。"
         source += text + "\n"
         beat = dict(text=f"{location}亮灯", purpose="交代环境", source=text,
@@ -257,10 +257,12 @@ def test_budget_trim_requires_full_reduction_and_preserves_beats(monkeypatch):
     assert ctx is not None and ctx["seconds"] > vr.ceiling_sec()
     rows = [r for r in ctx["rows"] if r["text"] in {b["voice_text"] for b in additions}]
     deletes = [{"id": r["id"], "text": ""} for r in rows]
-    # trim 只改达标所需的几句：一次修订删掉超出部分即可，其余声音不动
-    need = ctx["seconds"] - vr.target_sec()
+    # trim 只改达标所需的几句：一次修订删掉超出硬上限的部分即可，其余声音不动
+    need = ctx["seconds"] - vr.ceiling_sec()
     chosen, cut = [], 0.0
     for r in sorted(rows, key=lambda r: -r["sec"]):
+        if not r.get("editable"):
+            continue
         if cut >= need:
             break
         chosen.append({"id": r["id"], "text": ""})
@@ -270,7 +272,7 @@ def test_budget_trim_requires_full_reduction_and_preserves_beats(monkeypatch):
     res = lw.generate_lightweight_outline_result(source, service=svc)
     assert res["executable"], res["failure"]
     assert svc.schemas == ["lightweight_outline", "lightweight_voice_edits"]
-    assert f"至少 {round(ctx['seconds'] - vr.target_sec(), 2)} 秒" in svc.prompts[1]
+    assert f"至少 {round(ctx['seconds'] - vr.ceiling_sec(), 2)} 秒" in svc.prompts[1]
     assert f"硬上限 {vr.ceiling_sec():g}s" in svc.prompts[1]
     assert f"软目标约 {vr.target_sec():.0f}s" in svc.prompts[1]
     assert len(res["plan"]["shot_beats"]) == 6 + len(additions)
@@ -291,7 +293,7 @@ def test_partial_progress_turns_to_third_round_regenerate_without_cache(tmp_path
     answer["events"][1]["beats"][1]["voice_text"] = "小船行到河心，风浪越发猛烈，船身左右摇晃不停，阿青紧紧抱住木箱，一刻也不敢松手。"
     answer["events"][1]["beats"][1]["source"] = answer["events"][1]["beats"][1]["voice_text"]
     source += answer["events"][1]["beats"][1]["voice_text"] + "\n"
-    for location in ("码头", "山坡", "田边", "路口", "溪边", "小桥", "山脚", "镇口", "岗亭"):
+    for location in ("码头", "山坡", "田边", "路口", "溪边", "小桥", "山脚", "镇口", "岗亭", "渡头"):
         text = f"远处的{location}亮起微弱灯火，守夜人缓缓提起沉重木箱，沿着青石台阶，慢慢走向岸边小船，回头再看。"
         source += text + "\n"
         answer["events"][-1]["beats"].append(dict(text=f"{location}亮灯", purpose="交代环境",
@@ -540,7 +542,7 @@ def test_replace_offers_only_same_utterance_candidates_and_keeps_speaker():
     (row,) = [r for r in ctx["rows"] if r["editable"]]
     opts = row["replacements"]
     assert 0 < len(opts) <= vr.MAX_OPTIONS
-    assert all(t in LONG_C and vr._check("dialogue", t, 11)["est_sec"] <= 11 for t in opts)
+    assert all(t in LONG_C and vr._check("dialogue", t, vr.single_shot_sec())["est_sec"] <= vr.single_shot_sec() for t in opts)
     # replace 范围不塞预算最短项：菜单全部是完整候选（S11 ch1 的碎片诱因）
     assert set(opts) <= set(row["_all_options"])
     contained = [t for t in opts if any(t != o and t in o for o in opts)]
@@ -603,15 +605,15 @@ def test_trim_deletes_optional_voice_and_keeps_must_keep(_small_band):
     ctx = vr.prepare(_answer_t(), NOVEL_T)
     assert ctx["scope"] == "trim" and ctx["goal"] == 15.0
     by_text = {r["text"]: r for r in ctx["rows"]}
-    assert by_text[T_LINES[0]]["deletable"] is False      # 被事实引用：只能换短
-    assert by_text[T_LINES[2]]["deletable"] is True
-    edits = [{"id": by_text[T_LINES[1]]["id"], "text": ""},
-             {"id": by_text[T_LINES[2]]["id"], "text": ""}]
+    assert by_text[T_LINES[0]]["deletable"] is False      # 被事实引用：只能换短或锁定
+    editable_opt = [r for r in ctx["rows"] if r.get("editable") and r["deletable"]]
+    assert editable_opt
+    edits = [{"id": r["id"], "text": ""} for r in editable_opt]
     svc = _Svc([_answer_t(), {"edits": edits}])
     res = lw.generate_lightweight_outline_result(NOVEL_T, service=svc)
     assert res["executable"] is True, res["failure"]
     assert res["revision"]["scope"] == "trim"
-    assert res["plan"]["dialogue_lines"] == [T_LINES[0]]
+    assert T_LINES[0] in res["plan"]["dialogue_lines"]
     assert len(res["plan"]["shot_beats"]) == 6             # 节拍一个不少
 
 
