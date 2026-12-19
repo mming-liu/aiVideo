@@ -19,7 +19,7 @@ import re
 
 
 from .state import (
-    _get_logger
+    warn_validation_once,
 )
 from .common import (
     EMPTY_SCENE_SUBJECTS,
@@ -117,7 +117,7 @@ def _check_prop_consistency(shots: list[dict]) -> dict:
 
     if issues:
         for issue in issues:
-            _get_logger().warn(f"道具连贯性: {issue}")
+            warn_validation_once("_check_prop_consistency", f"道具连贯性: {issue}")
 
     return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}
 # 非战斗镜头武器词检查（08-15 hook 帧被塞匕首）：拦截 step01 把武器写进非战斗
@@ -359,7 +359,7 @@ def _check_object_separability(shots: list[dict]) -> dict:
             f"改为摔/取/递单帧动作或结果状态特写（物体可分性规则35）。"
         )
     for w in warnings:
-        _get_logger().warn(f"物体可分性: {w}")
+        warn_validation_once("_check_object_separability", f"物体可分性: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 def _check_hand_lock(shots: list[dict]) -> dict:
     """v6.24 新增：双人递物/交易手部锁定检查（seedance 铁律8 / 规则38）.
@@ -379,7 +379,7 @@ def _check_hand_lock(shots: list[dict]) -> dict:
             f"双方手部饰品严格区分（双人递物手部锁定规则38）。"
         )
     for w in warnings:
-        _get_logger().warn(f"手部锁定: {w}")
+        warn_validation_once("_check_hand_lock", f"手部锁定: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 # 道具方位词（画面方位 + 手部 + 位置落点）
 _KF_VALIDATION_PROP_POS = (
@@ -452,7 +452,7 @@ def _check_prop_spatial_anchor(shots: list[dict], hook: dict = None,
                 f"否则模型自由摆放重叠（规则50/22.9）。"
             )
     for w in warnings:
-        _get_logger().warn(f"道具空间方位: {w}")
+        warn_validation_once("_check_prop_spatial_anchor", f"道具空间方位: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 # 建立致命伤的触发词（某镜出现这些 = 本镜刚发生致命伤，开启持续校验）
 _WOUND_START_VERBS = (
@@ -520,5 +520,5 @@ def _check_fatal_wound_continuity(shots: list[dict]) -> dict:
                 f"（如'心口处白袍暗红洇痕'），不能完全消失（规则8）。"
             )
     for w in warnings:
-        _get_logger().warn(f"致命伤持续: {w}")
+        warn_validation_once("_check_fatal_wound_continuity", f"致命伤持续: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}

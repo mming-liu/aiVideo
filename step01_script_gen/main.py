@@ -193,6 +193,9 @@ def main() -> int:
     从**经提交验证的稿件**读它，不在下游另传开关改稿。非法模式在启动期就退出（码 2），
     不走到生成侧才发现。
     """
+    from step01_script_gen.validation_parts.state import reset_validation_warn_dedup
+    reset_validation_warn_dedup()
+
     from step01_script_gen.outline import presentation_mode
     from step01_script_gen.lightweight_plan import plan_mode_setting
 

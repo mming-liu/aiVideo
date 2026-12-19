@@ -29,7 +29,7 @@ from shared.kf_time import (
 
 
 from .state import (
-    _get_logger
+    warn_validation_once,
 )
 from .common import (
     _extract_state_markers,
@@ -48,7 +48,7 @@ def _check_motion_consistency(shots: list[dict]) -> None:
         if not isinstance(shot, dict):
             continue
         for w in motion_warnings(shot):
-            _get_logger().warn(
+            warn_validation_once("_check_motion_consistency",
                 "镜头%s: [%s] %s" % (shot.get("index"), w["code"], w["message"]))
 def _is_over_shoulder_run(run_shots: list[dict]) -> bool:
     """过肩对白组判定（P2-2）：连续同景别豁免.
@@ -257,7 +257,7 @@ def _check_ff_motion_timeline(shots: list[dict], hook: dict = None) -> dict:
 
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"首帧时序: {warn}")
+            warn_validation_once("_check_ff_motion_timeline", f"首帧时序: {warn}")
 
     return {"pass": True, "issues": issues, "warnings": warnings}
 def _check_ff_multi_action(shots: list[dict], hook: dict = None,
@@ -314,7 +314,7 @@ def _check_ff_multi_action(shots: list[dict], hook: dict = None,
 
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"首帧多动作: {warn}")
+            warn_validation_once("_check_ff_multi_action", f"首帧多动作: {warn}")
 
     return {"pass": True, "issues": issues, "warnings": warnings}
 # 关键帧简略检查：姿态词（角色画成什么样）/ 位置词（角色在哪）
@@ -419,7 +419,7 @@ def _check_keyframes_quality(shots: list[dict], hook: dict = None,
             f"应写明「面向/朝向目标」，否则图片模型把刺客画成背对目标或正对镜头。"
         )
     for w in warnings:
-        _get_logger().warn(f"keyframes质量: {w}")
+        warn_validation_once("_check_keyframes_quality", f"keyframes质量: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 # 通用化（v6.62）：从原"角色A/角色B"硬编码改为按姿态类别聚合——任何角色名只要
 # 出现在 _extract_state_markers 的 poses dict 中即可被下列规则命中。键名只是语义标签。
@@ -682,7 +682,7 @@ def _check_kf_temporal_consistency(shots: list[dict], hook: dict = None) -> dict
         # 在场判据已在循环开头执行（见上）：这里不再重复调用。
 
     for w in warnings:
-        _get_logger().warn(f"kf时序一致性: {w}")
+        warn_validation_once("_check_kf_temporal_consistency", f"kf时序一致性: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings,
             "presence_insufficient": insufficient}
 def _parse_motion_time_segments(motion_desc: str, total_sec: float) -> list[tuple[float, float]]:
@@ -868,11 +868,11 @@ def _check_kf_time_window_alignment(shots: list[dict], hook: dict = None) -> dic
                     break
 
     for w in warnings:
-        _get_logger().warn(f"kf时间窗对齐: {w}")
+        warn_validation_once("_check_kf_time_window_alignment", f"kf时间窗对齐: {w}")
     # 检测 1（缺段）走**非阻塞诊断**通道：判据与 `kf_segment_missing` 同源，
     # 这里只留逐镜可读的日志行——不进风险数，也不进 per-shot 修复告警。
     for w in coverage_warnings:
-        _get_logger().warn(f"kf缺段(诊断；阻塞由 kf_segment_missing 单独上报): {w}")
+        warn_validation_once("_check_kf_time_window_alignment", f"kf缺段(诊断；阻塞由 kf_segment_missing 单独上报): {w}")
     return {"pass": True, "issues": issues, "warnings": warnings,
             "coverage_warnings": coverage_warnings}
 def _check_temporal_plan(shots: list[dict], hook: dict = None) -> dict:
@@ -1123,7 +1123,7 @@ def _check_kf_stage_consistency(shots: list[dict], hook: dict = None) -> dict:
                         f"镜头{label} kf t_sec={t:.2f} > duration_sec={dur:.2f}（越界）"
                     )
     for w in warnings:
-        _get_logger().warn(f"kf stage 一致性: {w}")
+        warn_validation_once("_check_kf_stage_consistency", f"kf stage 一致性: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 # ============================================================================
 # v6.27 新增：角色状态锁定校验（角色状态锁定表吸收——根治「坐站跳变」）
@@ -1186,7 +1186,7 @@ def _check_pose_continuity(shots: list[dict]) -> dict:
                 f"建议补状态转换动作或过渡镜头（角色状态锁定表）。"
             )
     for w in warnings:
-        _get_logger().warn(f"角色状态锁定: {w}")
+        warn_validation_once("_check_pose_continuity", f"角色状态锁定: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 def _check_over_shoulder_lock(shots: list[dict], hook: dict = None) -> dict:
     """v6.28 新增：双人对话过肩锁定检查（视频1「对话视角一致性」吸收，规则22.8）.
@@ -1226,7 +1226,7 @@ def _check_over_shoulder_lock(shots: list[dict], hook: dict = None) -> dict:
                 f"——双人对话被拍者视线应落向对方而非镜头（规则22.8）。"
             )
     for w in warnings:
-        _get_logger().warn(f"对话过肩: {w}")
+        warn_validation_once("_check_over_shoulder_lock", f"对话过肩: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 def _common_present_characters(curr: dict, nxt: dict) -> list[str]:
     """提取相邻两镜共同出现的角色（角色锚点 [名:特征] 或 main_subject）."""

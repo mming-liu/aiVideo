@@ -31,7 +31,8 @@ from shared.kf_time import (
 
 
 from .state import (
-    _get_logger
+    _get_logger,
+    warn_validation_once,
 )
 from .common import (
     EMPTY_SCENE_SUBJECTS,
@@ -175,20 +176,20 @@ def _validate_script(script: dict) -> None:
                 density_hint = f"——v6.34 节奏密度参考：60s 短视频最佳 15-22 镜，当前 {actual_count} 镜偏多，建议合并同场景连续动作镜头"
             elif actual_count < 12:
                 density_hint = f"——v6.34 节奏密度参考：60s 短视频最佳 15-22 镜，当前 {actual_count} 镜偏少，建议拆分多动作镜头"
-            _get_logger().warn(f"镜头数 {actual_count} 超出 sanity 范围 [{SHOT_COUNT_MIN}, {SHOT_COUNT_MAX}]（仅提示，不阻断）{density_hint}")
+            warn_validation_once("_validate_script", f"镜头数 {actual_count} 超出 sanity 范围 [{SHOT_COUNT_MIN}, {SHOT_COUNT_MAX}]（仅提示，不阻断）{density_hint}")
     if reported_count is None:
         # v6.34（08-15）：缺失静默补齐——旧 WARN 无行动价值，4 轮日志纯噪音
         script["shot_count"] = actual_count
     elif not isinstance(reported_count, int):
-        _get_logger().warn(f"shot_count={reported_count} 非整数，已忽略")
+        warn_validation_once("_validate_script", f"shot_count={reported_count} 非整数，已忽略")
     elif reported_count != actual_count:
-        _get_logger().warn(f"声明 shot_count={reported_count} 但实际镜头数为 {actual_count}，已自动修正")
+        warn_validation_once("_validate_script", f"声明 shot_count={reported_count} 但实际镜头数为 {actual_count}，已自动修正")
         script["shot_count"] = actual_count
 
     # --- 全局渲染参数校验 ---
     for field in ("resolution", "ratio", "fps", "render_style"):
         if field not in script:
-            _get_logger().warn(f"JSON 缺少全局渲染参数 {field}")
+            warn_validation_once("_validate_script", f"JSON 缺少全局渲染参数 {field}")
 
     # 验证每个 shot 必有字段
     required = {"index", "narration_segment", "subtitle", "prompt"}
@@ -210,13 +211,13 @@ def _validate_script(script: dict) -> None:
     if empty_prompt == len(shots):
         raise ValueError("全部镜头 prompt 为空：脚本不可用，拒绝落盘")
     if empty_prompt:
-        _get_logger().warn(f"{empty_prompt}/{len(shots)} 个镜头 prompt 为空")
+        warn_validation_once("_validate_script", f"{empty_prompt}/{len(shots)} 个镜头 prompt 为空")
 
     # v5.0: 校验新增必填字段（仅 WARN 不阻断）
     for i, shot in enumerate(shots, 1):
         for field in _REQUIRED_NEW_FIELDS:
             if field not in shot or not shot.get(field):
-                _get_logger().warn(f"镜头{i}: 缺少字段 {field}")
+                warn_validation_once("_validate_script", f"镜头{i}: 缺少字段 {field}")
 
     # 验证 narration == 所有 subtitle 拼接
     combined = "".join(s.get("subtitle", "") for s in shots)
@@ -224,7 +225,7 @@ def _validate_script(script: dict) -> None:
     # v6.34（08-15）：顶层 narration 已不在输出 schema，恒报假警——
     # 仅当 LLM 仍输出该字段时才比对
     if expected_narration is not None and combined != expected_narration:
-        _get_logger().warn(f"narration 与 subtitle 拼接不一致")
+        warn_validation_once("_validate_script", f"narration 与 subtitle 拼接不一致")
 
     # 验证每个 shot 的 subtitle == narration_segment
     # v6.2: 改为 auto-fix 而非崩溃——LLM 不总严格遵守此规则
@@ -235,13 +236,13 @@ def _validate_script(script: dict) -> None:
             # 优先取 narration_segment（来自原文摘取，通常更准确）
             if narr and not sub:
                 shot["subtitle"] = narr
-                _get_logger().warn(f"镜头{i}: subtitle 为空，已用 narration_segment 填充")
+                warn_validation_once("_validate_script", f"镜头{i}: subtitle 为空，已用 narration_segment 填充")
             elif sub and not narr:
                 shot["narration_segment"] = sub
-                _get_logger().warn(f"镜头{i}: narration_segment 为空，已用 subtitle 填充")
+                warn_validation_once("_validate_script", f"镜头{i}: narration_segment 为空，已用 subtitle 填充")
             else:
                 # 两者都有但不一致：以 narration_segment 为准
-                _get_logger().warn(f"镜头{i}: subtitle 与 narration_segment 不一致，以 narration_segment 为准")
+                warn_validation_once("_validate_script", f"镜头{i}: subtitle 与 narration_segment 不一致，以 narration_segment 为准")
                 _get_logger().info(f"       subtitle: {sub[:40]}...")
                 _get_logger().info(f"       narration: {narr[:40]}...")
                 shot["subtitle"] = narr
@@ -266,7 +267,7 @@ def _validate_script(script: dict) -> None:
         ])
 
         if seg and sub and seg != sub:
-            _get_logger().warn(f"镜头{i}: subtitle 与 narration_segment 不一致")
+            warn_validation_once("_validate_script", f"镜头{i}: subtitle 与 narration_segment 不一致")
             _get_logger().info(f"       subtitle={sub}")
             _get_logger().info(f"       narration_segment={seg}")
 
@@ -276,7 +277,7 @@ def _validate_script(script: dict) -> None:
     # v5.0: scene_compliance 合规校验（宽松模式，仅 WARN）
     compliance_result = scene_compliance.validate_script(script, strict_mode=False)
     if not compliance_result["pass"]:
-        _get_logger().warn(f"合规校验: {compliance_result['summary']['fail_count']} 个镜头未通过")
+        warn_validation_once("_validate_script", f"合规校验: {compliance_result['summary']['fail_count']} 个镜头未通过")
         for report in compliance_result["shot_reports"]:
             if not report["pass"]:
                 for ck, cv in report["checks"].items():
@@ -295,7 +296,7 @@ def _validate_script(script: dict) -> None:
     # v6.3: 分镜提示词检查表（8项核心检查）
     checklist_result = _run_prompt_checklist(script)
     if not checklist_result["pass"]:
-        _get_logger().warn(f"分镜提示词检查表: {len([r for r in checklist_result['results'].values() if not r.get('pass', True)])} 项未通过")
+        warn_validation_once("_validate_script", f"分镜提示词检查表: {len([r for r in checklist_result['results'].values() if not r.get('pass', True)])} 项未通过")
 
     # v6.7: 内容问题汇总——把「幻觉/语义风险/连续空镜」等真实内容缺陷从几十条
     # WARN 中单独高亮，便于在批量生成后一眼定位需人工审核的镜头。
@@ -376,7 +377,7 @@ def _check_grounding_and_warn(script: dict) -> None:
             ungrounded.append(("hook", hook["narration_segment"].strip()[:30]))
 
     if ungrounded:
-        _get_logger().warn(f"原文锚点校验: 以下镜头的 narration 在原文中未找到对应内容:")
+        warn_validation_once("_check_grounding_and_warn", f"原文锚点校验: 以下镜头的 narration 在原文中未找到对应内容:")
         for idx, text in ungrounded:
             _get_logger().info(f"  镜头{idx}: \"{text}...\"")
         _get_logger().info(f"  → 请确保所有 narration 直接引用自小说原文")
@@ -430,7 +431,7 @@ def _check_character_consistency(script: dict) -> dict:
                 )
 
     if missing_anchor:
-        _get_logger().warn(f"角色锚点缺失: 镜头 {missing_anchor} 的主体是已知角色但 prompt 缺少锚点")
+        warn_validation_once("_check_character_consistency", f"角色锚点缺失: 镜头 {missing_anchor} 的主体是已知角色但 prompt 缺少锚点")
 
     # --- 2. 跨镜头特征一致性 ---
     # 从 prompt 中提取每个角色的锚点特征，检查同一角色在不同镜头描述是否矛盾
@@ -563,9 +564,9 @@ def _check_character_consistency(script: dict) -> dict:
     has_issues = len(issues) > 0 or len(warnings) > 0
     if has_issues:
         for issue in issues:
-            _get_logger().warn(f"人物一致性: {issue}")
+            warn_validation_once("_check_character_consistency", f"人物一致性: {issue}")
         for warn in warnings:
-            _get_logger().warn(f"人物一致性: {warn}")
+            warn_validation_once("_check_character_consistency", f"人物一致性: {warn}")
 
     return {"pass": not bool(issues), "issues": issues, "warnings": warnings}
 def validate_hook(hook: dict, characters: list | None = None) -> None:
@@ -602,7 +603,7 @@ def validate_hook(hook: dict, characters: list | None = None) -> None:
         # v6.31 新增：钩子 kf 时序一致性（与主分镜同校验，但钩子单独跑）
         _check_kf_temporal_consistency([], hook)
     except Exception as e:
-        _get_logger().warn(f"钩子校验异常（不阻断）: {e}")
+        warn_validation_once("validate_hook", f"钩子校验异常（不阻断）: {e}")
 # v6.5 新增：分镜与原文比对（防幻觉核心 - 检测编造内容）
 # 检查 prompt 中的元素是否都能在 narration_segment 中找到依据
 def _check_script_novel_alignment(script: dict) -> dict:
@@ -674,10 +675,10 @@ def _check_script_novel_alignment(script: dict) -> dict:
 
     if issues:
         for issue in issues:
-            _get_logger().warn(f"分镜原文对齐: {issue}")
+            warn_validation_once("_check_script_novel_alignment", f"分镜原文对齐: {issue}")
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"分镜原文对齐: {warn}")
+            warn_validation_once("_check_script_novel_alignment", f"分镜原文对齐: {warn}")
 
     # 宽松模式：仅警告，不阻断
     return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}

@@ -19,7 +19,8 @@ import re
 
 
 from .state import (
-    _get_logger
+    _get_logger,
+    warn_validation_once,
 )
 from .common import (
     _shot_tag
@@ -207,7 +208,7 @@ def _check_gaze_convergence(shots: list[dict], hook: dict = None) -> dict:
         _check_one(hook, "钩子镜头(index=0)")
 
     for w in warnings:
-        _get_logger().warn(f"视线收敛: {w}")
+        warn_validation_once("_check_gaze_convergence", f"视线收敛: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 def _check_gaze_state_conflict(shots: list[dict], hook: dict | None = None,
                                characters: list | None = None) -> dict:
@@ -360,7 +361,7 @@ def _check_threat_gaze_coupling(shots: list[dict], hook: dict = None) -> dict:
                         f"否则发现者看到的不是威胁（威胁源-视线耦合规则41）。"
                     )
     for w in warnings:
-        _get_logger().warn(f"威胁源-视线耦合: {w}")
+        warn_validation_once("_check_threat_gaze_coupling", f"威胁源-视线耦合: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 _FF_DESC_COLOR_WORDS = (
     "素白", "月白", "雪白", "霜白", "玄色", "墨色", "鸦青", "青灰", "炭黑",

@@ -22,7 +22,7 @@ from shared import motion_segments as _ms
 
 
 from .state import (
-    _get_logger
+    warn_validation_once,
 )
 from .common import (
     EMPTY_SCENE_SUBJECTS,
@@ -74,7 +74,7 @@ def _check_shot_size_diversity(shots: list[dict]) -> None:
     # 词表上限 9 种，取半数（ceil(9/2)=5）作为多样性要求，不随镜头数线性增长
     min_required = min(5, max(3, -(len(storyboard_refs.SHOT_SIZES) // -2)))
     if unique_sizes < min_required:
-        _get_logger().warn(f"景别多样性不足：{unique_sizes} 种（{shot_sizes_used}），要求至少 {min_required} 种")
+        warn_validation_once("_check_shot_size_diversity", f"景别多样性不足：{unique_sizes} 种（{shot_sizes_used}），要求至少 {min_required} 种")
     # 相邻同景别：聚合连续 run，避免一屏刷 N 行相同警告（对话/打斗连续镜同景别是正常剪辑）
     run_start = None
     run_sz = None
@@ -90,7 +90,7 @@ def _check_shot_size_diversity(shots: list[dict]) -> None:
                     # 连续中近景是锁定要求，非单调。
                     run_shots = shots[run_start - 1:run_end]
                     if not _is_over_shoulder_run(run_shots):
-                        _get_logger().warn(f"镜头{run_start}~{run_end}连续{run_end - run_start + 1}镜景别相同（{run_sz}），建议插入景别变化")
+                        warn_validation_once("_check_shot_size_diversity", f"镜头{run_start}~{run_end}连续{run_end - run_start + 1}镜景别相同（{run_sz}），建议插入景别变化")
                 run_start, run_sz = None, None
         else:
             run_start, run_sz = None, None
@@ -200,10 +200,10 @@ def _check_person_boat_position(shots: list[dict]) -> dict:
 
     if issues:
         for issue in issues:
-            _get_logger().warn(f"船只位置约束: {issue}")
+            warn_validation_once("_check_person_boat_position", f"船只位置约束: {issue}")
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"船只位置约束: {warn}")
+            warn_validation_once("_check_person_boat_position", f"船只位置约束: {warn}")
 
     # 宽松模式：仅警告， 不阻断
     return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}
@@ -258,7 +258,7 @@ def _check_color_tone_transition(shots: list[dict]) -> dict:
                     )
         prev_state, prev_idx = state, idx
     for w in warnings:
-        _get_logger().warn(f"色调过渡: {w}")
+        warn_validation_once("_check_color_tone_transition", f"色调过渡: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 # v6.10 新增：情景剧运镜检查（抖音@莞夏 18种运镜吸收）
 # 18种运镜按作用域分三类：
@@ -359,7 +359,7 @@ def _check_camera_upgrade(shots: list[dict]) -> dict:
 
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"运镜升级: {warn}")
+            warn_validation_once("_check_camera_upgrade", f"运镜升级: {warn}")
 
     return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}
 # v6.15 新增：打斗动作具体性检查（AI漫剧打斗动作提示词吸收，combat-action）
@@ -441,7 +441,7 @@ def _check_combat_action(shots: list[dict]) -> dict:
 
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"打斗动作: {warn}")
+            warn_validation_once("_check_combat_action", f"打斗动作: {warn}")
 
     return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}
 # v6.16 新增：切换拍摄对象检查（AI视频镜头控制教学吸收，focal-switch）
@@ -507,7 +507,7 @@ def _check_focal_switch(shots: list[dict], hook: dict = None) -> dict:
         _check_one(hook, "钩子镜头(index=0)")
 
     for w in warnings:
-        _get_logger().warn(f"切换拍摄对象: {w}")
+        warn_validation_once("_check_focal_switch", f"切换拍摄对象: {w}")
     return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}
 # v6.17 新增：打斗四段式节奏检查（抖音拉片《凡人修仙传打戏》吸收，combat-arc）
 # 整段打斗（连续 4 镜以上命中打斗/高张力触发词）必须覆盖「对峙→攻防→反转→收尾」四段：
@@ -587,7 +587,7 @@ def _check_combat_arc(shots: list[dict]) -> dict:
 
     if warnings:
         for w in warnings:
-            _get_logger().warn(f"打斗节奏: {w}")
+            warn_validation_once("_check_combat_arc", f"打斗节奏: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 def _check_combat_arc_coda(shots: list[dict], last_combat_idx) -> str | None:
     """打斗段后 3 镜内是否有空镜/大远景收尾升华（返回提示或 None）."""
@@ -663,7 +663,7 @@ def _check_occlusion_layering(shots: list[dict]) -> dict:
 
     if warnings:
         for w in warnings:
-            _get_logger().warn(f"遮挡逻辑: {w}")
+            warn_validation_once("_check_occlusion_layering", f"遮挡逻辑: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 # 8种AI人像专业光位（抖音「方块格子」教程吸收）
 # 人像镜头的光影描述必须落到具体灯位（光源相对人物/镜头的位置+软硬光+阴影形状），
@@ -759,7 +759,7 @@ def _check_lighting_position(shots: list[dict]) -> dict:
 
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"光位: {warn}")
+            warn_validation_once("_check_lighting_position", f"光位: {warn}")
 
     return {"pass": True, "issues": [], "warnings": warnings}
 # 站位合法性判定改走 scene_anchors：
@@ -1036,7 +1036,7 @@ def _check_multi_person_staging(shots: list[dict], hook: dict = None,
                     f"建议按对峙/群像蓝图对置或拉开纵深，规则51",
                     sid, sev=same_side_sev)
     for w in warnings:
-        _get_logger().warn(f"多人站位: {w}")
+        warn_validation_once("_check_multi_person_staging", f"多人站位: {w}")
     return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings,
             "structured_issues": structured}
 # 8种光位可直接复制描述（与 portrait-lighting SKILL.md 一致，供自动修复拼接）。
@@ -1105,7 +1105,7 @@ def _check_axis_crossing(shots: list[dict], hook: dict = None) -> dict:
                 f"豁免，或统一朝向（镜头组接规则33）。"
             )
     for w in warnings:
-        _get_logger().warn(f"轴线越轴: {w}")
+        warn_validation_once("_check_axis_crossing", f"轴线越轴: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 def _check_shot_size_jump(shots: list[dict]) -> dict:
     """检查相邻镜头景别跳跃幅度（禁止特写直接跳大远景）.
@@ -1150,7 +1150,7 @@ def _check_shot_size_jump(shots: list[dict]) -> dict:
                 f"建议中间补过渡景别（镜头组接规则33）。"
             )
     for w in warnings:
-        _get_logger().warn(f"景别跳跃: {w}")
+        warn_validation_once("_check_shot_size_jump", f"景别跳跃: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 def _check_battle_layer(shots: list[dict], script: dict) -> dict:
     """检查大战场镜头是否含分层描述（battle-layered skill 吸收）.
@@ -1174,7 +1174,7 @@ def _check_battle_layer(shots: list[dict], script: dict) -> dict:
                 f"远景密度）+ 场景DNA + 战场资产复用（战场分层规则34）。"
             )
     for w in warnings:
-        _get_logger().warn(f"战场分层: {w}")
+        warn_validation_once("_check_battle_layer", f"战场分层: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 def _check_wide_shot_facial(shots: list[dict], hook: dict = None) -> dict:
     """v6.24 新增：远景镜头禁精细五官（capsule 远景省略 / 规则39）.
@@ -1200,7 +1200,7 @@ def _check_wide_shot_facial(shots: list[dict], hook: dict = None) -> dict:
                 f"禁止精细五官与全身服装细节（远景人物省略规则39）。"
             )
     for w in warnings:
-        _get_logger().warn(f"远景禁五官: {w}")
+        warn_validation_once("_check_wide_shot_facial", f"远景禁五官: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 def _check_opening_hook(shots: list[dict], hook: dict = None) -> dict:
     """v6.26 新增：开篇3秒冲突/悬念检查（抠姐剧本检查·开篇3秒+前10秒建立核心冲突）.
@@ -1261,7 +1261,7 @@ def _check_opening_hook(shots: list[dict], hook: dict = None) -> dict:
                 )
 
     for w in warnings:
-        _get_logger().warn(f"开篇冲突: {w}")
+        warn_validation_once("_check_opening_hook", f"开篇冲突: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 # Phase 3a（2026-12-07）：`_check_char_layout_surface`（v6.45，char_layout[i].surface
 # 必填告警）已整条退场。根因是**结构性自相矛盾的死噪音**，不是判据放宽：
@@ -1329,7 +1329,7 @@ def _check_forbidden_abstract(shots: list[dict], hook: dict = None) -> dict:
         _check_one(hook, "钩子镜头(index=0)")
 
     for w in warnings:
-        _get_logger().warn(f"禁抽象词: {w}")
+        warn_validation_once("_check_forbidden_abstract", f"禁抽象词: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 def _fix_forbidden_abstract(text: str) -> str:
     """确定性删除/替换禁抽象形容词与比喻词（规则5.1，幂等）.

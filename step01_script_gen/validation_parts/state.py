@@ -33,3 +33,22 @@ def _set_novel_text(text: str) -> None:
     """设置待验证的小说原文。"""
     global _novel_text_for_validation
     _novel_text_for_validation = text
+
+
+# 单次 run 内已落盘的校验告警：仅去重诊断日志，不参与任何结构化判据。
+_WARNED_VALIDATION_MESSAGES: set[tuple[str, str]] = set()
+
+
+def reset_validation_warn_dedup() -> None:
+    """开始新一次运行/独立校验时清空日志去重状态。"""
+    _WARNED_VALIDATION_MESSAGES.clear()
+
+
+def warn_validation_once(category: str, message: str) -> bool:
+    """同一 run 内同一 `(category, message)` 仅写一次 warn；返回本次是否写入."""
+    key = (str(category), str(message))
+    if key in _WARNED_VALIDATION_MESSAGES:
+        return False
+    _WARNED_VALIDATION_MESSAGES.add(key)
+    _get_logger().warn(str(message))
+    return True

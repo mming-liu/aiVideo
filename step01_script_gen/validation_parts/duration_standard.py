@@ -19,7 +19,7 @@ sys.path.insert(0, str(_PROJECT_ROOT))
 
 
 from .state import (
-    _get_logger
+    warn_validation_once,
 )
 
 _REDGUO_TARGET_SEC = 65.0  # 红果标准下限（+5s 安全裕度）
@@ -74,7 +74,7 @@ def _check_dwell_time(shots: list[dict], hook: dict = None) -> dict:
                 f"可适当放宽到 {_DWELL_DIALOG_RECOMMEND:.0f}s 以上（规则7节奏分配）。"
             )
     for w in warnings:
-        _get_logger().warn(f"静态停留: {w}")
+        warn_validation_once("_check_dwell_time", f"静态停留: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 # v6.43 红果标准（08-23 用户规则）：镜头数不限 + 单镜 ≤ 8s + 正片总时长 60-90s（不含钩子，下限 60s 保留）
 _REDGUO_DURATION_MIN = DURATION_MIN_SEC  # 保留 60s 下限（08-23 用户规则）
@@ -148,7 +148,7 @@ def _check_action_load(shots: list[dict] = None, hook: dict = None) -> dict:
             "不要靠增加关键帧或延长时长掩盖。"
         )
     for w in warnings:
-        _get_logger().warn(f"动作负荷: {w}")
+        warn_validation_once("_check_action_load", f"动作负荷: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 def _check_redguo_standard(shots, characters=None):
     """短剧 60-90s 标准的**通用时长判据**（08-22 起；2026-12-05 摘除平台专属项）.
@@ -284,5 +284,5 @@ def _check_redguo_standard(shots, characters=None):
             )
 
     for w in warnings:
-        _get_logger().warn(f"红果标准: {w}")
+        warn_validation_once("_check_redguo_standard", f"红果标准: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}

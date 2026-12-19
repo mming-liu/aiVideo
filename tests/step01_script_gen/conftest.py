@@ -26,6 +26,16 @@ def pytest_configure(config):
         "v2_request: 该用例走**新请求**路径（旧协议回放开关已随 Phase 2 退役）")
 
 
+@pytest.fixture(autouse=True)
+def _reset_validation_warn_dedup():
+    """每条用例独立的校验诊断日志去重状态（避免跨用例互相吞日志）."""
+    from step01_script_gen.validation_parts.state import reset_validation_warn_dedup
+
+    reset_validation_warn_dedup()
+    yield
+    reset_validation_warn_dedup()
+
+
 def make_shot(
     index: int = 1,
     prompt: str = "[中景] 镜头描述",

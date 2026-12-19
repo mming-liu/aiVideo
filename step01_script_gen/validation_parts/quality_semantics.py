@@ -19,7 +19,7 @@ import re
 
 
 from .state import (
-    _get_logger
+    warn_validation_once,
 )
 from .common import (
     EMPTY_SCENE_SUBJECTS,
@@ -215,7 +215,7 @@ def _check_prompt_pollution(shots: list[dict]) -> dict:
 
     if issues:
         for issue in issues:
-            _get_logger().warn(f"提示词污染: {issue}")
+            warn_validation_once("_check_prompt_pollution", f"提示词污染: {issue}")
 
     return {"pass": len(issues) == 0, "issues": issues}
 def _check_negative_prompt(shots: list[dict], characters: list | None = None) -> dict:
@@ -266,7 +266,7 @@ def _check_negative_prompt(shots: list[dict], characters: list | None = None) ->
 
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"逆向提示词: {warn}")
+            warn_validation_once("_check_negative_prompt", f"逆向提示词: {warn}")
 
     return {"pass": len(warnings) == 0, "warnings": warnings}
 def _check_shot_transition(shots: list[dict]) -> dict:
@@ -324,10 +324,10 @@ def _check_shot_transition(shots: list[dict]) -> dict:
 
     if issues:
         for issue in issues:
-            _get_logger().warn(f"镜头衔接: {issue}")
+            warn_validation_once("_check_shot_transition", f"镜头衔接: {issue}")
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"镜头衔接: {warn}")
+            warn_validation_once("_check_shot_transition", f"镜头衔接: {warn}")
 
     return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}
 def _check_action_overlap(shots: list[dict]) -> dict:
@@ -386,7 +386,7 @@ def _check_action_overlap(shots: list[dict]) -> dict:
 
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"动作重叠: {warn}")
+            warn_validation_once("_check_action_overlap", f"动作重叠: {warn}")
     return {"pass": True, "issues": [], "warnings": warnings}
 def _check_semantic_risk(shots: list[dict]) -> dict:
     """检查语义风险（检查项7）：是否存在隐晦的违规意图.
@@ -419,7 +419,7 @@ def _check_semantic_risk(shots: list[dict]) -> dict:
 
     if issues:
         for issue in issues:
-            _get_logger().warn(f"语义风险: {issue}")
+            warn_validation_once("_check_semantic_risk", f"语义风险: {issue}")
 
     return {"pass": len(issues) == 0, "issues": issues}
 def _check_platform_compliance(shots: list[dict]) -> dict:
@@ -445,7 +445,7 @@ def _check_platform_compliance(shots: list[dict]) -> dict:
 
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"平台规则: {warn}")
+            warn_validation_once("_check_platform_compliance", f"平台规则: {warn}")
 
     return {"pass": True, "warnings": warnings}
 # v6.8 新增：情绪可视化检查（将抽象情绪词转化为具体肢体动作）
@@ -546,10 +546,10 @@ def _check_emotion_visualization(shots: list[dict], hook: dict = None) -> dict:
 
     # 输出检查结果
     for issue in issues:
-        _get_logger().warn(f"情绪可视化: [ISSUE] {issue}")
+        warn_validation_once("_check_emotion_visualization", f"情绪可视化: [ISSUE] {issue}")
 
     for warn in warnings:
-        _get_logger().warn(f"情绪可视化: {warn}")
+        warn_validation_once("_check_emotion_visualization", f"情绪可视化: {warn}")
 
     from step01_script_gen.quality_issues import parse_shot_ref
 
@@ -701,10 +701,10 @@ def _check_ff_lf_desc_completeness(shots: list[dict], hook: dict = None) -> dict
 
     if issues:
         for issue in issues:
-            _get_logger().warn(f"首尾帧完整性: {issue}")
+            warn_validation_once("_check_ff_lf_desc_completeness", f"首尾帧完整性: {issue}")
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"首尾帧完整性: {warn}")
+            warn_validation_once("_check_ff_lf_desc_completeness", f"首尾帧完整性: {warn}")
 
     # 尾帧中间态检查（v6.29：从「武器残留单洞」扩展为五类中间态，复用
     # style_prefix.detect_lf_midstate 闸门，词库单一来源——取代窄正则武器残留）。
@@ -725,7 +725,7 @@ def _check_ff_lf_desc_completeness(shots: list[dict], hook: dict = None) -> dict
                 f"（规则609；不得确定性改写成已刺入/已倒下，转 LLM regen 修复）。"
             )
     for w in _midstate_warns:
-        _get_logger().warn(f"尾帧中间态: {w}")
+        warn_validation_once("_check_ff_lf_desc_completeness", f"尾帧中间态: {w}")
 
     # 硬性检查：lf_desc 不能为空，首尾帧不能完全相同
     return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}
@@ -771,7 +771,7 @@ def _check_ff_desc_length(shots: list[dict], hook: dict = None) -> dict:
                 f"钩子镜头(index=0): ff_desc {len(hff)} 字 > 160 字（规则13.6 钩子上限）"
             )
     for w in warnings:
-        _get_logger().warn(f"ff描述长度: {w}")
+        warn_validation_once("_check_ff_desc_length", f"ff描述长度: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 def _check_abstract_quantization(shots: list[dict], hook: dict = None) -> dict:
     """规则37：抽象风格词必须量化（C3 修复，warning-only）.
@@ -803,7 +803,7 @@ def _check_abstract_quantization(shots: list[dict], hook: dict = None) -> dict:
     if hook and isinstance(hook, dict):
         _check_one(hook, "钩子镜头(index=0)")
     for w in warnings:
-        _get_logger().warn(f"抽象词量化: {w}")
+        warn_validation_once("_check_abstract_quantization", f"抽象词量化: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 def _check_character_entrance(shots: list[dict], characters: list | None = None) -> dict:
     """规则46：核心角色出场设计（C3 修复，warning-only）.
@@ -842,7 +842,7 @@ def _check_character_entrance(shots: list[dict], characters: list | None = None)
             f"近景脚手细节+上摇揭示 / 特写五官眼神。"
         )
     for w in warnings:
-        _get_logger().warn(f"出场设计: {w}")
+        warn_validation_once("_check_character_entrance", f"出场设计: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 # 完成态/进行态动词：表示动作「已发生/正在进行」——首帧必须是「动作开始前」的
 # 定格，若首帧出现这些完成态动词，说明 LLM 把定格选在了动作结果时刻，与
@@ -937,7 +937,7 @@ def _check_restrained_emotion(shots: list[dict], hook: dict = None) -> dict:
         _check_one(hook, "钩子镜头(index=0)")
 
     for w in warnings:
-        _get_logger().warn(f"克制情绪: {w}")
+        warn_validation_once("_check_restrained_emotion", f"克制情绪: {w}")
     return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}
 # v6.36 新增：强情绪顺序链检查（五层情绪链吸收，strong-emotion-chain）
 # 崩溃/狂怒/惊恐/骇然等强情绪转折镜头（情绪从平静跳到极值或剧烈转折）：
@@ -1054,7 +1054,7 @@ def _check_strong_emotion_chain(shots: list[dict], hook: dict = None) -> dict:
         _check_one(hook, "钩子镜头(index=0)")
 
     for w in warnings:
-        _get_logger().warn(f"强情绪链: {w}")
+        warn_validation_once("_check_strong_emotion_chain", f"强情绪链: {w}")
     return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}
 # 攻击动作关键词（时序塌缩检测）
 _VAGUE_ATTACK_KW = (
@@ -1098,7 +1098,7 @@ def _check_prompt_temporal_collapse(shots: list[dict], hook: dict = None) -> dic
                     f"{label} {field} 含攻击动作词「{attack_hits[0]}」+ 躺卧姿态="
                     "时序塌缩（system 50a）——只写 pre-state，受害/遁水留给 motion/lf")
     for w in warnings:
-        _get_logger().warn(f"时序塌缩: {w}")
+        warn_validation_once("_check_prompt_temporal_collapse", f"时序塌缩: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 def _check_prompt_anchor_ambiguity(shots: list[dict], hook: dict = None) -> dict:
     """锚点失真 2 类检测（system.md 50a）.
@@ -1132,7 +1132,7 @@ def _check_prompt_anchor_ambiguity(shots: list[dict], hook: dict = None) -> dict
                         "模型易误读为头部姿态（system 50a，建议替换为「侧头凝望画X的[角色]」）")
                     break
     for w in warnings:
-        _get_logger().warn(f"锚点失真: {w}")
+        warn_validation_once("_check_prompt_anchor_ambiguity", f"锚点失真: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 def _check_prompt_length_budget(shots: list[dict], hook: dict | None = None) -> dict:
     """模型感知的 prompt 长度预算检查（2026-08 适配多模型）.
@@ -1179,7 +1179,7 @@ def _check_prompt_length_budget(shots: list[dict], hook: dict | None = None) -> 
                 f"建议精简 prompt/ff_desc/lf_desc。"
             )
     for w in warnings:
-        _get_logger().warn(f"prompt长度: {w}")
+        warn_validation_once("_check_prompt_length_budget", f"prompt长度: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 # 背景/过渡/日常关键词（命中即视为「非高潮」镜头候选）
 _CLIMAX_BG_HINTS = (
@@ -1277,7 +1277,7 @@ def _check_climax_priority(shots: list[dict]) -> dict:
             0, f"全片非高潮镜头 {len(background_ids)} 镜 > 2 上限（v6.35 仅允许开篇 1-2 镜快铺垫）"
         )
     for w in warnings:
-        _get_logger().warn(f"高潮优先: {w}")
+        warn_validation_once("_check_climax_priority", f"高潮优先: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
     return {"pass": True, "issues": [], "warnings": warnings}
 def _check_long_dash_usage(shots: list[dict], hook: dict = None) -> dict:
@@ -1304,7 +1304,7 @@ def _check_long_dash_usage(shots: list[dict], hook: dict = None) -> dict:
                 f"改用空行/换行/【方括号区块标题】（规则 56，08-21 吸收 seedance 铁律 9）"
             )
     for w in warnings:
-        _get_logger().warn(f"长破折号: {w}")
+        warn_validation_once("_check_long_dash_usage", f"长破折号: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 def _check_punch_density(shots: list[dict], hook: dict = None) -> dict:
     """v6.26 新增：爆点密度检查（抠姐剧本检查·爆点密度≥1个/30秒）.
@@ -1358,5 +1358,5 @@ def _check_punch_density(shots: list[dict], hook: dict = None) -> dict:
             )
 
     for w in warnings:
-        _get_logger().warn(f"爆点密度: {w}")
+        warn_validation_once("_check_punch_density", f"爆点密度: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}

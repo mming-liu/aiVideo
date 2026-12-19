@@ -21,7 +21,8 @@ from step01_script_gen.climax_words import CLIMAX_WORDS_ARC
 
 
 from .state import (
-    _get_logger
+    _get_logger,
+    warn_validation_once,
 )
 from .common import (
     EMPTY_SCENE_SUBJECTS,
@@ -35,7 +36,7 @@ def _check_prompt_subtitle_alignment(shot_idx: int, subtitle: str, search_text: 
     # --- 场景/地点矛盾 ---
     scene_check = scene_compliance.check_scene_contradiction(subtitle, prompt_body)
     if not scene_check["pass"]:
-        _get_logger().warn(f"镜头{shot_idx}: {scene_check['reason']}")
+        warn_validation_once("_check_prompt_subtitle_alignment", f"镜头{shot_idx}: {scene_check['reason']}")
         return
 
     # --- 字幕汉字覆盖率 ---
@@ -57,7 +58,7 @@ def _check_subtitle_char_coverage(shot_idx: int, subtitle: str, search_text: str
 
     if char_hit_rate < 0.15 and bg_hit_rate == 0:
         missing_bg = list(bigrams_in_sub - bigrams_found)[:6]
-        _get_logger().warn(f"镜头{shot_idx}: 画面描述与字幕内容严重脱节"
+        warn_validation_once("_check_subtitle_char_coverage", f"镜头{shot_idx}: 画面描述与字幕内容严重脱节"
               f"（汉字命中{char_hit_rate:.0%}、二字组合全部未命中）")
         _get_logger().info(f"       未命中的二字组合: {missing_bg}")
 def _check_audio_instruction(shots: list[dict]) -> None:
@@ -78,7 +79,7 @@ def _check_audio_instruction(shots: list[dict]) -> None:
         # 简单判断：如果 subtitle 包含冒号或引号，视为有对话
         if ":" in subtitle or "：" in subtitle or '"' in subtitle or '"' in subtitle or '"' in subtitle:
             if "（用中文说）" not in prompt and "(用中文说)" not in prompt:
-                _get_logger().warn(f"镜头{shot_idx}: 检测到对话但 Prompt 中缺少 Agnes AI 中文发音指令 '（用中文说）'")
+                warn_validation_once("_check_audio_instruction", f"镜头{shot_idx}: 检测到对话但 Prompt 中缺少 Agnes AI 中文发音指令 '（用中文说）'")
 # v2.0 新增：正文净化规则检查
 _BODY_PURIFICATION_FORBIDDEN = {
     # 2.1 禁止进入正文的词汇
@@ -149,10 +150,10 @@ def _check_body_purification(shots: list[dict], hook: dict = None) -> dict:
 
     if issues:
         for issue in issues:
-            _get_logger().warn(f"正文净化: [ISSUE] {issue}")
+            warn_validation_once("_check_body_purification", f"正文净化: [ISSUE] {issue}")
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"正文净化: {warn}")
+            warn_validation_once("_check_body_purification", f"正文净化: {warn}")
 
     return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}
 # v2.0 新增：输出结构检查
@@ -178,7 +179,7 @@ def _check_output_structure(script: dict) -> dict:
 
     # 如果 LLM 主动添加了结构化注释，给出确认
     if has_structure_marker:
-        _get_logger().warn("输出结构: 检测到结构化标记（【参考素材】【正文】【制作说明】）")
+        warn_validation_once("_check_output_structure", "输出结构: 检测到结构化标记（【参考素材】【正文】【制作说明】）")
 
     # 注意：不强制要求 JSON 输出包含这些标记，因为 JSON 本身已是结构化格式
     # 此检查仅为日志确认
@@ -265,10 +266,10 @@ def _check_narrative_arc_distribution(shots: list[dict], script: dict) -> dict:
 
     if issues:
         for issue in issues:
-            _get_logger().warn(f"事件轴分布: [ISSUE] {issue}")
+            warn_validation_once("_check_narrative_arc_distribution", f"事件轴分布: [ISSUE] {issue}")
     if warnings:
         for warn in warnings:
-            _get_logger().warn(f"事件轴分布: {warn}")
+            warn_validation_once("_check_narrative_arc_distribution", f"事件轴分布: {warn}")
 
     return {"pass": len(issues) == 0, "issues": issues, "warnings": warnings}
 # 时长-内容密度校验（seedance2-skill 避坑第3条「内容过载」吸收）
@@ -361,7 +362,7 @@ def _check_content_density(shots: list[dict]) -> dict:
 
     if warnings:
         for w in warnings:
-            _get_logger().warn(f"内容密度: {w}")
+            warn_validation_once("_check_content_density", f"内容密度: {w}")
 
     return {"pass": True, "issues": [], "warnings": warnings}
 # v6.17 新增：台词标点情绪检查（AI配音标点控制语气教程吸收，voice-punctuation）
@@ -434,7 +435,7 @@ def _check_voice_punctuation(shots: list[dict], hook: dict = None) -> dict:
         _check_one(hook, "钩子镜头(index=0)")
 
     for w in warnings:
-        _get_logger().warn(f"台词标点: {w}")
+        warn_validation_once("_check_voice_punctuation", f"台词标点: {w}")
     return {"pass": True, "issues": [], "warnings": warnings}
 def _check_subtitle_leak(shots: list[dict], hook: dict = None) -> dict:
     """v6.24 新增：画面字段字幕泄漏检查（seedance 铁律3 / 规则40）.
@@ -456,7 +457,7 @@ def _check_subtitle_leak(shots: list[dict], hook: dict = None) -> dict:
                 f"字幕由后期统一烧录，画面描述必须无任何文字（画面无字幕规则40）。"
             )
     for w in warnings:
-        _get_logger().warn(f"字幕泄漏: {w}")
+        warn_validation_once("_check_subtitle_leak", f"字幕泄漏: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 # 对白单句长度上限（规则43：每句 ≤15 字，说话人前缀不计入）
 _DIALOGUE_SENTENCE_MAX = 15
@@ -489,7 +490,7 @@ def _check_dialogue_length(shots: list[dict], hook: dict = None) -> dict:
                     f"（规则43，抠姐检查·台词口语化/单句长度）。"
                 )
     for w in warnings:
-        _get_logger().warn(f"对白长度: {w}")
+        warn_validation_once("_check_dialogue_length", f"对白长度: {w}")
     return {"pass": True, "issues": issues, "warnings": warnings}
 def _fix_dialogue_length(narration: str) -> str:
     """确定性修复超长对白单句（B9 修复 08-11，规则43）.
@@ -568,7 +569,7 @@ def _positional_break_clause(clause: str) -> list[str]:
     保留原句并报告不可切分，由排期/内容修订处理；不得用“只改标点”绕过。
     """
     try:
-        _get_logger().warn(
+        warn_validation_once("_positional_break_clause",
             "[DIALOGUE] 无合法切分点（无标点/语义虚词），保留原句不硬切：%r" % clause[:40])
     except Exception:
         pass  # 记录失败不得改变文本
