@@ -461,20 +461,70 @@ def answer_problems(
             elif _combined_voice and _evid_txt:
                 _quotes = _extract_evidence_quotes(_evid_txt)
                 if len(_quotes) >= 2:
-                    _missing_quotes = [
-                        q for q in _quotes
-                        if len(re.sub(r"[\W_]+", "", q)) >= CARRIER_RUN
-                        and not shares_run(q, _combined_voice, CARRIER_RUN)
-                    ]
+                    _combined_clean = re.sub(r"[\W_]+", "", _combined_voice)
+                    _claim_clean = re.sub(r"[\W_]+", "", _claim_txt)
+
+                    def _num_zh(num_str: str) -> str:
+                        _digits = "零一二三四五六七八九"
+                        try:
+                            n = int(num_str)
+                        except ValueError:
+                            return ""
+                        if n < 0 or n >= 10000:
+                            return ""
+                        if n < 10:
+                            return _digits[n]
+                        if n < 100:
+                            t, o = divmod(n, 10)
+                            return ("" if t == 1 else _digits[t]) + "十" + (_digits[o] if o else "")
+                        units = [(1000, "千"), (100, "百"), (10, "十"), (1, "")]
+                        out, rem, zero = [], n, False
+                        for base, u in units:
+                            d, rem = divmod(rem, base)
+                            if d:
+                                if zero:
+                                    out.append("零")
+                                    zero = False
+                                out.append(_digits[d] + u)
+                            elif out:
+                                zero = True
+                        return "".join(out)
+
+                    def _short_required(q_txt: str) -> bool:
+                        qc = re.sub(r"[\W_]+", "", q_txt)
+                        if not (2 <= len(qc) < CARRIER_RUN):
+                            return False
+                        if q_txt.strip().endswith(("？", "?", "吗", "么", "呢")):
+                            return False
+                        if qc in _claim_clean:
+                            return True
+                        for num in re.findall(r"\d+", q_txt):
+                            zh = _num_zh(num)
+                            if num in _claim_txt or (zh and zh in _claim_txt):
+                                return True
+                        return False
+
+                    _missing_quotes = []
+                    for q in _quotes:
+                        qc = re.sub(r"[\W_]+", "", q)
+                        if len(qc) >= CARRIER_RUN:
+                            if not shares_run(q, _combined_voice, CARRIER_RUN):
+                                _missing_quotes.append(q)
+                        elif _short_required(q) and qc not in _combined_clean:
+                            _missing_quotes.append(q)
                     if _missing_quotes:
                         _miss_q = _missing_quotes[0]
+                        _miss_qc = re.sub(r"[\W_]+", "", _miss_q)
                         _sibling_beats = [
                             _bi2 for _bi2, _b2 in enumerate(
                                 _events[_e - 1].get("beats") or [], 1)
                             if _bi2 != _b and isinstance(_b2, dict)
                             and _s(_b2.get("voice_text"))
-                            and shares_run(_miss_q, _s(_b2.get("voice_text")),
-                                           CARRIER_RUN)
+                            and (
+                                shares_run(_miss_q, _s(_b2.get("voice_text")), CARRIER_RUN)
+                                if len(_miss_qc) >= CARRIER_RUN
+                                else _miss_qc in re.sub(r"[\W_]+", "", _s(_b2.get("voice_text")))
+                            )
                         ]
                         if _sibling_beats:
                             _carriers_hint = (
@@ -563,7 +613,7 @@ def _extract_evidence_quotes(evid: str) -> list[str]:
                 quotes.append(lead)
     for m in re.finditer(r"“([^”]+)”|\"([^\"]+)\"", s):
         q = (m.group(1) if m.group(1) is not None else m.group(2) or "").strip()
-        if len(q) >= 4 and q not in quotes:
+        if len(q) >= 2 and q not in quotes:
             quotes.append(q)
     return quotes
 
@@ -1302,13 +1352,23 @@ def _decide_retry_action(problems, voice_ctx) -> str:
     return ACTION_REGENERATE
 
 
-def _build_regen_feedback(problems) -> str:
-    """把上一版被拒原因翻译成重生成时的可执行指令（只描述约束，不引用具体作品）."""
+def _build_regen_feedback(problems, voice_ctx=None) -> str:
+    """把上一版被拒原因及候选池诊断翻译成重生成时的可执行指令（只描述约束，不引用具体作品）."""
     lines = []
     for p in problems or []:
         reason = str((p or {}).get("reason") or (p or {}).get("code") or "").strip()
         if reason:
             lines.append("- " + reason)
+    if isinstance(voice_ctx, dict):
+        fixable = [
+            f"{r['id']}({r['sec']}s，可换短候选 {len(r.get('replacements') or [])} 个)"
+            for r in (voice_ctx.get("rows") or [])
+            if r.get("editable") and (r.get("replacements") or [])
+        ]
+        if fixable:
+            lines.append("- 已有合法短候选的声音（重生成时可直接采用更短完整句）：" + "、".join(fixable[:6]))
+        if voice_ctx.get("blocked"):
+            lines.append("- 存在空候选池阻塞项：请拆短超限台词、重选原文短句或改由多节拍/画面分担对应事实")
     if not lines:
         return ""
     return (
@@ -1446,11 +1506,11 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         return [_rec("lightweight_voice_unfixable", str(b["id"]), b["reason"])
                 for b in ctx.get("blocked") or []]
 
-    def _reset_regenerate_state():
+    def _reset_regenerate_state(voice_ctx=None):
         """下一次整稿请求前统一重置整稿链状态（不触碰基线计划与首答记账）."""
         nonlocal _regen_feedback, original, scope, _base_codes, _first_ids
         nonlocal _voice_done, _declared
-        _regen_feedback = _build_regen_feedback(_last_problems)
+        _regen_feedback = _build_regen_feedback(_last_problems, voice_ctx=voice_ctx)
         original, scope, _base_codes, _first_ids = None, None, set(), None
         _voice_done = _declared = False
 
@@ -1572,11 +1632,23 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                 _voice_done = True
         if _plan is not None and (scope is None or _data is original):
             _last_plan = _plan
+        _schema_issues: list[str] = []
+        _facts_max = LIGHTWEIGHT_SCHEMA["schema"]["properties"]["facts"].get("maxItems")
+        if (isinstance(_data, dict) and isinstance(_data.get("facts"), list)
+                and isinstance(_facts_max, int) and len(_data["facts"]) > _facts_max):
+            _schema_issues.append(f"facts_exceeds_maxItems({len(_data['facts'])}>{_facts_max})")
         _kind = "ok" if (_plan is not None and not _last_problems) else "illegal"
-        _write_round(_archive, _n, _kind, _cid, _last_problems, _plan)
+        _round_problems = list(_last_problems)
+        if _action == ACTION_REGENERATE and remaining and remaining.get("blocked"):
+            _round_problems = _round_problems + _blocked_stop(remaining)
+        _write_round(_archive, _n, _kind, _cid, _round_problems, _plan,
+                     action=_action_kind, next_action=_action,
+                     schema_issues=_schema_issues)
         _attempts.append({"code": _kind, "call_id": _cid,
-                          "problems": [str(x.get("code") or "") for x in _last_problems],
-                          "action": _action_kind})
+                          "problems": [str(x.get("code") or "") for x in _round_problems],
+                          "action": _action_kind,
+                          "next_action": _action,
+                          **({"schema_issues": _schema_issues} if _schema_issues else {})})
         if _kind == "ok":
             break
         if _action == ACTION_REGENERATE and _action_kind == ACTION_VOICE_REPAIR and _plan is None:
@@ -1586,20 +1658,20 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             # 模型**显式声明**不可修（DeclaredUnfixable）是内容结论，仍按原设计终止。
             if _n >= MAX_ATTEMPTS or _declared:
                 break
-            _reset_regenerate_state()
+            _reset_regenerate_state(remaining)
             continue
         if _action == ACTION_REGENERATE:
+            if remaining and remaining.get("blocked"):
+                _last_problems = _last_problems + _blocked_stop(remaining)
             if _n >= MAX_ATTEMPTS:
-                if remaining and remaining.get("blocked"):
-                    _last_problems = _last_problems + _blocked_stop(remaining)
                 break
-            # 整稿链重新开始：下一次请求带上被拒原因，首答与声音基线全部作废
-            _reset_regenerate_state()
+            # 整稿链重新开始：下一次请求带上被拒原因与候选池阻塞诊断，首答与声音基线全部作废
+            _reset_regenerate_state(remaining)
             continue
         if (_action_kind == ACTION_VOICE_REPAIR and _plan is not None
                 and not _declared and not _voice_done and _n < MAX_ATTEMPTS):
             # 第 2 轮声音修订后仍有残余超限（且非协议拒收）：第 3 轮转整稿重生成
-            _reset_regenerate_state()
+            _reset_regenerate_state(remaining)
             continue
         if _action_kind == ACTION_VOICE_REPAIR or _declared or _voice_done:
             break                          # 声音修订轮结束：残余问题记入失败原因，不再循环
@@ -1616,10 +1688,16 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                          "residual": residual_report(_last_problems, _pending),
                          "verdict": "ok" if not _last_problems else "blocked"}
     if _last_problems or _last_plan is None:
+        _round_summary = "、".join(
+            f"R{i}[{','.join(a.get('problems') or []) or 'ok'}→{a.get('next_action', '')}]"
+            for i, a in enumerate(_attempts, 1)
+        )
+        _head_msg = "；".join(str(x.get("reason") or x.get("code")) for x in _last_problems[:3])
+        _detail_msg = f"轻量大纲 {len(_attempts)} 次回答都未通过确定性校验：{_head_msg}"
+        if len(_attempts) > 1 and _round_summary:
+            _detail_msg += f"（逐轮：{_round_summary}）"
         return _fail(res, "outline_invalid",
-                     "轻量大纲 %d 次回答都未通过确定性校验：%s"
-                     % (len(_attempts), "；".join(str(x.get("reason") or x.get("code"))
-                                                   for x in _last_problems[:3])),
+                     _detail_msg,
                      problems=_last_problems, attempts=_attempts)
     if _dl is not None and time.monotonic() >= _dl:
         return _fail(res, "deadline_exhausted", "轻量大纲已通过校验，但规划截止时刻已到",
@@ -1633,12 +1711,17 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     return res
 
 
-def _write_round(writer, round_no, kind, call_id, problems, plan_out) -> None:
+def _write_round(writer, round_no, kind, call_id, problems, plan_out, *,
+                 action: str = "", next_action: str = "",
+                 schema_issues: list | None = None) -> None:
     if writer is None:
         return
     try:
         writer({"phase": "lightweight_outline", "round": round_no, "kind": kind,
-                "call_id": str(call_id or ""), "plan_in": None, "plan_out": plan_out,
+                "call_id": str(call_id or ""), "action": action,
+                "next_action": next_action,
+                "schema_issues": list(schema_issues or []),
+                "plan_in": None, "plan_out": plan_out,
                 "problems_out": list(problems or [])})
     except Exception as _exc:                                         # noqa: BLE001
         print("[WARN] 轻量大纲留档失败（证据缺失，裁决不受影响）：%s" % _exc)
