@@ -2196,7 +2196,17 @@ def _publish_committed_bundle(
         except Exception:
             expected_old = None
 
-    txn = PublishTransaction(_mrt.CHAPTER_DIR, expected_old=expected_old, label=f"step01:{run_id}")
+    best_guard_selected = bool((hook_ctx or {}).get("best_guard_selected"))
+    objects_bank = ((hook_ctx or {}).get("objects_bank")
+                    if isinstance(hook_ctx, dict) else None)
+    if (best_guard_selected or not hasattr(objects_bank, "save")
+            or getattr(objects_bank, "has_pending_commit_changes", True) is False):
+        objects_bank = None
+    objects_bank_path = getattr(objects_bank, "bank_path", None)
+    txn = PublishTransaction(
+        _mrt.CHAPTER_DIR, expected_old=expected_old, label=f"step01:{run_id}",
+        objects_bank_path=objects_bank_path,
+    )
     manifest = None
     try:
         txn.begin()
@@ -2236,6 +2246,25 @@ def _publish_committed_bundle(
                 scope={"book_name": cache_book, "chapter": cache_chapter},
                 script_revision=revision,
             )
+
+        # P1-A：候选物体库只在 COMMITTED 发布事务内落盘。保存失败立即中止发布，
+        # txn 回滚本章已替换文件；保存成功后若后续 manifest 自验失败，txn.rollback
+        # 会按原始字节恢复全局 objects_bank。BEST-GUARD 历史稿不发布被拒新稿的提取物。
+        if best_guard_selected and isinstance(hook_ctx, dict) and hook_ctx.get("objects_bank") is not None:
+            _mrt._logger.info("[INFO] BEST-GUARD 选中历史稿 ⇒ 候选场景物体库不写盘，保留既有基线")
+        if objects_bank is not None:
+            obj_call_ids = hook_ctx.get("object_call_ids")
+            if obj_call_ids is None:
+                from shared import call_ledger as _object_call_ledger
+                obj_call_ids = _object_call_ledger.call_ids_for(schema="scene_objects")
+            try:
+                objects_ok = bool(objects_bank.save(
+                    run_id=run_id, call_ids=list(obj_call_ids or ())))
+            except Exception as obj_exc:  # noqa: BLE001
+                raise RuntimeError("候选场景物体库提交写盘失败，中止 COMMITTED 发布: %s" % obj_exc) from obj_exc
+            if not objects_ok:
+                raise RuntimeError("候选场景物体库提交写盘失败，中止 COMMITTED 发布")
+            txn.note_objects_bank_written()
 
         cand_bank = (hook_ctx or {}).get("bank") if isinstance(hook_ctx, dict) else None
         if cand_bank is not None and hasattr(cand_bank, "save"):

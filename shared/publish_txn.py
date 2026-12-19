@@ -106,7 +106,8 @@ def _pid_alive(pid: int) -> bool:
         return False
 
 class PublishTransaction:
-    def __init__(self, chapter_dir, *, expected_old=None, label: str = "") -> None:
+    def __init__(self, chapter_dir, *, expected_old=None, label: str = "",
+                 objects_bank_path=None) -> None:
         self.chapter = Path(chapter_dir)
         self.expected_old = str(expected_old or "")
         self.label = str(label or "")
@@ -125,6 +126,13 @@ class PublishTransaction:
         self._old_previous_zip_backup: Path | None = None
         self._staged_previous_zip: Path | None = None
         self.previous_backup_path: Path | None = None
+        # P1-A：全局物体库是发布组的外部成员。begin 时备份原始字节；事务内保存
+        # 成功后记下本次写入摘要；回滚/崩溃恢复只在文件仍是本次写入内容时还原，
+        # 若已有并发/其他章节更新则拒绝盲目覆盖并显式报回滚不完整。
+        self.objects_bank_path: Path | None = (
+            Path(objects_bank_path) if objects_bank_path else None)
+        self._objects_backup = None
+        self._objects_written_sha256: str | None = None
 
     # -- 锁 ---------------------------------------------------------------
     def _lock_owner(self):
@@ -180,7 +188,9 @@ class PublishTransaction:
                    "backup_dir": self.backup_dir.name,
                    "backed_up": self.existing, "created": self.created,
                    "had_previous_zip": self.had_previous_zip,
-                   "old_revision": self.old_revision, "detail": detail}
+                   "old_revision": self.old_revision, "detail": detail,
+                   "objects_bank_backup": self._objects_backup,
+                   "objects_bank_written_sha256": self._objects_written_sha256}
         try:
             _atomic_write_bytes(self.journal_path,
                                 json.dumps(payload, ensure_ascii=False,
@@ -216,6 +226,19 @@ class PublishTransaction:
                             "旧正式产物 revision 不符（期望 %s，实际 %s）——拒绝覆盖"
                             % (self.expected_old[:12], self.old_revision[:12]))
             self.backup_dir.mkdir(parents=True, exist_ok=True)
+            if self.objects_bank_path is not None:
+                bank = self.objects_bank_path
+                backup_name = "objects_bank.json.original"
+                existed = bank.is_file()
+                record = {"path": str(bank.resolve()), "existed": existed,
+                          "backup": backup_name}
+                if existed:
+                    raw = bank.read_bytes()
+                    record["sha256"] = hashlib.sha256(raw).hexdigest()
+                    (self.backup_dir / backup_name).write_bytes(raw)
+                elif bank.exists():
+                    raise PublishError("全局物体库路径存在但不是普通文件: %s" % bank)
+                self._objects_backup = record
             for name in PUBLISH_FILES:
                 src = self.chapter / name
                 if src.exists():
@@ -238,6 +261,45 @@ class PublishTransaction:
         except Exception:
             self._release()
             raise
+
+    def note_objects_bank_written(self) -> None:
+        """记账：本事务刚刚成功保存了全局物体库；失败回滚只还原这次写入."""
+        if self.objects_bank_path is None:
+            raise PublishError("本事务未登记 objects_bank_path")
+        if not self._begun or self._objects_backup is None:
+            raise PublishError("事务未 begin，不能登记物体库写入")
+        bank = self.objects_bank_path
+        if not bank.is_file():
+            raise PublishError("物体库写入后文件消失: %s" % bank)
+        self._objects_written_sha256 = hashlib.sha256(bank.read_bytes()).hexdigest()
+        # 把写入摘要记入 journal：即使进程在后续产物/自验期间崩溃，恢复入口也能
+        # 判断当前文件是否仍是本事务写入的那一版；是才恢复，否则拒绝盲目覆盖。
+        self._journal("begun")
+
+    def _rollback_objects_bank(self, failures: list, touched: list) -> None:
+        info = self._objects_backup
+        if not info or not self._objects_written_sha256 or self.objects_bank_path is None:
+            return
+        bank = self.objects_bank_path
+        try:
+            current_sha = (hashlib.sha256(bank.read_bytes()).hexdigest()
+                           if bank.is_file() else "")
+            if current_sha != self._objects_written_sha256:
+                failures.append("objects_bank: 检测到并发/其他章节更新，拒绝盲目覆盖")
+                return
+            if info.get("existed"):
+                src = self.backup_dir / str(info.get("backup") or "")
+                if not src.is_file():
+                    failures.append("objects_bank: 原始备份缺失")
+                    return
+                _atomic_write_bytes(bank, src.read_bytes())
+                touched.append("objects_bank.json")
+            elif bank.exists():
+                bank.unlink()
+                touched.append("objects_bank.json(removed)")
+            self._objects_written_sha256 = None
+        except Exception as exc:                                 # noqa: BLE001
+            failures.append("objects_bank: %s" % exc)
 
     def commit(self) -> None:
         if not self._begun:
@@ -294,6 +356,7 @@ class PublishTransaction:
                 touched.append("snapshots/step01_previous.zip(removed)")
         except Exception as exc:                                 # noqa: BLE001
             failures.append("snapshots/step01_previous.zip: %s" % exc)
+        self._rollback_objects_bank(failures, touched)
         if failures:
             # **绝不**把不完整回滚记成 rolled_back，也不释放锁：留着让恢复入口处理。
             _jnote = ""
@@ -436,6 +499,35 @@ def recover_pending(chapter_dir, *, lock_held: bool = False) -> dict:
             removed.append("snapshots/step01_previous.zip")
         except OSError as exc:
             failed.append("snapshots/step01_previous.zip: %s" % exc)
+    # P1-A：恢复本事务曾成功写入的外部全局物体库；只在文件仍是本事务写入的
+    # 内容时还原，其他章节/进程已更新则拒绝覆盖并保留 rollback_failed。
+    ext_info = journal.get("objects_bank_backup")
+    ext_written = journal.get("objects_bank_written_sha256")
+    if isinstance(ext_info, dict) and ext_written:
+        try:
+            ext_path = Path(str(ext_info.get("path") or ""))
+            if not str(ext_path):
+                failed.append("objects_bank: journal 未记录路径")
+            else:
+                current_sha = (hashlib.sha256(ext_path.read_bytes()).hexdigest()
+                               if ext_path.is_file() else "")
+                if current_sha != str(ext_written):
+                    failed.append("objects_bank: 检测到并发/其他章节更新，拒绝盲目覆盖")
+                elif ext_info.get("existed"):
+                    ext_src = backup / str(ext_info.get("backup") or "")
+                    if not ext_src.is_file():
+                        failed.append("objects_bank: 原始备份缺失")
+                    else:
+                        _atomic_write_bytes(ext_path, ext_src.read_bytes())
+                        restored.append("objects_bank.json")
+                        journal["objects_bank_written_sha256"] = None
+                else:
+                    if ext_path.exists():
+                        ext_path.unlink()
+                        removed.append("objects_bank.json")
+                    journal["objects_bank_written_sha256"] = None
+        except Exception as exc:                             # noqa: BLE001
+            failed.append("objects_bank: %s" % exc)
 
     _finish_journal(journal_p, journal,
                     "rollback_failed" if failed else "recovered",
