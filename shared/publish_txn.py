@@ -266,6 +266,197 @@ def _remove_registry_from_journal(journal: dict) -> None:
             objects_bank_registry_path(Path(str(info["path"]))), txn_id)
 
 
+def _is_sha256(value) -> bool:
+    return (isinstance(value, str) and len(value) == 64
+            and all(ch in "0123456789abcdef" for ch in value))
+
+
+def _validate_registry_journal_pair(reg: dict, journal: dict, bank_path) -> list[str]:
+    """校验登记与 journal 属于同一笔事务，且处于合法的写入阶段.
+
+    合法时序中两者不是所有字段同时相等：
+      * registry=begun/expected=None 可落后于 journal expected=digest（先写 journal）；
+      * registry 仍保留旧 expected，而 journal 已是 rolled_back/recovered/expected=None；
+      * journal=committed 时两边 expected 必须一致，当前库必须是该已提交字节。
+    身份（txn_id/路径/备份）、原始状态与阶段 expected 任一不一致都拒绝恢复。
+    """
+    errors: list[str] = []
+    add = errors.append
+    if not isinstance(reg, dict) or not isinstance(journal, dict):
+        return ["登记或 journal 不是对象"]
+    bank = Path(bank_path).resolve()
+    reg_txn = str(reg.get("txn_id") or "").strip()
+    j_txn = str(journal.get("txn_id") or "").strip()
+    if not reg_txn or not j_txn:
+        add("txn_id 缺失（登记=%r，journal=%r）" % (reg_txn, j_txn))
+    elif reg_txn != j_txn:
+        add("txn_id 不一致（登记=%s，journal=%s）" % (reg_txn, j_txn))
+    try:
+        chapter = Path(str(reg.get("chapter_dir") or "")).resolve()
+        reg_journal = Path(str(reg.get("journal") or "")).resolve()
+        expected_journal = (chapter / JOURNAL_NAME).resolve()
+        if reg_journal != expected_journal:
+            add("登记 journal 路径不属于登记章节")
+    except Exception as exc:                                     # noqa: BLE001
+        add("登记章节/journal 路径无法解析: %s" % exc)
+        chapter = None
+    try:
+        reg_bank = Path(str(reg.get("objects_bank_path") or "")).resolve()
+        if reg_bank != bank:
+            add("登记物体库规范化路径与读取目标不一致")
+    except Exception as exc:                                     # noqa: BLE001
+        add("登记物体库路径无法解析: %s" % exc)
+        reg_bank = None
+    info = journal.get("objects_bank_backup")
+    if not isinstance(info, dict):
+        add("journal 缺少 objects_bank_backup 身份")
+        return errors
+    raw_j_bank = str(info.get("path") or "").strip()
+    if not raw_j_bank:
+        add("journal 未记录物体库路径")
+    else:
+        try:
+            if Path(raw_j_bank).resolve() != bank:
+                add("journal 物体库规范化路径与登记不一致")
+        except Exception as exc:                                 # noqa: BLE001
+            add("journal 物体库路径无法解析: %s" % exc)
+
+    # 原始状态必须与 journal 的备份记录一致。
+    reg_orig = reg.get("original") if isinstance(reg.get("original"), dict) else {}
+    reg_existed = bool(reg_orig.get("existed"))
+    j_existed = bool(info.get("existed"))
+    reg_orig_sha = reg_orig.get("sha256") if reg_existed else None
+    j_orig_sha = info.get("sha256") if j_existed else None
+    if reg_existed != j_existed:
+        add("原始存在状态不一致（登记=%r，journal=%r）" % (reg_existed, j_existed))
+    elif reg_existed and (not _is_sha256(reg_orig_sha) or reg_orig_sha != j_orig_sha):
+        add("原始摘要不一致或缺失（登记=%r，journal=%r）" % (reg_orig_sha, j_orig_sha))
+    elif not reg_existed and (reg_orig_sha is not None or info.get("sha256") is not None):
+        add("原始不存在但记录了非空原始摘要")
+
+    # 备份身份：目录必须与 journal 的相对 backup_dir 指向同一处；文件名必须一致。
+    j_bdir_name = str(journal.get("backup_dir") or "").strip()
+    if (not j_bdir_name or Path(j_bdir_name).name != j_bdir_name
+            or j_bdir_name in (".", "..")):
+        add("journal backup_dir 身份无效: %r" % j_bdir_name)
+    if chapter is not None:
+        try:
+            if Path(str(reg.get("backup_dir") or "")).resolve() != (
+                    chapter / j_bdir_name).resolve():
+                add("登记备份目录与 journal backup_dir 不一致")
+        except Exception as exc:                                 # noqa: BLE001
+            add("备份目录路径无法解析: %s" % exc)
+    j_backup_name = str(info.get("backup") or "").strip()
+    reg_backup_name = str(reg.get("backup_name") or "").strip()
+    if (not j_backup_name or Path(j_backup_name).name != j_backup_name
+            or j_backup_name in (".", "..")):
+        add("journal 备份文件名身份无效: %r" % j_backup_name)
+    if not reg_backup_name:
+        add("登记缺少备份文件名身份")
+    elif reg_backup_name != j_backup_name:
+        add("登记备份文件名与 journal 不一致（登记=%r，journal=%r）"
+            % (reg_backup_name, j_backup_name))
+
+    # expected 摘要与阶段一致性。
+    reg_expected = reg.get("expected_sha256")
+    j_expected = journal.get("objects_bank_expected_sha256")
+    if j_expected is None and journal.get("objects_bank_written_sha256") is not None:
+        j_expected = journal.get("objects_bank_written_sha256")
+    if reg_expected is not None and not _is_sha256(reg_expected):
+        add("登记 expected_sha256 格式无效")
+    if j_expected is not None and not _is_sha256(j_expected):
+        add("journal expected_sha256 格式无效")
+    reg_state = str(reg.get("state") or "")
+    j_state = str(journal.get("state") or "")
+    if reg_state not in ("begun", "writing", "written"):
+        add("登记阶段无效: %r" % reg_state)
+    if j_state not in ("begun", "rollback_failed", "committed",
+                       "rolled_back", "recovered"):
+        add("journal 阶段无效: %r" % j_state)
+    if reg_state == "begun" and reg_expected is not None:
+        add("登记处于 begun 却已有预期写入摘要")
+    if reg_state in ("writing", "written"):
+        if not _is_sha256(reg_expected):
+            add("登记已进入 %s 但缺少预期写入摘要" % reg_state)
+        # 终态 rolled_back/recovered 会清空 journal expected（登记可能尚未来得及移除）；
+        # rollback_failed 也可能已在对象库恢复成功后清空 expected，但仅当当前库确为
+        # 原始状态才合法（下面 current 校验会限制）。其余情况必须保留同一写入摘要。
+        if j_state in ("begun", "rollback_failed", "committed"):
+            if j_expected is None:
+                if j_state != "rollback_failed":
+                    add("登记已进入 %s 但 journal 缺少必要写入摘要（疑似回退到写入前版本）"
+                        % reg_state)
+            elif not _is_sha256(j_expected):
+                add("登记已进入 %s 但 journal 的必要写入摘要格式无效" % reg_state)
+            elif _is_sha256(reg_expected) and j_expected != reg_expected:
+                add("登记与 journal 的预期写入摘要不一致")
+
+    if j_state == "committed":
+        if (reg_expected is None) != (j_expected is None):
+            add("committed journal 与登记的预期摘要阶段不一致")
+        elif (reg_expected is not None and j_expected != reg_expected):
+            add("committed journal 与登记的预期写入摘要不一致")
+    elif j_state in ("rolled_back", "recovered"):
+        # 回滚/恢复成功会把 journal expected 清空，而登记可能尚未来得及移除。
+        if (reg_expected is not None and j_expected is not None
+                and reg_expected != j_expected):
+            add("终态 journal 与登记的预期写入摘要不一致")
+    elif j_state in ("begun", "rollback_failed"):
+        # 当登记仍为 begun 时，journal 可以先于登记更新 expected（写前持久化顺序）。
+        # 登记已 writing/written 但 journal 缺 expected 的情况已在上方判定（仅
+        # rollback_failed + 当前库确为原始状态这一种合法阶段差异留给下方核实）。
+        pass
+
+    # 当前库的阶段约束：对于已经由恢复分类器处理的 expected 状态，第三方/候选
+    # 由分类器给出精确失败；这里只拦截分类器会漏过的未登记写入与终态不一致。
+    try:
+        current = _file_state(bank)
+    except Exception as exc:                                     # noqa: BLE001
+        add("读取当前物体库状态失败: %s" % exc)
+        current = None
+    orig_state = {"exists": reg_existed, "sha256": reg_orig_sha}
+    stage_expected = j_expected if j_expected is not None else reg_expected
+    if current is not None:
+        if j_state == "committed":
+            if stage_expected is not None:
+                if current != {"exists": True, "sha256": stage_expected}:
+                    add("journal 已 committed 但当前物体库不是该预期写入字节")
+            elif current != orig_state:
+                add("journal 已 committed（未登记物体写入）但当前物体库非原始状态")
+        elif j_state in ("rolled_back", "recovered"):
+            if current != orig_state:
+                add("journal 已 %s 但当前物体库不是原始状态（拒绝覆盖）" % j_state)
+        elif j_state in ("begun", "rollback_failed"):
+            if j_expected is None:
+                if current != orig_state:
+                    add("journal 缺少有效预期写入摘要且当前物体库已非原始状态（拒绝覆盖）")
+    return errors
+
+
+def _validate_journal_against_registry(journal: dict, chapter) -> list[str]:
+    """单章恢复入口的额外防线：若共享库存在登记，先核实它与 journal 同源同阶段."""
+    info = journal.get("objects_bank_backup") if isinstance(journal, dict) else None
+    if not isinstance(info, dict) or not str(info.get("path") or "").strip():
+        return []
+    try:
+        bank = Path(str(info["path"])).resolve()
+    except Exception as exc:                                     # noqa: BLE001
+        return ["journal 物体库路径无法解析: %s" % exc]
+    reg_path = objects_bank_registry_path(bank)
+    if not reg_path.exists():
+        return []
+    try:
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        return ["共享物体库登记不可读: %s" % exc]
+    if not isinstance(reg, dict) or reg.get("schema") != "step01.objects_bank_txn/1":
+        return ["共享物体库登记格式无效"]
+    errors = _validate_registry_journal_pair(reg, journal, bank)
+    if Path(str(reg.get("chapter_dir") or "")).resolve() != Path(chapter).resolve():
+        errors.append("登记所属章节与当前恢复章节不一致")
+    return errors
+
+
 def _settle_registered_objects_txn(bank_path, *, active_chapter=None) -> None:
     """在已持有全书写锁时：恢复或拒绝任何未结束的共享物体库发布事务.
 
@@ -302,6 +493,18 @@ def _settle_registered_objects_txn(bank_path, *, active_chapter=None) -> None:
     except Exception as exc:                                     # noqa: BLE001
         raise ObjectsBankUnavailableError(
             "物体库事务登记定位失败 txn_id=%s: %s" % (txn_id, exc)) from exc
+    try:
+        journal_obj = json.loads(expected_journal.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ObjectsBankUnavailableError(
+            "物体库事务 txn_id=%s 的 journal 不可读，禁止恢复或读取: %s"
+            % (txn_id, exc)) from exc
+    identity_errors = _validate_registry_journal_pair(reg, journal_obj, bank)
+    if identity_errors:
+        raise ObjectsBankUnavailableError(
+            "共享物体库登记与 journal 身份/阶段不一致（txn_id=%s），禁止恢复或读取；"
+            "已保留登记、journal、备份及当前文件: %s"
+            % (txn_id, "; ".join(identity_errors)))
     same_active = (
         active_chapter is not None
         and Path(active_chapter).resolve() == chapter
@@ -550,6 +753,7 @@ class PublishTransaction:
             "chapter_dir": str(self.chapter.resolve()),
             "journal": str(self.journal_path.resolve()),
             "backup_dir": str(self.backup_dir.resolve()),
+            "backup_name": info.get("backup"),
             "original": {
                 "existed": bool(info.get("existed")),
                 "sha256": info.get("sha256"),
@@ -874,6 +1078,11 @@ def recover_pending(chapter_dir, *, lock_held: bool = False,
     except (OSError, json.JSONDecodeError) as exc:
         return {"ok": False, "state": "unreadable", "restored": [], "removed": [],
                 "failed": ["journal 不可读: %s" % exc]}
+    identity_errors = _validate_journal_against_registry(journal, chapter)
+    if identity_errors:
+        # 身份/阶段不一致时绝不恢复、不顺带清登记：保留全部证据供人工判定。
+        return {"ok": False, "state": "identity_mismatch", "restored": [], "removed": [],
+                "failed": identity_errors}
     state = str(journal.get("state") or "")
     if state in ("recovered", "rolled_back", "committed"):
         _remove_registry_from_journal(journal)

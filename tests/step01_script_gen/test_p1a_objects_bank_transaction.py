@@ -815,3 +815,224 @@ def test_p1a_30_other_chapter_reader_removes_uncommitted_new_bank_when_original_
     assert not reg_path.exists()
     journal = json.loads((chapter / pt.JOURNAL_NAME).read_text(encoding="utf-8"))
     assert journal["state"] == "recovered"
+
+
+# ---------------------------------------------------------------------------
+# P1-A.3：恢复前登记/journal 身份与阶段一致性（不会误拒合法阶段差异）。
+# ---------------------------------------------------------------------------
+def test_p1a_31_previous_committed_journal_mismatch_rejected_by_read_and_publish(tmp_path):
+    bank_dir, original = _seed_bank(tmp_path)
+    chapter = tmp_path / "chapter_shared_history"
+    chapter.mkdir()
+    # A real previous transaction commits another value on the same chapter/share.
+    prev = SceneObjectsBank(str(bank_dir))
+    prev.load()
+    prev.register_object({"identifier": "PrevCommitted", "length_m": 2.0,
+                          "width_m": 1.0}, 2)
+    prev.prepare_in_memory(run_id="prev-run", call_ids=["prev-call"])
+    txn_prev = pt.PublishTransaction(
+        chapter, label="txn-prev", objects_bank_path=prev.bank_path,
+        objects_bank_expected=prev.baseline_state,
+    )
+    txn_prev.begin()
+    txn_prev.write_objects_bank(prev, run_id="prev-run", call_ids=["prev-call"])
+    txn_prev.commit()
+    prev_journal_bytes = (chapter / pt.JOURNAL_NAME).read_bytes()
+    prev_journal = json.loads(prev_journal_bytes)
+    assert prev_journal["state"] == "committed"
+    assert "PrevCommitted" in bank_dir.joinpath("objects_bank.json").read_text(encoding="utf-8")
+
+    # Current transaction writes uncommitted value 3; crash before commit.
+    cur = SceneObjectsBank(str(bank_dir))
+    cur.load()
+    cur.register_object({"identifier": "UncommittedValue3", "length_m": 3.0,
+                         "width_m": 1.5}, 3)
+    cur.prepare_in_memory(run_id="cur-run", call_ids=["cur-call"])
+    txn_cur = pt.PublishTransaction(
+        chapter, label="txn-current", objects_bank_path=cur.bank_path,
+        objects_bank_expected=cur.baseline_state,
+    )
+    txn_cur.begin()
+    written = txn_cur.write_objects_bank(cur, run_id="cur-run", call_ids=["cur-call"])
+    assert b"UncommittedValue3" in written["payload"]
+    _crash_with_dead_pid_locks(txn_cur)
+    reg_path = pt.objects_bank_registry_path(cur.bank_path)
+    # Fault injection: overwrite current journal with the previous real committed journal.
+    (chapter / pt.JOURNAL_NAME).write_bytes(prev_journal_bytes)
+
+    # Reader entry must reject identity mismatch, not accept previous committed state.
+    with pytest.raises(pt.ObjectsBankUnavailableError) as excinfo:
+        SceneObjectsBank(str(bank_dir)).load()
+    msg = str(excinfo.value)
+    assert "身份/阶段不一致" in msg and "txn_id 不一致" in msg
+    assert bank_dir.joinpath("objects_bank.json").read_bytes() == written["payload"]
+    assert (chapter / pt.JOURNAL_NAME).read_bytes() == prev_journal_bytes
+    assert reg_path.is_file()
+    assert json.loads(reg_path.read_text(encoding="utf-8"))["txn_id"] == txn_cur.txn_id
+
+    # Publish entry must reject the same mismatch before starting any new transaction.
+    attempt_chapter = tmp_path / "chapter_attempt_after_mismatch"
+    attempt_chapter.mkdir()
+    attempt = pt.PublishTransaction(
+        attempt_chapter, label="txn-attempt", objects_bank_path=cur.bank_path,
+        objects_bank_expected={"exists": True, "sha256": pt._bytes_sha256(written["payload"])},
+    )
+    with pytest.raises(pt.ObjectsBankUnavailableError) as excinfo2:
+        attempt.begin()
+    assert "身份/阶段不一致" in str(excinfo2.value) and "txn_id 不一致" in str(excinfo2.value)
+    assert bank_dir.joinpath("objects_bank.json").read_bytes() == written["payload"]
+    assert (chapter / pt.JOURNAL_NAME).read_bytes() == prev_journal_bytes
+    assert reg_path.is_file()
+
+
+def test_p1a_32_same_txn_early_journal_rewind_without_expected_rejected(tmp_path):
+    txn, chapter, bank, original = _begin_direct_txn(tmp_path)
+    early_journal_bytes = (chapter / pt.JOURNAL_NAME).read_bytes()
+    early = json.loads(early_journal_bytes)
+    assert early["txn_id"] == txn.txn_id and early["state"] == "begun"
+    assert early["objects_bank_expected_sha256"] is None
+    written = txn.write_objects_bank(bank, run_id="run-new", call_ids=["new-call"])
+    _crash_with_dead_pid_locks(txn)
+    reg_path = pt.objects_bank_registry_path(bank.bank_path)
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert reg["state"] == "written" and reg["expected_sha256"] == written["expected_sha256"]
+    # Fault injection: rewind the SAME txn's journal to pre-write begun snapshot.
+    (chapter / pt.JOURNAL_NAME).write_bytes(early_journal_bytes)
+
+    with pytest.raises(pt.ObjectsBankUnavailableError) as excinfo:
+        SceneObjectsBank(str(bank.bank_path.parent)).load()
+    msg = str(excinfo.value)
+    assert "身份/阶段不一致" in msg and "缺少必要写入摘要" in msg
+    assert bank.bank_path.read_bytes() == written["payload"]
+    assert (chapter / pt.JOURNAL_NAME).read_bytes() == early_journal_bytes
+    assert reg_path.is_file()
+    assert json.loads(reg_path.read_text(encoding="utf-8"))["txn_id"] == txn.txn_id
+
+    attempt_chapter = tmp_path / "chapter_attempt_rewind"
+    attempt_chapter.mkdir()
+    attempt = pt.PublishTransaction(
+        attempt_chapter, label="txn-attempt-rewind", objects_bank_path=bank.bank_path,
+        objects_bank_expected={"exists": True, "sha256": pt._bytes_sha256(original)},
+    )
+    with pytest.raises(pt.ObjectsBankUnavailableError) as excinfo2:
+        attempt.begin()
+    assert "缺少必要写入摘要" in str(excinfo2.value)
+    assert bank.bank_path.read_bytes() == written["payload"]
+    assert (chapter / pt.JOURNAL_NAME).read_bytes() == early_journal_bytes
+    assert reg_path.is_file()
+
+
+def test_p1a_33_journal_ahead_of_registry_writeahead_stage_recovers(tmp_path, monkeypatch):
+    txn, chapter, bank, original = _begin_direct_txn(tmp_path)
+    real_write_registry = txn._write_registry
+
+    def die_before_registry_writing(state):
+        if state == "writing":
+            raise SystemExit("simulated crash after journal expected before registry writing")
+        return real_write_registry(state)
+
+    monkeypatch.setattr(txn, "_write_registry", die_before_registry_writing)
+    with pytest.raises(SystemExit):
+        txn.write_objects_bank(bank, run_id="run-writeahead", call_ids=["wa-call"])
+    journal = json.loads((chapter / pt.JOURNAL_NAME).read_text(encoding="utf-8"))
+    reg = json.loads(pt.objects_bank_registry_path(bank.bank_path).read_text(encoding="utf-8"))
+    # Legitimate ordering: journal has expected, registry is still at begun/None; bank untouched.
+    assert journal["state"] == "begun" and journal["objects_bank_expected_sha256"]
+    assert reg["state"] == "begun" and reg["expected_sha256"] is None
+    assert bank.bank_path.read_bytes() == original
+    _crash_with_dead_pid_locks(txn)
+    reader = SceneObjectsBank(str(bank.bank_path.parent))
+    loaded = reader.load()
+    assert "ABCraft" not in loaded["objects"]
+    assert bank.bank_path.read_bytes() == original
+    assert reader.baseline_state == {
+        "exists": True, "sha256": pt._bytes_sha256(original)}
+    assert not pt.objects_bank_registry_path(bank.bank_path).exists()
+    assert json.loads((chapter / pt.JOURNAL_NAME).read_text(encoding="utf-8"))["state"] == "recovered"
+
+
+def test_p1a_34_committed_journal_before_registry_cleanup_is_visible(tmp_path, monkeypatch):
+    txn, chapter, bank, original = _begin_direct_txn(tmp_path)
+    written = txn.write_objects_bank(bank, run_id="run-new", call_ids=["new-call"])
+
+    def die_before_registry_removal():
+        raise SystemExit("simulated crash after committed journal before registry cleanup")
+
+    monkeypatch.setattr(txn, "_remove_registry", die_before_registry_removal)
+    with pytest.raises(SystemExit):
+        txn.commit()
+    journal = json.loads((chapter / pt.JOURNAL_NAME).read_text(encoding="utf-8"))
+    reg = json.loads(pt.objects_bank_registry_path(bank.bank_path).read_text(encoding="utf-8"))
+    assert journal["state"] == "committed"
+    assert journal["objects_bank_expected_sha256"] == written["expected_sha256"]
+    assert reg["state"] == "written" and reg["expected_sha256"] == written["expected_sha256"]
+    _crash_with_dead_pid_locks(txn)
+
+    reader = SceneObjectsBank(str(bank.bank_path.parent))
+    loaded = reader.load()
+    assert "ABCraft" in loaded["objects"]
+    assert bank.bank_path.read_bytes() == written["payload"]
+    assert reader.baseline_state == {
+        "exists": True, "sha256": pt._bytes_sha256(written["payload"])}
+    assert not pt.objects_bank_registry_path(bank.bank_path).exists()
+    assert json.loads((chapter / pt.JOURNAL_NAME).read_text(encoding="utf-8"))["state"] == "committed"
+
+
+def test_p1a_35_rolled_back_journal_before_registry_cleanup_restores_original(tmp_path, monkeypatch):
+    txn, chapter, bank, original = _begin_direct_txn(tmp_path)
+    txn.write_objects_bank(bank, run_id="run-new", call_ids=["new-call"])
+
+    def die_before_registry_removal():
+        raise SystemExit("simulated crash after rolled_back journal before registry cleanup")
+
+    monkeypatch.setattr(txn, "_remove_registry", die_before_registry_removal)
+    with pytest.raises(SystemExit):
+        txn.rollback("simulated rollback completed before registry cleanup")
+    journal = json.loads((chapter / pt.JOURNAL_NAME).read_text(encoding="utf-8"))
+    reg = json.loads(pt.objects_bank_registry_path(bank.bank_path).read_text(encoding="utf-8"))
+    # Legitimate terminal-stage difference: journal cleared expected; registry still has old one.
+    assert journal["state"] == "rolled_back"
+    assert journal["objects_bank_expected_sha256"] is None
+    assert reg["state"] == "written" and reg["expected_sha256"] is not None
+    assert bank.bank_path.read_bytes() == original
+    _crash_with_dead_pid_locks(txn)
+
+    reader = SceneObjectsBank(str(bank.bank_path.parent))
+    loaded = reader.load()
+    assert "BaselineCrate" in loaded["objects"] and "ABCraft" not in loaded["objects"]
+    assert bank.bank_path.read_bytes() == original
+    assert reader.baseline_state == {
+        "exists": True, "sha256": pt._bytes_sha256(original)}
+    assert not pt.objects_bank_registry_path(bank.bank_path).exists()
+    assert json.loads((chapter / pt.JOURNAL_NAME).read_text(encoding="utf-8"))["state"] == "rolled_back"
+
+
+@pytest.mark.parametrize("bank_restored,should_recover", [(True, True), (False, False)])
+def test_p1a_36_rollback_failed_with_cleared_expected_requires_original_bank_bytes(
+        tmp_path, bank_restored, should_recover):
+    txn, chapter, bank, original = _begin_direct_txn(tmp_path)
+    written = txn.write_objects_bank(bank, run_id="run-new", call_ids=["new-call"])
+    if bank_restored:
+        bank.bank_path.write_bytes(original)
+    journal_p = chapter / pt.JOURNAL_NAME
+    journal = json.loads(journal_p.read_text(encoding="utf-8"))
+    journal["state"] = "rollback_failed"
+    journal["objects_bank_expected_sha256"] = None
+    journal["detail"] = "partial rollback: bank restored but chapter files pending"
+    journal_p.write_text(json.dumps(journal, ensure_ascii=False, indent=1), encoding="utf-8")
+    _crash_with_dead_pid_locks(txn)
+    reg_path = pt.objects_bank_registry_path(bank.bank_path)
+    if should_recover:
+        reader = SceneObjectsBank(str(bank.bank_path.parent))
+        loaded = reader.load()
+        assert "BaselineCrate" in loaded["objects"] and "ABCraft" not in loaded["objects"]
+        assert bank.bank_path.read_bytes() == original
+        assert not reg_path.exists()
+        assert json.loads(journal_p.read_text(encoding="utf-8"))["state"] == "recovered"
+    else:
+        with pytest.raises(pt.ObjectsBankUnavailableError) as excinfo:
+            SceneObjectsBank(str(bank.bank_path.parent)).load()
+        msg = str(excinfo.value)
+        assert "身份/阶段不一致" in msg and "拒绝覆盖" in msg
+        assert bank.bank_path.read_bytes() == written["payload"]
+        assert reg_path.is_file()
