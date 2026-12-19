@@ -13,7 +13,9 @@
 """
 
 import copy
+import hashlib
 import json
+import os
 from pathlib import Path
 
 
@@ -40,6 +42,12 @@ _EMPTY_BANK: dict = {
     "objects": {},
     "meta": {"last_updated_chapter": 0, "total_objects": 0},
 }
+
+
+def _render_json_bytes(obj: dict) -> bytes:
+    """与 `atomic_dump_json(path, obj, ensure_ascii=False, indent=2)` 同字节输出."""
+    text = json.dumps(obj, ensure_ascii=False, indent=2)
+    return text.replace("\n", os.linesep).encode("utf-8")
 
 
 #: 条目上保留的**来源调用**引用条数上限（最近 N 次，去重）：bank 的字段只表达
@@ -81,6 +89,8 @@ class SceneObjectsBank:
         self._created: set = set()
         #: 已按旧 save 口径完成内存准备（别名合并/统计/来源盖章），尚未落盘。
         self._prepared = False
+        #: 候选开始时的磁盘基线（存在性+原始字节摘要）；全书写锁内据此拒绝陈旧覆盖。
+        self._baseline_state: dict | None = None
 
     @property
     def bank_path(self) -> Path:
@@ -92,10 +102,26 @@ class SceneObjectsBank:
         """本次运行是否有待提交的候选变更（预提取准备/登记过，尚未落盘）."""
         return bool(self._prepared or self._touched or self._created)
 
+    @property
+    def baseline_state(self) -> dict:
+        """候选加载/准备时的磁盘基线（供 PublishTransaction 陈旧候选校验）."""
+        if self._baseline_state is None:
+            self._baseline_state = self._capture_disk_state()
+        return dict(self._baseline_state)
+
+    def _capture_disk_state(self) -> dict:
+        if not self._bank_path.exists():
+            return {"exists": False, "sha256": None}
+        if not self._bank_path.is_file():
+            raise OSError("物体库路径不是普通文件: %s" % self._bank_path)
+        return {"exists": True,
+                "sha256": hashlib.sha256(self._bank_path.read_bytes()).hexdigest()}
+
     # -- 读写 ----------------------------------------------------------------
 
     def load(self) -> dict:
         """从磁盘加载 bank，不存在则返回空结构."""
+        self._baseline_state = self._capture_disk_state()
         if self._bank_path.exists():
             try:
                 with open(self._bank_path, "r", encoding="utf-8") as f:
@@ -129,6 +155,8 @@ class SceneObjectsBank:
         盖章后的 `self._data`，因此只把**磁盘写入**推迟到 COMMITTED 发布事务。
         幂等：已准备且未再登记时不重盖时间。
         """
+        if self._baseline_state is None:
+            self._baseline_state = self._capture_disk_state()
         if self._prepared and not self._touched and not self._created:
             return True
         self._data = self._build_save_candidate(run_id, call_ids)
@@ -136,6 +164,31 @@ class SceneObjectsBank:
         self._created.clear()
         self._prepared = True
         return True
+
+    def render_pending_bytes(self, run_id: str = "", call_ids=None) -> tuple[dict, bytes]:
+        """在内存里生成最终候选与精确写入字节（不落盘、不改 self._data）.
+
+        全书写锁内先把该字节摘要写入 journal 作为 expected digest，再原子替换；
+        序列化口径与 `atomic_dump_json(..., ensure_ascii=False, indent=2)` 一致。
+        """
+        if self._prepared and not self._touched and not self._created:
+            cand = copy.deepcopy(self._data)
+        else:
+            cand = self._build_save_candidate(run_id, call_ids)
+        payload = _render_json_bytes(cand)
+        return cand, payload
+
+    def mark_published(self, cand: dict) -> None:
+        """事务已验证落盘字节后，才确认内存状态并推进基线."""
+        payload = _render_json_bytes(cand)
+        self._data = cand
+        self._touched.clear()
+        self._created.clear()
+        self._prepared = False
+        self._baseline_state = {
+            "exists": True,
+            "sha256": hashlib.sha256(payload).hexdigest(),
+        }
 
     def save(self, run_id: str = "", call_ids=None) -> bool:
         """原子写入：**在候选副本上**盖来源，写盘成功后才确认内存状态、消费本次变更.
@@ -154,28 +207,48 @@ class SceneObjectsBank:
 
         Returns: `True` = 真的写进了盘（调用方据此才可以说"已保存"）。
         """
-        if self._prepared and not self._touched and not self._created:
-            _cand = copy.deepcopy(self._data)
-        else:
-            _cand = self._build_save_candidate(run_id, call_ids)
-        # **统一失败出口**（复核 2026-10-02 之九 P2）：目录创建、临时写入、替换三步里，
-        # 原来只有后两步在异常边界内——注入目录创建失败（父路径被文件占住 / 只读）时
-        # 直接抛 `OSError`，调用方拿到的是异常而不是 `False`，"失败保留基线、可重试"
-        # 这条约定在**第一步**就断了。现在三步同一边界，且写盘统一走
-        # `shared.json_io.atomic_dump_json`（它正是"写临时文件 + 替换 + 失败清理"的共享
-        # 实现；临时文件名 `<path>.tmp` 与本模块原来拼的逐字相同）。
+        # P1-A.1：直接 save 也走同一把全书写锁，并在锁内拒绝陈旧基线覆盖。
+        # 发布路径由 PublishTransaction.write_objects_bank 负责写前 journal；
+        # 该路径不调用本方法（避免在已持锁时重入），而使用 render_pending_bytes。
         try:
-            self._bank_dir.mkdir(parents=True, exist_ok=True)
             from shared.json_io import atomic_dump_json
-            atomic_dump_json(self._bank_path, _cand, ensure_ascii=False, indent=2)
-        except (OSError, ValueError, TypeError) as e:
+            from shared.publish_txn import (
+                ObjectsBankWriteLock, PublishError, _atomic_write_bytes,
+            )
+            self._bank_dir.mkdir(parents=True, exist_ok=True)
+            with ObjectsBankWriteLock(self._bank_path, label="objects-bank-save"):
+                if self._baseline_state is None:
+                    self._baseline_state = self._capture_disk_state()
+                current = self._capture_disk_state()
+                if current != self._baseline_state:
+                    print("[bank] 保存场景物体库被拒：磁盘基线已变化（其他章节/进程已更新，"
+                          "本次候选陈旧；盘上原样保留）")
+                    return False
+                cand, payload = self.render_pending_bytes(run_id, call_ids)
+                expected = {"exists": True,
+                            "sha256": hashlib.sha256(payload).hexdigest()}
+                original_raw = (self._bank_path.read_bytes() if current["exists"] else None)
+                try:
+                    atomic_dump_json(self._bank_path, cand, ensure_ascii=False, indent=2)
+                    actual = self._capture_disk_state()
+                    if actual != expected:
+                        raise OSError("物体库写入后回读摘要不符")
+                except Exception:
+                    # 注入失败/异常只允许保留原基线；若字节已被改动则恢复原始字节。
+                    try:
+                        if self._capture_disk_state() != current:
+                            if original_raw is not None:
+                                _atomic_write_bytes(self._bank_path, original_raw)
+                            elif self._bank_path.exists():
+                                self._bank_path.unlink()
+                    except Exception:                             # noqa: BLE001
+                        pass
+                    raise
+                self.mark_published(cand)
+                return True
+        except (OSError, ValueError, TypeError, PublishError) as e:
             print(f"[bank] 保存场景物体库失败（**盘上文件原样保留**，本次变更待重试）: {e}")
             return False
-        self._data = _cand
-        self._touched.clear()
-        self._created.clear()
-        self._prepared = False
-        return True
 
     def _stamp_run_id(self, data: dict, run_id: str, call_ids=None) -> dict:
         """把来源记到**副本** `data` 的 meta 与本次登记过的条目上（不改 `self._data`）."""
