@@ -103,12 +103,23 @@ def row_unrepresentable(row) -> bool:
     `single_sec` 是整条未切分估时；只要存在合法句末切分（playable=True），
     超过单镜上限也不应送修。仅为旧调用方构造、尚无 playable 字段的行保留秒数兜底。
     """
-    if "playable" in row:
+    # `playable` 是 voices() 现行字段；`representable` 是同一判据的兼容别名。
+    if row.get("playable") is not None:
         return not bool(row.get("playable"))
+    if row.get("representable") is not None:
+        return not bool(row.get("representable"))
     return float(row.get("single_sec") or 0.0) > single_shot_sec()
 
 
 def _fact_evidence_texts(row) -> list[str]:
+    bindings = row.get("fact_bindings")
+    if isinstance(bindings, list) and bindings:
+        out = []
+        for binding in bindings:
+            if isinstance(binding, dict):
+                out.extend(str(e).strip() for e in (binding.get("evidence") or [])
+                           if str(e).strip())
+        return out
     return [str(e).strip() for e in (row.get("evidence") or []) if str(e).strip()]
 
 
@@ -127,6 +138,44 @@ def _is_exact_fact_evidence(text: str, row) -> bool:
     return bool(evs) and all(str(text or "").strip() == ev for ev in evs)
 
 
+def _fact_voice_targets(fact: dict) -> list[tuple[int, int]]:
+    """事实实际声明的全部承载 (event,beat)（1 起）：顶层主承载 + carriers 去重保序."""
+    targets: list[tuple[int, int]] = []
+
+    def _add(event, beat):
+        if (isinstance(event, int) and not isinstance(event, bool)
+                and isinstance(beat, int) and not isinstance(beat, bool)
+                and event >= 1 and beat >= 1 and (event, beat) not in targets):
+            targets.append((event, beat))
+
+    _add(fact.get("event"), fact.get("beat"))
+    cars = fact.get("carriers")
+    if isinstance(cars, list):
+        for item in cars:
+            if isinstance(item, dict):
+                _add(item.get("event"), item.get("beat"))
+    return targets
+
+
+def _carrier_evidence_units(full_evidence: str, targets: list, own_text: str) -> list[str]:
+    """本条声音在一条事实里实际负责的证据单元.
+
+    单载体：整段 evidence 都由它负责（保持原口径）。
+    多载体：每条声音只负责自己实际说出的那部分证据；多句证据由各载体共同覆盖，
+    不能要求 D5 独立包含 D6 的整句（反之亦然）。own_text 必须逐字出现在证据里才
+    建立该行级责任；否则不授予“完整证据覆盖”宽限，交回保守的 11s 候选上限。
+    """
+    full = str(full_evidence or "").strip()
+    if not full:
+        return []
+    if len(targets) <= 1:
+        return [full]
+    own = str(own_text or "").strip()
+    if own and own in full:
+        return [own]
+    return []
+
+
 def _han(text):
     return len(_HAN.findall(text))
 
@@ -143,8 +192,23 @@ def voices(answer, ids=None):
             counts[kind] += 1
             text = str(beat.get("voice_text") or "").strip()
             check = _check(kind, text, single_shot_sec())
-            bound = [f for f in answer["facts"] if f["event"] == ei + 1
-                     and f["beat"] == bi + 1 and f.get("carrier") == "voice"]
+            bound, bindings = [], []
+            for fi, fact in enumerate(answer.get("facts") or [], 1):
+                if not isinstance(fact, dict) or fact.get("carrier") != "voice":
+                    continue
+                targets = _fact_voice_targets(fact)
+                if (ei + 1, bi + 1) not in targets:
+                    continue
+                bound.append(fact)
+                bindings.append({
+                    "fact_index": fi,
+                    "claim": str(fact.get("claim") or ""),
+                    "evidence": _carrier_evidence_units(
+                        str(fact.get("evidence") or ""), targets, text),
+                    "carrier_count": len(targets),
+                    "shared_carrier": len(targets) > 1,
+                    "is_primary": (fact.get("event"), fact.get("beat")) == (ei + 1, bi + 1),
+                })
             uid = (ids or {}).get((ei, bi)) or ("D" if kind == "dialogue" else "N") + str(counts[kind])
             rows.append({"id": uid, "event": ei, "beat": bi, "kind": kind,
                          "speaker": str(beat.get("speaker") or "").strip(),
@@ -152,8 +216,10 @@ def voices(answer, ids=None):
                          "beat_source": str(beat.get("source") or "").strip(),
                          "claims": [f["claim"] for f in bound],
                          "evidence": [str(f.get("evidence") or "") for f in bound],
+                         "fact_bindings": bindings,
                          "sec": round(_estimate_duration(text), 2),
-                         "single_sec": check["est_sec"], "playable": check["representable"]})
+                         "single_sec": check["est_sec"], "playable": check["representable"],
+                         "representable": check["representable"]})
     return rows
 
 
@@ -579,7 +645,14 @@ def _menu_records(row, ranked, pool, *, trim=False):
         used = 0
         # 证据位优先展示**不以逗号截断**的候选（句末收尾或去尾后的完整片段）；
         # 逗号结尾的窗口仍留在池/排名里，但不占证据展示位。
-        aligned = [c for c in pool if c["claim_aligned"] and not _ends_clause(c["text"])]
+        # `claim_aligned` 只检查候选是证据的子串；完整证据**加上下文**的候选方向相反
+        # （evidence in text），必须也进证据位。完整证据候选即使末尾接续文字也不靠
+        # 逗号残句补位，优先保留；残句仍须 closed 才能占证据位。
+        aligned = [
+            c for c in pool
+            if (c["claim_aligned"] or c.get("fact_complete"))
+            and (c.get("fact_complete") or not _ends_clause(c["text"]))
+        ]
         # 完整覆盖绑定证据的候选优先；其中逐字等于证据原句的最保守候选排最前，
         # 避免 (11s,15s] 宽限进来的更长上下文挤掉仅保留必达事实的合法替换。
         for rec in sorted(aligned, key=lambda c: (

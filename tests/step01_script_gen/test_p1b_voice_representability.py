@@ -153,3 +153,90 @@ def test_comma_cut_across_shots_is_still_rejected_by_line_span_gate():
     whole = left + right
     hit, joinable, span = _line_span_in_units(whole, [left, right])
     assert hit is False and joinable is True and span == []
+
+
+# ---------------------------------------------------------------------------
+# P1-B.1 边界收口：多载体共同证明 / 完整证据加语境菜单 / representable 兼容。
+# ---------------------------------------------------------------------------
+def test_multi_carrier_voices_each_get_claim_protection_and_shared_evidence_scope():
+    first = "请把门关好，不要让冷风灌进来。"
+    second = "我这就去关门，请稍等片刻。"
+    novel = "甲说道：“" + first + "”\n乙说道：“" + second + "”\n"
+    evidence = "甲说道：“" + first + "”乙说道：“" + second + "”"
+    claim = "甲请乙关门，乙答应立刻去关"
+    answer = {
+        "characters": ["甲", "乙"],
+        "events": [
+            {"summary": "甲提出请求", "beats": [
+                _beat("甲请求关门", "甲说道", "dialogue", first, "甲")]},
+            {"summary": "乙答应", "beats": [
+                _beat("乙应答", "乙说道", "dialogue", second, "乙")]},
+        ],
+        "facts": [{
+            "claim": claim, "evidence": evidence, "event": 1, "beat": 1,
+            "carrier": "voice",
+            "carriers": [{"event": 1, "beat": 1}, {"event": 2, "beat": 1}],
+        }],
+    }
+    rows = vr.voices(answer)
+    assert [r["id"] for r in rows] == ["D1", "D2"]
+    assert rows[0]["claims"] == [claim] and rows[1]["claims"] == [claim]
+    # Both rows carry the shared fact, but each is scoped to its own verbatim evidence.
+    b1, b2 = rows[0]["fact_bindings"][0], rows[1]["fact_bindings"][0]
+    assert b1["shared_carrier"] and b2["shared_carrier"]
+    assert b1["evidence"] == [first] and b2["evidence"] == [second]
+    assert vr._covers_fact_evidence(first, rows[0]) is True
+    assert vr._covers_fact_evidence(second, rows[0]) is False
+    assert vr._covers_fact_evidence(second, rows[1]) is True
+    # In over-budget trim both voices are protected from deletion; neither is a free cut.
+    ctx = vr.prepare(answer, novel, budget_max=0.5)
+    assert ctx is not None and ctx["scope"] == "trim"
+    by_id = {r["id"]: r for r in ctx["rows"]}
+    for rid in ("D1", "D2"):
+        assert by_id[rid]["editable"] is True
+        assert by_id[rid]["claims"] == [claim]
+        assert by_id[rid]["deletable"] is False
+
+
+def test_context_bearing_full_evidence_candidate_precedes_shorter_fragments_in_menu():
+    evidence = "核心证据完整句子。"
+    context = "前文语境，核心证据完整句子。后文少量补充。"
+    assert evidence in context and context != evidence
+    row = {
+        "claims": ["一个需要完整保存的事实"],
+        "fact_bindings": [{"evidence": [evidence], "carrier_count": 1,
+                           "shared_carrier": False, "is_primary": True}],
+    }
+    assert vr._covers_fact_evidence(context, row) is True
+    assert vr._covers_fact_evidence(evidence, row) is True
+
+    def rec(text, *, han, closed=True, aligned=False):
+        return {"text": text, "han": han, "sec": 5.0, "closed": closed,
+                "claim_aligned": aligned, "fact_complete": vr._covers_fact_evidence(text, row),
+                "fact_exact": vr._is_exact_fact_evidence(text, row),
+                "line": 0, "start": 0, "origin": "own"}
+
+    short1 = rec("核心证据", han=4, aligned=True)
+    short2 = rec("完整句子。", han=5, aligned=True)
+    # No candidate equals evidence verbatim; only a longer context-bearing candidate covers it.
+    contextual = rec(context, han=len(context), closed=True, aligned=False)
+    assert contextual["fact_complete"] is True and contextual["fact_exact"] is False
+    assert contextual["claim_aligned"] is False
+    pool = [short1, short2, contextual]
+    menu = vr._menu_records(row, [short1, short2, contextual], pool, trim=False)
+    assert menu[0] == context
+    assert menu.index(context) < menu.index(short1["text"])
+
+
+def test_representable_alias_and_missing_fields_keep_legacy_compatibility():
+    assert vr.row_unrepresentable({"representable": True, "single_sec": 99.0}) is False
+    assert vr.row_unrepresentable({"representable": False, "single_sec": 1.0}) is True
+    # playable is the current field and takes precedence if both aliases are present.
+    assert vr.row_unrepresentable(
+        {"playable": True, "representable": False, "single_sec": 99.0}) is False
+    assert vr.row_unrepresentable({"playable": False, "representable": True}) is True
+    # Legacy callers that only supply seconds still get the old fallback.
+    assert vr.row_unrepresentable({"single_sec": 16.0}) is True
+    assert vr.row_unrepresentable({"single_sec": 10.0}) is False
+    row = vr.voices(_answer())[0]
+    assert row["representable"] is row["playable"]
