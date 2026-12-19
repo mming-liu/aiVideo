@@ -1057,6 +1057,52 @@ def _strip_json_fences(text: str) -> str:
     return raw
 
 
+def _generate_script_outcome(
+    *,
+    system_prompt: str,
+    user_prompt: str,
+    metric_key: str,
+    novel_text: str,
+    plan: dict | None,
+    model: str | None = None,
+    timeout_sec: float | None = None,
+    temperature: float | None = None,
+) -> tuple[object, dict | None, Exception | None, Exception | None]:
+    """整稿请求/解析公共核心；返回 `(result, script, parse_error, call_error)`.
+
+    - `service.generate()` 抛错时作为 `call_error` 返回：GAP 原样再抛，
+      超限重生成由薄包装捕获并降级；构造/其他异常仍直接传播。
+    - `result.success=False` 原样返回 `result`，不解析、不输出日志。
+    - JSON 解析失败作为 `parse_error` 返回；`result.text` 清洗/解析的其他异常传播。
+    - 不检查空 `shots`：由各自调用方保持原有拦截语义。
+    """
+    _metrics_inc(metric_key)
+    service = create_service()
+    from _text_gen.deepseek_schema import SCRIPT_SCHEMA
+    req_kwargs = {
+        "system_prompt": system_prompt,
+        "user_prompt": user_prompt,
+        "json_schema": SCRIPT_SCHEMA,
+        "model": model,
+        "timeout_sec": timeout_sec,
+    }
+    if temperature is not None:
+        req_kwargs["temperature"] = temperature
+    req = TextGenerationRequest(**req_kwargs)
+    try:
+        result = service.generate(req)
+    except Exception as exc:
+        return None, None, None, exc
+    if not result.success:
+        return result, None, None, None
+    raw = _strip_json_fences(result.text)
+    try:
+        new_script = parse_response(raw, novel_text=novel_text, plan=plan)
+    except (ValueError, json.JSONDecodeError) as exc:
+        return result, None, exc, None
+    return result, new_script, None, None
+
+
 def _generate_and_parse_script(
     *,
     system_prompt: str,
@@ -1069,31 +1115,23 @@ def _generate_and_parse_script(
     timeout_sec: float | None = None,
 ) -> dict | None:
     """Shared full-script LLM regeneration + fence strip + parse + non-empty shots check."""
-    import json
-
-    _metrics_inc(metric_key)
-    service = create_service()
-    from _text_gen.deepseek_schema import SCRIPT_SCHEMA
-    req = TextGenerationRequest(
+    result, new_script, parse_error, call_error = _generate_script_outcome(
         system_prompt=system_prompt,
         user_prompt=user_prompt,
-        json_schema=SCRIPT_SCHEMA,
+        metric_key=metric_key,
+        novel_text=novel_text,
+        plan=plan,
         model=model,
         timeout_sec=timeout_sec,
     )
-    try:
-        result = service.generate(req)
-    except Exception as e:
-        _logger.warn(f"[WARN] {warn_label}重生成失败: {e}，保留原版")
+    if call_error is not None:
+        _logger.warn(f"[WARN] {warn_label}重生成失败: {call_error}，保留原版")
         return None
     if not result.success:
         _logger.warn(f"[WARN] {warn_label}重生成失败: {result.error}，保留原版")
         return None
-    raw = _strip_json_fences(result.text)
-    try:
-        new_script = parse_response(raw, novel_text=novel_text, plan=plan)
-    except (ValueError, json.JSONDecodeError) as e:
-        _logger.warn(f"[WARN] {warn_label} JSON 解析失败，保留原版: {e}")
+    if parse_error is not None:
+        _logger.warn(f"[WARN] {warn_label} JSON 解析失败，保留原版: {parse_error}")
         return None
     if not new_script.get("shots"):
         _logger.warn(f"[WARN] {warn_label}返回空 shots，保留原版")
@@ -1136,6 +1174,7 @@ __all__ = [
     "_build_regen_iron_rules",
     "_compute_timecodes",
     "_generate_and_parse_script",
+    "_generate_script_outcome",
     "_hash_source",
     "_load_gap_analysis_context",
     "_load_knowledge_skills",

@@ -395,17 +395,19 @@ def main() -> int:
                         novel_text, character_bank, scene_objects_bank,
                         pre_extracted_outline, _contract, gap_context)
 
-                    _mrt._metrics_inc("calls.gap_regen")
-                    service = _mrt.create_service()
-                    from _text_gen.deepseek_schema import SCRIPT_SCHEMA
-                    req = _mrt.TextGenerationRequest(
+                    result, new_script, parse_error, call_error = _mrt._generate_script_outcome(
                         system_prompt=_gap_system,
                         user_prompt=prompt,
-                        temperature=0.2,  # v6.5: 降低温度防止幻觉；v6.64 多候选用不同温度增加多样性
-                        json_schema=SCRIPT_SCHEMA,
-                        timeout_sec=_mrt._full_script_timeout_sec(),  # v6.70.3: GAP 重生 300s 分级
+                        metric_key="calls.gap_regen",
+                        novel_text=novel_text,
+                        plan=pre_extracted_outline or script.get("chapter_outline"),
+                        # v6.5: 降低温度防止幻觉；v6.64 多候选用不同温度增加多样性
+                        temperature=0.2,
+                        # v6.70.3: GAP 重生 300s 分级
+                        timeout_sec=_mrt._full_script_timeout_sec(),
                     )
-                    result = service.generate(req)
+                    if call_error is not None:
+                        raise call_error
                     if not result.success:
                         # v6.62.5（09-08）：原先这里 `raise RuntimeError` 会**穿出 GAP 循环
                         # 直接崩掉 step01**（本循环只 catch ValueError/JSONDecodeError）。
@@ -415,16 +417,10 @@ def main() -> int:
                         _mrt._logger.warn(f"[WARN] GAP 重生成失败，保留上一版: {result.error}")
                         _mrt._console("  [GAP] 重生成失败（详见 step01.log），保留上一版")
                         break
-
-                    raw = _mrt._strip_json_fences(result.text)
-
-                    try:
-                        new_script = _mrt.parse_response(
-                            raw, novel_text=novel_text,
-                            plan=pre_extracted_outline or script.get("chapter_outline"))
-                    except (ValueError, json.JSONDecodeError) as e:
+                    if parse_error is not None:
                         # 重生成结果 JSON 损坏 → 保留上一版，不中断流水线
-                        _mrt._logger.warn(f"[WARN] 重生成 JSON 解析失败，保留上一版: {e}")
+                        _mrt._logger.warn(
+                            f"[WARN] 重生成 JSON 解析失败，保留上一版: {parse_error}")
                         break
                     # v6.62.7（09-09）零高潮救援：先判断这次重试是不是**修好了结构性
                     # 缺陷**。回退保护此前对「结构性缺陷 vs 措辞瑕疵」一视同仁，于是把
@@ -442,10 +438,9 @@ def main() -> int:
                     # v6.47（08-27）回退保护：重试版质量退化（时长塌缩/台词失锚变多）→
                     # 保留上一版。GAP 通过≠质量好——08-27 重试版 11 镜×1s 靠加镜头骗过
                     # 覆盖检查但时长崩了，事后 W6 把 1s 拉到 8s（8 倍慢动作）。
-                    if _msc._is_retry_degraded(script, new_script, novel_text,
-                                          climax_rescue=_climax_rescue):
-                        _reason = _msc._retry_degrade_reason(script, new_script, novel_text,
-                                                        climax_rescue=_climax_rescue)
+                    _reason = _msc._retry_degrade_reason(
+                        script, new_script, novel_text, climax_rescue=_climax_rescue)
+                    if _reason:
                         _mrt._logger.warn(f"[GAP] 重试版质量退化：{_reason}，回退保留上一版")
                         _mrt._console(f"  [GAP] 重试版质量退化，回退保留上一版（{_reason}）")
                         break
