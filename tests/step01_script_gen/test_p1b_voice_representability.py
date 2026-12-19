@@ -240,3 +240,68 @@ def test_representable_alias_and_missing_fields_keep_legacy_compatibility():
     assert vr.row_unrepresentable({"single_sec": 10.0}) is False
     row = vr.voices(_answer())[0]
     assert row["representable"] is row["playable"]
+
+
+def _mixed_binding_answer(*, evidence_b: str):
+    first = "请把门关好，不要让冷风灌进来。"
+    second = "我这就去关门，请稍等片刻。"
+    return {
+        "characters": ["甲", "乙"],
+        "events": [
+            {"summary": "甲提出请求", "beats": [
+                _beat("甲请求关门", "甲说道", "dialogue", first, "甲")]},
+            {"summary": "乙答应", "beats": [
+                _beat("乙应答", "乙说道", "dialogue", second, "乙")]},
+        ],
+        "facts": [
+            {"claim": "甲请乙关门", "evidence": first,
+             "event": 1, "beat": 1, "carrier": "voice"},
+            {"claim": "甲提醒冷风并请乙关门", "evidence": evidence_b,
+             "event": 1, "beat": 1, "carrier": "voice",
+             "carriers": [{"event": 1, "beat": 1}, {"event": 2, "beat": 1}]},
+        ],
+    }, first, second
+
+
+def test_mixed_binding_requires_every_bound_fact_to_have_explicit_responsibility():
+    first = "请把门关好，不要让冷风灌进来。"
+    second = "我这就去关门，请稍等片刻。"
+    # Group 1: complete single-fact row keeps full-evidence coverage/exact behavior.
+    single_row = next(r for r in vr.voices(_answer()) if r["id"] == "D1")
+    assert vr._binding_evidence_groups(single_row) == (True, [[EVIDENCE]])
+    assert vr._covers_fact_evidence(EVIDENCE, single_row) is True
+    assert vr._is_exact_fact_evidence(EVIDENCE, single_row) is True
+
+    # Group 2: explicit multi-carrier rows each have nonempty own responsibility.
+    # Group 4: when ALL bound facts have explicit responsibility, mixed bindings pass.
+    clear_answer, _, _ = _mixed_binding_answer(
+        evidence_b="甲说道：“" + first + "”乙说道：“" + second + "”")
+    clear_rows = {r["id"]: r for r in vr.voices(clear_answer)}
+    d1 = clear_rows["D1"]
+    assert len(d1["claims"]) == 2 and len(d1["fact_bindings"]) == 2
+    assert all(b["evidence"] for b in d1["fact_bindings"])
+    assert vr._binding_evidence_groups(d1) == (True, [[first], [first]])
+    assert vr._covers_fact_evidence(first, d1) is True
+    assert vr._is_exact_fact_evidence(first, d1) is True
+    assert vr._covers_fact_evidence(first + "随后两人一起下楼。", d1) is True
+    assert vr._is_exact_fact_evidence(first + "随后两人一起下楼。", d1) is False
+    d2 = clear_rows["D2"]
+    assert vr._binding_evidence_groups(d2) == (True, [[second]])
+    assert vr._covers_fact_evidence(second, d2) is True
+
+    # Group 3: one single fact resolves, but the shared multi-carrier fact cannot
+    # prove which part this row carries (own_text absent from its evidence).
+    partial_answer, _, _ = _mixed_binding_answer(evidence_b="乙说道：“" + second + "”")
+    partial_d1 = next(r for r in vr.voices(partial_answer) if r["id"] == "D1")
+    assert len(partial_d1["claims"]) == 2 and len(partial_d1["fact_bindings"]) == 2
+    assert partial_d1["fact_bindings"][0]["evidence"] == [first]
+    assert partial_d1["fact_bindings"][1]["evidence"] == []  # responsibility unclear
+    assert vr._binding_evidence_groups(partial_d1) == (True, [])
+    # This candidate equals only fact A's evidence; it must NOT be called complete/exact.
+    assert vr._covers_fact_evidence(first, partial_d1) is False
+    assert vr._is_exact_fact_evidence(first, partial_d1) is False
+    assert vr._fact_evidence_texts(partial_d1) == []
+    # The other row's responsibility remains clear and independently verifiable.
+    partial_d2 = next(r for r in vr.voices(partial_answer) if r["id"] == "D2")
+    assert vr._binding_evidence_groups(partial_d2) == (True, [[second]])
+    assert vr._covers_fact_evidence(second, partial_d2) is True
