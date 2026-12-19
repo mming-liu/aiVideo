@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -404,22 +406,34 @@ def test_p1a_14_stale_candidate_cannot_overwrite_newer_other_chapter_commit(tmp_
 
 def test_p1a_15_global_write_lock_blocks_simultaneous_writer_and_second_transaction(tmp_path):
     txn, chapter, bank, original = _begin_direct_txn(tmp_path)
-    other = SceneObjectsBank(str(bank.bank_path.parent))
-    other.load()
-    other.register_object({"identifier": "ConcurrentObj", "length_m": 2.0, "width_m": 1.0}, 4)
-    other.prepare_in_memory(run_id="concurrent", call_ids=["c"])
-    assert other.save(run_id="concurrent", call_ids=["c"]) is False
+    # P1-A.2：活跃发布事务持有全书写锁时，其他章节连读取都不允许。
+    with pytest.raises(pt.ObjectsBankUnavailableError, match="活跃发布事务"):
+        SceneObjectsBank(str(bank.bank_path.parent)).load()
     chapter2 = tmp_path / "chapter_other"
     chapter2.mkdir()
     txn2 = pt.PublishTransaction(
-        chapter2, label="txn-other", objects_bank_path=other.bank_path,
-        objects_bank_expected=other.baseline_state,
+        chapter2, label="txn-other", objects_bank_path=bank.bank_path,
+        objects_bank_expected={"exists": True, "sha256": pt._bytes_sha256(original)},
     )
     with pytest.raises(pt.PublishError, match="写锁被活进程占用"):
         txn2.begin()
     assert bank.bank_path.read_bytes() == original
     txn.rollback("release held lock")
     assert not _bank_lock_path(bank).exists()
+    # 正常释放后另一个候选可读并准备；持锁期间其提交写盘必须失败且不改字节。
+    other = SceneObjectsBank(str(bank.bank_path.parent))
+    other.load()
+    other.register_object({"identifier": "ConcurrentObj", "length_m": 2.0, "width_m": 1.0}, 4)
+    other.prepare_in_memory(run_id="concurrent", call_ids=["c"])
+    hold = pt.PublishTransaction(
+        tmp_path / "chapter_hold", label="txn-hold", objects_bank_path=other.bank_path,
+        objects_bank_expected=other.baseline_state,
+    )
+    (tmp_path / "chapter_hold").mkdir()
+    hold.begin()
+    assert other.save(run_id="concurrent", call_ids=["c"]) is False
+    assert bank.bank_path.read_bytes() == original
+    hold.rollback("release hold")
 
 
 @pytest.mark.parametrize("damage", ["missing", "corrupt"])
@@ -561,3 +575,243 @@ def test_p1a_22_original_absent_third_party_file_is_not_deleted_by_recovery(tmp_
     )
     assert result["ok"] is False and result["action"] == "third_party_state"
     assert bank_path.read_bytes() == third
+
+
+# ---------------------------------------------------------------------------
+# P1-A.2：共享物体库跨章节读取隔离、崩溃先恢复、锁窗口与所有权。
+# ---------------------------------------------------------------------------
+def _crash_with_dead_pid_locks(txn):
+    """模拟进程死亡：两层锁文件仍在磁盘上，但 owner PID 已不存在."""
+    txn.lock_path.write_text("99999999 crashed-chapter", encoding="utf-8")
+    bank_lock = txn.objects_bank_path.with_name(txn.objects_bank_path.name + ".lock")
+    bank_lock.write_text("99999999 dead-token crashed-writer", encoding="utf-8")
+    txn._locked = False
+    txn._objects_lock_held = False
+
+
+def test_p1a_23_registry_advertises_active_writer_and_blocks_reader(tmp_path):
+    txn, chapter, bank, original = _begin_direct_txn(tmp_path)
+    reg_path = pt.objects_bank_registry_path(bank.bank_path)
+    assert reg_path.is_file()
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert reg["schema"] == "step01.objects_bank_txn/1"
+    assert reg["txn_id"] == txn.txn_id and reg["pid"] == os.getpid()
+    assert Path(reg["chapter_dir"]).resolve() == chapter.resolve()
+    assert Path(reg["journal"]).resolve() == txn.journal_path.resolve()
+    assert reg["original"] == {"existed": True, "sha256": pt._bytes_sha256(original)}
+    assert reg["expected_sha256"] is None
+    written = txn.write_objects_bank(bank, run_id="run-new", call_ids=["new-call"])
+    reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    assert reg["expected_sha256"] == written["expected_sha256"]
+    assert reg["original"]["sha256"] == pt._bytes_sha256(original)
+    # B chapter reader must not consume the uncommitted candidate bytes.
+    with pytest.raises(pt.ObjectsBankUnavailableError, match="活跃发布事务"):
+        SceneObjectsBank(str(bank.bank_path.parent)).load()
+    assert bank.bank_path.read_bytes() == written["payload"]
+    txn.rollback("cleanup after reader-refusal test")
+    assert not reg_path.exists()
+    loaded = SceneObjectsBank(str(bank.bank_path.parent))
+    loaded.load()
+    assert loaded.bank_path.read_bytes() == original
+
+
+def test_p1a_24_other_chapter_reader_recovers_crashed_writer_before_continuing(tmp_path):
+    txn, chapter_a, bank_a, original = _begin_direct_txn(tmp_path)
+    written = txn.write_objects_bank(bank_a, run_id="run-a", call_ids=["a-call"])
+    assert b"ABCraft" in written["payload"]
+    _crash_with_dead_pid_locks(txn)
+    reg_path = pt.objects_bank_registry_path(bank_a.bank_path)
+    assert reg_path.is_file()
+
+    # B starts by loading the shared bank; dead A must be recovered first.
+    reader = SceneObjectsBank(str(bank_a.bank_path.parent))
+    loaded = reader.load()
+    assert "BaselineCrate" in loaded["objects"] and "ABCraft" not in loaded["objects"]
+    assert reader.baseline_state == {
+        "exists": True, "sha256": pt._bytes_sha256(original)}
+    assert bank_a.bank_path.read_bytes() == original
+    assert not reg_path.exists()
+    assert not txn.lock_path.exists() and not _bank_lock_path(bank_a).exists()
+    journal_a = json.loads((chapter_a / pt.JOURNAL_NAME).read_text(encoding="utf-8"))
+    assert journal_a["state"] == "recovered"
+
+    # B can now plan and publish from the restored original baseline.
+    reader.register_object({"identifier": "FreshAfterRecovery", "length_m": 3.0,
+                            "width_m": 1.5}, 4)
+    reader.prepare_in_memory(run_id="run-b", call_ids=["b-call"])
+    chapter_b = tmp_path / "chapter_b"
+    chapter_b.mkdir()
+    txn_b = pt.PublishTransaction(
+        chapter_b, label="txn-b", objects_bank_path=reader.bank_path,
+        objects_bank_expected=reader.baseline_state,
+    )
+    txn_b.begin()
+    assert reg_path.is_file()
+    txn_b.write_objects_bank(reader, run_id="run-b", call_ids=["b-call"])
+    txn_b.commit()
+    assert not reg_path.exists()
+    final = json.loads(bank_a.bank_path.read_text(encoding="utf-8"))
+    assert "FreshAfterRecovery" in final["objects"] and "ABCraft" not in final["objects"]
+
+    # Normal committed latest state is visible to the next chapter with matching baseline.
+    chapter_c = SceneObjectsBank(str(bank_a.bank_path.parent))
+    loaded_c = chapter_c.load()
+    assert "FreshAfterRecovery" in loaded_c["objects"]
+    assert chapter_c.baseline_state == {
+        "exists": True, "sha256": pt._bytes_sha256(bank_a.bank_path.read_bytes())}
+
+
+def test_p1a_25_same_chapter_restart_recovers_at_load_before_preextract_then_commits(tmp_path):
+    txn, chapter, bank, original = _begin_direct_txn(tmp_path)
+    written = txn.write_objects_bank(bank, run_id="run-first-attempt", call_ids=["old-call"])
+    assert b"ABCraft" in written["payload"]
+    _crash_with_dead_pid_locks(txn)
+
+    restarted = SceneObjectsBank(str(bank.bank_path.parent))
+    loaded = restarted.load()
+    # Recovery completed at startup load (before any regeneration), not at commit time.
+    assert "BaselineCrate" in loaded["objects"] and "ABCraft" not in loaded["objects"]
+    assert restarted.baseline_state["sha256"] == pt._bytes_sha256(original)
+    journal = json.loads((chapter / pt.JOURNAL_NAME).read_text(encoding="utf-8"))
+    assert journal["state"] == "recovered"
+    assert not pt.objects_bank_registry_path(bank.bank_path).exists()
+
+    restarted.register_object({"identifier": "RestartOnly", "length_m": 2.5,
+                               "width_m": 1.2}, 5)
+    restarted.prepare_in_memory(run_id="run-second-attempt", call_ids=["new-call"])
+    txn2 = pt.PublishTransaction(
+        chapter, label="txn-restart", objects_bank_path=restarted.bank_path,
+        objects_bank_expected=restarted.baseline_state,
+    )
+    txn2.begin()
+    txn2.write_objects_bank(restarted, run_id="run-second-attempt", call_ids=["new-call"])
+    txn2.commit()
+    final = json.loads(bank.bank_path.read_text(encoding="utf-8"))
+    assert "RestartOnly" in final["objects"] and "ABCraft" not in final["objects"]
+    assert not pt.objects_bank_registry_path(bank.bank_path).exists()
+
+
+@pytest.mark.parametrize("damage", ["backup_corrupt", "thirdparty"])
+def test_p1a_26_unrecoverable_shared_bank_blocks_all_readers(tmp_path, damage):
+    txn, chapter, bank, original = _begin_direct_txn(tmp_path)
+    written = txn.write_objects_bank(bank, run_id="run-new", call_ids=["new-call"])
+    if damage == "backup_corrupt":
+        (txn.backup_dir / "objects_bank.json.original").write_bytes(b"broken original backup")
+        expected_bytes = written["payload"]
+        evidence_word = "备份"
+    else:
+        third = b'{"objects":{"OtherWriter":{}},"meta":{}}\r\n'
+        bank.bank_path.write_bytes(third)
+        expected_bytes = third
+        evidence_word = "拒绝覆盖"
+    _crash_with_dead_pid_locks(txn)
+    with pytest.raises(pt.ObjectsBankUnavailableError) as excinfo:
+        SceneObjectsBank(str(bank.bank_path.parent)).load()
+    msg = str(excinfo.value)
+    assert "未恢复事务" in msg and evidence_word in msg
+    # Fail-closed: evidence and registry retained; bank bytes are not silently overwritten.
+    assert bank.bank_path.read_bytes() == expected_bytes
+    assert pt.objects_bank_registry_path(bank.bank_path).is_file()
+    journal = json.loads((chapter / pt.JOURNAL_NAME).read_text(encoding="utf-8"))
+    assert journal["state"] == "rollback_failed"
+    with pytest.raises(pt.ObjectsBankUnavailableError):
+        SceneObjectsBank(str(bank.bank_path.parent)).load()
+
+
+def test_p1a_27_interrupted_recovery_stops_then_retries_to_original(tmp_path, monkeypatch):
+    txn, chapter, bank, original = _begin_direct_txn(tmp_path)
+    written = txn.write_objects_bank(bank, run_id="run-new", call_ids=["new-call"])
+    _crash_with_dead_pid_locks(txn)
+    real_write = pt._atomic_write_bytes
+
+    def fail_bank_restore(path, payload):
+        if Path(path) == bank.bank_path and payload == original:
+            raise OSError("simulated crash during bank restore")
+        return real_write(path, payload)
+
+    monkeypatch.setattr(pt, "_atomic_write_bytes", fail_bank_restore)
+    with pytest.raises(pt.ObjectsBankUnavailableError, match="未恢复事务") as excinfo:
+        SceneObjectsBank(str(bank.bank_path.parent)).load()
+    assert "simulated crash during bank restore" in str(excinfo.value)
+    # Failed recovery kept the candidate bytes + intact backup + registry for retry.
+    assert bank.bank_path.read_bytes() == written["payload"]
+    backup = txn.backup_dir / "objects_bank.json.original"
+    assert backup.read_bytes() == original
+    assert pt.objects_bank_registry_path(bank.bank_path).is_file()
+    journal = json.loads((chapter / pt.JOURNAL_NAME).read_text(encoding="utf-8"))
+    assert journal["state"] == "rollback_failed"
+
+    monkeypatch.setattr(pt, "_atomic_write_bytes", real_write)
+    reader = SceneObjectsBank(str(bank.bank_path.parent))
+    loaded = reader.load()
+    assert "ABCraft" not in loaded["objects"]
+    assert bank.bank_path.read_bytes() == original
+    assert reader.baseline_state == {
+        "exists": True, "sha256": pt._bytes_sha256(original)}
+    assert not pt.objects_bank_registry_path(bank.bank_path).exists()
+    assert pt.recover_pending(chapter)["state"] == "recovered"
+
+
+def test_p1a_28_interrupted_after_bytes_restored_before_journal_is_idempotent(tmp_path):
+    txn, chapter, bank, original = _begin_direct_txn(tmp_path)
+    txn.write_objects_bank(bank, run_id="run-new", call_ids=["new-call"])
+    # Simulate previous recovery restored bytes then died before updating journal.
+    bank.bank_path.write_bytes(original)
+    _crash_with_dead_pid_locks(txn)
+    reader = SceneObjectsBank(str(bank.bank_path.parent))
+    loaded = reader.load()
+    assert "BaselineCrate" in loaded["objects"] and "ABCraft" not in loaded["objects"]
+    assert bank.bank_path.read_bytes() == original
+    journal = json.loads((chapter / pt.JOURNAL_NAME).read_text(encoding="utf-8"))
+    assert journal["state"] == "recovered"
+    assert not pt.objects_bank_registry_path(bank.bank_path).exists()
+    assert pt.recover_pending(chapter)["state"] == "recovered"
+
+
+def test_p1a_29_empty_lock_creation_window_waits_and_release_checks_ownership(tmp_path, monkeypatch):
+    bank_path = tmp_path / "global_lock" / "objects_bank.json"
+    lock_path = bank_path.with_name(bank_path.name + ".lock")
+    lock_path.parent.mkdir(parents=True)
+    lock_path.write_text("", encoding="utf-8")  # creator between O_EXCL and PID write
+    monkeypatch.setattr(pt, "EMPTY_LOCK_GRACE_SEC", 0.12)
+    monkeypatch.setattr(pt, "LOCK_ACQUIRE_TIMEOUT_SEC", 1.5)
+    lock = pt.ObjectsBankWriteLock(bank_path, label="waiter")
+    started = time.monotonic()
+    lock.acquire()
+    elapsed = time.monotonic() - started
+    assert elapsed >= 0.09
+    owned_raw = lock_path.read_text(encoding="utf-8")
+    assert str(os.getpid()) in owned_raw and lock.token in owned_raw
+    # If the lock file now belongs to another owner, old holder must not unlink it.
+    lock_path.write_text("99999999 foreign-token other-owner", encoding="utf-8")
+    lock.release()
+    assert lock_path.is_file() and "foreign-token" in lock_path.read_text(encoding="utf-8")
+
+
+def test_p1a_30_other_chapter_reader_removes_uncommitted_new_bank_when_original_absent(tmp_path):
+    bank_dir = tmp_path / "fresh_shared_global"
+    bank = SceneObjectsBank(str(bank_dir))
+    bank.register_object({"identifier": "UncommittedOnly", "length_m": 3.0,
+                          "width_m": 1.5}, 4)
+    bank.prepare_in_memory(run_id="run-new", call_ids=["new-call"])
+    chapter = tmp_path / "chapter_absent_writer"
+    chapter.mkdir()
+    txn = pt.PublishTransaction(
+        chapter, label="txn-absent-crash", objects_bank_path=bank.bank_path,
+        objects_bank_expected=bank.baseline_state,
+    )
+    txn.begin()
+    txn.write_objects_bank(bank, run_id="run-new", call_ids=["new-call"])
+    assert bank.bank_path.is_file() and b"UncommittedOnly" in bank.bank_path.read_bytes()
+    _crash_with_dead_pid_locks(txn)
+    reg_path = pt.objects_bank_registry_path(bank.bank_path)
+    assert reg_path.is_file()
+
+    reader = SceneObjectsBank(str(bank_dir))
+    loaded = reader.load()
+    assert loaded["objects"] == {}
+    assert not bank.bank_path.exists()
+    assert reader.baseline_state == {"exists": False, "sha256": None}
+    assert not reg_path.exists()
+    journal = json.loads((chapter / pt.JOURNAL_NAME).read_text(encoding="utf-8"))
+    assert journal["state"] == "recovered"

@@ -132,6 +132,15 @@ def _normalize_file_state(value) -> dict | None:
     return {"exists": exists, "sha256": digest if exists else None}
 
 
+OBJECTS_BANK_REGISTRY_NAME = "objects_bank.txn.json"
+EMPTY_LOCK_GRACE_SEC = 0.5
+LOCK_ACQUIRE_TIMEOUT_SEC = 3.0
+
+
+class ObjectsBankUnavailableError(RuntimeError):
+    """共享物体库有活跃/未恢复发布事务，或恢复失败：禁止以当前内容继续生成."""
+
+
 class ObjectsBankWriteLock:
     """全书共享物体库的短时写锁（只在发布/保存临界区持有，不跨生成阶段）.
 
@@ -143,43 +152,84 @@ class ObjectsBankWriteLock:
         self.lock_path = self.target.with_name(self.target.name + ".lock")
         self.label = str(label or "")
         self._held = False
+        self.token = "%d-%d-%x" % (os.getpid(), time.time_ns(), id(self))
 
     def _owner(self):
         try:
-            parts = self.lock_path.read_text(encoding="utf-8").strip().split(None, 1)
-            return int(parts[0]), (parts[1] if len(parts) > 1 else "")
+            raw = self.lock_path.read_text(encoding="utf-8").strip()
+            parts = raw.split(None, 2)
+            if len(parts) < 2 or not parts[0].isdigit():
+                return 0, "", ""
+            return int(parts[0]), parts[1], (parts[2] if len(parts) > 2 else "")
         except (OSError, ValueError, IndexError):
-            return 0, ""
+            return 0, "", ""
 
     def acquire(self) -> "ObjectsBankWriteLock":
         if self._held:
             return self
         self.lock_path.parent.mkdir(parents=True, exist_ok=True)
-        for _ in range(2):
+        deadline = time.monotonic() + float(LOCK_ACQUIRE_TIMEOUT_SEC)
+        while time.monotonic() < deadline:
             try:
                 fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
-                os.write(fd, ("%d %s" % (os.getpid(), self.label)).encode("utf-8"))
-                os.close(fd)
+                try:
+                    os.write(fd, ("%d %s %s" % (os.getpid(), self.token, self.label)).encode("utf-8"))
+                    os.fsync(fd)
+                finally:
+                    os.close(fd)
                 self._held = True
                 return self
             except FileExistsError:
-                pid, who = self._owner()
+                try:
+                    raw = self.lock_path.read_text(encoding="utf-8")
+                except FileNotFoundError:
+                    continue
+                except OSError:
+                    time.sleep(0.01)
+                    continue
+                pid, _token, who = self._owner()
                 if pid and _pid_alive(pid):
                     raise PublishError(
                         "物体库写锁被活进程占用（pid=%d %s）：另一个章节正在保存物体库"
                         % (pid, who))
+                if not pid:
+                    # 创建者刚 O_EXCL 建了空文件、尚未写入 PID 的合法窗口：等宽限，
+                    # 期间若出现有效 owner 就按活进程处理；超过宽限仍无主才回收。
+                    try:
+                        age = time.time() - self.lock_path.stat().st_mtime
+                    except FileNotFoundError:
+                        continue
+                    if age < float(EMPTY_LOCK_GRACE_SEC):
+                        time.sleep(0.01)
+                        continue
+                # 只回收刚才读到的那一份陈旧锁；若期间已被他人重写则重试。
                 try:
-                    self.lock_path.unlink()
+                    if self.lock_path.read_text(encoding="utf-8") == raw:
+                        self.lock_path.unlink()
+                except FileNotFoundError:
+                    continue
                 except OSError as exc:
                     raise PublishError("陈旧物体库写锁无法回收: %s" % exc) from exc
+                continue
+            except Exception:
+                try:
+                    os.close(fd)
+                except Exception:                                    # noqa: BLE001
+                    pass
+                raise
         raise PublishError("物体库写锁无法取得: %s" % self.lock_path)
 
     def release(self) -> None:
         if not self._held:
             return
         try:
-            self.lock_path.unlink()
+            raw = self.lock_path.read_text(encoding="utf-8").strip().split(None, 2)
+            if (len(raw) >= 2 and int(raw[0]) == os.getpid()
+                    and raw[1] == self.token):
+                self.lock_path.unlink()
         except OSError:
+            pass
+        except ValueError:
             pass
         self._held = False
 
@@ -189,6 +239,110 @@ class ObjectsBankWriteLock:
     def __exit__(self, exc_type, exc, tb):
         self.release()
         return False
+
+
+def objects_bank_registry_path(bank_path) -> Path:
+    """全书共享、可发现的未结束物体库事务登记（位于物体库同目录）."""
+    bank = Path(bank_path)
+    return bank.with_name(OBJECTS_BANK_REGISTRY_NAME)
+
+
+def _remove_registry_if_txn(reg_path: Path, txn_id: str) -> None:
+    try:
+        current = json.loads(reg_path.read_text(encoding="utf-8"))
+        if isinstance(current, dict) and str(current.get("txn_id") or "") == str(txn_id):
+            reg_path.unlink()
+    except FileNotFoundError:
+        return
+    except (OSError, json.JSONDecodeError):
+        return
+
+
+def _remove_registry_from_journal(journal: dict) -> None:
+    info = journal.get("objects_bank_backup") if isinstance(journal, dict) else None
+    txn_id = str((journal or {}).get("txn_id") or "").strip() if isinstance(journal, dict) else ""
+    if isinstance(info, dict) and txn_id and str(info.get("path") or "").strip():
+        _remove_registry_if_txn(
+            objects_bank_registry_path(Path(str(info["path"]))), txn_id)
+
+
+def _settle_registered_objects_txn(bank_path, *, active_chapter=None) -> None:
+    """在已持有全书写锁时：恢复或拒绝任何未结束的共享物体库发布事务.
+
+    这是读取入口与发布入口共用的前置门。成功返回仅表示共享库没有未恢复事务，
+    可安全把随后读到的原始字节当作基线；失败一律 fail-closed，绝不读取候选内容。
+    """
+    bank = Path(bank_path).resolve()
+    reg_path = objects_bank_registry_path(bank)
+    if not reg_path.exists():
+        return
+    try:
+        reg = json.loads(reg_path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    except (OSError, json.JSONDecodeError) as exc:
+        raise ObjectsBankUnavailableError(
+            "物体库未结束事务登记不可读，拒绝读取候选内容: %s" % exc) from exc
+    if (not isinstance(reg, dict)
+            or reg.get("schema") != "step01.objects_bank_txn/1"
+            or not str(reg.get("txn_id") or "").strip()):
+        raise ObjectsBankUnavailableError("物体库未结束事务登记格式无效，拒绝读取")
+    txn_id = str(reg["txn_id"]).strip()
+    try:
+        if Path(str(reg.get("objects_bank_path") or "")).resolve() != bank:
+            raise ObjectsBankUnavailableError("物体库事务登记指向另一共享库，拒绝读取")
+        chapter = Path(str(reg.get("chapter_dir") or "")).resolve()
+        journal = Path(str(reg.get("journal") or "")).resolve()
+        expected_journal = (chapter / JOURNAL_NAME).resolve()
+        if journal != expected_journal or not expected_journal.is_file():
+            raise ObjectsBankUnavailableError(
+                "物体库事务 txn_id=%s 所属 journal 缺失或路径不符，无法安全恢复" % txn_id)
+    except ObjectsBankUnavailableError:
+        raise
+    except Exception as exc:                                     # noqa: BLE001
+        raise ObjectsBankUnavailableError(
+            "物体库事务登记定位失败 txn_id=%s: %s" % (txn_id, exc)) from exc
+    same_active = (
+        active_chapter is not None
+        and Path(active_chapter).resolve() == chapter
+    )
+    result = recover_pending(
+        chapter, lock_held=bool(same_active), objects_bank_lock_held=True,
+    )
+    if not result.get("ok") or result.get("state") not in (
+            "committed", "rolled_back", "recovered"):
+        raise ObjectsBankUnavailableError(
+            "共享物体库存在未恢复事务 txn_id=%s（chapter=%s，state=%s，failed=%s）；"
+            "已停止读取/发布，保留 journal、备份与登记待人工处理"
+            % (txn_id, chapter, result.get("state"), result.get("failed")))
+    _remove_registry_if_txn(reg_path, txn_id)
+
+
+def read_objects_bank_bytes(bank_path) -> bytes | None:
+    """全书写锁内结算未结束事务，并从**同一次读取**返回原始字节（缺失返回 None）.
+
+    活跃写入者持有写锁时明确拒绝（ObjectsBankUnavailableError）；死亡事务先按其
+    journal 恢复，成功后才允许本次解析；恢复失败则停止，不返回候选字节。
+    """
+    bank = Path(bank_path)
+    lock = ObjectsBankWriteLock(bank, label="objects-bank-read")
+    try:
+        lock.acquire()
+    except PublishError as exc:
+        raise ObjectsBankUnavailableError(
+            "共享物体库正在被活跃发布事务写入，拒绝读取未提交内容: %s" % exc) from exc
+    try:
+        _settle_registered_objects_txn(bank)
+        if bank.exists() and not bank.is_file():
+            raise ObjectsBankUnavailableError("物体库路径存在但不是普通文件: %s" % bank)
+        try:
+            return bank.read_bytes()
+        except FileNotFoundError:
+            return None
+        except OSError as exc:
+            raise ObjectsBankUnavailableError("读取物体库字节失败: %s" % exc) from exc
+    finally:
+        lock.release()
 
 
 def _recover_objects_bank_file(bank_path, backup_dir, info: dict, expected_sha) -> dict:
@@ -305,6 +459,11 @@ class PublishTransaction:
         self._objects_lock_held = False
         self._objects_backup = None
         self._objects_expected_sha256: str | None = None
+        self.txn_id = "txn-%d-%d-%x" % (os.getpid(), time.time_ns(), id(self))
+        self.objects_bank_registry_path: Path | None = (
+            objects_bank_registry_path(self.objects_bank_path.resolve())
+            if self.objects_bank_path is not None else None)
+        self._registry_written = False
 
     # -- 锁 ---------------------------------------------------------------
     def _lock_owner(self):
@@ -359,6 +518,7 @@ class PublishTransaction:
     # -- journal ----------------------------------------------------------
     def _journal(self, state: str, detail: str = "") -> None:
         payload = {"state": state, "label": self.label, "pid": os.getpid(),
+                   "txn_id": self.txn_id,
                    "at": time.strftime("%Y-%m-%dT%H:%M:%S"),
                    "backup_dir": self.backup_dir.name,
                    "backed_up": self.existing, "created": self.created,
@@ -374,6 +534,39 @@ class PublishTransaction:
             raise PublishError("发布 journal 无法写入（不允许在无记录的情况下发布）: %s"
                                % exc) from exc
 
+    def _write_registry(self, state: str) -> None:
+        """把未结束的共享物体库事务写入全书可发现登记（全书写锁内调用）."""
+        if self.objects_bank_registry_path is None or self.objects_bank_path is None:
+            return
+        info = self._objects_backup or {}
+        payload = {
+            "schema": "step01.objects_bank_txn/1",
+            "txn_id": self.txn_id,
+            "pid": os.getpid(),
+            "label": self.label,
+            "state": state,
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%S"),
+            "objects_bank_path": str(self.objects_bank_path.resolve()),
+            "chapter_dir": str(self.chapter.resolve()),
+            "journal": str(self.journal_path.resolve()),
+            "backup_dir": str(self.backup_dir.resolve()),
+            "original": {
+                "existed": bool(info.get("existed")),
+                "sha256": info.get("sha256"),
+            },
+            "expected_sha256": self._objects_expected_sha256,
+        }
+        _atomic_write_bytes(
+            self.objects_bank_registry_path,
+            json.dumps(payload, ensure_ascii=False, indent=1).encode("utf-8"),
+        )
+        self._registry_written = True
+
+    def _remove_registry(self) -> None:
+        if self.objects_bank_registry_path is not None:
+            _remove_registry_if_txn(self.objects_bank_registry_path, self.txn_id)
+            self._registry_written = False
+
     # -- 事务 -------------------------------------------------------------
     def begin(self) -> "PublishTransaction":
         self.chapter.mkdir(parents=True, exist_ok=True)
@@ -384,6 +577,9 @@ class PublishTransaction:
                     self.objects_bank_path, label=self.label or "publish")
                 self._objects_lock.acquire()
                 self._objects_lock_held = True
+                # 跨章：全书写锁内先结算任何已登记的未结束共享库事务（含其他章节）。
+                _settle_registered_objects_txn(
+                    self.objects_bank_path, active_chapter=self.chapter)
             # 上一次崩溃留下的未完成事务：先按备份还原，再开始本次发布。
             self.recovered = recover_pending(
                 self.chapter, lock_held=True,
@@ -451,6 +647,7 @@ class PublishTransaction:
                 self._old_previous_zip_backup = old_zip_bak
             self._begun = True
             self._journal("begun")
+            self._write_registry("begun")
             return self
         except Exception:
             self._release()
@@ -496,6 +693,7 @@ class PublishTransaction:
         # 关键顺序：expected digest 先持久化到 journal，之后才允许替换共享文件。
         self._objects_expected_sha256 = expected_sha
         self._journal("begun")
+        self._write_registry("writing")
         _atomic_write_bytes(bank, payload)
         actual = _file_state(bank)
         expected_state = {"exists": True, "sha256": expected_sha}
@@ -503,6 +701,7 @@ class PublishTransaction:
             raise PublishError(
                 "物体库写入后摘要不符（期望=%s，实际=%r）"
                 % (expected_sha, actual))
+        self._write_registry("written")
         mark = getattr(candidate_bank, "mark_published", None)
         if callable(mark):
             mark(cand)
@@ -546,6 +745,7 @@ class PublishTransaction:
                 verify_previous_backup(dest)
                 self.previous_backup_path = dest
             self._journal("committed")
+            self._remove_registry()
         except PublishError:
             self.rollback("commit 时上一版备份校验或 journal 写失败")
             raise
@@ -602,6 +802,7 @@ class PublishTransaction:
             raise PublishError("回滚不完整（锁保留，等待 recover_pending）：%s%s"
                                % ("; ".join(failures), _jnote))
         self._journal("rolled_back", detail)
+        self._remove_registry()
         self._done = True
         self._release()
         return touched
@@ -675,6 +876,7 @@ def recover_pending(chapter_dir, *, lock_held: bool = False,
                 "failed": ["journal 不可读: %s" % exc]}
     state = str(journal.get("state") or "")
     if state in ("recovered", "rolled_back", "committed"):
+        _remove_registry_from_journal(journal)
         return {"ok": True, "state": state, "restored": [], "removed": [], "failed": []}
     if state not in ("begun", "rollback_failed"):
         return {"ok": True, "state": state, "restored": [], "removed": [], "failed": []}
@@ -773,6 +975,8 @@ def recover_pending(chapter_dir, *, lock_held: bool = False,
     _finish_journal(journal_p, journal,
                     "rollback_failed" if failed else "recovered",
                     restored, removed, failed)
+    if not failed:
+        _remove_registry_from_journal(journal)
     if not failed and not lock_held:
         # 独立恢复入口：恢复完成后清掉陈旧锁，把章节交还给下一个发布者。
         try:

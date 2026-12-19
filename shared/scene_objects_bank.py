@@ -106,8 +106,16 @@ class SceneObjectsBank:
     def baseline_state(self) -> dict:
         """候选加载/准备时的磁盘基线（供 PublishTransaction 陈旧候选校验）."""
         if self._baseline_state is None:
-            self._baseline_state = self._capture_disk_state()
+            _, self._baseline_state = self._read_baseline_snapshot()
         return dict(self._baseline_state)
+
+    def _read_baseline_snapshot(self) -> tuple[bytes | None, dict]:
+        """通过全书写读入口结算未结束事务；解析与基线摘要共用同一份原始字节."""
+        from shared.publish_txn import read_objects_bank_bytes
+        raw = read_objects_bank_bytes(self._bank_path)
+        state = ({"exists": True, "sha256": hashlib.sha256(raw).hexdigest()}
+                 if raw is not None else {"exists": False, "sha256": None})
+        return raw, state
 
     def _capture_disk_state(self) -> dict:
         if not self._bank_path.exists():
@@ -121,15 +129,14 @@ class SceneObjectsBank:
 
     def load(self) -> dict:
         """从磁盘加载 bank，不存在则返回空结构."""
-        self._baseline_state = self._capture_disk_state()
-        if self._bank_path.exists():
+        raw, self._baseline_state = self._read_baseline_snapshot()
+        if raw is not None:
             try:
-                with open(self._bank_path, "r", encoding="utf-8") as f:
-                    loaded = json.load(f)
+                loaded = json.loads(raw.decode("utf-8"))
                 loaded.setdefault("objects", {})
                 loaded.setdefault("meta", {"last_updated_chapter": 0, "total_objects": 0})
                 self._data = loaded
-            except (json.JSONDecodeError, OSError) as e:
+            except (json.JSONDecodeError, UnicodeDecodeError, OSError) as e:
                 print(f"[bank] 场景物体库读取失败，使用空库: {e}")
                 self._data = copy.deepcopy(_EMPTY_BANK)
         else:
@@ -156,7 +163,7 @@ class SceneObjectsBank:
         幂等：已准备且未再登记时不重盖时间。
         """
         if self._baseline_state is None:
-            self._baseline_state = self._capture_disk_state()
+            _, self._baseline_state = self._read_baseline_snapshot()
         if self._prepared and not self._touched and not self._created:
             return True
         self._data = self._build_save_candidate(run_id, call_ids)
