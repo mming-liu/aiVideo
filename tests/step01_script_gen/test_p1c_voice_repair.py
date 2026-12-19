@@ -177,8 +177,7 @@ def test_p1c3_scopes_editable_to_unrepresentable_when_sufficient_and_expands_onl
         "end_hook": "砖窑埋伏",
         "omittable": [],
         "events": [{"summary": "河岸搜查", "beats": beats}],
-        "facts": [{"claim": "管事点头回应", "evidence": "管事点头。",
-                   "event": 3, "beat": 1, "carrier": "visual"}],
+        "facts": [],
     }
     ctx = vr.prepare(ans, novel)
     assert ctx is not None and ctx["scope"] == "trim"
@@ -336,6 +335,28 @@ def test_p1c_d8_four_char_fragment_start_and_single_char_negation_blocked():
 
     res_bad = _run_neg(neg_bad, "队长规定不准许在仓库门口装卸货物", neg_full)
     assert res_bad["executable"] is False
+
+    # 2b. 正文别处出现相同否定字（「不合格」）时，删首字「不」仍必须拦截（不得误放行）
+    neg_dup_full = "不准许任何人在仓库门口装卸这批不合格货物。"
+    neg_dup_bad = "准许任何人在仓库门口装卸这批不合格货物。"
+    res_dup_bad = _run_neg(
+        neg_dup_bad,
+        "队长规定不准许在仓库门口装卸这批不合格货物",
+        neg_dup_full,
+        src="队长厉声道",
+    )
+    assert res_dup_bad["executable"] is False
+
+    # 同类不同内容对照：未准许 -> 准许，且后文另有「未完成」
+    neg_alt_full = "未准许任何船只在夜间靠近这处未完成验收的码头。"
+    neg_alt_bad = "准许任何船只在夜间靠近这处未完成验收的码头。"
+    res_alt_bad = _run_neg(
+        neg_alt_bad,
+        "值守命令未准许船只夜间靠近未完成验收的码头",
+        neg_alt_full,
+        src="值守下令",
+    )
+    assert res_alt_bad["executable"] is False
 
     res_ok = _run_neg(
         "林队长检查了仓库。",

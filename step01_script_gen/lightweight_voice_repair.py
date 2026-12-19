@@ -178,19 +178,6 @@ def _has_confirmed_long_evidence(row) -> bool:
     return any(_check(kind, ev, cap)["est_sec"] > cap for ev in evs)
 
 
-def _all_evidence_within_single_shot(row) -> bool:
-    """本条声音绑定的全部必达事实证据是否明确且都能在单镜上限内播完."""
-    has_bindings, groups = _binding_evidence_groups(row)
-    if has_bindings and not groups:
-        return False
-    evs = [ev for g in groups for ev in g] if has_bindings else _fact_evidence_texts(row)
-    if not evs:
-        return False
-    cap = single_shot_sec()
-    kind = str(row.get("kind") or "dialogue")
-    return all(_check(kind, ev, cap)["est_sec"] <= cap for ev in evs)
-
-
 def _covers_fact_evidence(text: str, row) -> bool:
     """候选是否逐字覆盖本条声音绑定的**全部**必达事实证据.
 
@@ -682,7 +669,7 @@ def _candidate_records(row, novel, characters=None, cap=None, *,
     return out, notes
 
 
-def _rank_records(records):
+def _rank_records(records, *, dedupe_contained: bool = True):
     """Whole sentences, then sentence-final tails, then clause fragments; containment dedupe."""
     def _cls(c):
         return (0 if c["sentence_start"] else 1) if c["closed"] else 2
@@ -691,8 +678,12 @@ def _rank_records(records):
         by_cls.setdefault(_cls(c), []).append(c)
     ranked = []
     for cls in sorted(by_cls):
-        texts = [c["text"] for c in by_cls[cls]]
-        keep = [c for c in by_cls[cls] if not any(c["text"] != o and c["text"] in o for o in texts)]
+        if dedupe_contained:
+            texts = [c["text"] for c in by_cls[cls]]
+            keep = [c for c in by_cls[cls]
+                    if not any(c["text"] != o and c["text"] in o for o in texts)]
+        else:
+            keep = list(by_cls[cls])
         ranked += sorted(keep, key=lambda c: (-c["han"], c["line"], c["start"]))
     return ranked
 
@@ -723,15 +714,27 @@ def _is_incomplete_conditional_cut(c: dict) -> bool:
 
 def _option_records(row, novel, cap, characters=None, *,
                     require_full_evidence_over=None, closed_grace_over=None,
-                    drop_incomplete_conditionals=False):
+                    drop_incomplete_conditionals=False,
+                    prefer_complete_conditional=False):
     records, notes = _candidate_records(
         row, novel, characters, cap,
         require_full_evidence_over=require_full_evidence_over,
         closed_grace_over=closed_grace_over,
     )
-    if drop_incomplete_conditionals and any(c["closed"] for c in records):
+    own_text = str(row.get("text") or "")
+    dedupe_contained = True
+    if prefer_complete_conditional:
+        own_closed = [c for c in records if c["closed"] and c["text"] in own_text]
+        if own_closed:
+            cond_closed = [
+                c for c in own_closed
+                if any(m in c["text"] for m in _UNCLOSED_CONDITIONAL_MARKERS)
+            ]
+            records = cond_closed if cond_closed else own_closed
+            dedupe_contained = False
+    elif drop_incomplete_conditionals and any(c["closed"] for c in records):
         records = [c for c in records if not _is_incomplete_conditional_cut(c)]
-    ranked = _rank_records(records)
+    ranked = _rank_records(records, dedupe_contained=dedupe_contained)
     return ranked, _dedupe_text(records), notes
 
 
@@ -766,11 +769,16 @@ def _menu_records(row, ranked, pool, *, trim=False):
             if (c["claim_aligned"] or c.get("fact_complete"))
             and (c.get("fact_complete") or not _ends_clause(c["text"]))
         ]
-        # 完整覆盖绑定证据的候选优先；其中逐字等于证据原句的最保守候选排最前，
-        # 避免 (11s,15s] 宽限进来的更长上下文挤掉仅保留必达事实的合法替换。
-        for rec in sorted(aligned, key=lambda c: (
-                0 if c.get("fact_exact") else (1 if c.get("fact_complete") else 2),
-                not c["closed"], -c["han"], c["line"], c["start"])):
+        # 完整覆盖绑定证据的候选优先；其中逐字等于证据原句的最保守候选排最前；
+        # 超预算（trim=True）时同层按字数升序排，避免全部首项组合压超硬上限。
+        ev_sorted = sorted(aligned, key=lambda c: (
+            0 if c.get("fact_exact") else (1 if c.get("fact_complete") else 2),
+            not c["closed"],
+            c["han"] if trim else -c["han"],
+            c["line"],
+            c["start"],
+        ))
+        for rec in ev_sorted:
             if used >= EVIDENCE_SLOTS:
                 break
             if any(rec["text"] in x["text"] for x in picks if x is not rec):
@@ -778,9 +786,7 @@ def _menu_records(row, ranked, pool, *, trim=False):
             _add(rec)
             used += 1
         if used < EVIDENCE_SLOTS:
-            for rec in sorted(aligned, key=lambda c: (
-                    0 if c.get("fact_exact") else (1 if c.get("fact_complete") else 2),
-                    not c["closed"], -c["han"], c["line"], c["start"])):
+            for rec in ev_sorted:
                 if used >= EVIDENCE_SLOTS:
                     break
                 if rec["text"] in [x["text"] for x in picks]:
@@ -855,6 +861,7 @@ def prepare(answer, novel, ids=None, *, budget_max: float | None = None):
     def _populate_row(r):
         row_cap, evidence_grace, closed_grace = cap, None, None
         drop_cond = False
+        prefer_cond = False
         if not trim and single_shot_sec() > REPLACEMENT_SEC:
             if _fact_evidence_texts(r):
                 row_cap, evidence_grace = single_shot_sec(), REPLACEMENT_SEC
@@ -862,6 +869,7 @@ def prepare(answer, novel, ids=None, *, budget_max: float | None = None):
                 drop_cond = True
                 if any(m in str(r.get("text") or "") for m in _UNCLOSED_CONDITIONAL_MARKERS):
                     row_cap, closed_grace = single_shot_sec(), REPLACEMENT_SEC
+                    prefer_cond = True
         elif not trim and not r.get("claims"):
             drop_cond = True
         ranked, pool, notes = _option_records(
@@ -869,6 +877,7 @@ def prepare(answer, novel, ids=None, *, budget_max: float | None = None):
             require_full_evidence_over=evidence_grace,
             closed_grace_over=closed_grace,
             drop_incomplete_conditionals=drop_cond,
+            prefer_complete_conditional=prefer_cond,
         )
         r["_ranked"], r["_pool"] = ranked, pool
         r["_candidate_notes"] = notes

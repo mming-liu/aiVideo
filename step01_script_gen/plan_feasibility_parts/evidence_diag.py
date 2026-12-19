@@ -511,22 +511,54 @@ def _norm_projection(text: str) -> tuple[str, list[int]]:
 
 
 def _discarded_drops_logical_marker(discarded: str, claim: str,
-                                    retained_joined: str) -> bool:
-    """有事实依据的否定/条件等逻辑标记丢失（不受一般前缀长度门槛限制）."""
+                                    retained_joined: str,
+                                    *, boundary_neighbor: str = "",
+                                    is_prefix: bool = True) -> bool:
+    """有事实依据的否定/条件等逻辑标记丢失（不受一般前缀长度门槛限制）.
+
+    除整句缺失外，专门拦截「截断边界直接切开否定谓词」的情形（如 `不|准许…不合格`），
+    不因保留正文其他位置出现同一否定字而误放行。
+    """
     if not claim:
         return False
-    return any(
-        marker in claim and marker in discarded and marker not in retained_joined
-        for marker in _VOICE_LOGICAL_MARKERS
-    )
+    if is_prefix and discarded and boundary_neighbor:
+        stripped = discarded.rstrip(_VOICE_EVIDENCE_WRAPPERS)
+        if stripped == discarded.rstrip():
+            for marker in _VOICE_LOGICAL_MARKERS:
+                if stripped.endswith(marker) and marker in claim:
+                    boundary_phrase = marker + boundary_neighbor[:1]
+                    if boundary_phrase not in retained_joined:
+                        return True
+    for marker in _VOICE_LOGICAL_MARKERS:
+        if marker not in claim or marker not in discarded:
+            continue
+        if marker not in retained_joined:
+            return True
+        pos = 0
+        while True:
+            idx = discarded.find(marker, pos)
+            if idx < 0:
+                break
+            tail = norm_carrier_text(discarded[idx + len(marker):])
+            if tail:
+                phrase = marker + tail[:1]
+                if phrase in claim and phrase not in retained_joined:
+                    return True
+            pos = idx + len(marker)
+    return False
 
 
 def _discarded_drops_claim(discarded: str, claim: str, missing_claim_terms: set,
-                           retained_joined: str) -> bool:
+                           retained_joined: str,
+                           *, boundary_neighbor: str = "",
+                           is_prefix: bool = True) -> bool:
     """被截掉的前/后文是否带走了支撑 claim 却未被保留载体覆盖的要素或逻辑标记."""
     if not claim:
         return False
-    if _discarded_drops_logical_marker(discarded, claim, retained_joined):
+    if _discarded_drops_logical_marker(
+        discarded, claim, retained_joined,
+        boundary_neighbor=boundary_neighbor, is_prefix=is_prefix,
+    ):
         return True
     if missing_claim_terms:
         hit_terms = carrier_terms(discarded) & missing_claim_terms
@@ -566,7 +598,11 @@ def evaluate_quote_truncation(carriers: list[tuple[str, int, str, str]],
     if first_start > 0:
         raw_prefix = quote[:offsets[first_start]]
         first_hits = [h for h in hits if h[0] == first_start]
-        marker_lost = _discarded_drops_logical_marker(raw_prefix, claim, retained_joined)
+        retained_head = norm_carrier_text(quote[offsets[first_start]:])
+        marker_lost = _discarded_drops_logical_marker(
+            raw_prefix, claim, retained_joined,
+            boundary_neighbor=retained_head, is_prefix=True,
+        )
         clauses = _VOICE_EVIDENCE_CLAUSE_SPLIT.split(raw_prefix)
         clause_norms = [norm_carrier_text(c) for c in clauses]
         substantive = (
@@ -583,6 +619,7 @@ def evaluate_quote_truncation(carriers: list[tuple[str, int, str, str]],
             )
             claim_missing = marker_lost or _discarded_drops_claim(
                 raw_prefix, claim, missing_claim_terms, retained_joined,
+                boundary_neighbor=retained_head, is_prefix=True,
             )
             fragment_start = any(
                 len(norm_carrier_text(_VOICE_EVIDENCE_CLAUSE_SPLIT.split(str(t))[0]))
