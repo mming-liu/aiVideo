@@ -166,7 +166,7 @@ def test_wp5_p11_unauthorized_field_rejected_still_defers_picked_group(monkeypat
             # Unauthorized updates field triggers rejected_by_validation with applied_tids=[]
             return SimpleNamespace(
                 success=True,
-                text=json.dumps({"shot_replacements": [{"shot_id": "1", "updates": {"narration_segment": "篡改台词"}}]}, ensure_ascii=False),
+                text=json.dumps({"shot_replacements": [{"shot_id": "1", "updates": {"duration_sec": 99999}}]}, ensure_ascii=False),
                 usage={},
             )
         fixed_2 = dict(script["shots"][1], prompt="fixed_2")

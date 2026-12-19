@@ -3492,6 +3492,20 @@ def _persistent_state_dropped_issues(script: dict) -> list[Issue]:
     return issues
 
 
+def _is_anonymous_subject_alias(name: str) -> bool:
+    """通用匿名/临时主体称谓（来自既有单一词表，不按作品或人名特判）."""
+    from shared.alias_map import CHARACTER_ALIASES, EXTRA_CANONICAL, THREAT_CANONICAL
+    from step01_script_gen.prompt_semantic.registry import THREAT_ALIASES, is_threat_name
+
+    value = str(name or "").strip()
+    if not value:
+        return False
+    labels = set(THREAT_ALIASES) | set(CHARACTER_ALIASES) | {
+        THREAT_CANONICAL, EXTRA_CANONICAL,
+    }
+    return value in labels or is_threat_name(value)
+
+
 def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
     """P0-3: main_subject 禁景别词 & 具名/跨镜配角强制录入顶层 characters."""
     issues: list[Issue] = []
@@ -3546,6 +3560,20 @@ def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
 
     from step01_script_gen.character_identity import _extract_subject_tokens
 
+    all_layout_character_names: set[str] = set()
+    for _sid, shot in targets:
+        fl = shot.get("frame_layouts")
+        if not isinstance(fl, dict):
+            continue
+        for frame_list in [fl.get("ff"), fl.get("lf")] + list(fl.get("kfs") or []):
+            if not isinstance(frame_list, list):
+                continue
+            for ent in frame_list:
+                if isinstance(ent, dict):
+                    name = str(ent.get("name") or "").strip()
+                    if name and name not in excluded:
+                        all_layout_character_names.add(name)
+
     appearances: dict[str, set[str]] = {}
     first_sid: dict[str, object] = {}
     subject_named: set[str] = set()
@@ -3572,7 +3600,17 @@ def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
             for tok in _extract_subject_tokens(ms, roster | all_layout_names):
                 if tok in shot_names:
                     subject_named.add(tok)
-                if tok in roster and isinstance(fl, dict) and tok not in all_layout_names:
+                explicit_entity = (
+                    tok in roster
+                    or (
+                        tok not in excluded
+                        and (
+                            _is_anonymous_subject_alias(tok)
+                            or tok in all_layout_character_names
+                        )
+                    )
+                )
+                if explicit_entity and isinstance(fl, dict) and tok not in all_layout_names:
                     issues.append(Issue(
                         code="frame_layout_subject_missing",
                         severity="hard",
@@ -3593,6 +3631,8 @@ def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
 
     for name, sids in appearances.items():
         if len(sids) >= 2 or name in subject_named:
+            if name in subject_named and _is_anonymous_subject_alias(name):
+                continue
             issues.append(Issue(
                 code="character_missing_from_roster",
                 severity="hard",

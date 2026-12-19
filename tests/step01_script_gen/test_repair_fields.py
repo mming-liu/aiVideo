@@ -65,8 +65,13 @@ def test_invariant_1_rejects_index_change_and_shot_count_change():
     assert "镜数" in validate_script_invariants(before_s, after_s)
 
 
-def test_invariant_2_rejects_narration_and_subtitle_tampering():
-    """整镜替换不得篡改播出文本：narration_segment / subtitle 逐字锁定（去首尾空白后）."""
+def test_invariant_2_locks_and_restores_narration_and_subtitle(monkeypatch):
+    """整镜替换锁定播出文本：回抄偏差强制恢复原值，不再整镜拒收."""
+    events = []
+    monkeypatch.setattr(
+        "step01_script_gen.repair_fields.verbose_write",
+        lambda msg, **_kw: events.append(msg),
+    )
     orig = _base_shot(3)
     for field, tampered in (
         ("narration_segment", "旁白：且看下回分解。"),
@@ -75,14 +80,21 @@ def test_invariant_2_rejects_narration_and_subtitle_tampering():
         bad = copy.deepcopy(orig)
         bad[field] = tampered
         validated, err = validate_shot_replacement_invariants(orig, bad)
-        assert validated is None, f"{field} 篡改未被拒收"
-        assert "篡改" in err and field in err
+        assert err == "" and validated is not None
+        assert validated[field] == orig[field]
+        assert any(
+            "[REPAIR_FIELDS_LOCK_RESTORE]" in msg and field in msg
+            for msg in events
+        )
 
-    # 首尾空白差异不是篡改（模型输出的格式化空白合法）
+    # 首尾空白也以原稿逐字值覆盖（输出与锁定原值完全一致）
     ok = copy.deepcopy(orig)
     ok["narration_segment"] = f"  {orig['narration_segment']}  "
+    ok["subtitle"] = f"{orig['subtitle']}\n"
     validated, err = validate_shot_replacement_invariants(orig, ok)
     assert err == "" and validated is not None
+    assert validated["narration_segment"] == orig["narration_segment"]
+    assert validated["subtitle"] == orig["subtitle"]
 
 
 def test_invariant_2_rejects_speech_execution_contract_violation():

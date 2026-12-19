@@ -6,8 +6,8 @@ Phase 1（整镜替换 + 按镜独立提交）：
 - 保留跨模块复用的目标 ID 归一、audit `repair_targets` 路径合法性校验；
 - 实现整镜替换合并验收的唯一 4 条硬结构不变量校验：
   1. 镜头 `index` 与镜数不变；
-  2. 台词文本（`narration_segment` / `subtitle`）逐字不变，且 `speech.windows`
-     满足 `speech_execution` 合同；
+  2. 台词文本（`narration_segment` / `subtitle`）从原稿强制恢复并逐字锁定，
+     且 `speech.windows` 满足 `speech_execution` 合同；
   3. 单镜 `duration_sec <= active_shot_cap()`，别名在时间轴边界派生；
   4. `frame_layouts` 合法（`ff`/`lf`/`kfs` 列表与实体 `name` 完整）。
 """
@@ -18,7 +18,10 @@ import math
 import re
 from typing import Any
 
+from shared.log_utils import verbose_write
+
 DERIVED_FIELDS: tuple = ("duration", "timecode")
+LOCKED_TEXT_FIELDS: tuple[str, ...] = ("narration_segment", "subtitle")
 MODEL_AUDIT_WARNING_PREFIX = "[model_audit]"
 FRAME_SLOT_TABLES: tuple[str, ...] = (
     "frame_layouts",
@@ -416,18 +419,26 @@ def validate_shot_replacement_invariants(
 
     # 2. 台词文本与 speech.windows 满足 speech_execution 合同
     #
-    # 2a. 播出文本逐字锁定（确定性）：`speech_execution.gate_problems` 只校验
-    # `speech.windows` 与字段的**内部一致性**，不对比原稿文本——模型把
-    # `narration_segment` / `subtitle` 改词（同长度、同说话人）可静默通过。
-    # 播出文本是 Step02a/03 的消费合同，整镜替换模式只允许改画面描述类字段。
-    for _field in ("narration_segment", "subtitle"):
-        _orig_text = str(orig.get(_field) or "").strip()
-        _cand_text = str(cand.get(_field) or "").strip()
-        if _orig_text != _cand_text:
-            return None, (
-                f"禁止篡改台词正文 {_field}（逐字锁定，整镜替换仅允许修改画面描述字段；"
-                f"原={_orig_text[:20]!r} 新={_cand_text[:20]!r}）"
-            )
+    # 2a. 播出文本逐字锁定并从原稿强制恢复（确定性）：整镜修复只改画面描述字段。
+    # 模型回抄漏字/微小偏差不再整镜拒收，但候选值一律被原稿覆盖；随后仍由
+    # `speech_execution.gate_problems` 校验窗口、占嘴区与恢复文本的完整合同。
+    for _field in LOCKED_TEXT_FIELDS:
+        _had_orig = _field in orig
+        _had_cand = _field in cand
+        _orig_val = orig.get(_field)
+        _cand_val = cand.get(_field)
+        if _had_orig == _had_cand and _orig_val == _cand_val:
+            continue
+        verbose_write(
+            "[REPAIR_FIELDS_LOCK_RESTORE] "
+            f"shot={orig.get('index', 'hook')} field={_field} "
+            f"origin={repr(_orig_val)[:80]} candidate={repr(_cand_val)[:80]}",
+            log_file="step01.log",
+        )
+        if _had_orig:
+            cand[_field] = copy.deepcopy(_orig_val)
+        else:
+            cand.pop(_field, None)
 
     from shared.speech_execution import gate_problems, rejects
 

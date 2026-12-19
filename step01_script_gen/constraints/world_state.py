@@ -931,6 +931,119 @@ def _ground_rejection_message(shot: dict, fid: str, name: str, registered: dict)
     )
 
 
+def _raw_entry_state(entry, registered):
+    """Raw state including explicit ground, used only for deterministic alignment evidence."""
+    if not isinstance(entry, dict):
+        return None
+    presence = entry.get("presence")
+    if presence == "absent":
+        return ABSENT
+    if presence == "unknown" or presence is None:
+        return None
+    space_id, region_id = _space(entry)
+    if space_id in registered:
+        if region_id:
+            return f"{space_id}:{region_id}" if region_id in registered[space_id] else None
+        return space_id
+    support = _obj(entry.get("support"))
+    if (presence == "present" and support.get("kind") == "ground"
+            and not _s(support.get("id"))):
+        return "ground"
+    return None
+
+
+def _raw_frame_state(shot, fid, name, registered):
+    entries = _seq(_at(shot, "frame_layouts", fid))
+    for row in entries:
+        if isinstance(row, dict) and _s(row.get("name")) == name:
+            return _raw_entry_state(row, registered)
+    return None
+
+
+def _previous_shot(shots, shot_id, shot):
+    continuity = _obj(shot.get("spatial_continuity"))
+    if continuity.get("mode") == "continuous":
+        prev = continuity.get("prev_shot")
+        if type(prev) is int and prev in shots:
+            return shots.get(prev)
+    if type(shot_id) is int and shot_id - 1 in shots:
+        return shots.get(shot_id - 1)
+    return None
+
+
+def _previous_shot_lf_ground(shots, shot_id, shot, name, registered):
+    prev_shot = _previous_shot(shots, shot_id, shot)
+    if not isinstance(prev_shot, dict):
+        return False
+    entries = _seq(_obj(prev_shot.get("frame_layouts")).get("lf"))
+    matching = [row for row in entries
+                if isinstance(row, dict) and _s(row.get("name")) == name]
+    return len(matching) == 1 and _raw_entry_state(matching[0], registered) == "ground"
+
+
+def _external_ground_endpoint(value):
+    endpoint = _s(value)
+    return endpoint == "ground" or endpoint.startswith("ground:")
+
+
+def _ground_before_entry_allowed(shots, shot_id, shot, fid, name, registered):
+    """Allow pre-entry ground when peers occupy a registered space and entry is evidenced."""
+    entries = _seq(_at(shot, "frame_layouts", fid))
+    matching = [row for row in entries
+                if isinstance(row, dict) and _s(row.get("name")) == name]
+    if len(matching) != 1 or _raw_entry_state(matching[0], registered) != "ground":
+        return False
+    peer_spaces = {
+        _space(row)[0] for row in entries
+        if isinstance(row, dict) and _s(row.get("name")) != name
+        and row.get("presence") != "absent" and row.get("on_screen") is not False
+        and _space(row)[0] in registered
+    }
+    if not peer_spaces:
+        return False
+    kf_count = max(
+        len(_seq(shot.get("keyframes"))),
+        len(_seq(_obj(shot.get("frame_layouts")).get("kfs"))),
+    )
+    frame_ids = ("ff", *(f"kf{i}" for i in range(kf_count)), "lf")
+    positions = {fid_: i for i, fid_ in enumerate(frame_ids)}
+    current_pos = positions.get(fid)
+    if current_pos is None:
+        return False
+    for tr in _seq(shot.get("spatial_transitions")):
+        if not isinstance(tr, dict) or _s(tr.get("name")) != name:
+            continue
+        origin, destination = _s(tr.get("from")), _s(tr.get("to"))
+        if not (origin == ABSENT or _external_ground_endpoint(origin)):
+            continue
+        destination_space = destination.partition(":")[0]
+        if destination_space not in peer_spaces:
+            continue
+        start_fid, end_fid = _s(tr.get("start")), _s(tr.get("end"))
+        if start_fid not in positions or end_fid not in positions:
+            continue
+        start_idx, end_idx = positions[start_fid], positions[end_fid]
+        if start_idx > end_idx:
+            continue
+        if _raw_frame_state(shot, end_fid, name, registered) != destination:
+            continue
+        landing_idx = next(
+            (i for i in range(start_idx, end_idx + 1)
+             if _raw_frame_state(shot, frame_ids[i], name, registered) == destination),
+            None,
+        )
+        if landing_idx is None:
+            continue
+        prev_ground = _previous_shot_lf_ground(
+            shots, shot_id, shot, name, registered
+        )
+        if current_pos < landing_idx or (
+            prev_ground and current_pos <= start_idx < end_idx
+        ):
+            return True
+    return False
+
+
 def spatial_admission_findings(script: dict) -> list[dict]:
     """Classify for Step01 without changing raw spatial proof/legacy verification."""
     records = spatial_contract_findings(script)
@@ -954,7 +1067,10 @@ def spatial_admission_findings(script: dict) -> list[dict]:
         if row["code"] == "spatial_support_missing":
             shot = shots.get(row["shot_id"], {})
             if _local_ground(shot, row["frame_id"], row["entity_id"], regions,
-                             vehicle_spaces=vehicle_spaces):
+                             vehicle_spaces=vehicle_spaces) or _ground_before_entry_allowed(
+                shots, row["shot_id"], shot, row["frame_id"],
+                row["entity_id"], regions,
+            ):
                 rows.append(_advisory(row))
                 continue
             if _explicit_ground_support(shot, row["frame_id"], row["entity_id"]):
@@ -1007,7 +1123,9 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
     """确定性联动修复：补齐空缺空间绑定，收口已核实无位移的同域转移自环.
 
     只处理空缺 props/ground support、状态词转移端点，以及可从实际起止帧状态
-    确定收口的 ``from == to`` 自环；其余跨空间矛盾原样留给空间契约硬拦截。
+    确定收口的 ``from == to`` 自环；另在真实落地帧已到站且紧邻前一帧符合出发态
+    时，把误移到到站帧的转移区间对齐到实际跃迁的相邻帧。其余跨空间矛盾原样
+    留给空间契约硬拦截。
     """
     if not isinstance(script, dict) or not is_v1(script):
         return []
@@ -1035,6 +1153,12 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
     units = [s for s in _seq(script.get("shots")) if isinstance(s, dict)]
     if isinstance(script.get("hook"), dict):
         units.append(script["hook"])
+    shots_by_index = {
+        shot.get("index"): shot for shot in _seq(script.get("shots"))
+        if isinstance(shot, dict) and shot.get("index") is not None
+    }
+    if isinstance(script.get("hook"), dict):
+        shots_by_index["hook"] = script["hook"]
 
     changes: list[dict] = []
     for shot in units:
@@ -1117,6 +1241,13 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
                         continue
                     sup = lrow.get("support")
                     if sup is None or (isinstance(sup, dict) and sup.get("kind") == "ground" and not sup.get("id")):
+                        if (isinstance(sup, dict) and sup.get("kind") == "ground"
+                                and not sup.get("id")
+                                and _ground_before_entry_allowed(
+                                    shots_by_index, sid_shot, shot, fid,
+                                    _s(lrow.get("name")), regions,
+                                )):
+                            continue
                         lrow["support"] = {"id": frame_space}
                         changes.append({
                             "shot_id": sid_shot, "frame_id": fid,
@@ -1200,6 +1331,59 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
                                     "shot_id": sid_shot, "field": "spatial_transitions.to",
                                     "entity": name, "from": destination, "to": actual_to,
                                 })
+            origin, destination = _s(tr.get("from")), _s(tr.get("to"))
+            start_fid, end_fid = _s(tr.get("start")), _s(tr.get("end"))
+            if ((origin in valid_endpoints or _external_ground_endpoint(origin))
+                    and destination in valid_endpoints
+                    and origin != destination and start_fid and end_fid):
+                if timeline_lookup is None:
+                    _shots, by_index = _spatial_shots(script)
+                    timeline = _shot_timeline(sid_shot, shot, by_index)
+                    timeline_lookup = (
+                        {fid: i for i, (fid, _states) in enumerate(timeline)},
+                        {fid: states for fid, states in timeline},
+                    )
+                order, _ = timeline_lookup
+                if start_fid in order and end_fid in order:
+                    start_idx, end_idx = order[start_fid], order[end_fid]
+                    raw_states: list[tuple[str, dict]] = []
+                    for fid, _states in timeline:
+                        if fid == "prev":
+                            prev_shot = _previous_shot(shots_by_index, sid_shot, shot)
+                            prev_frames = frame_entries_of(prev_shot) if isinstance(prev_shot, dict) else []
+                            prev_entries = prev_frames[-1][1] if prev_frames else []
+                            state = None
+                            for row in prev_entries:
+                                if isinstance(row, dict) and _s(row.get("name")) == name:
+                                    state = _raw_entry_state(row, regions)
+                                    break
+                        else:
+                            state = _raw_frame_state(shot, fid, name, regions)
+                        raw_states.append((fid, {name: state} if state is not None else {}))
+                    if (0 <= start_idx <= end_idx < len(raw_states)
+                            and raw_states[start_idx][1].get(name) == destination
+                            and raw_states[end_idx][1].get(name) == destination
+                            and start_idx > 0):
+                        prev_fid, prev_states = raw_states[start_idx - 1]
+                        prev_state = prev_states.get(name)
+                        external_origin = (
+                            origin == ABSENT or _external_ground_endpoint(origin)
+                        )
+                        prev_matches_origin = (
+                            prev_state == origin
+                            or (external_origin and prev_state in (ABSENT, "ground"))
+                        )
+                        new_start, new_end = prev_fid, start_fid
+                        if (prev_matches_origin
+                                and (tr.get("start"), tr.get("end")) != (new_start, new_end)):
+                            old_start, old_end = tr.get("start"), tr.get("end")
+                            tr["start"], tr["end"] = new_start, new_end
+                            changes.append({
+                                "shot_id": sid_shot, "field": "spatial_transitions",
+                                "entity": name, "action": "align_transition_to_adjacent_frames",
+                                "start": old_start, "end": old_end,
+                                "new_start": new_start, "new_end": new_end,
+                            })
             pruned_trs.append(tr)
         if isinstance(shot.get("spatial_transitions"), list) and len(pruned_trs) != len(shot["spatial_transitions"]):
             shot["spatial_transitions"] = pruned_trs
