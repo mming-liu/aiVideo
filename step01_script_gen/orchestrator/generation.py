@@ -94,11 +94,51 @@ def _handoff_generation_block() -> str:
         return ""
 
 
+_TRUNCATION_RETRY_NOTE = (
+    "\n\n# 截断紧凑重试指令（上一轮因达到输出长度上限被截断）\n"
+    "1. 必须保留全部必达事实、台词原文、声音窗口（speech.windows）、"
+    "plan_refs 与空间契约（spatial_contract / frame_layouts / frame_prop_states）完整无缺；\n"
+    "2. 压缩每个镜头的 prompt / ff_desc / lf_desc / motion_desc / keyframes 描述中的"
+    "重复修辞与冗余形容词，用凝练准确的画面短句表达，确保完整 JSON 在输出上限内正常闭合。"
+)
+
+
+class _ScriptGenerationTruncatedError(RuntimeError):
+    """整稿生成触发 finish_reason=length / truncated 截断（继承 RuntimeError 保兼容）."""
+
+    def __init__(self, message: str, *, usage=None, max_tokens: int | None = None,
+                 raw_text_len: int = 0):
+        super().__init__(message)
+        self.truncated = True
+        self.usage = usage
+        self.max_tokens = max_tokens
+        self.raw_text_len = int(raw_text_len or 0)
+
+
+def _truncation_retry_max_retries() -> int:
+    raw = os.environ.get("STEP01_SCRIPT_TRUNCATION_MAX_RETRIES", "1")
+    try:
+        return max(0, int(str(raw).strip()))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _truncation_retry_max_tokens() -> int | None:
+    raw = os.environ.get("STEP01_SCRIPT_TRUNCATION_RETRY_MAX_TOKENS", "0")
+    try:
+        val = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return val if val > 0 else None
+
+
 def gen_spy_script(novel_text: str, bank=None, objects_bank=None,
                    outline: dict | None = None,
                    temperature: float = 0.2,
                    model: str | None = None,
-                   timeout_sec: int | None = None) -> str:
+                   timeout_sec: int | None = None,
+                   max_tokens: int | None = None,
+                   truncation_retry_note: str = "") -> str:
     """调用 LLM 生成脚本，返回原始文本.
 
     Args:
@@ -163,9 +203,11 @@ def gen_spy_script(novel_text: str, bank=None, objects_bank=None,
     _handoff_block = _handoff_generation_block()
     if _handoff_block:
         prompt = prompt + "\n" + _handoff_block
+    if truncation_retry_note:
+        prompt = prompt + truncation_retry_note
     _mrt._metrics_inc("calls.script_generation")
     service = _mrt.create_service()
-    req = _mrt.TextGenerationRequest(
+    _req_kwargs = dict(
         system_prompt=_system,
         user_prompt=prompt,
         temperature=temperature,  # v6.5: 降低温度防止幻觉；v6.64 多候选用不同温度增加多样性
@@ -173,10 +215,20 @@ def gen_spy_script(novel_text: str, bank=None, objects_bank=None,
         model=model,  # v6.66: 跨模型候选池——per-request model 覆盖（None=用 provider 默认）
         timeout_sec=timeout_sec,  # v6.70.3: 候选 300s 分级超时
     )
+    if max_tokens is not None:
+        _req_kwargs["max_tokens"] = max_tokens
+    req = _mrt.TextGenerationRequest(**_req_kwargs)
     _mrt._logger.info("[INFO] 正在调用 LLM 生成分镜脚本...")
     _mrt._console("  [生成] 正在调用 LLM 生成分镜脚本（18 镜，约需 3-6 分钟）...")
     result = service.generate(req)
     if not result.success:
+        if bool(getattr(result, "truncated", False)):
+            raise _ScriptGenerationTruncatedError(
+                f"LLM 生成截断: {result.error}",
+                usage=getattr(result, "usage", None),
+                max_tokens=max_tokens,
+                raw_text_len=len(str(getattr(result, "text", "") or "")),
+            )
         raise RuntimeError(f"LLM 生成失败: {result.error}")
     return _mrt._strip_json_fences(result.text)
 
@@ -648,22 +700,35 @@ def _run_candidate_pool(
             f"后续候选改用其他模型"
         )
 
-    def _gen_one_candidate(_idx: int):
+    def _gen_one_candidate(_idx: int, *, truncation_retry_note: str = "",
+                           max_tokens: int | None = None):
         """生成单个候选：调 LLM → 解析 → 打分（线程内完成，返回 (score, script)）."""
         with _call_phase("first_gen"):
-            return _gen_one_candidate_inner(_idx)
+            return _gen_one_candidate_inner(
+                _idx,
+                truncation_retry_note=truncation_retry_note,
+                max_tokens=max_tokens,
+            )
 
-    def _gen_one_candidate_inner(_idx: int):
+    def _gen_one_candidate_inner(_idx: int, *, truncation_retry_note: str = "",
+                                 max_tokens: int | None = None):
         _temp = 0.2 + 0.15 * _idx
         # v6.66: 跨模型候选池——候选按序号轮转分配模型；空列表=全用默认模型
         _model = _pick_model(_idx)
+        _gen_kwargs = dict(
+            outline=outline,
+            temperature=_temp,
+            model=_model,
+            timeout_sec=_mrt._candidate_gen_timeout_sec(),  # v6.70.3: 300s——慢候选由早停+超时双通道兜住
+        )
+        if truncation_retry_note:
+            _gen_kwargs["truncation_retry_note"] = truncation_retry_note
+        if max_tokens is not None:
+            _gen_kwargs["max_tokens"] = max_tokens
         try:
             raw = gen_spy_script(
                 novel_text, character_bank, scene_objects_bank,
-                outline=outline,
-                temperature=_temp,
-                model=_model,
-                timeout_sec=_mrt._candidate_gen_timeout_sec(),  # v6.70.3: 300s——慢候选由早停+超时双通道兜住
+                **_gen_kwargs,
             )
         except RuntimeError as _e:
             _e.candidate_model = _model
@@ -773,12 +838,22 @@ def _run_candidate_pool(
             _last_err = err
 
     if SCRIPT_CANDIDATE_TOPK <= 1:
-        # TOPK=1：原串行路径零变化（deepseek 默认，含重试 sleep 语义）
+        # TOPK=1：串行路径；R5-B 截断后走差异化紧凑重试并限次，避免同条件重复撞顶
         import time as _t
+        _trunc_retries = 0
+        _trunc_limit = _truncation_retry_max_retries()
+        _next_trunc_note = ""
+        _next_max_tokens: int | None = None
         while _attempt < _mrt.SCRIPT_PARSE_RETRIES:
             _attempt += 1
             try:
-                _scr, _cand = _gen_one_candidate(_task_idx)
+                _scr, _cand = _gen_one_candidate(
+                    _task_idx,
+                    truncation_retry_note=_next_trunc_note,
+                    max_tokens=_next_max_tokens,
+                )
+                _next_trunc_note = ""
+                _next_max_tokens = None
                 _candidates.append((_scr, _cand))
                 _mrt._logger.info(f"[CANDIDATE] 候选 1/1: {_scr.get('detail', '')}")
                 _mrt._console(f"  [候选] 1/1: {_scr.get('detail', '')}")
@@ -808,6 +883,26 @@ def _run_candidate_pool(
                     )
                     _mrt._console("  [候选] 预算用尽，结构仍不合法（结果将判 BLOCK）")
                 break
+            except _ScriptGenerationTruncatedError as _exc:
+                if _trunc_retries >= _trunc_limit:
+                    _handle_attempt_err(_exc)
+                    _mrt._logger.warn(
+                        f"[CANDIDATE] 整稿生成连续截断（已达截断重试上限 {_trunc_retries}/{_trunc_limit}），"
+                        "停止同条件重复生成"
+                    )
+                    break
+                _trunc_retries += 1
+                _task_idx += 1
+                _next_trunc_note = _TRUNCATION_RETRY_NOTE
+                _next_max_tokens = _truncation_retry_max_tokens()
+                _mrt._logger.warn(
+                    f"[CANDIDATE] 整稿生成触发截断（raw_len={_exc.raw_text_len}），"
+                    f"切换紧凑输出重试（{_trunc_retries}/{_trunc_limit}，temp={0.2 + 0.15 * _task_idx:.2f}）"
+                )
+                _handle_attempt_err(
+                    _exc,
+                    on_after_runtime_log=lambda _e: _t.sleep(_mrt.SCRIPT_PARSE_RETRY_SLEEP_SEC),
+                )
             except Exception as _exc:
                 _handle_attempt_err(
                     _exc,
