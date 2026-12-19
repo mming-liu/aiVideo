@@ -199,6 +199,12 @@ def test_p1d1_short_identity_numeric_position_and_unit_controls():
     )
     assert res_narr_ok["executable"] is True, res_narr_ok.get("failure")
 
+    res_named_ok, _, _ = _run(
+        pairs_mid, [all_mid[0], all_mid[2], all_mid[3]], claim_txt=claim_zh,
+        extra_dialogue="李明今年22岁。",
+    )
+    assert res_named_ok["executable"] is True, res_named_ok.get("failure")
+
 
 def test_p1d2_stale_cache_cannot_bypass_new_acceptance_while_valid_cache_hits(tmp_path, monkeypatch):
     """P1-2: 旧版缺失短事实的可编译计划缓存无法命中新规则，合法新版缓存正常命中（0 次调用）."""
@@ -476,3 +482,103 @@ def test_p1d3_deadline_after_response_archives_stop_and_returns_deadline_exhaust
         assert res["executable"] is False
         assert res["failure"]["code"] == "deadline_exhausted"
         assert res["failure"]["attempts"][0]["next_action"] == "stop"
+
+
+def test_p1d4_sibling_beats_and_deadline_latch(tmp_path, monkeypatch):
+    """P1-D.4: _sibling_beats 与 _short_quote_covered 同口径；_deadline_hit 锁存消除 TOCTOU."""
+    # 1. _sibling_beats 口径对照：同事件节拍含「二十二岁。」给同事件+carriers 提示；含「张三丰」对「张三。」不给同事件提示
+    ans_age = {
+        "characters": ["管事", "李明"],
+        "emotional_arc": "平静",
+        "climax": "核验身份",
+        "end_hook": "继续盘问",
+        "omittable": [],
+        "fatal_victims": [],
+        "events": [
+            {"summary": "核验身份", "beats": [
+                _beat("回答姓名", "李明答道", "dialogue", "李明。", "李明"),
+                _beat("回答籍贯", "李明答道", "dialogue", "江南水乡小渔村。", "李明"),
+                _beat("回答年龄", "李明答道", "dialogue", "二十二岁。", "李明"),
+            ]},
+            {"summary": "巡夜", "beats": [_beat("巡夜1", "巡夜人巡街。", "narration", "巡夜人巡街。", "")]},
+            {"summary": "收尾", "beats": [_beat("收尾", "夜深。")]},
+        ],
+        "facts": [
+            {
+                "claim": "李明自报姓名李明、二十二岁、江南水乡小渔村人",
+                "evidence": "“姓名？”\n李明答道：“李明。”\n“年龄？”\n李明答道：“22岁。”\n“籍贯？”\n李明答道：“江南水乡小渔村。”",
+                "event": 1, "beat": 1,
+                "carriers": [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}],
+                "carrier": "voice",
+            },
+            {"claim": "巡夜人巡街", "evidence": "巡夜人巡街。", "event": 2, "beat": 1, "carrier": "voice"},
+            {"claim": "夜深收尾", "evidence": "夜深。", "event": 3, "beat": 1, "carrier": "visual"},
+        ],
+    }
+    probs_age = [p for p in lw.answer_problems(ans_age) if p.get("code") == "lightweight_fact_voice_uncovered"]
+    assert len(probs_age) == 1
+    assert "同事件 1 第 3 条节拍" in probs_age[0]["reason"] and "carriers" in probs_age[0]["reason"]
+
+    ans_name = copy.deepcopy(ans_age)
+    ans_name["characters"] = ["管事", "张三"]
+    ans_name["events"][0]["beats"] = [
+        _beat("回答年龄", "张三答道", "dialogue", "22岁。", "张三"),
+        _beat("回答籍贯", "张三答道", "dialogue", "江南水乡小渔村。", "张三"),
+        _beat("提及他人", "张三答道", "dialogue", "我哥哥张三丰也在码头帮工。", "张三"),
+    ]
+    ans_name["facts"][0] = {
+        "claim": "张三自报姓名张三、二十二岁、江南水乡小渔村人",
+        "evidence": "“姓名？”\n张三答道：“张三。”\n“年龄？”\n张三答道：“22岁。”\n“籍贯？”\n张三答道：“江南水乡小渔村。”",
+        "event": 1, "beat": 1,
+        "carriers": [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}],
+        "carrier": "voice",
+    }
+    probs_name = [p for p in lw.answer_problems(ans_name) if p.get("code") == "lightweight_fact_voice_uncovered"]
+    assert len(probs_name) == 1
+    assert "同事件" not in probs_name[0]["reason"]
+
+    # 2. _deadline_hit 锁存：_write_round 前未超时、写盘后时钟跨过 _dl，仍归档 accept 且返回 executable=True
+    monkeypatch.setattr("shared.call_ledger.ledger_path", lambda: tmp_path / "ledger.jsonl")
+    filler = [
+        f"第{i}更时分，码头外江风渐紧，巡夜人沿着石阶来回走动，灯影在水面上轻轻晃动。"
+        for i in range(1, 10)
+    ]
+    novel = "管事开口询问。\n李明答道：“二十二岁，江南水乡小渔村人。”\n" + "\n".join(filler) + "\n"
+    filler_beats = [_beat(f"夜色{i}", txt, "narration", txt, "") for i, txt in enumerate(filler, 1)]
+    ans_ok = {
+        "characters": ["管事", "李明"],
+        "emotional_arc": "平静",
+        "climax": "核验身份",
+        "end_hook": "继续盘问",
+        "omittable": [],
+        "fatal_victims": [],
+        "events": [
+            {"summary": "核验身份", "beats": [_beat("回答", "李明答道", "dialogue", "二十二岁，江南水乡小渔村人。", "李明")]},
+            {"summary": "码头巡夜", "beats": filler_beats[:5]},
+            {"summary": "夜深收尾", "beats": filler_beats[5:]},
+        ],
+        "facts": [
+            {"claim": "李明自报二十二岁江南水乡小渔村人", "evidence": "二十二岁，江南水乡小渔村人。",
+             "event": 1, "beat": 1, "carrier": "voice"},
+            {"claim": "巡夜人在第1更沿石阶巡逻", "evidence": filler[0], "event": 2, "beat": 1, "carrier": "voice"},
+            {"claim": "巡夜人在第6更继续巡逻", "evidence": filler[5], "event": 3, "beat": 1, "carrier": "voice"},
+        ],
+    }
+    now_t = [100.0]
+    monkeypatch.setattr(lw.time, "monotonic", lambda: now_t[0])
+    orig_write_round = lw._write_round
+
+    def _advancing_write_round(*a, **kw):
+        orig_write_round(*a, **kw)
+        now_t[0] = 200.0  # 归档写盘后时钟越过 deadline 150.0
+
+    monkeypatch.setattr(lw, "_write_round", _advancing_write_round)
+
+    class _OkSvc:
+        def generate(self, req):
+            return TextGenerationResult(success=True, call_id="ok-latch", text=json.dumps(ans_ok, ensure_ascii=False))
+
+    res_ok = lw.generate_lightweight_outline_result(novel, deadline_monotonic=150.0, service=_OkSvc())
+    assert res_ok["executable"] is True
+    round_rows = [json.loads(line) for line in (tmp_path / "step01_replan_rounds.jsonl").read_text(encoding="utf-8").splitlines()]
+    assert round_rows[0]["next_action"] == "accept"

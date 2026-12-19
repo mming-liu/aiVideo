@@ -483,7 +483,7 @@ def answer_problems(
                             and (
                                 shares_run(_miss_q, _s(_b2.get("voice_text")), CARRIER_RUN)
                                 if len(_miss_qc) >= CARRIER_RUN
-                                else _miss_qc in re.sub(r"[\W_]+", "", _s(_b2.get("voice_text")))
+                                else _short_quote_covered(_miss_q, [_s(_b2.get("voice_text"))], _claim_txt)
                             )
                         ]
                         if _sibling_beats:
@@ -627,9 +627,9 @@ def _strip_own_subject_prefix(prefix: str, claim_txt: str) -> str:
     if s.startswith(("我", "他", "她")):
         s = s[1:]
     else:
-        for tok in re.findall(r"[\u4e00-\u9fff]{2,4}", s):
-            if tok in claim_txt and s.startswith(tok):
-                s = s[len(tok):]
+        for k in (4, 3, 2):
+            if len(s) >= k and s[:k] in claim_txt and all("\u4e00" <= ch <= "\u9fff" for ch in s[:k]):
+                s = s[k:]
                 break
     return s
 
@@ -1611,11 +1611,12 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         original, scope, _base_codes, _first_ids = None, None, set(), None
         _voice_done = _declared = False
 
+    _deadline_hit = False
     for _n in range(1, MAX_ATTEMPTS + 1):
         if scope and scope.get("blocked") and not _use_va_v2:
             _last_problems = _last_problems + _blocked_stop(scope)
             break
-        if _dl is not None and time.monotonic() >= _dl:
+        if _deadline_hit:
             return _fail(res, "deadline_exhausted",
                          "规划截止时刻已到 ⇒ 不发轻量大纲请求（已尝试 %d 次）" % (_n - 1),
                          attempts=_attempts)
@@ -1799,7 +1800,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                          "residual_class": "none" if not _last_problems else "content",
                          "residual": residual_report(_last_problems, _pending),
                          "verdict": "ok" if not _last_problems else "blocked"}
-    if _dl is not None and time.monotonic() >= _dl:
+    if _deadline_hit:
         return _fail(res, "deadline_exhausted",
                      "规划截止时刻已到（已尝试 %d 次）" % len(_attempts),
                      problems=_last_problems, attempts=_attempts)
