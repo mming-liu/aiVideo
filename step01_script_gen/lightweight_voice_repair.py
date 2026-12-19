@@ -143,7 +143,7 @@ def _passes_fact_carrier_check(text: str, row) -> bool:
     """候选是否通过与验收同源的事实声载体完整性校验（防截头/去尾丢核心事实）."""
     if not row.get("claims"):
         return True
-    from step01_script_gen.orchestrator.outline_structure import (
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import (
         voice_carrier_truncation_reason,
     )
     bindings = row.get("fact_bindings")
@@ -165,9 +165,25 @@ def _passes_fact_carrier_check(text: str, row) -> bool:
     return True
 
 
+def _has_confirmed_long_evidence(row) -> bool:
+    """所有绑定事实的证据责任均已明确，且至少有一条证据本身超过单镜上限."""
+    has_bindings, groups = _binding_evidence_groups(row)
+    if has_bindings and not groups:
+        return False
+    evs = [ev for g in groups for ev in g] if has_bindings else _fact_evidence_texts(row)
+    if not evs:
+        return False
+    cap = single_shot_sec()
+    kind = str(row.get("kind") or "dialogue")
+    return any(_check(kind, ev, cap)["est_sec"] > cap for ev in evs)
+
+
 def _all_evidence_within_single_shot(row) -> bool:
-    """本条声音绑定的全部必达事实证据是否本身都能在单镜上限内播完."""
-    evs = _fact_evidence_texts(row)
+    """本条声音绑定的全部必达事实证据是否明确且都能在单镜上限内播完."""
+    has_bindings, groups = _binding_evidence_groups(row)
+    if has_bindings and not groups:
+        return False
+    evs = [ev for g in groups for ev in g] if has_bindings else _fact_evidence_texts(row)
     if not evs:
         return False
     cap = single_shot_sec()
@@ -591,21 +607,19 @@ def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, 
             and check["est_sec"] > float(closed_grace_over) + 1e-9
             and not closed):
         return None
-    if row.get("claims") and (row.get("fact_bindings") or row.get("evidence")):
-        if not _passes_fact_carrier_check(text, row):
-            return None
+    fact_ok = _passes_fact_carrier_check(text, row)
+    if row.get("claims") and (row.get("fact_bindings") or row.get("evidence")) and not fact_ok:
+        return None
     full_ev = _covers_fact_evidence(text, row)
     in_or_covers_ev = any(text in ev or ev in text for ev in evidence_texts)
     fact_complete = full_ev or (
         bool(row.get("claims"))
         and in_or_covers_ev
-        and not _all_evidence_within_single_shot(row)
-        and _passes_fact_carrier_check(text, row)
+        and _has_confirmed_long_evidence(row)
+        and fact_ok
     )
     if (require_full_evidence_over is not None
             and check["est_sec"] > float(require_full_evidence_over) + 1e-9):
-        if _all_evidence_within_single_shot(row) and not full_ev:
-            return None
         if not fact_complete:
             return None
     return {"text": text, "line": line_no, "start": start, "end": end, "quote": quote,
@@ -841,8 +855,13 @@ def prepare(answer, novel, ids=None, *, budget_max: float | None = None):
     def _populate_row(r):
         row_cap, evidence_grace, closed_grace = cap, None, None
         drop_cond = False
-        if not trim and single_shot_sec() > REPLACEMENT_SEC and _fact_evidence_texts(r):
-            row_cap, evidence_grace = single_shot_sec(), REPLACEMENT_SEC
+        if not trim and single_shot_sec() > REPLACEMENT_SEC:
+            if _fact_evidence_texts(r):
+                row_cap, evidence_grace = single_shot_sec(), REPLACEMENT_SEC
+            elif not r.get("claims"):
+                drop_cond = True
+                if any(m in str(r.get("text") or "") for m in _UNCLOSED_CONDITIONAL_MARKERS):
+                    row_cap, closed_grace = single_shot_sec(), REPLACEMENT_SEC
         elif not trim and not r.get("claims"):
             drop_cond = True
         ranked, pool, notes = _option_records(
@@ -851,16 +870,6 @@ def prepare(answer, novel, ids=None, *, budget_max: float | None = None):
             closed_grace_over=closed_grace,
             drop_incomplete_conditionals=drop_cond,
         )
-        if (not trim and not r.get("claims") and single_shot_sec() > REPLACEMENT_SEC
-                and not any(c["closed"] for c in pool)
-                and (not pool or any(_is_incomplete_conditional_cut(c) for c in pool))):
-            # 11s 内没有任何完整句末收尾候选时，放宽到单镜真实上限搜索完整句，
-            # 避免无事实绑定的长对白只剩「保留条件、丢失结论」的半句碎片。
-            ranked, pool, notes = _option_records(
-                r, novel, single_shot_sec(), characters,
-                closed_grace_over=REPLACEMENT_SEC,
-                drop_incomplete_conditionals=True,
-            )
         r["_ranked"], r["_pool"] = ranked, pool
         r["_candidate_notes"] = notes
         r["_all_options"] = [c["text"] for c in pool]

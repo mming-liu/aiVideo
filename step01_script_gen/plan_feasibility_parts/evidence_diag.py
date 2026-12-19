@@ -485,3 +485,175 @@ def hook_spoken_quote(plan) -> str:
     """（历史入口）`end_hook` 要求说出口的**第一条**引文；未要求 → ""."""
     _qs = hook_spoken_quotes(plan)
     return _qs[0] if _qs else ""
+
+
+_VOICE_EVIDENCE_CLAUSE_SPLIT = re.compile(r"[，。；：、！？,.;:!?]+")
+_VOICE_EVIDENCE_SENTENCE_ENDS = frozenset("。！？!?…")
+_VOICE_EVIDENCE_WRAPPERS = " \t\r\n“”‘’「」『』\"'()（）"
+_VOICE_EVIDENCE_MIN_PREFIX = 3
+_VOICE_EVIDENCE_MIN_MID_CLAUSE_PREFIX = 2
+_VOICE_EVIDENCE_MAX_FRAGMENT_CLAUSE = 4
+_VOICE_LOGICAL_MARKERS = (
+    "不是", "没有", "并未", "并非", "未曾", "不能", "不可", "不得",
+    "如果", "若是", "假如", "倘若", "除非", "虽然", "尽管", "但是",
+    "可是", "然而", "否则", "不", "没", "未", "非", "无", "别", "莫", "勿", "却",
+)
+
+
+def _norm_projection(text: str) -> tuple[str, list[int]]:
+    kept: list[str] = []
+    offsets: list[int] = []
+    for pos, ch in enumerate(text):
+        if norm_carrier_text(ch):
+            kept.append(ch)
+            offsets.append(pos)
+    return "".join(kept), offsets
+
+
+def _discarded_drops_logical_marker(discarded: str, claim: str,
+                                    retained_joined: str) -> bool:
+    """有事实依据的否定/条件等逻辑标记丢失（不受一般前缀长度门槛限制）."""
+    if not claim:
+        return False
+    return any(
+        marker in claim and marker in discarded and marker not in retained_joined
+        for marker in _VOICE_LOGICAL_MARKERS
+    )
+
+
+def _discarded_drops_claim(discarded: str, claim: str, missing_claim_terms: set,
+                           retained_joined: str) -> bool:
+    """被截掉的前/后文是否带走了支撑 claim 却未被保留载体覆盖的要素或逻辑标记."""
+    if not claim:
+        return False
+    if _discarded_drops_logical_marker(discarded, claim, retained_joined):
+        return True
+    if missing_claim_terms:
+        hit_terms = carrier_terms(discarded) & missing_claim_terms
+        if len(hit_terms) >= CARRIER_TERMS:
+            return True
+    return False
+
+
+def evaluate_quote_truncation(carriers: list[tuple[str, int, str, str]],
+                              claim: str, quote: str) -> list[dict]:
+    """对称检查声载体相对原文证据 quote 的前段/后段截断（候选与验收共用唯一判据）.
+
+    carriers: `[(kind, idx, text, normalized), ...]`。
+    返回命中截断的载体条目列表：`[{"kind", "idx", "text", "side", "discarded"}]`。
+    """
+    q_norm, offsets = _norm_projection(quote)
+    if not q_norm:
+        return []
+    hits = [
+        (q_norm.find(normalized), len(normalized), kind, idx, text)
+        for kind, idx, text, normalized in carriers
+        if normalized in q_norm
+    ]
+    if not hits:
+        return []
+
+    retained_joined = "\n".join(text for _k, _i, text, _n in carriers)
+    expected_claim_terms = (
+        (carrier_terms(claim) & carrier_terms(quote)) if claim else set()
+    )
+    missing_claim_terms = expected_claim_terms - carrier_terms(retained_joined)
+
+    out: list[dict] = []
+    seen_hits: set[tuple[str, int, str]] = set()
+
+    first_start = min(start for start, _ln, _k, _i, _t in hits)
+    if first_start > 0:
+        raw_prefix = quote[:offsets[first_start]]
+        first_hits = [h for h in hits if h[0] == first_start]
+        marker_lost = _discarded_drops_logical_marker(raw_prefix, claim, retained_joined)
+        clauses = _VOICE_EVIDENCE_CLAUSE_SPLIT.split(raw_prefix)
+        clause_norms = [norm_carrier_text(c) for c in clauses]
+        substantive = (
+            any(len(cn) >= _VOICE_EVIDENCE_MIN_PREFIX for cn in clause_norms)
+            if len(clauses) > 1
+            else len(norm_carrier_text(raw_prefix)) >= _VOICE_EVIDENCE_MIN_MID_CLAUSE_PREFIX
+        )
+        if marker_lost or substantive:
+            tail = raw_prefix.rstrip(_VOICE_EVIDENCE_WRAPPERS)
+            mid_sentence = (
+                bool(tail)
+                and tail[-1] not in _VOICE_EVIDENCE_SENTENCE_ENDS
+                and tail[-1] not in "：:"
+            )
+            claim_missing = marker_lost or _discarded_drops_claim(
+                raw_prefix, claim, missing_claim_terms, retained_joined,
+            )
+            fragment_start = any(
+                len(norm_carrier_text(_VOICE_EVIDENCE_CLAUSE_SPLIT.split(str(t))[0]))
+                <= _VOICE_EVIDENCE_MAX_FRAGMENT_CLAUSE
+                for _s, _ln, _k, _i, t in first_hits
+            )
+            if claim_missing or (
+                mid_sentence and fragment_start
+                and any(len(cn) >= CARRIER_RUN for cn in clause_norms)
+            ):
+                for _s, _ln, kind, idx, carrier_text in first_hits:
+                    if (kind, idx, "prefix") not in seen_hits:
+                        seen_hits.add((kind, idx, "prefix"))
+                        out.append({
+                            "kind": kind, "idx": idx, "text": carrier_text,
+                            "side": "prefix", "discarded": raw_prefix,
+                        })
+
+    last_end = max(start + length for start, length, _k, _i, _t in hits)
+    if last_end < len(q_norm):
+        raw_suffix = quote[offsets[last_end - 1] + 1:]
+        last_hits = [h for h in hits if h[0] + h[1] == last_end]
+        marker_lost = _discarded_drops_logical_marker(raw_suffix, claim, retained_joined)
+        clauses = _VOICE_EVIDENCE_CLAUSE_SPLIT.split(raw_suffix)
+        clause_norms = [norm_carrier_text(c) for c in clauses]
+        substantive = (
+            any(len(cn) >= _VOICE_EVIDENCE_MIN_PREFIX for cn in clause_norms)
+            if len(clauses) > 1
+            else len(norm_carrier_text(raw_suffix)) >= _VOICE_EVIDENCE_MIN_MID_CLAUSE_PREFIX
+        )
+        if marker_lost or substantive:
+            head = raw_suffix.lstrip(_VOICE_EVIDENCE_WRAPPERS)
+            mid_sentence = bool(head) and head[0] not in _VOICE_EVIDENCE_SENTENCE_ENDS
+            claim_missing = marker_lost or _discarded_drops_claim(
+                raw_suffix, claim, missing_claim_terms, retained_joined,
+            )
+            fragment_end = False
+            for _s, _ln, _k, _i, t in last_hits:
+                t_clauses = [
+                    norm_carrier_text(c)
+                    for c in _VOICE_EVIDENCE_CLAUSE_SPLIT.split(str(t))
+                ]
+                t_clauses = [c for c in t_clauses if c]
+                if t_clauses and len(t_clauses[-1]) <= _VOICE_EVIDENCE_MAX_FRAGMENT_CLAUSE:
+                    fragment_end = True
+                    break
+            if claim_missing or (
+                mid_sentence and fragment_end
+                and any(len(cn) >= CARRIER_RUN for cn in clause_norms)
+            ):
+                for _s, _ln, kind, idx, carrier_text in last_hits:
+                    if (kind, idx, "suffix") not in seen_hits:
+                        seen_hits.add((kind, idx, "suffix"))
+                        out.append({
+                            "kind": kind, "idx": idx, "text": carrier_text,
+                            "side": "suffix", "discarded": raw_suffix,
+                        })
+    return out
+
+
+def voice_carrier_truncation_reason(text: str, claim: str, evidence: str) -> str:
+    """单条声音候选与一条绑定事实 `(claim, evidence)` 的完整性校验（与验收同源）."""
+    normalized = norm_carrier_text(text)
+    if not normalized or not str(evidence or "").strip():
+        return ""
+    carriers = [("candidate", 1, str(text or ""), normalized)]
+    quotes = [str(q).strip() for q in evidence_quotes(evidence) if str(q).strip()]
+    if not quotes:
+        quotes = [str(evidence).strip()]
+    for quote in quotes:
+        hits = evaluate_quote_truncation(carriers, str(claim or ""), quote)
+        if hits:
+            return hits[0]["side"]
+    return ""

@@ -238,8 +238,8 @@ def test_p1c4_fact_free_conditional_dialogue_prefers_complete_conclusion():
     assert ctx is not None and ctx["scope"] == "replace"
     row = next(r for r in ctx["rows"] if r["editable"])
     assert half_cond not in row["replacements"]
-    assert any(c.endswith("谁也担待不起。") for c in row["replacements"])
-    pick = next(c for c in row["replacements"] if c.endswith("谁也担待不起。"))
+    assert complete_tail in row["replacements"] or any(complete_tail in c for c in row["replacements"])
+    pick = next(c for c in row["replacements"] if complete_tail in c)
 
     class _Svc:
         def __init__(self):
@@ -259,3 +259,118 @@ def test_p1c4_fact_free_conditional_dialogue_prefers_complete_conclusion():
     assert res["executable"] is True and res["acceptance"]["verdict"] == "ok", res.get("failure")
     assert res["plan"]["dialogue_lines"] == [pick]
     assert complete_tail in row["_all_options"] or pick in row["_all_options"]
+
+
+def test_p1c_d8_four_char_fragment_start_and_single_char_negation_blocked():
+    """P1-C.1: 4 字残句起头与单字否定删除均被拦截，无关短前缀保持合法."""
+    # 1. 4 字残句起头（如「难以起身，…」）在候选过滤与最终验收均被拒收
+    d8_full = (
+        "且慢，我刚刚收到城里传来的消息，有些大事急需管事赶回去处理，"
+        "管事如今重病在身，难以起身，你们来得正好，快把马车赶到水边来，我们要扶管事马上回城。"
+    )
+    d8_frag = "难以起身，你们来得正好，快把马车赶到水边来，我们要扶管事马上回城。"
+    novel_d8 = f"随从说道：“{d8_full}”\n"
+    ans_d8 = {
+        "characters": ["随从"],
+        "emotional_arc": "焦急",
+        "climax": "催促回城",
+        "end_hook": "马车赶来",
+        "omittable": [],
+        "events": [{"summary": "催促回城", "beats": [
+            _beat("随从催促赶车", "随从说道", "dialogue", d8_frag, "随从"),
+        ]}],
+        "facts": [{
+            "claim": "随从称管事重病在身需要赶马车回城",
+            "evidence": d8_full,
+            "event": 1,
+            "beat": 1,
+            "carrier": "voice",
+        }],
+    }
+    plan_d8, _ = lw.build_plan(ans_d8, novel_d8)
+    assert any(p.get("code") == "carrier_fact_voice_truncated"
+               for p in plan_acceptance_problems(plan_d8, novel_d8))
+
+    # 2. 单字否定词删除（「不准许…」->「准许…」）经真实规划入口拒收；无关短前缀（「嗯，…」）放行
+    neg_full = "不准许任何人在仓库门口装卸这批货物。"
+    neg_bad = "准许任何人在仓库门口装卸这批货物。"
+    filler = [
+        f"第{i}夜仓库外风声很紧，巡逻队沿着围墙来回巡视，门栓早已扣紧，谁也没有靠近。"
+        for i in range(1, 11)
+    ]
+    novel_neg = f"队长厉声道：“{neg_full}”\n林队长说道：“嗯，林队长检查了仓库。”\n" + "\n".join(filler) + "\n"
+    base_beats = [
+        _beat(f"巡逻{i}", txt, "narration", txt, "")
+        for i, txt in enumerate(filler, 1)
+    ]
+
+    def _run_neg(voice_txt, claim_txt, ev_txt, kind="dialogue", speaker="队长", src="队长厉声道"):
+        ans = {
+            "characters": ["队长", "林队长"],
+            "emotional_arc": "严厉",
+            "climax": "下令禁装",
+            "end_hook": "巡视结束",
+            "omittable": [],
+            "events": [
+                {"summary": "下令", "beats": [_beat("下令", src, kind, voice_txt, speaker)]},
+                {"summary": "巡视", "beats": base_beats[:5]},
+                {"summary": "收尾", "beats": base_beats[5:]},
+            ],
+            "facts": [{
+                "claim": claim_txt,
+                "evidence": ev_txt,
+                "event": 1,
+                "beat": 1,
+                "carrier": "voice",
+            }],
+        }
+
+        class _Replay:
+            def generate(self, req):
+                return TextGenerationResult(
+                    success=True, call_id="neg",
+                    text=json.dumps(ans, ensure_ascii=False),
+                )
+
+        return lw.generate_lightweight_outline_result(novel_neg, service=_Replay())
+
+    res_bad = _run_neg(neg_bad, "队长规定不准许在仓库门口装卸货物", neg_full)
+    assert res_bad["executable"] is False
+
+    res_ok = _run_neg(
+        "林队长检查了仓库。",
+        "林队长检查了仓库",
+        "嗯，林队长检查了仓库。",
+        kind="dialogue",
+        speaker="林队长",
+        src="林队长说道",
+    )
+    assert res_ok["executable"] is True and res_ok["acceptance"]["verdict"] == "ok", res_ok.get("failure")
+
+
+def test_p1c_mixed_binding_missing_evidence_never_marks_fact_complete():
+    """P1-C.1: 混合绑定中只要有任一事实证据缺失，fact_complete 必须始终为 False."""
+    long_ev = (
+        "去年东家还能替咱们出些本钱撑起分号，如今东家自己都周转不开，"
+        "东家的全部指望都押在咱们身上，你还指望东家会轻饶你吗？"
+    )
+    speech = "你这话说得轻巧，" + long_ev
+    novel = f"掌柜叹道：“{speech}”\n"
+    ans = {
+        "characters": ["掌柜"],
+        "emotional_arc": "焦急",
+        "climax": "点破利害",
+        "end_hook": "沉默",
+        "omittable": [],
+        "events": [{"summary": "谈话", "beats": [
+            _beat("掌柜说话", "掌柜叹道", "dialogue", speech, "掌柜"),
+        ]}],
+        "facts": [
+            {"claim": "东家不会轻饶他们", "evidence": long_ev, "event": 1, "beat": 1, "carrier": "voice"},
+            {"claim": "掌柜情绪激动", "evidence": "", "event": 1, "beat": 1, "carrier": "voice"},
+        ],
+    }
+    ctx = vr.prepare(ans, novel)
+    assert ctx is not None
+    row = next(r for r in ctx["rows"] if r["editable"])
+    assert all(c["fact_complete"] is False for c in row["_pool"])
