@@ -8,8 +8,9 @@
 """
 from __future__ import annotations
 
-import os
+import hashlib
 import json
+import os
 
 from step01_script_gen.orchestrator import runtime as _mrt
 from step01_script_gen.orchestrator import scoring as _msc
@@ -576,6 +577,20 @@ def _record_candidate_attempt_error(
     raise exc
 
 
+def _classify_candidate_failure(exc: Exception | None) -> str:
+    if exc is None:
+        return "none"
+    if isinstance(exc, _ScriptGenerationTruncatedError) or getattr(exc, "truncated", False):
+        return "truncated"
+    if isinstance(exc, (ValueError, json.JSONDecodeError)):
+        return "json_parse_error"
+    if isinstance(exc, RuntimeError):
+        if getattr(exc, "candidate_timed_out", False) or "超时" in str(exc) or "timeout" in str(exc).lower():
+            return "timeout"
+        return "request_failed"
+    return type(exc).__name__
+
+
 def _raise_no_candidate_error(
     *,
     attempt: int,
@@ -590,6 +605,7 @@ def _raise_no_candidate_error(
     dialogue_incomplete_cls: type,
     event_contract_broken_cls: type,
     dialogue_gate_err_cls: type,
+    pool_state: dict | None = None,
 ) -> None:
     """Raise structured failure when candidate pool produces zero valid candidates."""
     if dialogue_broken or dialogue_gate_errs or contract_broken:
@@ -638,7 +654,38 @@ def _raise_no_candidate_error(
             % (_head, attempt, _mix, dlg_total,
                str(_first.get("line") or "")[:40], _first.get("reason"), _tail),
             broken_batches=_dump_batches)
-    raise RuntimeError(f"分镜 JSON 连续 {max_attempts} 次解析失败: {last_err}")
+    _state = dict(pool_state or {})
+    _actual_attempts = int(_state.get("attempt_count", attempt) or attempt)
+    _kind = str(_state.get("last_failure_kind") or _classify_candidate_failure(last_err))
+    _stop_reason = str(_state.get("stop_reason") or "attempt_budget_exhausted")
+    _trunc_cnt = int(_state.get("truncation_count", 0) or 0)
+    _compact_cnt = int(_state.get("compact_retry_count", 0) or 0)
+    if _kind == "truncated":
+        _msg = (
+            f"整稿生成截断（实际尝试 {_actual_attempts} 次，截断 {_trunc_cnt} 次，"
+            f"紧凑重试 {_compact_cnt} 次，停止原因={_stop_reason}）: {last_err}"
+        )
+    elif _kind in ("request_failed", "timeout"):
+        _msg = (
+            f"整稿生成请求失败（实际尝试 {_actual_attempts} 次，"
+            f"失败类别={_kind}，停止原因={_stop_reason}）: {last_err}"
+        )
+    else:
+        _msg = (
+            f"分镜 JSON 连续 {_actual_attempts} 次解析失败"
+            f"（停止原因={_stop_reason}）: {last_err}"
+        )
+    _err = RuntimeError(_msg)
+    _err.candidate_retry_state = {
+        "attempt_count": _actual_attempts,
+        "max_attempts": max_attempts,
+        "truncation_count": _trunc_cnt,
+        "compact_retry_count": _compact_cnt,
+        "last_failure_kind": _kind,
+        "stop_reason": _stop_reason,
+        "last_request": _state.get("last_request"),
+    }
+    raise _err
 
 
 def _run_candidate_pool(
@@ -837,15 +884,47 @@ def _run_candidate_pool(
         if err is not None:
             _last_err = err
 
+    def _request_meta(idx: int, *, compact_note: str = "", max_tokens: int | None = None) -> dict:
+        _m = _pick_model(idx)
+        _t_val = round(0.2 + 0.15 * idx, 4)
+        _raw_sig = f"{_m}|{_t_val}|{max_tokens}|{hashlib.sha256(compact_note.encode('utf-8')).hexdigest()[:12]}"
+        return {
+            "model": _m,
+            "temperature": _t_val,
+            "max_tokens": max_tokens,
+            "compact": bool(compact_note),
+            "fingerprint": hashlib.sha256(_raw_sig.encode("utf-8")).hexdigest()[:16],
+        }
+
+    _pool_state = {
+        "attempt_count": 0,
+        "truncation_count": 0,
+        "compact_retry_count": 0,
+        "last_failure_kind": "none",
+        "stop_reason": "attempt_budget_exhausted",
+        "last_request": None,
+    }
+    _seen_compact_fps: set[str] = set()
+
     if SCRIPT_CANDIDATE_TOPK <= 1:
-        # TOPK=1：串行路径；R5-B 截断后走差异化紧凑重试并限次，避免同条件重复撞顶
+        # TOPK=1：串行路径；R5-B.1 统一状态、紧凑重试实际发出即消费、混合失败不重发同紧凑请求
         import time as _t
-        _trunc_retries = 0
         _trunc_limit = _truncation_retry_max_retries()
         _next_trunc_note = ""
         _next_max_tokens: int | None = None
         while _attempt < _mrt.SCRIPT_PARSE_RETRIES:
             _attempt += 1
+            _pool_state["attempt_count"] = _attempt
+            _using_compact = bool(_next_trunc_note)
+            _req_meta = _request_meta(
+                _task_idx,
+                compact_note=_next_trunc_note,
+                max_tokens=_next_max_tokens,
+            )
+            _pool_state["last_request"] = _req_meta
+            if _using_compact:
+                _pool_state["compact_retry_count"] += 1
+                _seen_compact_fps.add(_req_meta["fingerprint"])
             try:
                 _scr, _cand = _gen_one_candidate(
                     _task_idx,
@@ -854,6 +933,7 @@ def _run_candidate_pool(
                 )
                 _next_trunc_note = ""
                 _next_max_tokens = None
+                _pool_state["stop_reason"] = "completed"
                 _candidates.append((_scr, _cand))
                 _mrt._logger.info(f"[CANDIDATE] 候选 1/1: {_scr.get('detail', '')}")
                 _mrt._console(f"  [候选] 1/1: {_scr.get('detail', '')}")
@@ -884,29 +964,66 @@ def _run_candidate_pool(
                     _mrt._console("  [候选] 预算用尽，结构仍不合法（结果将判 BLOCK）")
                 break
             except _ScriptGenerationTruncatedError as _exc:
-                if _trunc_retries >= _trunc_limit:
+                _pool_state["truncation_count"] += 1
+                _pool_state["last_failure_kind"] = "truncated"
+                _has_budget = _attempt < _mrt.SCRIPT_PARSE_RETRIES
+                if not _has_budget:
+                    _pool_state["stop_reason"] = "attempt_budget_exhausted"
+                    _handle_attempt_err(_exc)
+                    break
+                if _pool_state["compact_retry_count"] >= _trunc_limit:
+                    _pool_state["stop_reason"] = "truncation_budget_exhausted"
                     _handle_attempt_err(_exc)
                     _mrt._logger.warn(
-                        f"[CANDIDATE] 整稿生成连续截断（已达截断重试上限 {_trunc_retries}/{_trunc_limit}），"
-                        "停止同条件重复生成"
+                        f"[CANDIDATE] 整稿生成截断（已达紧凑重试上限 "
+                        f"{_pool_state['compact_retry_count']}/{_trunc_limit}），停止重复生成"
                     )
                     break
-                _trunc_retries += 1
-                _task_idx += 1
+                _cand_idx = _task_idx + 1
+                _cand_max_tokens = _truncation_retry_max_tokens()
+                _cand_meta = _request_meta(
+                    _cand_idx,
+                    compact_note=_TRUNCATION_RETRY_NOTE,
+                    max_tokens=_cand_max_tokens,
+                )
+                if _cand_meta["fingerprint"] in _seen_compact_fps:
+                    _pool_state["stop_reason"] = "no_effective_request_diff"
+                    _handle_attempt_err(_exc)
+                    _mrt._logger.warn(
+                        "[CANDIDATE] 整稿生成截断且无可用有效请求差异，停止重复生成"
+                    )
+                    break
+                _task_idx = _cand_idx
                 _next_trunc_note = _TRUNCATION_RETRY_NOTE
-                _next_max_tokens = _truncation_retry_max_tokens()
+                _next_max_tokens = _cand_max_tokens
                 _mrt._logger.warn(
                     f"[CANDIDATE] 整稿生成触发截断（raw_len={_exc.raw_text_len}），"
-                    f"切换紧凑输出重试（{_trunc_retries}/{_trunc_limit}，temp={0.2 + 0.15 * _task_idx:.2f}）"
+                    f"切换紧凑输出重试（{_pool_state['compact_retry_count'] + 1}/{_trunc_limit}，"
+                    f"temp={_cand_meta['temperature']:.2f}）"
                 )
                 _handle_attempt_err(
                     _exc,
                     on_after_runtime_log=lambda _e: _t.sleep(_mrt.SCRIPT_PARSE_RETRY_SLEEP_SEC),
                 )
             except Exception as _exc:
+                _pool_state["last_failure_kind"] = _classify_candidate_failure(_exc)
+                if _using_compact:
+                    _pool_state["stop_reason"] = "compact_retry_failed"
+                    _handle_attempt_err(_exc)
+                    _mrt._logger.warn(
+                        f"[CANDIDATE] 紧凑重试失败（{_pool_state['last_failure_kind']}），"
+                        "停止重复发送相同紧凑请求"
+                    )
+                    break
+                _has_budget = _attempt < _mrt.SCRIPT_PARSE_RETRIES
+                if not _has_budget:
+                    _pool_state["stop_reason"] = "attempt_budget_exhausted"
                 _handle_attempt_err(
                     _exc,
-                    on_after_runtime_log=lambda _e: _t.sleep(_mrt.SCRIPT_PARSE_RETRY_SLEEP_SEC),
+                    on_after_runtime_log=(
+                        (lambda _e: _t.sleep(_mrt.SCRIPT_PARSE_RETRY_SLEEP_SEC))
+                        if _has_budget else None
+                    ),
                 )
     else:
         import concurrent.futures as _fut
@@ -926,6 +1043,7 @@ def _run_candidate_pool(
             try:
                 for _f in _fut.as_completed(_futs):
                     _attempt += 1
+                    _pool_state["attempt_count"] = _attempt
                     _batch_done += 1
                     try:
                         _scr, _cand = _f.result()
@@ -942,8 +1060,13 @@ def _run_candidate_pool(
                                 f"放弃等待 {_remaining} 个慢候选"
                             )
                             _early_stop_hit = True
+                            _pool_state["stop_reason"] = "early_stop"
                             break
                     except Exception as _exc:
+                        _kind = _classify_candidate_failure(_exc)
+                        _pool_state["last_failure_kind"] = _kind
+                        if _kind == "truncated":
+                            _pool_state["truncation_count"] += 1
                         _handle_attempt_err(
                             _exc,
                             on_before_runtime_log=_cool_model_after_timeout,
@@ -953,11 +1076,15 @@ def _run_candidate_pool(
                 _ex.shutdown(wait=not _early_stop_hit)
             if _early_stop_hit:
                 break
+        if _candidates and _pool_state["stop_reason"] == "attempt_budget_exhausted":
+            _pool_state["stop_reason"] = "completed"
+
+    _mrt._metrics_update("candidate.retry_state", dict(_pool_state))
 
     if not _candidates:
         _raise_no_candidate_error(
             attempt=_attempt,
-            max_attempts=_max_attempts,
+            max_attempts=_mrt.SCRIPT_PARSE_RETRIES if SCRIPT_CANDIDATE_TOPK <= 1 else _max_attempts,
             last_err=_last_err,
             dlg_total=_dlg_total,
             outline=outline,
@@ -968,6 +1095,7 @@ def _run_candidate_pool(
             dialogue_incomplete_cls=DialogueIncompleteError,
             event_contract_broken_cls=EventContractBrokenError,
             dialogue_gate_err_cls=DialogueGateError,
+            pool_state=_pool_state,
         )
     _candidates.sort(key=_msc._candidate_sort_key)
     return _candidates
