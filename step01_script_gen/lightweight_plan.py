@@ -727,16 +727,17 @@ def _speech_deliveries(plan, answer) -> tuple:
     return deliveries, uids, problems
 
 
-def build_plan(
+def _compile_plan_answer(
     answer,
     novel_text: str,
     *,
     known_characters=None,
     character_address_forms=None,
 ) -> tuple:
-    """回答 → 可消费的 `chapter_outline`；返回 `(plan | None, problems)`.
+    """编译回答，只做一次结构校验；返回 `(plan, problems, structural_problems)`.
 
-    problems 为空只说明**编译成功**；可执行性由统一验收链判（见 `generate_*`）。
+    `structural_problems` 非空表示回答形状/引用不合法，调用方应跳过后续准备步骤；
+    其余编译失败的结构/投影问题仍只在 `problems`，彼此不混同。
     """
     from shared import presentation_contract as pc
     from shared.fact_metadata import LEGACY_ACCEPTANCE_FIELD, LIGHTWEIGHT_ACCEPTANCE_VERSION
@@ -747,7 +748,7 @@ def build_plan(
         character_address_forms=character_address_forms,
     )
     if _p:
-        return None, _p
+        return None, _p, _p
     _view = build_view(answer)
     try:
         _plan = pc.plan_from_view(_view)
@@ -756,7 +757,7 @@ def build_plan(
                            str((x or {}).get("path") or ""),
                            str((x or {}).get("reason") or "视图投影失败"))
                       for x in (_exc.problems or [])] or [
-            _rec("lightweight_view_invalid", "", "视图投影失败")]
+            _rec("lightweight_view_invalid", "", "视图投影失败")], []
     _speakers = {}
     for _ev in answer["events"]:
         for _b in _ev["beats"]:
@@ -786,7 +787,7 @@ def build_plan(
     # `voice_delivery` ⇒ `_speech_deliveries` 返回空表，计划不凭空产生新字段。
     _deliveries, _unit_uids, _delivery_problems = _speech_deliveries(_plan, answer)
     if _delivery_problems:
-        return None, _delivery_problems
+        return None, _delivery_problems, []
     if _deliveries:
         from shared.speech_execution import write_plan_deliveries
         write_plan_deliveries(_plan, _deliveries, unit_uids=_unit_uids)
@@ -804,8 +805,28 @@ def build_plan(
         from step01_script_gen.outline import outline_structure_problems
         return None, (outline_structure_problems(_plan)
                       or [_rec("lightweight_outline_invalid", "",
-                               "计划未通过结构净化（台词逐字或字段形状）")])
-    return _ok, []
+                               "计划未通过结构净化（台词逐字或字段形状）")]), []
+    return _ok, [], []
+
+
+def build_plan(
+    answer,
+    novel_text: str,
+    *,
+    known_characters=None,
+    character_address_forms=None,
+) -> tuple:
+    """回答 → 可消费的 `chapter_outline`；返回 `(plan | None, problems)`.
+
+    problems 为空只说明**编译成功**；可执行性由统一验收链判（见 `generate_*`）。
+    """
+    _plan, _problems, _ = _compile_plan_answer(
+        answer,
+        novel_text,
+        known_characters=known_characters,
+        character_address_forms=character_address_forms,
+    )
+    return _plan, _problems
 
 
 # ---------------------------------------------------------------------------
@@ -1425,6 +1446,14 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         return [_rec("lightweight_voice_unfixable", str(b["id"]), b["reason"])
                 for b in ctx.get("blocked") or []]
 
+    def _reset_regenerate_state():
+        """下一次整稿请求前统一重置整稿链状态（不触碰基线计划与首答记账）."""
+        nonlocal _regen_feedback, original, scope, _base_codes, _first_ids
+        nonlocal _voice_done, _declared
+        _regen_feedback = _build_regen_feedback(_last_problems)
+        original, scope, _base_codes, _first_ids = None, None, set(), None
+        _voice_done = _declared = False
+
     for _n in range(1, MAX_ATTEMPTS + 1):
         if scope and scope.get("blocked") and not _use_va_v2:
             _last_problems = _last_problems + _blocked_stop(scope)
@@ -1498,7 +1527,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                 _last_problems = [_rec("response_not_json", "", "回答不是可解析的 JSON 对象")]
             else:
                 _backfill_fact_targets_from_carriers(_data)
-                _plan, _last_problems = build_plan(
+                _plan, _last_problems, _structure_problems = _compile_plan_answer(
                     _data, novel_text,
                     known_characters=_canonical_chars,
                     character_address_forms=_addr_forms,
@@ -1508,11 +1537,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                     _last_problems = list(
                         plan_acceptance_problems(_plan, novel_text, budget_max=budget_max) or []
                     )
-                if not answer_problems(
-                    _data,
-                    known_characters=_canonical_chars,
-                    character_address_forms=_addr_forms,
-                ):
+                if not _structure_problems:
                     remaining = vr.prepare(
                         _data, novel_text, scope["ids"] if scope else None,
                         budget_max=budget_max,
@@ -1561,9 +1586,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             # 模型**显式声明**不可修（DeclaredUnfixable）是内容结论，仍按原设计终止。
             if _n >= MAX_ATTEMPTS or _declared:
                 break
-            _regen_feedback = _build_regen_feedback(_last_problems)
-            original, scope, _base_codes, _first_ids = None, None, set(), None
-            _voice_done = _declared = False
+            _reset_regenerate_state()
             continue
         if _action == ACTION_REGENERATE:
             if _n >= MAX_ATTEMPTS:
@@ -1571,16 +1594,12 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                     _last_problems = _last_problems + _blocked_stop(remaining)
                 break
             # 整稿链重新开始：下一次请求带上被拒原因，首答与声音基线全部作废
-            _regen_feedback = _build_regen_feedback(_last_problems)
-            original, scope, _base_codes, _first_ids = None, None, set(), None
-            _voice_done = _declared = False
+            _reset_regenerate_state()
             continue
         if (_action_kind == ACTION_VOICE_REPAIR and _plan is not None
                 and not _declared and not _voice_done and _n < MAX_ATTEMPTS):
             # 第 2 轮声音修订后仍有残余超限（且非协议拒收）：第 3 轮转整稿重生成
-            _regen_feedback = _build_regen_feedback(_last_problems)
-            original, scope, _base_codes, _first_ids = None, None, set(), None
-            _voice_done = _declared = False
+            _reset_regenerate_state()
             continue
         if _action_kind == ACTION_VOICE_REPAIR or _declared or _voice_done:
             break                          # 声音修订轮结束：残余问题记入失败原因，不再循环
