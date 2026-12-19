@@ -564,9 +564,8 @@ _NUM_UNIT_PAT = (
 )
 _NUM_UNIT_RE = re.compile(_NUM_UNIT_PAT)
 _PURE_NUM_UNIT_RE = re.compile(rf"^{_NUM_UNIT_PAT}$")
-_OTHER_SUBJECT_HINTS = (
-    "弟弟", "妹妹", "哥哥", "姐姐", "兄长", "弟", "妹", "哥", "姐",
-    "父亲", "母亲", "叔叔", "伯伯", "邻居", "朋友", "别人", "他人", "他", "她",
+_TEMPORAL_PREFIX_RE = re.compile(
+    r"^(?:今年|如今|现在|当下|已经|已|刚好|正好|快|刚|才|虚岁|周岁|满|了|在|年|岁|\s)*$"
 )
 
 
@@ -622,21 +621,35 @@ def _short_quote_required(q_txt: str, claim_txt: str, claim_clean: str) -> bool:
     return qc in claim_clean
 
 
+def _strip_own_subject_prefix(prefix: str, claim_txt: str) -> str:
+    """剥离句首本人代词或已在 claim 中出现的主体名，剩余部分仅允许时态/程度副词."""
+    s = re.sub(r"^[\W_]+", "", prefix)
+    if s.startswith(("我", "他", "她")):
+        s = s[1:]
+    else:
+        for tok in re.findall(r"[\u4e00-\u9fff]{2,4}", s):
+            if tok in claim_txt and s.startswith(tok):
+                s = s[len(tok):]
+                break
+    return s
+
+
 def _short_quote_covered(q_txt: str, vtexts: list[str], claim_txt: str) -> bool:
     qc = re.sub(r"[\W_]+", "", q_txt)
     q_num = _parse_pure_num_unit(q_txt)
     if q_num is not None:
         t_val, t_unit = q_num
         for vt in vtexts:
-            for p_val, p_unit, pos in _extract_num_units_with_spans(vt):
-                if p_val != t_val or (t_unit and t_unit != p_unit):
-                    continue
-                prefix = vt[max(0, pos - 6):pos]
-                if any(h in prefix and h not in claim_txt for h in _OTHER_SUBJECT_HINTS):
-                    continue
-                return True
+            for clause in re.split(r"[，。；：、！？,.;:!?]+", str(vt or "")):
+                for p_val, p_unit, pos in _extract_num_units_with_spans(clause):
+                    if p_val != t_val or (t_unit and t_unit != p_unit):
+                        continue
+                    rem = _strip_own_subject_prefix(clause[:pos], claim_txt)
+                    if _TEMPORAL_PREFIX_RE.fullmatch(rem):
+                        return True
         return False
-    return any(qc in re.sub(r"[\W_]+", "", vt) for vt in vtexts)
+    pat = re.compile(rf"{re.escape(qc)}(?=$|[^\u4e00-\u9fff])")
+    return any(pat.search(str(vt or "")) for vt in vtexts)
 
 
 def _has_outer_wrapper_quotes(s: str) -> bool:
@@ -1244,7 +1257,7 @@ def _prompt(novel_text: str, *, allow_multi_episode: bool = False,
     return base
 
 
-_LOCAL_ACCEPTANCE_VERSION = "2026-12-19.p1d1"
+_LOCAL_ACCEPTANCE_VERSION = "2026-12-19.p1d3"
 
 
 def _cache_key(prompt: str, model) -> str:
@@ -1729,9 +1742,13 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         if _action == ACTION_REGENERATE and remaining and remaining.get("blocked"):
             _round_problems = _round_problems + _blocked_stop(remaining)
 
+        _deadline_hit = _dl is not None and time.monotonic() >= _dl
         _final_next = _action
         _stop_now = False
-        if _kind == "ok":
+        if _deadline_hit:
+            _final_next = "stop"
+            _stop_now = True
+        elif _kind == "ok":
             _final_next = "accept"
             _stop_now = True
         elif _action == ACTION_REGENERATE and _action_kind == ACTION_VOICE_REPAIR and _plan is None:
@@ -1749,7 +1766,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             _final_next = "stop"
             _stop_now = True
 
-        if not _stop_now and (_n >= MAX_ATTEMPTS or (_dl is not None and time.monotonic() >= _dl)):
+        if not _stop_now and _n >= MAX_ATTEMPTS:
             _final_next = "stop"
             _stop_now = True
 
@@ -1782,6 +1799,10 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                          "residual_class": "none" if not _last_problems else "content",
                          "residual": residual_report(_last_problems, _pending),
                          "verdict": "ok" if not _last_problems else "blocked"}
+    if _dl is not None and time.monotonic() >= _dl:
+        return _fail(res, "deadline_exhausted",
+                     "规划截止时刻已到（已尝试 %d 次）" % len(_attempts),
+                     problems=_last_problems, attempts=_attempts)
     if _last_problems or _last_plan is None:
         _round_summary = "、".join(
             f"R{i}[{','.join(a.get('problems') or []) or 'ok'}→{a.get('next_action', '')}]"
@@ -1794,9 +1815,6 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         return _fail(res, "outline_invalid",
                      _detail_msg,
                      problems=_last_problems, attempts=_attempts)
-    if _dl is not None and time.monotonic() >= _dl:
-        return _fail(res, "deadline_exhausted", "轻量大纲已通过校验，但规划截止时刻已到",
-                     attempts=_attempts)
     res.update(executable=True, failure=None)
     res["revision"]["stop_reason"] = "ok"
     if _cpath is not None:

@@ -35,22 +35,26 @@ def test_p1d1_short_identity_numeric_position_and_unit_controls():
     ]
 
     def _run(qa_pairs: list[tuple[str, str]], kept_answers: list[str], *,
-             claim_txt: str, extra_dialogue: str = ""):
-        qa_ev = "\n".join(f"“{q}”\n李明答道：“{a}”" for q, a in qa_pairs)
+             claim_txt: str, speaker: str = "李明",
+             extra_dialogue: str = "", extra_narration: str = ""):
+        qa_ev = "\n".join(f"“{q}”\n{speaker}答道：“{a}”" for q, a in qa_pairs)
         novel = (
             "管事开口询问。\n" + qa_ev + "\n嗯。\n"
-            + (f"李明又道：“{extra_dialogue}”\n" if extra_dialogue else "")
+            + (f"{speaker}又道：“{extra_dialogue}”\n" if extra_dialogue else "")
+            + (f"{extra_narration}\n" if extra_narration else "")
             + "\n".join(filler) + "\n"
         )
         qa_beats = [
-            _beat(f"回答{i}", "李明答道", "dialogue", line, "李明")
+            _beat(f"回答{i}", f"{speaker}答道", "dialogue", line, speaker)
             for i, line in enumerate(kept_answers, 1)
         ]
         if extra_dialogue:
-            qa_beats.append(_beat("补充交代", "李明又道", "dialogue", extra_dialogue, "李明"))
+            qa_beats.append(_beat("补充交代", f"{speaker}又道", "dialogue", extra_dialogue, speaker))
+        if extra_narration:
+            qa_beats.append(_beat("旁白补充", extra_narration, "narration", extra_narration, ""))
         carriers = [{"event": 1, "beat": i} for i in range(1, len(qa_beats) + 1)]
         ans = {
-            "characters": ["管事", "李明"],
+            "characters": ["管事", speaker],
             "emotional_arc": "平静",
             "climax": "核验身份",
             "end_hook": "继续盘问",
@@ -148,7 +152,7 @@ def test_p1d1_short_identity_numeric_position_and_unit_controls():
     )
     assert res_unit_bad["executable"] is False
 
-    # 6. 含数字人名不被普通数量抵消（「张三」vs「打鱼三年」、「胡九六」vs「九十六文」）
+    # 6. 含数字人名不被普通数量或长专名子串抵消
     for pname, num_line in [("张三。", "我已在此打鱼三年。"), ("胡九六。", "今年一共领了九十六文工钱。")]:
         p_clean = pname.rstrip("。")
         pairs_n = [
@@ -159,21 +163,45 @@ def test_p1d1_short_identity_numeric_position_and_unit_controls():
         ]
         claim_n = f"{p_clean}自报姓名{p_clean}、二十二岁、江南水乡小渔村人，随父打鱼。"
         all_n = [a for _, a in pairs_n]
-        r_ok, _, _ = _run(pairs_n, all_n, claim_txt=claim_n, extra_dialogue=num_line)
+        r_ok, _, _ = _run(pairs_n, all_n, claim_txt=claim_n, speaker=p_clean, extra_dialogue=num_line)
         assert r_ok["executable"] is True, r_ok.get("failure")
-        r_bad, _, _ = _run(pairs_n, all_n[1:], claim_txt=claim_n, extra_dialogue=num_line)
+        r_bad, _, _ = _run(pairs_n, all_n[1:], claim_txt=claim_n, speaker=p_clean, extra_dialogue=num_line)
         assert r_bad["executable"] is False
 
-    # 7. 本人年龄不可被他人同值年龄（「我弟弟22岁」）抵消
-    res_other_age, _, _ = _run(
-        pairs_mid, [all_mid[0], all_mid[2], all_mid[3]], claim_txt=claim_zh,
-        extra_dialogue="我弟弟22岁，也在码头帮工。",
+    # 6b. 「张三」不得被「我哥哥张三丰也在码头帮工。」子串抵消
+    r_sub_bad, _, _ = _run(
+        [("姓名？", "张三。"), ("年龄？", "22岁。"), ("籍贯？", "江南水乡小渔村。"),
+         ("操持何业？", "草民随父打鱼，偶尔也帮人修补渔网。")],
+        ["22岁。", "江南水乡小渔村。", "草民随父打鱼，偶尔也帮人修补渔网。"],
+        claim_txt="张三自报姓名张三、二十二岁、江南水乡小渔村人，随父打鱼。",
+        speaker="张三",
+        extra_dialogue="我哥哥张三丰也在码头帮工。",
     )
-    assert res_other_age["executable"] is False
+    assert r_sub_bad["executable"] is False
+
+    # 7. 本人年龄不可被他人同值年龄抵消；本人第一人称/第三人称旁白完整表达均通过
+    for other_age_line in ("我弟弟22岁，也在码头帮工。", "小刘22岁，也在码头帮工。", "我弟弟在今年正好满了22岁。"):
+        res_other_age, _, _ = _run(
+            pairs_mid, [all_mid[0], all_mid[2], all_mid[3]], claim_txt=claim_zh,
+            extra_dialogue=other_age_line,
+        )
+        assert res_other_age["executable"] is False, other_age_line
+
+    res_self_ok, _, _ = _run(
+        pairs_mid, [all_mid[0], all_mid[2], all_mid[3]], claim_txt=claim_zh,
+        extra_dialogue="我今年22岁。",
+    )
+    assert res_self_ok["executable"] is True, res_self_ok.get("failure")
+
+    res_narr_ok, _, _ = _run(
+        pairs_mid, [all_mid[0], all_mid[2], all_mid[3]], claim_txt=claim_zh,
+        extra_narration="他今年二十二岁。",
+    )
+    assert res_narr_ok["executable"] is True, res_narr_ok.get("failure")
 
 
-def test_p1d2_stale_cache_cannot_bypass_new_acceptance_while_valid_cache_hits(tmp_path):
-    """P1-2: 旧版缺失短事实的缓存无法命中新规则，合法新版缓存正常命中（0 次调用）."""
+def test_p1d2_stale_cache_cannot_bypass_new_acceptance_while_valid_cache_hits(tmp_path, monkeypatch):
+    """P1-2: 旧版缺失短事实的可编译计划缓存无法命中新规则，合法新版缓存正常命中（0 次调用）."""
     filler = [
         f"第{i}更时分，码头外江风渐紧，巡夜人沿着石阶来回走动，灯影在水面上轻轻晃动。"
         for i in range(1, 10)
@@ -203,25 +231,27 @@ def test_p1d2_stale_cache_cannot_bypass_new_acceptance_while_valid_cache_hits(tm
             {"claim": "巡夜人在第6更继续巡逻", "evidence": filler[5], "event": 3, "beat": 1, "carrier": "voice"},
         ],
     }
-    # 先构造真实可编译的合法计划，再模拟旧版缓存（缺少「22岁。」）写入磁盘
-    ans_good = copy.deepcopy(ans_bad)
-    ans_good["events"][0]["beats"].insert(1, _beat("回答年龄", "李明答道", "dialogue", "22岁。", "李明"))
-    ans_good["facts"][0]["carriers"] = [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}, {"event": 1, "beat": 3}]
-    plan_good, _ = lw.build_plan(ans_good, novel)
-    assert plan_good is not None
-    plan_stale = copy.deepcopy(plan_good)
-    plan_stale["dialogue_lines"] = [x for x in plan_stale["dialogue_lines"] if x != "22岁。"]
+    # 构造真实无悬空引用的旧版可编译计划（模拟旧版尚未启用短回答覆盖前编译并缓存的计划）
+    with monkeypatch.context() as mp:
+        mp.setattr(lw, "_short_quote_required", lambda *a, **kw: False)
+        plan_stale, probs_stale = lw.build_plan(ans_bad, novel)
+    assert plan_stale is not None and probs_stale == []
     cache_base = tmp_path / "outline_cache"
     cpath = lw.cache_path_for(cache_base)
     prompt = lw._prompt(novel)
     new_key = lw._cache_key(prompt, None)
-    # 即使旧缓存伪造了同源 key，_read_cache 也必须因新验收拒收
+    legacy_key = "legacy-cache-key-before-p1d3"
+    assert legacy_key != new_key
     cpath.write_text(json.dumps({
-        "source_hash": new_key,
+        "source_hash": legacy_key,
         "plan_mode": lw.PLAN_MODE_LIGHTWEIGHT,
         "outline": plan_stale,
     }, ensure_ascii=False), encoding="utf-8")
     assert lw._read_cache(cpath, new_key, novel) is None
+
+    ans_good = copy.deepcopy(ans_bad)
+    ans_good["events"][0]["beats"].insert(1, _beat("回答年龄", "李明答道", "dialogue", "22岁。", "李明"))
+    ans_good["facts"][0]["carriers"] = [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}, {"event": 1, "beat": 3}]
 
     class _OnceSvc:
         def __init__(self):
@@ -319,20 +349,7 @@ def test_p1d3_p1d4_regen_feedback_links_voice_fact_and_archives_final_next_actio
     res_fail = lw.generate_lightweight_outline_result(novel, service=svc_fail)
     assert res_fail["failure"]["attempts"][0]["next_action"] == "stop"
 
-    # 3. 最后一轮恰好可进 voice_repair 但无下一轮额度 -> next_action="stop"
-    ans_vr_eligible = copy.deepcopy(ans_bad)
-    ans_vr_eligible["facts"] = facts[:3]
-    short_p = (
-        "昨晚巡夜人在西门外发现了一串脚印，顺着泥路延伸到河边渡口，天亮后赶回衙门禀报此事。"
-    )
-    novel_vr = novel + f"\n巡夜人又道：“{short_p}”\n"
-    svc_last = _Svc([ans_bad_r2, ans_vr_eligible])
-    # ans_vr_eligible 含超限但有候选的旁白/对白时不触发空池，测试最后一轮耗尽记 stop
-    res_last = lw.generate_lightweight_outline_result(novel_vr, service=svc_last)
-    assert res_last["failure"]["attempts"][-1]["next_action"] == "stop"
-
-    # 4. 真实入口：局部修订有残余转整稿重生成 -> next_action="regenerate_outline"；显式 DeclaredUnfixable -> "stop"
-    monkeypatch.setattr(lw, "MAX_ATTEMPTS", 3)
+    # 3. 真实入口：最后一轮恰好可进 voice_repair 但无下一轮额度 -> next_action="stop"
     long_fixable = (
         "巡夜人在西门外仔细查看泥路痕迹，他先蹲下身摸了摸潮湿的草丛，随后又起身指向对岸那座荒废已久的砖窑，"
         "低声提醒同伴前面可能有埋伏，大家务必小心行事，千万不可贸然靠近那片芦苇荡。"
@@ -354,6 +371,14 @@ def test_p1d3_p1d4_regen_feedback_links_voice_fact_and_archives_final_next_actio
     ])
     ctx_fix = vr.prepare(ans_fix, novel_fix)
     assert ctx_fix is not None and not ctx_fix["blocked"]
+
+    svc_last = _Svc([ans_bad_r2, ans_fix])
+    res_last = lw.generate_lightweight_outline_result(novel_fix, service=svc_last)
+    assert res_last["executable"] is False
+    assert res_last["failure"]["attempts"][-1]["next_action"] == "stop"
+
+    # 4. 真实入口：局部修订有残余转整稿重生成 -> next_action="regenerate_outline"；显式 DeclaredUnfixable -> "stop"
+    monkeypatch.setattr(lw, "MAX_ATTEMPTS", 3)
     one = next(r for r in ctx_fix["rows"] if r.get("editable") and r["deletable"])
     svc_partial = _Svc([
         ans_fix,
@@ -385,3 +410,69 @@ def test_p1d3_p1d4_regen_feedback_links_voice_fact_and_archives_final_next_actio
                      "reason": "菜单无法同时保留预算解与身份约束：池内可行但展示菜单无解"}],
     })
     assert "菜单组合无解" in fb_menu
+
+
+def test_p1d3_deadline_after_response_archives_stop_and_returns_deadline_exhausted(monkeypatch):
+    """P1-D.3: 截止前发出、截止后返回（非法/需声音修订/完全合法）均归档 stop 并返回 deadline_exhausted."""
+    filler = [
+        f"第{i}更时分，码头外江风渐紧，巡夜人沿着石阶来回走动，灯影在水面上轻轻晃动。"
+        for i in range(1, 10)
+    ]
+    ev_line = "李明答道：“二十二岁，江南水乡小渔村人。”"
+    novel = "管事开口询问。\n" + ev_line + "\n" + "\n".join(filler) + "\n"
+    filler_beats = [_beat(f"夜色{i}", txt, "narration", txt, "") for i, txt in enumerate(filler, 1)]
+    ans_ok = {
+        "characters": ["管事", "李明"],
+        "emotional_arc": "平静",
+        "climax": "核验身份",
+        "end_hook": "继续盘问",
+        "omittable": [],
+        "fatal_victims": [],
+        "events": [
+            {"summary": "核验身份", "beats": [_beat("回答", "李明答道", "dialogue", "二十二岁，江南水乡小渔村人。", "李明")]},
+            {"summary": "码头巡夜", "beats": filler_beats[:5]},
+            {"summary": "夜深收尾", "beats": filler_beats[5:]},
+        ],
+        "facts": [
+            {"claim": "李明自报二十二岁江南水乡小渔村人", "evidence": "二十二岁，江南水乡小渔村人。",
+             "event": 1, "beat": 1, "carrier": "voice"},
+            {"claim": "巡夜人在第1更沿石阶巡逻", "evidence": filler[0], "event": 2, "beat": 1, "carrier": "voice"},
+            {"claim": "巡夜人在第6更继续巡逻", "evidence": filler[5], "event": 3, "beat": 1, "carrier": "voice"},
+        ],
+    }
+    ans_illegal = copy.deepcopy(ans_ok)
+    ans_illegal["events"][0]["beats"][0]["voice_text"] = "不在原文里的台词。"
+
+    long_vr = (
+        "巡夜人在西门外仔细查看泥路痕迹，他先蹲下身摸了摸潮湿的草丛，随后又起身指向对岸那座荒废已久的砖窑，"
+        "低声提醒同伴前面可能有埋伏，大家务必小心行事，千万不可贸然靠近那片芦苇荡。"
+    )
+    novel_vr = novel + f"\n李明又道：“{long_vr}”\n"
+    ans_vr = copy.deepcopy(ans_ok)
+    ans_vr["events"][0]["beats"][0] = _beat("回答", "李明又道", "dialogue", long_vr, "李明")
+    ans_vr["facts"][0] = {"claim": "李明提醒前方砖窑可能有埋伏", "evidence": long_vr,
+                          "event": 1, "beat": 1, "carrier": "voice"}
+
+    for payload, nvl in [(ans_illegal, novel), (ans_vr, novel_vr), (ans_ok, novel)]:
+        now_t = [100.0]
+        monkeypatch.setattr(lw.time, "monotonic", lambda: now_t[0])
+
+        class _ClockSvc:
+            def __init__(self, doc):
+                self.doc = doc
+                self.calls = 0
+
+            def generate(self, req):
+                self.calls += 1
+                now_t[0] = 200.0  # 发出时 100 < 150，返回后已过截止 150
+                return TextGenerationResult(
+                    success=True, call_id="clk",
+                    text=json.dumps(self.doc, ensure_ascii=False),
+                )
+
+        svc = _ClockSvc(payload)
+        res = lw.generate_lightweight_outline_result(nvl, deadline_monotonic=150.0, service=svc)
+        assert svc.calls == 1
+        assert res["executable"] is False
+        assert res["failure"]["code"] == "deadline_exhausted"
+        assert res["failure"]["attempts"][0]["next_action"] == "stop"
