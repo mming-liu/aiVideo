@@ -79,6 +79,18 @@ class SceneObjectsBank:
         #: 本次**新建**的条目（只有它们能盖 `first_run_id`；把 first 盖给老条目
         #: 等于伪造来源——它明明不是本轮首次登记的）
         self._created: set = set()
+        #: 已按旧 save 口径完成内存准备（别名合并/统计/来源盖章），尚未落盘。
+        self._prepared = False
+
+    @property
+    def bank_path(self) -> Path:
+        """本库的磁盘路径（供 PublishTransaction 纳入备份与回滚范围）."""
+        return self._bank_path
+
+    @property
+    def has_pending_commit_changes(self) -> bool:
+        """本次运行是否有待提交的候选变更（预提取准备/登记过，尚未落盘）."""
+        return bool(self._prepared or self._touched or self._created)
 
     # -- 读写 ----------------------------------------------------------------
 
@@ -96,8 +108,34 @@ class SceneObjectsBank:
                 self._data = copy.deepcopy(_EMPTY_BANK)
         else:
             self._data = copy.deepcopy(_EMPTY_BANK)
+        self._prepared = False
         self._bank_dir.mkdir(parents=True, exist_ok=True)
         return self._data
+
+    def _build_save_candidate(self, run_id: str = "", call_ids=None) -> dict:
+        """在副本上完成别名合并、统计、来源盖章；不改 `self._data` 也不写盘."""
+        _rid = str(run_id or "").strip() or _current_run_id()
+        _cand = copy.deepcopy(self._data)
+        self._consolidate_aliases(_cand)
+        _cand["meta"]["total_objects"] = len(_cand.get("objects", {}))
+        if _rid:
+            self._stamp_run_id(_cand, _rid, call_ids)
+        return _cand
+
+    def prepare_in_memory(self, run_id: str = "", call_ids=None) -> bool:
+        """预提取阶段只准备内存候选：与旧 `save()` 成功后的内存状态一致，但不写盘.
+
+        预提取后的 prompt 与 `_compute_script_cache_state()` 都消费合并/统计/来源
+        盖章后的 `self._data`，因此只把**磁盘写入**推迟到 COMMITTED 发布事务。
+        幂等：已准备且未再登记时不重盖时间。
+        """
+        if self._prepared and not self._touched and not self._created:
+            return True
+        self._data = self._build_save_candidate(run_id, call_ids)
+        self._touched.clear()
+        self._created.clear()
+        self._prepared = True
+        return True
 
     def save(self, run_id: str = "", call_ids=None) -> bool:
         """原子写入：**在候选副本上**盖来源，写盘成功后才确认内存状态、消费本次变更.
@@ -116,16 +154,10 @@ class SceneObjectsBank:
 
         Returns: `True` = 真的写进了盘（调用方据此才可以说"已保存"）。
         """
-        _rid = str(run_id or "").strip() or _current_run_id()
-        # **副本先建，save 期的三件事全部只在副本上做**（复核 2026-10-02 之八 P1）：
-        # 合并（`_consolidate_aliases`）、统计、来源盖章。旧写法在复制**之前**改内存——
-        # 别名合并已经把两条并成一条时写盘失败：盘上一个字节没变，内存却少了一条，
-        # 调用方接着按内存跑（读到的"事实"与盘上不一致，重试也补不回来）。
-        _cand = copy.deepcopy(self._data)
-        self._consolidate_aliases(_cand)
-        _cand["meta"]["total_objects"] = len(_cand.get("objects", {}))
-        if _rid:
-            self._stamp_run_id(_cand, _rid, call_ids)
+        if self._prepared and not self._touched and not self._created:
+            _cand = copy.deepcopy(self._data)
+        else:
+            _cand = self._build_save_candidate(run_id, call_ids)
         # **统一失败出口**（复核 2026-10-02 之九 P2）：目录创建、临时写入、替换三步里，
         # 原来只有后两步在异常边界内——注入目录创建失败（父路径被文件占住 / 只读）时
         # 直接抛 `OSError`，调用方拿到的是异常而不是 `False`，"失败保留基线、可重试"
@@ -142,6 +174,7 @@ class SceneObjectsBank:
         self._data = _cand
         self._touched.clear()
         self._created.clear()
+        self._prepared = False
         return True
 
     def _stamp_run_id(self, data: dict, run_id: str, call_ids=None) -> dict:
@@ -252,6 +285,7 @@ class SceneObjectsBank:
         ident = obj.get("identifier", "").strip()
         if not ident:
             return
+        self._prepared = False
         existing = self._data["objects"].get(ident)
         if existing:
             # 尺寸/容量/结构更新为最新推导

@@ -1006,13 +1006,16 @@ def _run_pre_extraction_and_subplan(
             for o in objs:
                 scene_objects_bank.register_object(o, _mrt.NOVEL_CHAPTER)
             from shared import call_ledger as _cl
-            _ok = scene_objects_bank.save(
+            # 预提取只准备运行级内存候选（别名合并/统计/来源登记与旧 save 同口径），
+            # 不触碰全局 objects_bank；只有 COMMITTED 发布事务才持久化。
+            _ok = scene_objects_bank.prepare_in_memory(
                 run_id=_mrt._step01_run_id(),
                 call_ids=_cl.call_ids_for(schema="scene_objects"))
             if _ok:
-                _mrt._logger.info(f"[INFO] 预提取到 {len(objs)} 个场景物体（已保存到场景物体库）")
+                _mrt._logger.info(
+                    f"[INFO] 预提取到 {len(objs)} 个场景物体（已写入运行级内存候选物体库，待提交采纳后落盘）")
             else:
-                _mrt._logger.warn("[WARN] 场景物体库**未写入**（保存失败，盘上原样保留）——本次预提取结果未留档")
+                _mrt._logger.warn("[WARN] 场景物体候选库准备失败（盘上原样保留）")
         outline_result = pre_results.get("outline")
         if isinstance(outline_result, dict) and outline_result.get("executable"):
             pre_extracted_outline = outline_result.get("plan")
