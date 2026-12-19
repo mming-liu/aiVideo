@@ -229,9 +229,32 @@ def _uses_director_audit(script: dict) -> bool:
     return is_director_projection(script)
 
 
+_COMPACT_JSON_SEPARATORS = (",", ":")
+_EXPLICIT_NULL_SHOT_FIELDS = frozenset({"scene", "clip_transition", "context_bridge"})
+_COMPACT_SERIALIZATION_VERSION = "lossless_v1"
+
+
+def _dump_compact_json(obj) -> str:
+    return json.dumps(obj, ensure_ascii=False, separators=_COMPACT_JSON_SEPARATORS)
+
+
+def _is_empty_audit_value(value) -> bool:
+    return value is None or value == "" or value == [] or value == {}
+
+
 def _compact_audit_shot(shot: dict, *, director: bool = True) -> dict:
-    return {**{key: shot.get(key) for key in _COMPACT_SHOT_FIELDS},
-            **({key: shot[key] for key in _OPTIONAL_DIRECTOR_FIELDS if key in shot} if director else {})}
+    out = {}
+    for key in _COMPACT_SHOT_FIELDS:
+        val = shot.get(key)
+        if key in _EXPLICIT_NULL_SHOT_FIELDS:
+            out[key] = val
+        elif not _is_empty_audit_value(val):
+            out[key] = val
+    if director:
+        for key in _OPTIONAL_DIRECTOR_FIELDS:
+            if key in shot and not _is_empty_audit_value(shot[key]):
+                out[key] = shot[key]
+    return out
 
 
 def _audit_spatial_registry(script: dict) -> dict:
@@ -259,9 +282,11 @@ def _compact_script(script: dict) -> dict:
             return 0.0
 
     body = round(sum(_num(s.get("duration_sec") or s.get("duration")) for s in shots), 2)
-    hook = script.get("hook") if isinstance(script.get("hook"), dict) else None
+    raw_hook = script.get("hook")
+    hook = raw_hook if isinstance(raw_hook, dict) else None
     hook_duration = _num(hook.get("duration_sec") or hook.get("duration")) if hook else 0.0
-    return {"hook": script.get("hook"), "shots": shots,
+    compact_hook = _compact_audit_shot(hook, director=director) if hook is not None else raw_hook
+    return {"hook": compact_hook, "shots": shots,
             **_audit_spatial_registry(script),
             # total = 正片 + 钩子（时间轴事实）；上限只作用于 body_duration。
             "total_duration": script.get("total_duration"),
@@ -578,7 +603,7 @@ def _delta_audit_context_block(novel_text: str, plan: dict | None, script: dict,
 # （含范围外镜头）；时长上限只按 `body_duration` 判，`total_duration` = 正片 + 钩子，
 # **不得**用 `total_duration` 判超限。增量复查只重审上述范围内镜头的语义问题，
 # **不重复判定全章总时长**（总体时长已由首轮全章审计与确定性门核定）。
-{json.dumps({"hook": script.get("hook"), "shots": in_scope,
+{json.dumps({"hook": _totals.get("hook"), "shots": in_scope,
              **_audit_spatial_registry(script),
              "total_duration": _totals.get("total_duration"),
              "body_duration": _totals.get("body_duration"),
@@ -746,7 +771,7 @@ def _verify_only_context_block(novel_text: str, plan: dict | None, script: dict,
         (["hook"] if "hook" in chg_tokens else []) + [str(i) for i in sorted(chg_ints)]
     ) or "（空）"
     totals = _compact_script(script)
-    hook_payload = script.get("hook") if "hook" in chg_tokens else None
+    hook_payload = totals.get("hook") if "hook" in chg_tokens else None
     pending_compact = _compact_pending_issues(pending_issues)
     band = _audit_duration_rule_values()
 
@@ -791,7 +816,7 @@ def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
                        changed_shots: "set | None" = None,
                        pending_issues: "list | None" = None) -> str:
     focus_lines = "\n".join(f"- {item}" for item in (audit_focus or [])) or "- 无额外定向项"
-    metadata_text = json.dumps(content_metadata(metadata), ensure_ascii=False, indent=2)
+    metadata_text = _dump_compact_json(content_metadata(metadata))
     director = _uses_director_audit(script)
     if director:
         focus_lines += "\n- " + _DIRECTOR_STATE_RULE
@@ -837,6 +862,60 @@ def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
 
 {_AUDIT_OUTPUT_CONTRACT_TAIL}
 """
+
+
+def audit_prompt_cost_breakdown(
+    novel_text: str,
+    plan: dict | None,
+    script: dict,
+    *,
+    audit_focus: list[str] | None = None,
+    metadata: dict | None = None,
+    audit_shot_indices: "set | None" = None,
+    verify_only: bool = False,
+    changed_shots: "set | None" = None,
+    pending_issues: "list | None" = None,
+) -> dict:
+    """离线拆解单次语义终审请求的字符与字节组成（不触发任何网络调用）."""
+    def _measure(text: str) -> dict:
+        s = text or ""
+        return {"chars": len(s), "bytes": len(s.encode("utf-8"))}
+
+    system_text = _VERIFY_ONLY_AUDIT_SYSTEM if verify_only else _AUDIT_SYSTEM
+    user_text = build_audit_prompt(
+        novel_text,
+        plan,
+        script,
+        audit_focus=audit_focus,
+        metadata=metadata,
+        audit_shot_indices=audit_shot_indices,
+        verify_only=verify_only,
+        changed_shots=changed_shots,
+        pending_issues=pending_issues,
+    )
+    novel_part = (novel_text or "")[:AUDIT_NOVEL_MAX_CHARS]
+    plan_part = _dump_compact_json(_compact_plan_for_audit(plan))
+    script_part = _dump_compact_json(_compact_script(script))
+    metadata_part = _dump_compact_json(content_metadata(metadata))
+    rules_part = (
+        _repair_targets_rule_block()
+        if verify_only
+        else render_audit_rules(hook_present=isinstance(script.get("hook"), dict))
+    ) + "\n" + _AUDIT_OUTPUT_CONTRACT_TAIL
+
+    return {
+        "mode": "verify_only" if verify_only else ("delta" if audit_shot_indices else "full"),
+        "shot_count": len([s for s in (script.get("shots") or []) if isinstance(s, dict)]),
+        "compact_serialization": _COMPACT_SERIALIZATION_VERSION,
+        "system": _measure(system_text),
+        "novel": _measure(novel_part),
+        "plan": _measure(plan_part),
+        "script": _measure(script_part),
+        "metadata": _measure(metadata_part),
+        "rules_and_contract": _measure(rules_part),
+        "user_prompt": _measure(user_text),
+        "total": _measure(system_text + "\n" + user_text),
+    }
 
 
 def _audit_root(text: str) -> "dict | None":
