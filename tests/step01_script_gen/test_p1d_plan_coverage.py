@@ -582,3 +582,91 @@ def test_p1d4_sibling_beats_and_deadline_latch(tmp_path, monkeypatch):
     assert res_ok["executable"] is True
     round_rows = [json.loads(line) for line in (tmp_path / "step01_replan_rounds.jsonl").read_text(encoding="utf-8").splitlines()]
     assert round_rows[0]["next_action"] == "accept"
+
+
+def test_ch04_gap2_non_verbatim_dialogue_reports_lightweight_voice_not_in_novel():
+    """缺口 #2: 非逐字台词被 _validate_outline 剔除时应明确报 lightweight_voice_not_in_novel 而非 carrier_unlabeled."""
+    filler = [
+        f"第{i}更时分，码头外江风渐紧，巡夜人沿着石阶来回走动，灯影在水面上轻轻晃动。"
+        for i in range(1, 10)
+    ]
+    verbatim = "草民……草民若愿效力，真的……可以入籍么？"
+    non_verbatim = "草民若愿效力，真的可以入籍么？"
+    novel = f"管事开口询问。\n李明答道：“{verbatim}”\n" + "\n".join(filler) + "\n"
+    filler_beats = [_beat(f"夜色{i}", txt, "narration", txt, "") for i, txt in enumerate(filler, 1)]
+    ans_bad = {
+        "characters": ["管事", "李明"],
+        "emotional_arc": "试探",
+        "climax": "表态效命",
+        "end_hook": "等待答复",
+        "omittable": [],
+        "fatal_victims": [],
+        "events": [
+            {"summary": "询问入籍", "beats": [_beat("追问", "李明答道", "dialogue", non_verbatim, "李明")]},
+            {"summary": "码头巡夜", "beats": filler_beats[:5]},
+            {"summary": "夜深收尾", "beats": filler_beats[5:]},
+        ],
+        "facts": [
+            {"claim": "巡夜人在第1更沿石阶巡逻", "evidence": filler[0], "event": 2, "beat": 1, "carrier": "voice"},
+            {"claim": "巡夜人在第2更沿石阶巡逻", "evidence": filler[1], "event": 2, "beat": 2, "carrier": "voice"},
+            {"claim": "巡夜人在第6更继续巡逻", "evidence": filler[5], "event": 3, "beat": 1, "carrier": "voice"},
+        ],
+    }
+    plan_bad, probs_bad = lw.build_plan(ans_bad, novel)
+    assert plan_bad is None
+    assert [p.get("code") for p in probs_bad] == ["lightweight_voice_not_in_novel"]
+    assert "B1" in probs_bad[0]["reason"]
+    assert non_verbatim in probs_bad[0]["reason"]
+
+    ans_good = copy.deepcopy(ans_bad)
+    ans_good["events"][0]["beats"][0]["voice_text"] = verbatim
+    plan_good, probs_good = lw.build_plan(ans_good, novel)
+    assert plan_good is not None and probs_good == []
+
+
+def test_ch04_gap1_fact_bound_long_comma_sentence_blocked_reason_guides_carriers():
+    """缺口 #1: 绑定事实的超长无句末标点独白 pool=0 时，_blocked_reason 应给出多节拍 carriers 拆分指引."""
+    long_comma = (
+        "你这名小卒见他与你形貌一般，顿生歹意，昨夜在西门外荒废砖窑之中将他悄悄扣下，"
+        "随后又试图冒名顶替混入码头账房，以便暗中骗取官府存放在仓内的那批钱粮，"
+        "如今前后人证物证俱在，岂能容你当堂抵赖"
+    )
+    filler = [
+        f"第{i}更时分，码头外江风渐紧，巡夜人沿着石阶来回走动，灯影在水面上轻轻晃动。"
+        for i in range(1, 10)
+    ]
+    novel = f"管事冷笑一声。\n管事说道：“{long_comma}。”\n" + "\n".join(filler) + "\n"
+    filler_beats = [_beat(f"夜色{i}", txt, "narration", txt, "") for i, txt in enumerate(filler, 1)]
+    ans = {
+        "characters": ["管事", "小卒"],
+        "emotional_arc": "紧张",
+        "climax": "当堂对质",
+        "end_hook": "无法狡辩",
+        "omittable": [],
+        "fatal_victims": [],
+        "events": [
+            {"summary": "当堂质问", "beats": [_beat("质问", "管事说道", "dialogue", long_comma + "。", "管事")]},
+            {"summary": "码头巡夜", "beats": filler_beats[:5]},
+            {"summary": "夜深收尾", "beats": filler_beats[5:]},
+        ],
+        "facts": [
+            {
+                "claim": "管事指控小卒见死者形貌一般顿生歹意且如今人证物证俱在岂能容你当堂抵赖",
+                "evidence": long_comma + "。",
+                "event": 1,
+                "beat": 1,
+                "carrier": "voice",
+            },
+            {"claim": "巡夜人在第1更沿石阶巡逻", "evidence": filler[0], "event": 2, "beat": 1, "carrier": "voice"},
+            {"claim": "巡夜人在第6更继续巡逻", "evidence": filler[5], "event": 3, "beat": 1, "carrier": "voice"},
+        ],
+    }
+    prep = vr.prepare(ans, novel)
+    assert prep is not None
+    blocked_ids = {b["id"]: b["reason"] for b in prep.get("blocked", [])}
+    assert blocked_ids
+    reason = next(iter(blocked_ids.values()))
+    assert "拆成多条 ≤15s 的连续台词节拍并用 carriers 联合承载" in reason
+    fb = lw._build_regen_feedback([], prep)
+    assert "拆成多条 ≤15s 的连续台词节拍并用 carriers 联合承载" in fb
+

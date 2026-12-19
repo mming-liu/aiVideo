@@ -926,12 +926,33 @@ def _compile_plan_answer(
     except Exception:                                                # noqa: BLE001
         _plan["time_budget"] = ""
     from step01_script_gen.outline import _validate_outline
+    _orig_dialogue = list(_plan.get("dialogue_lines") or [])
     _ok = _validate_outline(copy.deepcopy(_plan), novel_text)
     if not _ok:
         from step01_script_gen.outline import outline_structure_problems
         return None, (outline_structure_problems(_plan)
                       or [_rec("lightweight_outline_invalid", "",
                                "计划未通过结构净化（台词逐字或字段形状）")]), []
+    _kept_dialogue = set(_ok.get("dialogue_lines") or [])
+    if len(_kept_dialogue) < len(_orig_dialogue):
+        _dropped_probs = []
+        _orig_beats = _plan.get("shot_beats") or []
+        for _di, _dline in enumerate(_orig_dialogue, 1):
+            if _dline in _kept_dialogue:
+                continue
+            _tag = f"｜载体：台词{_di}"
+            _hit_beats = [
+                f"B{_bi}" for _bi, _bt in enumerate(_orig_beats, 1)
+                if _tag in str(_bt or "")
+            ]
+            _who = "、".join(_hit_beats) if _hit_beats else f"台词{_di}"
+            _dropped_probs.append(_rec(
+                "lightweight_voice_not_in_novel",
+                f"dialogue_lines[{_di - 1}]",
+                f"{_who} 的台词未在原文中逐字找到，请逐字复制原文（含省略号与标点）或改用其他原文台词：「{_dline[:40]}」",
+            ))
+        if _dropped_probs:
+            return None, _dropped_probs, []
     return _ok, [], []
 
 
