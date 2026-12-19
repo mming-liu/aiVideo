@@ -928,7 +928,8 @@ def prepare(answer, novel, ids=None, *, budget_max: float | None = None):
     best = _best_case(rows, trim)
     if trim and not blocked:
         if not _fits_budget(best, ceiling, ceiling):
-            blocked.append({"id": "*", "reason": "删光可删声音并全部换最短候选后仍超限："
+            blocked.append({"id": "*", "code": "budget_infeasible",
+                            "reason": "删光可删声音并全部换最短候选后仍超限："
                             "%d 条 / %d 字 / %.2fs" % (best["lines"], best["han"], best["seconds"])})
         elif not _fits_budget(_best_case(rows, trim, full=False), ceiling, ceiling):
             # The pool has a solution but the compressed menu does not: the menu must keep the
@@ -937,7 +938,8 @@ def prepare(answer, novel, ids=None, *, budget_max: float | None = None):
                 if r.get("editable") and r.get("_pool"):
                     r["replacements"] = _menu_records(r, r["_ranked"], r["_pool"], trim=True)
             if not _fits_budget(_best_case(rows, trim, full=False), ceiling, ceiling):
-                blocked.append({"id": "*", "reason": "菜单无法同时保留预算解与身份约束："
+                blocked.append({"id": "*", "code": "menu_infeasible",
+                                "reason": "菜单无法同时保留预算解与身份约束："
                                 "池内可行但展示菜单无解"})
     return {"scope": "trim" if trim else "replace", "seconds": seconds, "goal": goal,
             "soft_target": soft_target, "ceiling": ceiling, "rows": rows,

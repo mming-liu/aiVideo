@@ -462,7 +462,6 @@ def answer_problems(
             elif _combined_voice and _evid_txt:
                 _quotes = _extract_evidence_quotes(_evid_txt)
                 if len(_quotes) >= 2:
-                    _combined_clean = re.sub(r"[\W_]+", "", _combined_voice)
                     _claim_clean = re.sub(r"[\W_]+", "", _claim_txt)
                     _missing_quotes = []
                     for q in _quotes:
@@ -471,7 +470,7 @@ def answer_problems(
                             if not shares_run(q, _combined_voice, CARRIER_RUN):
                                 _missing_quotes.append(q)
                         elif _short_quote_required(q, _claim_txt, _claim_clean):
-                            if not _short_quote_covered(q, _combined_voice, _combined_clean):
+                            if not _short_quote_covered(q, _vtexts, _claim_txt):
                                 _missing_quotes.append(q)
                     if _missing_quotes:
                         _miss_q = _missing_quotes[0]
@@ -559,31 +558,16 @@ _ZH_DIGITS = "零一二三四五六七八九"
 _ZH_DIGIT_VAL = {ch: i for i, ch in enumerate(_ZH_DIGITS)}
 _ZH_DIGIT_VAL["两"] = 2
 _ZH_UNIT_VAL = {"十": 10, "百": 100, "千": 1000}
-_NUM_UNIT_RE = re.compile(
-    r"(\d+|两(?=[十百千])[零一二三四五六七八九十百千]*|[零一二三四五六七八九十百千]+)\s*([岁年天日月个名人文两贯尺里斤斗石条次句段件批艘台])?"
+_NUM_UNIT_PAT = (
+    r"(\d+|两(?=[十百千])[零一二三四五六七八九十百千]*|[零一二三四五六七八九十百千]+)"
+    r"\s*([岁年天日月个名人文两贯尺里斤斗石条次句段件批艘台])?"
 )
-
-
-def _int_to_zh(n: int) -> str:
-    if n < 0 or n >= 10000:
-        return ""
-    if n < 10:
-        return _ZH_DIGITS[n]
-    if n < 100:
-        t, o = divmod(n, 10)
-        return ("" if t == 1 else _ZH_DIGITS[t]) + "十" + (_ZH_DIGITS[o] if o else "")
-    units = [(1000, "千"), (100, "百"), (10, "十"), (1, "")]
-    out, rem, zero = [], n, False
-    for base, u in units:
-        d, rem = divmod(rem, base)
-        if d:
-            if zero:
-                out.append("零")
-                zero = False
-            out.append(_ZH_DIGITS[d] + u)
-        elif out:
-            zero = True
-    return "".join(out)
+_NUM_UNIT_RE = re.compile(_NUM_UNIT_PAT)
+_PURE_NUM_UNIT_RE = re.compile(rf"^{_NUM_UNIT_PAT}$")
+_OTHER_SUBJECT_HINTS = (
+    "弟弟", "妹妹", "哥哥", "姐姐", "兄长", "弟", "妹", "哥", "姐",
+    "父亲", "母亲", "叔叔", "伯伯", "邻居", "朋友", "别人", "他人", "他", "她",
+)
 
 
 def _zh_to_int(text: str) -> int | None:
@@ -602,27 +586,24 @@ def _zh_to_int(text: str) -> int | None:
     return total + cur
 
 
-def _extract_num_units(text: str) -> list[tuple[int, str]]:
-    out: list[tuple[int, str]] = []
+def _parse_pure_num_unit(text: str) -> tuple[int, str] | None:
+    qc = re.sub(r"[\W_]+", "", str(text or ""))
+    m = _PURE_NUM_UNIT_RE.fullmatch(qc)
+    if not m:
+        return None
+    raw_num, unit = m.group(1), m.group(2) or ""
+    val = int(raw_num) if raw_num.isdigit() else _zh_to_int(raw_num)
+    return (val, unit) if val is not None else None
+
+
+def _extract_num_units_with_spans(text: str) -> list[tuple[int, str, int]]:
+    out: list[tuple[int, str, int]] = []
     for m in _NUM_UNIT_RE.finditer(str(text or "")):
         raw_num, unit = m.group(1), m.group(2) or ""
-        if raw_num.isdigit():
-            val = int(raw_num)
-        else:
-            val = _zh_to_int(raw_num)
+        val = int(raw_num) if raw_num.isdigit() else _zh_to_int(raw_num)
         if val is not None:
-            out.append((val, unit))
+            out.append((val, unit, m.start()))
     return out
-
-
-def _num_unit_matches(target: tuple[int, str], pool: list[tuple[int, str]]) -> bool:
-    t_val, t_unit = target
-    for p_val, p_unit in pool:
-        if p_val != t_val:
-            continue
-        if not t_unit or t_unit == p_unit:
-            return True
-    return False
 
 
 def _short_quote_required(q_txt: str, claim_txt: str, claim_clean: str) -> bool:
@@ -631,20 +612,31 @@ def _short_quote_required(q_txt: str, claim_txt: str, claim_clean: str) -> bool:
         return False
     if q_txt.strip().endswith(("？", "?", "吗", "么", "呢")):
         return False
-    q_nums = _extract_num_units(q_txt)
-    if q_nums:
-        c_nums = _extract_num_units(claim_txt)
-        return any(_num_unit_matches(pair, c_nums) for pair in q_nums)
+    q_num = _parse_pure_num_unit(q_txt)
+    if q_num is not None:
+        t_val, t_unit = q_num
+        return any(
+            p_val == t_val and (not t_unit or t_unit == p_unit)
+            for p_val, p_unit, _pos in _extract_num_units_with_spans(claim_txt)
+        )
     return qc in claim_clean
 
 
-def _short_quote_covered(q_txt: str, combined_voice: str, combined_clean: str) -> bool:
+def _short_quote_covered(q_txt: str, vtexts: list[str], claim_txt: str) -> bool:
     qc = re.sub(r"[\W_]+", "", q_txt)
-    q_nums = _extract_num_units(q_txt)
-    if q_nums:
-        v_nums = _extract_num_units(combined_voice)
-        return all(_num_unit_matches(pair, v_nums) for pair in q_nums)
-    return qc in combined_clean
+    q_num = _parse_pure_num_unit(q_txt)
+    if q_num is not None:
+        t_val, t_unit = q_num
+        for vt in vtexts:
+            for p_val, p_unit, pos in _extract_num_units_with_spans(vt):
+                if p_val != t_val or (t_unit and t_unit != p_unit):
+                    continue
+                prefix = vt[max(0, pos - 6):pos]
+                if any(h in prefix and h not in claim_txt for h in _OTHER_SUBJECT_HINTS):
+                    continue
+                return True
+        return False
+    return any(qc in re.sub(r"[\W_]+", "", vt) for vt in vtexts)
 
 
 def _has_outer_wrapper_quotes(s: str) -> bool:
@@ -1447,7 +1439,11 @@ def _build_regen_feedback(problems, voice_ctx=None) -> str:
             bid = str(b.get("id") or "")
             breason = str(b.get("reason") or "")
             if bid == "*":
-                kind_label = "菜单组合无解" if "菜单" in breason else "总预算无解"
+                bcode = str(b.get("code") or "")
+                kind_label = (
+                    "菜单组合无解" if (bcode == "menu_infeasible" or (not bcode and "菜单" in breason))
+                    else "总预算无解"
+                )
                 lines.append(f"- {kind_label}：{breason}")
             else:
                 r = rows_by_id.get(bid) or {}
@@ -1750,6 +1746,10 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
               and not _declared and not _voice_done and _n < MAX_ATTEMPTS):
             _final_next = ACTION_REGENERATE
         elif _action_kind == ACTION_VOICE_REPAIR or _declared or _voice_done:
+            _final_next = "stop"
+            _stop_now = True
+
+        if not _stop_now and (_n >= MAX_ATTEMPTS or (_dl is not None and time.monotonic() >= _dl)):
             _final_next = "stop"
             _stop_now = True
 

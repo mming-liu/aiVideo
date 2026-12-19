@@ -6,6 +6,7 @@ import json
 
 from _text_gen.models import TextGenerationResult
 from step01_script_gen import lightweight_plan as lw
+from step01_script_gen import lightweight_voice_repair as vr
 
 
 def _beat(text, source, kind="none", voice_text="", speaker="", voice_delivery=None):
@@ -147,6 +148,29 @@ def test_p1d1_short_identity_numeric_position_and_unit_controls():
     )
     assert res_unit_bad["executable"] is False
 
+    # 6. 含数字人名不被普通数量抵消（「张三」vs「打鱼三年」、「胡九六」vs「九十六文」）
+    for pname, num_line in [("张三。", "我已在此打鱼三年。"), ("胡九六。", "今年一共领了九十六文工钱。")]:
+        p_clean = pname.rstrip("。")
+        pairs_n = [
+            ("姓名？", pname),
+            ("年龄？", "22岁。"),
+            ("籍贯？", "江南水乡小渔村。"),
+            ("操持何业？", "草民随父打鱼，偶尔也帮人修补渔网。"),
+        ]
+        claim_n = f"{p_clean}自报姓名{p_clean}、二十二岁、江南水乡小渔村人，随父打鱼。"
+        all_n = [a for _, a in pairs_n]
+        r_ok, _, _ = _run(pairs_n, all_n, claim_txt=claim_n, extra_dialogue=num_line)
+        assert r_ok["executable"] is True, r_ok.get("failure")
+        r_bad, _, _ = _run(pairs_n, all_n[1:], claim_txt=claim_n, extra_dialogue=num_line)
+        assert r_bad["executable"] is False
+
+    # 7. 本人年龄不可被他人同值年龄（「我弟弟22岁」）抵消
+    res_other_age, _, _ = _run(
+        pairs_mid, [all_mid[0], all_mid[2], all_mid[3]], claim_txt=claim_zh,
+        extra_dialogue="我弟弟22岁，也在码头帮工。",
+    )
+    assert res_other_age["executable"] is False
+
 
 def test_p1d2_stale_cache_cannot_bypass_new_acceptance_while_valid_cache_hits(tmp_path):
     """P1-2: 旧版缺失短事实的缓存无法命中新规则，合法新版缓存正常命中（0 次调用）."""
@@ -179,23 +203,25 @@ def test_p1d2_stale_cache_cannot_bypass_new_acceptance_while_valid_cache_hits(tm
             {"claim": "巡夜人在第6更继续巡逻", "evidence": filler[5], "event": 3, "beat": 1, "carrier": "voice"},
         ],
     }
-    plan_bad, _ = lw.build_plan(ans_bad, novel)
+    # 先构造真实可编译的合法计划，再模拟旧版缓存（缺少「22岁。」）写入磁盘
+    ans_good = copy.deepcopy(ans_bad)
+    ans_good["events"][0]["beats"].insert(1, _beat("回答年龄", "李明答道", "dialogue", "22岁。", "李明"))
+    ans_good["facts"][0]["carriers"] = [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}, {"event": 1, "beat": 3}]
+    plan_good, _ = lw.build_plan(ans_good, novel)
+    assert plan_good is not None
+    plan_stale = copy.deepcopy(plan_good)
+    plan_stale["dialogue_lines"] = [x for x in plan_stale["dialogue_lines"] if x != "22岁。"]
     cache_base = tmp_path / "outline_cache"
     cpath = lw.cache_path_for(cache_base)
     prompt = lw._prompt(novel)
     new_key = lw._cache_key(prompt, None)
-    # 写入伪造的旧缓存（即使 source_hash 恰好相同，_read_cache 也必须因新验收拒收；同时验证新旧版本不同）
+    # 即使旧缓存伪造了同源 key，_read_cache 也必须因新验收拒收
     cpath.write_text(json.dumps({
         "source_hash": new_key,
         "plan_mode": lw.PLAN_MODE_LIGHTWEIGHT,
-        "outline": plan_bad,
+        "outline": plan_stale,
     }, ensure_ascii=False), encoding="utf-8")
     assert lw._read_cache(cpath, new_key, novel) is None
-
-    # 合法新版回答写入缓存后，下次调用 0 次请求直接命中
-    ans_good = copy.deepcopy(ans_bad)
-    ans_good["events"][0]["beats"].insert(1, _beat("回答年龄", "李明答道", "dialogue", "22岁。", "李明"))
-    ans_good["facts"][0]["carriers"] = [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}, {"event": 1, "beat": 3}]
 
     class _OnceSvc:
         def __init__(self):
@@ -293,14 +319,69 @@ def test_p1d3_p1d4_regen_feedback_links_voice_fact_and_archives_final_next_actio
     res_fail = lw.generate_lightweight_outline_result(novel, service=svc_fail)
     assert res_fail["failure"]["attempts"][0]["next_action"] == "stop"
 
-    # 3. 局部修订有残余（_n < MAX_ATTEMPTS）记 next_action="regenerate_outline"；模型显式 DeclaredUnfixable 记 "stop"
+    # 3. 最后一轮恰好可进 voice_repair 但无下一轮额度 -> next_action="stop"
+    ans_vr_eligible = copy.deepcopy(ans_bad)
+    ans_vr_eligible["facts"] = facts[:3]
+    short_p = (
+        "昨晚巡夜人在西门外发现了一串脚印，顺着泥路延伸到河边渡口，天亮后赶回衙门禀报此事。"
+    )
+    novel_vr = novel + f"\n巡夜人又道：“{short_p}”\n"
+    svc_last = _Svc([ans_bad_r2, ans_vr_eligible])
+    # ans_vr_eligible 含超限但有候选的旁白/对白时不触发空池，测试最后一轮耗尽记 stop
+    res_last = lw.generate_lightweight_outline_result(novel_vr, service=svc_last)
+    assert res_last["failure"]["attempts"][-1]["next_action"] == "stop"
+
+    # 4. 真实入口：局部修订有残余转整稿重生成 -> next_action="regenerate_outline"；显式 DeclaredUnfixable -> "stop"
+    monkeypatch.setattr(lw, "MAX_ATTEMPTS", 3)
+    long_fixable = (
+        "巡夜人在西门外仔细查看泥路痕迹，他先蹲下身摸了摸潮湿的草丛，随后又起身指向对岸那座荒废已久的砖窑，"
+        "低声提醒同伴前面可能有埋伏，大家务必小心行事，千万不可贸然靠近那片芦苇荡。"
+    )
+    extra_lines = [
+        f"额外第{k}段记载，巡夜队沿着青石长街缓缓前行，灯影在风中轻轻晃动，众人各自留意四周动静。"
+        for k in range(1, 10)
+    ]
+    novel_fix = novel + f"\n巡夜人低声道：“{long_fixable}”\n" + "\n".join(extra_lines) + "\n"
+    ans_fix = copy.deepcopy(ans_bad_r2)
+    ans_fix["events"][0]["beats"] = [
+        _beat("巡夜人禀报", "巡夜人低声道", "dialogue", long_fixable, "巡夜人"),
+    ]
+    ans_fix["facts"][0]["evidence"] = long_fixable
+    ans_fix["facts"][0]["claim"] = "巡夜人提醒同伴前方砖窑可能有埋伏"
+    ans_fix["events"][1]["beats"].extend([
+        _beat(f"补充{k}", txt, "narration", txt, "")
+        for k, txt in enumerate(extra_lines, 1)
+    ])
+    ctx_fix = vr.prepare(ans_fix, novel_fix)
+    assert ctx_fix is not None and not ctx_fix["blocked"]
+    one = next(r for r in ctx_fix["rows"] if r.get("editable") and r["deletable"])
+    svc_partial = _Svc([
+        ans_fix,
+        {"edits": [{"id": one["id"], "text": ""}], "unfixable": []},
+        ans_fix,
+    ])
+    res_partial = lw.generate_lightweight_outline_result(novel_fix, service=svc_partial)
+    assert res_partial["failure"]["attempts"][0]["next_action"] == "voice_repair"
+    assert res_partial["failure"]["attempts"][1]["next_action"] == "regenerate_outline"
+    assert res_partial["failure"]["attempts"][2]["next_action"] == "stop"
+
+    svc_decl = _Svc([
+        ans_fix,
+        {"edits": [], "unfixable": [{"id": one["id"], "reason": "必须保留完整提醒"}]},
+    ])
+    res_decl = lw.generate_lightweight_outline_result(novel_fix, service=svc_decl)
+    assert res_decl["failure"]["attempts"][1]["next_action"] == "stop"
+
+    # 5. 结构化阻塞类别区分总预算无解与菜单组合无解
     fb_budget = lw._build_regen_feedback([], {
         "rows": [],
-        "blocked": [{"id": "*", "reason": "删光可删声音并全部换最短候选后仍超限：10 条 / 500 字 / 180.00s"}],
+        "blocked": [{"id": "*", "code": "budget_infeasible",
+                     "reason": "删光可删声音并全部换最短候选后仍超限：10 条 / 500 字 / 180.00s"}],
     })
     assert "总预算无解" in fb_budget
     fb_menu = lw._build_regen_feedback([], {
         "rows": [],
-        "blocked": [{"id": "*", "reason": "菜单无法同时保留预算解与身份约束：池内可行但展示菜单无解"}],
+        "blocked": [{"id": "*", "code": "menu_infeasible",
+                     "reason": "菜单无法同时保留预算解与身份约束：池内可行但展示菜单无解"}],
     })
     assert "菜单组合无解" in fb_menu
