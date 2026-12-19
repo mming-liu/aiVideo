@@ -1422,6 +1422,7 @@ def _budget_block(ctx, *, budget_max: float | None = None) -> str:
 
 ACTION_INITIAL = "initial"
 ACTION_VOICE_REPAIR = "voice_repair"
+ACTION_CARRIER_REPAIR = "carrier_repair"
 ACTION_REGENERATE = "regenerate_outline"
 
 #: 修复目标为「声音正文」的问题码（原 `plan_content_repair.SLOT_CODE_KIND` 的活子集；
@@ -1432,12 +1433,14 @@ VOICE_TEXT_CODES = frozenset({
 })
 
 
-def _decide_retry_action(problems, voice_ctx) -> str:
-    """单源白名单路由：只有**全部**问题码都属于声音修订码，且声音上下文可修，才走声音修订.
-
-    任意一条非声音码（结构、来源、归属、载体、未知或将来新增的码）或声音上下文 `blocked`，
-    都回到整稿重生成。返回 `accept` 表示没有问题。
-    """
+def _decide_retry_action(
+    problems,
+    voice_ctx,
+    *,
+    carrier_diag: dict | None = None,
+    carrier_repair_used: bool = False,
+) -> str:
+    """单源白名单路由：声音问题走声音修订，纯可局部修复的载体问题走载体修订，其余回整稿重生成."""
     from step01_script_gen import lightweight_voice_repair as vr
     codes = {str((p or {}).get("code") or "") for p in (problems or [])}
     if not codes:
@@ -1450,6 +1453,10 @@ def _decide_retry_action(problems, voice_ctx) -> str:
     if (codes & voice_owned) and codes <= permitted and voice_ctx is not None \
             and not voice_ctx.get("blocked"):
         return ACTION_VOICE_REPAIR
+    if (not carrier_repair_used and isinstance(carrier_diag, dict)
+            and carrier_diag.get("eligible")
+            and carrier_diag.get("kind") in ("binding_error", "content_missing")):
+        return ACTION_CARRIER_REPAIR
     return ACTION_REGENERATE
 
 
@@ -1597,8 +1604,11 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _archive = round_archive_writer()
     _attempts: list = []
     _last_plan = None
+    from step01_script_gen import plan_carrier_repair as pcr
     original = None        # 当前基线：首答，或最近一次被采纳的部分修订
     scope = None
+    carrier_scope = None
+    _carrier_repair_used = False
     _base_codes: set = set()
     res["revision"]["scope"] = "none"   # replace / trim：基于当前基线的 edits 定点修正
     res["revision"]["voice_progress"] = []
@@ -1626,10 +1636,11 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
 
     def _reset_regenerate_state(voice_ctx=None):
         """下一次整稿请求前统一重置整稿链状态（不触碰基线计划与首答记账）."""
-        nonlocal _regen_feedback, original, scope, _base_codes, _first_ids
-        nonlocal _voice_done, _declared
+        nonlocal _regen_feedback, original, scope, carrier_scope, _carrier_repair_used
+        nonlocal _base_codes, _first_ids, _voice_done, _declared
         _regen_feedback = _build_regen_feedback(_last_problems, voice_ctx=voice_ctx)
-        original, scope, _base_codes, _first_ids = None, None, set(), None
+        original, scope, carrier_scope, _base_codes, _first_ids = None, None, None, set(), None
+        _carrier_repair_used = False
         _voice_done = _declared = False
 
     _deadline_hit = False
@@ -1644,20 +1655,31 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         _va_ctx = (va.build_voice_choices(original, novel_text, limits=_va_limits(),
                                           allow_drop_facts=False)
                    if (scope and _use_va_v2) else None)
-        _action_kind = (ACTION_VOICE_REPAIR if scope
-                        else (ACTION_REGENERATE if _regen_feedback else ACTION_INITIAL))
+        _action_kind = (ACTION_CARRIER_REPAIR if carrier_scope
+                        else (ACTION_VOICE_REPAIR if scope
+                              else (ACTION_REGENERATE if _regen_feedback else ACTION_INITIAL)))
         res["revision"].setdefault("actions", []).append({"round": _n, "action": _action_kind})
+        if carrier_scope is not None:
+            _user_prompt = pcr.build_carrier_repair_prompt(
+                original, novel_text, carrier_scope, _last_problems,
+            )
+            _req_schema = pcr.CARRIER_REPAIR_SCHEMA
+        elif _va_ctx is not None:
+            _user_prompt = (_va_ctx["prompt"] + _budget_block(scope, budget_max=budget_max) + "\n"
+                            + json.dumps(_last_problems, ensure_ascii=False))
+            _req_schema = va.SCHEMA_NO_DROP
+        elif scope:
+            _user_prompt = (vr.prompt(scope) + _budget_block(scope, budget_max=budget_max) + "\n"
+                            + json.dumps(_last_problems, ensure_ascii=False))
+            _req_schema = vr.SCHEMA
+        else:
+            _user_prompt = prompt + _regen_feedback
+            _req_schema = LIGHTWEIGHT_SCHEMA
         _req = TextGenerationRequest(
             system_prompt=_OUTLINE_SYSTEM_PROMPT,
-            user_prompt=(_va_ctx["prompt"] + _budget_block(scope, budget_max=budget_max) + "\n"
-                         + json.dumps(_last_problems, ensure_ascii=False)
-                         if _va_ctx is not None
-                         else (vr.prompt(scope) + _budget_block(scope, budget_max=budget_max) + "\n"
-                               + json.dumps(_last_problems, ensure_ascii=False)
-                               if scope else prompt + _regen_feedback)),
+            user_prompt=_user_prompt,
             max_tokens=_outline_max_tokens(), temperature=0.3,
-            json_schema=(va.SCHEMA_NO_DROP if _va_ctx is not None
-                         else (vr.SCHEMA if scope else LIGHTWEIGHT_SCHEMA)),
+            json_schema=_req_schema,
             model=model, deadline_monotonic=_dl)
         _r = _svc.generate(_req)
         res["revision"]["calls"] = _n
@@ -1673,7 +1695,17 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         _plan = None
         _last_problems = []
         _declared = _voice_done = False
-        if scope and _va_ctx is not None:
+        if carrier_scope is not None:
+            _carrier_repair_used = True
+            _cand, _cr_probs = pcr.apply_carrier_repair(
+                original, _data, carrier_scope, novel_text=novel_text,
+            )
+            if _cr_probs or _cand is None:
+                _last_problems = list(_cr_probs or [])
+            else:
+                _data = _cand
+            carrier_scope = None
+        elif scope and _va_ctx is not None:
             if isinstance(_data, dict) and _data.get("unfixable") and not _data.get("voices"):
                 _declared = True
                 _last_problems = [
@@ -1733,11 +1765,19 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             _last_problems = [_rec("lightweight_voice_edit_regressed", "edits",
                                    "修订后出现新问题：%s" % "、".join(sorted(_codes - _base_codes)))]
             _plan = None
-        # 单源路由：只有全部为声音码且声音可修，才走声音修订；其余一律整稿重生成
-        _action = _decide_retry_action(_last_problems, remaining)
-        if _action_kind != ACTION_VOICE_REPAIR and isinstance(_data, dict):
-            _first_answer = _data          # 整稿（首答或重生成）才会成为声音修订的基线
-        if _action == ACTION_VOICE_REPAIR and scope is None:
+        # 单源路由：声音码走声音修订，可局部修补的载体问题走载体修订，其余回整稿重生成
+        _carrier_diag = (pcr.classify_carrier_problems(_data, _last_problems)
+                         if isinstance(_data, dict) and _last_problems else None)
+        _action = _decide_retry_action(
+            _last_problems, remaining,
+            carrier_diag=_carrier_diag, carrier_repair_used=_carrier_repair_used,
+        )
+        if _action_kind not in (ACTION_VOICE_REPAIR, ACTION_CARRIER_REPAIR) and isinstance(_data, dict):
+            _first_answer = _data          # 整稿（首答或重生成）才会成为局部修订基线
+        if _action == ACTION_CARRIER_REPAIR:
+            original, carrier_scope, _base_codes = _data, _carrier_diag, _codes
+            res["revision"]["scope"] = "carrier_" + str(_carrier_diag.get("kind") or "repair")
+        elif _action == ACTION_VOICE_REPAIR and scope is None:
             original, scope, _base_codes = _data, remaining, _codes
             _first_ids = scope["ids"]
             res["revision"]["scope"] = scope["scope"]

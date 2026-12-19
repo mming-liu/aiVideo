@@ -1,0 +1,445 @@
+"""R5-D: 规划层事实载体局部修订（不触发整稿重生成，严格保真与全链重验）.
+
+当轻量大纲首答或修订稿仅因事实声音载体绑定缺失（`binding_error`）或单处缺失前提/回应句
+（`content_missing`）未通过确定性验收时，本模块提供：
+1. `classify_carrier_problems`：把载体类问题分为 `binding_error`、`content_missing`
+   或 `structurally_unrepresentable`。
+2. `build_carrier_repair_prompt` / `CARRIER_REPAIR_SCHEMA`：仅针对问题事实与所在事件
+   的节拍生成受限局部修订请求。
+3. `apply_carrier_repair`：把局部修订安全合入基线答案，严格保护非目标事实、非目标事件、
+   事实主张/原文证据及原文出处一致性；合入后仍须走完整规划编译与验收门禁。
+"""
+from __future__ import annotations
+
+import copy
+import json
+import re
+
+CARRIER_REPAIR_CODES = frozenset({
+    "lightweight_fact_voice_uncovered",
+    "lightweight_fact_carrier_invalid",
+    "lightweight_fact_carriers_invalid",
+})
+
+_FACT_REF_RE = re.compile(r"^facts\[(\d+)\]\.carrier")
+
+CARRIER_REPAIR_SCHEMA = {
+    "name": "plan_carrier_repair",
+    "strict": True,
+    "schema": {
+        "type": "object",
+        "properties": {
+            "fact_edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "fact_index": {"type": "integer"},
+                        "carrier": {"type": "string", "enum": ["voice", "visual"]},
+                        "event": {"type": "integer"},
+                        "beat": {"type": "integer"},
+                        "carriers": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "event": {"type": "integer"},
+                                    "beat": {"type": "integer"},
+                                },
+                                "required": ["event", "beat"],
+                                "additionalProperties": False,
+                            },
+                        },
+                    },
+                    "required": ["fact_index", "carrier", "event", "beat", "carriers"],
+                    "additionalProperties": False,
+                },
+            },
+            "beat_voice_edits": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "event": {"type": "integer"},
+                        "beat": {"type": "integer"},
+                        "voice_kind": {"type": "string", "enum": ["dialogue", "narration"]},
+                        "speaker": {"type": "string"},
+                        "voice_text": {"type": "string"},
+                    },
+                    "required": ["event", "beat", "voice_kind", "speaker", "voice_text"],
+                    "additionalProperties": False,
+                },
+            },
+            "unfixable": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "fact_index": {"type": "integer"},
+                        "reason": {"type": "string"},
+                    },
+                    "required": ["fact_index", "reason"],
+                    "additionalProperties": False,
+                },
+            },
+        },
+        "required": ["fact_edits", "beat_voice_edits", "unfixable"],
+        "additionalProperties": False,
+    },
+}
+
+
+def _s(value) -> str:
+    return str(value or "").strip()
+
+
+def _problem(code: str, ref: str, reason: str) -> dict:
+    return {"code": code, "ref": str(ref or ""), "reason": str(reason or "")}
+
+
+def _extract_fact_index(ref: str) -> int | None:
+    m = _FACT_REF_RE.match(_s(ref))
+    if not m:
+        return None
+    return int(m.group(1))
+
+
+def classify_carrier_problems(answer: dict | None, problems: list | None) -> dict:
+    """将当前规划问题列表分类，判断是否可走局部载体修订.
+
+    返回：
+    {
+        "eligible": bool,
+        "kind": "binding_error" | "content_missing" | "structurally_unrepresentable",
+        "targets": [{"fact_idx0": int, "fact_index": int, "event": int, "beat": int,
+                     "kind": str, "code": str, "reason": str}],
+        "target_events": [int, ...],
+        "non_carrier_codes": [str, ...],
+    }
+    """
+    probs = [p for p in (problems or []) if isinstance(p, dict)]
+    if not probs or not isinstance(answer, dict):
+        return {
+            "eligible": False,
+            "kind": "structurally_unrepresentable",
+            "targets": [],
+            "target_events": [],
+            "non_carrier_codes": [],
+        }
+
+    codes = {str(p.get("code") or "") for p in probs}
+    non_carrier = sorted(c for c in codes if c not in CARRIER_REPAIR_CODES)
+    if non_carrier:
+        return {
+            "eligible": False,
+            "kind": "structurally_unrepresentable",
+            "targets": [],
+            "target_events": [],
+            "non_carrier_codes": non_carrier,
+        }
+
+    facts = answer.get("facts") if isinstance(answer.get("facts"), list) else []
+    events = answer.get("events") if isinstance(answer.get("events"), list) else []
+    if not facts or not events:
+        return {
+            "eligible": False,
+            "kind": "structurally_unrepresentable",
+            "targets": [],
+            "target_events": [],
+            "non_carrier_codes": [],
+        }
+
+    targets: list[dict] = []
+    seen_idx: set[int] = set()
+    target_events: set[int] = set()
+    has_content_missing = False
+
+    for p in probs:
+        code = str(p.get("code") or "")
+        reason = _s(p.get("reason"))
+        idx0 = _extract_fact_index(p.get("ref"))
+        if idx0 is None or not (0 <= idx0 < len(facts)) or not isinstance(facts[idx0], dict):
+            return {
+                "eligible": False,
+                "kind": "structurally_unrepresentable",
+                "targets": [],
+                "target_events": [],
+                "non_carrier_codes": [],
+            }
+        fact = facts[idx0]
+        ev = fact.get("event")
+        bt = fact.get("beat")
+        if (
+            isinstance(ev, bool)
+            or isinstance(bt, bool)
+            or not isinstance(ev, int)
+            or not isinstance(bt, int)
+            or not (1 <= ev <= len(events))
+        ):
+            return {
+                "eligible": False,
+                "kind": "structurally_unrepresentable",
+                "targets": [],
+                "target_events": [],
+                "non_carrier_codes": [],
+            }
+        ev_beats = (events[ev - 1] or {}).get("beats") if isinstance(events[ev - 1], dict) else None
+        if not isinstance(ev_beats, list) or not (1 <= bt <= len(ev_beats)):
+            return {
+                "eligible": False,
+                "kind": "structurally_unrepresentable",
+                "targets": [],
+                "target_events": [],
+                "non_carrier_codes": [],
+            }
+
+        # 同事件已有承载引文提示或纯 carriers 格式/绑定错误 => binding_error；
+        # 否则需要补写节拍声音内容 => content_missing。
+        if code == "lightweight_fact_voice_uncovered" and "已含该引文" not in reason:
+            item_kind = "content_missing"
+            has_content_missing = True
+        else:
+            item_kind = "binding_error"
+
+        target_events.add(ev)
+        if idx0 not in seen_idx:
+            seen_idx.add(idx0)
+            targets.append({
+                "fact_idx0": idx0,
+                "fact_index": idx0 + 1,
+                "event": ev,
+                "beat": bt,
+                "kind": item_kind,
+                "code": code,
+                "reason": reason,
+            })
+
+    overall_kind = "content_missing" if has_content_missing else "binding_error"
+    return {
+        "eligible": bool(targets),
+        "kind": overall_kind,
+        "targets": targets,
+        "target_events": sorted(target_events),
+        "non_carrier_codes": [],
+    }
+
+
+def build_carrier_repair_prompt(
+    answer: dict,
+    novel_text: str,
+    diag: dict,
+    problems: list[dict],
+) -> str:
+    """构建受限的规划事实载体局部修订提示词."""
+    facts = answer.get("facts") or []
+    events = answer.get("events") or []
+    target_facts = []
+    for t in diag.get("targets") or []:
+        idx0 = t["fact_idx0"]
+        if 0 <= idx0 < len(facts):
+            target_facts.append({"fact_index": idx0 + 1, "kind": t["kind"], "fact": facts[idx0]})
+
+    target_events = []
+    for ev_no in diag.get("target_events") or []:
+        if 1 <= ev_no <= len(events):
+            target_events.append({"event": ev_no, "data": events[ev_no - 1]})
+
+    mode_note = (
+        "本轮为纯绑定修正（binding_error）：所需内容已在同事件既有节拍声音中，"
+        "优先只通过 `fact_edits` 更新 `carriers` 列表，`beat_voice_edits` 保持空数组 `[]`。"
+        if diag.get("kind") == "binding_error"
+        else "本轮为局部声音载体补全（content_missing）：仅在目标事件既有节拍中补全缺失的原文前提/回应句，"
+        "并同步在 `fact_edits` 中列出完整 `carriers`（首项须与顶层 `event`/`beat` 一致）。"
+    )
+    return (
+        "# 规划事实载体局部修订（严禁整稿重写）\n"
+        f"- {mode_note}\n"
+        "- **硬约束**：\n"
+        "  1. 只允许修改下方列出的问题 `fact_index` 及其所在事件的节拍声音；严禁触碰其他事实或事件。\n"
+        "  2. 严禁修改任何事实的 `claim` 或 `evidence` 原文。\n"
+        "  3. `beat_voice_edits` 中的 `voice_text` 必须逐字或忠实源自下方原文，严禁编造台词、换错说话人或反转肯定/否定立场。\n"
+        "  4. 若原文确实无法在不破坏结构的前提下承载，请把对应 `fact_index` 写入 `unfixable`。\n\n"
+        f"# 原文\n{(novel_text or '')[:6000]}\n\n"
+        f"# 待修事实\n{json.dumps(target_facts, ensure_ascii=False, separators=(',', ':'))}\n\n"
+        f"# 目标事件与节拍\n{json.dumps(target_events, ensure_ascii=False, separators=(',', ':'))}\n\n"
+        f"# 校验问题\n{json.dumps(problems, ensure_ascii=False, separators=(',', ':'))}\n"
+    )
+
+
+def _voice_grounded_in_novel(voice_text: str, novel_text: str) -> bool:
+    if not novel_text:
+        return True
+    vt = _s(voice_text)
+    if not vt:
+        return False
+    clean_v = re.sub(r"[\W_]+", "", vt)
+    clean_n = re.sub(r"[\W_]+", "", novel_text)
+    if not clean_v:
+        return False
+    if clean_v in clean_n:
+        return True
+    from step01_script_gen.plan_feasibility import CARRIER_RUN, shares_run, shares_terms
+
+    if len(clean_v) >= CARRIER_RUN and shares_run(vt, novel_text, CARRIER_RUN):
+        return True
+    if shares_terms(vt, novel_text, 2):
+        return True
+    # 短句（如“嗯。”“好。”“是。”）允许在原文中以字面子串存在
+    return len(clean_v) <= 3 and clean_v in clean_n
+
+
+def apply_carrier_repair(
+    answer: dict,
+    payload: dict | None,
+    diag: dict,
+    *,
+    novel_text: str = "",
+) -> tuple[dict | None, list[dict]]:
+    """把局部载体修订安全合入基线规划答案，返回 `(new_answer, problems)`."""
+    if not isinstance(answer, dict) or not isinstance(payload, dict):
+        return None, [_problem("carrier_repair_invalid", "", "载体局部修订返回不是有效 JSON 对象")]
+
+    unfixable = payload.get("unfixable")
+    if isinstance(unfixable, list) and unfixable:
+        probs = [
+            _problem(
+                "carrier_repair_declared_unfixable",
+                f"facts[{int(x.get('fact_index', 0)) - 1}]",
+                _s(x.get("reason"))[:200] or "模型声明无法局部修复",
+            )
+            for x in unfixable
+            if isinstance(x, dict)
+        ]
+        return None, probs or [_problem("carrier_repair_declared_unfixable", "", "声明无法修复")]
+
+    allowed_facts = {int(t["fact_index"]) for t in (diag.get("targets") or [])}
+    allowed_events = {int(e) for e in (diag.get("target_events") or [])}
+    fact_edits = payload.get("fact_edits") if isinstance(payload.get("fact_edits"), list) else []
+    beat_edits = payload.get("beat_voice_edits") if isinstance(payload.get("beat_voice_edits"), list) else []
+
+    if not fact_edits and not beat_edits:
+        return None, [_problem("carrier_repair_empty", "", "局部修订未提供任何 fact_edits 或 beat_voice_edits")]
+
+    new_ans = copy.deepcopy(answer)
+    facts = new_ans.get("facts") or []
+    events = new_ans.get("events") or []
+    problems: list[dict] = []
+
+    for be in beat_edits:
+        if not isinstance(be, dict):
+            problems.append(_problem("carrier_repair_beat_invalid", "beat_voice_edits", "节拍修订项必须是对象"))
+            continue
+        ev = be.get("event")
+        bt = be.get("beat")
+        if (
+            isinstance(ev, bool)
+            or isinstance(bt, bool)
+            or not isinstance(ev, int)
+            or not isinstance(bt, int)
+            or ev not in allowed_events
+            or not (1 <= ev <= len(events))
+        ):
+            problems.append(_problem("carrier_repair_scope_violation", f"events[{ev}]", "禁止修改非目标事件节拍"))
+            continue
+        beats = (events[ev - 1] or {}).get("beats") or []
+        if not (1 <= bt <= len(beats)) or not isinstance(beats[bt - 1], dict):
+            problems.append(_problem("carrier_repair_beat_missing", f"events[{ev - 1}].beats[{bt}]", "目标节拍不存在"))
+            continue
+        vkind = _s(be.get("voice_kind"))
+        speaker = _s(be.get("speaker"))
+        vtext = _s(be.get("voice_text"))
+        if vkind not in ("dialogue", "narration"):
+            problems.append(_problem("carrier_repair_voice_invalid", f"E{ev}B{bt}", "voice_kind 只能是 dialogue/narration"))
+            continue
+        if not vtext:
+            problems.append(_problem("carrier_repair_voice_empty", f"E{ev}B{bt}", "voice_text 不能为空"))
+            continue
+        if vkind == "dialogue" and not speaker:
+            problems.append(_problem("carrier_repair_speaker_missing", f"E{ev}B{bt}", "dialogue 必须指定 speaker"))
+            continue
+        if not _voice_grounded_in_novel(vtext, novel_text):
+            problems.append(
+                _problem("carrier_repair_ungrounded_voice", f"E{ev}B{bt}", f"修订台词未在原文中找到依据：{vtext[:30]}")
+            )
+            continue
+        beat_obj = beats[bt - 1]
+        beat_obj["voice_kind"] = vkind
+        beat_obj["voice_text"] = vtext
+        if vkind == "dialogue":
+            beat_obj["speaker"] = speaker
+        elif "speaker" in beat_obj:
+            beat_obj["speaker"] = ""
+
+    for fe in fact_edits:
+        if not isinstance(fe, dict):
+            problems.append(_problem("carrier_repair_fact_invalid", "fact_edits", "事实修订项必须是对象"))
+            continue
+        fi = fe.get("fact_index")
+        if isinstance(fi, bool) or not isinstance(fi, int) or fi not in allowed_facts or not (1 <= fi <= len(facts)):
+            problems.append(_problem("carrier_repair_scope_violation", f"fact_index={fi}", "禁止修改非目标事实"))
+            continue
+        ev = fe.get("event")
+        bt = fe.get("beat")
+        car = _s(fe.get("carrier"))
+        cars = fe.get("carriers")
+        if car not in ("voice", "visual"):
+            problems.append(_problem("carrier_repair_fact_invalid", f"facts[{fi - 1}]", "carrier 只能是 voice/visual"))
+            continue
+        if (
+            isinstance(ev, bool)
+            or isinstance(bt, bool)
+            or not isinstance(ev, int)
+            or not isinstance(bt, int)
+            or not (1 <= ev <= len(events))
+            or not (1 <= bt <= len((events[ev - 1] or {}).get("beats") or []))
+        ):
+            problems.append(_problem("carrier_repair_fact_invalid", f"facts[{fi - 1}]", "event/beat 越界"))
+            continue
+        fact_obj = facts[fi - 1]
+        fact_obj["carrier"] = car
+        fact_obj["event"] = ev
+        fact_obj["beat"] = bt
+        if isinstance(cars, list) and cars:
+            norm_cars = []
+            for c in cars:
+                if not isinstance(c, dict):
+                    problems.append(_problem("carrier_repair_fact_invalid", f"facts[{fi - 1}].carriers", "carriers 项必须是对象"))
+                    continue
+                ce, cb = c.get("event"), c.get("beat")
+                if (
+                    isinstance(ce, bool)
+                    or isinstance(cb, bool)
+                    or not isinstance(ce, int)
+                    or not isinstance(cb, int)
+                    or not (1 <= ce <= len(events))
+                    or not (1 <= cb <= len((events[ce - 1] or {}).get("beats") or []))
+                ):
+                    problems.append(_problem("carrier_repair_fact_invalid", f"facts[{fi - 1}].carriers", "carriers 指向越界"))
+                    continue
+                norm_cars.append({"event": ce, "beat": cb})
+            if norm_cars:
+                if (norm_cars[0]["event"], norm_cars[0]["beat"]) != (ev, bt):
+                    norm_cars.insert(0, {"event": ev, "beat": bt})
+                fact_obj["carriers"] = norm_cars
+
+    if problems:
+        return None, problems
+
+    # 二次守卫：非目标事实原样不变，且所有事实 claim/evidence 零改动
+    old_facts = answer.get("facts") or []
+    for idx0, (old_f, new_f) in enumerate(zip(old_facts, facts)):
+        if (old_f.get("claim"), old_f.get("evidence")) != (new_f.get("claim"), new_f.get("evidence")):
+            return None, [_problem("carrier_repair_claim_modified", f"facts[{idx0}]", "禁止修改事实 claim/evidence")]
+        if (idx0 + 1) not in allowed_facts and old_f != new_f:
+            return None, [_problem("carrier_repair_nontarget_modified", f"facts[{idx0}]", "非目标事实被改动")]
+
+    return new_ans, []
+
+
+__all__ = [
+    "CARRIER_REPAIR_CODES",
+    "CARRIER_REPAIR_SCHEMA",
+    "apply_carrier_repair",
+    "build_carrier_repair_prompt",
+    "classify_carrier_problems",
+]

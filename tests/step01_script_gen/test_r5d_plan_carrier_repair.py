@@ -1,0 +1,248 @@
+"""R5-D: 规划层事实载体局部修订分类、边界保护与重试路由测试."""
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+from step01_script_gen import lightweight_plan as lp
+from step01_script_gen import plan_carrier_repair as pcr
+
+
+def _sample_answer() -> dict:
+    return {
+        "characters": ["主角甲", "配角乙"],
+        "facts": [
+            {
+                "claim": "主角甲询问配角乙是否愿意同行，配角乙明确答应",
+                "evidence": "主角甲问：「你愿不愿同行？」配角乙答：「我愿意。」",
+                "event": 1,
+                "beat": 1,
+                "carrier": "voice",
+            },
+            {
+                "claim": "二人随后推开院门离开",
+                "evidence": "二人推门离去。",
+                "event": 2,
+                "beat": 1,
+                "carrier": "visual",
+            },
+        ],
+        "events": [
+            {
+                "summary": "院中约定同行",
+                "beats": [
+                    {
+                        "visual": "主角甲望向配角乙",
+                        "voice_kind": "dialogue",
+                        "speaker": "主角甲",
+                        "voice_text": "你愿不愿同行？",
+                    },
+                    {
+                        "visual": "配角乙点头",
+                        "voice_kind": "none",
+                        "speaker": "",
+                        "voice_text": "",
+                    },
+                ],
+            },
+            {
+                "summary": "推门离开",
+                "beats": [
+                    {
+                        "visual": "二人推开院门走出",
+                        "voice_kind": "none",
+                        "speaker": "",
+                        "voice_text": "",
+                    }
+                ],
+            },
+        ],
+    }
+
+
+def test_r5d_classify_binding_error_vs_content_missing_vs_unrepresentable():
+    ans = _sample_answer()
+    # 1. 同事件已含引文 -> binding_error
+    diag_bind = pcr.classify_carrier_problems(
+        ans,
+        [{
+            "code": "lightweight_fact_voice_uncovered",
+            "ref": "facts[0].carrier",
+            "reason": "事实 1 遗漏「我愿意。」；同事件 1 第 2 条节拍的有声台词已含该引文，请用 `carriers` 列出",
+        }],
+    )
+    assert diag_bind["eligible"] is True
+    assert diag_bind["kind"] == "binding_error"
+    assert diag_bind["target_events"] == [1]
+
+    # 2. 缺回应句 -> content_missing
+    diag_missing = pcr.classify_carrier_problems(
+        ans,
+        [{
+            "code": "lightweight_fact_voice_uncovered",
+            "ref": "facts[0].carrier",
+            "reason": "事实 1 的原文证据包含多句独立引文，但绑定声音遗漏「我愿意。」；请补写节拍 voice_text",
+        }],
+    )
+    assert diag_missing["eligible"] is True
+    assert diag_missing["kind"] == "content_missing"
+
+    # 3. 混入非载体结构问题 -> structurally_unrepresentable
+    diag_mixed = pcr.classify_carrier_problems(
+        ans,
+        [
+            {"code": "lightweight_fact_voice_uncovered", "ref": "facts[0].carrier", "reason": "缺引文"},
+            {"code": "structure_missing_events", "ref": "events", "reason": "结构错误"},
+        ],
+    )
+    assert diag_mixed["eligible"] is False
+    assert diag_mixed["kind"] == "structurally_unrepresentable"
+
+
+def test_r5d_decide_retry_action_routes_carrier_repair_once():
+    probs = [{"code": "lightweight_fact_voice_uncovered", "ref": "facts[0].carrier", "reason": "缺回应"}]
+    diag = {"eligible": True, "kind": "content_missing", "targets": [{"fact_index": 1}]}
+
+    assert lp._decide_retry_action(probs, None, carrier_diag=diag, carrier_repair_used=False) == lp.ACTION_CARRIER_REPAIR
+    # 已用过一次载体局部修订后必须回退整稿重生成，不得死循环
+    assert lp._decide_retry_action(probs, None, carrier_diag=diag, carrier_repair_used=True) == lp.ACTION_REGENERATE
+
+
+def test_r5d_apply_carrier_repair_fills_missing_reply_and_preserves_nontarget():
+    ans = _sample_answer()
+    novel = "夜色渐沉，主角甲问：「你愿不愿同行？」配角乙坚定道：「我愿意。」二人推门离去。"
+    diag = pcr.classify_carrier_problems(
+        ans,
+        [{"code": "lightweight_fact_voice_uncovered", "ref": "facts[0].carrier", "reason": "遗漏「我愿意。」"}],
+    )
+    payload = {
+        "fact_edits": [
+            {
+                "fact_index": 1,
+                "carrier": "voice",
+                "event": 1,
+                "beat": 1,
+                "carriers": [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}],
+            }
+        ],
+        "beat_voice_edits": [
+            {
+                "event": 1,
+                "beat": 2,
+                "voice_kind": "dialogue",
+                "speaker": "配角乙",
+                "voice_text": "我愿意。",
+            }
+        ],
+        "unfixable": [],
+    }
+    repaired, probs = pcr.apply_carrier_repair(ans, payload, diag, novel_text=novel)
+    assert probs == []
+    assert repaired is not None
+    # 目标事实保留原 claim/evidence，更新 carriers
+    assert repaired["facts"][0]["claim"] == ans["facts"][0]["claim"]
+    assert repaired["facts"][0]["evidence"] == ans["facts"][0]["evidence"]
+    assert repaired["facts"][0]["carriers"] == [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}]
+    # 目标节拍补入回应句
+    assert repaired["events"][0]["beats"][1]["voice_kind"] == "dialogue"
+    assert repaired["events"][0]["beats"][1]["speaker"] == "配角乙"
+    assert repaired["events"][0]["beats"][1]["voice_text"] == "我愿意。"
+    # 非目标事实与非目标事件原样不变
+    assert repaired["facts"][1] == ans["facts"][1]
+    assert repaired["events"][1] == ans["events"][1]
+
+
+def test_r5d_apply_carrier_repair_rejects_scope_violation_and_ungrounded_voice():
+    ans = _sample_answer()
+    novel = "主角甲问：「你愿不愿同行？」配角乙答：「我愿意。」"
+    diag = pcr.classify_carrier_problems(
+        ans,
+        [{"code": "lightweight_fact_voice_uncovered", "ref": "facts[0].carrier", "reason": "遗漏「我愿意。」"}],
+    )
+    # 1. 越界修改非目标事实
+    bad_scope = {
+        "fact_edits": [{"fact_index": 2, "carrier": "visual", "event": 2, "beat": 1, "carriers": []}],
+        "beat_voice_edits": [],
+        "unfixable": [],
+    }
+    repaired, probs = pcr.apply_carrier_repair(ans, bad_scope, diag, novel_text=novel)
+    assert repaired is None
+    assert any(p["code"] == "carrier_repair_scope_violation" for p in probs)
+
+    # 2. 编造不在原文中的台词
+    bad_voice = {
+        "fact_edits": [{"fact_index": 1, "carrier": "voice", "event": 1, "beat": 1, "carriers": [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}]}],
+        "beat_voice_edits": [{"event": 1, "beat": 2, "voice_kind": "dialogue", "speaker": "配角乙", "voice_text": "我们明天去江南喝茶吧"}],
+        "unfixable": [],
+    }
+    repaired2, probs2 = pcr.apply_carrier_repair(ans, bad_voice, diag, novel_text=novel)
+    assert repaired2 is None
+    assert any(p["code"] == "carrier_repair_ungrounded_voice" for p in probs2)
+
+    # 3. dialogue 缺少 speaker
+    bad_speaker = {
+        "fact_edits": [],
+        "beat_voice_edits": [{"event": 1, "beat": 2, "voice_kind": "dialogue", "speaker": "", "voice_text": "我愿意。"}],
+        "unfixable": [],
+    }
+    repaired3, probs3 = pcr.apply_carrier_repair(ans, bad_speaker, diag, novel_text=novel)
+    assert repaired3 is None
+    assert any(p["code"] == "carrier_repair_speaker_missing" for p in probs3)
+
+
+def test_r5d_generate_lightweight_outline_uses_carrier_repair_without_full_regen(monkeypatch):
+    ans = _sample_answer()
+    novel = "主角甲问：「你愿不愿同行？」配角乙答：「我愿意。」二人推门离去。"
+    repair_reply = {
+        "fact_edits": [
+            {
+                "fact_index": 1,
+                "carrier": "voice",
+                "event": 1,
+                "beat": 1,
+                "carriers": [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}],
+            }
+        ],
+        "beat_voice_edits": [
+            {
+                "event": 1,
+                "beat": 2,
+                "voice_kind": "dialogue",
+                "speaker": "配角乙",
+                "voice_text": "我愿意。",
+            }
+        ],
+        "unfixable": [],
+    }
+    responses = [
+        SimpleNamespace(success=True, text=json.dumps(ans, ensure_ascii=False), call_id="c1", error=""),
+        SimpleNamespace(success=True, text=json.dumps(repair_reply, ensure_ascii=False), call_id="c2", error=""),
+    ]
+    calls = []
+
+    class _FakeService:
+        def generate(self, req):
+            calls.append(req)
+            return responses.pop(0)
+
+    def _fake_compile(data, novel_text, **kwargs):
+        b2_text = (data["events"][0]["beats"][1].get("voice_text") or "").strip()
+        if "我愿意" not in b2_text:
+            return None, [{
+                "code": "lightweight_fact_voice_uncovered",
+                "ref": "facts[0].carrier",
+                "reason": "事实 1 的原文证据包含多句独立引文，但绑定声音遗漏「我愿意。」",
+            }], []
+        return {"required_facts": ["f1"], "shot_beats": ["b1", "b2"]}, [], []
+
+    monkeypatch.setattr(lp, "preflight_problems", lambda: "")
+    monkeypatch.setattr(lp, "_compile_plan_answer", _fake_compile)
+    monkeypatch.setattr("step01_script_gen.outline.plan_acceptance_problems", lambda *a, **kw: [])
+    monkeypatch.setattr("step01_script_gen.lightweight_voice_repair.prepare", lambda *a, **kw: None)
+    monkeypatch.setattr("step01_script_gen.prop_state_anchor.outline_prop_anchors", lambda *a, **kw: [])
+
+    res = lp.generate_lightweight_outline_result(novel, service=_FakeService())
+    assert res["executable"] is True
+    assert len(calls) == 2
+    actions = [a["action"] for a in res["revision"]["actions"]]
+    assert actions == [lp.ACTION_INITIAL, lp.ACTION_CARRIER_REPAIR]
