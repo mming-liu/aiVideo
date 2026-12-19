@@ -2315,13 +2315,13 @@ def _publish_committed_bundle(
             _mrt.CHAPTER_DIR, committed_readback, stage="step01",
             expected_chapter=_mrt.NOVEL_CHAPTER,
         )
+        if json.loads((_mrt.CHAPTER_DIR / _HANDOFF_FILE).read_text(encoding="utf-8")) != handoff_obj:
+            raise RuntimeError("章末交接回读与提交内容不符")
         if not best_guard_selected and isinstance(hook_ctx, dict):
             for _bank_key in ("scene_assets_bank", "prop_assets_bank"):
                 _asset_bank = hook_ctx.get(_bank_key)
                 if _asset_bank is not None and hasattr(_asset_bank, "save"):
                     _asset_bank.save()
-        if json.loads((_mrt.CHAPTER_DIR / _HANDOFF_FILE).read_text(encoding="utf-8")) != handoff_obj:
-            raise RuntimeError("章末交接回读与提交内容不符")
     except Exception as exc:
         try:
             restored = txn.rollback(f"发布失败: {exc}")
