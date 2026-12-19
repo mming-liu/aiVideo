@@ -290,28 +290,26 @@ def test_p1c_d8_four_char_fragment_start_and_single_char_negation_blocked():
     assert any(p.get("code") == "carrier_fact_voice_truncated"
                for p in plan_acceptance_problems(plan_d8, novel_d8))
 
-    # 2. 单字否定词删除（「不准许…」->「准许…」）经真实规划入口拒收；无关短前缀（「嗯，…」）放行
-    neg_full = "不准许任何人在仓库门口装卸这批货物。"
-    neg_bad = "准许任何人在仓库门口装卸这批货物。"
+    # 2. 单字否定词删除经真实规划入口拒收且必须命中 carrier_fact_voice_truncated；无关短前缀放行
     filler = [
         f"第{i}夜仓库外风声很紧，巡逻队沿着围墙来回巡视，门栓早已扣紧，谁也没有靠近。"
         for i in range(1, 11)
     ]
-    novel_neg = f"队长厉声道：“{neg_full}”\n林队长说道：“嗯，林队长检查了仓库。”\n" + "\n".join(filler) + "\n"
     base_beats = [
         _beat(f"巡逻{i}", txt, "narration", txt, "")
         for i, txt in enumerate(filler, 1)
     ]
 
-    def _run_neg(voice_txt, claim_txt, ev_txt, kind="dialogue", speaker="队长", src="队长厉声道"):
+    def _run_neg(novel_line, voice_txt, claim_txt, ev_txt, *, speaker, src):
+        novel_case = f"{novel_line}\n" + "\n".join(filler) + "\n"
         ans = {
-            "characters": ["队长", "林队长"],
+            "characters": [speaker],
             "emotional_arc": "严厉",
             "climax": "下令禁装",
             "end_hook": "巡视结束",
             "omittable": [],
             "events": [
-                {"summary": "下令", "beats": [_beat("下令", src, kind, voice_txt, speaker)]},
+                {"summary": "下令", "beats": [_beat("下令", src, "dialogue", voice_txt, speaker)]},
                 {"summary": "巡视", "beats": base_beats[:5]},
                 {"summary": "收尾", "beats": base_beats[5:]},
             ],
@@ -331,38 +329,52 @@ def test_p1c_d8_four_char_fragment_start_and_single_char_negation_blocked():
                     text=json.dumps(ans, ensure_ascii=False),
                 )
 
-        return lw.generate_lightweight_outline_result(novel_neg, service=_Replay())
+        return lw.generate_lightweight_outline_result(novel_case, service=_Replay())
 
-    res_bad = _run_neg(neg_bad, "队长规定不准许在仓库门口装卸货物", neg_full)
-    assert res_bad["executable"] is False
-
-    # 2b. 正文别处出现相同否定字（「不合格」）时，删首字「不」仍必须拦截（不得误放行）
-    neg_dup_full = "不准许任何人在仓库门口装卸这批不合格货物。"
-    neg_dup_bad = "准许任何人在仓库门口装卸这批不合格货物。"
-    res_dup_bad = _run_neg(
-        neg_dup_bad,
-        "队长规定不准许在仓库门口装卸这批不合格货物",
-        neg_dup_full,
-        src="队长厉声道",
-    )
-    assert res_dup_bad["executable"] is False
-
-    # 同类不同内容对照：未准许 -> 准许，且后文另有「未完成」
-    neg_alt_full = "未准许任何船只在夜间靠近这处未完成验收的码头。"
-    neg_alt_bad = "准许任何船只在夜间靠近这处未完成验收的码头。"
-    res_alt_bad = _run_neg(
-        neg_alt_bad,
-        "值守命令未准许船只夜间靠近未完成验收的码头",
-        neg_alt_full,
-        src="值守下令",
-    )
-    assert res_alt_bad["executable"] is False
+    neg_cases = [
+        (
+            "队长",
+            "队长厉声道",
+            "不准许任何人在仓库门口装卸这批货物。",
+            "准许任何人在仓库门口装卸这批货物。",
+            "队长规定不准许在仓库门口装卸货物",
+        ),
+        (
+            "队长",
+            "队长厉声道",
+            "不准许任何人在仓库门口装卸这批不合格货物。",
+            "准许任何人在仓库门口装卸这批不合格货物。",
+            "队长规定不准许在仓库门口装卸这批不合格货物",
+        ),
+        (
+            "值守",
+            "值守下令",
+            "未准许任何船只在夜间靠近这处未完成验收的码头。",
+            "准许任何船只在夜间靠近这处未完成验收的码头。",
+            "值守命令未准许船只夜间靠近未完成验收的码头",
+        ),
+        (
+            "技师",
+            "技师提醒",
+            "不准许使用这台读数不准确的仪器。",
+            "准许使用这台读数不准确的仪器。",
+            "技师强调不准许使用这台读数不准确的仪器",
+        ),
+    ]
+    for spk, src, ev_txt, bad_txt, claim_txt in neg_cases:
+        novel_line = f"{src}：“{ev_txt}”"
+        res_full = _run_neg(novel_line, ev_txt, claim_txt, ev_txt, speaker=spk, src=src)
+        assert res_full["executable"] is True and res_full["acceptance"]["verdict"] == "ok", res_full.get("failure")
+        res_bad = _run_neg(novel_line, bad_txt, claim_txt, ev_txt, speaker=spk, src=src)
+        assert res_bad["executable"] is False
+        codes = {p.get("code") for p in (res_bad.get("failure") or {}).get("problems") or []}
+        assert "carrier_fact_voice_truncated" in codes, codes
 
     res_ok = _run_neg(
+        "林队长说道：“嗯，林队长检查了仓库。”",
         "林队长检查了仓库。",
         "林队长检查了仓库",
         "嗯，林队长检查了仓库。",
-        kind="dialogue",
         speaker="林队长",
         src="林队长说道",
     )

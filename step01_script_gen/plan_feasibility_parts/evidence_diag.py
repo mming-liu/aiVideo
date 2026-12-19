@@ -526,9 +526,7 @@ def _discarded_drops_logical_marker(discarded: str, claim: str,
         if stripped == discarded.rstrip():
             for marker in _VOICE_LOGICAL_MARKERS:
                 if stripped.endswith(marker) and marker in claim:
-                    boundary_phrase = marker + boundary_neighbor[:1]
-                    if boundary_phrase not in retained_joined:
-                        return True
+                    return True
     for marker in _VOICE_LOGICAL_MARKERS:
         if marker not in claim or marker not in discarded:
             continue
