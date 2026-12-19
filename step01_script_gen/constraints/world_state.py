@@ -450,7 +450,8 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
                     if state == "held" and not data["holder"]:
                         add("world_prop_holder_missing", pid, path, "手持状态缺少持有人")
                     if state == "placed" and data["space_id"] not in register:
-                        add("world_prop_space_unknown", pid, path, "放置状态缺少登记的空间实例")
+                        if data["space_id"] or coverage.get("coverage") != "unknown":
+                            add("world_prop_space_unknown", pid, path, "放置状态缺少登记的空间实例")
                     if pid in lost and state != "lost" and not prop_recovery_event(row.get("event")):
                         add("world_lost_prop_reappeared", pid, path, "上一已知状态为遗失，本帧恢复却缺拾回或替换事件")
                         continue
@@ -1242,6 +1243,14 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
             prop_rows = _seq(_at(shot, "frame_prop_states", fid))
             for prow in prop_rows:
                 if not isinstance(prow, dict) or _s(prow.get("state")) != "placed":
+                    continue
+                if _s(prow.get("holder")):
+                    prow["state"] = "held"
+                    changes.append({
+                        "shot_id": sid_shot, "frame_id": fid,
+                        "field": "frame_prop_states.state",
+                        "entity": _s(prow.get("id")), "from": "placed", "to": "held",
+                    })
                     continue
                 cur_sp = _s(prow.get("space_id"))
                 # Only backfill missing/empty space_id; preserve unknown/fabricated IDs for hard rejection.

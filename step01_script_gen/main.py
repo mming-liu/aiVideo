@@ -862,7 +862,7 @@ def main() -> int:
 
         # v7: 场景/道具资产提取（依赖 script 的 shots[].scene/location/prompt，
         # 必须在脚本生成/收敛之后执行；缓存命中路径也调用同一函数）
-        _mps._extract_assets_and_update_script(script)
+        _pending_asset_banks = _mps._extract_assets_and_update_script(script) or {}
         _mrt._timing_mark("asset_extraction")
 
         # 计算时间轴（v5.0 运镜量化参数）
@@ -913,6 +913,8 @@ def main() -> int:
             pre_extracted_outline=pre_extracted_outline,
             character_bank=character_bank,
             scene_objects_bank=scene_objects_bank,
+            scene_assets_bank=_pending_asset_banks.get("scene_assets_bank"),
+            prop_assets_bank=_pending_asset_banks.get("prop_assets_bank"),
             forbidden_lines=_forbidden_lines,
             producer_model=_producer_model,
             repair_model=_repair_model,
@@ -1197,7 +1199,7 @@ def _commit_cached_script(
     if not script.get("chapter_title"):
         script.update(_mrt.get_chapter_meta(_mrt.resolve_novel_file(), _mrt.NOVEL_CHAPTER))
     _mrt._compute_timecodes(script)
-    _mps._extract_assets_and_update_script(script)
+    _pending_asset_banks = _mps._extract_assets_and_update_script(script) or {}
     _mgn._check_fps_consistency(script)
     _cached_forbidden: list = []
     for _cs in script.get("shots") or []:
@@ -1211,6 +1213,8 @@ def _commit_cached_script(
         plan=script.get("chapter_outline") or {},
         hook_ctx={"bank": character_bank,
                   "objects_bank": scene_objects_bank,
+                  "scene_assets_bank": _pending_asset_banks.get("scene_assets_bank"),
+                  "prop_assets_bank": _pending_asset_banks.get("prop_assets_bank"),
                   "forbidden_lines": _cached_forbidden,
                   "producer_model": None},
         audit_model=_mrg._candidate_model_for_audit(),
@@ -1381,6 +1385,8 @@ def _commit_and_finalize_main_output(
     pre_extracted_outline,
     character_bank,
     scene_objects_bank,
+    scene_assets_bank=None,
+    prop_assets_bank=None,
     forbidden_lines,
     producer_model,
     repair_model,
@@ -1400,6 +1406,8 @@ def _commit_and_finalize_main_output(
                   "best_guard_selected": bool(bg_meta.get("selected")),
                   "character_call_ids": _cl.call_ids_for(schema="characters"),
                   "objects_bank": scene_objects_bank,
+                  "scene_assets_bank": scene_assets_bank,
+                  "prop_assets_bank": prop_assets_bank,
                   "forbidden_lines": forbidden_lines,
                   "producer_model": producer_model},
         audit_model=repair_model or producer_model,

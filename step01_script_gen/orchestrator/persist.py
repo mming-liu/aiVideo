@@ -20,15 +20,19 @@ from step01_script_gen.orchestrator import runtime as _mrt
 # 6. 场景/道具资产提取（v7 新增）
 # ============================================================================
 
-def _extract_assets_and_update_script(script: dict) -> None:
-    """从分镜脚本提取场景资产 + 道具资产，注册入库并写回 script.
+def _extract_assets_and_update_script(script: dict) -> dict:
+    """从分镜脚本提取场景资产 + 道具资产，注册入内存候选库并写回 script.
 
     依赖 script 的 shots[].scene/location/prompt（脚本生成/收敛之后才能调用）。
     两个失败点（LLM 提取失败 / 注册失败）都只 WARN 不阻断流水线：
     下游 step02a 资产生成与 step02b r2v 参考在 bank 为空时自动跳过。
+    全局库写盘延迟到 commit 阶段确认 COMMITTED 后执行，BLOCK 时零污染。
 
     Args:
         script: script_result.json dict（原地修改，写入 scene_assets/prop_assets）
+
+    Returns:
+        dict: 包含待提交的 ``scene_assets_bank`` 与 ``prop_assets_bank``（未变更时为 None）
     """
     # -- 场景/道具资产提取（v6.43 08-25 改为并发跑）--
     scene_assets_bank = _mrt.SceneAssetsBank()
@@ -54,15 +58,17 @@ def _extract_assets_and_update_script(script: dict) -> None:
             _scene_assets = _asset_results["scene_assets"]
             for _sa in _scene_assets:
                 scene_assets_bank.register_scene(_sa, _mrt.NOVEL_CHAPTER)
-            scene_assets_bank.save()
-            _mrt._logger.info(f"[INFO] 已提取 {len(_scene_assets)} 个场景资产（已保存到场景资产库）")
+            _mrt._logger.info(
+                f"[INFO] 已提取 {len(_scene_assets)} 个场景资产（已写入运行级内存候选场景资产库，待提交采纳后落盘）"
+            )
 
         if _asset_results.get("props") is not None:
             _prop_assets = _asset_results["props"]
             for _pa in _prop_assets:
                 prop_assets_bank.register_prop(_pa, _mrt.NOVEL_CHAPTER)
-            prop_assets_bank.save()
-            _mrt._logger.info(f"[INFO] 已提取 {len(_prop_assets)} 个道具资产（已保存到道具资产库）")
+            _mrt._logger.info(
+                f"[INFO] 已提取 {len(_prop_assets)} 个道具资产（已写入运行级内存候选道具资产库，待提交采纳后落盘）"
+            )
 
     # 场景/道具资产描述写回 script，供 step02a 资产生成与 step02b r2v 参考引用
     _scene_assets_out = {}
@@ -196,6 +202,10 @@ def _extract_assets_and_update_script(script: dict) -> None:
         _mrt._logger.info(
             f"[INFO] 场景资产 {len(_scene_assets_out)} 个 / 道具资产 {len(_prop_assets_out)} 个 已写入 script_result.json"
         )
+    return {
+        "scene_assets_bank": scene_assets_bank if _scene_assets else None,
+        "prop_assets_bank": prop_assets_bank if _prop_assets else None,
+    }
 
 
 # ============================================================================
