@@ -1262,7 +1262,7 @@ def _budget_block(ctx, *, budget_max: float | None = None) -> str:
     # P1（2026-12-07）：单条**硬门只认秒数**。`max_line_han`（42 字）是策略软建议
     # （提示里仍给），但一镜装不装得下由 `single_sec` 与真实估时判——15s 内说得完
     # 的 45–55 字句子不应被字数误杀（第 2 章 D2 即此类）。
-    over = [r["id"] for r in rows if float(r.get("single_sec") or 0) > cap]
+    over = [r["id"] for r in rows if vr.row_unrepresentable(r)]
     if over:
         out.append("- 单条超 %.0fs（单镜上限）：%s。" % (cap, "、".join(over)))
     out.append("- 只有这一次修订机会；修订后仍不合格即停在计划层，不会再次请求。")
@@ -1330,7 +1330,7 @@ def _over_limits(ctx, *, budget_max: float | None = None) -> str:
     cap = float(_lim["single_shot_sec"])
     over = [
         f"{r['id']}({float(r.get('single_sec') or 0):.1f}s>{cap:g}s:「{str(r.get('text') or '')[:40]}」)"
-        for r in rows if float(r.get("single_sec") or 0) > cap
+        for r in rows if vr.row_unrepresentable(r)
     ]
     if over:
         parts.append("单条超限 %s，请缩短或拆分为多条≤%gs的声音" % ("、".join(over), cap))

@@ -97,6 +97,36 @@ def _check(kind, text, cap):
     return pf.voice_entry_representability(kind, text, cap)
 
 
+def row_unrepresentable(row) -> bool:
+    """单条声音是否**不可表示**：与 evaluate_plan 共用 `representable/playable` 判据.
+
+    `single_sec` 是整条未切分估时；只要存在合法句末切分（playable=True），
+    超过单镜上限也不应送修。仅为旧调用方构造、尚无 playable 字段的行保留秒数兜底。
+    """
+    if "playable" in row:
+        return not bool(row.get("playable"))
+    return float(row.get("single_sec") or 0.0) > single_shot_sec()
+
+
+def _fact_evidence_texts(row) -> list[str]:
+    return [str(e).strip() for e in (row.get("evidence") or []) if str(e).strip()]
+
+
+def _covers_fact_evidence(text: str, row) -> bool:
+    """候选是否逐字覆盖本条声音绑定的**全部**必达事实证据.
+
+    只做原文包含，不做语义近似；没有绑定证据（或只在 claim 里泛述）不算完整覆盖。
+    """
+    evs = _fact_evidence_texts(row)
+    return bool(evs) and all(ev in str(text or "") for ev in evs)
+
+
+def _is_exact_fact_evidence(text: str, row) -> bool:
+    """候选正文是否就是完整证据原句（用于菜单中优先展示最保守的完整事实替代）."""
+    evs = _fact_evidence_texts(row)
+    return bool(evs) and all(str(text or "").strip() == ev for ev in evs)
+
+
 def _han(text):
     return len(_HAN.findall(text))
 
@@ -402,7 +432,8 @@ def _sources(row, novel, characters):
     return out, notes
 
 
-def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, cap, evidence_texts):
+def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, cap, evidence_texts,
+                    require_full_evidence_over=None):
     raw = paragraph[start:end]
     lead = len(raw) - len(raw.lstrip())
     trail = len(raw) - len(raw.rstrip())
@@ -427,9 +458,17 @@ def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, 
     check = _check(row["kind"], text, cap)
     if check["est_sec"] > cap:
         return None
+    if (require_full_evidence_over is not None
+            and check["est_sec"] > float(require_full_evidence_over) + 1e-9
+            and not _covers_fact_evidence(text, row)):
+        # replace-only 的扩展宽限只给完整覆盖必达事实证据的候选；普通候选仍守 11s 上限。
+        return None
+    fact_complete = _covers_fact_evidence(text, row)
     return {"text": text, "line": line_no, "start": start, "end": end, "quote": quote,
             "origin": origin, "anchor": anchor,
             "claim_aligned": any(text in ev for ev in evidence_texts),
+            "fact_complete": fact_complete,
+            "fact_exact": _is_exact_fact_evidence(text, row),
             "han": _han(text), "sec": round(_estimate_duration(text), 2),
             "single_sec": round(float(check["est_sec"]), 2),
             "closed": _closed_at(paragraph, end),
@@ -450,7 +489,7 @@ def _trimmed_end(paragraph, start, end):
     return out
 
 
-def _candidate_records(row, novel, characters=None, cap=None):
+def _candidate_records(row, novel, characters=None, cap=None, *, require_full_evidence_over=None):
     """All legal replacement records for one voice (source identity preserved)."""
     cap = single_shot_sec() if cap is None else cap
     characters = ([row.get("speaker")] if characters is None and row.get("speaker")
@@ -466,7 +505,8 @@ def _candidate_records(row, novel, characters=None, cap=None):
             if key in seen:
                 continue
             cand = _make_candidate(lines[line_no], line_no, s, e, row, quote, origin,
-                                   anchor, cap, evidence_texts)
+                                   anchor, cap, evidence_texts,
+                                   require_full_evidence_over=require_full_evidence_over)
             if cand is not None:
                 seen.add(key)
                 out.append(cand)
@@ -507,8 +547,11 @@ def _dedupe_text(records):
     return out
 
 
-def _option_records(row, novel, cap, characters=None):
-    records, notes = _candidate_records(row, novel, characters, cap)
+def _option_records(row, novel, cap, characters=None, *, require_full_evidence_over=None):
+    records, notes = _candidate_records(
+        row, novel, characters, cap,
+        require_full_evidence_over=require_full_evidence_over,
+    )
     ranked = _rank_records(records)
     return ranked, _dedupe_text(records), notes
 
@@ -537,7 +580,11 @@ def _menu_records(row, ranked, pool, *, trim=False):
         # 证据位优先展示**不以逗号截断**的候选（句末收尾或去尾后的完整片段）；
         # 逗号结尾的窗口仍留在池/排名里，但不占证据展示位。
         aligned = [c for c in pool if c["claim_aligned"] and not _ends_clause(c["text"])]
-        for rec in sorted(aligned, key=lambda c: (not c["closed"], -c["han"], c["line"], c["start"])):
+        # 完整覆盖绑定证据的候选优先；其中逐字等于证据原句的最保守候选排最前，
+        # 避免 (11s,15s] 宽限进来的更长上下文挤掉仅保留必达事实的合法替换。
+        for rec in sorted(aligned, key=lambda c: (
+                0 if c.get("fact_exact") else (1 if c.get("fact_complete") else 2),
+                not c["closed"], -c["han"], c["line"], c["start"])):
             if used >= EVIDENCE_SLOTS:
                 break
             if any(rec["text"] in x["text"] for x in picks if x is not rec):
@@ -605,14 +652,23 @@ def prepare(answer, novel, ids=None, *, budget_max: float | None = None):
     over_time = seconds > ceiling + 0.01
     trim = over_time
     # P1（2026-12-07）：单条硬门只认秒数（42 字是提示里的策略软建议，不是拦截判据）
-    bad = [r for r in rows if r["single_sec"] > single_shot_sec()]
+    bad = [r for r in rows if row_unrepresentable(r)]
     if not trim and not bad:
         return None
     cap = single_shot_sec() if trim else min(REPLACEMENT_SEC, single_shot_sec())
     for r in rows:
         r["editable"] = trim or r in bad
         if r["editable"]:
-            ranked, pool, notes = _option_records(r, novel, cap, characters)
+            # 整章未超总预算、仅个别声音不可表示时：默认仍用 11s 保守替换上限；
+            # 但带必达事实证据的行允许搜索到单镜真实上限，候选侧再严格限定
+            # “超过 11s 必须完整覆盖全部证据”，避免为凑短截断事实。
+            row_cap, evidence_grace = cap, None
+            if not trim and single_shot_sec() > REPLACEMENT_SEC and _fact_evidence_texts(r):
+                row_cap, evidence_grace = single_shot_sec(), REPLACEMENT_SEC
+            ranked, pool, notes = _option_records(
+                r, novel, row_cap, characters,
+                require_full_evidence_over=evidence_grace,
+            )
             r["_ranked"], r["_pool"] = ranked, pool
             r["_candidate_notes"] = notes
             r["_all_options"] = [c["text"] for c in pool]
@@ -669,7 +725,7 @@ def hard_reduction_lines(ctx) -> list:
     single_over = [
         f"{r['id']}({int(r.get('han') or 0)}字/{float(r.get('single_sec') or 0):.2f}s)"
         for r in rows
-        if float(r.get("single_sec") or 0) > cap
+        if row_unrepresentable(r)
     ]
     if single_over:
         hard.append(
@@ -681,7 +737,7 @@ def hard_reduction_lines(ctx) -> list:
 def prompt(ctx):
     reduction = round(ctx["seconds"] - ctx["goal"], 2)
     must = [r["id"] for r in ctx["rows"] if r.get("editable")
-            and r["single_sec"] > single_shot_sec()]
+            and row_unrepresentable(r)]
     hard = hard_reduction_lines(ctx)
     head = ("【本轮硬减量】" + "；".join(hard) + "。\n") if hard else ""
     ceiling = float(ctx.get("ceiling") or ceiling_sec())
@@ -694,7 +750,7 @@ def prompt(ctx):
             + "若某条在 replacements 里确实没有能保住其 claims 的选项，把它写进 unfixable 并说明缺了哪层内容，"
             "其余条目照常修订；unfixable 不能代替可做的修订。"
             f"声音策略参考：{line_limit()} 条、{han_limit()} 个汉字、每条 {max_line_han()} 字"
-            "（这些是软建议，超出不拒收；硬门是单条秒数与总时长）；"
+            "（这些是软建议，超出不拒收；硬门是单条可表示性与总时长）；"
             f"合法总时长硬上限 {ceiling:g} 秒，软目标约 {min(float(target_sec()), ceiling):g} 秒（高于软目标不等于不合法）。"
             f"当前稿正文合计 {ctx['seconds']} 秒，必须净缩短"
             + (f"至少 {reduction} 秒（到 {ctx['goal']} 秒以内）。" if reduction else "，锁定项不动。")
