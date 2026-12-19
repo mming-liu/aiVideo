@@ -258,7 +258,10 @@ def build_carrier_repair_prompt(
         "  1. 只允许修改下方列出的问题 `fact_index` 及其所在事件的节拍声音；严禁触碰其他事实或事件。\n"
         "  2. 严禁修改任何事实的 `claim` 或 `evidence` 原文。\n"
         "  3. `beat_voice_edits` 中的 `voice_text` 必须逐字或忠实源自下方原文，严禁编造台词、换错说话人或反转肯定/否定立场。\n"
-        "  4. 若原文确实无法在不破坏结构的前提下承载，请把对应 `fact_index` 写入 `unfixable`。\n\n"
+        "  4. 若原文确实无法在不破坏结构的前提下承载，请把对应 `fact_index` 写入 `unfixable`。\n"
+        "  5. 严格按以下 JSON 结构返回：`{\"fact_edits\":[{\"fact_index\":1,\"carrier\":\"voice\",\"event\":1,\"beat\":1,\"carriers\":[{\"event\":1,\"beat\":1}]}],"
+        "\"beat_voice_edits\":[{\"event\":1,\"beat\":2,\"voice_kind\":\"dialogue\",\"speaker\":\"角色名\",\"voice_text\":\"原文台词\"}],\"unfixable\":[]}`，"
+        "其中 `carrier` 必须为 `\"voice\"` 或 `\"visual\"`，`voice_kind` 必须为 `\"dialogue\"` 或 `\"narration\"`。\n\n"
         f"# 原文\n{(novel_text or '')[:6000]}\n\n"
         f"# 待修事实\n{json.dumps(target_facts, ensure_ascii=False, separators=(',', ':'))}\n\n"
         f"# 目标事件与节拍\n{json.dumps(target_events, ensure_ascii=False, separators=(',', ':'))}\n\n"
@@ -345,9 +348,16 @@ def apply_carrier_repair(
         if not (1 <= bt <= len(beats)) or not isinstance(beats[bt - 1], dict):
             problems.append(_problem("carrier_repair_beat_missing", f"events[{ev - 1}].beats[{bt}]", "目标节拍不存在"))
             continue
+        beat_obj = beats[bt - 1]
         vkind = _s(be.get("voice_kind"))
         speaker = _s(be.get("speaker"))
         vtext = _s(be.get("voice_text"))
+        if not vkind:
+            existing_vk = _s(beat_obj.get("voice_kind"))
+            if existing_vk in ("dialogue", "narration"):
+                vkind = existing_vk
+            else:
+                vkind = "dialogue" if speaker else "narration"
         if vkind not in ("dialogue", "narration"):
             problems.append(_problem("carrier_repair_voice_invalid", f"E{ev}B{bt}", "voice_kind 只能是 dialogue/narration"))
             continue
@@ -362,7 +372,6 @@ def apply_carrier_repair(
                 _problem("carrier_repair_ungrounded_voice", f"E{ev}B{bt}", f"修订台词未在原文中找到依据：{vtext[:30]}")
             )
             continue
-        beat_obj = beats[bt - 1]
         beat_obj["voice_kind"] = vkind
         beat_obj["voice_text"] = vtext
         if vkind == "dialogue":
@@ -382,6 +391,8 @@ def apply_carrier_repair(
         bt = fe.get("beat")
         car = _s(fe.get("carrier"))
         cars = fe.get("carriers")
+        if not car and isinstance(facts[fi - 1], dict):
+            car = _s(facts[fi - 1].get("carrier"))
         if car not in ("voice", "visual"):
             problems.append(_problem("carrier_repair_fact_invalid", f"facts[{fi - 1}]", "carrier 只能是 voice/visual"))
             continue
