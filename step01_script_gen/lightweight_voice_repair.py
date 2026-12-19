@@ -111,15 +111,31 @@ def row_unrepresentable(row) -> bool:
     return float(row.get("single_sec") or 0.0) > single_shot_sec()
 
 
-def _fact_evidence_texts(row) -> list[str]:
+def _binding_evidence_groups(row) -> tuple[bool, list[list[str]]]:
+    """返回 `(存在 binding 元数据, 每个绑定事实的行级证据组)`.
+
+    binding 存在但其中任一事实的证据组为空/不明确时，整体返回空组列表：调用方必须
+    把它当作“责任未完全确认”，不得把其他事实的证据当作完整证据覆盖。
+    """
     bindings = row.get("fact_bindings")
-    if isinstance(bindings, list) and bindings:
-        out = []
-        for binding in bindings:
-            if isinstance(binding, dict):
-                out.extend(str(e).strip() for e in (binding.get("evidence") or [])
-                           if str(e).strip())
-        return out
+    if not isinstance(bindings, list) or not bindings:
+        return False, []
+    groups: list[list[str]] = []
+    for binding in bindings:
+        if not isinstance(binding, dict):
+            return True, []
+        units = [str(e).strip() for e in (binding.get("evidence") or [])
+                 if str(e).strip()]
+        if not units:
+            return True, []
+        groups.append(units)
+    return True, groups
+
+
+def _fact_evidence_texts(row) -> list[str]:
+    has_bindings, groups = _binding_evidence_groups(row)
+    if has_bindings:
+        return [ev for group in groups for ev in group]
     return [str(e).strip() for e in (row.get("evidence") or []) if str(e).strip()]
 
 
@@ -128,14 +144,24 @@ def _covers_fact_evidence(text: str, row) -> bool:
 
     只做原文包含，不做语义近似；没有绑定证据（或只在 claim 里泛述）不算完整覆盖。
     """
+    haystack = str(text or "")
+    has_bindings, groups = _binding_evidence_groups(row)
+    if has_bindings:
+        return bool(groups) and all(
+            all(ev in haystack for ev in group) for group in groups)
     evs = _fact_evidence_texts(row)
-    return bool(evs) and all(ev in str(text or "") for ev in evs)
+    return bool(evs) and all(ev in haystack for ev in evs)
 
 
 def _is_exact_fact_evidence(text: str, row) -> bool:
     """候选正文是否就是完整证据原句（用于菜单中优先展示最保守的完整事实替代）."""
+    stripped = str(text or "").strip()
+    has_bindings, groups = _binding_evidence_groups(row)
+    if has_bindings:
+        return bool(groups) and all(
+            all(stripped == ev for ev in group) for group in groups)
     evs = _fact_evidence_texts(row)
-    return bool(evs) and all(str(text or "").strip() == ev for ev in evs)
+    return bool(evs) and all(stripped == ev for ev in evs)
 
 
 def _fact_voice_targets(fact: dict) -> list[tuple[int, int]]:
