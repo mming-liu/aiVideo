@@ -1169,6 +1169,28 @@ def repair_linked_spatial_bindings(script: dict) -> list[dict]:
         )
         frame_ids = ("ff", *(f"kf{i}" for i in range(kf_count)), "lf")
 
+        if type(sid_shot) is int:
+            earlier_shot_exists = any(
+                type(key) is int and key < sid_shot for key in shots_by_index
+            )
+            continuity = shot.get("spatial_continuity")
+            if (not earlier_shot_exists and isinstance(continuity, dict)
+                    and continuity.get("mode") == "continuous"):
+                prev_shot = continuity.get("prev_shot")
+                valid_previous = (
+                    type(prev_shot) is int
+                    and prev_shot < sid_shot
+                    and prev_shot in shots_by_index
+                )
+                if prev_shot is None or not valid_previous:
+                    shot.pop("spatial_continuity", None)
+                    changes.append({
+                        "shot_id": sid_shot,
+                        "field": "spatial_continuity",
+                        "action": "drop_impossible_first_shot_continuity",
+                        "from": continuity,
+                    })
+
         def _person_endpoint(name: str, fid_hint: str, *, allow_absent: bool = False) -> str:
             order = [fid_hint, *frame_ids] if fid_hint in frame_ids else list(frame_ids)
             for fid in order:
