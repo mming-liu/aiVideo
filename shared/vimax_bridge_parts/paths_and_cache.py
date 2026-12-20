@@ -374,7 +374,7 @@ async def _maybe_qc_frame(shot: dict, frame_path: str | None, frame_kind: str,
     try:
         from shared.image_qc import (
             build_qc_frame_meta, frame_identity, maybe_qc_sync, qc_provider,
-            qc_state, write_sidecar,
+            qc_state, sidecar_path, write_sidecar,
         )
         # U4：QC 开始前记录图片摘要——写回时再次核对，期间换图则结果记 qc_stale，
         # 绝不给新图写有效 PASS。
@@ -432,6 +432,34 @@ async def _maybe_qc_frame(shot: dict, frame_path: str | None, frame_kind: str,
                 from shared.degrade import note_degraded as _note_degraded
                 _note_degraded("shared/vimax_bridge.py:_maybe_qc_frame", _degrade_exc)
             return settled_status == "qc_rejected"
+        _err_text = str(getattr(result, "error", "") or "").strip().lower()
+        if getattr(result, "not_run", False) or _err_text.startswith("qc_provider=off"):
+            # P0-1：渠道关闭/主动跳过时未真正完成视觉判定，绝不写 qc_passed 凭据。
+            try:
+                if not sidecar_path(Path(frame_path)).is_file():
+                    write_sidecar(
+                        Path(frame_path), result, pre_digest=pre_digest,
+                        frame_meta=frame_meta, status="qc_not_run",
+                    )
+            except Exception as _sidecar_exc:
+                _bridge_log(
+                    f"  [QC] shot_{shot.get('index','?')} {frame_kind} "
+                    f"qc_not_run 凭据写入失败: {_sidecar_exc}"
+                )
+            _bridge_log(
+                f"  [QC] shot_{shot.get('index','?')} {frame_kind} "
+                f"QC 未执行（{getattr(result, 'error', '') or 'not_run'}），不写通过凭据"
+            )
+            try:
+                from shared import request_events
+                request_events.emit(
+                    "qc_not_run", kind="image_qc",
+                    frame={"path": str(frame_path), "sha256": pre_digest or ""},
+                    reason=str(getattr(result, "error", "") or "not_run")[:120],
+                )
+            except Exception:
+                pass
+            return False
         if not result.ok:
             # 调用失败：写结构化 qc_call_failed（含旧结果历史），下次仍会重检。
             try:
@@ -565,6 +593,8 @@ async def _try_qc_repair(image_adapter, shot: dict, frame_path: str, frame_kind:
     _bridge_log(f"  [REPAIR] shot_{idx} 局部修复 ({','.join(plan.get('matched_patterns', []))}) "
                 f"region={plan['bbox_ratio']} area={plan.get('area_pct')}%")
     tmp = Path(frame_path).parent / f"{Path(frame_path).stem}_repair.png"
+    if tmp.resolve() == Path(frame_path).resolve():
+        tmp = Path(frame_path).parent / f"{Path(frame_path).stem}_repair_candidate.png"
     edited = await _proxy__doodle_refine_first_frame(
         image_adapter, frame_path, plan["bbox_ratio"], plan["edit_prompt"], str(tmp), idx)
     if not edited or not _proxy__validate_frame(edited):
@@ -743,13 +773,32 @@ def _del_frame_unless_protected(shot, frame_path, hash_path, label, idx, logger,
         shot.get("_qc_last") if isinstance(shot, dict) else None
     )
     if _qc is not None or attempt is not None:
-        try:
-            archive_rejected_frame(
-                frame_path, shot=shot, frame_kind=frame_kind,
-                attempt=attempt or 1, qc_result=_qc,
-            )
-        except Exception as _arch_exc:
-            logger.verbose(f"  [QC-ARCHIVE] 归档被拒帧失败（不阻断清理）: {_arch_exc}")
+        src = Path(frame_path)
+        if src.is_file():
+            try:
+                archived = archive_rejected_frame(
+                    frame_path, shot=shot, frame_kind=frame_kind,
+                    attempt=attempt or 1, qc_result=_qc,
+                )
+            except Exception as _arch_exc:
+                # P1-6：驳回归档失败时严禁删除原帧文件（保留证据，交人工处理）。
+                logger.verbose(
+                    f"  [QC-ARCHIVE] 归档被拒帧失败，保留原帧不删除: {_arch_exc}")
+                return False
+            archived_img = (archived or {}).get("image_path") if isinstance(archived, dict) else None
+            if not archived_img or not Path(archived_img).is_file():
+                logger.verbose(
+                    "  [QC-ARCHIVE] 归档未产出有效归档文件，保留原帧不删除")
+                return False
+            try:
+                if Path(archived_img).resolve() == src.resolve():
+                    logger.verbose(
+                        "  [QC-ARCHIVE] 归档路径与原帧相同，视为归档失败并保留原帧不删除")
+                    return False
+            except OSError:
+                logger.verbose(
+                    "  [QC-ARCHIVE] 归档路径无法解析，保留原帧不删除")
+                return False
     _del_frame_and_hash(frame_path, hash_path, label, idx, logger)
     return True
 
@@ -1011,6 +1060,11 @@ async def _doodle_refine_first_frame(
         from PIL import Image, ImageDraw
         base = Path(base_image_path)
         annotated = base.parent / f"{base.stem}_doodle.png"
+        out = Path(output_path)
+        # P1-6：修复产物只能写临时/候选路径，不得原地覆盖自身参考图。
+        if out.resolve() in (base.resolve(), annotated.resolve()):
+            out = base.parent / f"{base.stem}_repair_candidate.png"
+        output_path = str(out)
 
         img = Image.open(base_image_path).convert("RGB")
         w, h = img.size
@@ -1069,6 +1123,7 @@ async def _accept_doodle_refinement(refined, target, shot, frame_kind, character
             prompt = shot.get("ff_desc_final") or shot.get("lf_desc_final") or ""
     from shared.image_qc import (
         build_qc_frame_meta,
+        qc_state,
         request_snapshot_path,
         sidecar_path,
         write_frame_request_snapshot,
@@ -1078,54 +1133,83 @@ async def _accept_doodle_refinement(refined, target, shot, frame_kind, character
     import shutil
     target = Path(target)
     candidate = Path(refined)
-    sidecar_path(candidate).unlink(missing_ok=True)
-    probe = dict(shot)
-    probe.pop("_qc_last", None)
-    critical = await _proxy__maybe_qc_frame(
-        probe, str(candidate), frame_kind, characters, empty_scene,
-        prompt=prompt + "；不得保留红框、标注线或编辑标记", kf_index=kf_index,
-        spatial_context=spatial_context)
-    result = probe.get("_qc_last")
-    if critical or not getattr(result, "ok", False) or getattr(result, "error", "") == "skipped":
-        return False
-    if any(getattr(i, "severity", "") == "critical" for i in getattr(result, "issues", [])):
-        return False
-    backup = target.with_name("." + target.name + "." + uuid4().hex + ".bak")
-    sidecar = sidecar_path(target)
-    req_file = request_snapshot_path(target)
-    old_sidecar = sidecar.read_bytes() if sidecar.exists() else None
-    old_req = req_file.read_bytes() if req_file.exists() else None
-    shutil.copy2(target, backup)
+    temp_candidate: Path | None = None
+    if candidate.resolve() == target.resolve():
+        # 调用方把原图当候选传入时，先复制到临时候选再 QC，绝不在 QC 前碰原图。
+        temp_candidate = target.with_name(
+            "." + target.name + "." + uuid4().hex + ".qc_candidate.png")
+        shutil.copy2(target, temp_candidate)
+        candidate = temp_candidate
     try:
-        candidate.replace(target)
-        write_frame_request_snapshot(
-            target,
-            shot=shot,
-            frame_kind=frame_kind,
-            prompt=prompt + "；不得保留红框、标注线或编辑标记",
-            refs=[str(target)],
-            kf_index=kf_index,
-            model_id=_adapter_resolved_model_id(None),
-        )
-        frame_meta = build_qc_frame_meta(
-            shot, frame_kind, characters, kf_index=kf_index, frame_path=target,
-            spatial_context=spatial_context,
-        )
-        write_sidecar(target, result, frame_meta=frame_meta)
-    except Exception:
-        backup.replace(target)
-        if old_sidecar is None:
-            sidecar.unlink(missing_ok=True)
-        else:
-            sidecar.write_bytes(old_sidecar)
-        if old_req is None:
-            req_file.unlink(missing_ok=True)
-        else:
-            req_file.write_bytes(old_req)
-        raise
+        sidecar_path(candidate).unlink(missing_ok=True)
+        probe = dict(shot)
+        probe.pop("_qc_last", None)
+        critical = await _proxy__maybe_qc_frame(
+            probe, str(candidate), frame_kind, characters, empty_scene,
+            prompt=prompt + "；不得保留红框、标注线或编辑标记", kf_index=kf_index,
+            spatial_context=spatial_context)
+        result = probe.get("_qc_last")
+        error_text = str(getattr(result, "error", "") or "").strip().lower()
+        if critical or not getattr(result, "ok", False):
+            return False
+        if getattr(result, "not_run", False) or getattr(result, "needs_review", False):
+            return False
+        if error_text in ("skipped", "qc_provider=off") or error_text.startswith("qc_provider=off"):
+            return False
+        if any(getattr(i, "severity", "") == "critical" for i in getattr(result, "issues", [])):
+            return False
+        # P1-6：修复结果写入正式路径前必须确有 qc_passed 结论：有 sidecar 时
+        # 以 sidecar 结算状态为准；无 sidecar 时仅接受上方已复核的无问题通过结果。
+        if sidecar_path(candidate).is_file():
+            try:
+                candidate_state = qc_state(candidate)
+            except Exception:
+                candidate_state = {}
+            if str((candidate_state or {}).get("status") or "") != "qc_passed":
+                return False
+        backup = target.with_name("." + target.name + "." + uuid4().hex + ".bak")
+        sidecar = sidecar_path(target)
+        req_file = request_snapshot_path(target)
+        old_sidecar = sidecar.read_bytes() if sidecar.exists() else None
+        old_req = req_file.read_bytes() if req_file.exists() else None
+        shutil.copy2(target, backup)
+        try:
+            candidate.replace(target)
+            write_frame_request_snapshot(
+                target,
+                shot=shot,
+                frame_kind=frame_kind,
+                prompt=prompt + "；不得保留红框、标注线或编辑标记",
+                refs=[str(target)],
+                kf_index=kf_index,
+                model_id=_adapter_resolved_model_id(None),
+            )
+            frame_meta = build_qc_frame_meta(
+                shot, frame_kind, characters, kf_index=kf_index, frame_path=target,
+                spatial_context=spatial_context,
+            )
+            write_sidecar(target, result, frame_meta=frame_meta)
+        except Exception:
+            backup.replace(target)
+            if old_sidecar is None:
+                sidecar.unlink(missing_ok=True)
+            else:
+                sidecar.write_bytes(old_sidecar)
+            if old_req is None:
+                req_file.unlink(missing_ok=True)
+            else:
+                req_file.write_bytes(old_req)
+            raise
+        finally:
+            backup.unlink(missing_ok=True)
+        return True
     finally:
-        backup.unlink(missing_ok=True)
-    return True
+        if temp_candidate is not None:
+            for _tmp_path in (temp_candidate, sidecar_path(temp_candidate)):
+                try:
+                    _tmp_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
 
 def _configured_image_provider_model() -> tuple[str, str]:
     try:

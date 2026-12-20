@@ -862,12 +862,94 @@ def _space_asset_candidates(bank, name: str, obj: dict, known: set[str]) -> list
     return matches
 
 
+def resolve_entity_scale_anchor_for_scene_object(
+    shot: dict,
+    name: str,
+    obj: dict | None = None,
+    *,
+    space_id: str = "",
+    role: str = "scale",
+    work_dir: str | Path | None = None,
+) -> str:
+    """P1-4：按实体+规格版本解析场景物体实体级尺度锚（失败/无记录返回空串）."""
+    try:
+        from shared.scale_anchor import (
+            anchor_scene_context,
+            resolve_entity_scale_anchor,
+            scene_object_entity_identity,
+        )
+        ident = scene_object_entity_identity(name, obj or {})
+        if not ident.get("spec_version"):
+            return ""
+        ctx = anchor_scene_context(shot)
+        candidates = [
+            ident.get("entity_id"),
+            str(name or "").strip(),
+            str((obj or {}).get("asset_id") or "").strip(),
+            str(space_id or "").strip(),
+        ]
+        tried: set[str] = set()
+        for entity_id in candidates:
+            eid = str(entity_id or "").strip()
+            if not eid or eid in tried:
+                continue
+            tried.add(eid)
+            resolved = resolve_entity_scale_anchor(
+                eid, ident["spec_version"],
+                category=ident.get("category") or "",
+                scene=ctx["scene"], time_of_day=ctx["time_of_day"],
+                current_shot_index=ctx["shot_index"], role=role,
+                work_dir=work_dir, check_qc=True,
+            )
+            if resolved:
+                return resolved
+        return ""
+    except Exception:
+        return ""
+
+
+def _is_vehicle_scene_object(name: str, obj: dict | None) -> bool:
+    obj = obj if isinstance(obj, dict) else {}
+    try:
+        from shared.scale_anchor import SPACE_KIND_WORDS
+        text = " ".join(str(x or "") for x in (
+            name, obj.get("category"), obj.get("subtype"), obj.get("name")))
+        if any(w and w in text for w in SPACE_KIND_WORDS):
+            return True
+    except Exception:
+        pass
+    return bool(_object_visual_category(str(name or ""), obj))
+
+
+def _is_portrait_canvas() -> bool:
+    """当前生图实际画幅是否竖屏（9:16 / 3:4 / 2:3 等，解析失败按非竖屏保守处理）."""
+    try:
+        from shared.style_prefix import frame_canvas_ratio
+        ratio = str(frame_canvas_ratio() or "").strip()
+        if ":" in ratio:
+            left, right = ratio.split(":", 1)
+            return float(right) > float(left) > 0
+        if "x" in ratio.lower():
+            left, right = ratio.lower().split("x", 1)
+            return float(right) > float(left) > 0
+    except Exception:
+        return False
+    return False
+
+
+_VEHICLE_PORTRAIT_SCALE_CLAUSE = (
+    "竖屏载具比例约束：按真实人体尺度绘制载具，允许载具两端或局部自然裁切出画框，"
+    "禁止为将整艘/整辆载具硬塞入竖画幅而把载具压缩得窄于或小于人物正常坐/站空间"
+)
+
+
 def _bound_space_object_refs(shot: dict, specs: list[dict], frame_id: str | None, *,
                              spatial_context: dict | None = None) -> list[tuple[str, str]]:
-    """按空间绑定取道具资产图：优先同名，否则仅接受明确称呼或形制的唯一精确匹配。
+    """按空间绑定取道具资产图：优先同名，否则仅接受明确称呼或形制的唯一精确匹配.
 
     每个绑定经现有 `resolve_prop` 核对画风判据与选中图可用性。`required` 缺失抛
     `SpatialBindingError` 阻断该帧；`preferred` 缺失登记降级并跳过；`text_only` 不取图。
+    P1-4：优先解析按实体+规格版本隔离的实体级尺度锚，未登记/失效再退回道具图。
     """
     from shared.degrade import note_degraded
     from shared.spatial_contract import SpatialBindingError
@@ -892,11 +974,17 @@ def _bound_space_object_refs(shot: dict, specs: list[dict], frame_id: str | None
         img = None
         problem = None
         obj = objects.get(name)
+        anchor_img = resolve_entity_scale_anchor_for_scene_object(
+            shot, name, obj if isinstance(obj, dict) else {},
+            space_id=str(spec.get("space_id") or ""))
         candidates = _space_asset_candidates(bank=pbank, name=name,
                                              obj=obj if isinstance(obj, dict) else {}, known=known)
         if len(candidates) != 1:
-            problem = (f"空间 {spec['space_id']} 绑定的 {name} 没有唯一的道具库精确匹配"
-                       f"（候选：{candidates}）")
+            if anchor_img:
+                img = anchor_img
+            else:
+                problem = (f"空间 {spec['space_id']} 绑定的 {name} 没有唯一的道具库精确匹配"
+                           f"（候选：{candidates}）")
         else:
             resolved = pbank.resolve_prop(candidates[0])
             if not resolved.get("ok"):
@@ -905,6 +993,8 @@ def _bound_space_object_refs(shot: dict, specs: list[dict], frame_id: str | None
                 img = (resolved.get("images") or {}).get("image")
                 if not img or not Path(img).exists():
                     problem = "选中的参考图不存在或不可读"
+                elif anchor_img:
+                    img = anchor_img
         if problem:
             if spec["reference"] == "required":
                 raise SpatialBindingError(f"帧 {frame_id or '?'} 的必需空间参考缺失：{problem}")
@@ -1669,12 +1759,17 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
             if c:
                 clauses.append(c)
         if not clauses:
-            return text
+            if not (_is_portrait_canvas() and any(
+                    _is_vehicle_scene_object(n, objs.get(n) or {}) for n in bound)):
+                return text
         if _has_large_obj:
             clauses.append(
                 "构图约束：优先保持人-物真实比例，物体首尾自然延伸出 9:16 画框之外，"
                 "服从镜头透视与行进方向，不强行压缩塞全或拧横"
             )
+        if _is_portrait_canvas() and any(
+                _is_vehicle_scene_object(n, objs.get(n) or {}) for n in bound):
+            clauses.append(_VEHICLE_PORTRAIT_SCALE_CLAUSE)
         # 幂等判重必须在括号剥离**之前**：剥离正则会把子句自带的「（1.7米基准）」
         # 一并剥掉，再入时判重失效导致子句重复追加（2026-12-10 m04 实测）。
         if all(c in text for c in clauses):
@@ -1698,16 +1793,21 @@ def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict |
         ]))
         for name, obj in iter_matched_scene_objects(objs, loc, probe):
             clause = _size_clause(name, obj, whole_asset=is_wide)
-            if not clause:
+            portrait_vehicle = _is_portrait_canvas() and _is_vehicle_scene_object(name, obj)
+            if not clause and not portrait_vehicle:
                 continue
+            clauses = [clause] if clause else []
+            if portrait_vehicle:
+                clauses.append(_VEHICLE_PORTRAIT_SCALE_CLAUSE)
             # 幂等判重先于剥离（同 bound 路径）：剥离正则会剥掉子句自带的
             # 「（1.7米基准）」括号，再入判重失效导致重复追加。
-            if clause in text:
+            if all(c in text for c in clauses):
                 return text
             # v6.52：剥离 desc 内嵌的 LLM 尺寸残留，尺寸一律以注入的 scene_objects 为准
             text = re.sub(r"[（(][^（）()]*\d+(?:\.\d+)?米[^（）()]*[）)]", "", text)
-            if clause not in text:
-                return f"{text}。{clause}"
+            addition = "。".join(c for c in clauses if c not in text)
+            if addition:
+                return f"{text}。{addition}"
             return text
     except Exception as exc:  # noqa: BLE001 - 旧文本匹配路径：登记降级，不静默
         from shared.degrade import note_degraded

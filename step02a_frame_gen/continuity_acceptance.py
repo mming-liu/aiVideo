@@ -136,9 +136,11 @@ def _pair(work, pair_id, left, right, checks, contract, evidence, world_issues=(
           *, include_review_prompt=False):
     left_id, left_role = left
     right_id, right_role = right
+    related = list(dict.fromkeys(s for s in (left_id, right_id) if s is not None))
     report = {
         "pair_id": pair_id, "left": {"shot": left_id, "frame": left_role},
         "right": {"shot": right_id, "frame": right_role}, "required_checks": checks,
+        "related_shots": related, "shots": list(related),
         "contract_sha256": _digest({"schema": SCHEMA, "checks": checks, "contract": contract}),
         "status": "not_applicable", "issues": [],
     }
@@ -230,7 +232,8 @@ def build_continuity_acceptance(script, work_dir, *, only_indices=None, evidence
                                 expected, pair_contract, evidence,
                                 include_review_prompt=include_review_prompts))
     for (pid, prev), (sid, shot) in zip(shots, shots[1:]):
-        if not (in_scope(pid) and in_scope(sid)):
+        pid_in, sid_in = in_scope(pid), in_scope(sid)
+        if not pid_in and not sid_in:
             continue
         edge = shot.get("spatial_continuity")
         edge = edge if isinstance(edge, dict) else {}
@@ -250,14 +253,119 @@ def build_continuity_acceptance(script, work_dir, *, only_indices=None, evidence
         if vehicles:
             checks.append("vehicle_geometry_continuity")
             context["vehicle_specs"] = vehicles
-        adjacent.append(_pair(work, f"cut-{pid}-{sid}:lf-ff", (pid, "lf"), (sid, "ff"),
-                              checks, context, evidence, issues,
-                              include_review_prompt=include_review_prompts))
+        row = _pair(work, f"cut-{pid}-{sid}:lf-ff", (pid, "lf"), (sid, "ff"),
+                    checks, context, evidence, issues,
+                    include_review_prompt=include_review_prompts)
+        if not (pid_in and sid_in):
+            # 局部镜头准入：跨出范围的切点不再静默丢弃——只要该关联镜头需要
+            # 硬性跨镜证据（typed/linked 检查或已 reject），就纳入目标范围复核。
+            if not _cut_affects_scope_admission(row, script):
+                continue
+        adjacent.append(row)
     counts = {status: sum(row["status"] == status for row in within + adjacent)
               for status in ("pass", "needs_review", "reject", "not_applicable")}
     status = "BLOCK" if counts["reject"] else "NEEDS_REVIEW" if counts["needs_review"] else "PASS"
     return {"schema": SCHEMA, "status": status, "counts": counts,
             "within_shot": within, "adjacent_cuts": adjacent}
+
+
+def _unknown_scope_checks(script) -> set[str]:
+    from shared.spatial_contract import is_v1
+    unknown = {"continuity_scope"}
+    if not is_v1(script):
+        unknown.add("endpoint_intent")
+    return unknown
+
+
+def _cut_affects_scope_admission(row: dict, script) -> bool:
+    """局部范围外的关联切点是否携带必须复核的硬条件（typed/linked 或 reject）."""
+    status = str(row.get("status") or "").strip().lower()
+    if status == "reject":
+        return True
+    checks = set(row.get("required_checks") or ())
+    return bool(checks - _unknown_scope_checks(script))
+
+
+def pair_related_shots(row: dict) -> list:
+    """连续性问题绑定的关联镜头集合（旧报告按 pair_id / left·right 回退解析）."""
+    if not isinstance(row, dict):
+        return []
+    related = row.get("related_shots")
+    if not isinstance(related, (list, tuple)) or not related:
+        related = row.get("shots")
+    if isinstance(related, (list, tuple)):
+        out = [s for s in related if s is not None]
+        if out:
+            return out
+    shots: list = []
+    for side in ("left", "right"):
+        info = row.get(side) if isinstance(row.get(side), dict) else {}
+        sid = info.get("shot")
+        if sid is not None and sid not in shots:
+            shots.append(sid)
+    if shots:
+        return shots
+    pair_id = str(row.get("pair_id") or "")
+    if pair_id.startswith("shot-"):
+        head = pair_id[5:].split(":", 1)[0]
+        return [head] if head else []
+    if pair_id.startswith("cut-"):
+        head = pair_id[4:].split(":", 1)[0]
+        parts = head.split("-")
+        if len(parts) >= 2:
+            return [parts[0], parts[1]]
+    return []
+
+
+def pair_blocks_admission(row: dict, *, signed_full: bool = False,
+                          is_v1_script: bool = False) -> bool:
+    """单条连续性项是否阻断准入（reject 恒阻断；needs_review 在硬条件/签署全章时阻断）."""
+    if not isinstance(row, dict):
+        return False
+    status = str(row.get("status") or "").strip().lower()
+    if status == "reject":
+        return True
+    if status != "needs_review":
+        return False
+    unknown = {"continuity_scope"}
+    if not is_v1_script:
+        unknown.add("endpoint_intent")
+    raw_checks = row.get("required_checks")
+    strict = bool(set(raw_checks or ()) - unknown) or bool(signed_full)
+    if raw_checks is None:
+        # 结构缺失的连续性项无法证明只需软复核，按硬条件 fail-closed。
+        strict = True
+    return strict
+
+
+def continuity_admission_problems(continuity: dict | None, *, script=None,
+                                  only_indices=None, signed_full: bool | None = None) -> list[str]:
+    """返回连续性报告中阻断准入的条目（按关联镜头集合筛选局部范围）."""
+    if not isinstance(continuity, dict):
+        return []
+    if str(continuity.get("status") or "").strip().upper() == "BLOCK":
+        return ["visual_continuity BLOCK"]
+    from shared.spatial_contract import is_v1 as _is_v1
+    is_v1_script = bool(_is_v1(script)) if isinstance(script, dict) else False
+    if signed_full is None:
+        signed_full = False
+    wanted = set(map(str, only_indices)) if only_indices is not None else None
+    problems: list[str] = []
+    rows = list(continuity.get("within_shot") or []) + list(continuity.get("adjacent_cuts") or [])
+    if str(continuity.get("status") or "").strip().upper() != "PASS" and not rows:
+        problems.append(
+            f"visual_continuity status={continuity.get('status') or 'missing'} has no pair evidence")
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        related = pair_related_shots(row)
+        if wanted is not None and related and not (set(map(str, related)) & wanted):
+            continue
+        if pair_blocks_admission(row, signed_full=bool(signed_full), is_v1_script=is_v1_script):
+            problems.append(f"continuity {row.get('pair_id') or '?'}: {row.get('status')}")
+    if continuity.get("error"):
+        problems.append("continuity evidence unreadable: " + str(continuity.get("error"))[:300])
+    return problems
 
 
 def apply_continuity_gate(payload, script, work_dir, only_indices):
@@ -285,17 +393,42 @@ def apply_continuity_gate(payload, script, work_dir, only_indices):
     )
     from shared.spatial_contract import is_v1
 
-    unknown = {"continuity_scope"}
-    if not is_v1(script):
-        unknown.add("endpoint_intent")
-    blocked = []
+    is_v1_script = bool(is_v1(script))
+    blocked: list[str] = []
+    blocked_shots: dict[str, list[str]] = {}
     for row in report["within_shot"] + report["adjacent_cuts"]:
-        strict = bool(set(row["required_checks"]) - unknown) or signed_full
-        if row["status"] == "reject" or (strict and row["status"] == "needs_review"):
-            blocked.append(f"continuity {row['pair_id']}: {row['status']}")
+        if pair_blocks_admission(row, signed_full=signed_full, is_v1_script=is_v1_script):
+            msg = f"continuity {row['pair_id']}: {row['status']}"
+            blocked.append(msg)
+            for sid in pair_related_shots(row):
+                blocked_shots.setdefault(str(sid), []).append(msg)
     if report.get("error"):
         blocked.append("continuity evidence unreadable: " + report["error"])
     if blocked:
         payload["missing"] = list(payload.get("missing") or []) + blocked
+        issues_by_shot = payload.get("issues_by_shot")
+        if isinstance(issues_by_shot, dict):
+            issues_by_shot = {
+                str(k): (list(v) if isinstance(v, list) else [])
+                for k, v in issues_by_shot.items()
+            }
+            for sid, reasons in blocked_shots.items():
+                bucket = issues_by_shot.setdefault(sid, [])
+                for reason in reasons:
+                    if reason not in bucket:
+                        bucket.append(reason)
+            payload["issues_by_shot"] = issues_by_shot
         payload.update(status="BLOCK", admission_status="BLOCK", admitted=False, blocking=True)
+    else:
+        already_blocked = bool(
+            payload.get("blocking")
+            or payload.get("missing")
+            or payload.get("admitted") is False
+            or str(payload.get("status") or "PASS").strip().upper() not in ("", "PASS")
+            or str(payload.get("admission_status") or "PASS").strip().upper() not in ("", "PASS")
+        )
+        if already_blocked:
+            payload.update(status="BLOCK", admission_status="BLOCK", admitted=False, blocking=True)
+        else:
+            payload.update(status="PASS", admission_status="PASS", admitted=True, blocking=False)
     return payload

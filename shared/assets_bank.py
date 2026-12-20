@@ -40,7 +40,91 @@ from shared.character_bank import (
 _ASSET_REASON_TEXT = {
     "not_found": "场景/道具不存在",
     "asset_missing": "资产图不存在",
+    "asset_corrupt": "资产图文件损坏或格式非法",
+    "asset_digest_mismatch": "资产图摘要与登记不一致",
+    "qc_rejected": "资产图质检未通过",
+    "qc_call_failed": "资产图质检调用失败",
+    "qc_needs_review": "资产图质检待人工复核",
+    "qc_not_run": "资产图未完成视觉质检",
+    "qc_stale": "资产图质检结论已失效",
+    "qc_sidecar_unreadable": "资产图质检记录不可读",
+    "qc_sidecar_invalid": "资产图质检记录结构非法",
+    "qc_status_missing": "资产图质检记录缺少状态",
+    "qc_verdict_inconsistent": "资产图质检结论自相矛盾",
 }
+
+
+def _sha256_path(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+    except OSError:
+        return ""
+    return h.hexdigest()
+
+
+def _prop_image_qc_problem(prop: dict, image_path: str) -> str:
+    """解析端核对道具图存在性/摘要/有效 qc_passed 结论；返回问题码或空串."""
+    p = Path(image_path)
+    if not p.is_file() or p.stat().st_size <= 0:
+        return "asset_missing"
+    recorded_digest = str(
+        prop.get("image_sha256") or prop.get("image_digest") or prop.get("sha256") or ""
+    ).strip()
+    if recorded_digest:
+        actual = _sha256_path(p)
+        if not actual or actual != recorded_digest:
+            return "asset_digest_mismatch"
+    suffix = p.suffix.lower()
+    magic_ok = True
+    if suffix == ".png":
+        try:
+            with open(p, "rb") as fh:
+                magic_ok = fh.read(8) == b"\x89PNG\r\n\x1a\n"
+        except OSError:
+            magic_ok = False
+    elif suffix in (".jpg", ".jpeg"):
+        try:
+            with open(p, "rb") as fh:
+                magic_ok = fh.read(3) == b"\xff\xd8\xff"
+        except OSError:
+            magic_ok = False
+    if not magic_ok:
+        return "asset_corrupt"
+    recorded_status = str(prop.get("image_qc_status") or "").strip()
+    if recorded_status and recorded_status != "qc_passed":
+        return recorded_status
+    sidecar = p.with_name(p.stem + "_hallucination.json")
+    if not sidecar.is_file():
+        # 历史无 QC 记录资产：保持旧兼容；新生成链一律走 _qc_asset_image 写 sidecar。
+        return ""
+    try:
+        import json
+        data = json.loads(sidecar.read_text(encoding="utf-8"))
+    except Exception:
+        return "qc_sidecar_unreadable"
+    if not isinstance(data, dict):
+        return "qc_sidecar_invalid"
+    status = str(data.get("status") or "").strip()
+    if status != "qc_passed":
+        return status or "qc_status_missing"
+    try:
+        from shared.image_qc_parts.contract_and_sidecar import _sidecar_verdict_inconsistent
+        if _sidecar_verdict_inconsistent(data):
+            return "qc_verdict_inconsistent"
+    except Exception:
+        pass
+    try:
+        from shared.image_qc import qc_state as _qc_state
+        state = _qc_state(p)
+        if isinstance(state, dict) and str(state.get("status") or "") != "qc_passed":
+            return str(state.get("reason") or state.get("status") or "qc_stale")
+    except Exception:
+        pass
+    return ""
 
 
 def _reason_text(reason: str) -> str:
@@ -586,6 +670,14 @@ class PropAssetsBank:
             return {**base, "ok": False, "reason": "asset_missing",
                     "message": _reason_text("asset_missing"), "images": {},
                     "rejected": []}
+        image_problem = _prop_image_qc_problem(prop, image)
+        if image_problem:
+            reason_text = (_ASSET_REASON_TEXT.get(image_problem)
+                           or style_reason_text(image_problem)
+                           or f"资产图未通过校验（{image_problem}）")
+            return {**base, "ok": False, "reason": image_problem,
+                    "message": reason_text, "images": {},
+                    "rejected": [{"view": "image", "reason": image_problem}]}
         usable, reason = _image_state(prop, "image", current=current, strict=strict)
         if not usable:
             return {**base, "ok": False, "reason": reason,
@@ -705,5 +797,13 @@ class PropAssetsBank:
             return
         prop["image"] = asset.get("path", "")
         prop["image_desc"] = asset.get("description", "")
+        meta = asset.get("ref_spec_meta")
+        if isinstance(meta, dict):
+            prop["ref_spec_meta"] = meta
+        image_path = str(prop.get("image") or "").strip()
+        if image_path and Path(image_path).is_file():
+            digest = _sha256_path(Path(image_path))
+            if digest:
+                prop["image_sha256"] = digest
         if source == "generated":
             _stamp_generated_image(prop, "image", style=style)

@@ -1379,6 +1379,8 @@ def require_gate(report_path: Path, script: dict, *, stage: str,
             selected_issues = [item for i in wanted for item in issues[i]]
             report["blocking"] = bool(selected_issues)
             report["status"] = "BLOCK" if selected_issues else "PASS"
+            report["admission_status"] = report["status"]
+            report["admitted"] = report["status"] == "PASS"
             report["missing"] = selected_issues
         report["outputs"] = {i: outputs[i] for i in wanted}
         _evidence_key = "ff" if stage == "step02a" else "video"
@@ -1420,7 +1422,9 @@ def require_gate(report_path: Path, script: dict, *, stage: str,
             f"report={report.get('report_type') or 'missing'} expected={required_report_type}"
         )
     if stage == "step02a" and report.get("report_type") == "product_acceptance":
-        _validate_step02a_qc_binding(report, script=script, verify_outputs=verify_outputs)
+        _validate_step02a_qc_binding(
+            report, script=script, verify_outputs=verify_outputs,
+            output_indices=output_indices)
     if verify_outputs:
         _out_errors = verify_report_outputs(report)
         if _out_errors:
@@ -1435,6 +1439,7 @@ def _validate_step02a_qc_binding(
     *,
     script: dict | None = None,
     verify_outputs: bool = False,
+    output_indices: set[int] | None = None,
 ) -> None:
     """Enforce S05/F1 triple-tuple bound QC admission on Step02a acceptance reports."""
     if report.get("schema_version") != "step02a.product_acceptance/2":
@@ -1442,14 +1447,57 @@ def _validate_step02a_qc_binding(
             "step02a quality gate is legacy/unbound (missing schema_version="
             "'step02a.product_acceptance/2'); re-run step02a acceptance."
         )
+    # P0-3：同一报告内 status/admission_status/admitted 必须语义一致。
+    _gate_status = str(report.get("status") or "").strip().upper()
+    _adm_status = str(report.get("admission_status") or "").strip().upper()
+    _admitted = report.get("admitted")
+    if _gate_status == "PASS" and (_adm_status == "BLOCK" or _admitted is False):
+        raise QualityGateError(
+            "step02a status/admission_status/admitted inconsistent: "
+            f"status={_gate_status} admission_status={_adm_status or 'missing'} "
+            f"admitted={_admitted!r}")
+    if _gate_status and _gate_status != "PASS" and (
+            _adm_status == "PASS" or _admitted is True):
+        raise QualityGateError(
+            "step02a status/admission_status/admitted inconsistent: "
+            f"status={_gate_status} admission_status={_adm_status or 'missing'} "
+            f"admitted={_admitted!r}")
     continuity = report.get("visual_continuity")
     if isinstance(continuity, dict):
         if str(continuity.get("status") or "").strip().upper() == "BLOCK":
             raise QualityGateError("step02a visual_continuity BLOCK; resolve the blocked frame pairs")
-        from step02a_frame_gen.continuity_acceptance import SCHEMA as continuity_schema
+        from step02a_frame_gen.continuity_acceptance import (
+            SCHEMA as continuity_schema,
+            continuity_admission_problems,
+        )
 
         if continuity.get("schema") != continuity_schema:
             raise QualityGateError("step02a visual_continuity evidence version changed; re-run pair acceptance")
+        # P0-3：局部 output_indices 准入必须按目标镜头关联集合复核连续性，
+        # 不得把缺失/待复核的硬条件 BLOCK 投影成 PASS。
+        _scope = report.get("scope") or {}
+        _scope_shots = {str(x) for x in (_scope.get("shots") or [])}
+        _all_shots: set[str] = set()
+        if isinstance(script, dict):
+            _all_shots = {
+                str(s.get("index", i)) for i, s in enumerate(script.get("shots") or [], 1)
+                if isinstance(s, dict)
+            }
+        _report_is_full = (
+            bool(_scope_shots) and _scope_shots == _all_shots
+            if (_scope_shots and _all_shots) else output_indices is None
+        )
+        _signed_full = bool(
+            isinstance(script, dict) and script.get("script_revision")
+            and _report_is_full
+        )
+        _continuity_problems = continuity_admission_problems(
+            continuity, script=script, only_indices=output_indices,
+            signed_full=_signed_full)
+        if _continuity_problems:
+            raise QualityGateError(
+                "step02a visual_continuity blocking: "
+                + "; ".join(_continuity_problems[:5]))
     outputs = report.get("outputs") or {}
     scope = report.get("scope") or {}
     if scope.get("partial_frames") is True:
@@ -1458,7 +1506,11 @@ def _validate_step02a_qc_binding(
             "请补齐帧后执行零调用全帧验收（--verify-only）"
             % ((scope.get("requirements") or {}).get("frames"), scope.get("media_policy"),
                scope.get("required_frames")))
-    from shared.video_media_plan import active_media_policy, required_frames as _policy_frames
+    from shared.video_media_plan import (
+        active_media_policy,
+        required_frames as _policy_frames,
+        selected_frame_roles_for_admission as _selected_admission_roles,
+    )
     _policy = str(scope.get("media_policy") or report.get("media_policy") or active_media_policy())
     _policies = scope.get("policies") if isinstance(scope.get("policies"), dict) else {}
     reqs = scope.get("requirements") or {}
@@ -1485,12 +1537,22 @@ def _validate_step02a_qc_binding(
         if not isinstance(qc_states, dict):
             raise QualityGateError(f"step02a shot {shot_id} missing qc_states binding")
         shot_req = reqs.get(str(shot_id), {}) if is_per_shot_req else (reqs if isinstance(reqs, dict) else {})
-        # 覆盖判据 = 策略要求的帧 ∪ 报告声明的帧：报告把需求收窄也不能少验策略要求的帧。
+        # 覆盖判据 = 策略要求的帧 ∪ 报告声明的帧 ∪ 最终被选中的素材帧：
+        # 报告把需求收窄也不能少验策略要求或实际被选中的参考帧（P0-4：reference
+        # 无关键帧时回退首尾帧，尾帧也在最终素材集合内）。
         _declared = set(shot_req.get("frames") or (["ff"] if row.get("ff") else []))
         # 逐镜策略优先（报告可带 scope.policies：混合策略子集）；否则用报告的单一策略。
         _shot_policy = str(_policies.get(str(shot_id)) or _policy)
         _policy_need = set(_policy_frames(_shot_policy)) & {"ff", "lf"}
-        needed_frames = [fk for fk in ("ff", "lf") if fk in (_declared | _policy_need)]
+        _row_kfs = row.get("keyframes") if isinstance(row.get("keyframes"), dict) else {}
+        _selected_roles = set(_selected_admission_roles(
+            _shot_policy,
+            has_ff=bool(row.get("ff")) or "ff" in qc_states,
+            has_lf=bool(row.get("lf")) or "lf" in qc_states,
+            has_keyframes=bool(_row_kfs),
+        )) & {"ff", "lf"}
+        needed_frames = [fk for fk in ("ff", "lf")
+                         if fk in (_declared | _policy_need | _selected_roles)]
         shot_obj = units_by_id.get(str(shot_id))
         for fk in needed_frames:
             if fk not in ("ff", "lf"):

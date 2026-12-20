@@ -290,6 +290,31 @@ def required_frames(policy: str) -> tuple[str, ...]:
     }.get(policy, ("ff", "lf"))
 
 
+def selected_frame_roles_for_admission(policy: str, *, has_ff: bool, has_lf: bool,
+                                       has_keyframes: bool) -> tuple[str, ...]:
+    """下游准入必须复核 QC 的最终被选帧角色（P0-4）.
+
+    `reference` 无关键帧时回退用首尾帧作为参考素材，此时首/尾帧都属于最终
+    被选中的素材，必须逐张复核实时有效 QC（含尾帧），不能因 required_frames
+    为空而跳过。有关键帧时 reference 只选关键帧，首尾帧不参与。
+    """
+    pol = str(policy or "").strip().lower()
+    if pol == "reference":
+        if has_keyframes:
+            return ()
+        roles: list[str] = []
+        if has_ff:
+            roles.append("ff")
+        if has_lf:
+            roles.append("lf")
+        return tuple(roles)
+    if pol == "first_only":
+        return ("ff",) if has_ff else ()
+    if pol in ("first_last", "auto"):
+        return tuple(fk for fk, present in (("ff", has_ff), ("lf", has_lf)) if present)
+    return ()
+
+
 def derive_media_mode(roles) -> str:
     """从**最终素材 role 序列**派生素材模式（不信任调用方自报的标签）.
 

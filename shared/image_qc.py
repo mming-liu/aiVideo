@@ -96,6 +96,7 @@ from shared.image_qc_parts.contract_and_sidecar import (  # noqa: F401
     read_frame_request_snapshot, verify_frame_request_snapshot,
     frame_qc_contract_digest, build_qc_frame_meta, _call_qc_state_compat,
     qc_state, should_run_qc, _emit_qc_event, write_sidecar,
+    parse_nonneg_int_env,
 )
 
 from shared.image_qc_parts.deterministic_probes import (  # noqa: F401
@@ -108,9 +109,11 @@ from shared.image_qc_parts.prompting import (  # noqa: F401
     _PHYSICS_VIOLATION_KEYWORDS, _FALLBACK_KEYWORDS, _VALID_CATEGORIES,
     _truncate, _shot_characters, _active_style_head, build_qc_prompt,
     _map_category, _severity_of, parse_verdict, _result_from_json,
-    _is_prebuilt_qc_prompt, _semantic_qc, _PERSON_TOLERANCE,
-    frame_narrative_desc,
+    _is_prebuilt_qc_prompt, _semantic_qc, frame_narrative_desc,
 )
+
+# P0-6：legacy 容差与 compare_v2 容差共用同一非负整数解析口径（非法/负值不崩溃、归一）。
+_PERSON_TOLERANCE = parse_nonneg_int_env("QC_PERSON_TOLERANCE", 0)
 
 from shared.image_qc_parts.legacy_rules import (  # noqa: F401
     _COLOR_WORDS, _EN_COLOR_MAP, _threat_shadow_not_counted, _expected_persons,
@@ -130,6 +133,7 @@ from shared.image_qc_parts.vlm_client import (  # noqa: F401
     _QC_HTTP_ATTEMPTS_LOCK, _QC_HTTP_ATTEMPTS, reset_qc_http_attempts,
     get_qc_http_attempts, _qc_max_http_attempts, _get_qc_session,
     _mark_qc_session_dirty, _qc_http_retries, _qc_retry_after,
+    qc_http_attempt_budget,
     _opencode_vision_chat, _opencode_vision_chat_multi, _vision_chat,
     _parse_entity_array, _detect_entities, _ark_image_data_url, _ask_yes_no,
 )
@@ -232,7 +236,8 @@ def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
     except TypeError:
         _run_qc = should_run_qc(frame_path)
     if not _run_qc:
-        return QcResult(has_hallucination=False, issues=[], ok=True, raw_result="", error="skipped")
+        return QcResult(has_hallucination=False, issues=[], ok=True, raw_result="",
+                        error="skipped", not_run=True)
 
     # Q05：QC_IMAGE_MODE 路由（放在 should_run_qc 守卫之后：已结算缓存仍零调用跳过）。
     # 未知取值先于 provider 显式失败，不静默回退 legacy；compare_v2 的 provider
@@ -245,22 +250,32 @@ def maybe_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
         _provider = qc_provider()
         if _provider == "off":
             return QcResult(has_hallucination=False, issues=[], ok=True, raw_result="",
-                            error="QC_PROVIDER=off")
+                            error="QC_PROVIDER=off", not_run=True)
         if _provider not in QC_PROVIDERS:
             return QcResult(has_hallucination=False, issues=[], ok=False, raw_result="",
                             error=f"QC_PROVIDER={_provider!r} 不受支持（只支持 opencode / off）")
-        return compare_v2_qc(frame_path, shot, frame_kind, characters, empty_scene,
-                             prompt, kf_index, spatial_context)
+        with qc_http_attempt_budget():
+            return compare_v2_qc(frame_path, shot, frame_kind, characters, empty_scene,
+                                 prompt, kf_index, spatial_context)
 
     provider = qc_provider()
     if provider == "off":
         return QcResult(has_hallucination=False, issues=[], ok=True, raw_result="",
-                        error="QC_PROVIDER=off")
+                        error="QC_PROVIDER=off", not_run=True)
     if provider not in QC_PROVIDERS:
         # 2026-11-21：router / auto / ark 等旧渠道已删除。显式失败，不当成 clean。
         return QcResult(has_hallucination=False, issues=[], ok=False, raw_result="",
                         error=f"QC_PROVIDER={provider!r} 不受支持（只支持 opencode / off）")
 
+    with qc_http_attempt_budget():
+        return _legacy_qc_sync(
+            frame_path, shot, frame_kind, characters, empty_scene, prompt, kf_index)
+
+
+def _legacy_qc_sync(frame_path: str | Path, shot: dict, frame_kind: str,
+                    characters: list | None, empty_scene: bool,
+                    prompt: str | None, kf_index: int | None) -> QcResult:
+    """Explicit `QC_IMAGE_MODE=legacy` three-layer path (行为与基线一致)."""
     try:
         semantic_result = _semantic_qc(frame_path, prompt, shot, frame_kind,
                                        characters, empty_scene, kf_index)

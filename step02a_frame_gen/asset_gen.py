@@ -159,7 +159,126 @@ def _build_asset_qc_shot(
     return shot
 
 
-async def _qc_asset_image(
+def _asset_qc_sidecar_status(asset_path: Path) -> str:
+    sidecar = asset_path.with_name(f"{asset_path.stem}_hallucination.json")
+    if not sidecar.is_file():
+        return ""
+    try:
+        from shared.image_qc import qc_state
+        state = qc_state(asset_path)
+        if isinstance(state, dict):
+            return str(state.get("status") or "")
+    except Exception:
+        return ""
+    return ""
+
+
+def _classify_asset_qc_status(asset_path: Path, result) -> str:
+    """把资产 QC 结果归类为 qc_passed / qc_call_failed / qc_needs_review / qc_not_run."""
+    sidecar_status = _asset_qc_sidecar_status(asset_path)
+    if result is not None:
+        err = str(getattr(result, "error", "") or "").strip().lower()
+        if getattr(result, "not_run", False) or err in ("skipped", "qc_provider=off"):
+            return "qc_not_run"
+        if getattr(result, "needs_review", False):
+            return "qc_needs_review"
+        if not getattr(result, "ok", False):
+            return "qc_call_failed"
+        if getattr(result, "has_hallucination", False) or any(
+            str(getattr(i, "severity", "") or "").strip().lower() == "critical"
+            for i in (getattr(result, "issues", None) or ())
+        ):
+            return "qc_rejected"
+        if sidecar_status and sidecar_status != "qc_passed":
+            return sidecar_status
+        return "qc_passed"
+    if sidecar_status:
+        return sidecar_status
+    return "qc_not_run"
+
+
+def _persist_asset_qc_sidecar(asset_path: Path, result, shot: dict) -> None:
+    """把资产 QC 结果落成 sidecar（调用方未落盘时补齐；已有 sidecar 不覆盖）."""
+    if result is None:
+        return
+    sidecar = Path(asset_path).with_name(f"{Path(asset_path).stem}_hallucination.json")
+    if sidecar.is_file():
+        return
+    try:
+        from shared.image_qc import build_qc_frame_meta, write_sidecar
+        meta = build_qc_frame_meta(
+            shot if isinstance(shot, dict) else {}, "first_frame", [],
+            frame_path=Path(asset_path),
+        )
+        write_sidecar(Path(asset_path), result, frame_meta=meta)
+    except Exception:
+        return
+
+
+def _prop_ref_spec_meta(ident: str, entry: dict | None, image_path: Path | None) -> dict | None:
+    """P1-4：道具资产保存/登记时写入物理规格元数据（无规格向后兼容返回 None）."""
+    try:
+        from shared.asset_physical_spec import project_asset_physical_spec
+        from shared.asset_ref_compat import build_ref_spec_metadata
+        spec = project_asset_physical_spec(
+            ident, prop=entry if isinstance(entry, dict) else {})
+        if spec is None:
+            return None
+        sha = ""
+        if image_path is not None and Path(image_path).is_file():
+            try:
+                from shared.image_qc_parts.contract_and_sidecar import _sha256_file
+                sha = _sha256_file(Path(image_path))
+            except Exception:
+                sha = ""
+        return build_ref_spec_metadata(
+            spec, ref_role="appearance", image_sha256=sha or "")
+    except Exception:
+        return None
+
+
+def _install_passed_prop_candidate(candidate_path: Path, prop_path: Path,
+                                   outcome: dict, ident: str, entry: dict) -> dict:
+    """仅 qc_passed：原子替换正式 prop.png 并写入有效 sidecar，返回登记资产 dict."""
+    candidate_path = Path(candidate_path)
+    prop_path = Path(prop_path)
+    result = outcome.get("result")
+    shot = outcome.get("shot") or {}
+    if candidate_path.resolve() != prop_path.resolve():
+        os.replace(candidate_path, prop_path)
+    candidate_sidecar = candidate_path.with_name(f"{candidate_path.stem}_hallucination.json")
+    target_sidecar = prop_path.with_name(f"{prop_path.stem}_hallucination.json")
+    wrote_target_sidecar = False
+    try:
+        if result is not None:
+            from shared.image_qc import build_qc_frame_meta, write_sidecar
+            meta = build_qc_frame_meta(shot, "first_frame", [], frame_path=prop_path)
+            write_sidecar(prop_path, result, frame_meta=meta, status="qc_passed")
+            wrote_target_sidecar = True
+    except Exception:
+        wrote_target_sidecar = False
+    if not wrote_target_sidecar and candidate_sidecar.is_file():
+        try:
+            os.replace(candidate_sidecar, target_sidecar)
+            wrote_target_sidecar = True
+        except Exception:
+            pass
+    if candidate_sidecar.is_file() and candidate_sidecar.exists():
+        try:
+            candidate_sidecar.unlink(missing_ok=True)
+        except Exception:
+            pass
+    asset = {
+        "path": str(prop_path.resolve()),
+        "description": f"{ident} 道具资产参考图",
+    }
+    ref_meta = _prop_ref_spec_meta(ident, entry, prop_path)
+    if isinstance(ref_meta, dict):
+        asset["ref_spec_meta"] = ref_meta
+    return asset
+
+
+async def _qc_asset_image_outcome(
     asset_path: Path,
     ident: str,
     desc: str,
@@ -169,18 +288,9 @@ async def _qc_asset_image(
     aliases: list[str] | tuple[str, ...] | None = None,
     category: str = "",
     attempt: int = 1,
-) -> bool:
-    """资产图内容质检（B8 修复 08-11 + S7-PRE P1 明确目标主体与驳回归档）.
-
-    复用 shared/vimax_bridge._maybe_qc_frame 的视觉质检（shared/image_qc）：
-    - 场景 wide/near 图（禁止人物）：empty_scene=True → QC 检查空镜出人
-    - 道具 prop 图（白底棚拍）：显式声明 `asset_qc_spec`（目标道具名/别名/规格/期望 0 人），
-      使目标道具本身属于明确允许入画主体，同时严格拦截多余人物、手部/手指、水印/文字
-      与除目标道具外的无关多余道具。
-    质检通过（ok=True 且无 critical）返回 False（不需要重生成）；检出 critical
-    时先将驳回原图与驳回原因归档到 `_qc_rejected/`，再删除目标路径并返回 True
-    触发重试。软失败（router 缺失/超时）返回 False（不阻断，保持既有行为）。
-    """
+) -> dict:
+    """资产图 QC 的结构化结果（status/critical/result/shot/archived）."""
+    shot: dict = {}
     try:
         from shared.vimax_bridge import _maybe_qc_frame
         shot = _build_asset_qc_shot(
@@ -190,19 +300,27 @@ async def _qc_asset_image(
             aliases=aliases,
             category=category,
         )
-        critical = await _maybe_qc_frame(
-            shot, str(asset_path), "first_frame",
-            characters=[], empty_scene=empty_scene,
-            prompt=desc,
-        )
+        try:
+            critical = await _maybe_qc_frame(
+                shot, str(asset_path), "first_frame",
+                characters=[], empty_scene=empty_scene,
+                prompt=desc,
+            )
+        except Exception as e:
+            print(f"[ASSET] {ident} 资产图质检异常（不阻断）: {e}")
+            return {"status": "qc_call_failed", "critical": False,
+                    "result": shot.get("_qc_last"), "shot": shot, "error": str(e)}
+        result = shot.get("_qc_last")
+        _persist_asset_qc_sidecar(asset_path, result, shot)
         if critical:
+            archived_path = None
             if asset_path.is_file():
                 try:
                     archived_path = _archive_rejected_asset(
                         asset_path,
                         ident=ident,
                         attempt=attempt,
-                        qc_last=shot.get("_qc_last"),
+                        qc_last=result,
                         empty_scene=empty_scene,
                     )
                 except Exception as arch_exc:
@@ -230,13 +348,45 @@ async def _qc_asset_image(
                     pass
             else:
                 print(f"[ASSET] {ident} 资产图 QC critical，原路径已不存在，将重生成")
-            return True
-        return False
+            return {"status": "qc_rejected", "critical": True, "result": result,
+                    "shot": shot, "archived": str(archived_path) if archived_path else ""}
+        status = _classify_asset_qc_status(asset_path, result)
+        return {"status": status, "critical": False, "result": result, "shot": shot}
     except AssetArchiveError:
         raise
     except Exception as e:
         print(f"[ASSET] {ident} 资产图质检异常（不阻断）: {e}")
-        return False
+        return {"status": "qc_call_failed", "critical": False,
+                "result": shot.get("_qc_last"), "shot": shot, "error": str(e)}
+
+
+async def _qc_asset_image(
+    asset_path: Path,
+    ident: str,
+    desc: str,
+    empty_scene: bool = False,
+    *,
+    asset_kind: str = "",
+    aliases: list[str] | tuple[str, ...] | None = None,
+    category: str = "",
+    attempt: int = 1,
+) -> bool:
+    """资产图内容质检（B8 修复 08-11 + S7-PRE P1 明确目标主体与驳回归档）.
+
+    复用 shared/vimax_bridge._maybe_qc_frame 的视觉质检（shared/image_qc）：
+    - 场景 wide/near 图（禁止人物）：empty_scene=True → QC 检查空镜出人
+    - 道具 prop 图（白底棚拍）：显式声明 `asset_qc_spec`（目标道具名/别名/规格/期望 0 人），
+      使目标道具本身属于明确允许入画主体，同时严格拦截多余人物、手部/手指、水印/文字
+      与除目标道具外的无关多余道具。
+    质检通过（ok=True 且无 critical）返回 False（不需要重生成）；检出 critical
+    时先将驳回原图与驳回原因归档到 `_qc_rejected/`，再删除目标路径并返回 True
+    触发重试。软失败（router 缺失/超时）返回 False（不阻断，保持既有行为）。
+    """
+    outcome = await _qc_asset_image_outcome(
+        asset_path, ident, desc, empty_scene,
+        asset_kind=asset_kind, aliases=aliases, category=category, attempt=attempt,
+    )
+    return bool(outcome.get("critical"))
 
 
 def _asset_concurrency() -> int:
@@ -750,20 +900,27 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
             prop_dir.mkdir(parents=True, exist_ok=True)
             prop_path = prop_dir / "prop.png"
 
-            # 生成白底资产图（B8 修复：QC critical 时重试最多 2 次）
+            # 生成白底资产图（P0-2：候选图 → 视觉 QC → 仅 qc_passed 才原子替换
+            # 正式 prop.png 并登记；既有有效正式图在 QC 通过前不得被覆盖）
             _attempts = _qc_attempts()
+            formal_exists = prop_path.is_file()
             for _attempt in range(1, 1 + _attempts):
+                # 已有正式图时始终写独立候选路径（QC 通过前不碰正式图）；
+                # 没有正式图时沿用正式路径作为候选，非通过时保留 sidecar 供解析端拦截。
+                candidate_path = (
+                    prop_dir / f"prop_candidate_{_attempt}.png"
+                    if formal_exists else prop_path
+                )
                 logger.info(f"[ASSET] 生成道具 {ident} 白底资产图"
                             f"{f'（重试 {_attempt}/{_attempts}）' if _attempt > 1 else ''} ...")
                 try:
-                    img_out = await gen.generate_prop(prop, save_path=str(prop_path))
-                    if not _save_image(img_out, prop_path):
+                    img_out = await gen.generate_prop(prop, save_path=str(candidate_path))
+                    if not _save_image(img_out, candidate_path):
                         logger.warn(f"[ASSET] 道具 {ident} 资产图生成失败，跳过")
                         return None
-                    # B8 + S7-PRE P1：白底道具图内容质检（明确目标主体与允许范围；
-                    # 严格拦截多余人/手/水印/无关多余物；critical 先归档再删图重试）
-                    _critical = await _qc_asset_image(
-                        prop_path,
+                    # B8 + S7-PRE P1 + P0-2：白底道具图内容质检（明确目标主体与允许范围）
+                    outcome = await _qc_asset_image_outcome(
+                        candidate_path,
                         ident,
                         str(entry.get("appearance") or "")[:300],
                         empty_scene=False,
@@ -772,10 +929,19 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
                         category=str(entry.get("category") or ""),
                         attempt=_attempt,
                     )
-                    if _critical:
+                    status = str(outcome.get("status") or "")
+                    if status == "qc_rejected":
                         continue
-                    return {"path": str(prop_path.resolve()),
-                            "description": f"{ident} 道具资产参考图"}
+                    if status == "qc_passed":
+                        return _install_passed_prop_candidate(
+                            candidate_path, prop_path, outcome, ident, entry)
+                    # qc_call_failed / qc_needs_review / qc_not_run：保留候选待重验/复核，
+                    # 不覆盖既有有效正式图，也不登记为可复用正式资产。
+                    logger.warn(
+                        f"[ASSET] 道具 {ident} 资产图 QC 未通过（{status}）："
+                        f"保留候选 {candidate_path} 供重验/复核，不覆盖正式图、不登记"
+                    )
+                    return None
                 except AssetArchiveError as e:
                     logger.error(
                         f"[ASSET] 道具 {ident} 驳回原图归档失败，已原位保留原图并中止重试与入库登记: {e}"

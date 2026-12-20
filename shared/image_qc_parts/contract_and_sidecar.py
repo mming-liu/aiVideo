@@ -66,6 +66,9 @@ class QcResult:
     parse_retries: int = 0
     finish_reason: str = ""
     truncated: bool = False
+    # P0-1：渠道关闭（QC_PROVIDER=off）/主动跳过（skipped）时 QC 未真正执行，
+    # 这类结果只能写 qc_not_run，绝不得被推导成 qc_passed。
+    not_run: bool = False
 
 
 # ============================================================================
@@ -164,13 +167,73 @@ def current_qc_rule_version() -> str:
     **显式 legacy 输出仍与 bc24b15 基线逐字节一致**（Q04/Q05 硬约束）。
     """
     sem = os.getenv("QC_SEMANTICS_CRITICAL", "0").strip()
-    tol = os.getenv("QC_PERSON_TOLERANCE", "0").strip()
+    tol = str(parse_nonneg_int_env("QC_PERSON_TOLERANCE", 0))
     wc = "1" if facade.QC_WRITE_CRITICAL else "0"
     base = f"c{QC_CONTRACT_VERSION}|p:{facade.QC_PROMPT_VERSION}|sem:{sem}|tol:{tol}|wc:{wc}"
     mode = qc_image_mode()
     if mode == "compare_v2":
-        return f"{base}|review:{COMPARE_QC_PROTOCOL}|mode:{mode}"
+        fp = f"{base}|review:{COMPARE_QC_PROTOCOL}|mode:{mode}"
+        # P0-6：compare_v2 使用独立容差开关；有效容差非 0 时必须进入规则指纹，
+        # 否则改容差不会让旧 qc_passed 失效（静默分叉）。默认/非法值按 0 处理。
+        compare_tol = parse_nonneg_int_env("QC_COMPARE_PERSON_TOLERANCE", 0)
+        if compare_tol:
+            fp += f"|ctol:{compare_tol}"
+        return fp
     return base if mode == "legacy" else f"{base}|mode:{mode}"
+
+
+def parse_nonneg_int_env(name: str, default: int = 0) -> int:
+    """统一解析非负整数环境变量（非法/空值回退 default，负值钳到 0）.
+
+    P0-6：`QC_COMPARE_PERSON_TOLERANCE` 与 `QC_PERSON_TOLERANCE` 共用同一口径，
+    避免一处宽松（异常/负数处理不同）造成静默分叉。
+    """
+    raw = (os.getenv(name, "") or "").strip()
+    if not raw:
+        return int(default)
+    try:
+        value = int(raw)
+    except (TypeError, ValueError):
+        return int(default)
+    return max(0, value)
+
+
+def _is_qc_not_run_result(result) -> bool:
+    """结果是否表示“QC 未真正执行”（渠道关闭/主动跳过），而非视觉判定通过."""
+    if getattr(result, "not_run", False):
+        return True
+    err = str(getattr(result, "error", "") or "").strip().lower()
+    return err == "skipped" or err.startswith("qc_provider=off")
+
+
+def _truthy_flag(value) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        return value.strip().lower() in ("1", "true", "yes", "y")
+    return bool(value) if value is not None else False
+
+
+def _sidecar_verdict_inconsistent(data: dict) -> bool:
+    """qc_passed 侧车不得同时含 hallucination 标记或 critical 问题（P0-6）."""
+    if not isinstance(data, dict):
+        return True
+    if "has_hallucination" in data and "hallucination" in data:
+        if _truthy_flag(data.get("has_hallucination")) != _truthy_flag(data.get("hallucination")):
+            return True
+    for key in ("has_hallucination", "hallucination"):
+        if key in data and _truthy_flag(data.get(key)):
+            return True
+    issues = data.get("issues")
+    if isinstance(issues, list):
+        for issue in issues:
+            if isinstance(issue, dict) and (
+                str(issue.get("severity") or "").strip().lower() == "critical"
+            ):
+                return True
+    return False
 
 
 def _canon_json(value) -> str:
@@ -602,14 +665,19 @@ def _verify_compare_inputs(bound_frame: dict) -> str:
     既有语义不变）。overview：
 
     - 字段缺失/结构非法 → ``compare_inputs_unbound``（无法证明对比证据没变）；
+    - 保留 ``compare_inputs_digest`` 但清单被清空/缺失 → ``compare_inputs_unbound``
+      （P0-6：不允许“有 digest 无清单”被当作缓存命中）；
     - 清单与 ``compare_inputs_digest`` 不符 → ``compare_inputs_tampered``；
     - 任一输入文件缺失 → ``compare_input_missing``；
     - 任一输入字节变化 → ``compare_input_changed``（Q05 审阅 P2 的核心反例：
       上游基准帧不在 effective_refs 时，换掉它必须让旧 qc_passed 失效）。
     """
     items = (bound_frame or {}).get("compare_inputs")
+    stored_digest = str((bound_frame or {}).get("compare_inputs_digest") or "")
     if not isinstance(items, list) or not items:
-        return ""
+        # P0-6：保留 digest 但 compare_inputs 被清空/缺失，不是 legacy 旧格式，
+        # 而是对比证据清单已丢失——必须判 stale，禁止继续命中旧 qc_passed。
+        return "compare_inputs_unbound" if stored_digest else ""
     normalized: list[dict] = []
     for entry in items:
         if not isinstance(entry, dict):
@@ -620,8 +688,9 @@ def _verify_compare_inputs(bound_frame: dict) -> str:
             return "compare_inputs_unbound"
         normalized.append({"role": str(entry.get("role") or ""),
                            "path": path, "sha256": sha})
-    stored_digest = str((bound_frame or {}).get("compare_inputs_digest") or "")
-    if stored_digest and stored_digest != _compare_inputs_digest(normalized):
+    if not stored_digest:
+        return "compare_inputs_unbound"
+    if stored_digest != _compare_inputs_digest(normalized):
         return "compare_inputs_tampered"
     for entry in normalized:
         path = Path(entry["path"])
@@ -667,6 +736,10 @@ def qc_state(
                 "image": image, "data": data}
     verdict_detail = str(data.get("verdict_detail") or "")
     if status == "qc_passed" and verdict_detail == "critical_reject":
+        return {"status": "qc_stale", "reason": "verdict_inconsistent",
+                "image": image, "data": data}
+    # P0-6：qc_passed 不得同时存在 critical 问题或 hallucination 标记。
+    if status == "qc_passed" and _sidecar_verdict_inconsistent(data):
         return {"status": "qc_stale", "reason": "verdict_inconsistent",
                 "image": image, "data": data}
     # Q05 审阅 P2：compare_v2 的对比证据（参考图/上游基准帧）必须仍与磁盘一致。
@@ -807,9 +880,13 @@ def write_sidecar(frame_path: Path, result: QcResult, *,
         final_status = "qc_stale"
         reason = "image_replaced_during_qc"
     if final_status is None:
+        # P0-1：渠道关闭/主动跳过（未真正执行视觉判定）只能写 qc_not_run，
+        # 绝不能把“没检过”推导成 qc_passed。
+        if _is_qc_not_run_result(result):
+            final_status = "qc_not_run"
         # WP2b：needs_review 优先于 ok/has_hallucination 推导——证据不足既不能
         # 写 qc_passed（会放行），也不能写 qc_rejected（后续会走删帧重抽分支）。
-        if getattr(result, "needs_review", False):
+        elif getattr(result, "needs_review", False):
             final_status = QC_NEEDS_REVIEW_STATUS
         elif not result.ok:
             final_status = "qc_call_failed"
@@ -817,6 +894,24 @@ def write_sidecar(frame_path: Path, result: QcResult, *,
             final_status = "qc_rejected"
         else:
             final_status = "qc_passed"
+    # P0-1/P0-6：即使显式传入 qc_passed，也不得与结果本身的未执行/失败/
+    # 待复核/hallucination/critical 证据相矛盾。
+    if final_status == "qc_passed":
+        if _is_qc_not_run_result(result):
+            final_status = "qc_not_run"
+            reason = reason or "qc_not_run"
+        elif not getattr(result, "ok", False):
+            final_status = "qc_call_failed"
+            reason = reason or "qc_not_ok"
+        elif getattr(result, "needs_review", False):
+            final_status = QC_NEEDS_REVIEW_STATUS
+            reason = reason or "needs_review"
+        elif getattr(result, "has_hallucination", False) or any(
+            str(getattr(i, "severity", "") or "").strip().lower() == "critical"
+            for i in (getattr(result, "issues", None) or ())
+        ):
+            final_status = "qc_rejected"
+            reason = reason or "verdict_inconsistent"
 
     previous = facade.read_sidecar(frame_path)
     history: list = []

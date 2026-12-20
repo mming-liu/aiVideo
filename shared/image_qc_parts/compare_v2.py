@@ -54,6 +54,7 @@ from shared.image_qc_parts.contract_and_sidecar import (
     QcIssue,
     QcResult,
     _compare_inputs_digest,
+    parse_nonneg_int_env,
 )
 
 # ── 对比画布参数（纯本地 Pillow，0 费用）────────────────────────────────
@@ -125,6 +126,11 @@ _EVIDENCE_GATED_FIELDS = (
 #: 历史误报，但 compare_v2 的清点是逐人形列举后的确定性结论，不允许"多 1 个人
 #: 也算通过"（S22_ff 就是容差 1 + 未清点分身共同放过的）。
 _COMPARE_PERSON_TOLERANCE_ENV = "QC_COMPARE_PERSON_TOLERANCE"
+
+
+def _compare_person_tolerance() -> int:
+    """compare_v2 人数容差（与 legacy 共用同一环境变量解析口径：非负整数，非法回退 0）."""
+    return parse_nonneg_int_env(_COMPARE_PERSON_TOLERANCE_ENV, 0)
 
 #: WP2b：证据门槛化的「载具比例」硬项只在**证据充分**时判 critical，
 #: 否则（证据不足/置信度低/缺资产容量投影）转 needs_review。
@@ -415,10 +421,170 @@ def _match_capacity_objects(spatial_context: dict | None, kinds: list[str],
     return matched
 
 
+def _add_allowed_prop(ctx: dict, name) -> None:
+    """把结构化来源得到的道具名合并进帧级 allowed_props（去重、保持顺序）."""
+    prop = str(name or "").strip()
+    if prop and prop not in ctx["allowed_props"]:
+        ctx["allowed_props"].append(prop)
+
+
+def _looks_like_ref_path(value: str) -> bool:
+    text = str(value or "").strip()
+    return bool(re.search(r"[\\/]", text) or re.search(r"\.(?:png|jpe?g|webp)$", text, re.I))
+
+
+def _ref_entry_identity(entry, *, explicit_prop_refs: bool = False) -> tuple[str, str, str]:
+    """把结构化参考项归一为 (kind, entity, path)；不猜文本语义."""
+    if isinstance(entry, dict):
+        kind = str(entry.get("kind") or entry.get("ref_role") or entry.get("role")
+                   or entry.get("ref_kind") or "").strip()
+        entity = str(entry.get("entity") or entry.get("name") or entry.get("asset_name")
+                     or entry.get("prop") or entry.get("identifier") or "").strip()
+        path = str(entry.get("path") or entry.get("file")
+                   or entry.get("image_path") or "").strip()
+    else:
+        raw = str(entry or "").strip()
+        if explicit_prop_refs and raw and not _looks_like_ref_path(raw):
+            kind, entity, path = "props", raw, ""
+        else:
+            kind, entity, path = "", "", raw
+    if path and _looks_like_ref_path(path):
+        try:
+            from shared.ref_compose import ref_identity as _ref_identity
+            ident = _ref_identity(path)
+            id_kind = str(ident.get("kind") or "").strip().lower()
+            id_entity = str(ident.get("entity") or "").strip()
+            # 目录约定（props_bank/scenes_bank/characters_bank/帧锚点）是确定性来源；
+            # 只覆盖缺失或泛化的 reference/unknown 标记，不覆盖显式专属 kind。
+            if id_kind in ("props", "scene", "chars", "frame"):
+                if not kind or kind.lower() in ("ref", "reference", "unknown"):
+                    kind = id_kind
+                if not entity:
+                    entity = id_entity
+        except Exception:
+            pass
+    if explicit_prop_refs and not entity and path:
+        # 显式 prop_refs 中的路径：按路径约定取所属资产目录名，不猜测语义。
+        kind = kind or "props"
+        entity = _entity_from_ref_path(path)
+    if kind in ("prop", "props", "prop_ref", "prop_asset", "props_ref") and not entity:
+        entity = _entity_from_ref_path(path)
+        kind = "props"
+    return kind.strip().lower(), entity.strip(), path
+
+
+def _entity_from_ref_path(path: str) -> str:
+    """从结构化参考路径取实体名（父目录优先，单层路径取去扩展名文件名）."""
+    try:
+        parts = [p for p in re.split(r"[\\/]+", str(path or "").strip()) if p]
+    except Exception:
+        return ""
+    if len(parts) >= 2:
+        return parts[-2]
+    if parts:
+        return re.sub(r"\.(?:png|jpe?g|webp)$", "", parts[-1], flags=re.I)
+    return ""
+
+
+def _merge_structured_ref_props(ctx: dict, entries, *, explicit_prop_refs: bool = False) -> None:
+    """合并结构化参考列表里的道具资产名（排除场景背景图/人物/帧锚点）."""
+    for entry in entries or ():
+        if isinstance(entry, (list, tuple)):
+            _merge_structured_ref_props(ctx, entry, explicit_prop_refs=explicit_prop_refs)
+            continue
+        kind, entity, path = _ref_entry_identity(entry, explicit_prop_refs=explicit_prop_refs)
+        if ("scene" in kind or "background" in kind
+                or "/scenes_bank/" in path.replace("\\", "/")):
+            continue
+        if ("char" in kind or "portrait" in kind or "frame" in kind
+                or "anchor" in kind):
+            continue
+        if (not kind or kind in ("unknown", "ref", "reference")) and not explicit_prop_refs:
+            continue
+        if not entity and explicit_prop_refs and isinstance(entry, str):
+            entity = entry.strip()
+        if entity:
+            _add_allowed_prop(ctx, entity)
+
+
+def _frame_bound_prop_names(unit: dict, frame_kind: str, kf_index: int | None,
+                            short: str, fid: str, world_props: dict,
+                            prop_names_map: dict, spatial_context: dict | None) -> list[str]:
+    """从帧结构事实推导本帧非手持必现道具名（frame_prop_states / frame_assets / 空间绑定）."""
+    names: list[str] = []
+    book = unit.get("frame_prop_states")
+    rows = book.get(short) if isinstance(book, dict) else None
+    if short == "kfs":
+        rows = rows[kf_index] if (isinstance(rows, list) and isinstance(kf_index, int)
+                                  and 0 <= kf_index < len(rows)) else None
+    for row in rows if isinstance(rows, list) else []:
+        if not isinstance(row, dict) or not row.get("id"):
+            continue
+        if str(row.get("state") or "").strip().lower() in ("lost", "absent"):
+            continue
+        pid = str(row["id"]).strip()
+        wrow = world_props.get(pid) if isinstance(world_props.get(pid), dict) else {}
+        resolved = (
+            str(row.get("name") or "").strip()
+            or str(wrow.get("reference_name") or "").strip()
+            or str(wrow.get("projected_placed_name") or "").strip()
+            or str(prop_names_map.get(pid) or "").strip()
+            or pid
+        )
+        if resolved:
+            names.append(resolved)
+    try:
+        declared = unit.get("frame_assets")
+        if isinstance(declared, dict):
+            bucket = declared.get(short)
+            if short == "kfs":
+                raw_kfs = declared.get("kfs")
+                bucket = (raw_kfs[kf_index]
+                          if isinstance(raw_kfs, list) and isinstance(kf_index, int)
+                          and 0 <= kf_index < len(raw_kfs) else None)
+            for pid in (bucket if isinstance(bucket, list) else []):
+                pid_text = str(pid or "").strip()
+                if not pid_text:
+                    continue
+                mapped = str(prop_names_map.get(pid_text) or "").strip()
+                wrow = world_props.get(pid_text) if isinstance(
+                    world_props.get(pid_text), dict) else {}
+                label = mapped or str(
+                    wrow.get("reference_name") or wrow.get("projected_placed_name") or ""
+                ).strip()
+                if label:
+                    names.append(label)
+        from shared.frame_world_projection import visible_placed_world_props
+        names.extend(visible_placed_world_props(unit, fid, world_props) or ())
+    except Exception:
+        pass
+    # 显式绑定的空间/帧资产（载具、器械、家具等）：只取结构化 scene_object 名。
+    if isinstance(spatial_context, dict) and isinstance(unit, dict):
+        try:
+            from shared.vimax_bridge_parts.contract_and_refs import _current_asset_specs
+            specs, _authoritative = _current_asset_specs(unit, spatial_context, fid)
+            objects = spatial_context.get("scene_objects") if isinstance(
+                spatial_context.get("scene_objects"), dict) else {}
+            for spec in specs or ():
+                if not isinstance(spec, dict):
+                    continue
+                name = str(spec.get("scene_object") or "").strip()
+                if name:
+                    names.append(name)
+                    obj = objects.get(name) if isinstance(objects.get(name), dict) else {}
+                    for alias in (obj.get("consistent_terms") or ()):
+                        if str(alias or "").strip():
+                            names.append(str(alias).strip())
+        except Exception:
+            pass
+    return names
+
+
 def frame_review_context(shot: dict | None, frame_kind: str,
                          characters: list | None = None,
                          kf_index: int | None = None,
-                         spatial_context: dict | None = None) -> dict:
+                         spatial_context: dict | None = None,
+                         reference_entries: list | None = None) -> dict:
     """本帧「承载面 / 允许道具 / 载具容量」事实（供 prompt 与解析共用；纯本地零费用）.
 
     复用已有投影，不新造事实源：
@@ -519,6 +685,23 @@ def frame_review_context(shot: dict | None, frame_kind: str,
         if isinstance(spatial_context, dict) and isinstance(spatial_context.get("prop_names"), dict)
         else {}
     )
+    # 非手持必现帧道具白名单：显式结构化参考（ref_paths/prop_refs/描述）
+    # 只合并道具资产名，排除空景背景/人物/帧锚点；全部由结构化上下文推导。
+    if reference_entries:
+        _merge_structured_ref_props(ctx, reference_entries)
+    for src in (unit, spatial_context if isinstance(spatial_context, dict) else {}):
+        if not isinstance(src, dict):
+            continue
+        for key in ("prop_refs", "ref_paths", "frame_refs", "frame_references",
+                    "effective_refs", "references"):
+            entries = src.get(key)
+            if isinstance(entries, (list, tuple)):
+                _merge_structured_ref_props(
+                    ctx, entries, explicit_prop_refs=(key == "prop_refs"))
+    for prop_name in _frame_bound_prop_names(
+            unit, frame_kind, kf_index, short, fid, world_props,
+            prop_names_map, spatial_context):
+        _add_allowed_prop(ctx, prop_name)
     book = unit.get("frame_prop_states")
     rows = book.get(short) if isinstance(book, dict) else None
     if short == "kfs":
@@ -902,6 +1085,9 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
         "「1.5 倍肩宽」只是经验提示，**不是硬线**，不得仅因此判 fail；斜视透视、遮挡、"
         "主体局部出画不能作为 fail 的依据；合法单人舟按自身容量。仍能观察足够结构且符合资产才 pass，否则 needs_review。"
         "比较资产声明的可见结构（如船舱、船舷、车厢），明显变形同样需给出证据；不得要求被正常裁切的部分出现。"
+        "可观测几何红线：若人物盘腿双膝、躯干或站立双脚明显探出载具边缘/船舷外侧，"
+        "或单人坐姿宽度已撑满/超过载具横向内宽，应判定为载具缩水穿帮（verdict=fail），"
+        "不得因未见全船就模糊放行。"
         "pass 和 fail 都给出 evidence（visible_span 可见横向结构、person_volume 同深度人物体量或已校验基准对应尺度、"
         "reference 具体参照、reference_type 为 clean_scale 或 target_same_plane；用 clean_scale 时填 reference_index），"
         "资产有明确结构时，pass 还写 structure_observation（可见的结构如何与声明相符），并提供 confidence。",
@@ -1167,6 +1353,16 @@ def _parse_review_item(field: str, item) -> dict:
         if verdict not in ("pass", "fail", "needs_review"):
             raise ValueError(
                 f"compare_v2 检查项 {field}.verdict 须为 pass/fail/needs_review")
+        if "pass" in item:
+            passed = item.get("pass")
+            if not isinstance(passed, bool):
+                raise ValueError(f"compare_v2 检查项 {field}.pass 须为布尔")
+            if passed and verdict != "pass":
+                raise ValueError(
+                    f"compare_v2 检查项 {field} 的 verdict={verdict!r} 与 pass={passed} 冲突")
+            if not passed and verdict == "pass":
+                raise ValueError(
+                    f"compare_v2 检查项 {field} 的 verdict={verdict!r} 与 pass={passed} 冲突")
     elif "pass" in item:
         passed = item.get("pass")
         if not isinstance(passed, bool):
@@ -1663,10 +1859,7 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
 
     # 人数断言由代码确定性比对（不信任模型对「人数不符」的自我判定）。
     if expected_count is not None:
-        try:
-            tolerance = int(os.getenv(_COMPARE_PERSON_TOLERANCE_ENV, "0").strip() or "0")
-        except (TypeError, ValueError):
-            tolerance = 0
+        tolerance = _compare_person_tolerance()
         if abs(int(seen) - int(expected_count)) > max(0, tolerance):
             issues.append(QcIssue(
                 category="extra_person",
@@ -2278,6 +2471,13 @@ def _call_compare_vlm(
     return text, {"content": text, "finish_reason": "", "truncated": False}
 
 
+def _attach_compare_context(result: QcResult, compare_inputs: list[dict]) -> QcResult:
+    result.compare_inputs = compare_inputs or None
+    result.compare_inputs_digest = (
+        _compare_inputs_digest(compare_inputs) if compare_inputs else "")
+    return result
+
+
 def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
                   characters: list | None = None, empty_scene: bool = False,
                   prompt: str | None = None, kf_index: int | None = None,
@@ -2291,6 +2491,9 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
     expected: int | None = None
     compare_inputs: list[dict] = []
     review_context: dict = {}
+    raw_responses: list[str] = []
+    last_finish_reason = ""
+    last_truncated = False
     try:
         reference_lines = _frame_reference_lines(
             shot, frame_kind, characters, kf_index, spatial_context)
@@ -2304,8 +2507,15 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
                 "实际生成提示词（节选）：" + generation_prompt[:800])
         # WP2b：本帧承载面/允许道具/载具容量事实（prompt 与解析共用同一投影，
         # 解析层据此决定「证据充分才 hard、缺投影转 needs_review」）。
+        snapshot = None
+        try:
+            snapshot = facade.read_frame_request_snapshot(frame_path)
+        except Exception:
+            snapshot = None
+        effective_refs = (snapshot or {}).get("effective_refs") if isinstance(snapshot, dict) else None
         review_context = frame_review_context(
-            shot, frame_kind, characters, kf_index, spatial_context)
+            shot, frame_kind, characters, kf_index, spatial_context,
+            reference_entries=effective_refs if isinstance(effective_refs, list) else None)
         review_context["verify_scale_reference"] = True
         review_context["verify_visual_evidence"] = True
         # H6：按核查目标选图、双重去重，并与写入 sidecar 的 compare_inputs 严格 1-to-1 统一
@@ -2334,79 +2544,112 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
             reference_lines, expected_count=expected, review_lines=review_lines)
         max_parse_retries = _compare_parse_retries()
         max_tokens = facade._compare_v2_max_tokens()
-        raw_responses: list[str] = []
         raw = ""
-        last_finish_reason = ""
-        last_truncated = False
         result: QcResult | None = None
-        for attempt in range(max_parse_retries + 1):
-            prompt_to_send = vlm_prompt
-            if attempt > 0:
-                if last_truncated:
-                    prompt_to_send = (
-                        vlm_prompt
-                        + "\n\n【输出截断纠错重试】你上一次回复因达到输出长度上限（finish_reason=length）被截断，"
-                        "导致 JSON 未闭合。请保持全部必填字段完整，并将每项 reason 精简至 25 字以内；"
-                        "不要输出任何说明、寒暄或 Markdown 代码围栏，严格只输出一个完整闭合的 JSON 对象。"
-                    )
-                else:
-                    prompt_to_send = (
-                        vlm_prompt
-                        + "\n\n【格式纠错重试】你上一次回复不是完整合法的协议 JSON 对象（缺失顶层必填字段或包含非 JSON 文本）。"
-                        "请不要输出任何说明、寒暄或 Markdown 代码围栏，严格只输出一个完整合法的 JSON 对象，"
-                        "必须包含 person_count_target、person_count_breakdown 及全部检查项。"
-                    )
-            raw, call_meta = _call_compare_vlm(
-                sheet_path,
-                prompt_to_send,
-                max_side=SHEET_MAX_SIDE,
-                max_tokens=max_tokens,
-            )
-            last_finish_reason = str(call_meta.get("finish_reason") or "").strip().lower()
-            last_truncated = bool(call_meta.get("truncated", False) or last_finish_reason == "length")
-            raw_responses.append(str(raw or ""))
-            result = parse_compare_v2_verdict(
-                raw, expected_count=expected, review_context=review_context)
-            extracted = _extract_json_object(raw)
-            incomplete_protocol = _is_incomplete_compare_protocol(extracted)
-            should_retry = (not result.ok) and (
-                last_truncated or extracted is None or incomplete_protocol
-            )
-            if not should_retry:
-                break
-            if attempt < max_parse_retries:
-                retry_reason = (
-                    "output_truncated" if last_truncated
-                    else ("non_json_or_truncated" if extracted is None else "incomplete_protocol")
-                )
+        from shared.image_qc_parts.vlm_client import qc_http_attempt_budget
+        with qc_http_attempt_budget():
+            for attempt in range(max_parse_retries + 1):
+                prompt_to_send = vlm_prompt
+                if attempt > 0:
+                    if last_truncated:
+                        prompt_to_send = (
+                            vlm_prompt
+                            + "\n\n【输出截断纠错重试】你上一次回复因达到输出长度上限（finish_reason=length）被截断，"
+                            "导致 JSON 未闭合。请保持全部必填字段完整，并将每项 reason 精简至 25 字以内；"
+                            "不要输出任何说明、寒暄或 Markdown 代码围栏，严格只输出一个完整闭合的 JSON 对象。"
+                        )
+                    else:
+                        prompt_to_send = (
+                            vlm_prompt
+                            + "\n\n【格式纠错重试】你上一次回复不是完整合法的协议 JSON 对象（缺失顶层必填字段或包含非 JSON 文本）。"
+                            "请不要输出任何说明、寒暄或 Markdown 代码围栏，严格只输出一个完整合法的 JSON 对象，"
+                            "必须包含 person_count_target、person_count_breakdown 及全部检查项。"
+                        )
                 try:
-                    from shared import request_events as _req_ev
-                    _req_ev.emit(
-                        "qc_parse_retry",
-                        kind="image_qc",
-                        attempt=attempt + 1,
-                        max_retries=max_parse_retries,
-                        reason=retry_reason,
-                        finish_reason=last_finish_reason or None,
-                        frame_path=str(frame_path),
-                        raw_preview=str(raw or "")[:200],
+                    raw, call_meta = _call_compare_vlm(
+                        sheet_path,
+                        prompt_to_send,
+                        max_side=SHEET_MAX_SIDE,
+                        max_tokens=max_tokens,
                     )
-                except Exception:
-                    pass
-                print(
-                    f"[QC][WARN] compare_v2 响应异常({retry_reason}，"
-                    f"第 {attempt + 1}/{max_parse_retries + 1} 次)，"
-                    f"将进行有限解析重试（保留完整原始响应留痕）: {frame_path}"
+                except Exception as call_exc:
+                    # P0-5：截断重试期间的传输/超时异常不得丢失首轮已取得的原始响应。
+                    failed = QcResult(
+                        has_hallucination=False, issues=[], ok=False,
+                        raw_result=(raw_responses[-1] if raw_responses else ""),
+                        error=f"compare_v2 重试调用异常: {call_exc}",
+                    )
+                    if raw_responses:
+                        failed.raw_responses = list(raw_responses)
+                        failed.parse_retries = max(1, attempt)
+                        prior = "上一轮输出被截断（finish_reason=length）；" if last_truncated else ""
+                        failed.error = (
+                            f"{failed.error}（{prior}已保留前序原始响应 "
+                            f"{len(raw_responses)} 条）"
+                        )
+                    failed.finish_reason = last_finish_reason
+                    failed.truncated = last_truncated
+                    return _attach_compare_context(failed, compare_inputs)
+                last_finish_reason = str(call_meta.get("finish_reason") or "").strip().lower()
+                last_truncated = bool(call_meta.get("truncated", False) or last_finish_reason == "length")
+                raw_responses.append(str(raw or ""))
+                result = parse_compare_v2_verdict(
+                    raw, expected_count=expected, review_context=review_context)
+                extracted = _extract_json_object(raw)
+                incomplete_protocol = _is_incomplete_compare_protocol(extracted)
+                # P0-5：finish_reason=length 时即便前段 JSON 能被解析，也必须走
+                # 截断重试；重试耗尽后绝不保留 ok=True 的“通过”结论。
+                should_retry = (not result.ok or last_truncated) and (
+                    last_truncated or extracted is None or incomplete_protocol
                 )
+                if not should_retry:
+                    break
+                if attempt < max_parse_retries:
+                    retry_reason = (
+                        "output_truncated" if last_truncated
+                        else ("non_json_or_truncated" if extracted is None else "incomplete_protocol")
+                    )
+                    try:
+                        from shared import request_events as _req_ev
+                        _req_ev.emit(
+                            "qc_parse_retry",
+                            kind="image_qc",
+                            attempt=attempt + 1,
+                            max_retries=max_parse_retries,
+                            reason=retry_reason,
+                            finish_reason=last_finish_reason or None,
+                            frame_path=str(frame_path),
+                            raw_preview=str(raw or "")[:200],
+                        )
+                    except Exception:
+                        pass
+                    print(
+                        f"[QC][WARN] compare_v2 响应异常({retry_reason}，"
+                        f"第 {attempt + 1}/{max_parse_retries + 1} 次)，"
+                        f"将进行有限解析重试（保留完整原始响应留痕）: {frame_path}"
+                    )
         assert result is not None
         result.finish_reason = last_finish_reason
         result.truncated = last_truncated
+        if (last_truncated and result.ok and not result.has_hallucination
+                and not getattr(result, "needs_review", False)):
+            # P0-5：截断后前段 JSON 勉强解析出“全 pass”也不得判 qc_passed，
+            # 降级为 qc_call_failed（ok=False）。
+            result = QcResult(
+                has_hallucination=False, issues=list(result.issues), ok=False,
+                raw_result=str(result.raw_result or raw or ""),
+                error="compare_v2 输出被截断 finish_reason=length，"
+                      "即使前段 JSON 可解析也不得判 qc_passed",
+                person_count=getattr(result, "person_count", None),
+            )
+            result.finish_reason = last_finish_reason
+            result.truncated = True
         if len(raw_responses) > 1 or not result.ok or last_truncated:
             result.raw_responses = list(raw_responses)
             result.parse_retries = len(raw_responses) - 1
             if not result.ok:
                 suffixes: list[str] = []
-                if last_truncated:
+                if last_truncated and "finish_reason=length" not in str(result.error or ""):
                     suffixes.append("输出被截断 finish_reason=length")
                 if len(raw_responses) > 1:
                     suffixes.append(f"已重试 {len(raw_responses) - 1} 次仍失败，原始响应已留痕")
@@ -2415,17 +2658,17 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
     except Exception as exc:  # 调用/图片处理失败：软失败，不冒充通过
         failed = QcResult(has_hallucination=False, issues=[], ok=False, raw_result="",
                           error=f"compare_v2 QC 调用失败: {exc}")
-        failed.compare_inputs = compare_inputs or None
-        failed.compare_inputs_digest = (
-            _compare_inputs_digest(compare_inputs) if compare_inputs else "")
-        return failed
+        if raw_responses:
+            failed.raw_result = raw_responses[-1]
+            failed.raw_responses = list(raw_responses)
+            failed.parse_retries = max(1, len(raw_responses) - 1)
+            failed.finish_reason = last_finish_reason
+            failed.truncated = last_truncated
+        return _attach_compare_context(failed, compare_inputs)
     finally:
         if sheet_path is not None:
             try:
                 Path(sheet_path).unlink(missing_ok=True)
             except Exception:
                 pass
-    result.compare_inputs = compare_inputs or None
-    result.compare_inputs_digest = (
-        _compare_inputs_digest(compare_inputs) if compare_inputs else "")
-    return result
+    return _attach_compare_context(result, compare_inputs)

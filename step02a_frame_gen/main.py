@@ -188,6 +188,27 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
         _all_units = ([hook] if isinstance(hook, dict) else []) + [
             s for s in (script.get("shots") or []) if isinstance(s, dict)]
         _anchor_plan = register_existing_anchors(_all_units)
+        # P1-4：已有干净母帧同步登记实体级尺度锚（按实体+规格版本隔离）。
+        _units_by_index: dict[int, dict] = {}
+        for _i, _u in enumerate(_all_units, 1):
+            if not isinstance(_u, dict):
+                continue
+            try:
+                _units_by_index[int(_u.get("index", _i))] = _u
+            except (TypeError, ValueError):
+                continue
+        for _key, _rec in (_anchor_plan.get("groups") or {}).items():
+            if not isinstance(_rec, dict):
+                continue
+            try:
+                _unit = _units_by_index.get(int(_rec.get("shot", -1)))
+            except (TypeError, ValueError):
+                _unit = None
+            if _unit is not None:
+                _register_entity_anchors_for_anchor(
+                    _unit, str(_rec.get("anchor_path") or ""),
+                    str(_rec.get("frame_kind") or "first_frame"),
+                    spatial_context)
         _summary = anchor_summary()
         logger.info(
             f"[ANCHOR] scale_anchor 组数={_summary.get('group_count', 0)} "
@@ -238,6 +259,9 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
                     _register = register_generated_anchor(shot, frame_kind="first_frame")
                     if _register:
                         logger.info(f"[ANCHOR] shot{idx_ok} 首帧登记为本组比例母帧")
+                        _anchor_path = str(work_dir / "shots" / str(idx_ok) / "first_frame.png")
+                        _register_entity_anchors_for_anchor(
+                            shot, _anchor_path, "first_frame", spatial_context)
                 except Exception as _reg_exc:              # noqa: BLE001
                     logger.warn(f"[ANCHOR] shot{idx_ok} 母帧登记失败: {_reg_exc}")
 
@@ -324,6 +348,62 @@ def _default_frames(frames, all_frames: bool):
     if _keyframes_unused_by_video():
         return {"ff", "lf"}
     return frames
+
+
+def _register_entity_anchors_for_anchor(
+    unit: dict,
+    anchor_path: str,
+    frame_kind: str,
+    spatial_context: dict | None,
+    *,
+    role: str = "scale",
+) -> list[str]:
+    """P1-4：把干净合格母帧按实体+规格版本登记为实体级尺度锚（失败降级为空）."""
+    try:
+        from shared.scale_anchor import (
+            anchor_scene_context,
+            register_entity_scale_anchor,
+            scene_object_entity_identity,
+        )
+        from shared.vimax_bridge_parts.contract_and_refs import _current_asset_specs
+    except Exception:
+        return []
+    if not anchor_path or not Path(anchor_path).is_file() or not isinstance(unit, dict):
+        return []
+    fid = {"first_frame": "ff", "last_frame": "lf"}.get(frame_kind)
+    if frame_kind == "keyframe":
+        fid = "kf0"
+    try:
+        specs, _authoritative = _current_asset_specs(unit, spatial_context, fid)
+    except Exception:
+        return []
+    objects = (spatial_context or {}).get("scene_objects") or {}
+    if not isinstance(objects, dict):
+        objects = {}
+    ctx = anchor_scene_context(unit)
+    registered: list[str] = []
+    for spec in specs or ():
+        if not isinstance(spec, dict):
+            continue
+        name = str(spec.get("scene_object") or "").strip()
+        if not name:
+            continue
+        obj = objects.get(name) if isinstance(objects.get(name), dict) else {}
+        ident = scene_object_entity_identity(name, obj)
+        if not ident.get("entity_id") or not ident.get("spec_version"):
+            continue
+        try:
+            if register_entity_scale_anchor(
+                ident["entity_id"], ident["spec_version"], anchor_path,
+                category=ident.get("category") or "",
+                scene=ctx["scene"], time_of_day=ctx["time_of_day"],
+                shot_index=ctx["shot_index"], frame_kind=frame_kind,
+                role=role,
+            ) and str(ident["entity_id"]) not in registered:
+                registered.append(str(ident["entity_id"]))
+        except Exception:
+            continue
+    return registered
 
 
 def _scoped_asset_identifiers(script: dict, units: list[dict]) -> dict:

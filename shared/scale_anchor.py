@@ -316,6 +316,64 @@ def record_is_valid(record: dict, *, work_dir: str | Path | None = None,
     return (not reasons), reasons
 
 
+def scene_object_entity_identity(name: str, obj: dict | None = None) -> dict:
+    """场景物体实体身份 + 规格版本（登记端/解析端共用同一推导，避免键漂移）."""
+    obj = obj if isinstance(obj, dict) else {}
+    try:
+        from shared.asset_physical_spec import project_asset_physical_spec
+        spec = project_asset_physical_spec(str(name or "").strip(), obj=obj)
+        entity_id = str(
+            obj.get("asset_id")
+            or spec.identity.instance_id
+            or spec.identity.asset_id
+            or spec.identity.canonical_name
+            or name or ""
+        ).strip()
+        return {
+            "entity_id": entity_id,
+            "spec_version": str(spec.spec_version or "").strip(),
+            "category": str(spec.intrinsic.category or "").strip(),
+        }
+    except Exception:
+        return {"entity_id": str(name or "").strip(), "spec_version": "", "category": ""}
+
+
+def prop_entity_identity(identifier: str, entry: dict | None = None) -> dict:
+    """道具实体身份 + 规格版本（登记端/解析端共用）."""
+    entry = entry if isinstance(entry, dict) else {}
+    try:
+        from shared.asset_physical_spec import project_asset_physical_spec
+        spec = project_asset_physical_spec(str(identifier or "").strip(), prop=entry)
+        entity_id = str(
+            entry.get("asset_id")
+            or spec.identity.instance_id
+            or spec.identity.asset_id
+            or spec.identity.canonical_name
+            or identifier or ""
+        ).strip()
+        return {
+            "entity_id": entity_id,
+            "spec_version": str(spec.spec_version or "").strip(),
+            "category": str(spec.intrinsic.category or "").strip(),
+        }
+    except Exception:
+        return {"entity_id": str(identifier or "").strip(), "spec_version": "", "category": ""}
+
+
+def anchor_scene_context(shot: dict | None) -> dict:
+    """从镜头结构化字段取实体锚场景/时段/镜头号（登记端与解析端共用）."""
+    shot = shot if isinstance(shot, dict) else {}
+    try:
+        shot_index = int(shot.get("index", -1))
+    except (TypeError, ValueError):
+        shot_index = -1
+    return {
+        "scene": str(shot.get("scene") or shot.get("location") or "").strip(),
+        "time_of_day": str(shot.get("time_of_day") or "").strip(),
+        "shot_index": shot_index,
+    }
+
+
 def anchor_ref_for_shot(shot: dict, *, work_dir: str | Path | None = None,
                         characters: list | None = None) -> str:
     """本镜可用的 scale_anchor 图片路径；无/不合格返回 ""（调用方退回干净外观参考）."""
@@ -364,6 +422,31 @@ def anchor_ref_for_frame(shot: dict, frame_kind: str, *,
         # if the concrete frame does not show all of that group's vehicles.
         if not frame_kinds or not group_kinds or frame_kinds != group_kinds:
             return ""
+        # P1-4：优先按实体+规格版本隔离的实体锚（登记端仅从干净合格帧写入）。
+        ctx = anchor_scene_context(shot)
+        for spec in specs:
+            name = str(spec.get("scene_object") or "").strip()
+            if not name:
+                continue
+            ident = scene_object_entity_identity(name, objects.get(name) or {})
+            if not ident.get("spec_version"):
+                continue
+            entity_anchor = ""
+            for eid in dict.fromkeys(str(x or "").strip() for x in (
+                    ident["entity_id"], name, spec.get("space_id"))):
+                if not eid:
+                    continue
+                entity_anchor = resolve_entity_scale_anchor(
+                    eid, ident["spec_version"],
+                    category=ident.get("category") or "",
+                    scene=ctx["scene"], time_of_day=ctx["time_of_day"],
+                    current_shot_index=ctx["shot_index"], role="scale",
+                    work_dir=work_dir,
+                )
+                if entity_anchor:
+                    break
+            if entity_anchor:
+                return entity_anchor
     anchor = anchor_ref_for_shot(shot, work_dir=work_dir, characters=characters)
     return anchor if anchor and is_frame_usable(Path(anchor)) else ""
 
@@ -380,6 +463,19 @@ def describe_if_anchor(path: str | Path,
             continue
         ok, _ = record_is_valid(record, work_dir=work_dir, check_qc=False)
         return ANCHOR_REF_LABEL if ok else ""
+    for record in (registry.get("entity_anchors") or {}).values():
+        if not isinstance(record, dict) or str(record.get("anchor_path") or "") != key:
+            continue
+        frame = Path(key)
+        if not is_frame_usable(frame):
+            return ""
+        recorded = str(record.get("sha256") or "")
+        current = _sha256(frame)
+        if not recorded or not current or recorded != current:
+            return ""
+        if not _qc_passed(frame):
+            return ""
+        return ANCHOR_REF_LABEL
     return ""
 
 

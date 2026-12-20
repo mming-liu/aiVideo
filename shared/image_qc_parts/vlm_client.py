@@ -10,11 +10,13 @@ _ark_image_data_url 等被测试桩化的符号在本模块内一律经 `facade`
 from __future__ import annotations
 
 import base64
+import contextlib
 import inspect
 import io
 import json
 import os
 import re
+import threading
 import time
 from pathlib import Path
 
@@ -66,9 +68,59 @@ _GROUNDING_PROMPT = (
 #: 次数由 `QC_VISION_HTTP_RETRIES` 控制（默认 2 次重试 = 最多 3 次尝试）。
 _QC_HTTP_RETRY_STATUS = frozenset({429, 502, 503, 504})
 _QC_HTTP_RETRY_BACKOFF = (2.0, 5.0)
-_QC_SESSION_LOCK = __import__("threading").Lock()
-_QC_HTTP_ATTEMPTS_LOCK = __import__("threading").Lock()
+_QC_SESSION_LOCK = threading.Lock()
+_QC_HTTP_ATTEMPTS_LOCK = threading.Lock()
 _QC_HTTP_ATTEMPTS = 0
+#: P1-7：单次逻辑视觉 QC 的总 HTTP 尝试上限（含内层 HTTP 重试与外层解析重试），
+#: 防止两层重试相乘把单次 QC 放大到 6～18 次；可用环境变量覆盖。
+_QC_TOTAL_HTTP_ATTEMPTS_ENV = "QC_VISION_TOTAL_HTTP_ATTEMPTS"
+_QC_TOTAL_HTTP_ATTEMPTS_DEFAULT = 4
+_QC_BUDGET_LOCAL = threading.local()
+
+
+def _qc_total_http_attempts_limit() -> int:
+    raw = (os.getenv(_QC_TOTAL_HTTP_ATTEMPTS_ENV, "") or "").strip()
+    if raw:
+        try:
+            value = int(raw)
+            if value > 0:
+                return value
+        except (TypeError, ValueError):
+            pass
+    return _QC_TOTAL_HTTP_ATTEMPTS_DEFAULT
+
+
+@contextlib.contextmanager
+def qc_http_attempt_budget(limit: int | None = None):
+    """单次视觉 QC 的总 HTTP 尝试预算（嵌套调用共享外层预算，不重复重置）."""
+    state = getattr(_QC_BUDGET_LOCAL, "state", None)
+    if state is None:
+        state = {
+            "depth": 0,
+            "limit": int(limit) if isinstance(limit, int) and limit > 0
+                     else _qc_total_http_attempts_limit(),
+            "remaining": 0,
+        }
+        state["remaining"] = state["limit"]
+        _QC_BUDGET_LOCAL.state = state
+    state["depth"] += 1
+    try:
+        yield state
+    finally:
+        state["depth"] -= 1
+        if state["depth"] <= 0:
+            _QC_BUDGET_LOCAL.state = None
+
+
+def _consume_qc_http_budget() -> None:
+    state = getattr(_QC_BUDGET_LOCAL, "state", None)
+    if state is None:
+        return
+    if state["remaining"] <= 0:
+        raise RuntimeError(
+            f"单次视觉 QC 达到总 HTTP 尝试上限（{state['limit']}），发送前阻断"
+        )
+    state["remaining"] -= 1
 
 
 def reset_qc_http_attempts() -> None:
@@ -248,106 +300,111 @@ def _opencode_vision_chat_multi(
     # 2026-11-28 O3：一次视觉 QC = 一次逻辑调用；底层尝试在每次发送前单独记账。
     from shared import outbound_guard as _outbound_guard
     _outbound_guard.begin_phase("vision_qc")
-    for attempt in range(retries + 1):
-        global _QC_HTTP_ATTEMPTS
-        with _QC_HTTP_ATTEMPTS_LOCK:
-            cap = _qc_max_http_attempts()
-            if cap > 0 and _QC_HTTP_ATTEMPTS >= cap:
-                raise RuntimeError(
-                    f"opencode 视觉质检达到 HTTP 发送上限（{_QC_HTTP_ATTEMPTS}/{cap}），发送前阻断"
+    with qc_http_attempt_budget():
+        for attempt in range(retries + 1):
+            global _QC_HTTP_ATTEMPTS
+            with _QC_HTTP_ATTEMPTS_LOCK:
+                cap = _qc_max_http_attempts()
+                if cap > 0 and _QC_HTTP_ATTEMPTS >= cap:
+                    raise RuntimeError(
+                        f"opencode 视觉质检达到 HTTP 发送上限（{_QC_HTTP_ATTEMPTS}/{cap}），发送前阻断"
+                    )
+            # P1-7：外层解析重试与内层 HTTP 重试共享同一总预算；预算耗尽在发送前阻断。
+            _consume_qc_http_budget()
+            with _QC_HTTP_ATTEMPTS_LOCK:
+                _QC_HTTP_ATTEMPTS += 1
+                seq_attempt = _QC_HTTP_ATTEMPTS
+            # 统一出站账本（未安装守卫时零行为变化）；触顶抛 SendBlocked。
+            _outbound_guard.charge_attempt("vision_qc")
+            try:
+                from shared import request_events as _req_ev
+                _req_ev.emit(
+                    "qc_http_attempt",
+                    kind="image_qc",
+                    attempt=attempt + 1,
+                    vision_http_seq=seq_attempt,
+                    model=QC_OPENCODE_MODEL,
+                    frame_path=str(frame_path),
                 )
-            _QC_HTTP_ATTEMPTS += 1
-            seq_attempt = _QC_HTTP_ATTEMPTS
-        # 统一出站账本（未安装守卫时零行为变化）；触顶抛 SendBlocked。
-        _outbound_guard.charge_attempt("vision_qc")
-        try:
-            from shared import request_events as _req_ev
-            _req_ev.emit(
-                "qc_http_attempt",
-                kind="image_qc",
-                attempt=attempt + 1,
-                vision_http_seq=seq_attempt,
-                model=QC_OPENCODE_MODEL,
-                frame_path=str(frame_path),
-            )
-        except Exception:
-            pass
-        headers = {
-            "Authorization": f"Bearer {key}",
-            "Content-Type": "application/json",
-            "x-opencode-session": _QC_SESSION_ID,
-        }
-        if attempt > 0:
-            headers["Connection"] = "close"
-        session = facade._get_qc_session()
-        resp = None
-        try:
-            resp = session.post(
-                f"{base}/chat/completions",
-                headers=headers,
-                json={
-                    "model": QC_OPENCODE_MODEL,
-                    "messages": [{"role": "user", "content": content}],
-                    "temperature": 0,
-                    "max_tokens": effective_max_tokens,
-                    "reasoning_effort": "none",
-                },
-                timeout=QC_OPENCODE_TIMEOUT_SEC,
-            )
-            if resp.status_code == 200:
-                data = resp.json()
-                choice0 = (data.get("choices") or [{}])[0]
-                if not isinstance(choice0, dict):
-                    choice0 = {}
-                inner = (choice0.get("message") or {}).get("content", "")
-                finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
-                if not inner:
-                    raise RuntimeError("opencode 返回空内容")
-                truncated = finish_reason == "length"
-                if truncated:
+            except Exception:
+                pass
+            headers = {
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "x-opencode-session": _QC_SESSION_ID,
+            }
+            if attempt > 0:
+                headers["Connection"] = "close"
+            session = facade._get_qc_session()
+            resp = None
+            try:
+                resp = session.post(
+                    f"{base}/chat/completions",
+                    headers=headers,
+                    json={
+                        "model": QC_OPENCODE_MODEL,
+                        "messages": [{"role": "user", "content": content}],
+                        "temperature": 0,
+                        "max_tokens": effective_max_tokens,
+                        "reasoning_effort": "none",
+                    },
+                    timeout=QC_OPENCODE_TIMEOUT_SEC,
+                )
+                if resp.status_code == 200:
+                    data = resp.json()
+                    choice0 = (data.get("choices") or [{}])[0]
+                    if not isinstance(choice0, dict):
+                        choice0 = {}
+                    inner = (choice0.get("message") or {}).get("content", "")
+                    finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
+                    if not inner:
+                        raise RuntimeError("opencode 返回空内容")
+                    truncated = finish_reason == "length"
+                    if truncated:
+                        try:
+                            from shared import request_events as _req_ev
+                            _req_ev.emit(
+                                "qc_output_truncated",
+                                kind="image_qc",
+                                attempt=attempt + 1,
+                                vision_http_seq=seq_attempt,
+                                model=QC_OPENCODE_MODEL,
+                                finish_reason=finish_reason,
+                                max_tokens=effective_max_tokens,
+                                content_len=len(inner),
+                                frame_path=str(frame_path),
+                            )
+                        except Exception:
+                            pass
+                    if return_meta:
+                        return {
+                            "content": inner,
+                            "finish_reason": finish_reason,
+                            "truncated": truncated,
+                            "max_tokens": effective_max_tokens,
+                        }
+                    return inner
+                last_err = f"opencode {resp.status_code}: {resp.text[:200]}"
+                if resp.status_code not in _QC_HTTP_RETRY_STATUS or attempt >= retries:
+                    raise RuntimeError(last_err)
+                delay = _qc_retry_after(resp)
+            except (requests.exceptions.SSLError,
+                    requests.exceptions.ConnectionError,
+                    requests.exceptions.ReadTimeout) as exc:
+                _mark_qc_session_dirty()
+                last_err = f"opencode 传输异常: {exc}"
+                if attempt >= retries:
+                    raise RuntimeError(last_err) from exc
+                delay = None
+            finally:
+                if resp is not None:
                     try:
-                        from shared import request_events as _req_ev
-                        _req_ev.emit(
-                            "qc_output_truncated",
-                            kind="image_qc",
-                            attempt=attempt + 1,
-                            vision_http_seq=seq_attempt,
-                            model=QC_OPENCODE_MODEL,
-                            finish_reason=finish_reason,
-                            max_tokens=effective_max_tokens,
-                            content_len=len(inner),
-                            frame_path=str(frame_path),
-                        )
+                        resp.close()
                     except Exception:
                         pass
-                if return_meta:
-                    return {
-                        "content": inner,
-                        "finish_reason": finish_reason,
-                        "truncated": truncated,
-                        "max_tokens": effective_max_tokens,
-                    }
-                return inner
-            last_err = f"opencode {resp.status_code}: {resp.text[:200]}"
-            if resp.status_code not in _QC_HTTP_RETRY_STATUS or attempt >= retries:
-                raise RuntimeError(last_err)
-            delay = _qc_retry_after(resp)
-        except (requests.exceptions.SSLError,
-                requests.exceptions.ConnectionError) as exc:
-            _mark_qc_session_dirty()
-            last_err = f"opencode 传输异常: {exc}"
-            if attempt >= retries:
-                raise RuntimeError(last_err) from exc
-            delay = None
-        finally:
-            if resp is not None:
-                try:
-                    resp.close()
-                except Exception:
-                    pass
-        if delay is None:
-            delay = _QC_HTTP_RETRY_BACKOFF[min(attempt, len(_QC_HTTP_RETRY_BACKOFF) - 1)]
-        time.sleep(delay)
+            if delay is None:
+                delay = _QC_HTTP_RETRY_BACKOFF[min(attempt, len(_QC_HTTP_RETRY_BACKOFF) - 1)]
+            time.sleep(delay)
     raise RuntimeError(last_err)
 
 
