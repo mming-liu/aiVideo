@@ -638,12 +638,18 @@ def _portrait_anchor_problem() -> str:
 
 
 def _is_offscreen_mention(desc_text: str, mention: str) -> bool:
-    """Only waive an offscreen predicate attached to the named role."""
+    """Only waive an offscreen, vanished, or attributive-prop mention of the named role."""
     import re
     local_predicate = re.compile(
         r"^\s*(?:[（(]\s*)?(?:(?:仍|始终|现在)\s*)?"
         r"(?:在画外|位于画外|处于画外|画外音|画外[）)]|不出镜|不入镜|未入画|仅有声音|仅声音|OS[）)])",
         re.IGNORECASE,
+    )
+    vanished_predicate = re.compile(
+        r"^\s*(?:的)?(?:身影|人影|背影)?\s*(?:已|已经|早已|彻底)?(?:消失|离场|退场|离去|离开画面|不见踪影|无影无踪)"
+    )
+    attributive_prop = re.compile(
+        r"^\s*(?:提来|带来|拿来|送来|留下|遗落|扔下|递来|所用|佩带|佩戴|穿过|留存)(?:的|之)[\u4e00-\u9fff]{1,8}"
     )
     local_prefix = re.compile(
         r"(?:画外音\s*[:：]?\s*|(?:画外|场外)\s*(?:传来|响起)\s*|只听到)\s*$")
@@ -653,7 +659,11 @@ def _is_offscreen_mention(desc_text: str, mention: str) -> bool:
         for hit in re.finditer(re.escape(mention), clause):
             found = True
             before, after = clause[:hit.start()], clause[hit.end():]
-            if local_predicate.match(after):
+            if (
+                local_predicate.match(after)
+                or vanished_predicate.match(after)
+                or attributive_prop.match(after)
+            ):
                 continue
             if local_prefix.search(before) and (
                 audible.match(after) or before.rstrip().endswith((":", "："))

@@ -113,6 +113,29 @@ def test_preflight_roster_consistency_catches_missing_character_and_alias():
         unit_offscreen_text, "last_frame", unit_offscreen_text["lf_desc"], characters,
     ) == []
 
+    # 4. 道具归属定语（「陆九安提来的刀」）与离场消失（「方辰身影已消失在空中」）⇒ 不误报
+    unit_prop_attr = {
+        "index": 16,
+        "lf_desc": "林月手中紧握陆九安提来的短刀，警惕环顾四周。",
+        "frame_layouts": {
+            "lf": [{"name": "林月", "on_screen": True}],
+        },
+    }
+    assert check_frame_layout_roster_consistency(
+        unit_prop_attr, "last_frame", unit_prop_attr["lf_desc"], characters,
+    ) == []
+
+    unit_vanished = {
+        "index": 15,
+        "lf_desc": "街头人群惊愕张望，方辰身影已消失在空中。",
+        "frame_layouts": {
+            "lf": [],
+        },
+    }
+    assert check_frame_layout_roster_consistency(
+        unit_vanished, "last_frame", unit_vanished["lf_desc"], characters,
+    ) == []
+
 
 def test_compare_v2_closeup_allows_out_of_frame_feet_and_blocks_scale_bypass():
     """close_up 下脚部画外不可见直接 pass，且 scale_and_space_match 不得绕过升 critical."""
