@@ -179,19 +179,30 @@ _EXIT_DONE_RE = re.compile(
 )
 
 
+_NON_EXIT_DISPERSE_RE = re.compile(
+    r"(?:已|已经)?\s*散去\s*(?:了)?\s*(?:力道|劲力|力气|气力|内力|杀气|怒气|寒意|戒备|戒心|光芒|神色|笑意|警惕)"
+)
+
+
+def _strip_non_exit_disperse(clause: str) -> str:
+    return _NON_EXIT_DISPERSE_RE.sub("", clause or "")
+
+
 def _exit_is_completed(clause: str) -> bool:
     """该分句是否陈述「**已经**离开画面」（完成态）.
 
     裸的「正在离开」动词（`_EXIT_IN_PROGRESS`）不算——判别样本 shot 12：
     FF/kf0「转身退下，边走边哄笑」人物仍在画面里；LF「消失在夜色中」才是已离开。
     """
-    if any(m in clause for m in _EXIT_DONE):
+    cleaned = _strip_non_exit_disperse(clause)
+    if any(m in cleaned for m in _EXIT_DONE):
         return True
-    return bool(_EXIT_DONE_RE.search(clause))
+    return bool(_EXIT_DONE_RE.search(cleaned))
 
 
 def _completed_exit_subjects(clause: str, candidates: list[str]) -> set[str]:
     """只绑定紧邻完成态谓词的显式主体，不把宾语、观察者或衣物归为离场人。"""
+    cleaned = _strip_non_exit_disperse(clause)
     names = sorted((n for n in candidates if n), key=len, reverse=True)
     if not names:
         return set()
@@ -199,7 +210,7 @@ def _completed_exit_subjects(clause: str, candidates: list[str]) -> set[str]:
     subjects = name_pattern + r"们?(?:\s*(?:和|与|及|、)\s*" + name_pattern + r"们?)*"
     predicate = "(?:" + "|".join(re.escape(m) for m in _EXIT_DONE) + "|" + _EXIT_DONE_RE.pattern + ")"
     pattern = re.compile(r"(?P<subjects>" + subjects + r")(?:的?身影)?\s*(?:均|都)?\s*" + predicate)
-    return {name for match in pattern.finditer(clause)
+    return {name for match in pattern.finditer(cleaned)
             for name in re.findall(name_pattern, match.group("subjects"))}
 
 

@@ -35,3 +35,12 @@ def test_death_is_not_an_offscreen_statement():
 @pytest.mark.parametrize("text", ["甲已离场", "甲已经退下", "甲消失在夜色中", "甲的身影已走远"])
 def test_explicit_completed_person_exit_still_blocks_visible_layout(text):
     assert presence(text, ["甲"]) == {"甲"}
+
+
+def test_transitive_disperse_force_is_not_treated_as_exit():
+    from step01_script_gen.cross_field_checks import _completed_exit_subjects, _exit_is_completed
+
+    assert _exit_is_completed("甲已散去力道") is False
+    assert _completed_exit_subjects("甲已散去力道", ["甲"]) == set()
+    assert _exit_is_completed("群演已散去") is True
+    assert _completed_exit_subjects("群演已散去", ["群演"]) == {"群演"}
