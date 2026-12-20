@@ -7,7 +7,11 @@ from shared.image_qc_parts.compare_v2 import _LEGACY_CHECK_FIELDS, parse_compare
 
 def _check(context, **fields):
     raw = {key: {"pass": True} for key in _LEGACY_CHECK_FIELDS}
-    raw.update(person_count_target=1, person_count_breakdown=["center"])
+    raw.update(
+        person_count_target=1,
+        person_count_breakdown=["center"],
+        unspecified_prop_visible={"verdict": "pass", "reason": "", "evidence": {}, "confidence": 0.99, "salient": False},
+    )
     raw.update(fields)
     return parse_compare_v2_verdict(json.dumps(raw), expected_count=1, review_context=context)
 
@@ -91,8 +95,9 @@ def test_held_item_resolves_unique_holder_only_and_requires_each_item():
     facts = [{"name": "竹杖", "holder": "甲"}]
     evidence = {"subject": "甲", "location_in_frame": "画右手部",
                 "observation": "手指围合竹杖", "visibility": "visible"}
+    # QC-R1 (P0-1)：旧别名兜底（subject 写持有人且缺 actor/道具名）已收口，必须转 needs_review
     legacy = _check({"held_props": facts}, held_prop_unsupported=_item("pass", **evidence))
-    assert legacy.ok and not legacy.has_hallucination
+    assert legacy.needs_review
     facts.append({"name": "杯", "holder": "甲"})
     ambiguous = _check({"held_props": facts}, held_prop_unsupported=_item("pass", **evidence))
     assert ambiguous.needs_review

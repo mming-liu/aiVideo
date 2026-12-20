@@ -1261,6 +1261,8 @@ def _is_incomplete_compare_protocol(data: dict | None) -> bool:
     for field in _LEGACY_CHECK_FIELDS:
         if not isinstance(data.get(field), dict):
             return True
+    if not isinstance(data.get("unspecified_prop_visible"), dict):
+        return True
     return False
 
 
@@ -1534,21 +1536,14 @@ def _resolved_visual_fact(field, evidence, facts):
         candidates = [r for r in facts if subject == r["name"]
                       and evidence.get("expected_state") == r["appearance"]]
     else:
-        actor = evidence.get("actor")
+        # QC-R1 (P0-1)：登记了 holder 的持物项必须同时匹配道具主体与非空一致的 actor，
+        # 禁止缺省 actor 时仅凭道具名或将持有人写入 subject 的旧别名兜底直接放行。
+        actor = str(evidence.get("actor") or "").strip()
         candidates = [
             r for r in facts
             if (subject == r["name"] or (r.get("id") and subject == r["id"]))
-            and (not actor or not r.get("holder") or actor == r["holder"])
+            and (not r.get("holder") or (bool(actor) and actor == r["holder"]))
         ]
-        if not candidates and not actor:
-            # Older models returned holder as subject. Never resolve a group,
-            # several held props, or a holder name that is also a prop label.
-            aliases = [r for r in facts if subject and subject == r.get("holder")]
-            if len(aliases) == 1 and all(
-                subject != r["name"] and (not r.get("id") or subject != r["id"])
-                for r in facts
-            ):
-                candidates = aliases
     return candidates[0] if len(candidates) == 1 else None
 
 
@@ -1566,17 +1561,19 @@ def _parse_visual_facts(field, item, facts, add_review, issues):
         raise ValueError(f"{field}.checks 须为对象数组")
     if field == "required_detail_missing":
         rows = checks if checks is not None else [item]
-        if checks is not None and str(item.get("verdict") or "").strip().lower() == "needs_review":
-            top = _parse_review_item(field, item)
-            add_review(field, top["reason"] or "专项仍有待复核细节", top)
     else:
         rows = checks or ([item] if field == "held_prop_unsupported" else [])
     parsed_rows = [_parse_review_item(field, row) for row in rows]
-    if (field == "required_detail_missing" and checks is not None
-            and str(item.get("verdict") or "").strip().lower() == "fail"
-            and not any(row["verdict"] == "fail" for row in parsed_rows)):
+    # QC-R1 (P0-1)：所有视觉事实专项（含 held_prop_unsupported / character_state_mismatch）
+    # 在存在 checks 数组且父项含 verdict 或 pass 时，统一经 _parse_review_item 校验父项合法性
+    # 并执行父子裁决一致性校验，禁止 pass:false / 非法 verdict / 总判 fail+子项全 pass 误放行。
+    if checks is not None and ("verdict" in item or "pass" in item):
         top = _parse_review_item(field, item)
-        add_review(field, top["reason"] or "专项总判不通过，但未定位到失败细节", top)
+        top_verdict = top["verdict"]
+        if top_verdict == "needs_review":
+            add_review(field, top["reason"] or "专项总判为待复核，不能直接放行", top)
+        elif top_verdict == "fail" and not any(row["verdict"] == "fail" for row in parsed_rows):
+            add_review(field, top["reason"] or "专项总判不通过，但子项均未定位失败，存在父子裁决矛盾，待复核", top)
     covered = set()
     unbound = False
     for parsed in parsed_rows:
@@ -1591,9 +1588,14 @@ def _parse_visual_facts(field, item, facts, add_review, issues):
                     r for r in facts
                     if subj and (subj == r["name"] or (r.get("id") and subj == r["id"]))
                 ]
-                if len(same_prop) == 1 and obs_actor and same_prop[0].get("holder"):
+                if len(same_prop) == 1 and same_prop[0].get("holder"):
                     exp_holder = same_prop[0]["holder"]
-                    if obs_actor != exp_holder:
+                    if not obs_actor:
+                        review_msg = (
+                            f"持物证据缺少持有人 actor（道具 {subj}，"
+                            f"登记持有人为 {exp_holder}），待人工复核"
+                        )
+                    elif obs_actor != exp_holder:
                         review_msg = (
                             f"持有人归属与登记不一致（观察到 {obs_actor} 持 {subj}，"
                             f"登记持有人为 {exp_holder}），待人工复核"
@@ -1746,8 +1748,11 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
             continue
         item = data.get(field)
         if item is None:
-            # 旧响应无该字段：只在「本帧确有可查对象」时判待复核（不 clean_pass），
-            # 否则不适用（保持旧 clean_pass 语义）。
+            # QC-R1 (P0-1)：unspecified_prop_visible 为全域必需检查项，缺失视为协议不完整
+            # 直接失败收口（ok=False，触发重试或拒绝放行，严禁静默跳过为 PASS）。
+            if field == "unspecified_prop_visible":
+                return _failed("compare_v2 缺少必需检查项 unspecified_prop_visible（协议不完整）")
+            # 其余条件适用字段：只在「本帧确有可查对象」时判待复核（不 clean_pass）。
             if field == "vehicle_scale_shrunk" and vehicle_applicable:
                 _add_review(field, "VLM 未返回该判定（旧协议响应）；载具比例无法确认，待复核")
             elif field == "support_surface_mismatch" and support_facts:

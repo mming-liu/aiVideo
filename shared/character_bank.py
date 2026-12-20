@@ -1187,8 +1187,9 @@ class StyleBank:
         allow_characters: bool = False,
         expected_persons: int | None = None,
         video_style: str | None = None,
+        require_qc_passed: bool = True,
     ) -> bool:
-        """锁定风格锚点：校验无人物纯画风锚并写为规范 PNG 到 style_bank/ + 写 JSON."""
+        """锁定风格锚点：校验无人物纯画风锚、有效 qc_passed 并写为规范 PNG 到 style_bank/ + 写 JSON."""
         src = Path(anchor_image_path)
         if not src.exists():
             print(f"[bank] 风格锚点源文件不存在: {anchor_image_path}")
@@ -1213,6 +1214,19 @@ class StyleBank:
                 "请使用纯空镜/纯环境画风标准帧，避免串人/串景"
             )
             return False
+
+        # QC-R1 (P0-3)：默认强制要求当前规则版本下的有效 qc_passed 侧车，阻断
+        # qc_needs_review / qc_call_failed / qc_not_run / qc_rejected / qc_stale（含旧规则版本）绕过锁定。
+        if require_qc_passed:
+            from shared.image_qc import current_qc_rule_version as _current_qc_rule_version
+            from shared.image_qc import qc_state as _qc_state
+            st = _qc_state(src, expected_frame={"qc_rule_version": _current_qc_rule_version()})
+            if st.get("status") != "qc_passed":
+                print(
+                    f"[bank] 拒绝将未通过有效 QC 的图像锁为画风锚点 "
+                    f"(status={st.get('status')}, reason={st.get('reason')}): {src}"
+                )
+                return False
 
         sidecar_candidate = src.with_name(f"{src.stem}_hallucination.json")
         if sidecar_candidate.is_file() and not allow_characters:

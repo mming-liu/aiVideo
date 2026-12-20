@@ -170,7 +170,14 @@ def _png(path: Path) -> Path:
 
 
 def test_style_anchor_is_isolated_by_style(tmp_path, gufeng_style):
+    from shared.image_qc import QcResult, current_qc_rule_version, write_sidecar
+
     src = _png(tmp_path / "anchor.png")
+    write_sidecar(
+        src,
+        QcResult(has_hallucination=False, issues=[], ok=True),
+        frame_meta={"qc_rule_version": current_qc_rule_version()},
+    )
     bank = cb.StyleBank(tmp_path / "sb")
     bank.load()
     assert bank.lock(str(src), 1) is True

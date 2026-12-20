@@ -347,8 +347,9 @@ def test_support_surface_pass_and_not_applicable_are_clean():
     payload = _pass_payload()
     res = _parse(payload, ctx=_review_ctx())
     assert res.has_hallucination is False and res.needs_review is False
-    # 不适用：本帧 frame spec 无 support 且无载具 → 旧语义 clean_pass
+    # 不适用：本帧 frame spec 无 support 且无载具（提供必需的 unspecified_prop_visible）→ clean_pass
     legacy = _pass_payload(new_checks=False)
+    legacy["unspecified_prop_visible"] = _prop_pass()
     res_legacy = _parse(legacy, ctx=_review_ctx(no_vehicle=True))
     assert res_legacy.ok is True and res_legacy.has_hallucination is False
     assert res_legacy.needs_review is False
@@ -398,12 +399,12 @@ def test_unspecified_prop_visible_without_evidence_is_needs_review():
     assert all(i.severity != "critical" for i in res.issues)
 
 
-def test_unspecified_prop_absent_in_old_response_keeps_legacy_semantics():
-    """旧响应没有第 11~13 项且本帧无载具/承载面 → 仍按旧语义 clean_pass."""
+def test_unspecified_prop_absent_fails_protocol():
+    """QC-R1 (P0-1)：完全缺失 unspecified_prop_visible 视为协议不完整，拒绝放行."""
     legacy = _pass_payload(new_checks=False)
     res = _parse(legacy, ctx=_review_ctx(no_vehicle=True))
-    assert res.ok is True and res.has_hallucination is False
-    assert res.needs_review is False
+    assert res.ok is False
+    assert "unspecified_prop_visible" in (res.error or "")
 
 
 # ============================================================================
@@ -638,18 +639,18 @@ def test_quality_gate_publish_consumer_blocks_needs_review(tmp_path):
     _validate_step02a_qc_binding(_report("qc_passed"))
 
 
-def test_legacy_eight_field_response_still_parses():
+def test_legacy_eight_field_response_missing_unspecified_prop_is_rejected():
+    """QC-R1 (P0-1)：完全缺失 unspecified_prop_visible 视为协议不完整，禁止静默 PASS."""
     legacy = _pass_payload(new_checks=False)
     res = _parse(legacy, ctx=_review_ctx(no_vehicle=True))
-    assert res.ok is True
-    assert res.has_hallucination is False
-    assert res.needs_review is False
-    assert res.person_count == 1
+    assert res.ok is False
+    assert "unspecified_prop_visible" in (res.error or "")
 
 
 def test_missing_new_fields_on_vehicle_frame_is_needs_review_not_clean():
-    """有载具但模型没给新判据（旧协议响应）→ 证据不足，转待复核而非 clean_pass."""
+    """有载具但模型没给载具/承载/持物判据 → 证据不足，转待复核而非 clean_pass."""
     legacy = _pass_payload(new_checks=False)
+    legacy["unspecified_prop_visible"] = _prop_pass()
     res = _parse(legacy, ctx=_review_ctx())
     assert res.ok is True
     assert res.needs_review is True

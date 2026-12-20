@@ -272,7 +272,13 @@ def test_f3_style_bank_rejects_character_anchor_and_base_portrait_accepts_style_
     )
     assert bank.lock(str(char_frame), 1, allow_characters=False) is False
 
+    from shared.image_qc import QcResult, current_qc_rule_version, write_sidecar
     empty_anchor = _png(tmp_path / "shot1_empty.png", (40, 80, 120))
+    write_sidecar(
+        empty_anchor,
+        QcResult(has_hallucination=False, issues=[], ok=True),
+        frame_meta={"qc_rule_version": current_qc_rule_version()},
+    )
     assert bank.lock(str(empty_anchor), 1, anchor_kind="empty_scene", expected_persons=0) is True
     locked_path = bank.get_anchor_path()
     assert locked_path and Path(locked_path).is_file()
@@ -708,7 +714,13 @@ def test_f3_isolated_asset_bank_style_anchor_workflow_leaves_formal_untouched(tm
     monkeypatch.setattr(sp, "vimax_working_dir", lambda *a, **k: iso_work)
     monkeypatch.setenv("STEP02A_IMAGE_BUDGET_TOTAL", "0")
 
+    from shared.image_qc import QcResult, current_qc_rule_version, write_sidecar
     anchor_src = _png(tmp_path / "empty_style.png", (30, 60, 90))
+    write_sidecar(
+        anchor_src,
+        QcResult(has_hallucination=False, issues=[], ok=True),
+        frame_meta={"qc_rule_version": current_qc_rule_version()},
+    )
     sbank = StyleBank(bank_dir=str(iso_sbank))
     assert sbank.lock(str(anchor_src), 1, anchor_kind="empty_scene", expected_persons=0) is True
     assert vb._resolve_style_anchor_path() == str(iso_sbank / "style_anchor.png")

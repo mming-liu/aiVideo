@@ -86,6 +86,9 @@ def _pass_payload(person_count: int = 1) -> dict:
         "duplicate_character_clone": {"pass": True, "reason": ""},
         "subject_edge_crop": {"pass": True, "reason": ""},
         "body_overlap_trample": {"pass": True, "reason": ""},
+        "unspecified_prop_visible": {
+            "verdict": "pass", "reason": "", "evidence": {}, "confidence": 0.95, "salient": False,
+        },
         "held_prop_unsupported": {
             "verdict": "pass", "confidence": 0.95,
             "evidence": {"subject": "桨", "location_in_frame": "手部",
@@ -499,9 +502,20 @@ def test_current_qc_rule_version_mode_segment_follows_default(monkeypatch):
     """指纹 mode: 段随默认变化：默认带 |mode:compare_v2；显式 legacy 回到基线公式."""
     base = _legacy_base_fingerprint()
 
+    from shared.image_qc_parts.contract_and_sidecar import (
+        COMPARE_QC_PROTOCOL,
+        _compare_v2_min_confidence_token,
+        _compare_v2_policy_hash,
+    )
     monkeypatch.delenv("QC_IMAGE_MODE", raising=False)
     default_fp = iq.current_qc_rule_version()
-    assert default_fp == base + "|review:visual_evidence_v8|mode:compare_v2"
+    expected_fp = (
+        f"{base}|review:{COMPARE_QC_PROTOCOL}"
+        f"|pol:{_compare_v2_policy_hash()}"
+        f"|conf:{_compare_v2_min_confidence_token()}"
+        f"|mode:compare_v2"
+    )
+    assert default_fp == expected_fp
     # 默认与显式 compare_v2 必须等价。
     monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
     assert iq.current_qc_rule_version() == default_fp
@@ -539,9 +553,20 @@ def test_mode_switch_invalidates_sidecar_both_ways(tmp_path, monkeypatch):
     monkeypatch.setenv("QC_PROVIDER", "opencode")
     monkeypatch.delenv("QC_IMAGE_MODE", raising=False)
 
+    from shared.image_qc_parts.contract_and_sidecar import (
+        COMPARE_QC_PROTOCOL,
+        _compare_v2_min_confidence_token,
+        _compare_v2_policy_hash,
+    )
     base = _legacy_base_fingerprint()
     default_fp = iq.current_qc_rule_version()
-    assert default_fp == base + "|review:visual_evidence_v8|mode:compare_v2"
+    expected_fp = (
+        f"{base}|review:{COMPARE_QC_PROTOCOL}"
+        f"|pol:{_compare_v2_policy_hash()}"
+        f"|conf:{_compare_v2_min_confidence_token()}"
+        f"|mode:compare_v2"
+    )
+    assert default_fp == expected_fp
     assert iq.qc_image_mode() == "compare_v2"
 
     # 显式 legacy：指纹恢复基线公式（Q04/Q05 硬约束），写出的通过 sidecar 有效

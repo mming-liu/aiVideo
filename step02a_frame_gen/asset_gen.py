@@ -1248,11 +1248,18 @@ async def gen_style_anchor_only(scene_prompt: "str | None" = None, *, plan_only:
     if not _save_image(img, candidate):
         raise RuntimeError(f"风格锚点候选图保存失败: {candidate}")
 
-    # 2) 空镜质检：critical 拒收，风格库保持原样
-    critical = await _qc_asset_image(candidate, "风格锚点", prompt_base[:120], empty_scene=True)
-    report["qc_critical"] = bool(critical)
-    if critical:
-        raise RuntimeError(f"风格锚点空镜质检未通过（critical），风格库未改动；候选: {candidate}")
+    # 2) 空镜质检（QC-R1 P0-3）：严格要求 qc_passed 且无 critical，
+    # 任何 qc_rejected / qc_needs_review / qc_call_failed / qc_not_run 一律拒收，风格库保持原样。
+    qc_outcome = await _qc_asset_image_outcome(candidate, "风格锚点", prompt_base[:120], empty_scene=True)
+    qc_status = str(qc_outcome.get("status") or "qc_not_run")
+    critical = bool(qc_outcome.get("critical"))
+    report["qc_status"] = qc_status
+    report["qc_critical"] = critical
+    if critical or qc_status != "qc_passed":
+        raise RuntimeError(
+            f"风格锚点空镜质检未通过（status={qc_status}, critical={critical}），"
+            f"风格库未改动；候选: {candidate}"
+        )
 
     # 3) 备份旧风格库（仅复制，不删除），再清空纪元并锁定新锚点
     if sdir.exists():
@@ -1261,7 +1268,8 @@ async def gen_style_anchor_only(scene_prompt: "str | None" = None, *, plan_only:
     bank.reset_anchor()
     chapter = int(os.getenv("NOVEL_CHAPTER", "1") or "1")
     if not bank.lock(str(candidate), chapter, anchor_kind="empty_scene",
-                     allow_characters=False, expected_persons=0, video_style=video_style):
+                     allow_characters=False, expected_persons=0, video_style=video_style,
+                     require_qc_passed=True):
         raise RuntimeError(f"风格锚点锁定失败；旧风格库已备份于 {backup}")
 
     report["anchor"] = {

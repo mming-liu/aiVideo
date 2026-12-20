@@ -135,9 +135,10 @@ def read_sidecar(frame_path: str | Path) -> dict | None:
 
 QC_CONTRACT_VERSION = 3
 QC_PROMPT_VERSION = "2026-11-27.f2"
-# compare_v2 协议版本：H6 引入对比画布参考图去重、按核查目标选图与 compare_inputs 1-to-1 绑定，
-# 旧 visual_evidence_v7 放行结果不得被新画布选图规则复用；legacy 协议无变化。
-COMPARE_QC_PROTOCOL = "visual_evidence_v8"
+# compare_v2 协议版本：QC-R1（P0-1/P0-2）升级至 visual_evidence_v9，收口持物 actor 强绑定、
+# 父子裁决一致性、unspecified_prop_visible 必检，并将硬门策略表/适用检查集/证据置信度门槛
+# 纳入规则指纹，使历史 visual_evidence_v8 及更早 sidecar 自动失效；legacy 协议无变化。
+COMPARE_QC_PROTOCOL = "visual_evidence_v9"
 REQUEST_SNAPSHOT_SCHEMA = 1
 
 #: 图片 QC 模式（Q05）：`compare_v2` = **默认**单次多图并排对比路径；
@@ -145,6 +146,31 @@ REQUEST_SNAPSHOT_SCHEMA = 1
 #: 零变化；Batch 4 清退 legacy_rules 前保留的兼容路径）。未知取值由入口显式
 #: 失败，不静默回退。
 QC_IMAGE_MODES = ("legacy", "compare_v2")
+
+
+def _compare_v2_policy_hash() -> str:
+    """QC-R1 (P0-2)：对 compare_v2 硬门策略表、适用检查集与持有人绑定规则求稳定短指纹."""
+    from shared.image_qc_parts import compare_v2 as _cv2
+    from shared.image_qc_parts.qc_policy import COMPARE_V2_HARD_GATE_CATEGORIES
+
+    payload = {
+        "hard_gate": sorted(COMPARE_V2_HARD_GATE_CATEGORIES),
+        "legacy_checks": list(_cv2._LEGACY_CHECK_FIELDS),
+        "evidence_checks": list(_cv2._EVIDENCE_GATED_FIELDS),
+        "holder_binding": "strict_actor_v1",
+        "parent_child_consistency": "all_visual_facts_v1",
+        "mandatory_unspecified_prop": True,
+    }
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
+
+
+def _compare_v2_min_confidence_token() -> str:
+    """QC-R1 (P0-2)：当前生效的 compare_v2 证据置信度门槛（变更即时使旧缓存失效）."""
+    from shared.image_qc_parts.compare_v2 import _min_evidence_confidence
+
+    val = float(_min_evidence_confidence())
+    return f"{val:g}"
 
 
 def qc_image_mode() -> str:
@@ -165,6 +191,8 @@ def current_qc_rule_version() -> str:
     ``frame_qc_rule_version_mismatch`` 判 qc_stale（反向同理）。默认模式已切为
     compare_v2，因此未设 ``QC_IMAGE_MODE`` 时默认指纹带 ``|mode:compare_v2``；
     **显式 legacy 输出仍与 bc24b15 基线逐字节一致**（Q04/Q05 硬约束）。
+    QC-R1 (P0-2)：compare_v2 指纹同时绑定协议版本、硬门策略/检查集哈希与证据置信度门槛，
+    任一规则或阈值调整均会使旧缓存自动失效。
     """
     sem = os.getenv("QC_SEMANTICS_CRITICAL", "0").strip()
     tol = str(parse_nonneg_int_env("QC_PERSON_TOLERANCE", 0))
@@ -172,7 +200,12 @@ def current_qc_rule_version() -> str:
     base = f"c{QC_CONTRACT_VERSION}|p:{facade.QC_PROMPT_VERSION}|sem:{sem}|tol:{tol}|wc:{wc}"
     mode = qc_image_mode()
     if mode == "compare_v2":
-        fp = f"{base}|review:{COMPARE_QC_PROTOCOL}|mode:{mode}"
+        fp = (
+            f"{base}|review:{COMPARE_QC_PROTOCOL}"
+            f"|pol:{_compare_v2_policy_hash()}"
+            f"|conf:{_compare_v2_min_confidence_token()}"
+            f"|mode:{mode}"
+        )
         # P0-6：compare_v2 使用独立容差开关；有效容差非 0 时必须进入规则指纹，
         # 否则改容差不会让旧 qc_passed 失效（静默分叉）。默认/非法值按 0 处理。
         compare_tol = parse_nonneg_int_env("QC_COMPARE_PERSON_TOLERANCE", 0)

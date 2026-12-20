@@ -254,22 +254,26 @@ def build_review_context_for_test(shot: dict) -> dict:
     )
 
 
-@pytest.mark.parametrize("old_protocol", ["vehicle_scope_v2", "visual_evidence_v4", "visual_evidence_v5", "visual_evidence_v6", "visual_evidence_v7"])
+@pytest.mark.parametrize(
+    "old_protocol",
+    ["vehicle_scope_v2", "visual_evidence_v4", "visual_evidence_v5", "visual_evidence_v6", "visual_evidence_v7", "visual_evidence_v8"],
+)
 def test_old_compare_v2_sidecar_becomes_qc_stale(tmp_path, old_protocol):
-    """升级到 visual_evidence_v8 后，前版放行的 sidecar 必须重新评估。"""
+    """升级到 visual_evidence_v9 后，前版放行的 sidecar 必须重新评估。"""
     from shared.image_qc import (
         build_qc_frame_meta,
         frame_identity,
         qc_state,
         sidecar_path,
     )
+    from shared.image_qc_parts.contract_and_sidecar import COMPARE_QC_PROTOCOL
 
     img = tmp_path / "first_frame.png"
     img.write_bytes(b"\x89PNG\r\n\x1a\nfake")
     shot = {"index": 1, "ff_desc": "方辰立于船头", "frame_layouts": {"ff": [{"name": "方辰"}]}}
     meta = build_qc_frame_meta(shot, "first_frame", [{"identifier": "方辰"}], frame_path=img)
     old_meta = dict(meta)
-    old_meta["qc_rule_version"] = str(meta["qc_rule_version"]).replace("visual_evidence_v8", old_protocol)
+    old_meta["qc_rule_version"] = str(meta["qc_rule_version"]).replace(COMPARE_QC_PROTOCOL, old_protocol)
     sidecar_path(img).write_text(json.dumps({
         "schema_version": 2,
         "status": "qc_passed",
