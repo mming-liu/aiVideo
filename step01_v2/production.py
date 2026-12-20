@@ -93,10 +93,21 @@ def prepare_frozen_plan(
             known_characters=known_characters,
             character_address_forms=character_address_forms,
         )
-        if not isinstance(result, dict) or not result.get("executable") or not isinstance(result.get("outline"), dict):
-            detail = (result or {}).get("detail") or (result or {}).get("reason") or "planner failed"
-            raise ValueError(f"Frozen plan unavailable: {detail}")
-        frozen_plan = deepcopy(result["outline"])
+        plan_obj = None
+        if isinstance(result, dict):
+            plan_obj = result.get("plan") if isinstance(result.get("plan"), dict) else result.get("outline")
+        if not isinstance(result, dict) or not result.get("executable") or not isinstance(plan_obj, dict):
+            failure = (result or {}).get("failure") if isinstance((result or {}).get("failure"), dict) else {}
+            code = failure.get("code") or ""
+            detail = (
+                failure.get("detail")
+                or (result or {}).get("detail")
+                or (result or {}).get("reason")
+                or "planner failed"
+            )
+            prefix = f"{code}: " if code else ""
+            raise ValueError(f"Frozen plan unavailable: {prefix}{detail}")
+        frozen_plan = deepcopy(plan_obj)
     else:
         if not isinstance(plan, dict) or not plan:
             raise ValueError("Supplied frozen plan must be a non-empty dict")

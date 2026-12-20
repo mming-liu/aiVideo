@@ -39,6 +39,26 @@ def test_prepare_frozen_plan_and_author_prompt_bind_voice_index():
     assert "actor_region_coordinates" in prompt
 
 
+def test_prepare_frozen_plan_accepts_lightweight_plan_key_and_surfaces_failure_detail():
+    _ir, plan = _director2()
+    with patch(
+        "step01_script_gen.lightweight_plan.generate_lightweight_outline_result",
+        return_value={"executable": True, "plan": plan, "failure": None},
+    ):
+        bundle = prepare_frozen_plan("值班员甲问：“封条还在吗？”")
+        assert bundle["plan_sha256"] == plan_digest(plan)
+
+    with patch(
+        "step01_script_gen.lightweight_plan.generate_lightweight_outline_result",
+        return_value={
+            "executable": False,
+            "plan": None,
+            "failure": {"code": "outline_invalid", "detail": "单条超限"},
+        },
+    ), pytest.raises(ValueError, match="outline_invalid: 单条超限"):
+        prepare_frozen_plan("值班员甲问：“封条还在吗？”")
+
+
 def test_run_v2_pipeline_with_v1_prior_handoff_retry_and_ir_persistence(tmp_path):
     prior_dir = tmp_path / "chapter_004"
     out_dir = tmp_path / "chapter_005"
