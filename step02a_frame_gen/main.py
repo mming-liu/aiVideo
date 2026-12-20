@@ -995,7 +995,10 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
                 build_visual_plan, validate_plan_identity,
             )
             visual_plan = build_visual_plan(
-                script, scope=scope, only_indices=only_indices, frames=frames)
+                script, scope=scope, only_indices=only_indices, frames=frames,
+                props_bank=getattr(pbank, "_data", None),
+                scenes_bank=getattr(sbank, "_data", None),
+            )
             plan_issues = validate_plan_identity(visual_plan, script, scope=scope)
         except Exception as exc:  # noqa: BLE001 - 预检失败必须显式报出，不静默
             visual_plan = {"schema": "step02a.visual_plan.v1", "status": "blocked",
@@ -1003,6 +1006,33 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
             plan_issues = [{"code": "visual_plan_build_failed",
                             "severity": "reject", "path": "visual_plan",
                             "message": str(exc)[:1000]}]
+
+    # S5（S7-PRE P2）：传入实际解析的参考图库（props_bank / scenes_bank）与最终组装提示词
+    # 执行 0 模型调用物理尺度与形制一致性预检；硬冲突阻断，待核验单独记录。
+    from shared.asset_scale_preflight import (
+        check_script_asset_scale_consistency,
+        scope_script_for_preflight,
+    )
+
+    _flat_assembled_prompts: dict[tuple[int, str], str] = {}
+    if isinstance(assembled_prompts, dict):
+        for _s_key, _s_entry in assembled_prompts.items():
+            if not str(_s_key).isdigit() or not isinstance(_s_entry, dict):
+                continue
+            for _fk, _pt in _s_entry.items():
+                if not str(_fk).endswith("_error") and isinstance(_pt, str) and _pt.strip():
+                    _flat_assembled_prompts[(int(_s_key), str(_fk))] = _pt
+    for _vp_frame in (visual_plan.get("frames") or []):
+        if isinstance(_vp_frame, dict) and _vp_frame.get("shot_index") is not None and _vp_frame.get("prompt"):
+            _k = (int(_vp_frame["shot_index"]), str(_vp_frame.get("frame") or ""))
+            if _k[1] and _k not in _flat_assembled_prompts:
+                _flat_assembled_prompts[_k] = str(_vp_frame["prompt"])
+    _asset_scale_preflight = check_script_asset_scale_consistency(
+        scope_script_for_preflight(script, only_indices),
+        props_bank=getattr(pbank, "_data", None),
+        scenes_bank=getattr(sbank, "_data", None),
+        assembled_prompts=_flat_assembled_prompts,
+    )
 
     pre_shot_asset_gate: dict = {}
     try:
@@ -1074,6 +1104,7 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
         "prompt_stage": "assembled_pre_adapter",
         "prompt_preflight": {"status": "blocked" if prompt_problems else "ok",
                              "problems": prompt_problems},
+        "asset_scale_preflight": _asset_scale_preflight,
         "pre_shot_asset_gate": pre_shot_asset_gate,
         "asset_bank_error": bank_error or None,
         "visual_plan": visual_plan,
@@ -1339,6 +1370,7 @@ def main(ctx=None):
             _target = write_visual_plan(_report["visual_plan"], Path(args.plan_out))
             logger.info(f"[PLAN] 候选画面计划已写出: {_target}")
         if (_report.get("prompt_preflight") or {}).get("status") == "blocked" \
+                or (_report.get("asset_scale_preflight") or {}).get("hard_count", 0) > 0 \
                 or _report.get("visual_plan_status") == "blocked":
             raise SystemExit(2)
         if (_report.get("image_budget_check") or {}).get("status") in ("exceeded", "blocked"):
@@ -1378,6 +1410,11 @@ def main(ctx=None):
     )
     _visual_plan = build_visual_plan(
         _script_for_qa, scope=scope, only_indices=only_indices, frames=frames)
+    _vp_scale = _visual_plan.get("asset_scale_preflight") or {}
+    if _vp_scale.get("advisory_count", 0) > 0:
+        logger.info(
+            f"[SCALE-PREFLIGHT] Step02a 资产尺度预检 advisory={_vp_scale['advisory_count']}（不阻断生成）"
+        )
     _plan_issues = validate_plan_identity(_visual_plan, _script_for_qa, scope=scope)
     # SC2：景别与实体相容（0 LLM）；只阻断本次请求范围内的 error（如 SCALE_ENTITY_CONFLICT）
     from shared.frame_spec import scale_plan_issues

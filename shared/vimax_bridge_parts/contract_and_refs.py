@@ -120,6 +120,8 @@ __all__ = [
     '_strip_frame_action_result',
     '_strip_later_timeline_clauses',
     '_units_for_indices',
+    'build_ref_role_boundary_note',
+    'check_frame_ref_role_compatibility',
 ]
 
 
@@ -1096,6 +1098,55 @@ def _prop_terms(name: str) -> list[str]:
                 if item not in out:
                     out.append(item)
     return out
+
+def build_ref_role_boundary_note(
+    scene_refs: list[str] | tuple[str, ...] = (),
+    prop_refs: list[str] | tuple[str, ...] = (),
+    *,
+    space_refs: list[str] | tuple[str, ...] = (),
+    portrait_refs: list[str] | tuple[str, ...] = (),
+    scale_anchor_refs: list[str] | tuple[str, ...] = (),
+    adjacent_frame_refs: list[str] | tuple[str, ...] = (),
+) -> str:
+    """按 5 类参考图职责契约生成角色边界说明（场景图与独立道具图同框时明确主权划分）."""
+    from shared.asset_ref_compat import REF_ROLE_CONTRACTS
+
+    has_scene = any(str(p or "").strip() for p in (scene_refs or ()))
+    has_prop = any(str(p or "").strip() for p in (*(prop_refs or ()), *(space_refs or ())))
+    if not (has_scene and has_prop):
+        return ""
+    parts = [
+        REF_ROLE_CONTRACTS["scene_ref"]["prompt_boundary"],
+        REF_ROLE_CONTRACTS["prop_ref"]["prompt_boundary"],
+    ]
+    if any(str(p or "").strip() for p in (portrait_refs or ())):
+        parts.append(REF_ROLE_CONTRACTS["character_portrait"]["prompt_boundary"])
+    if any(str(p or "").strip() for p in (scale_anchor_refs or ())):
+        parts.append(REF_ROLE_CONTRACTS["scale_anchor"]["prompt_boundary"])
+    if any(str(p or "").strip() for p in (adjacent_frame_refs or ())):
+        parts.append(REF_ROLE_CONTRACTS["adjacent_frame"]["prompt_boundary"])
+    return "【参考图职责边界】" + "；".join(parts) + "。"
+
+
+def check_frame_ref_role_compatibility(
+    scene_entry: dict | None,
+    active_prop_specs: dict | None,
+    *,
+    scene_name: str = "",
+) -> dict:
+    """单帧参考图组装前的场景图 × 独立道具图竞争与兼容性检查（透传 S3/P3 统一判据）.
+
+    - 明确形制/身份/尺寸冲突：`allowed=False`，调用方必须阻断；
+    - 旧场景图缺内嵌道具规格记录：`allowed=True, needs_verification=True`（advisory，不误杀旧图）。
+    """
+    from shared.asset_ref_compat import detect_scene_prop_ref_competition
+
+    entry = scene_entry if isinstance(scene_entry, dict) else {}
+    meta = entry.get("ref_spec_meta") if isinstance(entry.get("ref_spec_meta"), dict) else None
+    return detect_scene_prop_ref_competition(
+        meta, entry, active_prop_specs or {}, scene_name=scene_name
+    )
+
 
 def _compose_frame_refs_by_category(
     shot: dict,

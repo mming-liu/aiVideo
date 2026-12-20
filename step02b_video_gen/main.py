@@ -872,6 +872,39 @@ def _assert_audio_fit(script: dict, shots_dir: Path, only_indices,
     return report
 
 
+def _run_asset_scale_preflight(
+    script: dict,
+    *,
+    only_indices: set[int] | None = None,
+    assembled_prompts: dict[tuple[int, str], str] | None = None,
+    props_bank: dict | None = None,
+    scenes_bank: dict | None = None,
+) -> dict:
+    """Step02b 视频生成前 S5 物理尺度与形制一致性预检（0 模型调用）.
+
+    - `hard_count > 0`：阻断视频生成；
+    - `advisory` / 待核验：单独记录不阻断。
+    """
+    from shared.asset_scale_preflight import (
+        check_script_asset_scale_consistency,
+        load_banks_readonly_for_preflight,
+        scope_script_for_preflight,
+    )
+
+    if props_bank is None or scenes_bank is None:
+        loaded_pb, loaded_sb = load_banks_readonly_for_preflight()
+        eff_pb = props_bank if props_bank is not None else loaded_pb
+        eff_sb = scenes_bank if scenes_bank is not None else loaded_sb
+    else:
+        eff_pb, eff_sb = props_bank, scenes_bank
+    return check_script_asset_scale_consistency(
+        scope_script_for_preflight(script, only_indices),
+        props_bank=eff_pb,
+        scenes_bank=eff_sb,
+        assembled_prompts=assembled_prompts,
+    )
+
+
 def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
                chapter: int, provider: str, model_id: str | None = None,
                precheck_ledger: Path | None = None,
@@ -880,7 +913,9 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
                scope: dict | None = None,
                policy_source: str | None = None,
                qa_report: dict | None = None,
-               duration_audit: dict | None = None) -> dict:
+               duration_audit: dict | None = None,
+               props_bank: dict | None = None,
+               scenes_bank: dict | None = None) -> dict:
     """只组装**冻结请求 + 结构预检**（零网络、零生成 POST，§V2「plan-only+force 仍零网络」）。
 
     M4：image 模式下额外做首尾帧 SHA-256 / 差异度预检；给了
@@ -1254,6 +1289,54 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
         elif _prepared_status == "prepared":
             entry["requires_cut_splice_review"] = False
         entries.append(entry)
+    # S5（S7-PRE P2）：视频生成前物理尺度与形制一致性预检（传入实际组装视频提示词与只读资产库）。
+    _video_assembled_prompts: dict[tuple[int, str], str] = {}
+    for _e in entries:
+        _req_dict = _e.get("request")
+        _sidx = _e.get("shot_index")
+        if isinstance(_req_dict, dict) and isinstance(_sidx, int) and not isinstance(_sidx, bool):
+            _vp = str(_req_dict.get("prompt") or "").strip()
+            if _vp:
+                _video_assembled_prompts[(_sidx, "video")] = _vp
+    _scale_preflight = _run_asset_scale_preflight(
+        script,
+        only_indices=only_indices,
+        assembled_prompts=_video_assembled_prompts,
+        props_bank=props_bank,
+        scenes_bank=scenes_bank,
+    )
+    if _scale_preflight.get("hard_count", 0) > 0:
+        _hard_by_shot: dict[int, list[dict]] = {}
+        _global_hard: list[dict] = []
+        for _hi in (_scale_preflight.get("hard_issues") or []):
+            _sid = _hi.get("shot_id")
+            if isinstance(_sid, int) and not isinstance(_sid, bool):
+                _hard_by_shot.setdefault(_sid, []).append(_hi)
+            else:
+                _global_hard.append(_hi)
+        for _e in entries:
+            _sidx = _e.get("shot_index")
+            _matched_hard = list(_global_hard)
+            if isinstance(_sidx, int) and not isinstance(_sidx, bool):
+                _matched_hard.extend(_hard_by_shot.get(_sidx, ()))
+            if _matched_hard:
+                _e["verdict"] = "blocked"
+                _e.setdefault("code", "asset_scale_conflict")
+                if _e.get("code") in (None, ""):
+                    _e["code"] = "asset_scale_conflict"
+                _e["generations"] = 0
+                _existing_probs = list(_e.get("problems") or [])
+                for _mh in _matched_hard:
+                    _existing_probs.append({
+                        "code": str(_mh.get("code") or "asset_scale_conflict"),
+                        "message": str(_mh.get("message") or ""),
+                        "field": str(_mh.get("field") or ""),
+                        "evidence": str(_mh.get("evidence") or ""),
+                    })
+                _e["problems"] = _existing_probs
+                if not _e.get("message"):
+                    _e["message"] = "；".join(str(x.get("message") or "") for x in _matched_hard[:3])
+
     ready = [e for e in entries if e.get("verdict") == "ready"]
     blocked = [e for e in entries if e.get("verdict") == "blocked"]
     pending = [e for e in entries if e.get("verdict") == "pending"]
@@ -1309,6 +1392,7 @@ def build_plan(script: dict, shots_dir: Path, *, only_indices: set[int] | None,
                 "pending": len(pending),
                 "audio_audit": _audio_summary,
                 "speech_execution": _speech_summary,
+                "asset_scale_preflight": _scale_preflight,
                 "keyframes": sum(int(e.get("keyframes") or 0) for e in entries),
                 "requires_cut_splice_review_shots": sorted(
                     int(e["shot_index"]) for e in entries
@@ -1397,6 +1481,7 @@ def _plan_only(options, script: dict, shots_dir: Path, chapter: int,
                    "cut_continuity_error": plan.get("cut_continuity_error"),
                    # S04：发声预检摘要（reject 已在逐镜 blocked 中；advisory 只记录）
                    "speech_execution": plan.get("speech_execution"),
+                   "asset_scale_preflight": plan.get("asset_scale_preflight"),
                    "production_unchanged": not any(changes.values()),
                    "network_calls": 0}
         if plan.get("warnings"):
@@ -1846,6 +1931,21 @@ def main(options=None, ctx=None):
     if _audio_fit["blocked"]:
         for item in _audio_fit["blocked"]:
             print(f"[ERROR] {item['message']}", flush=True)
+        raise SystemExit(2)
+
+    # S5（S7-PRE P2）：视频生成前物理尺度与形制一致性预检（0 模型调用）。
+    # hard_count > 0 阻断提交；advisory / 待核验单独记录不阻断。
+    _video_scale_preflight = _run_asset_scale_preflight(script, only_indices=only_indices)
+    if _video_scale_preflight.get("advisory_count", 0) > 0:
+        logger.info(
+            "[SCALE-PREFLIGHT] Step02b 资产尺度预检 advisory=%d（不阻断生成）"
+            % _video_scale_preflight["advisory_count"]
+        )
+    if _video_scale_preflight.get("hard_count", 0) > 0:
+        for _hi in (_video_scale_preflight.get("hard_issues") or []):
+            _msg = "[SCALE-PREFLIGHT] %s" % (_hi.get("message") or _hi.get("code"))
+            logger.error(_msg)
+            print(f"[ERROR] {_msg}", flush=True)
         raise SystemExit(2)
 
     # r2v/text 模式不需要帧图片（r2v 参考图来自角色肖像注册表，非帧）

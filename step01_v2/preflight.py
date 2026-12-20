@@ -178,3 +178,38 @@ def apply_batch_response(source, targets, response, primary):
     if current == source:
         raise reject("No IR changes")
     return current
+
+
+def check_commit_asset_scale(
+    script: dict,
+    *,
+    props_bank: dict | None = None,
+    scenes_bank: dict | None = None,
+    assembled_prompts: dict | None = None,
+    raise_on_hard: bool = False,
+) -> dict:
+    """Step01 提交前 S5 物理尺度与形制一致性预检（纯离线零调用）.
+
+    - `hard_count > 0`：阻断提交（`raise_on_hard=True` 时抛 `SpatialIrError("ASSET_SCALE_CONFLICT", ...)`）。
+    - `advisory` / 待核验：单独返回在 `advisories`，不阻断提交。
+    """
+    from shared.asset_scale_preflight import check_script_asset_scale_consistency
+
+    report = check_script_asset_scale_consistency(
+        script,
+        props_bank=props_bank,
+        scenes_bank=scenes_bank,
+        assembled_prompts=assembled_prompts,
+    )
+    if raise_on_hard and report.get("hard_count", 0) > 0:
+        first = (report.get("hard_issues") or report.get("issues") or [{}])[0]
+        shot_id = first.get("shot_id")
+        field = str(first.get("field") or "scene_objects")
+        where = f"shots[{shot_id}].{field}" if shot_id is not None else field
+        raise SpatialIrError(
+            "ASSET_SCALE_CONFLICT",
+            where,
+            str(first.get("message") or "资产物理尺度或形制一致性预检失败"),
+            evidence=report,
+        )
+    return report

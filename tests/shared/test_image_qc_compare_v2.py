@@ -1073,3 +1073,209 @@ def test_compare_v2_support_evidence_through_qc_entry(tmp_path, monkeypatch, cas
     assert any(issue.severity == "critical" for issue in result.issues) is (expected == "reject")
     if expected != "reject":
         assert result.needs_review is (expected == "review")
+
+
+# ============================================================================
+# S7-PRE P4：held_prop_unsupported 证据绑定（frame_prop_states 仅含 id 时解析规范名）
+# ============================================================================
+
+def test_p4_held_prop_resolves_root_prop_name_without_relaxing_strictness():
+    """frame_prop_states 仅含道具 id 时，经 spatial_context 解析出规范道具名并严格绑定证据."""
+    from shared.frame_world_projection import build_step02a_spatial_context
+    from shared.image_qc_parts import compare_v2
+    from shared.spatial_contract import build_spatial_context
+
+    script = {
+        "spatial_contract": {
+            "version": 1,
+            "spaces": [
+                {"id": "sp_room", "kind": "area", "regions": [{"id": "left"}, {"id": "right"}]},
+            ],
+        },
+        "props": [
+            {"id": "p_flute", "name": "玉笛"},
+            {"id": "p_umbrella", "name": "油纸伞"},
+        ],
+        "characters": [
+            {"identifier": "甲", "static_features": "青衣"},
+            {"identifier": "乙", "static_features": "白衣"},
+        ],
+        "shots": [
+            {
+                "index": 1,
+                "scene": "庭院",
+                "ff_desc": "甲吹奏玉笛，乙撑油纸伞。",
+                "lf_desc": "甲持玉笛，乙撑油纸伞。",
+                "frame_coverage": {
+                    "ff": {"space_id": "sp_room", "coverage": "full", "included_regions": ["left", "right"], "excluded_regions": []},
+                    "lf": {"space_id": "sp_room", "coverage": "full", "included_regions": ["left", "right"], "excluded_regions": []},
+                    "kfs": [],
+                },
+                "frame_layouts": {
+                    "ff": [
+                        {"name": "甲", "on_screen": True, "presence": "present",
+                         "support": {"id": "sp_room", "region_id": "left"}, "props": ["玉笛"]},
+                        {"name": "乙", "on_screen": True, "presence": "present",
+                         "support": {"id": "sp_room", "region_id": "right"}, "props": ["油纸伞"]},
+                    ],
+                    "lf": [
+                        {"name": "甲", "on_screen": True, "presence": "present",
+                         "support": {"id": "sp_room", "region_id": "left"}, "props": ["玉笛"]},
+                        {"name": "乙", "on_screen": True, "presence": "present",
+                         "support": {"id": "sp_room", "region_id": "right"}, "props": ["油纸伞"]},
+                    ],
+                    "kfs": [],
+                },
+                "frame_prop_states": {
+                    "ff": [
+                        {"id": "p_flute", "state": "held", "holder": "甲", "space_id": "sp_room", "region_id": "left"},
+                        {"id": "p_umbrella", "state": "held", "holder": "乙", "space_id": "sp_room", "region_id": "right"},
+                    ],
+                    "lf": [
+                        {"id": "p_flute", "state": "held", "holder": "甲", "space_id": "sp_room", "region_id": "left"},
+                        {"id": "p_umbrella", "state": "held", "holder": "乙", "space_id": "sp_room", "region_id": "right"},
+                    ],
+                    "kfs": [],
+                },
+            }
+        ],
+    }
+
+    base_ctx = build_spatial_context(script)
+    full_ctx = build_step02a_spatial_context(script)
+    # digest 保持稳定不变
+    assert full_ctx["digest"] == base_ctx["digest"]
+    assert full_ctx["prop_names"] == {"p_flute": "玉笛", "p_umbrella": "油纸伞"}
+
+    review_ctx = compare_v2.frame_review_context(
+        script["shots"][0], "first_frame", script["characters"], spatial_context=full_ctx
+    )
+    assert review_ctx["held_props"] == [
+        {"name": "玉笛", "holder": "甲", "id": "p_flute"},
+        {"name": "油纸伞", "holder": "乙", "id": "p_umbrella"},
+    ]
+    lines = "\n".join(compare_v2._review_context_lines(review_ctx))
+    assert "甲→玉笛；乙→油纸伞" in lines
+
+    # VLM 按规范道具名返回完整可见证据 → 严格绑定并通过
+    payload = _pass_payload(2)
+    payload["support_surface_mismatch"] = {
+        "verdict": "pass", "confidence": 0.9,
+        "evidence": {"visible_contact": "双脚着地", "expected_surface": "地面",
+                     "contact_visibility": "visible", "contact_region": "lower_body"},
+    }
+    payload["held_prop_unsupported"] = {
+        "checks": [
+            {
+                "verdict": "pass", "confidence": 0.9,
+                "evidence": {"subject": "玉笛", "actor": "甲",
+                             "location_in_frame": "画左甲双手处",
+                             "observation": "双手稳握玉笛", "visibility": "visible"},
+            },
+            {
+                "verdict": "pass", "confidence": 0.88,
+                "evidence": {"subject": "油纸伞", "actor": "乙",
+                             "location_in_frame": "画右乙手部",
+                             "observation": "右手紧握伞柄", "visibility": "visible"},
+            },
+        ]
+    }
+    ok_res = compare_v2.parse_compare_v2_verdict(
+        json.dumps(payload, ensure_ascii=False), expected_count=2, review_context=review_ctx
+    )
+    assert ok_res.ok is True and ok_res.needs_review is False and ok_res.has_hallucination is False
+
+    # 未登记道具名仍必须落入 needs_review（绝不放宽校验）
+    bad_payload = dict(payload)
+    bad_payload["held_prop_unsupported"] = {
+        "checks": [
+            {
+                "verdict": "pass", "confidence": 0.9,
+                "evidence": {"subject": "未知兵器", "actor": "甲",
+                             "location_in_frame": "画左", "observation": "可见", "visibility": "visible"},
+            }
+        ]
+    }
+    bad_res = compare_v2.parse_compare_v2_verdict(
+        json.dumps(bad_payload, ensure_ascii=False), expected_count=2, review_context=review_ctx
+    )
+    assert bad_res.ok is True and bad_res.needs_review is True
+
+
+# ============================================================================
+# S7-PRE P5：非 JSON 响应提取容错 + 有限解析重试 + 完整原始响应留痕
+# ============================================================================
+
+def test_p5_extract_json_object_handles_fences_bom_and_outer_braces():
+    from shared.image_qc_parts.compare_v2 import _extract_json_object
+
+    payload = _pass_payload(1)
+    body = json.dumps(payload, ensure_ascii=False)
+
+    # 1) BOM + Markdown 围栏 + 前后说明里夹带干扰花括号
+    noisy = (
+        "\ufeff说明：请忽略示例 {note: ignore}。\n"
+        "```JSON\n"
+        f"{body}\n"
+        "```\n"
+        "补充说明：{summary: done}"
+    )
+    extracted = _extract_json_object(noisy)
+    assert extracted is not None and extracted["person_count_target"] == 1
+
+    # 2) 无围栏但前后均有花括号噪声
+    noisy_plain = f"前导{{非json}} 正式判定：{body} 尾注{{完}}"
+    extracted2 = _extract_json_object(noisy_plain)
+    assert extracted2 is not None and extracted2["person_count_target"] == 1
+
+    # 3) 纯非 JSON 文本仍返回 None
+    assert _extract_json_object("这是一段纯自然语言评审，没有任何 JSON 结构。") is None
+
+
+def test_p5_compare_v2_retries_once_on_non_json_and_preserves_raw_trail(tmp_path, monkeypatch):
+    _set_compare_mode(monkeypatch)
+    monkeypatch.setenv("QC_COMPARE_PARSE_RETRIES", "1")
+    frame = _frame(tmp_path)
+
+    # 场景 A：第 1 次非 JSON，第 2 次重试返回合法 JSON（含 critical 缺陷）→ 严格按规则判 reject，不放宽
+    bad_defect = _pass_payload(1)
+    bad_defect["text_watermark_clean"] = {"pass": False, "reason": "画面顶部出现水印"}
+    responses = iter([
+        "经人工复核，画面顶部有水印，不通过。",
+        f"```json\n{json.dumps(bad_defect, ensure_ascii=False)}\n```",
+    ])
+    prompts_seen: list[str] = []
+
+    def _chat_recover(path, prompt):
+        prompts_seen.append(prompt)
+        return next(responses)
+
+    monkeypatch.setattr(iq, "_opencode_vision_chat", _chat_recover)
+    res_recover = iq.maybe_qc_sync(frame, _shot(), "first_frame", _chars())
+    assert len(prompts_seen) == 2
+    assert "格式纠错重试" in prompts_seen[1]
+    assert res_recover.ok is True
+    assert res_recover.has_hallucination is True
+    assert any(i.category == "text_watermark" and i.severity == "critical" for i in res_recover.issues)
+    assert getattr(res_recover, "parse_retries", 0) == 1
+    assert len(getattr(res_recover, "raw_responses", [])) == 2
+
+    # 场景 B：两次均返回非 JSON → 达到有限重试上限（2 次）后失败收口，sidecar 保留完整原始响应留痕
+    fail_calls: list[int] = []
+
+    def _chat_always_non_json(path, prompt):
+        fail_calls.append(1)
+        return f"非 JSON 回复第 {len(fail_calls)} 次"
+
+    monkeypatch.setattr(iq, "_opencode_vision_chat", _chat_always_non_json)
+    frame2 = _frame(tmp_path, index=3)
+    res_fail = iq.maybe_qc_sync(frame2, _shot(3), "first_frame", _chars())
+    assert len(fail_calls) == 2
+    assert res_fail.ok is False
+    assert "已重试 1 次" in res_fail.error
+    sc_path = iq.write_sidecar(frame2, res_fail)
+    sc_data = json.loads(sc_path.read_text(encoding="utf-8"))
+    assert sc_data["status"] == "qc_call_failed"
+    assert sc_data["parse_retries"] == 1
+    assert "非 JSON 回复第 2 次" in sc_data["raw_result"]
+    assert len(sc_data["raw_responses"]) == 2

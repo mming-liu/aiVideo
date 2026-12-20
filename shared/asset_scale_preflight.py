@@ -19,55 +19,71 @@ from shared.asset_physical_spec import (
     project_asset_physical_spec,
 )
 from shared.asset_ref_compat import (
+    detect_scene_prop_ref_competition,
     evaluate_ref_compatibility,
-    evaluate_scene_ref_embedded_props,
 )
 
 # 每个固有形制对应的正向冲突正则（排除否定语境后命中即拦截）
+# 元组格式：(冲突词, 原因, 适用类别集合或 None 表示不限类别)
 _NEGATION_PREFIX = r"(?:无|没有|并非|不是|严禁(?:出现)?|禁止(?:出现)?|不得(?:出现)?|不要|不擅自(?:加宽成)?|切忌)"
 
-_TRAIT_CONFLICT_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
+# 通用系统构图模板块（由 shared/frame_spec.py 静态注入，含通用举例如“车篷/车厢、船体与船桨等任何部位不得被画框边缘切断”），
+# 扫描资产形制冲突时须剥离，避免通用示例误触发某资产的正向形制冲突。
+_SYSTEM_FRAMING_RULE_RE = re.compile(r"【构图·[^】\n]+】[^。\n]*(?:。|$)")
+_SYSTEM_CROP_EXAMPLE_RE = re.compile(r"（[^）\n]*不得被画框边缘切断[^）\n]*）")
+
+_TRAIT_CONFLICT_SPECS: dict[str, tuple[tuple[str, str, frozenset[str] | None], ...]] = {
     "open_deck": (
-        ("船篷", "无篷/敞口资产出现正向「船篷」描述"),
-        ("乌篷", "无篷/敞口资产出现正向「乌篷」描述"),
-        ("车篷", "敞口资产出现正向「车篷」描述"),
-        ("带篷", "无篷/敞口资产出现正向「带篷」描述"),
-        ("有篷", "无篷/敞口资产出现正向「有篷」描述"),
+        ("船篷", "无篷/敞口资产出现正向「船篷」描述", frozenset({"vehicle_water"})),
+        ("乌篷", "无篷/敞口资产出现正向「乌篷」描述", frozenset({"vehicle_water"})),
+        ("车篷", "敞口资产出现正向「车篷」描述", frozenset({"vehicle_land"})),
+        ("带篷", "无篷/敞口资产出现正向「带篷」描述", None),
+        ("有篷", "无篷/敞口资产出现正向「有篷」描述", None),
     ),
     "narrow_hull": (
-        ("宽敞木船", "窄身船体资产出现「宽敞木船」冲突描述"),
-        ("舱面宽敞", "窄身船体资产出现「舱面宽敞」冲突描述"),
-        ("宽体画舫", "窄身船体资产出现「宽体画舫」冲突描述"),
-        ("宽体木船", "窄身船体资产出现「宽体木船」冲突描述"),
+        ("宽敞木船", "窄身船体资产出现「宽敞木船」冲突描述", None),
+        ("舱面宽敞", "窄身船体资产出现「舱面宽敞」冲突描述", None),
+        ("宽体画舫", "窄身船体资产出现「宽体画舫」冲突描述", None),
+        ("宽体木船", "窄身船体资产出现「宽体木船」冲突描述", None),
     ),
     "flat_bottom": (
-        ("尖底", "平底资产出现「尖底」冲突描述"),
+        ("尖底", "平底资产出现「尖底」冲突描述", None),
     ),
     "pointed_hull": (
-        ("平底", "尖底资产出现「平底」冲突描述"),
+        ("平底", "尖底资产出现「平底」冲突描述", None),
     ),
     "raft_flat": (
-        ("船舱", "木筏/竹筏资产出现「船舱」冲突描述"),
-        ("船舷", "木筏/竹筏资产出现「船舷」冲突描述"),
-        ("宽敞木船", "木筏/竹筏资产出现「宽敞木船」冲突描述"),
+        ("船舱", "木筏/竹筏资产出现「船舱」冲突描述", None),
+        ("船舷", "木筏/竹筏资产出现「船舷」冲突描述", None),
+        ("宽敞木船", "木筏/竹筏资产出现「宽敞木船」冲突描述", None),
     ),
 }
 
 
+def _sanitize_text_for_trait_scan(text: str) -> str:
+    """剥离系统静态构图模板说明，仅保留真实画面与资产描述用于形制冲突扫描."""
+    if not text:
+        return ""
+    cleaned = _SYSTEM_FRAMING_RULE_RE.sub("", text)
+    cleaned = _SYSTEM_CROP_EXAMPLE_RE.sub("", cleaned)
+    return cleaned
+
+
 def _find_affirmative_term(text: str, term: str) -> str:
     """在 text 中查找非否定语境下的 term；命中返回上下文片段，否则返回空串."""
-    if not text or term not in text:
+    cleaned = _sanitize_text_for_trait_scan(text)
+    if not cleaned or term not in cleaned:
         return ""
-    for m in re.finditer(re.escape(term), text):
+    for m in re.finditer(re.escape(term), cleaned):
         start = m.start()
-        prefix = text[max(0, start - 10):start]
+        prefix = cleaned[max(0, start - 10):start]
         if re.search(rf"{_NEGATION_PREFIX}\s*$", prefix):
             continue
         # 若紧跟在“严禁出现X、Y或Z”的并列禁止清单中，也跳过
-        wider_prefix = text[max(0, start - 20):start]
+        wider_prefix = cleaned[max(0, start - 20):start]
         if re.search(r"(?:严禁出现|禁止出现|不得出现)[^。；\n]{0,16}$", wider_prefix):
             continue
-        snippet = text[max(0, start - 12):min(len(text), m.end() + 12)]
+        snippet = cleaned[max(0, start - 12):min(len(cleaned), m.end() + 12)]
         return snippet
     return ""
 
@@ -219,7 +235,9 @@ def check_script_asset_scale_consistency(
                     continue
                 # 2a. 固有形制冲突检查
                 for trait in spec.intrinsic.shape_traits:
-                    for bad_term, reason in _TRAIT_CONFLICT_SPECS.get(trait, ()):
+                    for bad_term, reason, allowed_cats in _TRAIT_CONFLICT_SPECS.get(trait, ()):
+                        if allowed_cats is not None and spec.intrinsic.category not in allowed_cats:
+                            continue
                         evidence = _find_affirmative_term(text, bad_term)
                         if evidence:
                             issues.append(
@@ -299,10 +317,19 @@ def check_script_asset_scale_consistency(
         for s_name, s_data in scenes_map.items():
             if not isinstance(s_data, dict):
                 continue
-            s_meta = s_data.get("ref_spec_meta")
-            if not isinstance(s_meta, dict) or not s_meta.get("embedded_props"):
+            s_meta = s_data.get("ref_spec_meta") if isinstance(s_data.get("ref_spec_meta"), dict) else None
+            has_scene_img = bool(
+                s_data.get("wide")
+                or s_data.get("near")
+                or s_data.get("side")
+                or (isinstance(s_data.get("period_images"), dict) and s_data.get("period_images"))
+                or (s_meta and s_meta.get("embedded_props"))
+            )
+            if not has_scene_img:
                 continue
-            report = evaluate_scene_ref_embedded_props(s_meta, specs)
+            report = detect_scene_prop_ref_competition(
+                s_meta, s_data, specs, scene_name=str(s_name)
+            )
             for blocked_prop in report["blocked_props"]:
                 issues.append(
                     _issue(
@@ -314,12 +341,71 @@ def check_script_asset_scale_consistency(
                         evidence=str(report["results"][blocked_prop].get("status")),
                     )
                 )
+            for pending_prop in report["pending_verify_props"]:
+                issues.append(
+                    _issue(
+                        "scene_ref_prop_competition_unverified",
+                        "advisory",
+                        f"旧场景参考图 {s_name} 缺少内嵌道具 {pending_prop} 规格记录，同框时以独立道具图为准（建议核验）",
+                        asset_name=pending_prop,
+                        field=f"scenes_bank.{s_name}",
+                        evidence=",".join(report["results"][pending_prop].get("reasons") or ()),
+                    )
+                )
 
     hard_count = sum(1 for it in issues if it["severity"] == "hard")
     advisory_count = sum(1 for it in issues if it["severity"] != "hard")
+    advisories = [it for it in issues if it["severity"] != "hard"]
+    hard_issues = [it for it in issues if it["severity"] == "hard"]
     return {
         "ok": hard_count == 0,
         "hard_count": hard_count,
         "advisory_count": advisory_count,
+        "hard_issues": hard_issues,
+        "advisories": advisories,
         "issues": issues,
     }
+
+
+def scope_script_for_preflight(
+    script: dict[str, Any],
+    only_indices: set[int] | None = None,
+) -> dict[str, Any]:
+    """按镜头范围构造只读浅副本供 S5 预检消费（不修改调用方 script）."""
+    if not isinstance(script, dict) or only_indices is None:
+        return script if isinstance(script, dict) else {}
+    wanted = {int(i) for i in only_indices}
+    scoped = dict(script)
+    shots = [
+        sh for sh in (script.get("shots") or ())
+        if isinstance(sh, dict) and sh.get("index") is not None and int(sh["index"]) in wanted
+    ]
+    scoped["shots"] = shots
+    if isinstance(script.get("hook"), dict) and 0 not in wanted:
+        scoped.pop("hook", None)
+    return scoped
+
+
+def load_banks_readonly_for_preflight() -> tuple[dict[str, Any], dict[str, Any]]:
+    """只读加载 props_bank / scenes_bank 数据供 S5 预检消费（不建目录、不写盘）."""
+    props_data: dict[str, Any] = {}
+    scenes_data: dict[str, Any] = {}
+    try:
+        from shared.assets_bank import PropAssetsBank
+
+        pbank = PropAssetsBank()
+        loaded = pbank.load(read_only=True)
+        if isinstance(loaded, dict):
+            props_data = loaded
+    except Exception:
+        props_data = {}
+    try:
+        from shared.assets_bank import SceneAssetsBank
+
+        sbank = SceneAssetsBank()
+        loaded = sbank.load(read_only=True)
+        if isinstance(loaded, dict):
+            scenes_data = loaded
+    except Exception:
+        scenes_data = {}
+    return props_data, scenes_data

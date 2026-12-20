@@ -403,15 +403,33 @@ def build_ref_manifest(paths: list[str], numbered: bool = True, *,
     自然语言指代通用）；False 用「参考图1」（图生图 prompt 风格）。
     """
     entries = []
+    has_scene_ref = False
+    has_prop_ref = False
     for i, p in enumerate(paths or [], start=1):
         label = describe_ref(p, consumer_kind=consumer_kind)
         if label:
             prefix = f"图{i}" if numbered else f"参考图{i}"
             entries.append(f"{prefix}：{label}")
+        norm_p = str(p or "").replace("\\", "/")
+        if "/scenes_bank/" in norm_p or ("ref_sheet_" in norm_p and "_scene" in norm_p):
+            has_scene_ref = True
+        if "/props_bank/" in norm_p or ("ref_sheet_" in norm_p and "_props" in norm_p):
+            has_prop_ref = True
     if not entries:
         return ""
     head = "【参考图说明】以下参考图各司其职，编号严格对应参考图列表顺序，禁止混用用途："
-    return head + "；".join(entries)
+    manifest = head + "；".join(entries)
+    if has_scene_ref and has_prop_ref:
+        from shared.asset_ref_compat import REF_ROLE_CONTRACTS
+
+        manifest += (
+            "。【场景图与道具图职责边界】"
+            + REF_ROLE_CONTRACTS["scene_ref"]["prompt_boundary"]
+            + "；"
+            + REF_ROLE_CONTRACTS["prop_ref"]["prompt_boundary"]
+            + "。"
+        )
+    return manifest
 
 
 def active_image_ref_limit() -> int:

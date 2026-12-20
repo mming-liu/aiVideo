@@ -478,9 +478,15 @@ def frame_review_context(shot: dict | None, frame_kind: str,
                 "appearance": f"{where}：{row['occluded_by']}遮挡，核对位置或可见轮廓，不要求露脸",
             })
     visible = {str(e.get("name") or "").strip() for e in entities}
-    for holder, prop in frame_lost_accessories(frame_world_props(unit, fid, spatial_context)):
+    world_props = frame_world_props(unit, fid, spatial_context)
+    for holder, prop in frame_lost_accessories(world_props):
         if holder in visible:
             ctx["character_states"].append({"name": holder, "appearance": f"不得佩戴已遗失的{prop}"})
+    prop_names_map = (
+        spatial_context.get("prop_names")
+        if isinstance(spatial_context, dict) and isinstance(spatial_context.get("prop_names"), dict)
+        else {}
+    )
     book = unit.get("frame_prop_states")
     rows = book.get(short) if isinstance(book, dict) else None
     if short == "kfs":
@@ -488,11 +494,21 @@ def frame_review_context(shot: dict | None, frame_kind: str,
     for row in rows if isinstance(rows, list) else []:
         if not isinstance(row, dict) or not row.get("id"):
             continue
-        prop = str(row.get("name") or row["id"])
+        pid = str(row["id"]).strip()
+        wrow = world_props.get(pid) if isinstance(world_props.get(pid), dict) else {}
+        resolved_name = (
+            str(row.get("name") or "").strip()
+            or str(wrow.get("reference_name") or "").strip()
+            or str(prop_names_map.get(pid) or "").strip()
+            or pid
+        )
         if row.get("state") == "held" and row.get("holder"):
-            ctx["held_props"].append({"name": prop, "holder": str(row["holder"])})
+            entry_fact = {"name": resolved_name, "holder": str(row["holder"])}
+            if pid and pid != resolved_name:
+                entry_fact["id"] = pid
+            ctx["held_props"].append(entry_fact)
         elif row.get("state") == "altered" and row.get("appearance"):
-            ctx["required_details"].append({"name": prop, "appearance": str(row["appearance"])})
+            ctx["required_details"].append({"name": resolved_name, "appearance": str(row["appearance"])})
     ctx["required_details"] = list({(r["name"], r["appearance"]): r
                                     for r in ctx["required_details"]}.values())
     if not ctx["held_props"]:
@@ -501,6 +517,18 @@ def frame_review_context(shot: dict | None, frame_kind: str,
         for prop in ctx["allowed_props"]:
             if re.search(r"(?:手持|手提|举着|握着|拿着|攥着|手握|手拿|手托|手端|提|握)[^，。；、]{0,8}" + re.escape(prop), desc):
                 ctx["held_props"].append({"name": prop})
+
+    asset_qc_spec = unit.get("asset_qc_spec") if isinstance(unit.get("asset_qc_spec"), dict) else None
+    if asset_qc_spec and str(asset_qc_spec.get("mode") or "").strip().lower() == "prop_asset":
+        ctx["asset_qc_spec"] = dict(asset_qc_spec)
+        target_prop = str(asset_qc_spec.get("target_prop") or "").strip()
+        for candidate in [target_prop, *(asset_qc_spec.get("allowed_props") or ())]:
+            prop_name = str(candidate or "").strip()
+            if prop_name and prop_name not in ctx["allowed_props"]:
+                ctx["allowed_props"].append(prop_name)
+        ctx["shot_scale"] = "asset_studio"
+        ctx["lower_body_crop_allowed"] = False
+        return ctx
 
     kinds: list[str] = []
     for support in ctx["support"]:
@@ -572,6 +600,21 @@ def _review_context_lines(ctx: dict | None) -> list[str]:
     if ctx.get("clean_scale_ref"):
         lines.append(f"参考图{ctx['clean_scale_ref']} = CLEAN_SCALE（经校验的同组干净尺度母帧）。")
     allowed = [str(p) for p in (ctx.get("allowed_props") or []) if str(p or "").strip()]
+    asset_qc_spec = ctx.get("asset_qc_spec") if isinstance(ctx.get("asset_qc_spec"), dict) else None
+    if asset_qc_spec and str(asset_qc_spec.get("mode") or "").strip().lower() == "prop_asset":
+        target_prop = str(asset_qc_spec.get("target_prop") or (allowed[0] if allowed else "")).strip()
+        aliases = [a for a in allowed if a != target_prop]
+        alias_text = f"（别名：{'、'.join(aliases[:6])}）" if aliases else ""
+        cat_text = str(asset_qc_spec.get("category") or "").strip()
+        cat_part = f"；类别：{cat_text}" if cat_text else ""
+        lines.append(
+            f"本帧为白底独立道具资产质检：目标主体道具为「{target_prop}」{alias_text}{cat_part}。"
+            "该目标道具本身属于明确允许且应当完整入画的主体，不得将目标道具本身判为 unspecified_prop_visible。"
+        )
+        lines.append(
+            "资产质检严控项：画面中必须为纯白/干净棚拍背景且 0 人，严格拦截任何人物、手部/手指、"
+            "文字/水印/logo，以及除目标道具外的无关多余道具（无关多余道具仍按 unspecified_prop_visible 严格判 fail）。"
+        )
     if allowed:
         lines.append("本帧允许入画道具（frame spec props）：" + "、".join(allowed[:8]))
     else:
@@ -708,6 +751,21 @@ def _frame_reference_lines(shot: dict | None, frame_kind: str,
     except Exception:
         pass
 
+    asset_qc_spec = shot.get("asset_qc_spec") if isinstance(shot.get("asset_qc_spec"), dict) else None
+    if asset_qc_spec and str(asset_qc_spec.get("mode") or "").strip().lower() == "prop_asset":
+        target_prop = str(asset_qc_spec.get("target_prop") or shot.get("main_subject") or "").strip()
+        allowed_props = [str(p).strip() for p in (asset_qc_spec.get("allowed_props") or ()) if str(p or "").strip()]
+        appearance = str(asset_qc_spec.get("appearance") or "").strip()
+        if target_prop:
+            lines.append(f"资产质检模式：白底独立道具参考图；目标主体道具：{target_prop}")
+        if allowed_props:
+            lines.append("资产允许入画范围（仅目标道具本身）：" + "、".join(allowed_props[:8]))
+        if appearance:
+            lines.append("目标道具规格描述：" + appearance[:300])
+        lines.append("资产人员与手部约束：画面不得出现任何人物、人影、手部或手指（期望人数=0）")
+        lines.append(_text_contract_line({"mode": "forbid_all"}))
+        return lines
+
     try:
         from shared.prompt_facts import extract_frame_text_spec
         lines.append(_text_contract_line(
@@ -720,11 +778,15 @@ def _frame_reference_lines(shot: dict | None, frame_kind: str,
 def _expected_person_count(shot: dict | None, frame_kind: str,
                            characters: list | None, kf_index: int | None,
                            empty_scene: bool) -> int | None:
-    """本帧期望实体人数（空镜=0；复用 legacy 三层路径同一事实源）."""
+    """本帧期望实体人数（空镜/白底道具资产=0；复用 legacy 三层路径同一事实源）."""
     if empty_scene:
         return 0
     if not isinstance(shot, dict):
         return None
+    asset_qc_spec = shot.get("asset_qc_spec") if isinstance(shot.get("asset_qc_spec"), dict) else None
+    if asset_qc_spec and str(asset_qc_spec.get("mode") or "").strip().lower() == "prop_asset":
+        expected_p = asset_qc_spec.get("expected_persons", 0)
+        return int(expected_p) if isinstance(expected_p, int) and not isinstance(expected_p, bool) else 0
     try:
         expected = facade._expected_persons(shot, frame_kind, characters, kf_index=kf_index)
         return facade._adjust_expected_for_shadow(
@@ -884,31 +946,87 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
 # 解析
 # ============================================================================
 
+_COMPARE_PARSE_RETRY_ENV = "QC_COMPARE_PARSE_RETRIES"
+_DEFAULT_COMPARE_PARSE_RETRIES = 1
+_FENCE_BLOCK_RE = re.compile(r"```(?:[^\n`]*)\n?(.*?)```", re.S)
+
+
+def _compare_parse_retries() -> int:
+    """非 JSON 响应解析重试次数（默认 1 次，封顶 2 次，0 表示关闭）."""
+    raw = (os.getenv(_COMPARE_PARSE_RETRY_ENV, "") or "").strip()
+    if not raw:
+        return _DEFAULT_COMPARE_PARSE_RETRIES
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_COMPARE_PARSE_RETRIES
+    return max(0, min(2, val))
+
+
+def _scan_outermost_json_dicts(blob: str) -> list[dict]:
+    """用 JSONDecoder.raw_decode 顺序扫描文本中全部最外层合法 JSON dict（忽略外围说明与干扰花括号）."""
+    decoder = json.JSONDecoder()
+    found: list[dict] = []
+    pos = 0
+    length = len(blob)
+    while pos < length:
+        brace = blob.find("{", pos)
+        if brace < 0:
+            break
+        try:
+            obj, end = decoder.raw_decode(blob, brace)
+        except Exception:
+            pos = brace + 1
+            continue
+        if isinstance(obj, dict):
+            found.append(obj)
+            pos = max(end, brace + 1)
+        else:
+            pos = brace + 1
+    return found
+
+
 def _extract_json_object(raw: str) -> dict | None:
-    """从 VLM 返回文本中提取 JSON 对象（容忍 ```json 围栏/夹带说明）."""
-    text = str(raw or "").strip()
+    """从 VLM 返回文本中安全提取最外层合法 JSON 对象（安全剥离 Markdown 围栏/夹带说明）.
+
+    仅做格式层提取容错，绝不放宽后续字段/类型/证据校验。
+    """
+    text = str(raw or "").lstrip("\ufeff\u200b\u200c\u200d").strip()
     if not text:
         return None
-    candidates: list[str] = [text]
-    if "```" in text:
-        for part in text.split("```"):
-            candidate = part.strip()
-            if not candidate:
-                continue
-            if candidate.lower().startswith("json"):
-                candidate = candidate[4:].strip()
-            candidates.append(candidate)
-    start, end = text.find("{"), text.rfind("}")
-    if 0 <= start < end:
-        candidates.append(text[start:end + 1])
-    for candidate in candidates:
-        try:
-            data = json.loads(candidate)
-        except Exception:
+    try:
+        direct = json.loads(text)
+        if isinstance(direct, dict):
+            return direct
+    except Exception:
+        pass
+
+    found: list[dict] = []
+    # 1. 优先解析 Markdown 代码围栏内片段（支持 ```json / ```JSON / ``` 及多余前后说明）
+    for block in _FENCE_BLOCK_RE.findall(text):
+        cleaned = block.strip()
+        if not cleaned:
             continue
-        if isinstance(data, dict):
-            return data
-    return None
+        try:
+            parsed = json.loads(cleaned)
+            if isinstance(parsed, dict):
+                found.append(parsed)
+                continue
+        except Exception:
+            pass
+        found.extend(_scan_outermost_json_dicts(cleaned))
+
+    # 2. 扫描全文最外层合法 JSON 对象（容忍前言/后语里夹带独立花括号）
+    if not found:
+        found.extend(_scan_outermost_json_dicts(text))
+
+    if not found:
+        return None
+    # 多对象时优先选择包含 compare_v2 协议核心键的对象，否则选键最多/最完整的最外层对象
+    for obj in found:
+        if "person_count_target" in obj:
+            return obj
+    return max(found, key=lambda d: len(d))
 
 
 def _min_evidence_confidence() -> float:
@@ -1129,13 +1247,19 @@ def _resolved_visual_fact(field, evidence, facts):
                       and evidence.get("expected_state") == r["appearance"]]
     else:
         actor = evidence.get("actor")
-        candidates = [r for r in facts if subject == r["name"]
-                      and (not actor or not r.get("holder") or actor == r["holder"])]
+        candidates = [
+            r for r in facts
+            if (subject == r["name"] or (r.get("id") and subject == r["id"]))
+            and (not actor or not r.get("holder") or actor == r["holder"])
+        ]
         if not candidates and not actor:
             # Older models returned holder as subject. Never resolve a group,
             # several held props, or a holder name that is also a prop label.
             aliases = [r for r in facts if subject and subject == r.get("holder")]
-            if len(aliases) == 1 and all(subject != r["name"] for r in facts):
+            if len(aliases) == 1 and all(
+                subject != r["name"] and (not r.get("id") or subject != r["id"])
+                for r in facts
+            ):
                 candidates = aliases
     return candidates[0] if len(candidates) == 1 else None
 
@@ -1612,7 +1736,49 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
         )
         vlm_prompt = build_compare_v2_prompt(
             reference_lines, expected_count=expected, review_lines=review_lines)
-        raw = facade._opencode_vision_chat(sheet_path, vlm_prompt)
+        max_parse_retries = _compare_parse_retries()
+        raw_responses: list[str] = []
+        raw = ""
+        result: QcResult | None = None
+        for attempt in range(max_parse_retries + 1):
+            prompt_to_send = vlm_prompt
+            if attempt > 0:
+                prompt_to_send = (
+                    vlm_prompt
+                    + "\n\n【格式纠错重试】你上一次回复不是合法 JSON 对象。"
+                    "请不要输出任何说明、寒暄或 Markdown 代码围栏，严格只输出一个完整合法的 JSON 对象。"
+                )
+            raw = facade._opencode_vision_chat(sheet_path, prompt_to_send)
+            raw_responses.append(str(raw or ""))
+            result = parse_compare_v2_verdict(
+                raw, expected_count=expected, review_context=review_context)
+            if result.ok or _extract_json_object(raw) is not None:
+                break
+            if attempt < max_parse_retries:
+                try:
+                    from shared import request_events as _req_ev
+                    _req_ev.emit(
+                        "qc_parse_retry",
+                        kind="image_qc",
+                        attempt=attempt + 1,
+                        max_retries=max_parse_retries,
+                        frame_path=str(frame_path),
+                        raw_preview=str(raw or "")[:200],
+                    )
+                except Exception:
+                    pass
+                print(
+                    f"[QC][WARN] compare_v2 返回非 JSON（第 {attempt + 1}/{max_parse_retries + 1} 次），"
+                    f"将进行有限解析重试（保留原始响应留痕）: {frame_path}"
+                )
+        assert result is not None
+        if len(raw_responses) > 1 or not result.ok:
+            result.raw_responses = list(raw_responses)
+            result.parse_retries = len(raw_responses) - 1
+            if not result.ok and len(raw_responses) > 1:
+                result.error = (
+                    f"{result.error}（已重试 {len(raw_responses) - 1} 次仍失败，原始响应已留痕）"
+                )
     except Exception as exc:  # 调用/图片处理失败：软失败，不冒充通过
         failed = QcResult(has_hallucination=False, issues=[], ok=False, raw_result="",
                           error=f"compare_v2 QC 调用失败: {exc}")
@@ -1624,8 +1790,6 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
                 Path(sheet_path).unlink(missing_ok=True)
             except Exception:
                 pass
-    result = parse_compare_v2_verdict(
-        raw, expected_count=expected, review_context=review_context)
     result.compare_inputs = compare_inputs or None
     result.compare_inputs_digest = (
         _compare_inputs_digest(compare_inputs) if compare_inputs else "")

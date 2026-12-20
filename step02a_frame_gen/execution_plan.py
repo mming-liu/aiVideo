@@ -520,7 +520,9 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
                       frames: set[str] | None = None,
                       characters: list | None = None,
                       source_digest: str | None = None,
-                      candidate: dict | None = None) -> dict:
+                      candidate: dict | None = None,
+                      props_bank: dict | None = None,
+                      scenes_bank: dict | None = None) -> dict:
     """构建并重验画面执行计划（纯离线；不写盘、不调 provider）.
 
     ``candidate`` 是待评估的执行细化（``visual_plan``/``frame_layouts``/``prompt``
@@ -638,6 +640,55 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
         ]
         shot_entries.append(entry)
 
+    # S5（S7-PRE P2）：传入实际解析出的参考图库（props_bank / scenes_bank）与最终组装提示词
+    # 执行 0 模型调用物理尺度与形制一致性预检；hard 阻断计划，advisory 单独记录不阻断。
+    from shared.asset_scale_preflight import (
+        check_script_asset_scale_consistency,
+        load_banks_readonly_for_preflight,
+        scope_script_for_preflight,
+    )
+
+    if props_bank is None or scenes_bank is None:
+        _loaded_pb, _loaded_sb = load_banks_readonly_for_preflight()
+        _effective_pb = props_bank if props_bank is not None else _loaded_pb
+        _effective_sb = scenes_bank if scenes_bank is not None else _loaded_sb
+    else:
+        _effective_pb, _effective_sb = props_bank, scenes_bank
+
+    _assembled_for_scale: dict[tuple[int, str], str] = {}
+    for _fr in all_frames:
+        if not isinstance(_fr, dict):
+            continue
+        _s_idx = _fr.get("shot_index")
+        _fk = str(_fr.get("frame") or "")
+        _pr = str(_fr.get("prompt") or "")
+        if _s_idx is not None and _fk and _pr:
+            _assembled_for_scale[(int(_s_idx), _fk)] = _pr
+
+    _scale_preflight = check_script_asset_scale_consistency(
+        scope_script_for_preflight(planned, only_indices),
+        props_bank=_effective_pb,
+        scenes_bank=_effective_sb,
+        assembled_prompts=_assembled_for_scale,
+    )
+    for _hard_item in (_scale_preflight.get("hard_issues") or []):
+        _pref_issue = {
+            "code": str(_hard_item.get("code") or "asset_scale_conflict"),
+            "severity": "reject",
+            "shot_index": _hard_item.get("shot_id"),
+            "asset_name": _hard_item.get("asset_name", ""),
+            "path": str(_hard_item.get("field") or "asset_scale_preflight"),
+            "message": str(_hard_item.get("message") or ""),
+            "evidence": str(_hard_item.get("evidence") or ""),
+        }
+        preflight.append(_pref_issue)
+        for _se in shot_entries:
+            if _hard_item.get("shot_id") is not None and _se["shot_index"] == _hard_item.get("shot_id"):
+                _se["issues"].append(_pref_issue)
+                _se["status"] = "blocked"
+                for _fr in _se.get("frames") or []:
+                    _fr["status"] = "blocked"
+
     # 2026-11-12（复核 P4）：只有**阻塞级**语义 finding 才把计划判成 blocked。
     # advisory 是计划结构记录（例如 `causal_chain` 缺「行动」标签、而镜头里过程完整），
     # 让它在 Step02a 再次拦下合法省略，等于把 Step01 已经通过的结论推翻。
@@ -647,6 +698,17 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
     plan_advisories = [
         adv for s in shot_entries for adv in (s.get("advisories") or [])
     ]
+    for _adv_item in (_scale_preflight.get("advisories") or []):
+        plan_advisories.append({
+            "code": str(_adv_item.get("code") or "asset_scale_advisory"),
+            "severity": "advisory",
+            "blocking": False,
+            "shot_index": _adv_item.get("shot_id"),
+            "asset_name": _adv_item.get("asset_name", ""),
+            "field": str(_adv_item.get("field") or ""),
+            "message": str(_adv_item.get("message") or ""),
+            "evidence": str(_adv_item.get("evidence") or ""),
+        })
     plan = {
         "schema": VISUAL_PLAN_SCHEMA,
         "stage": stage,
@@ -666,18 +728,23 @@ def build_visual_plan(script: dict, *, scope: dict, stage: str = VISUAL_PLAN_STA
             **({"world_state_shots": spatial_context["world_state_shots"],
                 "world_state_digest": script_digest(spatial_context["world_state_shots"])}
                if spatial_context and "world_state_shots" in spatial_context else {}),
+            **({"prop_names": dict(spatial_context["prop_names"])}
+               if spatial_context and isinstance(spatial_context.get("prop_names"), dict) else {}),
         },
+        "asset_scale_preflight": _scale_preflight,
         "checks": {
             "binding": binding_issues,
             "semantic": semantic,
             "preflight": preflight,
             "advisories": plan_advisories,
+            "asset_scale": _scale_preflight,
             "unresolved_gate": unresolved_gate_issues(binding),
         },
         "unresolved": unresolved,
         "feedback": feedback,
         "unverified": [],
         "status": "blocked" if (_semantic_blocking or unresolved_gate_issues(binding)
+                                or _scale_preflight.get("hard_count", 0) > 0
                                 or any(s["status"] == "blocked" for s in shot_entries))
         else "planned",
     }
@@ -721,7 +788,11 @@ def validate_plan_identity(plan: dict, script: dict, *, scope: dict,
     issues.extend(unresolved_gate_issues(binding))
     if plan.get("status") == "blocked":
         issues.extend(i for i in (plan.get("checks") or {}).get("preflight", [])
-                      if i.get("code") == "last_frame_first_frame_missing")
+                      if i.get("code") in ("last_frame_first_frame_missing",
+                                           "shape_trait_conflict",
+                                           "cross_frame_dim_jump",
+                                           "ref_spec_conflict",
+                                           "scene_ref_embedded_prop_conflict"))
         issues.append({"code": "visual_plan_blocked", "severity": "reject",
                        "path": "visual_plan.status",
                        "message": "画面计划存在阻塞项，不得发送生成"})
@@ -772,6 +843,8 @@ def _restore_plan_spatial_context(plan: dict, issues: list[dict]) -> dict | None
                            "message": "Persisted world-state replay fingerprint changed"})
             return None
         rebuilt["world_state_shots"] = world
+    if isinstance(stored.get("prop_names"), dict):
+        rebuilt["prop_names"] = dict(stored["prop_names"])
     return rebuilt
 
 

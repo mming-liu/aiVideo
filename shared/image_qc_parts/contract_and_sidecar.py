@@ -823,6 +823,18 @@ def write_sidecar(frame_path: Path, result: QcResult, *,
     _review = getattr(result, "review", None)
     if final_status == QC_NEEDS_REVIEW_STATUS and isinstance(_review, dict):
         data["review"] = _review
+    # P5（S7-PRE）：解析/调用失败或发生解析重试时保留完整原始响应留痕，方便人工复核
+    _raw_responses = getattr(result, "raw_responses", None)
+    _parse_retries = getattr(result, "parse_retries", 0) or 0
+    if final_status == "qc_call_failed":
+        if getattr(result, "raw_result", ""):
+            data["raw_result"] = str(result.raw_result)[:8000]
+        if isinstance(_raw_responses, list) and _raw_responses:
+            data["raw_responses"] = [str(r)[:4000] for r in _raw_responses]
+    if _parse_retries > 0:
+        data["parse_retries"] = int(_parse_retries)
+        if isinstance(_raw_responses, list) and _raw_responses and "raw_responses" not in data:
+            data["raw_responses"] = [str(r)[:4000] for r in _raw_responses]
     sc.parent.mkdir(parents=True, exist_ok=True)
     tmp = sc.with_name(sc.name + ".tmp")
     try:

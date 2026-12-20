@@ -1191,6 +1191,48 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         _mrt._console(f"  [COMMIT] finalize 未通过：{str(exc)[:160]}")
         return script, summary
 
+    # S5（S7-PRE P2）：Step01 提交前物理尺度与形制一致性预检（0 模型调用）。
+    # hard_count > 0 阻断提交；advisory 单独记入 summary["asset_scale_advisories"] 不阻断。
+    from step01_v2.preflight import check_commit_asset_scale as _check_commit_asset_scale
+
+    _scale_preflight = _check_commit_asset_scale(script, raise_on_hard=False)
+    summary["asset_scale_preflight"] = {
+        "ok": _scale_preflight["ok"],
+        "hard_count": _scale_preflight["hard_count"],
+        "advisory_count": _scale_preflight["advisory_count"],
+    }
+    if _scale_preflight.get("advisories"):
+        summary["asset_scale_advisories"] = list(_scale_preflight["advisories"])
+        _mrt._logger.info(
+            f"[COMMIT] S5 资产尺度预检 advisory={_scale_preflight['advisory_count']}（不阻断提交）"
+        )
+    if _scale_preflight.get("hard_count", 0) > 0:
+        _scale_blocking = [
+            {
+                "code": str(it.get("code") or "asset_scale_conflict"),
+                "severity": "blocking",
+                "shot_id": str(it.get("shot_id")) if it.get("shot_id") is not None else "",
+                "field_path": str(it.get("field") or ""),
+                "message": str(it.get("message") or "资产物理尺度或形制一致性冲突"),
+            }
+            for it in (_scale_preflight.get("hard_issues") or [])
+        ]
+        _scale_detail = "资产物理尺度/形制预检阻断（%d 项 hard）：%s" % (
+            _scale_preflight["hard_count"],
+            "；".join(b["message"] for b in _scale_blocking[:3]),
+        )
+        _mrt._logger.error(f"[COMMIT] x {_scale_detail}")
+        _mfa._clear_staged_dir()
+        _record_pre_audit_blocked(
+            summary,
+            revision=compute_script_revision(script),
+            run_id=run_id,
+            detail=_scale_detail,
+            blocking=_scale_blocking,
+            repair_outcome="asset_scale_preflight_blocked",
+        )
+        return script, summary
+
     # Missing identities are not a creative-semantic disagreement. Stop before
     # sending an audit on an unusable spatial contract; CP2 remains resumable.
     from step01_script_gen.constraints.world_state import spatial_binding_findings

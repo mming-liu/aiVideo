@@ -148,7 +148,7 @@ def _guess_env_material(desc: str) -> str:
 # 从 bank 条目中提取场景数据（供 asset_gen 调用，与 SceneAssetsBank 结构解耦）
 def scene_assets_from_bank(entry: dict) -> dict:
     """把 SceneAssetsBank 条目转成生成器所需 dict."""
-    return {
+    out = {
         "identifier": entry.get("identifier", ""),
         "wide_desc": entry.get("wide_desc", ""),
         "near_desc": entry.get("near_desc", ""),
@@ -157,3 +157,6 @@ def scene_assets_from_bank(entry: dict) -> dict:
         "color_tone": entry.get("color_tone", ""),
         "location": entry.get("location", ""),
     }
+    if isinstance(entry.get("ref_spec_meta"), dict):
+        out["ref_spec_meta"] = entry["ref_spec_meta"]
+    return out

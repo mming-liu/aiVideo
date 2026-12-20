@@ -20,6 +20,11 @@ def build_step02a_spatial_context(script):
         _project_placed_names(world, names, projectable)
     _project_prop_reference_names(world, names, script.get("shots"))
     context["world_state_shots"] = world
+    if names:
+        context["prop_names"] = {
+            pid: nm.strip() for pid, nm in names.items()
+            if isinstance(nm, str) and nm.strip()
+        }
     return context
 
 

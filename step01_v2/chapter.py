@@ -238,6 +238,11 @@ def _compile(source, plan):
     if problems or execution["status"] != speech.STATUS_RESOLVED:
         p = problems[0] if problems else {"code": "speech_contract_missing", "path": "speech"}
         raise SpatialIrError(p["code"], p["path"], p.get("reason", p["code"]))
+    from .preflight import check_commit_asset_scale
+
+    scale_report = check_commit_asset_scale(script, raise_on_hard=True)
+    if scale_report.get("advisory_count", 0) > 0:
+        script["asset_scale_advisories"] = list(scale_report.get("advisories") or [])
     return script, ledger
 
 
