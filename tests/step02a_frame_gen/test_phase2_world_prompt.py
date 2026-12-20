@@ -159,7 +159,7 @@ def test_vehicle_frame_gives_visual_hull_shape_and_same_depth_width_instead_of_n
     ctx = build_step02a_spatial_context(script)
     p = compose_frame_prompt(shot, [{"identifier": "甲某"}], "first_frame", spatial_context=ctx)
     assert "同一载具参考保留可见船头形状、船舷线和舱板布局" in p
-    assert "同一景深保证甲板横向余量" in p
+    assert "同一景深保持既定船宽比例" in p
     assert "近处可裁船体但不缩窄" in p
 
 

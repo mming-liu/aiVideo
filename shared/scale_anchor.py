@@ -242,7 +242,15 @@ def load_registry(work_dir: str | Path | None = None) -> dict:
     groups = raw.get("groups")
     if not isinstance(groups, dict):
         groups = {}
-    return {"schema": SCHEMA, "script_fingerprint": fingerprint, "groups": groups}
+    entity_anchors = raw.get("entity_anchors")
+    if not isinstance(entity_anchors, dict):
+        entity_anchors = {}
+    return {
+        "schema": SCHEMA,
+        "script_fingerprint": fingerprint,
+        "groups": groups,
+        "entity_anchors": entity_anchors,
+    }
 
 
 def save_registry(registry: dict, work_dir: str | Path | None = None) -> Path | None:
@@ -255,6 +263,7 @@ def save_registry(registry: dict, work_dir: str | Path | None = None) -> Path | 
         "script_fingerprint": script_fingerprint(),
         "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "groups": registry.get("groups") or {},
+        "entity_anchors": registry.get("entity_anchors") or {},
     }
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -468,7 +477,7 @@ def register_existing_anchors(tasks: list[dict], *,
         else:
             rejected[key] = "no_clean_vehicle_candidate"
     if changed:
-        save_registry({"groups": groups}, work_dir)
+        save_registry({"groups": groups, "entity_anchors": registry.get("entity_anchors") or {}}, work_dir)
     return {"groups": groups, "registered": registered,
             "warmup": sorted(set(warmup)), "rejected": rejected}
 
@@ -495,8 +504,150 @@ def register_generated_anchor(shot: dict, *, work_dir: str | Path | None = None,
     if not is_frame_usable(path) or not _qc_passed(path):
         return False
     groups[key] = _record_for(shot, frame_kind, path, reasons)
-    save_registry({"groups": groups}, work_dir)
+    save_registry({"groups": groups, "entity_anchors": registry.get("entity_anchors") or {}}, work_dir)
     return True
+
+
+# ---------------------------------------------------------------------------
+# S4：通用道具比例母帧（按实体身份 + spec_version 隔离，区分参考角色）
+# ---------------------------------------------------------------------------
+
+ENTITY_ANCHOR_ROLES = ("appearance", "scale", "continuity")
+
+
+def entity_group_key(
+    entity_id: str,
+    spec_version: str,
+    *,
+    category: str = "",
+    scene: str = "",
+    time_of_day: str = "",
+    role: str = "scale",
+) -> str:
+    """通用道具母帧隔离键：按实体 ID + 规格版本 + 角色隔离，避免同类不同实体混用."""
+    eid = str(entity_id or "").strip()
+    ver = str(spec_version or "").strip()
+    if not eid or not ver:
+        return ""
+    norm_role = role if role in ENTITY_ANCHOR_ROLES else "scale"
+    return "|".join(
+        [
+            str(scene or "").strip(),
+            str(time_of_day or "").strip(),
+            str(category or "").strip(),
+            eid,
+            ver,
+            norm_role,
+        ]
+    )
+
+
+def register_entity_scale_anchor(
+    entity_id: str,
+    spec_version: str,
+    anchor_path: str | Path,
+    *,
+    category: str = "",
+    scene: str = "",
+    time_of_day: str = "",
+    shot_index: int = 0,
+    frame_kind: str = "first_frame",
+    role: str = "scale",
+    work_dir: str | Path | None = None,
+    check_qc: bool = True,
+) -> bool:
+    """为任意通用道具注册按实体身份与 spec_version 隔离的比例/外观/连续性母帧."""
+    key = entity_group_key(
+        entity_id,
+        spec_version,
+        category=category,
+        scene=scene,
+        time_of_day=time_of_day,
+        role=role,
+    )
+    if not key:
+        return False
+    frame = Path(anchor_path)
+    if not is_frame_usable(frame):
+        return False
+    if check_qc and not _qc_passed(frame):
+        return False
+    digest = _sha256(frame)
+    if not digest:
+        return False
+
+    registry = load_registry(work_dir)
+    entity_anchors = dict(registry.get("entity_anchors") or {})
+    entity_anchors[key] = {
+        "anchor_path": str(frame),
+        "entity_id": str(entity_id).strip(),
+        "spec_version": str(spec_version).strip(),
+        "category": str(category or "").strip(),
+        "scene": str(scene or "").strip(),
+        "time_of_day": str(time_of_day or "").strip(),
+        "role": role if role in ENTITY_ANCHOR_ROLES else "scale",
+        "shot": int(shot_index),
+        "frame_kind": str(frame_kind or "first_frame"),
+        "sha256": digest,
+        "eligible": True,
+        "registered_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    save_registry(
+        {"groups": registry.get("groups") or {}, "entity_anchors": entity_anchors},
+        work_dir,
+    )
+    return True
+
+
+def resolve_entity_scale_anchor(
+    entity_id: str,
+    spec_version: str,
+    *,
+    category: str = "",
+    scene: str = "",
+    time_of_day: str = "",
+    current_shot_index: int = -1,
+    role: str = "scale",
+    work_dir: str | Path | None = None,
+    check_qc: bool = True,
+) -> str:
+    """解析通用道具的隔离母帧；实体/规格版本/文件哈希不符或母帧自引用时返回空串."""
+    key = entity_group_key(
+        entity_id,
+        spec_version,
+        category=category,
+        scene=scene,
+        time_of_day=time_of_day,
+        role=role,
+    )
+    if not key:
+        return ""
+    registry = load_registry(work_dir)
+    rec = (registry.get("entity_anchors") or {}).get(key)
+    if not isinstance(rec, dict):
+        return ""
+    if str(rec.get("entity_id") or "") != str(entity_id).strip():
+        return ""
+    if str(rec.get("spec_version") or "") != str(spec_version).strip():
+        return ""
+    try:
+        if current_shot_index >= 0 and int(rec.get("shot", -2)) == int(current_shot_index):
+            return ""
+    except (TypeError, ValueError):
+        pass
+    path = str(rec.get("anchor_path") or "")
+    if not path:
+        return ""
+    frame = Path(path)
+    if not is_frame_usable(frame):
+        return ""
+    recorded = str(rec.get("sha256") or "")
+    current = _sha256(frame)
+    if not recorded or not current or recorded != current:
+        return ""
+    if check_qc and not _qc_passed(frame):
+        return ""
+    return str(frame)
 
 
 def anchor_summary(work_dir: str | Path | None = None) -> dict:
@@ -521,5 +672,6 @@ def anchor_summary(work_dir: str | Path | None = None) -> dict:
         "schema": SCHEMA,
         "script_fingerprint": registry.get("script_fingerprint") or "",
         "group_count": len(out),
+        "entity_anchor_count": len(registry.get("entity_anchors") or {}),
         "groups": out,
     }
