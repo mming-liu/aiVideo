@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 
 from shared.asset_physical_spec import project_asset_physical_spec
 from shared.asset_ref_compat import (
@@ -74,9 +75,12 @@ def test_decouple_strips_dependent_structures_states_and_light_by_category():
         assert literal not in wide, literal
         assert literal not in near, literal
 
-    # 固定自然与建筑环境完整保留
-    for fixed in ("开阔河湾水面", "青石码头", "岸边垂柳", "荷叶", "石桥", "青瓦屋舍", "路边"):
+    # 固定自然与建筑环境完整保留；整子句剥离后不再保留「路边」等无主语残片
+    for fixed in ("开阔河湾水面", "青石码头", "岸边垂柳", "荷叶", "石桥", "青瓦屋舍"):
         assert fixed in wide, fixed
+    wide_body = wide.split("【场景参考图职责边界】")[0]
+    for orphan in ("路边", "石桌", "停在"):
+        assert orphan not in wide_body, orphan
     for fixed in ("青石台阶", "水面波纹", "岸边荷叶"):
         assert fixed in near, fixed
     assert "【场景参考图职责边界】" in wide
@@ -213,8 +217,10 @@ def test_build_period_scene_strips_conflicting_sky_and_light_for_dusk_night_day(
         ):
             assert term not in dusk[field], (field, term)
     assert "黄昏" in dusk["wide_desc"]
-    for fixed in ("开阔河湾水面", "垂柳", "石桥", "溪流", "远山", "荷叶"):
+    for fixed in ("开阔河湾水面", "垂柳", "石桥", "溪流", "远山"):
         assert fixed in dusk["wide_desc"], fixed
+    # 冷蓝月光整句剥离后不再残留无主语的「荷叶」片段
+    assert "荷叶" not in dusk["wide_desc"]
     assert "石阶" in dusk["near_desc"] and "水面" in dusk["near_desc"]
     assert "远山" in dusk["side_desc"] and "溪流" in dusk["side_desc"]
 
@@ -226,8 +232,10 @@ def test_build_period_scene_strips_conflicting_sky_and_light_for_dusk_night_day(
         ):
             assert term not in night[field], (field, term)
     assert "深夜" in night["wide_desc"]
-    for fixed in ("开阔河湾水面", "垂柳", "石桥", "溪流", "远山", "荷叶", "院墙"):
+    for fixed in ("开阔河湾水面", "垂柳", "石桥", "溪流", "远山", "荷叶"):
         assert fixed in night["wide_desc"], fixed
+    # 黄昏夕照分句整句剥离后不再残留无主语的「院墙」片段
+    assert "院墙" not in night["wide_desc"]
 
     day = _build_period_scene(scene, "day")
     for field in ("wide_desc", "near_desc", "side_desc"):
@@ -344,3 +352,169 @@ def test_decouple_then_period_build_then_generator_prompts_are_clean():
         assert "【场景参考图职责边界】" in prompt
     assert "开阔河湾水面" in captured[0]
     assert "近景石阶与水面" in captured[1]
+
+
+def test_decouple_whole_clause_strip_cleans_fragments_brackets_and_heat_light():
+    """含修饰语/括号/量词/方位的混合分句整段剥离，只保留干净固定环境."""
+    props = {
+        "测试木舟": _prop(
+            "测试木舟", "船", "窄身敞口木舟，长4.2米、宽1.2米", ("测试木舟", "木舟")
+        ),
+        "测试灯笼": _prop(
+            "测试灯笼", "灯具", "竹骨纸面灯笼，暖光照明", ("测试灯笼", "灯笼")
+        ),
+    }
+    scene = {
+        "identifier": "河湾渡口",
+        "location": "河湾渡口",
+        "time_of_day": "黄昏",
+        "weather": "微风",
+        "color_tone": "暖橙余晖",
+        "wide_desc": (
+            "水面波光粼粼，荷叶连片，柳树低垂，青瓦房屋错落。"
+            "泊于荷叶间的窄身敞口测试木舟，"
+            "（可容2-3人）泊于荷叶之间，"
+            "船头探向湖面，"
+            "柳条覆于舟上，"
+            "荷叶在船外暗影中摇曳，"
+            "堤上几盏测试灯笼，"
+            "暖光映在岸边，"
+            "窗棂透出灯火，"
+            "夕阳暖光洒在湖面。"
+        ),
+        "near_desc": (
+            "近景水面与石阶，荷叶田田。"
+            "船头探向湖面，柳条覆于舟上，荷叶在船外暗影中摇曳，"
+            "堤上几盏测试灯笼。"
+        ),
+    }
+    decoupled, excluded = decouple_scene_prompt_from_movable_props(scene, props)
+    assert set(excluded) == {"测试木舟", "测试灯笼"}
+    wide = decoupled["wide_desc"]
+    near = decoupled["near_desc"]
+    wide_body = wide.split("【场景参考图职责边界】")[0]
+    near_body = near.split("【场景参考图职责边界】")[0]
+
+    # 固定地理/建筑与纯自然天光完整保留（灯笼局部暖光被剥离但不误伤夕阳暖光）
+    for fixed in (
+        "水面波光粼粼", "荷叶连片", "柳树低垂", "青瓦房屋错落", "夕阳暖光洒在湖面",
+    ):
+        assert fixed in wide_body, fixed
+    for fixed in ("近景水面与石阶", "荷叶田田"):
+        assert fixed in near_body, fixed
+
+    for residual in (
+        "测试木舟", "窄身", "敞口", "泊于", "可容", "2-3人",
+        "探向湖面", "覆于舟上", "船外", "几盏", "测试灯笼",
+        "暖光映", "窗棂", "灯火", "堤上",
+    ):
+        assert residual not in wide_body, residual
+    for residual in (
+        "探向湖面", "覆于舟上", "船外", "几盏", "测试灯笼", "荷叶在船外",
+    ):
+        assert residual not in near_body, residual
+
+    for body in (wide_body, near_body):
+        assert body.count("（") == body.count("）")
+        assert body.count("(") == body.count(")")
+        assert "（）" not in body and "()" not in body
+        assert not re.search(r"[，、；;]{2,}", body), body
+        assert not re.search(r"[，、；;][。！？!?]", body), body
+        assert not re.search(r"^[，、；;。！？!?]", body), body
+        assert body.endswith("。"), body
+
+
+def test_strip_terms_cleans_unclosed_brackets_and_short_fragments():
+    from shared.asset_ref_compat import strip_terms_preserving_fixed_env
+
+    cleaned = strip_terms_preserving_fixed_env(
+        "水面平静，窗棂，远处青瓦房屋（木构，灯火通明。",
+        ["灯火"],
+    )
+    assert cleaned == "水面平静，远处青瓦房屋木构。"
+
+    cleaned_brackets = strip_terms_preserving_fixed_env(
+        "水面平静，可容2-3人）泊于荷叶之间，灯火通明。",
+        ["可容", "泊于", "灯火"],
+    )
+    assert cleaned_brackets == "水面平静。"
+
+    # 并列结构中未命中的独立固定环境子句保留，命中一侧整段丢弃
+    cleaned_coord = strip_terms_preserving_fixed_env(
+        "开阔河湾水面与测试木舟，测试灯笼。",
+        ["测试木舟", "测试灯笼"],
+    )
+    assert cleaned_coord == "开阔河湾水面。"
+
+
+def test_period_rewrite_strips_extended_sky_color_conflicts_by_whole_clause():
+    from step02a_frame_gen.asset_gen import _build_period_scene
+
+    scene = {
+        "identifier": "河湾渡口",
+        "location": "河湾渡口",
+        "weather": "微风",
+        "time_of_day": "黄昏至夜晚",
+        "color_tone": "混合",
+        "wide_desc": (
+            "开阔河湾水面与垂柳，石桥横跨溪流，远山青翠。"
+            "红日半没，余晖将云层染成烟红，残日余光染红山脊，"
+            "落霞与火烧云铺展，晚风拂过，金光与金边闪烁，日影西斜。"
+            "光线从画左低角度斜照，荷叶边缘镀金。"
+            "入夜后转为冷蓝月色，弦月斜挂天边，星光初现，月光从画上方洒落，水面碎月摇晃。"
+            "残星点点，星影稀疏，夜风轻拂，夜雾弥漫，夜露凝结，月影摇曳，月轮低悬。"
+        ),
+        "near_desc": (
+            "近景水面与石阶，荷叶连片。"
+            "红日半没，余晖将云层染成烟红，光线从画左低角度斜照，荷叶边缘镀金，"
+            "水面碎月摇晃，月影婆娑，月轮低垂。"
+        ),
+    }
+    dusk = _build_period_scene(scene, "dusk")
+    night = _build_period_scene(scene, "night")
+    day = _build_period_scene(scene, "day")
+
+    for field in ("wide_desc", "near_desc"):
+        for term in ("碎月", "月影", "月轮", "残星", "星影", "夜风", "夜雾", "夜露"):
+            assert term not in dusk[field], (field, term)
+        for term in (
+            "红日", "残日", "落霞", "烟红", "火烧云", "晚风", "金光",
+            "镀金", "金边", "低角度斜照", "斜照", "日影", "余光",
+        ):
+            assert term not in night[field], (field, term)
+        for term in (
+            "红日", "残日", "落霞", "烟红", "镀金", "余光",
+            "低角度斜照", "斜照", "碎月", "月影", "月轮",
+        ):
+            assert term not in day[field], (field, term)
+
+    # 跨时段分句整句清除，不留「云层染成」「半没」「边缘镀金」等残片
+    for literal in (
+        "红日半没", "余晖将云层染成烟红", "云层染成", "半没",
+        "光线从画左低角度斜照", "荷叶边缘镀金", "边缘镀金", "低角度斜照",
+    ):
+        assert literal not in night["wide_desc"], literal
+        assert literal not in day["wide_desc"], literal
+    for field in ("wide_desc", "near_desc"):
+        assert "水面碎月摇晃" not in dusk[field], field
+        assert "水面碎月摇晃" not in day[field], field
+
+    # 目标时段允许的既有天象保留：dusk 保留夕阳暖光；night 保留冷蓝月夜
+    for allowed in ("红日半没", "云层染成烟红", "荷叶边缘镀金"):
+        assert allowed in dusk["wide_desc"], allowed
+    assert "冷蓝月色" in night["wide_desc"]
+    assert "水面碎月摇晃" in night["wide_desc"]
+    assert "水面碎月摇晃" in night["near_desc"]
+
+    # 固定环境描述完整保留，标点无孤立残片
+    for fixed in ("开阔河湾水面", "垂柳", "石桥", "溪流", "远山"):
+        assert fixed in dusk["wide_desc"], fixed
+        assert fixed in night["wide_desc"], fixed
+        assert fixed in day["wide_desc"], fixed
+    assert "近景水面与石阶" in dusk["near_desc"]
+    assert "荷叶连片" in night["near_desc"]
+    for output in (dusk, night, day):
+        for field in ("wide_desc", "near_desc"):
+            body = output[field]
+            assert not re.search(r"[，、；;]{2,}", body), (field, body)
+            assert not re.search(r"[，、；;][。！？!?]", body), (field, body)

@@ -143,6 +143,8 @@ _PROP_DEPENDENT_TERMS: dict[str, tuple[str, ...]] = {
         "桨", "篷", "帆", "船舵", "船锚", "缆绳", "跳板", "船灯",
         # 局部状态与依附物
         "船内", "舱中", "舱口", "舷窗", "渔网", "鱼篓",
+        "船外", "舱外", "舟上", "舟中", "舟内", "舟尾", "舟头",
+        "泊于", "停泊", "停靠", "敞口", "窄身", "载客", "可容",
     ),
     "land_vehicle": (
         "车厢", "车篷", "车顶", "车头", "车尾", "车轮", "车辕", "车板", "车沿", "车帮",
@@ -154,6 +156,7 @@ _PROP_DEPENDENT_TERMS: dict[str, tuple[str, ...]] = {
         "炉光", "火光", "火盆", "火炉", "炭炉", "炭盆", "炉灶", "灶火", "灶膛", "灶台",
         "灶口", "炭火暖光", "炉火暖光", "灯焰", "烛火", "烛光", "灯芯", "灯罩", "灯影",
         "灯盏", "灯油", "烛台", "灯座", "灯光", "灯火", "火把", "篝火", "火堆",
+        "暖光映", "烛影", "火光映", "几盏",
     ),
     "tableware": (
         "酒渍", "酒杯", "杯盘", "碗碟", "茶盏", "酒盏", "茶具", "酒具", "碗筷", "筷子",
@@ -165,23 +168,20 @@ _PROP_DEPENDENT_TERMS: dict[str, tuple[str, ...]] = {
     ),
 }
 
-# 分句/子句切分与混合分句中的谓语边界（用于只保留固定环境片段）.
-_CLAUSE_SPLIT_RE = re.compile(r"([，。；;！？!?\n])")
-_SUBCLAUSE_SPLIT_RE = re.compile(
-    r"(?:、|以及|还有|并且|而且|同时|旁边|旁侧|附近|周围|四周|远处|近处|上方|下方|"
-    r"左侧|右侧|中间|与|和|及|旁)"
+# 分句切分：句末标点（。！？；）与句内分句标点（，、）；不切 ASCII 小数点以保护尺寸数值.
+_CLAUSE_TOKEN_RE = re.compile(r"[^，、。；;！？!?,\n]+|[，、。；;！？!?,\n]+")
+# 句内并列结构：仅当显式并列且前/后独立子句本身完全未命中时才保留未命中部分.
+_COORDINATE_SPLIT_RE = re.compile(r"(?:以及|还有|并且|而且|同时|与|和|及|并)")
+_BRACKET_OPEN_CHARS = "（("
+_BRACKET_CLOSE_CHARS = "）)"
+_PLAIN_CHAR_RE = re.compile(r"[0-9A-Za-z\u4e00-\u9fff]")
+# 短残片判定用：长度 <= 3 且不含任何谓语/存在动词标记，视为无主语名词残片.
+_PREDICATE_HINT_RE = re.compile(
+    r"(?:是|有|在|为|见|现|露|成|映|照|洒|落|挂|飘|摇|晃|浮|漂|流|淌|荡|漾|吹|拂|"
+    r"铺|覆|连|环|绕|垂|低|横|斜|立|坐|卧|开|合|满|透|染|泛|闪|跳|响|鸣|飞|游|"
+    r"长|生|散|聚|堆|摆|放|盛|装|架|靠|系|贴|遮|挡|带|含|起|来|去|着|了|过|"
+    r"笼|弥|缭|升|残|留|缀|沉|泊|停|驶|行|延|伸|展|候)"
 )
-_PREDICATE_SPLIT_RE = re.compile(
-    r"(?:映着|映红了?|映照|照亮了?|洒在|洒满|洒下|照在|照进|照着|投下|落在|停在|停泊|停靠|"
-    r"停放|停着|放在|放着|摆在|摆着|摆满|挂在|悬在|挂着|挂满|晾着|堆着|堆满|铺着|"
-    r"倒在|立着|立在|插着|插在|燃着|冒着|盛着|装着|搁着|搁在|架着|架在|靠着|"
-    r"系着|系在|贴着|贴在|浮着|浮在|漂着|漂在|倒映|反射|笼罩|弥漫|缭绕|升起|飘散|"
-    r"闪烁|跳动|摇曳|晃动|散发|透出|泛着|铺满|映衬|照耀|照射|映出|映入|染红了?|染上|"
-    r"残留|沾着|沾染|留有|留着|洒着|倒着|盛满|装满|燃起|的光|暖光|微光|光亮|光线|"
-    r"光影|灯影|余晖|时分|之时|之际)"
-)
-_EDGE_LEAD_PARTICLES_RE = re.compile(r"^(?:下的|上的|中的|里的|内的|旁的|边的)+")
-_EDGE_PARTICLES_RE = re.compile(r"^[的地得了着被把将与和及并而在有]+|[的地得了着被把将与和及并而在有]+$")
 
 
 def get_ref_role_contract(role_type: str) -> dict[str, Any]:
@@ -591,63 +591,113 @@ def _has_content_fixed_env(text: str, fixed_env_hints: tuple[str, ...]) -> bool:
     return _has_fixed_env(text, fixed_env_hints)
 
 
-def _clean_fragment(text: str) -> str:
-    s = str(text or "").strip(" \t，。；;、！？!?：:")
-    s = _EDGE_LEAD_PARTICLES_RE.sub("", s)
-    s = _EDGE_PARTICLES_RE.sub("", s)
-    return s.strip(" \t，。；;、！？!?：:")
+def _strip_unmatched_brackets(text: str) -> str:
+    """移除未配对的圆括号字符（兼容全/半角）；成对括号原样保留."""
+    chars = list(str(text or ""))
+    stack: list[int] = []
+    paired: set[int] = set()
+    for idx, ch in enumerate(chars):
+        if ch in _BRACKET_OPEN_CHARS:
+            stack.append(idx)
+        elif ch in _BRACKET_CLOSE_CHARS:
+            if stack:
+                paired.add(stack.pop())
+                paired.add(idx)
+    return "".join(
+        ch for idx, ch in enumerate(chars)
+        if ch not in "（）()" or idx in paired
+    )
 
 
-def _append_remaining_pieces(
-    fragment: str,
-    terms: list[str],
-    hints: tuple[str, ...],
-    kept: list[str],
-) -> None:
-    """移除片段中的命中词后，只保留仍含固定环境提示的残余片段."""
-    spans = _term_spans(fragment, terms)
-    cursor = 0
-    pieces: list[str] = []
-    for start, end in spans:
-        if start > cursor:
-            pieces.append(fragment[cursor:start])
-        cursor = max(cursor, end)
-    if cursor < len(fragment):
-        pieces.append(fragment[cursor:])
-    for piece in pieces:
-        cleaned = _clean_fragment(piece)
-        if cleaned and not _hits_any_term(cleaned, terms) and _has_content_fixed_env(cleaned, hints):
-            if cleaned not in kept:
-                kept.append(cleaned)
+def _sanitize_kept_clause(text: str) -> str:
+    """清理首尾标点、未闭合括号与无谓语短名词残片；无有效内容时返回空串."""
+    s = str(text or "").strip(" \t\r\n，、。；;！？!?：:,.")
+    if not s:
+        return ""
+    s = _strip_unmatched_brackets(s)
+    s = re.sub(r"^[的地得着了]+", "", s)
+    s = re.sub(r"[的地得着了]+$", "", s)
+    s = s.strip(" \t\r\n，、。；;！？!?：:,.")
+    if not s:
+        return ""
+    if len(_PLAIN_CHAR_RE.findall(s)) <= 3 and not _PREDICATE_HINT_RE.search(s):
+        return ""
+    return s
 
 
-def _strip_mixed_clause(
+def _split_hit_clause(
     clause: str,
     terms: list[str],
     hints: tuple[str, ...],
 ) -> list[str]:
+    """整子句剥离：命中分句整段丢弃.
+
+    例外：该分句以显式并列结构隔开，且前/后独立子句本身完全未命中并含固定环境信息时，
+    仅保留该未命中的独立子句，绝不按词区间拼接命中分句的半截碎片.
+    """
+    segments = [str(seg or "").strip() for seg in _COORDINATE_SPLIT_RE.split(clause)]
+    segments = [seg for seg in segments if seg]
+    if len(segments) <= 1:
+        return []
     kept: list[str] = []
-    segments = [seg for seg in _SUBCLAUSE_SPLIT_RE.split(clause) if str(seg or "").strip()]
-    for segment in segments:
-        segment = segment.strip(" \t，。；;、！？!?：:")
-        if not segment:
+    for seg in segments:
+        if _hits_any_term(seg, terms):
             continue
-        if not _hits_any_term(segment, terms):
-            if _has_content_fixed_env(segment, hints) and segment not in kept:
-                kept.append(segment)
+        if not _has_content_fixed_env(seg, hints):
             continue
-        fragments = [f for f in _PREDICATE_SPLIT_RE.split(segment) if str(f or "").strip()]
-        for fragment in fragments:
-            fragment = fragment.strip(" \t，。；;、！？!?：:")
-            if not fragment:
-                continue
-            if not _hits_any_term(fragment, terms):
-                cleaned = _clean_fragment(fragment)
-                if cleaned and _has_content_fixed_env(cleaned, hints) and cleaned not in kept:
-                    kept.append(cleaned)
-                continue
-            _append_remaining_pieces(fragment, terms, hints, kept)
+        cleaned = _sanitize_kept_clause(seg)
+        if cleaned and not _hits_any_term(cleaned, terms) and cleaned not in kept:
+            kept.append(cleaned)
     return kept
+
+
+def _pick_gap_separator(puncts: list[str]) -> str:
+    joined = "".join(str(p or "") for p in puncts)
+    for ch in joined:
+        if ch in "。！？":
+            return ch
+    for ch in joined:
+        if ch == "!":
+            return "！"
+        if ch == "?":
+            return "？"
+    if "；" in joined or ";" in joined:
+        return "；"
+    return "，"
+
+
+def _pick_trailing_separator(puncts: list[str]) -> str:
+    joined = "".join(str(p or "") for p in puncts)
+    for ch in joined:
+        if ch in "。！？":
+            return ch
+    for ch in joined:
+        if ch == "!":
+            return "！"
+        if ch == "?":
+            return "？"
+    return ""
+
+
+def _tokenize_clauses(raw: str) -> list[tuple[str, str]]:
+    tokens = _CLAUSE_TOKEN_RE.findall(raw)
+    pairs: list[tuple[str, str]] = []
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if not tok.strip() or tok[0] in "，、。；;！？!?,\n":
+            idx += 1
+            continue
+        clause = str(tok).strip()
+        punct = ""
+        if idx + 1 < len(tokens) and tokens[idx + 1] and tokens[idx + 1][0] in "，、。；;！？!?,\n":
+            punct = tokens[idx + 1]
+            idx += 2
+        else:
+            idx += 1
+        if clause:
+            pairs.append((clause, punct))
+    return pairs
 
 
 def strip_terms_preserving_fixed_env(
@@ -656,7 +706,12 @@ def strip_terms_preserving_fixed_env(
     *,
     fixed_env_hints: tuple[str, ...] | None = None,
 ) -> str:
-    """移除命中术语的分句/子句，同时保留固定自然与建筑环境；变空时返回空串（不回退 raw）."""
+    """移除命中术语的分句/子句，同时保留固定自然与建筑环境；变空时返回空串（不回退 raw）.
+
+    整子句剥离：按句末标点（。！？；）与句内分句标点（，、）切分后，凡命中待剥离词的分句
+    整段丢弃；仅当分句用显式并列结构隔开且前后独立子句本身完全未命中时才保留未命中部分。
+    剥离后清理孤立短名词残片、未闭合括号与不规范标点。
+    """
     raw = str(text or "").strip()
     if not raw:
         return ""
@@ -664,34 +719,48 @@ def strip_terms_preserving_fixed_env(
     if not normalized:
         return raw
     hints = fixed_env_hints or _FIXED_ENVIRONMENT_HINTS
-    parts = _CLAUSE_SPLIT_RE.split(raw)
-    out: list[tuple[str, str]] = []
-    idx = 0
-    while idx < len(parts):
-        clause = parts[idx]
-        punct = parts[idx + 1] if idx + 1 < len(parts) else ""
-        idx += 2
-        stripped = str(clause or "").strip()
-        if not stripped:
-            continue
-        if not _hits_any_term(stripped, normalized):
-            out.append((stripped, punct))
-            continue
-        kept = _strip_mixed_clause(stripped, normalized, hints)
-        if not kept:
-            continue
-        out.append(("，".join(kept), punct))
-    if not out:
+    pairs = _tokenize_clauses(raw)
+    if not pairs:
         return ""
-    joined = "".join(piece + punct for piece, punct in out)
-    joined = re.sub(r"[，、；;]{2,}", "，", joined)
-    joined = re.sub(r"[，、；;]+([。！？!?])", r"\1", joined)
-    joined = re.sub(r"^[，、；;。！？!?\s]+", "", joined)
-    joined = re.sub(r"[，、；;：:\s]+$", "", joined)
-    if joined and not joined.endswith(("。", "！", "？", ".", "!", "?")):
-        if raw.rstrip().endswith(("。", "！", "？", ".", "!", "?")):
-            joined += "。"
-    return joined
+    if not any(_hits_any_term(clause, normalized) for clause, _ in pairs):
+        return raw
+
+    processed: list[tuple[list[str], str]] = []
+    for clause, punct in pairs:
+        if not _hits_any_term(clause, normalized):
+            cleaned = _sanitize_kept_clause(clause)
+            kept = [cleaned] if cleaned else []
+        else:
+            kept = _split_hit_clause(clause, normalized, hints)
+        processed.append((kept, punct))
+
+    entries = [
+        (proc_idx, kept, punct)
+        for proc_idx, (kept, punct) in enumerate(processed)
+        if kept
+    ]
+    if not entries:
+        return ""
+    pieces: list[str] = []
+    for pos, (proc_idx, kept_texts, punct) in enumerate(entries):
+        text = "，".join(kept_texts)
+        if pos + 1 < len(entries):
+            next_idx = entries[pos + 1][0]
+            if next_idx == proc_idx + 1:
+                sep = punct or "，"
+            else:
+                crossed = [punct] + [
+                    processed[j][1] for j in range(proc_idx + 1, next_idx)
+                ]
+                sep = _pick_gap_separator(crossed)
+        else:
+            tail = [punct] + [
+                processed[j][1] for j in range(proc_idx + 1, len(processed))
+            ]
+            sep = _pick_trailing_separator(tail)
+        pieces.append(text)
+        pieces.append(sep)
+    return "".join(pieces)
 
 
 def _strip_pure_prop_clauses(
