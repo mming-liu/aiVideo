@@ -2,7 +2,7 @@
 """S12-2：审计声明的身份关系 → 描述性称谓归一（2026-12-05）.
 
 现场（run 20261205T175646-12172，镜 12）：`main_subject` 与布局 name 写的是
-「岸上人」这类表层称谓，审计 `character_aliases` 已声明「岸上人 ≡ 张十三」，
+「岸上人」这类表层称谓，审计 `character_aliases` 已声明「岸上人 ≡ 角色甲」，
 但 `identity_unification` 只认注册表内身份与威胁别名，描述性称谓未归并。
 
 本文件用通用占位名（甲/乙/灯笼人），不写死任何作品词；关系由测试显式声明。
@@ -152,22 +152,22 @@ def test_roster_alias_and_unique_address_form_fold_and_merge_layout():
     from tests.step01_script_gen.conftest import make_ctx, make_script, make_shot
 
     shot = make_shot(
-        index=5, prompt="中景，张十三站在院中", ff_desc="张十三站在院中",
-        lf_desc="张十三转身", main_subject="肖管事",
+        index=5, prompt="中景，角色甲站在院中", ff_desc="角色甲站在院中",
+        lf_desc="角色甲转身", main_subject="管事丙",
         frame_layouts={
-            "ff": [_entry("张十三"), _entry("肖管事")],
-            "lf": [_entry("肖管事")],
-            "kfs": [[_entry("肖管事")]],
+            "ff": [_entry("角色甲"), _entry("管事丙")],
+            "lf": [_entry("管事丙")],
+            "kfs": [[_entry("管事丙")]],
         },
     )
     script = make_script(
         [shot],
         characters=[{
-            "identifier": "张十三",
-            "aliases": ["十三郎"],
+            "identifier": "角色甲",
+            "aliases": ["甲郎"],
             "address_forms": [
-                {"term": "肖管事", "by": "", "context": "旁白称呼"},
-                {"term": "张管事", "by": "杨旭", "context": "敬称"},
+                {"term": "管事丙", "by": "", "context": "旁白称呼"},
+                {"term": "甲管事", "by": "角色乙", "context": "敬称"},
             ],
         }],
     )
@@ -175,33 +175,33 @@ def test_roster_alias_and_unique_address_form_fold_and_merge_layout():
         IdentityUnificationConstraint,
     )
     IdentityUnificationConstraint().apply(make_ctx(script))
-    assert shot["main_subject"] == "张十三"
-    assert [e["name"] for e in shot["frame_layouts"]["ff"]] == ["张十三"]
-    assert [e["name"] for e in shot["frame_layouts"]["lf"]] == ["张十三"]
-    assert [e["name"] for e in shot["frame_layouts"]["kfs"][0]] == ["张十三"]
+    assert shot["main_subject"] == "角色甲"
+    assert [e["name"] for e in shot["frame_layouts"]["ff"]] == ["角色甲"]
+    assert [e["name"] for e in shot["frame_layouts"]["lf"]] == ["角色甲"]
+    assert [e["name"] for e in shot["frame_layouts"]["kfs"][0]] == ["角色甲"]
     staging = _check_multi_person_staging([shot], characters=script["characters"])
     assert not any("不在角色注册表" in str(w) for w in staging["warnings"])
     assert not any("不在角色注册表" in str(i.get("message")) for i in staging["issues"])
 
     # aliases 同样折叠；带 by 的称呼不由名册自动推断（只认全局唯一的 by=="" 称呼）。
     shot2 = make_shot(
-        index=6, prompt="中景，张十三站在院中", ff_desc="张十三站在院中",
-        lf_desc="张十三转身", main_subject="十三郎",
+        index=6, prompt="中景，角色甲站在院中", ff_desc="角色甲站在院中",
+        lf_desc="角色甲转身", main_subject="甲郎",
         frame_layouts={
-            "ff": [_entry("十三郎"), _entry("张管事")],
-            "lf": [_entry("张管事")], "kfs": [],
+            "ff": [_entry("甲郎"), _entry("甲管事")],
+            "lf": [_entry("甲管事")], "kfs": [],
         },
     )
     script2 = make_script(
         [shot2],
         characters=[{
-            "identifier": "张十三", "aliases": ["十三郎"],
-            "address_forms": [{"term": "张管事", "by": "杨旭", "context": "敬称"}],
+            "identifier": "角色甲", "aliases": ["甲郎"],
+            "address_forms": [{"term": "甲管事", "by": "角色乙", "context": "敬称"}],
         }],
     )
     IdentityUnificationConstraint().apply(make_ctx(script2))
-    assert shot2["main_subject"] == "张十三"
-    assert [e["name"] for e in shot2["frame_layouts"]["ff"]] == ["张十三", "张管事"]
+    assert shot2["main_subject"] == "角色甲"
+    assert [e["name"] for e in shot2["frame_layouts"]["ff"]] == ["角色甲", "甲管事"]
 
 
 def test_staging_layout_accepts_roster_alias_and_unique_address_form():
@@ -212,18 +212,18 @@ def test_staging_layout_accepts_roster_alias_and_unique_address_form():
     from tests.step01_script_gen.conftest import make_shot
 
     shot = make_shot(
-        index=8, prompt="中景，张十三站在院中", ff_desc="张十三站在院中",
-        lf_desc="张十三转身",
+        index=8, prompt="中景，角色甲站在院中", ff_desc="角色甲站在院中",
+        lf_desc="角色甲转身",
         frame_layouts={
-            "ff": [_entry("张十三"), _entry("肖管事")],
-            "lf": [_entry("十三郎")],
+            "ff": [_entry("角色甲"), _entry("管事丙")],
+            "lf": [_entry("甲郎")],
             "kfs": [],
         },
     )
     characters = [{
-        "identifier": "张十三",
-        "aliases": ["十三郎"],
-        "address_forms": [{"term": "肖管事", "by": "", "context": "旁白称呼"}],
+        "identifier": "角色甲",
+        "aliases": ["甲郎"],
+        "address_forms": [{"term": "管事丙", "by": "", "context": "旁白称呼"}],
     }]
     res = _check_multi_person_staging([shot], characters=characters)
     assert not any("不在角色注册表" in str(w) for w in res["warnings"])
@@ -235,25 +235,25 @@ def test_shared_roster_address_form_is_not_guessed():
     from tests.step01_script_gen.conftest import make_ctx, make_script, make_shot
 
     shot = make_shot(
-        index=7, prompt="中景，肖管事站在院中", ff_desc="肖管事站在院中",
-        lf_desc="肖管事转身", main_subject="肖管事",
-        frame_layouts={"ff": [_entry("肖管事")], "lf": [], "kfs": []},
+        index=7, prompt="中景，管事丙站在院中", ff_desc="管事丙站在院中",
+        lf_desc="管事丙转身", main_subject="管事丙",
+        frame_layouts={"ff": [_entry("管事丙")], "lf": [], "kfs": []},
     )
     script = make_script(
         [shot],
         characters=[
             {"identifier": "甲",
-             "address_forms": [{"term": "肖管事", "by": "", "context": "旁白称呼"}]},
+             "address_forms": [{"term": "管事丙", "by": "", "context": "旁白称呼"}]},
             {"identifier": "乙",
-             "address_forms": [{"term": "肖管事", "by": "", "context": "旁白称呼"}]},
+             "address_forms": [{"term": "管事丙", "by": "", "context": "旁白称呼"}]},
         ],
     )
     from step01_script_gen.constraints.identity_unification import (
         IdentityUnificationConstraint,
     )
     IdentityUnificationConstraint().apply(make_ctx(script))
-    assert shot["main_subject"] == "肖管事"
-    assert [e["name"] for e in shot["frame_layouts"]["ff"]] == ["肖管事"]
+    assert shot["main_subject"] == "管事丙"
+    assert [e["name"] for e in shot["frame_layouts"]["ff"]] == ["管事丙"]
 
 
 def test_offscreen_name_leak_masks_present_long_name_substrings():

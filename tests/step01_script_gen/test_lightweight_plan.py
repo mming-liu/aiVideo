@@ -1146,21 +1146,21 @@ def test_over_limits_and_regen_feedback_include_id_seconds_and_text():
 
 
 def test_character_typo_drift_caught_in_outline_while_extras_and_siblings_pass():
-    roster = ["冯西辉", "提鱼叫化子", "林大牛", "林二牛"]
+    roster = ["角色甲", "提鱼叫化子", "林大牛", "林二牛"]
     ans_bad_char = _answer(characters=["提鱼叫花子", "老农", "林大牛", "林二牛"])
     probs1 = lw.answer_problems(ans_bad_char, known_characters=roster)
     drift1 = [p for p in probs1 if p["code"] == "lightweight_character_typo_drift"]
     assert len(drift1) == 1
     assert "提鱼叫化子" in drift1[0]["reason"]
 
-    ans_bad_speaker = _answer(characters=["冯西辉", "老农"])
-    ans_bad_speaker["events"][0]["beats"][1]["speaker"] = "冯希辉"
+    ans_bad_speaker = _answer(characters=["角色甲", "老农"])
+    ans_bad_speaker["events"][0]["beats"][1]["speaker"] = "角色乙"
     probs2 = lw.answer_problems(ans_bad_speaker, known_characters=roster)
     drift2 = [p for p in probs2 if p["code"] == "lightweight_character_typo_drift"]
     assert len(drift2) == 1
-    assert "冯西辉" in drift2[0]["reason"]
+    assert "角色甲" in drift2[0]["reason"]
 
-    ans_ok = _answer(characters=["冯西辉", "提鱼叫化子", "老农", "林大牛", "林二牛"])
+    ans_ok = _answer(characters=["角色甲", "提鱼叫化子", "老农", "林大牛", "林二牛"])
     probs_ok = lw.answer_problems(ans_ok, known_characters=roster)
     assert not any(p["code"] == "lightweight_character_typo_drift" for p in probs_ok)
 
@@ -1198,12 +1198,12 @@ def test_multi_quote_evidence_requires_all_quotes_covered_by_voice_carriers():
     ans_single = _answer()
     ans_single["events"][0]["beats"][2].update(
         voice_kind="dialogue",
-        speaker="冯检校",
+        speaker="角色丁",
         voice_text="那就让她去死吧！",
     )
     ans_single["facts"][0] = {
-        "claim": "冯检校下令处死知情人",
-        "evidence": "张十三思忖片刻后缓缓点头。冯检校淡淡地道：“那就让她去死吧！”",
+        "claim": "角色丁下令处死知情人",
+        "evidence": "角色丙思忖片刻后缓缓点头。角色丁淡淡地道：“那就让她去死吧！”",
         "event": 1,
         "beat": 3,
         "carrier": "voice",

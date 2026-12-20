@@ -46,7 +46,6 @@
     "step01_script_gen/test_duration_convergence.py": 16,
     "step01_script_gen/test_event_contract.py": 42,
     "step01_script_gen/test_fact_atomicity.py": 38,
-    "step01_script_gen/test_identity_relations_unification.py": 1,
     "step01_script_gen/test_object_extractor_truncation.py": 5,
     "step01_script_gen/test_p0_fault_injection.py": 3,
     "step01_script_gen/test_plan_feasibility.py": 40,

@@ -80,6 +80,10 @@ def _build_chapter(root: Path) -> tuple[Path, dict]:
         rule_version=quality_gate.QUALITY_RULE_VERSION,
         audit_scope="final_after_deterministic_fixes", chapter_dir=ch, status="COMMITTED")
     quality_gate.write_step01_commit_manifest(ch, manifest)
+    handoff = {"schema": "step01.chapter_handoff/2", "chapter_index": 1,
+               "script_revision": revision}
+    (ch / "chapter_handoff_state.json").write_text(
+        json.dumps(handoff, ensure_ascii=False), encoding="utf-8")
     receipt = {
         "schema": pc.RECEIPT_SCHEMA, "status": "adopted_and_verified",
         "formal_chapter": str(ch), "output_base_override": str(ch.parents[2]),
@@ -204,10 +208,8 @@ def test_patch_apply_writes_gate_and_script(studio, monkeypatch):
     def fake_gate(receipt, new_script, *, patch_meta, novel_file=None):
         called["meta"] = patch_meta
         ch = Path(receipt["formal_chapter"])
-        files = {}
-        for name in ("step01_quality.json", "step01_audit.json",
-                     "step01_commit.json", "step01_adoption.json"):
-            files[name] = (ch / name).read_text(encoding="utf-8")
+        files = {name: (ch / name).read_text(encoding="utf-8")
+                 for name in pc.REFRESH_ARTIFACTS}
         return files, {"formal_sha256": {}}, "rev-after-patch"
 
     monkeypatch.setattr(studio.pc, "build_shot_patch_gate", fake_gate)
@@ -362,8 +364,7 @@ def test_http_alias_save_uses_stub_gate(http_server, monkeypatch):
     def fake_gate(receipt, new_script, *, patch_meta, novel_file=None):
         ch = Path(receipt["formal_chapter"])
         files = {name: (ch / name).read_text(encoding="utf-8")
-                 for name in ("step01_quality.json", "step01_audit.json",
-                              "step01_commit.json", "step01_adoption.json")}
+                 for name in pc.REFRESH_ARTIFACTS}
         return files, {"formal_sha256": {}}, "rev-alias"
 
     monkeypatch.setattr(studio.pc, "build_shot_patch_gate", fake_gate)

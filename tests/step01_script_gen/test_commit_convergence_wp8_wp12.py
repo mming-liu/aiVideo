@@ -114,7 +114,7 @@ def test_wp9_evaluate_per_shot_commit_salvages_targeted_field_slice():
     after = {
         "shots": [{
             "index": 16,
-            "motion_desc": "听香抓住船舷",
+            "motion_desc": "角色乙抓住船舷",
             "frame_layouts": {"ff": [{"name": "甲", "presence": "present", "on_screen": False}], "lf": []},
         }],
     }
@@ -122,7 +122,7 @@ def test_wp9_evaluate_per_shot_commit_salvages_targeted_field_slice():
     def fake_collect(s):
         sh = s["shots"][0]
         issues = []
-        if sh["motion_desc"] != "听香抓住船舷":
+        if sh["motion_desc"] != "角色乙抓住船舷":
             issues.append({
                 "code": "result_action_support",
                 "severity": "visual_risk",
@@ -144,7 +144,7 @@ def test_wp9_evaluate_per_shot_commit_salvages_targeted_field_slice():
     assert res["accepted"] is True
     assert res["accepted_targets"] == ["shot_16"]
     assert res["per_shot"]["shot_16"]["reason"] == "field_slice:motion_desc"
-    assert res["script"]["shots"][0]["motion_desc"] == "听香抓住船舷"
+    assert res["script"]["shots"][0]["motion_desc"] == "角色乙抓住船舷"
     assert res["script"]["shots"][0]["frame_layouts"]["ff"][0]["on_screen"] is True
 
 

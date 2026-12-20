@@ -180,8 +180,8 @@ def test_p1e3_clears_unfounded_cross_scene_prop_space_and_preserves_ground():
             },
             "frame_assets": {"ff": [], "lf": []},
             "frame_layouts": {
-                "ff": [{"name": "夏浔", "presence": "present", "support": {"kind": "ground"}}],
-                "lf": [{"name": "夏浔", "presence": "present", "support": {"kind": "ground"}}],
+                "ff": [{"name": "角色乙", "presence": "present", "support": {"kind": "ground"}}],
+                "lf": [{"name": "角色乙", "presence": "present", "support": {"kind": "ground"}}],
             },
             "frame_prop_states": {
                 "ff": [{"id": "p_xianglu", "state": "placed", "space_id": "sp_jiudian", "region_id": "zone_front"}],
@@ -190,10 +190,10 @@ def test_p1e3_clears_unfounded_cross_scene_prop_space_and_preserves_ground():
         }],
     }
     raw_msg = _ground_rejection_message(
-        script["shots"][0], "ff", "夏浔", {"sp_jiudian": {"zone_front"}}
+        script["shots"][0], "ff", "角色乙", {"sp_jiudian": {"zone_front"}}
     )
     assert "frame_prop_states.ff" in raw_msg
-    assert "保留 夏浔 的 ground 站位" in raw_msg
+    assert "保留 角色乙 的 ground 站位" in raw_msg
 
     repaired = copy.deepcopy(script)
     changes = repair_linked_spatial_bindings(repaired)
@@ -214,39 +214,39 @@ def test_p1e4_corpse_passive_pose_allowed_but_living_pose_rejected():
         "shots": [{
             "index": 1,
             "location": "别庄",
-            "ff_desc": "杨旭中伏倒地。",
-            "lf_desc": "杨旭气息全无。",
-            "motion_desc": "前2秒：杨旭倒地不动",
+            "ff_desc": "角色甲中伏倒地。",
+            "lf_desc": "角色甲气息全无。",
+            "motion_desc": "前2秒：角色甲倒地不动",
             "prompt": "",
             "keyframes": [],
             "frame_layouts": {
-                "ff": [{"name": "杨旭", "on_screen": True, "pose": "倒地", "states": []}],
-                "lf": [{"name": "杨旭", "on_screen": True, "pose": "仰卧", "states": ["气息全无"]}],
+                "ff": [{"name": "角色甲", "on_screen": True, "pose": "倒地", "states": []}],
+                "lf": [{"name": "角色甲", "on_screen": True, "pose": "仰卧", "states": ["气息全无"]}],
                 "kfs": [],
             },
         }],
     }
     handoff = export_handoff(prior_script, chapter_index=3, revision="rev3", rule_fingerprint="fp3")
-    assert handoff["characters"]["杨旭"]["alive"] is False
+    assert handoff["characters"]["角色甲"]["alive"] is False
 
     script_corpse = {
         "shots": [
             {
                 "index": 1,
-                "ff_desc": "夏浔独自在荒郊祭拜。",
-                "lf_desc": "夏浔起身离开。",
+                "ff_desc": "角色乙独自在荒郊祭拜。",
+                "lf_desc": "角色乙起身离开。",
                 "frame_layouts": {
-                    "ff": [{"name": "夏浔", "on_screen": True, "pose": "跪拜"}],
-                    "lf": [{"name": "夏浔", "on_screen": True, "pose": "站立"}],
+                    "ff": [{"name": "角色乙", "on_screen": True, "pose": "跪拜"}],
+                    "lf": [{"name": "角色乙", "on_screen": True, "pose": "站立"}],
                 },
             },
             {
                 "index": 11,
-                "ff_desc": "刘旭与张十三抬着尸首走过，尸首仰面横陈。",
-                "lf_desc": "夏浔看到与自己相貌相同的尸首。",
+                "ff_desc": "刘旭与角色丙抬着尸首走过，尸首仰面横陈。",
+                "lf_desc": "角色乙看到与自己相貌相同的尸首。",
                 "frame_layouts": {
-                    "ff": [{"name": "杨旭", "on_screen": True, "pose": "仰面横陈", "presence": "present"}],
-                    "lf": [{"name": "杨旭", "on_screen": True, "pose": "仰面横陈", "presence": "present"}],
+                    "ff": [{"name": "角色甲", "on_screen": True, "pose": "仰面横陈", "presence": "present"}],
+                    "lf": [{"name": "角色甲", "on_screen": True, "pose": "仰面横陈", "presence": "present"}],
                 },
             },
         ]
@@ -256,8 +256,8 @@ def test_p1e4_corpse_passive_pose_allowed_but_living_pose_rejected():
 
     # 负例：已故角色以活人姿态出场，仍必须严格拒收
     script_living = copy.deepcopy(script_corpse)
-    script_living["shots"][1]["ff_desc"] = "杨旭站立开口与夏浔交谈。"
-    script_living["shots"][1]["lf_desc"] = "杨旭转身迈步离去。"
+    script_living["shots"][1]["ff_desc"] = "角色甲站立开口与角色乙交谈。"
+    script_living["shots"][1]["lf_desc"] = "角色甲转身迈步离去。"
     script_living["shots"][1]["frame_layouts"]["ff"][0]["pose"] = "站立开口"
     script_living["shots"][1]["frame_layouts"]["lf"][0]["pose"] = "转身迈步"
     problems_living = [p for p in check_entry_detailed(handoff, script_living) if p.get("code") == "dead_on_screen"]

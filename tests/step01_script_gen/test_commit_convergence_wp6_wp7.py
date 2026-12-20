@@ -106,7 +106,7 @@ def test_wp7_two_diverse_synthetic_samples_and_duration_gate():
     scratch = repo_root / ".tmp/scratch"
     if not scratch.is_dir():
         scratch = next((p / ".tmp/scratch" for p in repo_root.parents if (p / ".tmp/scratch").is_dir()), scratch)
-    p = scratch / "step01-chain-ch01-04-112ff5e7-r2/live/output/_work/runtime/锦衣夜行/part_01_杀青州/chapter_001/snapshots/cp_CP2_CANDIDATE_GENERATED.json"
+    p = scratch / "step01-chain-ch01-04-112ff5e7-r2/live/output/_work/runtime/示例书/part_01_示例州/chapter_001/snapshots/cp_CP2_CANDIDATE_GENERATED.json"
     if p.is_file():
         d = json.loads(p.read_text(encoding="utf-8"))["script"]
         assert assess_duration_budget(d, max_sec=170.0)["feasible"] is False

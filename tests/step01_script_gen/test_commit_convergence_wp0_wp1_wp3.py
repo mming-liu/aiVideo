@@ -235,9 +235,9 @@ def test_wp0_frozen_scratch_replay_when_available():
     scratch = repo_root / ".tmp/scratch"
     if not scratch.is_dir():
         scratch = next((p / ".tmp/scratch" for p in repo_root.parents if (p / ".tmp/scratch").is_dir()), scratch)
-    p1 = scratch / "step01-chain-ch01-04-112ff5e7-r2/live/output/_work/runtime/锦衣夜行/part_01_杀青州/chapter_001/snapshots/cp_CP2_CANDIDATE_GENERATED.json"
-    p2 = scratch / "step01-chain-ch01-04-ad6306cf/live/output/_work/runtime/锦衣夜行/part_01_杀青州/chapter_002/snapshots/cp_CP2_CANDIDATE_GENERATED.json"
-    p3 = scratch / "step01-chain-ch01-04-618691b3/live/output/_work/runtime/锦衣夜行/part_01_杀青州/chapter_001/snapshots/cp_CP2_CANDIDATE_GENERATED.json"
+    p1 = scratch / "step01-chain-ch01-04-112ff5e7-r2/live/output/_work/runtime/示例书/part_01_示例州/chapter_001/snapshots/cp_CP2_CANDIDATE_GENERATED.json"
+    p2 = scratch / "step01-chain-ch01-04-ad6306cf/live/output/_work/runtime/示例书/part_01_示例州/chapter_002/snapshots/cp_CP2_CANDIDATE_GENERATED.json"
+    p3 = scratch / "step01-chain-ch01-04-618691b3/live/output/_work/runtime/示例书/part_01_示例州/chapter_001/snapshots/cp_CP2_CANDIDATE_GENERATED.json"
     if not any(p.is_file() for p in (p1, p2, p3)):
         pytest.skip("local scratch CP2 fixtures not present")
 

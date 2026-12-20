@@ -341,6 +341,24 @@ def _episode_derived_defaults() -> dict[str, list[str]]:
     }
 
 
+def _duration_derived_defaults() -> dict[str, list[str]]:
+    """`DURATION_*` 的生效代码默认值（目标区间由 `DURATION_MAX_SEC` 动态派生）.
+
+    AST 扫描只能看到 `_duration_setting("DURATION_TARGET_MIN_SEC", <派生表达式>)`，
+    看不到派生后的数值；这里用 `shared.config` 的实际派生结果补齐，避免把「已派生
+    生效」误报成 `unset`。显式配置仍按 shell / .env / 采纳收据优先，本函数只填
+    代码默认来源。
+    """
+    from shared import config as _config
+
+    return {
+        "DURATION_MIN_SEC": [f"{_config.DURATION_MIN_SEC:g}"],
+        "DURATION_MAX_SEC": [f"{_config.DURATION_MAX_SEC:g}"],
+        "DURATION_TARGET_MIN_SEC": [f"{_config.DURATION_TARGET_MIN_SEC:g}"],
+        "DURATION_TARGET_MAX_SEC": [f"{_config.DURATION_TARGET_MAX_SEC:g}"],
+    }
+
+
 #: 运行前必须核对的配置（AGENTS.md「授权与费用」/ 时长合同）。即使源码扫描没解析到
 #: 读取点也要出现在报告里，并标明 `scanned=False`——不能直接缺席。
 REQUIRED_KEYS: dict[str, tuple[str, ...]] = {
@@ -396,8 +414,9 @@ def collect(stage: str, *, root: Path = ROOT, chapter=None, book=None,
     post_only = {k: v for k, v in post_env.items()
                  if k not in shell and k not in content and k not in keys}
     defaults = {n: e["defaults"] for n, e in names.items()}
-    # EPISODE_* 默认值是 DURATION_* 的派生结果（不是字面量），AST 看不到；补生效默认。
-    for key, value in _episode_derived_defaults().items():
+    # EPISODE_* / DURATION_* 默认值含动态派生结果（不是字面量），AST 看不到；补生效默认。
+    derived_defaults = {**_episode_derived_defaults(), **_duration_derived_defaults()}
+    for key, value in derived_defaults.items():
         if not defaults.get(key):
             defaults[key] = value
         entry = names.setdefault(key, {"reads": [], "defaults": []})
