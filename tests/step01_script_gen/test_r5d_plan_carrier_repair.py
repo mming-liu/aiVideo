@@ -246,3 +246,79 @@ def test_r5d_generate_lightweight_outline_uses_carrier_repair_without_full_regen
     assert len(calls) == 2
     actions = [a["action"] for a in res["revision"]["actions"]]
     assert actions == [lp.ACTION_INITIAL, lp.ACTION_CARRIER_REPAIR]
+
+
+def test_r5d_apply_carrier_repair_expands_same_beat_multi_edits_and_remaps_refs():
+    novel = "甲问道：“可曾带印信？”乙答道：“早已贴身藏好。”丙随后起身出门。"
+    ans = {
+        "facts": [
+            {
+                "claim": "甲询问印信并得到乙肯定答复",
+                "evidence": "甲问道：“可曾带印信？”乙答道：“早已贴身藏好。”",
+                "event": 1,
+                "beat": 1,
+                "carrier": "voice",
+            },
+            {
+                "claim": "丙起身出门",
+                "evidence": "丙随后起身出门。",
+                "event": 1,
+                "beat": 2,
+                "carrier": "visual",
+            },
+        ],
+        "events": [
+            {
+                "summary": "问印信后丙出门",
+                "beats": [
+                    {
+                        "text": "甲问乙答",
+                        "purpose": "核对印信",
+                        "source": "甲问道：“可曾带印信？”乙答道：“早已贴身藏好。”",
+                        "voice_kind": "dialogue",
+                        "speaker": "甲",
+                        "voice_text": "可曾带印信？",
+                    },
+                    {
+                        "text": "丙起身出门",
+                        "purpose": "离场",
+                        "source": "丙随后起身出门。",
+                        "voice_kind": "none",
+                        "speaker": "",
+                        "voice_text": "",
+                    },
+                ],
+            }
+        ],
+    }
+    probs = [
+        lp._rec("lightweight_fact_voice_uncovered", "facts[0].carrier", "遗漏乙答复"),
+    ]
+    diag = pcr.classify_carrier_problems(ans, probs)
+    payload = {
+        "fact_edits": [
+            {
+                "fact_index": 1,
+                "carrier": "voice",
+                "event": 1,
+                "beat": 1,
+                "carriers": [{"event": 1, "beat": 1}],
+            }
+        ],
+        "beat_voice_edits": [
+            {"event": 1, "beat": 1, "voice_kind": "dialogue", "speaker": "甲", "voice_text": "可曾带印信？"},
+            {"event": 1, "beat": 1, "voice_kind": "dialogue", "speaker": "乙", "voice_text": "早已贴身藏好。"},
+        ],
+        "unfixable": [],
+    }
+    repaired, rprobs = pcr.apply_carrier_repair(ans, payload, diag, novel_text=novel)
+    assert rprobs == []
+    assert repaired is not None
+    beats = repaired["events"][0]["beats"]
+    assert len(beats) == 3
+    assert beats[0]["voice_text"] == "可曾带印信？"
+    assert beats[1]["voice_text"] == "早已贴身藏好。"
+    assert beats[2]["text"] == "丙起身出门"
+    # 目标事实自动扩展覆盖拆拍后的两拍，非目标事实随拆拍同步顺延到第 3 拍
+    assert repaired["facts"][0]["carriers"] == [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}]
+    assert repaired["facts"][1]["beat"] == 3

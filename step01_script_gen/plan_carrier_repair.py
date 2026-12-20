@@ -328,6 +328,7 @@ def apply_carrier_repair(
     events = new_ans.get("events") or []
     problems: list[dict] = []
 
+    grouped_beat_edits: dict[tuple[int, int], list[dict]] = {}
     for be in beat_edits:
         if not isinstance(be, dict):
             problems.append(_problem("carrier_repair_beat_invalid", "beat_voice_edits", "节拍修订项必须是对象"))
@@ -372,12 +373,11 @@ def apply_carrier_repair(
                 _problem("carrier_repair_ungrounded_voice", f"E{ev}B{bt}", f"修订台词未在原文中找到依据：{vtext[:30]}")
             )
             continue
-        beat_obj["voice_kind"] = vkind
-        beat_obj["voice_text"] = vtext
-        if vkind == "dialogue":
-            beat_obj["speaker"] = speaker
-        elif "speaker" in beat_obj:
-            beat_obj["speaker"] = ""
+        grouped_beat_edits.setdefault((ev, bt), []).append({
+            "voice_kind": vkind,
+            "voice_text": vtext,
+            "speaker": speaker if vkind == "dialogue" else "",
+        })
 
     for fe in fact_edits:
         if not isinstance(fe, dict):
@@ -436,13 +436,79 @@ def apply_carrier_repair(
     if problems:
         return None, problems
 
-    # 二次守卫：非目标事实原样不变，且所有事实 claim/evidence 零改动
+    # 应用节拍声音修订；同一 (event, beat) 有多条修订时，在原事件内顺序拆分为连续子节拍，
+    # 并同步重映射本事件内所有 fact.beat 与 fact.carriers，避免覆盖丢失前句。
+    beat_remap: dict[tuple[int, int], list[int]] = {}
+    for ev_idx0, ev_obj in enumerate(events):
+        ev_no = ev_idx0 + 1
+        old_beats = ev_obj.get("beats") if isinstance(ev_obj, dict) and isinstance(ev_obj.get("beats"), list) else []
+        if not old_beats:
+            continue
+        new_beats: list[dict] = []
+        for bt_idx0, b_obj in enumerate(old_beats):
+            bt_no = bt_idx0 + 1
+            edits = grouped_beat_edits.get((ev_no, bt_no))
+            if not edits:
+                new_beats.append(b_obj)
+                beat_remap[(ev_no, bt_no)] = [len(new_beats)]
+                continue
+            mapped_indices: list[int] = []
+            for ed in edits:
+                cloned = copy.deepcopy(b_obj)
+                cloned["voice_kind"] = ed["voice_kind"]
+                cloned["voice_text"] = ed["voice_text"]
+                if ed["voice_kind"] == "dialogue":
+                    cloned["speaker"] = ed["speaker"]
+                elif "speaker" in cloned:
+                    cloned["speaker"] = ""
+                new_beats.append(cloned)
+                mapped_indices.append(len(new_beats))
+            beat_remap[(ev_no, bt_no)] = mapped_indices
+        ev_obj["beats"] = new_beats
+
+    def _remap_fact_refs(fact_obj: dict, *, expand_multi: bool) -> None:
+        fev = fact_obj.get("event")
+        fbt = fact_obj.get("beat")
+        if isinstance(fev, int) and isinstance(fbt, int) and (fev, fbt) in beat_remap:
+            mapped = beat_remap[(fev, fbt)]
+            fact_obj["beat"] = mapped[0]
+            if expand_multi and len(mapped) > 1 and not fact_obj.get("carriers"):
+                fact_obj["carriers"] = [{"event": fev, "beat": m} for m in mapped]
+        raw_cars = fact_obj.get("carriers")
+        if isinstance(raw_cars, list) and raw_cars:
+            remapped_cars: list[dict] = []
+            seen_pair: set[tuple[int, int]] = set()
+            for c in raw_cars:
+                if not isinstance(c, dict):
+                    continue
+                ce, cb = c.get("event"), c.get("beat")
+                if isinstance(ce, int) and isinstance(cb, int) and (ce, cb) in beat_remap:
+                    targets_b = beat_remap[(ce, cb)] if expand_multi else [beat_remap[(ce, cb)][0]]
+                    for nb in targets_b:
+                        if (ce, nb) not in seen_pair:
+                            seen_pair.add((ce, nb))
+                            remapped_cars.append({"event": ce, "beat": nb})
+                elif isinstance(ce, int) and isinstance(cb, int) and (ce, cb) not in seen_pair:
+                    seen_pair.add((ce, cb))
+                    remapped_cars.append({"event": ce, "beat": cb})
+            if remapped_cars:
+                fact_obj["carriers"] = remapped_cars
+
+    for idx0, f_obj in enumerate(facts):
+        if isinstance(f_obj, dict):
+            _remap_fact_refs(f_obj, expand_multi=((idx0 + 1) in allowed_facts))
+
+    # 二次守卫：非目标事实除因同事件拆拍产生的确定性编号映射外原样不变，且所有事实 claim/evidence 零改动
     old_facts = answer.get("facts") or []
     for idx0, (old_f, new_f) in enumerate(zip(old_facts, facts)):
         if (old_f.get("claim"), old_f.get("evidence")) != (new_f.get("claim"), new_f.get("evidence")):
             return None, [_problem("carrier_repair_claim_modified", f"facts[{idx0}]", "禁止修改事实 claim/evidence")]
-        if (idx0 + 1) not in allowed_facts and old_f != new_f:
-            return None, [_problem("carrier_repair_nontarget_modified", f"facts[{idx0}]", "非目标事实被改动")]
+        if (idx0 + 1) not in allowed_facts:
+            expected_f = copy.deepcopy(old_f)
+            if isinstance(expected_f, dict):
+                _remap_fact_refs(expected_f, expand_multi=False)
+            if expected_f != new_f:
+                return None, [_problem("carrier_repair_nontarget_modified", f"facts[{idx0}]", "非目标事实被改动")]
 
     return new_ans, []
 
