@@ -1553,12 +1553,13 @@ def _validate_step02a_qc_binding(
         )) & {"ff", "lf"}
         needed_frames = [fk for fk in ("ff", "lf")
                          if fk in (_declared | _policy_need | _selected_roles)]
+        from shared.image_qc_parts.qc_policy import publish_admits_status
         shot_obj = units_by_id.get(str(shot_id))
         for fk in needed_frames:
             if fk not in ("ff", "lf"):
                 continue
             slot_qc = qc_states.get(fk)
-            if not isinstance(slot_qc, dict) or slot_qc.get("status") != "qc_passed":
+            if not isinstance(slot_qc, dict) or not publish_admits_status(slot_qc.get("status")):
                 st_str = (slot_qc or {}).get("status", "missing") if isinstance(slot_qc, dict) else "missing"
                 raise QualityGateError(
                     f"step02a shot {shot_id} {fk} QC not passed (status={st_str})"
@@ -1577,7 +1578,7 @@ def _validate_step02a_qc_binding(
                 disk_qc = qc_state(
                     fpath, expected_frame=expected_frame, require_request_snapshot=True,
                 )
-                if disk_qc.get("status") != "qc_passed":
+                if not publish_admits_status(disk_qc.get("status")):
                     raise QualityGateError(
                         f"step02a shot {shot_id} {fk} on-disk QC stale/rejected/incomplete "
                         f"(status={disk_qc.get('status')}, reason={disk_qc.get('reason')})"
@@ -1604,7 +1605,7 @@ def _validate_step02a_qc_binding(
             kf_qcs = kf_qcs if isinstance(kf_qcs, dict) else {}
             for kname, kinfo in (files or {}).items():
                 k_qc = kf_qcs.get(kname)
-                if not isinstance(k_qc, dict) or k_qc.get("status") != "qc_passed":
+                if not isinstance(k_qc, dict) or not publish_admits_status(k_qc.get("status")):
                     raise QualityGateError(
                         f"step02a shot {shot_id} {kname} QC not passed"
                     )
@@ -1627,7 +1628,7 @@ def _validate_step02a_qc_binding(
                     disk_qc = qc_state(
                         kf_path, expected_frame=expected_frame, require_request_snapshot=True,
                     )
-                    if disk_qc.get("status") != "qc_passed":
+                    if not publish_admits_status(disk_qc.get("status")):
                         raise QualityGateError(
                             f"step02a shot {shot_id} {kname} on-disk QC {disk_qc.get('status')} "
                             f"({disk_qc.get('reason')})"

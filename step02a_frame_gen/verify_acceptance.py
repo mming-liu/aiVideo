@@ -555,6 +555,9 @@ def recheck_failed_qc(
             if getattr(res, "compare_inputs", None):
                 meta["compare_inputs"] = res.compare_inputs
                 meta["compare_inputs_digest"] = res.compare_inputs_digest
+            else:
+                meta.pop("compare_inputs", None)
+                meta.pop("compare_inputs_digest", None)
             write_sidecar(fpath, res, pre_digest=pre_digest, frame_meta=meta)
             after = qc_state(fpath, expected_frame=meta)
             after_status = str(after.get("status") or "qc_call_failed")
@@ -584,7 +587,7 @@ def recheck_failed_qc(
                 except Exception:
                     pass
             defect_cls = (
-                "qc_dispute" if after_status in ("qc_call_failed", "qc_stale")
+                "qc_dispute" if after_status in ("qc_call_failed", "qc_stale", "qc_needs_review")
                 else "stochastic_miss" if after_status == "qc_rejected"
                 else "none"
             )
