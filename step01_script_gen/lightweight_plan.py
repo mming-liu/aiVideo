@@ -505,6 +505,23 @@ def answer_problems(
                             "事实 %d 的原文证据包含多句独立引文，但绑定声音遗漏「%s」%s"
                             % (_fi, _miss_q[:30], _carriers_hint),
                         ))
+                elif len(_quotes) == 1:
+                    _q0 = _quotes[0].strip()
+                    _outcome_re = re.compile(
+                        r"(?:答应|同意|确认|应允|允诺|画押|成交|达成|点头|肯定|答复|回复|条件|最终|决定|承诺|保证)"
+                    )
+                    _all_questions = bool(_vtexts) and all(
+                        _s(vt).rstrip("”」\"' ").endswith(("？", "?"))
+                        for vt in _vtexts if _s(vt)
+                    )
+                    if _q0.endswith(("？", "?")) and _all_questions and _outcome_re.search(_claim_txt):
+                        _p.append(_rec(
+                            "lightweight_fact_voice_uncovered",
+                            _fp + ".carrier",
+                            "事实 %d 的主张包含结果或答复，但绑定声音仅含问句「%s」，缺少对应答复；"
+                            "请将原文答复一并写入节拍 voice_text 并通过 `carriers` 列出全部承载节拍"
+                            % (_fi, _q0[:30]),
+                        ))
     if known_characters:
         _allowed = {str(n).strip() for n in known_characters if str(n).strip()}
         for _k, _forms in (character_address_forms or {}).items():
@@ -1456,6 +1473,20 @@ def _decide_retry_action(
     if (not carrier_repair_used and isinstance(carrier_diag, dict)
             and carrier_diag.get("eligible")
             and carrier_diag.get("kind") in ("binding_error", "content_missing")):
+        # 前置预算与可表示性守卫：底稿已超声音预算或存在单镜不可表示声音时，
+        # 不对 content_missing 追加新台词，直接回退整稿重生成。
+        _voice_infeasible = bool(
+            isinstance(voice_ctx, dict)
+            and (
+                voice_ctx.get("blocked")
+                or float(voice_ctx.get("seconds") or 0) > float(voice_ctx.get("ceiling") or 0) + 0.01
+                or any(vr.row_unrepresentable(r) for r in (voice_ctx.get("rows") or []))
+            )
+        )
+        if carrier_diag.get("kind") == "content_missing" and _voice_infeasible:
+            return ACTION_REGENERATE
+        if isinstance(voice_ctx, dict) and voice_ctx.get("blocked"):
+            return ACTION_REGENERATE
         return ACTION_CARRIER_REPAIR
     return ACTION_REGENERATE
 
@@ -1635,12 +1666,11 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                 for b in ctx.get("blocked") or []]
 
     def _reset_regenerate_state(voice_ctx=None):
-        """下一次整稿请求前统一重置整稿链状态（不触碰基线计划与首答记账）."""
-        nonlocal _regen_feedback, original, scope, carrier_scope, _carrier_repair_used
+        """下一次整稿请求前统一重置整稿链状态（不触碰基线计划、首答记账与单周期载体修订计数）."""
+        nonlocal _regen_feedback, original, scope, carrier_scope
         nonlocal _base_codes, _first_ids, _voice_done, _declared
         _regen_feedback = _build_regen_feedback(_last_problems, voice_ctx=voice_ctx)
         original, scope, carrier_scope, _base_codes, _first_ids = None, None, None, set(), None
-        _carrier_repair_used = False
         _voice_done = _declared = False
 
     _deadline_hit = False
@@ -1768,8 +1798,12 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         # 单源路由：声音码走声音修订，可局部修补的载体问题走载体修订，其余回整稿重生成
         _carrier_diag = (pcr.classify_carrier_problems(_data, _last_problems)
                          if isinstance(_data, dict) and _last_problems else None)
+        _carrier_voice_ctx = remaining
+        if (_carrier_voice_ctx is None and isinstance(_data, dict)
+                and isinstance(_carrier_diag, dict) and _carrier_diag.get("eligible")):
+            _carrier_voice_ctx = vr.prepare(_data, novel_text, None, budget_max=budget_max)
         _action = _decide_retry_action(
-            _last_problems, remaining,
+            _last_problems, _carrier_voice_ctx,
             carrier_diag=_carrier_diag, carrier_repair_used=_carrier_repair_used,
         )
         if _action_kind not in (ACTION_VOICE_REPAIR, ACTION_CARRIER_REPAIR) and isinstance(_data, dict):

@@ -469,16 +469,19 @@ def apply_carrier_repair(
     def _remap_fact_refs(fact_obj: dict, *, expand_multi: bool) -> None:
         fev = fact_obj.get("event")
         fbt = fact_obj.get("beat")
+        # 先捕获拆拍前的原始 carriers，避免把已映射的新节拍号二次送入 beat_remap。
+        orig_cars = fact_obj.get("carriers")
+        has_orig_cars = isinstance(orig_cars, list) and bool(orig_cars)
         if isinstance(fev, int) and isinstance(fbt, int) and (fev, fbt) in beat_remap:
             mapped = beat_remap[(fev, fbt)]
             fact_obj["beat"] = mapped[0]
-            if expand_multi and len(mapped) > 1 and not fact_obj.get("carriers"):
+            if expand_multi and len(mapped) > 1 and not has_orig_cars:
                 fact_obj["carriers"] = [{"event": fev, "beat": m} for m in mapped]
-        raw_cars = fact_obj.get("carriers")
-        if isinstance(raw_cars, list) and raw_cars:
+                return
+        if has_orig_cars:
             remapped_cars: list[dict] = []
             seen_pair: set[tuple[int, int]] = set()
-            for c in raw_cars:
+            for c in orig_cars:
                 if not isinstance(c, dict):
                     continue
                 ce, cb = c.get("event"), c.get("beat")

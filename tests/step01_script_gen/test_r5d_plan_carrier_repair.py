@@ -322,3 +322,155 @@ def test_r5d_apply_carrier_repair_expands_same_beat_multi_edits_and_remaps_refs(
     # 目标事实自动扩展覆盖拆拍后的两拍，非目标事实随拆拍同步顺延到第 3 拍
     assert repaired["facts"][0]["carriers"] == [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}]
     assert repaired["facts"][1]["beat"] == 3
+
+
+def test_r5d1_empty_carriers_multi_edit_does_not_double_remap():
+    """回归：目标事实 carriers=[] 且后续节拍也有拆拍时，不得把新节拍号二次映射."""
+    novel = "甲问：「带信了吗？」乙答：「带来了。」丙又问：「盖章了吗？」丁答：「盖好了。」"
+    ans = {
+        "facts": [
+            {
+                "claim": "甲询问带信并得到乙肯定答复",
+                "evidence": "甲问：「带信了吗？」乙答：「带来了。」",
+                "event": 1,
+                "beat": 2,
+                "carrier": "voice",
+            },
+            {
+                "claim": "丙询问盖章并得到丁肯定答复",
+                "evidence": "丙又问：「盖章了吗？」丁答：「盖好了。」",
+                "event": 1,
+                "beat": 3,
+                "carrier": "voice",
+            },
+        ],
+        "events": [
+            {
+                "summary": "核对信件与盖章",
+                "beats": [
+                    {"text": "众人围坐", "voice_kind": "none", "speaker": "", "voice_text": ""},
+                    {"text": "甲问乙答", "voice_kind": "dialogue", "speaker": "甲", "voice_text": "带信了吗？"},
+                    {"text": "丙问丁答", "voice_kind": "dialogue", "speaker": "丙", "voice_text": "盖章了吗？"},
+                ],
+            }
+        ],
+    }
+    probs = [
+        lp._rec("lightweight_fact_voice_uncovered", "facts[0].carrier", "遗漏乙答复"),
+        lp._rec("lightweight_fact_voice_uncovered", "facts[1].carrier", "遗漏丁答复"),
+    ]
+    diag = pcr.classify_carrier_problems(ans, probs)
+    payload = {
+        "fact_edits": [
+            {"fact_index": 1, "carrier": "voice", "event": 1, "beat": 2, "carriers": []},
+            {"fact_index": 2, "carrier": "voice", "event": 1, "beat": 3, "carriers": []},
+        ],
+        "beat_voice_edits": [
+            {"event": 1, "beat": 2, "voice_kind": "dialogue", "speaker": "甲", "voice_text": "带信了吗？"},
+            {"event": 1, "beat": 2, "voice_kind": "dialogue", "speaker": "乙", "voice_text": "带来了。"},
+            {"event": 1, "beat": 3, "voice_kind": "dialogue", "speaker": "丙", "voice_text": "盖章了吗？"},
+            {"event": 1, "beat": 3, "voice_kind": "dialogue", "speaker": "丁", "voice_text": "盖好了。"},
+        ],
+        "unfixable": [],
+    }
+    repaired, rprobs = pcr.apply_carrier_repair(ans, payload, diag, novel_text=novel)
+    assert rprobs == []
+    assert repaired is not None
+    # B2 拆为 B2..B3，B3 拆为 B4..B5；F1 必须精确绑定 B2..B3，绝不能被二次映射到 B4..B5
+    assert repaired["facts"][0]["beat"] == 2
+    assert repaired["facts"][0]["carriers"] == [{"event": 1, "beat": 2}, {"event": 1, "beat": 3}]
+    assert repaired["facts"][1]["beat"] == 4
+    assert repaired["facts"][1]["carriers"] == [{"event": 1, "beat": 4}, {"event": 1, "beat": 5}]
+
+
+def test_r5d1_budget_infeasible_blocks_content_missing_carrier_repair():
+    probs = [{"code": "lightweight_fact_voice_uncovered", "ref": "facts[0].carrier", "reason": "缺回应"}]
+    diag = {"eligible": True, "kind": "content_missing", "targets": [{"fact_index": 1}]}
+    over_budget_ctx = {"seconds": 274.79, "ceiling": 140.0, "rows": [], "blocked": []}
+
+    assert (
+        lp._decide_retry_action(probs, over_budget_ctx, carrier_diag=diag, carrier_repair_used=False)
+        == lp.ACTION_REGENERATE
+    )
+    # 纯绑定修正（不增台词）在未 blocked 时仍可走载体修订
+    bind_diag = {"eligible": True, "kind": "binding_error", "targets": [{"fact_index": 1}]}
+    assert (
+        lp._decide_retry_action(probs, over_budget_ctx, carrier_diag=bind_diag, carrier_repair_used=False)
+        == lp.ACTION_CARRIER_REPAIR
+    )
+
+
+def test_r5d1_missing_necessary_reply_detected_for_question_only_outcome_fact():
+    # 主张包含条件/最终画押，但原文证据与绑定台词只有问句 -> 必须触发 lightweight_fact_voice_uncovered
+    ans = {
+        "characters": ["主角甲", "配角乙"],
+        "facts": [
+            {
+                "claim": "主角甲以脱却贱籍为条件，最终画押。",
+                "evidence": "主角甲问道：“草民若为大人效力，真的可以脱却贱籍么？”",
+                "event": 1,
+                "beat": 1,
+                "carrier": "voice",
+            }
+        ],
+        "events": [
+            {
+                "summary": "确认条件后画押",
+                "beats": [
+                    {
+                        "text": "主角甲询问条件",
+                        "purpose": "确认条件",
+                        "source": "主角甲问道：“草民若为大人效力，真的可以脱却贱籍么？”",
+                        "voice_kind": "dialogue",
+                        "speaker": "主角甲",
+                        "voice_text": "草民若为大人效力，真的可以脱却贱籍么？",
+                    }
+                ],
+            }
+        ],
+    }
+    probs = lp.answer_problems(ans)
+    assert any(p.get("code") == "lightweight_fact_voice_uncovered" for p in probs)
+
+    # 补入答复节拍并通过 carriers 绑定后 -> 不再报错
+    ans["events"][0]["beats"].append({
+        "text": "配角乙肯定答复",
+        "purpose": "给出答复",
+        "source": "配角乙道：“自然可以。”",
+        "voice_kind": "dialogue",
+        "speaker": "配角乙",
+        "voice_text": "自然可以。",
+    })
+    ans["facts"][0]["carriers"] = [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}]
+    probs_after = lp.answer_problems(ans)
+    assert not any(p.get("code") == "lightweight_fact_voice_uncovered" for p in probs_after)
+
+    # 纯提问型事实（主张不含结果/答复）-> 不误报
+    pure_q = {
+        "characters": ["主角甲"],
+        "facts": [
+            {
+                "claim": "主角甲询问对方来历。",
+                "evidence": "主角甲问道：“阁下何方神圣？”",
+                "event": 1,
+                "beat": 1,
+                "carrier": "voice",
+            }
+        ],
+        "events": [
+            {
+                "summary": "询问来历",
+                "beats": [
+                    {
+                        "text": "主角甲发问",
+                        "purpose": "发问",
+                        "source": "主角甲问道：“阁下何方神圣？”",
+                        "voice_kind": "dialogue",
+                        "speaker": "主角甲",
+                        "voice_text": "阁下何方神圣？",
+                    }
+                ],
+            }
+        ],
+    }
+    assert not any(p.get("code") == "lightweight_fact_voice_uncovered" for p in lp.answer_problems(pure_q))

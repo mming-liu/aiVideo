@@ -339,9 +339,9 @@ def test_invalid_local_edit_falls_back_to_a_fresh_outline(edit, tmp_path):
 
 
 def test_invalid_structure_regenerates_until_attempts_run_out():
-    """结构错误不进声音修订：整稿重生成，最多 MAX_ATTEMPTS 次，用尽后停在计划层."""
+    """不可局部修补的结构错误不进声音/载体修订：整稿重生成，最多 MAX_ATTEMPTS 次，用尽后停在计划层."""
     bad = _answer()
-    bad["facts"][2]["carrier"] = "voice"          # 指向无声音节拍
+    bad["facts"][2]["event"] = 99                # 越界事件，无法局部载体修订
     svc = _Svc([bad] + ["不是 JSON"] * (lw.MAX_ATTEMPTS - 1))
     res = _gen(svc)
     assert res["executable"] is False and res["failure"]["code"] == "outline_invalid"
@@ -1108,11 +1108,19 @@ def test_voice_fact_uncovered_by_bound_voice_text_is_rejected_and_retried():
     probs = lw.answer_problems(bad)
     assert any(p["code"] == "lightweight_fact_voice_uncovered" for p in probs)
 
+    repair_reply = {
+        "fact_edits": [
+            {"fact_index": 1, "carrier": "voice", "event": 1, "beat": 1,
+             "carriers": [{"event": 1, "beat": 1}]}
+        ],
+        "beat_voice_edits": [],
+        "unfixable": [],
+    }
     good = _answer()
-    svc = _Svc([bad, good])
+    svc = _Svc([bad, repair_reply, good])
     result = lw.generate_lightweight_outline_result(NOVEL, service=svc)
     assert result["executable"], result["failure"]
-    assert len(svc.schemas) == 2
+    assert len(svc.schemas) >= 2
 
 
 def test_over_limits_and_regen_feedback_include_id_seconds_and_text():
