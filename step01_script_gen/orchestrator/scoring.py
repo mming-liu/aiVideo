@@ -387,6 +387,16 @@ def _build_step01_quality_gate(script: dict, novel_text: str) -> dict:
             severity="advisory",
             message=_stale_handoff["message"],
         ))
+    from step01_script_gen.continuity_guards import check_cross_shot_continuity
+    for d in check_cross_shot_continuity(script):
+        issues.append(Issue(
+            code=d["code"],
+            severity=d["severity"],
+            message=d["message"],
+            shot_id=d.get("shot_id"),
+            frame_id=str(d.get("frame_id") or ""),
+            repair_targets=d.get("repair_targets"),
+        ))
     hard = [i.to_dict() for i in issues if i.severity == "hard"]
     visual = [i.to_dict() for i in issues if i.severity == "visual_risk"]
     video_advisory = [i.to_dict() for i in issues if i.severity == "video_advisory"]
