@@ -32,6 +32,7 @@ WP2b（2026-12-10 补充工单第 3 项）：比例/落脚/串物分开判——
 """
 from __future__ import annotations
 
+import inspect
 import json
 import re
 import os
@@ -67,6 +68,9 @@ SHEET_BG = (250, 250, 250)
 SHEET_LABEL_COLOR = (20, 20, 20)
 SHEET_TMP_PREFIX = "qc_compare_v2_"
 SHEET_FONT_ENV = "QC_COMPARE_SHEET_FONT"
+MAX_COMPARE_REF_PANELS = 3
+_WIDE_PANEL_ASPECT_THRESHOLD = 1.35
+_MIN_TARGET_WIDTH_PX = 280
 
 DEFAULT_LABEL_REF = "参考图{}"
 DEFAULT_LABEL_PREV = "上游基准帧"
@@ -195,50 +199,78 @@ def _center_text(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int],
 
 
 def compose_qc_comparison_sheet(frame_path, *, ref_paths=None,
-                                prev_frame_path=None, labels=None) -> Path:
+                                prev_frame_path=None, labels=None,
+                                panel_specs=None) -> Path:
     """把本帧质检所需的参照拼成一张横向对比画布，返回临时文件路径.
 
     参数：
         frame_path: 待检帧（TARGET，高亮边框标注，始终放在最右格）。
-        ref_paths: 参考图路径列表（来自本帧请求快照 effective_refs，最多取前 2 张；
+        ref_paths: 参考图路径列表（未传 panel_specs 时使用；按解析路径与 sha256 去重，
             不存在的路径自动跳过）。
-        prev_frame_path: 上游基准帧（`last_frame` 传本镜 first_frame；`first_frame`
-            可传上一镜 last_frame；None/不存在则不加该格）。
+        prev_frame_path: 上游基准帧（未传 panel_specs 时使用；与 ref_paths/target 去重）。
         labels: 可选标签覆盖（list，按画格顺序取；不足用默认中文标签）。
+        panel_specs: H6 统一画格规格列表（每个元素含 path/role/label/sha256），
+            与写入 sidecar 的 `compare_inputs` 保持严格 1-to-1 顺序与身份一致。
 
     画布规则：各画格先归一到统一高度（保持原宽高比），顶部一排中文标签，
     TARGET 格画高亮红框；最终长边 <= ``SHEET_MAX_SIDE``（超出再整体等比缩放）。
     返回的临时文件由调用方负责删除。
     """
     target = Path(frame_path)
-    panels: list[tuple[Path, bool]] = []
-    for idx, raw in enumerate(list(ref_paths or [])[:2]):
-        ref = Path(raw)
-        if ref.is_file():
-            panels.append((ref, False))
-    if prev_frame_path is not None:
-        prev = Path(prev_frame_path)
-        if prev.is_file():
-            panels.append((prev, False))
-    panels.append((target, True))
+    try:
+        target_resolved = str(target.resolve())
+    except OSError:
+        target_resolved = str(target)
+    target_sha = facade._sha256_file(target) if target.is_file() else ""
+
+    seen_resolved: set[str] = {target_resolved}
+    seen_shas: set[str] = {target_sha} if target_sha else set()
+    panels: list[tuple[Path, bool, str]] = []
+
+    def _append_panel(raw_path, default_label: str) -> bool:
+        cand = Path(raw_path)
+        try:
+            if not cand.is_file():
+                return False
+            resolved = str(cand.resolve())
+        except OSError:
+            return False
+        if resolved in seen_resolved:
+            return False
+        cand_sha = facade._sha256_file(cand)
+        if cand_sha and cand_sha in seen_shas:
+            return False
+        seen_resolved.add(resolved)
+        if cand_sha:
+            seen_shas.add(cand_sha)
+        panels.append((cand, False, default_label))
+        return True
+
+    if panel_specs is not None:
+        for idx, spec in enumerate(panel_specs, start=1):
+            if not isinstance(spec, dict) or not spec.get("path"):
+                continue
+            spec_label = str(spec.get("label") or DEFAULT_LABEL_REF.format(idx))
+            _append_panel(spec["path"], spec_label)
+    else:
+        ref_index = 0
+        for raw in list(ref_paths or []):
+            if len(panels) >= MAX_COMPARE_REF_PANELS:
+                break
+            next_label = DEFAULT_LABEL_REF.format(ref_index + 1)
+            if _append_panel(raw, next_label):
+                ref_index += 1
+        if prev_frame_path is not None:
+            _append_panel(prev_frame_path, DEFAULT_LABEL_PREV)
+    panels.append((target, True, DEFAULT_LABEL_TARGET))
 
     label_override = list(labels) if isinstance(labels, (list, tuple)) else []
-    default_labels: list[str] = []
-    ref_index = 0
-    for path, is_target in panels:
-        if is_target:
-            default_labels.append(DEFAULT_LABEL_TARGET)
-        elif prev_frame_path is not None and path == Path(prev_frame_path) and path != target:
-            default_labels.append(DEFAULT_LABEL_PREV)
-        else:
-            ref_index += 1
-            default_labels.append(DEFAULT_LABEL_REF.format(ref_index))
     panel_labels = [str(label_override[i]) for i in range(len(panels))
                     if i < len(label_override)]
 
     loaded: list[tuple[str, Image.Image, bool]] = []
-    for i, (path, is_target) in enumerate(panels):
-        label = panel_labels[i] if i < len(panel_labels) else default_labels[i]
+    for i, (path, is_target, default_label) in enumerate(panels):
+        label = panel_labels[i] if i < len(panel_labels) else default_label
         loaded.append((label, _load_panel(path), is_target))
 
     try:
@@ -963,8 +995,42 @@ def _compare_parse_retries() -> int:
     return max(0, min(2, val))
 
 
+_JSON_OBJ_START_RE = re.compile(r'\{\s*"')
+
+
+def _find_json_object_close(blob: str, start: int) -> int | None:
+    """从 `{` 位置开始做字符串感知括号配对；闭合返回 `}` 下标，未闭合（截断）返回 None."""
+    depth = 0
+    in_str = False
+    escape = False
+    for idx in range(start, len(blob)):
+        ch = blob[idx]
+        if in_str:
+            if escape:
+                escape = False
+            elif ch == "\\":
+                escape = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return idx
+    return None
+
+
 def _scan_outermost_json_dicts(blob: str) -> list[dict]:
-    """用 JSONDecoder.raw_decode 顺序扫描文本中全部最外层合法 JSON dict（忽略外围说明与干扰花括号）."""
+    """用 JSONDecoder.raw_decode 顺序扫描文本中全部最外层合法 JSON dict（忽略外围说明与干扰花括号）.
+
+    H2 守卫：遇到以 `{"` 开头的外层 JSON 对象但因输出截断而未闭合时，
+    立即停止扫描，严禁钻入未闭合外层对象内部把 `{"pass": true, "reason": "ok"}`
+    之类的子对象误提取为完整外层响应。
+    """
     decoder = json.JSONDecoder()
     found: list[dict] = []
     pos = 0
@@ -976,6 +1042,13 @@ def _scan_outermost_json_dicts(blob: str) -> list[dict]:
         try:
             obj, end = decoder.raw_decode(blob, brace)
         except Exception:
+            if _JSON_OBJ_START_RE.match(blob, brace):
+                close_idx = _find_json_object_close(blob, brace)
+                if close_idx is None:
+                    # 未闭合的截断外层 JSON：绝不钻入提取内层小对象
+                    break
+                pos = close_idx + 1
+                continue
             pos = brace + 1
             continue
         if isinstance(obj, dict):
@@ -984,6 +1057,21 @@ def _scan_outermost_json_dicts(blob: str) -> list[dict]:
         else:
             pos = brace + 1
     return found
+
+
+def _is_incomplete_compare_protocol(data: dict | None) -> bool:
+    """提取出的 JSON 对象是否缺失 compare_v2 顶层必填协议字段（用于 H2 重试判定）."""
+    if not isinstance(data, dict):
+        return True
+    seen = data.get("person_count_target")
+    if isinstance(seen, bool) or not isinstance(seen, int):
+        return True
+    if not isinstance(data.get("person_count_breakdown"), list):
+        return True
+    for field in _LEGACY_CHECK_FIELDS:
+        if not isinstance(data.get(field), dict):
+            return True
+    return False
 
 
 def _extract_json_object(raw: str) -> dict | None:
@@ -1406,6 +1494,11 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
 
     # WP2b 证据门槛化 3 项：缺字段按适用性处理（旧响应兼容），结构非法 = ok=False。
     support_facts = [s for s in (ctx.get("support") or []) if isinstance(s, dict)]
+    asset_qc_spec = ctx.get("asset_qc_spec") if isinstance(ctx.get("asset_qc_spec"), dict) else None
+    is_prop_asset = bool(
+        asset_qc_spec
+        and str(asset_qc_spec.get("mode") or "").strip().lower() == "prop_asset"
+    )
     review_entries: list[dict] = []
     review_reasons: list[str] = []
 
@@ -1428,6 +1521,11 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
                     "held_prop_unsupported": ctx.get("held_props") or [],
                     "character_state_mismatch": ctx.get("character_states") or []}
     for field in _EVIDENCE_GATED_FIELDS:
+        # H3：白底独立道具资产（无人物且无承载面规格）跳过不适用的 support_surface_mismatch，
+        # 防止模型省略或返回 pass+cropped/不适用 时被误转为 qc_needs_review；
+        # 人物、手部/手指、文字/水印/logo 与无关多余道具（unspecified_prop_visible）仍严格拦截。
+        if field == "support_surface_mismatch" and is_prop_asset and not support_facts and int(seen) == 0:
+            continue
         expected_details = detail_facts.get(field)
         if expected_details is not None and not expected_details:
             continue
@@ -1603,17 +1701,450 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
 
 
 # ============================================================================
-# 单次对比质检入口
+# 单次对比质检入口（H1/H2/H6：去重、目标导向选图、1-to-1 证据统一与截断重试）
 # ============================================================================
 
+def _image_aspect_ratio(path: Path) -> float:
+    """快速读取图片宽高比（只读头不解码像素）；异常时退回 1.0."""
+    try:
+        with Image.open(path) as img:
+            w, h = img.size
+            return (w / h) if h else 1.0
+    except Exception:
+        return 1.0
+
+
+def _bound_spatial_object_terms(
+    shot: dict | None,
+    frame_kind: str,
+    kf_index: int | None,
+    review_context: dict | None,
+    spatial_context: dict | None,
+) -> tuple[set[str], set[str]]:
+    """收集本帧绑定的空间/尺度核查目标对象词（100% 内容无关，仅读结构化输入）.
+
+    来源：
+    1. `review_context["vehicle"]`（matched `scene_objects` 与 `kinds`）；
+    2. `spatial_context["scene_objects"]` 中与本帧 `frame_assets` / `support` / 文本匹配的对象
+       （覆盖载具、器械、家具、箱体等任意品类）；
+    3. `review_context["support"]` 的 `surface` / `kind` / `id`。
+    """
+    terms: set[str] = set()
+    kinds: set[str] = set()
+    ctx = review_context if isinstance(review_context, dict) else {}
+    sc_objs = (
+        spatial_context.get("scene_objects")
+        if isinstance(spatial_context, dict) and isinstance(spatial_context.get("scene_objects"), dict)
+        else {}
+    )
+
+    def _add_obj(name: str, obj: dict | None) -> None:
+        n = str(name or "").strip()
+        if n:
+            terms.add(n)
+        if not isinstance(obj, dict):
+            return
+        for key in ("name", "subtype", "category"):
+            val = str(obj.get(key) or "").strip()
+            if val:
+                terms.add(val)
+        for alias in (obj.get("consistent_terms") or ()):
+            tok = str(alias or "").strip()
+            if tok:
+                terms.add(tok)
+
+    vehicle = ctx.get("vehicle") if isinstance(ctx.get("vehicle"), dict) else {}
+    for k in (vehicle.get("kinds") or ()):
+        tok = str(k or "").strip()
+        if tok:
+            kinds.add(tok)
+    for obj in (vehicle.get("objects") or ()):
+        if isinstance(obj, dict):
+            oname = str(obj.get("name") or "").strip()
+            _add_obj(oname, obj)
+            if oname and isinstance(sc_objs.get(oname), dict):
+                _add_obj(oname, sc_objs[oname])
+
+    for sup in (ctx.get("support") or ()):
+        if not isinstance(sup, dict):
+            continue
+        for key in ("surface", "kind", "id"):
+            val = str(sup.get(key) or "").strip()
+            if val:
+                if key == "kind":
+                    kinds.add(val)
+                else:
+                    terms.add(val)
+
+    # 覆盖非载具品类的空间/尺度绑定资产（如器械、家具、箱体、设施等）
+    if isinstance(shot, dict) and sc_objs:
+        fid = {"first_frame": "ff", "last_frame": "lf"}.get(frame_kind)
+        if frame_kind == "keyframe" and kf_index is not None:
+            fid = f"kf{kf_index}"
+        try:
+            from shared.vimax_bridge_parts.contract_and_refs import _current_asset_specs
+
+            specs, _auth = _current_asset_specs(shot, spatial_context, fid)
+            for row in (specs or ()):
+                so_name = str(row.get("scene_object") or "").strip()
+                if so_name:
+                    _add_obj(so_name, sc_objs.get(so_name))
+        except Exception:
+            pass
+        try:
+            from shared.scene_objects_bank import iter_matched_scene_objects
+
+            loc = str(shot.get("location") or shot.get("scene") or "")
+            probe = " ".join(str(shot.get(k) or "") for k in (
+                "scene", "ff_desc", "lf_desc", "motion_desc", "prompt", "main_subject"))
+            for name, obj in iter_matched_scene_objects(sc_objs, loc, probe):
+                _add_obj(str(name), obj)
+        except Exception:
+            pass
+        # support.surface/kind 直接命中 scene_objects 的条目
+        for name, obj in sc_objs.items():
+            if not isinstance(obj, dict):
+                continue
+            obj_blob = " ".join(
+                str(x or "")
+                for x in (
+                    name,
+                    obj.get("category"),
+                    obj.get("subtype"),
+                    *(obj.get("consistent_terms") or ()),
+                )
+            )
+            if any(
+                (t == name or (len(t) >= 2 and t in obj_blob))
+                for t in (terms | kinds)
+            ):
+                _add_obj(str(name), obj)
+
+    return terms, kinds
+
+
+def _entity_matches_terms(entity: str, terms: set[str], kinds: set[str]) -> bool:
+    """判断参考图实体名是否指向本帧尺度/空间目标对象（纯字符串关系，无作品专名）."""
+    ent = str(entity or "").strip()
+    if not ent:
+        return False
+    if ent in terms or ent in kinds:
+        return True
+    for tok in (terms | kinds):
+        if len(ent) >= 2 and len(tok) >= 2 and (ent in tok or tok in ent):
+            return True
+    return False
+
+
+_PANEL_ROLE_PRIORITY = {
+    "clean_scale": 0,
+    "upstream": 1,
+    "scale_object_ref": 2,
+    "character_ref": 3,
+    "prop_ref": 4,
+    "scene_ref": 5,
+    "reference": 6,
+}
+
+
+def _panel_label_for(role: str, entity: str, index_1based: int) -> str:
+    ent = str(entity or "").strip()
+    if role == "clean_scale":
+        return f"参考图{index_1based} CLEAN_SCALE"
+    if role == "upstream":
+        return DEFAULT_LABEL_PREV
+    if role == "scale_object_ref":
+        return f"物体参考：{ent}" if ent else DEFAULT_LABEL_REF.format(index_1based)
+    if role == "character_ref":
+        return f"人物参考：{ent}" if ent else DEFAULT_LABEL_REF.format(index_1based)
+    if role == "prop_ref":
+        return f"道具参考：{ent}" if ent else DEFAULT_LABEL_REF.format(index_1based)
+    if role == "scene_ref":
+        return f"场景参考：{ent}" if ent else DEFAULT_LABEL_REF.format(index_1based)
+    return DEFAULT_LABEL_REF.format(index_1based)
+
+
+def _select_compare_panels(
+    frame_path,
+    shot: dict | None,
+    frame_kind: str,
+    *,
+    characters: list | None = None,
+    empty_scene: bool = False,
+    expected_count: int | None = None,
+    kf_index: int | None = None,
+    review_context: dict | None = None,
+    spatial_context: dict | None = None,
+    max_panels: int = MAX_COMPARE_REF_PANELS,
+) -> list[dict]:
+    """H6：为 compare_v2 对比画布做去重、目标导向选图并返回严格 1-to-1 画格清单.
+
+    规则（100% 通用，无硬编码具体资产名）：
+    1. 严禁包含 TARGET 自身；同一张图片按解析路径与 sha256 双重去重，绝不重复占位；
+    2. 上游帧与 effective_refs 重复时合并为单一 `upstream` 格，释放出的格位补充其他相关资产；
+    3. 存在尺度/载具/空间核查目标时优先保留 `clean_scale` 母帧与对应 `scale_object_ref`；
+    4. 存在人物身份核查时保留必要的身份参考（人物立绘或已绑定上游帧）；
+    5. 控制总格数（最多 3 张参考格 + 1 TARGET = 4 格）与宽幅场景图挤压保护，
+       防止 16:9 场景图把竖屏 TARGET 过度压窄；
+    6. 返回顺序即实际入画顺序，直接用于生成 `compare_inputs` / `compare_inputs_digest`。
+    """
+    target = Path(frame_path)
+    try:
+        target_resolved = str(target.resolve())
+    except OSError:
+        target_resolved = str(target)
+    target_sha = facade._sha256_file(target) if target.is_file() else ""
+    target_aspect = _image_aspect_ratio(target)
+
+    ctx = review_context if isinstance(review_context, dict) else {}
+    target_terms, target_kinds = _bound_spatial_object_terms(
+        shot, frame_kind, kf_index, ctx, spatial_context
+    )
+    need_scale = bool((ctx.get("vehicle") or {}).get("applicable") or target_terms)
+    need_identity = (not empty_scene) and (expected_count is None or int(expected_count) > 0)
+
+    held_names = {
+        str(p.get("name") or "").strip()
+        for p in (ctx.get("held_props") or ())
+        if isinstance(p, dict) and str(p.get("name") or "").strip()
+    }
+    allowed_names = {
+        str(p or "").strip()
+        for p in (ctx.get("allowed_props") or ())
+        if str(p or "").strip()
+    }
+    priority_prop_names = held_names | allowed_names
+
+    # 1. 收集所有候选：clean_scale、upstream prev_frame、以及请求快照全部 effective_refs
+    clean_scale_path: Path | None = None
+    if (ctx.get("vehicle") or {}).get("applicable"):
+        try:
+            from shared.scale_anchor import anchor_ref_for_frame
+
+            work_dir = target.parent.parent.parent
+            clean = anchor_ref_for_frame(
+                shot, frame_kind, kf_index=kf_index, spatial_context=spatial_context,
+                work_dir=work_dir, characters=characters,
+            )
+            if clean:
+                cand_clean = Path(clean)
+                if cand_clean.is_file() and str(cand_clean.resolve()) != target_resolved:
+                    clean_scale_path = cand_clean
+        except Exception:
+            clean_scale_path = None
+
+    prev_frame = _resolve_prev_frame(frame_path, shot, frame_kind)
+    try:
+        snapshot = facade.read_frame_request_snapshot(frame_path)
+    except Exception:
+        snapshot = None
+
+    # 统一候选池（按 resolved_path 与 sha256 去重；重复时保留优先级更高的细粒度角色）
+    candidates: list[dict] = []
+    by_resolved: dict[str, int] = {}
+    by_sha: dict[str, int] = {}
+
+    def _register_candidate(raw_path, role: str, *, kind: str = "", entity: str = "",
+                            order: int = 0) -> None:
+        if not raw_path:
+            return
+        p = Path(raw_path)
+        try:
+            if not p.is_file():
+                return
+            resolved = str(p.resolve())
+        except OSError:
+            return
+        if resolved == target_resolved:
+            return
+        sha = facade._sha256_file(p)
+        if not sha:
+            return
+        if target_sha and sha == target_sha:
+            return
+        existing_idx = by_resolved.get(resolved)
+        if existing_idx is None:
+            existing_idx = by_sha.get(sha)
+        if existing_idx is not None:
+            old = candidates[existing_idx]
+            if _PANEL_ROLE_PRIORITY.get(role, 99) < _PANEL_ROLE_PRIORITY.get(old["role"], 99):
+                old["role"] = role
+            if entity and not old.get("entity"):
+                old["entity"] = entity
+            if kind and (not old.get("kind") or old.get("kind") in ("ref", "unknown")):
+                old["kind"] = kind
+            return
+        rec = {
+            "path": p,
+            "resolved": resolved,
+            "sha256": sha,
+            "role": role,
+            "kind": kind,
+            "entity": entity,
+            "aspect": _image_aspect_ratio(p),
+            "order": order,
+        }
+        idx = len(candidates)
+        candidates.append(rec)
+        by_resolved[resolved] = idx
+        by_sha[sha] = idx
+
+    seq = 0
+    if clean_scale_path is not None:
+        _register_candidate(clean_scale_path, "clean_scale", kind="frame", entity="clean_scale", order=seq)
+        seq += 1
+    if prev_frame is not None:
+        prev_entity = "ff" if frame_kind == "last_frame" else ("prev_lf" if frame_kind == "first_frame" else "")
+        _register_candidate(prev_frame, "upstream", kind="frame", entity=prev_entity, order=seq)
+        seq += 1
+
+    try:
+        from shared.ref_compose import ref_identity as _ref_identity
+    except Exception:
+        _ref_identity = None
+
+    for entry in ((snapshot or {}).get("effective_refs") or ()):
+        if not isinstance(entry, dict):
+            continue
+        raw = str(entry.get("path") or "").strip()
+        if not raw:
+            continue
+        kind = str(entry.get("kind") or "").strip().lower()
+        entity = str(entry.get("entity") or "").strip()
+        if _ref_identity is not None and (not kind or kind in ("ref", "unknown") or not entity):
+            try:
+                ident = _ref_identity(raw)
+                if not kind or kind in ("ref", "unknown"):
+                    kind = str(ident.get("kind") or kind or "ref").strip().lower()
+                if not entity:
+                    entity = str(ident.get("entity") or "").strip()
+            except Exception:
+                pass
+        if kind == "frame":
+            role = "upstream"
+        elif kind == "props":
+            if _entity_matches_terms(entity, target_terms, target_kinds):
+                role = "scale_object_ref"
+            else:
+                role = "prop_ref"
+        elif kind == "chars":
+            role = "character_ref"
+        elif kind == "scene":
+            role = "scene_ref"
+        else:
+            role = "reference"
+        _register_candidate(raw, role, kind=kind or "ref", entity=entity, order=seq)
+        seq += 1
+
+    # 2. 目标导向选图 + 宽图挤压保护
+    selected: list[dict] = []
+    picked_resolved: set[str] = set()
+    picked_shas: set[str] = set()
+
+    def _would_squeeze_target(cand: dict) -> bool:
+        if not selected or cand["aspect"] < _WIDE_PANEL_ASPECT_THRESHOLD:
+            return False
+        n_panels = len(selected) + 2  # selected + cand + TARGET
+        avail_w = max(1, SHEET_MAX_SIDE - 2 * SHEET_MARGIN - SHEET_GAP * (n_panels - 1))
+        total_ratio = sum(p["aspect"] for p in selected) + cand["aspect"] + target_aspect
+        projected_target_w = avail_w * (target_aspect / max(total_ratio, 0.01))
+        return projected_target_w < _MIN_TARGET_WIDTH_PX
+
+    def _try_pick(cand: dict, *, allow_squeeze: bool = False) -> bool:
+        if len(selected) >= max_panels:
+            return False
+        if cand["resolved"] in picked_resolved or cand["sha256"] in picked_shas:
+            return False
+        if not allow_squeeze and _would_squeeze_target(cand):
+            return False
+        selected.append(cand)
+        picked_resolved.add(cand["resolved"])
+        picked_shas.add(cand["sha256"])
+        return True
+
+    def _by_role(role: str) -> list[dict]:
+        return [c for c in candidates if c["role"] == role]
+
+    # Phase 1: 经校验的 clean_scale 母帧（尺度核查最高优先级）
+    if need_scale:
+        for cand in _by_role("clean_scale"):
+            _try_pick(cand, allow_squeeze=True)
+
+    # Phase 2: 上游基准帧（同镜首帧或上镜尾帧，同时承载场景与人物连续性）
+    for cand in _by_role("upstream"):
+        _try_pick(cand, allow_squeeze=True)
+
+    # Phase 3: 尺度/空间目标物体参考图（载具/器械/家具/箱体等通用绑定资产）
+    if need_scale:
+        for idx, cand in enumerate(_by_role("scale_object_ref")):
+            _try_pick(cand, allow_squeeze=(idx == 0))
+
+    # Phase 4: 人物身份参考（有上游帧时先留 1 格并保留其余资产空间，无上游帧时最多取 2 格）
+    has_upstream = any(p["role"] == "upstream" for p in selected)
+    if need_identity:
+        char_quota = 1 if has_upstream else 2
+        picked_chars = 0
+        for cand in _by_role("character_ref"):
+            if picked_chars >= char_quota:
+                break
+            if _try_pick(cand, allow_squeeze=(len(selected) == 0)):
+                picked_chars += 1
+
+    # Phase 5: 本帧手持/允许道具参考（优先于背景场景图）
+    prop_cands = _by_role("prop_ref")
+    bound_props = [c for c in prop_cands if _entity_matches_terms(c["entity"], priority_prop_names, set())]
+    other_props = [c for c in prop_cands if c not in bound_props]
+    for cand in bound_props:
+        _try_pick(cand, allow_squeeze=(len(selected) == 0))
+
+    # Phase 6: 空镜优先补充场景图
+    if empty_scene:
+        for cand in _by_role("scene_ref"):
+            _try_pick(cand, allow_squeeze=(len(selected) == 0))
+
+    # Phase 7: 按优先级回填剩余格位（绝不让低优先级宽幅场景图把竖屏 TARGET 压扁）
+    if need_identity:
+        for cand in _by_role("character_ref"):
+            _try_pick(cand, allow_squeeze=False)
+    for cand in _by_role("reference"):
+        _try_pick(cand, allow_squeeze=(len(selected) < 2))
+    for cand in other_props:
+        _try_pick(cand, allow_squeeze=(len(selected) == 0))
+    for cand in _by_role("scene_ref"):
+        _try_pick(cand, allow_squeeze=(len(selected) == 0))
+
+    # 3. 赋予 1-to-1 标签与顺序
+    result_panels: list[dict] = []
+    for idx, cand in enumerate(selected, start=1):
+        result_panels.append({
+            "role": cand["role"],
+            "path": str(cand["path"]),
+            "sha256": cand["sha256"],
+            "kind": cand["kind"],
+            "entity": cand["entity"],
+            "aspect": cand["aspect"],
+            "label": _panel_label_for(cand["role"], cand["entity"], idx),
+        })
+    return result_panels
+
+
 def _collect_snapshot_refs(frame_path, limit: int = 2) -> list[Path]:
-    """本帧生成请求快照里的有效参考图（存在性校验，最多 limit 张）."""
+    """本帧生成请求快照里的有效参考图（去重后最多 limit 张，兼容旧调用方）."""
     try:
         snapshot = facade.read_frame_request_snapshot(frame_path)
     except Exception:
         snapshot = None
     refs: list[Path] = []
     target = Path(frame_path)
+    seen_resolved: set[str] = set()
+    seen_shas: set[str] = set()
+    try:
+        seen_resolved.add(str(target.resolve()))
+    except OSError:
+        pass
+    target_sha = facade._sha256_file(target) if target.is_file() else ""
+    if target_sha:
+        seen_shas.add(target_sha)
     for entry in ((snapshot or {}).get("effective_refs") or []):
         if not isinstance(entry, dict):
             continue
@@ -1622,10 +2153,19 @@ def _collect_snapshot_refs(frame_path, limit: int = 2) -> list[Path]:
             continue
         path = Path(raw)
         try:
-            if not path.is_file() or path.resolve() == target.resolve():
+            if not path.is_file():
                 continue
+            resolved = str(path.resolve())
         except OSError:
             continue
+        if resolved in seen_resolved:
+            continue
+        sha = facade._sha256_file(path)
+        if sha and sha in seen_shas:
+            continue
+        seen_resolved.add(resolved)
+        if sha:
+            seen_shas.add(sha)
         refs.append(path)
         if len(refs) >= limit:
             break
@@ -1649,16 +2189,35 @@ def _resolve_prev_frame(frame_path, shot: dict | None, frame_kind: str) -> Path 
     return candidate if candidate.is_file() else None
 
 
-def _comparison_inputs(ref_paths, prev_frame_path) -> list[dict]:
-    """实际进入对比画布的**附加输入**身份（参考图 + 上游基准帧）.
+def _comparison_inputs(ref_paths, prev_frame_path, *, panel_specs: list[dict] | None = None) -> list[dict]:
+    """实际进入对比画布的**附加输入**身份（与实际入画画格严格 1-to-1 一致）.
 
     目标帧本身已由 sidecar 的 ``image.sha256`` 绑定，这里登记会改变"对比证据"
-    的其余输入：Q05 审阅 P2 —— 上游基准帧不在 ``effective_refs`` 时，换掉它
-    也必须让旧 ``qc_passed`` 失效，因此把这些输入的身份+字节摘要写进 sidecar。
-    不存在的路径直接跳过（与画布构造口径一致：缺失的格子不会进入画布）。
+    的其余输入：Q05 审阅 P2 + H6 —— 实际入画画格的顺序、细粒度角色、路径、sha256
+    直接写入 sidecar，与 `compare_inputs_digest` 严格对齐。
     """
+    if panel_specs is not None:
+        out: list[dict] = []
+        for spec in panel_specs:
+            if not isinstance(spec, dict):
+                continue
+            path = str(spec.get("path") or "")
+            sha = str(spec.get("sha256") or "")
+            if not path or not sha:
+                continue
+            row = {
+                "role": str(spec.get("role") or "reference"),
+                "path": path,
+                "sha256": sha,
+            }
+            if spec.get("entity"):
+                row["entity"] = str(spec["entity"])
+            out.append(row)
+        return out
+
     items: list[dict] = []
-    seen: set[str] = set()
+    seen_resolved: set[str] = set()
+    seen_shas: set[str] = set()
     batches = (("reference", list(ref_paths or [])),
                ("upstream", [prev_frame_path] if prev_frame_path else []))
     for role, raw_paths in batches:
@@ -1670,14 +2229,53 @@ def _comparison_inputs(ref_paths, prev_frame_path) -> list[dict]:
                 key = str(path.resolve())
             except OSError:
                 continue
-            if key in seen:
+            if key in seen_resolved:
                 continue
-            seen.add(key)
             sha = facade._sha256_file(path)
-            if not sha:
+            if not sha or sha in seen_shas:
                 continue
+            seen_resolved.add(key)
+            seen_shas.add(sha)
             items.append({"role": role, "path": str(path), "sha256": sha})
     return items
+
+
+def _call_compare_vlm(
+    sheet_path: Path,
+    prompt: str,
+    *,
+    max_side: int,
+    max_tokens: int,
+) -> tuple[str, dict]:
+    """调用视觉通道（H1 保留 1536px 单次编码 + H2 3000 tokens 与截断信号透传，兼容 2 参桩）."""
+    fn = facade._opencode_vision_chat
+    kwargs: dict = {}
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if has_varkw or "max_side" in params:
+            kwargs["max_side"] = int(max_side)
+        if has_varkw or "passthrough_jpeg" in params:
+            kwargs["passthrough_jpeg"] = True
+        if has_varkw or "max_tokens" in params:
+            kwargs["max_tokens"] = int(max_tokens)
+        if has_varkw or "return_meta" in params:
+            kwargs["return_meta"] = True
+    except (TypeError, ValueError):
+        kwargs = {}
+    raw_out = fn(sheet_path, prompt, **kwargs)
+    if isinstance(raw_out, dict) and "content" in raw_out:
+        content = str(raw_out.get("content") or "")
+        finish_reason = str(raw_out.get("finish_reason") or "").strip().lower()
+        truncated = bool(raw_out.get("truncated", False) or finish_reason == "length")
+        return content, {
+            "content": content,
+            "finish_reason": finish_reason,
+            "truncated": truncated,
+        }
+    text = str(raw_out or "")
+    return text, {"content": text, "finish_reason": "", "truncated": False}
 
 
 def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
@@ -1708,53 +2306,79 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
         # 解析层据此决定「证据充分才 hard、缺投影转 needs_review」）。
         review_context = frame_review_context(
             shot, frame_kind, characters, kf_index, spatial_context)
-        # Q05 审阅 P2：先把实际送入画布的输入固定下来，随结果写进 sidecar，
-        # 供 qc_state 在回读时核对"对比证据"是否已变化（上游帧不在 effective_refs
-        # 时同样要被绑定）。
-        ref_paths = _collect_snapshot_refs(frame_path)
         review_context["verify_scale_reference"] = True
         review_context["verify_visual_evidence"] = True
-        if (review_context.get("vehicle") or {}).get("applicable"):
-            from shared.scale_anchor import anchor_ref_for_frame
-
-            work_dir = Path(frame_path).parent.parent.parent
-            clean = anchor_ref_for_frame(
-                shot, frame_kind, kf_index=kf_index, spatial_context=spatial_context,
-                work_dir=work_dir, characters=characters,
-            )
-            if clean and Path(clean).resolve() != Path(frame_path).resolve():
-                anchor = Path(clean)
-                ref_paths = [anchor, *(p for p in ref_paths if p.resolve() != anchor.resolve())][:2]
-                review_context["clean_scale_ref"] = 1
+        # H6：按核查目标选图、双重去重，并与写入 sidecar 的 compare_inputs 严格 1-to-1 统一
+        selected_panels = _select_compare_panels(
+            frame_path,
+            shot,
+            frame_kind,
+            characters=characters,
+            empty_scene=empty_scene,
+            expected_count=expected,
+            kf_index=kf_index,
+            review_context=review_context,
+            spatial_context=spatial_context,
+        )
+        for idx, panel in enumerate(selected_panels, start=1):
+            if panel["role"] == "clean_scale":
+                review_context["clean_scale_ref"] = idx
+                break
         review_lines = _review_context_lines(review_context)
-        prev_frame = _resolve_prev_frame(frame_path, shot, frame_kind)
-        compare_inputs = _comparison_inputs(ref_paths, prev_frame)
+        compare_inputs = _comparison_inputs(None, None, panel_specs=selected_panels)
         sheet_path = compose_qc_comparison_sheet(
             frame_path,
-            ref_paths=ref_paths,
-            prev_frame_path=prev_frame,
+            panel_specs=selected_panels,
         )
         vlm_prompt = build_compare_v2_prompt(
             reference_lines, expected_count=expected, review_lines=review_lines)
         max_parse_retries = _compare_parse_retries()
+        max_tokens = facade._compare_v2_max_tokens()
         raw_responses: list[str] = []
         raw = ""
+        last_finish_reason = ""
+        last_truncated = False
         result: QcResult | None = None
         for attempt in range(max_parse_retries + 1):
             prompt_to_send = vlm_prompt
             if attempt > 0:
-                prompt_to_send = (
-                    vlm_prompt
-                    + "\n\n【格式纠错重试】你上一次回复不是合法 JSON 对象。"
-                    "请不要输出任何说明、寒暄或 Markdown 代码围栏，严格只输出一个完整合法的 JSON 对象。"
-                )
-            raw = facade._opencode_vision_chat(sheet_path, prompt_to_send)
+                if last_truncated:
+                    prompt_to_send = (
+                        vlm_prompt
+                        + "\n\n【输出截断纠错重试】你上一次回复因达到输出长度上限（finish_reason=length）被截断，"
+                        "导致 JSON 未闭合。请保持全部必填字段完整，并将每项 reason 精简至 25 字以内；"
+                        "不要输出任何说明、寒暄或 Markdown 代码围栏，严格只输出一个完整闭合的 JSON 对象。"
+                    )
+                else:
+                    prompt_to_send = (
+                        vlm_prompt
+                        + "\n\n【格式纠错重试】你上一次回复不是完整合法的协议 JSON 对象（缺失顶层必填字段或包含非 JSON 文本）。"
+                        "请不要输出任何说明、寒暄或 Markdown 代码围栏，严格只输出一个完整合法的 JSON 对象，"
+                        "必须包含 person_count_target、person_count_breakdown 及全部检查项。"
+                    )
+            raw, call_meta = _call_compare_vlm(
+                sheet_path,
+                prompt_to_send,
+                max_side=SHEET_MAX_SIDE,
+                max_tokens=max_tokens,
+            )
+            last_finish_reason = str(call_meta.get("finish_reason") or "").strip().lower()
+            last_truncated = bool(call_meta.get("truncated", False) or last_finish_reason == "length")
             raw_responses.append(str(raw or ""))
             result = parse_compare_v2_verdict(
                 raw, expected_count=expected, review_context=review_context)
-            if result.ok or _extract_json_object(raw) is not None:
+            extracted = _extract_json_object(raw)
+            incomplete_protocol = _is_incomplete_compare_protocol(extracted)
+            should_retry = (not result.ok) and (
+                last_truncated or extracted is None or incomplete_protocol
+            )
+            if not should_retry:
                 break
             if attempt < max_parse_retries:
+                retry_reason = (
+                    "output_truncated" if last_truncated
+                    else ("non_json_or_truncated" if extracted is None else "incomplete_protocol")
+                )
                 try:
                     from shared import request_events as _req_ev
                     _req_ev.emit(
@@ -1762,27 +2386,38 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
                         kind="image_qc",
                         attempt=attempt + 1,
                         max_retries=max_parse_retries,
+                        reason=retry_reason,
+                        finish_reason=last_finish_reason or None,
                         frame_path=str(frame_path),
                         raw_preview=str(raw or "")[:200],
                     )
                 except Exception:
                     pass
                 print(
-                    f"[QC][WARN] compare_v2 返回非 JSON（第 {attempt + 1}/{max_parse_retries + 1} 次），"
-                    f"将进行有限解析重试（保留原始响应留痕）: {frame_path}"
+                    f"[QC][WARN] compare_v2 响应异常({retry_reason}，"
+                    f"第 {attempt + 1}/{max_parse_retries + 1} 次)，"
+                    f"将进行有限解析重试（保留完整原始响应留痕）: {frame_path}"
                 )
         assert result is not None
-        if len(raw_responses) > 1 or not result.ok:
+        result.finish_reason = last_finish_reason
+        result.truncated = last_truncated
+        if len(raw_responses) > 1 or not result.ok or last_truncated:
             result.raw_responses = list(raw_responses)
             result.parse_retries = len(raw_responses) - 1
-            if not result.ok and len(raw_responses) > 1:
-                result.error = (
-                    f"{result.error}（已重试 {len(raw_responses) - 1} 次仍失败，原始响应已留痕）"
-                )
+            if not result.ok:
+                suffixes: list[str] = []
+                if last_truncated:
+                    suffixes.append("输出被截断 finish_reason=length")
+                if len(raw_responses) > 1:
+                    suffixes.append(f"已重试 {len(raw_responses) - 1} 次仍失败，原始响应已留痕")
+                if suffixes:
+                    result.error = f"{result.error}（{'；'.join(suffixes)}）"
     except Exception as exc:  # 调用/图片处理失败：软失败，不冒充通过
         failed = QcResult(has_hallucination=False, issues=[], ok=False, raw_result="",
                           error=f"compare_v2 QC 调用失败: {exc}")
         failed.compare_inputs = compare_inputs or None
+        failed.compare_inputs_digest = (
+            _compare_inputs_digest(compare_inputs) if compare_inputs else "")
         return failed
     finally:
         if sheet_path is not None:

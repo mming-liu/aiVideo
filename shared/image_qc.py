@@ -88,6 +88,7 @@ def qc_provider() -> str:
 from shared.image_qc_parts.contract_and_sidecar import (  # noqa: F401
     QcIssue, QcResult, sidecar_path, QC_STATUSES, _SETTLED, _sha256_file,
     frame_identity, read_sidecar, QC_CONTRACT_VERSION, QC_PROMPT_VERSION,
+    COMPARE_QC_PROTOCOL,
     REQUEST_SNAPSHOT_SCHEMA, current_qc_rule_version, QC_IMAGE_MODES,
     qc_image_mode, _canon_json,
     request_snapshot_path, normalize_effective_refs,
@@ -123,7 +124,8 @@ from shared.image_qc_parts.legacy_rules import (  # noqa: F401
 )
 
 from shared.image_qc_parts.vlm_client import (  # noqa: F401
-    _QC_SESSION_ID, _ARK_MAX_TOKENS, _GROUNDING_PROMPT,
+    _QC_SESSION_ID, _ARK_MAX_TOKENS, _COMPARE_V2_MAX_TOKENS,
+    _compare_v2_max_tokens, _GROUNDING_PROMPT,
     _QC_HTTP_RETRY_STATUS, _QC_HTTP_RETRY_BACKOFF, _QC_SESSION_LOCK,
     _QC_HTTP_ATTEMPTS_LOCK, _QC_HTTP_ATTEMPTS, reset_qc_http_attempts,
     get_qc_http_attempts, _qc_max_http_attempts, _get_qc_session,
@@ -134,7 +136,8 @@ from shared.image_qc_parts.vlm_client import (  # noqa: F401
 
 from shared.image_qc_parts.compare_v2 import (  # noqa: F401
     SHEET_MAX_SIDE, SHEET_TARGET_BORDER_COLOR, SHEET_TMP_PREFIX,
-    DEFAULT_LABEL_TARGET, compose_qc_comparison_sheet,
+    DEFAULT_LABEL_TARGET, MAX_COMPARE_REF_PANELS,
+    compose_qc_comparison_sheet, _select_compare_panels,
     build_compare_v2_prompt, parse_compare_v2_verdict, compare_v2_qc,
 )
 

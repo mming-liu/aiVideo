@@ -190,3 +190,141 @@ def test_qc_asset_image_archives_rejected_image_and_sidecar_before_unlink(tmp_pa
     assert meta["attempt"] == 2
     assert meta["issues"][0]["category"] == "text_watermark"
     assert len(archived_hallucs) == 1
+
+
+# ---------------------------------------------------------------------------
+# S7-PRE.1 H5：归档失败时保留驳回原图、阻止覆盖且严禁登记回 bank 为可用资产
+# ---------------------------------------------------------------------------
+
+def test_h5_qc_asset_archive_failure_preserves_original_and_raises_block_error(tmp_path, monkeypatch):
+    """_archive_rejected_asset 抛异常或返回 None 时，不得删除驳回原图，并显式抛 AssetArchiveError."""
+    import asyncio
+    import pytest
+    from shared import vimax_bridge
+    from shared.image_qc_parts.contract_and_sidecar import QcIssue, QcResult
+
+    prop_dir = tmp_path / "props_bank" / "量具乙"
+    prop_dir.mkdir(parents=True, exist_ok=True)
+    prop_path = prop_dir / "prop.png"
+    original_bytes = b"\x89PNG-must-not-be-deleted-on-archive-failure"
+    prop_path.write_bytes(original_bytes)
+
+    async def _fake_maybe_qc_frame(shot, frame_path, frame_kind, **kwargs):
+        shot["_qc_last"] = QcResult(
+            has_hallucination=True,
+            issues=[QcIssue(category="extra_person", description="出现多余手部", severity="critical")],
+            ok=True,
+            raw_result='{"person_count_target": 1}',
+            error="compare_v2 判定不通过",
+            person_count=1,
+        )
+        return True
+
+    monkeypatch.setattr(vimax_bridge, "_maybe_qc_frame", _fake_maybe_qc_frame)
+
+    # 场景 1：归档抛 OSError（如权限不足/磁盘满）
+    monkeypatch.setattr(
+        asset_gen,
+        "_archive_rejected_asset",
+        lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")),
+    )
+    with pytest.raises(asset_gen.AssetArchiveError, match="归档失败"):
+        asyncio.run(
+            asset_gen._qc_asset_image(
+                prop_path, "量具乙", "金属游标卡尺", empty_scene=False, asset_kind="prop", attempt=1
+            )
+        )
+    assert prop_path.is_file(), "归档失败时绝不能删除驳回原图"
+    assert prop_path.read_bytes() == original_bytes
+
+    # 场景 2：归档静默返回 None（未产出归档文件）
+    monkeypatch.setattr(asset_gen, "_archive_rejected_asset", lambda *a, **k: None)
+    with pytest.raises(asset_gen.AssetArchiveError, match="有效归档文件"):
+        asyncio.run(
+            asset_gen._qc_asset_image(
+                prop_path, "量具乙", "金属游标卡尺", empty_scene=False, asset_kind="prop", attempt=1
+            )
+        )
+    assert prop_path.is_file()
+    assert prop_path.read_bytes() == original_bytes
+
+
+def test_h5_gen_prop_assets_blocks_registration_and_overwrite_on_archive_failure(tmp_path, monkeypatch):
+    """gen_prop_assets 在驳回归档失败时：保留原图、中止重试（不覆盖）且严禁登记回 bank."""
+    import asyncio
+    from PIL import Image
+    from shared import vimax_bridge
+
+    prop_dir = tmp_path / "props_bank" / "仪器丙"
+    prop_path = prop_dir / "prop.png"
+    registered: list[tuple] = []
+    saved_flag = {"saved": False}
+
+    class _FakeBank:
+        def load(self):
+            return self
+
+        def get_all_identifiers(self):
+            return ["仪器丙"]
+
+        def get_prop(self, ident):
+            return {
+                "identifier": ident,
+                "appearance": "精密金属仪器，高25厘米",
+                "category": "仪器",
+                "consistent_terms": ["仪器丙"],
+            }
+
+        def get_asset_dir(self, ident):
+            return prop_dir
+
+        def resolve_prop(self, ident, *, style=None):
+            return {"ok": False}
+
+        def set_asset(self, ident, asset, source="generated"):
+            registered.append((ident, asset, source))
+
+        def save(self):
+            saved_flag["saved"] = True
+
+    gen_calls: list[int] = []
+
+    class _FakePropGen:
+        def __init__(self, image_generator=None):
+            pass
+
+        async def generate_prop(self, prop, save_path=None):
+            gen_calls.append(len(gen_calls) + 1)
+            # 生成足够大（>5KB）的有效 PNG；若被第 2 轮重试覆盖则颜色会变化
+            color = (180, 20, 20) if len(gen_calls) == 1 else (20, 180, 20)
+            img = Image.new("RGB", (256, 256), color)
+            # 写随机纹路保证 PNG > 5KB
+            px = img.load()
+            for y in range(256):
+                for x in range(256):
+                    px[x, y] = ((color[0] + x * 7 + y * 3) % 256, (color[1] + x * 5) % 256, (color[2] + y * 11) % 256)
+            return img
+
+    async def _fake_maybe_qc_frame(shot, frame_path, frame_kind, **kwargs):
+        return True
+
+    monkeypatch.setattr(asset_gen, "ASSET_GEN_ENABLED", True)
+    monkeypatch.setattr(asset_gen, "PropAssetsBank", _FakeBank)
+    monkeypatch.setattr(asset_gen, "_qc_attempts", lambda: 2)
+    monkeypatch.setattr(vimax_bridge, "_maybe_qc_frame", _fake_maybe_qc_frame)
+    monkeypatch.setattr(
+        asset_gen,
+        "_archive_rejected_asset",
+        lambda *a, **k: (_ for _ in ()).throw(PermissionError("readonly rejected dir")),
+    )
+    monkeypatch.setattr("vimax.agents.prop_assets_generator.PropAssetsGenerator", _FakePropGen)
+    monkeypatch.setattr("vimax.agents.prop_assets_generator.prop_from_bank", lambda entry: entry)
+
+    total = asyncio.run(asset_gen.gen_prop_assets(image_adapter=object(), force=True, concurrency=1))
+    assert total == 0, "归档失败的驳回图绝不能计入成功道具数"
+    assert registered == [], f"归档失败时严禁登记回 bank: {registered}"
+    assert len(gen_calls) == 1, f"归档失败时不得进入下一轮重试覆盖未归档原图: calls={gen_calls}"
+    assert prop_path.is_file(), "未归档的驳回原图必须原位保留"
+    with Image.open(prop_path) as preserved:
+        assert preserved.getpixel((0, 0)) == (180, 20, 20), "原图内容不得被覆写"
+

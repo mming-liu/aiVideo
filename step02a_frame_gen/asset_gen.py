@@ -58,6 +58,21 @@ def _save_image(img_out, path: Path) -> bool:
     return True
 
 
+class AssetArchiveError(RuntimeError):
+    """H5：被 QC 驳回的资产图归档失败时的显式阻断异常.
+
+    归档失败意味着无法安全转移驳回原图证据：此时严禁删除原图、严禁用重试覆写原图、
+    也严禁将该驳回图登记回资产库为可用资产。
+    """
+
+    def __init__(self, message: str, *, asset_path: Path | None = None,
+                 ident: str = "", attempt: int = 1):
+        super().__init__(message)
+        self.asset_path = asset_path
+        self.ident = ident
+        self.attempt = attempt
+
+
 def _archive_rejected_asset(
     asset_path: Path,
     *,
@@ -181,27 +196,44 @@ async def _qc_asset_image(
             prompt=desc,
         )
         if critical:
-            archived_path = None
-            try:
-                archived_path = _archive_rejected_asset(
-                    asset_path,
-                    ident=ident,
-                    attempt=attempt,
-                    qc_last=shot.get("_qc_last"),
-                    empty_scene=empty_scene,
-                )
-            except Exception as arch_exc:
-                print(f"[ASSET] {ident} 驳回原图归档失败（仍继续删图重试）: {arch_exc}")
-            if archived_path is not None:
+            if asset_path.is_file():
+                try:
+                    archived_path = _archive_rejected_asset(
+                        asset_path,
+                        ident=ident,
+                        attempt=attempt,
+                        qc_last=shot.get("_qc_last"),
+                        empty_scene=empty_scene,
+                    )
+                except Exception as arch_exc:
+                    msg = (
+                        f"[ASSET] {ident} 驳回原图归档失败，已原位保留未归档原图并阻断删图/重试/登记"
+                        f"（path={asset_path}）: {arch_exc}"
+                    )
+                    print(msg)
+                    raise AssetArchiveError(
+                        msg, asset_path=asset_path, ident=ident, attempt=attempt
+                    ) from arch_exc
+                if archived_path is None or not Path(archived_path).is_file():
+                    msg = (
+                        f"[ASSET] {ident} 驳回原图归档未产出有效归档文件，已原位保留未归档原图并阻断删图/重试/登记"
+                        f"（path={asset_path}）"
+                    )
+                    print(msg)
+                    raise AssetArchiveError(
+                        msg, asset_path=asset_path, ident=ident, attempt=attempt
+                    )
                 print(f"[ASSET] {ident} 资产图 QC critical，已归档至 {archived_path} 并删图重生成")
+                try:
+                    asset_path.unlink(missing_ok=True)
+                except Exception:
+                    pass
             else:
-                print(f"[ASSET] {ident} 资产图 QC critical，将删图重生成")
-            try:
-                asset_path.unlink(missing_ok=True)
-            except Exception:
-                pass
+                print(f"[ASSET] {ident} 资产图 QC critical，原路径已不存在，将重生成")
             return True
         return False
+    except AssetArchiveError:
+        raise
     except Exception as e:
         print(f"[ASSET] {ident} 资产图质检异常（不阻断）: {e}")
         return False
@@ -543,6 +575,8 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
                                       "description": f"{ident} 大场景建立镜头参考图"}
                     generated.append("wide")
                     logger.info(f"[ASSET] 场景 {ident} 大场景图 -> {wide_path}")
+                except AssetArchiveError:
+                    raise
                 except Exception as e:
                     logger.warn(f"[ASSET] 场景 {ident} 大场景图生成异常: {e}，跳过")
                     return None
@@ -559,6 +593,8 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
                                           "description": f"{ident} 近景功能场景参考图"}
                         generated.append("near")
                         logger.info(f"[ASSET] 场景 {ident} 近景功能场景图 -> {near_path}")
+                except AssetArchiveError:
+                    raise
                 except Exception as e:
                     logger.warn(f"[ASSET] 场景 {ident} 近景图生成异常: {e}（保留大场景图）")
 
@@ -573,6 +609,8 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
                                           "description": f"{ident} 侧面全景参考图"}
                         generated.append("side")
                         logger.info(f"[ASSET] 场景 {ident} 侧面全景图 -> {side_path}")
+                except AssetArchiveError:
+                    raise
                 except Exception as e:
                     logger.warn(f"[ASSET] 场景 {ident} 侧面全景图生成异常: {e}（保留大场景图）")
 
@@ -597,6 +635,8 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
                                 p_rec["near"] = str(p_near.resolve())
                                 logger.info(f"[ASSET] 场景 {ident}[{p}] 近景图 -> {p_near}")
                         period_updates[p] = p_rec
+                except AssetArchiveError:
+                    raise
                 except Exception as e:
                     logger.warn(f"[ASSET] 场景 {ident}[{p}] 分时段图生成异常: {e}")
 
@@ -736,6 +776,11 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
                         continue
                     return {"path": str(prop_path.resolve()),
                             "description": f"{ident} 道具资产参考图"}
+                except AssetArchiveError as e:
+                    logger.error(
+                        f"[ASSET] 道具 {ident} 驳回原图归档失败，已原位保留原图并中止重试与入库登记: {e}"
+                    )
+                    return None
                 except Exception as e:
                     logger.warn(f"[ASSET] 道具 {ident} 资产图生成异常: {e}，跳过")
                     return None

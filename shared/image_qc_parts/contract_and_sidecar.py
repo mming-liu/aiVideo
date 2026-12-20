@@ -61,6 +61,11 @@ class QcResult:
     # 一律拦截；因为 issues 里没有 critical，生产删帧/重抽分支不会触发。
     needs_review: bool = False
     review: dict | None = None
+    # S7-PRE / H2：原始响应与截断/重试留痕（供 sidecar 完整持久化与故障诊断）
+    raw_responses: list[str] | None = None
+    parse_retries: int = 0
+    finish_reason: str = ""
+    truncated: bool = False
 
 
 # ============================================================================
@@ -127,9 +132,9 @@ def read_sidecar(frame_path: str | Path) -> dict | None:
 
 QC_CONTRACT_VERSION = 3
 QC_PROMPT_VERSION = "2026-11-27.f2"
-# compare_v2 新增了载具、承载面和串物检查。旧 compare_v2 PASS 不能替代这些检查；
-# legacy 协议没有变化，不能连带使它的 sidecar 过期。
-COMPARE_QC_PROTOCOL = "visual_evidence_v7"
+# compare_v2 协议版本：H6 引入对比画布参考图去重、按核查目标选图与 compare_inputs 1-to-1 绑定，
+# 旧 visual_evidence_v7 放行结果不得被新画布选图规则复用；legacy 协议无变化。
+COMPARE_QC_PROTOCOL = "visual_evidence_v8"
 REQUEST_SNAPSHOT_SCHEMA = 1
 
 #: 图片 QC 模式（Q05）：`compare_v2` = **默认**单次多图并排对比路径；
@@ -741,6 +746,48 @@ def _emit_qc_event(status: str, frame_path, image: dict, **fields) -> None:
         _note_degraded("shared/image_qc.py:_emit_qc_event", _degrade_exc)
 
 
+def _write_raw_responses_artifact(
+    frame_path: Path,
+    raw_result: str,
+    raw_responses: list[str],
+    *,
+    finish_reason: str = "",
+    truncated: bool = False,
+) -> dict:
+    """将完整未截断的失败/重试原始 VLM 响应原子落盘到同目录独立文件，返回路径与摘要."""
+    raw_file = frame_path.with_name(frame_path.stem + "_qc_raw_responses.json")
+    payload = {
+        "schema_version": 1,
+        "frame_path": str(frame_path),
+        "at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "finish_reason": str(finish_reason or ""),
+        "truncated": bool(truncated),
+        "raw_result": str(raw_result or ""),
+        "raw_responses": [str(r) for r in raw_responses],
+        "lengths": [len(str(r)) for r in raw_responses],
+    }
+    encoded = json.dumps(payload, ensure_ascii=False, indent=2)
+    raw_file.parent.mkdir(parents=True, exist_ok=True)
+    tmp = raw_file.with_name(raw_file.name + ".tmp")
+    try:
+        with open(tmp, "w", encoding="utf-8") as _f:
+            _f.write(encoded)
+        os.replace(tmp, raw_file)
+    except Exception:
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+        raise
+    return {
+        "path": str(raw_file),
+        "relpath": raw_file.name,
+        "sha256": hashlib.sha256(encoded.encode("utf-8")).hexdigest(),
+        "count": len(raw_responses),
+        "lengths": [len(str(r)) for r in raw_responses],
+    }
+
+
 def write_sidecar(frame_path: Path, result: QcResult, *,
                   pre_digest: str | None = None,
                   frame_meta: dict | None = None,
@@ -823,18 +870,44 @@ def write_sidecar(frame_path: Path, result: QcResult, *,
     _review = getattr(result, "review", None)
     if final_status == QC_NEEDS_REVIEW_STATUS and isinstance(_review, dict):
         data["review"] = _review
-    # P5（S7-PRE）：解析/调用失败或发生解析重试时保留完整原始响应留痕，方便人工复核
+    # P5（S7-PRE）+ H2（S7-PRE.1）：解析/调用失败、截断或发生解析重试时保留完整原始响应留痕，
+    # 不静默截断为 4000 字符；超长时同时落盘到同目录独立失败响应文件并在 sidecar 记录路径与摘要。
     _raw_responses = getattr(result, "raw_responses", None)
     _parse_retries = getattr(result, "parse_retries", 0) or 0
+    _finish_reason = str(getattr(result, "finish_reason", "") or "").strip()
+    _truncated = bool(getattr(result, "truncated", False) or _finish_reason == "length")
+    if _finish_reason:
+        data["finish_reason"] = _finish_reason
+    if _truncated:
+        data["truncated"] = True
+    _raw_result_full = str(getattr(result, "raw_result", "") or "")
+    _raw_list_full = (
+        [str(r) for r in _raw_responses]
+        if isinstance(_raw_responses, list) and _raw_responses
+        else ([_raw_result_full] if _raw_result_full else [])
+    )
     if final_status == "qc_call_failed":
-        if getattr(result, "raw_result", ""):
-            data["raw_result"] = str(result.raw_result)[:8000]
-        if isinstance(_raw_responses, list) and _raw_responses:
-            data["raw_responses"] = [str(r)[:4000] for r in _raw_responses]
+        if _raw_result_full:
+            data["raw_result"] = _raw_result_full
+        if _raw_list_full:
+            data["raw_responses"] = _raw_list_full
     if _parse_retries > 0:
         data["parse_retries"] = int(_parse_retries)
-        if isinstance(_raw_responses, list) and _raw_responses and "raw_responses" not in data:
-            data["raw_responses"] = [str(r)[:4000] for r in _raw_responses]
+        if _raw_list_full and "raw_responses" not in data:
+            data["raw_responses"] = _raw_list_full
+    if (final_status == "qc_call_failed" or _parse_retries > 0) and (
+        len(_raw_result_full) > 4000 or any(len(r) > 4000 for r in _raw_list_full)
+    ):
+        try:
+            data["raw_responses_file"] = _write_raw_responses_artifact(
+                Path(frame_path),
+                _raw_result_full,
+                _raw_list_full,
+                finish_reason=_finish_reason,
+                truncated=_truncated,
+            )
+        except Exception:
+            pass
     sc.parent.mkdir(parents=True, exist_ok=True)
     tmp = sc.with_name(sc.name + ".tmp")
     try:

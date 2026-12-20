@@ -10,6 +10,7 @@ _ark_image_data_url 等被测试桩化的符号在本模块内一律经 `facade`
 from __future__ import annotations
 
 import base64
+import inspect
 import io
 import json
 import os
@@ -33,7 +34,21 @@ _QC_SESSION_ID = (os.getenv("AGENT_PLAN_SESSION_ID", "").strip()
                   or f"aivideo-qc-{os.getpid()}")
 
 
-_ARK_MAX_TOKENS = 1500   # 视觉问答 max_tokens（调优旋钮，勿在调用点内联）
+_ARK_MAX_TOKENS = 1500   # 单图/legacy 视觉问答 max_tokens（调优旋钮，勿在调用点内联）
+_COMPARE_V2_MAX_TOKENS = 3000  # compare_v2 对比判定输出预算（H2：可由 QC_COMPARE_MAX_TOKENS 覆盖）
+_COMPARE_V2_MAX_TOKENS_ENV = "QC_COMPARE_MAX_TOKENS"
+
+
+def _compare_v2_max_tokens() -> int:
+    """compare_v2 输出 token 预算（默认 3000，支持 QC_COMPARE_MAX_TOKENS 覆盖）."""
+    raw = (os.getenv(_COMPARE_V2_MAX_TOKENS_ENV, "") or "").strip()
+    if not raw:
+        return _COMPARE_V2_MAX_TOKENS
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return _COMPARE_V2_MAX_TOKENS
+    return max(256, val)
 
 
 _GROUNDING_PROMPT = (
@@ -121,7 +136,39 @@ def _qc_retry_after(resp) -> float | None:
         return None
 
 
-def _opencode_vision_chat(frame_path: str | Path, prompt: str) -> str:
+def _encode_image_data_url(
+    path: Path,
+    *,
+    max_side: int | None = None,
+    passthrough_jpeg: bool = False,
+) -> str:
+    """调用 facade._ark_image_data_url（兼容只收 1 个位置参数的测试桩）."""
+    fn = facade._ark_image_data_url
+    if max_side is None and not passthrough_jpeg:
+        return fn(path)
+    kwargs: dict = {}
+    try:
+        sig = inspect.signature(fn)
+        params = sig.parameters
+        has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+        if max_side is not None and (has_varkw or "max_side" in params):
+            kwargs["max_side"] = int(max_side)
+        if passthrough_jpeg and (has_varkw or "passthrough_jpeg" in params):
+            kwargs["passthrough_jpeg"] = True
+    except (TypeError, ValueError):
+        kwargs = {}
+    return fn(path, **kwargs)
+
+
+def _opencode_vision_chat(
+    frame_path: str | Path,
+    prompt: str,
+    *,
+    max_side: int | None = None,
+    max_tokens: int | None = None,
+    passthrough_jpeg: bool = False,
+    return_meta: bool = False,
+):
     """OpenCode Go 视觉通道（图片 QC 唯一渠道）.
 
     deepseek-v4.1-flash 在 opencode go /models 声明支持 image/png|jpeg|webp 输入，
@@ -133,17 +180,38 @@ def _opencode_vision_chat(frame_path: str | Path, prompt: str) -> str:
 
     Q05：单图请求委托 `_opencode_vision_chat_multi`（多图通道的 N=1 特例），
     请求体内容、重试与出站账本与拆分前保持同一协议。
+    H1/H2：可选透传 `max_side` / `passthrough_jpeg` / `max_tokens` / `return_meta`；
+    未传参时与历史单图路径行为逐字节一致。
     """
-    return _opencode_vision_chat_multi([frame_path], prompt)
+    return _opencode_vision_chat_multi(
+        [frame_path],
+        prompt,
+        max_side=max_side,
+        max_tokens=max_tokens,
+        passthrough_jpeg=passthrough_jpeg,
+        return_meta=return_meta,
+    )
 
 
-def _opencode_vision_chat_multi(frame_paths, prompt: str) -> str:
+def _opencode_vision_chat_multi(
+    frame_paths,
+    prompt: str,
+    *,
+    max_side: int | None = None,
+    max_tokens: int | None = None,
+    passthrough_jpeg: bool = False,
+    return_meta: bool = False,
+):
     """OpenCode Go 多图视觉通道：同一请求内依次放 N 张图（Q05 compare_v2 复用）.
 
     - 与单图路径共用受管会话、429/5xx/SSL 受控重试、出站账本与事件协议；
     - ``messages.content`` = N 个 image_url 块 + 末尾 text 块；N=1 时与拆分前
       单图请求体完全一致（`_opencode_vision_chat` 委托本函数保证）；
-    - 图片先全部编码为 data URL 再发送（编码失败发生在任何发送记账之前）。
+    - 图片先全部编码为 data URL 再发送（编码失败发生在任何发送记账之前）；
+    - H1：显式 `max_side` / `passthrough_jpeg=True` 时避免对比画布被 1024px 二次降采样
+      与二次有损 JPEG 编码；
+    - H2：支持显式 `max_tokens`（compare_v2 默认 3000）并检测 `finish_reason == "length"`
+      截断信号，发事件并在 `return_meta=True` 时透传给上游触发有限纠错重试。
     """
     paths = [Path(p) for p in (frame_paths or [])]
     if not paths:
@@ -155,10 +223,24 @@ def _opencode_vision_chat_multi(frame_paths, prompt: str) -> str:
         raise RuntimeError(
             "opencode 视觉质检未配置：需要 AGENT_PLAN_TEXT_BASE_URL + AGENT_PLAN_API_KEY")
     content: list[dict] = [
-        {"type": "image_url", "image_url": {"url": facade._ark_image_data_url(p)}}
+        {
+            "type": "image_url",
+            "image_url": {
+                "url": _encode_image_data_url(
+                    p,
+                    max_side=max_side,
+                    passthrough_jpeg=passthrough_jpeg,
+                )
+            },
+        }
         for p in paths
     ]
     content.append({"type": "text", "text": prompt})
+    effective_max_tokens = (
+        int(max_tokens)
+        if (max_tokens is not None and not isinstance(max_tokens, bool) and int(max_tokens) > 0)
+        else _ARK_MAX_TOKENS
+    )
     frame_path = (str(paths[0]) if len(paths) == 1
                   else ",".join(str(p) for p in paths))
     retries = _qc_http_retries()
@@ -207,16 +289,44 @@ def _opencode_vision_chat_multi(frame_paths, prompt: str) -> str:
                     "model": QC_OPENCODE_MODEL,
                     "messages": [{"role": "user", "content": content}],
                     "temperature": 0,
-                    "max_tokens": _ARK_MAX_TOKENS,
+                    "max_tokens": effective_max_tokens,
                     "reasoning_effort": "none",
                 },
                 timeout=QC_OPENCODE_TIMEOUT_SEC,
             )
             if resp.status_code == 200:
                 data = resp.json()
-                inner = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "")
+                choice0 = (data.get("choices") or [{}])[0]
+                if not isinstance(choice0, dict):
+                    choice0 = {}
+                inner = (choice0.get("message") or {}).get("content", "")
+                finish_reason = str(choice0.get("finish_reason") or "").strip().lower()
                 if not inner:
                     raise RuntimeError("opencode 返回空内容")
+                truncated = finish_reason == "length"
+                if truncated:
+                    try:
+                        from shared import request_events as _req_ev
+                        _req_ev.emit(
+                            "qc_output_truncated",
+                            kind="image_qc",
+                            attempt=attempt + 1,
+                            vision_http_seq=seq_attempt,
+                            model=QC_OPENCODE_MODEL,
+                            finish_reason=finish_reason,
+                            max_tokens=effective_max_tokens,
+                            content_len=len(inner),
+                            frame_path=str(frame_path),
+                        )
+                    except Exception:
+                        pass
+                if return_meta:
+                    return {
+                        "content": inner,
+                        "finish_reason": finish_reason,
+                        "truncated": truncated,
+                        "max_tokens": effective_max_tokens,
+                    }
                 return inner
             last_err = f"opencode {resp.status_code}: {resp.text[:200]}"
             if resp.status_code not in _QC_HTTP_RETRY_STATUS or attempt >= retries:
@@ -274,10 +384,27 @@ def _detect_entities(frame_path: str | Path) -> list[dict]:
     return _parse_entity_array(facade._vision_chat(frame_path, _GROUNDING_PROMPT))
 
 
-def _ark_image_data_url(frame_path: str | Path, max_side: int = 1024) -> str:
-    """图片转 base64 data URL（长边压到 max_side 控 payload/延迟）."""
-    img = Image.open(frame_path).convert("RGB")
-    w, h = img.size
+def _ark_image_data_url(
+    frame_path: str | Path,
+    max_side: int = 1024,
+    *,
+    passthrough_jpeg: bool = False,
+) -> str:
+    """图片转 base64 data URL（默认长边压到 1024；passthrough_jpeg=True 且长边未超限时直传原 JPEG 字节）.
+
+    H1：compare_v2 对比画布已由 Pillow 缩放到 SHEET_MAX_SIDE (1536) 并单次 JPEG 编码，
+    传入 `max_side=1536, passthrough_jpeg=True` 可直接透传原始 JPEG 字节，消除 1024px 二次降采样
+    与二次有损重编；单图/legacy 默认调用仍保持 `max_side=1024` 与旧编码路径不变。
+    """
+    src = Path(frame_path)
+    with Image.open(src) as opened:
+        w, h = opened.size
+        fmt = str(opened.format or "").upper()
+        if passthrough_jpeg and fmt == "JPEG" and max(w, h) <= max_side:
+            raw_bytes = src.read_bytes()
+            b64 = base64.b64encode(raw_bytes).decode("ascii")
+            return f"data:image/jpeg;base64,{b64}"
+        img = opened.convert("RGB")
     if max(w, h) > max_side:
         ratio = max_side / max(w, h)
         img = img.resize((max(1, int(w * ratio)), max(1, int(h * ratio))), Image.LANCZOS)

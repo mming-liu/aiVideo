@@ -417,7 +417,11 @@ async def _maybe_qc_frame(shot: dict, frame_path: str | None, frame_kind: str,
             )
             from shared import request_events
             try:
-                evt = settled_status if settled_status in ("qc_passed", "qc_rejected") else "qc_not_run"
+                evt = (
+                    settled_status
+                    if settled_status in ("qc_passed", "qc_rejected", "qc_needs_review")
+                    else "qc_not_run"
+                )
                 request_events.emit(
                     evt, kind="image_qc",
                     frame={"path": str(frame_path), "sha256": pre_digest or ""},

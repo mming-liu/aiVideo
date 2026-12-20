@@ -501,7 +501,7 @@ def test_current_qc_rule_version_mode_segment_follows_default(monkeypatch):
 
     monkeypatch.delenv("QC_IMAGE_MODE", raising=False)
     default_fp = iq.current_qc_rule_version()
-    assert default_fp == base + "|review:visual_evidence_v7|mode:compare_v2"
+    assert default_fp == base + "|review:visual_evidence_v8|mode:compare_v2"
     # 默认与显式 compare_v2 必须等价。
     monkeypatch.setenv("QC_IMAGE_MODE", "compare_v2")
     assert iq.current_qc_rule_version() == default_fp
@@ -541,7 +541,7 @@ def test_mode_switch_invalidates_sidecar_both_ways(tmp_path, monkeypatch):
 
     base = _legacy_base_fingerprint()
     default_fp = iq.current_qc_rule_version()
-    assert default_fp == base + "|review:visual_evidence_v7|mode:compare_v2"
+    assert default_fp == base + "|review:visual_evidence_v8|mode:compare_v2"
     assert iq.qc_image_mode() == "compare_v2"
 
     # 显式 legacy：指纹恢复基线公式（Q04/Q05 硬约束），写出的通过 sidecar 有效
@@ -1279,3 +1279,507 @@ def test_p5_compare_v2_retries_once_on_non_json_and_preserves_raw_trail(tmp_path
     assert sc_data["parse_retries"] == 1
     assert "非 JSON 回复第 2 次" in sc_data["raw_result"]
     assert len(sc_data["raw_responses"]) == 2
+
+
+# ============================================================================
+# S7-PRE.1 H1：1536px 画布保真直传（消除 1024px 二次降采样与二次 JPEG 编码）
+# ============================================================================
+
+def test_h1_compare_v2_preserves_1536_canvas_without_double_jpeg_reencode(tmp_path, monkeypatch):
+    import base64
+    import io
+
+    _set_compare_mode(monkeypatch)
+    monkeypatch.setenv("AGENT_PLAN_TEXT_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("AGENT_PLAN_API_KEY", "test-key")
+    monkeypatch.setenv("QC_VISION_HTTP_RETRIES", "0")
+
+    target = _png(tmp_path / "shots" / "2" / "last_frame.png", (180, 40, 40), (720, 1280))
+    prev = _png(tmp_path / "shots" / "2" / "first_frame.png", (40, 180, 40), (720, 1280))
+    prop_ref = _png(tmp_path / "props_bank" / "金属货柜" / "prop.png", (40, 40, 180), (720, 1280))
+    char_ref = _png(tmp_path / "characters_bank" / "甲" / "face.png", (180, 180, 40), (720, 1280))
+    iq.write_frame_request_snapshot(
+        target,
+        shot=_shot(2),
+        frame_kind="last_frame",
+        prompt="测试 1536 画布直传",
+        refs=[str(prev), str(prop_ref), str(char_ref)],
+    )
+
+    posted_bodies: list[dict] = []
+
+    class _CaptureSession:
+        def post(self, url, **kwargs):
+            posted_bodies.append(kwargs["json"])
+
+            class _Resp:
+                status_code = 200
+                headers = {}
+                text = ""
+
+                def json(self):
+                    return {
+                        "choices": [{
+                            "finish_reason": "stop",
+                            "message": {"content": _pass_json(1)},
+                        }]
+                    }
+
+                def close(self):
+                    pass
+
+            return _Resp()
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(iq, "_get_qc_session", lambda: _CaptureSession())
+    res = iq.maybe_qc_sync(target, _shot(2), "last_frame", _chars())
+    assert res.ok is True and res.has_hallucination is False
+    assert len(posted_bodies) == 1
+    body = posted_bodies[0]
+    # H2 默认预算 3000 tokens
+    assert body["max_tokens"] == 3000
+    data_url = body["messages"][0]["content"][0]["image_url"]["url"]
+    assert data_url.startswith("data:image/jpeg;base64,")
+    decoded = base64.b64decode(data_url.split(",", 1)[1])
+    with Image.open(io.BytesIO(decoded)) as sent_img:
+        assert max(sent_img.size) == iq.SHEET_MAX_SIDE, f"应保留 1536px 而非被二次压缩到 1024px: {sent_img.size}"
+
+    # 单图/legacy 默认路径仍保持 max_side=1024 向后兼容
+    big_png = _png(tmp_path / "big.png", (30, 60, 90), (2000, 1500))
+    legacy_url = iq._ark_image_data_url(big_png)
+    legacy_bytes = base64.b64decode(legacy_url.split(",", 1)[1])
+    with Image.open(io.BytesIO(legacy_bytes)) as leg_img:
+        assert max(leg_img.size) == 1024
+
+    # passthrough_jpeg=True 对 <=1536 的 JPEG 逐字节直传（零二次编码）
+    sheet = iq.compose_qc_comparison_sheet(target, ref_paths=[str(prop_ref)], prev_frame_path=prev)
+    try:
+        raw_sheet_bytes = sheet.read_bytes()
+        pass_url = iq._ark_image_data_url(sheet, max_side=iq.SHEET_MAX_SIDE, passthrough_jpeg=True)
+        assert base64.b64decode(pass_url.split(",", 1)[1]) == raw_sheet_bytes
+    finally:
+        sheet.unlink(missing_ok=True)
+
+
+# ============================================================================
+# S7-PRE.1 H2：3000 max_tokens + finish_reason=length 截断/不完整协议重试 + 完整留痕
+# ============================================================================
+
+def test_h2_extract_json_rejects_inner_dict_when_outer_json_is_truncated():
+    from shared.image_qc_parts.compare_v2 import _extract_json_object
+
+    # 外层 JSON 被截断，内层存在完整小对象 {"pass": true, "reason": "ok"}
+    truncated_outer = (
+        '{\n'
+        '  "person_count_target": 2,\n'
+        '  "person_count_breakdown": ["左：甲", "右：乙"],\n'
+        '  "identity_match": {"pass": true, "reason": "ok"},\n'
+        '  "scale_and_space_match": {"pass": true, "reason": "ok"},\n'
+        '  "action_and_props_match": {"pass": true, "reason": "描述在这里被截断'
+    )
+    assert _extract_json_object(truncated_outer) is None
+
+    # 带未闭合 Markdown 代码围栏的截断外层 JSON 也绝不误提取内层小对象
+    truncated_fenced = "```json\n" + truncated_outer
+    assert _extract_json_object(truncated_fenced) is None
+
+
+def test_h2_truncated_length_and_incomplete_protocol_retry_and_full_raw_trail(tmp_path, monkeypatch):
+    _set_compare_mode(monkeypatch)
+    monkeypatch.setenv("AGENT_PLAN_TEXT_BASE_URL", "https://example.invalid/v1")
+    monkeypatch.setenv("AGENT_PLAN_API_KEY", "test-key")
+    monkeypatch.setenv("QC_VISION_HTTP_RETRIES", "0")
+    monkeypatch.setenv("QC_COMPARE_PARSE_RETRIES", "1")
+    monkeypatch.setenv("QC_COMPARE_MAX_TOKENS", "3200")
+
+    truncated_long = (
+        '{"person_count_target": 1, "person_count_breakdown": ["中：甲"], '
+        '"identity_match": {"pass": true, "reason": "ok"}, '
+        '"scale_and_space_match": {"pass": true, "reason": "' + ("细" * 4500)
+    )
+
+    # 场景 1：第 1 次 finish_reason=length 截断 → 触发纠错重试，第 2 次返回合法 JSON 成功
+    seq_responses = [
+        {"choices": [{"finish_reason": "length", "message": {"content": truncated_long}}]},
+        {"choices": [{"finish_reason": "stop", "message": {"content": _pass_json(1)}}]},
+    ]
+    posted_1: list[dict] = []
+
+    class _SeqSession:
+        def __init__(self, items, sink):
+            self._items = list(items)
+            self._sink = sink
+
+        def post(self, url, **kwargs):
+            self._sink.append(kwargs["json"])
+            payload = self._items.pop(0)
+
+            class _Resp:
+                status_code = 200
+                headers = {}
+                text = ""
+
+                def json(self):
+                    return payload
+
+                def close(self):
+                    pass
+
+            return _Resp()
+
+        def close(self):
+            pass
+
+    sess1 = _SeqSession(seq_responses, posted_1)
+    monkeypatch.setattr(iq, "_get_qc_session", lambda: sess1)
+    frame1 = _frame(tmp_path, index=10)
+    res1 = iq.maybe_qc_sync(frame1, _shot(10), "first_frame", _chars())
+    assert len(posted_1) == 2
+    assert posted_1[0]["max_tokens"] == 3200
+    assert "finish_reason=length" in posted_1[1]["messages"][0]["content"][-1]["text"]
+    assert res1.ok is True and res1.has_hallucination is False
+    assert res1.parse_retries == 1
+    assert len(res1.raw_responses or []) == 2
+
+    # 场景 2：两次均截断（>4500 字符）→ 失败收口并保留 100% 完整原始响应（不截断为 4000 字符）
+    posted_2: list[dict] = []
+    always_trunc = [
+        {"choices": [{"finish_reason": "length", "message": {"content": truncated_long + "_1"}}]},
+        {"choices": [{"finish_reason": "length", "message": {"content": truncated_long + "_2"}}]},
+    ]
+    sess2 = _SeqSession(always_trunc, posted_2)
+    monkeypatch.setattr(iq, "_get_qc_session", lambda: sess2)
+    frame2 = _frame(tmp_path, index=11)
+    res2 = iq.maybe_qc_sync(frame2, _shot(11), "first_frame", _chars())
+    assert len(posted_2) == 2
+    assert res2.ok is False
+    assert res2.finish_reason == "length"
+    assert res2.truncated is True
+    assert "finish_reason=length" in res2.error
+
+    sc_path = iq.write_sidecar(frame2, res2)
+    sc = json.loads(sc_path.read_text(encoding="utf-8"))
+    assert sc["status"] == "qc_call_failed"
+    assert sc["finish_reason"] == "length"
+    assert sc["truncated"] is True
+    assert sc["raw_result"] == truncated_long + "_2"
+    assert len(sc["raw_responses"]) == 2
+    assert sc["raw_responses"][0] == truncated_long + "_1"
+    assert sc["raw_responses"][1] == truncated_long + "_2"
+    raw_file_info = sc.get("raw_responses_file")
+    assert isinstance(raw_file_info, dict)
+    raw_file_path = Path(raw_file_info["path"])
+    assert raw_file_path.is_file()
+    assert raw_file_info["relpath"] == raw_file_path.name
+    archived_raw = json.loads(raw_file_path.read_text(encoding="utf-8"))
+    assert archived_raw["raw_responses"][1] == truncated_long + "_2"
+
+    # 场景 3：完整但缺失顶层协议字段（仅返回 {"pass": true, "reason": "ok"}）也触发有限重试
+    incomplete_calls: list[str] = []
+    replies = iter(['{"pass": true, "reason": "ok"}', _pass_json(1)])
+    monkeypatch.setattr(
+        iq,
+        "_opencode_vision_chat",
+        lambda path, prompt: incomplete_calls.append(prompt) or next(replies),
+    )
+    frame3 = _frame(tmp_path, index=12)
+    res3 = iq.maybe_qc_sync(frame3, _shot(12), "first_frame", _chars())
+    assert len(incomplete_calls) == 2
+    assert res3.ok is True and res3.has_hallucination is False
+
+
+# ============================================================================
+# S7-PRE.1 H3：白底独立道具跳过不适用的 support_surface_mismatch，保留严控拦截
+# ============================================================================
+
+def test_h3_prop_asset_skips_support_surface_mismatch_and_keeps_strict_guards():
+    from shared.image_qc_parts import compare_v2
+    from step02a_frame_gen import asset_gen
+
+    shot = asset_gen._build_asset_qc_shot(
+        "木笛",
+        "深褐色长笛，长约60厘米",
+        empty_scene=False,
+        asset_kind="prop",
+        aliases=["长笛"],
+        category="乐器",
+    )
+    ctx = compare_v2.frame_review_context(shot, "first_frame", characters=[])
+    ctx["verify_visual_evidence"] = True
+
+    # 1) 模型返回 pass + contact_visibility=cropped + 无人物不适用 → 不得误转 qc_needs_review
+    payload_cropped = _pass_payload(0)
+    payload_cropped.pop("held_prop_unsupported", None)
+    payload_cropped["support_surface_mismatch"] = {
+        "verdict": "pass",
+        "reason": "本帧未指定承载面且无人物，不适用承载面核查。",
+        "evidence": {"contact_visibility": "cropped", "contact_region": "lower_body"},
+        "confidence": 1.0,
+    }
+    res_cropped = compare_v2.parse_compare_v2_verdict(
+        json.dumps(payload_cropped, ensure_ascii=False),
+        expected_count=0,
+        review_context=ctx,
+    )
+    assert res_cropped.ok is True
+    assert res_cropped.needs_review is False
+    assert res_cropped.has_hallucination is False
+    assert res_cropped.issues == []
+
+    # 2) 模型省略 support_surface_mismatch → 同样正常放行
+    payload_omitted = dict(payload_cropped)
+    payload_omitted.pop("support_surface_mismatch", None)
+    res_omitted = compare_v2.parse_compare_v2_verdict(
+        json.dumps(payload_omitted, ensure_ascii=False),
+        expected_count=0,
+        review_context=ctx,
+    )
+    assert res_omitted.ok is True and res_omitted.needs_review is False and res_omitted.has_hallucination is False
+
+    # 3) 仍严格拦截人物、手部/手指、文字/水印/logo、无关多余道具
+    payload_hand = dict(payload_cropped)
+    payload_hand["anatomy_severe_defect"] = {"pass": False, "reason": "画面左侧出现持握道具的手指"}
+    res_hand = compare_v2.parse_compare_v2_verdict(
+        json.dumps(payload_hand, ensure_ascii=False), expected_count=0, review_context=ctx
+    )
+    assert any(i.category == "body_deformity" and i.severity == "critical" for i in res_hand.issues)
+
+    payload_extra = dict(payload_cropped)
+    payload_extra["unspecified_prop_visible"] = {
+        "verdict": "fail",
+        "reason": "右侧多出无关陶碗",
+        "evidence": {"visible_object": "陶碗", "location_in_frame": "画面右侧"},
+        "confidence": 0.92,
+        "salient": True,
+    }
+    res_extra = compare_v2.parse_compare_v2_verdict(
+        json.dumps(payload_extra, ensure_ascii=False), expected_count=0, review_context=ctx
+    )
+    assert any(i.category == "unspecified_prop_visible" and i.severity == "critical" for i in res_extra.issues)
+
+
+# ============================================================================
+# S7-PRE.1 H4：缓存命中跳过时 qc_needs_review 正确发 qc_needs_review 事件
+# ============================================================================
+
+def test_h4_cached_qc_needs_review_emits_qc_needs_review_event_not_qc_not_run(tmp_path, monkeypatch):
+    import asyncio
+    from shared import request_events
+    from shared.vimax_bridge_parts import paths_and_cache
+
+    _set_compare_mode(monkeypatch)
+    monkeypatch.setattr(iq, "QC_ENABLED", True)
+
+    shot = _shot(4)
+    chars = _chars()
+    frame = _frame(tmp_path, index=4, kind="first_frame")
+    meta = iq.build_qc_frame_meta(shot, "first_frame", chars, frame_path=frame)
+    nr_res = iq.QcResult(
+        has_hallucination=True,
+        issues=[iq.QcIssue(category="needs_review", description="证据不足待复核", severity="warning")],
+        ok=True,
+        needs_review=True,
+        review={"reasons": ["support_surface_mismatch：被遮挡"], "fields": []},
+        error="compare_v2 证据不足，待人工复核",
+    )
+    iq.write_sidecar(frame, nr_res, frame_meta=meta)
+    assert iq.qc_state(frame, expected_frame=meta)["status"] == "qc_needs_review"
+
+    emitted: list[tuple[str, dict]] = []
+    monkeypatch.setattr(request_events, "emit", lambda evt, **kw: emitted.append((evt, kw)))
+
+    is_critical = asyncio.run(
+        paths_and_cache._maybe_qc_frame(shot, str(frame), "first_frame", characters=chars)
+    )
+    assert is_critical is False
+    assert emitted, "缓存命中跳过时必须写事件账本"
+    evt_name, evt_kw = emitted[-1]
+    assert evt_name == "qc_needs_review", f"不得误记为 qc_not_run: {emitted}"
+    assert evt_kw.get("reason") == "sidecar_settled"
+
+
+# ============================================================================
+# S7-PRE.1 H6：匿名跨品类参考图去重、目标导向选图与 compare_inputs 1-to-1 统一
+# ============================================================================
+
+def test_h6_cross_category_panel_selection_dedup_and_1to1_compare_inputs(tmp_path, monkeypatch):
+    """使用非古装/非舟车的匿名现代器械与货柜夹具验证 H6 100% 内容无关、零重复与 1-to-1 证据绑定."""
+    from shared.frame_world_projection import build_step02a_spatial_context
+    from shared.image_qc_parts.contract_and_sidecar import _compare_inputs_digest
+
+    _set_compare_mode(monkeypatch)
+    monkeypatch.setattr(iq, "QC_ENABLED", True)
+
+    work = tmp_path / "vimax_working"
+    shot3_ff = _png(work / "shots" / "3" / "first_frame.png", (30, 120, 210), (720, 1280))
+    shot3_lf = _png(work / "shots" / "3" / "last_frame.png", (210, 60, 40), (720, 1280))
+    # 同内容不同路径副本（验证按 sha256 去重）
+    dup_ff_copy = tmp_path / "dup_copy_ff.png"
+    dup_ff_copy.write_bytes(shot3_ff.read_bytes())
+
+    scene_wide = _png(tmp_path / "scenes_bank" / "装配车间" / "near_night.png", (50, 50, 90), (1280, 720))
+    machine_prop = _png(tmp_path / "props_bank" / "数控机床" / "prop.png", (20, 190, 110), (720, 1280))
+    worker_a = _png(tmp_path / "characters_bank" / "陈工" / "face.png", (200, 170, 50), (720, 1280))
+    worker_b = _png(tmp_path / "characters_bank" / "林工" / "face.png", (170, 80, 200), (720, 1280))
+    wrench_prop = _png(tmp_path / "props_bank" / "扳手" / "prop.png", (130, 130, 130), (1280, 720))
+
+    script = {
+        "spatial_contract": {
+            "version": 1,
+            "spaces": [
+                {"id": "sp_cnc", "kind": "station", "scene_object": "车间数控机床",
+                 "regions": [{"id": "front"}, {"id": "side"}]},
+            ],
+        },
+        "scene_objects": {
+            "车间数控机床": {
+                "category": "器械",
+                "subtype": "立式数控机床",
+                "length_m": 2.4,
+                "width_m": 1.6,
+                "height_m": 2.1,
+                "consistent_terms": ["车间数控机床", "数控机床"],
+            }
+        },
+        "characters": [
+            {"identifier": "陈工", "static_features": "蓝色工装"},
+            {"identifier": "林工", "static_features": "灰色夹克"},
+        ],
+        "shots": [
+            {
+                "index": 3,
+                "scene": "装配车间",
+                "location": "装配车间",
+                "ff_desc": "陈工站在数控机床前操作，林工在旁记录。",
+                "lf_desc": "陈工手持扳手调整数控机床夹具，林工查看屏幕。",
+                "frame_assets": {"ff": ["sp_cnc"], "lf": ["sp_cnc"], "kfs": []},
+                "frame_layouts": {
+                    "ff": [
+                        {"name": "陈工", "on_screen": True, "support": {"id": "sp_cnc", "surface": "数控机床前地面"}},
+                        {"name": "林工", "on_screen": True, "support": {"id": "sp_cnc", "surface": "数控机床旁地面"}},
+                    ],
+                    "lf": [
+                        {"name": "陈工", "on_screen": True, "props": ["扳手"],
+                         "support": {"id": "sp_cnc", "surface": "数控机床前地面"}},
+                        {"name": "林工", "on_screen": True,
+                         "support": {"id": "sp_cnc", "surface": "数控机床旁地面"}},
+                    ],
+                    "kfs": [],
+                },
+            }
+        ],
+    }
+    spatial_ctx = build_step02a_spatial_context(script)
+    shot = script["shots"][0]
+    chars = script["characters"]
+
+    # effective_refs 故意把 shot3_ff 与其同 sha256 副本 + 16:9 场景图排在最前，核心物体数控机床排在第 4 位
+    iq.write_frame_request_snapshot(
+        shot3_lf,
+        shot=shot,
+        frame_kind="last_frame",
+        prompt="尾帧：陈工调整数控机床",
+        ref_details=[
+            {"path": str(shot3_ff), "kind": "frame", "entity": "ff"},
+            {"path": str(dup_ff_copy), "kind": "frame", "entity": "ff_dup"},
+            {"path": str(scene_wide), "kind": "scene", "entity": "装配车间"},
+            {"path": str(machine_prop), "kind": "props", "entity": "数控机床"},
+            {"path": str(worker_a), "kind": "chars", "entity": "陈工"},
+            {"path": str(worker_b), "kind": "chars", "entity": "林工"},
+            {"path": str(wrench_prop), "kind": "props", "entity": "扳手"},
+        ],
+    )
+
+    drawn_specs: list[list[dict]] = []
+    orig_compose = iq.compose_qc_comparison_sheet
+
+    def _spy_compose(frame_path, **kwargs):
+        drawn_specs.append(list(kwargs.get("panel_specs") or []))
+        return orig_compose(frame_path, **kwargs)
+
+    monkeypatch.setattr("shared.image_qc_parts.compare_v2.compose_qc_comparison_sheet", _spy_compose)
+    monkeypatch.setattr(iq, "_opencode_vision_chat", lambda path, prompt: _pass_json(2))
+
+    res = iq.compare_v2_qc(
+        shot3_lf, shot, "last_frame", characters=chars, spatial_context=spatial_ctx
+    )
+    assert res.ok is True
+    assert len(drawn_specs) == 1
+    panels = drawn_specs[0]
+    # 1) 零重复（路径与 sha256 均唯一，且不含 TARGET）
+    shas = [p["sha256"] for p in panels]
+    assert len(shas) == len(set(shas)), f"画布出现重复 sha256: {panels}"
+    assert iq._sha256_file(shot3_lf) not in shas
+    # 2) 上游帧去重后释放的格位优先纳入尺度目标物体「数控机床」与人物参考，不被 16:9 场景图挤出
+    roles = [p["role"] for p in panels]
+    entities = [p["entity"] for p in panels]
+    assert roles[0] == "upstream"
+    assert "scale_object_ref" in roles
+    assert "数控机床" in entities
+    assert "scene_ref" not in roles
+    # 3) 实际入画画格与 compare_inputs / compare_inputs_digest 严格 1-to-1 一致
+    assert res.compare_inputs is not None
+    assert len(res.compare_inputs) == len(panels)
+    for ci, pn in zip(res.compare_inputs, panels):
+        assert ci["role"] == pn["role"]
+        assert ci["path"] == pn["path"]
+        assert ci["sha256"] == pn["sha256"]
+    assert res.compare_inputs_digest == _compare_inputs_digest(res.compare_inputs)
+
+    # 4) 同样验证无上游帧的 FF（使用匿名物流「金属货柜」）：同时保留核心物体与两位人物，不被 16:9 场景图挤压
+    crate_prop = _png(tmp_path / "props_bank" / "金属货柜" / "prop.png", (10, 150, 220), (720, 1280))
+    ff_target = _png(work / "shots" / "5" / "first_frame.png", (220, 90, 30), (720, 1280))
+    crate_script = {
+        "scene_objects": {
+            "标准金属货柜": {
+                "category": "箱体",
+                "subtype": "集装金属货柜",
+                "length_m": 2.2,
+                "width_m": 1.2,
+                "consistent_terms": ["金属货柜", "货柜"],
+            }
+        },
+        "characters": chars,
+        "shots": [{
+            "index": 5,
+            "scene": "装配车间",
+            "ff_desc": "陈工与林工在标准金属货柜旁盘点。",
+            "frame_layouts": {"ff": [
+                {"name": "陈工", "on_screen": True, "support": {"surface": "金属货柜旁地面"}},
+                {"name": "林工", "on_screen": True, "support": {"surface": "金属货柜旁地面"}},
+            ]},
+        }],
+    }
+    crate_spatial = build_step02a_spatial_context(crate_script)
+    iq.write_frame_request_snapshot(
+        ff_target,
+        shot=crate_script["shots"][0],
+        frame_kind="first_frame",
+        prompt="首帧：金属货柜旁盘点",
+        ref_details=[
+            {"path": str(scene_wide), "kind": "scene", "entity": "装配车间"},
+            {"path": str(crate_prop), "kind": "props", "entity": "金属货柜"},
+            {"path": str(worker_a), "kind": "chars", "entity": "陈工"},
+            {"path": str(worker_b), "kind": "chars", "entity": "林工"},
+        ],
+    )
+    ff_panels = iq._select_compare_panels(
+        ff_target,
+        crate_script["shots"][0],
+        "first_frame",
+        characters=chars,
+        expected_count=2,
+        review_context=iq.compare_v2.frame_review_context(
+            crate_script["shots"][0], "first_frame", chars, spatial_context=crate_spatial
+        ) if hasattr(iq, "compare_v2") else __import__(
+            "shared.image_qc_parts.compare_v2", fromlist=["frame_review_context"]
+        ).frame_review_context(
+            crate_script["shots"][0], "first_frame", chars, spatial_context=crate_spatial
+        ),
+        spatial_context=crate_spatial,
+    )
+    assert [p["role"] for p in ff_panels] == ["scale_object_ref", "character_ref", "character_ref"]
+    assert [p["entity"] for p in ff_panels] == ["金属货柜", "陈工", "林工"]
+

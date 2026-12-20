@@ -29,7 +29,7 @@ from pathlib import Path
 REQUEST_EVENTS = (
     "request_sent", "http_attempt", "response_received", "account_refused", "transport_failed",
     "image_saved", "image_download_failed",
-    "qc_http_attempt",
+    "qc_http_attempt", "qc_parse_retry", "qc_output_truncated",
     "qc_passed", "qc_rejected", "qc_call_failed", "qc_not_run", "qc_stale",
     # WP2b（2026-12-10）：证据不足待人工复核（不放行、不删帧重抽）。
     "qc_needs_review",
