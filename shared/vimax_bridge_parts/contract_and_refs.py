@@ -1396,55 +1396,104 @@ def _object_visual_category(name: str, obj: dict) -> str:
     category = str(obj.get("category", "") or "")
     subtype = str(obj.get("subtype", "") or "")
     text = f"{subtype}{name}"
-    if category == "船" or any(k in text for k in ("船", "舟", "艇", "筏")):
+    if "筏" in text:
+        return "raft"
+    if category == "船" or any(k in text for k in ("船", "舟", "艇")):
         return "boat"
-    if category == "车" or any(k in text for k in ("马车", "车厢", "车辕", "车")):
+    _NON_HORSE_VEHICLE_WORDS = (
+        "汽车", "轿车", "卡车", "货车", "客车", "公交", "火车", "列车",
+        "电车", "电动车", "摩托车", "自行车", "单车", "三轮车",
+        "独轮", "手推", "平板车", "板车", "推车", "牛车", "驴车", "人力车",
+    )
+    if any(k in text for k in _NON_HORSE_VEHICLE_WORDS):
+        return ""
+    if "马车" in text or (category == "车" and "车辕" in text):
         return "carriage"
     return ""
 
 
+def _parse_positive_dim(val: object) -> float | None:
+    if val is None or isinstance(val, bool):
+        return None
+    try:
+        num = float(val)
+    except (TypeError, ValueError):
+        return None
+    return num if num > 0 else None
+
+
+def _format_dim_num(raw: object, parsed: float) -> str:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return str(raw)
+    s = str(raw).strip()
+    return s if s else f"{parsed:g}"
+
+
 def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True,
                  whole_asset: bool = True) -> str:
-    """单个场景物体的视觉比例子句（按实参 subtype/length_m/width_m/structure 动态生成）.
+    """单个场景物体的视觉比例子句（按实参 subtype/length_m/width_m/height_m/structure 动态生成）.
 
     WP2b（2026-12-10）：`capacity` 是资产属性（如「可容2-3人，舱中可生炭炉、
     摆酒菜」），**不是本帧可见物件清单**——不得拼进帧 prompt。这里只输出外形/
-    尺度锚（长宽、材质、形制）；capacity 仅参与内部「窄身单人」形制判定，
-    原文不落地。只有容量、没有长宽时不产出尺寸子句（宁缺不编）。
+    尺度锚（长宽高、材质、形制）；capacity 仅参与内部「窄身单人」形制判定，
+    原文不落地。只有容量、没有尺寸时不产出尺寸子句（宁缺不编）。
+
+    S1（全局资产物理尺度一致性）：
+    - 资产明确形制优先，禁止代码擅自追加相反形制（如给窄身小舟硬拼「宽敞木船」）；
+    - 保留合法长宽高，不跨品类套用船型长宽比丢弃宽度；
+    - 敞口不推导平底，多人容量不推导宽体，普通车辆不推导马匹，木筏不推导船舱；
+    - 取消全品类统一除以 1.7m 成人身高的兜底逻辑，避免输出 0.0 倍等无意义比例。
     """
-    subtype = str(obj.get("subtype", "") or "")
-    structure = str(obj.get("structure", "") or "")
+    subtype = str(obj.get("subtype", "") or "").strip()
+    structure = str(obj.get("structure", "") or "").strip()
     capacity = str(obj.get("capacity", "") or "").strip()
-    length = obj.get("length_m")
-    width = obj.get("width_m")
-    # B5 比例后验：长宽比离谱（<1.5 或 >12）只保留长度，宽度不可信
-    if length and width:
-        try:
-            ratio = float(length) / float(width)
-            if ratio < 1.5 or ratio > 12:
-                _proxy__bridge_log(
-                    f"  [bridge] 场景物体 {name} 长宽比 {ratio:.1f} 离谱，"
-                    f"仅注入长度，跳过宽度（B5 比例后验）"
-                )
-                width = None
-        except (TypeError, ValueError):
-            width = None
-    if not length and not width:
+    raw_len = obj.get("length_m")
+    raw_wid = obj.get("width_m")
+    raw_hgt = obj.get("height_m")
+    length = _parse_positive_dim(raw_len)
+    width = _parse_positive_dim(raw_wid)
+    height = _parse_positive_dim(raw_hgt)
+    if length is None and width is None and height is None:
         return ""
     # S25：正向 prompt 不出现“无篷”二字，展示名统一改成“敞口”
-    _display_name = str(name).replace("无船篷", "敞口").replace("无篷", "敞口")
-    _display_subtype = subtype.replace("无船篷", "敞口").replace("无篷", "敞口")
+    _display_name = str(name).replace("无船篷", "敞口").replace("无篷", "敞口").strip()
+    _display_subtype = subtype.replace("无船篷", "敞口").replace("无篷", "敞口").strip()
     raw_spec = f"{subtype}{name}{structure}"
     kind = _object_visual_category(_display_name, obj)
-    dim_part = (
-        f"{'，长' + str(length) + '米' if length else ''}"
-        f"{'、宽' + str(width) + '米' if width else ''}"
+
+    dim_items: list[str] = []
+    if length is not None:
+        dim_items.append(f"长{_format_dim_num(raw_len, length)}米")
+    if width is not None:
+        dim_items.append(f"宽{_format_dim_num(raw_wid, width)}米")
+    if height is not None:
+        dim_items.append(f"高{_format_dim_num(raw_hgt, height)}米")
+    dim_part = f"，{'、'.join(dim_items)}" if dim_items else ""
+
+    head = (
+        f"该{_display_name}为{_display_subtype}{dim_part}"
+        if _display_subtype
+        else f"该{_display_name}{dim_part}"
     )
 
+    if kind == "raft":
+        size_desc = head
+        if include_scale_tail:
+            ratio_hint = (
+                f"长度约为成人身高（1.7米基准）的 {length / 1.7:.1f} 倍、"
+                if length is not None and length >= 0.85
+                else ""
+            )
+            size_desc += (
+                f"，{ratio_hint}按资产既定形制保持筏体比例，"
+                "人物的脚或坐姿稳稳落在筏面内侧，不悬空、不落水"
+            )
+        return size_desc
+
     if kind == "boat":
-        size_desc = f"该{_display_name}为{_display_subtype}{dim_part}"
+        size_desc = head
         is_open_deck = any(k in raw_spec for k in ("无篷", "无船篷", "敞口"))
-        # capacity 只用于形制判定（窄身单人还是宽敞多人的尺度措辞），不输出原文
+        # capacity 只用于「单人独木/窄身」内部判定，不输出原文，且多人容量不推导宽体
         _narrow_by_capacity = (
             ("仅容一人" in capacity or "1人" in capacity or "一人" in capacity)
             and not any(k in capacity for k in ("2", "3", "二", "三"))
@@ -1452,47 +1501,50 @@ def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True,
         is_narrow_single = (
             "独木" in raw_spec
             or _narrow_by_capacity
-            or (width is not None and float(width) <= 0.85)
+            or (width is not None and width <= 0.85)
         )
+        is_explicit_narrow = any(k in raw_spec for k in ("窄身", "狭长", "窄船", "窄体"))
         if include_scale_tail:
-            ratio_hint = ""
-            if length is not None:
-                try:
-                    ratio_hint = f"长度约为成人身高（1.7米基准）的 {float(length) / 1.7:.1f} 倍、"
-                except (TypeError, ValueError):
-                    ratio_hint = ""
+            ratio_hint = (
+                f"长度约为成人身高（1.7米基准）的 {length / 1.7:.1f} 倍、"
+                if length is not None and length >= 0.85
+                else ""
+            )
             if is_narrow_single:
                 size_desc += (
                     f"，是窄身单人木舟，{ratio_hint}船身狭长、甲板紧凑，"
                     "在船人物的脚或坐姿落在船舱木板内侧，不悬空、不落到船外水面"
                 )
+            elif is_explicit_narrow:
+                size_desc += (
+                    f"，{ratio_hint}保持资产既定窄身狭长比例，不擅自加宽成宽体画舫，"
+                    "在船人物的脚或坐姿落在船舱木板内侧，不悬空、不落到船外水面"
+                )
             else:
                 size_desc += (
-                    f"，是宽敞木船，{ratio_hint}舱面宽敞、舱内留有余量，"
+                    f"，{ratio_hint}按资产既定形制与尺寸保持船体比例，"
                     "在船人物的脚或坐姿落在船舱木板内侧，不悬空、不落到船外水面"
                 )
         if is_open_deck:
-            size_desc += "，平底敞口木舟，严禁出现船篷、乌篷或遮棚顶"
+            size_desc += "，敞口木舟，严禁出现船篷、乌篷或遮棚顶"
             if whole_asset:
                 size_desc += "，舱面完全敞开可见"
         if include_scale_tail:
             size_desc += (
                 "；按同一载具参考保留可见船头形状、船舷线和舱板布局；"
-                "在乘员所在的同一景深保证甲板横向余量，近处可裁船体但不缩窄，"
+                "在乘员所在的同一景深保持既定船宽比例，近处可裁船体但不缩窄，"
                 "不要把远处透视收尖的船头当作乘员所在舱段的宽度"
             )
         return size_desc
 
     if kind == "carriage":
-        size_desc = f"该{_display_name}为{_display_subtype}{dim_part}"
-        is_handcart = any(k in raw_spec for k in ("独轮", "手推", "平板车", "板车"))
-        if include_scale_tail and not is_handcart:
-            ratio_hint = ""
-            if length is not None:
-                try:
-                    ratio_hint = f"车身长度约为成人身高（1.7米基准）的 {float(length) / 1.7:.1f} 倍，"
-                except (TypeError, ValueError):
-                    ratio_hint = ""
+        size_desc = head
+        if include_scale_tail:
+            ratio_hint = (
+                f"车身长度约为成人身高（1.7米基准）的 {length / 1.7:.1f} 倍，"
+                if length is not None and length >= 0.85
+                else ""
+            )
             size_desc += (
                 f"，{ratio_hint}车厢高度约与成人身高相近，"
                 "前端必须套有拉车马匹拉动车辕、车轮稳稳着地，"
@@ -1500,13 +1552,7 @@ def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True,
             )
         return size_desc
 
-    if include_scale_tail and length is not None:
-        try:
-            ratio_hint = f"，长度约为成人身高（1.7米基准）的 {float(length) / 1.7:.1f} 倍"
-        except (TypeError, ValueError):
-            ratio_hint = ""
-        return f"该{_display_name}为{_display_subtype}{dim_part}{ratio_hint}"
-    return f"该{_display_name}为{_display_subtype}{dim_part}"
+    return head
 
 
 def _inject_object_size_anchor(shot: dict, text: str, *, spatial_context: dict | None = None,
