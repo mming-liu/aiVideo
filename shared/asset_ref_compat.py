@@ -97,10 +97,91 @@ _FIXED_SCENE_STRUCTURE_CATEGORIES = frozenset({"architecture"})
 # 常见环境词：用于判断分句是否包含不可删除的固定场景环境信息
 _FIXED_ENVIRONMENT_HINTS: tuple[str, ...] = (
     "天空", "天际", "云", "山", "水", "水面", "河", "湖", "海", "湾", "溪", "岸", "堤",
-    "田", "路", "街", "巷", "桥", "树", "林", "草", "荷", "芦苇", "石", "岩",
+    "田", "路", "街", "巷", "桥", "树", "林", "草", "荷", "芦苇", "柳", "竹", "花", "叶",
+    "莲", "萍", "苇", "蒲", "松", "柏", "藤", "苔", "石", "岩", "码头", "渡口", "港口",
     "墙", "门", "窗", "屋", "房", "院", "瓦", "柱", "梁", "殿", "楼", "亭", "阁", "廊",
     "地面", "地板", "天花板", "走廊", "广场", "庭院", "光线", "光影", "色调", "余晖", "月光", "星光",
 )
+
+# 混合分句中仅作为色调/光影修饰的弱提示：剥离命中术语后若只剩这些残片，
+# 不足以代表固定环境（避免留下「冷蓝色调」的「色调」等矛盾残词）.
+_WEAK_FIXED_ENV_HINTS = frozenset({"光线", "光影", "色调"})
+
+# 显式声明为固定场景结构/建筑的类别标记与常见固定结构词（补足通用归一化未覆盖的写法）.
+_FIXED_SCENE_CATEGORY_MARKERS: tuple[str, ...] = (
+    "建筑", "architecture", "场景结构", "固定结构", "自然地理", "环境",
+)
+_FIXED_SCENE_STRUCTURE_HINTS: tuple[str, ...] = (
+    "石桥", "木桥", "廊桥", "桥梁", "桥面", "桥墩", "牌坊", "牌楼", "城墙", "院墙",
+    "围墙", "宫墙", "城门", "城楼", "码头", "渡口", "港口", "栈桥", "凉亭", "亭台",
+    "亭子", "长亭", "楼阁", "阁楼", "殿宇", "寺庙", "祠堂", "街巷", "街道", "广场",
+    "庭院", "院落", "房屋", "屋舍", "青瓦", "屋瓦", "石阶", "台阶", "石栏", "院门",
+)
+
+# 归属通用物理形态类别的可移动资产：其依附结构/局部状态/依附光影词表（100% 内容无关）.
+# 这些词仅在被排除资产命中对应类别时参与场景描述分句剥离，避免把甲板、炉火、酒渍等
+# 独立资产专属信息画进通用场景参考图。
+_PROP_FORM_CLASS_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "watercraft": ("船", "舟", "艇", "筏", "舫", "舢板", "游船"),
+    "land_vehicle": (
+        "马车", "汽车", "轿车", "卡车", "货车", "客车", "火车", "手推车", "独轮车",
+        "牛车", "车厢", "轿子", "轿", "车",
+    ),
+    "heat_light": ("炉", "灶", "炭", "火盆", "火把", "篝火", "火堆", "灯", "烛", "炬"),
+    "tableware": (
+        "酒杯", "茶杯", "茶盏", "酒盏", "茶壶", "酒壶", "碗", "碟", "盘", "筷", "酒坛",
+        "杯", "壶", "盏", "器皿", "餐具", "酒食", "菜肴", "酒盅", "汤匙", "茶具", "酒具",
+    ),
+}
+
+_PROP_DEPENDENT_TERMS: dict[str, tuple[str, ...]] = {
+    "watercraft": (
+        # 依附结构
+        "甲板", "前甲板", "后甲板", "船舷", "舷侧", "舷边", "船头", "船尾", "船首", "船梢",
+        "船中", "船舱", "中舱", "前舱", "后舱", "舱内", "舱板", "舱底", "船底", "船板",
+        "船帮", "船身", "船体", "船篷", "乌篷", "篷顶", "桅杆", "船桨", "木桨", "船帆",
+        "桨", "篷", "帆", "船舵", "船锚", "缆绳", "跳板", "船灯",
+        # 局部状态与依附物
+        "船内", "舱中", "舱口", "舷窗", "渔网", "鱼篓",
+    ),
+    "land_vehicle": (
+        "车厢", "车篷", "车顶", "车头", "车尾", "车轮", "车辕", "车板", "车沿", "车帮",
+        "车身", "车门", "车窗", "车轴", "车座", "车夫", "轮毂", "辐条",
+        "轿厢", "轿顶", "轿帘", "轿杆", "轿夫", "轿身",
+    ),
+    "heat_light": (
+        "炉火", "炭火", "炉灰", "炭灰", "炉烟", "炭烟", "炉膛", "炉口", "炉盖", "炉身",
+        "炉光", "火光", "火盆", "火炉", "炭炉", "炭盆", "炉灶", "灶火", "灶膛", "灶台",
+        "灶口", "炭火暖光", "炉火暖光", "灯焰", "烛火", "烛光", "灯芯", "灯罩", "灯影",
+        "灯盏", "灯油", "烛台", "灯座", "灯光", "灯火", "火把", "篝火", "火堆",
+    ),
+    "tableware": (
+        "酒渍", "酒杯", "杯盘", "碗碟", "茶盏", "酒盏", "茶具", "酒具", "碗筷", "筷子",
+        "酒菜", "菜肴", "饭菜", "酒食", "酒水", "酒液", "酒痕", "酒香", "酒气", "菜香",
+        "茶香", "茶碗", "茶碟", "茶托", "汤碗", "菜盘", "酒坛", "酒壶", "茶壶", "壶嘴",
+        "壶柄", "壶身", "杯口", "杯沿", "杯底", "杯盏", "杯碟", "碗沿", "碗底", "碗盘",
+        "盘沿", "盘底", "碟沿", "坛口", "坛沿", "食盒", "残羹", "剩菜", "汤汁", "菜汤",
+        "酒盅", "酒碗", "汤匙", "筷箸",
+    ),
+}
+
+# 分句/子句切分与混合分句中的谓语边界（用于只保留固定环境片段）.
+_CLAUSE_SPLIT_RE = re.compile(r"([，。；;！？!?\n])")
+_SUBCLAUSE_SPLIT_RE = re.compile(
+    r"(?:、|以及|还有|并且|而且|同时|旁边|旁侧|附近|周围|四周|远处|近处|上方|下方|"
+    r"左侧|右侧|中间|与|和|及|旁)"
+)
+_PREDICATE_SPLIT_RE = re.compile(
+    r"(?:映着|映红了?|映照|照亮了?|洒在|洒满|洒下|照在|照进|照着|投下|落在|停在|停泊|停靠|"
+    r"停放|停着|放在|放着|摆在|摆着|摆满|挂在|悬在|挂着|挂满|晾着|堆着|堆满|铺着|"
+    r"倒在|立着|立在|插着|插在|燃着|冒着|盛着|装着|搁着|搁在|架着|架在|靠着|"
+    r"系着|系在|贴着|贴在|浮着|浮在|漂着|漂在|倒映|反射|笼罩|弥漫|缭绕|升起|飘散|"
+    r"闪烁|跳动|摇曳|晃动|散发|透出|泛着|铺满|映衬|照耀|照射|映出|映入|染红了?|染上|"
+    r"残留|沾着|沾染|留有|留着|洒着|倒着|盛满|装满|燃起|的光|暖光|微光|光亮|光线|"
+    r"光影|灯影|余晖|时分|之时|之际)"
+)
+_EDGE_LEAD_PARTICLES_RE = re.compile(r"^(?:下的|上的|中的|里的|内的|旁的|边的)+")
+_EDGE_PARTICLES_RE = re.compile(r"^[的地得了着被把将与和及并而在有]+|[的地得了着被把将与和及并而在有]+$")
 
 
 def get_ref_role_contract(role_type: str) -> dict[str, Any]:
@@ -407,13 +488,29 @@ def is_movable_independent_prop(prop_entry: dict[str, Any] | None, *, name: str 
     if entry.get("movable") is True:
         return True
     canonical = str(name or entry.get("identifier") or "").strip()
+    category_raw = str(entry.get("category") or "")
     category = classify_asset_category(
         canonical,
-        category_raw=str(entry.get("category") or ""),
+        category_raw=category_raw,
         subtype=str(entry.get("subtype") or ""),
         appearance=str(entry.get("appearance") or ""),
     )
-    return category not in _FIXED_SCENE_STRUCTURE_CATEGORIES
+    if category in _FIXED_SCENE_STRUCTURE_CATEGORIES:
+        return False
+    raw_cat = category_raw.strip().lower()
+    if any(m in raw_cat for m in _FIXED_SCENE_CATEGORY_MARKERS):
+        return False
+    if category == "generic":
+        # 显式类别未命中归一化词表时，再用常见固定结构词兜底，避免把石桥/院墙等
+        # 不可分割场景结构误当可移动道具剥离。
+        probe = " ".join([
+            canonical,
+            str(entry.get("subtype") or ""),
+            str(entry.get("appearance") or "")[:80],
+        ])
+        if any(h in probe for h in _FIXED_SCENE_STRUCTURE_HINTS):
+            return False
+    return True
 
 
 def is_bound_embedded_prop(
@@ -449,28 +546,276 @@ def is_bound_embedded_prop(
     return rec_ver == prop_spec.spec_version
 
 
-def _strip_pure_prop_clauses(text: str, terms: list[str]) -> str:
-    """仅移除纯描写被排除可移动道具的分句；含固定环境结构的分句保留，不破坏语法."""
-    raw = str(text or "").strip()
-    if not raw or not terms:
-        return raw
-    parts = re.split(r"([，。；;])", raw)
+def _normalize_terms(terms: list[str] | tuple[str, ...] | None) -> list[str]:
     out: list[str] = []
+    for term in terms or ():
+        t = str(term or "").strip()
+        if t and t not in out:
+            out.append(t)
+    out.sort(key=len, reverse=True)
+    return out
+
+
+def _hits_any_term(text: str, terms: list[str]) -> bool:
+    return any(t in text for t in terms)
+
+
+def _term_spans(text: str, terms: list[str]) -> list[tuple[int, int]]:
+    """按最长优先返回互不重叠的命中区间."""
+    occupied = [False] * len(text)
+    spans: list[tuple[int, int]] = []
+    for term in terms:
+        start = 0
+        while True:
+            idx = text.find(term, start)
+            if idx < 0:
+                break
+            end = idx + len(term)
+            if not any(occupied[idx:end]):
+                spans.append((idx, end))
+                for i in range(idx, end):
+                    occupied[i] = True
+            start = idx + 1
+    spans.sort()
+    return spans
+
+
+def _has_fixed_env(text: str, fixed_env_hints: tuple[str, ...]) -> bool:
+    return any(h in text for h in fixed_env_hints)
+
+
+def _has_content_fixed_env(text: str, fixed_env_hints: tuple[str, ...]) -> bool:
+    """混合分句残余片段须含非弱色调/光影的固定环境提示，避免残留「色调」等矛盾残词."""
+    if fixed_env_hints is _FIXED_ENVIRONMENT_HINTS or fixed_env_hints == _FIXED_ENVIRONMENT_HINTS:
+        return any(h in text for h in fixed_env_hints if h not in _WEAK_FIXED_ENV_HINTS)
+    return _has_fixed_env(text, fixed_env_hints)
+
+
+def _clean_fragment(text: str) -> str:
+    s = str(text or "").strip(" \t，。；;、！？!?：:")
+    s = _EDGE_LEAD_PARTICLES_RE.sub("", s)
+    s = _EDGE_PARTICLES_RE.sub("", s)
+    return s.strip(" \t，。；;、！？!?：:")
+
+
+def _append_remaining_pieces(
+    fragment: str,
+    terms: list[str],
+    hints: tuple[str, ...],
+    kept: list[str],
+) -> None:
+    """移除片段中的命中词后，只保留仍含固定环境提示的残余片段."""
+    spans = _term_spans(fragment, terms)
+    cursor = 0
+    pieces: list[str] = []
+    for start, end in spans:
+        if start > cursor:
+            pieces.append(fragment[cursor:start])
+        cursor = max(cursor, end)
+    if cursor < len(fragment):
+        pieces.append(fragment[cursor:])
+    for piece in pieces:
+        cleaned = _clean_fragment(piece)
+        if cleaned and not _hits_any_term(cleaned, terms) and _has_content_fixed_env(cleaned, hints):
+            if cleaned not in kept:
+                kept.append(cleaned)
+
+
+def _strip_mixed_clause(
+    clause: str,
+    terms: list[str],
+    hints: tuple[str, ...],
+) -> list[str]:
+    kept: list[str] = []
+    segments = [seg for seg in _SUBCLAUSE_SPLIT_RE.split(clause) if str(seg or "").strip()]
+    for segment in segments:
+        segment = segment.strip(" \t，。；;、！？!?：:")
+        if not segment:
+            continue
+        if not _hits_any_term(segment, terms):
+            if _has_content_fixed_env(segment, hints) and segment not in kept:
+                kept.append(segment)
+            continue
+        fragments = [f for f in _PREDICATE_SPLIT_RE.split(segment) if str(f or "").strip()]
+        for fragment in fragments:
+            fragment = fragment.strip(" \t，。；;、！？!?：:")
+            if not fragment:
+                continue
+            if not _hits_any_term(fragment, terms):
+                cleaned = _clean_fragment(fragment)
+                if cleaned and _has_content_fixed_env(cleaned, hints) and cleaned not in kept:
+                    kept.append(cleaned)
+                continue
+            _append_remaining_pieces(fragment, terms, hints, kept)
+    return kept
+
+
+def strip_terms_preserving_fixed_env(
+    text: str,
+    terms: list[str] | tuple[str, ...] | None,
+    *,
+    fixed_env_hints: tuple[str, ...] | None = None,
+) -> str:
+    """移除命中术语的分句/子句，同时保留固定自然与建筑环境；变空时返回空串（不回退 raw）."""
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    normalized = _normalize_terms(terms)
+    if not normalized:
+        return raw
+    hints = fixed_env_hints or _FIXED_ENVIRONMENT_HINTS
+    parts = _CLAUSE_SPLIT_RE.split(raw)
+    out: list[tuple[str, str]] = []
     idx = 0
     while idx < len(parts):
         clause = parts[idx]
         punct = parts[idx + 1] if idx + 1 < len(parts) else ""
         idx += 2
-        stripped = clause.strip()
+        stripped = str(clause or "").strip()
         if not stripped:
             continue
-        hits_prop = any(t in stripped for t in terms)
-        has_fixed_env = any(h in stripped for h in _FIXED_ENVIRONMENT_HINTS)
-        if hits_prop and not has_fixed_env:
+        if not _hits_any_term(stripped, normalized):
+            out.append((stripped, punct))
             continue
-        out.append(stripped + punct)
-    cleaned = "".join(out).strip()
-    return cleaned if cleaned else raw
+        kept = _strip_mixed_clause(stripped, normalized, hints)
+        if not kept:
+            continue
+        out.append(("，".join(kept), punct))
+    if not out:
+        return ""
+    joined = "".join(piece + punct for piece, punct in out)
+    joined = re.sub(r"[，、；;]{2,}", "，", joined)
+    joined = re.sub(r"[，、；;]+([。！？!?])", r"\1", joined)
+    joined = re.sub(r"^[，、；;。！？!?\s]+", "", joined)
+    joined = re.sub(r"[，、；;：:\s]+$", "", joined)
+    if joined and not joined.endswith(("。", "！", "？", ".", "!", "?")):
+        if raw.rstrip().endswith(("。", "！", "？", ".", "!", "?")):
+            joined += "。"
+    return joined
+
+
+def _strip_pure_prop_clauses(
+    text: str,
+    terms: list[str],
+    *,
+    fixed_env_hints: tuple[str, ...] | None = None,
+) -> str:
+    """仅移除描写被排除可移动道具（含依附结构/状态/光影）的分句；变空不回退未剥离原文."""
+    return strip_terms_preserving_fixed_env(text, terms, fixed_env_hints=fixed_env_hints)
+
+
+def _resolve_prop_form_classes(
+    spec: AssetPhysicalSpec,
+    prop_entry: dict[str, Any] | None = None,
+) -> list[str]:
+    """按通用物理形态派生资产类别（舟艇/车轿/炉火照明/器皿餐具），内容无关."""
+    entry = prop_entry if isinstance(prop_entry, dict) else {}
+    text = " ".join([
+        str(spec.identity.canonical_name or ""),
+        " ".join(str(a or "") for a in spec.identity.aliases),
+        str(entry.get("category") or ""),
+        str(entry.get("subtype") or ""),
+        str(entry.get("structure") or ""),
+        str(entry.get("appearance") or "")[:80],
+    ])
+    classes: list[str] = []
+    category = str(getattr(spec.intrinsic, "category", "") or "").strip().lower()
+    raw_category = str(entry.get("category") or "").strip().lower()
+    category_tokens = {category, raw_category}
+    water_cats = {"vehicle_water", "watercraft", "boat", "ship"}
+    land_cats = {"vehicle_land", "land_vehicle", "land", "carriage", "vehicle"}
+    heat_cats = {"heat_light", "heating", "lighting", "stove", "lamp", "brazier"}
+    table_cats = {"tableware", "dishware", "crockery", "tableware_cutlery"}
+    if category_tokens & water_cats or any(
+        k in text for k in _PROP_FORM_CLASS_KEYWORDS["watercraft"]
+    ):
+        classes.append("watercraft")
+    if category_tokens & land_cats or any(
+        k in text for k in _PROP_FORM_CLASS_KEYWORDS["land_vehicle"]
+    ):
+        classes.append("land_vehicle")
+    is_heat_light = bool(category_tokens & heat_cats) or any(
+        k in text for k in _PROP_FORM_CLASS_KEYWORDS["heat_light"]
+    )
+    if is_heat_light:
+        classes.append("heat_light")
+    if not is_heat_light and (
+        bool(category_tokens & table_cats)
+        or any(k in text for k in _PROP_FORM_CLASS_KEYWORDS["tableware"])
+    ):
+        classes.append("tableware")
+    return classes
+
+
+def _collect_prop_dependent_terms(
+    spec: AssetPhysicalSpec,
+    prop_entry: dict[str, Any] | None,
+    excluded_terms: list[str],
+) -> None:
+    """收集被排除资产的依附结构/局部状态/依附光影通用词（去重保序）."""
+    for part in getattr(spec.intrinsic, "structure_parts", ()) or ():
+        t = str(part or "").strip()
+        if len(t) >= 2 and t not in excluded_terms:
+            excluded_terms.append(t)
+    for form_class in _resolve_prop_form_classes(spec, prop_entry):
+        for term in _PROP_DEPENDENT_TERMS.get(form_class, ()):
+            t = str(term or "").strip()
+            if t and t not in excluded_terms:
+                excluded_terms.append(t)
+
+
+_BOUNDARY_MARKER = "【场景参考图职责边界】"
+
+
+def _split_boundary_marker(text: str) -> tuple[str, str]:
+    body, sep, note = str(text or "").partition(_BOUNDARY_MARKER)
+    return body.strip(), (f"{_BOUNDARY_MARKER}{note}" if sep else "")
+
+
+def _first_clauses(text: str, limit: int = 80) -> str:
+    raw = str(text or "").strip()
+    if not raw:
+        return ""
+    if len(raw) <= limit:
+        return raw.strip("，。；;、 ")
+    out = ""
+    for part in re.split(r"(?<=[，。；;])", raw):
+        if len(out) + len(part) > limit and out:
+            break
+        out += part
+    return out.strip("，。；;、 ") or raw[:limit].strip()
+
+
+def _build_fixed_env_fallback(
+    scene: dict[str, Any],
+    terms: list[str],
+    cleaned_wide: str,
+    field: str,
+) -> str:
+    """描述被剥离为空时，基于固定环境字段合成简洁描述（绝不回退 raw）."""
+    def _clean(value: Any) -> str:
+        return _strip_pure_prop_clauses(str(value or "").strip(), terms).strip("，。；;、 ")
+
+    location = _clean(scene.get("location"))
+    wide_body = _clean(_split_boundary_marker(cleaned_wide)[0])
+    wide_head = _first_clauses(wide_body, 80)
+    env_bits: list[str] = []
+    if location:
+        env_bits.append(location)
+    if wide_head and wide_head not in env_bits:
+        env_bits.append(wide_head)
+    atmosphere: list[str] = []
+    for key in ("time_of_day", "weather", "color_tone"):
+        val = _clean(scene.get(key))
+        if val and val not in atmosphere and val not in env_bits:
+            atmosphere.append(val)
+    lead = "固定环境近景" if field == "near_desc" else "固定环境全景"
+    if not env_bits:
+        env_bits.append("固定地理环境与不可分割建筑结构")
+    text = f"{lead}：{'；'.join(env_bits)}"
+    if atmosphere:
+        text += f"，{'，'.join(atmosphere)}"
+    return f"{text}。"
 
 
 def decouple_scene_prompt_from_movable_props(
@@ -508,6 +853,7 @@ def decouple_scene_prompt_from_movable_props(
             t = str(term or "").strip()
             if len(t) >= 2 and t not in excluded_terms:
                 excluded_terms.append(t)
+        _collect_prop_dependent_terms(spec, p_entry, excluded_terms)
 
     if not excluded_names:
         return updated, []
@@ -532,14 +878,22 @@ def decouple_scene_prompt_from_movable_props(
         f"画面中不得预画具备独立资产身份的可移动道具或载具（{'、'.join(focus_names[:8])}），"
         "以免与独立道具参考图争夺形制定义权。"
     )
+    cleaned_wide = ""
     for field in ("wide_desc", "near_desc"):
         val = str(updated.get(field) or "").strip()
         if not val:
             continue
-        cleaned = _strip_pure_prop_clauses(val, excluded_terms)
-        if "【场景参考图职责边界】" not in cleaned:
+        body, existing_note = _split_boundary_marker(val)
+        cleaned = _strip_pure_prop_clauses(body, excluded_terms)
+        if field == "wide_desc":
+            cleaned_wide = cleaned
+        if not cleaned:
+            # 原描述几乎全围绕被排除资产：绝不回退 raw，改用固定环境信息合成
+            cleaned = _build_fixed_env_fallback(updated, excluded_terms, cleaned_wide, field)
+        if _BOUNDARY_MARKER not in cleaned:
+            note = existing_note or boundary_note
             sep = "" if cleaned.endswith(("。", "！", "？", ".")) else "。"
-            cleaned = f"{cleaned}{sep}{boundary_note}"
+            cleaned = f"{cleaned}{sep}{note}"
         updated[field] = cleaned
     return updated, excluded_names
 

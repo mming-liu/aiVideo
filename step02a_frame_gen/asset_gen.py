@@ -575,6 +575,92 @@ def _detect_scene_periods(ident: str, entry: dict, script: dict | None = None,
     return []
 
 
+#: 分时段重写时，各目标时段需要从原文剥离的冲突天象/光影/时间表述（100% 内容无关）.
+_PERIOD_CONFLICT_TERMS: dict[str, tuple[str, ...]] = {
+    "dusk": (
+        "深夜", "午夜", "半夜", "夜空", "夜色", "夜幕", "黑夜", "夜晚", "入夜",
+        "月夜", "星夜", "星空", "繁星", "星辰",
+        "冷蓝月光", "冷蓝", "冷月", "冷月清辉", "清辉", "月光", "圆月", "弯月",
+        "明月", "皓月", "残月", "满月", "弦月", "月色", "月华",
+        "星光", "星辉", "银河", "暗夜", "漆黑", "黑暗",
+        "白天", "白昼", "日间", "晴日", "晴天", "晴空", "蓝天", "白云", "蓝天白云",
+        "烈日", "骄阳", "太阳", "日光", "阳光", "日照", "晨光", "晨曦", "清晨",
+        "拂晓", "黎明", "破晓", "朝阳", "朝霞", "正午", "午后", "早晨",
+    ),
+    "night": (
+        "黄昏", "暮色", "薄暮", "日暮", "傍晚", "暮光", "夕阳", "落日", "残阳", "晚霞",
+        "日落", "日头", "晚照", "夕照", "残照", "斜阳", "霞光",
+        "暖橙余晖", "暖橙", "暖金", "余晖",
+        "白天", "白昼", "日间", "晴日", "晴天", "晴空", "蓝天", "白云", "蓝天白云",
+        "烈日", "骄阳", "太阳", "日光", "阳光", "日照", "晨光", "晨曦", "清晨",
+        "拂晓", "黎明", "破晓", "朝阳", "朝霞", "正午", "午后", "早晨",
+    ),
+    "day": (
+        "深夜", "午夜", "半夜", "夜空", "夜色", "夜幕", "黑夜", "夜晚", "入夜",
+        "月夜", "星夜", "星空", "繁星", "星辰",
+        "冷蓝月光", "冷蓝", "冷月", "冷月清辉", "清辉", "月光", "圆月", "弯月",
+        "明月", "皓月", "残月", "满月", "弦月", "月色", "月华",
+        "星光", "星辉", "银河", "暗夜", "漆黑", "黑暗",
+        "黄昏", "暮色", "薄暮", "日暮", "傍晚", "暮光", "夕阳", "落日", "残阳", "晚霞",
+        "日落", "日头", "晚照", "夕照", "残照", "斜阳", "霞光",
+        "暖橙余晖", "余晖",
+    ),
+}
+
+#: 场景描述中的职责边界标记（剥离原文时须原样保留，不允许被时段/道具词删除）.
+_SCENE_BOUNDARY_MARKER = "【场景参考图职责边界】"
+
+
+def _strip_period_conflict_clauses(text: str, period: str) -> str:
+    """剥离与目标时段冲突的天象/光影/时间分句；保留固定环境，变空不回退原文."""
+    terms = _PERIOD_CONFLICT_TERMS.get(str(period or "").strip().lower(), ())
+    if not terms:
+        return str(text or "").strip()
+    from shared.asset_ref_compat import strip_terms_preserving_fixed_env
+    return strip_terms_preserving_fixed_env(text, terms)
+
+
+def _period_fallback_text(sc, field: str, period: str, cleaned_wide: str) -> str:
+    """描述被剥离为空时，用固定环境字段与时段前缀合成简洁空镜描述（不回退 raw）."""
+    def _clean(value) -> str:
+        return _strip_period_conflict_clauses(str(value or "").strip(), period).strip("，。；;、 ")
+
+    def _get_raw(key: str) -> str:
+        return (sc.get(key) if isinstance(sc, dict) else getattr(sc, key, None)) or ""
+
+    location = _clean(_get_raw("location"))
+    weather = _clean(_get_raw("weather"))
+    wide_head = ""
+    if field in ("near_desc", "side_desc") and cleaned_wide:
+        wide_clean = _clean(cleaned_wide)
+        if len(wide_clean) > 60:
+            parts = re.split(r"(?<=[，。；;])", wide_clean)
+            acc = ""
+            for part in parts:
+                if len(acc) + len(part) > 60 and acc:
+                    break
+                acc += part
+            wide_head = acc.strip("，。；;、 ") or wide_clean[:60]
+        else:
+            wide_head = wide_clean.strip("，。；;、 ")
+    bits: list[str] = []
+    if location:
+        bits.append(location)
+    if wide_head and wide_head not in bits:
+        bits.append(wide_head)
+    if weather and weather not in bits:
+        bits.append(weather)
+    if not bits:
+        bits.append("固定地理环境与不可分割建筑结构")
+    labels = {
+        "wide_desc": "固定环境全景",
+        "near_desc": "固定环境近景",
+        "side_desc": "固定环境侧面全景",
+    }
+    label = labels.get(field, "固定环境")
+    return f"{label}：{'；'.join(bits)}。"
+
+
 def _build_period_scene(scene, period: str):
     """按时段重写 SceneAssets 的时间与色调描述，避免黄昏与深夜混画."""
     from copy import deepcopy
@@ -586,29 +672,47 @@ def _build_period_scene(scene, period: str):
             sc[k] = v
         else:
             setattr(sc, k, v)
+    period_key = str(period or "").strip().lower()
+    if period_key in _PERIOD_CONFLICT_TERMS:
+        cleaned_wide = ""
+        for field in ("wide_desc", "near_desc", "side_desc"):
+            raw_val = str(_get(field) or "").strip()
+            if not raw_val:
+                continue
+            body, marker_sep, note = raw_val.partition(_SCENE_BOUNDARY_MARKER)
+            note_text = f"{_SCENE_BOUNDARY_MARKER}{note}" if marker_sep else ""
+            cleaned = _strip_period_conflict_clauses(body, period_key) if body else ""
+            if field == "wide_desc":
+                cleaned_wide = cleaned
+            if not cleaned:
+                cleaned = _period_fallback_text(sc, field, period_key, cleaned_wide)
+            if note_text:
+                sep = "" if cleaned.endswith(("。", "！", "？", ".", "!", "?")) else "。"
+                cleaned = f"{cleaned}{sep}{note_text}"
+            _set(field, cleaned)
     if period == "night":
         _set("time_of_day", "深夜月夜")
         _set("color_tone", "深夜月夜冷蓝色调，深蓝夜空、冷月清辉、暗夜水面")
         _set("wide_desc",
-             "深夜月夜冷蓝色调，深蓝夜空与冷月清辉，暗夜环境，严禁白天蓝天白云、日照亮天或黄昏暖橙余晖。"
+             "深夜月夜冷蓝色调，深蓝夜空与冷月清辉，暗夜环境，严禁与目标时段冲突的明亮天光或暖夕色调。"
              + _get("wide_desc"))
         _set("near_desc",
-             "深夜月夜冷蓝色调，暗夜冷月光影，严禁白天或黄昏暖光。"
+             "深夜月夜冷蓝色调，暗夜冷月光影，严禁与目标时段冲突的明亮天光或暖色光晕。"
              + _get("near_desc"))
     elif period == "dusk":
         _set("time_of_day", "黄昏暮色")
         _set("color_tone", "黄昏暖橙余晖色调，日落天光")
         _set("wide_desc",
-             "黄昏暮色暖橙余晖色调，日落天光，严禁深夜黑天或冷蓝月夜。"
+             "黄昏暮色暖橙余晖色调，日落天光，严禁与目标时段冲突的暗色天象与冷调光影。"
              + _get("wide_desc"))
         _set("near_desc",
-             "黄昏暮色暖橙余晖色调，严禁深夜黑天。"
+             "黄昏暮色暖橙余晖色调，严禁与目标时段冲突的暗色天象。"
              + _get("near_desc"))
     elif period == "day":
         _set("time_of_day", "白天日景")
         _set("color_tone", "白天自然日光，明亮通透")
-        _set("wide_desc", "白天自然日光环境，严禁黑夜或黄昏。" + _get("wide_desc"))
-        _set("near_desc", "白天自然日光环境，严禁黑夜或黄昏。" + _get("near_desc"))
+        _set("wide_desc", "白天自然日光环境，严禁与目标时段冲突的非日景光象。" + _get("wide_desc"))
+        _set("near_desc", "白天自然日光环境，严禁与目标时段冲突的非日景光象。" + _get("near_desc"))
     return sc
 
 
