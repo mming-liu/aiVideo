@@ -1552,6 +1552,16 @@ def _size_clause(name: str, obj: dict, *, include_scale_tail: bool = True,
             )
         return size_desc
 
+    if include_scale_tail:
+        from shared.asset_physical_spec import (
+            format_scale_reference_hint,
+            project_asset_physical_spec,
+        )
+
+        spec = project_asset_physical_spec(_display_name, obj=obj)
+        ref_hint = format_scale_reference_hint(spec)
+        if ref_hint:
+            return f"{head}，{ref_hint}"
     return head
 
 
