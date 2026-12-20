@@ -157,6 +157,7 @@ _PROP_DEPENDENT_TERMS: dict[str, tuple[str, ...]] = {
         "灶口", "炭火暖光", "炉火暖光", "灯焰", "烛火", "烛光", "灯芯", "灯罩", "灯影",
         "灯盏", "灯油", "烛台", "灯座", "灯光", "灯火", "火把", "篝火", "火堆",
         "暖光映", "烛影", "火光映", "几盏",
+        "炉旁", "炉边", "炉上", "炉中", "灶旁", "灶边",
     ),
     "tableware": (
         "酒渍", "酒杯", "杯盘", "碗碟", "茶盏", "酒盏", "茶具", "酒具", "碗筷", "筷子",
@@ -680,23 +681,49 @@ def _pick_trailing_separator(puncts: list[str]) -> str:
 
 
 def _tokenize_clauses(raw: str) -> list[tuple[str, str]]:
-    tokens = _CLAUSE_TOKEN_RE.findall(raw)
+    """按顶层标点切分分句；仅对成对闭合的括号（...）/(...) 内部不拆断，未闭合括号按普通字符处理."""
+    punct_chars = "，、。；;！？!?,\n"
+    stack: list[int] = []
+    paired: set[int] = set()
+    for idx, ch in enumerate(raw):
+        if ch in _BRACKET_OPEN_CHARS:
+            stack.append(idx)
+        elif ch in _BRACKET_CLOSE_CHARS and stack:
+            paired.add(stack.pop())
+            paired.add(idx)
+
     pairs: list[tuple[str, str]] = []
-    idx = 0
-    while idx < len(tokens):
-        tok = tokens[idx]
-        if not tok.strip() or tok[0] in "，、。；;！？!?,\n":
-            idx += 1
-            continue
-        clause = str(tok).strip()
-        punct = ""
-        if idx + 1 < len(tokens) and tokens[idx + 1] and tokens[idx + 1][0] in "，、。；;！？!?,\n":
-            punct = tokens[idx + 1]
-            idx += 2
+    buf: list[str] = []
+    depth = 0
+    n = len(raw)
+    i = 0
+    while i < n:
+        ch = raw[i]
+        if i in paired and ch in _BRACKET_OPEN_CHARS:
+            depth += 1
+            buf.append(ch)
+            i += 1
+        elif i in paired and ch in _BRACKET_CLOSE_CHARS:
+            if depth > 0:
+                depth -= 1
+            buf.append(ch)
+            i += 1
+        elif depth == 0 and ch in punct_chars:
+            j = i
+            while j < n and raw[j] in punct_chars:
+                j += 1
+            clause = "".join(buf).strip()
+            buf = []
+            punct = raw[i:j]
+            if clause:
+                pairs.append((clause, punct))
+            i = j
         else:
-            idx += 1
-        if clause:
-            pairs.append((clause, punct))
+            buf.append(ch)
+            i += 1
+    tail = "".join(buf).strip()
+    if tail:
+        pairs.append((tail, ""))
     return pairs
 
 
