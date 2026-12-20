@@ -68,6 +68,43 @@ def current_semantic_identity(script: dict | None = None) -> dict:
             "audit_sources": digests}
 
 
+#: 仅当审计源码变动经核验为「纯无损序列化 / 离线诊断重构」（不改变任何语义审查规则、
+#: 输出 schema、定向审查项或字段覆盖范围）时，才在此登记 `(old_standard, new_standard)`。
+SEMANTIC_STANDARD_COMPAT_PAIRS: frozenset[tuple[str, str]] = frozenset({
+    # R5-C (da3fa97e): audit.py 无损紧凑 JSON 序列化 + audit_prompt_cost_breakdown 离线拆解
+    (
+        "9735ec644ae95d618c197e615503b9f332dea264b7d0f38e8e903e2450817ae1",
+        "7e14260101a9687dc9ba91e7349f5adf1ffe931c9535adce1b41d7c0a02b42c0",
+    ),
+})
+
+
+def semantic_standard_matches(recorded: str, expected: str) -> bool:
+    rec = str(recorded or "").strip()
+    exp = str(expected or "").strip()
+    if not rec or not exp:
+        return False
+    return rec == exp or (rec, exp) in SEMANTIC_STANDARD_COMPAT_PAIRS
+
+
+def semantic_standard_compatible(audit: dict, script: dict) -> bool:
+    """核验审计记录的 `semantic_standard` 与当前标准一致或属于已登记的无损迁移对."""
+    actual = str((audit or {}).get("semantic_standard") or "").strip()
+    expected = current_semantic_standard(script)
+    if not actual:
+        return False
+    if actual == expected:
+        return True
+    if (actual, expected) not in SEMANTIC_STANDARD_COMPAT_PAIRS:
+        return False
+    from step01_script_gen.audit import audit_prompt_version
+    from step01_script_gen.director_projection import is_director_projection
+    director = is_director_projection(script or {})
+    return str((audit or {}).get("audit_prompt_version") or "").strip() == str(
+        audit_prompt_version(director=director)
+    )
+
+
 def current_semantic_standard(script: dict) -> str:
     return semantic_hash(current_semantic_identity(script))
 
@@ -301,7 +338,7 @@ def verify_ledger(ledger: dict, script: dict, *, rule_fingerprint: str | None = 
     if semantic_identity is not None:
         if not ledger.get("semantic_hash"):
             problems.append("ledger has no semantic judging identity")
-        elif ledger.get("semantic_hash") != semantic_hash(semantic_identity):
+        elif not semantic_standard_matches(str(ledger.get("semantic_hash") or ""), semantic_hash(semantic_identity)):
             problems.append("semantic judging identity (prompt/criteria) changed since audit")
     if not ledger.get("context_hash"):
         problems.append("ledger has no chapter context identity")

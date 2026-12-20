@@ -646,8 +646,8 @@ def require_semantic_gate(quality_path: Path, audit_path: Path, script: dict,
     # independent receipts. Keep old audit provenance, don't restamp it.
     scoped_standard = str(audit.get("semantic_standard") or "").strip()
     if scoped_standard:
-        from shared.shot_ledger import current_semantic_standard
-        if scoped_standard != current_semantic_standard(script):
+        from shared.shot_ledger import semantic_standard_compatible
+        if not semantic_standard_compatible(audit, script):
             raise QualityGateError(f"{stage} semantic audit standard is stale")
     independent = (bool(scoped_standard)
                    and audit.get("audit_scope") == "final_after_deterministic_fixes"
