@@ -1102,15 +1102,19 @@ def build_compare_v2_prompt(reference_lines: list[str], *,
         "未见悬空不等于确认接触；特写的裁切豁免仅限确实在画外的下肢。",
         "13. unspecified_prop_visible：TARGET 是否出现本帧**未允许的盘/碗/碟/炉/酒菜等"
         "「容量举例物件」**（资产容量描述里提到不等于本帧允许入画；只有 frame spec 道具清单"
-        "或空间绑定允许的才合法）。`verdict=fail` 时给出 `evidence`（visible_object、"
-        "location_in_frame）与 `confidence`；`salient=true` 表示该物件在画面中明确且显著"
+        "或空间绑定允许的才合法）；若本帧允许的单一道具在画面中异常重复出现多个副本"
+        "（如同一件登记道具同时出现在两处），且多余副本清晰显著，同样按 unspecified_prop_visible 判 fail"
+        "并在 visible_object/reason 中标明重复数量与位置。`verdict=fail` 时给出 `evidence`"
+        "（visible_object、location_in_frame）与 `confidence`；`salient=true` 表示该物件在画面中明确且显著"
         "（前景/中景、占据视觉注意力），显著且证据充分才判严重；不显著 → `verdict=pass` 或"
         "在 reason 说明疑似即可。",
         "",
         "14. required_detail_missing：按本帧显式外观证据核对伤口、伤痕或剧情物件。"
         "预期位置清楚、明确缺失才 fail；半遮挡看不清为 needs_review；确定合法画外才 pass。",
         "15. held_prop_unsupported：点出本帧持物及接触位置。只有手与物之间清楚可见间隙且没有其他承托才 fail；"
-        "手遮挡、轮廓重叠无法判断则 needs_review；确定合法画外才 pass。",
+        "手遮挡、轮廓重叠无法判断则 needs_review；确定合法画外才 pass。"
+        "多人贴近或重叠时，判断 actor 必须顺着持物手掌、手腕与衣袖溯源到对应人物躯干，"
+        "不得仅凭道具靠近另一人物的头肩位置误判持有人；若衣袖/手臂被遮挡无法确认归属，判 needs_review。",
         "第14项对每条必备细节返回一条 checks，evidence.subject 写外观主体名称，expected_state 原样写该细节；"
         "第15项 evidence.subject 必须写登记的道具名"
         "（例如写道具‘竹杖’，而不是持杖者）；actor 写持有人，多个持物时在 checks 数组逐一给出 verdict/evidence/confidence。"
@@ -1579,7 +1583,22 @@ def _parse_visual_facts(field, item, facts, add_review, issues):
         evidence = parsed["evidence"]
         fact = _resolved_visual_fact(field, evidence, facts)
         if not fact:
-            add_review(field, "证据无法唯一绑定登记细节、人物状态或持物", parsed)
+            review_msg = "证据无法唯一绑定登记细节、人物状态或持物"
+            if field == "held_prop_unsupported":
+                subj = str(evidence.get("subject") or "").strip()
+                obs_actor = str(evidence.get("actor") or "").strip()
+                same_prop = [
+                    r for r in facts
+                    if subj and (subj == r["name"] or (r.get("id") and subj == r["id"]))
+                ]
+                if len(same_prop) == 1 and obs_actor and same_prop[0].get("holder"):
+                    exp_holder = same_prop[0]["holder"]
+                    if obs_actor != exp_holder:
+                        review_msg = (
+                            f"持有人归属与登记不一致（观察到 {obs_actor} 持 {subj}，"
+                            f"登记持有人为 {exp_holder}），待人工复核"
+                        )
+            add_review(field, review_msg, parsed)
             unbound = True
             continue
         key = _visual_fact_key(field, fact)
@@ -1869,7 +1888,10 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
                 severity="critical",
             ))
 
-    has_critical = any(issue.severity == "critical" for issue in issues)
+    from shared.image_qc_parts.qc_policy import (apply_issue_policy,
+                                                 has_hard_critical)
+    issues = apply_issue_policy(issues, mode="compare_v2")
+    has_critical = has_hard_critical(issues, mode="compare_v2")
     needs_review = bool(review_entries) and not has_critical
     if needs_review:
         # needs_review 不是 clean_pass：侧写 warning 留痕（不触发删帧/重抽），

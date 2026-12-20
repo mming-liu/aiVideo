@@ -62,6 +62,31 @@ HARD_GATE_CATEGORIES = frozenset({
     "unspecified_prop_visible",
 })
 
+#: Q2（2026-12-20）：compare_v2 证据门槛化事实专项（14~16 项），证据充分且 fail 时具备硬门拦截权。
+COMPARE_V2_EVIDENCE_FACT_CATEGORIES = frozenset({
+    "required_detail_missing",
+    "held_prop_unsupported",
+    "character_state_mismatch",
+})
+
+#: Q2（2026-12-20）：compare_v2 结构化 JSON 硬检项映射到 legacy 兼容类别的 4 项
+#: （identity_match / scale_and_space_match / action_and_props_match / anatomy_severe_defect）。
+#: 在 legacy L3 自由文本路径下这 4 项仍归 DIAGNOSTIC_CATEGORIES（由默认 mode="legacy" 降级为 warning），
+#: 在 compare_v2 结构化协议路径下由 mode="compare_v2" 纳入单一真源硬门表，避免两套并行硬门逻辑漂移。
+COMPARE_V2_STRUCTURED_CHECK_CATEGORIES = frozenset({
+    "subject_consistency",
+    "scene_consistency",
+    "action_mismatch",
+    "body_deformity",
+})
+
+#: Q2（2026-12-20）：compare_v2 路径硬门类别单一真源。
+COMPARE_V2_HARD_GATE_CATEGORIES = (
+    HARD_GATE_CATEGORIES
+    | COMPARE_V2_EVIDENCE_FACT_CATEGORIES
+    | COMPARE_V2_STRUCTURED_CHECK_CATEGORIES
+)
+
 #: 明确只作诊断（只记录、不删帧）的类别。
 DIAGNOSTIC_CATEGORIES = frozenset({
     "action_mismatch",
@@ -96,6 +121,14 @@ PENDING_REVIEW_STATUS = "qc_needs_review"
 PUBLISH_PASS_STATUSES = frozenset({"qc_passed"})
 
 
+def _hard_categories_for_mode(mode: str = "legacy") -> frozenset[str]:
+    """按 QC 协议模式返回允许保留 critical 的硬门类别集合."""
+    norm = str(mode or "legacy").strip().lower()
+    if norm == "compare_v2":
+        return COMPARE_V2_HARD_GATE_CATEGORIES
+    return HARD_GATE_CATEGORIES
+
+
 def publish_admits_status(status) -> bool:
     """发布门是否放行该 QC 状态（needs_review/未知状态一律拒绝）."""
     return str(status or "").strip() in PUBLISH_PASS_STATUSES
@@ -106,40 +139,40 @@ def is_pending_review_status(status) -> bool:
     return str(status or "").strip() == PENDING_REVIEW_STATUS
 
 
-def tier_of_category(category: str) -> str:
+def tier_of_category(category: str, *, mode: str = "legacy") -> str:
     """类别 → tier；未知类别按诊断层处理（保守：不给放行权）."""
     cat = str(category or "").strip()
-    return TIER_HARD if cat in HARD_GATE_CATEGORIES else TIER_DIAGNOSTIC
+    return TIER_HARD if cat in _hard_categories_for_mode(mode) else TIER_DIAGNOSTIC
 
 
-def tier_of_issue(issue) -> str:
+def tier_of_issue(issue, *, mode: str = "legacy") -> str:
     """QcIssue → tier（按 category；severity 不参与 tier 判定）."""
-    return tier_of_category(getattr(issue, "category", ""))
+    return tier_of_category(getattr(issue, "category", ""), mode=mode)
 
 
-def is_hard_critical(issue) -> bool:
+def is_hard_critical(issue, *, mode: str = "legacy") -> bool:
     """该 issue 是否具备删帧/拒收权（hard tier 且 critical）."""
-    return (tier_of_issue(issue) == TIER_HARD
+    return (tier_of_issue(issue, mode=mode) == TIER_HARD
             and str(getattr(issue, "severity", "") or "").lower() == "critical")
 
 
-def has_hard_critical(issues) -> bool:
-    return any(is_hard_critical(i) for i in issues or ())
+def has_hard_critical(issues, *, mode: str = "legacy") -> bool:
+    return any(is_hard_critical(i, mode=mode) for i in issues or ())
 
 
-def apply_issue_policy(issues):
+def apply_issue_policy(issues, *, mode: str = "legacy"):
     """按 tier 收口 severity；返回**新列表**（不就地改上游对象）.
 
-    诊断层 issue 若带 ``critical`` ⇒ 降为 ``warning``，并附
-    ``downgraded_from="critical"`` 供审计（当前生产链不应触发；本约束用于
-    防止未来在诊断规则里重新写 critical 一票否决）。
+    诊断层或未登记类别的 issue 若带 ``critical`` ⇒ 降为 ``warning``，并附
+    ``downgraded_from="critical"`` 供审计（防止未来在诊断规则或非白名单类别里
+    绕过单一真源直接一票否决）。
     """
     out = []
     for issue in issues or ():
         if str(getattr(issue, "severity", "") or "").lower() != "critical":
             out.append(issue)
             continue
-        if tier_of_issue(issue) == TIER_HARD:
+        if tier_of_issue(issue, mode=mode) == TIER_HARD:
             out.append(issue)
             continue
         out.append(_downgrade(issue))
@@ -163,7 +196,7 @@ def _downgrade(issue):
         return downgraded
 
 
-def critical_rights(issues) -> dict:
+def critical_rights(issues, *, mode: str = "legacy") -> dict:
     """诊断快照：按类别统计「保留 critical / 被降级」数量（报告/测试用）."""
     kept: dict[str, int] = {}
     downgraded: dict[str, int] = {}
@@ -171,7 +204,7 @@ def critical_rights(issues) -> dict:
         cat = str(getattr(issue, "category", "") or "")
         downgraded_from = getattr(issue, "downgraded_from", "")
         if str(getattr(issue, "severity", "") or "").lower() == "critical" \
-                and tier_of_category(cat) == TIER_HARD:
+                and tier_of_category(cat, mode=mode) == TIER_HARD:
             kept[cat] = kept.get(cat, 0) + 1
         elif downgraded_from:
             downgraded[cat] = downgraded.get(cat, 0) + 1

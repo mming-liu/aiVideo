@@ -107,6 +107,12 @@ def hard_gate_categories() -> frozenset:
     return HARD_GATE_CATEGORIES
 
 
+def compare_v2_hard_gate_categories() -> frozenset:
+    """compare_v2 硬门类别集合（与 qc_policy 同源的只读视图）."""
+    from shared.image_qc_parts.qc_policy import COMPARE_V2_HARD_GATE_CATEGORIES
+    return COMPARE_V2_HARD_GATE_CATEGORIES
+
+
 def pending_review_status() -> str:
     """待复核状态名（与 qc_policy 同源的只读视图）."""
     from shared.image_qc_parts.qc_policy import PENDING_REVIEW_STATUS
@@ -132,6 +138,7 @@ __all__ = [
     "SEVERE_PHYSICAL_PATTERNS",
     "TIER_HARD",
     "check_expected_persons",
+    "compare_v2_hard_gate_categories",
     "empty_scene_hard_enabled",
     "hard_gate_categories",
     "pending_review_status",
