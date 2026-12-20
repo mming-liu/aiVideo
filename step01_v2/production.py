@@ -1,0 +1,438 @@
+"""Opt-in Step01 V2 production integration layer (V2-P2 / V2-P3 / V2-P4).
+
+Does not alter V1 default production entry points. Reuses:
+- Existing novel reader & lightweight planner (`step01_script_gen`);
+- Frozen plan & `authoring_voice_index()` (`step01_v2.authoring`);
+- Existing OpenCode Go text channel (`_text_gen.create_service`);
+- Existing unified commit gate `_commit_step01_outputs()` (`step01_script_gen.orchestrator.commit`);
+- Native V2 handoff (`build_bound_handoff` / `verify_next_initial`) and V1->V2 adapter
+  (`build_v1_bound_handoff` / `verify_next_initial_from_v1`).
+"""
+from __future__ import annotations
+
+import json
+import re
+from copy import deepcopy
+from pathlib import Path
+from typing import Callable
+
+from shared.plan_cache import FILENAME as PLAN_CACHE_FILENAME, load_plan_cache, plan_digest
+
+from .authoring import (
+    AUTHOR_PROMPT,
+    BATCH_REPAIR_PROMPT,
+    REPAIR_PROMPT,
+    SPLIT_EVENT_PROMPT,
+    authoring_voice_index,
+)
+from .compiler import DIRECTOR_SCHEMA, SpatialIrError
+from .handoff import (
+    build_bound_handoff,
+    build_v1_bound_handoff,
+    verify_next_initial,
+    verify_next_initial_from_v1,
+)
+from .repair import AUDIT_REPAIR_PROMPT, DirectorRepair
+
+DIRECTOR_IR_FILENAME = "director_ir.json"
+DIRECTOR_HANDOFF_FILENAME = "director_handoff.json"
+
+
+def _strip_json_fences(raw: str) -> str:
+    text = str(raw or "").strip()
+    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.IGNORECASE)
+    text = re.sub(r"\s*```\s*$", "", text)
+    return text.strip()
+
+
+def _parse_json_object(raw: str, *, context: str) -> dict:
+    cleaned = _strip_json_fences(raw)
+    try:
+        parsed = json.loads(cleaned)
+    except json.JSONDecodeError:
+        start, end = cleaned.find("{"), cleaned.rfind("}")
+        if start == -1 or end == -1 or end <= start:
+            raise ValueError(f"{context}: model response is not valid JSON") from None
+        try:
+            parsed = json.loads(cleaned[start : end + 1])
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"{context}: failed to parse JSON object: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{context}: expected top-level JSON object")
+    return parsed
+
+
+def load_chapter_novel(novel_path: str | Path | None = None, chapter: int = 1) -> str:
+    """Read chapter novel text via the existing Step01 novel reader."""
+    from step01_script_gen.orchestrator.generation import read_chapter
+
+    return read_chapter(path=str(novel_path) if novel_path is not None else None, chapter=chapter)
+
+
+def prepare_frozen_plan(
+    novel_text: str,
+    *,
+    plan: dict | None = None,
+    prior_handoff: dict | None = None,
+    model: str | None = None,
+    cache_path: str | Path | None = None,
+    service=None,
+    known_characters=None,
+    character_address_forms=None,
+) -> dict:
+    """Bind a frozen plan (existing or freshly planned) and its deterministic voice index."""
+    if plan is None:
+        from step01_script_gen.lightweight_plan import generate_lightweight_outline_result
+
+        result = generate_lightweight_outline_result(
+            novel_text,
+            model=model,
+            cache_path=str(cache_path) if cache_path is not None else None,
+            service=service,
+            prior_handoff=prior_handoff,
+            known_characters=known_characters,
+            character_address_forms=character_address_forms,
+        )
+        if not isinstance(result, dict) or not result.get("executable") or not isinstance(result.get("outline"), dict):
+            detail = (result or {}).get("detail") or (result or {}).get("reason") or "planner failed"
+            raise ValueError(f"Frozen plan unavailable: {detail}")
+        frozen_plan = deepcopy(result["outline"])
+    else:
+        if not isinstance(plan, dict) or not plan:
+            raise ValueError("Supplied frozen plan must be a non-empty dict")
+        frozen_plan = deepcopy(plan)
+
+    digest = plan_digest(frozen_plan)
+    voice_index = authoring_voice_index(frozen_plan)
+    return {
+        "plan": frozen_plan,
+        "plan_sha256": digest,
+        "voice_index": voice_index,
+        "beats": list(frozen_plan.get("shot_beats") or []),
+        "required_facts": list(frozen_plan.get("required_facts") or []),
+    }
+
+
+def load_prior_handoff_context(
+    prior_dir: str | Path,
+    *,
+    prior_ir_path: str | Path | None = None,
+    prior_plan_path: str | Path | None = None,
+) -> dict:
+    """Load a verified prior-chapter handoff, auto-routing V1 vs native V2 commits."""
+    directory = Path(prior_dir)
+    script_path = directory / "script_result.json"
+    if not script_path.is_file():
+        raise SpatialIrError("HANDOFF_COMMIT_UNVERIFIED", "handoff", f"Missing {script_path}")
+    accepted = json.loads(script_path.read_text(encoding="utf-8"))
+    if not isinstance(accepted, dict):
+        raise SpatialIrError("HANDOFF_COMMIT_UNVERIFIED", "handoff", "Invalid prior script_result.json")
+
+    if accepted.get("step01_v2_source_sha256"):
+        ir_file = Path(prior_ir_path) if prior_ir_path is not None else directory / DIRECTOR_IR_FILENAME
+        if not ir_file.is_file():
+            raise SpatialIrError(
+                "HANDOFF_COMMIT_UNVERIFIED",
+                "handoff",
+                f"Prior V2 chapter is missing persisted director IR: {ir_file}",
+            )
+        prior_source = json.loads(ir_file.read_text(encoding="utf-8"))
+        if prior_plan_path is not None:
+            prior_plan = json.loads(Path(prior_plan_path).read_text(encoding="utf-8"))
+        else:
+            manifest = json.loads((directory / "step01_commit.json").read_text(encoding="utf-8"))
+            prior_plan = load_plan_cache(
+                directory / PLAN_CACHE_FILENAME,
+                scope={"book_name": accepted.get("book_name"), "chapter": accepted.get("chapter_index")},
+                script_revision=str(manifest.get("script_revision") or ""),
+            )
+        handoff = build_bound_handoff(prior_source, prior_plan, directory)
+        return {
+            "mode": "v2",
+            "handoff": handoff,
+            "prior_dir": directory,
+            "prior_source": prior_source,
+            "prior_plan": prior_plan,
+            "prior_handoff_revision": handoff["source_binding"]["script_revision"],
+        }
+
+    handoff = build_v1_bound_handoff(directory)
+    return {
+        "mode": "v1",
+        "handoff": handoff,
+        "prior_dir": directory,
+        "prior_source": None,
+        "prior_plan": None,
+        "prior_handoff_revision": handoff["source_binding"]["script_revision"],
+    }
+
+
+def build_author_user_prompt(
+    *,
+    identity: dict,
+    novel_text: str,
+    plan_bundle: dict,
+    prior_handoff: dict | None = None,
+) -> str:
+    """Assemble the deterministic authoring input packet for the director IR author."""
+    payload: dict = {
+        "schema": DIRECTOR_SCHEMA,
+        "identity": identity,
+        "plan_sha256": plan_bundle["plan_sha256"],
+        "beats": plan_bundle["beats"],
+        "required_facts": plan_bundle["required_facts"],
+        "voice_index": plan_bundle["voice_index"],
+    }
+    if prior_handoff is not None:
+        payload["prior_handoff"] = prior_handoff
+    return (
+        "# 冻结输入契约（只读，必须严格绑定）\n"
+        + json.dumps(payload, ensure_ascii=False, indent=2)
+        + "\n\n# 本章小说原文\n"
+        + str(novel_text or "").strip()
+    )
+
+
+class OpenCodeTextAdapter:
+    """Text-only LLM adapter backed by the existing `_text_gen` OpenCode Go channel."""
+
+    def __init__(
+        self,
+        *,
+        model: str | None = None,
+        temperature: float = 0.2,
+        timeout_sec: int | None = None,
+        service=None,
+    ):
+        self.model = model
+        self.temperature = temperature
+        self.timeout_sec = timeout_sec
+        self._service = service
+
+    def _get_service(self):
+        if self._service is not None:
+            return self._service
+        from _text_gen import create_service
+
+        self._service = create_service()
+        return self._service
+
+    def _call_json(self, *, system_prompt: str, user_prompt: str, phase: str) -> dict:
+        from _text_gen import TextGenerationRequest
+        from shared.call_ledger import call_phase
+
+        req = TextGenerationRequest(
+            system_prompt=system_prompt,
+            user_prompt=user_prompt,
+            temperature=self.temperature,
+            model=self.model,
+            timeout_sec=self.timeout_sec,
+        )
+        service = self._get_service()
+        with call_phase(phase):
+            result = service.generate(req)
+        if not getattr(result, "success", False):
+            raise RuntimeError(f"{phase} text call failed: {getattr(result, 'error', 'unknown error')}")
+        return _parse_json_object(getattr(result, "text", ""), context=phase)
+
+    def author_ir(
+        self,
+        *,
+        identity: dict,
+        novel_text: str,
+        plan_bundle: dict,
+        prior_handoff: dict | None = None,
+        retry_feedback: str = "",
+    ) -> dict:
+        user_prompt = build_author_user_prompt(
+            identity=identity,
+            novel_text=novel_text,
+            plan_bundle=plan_bundle,
+            prior_handoff=prior_handoff,
+        )
+        if retry_feedback:
+            user_prompt += "\n\n# 上轮编译/交接校验反馈（必须修正）\n" + retry_feedback
+        ir = self._call_json(system_prompt=AUTHOR_PROMPT, user_prompt=user_prompt, phase="step01_v2_author")
+        ir["schema"] = DIRECTOR_SCHEMA
+        ir["identity"] = deepcopy(identity)
+        ir["plan_sha256"] = plan_bundle["plan_sha256"]
+        return ir
+
+    def request_compile_patch(self, packet: dict) -> dict:
+        if "diagnostics" in packet:
+            sys_prompt = BATCH_REPAIR_PROMPT
+        elif "earlier_event" in packet:
+            sys_prompt = SPLIT_EVENT_PROMPT
+        else:
+            sys_prompt = REPAIR_PROMPT
+        return self._call_json(
+            system_prompt=sys_prompt,
+            user_prompt=json.dumps(packet, ensure_ascii=False, indent=2),
+            phase="step01_v2_compile_repair",
+        )
+
+    def request_audit_patch(self, packet: dict) -> dict:
+        return self._call_json(
+            system_prompt=AUDIT_REPAIR_PROMPT,
+            user_prompt=json.dumps(packet, ensure_ascii=False, indent=2),
+            phase="step01_v2_audit_repair",
+        )
+
+
+def _persist_json_atomic(path: Path, payload: dict) -> None:
+    from shared.json_io import atomic_dump_json
+
+    atomic_dump_json(path, payload, ensure_ascii=False, indent=2)
+
+
+def run_v2_chapter_pipeline(
+    *,
+    identity: dict,
+    novel_text: str,
+    chapter_dir: str | Path,
+    plan: dict | None = None,
+    prior_dir: str | Path | None = None,
+    prior_ir_path: str | Path | None = None,
+    prior_plan_path: str | Path | None = None,
+    allow_time_jump: bool = False,
+    author_fn: Callable[..., dict] | None = None,
+    compile_patch_fn: Callable[[dict], dict] | None = None,
+    audit_patch_fn: Callable[[dict], dict] | None = None,
+    commit_fn: Callable[..., tuple] | None = None,
+    model: str | None = None,
+    audit_model: str | None = None,
+    compile_limit: int = 2,
+    audit_limit: int = 2,
+    author_retries: int = 1,
+    verify_next_handoff: bool = True,
+) -> dict:
+    """Execute the full opt-in Step01 V2 chapter pipeline (V2-P2 -> V2-P3 -> V2-P4).
+
+    Uses the existing `_commit_step01_outputs()` transaction gate and persists
+    the verified repaired director IR alongside the committed outputs so the
+    next chapter can consume native V2 handoff directly.
+    """
+    target_dir = Path(chapter_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+
+    prior_ctx = None
+    prior_handoff_revision = ""
+    if prior_dir is not None:
+        prior_ctx = load_prior_handoff_context(
+            prior_dir, prior_ir_path=prior_ir_path, prior_plan_path=prior_plan_path,
+        )
+        prior_handoff_revision = prior_ctx["prior_handoff_revision"]
+
+    plan_bundle = prepare_frozen_plan(
+        novel_text,
+        plan=plan,
+        prior_handoff=prior_ctx["handoff"] if prior_ctx is not None else None,
+        model=model,
+    )
+    frozen_plan = plan_bundle["plan"]
+
+    adapter = None
+    if author_fn is None or compile_patch_fn is None or audit_patch_fn is None:
+        adapter = OpenCodeTextAdapter(model=model)
+    author_cb = author_fn or adapter.author_ir
+    compile_patch_cb = compile_patch_fn or adapter.request_compile_patch
+    audit_patch_cb = audit_patch_fn or adapter.request_audit_patch
+
+    if commit_fn is None:
+        from step01_script_gen import main as step01_main
+
+        commit_cb = step01_main._commit_step01_outputs
+    else:
+        commit_cb = commit_fn
+
+    last_error: Exception | None = None
+    repair: DirectorRepair | None = None
+    candidate: dict | None = None
+    feedback = ""
+    for _attempt in range(max(0, int(author_retries)) + 1):
+        ir = author_cb(
+            identity=deepcopy(identity),
+            novel_text=novel_text,
+            plan_bundle=plan_bundle,
+            prior_handoff=prior_ctx["handoff"] if prior_ctx is not None else None,
+            retry_feedback=feedback,
+        )
+        ir["schema"] = DIRECTOR_SCHEMA
+        ir["identity"] = deepcopy(identity)
+        ir["plan_sha256"] = plan_bundle["plan_sha256"]
+        try:
+            trial_repair = DirectorRepair(
+                ir,
+                frozen_plan,
+                request_compile_patch=compile_patch_cb,
+                request_audit_patch=audit_patch_cb,
+                compile_limit=compile_limit,
+                audit_limit=audit_limit,
+            )
+            trial_candidate = trial_repair.compile_initial()
+            compiled_ir = trial_repair.source_for(trial_candidate)
+            if prior_ctx is not None:
+                if prior_ctx["mode"] == "v2":
+                    verify_next_initial(
+                        compiled_ir,
+                        prior_ctx["handoff"],
+                        prior_source=prior_ctx["prior_source"],
+                        prior_plan=prior_ctx["prior_plan"],
+                        prior_dir=prior_ctx["prior_dir"],
+                    )
+                else:
+                    verify_next_initial_from_v1(
+                        compiled_ir,
+                        prior_ctx["handoff"],
+                        prior_dir=prior_ctx["prior_dir"],
+                        allow_time_jump=allow_time_jump,
+                    )
+            repair = trial_repair
+            candidate = trial_candidate
+            last_error = None
+            break
+        except (SpatialIrError, ValueError) as exc:
+            last_error = exc
+            feedback = f"{getattr(exc, 'code', type(exc).__name__)} @ {getattr(exc, 'path', '$')}: {exc}"
+
+    if last_error is not None or repair is None or candidate is None:
+        raise last_error if last_error is not None else RuntimeError("Director IR authoring failed")
+
+    saved, summary = commit_cb(
+        candidate,
+        novel_text,
+        plan=frozen_plan,
+        bind_identity=True,
+        prior_handoff_revision=prior_handoff_revision,
+        director_repair=repair,
+        audit_model=audit_model,
+    )
+
+    result = {
+        "status": summary.get("status", "BLOCK"),
+        "revision": summary.get("revision", ""),
+        "prior_handoff_mode": prior_ctx["mode"] if prior_ctx is not None else "none",
+        "prior_handoff_revision": prior_handoff_revision,
+        "plan_sha256": plan_bundle["plan_sha256"],
+        "ir_sha256": "",
+        "ir_path": "",
+        "next_handoff_ready": False,
+        "next_handoff_path": "",
+        "summary": summary,
+    }
+
+    if summary.get("status") == "COMMITTED":
+        final_ir = repair.source_for(saved)
+        ir_sha = plan_digest(final_ir)
+        ir_path = target_dir / DIRECTOR_IR_FILENAME
+        _persist_json_atomic(ir_path, final_ir)
+        result["ir_sha256"] = ir_sha
+        result["ir_path"] = str(ir_path)
+        if verify_next_handoff:
+            next_handoff = build_bound_handoff(final_ir, frozen_plan, target_dir)
+            next_handoff_path = target_dir / DIRECTOR_HANDOFF_FILENAME
+            _persist_json_atomic(next_handoff_path, next_handoff)
+            result["next_handoff_ready"] = True
+            result["next_handoff_path"] = str(next_handoff_path)
+
+    return result

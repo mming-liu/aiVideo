@@ -537,7 +537,142 @@ def _replay(source, *, chapter=False) -> Replay:
     unused = flashbacks.keys() - used_flashbacks
     if unused:
         raise SpatialIrError("UNUSED_TIMELINE", "flashbacks", f"Unused flashback lanes: {sorted(unused)}")
+    _validate_functional_scale(assets, spaces, regions, shots)
     return Replay(names, labels, spaces, assets, tuple(shots))
+
+
+_VEHICLE_CATEGORY_TOKENS = ("vehicle", "载具", "船", "舟", "车", "轿", "筏", "辇", "舫", "艇")
+_LYING_FURNITURE_TOKENS = ("bed", "couch", "sofa", "cot", "床", "榻", "炕", "卧榻", "罗汉床", "长榻", "睡床", "沙发")
+_SEAT_FURNITURE_TOKENS = ("bench", "sofa", "settee", "长凳", "长椅", "沙发", "条凳")
+_WORK_SURFACE_TOKENS = ("table", "desk", "counter", "workbench", "tabletop", "桌", "案", "柜台", "台面", "操作台", "案几")
+_SMALL_HANDHELD_CATEGORIES = {"prop", "handheld", "small_prop", "item", "tool", "道具", "手持", "器物", "小件"}
+
+
+def _matches_any(text: str, tokens: tuple[str, ...]) -> bool:
+    lowered = text.lower()
+    return any(tok in lowered for tok in tokens)
+
+
+def _validate_functional_scale(assets: dict, spaces: dict, regions: dict, shots: list[Shot]) -> None:
+    """Enforce cross-category physical functional scale against replayed occupancy.
+
+    Covers:
+    1. Multi-person vehicles and partitioned carrying spaces;
+    2. Large furniture supporting lying or multi-person sitting;
+    3. Work surfaces/tables holding multiple objects simultaneously;
+    4. Small handheld props are explicitly exempted from large-carrier rules.
+    """
+    if not assets:
+        return
+
+    asset_spaces: dict[str, list[str]] = {aid: [] for aid in assets}
+    for sid, sp in spaces.items():
+        bound = sp.get("scene_object")
+        if bound in asset_spaces:
+            asset_spaces[bound].append(sid)
+
+    peak_actors_by_space: dict[str, int] = {sid: 0 for sid in spaces}
+    peak_props_by_space: dict[str, int] = {sid: 0 for sid in spaces}
+    for shot in shots:
+        for frame in shot.frames:
+            actor_counts: dict[str, int] = {}
+            for loc in frame.actors.values():
+                if loc is not None:
+                    actor_counts[loc.space_id] = actor_counts.get(loc.space_id, 0) + 1
+            for sid, cnt in actor_counts.items():
+                if cnt > peak_actors_by_space.get(sid, 0):
+                    peak_actors_by_space[sid] = cnt
+
+            prop_counts: dict[str, int] = {}
+            for prop in frame.props.values():
+                if prop.state == "placed" and prop.location is not None:
+                    sid = prop.location.space_id
+                    prop_counts[sid] = prop_counts.get(sid, 0) + 1
+            for sid, cnt in prop_counts.items():
+                if cnt > peak_props_by_space.get(sid, 0):
+                    peak_props_by_space[sid] = cnt
+
+    for i, (aid, item) in enumerate(assets.items()):
+        path = f"scene_objects[{i}]"
+        length_m = float(item["length_m"])
+        width_m = float(item["width_m"])
+        major, minor = max(length_m, width_m), min(length_m, width_m)
+        category = str(item.get("category") or "").strip()
+        subtype = str(item.get("subtype") or "").strip()
+        name = str(item.get("name") or "").strip()
+        descriptor = f"{category} {subtype} {name}"
+        bound_sids = asset_spaces.get(aid, [])
+        is_vehicle_space = any(spaces[sid]["kind"] == "vehicle" for sid in bound_sids)
+
+        # Small handheld props are never subjected to large-carrier/furniture rules
+        # unless explicitly bound as a vehicle space.
+        if category.lower() in _SMALL_HANDHELD_CATEGORIES and not is_vehicle_space:
+            continue
+
+        max_regions = max((len(regions[sid]) for sid in bound_sids), default=0)
+        peak_actors = max((peak_actors_by_space.get(sid, 0) for sid in bound_sids), default=0)
+        peak_props = max((peak_props_by_space.get(sid, 0) for sid in bound_sids), default=0)
+
+        # 1. Multi-person vehicles and partitioned carrying spaces
+        if is_vehicle_space or _matches_any(category, _VEHICLE_CATEGORY_TOKENS):
+            if max_regions >= 3 and (major < 4.0 or minor < 1.8):
+                raise SpatialIrError(
+                    "INVALID_FUNCTIONAL_SCALE",
+                    path,
+                    f"Partitioned vehicle '{name}' ({max_regions} regions) requires at least 4.0m x 1.8m, "
+                    f"got {length_m}m x {width_m}m",
+                )
+            if max_regions >= 2 and (major < 2.5 or minor < 1.4):
+                raise SpatialIrError(
+                    "INVALID_FUNCTIONAL_SCALE",
+                    path,
+                    f"Partitioned vehicle '{name}' ({max_regions} regions) requires at least 2.5m x 1.4m, "
+                    f"got {length_m}m x {width_m}m",
+                )
+            if peak_actors >= 2:
+                min_len = round(2.0 + 0.6 * (peak_actors - 1), 2)
+                if major < min_len or minor < 1.4:
+                    raise SpatialIrError(
+                        "INVALID_FUNCTIONAL_SCALE",
+                        path,
+                        f"Multi-person vehicle '{name}' ({peak_actors} simultaneous actors) requires at least "
+                        f"{min_len}m x 1.4m, got {length_m}m x {width_m}m",
+                    )
+            continue
+
+        # 2. Large furniture supporting lying or multi-person sitting
+        if _matches_any(descriptor, _LYING_FURNITURE_TOKENS):
+            if major < 1.7 or minor < 0.7:
+                raise SpatialIrError(
+                    "INVALID_FUNCTIONAL_SCALE",
+                    path,
+                    f"Lying furniture '{name}' requires at least 1.7m x 0.7m, got {length_m}m x {width_m}m",
+                )
+            continue
+        if _matches_any(descriptor, _SEAT_FURNITURE_TOKENS) and (peak_actors >= 2 or max_regions >= 2):
+            if major < 1.1 or minor < 0.35:
+                raise SpatialIrError(
+                    "INVALID_FUNCTIONAL_SCALE",
+                    path,
+                    f"Multi-seat furniture '{name}' requires at least 1.1m x 0.35m, got {length_m}m x {width_m}m",
+                )
+            continue
+
+        # 3. Work surfaces / tables holding multiple objects
+        if _matches_any(descriptor, _WORK_SURFACE_TOKENS):
+            if major < 0.6 or minor < 0.4:
+                raise SpatialIrError(
+                    "INVALID_FUNCTIONAL_SCALE",
+                    path,
+                    f"Work surface '{name}' requires at least 0.6m x 0.4m, got {length_m}m x {width_m}m",
+                )
+            if peak_props >= 3 and (length_m * width_m) < 0.45:
+                raise SpatialIrError(
+                    "INVALID_FUNCTIONAL_SCALE",
+                    path,
+                    f"Work surface '{name}' holding {peak_props} simultaneous objects requires area >= 0.45m^2, "
+                    f"got {length_m * width_m:.2f}m^2",
+                )
 
 
 def replay_slice(source: dict) -> Replay:

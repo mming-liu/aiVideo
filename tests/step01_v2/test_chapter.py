@@ -768,7 +768,8 @@ def audit_stub(novel, plan, script, **kw):
     return audit.AuditResult("ok", [], "")
 
 def response(packet):
-    assert packet["allowed_updates"] == ["shots[0].visual.prompt"], packet
+    assert "shots[0].visual.prompt" in packet["allowed_updates"], packet
+    assert all(p.startswith("shots[0].") for p in packet["allowed_updates"]), packet
     return {"operations": [{"path": "shots[0].visual.prompt",
                             "value": "[中景] 前厅的值班员面对柜台，窗边能看到门框。"}]}
 
