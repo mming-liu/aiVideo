@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import json
-import os
 
 import pytest
 
@@ -199,10 +198,16 @@ def test_apply_refreshed_gate_is_transactional_and_creates_previous_zip(tmp_path
     assert (ch / "step01_quality.json").read_text(encoding="utf-8") == old_quality
     assert not step01_previous_zip_for(ch).exists()
 
-    # 合法刷新：提交后生成 snapshots/step01_previous.zip
+    # 合法刷新：提交后生成 snapshots/step01_previous.zip（含 chapter_handoff_state.json）
+    if not (ch / pc.HANDOFF_FILENAME).exists():
+        (ch / pc.HANDOFF_FILENAME).write_text(
+            json.dumps({"schema": "step01.chapter_handoff/2", "chapter_index": 1}),
+            encoding="utf-8",
+        )
     good_files = {name: (ch / name).read_text(encoding="utf-8") for name in pc.REFRESH_ARTIFACTS}
     written = pc.apply_refreshed_gate(loaded, good_files, script_payload=script)
     assert "script_result.json" in written
+    assert pc.HANDOFF_FILENAME in written
     manifest = verify_previous_backup(step01_previous_zip_for(ch))
     assert manifest["previous_revision"] == receipt["script_revision"]
 
@@ -233,6 +238,38 @@ def test_verify_is_readonly_and_rejects_snapshots_or_stale_adoption_on_disk(tmp_
     bad = dict(receipt, formal_chapter=str(ch / "snapshots" / "step01_previous.zip"))
     with pytest.raises(pc.ContextError):
         pc.verify(bad)
+
+
+def test_handoff_refresh_rollback_and_prior_inheritance(tmp_path):
+    part = tmp_path / "output" / "novel" / "part_01_book"
+    ch1 = part / "chapter_001"
+    ch2 = part / "chapter_002"
+    ch1.mkdir(parents=True)
+    ch2.mkdir(parents=True)
+
+    prior_hf = {
+        "schema": "step01.chapter_handoff/2",
+        "chapter_index": 1,
+        "script_revision": "rev1",
+        "rule_source_fingerprint": "fp1",
+        "characters": {
+            "甲": {"alive": False, "first_dead_chapter": 1, "last_seen_chapter": 1, "held_props": []}
+        },
+        "lost_props": ["旧玉佩"],
+        "scene_tail": {"scene": "院中", "location": "石阶"},
+        "persistent_states": {"deaths": {"甲": {"chapter": 1, "evidence": "甲倒地身亡"}}},
+        "death_evidence": {"甲": {"chapter": 1, "evidence": "甲倒地身亡"}},
+    }
+    (ch1 / pc.HANDOFF_FILENAME).write_text(json.dumps(prior_hf, ensure_ascii=False), encoding="utf-8")
+    s2 = {"shots": [{"index": 1, "scene": "客栈", "location": "大堂", "prompt": "乙独坐",
+                     "ff_desc": "乙独坐", "lf_desc": "乙起身", "motion_desc": "乙站起", "duration_sec": 5.0}],
+          "characters": [{"identifier": "乙"}], "total_duration": 5.0}
+    handoff2 = pc._build_chapter_handoff_obj(
+        ch2, s2, chapter_index=2, revision="rev2", rule_fingerprint="fp2"
+    )
+    assert handoff2["characters"]["甲"]["alive"] is False
+    assert "甲" in (handoff2.get("death_evidence") or {})
+    assert "旧玉佩" in (handoff2.get("lost_props") or [])
 
 
 def test_build_refreshed_gate_preserves_plan_cache_required(tmp_path, clean_env, monkeypatch):

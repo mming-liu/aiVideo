@@ -391,8 +391,10 @@ def load_record(path) -> "dict | None":
 # 5) 门禁离线重签（S10R：零模型调用）
 # ---------------------------------------------------------------------------
 REFRESH_SCHEMA = "step01.gate_refresh/1"
+HANDOFF_FILENAME = "chapter_handoff_state.json"
 REFRESH_ARTIFACTS = ("step01_quality.json", "step01_audit.json",
-                     "step01_commit.json", "step01_adoption.json")
+                     "step01_commit.json", "step01_adoption.json",
+                     HANDOFF_FILENAME)
 
 
 def _staging_root() -> Path:
@@ -658,6 +660,13 @@ def build_refreshed_gate(receipt: dict, *, novel_file: "str | None" = None) -> d
     }
     atomic_dump_json(staging / "step01_adoption.json", adoption, ensure_ascii=False, indent=2)
 
+    chapter_index = int((receipt.get("scope") or {}).get("chapter") or 0) or 1
+    handoff_obj = _build_chapter_handoff_obj(
+        ch, script, chapter_index=chapter_index,
+        revision=revision, rule_fingerprint=previous_fp,
+    )
+    atomic_dump_json(staging / HANDOFF_FILENAME, handoff_obj, ensure_ascii=False, indent=2)
+
     return {name: (staging / name).read_text(encoding="utf-8")
             for name in REFRESH_ARTIFACTS}
 
@@ -777,6 +786,13 @@ def build_shot_patch_gate(receipt: dict, new_script: dict, *, patch_meta: dict,
     adoption["script_revision"] = revision
     adoption["shot_patch"] = dict(patch_meta)
     atomic_dump_json(staging / "step01_adoption.json", adoption, ensure_ascii=False, indent=2)
+
+    chapter_index = int((receipt.get("scope") or {}).get("chapter") or 0) or 1
+    handoff_obj = _build_chapter_handoff_obj(
+        ch, new_script, chapter_index=chapter_index,
+        revision=revision, rule_fingerprint=str(quality.get("rule_source_fingerprint") or ""),
+    )
+    atomic_dump_json(staging / HANDOFF_FILENAME, handoff_obj, ensure_ascii=False, indent=2)
 
     files = {name: (staging / name).read_text(encoding="utf-8")
              for name in REFRESH_ARTIFACTS}
@@ -1103,7 +1119,7 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
     }
     atomic_dump_json(staging / "step01_adoption.json", adoption, ensure_ascii=False, indent=2)
     files = {name: (staging / name).read_text(encoding="utf-8")
-             for name in REFRESH_ARTIFACTS + (HANDOFF_FILENAME,)}
+             for name in REFRESH_ARTIFACTS}
     from shared.publish_txn import PublishError, PublishTransaction
     txn = PublishTransaction(ch, expected_old=str(receipt.get("script_revision") or "") or None,
                              label=ADOPT_SCHEMA)
@@ -1114,7 +1130,7 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
             if _sha256_file(txn.backup_dir / name) != _sha256_file(ch / name):
                 raise ContextError("ledger_adopt_backup_mismatch", "事务备份与原件不符：%s" % name)
         atomic_dump_json(ch / "script_result.json", script, ensure_ascii=False, indent=2)
-        for name in REFRESH_ARTIFACTS + (HANDOFF_FILENAME,):
+        for name in REFRESH_ARTIFACTS:
             (ch / name).write_text(files[name], encoding="utf-8")
         # 回读 1：正式产物摘要与采纳凭据一致
         published = json.loads((ch / "step01_adoption.json").read_text(encoding="utf-8"))
@@ -1140,28 +1156,58 @@ def adopt_ledger_candidate(receipt: dict, candidate_dir, *, novel_file=None,
     txn.commit()
     return {"schema": ADOPT_SCHEMA, "ok": True, "formal_chapter": str(ch), "handoff": handoff_obj,
             "script_revision": revision, "backup": str(backup),
-            "written": ["script_result.json"] + list(REFRESH_ARTIFACTS) + [HANDOFF_FILENAME],
+            "written": ["script_result.json"] + list(REFRESH_ARTIFACTS),
             "model_sends": 0}
 
 
 # ---------------------------------------------------------------------------
 # 跨章状态交接（计划阶段 3）：章末导出与入场校验（零模型调用）
 # ---------------------------------------------------------------------------
-HANDOFF_FILENAME = "chapter_handoff_state.json"
+def _build_chapter_handoff_obj(
+    chapter_dir: Path,
+    script: dict,
+    *,
+    chapter_index: int,
+    revision: str,
+    rule_fingerprint: str,
+) -> dict:
+    """按生产提交同源口径构建章末交接（继承前章持久状态与死亡证据）."""
+    from step01_script_gen.chapter_handoff import (
+        ensure_prior_handoff_ready,
+        episode_index_of,
+        export_handoff,
+    )
+
+    prior_res = ensure_prior_handoff_ready(chapter_dir, novel_chapter=int(chapter_index))
+    prior_hf = prior_res.get("handoff") if isinstance(prior_res, dict) else None
+    handoff_obj = export_handoff(
+        script,
+        chapter_index=int(chapter_index),
+        revision=revision,
+        rule_fingerprint=rule_fingerprint,
+        prior_handoff=prior_hf,
+    )
+    ep_idx = episode_index_of(chapter_dir)
+    if ep_idx is not None:
+        handoff_obj["episode_index"] = int(ep_idx)
+    return handoff_obj
 
 
 def export_handoff_formal(receipt: dict) -> dict:
     """从正式章（已采纳）导出章末持久状态到 `chapter_handoff_state.json`（原子写）."""
     from shared.json_io import atomic_dump_json
     from shared.quality_gate import ensure_script_revision
-    from step01_script_gen.chapter_handoff import export_handoff
+
     ch = Path(receipt["formal_chapter"])
     script = json.loads((ch / "script_result.json").read_text(encoding="utf-8"))
     quality = json.loads((ch / "step01_quality.json").read_text(encoding="utf-8"))
     chapter_index = int((receipt.get("scope") or {}).get("chapter") or 0)
-    handoff = export_handoff(script, chapter_index=chapter_index,
-                             revision=ensure_script_revision(script),
-                             rule_fingerprint=str(quality.get("rule_source_fingerprint") or ""))
+    handoff = _build_chapter_handoff_obj(
+        ch, script,
+        chapter_index=chapter_index,
+        revision=ensure_script_revision(script),
+        rule_fingerprint=str(quality.get("rule_source_fingerprint") or ""),
+    )
     atomic_dump_json(ch / HANDOFF_FILENAME, handoff, ensure_ascii=False, indent=2)
     return {"schema": "production.handoff_export/1", "ok": True,
             "path": str(ch / HANDOFF_FILENAME), "lost_props": handoff["lost_props"],
