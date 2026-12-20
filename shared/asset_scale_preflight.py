@@ -1,0 +1,325 @@
+# -*- coding: utf-8 -*-
+"""S5：生成前 0 模型调用跨字段物理尺度与形制一致性预检（Step01 / Step02a / Step02b 共用）.
+
+基于 S2（`project_asset_physical_spec`）与 S3（`evaluate_ref_compatibility`），
+在生图/生视频前做确定性扫描，拦截以下明确冲突：
+1. 固有形制冲突（如资产声明无篷/敞口，但分镜/运动描述出现正向「船篷/乌篷/带篷」；
+   或资产声明窄身，但文本/提示词出现「宽敞木船/宽体/画舫」；或木筏出现「船舱/船舷」）。
+2. 同资产跨帧/跨字段不合理尺寸跳变（偏差 > 15% 且 > 0.05m）。
+3. 已有参考图与当前规格冲突（形制冲突、实体身份不符、固有尺寸变更）或旧图缺规格待核验。
+"""
+from __future__ import annotations
+
+import re
+from typing import Any
+
+from shared.asset_physical_spec import (
+    AssetPhysicalSpec,
+    _extract_dims_from_text,
+    project_asset_physical_spec,
+)
+from shared.asset_ref_compat import (
+    evaluate_ref_compatibility,
+    evaluate_scene_ref_embedded_props,
+)
+
+# 每个固有形制对应的正向冲突正则（排除否定语境后命中即拦截）
+_NEGATION_PREFIX = r"(?:无|没有|并非|不是|严禁(?:出现)?|禁止(?:出现)?|不得(?:出现)?|不要|不擅自(?:加宽成)?|切忌)"
+
+_TRAIT_CONFLICT_SPECS: dict[str, tuple[tuple[str, str], ...]] = {
+    "open_deck": (
+        ("船篷", "无篷/敞口资产出现正向「船篷」描述"),
+        ("乌篷", "无篷/敞口资产出现正向「乌篷」描述"),
+        ("车篷", "敞口资产出现正向「车篷」描述"),
+        ("带篷", "无篷/敞口资产出现正向「带篷」描述"),
+        ("有篷", "无篷/敞口资产出现正向「有篷」描述"),
+    ),
+    "narrow_hull": (
+        ("宽敞木船", "窄身船体资产出现「宽敞木船」冲突描述"),
+        ("舱面宽敞", "窄身船体资产出现「舱面宽敞」冲突描述"),
+        ("宽体画舫", "窄身船体资产出现「宽体画舫」冲突描述"),
+        ("宽体木船", "窄身船体资产出现「宽体木船」冲突描述"),
+    ),
+    "flat_bottom": (
+        ("尖底", "平底资产出现「尖底」冲突描述"),
+    ),
+    "pointed_hull": (
+        ("平底", "尖底资产出现「平底」冲突描述"),
+    ),
+    "raft_flat": (
+        ("船舱", "木筏/竹筏资产出现「船舱」冲突描述"),
+        ("船舷", "木筏/竹筏资产出现「船舷」冲突描述"),
+        ("宽敞木船", "木筏/竹筏资产出现「宽敞木船」冲突描述"),
+    ),
+}
+
+
+def _find_affirmative_term(text: str, term: str) -> str:
+    """在 text 中查找非否定语境下的 term；命中返回上下文片段，否则返回空串."""
+    if not text or term not in text:
+        return ""
+    for m in re.finditer(re.escape(term), text):
+        start = m.start()
+        prefix = text[max(0, start - 10):start]
+        if re.search(rf"{_NEGATION_PREFIX}\s*$", prefix):
+            continue
+        # 若紧跟在“严禁出现X、Y或Z”的并列禁止清单中，也跳过
+        wider_prefix = text[max(0, start - 20):start]
+        if re.search(r"(?:严禁出现|禁止出现|不得出现)[^。；\n]{0,16}$", wider_prefix):
+            continue
+        snippet = text[max(0, start - 12):min(len(text), m.end() + 12)]
+        return snippet
+    return ""
+
+
+def _extract_asset_local_dims(text: str, aliases: tuple[str, ...]) -> dict[str, float | None]:
+    """仅从紧邻资产别名的局部子句/括号内提取尺寸，避免同镜大物件的米数串归到小物件."""
+    found: dict[str, float | None] = {
+        "length_m": None,
+        "width_m": None,
+        "height_m": None,
+        "diameter_m": None,
+    }
+    if not text or not aliases:
+        return found
+    for alias in aliases:
+        if not alias or alias not in text:
+            continue
+        for m in re.finditer(re.escape(alias), text):
+            tail = text[m.end():m.end() + 40]
+            # 截断到句末/分号，避免跨分句串归到后续其他道具
+            seg = re.split(r"[。！？；\n]", tail, maxsplit=1)[0]
+            local = _extract_dims_from_text(seg)
+            for k, v in local.items():
+                if v is not None and found[k] is None:
+                    found[k] = v
+    return found
+
+
+def _shot_mentions_asset(shot: dict[str, Any], text: str, spec: AssetPhysicalSpec) -> bool:
+    """判断本镜或本字段是否涉及该资产（别名命中或空间绑定命中）."""
+    if any(alias and alias in text for alias in spec.identity.aliases):
+        return True
+    layouts = shot.get("frame_layouts") or {}
+    if isinstance(layouts, dict):
+        items: list[Any] = []
+        for k in ("ff", "lf"):
+            items.extend(layouts.get(k) or [])
+        for kfs in (layouts.get("kfs") or []):
+            if isinstance(kfs, list):
+                items.extend(kfs)
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            sup = item.get("support")
+            if isinstance(sup, dict):
+                sid = str(sup.get("id") or "").strip()
+                if sid and sid == spec.identity.instance_id:
+                    return True
+            for p in (item.get("props") or []):
+                ps = str(p or "").strip()
+                if ps and ps in spec.identity.aliases:
+                    return True
+    return False
+
+
+def _issue(
+    code: str,
+    severity: str,
+    message: str,
+    *,
+    asset_name: str = "",
+    shot_id: int | None = None,
+    field: str = "",
+    evidence: str = "",
+) -> dict[str, Any]:
+    return {
+        "code": code,
+        "severity": severity,
+        "asset_name": asset_name,
+        "shot_id": shot_id,
+        "field": field,
+        "message": message,
+        "evidence": evidence,
+    }
+
+
+def check_script_asset_scale_consistency(
+    script: dict[str, Any],
+    *,
+    props_bank: dict[str, Any] | None = None,
+    scenes_bank: dict[str, Any] | None = None,
+    assembled_prompts: dict[tuple[int, str], str] | None = None,
+) -> dict[str, Any]:
+    """零模型调用跨字段一致性预检（资产规格 × 分镜 × 运动描述 × 最终提示词 × 参考图）."""
+    issues: list[dict[str, Any]] = []
+    scene_objects = script.get("scene_objects") or {}
+    spaces = (script.get("spatial_contract") or {}).get("spaces") or script.get("spaces") or []
+    space_by_obj: dict[str, dict[str, Any]] = {}
+    for sp in spaces:
+        if isinstance(sp, dict) and sp.get("scene_object"):
+            space_by_obj[str(sp["scene_object"]).strip()] = sp
+
+    props_map = (props_bank or {}).get("props") if isinstance(props_bank, dict) and "props" in props_bank else (props_bank or {})
+    if not isinstance(props_map, dict):
+        props_map = {}
+
+    # 1. 投影所有已知资产规格（合并 scene_objects 与 props_bank）
+    specs: dict[str, AssetPhysicalSpec] = {}
+    for obj_name, obj_data in scene_objects.items():
+        if not isinstance(obj_data, dict):
+            continue
+        matched_prop = None
+        obj_terms = set([obj_name] + list(obj_data.get("consistent_terms") or ()))
+        for p_name, p_data in props_map.items():
+            if not isinstance(p_data, dict):
+                continue
+            p_terms = set([p_name] + list(p_data.get("consistent_terms") or ()))
+            if obj_terms & p_terms:
+                matched_prop = p_data
+                break
+        specs[obj_name] = project_asset_physical_spec(
+            obj_name,
+            obj=obj_data,
+            prop=matched_prop,
+            space=space_by_obj.get(obj_name),
+        )
+
+    for p_name, p_data in props_map.items():
+        if not isinstance(p_data, dict):
+            continue
+        p_terms = set([p_name] + list(p_data.get("consistent_terms") or ()))
+        if any(p_terms & set(sp.identity.aliases) for sp in specs.values()):
+            continue
+        specs[p_name] = project_asset_physical_spec(p_name, prop=p_data)
+
+    # 2. 扫描每个镜头的分镜/运动/关键帧描述与可选组装提示词
+    shots = script.get("shots") or []
+    for shot in shots:
+        if not isinstance(shot, dict):
+            continue
+        shot_idx = shot.get("index")
+        fields_to_scan: list[tuple[str, str]] = [
+            ("prompt", str(shot.get("prompt") or "")),
+            ("ff_desc", str(shot.get("ff_desc") or "")),
+            ("lf_desc", str(shot.get("lf_desc") or "")),
+            ("motion_desc", str(shot.get("motion_desc") or "")),
+        ]
+        for kf_i, kf in enumerate(shot.get("keyframes") or ()):
+            if isinstance(kf, dict):
+                fields_to_scan.append((f"kf{kf_i}.desc", str(kf.get("desc") or "")))
+        if assembled_prompts and shot_idx is not None:
+            for (s_id, fk), p_text in assembled_prompts.items():
+                if s_id == shot_idx:
+                    fields_to_scan.append((f"assembled.{fk}", str(p_text or "")))
+
+        for asset_name, spec in specs.items():
+            for field_name, text in fields_to_scan:
+                if not text or not _shot_mentions_asset(shot, text, spec):
+                    continue
+                # 2a. 固有形制冲突检查
+                for trait in spec.intrinsic.shape_traits:
+                    for bad_term, reason in _TRAIT_CONFLICT_SPECS.get(trait, ()):
+                        evidence = _find_affirmative_term(text, bad_term)
+                        if evidence:
+                            issues.append(
+                                _issue(
+                                    "shape_trait_conflict",
+                                    "hard",
+                                    f"{asset_name}（{trait}）：{reason}",
+                                    asset_name=asset_name,
+                                    shot_id=shot_idx,
+                                    field=field_name,
+                                    evidence=evidence,
+                                )
+                            )
+                # 2b. 跨字段尺寸跳变检查（仅归因紧邻该资产别名的局部尺寸，避免同镜串归）
+                mentioned_dims = _extract_asset_local_dims(text, spec.identity.aliases)
+                base_dims = {
+                    "length_m": spec.intrinsic.length_m,
+                    "width_m": spec.intrinsic.width_m,
+                    "height_m": spec.intrinsic.height_m,
+                    "diameter_m": spec.intrinsic.diameter_m,
+                }
+                for dim_key, m_val in mentioned_dims.items():
+                    b_val = base_dims.get(dim_key)
+                    if m_val is None or b_val is None:
+                        continue
+                    diff = abs(m_val - b_val)
+                    if diff > 0.05 and (diff / max(m_val, b_val, 1e-6)) > 0.15:
+                        issues.append(
+                            _issue(
+                                "cross_frame_dim_jump",
+                                "hard",
+                                f"{asset_name} 的 {dim_key} 在 {field_name} 出现尺寸跳变（规格 {b_val:g}m vs 文本 {m_val:g}m）",
+                                asset_name=asset_name,
+                                shot_id=shot_idx,
+                                field=field_name,
+                                evidence=f"{dim_key}:{b_val:g}->{m_val:g}",
+                            )
+                        )
+
+    # 3. 参考图规格兼容性校验（props_bank + scenes_bank 内嵌道具）
+    for p_name, p_data in props_map.items():
+        if not isinstance(p_data, dict) or not p_data.get("image"):
+            continue
+        spec = specs.get(p_name)
+        if spec is None:
+            p_terms = set([p_name] + list(p_data.get("consistent_terms") or ()))
+            spec = next((sp for sp in specs.values() if p_terms & set(sp.identity.aliases)), None)
+        if spec is None:
+            continue
+        ref_meta = p_data.get("ref_spec_meta") if isinstance(p_data.get("ref_spec_meta"), dict) else {}
+        compat = evaluate_ref_compatibility(spec, ref_meta)
+        if not compat.allowed:
+            issues.append(
+                _issue(
+                    "ref_spec_conflict",
+                    "hard",
+                    f"道具参考图 {p_name} 与当前规格不兼容（{compat.status}）",
+                    asset_name=p_name,
+                    field="props_bank.image",
+                    evidence=",".join(compat.reasons),
+                )
+            )
+        elif compat.needs_verification:
+            issues.append(
+                _issue(
+                    "ref_spec_pending_verify",
+                    "advisory",
+                    f"道具参考图 {p_name} 缺少规格记录，需核验（{compat.status}）",
+                    asset_name=p_name,
+                    field="props_bank.image",
+                    evidence=",".join(compat.reasons),
+                )
+            )
+
+    scenes_map = (scenes_bank or {}).get("scenes") if isinstance(scenes_bank, dict) and "scenes" in scenes_bank else (scenes_bank or {})
+    if isinstance(scenes_map, dict):
+        for s_name, s_data in scenes_map.items():
+            if not isinstance(s_data, dict):
+                continue
+            s_meta = s_data.get("ref_spec_meta")
+            if not isinstance(s_meta, dict) or not s_meta.get("embedded_props"):
+                continue
+            report = evaluate_scene_ref_embedded_props(s_meta, specs)
+            for blocked_prop in report["blocked_props"]:
+                issues.append(
+                    _issue(
+                        "scene_ref_embedded_prop_conflict",
+                        "hard",
+                        f"场景参考图 {s_name} 内嵌核心道具 {blocked_prop} 与当前规格冲突",
+                        asset_name=blocked_prop,
+                        field=f"scenes_bank.{s_name}",
+                        evidence=str(report["results"][blocked_prop].get("status")),
+                    )
+                )
+
+    hard_count = sum(1 for it in issues if it["severity"] == "hard")
+    advisory_count = sum(1 for it in issues if it["severity"] != "hard")
+    return {
+        "ok": hard_count == 0,
+        "hard_count": hard_count,
+        "advisory_count": advisory_count,
+        "issues": issues,
+    }
