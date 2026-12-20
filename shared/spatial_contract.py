@@ -32,8 +32,8 @@ ABSENT = "absent"
 
 def _finding(code: str, severity: str, message: str, *, shot_id=None,
              frame_id: str = "", entity_id: str = "", field_path: str = "",
-             evidence: str = "") -> dict:
-    return {
+             evidence: str = "", repair_targets: list[dict] | None = None) -> dict:
+    out = {
         "code": code,
         "severity": severity,
         "message": message,
@@ -44,6 +44,9 @@ def _finding(code: str, severity: str, message: str, *, shot_id=None,
         "evidence": evidence,
         "repairable": severity == "hard",
     }
+    if repair_targets is not None:
+        out["repair_targets"] = repair_targets
+    return out
 
 
 def _nonblank(value) -> bool:
@@ -310,11 +313,14 @@ def _check_entry(entry: dict, shot_id, fid: str, spaces: dict,
     if presence == "present" and entry.get("on_screen") is False:
         reason = entry.get("visibility_reason")
         if reason not in VISIBILITY_REASONS:
+            _rt = ([{"shot_id": str(base["shot_id"]), "field_path": f"frame_layouts.{fid}"}]
+                   if base.get("shot_id") is not None else None)
             findings.append(_finding(
                 "spatial_visibility_reason_missing", "hard",
                 f"{name} 在 {fid} 在场但不可见，必须说明 visibility_reason"
-                f"（{VISIBILITY_REASONS}），当前为 {reason!r}",
-                field_path=f"frame_layouts.{fid}.visibility_reason", **base))
+                f"（{VISIBILITY_REASONS}）或将 on_screen 改为 true，当前为 {reason!r}",
+                field_path=f"frame_layouts.{fid}.visibility_reason",
+                repair_targets=_rt, **base))
         elif reason == "unknown":
             findings.append(_finding(
                 "spatial_visibility_unverified", "advisory",

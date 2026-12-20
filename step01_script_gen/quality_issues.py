@@ -2126,7 +2126,10 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
                     "补该角色条目并置 on_screen=true、补齐构图。"),
                 shot_id=shot_id, frame_id=frame_id, entity_id=name,
                 field_path=field_path, evidence=text[:160],
-                repair_targets=[{"shot_id": str(shot_id), "field_path": field_path}],
+                repair_targets=[
+                    {"shot_id": str(shot_id), "field_path": field_path},
+                    {"shot_id": str(shot_id), "field_path": f"frame_layouts.{frame_id}"},
+                ],
                 repairable=True))
     prompt = str(shot.get("prompt") or "").strip()
     if prompt:
@@ -2154,7 +2157,10 @@ def _offscreen_name_leak_issues(script: dict, shot: dict, shot_id) -> list[Issue
                     "on_screen=true 再保留名字。"),
                 shot_id=shot_id, entity_id=name, field_path="prompt",
                 evidence=prompt[:160],
-                repair_targets=[{"shot_id": str(shot_id), "field_path": "prompt"}],
+                repair_targets=[
+                    {"shot_id": str(shot_id), "field_path": "prompt"},
+                    {"shot_id": str(shot_id), "field_path": "frame_layouts"},
+                ],
                 repairable=True))
     return issues
 
