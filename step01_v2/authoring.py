@@ -18,7 +18,7 @@ AUTHOR_PROMPT = """你为同一条通用中文短视频流水线编写导演 IR�
 按原文和冻结的节拍、必要事实和声音表编完整章，不改台词、不改因果；内部注释不是观众证据。
 根键必填 spaces, actors, props, initial, shots；scene_objects、flashbacks 可选；绑定字段由调用方提供。
 spaces 每项 {id,kind,regions:[{id},...]}，kind 只能 area/vehicle/support；vehicle 还须 scene_object 指向已登记的资产 ID。
-scene_objects 每项 {id,name,category,length_m,width_m,subtype?}，物理尺寸须全章一致。
+scene_objects 每项 {id,name,category,length_m,width_m,subtype?}，物理尺寸须全章一致；载具与大型承载物的 length_m、width_m 与 subtype 必须按原文实际剧情动作、同时在场人数、分区结构与舱内/台面功能反推（如须容纳仰卧、多人同处、摆放器物或分设多区时，严禁低估宽度与长度），不得脱离剧情空间需求随意缩窄。
 actors 每项 {id,name}，props 每项 {id,label}；initial 为 {actors:{角色ID:位置},props:{道具ID:状态}}，登记初态必须全。
 位置为 {space_id,region_id}，道具状态为 {state:"held",actor_id} 或 {state:"placed",location:位置}。未变自动延续，切镜不清空。
 故事确有回忆才写 flashbacks:[{id,initial}]，过去镜注明 timeline:id。每段回忆连续，从现在进入；回当前回到原有状态。
