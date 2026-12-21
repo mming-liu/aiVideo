@@ -70,7 +70,7 @@ def _make_shot_frames(work: Path, sid: int, *, same_pixels: bool = False) -> tup
 # ---------------------------------------------------------------------------
 
 def test_qc_r4_five_profile_contracts_and_dethematized_prompts():
-    assert COMPARE_QC_PROTOCOL == "visual_evidence_v10"
+    assert COMPARE_QC_PROTOCOL == "visual_evidence_v11"
     assert len(ALL_IMAGE_PROFILES) == 5
     prompts = set()
     forbidden = ("酒菜", "小舟", "澡盆", "竹杖", "单人舟", "车夫", "船舷")
@@ -132,12 +132,12 @@ def test_qc_r4_s7_old_vs_new_verdict_and_post_invalidation_reacceptance(tmp_path
     assert st_old["status"] != "qc_passed", "S7-B1：旧版 v9 缓存绝不能直接被新门禁放行"
     assert st_old.get("reason") == "frame_qc_rule_version_mismatch"
 
-    # 失效后按新版 visual_evidence_v10 重新验收 -> S7-A 放行
+    # 失效后按新版 visual_evidence_v11 重新验收 -> S7-A 放行
     write_sidecar(img_b1, QcResult(has_hallucination=False, issues=[], ok=True), frame_meta=meta1, status="qc_passed")
     st_new = qc_state(img_b1, expected_frame=meta1, require_request_snapshot=True)
     assert st_new["status"] == "qc_passed"
     assert (st_new.get("data") or {}).get("frame", {}).get("qc_rule_version") == current_qc_rule_version()
-    assert "review:visual_evidence_v10" in current_qc_rule_version()
+    assert "review:visual_evidence_v11" in current_qc_rule_version()
 
     # --- S7-B2：硬缺陷（同像素 required_motion 与 持物缺 actor 证据）恒定阻断，不得放行 ---
     _make_shot_frames(tmp_path, 2, same_pixels=True)

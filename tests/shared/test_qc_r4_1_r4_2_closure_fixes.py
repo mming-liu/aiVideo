@@ -12,9 +12,13 @@ from PIL import Image
 
 import shared.image_qc  # noqa: F401
 from shared.image_qc import (
+    COMPARE_QC_PROTOCOL,
     QcResult,
     build_qc_frame_meta,
+    current_qc_rule_version,
+    qc_state,
     read_frame_request_snapshot,
+    should_run_qc,
     verify_frame_request_snapshot,
     write_frame_request_snapshot,
     write_sidecar,
@@ -210,22 +214,31 @@ def test_p0_2_authoritative_recompute_error_and_malformed_status_block(tmp_path,
 # ---------------------------------------------------------------------------
 
 @pytest.mark.parametrize(
-    "allowed,visible_object,reason,expect_pass",
+    "allowed,visible_object,reason,location_in_frame,extra_ev,expect_pass",
     [
-        (["炭炉"], "炭炉", "画面中可见炭炉", True),
-        (["炭炉"], "炭炉自身", "白底目标炭炉", True),
-        (["炭炉"], "茶杯", "画面出现多余茶杯", False),
-        (["炭炉"], "炭炉和茶杯", "画面同时出现炭炉和茶杯", False),
-        (["炭炉"], "炭炉重复 2 个", "画面出现两个炭炉", False),
-        (["炭炉"], "炭炉旁的一碟水果", "炭炉旁多出一碟水果", False),
-        (["酒壶"], "酒壶重复 2 只", "桌上有两只重复酒壶", False),
-        (["酒壶"], "酒壶和瓷碗", "多出瓷碗", False),
-        (["炭炉"], "炭炉", "画面出现 2 个重复的炭炉", False),
+        (["炭炉"], "炭炉", "画面中可见炭炉", "画面中央", None, True),
+        (["炭炉"], "炭炉自身", "白底目标炭炉", "画面中央", None, True),
+        (["三脚架"], "三脚架", "画面中可见三脚架", "画面中央", None, True),
+        (["双肩包"], "双肩包", "画面中可见双肩包", "画面中央", None, True),
+        (["炭炉"], "炭炉", "画面中可见炭炉，未在清单内", "画面中央", None, True),
+        (["炭炉"], "茶杯", "画面出现多余茶杯", "画面中央", None, False),
+        (["炭炉"], "炭炉和茶杯", "画面同时出现炭炉和茶杯", "画面中央", None, False),
+        (["炭炉"], "炭炉重复 2 个", "画面出现两个炭炉", "画面中央", None, False),
+        (["炭炉"], "炭炉旁的一碟水果", "炭炉旁多出一碟水果", "画面中央", None, False),
+        (["酒壶"], "酒壶重复 2 只", "桌上有两只重复酒壶", "画面中央", None, False),
+        (["酒壶"], "酒壶和瓷碗", "多出瓷碗", "画面中央", None, False),
+        (["炭炉"], "炭炉", "画面出现 2 个重复的炭炉", "画面中央", None, False),
+        (["炭炉"], "炭炉", "画面中可见炭炉", "左下和右上各一只", None, False),
+        (["炭炉"], "炭炉", "画面中可见炭炉", "画面中央", {"observed_count": 2}, False),
+        (["炭炉"], "炭炉", "画面中可见炭炉", "画面中央", {"is_duplicate": True}, False),
     ],
 )
 def test_p0_3_prop_whitelist_strict_identity_vs_duplicates_and_multi_objects(
-    allowed, visible_object, reason, expect_pass,
+    allowed, visible_object, reason, location_in_frame, extra_ev, expect_pass,
 ):
+    ev = {"visible_object": visible_object, "location_in_frame": location_in_frame}
+    if extra_ev:
+        ev.update(extra_ev)
     payload = {field: {"pass": True, "reason": ""} for field in _LEGACY_CHECK_FIELDS}
     payload.update({
         "person_count_target": 0,
@@ -233,7 +246,7 @@ def test_p0_3_prop_whitelist_strict_identity_vs_duplicates_and_multi_objects(
         "unspecified_prop_visible": {
             "verdict": "fail",
             "reason": reason,
-            "evidence": {"visible_object": visible_object, "location_in_frame": "画面中央"},
+            "evidence": ev,
             "confidence": 0.95,
             "salient": True,
         },
@@ -251,6 +264,26 @@ def test_p0_3_prop_whitelist_strict_identity_vs_duplicates_and_multi_objects(
         assert res.has_hallucination is True
 
 
+def test_p1_protocol_v11_policy_bump_invalidates_v10_sidecar(tmp_path):
+    """道具白名单规则变更后，升级至 visual_evidence_v11 且策略指纹变更，旧 v10/pol:6d1eab40 缓存自动失效."""
+    assert COMPARE_QC_PROTOCOL == "visual_evidence_v11"
+    cur_ver = current_qc_rule_version()
+    assert "review:visual_evidence_v11" in cur_ver
+    assert "pol:6d1eab40" not in cur_ver
+
+    img = _make_png(tmp_path / "prop_v10.png", (90, 100, 110))
+    old_v10_ver = cur_ver.split("+review:")[0] + "+review:visual_evidence_v10+pol:6d1eab40"
+    write_sidecar(
+        img,
+        QcResult(has_hallucination=False, issues=[], ok=True),
+        frame_meta={"qc_rule_version": old_v10_ver, "expected_persons": 0},
+        status="qc_passed",
+    )
+    st = qc_state(img, expected_frame={"qc_rule_version": cur_ver, "expected_persons": 0})
+    assert st["status"] == "qc_stale"
+    assert should_run_qc(img, expected_frame={"qc_rule_version": cur_ver, "expected_persons": 0}) is True
+
+
 # ---------------------------------------------------------------------------
 # P1-1：修复请求摘要纳入 request_digest、verify_frame_request_snapshot 与帧 QC 凭据
 # ---------------------------------------------------------------------------
@@ -263,6 +296,7 @@ def test_p1_1_repair_request_digest_bound_to_snapshot_and_sidecar(tmp_path):
     extra_a = {
         "repair_mode": "local_doodle_refine",
         "repair_base_sha256": "base-sha-1",
+        "repair_prompt": "修复手部",
         "repair_prompt_sha256": hashlib.sha256("修复手部".encode("utf-8")).hexdigest(),
         "repair_reference_sha256": "ref-sha-a",
         "repair_model_id": "model-v1",
@@ -272,12 +306,14 @@ def test_p1_1_repair_request_digest_bound_to_snapshot_and_sidecar(tmp_path):
             "prompt_sha256": hashlib.sha256("修复手部".encode("utf-8")).hexdigest(),
             "reference_path": str(ref_img),
             "reference_sha256": "ref-sha-a",
+            "effective_refs": [{"path": str(ref_img), "sha256": "ref-sha-a", "kind": "repair_ref", "entity": ""}],
             "model_id": "model-v1",
             "provider": "prov-a",
             "operation_id": "op-a",
         },
     }
     extra_b = json.loads(json.dumps(extra_a))
+    extra_b["repair_prompt"] = "修复面部与服装"
     extra_b["repair_request"]["prompt"] = "修复面部与服装"
     extra_b["repair_prompt_sha256"] = hashlib.sha256("修复面部与服装".encode("utf-8")).hexdigest()
     extra_b["repair_reference_sha256"] = "ref-sha-b"
@@ -304,14 +340,20 @@ def test_p1_1_repair_request_digest_bound_to_snapshot_and_sidecar(tmp_path):
     assert meta.get("repair_digest") == snap["repair_digest"]
     assert meta.get("request_digest") == snap["request_digest"]
 
-    # 篡改磁盘上 repair_request.prompt 或 repair_reference_sha256 -> verify 必须失败
+    # 篡改 repair_request.prompt、顶层 repair_prompt 或 repair_request.effective_refs -> verify 均必须失败
     sp = request_snapshot_path(frame)
-    tampered = json.loads(sp.read_text(encoding="utf-8"))
-    tampered["repair_request"]["prompt"] = "被篡改的修复提示词"
-    sp.write_text(json.dumps(tampered, ensure_ascii=False, indent=2), encoding="utf-8")
-    ver_bad = verify_frame_request_snapshot(frame, shot_id=5, frame_kind="first_frame")
-    assert ver_bad["ok"] is False
-    assert ver_bad["reason"] == "request_snapshot_tampered"
+    orig_text = sp.read_text(encoding="utf-8")
+    for tamper_fn in (
+        lambda d: d["repair_request"].__setitem__("prompt", "被篡改的修复提示词"),
+        lambda d: d.__setitem__("repair_prompt", "被篡改的顶层修复提示词"),
+        lambda d: d["repair_request"]["effective_refs"][0].__setitem__("sha256", "tampered-ref-sha"),
+    ):
+        tampered = json.loads(orig_text)
+        tamper_fn(tampered)
+        sp.write_text(json.dumps(tampered, ensure_ascii=False, indent=2), encoding="utf-8")
+        ver_bad = verify_frame_request_snapshot(frame, shot_id=5, frame_kind="first_frame")
+        assert ver_bad["ok"] is False
+        assert ver_bad["reason"] == "request_snapshot_tampered"
 
 
 # ---------------------------------------------------------------------------

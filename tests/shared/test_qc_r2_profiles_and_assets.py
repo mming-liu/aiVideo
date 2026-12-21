@@ -160,16 +160,16 @@ def test_all_five_profile_prompts_are_distinct_and_dethematized():
     assert len(set(prompts.values())) == 5
 
 
-def test_protocol_bumped_to_v10_and_invalidates_v9(tmp_path):
-    """QC-R2 升级到 visual_evidence_v10 后，旧 v9 PASS 缓存自动失效."""
-    assert COMPARE_QC_PROTOCOL == "visual_evidence_v10"
+def test_protocol_bumped_to_v11_and_invalidates_v10(tmp_path):
+    """QC-R4.2 升级到 visual_evidence_v11 后，旧 v10 PASS 缓存自动失效."""
+    assert COMPARE_QC_PROTOCOL == "visual_evidence_v11"
     img = tmp_path / "f.png"
     Image.new("RGB", (128, 128), (120, 140, 160)).save(img)
     write_sidecar(
         img,
         QcResult(has_hallucination=False, issues=[], ok=True),
         frame_meta={
-            "qc_rule_version": current_qc_rule_version().replace("visual_evidence_v10", "visual_evidence_v9"),
+            "qc_rule_version": current_qc_rule_version().replace("visual_evidence_v11", "visual_evidence_v10"),
             "expected_persons": 1,
         },
         status="qc_passed",

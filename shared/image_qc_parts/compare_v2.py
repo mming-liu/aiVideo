@@ -1079,14 +1079,16 @@ def _min_evidence_confidence() -> float:
 
 
 def _normalize_evidence(raw) -> dict:
-    """evidence 值统一成非空字符串（数字也保留，空串/None 视为缺失）."""
+    """evidence 值统一成非空字符串（数字与布尔也保留，空串/None 视为缺失）."""
     if not isinstance(raw, dict):
         return {}
     out: dict = {}
     for key, value in raw.items():
-        if isinstance(value, str) and value.strip():
+        if isinstance(value, bool):
+            out[str(key)] = value
+        elif isinstance(value, str) and value.strip():
             out[str(key)] = value.strip()
-        elif isinstance(value, (int, float)) and not isinstance(value, bool):
+        elif isinstance(value, (int, float)):
             out[str(key)] = str(value)
     return out
 
@@ -1190,50 +1192,81 @@ def _allowed_prop_tokens(ctx: dict, asset_qc_spec: dict | None) -> set[str]:
     return tokens
 
 
-_EXTRA_PROP_MULTI_OBJECT_MARKERS = (
-    "和", "与", "及", "以及", "还有", "加上", "伴有", "旁", "边", "附近",
-    "、", ",", "，", "+", "/", "&", ";", "；", " and ", " with ", " beside ", " next to ",
+_LOCATION_MULTI_MARKERS = (
+    "和", "与", "及", "各", "两处", "多处", "、", "/", "+", " and ", " both ",
 )
-_EXTRA_PROP_DUPLICATE_MARKERS = (
-    "重复", "复数", "另一", "第二", "两", "双", "三", "四",
-    "多个", "数个", "成对", "一对", "duplicate", "second", "multiple", "two", "three",
+_AUX_DUPLICATE_MARKERS = (
+    "重复", "复数", "另一只", "另一个", "另一把", "另一件", "另一张",
+    "第二", "各一", "各两", "多只", "多个", "多把", "多件", "多张",
+    "两只", "两个", "两把", "两件", "两张", "两处", "成对", "一对",
+    "数个", "数只", "三只", "三个", "四只", "四个",
+    "duplicate", "second", "multiple", "two", "three",
 )
 _EXTRA_PROP_MULTI_DIGIT_RE = re.compile(r"(?:[2-9]|\d{2,})")
 _SELF_ENTITY_SUFFIXES = ("自身", "本身", "本体", "主体")
 
 
 def _visible_object_is_allowed(evidence: dict, allowed_tokens: set[str], reason: str = "") -> bool:
-    """仅当模型明确只指向单一已登记允许实体本身时才豁免，绝不放行多物件/重复副本/旁侧额外道具."""
+    """仅当模型明确只指向单一已登记允许实体自身、且无重复/多位置/多物件证据时才豁免."""
     if not allowed_tokens or not isinstance(evidence, dict):
         return False
+    # 1. 结构化数量/重复字段优先裁决
+    for count_key in ("observed_count", "count", "quantity"):
+        raw_cnt = evidence.get(count_key)
+        if isinstance(raw_cnt, (int, float)) and not isinstance(raw_cnt, bool) and raw_cnt > 1:
+            return False
+        if isinstance(raw_cnt, str) and raw_cnt.strip().isdigit() and int(raw_cnt.strip()) > 1:
+            return False
+    for dup_key in ("duplicate", "is_duplicate", "extra_copy"):
+        raw_dup = evidence.get(dup_key)
+        if raw_dup is True or (isinstance(raw_dup, str) and raw_dup.strip().lower() in ("true", "1", "yes")):
+            return False
+
+    # 2. 先严格核对目标实体身份（仅允许精确匹配或带“自身/本身/本体/主体”后缀）
     observed = str(
         evidence.get("visible_object")
         or evidence.get("object")
         or evidence.get("name")
         or ""
     ).strip()
-    if not observed:
-        return False
-    # 多物件、数量异常、重复副本或位置伴生描述一律不得豁免
-    check_texts = (observed, str(reason or ""), str(evidence.get("observation") or ""))
-    for raw_text in check_texts:
-        low = raw_text.lower()
-        if any(m in low for m in _EXTRA_PROP_MULTI_OBJECT_MARKERS):
-            return False
-        if any(m in low for m in _EXTRA_PROP_DUPLICATE_MARKERS):
-            return False
-        if _EXTRA_PROP_MULTI_DIGIT_RE.search(low):
-            return False
     obs = _normalize_prop_token(observed)
     if not obs:
         return False
+    matched_token = ""
     if obs in allowed_tokens:
-        return True
-    for suffix in _SELF_ENTITY_SUFFIXES:
-        if obs.endswith(suffix) and len(obs) > len(suffix):
-            if obs[:-len(suffix)] in allowed_tokens:
-                return True
-    return False
+        matched_token = obs
+    else:
+        for suffix in _SELF_ENTITY_SUFFIXES:
+            if obs.endswith(suffix) and len(obs) > len(suffix):
+                cand = obs[:-len(suffix)]
+                if cand in allowed_tokens:
+                    matched_token = cand
+                    break
+    if not matched_token:
+        return False
+
+    # 3. 核查 location_in_frame 中的多位置或数量重复证据（如“左下和右上各一只”）
+    loc_text = str(evidence.get("location_in_frame") or "").strip().lower()
+    if loc_text:
+        if any(m in loc_text for m in _LOCATION_MULTI_MARKERS):
+            return False
+        if any(m in loc_text for m in _AUX_DUPLICATE_MARKERS):
+            return False
+        if _EXTRA_PROP_MULTI_DIGIT_RE.search(loc_text):
+            return False
+
+    # 4. 剥离已匹配的实体名本身（避免“三脚架/双肩包”误触数量词），再查 reason/observation 中的重复证据
+    for raw_text in (str(reason or ""), str(evidence.get("observation") or "")):
+        cleaned = raw_text.lower()
+        if matched_token:
+            cleaned = cleaned.replace(matched_token.lower(), "")
+        if observed:
+            cleaned = cleaned.replace(observed.lower(), "")
+        if any(m in cleaned for m in _AUX_DUPLICATE_MARKERS):
+            return False
+        if _EXTRA_PROP_MULTI_DIGIT_RE.search(cleaned):
+            return False
+    return True
 
 
 _REVERSE_CLIP_KEYWORDS = (

@@ -135,10 +135,9 @@ def read_sidecar(frame_path: str | Path) -> dict | None:
 
 QC_CONTRACT_VERSION = 3
 QC_PROMPT_VERSION = "2026-11-27.f2"
-# compare_v2 协议版本：QC-R2 升级至 visual_evidence_v10，引入 5 类图片独立协议分轨
-# （story_frame / prop_asset / empty_scene / style_anchor / character_portrait）与去题材化提示词，
-# 并将 5 类分轨契约哈希纳入规则指纹，使历史 visual_evidence_v9 及更早 sidecar 自动失效；legacy 协议无变化。
-COMPARE_QC_PROTOCOL = "visual_evidence_v10"
+# compare_v2 协议版本：QC-R4.2 升级至 visual_evidence_v11，纳入严格单实体道具白名单
+# 与位置/数量重复拦截规则，使历史 visual_evidence_v10 及更早 sidecar 自动失效；legacy 协议无变化。
+COMPARE_QC_PROTOCOL = "visual_evidence_v11"
 REQUEST_SNAPSHOT_SCHEMA = 1
 
 #: 图片 QC 模式（Q05）：`compare_v2` = **默认**单次多图并排对比路径；
@@ -149,7 +148,7 @@ QC_IMAGE_MODES = ("legacy", "compare_v2")
 
 
 def _compare_v2_policy_hash() -> str:
-    """QC-R1/QC-R2：对 compare_v2 硬门策略表、5 类图片分轨契约与持有人绑定规则求稳定短指纹."""
+    """QC-R1/QC-R2/QC-R4.2：对 compare_v2 硬门策略表、5 类图片分轨契约、持有人绑定与白名单裁决求稳定短指纹."""
     from shared.image_qc_parts import compare_v2 as _cv2
     from shared.image_qc_parts.image_profiles import profile_contracts_fingerprint
     from shared.image_qc_parts.qc_policy import COMPARE_V2_HARD_GATE_CATEGORIES
@@ -162,6 +161,7 @@ def _compare_v2_policy_hash() -> str:
         "holder_binding": "strict_actor_v1",
         "parent_child_consistency": "all_visual_facts_v1",
         "mandatory_unspecified_prop": True,
+        "prop_whitelist_mode": "strict_single_entity_v2",
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
@@ -330,6 +330,7 @@ def normalize_effective_refs(
 
 _REPAIR_IDENTITY_KEYS = (
     "repair_mode",
+    "repair_prompt",
     "repair_base_sha256",
     "repair_prompt_sha256",
     "repair_reference_sha256",
@@ -348,7 +349,8 @@ def _normalize_repair_identity(repair_context: dict | None) -> dict | None:
     req = repair_context.get("repair_request")
     norm_req = None
     if isinstance(req, dict):
-        norm_req = {
+        norm_req = {k: v for k, v in req.items() if k != "effective_refs"}
+        norm_req.update({
             "prompt": str(req.get("prompt") or ""),
             "prompt_sha256": str(req.get("prompt_sha256") or ""),
             "reference_path": str(req.get("reference_path") or ""),
@@ -356,7 +358,22 @@ def _normalize_repair_identity(repair_context: dict | None) -> dict | None:
             "model_id": str(req.get("model_id") or ""),
             "provider": str(req.get("provider") or ""),
             "operation_id": str(req.get("operation_id") or ""),
-        }
+        })
+        if "effective_refs" in req:
+            raw_erefs = req.get("effective_refs")
+            if isinstance(raw_erefs, list):
+                norm_req["effective_refs"] = [
+                    {
+                        "path": str(r.get("path") or ""),
+                        "sha256": str(r.get("sha256") or "") or None,
+                        "kind": str(r.get("kind") or "ref"),
+                        "entity": str(r.get("entity") or ""),
+                    }
+                    if isinstance(r, dict) else str(r)
+                    for r in raw_erefs
+                ]
+            else:
+                norm_req["effective_refs"] = raw_erefs
     orig = repair_context.get("original_generation")
     norm_orig = None
     if isinstance(orig, dict):
@@ -369,6 +386,7 @@ def _normalize_repair_identity(repair_context: dict | None) -> dict | None:
         }
     return {
         "repair_mode": str(repair_context.get("repair_mode") or ""),
+        "repair_prompt": str(repair_context.get("repair_prompt") or ""),
         "repair_base_sha256": str(repair_context.get("repair_base_sha256") or ""),
         "repair_prompt_sha256": str(repair_context.get("repair_prompt_sha256") or ""),
         "repair_reference_sha256": str(repair_context.get("repair_reference_sha256") or ""),
