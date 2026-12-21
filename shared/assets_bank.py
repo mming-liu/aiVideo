@@ -95,10 +95,10 @@ def _prop_image_qc_problem(prop: dict, image_path: str) -> str:
     if not magic_ok:
         return "asset_corrupt"
     recorded_status = str(prop.get("image_qc_status") or "").strip()
-    if recorded_status and recorded_status != "qc_passed":
-        return recorded_status
     sidecar = p.with_name(p.stem + "_hallucination.json")
     if not sidecar.is_file():
+        if recorded_status and recorded_status != "qc_passed":
+            return recorded_status
         # 历史无 QC 记录资产：保持旧兼容；新生成链一律走 _qc_asset_image 写 sidecar。
         return ""
     try:
@@ -108,6 +108,23 @@ def _prop_image_qc_problem(prop: dict, image_path: str) -> str:
         return "qc_sidecar_unreadable"
     if not isinstance(data, dict):
         return "qc_sidecar_invalid"
+    # R4.6 (P1-1 + P2-2/P2-3)：终局裁决统一先核验规则版本与图片身份，再读取旧裁决状态
+    # （含库内 image_qc_status），避免旧规则下的 qc_rejected / qc_needs_review 绕过复检；
+    # 缺 image.sha256 也视为身份缺失（qc_stale）进入复检。
+    try:
+        from shared.image_qc import current_qc_rule_version, qc_state as _qc_state
+        expected_ver = current_qc_rule_version()
+        recorded_ver = str(((data.get("frame") or {}).get("qc_rule_version")) or "").strip()
+        if recorded_ver != expected_ver:
+            return "frame_qc_rule_version_mismatch"
+        recorded_img_sha = str(((data.get("image") or {}).get("sha256")) or "").strip()
+        actual_sha = _sha256_path(p)
+        if not recorded_img_sha or not actual_sha or actual_sha != recorded_img_sha:
+            return "qc_stale"
+    except Exception:
+        return "qc_state_check_error"
+    if recorded_status and recorded_status != "qc_passed":
+        return recorded_status
     status = str(data.get("status") or "").strip()
     if status != "qc_passed":
         return status or "qc_status_missing"
@@ -118,8 +135,7 @@ def _prop_image_qc_problem(prop: dict, image_path: str) -> str:
     except Exception:
         return "qc_verdict_check_error"
     try:
-        from shared.image_qc import current_qc_rule_version, qc_state as _qc_state
-        state = _qc_state(p, expected_frame={"qc_rule_version": current_qc_rule_version()})
+        state = _qc_state(p, expected_frame={"qc_rule_version": expected_ver})
         if not isinstance(state, dict) or str(state.get("status") or "") != "qc_passed":
             return str((state or {}).get("reason") or (state or {}).get("status") or "qc_stale")
     except Exception:

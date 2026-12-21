@@ -550,3 +550,286 @@ def test_r4_5_p1_2_force_preflight_matches_execution_count(tmp_path: Path, monke
 
     asyncio.run(asset_gen.gen_prop_assets(image_adapter=object(), force=True, concurrency=1))
     assert len(gen_calls) == sum(p["to_generate"] for p in plan_force)
+
+
+# ---------------------------------------------------------------------------
+# R4.6 收口故障注入回归：安装事务身份校验 / 肖像换图阻断 / 旧规则统一复检 / 时段与缓存帧 force 对齐
+# ---------------------------------------------------------------------------
+
+def test_r4_6_p0_prop_swap_after_qc_before_install_blocked_and_preserves_formal(tmp_path: Path, monkeypatch):
+    """P0：道具候选图 QC 通过后、安装前被替换，公共安装事务必须阻断并保留原正式图与原 sidecar."""
+    from shared import image_qc as iqc
+
+    formal_img = _png(tmp_path / "prop.png", (10, 20, 30))
+    formal_bytes = formal_img.read_bytes()
+    cand_img = _png(tmp_path / "prop_candidate_1.png", (200, 210, 220))
+
+    monkeypatch.setattr(iqc, "maybe_qc_sync", lambda *a, **k: QcResult(ok=True, has_hallucination=False, issues=[]))
+    outcome = asyncio.run(
+        asset_gen._qc_asset_image_outcome(
+            cand_img, "示例道具癸", "标准器物", empty_scene=False, asset_kind="prop", attempt=1,
+        )
+    )
+    assert outcome["status"] == "qc_passed"
+    assert outcome.get("qc_digest")
+
+    # QC 通过后、安装前篡改候选图
+    _png(cand_img, (99, 88, 77))
+
+    with pytest.raises(RuntimeError, match="qc_stale|replaced before install"):
+        asset_gen._atomic_install_image_and_sidecar(cand_img, formal_img, outcome)
+
+    # 原正式图未被覆盖，也不得出现通过凭据
+    assert formal_img.read_bytes() == formal_bytes
+    assert not iqc.sidecar_path(formal_img).exists()
+
+
+def test_r4_6_p0_portrait_swap_during_qc_and_before_install_blocked(tmp_path: Path, monkeypatch):
+    """P0：肖像 QC 期间换图直接返 qc_stale；QC 后安装前换图在安装事务被阻断且保留原正式图."""
+    from shared import image_qc as iqc
+    from shared.vimax_bridge_parts import paths_and_cache as pac
+
+    # 1) QC 期间换图
+    cand_during = _png(tmp_path / "base_cand_1.png", (100, 120, 140))
+
+    def _swap_during(*args, **kwargs):
+        _png(cand_during, (15, 25, 35))
+        return QcResult(ok=True, has_hallucination=False, issues=[])
+
+    monkeypatch.setattr(iqc, "maybe_qc_sync", _swap_during)
+    out_during = asyncio.run(
+        pac._qc_portrait_candidate(cand_during, "示例角色甲", "base", {"static_features": "标准外观"})
+    )
+    assert out_during["status"] == "qc_stale"
+
+    # 2) QC 通过后、安装前换图
+    formal_portrait = _png(tmp_path / "base.png", (50, 60, 70))
+    formal_bytes = formal_portrait.read_bytes()
+    cand_after = _png(tmp_path / "base_cand_2.png", (180, 190, 200))
+    monkeypatch.setattr(iqc, "maybe_qc_sync", lambda *a, **k: QcResult(ok=True, has_hallucination=False, issues=[]))
+    out_after = asyncio.run(
+        pac._qc_portrait_candidate(cand_after, "示例角色甲", "base", {"static_features": "标准外观"})
+    )
+    assert out_after["status"] == "qc_passed"
+    assert out_after.get("qc_digest")
+
+    _png(cand_after, (7, 8, 9))
+    with pytest.raises(RuntimeError, match="qc_stale|replaced before install"):
+        pac._install_portrait_with_qc(cand_after, formal_portrait, out_after)
+
+    assert formal_portrait.read_bytes() == formal_bytes
+    assert not iqc.sidecar_path(formal_portrait).exists()
+
+
+@pytest.mark.parametrize("old_status", ["qc_passed", "qc_rejected", "qc_needs_review"])
+def test_r4_6_p1_1_stale_rule_old_verdicts_all_recheck_not_regen(tmp_path: Path, monkeypatch, old_status):
+    """P1-1：旧规则版本下无论原裁决是 passed/rejected/needs_review，统一先走 recheck（1 次复检，0 次生图）."""
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    monkeypatch.setenv("ASSET_STYLE_STRICT", "1")
+    monkeypatch.setenv("QC_MAX_ATTEMPTS", "1")
+    bank, formal_img = _setup_prop_bank(tmp_path, ident="示例道具子", style="anime", stale_sidecar=False)
+
+    old_ver = "c3|p:2026-11-27.f2|review:visual_evidence_v8|mode:compare_v2"
+    meta = build_qc_frame_meta({}, "first_frame", [], frame_path=formal_img)
+    meta["qc_rule_version"] = old_ver
+    if old_status == "qc_rejected":
+        res = QcResult(
+            ok=True,
+            has_hallucination=True,
+            issues=[QcIssue(category="anatomy", description="旧版误拒", severity="critical")],
+        )
+    else:
+        res = QcResult(ok=True, has_hallucination=False, issues=[])
+    write_sidecar(formal_img, res, frame_meta=meta, status=old_status)
+
+    elig = asset_gen.prop_recheck_eligibility(bank, "示例道具子", force=False)
+    assert elig["action"] == "recheck"
+    assert elig["reason"] == "frame_qc_rule_version_mismatch"
+
+    monkeypatch.setattr(ab, "PropAssetsBank", lambda *a, **k: bank)
+    monkeypatch.setattr(asset_gen, "PropAssetsBank", lambda *a, **k: bank, raising=False)
+    from shared import image_qc as iqc
+
+    qc_calls = 0
+
+    def _pass_qc(*args, **kwargs):
+        nonlocal qc_calls
+        qc_calls += 1
+        return QcResult(ok=True, has_hallucination=False, issues=[])
+
+    gen_calls: list[str] = []
+
+    class _ForbiddenGen:
+        def __init__(self, image_generator=None, *a, **k):
+            pass
+
+        async def generate_prop(self, prop, save_path: str):
+            gen_calls.append(save_path)
+            raise AssertionError("旧规则版本资产应先复检，不得直接重画")
+
+    monkeypatch.setattr(iqc, "maybe_qc_sync", _pass_qc)
+    monkeypatch.setattr("vimax.agents.prop_assets_generator.PropAssetsGenerator", _ForbiddenGen)
+    monkeypatch.setattr("vimax.agents.prop_assets_generator.prop_from_bank", lambda e: e)
+
+    total = asyncio.run(asset_gen.gen_prop_assets(image_adapter=object(), force=False, concurrency=1))
+    assert total == 1
+    assert qc_calls == 1
+    assert gen_calls == []
+
+
+def test_r4_6_p1_2_force_scene_period_and_cached_frame_preflight_alignment(tmp_path: Path, monkeypatch):
+    """P1-2：--force 预检必须计入已有分时段场景图，且普通缓存分镜帧返回 generate、锁保帧仍返回 locked."""
+    from step02a_frame_gen.main import _plan_frame_state
+
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    monkeypatch.setenv("ASSET_STYLE_STRICT", "1")
+    monkeypatch.setattr("shared.config.SCENE_NEAR_SHOT_ENABLED", True)
+
+    sdir = tmp_path / "global" / "scenes_bank"
+    sc_dir = sdir / "示例场景甲"
+    wide_p = _png(sc_dir / "wide.png", (11, 22, 33))
+    near_p = _png(sc_dir / "near.png", (22, 33, 44))
+    side_p = _png(sc_dir / "side.png", (33, 44, 55))
+    wn_p = _png(sc_dir / "wide_night.png", (5, 5, 20))
+    nn_p = _png(sc_dir / "near_night.png", (6, 6, 25))
+    sdir.mkdir(parents=True, exist_ok=True)
+    (sdir / "scenes_bank.json").write_text(
+        json.dumps({
+            "scenes": {
+                "示例场景甲": {
+                    "identifier": "示例场景甲",
+                    "wide_desc": "深夜石桥，月色冷蓝",
+                    "wide_image": str(wide_p.resolve()),
+                    "near_image": str(near_p.resolve()),
+                    "side_image": str(side_p.resolve()),
+                    "wide_image_video_style": "anime",
+                    "near_image_video_style": "anime",
+                    "side_image_video_style": "anime",
+                    "period_images": {
+                        "night": {
+                            "wide": str(wn_p.resolve()),
+                            "near": str(nn_p.resolve()),
+                            "video_style": "anime",
+                        }
+                    },
+                }
+            }
+        }, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    sbank = ab.SceneAssetsBank(sdir)
+    sbank.load(read_only=True)
+    pbank = ab.PropAssetsBank(tmp_path / "global" / "props_bank")
+    pbank.load(read_only=True)
+
+    scene_normal, _ = _plan_scene_prop_assets(
+        {"scenes": {"示例场景甲"}, "props": set()},
+        sbank, pbank, scene_views=["wide", "near", "side"], force=False,
+    )
+    assert scene_normal[0]["to_generate"] == []
+
+    scene_force, _ = _plan_scene_prop_assets(
+        {"scenes": {"示例场景甲"}, "props": set()},
+        sbank, pbank, scene_views=["wide", "near", "side"], force=True,
+    )
+    assert set(scene_force[0]["to_generate"]) == {"wide", "near", "side", "wide_night", "near_night"}
+    assert len(scene_force[0]["to_generate"]) == 5
+
+    # 分镜帧：非锁保缓存帧在 force=True 下为 generate，锁保帧在 force=True 下仍为 locked
+    shot_dir = tmp_path / "shots" / "1"
+    ff_path = _png(shot_dir / "first_frame.png", (100, 100, 100))
+    (shot_dir / "frame_hash.txt").write_text("dummy_hash", encoding="utf-8")
+    unit = {"index": 1, "ff_desc": "示例镜头"}
+
+    monkeypatch.setattr("shared.vimax_bridge._frame_is_protected", lambda *a, **k: False)
+    assert _plan_frame_state(unit, shot_dir, [], "first_frame", force=True) == "generate"
+
+    monkeypatch.setattr("shared.vimax_bridge._frame_is_protected", lambda *a, **k: True)
+    monkeypatch.setattr("shared.vimax_bridge._validate_frame", lambda *a, **k: True)
+    assert _plan_frame_state(unit, shot_dir, [], "first_frame", force=True) == "locked"
+    assert ff_path.is_file()
+
+
+def test_r4_6_p2_post_replace_digest_mismatch_rolls_back_formal_and_sidecar(tmp_path: Path, monkeypatch):
+    """P2-4：os.replace 之后目标图摘要失配时必须完整回滚原正式图与原 sidecar."""
+    import os as _os
+    from shared import image_qc as iqc
+
+    formal_img = _png(tmp_path / "prop.png", (10, 20, 30))
+    orig_img_bytes = formal_img.read_bytes()
+    orig_meta = build_qc_frame_meta({}, "first_frame", [], frame_path=formal_img)
+    write_sidecar(formal_img, QcResult(ok=True, has_hallucination=False, issues=[]),
+                  frame_meta=orig_meta, status="qc_passed")
+    orig_sc_bytes = iqc.sidecar_path(formal_img).read_bytes()
+
+    cand_img = _png(tmp_path / "prop_candidate_1.png", (200, 210, 220))
+    monkeypatch.setattr(iqc, "maybe_qc_sync", lambda *a, **k: QcResult(ok=True, has_hallucination=False, issues=[]))
+    outcome = asyncio.run(
+        asset_gen._qc_asset_image_outcome(
+            cand_img, "示例道具丑", "标准器物", empty_scene=False, asset_kind="prop", attempt=1,
+        )
+    )
+    assert outcome["status"] == "qc_passed"
+
+    real_replace = _os.replace
+
+    def _tamper_after_replace(src, dst):
+        real_replace(src, dst)
+        if Path(dst).resolve() == formal_img.resolve() and not Path(src).name.endswith(".bak"):
+            _png(Path(dst), (99, 11, 77))
+
+    monkeypatch.setattr("step02a_frame_gen.asset_gen.os.replace", _tamper_after_replace)
+    with pytest.raises(RuntimeError, match="installed image digest mismatch"):
+        asset_gen._atomic_install_image_and_sidecar(cand_img, formal_img, outcome)
+
+    assert formal_img.read_bytes() == orig_img_bytes
+    assert iqc.sidecar_path(formal_img).read_bytes() == orig_sc_bytes
+
+
+def test_r4_6_p2_scene_install_swap_and_portrait_fail_closed_guards(tmp_path: Path, monkeypatch):
+    """P2-4：场景图安装前换图阻断；肖像 sidecar 写入失败与 qc_state 异常均 fail-closed."""
+    from shared import image_qc as iqc
+    from shared.vimax_bridge_parts import paths_and_cache as pac
+
+    # 1) 场景图换图阻断
+    formal_scene = _png(tmp_path / "wide.png", (20, 30, 40))
+    orig_scene_bytes = formal_scene.read_bytes()
+    cand_scene = _png(tmp_path / "wide_candidate_1.png", (180, 190, 200))
+    monkeypatch.setattr(iqc, "maybe_qc_sync", lambda *a, **k: QcResult(ok=True, has_hallucination=False, issues=[]))
+    scene_out = asyncio.run(
+        asset_gen._qc_asset_image_outcome(
+            cand_scene, "示例场景乙", "空景庭院", empty_scene=True, asset_kind="scene", attempt=1,
+        )
+    )
+    assert scene_out["status"] == "qc_passed"
+    _png(cand_scene, (3, 4, 5))
+    with pytest.raises(RuntimeError, match="qc_stale|replaced before install"):
+        asset_gen._install_passed_asset_candidate(cand_scene, formal_scene, scene_out)
+    assert formal_scene.read_bytes() == orig_scene_bytes
+
+    # 2) 肖像 sidecar 写入失败阻断
+    cand_portrait = _png(tmp_path / "base_cand_fail.png", (120, 130, 140))
+    monkeypatch.setattr(iqc, "write_sidecar", lambda *a, **k: (_ for _ in ()).throw(OSError("disk full")))
+    out_write_fail = asyncio.run(
+        pac._qc_portrait_candidate(cand_portrait, "示例角色乙", "base", {"static_features": "标准外观"})
+    )
+    assert out_write_fail["status"] == "qc_sidecar_write_failed"
+
+    # 3) 肖像 qc_state 异常 fail-closed（绝不落回 qc_passed）
+    monkeypatch.setattr(iqc, "sidecar_path", lambda p: cand_portrait)  # 指向已存在文件
+    monkeypatch.setattr(iqc, "qc_state", lambda *a, **k: (_ for _ in ()).throw(RuntimeError("corrupt")))
+    st = pac._classify_portrait_qc_status(cand_portrait, QcResult(ok=True, has_hallucination=False, issues=[]))
+    assert st == "qc_state_check_error"
+
+
+def test_r4_6_p2_image_qc_status_does_not_bypass_stale_rule_version(tmp_path: Path, monkeypatch):
+    """P2-2：库内残留旧 image_qc_status='qc_rejected' 在旧规则版本 sidecar 下不短路，先走 recheck."""
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    monkeypatch.setenv("ASSET_STYLE_STRICT", "1")
+    bank, formal_img = _setup_prop_bank(tmp_path, ident="示例道具寅", style="anime", stale_sidecar=True)
+    entry = bank.get_prop("示例道具寅")
+    entry["image_qc_status"] = "qc_rejected"
+
+    elig = asset_gen.prop_recheck_eligibility(bank, "示例道具寅", force=False)
+    assert elig["action"] == "recheck"
+    assert elig["reason"] == "frame_qc_rule_version_mismatch"

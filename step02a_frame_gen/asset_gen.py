@@ -287,6 +287,38 @@ def _atomic_install_image_and_sidecar(candidate_path: Path, target_path: Path, o
     candidate_sidecar = candidate_path.with_name(f"{candidate_path.stem}_hallucination.json")
     target_sidecar = target_path.with_name(f"{target_path.stem}_hallucination.json")
 
+    from shared.image_qc import frame_identity, qc_state
+
+    expected_digest = str(
+        outcome.get("qc_digest") or (shot.get("_qc_pre_digest") if isinstance(shot, dict) else "") or ""
+    ).strip()
+    if candidate_sidecar.is_file():
+        try:
+            sc_state = qc_state(candidate_path)
+            sc_status = str((sc_state or {}).get("status") or "")
+        except Exception as exc:
+            raise RuntimeError(f"candidate sidecar unreadable before install: {exc}") from exc
+        if sc_status != "qc_passed":
+            raise RuntimeError(f"candidate sidecar not qc_passed before install: {sc_status}")
+        if not expected_digest:
+            try:
+                sc_data = json.loads(candidate_sidecar.read_text(encoding="utf-8"))
+                expected_digest = str(((sc_data.get("image") or {}).get("sha256")) or "").strip()
+            except Exception:
+                expected_digest = ""
+        if not expected_digest:
+            raise RuntimeError("candidate qc_digest missing before install")
+    if not expected_digest:
+        expected_digest = str((frame_identity(candidate_path) or {}).get("sha256") or "").strip()
+        if not expected_digest:
+            raise RuntimeError("candidate image digest unreadable before install")
+    pre_install_sha = str((frame_identity(candidate_path) or {}).get("sha256") or "").strip()
+    if not pre_install_sha or pre_install_sha != expected_digest:
+        raise RuntimeError(
+            f"candidate image replaced before install (expected={expected_digest[:10]}, "
+            f"actual={pre_install_sha[:10]})"
+        )
+
     same_file = candidate_path.resolve() == target_path.resolve()
     had_target = target_path.is_file()
     backup_img: Path | None = None
@@ -312,13 +344,29 @@ def _atomic_install_image_and_sidecar(candidate_path: Path, target_path: Path, o
                 )
                 shutil.copy2(target_path, archived_old)
             os.replace(candidate_path, target_path)
+        if expected_digest:
+            post_install_sha = str((frame_identity(target_path) or {}).get("sha256") or "").strip()
+            if not post_install_sha or post_install_sha != expected_digest:
+                raise RuntimeError(
+                    f"installed image digest mismatch (expected={expected_digest[:10]}, "
+                    f"actual={post_install_sha[:10]})"
+                )
         if result is not None:
             from shared.image_qc import build_qc_frame_meta, write_sidecar
             meta = build_qc_frame_meta(
                 shot, frame_kind, list(characters or ()),
                 frame_path=target_path, kf_index=outcome.get("kf_index"),
             )
-            write_sidecar(target_path, result, frame_meta=meta, status="qc_passed")
+            write_sidecar(
+                target_path, result,
+                pre_digest=expected_digest or None,
+                frame_meta=meta,
+                status="qc_passed",
+            )
+            if expected_digest:
+                post_state = str((qc_state(target_path) or {}).get("status") or "")
+                if post_state != "qc_passed":
+                    raise RuntimeError(f"installed sidecar not qc_passed after write: {post_state}")
         elif candidate_sidecar.is_file() and candidate_sidecar.resolve() != target_sidecar.resolve():
             os.replace(candidate_sidecar, target_sidecar)
         elif not same_file:
@@ -427,22 +475,24 @@ async def _qc_asset_image_outcome(
             print(f"[ASSET] {ident} 资产图 QC 凭据写入失败，保留原图并阻断登记/重画: {err_msg}")
             return {"status": "qc_sidecar_write_failed", "critical": False,
                     "result": result, "shot": shot, "error": err_msg}
+        qc_digest = str(shot.get("_qc_pre_digest") or "")
         if not shot.get("_qc_sidecar_written"):
             _persist_asset_qc_sidecar(asset_path, result, shot, overwrite=False)
-        if preserve_on_reject:
+        if not critical:
             try:
                 from shared.image_qc import qc_state
                 _disk_status = str(qc_state(asset_path).get("status") or "")
             except Exception:
                 _disk_status = ""
             if _disk_status == "qc_stale":
-                print(f"[ASSET] {ident} 既有正式资产图复检期间文件发生变化（qc_stale），保留原图，不登记不重画")
-                return {"status": "qc_stale", "critical": False, "result": result, "shot": shot}
+                print(f"[ASSET] {ident} 资产图 QC 期间文件发生变化（qc_stale），保留原图，不登记不重画")
+                return {"status": "qc_stale", "critical": False, "result": result,
+                        "shot": shot, "qc_digest": qc_digest}
         if critical:
             if preserve_on_reject:
                 print(f"[ASSET] {ident} 既有正式资产图复检 QC critical，已更新裁决并原位保留原图，待新候选通过后替换")
                 return {"status": "qc_rejected", "critical": True, "result": result,
-                        "shot": shot, "archived": ""}
+                        "shot": shot, "archived": "", "qc_digest": qc_digest}
             archived_path = None
             if asset_path.is_file():
                 try:
@@ -479,9 +529,11 @@ async def _qc_asset_image_outcome(
             else:
                 print(f"[ASSET] {ident} 资产图 QC critical，原路径已不存在，将重生成")
             return {"status": "qc_rejected", "critical": True, "result": result,
-                    "shot": shot, "archived": str(archived_path) if archived_path else ""}
+                    "shot": shot, "archived": str(archived_path) if archived_path else "",
+                    "qc_digest": qc_digest}
         status = _classify_asset_qc_status(asset_path, result)
-        return {"status": status, "critical": False, "result": result, "shot": shot}
+        return {"status": status, "critical": False, "result": result,
+                "shot": shot, "qc_digest": qc_digest}
     except AssetArchiveError:
         raise
     except Exception as e:

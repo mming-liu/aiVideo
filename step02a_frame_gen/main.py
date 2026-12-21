@@ -520,7 +520,8 @@ class _ConsoleLogger:
 
 
 def _plan_frame_state(unit: dict, shot_dir: Path, characters: list,
-                      frame_kind: str, *, spatial_context: dict | None = None) -> str:
+                      frame_kind: str, *, spatial_context: dict | None = None,
+                      force: bool = False) -> str:
     """plan-only 帧缓存判据：文件存在 + 内容哈希匹配（只读，不创建参考表）.
 
     旧实现只看文件是否存在，导致“改了 prompt 组装但哈希未命中”的旧帧在预检里
@@ -547,6 +548,8 @@ def _plan_frame_state(unit: dict, shot_dir: Path, characters: list,
     if (_frame_is_protected(unit, path, frame_kind)
             and _validate_frame(str(path))):
         return "locked"
+    if force:
+        return "generate"
     if not hash_path.is_file():
         return "generate"
     try:
@@ -660,13 +663,13 @@ def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
             near_ok = ((not SCENE_NEAR_SHOT_ENABLED)
                        or (isinstance(rec, dict) and rec.get("near")
                            and Path(rec["near"]).is_file()))
-            if not (style_ok and wide_ok and near_ok):
+            if force or not (style_ok and wide_ok and near_ok):
                 missing_periods.append(period)
         for period in missing_periods:
             to_generate.append("wide_" + period)
             if SCENE_NEAR_SHOT_ENABLED:
                 to_generate.append("near_" + period)
-            reasons["wide_" + period] = "period_missing"
+            reasons["wide_" + period] = "forced" if force else "period_missing"
         scene_plan.append({"scene": sid, "to_generate": to_generate, "reasons": reasons,
                            "missing_periods": missing_periods})
 
@@ -1032,14 +1035,22 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
         want_kf = frames is None or any(str(f).startswith("kf") for f in frames)
         if want_ff:
             row["ff"] = _plan_frame_state(unit, shot_dir, _hash_characters, "first_frame",
-                                            spatial_context=_spatial_ctx)
+                                            spatial_context=_spatial_ctx, force=force)
         if want_lf:
             row["lf"] = _plan_frame_state(unit, shot_dir, _hash_characters, "last_frame",
-                                            spatial_context=_spatial_ctx)
+                                            spatial_context=_spatial_ctx, force=force)
         if want_kf:
             expected = sum(1 for k in (unit.get("keyframes") or [])
                            if isinstance(k, dict) and str(k.get("desc") or "").strip())
-            cached = len(list(shot_dir.glob("keyframe_*.png")))
+            kf_files = list(shot_dir.glob("keyframe_*.png"))
+            if force:
+                from shared.vimax_bridge import _frame_is_protected, _validate_frame
+                cached = sum(
+                    1 for kf_p in kf_files
+                    if _frame_is_protected(unit, kf_p, "keyframe") and _validate_frame(str(kf_p))
+                )
+            else:
+                cached = len(kf_files)
             row["kf"] = {"expected": expected, "cached": cached}
         frame_plan.append(row)
 

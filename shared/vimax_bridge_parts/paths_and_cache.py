@@ -363,6 +363,15 @@ def _portrait_qc_attempts() -> int:
 
 
 def _classify_portrait_qc_status(candidate_path: Path, result) -> str:
+    sidecar_status = ""
+    try:
+        from shared.image_qc import qc_state, sidecar_path
+        if sidecar_path(Path(candidate_path)).is_file():
+            sidecar_status = str((qc_state(candidate_path) or {}).get("status") or "")
+    except Exception:
+        return "qc_state_check_error"
+    if sidecar_status == "qc_stale":
+        return "qc_stale"
     if result is not None:
         err = str(getattr(result, "error", "") or "").strip().lower()
         if getattr(result, "not_run", False) or err in ("skipped", "qc_provider=off"):
@@ -376,7 +385,11 @@ def _classify_portrait_qc_status(candidate_path: Path, result) -> str:
             for i in (getattr(result, "issues", None) or ())
         ):
             return "qc_rejected"
+        if sidecar_status and sidecar_status != "qc_passed":
+            return sidecar_status
         return "qc_passed"
+    if sidecar_status:
+        return sidecar_status
     return "qc_not_run"
 
 
@@ -417,10 +430,20 @@ async def _qc_portrait_candidate(
         _bridge_log(f"  [bank] {identifier} {view} 肖像质检异常（attempt={attempt}）: {e}")
         return {"status": "qc_call_failed", "critical": False, "result": shot.get("_qc_last"), "shot": shot}
     result = shot.get("_qc_last")
+    qc_digest = str(shot.get("_qc_pre_digest") or "")
+    if shot.get("_qc_sidecar_write_error"):
+        return {
+            "status": "qc_sidecar_write_failed",
+            "critical": False,
+            "result": result,
+            "shot": shot,
+            "qc_digest": qc_digest,
+            "error": str(shot.get("_qc_sidecar_write_error")),
+        }
     if critical:
-        return {"status": "qc_rejected", "critical": True, "result": result, "shot": shot}
+        return {"status": "qc_rejected", "critical": True, "result": result, "shot": shot, "qc_digest": qc_digest}
     status = _classify_portrait_qc_status(candidate_path, result)
-    return {"status": status, "critical": False, "result": result, "shot": shot}
+    return {"status": status, "critical": False, "result": result, "shot": shot, "qc_digest": qc_digest}
 
 
 def _archive_rejected_portrait(
@@ -555,6 +578,11 @@ async def _maybe_qc_frame(shot: dict, frame_path: str | None, frame_kind: str,
         # 绝不给新图写有效 PASS。
         pre = frame_identity(frame_path)
         pre_digest = pre.get("sha256") or None
+        try:
+            if isinstance(shot, dict) and pre_digest:
+                shot["_qc_pre_digest"] = pre_digest
+        except Exception:
+            pass
         frame_meta = build_qc_frame_meta(
             shot, frame_kind, characters, kf_index=kf_index, frame_path=frame_path,
             spatial_context=spatial_context,
