@@ -462,7 +462,7 @@ def test_prompt_declares_new_checks_and_hints():
     for marker in ("vehicle_scale_shrunk", "support_surface_mismatch",
                    "unspecified_prop_visible", "needs_review",
                    "evidence", "confidence", "1.5 倍肩宽", "不是硬线",
-                   "斜视", "遮挡", "局部出画", "单人舟",
+                   "斜视", "遮挡", "局部出画", "合法单人载具",
                    "vehicle_hull", "构图允许", "承载面", "显著"):
         assert marker in prompt, marker
 

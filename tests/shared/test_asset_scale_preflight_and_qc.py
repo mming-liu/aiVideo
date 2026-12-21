@@ -527,10 +527,14 @@ def test_p3_gen_scene_assets_decouples_movable_props_in_wide_and_near_prompts(tm
     )
     pbank.save()
 
+    async def _qc_pass(*args, **kwargs):
+        return {"status": "qc_passed", "critical": False, "result": None, "shot": {}}
+
     monkeypatch.setattr(asset_gen, "SceneAssetsBank", lambda: assets_bank.SceneAssetsBank(str(scenes_dir)))
     monkeypatch.setattr(asset_gen, "PropAssetsBank", lambda: assets_bank.PropAssetsBank(str(props_dir)))
     monkeypatch.setattr(asset_gen, "ASSET_GEN_ENABLED", True)
     monkeypatch.setattr(asset_gen, "SCENE_NEAR_SHOT_ENABLED", True)
+    monkeypatch.setattr(asset_gen, "_qc_asset_image_outcome", _qc_pass)
 
     captured_prompts: list[str] = []
 

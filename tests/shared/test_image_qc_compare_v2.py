@@ -1028,18 +1028,18 @@ def test_compare_v2_prompt_includes_plaque_exemption_and_scale_style_guards():
     prompt = build_compare_v2_prompt(["出镜角色：甲"], expected_count=1)
     assert "conservative 豁免" in prompt
     assert "自然建筑匾额" in prompt
-    assert "船只缩水成单人澡盆" in prompt
-    assert "无马孤立或悬空车架" in prompt
-    assert "3D 写实与 2D 卡通画风跳变" in prompt
-    # WP1-2：必须显式要求逐人清点（含车篷上方/远景/半身遮挡/分身）+ 3 类新故障项
-    for marker in ("person_count_breakdown", "分身", "车篷", "远景",
+    assert "狭小容器" in prompt
+    assert "缺失支撑或悬空结构" in prompt
+    assert "写实与卡通画风跳变" in prompt
+    # WP1-2：必须显式要求逐人清点（含载具/远景/半身遮挡/分身）+ 3 类新故障项
+    for marker in ("person_count_breakdown", "分身", "载具", "远景",
                    "duplicate_character_clone", "subject_edge_crop",
                    "body_overlap_trample", "踩"):
         assert marker in prompt, marker
     # WP2b（2026-12-10 补充工单第 3 项）：比例/落脚/串物三类独立判据 + needs_review 协议
     for marker in ("vehicle_scale_shrunk", "support_surface_mismatch",
                    "unspecified_prop_visible", "1.5 倍肩宽", "不是硬线",
-                   "斜视", "遮挡", "局部出画", "单人舟", "vehicle_hull",
+                   "斜视", "遮挡", "局部出画", "合法单人载具", "vehicle_hull",
                    "needs_review", "confidence"):
         assert marker in prompt, marker
 

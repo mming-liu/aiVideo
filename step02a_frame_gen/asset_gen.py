@@ -133,8 +133,10 @@ def _build_asset_qc_shot(
     asset_kind: str = "",
     aliases: list[str] | tuple[str, ...] | None = None,
     category: str = "",
+    view: str = "",
+    video_style: str = "",
 ) -> dict:
-    """构造资产图 QC 上下文：为白底独立道具显式声明目标主体与允许入画范围."""
+    """构造资产图 QC 上下文：按图片类型分轨声明 asset_qc_spec（prop / empty_scene / style_anchor / portrait）."""
     kind = str(asset_kind or "").strip().lower() or ("scene" if empty_scene else "prop")
     shot: dict = {
         "index": ident,
@@ -142,7 +144,7 @@ def _build_asset_qc_shot(
         "main_subject": ident,
         "core_keywords": [desc[:40]] if desc else [],
     }
-    if kind == "prop":
+    if kind in ("prop", "prop_asset"):
         allowed_props: list[str] = []
         for candidate in [ident, *(aliases or ())]:
             token = str(candidate or "").strip()
@@ -155,6 +157,29 @@ def _build_asset_qc_shot(
             "category": str(category or "").strip(),
             "appearance": str(desc or "").strip(),
             "expected_persons": 0,
+        }
+    elif kind in ("style_anchor", "style"):
+        shot["asset_qc_spec"] = {
+            "mode": "style_anchor",
+            "appearance": str(desc or "").strip(),
+            "video_style": str(video_style or "").strip(),
+            "expected_persons": 0,
+        }
+    elif kind in ("scene", "empty_scene", "scene_asset"):
+        shot["asset_qc_spec"] = {
+            "mode": "empty_scene",
+            "target_scene": str(ident or "").strip(),
+            "view": str(view or "").strip(),
+            "appearance": str(desc or "").strip(),
+            "expected_persons": 0,
+        }
+    elif kind in ("portrait", "character_portrait"):
+        shot["asset_qc_spec"] = {
+            "mode": "character_portrait",
+            "target_character": str(ident or "").strip(),
+            "view": str(view or "base").strip(),
+            "appearance": str(desc or "").strip(),
+            "expected_persons": 1,
         }
     return shot
 
@@ -278,6 +303,37 @@ def _install_passed_prop_candidate(candidate_path: Path, prop_path: Path,
     return asset
 
 
+def _install_passed_asset_candidate(candidate_path: Path, target_path: Path, outcome: dict) -> None:
+    """仅 qc_passed：原子替换正式场景/资产图并写入有效 sidecar."""
+    candidate_path = Path(candidate_path)
+    target_path = Path(target_path)
+    result = outcome.get("result")
+    shot = outcome.get("shot") or {}
+    if candidate_path.resolve() != target_path.resolve():
+        os.replace(candidate_path, target_path)
+    candidate_sidecar = candidate_path.with_name(f"{candidate_path.stem}_hallucination.json")
+    target_sidecar = target_path.with_name(f"{target_path.stem}_hallucination.json")
+    wrote_target_sidecar = False
+    try:
+        if result is not None:
+            from shared.image_qc import build_qc_frame_meta, write_sidecar
+            meta = build_qc_frame_meta(shot, "first_frame", [], frame_path=target_path)
+            write_sidecar(target_path, result, frame_meta=meta, status="qc_passed")
+            wrote_target_sidecar = True
+    except Exception:
+        wrote_target_sidecar = False
+    if not wrote_target_sidecar and candidate_sidecar.is_file():
+        try:
+            os.replace(candidate_sidecar, target_sidecar)
+        except Exception:
+            pass
+    if candidate_sidecar.is_file() and candidate_sidecar.exists():
+        try:
+            candidate_sidecar.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
 async def _qc_asset_image_outcome(
     asset_path: Path,
     ident: str,
@@ -287,6 +343,8 @@ async def _qc_asset_image_outcome(
     asset_kind: str = "",
     aliases: list[str] | tuple[str, ...] | None = None,
     category: str = "",
+    view: str = "",
+    video_style: str = "",
     attempt: int = 1,
 ) -> dict:
     """资产图 QC 的结构化结果（status/critical/result/shot/archived）."""
@@ -299,6 +357,8 @@ async def _qc_asset_image_outcome(
             asset_kind=asset_kind,
             aliases=aliases,
             category=category,
+            view=view,
+            video_style=video_style,
         )
         try:
             critical = await _maybe_qc_frame(
@@ -369,22 +429,15 @@ async def _qc_asset_image(
     asset_kind: str = "",
     aliases: list[str] | tuple[str, ...] | None = None,
     category: str = "",
+    view: str = "",
+    video_style: str = "",
     attempt: int = 1,
 ) -> bool:
-    """资产图内容质检（B8 修复 08-11 + S7-PRE P1 明确目标主体与驳回归档）.
-
-    复用 shared/vimax_bridge._maybe_qc_frame 的视觉质检（shared/image_qc）：
-    - 场景 wide/near 图（禁止人物）：empty_scene=True → QC 检查空镜出人
-    - 道具 prop 图（白底棚拍）：显式声明 `asset_qc_spec`（目标道具名/别名/规格/期望 0 人），
-      使目标道具本身属于明确允许入画主体，同时严格拦截多余人物、手部/手指、水印/文字
-      与除目标道具外的无关多余道具。
-    质检通过（ok=True 且无 critical）返回 False（不需要重生成）；检出 critical
-    时先将驳回原图与驳回原因归档到 `_qc_rejected/`，再删除目标路径并返回 True
-    触发重试。软失败（router 缺失/超时）返回 False（不阻断，保持既有行为）。
-    """
+    """资产图内容质检（复用 _qc_asset_image_outcome）."""
     outcome = await _qc_asset_image_outcome(
         asset_path, ident, desc, empty_scene,
-        asset_kind=asset_kind, aliases=aliases, category=category, attempt=attempt,
+        asset_kind=asset_kind, aliases=aliases, category=category,
+        view=view, video_style=video_style, attempt=attempt,
     )
     return bool(outcome.get("critical"))
 
@@ -823,12 +876,48 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
             generated: list[str] = []
             period_updates: dict[str, dict] = {}
 
+            scene_desc = str(entry.get("wide_desc") or entry.get("description") or "")[:300]
+            near_desc = str(entry.get("near_desc") or scene_desc)[:300]
+
+            async def _gen_scene_view(target_path: Path, view_label: str, desc_text: str, gen_fn) -> bool:
+                """QC-R2：常规场景图统一先落独立候选路径 + empty_scene 视觉 QC，仅 qc_passed 才原子安装为正式图."""
+                attempts = _qc_attempts()
+                for attempt in range(1, 1 + attempts):
+                    cand = target_path.with_name(f"{target_path.stem}_candidate_{attempt}{target_path.suffix}")
+                    img_out = await gen_fn(cand)
+                    if img_out is None or not _save_image(img_out, cand):
+                        return False
+                    outcome = await _qc_asset_image_outcome(
+                        cand,
+                        ident,
+                        desc_text,
+                        empty_scene=True,
+                        asset_kind="scene",
+                        view=view_label,
+                        attempt=attempt,
+                    )
+                    status = str(outcome.get("status") or "")
+                    if status == "qc_rejected":
+                        continue
+                    if status == "qc_passed":
+                        _install_passed_asset_candidate(cand, target_path, outcome)
+                        return True
+                    logger.warn(
+                        f"[ASSET] 场景 {ident} {view_label} 视觉 QC 未通过（{status}）："
+                        f"保留候选 {cand} 供重验/复核，不覆盖正式图、不登记"
+                    )
+                    return False
+                return False
+
             wide_path = Path(approved["wide"]) if "wide" in approved else scene_dir / "wide.png"
             if "wide" in missing:
                 try:
-                    img_out = await gen.generate_wide(scene, save_path=str(wide_path))
-                    if not _save_image(img_out, wide_path):
-                        logger.warn(f"[ASSET] 场景 {ident} 大场景图生成失败，跳过该场景")
+                    ok_wide = await _gen_scene_view(
+                        wide_path, "wide", scene_desc,
+                        lambda p: gen.generate_wide(scene, save_path=str(p)),
+                    )
+                    if not ok_wide:
+                        logger.warn(f"[ASSET] 场景 {ident} 大场景图未通过生成/QC，跳过该场景")
                         return None
                     assets["wide"] = {"path": str(wide_path.resolve()),
                                       "description": f"{ident} 大场景建立镜头参考图"}
@@ -846,8 +935,11 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
             near_path = Path(approved["near"]) if "near" in approved else scene_dir / "near.png"
             if "near" in missing and not (_fail_fast_enabled() and _FAIL_FAST_TRIP):
                 try:
-                    img_out = await gen.generate_near(scene, str(wide_path), save_path=str(near_path))
-                    if img_out is not None and _save_image(img_out, near_path):
+                    ok_near = await _gen_scene_view(
+                        near_path, "near", near_desc,
+                        lambda p: gen.generate_near(scene, str(wide_path), save_path=str(p)),
+                    )
+                    if ok_near:
                         assets["near"] = {"path": str(near_path.resolve()),
                                           "description": f"{ident} 近景功能场景参考图"}
                         generated.append("near")
@@ -862,8 +954,11 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
             side_path = Path(approved["side"]) if "side" in approved else scene_dir / "side.png"
             if "side" in missing and not (_fail_fast_enabled() and _FAIL_FAST_TRIP):
                 try:
-                    img_out = await gen.generate_side(scene, str(wide_path), save_path=str(side_path))
-                    if img_out is not None and _save_image(img_out, side_path):
+                    ok_side = await _gen_scene_view(
+                        side_path, "side", scene_desc,
+                        lambda p: gen.generate_side(scene, str(wide_path), save_path=str(p)),
+                    )
+                    if ok_side:
                         assets["side"] = {"path": str(side_path.resolve()),
                                           "description": f"{ident} 侧面全景参考图"}
                         generated.append("side")
@@ -884,13 +979,19 @@ async def gen_scene_assets(image_adapter, force: bool = False, hallucinated_ids:
                 p_near = scene_dir / f"near_{p}.png"
                 p_rec: dict[str, str] = {"video_style": _cur_style} if _cur_style else {}
                 try:
-                    img_out = await gen.generate_wide(p_scene, save_path=str(p_wide))
-                    if _save_image(img_out, p_wide):
+                    ok_pw = await _gen_scene_view(
+                        p_wide, f"wide_{p}", scene_desc,
+                        lambda cp, _ps=p_scene: gen.generate_wide(_ps, save_path=str(cp)),
+                    )
+                    if ok_pw:
                         p_rec["wide"] = str(p_wide.resolve())
                         logger.info(f"[ASSET] 场景 {ident}[{p}] 大场景图 -> {p_wide}")
                         if SCENE_NEAR_SHOT_ENABLED:
-                            n_out = await gen.generate_near(p_scene, str(p_wide), save_path=str(p_near))
-                            if n_out is not None and _save_image(n_out, p_near):
+                            ok_pn = await _gen_scene_view(
+                                p_near, f"near_{p}", near_desc,
+                                lambda cp, _ps=p_scene, _pw=p_wide: gen.generate_near(_ps, str(_pw), save_path=str(cp)),
+                            )
+                            if ok_pn:
                                 p_rec["near"] = str(p_near.resolve())
                                 logger.info(f"[ASSET] 场景 {ident}[{p}] 近景图 -> {p_near}")
                         period_updates[p] = p_rec
@@ -1248,9 +1349,12 @@ async def gen_style_anchor_only(scene_prompt: "str | None" = None, *, plan_only:
     if not _save_image(img, candidate):
         raise RuntimeError(f"风格锚点候选图保存失败: {candidate}")
 
-    # 2) 空镜质检（QC-R1 P0-3）：严格要求 qc_passed 且无 critical，
+    # 2) 空镜质检（QC-R1 P0-3 + QC-R2 style_anchor 分轨）：严格要求 qc_passed 且无 critical，
     # 任何 qc_rejected / qc_needs_review / qc_call_failed / qc_not_run 一律拒收，风格库保持原样。
-    qc_outcome = await _qc_asset_image_outcome(candidate, "风格锚点", prompt_base[:120], empty_scene=True)
+    qc_outcome = await _qc_asset_image_outcome(
+        candidate, "风格锚点", prompt_base[:120],
+        empty_scene=True, asset_kind="style_anchor", video_style=video_style,
+    )
     qc_status = str(qc_outcome.get("status") or "qc_not_run")
     critical = bool(qc_outcome.get("critical"))
     report["qc_status"] = qc_status

@@ -178,6 +178,12 @@ def _run_build(monkeypatch, script_path: Path, work: Path, http: _FakeHttp):
     monkeypatch.setattr(requests, "get", http.get)
     from shared.vimax_adapters import ImageGeneratorAiVideoAdapter
     from shared.vimax_bridge import build_working_dir
+    from shared.vimax_bridge_parts import paths_and_cache as pc
+
+    async def _qc_pass(*args, **kwargs):
+        return {"status": "qc_passed", "critical": False, "result": None, "shot": {}}
+
+    monkeypatch.setattr(pc, "_qc_portrait_candidate", _qc_pass)
     asyncio.run(build_working_dir(script_path, work, ImageGeneratorAiVideoAdapter(),
                                   force_first_frame=False, skip_frames=True))
 

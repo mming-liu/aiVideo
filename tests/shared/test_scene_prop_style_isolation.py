@@ -366,6 +366,7 @@ class _Logger:
     warn = info
     warning = info
     error = info
+    verbose = info
 
 
 def _install_fake_gen(monkeypatch, bank):
@@ -391,11 +392,15 @@ def _install_fake_gen(monkeypatch, bank):
             self.calls.append(("side", Path(wide)))
             return Image.frombytes("RGB", (128, 128), os.urandom(128 * 128 * 3))
 
+    async def _qc_pass(*args, **kwargs):
+        return {"status": "qc_passed", "critical": False, "result": None, "shot": {}}
+
     monkeypatch.setattr(sag, "SceneAssetsGenerator", _Factory)
     monkeypatch.setattr(sag, "scene_assets_from_bank", lambda entry: {})
     monkeypatch.setattr(asset_gen, "SceneAssetsBank", lambda: bank)
     monkeypatch.setattr(asset_gen, "ASSET_GEN_ENABLED", True)
     monkeypatch.setattr(asset_gen, "SCENE_NEAR_SHOT_ENABLED", True)
+    monkeypatch.setattr(asset_gen, "_qc_asset_image_outcome", _qc_pass)
     monkeypatch.setattr("shared.tee_logger.get_logger", lambda *a, **k: _Logger())
     return holder
 
@@ -519,5 +524,6 @@ def test_selected_shots_only_plan_and_generate_selected_scene_periods(tmp_path, 
     monkeypatch.setattr(asset_gen, "SCENE_NEAR_SHOT_ENABLED", False)
     assert asyncio.run(asset_gen.gen_scene_assets(
         object(), script=script, only_shot_ids={1})) == 1
-    assert [(view, path.name) for view, path in holder["gen"].calls] == [("wide", "wide_dusk.png")]
+    assert [(view, path.name) for view, path in holder["gen"].calls] == [("wide", "wide_dusk_candidate_1.png")]
+    assert Path(bank.get_scene(ident)["period_images"]["dusk"]["wide"]).name == "wide_dusk.png"
     assert "night" not in bank.get_scene(ident)["period_images"]

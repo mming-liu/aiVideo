@@ -135,10 +135,10 @@ def read_sidecar(frame_path: str | Path) -> dict | None:
 
 QC_CONTRACT_VERSION = 3
 QC_PROMPT_VERSION = "2026-11-27.f2"
-# compare_v2 协议版本：QC-R1（P0-1/P0-2）升级至 visual_evidence_v9，收口持物 actor 强绑定、
-# 父子裁决一致性、unspecified_prop_visible 必检，并将硬门策略表/适用检查集/证据置信度门槛
-# 纳入规则指纹，使历史 visual_evidence_v8 及更早 sidecar 自动失效；legacy 协议无变化。
-COMPARE_QC_PROTOCOL = "visual_evidence_v9"
+# compare_v2 协议版本：QC-R2 升级至 visual_evidence_v10，引入 5 类图片独立协议分轨
+# （story_frame / prop_asset / empty_scene / style_anchor / character_portrait）与去题材化提示词，
+# 并将 5 类分轨契约哈希纳入规则指纹，使历史 visual_evidence_v9 及更早 sidecar 自动失效；legacy 协议无变化。
+COMPARE_QC_PROTOCOL = "visual_evidence_v10"
 REQUEST_SNAPSHOT_SCHEMA = 1
 
 #: 图片 QC 模式（Q05）：`compare_v2` = **默认**单次多图并排对比路径；
@@ -149,14 +149,16 @@ QC_IMAGE_MODES = ("legacy", "compare_v2")
 
 
 def _compare_v2_policy_hash() -> str:
-    """QC-R1 (P0-2)：对 compare_v2 硬门策略表、适用检查集与持有人绑定规则求稳定短指纹."""
+    """QC-R1/QC-R2：对 compare_v2 硬门策略表、5 类图片分轨契约与持有人绑定规则求稳定短指纹."""
     from shared.image_qc_parts import compare_v2 as _cv2
+    from shared.image_qc_parts.image_profiles import profile_contracts_fingerprint
     from shared.image_qc_parts.qc_policy import COMPARE_V2_HARD_GATE_CATEGORIES
 
     payload = {
         "hard_gate": sorted(COMPARE_V2_HARD_GATE_CATEGORIES),
         "legacy_checks": list(_cv2._LEGACY_CHECK_FIELDS),
         "evidence_checks": list(_cv2._EVIDENCE_GATED_FIELDS),
+        "profile_contracts": profile_contracts_fingerprint(),
         "holder_binding": "strict_actor_v1",
         "parent_child_consistency": "all_visual_facts_v1",
         "mandatory_unspecified_prop": True,

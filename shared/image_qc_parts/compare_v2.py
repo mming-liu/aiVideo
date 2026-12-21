@@ -22,12 +22,12 @@ WP2b（2026-12-10 补充工单第 3 项）：比例/落脚/串物分开判——
   比较「同深度处可见横向空间 vs 人物体量」，只有可见证据（visible_span /
   person_volume / reference）+ 置信度达标 + 有容量投影时才 critical；证据不足 →
   needs_review（sidecar=qc_needs_review，不放行、不重抽）；`1.5 倍肩宽` 仅 prompt
-  提示，不设全局数值硬线，斜视/遮挡/局部出画/合法单人舟不得误杀。
+  提示，不设全局数值硬线，斜视/遮挡/局部出画/合法单人载具不得误杀。
 - `support_surface_mismatch`：脚/身体必须落在 frame spec 指定 support 承载面
   （不要求全入画）；明确证据才 critical，其余 needs_review。
-- `unspecified_prop_visible`：本帧未允许的盘/炉/酒菜等「容量举例物件」显著入画
+- `unspecified_prop_visible`：本帧未允许的额外物件显著入画
   才 critical；非显著只记 warning 视觉风险；证据不足 needs_review。
-- `subject_edge_crop` 显式豁免：构图允许出画的船体/车体（`crop_subject=
+- `subject_edge_crop` 显式豁免：构图允许出画的载具主体（`crop_subject=
   vehicle_hull`）不算切边。
 """
 from __future__ import annotations
@@ -36,10 +36,9 @@ import inspect
 import json
 import re
 import os
-import tempfile
 from pathlib import Path
 
-from PIL import Image, ImageDraw
+from PIL import Image
 
 from shared.frame_world_projection import (
     frame_hair_override,
@@ -50,32 +49,49 @@ from shared.frame_world_projection import (
     visible_persistent_states,
 )
 from shared.image_qc_parts._facade import facade
+from shared.image_qc_parts.compare_canvas import (  # noqa: F401
+    DEFAULT_LABEL_PREV,
+    DEFAULT_LABEL_REF,
+    DEFAULT_LABEL_TARGET,
+    MAX_COMPARE_REF_PANELS,
+    SHEET_BG,
+    SHEET_FONT_ENV,
+    SHEET_GAP,
+    SHEET_LABEL_COLOR,
+    SHEET_MARGIN,
+    SHEET_MAX_SIDE,
+    SHEET_PANEL_MAX_H,
+    SHEET_PANEL_MIN_H,
+    SHEET_TARGET_BORDER,
+    SHEET_TARGET_BORDER_COLOR,
+    SHEET_TMP_PREFIX,
+    _center_text,
+    _load_panel,
+    _load_sheet_font,
+    compose_qc_comparison_sheet,
+)
 from shared.image_qc_parts.contract_and_sidecar import (
     QcIssue,
     QcResult,
     _compare_inputs_digest,
     parse_nonneg_int_env,
 )
+from shared.image_qc_parts.image_profiles import (  # noqa: F401
+    ALL_IMAGE_PROFILES,
+    IMAGE_PROFILE_CHARACTER_PORTRAIT,
+    IMAGE_PROFILE_EMPTY_SCENE,
+    IMAGE_PROFILE_PROP_ASSET,
+    IMAGE_PROFILE_STORY_FRAME,
+    IMAGE_PROFILE_STYLE_ANCHOR,
+    build_profile_prompt,
+    get_image_profile_contract,
+    is_incomplete_profile_protocol,
+    normalize_image_profile,
+    resolve_image_profile,
+)
 
-# ── 对比画布参数（纯本地 Pillow，0 费用）────────────────────────────────
-SHEET_MAX_SIDE = 1536          # 对比图长边上限（与 VLM 输入成本/可读性平衡）
-SHEET_MARGIN = 8               # 画布外边距
-SHEET_GAP = 8                  # 相邻画格间距
-SHEET_PANEL_MAX_H = 1024       # 单格高度上限（单图场景）
-SHEET_PANEL_MIN_H = 120        # 单格高度下限（保证标签与主体可辨识）
-SHEET_TARGET_BORDER = 4        # TARGET 高亮边框宽度
-SHEET_TARGET_BORDER_COLOR = (230, 60, 60)
-SHEET_BG = (250, 250, 250)
-SHEET_LABEL_COLOR = (20, 20, 20)
-SHEET_TMP_PREFIX = "qc_compare_v2_"
-SHEET_FONT_ENV = "QC_COMPARE_SHEET_FONT"
-MAX_COMPARE_REF_PANELS = 3
 _WIDE_PANEL_ASPECT_THRESHOLD = 1.35
 _MIN_TARGET_WIDTH_PX = 280
-
-DEFAULT_LABEL_REF = "参考图{}"
-DEFAULT_LABEL_PREV = "上游基准帧"
-DEFAULT_LABEL_TARGET = "待检帧 TARGET"
 
 #: 5 个严格 JSON 检查项 → legacy 兼容 issue category（severity 一律 critical）。
 #: WP1-2（2026-12-10）：新增 3 类**硬拦截视觉故障**——同角色分身、主体画框裁切、
@@ -150,188 +166,7 @@ _NEEDS_REVIEW_CATEGORY = "needs_review"
 
 
 
-# ============================================================================
-# 对比画布
-# ============================================================================
-
-def _load_panel(path) -> Image.Image:
-    """读取图片并转 RGB（保持原宽高比；文件不可读时抛异常，由调用方失败收口）."""
-    with Image.open(path) as img:
-        return img.convert("RGB")
-
-
-def _load_sheet_font(size: int):
-    """中文标签字体：env 指定 > 常见系统中文字体 > PIL 默认字体（后者 CJK 可能缺字形）."""
-    from PIL import ImageFont
-
-    candidates: list[str] = []
-    env_font = os.getenv(SHEET_FONT_ENV, "").strip()
-    if env_font:
-        candidates.append(env_font)
-    candidates.extend([
-        "C:/Windows/Fonts/msyh.ttc",
-        "C:/Windows/Fonts/msyhbd.ttc",
-        "C:/Windows/Fonts/simhei.ttf",
-        "C:/Windows/Fonts/arial.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/System/Library/Fonts/PingFang.ttc",
-    ])
-    for candidate in candidates:
-        try:
-            if candidate and Path(candidate).is_file():
-                return ImageFont.truetype(str(candidate), size)
-        except Exception:
-            continue
-    try:
-        return ImageFont.load_default(size)
-    except TypeError:  # Pillow < 10.1：load_default 不支持 size
-        return ImageFont.load_default()
-
-
-def _center_text(draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int],
-                 text: str, font, fill) -> None:
-    """在 box 内水平居中绘制单行文本（越界时截断），不抛异常."""
-    try:
-        left, top, right, bottom = box
-        width = draw.textlength(text, font=font)
-        max_w = max(1, right - left)
-        while text and width > max_w:
-            text = text[:-1]
-            width = draw.textlength(text, font=font)
-        draw.text((left + (max_w - width) / 2, top), text, font=font, fill=fill)
-    except Exception:
-        pass
-
-
-def compose_qc_comparison_sheet(frame_path, *, ref_paths=None,
-                                prev_frame_path=None, labels=None,
-                                panel_specs=None) -> Path:
-    """把本帧质检所需的参照拼成一张横向对比画布，返回临时文件路径.
-
-    参数：
-        frame_path: 待检帧（TARGET，高亮边框标注，始终放在最右格）。
-        ref_paths: 参考图路径列表（未传 panel_specs 时使用；按解析路径与 sha256 去重，
-            不存在的路径自动跳过）。
-        prev_frame_path: 上游基准帧（未传 panel_specs 时使用；与 ref_paths/target 去重）。
-        labels: 可选标签覆盖（list，按画格顺序取；不足用默认中文标签）。
-        panel_specs: H6 统一画格规格列表（每个元素含 path/role/label/sha256），
-            与写入 sidecar 的 `compare_inputs` 保持严格 1-to-1 顺序与身份一致。
-
-    画布规则：各画格先归一到统一高度（保持原宽高比），顶部一排中文标签，
-    TARGET 格画高亮红框；最终长边 <= ``SHEET_MAX_SIDE``（超出再整体等比缩放）。
-    返回的临时文件由调用方负责删除。
-    """
-    target = Path(frame_path)
-    try:
-        target_resolved = str(target.resolve())
-    except OSError:
-        target_resolved = str(target)
-    target_sha = facade._sha256_file(target) if target.is_file() else ""
-
-    seen_resolved: set[str] = {target_resolved}
-    seen_shas: set[str] = {target_sha} if target_sha else set()
-    panels: list[tuple[Path, bool, str]] = []
-
-    def _append_panel(raw_path, default_label: str) -> bool:
-        cand = Path(raw_path)
-        try:
-            if not cand.is_file():
-                return False
-            resolved = str(cand.resolve())
-        except OSError:
-            return False
-        if resolved in seen_resolved:
-            return False
-        cand_sha = facade._sha256_file(cand)
-        if cand_sha and cand_sha in seen_shas:
-            return False
-        seen_resolved.add(resolved)
-        if cand_sha:
-            seen_shas.add(cand_sha)
-        panels.append((cand, False, default_label))
-        return True
-
-    if panel_specs is not None:
-        for idx, spec in enumerate(panel_specs, start=1):
-            if not isinstance(spec, dict) or not spec.get("path"):
-                continue
-            spec_label = str(spec.get("label") or DEFAULT_LABEL_REF.format(idx))
-            _append_panel(spec["path"], spec_label)
-    else:
-        ref_index = 0
-        for raw in list(ref_paths or []):
-            if len(panels) >= MAX_COMPARE_REF_PANELS:
-                break
-            next_label = DEFAULT_LABEL_REF.format(ref_index + 1)
-            if _append_panel(raw, next_label):
-                ref_index += 1
-        if prev_frame_path is not None:
-            _append_panel(prev_frame_path, DEFAULT_LABEL_PREV)
-    panels.append((target, True, DEFAULT_LABEL_TARGET))
-
-    label_override = list(labels) if isinstance(labels, (list, tuple)) else []
-    panel_labels = [str(label_override[i]) for i in range(len(panels))
-                    if i < len(label_override)]
-
-    loaded: list[tuple[str, Image.Image, bool]] = []
-    for i, (path, is_target, default_label) in enumerate(panels):
-        label = panel_labels[i] if i < len(panel_labels) else default_label
-        loaded.append((label, _load_panel(path), is_target))
-
-    try:
-        ratios = [img.width / img.height if img.height else 1.0 for _, img, _ in loaded]
-        count = len(loaded)
-        avail_w = max(1, SHEET_MAX_SIDE - 2 * SHEET_MARGIN - SHEET_GAP * (count - 1))
-        sum_ratio = sum(ratios) or 1.0
-        panel_h = int(avail_w / sum_ratio)
-        panel_h = max(SHEET_PANEL_MIN_H, min(SHEET_PANEL_MAX_H, panel_h))
-        widths = [max(1, int(round(ratio * panel_h))) for ratio in ratios]
-        label_band = max(20, min(36, panel_h // 10))
-        sheet_w = sum(widths) + SHEET_GAP * (count - 1) + 2 * SHEET_MARGIN
-        sheet_h = panel_h + label_band + 2 * SHEET_MARGIN
-        sheet = Image.new("RGB", (sheet_w, sheet_h), SHEET_BG)
-        draw = ImageDraw.Draw(sheet)
-        font = _load_sheet_font(max(12, label_band - 10))
-        x = SHEET_MARGIN
-        panel_top = SHEET_MARGIN + label_band
-        for (label, img, is_target), width in zip(loaded, widths):
-            panel = img if (img.width, img.height) == (width, panel_h) else img.resize(
-                (width, panel_h), Image.LANCZOS)
-            sheet.paste(panel, (x, panel_top))
-            if is_target:
-                draw.rectangle(
-                    [x, panel_top, x + width - 1, panel_top + panel_h - 1],
-                    outline=SHEET_TARGET_BORDER_COLOR, width=SHEET_TARGET_BORDER)
-            _center_text(draw, (x, SHEET_MARGIN, x + width, panel_top - 2),
-                         label, font, SHEET_LABEL_COLOR)
-            x += width + SHEET_GAP
-        if max(sheet.size) > SHEET_MAX_SIDE:
-            scale = SHEET_MAX_SIDE / max(sheet.size)
-            new_size = (max(1, int(round(sheet.width * scale))),
-                        max(1, int(round(sheet.height * scale))))
-            sheet = sheet.resize(new_size, Image.LANCZOS)
-
-        fd, tmp_name = tempfile.mkstemp(prefix=SHEET_TMP_PREFIX, suffix=".jpg")
-        os.close(fd)
-        out = Path(tmp_name)
-        try:
-            sheet.save(out, "JPEG", quality=90)
-        except Exception:
-            try:
-                out.unlink(missing_ok=True)
-            except Exception:
-                pass
-            raise
-        finally:
-            sheet.close()
-        return out
-    finally:
-        for _, img, _ in loaded:
-            try:
-                img.close()
-            except Exception:
-                pass
+# 对比画布实现已拆分至 shared.image_qc_parts.compare_canvas，并在模块顶部原名重导出。
 
 
 # ============================================================================
@@ -600,6 +435,7 @@ def frame_review_context(shot: dict | None, frame_kind: str,
          "capacity_available": bool, "capacity_missing_reasons": [...]}
     """
     ctx: dict = {
+        "image_profile": IMAGE_PROFILE_STORY_FRAME,
         "support": [],
         "allowed_props": [],
         "held_props": [],
@@ -734,16 +570,27 @@ def frame_review_context(shot: dict | None, frame_kind: str,
                 ctx["held_props"].append({"name": prop})
 
     asset_qc_spec = unit.get("asset_qc_spec") if isinstance(unit.get("asset_qc_spec"), dict) else None
-    if asset_qc_spec and str(asset_qc_spec.get("mode") or "").strip().lower() == "prop_asset":
-        ctx["asset_qc_spec"] = dict(asset_qc_spec)
-        target_prop = str(asset_qc_spec.get("target_prop") or "").strip()
-        for candidate in [target_prop, *(asset_qc_spec.get("allowed_props") or ())]:
-            prop_name = str(candidate or "").strip()
-            if prop_name and prop_name not in ctx["allowed_props"]:
-                ctx["allowed_props"].append(prop_name)
-        ctx["shot_scale"] = "asset_studio"
-        ctx["lower_body_crop_allowed"] = False
-        return ctx
+    if asset_qc_spec and asset_qc_spec.get("mode"):
+        profile = normalize_image_profile(str(asset_qc_spec.get("mode") or ""))
+        if profile != IMAGE_PROFILE_STORY_FRAME:
+            ctx["image_profile"] = profile
+            ctx["asset_qc_spec"] = dict(asset_qc_spec)
+            if profile == IMAGE_PROFILE_PROP_ASSET:
+                target_prop = str(asset_qc_spec.get("target_prop") or "").strip()
+                for candidate in [target_prop, *(asset_qc_spec.get("allowed_props") or ())]:
+                    prop_name = str(candidate or "").strip()
+                    if prop_name and prop_name not in ctx["allowed_props"]:
+                        ctx["allowed_props"].append(prop_name)
+                ctx["shot_scale"] = "asset_studio"
+                ctx["lower_body_crop_allowed"] = False
+            elif profile in (IMAGE_PROFILE_EMPTY_SCENE, IMAGE_PROFILE_STYLE_ANCHOR):
+                ctx["shot_scale"] = profile
+                ctx["lower_body_crop_allowed"] = False
+            elif profile == IMAGE_PROFILE_CHARACTER_PORTRAIT:
+                view = str(asset_qc_spec.get("view") or "").strip().lower()
+                ctx["shot_scale"] = "character_portrait"
+                ctx["lower_body_crop_allowed"] = view in ("face", "closeup")
+            return ctx
 
     kinds: list[str] = []
     for support in ctx["support"]:
@@ -781,7 +628,49 @@ def frame_review_context(shot: dict | None, frame_kind: str,
 def _review_context_lines(ctx: dict | None) -> list[str]:
     """把本帧承载面/道具/容量投影写成 prompt 事实行（只陈述事实与口径）."""
     ctx = ctx if isinstance(ctx, dict) else {}
+    profile = resolve_image_profile(review_context=ctx)
     lines: list[str] = []
+    allowed = [str(p) for p in (ctx.get("allowed_props") or []) if str(p or "").strip()]
+    asset_qc_spec = ctx.get("asset_qc_spec") if isinstance(ctx.get("asset_qc_spec"), dict) else None
+
+    if profile == IMAGE_PROFILE_CHARACTER_PORTRAIT:
+        if ctx.get("character_states"):
+            lines.append("本图具名角色状态（逐项核对）：" + "；".join(
+                f"{p['name']}→{p['appearance']}" for p in ctx["character_states"]))
+        if ctx.get("required_details"):
+            lines.append("本图显式外观细节（只审核预期可见区域）：" + "；".join(
+                f"{p['name']}→{p['appearance']}" for p in ctx["required_details"]))
+        if allowed:
+            lines.append("本图允许随身配件：" + "、".join(allowed[:8]))
+        lines.append("本图为角色立绘/多视图肖像参考图：仅核查单一角色身份一致性、解剖结构、构图完整性与无关杂物。")
+        return lines
+
+    if profile in (IMAGE_PROFILE_EMPTY_SCENE, IMAGE_PROFILE_STYLE_ANCHOR):
+        if allowed:
+            lines.append("本图允许环境元素：" + "、".join(allowed[:8]))
+        lines.append(
+            "本图为空镜场景/风格锚点参考图：严禁出现任何人物或无关前景道具。"
+        )
+        return lines
+
+    if profile == IMAGE_PROFILE_PROP_ASSET:
+        target_prop = str((asset_qc_spec or {}).get("target_prop") or (allowed[0] if allowed else "")).strip()
+        aliases = [a for a in allowed if a != target_prop]
+        alias_text = f"（别名：{'、'.join(aliases[:6])}）" if aliases else ""
+        cat_text = str((asset_qc_spec or {}).get("category") or "").strip()
+        cat_part = f"；类别：{cat_text}" if cat_text else ""
+        lines.append(
+            f"本帧为白底独立道具资产质检：目标主体道具为「{target_prop}」{alias_text}{cat_part}。"
+            "该目标道具本身属于明确允许且应当完整入画的主体，不得将目标道具本身判为 unspecified_prop_visible。"
+        )
+        lines.append(
+            "资产质检严控项：画面中必须为纯白/干净棚拍背景且 0 人，严格拦截任何人物、手部/手指、"
+            "文字/水印/logo，以及除目标道具外的无关多余道具（无关多余道具仍按 unspecified_prop_visible 严格判 fail）。"
+        )
+        if allowed:
+            lines.append("本帧允许入画道具（frame spec props）：" + "、".join(allowed[:8]))
+        return lines
+
     support = [s for s in (ctx.get("support") or []) if isinstance(s, dict)]
     if support:
         parts = []
@@ -814,27 +703,11 @@ def _review_context_lines(ctx: dict | None) -> list[str]:
                  "没有 CLEAN_SCALE 时仅可用 TARGET 同景深人物与资产尺寸/容量直接核对。")
     if ctx.get("clean_scale_ref"):
         lines.append(f"参考图{ctx['clean_scale_ref']} = CLEAN_SCALE（经校验的同组干净尺度母帧）。")
-    allowed = [str(p) for p in (ctx.get("allowed_props") or []) if str(p or "").strip()]
-    asset_qc_spec = ctx.get("asset_qc_spec") if isinstance(ctx.get("asset_qc_spec"), dict) else None
-    if asset_qc_spec and str(asset_qc_spec.get("mode") or "").strip().lower() == "prop_asset":
-        target_prop = str(asset_qc_spec.get("target_prop") or (allowed[0] if allowed else "")).strip()
-        aliases = [a for a in allowed if a != target_prop]
-        alias_text = f"（别名：{'、'.join(aliases[:6])}）" if aliases else ""
-        cat_text = str(asset_qc_spec.get("category") or "").strip()
-        cat_part = f"；类别：{cat_text}" if cat_text else ""
-        lines.append(
-            f"本帧为白底独立道具资产质检：目标主体道具为「{target_prop}」{alias_text}{cat_part}。"
-            "该目标道具本身属于明确允许且应当完整入画的主体，不得将目标道具本身判为 unspecified_prop_visible。"
-        )
-        lines.append(
-            "资产质检严控项：画面中必须为纯白/干净棚拍背景且 0 人，严格拦截任何人物、手部/手指、"
-            "文字/水印/logo，以及除目标道具外的无关多余道具（无关多余道具仍按 unspecified_prop_visible 严格判 fail）。"
-        )
     if allowed:
         lines.append("本帧允许入画道具（frame spec props）：" + "、".join(allowed[:8]))
     else:
-        lines.append("本帧 frame spec 未列出任何允许入画道具：除船体/甲板/车厢/地面等"
-                     "场景固有结构外，出现盘、碗、碟、炉、酒菜等物件即为可疑。")
+        lines.append("本帧 frame spec 未列出任何允许入画道具：除载具/地面/墙体等"
+                     "场景固有结构外，出现额外未声明物件或无关杂物即为可疑。")
     vehicle = ctx.get("vehicle") if isinstance(ctx.get("vehicle"), dict) else {}
     if vehicle.get("applicable"):
         objects = [o for o in (vehicle.get("objects") or []) if isinstance(o, dict)]
@@ -861,14 +734,14 @@ def _review_context_lines(ctx: dict | None) -> list[str]:
         lines.append("本帧 frame spec 未声明载具/承载空间：vehicle_scale_shrunk 不适用，判 pass。")
     if vehicle.get("applicable"):
         lines.append(
-            "载具裁切口径：允许船体/车身沿长轴出画（不豁免马头等关键结构）。"
+            "载具裁切口径：允许载具主体沿长轴出画（不豁免主体前端等关键结构）。"
             if vehicle.get("hull_crop_allowed")
-            else "载具裁切口径：本帧未授权船体/车身出画，整车/整船构图不得套用局部豁免。")
+            else "载具裁切口径：本帧未授权载具主体出画，完整构图不得套用局部豁免。")
     lines.append(
         "比例对照口径：只比较**同一景深（同深度处）**TARGET 中可见的横向空间"
-        "（船体可见宽度/舱面横向跨度等）与人物体量（身高/肩宽占幅）是否与资产容量"
+        "（载具可见宽度/内部横向跨度等）与人物体量（身高/肩宽占幅）是否与资产容量"
         "明显不符；「1.5 倍肩宽」只是经验提示，**不是硬线**。斜视透视、遮挡、"
-        "主体局部出画、以及资产容量本就允许的合法单人舟不得判 fail。")
+        "主体局部出画、以及资产容量本就允许的合法单人载具不得判 fail。")
     return lines
 
 
@@ -967,19 +840,50 @@ def _frame_reference_lines(shot: dict | None, frame_kind: str,
         pass
 
     asset_qc_spec = shot.get("asset_qc_spec") if isinstance(shot.get("asset_qc_spec"), dict) else None
-    if asset_qc_spec and str(asset_qc_spec.get("mode") or "").strip().lower() == "prop_asset":
-        target_prop = str(asset_qc_spec.get("target_prop") or shot.get("main_subject") or "").strip()
-        allowed_props = [str(p).strip() for p in (asset_qc_spec.get("allowed_props") or ()) if str(p or "").strip()]
-        appearance = str(asset_qc_spec.get("appearance") or "").strip()
-        if target_prop:
-            lines.append(f"资产质检模式：白底独立道具参考图；目标主体道具：{target_prop}")
-        if allowed_props:
-            lines.append("资产允许入画范围（仅目标道具本身）：" + "、".join(allowed_props[:8]))
-        if appearance:
-            lines.append("目标道具规格描述：" + appearance[:300])
-        lines.append("资产人员与手部约束：画面不得出现任何人物、人影、手部或手指（期望人数=0）")
-        lines.append(_text_contract_line({"mode": "forbid_all"}))
-        return lines
+    if asset_qc_spec and asset_qc_spec.get("mode"):
+        profile = normalize_image_profile(str(asset_qc_spec.get("mode") or ""))
+        if profile == IMAGE_PROFILE_PROP_ASSET:
+            target_prop = str(asset_qc_spec.get("target_prop") or shot.get("main_subject") or "").strip()
+            allowed_props = [str(p).strip() for p in (asset_qc_spec.get("allowed_props") or ()) if str(p or "").strip()]
+            appearance = str(asset_qc_spec.get("appearance") or "").strip()
+            if target_prop:
+                lines.append(f"资产质检模式：白底独立道具参考图；目标主体道具：{target_prop}")
+            if allowed_props:
+                lines.append("资产允许入画范围（仅目标道具本身）：" + "、".join(allowed_props[:8]))
+            if appearance:
+                lines.append("目标道具规格描述：" + appearance[:300])
+            lines.append("资产人员与手部约束：画面不得出现任何人物、人影、手部或手指（期望人数=0）")
+            lines.append(_text_contract_line({"mode": "forbid_all"}))
+            return lines
+        if profile == IMAGE_PROFILE_EMPTY_SCENE:
+            target_scene = str(asset_qc_spec.get("target_scene") or shot.get("scene") or "").strip()
+            view = str(asset_qc_spec.get("view") or "").strip()
+            appearance = str(asset_qc_spec.get("appearance") or "").strip()
+            lines.append(f"资产质检模式：纯空镜环境场景图（{view or 'standard'}）；场景：{target_scene or '未命名场景'}")
+            if appearance:
+                lines.append("目标场景环境描述：" + appearance[:300])
+            lines.append("空镜人员约束：画面不得出现任何人物、人影或身体局部（期望人数=0）")
+            lines.append(_text_contract_line({"mode": "forbid_all"}))
+            return lines
+        if profile == IMAGE_PROFILE_STYLE_ANCHOR:
+            appearance = str(asset_qc_spec.get("appearance") or "").strip()
+            video_style = str(asset_qc_spec.get("video_style") or "").strip()
+            lines.append(f"资产质检模式：纯画风风格锚点空镜{f'（画风={video_style}）' if video_style else ''}")
+            if appearance:
+                lines.append("风格锚点描述：" + appearance[:300])
+            lines.append("风格锚点人员约束：画面不得出现任何人物、人影或身体局部（期望人数=0）")
+            lines.append(_text_contract_line({"mode": "forbid_all"}))
+            return lines
+        if profile == IMAGE_PROFILE_CHARACTER_PORTRAIT:
+            target_char = str(asset_qc_spec.get("target_character") or shot.get("main_subject") or "").strip()
+            view = str(asset_qc_spec.get("view") or "base").strip()
+            appearance = str(asset_qc_spec.get("appearance") or "").strip()
+            lines.append(f"资产质检模式：角色立绘/肖像参考图（视图={view}）；目标角色：{target_char or '未命名角色'}")
+            if appearance:
+                lines.append("目标角色外观规格：" + appearance[:300])
+            lines.append("肖像人数约束：画面必须仅包含该 1 名目标角色，不得出现多余人物或分身（期望人数=1）")
+            lines.append(_text_contract_line({"mode": "forbid_all"}))
+            return lines
 
     try:
         from shared.prompt_facts import extract_frame_text_spec
@@ -993,15 +897,19 @@ def _frame_reference_lines(shot: dict | None, frame_kind: str,
 def _expected_person_count(shot: dict | None, frame_kind: str,
                            characters: list | None, kf_index: int | None,
                            empty_scene: bool) -> int | None:
-    """本帧期望实体人数（空镜/白底道具资产=0；复用 legacy 三层路径同一事实源）."""
+    """本帧期望实体人数（按图片类型分轨解析；故事帧复用 legacy 三层路径同一事实源）."""
     if empty_scene:
         return 0
     if not isinstance(shot, dict):
         return None
     asset_qc_spec = shot.get("asset_qc_spec") if isinstance(shot.get("asset_qc_spec"), dict) else None
-    if asset_qc_spec and str(asset_qc_spec.get("mode") or "").strip().lower() == "prop_asset":
-        expected_p = asset_qc_spec.get("expected_persons", 0)
-        return int(expected_p) if isinstance(expected_p, int) and not isinstance(expected_p, bool) else 0
+    if asset_qc_spec and asset_qc_spec.get("mode"):
+        profile = normalize_image_profile(str(asset_qc_spec.get("mode") or ""))
+        if profile != IMAGE_PROFILE_STORY_FRAME:
+            expected_p = asset_qc_spec.get("expected_persons")
+            if isinstance(expected_p, int) and not isinstance(expected_p, bool):
+                return int(expected_p)
+            return get_image_profile_contract(profile).expected_persons_default
     try:
         expected = facade._expected_persons(shot, frame_kind, characters, kf_index=kf_index)
         return facade._adjust_expected_for_shadow(
@@ -1012,156 +920,15 @@ def _expected_person_count(shot: dict | None, frame_kind: str,
 
 def build_compare_v2_prompt(reference_lines: list[str], *,
                             expected_count: int | None,
-                            review_lines: list[str] | None = None) -> str:
-    """构建 compare_v2 单次对比判定 prompt（严格 JSON 输出协议）.
-
-    review_lines：本帧承载面/允许道具/载具容量投影（见 :func:`frame_review_context`），
-    缺省时按「无结构规格」处理（旧调用方零行为变化）。
-    """
-    spec_text = "\n".join(f"- {line}" for line in reference_lines) or "- 无额外结构规格（按画面常识判断）"
-    review_text = "\n".join(f"- {line}" for line in (review_lines or [])
-                            if str(line or "").strip()) or "- 本帧无承载面/道具/容量结构投影"
-    count_text = ("未知（按画布中 TARGET 的可见实体人物数量写整数）"
-                  if expected_count is None else str(int(expected_count)))
-    return "\n".join([
-        "你是专业图片质检对比评审员。输入是一张横向拼接的对比画布：",
-        "- 画布每一格顶部有中文标签；**只有标有「TARGET」的一格是本次待检帧**，",
-        "  其余格是参考图/上游基准帧（用于对比身份、尺度与空间关系）。",
-        "- 请只评审 TARGET 格，并把 TARGET 与参考/上游基准对比。",
-        "",
-        "第一步（必须先做）：全图人形清点。逐个列出 TARGET 中**所有**可见人形轮廓，",
-        "**包括**：主画面人物、车篷/车厢/门后/树后探出的第二个人形、远景背景里的小人、",
-        "被载具或道具遮挡的半身/局部、与主角同脸同发型同装束的**分身/复制体**。",
-        "水面倒影、阴影轮廓、画像/雕像/人偶不算人物。",
-        "只有完成逐人清点后才给总数 `person_count_target`，且**总数必须等于清点条数**。",
-        "允许出现 0 人（空镜）；清点结果直接写进 `person_count_breakdown`，每条一句",
-        "（位置 + 身份/装束简述，如「车篷上方：青衣小帽男子（与车夫同装束）」）。",
-        "",
-        "本帧精简规格：",
-        spec_text,
-        "",
-        "本帧承载/道具/容量事实（来自 frame spec 与 scene_objects 资产容量投影）：",
-        review_text,
-        "",
-        f"期望 TARGET 中实体人物数量：{count_text}（蒙面/背影/水中半身都算实体人物；"
-        "水面倒影/阴影轮廓/画中画像不算）。",
-        "",
-        "检查项（全部针对 TARGET）：",
-        "1. person_count_target：TARGET 中可见的实体人物数量（必须返回整数）。",
-        "2. person_count_breakdown：逐个可见人形的位置+身份简述数组"
-        "（必须与第 1 项总数严格等长）。",
-        "3. identity_match：角色身份/外观是否与规格一致且未与画外/其他角色错乱互换"
-        "（脸型、发色、服装主色、蒙面等关键身份锚点，并拦截跨镜配角/刺客换人及 3D 写实与 2D 卡通画风跳变）。",
-        "4. scale_and_space_match：综合核查五项物理比例与空间一致性——"
-        "①物体自身长宽比例、②人物与物体相对比例、③握持/乘坐/接触关系、"
-        "④同一物体跨镜形制与尺度、⑤多物体之间的相对比例，以及画外角色是否误入、排除区域是否被展示"
-        "（如无马孤立或悬空车架；不重复裁决已由第 11 项 vehicle_scale_shrunk（如船只缩水成单人澡盆）、"
-        "第 12 项 support_surface_mismatch 专项覆盖的载具缩水与承载面画外不可见问题；"
-        "特写/近景正常裁切不得判 false，透视缩短或遮挡导致证据不足时请说明证据不足以便转待复核）。",
-        "5. action_and_props_match：人物动作、朝向/视线、手持道具是否与规格一致"
-        "（重点：持物手与道具是否自然分离——若手/手臂与道具融合粘连、或道具由错误角色持握，判 false）。",
-        "6. text_watermark_clean：文字合同是否满足——" + (
-            "本帧严禁出现任何文字（含牌匾、门牌、灯笼字、书法标题、字幕、水印、logo），出现任何文字均判 false。"
-            if any("严禁任何文字" in ln for ln in reference_lines)
-            else "无额外地名大字/书法标题/字幕/乱码牌匾/水印/无关 logo；"
-                 "自然建筑匾额、门牌、灯笼、招牌上的正常汉字与剧情允许的载体文字均算合规豁免（conservative 豁免）。"
-        ),
-        "7. anatomy_severe_defect：是否存在**严重**人体结构问题（手臂/手掌与他人或"
-        "道具融合粘连、肢体断裂、多只手臂、身体结构明显错乱、手指数量明显错误）。",
-        "8. duplicate_character_clone：是否存在**同一角色的第二个复制体/分身**"
-        "（同脸、同发型、同装束、同配饰出现在另一位置，如车夫之外车篷上方又有一个同装束男子）。",
-        "9. subject_edge_crop：主要主体是否被画框边缘裁切——**人物头部/关键肢体**、或"
-        "载具/坐骑的**头部与关键结构**被画面边缘切断（正常景深虚化与构图留白不算）。"
-        "【显式豁免】按构图规则允许出画的船体/车体（沿长轴自然延伸出框、未被截断成半截）"
-        "**不算切边**：若 `pass=false` 仅因船体/车体延伸出画，必须把 `crop_subject` 标为"
-        "`vehicle_hull`（或直接判 pass）；只有人物头/肢体或载具头部被切断才 `crop_subject=person`。",
-        "10. body_overlap_trample：站立/行走角色的脚部是否与躺卧/倒地角色的身体、"
-        "衣袍或双腿重叠（看起来像踩在对方身上）。",
-        "",
-        "11. vehicle_scale_shrunk（载具严重缩水硬项）：TARGET 中**同一景深处可见的横向空间**"
-        "（船体可见宽度/舱面横向跨度等）与**人物体量**（身高/肩宽占幅）是否与上方资产容量"
-        "明显不符（如小舟本该容纳 2-3 人、可生炉摆酒菜，画面却缩成仅容一人的澡盆大小，"
-        "人物占满整条船）。只有**有可见证据**且**明显**不符才 `verdict=fail`；"
-        "「1.5 倍肩宽」只是经验提示，**不是硬线**，不得仅因此判 fail；斜视透视、遮挡、"
-        "主体局部出画不能作为 fail 的依据；合法单人舟按自身容量。仍能观察足够结构且符合资产才 pass，否则 needs_review。"
-        "比较资产声明的可见结构（如船舱、船舷、车厢），明显变形同样需给出证据；不得要求被正常裁切的部分出现。"
-        "可观测几何红线：若人物盘腿双膝、躯干或站立双脚明显探出载具边缘/船舷外侧，"
-        "或单人坐姿宽度已撑满/超过载具横向内宽，应判定为载具缩水穿帮（verdict=fail），"
-        "不得因未见全船就模糊放行。"
-        "pass 和 fail 都给出 evidence（visible_span 可见横向结构、person_volume 同深度人物体量或已校验基准对应尺度、"
-        "reference 具体参照、reference_type 为 clean_scale 或 target_same_plane；用 clean_scale 时填 reference_index），"
-        "资产有明确结构时，pass 还写 structure_observation（可见的结构如何与声明相符），并提供 confidence。",
-        "12. support_surface_mismatch：人物脚/身体是否落在本帧**指定承载面**上"
-        "（不要求整个人全入画）。特写/近景（close_up/extreme_close_up）时脚部与下身位于画外"
-        "属于正常裁切，直接判 `verdict=pass`（不要判 `needs_review`）；"
-        "只有画面内明确看到悬空、踩在错误物体上、或落到承载面之外（如船外水面）才 `verdict=fail`，"
-        "并给出 `evidence`（visible_contact 可见接触关系、expected_surface 期望承载面）与 `confidence`；"
-        "若预期看到落点但被遮挡、模糊或斜视不清，任意景别均判 needs_review。"
-        "evidence.contact_visibility 只能为 visible（清楚）、cropped（明确画外）、obscured（入镜但看不清）；"
-        "同时以 evidence.contact_region 标出 lower_body（脚/下肢）或 body（肩背等其他承载区域）。"
-        "未见悬空不等于确认接触；特写的裁切豁免仅限确实在画外的下肢。",
-        "13. unspecified_prop_visible：TARGET 是否出现本帧**未允许的盘/碗/碟/炉/酒菜等"
-        "「容量举例物件」**（资产容量描述里提到不等于本帧允许入画；只有 frame spec 道具清单"
-        "或空间绑定允许的才合法）；若本帧允许的单一道具在画面中异常重复出现多个副本"
-        "（如同一件登记道具同时出现在两处），且多余副本清晰显著，同样按 unspecified_prop_visible 判 fail"
-        "并在 visible_object/reason 中标明重复数量与位置。`verdict=fail` 时给出 `evidence`"
-        "（visible_object、location_in_frame）与 `confidence`；`salient=true` 表示该物件在画面中明确且显著"
-        "（前景/中景、占据视觉注意力），显著且证据充分才判严重；不显著 → `verdict=pass` 或"
-        "在 reason 说明疑似即可。",
-        "",
-        "14. required_detail_missing：按本帧显式外观证据核对伤口、伤痕或剧情物件。"
-        "预期位置清楚、明确缺失才 fail；半遮挡看不清为 needs_review；确定合法画外才 pass。",
-        "15. held_prop_unsupported：点出本帧持物及接触位置。只有手与物之间清楚可见间隙且没有其他承托才 fail；"
-        "手遮挡、轮廓重叠无法判断则 needs_review；确定合法画外才 pass。"
-        "多人贴近或重叠时，判断 actor 必须顺着持物手掌、手腕与衣袖溯源到对应人物躯干，"
-        "不得仅凭道具靠近另一人物的头肩位置误判持有人；若衣袖/手臂被遮挡无法确认归属，判 needs_review。",
-        "第14项对每条必备细节返回一条 checks，evidence.subject 写外观主体名称，expected_state 原样写该细节；"
-        "第15项 evidence.subject 必须写登记的道具名"
-        "（例如写道具‘竹杖’，而不是持杖者）；actor 写持有人，多个持物时在 checks 数组逐一给出 verdict/evidence/confidence。"
-        "第14/15项 evidence 还需 location_in_frame、observation、visibility（visible / obscured / cropped）。"
-        "16. character_state_mismatch：对上方具名人物状态逐项输出 checks；evidence 的 subject 写角色名，"
-        "expected_state 原样抄该项状态，再写 location_in_frame、observation、visibility。"
-        "明确可见相反状态才 fail；遮挡或看不清判 needs_review；合法画外不要求呈现。"
-        "与14~16重复的现象只由专项裁决，不得在 action_and_props_match 再判 fail。",
-        "判定口径（重要，避免误报）：",
-        "- 忽略轻微二次元画风差异、线条/上色差异、轻微手指姿态与轻微比例偏差，"
-        "不得因此判 fail；但「肢体/持物手与道具融合粘连」不属于轻微细节，必须判 fail。",
-        "- 仅拦「明确」问题：身份错乱、人数不符、载具**明确**缩水/畸变、画外角色误入、"
-        "非剧情水印/乱字、严重人体结构畸形、同角色分身、主体切边、踩踏重叠。",
-        "- 画面之外的合理留白、构图裁切、景深虚化不算问题；构图允许的船体/车体出画不算切边。",
-        "- 证据不足不要猜：可在 `verdict=needs_review` 并在 reason 说明缺什么可见证据。",
-        "",
-        "只返回一个严格 JSON 对象，不要任何其他文字、解释或代码块：",
-        '{"person_count_target": <整数>, '
-        '"person_count_breakdown": ["<位置+身份简述>", ...], '
-        '"identity_match": {"pass": true, "reason": ""}, '
-        '"scale_and_space_match": {"pass": true, "reason": ""}, '
-        '"action_and_props_match": {"pass": true, "reason": ""}, '
-        '"text_watermark_clean": {"pass": true, "reason": ""}, '
-        '"anatomy_severe_defect": {"pass": true, "reason": ""}, '
-        '"duplicate_character_clone": {"pass": true, "reason": ""}, '
-        '"subject_edge_crop": {"pass": true, "reason": "", "crop_subject": "person|vehicle_hull|other"}, '
-        '"body_overlap_trample": {"pass": true, "reason": ""}, '
-        '"vehicle_scale_shrunk": {"verdict": "pass", "reason": "", '
-        '"evidence": {"visible_span": "", "person_volume": "", "reference": "", '
-        '"reference_type": "", "reference_index": "", "structure_observation": ""}, '
-        '"confidence": 0.0, "mitigated_by": []}, '
-        '"support_surface_mismatch": {"verdict": "pass", "reason": "", '
-        '"evidence": {"visible_contact": "", "expected_surface": "", "contact_visibility": "", '
-        '"contact_region": ""}, "confidence": 0.0}, '
-        '"unspecified_prop_visible": {"verdict": "pass", "reason": "", '
-        '"evidence": {"visible_object": "", "location_in_frame": ""}, '
-        '"confidence": 0.0, "salient": false}, '
-        '"required_detail_missing": {"checks": []}, '
-        '"held_prop_unsupported": {"verdict": "pass", "reason": "", "evidence": {"subject": "", "actor": ""}, '
-        '"confidence": 0.0, "checks": []}, '
-        '"character_state_mismatch": {"verdict": "pass", "reason": "", "checks": []}}',
-        "其中 1~10 项各为 {pass: 布尔, reason: 中文短句}；11~16 项及 checks 的每条各为 "
-        "{verdict: \"pass\"|\"fail\"|\"needs_review\", reason: 中文短句, evidence: 对象, "
-        "confidence: 0~1 小数}；不通过时 reason 必须写明具体问题；证据不足或看不清时"
-        "输出 verdict=needs_review 并说明缺什么可见证据；"
-        "`person_count_breakdown` 为数组且条数必须等于 `person_count_target`。",
-    ])
+                            review_lines: list[str] | None = None,
+                            image_profile: str | None = None) -> str:
+    """构建 compare_v2 单次对比判定 prompt（QC-R2 按 5 类图片分轨，题材无关）."""
+    return build_profile_prompt(
+        image_profile or IMAGE_PROFILE_STORY_FRAME,
+        reference_lines,
+        expected_count=expected_count,
+        review_lines=review_lines,
+    )
 
 
 # ============================================================================
@@ -1249,21 +1016,9 @@ def _scan_outermost_json_dicts(blob: str) -> list[dict]:
     return found
 
 
-def _is_incomplete_compare_protocol(data: dict | None) -> bool:
-    """提取出的 JSON 对象是否缺失 compare_v2 顶层必填协议字段（用于 H2 重试判定）."""
-    if not isinstance(data, dict):
-        return True
-    seen = data.get("person_count_target")
-    if isinstance(seen, bool) or not isinstance(seen, int):
-        return True
-    if not isinstance(data.get("person_count_breakdown"), list):
-        return True
-    for field in _LEGACY_CHECK_FIELDS:
-        if not isinstance(data.get(field), dict):
-            return True
-    if not isinstance(data.get("unspecified_prop_visible"), dict):
-        return True
-    return False
+def _is_incomplete_compare_protocol(data: dict | None, *, image_profile: str | None = None) -> bool:
+    """提取出的 JSON 对象是否缺失当前图片类型分轨的必填协议字段（用于 H2 重试判定）."""
+    return is_incomplete_profile_protocol(data, profile=image_profile or IMAGE_PROFILE_STORY_FRAME)
 
 
 def _extract_json_object(raw: str) -> dict | None:
@@ -1669,14 +1424,16 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
             f"person_count_target={seen}")
 
     ctx = review_context if isinstance(review_context, dict) else {}
+    image_profile = resolve_image_profile(review_context=ctx)
+    profile_contract = get_image_profile_contract(image_profile)
     vehicle = ctx.get("vehicle") if isinstance(ctx.get("vehicle"), dict) else {}
-    vehicle_applicable = bool(vehicle.get("applicable"))
+    vehicle_applicable = bool(vehicle.get("applicable")) and ("vehicle_scale_shrunk" in profile_contract.optional_evidence_fields)
     capacity_available = bool(ctx.get("capacity_available"))
     lower_body_crop_allowed = bool(ctx.get("lower_body_crop_allowed"))
     issues: list[QcIssue] = []
     unresolved_space: list[str] = []
-    # 旧协议 8 项：{pass: bool, reason} 严格解析（缺字段/类型非法 = ok=False）。
-    for field in _LEGACY_CHECK_FIELDS:
+    # 按当前图片类型契约的必需布尔检查项严格解析（缺字段/类型非法 = ok=False）。
+    for field in profile_contract.legacy_check_fields:
         item = data.get(field)
         if not isinstance(item, dict):
             return _failed(f"compare_v2 缺失或非法的检查项字段: {field}")
@@ -1737,10 +1494,12 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
     detail_facts = {"required_detail_missing": ctx.get("required_details") or [],
                     "held_prop_unsupported": ctx.get("held_props") or [],
                     "character_state_mismatch": ctx.get("character_states") or []}
-    for field in _EVIDENCE_GATED_FIELDS:
-        # H3：白底独立道具资产（无人物且无承载面规格）跳过不适用的 support_surface_mismatch，
-        # 防止模型省略或返回 pass+cropped/不适用 时被误转为 qc_needs_review；
-        # 人物、手部/手指、文字/水印/logo 与无关多余道具（unspecified_prop_visible）仍严格拦截。
+    applicable_evidence_fields = (
+        profile_contract.mandatory_evidence_fields + profile_contract.optional_evidence_fields
+    )
+    mandatory_evidence_set = set(profile_contract.mandatory_evidence_fields)
+    for field in applicable_evidence_fields:
+        # H3：白底独立道具资产（无人物且无承载面规格）跳过不适用的 support_surface_mismatch。
         if field == "support_surface_mismatch" and is_prop_asset and not support_facts and int(seen) == 0:
             continue
         expected_details = detail_facts.get(field)
@@ -1748,10 +1507,11 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
             continue
         item = data.get(field)
         if item is None:
-            # QC-R1 (P0-1)：unspecified_prop_visible 为全域必需检查项，缺失视为协议不完整
-            # 直接失败收口（ok=False，触发重试或拒绝放行，严禁静默跳过为 PASS）。
-            if field == "unspecified_prop_visible":
-                return _failed("compare_v2 缺少必需检查项 unspecified_prop_visible（协议不完整）")
+            # QC-R1/R2：当前图片类型契约的必填证据字段缺失即判协议不完整（ok=False）。
+            if field in mandatory_evidence_set:
+                return _failed(
+                    f"compare_v2 缺少必需检查项 {field}（协议不完整，profile={image_profile}）"
+                )
             # 其余条件适用字段：只在「本帧确有可查对象」时判待复核（不 clean_pass）。
             if field == "vehicle_scale_shrunk" and vehicle_applicable:
                 _add_review(field, "VLM 未返回该判定（旧协议响应）；载具比例无法确认，待复核")
@@ -2561,6 +2321,8 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
             if panel["role"] == "clean_scale":
                 review_context["clean_scale_ref"] = idx
                 break
+        image_profile = resolve_image_profile(shot, review_context, empty_scene=empty_scene)
+        review_context["image_profile"] = image_profile
         review_lines = _review_context_lines(review_context)
         compare_inputs = _comparison_inputs(None, None, panel_specs=selected_panels)
         sheet_path = compose_qc_comparison_sheet(
@@ -2568,7 +2330,8 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
             panel_specs=selected_panels,
         )
         vlm_prompt = build_compare_v2_prompt(
-            reference_lines, expected_count=expected, review_lines=review_lines)
+            reference_lines, expected_count=expected, review_lines=review_lines,
+            image_profile=image_profile)
         max_parse_retries = _compare_parse_retries()
         max_tokens = facade._compare_v2_max_tokens()
         raw = ""
@@ -2590,7 +2353,7 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
                             vlm_prompt
                             + "\n\n【格式纠错重试】你上一次回复不是完整合法的协议 JSON 对象（缺失顶层必填字段或包含非 JSON 文本）。"
                             "请不要输出任何说明、寒暄或 Markdown 代码围栏，严格只输出一个完整合法的 JSON 对象，"
-                            "必须包含 person_count_target、person_count_breakdown 及全部检查项。"
+                            "必须包含 person_count_target、person_count_breakdown 及当前图片类型的全部必填检查项。"
                         )
                 try:
                     raw, call_meta = _call_compare_vlm(
@@ -2623,7 +2386,8 @@ def compare_v2_qc(frame_path, shot: dict, frame_kind: str,
                 result = parse_compare_v2_verdict(
                     raw, expected_count=expected, review_context=review_context)
                 extracted = _extract_json_object(raw)
-                incomplete_protocol = _is_incomplete_compare_protocol(extracted)
+                incomplete_protocol = _is_incomplete_compare_protocol(
+                    extracted, image_profile=image_profile)
                 # P0-5：finish_reason=length 时即便前段 JSON 能被解析，也必须走
                 # 截断重试；重试耗尽后绝不保留 ok=True 的“通过”结论。
                 should_retry = (not result.ok or last_truncated) and (

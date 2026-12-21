@@ -250,20 +250,39 @@ async def _generate_missing_portraits(
             )
             base_new = portrait_dir / "base.new.png"
             try:
-                img_out = await portrait_gen.generate_base_portrait(
-                    char_in_scene,
-                    style="",
-                    save_path=str(base_new),
-                    style_reference_path=style_ref,
-                )
-                if not (_save_portrait_output(img_out, base_new) and base_new.is_file()):
-                    _bridge_log(f"  [bank] {identifier} 基础全景图: 未知返回类型 {type(img_out)}")
-                    base_new.unlink(missing_ok=True)
+                base_ok = False
+                for _attempt in range(1, 1 + _portrait_qc_attempts()):
+                    img_out = await portrait_gen.generate_base_portrait(
+                        char_in_scene,
+                        style="",
+                        save_path=str(base_new),
+                        style_reference_path=style_ref,
+                    )
+                    if not (_save_portrait_output(img_out, base_new) and base_new.is_file()):
+                        _bridge_log(f"  [bank] {identifier} 基础全景图: 未知返回类型 {type(img_out)}")
+                        base_new.unlink(missing_ok=True)
+                        break
+                    qc_outcome = await _qc_portrait_candidate(
+                        base_new, identifier, "base", char, attempt=_attempt,
+                    )
+                    qc_status = str(qc_outcome.get("status") or "")
+                    if qc_status == "qc_rejected":
+                        _archive_rejected_portrait(base_new, identifier, "base", qc_outcome, attempt=_attempt)
+                        continue
+                    if qc_status == "qc_passed":
+                        _install_portrait_with_qc(base_new, base_path, qc_outcome)
+                        produced["base"] = {"path": str(base_path.resolve()),
+                                            "description": f"{identifier} 基础全景肖像（参考源）"}
+                        _bridge_log(f"  [bank] {identifier} 基础全景图 -> {base_path}")
+                        base_ok = True
+                        break
+                    _bridge_log(
+                        f"  [bank] {identifier} 基础全景图视觉 QC 未通过（{qc_status}）："
+                        f"保留候选 {base_new}，不覆盖正式肖像、不登记"
+                    )
+                    break
+                if not base_ok:
                     continue
-                _install_portrait(base_new, base_path)
-                produced["base"] = {"path": str(base_path.resolve()),
-                                    "description": f"{identifier} 基础全景肖像（参考源）"}
-                _bridge_log(f"  [bank] {identifier} 基础全景图 -> {base_path}")
             except Exception as e:
                 base_new.unlink(missing_ok=True)
                 _bridge_log(f"  [bank] {identifier} 基础全景图生成失败: {e}")
@@ -284,18 +303,34 @@ async def _generate_missing_portraits(
                 if view in produced:
                     continue
                 new_p = portrait_dir / ("%s.new.png" % view)
+                target_p = portrait_dir / ("%s.png" % view)
                 _bridge_log(f"  [bank] 基于基础图生成 {identifier} {label} ...")
                 try:
-                    img_out = await getattr(portrait_gen, method)(
-                        char_in_scene, base_image_path=str(base_path),
-                        save_path=str(new_p),
-                    )
-                    if not (_save_portrait_output(img_out, new_p) and new_p.is_file()):
-                        raise RuntimeError("生成器未返回可保存的图像")
-                    _install_portrait(new_p, portrait_dir / ("%s.png" % view))
-                    produced[view] = {"path": str((portrait_dir / ("%s.png" % view)).resolve()),
-                                      "description": f"{identifier} {label}"}
-                    _bridge_log(f"  [bank] {identifier} {label} -> {portrait_dir / ('%s.png' % view)}")
+                    for _attempt in range(1, 1 + _portrait_qc_attempts()):
+                        img_out = await getattr(portrait_gen, method)(
+                            char_in_scene, base_image_path=str(base_path),
+                            save_path=str(new_p),
+                        )
+                        if not (_save_portrait_output(img_out, new_p) and new_p.is_file()):
+                            raise RuntimeError("生成器未返回可保存的图像")
+                        qc_outcome = await _qc_portrait_candidate(
+                            new_p, identifier, view, char, attempt=_attempt,
+                        )
+                        qc_status = str(qc_outcome.get("status") or "")
+                        if qc_status == "qc_rejected":
+                            _archive_rejected_portrait(new_p, identifier, view, qc_outcome, attempt=_attempt)
+                            continue
+                        if qc_status == "qc_passed":
+                            _install_portrait_with_qc(new_p, target_p, qc_outcome)
+                            produced[view] = {"path": str(target_p.resolve()),
+                                              "description": f"{identifier} {label}"}
+                            _bridge_log(f"  [bank] {identifier} {label} -> {target_p}")
+                            break
+                        _bridge_log(
+                            f"  [bank] {identifier} {label} 视觉 QC 未通过（{qc_status}）："
+                            f"保留候选 {new_p}，不覆盖正式肖像、不登记"
+                        )
+                        break
                 except Exception as e:
                     new_p.unlink(missing_ok=True)
                     _bridge_log(f"  [bank] {identifier} {label}生成失败: {e}")
@@ -306,6 +341,130 @@ async def _generate_missing_portraits(
                 _commit_produced(bank, identifier, char, produced, chapter_idx)
                 registry[identifier] = _registry_entry(produced)
     return registry
+
+
+def _portrait_qc_attempts() -> int:
+    try:
+        return max(1, int(os.getenv("ASSET_QC_MAX_RETRIES", "2") or "2"))
+    except ValueError:
+        return 2
+
+
+def _classify_portrait_qc_status(candidate_path: Path, result) -> str:
+    if result is not None:
+        err = str(getattr(result, "error", "") or "").strip().lower()
+        if getattr(result, "not_run", False) or err in ("skipped", "qc_provider=off"):
+            return "qc_not_run"
+        if getattr(result, "needs_review", False):
+            return "qc_needs_review"
+        if not getattr(result, "ok", False):
+            return "qc_call_failed"
+        if getattr(result, "has_hallucination", False) or any(
+            str(getattr(i, "severity", "") or "").strip().lower() == "critical"
+            for i in (getattr(result, "issues", None) or ())
+        ):
+            return "qc_rejected"
+        return "qc_passed"
+    return "qc_not_run"
+
+
+async def _qc_portrait_candidate(
+    candidate_path: Path,
+    identifier: str,
+    view: str,
+    char: dict,
+    *,
+    attempt: int = 1,
+) -> dict:
+    """QC-R2：角色立绘/多视图肖像统一走 character_portrait 视觉 QC."""
+    desc = "；".join(
+        p for p in (
+            str(char.get("static_features") or "").strip(),
+            str(char.get("dynamic_features") or "").strip(),
+        ) if p
+    )[:300]
+    shot = {
+        "index": f"portrait_{identifier}_{view}",
+        "scene": identifier,
+        "main_subject": identifier,
+        "core_keywords": [desc[:40]] if desc else [],
+        "asset_qc_spec": {
+            "mode": "character_portrait",
+            "target_character": str(identifier or "").strip(),
+            "view": str(view or "base").strip(),
+            "appearance": desc,
+            "expected_persons": 1,
+        },
+    }
+    try:
+        critical = await _maybe_qc_frame(
+            shot, str(candidate_path), "first_frame",
+            characters=[identifier], empty_scene=False, prompt=desc,
+        )
+    except Exception as e:
+        _bridge_log(f"  [bank] {identifier} {view} 肖像质检异常（attempt={attempt}）: {e}")
+        return {"status": "qc_call_failed", "critical": False, "result": shot.get("_qc_last"), "shot": shot}
+    result = shot.get("_qc_last")
+    if critical:
+        return {"status": "qc_rejected", "critical": True, "result": result, "shot": shot}
+    status = _classify_portrait_qc_status(candidate_path, result)
+    return {"status": status, "critical": False, "result": result, "shot": shot}
+
+
+def _archive_rejected_portrait(
+    candidate_path: Path,
+    identifier: str,
+    view: str,
+    qc_outcome: dict,
+    *,
+    attempt: int = 1,
+) -> None:
+    """QC-R2：立绘被 QC 驳回时归档留痕并清理候选图及对应 sidecar，避免孤儿 sidecar 残留."""
+    cand = Path(candidate_path)
+    sidecar = cand.with_name(f"{cand.stem}_hallucination.json")
+    try:
+        from step02a_frame_gen.asset_gen import _archive_rejected_asset
+        archived = _archive_rejected_asset(
+            cand,
+            f"portrait_{identifier}_{view}",
+            empty_scene=False,
+            qc_last=qc_outcome.get("result"),
+            attempt=attempt,
+        )
+        _bridge_log(f"  [bank] {identifier} {view} 驳回立绘已归档（attempt={attempt}）-> {archived}")
+    except Exception as e:
+        _bridge_log(f"  [bank] {identifier} {view} 驳回立绘归档失败（attempt={attempt}）: {e}")
+    finally:
+        cand.unlink(missing_ok=True)
+        sidecar.unlink(missing_ok=True)
+
+
+def _install_portrait_with_qc(candidate_path: Path, target_path: Path, outcome: dict) -> None:
+    """仅 qc_passed：安装正式肖像图并同步写入有效 sidecar."""
+    _install_portrait(candidate_path, target_path)
+    result = outcome.get("result")
+    shot = outcome.get("shot") or {}
+    candidate_sidecar = Path(candidate_path).with_name(f"{Path(candidate_path).stem}_hallucination.json")
+    target_sidecar = Path(target_path).with_name(f"{Path(target_path).stem}_hallucination.json")
+    wrote = False
+    try:
+        if result is not None:
+            from shared.image_qc import build_qc_frame_meta, write_sidecar
+            meta = build_qc_frame_meta(shot, "first_frame", [shot.get("main_subject", "")], frame_path=target_path)
+            write_sidecar(target_path, result, frame_meta=meta, status="qc_passed")
+            wrote = True
+    except Exception:
+        wrote = False
+    if not wrote and candidate_sidecar.is_file():
+        try:
+            os.replace(candidate_sidecar, target_sidecar)
+        except Exception:
+            pass
+    if candidate_sidecar.is_file() and candidate_sidecar.exists():
+        try:
+            candidate_sidecar.unlink(missing_ok=True)
+        except Exception:
+            pass
 
 
 def _commit_produced(bank, identifier: str, char: dict, produced: dict, chapter_idx: int) -> None:

@@ -256,10 +256,10 @@ def build_review_context_for_test(shot: dict) -> dict:
 
 @pytest.mark.parametrize(
     "old_protocol",
-    ["vehicle_scope_v2", "visual_evidence_v4", "visual_evidence_v5", "visual_evidence_v6", "visual_evidence_v7", "visual_evidence_v8"],
+    ["vehicle_scope_v2", "visual_evidence_v4", "visual_evidence_v5", "visual_evidence_v6", "visual_evidence_v7", "visual_evidence_v8", "visual_evidence_v9"],
 )
 def test_old_compare_v2_sidecar_becomes_qc_stale(tmp_path, old_protocol):
-    """升级到 visual_evidence_v9 后，前版放行的 sidecar 必须重新评估。"""
+    """升级到 visual_evidence_v10 后，前版放行的 sidecar 必须重新评估。"""
     from shared.image_qc import (
         build_qc_frame_meta,
         frame_identity,
