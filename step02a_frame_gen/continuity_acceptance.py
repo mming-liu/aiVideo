@@ -432,3 +432,288 @@ def apply_continuity_gate(payload, script, work_dir, only_indices):
         else:
             payload.update(status="PASS", admission_status="PASS", admitted=True, blocking=False)
     return payload
+
+
+# ---------------------------------------------------------------------------
+# QC-R3 (P0-4): visual_continuity_evidence.json 自动视觉生产者
+# ---------------------------------------------------------------------------
+
+EVIDENCE_FILENAME = "visual_continuity_evidence.json"
+EVIDENCE_SCHEMA = "step02a.visual_continuity_evidence/1"
+
+_PRODUCER_JSON_FOOTER = """
+只返回一个严格 JSON 对象，不要任何其他文字、解释或代码块：
+{"checks": {"<check_name>": {"status": "pass|needs_review|reject", "observation": "<中文视觉观察>", "assessment": "change_visible|intentional_static", "evidence": {"expected": "<合同预期>", "left": "<左图观察>", "right": "<右图观察>"}}}}
+注：非端点检查项（如 fixed_camera_geometry / cast_and_prop_continuity / vehicle_geometry_continuity / continuity_scope）可省略 assessment 与 evidence，仅返回 status 与 observation；端点检查项（required_motion / endpoint_intent）status 为 pass 时必须提供 assessment 与非空 evidence（expected/left/right）。"""
+
+
+def load_continuity_evidence(work_dir: str | Path) -> dict:
+    """读取现有 visual_continuity_evidence.json 的 pairs 映射（缺失/损坏返回空 dict）."""
+    path = Path(work_dir) / EVIDENCE_FILENAME
+    if not path.is_file():
+        return {}
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    pairs = raw.get("pairs")
+    return dict(pairs) if isinstance(pairs, dict) else {}
+
+
+def save_continuity_evidence(work_dir: str | Path, pairs: dict) -> Path:
+    """原子写入 visual_continuity_evidence.json（仅持久化合法 pairs 映射）."""
+    import os
+    import time
+    from uuid import uuid4
+
+    path = Path(work_dir) / EVIDENCE_FILENAME
+    path.parent.mkdir(parents=True, exist_ok=True)
+    payload = {
+        "schema": EVIDENCE_SCHEMA,
+        "updated_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "pairs": pairs if isinstance(pairs, dict) else {},
+    }
+    tmp = path.with_name(f"{path.name}.{uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+    except Exception:
+        tmp.unlink(missing_ok=True)
+        raise
+    return path
+
+
+def _extract_json_object(raw_text: str) -> dict | None:
+    text = str(raw_text or "").strip()
+    if not text:
+        return None
+    if text.startswith("```"):
+        lines = text.splitlines()
+        if lines and lines[0].startswith("```"):
+            lines = lines[1:]
+        if lines and lines[-1].strip() == "```":
+            lines = lines[:-1]
+        text = "\n".join(lines).strip()
+    try:
+        obj = json.loads(text)
+        return obj if isinstance(obj, dict) else None
+    except ValueError:
+        pass
+    start = text.find("{")
+    end = text.rfind("}")
+    if start >= 0 and end > start:
+        try:
+            obj = json.loads(text[start:end + 1])
+            return obj if isinstance(obj, dict) else None
+        except ValueError:
+            return None
+    return None
+
+
+def _parse_pair_review_response(
+    raw_text: str, checks: list[str], *, identical_pixels: bool = False,
+) -> dict | None:
+    """解析 VLM 连续性审查 JSON，返回规范化 checks 映射；字段缺失或非法返回 None."""
+    obj = _extract_json_object(raw_text)
+    if not isinstance(obj, dict):
+        return None
+    raw_checks = obj.get("checks") if isinstance(obj.get("checks"), dict) else obj
+    if not isinstance(raw_checks, dict):
+        return None
+    normalized: dict[str, dict] = {}
+    for key in checks:
+        item = raw_checks.get(key)
+        if not isinstance(item, dict):
+            return None
+        status = str(item.get("status") or "").strip().lower()
+        obs = str(item.get("observation") or "").strip()
+        if status not in _VALID_CHECKS or not obs:
+            return None
+        entry: dict = {"status": status, "observation": obs}
+        if key in _ENDPOINT_CHECKS:
+            assessment = str(item.get("assessment") or "").strip()
+            if assessment:
+                entry["assessment"] = assessment
+            ev = item.get("evidence")
+            if isinstance(ev, dict):
+                entry["evidence"] = {
+                    field: str(ev.get(field) or "").strip()
+                    for field in ("expected", "left", "right")
+                }
+            if status == "pass" and not _endpoint_pass_has_evidence(
+                key, entry, identical_pixels=identical_pixels,
+            ):
+                return None
+        normalized[key] = entry
+    return normalized
+
+
+def _pair_image_paths(work: Path, row: dict) -> tuple[Path, Path] | None:
+    left = row.get("left") if isinstance(row.get("left"), dict) else {}
+    right = row.get("right") if isinstance(row.get("right"), dict) else {}
+    l_shot, l_role = left.get("shot"), left.get("frame")
+    r_shot, r_role = right.get("shot"), right.get("frame")
+    if l_shot is None or r_shot is None or l_role not in ("ff", "lf") or r_role not in ("ff", "lf"):
+        return None
+    l_path = work / "shots" / str(l_shot) / ("first_frame.png" if l_role == "ff" else "last_frame.png")
+    r_path = work / "shots" / str(r_shot) / ("first_frame.png" if r_role == "ff" else "last_frame.png")
+    if not (l_path.is_file() and r_path.is_file()):
+        return None
+    return l_path, r_path
+
+
+def _has_fresh_pair_evidence(row: dict, existing: dict) -> bool:
+    if row.get("status") not in ("pass", "reject"):
+        return False
+    pair_id = str(row.get("pair_id") or "")
+    entry = existing.get(pair_id)
+    if not isinstance(entry, dict):
+        return False
+    if entry.get("source") not in ("human", "vision"):
+        return False
+    left_sha = (row.get("left") or {}).get("sha256")
+    right_sha = (row.get("right") or {}).get("sha256")
+    checks = entry.get("checks")
+    if not isinstance(checks, dict):
+        return False
+    required = list(row.get("required_checks") or [])
+    if any(k not in checks for k in required):
+        return False
+    return (
+        entry.get("left_sha256") == left_sha
+        and entry.get("right_sha256") == right_sha
+        and entry.get("contract_sha256") == row.get("contract_sha256")
+    )
+
+
+async def produce_continuity_evidence(
+    script: dict,
+    work_dir: str | Path,
+    *,
+    only_indices=None,
+    vlm_fn=None,
+    overwrite_valid: bool = False,
+) -> dict:
+    """P0-4：为缺失或过期的连续性对自动生成并持久化 visual_continuity_evidence.json.
+
+    规则：
+    - 已存在且摘要匹配（left_sha256/right_sha256/contract_sha256 一致）的条目幂等跳过；
+    - 帧缺失、同像素硬拒、世界状态硬冲突等确定性结论不调用 VLM；
+    - VLM 调用失败或返回非法 JSON 时绝不伪造 PASS，保留 needs_review 供门禁拦截；
+    - 仅在有新增/更新条目时原子落盘，同时保留其他镜头已有证据。
+    """
+    import inspect
+    import time
+    from shared.image_qc_parts.compare_canvas import compose_qc_comparison_sheet
+
+    work = Path(work_dir)
+    existing = load_continuity_evidence(work)
+    initial_report = build_continuity_acceptance(
+        script, work, only_indices=only_indices, evidence=existing, include_review_prompts=True,
+    )
+    rows = list(initial_report.get("within_shot") or []) + list(initial_report.get("adjacent_cuts") or [])
+    updated_pairs = dict(existing)
+    produced: list[str] = []
+    skipped_valid: list[str] = []
+    skipped_deterministic: list[str] = []
+    failed: list[dict] = []
+
+    if vlm_fn is None:
+        import asyncio
+        from shared.image_qc import _opencode_vision_chat
+
+        async def _default_vlm(sheet_path: Path, prompt_text: str) -> str:
+            return await asyncio.to_thread(_opencode_vision_chat, str(sheet_path), prompt_text)
+
+        vlm_fn = _default_vlm
+
+    for row in rows:
+        pair_id = str(row.get("pair_id") or "")
+        checks = list(row.get("required_checks") or [])
+        if not checks or row.get("status") == "not_applicable":
+            skipped_deterministic.append(pair_id)
+            continue
+        if not overwrite_valid and _has_fresh_pair_evidence(row, existing):
+            skipped_valid.append(pair_id)
+            continue
+        issue_codes = {str(i.get("code") or "") for i in (row.get("issues") or []) if isinstance(i, dict)}
+        if row.get("status") == "reject" or "pair_frame_unavailable" in issue_codes:
+            skipped_deterministic.append(pair_id)
+            continue
+        paths = _pair_image_paths(work, row)
+        if paths is None:
+            skipped_deterministic.append(pair_id)
+            continue
+        left_path, right_path = paths
+        left_label = f"LEFT ({row['left']['shot']}:{row['left']['frame']})"
+        right_label = f"RIGHT ({row['right']['shot']}:{row['right']['frame']})"
+        left_sha = (row.get("left") or {}).get("sha256")
+        right_sha = (row.get("right") or {}).get("sha256")
+        identical_pixels = bool(left_sha and left_sha == right_sha)
+        prompt = str(row.get("review_prompt") or "") + _PRODUCER_JSON_FOOTER
+        sheet: Path | None = None
+        try:
+            if identical_pixels:
+                import tempfile
+                from PIL import Image
+                with Image.open(left_path) as im_l, Image.open(right_path) as im_r:
+                    im_l = im_l.convert("RGB")
+                    im_r = im_r.convert("RGB")
+                    h = max(im_l.height, im_r.height)
+                    canvas = Image.new("RGB", (im_l.width + im_r.width + 8, h), (24, 24, 24))
+                    canvas.paste(im_l, (0, 0))
+                    canvas.paste(im_r, (im_l.width + 8, 0))
+                    fd, tmp_name = tempfile.mkstemp(prefix="qc_pair_", suffix=".png")
+                    import os
+                    os.close(fd)
+                    sheet = Path(tmp_name)
+                    canvas.save(sheet)
+            else:
+                sheet = compose_qc_comparison_sheet(
+                    right_path,
+                    prev_frame_path=left_path,
+                    labels=[left_label, right_label],
+                )
+            raw = vlm_fn(sheet, prompt)
+            if inspect.isawaitable(raw):
+                raw = await raw
+            parsed_checks = _parse_pair_review_response(
+                str(raw or ""), checks, identical_pixels=identical_pixels,
+            )
+            if not parsed_checks:
+                failed.append({"pair_id": pair_id, "reason": "invalid_vlm_json"})
+                continue
+            updated_pairs[pair_id] = {
+                "source": "vision",
+                "left_sha256": row["left"]["sha256"],
+                "right_sha256": row["right"]["sha256"],
+                "contract_sha256": row["contract_sha256"],
+                "checks": parsed_checks,
+                "produced_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+            }
+            produced.append(pair_id)
+        except Exception as exc:  # noqa: BLE001
+            failed.append({"pair_id": pair_id, "reason": str(exc)[:200]})
+        finally:
+            if sheet is not None:
+                try:
+                    sheet.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+    evidence_path = work / EVIDENCE_FILENAME
+    if produced:
+        evidence_path = save_continuity_evidence(work, updated_pairs)
+    final_report = build_continuity_acceptance(
+        script, work, only_indices=only_indices, evidence=updated_pairs,
+    )
+    return {
+        "evidence_path": str(evidence_path),
+        "produced": produced,
+        "skipped_valid": skipped_valid,
+        "skipped_deterministic": skipped_deterministic,
+        "failed": failed,
+        "report": final_report,
+    }

@@ -321,10 +321,12 @@ def test_h5_gen_prop_assets_blocks_registration_and_overwrite_on_archive_failure
     monkeypatch.setattr("vimax.agents.prop_assets_generator.prop_from_bank", lambda entry: entry)
 
     total = asyncio.run(asset_gen.gen_prop_assets(image_adapter=object(), force=True, concurrency=1))
+    cand_path = prop_dir / "prop_candidate_1.png"
     assert total == 0, "归档失败的驳回图绝不能计入成功道具数"
     assert registered == [], f"归档失败时严禁登记回 bank: {registered}"
     assert len(gen_calls) == 1, f"归档失败时不得进入下一轮重试覆盖未归档原图: calls={gen_calls}"
-    assert prop_path.is_file(), "未归档的驳回原图必须原位保留"
-    with Image.open(prop_path) as preserved:
+    assert not prop_path.exists(), "QC-R3 P1-5：首次生成走独立候选路径，未通过 QC 不得落位污染正式 prop.png"
+    assert cand_path.is_file(), "未归档的驳回候选原图必须原位保留"
+    with Image.open(cand_path) as preserved:
         assert preserved.getpixel((0, 0)) == (180, 20, 20), "原图内容不得被覆写"
 

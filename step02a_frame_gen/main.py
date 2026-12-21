@@ -256,7 +256,9 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
             _log_shot_frames(idx_ok, result, logger)
             if _warmup_specs and idx_ok in {spec[0] for spec in _warmup_specs}:
                 try:
-                    _register = register_generated_anchor(shot, frame_kind="first_frame")
+                    _register = register_generated_anchor(
+                        shot, frame_kind="first_frame", spatial_context=spatial_context,
+                    )
                     if _register:
                         logger.info(f"[ANCHOR] shot{idx_ok} 首帧登记为本组比例母帧")
                         _anchor_path = str(work_dir / "shots" / str(idx_ok) / "first_frame.png")

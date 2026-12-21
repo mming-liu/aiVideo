@@ -161,18 +161,27 @@ def _is_space_prop_name(name: str) -> bool:
     return bool(name) and any(w in name for w in SPACE_KIND_WORDS)
 
 
-def frame_eligibility(shot: dict, frame_kind: str = "first_frame") -> tuple[bool, list[str]]:
-    """该帧是否可作「干净载具比例基准」；返回 (ok, 不合格原因列表).
+def frame_eligibility(
+    shot: dict,
+    frame_kind: str = "first_frame",
+    *,
+    allowed_entity_names: set[str] | tuple[str, ...] | list[str] | None = None,
+) -> tuple[bool, list[str]]:
+    """该帧是否可作「干净比例基准」；返回 (ok, 不合格原因列表).
 
     资格（缺一不可）：
       1. 空镜：无出镜人物（否则会把该帧人物/构图带进后续帧）；
-      2. 景别为 wide / medium_long：能看清载具宽度与容量；
-      3. 无剧情道具：不携带短刃/灯笼/酒壶等实体 props（载具类空间物体可保留）；
+      2. 景别为 wide / medium_long：能看清主体宽度与容量；
+      3. 无无关剧情道具：允许保留载具类空间物体及本次显式锚定的实体主体名称；
       4. 帧文件存在可读（调用方另行核对摘要与 QC）。
     """
     reasons: list[str] = []
     if not isinstance(shot, dict):
         return False, ["bad_shot"]
+    def _norm_tok(val: object) -> str:
+        return "".join(str(val or "").strip().split()).lower()
+
+    allowed_tokens = {_norm_tok(n) for n in (allowed_entity_names or ()) if _norm_tok(n)}
     try:
         from shared.style_prefix import is_empty_scene
         if not is_empty_scene(shot, []):
@@ -192,9 +201,12 @@ def frame_eligibility(shot: dict, frame_kind: str = "first_frame") -> tuple[bool
                 continue
             for prop in (entry.get("props") or []):
                 name = str(prop or "").strip()
-                if name and not _is_space_prop_name(name):
-                    reasons.append("story_props")
-                    break
+                if not name or _is_space_prop_name(name):
+                    continue
+                if allowed_tokens and _norm_tok(name) in allowed_tokens:
+                    continue
+                reasons.append("story_props")
+                break
             if "story_props" in reasons:
                 break
     except Exception:
@@ -410,19 +422,7 @@ def anchor_ref_for_frame(shot: dict, frame_kind: str, *,
     specs, authoritative = _current_asset_specs(shot, spatial_context, fid)
     if authoritative:
         objects = (spatial_context or {}).get("scene_objects") or {}
-        frame_kinds = {
-            kind for spec in specs
-            if (kind := _object_visual_category(spec["scene_object"], objects.get(spec["scene_object"]) or {}))
-        }
-        group_kinds = {
-            kind for name in space_kinds_of(shot)
-            if (kind := _object_visual_category(name, {}))
-        }
-        # The registry key is currently shot-wide. Do not use a grouped anchor
-        # if the concrete frame does not show all of that group's vehicles.
-        if not frame_kinds or not group_kinds or frame_kinds != group_kinds:
-            return ""
-        # P1-4：优先按实体+规格版本隔离的实体锚（登记端仅从干净合格帧写入）。
+        # QC-R3：全类别尺度锚点优先按实体身份+规格版本解析（不再受 SPACE_KIND_WORDS 载具白名单限制）。
         ctx = anchor_scene_context(shot)
         for spec in specs:
             name = str(spec.get("scene_object") or "").strip()
@@ -447,6 +447,17 @@ def anchor_ref_for_frame(shot: dict, frame_kind: str, *,
                     break
             if entity_anchor:
                 return entity_anchor
+        # 无实体锚命中时，再回退旧版载具组级锚（仍需组内载具类别完全匹配）。
+        frame_kinds = {
+            kind for spec in specs
+            if (kind := _object_visual_category(spec["scene_object"], objects.get(spec["scene_object"]) or {}))
+        }
+        group_kinds = {
+            kind for name in space_kinds_of(shot)
+            if (kind := _object_visual_category(name, {}))
+        }
+        if not frame_kinds or not group_kinds or frame_kinds != group_kinds:
+            return ""
     anchor = anchor_ref_for_shot(shot, work_dir=work_dir, characters=characters)
     return anchor if anchor and is_frame_usable(Path(anchor)) else ""
 
@@ -578,27 +589,124 @@ def register_existing_anchors(tasks: list[dict], *,
             "warmup": sorted(set(warmup)), "rejected": rejected}
 
 
+def scale_entities_of(
+    shot: dict,
+    spatial_context: dict | None = None,
+    frame_kind: str = "first_frame",
+    *,
+    kf_index: int | None = None,
+) -> list[dict]:
+    """QC-R3：提取本帧涉及的全部全类别尺度实体（载具/家具/建筑/大型道具等，不再限于 SPACE_KIND_WORDS）."""
+    if not isinstance(shot, dict) or not isinstance(spatial_context, dict):
+        return []
+    from shared.vimax_bridge_parts.contract_and_refs import _current_asset_specs
+
+    fid = {"first_frame": "ff", "last_frame": "lf"}.get(frame_kind)
+    if frame_kind == "keyframe" and kf_index is not None:
+        fid = f"kf{kf_index}"
+    specs, authoritative = _current_asset_specs(shot, spatial_context, fid)
+    if not authoritative or not specs:
+        return []
+    objects = spatial_context.get("scene_objects") or {}
+    out: list[dict] = []
+    seen: set[tuple[str, str]] = set()
+    for spec in specs:
+        name = str(spec.get("scene_object") or "").strip()
+        if not name:
+            continue
+        ident = scene_object_entity_identity(name, objects.get(name) or {})
+        if not ident.get("entity_id") or not ident.get("spec_version"):
+            continue
+        dedup_key = (ident["entity_id"], ident["spec_version"])
+        if dedup_key in seen:
+            continue
+        seen.add(dedup_key)
+        out.append({
+            "entity_id": ident["entity_id"],
+            "scene_object": name,
+            "space_id": str(spec.get("space_id") or "").strip(),
+            "spec_version": ident["spec_version"],
+            "category": ident.get("category") or "",
+        })
+    return out
+
+
+def register_generated_entity_anchors(
+    shot: dict,
+    *,
+    spatial_context: dict | None = None,
+    work_dir: str | Path | None = None,
+    frame_kind: str = "first_frame",
+) -> list[str]:
+    """QC-R3：干净合格帧落盘并过 QC 后，为帧内全部已登记全类别实体注册实体尺度锚."""
+    entities = scale_entities_of(shot, spatial_context, frame_kind)
+    if not entities:
+        return []
+    allowed_names = {e["scene_object"] for e in entities} | {e["entity_id"] for e in entities}
+    eligible, _ = frame_eligibility(shot, frame_kind, allowed_entity_names=allowed_names)
+    if not eligible:
+        return []
+    base_wd = Path(work_dir) if work_dir is not None else _work_dir()
+    if base_wd is None:
+        return []
+    try:
+        shot_idx = int(shot.get("index"))
+    except (TypeError, ValueError):
+        return []
+    path = base_wd / "shots" / str(shot_idx) / _FRAME_FILES.get(frame_kind, "first_frame.png")
+    if not is_frame_usable(path) or not _qc_passed(path):
+        return []
+    ctx = anchor_scene_context(shot)
+    registered: list[str] = []
+    for ent in entities:
+        existing = resolve_entity_scale_anchor(
+            ent["entity_id"], ent["spec_version"],
+            category=ent["category"],
+            scene=ctx["scene"], time_of_day=ctx["time_of_day"],
+            current_shot_index=-999999, role="scale",
+            work_dir=work_dir,
+        )
+        if existing:
+            continue
+        if register_entity_scale_anchor(
+            ent["entity_id"], ent["spec_version"], path,
+            category=ent["category"],
+            scene=ctx["scene"], time_of_day=ctx["time_of_day"],
+            shot_index=shot_idx, frame_kind=frame_kind,
+            role="scale", work_dir=work_dir,
+        ):
+            registered.append(ent["entity_id"])
+    return registered
+
+
 def register_generated_anchor(shot: dict, *, work_dir: str | Path | None = None,
-                              frame_kind: str = "first_frame") -> bool:
-    """母帧刚生成/落盘后登记（只在组内尚无有效母帧、且本帧合格时生效）."""
+                              frame_kind: str = "first_frame",
+                              spatial_context: dict | None = None) -> bool:
+    """母帧刚生成/落盘后登记（同步支持全类别实体锚与传统载具组级锚）."""
+    entity_hits = register_generated_entity_anchors(
+        shot, spatial_context=spatial_context, work_dir=work_dir, frame_kind=frame_kind,
+    )
     key = group_key_of(shot)
     if not key:
-        return False
+        return bool(entity_hits)
     eligible, reasons = frame_eligibility(shot, frame_kind)
     if not eligible:
-        return False
+        return bool(entity_hits)
     registry = load_registry(work_dir)
     groups = dict(registry.get("groups") or {})
     existing = groups.get(key)
     if isinstance(existing, dict) and record_is_valid(existing, work_dir=work_dir)[0]:
-        return False
+        return bool(entity_hits)
+    base_wd = Path(work_dir) if work_dir is not None else _work_dir()
+    if base_wd is None:
+        return bool(entity_hits)
     try:
-        shot_dir = Path(_work_dir()) / "shots" / str(int(shot.get("index")))
+        shot_dir = base_wd / "shots" / str(int(shot.get("index")))
     except (TypeError, ValueError):
-        return False
+        return bool(entity_hits)
     path = shot_dir / _FRAME_FILES.get(frame_kind, "first_frame.png")
     if not is_frame_usable(path) or not _qc_passed(path):
-        return False
+        return bool(entity_hits)
     groups[key] = _record_for(shot, frame_kind, path, reasons)
     save_registry({"groups": groups, "entity_anchors": registry.get("entity_anchors") or {}}, work_dir)
     return True

@@ -1260,7 +1260,7 @@ async def _doodle_refine_first_frame(
 
 async def _accept_doodle_refinement(refined, target, shot, frame_kind, characters,
                                     empty_scene, prompt=None, kf_index=None, *,
-                                    spatial_context=None):
+                                    spatial_context=None, repair_refs=None):
     """二修候选的准入：QC 通过才覆盖原图，未知/跳过 QC 一律保留原图.
 
     P0-6：旧路径把带 8px 红框的候选直接 replace 覆盖已过 QC 的原图，既不复检
@@ -1331,6 +1331,52 @@ async def _accept_doodle_refinement(refined, target, shot, frame_kind, character
         req_file = request_snapshot_path(target)
         old_sidecar = sidecar.read_bytes() if sidecar.exists() else None
         old_req = req_file.read_bytes() if req_file.exists() else None
+        # QC-R3 (P1-4)：保留原请求快照中的真实上游参考（绝不自引用 str(target)），
+        # 同时记录修前原图摘要与修复模式，确保后续 compare_v2 对比的是上游参考而非自身。
+        target_resolved = str(target.resolve())
+        preserved_refs: list[str] = []
+        preserved_ref_details: list[dict] = []
+        if repair_refs is not None:
+            for r in repair_refs:
+                rp = str(r or "").strip()
+                if not rp:
+                    continue
+                try:
+                    if str(Path(rp).resolve()) == target_resolved:
+                        continue
+                except OSError:
+                    pass
+                if rp not in preserved_refs:
+                    preserved_refs.append(rp)
+        elif old_req:
+            try:
+                old_req_data = json.loads(old_req.decode("utf-8"))
+            except Exception:
+                old_req_data = {}
+            if isinstance(old_req_data, dict):
+                raw_refs = old_req_data.get("effective_refs")
+                if isinstance(raw_refs, list):
+                    has_dict_detail = False
+                    for item in raw_refs:
+                        rp = str(item.get("path") if isinstance(item, dict) else item or "").strip()
+                        if not rp:
+                            continue
+                        try:
+                            if str(Path(rp).resolve()) == target_resolved:
+                                continue
+                        except OSError:
+                            pass
+                        if rp not in preserved_refs:
+                            preserved_refs.append(rp)
+                            if isinstance(item, dict):
+                                has_dict_detail = True
+                                preserved_ref_details.append(dict(item))
+                            else:
+                                preserved_ref_details.append({"path": rp})
+                    if not has_dict_detail:
+                        preserved_ref_details.clear()
+        from shared.image_qc_parts.contract_and_sidecar import _sha256_file
+        pre_repair_sha = _sha256_file(target) if target.is_file() else ""
         shutil.copy2(target, backup)
         try:
             candidate.replace(target)
@@ -1339,9 +1385,14 @@ async def _accept_doodle_refinement(refined, target, shot, frame_kind, character
                 shot=shot,
                 frame_kind=frame_kind,
                 prompt=prompt + "；不得保留红框、标注线或编辑标记",
-                refs=[str(target)],
+                refs=preserved_refs,
+                ref_details=preserved_ref_details or None,
                 kf_index=kf_index,
                 model_id=_adapter_resolved_model_id(None),
+                extra={
+                    "repair_mode": "local_doodle_refine",
+                    "repair_base_sha256": pre_repair_sha,
+                },
             )
             frame_meta = build_qc_frame_meta(
                 shot, frame_kind, characters, kf_index=kf_index, frame_path=target,

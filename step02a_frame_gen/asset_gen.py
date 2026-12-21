@@ -262,37 +262,71 @@ def _prop_ref_spec_meta(ident: str, entry: dict | None, image_path: Path | None)
         return None
 
 
-def _install_passed_prop_candidate(candidate_path: Path, prop_path: Path,
-                                   outcome: dict, ident: str, entry: dict) -> dict:
-    """仅 qc_passed：原子替换正式 prop.png 并写入有效 sidecar，返回登记资产 dict."""
+def _atomic_install_image_and_sidecar(candidate_path: Path, target_path: Path, outcome: dict) -> None:
+    """QC-R3 (P1-5)：正式图与 sidecar 事务性安装，任意一步失败即回滚原图与原 sidecar."""
+    from uuid import uuid4
+
     candidate_path = Path(candidate_path)
-    prop_path = Path(prop_path)
+    target_path = Path(target_path)
     result = outcome.get("result")
     shot = outcome.get("shot") or {}
-    if candidate_path.resolve() != prop_path.resolve():
-        os.replace(candidate_path, prop_path)
     candidate_sidecar = candidate_path.with_name(f"{candidate_path.stem}_hallucination.json")
-    target_sidecar = prop_path.with_name(f"{prop_path.stem}_hallucination.json")
-    wrote_target_sidecar = False
+    target_sidecar = target_path.with_name(f"{target_path.stem}_hallucination.json")
+
+    same_file = candidate_path.resolve() == target_path.resolve()
+    had_target = target_path.is_file()
+    backup_img: Path | None = None
+    if not same_file and had_target:
+        backup_img = target_path.with_name(f".{target_path.name}.{uuid4().hex}.bak")
+        shutil.copy2(target_path, backup_img)
+    old_sidecar = target_sidecar.read_bytes() if target_sidecar.is_file() else None
+
+    rollback_failed = False
     try:
+        if not same_file:
+            os.replace(candidate_path, target_path)
         if result is not None:
             from shared.image_qc import build_qc_frame_meta, write_sidecar
-            meta = build_qc_frame_meta(shot, "first_frame", [], frame_path=prop_path)
-            write_sidecar(prop_path, result, frame_meta=meta, status="qc_passed")
-            wrote_target_sidecar = True
-    except Exception:
-        wrote_target_sidecar = False
-    if not wrote_target_sidecar and candidate_sidecar.is_file():
-        try:
+            meta = build_qc_frame_meta(shot, "first_frame", [], frame_path=target_path)
+            write_sidecar(target_path, result, frame_meta=meta, status="qc_passed")
+        elif candidate_sidecar.is_file() and candidate_sidecar.resolve() != target_sidecar.resolve():
             os.replace(candidate_sidecar, target_sidecar)
-            wrote_target_sidecar = True
-        except Exception:
-            pass
-    if candidate_sidecar.is_file() and candidate_sidecar.exists():
-        try:
-            candidate_sidecar.unlink(missing_ok=True)
-        except Exception:
-            pass
+        elif not same_file:
+            target_sidecar.unlink(missing_ok=True)
+    except Exception:
+        if not same_file:
+            if backup_img is not None and backup_img.is_file():
+                try:
+                    os.replace(backup_img, target_path)
+                except Exception:
+                    rollback_failed = True
+            elif not had_target:
+                target_path.unlink(missing_ok=True)
+        if old_sidecar is None:
+            target_sidecar.unlink(missing_ok=True)
+        else:
+            tmp_sc = target_sidecar.with_name(f".{target_sidecar.name}.{uuid4().hex}.tmp")
+            try:
+                tmp_sc.write_bytes(old_sidecar)
+                os.replace(tmp_sc, target_sidecar)
+            except Exception:
+                tmp_sc.unlink(missing_ok=True)
+        raise
+    finally:
+        if backup_img is not None and not rollback_failed:
+            backup_img.unlink(missing_ok=True)
+        if candidate_sidecar.is_file() and candidate_sidecar.resolve() != target_sidecar.resolve():
+            try:
+                candidate_sidecar.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+
+def _install_passed_prop_candidate(candidate_path: Path, prop_path: Path,
+                                   outcome: dict, ident: str, entry: dict) -> dict:
+    """仅 qc_passed：事务性替换正式 prop.png 并写入有效 sidecar，返回登记资产 dict."""
+    prop_path = Path(prop_path)
+    _atomic_install_image_and_sidecar(candidate_path, prop_path, outcome)
     asset = {
         "path": str(prop_path.resolve()),
         "description": f"{ident} 道具资产参考图",
@@ -304,34 +338,8 @@ def _install_passed_prop_candidate(candidate_path: Path, prop_path: Path,
 
 
 def _install_passed_asset_candidate(candidate_path: Path, target_path: Path, outcome: dict) -> None:
-    """仅 qc_passed：原子替换正式场景/资产图并写入有效 sidecar."""
-    candidate_path = Path(candidate_path)
-    target_path = Path(target_path)
-    result = outcome.get("result")
-    shot = outcome.get("shot") or {}
-    if candidate_path.resolve() != target_path.resolve():
-        os.replace(candidate_path, target_path)
-    candidate_sidecar = candidate_path.with_name(f"{candidate_path.stem}_hallucination.json")
-    target_sidecar = target_path.with_name(f"{target_path.stem}_hallucination.json")
-    wrote_target_sidecar = False
-    try:
-        if result is not None:
-            from shared.image_qc import build_qc_frame_meta, write_sidecar
-            meta = build_qc_frame_meta(shot, "first_frame", [], frame_path=target_path)
-            write_sidecar(target_path, result, frame_meta=meta, status="qc_passed")
-            wrote_target_sidecar = True
-    except Exception:
-        wrote_target_sidecar = False
-    if not wrote_target_sidecar and candidate_sidecar.is_file():
-        try:
-            os.replace(candidate_sidecar, target_sidecar)
-        except Exception:
-            pass
-    if candidate_sidecar.is_file() and candidate_sidecar.exists():
-        try:
-            candidate_sidecar.unlink(missing_ok=True)
-        except Exception:
-            pass
+    """仅 qc_passed：事务性替换正式场景/资产图并写入有效 sidecar."""
+    _atomic_install_image_and_sidecar(candidate_path, target_path, outcome)
 
 
 async def _qc_asset_image_outcome(
@@ -1113,14 +1121,10 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
             # 生成白底资产图（P0-2：候选图 → 视觉 QC → 仅 qc_passed 才原子替换
             # 正式 prop.png 并登记；既有有效正式图在 QC 通过前不得被覆盖）
             _attempts = _qc_attempts()
-            formal_exists = prop_path.is_file()
             for _attempt in range(1, 1 + _attempts):
-                # 已有正式图时始终写独立候选路径（QC 通过前不碰正式图）；
-                # 没有正式图时沿用正式路径作为候选，非通过时保留 sidecar 供解析端拦截。
-                candidate_path = (
-                    prop_dir / f"prop_candidate_{_attempt}.png"
-                    if formal_exists else prop_path
-                )
+                # QC-R3 (P1-5)：无论是否已有正式图，一律先落独立候选路径，
+                # 仅 qc_passed 时经事务性安装原子替换 prop.png + sidecar。
+                candidate_path = prop_dir / f"prop_candidate_{_attempt}.png"
                 logger.info(f"[ASSET] 生成道具 {ident} 白底资产图"
                             f"{f'（重试 {_attempt}/{_attempts}）' if _attempt > 1 else ''} ...")
                 try:
