@@ -162,6 +162,8 @@ def _compare_v2_policy_hash() -> str:
         "parent_child_consistency": "all_visual_facts_v1",
         "mandatory_unspecified_prop": True,
         "prop_whitelist_mode": "structured_single_entity_v3",
+        "single_panel_canvas_label": "omit_header_and_exclude_v1",
+        "pass_evidence_contradiction_guard": "unspecified_prop_v1",
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]

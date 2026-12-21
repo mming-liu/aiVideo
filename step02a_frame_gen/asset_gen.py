@@ -222,12 +222,18 @@ def _classify_asset_qc_status(asset_path: Path, result) -> str:
     return "qc_not_run"
 
 
-def _persist_asset_qc_sidecar(asset_path: Path, result, shot: dict) -> None:
-    """把资产 QC 结果落成 sidecar（调用方未落盘时补齐；已有 sidecar 不覆盖）."""
+def _persist_asset_qc_sidecar(
+    asset_path: Path,
+    result,
+    shot: dict,
+    *,
+    overwrite: bool = False,
+) -> None:
+    """把资产 QC 结果落成 sidecar（调用方未落盘时补齐；复检时 overwrite=True 刷新旧裁决）."""
     if result is None:
         return
     sidecar = Path(asset_path).with_name(f"{Path(asset_path).stem}_hallucination.json")
-    if sidecar.is_file():
+    if sidecar.is_file() and not overwrite:
         return
     try:
         from shared.image_qc import build_qc_frame_meta, write_sidecar
@@ -383,8 +389,13 @@ async def _qc_asset_image_outcome(
     view: str = "",
     video_style: str = "",
     attempt: int = 1,
+    preserve_on_reject: bool = False,
 ) -> dict:
-    """资产图 QC 的结构化结果（status/critical/result/shot/archived）."""
+    """资产图 QC 的结构化结果（status/critical/result/shot/archived）.
+
+    preserve_on_reject=True 用于既有正式资产图复检：驳回时仅落盘最新 sidecar，
+    严禁归档或删除正式原图，保留原图直至新候选通过 QC 后再原子替换。
+    """
     shot: dict = {}
     try:
         from shared.vimax_bridge import _maybe_qc_frame
@@ -408,8 +419,12 @@ async def _qc_asset_image_outcome(
             return {"status": "qc_call_failed", "critical": False,
                     "result": shot.get("_qc_last"), "shot": shot, "error": str(e)}
         result = shot.get("_qc_last")
-        _persist_asset_qc_sidecar(asset_path, result, shot)
+        _persist_asset_qc_sidecar(asset_path, result, shot, overwrite=preserve_on_reject)
         if critical:
+            if preserve_on_reject:
+                print(f"[ASSET] {ident} 既有正式资产图复检 QC critical，已更新裁决并原位保留原图，待新候选通过后替换")
+                return {"status": "qc_rejected", "critical": True, "result": result,
+                        "shot": shot, "archived": ""}
             archived_path = None
             if asset_path.is_file():
                 try:
@@ -549,6 +564,53 @@ def _prop_generation_plan(bank, ident: str) -> str | None:
     if not p.is_file() or p.stat().st_size <= 0:
         return None
     return norm
+
+
+def prop_recheck_eligibility(bank, ident: str) -> dict:
+    """判定道具应复用、优先复检既有登记图，还是直接生成（预检与实跑唯一真源）."""
+    resolved = bank.resolve_prop(ident)
+    reason = str(resolved.get("reason") or "")
+    registered_raw = bank.get_asset_image(ident)
+    existing_path = Path(registered_raw) if registered_raw else None
+    has_file = bool(
+        existing_path is not None
+        and existing_path.is_file()
+        and existing_path.stat().st_size > 0
+    )
+    if resolved.get("ok") and has_file:
+        return {
+            "action": "reuse",
+            "reason": "",
+            "existing_path": str(existing_path.resolve()),
+            "resolved": resolved,
+        }
+    if has_file and reason in ("frame_qc_rule_version_mismatch", "qc_stale"):
+        from shared.assets_bank import _image_state
+        from shared.character_bank import current_video_style, style_strict
+
+        entry = bank.get_prop(ident) or {}
+        style_ok, style_reason = _image_state(
+            entry, "image", current=current_video_style(), strict=style_strict(),
+        )
+        if style_ok:
+            return {
+                "action": "recheck",
+                "reason": reason,
+                "existing_path": str(existing_path.resolve()),
+                "resolved": resolved,
+            }
+        return {
+            "action": "generate",
+            "reason": style_reason or reason,
+            "existing_path": str(existing_path.resolve()),
+            "resolved": resolved,
+        }
+    return {
+        "action": "generate",
+        "reason": reason or ("unapproved" if has_file else "missing"),
+        "existing_path": str(existing_path.resolve()) if has_file else "",
+        "resolved": resolved,
+    }
 
 
 #: 时段关键词；出现即代表该时段**需要**一张分时段场景图。
@@ -1147,15 +1209,20 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
             prop_dir.mkdir(parents=True, exist_ok=True)
             prop_path = prop_dir / "prop.png"
 
-            # P0-2（R4.2.2）：既有正式图仅因 QC 规则版本过期未获复用时，保留原图并优先重新质检，
-            # 避免直接触发重画费用；仅当复检明确 qc_rejected 才进入重新生成。
-            if not force and prop_path.is_file() and prop_path.stat().st_size > 0:
-                resolved_now = bank.resolve_prop(ident)
-                stale_reason = str(resolved_now.get("reason") or "")
-                if not resolved_now.get("ok") and stale_reason in ("frame_qc_rule_version_mismatch", "qc_stale"):
-                    logger.info(f"[ASSET] 道具 {ident}: 既有资产图 QC 版本过期（{stale_reason}），保留原图优先复检")
+            # R4.4（P0-1/P0-2/P0-3）：既有资产路径统一从 bank.get_asset_image(ident) 取得；
+            # 仅当画风来源有效且仅因 QC 版本过期未获复用时，以 preserve_on_reject=True 复检原图，
+            # 严禁删图、严禁补造画风/规格来源；复检通过后重新走完整 resolve_prop() 校验。
+            if not force:
+                elig = prop_recheck_eligibility(bank, ident)
+                if elig.get("action") == "recheck" and elig.get("existing_path"):
+                    existing_prop_path = Path(elig["existing_path"])
+                    stale_reason = str(elig.get("reason") or "")
+                    logger.info(
+                        f"[ASSET] 道具 {ident}: 既有登记图 QC 版本过期（{stale_reason}），"
+                        f"原位保留并优先复检: {existing_prop_path}"
+                    )
                     recheck = await _qc_asset_image_outcome(
-                        prop_path,
+                        existing_prop_path,
                         ident,
                         str(entry.get("appearance") or "")[:300],
                         empty_scene=False,
@@ -1163,18 +1230,28 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
                         aliases=list(entry.get("consistent_terms") or ()),
                         category=str(entry.get("category") or ""),
                         attempt=1,
+                        preserve_on_reject=True,
                     )
                     recheck_status = str(recheck.get("status") or "")
                     if recheck_status == "qc_passed":
-                        asset = {
-                            "path": str(prop_path.resolve()),
-                            "description": f"{ident} 道具资产参考图",
-                        }
-                        ref_meta = _prop_ref_spec_meta(ident, entry, prop_path)
-                        if isinstance(ref_meta, dict):
-                            asset["ref_spec_meta"] = ref_meta
-                        return asset
-                    if recheck_status != "qc_rejected":
+                        resolved_after = bank.resolve_prop(ident)
+                        if resolved_after.get("ok"):
+                            approved_img = (
+                                (resolved_after.get("images") or {}).get("image")
+                                or str(existing_prop_path.resolve())
+                            )
+                            return {
+                                "_source": "reuse",
+                                "path": str(Path(approved_img).resolve()),
+                                "description": str(
+                                    entry.get("image_desc") or f"{ident} 道具资产参考图"
+                                ),
+                            }
+                        logger.warn(
+                            f"[ASSET] 道具 {ident} 复检通过但完整资产解析未通过"
+                            f"（{resolved_after.get('reason')}），保留原图并转入候选重生成"
+                        )
+                    elif recheck_status != "qc_rejected":
                         logger.warn(
                             f"[ASSET] 道具 {ident} 既有资产图复检未通过（{recheck_status}）："
                             f"保留原图，不触发重画、不登记为可复用"
@@ -1248,7 +1325,8 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
             continue
         if not res:
             continue
-        bank.set_asset(ident, res, source="generated")
+        src = res.pop("_source", "generated") if isinstance(res, dict) else "generated"
+        bank.set_asset(ident, res, source=src)
         total += 1
     bank.save()  # 收尾单次保存（并行任务不各自 save，防并发写坏 JSON）
 

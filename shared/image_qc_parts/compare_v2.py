@@ -1238,22 +1238,35 @@ def _parse_positive_number(raw) -> float | None:
     return None
 
 
+_EMPTY_EXTRA_OBJECT_TOKENS = frozenset({"无", "none", "null", "n/a", "暂无", "未发现", "没有"})
+
+
+def _has_structured_prop_excess_evidence(evidence: dict) -> bool:
+    """结构化证据中是否明确出现额外物件、数量 > 1（含浮点）或重复副本标记."""
+    if not isinstance(evidence, dict):
+        return False
+    for extra_key in ("extra_object", "extra_objects", "unexpected_object"):
+        val = str(evidence.get(extra_key) or "").strip()
+        if val and val.lower() not in _EMPTY_EXTRA_OBJECT_TOKENS:
+            return True
+    for count_key in ("observed_count", "count", "quantity"):
+        cnt = _parse_positive_number(evidence.get(count_key))
+        if cnt is not None and cnt > 1.0:
+            return True
+    for dup_key in ("duplicate", "is_duplicate", "extra_copy"):
+        raw_dup = evidence.get(dup_key)
+        if raw_dup is True or (isinstance(raw_dup, str) and raw_dup.strip().lower() in ("true", "1", "yes")):
+            return True
+    return False
+
+
 def _visible_object_is_allowed(evidence: dict, allowed_tokens: set[str], reason: str = "") -> bool:
     """仅当结构化与文本证据明确指向单一已登记允许实体自身、无额外物件/重复副本/不确定性时才豁免."""
     if not allowed_tokens or not isinstance(evidence, dict):
         return False
     # 1. 结构化额外物件、数量（含浮点如 2.0）与重复标记优先裁决
-    for extra_key in ("extra_object", "extra_objects", "unexpected_object"):
-        if str(evidence.get(extra_key) or "").strip():
-            return False
-    for count_key in ("observed_count", "count", "quantity"):
-        cnt = _parse_positive_number(evidence.get(count_key))
-        if cnt is not None and cnt > 1.0:
-            return False
-    for dup_key in ("duplicate", "is_duplicate", "extra_copy"):
-        raw_dup = evidence.get(dup_key)
-        if raw_dup is True or (isinstance(raw_dup, str) and raw_dup.strip().lower() in ("true", "1", "yes")):
-            return False
+    if _has_structured_prop_excess_evidence(evidence):
+        return False
 
     # 2. 严格核对目标实体身份（仅允许精确匹配或带“自身/本身/本体/主体”后缀）
     observed = str(
@@ -1696,6 +1709,8 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
                 if (not capacity_available or not _verified_scale_reference(evidence, ctx)
                         or not _evidence_sufficient(parsed, required)):
                     _add_review(field, "通过需有可核验的同景深或干净尺度基准及可见结构证据", parsed)
+            elif field == "unspecified_prop_visible" and _has_structured_prop_excess_evidence(evidence):
+                _add_review(field, "通过裁决与结构化证据（重复/多副本/额外物件）矛盾，转待复核", parsed)
             continue
         if verdict == "needs_review":
             _add_review(field, reason or "模型自判证据不足", parsed)

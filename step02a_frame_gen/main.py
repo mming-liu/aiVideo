@@ -667,16 +667,40 @@ def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
         scene_plan.append({"scene": sid, "to_generate": to_generate, "reasons": reasons,
                            "missing_periods": missing_periods})
 
+    from step02a_frame_gen.asset_gen import prop_recheck_eligibility
+
     prop_plan: list[dict] = []
     for pid in sorted(scoped.get("props") or ()):
-        resolved = pbank.resolve_prop(pid)
-        image = (resolved.get("images") or {}).get("image") if resolved.get("ok") else None
-        if image:
-            prop_plan.append({"prop": pid, "to_generate": 0, "reason": ""})
-            continue
-        has_file = (pbank.get_asset_dir(pid) / "prop.png").is_file()
-        reason = str(resolved.get("reason") or ("unapproved" if has_file else "missing"))
-        prop_plan.append({"prop": pid, "to_generate": 1, "reason": reason})
+        elig = prop_recheck_eligibility(pbank, pid)
+        action = elig.get("action")
+        reason = str(elig.get("reason") or "")
+        if action == "reuse":
+            prop_plan.append({
+                "prop": pid,
+                "to_generate": 0,
+                "to_recheck": 0,
+                "conditional_regen": 0,
+                "action": "reuse",
+                "reason": "",
+            })
+        elif action == "recheck":
+            prop_plan.append({
+                "prop": pid,
+                "to_generate": 0,
+                "to_recheck": 1,
+                "conditional_regen": 1,
+                "action": "recheck",
+                "reason": reason,
+            })
+        else:
+            prop_plan.append({
+                "prop": pid,
+                "to_generate": 1,
+                "to_recheck": 0,
+                "conditional_regen": 0,
+                "action": "generate",
+                "reason": reason,
+            })
     return scene_plan, prop_plan
 
 
@@ -1182,6 +1206,8 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
             "portraits": sum(len(p["to_generate"]) for p in portraits),
             "scene_assets": sum(len(s["to_generate"]) for s in scene_plan),
             "prop_assets": sum(p["to_generate"] for p in prop_plan),
+            "prop_assets_recheck": sum(p.get("to_recheck", 0) for p in prop_plan),
+            "prop_assets_conditional_regen": sum(p.get("conditional_regen", 0) for p in prop_plan),
             "shot_frames": frames_to_gen,
             "keyframes": kf_to_gen,
             "images_total": total,
