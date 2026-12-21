@@ -1147,6 +1147,40 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
             prop_dir.mkdir(parents=True, exist_ok=True)
             prop_path = prop_dir / "prop.png"
 
+            # P0-2（R4.2.2）：既有正式图仅因 QC 规则版本过期未获复用时，保留原图并优先重新质检，
+            # 避免直接触发重画费用；仅当复检明确 qc_rejected 才进入重新生成。
+            if not force and prop_path.is_file() and prop_path.stat().st_size > 0:
+                resolved_now = bank.resolve_prop(ident)
+                stale_reason = str(resolved_now.get("reason") or "")
+                if not resolved_now.get("ok") and stale_reason in ("frame_qc_rule_version_mismatch", "qc_stale"):
+                    logger.info(f"[ASSET] 道具 {ident}: 既有资产图 QC 版本过期（{stale_reason}），保留原图优先复检")
+                    recheck = await _qc_asset_image_outcome(
+                        prop_path,
+                        ident,
+                        str(entry.get("appearance") or "")[:300],
+                        empty_scene=False,
+                        asset_kind="prop",
+                        aliases=list(entry.get("consistent_terms") or ()),
+                        category=str(entry.get("category") or ""),
+                        attempt=1,
+                    )
+                    recheck_status = str(recheck.get("status") or "")
+                    if recheck_status == "qc_passed":
+                        asset = {
+                            "path": str(prop_path.resolve()),
+                            "description": f"{ident} 道具资产参考图",
+                        }
+                        ref_meta = _prop_ref_spec_meta(ident, entry, prop_path)
+                        if isinstance(ref_meta, dict):
+                            asset["ref_spec_meta"] = ref_meta
+                        return asset
+                    if recheck_status != "qc_rejected":
+                        logger.warn(
+                            f"[ASSET] 道具 {ident} 既有资产图复检未通过（{recheck_status}）："
+                            f"保留原图，不触发重画、不登记为可复用"
+                        )
+                        return None
+
             # 生成白底资产图（P0-2：候选图 → 视觉 QC → 仅 qc_passed 才原子替换
             # 正式 prop.png 并登记；既有有效正式图在 QC 通过前不得被覆盖）
             _attempts = _qc_attempts()

@@ -116,14 +116,14 @@ def _prop_image_qc_problem(prop: dict, image_path: str) -> str:
         if _sidecar_verdict_inconsistent(data):
             return "qc_verdict_inconsistent"
     except Exception:
-        pass
+        return "qc_verdict_check_error"
     try:
-        from shared.image_qc import qc_state as _qc_state
-        state = _qc_state(p)
-        if isinstance(state, dict) and str(state.get("status") or "") != "qc_passed":
-            return str(state.get("reason") or state.get("status") or "qc_stale")
+        from shared.image_qc import current_qc_rule_version, qc_state as _qc_state
+        state = _qc_state(p, expected_frame={"qc_rule_version": current_qc_rule_version()})
+        if not isinstance(state, dict) or str(state.get("status") or "") != "qc_passed":
+            return str((state or {}).get("reason") or (state or {}).get("status") or "qc_stale")
     except Exception:
-        pass
+        return "qc_state_check_error"
     return ""
 
 

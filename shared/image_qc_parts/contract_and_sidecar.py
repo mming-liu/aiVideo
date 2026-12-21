@@ -161,7 +161,7 @@ def _compare_v2_policy_hash() -> str:
         "holder_binding": "strict_actor_v1",
         "parent_child_consistency": "all_visual_facts_v1",
         "mandatory_unspecified_prop": True,
-        "prop_whitelist_mode": "strict_single_entity_v2",
+        "prop_whitelist_mode": "structured_single_entity_v3",
     }
     raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:8]
@@ -333,6 +333,7 @@ _REPAIR_IDENTITY_KEYS = (
     "repair_prompt",
     "repair_base_sha256",
     "repair_prompt_sha256",
+    "repair_reference_path",
     "repair_reference_sha256",
     "repair_model_id",
     "repair_provider",
@@ -377,18 +378,35 @@ def _normalize_repair_identity(repair_context: dict | None) -> dict | None:
     orig = repair_context.get("original_generation")
     norm_orig = None
     if isinstance(orig, dict):
-        norm_orig = {
+        norm_orig = {k: v for k, v in orig.items() if k != "effective_refs"}
+        norm_orig.update({
             "prompt": str(orig.get("prompt") or ""),
             "prompt_sha256": str(orig.get("prompt_sha256") or ""),
             "model_id": str(orig.get("model_id") or ""),
             "provider": str(orig.get("provider") or ""),
             "operation_id": str(orig.get("operation_id") or ""),
-        }
+        })
+        if "effective_refs" in orig:
+            raw_oerefs = orig.get("effective_refs")
+            if isinstance(raw_oerefs, list):
+                norm_orig["effective_refs"] = [
+                    {
+                        "path": str(r.get("path") or ""),
+                        "sha256": str(r.get("sha256") or "") or None,
+                        "kind": str(r.get("kind") or "ref"),
+                        "entity": str(r.get("entity") or ""),
+                    }
+                    if isinstance(r, dict) else str(r)
+                    for r in raw_oerefs
+                ]
+            else:
+                norm_orig["effective_refs"] = raw_oerefs
     return {
         "repair_mode": str(repair_context.get("repair_mode") or ""),
         "repair_prompt": str(repair_context.get("repair_prompt") or ""),
         "repair_base_sha256": str(repair_context.get("repair_base_sha256") or ""),
         "repair_prompt_sha256": str(repair_context.get("repair_prompt_sha256") or ""),
+        "repair_reference_path": str(repair_context.get("repair_reference_path") or ""),
         "repair_reference_sha256": str(repair_context.get("repair_reference_sha256") or ""),
         "repair_model_id": str(repair_context.get("repair_model_id") or ""),
         "repair_provider": str(repair_context.get("repair_provider") or ""),

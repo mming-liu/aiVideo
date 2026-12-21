@@ -230,7 +230,14 @@ def test_p0_2_authoritative_recompute_error_and_malformed_status_block(tmp_path,
         (["炭炉"], "炭炉", "画面出现 2 个重复的炭炉", "画面中央", None, False),
         (["炭炉"], "炭炉", "画面中可见炭炉", "左下和右上各一只", None, False),
         (["炭炉"], "炭炉", "画面中可见炭炉", "画面中央", {"observed_count": 2}, False),
+        (["炭炉"], "炭炉", "画面中可见炭炉", "画面中央", {"observed_count": 2.0}, False),
         (["炭炉"], "炭炉", "画面中可见炭炉", "画面中央", {"is_duplicate": True}, False),
+        (["炭炉"], "炭炉", "画面中可见炭炉", "画面中央", {"extra_object": "茶杯"}, False),
+        (["炭炉"], "炭炉", "除了主体，右下角还多出一只炭炉", "右下角", None, False),
+        (["炭炉"], "炭炉", "背景多了一把椅子", "背景", None, False),
+        (["相机"], "相机", "有两台相机", "桌面", None, False),
+        (["炭炉"], "炭炉", "单一合法主体，占画面80%", "画面中央", None, True),
+        (["三脚架"], "三脚架", "三脚架位于画面下方1/3处", "画面下方1/3处", None, True),
     ],
 )
 def test_p0_3_prop_whitelist_strict_identity_vs_duplicates_and_multi_objects(
@@ -262,6 +269,84 @@ def test_p0_3_prop_whitelist_strict_identity_vs_duplicates_and_multi_objects(
         assert res.needs_review is False
     else:
         assert res.has_hallucination is True
+
+
+def test_p0_1_needs_review_and_p1_1_bool_evidence_type_validation():
+    """needs_review 绝不被白名单吞没；非布尔证据字段传入布尔值必须转待复核而非 critical."""
+    # 1. verdict=needs_review 即使 visible_object 在白名单内也必须保留待复核
+    payload_nr = {field: {"pass": True, "reason": ""} for field in _LEGACY_CHECK_FIELDS}
+    payload_nr.update({
+        "person_count_target": 0,
+        "person_count_breakdown": [],
+        "unspecified_prop_visible": {
+            "verdict": "needs_review",
+            "reason": "遮挡无法确认是否多出一只炭炉",
+            "evidence": {"visible_object": "炭炉", "location_in_frame": "画面右侧"},
+            "confidence": 0.5,
+            "salient": True,
+        },
+    })
+    res_nr = parse_compare_v2_verdict(
+        json.dumps(payload_nr, ensure_ascii=False),
+        expected_count=0,
+        review_context={"allowed_props": ["炭炉"]},
+    )
+    assert res_nr.ok is True
+    assert res_nr.needs_review is True
+    assert not any(i.severity == "critical" for i in res_nr.issues)
+
+    # 2. P1-1: visible_object=True / location_in_frame=True 属于非法类型，转待复核而非 critical
+    payload_bool = {field: {"pass": True, "reason": ""} for field in _LEGACY_CHECK_FIELDS}
+    payload_bool.update({
+        "person_count_target": 0,
+        "person_count_breakdown": [],
+        "unspecified_prop_visible": {
+            "verdict": "fail",
+            "reason": "非法布尔证据",
+            "evidence": {"visible_object": True, "location_in_frame": True},
+            "confidence": 0.95,
+            "salient": True,
+        },
+    })
+    res_bool = parse_compare_v2_verdict(
+        json.dumps(payload_bool, ensure_ascii=False),
+        expected_count=0,
+        review_context={"allowed_props": []},
+    )
+    assert res_bool.ok is True
+    assert res_bool.needs_review is True
+    assert not any(i.severity == "critical" for i in res_bool.issues)
+
+
+def test_p0_2_assets_bank_enforces_current_qc_rule_version_and_fails_closed(tmp_path, monkeypatch):
+    """资产解析端必须校验当前 QC 规则版本，并在 qc_state 异常时 fail-closed 拒收."""
+    from shared import assets_bank as ab
+    from shared import image_qc as iqc
+
+    prop_img = _make_png(tmp_path / "prop.png", (120, 120, 120))
+    old_v8_ver = current_qc_rule_version().split("+review:")[0] + "+review:visual_evidence_v8"
+    write_sidecar(
+        prop_img,
+        QcResult(has_hallucination=False, issues=[], ok=True),
+        frame_meta={"qc_rule_version": old_v8_ver, "expected_persons": 0},
+        status="qc_passed",
+    )
+    # 旧版 v8 sidecar 必须被资产解析端拦截
+    problem_v8 = ab._prop_image_qc_problem({}, str(prop_img))
+    assert problem_v8 == "frame_qc_rule_version_mismatch"
+
+    # 当前版本有效 sidecar 放行
+    write_sidecar(
+        prop_img,
+        QcResult(has_hallucination=False, issues=[], ok=True),
+        frame_meta={"qc_rule_version": current_qc_rule_version(), "expected_persons": 0},
+        status="qc_passed",
+    )
+    assert ab._prop_image_qc_problem({}, str(prop_img)) == ""
+
+    # qc_state() 抛出异常时必须 fail-closed，绝不允许复用
+    monkeypatch.setattr(iqc, "qc_state", lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("boom")))
+    assert ab._prop_image_qc_problem({}, str(prop_img)) == "qc_state_check_error"
 
 
 def test_p1_protocol_v11_policy_bump_invalidates_v10_sidecar(tmp_path):
@@ -298,6 +383,7 @@ def test_p1_1_repair_request_digest_bound_to_snapshot_and_sidecar(tmp_path):
         "repair_base_sha256": "base-sha-1",
         "repair_prompt": "修复手部",
         "repair_prompt_sha256": hashlib.sha256("修复手部".encode("utf-8")).hexdigest(),
+        "repair_reference_path": str(ref_img),
         "repair_reference_sha256": "ref-sha-a",
         "repair_model_id": "model-v1",
         "repair_provider": "prov-a",
@@ -310,6 +396,16 @@ def test_p1_1_repair_request_digest_bound_to_snapshot_and_sidecar(tmp_path):
             "model_id": "model-v1",
             "provider": "prov-a",
             "operation_id": "op-a",
+        },
+        "original_generation": {
+            "shot_id": 5,
+            "request_digest": "orig-req-digest-a",
+            "prompt": "原始生成提示词",
+            "prompt_sha256": hashlib.sha256("原始生成提示词".encode("utf-8")).hexdigest(),
+            "effective_refs": [{"path": str(ref_img), "sha256": "orig-ref-sha", "kind": "ref", "entity": ""}],
+            "model_id": "model-v0",
+            "provider": "prov-orig",
+            "operation_id": "op-orig",
         },
     }
     extra_b = json.loads(json.dumps(extra_a))
@@ -340,13 +436,17 @@ def test_p1_1_repair_request_digest_bound_to_snapshot_and_sidecar(tmp_path):
     assert meta.get("repair_digest") == snap["repair_digest"]
     assert meta.get("request_digest") == snap["request_digest"]
 
-    # 篡改 repair_request.prompt、顶层 repair_prompt 或 repair_request.effective_refs -> verify 均必须失败
+    # 篡改修复请求与原始生成来源字段 -> verify 均必须失败
     sp = request_snapshot_path(frame)
     orig_text = sp.read_text(encoding="utf-8")
     for tamper_fn in (
         lambda d: d["repair_request"].__setitem__("prompt", "被篡改的修复提示词"),
         lambda d: d.__setitem__("repair_prompt", "被篡改的顶层修复提示词"),
+        lambda d: d.__setitem__("repair_reference_path", "/tmp/tampered.png"),
         lambda d: d["repair_request"]["effective_refs"][0].__setitem__("sha256", "tampered-ref-sha"),
+        lambda d: d["original_generation"].__setitem__("shot_id", 99),
+        lambda d: d["original_generation"].__setitem__("request_digest", "tampered-orig-digest"),
+        lambda d: d["original_generation"]["effective_refs"][0].__setitem__("sha256", "tampered-orig-ref"),
     ):
         tampered = json.loads(orig_text)
         tamper_fn(tampered)
@@ -357,26 +457,41 @@ def test_p1_1_repair_request_digest_bound_to_snapshot_and_sidecar(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Ch01~Ch04 正式分镜合同离线回放：验证全部合法跨场切镜不再触发 missing frame sha256
+# 受控夹具跨场切镜合同离线回放（不依赖正式 output/，恒定 0 skipped）
 # ---------------------------------------------------------------------------
 
-def test_ch01_to_ch04_formal_scripts_cross_scene_cuts_offline_replay():
-    repo_root = Path(__file__).resolve().parents[2]
-    found = sorted(repo_root.glob("output/*/part_*/chapter_00[1-4]/script_result.json"))
-    if not found:
-        found = sorted(repo_root.glob("output/*/part_*/chapter_0[1-4]/script_result.json"))
-    if not found:
-        pytest.skip("无本地 Ch01~Ch04 正式 script_result.json，跳过离线回放")
+def test_controlled_cross_scene_cuts_offline_replay():
+    fixture_scripts = [
+        {
+            "shots": [
+                {"index": 1, "scene": "书房", "time_of_day": "day", "characters": ["角色甲"]},
+                {"index": 2, "scene": "城门", "time_of_day": "night", "characters": ["角色乙"]},
+            ]
+        },
+        {
+            "shots": [
+                {"index": 13, "scene": "渡口", "time_of_day": "dusk", "characters": ["角色甲"]},
+                {"index": 14, "scene": "客栈大堂", "time_of_day": "night", "characters": ["角色丙"]},
+                {"index": 15, "scene": "山道", "time_of_day": "day", "characters": ["角色丁"]},
+            ]
+        },
+        {
+            "shots": [
+                {"index": 1, "scene": "议事厅", "time_of_day": "day", "characters": ["角色甲"]},
+                {"index": 2, "scene": "校场", "time_of_day": "day", "characters": ["角色乙"]},
+                {"index": 3, "scene": "密室", "time_of_day": "night", "characters": ["角色丙"]},
+                {"index": 4, "scene": "长街", "time_of_day": "day", "characters": ["角色丁"]},
+                {"index": 5, "scene": "码头", "time_of_day": "night", "characters": ["角色戊"]},
+            ]
+        },
+    ]
     checked_na_cuts = 0
-    for script_path in found:
-        script = json.loads(script_path.read_text(encoding="utf-8"))
+    for script in fixture_scripts:
         specs = ca._pair_specs(script, only_indices=None)
         na_specs = [s for s in specs if not s["required_checks"] and not s["world_issues"]]
-        if not na_specs:
-            continue
-        rows = []
-        for s in na_specs:
-            rows.append({
+        assert na_specs, "受控跨场夹具应生成至少 1 个 not_applicable 跨场切点"
+        rows = [
+            {
                 "pair_id": s["pair_id"],
                 "left": {"shot": s["left"][0], "frame": s["left"][1]},
                 "right": {"shot": s["right"][0], "frame": s["right"][1]},
@@ -384,7 +499,9 @@ def test_ch01_to_ch04_formal_scripts_cross_scene_cuts_offline_replay():
                 "contract_sha256": s["contract_sha256"],
                 "status": "not_applicable",
                 "issues": [],
-            })
+            }
+            for s in na_specs
+        ]
         continuity = {
             "schema": ca.SCHEMA,
             "status": "PASS",
@@ -394,6 +511,6 @@ def test_ch01_to_ch04_formal_scripts_cross_scene_cuts_offline_replay():
         probs = ca._continuity_structure_problems(
             continuity, required_pair_ids={s["pair_id"] for s in na_specs}, script=script,
         )
-        assert probs == [], f"{script_path} 合法跨场切镜出现误拒: {probs}"
+        assert probs == [], f"受控跨场切镜出现误拒: {probs}"
         checked_na_cuts += len(na_specs)
-    assert checked_na_cuts >= 6, f"预期至少覆盖 Ch01~Ch04 的 6 个跨场切点，实际={checked_na_cuts}"
+    assert checked_na_cuts >= 6

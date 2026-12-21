@@ -307,8 +307,8 @@ def _build_story_frame_prompt(
         "（资产容量描述里举例提到不等于本帧允许入画；只有 frame spec 道具清单"
         "或空间绑定允许的才合法）；若本帧允许的单一道具在画面中异常重复出现多个副本"
         "（如同一件登记道具同时出现在两处），且多余副本清晰显著，同样按 unspecified_prop_visible 判 fail"
-        "并在 visible_object/reason 中标明重复数量与位置。`verdict=fail` 时给出 `evidence`"
-        "（visible_object、location_in_frame）与 `confidence`；`salient=true` 表示该物件在画面中明确且显著"
+        "并在 evidence 中结构化填报 visible_object、location_in_frame、observed_count（整数）、is_duplicate（布尔）与 extra_object（额外多余物件名）。"
+        "`verdict=fail` 时给出完整 `evidence` 与 `confidence`；`salient=true` 表示该物件在画面中明确且显著"
         "（前景/中景、占据视觉注意力），显著且证据充分才判严重；不显著 → `verdict=pass` 或"
         "在 reason 说明疑似即可。",
         "",
@@ -353,7 +353,8 @@ def _build_story_frame_prompt(
         '"evidence": {"visible_contact": "", "expected_surface": "", "contact_visibility": "", '
         '"contact_region": ""}, "confidence": 0.0}, '
         '"unspecified_prop_visible": {"verdict": "pass", "reason": "", '
-        '"evidence": {"visible_object": "", "location_in_frame": ""}, '
+        '"evidence": {"visible_object": "", "location_in_frame": "", '
+        '"observed_count": 0, "is_duplicate": false, "extra_object": ""}, '
         '"confidence": 0.0, "salient": false}, '
         '"required_detail_missing": {"checks": []}, '
         '"held_prop_unsupported": {"verdict": "pass", "reason": "", "evidence": {"subject": "", "actor": ""}, '
@@ -392,7 +393,8 @@ def _build_prop_asset_prompt(
         "（白底独立道具图出现任何手部/手指/肢体均判 false）。",
         "7. subject_edge_crop：目标道具关键结构是否被画框边缘异常切断。",
         "8. unspecified_prop_visible：除目标道具本身外，是否出现无关多余物件或同件道具异常重复多个副本；"
-        "若有显著多余或重复物件则 verdict=fail、salient=true 并给出 evidence（visible_object、location_in_frame）与 confidence。",
+        "若有显著多余或重复物件则 verdict=fail、salient=true，并在 evidence 中结构化填报 "
+        "visible_object、location_in_frame、observed_count（整数）、is_duplicate（布尔）、extra_object 与 confidence。",
         "",
         "只返回一个严格 JSON 对象，不要任何其他文字、解释或代码块：",
         '{"person_count_target": <整数>, '
@@ -403,7 +405,8 @@ def _build_prop_asset_prompt(
         '"anatomy_severe_defect": {"pass": true, "reason": ""}, '
         '"subject_edge_crop": {"pass": true, "reason": "", "crop_subject": "other"}, '
         '"unspecified_prop_visible": {"verdict": "pass", "reason": "", '
-        '"evidence": {"visible_object": "", "location_in_frame": ""}, '
+        '"evidence": {"visible_object": "", "location_in_frame": "", '
+        '"observed_count": 0, "is_duplicate": false, "extra_object": ""}, '
         '"confidence": 0.0, "salient": false}}',
     ])
 
@@ -439,7 +442,8 @@ def _build_empty_scene_prompt(
         '"text_watermark_clean": {"pass": true, "reason": ""}, '
         '"subject_edge_crop": {"pass": true, "reason": "", "crop_subject": "other"}, '
         '"unspecified_prop_visible": {"verdict": "pass", "reason": "", '
-        '"evidence": {"visible_object": "", "location_in_frame": ""}, '
+        '"evidence": {"visible_object": "", "location_in_frame": "", '
+        '"observed_count": 0, "is_duplicate": false, "extra_object": ""}, '
         '"confidence": 0.0, "salient": false}}',
     ])
 
@@ -473,7 +477,8 @@ def _build_style_anchor_prompt(
         '"scale_and_space_match": {"pass": true, "reason": ""}, '
         '"text_watermark_clean": {"pass": true, "reason": ""}, '
         '"unspecified_prop_visible": {"verdict": "pass", "reason": "", '
-        '"evidence": {"visible_object": "", "location_in_frame": ""}, '
+        '"evidence": {"visible_object": "", "location_in_frame": "", '
+        '"observed_count": 0, "is_duplicate": false, "extra_object": ""}, '
         '"confidence": 0.0, "salient": false}}',
     ])
 
@@ -517,7 +522,8 @@ def _build_character_portrait_prompt(
         '"duplicate_character_clone": {"pass": true, "reason": ""}, '
         '"subject_edge_crop": {"pass": true, "reason": "", "crop_subject": "person|other"}, '
         '"unspecified_prop_visible": {"verdict": "pass", "reason": "", '
-        '"evidence": {"visible_object": "", "location_in_frame": ""}, '
+        '"evidence": {"visible_object": "", "location_in_frame": "", '
+        '"observed_count": 0, "is_duplicate": false, "extra_object": ""}, '
         '"confidence": 0.0, "salient": false}}',
     ])
 

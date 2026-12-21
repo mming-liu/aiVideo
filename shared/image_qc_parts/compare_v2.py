@@ -1078,18 +1078,37 @@ def _min_evidence_confidence() -> float:
     return value
 
 
+_BOOL_EVIDENCE_KEYS = frozenset({"is_duplicate", "duplicate", "extra_copy"})
+_NUM_EVIDENCE_KEYS = frozenset({"observed_count", "count", "quantity"})
+
+
 def _normalize_evidence(raw) -> dict:
-    """evidence 值统一成非空字符串（数字与布尔也保留，空串/None 视为缺失）."""
+    """按字段类型规范化 evidence：布尔仅允许声明为布尔的字段，其余字段拒绝布尔值."""
     if not isinstance(raw, dict):
         return {}
     out: dict = {}
     for key, value in raw.items():
-        if isinstance(value, bool):
-            out[str(key)] = value
+        k = str(key)
+        if k in _BOOL_EVIDENCE_KEYS:
+            if isinstance(value, bool):
+                out[k] = value
+            elif isinstance(value, str) and value.strip().lower() in ("true", "false"):
+                out[k] = value.strip().lower() == "true"
+        elif k in _NUM_EVIDENCE_KEYS:
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                out[k] = value
+            elif isinstance(value, str) and value.strip():
+                try:
+                    out[k] = float(value.strip())
+                except ValueError:
+                    pass
+        elif isinstance(value, bool):
+            # 字符串/文本证据字段绝不接受布尔值（非法类型视作缺失，交由上层转待复核）
+            continue
         elif isinstance(value, str) and value.strip():
-            out[str(key)] = value.strip()
+            out[k] = value.strip()
         elif isinstance(value, (int, float)):
-            out[str(key)] = str(value)
+            out[k] = str(value)
     return out
 
 
@@ -1193,36 +1212,50 @@ def _allowed_prop_tokens(ctx: dict, asset_qc_spec: dict | None) -> set[str]:
 
 
 _LOCATION_MULTI_MARKERS = (
-    "和", "与", "及", "各", "两处", "多处", "、", "/", "+", " and ", " both ",
+    "和", "与", "及", "各", "两处", "多处", "、", "+", " and ", " both ",
 )
-_AUX_DUPLICATE_MARKERS = (
-    "重复", "复数", "另一只", "另一个", "另一把", "另一件", "另一张",
-    "第二", "各一", "各两", "多只", "多个", "多把", "多件", "多张",
-    "两只", "两个", "两把", "两件", "两张", "两处", "成对", "一对",
-    "数个", "数只", "三只", "三个", "四只", "四个",
-    "duplicate", "second", "multiple", "two", "three",
+_EXTRA_OR_DUPLICATE_CONFLICT_MARKERS = (
+    "多出", "多了", "除了", "另", "重复", "复数",
+    "第二", "各一", "各两", "成对", "一对", "两", "多只", "多个",
+    "多把", "多件", "多张", "多台", "数个", "数只", "三只", "三个",
+    "三台", "四只", "四个", "遮挡", "无法确认", "看不清", "不确定",
+    "duplicate", "second", "multiple", "two", "three", "another",
 )
-_EXTRA_PROP_MULTI_DIGIT_RE = re.compile(r"(?:[2-9]|\d{2,})")
+_COUNT_WITH_UNIT_RE = re.compile(
+    r"(?:^|[^\d./%])([2-9]|\d{2,})(?:\.\d+)?\s*(?:个|只|把|件|张|台|座|套|处|份|副|支|根|盏|壶|碗|杯|盘|碟|椅|桌|copies|items|pieces)"
+)
 _SELF_ENTITY_SUFFIXES = ("自身", "本身", "本体", "主体")
 
 
+def _parse_positive_number(raw) -> float | None:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool):
+        return float(raw)
+    if isinstance(raw, str) and raw.strip():
+        try:
+            return float(raw.strip())
+        except ValueError:
+            return None
+    return None
+
+
 def _visible_object_is_allowed(evidence: dict, allowed_tokens: set[str], reason: str = "") -> bool:
-    """仅当模型明确只指向单一已登记允许实体自身、且无重复/多位置/多物件证据时才豁免."""
+    """仅当结构化与文本证据明确指向单一已登记允许实体自身、无额外物件/重复副本/不确定性时才豁免."""
     if not allowed_tokens or not isinstance(evidence, dict):
         return False
-    # 1. 结构化数量/重复字段优先裁决
-    for count_key in ("observed_count", "count", "quantity"):
-        raw_cnt = evidence.get(count_key)
-        if isinstance(raw_cnt, (int, float)) and not isinstance(raw_cnt, bool) and raw_cnt > 1:
+    # 1. 结构化额外物件、数量（含浮点如 2.0）与重复标记优先裁决
+    for extra_key in ("extra_object", "extra_objects", "unexpected_object"):
+        if str(evidence.get(extra_key) or "").strip():
             return False
-        if isinstance(raw_cnt, str) and raw_cnt.strip().isdigit() and int(raw_cnt.strip()) > 1:
+    for count_key in ("observed_count", "count", "quantity"):
+        cnt = _parse_positive_number(evidence.get(count_key))
+        if cnt is not None and cnt > 1.0:
             return False
     for dup_key in ("duplicate", "is_duplicate", "extra_copy"):
         raw_dup = evidence.get(dup_key)
         if raw_dup is True or (isinstance(raw_dup, str) and raw_dup.strip().lower() in ("true", "1", "yes")):
             return False
 
-    # 2. 先严格核对目标实体身份（仅允许精确匹配或带“自身/本身/本体/主体”后缀）
+    # 2. 严格核对目标实体身份（仅允许精确匹配或带“自身/本身/本体/主体”后缀）
     observed = str(
         evidence.get("visible_object")
         or evidence.get("object")
@@ -1245,26 +1278,26 @@ def _visible_object_is_allowed(evidence: dict, allowed_tokens: set[str], reason:
     if not matched_token:
         return False
 
-    # 3. 核查 location_in_frame 中的多位置或数量重复证据（如“左下和右上各一只”）
+    # 3. 核查 location_in_frame 中的多位置或数量重复证据（不误杀 1/3、80% 等构图比例表达）
     loc_text = str(evidence.get("location_in_frame") or "").strip().lower()
     if loc_text:
         if any(m in loc_text for m in _LOCATION_MULTI_MARKERS):
             return False
-        if any(m in loc_text for m in _AUX_DUPLICATE_MARKERS):
+        if any(m in loc_text for m in _EXTRA_OR_DUPLICATE_CONFLICT_MARKERS):
             return False
-        if _EXTRA_PROP_MULTI_DIGIT_RE.search(loc_text):
+        if _COUNT_WITH_UNIT_RE.search(loc_text):
             return False
 
-    # 4. 剥离已匹配的实体名本身（避免“三脚架/双肩包”误触数量词），再查 reason/observation 中的重复证据
+    # 4. 剥离已匹配的实体名本身（避免“三脚架/双肩包”误触），核查 reason/observation 无额外/重复/遮挡冲突
     for raw_text in (str(reason or ""), str(evidence.get("observation") or "")):
         cleaned = raw_text.lower()
         if matched_token:
             cleaned = cleaned.replace(matched_token.lower(), "")
         if observed:
             cleaned = cleaned.replace(observed.lower(), "")
-        if any(m in cleaned for m in _AUX_DUPLICATE_MARKERS):
+        if any(m in cleaned for m in _EXTRA_OR_DUPLICATE_CONFLICT_MARKERS):
             return False
-        if _EXTRA_PROP_MULTI_DIGIT_RE.search(cleaned):
+        if _COUNT_WITH_UNIT_RE.search(cleaned):
             return False
     return True
 
@@ -1633,11 +1666,6 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
         verdict = parsed["verdict"]
         reason = parsed["reason"]
         evidence = parsed["evidence"]
-        # P0-3（R4.1）：仅当明确为单一允许实体本身（非多物件/非重复副本）被误报为
-        # unspecified_prop_visible 时才豁免；多物件/数量异常保留原裁决。
-        if (field == "unspecified_prop_visible"
-                and _visible_object_is_allowed(evidence, allowed_prop_tokens, reason=reason)):
-            continue
         if field == "support_surface_mismatch":
             contact = evidence.get("contact_visibility")
             if lower_body_crop_allowed and _legal_lower_body_crop(reason, evidence):
@@ -1671,6 +1699,11 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
             continue
         if verdict == "needs_review":
             _add_review(field, reason or "模型自判证据不足", parsed)
+            continue
+        # verdict == "fail"：仅当明确为单一允许实体本身（非多物件/非重复副本/非不确定）被误报为
+        # unspecified_prop_visible 时才豁免；needs_review 已在上方保留，绝不被白名单吞没。
+        if (field == "unspecified_prop_visible"
+                and _visible_object_is_allowed(evidence, allowed_prop_tokens, reason=reason)):
             continue
         # verdict == "fail"：按字段各自的证据/显著性门槛决定 critical 还是待复核。
         if field == "vehicle_scale_shrunk":
