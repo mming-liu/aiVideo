@@ -163,12 +163,13 @@ def compose_qc_comparison_sheet(frame_path, *, ref_paths=None,
         panel_h = int(avail_w / sum_ratio)
         panel_h = max(SHEET_PANEL_MIN_H, min(SHEET_PANEL_MAX_H, panel_h))
         widths = [max(1, int(round(ratio * panel_h))) for ratio in ratios]
-        label_band = max(20, min(36, panel_h // 10))
+        show_labels = count > 1 or any(lbl.strip() for lbl in panel_labels)
+        label_band = max(20, min(36, panel_h // 10)) if show_labels else 0
         sheet_w = sum(widths) + SHEET_GAP * (count - 1) + 2 * SHEET_MARGIN
         sheet_h = panel_h + label_band + 2 * SHEET_MARGIN
         sheet = Image.new("RGB", (sheet_w, sheet_h), SHEET_BG)
         draw = ImageDraw.Draw(sheet)
-        font = _load_sheet_font(max(12, label_band - 10))
+        font = _load_sheet_font(max(12, label_band - 10)) if show_labels else None
         x = SHEET_MARGIN
         panel_top = SHEET_MARGIN + label_band
         for (label, img, is_target), width in zip(loaded, widths):
@@ -179,8 +180,9 @@ def compose_qc_comparison_sheet(frame_path, *, ref_paths=None,
                 draw.rectangle(
                     [x, panel_top, x + width - 1, panel_top + panel_h - 1],
                     outline=SHEET_TARGET_BORDER_COLOR, width=SHEET_TARGET_BORDER)
-            _center_text(draw, (x, SHEET_MARGIN, x + width, panel_top - 2),
-                         label, font, SHEET_LABEL_COLOR)
+            if show_labels and font is not None:
+                _center_text(draw, (x, SHEET_MARGIN, x + width, panel_top - 2),
+                             label, font, SHEET_LABEL_COLOR)
             x += width + SHEET_GAP
         if max(sheet.size) > SHEET_MAX_SIDE:
             scale = SHEET_MAX_SIDE / max(sheet.size)

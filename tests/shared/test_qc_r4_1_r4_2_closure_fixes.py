@@ -514,3 +514,72 @@ def test_controlled_cross_scene_cuts_offline_replay():
         assert probs == [], f"受控跨场切镜出现误拒: {probs}"
         checked_na_cuts += len(na_specs)
     assert checked_na_cuts >= 6
+
+
+# ---------------------------------------------------------------------------
+# R4.3 真图实测闭环回归：单格白底资产画布免绘制外部标签 + 全 5 Profile 排除画布标签
+# ---------------------------------------------------------------------------
+
+def test_r4_3_single_panel_comparison_sheet_omits_header_label_band(tmp_path: Path):
+    """单图白底道具资产（无参考图且未显式传 labels）不应绘制「待检帧 TARGET」外部文字标签."""
+    from shared.image_qc_parts.compare_canvas import (
+        SHEET_MARGIN,
+        SHEET_TARGET_BORDER_COLOR,
+        compose_qc_comparison_sheet,
+    )
+
+    prop_png = tmp_path / "prop.png"
+    Image.new("RGB", (512, 512), (255, 255, 255)).save(prop_png)
+
+    sheet_path = compose_qc_comparison_sheet(prop_png)
+    try:
+        with Image.open(sheet_path) as sheet:
+            img = sheet.convert("RGB")
+            # 正方形单图无标签栏时，画布宽高应严格相等（label_band == 0）
+            assert img.width == img.height, f"单格画布仍保留顶部标签栏: {img.size}"
+            # 顶部空白边距内不应存在任何深色文字像素
+            top_strip = img.crop((0, 0, img.width, max(1, SHEET_MARGIN - 1))).tobytes()
+            dark_pixels = sum(
+                1 for idx in range(0, len(top_strip), 3)
+                if max(top_strip[idx], top_strip[idx + 1], top_strip[idx + 2]) < 100
+            )
+            assert dark_pixels == 0, f"单格画布顶部出现残留文字像素: {dark_pixels}"
+            # TARGET 红框仍应保留（兼容 JPEG 色度抽样，统计贴近目标红框色的像素数）
+            raw_rgb = img.tobytes()
+            red_border_pixels = sum(
+                1 for idx in range(0, len(raw_rgb), 3)
+                if (
+                    abs(raw_rgb[idx] - SHEET_TARGET_BORDER_COLOR[0]) < 60
+                    and raw_rgb[idx + 1] < 95
+                    and raw_rgb[idx + 2] < 95
+                )
+            )
+            assert red_border_pixels > 200, f"单格画布缺失 TARGET 红框: {red_border_pixels}"
+    finally:
+        sheet_path.unlink(missing_ok=True)
+
+    # 显式传入 labels 覆盖时，仍保留标签栏
+    labeled_sheet = compose_qc_comparison_sheet(prop_png, labels=["自定义目标"])
+    try:
+        with Image.open(labeled_sheet) as sheet:
+            assert sheet.height > sheet.width
+    finally:
+        labeled_sheet.unlink(missing_ok=True)
+
+
+def test_r4_3_all_five_profiles_exclude_external_canvas_labels_in_text_contract():
+    """全部 5 种 image_profile 在严格禁字/常规模式下均显式排除红框外画布标签."""
+    from shared.image_qc_parts.image_profiles import (
+        ALL_IMAGE_PROFILES,
+        build_profile_prompt,
+    )
+
+    for profile in ALL_IMAGE_PROFILES:
+        for ref_lines in (["严禁任何文字"], ["画面规格：测试场景"]):
+            prompt = build_profile_prompt(
+                profile,
+                ref_lines,
+                expected_count=0,
+            )
+            assert "待检帧 TARGET" in prompt, f"{profile} 缺少画布标签豁免声明"
+            assert "红框" in prompt, f"{profile} 缺少红框内检查边界声明"
