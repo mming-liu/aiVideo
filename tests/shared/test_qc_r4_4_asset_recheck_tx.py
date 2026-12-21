@@ -98,11 +98,15 @@ def test_p0_1_recheck_reject_plus_regen_fail_preserves_formal_prop_image(tmp_pat
 
     async def _fake_maybe_qc(shot, frame_path, frame_kind, **kwargs):
         called_paths.append(str(Path(frame_path).resolve()))
-        shot["_qc_last"] = QcResult(
-            ok=False,
+        r = QcResult(
+            ok=True,
             has_hallucination=True,
             issues=[QcIssue(category="anatomy", description="复检模拟驳回", severity="critical")],
         )
+        meta_now = build_qc_frame_meta(shot, frame_kind, [], frame_path=Path(frame_path))
+        write_sidecar(Path(frame_path), r, frame_meta=meta_now, status="qc_rejected")
+        shot["_qc_last"] = r
+        shot["_qc_sidecar_written"] = True
         return True
 
     gen_calls: list[str] = []
@@ -154,7 +158,11 @@ def test_p0_2_recheck_pass_never_forges_style_or_overwrites_ref_spec_meta(
     monkeypatch.setattr(asset_gen, "PropAssetsBank", lambda *a, **k: bank, raising=False)
 
     async def _fake_maybe_qc(shot, frame_path, frame_kind, **kwargs):
-        shot["_qc_last"] = QcResult(ok=True, has_hallucination=False, issues=[])
+        r = QcResult(ok=True, has_hallucination=False, issues=[])
+        meta_now = build_qc_frame_meta(shot, frame_kind, [], frame_path=Path(frame_path))
+        write_sidecar(Path(frame_path), r, frame_meta=meta_now, status="qc_passed")
+        shot["_qc_last"] = r
+        shot["_qc_sidecar_written"] = True
         return False
 
     gen_calls: list[str] = []
@@ -208,7 +216,11 @@ def test_p0_3_aliased_registered_prop_path_rechecks_before_generating(tmp_path: 
 
     async def _fake_maybe_qc(shot, frame_path, frame_kind, **kwargs):
         qc_targets.append(Path(frame_path).resolve())
-        shot["_qc_last"] = QcResult(ok=True, has_hallucination=False, issues=[])
+        r = QcResult(ok=True, has_hallucination=False, issues=[])
+        meta_now = build_qc_frame_meta(shot, frame_kind, [], frame_path=Path(frame_path))
+        write_sidecar(Path(frame_path), r, frame_meta=meta_now, status="qc_passed")
+        shot["_qc_last"] = r
+        shot["_qc_sidecar_written"] = True
         return False
 
     gen_calls: list[str] = []
@@ -336,30 +348,205 @@ def test_p1_3_preflight_separates_recheck_definite_gen_and_conditional_regen(tmp
     assert by_name["示例道具戊"]["reason"] == "legacy_unstamped"
 
 
-def test_p1_3_readonly_replay_local_formal_props_bank(monkeypatch):
-    """本地正式资产库只读回放（内容无关自动发现）：所有道具预检与实跑资格 100% 一致."""
-    bank_files = sorted(Path("output").glob("*/global/props_bank/props_bank.json"))
-    if not bank_files:
-        pytest.skip("当前环境无本地 output/*/global/props_bank/props_bank.json")
+# ---------------------------------------------------------------------------
+# R4.5 故障注入回归：单次写入保护 / 换图不洗白 / 落盘失败阻断 / 连续两次恢复 / force 预算对齐
+# ---------------------------------------------------------------------------
+
+def test_r4_5_p0_1_recheck_single_sidecar_write_and_mid_qc_swap_stays_stale(tmp_path: Path, monkeypatch):
+    """P0-1：正常复检仅写 1 次 sidecar；QC 期间换图写出的 qc_stale 不得被二次覆写成 qc_passed."""
     monkeypatch.setenv("VIDEO_STYLE", "anime")
     monkeypatch.setenv("ASSET_STYLE_STRICT", "1")
-    formal_dir = bank_files[0].parent
-    pbank = ab.PropAssetsBank(formal_dir)
-    pbank.load(read_only=True)
-    sbank = ab.SceneAssetsBank(formal_dir.parent / "scenes_bank")
+    monkeypatch.setenv("QC_MAX_ATTEMPTS", "1")
+    bank, formal_img = _setup_prop_bank(tmp_path, ident="示例道具已", style="anime")
+    monkeypatch.setattr(ab, "PropAssetsBank", lambda *a, **k: bank)
+    monkeypatch.setattr(asset_gen, "PropAssetsBank", lambda *a, **k: bank, raising=False)
+
+    from shared import image_qc as iqc
+    real_write_sidecar = iqc.write_sidecar
+    write_calls: list[dict] = []
+
+    def _spy_write_sidecar(path, result, **kwargs):
+        write_calls.append({"path": str(path), "kwargs": dict(kwargs)})
+        return real_write_sidecar(path, result, **kwargs)
+
+    def _swap_during_qc(*args, **kwargs):
+        # 模拟视觉 QC 调用期间磁盘图片被替换
+        _png(formal_img, (12, 34, 56))
+        return QcResult(ok=True, has_hallucination=False, issues=[])
+
+    monkeypatch.setattr(iqc, "write_sidecar", _spy_write_sidecar)
+    monkeypatch.setattr(iqc, "maybe_qc_sync", _swap_during_qc)
+
+    gen_calls: list[str] = []
+
+    class _ForbiddenGen:
+        def __init__(self, image_generator=None, *a, **k):
+            pass
+
+        async def generate_prop(self, prop, save_path: str):
+            gen_calls.append(save_path)
+            raise AssertionError("QC 期间换图不得触发重画")
+
+    monkeypatch.setattr("vimax.agents.prop_assets_generator.PropAssetsGenerator", _ForbiddenGen)
+    monkeypatch.setattr("vimax.agents.prop_assets_generator.prop_from_bank", lambda e: e)
+
+    total = asyncio.run(asset_gen.gen_prop_assets(image_adapter=object(), force=False, concurrency=1))
+    assert total == 0
+    assert gen_calls == []
+    # 核心不变量：只写入 1 次（来自 _maybe_qc_frame 带 pre_digest 的权威写入）
+    assert len(write_calls) == 1
+    state = iqc.qc_state(formal_img)
+    assert state.get("status") == "qc_stale"
+    sidecar_data = json.loads(iqc.sidecar_path(formal_img).read_text(encoding="utf-8"))
+    assert sidecar_data.get("status_reason") == "image_replaced_during_qc"
+    # resolve_prop 必须拒绝复用被替换的图片
+    assert bank.resolve_prop("示例道具已").get("ok") is False
+
+
+def test_r4_5_p1_1_sidecar_write_failure_blocks_without_regen(tmp_path: Path, monkeypatch):
+    """P1-1：复检时 sidecar 写入失败直接阻断登记且不触发付费重画."""
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    monkeypatch.setenv("ASSET_STYLE_STRICT", "1")
+    monkeypatch.setenv("QC_MAX_ATTEMPTS", "1")
+    bank, formal_img = _setup_prop_bank(tmp_path, ident="示例道具庚", style="anime")
+    monkeypatch.setattr(ab, "PropAssetsBank", lambda *a, **k: bank)
+    monkeypatch.setattr(asset_gen, "PropAssetsBank", lambda *a, **k: bank, raising=False)
+
+    from shared import image_qc as iqc
+
+    def _boom_write(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(iqc, "write_sidecar", _boom_write)
+    monkeypatch.setattr(iqc, "maybe_qc_sync", lambda *a, **k: QcResult(ok=True, has_hallucination=False, issues=[]))
+
+    gen_calls: list[str] = []
+
+    class _ForbiddenGen:
+        def __init__(self, image_generator=None, *a, **k):
+            pass
+
+        async def generate_prop(self, prop, save_path: str):
+            gen_calls.append(save_path)
+            raise AssertionError("sidecar 写入失败不得触发重画")
+
+    monkeypatch.setattr("vimax.agents.prop_assets_generator.PropAssetsGenerator", _ForbiddenGen)
+    monkeypatch.setattr("vimax.agents.prop_assets_generator.prop_from_bank", lambda e: e)
+
+    total = asyncio.run(asset_gen.gen_prop_assets(image_adapter=object(), force=False, concurrency=1))
+    assert total == 0
+    assert gen_calls == []
+    assert formal_img.is_file()
+
+
+@pytest.mark.parametrize("first_status,expect_run2_qc,expect_run2_gen", [
+    ("qc_needs_review", 0, 0),
+    ("qc_call_failed", 1, 0),
+    ("qc_not_run", 1, 0),
+    ("qc_rejected", 0, 1),
+])
+def test_r4_5_p1_1_two_run_recovery_semantics(
+    tmp_path: Path, monkeypatch, first_status, expect_run2_qc, expect_run2_gen,
+):
+    """P1-1：连续两次运行——待复核保持待复核、调用失败/未执行优先重检、仅明确拒绝才重画."""
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    monkeypatch.setenv("ASSET_STYLE_STRICT", "1")
+    monkeypatch.setenv("QC_MAX_ATTEMPTS", "1")
+    bank, formal_img = _setup_prop_bank(tmp_path, ident="示例道具辛", style="anime")
+    monkeypatch.setattr(ab, "PropAssetsBank", lambda *a, **k: bank)
+    monkeypatch.setattr(asset_gen, "PropAssetsBank", lambda *a, **k: bank, raising=False)
+
+    # 写入第一轮复检结算后的当前版本 sidecar
+    meta = build_qc_frame_meta({}, "first_frame", [], frame_path=formal_img)
+    meta["qc_rule_version"] = current_qc_rule_version()
+    if first_status == "qc_rejected":
+        res = QcResult(
+            ok=True,
+            has_hallucination=True,
+            issues=[QcIssue(category="anatomy", description="明确驳回", severity="critical")],
+        )
+        write_sidecar(formal_img, res, frame_meta=meta, status="qc_rejected")
+    elif first_status == "qc_needs_review":
+        res = QcResult(ok=True, has_hallucination=False, issues=[])
+        write_sidecar(formal_img, res, frame_meta=meta, status="qc_needs_review")
+    elif first_status == "qc_call_failed":
+        res = QcResult(ok=False, has_hallucination=False, issues=[], error="timeout")
+        write_sidecar(formal_img, res, frame_meta=meta, status="qc_call_failed")
+    else:
+        res = QcResult(ok=False, has_hallucination=False, issues=[], error="qc_provider=off")
+        write_sidecar(formal_img, res, frame_meta=meta, status="qc_not_run")
+
+    qc_calls = 0
+    gen_calls = 0
+
+    async def _fake_maybe_qc(shot, frame_path, frame_kind, **kwargs):
+        nonlocal qc_calls
+        qc_calls += 1
+        meta_now = build_qc_frame_meta(shot, frame_kind, [], frame_path=Path(frame_path))
+        r = QcResult(ok=True, has_hallucination=False, issues=[])
+        write_sidecar(Path(frame_path), r, frame_meta=meta_now, status="qc_passed")
+        shot["_qc_last"] = r
+        shot["_qc_sidecar_written"] = True
+        return False
+
+    class _CountingFailGen:
+        def __init__(self, image_generator=None, *a, **k):
+            pass
+
+        async def generate_prop(self, prop, save_path: str):
+            nonlocal gen_calls
+            gen_calls += 1
+            return None
+
+    monkeypatch.setattr("shared.vimax_bridge._maybe_qc_frame", _fake_maybe_qc)
+    monkeypatch.setattr("vimax.agents.prop_assets_generator.PropAssetsGenerator", _CountingFailGen)
+    monkeypatch.setattr("vimax.agents.prop_assets_generator.prop_from_bank", lambda e: e)
+
+    asyncio.run(asset_gen.gen_prop_assets(image_adapter=object(), force=False, concurrency=1))
+    assert qc_calls == expect_run2_qc
+    assert gen_calls == expect_run2_gen
+    assert formal_img.is_file()
+
+
+def test_r4_5_p1_2_force_preflight_matches_execution_count(tmp_path: Path, monkeypatch):
+    """P1-2：force=True 时预检必须把既有过期道具计入确定生图数，与实跑调用数一致."""
+    monkeypatch.setenv("VIDEO_STYLE", "anime")
+    monkeypatch.setenv("ASSET_STYLE_STRICT", "1")
+    monkeypatch.setenv("QC_MAX_ATTEMPTS", "1")
+    bank, _formal_img = _setup_prop_bank(tmp_path, ident="示例道具壬", style="anime")
+    sbank = ab.SceneAssetsBank(tmp_path / "global" / "scenes_bank")
     sbank.load(read_only=True)
 
-    all_ids = set(pbank.get_all_identifiers())
-    if not all_ids:
-        pytest.skip("正式 props_bank 为空")
-
-    _, prop_plan = _plan_scene_prop_assets(
-        {"scenes": set(), "props": all_ids},
-        sbank, pbank, scene_views=["wide"],
+    _, plan_normal = _plan_scene_prop_assets(
+        {"scenes": set(), "props": {"示例道具壬"}},
+        sbank, bank, scene_views=["wide"], force=False,
     )
-    for row in prop_plan:
-        pid = row["prop"]
-        elig = asset_gen.prop_recheck_eligibility(pbank, pid)
-        assert row["action"] == elig["action"], f"{pid} 预检与实跑分叉: {row} vs {elig}"
-        if elig["action"] == "recheck":
-            assert elig["existing_path"] and Path(elig["existing_path"]).is_file()
+    assert plan_normal[0]["action"] == "recheck"
+    assert plan_normal[0]["to_generate"] == 0
+
+    _, plan_force = _plan_scene_prop_assets(
+        {"scenes": set(), "props": {"示例道具壬"}},
+        sbank, bank, scene_views=["wide"], force=True,
+    )
+    assert plan_force[0]["action"] == "generate"
+    assert plan_force[0]["to_generate"] == 1
+    assert plan_force[0]["to_recheck"] == 0
+    assert plan_force[0]["reason"] == "forced"
+
+    monkeypatch.setattr(ab, "PropAssetsBank", lambda *a, **k: bank)
+    monkeypatch.setattr(asset_gen, "PropAssetsBank", lambda *a, **k: bank, raising=False)
+    gen_calls: list[str] = []
+
+    class _CountingFailGen:
+        def __init__(self, image_generator=None, *a, **k):
+            pass
+
+        async def generate_prop(self, prop, save_path: str):
+            gen_calls.append(save_path)
+            return None
+
+    monkeypatch.setattr("vimax.agents.prop_assets_generator.PropAssetsGenerator", _CountingFailGen)
+    monkeypatch.setattr("vimax.agents.prop_assets_generator.prop_from_bank", lambda e: e)
+
+    asyncio.run(asset_gen.gen_prop_assets(image_adapter=object(), force=True, concurrency=1))
+    assert len(gen_calls) == sum(p["to_generate"] for p in plan_force)

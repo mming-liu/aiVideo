@@ -229,7 +229,7 @@ def _persist_asset_qc_sidecar(
     *,
     overwrite: bool = False,
 ) -> None:
-    """把资产 QC 结果落成 sidecar（调用方未落盘时补齐；复检时 overwrite=True 刷新旧裁决）."""
+    """把资产 QC 结果落成 sidecar（仅在调用方未落盘时补齐；严禁无条件覆盖 pre_digest 校验结果）."""
     if result is None:
         return
     sidecar = Path(asset_path).with_name(f"{Path(asset_path).stem}_hallucination.json")
@@ -419,7 +419,25 @@ async def _qc_asset_image_outcome(
             return {"status": "qc_call_failed", "critical": False,
                     "result": shot.get("_qc_last"), "shot": shot, "error": str(e)}
         result = shot.get("_qc_last")
-        _persist_asset_qc_sidecar(asset_path, result, shot, overwrite=preserve_on_reject)
+        # R4.5 (P0-1)：_maybe_qc_frame 已携带 pre_digest 完成身份校验与 sidecar 写入，
+        # 严禁复检后再无条件 overwrite=True 覆盖（否则会把 qc_stale: image_replaced_during_qc
+        # 覆写成 qc_passed）。若 _maybe_qc_frame 写入失败，立即阻断登记与重画。
+        if shot.get("_qc_sidecar_write_error"):
+            err_msg = str(shot.get("_qc_sidecar_write_error"))
+            print(f"[ASSET] {ident} 资产图 QC 凭据写入失败，保留原图并阻断登记/重画: {err_msg}")
+            return {"status": "qc_sidecar_write_failed", "critical": False,
+                    "result": result, "shot": shot, "error": err_msg}
+        if not shot.get("_qc_sidecar_written"):
+            _persist_asset_qc_sidecar(asset_path, result, shot, overwrite=False)
+        if preserve_on_reject:
+            try:
+                from shared.image_qc import qc_state
+                _disk_status = str(qc_state(asset_path).get("status") or "")
+            except Exception:
+                _disk_status = ""
+            if _disk_status == "qc_stale":
+                print(f"[ASSET] {ident} 既有正式资产图复检期间文件发生变化（qc_stale），保留原图，不登记不重画")
+                return {"status": "qc_stale", "critical": False, "result": result, "shot": shot}
         if critical:
             if preserve_on_reject:
                 print(f"[ASSET] {ident} 既有正式资产图复检 QC critical，已更新裁决并原位保留原图，待新候选通过后替换")
@@ -566,8 +584,8 @@ def _prop_generation_plan(bank, ident: str) -> str | None:
     return norm
 
 
-def prop_recheck_eligibility(bank, ident: str) -> dict:
-    """判定道具应复用、优先复检既有登记图，还是直接生成（预检与实跑唯一真源）."""
+def prop_recheck_eligibility(bank, ident: str, *, force: bool = False) -> dict:
+    """判定道具应复用、优先复检、待复核、阻断，还是直接生成（预检与实跑唯一真源）."""
     resolved = bank.resolve_prop(ident)
     reason = str(resolved.get("reason") or "")
     registered_raw = bank.get_asset_image(ident)
@@ -577,6 +595,13 @@ def prop_recheck_eligibility(bank, ident: str) -> dict:
         and existing_path.is_file()
         and existing_path.stat().st_size > 0
     )
+    if force:
+        return {
+            "action": "generate",
+            "reason": "forced",
+            "existing_path": str(existing_path.resolve()) if has_file else "",
+            "resolved": resolved,
+        }
     if resolved.get("ok") and has_file:
         return {
             "action": "reuse",
@@ -584,7 +609,7 @@ def prop_recheck_eligibility(bank, ident: str) -> dict:
             "existing_path": str(existing_path.resolve()),
             "resolved": resolved,
         }
-    if has_file and reason in ("frame_qc_rule_version_mismatch", "qc_stale"):
+    if has_file:
         from shared.assets_bank import _image_state
         from shared.character_bank import current_video_style, style_strict
 
@@ -592,23 +617,55 @@ def prop_recheck_eligibility(bank, ident: str) -> dict:
         style_ok, style_reason = _image_state(
             entry, "image", current=current_video_style(), strict=style_strict(),
         )
-        if style_ok:
+        # R4.5 收口（fail-closed）：既有文件只有在以下极小集合才允许触发付费重画：
+        # 1) force=True（已在上面返回）
+        # 2) 严格模式下画风不合法（not style_ok）
+        # 3) 明确视觉拒绝 / 文件损坏或摘要失配（qc_rejected / asset_corrupt / asset_digest_mismatch）
+        # 其余可恢复状态走 recheck，待复核走 needs_review，任何未知/异常错误码一律 blocked。
+        if not style_ok:
+            return {
+                "action": "generate",
+                "reason": style_reason or reason,
+                "existing_path": str(existing_path.resolve()),
+                "resolved": resolved,
+            }
+        if reason in ("qc_rejected", "asset_corrupt", "asset_digest_mismatch"):
+            return {
+                "action": "generate",
+                "reason": reason,
+                "existing_path": str(existing_path.resolve()),
+                "resolved": resolved,
+            }
+        if reason in (
+            "frame_qc_rule_version_mismatch",
+            "qc_stale",
+            "qc_call_failed",
+            "qc_not_run",
+            "qc_status_missing",
+        ):
             return {
                 "action": "recheck",
                 "reason": reason,
                 "existing_path": str(existing_path.resolve()),
                 "resolved": resolved,
             }
+        if reason == "qc_needs_review":
+            return {
+                "action": "needs_review",
+                "reason": reason,
+                "existing_path": str(existing_path.resolve()),
+                "resolved": resolved,
+            }
         return {
-            "action": "generate",
-            "reason": style_reason or reason,
+            "action": "blocked",
+            "reason": reason or "unapproved_unknown",
             "existing_path": str(existing_path.resolve()),
             "resolved": resolved,
         }
     return {
         "action": "generate",
-        "reason": reason or ("unapproved" if has_file else "missing"),
-        "existing_path": str(existing_path.resolve()) if has_file else "",
+        "reason": reason or "missing",
+        "existing_path": "",
         "resolved": resolved,
     }
 
@@ -1209,16 +1266,29 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
             prop_dir.mkdir(parents=True, exist_ok=True)
             prop_path = prop_dir / "prop.png"
 
-            # R4.4（P0-1/P0-2/P0-3）：既有资产路径统一从 bank.get_asset_image(ident) 取得；
-            # 仅当画风来源有效且仅因 QC 版本过期未获复用时，以 preserve_on_reject=True 复检原图，
-            # 严禁删图、严禁补造画风/规格来源；复检通过后重新走完整 resolve_prop() 校验。
+            # R4.4/R4.5：既有资产路径统一从 bank.get_asset_image(ident) 取得；
+            # 仅当画风来源有效且需复检时以 preserve_on_reject=True 复检原图，严禁删图/补造画风；
+            # 待复核/凭据异常/写入失败直接保留原图并跳过重画，只有明确视觉拒绝才进入候选重生成。
             if not force:
-                elig = prop_recheck_eligibility(bank, ident)
-                if elig.get("action") == "recheck" and elig.get("existing_path"):
+                elig = prop_recheck_eligibility(bank, ident, force=False)
+                elig_action = str(elig.get("action") or "")
+                if elig_action == "needs_review":
+                    logger.warn(
+                        f"[ASSET] 道具 {ident}: 既有登记图处于待复核状态（{elig.get('reason')}），"
+                        f"保留原图，不触发重画、不登记为可复用"
+                    )
+                    return None
+                if elig_action == "blocked":
+                    logger.warn(
+                        f"[ASSET] 道具 {ident}: 既有登记图 QC 凭据异常（{elig.get('reason')}），"
+                        f"阻断登记与重画"
+                    )
+                    return None
+                if elig_action == "recheck" and elig.get("existing_path"):
                     existing_prop_path = Path(elig["existing_path"])
                     stale_reason = str(elig.get("reason") or "")
                     logger.info(
-                        f"[ASSET] 道具 {ident}: 既有登记图 QC 版本过期（{stale_reason}），"
+                        f"[ASSET] 道具 {ident}: 既有登记图需复检（{stale_reason}），"
                         f"原位保留并优先复检: {existing_prop_path}"
                     )
                     recheck = await _qc_asset_image_outcome(
@@ -1249,9 +1319,10 @@ async def gen_prop_assets(image_adapter, force: bool = False, hallucinated_ids: 
                             }
                         logger.warn(
                             f"[ASSET] 道具 {ident} 复检通过但完整资产解析未通过"
-                            f"（{resolved_after.get('reason')}），保留原图并转入候选重生成"
+                            f"（{resolved_after.get('reason')}），保留原图，不触发重画、不登记为可复用"
                         )
-                    elif recheck_status != "qc_rejected":
+                        return None
+                    if recheck_status != "qc_rejected":
                         logger.warn(
                             f"[ASSET] 道具 {ident} 既有资产图复检未通过（{recheck_status}）："
                             f"保留原图，不触发重画、不登记为可复用"

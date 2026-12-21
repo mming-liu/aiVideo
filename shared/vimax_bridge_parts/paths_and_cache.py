@@ -616,7 +616,15 @@ async def _maybe_qc_frame(shot: dict, frame_path: str | None, frame_kind: str,
                         Path(frame_path), result, pre_digest=pre_digest,
                         frame_meta=frame_meta, status="qc_not_run",
                     )
+                    try:
+                        shot["_qc_sidecar_written"] = True
+                    except Exception:
+                        pass
             except Exception as _sidecar_exc:
+                try:
+                    shot["_qc_sidecar_write_error"] = str(_sidecar_exc)
+                except Exception:
+                    pass
                 _bridge_log(
                     f"  [QC] shot_{shot.get('index','?')} {frame_kind} "
                     f"qc_not_run 凭据写入失败: {_sidecar_exc}"
@@ -640,7 +648,15 @@ async def _maybe_qc_frame(shot: dict, frame_path: str | None, frame_kind: str,
             try:
                 write_sidecar(Path(frame_path), result, pre_digest=pre_digest,
                               frame_meta=frame_meta)
+                try:
+                    shot["_qc_sidecar_written"] = True
+                except Exception:
+                    pass
             except Exception as e:
+                try:
+                    shot["_qc_sidecar_write_error"] = str(e)
+                except Exception:
+                    pass
                 _bridge_log(f"  [QC] shot_{shot.get('index','?')} {frame_kind} "
                             f"失败记录写入失败: {e}")
             _bridge_log(f"  [QC] shot_{shot.get('index','?')} {frame_kind} "
@@ -651,8 +667,16 @@ async def _maybe_qc_frame(shot: dict, frame_path: str | None, frame_kind: str,
         try:
             write_sidecar(Path(frame_path), result, pre_digest=pre_digest,
                           frame_meta=frame_meta)
+            try:
+                shot["_qc_sidecar_written"] = True
+            except Exception:
+                pass
             wrote_status = qc_state(frame_path).get("status", "")
         except Exception as e:
+            try:
+                shot["_qc_sidecar_write_error"] = str(e)
+            except Exception:
+                pass
             _bridge_log(f"  [QC] shot_{shot.get('index','?')} {frame_kind} sidecar 写入失败: {e}")
         if wrote_status == "qc_stale":
             # 检查期间图片被替换：本次结果不属于新图，不能据此删帧。

@@ -605,7 +605,8 @@ def _report_image_budget() -> dict:
 def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
                             scene_views: list[str],
                             script: dict | None = None,
-                            only_shot_ids: set[int] | None = None) -> tuple[list[dict], list[dict]]:
+                            only_shot_ids: set[int] | None = None,
+                            force: bool = False) -> tuple[list[dict], list[dict]]:
     """plan-only 的场景/道具计划：只把当前画风**已核准**的图片算作已有.
 
     旧实现只看 `wide.png` / `prop.png` 是否存在，切画风后会把盘上旧图算成
@@ -629,7 +630,7 @@ def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
     for sid in sorted(scoped.get("scenes") or ()):
         scene_dir = sbank.get_asset_dir(sid)
         resolved = sbank.resolve_scene(sid)
-        approved = set((resolved.get("images") or {})) if resolved.get("ok") else set()
+        approved = set() if force else (set((resolved.get("images") or {})) if resolved.get("ok") else set())
         rejected = {str(row.get("view")): str(row.get("reason") or "")
                     for row in (resolved.get("rejected") or []) if isinstance(row, dict)}
         to_generate: list[str] = []
@@ -638,7 +639,9 @@ def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
             if view in approved:
                 continue
             to_generate.append(view)
-            if (scene_dir / (view + ".png")).is_file():
+            if force:
+                reasons[view] = "forced"
+            elif (scene_dir / (view + ".png")).is_file():
                 reasons[view] = rejected.get(view) or "unapproved"
             else:
                 reasons[view] = "missing"
@@ -671,7 +674,7 @@ def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
 
     prop_plan: list[dict] = []
     for pid in sorted(scoped.get("props") or ()):
-        elig = prop_recheck_eligibility(pbank, pid)
+        elig = prop_recheck_eligibility(pbank, pid, force=force)
         action = elig.get("action")
         reason = str(elig.get("reason") or "")
         if action == "reuse":
@@ -680,6 +683,8 @@ def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
                 "to_generate": 0,
                 "to_recheck": 0,
                 "conditional_regen": 0,
+                "to_review": 0,
+                "blocked": 0,
                 "action": "reuse",
                 "reason": "",
             })
@@ -689,7 +694,20 @@ def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
                 "to_generate": 0,
                 "to_recheck": 1,
                 "conditional_regen": 1,
+                "to_review": 0,
+                "blocked": 0,
                 "action": "recheck",
+                "reason": reason,
+            })
+        elif action in ("needs_review", "blocked"):
+            prop_plan.append({
+                "prop": pid,
+                "to_generate": 0,
+                "to_recheck": 0,
+                "conditional_regen": 0,
+                "to_review": 1 if action == "needs_review" else 0,
+                "blocked": 1 if action == "blocked" else 0,
+                "action": action,
                 "reason": reason,
             })
         else:
@@ -698,6 +716,8 @@ def _plan_scene_prop_assets(scoped: dict, sbank, pbank, *,
                 "to_generate": 1,
                 "to_recheck": 0,
                 "conditional_regen": 0,
+                "to_review": 0,
+                "blocked": 0,
                 "action": "generate",
                 "reason": reason,
             })
@@ -930,7 +950,8 @@ def format_product_acceptance_block_message(pq: dict | None) -> str:
 
 
 def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
-                      scope: dict | None = None, *, portraits_only: bool = False) -> dict:
+                      scope: dict | None = None, *, portraits_only: bool = False,
+                      force: bool = False) -> dict:
     """零网络账单预检：列出本次会生成多少张肖像/场景/道具/分镜帧.
 
     计数口径：场景/道具按逐图画风判据（`resolve_scene`/`resolve_prop`），肖像按文件存在性；分镜帧按“文件存在 + 内容哈希匹配”
@@ -995,7 +1016,8 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
         scene_plan, prop_plan = [], []
     else:
         scene_plan, prop_plan = _plan_scene_prop_assets(
-            scoped, sbank, pbank, scene_views=views, script=script, only_shot_ids=only_indices)
+            scoped, sbank, pbank, scene_views=views, script=script,
+            only_shot_ids=only_indices, force=force)
 
     frame_plan = []
     # 哈希必须用与生成链相同的完整角色表；characters 变量按 --shots 过滤过，
@@ -1208,6 +1230,8 @@ def _plan_only_report(script: dict, work_dir: Path, only_indices, frames,
             "prop_assets": sum(p["to_generate"] for p in prop_plan),
             "prop_assets_recheck": sum(p.get("to_recheck", 0) for p in prop_plan),
             "prop_assets_conditional_regen": sum(p.get("conditional_regen", 0) for p in prop_plan),
+            "prop_assets_needs_review": sum(p.get("to_review", 0) for p in prop_plan),
+            "prop_assets_blocked": sum(p.get("blocked", 0) for p in prop_plan),
             "shot_frames": frames_to_gen,
             "keyframes": kf_to_gen,
             "images_total": total,
@@ -1478,7 +1502,8 @@ def main(ctx=None):
         with open(script_path, "r", encoding="utf-8") as _sf_plan:
             _script_plan = json.load(_sf_plan)
         _report = _plan_only_report(_script_plan, work_dir, only_indices, frames,
-                                    scope=scope, portraits_only=args.portraits_only)
+                                    scope=scope, portraits_only=args.portraits_only,
+                                    force=bool(args.force))
         print(json.dumps(_report, ensure_ascii=False, indent=2))
         if args.plan_out:
             from step02a_frame_gen.execution_plan import write_visual_plan
