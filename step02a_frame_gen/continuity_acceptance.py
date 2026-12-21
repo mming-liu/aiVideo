@@ -176,18 +176,19 @@ def _pair(work, pair_id, left, right, checks, contract, evidence, world_issues=(
         answers = {}
     for key in checks:
         result = answers.get(key)
-        if not isinstance(result, dict) or result.get("status") not in _VALID_CHECKS or not str(
+        raw_status = result.get("status") if isinstance(result, dict) else None
+        if not isinstance(result, dict) or not isinstance(raw_status, str) or raw_status not in _VALID_CHECKS or not str(
             result.get("observation") or ""
         ).strip():
             report["issues"].append({"code": "pair_check_unanswered", "check": key,
                                      "status": "needs_review"})
             continue
-        if (key in _ENDPOINT_CHECKS and result["status"] == "pass"
+        if (key in _ENDPOINT_CHECKS and raw_status == "pass"
                 and not _endpoint_pass_has_evidence(key, result, identical_pixels=identical_pixels)):
             report["issues"].append({"code": "pair_endpoint_evidence_incomplete", "check": key,
                                      "status": "needs_review"})
             continue
-        if result["status"] != "pass":
+        if raw_status != "pass":
             report["issues"].append({"code": "pair_check_" + result["status"], "check": key,
                                      "status": result["status"], "observation": result["observation"]})
     statuses = {item["status"] for item in report["issues"]}
@@ -479,11 +480,20 @@ def _continuity_structure_problems(continuity, *, required_pair_ids=None,
             continue
         left = row.get("left") if isinstance(row.get("left"), dict) else {}
         right = row.get("right") if isinstance(row.get("right"), dict) else {}
-        if not str(left.get("sha256") or "") or not str(right.get("sha256") or ""):
-            problems.append(f"continuity pair {pid} missing frame sha256")
+        spec = specs_by_id.get(pid)
+        spec_is_na = bool(
+            isinstance(spec, dict)
+            and not spec.get("required_checks")
+            and not spec.get("world_issues")
+        )
+        row_status = str(row.get("status") or "")
+        if not spec_is_na:
+            if not str(left.get("sha256") or "") or not str(right.get("sha256") or ""):
+                problems.append(f"continuity pair {pid} missing frame sha256")
+        elif row_status != "not_applicable":
+            problems.append(f"continuity pair {pid} expected not_applicable status")
         if not str(row.get("contract_sha256") or ""):
             problems.append(f"continuity pair {pid} missing contract_sha256")
-        spec = specs_by_id.get(pid)
         if spec is not None:
             exp_l = (str(spec["left"][0]), str(spec["left"][1]))
             exp_r = (str(spec["right"][0]), str(spec["right"][1]))
@@ -496,7 +506,7 @@ def _continuity_structure_problems(continuity, *, required_pair_ids=None,
                 problems.append(f"continuity pair {pid} required_checks mismatch")
             if str(row.get("contract_sha256") or "") != spec["contract_sha256"]:
                 problems.append(f"continuity pair {pid} contract_sha256 mismatch")
-        if str(row.get("status") or "") not in (
+        if row_status not in (
                 "pass", "needs_review", "reject", "not_applicable"):
             problems.append(f"continuity pair {pid} invalid status")
     return problems
@@ -716,53 +726,68 @@ def continuity_binding_problems(report: dict, *, script: dict,
         for row in rows if isinstance(row, dict)
     }
     # Evidence / disk binding: recompute authoritative report with current script,
-    # frame files and visual_continuity_evidence.json when work_dir is resolvable.
+    # frame files and visual_continuity_evidence.json. Fail-closed on unresolved
+    # work_dir or recomputation exception for any evidence-requiring pair.
+    evidence_required_ids = [
+        pid for pid, spec in expected_by_id.items()
+        if spec.get("required_checks") or spec.get("world_issues")
+    ]
     wd = Path(work_dir) if work_dir is not None else _infer_report_work_dir(report)
-    if wd is not None:
-        try:
-            evidence = load_continuity_evidence(wd)
-            authoritative = build_continuity_acceptance(
-                script, wd, only_indices=within_required, evidence=evidence,
+    if wd is None:
+        if evidence_required_ids:
+            problems.append(
+                "continuity work_dir unresolved for evidence-required pairs: "
+                + ", ".join(sorted(evidence_required_ids))
             )
-            auth_rows = {
-                row["pair_id"]: row
-                for row in (list(authoritative.get("within_shot") or [])
-                            + list(authoritative.get("adjacent_cuts") or []))
-            }
-        except Exception:
-            auth_rows = None
-        if auth_rows is not None:
-            for pid, spec in expected_by_id.items():
-                row = row_by_id.get(pid)
-                if not isinstance(row, dict):
-                    continue
-                auth = auth_rows.get(pid)
-                if not isinstance(auth, dict):
+        return list(dict.fromkeys(problems))
+    try:
+        evidence = load_continuity_evidence(wd)
+        authoritative = build_continuity_acceptance(
+            script, wd, only_indices=within_required, evidence=evidence,
+        )
+        auth_rows = {
+            row["pair_id"]: row
+            for row in (list(authoritative.get("within_shot") or [])
+                        + list(authoritative.get("adjacent_cuts") or []))
+        }
+    except Exception as exc:  # noqa: BLE001
+        problems.append(
+            f"continuity authoritative recomputation failed: {type(exc).__name__}: {exc}"
+        )
+        return list(dict.fromkeys(problems))
+    for pid, spec in expected_by_id.items():
+        row = row_by_id.get(pid)
+        if not isinstance(row, dict):
+            continue
+        auth = auth_rows.get(pid)
+        if not isinstance(auth, dict):
+            problems.append(
+                f"continuity pair {pid} not derivable from current script/evidence"
+            )
+            continue
+        if str(row.get("status") or "") != str(auth.get("status") or ""):
+            problems.append(
+                f"continuity pair {pid} evidence mismatch: "
+                f"report={row.get('status')} recomputed={auth.get('status')}"
+            )
+        spec_is_na = not spec.get("required_checks") and not spec.get("world_issues")
+        if not spec_is_na:
+            for side in ("left", "right"):
+                rsha = str((row.get(side) or {}).get("sha256") or "")
+                asha = str((auth.get(side) or {}).get("sha256") or "")
+                if rsha != asha:
                     problems.append(
-                        f"continuity pair {pid} not derivable from current script/evidence"
+                        f"continuity pair {pid} {side} frame identity/sha256 mismatch"
                     )
-                    continue
-                if str(row.get("status") or "") != str(auth.get("status") or ""):
-                    problems.append(
-                        f"continuity pair {pid} evidence mismatch: "
-                        f"report={row.get('status')} recomputed={auth.get('status')}"
-                    )
-                for side in ("left", "right"):
-                    rsha = str((row.get(side) or {}).get("sha256") or "")
-                    asha = str((auth.get(side) or {}).get("sha256") or "")
-                    if rsha != asha:
-                        problems.append(
-                            f"continuity pair {pid} {side} frame identity/sha256 mismatch"
-                        )
-                if str(row.get("contract_sha256") or "") != str(
-                        auth.get("contract_sha256") or ""):
-                    problems.append(
-                        f"continuity pair {pid} contract evidence mismatch"
-                    )
-                row_checks = row.get("required_checks")
-                if isinstance(row_checks, list) and set(map(str, row_checks)) != set(
-                        spec["required_checks"]):
-                    problems.append(f"continuity pair {pid} required_checks mismatch")
+        if str(row.get("contract_sha256") or "") != str(
+                auth.get("contract_sha256") or ""):
+            problems.append(
+                f"continuity pair {pid} contract evidence mismatch"
+            )
+        row_checks = row.get("required_checks")
+        if isinstance(row_checks, list) and set(map(str, row_checks)) != set(
+                spec["required_checks"]):
+            problems.append(f"continuity pair {pid} required_checks mismatch")
     return list(dict.fromkeys(problems))
 
 

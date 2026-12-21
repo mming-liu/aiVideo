@@ -328,14 +328,67 @@ def normalize_effective_refs(
     return out
 
 
+_REPAIR_IDENTITY_KEYS = (
+    "repair_mode",
+    "repair_base_sha256",
+    "repair_prompt_sha256",
+    "repair_reference_sha256",
+    "repair_model_id",
+    "repair_provider",
+    "repair_request",
+    "original_generation",
+)
+
+
+def _normalize_repair_identity(repair_context: dict | None) -> dict | None:
+    if not isinstance(repair_context, dict):
+        return None
+    if not any(k in repair_context and repair_context.get(k) not in (None, "", {}) for k in _REPAIR_IDENTITY_KEYS):
+        return None
+    req = repair_context.get("repair_request")
+    norm_req = None
+    if isinstance(req, dict):
+        norm_req = {
+            "prompt": str(req.get("prompt") or ""),
+            "prompt_sha256": str(req.get("prompt_sha256") or ""),
+            "reference_path": str(req.get("reference_path") or ""),
+            "reference_sha256": str(req.get("reference_sha256") or ""),
+            "model_id": str(req.get("model_id") or ""),
+            "provider": str(req.get("provider") or ""),
+            "operation_id": str(req.get("operation_id") or ""),
+        }
+    orig = repair_context.get("original_generation")
+    norm_orig = None
+    if isinstance(orig, dict):
+        norm_orig = {
+            "prompt": str(orig.get("prompt") or ""),
+            "prompt_sha256": str(orig.get("prompt_sha256") or ""),
+            "model_id": str(orig.get("model_id") or ""),
+            "provider": str(orig.get("provider") or ""),
+            "operation_id": str(orig.get("operation_id") or ""),
+        }
+    return {
+        "repair_mode": str(repair_context.get("repair_mode") or ""),
+        "repair_base_sha256": str(repair_context.get("repair_base_sha256") or ""),
+        "repair_prompt_sha256": str(repair_context.get("repair_prompt_sha256") or ""),
+        "repair_reference_sha256": str(repair_context.get("repair_reference_sha256") or ""),
+        "repair_model_id": str(repair_context.get("repair_model_id") or ""),
+        "repair_provider": str(repair_context.get("repair_provider") or ""),
+        "repair_request": norm_req,
+        "original_generation": norm_orig,
+    }
+
+
 def compute_request_snapshot_digests(
     shot_id,
     frame_kind: str,
     kf_index: int | None,
     prompt: str,
     effective_refs: list[dict],
+    *,
+    repair_context: dict | None = None,
 ) -> dict[str, str]:
-    """Compute independent prompt_sha256, refs_digest, and request_digest."""
+    """Compute independent prompt_sha256, refs_digest, optional repair_digest, and request_digest."""
     prompt_sha = hashlib.sha256(str(prompt or "").encode("utf-8")).hexdigest()
     norm_refs = [
         {
@@ -348,19 +401,28 @@ def compute_request_snapshot_digests(
         if isinstance(r, dict)
     ]
     refs_digest = hashlib.sha256(_canon_json(norm_refs).encode("utf-8")).hexdigest()
-    req_digest = hashlib.sha256(_canon_json({
+    req_payload: dict = {
         "schema": REQUEST_SNAPSHOT_SCHEMA,
         "shot_id": shot_id,
         "frame_kind": str(frame_kind or ""),
         "kf_index": kf_index,
         "prompt_sha256": prompt_sha,
         "refs_digest": refs_digest,
-    }).encode("utf-8")).hexdigest()
-    return {
+    }
+    repair_identity = _normalize_repair_identity(repair_context)
+    repair_digest = ""
+    if repair_identity is not None:
+        repair_digest = hashlib.sha256(_canon_json(repair_identity).encode("utf-8")).hexdigest()
+        req_payload["repair_digest"] = repair_digest
+    req_digest = hashlib.sha256(_canon_json(req_payload).encode("utf-8")).hexdigest()
+    out = {
         "prompt_sha256": prompt_sha,
         "refs_digest": refs_digest,
         "request_digest": req_digest,
     }
+    if repair_digest:
+        out["repair_digest"] = repair_digest
+    return out
 
 
 def write_frame_request_snapshot(
@@ -382,7 +444,9 @@ def write_frame_request_snapshot(
     snap_path = request_snapshot_path(p)
     shot_id = shot.get("index") if isinstance(shot, dict) else None
     eff_refs = normalize_effective_refs(refs, ref_details=ref_details)
-    digests = compute_request_snapshot_digests(shot_id, frame_kind, kf_index, prompt, eff_refs)
+    digests = compute_request_snapshot_digests(
+        shot_id, frame_kind, kf_index, prompt, eff_refs, repair_context=extra,
+    )
     payload = {
         "schema_version": REQUEST_SNAPSHOT_SCHEMA,
         "shot_id": shot_id,
@@ -398,6 +462,8 @@ def write_frame_request_snapshot(
         "operation_id": str(operation_id or ""),
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
+    if "repair_digest" in digests:
+        payload["repair_digest"] = digests["repair_digest"]
     if isinstance(extra, dict):
         for k, v in extra.items():
             payload.setdefault(k, v)
@@ -457,11 +523,14 @@ def verify_frame_request_snapshot(
         data.get("kf_index"),
         str(data.get("prompt") or ""),
         data.get("effective_refs") or [],
+        repair_context=data,
     )
     if (
         str(data.get("prompt_sha256") or "") != recomputed["prompt_sha256"]
         or str(data.get("refs_digest") or "") != recomputed["refs_digest"]
         or str(data.get("request_digest") or "") != recomputed["request_digest"]
+        or ("repair_digest" in recomputed and str(data.get("repair_digest") or "") != recomputed["repair_digest"])
+        or ("repair_digest" not in recomputed and bool(data.get("repair_digest")))
     ):
         return {"ok": False, "reason": "request_snapshot_tampered", "data": data}
     if verify_refs:
@@ -684,6 +753,7 @@ def build_qc_frame_meta(
                 normalize_effective_refs(
                     request_snapshot.get("effective_refs") or request_snapshot.get("refs") or []
                 ),
+                repair_context=request_snapshot,
             )
             meta.update(recomputed)
     elif frame_path is not None:
@@ -694,6 +764,8 @@ def build_qc_frame_meta(
             meta["request_digest"] = ver["request_digest"]
             meta["prompt_sha256"] = ver["prompt_sha256"]
             meta["refs_digest"] = ver["refs_digest"]
+            if ver.get("repair_digest"):
+                meta["repair_digest"] = ver["repair_digest"]
     return meta
 
 

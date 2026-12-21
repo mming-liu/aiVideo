@@ -1190,24 +1190,49 @@ def _allowed_prop_tokens(ctx: dict, asset_qc_spec: dict | None) -> set[str]:
     return tokens
 
 
-def _visible_object_is_allowed(evidence: dict, allowed_tokens: set[str]) -> bool:
-    """模型把允许入画道具（尤其白底目标道具本身）误报为额外道具时识别出来."""
+_EXTRA_PROP_MULTI_OBJECT_MARKERS = (
+    "和", "与", "及", "以及", "还有", "加上", "伴有", "旁", "边", "附近",
+    "、", ",", "，", "+", "/", "&", ";", "；", " and ", " with ", " beside ", " next to ",
+)
+_EXTRA_PROP_DUPLICATE_MARKERS = (
+    "重复", "复数", "另一", "第二", "两", "双", "三", "四",
+    "多个", "数个", "成对", "一对", "duplicate", "second", "multiple", "two", "three",
+)
+_EXTRA_PROP_MULTI_DIGIT_RE = re.compile(r"(?:[2-9]|\d{2,})")
+_SELF_ENTITY_SUFFIXES = ("自身", "本身", "本体", "主体")
+
+
+def _visible_object_is_allowed(evidence: dict, allowed_tokens: set[str], reason: str = "") -> bool:
+    """仅当模型明确只指向单一已登记允许实体本身时才豁免，绝不放行多物件/重复副本/旁侧额外道具."""
     if not allowed_tokens or not isinstance(evidence, dict):
         return False
-    observed = (
+    observed = str(
         evidence.get("visible_object")
         or evidence.get("object")
         or evidence.get("name")
         or ""
-    )
+    ).strip()
+    if not observed:
+        return False
+    # 多物件、数量异常、重复副本或位置伴生描述一律不得豁免
+    check_texts = (observed, str(reason or ""), str(evidence.get("observation") or ""))
+    for raw_text in check_texts:
+        low = raw_text.lower()
+        if any(m in low for m in _EXTRA_PROP_MULTI_OBJECT_MARKERS):
+            return False
+        if any(m in low for m in _EXTRA_PROP_DUPLICATE_MARKERS):
+            return False
+        if _EXTRA_PROP_MULTI_DIGIT_RE.search(low):
+            return False
     obs = _normalize_prop_token(observed)
     if not obs:
         return False
-    for tok in allowed_tokens:
-        if obs == tok:
-            return True
-        if len(tok) >= 2 and len(obs) >= 2 and (tok in obs or obs in tok):
-            return True
+    if obs in allowed_tokens:
+        return True
+    for suffix in _SELF_ENTITY_SUFFIXES:
+        if obs.endswith(suffix) and len(obs) > len(suffix):
+            if obs[:-len(suffix)] in allowed_tokens:
+                return True
     return False
 
 
@@ -1575,10 +1600,10 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
         verdict = parsed["verdict"]
         reason = parsed["reason"]
         evidence = parsed["evidence"]
-        # P1-5（QC-R4）：目标道具本身/结构化允许入画道具被模型误报为
-        # unspecified_prop_visible 时，以结构化允许清单为准，不产生硬拒或待复核。
+        # P0-3（R4.1）：仅当明确为单一允许实体本身（非多物件/非重复副本）被误报为
+        # unspecified_prop_visible 时才豁免；多物件/数量异常保留原裁决。
         if (field == "unspecified_prop_visible"
-                and _visible_object_is_allowed(evidence, allowed_prop_tokens)):
+                and _visible_object_is_allowed(evidence, allowed_prop_tokens, reason=reason)):
             continue
         if field == "support_surface_mismatch":
             contact = evidence.get("contact_visibility")
