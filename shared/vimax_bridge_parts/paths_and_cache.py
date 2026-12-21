@@ -267,7 +267,13 @@ async def _generate_missing_portraits(
                     )
                     qc_status = str(qc_outcome.get("status") or "")
                     if qc_status == "qc_rejected":
-                        _archive_rejected_portrait(base_new, identifier, "base", qc_outcome, attempt=_attempt)
+                        if not _archive_rejected_portrait(
+                                base_new, identifier, "base", qc_outcome, attempt=_attempt):
+                            _bridge_log(
+                                f"  [bank] {identifier} 基础全景图: 归档失败，保留候选 {base_new}，"
+                                "终止重试/登记"
+                            )
+                            break
                         continue
                     if qc_status == "qc_passed":
                         _install_portrait_with_qc(base_new, base_path, qc_outcome)
@@ -318,7 +324,13 @@ async def _generate_missing_portraits(
                         )
                         qc_status = str(qc_outcome.get("status") or "")
                         if qc_status == "qc_rejected":
-                            _archive_rejected_portrait(new_p, identifier, view, qc_outcome, attempt=_attempt)
+                            if not _archive_rejected_portrait(
+                                    new_p, identifier, view, qc_outcome, attempt=_attempt):
+                                _bridge_log(
+                                    f"  [bank] {identifier} {label}: 归档失败，保留候选 {new_p}，"
+                                    "终止重试/登记"
+                                )
+                                break
                             continue
                         if qc_status == "qc_passed":
                             _install_portrait_with_qc(new_p, target_p, qc_outcome)
@@ -418,8 +430,12 @@ def _archive_rejected_portrait(
     qc_outcome: dict,
     *,
     attempt: int = 1,
-) -> None:
-    """QC-R2：立绘被 QC 驳回时归档留痕并清理候选图及对应 sidecar，避免孤儿 sidecar 残留."""
+) -> bool:
+    """QC-R2：立绘被 QC 驳回时归档留痕，归档成功后才清理候选图及对应 sidecar.
+
+    QC-R4 (P1-3)：归档失败时严禁删除候选图/sidecar（保留证据，避免重试覆写或静默丢失）；
+    返回 False 让调用方停止该视图重试/登记。
+    """
     cand = Path(candidate_path)
     sidecar = cand.with_name(f"{cand.stem}_hallucination.json")
     try:
@@ -431,40 +447,40 @@ def _archive_rejected_portrait(
             qc_last=qc_outcome.get("result"),
             attempt=attempt,
         )
+        if archived is None:
+            raise RuntimeError("归档未产出有效归档路径")
         _bridge_log(f"  [bank] {identifier} {view} 驳回立绘已归档（attempt={attempt}）-> {archived}")
     except Exception as e:
-        _bridge_log(f"  [bank] {identifier} {view} 驳回立绘归档失败（attempt={attempt}）: {e}")
-    finally:
-        cand.unlink(missing_ok=True)
-        sidecar.unlink(missing_ok=True)
+        _bridge_log(
+            f"  [bank] {identifier} {view} 驳回立绘归档失败（attempt={attempt}），"
+            f"原位保留候选图与 sidecar、不删除、不重试: {e}"
+        )
+        return False
+    cand.unlink(missing_ok=True)
+    sidecar.unlink(missing_ok=True)
+    return True
 
 
 def _install_portrait_with_qc(candidate_path: Path, target_path: Path, outcome: dict) -> None:
-    """仅 qc_passed：安装正式肖像图并同步写入有效 sidecar."""
-    _install_portrait(candidate_path, target_path)
-    result = outcome.get("result")
+    """仅 qc_passed：复用资产安装事务替换正式肖像图并同步写入有效 sidecar.
+
+    任意一步失败（图片替换或 sidecar 写入）都会回滚正式肖像与旧 sidecar 并上抛，
+    调用方因此不会把失败视图写进角色库。
+    """
+    from step02a_frame_gen.asset_gen import _atomic_install_image_and_sidecar
     shot = outcome.get("shot") or {}
-    candidate_sidecar = Path(candidate_path).with_name(f"{Path(candidate_path).stem}_hallucination.json")
-    target_sidecar = Path(target_path).with_name(f"{Path(target_path).stem}_hallucination.json")
-    wrote = False
-    try:
-        if result is not None:
-            from shared.image_qc import build_qc_frame_meta, write_sidecar
-            meta = build_qc_frame_meta(shot, "first_frame", [shot.get("main_subject", "")], frame_path=target_path)
-            write_sidecar(target_path, result, frame_meta=meta, status="qc_passed")
-            wrote = True
-    except Exception:
-        wrote = False
-    if not wrote and candidate_sidecar.is_file():
-        try:
-            os.replace(candidate_sidecar, target_sidecar)
-        except Exception:
-            pass
-    if candidate_sidecar.is_file() and candidate_sidecar.exists():
-        try:
-            candidate_sidecar.unlink(missing_ok=True)
-        except Exception:
-            pass
+    characters: list[str] = []
+    if isinstance(shot, dict):
+        spec = shot.get("asset_qc_spec") if isinstance(shot.get("asset_qc_spec"), dict) else {}
+        target_char = str(
+            spec.get("target_character") or shot.get("main_subject") or ""
+        ).strip()
+        if target_char:
+            characters = [target_char]
+    _atomic_install_image_and_sidecar(
+        Path(candidate_path), Path(target_path), outcome, characters=characters,
+        preserve_old_in_backup=True,
+    )
 
 
 def _commit_produced(bank, identifier: str, char: dict, produced: dict, chapter_idx: int) -> None:
@@ -763,7 +779,12 @@ async def _try_qc_repair(image_adapter, shot: dict, frame_path: str, frame_kind:
     # P0-6：任何二修覆盖原图前都必须复检（含「不得保留红框」断言）；
     # 免检/跳过 QC 不算通过。旧实现先 replace 再复检，且把 error=skipped 当通过。
     if await _proxy_accept_doodle(edited, frame_path, shot, frame_kind, characters,
-                                       empty_scene, prompt=None, kf_index=kf_index):
+                                   empty_scene, prompt=None, kf_index=kf_index,
+                                   repair_prompt=plan["edit_prompt"],
+                                   repair_ref_path=str(
+                                       Path(frame_path).parent / f"{Path(frame_path).stem}_doodle.png"),
+                                   repair_model_id=_adapter_resolved_model_id(image_adapter),
+                                   repair_provider=_configured_image_provider_model()[0]):
         _bridge_log("  [REPAIR] 修复后复检通过")
         return True
     _cleanup_doodle_candidate(frame_path, tmp)
@@ -1260,7 +1281,10 @@ async def _doodle_refine_first_frame(
 
 async def _accept_doodle_refinement(refined, target, shot, frame_kind, characters,
                                     empty_scene, prompt=None, kf_index=None, *,
-                                    spatial_context=None, repair_refs=None):
+                                    spatial_context=None, repair_refs=None,
+                                    repair_prompt=None, repair_ref_path=None,
+                                    repair_model_id=None, repair_provider=None,
+                                    repair_operation_id=""):
     """二修候选的准入：QC 通过才覆盖原图，未知/跳过 QC 一律保留原图.
 
     P0-6：旧路径把带 8px 红框的候选直接 replace 覆盖已过 QC 的原图，既不复检
@@ -1269,6 +1293,10 @@ async def _accept_doodle_refinement(refined, target, shot, frame_kind, character
       2) ok=False 或 error=skipped（免检/未真正检过）→ 拒绝覆盖；
       3) 覆盖前备份原图与 sidecar，替换/写 sidecar 失败时回滚。
     prompt=None 时按 _maybe_qc_frame 的同一规则从 shot 的 *_desc_final 取。
+
+    QC-R4 (P1-2)：请求快照分别保留**原始生成来源**（prompt/effective_refs/
+    model/operation）与**本次实际修复请求**（红框标注图路径+sha256、实际编辑
+    prompt、模型身份），不再把原始生成参考误当作修复实际输入。
     """
     if not refined or not _proxy__validate_frame(refined):
         return False
@@ -1377,6 +1405,74 @@ async def _accept_doodle_refinement(refined, target, shot, frame_kind, character
                         preserved_ref_details.clear()
         from shared.image_qc_parts.contract_and_sidecar import _sha256_file
         pre_repair_sha = _sha256_file(target) if target.is_file() else ""
+        # P1-2：原始生成来源取自修复前的请求快照；本次修复实际请求单独记录。
+        old_req_data: dict = {}
+        if old_req:
+            try:
+                parsed_old = json.loads(old_req.decode("utf-8"))
+                if isinstance(parsed_old, dict):
+                    old_req_data = parsed_old
+            except Exception:
+                old_req_data = {}
+        old_eff_refs = old_req_data.get("effective_refs")
+        if not isinstance(old_eff_refs, list):
+            old_eff_refs = []
+        if not old_eff_refs and preserved_refs:
+            old_eff_refs = [
+                dict(item) if isinstance(item, dict) else {"path": str(item)}
+                for item in (preserved_ref_details or [])
+            ] or [{"path": rp} for rp in preserved_refs]
+        original_generation = {
+            "source": str(old_req_data.get("source") or "original_generation"),
+            "prompt": str(old_req_data.get("prompt") or ""),
+            "prompt_sha256": str(old_req_data.get("prompt_sha256") or ""),
+            "effective_refs": old_eff_refs,
+            "refs_digest": str(old_req_data.get("refs_digest") or ""),
+            "request_digest": str(old_req_data.get("request_digest") or ""),
+            "model_id": str(old_req_data.get("model_id") or ""),
+            "provider": str(old_req_data.get("provider") or ""),
+            "operation_id": str(old_req_data.get("operation_id") or ""),
+            "shot_id": old_req_data.get("shot_id"),
+            "frame_kind": str(old_req_data.get("frame_kind") or ""),
+            "kf_index": old_req_data.get("kf_index"),
+        }
+        annotated_path = str(repair_ref_path or "").strip()
+        if not annotated_path:
+            annotated_path = str(target.parent / f"{target.stem}_doodle.png")
+        annotated_file = Path(annotated_path)
+        annotated_sha = _sha256_file(annotated_file) if annotated_file.is_file() else ""
+        repair_prompt_text = str(repair_prompt or "").strip()
+        repair_prompt_sha = hashlib.sha256(
+            repair_prompt_text.encode("utf-8")).hexdigest() if repair_prompt_text else ""
+        resolved_provider = str(repair_provider or "").strip()
+        resolved_model = str(repair_model_id or "").strip()
+        if not resolved_provider or not resolved_model:
+            cfg_provider, cfg_model = _configured_image_provider_model()
+            resolved_provider = resolved_provider or cfg_provider
+            resolved_model = resolved_model or cfg_model
+        repair_effective_refs = (
+            [{
+                "path": annotated_path,
+                "sha256": annotated_sha or None,
+                "kind": "annotated_doodle",
+                "entity": "",
+            }] if annotated_path else []
+        )
+        repair_request = {
+            "source": "local_doodle_refine",
+            "mode": "local_doodle_refine",
+            "prompt": repair_prompt_text,
+            "prompt_sha256": repair_prompt_sha,
+            "effective_refs": repair_effective_refs,
+            "reference_path": annotated_path,
+            "reference_sha256": annotated_sha,
+            "model_id": resolved_model,
+            "provider": resolved_provider,
+            "operation_id": str(repair_operation_id or ""),
+            "base_image_path": str(target),
+            "base_image_sha256": pre_repair_sha,
+            "qc_prompt": prompt + "；不得保留红框、标注线或编辑标记",
+        }
         shutil.copy2(target, backup)
         try:
             candidate.replace(target)
@@ -1388,10 +1484,20 @@ async def _accept_doodle_refinement(refined, target, shot, frame_kind, character
                 refs=preserved_refs,
                 ref_details=preserved_ref_details or None,
                 kf_index=kf_index,
-                model_id=_adapter_resolved_model_id(None),
+                model_id=resolved_model,
+                provider=resolved_provider,
+                operation_id=str(repair_operation_id or ""),
                 extra={
                     "repair_mode": "local_doodle_refine",
                     "repair_base_sha256": pre_repair_sha,
+                    "repair_prompt": repair_prompt_text,
+                    "repair_prompt_sha256": repair_prompt_sha,
+                    "repair_reference_path": annotated_path,
+                    "repair_reference_sha256": annotated_sha,
+                    "repair_model_id": resolved_model,
+                    "repair_provider": resolved_provider,
+                    "original_generation": original_generation,
+                    "repair_request": repair_request,
                 },
             )
             frame_meta = build_qc_frame_meta(

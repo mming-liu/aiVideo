@@ -1493,7 +1493,7 @@ def _validate_step02a_qc_binding(
         )
         _continuity_problems = continuity_admission_problems(
             continuity, script=script, only_indices=output_indices,
-            signed_full=_signed_full)
+            signed_full=_signed_full, required_pair_ids=set())
         if _continuity_problems:
             raise QualityGateError(
                 "step02a visual_continuity blocking: "
@@ -1518,6 +1518,7 @@ def _validate_step02a_qc_binding(
 
     from shared.image_qc import build_qc_frame_meta, qc_state
 
+    needed_frames_by_shot: dict[str, set[str]] = {}
     units_by_id: dict[str, dict] = {}
     characters: list = []
     from shared.frame_world_projection import build_step02a_spatial_context as _bsc
@@ -1553,6 +1554,7 @@ def _validate_step02a_qc_binding(
         )) & {"ff", "lf"}
         needed_frames = [fk for fk in ("ff", "lf")
                          if fk in (_declared | _policy_need | _selected_roles)]
+        needed_frames_by_shot[str(shot_id)] = set(needed_frames)
         from shared.image_qc_parts.qc_policy import publish_admits_status
         shot_obj = units_by_id.get(str(shot_id))
         for fk in needed_frames:
@@ -1633,6 +1635,19 @@ def _validate_step02a_qc_binding(
                             f"step02a shot {shot_id} {kname} on-disk QC {disk_qc.get('status')} "
                             f"({disk_qc.get('reason')})"
                         )
+    # P0-3（QC-R4）：按实际媒体策略/镜头范围/分镜合同重算必检帧对，核验遗漏、
+    # 重复、帧身份与证据绑定；缺失或空 visual_continuity 不再放行。
+    if isinstance(script, dict):
+        from step02a_frame_gen.continuity_acceptance import continuity_binding_problems
+        _binding_problems = continuity_binding_problems(
+            report, script=script, output_indices=output_indices,
+            required_frames_by_shot=needed_frames_by_shot,
+        )
+        if _binding_problems:
+            raise QualityGateError(
+                "step02a visual_continuity binding failed: "
+                + "; ".join(_binding_problems[:5])
+            )
 
 
 _IDENTITY_REFRESH_ALLOWED = {"book_name", "chapter_index", "script_revision"}

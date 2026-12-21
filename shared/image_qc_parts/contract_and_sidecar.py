@@ -573,6 +573,26 @@ def frame_qc_contract_digest(
         "base_desc": base_desc,
         "entities": entities_sig,
     }
+    # P1-4（QC-R4）：图片类型与资产规格必须绑定进契约指纹。此前不同
+    # image_profile / asset_qc_spec（白底道具/空镜/风格锚点/立绘）会算出
+    # 相同的 contract_digest，换类型或换资产目标时旧 sidecar 仍可被复用。
+    asset_qc_spec = shot.get("asset_qc_spec") if isinstance(
+        shot.get("asset_qc_spec"), dict) else None
+    try:
+        from shared.image_qc_parts.image_profiles import normalize_image_profile
+        raw_profile = (
+            str(asset_qc_spec.get("mode") or "")
+            if asset_qc_spec and asset_qc_spec.get("mode")
+            else str(shot.get("image_profile") or "")
+        )
+        payload["image_profile"] = normalize_image_profile(raw_profile)
+    except Exception:
+        payload["image_profile"] = "story_frame"
+    if asset_qc_spec:
+        payload["asset_qc_spec"] = asset_qc_spec
+    for extra_key in ("asset_spec", "ref_spec_meta", "asset_physical_spec"):
+        if shot.get(extra_key) not in (None, "", {}, []):
+            payload[extra_key] = shot.get(extra_key)
     # S05：空间事实与尺寸锚点纳入指纹。仅在存在空间字段/空间上下文时加入，
     # 旧格式镜头的指纹保持不变（不会因引入本功能全部失效）。
     from shared.spatial_contract import frame_spatial_facts

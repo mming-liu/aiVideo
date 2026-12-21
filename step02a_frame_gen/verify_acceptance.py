@@ -169,8 +169,22 @@ def merge_acceptances(payloads: dict[int, dict], policies: dict[int, str],
     except Exception as exc:                                 # noqa: BLE001
         merged["cut_continuity_warnings"] = []
         merged["cut_continuity_error"] = str(exc)[:300]
-    both_endpoints = {idx for idx in payloads
-                      if {"ff", "lf"} <= set(requirements[str(idx)].get("frames") or [])}
+    both_endpoints = set()
+    from shared.video_media_plan import selected_frame_roles_for_admission
+    for idx, payload in payloads.items():
+        req_frames = set(requirements[str(idx)].get("frames") or [])
+        if {"ff", "lf"} <= req_frames:
+            both_endpoints.add(idx)
+            continue
+        pol = str((policies or {}).get(idx) or "").strip().lower()
+        if pol == "reference":
+            out = (payload.get("outputs") or {}).get(str(idx)) or {}
+            roles = set(selected_frame_roles_for_admission(
+                pol, has_ff=bool(out.get("ff")), has_lf=bool(out.get("lf")),
+                has_keyframes=bool(out.get("keyframes")),
+            ))
+            if {"ff", "lf"} <= roles:
+                both_endpoints.add(idx)
     if work_dir is not None and both_endpoints:
         from step02a_frame_gen.continuity_acceptance import apply_continuity_gate
 

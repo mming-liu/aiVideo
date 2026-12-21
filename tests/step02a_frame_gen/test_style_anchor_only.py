@@ -65,10 +65,25 @@ def test_plan_only_reports_one_post_and_touches_nothing(style_root, tmp_path, mo
 def test_success_backs_up_old_bank_and_locks_empty_scene(style_root, tmp_path, monkeypatch):
     monkeypatch.setattr(va, "ImageGeneratorAiVideoAdapter", _StubAdapter)
 
-    async def _qc_clean(*_a, **_k):
-        return False
+    async def _qc_clean(asset_path, ident, desc, **kw):
+        from pathlib import Path
 
-    monkeypatch.setattr(ag, "_qc_asset_image", _qc_clean)
+        from shared.image_qc import QcResult, build_qc_frame_meta, write_sidecar
+
+        shot = ag._build_asset_qc_shot(
+            ident, desc[:120], empty_scene=True, asset_kind="style_anchor",
+            video_style=kw.get("video_style", ""),
+        )
+        result = QcResult(has_hallucination=False, issues=[], ok=True)
+        write_sidecar(
+            Path(asset_path), result,
+            frame_meta=build_qc_frame_meta(
+                shot, "first_frame", [], frame_path=Path(asset_path)),
+            status="qc_passed",
+        )
+        return {"status": "qc_passed", "critical": False, "result": result, "shot": shot}
+
+    monkeypatch.setattr(ag, "_qc_asset_image_outcome", _qc_clean)
     rep = asyncio.run(ag.gen_style_anchor_only("无人物的江南水乡空镜"))
 
     assert len(_StubAdapter.calls) == 1                   # 只发 1 次生图请求
@@ -91,9 +106,9 @@ def test_qc_critical_rejects_and_keeps_original_bank(style_root, tmp_path, monke
     monkeypatch.setattr(va, "ImageGeneratorAiVideoAdapter", _StubAdapter)
 
     async def _qc_person(*_a, **_k):
-        return True
+        return {"status": "qc_rejected", "critical": True, "result": None, "shot": {}}
 
-    monkeypatch.setattr(ag, "_qc_asset_image", _qc_person)
+    monkeypatch.setattr(ag, "_qc_asset_image_outcome", _qc_person)
     before = (style_root / "style_bank.json").read_bytes()
     anchor_before = (style_root / "style_anchor.png").read_bytes()
     with pytest.raises(RuntimeError, match="空镜质检未通过"):

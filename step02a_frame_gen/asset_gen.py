@@ -262,8 +262,16 @@ def _prop_ref_spec_meta(ident: str, entry: dict | None, image_path: Path | None)
         return None
 
 
-def _atomic_install_image_and_sidecar(candidate_path: Path, target_path: Path, outcome: dict) -> None:
-    """QC-R3 (P1-5)：正式图与 sidecar 事务性安装，任意一步失败即回滚原图与原 sidecar."""
+def _atomic_install_image_and_sidecar(candidate_path: Path, target_path: Path, outcome: dict, *,
+                                      characters: list | None = None,
+                                      frame_kind: str = "first_frame",
+                                      preserve_old_in_backup: bool = False) -> None:
+    """QC-R3 (P1-5)：正式图与 sidecar 事务性安装，任意一步失败即回滚原图与原 sidecar.
+
+    QC-R4 (P1-3)：立绘/道具/场景资产共用同一事务；调用方可传 characters/frame_kind
+    以保持安装后的 frame meta 与候选 QC 时使用的帧契约一致。立绘可要求把旧图
+    留档到区 B 备份目录（保留历史「旧图不删除」语义）。
+    """
     from uuid import uuid4
 
     candidate_path = Path(candidate_path)
@@ -280,20 +288,41 @@ def _atomic_install_image_and_sidecar(candidate_path: Path, target_path: Path, o
         backup_img = target_path.with_name(f".{target_path.name}.{uuid4().hex}.bak")
         shutil.copy2(target_path, backup_img)
     old_sidecar = target_sidecar.read_bytes() if target_sidecar.is_file() else None
+    archived_old: Path | None = None
 
     rollback_failed = False
     try:
         if not same_file:
+            if had_target and preserve_old_in_backup:
+                from shared.paths import backup_dir
+                legacy = backup_dir("legacy_portrait")
+                legacy.mkdir(parents=True, exist_ok=True)
+                ts = datetime.now().strftime("%Y%m%dT%H%M%S_%f")
+                archived_old = legacy / (
+                    "%s__%s.%s%s" % (
+                        target_path.parent.name, target_path.stem,
+                        ts, target_path.suffix,
+                    )
+                )
+                shutil.copy2(target_path, archived_old)
             os.replace(candidate_path, target_path)
         if result is not None:
             from shared.image_qc import build_qc_frame_meta, write_sidecar
-            meta = build_qc_frame_meta(shot, "first_frame", [], frame_path=target_path)
+            meta = build_qc_frame_meta(
+                shot, frame_kind, list(characters or ()),
+                frame_path=target_path, kf_index=outcome.get("kf_index"),
+            )
             write_sidecar(target_path, result, frame_meta=meta, status="qc_passed")
         elif candidate_sidecar.is_file() and candidate_sidecar.resolve() != target_sidecar.resolve():
             os.replace(candidate_sidecar, target_sidecar)
         elif not same_file:
             target_sidecar.unlink(missing_ok=True)
     except Exception:
+        if archived_old is not None:
+            try:
+                archived_old.unlink(missing_ok=True)
+            except OSError:
+                pass
         if not same_file:
             if backup_img is not None and backup_img.is_file():
                 try:

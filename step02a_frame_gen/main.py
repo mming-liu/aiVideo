@@ -187,7 +187,10 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
         # 不能把当前要修的这一帧选成本组母帧，必须用本组更早的合格帧。
         _all_units = ([hook] if isinstance(hook, dict) else []) + [
             s for s in (script.get("shots") or []) if isinstance(s, dict)]
-        _anchor_plan = register_existing_anchors(_all_units)
+        _anchor_plan = register_existing_anchors(
+            _all_units, work_dir=work_dir, characters=characters,
+            spatial_context=spatial_context,
+        )
         # P1-4：已有干净母帧同步登记实体级尺度锚（按实体+规格版本隔离）。
         _units_by_index: dict[int, dict] = {}
         for _i, _u in enumerate(_all_units, 1):
@@ -208,7 +211,7 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
                 _register_entity_anchors_for_anchor(
                     _unit, str(_rec.get("anchor_path") or ""),
                     str(_rec.get("frame_kind") or "first_frame"),
-                    spatial_context)
+                    spatial_context, characters=characters)
         _summary = anchor_summary()
         logger.info(
             f"[ANCHOR] scale_anchor 组数={_summary.get('group_count', 0)} "
@@ -257,13 +260,15 @@ async def gen_all_frames(script_path: Path, work_dir: Path, force: bool = False,
             if _warmup_specs and idx_ok in {spec[0] for spec in _warmup_specs}:
                 try:
                     _register = register_generated_anchor(
-                        shot, frame_kind="first_frame", spatial_context=spatial_context,
+                        shot, work_dir=work_dir, frame_kind="first_frame",
+                        spatial_context=spatial_context, characters=characters,
                     )
                     if _register:
                         logger.info(f"[ANCHOR] shot{idx_ok} 首帧登记为本组比例母帧")
                         _anchor_path = str(work_dir / "shots" / str(idx_ok) / "first_frame.png")
                         _register_entity_anchors_for_anchor(
-                            shot, _anchor_path, "first_frame", spatial_context)
+                            shot, _anchor_path, "first_frame", spatial_context,
+                            characters=characters)
                 except Exception as _reg_exc:              # noqa: BLE001
                     logger.warn(f"[ANCHOR] shot{idx_ok} 母帧登记失败: {_reg_exc}")
 
@@ -359,6 +364,7 @@ def _register_entity_anchors_for_anchor(
     spatial_context: dict | None,
     *,
     role: str = "scale",
+    characters: list | None = None,
 ) -> list[str]:
     """P1-4：把干净合格母帧按实体+规格版本登记为实体级尺度锚（失败降级为空）."""
     try:
@@ -401,6 +407,7 @@ def _register_entity_anchors_for_anchor(
                 scene=ctx["scene"], time_of_day=ctx["time_of_day"],
                 shot_index=ctx["shot_index"], frame_kind=frame_kind,
                 role=role,
+                shot=unit, characters=characters, spatial_context=spatial_context,
             ) and str(ident["entity_id"]) not in registered:
                 registered.append(str(ident["entity_id"]))
         except Exception:
@@ -1640,9 +1647,64 @@ def main(ctx=None):
         from step02a_frame_gen.image_prompt_quality import write_image_product_quality
         with open(script_path, "r", encoding="utf-8") as _sf_final:
             _script_final = json.load(_sf_final)
-        from shared.video_media_plan import active_media_policy, default_frame_selection
+        from shared.video_media_plan import (
+            active_media_policy, default_frame_selection, required_frames,
+        )
         _policy = active_media_policy()
         _effective_frames = frames if frames is not None else default_frame_selection(_policy)
+        # P0-1（QC-R4）：正常生成流程在最终产品验收前接入连续性证据生产者。
+        # 仅处理本次范围内应检查且缺失/过期的帧对；--plan-only/--verify-only
+        # 已在上面提前返回，保持零模型调用；已有有效证据重复运行零新增调用。
+        _need_frames = set(required_frames(_policy))
+        if frames is not None:
+            _requested_kinds = {
+                ("kf" if str(f).startswith("kf") else str(f)) for f in _effective_frames
+            }
+            _need_frames = {k for k in _need_frames if k in _requested_kinds}
+        _need_continuity_pairs = {"ff", "lf"} <= _need_frames
+        _continuity_indices = only_indices
+        if not _need_continuity_pairs and _policy == "reference":
+            # reference 无关键帧时回退首/尾帧作为实际消费素材，同样只对范围内这类镜头补证据。
+            _pair_shots: set[int] = set()
+            for _u in (_script_final.get("shots") or []):
+                if not isinstance(_u, dict):
+                    continue
+                try:
+                    _idx = int(_u.get("index", 0))
+                except (TypeError, ValueError):
+                    continue
+                if only_indices is not None and _idx not in only_indices:
+                    continue
+                _has_kf = any(
+                    isinstance(k, dict) and str(k.get("desc") or "").strip()
+                    for k in (_u.get("keyframes") or [])
+                )
+                if not _has_kf:
+                    _pair_shots.add(_idx)
+            if _pair_shots:
+                _need_continuity_pairs = True
+                _continuity_indices = _pair_shots
+        if _need_continuity_pairs:
+            try:
+                from step02a_frame_gen.continuity_acceptance import (
+                    produce_continuity_evidence,
+                )
+                _continuity_prod = asyncio.run(produce_continuity_evidence(
+                    _script_final, work_dir, only_indices=_continuity_indices,
+                ))
+                logger.info(
+                    "[CONTINUITY] produced=%s skipped_valid=%s skipped_disabled=%s failed=%s"
+                    % (
+                        _continuity_prod.get("produced") or [],
+                        _continuity_prod.get("skipped_valid") or [],
+                        _continuity_prod.get("skipped_disabled") or [],
+                        _continuity_prod.get("failed") or [],
+                    )
+                )
+            except Exception as _cont_exc:                      # noqa: BLE001
+                logger.warn(
+                    f"[CONTINUITY] 自动连续性证据生产失败（验收门禁仍会按缺失证据阻断）: {_cont_exc}"
+                )
         _pq = write_image_product_quality(
             _script_final, work_dir, only_indices=only_indices,
             require_keyframes=any(f.startswith("kf") for f in _effective_frames),

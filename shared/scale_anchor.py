@@ -288,13 +288,93 @@ def save_registry(registry: dict, work_dir: str | Path | None = None) -> Path | 
         return None
 
 
-def _qc_passed(frame_path: Path) -> bool:
-    """该帧是否已通过 QC（qc_state.status == qc_passed；读不到一律 False）."""
+def _expected_frame_meta(shot: dict, frame_kind: str = "first_frame", *,
+                         characters: list | None = None,
+                         spatial_context: dict | None = None,
+                         kf_index: int | None = None,
+                         frame_path: Path | None = None) -> dict | None:
+    """Build the same QC frame contract metadata used by generation/acceptance consumers."""
+    if not isinstance(shot, dict):
+        return None
     try:
-        from shared.image_qc import qc_state
-        return str(qc_state(frame_path).get("status") or "") == "qc_passed"
+        from shared.image_qc import build_qc_frame_meta
+        return build_qc_frame_meta(
+            shot, frame_kind, list(characters or []), kf_index=kf_index,
+            frame_path=frame_path, spatial_context=spatial_context,
+        )
+    except Exception:
+        return None
+
+
+def _qc_passed(frame_path: Path, *, expected_frame: dict | None = None,
+               require_request_snapshot: bool = False) -> bool:
+    """该帧是否已通过 QC（与单帧验收同一套 QC 身份与帧契约校验）.
+
+    注册端与读取端都传 expected_frame（含 qc_rule_version / contract_digest /
+    shot_id / frame_kind）；单参调用时按 sidecar 自身绑定帧核验当前规则版本与
+    请求快照，旧协议/过期契约/换图均不得再通过。
+    """
+    try:
+        from shared.image_qc import current_qc_rule_version, qc_state, read_sidecar
+        frame = Path(frame_path)
+        current_version = str(current_qc_rule_version())
+        if expected_frame is None:
+            data = read_sidecar(frame)
+            if not isinstance(data, dict):
+                return False
+            bound = data.get("frame") if isinstance(data.get("frame"), dict) else {}
+            if not bound or not str(bound.get("qc_rule_version") or ""):
+                return False
+            if str(bound.get("qc_rule_version") or "") != current_version:
+                return False
+            if not str(bound.get("contract_digest") or ""):
+                return False
+            expected = dict(bound)
+            expected["qc_rule_version"] = current_version
+        else:
+            expected = dict(expected_frame)
+            exp_version = str(expected.get("qc_rule_version") or "")
+            if exp_version and exp_version != current_version:
+                return False
+            if not exp_version:
+                expected["qc_rule_version"] = current_version
+        state = qc_state(
+            frame, expected_frame=expected,
+            require_request_snapshot=bool(require_request_snapshot),
+        )
+        return str(state.get("status") or "") == "qc_passed"
+    except TypeError:
+        try:
+            from shared.image_qc import qc_state
+            return str(qc_state(frame_path).get("status") or "") == "qc_passed"
+        except Exception:
+            return False
     except Exception:
         return False
+
+
+def _call_qc_passed(frame_path: Path, *, expected_frame: dict | None = None,
+                    require_request_snapshot: bool = False) -> bool:
+    """Call ``_qc_passed`` with frame contract when the callable supports it.
+
+    测试常把 ``_qc_passed`` 桩化为单参函数；此时退回单参调用，生产实现则强制
+    校验预期帧契约。
+    """
+    import inspect
+    try:
+        sig = inspect.signature(_qc_passed)
+        params = sig.parameters
+        accepts = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) or (
+            "expected_frame" in params
+        )
+    except (TypeError, ValueError):
+        accepts = False
+    if expected_frame is not None and accepts:
+        return bool(_qc_passed(
+            frame_path, expected_frame=expected_frame,
+            require_request_snapshot=require_request_snapshot,
+        ))
+    return bool(_qc_passed(frame_path))
 
 
 def record_is_valid(record: dict, *, work_dir: str | Path | None = None,
@@ -302,7 +382,7 @@ def record_is_valid(record: dict, *, work_dir: str | Path | None = None,
     """注册记录在**当前磁盘状态**下是否仍可用；返回 (ok, 失效原因).
 
     读取端与注册端共用同一判据：路径可读、记录带资格元数据、当前文件摘要与注册
-    摘要一致（同路径换图不得沿用旧资格）、QC 仍通过（可选）。
+    摘要一致（同路径换图不得沿用旧资格）、QC 仍通过（同一套身份与帧契约校验）。
     """
     if not isinstance(record, dict):
         return False, ["bad_record"]
@@ -323,8 +403,12 @@ def record_is_valid(record: dict, *, work_dir: str | Path | None = None,
     current = _sha256(frame)
     if not recorded or not current or recorded != current:
         return False, reasons + ["digest_mismatch"]
-    if check_qc and not _qc_passed(frame):
-        return False, reasons + ["qc_not_passed"]
+    if check_qc:
+        expected = record.get("frame_contract")
+        if not isinstance(expected, dict) or not expected:
+            return False, reasons + ["qc_contract_unbound"]
+        if not _call_qc_passed(frame, expected_frame=expected):
+            return False, reasons + ["qc_not_passed"]
     return (not reasons), reasons
 
 
@@ -472,7 +556,7 @@ def describe_if_anchor(path: str | Path,
     for record in (registry.get("groups") or {}).values():
         if not isinstance(record, dict) or str(record.get("anchor_path") or "") != key:
             continue
-        ok, _ = record_is_valid(record, work_dir=work_dir, check_qc=False)
+        ok, _ = record_is_valid(record, work_dir=work_dir, check_qc=True)
         return ANCHOR_REF_LABEL if ok else ""
     for record in (registry.get("entity_anchors") or {}).values():
         if not isinstance(record, dict) or str(record.get("anchor_path") or "") != key:
@@ -484,7 +568,8 @@ def describe_if_anchor(path: str | Path,
         current = _sha256(frame)
         if not recorded or not current or recorded != current:
             return ""
-        if not _qc_passed(frame):
+        expected = record.get("frame_contract")
+        if not _call_qc_passed(frame, expected_frame=expected):
             return ""
         return ANCHOR_REF_LABEL
     return ""
@@ -505,7 +590,12 @@ def _candidate_frames(task: dict) -> list[tuple[str, Path]]:
 
 
 def _record_for(task: dict, frame_kind: str, path: Path,
-                reasons: list[str]) -> dict:
+                reasons: list[str], *, characters: list | None = None,
+                spatial_context: dict | None = None) -> dict:
+    meta = _expected_frame_meta(
+        task, frame_kind, characters=characters,
+        spatial_context=spatial_context, frame_path=path,
+    )
     return {
         "anchor_path": str(path),
         "shot": int(task.get("index", 0)),
@@ -515,11 +605,14 @@ def _record_for(task: dict, frame_kind: str, path: Path,
         "empty_scene": True,
         "width_visible": True,
         "eligibility_note": ",".join(reasons) or "clean_vehicle_only",
+        "frame_contract": meta or {},
         "registered_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
 
 
-def select_existing_anchor(group_tasks: list[dict]) -> dict | None:
+def select_existing_anchor(group_tasks: list[dict], *,
+                           characters: list | None = None,
+                           spatial_context: dict | None = None) -> dict | None:
     """从同组任务里选**合格且已有缓存、QC 通过**的干净载具基准帧（零生成）.
 
     选择顺序：最早镜头优先；同镜首帧优先。无合格帧返回 None。
@@ -529,24 +622,38 @@ def select_existing_anchor(group_tasks: list[dict]) -> dict | None:
             eligible, reasons = frame_eligibility(task, frame_kind)
             if not eligible:
                 continue
-            if not is_frame_usable(path) or not _qc_passed(path):
+            if not is_frame_usable(path):
                 continue
-            return _record_for(task, frame_kind, path, reasons)
+            meta = _expected_frame_meta(
+                task, frame_kind, characters=characters,
+                spatial_context=spatial_context, frame_path=path,
+            )
+            if not _call_qc_passed(path, expected_frame=meta):
+                continue
+            return _record_for(
+                task, frame_kind, path, reasons,
+                characters=characters, spatial_context=spatial_context,
+            )
     return None
 
 
 def register_existing_anchors(tasks: list[dict], *,
-                              work_dir: str | Path | None = None) -> dict:
-    """扫描任务列表，把每组**已有的**干净载具 QC 通过帧登记为 scale_anchor（零生成）.
+                              work_dir: str | Path | None = None,
+                              characters: list | None = None,
+                              spatial_context: dict | None = None) -> dict:
+    """扫描任务列表，把每组**已有的**干净 QC 通过帧登记为 scale_anchor（零生成）.
+
+    除传统载具分组外，同步对所有已登记空间实体（家具/建筑/大型独立道具等）
+    做自动发现与实体级尺度锚登记；组内无有效锚但存在合格候选镜时仍只预热
+    最早候选镜（不额外扩量生图）。
 
     Returns:
         ``{"groups": {key: record}, "registered": {key: reason},
         "warmup": [shot_idx], "rejected": {key: reason}}``
-        其中 `warmup` 只包含「组内存在合格候选任务但尚无缓存母帧」的组；
-        没有合格候选任务的组不预热、不生成（退回干净外观参考）。
     """
     registry = load_registry(work_dir)
     groups: dict = dict(registry.get("groups") or {})
+    entity_anchors: dict = dict(registry.get("entity_anchors") or {})
     grouped: dict[str, list[dict]] = {}
     for task in tasks:
         key = group_key_of(task)
@@ -566,7 +673,9 @@ def register_existing_anchors(tasks: list[dict], *,
             rejected[key] = ",".join(reasons)
             groups.pop(key, None)
             changed = True
-        record = select_existing_anchor(group_tasks)
+        record = select_existing_anchor(
+            group_tasks, characters=characters, spatial_context=spatial_context,
+        )
         if record is not None:
             groups[key] = record
             registered[key] = "existing_clean_vehicle_frame"
@@ -583,10 +692,103 @@ def register_existing_anchors(tasks: list[dict], *,
                 continue
         else:
             rejected[key] = "no_clean_vehicle_candidate"
+
+    # P1-1（QC-R4）：全类别实体尺度锚自动发现/登记/预热，不再限于载具分组。
+    base_wd = Path(work_dir) if work_dir is not None else _work_dir()
+    entity_warmup: list[int] = []
+    if isinstance(spatial_context, dict) and base_wd is not None:
+        ordered_tasks = sorted(
+            [t for t in tasks if isinstance(t, dict)],
+            key=lambda t: int(t.get("index", 0) or 0),
+        )
+        for task in ordered_tasks:
+            try:
+                shot_idx = int(task.get("index"))
+            except (TypeError, ValueError):
+                continue
+            ctx = anchor_scene_context(task)
+            for frame_kind in ANCHOR_FRAME_PREFERENCE:
+                entities = scale_entities_of(task, spatial_context, frame_kind)
+                if not entities:
+                    continue
+                allowed_names = {e["scene_object"] for e in entities} | {
+                    e["entity_id"] for e in entities
+                }
+                eligible, _reasons = frame_eligibility(
+                    task, frame_kind, allowed_entity_names=allowed_names,
+                )
+                if not eligible:
+                    continue
+                frame_path = (
+                    base_wd / "shots" / str(shot_idx)
+                    / _FRAME_FILES.get(frame_kind, "first_frame.png")
+                )
+                missing_entities: list[tuple[str, dict]] = []
+                for ent in entities:
+                    key = entity_group_key(
+                        ent["entity_id"], ent["spec_version"],
+                        category=ent.get("category") or "",
+                        scene=ctx["scene"], time_of_day=ctx["time_of_day"],
+                        role="scale",
+                    )
+                    if not key:
+                        continue
+                    existing = resolve_entity_scale_anchor(
+                        ent["entity_id"], ent["spec_version"],
+                        category=ent.get("category") or "",
+                        scene=ctx["scene"], time_of_day=ctx["time_of_day"],
+                        current_shot_index=-999999, role="scale",
+                        work_dir=work_dir,
+                    )
+                    if existing:
+                        continue
+                    if key in entity_anchors:
+                        entity_anchors.pop(key, None)
+                        changed = True
+                    missing_entities.append((key, ent))
+                if not missing_entities:
+                    continue
+                meta = _expected_frame_meta(
+                    task, frame_kind, characters=characters,
+                    spatial_context=spatial_context, frame_path=frame_path,
+                )
+                if is_frame_usable(frame_path) and _call_qc_passed(
+                        frame_path, expected_frame=meta):
+                    for key, ent in missing_entities:
+                        ok = register_entity_scale_anchor(
+                            ent["entity_id"], ent["spec_version"], frame_path,
+                            category=ent.get("category") or "",
+                            scene=ctx["scene"], time_of_day=ctx["time_of_day"],
+                            shot_index=shot_idx, frame_kind=frame_kind,
+                            role="scale", work_dir=work_dir,
+                            shot=task, characters=characters,
+                            spatial_context=spatial_context,
+                        )
+                        if ok:
+                            registered[key] = "existing_clean_entity_frame"
+                            entity_anchors[key] = {
+                                "anchor_path": str(frame_path),
+                                "entity_id": str(ent["entity_id"]).strip(),
+                                "spec_version": str(ent["spec_version"]).strip(),
+                                "category": str(ent.get("category") or "").strip(),
+                                "scene": str(ctx["scene"]).strip(),
+                                "time_of_day": str(ctx["time_of_day"]).strip(),
+                                "role": "scale",
+                                "shot": int(shot_idx),
+                                "frame_kind": str(frame_kind),
+                                "sha256": _sha256(frame_path),
+                                "eligible": True,
+                                "frame_contract": meta or {},
+                                "registered_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+                            }
+                            changed = True
+                else:
+                    entity_warmup.append(shot_idx)
     if changed:
-        save_registry({"groups": groups, "entity_anchors": registry.get("entity_anchors") or {}}, work_dir)
+        save_registry({"groups": groups, "entity_anchors": entity_anchors}, work_dir)
     return {"groups": groups, "registered": registered,
-            "warmup": sorted(set(warmup)), "rejected": rejected}
+            "warmup": sorted(set(warmup) | set(entity_warmup)),
+            "rejected": rejected}
 
 
 def scale_entities_of(
@@ -637,8 +839,9 @@ def register_generated_entity_anchors(
     spatial_context: dict | None = None,
     work_dir: str | Path | None = None,
     frame_kind: str = "first_frame",
+    characters: list | None = None,
 ) -> list[str]:
-    """QC-R3：干净合格帧落盘并过 QC 后，为帧内全部已登记全类别实体注册实体尺度锚."""
+    """QC-R3/R4：干净合格帧落盘并过 QC 后，为帧内全部已登记全类别实体注册实体尺度锚."""
     entities = scale_entities_of(shot, spatial_context, frame_kind)
     if not entities:
         return []
@@ -654,7 +857,13 @@ def register_generated_entity_anchors(
     except (TypeError, ValueError):
         return []
     path = base_wd / "shots" / str(shot_idx) / _FRAME_FILES.get(frame_kind, "first_frame.png")
-    if not is_frame_usable(path) or not _qc_passed(path):
+    if not is_frame_usable(path):
+        return []
+    meta = _expected_frame_meta(
+        shot, frame_kind, characters=characters,
+        spatial_context=spatial_context, frame_path=path,
+    )
+    if not _call_qc_passed(path, expected_frame=meta):
         return []
     ctx = anchor_scene_context(shot)
     registered: list[str] = []
@@ -674,6 +883,7 @@ def register_generated_entity_anchors(
             scene=ctx["scene"], time_of_day=ctx["time_of_day"],
             shot_index=shot_idx, frame_kind=frame_kind,
             role="scale", work_dir=work_dir,
+            shot=shot, characters=characters, spatial_context=spatial_context,
         ):
             registered.append(ent["entity_id"])
     return registered
@@ -681,10 +891,12 @@ def register_generated_entity_anchors(
 
 def register_generated_anchor(shot: dict, *, work_dir: str | Path | None = None,
                               frame_kind: str = "first_frame",
-                              spatial_context: dict | None = None) -> bool:
+                              spatial_context: dict | None = None,
+                              characters: list | None = None) -> bool:
     """母帧刚生成/落盘后登记（同步支持全类别实体锚与传统载具组级锚）."""
     entity_hits = register_generated_entity_anchors(
         shot, spatial_context=spatial_context, work_dir=work_dir, frame_kind=frame_kind,
+        characters=characters,
     )
     key = group_key_of(shot)
     if not key:
@@ -705,9 +917,18 @@ def register_generated_anchor(shot: dict, *, work_dir: str | Path | None = None,
     except (TypeError, ValueError):
         return bool(entity_hits)
     path = shot_dir / _FRAME_FILES.get(frame_kind, "first_frame.png")
-    if not is_frame_usable(path) or not _qc_passed(path):
+    if not is_frame_usable(path):
         return bool(entity_hits)
-    groups[key] = _record_for(shot, frame_kind, path, reasons)
+    meta = _expected_frame_meta(
+        shot, frame_kind, characters=characters,
+        spatial_context=spatial_context, frame_path=path,
+    )
+    if not _call_qc_passed(path, expected_frame=meta):
+        return bool(entity_hits)
+    groups[key] = _record_for(
+        shot, frame_kind, path, reasons,
+        characters=characters, spatial_context=spatial_context,
+    )
     save_registry({"groups": groups, "entity_anchors": registry.get("entity_anchors") or {}}, work_dir)
     return True
 
@@ -759,8 +980,16 @@ def register_entity_scale_anchor(
     role: str = "scale",
     work_dir: str | Path | None = None,
     check_qc: bool = True,
+    shot: dict | None = None,
+    characters: list | None = None,
+    spatial_context: dict | None = None,
+    expected_frame: dict | None = None,
 ) -> bool:
-    """为任意通用道具注册按实体身份与 spec_version 隔离的比例/外观/连续性母帧."""
+    """为任意通用实体注册按实体身份与 spec_version 隔离的比例/外观/连续性母帧.
+
+    QC-R4 (P0-4)：注册端校验与单帧验收同一套 QC 身份与帧契约，记录
+    ``frame_contract`` 供读取端复核；旧协议/契约过期/换图不得登记。
+    """
     key = entity_group_key(
         entity_id,
         spec_version,
@@ -774,8 +1003,25 @@ def register_entity_scale_anchor(
     frame = Path(anchor_path)
     if not is_frame_usable(frame):
         return False
-    if check_qc and not _qc_passed(frame):
+    expected = expected_frame if isinstance(expected_frame, dict) else None
+    if expected is None and isinstance(shot, dict):
+        expected = _expected_frame_meta(
+            shot, frame_kind, characters=characters,
+            spatial_context=spatial_context, frame_path=frame,
+        )
+    if check_qc and not _call_qc_passed(frame, expected_frame=expected):
         return False
+    if expected is None:
+        try:
+            from shared.image_qc import current_qc_rule_version, read_sidecar
+            data = read_sidecar(frame)
+            bound = (data.get("frame") if isinstance(data, dict)
+                     and isinstance(data.get("frame"), dict) else None)
+            if bound:
+                expected = dict(bound)
+                expected["qc_rule_version"] = str(current_qc_rule_version())
+        except Exception:
+            expected = None
     digest = _sha256(frame)
     if not digest:
         return False
@@ -794,6 +1040,7 @@ def register_entity_scale_anchor(
         "frame_kind": str(frame_kind or "first_frame"),
         "sha256": digest,
         "eligible": True,
+        "frame_contract": expected or {},
         "registered_at": time.strftime("%Y-%m-%d %H:%M:%S"),
     }
     save_registry(
@@ -815,7 +1062,7 @@ def resolve_entity_scale_anchor(
     work_dir: str | Path | None = None,
     check_qc: bool = True,
 ) -> str:
-    """解析通用道具的隔离母帧；实体/规格版本/文件哈希不符或母帧自引用时返回空串."""
+    """解析通用道具的隔离母帧；实体/规格版本/文件哈希/QC 帧契约不符或自引用时返回空串."""
     key = entity_group_key(
         entity_id,
         spec_version,
@@ -849,8 +1096,12 @@ def resolve_entity_scale_anchor(
     current = _sha256(frame)
     if not recorded or not current or recorded != current:
         return ""
-    if check_qc and not _qc_passed(frame):
-        return ""
+    if check_qc:
+        expected = rec.get("frame_contract")
+        if not isinstance(expected, dict) or not expected:
+            return ""
+        if not _call_qc_passed(frame, expected_frame=expected):
+            return ""
     return str(frame)
 
 

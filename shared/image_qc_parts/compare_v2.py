@@ -1167,6 +1167,50 @@ def _evidence_sufficient(parsed: dict, required_keys: tuple[str, ...]) -> bool:
     return confidence is not None and confidence >= _min_evidence_confidence()
 
 
+def _normalize_prop_token(value) -> str:
+    """规范化道具名（去空白/标点/引号、小写），用于结构化允许清单比对."""
+    text = str(value or "").strip().lower()
+    return re.sub(r"[\s，。；、,.;:：'\"“”‘’（）()\[\]{}【】]+", "", text)
+
+
+def _allowed_prop_tokens(ctx: dict, asset_qc_spec: dict | None) -> set[str]:
+    """收集本帧结构化允许入画道具（含目标道具与别名）的规范化 token."""
+    names: list = list(ctx.get("allowed_props") or [])
+    spec = asset_qc_spec if isinstance(asset_qc_spec, dict) else {}
+    target_prop = str(spec.get("target_prop") or "").strip()
+    if target_prop:
+        names.append(target_prop)
+    for alias in (spec.get("allowed_props") or ()):
+        names.append(alias)
+    tokens: set[str] = set()
+    for name in names:
+        tok = _normalize_prop_token(name)
+        if tok:
+            tokens.add(tok)
+    return tokens
+
+
+def _visible_object_is_allowed(evidence: dict, allowed_tokens: set[str]) -> bool:
+    """模型把允许入画道具（尤其白底目标道具本身）误报为额外道具时识别出来."""
+    if not allowed_tokens or not isinstance(evidence, dict):
+        return False
+    observed = (
+        evidence.get("visible_object")
+        or evidence.get("object")
+        or evidence.get("name")
+        or ""
+    )
+    obs = _normalize_prop_token(observed)
+    if not obs:
+        return False
+    for tok in allowed_tokens:
+        if obs == tok:
+            return True
+        if len(tok) >= 2 and len(obs) >= 2 and (tok in obs or obs in tok):
+            return True
+    return False
+
+
 _REVERSE_CLIP_KEYWORDS = (
     "悬空", "漂浮", "踩水面", "踩在水面", "踏在水面",
     "踩错", "踩在错误", "落到承载面之外", "穿帮",
@@ -1473,6 +1517,7 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
         asset_qc_spec
         and str(asset_qc_spec.get("mode") or "").strip().lower() == "prop_asset"
     )
+    allowed_prop_tokens = _allowed_prop_tokens(ctx, asset_qc_spec)
     review_entries: list[dict] = []
     review_reasons: list[str] = []
 
@@ -1530,6 +1575,11 @@ def parse_compare_v2_verdict(raw: str, *, expected_count: int | None = None,
         verdict = parsed["verdict"]
         reason = parsed["reason"]
         evidence = parsed["evidence"]
+        # P1-5（QC-R4）：目标道具本身/结构化允许入画道具被模型误报为
+        # unspecified_prop_visible 时，以结构化允许清单为准，不产生硬拒或待复核。
+        if (field == "unspecified_prop_visible"
+                and _visible_object_is_allowed(evidence, allowed_prop_tokens)):
+            continue
         if field == "support_surface_mismatch":
             contact = evidence.get("contact_visibility")
             if lower_body_crop_allowed and _legal_lower_body_crop(reason, evidence):
@@ -1897,7 +1947,9 @@ def _select_compare_panels(
 
     # 1. 收集所有候选：clean_scale、upstream prev_frame、以及请求快照全部 effective_refs
     clean_scale_path: Path | None = None
-    if (ctx.get("vehicle") or {}).get("applicable"):
+    # P1-1（QC-R4）：不再由 vehicle.applicable 独占触发——家具/建筑/大型独立道具
+    # 等任意已绑定空间实体尺度目标都应主动寻找并纳入经校验的 CLEAN_SCALE 参考格。
+    if need_scale:
         try:
             from shared.scale_anchor import anchor_ref_for_frame
 

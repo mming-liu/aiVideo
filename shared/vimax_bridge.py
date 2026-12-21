@@ -3768,8 +3768,14 @@ async def _gen_first_frame_async(
                     doodle_cfg["bbox_ratio"], doodle_cfg["refined_prompt"],
                     str(doodle_tmp), idx,
                 )
-                if await _accept_doodle_refinement(refined, ff_path, shot, "first_frame",
-                                                  characters, empty_scene, ff_desc_full, spatial_context=spatial_context):
+                if await _accept_doodle_refinement(
+                    refined, ff_path, shot, "first_frame", characters, empty_scene,
+                    ff_desc_full, spatial_context=spatial_context,
+                    repair_prompt=doodle_cfg["refined_prompt"],
+                    repair_ref_path=str(ff_path.parent / f"{ff_path.stem}_doodle.png"),
+                    repair_model_id=_adapter_resolved_model_id(image_adapter),
+                    repair_provider=_configured_image_provider_model()[0],
+                ):
                     _bridge_log(f"  [DOODLE] shot{idx} 区域编辑成功覆盖首帧 (phrase={doodle_cfg['phrase']})")
                 else:
                     _bridge_log(f"  [DOODLE] shot{idx} 区域编辑失败，保留原图")
@@ -4671,8 +4677,14 @@ async def _gen_keyframes_async(
                         kf_doodle_cfg["bbox_ratio"], kf_doodle_cfg["refined_prompt"],
                         str(doodle_tmp), idx,
                     )
-                    if await _accept_doodle_refinement(refined, kf_path, shot, "keyframe",
-                                                      characters, empty_scene, kf_desc_full, i, spatial_context=spatial_context):
+                    if await _accept_doodle_refinement(
+                        refined, kf_path, shot, "keyframe", characters, empty_scene,
+                        kf_desc_full, i, spatial_context=spatial_context,
+                        repair_prompt=kf_doodle_cfg["refined_prompt"],
+                        repair_ref_path=str(kf_path.parent / f"{kf_path.stem}_doodle.png"),
+                        repair_model_id=_adapter_resolved_model_id(image_adapter),
+                        repair_provider=_configured_image_provider_model()[0],
+                    ):
                         _kf_logger.verbose(f"  [DOODLE] shot{idx} keyframe_{i} 区域编辑成功覆盖 (phrase={kf_doodle_cfg['phrase']})")
                     else:
                         _kf_logger.verbose(f"  [DOODLE] shot{idx} keyframe_{i} 区域编辑失败，保留原图")

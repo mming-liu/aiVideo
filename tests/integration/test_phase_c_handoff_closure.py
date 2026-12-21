@@ -27,10 +27,6 @@ if str(_PROJECT_ROOT) not in sys.path:
 from _video_gen import agent_plan_provider, volcengine_provider
 from _video_gen.models import VideoGenerationResult
 from shared.publish_txn import check_stale_prior_handoff
-from shared.quality_gate import (
-    QUALITY_RULE_VERSION,
-    compute_script_revision,
-)
 from shared.video_media_plan import resolve_shot_media_policy_detail
 from step01_script_gen.orchestrator import commit as step01_commit
 from step01_script_gen.orchestrator import scoring as step01_scoring
@@ -46,6 +42,7 @@ from tests._content_binding import assert_clean
 from tests.integration.downstream_fixtures import (
     build_anonymous_story_pack,
     install_committed_chapter,
+    install_continuity_evidence,
     make_test_mp4,
 )
 
@@ -146,6 +143,7 @@ def _setup_c1_chapter(tmp_path: Path, monkeypatch, *, chapter: int = 12):
     _sign_frame(shots_by_idx[2], _draw_textured_frame(d2 / "first_frame.png", variant="base"), "first_frame", characters)
     _sign_frame(shots_by_idx[2], _draw_textured_frame(d2 / "last_frame.png", variant="near_dup"), "last_frame", characters)
 
+    install_continuity_evidence(script, work_dir, {1, 2})
     qa = build_image_product_quality(script, work_dir, only_indices={1, 2}, require_keyframes=False)
     (ch_dir / "step02a_quality.json").write_text(
         json.dumps(qa, ensure_ascii=False, indent=2), encoding="utf-8"

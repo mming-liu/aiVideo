@@ -405,6 +405,20 @@ def test_p0_4_reference_fallback_rejects_rejected_last_frame(tmp_path, monkeypat
                     spatial_context=spatial_context)
     _write_frame_qc(lf, shot, "last_frame", characters=script["characters"],
                     spatial_context=spatial_context)
+    pair = continuity_acceptance.build_continuity_acceptance(script, work)["within_shot"][0]
+    (work / "visual_continuity_evidence.json").write_text(json.dumps({"pairs": {
+        pair["pair_id"]: {
+            "source": "human",
+            "left_sha256": pair["left"]["sha256"],
+            "right_sha256": pair["right"]["sha256"],
+            "contract_sha256": pair["contract_sha256"],
+            "checks": {k: {"status": "pass", "observation": "夹具：双端证据",
+                           "assessment": "change_visible",
+                           "evidence": {"expected": "双端变化", "left": "首端",
+                                        "right": "尾端"}}
+                       for k in pair["required_checks"]},
+        },
+    }}, ensure_ascii=False), encoding="utf-8")
     monkeypatch.setattr(ipq, "chapter_dir", lambda: tmp_path)
     monkeypatch.setattr(ipq, "_keyframes_consumed_by_video", lambda: False)
     report = ipq.build_image_product_quality(script, work, media_policy="reference")
@@ -812,7 +826,8 @@ def test_p1_4_entity_scale_anchor_registered_and_resolved(tmp_path, monkeypatch)
     anchor = _png(work / "shots" / "2" / "first_frame.png", (60, 90, 120))
     write_sidecar(anchor, QcResult(has_hallucination=False, issues=[], ok=True),
                   frame_meta=build_qc_frame_meta(shot, "first_frame", [],
-                                                 frame_path=anchor))
+                                                 frame_path=anchor,
+                                                 spatial_context=ctx))
 
     registered = s2a_main._register_entity_anchors_for_anchor(
         shot, str(anchor), "first_frame", ctx)
@@ -866,6 +881,6 @@ def test_p1_4_portrait_vehicle_boundary_and_qc_geometry_redline(monkeypatch):
     assert "禁止为将整艘/整辆载具硬塞入竖画幅" not in out_landscape
 
     prompt = build_compare_v2_prompt([], expected_count=1, review_lines=[])
-    assert "探出载具边缘/船舷外侧" in prompt
+    assert "探出载具边缘外侧" in prompt
     assert "撑满/超过载具横向内宽" in prompt
     assert "verdict=fail" in prompt

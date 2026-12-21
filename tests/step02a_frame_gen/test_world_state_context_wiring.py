@@ -102,8 +102,32 @@ def test_v1_sidecar_passes_real_consumer(tmp_path, monkeypatch, consumer):
         write_sidecar(png, QcResult(has_hallucination=False, issues=[], ok=True), frame_meta=meta)
 
     if not consumer.startswith("video_plan"):
-        # Pair admission is independent of this sidecar-binding regression.
-        monkeypatch.setattr(continuity_acceptance, "apply_continuity_gate", lambda *args: None)
+        # Pair admission is independent of this sidecar-binding regression, but the
+        # product report must still carry complete, evidence-bound pair rows.
+        pair = continuity_acceptance.build_continuity_acceptance(
+            script, work, only_indices={1})["within_shot"][0]
+        pair_evidence = {
+            "source": "human",
+            "left_sha256": pair["left"]["sha256"],
+            "right_sha256": pair["right"]["sha256"],
+            "contract_sha256": pair["contract_sha256"],
+            "checks": {
+                k: {
+                    "status": "pass", "observation": "夹具：端点合同已核对",
+                    "assessment": "change_visible",
+                    "evidence": {
+                        "expected": "合同规定的端点状态",
+                        "left": "前景：首端观察",
+                        "right": "前景：尾端观察",
+                    },
+                }
+                for k in pair["required_checks"]
+            },
+        }
+        (work / "visual_continuity_evidence.json").write_text(
+            json.dumps({"pairs": {pair["pair_id"]: pair_evidence}}, ensure_ascii=False),
+            encoding="utf-8",
+        )
         monkeypatch.setattr(image_prompt_quality, "chapter_dir", lambda: tmp_path)
         report = image_prompt_quality.write_image_product_quality(
             script, work, media_policy="first_last", require_keyframes=True)

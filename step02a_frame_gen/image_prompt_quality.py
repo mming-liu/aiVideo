@@ -413,10 +413,27 @@ def build_image_product_quality(script: dict, work_dir: Path, *,
                   "partial_frames": set(need) != full_need,
                   "required_frames": sorted(full_need)},
     }
+    continuity_indices: set[int] = set()
     if {"ff", "lf"} <= set(need):
+        continuity_indices = {int(u.get("index", 0)) for u in units}
+    elif policy == "reference":
+        # reference 无关键帧时实际消费首/尾帧作为参考素材，同样需要双端连续性证据。
+        from shared.video_media_plan import selected_frame_roles_for_admission
+        for u in units:
+            idx = int(u.get("index", 0))
+            entry = outputs.get(str(idx)) or {}
+            roles = set(selected_frame_roles_for_admission(
+                policy,
+                has_ff=bool(entry.get("ff")),
+                has_lf=bool(entry.get("lf")),
+                has_keyframes=bool(entry.get("keyframes")),
+            ))
+            if {"ff", "lf"} <= roles:
+                continuity_indices.add(idx)
+    if continuity_indices:
         from step02a_frame_gen.continuity_acceptance import apply_continuity_gate
 
-        apply_continuity_gate(payload, script, work_dir, only_indices)
+        apply_continuity_gate(payload, script, work_dir, continuity_indices)
     attach_gate_metadata(payload, script, stage="step02a.product_acceptance")
     return payload
 

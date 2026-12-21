@@ -7,6 +7,7 @@ novel-agnostic (no dependence on .env.keys, production output/, or .tmp/).
 from __future__ import annotations
 
 import hashlib
+import json
 import shutil
 import subprocess
 from pathlib import Path
@@ -395,6 +396,46 @@ def install_committed_chapter(ch_dir: Path, pack: dict, *, run_id: str = "202611
     return {"chapter_dir": ch_dir, "script": script, "revision": revision, "manifest": manifest}
 
 
+def install_continuity_evidence(script: dict, work_dir: Path, only_indices) -> dict:
+    """Write deterministic human-labelled continuity evidence for fixture frames."""
+    from step02a_frame_gen.continuity_acceptance import (
+        EVIDENCE_FILENAME,
+        build_continuity_acceptance,
+    )
+
+    work_dir = Path(work_dir)
+    probe = build_continuity_acceptance(script, work_dir, only_indices=only_indices)
+    pairs: dict = {}
+    for row in list(probe.get("within_shot") or []) + list(probe.get("adjacent_cuts") or []):
+        if not row.get("required_checks"):
+            continue
+        checks: dict = {}
+        for key in row.get("required_checks") or []:
+            check = {"status": "pass", "observation": "夹具：离线人工复核通过"}
+            if key in ("required_motion", "endpoint_intent"):
+                check["assessment"] = "change_visible"
+                check["evidence"] = {
+                    "expected": "合同规定的端点可见变化",
+                    "left": "首端可观察状态",
+                    "right": "尾端可观察状态",
+                }
+            checks[key] = check
+        pairs[row["pair_id"]] = {
+            "source": "human",
+            "left_sha256": (row.get("left") or {}).get("sha256"),
+            "right_sha256": (row.get("right") or {}).get("sha256"),
+            "contract_sha256": row.get("contract_sha256"),
+            "checks": checks,
+        }
+    work_dir.mkdir(parents=True, exist_ok=True)
+    (work_dir / EVIDENCE_FILENAME).write_text(
+        json.dumps({"schema": "step02a.visual_continuity_evidence/1",
+                    "pairs": pairs}, ensure_ascii=False, indent=2),
+        encoding="utf-8",
+    )
+    return pairs
+
+
 def install_step02a_acceptance(
     ch_dir: Path,
     script: dict,
@@ -462,6 +503,21 @@ def install_step02a_acceptance(
     }
     attach_gate_metadata(report, script, stage="step02a.product_acceptance")
     report["report_type"] = "product_acceptance"
+    from step02a_frame_gen.continuity_acceptance import (
+        apply_continuity_gate,
+        report_required_frame_map,
+    )
+    work_dir = ch_dir / "vimax_working"
+    frame_map = report_required_frame_map(
+        report, script, target_shots=[str(i) for i in sorted(shot_policies)],
+    )
+    within = sorted(
+        int(idx) for idx in shot_policies
+        if {"ff", "lf"} <= frame_map.get(str(idx), set())
+    )
+    if within:
+        install_continuity_evidence(script, work_dir, set(within))
+        apply_continuity_gate(report, script, work_dir, set(within))
     out = ch_dir / "step02a_quality.json"
     atomic_dump_json(out, report, ensure_ascii=False, indent=2)
     return out

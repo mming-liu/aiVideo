@@ -10,7 +10,6 @@ from typing import Optional
 from .config import config
 from .models import (
     PreparedVideoRequest,
-    STATUS_PREPARED_UNSUPPORTED,
     TaskObservation,
     VideoCapabilityError,
     VideoGenerationRequest,
@@ -176,56 +175,58 @@ def register(provider: str, cls: type[VideoGenerationService]) -> None:
 
 
 def _auto_register() -> None:
-    """延迟导入所有供应商实现."""
-    if _REGISTRY:
-        return
+    """延迟导入所有供应商实现（已显式注册的 provider 不被覆盖）."""
+    # 允许调用方先注册测试/桩 provider 而不阻止内建 provider 补齐；
+    # 内建项用 setdefault，避免覆盖显式注册的同名实现。
+    def _register_builtin(provider: str, cls: type[VideoGenerationService]) -> None:
+        _REGISTRY.setdefault(provider, cls)
 
     # DashScope (通义万相)
     try:
         from . import dashscope_provider as _ds
-        register("dashscope", _ds.DashScopeVideoService)
+        _register_builtin("dashscope", _ds.DashScopeVideoService)
     except ImportError:
         pass  # dashscope 相关依赖未安装
 
     # DashScope HTTP (KF2V 首尾帧支持, from waoowaoo)
     try:
         from . import http_dashscope_provider as _hdp
-        register("dashscope_http", _hdp.DashScopeHttpVideoService)
+        _register_builtin("dashscope_http", _hdp.DashScopeHttpVideoService)
     except ImportError:
         pass
 
     # agnes ai (OpenAI 兼容协议, image-to-video + 异步轮询)
     try:
         from . import agnes_provider as _ag
-        register("agnes", _ag.AgnesVideoService)
+        _register_builtin("agnes", _ag.AgnesVideoService)
     except ImportError:
         pass
 
     # Bailian 百炼 (wan2.7 图生视频 + 文生视频)
     try:
         from . import bailian_provider as _bl
-        register("bailian", _bl.BailianVideoService)
+        _register_builtin("bailian", _bl.BailianVideoService)
     except ImportError:
         pass
 
     # Volcengine 火山方舟 (Seedance 视频生成)
     try:
         from . import volcengine_provider as _ve
-        register("volcengine", _ve.VolcengineVideoService)
+        _register_builtin("volcengine", _ve.VolcengineVideoService)
     except ImportError:
         pass
 
     # MiniMax (Hailuo v1 旧模型 + MiniMax-H3 v2 新模型)
     try:
         from . import minimax_provider as _mm
-        register("minimax", _mm.MiniMaxVideoService)
+        _register_builtin("minimax", _mm.MiniMaxVideoService)
     except ImportError:
         pass
 
     # Agent Plan (/api/plan/v3) — 2026-08-30 新增（专属 key 通道）
     try:
         from . import agent_plan_provider as _ap
-        register("agent_plan", _ap.AgentPlanVideoService)
+        _register_builtin("agent_plan", _ap.AgentPlanVideoService)
     except ImportError:
         pass
 

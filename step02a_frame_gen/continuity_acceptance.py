@@ -195,17 +195,8 @@ def _pair(work, pair_id, left, right, checks, contract, evidence, world_issues=(
     return report
 
 
-def build_continuity_acceptance(script, work_dir, *, only_indices=None, evidence=None,
-                                include_review_prompts=False):
-    """Build a report without launching vision or writing outputs.
-
-    Evidence is keyed by pair_id, with source=human/vision, left_sha256,
-    right_sha256, contract_sha256, and checks={name: {status, observation}}.
-    Endpoint checks also require assessment and per-frame evidence for PASS.
-    Optionally include prompts to send with the actual image pairs; no calls
-    are made here. Only cuts entirely in scope are blocking candidates.
-    """
-    work = Path(work_dir)
+def _pair_specs(script, only_indices=None):
+    """Compute expected continuity pair specs (pure, digest-bound contract)."""
     replay = replay_world_state(script)
     selected = set(map(str, only_indices)) if only_indices is not None else None
 
@@ -214,23 +205,33 @@ def build_continuity_acceptance(script, work_dir, *, only_indices=None, evidence
 
     shots = [(s.get("index", i), s) for i, s in enumerate(script.get("shots") or [], 1)
              if isinstance(s, dict)]
-    within, adjacent = [], []
+    specs: list[dict] = []
     for sid, shot in shots:
-        if in_scope(sid):
-            expected = _within_requirements(shot)
-            frames = replay["shots"].get(str(sid), {})
-            before, after = frames.get("ff", {}), frames.get("lf", {})
-            if "required_motion" not in expected:
-                expected.append("required_motion" if _visible_prop_changes(before, after)
-                                else "endpoint_intent")
-            pair_contract = _pair_shot_contract(shot)
-            vehicles = _common_visible_vehicles(before, after, script) if replay["typed"] else {}
-            if vehicles:
-                expected.append("vehicle_geometry_continuity")
-                pair_contract["vehicle_specs"] = vehicles
-            within.append(_pair(work, f"shot-{sid}:ff-lf", (sid, "ff"), (sid, "lf"),
-                                expected, pair_contract, evidence,
-                                include_review_prompt=include_review_prompts))
+        if not in_scope(sid):
+            continue
+        expected = _within_requirements(shot)
+        frames = replay["shots"].get(str(sid), {})
+        before, after = frames.get("ff", {}), frames.get("lf", {})
+        if "required_motion" not in expected:
+            expected.append("required_motion" if _visible_prop_changes(before, after)
+                            else "endpoint_intent")
+        pair_contract = _pair_shot_contract(shot)
+        vehicles = _common_visible_vehicles(before, after, script) if replay["typed"] else {}
+        if vehicles:
+            expected.append("vehicle_geometry_continuity")
+            pair_contract["vehicle_specs"] = vehicles
+        specs.append({
+            "kind": "within",
+            "pair_id": f"shot-{sid}:ff-lf",
+            "left": (sid, "ff"),
+            "right": (sid, "lf"),
+            "required_checks": list(expected),
+            "contract": pair_contract,
+            "contract_sha256": _digest({"schema": SCHEMA, "checks": expected,
+                                        "contract": pair_contract}),
+            "world_issues": (),
+            "related_shots": [sid],
+        })
     for (pid, prev), (sid, shot) in zip(shots, shots[1:]):
         pid_in, sid_in = in_scope(pid), in_scope(sid)
         if not pid_in and not sid_in:
@@ -253,15 +254,49 @@ def build_continuity_acceptance(script, work_dir, *, only_indices=None, evidence
         if vehicles:
             checks.append("vehicle_geometry_continuity")
             context["vehicle_specs"] = vehicles
-        row = _pair(work, f"cut-{pid}-{sid}:lf-ff", (pid, "lf"), (sid, "ff"),
-                    checks, context, evidence, issues,
-                    include_review_prompt=include_review_prompts)
         if not (pid_in and sid_in):
             # 局部镜头准入：跨出范围的切点不再静默丢弃——只要该关联镜头需要
             # 硬性跨镜证据（typed/linked 检查或已 reject），就纳入目标范围复核。
-            if not _cut_affects_scope_admission(row, script):
+            if not issues and not (set(checks) - _unknown_scope_checks(script)):
                 continue
-        adjacent.append(row)
+        specs.append({
+            "kind": "adjacent",
+            "pair_id": f"cut-{pid}-{sid}:lf-ff",
+            "left": (pid, "lf"),
+            "right": (sid, "ff"),
+            "required_checks": list(checks),
+            "contract": context,
+            "contract_sha256": _digest({"schema": SCHEMA, "checks": checks,
+                                        "contract": context}),
+            "world_issues": tuple(issues),
+            "related_shots": list(dict.fromkeys(s for s in (pid, sid) if s is not None)),
+        })
+    return specs
+
+
+def build_continuity_acceptance(script, work_dir, *, only_indices=None, evidence=None,
+                                include_review_prompts=False):
+    """Build a report without launching vision or writing outputs.
+
+    Evidence is keyed by pair_id, with source=human/vision, left_sha256,
+    right_sha256, contract_sha256, and checks={name: {status, observation}}.
+    Endpoint checks also require assessment and per-frame evidence for PASS.
+    Optionally include prompts to send with the actual image pairs; no calls
+    are made here. Only cuts entirely in scope are blocking candidates.
+    """
+    work = Path(work_dir)
+    within, adjacent = [], []
+    for spec in _pair_specs(script, only_indices=only_indices):
+        row = _pair(
+            work, spec["pair_id"], spec["left"], spec["right"],
+            spec["required_checks"], spec["contract"], evidence,
+            spec["world_issues"],
+            include_review_prompt=include_review_prompts,
+        )
+        if spec["kind"] == "within":
+            within.append(row)
+        else:
+            adjacent.append(row)
     counts = {status: sum(row["status"] == status for row in within + adjacent)
               for status in ("pass", "needs_review", "reject", "not_applicable")}
     status = "BLOCK" if counts["reject"] else "NEEDS_REVIEW" if counts["needs_review"] else "PASS"
@@ -338,11 +373,143 @@ def pair_blocks_admission(row: dict, *, signed_full: bool = False,
     return strict
 
 
-def continuity_admission_problems(continuity: dict | None, *, script=None,
-                                  only_indices=None, signed_full: bool | None = None) -> list[str]:
-    """返回连续性报告中阻断准入的条目（按关联镜头集合筛选局部范围）."""
+_UNSET = object()
+
+
+def _default_required_pair_ids(script, only_indices=None) -> set[str] | None:
+    if not isinstance(script, dict):
+        return None
+    try:
+        from shared.video_media_plan import active_media_policy, required_frames
+        try:
+            frames = set(required_frames(active_media_policy()))
+        except Exception:
+            frames = {"ff", "lf"}
+        if not {"ff", "lf"} <= frames:
+            return set()
+        return {spec["pair_id"] for spec in _pair_specs(script, only_indices=only_indices)}
+    except Exception:
+        return None
+
+
+def _continuity_structure_problems(continuity, *, required_pair_ids=None,
+                                   script=None) -> list[str]:
+    """Check required pair completeness, duplicates, pair/frame identity and contract bindings."""
+    problems: list[str] = []
     if not isinstance(continuity, dict):
-        return []
+        required = sorted(required_pair_ids or ())
+        if required:
+            problems.append(
+                "visual_continuity missing (required pairs: " + ", ".join(required) + ")"
+            )
+        return problems
+    if str(continuity.get("status") or "").strip().upper() == "BLOCK":
+        problems.append("visual_continuity BLOCK")
+    if continuity.get("schema") != SCHEMA:
+        problems.append(
+            f"visual_continuity evidence version changed: "
+            f"{continuity.get('schema') or 'missing'} != {SCHEMA}"
+        )
+    rows: list = []
+    for bucket in ("within_shot", "adjacent_cuts"):
+        part = continuity.get(bucket)
+        if part is None:
+            continue
+        if not isinstance(part, list):
+            problems.append(f"visual_continuity {bucket} is not a list")
+            continue
+        rows.extend(part)
+    if not rows and required_pair_ids:
+        problems.append(
+            "visual_continuity has no pair rows (required pairs: "
+            + ", ".join(sorted(required_pair_ids)) + ")"
+        )
+    seen_ids: set[str] = set()
+    seen_frames: set[tuple] = set()
+    row_by_id: dict[str, dict] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            problems.append("visual_continuity contains invalid row")
+            continue
+        pid = str(row.get("pair_id") or "").strip()
+        if not pid:
+            problems.append("visual_continuity row missing pair_id")
+            continue
+        if pid in seen_ids:
+            problems.append(f"duplicate continuity pair_id: {pid}")
+            continue
+        seen_ids.add(pid)
+        row_by_id[pid] = row
+        left = row.get("left") if isinstance(row.get("left"), dict) else {}
+        right = row.get("right") if isinstance(row.get("right"), dict) else {}
+        lshot, lframe = str(left.get("shot")), str(left.get("frame"))
+        rshot, rframe = str(right.get("shot")), str(right.get("frame"))
+        if not lshot or not rshot or lframe not in ("ff", "lf") or rframe not in ("ff", "lf"):
+            problems.append(f"continuity pair {pid} invalid frame identity")
+        frame_key = (lshot, lframe, rshot, rframe)
+        if frame_key in seen_frames:
+            problems.append(f"duplicate continuity frame pair: {pid}")
+        seen_frames.add(frame_key)
+        expected_tuple = None
+        if pid.startswith("shot-") and pid.endswith(":ff-lf"):
+            sid = pid[5:-6]
+            expected_tuple = (sid, "ff", sid, "lf")
+        elif pid.startswith("cut-"):
+            body = pid[4:]
+            left_part, sep, rest = body.partition(":")
+            if sep == "lf-ff" and "-" in left_part:
+                prev_sid, _, sid = left_part.rpartition("-")
+                if prev_sid and sid:
+                    expected_tuple = (prev_sid, "lf", sid, "ff")
+        if expected_tuple is not None and expected_tuple != (lshot, lframe, rshot, rframe):
+            problems.append(f"continuity pair {pid} frame identity mismatch")
+    required_ids = set(map(str, required_pair_ids or ()))
+    specs_by_id = {}
+    if isinstance(script, dict) and required_ids:
+        try:
+            for spec in _pair_specs(script, only_indices=None):
+                if spec["pair_id"] in required_ids:
+                    specs_by_id[spec["pair_id"]] = spec
+        except Exception:
+            specs_by_id = {}
+    for pid in sorted(required_ids):
+        row = row_by_id.get(pid)
+        if row is None:
+            problems.append(f"missing continuity pair {pid}")
+            continue
+        left = row.get("left") if isinstance(row.get("left"), dict) else {}
+        right = row.get("right") if isinstance(row.get("right"), dict) else {}
+        if not str(left.get("sha256") or "") or not str(right.get("sha256") or ""):
+            problems.append(f"continuity pair {pid} missing frame sha256")
+        if not str(row.get("contract_sha256") or ""):
+            problems.append(f"continuity pair {pid} missing contract_sha256")
+        spec = specs_by_id.get(pid)
+        if spec is not None:
+            exp_l = (str(spec["left"][0]), str(spec["left"][1]))
+            exp_r = (str(spec["right"][0]), str(spec["right"][1]))
+            if (str(left.get("shot")), str(left.get("frame"))) != exp_l or (
+                    str(right.get("shot")), str(right.get("frame"))) != exp_r:
+                problems.append(f"continuity pair {pid} frame identity mismatch")
+            checks = row.get("required_checks")
+            if not isinstance(checks, list) or set(map(str, checks)) != set(
+                    spec["required_checks"]):
+                problems.append(f"continuity pair {pid} required_checks mismatch")
+            if str(row.get("contract_sha256") or "") != spec["contract_sha256"]:
+                problems.append(f"continuity pair {pid} contract_sha256 mismatch")
+        if str(row.get("status") or "") not in (
+                "pass", "needs_review", "reject", "not_applicable"):
+            problems.append(f"continuity pair {pid} invalid status")
+    return problems
+
+
+def continuity_admission_problems(continuity: dict | None, *, script=None,
+                                  only_indices=None, signed_full: bool | None = None,
+                                  required_pair_ids=_UNSET) -> list[str]:
+    """返回连续性报告中阻断准入的条目（按关联镜头集合筛选局部范围）."""
+    if required_pair_ids is _UNSET:
+        required_pair_ids = _default_required_pair_ids(script, only_indices=only_indices)
+    if not isinstance(continuity, dict):
+        return _continuity_structure_problems(None, required_pair_ids=required_pair_ids)
     if str(continuity.get("status") or "").strip().upper() == "BLOCK":
         return ["visual_continuity BLOCK"]
     from shared.spatial_contract import is_v1 as _is_v1
@@ -350,7 +517,10 @@ def continuity_admission_problems(continuity: dict | None, *, script=None,
     if signed_full is None:
         signed_full = False
     wanted = set(map(str, only_indices)) if only_indices is not None else None
-    problems: list[str] = []
+    problems: list[str] = _continuity_structure_problems(
+        continuity, required_pair_ids=required_pair_ids, script=script,
+    )
+    problems = [p for p in problems if p != "visual_continuity BLOCK"]
     rows = list(continuity.get("within_shot") or []) + list(continuity.get("adjacent_cuts") or [])
     if str(continuity.get("status") or "").strip().upper() != "PASS" and not rows:
         problems.append(
@@ -365,7 +535,235 @@ def continuity_admission_problems(continuity: dict | None, *, script=None,
             problems.append(f"continuity {row.get('pair_id') or '?'}: {row.get('status')}")
     if continuity.get("error"):
         problems.append("continuity evidence unreadable: " + str(continuity.get("error"))[:300])
-    return problems
+    return list(dict.fromkeys(problems))
+
+
+def _infer_report_work_dir(report: dict) -> Path | None:
+    outputs = report.get("outputs") if isinstance(report, dict) else None
+    if not isinstance(outputs, dict):
+        return None
+    candidates: list[str] = []
+    for row in outputs.values():
+        if not isinstance(row, dict):
+            continue
+        for key in ("ff", "lf"):
+            val = row.get(key)
+            if isinstance(val, str) and val:
+                candidates.append(val)
+            elif isinstance(val, dict) and val.get("path"):
+                candidates.append(str(val["path"]))
+        kfs = row.get("keyframes")
+        if isinstance(kfs, dict):
+            for val in kfs.values():
+                if isinstance(val, str) and val:
+                    candidates.append(val)
+                elif isinstance(val, dict) and val.get("path"):
+                    candidates.append(str(val["path"]))
+    for raw in candidates:
+        try:
+            p = Path(raw)
+            if p.parent.parent.name == "shots" and p.parent.name:
+                return p.parent.parent.parent
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def report_required_frame_map(report: dict, script: dict, *,
+                              target_shots: list[str],
+                              policy_source: str | None = None) -> dict[str, set[str]]:
+    """Recompute required frame roles per shot from actual media policy & shot scope."""
+    from shared.video_media_plan import (
+        active_media_policy,
+        kf_consumption_enabled,
+        required_frames,
+        resolve_shot_media_policy_detail,
+        selected_frame_roles_for_admission,
+    )
+    scope = report.get("scope") if isinstance(report, dict) and isinstance(
+        report.get("scope"), dict) else {}
+    policies = scope.get("policies") if isinstance(scope.get("policies"), dict) else {}
+    outputs = report.get("outputs") if isinstance(report.get("outputs"), dict) else {}
+    shot_by_key: dict[str, dict] = {}
+    for i, shot in enumerate(script.get("shots") or [], 1):
+        if isinstance(shot, dict):
+            shot_by_key[str(shot.get("index", i))] = shot
+    result: dict[str, set[str]] = {}
+    for raw_key in target_shots:
+        key = str(raw_key)
+        shot = shot_by_key.get(key, {})
+        raw_policy = None
+        if key in policies:
+            raw_policy = policies.get(key)
+        elif raw_key in policies:
+            raw_policy = policies.get(raw_key)
+        else:
+            scope_policy = scope.get("media_policy")
+            if scope_policy and str(scope_policy).strip().lower() != "per_shot":
+                raw_policy = scope_policy
+        policy: str
+        if raw_policy is None:
+            if (policy_source or "").strip().lower() == "step02a":
+                try:
+                    policy, _ = resolve_shot_media_policy_detail(
+                        int(key), qa_report=report, policy_source="step02a")
+                except Exception:
+                    try:
+                        policy = active_media_policy()
+                    except Exception:
+                        policy = "first_last"
+            else:
+                try:
+                    policy = active_media_policy()
+                except Exception:
+                    policy = "first_last"
+        else:
+            policy = str(raw_policy).strip().lower()
+            if policy == "auto" and (policy_source or "").strip().lower() == "step02a":
+                try:
+                    policy, _ = resolve_shot_media_policy_detail(
+                        int(key), qa_report=report, policy_source="step02a")
+                except Exception:
+                    pass
+        try:
+            frames = set(required_frames(policy))
+        except Exception:
+            frames = {"ff", "lf"}
+        if policy == "reference":
+            has_kf = any(
+                isinstance(k, dict) and str(k.get("desc") or "").strip()
+                for k in (shot.get("keyframes") or [])
+            )
+            row = outputs.get(key)
+            if not isinstance(row, dict):
+                row = outputs.get(int(key)) if str(key).lstrip("-").isdigit() else {}
+            row = row if isinstance(row, dict) else {}
+            qc_states = row.get("qc_states") if isinstance(row.get("qc_states"), dict) else {}
+
+            def _present(role: str) -> bool:
+                return bool(row.get(role)) or role in qc_states
+
+            frames = set(selected_frame_roles_for_admission(
+                policy, has_ff=_present("ff"), has_lf=_present("lf"),
+                has_keyframes=has_kf and kf_consumption_enabled(policy),
+            ))
+        result[key] = frames
+    return result
+
+
+def _report_target_shots(report: dict, script: dict, output_indices=None) -> list[str]:
+    scope = report.get("scope") if isinstance(report, dict) and isinstance(
+        report.get("scope"), dict) else {}
+    valid: list[str] = []
+    for i, shot in enumerate(script.get("shots") or [], 1):
+        if isinstance(shot, dict):
+            valid.append(str(shot.get("index", i)))
+    valid_set = set(valid)
+    if output_indices is not None:
+        raw_items = list(output_indices)
+    elif isinstance(scope.get("shots"), list) and scope.get("shots"):
+        raw_items = list(scope.get("shots") or [])
+    else:
+        outputs = report.get("outputs") if isinstance(report, dict) else None
+        raw_items = list(outputs.keys()) if isinstance(outputs, dict) and outputs else list(valid)
+    out: list[str] = []
+    for item in raw_items:
+        key = str(item)
+        if key in valid_set and key not in out:
+            out.append(key)
+    return out
+
+
+def continuity_binding_problems(report: dict, *, script: dict,
+                                output_indices=None,
+                                policy_source: str | None = None,
+                                work_dir: str | Path | None = None,
+                                required_frames_by_shot: dict | None = None) -> list[str]:
+    """Full P0-3 validation: recompute required pairs and verify evidence binding."""
+    if not isinstance(report, dict) or not isinstance(script, dict):
+        return []
+    target_shots = _report_target_shots(report, script, output_indices=output_indices)
+    if not target_shots:
+        return []
+    if required_frames_by_shot is None:
+        frame_map = report_required_frame_map(
+            report, script, target_shots=target_shots, policy_source=policy_source,
+        )
+    else:
+        frame_map = {
+            str(k): set(v) for k, v in required_frames_by_shot.items()
+            if isinstance(v, (list, tuple, set))
+        }
+    within_required = [
+        sid for sid in target_shots if {"ff", "lf"} <= frame_map.get(str(sid), set())
+    ]
+    if not within_required:
+        return []
+    expected_specs = _pair_specs(script, only_indices=within_required)
+    expected_by_id = {spec["pair_id"]: spec for spec in expected_specs}
+    if not expected_by_id:
+        return []
+    continuity = report.get("visual_continuity")
+    problems = _continuity_structure_problems(
+        continuity, required_pair_ids=set(expected_by_id), script=script,
+    )
+    if not isinstance(continuity, dict):
+        return list(dict.fromkeys(problems))
+    rows = list(continuity.get("within_shot") or []) + list(
+        continuity.get("adjacent_cuts") or [])
+    row_by_id = {
+        str(row.get("pair_id") or ""): row
+        for row in rows if isinstance(row, dict)
+    }
+    # Evidence / disk binding: recompute authoritative report with current script,
+    # frame files and visual_continuity_evidence.json when work_dir is resolvable.
+    wd = Path(work_dir) if work_dir is not None else _infer_report_work_dir(report)
+    if wd is not None:
+        try:
+            evidence = load_continuity_evidence(wd)
+            authoritative = build_continuity_acceptance(
+                script, wd, only_indices=within_required, evidence=evidence,
+            )
+            auth_rows = {
+                row["pair_id"]: row
+                for row in (list(authoritative.get("within_shot") or [])
+                            + list(authoritative.get("adjacent_cuts") or []))
+            }
+        except Exception:
+            auth_rows = None
+        if auth_rows is not None:
+            for pid, spec in expected_by_id.items():
+                row = row_by_id.get(pid)
+                if not isinstance(row, dict):
+                    continue
+                auth = auth_rows.get(pid)
+                if not isinstance(auth, dict):
+                    problems.append(
+                        f"continuity pair {pid} not derivable from current script/evidence"
+                    )
+                    continue
+                if str(row.get("status") or "") != str(auth.get("status") or ""):
+                    problems.append(
+                        f"continuity pair {pid} evidence mismatch: "
+                        f"report={row.get('status')} recomputed={auth.get('status')}"
+                    )
+                for side in ("left", "right"):
+                    rsha = str((row.get(side) or {}).get("sha256") or "")
+                    asha = str((auth.get(side) or {}).get("sha256") or "")
+                    if rsha != asha:
+                        problems.append(
+                            f"continuity pair {pid} {side} frame identity/sha256 mismatch"
+                        )
+                if str(row.get("contract_sha256") or "") != str(
+                        auth.get("contract_sha256") or ""):
+                    problems.append(
+                        f"continuity pair {pid} contract evidence mismatch"
+                    )
+                row_checks = row.get("required_checks")
+                if isinstance(row_checks, list) and set(map(str, row_checks)) != set(
+                        spec["required_checks"]):
+                    problems.append(f"continuity pair {pid} required_checks mismatch")
+    return list(dict.fromkeys(problems))
 
 
 def apply_continuity_gate(payload, script, work_dir, only_indices):
@@ -588,6 +986,48 @@ def _has_fresh_pair_evidence(row: dict, existing: dict) -> bool:
     )
 
 
+def _continuity_qc_disabled_reason() -> str:
+    """P0-2：QC 渠道关闭/禁用/模式非法时，连续性生产者必须零模型调用."""
+    import os
+    try:
+        from shared.image_qc_parts._facade import facade
+        enabled = bool(getattr(facade, "QC_ENABLED", True))
+        provider_fn = getattr(facade, "qc_provider", None)
+        provider = provider_fn() if callable(provider_fn) else os.getenv("QC_PROVIDER", "opencode")
+    except Exception:
+        enabled = os.getenv("IMAGE_QC_ENABLED", "1").strip() == "1"
+        provider = os.getenv("QC_PROVIDER", "opencode")
+    if not enabled:
+        return "qc_disabled"
+    env_enabled = os.getenv("IMAGE_QC_ENABLED", "1").strip().lower()
+    if env_enabled not in ("1", "true", "yes", "on"):
+        return "qc_disabled"
+    provider = str(provider or "opencode").strip().lower()
+    if provider != "opencode":
+        return f"qc_provider_{provider or 'off'}"
+    mode = os.getenv("QC_IMAGE_MODE", "compare_v2").strip().lower()
+    if mode not in ("legacy", "compare_v2"):
+        return f"qc_mode_{mode or 'unset'}"
+    return ""
+
+
+def _call_default_vision(sheet_path: Path, prompt_text: str):
+    """Default VLM call; passes return_meta=True when the channel supports it."""
+    import inspect
+    from shared.image_qc import _opencode_vision_chat
+
+    kwargs: dict = {}
+    try:
+        sig = inspect.signature(_opencode_vision_chat)
+        params = sig.parameters
+        if any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()) or (
+                "return_meta" in params):
+            kwargs["return_meta"] = True
+    except (TypeError, ValueError):
+        kwargs = {}
+    return _opencode_vision_chat(str(sheet_path), prompt_text, **kwargs)
+
+
 async def produce_continuity_evidence(
     script: dict,
     work_dir: str | Path,
@@ -595,13 +1035,15 @@ async def produce_continuity_evidence(
     only_indices=None,
     vlm_fn=None,
     overwrite_valid: bool = False,
+    only_pair_ids=None,
 ) -> dict:
-    """P0-4：为缺失或过期的连续性对自动生成并持久化 visual_continuity_evidence.json.
+    """P0-4/P0-2：为缺失或过期的连续性对自动生成并持久化 visual_continuity_evidence.json.
 
     规则：
     - 已存在且摘要匹配（left_sha256/right_sha256/contract_sha256 一致）的条目幂等跳过；
     - 帧缺失、同像素硬拒、世界状态硬冲突等确定性结论不调用 VLM；
-    - VLM 调用失败或返回非法 JSON 时绝不伪造 PASS，保留 needs_review 供门禁拦截；
+    - QC 关闭（QC_ENABLED/IMAGE_QC_ENABLED/QC_PROVIDER=off/非法模式）零模型调用；
+    - VLM 返回 finish_reason=length/截断或非法 JSON 时绝不伪造 PASS；
     - 仅在有新增/更新条目时原子落盘，同时保留其他镜头已有证据。
     """
     import inspect
@@ -614,23 +1056,56 @@ async def produce_continuity_evidence(
         script, work, only_indices=only_indices, evidence=existing, include_review_prompts=True,
     )
     rows = list(initial_report.get("within_shot") or []) + list(initial_report.get("adjacent_cuts") or [])
+    allowed_pair_ids = (
+        {str(p) for p in only_pair_ids} if only_pair_ids is not None else None
+    )
     updated_pairs = dict(existing)
     produced: list[str] = []
     skipped_valid: list[str] = []
     skipped_deterministic: list[str] = []
+    skipped_disabled: list[str] = []
     failed: list[dict] = []
+
+    disabled_reason = _continuity_qc_disabled_reason()
+    if disabled_reason:
+        for row in rows:
+            pair_id = str(row.get("pair_id") or "")
+            if allowed_pair_ids is not None and pair_id not in allowed_pair_ids:
+                continue
+            checks = list(row.get("required_checks") or [])
+            if not checks or row.get("status") == "not_applicable":
+                skipped_deterministic.append(pair_id)
+            elif not overwrite_valid and _has_fresh_pair_evidence(row, existing):
+                skipped_valid.append(pair_id)
+            else:
+                skipped_disabled.append(pair_id)
+        final_report = build_continuity_acceptance(
+            script, work, only_indices=only_indices, evidence=updated_pairs,
+        )
+        return {
+            "evidence_path": str(work / EVIDENCE_FILENAME),
+            "produced": [],
+            "skipped_valid": skipped_valid,
+            "skipped_deterministic": skipped_deterministic,
+            "skipped_disabled": skipped_disabled,
+            "failed": [],
+            "disabled": True,
+            "disabled_reason": disabled_reason,
+            "report": final_report,
+        }
 
     if vlm_fn is None:
         import asyncio
-        from shared.image_qc import _opencode_vision_chat
 
-        async def _default_vlm(sheet_path: Path, prompt_text: str) -> str:
-            return await asyncio.to_thread(_opencode_vision_chat, str(sheet_path), prompt_text)
+        async def _default_vlm(sheet_path: Path, prompt_text: str):
+            return await asyncio.to_thread(_call_default_vision, sheet_path, prompt_text)
 
         vlm_fn = _default_vlm
 
     for row in rows:
         pair_id = str(row.get("pair_id") or "")
+        if allowed_pair_ids is not None and pair_id not in allowed_pair_ids:
+            continue
         checks = list(row.get("required_checks") or [])
         if not checks or row.get("status") == "not_applicable":
             skipped_deterministic.append(pair_id)
@@ -676,11 +1151,27 @@ async def produce_continuity_evidence(
                     prev_frame_path=left_path,
                     labels=[left_label, right_label],
                 )
-            raw = vlm_fn(sheet, prompt)
-            if inspect.isawaitable(raw):
-                raw = await raw
+            raw_out = vlm_fn(sheet, prompt)
+            if inspect.isawaitable(raw_out):
+                raw_out = await raw_out
+            finish_reason = ""
+            truncated = False
+            if isinstance(raw_out, dict) and (
+                    "content" in raw_out or "finish_reason" in raw_out or "truncated" in raw_out):
+                raw_text = str(raw_out.get("content") or "")
+                finish_reason = str(raw_out.get("finish_reason") or "").strip().lower()
+                truncated = bool(raw_out.get("truncated", False) or finish_reason == "length")
+            else:
+                raw_text = str(raw_out or "")
+            if truncated or finish_reason == "length":
+                failed.append({
+                    "pair_id": pair_id,
+                    "reason": "truncated_finish_reason_length",
+                    "finish_reason": finish_reason or "length",
+                })
+                continue
             parsed_checks = _parse_pair_review_response(
-                str(raw or ""), checks, identical_pixels=identical_pixels,
+                raw_text, checks, identical_pixels=identical_pixels,
             )
             if not parsed_checks:
                 failed.append({"pair_id": pair_id, "reason": "invalid_vlm_json"})
@@ -714,6 +1205,7 @@ async def produce_continuity_evidence(
         "produced": produced,
         "skipped_valid": skipped_valid,
         "skipped_deterministic": skipped_deterministic,
+        "skipped_disabled": skipped_disabled,
         "failed": failed,
         "report": final_report,
     }

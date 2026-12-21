@@ -1720,13 +1720,31 @@ def _assert_step02a_scope(report: dict, only_indices, script: dict, *,
                     "step02a 成品报告策略 %s 与当前策略 %s 不一致，需重跑 step02a"
                     % (_report_policy, _current_policy))
     scoped = {int(i) for i in (scope.get("shots") or [])}
-    if not scoped:
-        return
-    missing = sorted(wanted - scoped)
-    if missing:
-        raise QualityGateError(
-            "step02a 验收范围不含本次请求的镜头: %s（报告覆盖 %s）"
-            % (missing, sorted(scoped)))
+    if scoped:
+        missing = sorted(wanted - scoped)
+        if missing:
+            raise QualityGateError(
+                "step02a 验收范围不含本次请求的镜头: %s（报告覆盖 %s）"
+                % (missing, sorted(scoped)))
+    # P0-3（QC-R4）：Step02b 侧同样按媒体策略/镜头范围/分镜合同重算必检帧对；
+    # 缺失或空 visual_continuity 不允许放行（合法单首帧模式无必检帧对时自然放行）。
+    _looks_product = (
+        str((report or {}).get("schema_version") or "").startswith(
+            "step02a.product_acceptance")
+        or (report or {}).get("report_type") == "product_acceptance"
+        or isinstance((report or {}).get("outputs"), dict)
+    )
+    if _looks_product and isinstance(script, dict):
+        from step02a_frame_gen.continuity_acceptance import continuity_binding_problems
+        _binding_problems = continuity_binding_problems(
+            report, script=script, output_indices=only_indices,
+            policy_source=_policy_source,
+        )
+        if _binding_problems:
+            raise QualityGateError(
+                "step02a visual_continuity binding failed: "
+                + "; ".join(_binding_problems[:5])
+            )
 
 
 def main(options=None, ctx=None):
