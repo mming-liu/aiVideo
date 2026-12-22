@@ -704,6 +704,8 @@ def run_v2_chapter_pipeline(
         current_ir = ir
         trial_records: list[dict] = []
         compiled_ok = False
+        acc_resolved: list = []
+        acc_patch_history: list = []
         for resume_round in range(max(0, int(max_compile_resume_rounds)) + 1):
             try:
                 _compile_cb = compile_patch_cb
@@ -766,15 +768,17 @@ def run_v2_chapter_pipeline(
                 last_error = exc
                 progress = getattr(trial_repair, "last_compile_progress", {}) if "trial_repair" in locals() else {}
                 if progress.get("last_progressed_ir") is not None:
+                    acc_resolved.extend(progress.get("resolved_issues") or [])
+                    acc_patch_history.extend(progress.get("patch_history") or [])
                     resumable_candidate = {
                         "status": "RESUMABLE_UNCOMPILED",
                         "plan_sha256": progress.get("plan_sha256"),
                         "identity": progress.get("identity"),
                         "baseline_ir_sha256": progress.get("baseline_ir_sha256"),
                         "candidate_ir_sha256": progress.get("candidate_ir_sha256"),
-                        "resolved_issues": progress.get("resolved_issues"),
+                        "resolved_issues": list(acc_resolved),
                         "residual_issue": progress.get("residual_issue"),
-                        "patch_history": progress.get("patch_history"),
+                        "patch_history": list(acc_patch_history),
                         "stalled_reason": progress.get("stalled_reason"),
                     }
                 can_resume = (
@@ -822,6 +826,18 @@ def run_v2_chapter_pipeline(
             setattr(last_error, "call_counters", dict(call_counters))
         raise last_error if last_error is not None else RuntimeError("Director IR authoring failed")
 
+    _formal_tx_names = (
+        "script_result.json",
+        "step01_commit.json",
+        "step01_quality.json",
+        "step01_audit.json",
+        "step01_adoption.json",
+        "chapter_handoff.json",
+    )
+    _prev_formal_bytes = {
+        name: (target_dir / name).read_bytes() if (target_dir / name).is_file() else None
+        for name in _formal_tx_names
+    }
     saved, summary = commit_cb(
         candidate,
         novel_text,
@@ -866,6 +882,14 @@ def run_v2_chapter_pipeline(
         sub_result["replan_rounds"] = int(sub_result.get("replan_rounds", 0)) + replan_rounds
         return sub_result
 
+    frozen_replan_required = bool(summary.get("status") != "COMMITTED" and replan_reqs and plan is not None)
+    if frozen_replan_required:
+        print(
+            f"[STEP01-V2] frozen_plan mode: planning-layer replan required ({len(replan_reqs)} items); "
+            "frozen plan is preserved without silent replacement.",
+            flush=True,
+        )
+
     result = {
         "status": summary.get("status", "BLOCK"),
         "revision": summary.get("revision", ""),
@@ -879,6 +903,7 @@ def run_v2_chapter_pipeline(
         "next_handoff_path": "",
         "replan_requests": replan_reqs,
         "replan_rounds": replan_rounds,
+        "replan_required_in_frozen_mode": frozen_replan_required,
         "summary": summary,
     }
     audit_telemetry = list(getattr(repair, "audit_telemetry", ()))
@@ -905,7 +930,7 @@ def run_v2_chapter_pipeline(
                 require_handoff=verify_next_handoff,
             )
         except Exception as pub_exc:
-            # V2-R6: atomic rollback of V2 artifacts on publish/read-back failure & save blocked snapshot
+            # V2-R6 / R8-10: atomic rollback of V2 + formal committed artifacts on publish/read-back failure
             if prev_ir_bytes is not None:
                 _persist_bytes_atomic(ir_path, prev_ir_bytes)
             elif ir_path.exists():
@@ -914,6 +939,12 @@ def run_v2_chapter_pipeline(
                 _persist_bytes_atomic(handoff_path, prev_handoff_bytes)
             elif handoff_path.exists():
                 handoff_path.unlink()
+            for _fname, _fbytes in _prev_formal_bytes.items():
+                _fpath = target_dir / _fname
+                if _fbytes is not None:
+                    _persist_bytes_atomic(_fpath, _fbytes)
+                elif _fpath.exists():
+                    _fpath.unlink()
             _persist_json_atomic(target_dir / DIRECTOR_IR_BLOCKED_FILENAME, {
                 "status": "PUBLISH_FAILED",
                 "publish_error": str(pub_exc),

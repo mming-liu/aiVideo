@@ -184,13 +184,17 @@ def _compact_frame_evidence(projected_shot, scoped_tokens):
             filtered = {}
             for fk, rows in val.items():
                 if isinstance(rows, list):
-                    filtered[fk] = [
-                        r for r in rows
-                        if not isinstance(r, dict)
-                        or r.get("on_screen") is True
-                        or r.get("name") in scoped_tokens
-                        or r.get("id") in scoped_tokens
-                    ]
+                    kept = []
+                    for idx, r in enumerate(rows):
+                        if not isinstance(r, dict):
+                            kept.append(r)
+                        elif (
+                            r.get("on_screen") is True
+                            or r.get("name") in scoped_tokens
+                            or r.get("id") in scoped_tokens
+                        ):
+                            kept.append({"orig_index": idx, "source_path": f"frame_layouts.{fk}[{idx}]", **r})
+                    filtered[fk] = kept
                 else:
                     filtered[fk] = rows
             out[k] = filtered
@@ -198,23 +202,28 @@ def _compact_frame_evidence(projected_shot, scoped_tokens):
             filtered = {}
             for fk, rows in val.items():
                 if isinstance(rows, list):
-                    filtered[fk] = [
-                        r for r in rows
-                        if not isinstance(r, dict)
-                        or r.get("id") in scoped_tokens
-                        or r.get("label") in scoped_tokens
-                        or r.get("holder") in scoped_tokens
-                    ]
+                    kept = []
+                    for idx, r in enumerate(rows):
+                        if not isinstance(r, dict):
+                            kept.append(r)
+                        elif (
+                            r.get("id") in scoped_tokens
+                            or r.get("label") in scoped_tokens
+                            or r.get("holder") in scoped_tokens
+                        ):
+                            kept.append({"orig_index": idx, "source_path": f"frame_prop_states.{fk}[{idx}]", **r})
+                    filtered[fk] = kept
                 else:
                     filtered[fk] = rows
             out[k] = filtered
         elif k == "director_prop_availability" and isinstance(val, list):
-            out[k] = [
-                r for r in val
-                if not isinstance(r, dict)
-                or r.get("id") in scoped_tokens
-                or r.get("label") in scoped_tokens
-            ]
+            kept = []
+            for idx, r in enumerate(val):
+                if not isinstance(r, dict):
+                    kept.append(r)
+                elif r.get("id") in scoped_tokens or r.get("label") in scoped_tokens:
+                    kept.append({"orig_index": idx, "source_path": f"director_prop_availability[{idx}]", **r})
+            out[k] = kept
         else:
             out[k] = val
     return out

@@ -181,7 +181,7 @@ def classify_carrier_problems(answer: dict | None, problems: list | None) -> dic
         )
         if not valid_target:
             if code == "lightweight_fact_target_invalid":
-                # 优先从 carriers[0] 借用合法事件/节拍锚点；否则开放全部事件供 fact_edits 定点修正
+                # 优先从 carriers[0] 借用合法事件/节拍锚点；若无合法锚点则判结构不可表达，绝不开放全部事件
                 cars = fact.get("carriers") if isinstance(fact.get("carriers"), list) else []
                 c0 = cars[0] if cars and isinstance(cars[0], dict) else {}
                 ce, cb = c0.get("event"), c0.get("beat")
@@ -426,6 +426,11 @@ def apply_carrier_repair(
         ):
             problems.append(_problem("carrier_repair_fact_invalid", f"facts[{fi - 1}]", "event/beat 越界"))
             continue
+        if ev not in allowed_events:
+            problems.append(
+                _problem("carrier_repair_scope_violation", f"facts[{fi - 1}]", f"禁止将事实越权重绑定到未授权事件 events[{ev}]")
+            )
+            continue
         fact_obj = facts[fi - 1]
         fact_obj["carrier"] = car
         fact_obj["event"] = ev
@@ -446,6 +451,15 @@ def apply_carrier_repair(
                     or not (1 <= cb <= len((events[ce - 1] or {}).get("beats") or []))
                 ):
                     problems.append(_problem("carrier_repair_fact_invalid", f"facts[{fi - 1}].carriers", "carriers 指向越界"))
+                    continue
+                if ce not in allowed_events:
+                    problems.append(
+                        _problem(
+                            "carrier_repair_scope_violation",
+                            f"facts[{fi - 1}].carriers",
+                            f"禁止将 carriers 越权重绑定到未授权事件 events[{ce}]",
+                        )
+                    )
                     continue
                 norm_cars.append({"event": ce, "beat": cb})
             if norm_cars:
