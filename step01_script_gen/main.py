@@ -29,7 +29,7 @@ sys.path.insert(0, str(_PROJECT_ROOT))
 # 在 main() 里再设 env 已经晚了（会静默用错章）。守卫见 shared/run_scope.bootstrap 文档。
 if __name__ == "__main__":
     from shared.run_scope import bootstrap as _bootstrap_scope
-    _bootstrap_scope("step01 分镜脚本生成", presentation_mode=True, episode=True)
+    _bootstrap_scope("step01 分镜脚本生成", presentation_mode=True, episode=True, step01_engine=True)
 
 # <split:generated>
 # 编排实现已按职责拆到 step01_script_gen/orchestrator/；本文件保留入口 main()。
@@ -89,6 +89,81 @@ def _presentation_mode_argv(argv=None) -> str:
     if _i + 1 >= len(_av):
         raise ValueError("--presentation-mode 缺少取值（legacy_audio|screen_hybrid）")
     return _av[_i + 1]
+
+
+def _step01_engine_argv(argv=None) -> str:
+    """早期解析 `--step01-engine`（v2 默认，v1 回退）。"""
+    import sys as _sys
+    _av = list(_sys.argv[1:] if argv is None else argv)
+    _flag = "--step01-engine"
+    for _tok in _av:
+        if isinstance(_tok, str) and _tok.startswith(_flag + "="):
+            val = _tok.split("=", 1)[1]
+            if not val:
+                raise ValueError("--step01-engine 缺少取值（v2|v1）")
+            return val
+    if _flag not in _av:
+        return ""
+    _i = _av.index(_flag)
+    if _i + 1 >= len(_av):
+        raise ValueError("--step01-engine 缺少取值（v2|v1）")
+    return _av[_i + 1]
+
+
+def resolve_step01_engine(argv=None) -> str:
+    """解析生效的 Step01 引擎：CLI `--step01-engine` > 环境变量 `STEP01_ENGINE` > 默认 `v2`。"""
+    raw = _step01_engine_argv(argv) or os.getenv("STEP01_ENGINE", "")
+    engine = str(raw or "v2").strip().lower() or "v2"
+    if engine not in ("v1", "v2"):
+        raise ValueError(f"非法 Step01 引擎 {engine!r}（仅支持 v2|v1）")
+    return engine
+
+
+def _run_step01_v2_main(*, novel_text: str, preset_outline=None) -> int:
+    """Step01 V2 正式生产入口（默认引擎）：复用 single-flight 锁、台账与统一提交门。"""
+    from shared.paths import book_index as _book_index, book_name as _book_name, chapter_dir as _chapter_dir
+    from step01_v2.production import run_v2_chapter_pipeline
+
+    chap_idx = int(_mrt.NOVEL_CHAPTER)
+    identity = {
+        "book_name": _book_name(),
+        "book_index": int(_book_index()),
+        "chapter_index": chap_idx,
+    }
+    prior_dir = None
+    if chap_idx > 1:
+        cand = _chapter_dir(chapter=chap_idx - 1)
+        if cand.exists():
+            prior_dir = cand
+    allow_time_jump = str(os.getenv("STEP01_V2_ALLOW_TIME_JUMP", "1")).strip().lower() not in ("0", "false", "no")
+    _mrt._logger.info(
+        f"[STEP01-V2] 启动导演 IR V2 生产流水线: {identity['book_name']} 第{chap_idx}章 "
+        f"(prior_dir={prior_dir or 'none'})"
+    )
+    res = run_v2_chapter_pipeline(
+        identity=identity,
+        novel_text=novel_text,
+        chapter_dir=_mrt.CHAPTER_DIR,
+        plan=preset_outline,
+        prior_dir=prior_dir,
+        allow_time_jump=allow_time_jump,
+        commit_fn=_mcm._commit_step01_outputs,
+        compile_limit=2,
+        audit_limit=2,
+        author_retries=2,
+        verify_next_handoff=True,
+    )
+    status = str(res.get("status") or "BLOCK")
+    rev = str(res.get("revision") or "")
+    _mrt._logger.info(
+        f"[STEP01-V2] 完成: status={status} revision={rev} "
+        f"next_handoff_ready={bool(res.get('next_handoff_ready'))}"
+    )
+    _mrt._console(
+        f"  [STEP01-V2] status={status} revision={rev} "
+        f"next_handoff_ready={bool(res.get('next_handoff_ready'))}"
+    )
+    return 0 if status == "COMMITTED" else 1
 
 
 _normalize_speech_text_spans = _mps._normalize_speech_text_spans
@@ -203,6 +278,8 @@ def main() -> int:
     _cli_mode = presentation_mode(_presentation_mode_argv())
     globals()["PRESENTATION_MODE"] = _cli_mode
     os.environ["STEP01_PRESENTATION_MODE"] = _cli_mode
+    _step01_engine = resolve_step01_engine()
+    os.environ["STEP01_ENGINE"] = _step01_engine
 
     _mrt._logger.separator()
     _mrt._logger.info("  步骤1: 分镜脚本生成 (v6.0)")
@@ -269,6 +346,10 @@ def main() -> int:
                 _ep_idx_now = None
         _preset_outline, _preset_subplan_digest = _load_episode_subplan(
             _mrt.CHAPTER_DIR, novel_text) if _ep_idx_now is not None else (None, "")
+
+        # Step01 V2 正式接入（默认 v2；通过 --step01-engine v1 或 STEP01_ENGINE=v1 随时回退 V1）
+        if _step01_engine == "v2" and not getattr(_mrt, "AUDIT_ONLY", False) and str(os.getenv("STEP01_AUDIT_ONLY", "0")).strip() != "1":
+            return _run_step01_v2_main(novel_text=novel_text, preset_outline=_preset_outline)
 
         # 加载角色库（v6.1 新增）
         _baseline_character_bank = _mrt.CharacterBank()

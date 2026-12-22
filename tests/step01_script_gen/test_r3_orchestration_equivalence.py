@@ -49,6 +49,7 @@ def _sample_script(title: str = "测试脚本", *, rev: str = "rev_base") -> dic
 def _setup_main_env(tmp_path: Path, monkeypatch):
     from step01_script_gen import main as m
 
+    monkeypatch.setenv("STEP01_ENGINE", "v1")
     ch_dir = tmp_path / "chapter_001"
     ch_dir.mkdir(parents=True, exist_ok=True)
     script_file = ch_dir / "script_result.json"

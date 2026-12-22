@@ -391,6 +391,9 @@ def _main_gap(monkeypatch, tmp_path, first, novel, seen, *, plan=None):
         def load(self):
             pass
 
+        def clone_in_memory(self):
+            return self
+
     for key, value in {
         "CHAPTER_DIR": tmp_path, "SCRIPT_FILE": tmp_path / "script_result.json",
         "NOVEL_CHAPTER": 1, "CharacterBank": Bank, "SceneObjectsBank": Bank,
@@ -405,6 +408,7 @@ def _main_gap(monkeypatch, tmp_path, first, novel, seen, *, plan=None):
     monkeypatch.setattr(runtime, "_runtime_path", lambda name: tmp_path / name)
     monkeypatch.setattr(runtime, "_REAL_STDOUT", sys.stdout)
     monkeypatch.setattr(sys, "argv", ["step01_script_gen.main"])
+    monkeypatch.setenv("STEP01_ENGINE", "v1")
     monkeypatch.delenv("STEP01_EPISODE", raising=False)
     monkeypatch.setattr(generation, "read_chapter", lambda *a, **k: novel)
     def unexpected_read(*_args, **_kwargs):

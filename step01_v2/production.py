@@ -296,6 +296,109 @@ def _persist_json_atomic(path: Path, payload: dict) -> None:
     atomic_dump_json(path, payload, ensure_ascii=False, indent=2)
 
 
+def _align_speech_window_durations(
+    ir: dict,
+    plan: dict,
+    *,
+    max_extend_ms: int = 2500,
+) -> dict:
+    """Deterministically expand slightly under-allocated speech windows before compile.
+
+    Preserves all speech text, spans, voice_refs, framing, and events, and leaves
+    `compile_chapter()` strict. Only adjusts windows where the deterministic speech
+    duration estimate exceeds the window length by `0 < delta <= max_extend_ms`
+    and the shot has no `mouth_blocks` (so no mouth-block conflict can be introduced).
+    """
+    if not isinstance(ir, dict) or not isinstance(ir.get("shots"), list):
+        return ir
+    try:
+        from math import ceil
+        from step01_script_gen.timecode import estimate_speech_duration
+        from .chapter import _locked_voices
+
+        voices = _locked_voices(ir, plan)
+    except Exception:
+        return ir
+
+    adjusted = deepcopy(ir)
+    for shot in adjusted["shots"]:
+        if not isinstance(shot, dict):
+            continue
+        speech_list = shot.get("speech")
+        if not isinstance(speech_list, list) or not speech_list:
+            continue
+        if shot.get("mouth_blocks"):
+            continue
+        dur = shot.get("duration_ms")
+        segments = shot.get("segments")
+        if (
+            type(dur) is not int
+            or dur < 1
+            or not isinstance(segments, list)
+            or not segments
+            or not isinstance(segments[-1], dict)
+            or type(segments[-1].get("end_ms")) is not int
+        ):
+            continue
+
+        new_windows = deepcopy(speech_list)
+        changed = False
+        valid = True
+        prev_end = 0
+        for win in new_windows:
+            if not isinstance(win, dict):
+                valid = False
+                break
+            ref = win.get("voice_ref")
+            span = win.get("text_span")
+            start_ms = win.get("start_ms")
+            end_ms = win.get("end_ms")
+            if (
+                not isinstance(ref, str)
+                or ref not in voices
+                or not isinstance(span, list)
+                or len(span) != 2
+                or type(span[0]) is not int
+                or type(span[1]) is not int
+                or type(start_ms) is not int
+                or type(end_ms) is not int
+                or end_ms <= start_ms
+            ):
+                valid = False
+                break
+            if start_ms < prev_end:
+                shift = prev_end - start_ms
+                start_ms += shift
+                end_ms += shift
+                win["start_ms"] = start_ms
+                win["end_ms"] = end_ms
+                changed = True
+            text = voices[ref]["text"]
+            if not (0 <= span[0] < span[1] <= len(text)):
+                valid = False
+                break
+            piece = text[span[0] : span[1]]
+            need_ms = ceil(float(estimate_speech_duration(piece) or 0) * 1000)
+            room_ms = end_ms - start_ms
+            delta = need_ms - room_ms
+            if delta > max_extend_ms:
+                valid = False
+                break
+            if delta > 0:
+                end_ms += delta
+                win["end_ms"] = end_ms
+                changed = True
+            prev_end = end_ms
+
+        if valid and changed:
+            shot["speech"] = new_windows
+            if prev_end > dur:
+                shot["duration_ms"] = prev_end
+                segments[-1]["end_ms"] = prev_end
+
+    return adjusted
+
+
 def run_v2_chapter_pipeline(
     *,
     identity: dict,
@@ -371,6 +474,7 @@ def run_v2_chapter_pipeline(
         ir["schema"] = DIRECTOR_SCHEMA
         ir["identity"] = deepcopy(identity)
         ir["plan_sha256"] = plan_bundle["plan_sha256"]
+        ir = _align_speech_window_durations(ir, frozen_plan)
         try:
             trial_repair = DirectorRepair(
                 ir,

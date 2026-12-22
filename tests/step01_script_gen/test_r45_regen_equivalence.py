@@ -218,6 +218,7 @@ def _gap_harness(tmp_path, monkeypatch, *, handler, prev_climax, new_climax,
                 return handler(req)
         return _Svc()
 
+    monkeypatch.setenv("STEP01_ENGINE", "v1")
     monkeypatch.setattr(m._mrt, "create_service", _create_service)
     _real_parse = m._mrt.parse_response
 
