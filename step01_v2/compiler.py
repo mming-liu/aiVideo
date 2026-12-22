@@ -416,6 +416,60 @@ def _segment_sample(frame, segments, path):
     return start + offset
 
 
+def _validate_frame_intent(raw, names, labels, snapshot: Frame, path: str) -> None:
+    """Verify optional structured frame intent against replayed ledger state (V2-R2)."""
+    data = _object(raw, path, optional=("visible_actors", "active_props", "mentioned_only_actors"))
+
+    def _unique_refs(field_name: str, registry: dict) -> list[str]:
+        f_path = f"{path}.{field_name}"
+        items = _list(data.get(field_name, []), f_path)
+        resolved = [_ref(item, registry, f"{f_path}[{idx}]") for idx, item in enumerate(items)]
+        if len(set(resolved)) != len(resolved):
+            raise SpatialIrError("INVALID_IR", f_path, f"Duplicate IDs in {field_name}")
+        return resolved
+
+    visible_actors = _unique_refs("visible_actors", names)
+    mentioned_only = _unique_refs("mentioned_only_actors", names)
+    active_props = _unique_refs("active_props", labels)
+
+    overlap = sorted(set(visible_actors) & set(mentioned_only))
+    if overlap:
+        raise SpatialIrError(
+            "INTENT_CONFLICT",
+            path,
+            f"Actors cannot be both visible_actors and mentioned_only_actors: {overlap}",
+        )
+
+    for aid in visible_actors:
+        loc = snapshot.actors[aid]
+        if loc is None:
+            raise SpatialIrError(
+                "INTENT_ACTOR_ABSENT",
+                f"{path}.visible_actors",
+                f"Actor '{aid}' declared visible in frame intent is currently absent; "
+                f"place in initial.actors or emit an enter event",
+            )
+        view = snapshot.view_of_actor(aid)
+        if view != "on_screen":
+            raise SpatialIrError(
+                "INTENT_ACTOR_NOT_ON_SCREEN",
+                f"{path}.visible_actors",
+                f"Actor '{aid}' declared visible in frame intent has framing view '{view}' "
+                f"(at {loc.space_id}/{loc.region_id}, camera frames {snapshot.framing.space_id}); "
+                f"emit a move event or adjust framing",
+            )
+
+    for pid in active_props:
+        prop = snapshot.props[pid]
+        if prop.state in UNLOCATED:
+            raise SpatialIrError(
+                "INTENT_PROP_UNLOCATED",
+                f"{path}.active_props",
+                f"Prop '{pid}' declared active in frame intent has unlocated state '{prop.state}'; "
+                f"emit a set_prop event or declare its initial state",
+            )
+
+
 def _replay(source, *, chapter=False) -> Replay:
     required = ("schema", "spaces", "actors", "props", "initial", "shots")
     chapter_fields = ("identity", "plan_sha256")
@@ -488,7 +542,7 @@ def _replay(source, *, chapter=False) -> Replay:
         transitions: list[dict] = []
         for i, (fid, (where, frame_raw)) in enumerate(zip(frame_ids, entries)):
             required = ("framing", "visual_note")
-            optional = ("handoff_marks",) if frame_owned else ()
+            optional = ("handoff_marks", "intent") if frame_owned else ()
             if frame_owned and fid not in FRAME_IDS:
                 required += ("segment_index",)
                 optional += ("position", "offset_ms")
@@ -530,6 +584,8 @@ def _replay(source, *, chapter=False) -> Replay:
                 if snapshot.view_of_actor(visible) != "on_screen":
                     raise SpatialIrError("VISIBLE_ACTOR_WITHOUT_COVERAGE", where + ".framing.visible_actor_ids",
                                          "Explicit visibility needs a present actor at a covered region")
+            if frame_owned and "intent" in frame:
+                _validate_frame_intent(frame["intent"], names, labels, snapshot, where + ".intent")
             frames.append(snapshot)
         shots.append(Shot(duration, tuple(frames), tuple(transitions), lane, switch))
     if not shots:

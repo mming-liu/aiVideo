@@ -1585,7 +1585,8 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                                         prior_handoff: dict | None = None,
                                         budget_max: float | None = None,
                                         known_characters: "list[str] | tuple[str, ...] | None" = None,
-                                        character_address_forms: "dict[str, list[dict]] | None" = None) -> dict:
+                                        character_address_forms: "dict[str, list[dict]] | None" = None,
+                                        replan_feedback: "list[dict] | None" = None) -> dict:
     """轻量大纲：至多 `MAX_ATTEMPTS` 次请求；返回与 `generate_outline_result` 同形的结果.
 
     失败（调用失败 / 局部修订未通过 / 过截止）不发分镜请求：`executable=False`，
@@ -1629,6 +1630,18 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             + "所有角色名必须逐字精确复制本名册 `identifier` 或已登记 `address_forms`，严禁改写同音字或异体字，"
             + "注意区分不同人物/场景的称谓，严禁另起未登记新名）\n"
             + "、".join(_roster_items)
+        )
+    _replan_items = [item for item in (replan_feedback or ()) if isinstance(item, dict)]
+    if _replan_items:
+        _replan_lines = [
+            f"- [{item.get('code', 'replan')}] entity={item.get('entity_id', '')} "
+            f"shot={item.get('shot_id', '')} detail={item.get('detail') or item.get('message') or item.get('return_path') or ''}"
+            for item in _replan_items
+        ]
+        prompt = (
+            prompt
+            + "\n\n## 导演/终审回流修订要求（必须在本轮规划中直接修正载体/声音分配，不得原样沿用导致阻塞的旧方案）\n"
+            + "\n".join(_replan_lines)
         )
     _cpath = cache_path_for(cache_path)
     _key = _cache_key(prompt, model)

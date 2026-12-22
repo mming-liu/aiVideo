@@ -26,7 +26,8 @@ actors 每项 {id,name}，props 每项 {id,label}；initial 为 {actors:{角色I
 为两种未定位状态编造位置或持有人是错误；制成或首次确认占位时，用正常事件记录并交代依据。
 shots 每项 {duration_ms,frames,segments,beat_refs,visual,timeline?,speech?,mouth_blocks?}；镜头上不写 events。
 segments 每项 {end_ms,motion}，首段从 0 开始，段尾严格递增，末段恰好等于 duration_ms；motion 只写该段画面动作，不另写时标。
-frames 是对象，必须有 first 和 last 两个独立端点，不是数组。每个端点 {framing,visual_note,events}，自动取 0 和 duration_ms。
+frames 是对象，必须有 first 和 last 两个独立端点，不是数组。每个端点 {framing,visual_note,events,intent?}，自动取 0 和 duration_ms。
+intent 可选，为 {visible_actors?:[角色ID],active_props?:[道具ID],mentioned_only_actors?:[角色ID]}：有角色出镜或道具参与动作时建议填 intent，编译器会核验 visible_actors 确实在场且画内可见、active_props 已定位；仅被口头提及或误判的角色写进 mentioned_only_actors（不要为此伪造 enter）。
 即使固定机位也须同时给出 first 与 last，描述各自观察到的时点，不得只写一帧。frames.samples 可选，为中间帧数组。
 samples 每项 {segment_index,position,framing,visual_note,events}。segment_index 从 0 编号；position 使用 early/mid/late，
 即该段内部约 25%/50%/75%，缺省为 mid。只采样该段实际可见内容。例：第二段居中写 {"segment_index":1,"position":"mid"}。

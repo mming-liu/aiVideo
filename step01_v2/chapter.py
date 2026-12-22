@@ -85,13 +85,19 @@ def _speaker_visible(shot, token, actor_id, path):
         view = a.view_of_actor(actor_id)
         claimed = token["speaker_visibility"]
         bad = ((view == "on_screen" and claimed == speech.SPEAKER_OFF_SCREEN)
-               or (view == "outside_frame" and claimed == speech.SPEAKER_ON_SCREEN))
+               or (view != "on_screen" and claimed == speech.SPEAKER_ON_SCREEN))
         if bad:
             if a.actors[actor_id] is None:
                 detail = (
                     f"Window contradicts the known framing of the speaker "
                     f"(actor '{actor_id}' is currently absent; place in initial.actors "
                     f"or emit an enter event before speaking on_screen)"
+                )
+            elif claimed == speech.SPEAKER_ON_SCREEN and view == "unknown":
+                detail = (
+                    f"Window contradicts the known framing of the speaker "
+                    f"(actor '{actor_id}' framing view is 'unknown'; positive on_screen "
+                    f"framing evidence is required for on_screen speech)"
                 )
             else:
                 detail = (

@@ -35,6 +35,7 @@ from .handoff import (
 from .repair import AUDIT_REPAIR_PROMPT, DirectorRepair
 
 DIRECTOR_IR_FILENAME = "director_ir.json"
+DIRECTOR_IR_BLOCKED_FILENAME = "director_ir.blocked.json"
 DIRECTOR_HANDOFF_FILENAME = "director_handoff.json"
 
 
@@ -79,20 +80,23 @@ def prepare_frozen_plan(
     service=None,
     known_characters=None,
     character_address_forms=None,
+    replan_feedback: list[dict] | None = None,
 ) -> dict:
     """Bind a frozen plan (existing or freshly planned) and its deterministic voice index."""
     if plan is None:
         from step01_script_gen.lightweight_plan import generate_lightweight_outline_result
 
-        result = generate_lightweight_outline_result(
-            novel_text,
-            model=model,
-            cache_path=str(cache_path) if cache_path is not None else None,
-            service=service,
-            prior_handoff=prior_handoff,
-            known_characters=known_characters,
-            character_address_forms=character_address_forms,
-        )
+        outline_kwargs: dict = {
+            "model": model,
+            "cache_path": str(cache_path) if cache_path is not None else None,
+            "service": service,
+            "prior_handoff": prior_handoff,
+            "known_characters": known_characters,
+            "character_address_forms": character_address_forms,
+        }
+        if replan_feedback:
+            outline_kwargs["replan_feedback"] = deepcopy(replan_feedback)
+        result = generate_lightweight_outline_result(novel_text, **outline_kwargs)
         plan_obj = None
         if isinstance(result, dict):
             plan_obj = result.get("plan") if isinstance(result.get("plan"), dict) else result.get("outline")
@@ -313,6 +317,81 @@ def _persist_json_atomic(path: Path, payload: dict) -> None:
     atomic_dump_json(path, payload, ensure_ascii=False, indent=2)
 
 
+def _persist_bytes_atomic(path: Path, data: bytes) -> None:
+    import os
+    import tempfile
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_name, path)
+    except Exception:
+        try:
+            os.unlink(tmp_name)
+        except OSError:
+            pass
+        raise
+
+
+def verify_committed_v2_artifacts(
+    chapter_dir: str | Path,
+    *,
+    expected_plan_sha256: str = "",
+    expected_ir_sha256: str = "",
+    expected_script_revision: str = "",
+    require_handoff: bool = False,
+) -> dict:
+    """V2-R6: independently read back and verify committed director_ir & director_handoff binding."""
+    directory = Path(chapter_dir)
+    ir_path = directory / DIRECTOR_IR_FILENAME
+    if not ir_path.is_file():
+        raise ValueError(f"Missing committed {DIRECTOR_IR_FILENAME}: {ir_path}")
+    ir_doc = json.loads(ir_path.read_text(encoding="utf-8"))
+    ir_sha = plan_digest(ir_doc)
+    if expected_ir_sha256 and ir_sha != expected_ir_sha256:
+        raise ValueError(f"Read-back director_ir digest mismatch: {ir_sha} != {expected_ir_sha256}")
+    if expected_plan_sha256 and ir_doc.get("plan_sha256") != expected_plan_sha256:
+        raise ValueError(
+            f"Read-back director_ir plan_sha256 mismatch: {ir_doc.get('plan_sha256')} != {expected_plan_sha256}"
+        )
+    handoff_sha = ""
+    handoff_path = directory / DIRECTOR_HANDOFF_FILENAME
+    if require_handoff:
+        if not handoff_path.is_file():
+            raise ValueError(f"Missing committed {DIRECTOR_HANDOFF_FILENAME}: {handoff_path}")
+        handoff_doc = json.loads(handoff_path.read_text(encoding="utf-8"))
+        if not isinstance(handoff_doc, dict) or not handoff_doc.get("schema"):
+            raise ValueError(f"Invalid read-back {DIRECTOR_HANDOFF_FILENAME}")
+        binding = handoff_doc.get("source_binding")
+        if not isinstance(binding, dict):
+            raise ValueError(f"Read-back {DIRECTOR_HANDOFF_FILENAME} missing source_binding")
+        if binding.get("ir_sha256") != ir_sha:
+            raise ValueError(
+                f"Read-back handoff ir_sha256 mismatch: {binding.get('ir_sha256')} != {ir_sha}"
+            )
+        if expected_plan_sha256 and binding.get("plan_sha256") != expected_plan_sha256:
+            raise ValueError(
+                f"Read-back handoff plan_sha256 mismatch: {binding.get('plan_sha256')} != {expected_plan_sha256}"
+            )
+        if expected_script_revision and binding.get("script_revision") != expected_script_revision:
+            raise ValueError(
+                f"Read-back handoff script_revision mismatch: {binding.get('script_revision')} != {expected_script_revision}"
+            )
+        handoff_sha = plan_digest(handoff_doc)
+    return {"ir_sha256": ir_sha, "handoff_sha256": handoff_sha}
+
+
+def classify_v2_replan_backflow(summary: dict) -> list[dict]:
+    """V2-R5: extract planning-layer backflow requests from commit summary."""
+    if not isinstance(summary, dict):
+        return []
+    return [dict(r) for r in (summary.get("replan_requests") or []) if isinstance(r, dict)]
+
+
 def _align_speech_window_durations(
     ir: dict,
     plan: dict,
@@ -521,6 +600,8 @@ def run_v2_chapter_pipeline(
     compile_limit: int = 2,
     audit_limit: int = 2,
     author_retries: int = 1,
+    replan_limit: int = 0,
+    replan_feedback: list[dict] | None = None,
     verify_next_handoff: bool = True,
 ) -> dict:
     """Execute the full opt-in Step01 V2 chapter pipeline (V2-P2 -> V2-P3 -> V2-P4).
@@ -545,6 +626,7 @@ def run_v2_chapter_pipeline(
         plan=plan,
         prior_handoff=prior_ctx["handoff"] if prior_ctx is not None else None,
         model=model,
+        replan_feedback=replan_feedback,
     )
     frozen_plan = plan_bundle["plan"]
 
@@ -564,6 +646,7 @@ def run_v2_chapter_pipeline(
 
     last_error: Exception | None = None
     repair: DirectorRepair | None = None
+    repair_records: list[dict] = []
     candidate: dict | None = None
     feedback = ""
     prev_ir: dict | None = None
@@ -592,6 +675,7 @@ def run_v2_chapter_pipeline(
         ir = _normalize_authored_ir_defaults(ir)
         ir = _align_speech_window_durations(ir, frozen_plan)
         try:
+            trial_records: list[dict] = []
             trial_repair = DirectorRepair(
                 ir,
                 frozen_plan,
@@ -599,6 +683,7 @@ def run_v2_chapter_pipeline(
                 request_audit_patch=audit_patch_cb,
                 compile_limit=compile_limit,
                 audit_limit=audit_limit,
+                record=lambda kind, payload: trial_records.append({"kind": kind, **deepcopy(payload)}),
             )
             trial_candidate = trial_repair.compile_initial()
             compiled_ir = trial_repair.source_for(trial_candidate)
@@ -619,6 +704,7 @@ def run_v2_chapter_pipeline(
                         allow_time_jump=allow_time_jump,
                     )
             repair = trial_repair
+            repair_records = trial_records
             candidate = trial_candidate
             last_error = None
             break
@@ -655,6 +741,40 @@ def run_v2_chapter_pipeline(
         director_repair=repair,
         audit_model=audit_model,
     )
+    replan_reqs = classify_v2_replan_backflow(summary)
+    replan_rounds = 0
+    if (
+        summary.get("status") != "COMMITTED"
+        and replan_reqs
+        and int(replan_limit) > 0
+        and plan is None
+    ):
+        # V2-R5: planning-layer responsibility backflow with fresh plan_sha256 & voice index.
+        replan_rounds = 1
+        sub_result = run_v2_chapter_pipeline(
+            identity=identity,
+            novel_text=novel_text,
+            chapter_dir=target_dir,
+            plan=None,
+            prior_dir=prior_dir,
+            prior_ir_path=prior_ir_path,
+            prior_plan_path=prior_plan_path,
+            allow_time_jump=allow_time_jump,
+            author_fn=author_fn,
+            compile_patch_fn=compile_patch_fn,
+            audit_patch_fn=audit_patch_fn,
+            commit_fn=commit_fn,
+            model=model,
+            audit_model=audit_model,
+            compile_limit=compile_limit,
+            audit_limit=audit_limit,
+            author_retries=author_retries,
+            replan_limit=max(0, int(replan_limit) - 1),
+            replan_feedback=replan_reqs,
+            verify_next_handoff=verify_next_handoff,
+        )
+        sub_result["replan_rounds"] = int(sub_result.get("replan_rounds", 0)) + replan_rounds
+        return sub_result
 
     result = {
         "status": summary.get("status", "BLOCK"),
@@ -666,21 +786,80 @@ def run_v2_chapter_pipeline(
         "ir_path": "",
         "next_handoff_ready": False,
         "next_handoff_path": "",
+        "replan_requests": replan_reqs,
+        "replan_rounds": replan_rounds,
         "summary": summary,
     }
+    audit_telemetry = list(getattr(repair, "audit_telemetry", ()))
 
     if summary.get("status") == "COMMITTED":
         final_ir = repair.source_for(saved)
         ir_sha = plan_digest(final_ir)
         ir_path = target_dir / DIRECTOR_IR_FILENAME
-        _persist_json_atomic(ir_path, final_ir)
+        handoff_path = target_dir / DIRECTOR_HANDOFF_FILENAME
+        prev_ir_bytes = ir_path.read_bytes() if ir_path.is_file() else None
+        prev_handoff_bytes = handoff_path.read_bytes() if handoff_path.is_file() else None
+        try:
+            _persist_json_atomic(ir_path, final_ir)
+            if verify_next_handoff:
+                next_handoff = build_bound_handoff(final_ir, frozen_plan, target_dir)
+                _persist_json_atomic(handoff_path, next_handoff)
+            elif handoff_path.exists():
+                handoff_path.unlink()
+            verify_committed_v2_artifacts(
+                target_dir,
+                expected_plan_sha256=plan_bundle["plan_sha256"],
+                expected_ir_sha256=ir_sha,
+                expected_script_revision=str(summary.get("revision") or ""),
+                require_handoff=verify_next_handoff,
+            )
+        except Exception as pub_exc:
+            # V2-R6: atomic rollback of V2 artifacts on publish/read-back failure & save blocked snapshot
+            if prev_ir_bytes is not None:
+                _persist_bytes_atomic(ir_path, prev_ir_bytes)
+            elif ir_path.exists():
+                ir_path.unlink()
+            if prev_handoff_bytes is not None:
+                _persist_bytes_atomic(handoff_path, prev_handoff_bytes)
+            elif handoff_path.exists():
+                handoff_path.unlink()
+            _persist_json_atomic(target_dir / DIRECTOR_IR_BLOCKED_FILENAME, {
+                "status": "PUBLISH_FAILED",
+                "publish_error": str(pub_exc),
+                "script_revision": summary.get("revision", ""),
+                "plan_sha256": plan_bundle["plan_sha256"],
+                "ir_sha256": ir_sha,
+                "repair_records": repair_records,
+                "audit_telemetry": audit_telemetry,
+                "plan": frozen_plan,
+                "ir": final_ir,
+            })
+            raise
         result["ir_sha256"] = ir_sha
         result["ir_path"] = str(ir_path)
         if verify_next_handoff:
-            next_handoff = build_bound_handoff(final_ir, frozen_plan, target_dir)
-            next_handoff_path = target_dir / DIRECTOR_HANDOFF_FILENAME
-            _persist_json_atomic(next_handoff_path, next_handoff)
             result["next_handoff_ready"] = True
-            result["next_handoff_path"] = str(next_handoff_path)
+            result["next_handoff_path"] = str(handoff_path)
+    else:
+        try:
+            blocked_ir = repair.source_for(saved)
+        except Exception:
+            blocked_ir = repair.source_for(candidate)
+        blocked_ir_sha = plan_digest(blocked_ir)
+        blocked_path = target_dir / DIRECTOR_IR_BLOCKED_FILENAME
+        _persist_json_atomic(blocked_path, {
+            "status": summary.get("status", "BLOCK"),
+            "script_revision": summary.get("revision", ""),
+            "plan_sha256": plan_bundle["plan_sha256"],
+            "ir_sha256": blocked_ir_sha,
+            "last_rejection": getattr(repair, "last_rejection", ""),
+            "replan_requests": replan_reqs,
+            "repair_records": repair_records,
+            "audit_telemetry": audit_telemetry,
+            "plan": frozen_plan,
+            "ir": blocked_ir,
+        })
+        result["ir_sha256"] = blocked_ir_sha
+        result["blocked_ir_path"] = str(blocked_path)
 
     return result

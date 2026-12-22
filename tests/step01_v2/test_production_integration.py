@@ -108,7 +108,14 @@ def test_run_v2_pipeline_with_v1_prior_handoff_retry_and_ir_persistence(tmp_path
 
         with patch(
             "step01_v2.production.build_bound_handoff",
-            return_value={"schema": "step01.director-handoff/1", "source_binding": {"script_revision": "rev_v2_ch05_001"}},
+            side_effect=lambda ir, pl, _d: {
+                "schema": "step01.director-handoff/1",
+                "source_binding": {
+                    "script_revision": "rev_v2_ch05_001",
+                    "ir_sha256": plan_digest(ir),
+                    "plan_sha256": plan_digest(pl),
+                },
+            },
         ):
             res = run_v2_chapter_pipeline(
                 identity=identity,

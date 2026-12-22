@@ -85,6 +85,109 @@ def _handoff_goal(issue, key, derived):
     return None
 
 
+_VERIFIED_EMPTY_TARGET_V2_CODES = frozenset({
+    "PROP_CONTINUITY",
+    "MODEL_AUDIT_PROP_CONTINUITY",
+    "SUBJECT_MISSING_FROM_LAYOUT",
+    "MODEL_AUDIT_SUBJECT_MISSING_FROM_LAYOUT",
+    "FRAME_LAYOUT_SUBJECT_MISSING",
+})
+
+
+def _verified_v2_targets(source, projected, issue):
+    """V2-R3: strictly synthesize one target only for allowlisted V2 state-continuity codes with verified leaf & entity."""
+    code = str(issue.get("code") or "").strip().upper()
+    if code not in _VERIFIED_EMPTY_TARGET_V2_CODES:
+        return []
+    return_path = str(issue.get("return_path") or "").strip().lower()
+    if return_path and return_path not in {"director_repair", "v2_state_repair"}:
+        return []
+    shot_id = _shot_id(issue.get("shot_id"))
+    if not 0 < shot_id <= min(len(source["shots"]), len(projected["shots"])):
+        return []
+    derived = projected["shots"][shot_id - 1]
+    if derived.get("index") != shot_id:
+        return []
+    raw_field = issue.get("field_path")
+    key = _parts(raw_field)
+    if not key or key[0] not in _STATE_FIELDS:
+        return []
+    try:
+        _get(derived, key)
+    except (KeyError, TypeError, IndexError):
+        return []
+    entity = target_entity(source, derived, key, issue.get("entity_id"))
+    if entity is None:
+        return []
+    return [{"shot_id": shot_id, "field_path": raw_field, "entity_id": entity[1]}]
+
+
+def _causal_issue_sort_key(issue):
+    """V2-R4: order blockers along the causal chain (timeline/initial -> actor -> prop -> framing/speech -> text)."""
+    code = str((issue or {}).get("code") or "").upper()
+    field = str((issue or {}).get("field_path") or "").lower()
+    if "TIMELINE" in code or "INITIAL" in code or "TIME_OF_DAY" in code:
+        rank = 0
+    elif "LAYOUT" in code or "SUBJECT" in code or "ACTOR" in code or field.startswith(("frame_layouts", "spatial_transitions")):
+        rank = 1
+    elif "PROP" in code or field.startswith(("frame_prop_states", "director_prop_availability")):
+        rank = 2
+    elif "SPEECH" in code or "SPEAKER" in code or "FRAMING" in code or "COVERAGE" in code:
+        rank = 3
+    else:
+        rank = 4
+    return (rank, str((issue or {}).get("entity_id") or ""), _shot_id((issue or {}).get("shot_id")), code)
+
+
+def _compact_frame_evidence(projected_shot, scoped_tokens):
+    """V2-R4: keep only scoped entities (plus on-screen actors) in heavy frame tables to eliminate 66k-token bloat."""
+    out = {}
+    for k, val in projected_shot.items():
+        if k not in _STATE_FIELDS:
+            continue
+        if not scoped_tokens:
+            out[k] = val
+            continue
+        if k == "frame_layouts" and isinstance(val, dict):
+            filtered = {}
+            for fk, rows in val.items():
+                if isinstance(rows, list):
+                    filtered[fk] = [
+                        r for r in rows
+                        if not isinstance(r, dict)
+                        or r.get("on_screen") is True
+                        or r.get("name") in scoped_tokens
+                        or r.get("id") in scoped_tokens
+                    ]
+                else:
+                    filtered[fk] = rows
+            out[k] = filtered
+        elif k == "frame_prop_states" and isinstance(val, dict):
+            filtered = {}
+            for fk, rows in val.items():
+                if isinstance(rows, list):
+                    filtered[fk] = [
+                        r for r in rows
+                        if not isinstance(r, dict)
+                        or r.get("id") in scoped_tokens
+                        or r.get("label") in scoped_tokens
+                        or r.get("holder") in scoped_tokens
+                    ]
+                else:
+                    filtered[fk] = rows
+            out[k] = filtered
+        elif k == "director_prop_availability" and isinstance(val, list):
+            out[k] = [
+                r for r in val
+                if not isinstance(r, dict)
+                or r.get("id") in scoped_tokens
+                or r.get("label") in scoped_tokens
+            ]
+        else:
+            out[k] = val
+    return out
+
+
 def _allowed(source, projected, blockers, frozen_projection):
     """Map named, existing derived leaves to a limited set of authoritative fields."""
     allowed = set()
@@ -93,10 +196,17 @@ def _allowed(source, projected, blockers, frozen_projection):
     event_scopes = EventScopes()
     handoffs = {}
     for issue in blockers:
-        if not isinstance(issue, dict) or issue.get("repairable") is False:
+        if not isinstance(issue, dict):
+            continue
+        raw_targets = issue.get("repair_targets") or []
+        if not raw_targets:
+            raw_targets = _verified_v2_targets(source, projected, issue)
+            if not raw_targets:
+                continue
+        elif issue.get("repairable") is False:
             continue
         mapped_issue = False
-        for target in issue.get("repair_targets") or []:
+        for target in raw_targets:
             if not isinstance(target, dict):
                 continue
             shot_id = _shot_id(target.get("shot_id"))
@@ -295,6 +405,7 @@ class DirectorRepair:
         self._sources = {}
         self.audit_calls = 0
         self.last_rejection = ""
+        self.audit_telemetry = []
 
     def _register(self, candidate, source):
         digest = plan_digest(source)
@@ -370,7 +481,24 @@ class DirectorRepair:
                         ):
                             for prop in deps:
                                 event_scopes.grant(path, ("prop", prop), ops={"set_prop"})
-        packet = {"round": round_no, "blocking": scopes,
+        ordered_scopes = sorted(scopes, key=_causal_issue_sort_key)
+        scoped_tokens = {
+            str(item.get("entity_id"))
+            for item in ordered_scopes
+            if item.get("entity_id")
+        }
+        for entry in event_scopes.packet(_path):
+            eid = entry.get("entity_id")
+            if eid:
+                scoped_tokens.add(eid)
+        for actor in original.get("actors", ()):
+            if actor.get("id") in scoped_tokens or actor.get("name") in scoped_tokens:
+                scoped_tokens.update({actor.get("id"), actor.get("name")})
+        for prop in original.get("props", ()):
+            if prop.get("id") in scoped_tokens or prop.get("label") in scoped_tokens:
+                scoped_tokens.update({prop.get("id"), prop.get("label")})
+        scoped_tokens.discard(None)
+        packet = {"round": round_no, "blocking": ordered_scopes,
                   "allowed_updates": sorted(map(_path, allowed)),
                   "allow_samples_insert": sorted(map(_path, insert)),
                   "handoff_mark_scopes": {f"shots[{i}]": goals for i, goals in handoffs.items()},
@@ -383,14 +511,29 @@ class DirectorRepair:
                                         for i in shots for j in (i - 1, i + 1)
                                         if 0 <= j < len(original["shots"]) and j not in shots},
                   "read_only_frame_evidence": {
-                      str(i + 1): {k: projected for k, projected in candidate["shots"][i].items()
-                                   if k in _STATE_FIELDS}
+                      str(i + 1): _compact_frame_evidence(candidate["shots"][i], scoped_tokens)
                       for i in shots},
                   "spaces": original["spaces"], "actors": original["actors"], "props": original["props"]}
+        packet_sha = plan_digest(packet)
+        self.audit_telemetry.append({
+            "kind": "audit_repair_attempt",
+            "round": round_no,
+            "packet_sha256": packet_sha,
+            "blocking_count": len(blocking),
+            "target_shots": list(shots),
+            "allowed_updates": list(packet["allowed_updates"]),
+            "event_scopes": deepcopy(packet["event_scopes"]),
+        })
         self.audit_calls += 1
         response = self._request_audit(deepcopy(packet))
         if response == {"abstain": True}:
             self.last_rejection = "model_abstained"
+            self.audit_telemetry.append({
+                "kind": "abstained_patch",
+                "round": round_no,
+                "packet_sha256": packet_sha,
+                "blocking_count": len(blocking),
+            })
             return None
         try:
             known_handoffs = {i: {row["id"] for row in shot.get("director_required_handoffs", [])}
@@ -405,11 +548,20 @@ class DirectorRepair:
 
             if replay_world_state(compiled)["findings"]:
                 raise ValueError("Proposal does not pass deterministic world replay")
-            return self._register(compiled, updated)
+            registered = self._register(compiled, updated)
+            self.audit_telemetry.append({
+                "kind": "accepted_patch",
+                "round": round_no,
+                "packet_sha256": packet_sha,
+                "before_ir_sha256": plan_digest(original),
+                "after_ir_sha256": plan_digest(updated),
+            })
+            return registered
         except (SpatialIrError, ValueError, TypeError, IndexError, KeyError) as exc:
             self.last_rejection = str(exc)
-            rejection = {"reason": self.last_rejection}
+            rejection = {"round": round_no, "packet_sha256": packet_sha, "reason": self.last_rejection}
             if isinstance(exc, SpatialIrError):
                 rejection["diagnostic"] = exc.as_dict()
+            self.audit_telemetry.append({"kind": "rejected_patch", **deepcopy(rejection)})
             self._record("rejected_patch", rejection)
             return None

@@ -1473,6 +1473,72 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             changed_shots=_changed_shots_now,
             pending_issues=_pending_for_audit,
         )
+        # V2-R1：存在多条确定性阻塞或结构/可见性类确定性阻塞时，先于昂贵的完整语义终审尝试一次定向 IR 预修补；
+        # 单条轻量文本泄漏仍走标准终审与增量复审闭环；无论预修补是否采纳，后续均须经过完整语义终审。
+        _V2_PRE_AUDIT_STRUCTURAL_CODES = {
+            "speech_speaker_not_on_screen",
+            "frame_layout_subject_missing",
+            "time_of_day_jump",
+            "prop_state_conflict",
+            "actor_location_conflict",
+        }
+        _should_pre_audit_repair = bool(
+            _q_blocking
+            and (
+                len(_q_blocking) >= 2
+                or any(
+                    str((b or {}).get("code") or "").strip().lower() in _V2_PRE_AUDIT_STRUCTURAL_CODES
+                    for b in _q_blocking
+                )
+            )
+        )
+        if (
+            director_repair is not None
+            and _attempt == 0
+            and _should_pre_audit_repair
+            and str(os.getenv("STEP01_AUDIT_ONLY", "0")).strip() != "1"
+        ):
+            from step01_script_gen.rule_registry import classify_issue_responsibility
+            _pre_repairable = [
+                b for b in _q_blocking
+                if classify_issue_responsibility(b, check_repairable_flag=False)["shot_repairable"]
+            ]
+            if _pre_repairable:
+                _mrt._logger.warn(
+                    "[COMMIT] V2-R1 确定性预检拦截到 %d 条阻塞（其中 %d 条可定向修补），"
+                    "先于完整语义终审尝试定向 IR 预修补"
+                    % (len(_q_blocking), len(_pre_repairable))
+                )
+                _pre_repaired = director_repair.repair_audit_candidate(
+                    script, _q_blocking, round_no=0,
+                )
+                if _pre_repaired is not None:
+                    try:
+                        director_repair.verify_candidate(_pre_repaired)
+                    except Exception as _pre_ver_err:  # noqa: BLE001
+                        _mrt._logger.warn(
+                            "[COMMIT] V2-R1 预修补投影校验未通过（回退原稿进入终审）: %s"
+                            % _pre_ver_err
+                        )
+                    else:
+                        script = _pre_repaired
+                        summary["pre_audit_deterministic_repair"] = True
+                        quality, _q_blocking, _audit_focus_now, _audit_identity = _prepare_audit_context(
+                            script, novel_text, plan, audit_model, run_id,
+                            delta_scope=_delta_scope,
+                            verify_only=_verify_only_now,
+                            changed_shots=_changed_shots_now,
+                            pending_issues=_pending_for_audit,
+                        )
+                        _mrt._logger.info(
+                            "[COMMIT] V2-R1 预修补已采纳，剩余确定性阻塞 %d 条，继续进入完整语义终审"
+                            % len(_q_blocking)
+                        )
+                else:
+                    _mrt._logger.warn(
+                        "[COMMIT] V2-R1 预修补未采纳（%s），继续进入完整语义终审"
+                        % (director_repair.last_rejection or "unknown")
+                    )
         (
             audit, script, quality, _q_blocking, _audit_focus_now, _audit_identity,
             _audit_reused, _reuse_source, _pre_audit_heal_used,
