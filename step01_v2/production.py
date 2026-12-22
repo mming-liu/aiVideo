@@ -254,6 +254,7 @@ class OpenCodeTextAdapter:
         plan_bundle: dict,
         prior_handoff: dict | None = None,
         retry_feedback: str = "",
+        previous_ir: dict | None = None,
     ) -> dict:
         user_prompt = build_author_user_prompt(
             identity=identity,
@@ -263,6 +264,22 @@ class OpenCodeTextAdapter:
         )
         if retry_feedback:
             user_prompt += "\n\n# 上轮编译/交接校验反馈（必须修正）\n" + retry_feedback
+            if (
+                isinstance(previous_ir, dict)
+                and isinstance(previous_ir.get("shots"), list)
+                and previous_ir["shots"]
+            ):
+                prev_payload = {
+                    k: v
+                    for k, v in previous_ir.items()
+                    if k not in ("schema", "identity", "plan_sha256")
+                }
+                user_prompt += (
+                    "\n\n# 上轮已生成的导演 IR（请在此基础上仅定向修正上述报错节点，"
+                    "其余已合规的 spaces/actors/props/initial/flashbacks/shots/speech 原样保留，"
+                    "不要推倒重写整章；输出修正后的完整 JSON 对象）\n"
+                    + json.dumps(prev_payload, ensure_ascii=False)
+                )
         ir = self._call_json(system_prompt=AUTHOR_PROMPT, user_prompt=user_prompt, phase="step01_v2_author")
         ir["schema"] = DIRECTOR_SCHEMA
         ir["identity"] = deepcopy(identity)
@@ -399,6 +416,92 @@ def _align_speech_window_durations(
     return adjusted
 
 
+def _normalize_authored_ir_defaults(ir: dict) -> dict:
+    """Deterministically fill unambiguous schema defaults before strict compile_chapter().
+
+    Scope is intentionally narrow and lossless:
+    1. In ``flashbacks[].initial.actors``, any registered actor omitted by the author
+       is filled with ``{"state": "absent"}``; omitted registered props in
+       ``flashbacks[].initial.props`` are filled with ``{"state": "unknown"}``.
+    2. In ``initial.vehicle_locations`` (and ``flashbacks[].initial.vehicle_locations``),
+       if a key matches a unique vehicle space's ``scene_object`` ID (and is neither an
+       existing space ID nor colliding with an already-present target key), remap it to
+       that vehicle's ``space.id``.
+    """
+    if not isinstance(ir, dict):
+        return ir
+    adjusted = deepcopy(ir)
+
+    actor_ids: list[str] = []
+    if isinstance(adjusted.get("actors"), list):
+        for item in adjusted["actors"]:
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                actor_ids.append(item["id"])
+
+    prop_ids: list[str] = []
+    if isinstance(adjusted.get("props"), list):
+        for item in adjusted["props"]:
+            if isinstance(item, dict) and isinstance(item.get("id"), str) and item["id"].strip():
+                prop_ids.append(item["id"])
+
+    all_space_ids: set[str] = set()
+    asset_to_vehicle_spaces: dict[str, list[str]] = {}
+    if isinstance(adjusted.get("spaces"), list):
+        for sp in adjusted["spaces"]:
+            if not isinstance(sp, dict):
+                continue
+            sid = sp.get("id")
+            if isinstance(sid, str) and sid.strip():
+                all_space_ids.add(sid)
+                if sp.get("kind") == "vehicle":
+                    so = sp.get("scene_object")
+                    if isinstance(so, str) and so.strip():
+                        asset_to_vehicle_spaces.setdefault(so, []).append(sid)
+
+    unique_asset_to_space = {
+        so: sids[0]
+        for so, sids in asset_to_vehicle_spaces.items()
+        if len(sids) == 1 and so not in all_space_ids
+    }
+
+    def _remap_vehicle_locations(init_obj: object) -> None:
+        if not isinstance(init_obj, dict) or not unique_asset_to_space:
+            return
+        vl = init_obj.get("vehicle_locations")
+        if not isinstance(vl, dict):
+            return
+        remapped: dict = {}
+        for k, v in vl.items():
+            target = unique_asset_to_space.get(k)
+            if target is not None and target not in vl and target not in remapped:
+                remapped[target] = v
+            else:
+                remapped[k] = v
+        init_obj["vehicle_locations"] = remapped
+
+    _remap_vehicle_locations(adjusted.get("initial"))
+
+    flashbacks = adjusted.get("flashbacks")
+    if isinstance(flashbacks, list):
+        for fb in flashbacks:
+            if not isinstance(fb, dict):
+                continue
+            fb_init = fb.get("initial")
+            if not isinstance(fb_init, dict):
+                continue
+            if isinstance(fb_init.get("actors"), dict) and actor_ids:
+                for aid in actor_ids:
+                    if aid not in fb_init["actors"]:
+                        fb_init["actors"][aid] = {"state": "absent"}
+            if isinstance(fb_init.get("props"), dict) and prop_ids:
+                for pid in prop_ids:
+                    if pid not in fb_init["props"]:
+                        fb_init["props"][pid] = {"state": "unknown"}
+            _remap_vehicle_locations(fb_init)
+
+    return adjusted
+
+
 def run_v2_chapter_pipeline(
     *,
     identity: dict,
@@ -463,17 +566,30 @@ def run_v2_chapter_pipeline(
     repair: DirectorRepair | None = None
     candidate: dict | None = None
     feedback = ""
+    prev_ir: dict | None = None
+    prev_error_sig: tuple[str, str] | None = None
+    import inspect
+
+    _author_params = inspect.signature(author_cb).parameters
+    _accepts_previous_ir = (
+        "previous_ir" in _author_params
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _author_params.values())
+    )
     for _attempt in range(max(0, int(author_retries)) + 1):
-        ir = author_cb(
-            identity=deepcopy(identity),
-            novel_text=novel_text,
-            plan_bundle=plan_bundle,
-            prior_handoff=prior_ctx["handoff"] if prior_ctx is not None else None,
-            retry_feedback=feedback,
-        )
+        author_kwargs: dict = {
+            "identity": deepcopy(identity),
+            "novel_text": novel_text,
+            "plan_bundle": plan_bundle,
+            "prior_handoff": prior_ctx["handoff"] if prior_ctx is not None else None,
+            "retry_feedback": feedback,
+        }
+        if _accepts_previous_ir and prev_ir is not None:
+            author_kwargs["previous_ir"] = deepcopy(prev_ir)
+        ir = author_cb(**author_kwargs)
         ir["schema"] = DIRECTOR_SCHEMA
         ir["identity"] = deepcopy(identity)
         ir["plan_sha256"] = plan_bundle["plan_sha256"]
+        ir = _normalize_authored_ir_defaults(ir)
         ir = _align_speech_window_durations(ir, frozen_plan)
         try:
             trial_repair = DirectorRepair(
@@ -508,7 +624,24 @@ def run_v2_chapter_pipeline(
             break
         except (SpatialIrError, ValueError) as exc:
             last_error = exc
-            feedback = f"{getattr(exc, 'code', type(exc).__name__)} @ {getattr(exc, 'path', '$')}: {exc}"
+            err_code = str(getattr(exc, "code", type(exc).__name__))
+            err_path = str(getattr(exc, "path", "$"))
+            cur_sig = (err_code, err_path)
+            if prev_error_sig is not None and cur_sig == prev_error_sig:
+                # Repeated identical error after in-place repair: clear prev_ir to break anchoring.
+                prev_ir = None
+                prev_error_sig = None
+            elif isinstance(ir, dict) and isinstance(ir.get("shots"), list) and ir["shots"]:
+                prev_ir = ir
+                prev_error_sig = cur_sig
+            else:
+                prev_ir = None
+                prev_error_sig = None
+            feedback = f"{err_code} @ {err_path}: {exc}"
+            print(
+                f"[STEP01-V2] author attempt {_attempt + 1}/{max(0, int(author_retries)) + 1} failed: {feedback}",
+                flush=True,
+            )
 
     if last_error is not None or repair is None or candidate is None:
         raise last_error if last_error is not None else RuntimeError("Director IR authoring failed")

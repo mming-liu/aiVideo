@@ -87,8 +87,18 @@ def _speaker_visible(shot, token, actor_id, path):
         bad = ((view == "on_screen" and claimed == speech.SPEAKER_OFF_SCREEN)
                or (view == "outside_frame" and claimed == speech.SPEAKER_ON_SCREEN))
         if bad:
-            raise SpatialIrError("SPEAKER_VISIBILITY_CONFLICT", path + ".speaker_visibility",
-                                 "Window contradicts the known framing of the speaker")
+            if a.actors[actor_id] is None:
+                detail = (
+                    f"Window contradicts the known framing of the speaker "
+                    f"(actor '{actor_id}' is currently absent; place in initial.actors "
+                    f"or emit an enter event before speaking on_screen)"
+                )
+            else:
+                detail = (
+                    f"Window contradicts the known framing of the speaker "
+                    f"(actor '{actor_id}' framing view is '{view}' while speech claims '{claimed}')"
+                )
+            raise SpatialIrError("SPEAKER_VISIBILITY_CONFLICT", path + ".speaker_visibility", detail)
 
 
 def _speech_projection(raw, shot, actors, voices, beat_count, path):

@@ -271,3 +271,132 @@ def test_step01_main_default_engine_is_v2_with_v1_rollback(monkeypatch):
     run_scope.bootstrap("test", argv=["--step01-engine", "v1"], step01_engine=True)
     assert os.environ.get("STEP01_ENGINE") == "v1"
 
+
+def test_normalize_authored_ir_defaults_fills_flashbacks_and_remaps_vehicle_asset():
+    from step01_v2.production import _normalize_authored_ir_defaults
+
+    raw = {
+        "actors": [{"id": "a1", "name": "甲"}, {"id": "a2", "name": "乙"}],
+        "props": [{"id": "p1", "label": "信"}, {"id": "p2", "label": "剑"}],
+        "spaces": [
+            {"id": "road", "kind": "area", "regions": [{"id": "main"}]},
+            {"id": "carriage_space", "kind": "vehicle", "scene_object": "carriage_asset", "regions": [{"id": "cabin"}]},
+        ],
+        "initial": {
+            "actors": {"a1": {"space_id": "road", "region_id": "main"}},
+            "props": {"p1": {"state": "unknown"}},
+            "vehicle_locations": {"carriage_asset": {"space_id": "road", "region_id": "main"}},
+        },
+        "flashbacks": [
+            {
+                "id": "fb1",
+                "initial": {
+                    "actors": {"a1": {"space_id": "road", "region_id": "main"}},
+                    "props": {"p1": {"state": "held", "actor_id": "a1"}},
+                    "vehicle_locations": {"carriage_asset": {"space_id": "road", "region_id": "main"}},
+                },
+            }
+        ],
+    }
+
+    norm = _normalize_authored_ir_defaults(raw)
+    # Present initial.actors is NOT auto-filled (keep strict for present timeline)
+    assert "a2" not in norm["initial"]["actors"]
+    # Present & flashback vehicle_locations remapped from unique scene_object -> space.id
+    assert norm["initial"]["vehicle_locations"] == {"carriage_space": {"space_id": "road", "region_id": "main"}}
+    assert norm["flashbacks"][0]["initial"]["vehicle_locations"] == {
+        "carriage_space": {"space_id": "road", "region_id": "main"}
+    }
+    # Flashback missing actors -> absent, missing props -> unknown
+    assert norm["flashbacks"][0]["initial"]["actors"]["a2"] == {"state": "absent"}
+    assert norm["flashbacks"][0]["initial"]["props"]["p2"] == {"state": "unknown"}
+
+    # Ambiguous scene_object shared by two vehicle spaces is NOT remapped
+    ambiguous = deepcopy(raw)
+    ambiguous["spaces"].append(
+        {"id": "carriage_space_2", "kind": "vehicle", "scene_object": "carriage_asset", "regions": [{"id": "cabin"}]}
+    )
+    norm_amb = _normalize_authored_ir_defaults(ambiguous)
+    assert "carriage_asset" in norm_amb["initial"]["vehicle_locations"]
+    assert "carriage_space" not in norm_amb["initial"]["vehicle_locations"]
+
+
+def test_author_ir_in_place_targeted_repair_passes_previous_ir_on_retry(tmp_path):
+    from step01_v2.production import OpenCodeTextAdapter
+
+    ir_base, plan = _director2()
+    identity = {"book_name": "测试卷", "book_index": 1, "chapter_index": 5}
+    bundle = prepare_frozen_plan("值班员甲问：“封条还在吗？”", plan=plan)
+
+    captured_prompts = []
+
+    class _FakeService:
+        def generate(self, req):
+            captured_prompts.append(req.user_prompt)
+
+            class _Res:
+                success = True
+                text = json.dumps(ir_base, ensure_ascii=False)
+
+            return _Res()
+
+    adapter = OpenCodeTextAdapter(service=_FakeService())
+    adapter.author_ir(
+        identity=identity,
+        novel_text="值班员甲问：“封条还在吗？”",
+        plan_bundle=bundle,
+        retry_feedback="SPEAKER_VISIBILITY_CONFLICT @ shots[0].speech[0].speaker_visibility: test",
+        previous_ir=ir_base,
+    )
+    assert len(captured_prompts) == 1
+    assert "上轮已生成的导演 IR" in captured_prompts[0]
+    assert "不要推倒重写整章" in captured_prompts[0]
+    assert '"shots"' in captured_prompts[0]
+
+
+def test_lightweight_plan_regen_feedback_embeds_previous_outline_for_in_place_repair():
+    from step01_script_gen.lightweight_plan import _build_regen_feedback
+
+    problems = [{"code": "lightweight_voice_kind_invalid", "path": "events[0].beats[0]", "reason": "bad kind"}]
+    plain = _build_regen_feedback(problems)
+    assert "请整稿重新输出" in plain
+
+    prev = {"events": [{"title": "荷塘吹箫", "beats": [{"visual": "夕阳荷塘"}]}], "facts": []}
+    targeted = _build_regen_feedback(problems, previous_outline=prev)
+    assert "仅定向修正上述报错项" in targeted
+    assert "荷塘吹箫" in targeted
+
+
+def test_run_v2_pipeline_clears_previous_ir_when_same_error_repeats(tmp_path):
+    out_dir = tmp_path / "chapter_005_stagnation"
+    ir_base, plan = _director2()
+    identity = {"book_name": "测试卷", "book_index": 1, "chapter_index": 5}
+    ir_base["identity"] = deepcopy(identity)
+
+    seen_prev_flags = []
+
+    def stub_author(*, identity, novel_text, plan_bundle, prior_handoff=None, retry_feedback="", previous_ir=None):
+        seen_prev_flags.append(previous_ir is not None)
+        draft = deepcopy(ir_base)
+        if len(seen_prev_flags) <= 2:
+            # Repeat the exact same scale error on attempts 1 and 2 -> attempt 3 must clear previous_ir
+            draft["scene_objects"] = [
+                {"id": "bed0", "name": "木床", "category": "furniture", "subtype": "卧榻", "length_m": 0.9, "width_m": 0.4}
+            ]
+        return draft
+
+    res = run_v2_chapter_pipeline(
+        identity=identity,
+        novel_text="值班员甲问：“封条还在吗？”",
+        chapter_dir=out_dir,
+        plan=plan,
+        author_fn=stub_author,
+        compile_patch_fn=lambda pkt: {"abstain": True},
+        audit_patch_fn=lambda pkt: {"abstain": True},
+        commit_fn=lambda cand, *a, **kw: (cand, {"status": "COMMITTED", "revision": "rev_stagnation_ok"}),
+        author_retries=2,
+        verify_next_handoff=False,
+    )
+    assert res["status"] == "COMMITTED"
+    assert seen_prev_flags == [False, True, False]
+

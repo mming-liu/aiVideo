@@ -1491,7 +1491,7 @@ def _decide_retry_action(
     return ACTION_REGENERATE
 
 
-def _build_regen_feedback(problems, voice_ctx=None) -> str:
+def _build_regen_feedback(problems, voice_ctx=None, *, previous_outline=None) -> str:
     """把上一版被拒原因及候选池诊断翻译成重生成时的可执行指令（只描述约束，不引用具体作品）."""
     lines = []
     for p in problems or []:
@@ -1527,6 +1527,18 @@ def _build_regen_feedback(problems, voice_ctx=None) -> str:
                 )
     if not lines:
         return ""
+    if (
+        isinstance(previous_outline, dict)
+        and isinstance(previous_outline.get("events"), list)
+        and previous_outline["events"]
+    ):
+        return (
+            "\n\n# 上一版未通过确定性校验，请基于下方上一版大纲 JSON 仅定向修正上述报错项，"
+            "其余已通过校验的事件、节拍、原文台词与事实原样保留（输出修正后的完整大纲 JSON）\n"
+            + "\n".join(lines)
+            + "\n\n## 上一版大纲 JSON\n"
+            + json.dumps(previous_outline, ensure_ascii=False)
+        )
     return (
         "\n\n# 上一版未通过确定性校验，请整稿重新输出（不是只改声音）\n"
         + "\n".join(lines)
@@ -1647,6 +1659,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _first_answer = None
     _first_ids = None
     _regen_feedback = ""   # 上一版整稿被拒的原因，只在下一次整稿请求中出现
+    _prev_regen_sig = None  # 停滞破锚：若连续两轮重生成报完全相同的错误码集合，则清空旧稿跳出局部最优
 
     from step01_script_gen import voice_allocation as va
     _use_va_v2 = os.getenv(va.ENV, "v1").strip().lower() == "v2"
@@ -1665,11 +1678,13 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         return [_rec("lightweight_voice_unfixable", str(b["id"]), b["reason"])
                 for b in ctx.get("blocked") or []]
 
-    def _reset_regenerate_state(voice_ctx=None):
+    def _reset_regenerate_state(voice_ctx=None, *, previous_outline=None):
         """下一次整稿请求前统一重置整稿链状态（不触碰基线计划、首答记账与单周期载体修订计数）."""
         nonlocal _regen_feedback, original, scope, carrier_scope
         nonlocal _base_codes, _first_ids, _voice_done, _declared
-        _regen_feedback = _build_regen_feedback(_last_problems, voice_ctx=voice_ctx)
+        _regen_feedback = _build_regen_feedback(
+            _last_problems, voice_ctx=voice_ctx, previous_outline=previous_outline,
+        )
         original, scope, carrier_scope, _base_codes, _first_ids = None, None, None, set(), None
         _voice_done = _declared = False
 
@@ -1881,7 +1896,14 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         if _final_next == ACTION_REGENERATE:
             if _action == ACTION_REGENERATE and remaining and remaining.get("blocked"):
                 _last_problems = _last_problems + _blocked_stop(remaining)
-            _reset_regenerate_state(remaining)
+            _cur_regen_sig = tuple(sorted(str(x.get("code") or "") for x in _last_problems))
+            if _prev_regen_sig is not None and _cur_regen_sig == _prev_regen_sig:
+                _prev_doc = None
+                _prev_regen_sig = None
+            else:
+                _prev_doc = _data if isinstance(_data, dict) else original
+                _prev_regen_sig = _cur_regen_sig
+            _reset_regenerate_state(remaining, previous_outline=_prev_doc)
             continue
     else:
         if scope and scope.get("blocked") and _last_problems:
