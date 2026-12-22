@@ -85,23 +85,37 @@ def _handoff_goal(issue, key, derived):
     return None
 
 
-_VERIFIED_EMPTY_TARGET_V2_CODES = frozenset({
-    "PROP_CONTINUITY",
-    "MODEL_AUDIT_PROP_CONTINUITY",
+_PROP_CONTINUITY_V2_CODES = frozenset({"PROP_CONTINUITY", "MODEL_AUDIT_PROP_CONTINUITY"})
+_SUBJECT_LAYOUT_V2_CODES = frozenset({
     "SUBJECT_MISSING_FROM_LAYOUT",
     "MODEL_AUDIT_SUBJECT_MISSING_FROM_LAYOUT",
     "FRAME_LAYOUT_SUBJECT_MISSING",
 })
+_VERIFIED_EMPTY_TARGET_V2_CODES = _PROP_CONTINUITY_V2_CODES | _SUBJECT_LAYOUT_V2_CODES
 
 
 def _verified_v2_targets(source, projected, issue):
-    """V2-R3: strictly synthesize one target only for allowlisted V2 state-continuity codes with verified leaf & entity."""
+    """V2-R3/R8-06: strictly synthesize one target only for allowlisted V2 codes with verified leaf, entity kind, frame & revision."""
+    if not isinstance(issue, dict):
+        return []
     code = str(issue.get("code") or "").strip().upper()
     if code not in _VERIFIED_EMPTY_TARGET_V2_CODES:
         return []
     return_path = str(issue.get("return_path") or "").strip().lower()
     if return_path and return_path not in {"director_repair", "v2_state_repair"}:
         return []
+    src_rev = str(issue.get("source_revision") or "").strip()
+    proj_rev = str(projected.get("revision") or projected.get("script_revision") or "").strip()
+    if proj_rev and src_rev != proj_rev:
+        return []
+    if "evidence" in issue:
+        evidence = issue.get("evidence")
+        has_evidence = (
+            (isinstance(evidence, str) and bool(evidence.strip()))
+            or (isinstance(evidence, (list, dict)) and bool(evidence))
+        )
+        if not has_evidence:
+            return []
     shot_id = _shot_id(issue.get("shot_id"))
     if not 0 < shot_id <= min(len(source["shots"]), len(projected["shots"])):
         return []
@@ -110,7 +124,21 @@ def _verified_v2_targets(source, projected, issue):
         return []
     raw_field = issue.get("field_path")
     key = _parts(raw_field)
-    if not key or key[0] not in _STATE_FIELDS:
+    # Reject bare root-table paths such as "frame_prop_states" or "frame_layouts".
+    if len(key) < 2 or key[0] not in _STATE_FIELDS:
+        return []
+    if code in _PROP_CONTINUITY_V2_CODES and key[0] not in {"frame_prop_states", "director_prop_availability"}:
+        return []
+    if code in _SUBJECT_LAYOUT_V2_CODES and key[0] not in {"frame_layouts", "frame_coverage"}:
+        return []
+    # Enforce frame agreement when both issue.frame_id and key encode a frame.
+    declared_frame = str(issue.get("frame_id") or "").strip()
+    path_frame = None
+    if key[1] in ("ff", "lf"):
+        path_frame = key[1]
+    elif len(key) > 2 and key[1] == "kfs" and type(key[2]) is int:
+        path_frame = f"kf{key[2]}"
+    if declared_frame and path_frame and declared_frame != path_frame:
         return []
     try:
         _get(derived, key)
@@ -118,6 +146,10 @@ def _verified_v2_targets(source, projected, issue):
         return []
     entity = target_entity(source, derived, key, issue.get("entity_id"))
     if entity is None:
+        return []
+    if code in _PROP_CONTINUITY_V2_CODES and entity[0] != "prop":
+        return []
+    if code in _SUBJECT_LAYOUT_V2_CODES and entity[0] != "actor":
         return []
     return [{"shot_id": shot_id, "field_path": raw_field, "entity_id": entity[1]}]
 
@@ -392,7 +424,7 @@ class DirectorRepair:
     """Adapter for the existing commit/audit loop; no model or file API inside."""
 
     def __init__(self, source, plan, *, request_compile_patch, request_audit_patch,
-                 compile_limit=2, audit_limit=2, record=None):
+                 compile_limit=4, audit_limit=2, record=None):
         if source.get("schema") != DIRECTOR_SCHEMA or type(audit_limit) is not int or not 0 <= audit_limit <= 2:
             raise ValueError("Director repair requires IR/2 and a maximum of two audit repair rounds")
         self._initial = deepcopy(source)
@@ -406,6 +438,7 @@ class DirectorRepair:
         self.audit_calls = 0
         self.last_rejection = ""
         self.audit_telemetry = []
+        self.last_compile_progress: dict = {}
 
     def _register(self, candidate, source):
         digest = plan_digest(source)
@@ -416,8 +449,17 @@ class DirectorRepair:
         return candidate
 
     def compile_initial(self):
-        candidate, source = compile_with_local_repair(
-            self._initial, self._plan, self._request_compile, limit=self._compile_limit)
+        progress: dict = {}
+        try:
+            candidate, source = compile_with_local_repair(
+                self._initial,
+                self._plan,
+                self._request_compile,
+                limit=self._compile_limit,
+                progress_out=progress,
+            )
+        finally:
+            self.last_compile_progress = progress
         return self._register(candidate, source)
 
     def source_for(self, candidate):
@@ -446,6 +488,22 @@ class DirectorRepair:
             raise ValueError("director_projection_drift: " + ", ".join(paths))
         scale_report = check_commit_asset_scale(candidate, raise_on_hard=True)
         self.last_asset_scale_advisories = list(scale_report.get("advisories") or [])
+
+    def has_authorized_targets(self, candidate, blocking) -> bool:
+        """R8-06: unified authorization check shared by commit routing and DirectorRepair."""
+        try:
+            original = self.source_for(candidate)
+        except Exception:
+            return False
+
+        @cache
+        def frozen_projection():
+            return _compile(original, self._plan)
+
+        allowed, insert, scopes, _event_scopes, _handoffs = _allowed(
+            original, candidate, blocking or [], frozen_projection,
+        )
+        return bool(scopes and (allowed or insert))
 
     def repair_audit_candidate(self, candidate, blocking, *, round_no):
         self.last_rejection = ""

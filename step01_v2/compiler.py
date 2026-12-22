@@ -634,6 +634,113 @@ def _replay(source, *, chapter=False) -> Replay:
     return Replay(names, labels, spaces, assets, tuple(shots))
 
 
+def _serialize_entry_location(loc: Location | None) -> dict:
+    if loc is None:
+        return {"state": "absent"}
+    return {"space_id": loc.space_id, "region_id": loc.region_id}
+
+
+def _serialize_entry_prop(prop: Prop) -> dict:
+    if prop.state == "held":
+        return {"state": "held", "actor_id": prop.actor_id}
+    if prop.state == "placed" and prop.location is not None:
+        return {"state": "placed", "location": _serialize_entry_location(prop.location)}
+    return {"state": prop.state}
+
+
+def replay_entry_state(source, shot_idx: int, *, chapter: bool = True) -> dict | None:
+    """Return the exact compiler-replayed world state entering shots[shot_idx] on its target timeline."""
+    shots = source.get("shots")
+    if not isinstance(shots, list) or not (0 <= shot_idx < len(shots)):
+        return None
+    required = ("schema", "spaces", "actors", "props", "initial", "shots")
+    chapter_fields = ("identity", "plan_sha256")
+    try:
+        root = _object(deepcopy(source), "$", required=required + (chapter_fields if chapter else ()),
+                       optional=("scene_objects", "flashbacks") if chapter else ("scene_objects",))
+        schemas = (CHAPTER_SCHEMA, DIRECTOR_SCHEMA) if chapter else (SCHEMA,)
+        if root["schema"] not in schemas:
+            return None
+        frame_owned = root["schema"] == DIRECTOR_SCHEMA
+        _assets, spaces, regions = _space_data(root)
+        names = _registry(root["actors"], "actors", required=("name",), display="name")
+        labels = _registry(root["props"], "props", required=("label",))
+        states = {PRESENT: _initial_state(root["initial"], names, labels, spaces, regions, "initial",
+                                          allow_unlocated=frame_owned)}
+        flashbacks = _registry(root.get("flashbacks", []), "flashbacks", required=("initial",))
+        for i, (lane, data) in enumerate(flashbacks.items()):
+            path = f"flashbacks[{i}]"
+            if lane == PRESENT:
+                return None
+            states[lane] = _initial_state(data["initial"], names, labels, spaces, regions, path + ".initial",
+                                          allow_unlocated=frame_owned)
+        used_flashbacks = set()
+        previous_lane = PRESENT
+        for index in range(shot_idx):
+            raw = root["shots"][index]
+            path = f"shots[{index}]"
+            if chapter:
+                shot = _object(raw, path, required=("duration_ms", "frames", "segments", "beat_refs", "visual"),
+                               optional=("timeline", "speech", "mouth_blocks") + (("handoffs",) if frame_owned else ("events",)))
+                _clock(shot["duration_ms"], path + ".duration_ms", minimum=1)
+            else:
+                shot = _object(raw, path, required=("duration_sec", "frames"), optional=("events",))
+            lane = _ref(shot.get("timeline", PRESENT), states, path + ".timeline")
+            switch = lane != previous_lane
+            if switch and lane != PRESENT:
+                if not index or previous_lane != PRESENT or lane in used_flashbacks:
+                    return None
+                used_flashbacks.add(lane)
+            previous_lane = lane
+            actors, props, vehicles = states[lane]
+            frames_path = path + ".frames"
+            if frame_owned:
+                packet = _object(shot["frames"], frames_path, required=("first", "last"), optional=("samples",))
+                samples = _list(packet.get("samples", []), frames_path + ".samples")
+                entries = [(frames_path + ".first", packet["first"]),
+                           *((f"{frames_path}.samples[{i}]", sample) for i, sample in enumerate(samples)),
+                           (frames_path + ".last", packet["last"])]
+            else:
+                items = _list(shot["frames"], frames_path)
+                if len(items) < 2 or (not chapter and len(items) != 2):
+                    return None
+                entries = [(f"{frames_path}[{i}]", frame) for i, frame in enumerate(items)]
+            frame_ids = ("ff", *(f"kf{i}" for i in range(len(entries) - 2)), "lf")
+            by_frame: dict[str, list] = {fid: [] for fid in frame_ids}
+            for i, event in enumerate(_list(shot.get("events", []), path + ".events")):
+                where = f"{path}.events[{i}]"
+                if not isinstance(event, dict) or event.get("at") not in frame_ids or "op" not in event:
+                    return None
+                if (index == 0 or switch) and event["at"] == "ff":
+                    return None
+                by_frame[event["at"]].append((where, event, False))
+            transitions: list[dict] = []
+            for i, (fid, (where, frame_raw)) in enumerate(zip(frame_ids, entries)):
+                if frame_owned:
+                    events_path = where + ".events"
+                    events = _list(frame_raw.get("events", []), events_path) if isinstance(frame_raw, dict) else []
+                    by_frame[fid] = [(f"{events_path}[{n}]", event, True) for n, event in enumerate(events)]
+                _apply_events(by_frame[fid], actors, props, vehicles, {}, names, spaces, regions, transitions,
+                              fid, frame_ids[i - 1] if i else "prev")
+        target_shot = root["shots"][shot_idx]
+        target_lane = _ref(target_shot.get("timeline", PRESENT), states, f"shots[{shot_idx}].timeline") if isinstance(target_shot, dict) else PRESENT
+        if target_lane not in states:
+            return None
+        target_switch = target_lane != previous_lane
+        if target_switch and target_lane != PRESENT:
+            if not shot_idx or previous_lane != PRESENT or target_lane in used_flashbacks:
+                return None
+        actors, props, vehicles = states[target_lane]
+        return {
+            "timeline": target_lane,
+            "actors": {aid: _serialize_entry_location(loc) for aid, loc in actors.items()},
+            "props": {pid: _serialize_entry_prop(p) for pid, p in props.items()},
+            "vehicles": {vid: _serialize_entry_location(loc) for vid, loc in vehicles.items()},
+        }
+    except SpatialIrError:
+        return None
+
+
 _VEHICLE_CATEGORY_TOKENS = ("vehicle", "载具", "船", "舟", "车", "轿", "筏", "辇", "舫", "艇")
 _LYING_FURNITURE_TOKENS = ("bed", "couch", "sofa", "cot", "床", "榻", "炕", "卧榻", "罗汉床", "长榻", "睡床", "沙发")
 _SEAT_FURNITURE_TOKENS = ("bench", "sofa", "settee", "长凳", "长椅", "沙发", "条凳")

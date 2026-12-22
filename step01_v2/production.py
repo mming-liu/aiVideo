@@ -600,12 +600,14 @@ def run_v2_chapter_pipeline(
     commit_fn: Callable[..., tuple] | None = None,
     model: str | None = None,
     audit_model: str | None = None,
-    compile_limit: int = 2,
+    compile_limit: int = 4,
     audit_limit: int = 2,
     author_retries: int = 1,
     replan_limit: int = 0,
     replan_feedback: list[dict] | None = None,
     verify_next_handoff: bool = True,
+    max_total_calls: int | None = None,
+    max_compile_resume_rounds: int = 2,
 ) -> dict:
     """Execute the full opt-in Step01 V2 chapter pipeline (V2-P2 -> V2-P3 -> V2-P4).
 
@@ -657,11 +659,31 @@ def run_v2_chapter_pipeline(
     import inspect
 
     _author_params = inspect.signature(author_cb).parameters
+    call_counters = {
+        "author_attempts": 0,
+        "compile_patch_calls": 0,
+        "total_model_calls": 0,
+    }
+    resumable_candidate: dict | None = None
+
+    def _consume_budget(kind: str) -> None:
+        if max_total_calls is not None and call_counters["total_model_calls"] >= max_total_calls:
+            raise RuntimeError(
+                f"Step01 V2 total model call budget exceeded ({call_counters['total_model_calls']}/{max_total_calls}) before {kind}"
+            )
+        call_counters["total_model_calls"] += 1
+        if kind == "author":
+            call_counters["author_attempts"] += 1
+        elif kind == "compile_patch":
+            call_counters["compile_patch_calls"] += 1
+
     _accepts_previous_ir = (
         "previous_ir" in _author_params
         or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _author_params.values())
     )
-    for _attempt in range(max(0, int(author_retries)) + 1):
+    max_authors = max(0, int(author_retries)) + 1
+    for _attempt in range(max_authors):
+        _consume_budget("author")
         author_kwargs: dict = {
             "identity": deepcopy(identity),
             "novel_text": novel_text,
@@ -677,62 +699,127 @@ def run_v2_chapter_pipeline(
         ir["plan_sha256"] = plan_bundle["plan_sha256"]
         ir = _normalize_authored_ir_defaults(ir)
         ir = _align_speech_window_durations(ir, frozen_plan)
-        try:
-            trial_records: list[dict] = []
-            trial_repair = DirectorRepair(
-                ir,
-                frozen_plan,
-                request_compile_patch=compile_patch_cb,
-                request_audit_patch=audit_patch_cb,
-                compile_limit=compile_limit,
-                audit_limit=audit_limit,
-                record=lambda kind, payload: trial_records.append({"kind": kind, **deepcopy(payload)}),
-            )
-            trial_candidate = trial_repair.compile_initial()
-            compiled_ir = trial_repair.source_for(trial_candidate)
-            if prior_ctx is not None:
-                if prior_ctx["mode"] == "v2":
-                    verify_next_initial(
-                        compiled_ir,
-                        prior_ctx["handoff"],
-                        prior_source=prior_ctx["prior_source"],
-                        prior_plan=prior_ctx["prior_plan"],
-                        prior_dir=prior_ctx["prior_dir"],
+
+        # Resume compile repair directly on the verified progressed candidate without re-calling author_cb.
+        current_ir = ir
+        trial_records: list[dict] = []
+        compiled_ok = False
+        for resume_round in range(max(0, int(max_compile_resume_rounds)) + 1):
+            try:
+                _compile_cb = compile_patch_cb
+                if _compile_cb is not None:
+                    def _logged_compile_patch(packet, _cb=_compile_cb, _recs=trial_records):
+                        _consume_budget("compile_patch")
+                        pkt_kind = packet.get("repair_kind") or "legacy_compile_repair"
+                        pkt_err = packet.get("error") or {}
+                        res = _cb(packet)
+                        abstained = isinstance(res, dict) and res.get("abstain") is True
+                        _recs.append({
+                            "kind": "compile_repair_call",
+                            "repair_kind": pkt_kind,
+                            "code": pkt_err.get("code"),
+                            "path": pkt_err.get("path"),
+                            "abstained": abstained,
+                        })
+                        print(
+                            f"[STEP01-V2] compile_repair: kind={pkt_kind} "
+                            f"{pkt_err.get('code')} @ {pkt_err.get('path')} -> "
+                            f"abstained={abstained} keys={sorted(res.keys()) if isinstance(res, dict) else type(res).__name__}",
+                            flush=True,
+                        )
+                        return res
+                    _compile_cb = _logged_compile_patch
+                trial_repair = DirectorRepair(
+                    current_ir,
+                    frozen_plan,
+                    request_compile_patch=_compile_cb,
+                    request_audit_patch=audit_patch_cb,
+                    compile_limit=compile_limit,
+                    audit_limit=audit_limit,
+                    record=lambda kind, payload: trial_records.append({"kind": kind, **deepcopy(payload)}),
+                )
+                trial_candidate = trial_repair.compile_initial()
+                compiled_ir = trial_repair.source_for(trial_candidate)
+                if prior_ctx is not None:
+                    if prior_ctx["mode"] == "v2":
+                        verify_next_initial(
+                            compiled_ir,
+                            prior_ctx["handoff"],
+                            prior_source=prior_ctx["prior_source"],
+                            prior_plan=prior_ctx["prior_plan"],
+                            prior_dir=prior_ctx["prior_dir"],
+                        )
+                    else:
+                        verify_next_initial_from_v1(
+                            compiled_ir,
+                            prior_ctx["handoff"],
+                            prior_dir=prior_ctx["prior_dir"],
+                            allow_time_jump=allow_time_jump,
+                        )
+                repair = trial_repair
+                repair_records = trial_records
+                candidate = trial_candidate
+                last_error = None
+                compiled_ok = True
+                break
+            except (SpatialIrError, ValueError) as exc:
+                last_error = exc
+                progress = getattr(trial_repair, "last_compile_progress", {}) if "trial_repair" in locals() else {}
+                if progress.get("last_progressed_ir") is not None:
+                    resumable_candidate = {
+                        "status": "RESUMABLE_UNCOMPILED",
+                        "plan_sha256": progress.get("plan_sha256"),
+                        "identity": progress.get("identity"),
+                        "baseline_ir_sha256": progress.get("baseline_ir_sha256"),
+                        "candidate_ir_sha256": progress.get("candidate_ir_sha256"),
+                        "resolved_issues": progress.get("resolved_issues"),
+                        "residual_issue": progress.get("residual_issue"),
+                        "patch_history": progress.get("patch_history"),
+                        "stalled_reason": progress.get("stalled_reason"),
+                    }
+                can_resume = (
+                    progress.get("resumable") is True
+                    and progress.get("last_progressed_ir") is not None
+                    and resume_round < max(0, int(max_compile_resume_rounds))
+                    and (max_total_calls is None or call_counters["total_model_calls"] < max_total_calls)
+                )
+                if can_resume:
+                    current_ir = progress["last_progressed_ir"]
+                    print(
+                        f"[STEP01-V2] compile_resume round={resume_round + 1}: "
+                        f"resuming verified candidate {progress.get('candidate_ir_sha256', '')[:12]} "
+                        f"(resolved={len(progress.get('resolved_issues') or [])}, "
+                        f"calls={call_counters['total_model_calls']})",
+                        flush=True,
                     )
+                    continue
+                err_code = str(getattr(exc, "code", type(exc).__name__))
+                err_path = str(getattr(exc, "path", "$"))
+                cur_sig = (err_code, err_path)
+                best_ir = progress.get("last_progressed_ir") or current_ir
+                if prev_error_sig is not None and cur_sig == prev_error_sig:
+                    # Repeated identical error after in-place repair: clear prev_ir to break anchoring.
+                    prev_ir = None
+                    prev_error_sig = None
+                elif isinstance(best_ir, dict) and isinstance(best_ir.get("shots"), list) and best_ir["shots"]:
+                    prev_ir = best_ir
+                    prev_error_sig = cur_sig
                 else:
-                    verify_next_initial_from_v1(
-                        compiled_ir,
-                        prior_ctx["handoff"],
-                        prior_dir=prior_ctx["prior_dir"],
-                        allow_time_jump=allow_time_jump,
-                    )
-            repair = trial_repair
-            repair_records = trial_records
-            candidate = trial_candidate
-            last_error = None
+                    prev_ir = None
+                    prev_error_sig = None
+                feedback = f"{err_code} @ {err_path}: {exc}"
+                print(
+                    f"[STEP01-V2] author attempt {_attempt + 1}/{max_authors} failed: {feedback}",
+                    flush=True,
+                )
+                break
+        if compiled_ok:
             break
-        except (SpatialIrError, ValueError) as exc:
-            last_error = exc
-            err_code = str(getattr(exc, "code", type(exc).__name__))
-            err_path = str(getattr(exc, "path", "$"))
-            cur_sig = (err_code, err_path)
-            if prev_error_sig is not None and cur_sig == prev_error_sig:
-                # Repeated identical error after in-place repair: clear prev_ir to break anchoring.
-                prev_ir = None
-                prev_error_sig = None
-            elif isinstance(ir, dict) and isinstance(ir.get("shots"), list) and ir["shots"]:
-                prev_ir = ir
-                prev_error_sig = cur_sig
-            else:
-                prev_ir = None
-                prev_error_sig = None
-            feedback = f"{err_code} @ {err_path}: {exc}"
-            print(
-                f"[STEP01-V2] author attempt {_attempt + 1}/{max(0, int(author_retries)) + 1} failed: {feedback}",
-                flush=True,
-            )
 
     if last_error is not None or repair is None or candidate is None:
+        if last_error is not None and resumable_candidate is not None:
+            setattr(last_error, "resumable_candidate", resumable_candidate)
+            setattr(last_error, "call_counters", dict(call_counters))
         raise last_error if last_error is not None else RuntimeError("Director IR authoring failed")
 
     saved, summary = commit_cb(
@@ -786,6 +873,7 @@ def run_v2_chapter_pipeline(
         "prior_handoff_revision": prior_handoff_revision,
         "plan_sha256": plan_bundle["plan_sha256"],
         "ir_sha256": "",
+        "call_counters": dict(call_counters),
         "ir_path": "",
         "next_handoff_ready": False,
         "next_handoff_path": "",

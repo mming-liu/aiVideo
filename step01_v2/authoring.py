@@ -35,7 +35,7 @@ samples 每项 {segment_index,position,framing,visual_note,events}。segment_ind
 不手算毫秒；如确有精确时标，仅可用严格小于段长的正整数 offset_ms 代替 position，不能同时给两个键或放在段界。
 framing 为 {space_id,coverage,included_regions?,regions_complete?,additional_views?,visible_actor_ids?}。full 覆盖该空间全部区域；
 partial 要列同一空间可见区并设 regions_complete:true；不知道覆盖时用 unknown，不把未知写成出画。
-跨空间同框（例如机位取外景 bay，但人物在载具 boat/bow 上需要出镜或说话）时，必须在 framing 中显式补充 additional_views:[{"space_id":"boat","coverage":"full"}] 与 visible_actor_ids:["人物ID"]（或直接把 framing.space_id 设为该载具/空间），否则该人物视角为 unknown，会触发 INTENT_ACTOR_NOT_ON_SCREEN 或 SPEAKER_VISIBILITY_CONFLICT。
+跨空间同框（例如机位取外景 bay，但人物在载具 boat/bow 上需要出镜或说话）时，必须在 framing 中显式补充 additional_views:[{"space_id":"boat","coverage":"full"}] 与 visible_actor_ids:["人物ID"]（或直接把 framing.space_id 设为该载具/空间），否则该人物视角为 unknown，会触发 INTENT_ACTOR_NOT_ON_SCREEN 或 SPEAKER_VISIBILITY_CONFLICT。additional_views 每项字段为 {space_id, coverage, included_regions?, regions_complete?}：全覆盖写 {"space_id":"空间ID","coverage":"full"}，局部覆盖写 {"space_id":"空间ID","coverage":"partial","included_regions":["区域ID"],"regions_complete":true}。
 另一空间未列为覆盖不等于人物离场；重要主体、道具、动作须用可见构图或声音承载。
 事件放在观察到动作结果的帧内，不写 at：
 - {op:"enter",actor_id,to:位置,basis} 从不在场进入；初态未到场的角色写 {state:"absent"}。若某角色在另一空间开场时本就在场、切镜后直接出镜说话（无入场动作），应直接在 initial.actors（或对应回忆的 initial.actors）登记其所在空间与区域，不要写成 absent，否则 on_screen 发言会触发 SPEAKER_VISIBILITY_CONFLICT。{op:"move",actor_id,to:位置,basis} 只用于在场角色的真实换位。
@@ -83,6 +83,7 @@ framing 从该镜真实空间选择，结构与现有帧相同。若没有证据
 SHOT_COMPILE_REPAIR_PROMPT = """你只修复导演 IR 中单个镜头的编译错误，不重写整章。
 仅输出 {"shot_index":整数,"shot":{修复后的完整单镜对象}}；若无法修复输出 {"abstain":true}。
 按 error 中的诊断修正该镜的 framing（含 additional_views / included_regions / visible_actor_ids）、events、intent 或 speech.speaker_visibility。
+additional_views 每项字段为 {space_id, coverage, included_regions?, regions_complete?}：全覆盖写 {"space_id":"空间ID","coverage":"full"}，局部覆盖写 {"space_id":"空间ID","coverage":"partial","included_regions":["区域ID"],"regions_complete":true}。
 events 每项必须是含必填键 "op" 与 "basis" 的 JSON 对象，合法格式仅限：
 - {"op":"enter","actor_id":"角色ID","to":{"space_id":"空间ID","region_id":"区域ID"},"basis":"理由"}（仅用于当前 absent 的角色）
 - {"op":"move","actor_id":"角色ID","to":{"space_id":"空间ID","region_id":"区域ID"},"basis":"理由"}（仅用于当前在场的角色）
@@ -99,61 +100,91 @@ _SHOT_COMPILE_REPAIR_CODES = frozenset({
     "SPEAKER_VISIBILITY_CONFLICT",
     "INVALID_PROP_STATE",
 })
-_IMMUTABLE_SHOT_FIELDS = ("id", "beat_refs", "duration_ms", "segments", "mouth_blocks")
-_MUTABLE_SPEECH_KEYS = frozenset({"speaker_visibility", "mouth_visibility", "sync_requirement"})
+_IMMUTABLE_SHOT_FIELDS = ("id", "beat_refs", "duration_ms", "segments", "mouth_blocks", "visual", "timeline", "handoffs")
 _SHOT_INDEX_RE = re.compile(r"^shots\[(\d+)\]\.")
-
-
-def _serialize_location(loc):
-    if loc is None:
-        return {"state": "absent"}
-    return {"space_id": loc.space_id, "region_id": loc.region_id}
-
-
-def _serialize_prop(prop):
-    if prop.state == "held":
-        return {"state": "held", "actor_id": prop.actor_id}
-    if prop.state == "placed" and prop.location is not None:
-        return {"state": "placed", "location": _serialize_location(prop.location)}
-    return {"state": prop.state}
+_FRAME_PATH_RE = re.compile(r"^shots\[\d+\]\.frames\.(first|last|samples\[\d+\])(?:\.|$)")
+_SPEECH_PATH_RE = re.compile(r"^shots\[\d+\]\.speech\[(\d+)\](?:\.|$)")
+_ENTITY_FROM_MSG_RE = re.compile(r"\b(?:actor|Actor|prop|Prop|speaker|Speaker)\s+'([^']+)'")
+_EVIDENCE_FROM_MSG_RE = re.compile(
+    r"(?:currently\s+(absent)|unlocated state\s+'([^']+)'|framing view\s+'([^']+)'|at\s+'([^']+)'|at\s+([A-Za-z0-9_]+/[A-Za-z0-9_]+))"
+)
 
 
 def _frame_state_before(current, shot_idx):
-    """Best-effort replayed world-state snapshot right before shots[shot_idx]."""
-    shots = current.get("shots", ())
-    if not (0 <= shot_idx < len(shots)):
-        return None
-    if shot_idx == 0:
-        lane = shots[0].get("timeline", "present")
-        if lane == "present":
-            return deepcopy(current.get("initial"))
-        for fb in current.get("flashbacks", ()):
-            if isinstance(fb, dict) and fb.get("id") == lane:
-                return deepcopy(fb.get("initial"))
-        return deepcopy(current.get("initial"))
-    from .compiler import _replay
-    used_lanes = {s.get("timeline") for s in shots[:shot_idx] if s.get("timeline") not in (None, "present")}
-    prefix = {**current, "shots": shots[:shot_idx]}
-    if "flashbacks" in prefix:
-        prefix["flashbacks"] = [fb for fb in prefix["flashbacks"] if fb.get("id") in used_lanes]
-    try:
-        replay = _replay(prefix, chapter=True)
-    except SpatialIrError:
-        return None
-    last = replay.shots[-1].frames[-1]
-    return {
-        "actors": {aid: _serialize_location(loc) for aid, loc in last.actors.items()},
-        "props": {pid: _serialize_prop(p) for pid, p in last.props.items()},
-        "vehicles": {vid: _serialize_location(loc) for vid, loc in last.vehicles.items()},
-    }
+    """Return the exact compiler-replayed world state entering shots[shot_idx] on its target timeline."""
+    from .compiler import replay_entry_state
+    return replay_entry_state(current, shot_idx, chapter=True)
+
+
+def _extract_entity_id(exc) -> str:
+    msg = str(exc)
+    m = _ENTITY_FROM_MSG_RE.search(msg)
+    return m.group(1) if m else ""
+
+
+def _extract_state_evidence(exc) -> str:
+    msg = str(exc)
+    m = _EVIDENCE_FROM_MSG_RE.search(msg)
+    if not m:
+        return msg[:80]
+    for grp in m.groups():
+        if grp:
+            return grp
+    return msg[:80]
+
+
+def _issue_identity(source, exc) -> tuple[str, str, str, str, str]:
+    """Canonical issue identity: (code, timeline, frame_key, entity_id, state_evidence)."""
+    path = exc.path or ""
+    timeline = "$"
+    m_shot = _SHOT_INDEX_RE.match(path)
+    if m_shot is not None:
+        idx = int(m_shot.group(1))
+        shots = source.get("shots")
+        if isinstance(shots, list) and 0 <= idx < len(shots) and isinstance(shots[idx], dict):
+            timeline = str(shots[idx].get("timeline") or "present")
+    m_frame = _FRAME_PATH_RE.match(path)
+    frame_key = f"shots[{m_shot.group(1)}].frames.{m_frame.group(1)}" if (m_shot and m_frame) else path
+    return (str(exc.code), timeline, frame_key, _extract_entity_id(exc), _extract_state_evidence(exc))
+
+
+def _ordered_frame_entries(shot: dict) -> list[tuple[str, dict]]:
+    frames = shot.get("frames")
+    if not isinstance(frames, dict):
+        return []
+    entries: list[tuple[str, dict]] = []
+    if isinstance(frames.get("first"), dict):
+        entries.append(("first", frames["first"]))
+    samples = frames.get("samples")
+    if isinstance(samples, list):
+        for i, smp in enumerate(samples):
+            if isinstance(smp, dict):
+                entries.append((f"samples[{i}]", smp))
+    if isinstance(frames.get("last"), dict):
+        entries.append(("last", frames["last"]))
+    return entries
+
+
+def _events_for_other_entities(events: list, allowed_entity: str) -> list:
+    out = []
+    for ev in events:
+        if not isinstance(ev, dict):
+            out.append(ev)
+            continue
+        ent = _event_entity(ev)
+        ent_id = ent[1] if isinstance(ent, tuple) and len(ent) == 2 else None
+        if not allowed_entity or ent_id != allowed_entity:
+            out.append(ev)
+    return out
 
 
 def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
-    """Enforce patch shape and immutable-field guardrails before overwriting a shot."""
+    """Enforce strict scope, immutable-field, and error-class guardrails before overwriting a shot."""
     if edit == {"abstain": True}:
         raise exc
     if (not isinstance(edit, dict)
             or edit.keys() != {"shot_index", "shot"}
+            or type(edit["shot_index"]) is not int
             or edit["shot_index"] != shot_idx
             or not isinstance(edit["shot"], dict)):
         raise SpatialIrError(
@@ -177,6 +208,10 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
                     exc.path,
                     f"Single-shot repair cannot modify immutable field '{field}'",
                 ) from exc
+
+    # Speech is locked by default (including speaker_visibility, mouth_visibility, sync_requirement).
+    # Only SPEAKER_VISIBILITY_CONFLICT may update speaker_visibility on the exact offending entry,
+    # and never to 'unknown' (which would evade sync enforcement).
     orig_speech = original_shot.get("speech")
     cand_speech = candidate.get("speech")
     if orig_speech is not None or cand_speech is not None:
@@ -188,27 +223,159 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
                 exc.path,
                 "Single-shot repair cannot add, remove, or reshape speech entries",
             ) from exc
-        for orig_item, cand_item in zip(orig_speech, cand_speech):
+        m_sp = _SPEECH_PATH_RE.match(exc.path or "")
+        allowed_sp_idx = int(m_sp.group(1)) if (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and m_sp) else None
+        for idx, (orig_item, cand_item) in enumerate(zip(orig_speech, cand_speech)):
             if not isinstance(orig_item, dict) or not isinstance(cand_item, dict):
                 raise SpatialIrError(
                     "LOCAL_REPAIR_REJECTED",
                     exc.path,
                     "Single-shot repair speech entries must remain objects",
                 ) from exc
-            extra_speech_keys = set(cand_item.keys()) - set(orig_item.keys()) - _MUTABLE_SPEECH_KEYS
-            if extra_speech_keys:
+            if idx != allowed_sp_idx:
+                if cand_item != orig_item:
+                    raise SpatialIrError(
+                        "LOCAL_REPAIR_REJECTED",
+                        exc.path,
+                        f"Single-shot repair cannot modify locked speech[{idx}]",
+                    ) from exc
+                continue
+            if set(cand_item.keys()) != set(orig_item.keys()):
                 raise SpatialIrError(
                     "LOCAL_REPAIR_REJECTED",
                     exc.path,
-                    f"Single-shot repair introduced unexpected speech keys: {sorted(extra_speech_keys)}",
+                    "Single-shot repair cannot add or remove speech keys",
                 ) from exc
-            for key in set(orig_item.keys()) - _MUTABLE_SPEECH_KEYS:
-                if cand_item.get(key) != orig_item.get(key):
+            for key in orig_item:
+                if key == "speaker_visibility":
+                    if cand_item.get(key) != orig_item.get(key) and cand_item.get(key) == "unknown":
+                        raise SpatialIrError(
+                            "LOCAL_REPAIR_REJECTED",
+                            exc.path,
+                            "Single-shot repair cannot weaken speaker_visibility to 'unknown'",
+                        ) from exc
+                elif cand_item.get(key) != orig_item.get(key):
                     raise SpatialIrError(
                         "LOCAL_REPAIR_REJECTED",
                         exc.path,
                         f"Single-shot repair cannot modify immutable speech field '{key}'",
                     ) from exc
+
+    # Frames structure, visual_note, handoff_marks, intent, and sample timing are strictly locked.
+    orig_frames = original_shot.get("frames")
+    cand_frames = candidate.get("frames")
+    if not isinstance(orig_frames, dict) or not isinstance(cand_frames, dict):
+        raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Single-shot repair must preserve frames object") from exc
+    if set(cand_frames.keys()) != set(orig_frames.keys()):
+        raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Single-shot repair cannot add or remove frame groups") from exc
+    orig_entries = _ordered_frame_entries(original_shot)
+    cand_entries = _ordered_frame_entries(candidate)
+    if [k for k, _ in orig_entries] != [k for k, _ in cand_entries]:
+        raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Single-shot repair cannot add, remove, or reorder sample frames") from exc
+
+    m_frame = _FRAME_PATH_RE.match(exc.path or "")
+    target_frame_key = m_frame.group(1) if m_frame else None
+    allowed_framing_keys: set[str] | None = {target_frame_key} if target_frame_key is not None else None
+    if exc.code == "SPEAKER_VISIBILITY_CONFLICT" and target_frame_key is None:
+        m_sp_frame = _SPEECH_PATH_RE.match(exc.path or "")
+        if m_sp_frame is not None:
+            sp_idx = int(m_sp_frame.group(1))
+            sp_list = original_shot.get("speech")
+            if isinstance(sp_list, list) and 0 <= sp_idx < len(sp_list) and isinstance(sp_list[sp_idx], dict):
+                sp_win = sp_list[sp_idx]
+                s_ms = sp_win.get("start_ms")
+                e_ms = sp_win.get("end_ms")
+                dur_ms = original_shot.get("duration_ms")
+                if isinstance(s_ms, int) and isinstance(e_ms, int) and isinstance(dur_ms, int):
+                    overlap: set[str] = set()
+                    try:
+                        segs = _segments(original_shot, f"shots[{shot_idx}]")
+                        timed_frames: list[tuple[int, str]] = []
+                        for fkey, fr in orig_entries:
+                            if fkey == "first":
+                                timed_frames.append((0, fkey))
+                            elif fkey == "last":
+                                timed_frames.append((dur_ms, fkey))
+                            elif fkey.startswith("samples["):
+                                t_ms = _segment_sample(fr, segs, f"shots[{shot_idx}].frames.{fkey}")
+                                timed_frames.append((t_ms, fkey))
+                        timed_frames.sort(key=lambda item: item[0])
+                        # Match chapter.py:_speaker_visible adjacent-pair interval semantics:
+                        # each subinterval (a, b) overlapping (s_ms, e_ms) checks frame a's framing.
+                        for (t_a, key_a), (t_b, _key_b) in zip(timed_frames, timed_frames[1:]):
+                            if t_a < e_ms and s_ms < t_b:
+                                overlap.add(key_a)
+                    except SpatialIrError:
+                        if s_ms <= 0 <= e_ms:
+                            overlap.add("first")
+                        if s_ms <= dur_ms <= e_ms:
+                            overlap.add("last")
+                    if overlap:
+                        allowed_framing_keys = overlap
+    frame_order = {k: i for i, (k, _) in enumerate(orig_entries)}
+    target_order = frame_order.get(target_frame_key) if target_frame_key is not None else None
+    entity_id = _extract_entity_id(exc)
+    is_state_code = exc.code in {"INTENT_ACTOR_ABSENT", "INTENT_PROP_UNLOCATED", "INVALID_PROP_STATE"}
+    is_framing_code = (
+        exc.code in {"VISIBLE_ACTOR_WITHOUT_COVERAGE", "INTENT_ACTOR_NOT_ON_SCREEN"}
+        or (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and bool(allowed_framing_keys))
+    )
+    allow_event_on_visible = exc.code == "VISIBLE_ACTOR_WITHOUT_COVERAGE" and "currently absent" in str(exc)
+
+    for (fkey, ofr), (_, cfr) in zip(orig_entries, cand_entries):
+        if set(cfr.keys()) != set(ofr.keys()):
+            raise SpatialIrError(
+                "LOCAL_REPAIR_REJECTED",
+                exc.path,
+                f"Single-shot repair cannot add or delete keys on frames.{fkey}",
+            ) from exc
+        for locked_key in ("visual_note", "handoff_marks", "intent", "segment_index", "position", "offset_ms"):
+            if locked_key in ofr and cfr.get(locked_key) != ofr.get(locked_key):
+                raise SpatialIrError(
+                    "LOCAL_REPAIR_REJECTED",
+                    exc.path,
+                    f"Single-shot repair cannot modify locked field frames.{fkey}.{locked_key}",
+                ) from exc
+        # Check framing permissions
+        if cfr.get("framing") != ofr.get("framing"):
+            if not is_framing_code:
+                raise SpatialIrError(
+                    "LOCAL_REPAIR_REJECTED",
+                    exc.path,
+                    f"Error code '{exc.code}' does not authorize modifying frames.{fkey}.framing",
+                ) from exc
+            if allowed_framing_keys is not None and fkey not in allowed_framing_keys:
+                raise SpatialIrError(
+                    "LOCAL_REPAIR_REJECTED",
+                    exc.path,
+                    f"Single-shot repair cannot modify unrelated frames.{fkey}.framing (allowed: {sorted(allowed_framing_keys)})",
+                ) from exc
+        # Check events permissions
+        if cfr.get("events") != ofr.get("events"):
+            if not (is_state_code or allow_event_on_visible):
+                raise SpatialIrError(
+                    "LOCAL_REPAIR_REJECTED",
+                    exc.path,
+                    f"Error code '{exc.code}' does not authorize modifying frames.{fkey}.events",
+                ) from exc
+            if target_order is not None and frame_order[fkey] > target_order:
+                raise SpatialIrError(
+                    "LOCAL_REPAIR_REJECTED",
+                    exc.path,
+                    f"Single-shot repair cannot modify events after target frame ({fkey} > {target_frame_key})",
+                ) from exc
+            if not isinstance(cfr.get("events"), list):
+                raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Frame events must remain a list") from exc
+            if entity_id:
+                orig_others = _events_for_other_entities(ofr.get("events") or [], entity_id)
+                cand_others = _events_for_other_entities(cfr.get("events") or [], entity_id)
+                if cand_others != orig_others:
+                    raise SpatialIrError(
+                        "LOCAL_REPAIR_REJECTED",
+                        exc.path,
+                        f"Single-shot repair cannot modify events for unrelated entities (authorized: '{entity_id}')",
+                    ) from exc
+
     return deepcopy(candidate)
 
 
@@ -268,22 +435,97 @@ def _split_tail_event(source, target, exc, request_patch):
     frames["samples"] = sorted(samples, key=lambda item: _segment_sample(item, segments, where + ".frames.samples"))
 
 
-def compile_with_local_repair(source, plan, request_patch, *, limit=2):
-    """Repair a rejected voice ID or split an exact tail collision; always recompile.
+def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_out=None):
+    """Repair a rejected voice ID, split a tail collision, or apply a strictly guarded single-shot patch.
 
     The injected callback receives a JSON-safe packet. No provider, file or
     default-entry side effects. The original IR and frozen plan stay unchanged.
     """
-    if type(limit) is not int or not 0 <= limit <= 2:
-        raise ValueError("Repair limit must be 0, 1, or 2")
+    if type(limit) is not int or not 0 <= limit <= 4:
+        raise ValueError("Repair limit must be between 0 and 4")
     current = deepcopy(source)
-    seen = set()
+    baseline_sha = plan_digest(current)
+    plan_sha = plan_digest(plan) if isinstance(plan, dict) else ""
+    identity = deepcopy(current.get("identity")) if isinstance(current, dict) else None
+    seen_issues: set[tuple[str, str, str, str, str]] = set()
+    seen_candidates: set[str] = {baseline_sha}
+    seen_requests: set[str] = set()
+    resolved_issues: list[tuple[str, str, str, str, str]] = []
+    patch_history: list[dict] = []
+    last_progressed_ir = None
+    last_progressed_sha = baseline_sha
+    pending_issue: tuple[str, str, str, str, str] | None = None
+    pending_patch_meta: dict | None = None
+    compile_patch_calls = 0
+
+    def _emit_progress(*, compiled: bool, resumable: bool, stalled_reason: str = "", residual_issue=None):
+        if progress_out is None:
+            return
+        progress_out.clear()
+        progress_out.update({
+            "compiled": compiled,
+            "resumable": resumable,
+            "stalled_reason": stalled_reason,
+            "plan_sha256": plan_sha,
+            "identity": identity,
+            "baseline_ir_sha256": baseline_sha,
+            "candidate_ir_sha256": last_progressed_sha,
+            "resolved_issues": [list(item) for item in resolved_issues],
+            "residual_issue": list(residual_issue) if residual_issue is not None else None,
+            "patch_history": deepcopy(patch_history),
+            "compile_patch_calls": compile_patch_calls,
+            "last_progressed_ir": deepcopy(last_progressed_ir) if last_progressed_ir is not None else None,
+        })
+
     for attempt in range(limit + 1):
         try:
-            return compile_chapter(current, plan), current
+            compiled = compile_chapter(current, plan)
+            if pending_issue is not None:
+                resolved_issues.append(pending_issue)
+            if pending_patch_meta is not None:
+                patch_history.append({**pending_patch_meta, "verified": True})
+            last_progressed_ir = deepcopy(current)
+            last_progressed_sha = plan_digest(current)
+            _emit_progress(compiled=True, resumable=False)
+            return compiled, current
         except SpatialIrError as exc:
+            issue_id = _issue_identity(current, exc)
+            cur_sha = plan_digest(current)
+            # Verify whether the previous patch made genuine forward progress upon recompilation.
+            if pending_issue is not None:
+                if issue_id == pending_issue or issue_id in seen_issues:
+                    _emit_progress(
+                        compiled=False,
+                        resumable=False,
+                        stalled_reason="duplicate_issue",
+                        residual_issue=issue_id,
+                    )
+                    raise
+                if cur_sha in seen_candidates:
+                    _emit_progress(
+                        compiled=False,
+                        resumable=False,
+                        stalled_reason="candidate_cycle_or_noop",
+                        residual_issue=issue_id,
+                    )
+                    raise
+                seen_candidates.add(cur_sha)
+                resolved_issues.append(pending_issue)
+                if pending_patch_meta is not None:
+                    patch_history.append({**pending_patch_meta, "verified": True, "after_sha256": cur_sha})
+                last_progressed_ir = deepcopy(current)
+                last_progressed_sha = cur_sha
+                pending_issue = None
+                pending_patch_meta = None
+
             diagnostics = collect_independent_targets(current)
             if attempt >= limit:
+                _emit_progress(
+                    compiled=False,
+                    resumable=last_progressed_ir is not None,
+                    stalled_reason="" if last_progressed_ir is not None else "compile_limit_exhausted",
+                    residual_issue=issue_id,
+                )
                 if len(diagnostics) > 1:
                     raise IndependentIrErrors(exc, diagnostics) from exc
                 raise
@@ -291,13 +533,38 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2):
                           and item.error.code == exc.code), None)
             if match and (len(diagnostics) > 1 or match.kind == "replace_visual_text"):
                 requested = build_batch_request(current, diagnostics, exc)
+                req_sha = plan_digest(requested)
+                if req_sha in seen_requests:
+                    _emit_progress(compiled=False, resumable=False, stalled_reason="duplicate_request", residual_issue=issue_id)
+                    raise
+                seen_requests.add(req_sha)
+                compile_patch_calls += 1
+                before_sha = cur_sha
                 current = apply_batch_response(current, diagnostics, request_patch(requested), exc)
+                seen_issues.add(issue_id)
+                pending_issue = issue_id
+                pending_patch_meta = {
+                    "repair_kind": "batch_repair",
+                    "path": exc.path,
+                    "entity_id": issue_id[3],
+                    "before_sha256": before_sha,
+                }
                 continue
-            if exc.path in seen:
+            if issue_id in seen_issues:
+                _emit_progress(compiled=False, resumable=False, stalled_reason="duplicate_issue", residual_issue=issue_id)
                 raise
             if conflict := _tail_event_conflict(current, exc):
+                compile_patch_calls += 1
+                before_sha = cur_sha
                 _split_tail_event(current, conflict, exc, request_patch)
-                seen.add(exc.path)
+                seen_issues.add(issue_id)
+                pending_issue = issue_id
+                pending_patch_meta = {
+                    "repair_kind": "split_tail_event",
+                    "path": exc.path,
+                    "entity_id": issue_id[3],
+                    "before_sha256": before_sha,
+                }
                 continue
             if (request_patch is not None
                     and source.get("schema") == DIRECTOR_SCHEMA
@@ -318,12 +585,43 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2):
                             "actors": deepcopy(current.get("actors", [])),
                             "props": deepcopy(current.get("props", [])),
                         }
+                        req_sha = plan_digest(packet)
+                        if req_sha in seen_requests:
+                            _emit_progress(compiled=False, resumable=False, stalled_reason="duplicate_request", residual_issue=issue_id)
+                            raise
+                        seen_requests.add(req_sha)
+                        compile_patch_calls += 1
+                        before_sha = cur_sha
                         edit = request_patch(packet)
-                        current["shots"][shot_idx] = _validate_single_shot_patch(orig_shot, edit, shot_idx, exc)
-                        seen.add(exc.path)
+                        try:
+                            patched_shot = _validate_single_shot_patch(orig_shot, edit, shot_idx, exc)
+                        except SpatialIrError:
+                            _emit_progress(
+                                compiled=False,
+                                resumable=False,
+                                stalled_reason="patch_rejected_or_abstained",
+                                residual_issue=issue_id,
+                            )
+                            raise
+                        current["shots"][shot_idx] = patched_shot
+                        seen_issues.add(issue_id)
+                        pending_issue = issue_id
+                        pending_patch_meta = {
+                            "repair_kind": "single_shot_compile_repair",
+                            "path": exc.path,
+                            "shot_index": shot_idx,
+                            "entity_id": issue_id[3],
+                            "before_sha256": before_sha,
+                        }
                         continue
             target = _voice_target(current, exc)
             if target is None:
+                _emit_progress(
+                    compiled=False,
+                    resumable=False,
+                    stalled_reason="unrepairable_compile_error",
+                    residual_issue=issue_id,
+                )
                 raise
             i, j = target
             shot = current["shots"][i]
@@ -338,18 +636,35 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2):
             if actor:
                 candidates = {ref: v for ref, v in candidates.items() if v["speaker_name"] == actor["name"]}
             if not candidates:
+                _emit_progress(compiled=False, resumable=False, stalled_reason="no_voice_candidates", residual_issue=issue_id)
                 raise
             packet = {"error": exc.as_dict(), "shot": shot, "window_index": j, "legal_voices": candidates}
+            req_sha = plan_digest(packet)
+            if req_sha in seen_requests:
+                _emit_progress(compiled=False, resumable=False, stalled_reason="duplicate_request", residual_issue=issue_id)
+                raise
+            seen_requests.add(req_sha)
+            compile_patch_calls += 1
+            before_sha = cur_sha
             edit = request_patch(deepcopy(packet))
             if edit == {"abstain": True}:
+                _emit_progress(compiled=False, resumable=False, stalled_reason="abstained", residual_issue=issue_id)
                 raise
             if (not isinstance(edit, dict) or edit.keys() != {"path", "replace"}
                     or edit["path"] != exc.path or not isinstance(edit["replace"], str)
                     or edit["replace"] not in candidates):
+                _emit_progress(compiled=False, resumable=False, stalled_reason="voice_patch_rejected", residual_issue=issue_id)
                 raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path,
                                      "Patch must replace exactly this scalar with an eligible frozen voice ID") from exc
             window["voice_ref"] = edit["replace"]
-            seen.add(exc.path)
+            seen_issues.add(issue_id)
+            pending_issue = issue_id
+            pending_patch_meta = {
+                "repair_kind": "voice_ref_repair",
+                "path": exc.path,
+                "entity_id": issue_id[3],
+                "before_sha256": before_sha,
+            }
     raise AssertionError("Unreachable")
 
 

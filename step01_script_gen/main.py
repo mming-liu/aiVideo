@@ -148,9 +148,18 @@ def _run_step01_v2_main(*, novel_text: str, preset_outline=None) -> int:
         prior_dir=prior_dir,
         allow_time_jump=allow_time_jump,
         commit_fn=_mcm._commit_step01_outputs,
-        compile_limit=2,
+        compile_limit=4,
         audit_limit=2,
-        author_retries=2,
+        author_retries=(
+            int(os.getenv("STEP01_V2_AUTHOR_RETRIES", "2").strip())
+            if os.getenv("STEP01_V2_AUTHOR_RETRIES", "2").strip().isdigit()
+            else 2
+        ),
+        max_total_calls=(
+            int(os.getenv("STEP01_V2_MAX_TOTAL_CALLS"))
+            if os.getenv("STEP01_V2_MAX_TOTAL_CALLS", "").strip().isdigit()
+            else None
+        ),
         verify_next_handoff=True,
     )
     status = str(res.get("status") or "BLOCK")

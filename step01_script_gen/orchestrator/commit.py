@@ -1513,28 +1513,57 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     script, _q_blocking, round_no=0,
                 )
                 if _pre_repaired is not None:
+                    _prev_linked_len = len(_linked_spatial_changes)
                     try:
                         director_repair.verify_candidate(_pre_repaired)
-                    except Exception as _pre_ver_err:  # noqa: BLE001
-                        _mrt._logger.warn(
-                            "[COMMIT] V2-R1 预修补投影校验未通过（回退原稿进入终审）: %s"
-                            % _pre_ver_err
-                        )
-                    else:
-                        script = _pre_repaired
-                        summary["pre_audit_deterministic_repair"] = True
-                        quality, _q_blocking, _audit_focus_now, _audit_identity = _prepare_audit_context(
-                            script, novel_text, plan, audit_model, run_id,
+                        _pre_cand = _finalize(_pre_repaired)
+                        _pre_quality, _pre_q_blocking, _pre_focus, _pre_identity = _prepare_audit_context(
+                            _pre_cand, novel_text, plan, audit_model, run_id,
                             delta_scope=_delta_scope,
                             verify_only=_verify_only_now,
                             changed_shots=_changed_shots_now,
                             pending_issues=_pending_for_audit,
                         )
-                        _mrt._logger.info(
-                            "[COMMIT] V2-R1 预修补已采纳，剩余确定性阻塞 %d 条，继续进入完整语义终审"
-                            % len(_q_blocking)
+                    except Exception as _pre_ver_err:  # noqa: BLE001
+                        del _linked_spatial_changes[_prev_linked_len:]
+                        summary["pre_audit_deterministic_repair"] = False
+                        _mrt._logger.warn(
+                            "[COMMIT] V2-R1/R8-07 预修补投影或复核未通过（回退原稿进入终审）: %s"
+                            % _pre_ver_err
                         )
+                    else:
+                        def _det_issue_id(_rec):
+                            return (
+                                str((_rec or {}).get("code") or "").strip().upper(),
+                                str((_rec or {}).get("shot_id") or ""),
+                                str((_rec or {}).get("entity_id") or ""),
+                                str((_rec or {}).get("field_path") or ""),
+                            )
+                        _before_q_ids = {_det_issue_id(b) for b in _q_blocking}
+                        _after_q_ids = {_det_issue_id(b) for b in _pre_q_blocking}
+                        _new_q_ids = _after_q_ids - _before_q_ids
+                        if len(_pre_q_blocking) < len(_q_blocking) and not _new_q_ids:
+                            _before_q_count = len(_q_blocking)
+                            script = _pre_cand
+                            quality = _pre_quality
+                            _q_blocking = _pre_q_blocking
+                            _audit_focus_now = _pre_focus
+                            _audit_identity = _pre_identity
+                            summary["pre_audit_deterministic_repair"] = True
+                            _mrt._logger.info(
+                                "[COMMIT] V2-R1/R8-07 预修补已验证改善并采纳（阻塞 %d -> %d），继续进入完整语义终审"
+                                % (_before_q_count, len(_pre_q_blocking))
+                            )
+                        else:
+                            del _linked_spatial_changes[_prev_linked_len:]
+                            summary["pre_audit_deterministic_repair"] = False
+                            _mrt._logger.warn(
+                                "[COMMIT] V2-R1/R8-07 预修补未净减少确定性阻塞或引入新阻塞"
+                                "（%d -> %d, 新增=%d），回退原稿进入终审"
+                                % (len(_q_blocking), len(_pre_q_blocking), len(_new_q_ids))
+                            )
                 else:
+                    summary["pre_audit_deterministic_repair"] = False
                     _mrt._logger.warn(
                         "[COMMIT] V2-R1 预修补未采纳（%s），继续进入完整语义终审"
                         % (director_repair.last_rejection or "unknown")
@@ -1746,13 +1775,32 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 % len(_flaky_recs))
         def _route_round_blocking():
             from step01_script_gen.rule_registry import classify_issue_responsibility
-            return [
-                (b, classify_issue_responsibility(b, check_repairable_flag=True))
-                for b in _mfa._audit_blocking_records(audit)
-            ] + [
-                (b, classify_issue_responsibility(b, check_repairable_flag=False))
-                for b in _q_blocking
-            ]
+            routed_rows = []
+            for b in _mfa._audit_blocking_records(audit):
+                r = classify_issue_responsibility(b, check_repairable_flag=True)
+                if director_repair is not None and not r["shot_repairable"]:
+                    try:
+                        if director_repair.has_authorized_targets(script, [b]):
+                            r = {**r, "shot_repairable": True, "responsibility_layer": "director_repair"}
+                    except Exception as _auth_exc:  # noqa: BLE001
+                        _mrt._logger.warn(
+                            "[COMMIT] R8-06 统一授权检查异常（code=%s, shot=%s）: %s"
+                            % (b.get("code"), b.get("shot_id"), _auth_exc)
+                        )
+                routed_rows.append((b, r))
+            for b in _q_blocking:
+                r = classify_issue_responsibility(b, check_repairable_flag=False)
+                if director_repair is not None and not r["shot_repairable"]:
+                    try:
+                        if director_repair.has_authorized_targets(script, [b]):
+                            r = {**r, "shot_repairable": True, "responsibility_layer": "director_repair"}
+                    except Exception as _auth_exc:  # noqa: BLE001
+                        _mrt._logger.warn(
+                            "[COMMIT] R8-06 统一授权检查异常（code=%s, shot=%s）: %s"
+                            % (b.get("code"), b.get("shot_id"), _auth_exc)
+                        )
+                routed_rows.append((b, r))
+            return routed_rows
 
         if _g1_unclosed:
             # R03 修正：G1 未闭合必须加入 blocking，有其余可修项时不掐死中间轮；终局轮或无其余可修项时判 G1 BLOCK
