@@ -83,6 +83,7 @@ framing 从该镜真实空间选择，结构与现有帧相同。若没有证据
 SHOT_COMPILE_REPAIR_PROMPT = """你只修复导演 IR 中单个镜头的编译错误，不重写整章。
 仅输出 {"shot_index":整数,"shot":{修复后的完整单镜对象}}；若无法修复输出 {"abstain":true}。
 按 error 中的诊断修正该镜的 framing（含 additional_views / included_regions / visible_actor_ids）、events、intent 或 speech.speaker_visibility。
+当输入提供 authorized_frame_keys 时，仅对其中列出的帧执行 framing 修正，其他帧原样保留。
 additional_views 每项字段为 {space_id, coverage, included_regions?, regions_complete?}：全覆盖写 {"space_id":"空间ID","coverage":"full"}，局部覆盖写 {"space_id":"空间ID","coverage":"partial","included_regions":["区域ID"],"regions_complete":true}。
 events 每项必须是含必填键 "op" 与 "basis" 的 JSON 对象，合法格式仅限：
 - {"op":"enter","actor_id":"角色ID","to":{"space_id":"空间ID","region_id":"区域ID"},"basis":"理由"}（仅用于当前 absent 的角色）
@@ -176,6 +177,51 @@ def _events_for_other_entities(events: list, allowed_entity: str) -> list:
         if not allowed_entity or ent_id != allowed_entity:
             out.append(ev)
     return out
+
+
+def _allowed_framing_keys(original_shot, shot_idx, exc, orig_entries=None):
+    """Return (target_frame_key, allowed_framing_keys) authorized for framing edits on this error."""
+    m_frame = _FRAME_PATH_RE.match(exc.path or "")
+    target_frame_key = m_frame.group(1) if m_frame else None
+    allowed_framing_keys: set[str] | None = {target_frame_key} if target_frame_key is not None else None
+    if exc.code == "SPEAKER_VISIBILITY_CONFLICT" and target_frame_key is None:
+        m_sp_frame = _SPEECH_PATH_RE.match(exc.path or "")
+        if m_sp_frame is not None:
+            sp_idx = int(m_sp_frame.group(1))
+            sp_list = original_shot.get("speech")
+            if isinstance(sp_list, list) and 0 <= sp_idx < len(sp_list) and isinstance(sp_list[sp_idx], dict):
+                sp_win = sp_list[sp_idx]
+                s_ms = sp_win.get("start_ms")
+                e_ms = sp_win.get("end_ms")
+                dur_ms = original_shot.get("duration_ms")
+                if isinstance(s_ms, int) and isinstance(e_ms, int) and isinstance(dur_ms, int):
+                    entries = orig_entries if orig_entries is not None else _ordered_frame_entries(original_shot)
+                    overlap: set[str] = set()
+                    try:
+                        segs = _segments(original_shot, f"shots[{shot_idx}]")
+                        timed_frames: list[tuple[int, str]] = []
+                        for fkey, fr in entries:
+                            if fkey == "first":
+                                timed_frames.append((0, fkey))
+                            elif fkey == "last":
+                                timed_frames.append((dur_ms, fkey))
+                            elif fkey.startswith("samples["):
+                                t_ms = _segment_sample(fr, segs, f"shots[{shot_idx}].frames.{fkey}")
+                                timed_frames.append((t_ms, fkey))
+                        timed_frames.sort(key=lambda item: item[0])
+                        # Match chapter.py:_speaker_visible adjacent-pair interval semantics:
+                        # each subinterval (a, b) overlapping (s_ms, e_ms) checks frame a's framing.
+                        for (t_a, key_a), (t_b, _key_b) in zip(timed_frames, timed_frames[1:]):
+                            if t_a < e_ms and s_ms < t_b:
+                                overlap.add(key_a)
+                    except SpatialIrError:
+                        if s_ms <= 0 <= e_ms:
+                            overlap.add("first")
+                        if s_ms <= dur_ms <= e_ms:
+                            overlap.add("last")
+                    if overlap:
+                        allowed_framing_keys = overlap
+    return target_frame_key, allowed_framing_keys
 
 
 def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
@@ -273,45 +319,9 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
     if [k for k, _ in orig_entries] != [k for k, _ in cand_entries]:
         raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Single-shot repair cannot add, remove, or reorder sample frames") from exc
 
-    m_frame = _FRAME_PATH_RE.match(exc.path or "")
-    target_frame_key = m_frame.group(1) if m_frame else None
-    allowed_framing_keys: set[str] | None = {target_frame_key} if target_frame_key is not None else None
-    if exc.code == "SPEAKER_VISIBILITY_CONFLICT" and target_frame_key is None:
-        m_sp_frame = _SPEECH_PATH_RE.match(exc.path or "")
-        if m_sp_frame is not None:
-            sp_idx = int(m_sp_frame.group(1))
-            sp_list = original_shot.get("speech")
-            if isinstance(sp_list, list) and 0 <= sp_idx < len(sp_list) and isinstance(sp_list[sp_idx], dict):
-                sp_win = sp_list[sp_idx]
-                s_ms = sp_win.get("start_ms")
-                e_ms = sp_win.get("end_ms")
-                dur_ms = original_shot.get("duration_ms")
-                if isinstance(s_ms, int) and isinstance(e_ms, int) and isinstance(dur_ms, int):
-                    overlap: set[str] = set()
-                    try:
-                        segs = _segments(original_shot, f"shots[{shot_idx}]")
-                        timed_frames: list[tuple[int, str]] = []
-                        for fkey, fr in orig_entries:
-                            if fkey == "first":
-                                timed_frames.append((0, fkey))
-                            elif fkey == "last":
-                                timed_frames.append((dur_ms, fkey))
-                            elif fkey.startswith("samples["):
-                                t_ms = _segment_sample(fr, segs, f"shots[{shot_idx}].frames.{fkey}")
-                                timed_frames.append((t_ms, fkey))
-                        timed_frames.sort(key=lambda item: item[0])
-                        # Match chapter.py:_speaker_visible adjacent-pair interval semantics:
-                        # each subinterval (a, b) overlapping (s_ms, e_ms) checks frame a's framing.
-                        for (t_a, key_a), (t_b, _key_b) in zip(timed_frames, timed_frames[1:]):
-                            if t_a < e_ms and s_ms < t_b:
-                                overlap.add(key_a)
-                    except SpatialIrError:
-                        if s_ms <= 0 <= e_ms:
-                            overlap.add("first")
-                        if s_ms <= dur_ms <= e_ms:
-                            overlap.add("last")
-                    if overlap:
-                        allowed_framing_keys = overlap
+    target_frame_key, allowed_framing_keys = _allowed_framing_keys(
+        original_shot, shot_idx, exc, orig_entries=orig_entries
+    )
     frame_order = {k: i for i, (k, _) in enumerate(orig_entries)}
     target_order = frame_order.get(target_frame_key) if target_frame_key is not None else None
     entity_id = _extract_entity_id(exc)
@@ -574,6 +584,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                     shot_idx = int(m.group(1))
                     if 0 <= shot_idx < len(current.get("shots", ())):
                         orig_shot = current["shots"][shot_idx]
+                        _, allowed_keys = _allowed_framing_keys(orig_shot, shot_idx, exc)
                         packet = {
                             "repair_kind": "single_shot_compile_repair",
                             "error": exc.as_dict(),
@@ -585,6 +596,8 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                             "actors": deepcopy(current.get("actors", [])),
                             "props": deepcopy(current.get("props", [])),
                         }
+                        if allowed_keys:
+                            packet["authorized_frame_keys"] = sorted(allowed_keys)
                         req_sha = plan_digest(packet)
                         if req_sha in seen_requests:
                             _emit_progress(compiled=False, resumable=False, stalled_reason="duplicate_request", residual_issue=issue_id)

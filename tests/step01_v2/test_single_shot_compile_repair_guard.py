@@ -397,3 +397,63 @@ def test_plan_carrier_repair_rejects_invalid_fact_target_without_opening_all_eve
     assert diag["eligible"] is False
     assert diag["kind"] == "structurally_unrepresentable"
     assert diag["target_events"] == []
+
+
+def test_single_shot_repair_packet_includes_authorized_frame_keys():
+    ir, plan = _make_visible_actor_error_ir()
+    captured = []
+
+    def stub_patch(pkt):
+        captured.append(pkt)
+        fixed = deepcopy(pkt["shot"])
+        fixed["frames"]["first"]["framing"]["additional_views"] = [{"space_id": "annex", "coverage": "full"}]
+        return {"shot_index": pkt["shot_index"], "shot": fixed}
+
+    compiled, _updated = compile_with_local_repair(ir, plan, stub_patch, limit=2)
+    assert compiled["shots"]
+    assert len(captured) == 1
+    assert captured[0]["authorized_frame_keys"] == ["first"]
+
+
+def test_production_unwraps_local_repair_rejected_cause_into_author_retry_feedback(tmp_path: Path):
+    ir, plan = _make_visible_actor_error_ir()
+    seen_feedback = []
+
+    def stub_author(**kwargs):
+        fb = kwargs.get("retry_feedback")
+        seen_feedback.append(fb)
+        if fb and "VISIBLE_ACTOR_WITHOUT_COVERAGE" in fb:
+            fixed = deepcopy(ir)
+            fixed["shots"][0]["frames"]["first"]["framing"]["additional_views"] = [
+                {"space_id": "annex", "coverage": "full"}
+            ]
+            return fixed
+        return deepcopy(ir)
+
+    def bad_unrelated_frame_patch(pkt):
+        fixed = deepcopy(pkt["shot"])
+        fixed["frames"]["first"]["framing"]["additional_views"] = [{"space_id": "annex", "coverage": "full"}]
+        fixed["frames"]["last"]["framing"] = deepcopy(fixed["frames"]["first"]["framing"])
+        return {"shot_index": pkt["shot_index"], "shot": fixed}
+
+    def stub_commit(candidate, *_args, **_kwargs):
+        return candidate, {"status": "COMMITTED", "revision": "rev-unwrap"}
+
+    res = run_v2_chapter_pipeline(
+        identity=ir["identity"],
+        novel_text="测试原文",
+        chapter_dir=tmp_path,
+        plan=plan,
+        author_fn=stub_author,
+        compile_patch_fn=bad_unrelated_frame_patch,
+        commit_fn=stub_commit,
+        compile_limit=4,
+        author_retries=1,
+        max_total_calls=6,
+        verify_next_handoff=False,
+    )
+    assert res["status"] == "COMMITTED"
+    assert len(seen_feedback) == 2
+    assert seen_feedback[0] == ""
+    assert "VISIBLE_ACTOR_WITHOUT_COVERAGE" in seen_feedback[1]
+    assert "LOCAL_REPAIR_REJECTED" not in seen_feedback[1]

@@ -797,8 +797,14 @@ def run_v2_chapter_pipeline(
                         flush=True,
                     )
                     continue
-                err_code = str(getattr(exc, "code", type(exc).__name__))
-                err_path = str(getattr(exc, "path", "$"))
+                feedback_exc = exc
+                if (
+                    str(getattr(exc, "code", "")) == "LOCAL_REPAIR_REJECTED"
+                    and isinstance(getattr(exc, "__cause__", None), SpatialIrError)
+                ):
+                    feedback_exc = exc.__cause__
+                err_code = str(getattr(feedback_exc, "code", type(feedback_exc).__name__))
+                err_path = str(getattr(feedback_exc, "path", "$"))
                 cur_sig = (err_code, err_path)
                 best_ir = progress.get("last_progressed_ir") or current_ir
                 if prev_error_sig is not None and cur_sig == prev_error_sig:
@@ -811,7 +817,7 @@ def run_v2_chapter_pipeline(
                 else:
                     prev_ir = None
                     prev_error_sig = None
-                feedback = f"{err_code} @ {err_path}: {exc}"
+                feedback = f"{err_code} @ {err_path}: {feedback_exc}"
                 print(
                     f"[STEP01-V2] author attempt {_attempt + 1}/{max_authors} failed: {feedback}",
                     flush=True,
