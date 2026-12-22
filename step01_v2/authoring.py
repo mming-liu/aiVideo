@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import re
 from copy import deepcopy
 from math import ceil
 
@@ -32,14 +33,15 @@ intent 可选，为 {visible_actors?:[角色ID],active_props?:[道具ID],mention
 samples 每项 {segment_index,position,framing,visual_note,events}。segment_index 从 0 编号；position 使用 early/mid/late，
 即该段内部约 25%/50%/75%，缺省为 mid。只采样该段实际可见内容。例：第二段居中写 {"segment_index":1,"position":"mid"}。
 不手算毫秒；如确有精确时标，仅可用严格小于段长的正整数 offset_ms 代替 position，不能同时给两个键或放在段界。
-framing 为 {space_id,coverage,included_regions?,regions_complete?}。full 覆盖该空间全部区域；
+framing 为 {space_id,coverage,included_regions?,regions_complete?,additional_views?,visible_actor_ids?}。full 覆盖该空间全部区域；
 partial 要列同一空间可见区并设 regions_complete:true；不知道覆盖时用 unknown，不把未知写成出画。
+跨空间同框（例如机位取外景 bay，但人物在载具 boat/bow 上需要出镜或说话）时，必须在 framing 中显式补充 additional_views:[{"space_id":"boat","coverage":"full"}] 与 visible_actor_ids:["人物ID"]（或直接把 framing.space_id 设为该载具/空间），否则该人物视角为 unknown，会触发 INTENT_ACTOR_NOT_ON_SCREEN 或 SPEAKER_VISIBILITY_CONFLICT。
 另一空间未列为覆盖不等于人物离场；重要主体、道具、动作须用可见构图或声音承载。
 事件放在观察到动作结果的帧内，不写 at：
 - {op:"enter",actor_id,to:位置,basis} 从不在场进入；初态未到场的角色写 {state:"absent"}。若某角色在另一空间开场时本就在场、切镜后直接出镜说话（无入场动作），应直接在 initial.actors（或对应回忆的 initial.actors）登记其所在空间与区域，不要写成 absent，否则 on_screen 发言会触发 SPEAKER_VISIBILITY_CONFLICT。{op:"move",actor_id,to:位置,basis} 只用于在场角色的真实换位。
 - {op:"exit",actor_id,basis} 明确离场且位置不再由当前叙事跟踪；仅出画、遮挡或仍在车内不能写 exit。
 - {op:"move_vehicle",space_id:载具ID,from?:外部起点,to:外部终点,basis} 移动载具，载具内人和物留在原局部位置。外部位置引用已登记的非载具区域；首次未定位时必须写 from，或在 initial.vehicle_locations 登记起点（键必须是载具的 spaces[].id，不是 scene_object 资产 ID）。不能把乘员 move 到道路来表示随车离开。
-- {op:"set_prop",prop_id,to:状态,basis} 改道具状态。
+- {op:"set_prop",prop_id,to:状态,basis} 改道具状态（to 只能是 {"state":"held","actor_id":"角色ID"} 或 {"state":"placed","location":{"space_id":"空间ID","region_id":"区域ID"}}；not_present/unknown 仅限 initial.props 初态，不得用于 set_prop）。
 events 是每帧必填数组。只有状态确实未变时才填 []；先对齐本帧动作结果和事件，再写下一帧。每实体每帧最多一条。全章首帧或切换时间线首帧由初态决定，events 必须为 []。
 人跨区域接近、递/接物、离开或重新确认位置时，应先有可达过程，画面与事件账本须一致。
 物件封装后若内容无需单独出镜，可用一个资产追踪；若分别登记，搬移时状态应同步，不把内容遗在原处。
@@ -77,6 +79,137 @@ SPLIT_EVENT_PROMPT = """你修复一个导演 IR 的重复终态错误。诊断�
 只输出 {"path":"诊断原路径","sample":{"segment_index":0,"position":"late","framing":{},"visual_note":"对应先发生状态的真实可见画面"}}。
 编译器会把原始第一条事件原样移入这个样本，第二条仍在尾帧。不得重写事件、台词、编号，不能把晚发生的动作搬进前段。
 framing 从该镜真实空间选择，结构与现有帧相同。若没有证据或空间，输出 {"abstain":true}。"""
+
+SHOT_COMPILE_REPAIR_PROMPT = """你只修复导演 IR 中单个镜头的编译错误，不重写整章。
+仅输出 {"shot_index":整数,"shot":{修复后的完整单镜对象}}；若无法修复输出 {"abstain":true}。
+按 error 中的诊断修正该镜的 framing（含 additional_views / included_regions / visible_actor_ids）、events、intent 或 speech.speaker_visibility。
+events 每项必须是含必填键 "op" 与 "basis" 的 JSON 对象，合法格式仅限：
+- {"op":"enter","actor_id":"角色ID","to":{"space_id":"空间ID","region_id":"区域ID"},"basis":"理由"}（仅用于当前 absent 的角色）
+- {"op":"move","actor_id":"角色ID","to":{"space_id":"空间ID","region_id":"区域ID"},"basis":"理由"}（仅用于当前在场的角色）
+- {"op":"exit","actor_id":"角色ID","basis":"理由"}（仅用于当前在场且真正离场的角色）
+- {"op":"move_vehicle","space_id":"载具空间ID","to":{"space_id":"外部空间ID","region_id":"外部区域ID"},"basis":"理由"}
+- {"op":"set_prop","prop_id":"道具ID","to":{"state":"held","actor_id":"角色ID"}或{"state":"placed","location":{"space_id":"空间ID","region_id":"区域ID"}},"basis":"理由"}
+严禁改动 beat_refs、duration_ms、segments 时长、voice_ref 与 text_span，也不要输出其他镜头或多余键。"""
+
+_SHOT_COMPILE_REPAIR_CODES = frozenset({
+    "VISIBLE_ACTOR_WITHOUT_COVERAGE",
+    "INTENT_ACTOR_NOT_ON_SCREEN",
+    "INTENT_ACTOR_ABSENT",
+    "INTENT_PROP_UNLOCATED",
+    "SPEAKER_VISIBILITY_CONFLICT",
+    "INVALID_PROP_STATE",
+})
+_IMMUTABLE_SHOT_FIELDS = ("id", "beat_refs", "duration_ms", "segments", "mouth_blocks")
+_MUTABLE_SPEECH_KEYS = frozenset({"speaker_visibility", "mouth_visibility", "sync_requirement"})
+_SHOT_INDEX_RE = re.compile(r"^shots\[(\d+)\]\.")
+
+
+def _serialize_location(loc):
+    if loc is None:
+        return {"state": "absent"}
+    return {"space_id": loc.space_id, "region_id": loc.region_id}
+
+
+def _serialize_prop(prop):
+    if prop.state == "held":
+        return {"state": "held", "actor_id": prop.actor_id}
+    if prop.state == "placed" and prop.location is not None:
+        return {"state": "placed", "location": _serialize_location(prop.location)}
+    return {"state": prop.state}
+
+
+def _frame_state_before(current, shot_idx):
+    """Best-effort replayed world-state snapshot right before shots[shot_idx]."""
+    shots = current.get("shots", ())
+    if not (0 <= shot_idx < len(shots)):
+        return None
+    if shot_idx == 0:
+        lane = shots[0].get("timeline", "present")
+        if lane == "present":
+            return deepcopy(current.get("initial"))
+        for fb in current.get("flashbacks", ()):
+            if isinstance(fb, dict) and fb.get("id") == lane:
+                return deepcopy(fb.get("initial"))
+        return deepcopy(current.get("initial"))
+    from .compiler import _replay
+    used_lanes = {s.get("timeline") for s in shots[:shot_idx] if s.get("timeline") not in (None, "present")}
+    prefix = {**current, "shots": shots[:shot_idx]}
+    if "flashbacks" in prefix:
+        prefix["flashbacks"] = [fb for fb in prefix["flashbacks"] if fb.get("id") in used_lanes]
+    try:
+        replay = _replay(prefix, chapter=True)
+    except SpatialIrError:
+        return None
+    last = replay.shots[-1].frames[-1]
+    return {
+        "actors": {aid: _serialize_location(loc) for aid, loc in last.actors.items()},
+        "props": {pid: _serialize_prop(p) for pid, p in last.props.items()},
+        "vehicles": {vid: _serialize_location(loc) for vid, loc in last.vehicles.items()},
+    }
+
+
+def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
+    """Enforce patch shape and immutable-field guardrails before overwriting a shot."""
+    if edit == {"abstain": True}:
+        raise exc
+    if (not isinstance(edit, dict)
+            or edit.keys() != {"shot_index", "shot"}
+            or edit["shot_index"] != shot_idx
+            or not isinstance(edit["shot"], dict)):
+        raise SpatialIrError(
+            "LOCAL_REPAIR_REJECTED",
+            exc.path,
+            "Single-shot repair must return {'shot_index': <idx>, 'shot': <object>} or {'abstain': true}",
+        ) from exc
+    candidate = edit["shot"]
+    unknown_keys = set(candidate.keys()) - set(original_shot.keys())
+    if unknown_keys:
+        raise SpatialIrError(
+            "LOCAL_REPAIR_REJECTED",
+            exc.path,
+            f"Single-shot repair introduced unexpected keys: {sorted(unknown_keys)}",
+        ) from exc
+    for field in _IMMUTABLE_SHOT_FIELDS:
+        if field in original_shot or field in candidate:
+            if candidate.get(field) != original_shot.get(field):
+                raise SpatialIrError(
+                    "LOCAL_REPAIR_REJECTED",
+                    exc.path,
+                    f"Single-shot repair cannot modify immutable field '{field}'",
+                ) from exc
+    orig_speech = original_shot.get("speech")
+    cand_speech = candidate.get("speech")
+    if orig_speech is not None or cand_speech is not None:
+        if (not isinstance(orig_speech, list)
+                or not isinstance(cand_speech, list)
+                or len(orig_speech) != len(cand_speech)):
+            raise SpatialIrError(
+                "LOCAL_REPAIR_REJECTED",
+                exc.path,
+                "Single-shot repair cannot add, remove, or reshape speech entries",
+            ) from exc
+        for orig_item, cand_item in zip(orig_speech, cand_speech):
+            if not isinstance(orig_item, dict) or not isinstance(cand_item, dict):
+                raise SpatialIrError(
+                    "LOCAL_REPAIR_REJECTED",
+                    exc.path,
+                    "Single-shot repair speech entries must remain objects",
+                ) from exc
+            extra_speech_keys = set(cand_item.keys()) - set(orig_item.keys()) - _MUTABLE_SPEECH_KEYS
+            if extra_speech_keys:
+                raise SpatialIrError(
+                    "LOCAL_REPAIR_REJECTED",
+                    exc.path,
+                    f"Single-shot repair introduced unexpected speech keys: {sorted(extra_speech_keys)}",
+                ) from exc
+            for key in set(orig_item.keys()) - _MUTABLE_SPEECH_KEYS:
+                if cand_item.get(key) != orig_item.get(key):
+                    raise SpatialIrError(
+                        "LOCAL_REPAIR_REJECTED",
+                        exc.path,
+                        f"Single-shot repair cannot modify immutable speech field '{key}'",
+                    ) from exc
+    return deepcopy(candidate)
 
 
 def authoring_voice_index(plan):
@@ -166,6 +299,29 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2):
                 _split_tail_event(current, conflict, exc, request_patch)
                 seen.add(exc.path)
                 continue
+            if (request_patch is not None
+                    and source.get("schema") == DIRECTOR_SCHEMA
+                    and exc.code in _SHOT_COMPILE_REPAIR_CODES):
+                m = _SHOT_INDEX_RE.match(exc.path or "")
+                if m is not None:
+                    shot_idx = int(m.group(1))
+                    if 0 <= shot_idx < len(current.get("shots", ())):
+                        orig_shot = current["shots"][shot_idx]
+                        packet = {
+                            "repair_kind": "single_shot_compile_repair",
+                            "error": exc.as_dict(),
+                            "shot_index": shot_idx,
+                            "shot": deepcopy(orig_shot),
+                            "prev_shot": deepcopy(current["shots"][shot_idx - 1]) if shot_idx > 0 else None,
+                            "frame_state_before": _frame_state_before(current, shot_idx),
+                            "spaces": deepcopy(current.get("spaces", [])),
+                            "actors": deepcopy(current.get("actors", [])),
+                            "props": deepcopy(current.get("props", [])),
+                        }
+                        edit = request_patch(packet)
+                        current["shots"][shot_idx] = _validate_single_shot_patch(orig_shot, edit, shot_idx, exc)
+                        seen.add(exc.path)
+                        continue
             target = _voice_target(current, exc)
             if target is None:
                 raise

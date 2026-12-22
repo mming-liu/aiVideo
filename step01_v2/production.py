@@ -22,6 +22,7 @@ from .authoring import (
     AUTHOR_PROMPT,
     BATCH_REPAIR_PROMPT,
     REPAIR_PROMPT,
+    SHOT_COMPILE_REPAIR_PROMPT,
     SPLIT_EVENT_PROMPT,
     authoring_voice_index,
 )
@@ -291,7 +292,9 @@ class OpenCodeTextAdapter:
         return ir
 
     def request_compile_patch(self, packet: dict) -> dict:
-        if "diagnostics" in packet:
+        if packet.get("repair_kind") == "single_shot_compile_repair":
+            sys_prompt = SHOT_COMPILE_REPAIR_PROMPT
+        elif "diagnostics" in packet:
             sys_prompt = BATCH_REPAIR_PROMPT
         elif "earlier_event" in packet:
             sys_prompt = SPLIT_EVENT_PROMPT

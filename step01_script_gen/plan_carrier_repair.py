@@ -19,9 +19,10 @@ CARRIER_REPAIR_CODES = frozenset({
     "lightweight_fact_voice_uncovered",
     "lightweight_fact_carrier_invalid",
     "lightweight_fact_carriers_invalid",
+    "lightweight_fact_target_invalid",
 })
 
-_FACT_REF_RE = re.compile(r"^facts\[(\d+)\]\.carrier")
+_FACT_REF_RE = re.compile(r"^facts\[(\d+)\]\.(?:carrier|beat)")
 
 CARRIER_REPAIR_SCHEMA = {
     "name": "plan_carrier_repair",
@@ -169,39 +170,58 @@ def classify_carrier_problems(answer: dict | None, problems: list | None) -> dic
         fact = facts[idx0]
         ev = fact.get("event")
         bt = fact.get("beat")
-        if (
-            isinstance(ev, bool)
-            or isinstance(bt, bool)
-            or not isinstance(ev, int)
-            or not isinstance(bt, int)
-            or not (1 <= ev <= len(events))
-        ):
-            return {
-                "eligible": False,
-                "kind": "structurally_unrepresentable",
-                "targets": [],
-                "target_events": [],
-                "non_carrier_codes": [],
-            }
-        ev_beats = (events[ev - 1] or {}).get("beats") if isinstance(events[ev - 1], dict) else None
-        if not isinstance(ev_beats, list) or not (1 <= bt <= len(ev_beats)):
-            return {
-                "eligible": False,
-                "kind": "structurally_unrepresentable",
-                "targets": [],
-                "target_events": [],
-                "non_carrier_codes": [],
-            }
+        valid_target = (
+            not isinstance(ev, bool)
+            and not isinstance(bt, bool)
+            and isinstance(ev, int)
+            and isinstance(bt, int)
+            and 1 <= ev <= len(events)
+            and isinstance((events[ev - 1] or {}).get("beats") if isinstance(events[ev - 1], dict) else None, list)
+            and 1 <= bt <= len((events[ev - 1] or {}).get("beats") or [])
+        )
+        if not valid_target:
+            if code == "lightweight_fact_target_invalid":
+                # 优先从 carriers[0] 借用合法事件/节拍锚点；否则开放全部事件供 fact_edits 定点修正
+                cars = fact.get("carriers") if isinstance(fact.get("carriers"), list) else []
+                c0 = cars[0] if cars and isinstance(cars[0], dict) else {}
+                ce, cb = c0.get("event"), c0.get("beat")
+                if (
+                    not isinstance(ce, bool)
+                    and not isinstance(cb, bool)
+                    and isinstance(ce, int)
+                    and isinstance(cb, int)
+                    and 1 <= ce <= len(events)
+                    and isinstance((events[ce - 1] or {}).get("beats") if isinstance(events[ce - 1], dict) else None, list)
+                    and 1 <= cb <= len((events[ce - 1] or {}).get("beats") or [])
+                ):
+                    ev, bt = ce, cb
+                    target_events.add(ev)
+                else:
+                    return {
+                        "eligible": False,
+                        "kind": "structurally_unrepresentable",
+                        "targets": [],
+                        "target_events": [],
+                        "non_carrier_codes": [],
+                    }
+            else:
+                return {
+                    "eligible": False,
+                    "kind": "structurally_unrepresentable",
+                    "targets": [],
+                    "target_events": [],
+                    "non_carrier_codes": [],
+                }
+        else:
+            target_events.add(ev)
 
-        # 同事件已有承载引文提示或纯 carriers 格式/绑定错误 => binding_error；
+        # 同事件已有承载引文提示或纯 carriers/target 格式绑定错误 => binding_error；
         # 否则需要补写节拍声音内容 => content_missing。
         if code == "lightweight_fact_voice_uncovered" and "已含该引文" not in reason:
             item_kind = "content_missing"
             has_content_missing = True
         else:
             item_kind = "binding_error"
-
-        target_events.add(ev)
         if idx0 not in seen_idx:
             seen_idx.add(idx0)
             targets.append({

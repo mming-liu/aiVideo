@@ -238,8 +238,13 @@ def _framing(raw, regions: dict, path, *, actor_names=None) -> Framing:
 def _prop(raw, actors, regions, path, *, allow_unlocated=False) -> Prop:
     if isinstance(raw, dict) and raw.get("state") in UNLOCATED:
         if not allow_unlocated:
-            raise SpatialIrError("INVALID_PROP_STATE", path + ".state",
-                                 "An unlocated prop must be declared in a director/2 timeline initial state")
+            raise SpatialIrError(
+                "INVALID_PROP_STATE",
+                path + ".state",
+                "An unlocated prop must be declared in a director/2 timeline initial state; "
+                "set_prop events only support state='held' (with actor_id) or "
+                "state='placed' (with location:{space_id,region_id})",
+            )
         return Prop(_object(raw, path, required=("state",))["state"])
     if isinstance(raw, dict) and raw.get("state") == "held":
         item = _object(raw, path, required=("state", "actor_id"))
@@ -305,7 +310,12 @@ def _apply_events(events, actors, props, vehicles, origins, names, spaces, regio
     seen = set()
     for where, raw, frame_owned in events:
         if not isinstance(raw, dict) or "op" not in raw:
-            raise SpatialIrError("INVALID_IR", where, "A defined event needs an operation")
+            raise SpatialIrError(
+                "INVALID_IR",
+                where,
+                "A defined event needs an operation (required key 'op' in "
+                "{'enter','move','exit','move_vehicle','set_prop'}, plus 'basis' and entity/target fields)",
+            )
         fields = ("op", "basis") + (() if frame_owned else ("at",))
         op = raw["op"]
         kind, id_field = EVENT_ID_FIELDS.get(op, (None, None)) if isinstance(op, str) else (None, None)
@@ -456,7 +466,11 @@ def _validate_frame_intent(raw, names, labels, snapshot: Frame, path: str) -> No
                 f"{path}.visible_actors",
                 f"Actor '{aid}' declared visible in frame intent has framing view '{view}' "
                 f"(at {loc.space_id}/{loc.region_id}, camera frames {snapshot.framing.space_id}); "
-                f"emit a move event or adjust framing",
+                f"if filming across spaces or a vehicle from an outer area, add "
+                f"framing.additional_views=[{{\"space_id\":\"{loc.space_id}\",\"coverage\":\"full\"}}] "
+                f"and framing.visible_actor_ids=[\"{aid}\"], or frame '{loc.space_id}' directly, "
+                f"or emit a move event into '{snapshot.framing.space_id}', "
+                f"or move '{aid}' to mentioned_only_actors if off-screen",
             )
 
     for pid in active_props:
@@ -582,8 +596,31 @@ def _replay(source, *, chapter=False) -> Replay:
             snapshot = Frame(framing, note, dict(actors), dict(props), t_ms, where, dict(vehicles), origins)
             for visible in framing.visible_actor_ids:
                 if snapshot.view_of_actor(visible) != "on_screen":
-                    raise SpatialIrError("VISIBLE_ACTOR_WITHOUT_COVERAGE", where + ".framing.visible_actor_ids",
-                                         "Explicit visibility needs a present actor at a covered region")
+                    loc = snapshot.actors.get(visible)
+                    if loc is None:
+                        detail = (
+                            f"Explicit visibility needs a present actor at a covered region "
+                            f"(actor '{visible}' is currently absent; remove '{visible}' from "
+                            f"visible_actor_ids or emit an 'enter' event before/at this frame)"
+                        )
+                    else:
+                        if loc.space_id == framing.space_id and framing.coverage == "partial":
+                            hint = (
+                                f"framing covers '{framing.space_id}' partially ({list(framing.included_regions)}); "
+                                f"add '{loc.region_id}' to included_regions, set coverage='full', "
+                                f"move '{visible}', or remove '{visible}' from visible_actor_ids"
+                            )
+                        else:
+                            hint = (
+                                f"framing covers '{framing.space_id}' ({framing.coverage}); "
+                                f"add additional_views covering '{loc.space_id}' (coverage='full' or including '{loc.region_id}'), "
+                                f"move '{visible}', or remove '{visible}' from visible_actor_ids"
+                            )
+                        detail = (
+                            f"Explicit visibility needs a present actor at a covered region "
+                            f"(actor '{visible}' is at '{loc.space_id}/{loc.region_id}'; {hint})"
+                        )
+                    raise SpatialIrError("VISIBLE_ACTOR_WITHOUT_COVERAGE", where + ".framing.visible_actor_ids", detail)
             if frame_owned and "intent" in frame:
                 _validate_frame_intent(frame["intent"], names, labels, snapshot, where + ".intent")
             frames.append(snapshot)

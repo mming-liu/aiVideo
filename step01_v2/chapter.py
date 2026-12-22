@@ -94,10 +94,16 @@ def _speaker_visible(shot, token, actor_id, path):
                     f"or emit an enter event before speaking on_screen)"
                 )
             elif claimed == speech.SPEAKER_ON_SCREEN and view == "unknown":
+                loc = a.actors[actor_id]
+                cam_space = a.framing.get("space_id") if isinstance(a.framing, dict) else "?"
+                loc_text = f"'{loc[0]}/{loc[1]}'" if isinstance(loc, tuple) and len(loc) == 2 else str(loc)
                 detail = (
                     f"Window contradicts the known framing of the speaker "
-                    f"(actor '{actor_id}' framing view is 'unknown'; positive on_screen "
-                    f"framing evidence is required for on_screen speech)"
+                    f"(actor '{actor_id}' is at {loc_text} while camera frames space '{cam_space}', "
+                    f"so framing view is 'unknown'; positive on_screen framing evidence is required "
+                    f"for on_screen speech: emit a 'move' event moving '{actor_id}' into '{cam_space}' "
+                    f"before/at this frame, add explicit additional_views + visible_actor_ids, "
+                    f"or change speaker_visibility to 'off_screen')"
                 )
             else:
                 detail = (
