@@ -27,6 +27,27 @@ from step01_script_gen.orchestrator import generation as _mgn
 # </split:generated>
 
 # ---- 以下顶层语句原样迁自 step01_script_gen/main.py（tools/split_step01_main.py 生成）----
+def route_blocking_records(audit_blocking: list, quality_blocking: list, script: dict, director_repair, *, logger=None):
+    """R8-06: unified blocking router shared by commit rounds and offline unit tests."""
+    from step01_script_gen.rule_registry import classify_issue_responsibility
+    routed_rows = []
+    for rows, check_flag in ((audit_blocking or [], True), (quality_blocking or [], False)):
+        for b in rows:
+            r = classify_issue_responsibility(b, check_repairable_flag=check_flag)
+            if director_repair is not None and not r["shot_repairable"]:
+                try:
+                    if director_repair.has_authorized_targets(script, [b]):
+                        r = {**r, "shot_repairable": True, "responsibility_layer": "director_repair"}
+                except Exception as _auth_exc:  # noqa: BLE001
+                    if logger is not None:
+                        logger.warn(
+                            "[COMMIT] R8-06 统一授权检查异常（code=%s, shot=%s）: %s"
+                            % (b.get("code"), b.get("shot_id"), _auth_exc)
+                        )
+            routed_rows.append((b, r))
+    return routed_rows
+
+
 def _write_blocked_manifest(revision: str, *, run_id: str, detail: str,
                             blocking: list, audit_status: str = "") -> None:
     """BLOCK 时只写**带 run id 的诊断 manifest**，不写三份产物.
@@ -1774,33 +1795,13 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 "[COMMIT] G1 检测到 %d 条整镜未改的同温审计波动项，已分流为 flaky_downgraded (advisory)"
                 % len(_flaky_recs))
         def _route_round_blocking():
-            from step01_script_gen.rule_registry import classify_issue_responsibility
-            routed_rows = []
-            for b in _mfa._audit_blocking_records(audit):
-                r = classify_issue_responsibility(b, check_repairable_flag=True)
-                if director_repair is not None and not r["shot_repairable"]:
-                    try:
-                        if director_repair.has_authorized_targets(script, [b]):
-                            r = {**r, "shot_repairable": True, "responsibility_layer": "director_repair"}
-                    except Exception as _auth_exc:  # noqa: BLE001
-                        _mrt._logger.warn(
-                            "[COMMIT] R8-06 统一授权检查异常（code=%s, shot=%s）: %s"
-                            % (b.get("code"), b.get("shot_id"), _auth_exc)
-                        )
-                routed_rows.append((b, r))
-            for b in _q_blocking:
-                r = classify_issue_responsibility(b, check_repairable_flag=False)
-                if director_repair is not None and not r["shot_repairable"]:
-                    try:
-                        if director_repair.has_authorized_targets(script, [b]):
-                            r = {**r, "shot_repairable": True, "responsibility_layer": "director_repair"}
-                    except Exception as _auth_exc:  # noqa: BLE001
-                        _mrt._logger.warn(
-                            "[COMMIT] R8-06 统一授权检查异常（code=%s, shot=%s）: %s"
-                            % (b.get("code"), b.get("shot_id"), _auth_exc)
-                        )
-                routed_rows.append((b, r))
-            return routed_rows
+            return route_blocking_records(
+                _mfa._audit_blocking_records(audit),
+                _q_blocking,
+                script,
+                director_repair,
+                logger=_mrt._logger,
+            )
 
         if _g1_unclosed:
             # R03 修正：G1 未闭合必须加入 blocking，有其余可修项时不掐死中间轮；终局轮或无其余可修项时判 G1 BLOCK

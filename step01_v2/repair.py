@@ -171,6 +171,34 @@ def _causal_issue_sort_key(issue):
     return (rank, str((issue or {}).get("entity_id") or ""), _shot_id((issue or {}).get("shot_id")), code)
 
 
+def group_blocking_by_entity_timeline(source: dict, blocking: list[dict]) -> list[dict]:
+    """R8-08: group blocking issues by (timeline, entity_id) and mark earliest failing shot in each chain."""
+    shots = source.get("shots") if isinstance(source, dict) and isinstance(source.get("shots"), list) else []
+    buckets: dict[tuple[str, str], list[dict]] = {}
+    for item in blocking or []:
+        if not isinstance(item, dict):
+            continue
+        sid = _shot_id(item.get("shot_id"))
+        tl = "present"
+        if 1 <= sid <= len(shots) and isinstance(shots[sid - 1], dict):
+            tl = str(shots[sid - 1].get("timeline") or "present")
+        ent = str(item.get("entity_id") or "_global")
+        buckets.setdefault((tl, ent), []).append(item)
+    groups: list[dict] = []
+    for (tl, ent), items in sorted(buckets.items()):
+        ordered = sorted(items, key=_causal_issue_sort_key)
+        shot_ids = sorted({_shot_id(i.get("shot_id")) for i in ordered if _shot_id(i.get("shot_id")) > 0})
+        groups.append({
+            "timeline": tl,
+            "entity_id": ent,
+            "first_failing_shot_id": shot_ids[0] if shot_ids else 0,
+            "shot_ids": shot_ids,
+            "issues": ordered,
+        })
+    groups.sort(key=lambda g: (g["timeline"], g["first_failing_shot_id"], g["entity_id"]))
+    return groups
+
+
 def _compact_frame_evidence(projected_shot, scoped_tokens):
     """V2-R4: keep only scoped entities (plus on-screen actors) in heavy frame tables to eliminate 66k-token bloat."""
     out = {}
@@ -565,7 +593,18 @@ class DirectorRepair:
             if prop.get("id") in scoped_tokens or prop.get("label") in scoped_tokens:
                 scoped_tokens.update({prop.get("id"), prop.get("label")})
         scoped_tokens.discard(None)
+        causal_groups = group_blocking_by_entity_timeline(original, ordered_scopes)
         packet = {"round": round_no, "blocking": ordered_scopes,
+                  "causal_groups": [
+                      {
+                          "timeline": g["timeline"],
+                          "entity_id": g["entity_id"],
+                          "first_failing_shot_id": g["first_failing_shot_id"],
+                          "shot_ids": g["shot_ids"],
+                          "issue_count": len(g["issues"]),
+                      }
+                      for g in causal_groups
+                  ],
                   "allowed_updates": sorted(map(_path, allowed)),
                   "allow_samples_insert": sorted(map(_path, insert)),
                   "handoff_mark_scopes": {f"shots[{i}]": goals for i, goals in handoffs.items()},
@@ -632,3 +671,41 @@ class DirectorRepair:
             self.audit_telemetry.append({"kind": "rejected_patch", **deepcopy(rejection)})
             self._record("rejected_patch", rejection)
             return None
+
+    def repair_audit_groups(self, candidate, blocking, *, round_no):
+        """R8-08: repair blocking issues grouped by (timeline, entity_id) with independent accept/rollback per group."""
+        original = self.source_for(candidate)
+        groups = group_blocking_by_entity_timeline(original, blocking or [])
+        if not groups:
+            return None, []
+        current = candidate
+        outcomes: list[dict] = []
+        any_accepted = False
+        for grp in groups:
+            if self.audit_calls >= self.audit_limit:
+                outcomes.append({
+                    "timeline": grp["timeline"],
+                    "entity_id": grp["entity_id"],
+                    "first_failing_shot_id": grp["first_failing_shot_id"],
+                    "status": "skipped_budget",
+                })
+                continue
+            updated_cand = self.repair_audit_candidate(current, grp["issues"], round_no=round_no)
+            if updated_cand is not None:
+                current = updated_cand
+                any_accepted = True
+                outcomes.append({
+                    "timeline": grp["timeline"],
+                    "entity_id": grp["entity_id"],
+                    "first_failing_shot_id": grp["first_failing_shot_id"],
+                    "status": "accepted",
+                })
+            else:
+                outcomes.append({
+                    "timeline": grp["timeline"],
+                    "entity_id": grp["entity_id"],
+                    "first_failing_shot_id": grp["first_failing_shot_id"],
+                    "status": "rolled_back",
+                    "reason": self.last_rejection,
+                })
+        return (current if any_accepted else None), outcomes

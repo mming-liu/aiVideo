@@ -427,8 +427,8 @@ def _segment_sample(frame, segments, path):
 
 
 def _validate_frame_intent(raw, names, labels, snapshot: Frame, path: str) -> None:
-    """Verify optional structured frame intent against replayed ledger state (V2-R2)."""
-    data = _object(raw, path, optional=("visible_actors", "active_props", "mentioned_only_actors"))
+    """Verify optional structured frame intent against replayed ledger state (V2-R2 / R8-08)."""
+    data = _object(raw, path, optional=("visible_actors", "active_props", "mentioned_only_actors", "result_states"))
 
     def _unique_refs(field_name: str, registry: dict) -> list[str]:
         f_path = f"{path}.{field_name}"
@@ -482,6 +482,64 @@ def _validate_frame_intent(raw, names, labels, snapshot: Frame, path: str) -> No
                 f"Prop '{pid}' declared active in frame intent has unlocated state '{prop.state}'; "
                 f"emit a set_prop event or declare its initial state",
             )
+
+    # R8-08: lightweight post-frame result-state assertions against compiled ledger snapshot.
+    result_states = _list(data.get("result_states", []), f"{path}.result_states")
+    for idx, rs_raw in enumerate(result_states):
+        rs_path = f"{path}.result_states[{idx}]"
+        rs = _object(
+            rs_raw,
+            rs_path,
+            optional=("actor_id", "prop_id", "absent", "space_id", "region_id", "state", "holder_id"),
+        )
+        has_actor = "actor_id" in rs
+        has_prop = "prop_id" in rs
+        if has_actor == has_prop:
+            raise SpatialIrError("INVALID_IR", rs_path, "result_states entry must specify exactly one of actor_id or prop_id")
+        if has_actor:
+            aid = _ref(rs["actor_id"], names, f"{rs_path}.actor_id")
+            loc = snapshot.actors[aid]
+            if rs.get("absent") is True:
+                if loc is not None:
+                    raise SpatialIrError(
+                        "INTENT_RESULT_STATE_MISMATCH",
+                        rs_path,
+                        f"Actor '{aid}' expected absent by result_states, but is at {loc.space_id}/{loc.region_id}",
+                    )
+            else:
+                if loc is None:
+                    raise SpatialIrError(
+                        "INTENT_RESULT_STATE_MISMATCH",
+                        rs_path,
+                        f"Actor '{aid}' expected present by result_states, but is absent",
+                    )
+                if "space_id" in rs and loc.space_id != rs["space_id"]:
+                    raise SpatialIrError(
+                        "INTENT_RESULT_STATE_MISMATCH",
+                        rs_path,
+                        f"Actor '{aid}' expected in space '{rs['space_id']}', but is in '{loc.space_id}'",
+                    )
+                if "region_id" in rs and loc.region_id != rs["region_id"]:
+                    raise SpatialIrError(
+                        "INTENT_RESULT_STATE_MISMATCH",
+                        rs_path,
+                        f"Actor '{aid}' expected in region '{rs['region_id']}', but is in '{loc.region_id}'",
+                    )
+        else:
+            pid = _ref(rs["prop_id"], labels, f"{rs_path}.prop_id")
+            prop = snapshot.props[pid]
+            if "state" in rs and prop.state != rs["state"]:
+                raise SpatialIrError(
+                    "INTENT_RESULT_STATE_MISMATCH",
+                    rs_path,
+                    f"Prop '{pid}' expected state '{rs['state']}', but has state '{prop.state}'",
+                )
+            if "holder_id" in rs and prop.holder_id != rs["holder_id"]:
+                raise SpatialIrError(
+                    "INTENT_RESULT_STATE_MISMATCH",
+                    rs_path,
+                    f"Prop '{pid}' expected holder '{rs['holder_id']}', but has holder '{prop.holder_id}'",
+                )
 
 
 def _replay(source, *, chapter=False) -> Replay:

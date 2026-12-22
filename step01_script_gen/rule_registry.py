@@ -1002,7 +1002,15 @@ RESPONSIBILITY_LAYERS = (
 )
 
 _ENTITY_ROSTER_CODES = frozenset({"character_missing_from_roster"})
-_BARE_PLAN_BUDGET_CODES = frozenset({"FACT_MISSING", "DURATION_OVER_LIMIT", "DURATION_BUDGET"})
+_BARE_PLAN_BUDGET_CODES = frozenset({
+    "FACT_MISSING",
+    "DURATION_OVER_LIMIT",
+    "DURATION_BUDGET",
+    "SPEECH_WINDOW_MISSING",
+    "LIGHTWEIGHT_FACT_VOICE_UNCOVERED",
+    "LIGHTWEIGHT_FACT_TARGET_INVALID",
+    "PLAN_FACT_UNREPRESENTABLE",
+})
 _SPATIAL_CODES = frozenset({
     "spatial_support_missing",
     "world_prop_space_unknown",
