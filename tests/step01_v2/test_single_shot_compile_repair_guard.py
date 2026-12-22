@@ -413,6 +413,43 @@ def test_single_shot_repair_packet_includes_authorized_frame_keys():
     assert compiled["shots"]
     assert len(captured) == 1
     assert captured[0]["authorized_frame_keys"] == ["first"]
+    assert captured[0]["authorized_fields"] == ["framing"]
+
+
+def test_single_shot_repair_packet_includes_events_only_for_state_errors():
+    ir2, plan2 = _fresh_director2()
+    ir2["actors"].append({"id": "late_guest", "name": "晚来客"})
+    ir2["initial"]["actors"]["late_guest"] = {"state": "absent"}
+    shot1 = deepcopy(ir2["shots"][0])
+    shot1.pop("speech", None)
+    shot1["frames"]["first"]["events"] = []
+    shot1["frames"]["last"]["events"] = []
+    shot1["frames"]["samples"] = []
+    shot1["frames"]["first"]["intent"] = {"visible_actors": ["late_guest"]}
+    ir2["shots"].append(shot1)
+
+    target_space = ir2["spaces"][0]["id"]
+    target_region = ir2["spaces"][0]["regions"][0]["id"]
+    captured = []
+
+    def good_patch(pkt):
+        captured.append(pkt)
+        fixed = deepcopy(pkt["shot"])
+        fixed["frames"]["first"]["events"] = [
+            {
+                "op": "enter",
+                "actor_id": "late_guest",
+                "to": {"space_id": target_space, "region_id": target_region},
+                "basis": "late_guest enters frame",
+            }
+        ]
+        return {"shot_index": pkt["shot_index"], "shot": fixed}
+
+    compiled, _updated = compile_with_local_repair(ir2, plan2, good_patch, limit=2)
+    assert len(compiled["shots"]) == 4
+    assert len(captured) == 1
+    assert captured[0]["authorized_fields"] == ["events"]
+    assert captured[0]["authorized_frame_keys"] == ["first"]
 
 
 def test_production_unwraps_local_repair_rejected_cause_into_author_retry_feedback(tmp_path: Path):

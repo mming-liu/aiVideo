@@ -83,7 +83,7 @@ framing 从该镜真实空间选择，结构与现有帧相同。若没有证据
 SHOT_COMPILE_REPAIR_PROMPT = """你只修复导演 IR 中单个镜头的编译错误，不重写整章。
 仅输出 {"shot_index":整数,"shot":{修复后的完整单镜对象}}；若无法修复输出 {"abstain":true}。
 按 error 中的诊断修正该镜的 framing（含 additional_views / included_regions / visible_actor_ids）、events、intent 或 speech.speaker_visibility。
-当输入提供 authorized_frame_keys 时，仅对其中列出的帧执行 framing 修正，其他帧原样保留。
+当输入提供 authorized_fields 与 authorized_frame_keys 时，仅调整其中列出的字段与帧，其他字段与帧原样保留。
 additional_views 每项字段为 {space_id, coverage, included_regions?, regions_complete?}：全覆盖写 {"space_id":"空间ID","coverage":"full"}，局部覆盖写 {"space_id":"空间ID","coverage":"partial","included_regions":["区域ID"],"regions_complete":true}。
 events 每项必须是含必填键 "op" 与 "basis" 的 JSON 对象，合法格式仅限：
 - {"op":"enter","actor_id":"角色ID","to":{"space_id":"空间ID","region_id":"区域ID"},"basis":"理由"}（仅用于当前 absent 的角色）
@@ -222,6 +222,24 @@ def _allowed_framing_keys(original_shot, shot_idx, exc, orig_entries=None):
                     if overlap:
                         allowed_framing_keys = overlap
     return target_frame_key, allowed_framing_keys
+
+
+def _authorized_edit_fields(exc, allowed_framing_keys) -> list[str]:
+    """Return the exact list of shot fields authorized for single-shot repair on this error."""
+    fields: list[str] = []
+    is_state_code = exc.code in {"INTENT_ACTOR_ABSENT", "INTENT_PROP_UNLOCATED", "INVALID_PROP_STATE"}
+    is_framing_code = (
+        exc.code in {"VISIBLE_ACTOR_WITHOUT_COVERAGE", "INTENT_ACTOR_NOT_ON_SCREEN"}
+        or (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and bool(allowed_framing_keys))
+    )
+    allow_event_on_visible = exc.code == "VISIBLE_ACTOR_WITHOUT_COVERAGE" and "currently absent" in str(exc)
+    if is_framing_code:
+        fields.append("framing")
+    if is_state_code or allow_event_on_visible:
+        fields.append("events")
+    if exc.code == "SPEAKER_VISIBILITY_CONFLICT":
+        fields.append("speech.speaker_visibility")
+    return fields
 
 
 def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
@@ -585,6 +603,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                     if 0 <= shot_idx < len(current.get("shots", ())):
                         orig_shot = current["shots"][shot_idx]
                         _, allowed_keys = _allowed_framing_keys(orig_shot, shot_idx, exc)
+                        allowed_fields = _authorized_edit_fields(exc, allowed_keys)
                         packet = {
                             "repair_kind": "single_shot_compile_repair",
                             "error": exc.as_dict(),
@@ -596,6 +615,8 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                             "actors": deepcopy(current.get("actors", [])),
                             "props": deepcopy(current.get("props", [])),
                         }
+                        if allowed_fields:
+                            packet["authorized_fields"] = allowed_fields
                         if allowed_keys:
                             packet["authorized_frame_keys"] = sorted(allowed_keys)
                         req_sha = plan_digest(packet)
