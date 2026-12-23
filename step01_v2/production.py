@@ -295,7 +295,11 @@ def prepare_frozen_plan(
                 or "planner failed"
             )
             prefix = f"{code}: " if code else ""
-            raise ValueError(f"Frozen plan unavailable: {prefix}{detail}")
+            err = ValueError(f"Frozen plan unavailable: {prefix}{detail}")
+            if budget is not None:
+                setattr(err, "call_counters", budget.snapshot())
+                setattr(err, "call_budget_detail", budget.detail_snapshot())
+            raise err
         frozen_plan = deepcopy(plan_obj)
     else:
         if not isinstance(plan, dict) or not plan:

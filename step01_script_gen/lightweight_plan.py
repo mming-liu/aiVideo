@@ -1539,6 +1539,15 @@ def _build_regen_feedback(problems, voice_ctx=None, *, previous_outline=None) ->
             + "\n\n## 上一版大纲 JSON\n"
             + json.dumps(previous_outline, ensure_ascii=False)
         )
+    _budget_codes = {"lightweight_voice_budget", "budget_infeasible", "budget_unrepresentable"}
+    _has_budget_issue = any(str((p or {}).get("code") or "") in _budget_codes for p in (problems or []))
+    if _has_budget_issue:
+        return (
+            "\n\n# 上一版未通过确定性校验，请整稿重新输出（不是只改声音）："
+            "请精简合并次要节拍与声音，使总声音时长控制在上限以内并留出安全余量，"
+            "单条旁白/对白均控制在单镜时长上限以内，且所有对白逐字取自原文。\n"
+            + "\n".join(lines)
+        )
     return (
         "\n\n# 上一版未通过确定性校验，请整稿重新输出（不是只改声音）\n"
         + "\n".join(lines)
@@ -1673,6 +1682,13 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _first_ids = None
     _regen_feedback = ""   # 上一版整稿被拒的原因，只在下一次整稿请求中出现
     _prev_regen_sig = None  # 停滞破锚：若连续两轮重生成报完全相同的错误码集合，则清空旧稿跳出局部最优
+    _prev_regen_codes: set[str] = set()
+    _persistent_unanchor_codes = frozenset({
+        "lightweight_voice_budget",
+        "budget_infeasible",
+        "budget_unrepresentable",
+        "lightweight_voice_not_in_novel",
+    })
 
     from step01_script_gen import voice_allocation as va
     _use_va_v2 = os.getenv(va.ENV, "v1").strip().lower() == "v2"
@@ -1909,13 +1925,26 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         if _final_next == ACTION_REGENERATE:
             if _action == ACTION_REGENERATE and remaining and remaining.get("blocked"):
                 _last_problems = _last_problems + _blocked_stop(remaining)
+            _cur_regen_codes = {str(x.get("code") or "") for x in _last_problems if (x or {}).get("code")}
             _cur_regen_sig = tuple(sorted(str(x.get("code") or "") for x in _last_problems))
-            if _prev_regen_sig is not None and _cur_regen_sig == _prev_regen_sig:
+            _exact_repeat = _prev_regen_sig is not None and _cur_regen_sig == _prev_regen_sig
+            _persistent_repeat = bool((_prev_regen_codes & _cur_regen_codes) & _persistent_unanchor_codes)
+            _ceiling_val = float(remaining.get("ceiling") or 0) if isinstance(remaining, dict) else 0.0
+            _seconds_val = float(remaining.get("seconds") or 0) if isinstance(remaining, dict) else 0.0
+            _budget_severe_over = (
+                "lightweight_voice_budget" in _cur_regen_codes
+                and isinstance(remaining, dict)
+                and _ceiling_val > 0
+                and _seconds_val > _ceiling_val + 10.0
+            )
+            if _exact_repeat or _persistent_repeat or _budget_severe_over:
                 _prev_doc = None
                 _prev_regen_sig = None
+                _prev_regen_codes = set()
             else:
                 _prev_doc = _data if isinstance(_data, dict) else original
                 _prev_regen_sig = _cur_regen_sig
+                _prev_regen_codes = _cur_regen_codes
             _reset_regenerate_state(remaining, previous_outline=_prev_doc)
             continue
     else:
