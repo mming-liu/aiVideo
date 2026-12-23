@@ -481,3 +481,68 @@ def test_r9_1_wp8_auto114_125_full_pipeline_zero_call_block(tmp_path):
     assert res["call_counters"]["author_attempts"] == exp["author_calls"]
     assert res["call_counters"]["compile_patch_calls"] == exp["compile_patch_calls"]
     assert res["call_counters"]["total_model_calls"] == exp["total_calls"]
+
+
+def test_r9_1_1_wp3_rejects_empty_evidence_forged_cross_shot_target():
+    """Explicit repair_targets pointing to another shot with empty evidence MUST be rejected."""
+    from step01_v2.repair import DirectorRepair
+    from tests.step01_v2._factories import fresh_director2
+
+    ir, plan = fresh_director2()
+    called = []
+    repair = DirectorRepair(
+        ir,
+        plan,
+        request_compile_patch=lambda _pkt: {"abstain": True},
+        request_audit_patch=lambda pkt: (called.append(pkt), {"abstain": True})[1],
+    )
+    compiled = repair.compile_initial()
+    compiled["revision"] = "rev-cross-shot"
+    forged_issue = {
+        "code": "MODEL_AUDIT_MOTION_MISMATCH",
+        "severity": "visual_risk",
+        "shot_id": 1,
+        "field_path": "motion_desc",
+        "evidence": "",
+        "repair_targets": [{"shot_id": "2", "field_path": "motion_desc"}],
+        "repairable": True,
+        "source_revision": "rev-cross-shot",
+    }
+    res = repair.repair_audit_candidate(
+        compiled, [forged_issue], round_no=1, require_source_revision=True,
+    )
+    assert res is None
+    assert repair.last_rejection == "no_executable_audit_targets"
+    assert called == []
+
+
+def test_r9_1_1_wp3_rejects_raw_planning_issue_without_return_path_on_direct_repair():
+    """Raw planning-layer issue (no pre-stamped return_path) with motion_desc target is rejected."""
+    from step01_v2.repair import DirectorRepair
+    from tests.step01_v2._factories import fresh_director2, load_r9_frozen_fixture
+
+    fx = load_r9_frozen_fixture("auto066_f3_carrier_mismatch.json")
+    ir, plan = fresh_director2()
+    called = []
+    repair = DirectorRepair(
+        ir,
+        plan,
+        request_compile_patch=lambda _pkt: {"abstain": True},
+        request_audit_patch=lambda pkt: (called.append(pkt), {"abstain": True})[1],
+    )
+    compiled = repair.compile_initial()
+    compiled["revision"] = "rev-raw-f3"
+    raw_f3 = {
+        **fx["issue"],
+        "shot_id": 1,
+        "related_shot_ids": [1],
+        "repair_targets": [{"shot_id": "1", "field_path": "motion_desc"}],
+        "source_revision": "rev-raw-f3",
+    }
+    raw_f3.pop("return_path", None)
+    res = repair.repair_audit_candidate(
+        compiled, [raw_f3], round_no=1, require_source_revision=True,
+    )
+    assert res is None
+    assert repair.last_rejection == "no_executable_audit_targets"
+    assert called == []

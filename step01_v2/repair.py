@@ -337,12 +337,21 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
     handoffs = {}
     proj_rev, explicit_rev = _projection_revision(projected)
     strict_missing = require_source_revision or explicit_rev
+    from step01_script_gen.rule_registry import classify_issue_responsibility
+
     for issue in blockers:
         if not isinstance(issue, dict):
             continue
         return_path = str(issue.get("return_path") or "").strip().lower()
         if return_path in {"replan_or_voice_budget", "roster_entity_sync", "hard_block"}:
             continue
+        if not return_path and issue.get("code"):
+            _cls = classify_issue_responsibility(issue, check_repairable_flag=True)
+            if (
+                _cls.get("return_path") in {"replan_or_voice_budget", "roster_entity_sync"}
+                or _cls.get("responsibility_layer") in {"plan_budget", "entity_roster"}
+            ):
+                continue
         if _revision_rejected(issue, proj_rev, strict_missing=strict_missing):
             continue
         raw_targets = issue.get("repair_targets") or []
@@ -354,12 +363,23 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                 continue
         elif issue.get("repairable") is False:
             continue
+        issue_sid = _shot_id(issue.get("shot_id"))
+        related_sids = {
+            _shot_id(s) for s in (issue.get("related_shot_ids") or []) if _shot_id(s) > 0
+        }
+        issue_evidence = issue.get("evidence")
+        has_evidence = bool(
+            issue_evidence.strip() if isinstance(issue_evidence, str) else issue_evidence
+        )
         mapped_issue = False
         for target in raw_targets:
             if not isinstance(target, dict):
                 continue
             shot_id = _shot_id(target.get("shot_id"))
             if not 0 < shot_id <= min(len(source["shots"]), len(projected["shots"])):
+                continue
+            is_cross_shot = issue_sid > 0 and shot_id != issue_sid and shot_id not in related_sids
+            if is_cross_shot and not has_evidence:
                 continue
             raw = source["shots"][shot_id - 1]
             derived = projected["shots"][shot_id - 1]
@@ -377,6 +397,10 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
             frames = _frames(raw)
             touches = set()
             entity = target_entity(source, derived, key, target.get("entity_id") or issue.get("entity_id"))
+            if is_cross_shot and not _evidence_matches_projection(
+                issue_evidence, source, derived, observed, entity, shot_id,
+            ):
+                continue
             if root in {"ff_desc", "lf_desc"}:
                 touches.add((*prefix, "frames", "first" if root == "ff_desc" else "last", "visual_note"))
             elif root == "prompt":

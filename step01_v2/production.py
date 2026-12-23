@@ -1239,9 +1239,8 @@ def run_v2_chapter_pipeline(
     }
     audit_telemetry = list(getattr(repair, "audit_telemetry", ()))
 
-    if _txn_v2_state["error"] is not None:
-        pub_exc = _txn_v2_state["error"]
-        _persist_json_atomic(target_dir / DIRECTOR_IR_BLOCKED_FILENAME, {
+    def _build_publish_failed_payload(pub_exc: Exception) -> dict:
+        return {
             "status": "PUBLISH_FAILED",
             "publish_error": str(pub_exc),
             "script_revision": _txn_v2_state["revision"] or summary.get("revision", ""),
@@ -1251,7 +1250,14 @@ def run_v2_chapter_pipeline(
             "audit_telemetry": audit_telemetry,
             "plan": frozen_plan,
             "ir": _txn_v2_state["final_ir"],
-        })
+        }
+
+    if _txn_v2_state["error"] is not None:
+        pub_exc = _txn_v2_state["error"]
+        _persist_json_atomic(
+            target_dir / DIRECTOR_IR_BLOCKED_FILENAME,
+            _build_publish_failed_payload(pub_exc),
+        )
         raise pub_exc
 
     if summary.get("status") == "COMMITTED":
@@ -1273,17 +1279,10 @@ def run_v2_chapter_pipeline(
                     )
                     _stub_txn.commit()
             except Exception as pub_exc:
-                _persist_json_atomic(target_dir / DIRECTOR_IR_BLOCKED_FILENAME, {
-                    "status": "PUBLISH_FAILED",
-                    "publish_error": str(pub_exc),
-                    "script_revision": _txn_v2_state["revision"] or summary.get("revision", ""),
-                    "plan_sha256": plan_bundle["plan_sha256"],
-                    "ir_sha256": _txn_v2_state["ir_sha"],
-                    "repair_records": repair_records,
-                    "audit_telemetry": audit_telemetry,
-                    "plan": frozen_plan,
-                    "ir": _txn_v2_state["final_ir"],
-                })
+                _persist_json_atomic(
+                    target_dir / DIRECTOR_IR_BLOCKED_FILENAME,
+                    _build_publish_failed_payload(pub_exc),
+                )
                 raise
         ir_sha = _txn_v2_state["ir_sha"]
         ir_path = target_dir / DIRECTOR_IR_FILENAME
