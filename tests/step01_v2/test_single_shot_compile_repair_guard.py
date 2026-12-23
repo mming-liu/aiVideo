@@ -346,6 +346,10 @@ def test_r8_04_five_shot_resume_repairs_only_five_times_without_reauthoring(tmp_
     assert res["call_counters"] == {
         "author_attempts": 1,
         "compile_patch_calls": 5,
+        "lightweight_plan_calls": 0,
+        "replan_calls": 0,
+        "final_audit_calls": 0,
+        "audit_patch_calls": 0,
         "total_model_calls": 6,
     }
 
@@ -612,5 +616,9 @@ def test_replan_forwards_remaining_max_total_calls_budget(tmp_path: Path, monkey
     assert res["call_counters"] == {
         "author_attempts": 2,
         "compile_patch_calls": 0,
+        "lightweight_plan_calls": 0,
+        "replan_calls": 0,
+        "final_audit_calls": 0,
+        "audit_patch_calls": 0,
         "total_model_calls": 2,
     }

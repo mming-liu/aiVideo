@@ -461,7 +461,7 @@ class DirectorRepair:
     """Adapter for the existing commit/audit loop; no model or file API inside."""
 
     def __init__(self, source, plan, *, request_compile_patch, request_audit_patch,
-                 compile_limit=4, audit_limit=2, record=None):
+                 compile_limit=4, audit_limit=2, record=None, compile_session=None):
         if source.get("schema") != DIRECTOR_SCHEMA or type(audit_limit) is not int or not 0 <= audit_limit <= 2:
             raise ValueError("Director repair requires IR/2 and a maximum of two audit repair rounds")
         self._initial = deepcopy(source)
@@ -470,6 +470,7 @@ class DirectorRepair:
         self._request_audit = request_audit_patch
         self._record = record or (lambda *_: None)
         self._compile_limit = compile_limit
+        self._compile_session = compile_session
         self.audit_limit = audit_limit
         self._sources = {}
         self.audit_calls = 0
@@ -494,6 +495,7 @@ class DirectorRepair:
                 self._request_compile,
                 limit=self._compile_limit,
                 progress_out=progress,
+                session=self._compile_session,
             )
         finally:
             self.last_compile_progress = progress

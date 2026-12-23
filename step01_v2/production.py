@@ -17,10 +17,12 @@ from pathlib import Path
 from typing import Callable
 
 from shared.plan_cache import FILENAME as PLAN_CACHE_FILENAME, load_plan_cache, plan_digest
+from shared import speech_execution as speech
 
 from .authoring import (
     AUTHOR_PROMPT,
     BATCH_REPAIR_PROMPT,
+    CompileRepairSession,
     REPAIR_PROMPT,
     SHOT_COMPILE_REPAIR_PROMPT,
     SPLIT_EVENT_PROMPT,
@@ -71,6 +73,122 @@ def load_chapter_novel(novel_path: str | Path | None = None, chapter: int = 1) -
     return read_chapter(path=str(novel_path) if novel_path is not None else None, chapter=chapter)
 
 
+class CallBudget:
+    """Shared model call budget across all Step01 V2 pipeline phases (R9-B1-2)."""
+
+    def __init__(self, max_total_calls: int | None = None):
+        self.max_total_calls = None if max_total_calls is None else int(max_total_calls)
+        self.counts: dict[str, int] = {
+            "lightweight_plan": 0,
+            "replan": 0,
+            "author": 0,
+            "compile_patch": 0,
+            "final_audit": 0,
+            "audit_patch": 0,
+        }
+        self.total_model_calls: int = 0
+        self.events: list[dict] = []
+
+    @property
+    def remaining(self) -> int | None:
+        if self.max_total_calls is None:
+            return None
+        return max(0, self.max_total_calls - self.total_model_calls)
+
+    def has_remaining(self, needed: int = 1) -> bool:
+        if self.max_total_calls is None:
+            return True
+        return self.total_model_calls + needed <= self.max_total_calls
+
+    def consume(self, kind: str, *, detail: str = "") -> None:
+        if self.max_total_calls is not None and self.total_model_calls >= self.max_total_calls:
+            raise RuntimeError(
+                f"Step01 V2 total model call budget exceeded "
+                f"({self.total_model_calls}/{self.max_total_calls}) before {kind}"
+            )
+        self.total_model_calls += 1
+        self.counts[kind] = self.counts.get(kind, 0) + 1
+        self.events.append({"kind": kind, "seq": self.total_model_calls, "detail": detail})
+
+    def snapshot(self) -> dict:
+        return {
+            "author_attempts": self.counts.get("author", 0),
+            "compile_patch_calls": self.counts.get("compile_patch", 0),
+            "lightweight_plan_calls": self.counts.get("lightweight_plan", 0),
+            "replan_calls": self.counts.get("replan", 0),
+            "final_audit_calls": self.counts.get("final_audit", 0),
+            "audit_patch_calls": self.counts.get("audit_patch", 0),
+            "total_model_calls": self.total_model_calls,
+        }
+
+
+class _BudgetedTextService:
+    """Lazy text-service wrapper charging CallBudget before each real model request."""
+
+    def __init__(self, inner_service, budget: CallBudget, *, kind: str):
+        self._inner = inner_service
+        self._budget = budget
+        self._kind = kind
+
+    def _ensure_inner(self):
+        if self._inner is None:
+            from _text_gen import create_service
+            self._inner = create_service()
+        return self._inner
+
+    def generate(self, *args, **kwargs):
+        self._budget.consume(self._kind)
+        return self._ensure_inner().generate(*args, **kwargs)
+
+    def __getattr__(self, name):
+        return getattr(self._ensure_inner(), name)
+
+
+def validate_plan_executability(plan_bundle: dict) -> list[dict]:
+    """Generic pre-Author executability check on frozen plan beats & voice carriers (R9-B1-1)."""
+    problems: list[dict] = []
+    beats = list(plan_bundle.get("beats") or [])
+    beat_count = len(beats)
+    if beat_count <= 0:
+        problems.append({
+            "code": "plan_beats_empty",
+            "responsibility": "planning_layer",
+            "entity_id": "",
+            "path": "plan.shot_beats",
+            "detail": "Frozen plan declares no shot_beats",
+        })
+    for voice in plan_bundle.get("voice_index") or []:
+        if not isinstance(voice, dict):
+            continue
+        delivery = voice.get("delivery")
+        if delivery not in speech.DELIVERIES:
+            continue
+        vid = str(voice.get("id") or "")
+        raw_beats = voice.get("beats")
+        if not isinstance(raw_beats, list) or not raw_beats:
+            problems.append({
+                "code": "plan_voice_unanchored",
+                "responsibility": "planning_layer",
+                "entity_id": vid,
+                "path": f"plan.voice_index[{vid}].beats",
+                "delivery": str(delivery),
+                "detail": f"Required voice {vid} ({delivery}) has no carrier beat in frozen plan",
+            })
+            continue
+        invalid = [b for b in raw_beats if type(b) is not int or not (1 <= b <= beat_count)]
+        if invalid:
+            problems.append({
+                "code": "plan_voice_invalid_beat_ref",
+                "responsibility": "planning_layer",
+                "entity_id": vid,
+                "path": f"plan.voice_index[{vid}].beats",
+                "delivery": str(delivery),
+                "invalid_beats": invalid,
+                "detail": f"Required voice {vid} references invalid beat index(es) {invalid} (beat_count={beat_count})",
+            })
+    return problems
+
+
 def prepare_frozen_plan(
     novel_text: str,
     *,
@@ -82,15 +200,26 @@ def prepare_frozen_plan(
     known_characters=None,
     character_address_forms=None,
     replan_feedback: list[dict] | None = None,
+    budget: CallBudget | None = None,
 ) -> dict:
     """Bind a frozen plan (existing or freshly planned) and its deterministic voice index."""
     if plan is None:
         from step01_script_gen.lightweight_plan import generate_lightweight_outline_result
 
+        plan_kind = "replan" if replan_feedback else "lightweight_plan"
+        before_calls = budget.total_model_calls if budget is not None else 0
+        # Only pre-block before entering planner when no local cache_path can satisfy the request with 0 calls.
+        if budget is not None and cache_path is None and not budget.has_remaining():
+            budget.consume(plan_kind)
+        guarded_service = (
+            _BudgetedTextService(service, budget, kind=plan_kind)
+            if budget is not None
+            else service
+        )
         outline_kwargs: dict = {
             "model": model,
             "cache_path": str(cache_path) if cache_path is not None else None,
-            "service": service,
+            "service": guarded_service,
             "prior_handoff": prior_handoff,
             "known_characters": known_characters,
             "character_address_forms": character_address_forms,
@@ -98,6 +227,15 @@ def prepare_frozen_plan(
         if replan_feedback:
             outline_kwargs["replan_feedback"] = deepcopy(replan_feedback)
         result = generate_lightweight_outline_result(novel_text, **outline_kwargs)
+        # Charge fallback stub only when planner returned an executable non-cached plan without calling service.generate().
+        if (
+            budget is not None
+            and budget.total_model_calls == before_calls
+            and isinstance(result, dict)
+            and result.get("executable") is True
+            and result.get("source") != "cache"
+        ):
+            budget.consume(plan_kind, detail="planner_stub")
         plan_obj = None
         if isinstance(result, dict):
             plan_obj = result.get("plan") if isinstance(result.get("plan"), dict) else result.get("outline")
@@ -120,13 +258,15 @@ def prepare_frozen_plan(
 
     digest = plan_digest(frozen_plan)
     voice_index = authoring_voice_index(frozen_plan)
-    return {
+    bundle = {
         "plan": frozen_plan,
         "plan_sha256": digest,
         "voice_index": voice_index,
         "beats": list(frozen_plan.get("shot_beats") or []),
         "required_facts": list(frozen_plan.get("required_facts") or []),
     }
+    bundle["executability_problems"] = validate_plan_executability(bundle)
+    return bundle
 
 
 def load_prior_handoff_context(
@@ -610,6 +750,7 @@ def run_v2_chapter_pipeline(
     verify_next_handoff: bool = True,
     max_total_calls: int | None = None,
     max_compile_resume_rounds: int = 2,
+    _call_budget: CallBudget | None = None,
 ) -> dict:
     """Execute the full opt-in Step01 V2 chapter pipeline (V2-P2 -> V2-P3 -> V2-P4).
 
@@ -619,6 +760,7 @@ def run_v2_chapter_pipeline(
     """
     target_dir = Path(chapter_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
+    budget = _call_budget if _call_budget is not None else CallBudget(max_total_calls)
 
     prior_ctx = None
     prior_handoff_revision = ""
@@ -634,15 +776,88 @@ def run_v2_chapter_pipeline(
         prior_handoff=prior_ctx["handoff"] if prior_ctx is not None else None,
         model=model,
         replan_feedback=replan_feedback,
+        budget=budget,
     )
     frozen_plan = plan_bundle["plan"]
+    exec_problems = list(plan_bundle.get("executability_problems") or [])
+    if exec_problems:
+        if plan is None and int(replan_limit) > 0:
+            sub_result = run_v2_chapter_pipeline(
+                identity=identity,
+                novel_text=novel_text,
+                chapter_dir=target_dir,
+                plan=None,
+                prior_dir=prior_dir,
+                prior_ir_path=prior_ir_path,
+                prior_plan_path=prior_plan_path,
+                allow_time_jump=allow_time_jump,
+                author_fn=author_fn,
+                compile_patch_fn=compile_patch_fn,
+                audit_patch_fn=audit_patch_fn,
+                commit_fn=commit_fn,
+                model=model,
+                audit_model=audit_model,
+                compile_limit=compile_limit,
+                audit_limit=audit_limit,
+                author_retries=author_retries,
+                replan_limit=max(0, int(replan_limit) - 1),
+                replan_feedback=exec_problems,
+                verify_next_handoff=verify_next_handoff,
+                max_total_calls=budget.max_total_calls,
+                max_compile_resume_rounds=max_compile_resume_rounds,
+                _call_budget=budget,
+            )
+            sub_result["call_counters"] = budget.snapshot()
+            sub_result["replan_rounds"] = int(sub_result.get("replan_rounds", 0)) + 1
+            return sub_result
+        frozen_unexecutable = plan is not None
+        blocked_path = target_dir / DIRECTOR_IR_BLOCKED_FILENAME
+        _persist_json_atomic(blocked_path, {
+            "status": "PLAN_UNEXECUTABLE",
+            "plan_sha256": plan_bundle["plan_sha256"],
+            "replan_required_in_frozen_mode": frozen_unexecutable,
+            "plan_executability_problems": exec_problems,
+            "call_counters": budget.snapshot(),
+            "plan": frozen_plan,
+        })
+        reason = "plan_unexecutable_in_frozen_mode" if frozen_unexecutable else "plan_unexecutable"
+        return {
+            "status": "BLOCK",
+            "revision": "",
+            "prior_handoff_mode": prior_ctx["mode"] if prior_ctx is not None else "none",
+            "prior_handoff_revision": prior_handoff_revision,
+            "plan_sha256": plan_bundle["plan_sha256"],
+            "ir_sha256": "",
+            "call_counters": budget.snapshot(),
+            "ir_path": "",
+            "blocked_ir_path": str(blocked_path),
+            "next_handoff_ready": False,
+            "next_handoff_path": "",
+            "replan_requests": exec_problems,
+            "replan_rounds": 0,
+            "replan_required_in_frozen_mode": frozen_unexecutable,
+            "plan_executability_problems": exec_problems,
+            "summary": {
+                "status": "BLOCK",
+                "reason": reason,
+                "plan_executability_problems": exec_problems,
+            },
+        }
 
     adapter = None
     if author_fn is None or compile_patch_fn is None or audit_patch_fn is None:
         adapter = OpenCodeTextAdapter(model=model)
     author_cb = author_fn or adapter.author_ir
     compile_patch_cb = compile_patch_fn or adapter.request_compile_patch
-    audit_patch_cb = audit_patch_fn or adapter.request_audit_patch
+    raw_audit_patch_cb = audit_patch_fn or adapter.request_audit_patch
+
+    if raw_audit_patch_cb is not None:
+        def _budgeted_audit_patch(packet, _cb=raw_audit_patch_cb):
+            budget.consume("audit_patch")
+            return _cb(packet)
+        audit_patch_cb = _budgeted_audit_patch
+    else:
+        audit_patch_cb = None
 
     if commit_fn is None:
         from step01_script_gen import main as step01_main
@@ -661,31 +876,20 @@ def run_v2_chapter_pipeline(
     import inspect
 
     _author_params = inspect.signature(author_cb).parameters
-    call_counters = {
-        "author_attempts": 0,
-        "compile_patch_calls": 0,
-        "total_model_calls": 0,
-    }
+    _commit_params = inspect.signature(commit_cb).parameters
     resumable_candidate: dict | None = None
-
-    def _consume_budget(kind: str) -> None:
-        if max_total_calls is not None and call_counters["total_model_calls"] >= max_total_calls:
-            raise RuntimeError(
-                f"Step01 V2 total model call budget exceeded ({call_counters['total_model_calls']}/{max_total_calls}) before {kind}"
-            )
-        call_counters["total_model_calls"] += 1
-        if kind == "author":
-            call_counters["author_attempts"] += 1
-        elif kind == "compile_patch":
-            call_counters["compile_patch_calls"] += 1
 
     _accepts_previous_ir = (
         "previous_ir" in _author_params
         or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _author_params.values())
     )
+    _commit_accepts_budget = (
+        "call_budget" in _commit_params
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _commit_params.values())
+    )
     max_authors = max(0, int(author_retries)) + 1
     for _attempt in range(max_authors):
-        _consume_budget("author")
+        budget.consume("author")
         author_kwargs: dict = {
             "identity": deepcopy(identity),
             "novel_text": novel_text,
@@ -708,12 +912,13 @@ def run_v2_chapter_pipeline(
         compiled_ok = False
         acc_resolved: list = []
         acc_patch_history: list = []
+        compile_session = CompileRepairSession()
         for resume_round in range(max(0, int(max_compile_resume_rounds)) + 1):
             try:
                 _compile_cb = compile_patch_cb
                 if _compile_cb is not None:
                     def _logged_compile_patch(packet, _cb=_compile_cb, _recs=trial_records):
-                        _consume_budget("compile_patch")
+                        budget.consume("compile_patch")
                         pkt_kind = packet.get("repair_kind") or "legacy_compile_repair"
                         pkt_err = packet.get("error") or {}
                         res = _cb(packet)
@@ -741,6 +946,7 @@ def run_v2_chapter_pipeline(
                     compile_limit=compile_limit,
                     audit_limit=audit_limit,
                     record=lambda kind, payload: trial_records.append({"kind": kind, **deepcopy(payload)}),
+                    compile_session=compile_session,
                 )
                 trial_candidate = trial_repair.compile_initial()
                 compiled_ir = trial_repair.source_for(trial_candidate)
@@ -770,8 +976,8 @@ def run_v2_chapter_pipeline(
                 last_error = exc
                 progress = getattr(trial_repair, "last_compile_progress", {}) if "trial_repair" in locals() else {}
                 if progress.get("last_progressed_ir") is not None:
-                    acc_resolved.extend(progress.get("resolved_issues") or [])
-                    acc_patch_history.extend(progress.get("patch_history") or [])
+                    acc_resolved = list(progress.get("resolved_issues") or [])
+                    acc_patch_history = list(progress.get("patch_history") or [])
                     resumable_candidate = {
                         "status": "RESUMABLE_UNCOMPILED",
                         "plan_sha256": progress.get("plan_sha256"),
@@ -787,7 +993,7 @@ def run_v2_chapter_pipeline(
                     progress.get("resumable") is True
                     and progress.get("last_progressed_ir") is not None
                     and resume_round < max(0, int(max_compile_resume_rounds))
-                    and (max_total_calls is None or call_counters["total_model_calls"] < max_total_calls)
+                    and budget.has_remaining()
                 )
                 if can_resume:
                     current_ir = progress["last_progressed_ir"]
@@ -795,7 +1001,7 @@ def run_v2_chapter_pipeline(
                         f"[STEP01-V2] compile_resume round={resume_round + 1}: "
                         f"resuming verified candidate {progress.get('candidate_ir_sha256', '')[:12]} "
                         f"(resolved={len(progress.get('resolved_issues') or [])}, "
-                        f"calls={call_counters['total_model_calls']})",
+                        f"calls={budget.total_model_calls})",
                         flush=True,
                     )
                     continue
@@ -831,7 +1037,7 @@ def run_v2_chapter_pipeline(
     if last_error is not None or repair is None or candidate is None:
         if last_error is not None and resumable_candidate is not None:
             setattr(last_error, "resumable_candidate", resumable_candidate)
-            setattr(last_error, "call_counters", dict(call_counters))
+            setattr(last_error, "call_counters", budget.snapshot())
         raise last_error if last_error is not None else RuntimeError("Director IR authoring failed")
 
     _formal_tx_names = (
@@ -846,14 +1052,19 @@ def run_v2_chapter_pipeline(
         name: (target_dir / name).read_bytes() if (target_dir / name).is_file() else None
         for name in _formal_tx_names
     }
+    commit_kwargs: dict = {
+        "plan": frozen_plan,
+        "bind_identity": True,
+        "prior_handoff_revision": prior_handoff_revision,
+        "director_repair": repair,
+        "audit_model": audit_model,
+    }
+    if _commit_accepts_budget:
+        commit_kwargs["call_budget"] = budget
     saved, summary = commit_cb(
         candidate,
         novel_text,
-        plan=frozen_plan,
-        bind_identity=True,
-        prior_handoff_revision=prior_handoff_revision,
-        director_repair=repair,
-        audit_model=audit_model,
+        **commit_kwargs,
     )
     replan_reqs = classify_v2_replan_backflow(summary)
     replan_rounds = 0
@@ -865,11 +1076,6 @@ def run_v2_chapter_pipeline(
     ):
         # V2-R5: planning-layer responsibility backflow with fresh plan_sha256 & voice index.
         replan_rounds = 1
-        remaining_calls = (
-            None
-            if max_total_calls is None
-            else max(0, int(max_total_calls) - call_counters["total_model_calls"])
-        )
         sub_result = run_v2_chapter_pipeline(
             identity=identity,
             novel_text=novel_text,
@@ -891,15 +1097,11 @@ def run_v2_chapter_pipeline(
             replan_limit=max(0, int(replan_limit) - 1),
             replan_feedback=replan_reqs,
             verify_next_handoff=verify_next_handoff,
-            max_total_calls=remaining_calls,
+            max_total_calls=budget.max_total_calls,
             max_compile_resume_rounds=max_compile_resume_rounds,
+            _call_budget=budget,
         )
-        sub_counters = sub_result.get("call_counters") or {}
-        sub_result["call_counters"] = {
-            "author_attempts": call_counters["author_attempts"] + int(sub_counters.get("author_attempts", 0)),
-            "compile_patch_calls": call_counters["compile_patch_calls"] + int(sub_counters.get("compile_patch_calls", 0)),
-            "total_model_calls": call_counters["total_model_calls"] + int(sub_counters.get("total_model_calls", 0)),
-        }
+        sub_result["call_counters"] = budget.snapshot()
         sub_result["replan_rounds"] = int(sub_result.get("replan_rounds", 0)) + replan_rounds
         return sub_result
 
@@ -918,7 +1120,7 @@ def run_v2_chapter_pipeline(
         "prior_handoff_revision": prior_handoff_revision,
         "plan_sha256": plan_bundle["plan_sha256"],
         "ir_sha256": "",
-        "call_counters": dict(call_counters),
+        "call_counters": budget.snapshot(),
         "ir_path": "",
         "next_handoff_ready": False,
         "next_handoff_path": "",

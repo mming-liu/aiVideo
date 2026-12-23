@@ -813,6 +813,7 @@ def _resolve_or_run_audit_pass(
     prev_full_focus: list,
     pre_audit_heal_used: bool,
     summary: dict,
+    call_budget=None,
 ):
     """Resolve final semantic audit via in-loop/disk/zero-delta reuse or fresh execution."""
     reuse_source = ""
@@ -853,6 +854,8 @@ def _resolve_or_run_audit_pass(
                     % (str(prev_full_audit.get("created_at") or ""),
                        len(prev_full_audit.get("issues") or [])))
             else:
+                if call_budget is not None:
+                    call_budget.consume("final_audit")
                 with _mrt._timing_span("final_audit_sec", phase="final_audit"):
                     audit = _mfa._run_final_semantic_audit(
                         script, novel_text, plan, model=audit_model,
@@ -883,6 +886,8 @@ def _resolve_or_run_audit_pass(
                     quality, q_blocking, audit_focus_now, audit_identity = _prepare_audit_context(
                         script, novel_text, plan, audit_model, run_id,
                     )
+                    if call_budget is not None:
+                        call_budget.consume("final_audit")
                     with _mrt._timing_span("final_audit_sec", phase="final_audit"):
                         audit = _mfa._run_final_semantic_audit(
                             script, novel_text, plan, model=audit_model,
@@ -993,7 +998,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                            require_world_state: bool = False,
                            director_repair=None,
                            restored_shot_indices=(),
-                           expected_resume_revision=None) -> tuple:
+                           expected_resume_revision=None,
+                           call_budget=None) -> tuple:
     """**唯一最终提交点**：三条入口（正常 / 缓存 / BEST-GUARD）都只走这里.
 
     `source_revision` / `source_aliases`：BEST-GUARD 选中的**历史快照自身**的
@@ -1611,6 +1617,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             prev_full_focus=_prev_full_focus,
             pre_audit_heal_used=_pre_audit_heal_used,
             summary=summary,
+            call_budget=call_budget,
         )
         if _reuse_source == "in_loop":
             summary["reused_audit"] = True

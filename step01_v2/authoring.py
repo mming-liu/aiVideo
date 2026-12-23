@@ -473,7 +473,19 @@ def _split_tail_event(source, target, exc, request_patch):
     frames["samples"] = sorted(samples, key=lambda item: _segment_sample(item, segments, where + ".frames.samples"))
 
 
-def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_out=None):
+class CompileRepairSession:
+    """Persistent compile-repair state shared across compile_resume rounds."""
+
+    def __init__(self, *, baseline_sha: str = ""):
+        self.seen_issues: set[tuple[str, str, str, str, str]] = set()
+        self.seen_candidates: set[str] = {baseline_sha} if baseline_sha else set()
+        self.seen_requests: set[str] = set()
+        self.resolved_issues: list[tuple[str, str, str, str, str]] = []
+        self.patch_history: list[dict] = []
+        self.compile_patch_calls: int = 0
+
+
+def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_out=None, session=None):
     """Repair a rejected voice ID, split a tail collision, or apply a strictly guarded single-shot patch.
 
     The injected callback receives a JSON-safe packet. No provider, file or
@@ -485,16 +497,19 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
     baseline_sha = plan_digest(current)
     plan_sha = plan_digest(plan) if isinstance(plan, dict) else ""
     identity = deepcopy(current.get("identity")) if isinstance(current, dict) else None
-    seen_issues: set[tuple[str, str, str, str, str]] = set()
-    seen_candidates: set[str] = {baseline_sha}
-    seen_requests: set[str] = set()
-    resolved_issues: list[tuple[str, str, str, str, str]] = []
-    patch_history: list[dict] = []
+    if session is None:
+        session = CompileRepairSession(baseline_sha=baseline_sha)
+    else:
+        session.seen_candidates.add(baseline_sha)
+    seen_issues = session.seen_issues
+    seen_candidates = session.seen_candidates
+    seen_requests = session.seen_requests
+    resolved_issues = session.resolved_issues
+    patch_history = session.patch_history
     last_progressed_ir = None
     last_progressed_sha = baseline_sha
     pending_issue: tuple[str, str, str, str, str] | None = None
     pending_patch_meta: dict | None = None
-    compile_patch_calls = 0
 
     def _emit_progress(*, compiled: bool, resumable: bool, stalled_reason: str = "", residual_issue=None):
         if progress_out is None:
@@ -511,7 +526,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
             "resolved_issues": [list(item) for item in resolved_issues],
             "residual_issue": list(residual_issue) if residual_issue is not None else None,
             "patch_history": deepcopy(patch_history),
-            "compile_patch_calls": compile_patch_calls,
+            "compile_patch_calls": session.compile_patch_calls,
             "last_progressed_ir": deepcopy(last_progressed_ir) if last_progressed_ir is not None else None,
         })
 
@@ -576,7 +591,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                     _emit_progress(compiled=False, resumable=False, stalled_reason="duplicate_request", residual_issue=issue_id)
                     raise
                 seen_requests.add(req_sha)
-                compile_patch_calls += 1
+                session.compile_patch_calls += 1
                 before_sha = cur_sha
                 current = apply_batch_response(current, diagnostics, request_patch(requested), exc)
                 seen_issues.add(issue_id)
@@ -592,7 +607,21 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                 _emit_progress(compiled=False, resumable=False, stalled_reason="duplicate_issue", residual_issue=issue_id)
                 raise
             if conflict := _tail_event_conflict(current, exc):
-                compile_patch_calls += 1
+                c_idx, c_first, c_last = conflict
+                c_shot = current["shots"][c_idx]
+                c_events = c_shot["frames"]["last"]["events"]
+                split_req_sha = plan_digest({
+                    "repair_kind": "split_tail_event",
+                    "error": exc.as_dict(),
+                    "shot": c_shot,
+                    "earlier_event": c_events[c_first],
+                    "later_event": c_events[c_last],
+                })
+                if split_req_sha in seen_requests:
+                    _emit_progress(compiled=False, resumable=False, stalled_reason="duplicate_request", residual_issue=issue_id)
+                    raise
+                seen_requests.add(split_req_sha)
+                session.compile_patch_calls += 1
                 before_sha = cur_sha
                 _split_tail_event(current, conflict, exc, request_patch)
                 seen_issues.add(issue_id)
@@ -635,7 +664,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                             _emit_progress(compiled=False, resumable=False, stalled_reason="duplicate_request", residual_issue=issue_id)
                             raise
                         seen_requests.add(req_sha)
-                        compile_patch_calls += 1
+                        session.compile_patch_calls += 1
                         before_sha = cur_sha
                         edit = request_patch(packet)
                         try:
@@ -689,7 +718,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                 _emit_progress(compiled=False, resumable=False, stalled_reason="duplicate_request", residual_issue=issue_id)
                 raise
             seen_requests.add(req_sha)
-            compile_patch_calls += 1
+            session.compile_patch_calls += 1
             before_sha = cur_sha
             edit = request_patch(deepcopy(packet))
             if edit == {"abstain": True}:
