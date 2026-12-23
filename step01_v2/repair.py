@@ -708,12 +708,30 @@ class DirectorRepair:
             self._record("rejected_patch", rejection)
             return None
 
-    def repair_audit_groups(self, candidate, blocking, *, round_no):
-        """R8-08: repair blocking issues grouped by (timeline, entity_id) with independent accept/rollback per group."""
+    def repair_audit_groups(self, candidate, blocking, *, round_no, require_source_revision: bool = False):
+        """R8-08/R9-B3-2: repair blocking issues grouped by (timeline, entity_id) with independent accept/rollback per group."""
         original = self.source_for(candidate)
-        groups = group_blocking_by_entity_timeline(original, blocking or [])
-        if not groups:
+        raw_groups = group_blocking_by_entity_timeline(original, blocking or [])
+        if not raw_groups:
             return None, []
+        # Merge coupled DIRECTOR_REQUIRED_HANDOFF_UNPROVEN goals on the same (timeline, shot_id)
+        # so multi-goal relays within a single shot receive joint handoff_mark_scopes in one call.
+        groups: list[dict] = []
+        handoff_shot_idx: dict[tuple[str, int], int] = {}
+        for grp in raw_groups:
+            issues = grp["issues"]
+            is_handoff_only = bool(issues) and all(
+                str(it.get("code") or "") == "DIRECTOR_REQUIRED_HANDOFF_UNPROVEN" for it in issues
+            )
+            key = (grp["timeline"], grp["first_failing_shot_id"])
+            if is_handoff_only and len(grp["shot_ids"]) == 1 and key in handoff_shot_idx:
+                merged = groups[handoff_shot_idx[key]]
+                merged["issues"] = sorted(merged["issues"] + issues, key=_causal_issue_sort_key)
+                merged["entity_id"] = f"{merged['entity_id']}+{grp['entity_id']}"
+            else:
+                if is_handoff_only and len(grp["shot_ids"]) == 1:
+                    handoff_shot_idx[key] = len(groups)
+                groups.append(dict(grp))
         current = candidate
         outcomes: list[dict] = []
         any_accepted = False
@@ -726,7 +744,10 @@ class DirectorRepair:
                     "status": "skipped_budget",
                 })
                 continue
-            updated_cand = self.repair_audit_candidate(current, grp["issues"], round_no=round_no)
+            updated_cand = self.repair_audit_candidate(
+                current, grp["issues"], round_no=round_no,
+                require_source_revision=require_source_revision,
+            )
             if updated_cand is not None:
                 current = updated_cand
                 any_accepted = True

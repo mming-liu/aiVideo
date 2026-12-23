@@ -39,11 +39,11 @@ def test_r8_08_lightweight_result_states_intent_accepts_and_rejects():
     compiled = compile_chapter(ir_ok, plan)
     assert compiled["shots"]
 
-    # Negative: contradicts actor space_id -> INTENT_RESULT_STATE_MISMATCH.
+    # Negative: contradicts actor state with valid registered reference -> INTENT_RESULT_STATE_MISMATCH.
     ir_bad = deepcopy(ir)
     ir_bad["shots"][0]["frames"]["first"]["intent"] = {
         "result_states": [
-            {"actor_id": actor_id, "space_id": "nonexistent_space"},
+            {"actor_id": actor_id, "absent": True},
         ]
     }
     with pytest.raises(SpatialIrError) as exc_info:

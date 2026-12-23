@@ -28,7 +28,7 @@ actors 每项 {id,name}，props 每项 {id,label}；initial 为 {actors:{角色I
 shots 每项 {duration_ms,frames,segments,beat_refs,visual,timeline?,speech?,mouth_blocks?}；镜头上不写 events。
 segments 每项 {end_ms,motion}，首段从 0 开始，段尾严格递增，末段恰好等于 duration_ms；motion 只写该段画面动作，不另写时标。
 frames 是对象，必须有 first 和 last 两个独立端点，不是数组。每个端点 {framing,visual_note,events,intent?}，自动取 0 和 duration_ms。
-intent 可选，为 {visible_actors?:[角色ID],active_props?:[道具ID],mentioned_only_actors?:[角色ID]}：有角色出镜或道具参与动作时建议填 intent，编译器会核验 visible_actors 确实在场且画内可见、active_props 已定位；仅被口头提及或误判的角色写进 mentioned_only_actors（不要为此伪造 enter）。
+intent 可选，为 {visible_actors?:[角色ID],active_props?:[道具ID],mentioned_only_actors?:[角色ID],result_states?:[{actor_id|prop_id,absent?,space_id?,region_id?,state?,holder_id?}]}：有角色出镜或道具参与动作时建议填 intent，编译器会核验 visible_actors 确实在场且画内可见、active_props 已定位、result_states 与本帧事件后账本状态一致；仅被口头提及的角色写进 mentioned_only_actors。
 即使固定机位也须同时给出 first 与 last，描述各自观察到的时点，不得只写一帧。frames.samples 可选，为中间帧数组。
 samples 每项 {segment_index,position,framing,visual_note,events}。segment_index 从 0 编号；position 使用 early/mid/late，
 即该段内部约 25%/50%/75%，缺省为 mid。只采样该段实际可见内容。例：第二段居中写 {"segment_index":1,"position":"mid"}。
@@ -98,6 +98,7 @@ _SHOT_COMPILE_REPAIR_CODES = frozenset({
     "INTENT_ACTOR_NOT_ON_SCREEN",
     "INTENT_ACTOR_ABSENT",
     "INTENT_PROP_UNLOCATED",
+    "INTENT_RESULT_STATE_MISMATCH",
     "SPEAKER_VISIBILITY_CONFLICT",
     "INVALID_PROP_STATE",
 })
@@ -234,7 +235,7 @@ def _single_shot_authorization(original_shot, shot_idx, exc, orig_entries=None) 
     )
     m_sp = _SPEECH_PATH_RE.match(exc.path or "")
     allowed_speech_index = int(m_sp.group(1)) if (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and m_sp) else None
-    is_state_code = exc.code in {"INTENT_ACTOR_ABSENT", "INTENT_PROP_UNLOCATED", "INVALID_PROP_STATE"}
+    is_state_code = exc.code in {"INTENT_ACTOR_ABSENT", "INTENT_PROP_UNLOCATED", "INVALID_PROP_STATE", "INTENT_RESULT_STATE_MISMATCH"}
     is_framing_code = (
         exc.code in {"VISIBLE_ACTOR_WITHOUT_COVERAGE", "INTENT_ACTOR_NOT_ON_SCREEN"}
         or (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and bool(allowed_framing_keys))

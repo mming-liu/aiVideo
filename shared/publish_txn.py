@@ -53,11 +53,19 @@ SOURCE_BINDING_SCHEMA = "step01.handoff_source_binding/1"
 SOURCE_BINDING_REQUIRED_FIELDS = ("script_revision", "script_sha256",
                                   "rule_source_fingerprint", "exported_at", "chapter")
 BINDING_CHECK_SCHEMA = "step01.handoff_binding_check/1"
+#: V2 正式导演 IR 与章末交接产物（与 V1 正式产物纳入同一发布事务与锁范围）。
+DIRECTOR_IR_FILENAME = "director_ir.json"
+DIRECTOR_HANDOFF_FILENAME = "director_handoff.json"
 #: 旧版上一版备份 zip 的 manifest 不含该项：校验时缺省视为「当时不存在」，不当作损坏。
-LEGACY_OPTIONAL_PUBLISH_FILES = frozenset({CHAPTER_HANDOFF_FILENAME})
+LEGACY_OPTIONAL_PUBLISH_FILES = frozenset({
+    CHAPTER_HANDOFF_FILENAME,
+    DIRECTOR_IR_FILENAME,
+    DIRECTOR_HANDOFF_FILENAME,
+})
 PUBLISH_FILES = (tuple(STEP01_ARTIFACT_FILES)
                  + ("chapter_outline.cache.json", "step01_commit.json",
-                    "step01_adoption.json", CHAPTER_HANDOFF_FILENAME))
+                    "step01_adoption.json", CHAPTER_HANDOFF_FILENAME,
+                    DIRECTOR_IR_FILENAME, DIRECTOR_HANDOFF_FILENAME))
 
 
 class PublishError(RuntimeError):

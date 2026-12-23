@@ -156,11 +156,19 @@ def test_r8_10_atomic_publish_rolls_back_formal_and_v2_artifacts_on_fault(tmp_pa
     orig_script_bytes = b'{"status":"PREVIOUS_GOOD"}\n'
     script_file.write_bytes(orig_script_bytes)
 
-    def stub_commit(candidate, *_args, **_kwargs):
-        # Simulate commit_cb writing new formal files before post-commit verification fails.
-        script_file.write_bytes(b'{"status":"NEW_CORRUPT"}\n')
-        commit_file.write_bytes(b'{"script_revision":"rev-bad"}\n')
-        return candidate, {"status": "COMMITTED", "revision": "rev-bad"}
+    def stub_commit(candidate, *_args, **kwargs):
+        # Simulate commit_cb writing formal files inside PublishTransaction and invoking post_publish_hook.
+        from shared.publish_txn import PublishTransaction
+
+        hook = kwargs.get("post_publish_hook")
+        with PublishTransaction(tmp_path) as txn:
+            script_file.write_bytes(b'{"status":"NEW_CORRUPT"}\n')
+            commit_file.write_bytes(b'{"script_revision":"rev-bad"}\n')
+            summary = {"status": "COMMITTED", "revision": "rev-bad"}
+            if callable(hook):
+                hook(chapter_dir=tmp_path, saved_script=candidate, revision="rev-bad", summary=summary)
+            txn.commit()
+        return candidate, summary
 
     with pytest.raises(Exception):
         run_v2_chapter_pipeline(

@@ -430,7 +430,7 @@ def _segment_sample(frame, segments, path):
     return start + offset
 
 
-def _validate_frame_intent(raw, names, labels, snapshot: Frame, path: str) -> None:
+def _validate_frame_intent(raw, names, labels, regions, snapshot: Frame, path: str) -> None:
     """Verify optional structured frame intent against replayed ledger state (V2-R2 / R8-08)."""
     data = _object(raw, path, optional=("visible_actors", "active_props", "mentioned_only_actors", "result_states"))
 
@@ -490,8 +490,9 @@ def _validate_frame_intent(raw, names, labels, snapshot: Frame, path: str) -> No
                 entity_id=pid,
             )
 
-    # R8-08: lightweight post-frame result-state assertions against compiled ledger snapshot.
+    # R8-08/R9-B3-1: strict post-frame result-state assertions against compiled ledger snapshot.
     result_states = _list(data.get("result_states", []), f"{path}.result_states")
+    all_region_ids = {rid for reg_set in regions.values() for rid in reg_set}
     for idx, rs_raw in enumerate(result_states):
         rs_path = f"{path}.result_states[{idx}]"
         rs = _object(
@@ -503,8 +504,23 @@ def _validate_frame_intent(raw, names, labels, snapshot: Frame, path: str) -> No
         has_prop = "prop_id" in rs
         if has_actor == has_prop:
             raise SpatialIrError("INVALID_IR", rs_path, "result_states entry must specify exactly one of actor_id or prop_id")
+        if "absent" in rs and type(rs["absent"]) is not bool:
+            raise SpatialIrError("INVALID_IR", f"{rs_path}.absent", "result_states.absent must be a boolean")
         if has_actor:
+            for bad_key in ("state", "holder_id"):
+                if bad_key in rs:
+                    raise SpatialIrError("INVALID_IR", f"{rs_path}.{bad_key}", f"Actor result_states does not allow '{bad_key}'")
+            if rs.get("absent") is True and ("space_id" in rs or "region_id" in rs):
+                raise SpatialIrError("INVALID_IR", rs_path, "Absent actor result_states cannot also specify space_id or region_id")
             aid = _ref(rs["actor_id"], names, f"{rs_path}.actor_id")
+            if "space_id" in rs:
+                if not isinstance(rs["space_id"], str) or rs["space_id"] not in regions:
+                    raise SpatialIrError("INVALID_IR", f"{rs_path}.space_id", f"Unknown space_id '{rs['space_id']}'")
+            if "region_id" in rs:
+                rid = rs["region_id"]
+                valid_reg = isinstance(rid, str) and (rid in regions[rs["space_id"]] if "space_id" in rs else rid in all_region_ids)
+                if not valid_reg:
+                    raise SpatialIrError("INVALID_IR", f"{rs_path}.region_id", f"Unknown region_id '{rid}'")
             loc = snapshot.actors[aid]
             if rs.get("absent") is True:
                 if loc is not None:
@@ -512,6 +528,7 @@ def _validate_frame_intent(raw, names, labels, snapshot: Frame, path: str) -> No
                         "INTENT_RESULT_STATE_MISMATCH",
                         rs_path,
                         f"Actor '{aid}' expected absent by result_states, but is at {loc.space_id}/{loc.region_id}",
+                        entity_id=aid,
                     )
             else:
                 if loc is None:
@@ -519,33 +536,45 @@ def _validate_frame_intent(raw, names, labels, snapshot: Frame, path: str) -> No
                         "INTENT_RESULT_STATE_MISMATCH",
                         rs_path,
                         f"Actor '{aid}' expected present by result_states, but is absent",
+                        entity_id=aid,
                     )
                 if "space_id" in rs and loc.space_id != rs["space_id"]:
                     raise SpatialIrError(
                         "INTENT_RESULT_STATE_MISMATCH",
                         rs_path,
                         f"Actor '{aid}' expected in space '{rs['space_id']}', but is in '{loc.space_id}'",
+                        entity_id=aid,
                     )
                 if "region_id" in rs and loc.region_id != rs["region_id"]:
                     raise SpatialIrError(
                         "INTENT_RESULT_STATE_MISMATCH",
                         rs_path,
                         f"Actor '{aid}' expected in region '{rs['region_id']}', but is in '{loc.region_id}'",
+                        entity_id=aid,
                     )
         else:
+            for bad_key in ("absent", "space_id", "region_id"):
+                if bad_key in rs:
+                    raise SpatialIrError("INVALID_IR", f"{rs_path}.{bad_key}", f"Prop result_states does not allow '{bad_key}'")
             pid = _ref(rs["prop_id"], labels, f"{rs_path}.prop_id")
+            if "state" in rs and rs["state"] not in ("held", "placed", *UNLOCATED):
+                raise SpatialIrError("INVALID_IR", f"{rs_path}.state", f"Invalid prop state '{rs['state']}'")
+            if "holder_id" in rs and rs["holder_id"] is not None:
+                _ref(rs["holder_id"], names, f"{rs_path}.holder_id")
             prop = snapshot.props[pid]
             if "state" in rs and prop.state != rs["state"]:
                 raise SpatialIrError(
                     "INTENT_RESULT_STATE_MISMATCH",
                     rs_path,
                     f"Prop '{pid}' expected state '{rs['state']}', but has state '{prop.state}'",
+                    entity_id=pid,
                 )
-            if "holder_id" in rs and prop.holder_id != rs["holder_id"]:
+            if "holder_id" in rs and prop.actor_id != rs["holder_id"]:
                 raise SpatialIrError(
                     "INTENT_RESULT_STATE_MISMATCH",
                     rs_path,
-                    f"Prop '{pid}' expected holder '{rs['holder_id']}', but has holder '{prop.holder_id}'",
+                    f"Prop '{pid}' expected holder '{rs['holder_id']}', but has holder '{prop.actor_id}'",
+                    entity_id=pid,
                 )
 
 
@@ -687,7 +716,7 @@ def _replay(source, *, chapter=False) -> Replay:
                         )
                     raise SpatialIrError("VISIBLE_ACTOR_WITHOUT_COVERAGE", where + ".framing.visible_actor_ids", detail, entity_id=visible)
             if frame_owned and "intent" in frame:
-                _validate_frame_intent(frame["intent"], names, labels, snapshot, where + ".intent")
+                _validate_frame_intent(frame["intent"], names, labels, regions, snapshot, where + ".intent")
             frames.append(snapshot)
         shots.append(Shot(duration, tuple(frames), tuple(transitions), lane, switch))
     if not shots:

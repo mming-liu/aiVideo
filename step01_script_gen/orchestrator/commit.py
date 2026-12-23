@@ -1067,7 +1067,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                            director_repair=None,
                            restored_shot_indices=(),
                            expected_resume_revision=None,
-                           call_budget=None) -> tuple:
+                           call_budget=None,
+                           post_publish_hook=None) -> tuple:
     """**唯一最终提交点**：三条入口（正常 / 缓存 / BEST-GUARD）都只走这里.
 
     `source_revision` / `source_aliases`：BEST-GUARD 选中的**历史快照自身**的
@@ -1611,9 +1612,15 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 _pre_kwargs = {"round_no": 0}
                 if hasattr(director_repair, "source_for"):
                     _pre_kwargs["require_source_revision"] = True
-                _pre_repaired = director_repair.repair_audit_candidate(
-                    script, _stamped_q_blocking, **_pre_kwargs,
-                )
+                if hasattr(director_repair, "repair_audit_groups"):
+                    _pre_repaired, _pre_group_outcomes = director_repair.repair_audit_groups(
+                        script, _stamped_q_blocking, **_pre_kwargs,
+                    )
+                    summary["pre_audit_group_outcomes"] = _pre_group_outcomes
+                else:
+                    _pre_repaired = director_repair.repair_audit_candidate(
+                        script, _stamped_q_blocking, **_pre_kwargs,
+                    )
                 if _pre_repaired is not None:
                     _prev_linked_len = len(_linked_spatial_changes)
                     try:
@@ -2124,8 +2131,16 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 _dir_kwargs = {"round_no": _attempt + 1}
                 if hasattr(director_repair, "source_for"):
                     _dir_kwargs["require_source_revision"] = True
-                repaired = director_repair.repair_audit_candidate(
-                    script, _director_blocking, **_dir_kwargs)
+                if hasattr(director_repair, "repair_audit_groups"):
+                    repaired, _dir_group_outcomes = director_repair.repair_audit_groups(
+                        script, _director_blocking, **_dir_kwargs)
+                    summary.setdefault("director_group_outcomes", []).append({
+                        "round": _attempt + 1,
+                        "outcomes": _dir_group_outcomes,
+                    })
+                else:
+                    repaired = director_repair.repair_audit_candidate(
+                        script, _director_blocking, **_dir_kwargs)
                 if repaired is None:
                     repaired = script
                     _repair_diag.append({"kind": "patch_unusable",
@@ -2348,6 +2363,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         plan=plan, hook_ctx=hook_ctx, run_id=run_id,
         revision=revision, summary=summary,
         prior_handoff_revision=prior_handoff_revision,
+        post_publish_hook=post_publish_hook,
     )
     if publish_err is not None:
         _record_post_audit_blocked(
@@ -2415,6 +2431,7 @@ def _publish_committed_bundle(
     revision: str,
     summary: dict,
     prior_handoff_revision: "str | None",
+    post_publish_hook=None,
 ) -> "tuple[dict | None, str | None]":
     """Atomically publish formal step01 outputs, handoff, plan cache, and manifest."""
     from shared.json_io import atomic_dump_json
@@ -2559,6 +2576,13 @@ def _publish_committed_bundle(
         )
         if json.loads((_mrt.CHAPTER_DIR / _HANDOFF_FILE).read_text(encoding="utf-8")) != handoff_obj:
             raise RuntimeError("章末交接回读与提交内容不符")
+        if post_publish_hook is not None:
+            post_publish_hook(
+                chapter_dir=_mrt.CHAPTER_DIR,
+                saved_script=committed_script,
+                revision=revision,
+                summary=summary,
+            )
         if not best_guard_selected and isinstance(hook_ctx, dict):
             for _bank_key in ("scene_assets_bank", "prop_assets_bank"):
                 _asset_bank = hook_ctx.get(_bank_key)

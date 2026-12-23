@@ -890,6 +890,11 @@ def run_v2_chapter_pipeline(
         "call_budget" in _commit_params
         or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _commit_params.values())
     )
+    _commit_declares_post_hook = "post_publish_hook" in _commit_params
+    _commit_accepts_post_hook = (
+        _commit_declares_post_hook
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _commit_params.values())
+    )
     max_authors = max(0, int(author_retries)) + 1
     for _attempt in range(max_authors):
         budget.consume("author")
@@ -1043,18 +1048,37 @@ def run_v2_chapter_pipeline(
             setattr(last_error, "call_counters", budget.snapshot())
         raise last_error if last_error is not None else RuntimeError("Director IR authoring failed")
 
-    _formal_tx_names = (
-        "script_result.json",
-        "step01_commit.json",
-        "step01_quality.json",
-        "step01_audit.json",
-        "step01_adoption.json",
-        "chapter_handoff.json",
-    )
-    _prev_formal_bytes = {
-        name: (target_dir / name).read_bytes() if (target_dir / name).is_file() else None
-        for name in _formal_tx_names
-    }
+    _txn_v2_state: dict = {"executed": False, "error": None, "final_ir": None, "ir_sha": "", "revision": ""}
+
+    def _v2_post_publish_hook(*, chapter_dir, saved_script, revision, summary):
+        # R9-B3-3: persist & verify V2 artifacts inside PublishTransaction lock; any failure triggers txn.rollback().
+        _txn_v2_state["executed"] = True
+        _txn_v2_state["revision"] = str(revision or "")
+        pub_dir = Path(chapter_dir)
+        final_ir_in_txn = repair.source_for(saved_script)
+        ir_sha_in_txn = plan_digest(final_ir_in_txn)
+        _txn_v2_state["final_ir"] = final_ir_in_txn
+        _txn_v2_state["ir_sha"] = ir_sha_in_txn
+        ir_path_in_txn = pub_dir / DIRECTOR_IR_FILENAME
+        handoff_path_in_txn = pub_dir / DIRECTOR_HANDOFF_FILENAME
+        try:
+            _persist_json_atomic(ir_path_in_txn, final_ir_in_txn)
+            if verify_next_handoff:
+                next_handoff_in_txn = build_bound_handoff(final_ir_in_txn, frozen_plan, pub_dir)
+                _persist_json_atomic(handoff_path_in_txn, next_handoff_in_txn)
+            elif handoff_path_in_txn.exists():
+                handoff_path_in_txn.unlink()
+            verify_committed_v2_artifacts(
+                pub_dir,
+                expected_plan_sha256=plan_bundle["plan_sha256"],
+                expected_ir_sha256=ir_sha_in_txn,
+                expected_script_revision=str(revision or ""),
+                require_handoff=verify_next_handoff,
+            )
+        except Exception as _pub_err:
+            _txn_v2_state["error"] = _pub_err
+            raise
+
     commit_kwargs: dict = {
         "plan": frozen_plan,
         "bind_identity": True,
@@ -1064,11 +1088,44 @@ def run_v2_chapter_pipeline(
     }
     if _commit_accepts_budget:
         commit_kwargs["call_budget"] = budget
-    saved, summary = commit_cb(
-        candidate,
-        novel_text,
-        **commit_kwargs,
-    )
+    if _commit_accepts_post_hook:
+        commit_kwargs["post_publish_hook"] = _v2_post_publish_hook
+        try:
+            saved, summary = commit_cb(
+                candidate,
+                novel_text,
+                **commit_kwargs,
+            )
+        except Exception:
+            if _txn_v2_state["error"] is not None:
+                saved = candidate
+                summary = {"status": "BLOCK", "revision": _txn_v2_state["revision"]}
+            else:
+                raise
+    else:
+        from shared.publish_txn import PublishTransaction
+
+        try:
+            with PublishTransaction(target_dir) as _fallback_txn:
+                saved, summary = commit_cb(
+                    candidate,
+                    novel_text,
+                    **commit_kwargs,
+                )
+                if summary.get("status") == "COMMITTED":
+                    _v2_post_publish_hook(
+                        chapter_dir=target_dir,
+                        saved_script=saved,
+                        revision=str(summary.get("revision") or ""),
+                        summary=summary,
+                    )
+                _fallback_txn.commit()
+        except Exception:
+            if _txn_v2_state["error"] is not None:
+                saved = candidate
+                summary = {"status": "BLOCK", "revision": ""}
+            else:
+                raise
     replan_reqs = classify_v2_replan_backflow(summary)
     replan_rounds = 0
     if (
@@ -1134,55 +1191,55 @@ def run_v2_chapter_pipeline(
     }
     audit_telemetry = list(getattr(repair, "audit_telemetry", ()))
 
+    if _txn_v2_state["error"] is not None:
+        pub_exc = _txn_v2_state["error"]
+        _persist_json_atomic(target_dir / DIRECTOR_IR_BLOCKED_FILENAME, {
+            "status": "PUBLISH_FAILED",
+            "publish_error": str(pub_exc),
+            "script_revision": _txn_v2_state["revision"] or summary.get("revision", ""),
+            "plan_sha256": plan_bundle["plan_sha256"],
+            "ir_sha256": _txn_v2_state["ir_sha"],
+            "repair_records": repair_records,
+            "audit_telemetry": audit_telemetry,
+            "plan": frozen_plan,
+            "ir": _txn_v2_state["final_ir"],
+        })
+        raise pub_exc
+
     if summary.get("status") == "COMMITTED":
-        final_ir = repair.source_for(saved)
-        ir_sha = plan_digest(final_ir)
+        if not _txn_v2_state["executed"]:
+            if commit_fn is None or _commit_declares_post_hook:
+                raise RuntimeError(
+                    "Single-transaction contract violation: commit_cb declared post_publish_hook "
+                    "but returned COMMITTED without executing it inside PublishTransaction"
+                )
+            from shared.publish_txn import PublishTransaction
+
+            try:
+                with PublishTransaction(target_dir) as _stub_txn:
+                    _v2_post_publish_hook(
+                        chapter_dir=target_dir,
+                        saved_script=saved,
+                        revision=str(summary.get("revision") or ""),
+                        summary=summary,
+                    )
+                    _stub_txn.commit()
+            except Exception as pub_exc:
+                _persist_json_atomic(target_dir / DIRECTOR_IR_BLOCKED_FILENAME, {
+                    "status": "PUBLISH_FAILED",
+                    "publish_error": str(pub_exc),
+                    "script_revision": _txn_v2_state["revision"] or summary.get("revision", ""),
+                    "plan_sha256": plan_bundle["plan_sha256"],
+                    "ir_sha256": _txn_v2_state["ir_sha"],
+                    "repair_records": repair_records,
+                    "audit_telemetry": audit_telemetry,
+                    "plan": frozen_plan,
+                    "ir": _txn_v2_state["final_ir"],
+                })
+                raise
+        ir_sha = _txn_v2_state["ir_sha"]
         ir_path = target_dir / DIRECTOR_IR_FILENAME
         handoff_path = target_dir / DIRECTOR_HANDOFF_FILENAME
-        prev_ir_bytes = ir_path.read_bytes() if ir_path.is_file() else None
-        prev_handoff_bytes = handoff_path.read_bytes() if handoff_path.is_file() else None
-        try:
-            _persist_json_atomic(ir_path, final_ir)
-            if verify_next_handoff:
-                next_handoff = build_bound_handoff(final_ir, frozen_plan, target_dir)
-                _persist_json_atomic(handoff_path, next_handoff)
-            elif handoff_path.exists():
-                handoff_path.unlink()
-            verify_committed_v2_artifacts(
-                target_dir,
-                expected_plan_sha256=plan_bundle["plan_sha256"],
-                expected_ir_sha256=ir_sha,
-                expected_script_revision=str(summary.get("revision") or ""),
-                require_handoff=verify_next_handoff,
-            )
-        except Exception as pub_exc:
-            # V2-R6 / R8-10: atomic rollback of V2 + formal committed artifacts on publish/read-back failure
-            if prev_ir_bytes is not None:
-                _persist_bytes_atomic(ir_path, prev_ir_bytes)
-            elif ir_path.exists():
-                ir_path.unlink()
-            if prev_handoff_bytes is not None:
-                _persist_bytes_atomic(handoff_path, prev_handoff_bytes)
-            elif handoff_path.exists():
-                handoff_path.unlink()
-            for _fname, _fbytes in _prev_formal_bytes.items():
-                _fpath = target_dir / _fname
-                if _fbytes is not None:
-                    _persist_bytes_atomic(_fpath, _fbytes)
-                elif _fpath.exists():
-                    _fpath.unlink()
-            _persist_json_atomic(target_dir / DIRECTOR_IR_BLOCKED_FILENAME, {
-                "status": "PUBLISH_FAILED",
-                "publish_error": str(pub_exc),
-                "script_revision": summary.get("revision", ""),
-                "plan_sha256": plan_bundle["plan_sha256"],
-                "ir_sha256": ir_sha,
-                "repair_records": repair_records,
-                "audit_telemetry": audit_telemetry,
-                "plan": frozen_plan,
-                "ir": final_ir,
-            })
-            raise
         result["ir_sha256"] = ir_sha
         result["ir_path"] = str(ir_path)
         if verify_next_handoff:
