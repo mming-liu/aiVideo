@@ -210,6 +210,15 @@ def validate_plan_executability(plan_bundle: dict) -> list[dict]:
         if delivery not in speech.DELIVERIES:
             continue
         vid = str(voice.get("id") or "")
+        if delivery == speech.DELIVERY_SPOKEN and not str(voice.get("speaker_name") or "").strip():
+            problems.append({
+                "code": "plan_spoken_speaker_missing",
+                "responsibility": "planning_layer",
+                "entity_id": vid,
+                "path": f"plan.voice_index[{vid}].speaker_name",
+                "delivery": str(delivery),
+                "detail": f"Spoken voice {vid} has empty speaker_name in frozen plan",
+            })
         raw_beats = voice.get("beats")
         if not isinstance(raw_beats, list) or not raw_beats:
             problems.append({
@@ -1093,9 +1102,11 @@ def run_v2_chapter_pipeline(
             break
 
     if last_error is not None or repair is None or candidate is None:
-        if last_error is not None and resumable_candidate is not None:
-            setattr(last_error, "resumable_candidate", resumable_candidate)
+        if last_error is not None:
+            if resumable_candidate is not None:
+                setattr(last_error, "resumable_candidate", resumable_candidate)
             setattr(last_error, "call_counters", budget.snapshot())
+            setattr(last_error, "call_budget_detail", budget.detail_snapshot())
         raise last_error if last_error is not None else RuntimeError("Director IR authoring failed")
 
     _txn_v2_state: dict = {"executed": False, "error": None, "final_ir": None, "ir_sha": "", "revision": ""}

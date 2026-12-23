@@ -152,8 +152,12 @@ def _speech_projection(raw, shot, actors, voices, beat_count, path):
         speaker = voice["speaker_name"]
         if voice["delivery"] == speech.DELIVERY_SPOKEN:
             if speaker not in actors:
-                raise SpatialIrError("UNKNOWN_SPEAKER", where + ".voice_ref",
-                                     "The frozen plan must identify a registered speaker for spoken lines")
+                raise SpatialIrError(
+                    "UNKNOWN_SPEAKER",
+                    where + ".voice_ref",
+                    f"Spoken voice {ref!r} requires speaker {speaker!r} to be registered "
+                    f"verbatim in actors[].name (registered={sorted(actors)})",
+                )
             _speaker_visible(shot, row, actors[speaker], where)
         windows.append(row)
         part = text[span[0]:span[1]]
