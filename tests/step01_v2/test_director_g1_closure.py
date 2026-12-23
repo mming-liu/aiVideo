@@ -119,14 +119,23 @@ with (patch.object(socket.socket, "connect", offline),
     else:
         assert case != "exit" and result["status"] == "BLOCK", result
         assert not stage_accepted and not rt.OUTPUT_FILE.exists()
-        assert any(row["code"]=="blocking_unclosed_without_evidence" for row in result["blocking"]), result
-        actor = saved["shots"][0]["frame_layouts"]["lf"][0]
-        assert actor["presence"] == ("absent" if case == "exit_untyped" else "present")
-        assert actor["on_screen"] == (case in ("text", "move"))
-        if case == "crop_text":
-            assert len(repair_calls) == 2
-            assert issue.entity_id not in saved["shots"][0]["lf_desc"]
-assert audit_calls == [False] + [True] * (2 if case=="crop_text" else 1), audit_calls
+        if case in ("crop", "crop_text"):
+            # R9.1-WP6: cropping an actor off-screen while leaving visual_note referencing
+            # them introduces new deterministic blocking issues; commit rejects the
+            # regression before spending a verify_only audit round and keeps baseline.
+            assert result["repair_outcome"] == "regression", result
+            assert result["repair_candidate_status"] == "det_regressed", result
+            actor = saved["shots"][0]["frame_layouts"]["lf"][0]
+            assert actor["presence"] == "present" and actor["on_screen"] is True
+        else:
+            assert any(row["code"]=="blocking_unclosed_without_evidence" for row in result["blocking"]), result
+            actor = saved["shots"][0]["frame_layouts"]["lf"][0]
+            assert actor["presence"] == ("absent" if case == "exit_untyped" else "present")
+            assert actor["on_screen"] == (case in ("text", "move"))
+if case in ("crop", "crop_text"):
+    assert audit_calls == [False], audit_calls
+else:
+    assert audit_calls == [False] + [True], audit_calls
 """
 
 

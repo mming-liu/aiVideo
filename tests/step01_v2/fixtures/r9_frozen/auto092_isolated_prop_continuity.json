@@ -8,7 +8,7 @@
     "shot_id": 1,
     "frame_id": "lf",
     "entity_id": "folder",
-    "evidence": "prop state mismatch on shot 1 last frame",
+    "evidence": "folder prop state mismatch on shot 1 last frame",
     "repair_targets": [],
     "repairable": false
   },

@@ -155,6 +155,11 @@ def _run_step01_v2_main(*, novel_text: str, preset_outline=None) -> int:
             if os.getenv("STEP01_V2_AUTHOR_RETRIES", "2").strip().isdigit()
             else 2
         ),
+        replan_limit=(
+            int(os.getenv("STEP01_V2_REPLAN_LIMIT", "1").strip())
+            if os.getenv("STEP01_V2_REPLAN_LIMIT", "1").strip().isdigit()
+            else 1
+        ),
         max_total_calls=(
             int(os.getenv("STEP01_V2_MAX_TOTAL_CALLS"))
             if os.getenv("STEP01_V2_MAX_TOTAL_CALLS", "").strip().isdigit()

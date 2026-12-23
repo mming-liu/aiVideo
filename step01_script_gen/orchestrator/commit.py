@@ -922,8 +922,6 @@ def _resolve_or_run_audit_pass(
                     % (str(prev_full_audit.get("created_at") or ""),
                        len(prev_full_audit.get("issues") or [])))
             else:
-                if call_budget is not None:
-                    call_budget.consume("final_audit")
                 with _mrt._timing_span("final_audit_sec", phase="final_audit"):
                     audit = _mfa._run_final_semantic_audit(
                         script, novel_text, plan, model=audit_model,
@@ -931,7 +929,8 @@ def _resolve_or_run_audit_pass(
                         delta_scope=delta_scope, prev_audit=_delta_prev,
                         verify_only=verify_only_now,
                         changed_shots=changed_shots_now,
-                        pending_issues=pending_for_audit)
+                        pending_issues=pending_for_audit,
+                        call_budget=call_budget)
             if str(audit.get("status") or "") == "pre_audit_healed":
                 from step01_script_gen.director_projection import is_director_projection
                 _healed_script = audit.get("healed_script")
@@ -954,12 +953,11 @@ def _resolve_or_run_audit_pass(
                     quality, q_blocking, audit_focus_now, audit_identity = _prepare_audit_context(
                         script, novel_text, plan, audit_model, run_id,
                     )
-                    if call_budget is not None:
-                        call_budget.consume("final_audit")
                     with _mrt._timing_span("final_audit_sec", phase="final_audit"):
                         audit = _mfa._run_final_semantic_audit(
                             script, novel_text, plan, model=audit_model,
-                            focus=audit_focus_now, run_id=run_id)
+                            focus=audit_focus_now, run_id=run_id,
+                            call_budget=call_budget)
                     if str(audit.get("status") or "") == "pre_audit_healed":
                         audit = {
                             **audit,
@@ -2120,13 +2118,27 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         with _mrt._timing_span("repair_sec", phase="repair"):
             if director_repair is not None:
                 _cur_rev = _current_script_revision(script)
+                _routed_repairable_recs = [
+                    b for b, r in _all_blocking_for_route if r.get("shot_repairable") is True
+                ]
+                # Include G1 unclosed records only when they have explicit repairable=True.
+                _seen_g1_keys = {
+                    (str(b.get("code") or ""), str(b.get("shot_id") or ""), str(b.get("field_path") or ""))
+                    for b in _routed_repairable_recs
+                }
+                for _rec in blocking:
+                    if _rec.get("code") == _G1_UNCLOSED_CODE and _rec.get("original_code") and _rec.get("repairable") is True:
+                        _gk = (str(_rec.get("code") or ""), str(_rec.get("shot_id") or ""), str(_rec.get("field_path") or ""))
+                        if _gk not in _seen_g1_keys:
+                            _routed_repairable_recs.append(_rec)
+                            _seen_g1_keys.add(_gk)
                 _director_blocking = [
                     _stamp_current_source_revision(
                         dict(rec, code=rec["original_code"], message=rec["original_message"])
                         if rec.get("code") == _G1_UNCLOSED_CODE and rec.get("original_code") else rec,
                         _cur_rev,
                     )
-                    for rec in blocking
+                    for rec in _routed_repairable_recs
                 ]
                 _dir_kwargs = {"round_no": _attempt + 1}
                 if hasattr(director_repair, "source_for"):
@@ -2249,7 +2261,37 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             _mrt._logger.error(f"[COMMIT] x {summary['detail']}")
             _mrt._console("  [COMMIT] 修复稿破坏事件履约契约 → 不采纳（保留基线）")
             break
-        summary["repair_outcome"] = "improved"
+        # R9.1-WP6: unified deterministic acceptance before marking repair outcome.
+        _before_det_ids = {_pre_audit_det_issue_id(r) for r in (_q_blocking or [])}
+        _cand_quality = _msc._build_step01_quality_gate(_cand, novel_text)
+        _cand_q_blocking = _mfa._quality_blocking_records(_cand_quality)
+        _after_det_ids = {_pre_audit_det_issue_id(r) for r in (_cand_q_blocking or [])}
+        _new_det_ids = _after_det_ids - _before_det_ids
+        _audit_blocking_now = _mfa._audit_blocking_records(audit)
+        if _new_det_ids:
+            summary["repair_outcome"] = "regression"
+            summary["repair_candidate_status"] = "det_regressed"
+            summary["detail"] = (
+                "修复稿引入 %d 条新的确定性 blocking → **不采纳**，保留基线"
+                % len(_new_det_ids)
+            )
+            _mrt._logger.error(f"[COMMIT] x {summary['detail']}")
+            break
+        if _before_det_ids and not _audit_blocking_now and len(_after_det_ids) >= len(_before_det_ids):
+            summary["repair_outcome"] = "no_improvement"
+            summary["repair_candidate_status"] = "det_no_improvement"
+            summary["detail"] = (
+                "修复稿未减少确定性 blocking（%d → %d）→ **不采纳**，保留基线"
+                % (len(_before_det_ids), len(_after_det_ids))
+            )
+            _mrt._logger.warn(f"[COMMIT] {summary['detail']}")
+            break
+        if len(_after_det_ids) < len(_before_det_ids):
+            summary["repair_candidate_status"] = "det_improved"
+            summary["repair_outcome"] = "improved"
+        else:
+            summary["repair_candidate_status"] = "pending_semantic_audit"
+            summary["repair_outcome"] = "candidate_pending_audit"
         # M2.2（2026-11-16）：**先落盘再复审**——采纳即快照。修复已经花钱且通过
         # finalize/契约两道门，若随后的复审被发送上限或网络拦下，本轮成果不得丢失。
         summary["repair_round_snapshot"] = _mps._persist_repair_round(
@@ -2366,10 +2408,29 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         post_publish_hook=post_publish_hook,
     )
     if publish_err is not None:
-        _record_post_audit_blocked(
-            summary, revision=revision, run_id=run_id,
-            detail=publish_err, manifest_blocking=[],
-        )
+        # R9.1-WP7: PublishTransaction already rolled back formal files (including any
+        # prior COMMITTED manifest). Record failure diagnostics in a sidecar so the
+        # rolled-back formal files remain byte-identical, while returning BLOCK status.
+        summary["status"] = "BLOCK"
+        summary["detail"] = publish_err
+        summary["publish_failed"] = True
+        _mrt._metrics_inc("commit.blocked")
+        try:
+            from shared.json_io import atomic_dump_json as _adj_pf
+            _adj_pf(
+                _mrt.CHAPTER_DIR / "step01_commit_publish_failed.json",
+                {
+                    "status": "PUBLISH_FAILED",
+                    "revision": revision,
+                    "run_id": run_id,
+                    "detail": publish_err,
+                    "blocking": [],
+                },
+            )
+        except Exception as _pf_exc:  # noqa: BLE001
+            _mrt._logger.warn(f"[COMMIT] 写入发布失败诊断 sidecar 失败: {_pf_exc}")
+        _mfa._clear_staged_dir()
+        _mrt._console(f"  [COMMIT] x {publish_err}")
         return script, summary
     summary["status"] = "COMMITTED"
     summary["revision"] = revision

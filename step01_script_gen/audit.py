@@ -1424,7 +1424,8 @@ def _target_completion_prompt(items: list, *, novel_text: str, plan: dict | None
 def _complete_missing_repair_targets(parsed: list, out: list, *, service, model,
                                      timeout_sec: int, deadline_ts, min_useful_sec,
                                      remaining_calls: int, novel_text: str,
-                                     plan: dict | None, script: dict) -> tuple:
+                                     plan: dict | None, script: dict,
+                                     call_budget=None) -> tuple:
     """给**缺 `repair_targets` 的 blocking 条目**补一次授权元数据；返回说明行（进偏离记录）.
 
     边界（复核 2026-10-04 决定）：
@@ -1514,6 +1515,13 @@ def _complete_missing_repair_targets(parsed: list, out: list, *, service, model,
                  "——这些条目保持零授权" % (len(_idx), type(exc).__name__, exc)],
                 dict(_base, skipped="request_failed",
                      error="%s: %s" % (type(exc).__name__, exc)))
+    if call_budget is not None:
+        try:
+            call_budget.consume("final_audit", detail="repair_targets_completion")
+        except RuntimeError as exc:
+            return (["%d 条 blocking 缺 `repair_targets`，补全未发起（总预算耗尽：%s）"
+                     "——这些条目保持零授权" % (len(_idx), exc)],
+                    dict(_base, skipped="budget_exhausted", error=str(exc)))
     _base["called"] = True                    # 紧邻 `service.generate`：只有真的发出才算打出去
     try:
         _res = service.generate(_req)
@@ -1578,6 +1586,7 @@ def run_same_model_audit_with_status(
     verify_only: bool = False,
     changed_shots: "set | None" = None,
     pending_issues: "list | None" = None,
+    call_budget=None,
 ) -> AuditResult:
     """Run audit while preserving failure state for logs and repair acceptance.
 
@@ -1673,6 +1682,21 @@ def run_same_model_audit_with_status(
                             "stream_timing_source": "no_request_sent",
                             "provider_timing": None}, **_chan)
             _req = _dc.replace(req, timeout_sec=int(min(timeout_sec, _left)))
+        if call_budget is not None:
+            try:
+                call_budget.consume("final_audit", detail=f"attempt_{_attempts + 1}")
+            except RuntimeError as exc:
+                _failed_attempts.append({
+                    "attempt": _attempts + 1,
+                    "failure": "budget_exhausted",
+                    "error": str(exc),
+                })
+                return AuditResult(
+                    "budget_exhausted", [], str(exc),
+                    attempts=_attempts, failed_attempts=_failed_attempts,
+                    timing={"server_wait_sec": None, "stream_elapsed_sec": None,
+                            "stream_timing_source": "no_request_sent",
+                            "provider_timing": None}, **_chan)
         _attempts += 1
         # v6.134：审计调用自报家门——provider 里是所有调用共用的一句硬编码
         # "生成分镜脚本" 日志，排查时无法从日志区分调用点（2026-09-26 实录）。
@@ -1868,7 +1892,8 @@ def run_same_model_audit_with_status(
         parsed, out, service=service, model=_params["model"], timeout_sec=timeout_sec,
         deadline_ts=deadline_ts, min_useful_sec=min_useful_sec,
         remaining_calls=max(0, _parse_retries + 1 - _attempts),
-        novel_text=novel_text, plan=plan, script=script)
+        novel_text=novel_text, plan=plan, script=script,
+        call_budget=call_budget)
     _deviations.extend(_comp_notes)
     if _comp_rec is not None and _comp_rec.get("called"):
         # **只有真发出去的调用**才计入 attempts（跳过/未发起不算；否则又变成账实不符）

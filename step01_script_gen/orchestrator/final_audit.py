@@ -1242,7 +1242,8 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
                               reasoning_effort: "str | None" = None,
                               verify_only: bool = False,
                               changed_shots: "set | None" = None,
-                              pending_issues: "list | None" = None) -> dict:
+                              pending_issues: "list | None" = None,
+                              call_budget=None) -> dict:
     """对**当前不可变对象**跑一次 final semantic audit，返回完整 payload.
 
     契约（总计划 §4.3）：`status / model / error / issues / input_revision /
@@ -1313,6 +1314,8 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
     # 定向项只解析一次：请求里发的那一份、身份里算的那一份必须是同一份，
     # 否则「身份相同」与「请求逐字相同」会分家（S05）。
     _focus_now = focus or _final_audit_focus(script, None)
+    if call_budget is not None and hasattr(call_budget, "record_logical"):
+        call_budget.record_logical("final_audit")
     _mrt._metrics_inc("calls.final_audit")
     _allow, _deadline, _to_info = _mrt._audit_budget_allowance()
     _mrt._logger.info("[AUDIT] 本次审计可用 %ss（%s）｜总预算剩余 %s 秒｜截止时刻 %s"
@@ -1331,6 +1334,7 @@ def _run_final_semantic_audit(script: dict, novel_text: str, plan: "dict | None"
         verify_only=bool(verify_only),
         changed_shots=(set(changed_shots) if changed_shots else None),
         pending_issues=pending_issues,
+        call_budget=call_budget,
     )
     # M04：四项读数分别记（剩余预算 / 审计允许时长 / 服务端等待 / 流式耗时）。
     # 只进 metrics 与日志，**不改 payload 形状**（单次成功产物与历史逐字一致）。

@@ -73,8 +73,23 @@ def load_chapter_novel(novel_path: str | Path | None = None, chapter: int = 1) -
     return read_chapter(path=str(novel_path) if novel_path is not None else None, chapter=chapter)
 
 
+class CallBudgetExhausted(RuntimeError):
+    """Structured exception raised when shared Step01 V2 model send budget is exhausted."""
+
+    def __init__(self, message: str, *, kind: str = "", used: int = 0, limit: int = 0):
+        super().__init__(message)
+        self.kind = kind
+        self.used = used
+        self.limit = limit
+
+
 class CallBudget:
-    """Shared model call budget across all Step01 V2 pipeline phases (R9-B1-2)."""
+    """Shared model call budget across all Step01 V2 pipeline phases (R9-B1-2 / R9.1-WP1).
+
+    Tracks both actual model send requests (`total_model_calls` / `counts`) and
+    logical phase invocations (`logical_model_calls` / `logical_counts`). Budget
+    enforcement gates every actual `generate` send right before dispatch.
+    """
 
     def __init__(self, max_total_calls: int | None = None):
         self.max_total_calls = None if max_total_calls is None else int(max_total_calls)
@@ -86,7 +101,10 @@ class CallBudget:
             "final_audit": 0,
             "audit_patch": 0,
         }
+        self.logical_counts: dict[str, int] = dict(self.counts)
         self.total_model_calls: int = 0
+        self.logical_model_calls: int = 0
+        self.exhausted_reason: str = ""
         self.events: list[dict] = []
 
     @property
@@ -100,15 +118,34 @@ class CallBudget:
             return True
         return self.total_model_calls + needed <= self.max_total_calls
 
+    def record_logical(self, kind: str, *, detail: str = "") -> None:
+        self.logical_model_calls += 1
+        self.logical_counts[kind] = self.logical_counts.get(kind, 0) + 1
+        self.events.append({
+            "kind": kind,
+            "phase": "logical",
+            "seq": self.logical_model_calls,
+            "detail": detail,
+        })
+
     def consume(self, kind: str, *, detail: str = "") -> None:
         if self.max_total_calls is not None and self.total_model_calls >= self.max_total_calls:
-            raise RuntimeError(
+            msg = (
                 f"Step01 V2 total model call budget exceeded "
                 f"({self.total_model_calls}/{self.max_total_calls}) before {kind}"
             )
+            self.exhausted_reason = msg
+            raise CallBudgetExhausted(
+                msg, kind=kind, used=self.total_model_calls, limit=self.max_total_calls,
+            )
         self.total_model_calls += 1
         self.counts[kind] = self.counts.get(kind, 0) + 1
-        self.events.append({"kind": kind, "seq": self.total_model_calls, "detail": detail})
+        self.events.append({
+            "kind": kind,
+            "phase": "actual_send",
+            "seq": self.total_model_calls,
+            "detail": detail,
+        })
 
     def snapshot(self) -> dict:
         return {
@@ -119,6 +156,15 @@ class CallBudget:
             "final_audit_calls": self.counts.get("final_audit", 0),
             "audit_patch_calls": self.counts.get("audit_patch", 0),
             "total_model_calls": self.total_model_calls,
+        }
+
+    def detail_snapshot(self) -> dict:
+        return {
+            **self.snapshot(),
+            "actual_send_calls": self.total_model_calls,
+            "logical_calls": self.logical_model_calls,
+            "logical_counts": dict(self.logical_counts),
+            "exhausted_reason": self.exhausted_reason,
         }
 
 
@@ -896,6 +942,7 @@ def run_v2_chapter_pipeline(
         or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _commit_params.values())
     )
     max_authors = max(0, int(author_retries)) + 1
+    compile_session = CompileRepairSession()
     for _attempt in range(max_authors):
         budget.consume("author")
         author_kwargs: dict = {
@@ -920,7 +967,6 @@ def run_v2_chapter_pipeline(
         compiled_ok = False
         acc_resolved: list = []
         acc_patch_history: list = []
-        compile_session = CompileRepairSession()
         for resume_round in range(max(0, int(max_compile_resume_rounds)) + 1):
             try:
                 _compile_cb = compile_patch_cb
@@ -1119,7 +1165,9 @@ def run_v2_chapter_pipeline(
                         revision=str(summary.get("revision") or ""),
                         summary=summary,
                     )
-                _fallback_txn.commit()
+                    _fallback_txn.commit()
+                else:
+                    _fallback_txn.rollback("compat commit callback returned non-COMMITTED")
         except Exception:
             if _txn_v2_state["error"] is not None:
                 saved = candidate

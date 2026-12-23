@@ -1,16 +1,25 @@
 {
   "fixture_id": "auto066_f3_carrier_mismatch",
-  "description": "Anonymized reproduction of auto066 F3 required_fact_carrier_mismatch routed to plan_budget rather than shot_repair.",
+  "description": "Anonymized high-fidelity reproduction of auto066 F3 required_fact_carrier_mismatch preserving original code, severity, field_path, repair_targets, and repairable=true.",
   "issue": {
-    "code": "model_audit_required_fact_carrier_mismatch",
-    "severity": "hard",
+    "code": "required_fact_carrier_mismatch",
+    "severity": "visual_risk",
+    "message": "必达信息 F3（角色甲在外风流，却从不往家里领人，这次携角色乙到别庄是头一回…）声明由 B5/画面 承载，但交付镜头 [5] 的指定载体没有充分的画面/播出正文证据。",
     "shot_id": 5,
-    "frame_id": "lf",
+    "frame_id": "",
     "entity_id": "f03",
     "field_path": "motion_desc",
-    "evidence": "required fact f03 cannot be carried by silent motion_desc alone without spoken/text budget",
-    "repair_targets": [],
-    "repairable": false
+    "evidence": "承载=B5/画面；交付镜头=[5]；实际载体=0-3秒：角色乙举杯与角色甲相碰；3-6秒：角色甲举壶饮酒。",
+    "related_shot_ids": [
+      5
+    ],
+    "repair_targets": [
+      {
+        "shot_id": "5",
+        "field_path": "motion_desc"
+      }
+    ],
+    "repairable": true
   },
   "expected": {
     "responsibility_layer": "plan_budget",

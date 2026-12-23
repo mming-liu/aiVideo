@@ -1063,16 +1063,32 @@ def classify_issue_responsibility(issue: dict, *, check_repairable_flag: bool = 
                 "shot_repairable": False,
                 "return_path": "replan_or_voice_budget",
             }
-    if bare_code == "REQUIRED_FACT_CARRIER_MISMATCH" and (
-        field_path in ("narration_segment", "subtitle", "duration_sec")
-        or issue.get("repairable") is False
-        or not has_visual_targets
-    ):
-        return {
-            "responsibility_layer": "plan_budget",
-            "shot_repairable": False,
-            "return_path": "replan_or_voice_budget",
-        }
+    if bare_code == "REQUIRED_FACT_CARRIER_MISMATCH":
+        from step01_script_gen.plan_feasibility import is_pure_visual_fact_infeasible
+
+        _visual_only_fields = {"motion_desc", "motion_segments", "ff_desc", "lf_desc", "prompt"}
+        _targets_visual_only = bool(has_visual_targets) and all(
+            str(t.get("field_path") or "").strip().split(".")[0] in _visual_only_fields
+            for t in (targets or [])
+            if isinstance(t, dict)
+        )
+        _claim_text = " ".join(
+            str(issue.get(k) or "")
+            for k in ("claim", "message", "evidence")
+            if issue.get(k)
+        )
+        _unexpressible_in_visual = _targets_visual_only and is_pure_visual_fact_infeasible(_claim_text)
+        if (
+            field_path in ("narration_segment", "subtitle", "duration_sec")
+            or issue.get("repairable") is False
+            or not has_visual_targets
+            or _unexpressible_in_visual
+        ):
+            return {
+                "responsibility_layer": "plan_budget",
+                "shot_repairable": False,
+                "return_path": "replan_or_voice_budget",
+            }
     if code == "duplicate_injection" and not has_visual_targets:
         return {
             "responsibility_layer": "non_repairable",

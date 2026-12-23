@@ -118,13 +118,36 @@ def _frame_state_before(current, shot_idx):
     return replay_entry_state(current, shot_idx, chapter=True)
 
 
-def _extract_entity_id(exc) -> str:
+def _extract_entity_identity(exc) -> tuple[str | None, str]:
+    """Return (entity_kind, entity_id) using structured fields first, then error message."""
     structured = getattr(exc, "entity_id", None)
-    if isinstance(structured, str) and structured.strip():
-        return structured.strip()
     msg = str(exc)
-    m = _ENTITY_FROM_MSG_RE.search(msg)
-    return m.group(1) if m else ""
+    kind: str | None = None
+    ent_id = ""
+    if isinstance(structured, str) and structured.strip():
+        ent_id = structured.strip()
+        # Infer kind from structured message prefix / error code when possible.
+        if re.search(rf"\bprop\s+'{re.escape(ent_id)}'", msg, flags=re.IGNORECASE):
+            kind = "prop"
+        elif re.search(rf"\b(?:actor|speaker)\s+'{re.escape(ent_id)}'", msg, flags=re.IGNORECASE):
+            kind = "actor"
+        elif re.search(rf"\b(?:vehicle|space)\s+'{re.escape(ent_id)}'", msg, flags=re.IGNORECASE):
+            kind = "space"
+        elif "PROP" in str(getattr(exc, "code", "")).upper():
+            kind = "prop"
+        elif any(tok in str(getattr(exc, "code", "")).upper() for tok in ("ACTOR", "SPEAKER")):
+            kind = "actor"
+        return kind, ent_id
+    m_typed = re.search(r"\b(actor|prop|speaker|vehicle|space)\s+'([^']+)'", msg, flags=re.IGNORECASE)
+    if m_typed:
+        raw_kind = m_typed.group(1).lower()
+        kind = "actor" if raw_kind in ("actor", "speaker") else ("prop" if raw_kind == "prop" else "space")
+        return kind, m_typed.group(2)
+    return None, ""
+
+
+def _extract_entity_id(exc) -> str:
+    return _extract_entity_identity(exc)[1]
 
 
 def _extract_state_evidence(exc) -> str:
@@ -170,15 +193,29 @@ def _ordered_frame_entries(shot: dict) -> list[tuple[str, dict]]:
     return entries
 
 
-def _events_for_other_entities(events: list, allowed_entity: str) -> list:
+def _events_for_other_entities(events: list, allowed_entity: str, *, allowed_kind: str | None = None) -> list:
+    _kind_map = {
+        "actor_id": "actor",
+        "prop_id": "prop",
+        "space_id": "space",
+        "actor": "actor",
+        "prop": "prop",
+        "space": "space",
+    }
     out = []
     for ev in events:
         if not isinstance(ev, dict):
             out.append(ev)
             continue
         ent = _event_entity(ev)
-        ent_id = ent[1] if isinstance(ent, tuple) and len(ent) == 2 else None
+        if not isinstance(ent, tuple) or len(ent) != 2:
+            out.append(ev)
+            continue
+        raw_kind, ent_id = ent
+        ent_kind = _kind_map.get(raw_kind, raw_kind)
         if not allowed_entity or ent_id != allowed_entity:
+            out.append(ev)
+        elif allowed_kind is not None and ent_kind != allowed_kind:
             out.append(ev)
     return out
 
@@ -358,7 +395,7 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
     allowed_framing_keys = auth["allowed_framing_keys"]
     frame_order = {k: i for i, (k, _) in enumerate(orig_entries)}
     target_order = frame_order.get(target_frame_key) if target_frame_key is not None else None
-    entity_id = _extract_entity_id(exc)
+    entity_kind, entity_id = _extract_entity_identity(exc)
     is_state_code = auth["is_state_code"]
     is_framing_code = auth["is_framing_code"]
     allow_event_on_visible = auth["allow_event_on_visible"]
@@ -413,13 +450,18 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
                     exc.path,
                     f"Single-shot repair cannot modify frames.{fkey}.events without a uniquely authorized entity_id",
                 ) from exc
-            orig_others = _events_for_other_entities(ofr.get("events") or [], entity_id)
-            cand_others = _events_for_other_entities(cfr.get("events") or [], entity_id)
+            orig_others = _events_for_other_entities(
+                ofr.get("events") or [], entity_id, allowed_kind=entity_kind,
+            )
+            cand_others = _events_for_other_entities(
+                cfr.get("events") or [], entity_id, allowed_kind=entity_kind,
+            )
             if cand_others != orig_others:
+                _auth_label = f"{entity_kind}:{entity_id}" if entity_kind else entity_id
                 raise SpatialIrError(
                     "LOCAL_REPAIR_REJECTED",
                     exc.path,
-                    f"Single-shot repair cannot modify events for unrelated entities (authorized: '{entity_id}')",
+                    f"Single-shot repair cannot modify events for unrelated entities (authorized: '{_auth_label}')",
                 ) from exc
 
     return deepcopy(candidate)

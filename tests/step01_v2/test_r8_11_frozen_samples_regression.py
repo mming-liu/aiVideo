@@ -146,7 +146,7 @@ def test_p2_commit_route_blocking_records_promotes_authorized_and_warns_on_error
         "entity_id": prop_id,
         "field_path": prop_leaf,
         "source_revision": "rev-p2",
-        "evidence": "legit prop continuity",
+        "evidence": f"prop {prop_id} continuity mismatch on lf",
         "repair_targets": [],
         "repairable": False,
     }

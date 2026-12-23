@@ -111,12 +111,62 @@ def _projection_revision(projected) -> tuple[str, bool]:
 def _revision_rejected(issue: dict, proj_rev: str, *, strict_missing: bool) -> bool:
     if not proj_rev:
         return False
-    if issue.get("original_code"):
-        return False
     src_rev = str(issue.get("source_revision") or "").strip()
     if src_rev:
         return src_rev != proj_rev
     return strict_missing
+
+
+def _evidence_matches_projection(evidence, source: dict, derived: dict, observed, entity: tuple[str, str] | None, shot_id: int) -> bool:
+    """R9.1-WP3: verify issue evidence is grounded in the target shot/entity/projected leaf."""
+    if evidence is None:
+        return False
+    tokens: set[str] = set()
+    if entity is not None:
+        ekind, eid = entity
+        if eid:
+            tokens.add(str(eid))
+        table = "actors" if ekind == "actor" else ("props" if ekind == "prop" else "spaces")
+        name_key = "name" if ekind == "actor" else ("label" if ekind == "prop" else "id")
+        for row in source.get(table) or []:
+            if isinstance(row, dict) and row.get("id") == eid and row.get(name_key):
+                tokens.add(str(row[name_key]))
+    if isinstance(observed, dict):
+        for k in ("id", "name", "label", "state", "holder", "location", "zone", "status"):
+            v = observed.get(k)
+            if isinstance(v, str) and v.strip():
+                tokens.add(v.strip())
+    elif isinstance(observed, list):
+        for row in observed:
+            if isinstance(row, dict):
+                for k in ("id", "name", "label", "state", "holder", "zone"):
+                    v = row.get(k)
+                    if isinstance(v, str) and v.strip():
+                        tokens.add(v.strip())
+    if isinstance(evidence, str):
+        text = evidence.strip()
+        if not text:
+            return False
+        if not tokens:
+            return False
+        return any(tok in text for tok in tokens)
+    if isinstance(evidence, dict):
+        if not evidence:
+            return False
+        ev_sid = evidence.get("shot_id")
+        if ev_sid is not None and _shot_id(ev_sid) != shot_id:
+            return False
+        ev_eid = evidence.get("entity_id") or evidence.get("id")
+        if entity is not None and ev_eid is not None and str(ev_eid) != str(entity[1]):
+            return False
+        raw = str(evidence)
+        return any(tok in raw for tok in tokens) if tokens else False
+    if isinstance(evidence, list):
+        if not evidence:
+            return False
+        raw = " ".join(str(x) for x in evidence)
+        return any(tok in raw for tok in tokens) if tokens else False
+    return False
 
 
 def _verified_v2_targets(source, projected, issue, *, require_source_revision: bool = False):
@@ -133,11 +183,7 @@ def _verified_v2_targets(source, projected, issue, *, require_source_revision: b
     if _revision_rejected(issue, proj_rev, strict_missing=(require_source_revision or explicit_rev)):
         return []
     evidence = issue.get("evidence")
-    has_evidence = (
-        (isinstance(evidence, str) and bool(evidence.strip()))
-        or (isinstance(evidence, (list, dict)) and bool(evidence))
-    )
-    if not has_evidence:
+    if not evidence:
         return []
     shot_id = _shot_id(issue.get("shot_id"))
     if not 0 < shot_id <= min(len(source["shots"]), len(projected["shots"])):
@@ -164,7 +210,7 @@ def _verified_v2_targets(source, projected, issue, *, require_source_revision: b
     if declared_frame and path_frame and declared_frame != path_frame:
         return []
     try:
-        _get(derived, key)
+        observed = _get(derived, key)
     except (KeyError, TypeError, IndexError):
         return []
     entity = target_entity(source, derived, key, issue.get("entity_id"))
@@ -173,6 +219,8 @@ def _verified_v2_targets(source, projected, issue, *, require_source_revision: b
     if code in _PROP_CONTINUITY_V2_CODES and entity[0] != "prop":
         return []
     if code in _SUBJECT_LAYOUT_V2_CODES and entity[0] != "actor":
+        return []
+    if not _evidence_matches_projection(evidence, source, derived, observed, entity, shot_id):
         return []
     return [{"shot_id": shot_id, "field_path": raw_field, "entity_id": entity[1]}]
 
@@ -733,8 +781,60 @@ class DirectorRepair:
                     handoff_shot_idx[key] = len(groups)
                 groups.append(dict(grp))
         current = candidate
+        baseline_proj = candidate
+        baseline_rev, _ = _projection_revision(baseline_proj)
         outcomes: list[dict] = []
         any_accepted = False
+
+        def _refresh_group_issues(issues: list[dict], cur_cand: dict) -> tuple[list[dict], list[str]]:
+            """Re-verify remaining issues against cur_cand before refreshing source_revision."""
+            cur_rev, _ = _projection_revision(cur_cand)
+            if not cur_rev or cur_rev == baseline_rev:
+                return issues, []
+            cur_shots = cur_cand.get("shots") if isinstance(cur_cand.get("shots"), list) else []
+            old_shots = baseline_proj.get("shots") if isinstance(baseline_proj.get("shots"), list) else []
+            refreshed: list[dict] = []
+            dropped: list[str] = []
+            for item in issues:
+                if not isinstance(item, dict):
+                    continue
+                targets = item.get("repair_targets") or []
+                if not targets:
+                    sid = _shot_id(item.get("shot_id"))
+                    fp = item.get("field_path")
+                    if fp and 0 < sid <= min(len(old_shots), len(cur_shots)):
+                        targets = [{"shot_id": sid, "field_path": fp}]
+                if not targets:
+                    dropped.append(f"{item.get('code')}@shot{item.get('shot_id')}:no_targets")
+                    continue
+                unchanged = True
+                for t in targets:
+                    if not isinstance(t, dict):
+                        unchanged = False
+                        break
+                    sid = _shot_id(t.get("shot_id"))
+                    key = _parts(t.get("field_path"))
+                    if not key or not (0 < sid <= min(len(old_shots), len(cur_shots))):
+                        unchanged = False
+                        break
+                    try:
+                        old_val = _get(old_shots[sid - 1], key)
+                        cur_val = _get(cur_shots[sid - 1], key)
+                    except (KeyError, TypeError, IndexError):
+                        unchanged = False
+                        break
+                    if old_val != cur_val:
+                        unchanged = False
+                        break
+                if unchanged:
+                    updated_item = dict(item)
+                    if updated_item.get("source_revision") == baseline_rev:
+                        updated_item["source_revision"] = cur_rev
+                    refreshed.append(updated_item)
+                else:
+                    dropped.append(f"{item.get('code')}@shot{item.get('shot_id')}:state_changed")
+            return refreshed, dropped
+
         for grp in groups:
             if self.audit_calls >= self.audit_limit:
                 outcomes.append({
@@ -744,8 +844,20 @@ class DirectorRepair:
                     "status": "skipped_budget",
                 })
                 continue
+            grp_issues = grp["issues"]
+            if any_accepted:
+                grp_issues, dropped = _refresh_group_issues(grp_issues, current)
+                if not grp_issues:
+                    outcomes.append({
+                        "timeline": grp["timeline"],
+                        "entity_id": grp["entity_id"],
+                        "first_failing_shot_id": grp["first_failing_shot_id"],
+                        "status": "needs_rediagnosis",
+                        "reason": "; ".join(dropped) or "state_changed_after_prior_group",
+                    })
+                    continue
             updated_cand = self.repair_audit_candidate(
-                current, grp["issues"], round_no=round_no,
+                current, grp_issues, round_no=round_no,
                 require_source_revision=require_source_revision,
             )
             if updated_cand is not None:
