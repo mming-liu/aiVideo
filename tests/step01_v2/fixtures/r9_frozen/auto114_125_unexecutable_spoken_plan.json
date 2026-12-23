@@ -1,0 +1,74 @@
+{
+  "fixture_id": "auto114_125_unexecutable_spoken_plan",
+  "description": "Anonymized reproduction of auto114-125 frozen plan containing mandatory spoken voice with empty beats; must fail-fast before any Author or compile_patch call.",
+  "identity": {
+    "book_name": "匿名冻结测试卷",
+    "book_index": 1,
+    "chapter_index": 1
+  },
+  "novel_text": "值班员甲推门查看封条，低声确认设备正常。",
+  "plan": {
+    "main_events": [
+      "值班员甲检查封条并确认设备状态"
+    ],
+    "required_facts": [],
+    "shot_beats": [
+      "节拍1：值班员甲查看封条｜载体：台词1"
+    ],
+    "beats": [
+      {
+        "beat_id": "B01",
+        "summary": "值班员甲查看封条"
+      }
+    ],
+    "dialogue_lines": [
+      "封条完好。",
+      "备用阀门已锁。"
+    ],
+    "narration_lines": [],
+    "hook_spoken": [],
+    "lightweight_plan": {
+      "contract_version": "lightweight_outline.v1"
+    },
+    "voice_units": [
+      {
+        "unit_uid": "voice1",
+        "source_kind": "novel_speech",
+        "echo_text": "封条完好。",
+        "speaker": "值班员甲",
+        "voice_delivery": "spoken",
+        "beats": ["B01"]
+      },
+      {
+        "unit_uid": "voice2",
+        "source_kind": "novel_speech",
+        "echo_text": "备用阀门已锁。",
+        "speaker": "值班员甲",
+        "voice_delivery": "spoken",
+        "beats": []
+      }
+    ],
+    "speech": {
+      "schema": "speech_execution.v1",
+      "version": 1,
+      "voices": {
+        "D1": {
+          "voice_delivery": "spoken",
+          "unit_uid": "voice1"
+        },
+        "D2": {
+          "voice_delivery": "spoken",
+          "unit_uid": "voice2"
+        }
+      }
+    }
+  },
+  "expected": {
+    "status": "BLOCK",
+    "replan_required_in_frozen_mode": true,
+    "min_executability_problems": 1,
+    "author_calls": 0,
+    "compile_patch_calls": 0,
+    "total_calls": 0
+  }
+}

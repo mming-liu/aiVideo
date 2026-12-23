@@ -10,12 +10,7 @@ from step01_script_gen.plan_carrier_repair import classify_carrier_problems
 from step01_v2.authoring import _frame_state_before, compile_with_local_repair
 from step01_v2.compiler import SpatialIrError
 from step01_v2.production import run_v2_chapter_pipeline
-from tests.step01_v2.test_chapter import _director2
-
-
-def _fresh_director2():
-    ir, plan = _director2()
-    return deepcopy(ir), deepcopy(plan)
+from tests.step01_v2._factories import fresh_director2 as _fresh_director2
 
 
 def _make_visible_actor_error_ir():

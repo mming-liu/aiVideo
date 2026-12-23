@@ -9,12 +9,7 @@ import pytest
 from step01_script_gen.plan_carrier_repair import apply_carrier_repair
 from step01_v2.production import DIRECTOR_IR_BLOCKED_FILENAME, run_v2_chapter_pipeline
 from step01_v2.repair import _compact_frame_evidence
-from tests.step01_v2.test_chapter import _director2
-
-
-def _fresh_director2():
-    ir, plan = _director2()
-    return deepcopy(ir), deepcopy(plan)
+from tests.step01_v2._factories import fresh_director2 as _fresh_director2
 
 
 def test_r8_08_compact_frame_evidence_preserves_orig_index_and_source_path():

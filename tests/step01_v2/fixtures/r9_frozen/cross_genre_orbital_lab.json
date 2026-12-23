@@ -1,0 +1,210 @@
+{
+  "fixture_id": "cross_genre_orbital_lab",
+  "description": "Standalone anonymized cross-genre (sci-fi orbital lab) IR/2 + plan fixture with result_states and zero external dependencies.",
+  "plan": {
+    "main_events": [
+      "工程师零号检查低温样本管",
+      "医疗官一号确认密封完成"
+    ],
+    "required_facts": [],
+    "shot_beats": [
+      "节拍1：工程师零号核对样本管｜载体：台词1",
+      "节拍2：医疗官一号确认密封｜载体：台词2"
+    ],
+    "dialogue_lines": [
+      "低温样本管压力正常。",
+      "收到，封存完成。"
+    ],
+    "narration_lines": [],
+    "hook_spoken": [],
+    "lightweight_plan": {
+      "contract_version": "lightweight_outline.v1"
+    },
+    "voice_units": [
+      {
+        "unit_uid": "orb_v1",
+        "source_kind": "novel_speech",
+        "echo_text": "低温样本管压力正常。",
+        "speaker": "工程师零号",
+        "voice_delivery": "spoken"
+      },
+      {
+        "unit_uid": "orb_v2",
+        "source_kind": "novel_speech",
+        "echo_text": "收到，封存完成。",
+        "speaker": "医疗官一号",
+        "voice_delivery": "spoken"
+      }
+    ],
+    "speech": {
+      "schema": "speech_execution.v1",
+      "version": 1,
+      "voices": {
+        "D1": {
+          "voice_delivery": "spoken",
+          "unit_uid": "orb_v1"
+        },
+        "D2": {
+          "voice_delivery": "spoken",
+          "unit_uid": "orb_v2"
+        }
+      }
+    }
+  },
+  "ir": {
+    "schema": "step01.director-chapter/2",
+    "identity": {
+      "book_name": "轨道实验站",
+      "book_index": 1,
+      "chapter_index": 1
+    },
+    "spaces": [
+      {
+        "id": "cryo_bay",
+        "kind": "area",
+        "regions": [
+          {"id": "console"},
+          {"id": "cryo_rack"}
+        ]
+      }
+    ],
+    "actors": [
+      {"id": "eng_zero", "name": "工程师零号"},
+      {"id": "med_one", "name": "医疗官一号"}
+    ],
+    "props": [
+      {"id": "cryo_vial", "label": "低温样本管"}
+    ],
+    "initial": {
+      "actors": {
+        "eng_zero": {"space_id": "cryo_bay", "region_id": "console"},
+        "med_one": {"space_id": "cryo_bay", "region_id": "cryo_rack"}
+      },
+      "props": {
+        "cryo_vial": {"state": "held", "actor_id": "eng_zero"}
+      }
+    },
+    "shots": [
+      {
+        "duration_ms": 6000,
+        "beat_refs": [1],
+        "visual": {
+          "prompt": "[中景] 低温实验舱主控台，工程师零号手持低温样本管核对读数。",
+          "main_subject": "工程师零号",
+          "scene": "低温实验舱",
+          "location": "低温实验舱",
+          "time_of_day": "night"
+        },
+        "segments": [
+          {"end_ms": 3000, "motion": "镜头平稳推进至主控台读数屏。"},
+          {"end_ms": 6000, "motion": "工程师零号抬起低温样本管核对压力。"}
+        ],
+        "speech": [
+          {
+            "voice_ref": "D1",
+            "text_span": [0, 10],
+            "start_ms": 2000,
+            "end_ms": 6000,
+            "speaker_visibility": "on_screen",
+            "mouth_visibility": "visible",
+            "sync_requirement": "performance"
+          }
+        ],
+        "frames": {
+          "first": {
+            "framing": {"space_id": "cryo_bay", "coverage": "full"},
+            "visual_note": "主控台冷光照亮样本管与工程师零号。",
+            "events": [],
+            "intent": {
+              "visible_actors": ["eng_zero"],
+              "result_states": [
+                {"actor_id": "eng_zero", "space_id": "cryo_bay", "region_id": "console"},
+                {"prop_id": "cryo_vial", "state": "held", "holder_id": "eng_zero"}
+              ]
+            }
+          },
+          "samples": [
+            {
+              "segment_index": 0,
+              "offset_ms": 1500,
+              "framing": {"space_id": "cryo_bay", "coverage": "full"},
+              "visual_note": "主控台指示灯保持稳定绿色。",
+              "events": []
+            }
+          ],
+          "last": {
+            "framing": {"space_id": "cryo_bay", "coverage": "full"},
+            "visual_note": "工程师零号将低温样本管放到样本架上。",
+            "events": [
+              {
+                "op": "set_prop",
+                "prop_id": "cryo_vial",
+                "to": {"state": "placed", "location": {"space_id": "cryo_bay", "region_id": "cryo_rack"}},
+                "basis": "工程师零号放回低温样本管"
+              }
+            ],
+            "intent": {
+              "result_states": [
+                {"prop_id": "cryo_vial", "state": "placed"}
+              ]
+            }
+          }
+        }
+      },
+      {
+        "duration_ms": 6000,
+        "beat_refs": [2],
+        "visual": {
+          "prompt": "[中景] 低温实验舱样本架旁，医疗官一号确认密封完成。",
+          "main_subject": "医疗官一号",
+          "scene": "低温实验舱",
+          "location": "低温实验舱",
+          "time_of_day": "night"
+        },
+        "segments": [
+          {"end_ms": 3000, "motion": "镜头平移至样本架旁的医疗官一号。"},
+          {"end_ms": 6000, "motion": "医疗官一号点头确认封存完成。"}
+        ],
+        "speech": [
+          {
+            "voice_ref": "D2",
+            "text_span": [0, 8],
+            "start_ms": 2000,
+            "end_ms": 6000,
+            "speaker_visibility": "on_screen",
+            "mouth_visibility": "visible",
+            "sync_requirement": "performance"
+          }
+        ],
+        "frames": {
+          "first": {
+            "framing": {"space_id": "cryo_bay", "coverage": "partial", "included_regions": ["cryo_rack"], "regions_complete": true},
+            "visual_note": "样本架上低温样本管静置，医疗官一号在侧。",
+            "events": [],
+            "intent": {
+              "visible_actors": ["med_one"],
+              "result_states": [
+                {"actor_id": "med_one", "space_id": "cryo_bay", "region_id": "cryo_rack"},
+                {"prop_id": "cryo_vial", "state": "placed"}
+              ]
+            }
+          },
+          "samples": [],
+          "last": {
+            "framing": {"space_id": "cryo_bay", "coverage": "partial", "included_regions": ["cryo_rack"], "regions_complete": true},
+            "visual_note": "医疗官一号完成确认，低温样本管保持密封放置状态。",
+            "events": []
+          }
+        }
+      }
+    ]
+  },
+  "expected": {
+    "book_name": "轨道实验站",
+    "shot_count": 2,
+    "shot1_subtitle": "低温样本管压力正常。",
+    "shot2_subtitle": "收到，封存完成。",
+    "final_prop_state": "placed",
+    "world_replay_findings": 0
+  }
+}

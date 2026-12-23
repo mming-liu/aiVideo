@@ -1,0 +1,23 @@
+{
+  "fixture_id": "auto092_isolated_prop_continuity",
+  "description": "Anonymized reproduction of auto092 isolated PROP_CONTINUITY: valid revision routes to director_repair, missing revision is rejected.",
+  "revision": "rev-auto092-frozen",
+  "issue_template": {
+    "code": "model_audit_PROP_CONTINUITY",
+    "severity": "hard",
+    "shot_id": 1,
+    "frame_id": "lf",
+    "entity_id": "folder",
+    "evidence": "prop state mismatch on shot 1 last frame",
+    "repair_targets": [],
+    "repairable": false
+  },
+  "stale_revision": "rev-stale-auto092",
+  "expected_with_revision": {
+    "responsibility_layer": "director_repair",
+    "shot_repairable": true
+  },
+  "expected_with_stale_revision": {
+    "shot_repairable": false
+  }
+}

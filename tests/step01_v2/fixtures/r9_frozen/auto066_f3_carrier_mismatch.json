@@ -1,0 +1,20 @@
+{
+  "fixture_id": "auto066_f3_carrier_mismatch",
+  "description": "Anonymized reproduction of auto066 F3 required_fact_carrier_mismatch routed to plan_budget rather than shot_repair.",
+  "issue": {
+    "code": "model_audit_required_fact_carrier_mismatch",
+    "severity": "hard",
+    "shot_id": 5,
+    "frame_id": "lf",
+    "entity_id": "f03",
+    "field_path": "motion_desc",
+    "evidence": "required fact f03 cannot be carried by silent motion_desc alone without spoken/text budget",
+    "repair_targets": [],
+    "repairable": false
+  },
+  "expected": {
+    "responsibility_layer": "plan_budget",
+    "shot_repairable": false,
+    "return_path": "replan_or_voice_budget"
+  }
+}
