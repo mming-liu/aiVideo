@@ -156,7 +156,7 @@ def get_chapter_meta(novel_path: str, chapter: int) -> dict:
     return {"chapter_index": chapter, "chapter_title": "", "book_name": "", "volume_label": ""}
 
 
-def extract_section(novel_path: str, section_index: int = 1) -> str:
+def extract_section(novel_path: str, section_index: int = 1, *, analyze_scenes: bool = True) -> str:
     """提取指定章的内容.
 
     Args:
@@ -217,8 +217,10 @@ def extract_section(novel_path: str, section_index: int = 1) -> str:
     # 过滤无关内容（回忆/闪回/跨章引用/说书套语）
     cleaned = _filter_irrelevant_content(cleaned)
 
-    # 场景过滤：检查是否属于需要过滤的支线场景
-    cleaned = filter_section_by_chapter(novel_path, section_index, cleaned)
+    # 场景过滤：检查是否属于需要过滤的支线场景（可通过 analyze_scenes=False 跳过模型调用）
+    cleaned = filter_section_by_chapter(
+        novel_path, section_index, cleaned, analyze_scenes=analyze_scenes,
+    )
 
     print(f"[OK] 提取第 {section_index:03d} 章「{target['title']}」: "
           f"{len(cleaned)} 字符")
@@ -226,7 +228,7 @@ def extract_section(novel_path: str, section_index: int = 1) -> str:
 
 
 def extract_chapter(novel_path: str, chapter: int = 1,
-                    sections_per_chapter: int = 5) -> str:
+                    sections_per_chapter: int = 5, *, analyze_scenes: bool = True) -> str:
     """提取指定多章合并为一个大章.
 
     没有明确的大章标记，按 N 章为一组合并.
@@ -242,7 +244,7 @@ def extract_chapter(novel_path: str, chapter: int = 1,
     all_text = []
     for s in sections:
         if start_section <= s["index"] <= end_section:
-            txt = extract_section(novel_path, s["index"])
+            txt = extract_section(novel_path, s["index"], analyze_scenes=analyze_scenes)
             all_text.append(txt)
 
     if not all_text:
@@ -398,7 +400,14 @@ def _get_chapter_scenes(novel_path: str, chapter: int) -> dict:
         _analyzing_scenes = False
 
 
-def filter_section_by_chapter(novel_path: str, section_index: int, text: str, _recursion_depth: int = 0) -> str:
+def filter_section_by_chapter(
+    novel_path: str,
+    section_index: int,
+    text: str,
+    _recursion_depth: int = 0,
+    *,
+    analyze_scenes: bool = True,
+) -> str:
     """根据章节场景分析检查本节内容（不过滤整节）。
 
     逻辑调整（用户要求）：
@@ -409,6 +418,9 @@ def filter_section_by_chapter(novel_path: str, section_index: int, text: str, _r
     本函数现在仅用于记录分析结果，暂不执行过滤。
     为避免递归调用导致的无限循环，添加递归深度检查。
     """
+    if not analyze_scenes:
+        return text
+
     # 防递归：超过2层直接返回原文
     if _recursion_depth > 2:
         return text

@@ -140,38 +140,57 @@ def _run_step01_v2_main(*, novel_text: str, preset_outline=None) -> int:
         f"[STEP01-V2] 启动导演 IR V2 生产流水线: {identity['book_name']} 第{chap_idx}章 "
         f"(prior_dir={prior_dir or 'none'})"
     )
-    res = run_v2_chapter_pipeline(
-        identity=identity,
-        novel_text=novel_text,
-        chapter_dir=_mrt.CHAPTER_DIR,
-        plan=preset_outline,
-        prior_dir=prior_dir,
-        allow_time_jump=allow_time_jump,
-        commit_fn=_mcm._commit_step01_outputs,
-        compile_limit=4,
-        audit_limit=2,
-        author_retries=(
-            int(os.getenv("STEP01_V2_AUTHOR_RETRIES", "2").strip())
-            if os.getenv("STEP01_V2_AUTHOR_RETRIES", "2").strip().isdigit()
-            else 2
-        ),
-        replan_limit=(
-            int(os.getenv("STEP01_V2_REPLAN_LIMIT", "1").strip())
-            if os.getenv("STEP01_V2_REPLAN_LIMIT", "1").strip().isdigit()
-            else 1
-        ),
-        max_total_calls=(
-            int(os.getenv("STEP01_V2_MAX_TOTAL_CALLS"))
-            if os.getenv("STEP01_V2_MAX_TOTAL_CALLS", "").strip().isdigit()
-            else None
-        ),
-        verify_next_handoff=True,
+    max_total_calls = (
+        int(os.getenv("STEP01_V2_MAX_TOTAL_CALLS"))
+        if os.getenv("STEP01_V2_MAX_TOTAL_CALLS", "").strip().isdigit()
+        else None
     )
+    from shared import outbound_guard as _og
+    _prev_guard = None
+    _installed_guard = False
+    _active_guard = _og.current()
+    if _active_guard is None and max_total_calls is not None:
+        _active_guard = _og.OutboundGuard(
+            total_logical=int(max_total_calls),
+            total_attempts=int(max_total_calls),
+            log_dir=_mrt.CHAPTER_DIR / "_outbound_guard",
+        )
+        _prev_guard = _og.install(_active_guard)
+        _installed_guard = True
+    try:
+        res = run_v2_chapter_pipeline(
+            identity=identity,
+            novel_text=novel_text,
+            chapter_dir=_mrt.CHAPTER_DIR,
+            plan=preset_outline,
+            prior_dir=prior_dir,
+            allow_time_jump=allow_time_jump,
+            commit_fn=_mcm._commit_step01_outputs,
+            compile_limit=4,
+            audit_limit=2,
+            author_retries=(
+                int(os.getenv("STEP01_V2_AUTHOR_RETRIES", "2").strip())
+                if os.getenv("STEP01_V2_AUTHOR_RETRIES", "2").strip().isdigit()
+                else 2
+            ),
+            replan_limit=(
+                int(os.getenv("STEP01_V2_REPLAN_LIMIT", "1").strip())
+                if os.getenv("STEP01_V2_REPLAN_LIMIT", "1").strip().isdigit()
+                else 1
+            ),
+            max_total_calls=max_total_calls,
+            verify_next_handoff=True,
+        )
+    finally:
+        if _installed_guard:
+            _og.install(_prev_guard)
     status = str(res.get("status") or "BLOCK")
     rev = str(res.get("revision") or "")
+    og_snap = res.get("outbound_guard") or (_active_guard.snapshot() if _active_guard is not None else {})
     _mrt._logger.info(
         f"[STEP01-V2] 完成: status={status} revision={rev} "
-        f"next_handoff_ready={bool(res.get('next_handoff_ready'))}"
+        f"next_handoff_ready={bool(res.get('next_handoff_ready'))} "
+        f"outbound_guard={og_snap}"
     )
     _mrt._console(
         f"  [STEP01-V2] status={status} revision={rev} "

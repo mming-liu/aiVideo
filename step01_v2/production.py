@@ -10,12 +10,15 @@ Does not alter V1 default production entry points. Reuses:
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 from copy import deepcopy
 from pathlib import Path
 from typing import Callable
 
+from shared import outbound_guard as _outbound_guard
 from shared.plan_cache import FILENAME as PLAN_CACHE_FILENAME, load_plan_cache, plan_digest
 from shared import speech_execution as speech
 
@@ -66,11 +69,62 @@ def _parse_json_object(raw: str, *, context: str) -> dict:
     return parsed
 
 
-def load_chapter_novel(novel_path: str | Path | None = None, chapter: int = 1) -> str:
-    """Read chapter novel text via the existing Step01 novel reader."""
+def _novel_sha256(novel_text: str) -> str:
+    return hashlib.sha256(str(novel_text or "").encode("utf-8")).hexdigest()
+
+
+def _outbound_guard_snapshot(guard=None) -> dict:
+    """Return canonical three-metric snapshot from active or given OutboundGuard."""
+    target = guard if guard is not None else _outbound_guard.current()
+    if target is None:
+        return {"logical_calls": {}, "http_attempts": {}, "responses_received": {}}
+    snap = target.snapshot()
+    return {
+        "logical_calls": dict(snap.get("logical_calls") or {}),
+        "http_attempts": dict(snap.get("http_attempts") or {}),
+        "responses_received": dict(snap.get("responses_received") or {}),
+    }
+
+
+def load_chapter_novel(
+    novel_path: str | Path | None = None,
+    chapter: int = 1,
+    *,
+    analyze_scenes: bool | None = None,
+    max_total_calls: int | None = None,
+) -> str:
+    """Read chapter novel text via the existing Step01 novel reader.
+
+    Step01 V2 defaults to `analyze_scenes=False` to avoid an extra LLM call
+    whose result is only logged; callers can opt in explicitly or via
+    `STEP01_V2_ANALYZE_SCENES=1`, in which case it runs under `OutboundGuard`.
+    """
     from step01_script_gen.orchestrator.generation import read_chapter
 
-    return read_chapter(path=str(novel_path) if novel_path is not None else None, chapter=chapter)
+    if analyze_scenes is None:
+        env_flag = str(os.getenv("STEP01_V2_ANALYZE_SCENES", "0")).strip().lower()
+        use_scene_analysis = env_flag in ("1", "true", "yes", "on")
+    else:
+        use_scene_analysis = bool(analyze_scenes)
+
+    we_installed = False
+    installed_old = None
+    if use_scene_analysis and max_total_calls is not None and _outbound_guard.current() is None:
+        guard = _outbound_guard.OutboundGuard(
+            total_logical=int(max_total_calls),
+            total_attempts=int(max_total_calls),
+        )
+        installed_old = _outbound_guard.install(guard)
+        we_installed = True
+    try:
+        return read_chapter(
+            path=str(novel_path) if novel_path is not None else None,
+            chapter=chapter,
+            analyze_scenes=use_scene_analysis,
+        )
+    finally:
+        if we_installed:
+            _outbound_guard.install(installed_old)
 
 
 class CallBudgetExhausted(RuntimeError):
@@ -248,6 +302,9 @@ def prepare_frozen_plan(
     novel_text: str,
     *,
     plan: dict | None = None,
+    preset_plan_path: str | Path | None = None,
+    expected_plan_sha256: str | None = None,
+    expected_novel_sha256: str | None = None,
     prior_handoff: dict | None = None,
     model: str | None = None,
     cache_path: str | Path | None = None,
@@ -257,8 +314,31 @@ def prepare_frozen_plan(
     replan_feedback: list[dict] | None = None,
     budget: CallBudget | None = None,
 ) -> dict:
-    """Bind a frozen plan (existing or freshly planned) and its deterministic voice index."""
-    if plan is None:
+    """Bind a frozen plan (existing, digest-bound file, or freshly planned) and its deterministic voice index."""
+    actual_novel_sha = _novel_sha256(novel_text)
+    explicit_binding = (
+        preset_plan_path is not None
+        or expected_plan_sha256 is not None
+        or expected_novel_sha256 is not None
+    )
+    if preset_plan_path is not None:
+        if not str(expected_plan_sha256 or "").strip() or not str(expected_novel_sha256 or "").strip():
+            raise ValueError(
+                "Explicit preset_plan_path requires both expected_plan_sha256 and expected_novel_sha256"
+            )
+        p_path = Path(preset_plan_path)
+        if not p_path.is_file():
+            raise ValueError(f"Frozen plan file not found: {p_path}")
+        loaded = json.loads(p_path.read_text(encoding="utf-8"))
+        if not isinstance(loaded, dict) or not loaded:
+            raise ValueError(f"Frozen plan file must contain a non-empty JSON object: {p_path}")
+        if isinstance(loaded.get("plan"), dict) and "shot_beats" not in loaded:
+            frozen_plan = deepcopy(loaded["plan"])
+        elif isinstance(loaded.get("outline"), dict) and "shot_beats" not in loaded:
+            frozen_plan = deepcopy(loaded["outline"])
+        else:
+            frozen_plan = deepcopy(loaded)
+    elif plan is None:
         from step01_script_gen.lightweight_plan import generate_lightweight_outline_result
 
         plan_kind = "replan" if replan_feedback else "lightweight_plan"
@@ -316,10 +396,22 @@ def prepare_frozen_plan(
         frozen_plan = deepcopy(plan)
 
     digest = plan_digest(frozen_plan)
+    if explicit_binding:
+        exp_plan = str(expected_plan_sha256 or "").strip()
+        exp_novel = str(expected_novel_sha256 or "").strip()
+        if exp_plan and digest != exp_plan:
+            raise ValueError(
+                f"Frozen plan digest mismatch: expected_plan_sha256={exp_plan} actual_plan_sha256={digest}"
+            )
+        if exp_novel and actual_novel_sha != exp_novel:
+            raise ValueError(
+                f"Frozen novel digest mismatch: expected_novel_sha256={exp_novel} actual_novel_sha256={actual_novel_sha}"
+            )
     voice_index = authoring_voice_index(frozen_plan)
     bundle = {
         "plan": frozen_plan,
         "plan_sha256": digest,
+        "novel_sha256": actual_novel_sha,
         "voice_index": voice_index,
         "beats": list(frozen_plan.get("shot_beats") or []),
         "required_facts": list(frozen_plan.get("required_facts") or []),
@@ -794,6 +886,9 @@ def run_v2_chapter_pipeline(
     novel_text: str,
     chapter_dir: str | Path,
     plan: dict | None = None,
+    preset_plan_path: str | Path | None = None,
+    expected_plan_sha256: str | None = None,
+    expected_novel_sha256: str | None = None,
     prior_dir: str | Path | None = None,
     prior_ir_path: str | Path | None = None,
     prior_plan_path: str | Path | None = None,
@@ -823,7 +918,91 @@ def run_v2_chapter_pipeline(
     target_dir = Path(chapter_dir)
     target_dir.mkdir(parents=True, exist_ok=True)
     budget = _call_budget if _call_budget is not None else CallBudget(max_total_calls)
+    _we_installed_guard = False
+    _prev_guard = None
+    _active_guard = _outbound_guard.current()
+    if _active_guard is None and _call_budget is None and max_total_calls is not None:
+        _active_guard = _outbound_guard.OutboundGuard(
+            total_logical=int(max_total_calls),
+            total_attempts=int(max_total_calls),
+            log_dir=target_dir / "_outbound_guard",
+        )
+        _prev_guard = _outbound_guard.install(_active_guard)
+        _we_installed_guard = True
 
+    try:
+        return _run_v2_chapter_pipeline_inner(
+            target_dir=target_dir,
+            budget=budget,
+            active_guard=_active_guard,
+            identity=identity,
+            novel_text=novel_text,
+            plan=plan,
+            preset_plan_path=preset_plan_path,
+            expected_plan_sha256=expected_plan_sha256,
+            expected_novel_sha256=expected_novel_sha256,
+            prior_dir=prior_dir,
+            prior_ir_path=prior_ir_path,
+            prior_plan_path=prior_plan_path,
+            allow_time_jump=allow_time_jump,
+            author_fn=author_fn,
+            compile_patch_fn=compile_patch_fn,
+            audit_patch_fn=audit_patch_fn,
+            commit_fn=commit_fn,
+            model=model,
+            audit_model=audit_model,
+            compile_limit=compile_limit,
+            audit_limit=audit_limit,
+            author_retries=author_retries,
+            replan_limit=replan_limit,
+            replan_feedback=replan_feedback,
+            verify_next_handoff=verify_next_handoff,
+            max_total_calls=max_total_calls,
+            max_compile_resume_rounds=max_compile_resume_rounds,
+        )
+    except BaseException as exc:
+        if getattr(exc, "call_counters", None) is None:
+            setattr(exc, "call_counters", budget.snapshot())
+        if getattr(exc, "call_budget_detail", None) is None:
+            setattr(exc, "call_budget_detail", budget.detail_snapshot())
+        if getattr(exc, "outbound_guard", None) is None:
+            setattr(exc, "outbound_guard", _outbound_guard_snapshot(_active_guard))
+        raise
+    finally:
+        if _we_installed_guard:
+            _outbound_guard.install(_prev_guard)
+
+
+def _run_v2_chapter_pipeline_inner(
+    *,
+    target_dir: Path,
+    budget: CallBudget,
+    active_guard,
+    identity: dict,
+    novel_text: str,
+    plan: dict | None = None,
+    preset_plan_path: str | Path | None = None,
+    expected_plan_sha256: str | None = None,
+    expected_novel_sha256: str | None = None,
+    prior_dir: str | Path | None = None,
+    prior_ir_path: str | Path | None = None,
+    prior_plan_path: str | Path | None = None,
+    allow_time_jump: bool = False,
+    author_fn: Callable[..., dict] | None = None,
+    compile_patch_fn: Callable[[dict], dict] | None = None,
+    audit_patch_fn: Callable[[dict], dict] | None = None,
+    commit_fn: Callable[..., tuple] | None = None,
+    model: str | None = None,
+    audit_model: str | None = None,
+    compile_limit: int = 4,
+    audit_limit: int = 2,
+    author_retries: int = 1,
+    replan_limit: int = 0,
+    replan_feedback: list[dict] | None = None,
+    verify_next_handoff: bool = True,
+    max_total_calls: int | None = None,
+    max_compile_resume_rounds: int = 2,
+) -> dict:
     prior_ctx = None
     prior_handoff_revision = ""
     if prior_dir is not None:
@@ -835,6 +1014,9 @@ def run_v2_chapter_pipeline(
     plan_bundle = prepare_frozen_plan(
         novel_text,
         plan=plan,
+        preset_plan_path=preset_plan_path,
+        expected_plan_sha256=expected_plan_sha256,
+        expected_novel_sha256=expected_novel_sha256,
         prior_handoff=prior_ctx["handoff"] if prior_ctx is not None else None,
         model=model,
         replan_feedback=replan_feedback,
@@ -843,7 +1025,7 @@ def run_v2_chapter_pipeline(
     frozen_plan = plan_bundle["plan"]
     exec_problems = list(plan_bundle.get("executability_problems") or [])
     if exec_problems:
-        if plan is None and int(replan_limit) > 0:
+        if plan is None and preset_plan_path is None and int(replan_limit) > 0:
             sub_result = run_v2_chapter_pipeline(
                 identity=identity,
                 novel_text=novel_text,
@@ -1244,6 +1426,7 @@ def run_v2_chapter_pipeline(
         "plan_sha256": plan_bundle["plan_sha256"],
         "ir_sha256": "",
         "call_counters": budget.snapshot(),
+        "outbound_guard": _outbound_guard_snapshot(active_guard),
         "ir_path": "",
         "next_handoff_ready": False,
         "next_handoff_path": "",

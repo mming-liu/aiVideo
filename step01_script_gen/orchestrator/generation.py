@@ -39,9 +39,13 @@ def _warn_silent_video_model() -> None:
 # 1. 从小说提取指定章节
 # ============================================================================
 
-def read_chapter(path: str | None = None, chapter: int = 1) -> str:
+def read_chapter(path: str | None = None, chapter: int = 1, *, analyze_scenes: bool = True) -> str:
     """提取小说指定章节（合并多个小节），返回完整内容."""
-    full_text = _mrt.extract_section(_mrt.resolve_novel_file(path), chapter)
+    resolved = _mrt.resolve_novel_file(path)
+    if analyze_scenes:
+        full_text = _mrt.extract_section(resolved, chapter)
+    else:
+        full_text = _mrt.extract_section(resolved, chapter, analyze_scenes=False)
     _mrt._logger.info(f"[INFO] 选取第 {chapter} 章全文 {len(full_text)} 字符作为素材")
     return full_text
 
