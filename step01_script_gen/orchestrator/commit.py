@@ -27,24 +27,92 @@ from step01_script_gen.orchestrator import generation as _mgn
 # </split:generated>
 
 # ---- 以下顶层语句原样迁自 step01_script_gen/main.py（tools/split_step01_main.py 生成）----
+def _current_script_revision(script: dict | None) -> str:
+    """R9-B2-2: canonical revision helper aligned with compute_script_revision(script)."""
+    if not isinstance(script, dict):
+        return ""
+    explicit = str(script.get("revision") or script.get("script_revision") or "").strip()
+    if explicit:
+        return explicit
+    try:
+        from shared.quality_gate import compute_script_revision
+        return str(compute_script_revision(script) or "").strip()
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def _stamp_current_source_revision(record: dict, current_rev: str) -> dict:
+    """R9-B2-2: stamp current script revision only when record omits source_revision."""
+    if not isinstance(record, dict):
+        return record
+    if str(record.get("source_revision") or "").strip() or not current_rev:
+        return record
+    return {**record, "source_revision": current_rev}
+
+
+def _pre_audit_det_issue_id(rec: dict | None) -> tuple[str, str, str, str, str, str]:
+    """R9-B2-3: full deterministic pre-audit issue identity including frame_id and evidence."""
+    return (
+        str((rec or {}).get("code") or "").strip().upper(),
+        str((rec or {}).get("shot_id") or ""),
+        str((rec or {}).get("frame_id") or ""),
+        str((rec or {}).get("entity_id") or ""),
+        str((rec or {}).get("field_path") or ""),
+        str((rec or {}).get("evidence") or "").strip(),
+    )
+
+
+def _has_director_targets(director_repair, script: dict, records: list) -> bool:
+    if hasattr(director_repair, "source_for"):
+        return bool(director_repair.has_authorized_targets(script, records, require_source_revision=True))
+    return bool(director_repair.has_authorized_targets(script, records))
+
+
 def route_blocking_records(audit_blocking: list, quality_blocking: list, script: dict, director_repair, *, logger=None):
-    """R8-06: unified blocking router shared by commit rounds and offline unit tests."""
+    """R8-06/R9-B2-2: unified blocking router shared by commit rounds and offline unit tests."""
     from step01_script_gen.rule_registry import classify_issue_responsibility
+    _NON_SHOT_LAYERS = {"plan_budget", "entity_roster"}
+    _NON_SHOT_RETURN_PATHS = {"replan_or_voice_budget", "roster_entity_sync"}
+    current_rev = _current_script_revision(script)
     routed_rows = []
     for rows, check_flag in ((audit_blocking or [], True), (quality_blocking or [], False)):
         for b in rows:
-            r = classify_issue_responsibility(b, check_repairable_flag=check_flag)
-            if director_repair is not None and not r["shot_repairable"]:
-                try:
-                    if director_repair.has_authorized_targets(script, [b]):
-                        r = {**r, "shot_repairable": True, "responsibility_layer": "director_repair"}
-                except Exception as _auth_exc:  # noqa: BLE001
-                    if logger is not None:
-                        logger.warn(
-                            "[COMMIT] R8-06 统一授权检查异常（code=%s, shot=%s）: %s"
-                            % (b.get("code"), b.get("shot_id"), _auth_exc)
-                        )
-            routed_rows.append((b, r))
+            stamped = _stamp_current_source_revision(b, current_rev)
+            r = classify_issue_responsibility(stamped, check_repairable_flag=check_flag)
+            if director_repair is not None:
+                bare_code = str(stamped.get("code") or "").strip().upper().removeprefix("MODEL_AUDIT_")
+                if not r["shot_repairable"]:
+                    if (
+                        r.get("responsibility_layer") not in _NON_SHOT_LAYERS
+                        and r.get("return_path") not in _NON_SHOT_RETURN_PATHS
+                    ):
+                        try:
+                            if _has_director_targets(director_repair, script, [stamped]):
+                                r = {**r, "shot_repairable": True, "responsibility_layer": "director_repair"}
+                        except Exception as _auth_exc:  # noqa: BLE001
+                            if logger is not None:
+                                logger.warn(
+                                    "[COMMIT] R8-06 统一授权检查异常（code=%s, shot=%s）: %s"
+                                    % (stamped.get("code"), stamped.get("shot_id"), _auth_exc)
+                                )
+                elif bare_code == "REQUIRED_FACT_CARRIER_MISMATCH":
+                    try:
+                        authorized = _has_director_targets(director_repair, script, [stamped])
+                    except Exception as _auth_exc:  # noqa: BLE001
+                        authorized = False
+                        if logger is not None:
+                            logger.warn(
+                                "[COMMIT] R9-B2-2 F3 授权核验异常（fail-closed 降级 plan_budget，code=%s, shot=%s）: %s"
+                                % (stamped.get("code"), stamped.get("shot_id"), _auth_exc)
+                            )
+                    if not authorized:
+                        r = {
+                            **r,
+                            "shot_repairable": False,
+                            "responsibility_layer": "plan_budget",
+                            "return_path": "replan_or_voice_budget",
+                        }
+            routed_rows.append((stamped, r))
     return routed_rows
 
 
@@ -1536,14 +1604,24 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     "先于完整语义终审尝试定向 IR 预修补"
                     % (len(_q_blocking), len(_pre_repairable))
                 )
+                _pre_rev = _current_script_revision(script)
+                _stamped_q_blocking = [
+                    _stamp_current_source_revision(b, _pre_rev) for b in _q_blocking
+                ]
+                _pre_kwargs = {"round_no": 0}
+                if hasattr(director_repair, "source_for"):
+                    _pre_kwargs["require_source_revision"] = True
                 _pre_repaired = director_repair.repair_audit_candidate(
-                    script, _q_blocking, round_no=0,
+                    script, _stamped_q_blocking, **_pre_kwargs,
                 )
                 if _pre_repaired is not None:
                     _prev_linked_len = len(_linked_spatial_changes)
                     try:
                         director_repair.verify_candidate(_pre_repaired)
                         _pre_cand = _finalize(_pre_repaired)
+                        _pre_ct_why = _contract_reject_reason(_pre_cand)
+                        if _pre_ct_why:
+                            raise ValueError(f"pre_audit_contract_rejected: {_pre_ct_why}")
                         _pre_quality, _pre_q_blocking, _pre_focus, _pre_identity = _prepare_audit_context(
                             _pre_cand, novel_text, plan, audit_model, run_id,
                             delta_scope=_delta_scope,
@@ -1559,15 +1637,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                             % _pre_ver_err
                         )
                     else:
-                        def _det_issue_id(_rec):
-                            return (
-                                str((_rec or {}).get("code") or "").strip().upper(),
-                                str((_rec or {}).get("shot_id") or ""),
-                                str((_rec or {}).get("entity_id") or ""),
-                                str((_rec or {}).get("field_path") or ""),
-                            )
-                        _before_q_ids = {_det_issue_id(b) for b in _q_blocking}
-                        _after_q_ids = {_det_issue_id(b) for b in _pre_q_blocking}
+                        _before_q_ids = {_pre_audit_det_issue_id(b) for b in _q_blocking}
+                        _after_q_ids = {_pre_audit_det_issue_id(b) for b in _pre_q_blocking}
                         _new_q_ids = _after_q_ids - _before_q_ids
                         if len(_pre_q_blocking) < len(_q_blocking) and not _new_q_ids:
                             _before_q_count = len(_q_blocking)
@@ -2041,13 +2112,20 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 _repair_audit_issues = _repair_audit_issues + _g1_inject
         with _mrt._timing_span("repair_sec", phase="repair"):
             if director_repair is not None:
+                _cur_rev = _current_script_revision(script)
                 _director_blocking = [
-                    dict(rec, code=rec["original_code"], message=rec["original_message"])
-                    if rec.get("code") == _G1_UNCLOSED_CODE and rec.get("original_code") else rec
+                    _stamp_current_source_revision(
+                        dict(rec, code=rec["original_code"], message=rec["original_message"])
+                        if rec.get("code") == _G1_UNCLOSED_CODE and rec.get("original_code") else rec,
+                        _cur_rev,
+                    )
                     for rec in blocking
                 ]
+                _dir_kwargs = {"round_no": _attempt + 1}
+                if hasattr(director_repair, "source_for"):
+                    _dir_kwargs["require_source_revision"] = True
                 repaired = director_repair.repair_audit_candidate(
-                    script, _director_blocking, round_no=_attempt + 1)
+                    script, _director_blocking, **_dir_kwargs)
                 if repaired is None:
                     repaired = script
                     _repair_diag.append({"kind": "patch_unusable",

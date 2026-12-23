@@ -94,8 +94,33 @@ _SUBJECT_LAYOUT_V2_CODES = frozenset({
 _VERIFIED_EMPTY_TARGET_V2_CODES = _PROP_CONTINUITY_V2_CODES | _SUBJECT_LAYOUT_V2_CODES
 
 
-def _verified_v2_targets(source, projected, issue):
-    """V2-R3/R8-06: strictly synthesize one target only for allowlisted V2 codes with verified leaf, entity kind, frame & revision."""
+def _projection_revision(projected) -> tuple[str, bool]:
+    """Return (revision, is_explicit) using explicit revision or compute_script_revision(projected)."""
+    if not isinstance(projected, dict):
+        return "", False
+    explicit = str(projected.get("revision") or projected.get("script_revision") or "").strip()
+    if explicit:
+        return explicit, True
+    try:
+        from shared.quality_gate import compute_script_revision
+        return str(compute_script_revision(projected) or "").strip(), False
+    except Exception:  # noqa: BLE001
+        return "", False
+
+
+def _revision_rejected(issue: dict, proj_rev: str, *, strict_missing: bool) -> bool:
+    if not proj_rev:
+        return False
+    if issue.get("original_code"):
+        return False
+    src_rev = str(issue.get("source_revision") or "").strip()
+    if src_rev:
+        return src_rev != proj_rev
+    return strict_missing
+
+
+def _verified_v2_targets(source, projected, issue, *, require_source_revision: bool = False):
+    """V2-R3/R8-06/R9-B2-2: strictly synthesize one target only for allowlisted V2 codes with verified leaf, entity kind, frame & revision."""
     if not isinstance(issue, dict):
         return []
     code = str(issue.get("code") or "").strip().upper()
@@ -104,18 +129,16 @@ def _verified_v2_targets(source, projected, issue):
     return_path = str(issue.get("return_path") or "").strip().lower()
     if return_path and return_path not in {"director_repair", "v2_state_repair"}:
         return []
-    src_rev = str(issue.get("source_revision") or "").strip()
-    proj_rev = str(projected.get("revision") or projected.get("script_revision") or "").strip()
-    if proj_rev and src_rev != proj_rev:
+    proj_rev, explicit_rev = _projection_revision(projected)
+    if _revision_rejected(issue, proj_rev, strict_missing=(require_source_revision or explicit_rev)):
         return []
-    if "evidence" in issue:
-        evidence = issue.get("evidence")
-        has_evidence = (
-            (isinstance(evidence, str) and bool(evidence.strip()))
-            or (isinstance(evidence, (list, dict)) and bool(evidence))
-        )
-        if not has_evidence:
-            return []
+    evidence = issue.get("evidence")
+    has_evidence = (
+        (isinstance(evidence, str) and bool(evidence.strip()))
+        or (isinstance(evidence, (list, dict)) and bool(evidence))
+    )
+    if not has_evidence:
+        return []
     shot_id = _shot_id(issue.get("shot_id"))
     if not 0 < shot_id <= min(len(source["shots"]), len(projected["shots"])):
         return []
@@ -257,19 +280,28 @@ def _compact_frame_evidence(projected_shot, scoped_tokens):
     return out
 
 
-def _allowed(source, projected, blockers, frozen_projection):
+def _allowed(source, projected, blockers, frozen_projection, *, require_source_revision: bool = False):
     """Map named, existing derived leaves to a limited set of authoritative fields."""
     allowed = set()
     insert = set()
     scopes = []
     event_scopes = EventScopes()
     handoffs = {}
+    proj_rev, explicit_rev = _projection_revision(projected)
+    strict_missing = require_source_revision or explicit_rev
     for issue in blockers:
         if not isinstance(issue, dict):
             continue
+        return_path = str(issue.get("return_path") or "").strip().lower()
+        if return_path in {"replan_or_voice_budget", "roster_entity_sync", "hard_block"}:
+            continue
+        if _revision_rejected(issue, proj_rev, strict_missing=strict_missing):
+            continue
         raw_targets = issue.get("repair_targets") or []
         if not raw_targets:
-            raw_targets = _verified_v2_targets(source, projected, issue)
+            raw_targets = _verified_v2_targets(
+                source, projected, issue, require_source_revision=require_source_revision,
+            )
             if not raw_targets:
                 continue
         elif issue.get("repairable") is False:
@@ -528,8 +560,8 @@ class DirectorRepair:
         scale_report = check_commit_asset_scale(candidate, raise_on_hard=True)
         self.last_asset_scale_advisories = list(scale_report.get("advisories") or [])
 
-    def has_authorized_targets(self, candidate, blocking) -> bool:
-        """R8-06: unified authorization check shared by commit routing and DirectorRepair."""
+    def has_authorized_targets(self, candidate, blocking, *, require_source_revision: bool = False) -> bool:
+        """R8-06/R9-B2-2: unified authorization check shared by commit routing and DirectorRepair."""
         try:
             original = self.source_for(candidate)
         except Exception:
@@ -541,10 +573,11 @@ class DirectorRepair:
 
         allowed, insert, scopes, _event_scopes, _handoffs = _allowed(
             original, candidate, blocking or [], frozen_projection,
+            require_source_revision=require_source_revision,
         )
         return bool(scopes and (allowed or insert))
 
-    def repair_audit_candidate(self, candidate, blocking, *, round_no):
+    def repair_audit_candidate(self, candidate, blocking, *, round_no, require_source_revision: bool = False):
         self.last_rejection = ""
         original = self.source_for(candidate)
         if self.audit_calls >= self.audit_limit:
@@ -558,6 +591,7 @@ class DirectorRepair:
 
         allowed, insert, scopes, event_scopes, handoffs = _allowed(
             original, candidate, blocking, frozen_projection,
+            require_source_revision=require_source_revision,
         )
         if not allowed:
             self.last_rejection = "no_executable_audit_targets"

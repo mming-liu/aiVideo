@@ -109,6 +109,7 @@ def test_v2_r3_empty_repair_targets_grants_verified_prop_scope_and_rejects_unall
                 "frame_id": "lf",
                 "entity_id": "灰色托盘",
                 "field_path": "frame_prop_states.lf[1].state",
+                "evidence": "shot 1 lf 灰色托盘状态与前厅柜台连续性不符",
                 "repair_targets": [],
                 "repairable": False,
             }
@@ -205,6 +206,7 @@ def test_v2_r4_compact_frame_evidence_and_causal_issue_ordering():
                 "frame_id": "lf",
                 "entity_id": "灰色托盘",
                 "field_path": "frame_prop_states.lf[1].state",
+                "evidence": "shot 1 lf 灰色托盘状态连续性不符",
                 "repair_targets": [],
                 "repairable": False,
             },

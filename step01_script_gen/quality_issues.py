@@ -350,6 +350,7 @@ class Issue:
     repairable: bool = False
     closure_condition: str | dict = ""
     repair_group: dict = field(default_factory=dict)
+    source_revision: str = ""
 
     def to_dict(self) -> dict:
         return {
@@ -366,6 +367,7 @@ class Issue:
             "repairable": self.repairable,
             **({"closure_condition": self.closure_condition} if self.closure_condition else {}),
             **({"repair_group": self.repair_group} if self.repair_group else {}),
+            **({"source_revision": self.source_revision} if self.source_revision else {}),
         }
 
 

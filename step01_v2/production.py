@@ -629,7 +629,10 @@ def _align_speech_window_durations(
                 changed = True
             prev_end = end_ms
 
-        needs_duration_extend = valid and prev_end > dur and (prev_end - dur) <= max_extend_ms
+        over_ms = prev_end - dur
+        if over_ms > max_extend_ms:
+            valid = False
+        needs_duration_extend = valid and over_ms > 0
         if valid and (changed or needs_duration_extend):
             if changed:
                 shot["speech"] = new_windows

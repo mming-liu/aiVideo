@@ -118,6 +118,9 @@ def _frame_state_before(current, shot_idx):
 
 
 def _extract_entity_id(exc) -> str:
+    structured = getattr(exc, "entity_id", None)
+    if isinstance(structured, str) and structured.strip():
+        return structured.strip()
     msg = str(exc)
     m = _ENTITY_FROM_MSG_RE.search(msg)
     return m.group(1) if m else ""
@@ -286,6 +289,9 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
                     f"Single-shot repair cannot modify immutable field '{field}'",
                 ) from exc
 
+    orig_entries = _ordered_frame_entries(original_shot)
+    auth = _single_shot_authorization(original_shot, shot_idx, exc, orig_entries=orig_entries)
+
     # Speech is locked by default (including speaker_visibility, mouth_visibility, sync_requirement).
     # Only SPEAKER_VISIBILITY_CONFLICT may update speaker_visibility on the exact offending entry,
     # and never to 'unknown' (which would evade sync enforcement).
@@ -300,8 +306,7 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
                 exc.path,
                 "Single-shot repair cannot add, remove, or reshape speech entries",
             ) from exc
-        m_sp = _SPEECH_PATH_RE.match(exc.path or "")
-        allowed_sp_idx = int(m_sp.group(1)) if (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and m_sp) else None
+        allowed_sp_idx = auth["allowed_speech_index"]
         for idx, (orig_item, cand_item) in enumerate(zip(orig_speech, cand_speech)):
             if not isinstance(orig_item, dict) or not isinstance(cand_item, dict):
                 raise SpatialIrError(
@@ -345,12 +350,9 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
         raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Single-shot repair must preserve frames object") from exc
     if set(cand_frames.keys()) != set(orig_frames.keys()):
         raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Single-shot repair cannot add or remove frame groups") from exc
-    orig_entries = _ordered_frame_entries(original_shot)
     cand_entries = _ordered_frame_entries(candidate)
     if [k for k, _ in orig_entries] != [k for k, _ in cand_entries]:
         raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Single-shot repair cannot add, remove, or reorder sample frames") from exc
-
-    auth = _single_shot_authorization(original_shot, shot_idx, exc, orig_entries=orig_entries)
     target_frame_key = auth["target_frame_key"]
     allowed_framing_keys = auth["allowed_framing_keys"]
     frame_order = {k: i for i, (k, _) in enumerate(orig_entries)}
@@ -404,15 +406,20 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
                 ) from exc
             if not isinstance(cfr.get("events"), list):
                 raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Frame events must remain a list") from exc
-            if entity_id:
-                orig_others = _events_for_other_entities(ofr.get("events") or [], entity_id)
-                cand_others = _events_for_other_entities(cfr.get("events") or [], entity_id)
-                if cand_others != orig_others:
-                    raise SpatialIrError(
-                        "LOCAL_REPAIR_REJECTED",
-                        exc.path,
-                        f"Single-shot repair cannot modify events for unrelated entities (authorized: '{entity_id}')",
-                    ) from exc
+            if not entity_id:
+                raise SpatialIrError(
+                    "LOCAL_REPAIR_REJECTED",
+                    exc.path,
+                    f"Single-shot repair cannot modify frames.{fkey}.events without a uniquely authorized entity_id",
+                ) from exc
+            orig_others = _events_for_other_entities(ofr.get("events") or [], entity_id)
+            cand_others = _events_for_other_entities(cfr.get("events") or [], entity_id)
+            if cand_others != orig_others:
+                raise SpatialIrError(
+                    "LOCAL_REPAIR_REJECTED",
+                    exc.path,
+                    f"Single-shot repair cannot modify events for unrelated entities (authorized: '{entity_id}')",
+                ) from exc
 
     return deepcopy(candidate)
 

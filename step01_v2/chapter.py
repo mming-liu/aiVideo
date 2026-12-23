@@ -110,7 +110,7 @@ def _speaker_visible(shot, token, actor_id, path):
                     f"Window contradicts the known framing of the speaker "
                     f"(actor '{actor_id}' framing view is '{view}' while speech claims '{claimed}')"
                 )
-            raise SpatialIrError("SPEAKER_VISIBILITY_CONFLICT", path + ".speaker_visibility", detail)
+            raise SpatialIrError("SPEAKER_VISIBILITY_CONFLICT", path + ".speaker_visibility", detail, entity_id=actor_id)
 
 
 def _speech_projection(raw, shot, actors, voices, beat_count, path):

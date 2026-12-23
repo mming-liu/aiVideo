@@ -22,16 +22,19 @@ PRESENT = "present"
 class SpatialIrError(ValueError):
     """One primary diagnostic; never return a partial legacy candidate."""
 
-    def __init__(self, code: str, path: str, message: str, *, evidence=None):
+    def __init__(self, code: str, path: str, message: str, *, evidence=None, entity_id: str | None = None):
         self.code = code
         self.path = path
         self.evidence = evidence
+        self.entity_id = entity_id
         super().__init__(message)
 
     def as_dict(self) -> dict:
         row = {"code": self.code, "path": self.path, "message": str(self)}
         if self.evidence is not None:
             row["evidence"] = self.evidence
+        if self.entity_id:
+            row["entity_id"] = self.entity_id
         return row
 
 
@@ -235,7 +238,7 @@ def _framing(raw, regions: dict, path, *, actor_names=None) -> Framing:
                    tuple(sorted(universe - listed - excluded)), extra, visible)
 
 
-def _prop(raw, actors, regions, path, *, allow_unlocated=False) -> Prop:
+def _prop(raw, actors, regions, path, *, allow_unlocated=False, entity_id: str | None = None) -> Prop:
     if isinstance(raw, dict) and raw.get("state") in UNLOCATED:
         if not allow_unlocated:
             raise SpatialIrError(
@@ -244,6 +247,7 @@ def _prop(raw, actors, regions, path, *, allow_unlocated=False) -> Prop:
                 "An unlocated prop must be declared in a director/2 timeline initial state; "
                 "set_prop events only support state='held' (with actor_id) or "
                 "state='placed' (with location:{space_id,region_id})",
+                entity_id=entity_id,
             )
         return Prop(_object(raw, path, required=("state",))["state"])
     if isinstance(raw, dict) and raw.get("state") == "held":
@@ -326,7 +330,7 @@ def _apply_events(events, actors, props, vehicles, origins, names, spaces, regio
         elif kind == "prop":
             data = _object(raw, where, required=(*fields, "to", id_field))
             entity = _ref(data[id_field], props, f"{where}.{id_field}")
-            target = _prop(data["to"], actors, regions, where + ".to")
+            target = _prop(data["to"], actors, regions, where + ".to", entity_id=entity)
         elif frame_owned and kind == "vehicle":
             data = _object(raw, where, required=(*fields, id_field, "to"), optional=("from",))
             entity = _phase2_vehicle(data[id_field], spaces, f"{where}.{id_field}")
@@ -369,7 +373,7 @@ def _initial_state(raw, names, labels, spaces, regions, path, *, allow_unlocated
     items = _object(initial["props"], f"{path}.props", required=labels)
     actors = {n: None if allow_unlocated and v == {"state": "absent"}
               else _location(v, regions, f"{path}.actors.{n}") for n, v in places.items()}
-    props = {n: _prop(v, actors, regions, f"{path}.props.{n}", allow_unlocated=allow_unlocated)
+    props = {n: _prop(v, actors, regions, f"{path}.props.{n}", allow_unlocated=allow_unlocated, entity_id=n)
              for n, v in items.items()}
     vehicles_path = path + ".vehicle_locations"
     vehicles = _object(initial.get("vehicle_locations", {}), vehicles_path, optional=spaces)
@@ -458,6 +462,7 @@ def _validate_frame_intent(raw, names, labels, snapshot: Frame, path: str) -> No
                 f"{path}.visible_actors",
                 f"Actor '{aid}' declared visible in frame intent is currently absent; "
                 f"place in initial.actors or emit an enter event",
+                entity_id=aid,
             )
         view = snapshot.view_of_actor(aid)
         if view != "on_screen":
@@ -471,6 +476,7 @@ def _validate_frame_intent(raw, names, labels, snapshot: Frame, path: str) -> No
                 f"and framing.visible_actor_ids=[\"{aid}\"], or frame '{loc.space_id}' directly, "
                 f"or emit a move event into '{snapshot.framing.space_id}', "
                 f"or move '{aid}' to mentioned_only_actors if off-screen",
+                entity_id=aid,
             )
 
     for pid in active_props:
@@ -481,6 +487,7 @@ def _validate_frame_intent(raw, names, labels, snapshot: Frame, path: str) -> No
                 f"{path}.active_props",
                 f"Prop '{pid}' declared active in frame intent has unlocated state '{prop.state}'; "
                 f"emit a set_prop event or declare its initial state",
+                entity_id=pid,
             )
 
     # R8-08: lightweight post-frame result-state assertions against compiled ledger snapshot.
@@ -678,7 +685,7 @@ def _replay(source, *, chapter=False) -> Replay:
                             f"Explicit visibility needs a present actor at a covered region "
                             f"(actor '{visible}' is at '{loc.space_id}/{loc.region_id}'; {hint})"
                         )
-                    raise SpatialIrError("VISIBLE_ACTOR_WITHOUT_COVERAGE", where + ".framing.visible_actor_ids", detail)
+                    raise SpatialIrError("VISIBLE_ACTOR_WITHOUT_COVERAGE", where + ".framing.visible_actor_ids", detail, entity_id=visible)
             if frame_owned and "intent" in frame:
                 _validate_frame_intent(frame["intent"], names, labels, snapshot, where + ".intent")
             frames.append(snapshot)

@@ -1032,7 +1032,7 @@ def classify_issue_responsibility(issue: dict, *, check_repairable_flag: bool = 
             "return_path": "hard_block",
         }
     code = str(issue.get("code") or "").strip()
-    bare_code = code.removeprefix("model_audit_").upper()
+    bare_code = code.upper().removeprefix("MODEL_AUDIT_")
     field_path = str(issue.get("field_path") or "").strip()
     targets = issue.get("repair_targets")
     has_visual_targets = (
@@ -1040,6 +1040,7 @@ def classify_issue_responsibility(issue: dict, *, check_repairable_flag: bool = 
         and len(targets) > 0
         and all(
             isinstance(t, dict)
+            and bool(str(t.get("field_path") or "").strip())
             and str(t.get("field_path") or "").strip() not in ("narration_segment", "subtitle", "duration_sec")
             for t in targets
         )
@@ -1062,9 +1063,10 @@ def classify_issue_responsibility(issue: dict, *, check_repairable_flag: bool = 
                 "shot_repairable": False,
                 "return_path": "replan_or_voice_budget",
             }
-    if code == "required_fact_carrier_mismatch" and (
+    if bare_code == "REQUIRED_FACT_CARRIER_MISMATCH" and (
         field_path in ("narration_segment", "subtitle", "duration_sec")
         or issue.get("repairable") is False
+        or not has_visual_targets
     ):
         return {
             "responsibility_layer": "plan_budget",
