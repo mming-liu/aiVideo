@@ -407,6 +407,12 @@ def prepare_frozen_plan(
             raise ValueError(
                 f"Frozen novel digest mismatch: expected_novel_sha256={exp_novel} actual_novel_sha256={actual_novel_sha}"
             )
+    if preset_plan_path is not None:
+        from step01_script_gen.orchestrator.outline_structure import plan_acceptance_problems
+
+        acc_problems = plan_acceptance_problems(frozen_plan, novel_text)
+        if acc_problems:
+            raise ValueError(f"Frozen plan failed acceptance gate: {acc_problems}")
     voice_index = authoring_voice_index(frozen_plan)
     bundle = {
         "plan": frozen_plan,
@@ -1378,6 +1384,7 @@ def _run_v2_chapter_pipeline_inner(
         and replan_reqs
         and int(replan_limit) > 0
         and plan is None
+        and preset_plan_path is None
     ):
         # V2-R5: planning-layer responsibility backflow with fresh plan_sha256 & voice index.
         replan_rounds = 1
@@ -1410,7 +1417,11 @@ def _run_v2_chapter_pipeline_inner(
         sub_result["replan_rounds"] = int(sub_result.get("replan_rounds", 0)) + replan_rounds
         return sub_result
 
-    frozen_replan_required = bool(summary.get("status") != "COMMITTED" and replan_reqs and plan is not None)
+    frozen_replan_required = bool(
+        summary.get("status") != "COMMITTED"
+        and replan_reqs
+        and (plan is not None or preset_plan_path is not None)
+    )
     if frozen_replan_required:
         print(
             f"[STEP01-V2] frozen_plan mode: planning-layer replan required ({len(replan_reqs)} items); "

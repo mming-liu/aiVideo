@@ -361,28 +361,65 @@ def main() -> int:
             _mrt._console(f"  [BLOCK] {_handoff_exc}")
             raise
 
-        # 读取章节
-        novel_text = _mgn.read_chapter(None, chapter=_mrt.NOVEL_CHAPTER)
-        # v6.115（审核）：缓存指纹此前只取章节**前 1000 字**——后文改动不会改变
-        # 指纹，于是「原文变了但缓存命中」→ 用旧稿当新稿用。指纹必须覆盖全部输入。
-        novel_source_text = novel_text
+        # 读取章节（V2 运行前安装 OutboundGuard 并默认跳过 scene_analysis 模型调用）
+        _is_v2_run = (
+            _step01_engine == "v2"
+            and not getattr(_mrt, "AUDIT_ONLY", False)
+            and str(os.getenv("STEP01_AUDIT_ONLY", "0")).strip() != "1"
+        )
+        _v2_guard_prev = None
+        _v2_guard_installed = False
+        if _is_v2_run:
+            _v2_max_calls = (
+                int(os.getenv("STEP01_V2_MAX_TOTAL_CALLS"))
+                if os.getenv("STEP01_V2_MAX_TOTAL_CALLS", "").strip().isdigit()
+                else None
+            )
+            if _v2_max_calls is not None:
+                from shared import outbound_guard as _og_main
+                if _og_main.current() is None:
+                    _v2_guard = _og_main.OutboundGuard(
+                        total_logical=_v2_max_calls,
+                        total_attempts=_v2_max_calls,
+                        log_dir=_mrt.CHAPTER_DIR / "_outbound_guard",
+                    )
+                    _v2_guard_prev = _og_main.install(_v2_guard)
+                    _v2_guard_installed = True
+        try:
+            if _is_v2_run:
+                _v2_analyze_scenes = (
+                    str(os.getenv("STEP01_V2_ANALYZE_SCENES", "0")).strip().lower()
+                    in ("1", "true", "yes", "on")
+                )
+                novel_text = _mgn.read_chapter(
+                    None, chapter=_mrt.NOVEL_CHAPTER, analyze_scenes=_v2_analyze_scenes,
+                )
+            else:
+                novel_text = _mgn.read_chapter(None, chapter=_mrt.NOVEL_CHAPTER)
+            # v6.115（审核）：缓存指纹此前只取章节**前 1000 字**——后文改动不会改变
+            # 指纹，于是「原文变了但缓存命中」→ 用旧稿当新稿用。指纹必须覆盖全部输入。
+            novel_source_text = novel_text
 
-        # Stage 2：识别当前是否处于子集模式（--episode k / ep_0k 目录），
-        # 并尝试加载分集切分好的 episode_subplan.json（零额外大纲 LLM）。
-        from step01_script_gen.chapter_handoff import episode_index_of as _episode_index_of
-        from step01_script_gen.episode_split import load_episode_subplan as _load_episode_subplan
-        _ep_idx_now = _episode_index_of(_mrt.CHAPTER_DIR)
-        if _ep_idx_now is None and str(os.getenv("STEP01_EPISODE") or "").strip():
-            try:
-                _ep_idx_now = int(str(os.getenv("STEP01_EPISODE") or "").strip())
-            except ValueError:
-                _ep_idx_now = None
-        _preset_outline, _preset_subplan_digest = _load_episode_subplan(
-            _mrt.CHAPTER_DIR, novel_text) if _ep_idx_now is not None else (None, "")
+            # Stage 2：识别当前是否处于子集模式（--episode k / ep_0k 目录），
+            # 并尝试加载分集切分好的 episode_subplan.json（零额外大纲 LLM）。
+            from step01_script_gen.chapter_handoff import episode_index_of as _episode_index_of
+            from step01_script_gen.episode_split import load_episode_subplan as _load_episode_subplan
+            _ep_idx_now = _episode_index_of(_mrt.CHAPTER_DIR)
+            if _ep_idx_now is None and str(os.getenv("STEP01_EPISODE") or "").strip():
+                try:
+                    _ep_idx_now = int(str(os.getenv("STEP01_EPISODE") or "").strip())
+                except ValueError:
+                    _ep_idx_now = None
+            _preset_outline, _preset_subplan_digest = _load_episode_subplan(
+                _mrt.CHAPTER_DIR, novel_text) if _ep_idx_now is not None else (None, "")
 
-        # Step01 V2 正式接入（默认 v2；通过 --step01-engine v1 或 STEP01_ENGINE=v1 随时回退 V1）
-        if _step01_engine == "v2" and not getattr(_mrt, "AUDIT_ONLY", False) and str(os.getenv("STEP01_AUDIT_ONLY", "0")).strip() != "1":
-            return _run_step01_v2_main(novel_text=novel_text, preset_outline=_preset_outline)
+            # Step01 V2 正式接入（默认 v2；通过 --step01-engine v1 或 STEP01_ENGINE=v1 随时回退 V1）
+            if _is_v2_run:
+                return _run_step01_v2_main(novel_text=novel_text, preset_outline=_preset_outline)
+        finally:
+            if _v2_guard_installed:
+                from shared import outbound_guard as _og_main
+                _og_main.install(_v2_guard_prev)
 
         # 加载角色库（v6.1 新增）
         _baseline_character_bank = _mrt.CharacterBank()
