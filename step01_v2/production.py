@@ -489,8 +489,10 @@ def _align_speech_window_durations(
                 changed = True
             prev_end = end_ms
 
-        if valid and changed:
-            shot["speech"] = new_windows
+        needs_duration_extend = valid and prev_end > dur and (prev_end - dur) <= max_extend_ms
+        if valid and (changed or needs_duration_extend):
+            if changed:
+                shot["speech"] = new_windows
             if prev_end > dur:
                 shot["duration_ms"] = prev_end
                 segments[-1]["end_ms"] = prev_end
@@ -863,6 +865,11 @@ def run_v2_chapter_pipeline(
     ):
         # V2-R5: planning-layer responsibility backflow with fresh plan_sha256 & voice index.
         replan_rounds = 1
+        remaining_calls = (
+            None
+            if max_total_calls is None
+            else max(0, int(max_total_calls) - call_counters["total_model_calls"])
+        )
         sub_result = run_v2_chapter_pipeline(
             identity=identity,
             novel_text=novel_text,
@@ -884,7 +891,15 @@ def run_v2_chapter_pipeline(
             replan_limit=max(0, int(replan_limit) - 1),
             replan_feedback=replan_reqs,
             verify_next_handoff=verify_next_handoff,
+            max_total_calls=remaining_calls,
+            max_compile_resume_rounds=max_compile_resume_rounds,
         )
+        sub_counters = sub_result.get("call_counters") or {}
+        sub_result["call_counters"] = {
+            "author_attempts": call_counters["author_attempts"] + int(sub_counters.get("author_attempts", 0)),
+            "compile_patch_calls": call_counters["compile_patch_calls"] + int(sub_counters.get("compile_patch_calls", 0)),
+            "total_model_calls": call_counters["total_model_calls"] + int(sub_counters.get("total_model_calls", 0)),
+        }
         sub_result["replan_rounds"] = int(sub_result.get("replan_rounds", 0)) + replan_rounds
         return sub_result
 

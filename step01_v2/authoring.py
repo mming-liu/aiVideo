@@ -35,7 +35,7 @@ samples 每项 {segment_index,position,framing,visual_note,events}。segment_ind
 不手算毫秒；如确有精确时标，仅可用严格小于段长的正整数 offset_ms 代替 position，不能同时给两个键或放在段界。
 framing 为 {space_id,coverage,included_regions?,regions_complete?,additional_views?,visible_actor_ids?}。full 覆盖该空间全部区域；
 partial 要列同一空间可见区并设 regions_complete:true；不知道覆盖时用 unknown，不把未知写成出画。
-跨空间同框（例如机位取外景 bay，但人物在载具 boat/bow 上需要出镜或说话）时，必须在 framing 中显式补充 additional_views:[{"space_id":"boat","coverage":"full"}] 与 visible_actor_ids:["人物ID"]（或直接把 framing.space_id 设为该载具/空间），否则该人物视角为 unknown，会触发 INTENT_ACTOR_NOT_ON_SCREEN 或 SPEAKER_VISIBILITY_CONFLICT。additional_views 每项字段为 {space_id, coverage, included_regions?, regions_complete?}：全覆盖写 {"space_id":"空间ID","coverage":"full"}，局部覆盖写 {"space_id":"空间ID","coverage":"partial","included_regions":["区域ID"],"regions_complete":true}。
+跨空间同框（例如机位取外景 bay，但人物在载具 boat/bow 上需要出镜或说话）时，必须在 framing 中显式补充 additional_views:[{"space_id":"boat","coverage":"full"}] 与 visible_actor_ids:["人物ID"]（或直接把 framing.space_id 设为该载具/空间），否则该人物视角为 unknown，会触发 INTENT_ACTOR_NOT_ON_SCREEN 或 SPEAKER_VISIBILITY_CONFLICT。additional_views 每项字段为 {space_id, coverage, included_regions?, regions_complete?}：全覆盖写 {"space_id":"空间ID","coverage":"full"}，局部覆盖写 {"space_id":"空间ID","coverage":"partial","included_regions":["区域ID"],"regions_complete":true}。visible_actor_ids 仅列出当帧已在场且位于 framing 或 additional_views 覆盖区域内的角色。
 另一空间未列为覆盖不等于人物离场；重要主体、道具、动作须用可见构图或声音承载。
 事件放在观察到动作结果的帧内，不写 at：
 - {op:"enter",actor_id,to:位置,basis} 从不在场进入；初态未到场的角色写 {state:"absent"}。若某角色在另一空间开场时本就在场、切镜后直接出镜说话（无入场动作），应直接在 initial.actors（或对应回忆的 initial.actors）登记其所在空间与区域，不要写成 absent，否则 on_screen 发言会触发 SPEAKER_VISIBILITY_CONFLICT。{op:"move",actor_id,to:位置,basis} 只用于在场角色的真实换位。
@@ -82,7 +82,7 @@ framing 从该镜真实空间选择，结构与现有帧相同。若没有证据
 
 SHOT_COMPILE_REPAIR_PROMPT = """你只修复导演 IR 中单个镜头的编译错误，不重写整章。
 仅输出 {"shot_index":整数,"shot":{修复后的完整单镜对象}}；若无法修复输出 {"abstain":true}。
-按 error 中的诊断修正该镜的 framing（含 additional_views / included_regions / visible_actor_ids）、events、intent 或 speech.speaker_visibility。
+按 error 中的诊断修正该镜的 framing（含 additional_views / included_regions / visible_actor_ids）、events 或 speech.speaker_visibility。
 当输入提供 authorized_fields 与 authorized_frame_keys 时，仅调整其中列出的字段与帧，其他字段与帧原样保留。
 additional_views 每项字段为 {space_id, coverage, included_regions?, regions_complete?}：全覆盖写 {"space_id":"空间ID","coverage":"full"}，局部覆盖写 {"space_id":"空间ID","coverage":"partial","included_regions":["区域ID"],"regions_complete":true}。
 events 每项必须是含必填键 "op" 与 "basis" 的 JSON 对象，合法格式仅限：
@@ -224,22 +224,35 @@ def _allowed_framing_keys(original_shot, shot_idx, exc, orig_entries=None):
     return target_frame_key, allowed_framing_keys
 
 
-def _authorized_edit_fields(exc, allowed_framing_keys) -> list[str]:
-    """Return the exact list of shot fields authorized for single-shot repair on this error."""
-    fields: list[str] = []
+def _single_shot_authorization(original_shot, shot_idx, exc, orig_entries=None) -> dict:
+    """Single source of truth for single-shot repair authorization (shared by packet builder and guard)."""
+    target_frame_key, allowed_framing_keys = _allowed_framing_keys(
+        original_shot, shot_idx, exc, orig_entries=orig_entries
+    )
+    m_sp = _SPEECH_PATH_RE.match(exc.path or "")
+    allowed_speech_index = int(m_sp.group(1)) if (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and m_sp) else None
     is_state_code = exc.code in {"INTENT_ACTOR_ABSENT", "INTENT_PROP_UNLOCATED", "INVALID_PROP_STATE"}
     is_framing_code = (
         exc.code in {"VISIBLE_ACTOR_WITHOUT_COVERAGE", "INTENT_ACTOR_NOT_ON_SCREEN"}
         or (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and bool(allowed_framing_keys))
     )
     allow_event_on_visible = exc.code == "VISIBLE_ACTOR_WITHOUT_COVERAGE" and "currently absent" in str(exc)
+    fields: list[str] = []
     if is_framing_code:
         fields.append("framing")
     if is_state_code or allow_event_on_visible:
         fields.append("events")
-    if exc.code == "SPEAKER_VISIBILITY_CONFLICT":
+    if allowed_speech_index is not None:
         fields.append("speech.speaker_visibility")
-    return fields
+    return {
+        "target_frame_key": target_frame_key,
+        "allowed_framing_keys": allowed_framing_keys,
+        "allowed_speech_index": allowed_speech_index,
+        "is_state_code": is_state_code,
+        "is_framing_code": is_framing_code,
+        "allow_event_on_visible": allow_event_on_visible,
+        "authorized_fields": fields,
+    }
 
 
 def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
@@ -337,18 +350,15 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
     if [k for k, _ in orig_entries] != [k for k, _ in cand_entries]:
         raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Single-shot repair cannot add, remove, or reorder sample frames") from exc
 
-    target_frame_key, allowed_framing_keys = _allowed_framing_keys(
-        original_shot, shot_idx, exc, orig_entries=orig_entries
-    )
+    auth = _single_shot_authorization(original_shot, shot_idx, exc, orig_entries=orig_entries)
+    target_frame_key = auth["target_frame_key"]
+    allowed_framing_keys = auth["allowed_framing_keys"]
     frame_order = {k: i for i, (k, _) in enumerate(orig_entries)}
     target_order = frame_order.get(target_frame_key) if target_frame_key is not None else None
     entity_id = _extract_entity_id(exc)
-    is_state_code = exc.code in {"INTENT_ACTOR_ABSENT", "INTENT_PROP_UNLOCATED", "INVALID_PROP_STATE"}
-    is_framing_code = (
-        exc.code in {"VISIBLE_ACTOR_WITHOUT_COVERAGE", "INTENT_ACTOR_NOT_ON_SCREEN"}
-        or (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and bool(allowed_framing_keys))
-    )
-    allow_event_on_visible = exc.code == "VISIBLE_ACTOR_WITHOUT_COVERAGE" and "currently absent" in str(exc)
+    is_state_code = auth["is_state_code"]
+    is_framing_code = auth["is_framing_code"]
+    allow_event_on_visible = auth["allow_event_on_visible"]
 
     for (fkey, ofr), (_, cfr) in zip(orig_entries, cand_entries):
         if set(cfr.keys()) != set(ofr.keys()):
@@ -602,8 +612,9 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                     shot_idx = int(m.group(1))
                     if 0 <= shot_idx < len(current.get("shots", ())):
                         orig_shot = current["shots"][shot_idx]
-                        _, allowed_keys = _allowed_framing_keys(orig_shot, shot_idx, exc)
-                        allowed_fields = _authorized_edit_fields(exc, allowed_keys)
+                        auth = _single_shot_authorization(orig_shot, shot_idx, exc)
+                        allowed_keys = auth["allowed_framing_keys"]
+                        allowed_fields = auth["authorized_fields"]
                         packet = {
                             "repair_kind": "single_shot_compile_repair",
                             "error": exc.as_dict(),

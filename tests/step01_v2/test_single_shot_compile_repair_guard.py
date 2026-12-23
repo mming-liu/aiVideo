@@ -494,3 +494,123 @@ def test_production_unwraps_local_repair_rejected_cause_into_author_retry_feedba
     assert seen_feedback[0] == ""
     assert "VISIBLE_ACTOR_WITHOUT_COVERAGE" in seen_feedback[1]
     assert "LOCAL_REPAIR_REJECTED" not in seen_feedback[1]
+
+
+def test_align_speech_window_durations_extends_minor_author_overshoot_without_delta_change():
+    from step01_v2.production import _align_speech_window_durations
+
+    ir, plan = _fresh_director2()
+    shot0 = ir["shots"][0]
+    dur = shot0["duration_ms"]
+    # Speech window already has plenty of room (delta <= 0) so `changed` is False,
+    # but end_ms overshoots shot duration by 400ms (within max_extend_ms).
+    shot0["speech"][0]["start_ms"] = 1000
+    shot0["speech"][0]["end_ms"] = dur + 400
+    adjusted = _align_speech_window_durations(ir, plan)
+    assert adjusted["shots"][0]["duration_ms"] == dur + 400
+    assert adjusted["shots"][0]["segments"][-1]["end_ms"] == dur + 400
+
+
+def test_single_shot_authorization_speech_visibility_requires_speech_path():
+    from step01_v2.authoring import _single_shot_authorization
+
+    ir, _plan = _fresh_director2()
+    shot0 = ir["shots"][0]
+    exc_speech = SpatialIrError("SPEAKER_VISIBILITY_CONFLICT", "shots[0].speech[0].speaker_visibility", "conflict")
+    auth_speech = _single_shot_authorization(shot0, 0, exc_speech)
+    assert "speech.speaker_visibility" in auth_speech["authorized_fields"]
+    assert auth_speech["allowed_speech_index"] == 0
+
+    exc_frame = SpatialIrError("SPEAKER_VISIBILITY_CONFLICT", "shots[0].frames.first.framing", "conflict")
+    auth_frame = _single_shot_authorization(shot0, 0, exc_frame)
+    assert "speech.speaker_visibility" not in auth_frame["authorized_fields"]
+    assert auth_frame["allowed_speech_index"] is None
+    assert auth_frame["authorized_fields"] == ["framing"]
+
+
+def test_replan_forwards_remaining_max_total_calls_budget(tmp_path: Path, monkeypatch):
+    import step01_v2.production as prod
+
+    ir, plan = _fresh_director2()
+    monkeypatch.setattr(
+        prod,
+        "prepare_frozen_plan",
+        lambda *_args, **_kwargs: {
+            "plan": deepcopy(plan),
+            "plan_sha256": ir["plan_sha256"],
+            "beats": [],
+            "required_facts": [],
+            "voice_index": [],
+        },
+    )
+    author_calls = 0
+
+    def stub_author(**_kwargs):
+        nonlocal author_calls
+        author_calls += 1
+        return deepcopy(ir)
+
+    def stub_commit_needs_replan(candidate, *_args, **_kwargs):
+        return candidate, {
+            "status": "BLOCK",
+            "revision": "rev-block",
+            "replan_requests": [
+                {
+                    "code": "SPEECH_WINDOW_MISSING",
+                    "path": "speech.voices[D1]",
+                    "reason": "missing",
+                    "return_path": "plan_repair",
+                }
+            ],
+        }
+
+    with pytest.raises(RuntimeError, match="total model call budget exceeded"):
+        run_v2_chapter_pipeline(
+            identity=ir["identity"],
+            novel_text="测试原文",
+            chapter_dir=tmp_path,
+            plan=None,
+            author_fn=stub_author,
+            compile_patch_fn=lambda pkt: {"abstain": True},
+            commit_fn=stub_commit_needs_replan,
+            compile_limit=4,
+            author_retries=0,
+            replan_limit=1,
+            max_total_calls=1,
+            verify_next_handoff=False,
+        )
+    assert author_calls == 1
+
+    # When budget allows a second call, replan succeeds and accumulates parent + child call_counters.
+    author_calls = 0
+    commit_calls = 0
+
+    def stub_commit_replan_then_commit(candidate, *_args, **_kwargs):
+        nonlocal commit_calls
+        commit_calls += 1
+        if commit_calls == 1:
+            return stub_commit_needs_replan(candidate)
+        return candidate, {"status": "COMMITTED", "revision": "rev-after-replan"}
+
+    res = run_v2_chapter_pipeline(
+        identity=ir["identity"],
+        novel_text="测试原文",
+        chapter_dir=tmp_path / "ok",
+        plan=None,
+        author_fn=stub_author,
+        compile_patch_fn=lambda pkt: {"abstain": True},
+        commit_fn=stub_commit_replan_then_commit,
+        compile_limit=4,
+        author_retries=0,
+        replan_limit=1,
+        max_total_calls=2,
+        verify_next_handoff=False,
+    )
+    assert res["status"] == "COMMITTED"
+    assert res["replan_rounds"] == 1
+    assert author_calls == 2
+    assert res["call_counters"] == {
+        "author_attempts": 2,
+        "compile_patch_calls": 0,
+        "total_model_calls": 2,
+    }
