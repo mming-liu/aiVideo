@@ -228,9 +228,9 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
 # ---------------------------------------------------------------------------
 # 回答 → 视图 → 计划（编号与关系全由代码派生）
 # ---------------------------------------------------------------------------
-def _rec(code, path, reason) -> dict:
+def _rec(code, path, reason, *, detail=None) -> dict:
     return {"code": code, "kind": "plan", "index": None, "path": path,
-            "reason": reason, "detail": reason,
+            "reason": reason, "detail": (dict(detail) if isinstance(detail, dict) else reason),
             "basis": "轻量规划：回答须能确定性地编译成计划（编号与关系由代码派生）"}
 
 
@@ -389,13 +389,43 @@ def answer_problems(
             ))
             continue
         _car = _s(_f.get("carrier"))
+        _event_has_voice = any(_bp != "none" for _bp in _beats_per_event[_e - 1])
+        _carrier_valid = _car in ("visual", "voice") and not (
+            _car == "voice" and _beats_per_event[_e - 1][_b - 1] == "none"
+        )
+        _evid_txt_pre = _s(_f.get("evidence"))
+        _claim_txt_pre = _s(_f.get("claim"))
         if _car not in ("visual", "voice"):
-            _p.append(_rec("lightweight_fact_carrier_invalid", _fp + ".carrier",
-                           "carrier 只能是 visual/voice"))
+            _p.append(_rec(
+                "lightweight_fact_carrier_invalid",
+                _fp + ".carrier",
+                "carrier 只能是 visual/voice",
+                detail={
+                    "fact_index": _fi,
+                    "event_index": _e,
+                    "carrier_valid": False,
+                    "missing_quotes": [],
+                    "candidate_beat_refs": [],
+                    "unmatched_quotes": [],
+                    "event_has_voice": _event_has_voice,
+                },
+            ))
         elif _car == "voice" and _beats_per_event[_e - 1][_b - 1] == "none":
-            _p.append(_rec("lightweight_fact_carrier_invalid", _fp + ".carrier",
-                           "事实 %d 声明由声音承载，但事件 %d 第 %d 条节拍没有声音"
-                           % (_fi, _e, _b)))
+            _p.append(_rec(
+                "lightweight_fact_carrier_invalid",
+                _fp + ".carrier",
+                "事实 %d 声明由声音承载，但事件 %d 第 %d 条节拍没有声音"
+                % (_fi, _e, _b),
+                detail={
+                    "fact_index": _fi,
+                    "event_index": _e,
+                    "carrier_valid": False,
+                    "missing_quotes": [],
+                    "candidate_beat_refs": [],
+                    "unmatched_quotes": [],
+                    "event_has_voice": _event_has_voice,
+                },
+            ))
         # S13：可选的多承载（有序）；第一项必须与 event/beat 相同（身份不漂移）。
         _cars = _f.get("carriers")
         if _cars is not None:
@@ -424,7 +454,12 @@ def answer_problems(
                     _p.append(_rec("lightweight_fact_carriers_invalid",
                                    _fp + ".carriers[%d]" % (_ci - 1),
                                    "承载项节拍没有声音"))
-        if _car == "voice" and _beats_per_event[_e - 1][_b - 1] != "none":
+        # R9.2-P0-4: Do NOT mask missing quotes/voice coverage when carrier is missing/invalid.
+        _should_check_voice_coverage = (
+            (_car == "voice" and _beats_per_event[_e - 1][_b - 1] != "none")
+            or (not _carrier_valid and bool(_extract_evidence_quotes(_evid_txt_pre)))
+        )
+        if _should_check_voice_coverage:
             import re
             from step01_script_gen.plan_feasibility import (
                 CARRIER_RUN,
@@ -448,53 +483,111 @@ def answer_problems(
                 if _beats_per_event[_pe - 1][_pb - 1] != "none"
             ]
             _combined_voice = " ".join(vt for vt in _vtexts if vt)
-            _claim_txt = _s(_f.get("claim"))
-            _evid_txt = _s(_f.get("evidence"))
+            _claim_txt = _claim_txt_pre
+            _evid_txt = _evid_txt_pre
             if _combined_voice and not (
                     shares_terms(_claim_txt, _combined_voice, 2)
                     or shares_terms(_evid_txt, _combined_voice, 2)):
+                _all_q = _extract_evidence_quotes(_evid_txt)
+                _cand_refs: list[dict] = []
+                _unmatched: list[str] = []
+                for q in _all_q:
+                    qc = re.sub(r"[\W_]+", "", q)
+                    sibs = [
+                        _bi2 for _bi2, _b2 in enumerate(_events[_e - 1].get("beats") or [], 1)
+                        if _bi2 != _b and isinstance(_b2, dict) and _s(_b2.get("voice_text"))
+                        and (
+                            shares_run(q, _s(_b2.get("voice_text")), CARRIER_RUN)
+                            if len(qc) >= CARRIER_RUN
+                            else _short_quote_covered(q, [_s(_b2.get("voice_text"))], _claim_txt)
+                        )
+                    ]
+                    if sibs:
+                        for sb in sibs:
+                            ref = {"event": _e, "beat": sb}
+                            if ref not in _cand_refs:
+                                _cand_refs.append(ref)
+                    else:
+                        if q not in _unmatched:
+                            _unmatched.append(q)
+                _missing_q_dedup = list(dict.fromkeys(_all_q))
+                _q_suffix = (
+                    "（缺失引文：%s）" % "、".join(f"「{q[:30]}」" for q in _missing_q_dedup)
+                    if _missing_q_dedup else ""
+                )
                 _p.append(_rec(
                     "lightweight_fact_voice_uncovered",
                     _fp + ".carrier",
                     "事实 %d 声明由声音承载，但绑定节拍的 voice_text 未覆盖其 claim 或 evidence 核心词；"
-                    "若原文包含前置提醒/提问+回应，须将前提句一并写入节拍台词并通过 carriers 绑定" % _fi,
+                    "若原文包含前置提醒/提问+回应，须将前提句一并写入节拍台词并通过 carriers 绑定%s"
+                    % (_fi, _q_suffix),
+                    detail={
+                        "fact_index": _fi,
+                        "event_index": _e,
+                        "carrier_valid": _carrier_valid,
+                        "missing_quotes": _missing_q_dedup,
+                        "candidate_beat_refs": _cand_refs,
+                        "unmatched_quotes": _unmatched,
+                        "event_has_voice": _event_has_voice,
+                    },
                 ))
-            elif _combined_voice and _evid_txt:
+            elif (_combined_voice or not _carrier_valid) and _evid_txt:
                 _quotes = _extract_evidence_quotes(_evid_txt)
                 if len(_quotes) >= 2:
                     _claim_clean = re.sub(r"[\W_]+", "", _claim_txt)
-                    _missing_quotes = []
+                    _missing_quotes: list[str] = []
                     for q in _quotes:
                         qc = re.sub(r"[\W_]+", "", q)
                         if len(qc) >= CARRIER_RUN:
                             if not shares_run(q, _combined_voice, CARRIER_RUN):
-                                _missing_quotes.append(q)
+                                if q not in _missing_quotes:
+                                    _missing_quotes.append(q)
                         elif _short_quote_required(q, _claim_txt, _claim_clean):
                             if not _short_quote_covered(q, _vtexts, _claim_txt):
-                                _missing_quotes.append(q)
+                                if q not in _missing_quotes:
+                                    _missing_quotes.append(q)
                     if _missing_quotes:
-                        _miss_q = _missing_quotes[0]
-                        _miss_qc = re.sub(r"[\W_]+", "", _miss_q)
-                        _sibling_beats = [
-                            _bi2 for _bi2, _b2 in enumerate(
-                                _events[_e - 1].get("beats") or [], 1)
-                            if _bi2 != _b and isinstance(_b2, dict)
-                            and _s(_b2.get("voice_text"))
-                            and (
-                                shares_run(_miss_q, _s(_b2.get("voice_text")), CARRIER_RUN)
-                                if len(_miss_qc) >= CARRIER_RUN
-                                else _short_quote_covered(_miss_q, [_s(_b2.get("voice_text"))], _claim_txt)
-                            )
-                        ]
-                        if _sibling_beats:
+                        _cand_refs = []
+                        _cand_beat_nums: list[int] = []
+                        _unmatched = []
+                        for _mq in _missing_quotes:
+                            _mq_clean = re.sub(r"[\W_]+", "", _mq)
+                            _sibs = [
+                                _bi2 for _bi2, _b2 in enumerate(
+                                    _events[_e - 1].get("beats") or [], 1)
+                                if _bi2 != _b and isinstance(_b2, dict)
+                                and _s(_b2.get("voice_text"))
+                                and (
+                                    shares_run(_mq, _s(_b2.get("voice_text")), CARRIER_RUN)
+                                    if len(_mq_clean) >= CARRIER_RUN
+                                    else _short_quote_covered(_mq, [_s(_b2.get("voice_text"))], _claim_txt)
+                                )
+                            ]
+                            if _sibs:
+                                for _sb in _sibs:
+                                    _ref = {"event": _e, "beat": _sb}
+                                    if _ref not in _cand_refs:
+                                        _cand_refs.append(_ref)
+                                    if _sb not in _cand_beat_nums:
+                                        _cand_beat_nums.append(_sb)
+                            else:
+                                _unmatched.append(_mq)
+                        _quoted_list = "、".join(f"「{mq[:30]}」" for mq in _missing_quotes)
+                        if _cand_beat_nums and not _unmatched:
                             _carriers_hint = (
-                                "；同事件 %d 第 %s 条节拍的有声台词已含该引文，请用 `carriers` "
+                                "；同事件 %d 第 %s 条节拍的有声台词已含上述引文，请用 `carriers` "
                                 "列出全部承载节拍（第一项与顶层 event/beat 一致）："
                                 '[{"event": %d, "beat": %d}%s]'
-                                % (_e, "、".join(str(x) for x in _sibling_beats),
+                                % (_e, "、".join(str(x) for x in _cand_beat_nums),
                                    _e, _b,
                                    "".join(', {"event": %d, "beat": %d}' % (_e, _b2)
-                                           for _b2 in _sibling_beats)))
+                                           for _b2 in _cand_beat_nums)))
+                        elif _cand_beat_nums and _unmatched:
+                            _carriers_hint = (
+                                "；同事件 %d 第 %s 条节拍含部分引文，但仍缺 %s，"
+                                "请补写缺失引文并通过 `carriers` 列出全部承载节拍"
+                                % (_e, "、".join(str(x) for x in _cand_beat_nums),
+                                   "、".join(f"「{uq[:30]}」" for uq in _unmatched)))
                         else:
                             _carriers_hint = (
                                 "；请将缺失的前置提醒/提问句一并写入节拍 voice_text 并通过 "
@@ -502,8 +595,17 @@ def answer_problems(
                         _p.append(_rec(
                             "lightweight_fact_voice_uncovered",
                             _fp + ".carrier",
-                            "事实 %d 的原文证据包含多句独立引文，但绑定声音遗漏「%s」%s"
-                            % (_fi, _miss_q[:30], _carriers_hint),
+                            "事实 %d 的原文证据包含多句独立引文，但绑定声音遗漏 %s%s"
+                            % (_fi, _quoted_list, _carriers_hint),
+                            detail={
+                                "fact_index": _fi,
+                                "event_index": _e,
+                                "carrier_valid": _carrier_valid,
+                                "missing_quotes": list(_missing_quotes),
+                                "candidate_beat_refs": _cand_refs,
+                                "unmatched_quotes": _unmatched,
+                                "event_has_voice": _event_has_voice,
+                            },
                         ))
                 elif len(_quotes) == 1:
                     _q0 = _quotes[0].strip()
@@ -521,6 +623,15 @@ def answer_problems(
                             "事实 %d 的主张包含结果或答复，但绑定声音仅含问句「%s」，缺少对应答复；"
                             "请将原文答复一并写入节拍 voice_text 并通过 `carriers` 列出全部承载节拍"
                             % (_fi, _q0[:30]),
+                            detail={
+                                "fact_index": _fi,
+                                "event_index": _e,
+                                "carrier_valid": _carrier_valid,
+                                "missing_quotes": [_q0],
+                                "candidate_beat_refs": [],
+                                "unmatched_quotes": [_q0],
+                                "event_has_voice": _event_has_voice,
+                            },
                         ))
     if known_characters:
         _allowed = {str(n).strip() for n in known_characters if str(n).strip()}
@@ -1472,7 +1583,8 @@ def _decide_retry_action(
         return ACTION_VOICE_REPAIR
     if (not carrier_repair_used and isinstance(carrier_diag, dict)
             and carrier_diag.get("eligible")
-            and carrier_diag.get("kind") in ("binding_error", "content_missing")):
+            and carrier_diag.get("route", carrier_diag.get("kind")) not in ("unrepresentable", "structurally_unrepresentable")
+            and carrier_diag.get("kind") in ("binding_error", "content_missing", "mixed")):
         # 前置预算与可表示性守卫：底稿已超声音预算或存在单镜不可表示声音时，
         # 不对 content_missing 追加新台词，直接回退整稿重生成。
         _voice_infeasible = bool(

@@ -154,18 +154,29 @@ def classify_carrier_problems(answer: dict | None, problems: list | None) -> dic
     seen_idx: set[int] = set()
     target_events: set[int] = set()
     has_content_missing = False
+    has_bind_only = False
+    all_missing_quotes: list[str] = []
+    all_candidate_refs: list[dict] = []
+    all_unmatched_quotes: list[str] = []
 
     for p in probs:
         code = str(p.get("code") or "")
         reason = _s(p.get("reason"))
+        meta = p.get("detail") if isinstance(p.get("detail"), dict) else None
         idx0 = _extract_fact_index(p.get("path") or p.get("ref"))
+        if idx0 is None and meta is not None and isinstance(meta.get("fact_index"), int):
+            idx0 = meta["fact_index"] - 1
         if idx0 is None or not (0 <= idx0 < len(facts)) or not isinstance(facts[idx0], dict):
             return {
                 "eligible": False,
                 "kind": "structurally_unrepresentable",
+                "route": "unrepresentable",
                 "targets": [],
                 "target_events": [],
                 "non_carrier_codes": [],
+                "missing_quotes": [],
+                "candidate_beat_refs": [],
+                "unmatched_quotes": [],
             }
         fact = facts[idx0]
         ev = fact.get("event")
@@ -200,28 +211,81 @@ def classify_carrier_problems(answer: dict | None, problems: list | None) -> dic
                     return {
                         "eligible": False,
                         "kind": "structurally_unrepresentable",
+                        "route": "unrepresentable",
                         "targets": [],
                         "target_events": [],
                         "non_carrier_codes": [],
+                        "missing_quotes": [],
+                        "candidate_beat_refs": [],
+                        "unmatched_quotes": [],
                     }
             else:
                 return {
                     "eligible": False,
                     "kind": "structurally_unrepresentable",
+                    "route": "unrepresentable",
                     "targets": [],
                     "target_events": [],
                     "non_carrier_codes": [],
+                    "missing_quotes": [],
+                    "candidate_beat_refs": [],
+                    "unmatched_quotes": [],
                 }
         else:
             target_events.add(ev)
 
-        # 同事件已有承载引文提示或纯 carriers/target 格式绑定错误 => binding_error；
-        # 否则需要补写节拍声音内容 => content_missing。
-        if code == "lightweight_fact_voice_uncovered" and "已含该引文" not in reason:
-            item_kind = "content_missing"
-            has_content_missing = True
+        # R9.2-P0-5: prefer structured `detail` dict over legacy string matching.
+        item_missing: list[str] = []
+        item_cands: list[dict] = []
+        item_unmatched: list[str] = []
+        if meta is not None:
+            item_missing = [str(q) for q in (meta.get("missing_quotes") or []) if q]
+            item_cands = [dict(r) for r in (meta.get("candidate_beat_refs") or []) if isinstance(r, dict)]
+            item_unmatched = [str(q) for q in (meta.get("unmatched_quotes") or []) if q]
+            if meta.get("event_has_voice") is False:
+                return {
+                    "eligible": False,
+                    "kind": "structurally_unrepresentable",
+                    "route": "unrepresentable",
+                    "targets": [],
+                    "target_events": sorted(target_events),
+                    "non_carrier_codes": [],
+                    "missing_quotes": item_missing,
+                    "candidate_beat_refs": item_cands,
+                    "unmatched_quotes": item_unmatched,
+                }
+            if item_unmatched:
+                item_kind = "content_missing"
+                has_content_missing = True
+                if item_cands:
+                    has_bind_only = True
+            elif item_cands or code in ("lightweight_fact_carrier_invalid", "lightweight_fact_carriers_invalid", "lightweight_fact_target_invalid"):
+                item_kind = "binding_error"
+                has_bind_only = True
+            else:
+                item_kind = "content_missing" if code == "lightweight_fact_voice_uncovered" else "binding_error"
+                if item_kind == "content_missing":
+                    has_content_missing = True
+                else:
+                    has_bind_only = True
+            for q in item_missing:
+                if q not in all_missing_quotes:
+                    all_missing_quotes.append(q)
+            for ref in item_cands:
+                if ref not in all_candidate_refs:
+                    all_candidate_refs.append(ref)
+            for q in item_unmatched:
+                if q not in all_unmatched_quotes:
+                    all_unmatched_quotes.append(q)
         else:
-            item_kind = "binding_error"
+            # Backward-compatibility fallback for legacy inputs without structured `detail`.
+            if code == "lightweight_fact_voice_uncovered" and "已含该引文" not in reason:
+                item_kind = "content_missing"
+                has_content_missing = True
+            else:
+                item_kind = "binding_error"
+                has_bind_only = True
+
         if idx0 not in seen_idx:
             seen_idx.add(idx0)
             targets.append({
@@ -232,15 +296,30 @@ def classify_carrier_problems(answer: dict | None, problems: list | None) -> dic
                 "kind": item_kind,
                 "code": code,
                 "reason": reason,
+                "missing_quotes": item_missing,
+                "candidate_beat_refs": item_cands,
+                "unmatched_quotes": item_unmatched,
             })
 
-    overall_kind = "content_missing" if has_content_missing else "binding_error"
+    if has_content_missing and has_bind_only:
+        overall_route = "mixed"
+        overall_kind = "mixed"
+    elif has_content_missing:
+        overall_route = "content_missing"
+        overall_kind = "content_missing"
+    else:
+        overall_route = "bind_only"
+        overall_kind = "binding_error"
     return {
         "eligible": bool(targets),
         "kind": overall_kind,
+        "route": overall_route,
         "targets": targets,
         "target_events": sorted(target_events),
         "non_carrier_codes": [],
+        "missing_quotes": all_missing_quotes,
+        "candidate_beat_refs": all_candidate_refs,
+        "unmatched_quotes": all_unmatched_quotes,
     }
 
 
@@ -271,9 +350,19 @@ def build_carrier_repair_prompt(
         else "本轮为局部声音载体补全（content_missing）：仅在目标事件既有节拍中补全缺失的原文前提/回应句，"
         "并同步在 `fact_edits` 中列出完整 `carriers`（首项须与顶层 `event`/`beat` 一致）。"
     )
+    extra_lines = []
+    if diag.get("missing_quotes"):
+        extra_lines.append(
+            "- 全部缺失引文：" + json.dumps(diag["missing_quotes"], ensure_ascii=False)
+        )
+    if diag.get("candidate_beat_refs"):
+        extra_lines.append(
+            "- 同事件候选承载节拍：" + json.dumps(diag["candidate_beat_refs"], ensure_ascii=False)
+        )
+    extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
     return (
         "# 规划事实载体局部修订（严禁整稿重写）\n"
-        f"- {mode_note}\n"
+        f"- {mode_note}{extra_block}\n"
         "- **硬约束**：\n"
         "  1. 只允许修改下方列出的问题 `fact_index` 及其所在事件的节拍声音；严禁触碰其他事实或事件。\n"
         "  2. 严禁修改任何事实的 `claim` 或 `evidence` 原文。\n"
