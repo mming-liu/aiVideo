@@ -22,7 +22,7 @@ AUDIT_REPAIR_PROMPT = """
 仅输出 {"operations":[{"path":"白名单中的 exact_path","value":替换值}]}；若无证据或可执行范围，输出 {"abstain":true}。
 只修改 allowed_updates 明列的路径。仅对 allow_samples_insert 明列的路径可改用 {"path":"...frames.samples","insert":整数下标,"value":新的一帧}。
 events 的 value 必须是 JSON 数组，framing 的 value 必须是 JSON 对象；不能给它们加一层引号。不写完整剧本或派生字段。不得修改角色、资产、声音、节拍、时长、事件顺序之外的事实。人物移动的画面与真实位置一致；说话者若确在画外，画面不出现其名字，台词保留。
-真正离开本段叙事空间且不再在场的人用 exit；只是出画或遮挡不能 exit，重新到场用 enter。
+真正离开本段叙事空间且不再在场的人用 exit；只是出画或遮挡不能 exit，重新到场用 enter。发角色事件严格遵循 event_scopes 中该实体允许的 allowed_ops（absent 角色用 enter，present 角色用 move 或 exit）。
 随车移动用 move_vehicle 更新车的外部位置，人在车内保持原座位，不把驾驶人 move 到道路。每一帧中同一实体只能有一个终态。需要中间状态时使用真实可见的段内采样，保留所有必要的交接，不挪用台词时间。
 事件对象必须严格遵循以下精确字段契约（键名为 `op`，不得使用平铺的 `space_id`/`region_id` 或 `type`）：
 - enter / move：{"op":"enter"|"move","actor_id":<角色ID>,"to":{"space_id":<空间ID>,"region_id":<区域ID>},"basis":<依据>}
@@ -349,6 +349,28 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
     scopes = []
     event_scopes = EventScopes()
     handoffs = {}
+
+    @cache
+    def _entry_state_for_shot(shot_idx: int) -> dict | None:
+        from .compiler import replay_entry_state
+        return replay_entry_state(source, shot_idx, chapter=True)
+
+    def _actor_ops_for_shot(ent, shot_idx: int) -> set[str] | None:
+        """R9.5: narrow actor event ops using compiler-replayed entry state (absent->enter, present->move/exit)."""
+        if not (isinstance(ent, tuple) and len(ent) == 2 and ent[0] == "actor"):
+            return None
+        state = _entry_state_for_shot(shot_idx)
+        if not isinstance(state, dict):
+            return None
+        actors = state.get("actors")
+        if not isinstance(actors, dict) or ent[1] not in actors:
+            return None
+        actor_state = actors[ent[1]]
+        if isinstance(actor_state, dict) and actor_state.get("state") == "absent":
+            return {"enter"}
+        if isinstance(actor_state, dict) and actor_state.get("space_id"):
+            return {"move", "exit"}
+        return None
     proj_rev, explicit_rev = _projection_revision(projected)
     strict_missing = require_source_revision or explicit_rev
     from step01_script_gen.rule_registry import classify_issue_responsibility
@@ -431,7 +453,7 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                     if frame not in frames:
                         sample_path = (*prefix, "frames", "samples")
                         insert.add(sample_path)
-                        event_scopes.grant(sample_path, entity)
+                        event_scopes.grant(sample_path, entity, ops=_actor_ops_for_shot(entity, shot_id - 1))
             elif root == "director_required_handoffs":
                 # The issue entity is the goal ID, not an actor/prop ID.
                 entity = None
@@ -476,7 +498,7 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                     if frame not in frames and entity is not None:
                         sample_path = (*prefix, "frames", "samples")
                         insert.add(sample_path)
-                        event_scopes.grant(sample_path, entity)
+                        event_scopes.grant(sample_path, entity, ops=_actor_ops_for_shot(entity, shot_id - 1))
             elif root == "keyframes" and len(key) >= 2 and isinstance(key[1], int) and f"kf{key[1]}" in frames:
                 touches.add((*prefix, "frames", *frames[f"kf{key[1]}"], "visual_note"))
             if touches:
@@ -491,7 +513,7 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                 allowed.update(touches)
                 for path in touches:
                     if path[-1] == "events":
-                        event_scopes.grant(path, entity)
+                        event_scopes.grant(path, entity, ops=_actor_ops_for_shot(entity, shot_id - 1))
         if mapped_issue:
             scopes.append(deepcopy(issue))
     return allowed, insert, scopes, event_scopes, handoffs
