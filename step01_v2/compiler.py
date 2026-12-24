@@ -745,6 +745,43 @@ def validate_flashback_spans(source: dict) -> list[dict]:
             })
         span = fb.get("span") if isinstance(fb.get("span"), dict) else None
         if not span:
+            # R9.6-2: deterministic heuristic-free check when span metadata is omitted —
+            # flag if the shot right after a flashback block switches back to present while
+            # framing a space visited exclusively inside the flashback block (distinct from
+            # the present space immediately before the flashback).
+            if actual_blocks:
+                b_start, b_end = actual_blocks[0]
+                if b_end + 1 < len(shots):
+                    before_space = (
+                        ((shots[b_start - 1].get("frames") or {}).get("last") or {}).get("framing", {}).get("space_id")
+                        if b_start > 0 and isinstance(shots[b_start - 1], dict)
+                        else None
+                    )
+                    fb_spaces = {
+                        ((sh.get("frames") or {}).get(fk) or {}).get("framing", {}).get("space_id")
+                        for sh in shots[b_start: b_end + 1]
+                        if isinstance(sh, dict)
+                        for fk in ("first", "last")
+                    }
+                    fb_spaces.discard(None)
+                    fb_only_spaces = fb_spaces - ({before_space} if before_space else set())
+                    after_shot = shots[b_end + 1] if isinstance(shots[b_end + 1], dict) else {}
+                    after_lane = str(after_shot.get("timeline") or PRESENT)
+                    after_space = (
+                        ((after_shot.get("frames") or {}).get("first") or {}).get("framing", {}).get("space_id")
+                    )
+                    if after_lane == PRESENT and after_space and after_space in fb_only_spaces:
+                        issues.append({
+                            "code": "FLASHBACK_PREMATURE_RETURN",
+                            "timeline_id": fid,
+                            "actual_range": [b_start, b_end],
+                            "shot_index": b_end + 1,
+                            "space_id": after_space,
+                            "message": (
+                                f"Flashback '{fid}' returned to '{PRESENT}' at shots[{b_end + 1}] "
+                                f"while still framing flashback space '{after_space}'"
+                            ),
+                        })
             continue
         d_start = span.get("start_shot_index")
         d_end = span.get("end_shot_index")

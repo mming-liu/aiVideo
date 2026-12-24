@@ -19,7 +19,7 @@ from .repair_event_scope import EventScopes, target_entity
 AUDIT_REPAIR_PROMPT = """
 只修改 event_scopes 在该路径授权的实体与事件类型。其他事件不得增删、改写或重排。
 你修复已经通过编译、但被终审阻断的 Authoring IR。修复真实矛盾而非把句子删掉；保留原文因果、时间线和全部台词。
-仅输出 {"operations":[{"path":"白名单中的 exact_path","value":替换值}]}；若无证据或可执行范围，输出 {"abstain":true}。
+仅输出 {"operations":[{"path":"白名单中的 exact_path","value":替换值}]}；若无证据或可执行范围，输出 {"abstain":true}。每条输出的 operation 必须对应真实变更后的目标值，优先选择最直接的最小路径（画幅覆盖不足优先调整 framing，画外提及优先改写对应 visual_note/prompt/segments）。
 只修改 allowed_updates 明列的路径。仅对 allow_samples_insert 明列的路径可改用 {"path":"...frames.samples","insert":整数下标,"value":新的一帧}。
 events 的 value 必须是 JSON 数组，framing 的 value 必须是 JSON 对象；不能给它们加一层引号。不写完整剧本或派生字段。不得修改角色、资产、声音、节拍、时长、事件顺序之外的事实。人物移动的画面与真实位置一致；说话者若确在画外，画面不出现其名字，台词保留。
 真正离开本段叙事空间且不再在场的人用 exit；只是出画或遮挡不能 exit，重新到场用 enter。
@@ -1209,7 +1209,27 @@ class DirectorRepair:
             return registered
         except (SpatialIrError, ValueError, TypeError, IndexError, KeyError) as exc:
             self.last_rejection = str(exc)
-            rejection = {"round": round_no, "packet_sha256": packet_sha, "reason": self.last_rejection}
+            ops_returned = (
+                len(response.get("operations") or [])
+                if isinstance(response, dict) and isinstance(response.get("operations"), list)
+                else 0
+            )
+            noop_ops = ops_returned if ("No IR changes" in self.last_rejection and ops_returned > 0) else 0
+            self.last_batch_effect = {
+                "operations_returned": ops_returned,
+                "operations_effective": 0,
+                "noop_operations": noop_ops,
+                "changed_shots": [],
+                "semantic_regressions": [],
+            }
+            rejection = {
+                "round": round_no,
+                "packet_sha256": packet_sha,
+                "reason": self.last_rejection,
+                "operations_returned": ops_returned,
+                "operations_effective": 0,
+                "noop_operations": noop_ops,
+            }
             if isinstance(exc, SpatialIrError):
                 rejection["diagnostic"] = exc.as_dict()
             self.audit_telemetry.append({"kind": "rejected_patch", **deepcopy(rejection)})
@@ -1454,16 +1474,22 @@ class DirectorRepair:
                     })
 
         accounting = classify_audit_repair_accounting(outcomes)
-        # R9.5-E: attach real effect metrics from executed batches.
+        # R9.5-E / R9.6-1: attach real effect metrics across accepted and rejected batches.
         accounting["operations_returned"] = int(sum(
             int(ev.get("operations_returned") or 0)
             for ev in self.audit_telemetry
-            if ev.get("kind") == "accepted_patch" and ev.get("round") == round_no
+            if ev.get("kind") in ("accepted_patch", "rejected_patch", "semantic_regression_rejected")
+            and ev.get("round") == round_no
         ))
         accounting["operations_effective"] = int(sum(
             int(ev.get("operations_effective") or 0)
             for ev in self.audit_telemetry
             if ev.get("kind") == "accepted_patch" and ev.get("round") == round_no
+        ))
+        accounting["noop_operations"] = int(sum(
+            int(ev.get("noop_operations") or 0)
+            for ev in self.audit_telemetry
+            if ev.get("kind") == "rejected_patch" and ev.get("round") == round_no
         ))
         accounting["groups_touched"] = int(sum(1 for o in outcomes if o.get("touched") is True))
         accounting["issues_verified_resolved"] = int(accounting.get("verified_resolved") or 0)

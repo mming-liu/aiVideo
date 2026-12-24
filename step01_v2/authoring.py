@@ -29,7 +29,7 @@ spaces 每项 {id,kind,regions:[{id},...]}，kind 只能 area/vehicle/support；
 scene_objects 每项 {id,name,category,length_m,width_m,subtype?}，物理尺寸须全章一致；载具与大型承载物的 length_m、width_m 与 subtype 必须按原文实际剧情动作、同时在场人数、分区结构与舱内/台面功能反推（如须容纳仰卧、多人同处、摆放器物或分设多区时，严禁低估宽度与长度），不得脱离剧情空间需求随意缩窄，并满足编译功能尺寸下限：≥3 分区载具 ≥ 4.0m × 1.8m；2 分区载具 ≥ 2.5m × 1.4m；多人载具长度 ≥ (2.0 + 0.6×(人数-1))m 且宽度 ≥ 1.4m；卧具 ≥ 1.7m × 0.7m；多人座椅 ≥ 1.1m × 0.35m；工作桌面 ≥ 0.6m × 0.4m（同时承载 ≥3 道具时面积 ≥ 0.45m²）。
 actors 每项 {id,name}，须将冻结计划 voice_index 中所有 delivery="spoken" 条目的 speaker_name 逐字原样注册到 actors[].name；props 每项 {id,label}；initial 为 {actors:{角色ID:位置},props:{道具ID:状态}}，登记初态必须全。
 位置为 {space_id,region_id}，道具状态为 {state:"held",actor_id} 或 {state:"placed",location:位置}。未变自动延续，切镜不清空。
-故事确有回忆才写 flashbacks:[{id,initial}]，过去镜注明 timeline:id。每段回忆连续，从现在进入；回当前回到原有状态。每段回忆的 initial.actors 与 initial.props 同样须列出全部已登记角色/道具（回忆中未出场的角色填 {state:"absent"}）。
+故事确有回忆才写 flashbacks:[{id,initial,span?}]，过去镜注明 timeline:id。每段回忆连续，从现在进入；回当前回到原有状态。当多个连续镜头共同呈现同一段回忆或插叙时，应在同一回忆时间线内连续推进，并通过 span 声明起止镜头（start_shot_index、end_shot_index、return_timeline）与核心在场角色（required_actor_ids），在连续回忆镜头内保持主体角色位于当前回忆空间并在画幅中可见。每段回忆的 initial.actors 与 initial.props 同样须列出全部已登记角色/道具（回忆中未出场的角色填 {state:"absent"}）。
 每条时间线的 initial.props 均允许 {state:"not_present"}（该时点明确不存在）或 {state:"unknown"}（状态无证据）。
 为两种未定位状态编造位置或持有人是错误；制成或首次确认占位时，用正常事件记录并交代依据。
 shots 每项 {duration_ms,frames,segments,beat_refs,visual,timeline?,speech?,mouth_blocks?}；镜头上不写 events。

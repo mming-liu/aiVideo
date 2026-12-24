@@ -759,7 +759,14 @@ class OpenCodeTextAdapter:
         self._service = create_service()
         return self._service
 
-    def _call_json(self, *, system_prompt: str, user_prompt: str, phase: str) -> dict:
+    def _call_json(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        phase: str,
+        reasoning_effort: str | None = None,
+    ) -> dict:
         from _text_gen import TextGenerationRequest
         from shared.call_ledger import call_phase
 
@@ -769,6 +776,7 @@ class OpenCodeTextAdapter:
             temperature=self.temperature,
             model=self.model,
             timeout_sec=self.timeout_sec,
+            reasoning_effort=reasoning_effort,
         )
         service = self._get_service()
         with call_phase(phase):
@@ -854,10 +862,15 @@ class OpenCodeTextAdapter:
         )
 
     def request_audit_patch(self, packet: dict) -> dict:
+        effort = getattr(self, "audit_repair_reasoning_effort", None)
+        if effort is None:
+            env_val = str(os.getenv("STEP01_V2_AUDIT_REPAIR_REASONING_EFFORT", "low")).strip().lower()
+            effort = env_val or "low"
         return self._call_json(
             system_prompt=AUDIT_REPAIR_PROMPT,
             user_prompt=json.dumps(packet, ensure_ascii=False, indent=2),
             phase="step01_v2_audit_repair",
+            reasoning_effort=effort,
         )
 
 
@@ -1990,20 +2003,41 @@ def _run_v2_chapter_pipeline_inner(
             blocked_ir = repair.source_for(candidate)
         blocked_ir_sha = plan_digest(blocked_ir)
         blocked_path = target_dir / DIRECTOR_IR_BLOCKED_FILENAME
+        # R9.6-3: guarantee non-empty script_revision & audit_input_revision matching step01_commit.json.
+        _script_rev = str(summary.get("script_revision") or summary.get("revision") or "")
+        _audit_in_rev = str(summary.get("audit_input_revision") or summary.get("input_revision") or "")
+        if not _script_rev:
+            _commit_sidecar = target_dir / "step01_commit.json"
+            if _commit_sidecar.exists():
+                try:
+                    _cd = json.loads(_commit_sidecar.read_text(encoding="utf-8"))
+                    _script_rev = str(_cd.get("script_revision") or _cd.get("revision") or "")
+                except Exception:
+                    pass
+        if not _script_rev:
+            try:
+                from shared.quality_gate import compute_script_revision as _csr
+                _script_rev = str(_csr(saved))
+            except Exception:
+                pass
+        if not _audit_in_rev:
+            _audit_sidecar = target_dir / "step01_audit.blocked.json"
+            if _audit_sidecar.exists():
+                try:
+                    _ad = json.loads(_audit_sidecar.read_text(encoding="utf-8"))
+                    _audit_in_rev = str(_ad.get("input_revision") or "")
+                except Exception:
+                    pass
+        if not _audit_in_rev:
+            _audit_in_rev = _script_rev
         _persist_json_atomic(blocked_path, {
             "status": summary.get("status", "BLOCK"),
-            "script_revision": str(summary.get("script_revision") or summary.get("revision") or ""),
+            "script_revision": _script_rev,
             "run_id": str(summary.get("run_id") or ""),
             "plan_sha256": str(plan_bundle.get("plan_sha256") or ""),
             "novel_sha256": str(plan_bundle.get("novel_sha256") or ""),
             "ir_sha256": blocked_ir_sha,
-            "audit_input_revision": str(
-                summary.get("audit_input_revision")
-                or summary.get("input_revision")
-                or summary.get("script_revision")
-                or summary.get("revision")
-                or ""
-            ),
+            "audit_input_revision": _audit_in_rev,
             "last_rejection": getattr(repair, "last_rejection", ""),
             "replan_requests": replan_reqs,
             "repair_records": repair_records,

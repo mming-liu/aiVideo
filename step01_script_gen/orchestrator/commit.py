@@ -1038,6 +1038,10 @@ def _finalize_terminal_blocked_commit(
                 "[COMMIT] 欠账台账登记**被选中的历史快照自身** revision %s"
                 "（提交入口 %s / 修后 %s）——BEST-GUARD 用快照自身 revision 判欠账"
                 % (source_revision[:12], (entry_revision or "")[:12], revision[:12]))
+    summary["script_revision"] = revision
+    summary["audit_input_revision"] = str(
+        (audit or {}).get("input_revision") or revision or ""
+    ) if isinstance(audit, dict) else (revision or "")
     _mfa._write_blocked_audit_sidecar(audit)
     _write_blocked_manifest(revision, run_id=run_id,
                            detail=summary["detail"], blocking=blocking,
