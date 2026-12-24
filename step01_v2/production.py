@@ -748,6 +748,19 @@ class OpenCodeTextAdapter:
                 "{\"scene_object_index\": <整数>, \"scene_object\": <完整对象>}，"
                 "无法修复则返回 {\"abstain\": true}。"
             )
+        elif packet.get("repair_kind") == "framing_intent_batch_repair":
+            sys_prompt = (
+                "你批量修复纯视角覆盖与 intent 错配（严格账本不变）。只输出一个 JSON 对象，不用围栏。"
+                "针对 targets 中列出的每一帧，按 actor_space_id/actor_region_id 与 camera_space_id 的关系，"
+                "仅通过调整该帧的 framing（space_id/coverage/included_regions/regions_complete/"
+                "additional_views/visible_actor_ids）或 intent（visible_actors/mentioned_only_actors）"
+                "对齐可见性；跨空间同框时补充 framing.additional_views 与 framing.visible_actor_ids，"
+                "离画或口头提及角色移入 intent.mentioned_only_actors；若某帧确需通过事件移动角色解决，"
+                "可对该帧返回 {\"shot_index\":...,\"frame_key\":...,\"abstain\":true}。"
+                "严禁修改 events、segments、speech、visual_note、scene_objects 或非目标帧。"
+                "返回格式：{\"edits\":[{\"shot_index\":<整数>,\"frame_key\":<字符串>,"
+                "\"framing\"?:<对象>,\"intent\"?:<对象>,\"abstain\"?:true}]}。"
+            )
         elif packet.get("repair_kind") == "single_shot_compile_repair":
             sys_prompt = SHOT_COMPILE_REPAIR_PROMPT
         elif "diagnostics" in packet:

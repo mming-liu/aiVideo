@@ -10,7 +10,13 @@ from shared.plan_cache import plan_digest
 from step01_script_gen.timecode import _estimate_duration
 
 from .chapter import _locked_voices, compile_chapter
-from .compiler import DIRECTOR_SCHEMA, SpatialIrError, _segment_sample, _segments
+from .compiler import (
+    DIRECTOR_SCHEMA,
+    SpatialIrError,
+    _segment_sample,
+    _segments,
+    collect_framing_intent_targets,
+)
 from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE
 from .preflight import BATCH_REPAIR_PROMPT as BATCH_REPAIR_PROMPT
 from .preflight import IndependentIrErrors, _event_entity, apply_batch_response, build_batch_request, collect_independent_targets
@@ -28,7 +34,7 @@ actors 每项 {id,name}，须将冻结计划 voice_index 中所有 delivery="spo
 shots 每项 {duration_ms,frames,segments,beat_refs,visual,timeline?,speech?,mouth_blocks?}；镜头上不写 events。
 segments 每项 {end_ms,motion}，首段从 0 开始，段尾严格递增，末段恰好等于 duration_ms；motion 只写该段画面动作，不另写时标。
 frames 是对象，必须有 first 和 last 两个独立端点，不是数组。每个端点 {framing,visual_note,events,intent?}，自动取 0 和 duration_ms。
-intent 可选，为 {visible_actors?:[角色ID],active_props?:[道具ID],mentioned_only_actors?:[角色ID],result_states?:[{actor_id|prop_id,absent?,space_id?,region_id?,state?,holder_id?}]}：建议每个关键帧（first/last/samples）均显式填写 intent，编译器会核验 visible_actors 确实在场且画内可见、active_props 已定位、result_states 与本帧事件后账本状态一致；仅被口头提及的角色写进 mentioned_only_actors。其中 visible_actors 仅填写本帧 framing 覆盖区域内已在场且可见的角色 ID；active_props 仅填写已通过初始状态或前置 events 完成定位（placed/held）的道具 ID（新出场道具先以 events 定位再写入 active_props）。画面/镜头视觉描述（visual_note/prompt）仅写当前入画角色，离画说话人/旁白/提及人物通过 speech 或 mentioned_only_actors 表达；结果态与因果变化须在同镜或前置帧有可见动作与 events 支撑。
+intent 可选，为 {visible_actors?:[角色ID],active_props?:[道具ID],mentioned_only_actors?:[角色ID],result_states?:[{actor_id|prop_id,absent?,space_id?,region_id?,state?,holder_id?}]}：建议每个关键帧（first/last/samples）均显式填写 intent，编译器会核验 visible_actors 确实在场且画内可见、active_props 已定位、result_states 与本帧事件后账本状态一致；仅被口头提及的角色写进 mentioned_only_actors。其中 visible_actors 仅填写本帧 framing 覆盖区域内已在场且可见的角色 ID；凡写入 intent.visible_actors 的角色，其所在空间与区域须已被本帧 framing 的主空间或 additional_views 覆盖，跨空间同框时在 framing.additional_views 同步列出对应空间，未入画或仅被口头提及的角色写入 mentioned_only_actors；active_props 仅填写已通过初始状态或前置 events 完成定位（placed/held）的道具 ID（新出场道具先以 events 定位再写入 active_props）。画面/镜头视觉描述（visual_note/prompt）仅写当前入画角色，离画说话人/旁白/提及人物通过 speech 或 mentioned_only_actors 表达；结果态与因果变化须在同镜或前置帧有可见动作与 events 支撑。
 即使固定机位也须同时给出 first 与 last，描述各自观察到的时点，不得只写一帧。frames.samples 可选，为中间帧数组。
 samples 每项 {segment_index,position,framing,visual_note,events}。segment_index 从 0 编号；position 使用 early/mid/late，
 即该段内部约 25%/50%/75%，缺省为 mid。只采样该段实际可见内容。例：第二段居中写 {"segment_index":1,"position":"mid"}。
@@ -759,6 +765,131 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                             "before_sha256": before_sha,
                         }
                         continue
+            if (request_patch is not None
+                    and source.get("schema") == DIRECTOR_SCHEMA
+                    and exc.code in ("INTENT_ACTOR_NOT_ON_SCREEN", "VISIBLE_ACTOR_WITHOUT_COVERAGE")):
+                fi_targets = collect_framing_intent_targets(current)
+                fi_keys = {(t["shot_index"], t["frame_key"]) for t in fi_targets}
+                if len(fi_keys) >= 2:
+                    fi_packet = {
+                        "repair_kind": "framing_intent_batch_repair",
+                        "error": exc.as_dict(),
+                        "targets": fi_targets,
+                        "allowed_framing_fields": [
+                            "space_id", "coverage", "included_regions",
+                            "regions_complete", "additional_views", "visible_actor_ids",
+                        ],
+                        "allowed_intent_fields": ["visible_actors", "mentioned_only_actors"],
+                    }
+                    fi_req_sha = plan_digest(fi_packet)
+                    if fi_req_sha in seen_requests:
+                        _emit_progress(
+                            compiled=False,
+                            resumable=False,
+                            stalled_reason="duplicate_request",
+                            residual_issue=issue_id,
+                        )
+                        raise
+                    seen_requests.add(fi_req_sha)
+                    session.compile_patch_calls += 1
+                    before_sha = cur_sha
+                    resp = request_patch(deepcopy(fi_packet))
+                    if resp == {"abstain": True}:
+                        raise exc
+                    if (
+                        not isinstance(resp, dict)
+                        or set(resp.keys()) != {"edits"}
+                        or not isinstance(resp.get("edits"), list)
+                        or not resp["edits"]
+                    ):
+                        raise SpatialIrError(
+                            "LOCAL_REPAIR_REJECTED",
+                            exc.path,
+                            "framing_intent_batch_repair must return {'edits': [...]} or {'abstain': true}",
+                        ) from exc
+                    allowed_edit_keys = {"shot_index", "frame_key", "framing", "intent", "abstain"}
+                    allowed_framing_keys = {
+                        "space_id", "coverage", "included_regions",
+                        "regions_complete", "additional_views", "visible_actor_ids",
+                    }
+                    allowed_intent_keys = {"visible_actors", "mentioned_only_actors"}
+                    applied_count = 0
+                    for ed in resp["edits"]:
+                        if not isinstance(ed, dict) or not set(ed.keys()) <= allowed_edit_keys:
+                            raise SpatialIrError(
+                                "LOCAL_REPAIR_REJECTED",
+                                exc.path,
+                                f"framing_intent_batch_repair contains disallowed keys: "
+                                f"{sorted(set(ed.keys()) - allowed_edit_keys) if isinstance(ed, dict) else type(ed).__name__}",
+                            ) from exc
+                        if ed.get("abstain") is True:
+                            continue
+                        s_idx = ed.get("shot_index")
+                        f_key = ed.get("frame_key")
+                        if type(s_idx) is not int or not isinstance(f_key, str) or (s_idx, f_key) not in fi_keys:
+                            raise SpatialIrError(
+                                "LOCAL_REPAIR_REJECTED",
+                                exc.path,
+                                f"framing_intent_batch_repair attempted to edit non-target frame ({s_idx!r}, {f_key!r})",
+                            ) from exc
+                        shots_list = current["shots"]
+                        frames_obj = shots_list[s_idx]["frames"]
+                        if f_key in ("first", "last"):
+                            target_frame = frames_obj[f_key]
+                        else:
+                            m_smp = re.fullmatch(r"samples\[(\d+)\]", f_key)
+                            if m_smp is None:
+                                raise SpatialIrError(
+                                    "LOCAL_REPAIR_REJECTED",
+                                    exc.path,
+                                    f"Invalid frame_key '{f_key}' in framing_intent_batch_repair",
+                                ) from exc
+                            target_frame = frames_obj["samples"][int(m_smp.group(1))]
+                        if "framing" in ed:
+                            new_fr = ed["framing"]
+                            if not isinstance(new_fr, dict) or not set(new_fr.keys()) <= allowed_framing_keys:
+                                raise SpatialIrError(
+                                    "LOCAL_REPAIR_REJECTED",
+                                    exc.path,
+                                    "framing_intent_batch_repair framing contains disallowed keys",
+                                ) from exc
+                            target_frame["framing"] = deepcopy(new_fr)
+                            applied_count += 1
+                        if "intent" in ed:
+                            new_it = ed["intent"]
+                            if not isinstance(new_it, dict):
+                                raise SpatialIrError(
+                                    "LOCAL_REPAIR_REJECTED",
+                                    exc.path,
+                                    "framing_intent_batch_repair intent must be an object",
+                                ) from exc
+                            orig_it = target_frame.get("intent") if isinstance(target_frame.get("intent"), dict) else {}
+                            if set(new_it.keys()) - set(orig_it.keys()) - allowed_intent_keys:
+                                raise SpatialIrError(
+                                    "LOCAL_REPAIR_REJECTED",
+                                    exc.path,
+                                    "framing_intent_batch_repair intent introduced disallowed keys",
+                                ) from exc
+                            for ik in set(orig_it.keys()) | set(new_it.keys()):
+                                if ik not in allowed_intent_keys and new_it.get(ik) != orig_it.get(ik):
+                                    raise SpatialIrError(
+                                        "LOCAL_REPAIR_REJECTED",
+                                        exc.path,
+                                        f"framing_intent_batch_repair cannot modify locked intent field '{ik}'",
+                                    ) from exc
+                            target_frame["intent"] = deepcopy(new_it)
+                            applied_count += 1
+                    if applied_count == 0:
+                        raise exc
+                    seen_issues.add(issue_id)
+                    pending_issue = issue_id
+                    pending_patch_meta = {
+                        "repair_kind": "framing_intent_batch_repair",
+                        "path": exc.path,
+                        "entity_id": "",
+                        "before_sha256": before_sha,
+                    }
+                    continue
             if (request_patch is not None
                     and source.get("schema") == DIRECTOR_SCHEMA
                     and exc.code in _SHOT_COMPILE_REPAIR_CODES):

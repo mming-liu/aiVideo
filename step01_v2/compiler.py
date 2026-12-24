@@ -430,7 +430,14 @@ def _segment_sample(frame, segments, path):
     return start + offset
 
 
-def _validate_frame_intent(raw, names, labels, regions, snapshot: Frame, path: str) -> None:
+def _validate_frame_intent(
+    raw, names, labels, regions, snapshot: Frame, path: str,
+    *,
+    _framing_sink: list[dict] | None = None,
+    _shot_index: int | None = None,
+    _frame_key: str | None = None,
+    _raw_framing: dict | None = None,
+) -> None:
     """Verify optional structured frame intent against replayed ledger state (V2-R2 / R8-08)."""
     data = _object(raw, path, optional=("visible_actors", "active_props", "mentioned_only_actors", "result_states"))
 
@@ -466,6 +473,20 @@ def _validate_frame_intent(raw, names, labels, regions, snapshot: Frame, path: s
             )
         view = snapshot.view_of_actor(aid)
         if view != "on_screen":
+            if _framing_sink is not None and _shot_index is not None and _frame_key is not None:
+                _framing_sink.append({
+                    "shot_index": _shot_index,
+                    "frame_key": _frame_key,
+                    "path": f"{path}.visible_actors",
+                    "code": "INTENT_ACTOR_NOT_ON_SCREEN",
+                    "actor_id": aid,
+                    "actor_space_id": loc.space_id,
+                    "actor_region_id": loc.region_id,
+                    "camera_space_id": snapshot.framing.space_id,
+                    "framing": deepcopy(_raw_framing) if isinstance(_raw_framing, dict) else {},
+                    "intent": deepcopy(data),
+                })
+                continue
             raise SpatialIrError(
                 "INTENT_ACTOR_NOT_ON_SCREEN",
                 f"{path}.visible_actors",
@@ -578,7 +599,7 @@ def _validate_frame_intent(raw, names, labels, regions, snapshot: Frame, path: s
                 )
 
 
-def _replay(source, *, chapter=False) -> Replay:
+def _replay(source, *, chapter=False, _framing_sink: list[dict] | None = None) -> Replay:
     required = ("schema", "spaces", "actors", "props", "initial", "shots")
     chapter_fields = ("identity", "plan_sha256")
     root = _object(deepcopy(source), "$", required=required + (chapter_fields if chapter else ()),
@@ -689,6 +710,7 @@ def _replay(source, *, chapter=False) -> Replay:
             _apply_events(by_frame[fid], actors, props, vehicles, origins, names, spaces, regions, transitions,
                           fid, frame_ids[i - 1] if i else "prev")
             snapshot = Frame(framing, note, dict(actors), dict(props), t_ms, where, dict(vehicles), origins)
+            _raw_fkey = where.split(".frames.", 1)[1] if ".frames." in where else fid
             for visible in framing.visible_actor_ids:
                 if snapshot.view_of_actor(visible) != "on_screen":
                     loc = snapshot.actors.get(visible)
@@ -699,6 +721,20 @@ def _replay(source, *, chapter=False) -> Replay:
                             f"visible_actor_ids or emit an 'enter' event before/at this frame)"
                         )
                     else:
+                        if _framing_sink is not None:
+                            _framing_sink.append({
+                                "shot_index": index,
+                                "frame_key": _raw_fkey,
+                                "path": where + ".framing.visible_actor_ids",
+                                "code": "VISIBLE_ACTOR_WITHOUT_COVERAGE",
+                                "actor_id": visible,
+                                "actor_space_id": loc.space_id,
+                                "actor_region_id": loc.region_id,
+                                "camera_space_id": framing.space_id,
+                                "framing": deepcopy(frame["framing"]),
+                                "intent": deepcopy(frame["intent"]) if isinstance(frame.get("intent"), dict) else None,
+                            })
+                            continue
                         if loc.space_id == framing.space_id and framing.coverage == "partial":
                             hint = (
                                 f"framing covers '{framing.space_id}' partially ({list(framing.included_regions)}); "
@@ -717,7 +753,18 @@ def _replay(source, *, chapter=False) -> Replay:
                         )
                     raise SpatialIrError("VISIBLE_ACTOR_WITHOUT_COVERAGE", where + ".framing.visible_actor_ids", detail, entity_id=visible)
             if frame_owned and "intent" in frame:
-                _validate_frame_intent(frame["intent"], names, labels, regions, snapshot, where + ".intent")
+                _validate_frame_intent(
+                    frame["intent"],
+                    names,
+                    labels,
+                    regions,
+                    snapshot,
+                    where + ".intent",
+                    _framing_sink=_framing_sink,
+                    _shot_index=index,
+                    _frame_key=_raw_fkey,
+                    _raw_framing=frame["framing"],
+                )
             frames.append(snapshot)
         shots.append(Shot(duration, tuple(frames), tuple(transitions), lane, switch))
     if not shots:
@@ -1022,6 +1069,21 @@ def _validate_functional_scale(
 ) -> None:
     _validate_static_functional_scale(assets, spaces, regions)
     _validate_dynamic_functional_scale(assets, spaces, regions, shots)
+
+
+def collect_framing_intent_targets(source: dict) -> list[dict]:
+    """R9.2.2: Collect strictly ledger-invariant framing/intent mismatches before any ledger error.
+
+    Stops immediately at the first structural or ledger-mutating error (e.g.
+    `INTENT_ACTOR_ABSENT`, `INTENT_PROP_UNLOCATED`, `INVALID_FUNCTIONAL_SCALE`),
+    ensuring every returned target has a 100% clean ledger prefix.
+    """
+    sink: list[dict] = []
+    try:
+        _replay(source, chapter=True, _framing_sink=sink)
+    except SpatialIrError:
+        pass
+    return sink
 
 
 def replay_slice(source: dict) -> Replay:

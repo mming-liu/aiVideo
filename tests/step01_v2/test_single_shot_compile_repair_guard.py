@@ -314,6 +314,14 @@ def test_r8_04_five_shot_resume_repairs_only_five_times_without_reauthoring(tmp_
         return deepcopy(ir)
 
     def stub_compile_patch(pkt):
+        if pkt.get("repair_kind") == "framing_intent_batch_repair":
+            edits = []
+            for t in pkt["targets"]:
+                patch_shots.append(t["shot_index"])
+                fr = deepcopy(t["framing"])
+                fr["additional_views"] = [{"space_id": "annex", "coverage": "full"}]
+                edits.append({"shot_index": t["shot_index"], "frame_key": t["frame_key"], "framing": fr})
+            return {"edits": edits}
         patch_shots.append(pkt["shot_index"])
         fixed = deepcopy(pkt["shot"])
         fixed["frames"]["first"]["framing"]["additional_views"] = [{"space_id": "annex", "coverage": "full"}]
@@ -340,12 +348,12 @@ def test_r8_04_five_shot_resume_repairs_only_five_times_without_reauthoring(tmp_
     assert patch_shots == [0, 1, 2, 3, 4]
     assert res["call_counters"] == {
         "author_attempts": 1,
-        "compile_patch_calls": 5,
+        "compile_patch_calls": 1,
         "lightweight_plan_calls": 0,
         "replan_calls": 0,
         "final_audit_calls": 0,
         "audit_patch_calls": 0,
-        "total_model_calls": 6,
+        "total_model_calls": 2,
     }
 
 
