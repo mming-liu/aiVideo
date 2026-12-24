@@ -3203,6 +3203,15 @@ _PREFLIGHT_GATE_CODES = (
     "image_prompt_leak",
 )
 
+#: C6 `duplicate_injection` 的 frame 标签 -> 单字段修复目标。
+_DUPLICATE_INJECTION_TARGET_FIELDS = {
+    "prompt↔motion_desc": "motion_desc",
+    "prompt": "prompt",
+    "ff": "ff_desc",
+    "lf": "lf_desc",
+    "motion": "motion_desc",
+}
+
 
 _EMPTY_DESC_MARKERS = (
     "水面平静", "空无一人", "无一人", "无人", "大门空荡", "空荡", "空空荡荡", "只剩", "空镜",
@@ -3802,9 +3811,10 @@ def _script_preflight_issues(script: dict) -> list[Issue]:
         frame_id = str(rec.get("frame") or "")
         repair_targets = None
         field_path = code
-        if code == "duplicate_injection" and frame_id == "prompt↔motion_desc" and shot_id is not None:
-            repair_targets = [{"shot_id": str(shot_id), "field_path": "motion_desc"}]
-            field_path = "motion_desc"
+        target_field = _DUPLICATE_INJECTION_TARGET_FIELDS.get(frame_id)
+        if code == "duplicate_injection" and shot_id is not None and target_field is not None:
+            field_path = target_field
+            repair_targets = [{"shot_id": str(shot_id), "field_path": target_field}]
         out.append(Issue(
             code=code, severity=severity,
             message=str(rec.get("message") or ""),

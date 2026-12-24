@@ -689,3 +689,47 @@ def test_r10_7_missing_placed_prop_without_departure_delta_still_flagged():
     assert [
         (row["code"], row["shot_id"], row["frame_id"], row["entity_id"]) for row in findings
     ] == [("world_placed_prop_missing", 1, "lf", "tray")]
+
+
+# ---------------------------------------------------------------------------
+# R10.9: single-field duplicate_injection findings carry field repair targets
+# ---------------------------------------------------------------------------
+
+@pytest.mark.parametrize(
+    ("target_field", "expected_frame", "expected_target_field"),
+    [
+        ("prompt", "prompt", "prompt"),
+        ("ff_desc", "ff", "ff_desc"),
+        ("lf_desc", "lf", "lf_desc"),
+        ("motion_desc", "motion", "motion_desc"),
+    ],
+)
+def test_r10_9_single_field_duplicate_injection_targets_are_repairable(
+    target_field, expected_frame, expected_target_field,
+):
+    from step01_script_gen import quality_issues as qi
+    from step01_script_gen.rule_registry import classify_issue_responsibility
+
+    shot = {
+        "index": 12,
+        "prompt": "中景，岸边舟影静立",
+        "ff_desc": "首帧，人物立于门边",
+        "lf_desc": "末帧，人物离门而去",
+        "motion_desc": "镜头缓缓推进，人物转身",
+    }
+    shot[target_field] = "未及躲闪，短刃刺入胸口"
+    hits = [
+        issue for issue in qi._script_preflight_issues({"shots": [shot]})
+        if issue.code == "duplicate_injection"
+    ]
+    assert len(hits) == 1
+    issue = hits[0]
+    assert issue.frame_id == expected_frame
+    assert "ff_lf_stage_conflict" in issue.message
+    assert issue.field_path == expected_target_field
+    assert issue.repair_targets == [
+        {"shot_id": "12", "field_path": expected_target_field}
+    ]
+    verdict = classify_issue_responsibility(issue.to_dict(), check_repairable_flag=False)
+    assert verdict["responsibility_layer"] != "non_repairable"
+    assert verdict["shot_repairable"] is True
