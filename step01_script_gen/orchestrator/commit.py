@@ -1839,6 +1839,20 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         # 不会随轮漂移（A2b）。`flaky_downgraded` 是唯一例外，但要求该镜自首报
         # 起**从未被改过**（首报基线、上一轮快照都与当前稿字节一致）——中途改动
         # 过又改回原样的，不得按审计波动降级。
+        # R9.4-2: hydrate empty structured repair_targets BEFORE audit->issue conversion & routing
+        # (otherwise _route_round_blocking / _director_blocking still see repairable=False).
+        _shots_by_id_pre = {
+            f"shot_{_s.get('index')}": _s
+            for _s in (script.get("shots") or [])
+            if isinstance(_s, dict)
+        }
+        if isinstance(script.get("hook"), dict):
+            _shots_by_id_pre["hook"] = script["hook"]
+        _hydrated_cnt = _hydrate_missing_audit_repair_targets(audit, _shots_by_id_pre)
+        if _hydrated_cnt > 0:
+            _mrt._logger.info(
+                "[COMMIT] 已按结构化字段确定性补全 %d 条审计 repair_targets" % _hydrated_cnt
+            )
         _g1_identity = (_mrc._director_g1_identity if director_repair is not None
                         else _mrc._audit_issue_identity)
         _now_ids_g1 = {
@@ -2089,11 +2103,6 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         if _sid_aliases:
             _mrt._logger.warn("[COMMIT] 审计镜头号记法已归一（%d 处，指向不变）：%s"
                          % (len(_sid_aliases), _sid_aliases[:8]))
-        _hydrated_cnt = _hydrate_missing_audit_repair_targets(audit, _shots_by_id_rt)
-        if _hydrated_cnt > 0:
-            _mrt._logger.info(
-                "[COMMIT] 已按结构化字段确定性补全 %d 条审计 repair_targets" % _hydrated_cnt
-            )
         _rt_problems = _mfa._audit_repair_target_problems(audit, _shots_by_id_rt)
         if _rt_problems:
             # v6.142（09-26 用户决定，P1-3）：**降级为告警，不再就地 BLOCK**。

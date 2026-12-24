@@ -148,6 +148,7 @@ def test_r9_4_2_hydrate_prop_continuity_and_grant_prop_event_scope():
         "issues": [
             {
                 "code": "model_audit_PROP_CONTINUITY",
+                "severity": "blocking",
                 "shot_id": "2",
                 "frame_id": "lf",
                 "entity_id": prop_id,
@@ -157,6 +158,7 @@ def test_r9_4_2_hydrate_prop_continuity_and_grant_prop_event_scope():
             },
             {
                 "code": "SUBJECT_MISSING_FROM_LAYOUT",
+                "severity": "blocking",
                 "shot_id": "2",
                 "frame_id": "ff",
                 "entity_id": source["actors"][0]["id"],
@@ -181,6 +183,18 @@ def test_r9_4_2_hydrate_prop_continuity_and_grant_prop_event_scope():
     assert ("shots", 1, "frames", "last", "events") in allowed
     granted = event_scopes.packet(repair_mod._path)
     assert any(e["entity_id"] == prop_id and e["kind"] == "prop" for e in granted)
+
+    # Confirm hydrated issues survive _audit_payload_to_issues -> classify_issue_responsibility.
+    from step01_script_gen.orchestrator import final_audit as fa_mod
+    from step01_script_gen.rule_registry import classify_issue_responsibility
+
+    converted = fa_mod._audit_payload_to_issues(audit)
+    assert converted
+    for item in converted:
+        rec = item.to_dict() if hasattr(item, "to_dict") else vars(item)
+        assert rec.get("repair_targets")
+        cls = classify_issue_responsibility(rec, check_repairable_flag=True)
+        assert cls.get("shot_repairable") is True
 
 
 def test_r9_4_2_negative_guards_never_hydrate_missing_entity_or_oob_shot():
