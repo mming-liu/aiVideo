@@ -28,7 +28,7 @@ AUTHOR_SKELETON_PROMPT = """你为通用中文短视频流水线编写导演 IR 
 1. scene_objects 每项 {id, name, category, length_m, width_m, subtype?}，物理尺寸满足功能下限（≥3 分区载具 ≥ 4.0m × 1.8m；2 分区载具 ≥ 2.5m × 1.4m；多人载具长度 ≥ (2.0 + 0.6×(人数-1))m 且宽度 ≥ 1.4m；卧具 ≥ 1.7m × 0.7m；多人座椅 ≥ 1.1m × 0.35m；工作桌面 ≥ 0.6m × 0.4m）。
 2. spaces 每项 {id, kind, regions:[{id},...], scene_object?}，kind 取 area/vehicle/support；每个 vehicle 空间必填非空 scene_object 并指向已登记的 scene_objects[].id。
 3. actors 每项 {id, name}，须将冻结计划 voice_index 中全部 delivery="spoken" 条目的 speaker_name 逐字原样注册到 actors[].name。props 每项 {id, label}。
-4. initial 为 {actors:{角色ID:位置|{state:"absent"}}, props:{道具ID:状态}, vehicle_locations?:{载具空间ID:外部位置}}，覆盖全部已登记角色与道具。
+4. initial 为 {actors:{角色ID:位置|{"state":"absent"}}, props:{道具ID:状态}, vehicle_locations?:{载具空间ID:外部位置}}，覆盖全部已登记角色与道具。其中位置为 {"space_id":"空间ID","region_id":"区域ID"}；initial.actors 每项值为位置或 {"state":"absent"}；initial.props 每项值为 {"state":"held","actor_id":"角色ID"}、{"state":"placed","location":位置}、{"state":"not_present"} 或 {"state":"unknown"}。
 5. 若含回忆或插叙，在 flashbacks 中声明 {id, initial, span:{start_shot_index, end_shot_index, return_timeline, required_actor_ids}}；同一回忆段在连续镜头内保持相同 timeline 与完整在场角色，返回时切回 return_timeline（默认 present）。
 6. shots 每项 {shot_index, duration_ms, timeline?, beat_refs, primary_space_id, speech[], mouth_blocks?}：
    - shot_index 从 0 连续递增；
