@@ -857,6 +857,147 @@ def classify_v2_replan_backflow(summary: dict) -> list[dict]:
     return [dict(r) for r in (summary.get("replan_requests") or []) if isinstance(r, dict)]
 
 
+def _trim_excess_chapter_duration(
+    ir: dict,
+    plan: dict | None = None,
+    *,
+    max_duration_sec: float | None = None,
+) -> dict:
+    """Deterministically trim dead-air tails and redundant silent duration to stay within ceiling (R9.2.5).
+
+    Never mutates `speech`, `mouth_blocks`, `framing`, `events`, or lowers any shot below
+    its incompressible physical floor. Zero LLM calls, zero regex.
+    """
+    _ = plan  # Reserved for signature symmetry with _align_speech_window_durations.
+    shots = ir.get("shots") if isinstance(ir, dict) else None
+    if not isinstance(shots, list) or not shots:
+        return ir
+    ceiling_sec = (
+        float(max_duration_sec)
+        if max_duration_sec is not None
+        else _effective_duration_limits()[0]
+    )
+    ceiling_ms = int(round(ceiling_sec * 1000))
+    if ceiling_ms <= 0:
+        return ir
+
+    durs: list[int] = [
+        int(sh.get("duration_ms") or 0) if isinstance(sh, dict) else 0
+        for sh in shots
+    ]
+    total_ms = sum(durs)
+    if total_ms <= ceiling_ms:
+        return ir
+
+    floors: list[int] = []
+    slacks: list[int] = []
+    for sh, dur_ms in zip(shots, durs):
+        if not isinstance(sh, dict) or dur_ms <= 0:
+            floors.append(dur_ms)
+            slacks.append(0)
+            continue
+        speech_rows = sh.get("speech") if isinstance(sh.get("speech"), list) else []
+        mb_rows = sh.get("mouth_blocks") if isinstance(sh.get("mouth_blocks"), list) else []
+        max_sp_end = max(
+            (int(r.get("end_ms") or 0) for r in speech_rows if isinstance(r, dict)),
+            default=0,
+        )
+        max_mb_end = max(
+            (int(r.get("end_ms") or 0) for r in mb_rows if isinstance(r, dict)),
+            default=0,
+        )
+        has_speech = bool(speech_rows) and max_sp_end > 0
+        if has_speech:
+            raw_floor = max(2500, max_sp_end + 300, max_mb_end + 200)
+        else:
+            raw_floor = 2500
+        floor_ms = min(dur_ms, raw_floor)
+        # Preserve enough room for explicit multi-segment strictly increasing end_ms (at least 10ms/seg).
+        segs = sh.get("segments") if isinstance(sh.get("segments"), list) else []
+        if segs:
+            floor_ms = min(dur_ms, max(floor_ms, len(segs) * 100))
+        floors.append(floor_ms)
+        slacks.append(max(0, dur_ms - floor_ms))
+
+    total_slack = sum(slacks)
+    if total_slack <= 0:
+        return ir
+
+    excess = total_ms - ceiling_ms
+    target_trim = min(excess, total_slack)
+    trims: list[int] = []
+    for sl in slacks:
+        if sl <= 0:
+            trims.append(0)
+        else:
+            raw_cut = int(round((target_trim * sl / total_slack) / 100.0)) * 100
+            trims.append(min(sl, max(0, raw_cut)))
+
+    # Close any rounding remainder without dipping below any shot's physical floor.
+    diff = target_trim - sum(trims)
+    if diff > 0:
+        for i in sorted(range(len(slacks)), key=lambda idx: slacks[idx] - trims[idx], reverse=True):
+            if diff <= 0:
+                break
+            avail = slacks[i] - trims[i]
+            if avail <= 0:
+                continue
+            step = min(avail, diff)
+            trims[i] += step
+            diff -= step
+    elif diff < 0:
+        to_give = -diff
+        for i in sorted(range(len(trims)), key=lambda idx: trims[idx], reverse=True):
+            if to_give <= 0:
+                break
+            if trims[i] <= 0:
+                continue
+            give = min(trims[i], to_give)
+            trims[i] -= give
+            to_give -= give
+
+    adjusted = deepcopy(ir)
+    for sh, old_dur, cut in zip(adjusted["shots"], durs, trims):
+        if cut <= 0 or not isinstance(sh, dict):
+            continue
+        new_dur = old_dur - cut
+        sh["duration_ms"] = new_dur
+        segs = sh.get("segments")
+        if isinstance(segs, list) and segs and old_dur > 0:
+            n_segs = len(segs)
+            prev_end = 0
+            seg_spans: list[int] = []
+            for j, seg in enumerate(segs):
+                if not isinstance(seg, dict):
+                    seg_spans.append(1)
+                    continue
+                if j == n_segs - 1:
+                    end_val = new_dur
+                else:
+                    old_end = int(seg.get("end_ms") or 0)
+                    scaled = int(round((old_end * new_dur / old_dur) / 100.0)) * 100
+                    min_allowed = prev_end + 1
+                    max_allowed = new_dur - (n_segs - 1 - j)
+                    end_val = max(min_allowed, min(max_allowed, scaled))
+                seg["end_ms"] = end_val
+                seg_spans.append(max(1, end_val - prev_end))
+                prev_end = end_val
+            # Keep any explicit sample offset_ms strictly inside its resized segment span.
+            frames_obj = sh.get("frames")
+            samples = frames_obj.get("samples") if isinstance(frames_obj, dict) else None
+            if isinstance(samples, list):
+                for smp in samples:
+                    if not isinstance(smp, dict) or "offset_ms" not in smp:
+                        continue
+                    s_idx = smp.get("segment_index")
+                    if type(s_idx) is int and 0 <= s_idx < len(seg_spans):
+                        span = seg_spans[s_idx]
+                        off = smp.get("offset_ms")
+                        if isinstance(off, int) and off >= span:
+                            smp["offset_ms"] = max(1, span - 1) if span > 1 else 1
+    return adjusted
+
+
 def _align_speech_window_durations(
     ir: dict,
     plan: dict,
@@ -1326,6 +1467,7 @@ def _run_v2_chapter_pipeline_inner(
         ir["plan_sha256"] = plan_bundle["plan_sha256"]
         ir = _normalize_authored_ir_defaults(ir)
         ir = _align_speech_window_durations(ir, frozen_plan)
+        ir = _trim_excess_chapter_duration(ir, frozen_plan)
 
         # Resume compile repair directly on the verified progressed candidate without re-calling author_cb.
         current_ir = ir
