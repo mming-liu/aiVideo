@@ -607,7 +607,7 @@ class CompileRepairSession:
     """Persistent compile-repair state shared across compile_resume rounds."""
 
     def __init__(self, *, baseline_sha: str = ""):
-        self.seen_issues: set[tuple[str, str, str, str, str]] = set()
+        self.seen_issues: set[tuple[str, tuple[str, str, str, str, str]]] = set()
         self.seen_candidates: set[str] = {baseline_sha} if baseline_sha else set()
         self.seen_requests: set[str] = set()
         self.resolved_issues: list[tuple[str, str, str, str, str]] = []
@@ -675,8 +675,9 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
             issue_id = _issue_identity(current, exc)
             cur_sha = plan_digest(current)
             # Verify whether the previous patch made genuine forward progress upon recompilation.
+            issue_key = (cur_sha, issue_id)
             if pending_issue is not None:
-                if issue_id == pending_issue or issue_id in seen_issues:
+                if issue_id == pending_issue or issue_key in seen_issues:
                     _emit_progress(
                         compiled=False,
                         resumable=False,
@@ -724,7 +725,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                 session.compile_patch_calls += 1
                 before_sha = cur_sha
                 current = apply_batch_response(current, diagnostics, request_patch(requested), exc)
-                seen_issues.add(issue_id)
+                seen_issues.add(issue_key)
                 pending_issue = issue_id
                 pending_patch_meta = {
                     "repair_kind": "batch_repair",
@@ -733,7 +734,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                     "before_sha256": before_sha,
                 }
                 continue
-            if issue_id in seen_issues:
+            if issue_key in seen_issues:
                 _emit_progress(compiled=False, resumable=False, stalled_reason="duplicate_issue", residual_issue=issue_id)
                 raise
             if conflict := _tail_event_conflict(current, exc):
@@ -754,7 +755,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                 session.compile_patch_calls += 1
                 before_sha = cur_sha
                 _split_tail_event(current, conflict, exc, request_patch)
-                seen_issues.add(issue_id)
+                seen_issues.add(issue_key)
                 pending_issue = issue_id
                 pending_patch_meta = {
                     "repair_kind": "split_tail_event",
@@ -830,7 +831,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                                         f"scene_object_scale_repair requires positive number for '{dk}'",
                                     ) from exc
                         scene_objs[so_idx] = deepcopy(cand_so)
-                        seen_issues.add(issue_id)
+                        seen_issues.add(issue_key)
                         pending_issue = issue_id
                         pending_patch_meta = {
                             "repair_kind": "scene_object_scale_repair",
@@ -955,7 +956,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                             applied_count += 1
                     if applied_count == 0:
                         raise exc
-                    seen_issues.add(issue_id)
+                    seen_issues.add(issue_key)
                     pending_issue = issue_id
                     pending_patch_meta = {
                         "repair_kind": "framing_intent_batch_repair",
@@ -1020,7 +1021,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                             )
                             raise
                         current["shots"][shot_idx] = patched_shot
-                        seen_issues.add(issue_id)
+                        seen_issues.add(issue_key)
                         pending_issue = issue_id
                         pending_patch_meta = {
                             "repair_kind": "single_shot_compile_repair",
@@ -1073,7 +1074,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                 raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path,
                                      "Patch must replace exactly this scalar with an eligible frozen voice ID") from exc
             window["voice_ref"] = edit["replace"]
-            seen_issues.add(issue_id)
+            seen_issues.add(issue_key)
             pending_issue = issue_id
             pending_patch_meta = {
                 "repair_kind": "voice_ref_repair",

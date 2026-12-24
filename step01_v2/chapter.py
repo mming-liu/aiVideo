@@ -95,8 +95,14 @@ def _speaker_visible(shot, token, actor_id, path):
                 )
             elif claimed == speech.SPEAKER_ON_SCREEN and view == "unknown":
                 loc = a.actors[actor_id]
-                cam_space = a.framing.get("space_id") if isinstance(a.framing, dict) else "?"
-                loc_text = f"'{loc[0]}/{loc[1]}'" if isinstance(loc, tuple) and len(loc) == 2 else str(loc)
+                cam_space = getattr(a.framing, "space_id", None) or (
+                    a.framing.get("space_id") if isinstance(a.framing, dict) else "?"
+                )
+                loc_text = (
+                    f"'{loc.space_id}/{loc.region_id}'"
+                    if hasattr(loc, "space_id") and hasattr(loc, "region_id")
+                    else (f"'{loc[0]}/{loc[1]}'" if isinstance(loc, tuple) and len(loc) == 2 else str(loc))
+                )
                 detail = (
                     f"Window contradicts the known framing of the speaker "
                     f"(actor '{actor_id}' is at {loc_text} while camera frames space '{cam_space}', "
