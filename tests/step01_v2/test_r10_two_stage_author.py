@@ -295,3 +295,68 @@ def test_r10_2_pass2_retries_on_merge_missing_shot_error(tmp_path):
     )
     assert res["status"] == "COMMITTED"
     assert det_calls == 2
+
+
+# ---------------------------------------------------------------------------
+# R10.3: Single-source speech enum/triad, carrier mismatch, mouth_blocks checks
+# ---------------------------------------------------------------------------
+
+def test_r10_3_skeleton_rejects_invalid_speaker_visibility_enum():
+    """Run 17 counterexample: speaker_visibility='not_applicable' MUST be caught at Pass 1."""
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    target_idx = next(i for i, sh in enumerate(skel["shots"]) if sh.get("speech"))
+    skel["shots"][target_idx]["speech"][0]["speaker_visibility"] = "not_applicable"
+    errs = skel_mod.validate_author_skeleton(skel, plan)
+    assert any(
+        e["code"] == "UNKNOWN_REFERENCE" and "speaker_visibility" in e["path"]
+        for e in errs
+    )
+
+
+def test_r10_3_skeleton_rejects_triad_coupling_conflicts():
+    """mouth_visibility='visible' with speaker_visibility='off_screen' MUST fail at Pass 1."""
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    target_idx = next(i for i, sh in enumerate(skel["shots"]) if sh.get("speech"))
+    sp = skel["shots"][target_idx]["speech"][0]
+    sp["speaker_visibility"] = "off_screen"
+    sp["mouth_visibility"] = "visible"
+    sp["sync_requirement"] = "precise"
+    errs = skel_mod.validate_author_skeleton(skel, plan)
+    codes = {(e["code"], e["path"].rsplit(".", 1)[-1]) for e in errs}
+    assert ("SPEAKER_VISIBILITY_CONFLICT", "mouth_visibility") in codes
+    assert ("SPEAKER_VISIBILITY_CONFLICT", "sync_requirement") in codes
+
+
+def test_r10_3_skeleton_rejects_speech_carrier_mismatch():
+    """voice_ref not assigned to any of the shot's beat_refs MUST raise SPEECH_CARRIER_MISMATCH."""
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    voices = authoring_voice_index(plan)
+    beat_count = len(plan.get("shot_beats") or [])
+    # Find a voice assigned to a strict subset of beats so we can assign a disjoint beat_ref.
+    candidate = next((v for v in voices if v.get("beats") and len(set(v["beats"])) < beat_count), None)
+    assert candidate is not None
+    disjoint_beat = next(b for b in range(1, beat_count + 1) if b not in set(candidate["beats"]))
+    target_idx = next(
+        i for i, sh in enumerate(skel["shots"])
+        if any(s.get("voice_ref") == candidate["id"] for s in sh.get("speech", []))
+    )
+    skel["shots"][target_idx]["beat_refs"] = [disjoint_beat]
+    errs = skel_mod.validate_author_skeleton(skel, plan)
+    assert any(e["code"] == "SPEECH_CARRIER_MISMATCH" for e in errs)
+
+
+def test_r10_3_skeleton_rejects_invalid_mouth_blocks():
+    """Invalid actor_id and out-of-range times in mouth_blocks MUST be caught at Pass 1."""
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    dur = skel["shots"][0]["duration_ms"]
+    skel["shots"][0]["mouth_blocks"] = [
+        {"actor_id": "nonexistent_actor", "start_ms": 0, "end_ms": 500, "reason": "sip"},
+        {"actor_id": skel["actors"][0]["id"], "start_ms": 500, "end_ms": dur + 500, "reason": "over"},
+    ]
+    errs = skel_mod.validate_author_skeleton(skel, plan)
+    assert any("mouth_blocks[0].actor_id" in e["path"] for e in errs)
+    assert any("mouth_blocks[1]" in e["path"] and e["code"] == "INVALID_TIME" for e in errs)

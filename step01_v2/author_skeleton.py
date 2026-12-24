@@ -8,7 +8,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
-from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE
+from shared import speech_execution as speech
 from .authoring import authoring_voice_index
 from .compiler import (
     DIRECTOR_SCHEMA,
@@ -20,9 +20,11 @@ from .compiler import (
     _object,
     _registry,
     _space_data,
+    _text,
     _validate_static_functional_scale,
     validate_flashback_spans,
 )
+from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE
 
 AUTHOR_SKELETON_PROMPT = """你为通用中文短视频流水线编写导演 IR 的轻量骨架（Pass 1，仅做结构、时间线、发声窗口与尺寸规划）。只输出一个 JSON 对象，不用围栏。
 根键必填 scene_objects, spaces, actors, props, initial, shots；flashbacks 可选。
@@ -34,9 +36,13 @@ AUTHOR_SKELETON_PROMPT = """你为通用中文短视频流水线编写导演 IR 
 6. shots 每项 {shot_index, duration_ms, timeline?, beat_refs, primary_space_id, speech[], mouth_blocks?}：
    - shot_index 从 0 连续递增；
    - primary_space_id 指向已登记的 spaces[].id；
-   - beat_refs 为计划中的一基整数列表；
+   - beat_refs 为计划中的一基整数列表（去重，不重复引用同一节拍）；
    - speech 每项 {voice_ref, text_span:[起,止], start_ms, end_ms, speaker_visibility, mouth_visibility, sync_requirement}；
-   - 每条 speech 窗口时长 (end_ms - start_ms) 须覆盖声音索引对应的 estimated_full_duration_ms；若单镜预算放不下，按原文句末边界拆分为连续 text_span 并顺延分配到相邻镜头；
+   - 每条 speech[].voice_ref 必须归属本镜 beat_refs 之一；
+   - speaker_visibility 精确枚举为 "on_screen" / "off_screen" / "unknown"；mouth_visibility 精确枚举为 "visible" / "obscured" / "out_of_frame" / "unknown"；sync_requirement 精确枚举为 "performance" / "precise" / "none"；
+   - 三元组一致规则：mouth_visibility="visible" 时 speaker_visibility 必须为 "on_screen"；speaker_visibility="off_screen" 或 mouth_visibility="out_of_frame" 时 sync_requirement 必须为 "none"；
+   - mouth_blocks（可选）每项 {"actor_id":<已注册角色ID>,"start_ms":<整数>,"end_ms":<整数>,"reason":<非空说明>}，满足 0 <= start_ms < end_ms <= duration_ms；
+   - 每条 speech 窗口时长 (end_ms - start_ms) 须覆盖声音索引对应的 estimated_full_duration_ms；若单镜预算放不下，按原文句末边界拆分为连续 text_span 并顺延分配到相邻镜头，并保证每条冻结声音的 text_span 全章连续完整覆盖；
    - 全章总 duration_ms 控制在章节时长上限以内并留出安全余量。
 只输出上述骨架 JSON 对象。"""
 
@@ -54,7 +60,9 @@ AUTHOR_DETAIL_PROMPT = """你为通用中文短视频流水线基于「锁定骨
    - {"op":"exit","actor_id":<角色ID>,"basis":<依据>}
    - {"op":"move_vehicle","space_id":<载具空间ID>,"from"?:{"space_id":<非载具空间ID>,"region_id":<区域ID>},"to":{"space_id":<非载具空间ID>,"region_id":<区域ID>},"basis":<依据>}
    - {"op":"set_prop","prop_id":<道具ID>,"to":{"state":"held","actor_id":<角色ID>}|{"state":"placed","location":{"space_id":<空间ID>,"region_id":<区域ID>}},"basis":<依据>}
-5. intent（可选）为 {"visible_actors"?:[<角色ID>],"active_props"?:[<道具ID>],"mentioned_only_actors"?:[<角色ID>],"result_states"?:[{"actor_id"|"prop_id",absent?,space_id?,region_id?,state?,holder_id?}]}；按需填写，visual_note 与 prompt 仅写当前入画角色，离画发声与心理提及通过 speech 或 mentioned_only_actors 表达；
+5. intent（可选）为 {"visible_actors"?:[<角色ID>],"active_props"?:[<道具ID>],"mentioned_only_actors"?:[<角色ID>],"result_states"?:[<结果态项>]}；按需填写，visual_note 与 prompt 仅写当前入画角色，离画发声与心理提及通过 speech 或 mentioned_only_actors 表达。其中 result_states 每项二选一：
+   - 角色结果态：{"actor_id":<角色ID>,"absent"?:true|false,"space_id"?:<空间ID>,"region_id"?:<区域ID>}；
+   - 道具结果态：{"prop_id":<道具ID>,"state"?: "held"|"placed"|"not_present"|"unknown","holder_id"?:<角色ID>}（仅使用 prop_id、state、holder_id）；
 6. samples（可选）每项 {"segment_index":<从0编号整数>,"position":"early"|"mid"|"late","framing":{...},"visual_note":<字符串>,"events":[...]}，或用严格小于段长的正整数 "offset_ms" 代替 "position"；
 7. visual 为 {"prompt":<字符串>,"scene":<字符串>,"location":<字符串>,"main_subject":<字符串>,"time_of_day":"day"|"dusk"|"night","camera_movement"?:<字符串>,"clip_transition"?:<字符串>,"context_bridge"?:<字符串>}。
 只输出 {"shots_detail":[...]} JSON 对象。"""
@@ -176,6 +184,7 @@ def validate_author_skeleton(
     prev_lane = PRESENT
     used_flashbacks: set[str] = set()
     beat_count = len(frozen_plan.get("shot_beats") or []) if isinstance(frozen_plan, dict) else 0
+    voice_spans_covered: dict[str, list[tuple[int, int]]] = {}
 
     for idx, sh in enumerate(shots):
         where = f"shots[{idx}]"
@@ -215,21 +224,27 @@ def validate_author_skeleton(
             ))
 
         brefs = sh.get("beat_refs")
+        valid_beats: list[int] = []
         if not isinstance(brefs, list) or not brefs:
-            issues.append(_err("INVALID_IR", f"{where}.beat_refs", "beat_refs must be a non-empty list of 1-based integers"))
-        elif beat_count > 0:
+            issues.append(_err("INVALID_BEAT_REFS", f"{where}.beat_refs", "beat_refs must be a non-empty list of unique 1-based integers"))
+        else:
+            if any(type(b) is not int for b in brefs) or len(set(brefs)) != len(brefs):
+                issues.append(_err("INVALID_BEAT_REFS", f"{where}.beat_refs", "Expected unique existing beat indexes in the frozen plan"))
             for bi, br in enumerate(brefs):
-                if type(br) is not int or not (1 <= br <= beat_count):
-                    issues.append(_err(
-                        "UNKNOWN_REFERENCE",
-                        f"{where}.beat_refs[{bi}]",
-                        f"beat_ref {br!r} outside [1, {beat_count}]",
-                    ))
+                if type(br) is int:
+                    if beat_count > 0 and not (1 <= br <= beat_count):
+                        issues.append(_err(
+                            "INVALID_BEAT_REFS",
+                            f"{where}.beat_refs[{bi}]",
+                            f"beat_ref {br!r} outside [1, {beat_count}]",
+                        ))
+                    else:
+                        valid_beats.append(br)
 
         sp_rows = sh.get("speech", [])
         if not isinstance(sp_rows, list):
             issues.append(_err("INVALID_IR", f"{where}.speech", "speech must be a list"))
-            continue
+            sp_rows = []
         prev_end = -1
         for s_i, token in enumerate(sp_rows):
             sw = f"{where}.speech[{s_i}]"
@@ -248,8 +263,63 @@ def validate_author_skeleton(
             if dur_ms > 0 and en > dur_ms:
                 issues.append(_err("INVALID_TIME", f"{sw}.end_ms", f"speech end_ms {en} exceeds shot duration_ms {dur_ms}"))
             if st < prev_end:
-                issues.append(_err("OVERLAPPING_SPEECH", f"{sw}.start_ms", f"speech overlaps previous end_ms {prev_end}"))
+                issues.append(_err("SPEECH_WINDOW_OVERLAP", f"{sw}.start_ms", f"speech overlaps previous end_ms {prev_end}"))
             prev_end = en
+
+            # R10.3(a): single-source enum validation matching chapter.py.
+            sp_vis = token.get("speaker_visibility")
+            mo_vis = token.get("mouth_visibility")
+            sy_req = token.get("sync_requirement")
+            sp_vis_ok = sp_vis in speech.SPEAKER_VISIBILITIES
+            mo_vis_ok = mo_vis in speech.MOUTH_VISIBILITIES
+            sy_req_ok = sy_req in speech.SYNC_REQUIREMENTS
+            if not sp_vis_ok:
+                issues.append(_err(
+                    "UNKNOWN_REFERENCE",
+                    f"{sw}.speaker_visibility",
+                    f"Invalid speaker_visibility {sp_vis!r}; expected one of {sorted(speech.SPEAKER_VISIBILITIES)}",
+                ))
+            if not mo_vis_ok:
+                issues.append(_err(
+                    "UNKNOWN_REFERENCE",
+                    f"{sw}.mouth_visibility",
+                    f"Invalid mouth_visibility {mo_vis!r}; expected one of {sorted(speech.MOUTH_VISIBILITIES)}",
+                ))
+            if not sy_req_ok:
+                issues.append(_err(
+                    "UNKNOWN_REFERENCE",
+                    f"{sw}.sync_requirement",
+                    f"Invalid sync_requirement {sy_req!r}; expected one of {sorted(speech.SYNC_REQUIREMENTS)}",
+                ))
+            # R10.3(b): triad coupling rules matching chapter.py.
+            if sp_vis_ok and mo_vis_ok and mo_vis == speech.MOUTH_VISIBLE and sp_vis != speech.SPEAKER_ON_SCREEN:
+                issues.append(_err(
+                    "SPEAKER_VISIBILITY_CONFLICT",
+                    f"{sw}.mouth_visibility",
+                    "A visible mouth requires an on-screen speaker",
+                ))
+            if (
+                sp_vis_ok
+                and mo_vis_ok
+                and sy_req_ok
+                and sy_req != speech.SYNC_NONE
+                and (sp_vis == speech.SPEAKER_OFF_SCREEN or mo_vis == speech.MOUTH_OUT_OF_FRAME)
+            ):
+                issues.append(_err(
+                    "SPEAKER_VISIBILITY_CONFLICT",
+                    f"{sw}.sync_requirement",
+                    "An out-of-frame mouth cannot carry visible lip sync",
+                ))
+
+            # R10.3(c): voice_ref must belong to one of this shot's beat_refs.
+            if ref in voices_by_id and valid_beats:
+                v_beats = voices_by_id[ref].get("beats") or ()
+                if v_beats and not set(valid_beats).intersection(v_beats):
+                    issues.append(_err(
+                        "SPEECH_CARRIER_MISMATCH",
+                        f"{sw}.voice_ref",
+                        f"Window voice_ref '{ref}' (beats={sorted(v_beats)}) does not match shot beat_refs={valid_beats}",
+                    ))
 
             span = token.get("text_span")
             if ref in voices_by_id:
@@ -259,13 +329,14 @@ def validate_author_skeleton(
                 if not (isinstance(span, list) and len(span) == 2 and type(span[0]) is int and type(span[1]) is int):
                     issues.append(_err("INVALID_IR", f"{sw}.text_span", "text_span must be [start, end] integer pair"))
                     continue
-                if not (0 <= span[0] < span[1] <= len(full_text)):
+                if not (0 <= span[0] < span[1] <= len(full_text)) or not full_text[span[0]:span[1]].strip():
                     issues.append(_err(
-                        "INVALID_SPAN",
+                        "INVALID_TEXT_SPAN",
                         f"{sw}.text_span",
-                        f"text_span {span} outside [0, {len(full_text)}] for voice {ref}",
+                        f"Expected a nonblank half-open slice within [0, {len(full_text)}] for voice {ref}",
                     ))
                     continue
+                voice_spans_covered.setdefault(ref, []).append((span[0], span[1]))
                 ratio = (span[1] - span[0]) / max(1, len(full_text))
                 needed_ms = int(round(est_full_ms * ratio))
                 window_ms = en - st
@@ -276,6 +347,74 @@ def validate_author_skeleton(
                         f"声音 {ref} 在本镜的片段估时 {needed_ms / 1000.0:.2f}s 超过发声窗口 {window_ms / 1000.0:.2f}s",
                         "Expand shot duration_ms or split this voice_ref text_span across adjacent shots at sentence boundaries",
                     ))
+
+        # R10.3(d): mouth_blocks validation matching chapter.py.
+        mb_rows = sh.get("mouth_blocks", [])
+        if mb_rows is not None:
+            if not isinstance(mb_rows, list):
+                issues.append(_err("INVALID_IR", f"{where}.mouth_blocks", "mouth_blocks must be a list"))
+            else:
+                for mb_i, mb in enumerate(mb_rows):
+                    mw = f"{where}.mouth_blocks[{mb_i}]"
+                    if not isinstance(mb, dict):
+                        issues.append(_err("INVALID_IR", mw, "mouth_blocks item must be an object"))
+                        continue
+                    mb_aid = mb.get("actor_id")
+                    if not isinstance(mb_aid, str) or (names and mb_aid not in names):
+                        issues.append(_err(
+                            "UNKNOWN_REFERENCE",
+                            f"{mw}.actor_id",
+                            f"Unknown actor_id {mb_aid!r} in mouth_blocks",
+                        ))
+                    m_st = mb.get("start_ms")
+                    m_en = mb.get("end_ms")
+                    if (
+                        type(m_st) is not int
+                        or type(m_en) is not int
+                        or not (0 <= m_st < m_en)
+                        or (dur_ms > 0 and m_en > dur_ms)
+                    ):
+                        issues.append(_err(
+                            "INVALID_TIME",
+                            mw,
+                            f"Expected 0 <= start_ms < end_ms <= {dur_ms}, got ({m_st!r}, {m_en!r})",
+                        ))
+                    try:
+                        _text(mb.get("reason"), f"{mw}.reason")
+                    except SpatialIrError as exc:
+                        issues.append(_err(exc.code, exc.path, str(exc)))
+
+    # R10.3(e): whole-chapter continuous non-overlapping text_span coverage check per frozen voice.
+    for ref, voice in voices_by_id.items():
+        full_text = str(voice.get("text") or "")
+        if not full_text.strip():
+            continue
+        spans = sorted(voice_spans_covered.get(ref, []))
+        if not spans:
+            issues.append(_err(
+                "SPEECH_TEXT_UNCOVERED",
+                f"speech.{ref}",
+                f"Frozen voice '{ref}' has no speech window covering its text",
+            ))
+            continue
+        cursor = 0
+        for s_start, s_end in spans:
+            if s_start != cursor:
+                code = "SPEECH_TEXT_OVERLAP" if s_start < cursor else "SPEECH_TEXT_GAP"
+                issues.append(_err(
+                    code,
+                    f"speech.{ref}",
+                    f"Frozen voice '{ref}' text_span sequence {spans} is not contiguous from 0 to {len(full_text)}",
+                ))
+                break
+            cursor = s_end
+        else:
+            if cursor != len(full_text):
+                issues.append(_err(
+                    "SPEECH_TEXT_GAP",
+                    f"speech.{ref}",
+                    f"Frozen voice '{ref}' text_span ends at {cursor}, expected {len(full_text)}",
+                ))
 
     if max_duration_sec is not None and max_duration_sec > 0:
         ceiling_ms = int(round(float(max_duration_sec) * 1000))
