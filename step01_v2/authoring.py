@@ -279,6 +279,7 @@ def _single_shot_authorization(
     orig_entries=None,
     *,
     state_before: dict | None = None,
+    prev_shot: dict | None = None,
 ) -> dict:
     """Single source of truth for single-shot repair authorization (shared by diagnostics, packet builder, and guard)."""
     target_frame_key, allowed_framing_keys = _allowed_framing_keys(
@@ -292,15 +293,17 @@ def _single_shot_authorization(
         or (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and bool(allowed_framing_keys))
     )
     allow_event_on_visible = exc.code == "VISIBLE_ACTOR_WITHOUT_COVERAGE" and "currently absent" in str(exc)
-    fields: list[str] = []
-    if is_framing_code:
-        fields.append("framing")
-    if is_state_code or allow_event_on_visible:
-        fields.append("events")
-    if allowed_speech_index is not None:
-        fields.append("speech.speaker_visibility")
     entity_kind, entity_id = _extract_entity_identity(exc)
-    timeline = str(original_shot.get("timeline") or "main") if isinstance(original_shot, dict) else "main"
+    timeline = str(original_shot.get("timeline") or "present") if isinstance(original_shot, dict) else "present"
+    prev_timeline = (
+        str(prev_shot.get("timeline") or "present")
+        if isinstance(prev_shot, dict)
+        else None
+    )
+    is_timeline_boundary = (shot_idx == 0) or (prev_timeline is None) or (prev_timeline != timeline)
+
+    # R9.3-E: Authorize targeted move/enter on SPEAKER_VISIBILITY_CONFLICT when NOT on a timeline boundary.
+    allow_event_on_speaker = False
     allowed_event_ops: list[str] = []
     if is_state_code or allow_event_on_visible:
         if exc.code == "INTENT_ACTOR_ABSENT" or allow_event_on_visible:
@@ -309,6 +312,40 @@ def _single_shot_authorization(
             allowed_event_ops.append("set_prop")
         elif exc.code == "INTENT_RESULT_STATE_MISMATCH":
             allowed_event_ops.extend(["enter", "move", "exit", "set_prop"])
+    elif (
+        exc.code == "SPEAKER_VISIBILITY_CONFLICT"
+        and not is_timeline_boundary
+        and entity_id
+        and isinstance(state_before, dict)
+        and isinstance(state_before.get("actors"), dict)
+    ):
+        actor_state = state_before["actors"].get(entity_id)
+        if isinstance(actor_state, dict):
+            if actor_state.get("state") == "absent":
+                allow_event_on_speaker = True
+                allowed_event_ops = ["enter"]
+            elif actor_state.get("space_id"):
+                # Identify camera space from the target/first allowed frame.
+                cam_space = None
+                _entries = orig_entries if orig_entries is not None else _ordered_frame_entries(original_shot)
+                _lookup = dict(_entries) if _entries else {}
+                for _fk in (sorted(allowed_framing_keys) if allowed_framing_keys else ([target_frame_key] if target_frame_key else ["first"])):
+                    _fr = _lookup.get(_fk)
+                    if isinstance(_fr, dict) and isinstance(_fr.get("framing"), dict):
+                        cam_space = _fr["framing"].get("space_id")
+                        if cam_space:
+                            break
+                if cam_space is None or actor_state.get("space_id") != cam_space:
+                    allow_event_on_speaker = True
+                    allowed_event_ops = ["move"]
+
+    fields: list[str] = []
+    if is_framing_code:
+        fields.append("framing")
+    if is_state_code or allow_event_on_visible or allow_event_on_speaker:
+        fields.append("events")
+    if allowed_speech_index is not None:
+        fields.append("speech.speaker_visibility")
     frame_keys = sorted(allowed_framing_keys) if allowed_framing_keys is not None else (
         [target_frame_key] if target_frame_key is not None else []
     )
@@ -326,6 +363,8 @@ def _single_shot_authorization(
         "is_state_code": is_state_code,
         "is_framing_code": is_framing_code,
         "allow_event_on_visible": allow_event_on_visible,
+        "allow_event_on_speaker": allow_event_on_speaker,
+        "is_timeline_boundary": is_timeline_boundary,
         "authorized_fields": fields,
         # R9.3-E unified structured authorization contract
         "error_code": str(getattr(exc, "code", "")),
@@ -341,7 +380,16 @@ def _single_shot_authorization(
     }
 
 
-def _validate_single_shot_patch(original_shot, edit, shot_idx, exc, *, shot_errors: list[dict] | None = None):
+def _validate_single_shot_patch(
+    original_shot,
+    edit,
+    shot_idx,
+    exc,
+    *,
+    shot_errors: list[dict] | None = None,
+    state_before: dict | None = None,
+    prev_shot: dict | None = None,
+):
     """Enforce strict scope, immutable-field, and error-class guardrails before overwriting a shot."""
     if edit == {"abstain": True}:
         raise exc
@@ -373,7 +421,14 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc, *, shot_erro
                 ) from exc
 
     orig_entries = _ordered_frame_entries(original_shot)
-    auth = _single_shot_authorization(original_shot, shot_idx, exc, orig_entries=orig_entries)
+    auth = _single_shot_authorization(
+        original_shot,
+        shot_idx,
+        exc,
+        orig_entries=orig_entries,
+        state_before=state_before,
+        prev_shot=prev_shot,
+    )
     # R9.2.3: union frame/entity permissions when aggregating multiple errors inside the same shot.
     authorized_entities: set[tuple[str | None, str]] = set()
     _primary_kind, _primary_eid = _extract_entity_identity(exc)
@@ -489,6 +544,8 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc, *, shot_erro
     is_state_code = auth["is_state_code"]
     is_framing_code = auth["is_framing_code"]
     allow_event_on_visible = auth["allow_event_on_visible"]
+    allow_event_on_speaker = auth["allow_event_on_speaker"]
+    allowed_event_ops = auth["allowed_event_ops"]
 
     for (fkey, ofr), (_, cfr) in zip(orig_entries, cand_entries):
         if set(cfr.keys()) != set(ofr.keys()):
@@ -520,7 +577,7 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc, *, shot_erro
                 ) from exc
         # Check events permissions
         if cfr.get("events") != ofr.get("events"):
-            if not (is_state_code or allow_event_on_visible):
+            if not (is_state_code or allow_event_on_visible or allow_event_on_speaker):
                 raise SpatialIrError(
                     "LOCAL_REPAIR_REJECTED",
                     exc.path,
@@ -532,6 +589,12 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc, *, shot_erro
                     exc.path,
                     f"Single-shot repair cannot modify events after target frame ({fkey} > {target_frame_key})",
                 ) from exc
+            if allow_event_on_speaker and allowed_framing_keys is not None and fkey not in allowed_framing_keys:
+                raise SpatialIrError(
+                    "LOCAL_REPAIR_REJECTED",
+                    exc.path,
+                    f"Single-shot repair cannot modify unrelated frames.{fkey}.events (allowed: {sorted(allowed_framing_keys)})",
+                ) from exc
             if not isinstance(cfr.get("events"), list):
                 raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Frame events must remain a list") from exc
             if not entity_id and not authorized_entities:
@@ -540,6 +603,35 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc, *, shot_erro
                     exc.path,
                     f"Single-shot repair cannot modify frames.{fkey}.events without a uniquely authorized entity_id",
                 ) from exc
+            if allow_event_on_speaker:
+                orig_evs = ofr.get("events") or []
+                cand_evs = cfr.get("events") or []
+                if len(cand_evs) < len(orig_evs) or cand_evs[: len(orig_evs)] != orig_evs:
+                    raise SpatialIrError(
+                        "LOCAL_REPAIR_REJECTED",
+                        exc.path,
+                        f"SPEAKER_VISIBILITY_CONFLICT repair must preserve existing frames.{fkey}.events verbatim",
+                    ) from exc
+                added_evs = cand_evs[len(orig_evs):]
+                for _ev in added_evs:
+                    if not isinstance(_ev, dict):
+                        raise SpatialIrError(
+                            "LOCAL_REPAIR_REJECTED",
+                            exc.path,
+                            "Added event must be an object",
+                        ) from exc
+                    if _ev.get("op") not in allowed_event_ops:
+                        raise SpatialIrError(
+                            "LOCAL_REPAIR_REJECTED",
+                            exc.path,
+                            f"Event op '{_ev.get('op')}' is not authorized for SPEAKER_VISIBILITY_CONFLICT (allowed: {allowed_event_ops})",
+                        ) from exc
+                    if _ev.get("actor_id") != entity_id:
+                        raise SpatialIrError(
+                            "LOCAL_REPAIR_REJECTED",
+                            exc.path,
+                            f"Added event actor_id '{_ev.get('actor_id')}' does not match authorized entity '{entity_id}'",
+                        ) from exc
             if len(authorized_entities) > 1:
                 _kind_map = {"actor_id": "actor", "prop_id": "prop", "space_id": "space",
                              "actor": "actor", "prop": "prop", "space": "space"}
@@ -1011,10 +1103,15 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                     shot_idx = int(m.group(1))
                     if 0 <= shot_idx < len(current.get("shots", ())):
                         orig_shot = current["shots"][shot_idx]
+                        prev_shot = current["shots"][shot_idx - 1] if shot_idx > 0 else None
                         shot_errors = collect_shot_intent_errors(current, shot_idx)
                         state_before = _frame_state_before(current, shot_idx)
                         auth = _single_shot_authorization(
-                            orig_shot, shot_idx, exc, state_before=state_before,
+                            orig_shot,
+                            shot_idx,
+                            exc,
+                            state_before=state_before,
+                            prev_shot=prev_shot,
                         )
                         allowed_keys = auth["allowed_framing_keys"]
                         allowed_fields = auth["authorized_fields"]
@@ -1023,7 +1120,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                             "error": exc.as_dict(),
                             "shot_index": shot_idx,
                             "shot": deepcopy(orig_shot),
-                            "prev_shot": deepcopy(current["shots"][shot_idx - 1]) if shot_idx > 0 else None,
+                            "prev_shot": deepcopy(prev_shot) if prev_shot is not None else None,
                             "frame_state_before": state_before,
                             "authorization": {
                                 "error_code": auth["error_code"],
@@ -1062,7 +1159,13 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                         edit = request_patch(packet)
                         try:
                             patched_shot = _validate_single_shot_patch(
-                                orig_shot, edit, shot_idx, exc, shot_errors=shot_errors,
+                                orig_shot,
+                                edit,
+                                shot_idx,
+                                exc,
+                                shot_errors=shot_errors,
+                                state_before=state_before,
+                                prev_shot=prev_shot,
                             )
                         except SpatialIrError:
                             _emit_progress(

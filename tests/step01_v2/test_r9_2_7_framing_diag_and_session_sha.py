@@ -35,8 +35,7 @@ def test_r9_2_7_speaker_visibility_unknown_reports_real_cam_space_and_location()
     msg = str(err)
     assert "camera frames space '?'" not in msg
     assert "camera frames space 'other_room'" in msg
-    assert "emit a 'move' event" not in msg
-    assert "events are not authorized" in msg
+    assert "authorized fields" in msg
     assert "/" in msg
 
 

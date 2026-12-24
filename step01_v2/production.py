@@ -1002,24 +1002,29 @@ def _trim_excess_chapter_duration(
         segs = sh.get("segments")
         if isinstance(segs, list) and segs and old_dur > 0:
             n_segs = len(segs)
+            prev_old_end = 0
             prev_end = 0
+            old_seg_spans: list[int] = []
             seg_spans: list[int] = []
             for j, seg in enumerate(segs):
                 if not isinstance(seg, dict):
+                    old_seg_spans.append(1)
                     seg_spans.append(1)
                     continue
+                raw_old_end = int(seg.get("end_ms") or 0)
+                old_seg_spans.append(max(1, raw_old_end - prev_old_end))
+                prev_old_end = raw_old_end
                 if j == n_segs - 1:
                     end_val = new_dur
                 else:
-                    old_end = int(seg.get("end_ms") or 0)
-                    scaled = int(round((old_end * new_dur / old_dur) / 100.0)) * 100
+                    scaled = int(round((raw_old_end * new_dur / old_dur) / 100.0)) * 100
                     min_allowed = prev_end + 1
                     max_allowed = new_dur - (n_segs - 1 - j)
                     end_val = max(min_allowed, min(max_allowed, scaled))
                 seg["end_ms"] = end_val
                 seg_spans.append(max(1, end_val - prev_end))
                 prev_end = end_val
-            # Keep any explicit sample offset_ms strictly inside its resized segment span.
+            # Keep any explicit sample offset_ms proportionally scaled inside its resized segment span.
             frames_obj = sh.get("frames")
             samples = frames_obj.get("samples") if isinstance(frames_obj, dict) else None
             if isinstance(samples, list):
@@ -1028,10 +1033,12 @@ def _trim_excess_chapter_duration(
                         continue
                     s_idx = smp.get("segment_index")
                     if type(s_idx) is int and 0 <= s_idx < len(seg_spans):
+                        old_span = old_seg_spans[s_idx]
                         span = seg_spans[s_idx]
                         off = smp.get("offset_ms")
-                        if isinstance(off, int) and off >= span:
-                            smp["offset_ms"] = max(1, span - 1) if span > 1 else 1
+                        if isinstance(off, int) and old_span > 0:
+                            scaled_off = int(round(off * span / old_span))
+                            smp["offset_ms"] = max(1, min(span - 1, scaled_off)) if span > 1 else 1
     if isinstance(diag_out, dict):
         diag_out.update({
             "status": "trimmed",
@@ -1530,6 +1537,8 @@ def _run_v2_chapter_pipeline_inner(
         # Resume compile repair directly on the verified progressed candidate without re-calling author_cb.
         current_ir = ir
         trial_records: list[dict] = []
+        if trim_diag.get("status") == "duration_infeasible":
+            trial_records.append({"kind": "duration_trim_infeasible", **deepcopy(trim_diag)})
         compiled_ok = False
         acc_resolved: list = []
         acc_patch_history: list = []

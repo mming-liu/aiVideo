@@ -15,6 +15,7 @@ from step01_v2 import authoring as auth_mod
 from step01_v2 import chapter as chapter_mod
 from step01_v2 import production as prod_mod
 from step01_v2.compiler import SpatialIrError
+from tests.step01_v2._factories import fresh_director2
 
 
 # ---------------------------------------------------------------------------
@@ -251,6 +252,7 @@ def test_r9_3_e_run6_run7_speaker_visibility_auth_and_diagnostic_aligned():
             "last": {"framing": {"space_id": "bay", "coverage": "full"}, "visual_note": "b", "events": []},
         },
     }
+    prev_same_lane = {"timeline": "archive_mem"}
     exc = SpatialIrError(
         "SPEAKER_VISIBILITY_CONFLICT",
         "shots[16].speech[0].speaker_visibility",
@@ -258,20 +260,23 @@ def test_r9_3_e_run6_run7_speaker_visibility_auth_and_diagnostic_aligned():
         entity_id="pilot_x",
     )
     auth = auth_mod._single_shot_authorization(
-        shot, 16, exc, state_before={"actors": {"pilot_x": {"space_id": "boat", "region_id": "bow"}}},
+        shot,
+        16,
+        exc,
+        state_before={"actors": {"pilot_x": {"space_id": "boat", "region_id": "bow"}}},
+        prev_shot=prev_same_lane,
     )
     assert auth["error_code"] == "SPEAKER_VISIBILITY_CONFLICT"
     assert auth["timeline"] == "archive_mem"
     assert auth["shot_index"] == 16
     assert auth["entity_id"] == "pilot_x"
-    assert auth["allowed_event_ops"] == []
-    assert "events" not in auth["allowed_fields"]
+    assert auth["allowed_event_ops"] == ["move"]
+    assert "events" in auth["allowed_fields"]
     assert "framing" in auth["allowed_fields"]
     assert "speech.speaker_visibility" in auth["allowed_fields"]
-    assert "frames.*.events" in auth["protected_fields"]
     assert auth["state_before"] == {"actors": {"pilot_x": {"space_id": "boat", "region_id": "bow"}}}
 
-    # Diagnostic from chapter._speaker_visible must read real dataclass attrs and never suggest 'move'.
+    # Diagnostic from chapter._speaker_visible reads real dataclass attrs and points to authorized repair options.
     frame_a = SimpleNamespace(
         t_ms=0,
         actors={"pilot_x": SimpleNamespace(space_id="boat", region_id="bow")},
@@ -287,14 +292,187 @@ def test_r9_3_e_run6_run7_speaker_visibility_auth_and_diagnostic_aligned():
     assert "'boat/bow'" in msg
     assert "space 'bay'" in msg
     assert "'?'" not in msg
-    assert "emit a 'move' event" not in msg
-    assert "events are not authorized" in msg
+    assert "authorized fields" in msg
+
+
+def test_r9_3_e_run7_run8_targeted_move_passes_compile_with_local_repair():
+    """Real compile_with_local_repair accepts a targeted move for SPEAKER_VISIBILITY_CONFLICT (non-boundary)."""
+    ir, plan = fresh_director2()
+    bad = deepcopy(ir)
+    target_idx = next(i for i, sh in enumerate(bad["shots"]) if i > 0 and sh.get("speech"))
+    bad["spaces"].append({"id": "other_room", "kind": "area", "regions": [{"id": "corner"}]})
+    sh = bad["shots"][target_idx]
+    sh["speech"][0]["speaker_visibility"] = "on_screen"
+    sh["speech"][0]["mouth_visibility"] = "visible"
+    sh["speech"][0]["sync_requirement"] = "precise"
+    for fkey in ("first", "last"):
+        sh["frames"][fkey]["framing"] = {"space_id": "other_room", "coverage": "full"}
+    for smp in sh["frames"].get("samples") or []:
+        smp["framing"] = {"space_id": "other_room", "coverage": "full"}
+
+    # Determine offending speaker actor_id from compiler error.
+    with pytest.raises(SpatialIrError) as ei:
+        chapter_mod.compile_chapter(bad, plan)
+    assert ei.value.code == "SPEAKER_VISIBILITY_CONFLICT"
+    actor_id = ei.value.entity_id
+
+    seen_packets: list[dict] = []
+
+    def _move_patch(packet: dict) -> dict:
+        seen_packets.append(packet)
+        fixed = deepcopy(packet["shot"])
+        fkey = packet["authorization"]["frame_keys"][0]
+        if fkey in ("first", "last"):
+            target_events = fixed["frames"][fkey]["events"]
+        else:
+            s_idx = int(fkey.split("[")[1].rstrip("]"))
+            target_events = fixed["frames"]["samples"][s_idx]["events"]
+        target_events.append({
+            "op": "move",
+            "actor_id": actor_id,
+            "to": {"space_id": "other_room", "region_id": "corner"},
+            "basis": "speaker enters camera room",
+        })
+        return {"shot_index": packet["shot_index"], "shot": fixed}
+
+    compiled = auth_mod.compile_with_local_repair(bad, plan, _move_patch, limit=2)
+    assert compiled is not None
+    assert len(seen_packets) == 1
+    assert seen_packets[0]["authorization"]["allowed_event_ops"] == ["move"]
+    assert "events" in seen_packets[0]["authorization"]["allowed_fields"]
+
+
+def test_r9_3_e_speaker_visibility_rejections_absent_present_boundary_and_other_actor():
+    """Verify strict fail-closed matrix: absent+move, present+enter, timeline boundary, other actor, locked speech."""
+    orig_shot = {
+        "duration_ms": 6000,
+        "timeline": "archive_mem",
+        "segments": [{"end_ms": 6000, "motion": "talk"}],
+        "speech": [{
+            "voice_ref": "COMMS_1",
+            "text_span": [0, 4],
+            "start_ms": 0,
+            "end_ms": 2000,
+            "speaker_visibility": "on_screen",
+            "mouth_visibility": "visible",
+            "sync_requirement": "precise",
+        }],
+        "frames": {
+            "first": {"framing": {"space_id": "bay", "coverage": "full"}, "visual_note": "a", "events": []},
+            "last": {"framing": {"space_id": "bay", "coverage": "full"}, "visual_note": "b", "events": []},
+        },
+    }
+    prev_same = {"timeline": "archive_mem"}
+    prev_diff = {"timeline": "present"}
+    exc = SpatialIrError(
+        "SPEAKER_VISIBILITY_CONFLICT",
+        "shots[16].speech[0].speaker_visibility",
+        "actor view is unknown",
+        entity_id="pilot_x",
+    )
+
+    # 1) absent actor emitting 'move' -> rejected (only 'enter' allowed)
+    cand_move = deepcopy(orig_shot)
+    cand_move["frames"]["first"]["events"] = [{
+        "op": "move", "actor_id": "pilot_x", "to": {"space_id": "bay", "region_id": "main"}, "basis": "bad move",
+    }]
+    with pytest.raises(SpatialIrError) as ei1:
+        auth_mod._validate_single_shot_patch(
+            orig_shot, {"shot_index": 16, "shot": cand_move}, 16, exc,
+            state_before={"actors": {"pilot_x": {"state": "absent"}}}, prev_shot=prev_same,
+        )
+    assert ei1.value.code == "LOCAL_REPAIR_REJECTED"
+    assert "not authorized" in str(ei1.value)
+
+    # 2) present actor repeating 'enter' -> rejected (only 'move' allowed)
+    cand_enter = deepcopy(orig_shot)
+    cand_enter["frames"]["first"]["events"] = [{
+        "op": "enter", "actor_id": "pilot_x", "to": {"space_id": "bay", "region_id": "main"}, "basis": "bad enter",
+    }]
+    with pytest.raises(SpatialIrError) as ei2:
+        auth_mod._validate_single_shot_patch(
+            orig_shot, {"shot_index": 16, "shot": cand_enter}, 16, exc,
+            state_before={"actors": {"pilot_x": {"space_id": "boat", "region_id": "bow"}}}, prev_shot=prev_same,
+        )
+    assert ei2.value.code == "LOCAL_REPAIR_REJECTED"
+    assert "not authorized" in str(ei2.value)
+
+    # 3) timeline boundary first frame -> rejected for both move & enter
+    for cand in (cand_move, cand_enter):
+        with pytest.raises(SpatialIrError) as ei3:
+            auth_mod._validate_single_shot_patch(
+                orig_shot, {"shot_index": 16, "shot": cand}, 16, exc,
+                state_before={"actors": {"pilot_x": {"space_id": "boat", "region_id": "bow"}}}, prev_shot=prev_diff,
+            )
+        assert ei3.value.code == "LOCAL_REPAIR_REJECTED"
+        assert "does not authorize modifying frames.first.events" in str(ei3.value)
+
+    # 4) modifying another actor -> rejected
+    cand_other = deepcopy(orig_shot)
+    cand_other["frames"]["first"]["events"] = [{
+        "op": "move", "actor_id": "bystander", "to": {"space_id": "bay", "region_id": "main"}, "basis": "wrong actor",
+    }]
+    with pytest.raises(SpatialIrError) as ei4:
+        auth_mod._validate_single_shot_patch(
+            orig_shot, {"shot_index": 16, "shot": cand_other}, 16, exc,
+            state_before={"actors": {"pilot_x": {"space_id": "boat", "region_id": "bow"}}}, prev_shot=prev_same,
+        )
+    assert ei4.value.code == "LOCAL_REPAIR_REJECTED"
+    assert "does not match authorized entity" in str(ei4.value)
+
+    # 5) unauthorized speech field edit (text_span) -> rejected
+    cand_speech = deepcopy(orig_shot)
+    cand_speech["speech"][0]["text_span"] = [0, 2]
+    with pytest.raises(SpatialIrError) as ei5:
+        auth_mod._validate_single_shot_patch(
+            orig_shot, {"shot_index": 16, "shot": cand_speech}, 16, exc,
+            state_before={"actors": {"pilot_x": {"space_id": "boat", "region_id": "bow"}}}, prev_shot=prev_same,
+        )
+    assert ei5.value.code == "LOCAL_REPAIR_REJECTED"
+    assert "immutable speech field 'text_span'" in str(ei5.value)
+
+
+def test_r9_3_d_proportional_sample_offset_scaling():
+    """Resizing segments scales multiple sample offset_ms proportionally without collapsing them."""
+    ir = {
+        "shots": [
+            {
+                "duration_ms": 10_000,
+                "segments": [{"end_ms": 10_000, "motion": "pan"}],
+                "frames": {
+                    "first": {"framing": {"space_id": "room", "coverage": "full"}, "visual_note": "a", "events": []},
+                    "samples": [
+                        {"segment_index": 0, "offset_ms": 2000, "framing": {"space_id": "room", "coverage": "full"}, "visual_note": "s1", "events": []},
+                        {"segment_index": 0, "offset_ms": 6000, "framing": {"space_id": "room", "coverage": "full"}, "visual_note": "s2", "events": []},
+                        {"segment_index": 0, "offset_ms": 9000, "framing": {"space_id": "room", "coverage": "full"}, "visual_note": "s3", "events": []},
+                    ],
+                    "last": {"framing": {"space_id": "room", "coverage": "full"}, "visual_note": "b", "events": []},
+                },
+            },
+            {
+                "duration_ms": 5000,
+                "segments": [{"end_ms": 5000, "motion": "end"}],
+                "frames": {
+                    "first": {"framing": {"space_id": "room", "coverage": "full"}, "visual_note": "a", "events": []},
+                    "last": {"framing": {"space_id": "room", "coverage": "full"}, "visual_note": "b", "events": []},
+                },
+            },
+        ]
+    }
+    diag: dict = {}
+    trimmed = prod_mod._trim_excess_chapter_duration(ir, max_duration_sec=10.0, diag_out=diag)
+    assert diag["status"] == "trimmed"
+    offs = [s["offset_ms"] for s in trimmed["shots"][0]["frames"]["samples"]]
+    span = trimmed["shots"][0]["segments"][0]["end_ms"]
+    assert all(1 <= o < span for o in offs)
+    assert offs[0] < offs[1] < offs[2]
 
 
 def test_r9_3_e_run8_local_repair_rejection_preserves_both_errors():
     """Real _validate_single_shot_patch rejection keeps __cause__ and production preserves both errors."""
     orig_shot = {
         "duration_ms": 6000,
+        "timeline": "present",
         "segments": [{"end_ms": 6000, "motion": "talk"}],
         "speech": [{
             "voice_ref": "COMMS_1",
@@ -321,11 +499,13 @@ def test_r9_3_e_run8_local_repair_rejection_preserves_both_errors():
         "op": "move",
         "actor_id": "pilot_x",
         "to": {"space_id": "bay", "region_id": "main"},
-        "basis": "unauthorized move",
+        "basis": "unauthorized move on timeline boundary",
     }]
     with pytest.raises(SpatialIrError) as ei:
         auth_mod._validate_single_shot_patch(
             orig_shot, {"shot_index": 16, "shot": bad_cand}, 16, orig_err,
+            state_before={"actors": {"pilot_x": {"space_id": "boat", "region_id": "bow"}}},
+            prev_shot={"timeline": "archive_mem"},
         )
     rej_err = ei.value
     assert rej_err.code == "LOCAL_REPAIR_REJECTED"
