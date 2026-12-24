@@ -345,8 +345,27 @@ def _apply_events(events, actors, props, vehicles, origins, names, spaces, regio
         if key[0] == "actor":
             before = actors[entity]
             if (op == "enter") != (before is None):
-                raise SpatialIrError("INVALID_ACTOR_LIFECYCLE", where,
-                                     "Only enter may change an absent actor; move and exit require presence")
+                allowed_ops = ["enter"] if before is None else ["move", "exit"]
+                before_presence = "absent" if before is None else "present"
+                before_loc = before.legacy_key() if before is not None else None
+                raise SpatialIrError(
+                    "INVALID_ACTOR_LIFECYCLE",
+                    where,
+                    f"Only enter may change an absent actor; move and exit require presence "
+                    f"(actor_id={entity!r}, before_presence={before_presence!r}, "
+                    f"requested_op={op!r}, allowed_ops={allowed_ops})",
+                    entity_id=entity,
+                    evidence={
+                        "actor_id": entity,
+                        "before_presence": before_presence,
+                        "before_location": before_loc,
+                        "requested_op": op,
+                        "allowed_ops": allowed_ops,
+                        "frame_id": frame_id,
+                        "prev_frame_id": prev_id,
+                        "path": where,
+                    },
+                )
             if target != before:
                 transitions.append({"name": names[entity]["name"], "start": prev_id, "end": frame_id,
                                     "from": before.legacy_key() if before else "absent",
@@ -534,6 +553,33 @@ def _validate_frame_intent(
                 f"or emit a move event into '{snapshot.framing.space_id}', "
                 f"or move '{aid}' to mentioned_only_actors if off-screen",
                 entity_id=aid,
+            )
+
+    # R9.5-B: mentioned_only_actors MUST be mutually exclusive with replayed on_screen visibility
+    # (closes the Run 10 shot-19 false-resurrection hole where an absent actor gets entered anyway).
+    for aid in mentioned_only:
+        if snapshot.view_of_actor(aid) == "on_screen":
+            msg = (
+                f"Actor '{aid}' declared in mentioned_only_actors is actually on_screen "
+                f"according to the replayed ledger and framing; keep absent/off-screen "
+                f"or remove from mentioned_only_actors"
+            )
+            if _intent_error_sink is not None:
+                _intent_error_sink.append({
+                    "code": "INTENT_CONFLICT",
+                    "path": f"{path}.mentioned_only_actors",
+                    "entity_id": aid,
+                    "entity_kind": "actor",
+                    "frame_key": _frame_key,
+                    "message": msg,
+                })
+                continue
+            raise SpatialIrError(
+                "INTENT_CONFLICT",
+                f"{path}.mentioned_only_actors",
+                msg,
+                entity_id=aid,
+                evidence={"actor_id": aid, "replayed_view": "on_screen", "frame_key": _frame_key},
             )
 
     for pid in active_props:

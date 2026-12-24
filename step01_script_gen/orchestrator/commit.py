@@ -1052,21 +1052,47 @@ def _finalize_terminal_blocked_commit(
     return script, summary
 
 
-def _hydrate_missing_audit_repair_targets(audit: dict | None, shots_by_id: dict) -> int:
-    """R9.4-2: deterministically hydrate empty repair_targets for structured prop/layout audit issues.
+def _hydrate_missing_audit_repair_targets(
+    audit: dict | None,
+    shots_by_id: dict,
+    *,
+    source_ir: dict | None = None,
+) -> int:
+    """R9.4-2 / R9.5-F: strictly hydrate empty repair_targets for structured blocking prop/layout issues.
 
-    Zero regex, zero guessing: only hydrates when `shot_id` exists in `shots_by_id` and
-    `entity_id` is non-empty. Never overwrites existing `repair_targets`.
+    Zero regex, zero guessing:
+    - Skips non-blocking (advisory) issues and explicit non-repairable return_path verdicts.
+    - Requires matching source_revision when both issue and audit specify one.
+    - Requires explicit frame_id in ("ff", "lf") (never defaults uncertain frame_id to "ff").
+    - Verifies target field & frame exist on the shot.
+    - When `source_ir` is provided, reuses `target_entity()` to verify unique entity kind matches
+      the issue category (prop issues MUST resolve to a prop; layout issues to an actor).
     """
     if not isinstance(audit, dict) or not isinstance(audit.get("issues"), list):
         return 0
     _PROP_CODES = {"PROP_CONTINUITY", "model_audit_PROP_CONTINUITY"}
     _LAYOUT_CODES = {"SUBJECT_MISSING_FROM_LAYOUT", "model_audit_SUBJECT_MISSING_FROM_LAYOUT"}
+    _NON_REPAIRABLE_PATHS = {"replan_or_voice_budget", "roster_entity_sync", "hard_block"}
+    audit_rev = str(audit.get("input_revision") or "").strip()
     hydrated = 0
+    target_entity_fn = None
+    if isinstance(source_ir, dict):
+        from step01_v2.repair_event_scope import target_entity as _te
+        target_entity_fn = _te
+
     for issue in audit["issues"]:
         if not isinstance(issue, dict):
             continue
         if issue.get("repair_targets"):
+            continue
+        sev = str(issue.get("severity") or "").strip().lower()
+        if sev and sev != "blocking":
+            continue
+        ret_path = str(issue.get("return_path") or "").strip().lower()
+        if ret_path in _NON_REPAIRABLE_PATHS:
+            continue
+        issue_rev = str(issue.get("source_revision") or "").strip()
+        if audit_rev and issue_rev and issue_rev != audit_rev:
             continue
         code = str(issue.get("code") or "")
         if code not in _PROP_CODES and code not in _LAYOUT_CODES:
@@ -1079,13 +1105,27 @@ def _hydrate_missing_audit_repair_targets(audit: dict | None, shots_by_id: dict)
         )
         if not sid_key:
             continue
+        shot = shots_by_id.get(sid_key)
+        if not isinstance(shot, dict):
+            continue
         ent_id = str(issue.get("entity_id") or "").strip()
         if not ent_id:
             continue
-        raw_fid = str(issue.get("frame_id") or "ff").strip().lower()
-        fid = raw_fid if raw_fid in ("ff", "lf") else "ff"
-        field_prefix = "frame_prop_states" if code in _PROP_CODES else "frame_layouts"
-        issue["repair_targets"] = [{"shot_id": raw_sid, "field_path": f"{field_prefix}.{fid}"}]
+        raw_fid = str(issue.get("frame_id") or "").strip().lower()
+        if raw_fid not in ("ff", "lf"):
+            # Never default an uncertain/missing frame_id to "ff".
+            continue
+        is_prop = code in _PROP_CODES
+        field_prefix = "frame_prop_states" if is_prop else "frame_layouts"
+        field_map = shot.get(field_prefix)
+        if not isinstance(field_map, dict) or raw_fid not in field_map:
+            continue
+        if target_entity_fn is not None:
+            expected_kind = "prop" if is_prop else "actor"
+            resolved = target_entity_fn(source_ir, shot, (field_prefix, raw_fid), ent_id)
+            if resolved is None or resolved[0] != expected_kind:
+                continue
+        issue["repair_targets"] = [{"shot_id": raw_sid, "field_path": f"{field_prefix}.{raw_fid}"}]
         issue["repairable"] = True
         hydrated += 1
     return hydrated
@@ -1848,7 +1888,14 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         }
         if isinstance(script.get("hook"), dict):
             _shots_by_id_pre["hook"] = script["hook"]
-        _hydrated_cnt = _hydrate_missing_audit_repair_targets(audit, _shots_by_id_pre)
+        _source_ir_pre = (
+            director_repair.source_for(script)
+            if (director_repair is not None and hasattr(director_repair, "source_for"))
+            else None
+        )
+        _hydrated_cnt = _hydrate_missing_audit_repair_targets(
+            audit, _shots_by_id_pre, source_ir=_source_ir_pre,
+        )
         if _hydrated_cnt > 0:
             _mrt._logger.info(
                 "[COMMIT] 已按结构化字段确定性补全 %d 条审计 repair_targets" % _hydrated_cnt

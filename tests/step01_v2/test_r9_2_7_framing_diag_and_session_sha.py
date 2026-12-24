@@ -35,7 +35,7 @@ def test_r9_2_7_speaker_visibility_unknown_reports_real_cam_space_and_location()
     msg = str(err)
     assert "camera frames space '?'" not in msg
     assert "camera frames space 'other_room'" in msg
-    assert "authorized fields" in msg
+    assert "prefer non-ledger framing repair first" in msg
     assert "/" in msg
 
 

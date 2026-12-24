@@ -168,8 +168,8 @@ def test_r9_4_2_hydrate_prop_continuity_and_grant_prop_event_scope():
             },
         ]
     }
-    shots_by_id = {f"shot_{i + 1}": sh for i, sh in enumerate(source["shots"])}
-    hydrated = commit_mod._hydrate_missing_audit_repair_targets(audit, shots_by_id)
+    shots_by_id = {f"shot_{i + 1}": sh for i, sh in enumerate(compiled["shots"])}
+    hydrated = commit_mod._hydrate_missing_audit_repair_targets(audit, shots_by_id, source_ir=source)
     assert hydrated == 2
     prop_issue = audit["issues"][0]
     assert prop_issue["repair_targets"] == [{"shot_id": "2", "field_path": "frame_prop_states.lf"}]

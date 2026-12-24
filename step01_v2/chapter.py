@@ -107,9 +107,10 @@ def _speaker_visible(shot, token, actor_id, path):
                     f"Window contradicts the known framing of the speaker "
                     f"(actor '{actor_id}' is at {loc_text} while camera frames space '{cam_space}', "
                     f"so framing view is 'unknown'; positive on_screen framing evidence is required "
-                    f"for on_screen speech; resolve according to the repair packet's authorized fields "
-                    f"and event ops—e.g. add explicit additional_views + visible_actor_ids on framing, "
-                    f"emit an authorized 'move' event for '{actor_id}' into '{cam_space}' when permitted, "
+                    f"for on_screen speech; prefer non-ledger framing repair first "
+                    f"(add explicit additional_views + visible_actor_ids on framing); only emit an "
+                    f"authorized 'move' event when there is independent narrative evidence of movement "
+                    f"(never relocate an actor into water or unrelated space just for framing), "
                     f"or change speaker_visibility to 'off_screen' only when genuinely off-screen)"
                 )
             else:

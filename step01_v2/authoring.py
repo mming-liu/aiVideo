@@ -366,7 +366,7 @@ def _single_shot_authorization(
         "allow_event_on_speaker": allow_event_on_speaker,
         "is_timeline_boundary": is_timeline_boundary,
         "authorized_fields": fields,
-        # R9.3-E unified structured authorization contract
+        # R9.3-E / R9.5-B unified structured authorization contract
         "error_code": str(getattr(exc, "code", "")),
         "timeline": timeline,
         "shot_index": shot_idx,
@@ -377,6 +377,12 @@ def _single_shot_authorization(
         "allowed_fields": list(fields),
         "allowed_event_ops": allowed_event_ops,
         "protected_fields": protected_fields,
+        "prefer_non_ledger_framing": exc.code == "SPEAKER_VISIBILITY_CONFLICT",
+        "repair_priority": (
+            ["framing_additional_views", "authorized_event", "off_screen"]
+            if exc.code == "SPEAKER_VISIBILITY_CONFLICT"
+            else list(fields)
+        ),
     }
 
 
@@ -1132,6 +1138,8 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                                 "allowed_fields": list(auth["allowed_fields"]),
                                 "allowed_event_ops": list(auth["allowed_event_ops"]),
                                 "protected_fields": list(auth["protected_fields"]),
+                                "prefer_non_ledger_framing": bool(auth.get("prefer_non_ledger_framing")),
+                                "repair_priority": list(auth.get("repair_priority") or []),
                             },
                             "spaces": deepcopy(current.get("spaces", [])),
                             "actors": deepcopy(current.get("actors", [])),

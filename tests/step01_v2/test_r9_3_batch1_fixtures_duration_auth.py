@@ -292,7 +292,7 @@ def test_r9_3_e_run6_run7_speaker_visibility_auth_and_diagnostic_aligned():
     assert "'boat/bow'" in msg
     assert "space 'bay'" in msg
     assert "'?'" not in msg
-    assert "authorized fields" in msg
+    assert "prefer non-ledger framing repair first" in msg
 
 
 def test_r9_3_e_run7_run8_targeted_move_passes_compile_with_local_repair():
