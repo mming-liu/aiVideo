@@ -360,3 +360,37 @@ def test_r10_3_skeleton_rejects_invalid_mouth_blocks():
     errs = skel_mod.validate_author_skeleton(skel, plan)
     assert any("mouth_blocks[0].actor_id" in e["path"] for e in errs)
     assert any("mouth_blocks[1]" in e["path"] and e["code"] == "INVALID_TIME" for e in errs)
+
+
+# ---------------------------------------------------------------------------
+# R10.4: Single-source MIN_SHOT_DURATION_SEC check for non-final shots
+# ---------------------------------------------------------------------------
+
+def test_r10_4_skeleton_rejects_non_final_shot_below_min_duration():
+    """Non-final shot at 3000ms MUST fail with shot_duration_below_min; 3500ms and final shot <3500ms pass."""
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    assert len(skel["shots"]) >= 2
+
+    # Non-final shot below 3500ms -> rejected.
+    orig_first = skel["shots"][0]["duration_ms"]
+    skel["shots"][0]["duration_ms"] = 3000
+    errs = skel_mod.validate_author_skeleton(skel, plan)
+    assert any(
+        e["code"] == "shot_duration_below_min" and e["path"] == "shots[0].duration_ms"
+        for e in errs
+    )
+
+    # Raising non-final shot to 3500ms clears shot_duration_below_min.
+    skel["shots"][0]["duration_ms"] = 3500
+    errs = skel_mod.validate_author_skeleton(skel, plan)
+    assert not any(
+        e["code"] == "shot_duration_below_min" and e["path"] == "shots[0].duration_ms"
+        for e in errs
+    )
+
+    # Final shot below 3500ms is allowed and must not trigger shot_duration_below_min.
+    skel["shots"][0]["duration_ms"] = orig_first
+    skel["shots"][-1]["duration_ms"] = 3000
+    errs = skel_mod.validate_author_skeleton(skel, plan)
+    assert not any(e["code"] == "shot_duration_below_min" for e in errs)

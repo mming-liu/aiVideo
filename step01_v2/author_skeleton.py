@@ -9,6 +9,7 @@ from copy import deepcopy
 from typing import Any
 
 from shared import speech_execution as speech
+from step01_script_gen.quality_issues import MIN_SHOT_DURATION_SEC
 from .authoring import authoring_voice_index
 from .compiler import (
     DIRECTOR_SCHEMA,
@@ -43,7 +44,7 @@ AUTHOR_SKELETON_PROMPT = """你为通用中文短视频流水线编写导演 IR 
    - 三元组一致规则：mouth_visibility="visible" 时 speaker_visibility 必须为 "on_screen"；speaker_visibility="off_screen" 或 mouth_visibility="out_of_frame" 时 sync_requirement 必须为 "none"；
    - mouth_blocks（可选）每项 {"actor_id":<已注册角色ID>,"start_ms":<整数>,"end_ms":<整数>,"reason":<非空说明>}，满足 0 <= start_ms < end_ms <= duration_ms；
    - 每条 speech 窗口时长 (end_ms - start_ms) 须覆盖声音索引对应的 estimated_full_duration_ms；若单镜预算放不下，按原文句末边界拆分为连续 text_span 并顺延分配到相邻镜头，并保证每条冻结声音的 text_span 全章连续完整覆盖；
-   - 全章总 duration_ms 控制在章节时长上限以内并留出安全余量。
+   - 非末镜 duration_ms 至少为 3500ms（3.5s），全章总 duration_ms 控制在章节时长上限以内并留出安全余量。
 只输出上述骨架 JSON 对象。"""
 
 AUTHOR_DETAIL_PROMPT = """你为通用中文短视频流水线基于「锁定骨架」填充导演 IR 的逐镜画面与事件（Pass 2）。只输出一个 JSON 对象，不用围栏。
@@ -181,6 +182,7 @@ def validate_author_skeleton(
         return issues
 
     total_ms = 0
+    min_non_final_ms = int(round(float(MIN_SHOT_DURATION_SEC) * 1000))
     prev_lane = PRESENT
     used_flashbacks: set[str] = set()
     beat_count = len(frozen_plan.get("shot_beats") or []) if isinstance(frozen_plan, dict) else 0
@@ -200,6 +202,13 @@ def validate_author_skeleton(
         except SpatialIrError as exc:
             issues.append(_err(exc.code, exc.path, str(exc)))
             dur_ms = 0
+        if dur_ms > 0 and idx < len(shots) - 1 and dur_ms < min_non_final_ms:
+            issues.append(_err(
+                "shot_duration_below_min",
+                f"{where}.duration_ms",
+                f"非末镜时长 {dur_ms}ms 低于最低要求 {min_non_final_ms}ms（{MIN_SHOT_DURATION_SEC:.1f}s）",
+                f"Set non-final shot duration_ms to at least {min_non_final_ms}ms or merge with an adjacent shot",
+            ))
 
         lane = str(sh.get("timeline") or PRESENT)
         if lane not in valid_lanes:
