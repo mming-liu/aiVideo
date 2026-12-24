@@ -443,7 +443,7 @@ with (patch.object(socket.socket, "connect", offline), patch.object(socket.socke
         '值班员甲问：“封条还在吗？”技术员丙答：“在。”',
         plan=plan, bind_identity=True, prior_handoff_revision="", director_repair=session)
 assert source == source_before
-assert session.audit_calls == 1 and len(calls) == 1, (session.last_rejection, result)
+assert (session.audit_calls + session.pre_audit_calls) == 1 and len(calls) == 1, (session.last_rejection, result)
 if not adopt:
     assert result["status"] == "BLOCK" and not rt.OUTPUT_FILE.is_file(), result
     assert any(i["code"] == "DIRECTOR_REQUIRED_HANDOFF_UNPROVEN" for i in result["blocking"]), result

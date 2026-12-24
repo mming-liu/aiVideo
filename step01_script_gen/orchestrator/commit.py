@@ -1610,6 +1610,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 _pre_kwargs = {"round_no": 0}
                 if hasattr(director_repair, "source_for"):
                     _pre_kwargs["require_source_revision"] = True
+                if hasattr(director_repair, "pre_audit_calls"):
+                    _pre_kwargs["pre_audit"] = True
                 if hasattr(director_repair, "repair_audit_groups"):
                     _pre_repaired, _pre_group_outcomes = director_repair.repair_audit_groups(
                         script, _stamped_q_blocking, **_pre_kwargs,

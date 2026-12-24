@@ -23,7 +23,12 @@ AUDIT_REPAIR_PROMPT = """
 只修改 allowed_updates 明列的路径。仅对 allow_samples_insert 明列的路径可改用 {"path":"...frames.samples","insert":整数下标,"value":新的一帧}。
 events 的 value 必须是 JSON 数组，framing 的 value 必须是 JSON 对象；不能给它们加一层引号。不写完整剧本或派生字段。不得修改角色、资产、声音、节拍、时长、事件顺序之外的事实。人物移动的画面与真实位置一致；说话者若确在画外，画面不出现其名字，台词保留。
 真正离开本段叙事空间且不再在场的人用 exit；只是出画或遮挡不能 exit，重新到场用 enter。
-随车移动用 move_vehicle 更新车的外部位置，人在车内保持原座位，不把驾驶人 move 到道路。每一帧中同一实体只能有一个终态。需要中间状态时使用真实可见的段内采样，保留所有必要的交接，不挪用台词时间。"""
+随车移动用 move_vehicle 更新车的外部位置，人在车内保持原座位，不把驾驶人 move 到道路。每一帧中同一实体只能有一个终态。需要中间状态时使用真实可见的段内采样，保留所有必要的交接，不挪用台词时间。
+事件对象必须严格遵循以下精确字段契约（键名为 `op`，不得使用平铺的 `space_id`/`region_id` 或 `type`）：
+- enter / move：{"op":"enter"|"move","actor_id":<角色ID>,"to":{"space_id":<空间ID>,"region_id":<区域ID>},"basis":<依据>}
+- exit：{"op":"exit","actor_id":<角色ID>,"basis":<依据>}
+- move_vehicle：{"op":"move_vehicle","space_id":<载具空间ID>,"from"?:{"space_id":<非载具空间ID>,"region_id":<区域ID>},"to":{"space_id":<非载具空间ID>,"region_id":<区域ID>},"basis":<依据>}
+- set_prop：{"op":"set_prop","prop_id":<道具ID>,"to":{"state":"held","actor_id":<角色ID>}|{"state":"placed","location":{"space_id":<空间ID>,"region_id":<区域ID>}},"basis":<依据>}"""
 
 AUDIT_REPAIR_PROMPT += (
     "\n" + FRAME_GUIDANCE + "\n" + HANDOFF_GUIDANCE
@@ -565,7 +570,8 @@ class DirectorRepair:
     """Adapter for the existing commit/audit loop; no model or file API inside."""
 
     def __init__(self, source, plan, *, request_compile_patch, request_audit_patch,
-                 compile_limit=4, audit_limit=2, record=None, compile_session=None):
+                 compile_limit=4, audit_limit=2, pre_audit_repair_limit=2,
+                 record=None, compile_session=None):
         if source.get("schema") != DIRECTOR_SCHEMA or type(audit_limit) is not int or not 0 <= audit_limit <= 2:
             raise ValueError("Director repair requires IR/2 and a maximum of two audit repair rounds")
         self._initial = deepcopy(source)
@@ -576,8 +582,10 @@ class DirectorRepair:
         self._compile_limit = compile_limit
         self._compile_session = compile_session
         self.audit_limit = audit_limit
+        self.pre_audit_repair_limit = max(0, int(pre_audit_repair_limit))
         self._sources = {}
         self.audit_calls = 0
+        self.pre_audit_calls = 0
         self.last_rejection = ""
         self.audit_telemetry = []
         self.last_compile_progress: dict = {}
@@ -649,10 +657,17 @@ class DirectorRepair:
         )
         return bool(scopes and (allowed or insert))
 
-    def repair_audit_candidate(self, candidate, blocking, *, round_no, require_source_revision: bool = False):
+    def repair_audit_candidate(
+        self, candidate, blocking, *, round_no, require_source_revision: bool = False,
+        pre_audit: bool = False,
+    ):
         self.last_rejection = ""
         original = self.source_for(candidate)
-        if self.audit_calls >= self.audit_limit:
+        if pre_audit:
+            if self.pre_audit_calls >= self.pre_audit_repair_limit:
+                self.last_rejection = "pre_audit_repair_cap"
+                return None
+        elif self.audit_calls >= self.audit_limit:
             self.last_rejection = "audit_repair_cap"
             return None
         @cache
@@ -738,7 +753,10 @@ class DirectorRepair:
             "allowed_updates": list(packet["allowed_updates"]),
             "event_scopes": deepcopy(packet["event_scopes"]),
         })
-        self.audit_calls += 1
+        if pre_audit:
+            self.pre_audit_calls += 1
+        else:
+            self.audit_calls += 1
         response = self._request_audit(deepcopy(packet))
         if response == {"abstain": True}:
             self.last_rejection = "model_abstained"
@@ -780,7 +798,10 @@ class DirectorRepair:
             self._record("rejected_patch", rejection)
             return None
 
-    def repair_audit_groups(self, candidate, blocking, *, round_no, require_source_revision: bool = False):
+    def repair_audit_groups(
+        self, candidate, blocking, *, round_no, require_source_revision: bool = False,
+        pre_audit: bool = False,
+    ):
         """R8-08/R9-B3-2: repair blocking issues grouped by (timeline, entity_id) with independent accept/rollback per group."""
         original = self.source_for(candidate)
         raw_groups = group_blocking_by_entity_timeline(original, blocking or [])
@@ -860,7 +881,16 @@ class DirectorRepair:
             return refreshed, dropped
 
         for grp in groups:
-            if self.audit_calls >= self.audit_limit:
+            if pre_audit:
+                if self.pre_audit_calls >= self.pre_audit_repair_limit:
+                    outcomes.append({
+                        "timeline": grp["timeline"],
+                        "entity_id": grp["entity_id"],
+                        "first_failing_shot_id": grp["first_failing_shot_id"],
+                        "status": "skipped_budget",
+                    })
+                    continue
+            elif self.audit_calls >= self.audit_limit:
                 outcomes.append({
                     "timeline": grp["timeline"],
                     "entity_id": grp["entity_id"],
@@ -883,6 +913,7 @@ class DirectorRepair:
             updated_cand = self.repair_audit_candidate(
                 current, grp_issues, round_no=round_no,
                 require_source_revision=require_source_revision,
+                pre_audit=pre_audit,
             )
             if updated_cand is not None:
                 current = updated_cand
