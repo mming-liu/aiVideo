@@ -197,9 +197,9 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
    先后、因果清楚），和一段直接证明它的原文逐字 `evidence`；不要拿同场的别件事作依据。
    - 从原文的因果反查覆盖：下一动作取决于哪条答复、判断、指令或可见结果？若结尾涉及转移，
      交代清楚谁/什么被带走即可，不必拍全准备和途中。别把必要信息只留在事件摘要或节拍目的里。
-   - `voice`：只听所选 `voice_text` 就能听懂该事实，包括谁说、说了什么、否定或条件。问句
-     不是答句，通报不是下一条指令；一段话只覆盖前半件事，就分开选承载，不把后半件挂上去。
-      当一条必达事实的原文证据包含「前置提醒/提问 + 回应」两句关键对话时，必须同时在 `evidence` 摘录两句原话，且 `voice_text` 须完整承载因果对话（并通过 `carriers` 绑定），严禁只留回应句而省略前提。
+   - `voice`：只听所选 `voice_text` 就能听懂该事实，包括谁说、说了什么、否定或条件。问句承载提问，
+     答句承载答复，通报承载通报内容；一段话覆盖前半件事时，为前后两半分别选择承载节拍。
+     当一条必达事实涉及「前置语句（提醒、提问、警告、威胁、条件或指令）+ 回应/结果」的因果对话时，须在 `evidence` 中完整摘录前置句与回应句两句原文，并将两句一并写入节拍 `voice_text` 且通过 `carriers` 完整绑定。
    - `visual`：只看具体动作和可见结果便能理解该事实；不能把泛化反应当作具体答复或指令。
    - 核对每条节拍的 `purpose` 与实选载体一致。给主承载的 `event` / `beat`（从 1 起）和
      `carrier`（`voice` 对应有原话的节拍，`visual` 对应可拍动作）。只有多个既有节拍确实
@@ -518,8 +518,9 @@ def answer_problems(
                 _p.append(_rec(
                     "lightweight_fact_voice_uncovered",
                     _fp + ".carrier",
-                    "事实 %d 声明由声音承载，但绑定节拍的 voice_text 未覆盖其 claim 或 evidence 核心词；"
-                    "若原文包含前置提醒/提问+回应，须将前提句一并写入节拍台词并通过 carriers 绑定%s"
+                    "事实 %d 声明由声音承载；绑定节拍的 voice_text 需要完整承载 claim 与 evidence 对应的原话。"
+                    "当原文涉及「前置语句（提醒、提问、警告、威胁、条件或指令）+ 回应/结果」的因果对话时，"
+                    "将前置句与回应句一并写入节拍 voice_text 并通过 carriers 完整绑定%s"
                     % (_fi, _q_suffix),
                     detail={
                         "fact_index": _fi,
@@ -590,8 +591,9 @@ def answer_problems(
                                    "、".join(f"「{uq[:30]}」" for uq in _unmatched)))
                         else:
                             _carriers_hint = (
-                                "；请将缺失的前置提醒/提问句一并写入节拍 voice_text 并通过 "
-                                "`carriers` 列出全部承载节拍（第一项与顶层 event/beat 一致）")
+                                "；请将缺失引文中的前置语句（提醒、提问、警告、威胁、条件或指令）"
+                                "与回应/结果句完整写入对应节拍 voice_text，并通过 `carriers` 列出"
+                                "全部承载节拍（第一项与顶层 event/beat 一致）")
                         _p.append(_rec(
                             "lightweight_fact_voice_uncovered",
                             _fp + ".carrier",

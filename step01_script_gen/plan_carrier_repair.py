@@ -347,8 +347,9 @@ def build_carrier_repair_prompt(
         "本轮为纯绑定修正（binding_error）：所需内容已在同事件既有节拍声音中，"
         "优先只通过 `fact_edits` 更新 `carriers` 列表，`beat_voice_edits` 保持空数组 `[]`。"
         if diag.get("kind") == "binding_error"
-        else "本轮为局部声音载体补全（content_missing）：仅在目标事件既有节拍中补全缺失的原文前提/回应句，"
-        "并同步在 `fact_edits` 中列出完整 `carriers`（首项须与顶层 `event`/`beat` 一致）。"
+        else "本轮为局部声音载体补全（content_missing）：当缺失引文属于前置语句（提醒、提问、警告、威胁、条件或指令）"
+        "或回应/结果句时，将该句完整补入目标事件对应节拍的 `voice_text`，"
+        "并通过 `fact_edits` 的 `carriers` 列出全部承载节拍（首项须与顶层 `event`/`beat` 一致）。"
     )
     extra_lines = []
     if diag.get("missing_quotes"):
@@ -361,12 +362,12 @@ def build_carrier_repair_prompt(
         )
     extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
     return (
-        "# 规划事实载体局部修订（严禁整稿重写）\n"
+        "# 规划事实载体局部修订\n"
         f"- {mode_note}{extra_block}\n"
-        "- **硬约束**：\n"
-        "  1. 只允许修改下方列出的问题 `fact_index` 及其所在事件的节拍声音；严禁触碰其他事实或事件。\n"
-        "  2. 严禁修改任何事实的 `claim` 或 `evidence` 原文。\n"
-        "  3. `beat_voice_edits` 中的 `voice_text` 必须逐字或忠实源自下方原文，严禁编造台词、换错说话人或反转肯定/否定立场。\n"
+        "- **修订范围**：\n"
+        "  1. 修改对象为下方列出的问题 `fact_index` 及其所在事件的节拍声音，其他事实与事件保持原样。\n"
+        "  2. 事实的 `claim` 与 `evidence` 原文保持原样。\n"
+        "  3. `beat_voice_edits` 中的 `voice_text` 逐字或忠实源自下方原文，保持原说话人与肯定/否定立场。\n"
         "  4. 若原文确实无法在不破坏结构的前提下承载，请把对应 `fact_index` 写入 `unfixable`。\n"
         "  5. 严格按以下 JSON 结构返回：`{\"fact_edits\":[{\"fact_index\":1,\"carrier\":\"voice\",\"event\":1,\"beat\":1,\"carriers\":[{\"event\":1,\"beat\":1}]}],"
         "\"beat_voice_edits\":[{\"event\":1,\"beat\":2,\"voice_kind\":\"dialogue\",\"speaker\":\"角色名\",\"voice_text\":\"原文台词\"}],\"unfixable\":[]}`，"

@@ -134,7 +134,7 @@ def test_success_is_one_request_and_consumable(tmp_path):
     assert prompt.index("从原文挑出观众必须知道的因果") < prompt.index("## 要给出的内容")
     assert "不要拿同场的别件事作依据" in prompt
     assert "别把必要信息只留在事件摘要或节拍目的里" in prompt
-    assert "问句" in prompt and "通报不是下一条指令" in prompt
+    assert "问句承载提问" in prompt and "通报承载通报内容" in prompt
     plan = res["plan"]
     assert "plan_verification" not in plan
     assert plan["lightweight_plan"]["content_verification"] == "not_run"
@@ -1242,6 +1242,68 @@ def test_multi_quote_uncovered_error_names_carrier_beats_and_prompt_requires_car
     fact_props = lw.LIGHTWEIGHT_SCHEMA["schema"]["properties"]["facts"]["items"]["properties"]
     assert "carriers" in fact_props
     assert fact_props["carriers"]["items"]["required"] == ["event", "beat"]
+
+
+def test_r10_10_c_causal_dialogue_pair_requires_both_quotes_and_carriers():
+    prefix = "天亮前一定要回来！"
+    reply = "我一定在天亮前赶回来。"
+    ans = {
+        "characters": ["甲", "乙"],
+        "emotional_arc": "紧张→放心",
+        "climax": "甲设下返程期限",
+        "end_hook": "乙答应按时返回",
+        "omittable": [],
+        "events": [{
+            "summary": "甲立下返程期限，乙答应遵守",
+            "beats": [{
+                "text": "乙郑重点头回应",
+                "purpose": "给出回应",
+                "source": f"乙答道：“{reply}”",
+                "voice_kind": "dialogue",
+                "voice_text": reply,
+                "speaker": "乙",
+            }],
+        }],
+        "facts": [{
+            "claim": "甲警告乙天亮前必须返回，乙答应按时赶回",
+            "evidence": f"甲警告道：“{prefix}”乙答道：“{reply}”",
+            "event": 1,
+            "beat": 1,
+            "carrier": "voice",
+        }],
+    }
+
+    probs = lw.answer_problems(ans)
+    assert [p["code"] for p in probs] == ["lightweight_fact_voice_uncovered"]
+    hit = probs[0]
+    assert hit["detail"]["missing_quotes"] == [prefix]
+    assert hit["detail"]["unmatched_quotes"] == [prefix]
+    assert "前置语句（提醒、提问、警告、威胁、条件或指令）" in hit["reason"]
+    assert "严禁" not in hit["reason"]
+    assert "当一条必达事实涉及「前置语句（提醒、提问、警告、威胁、条件或指令）+ 回应/结果」的因果对话时" in lw.LIGHTWEIGHT_PROMPT
+
+    from step01_script_gen import plan_carrier_repair as pcr
+    diag = pcr.classify_carrier_problems(ans, probs)
+    prompt = pcr.build_carrier_repair_prompt(
+        ans, f"甲警告道：“{prefix}”乙答道：“{reply}”", diag, probs,
+    )
+    assert "前置语句（提醒、提问、警告、威胁、条件或指令）" in prompt
+    assert "回应/结果句" in prompt
+    assert "`carriers`" in prompt
+    assert "严禁" not in prompt
+
+    ans["events"][0]["beats"].insert(0, {
+        "text": "甲郑重警告",
+        "purpose": "给出前提",
+        "source": f"甲警告道：“{prefix}”",
+        "voice_kind": "dialogue",
+        "voice_text": prefix,
+        "speaker": "甲",
+    })
+    ans["facts"][0]["event"] = 1
+    ans["facts"][0]["beat"] = 1
+    ans["facts"][0]["carriers"] = [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}]
+    assert lw.answer_problems(ans) == []
 
 
 def test_backfill_fact_targets_from_carriers_and_explicit_target_error():
