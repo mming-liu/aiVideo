@@ -28,7 +28,7 @@ events 的 value 必须是 JSON 数组，framing 的 value 必须是 JSON 对象
 - enter / move：{"op":"enter"|"move","actor_id":<角色ID>,"to":{"space_id":<空间ID>,"region_id":<区域ID>},"basis":<依据>}
 - exit：{"op":"exit","actor_id":<角色ID>,"basis":<依据>}
 - move_vehicle：{"op":"move_vehicle","space_id":<载具空间ID>,"from"?:{"space_id":<非载具空间ID>,"region_id":<区域ID>},"to":{"space_id":<非载具空间ID>,"region_id":<区域ID>},"basis":<依据>}
-- set_prop：{"op":"set_prop","prop_id":<道具ID>,"to":{"state":"held","actor_id":<角色ID>}|{"state":"placed","location":{"space_id":<空间ID>,"region_id":<区域ID>}},"basis":<依据>}"""
+- set_prop：{"op":"set_prop","prop_id":<道具ID>,"to":{"state":"held","actor_id":<角色ID>}|{"state":"placed","location":{"space_id":<空间ID>,"region_id":<区域ID>}}|{"state":"not_present"},"basis":<依据>}（道具随剧情离场、脱离当前场景或收起不可见时设为 {"state":"not_present"}；unknown 仅限 initial.props 初态）"""
 
 AUDIT_REPAIR_PROMPT += (
     "\n" + FRAME_GUIDANCE + "\n" + HANDOFF_GUIDANCE

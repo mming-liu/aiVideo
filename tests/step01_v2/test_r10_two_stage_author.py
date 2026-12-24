@@ -5,6 +5,7 @@ from copy import deepcopy
 
 import pytest
 
+from step01_script_gen.constraints.world_state import replay_world_state
 from step01_v2 import author_skeleton as skel_mod
 from step01_v2 import production as prod_mod
 from step01_v2.authoring import authoring_voice_index
@@ -573,3 +574,118 @@ def test_r10_6_director2_set_prop_unknown_rejected_with_entity_id():
     assert err.as_dict().get("entity_id") == "tray"
     assert "unknown" in str(err)
     assert "initial.props" in str(err)
+
+
+# ---------------------------------------------------------------------------
+# R10.7: departed props clear carried world state and pass handoff availability
+# ---------------------------------------------------------------------------
+
+def _director2_midshot_departure(*, include_placed: bool = True) -> tuple[dict, dict, dict]:
+    """Depart a held prop (and optionally a covered placed prop) in the middle shot."""
+    ir, plan = fresh_director2()
+    ir["initial"]["props"]["tray"] = {
+        "state": "placed",
+        "location": {"space_id": "station", "region_id": "table"},
+    }
+    last = ir["shots"][1]["frames"]["last"]
+    last["events"] = [ev for ev in last["events"] if ev.get("op") != "set_prop"] + [
+        {
+            "op": "set_prop",
+            "prop_id": "folder",
+            "to": {"state": "not_present"},
+            "basis": "封口文件袋随剧情离场",
+        },
+    ]
+    if include_placed:
+        last["events"].append({
+            "op": "set_prop",
+            "prop_id": "tray",
+            "to": {"state": "not_present"},
+            "basis": "灰色托盘收起不可见",
+        })
+    return ir, plan, compile_chapter(ir, plan)
+
+
+def test_r10_7_departed_props_cleared_in_world_state_replay():
+    """held and covered placed props set to not_present leave replay findings clean and tail empty."""
+    _ir, _plan, compiled = _director2_midshot_departure(include_placed=True)
+    ff_rows = {row["id"]: row for row in compiled["shots"][1]["frame_prop_states"]["ff"]}
+    assert ff_rows["folder"]["state"] == "held"
+    assert (
+        ff_rows["tray"]["state"],
+        ff_rows["tray"]["space_id"],
+        ff_rows["tray"]["region_id"],
+    ) == ("placed", "station", "table")
+
+    report = replay_world_state(compiled)
+    assert report["findings"] == []
+    tail = report["shots"][str(compiled["shots"][-1]["index"])]["lf"]
+    assert "folder" not in tail["props"]
+    assert "tray" not in tail["props"]
+
+
+def test_r10_7_terminal_not_present_prop_passes_handoff_availability_assertion(monkeypatch, tmp_path):
+    """build_bound_handoff lines 109-115 accept terminal not_present without projection mismatch."""
+    import step01_v2.handoff as handoff_mod
+
+    ir, plan, compiled = _director2_midshot_departure(include_placed=False)
+    # The held prop leaves replay findings clean, so passing depends on the handoff tail check.
+    assert replay_world_state(compiled)["findings"] == []
+    revision = "rev-r10-7-handoff"
+    manifest = {
+        "script_revision": revision,
+        "rule_source_fingerprint": "fp-r10-7",
+        "plan_cache_required": True,
+    }
+    adoption = {
+        "scope": {
+            "book_name": compiled["book_name"],
+            "book_index": compiled["book_index"],
+            "chapter": compiled["chapter_index"],
+        }
+    }
+    legacy = {
+        "chapter_index": compiled["chapter_index"],
+        "script_revision": revision,
+        "rule_source_fingerprint": manifest["rule_source_fingerprint"],
+    }
+
+    def fake_read(path):
+        if path.name == "script_result.json":
+            return deepcopy(compiled), "script-sha"
+        if path.name == "step01_adoption.json":
+            return deepcopy(adoption), "adoption-sha"
+        if path.name == handoff_mod.HANDOFF_FILENAME:
+            return deepcopy(legacy), "legacy-sha"
+        raise AssertionError(f"unexpected committed artifact read: {path.name}")
+
+    monkeypatch.setattr(handoff_mod, "_read", fake_read)
+    monkeypatch.setattr(handoff_mod, "verify_step01_commit_manifest", lambda *_a, **_kw: dict(manifest))
+    monkeypatch.setattr(handoff_mod, "require_semantic_gate", lambda *_a, **_kw: None)
+    monkeypatch.setattr(handoff_mod, "load_plan_cache", lambda *_a, **_kw: deepcopy(plan))
+    monkeypatch.setattr(handoff_mod, "prior_handoff_binding_problems", lambda *_a, **_kw: [])
+
+    receipt = handoff_mod.build_bound_handoff(ir, plan, tmp_path)
+    assert receipt["props"]["folder"] == {"label": "封口文件袋", "state": "not_present"}
+    assert receipt["props"]["tray"]["state"] == "placed"
+
+
+def test_r10_7_missing_placed_prop_without_departure_delta_still_flagged():
+    """Dropping a placed prop slot without a not_present delta still raises world_placed_prop_missing."""
+    ir, plan = fresh_director2()
+    tampered = deepcopy(compile_chapter(ir, plan))
+    shot = tampered["shots"][0]
+    assert any(
+        row["id"] == "tray" and row["state"] == "placed"
+        for row in shot["frame_prop_states"]["lf"]
+    )
+    assert not [
+        change for change in shot.get("director_state_delta", {}).get("changes", [])
+        if change.get("kind") == "prop_state"
+    ]
+    del shot["frame_prop_states"]["lf"]
+
+    findings = replay_world_state(tampered)["findings"]
+    assert [
+        (row["code"], row["shot_id"], row["frame_id"], row["entity_id"]) for row in findings
+    ] == [("world_placed_prop_missing", 1, "lf", "tray")]

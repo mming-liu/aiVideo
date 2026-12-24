@@ -342,6 +342,17 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
             for i, tr in enumerate(transitions)
             if i in verified_transitions.get(sid, ()) and tr["to"] == "absent"
         }
+        departed_props_by_frame: dict[str, set[str]] = {}
+        for change in _seq(_obj(shot.get("director_state_delta")).get("changes")):
+            if not isinstance(change, dict) or change.get("kind") != "prop_state":
+                continue
+            after = change.get("after")
+            if not isinstance(after, dict) or after.get("state") not in ("not_present", "unknown"):
+                continue
+            frame = _s(change.get("frame"))
+            prop_id = _s(change.get("id"))
+            if frame and prop_id:
+                departed_props_by_frame.setdefault(frame, set()).add(prop_id)
         shots[str(sid)] = frames = {}
         for fid in frame_ids:
             if _trace is not None:
@@ -485,6 +496,14 @@ def replay_world_state(script: dict, *, _trace: _WorldSourceTrace | None = None,
                         else:
                             sources.pop(key, None)
                 static_props.difference_update(duplicate_props)
+                for pid in departed_props_by_frame.get(fid, ()):
+                    if pid in visible_props:
+                        continue
+                    props.pop(pid, None)
+                    static_props.discard(pid)
+                    worn.pop(pid, None)
+                    if _trace is not None:
+                        sources.pop(("prop", pid), None)
                 for pid, prop in sorted(props.items()):
                     if pid not in visible_props and prop["state"] == "placed" and _covered(
                         coverage, prop["space_id"], prop["region_id"], register
