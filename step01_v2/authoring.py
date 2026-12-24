@@ -89,7 +89,7 @@ framing 从该镜真实空间选择，结构与现有帧相同。若没有证据
 
 SHOT_COMPILE_REPAIR_PROMPT = """你只修复导演 IR 中单个镜头的编译错误，不重写整章。
 仅输出 {"shot_index":整数,"shot":{修复后的完整单镜对象}}；若无法修复输出 {"abstain":true}。
-按 error 中的诊断修正该镜的 framing（含 additional_views / included_regions / visible_actor_ids）、events 或 speech.speaker_visibility。
+按 error 中的诊断修正该镜的 framing（含 additional_views / included_regions / visible_actor_ids）、events 或 speech.speaker_visibility；当将说话人改为 off_screen 时，同步将同条 speech 的 mouth_visibility 设为 out_of_frame、sync_requirement 设为 none，一次收敛不乒乓。
 当输入提供 authorized_fields 与 authorized_frame_keys 时，仅调整其中列出的字段与帧，其他字段与帧原样保留。
 additional_views 每项字段为 {space_id, coverage, included_regions?, regions_complete?}：全覆盖写 {"space_id":"空间ID","coverage":"full"}，局部覆盖写 {"space_id":"空间ID","coverage":"partial","included_regions":["区域ID"],"regions_complete":true}。
 events 每项必须是含必填键 "op" 与 "basis" 的 JSON 对象，合法格式仅限：
@@ -404,6 +404,16 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc, *, shot_erro
                     exc.path,
                     "Single-shot repair cannot add or remove speech keys",
                 ) from exc
+            _err_path = str(exc.path or "")
+            _cand_vis = cand_item.get("speaker_visibility")
+            _allow_triad_sync = (
+                _cand_vis != "unknown"
+                and (
+                    _cand_vis == "off_screen"
+                    or _err_path.endswith(".mouth_visibility")
+                    or _err_path.endswith(".sync_requirement")
+                )
+            )
             for key in orig_item:
                 if key == "speaker_visibility":
                     if cand_item.get(key) != orig_item.get(key) and cand_item.get(key) == "unknown":
@@ -412,6 +422,10 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc, *, shot_erro
                             exc.path,
                             "Single-shot repair cannot weaken speaker_visibility to 'unknown'",
                         ) from exc
+                elif key in ("mouth_visibility", "sync_requirement") and _allow_triad_sync:
+                    # R9.2.6: allow coupled triad update only for off_screen or explicit mouth/sync error path
+                    # (never weakening on_screen speaker's sync_requirement during speaker_visibility repair).
+                    continue
                 elif cand_item.get(key) != orig_item.get(key):
                     raise SpatialIrError(
                         "LOCAL_REPAIR_REJECTED",
