@@ -887,7 +887,7 @@ def _replay(
     labels = _registry(root["props"], "props", required=("label",))
     states = {PRESENT: _initial_state(root["initial"], names, labels, spaces, regions, "initial",
                                       allow_unlocated=frame_owned)}
-    flashbacks = _registry(root.get("flashbacks", []), "flashbacks", required=("initial",))
+    flashbacks = _registry(root.get("flashbacks", []), "flashbacks", required=("initial",), optional=("span",))
     for i, (lane, data) in enumerate(flashbacks.items()):
         path = f"flashbacks[{i}]"
         if lane == PRESENT:
@@ -1101,7 +1101,7 @@ def replay_entry_state(source, shot_idx: int, *, chapter: bool = True) -> dict |
         labels = _registry(root["props"], "props", required=("label",))
         states = {PRESENT: _initial_state(root["initial"], names, labels, spaces, regions, "initial",
                                           allow_unlocated=frame_owned)}
-        flashbacks = _registry(root.get("flashbacks", []), "flashbacks", required=("initial",))
+        flashbacks = _registry(root.get("flashbacks", []), "flashbacks", required=("initial",), optional=("span",))
         for i, (lane, data) in enumerate(flashbacks.items()):
             path = f"flashbacks[{i}]"
             if lane == PRESENT:

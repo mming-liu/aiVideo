@@ -1283,7 +1283,6 @@ class DirectorRepair:
                     "kind": "semantic_regression_rejected",
                     "round": round_no,
                     "packet_sha256": packet_sha,
-                    "operations_returned": ops_returned,
                     "semantic_regressions": first_regs,
                 })
             noop_ops = ops_returned if ("No IR changes" in self.last_rejection and ops_returned > 0) else 0

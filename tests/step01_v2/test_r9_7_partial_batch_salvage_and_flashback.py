@@ -194,3 +194,37 @@ def test_r9_7_2_cross_space_premature_return_positive_and_negative():
         "basis": "valid present move",
     }]
     assert compiler_mod.validate_flashback_spans(ok_move) == []
+
+
+def test_r9_7_1_compile_chapter_accepts_flashbacks_span_metadata():
+    """R9.7.1: flashbacks[0].span must be accepted by compiler _replay and replay_entry_state."""
+    from step01_v2 import chapter as chapter_mod
+
+    ir, plan = fresh_director2()
+    ir = deepcopy(ir)
+    while len(ir["shots"]) < 3:
+        extra = deepcopy(ir["shots"][-1])
+        extra["speech"] = []
+        ir["shots"].append(extra)
+    actor_id = ir["actors"][0]["id"]
+    ir["flashbacks"] = [{
+        "id": "fb_past",
+        "initial": deepcopy(ir["initial"]),
+        "span": {
+            "start_shot_index": 1,
+            "end_shot_index": 1,
+            "return_timeline": "present",
+            "required_actor_ids": [actor_id],
+        },
+    }]
+    ir["shots"][0]["timeline"] = "present"
+    ir["shots"][1]["timeline"] = "fb_past"
+    ir["shots"][1]["frames"]["first"]["events"] = []
+    ir["shots"][1]["speech"] = []
+    ir["shots"][2]["timeline"] = "present"
+    ir["shots"][2]["frames"]["first"]["events"] = []
+
+    compiled = chapter_mod.compile_chapter(ir, plan)
+    assert compiled is not None
+    assert compiler_mod.replay_entry_state(ir, 1, chapter=True) is not None
+    assert compiler_mod.validate_flashback_spans(ir) == []
