@@ -603,13 +603,6 @@ def check_compiled_preaudit_readiness(
             for fkey, fr in entries:
                 intent = fr.get("intent")
                 if not isinstance(intent, dict):
-                    findings.append({
-                        "code": "missing_frame_intent",
-                        "severity": "advisory",
-                        "shot_id": idx,
-                        "frame_id": fkey,
-                        "detail": f"Shot {idx} frames.{fkey} omits explicit intent",
-                    })
                     continue
                 r_states = intent.get("result_states")
                 if isinstance(r_states, list) and r_states and not (fr.get("events") or has_motion):

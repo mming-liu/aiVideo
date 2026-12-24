@@ -16,6 +16,7 @@ from .compiler import (
     _segment_sample,
     _segments,
     collect_framing_intent_targets,
+    collect_shot_intent_errors,
 )
 from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE
 from .preflight import BATCH_REPAIR_PROMPT as BATCH_REPAIR_PROMPT
@@ -34,7 +35,7 @@ actors 每项 {id,name}，须将冻结计划 voice_index 中所有 delivery="spo
 shots 每项 {duration_ms,frames,segments,beat_refs,visual,timeline?,speech?,mouth_blocks?}；镜头上不写 events。
 segments 每项 {end_ms,motion}，首段从 0 开始，段尾严格递增，末段恰好等于 duration_ms；motion 只写该段画面动作，不另写时标。
 frames 是对象，必须有 first 和 last 两个独立端点，不是数组。每个端点 {framing,visual_note,events,intent?}，自动取 0 和 duration_ms。
-intent 可选，为 {visible_actors?:[角色ID],active_props?:[道具ID],mentioned_only_actors?:[角色ID],result_states?:[{actor_id|prop_id,absent?,space_id?,region_id?,state?,holder_id?}]}：建议每个关键帧（first/last/samples）均显式填写 intent，编译器会核验 visible_actors 确实在场且画内可见、active_props 已定位、result_states 与本帧事件后账本状态一致；仅被口头提及的角色写进 mentioned_only_actors。其中 visible_actors 仅填写本帧 framing 覆盖区域内已在场且可见的角色 ID；凡写入 intent.visible_actors 的角色，其所在空间与区域须已被本帧 framing 的主空间或 additional_views 覆盖，跨空间同框时在 framing.additional_views 同步列出对应空间，未入画或仅被口头提及的角色写入 mentioned_only_actors；active_props 仅填写已通过初始状态或前置 events 完成定位（placed/held）的道具 ID（新出场道具先以 events 定位再写入 active_props）。画面/镜头视觉描述（visual_note/prompt）仅写当前入画角色，离画说话人/旁白/提及人物通过 speech 或 mentioned_only_actors 表达；结果态与因果变化须在同镜或前置帧有可见动作与 events 支撑。
+intent 可选，为 {visible_actors?:[角色ID],active_props?:[道具ID],mentioned_only_actors?:[角色ID],result_states?:[{actor_id|prop_id,absent?,space_id?,region_id?,state?,holder_id?}]}：仅在需要声明 mentioned_only_actors 或 result_states 时按需填写，不必逐帧重复枚举可由 framing 与 events 推导的 visible_actors/active_props。画面/镜头视觉描述（visual_note/prompt）仅写当前入画角色，离画说话人/旁白/提及人物通过 speech 或 mentioned_only_actors 表达；结果态与因果变化须在同镜或前置帧有可见动作与 events 支撑。
 即使固定机位也须同时给出 first 与 last，描述各自观察到的时点，不得只写一帧。frames.samples 可选，为中间帧数组。
 samples 每项 {segment_index,position,framing,visual_note,events}。segment_index 从 0 编号；position 使用 early/mid/late，
 即该段内部约 25%/50%/75%，缺省为 mid。只采样该段实际可见内容。例：第二段居中写 {"segment_index":1,"position":"mid"}。
@@ -302,7 +303,7 @@ def _single_shot_authorization(original_shot, shot_idx, exc, orig_entries=None) 
     }
 
 
-def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
+def _validate_single_shot_patch(original_shot, edit, shot_idx, exc, *, shot_errors: list[dict] | None = None):
     """Enforce strict scope, immutable-field, and error-class guardrails before overwriting a shot."""
     if edit == {"abstain": True}:
         raise exc
@@ -335,6 +336,37 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
 
     orig_entries = _ordered_frame_entries(original_shot)
     auth = _single_shot_authorization(original_shot, shot_idx, exc, orig_entries=orig_entries)
+    # R9.2.3: union frame/entity permissions when aggregating multiple errors inside the same shot.
+    authorized_entities: set[tuple[str | None, str]] = set()
+    _primary_kind, _primary_eid = _extract_entity_identity(exc)
+    if _primary_eid:
+        authorized_entities.add((_primary_kind, _primary_eid))
+    if shot_errors and len(shot_errors) >= 2:
+        _extra_frame_keys: set[str] = set()
+        _extra_state = False
+        _extra_framing = False
+        for _se in shot_errors:
+            _se_code = str(_se.get("code") or "")
+            _se_fk = _se.get("frame_key")
+            if isinstance(_se_fk, str) and _se_fk:
+                _extra_frame_keys.add(_se_fk)
+            if _se_code in ("INTENT_ACTOR_ABSENT", "INTENT_PROP_UNLOCATED"):
+                _extra_state = True
+            if _se_code in ("INTENT_ACTOR_NOT_ON_SCREEN", "VISIBLE_ACTOR_WITHOUT_COVERAGE"):
+                _extra_framing = True
+            _se_eid = str(_se.get("entity_id") or "").strip()
+            if _se_eid:
+                authorized_entities.add((_se.get("entity_kind"), _se_eid))
+        if _extra_state:
+            auth["is_state_code"] = True
+        if _extra_framing:
+            auth["is_framing_code"] = True
+        if _extra_frame_keys:
+            if auth["allowed_framing_keys"] is None:
+                auth["allowed_framing_keys"] = set(_extra_frame_keys)
+            else:
+                auth["allowed_framing_keys"] = set(auth["allowed_framing_keys"]) | _extra_frame_keys
+            auth["target_frame_key"] = None
 
     # Speech is locked by default (including speaker_visibility, mouth_visibility, sync_requirement).
     # Only SPEAKER_VISIBILITY_CONFLICT may update speaker_visibility on the exact offending entry,
@@ -450,25 +482,53 @@ def _validate_single_shot_patch(original_shot, edit, shot_idx, exc):
                 ) from exc
             if not isinstance(cfr.get("events"), list):
                 raise SpatialIrError("LOCAL_REPAIR_REJECTED", exc.path, "Frame events must remain a list") from exc
-            if not entity_id:
+            if not entity_id and not authorized_entities:
                 raise SpatialIrError(
                     "LOCAL_REPAIR_REJECTED",
                     exc.path,
                     f"Single-shot repair cannot modify frames.{fkey}.events without a uniquely authorized entity_id",
                 ) from exc
-            orig_others = _events_for_other_entities(
-                ofr.get("events") or [], entity_id, allowed_kind=entity_kind,
-            )
-            cand_others = _events_for_other_entities(
-                cfr.get("events") or [], entity_id, allowed_kind=entity_kind,
-            )
-            if cand_others != orig_others:
-                _auth_label = f"{entity_kind}:{entity_id}" if entity_kind else entity_id
-                raise SpatialIrError(
-                    "LOCAL_REPAIR_REJECTED",
-                    exc.path,
-                    f"Single-shot repair cannot modify events for unrelated entities (authorized: '{_auth_label}')",
-                ) from exc
+            if len(authorized_entities) > 1:
+                _kind_map = {"actor_id": "actor", "prop_id": "prop", "space_id": "space",
+                             "actor": "actor", "prop": "prop", "space": "space"}
+                def _other_events(ev_list):
+                    kept = []
+                    for _ev in ev_list:
+                        if not isinstance(_ev, dict):
+                            kept.append(_ev)
+                            continue
+                        _ent = _event_entity(_ev)
+                        if not isinstance(_ent, tuple) or len(_ent) != 2:
+                            kept.append(_ev)
+                            continue
+                        _rk, _eid = _ent
+                        _ek = _kind_map.get(_rk, _rk)
+                        if not any(
+                            _eid == _aeid and (_ak is None or _ak == _ek)
+                            for _ak, _aeid in authorized_entities
+                        ):
+                            kept.append(_ev)
+                    return kept
+                if _other_events(cfr.get("events") or []) != _other_events(ofr.get("events") or []):
+                    raise SpatialIrError(
+                        "LOCAL_REPAIR_REJECTED",
+                        exc.path,
+                        f"Single-shot repair cannot modify events for unrelated entities (authorized: {sorted(str(x) for x in authorized_entities)})",
+                    ) from exc
+            else:
+                orig_others = _events_for_other_entities(
+                    ofr.get("events") or [], entity_id, allowed_kind=entity_kind,
+                )
+                cand_others = _events_for_other_entities(
+                    cfr.get("events") or [], entity_id, allowed_kind=entity_kind,
+                )
+                if cand_others != orig_others:
+                    _auth_label = f"{entity_kind}:{entity_id}" if entity_kind else entity_id
+                    raise SpatialIrError(
+                        "LOCAL_REPAIR_REJECTED",
+                        exc.path,
+                        f"Single-shot repair cannot modify events for unrelated entities (authorized: '{_auth_label}')",
+                    ) from exc
 
     return deepcopy(candidate)
 
@@ -898,6 +958,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                     shot_idx = int(m.group(1))
                     if 0 <= shot_idx < len(current.get("shots", ())):
                         orig_shot = current["shots"][shot_idx]
+                        shot_errors = collect_shot_intent_errors(current, shot_idx)
                         auth = _single_shot_authorization(orig_shot, shot_idx, exc)
                         allowed_keys = auth["allowed_framing_keys"]
                         allowed_fields = auth["authorized_fields"]
@@ -912,6 +973,14 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                             "actors": deepcopy(current.get("actors", [])),
                             "props": deepcopy(current.get("props", [])),
                         }
+                        if len(shot_errors) >= 2:
+                            packet["shot_errors"] = shot_errors
+                            extra_keys = {
+                                str(se["frame_key"]) for se in shot_errors
+                                if isinstance(se.get("frame_key"), str) and se["frame_key"]
+                            }
+                            if extra_keys:
+                                allowed_keys = (set(allowed_keys) | extra_keys) if allowed_keys else extra_keys
                         if allowed_fields:
                             packet["authorized_fields"] = allowed_fields
                         if allowed_keys:
@@ -925,7 +994,9 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                         before_sha = cur_sha
                         edit = request_patch(packet)
                         try:
-                            patched_shot = _validate_single_shot_patch(orig_shot, edit, shot_idx, exc)
+                            patched_shot = _validate_single_shot_patch(
+                                orig_shot, edit, shot_idx, exc, shot_errors=shot_errors,
+                            )
                         except SpatialIrError:
                             _emit_progress(
                                 compiled=False,

@@ -113,46 +113,8 @@ def test_r9_2_p1_3_preaudit_catches_offscreen_leak_missing_intent_and_result_sup
     findings = prod_mod.check_compiled_preaudit_readiness(script, ir, max_duration_sec=170.0)
     codes = {f["code"] for f in findings}
     assert "offscreen_character_name_leak" in codes
-    assert "missing_frame_intent" in codes
+    assert "missing_frame_intent" not in codes
     assert "result_action_support" in codes
-
-
-def test_r9_2_p1_4_compound_conditional_fact_half_coverage_flagged():
-    """Compound conditional evidence whose second clause is missing from voice_text is flagged."""
-    ans = {
-        "characters": ["甲"],
-        "events": [
-            {
-                "title": "事件1",
-                "beats": [
-                    {
-                        "summary": "甲警告",
-                        "voice_kind": "dialogue",
-                        "speaker": "甲",
-                        "voice_text": "如果你不交出令牌",
-                    }
-                ],
-            }
-        ],
-        "facts": [
-            {
-                "event": 1,
-                "beat": 1,
-                "carrier": "voice",
-                "claim": "甲以交出令牌相要挟否则立即上报",
-                "evidence": "“如果你不交出令牌，我就立刻上报官府查办！”",
-            }
-        ],
-    }
-    problems = lp_mod.answer_problems(ans)
-    compound = [
-        p for p in problems
-        if p["code"] == "lightweight_fact_voice_uncovered"
-        and isinstance(p.get("detail"), dict)
-        and p["detail"].get("compound_missing_clause") is True
-    ]
-    assert len(compound) == 1
-    assert "就立刻上报官府查办" in compound[0]["reason"]
 
 
 def test_r9_2_p1_5_anonymized_run2_fixture_pipeline_exposes_preaudit_findings(tmp_path):

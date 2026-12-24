@@ -437,6 +437,7 @@ def _validate_frame_intent(
     _shot_index: int | None = None,
     _frame_key: str | None = None,
     _raw_framing: dict | None = None,
+    _intent_error_sink: list[dict] | None = None,
 ) -> None:
     """Verify optional structured frame intent against replayed ledger state (V2-R2 / R8-08)."""
     data = _object(raw, path, optional=("visible_actors", "active_props", "mentioned_only_actors", "result_states"))
@@ -455,15 +456,37 @@ def _validate_frame_intent(
 
     overlap = sorted(set(visible_actors) & set(mentioned_only))
     if overlap:
-        raise SpatialIrError(
-            "INTENT_CONFLICT",
-            path,
-            f"Actors cannot be both visible_actors and mentioned_only_actors: {overlap}",
-        )
+        if _intent_error_sink is not None:
+            _intent_error_sink.append({
+                "code": "INTENT_CONFLICT",
+                "path": path,
+                "entity_id": overlap[0],
+                "frame_key": _frame_key,
+                "message": f"Actors cannot be both visible_actors and mentioned_only_actors: {overlap}",
+            })
+        else:
+            raise SpatialIrError(
+                "INTENT_CONFLICT",
+                path,
+                f"Actors cannot be both visible_actors and mentioned_only_actors: {overlap}",
+            )
 
     for aid in visible_actors:
         loc = snapshot.actors[aid]
         if loc is None:
+            if _intent_error_sink is not None:
+                _intent_error_sink.append({
+                    "code": "INTENT_ACTOR_ABSENT",
+                    "path": f"{path}.visible_actors",
+                    "entity_id": aid,
+                    "entity_kind": "actor",
+                    "frame_key": _frame_key,
+                    "message": (
+                        f"Actor '{aid}' declared visible in frame intent is currently absent; "
+                        f"place in initial.actors or emit an enter event"
+                    ),
+                })
+                continue
             raise SpatialIrError(
                 "INTENT_ACTOR_ABSENT",
                 f"{path}.visible_actors",
@@ -473,6 +496,19 @@ def _validate_frame_intent(
             )
         view = snapshot.view_of_actor(aid)
         if view != "on_screen":
+            if _intent_error_sink is not None:
+                _intent_error_sink.append({
+                    "code": "INTENT_ACTOR_NOT_ON_SCREEN",
+                    "path": f"{path}.visible_actors",
+                    "entity_id": aid,
+                    "entity_kind": "actor",
+                    "frame_key": _frame_key,
+                    "message": (
+                        f"Actor '{aid}' declared visible in frame intent has framing view '{view}' "
+                        f"(at {loc.space_id}/{loc.region_id}, camera frames {snapshot.framing.space_id})"
+                    ),
+                })
+                continue
             if _framing_sink is not None and _shot_index is not None and _frame_key is not None:
                 _framing_sink.append({
                     "shot_index": _shot_index,
@@ -503,6 +539,19 @@ def _validate_frame_intent(
     for pid in active_props:
         prop = snapshot.props[pid]
         if prop.state in UNLOCATED:
+            if _intent_error_sink is not None:
+                _intent_error_sink.append({
+                    "code": "INTENT_PROP_UNLOCATED",
+                    "path": f"{path}.active_props",
+                    "entity_id": pid,
+                    "entity_kind": "prop",
+                    "frame_key": _frame_key,
+                    "message": (
+                        f"Prop '{pid}' declared active in frame intent has unlocated state '{prop.state}'; "
+                        f"emit a set_prop event or declare its initial state"
+                    ),
+                })
+                continue
             raise SpatialIrError(
                 "INTENT_PROP_UNLOCATED",
                 f"{path}.active_props",
@@ -599,7 +648,13 @@ def _validate_frame_intent(
                 )
 
 
-def _replay(source, *, chapter=False, _framing_sink: list[dict] | None = None) -> Replay:
+def _replay(
+    source,
+    *,
+    chapter=False,
+    _framing_sink: list[dict] | None = None,
+    _shot_intent_sink: tuple[int, list[dict]] | None = None,
+) -> Replay:
     required = ("schema", "spaces", "actors", "props", "initial", "shots")
     chapter_fields = ("identity", "plan_sha256")
     root = _object(deepcopy(source), "$", required=required + (chapter_fields if chapter else ()),
@@ -711,6 +766,11 @@ def _replay(source, *, chapter=False, _framing_sink: list[dict] | None = None) -
                           fid, frame_ids[i - 1] if i else "prev")
             snapshot = Frame(framing, note, dict(actors), dict(props), t_ms, where, dict(vehicles), origins)
             _raw_fkey = where.split(".frames.", 1)[1] if ".frames." in where else fid
+            _this_shot_sink = (
+                _shot_intent_sink[1]
+                if (_shot_intent_sink is not None and _shot_intent_sink[0] == index)
+                else None
+            )
             for visible in framing.visible_actor_ids:
                 if snapshot.view_of_actor(visible) != "on_screen":
                     loc = snapshot.actors.get(visible)
@@ -721,6 +781,19 @@ def _replay(source, *, chapter=False, _framing_sink: list[dict] | None = None) -
                             f"visible_actor_ids or emit an 'enter' event before/at this frame)"
                         )
                     else:
+                        if _this_shot_sink is not None:
+                            _this_shot_sink.append({
+                                "code": "VISIBLE_ACTOR_WITHOUT_COVERAGE",
+                                "path": where + ".framing.visible_actor_ids",
+                                "entity_id": visible,
+                                "entity_kind": "actor",
+                                "frame_key": _raw_fkey,
+                                "message": (
+                                    f"Explicit visibility needs actor '{visible}' at covered region "
+                                    f"('{loc.space_id}/{loc.region_id}' vs camera '{framing.space_id}')"
+                                ),
+                            })
+                            continue
                         if _framing_sink is not None:
                             _framing_sink.append({
                                 "shot_index": index,
@@ -764,6 +837,7 @@ def _replay(source, *, chapter=False, _framing_sink: list[dict] | None = None) -
                     _shot_index=index,
                     _frame_key=_raw_fkey,
                     _raw_framing=frame["framing"],
+                    _intent_error_sink=_this_shot_sink,
                 )
             frames.append(snapshot)
         shots.append(Shot(duration, tuple(frames), tuple(transitions), lane, switch))
@@ -1069,6 +1143,16 @@ def _validate_functional_scale(
 ) -> None:
     _validate_static_functional_scale(assets, spaces, regions)
     _validate_dynamic_functional_scale(assets, spaces, regions, shots)
+
+
+def collect_shot_intent_errors(source: dict, shot_index: int) -> list[dict]:
+    """R9.2.3: Collect all intent/framing errors inside a single shot (no regex, zero cross-shot drift)."""
+    sink: list[dict] = []
+    try:
+        _replay(source, chapter=True, _shot_intent_sink=(shot_index, sink))
+    except SpatialIrError:
+        pass
+    return sink
 
 
 def collect_framing_intent_targets(source: dict) -> list[dict]:

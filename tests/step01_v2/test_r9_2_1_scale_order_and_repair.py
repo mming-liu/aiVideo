@@ -67,7 +67,7 @@ def test_r9_2_1_local_scene_object_scale_repair_accepts_dims_and_rejects_name_ed
 
 
 def test_r9_2_1_author_prompt_has_positive_intent_prerequisites():
-    """AUTHOR_PROMPT states positive prerequisites for visible_actors and active_props."""
+    """AUTHOR_PROMPT keeps optional intent guidance aligned with R9.2.3 de-noising."""
     prompt = auth_mod.AUTHOR_PROMPT
-    assert "visible_actors 仅填写本帧 framing 覆盖区域内已在场且可见的角色 ID" in prompt
-    assert "active_props 仅填写已通过初始状态或前置 events 完成定位" in prompt
+    assert "不必逐帧重复枚举" in prompt
+    assert "mentioned_only_actors" in prompt
