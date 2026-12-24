@@ -342,6 +342,34 @@ def _is_timeline_boundary_shot(shots: list, idx: int) -> bool:
     return str(cur.get("timeline") or "present") != str(prev.get("timeline") or "present")
 
 
+def _prop_located_in_vehicle(source: dict, shot_idx: int, prop_id: str) -> bool:
+    """R10.10-B: whether replay entry state places the prop or its holder inside a vehicle."""
+    from .compiler import replay_entry_state
+
+    vehicles = {
+        str(space.get("id")) for space in (source.get("spaces") or [])
+        if isinstance(space, dict) and space.get("kind") == "vehicle" and space.get("id")
+    }
+    if not vehicles:
+        return False
+    state = replay_entry_state(source, shot_idx, chapter=True)
+    if not isinstance(state, dict):
+        return False
+    props_state = state.get("props") if isinstance(state.get("props"), dict) else {}
+    prop_state = props_state.get(prop_id)
+    if not isinstance(prop_state, dict):
+        return False
+    location = prop_state.get("location")
+    if prop_state.get("state") == "placed" and isinstance(location, dict):
+        return str(location.get("space_id") or "") in vehicles
+    if prop_state.get("state") == "held":
+        holder_id = prop_state.get("actor_id")
+        actors_state = state.get("actors") if isinstance(state.get("actors"), dict) else {}
+        holder = actors_state.get(holder_id) if isinstance(holder_id, str) else None
+        return isinstance(holder, dict) and str(holder.get("space_id") or "") in vehicles
+    return False
+
+
 def _allowed(source, projected, blockers, frozen_projection, *, require_source_revision: bool = False):
     """Map named, existing derived leaves to a limited set of authoritative fields."""
     allowed = set()
@@ -521,10 +549,16 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                     if path[-1] == "events":
                         has_events_grant = True
                         event_scopes.grant(path, entity)
-                # R9.5-D: expand vehicle/occupant/framing dependency bundle on real state-repair shots
-                # (skip leak-only shots where events were intentionally withheld).
+                # R9.5-D / R10.10-B: expand vehicle/occupant/framing dependency bundle on real
+                # state-repair shots (skip leak-only shots where events were intentionally withheld).
+                # A pure prop repair only expands the vehicle bundle when replay entry state puts
+                # that prop (or its holder) inside a vehicle space.
                 if has_events_grant and str(issue.get("code") or "").strip().lower() != "offscreen_character_name_leak":
-                    expand_vehicle_occupant_dependencies(source, shot_id - 1, allowed, event_scopes)
+                    _expand_vehicle = True
+                    if entity is not None and entity[0] == "prop":
+                        _expand_vehicle = _prop_located_in_vehicle(source, shot_id - 1, entity[1])
+                    if _expand_vehicle:
+                        expand_vehicle_occupant_dependencies(source, shot_id - 1, allowed, event_scopes)
         if mapped_issue:
             scopes.append(deepcopy(issue))
     return allowed, insert, scopes, event_scopes, handoffs
@@ -767,6 +801,72 @@ def classify_audit_repair_accounting(outcomes: list[dict]) -> dict[str, int]:
         elif status == "skipped_budget":
             buckets["skipped_budget"] += 1
     return buckets
+
+
+def reconcile_verified_resolved(
+    outcomes: list[dict],
+    accounting: dict,
+    remaining_blocking: list[dict],
+) -> dict:
+    """R10.10-B: backfill `verified_resolved` only after an independent recheck.
+
+    An `accepted` + `touched` group is verified only when `remaining_blocking`
+    contains no blocker for its `(timeline, entity_id, shot_ids)` group.
+    `repair_audit_batches()` keeps `verified_resolved=False` at accept time;
+    callers invoke this after the pre-audit or post-audit recheck produces
+    the remaining blockers. Mutates outcomes/accounting in place and returns
+    the same accounting object.
+    """
+    residual_by_entity: dict[str, list[tuple[str, set[int]]]] = {}
+    for item in remaining_blocking or []:
+        if not isinstance(item, dict):
+            continue
+        entity_id = str(item.get("entity_id") or "_global")
+        timeline = str(item.get("timeline") or "")
+        shot_ids: set[int] = set()
+        raw_shots = item.get("shot_ids")
+        if isinstance(raw_shots, (list, tuple, set)):
+            shot_ids.update(_shot_id(raw) for raw in raw_shots if _shot_id(raw) > 0)
+        sid = _shot_id(item.get("shot_id"))
+        if sid > 0:
+            shot_ids.add(sid)
+        residual_by_entity.setdefault(entity_id, []).append((timeline, shot_ids))
+
+    for outcome in outcomes or []:
+        if not isinstance(outcome, dict):
+            continue
+        if outcome.get("status") != "accepted" or outcome.get("touched") is not True:
+            continue
+        if outcome.get("verified_resolved") is True:
+            continue
+        entity_id = str(outcome.get("entity_id") or "_global")
+        timeline = str(outcome.get("timeline") or "")
+        shot_ids: set[int] = set()
+        raw_shots = outcome.get("shot_ids")
+        if isinstance(raw_shots, (list, tuple, set)):
+            shot_ids.update(_shot_id(raw) for raw in raw_shots if _shot_id(raw) > 0)
+        if not shot_ids:
+            first = _shot_id(outcome.get("first_failing_shot_id"))
+            if first > 0:
+                shot_ids.add(first)
+        if not shot_ids:
+            continue
+        unresolved = False
+        for residual_timeline, residual_shots in residual_by_entity.get(entity_id, []):
+            if timeline and residual_timeline and timeline != residual_timeline:
+                continue
+            if not residual_shots or (residual_shots & shot_ids):
+                unresolved = True
+                break
+        if not unresolved:
+            outcome["verified_resolved"] = True
+
+    counts = classify_audit_repair_accounting(outcomes)
+    verified = int(counts.get("verified_resolved") or 0)
+    if isinstance(accounting, dict):
+        accounting["verified_resolved"] = verified
+        accounting["issues_verified_resolved"] = verified
+    return accounting
 
 
 def _compact_context_shot(shot: dict) -> dict:
@@ -1309,6 +1409,12 @@ class DirectorRepair:
             self._record("rejected_patch", rejection)
             return None
 
+    def reconcile_verified_resolved(self, outcomes, accounting, remaining_blocking):
+        """R10.10-B: backfill verified results after the caller's independent recheck."""
+        accounting = reconcile_verified_resolved(outcomes, accounting, remaining_blocking)
+        self.last_repair_accounting = accounting
+        return accounting
+
     def repair_audit_batches(
         self, candidate, blocking, *, round_no, require_source_revision: bool = False,
         pre_audit: bool = False, max_batches: int = 2, max_ops: int = 32,
@@ -1541,6 +1647,7 @@ class DirectorRepair:
                         "attempted": True,
                         "touched": touched,
                         "verified_resolved": False,
+                        "shot_ids": sorted(g_shots),
                         "batch_index": b_idx,
                         "reason": reason_val,
                     })

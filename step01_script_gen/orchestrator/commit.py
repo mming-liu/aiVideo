@@ -1598,6 +1598,21 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                                       str(v.get("detail"))[:60])
                          for v in (_viol or [])[:3])
 
+    def _reconcile_repair_entry_verified(entry, remaining_blocking) -> None:
+        """R10.10-B: backfill a stored batch ledger after an independent recheck."""
+        if not isinstance(entry, dict):
+            return
+        outcomes = entry.get("outcomes")
+        accounting = entry.get("accounting")
+        reconcile = getattr(director_repair, "reconcile_verified_resolved", None)
+        if not (callable(reconcile) and isinstance(outcomes, list) and isinstance(accounting, dict)):
+            return
+        updated = reconcile(outcomes, accounting, remaining_blocking)
+        if isinstance(updated, dict):
+            entry["accounting"] = updated
+
+    _pending_director_reconcile: "dict | None" = None
+
     # v6.153（2026-10-03 复核之十九 P1）：**同一次提交循环内**的审计复用。
     # 修复事务被**整轮回退**时稿件一个字没改（`compute_script_revision` 相同），
     # 于是下一轮的审计请求与上一轮**逐字相同**——再 POST 一次就是既定规则
@@ -1681,6 +1696,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 if classify_issue_responsibility(b, check_repairable_flag=False)["shot_repairable"]
             ]
             if _pre_repairable:
+                _pre_group_outcomes = None
+                _pre_acct = None
                 _mrt._logger.warn(
                     "[COMMIT] V2-R1 确定性预检拦截到 %d 条阻塞（其中 %d 条可定向修补），"
                     "先于完整语义终审尝试定向 IR 预修补"
@@ -1744,6 +1761,16 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                             _audit_focus_now = _pre_focus
                             _audit_identity = _pre_identity
                             summary["pre_audit_deterministic_repair"] = True
+                            if (
+                                callable(getattr(director_repair, "reconcile_verified_resolved", None))
+                                and isinstance(_pre_group_outcomes, list)
+                                and isinstance(_pre_acct, dict)
+                            ):
+                                _pre_acct = director_repair.reconcile_verified_resolved(
+                                    _pre_group_outcomes, _pre_acct, _pre_q_blocking,
+                                )
+                                if isinstance(_pre_acct, dict):
+                                    summary["pre_audit_repair_accounting"] = dict(_pre_acct)
                             _mrt._logger.info(
                                 "[COMMIT] V2-R1/R8-07 预修补已验证改善并采纳（阻塞 %d -> %d），继续进入完整语义终审"
                                 % (_before_q_count, len(_pre_q_blocking))
@@ -2013,6 +2040,9 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             else:
                 for _pi in _g1_unclosed:
                     blocking.append(_g1_unclosed_record(_pi))
+            if _pending_director_reconcile is not None:
+                _reconcile_repair_entry_verified(_pending_director_reconcile, blocking)
+                _pending_director_reconcile = None
             if is_final_round or not has_other_repairable:
                 summary["detail"] = (
                     "G1：%d 条跨轮 blocking 本轮未再报出且无确定性关闭依据"
@@ -2025,6 +2055,9 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             _mrt._logger.warn(
                 "[COMMIT] 第 %d 轮 G1 检测 %d 条潜在未闭合，已加入 blocking 且保留其余可修项继续修复"
                 % (_attempt, len(_g1_unclosed)))
+        if _pending_director_reconcile is not None:
+            _reconcile_repair_entry_verified(_pending_director_reconcile, blocking)
+            _pending_director_reconcile = None
         if not blocking:
             break
         _mrt._logger.warn(
@@ -2228,6 +2261,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     % [(i.code, i.shot_id) for i in _g1_inject[:4]])
                 _repair_audit_issues = _repair_audit_issues + _g1_inject
         with _mrt._timing_span("repair_sec", phase="repair"):
+            _dir_entry = None
             if director_repair is not None:
                 _cur_rev = _current_script_revision(script)
                 _routed_repairable_recs = [
@@ -2429,6 +2463,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             _mrt._console("  [COMMIT] 修复稿落盘失败 → 停止（不发起修后复审）")
             break
         script = _cand
+        if isinstance(_dir_entry, dict):
+            _pending_director_reconcile = _dir_entry
 
     # ---- A2 终局不变量：跨轮追踪表非空 ⇒ 即使本轮审计为空也严禁 COMMITTED ----
     # 每轮 G1 已把未闭合条目注入 blocking；这里是 fail-closed 兜底：未来任何改动

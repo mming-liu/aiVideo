@@ -2165,39 +2165,54 @@ def _run_v2_chapter_pipeline_inner(
             result["next_handoff_ready"] = True
             result["next_handoff_path"] = str(handoff_path)
     else:
+        ir_source_fallback = False
+        blocked_ir_fallback_reason = ""
         try:
             blocked_ir = repair.source_for(saved)
-        except Exception:
+            blocked_proj = saved
+        except Exception as _saved_source_exc:  # noqa: BLE001 - recorded and surfaced below
+            ir_source_fallback = True
+            blocked_ir_fallback_reason = (
+                f"{type(_saved_source_exc).__name__}: {_saved_source_exc}"
+            )[:300]
             blocked_ir = repair.source_for(candidate)
+            blocked_proj = candidate
         blocked_ir_sha = plan_digest(blocked_ir)
         blocked_path = target_dir / DIRECTOR_IR_BLOCKED_FILENAME
-        # R9.6-3: guarantee non-empty script_revision & audit_input_revision matching step01_commit.json.
-        _script_rev = str(summary.get("script_revision") or summary.get("revision") or "")
-        _audit_in_rev = str(summary.get("audit_input_revision") or summary.get("input_revision") or "")
-        if not _script_rev:
-            _commit_sidecar = target_dir / "step01_commit.json"
-            if _commit_sidecar.exists():
-                try:
-                    _cd = json.loads(_commit_sidecar.read_text(encoding="utf-8"))
-                    _script_rev = str(_cd.get("script_revision") or _cd.get("revision") or "")
-                except Exception:
-                    pass
-        if not _script_rev:
-            try:
-                from shared.quality_gate import compute_script_revision as _csr
-                _script_rev = str(_csr(saved))
-            except Exception:
-                pass
-        if not _audit_in_rev:
-            _audit_sidecar = target_dir / "step01_audit.blocked.json"
-            if _audit_sidecar.exists():
-                try:
-                    _ad = json.loads(_audit_sidecar.read_text(encoding="utf-8"))
-                    _audit_in_rev = str(_ad.get("input_revision") or "")
-                except Exception:
-                    pass
-        if not _audit_in_rev:
+        if ir_source_fallback:
+            # R10.10-B: the persisted IR came from the fallback candidate, so both
+            # revision identities must be derived from that actual projection.
+            from shared.quality_gate import compute_script_revision as _csr
+            _script_rev = str(_csr(blocked_proj) or "")
             _audit_in_rev = _script_rev
+        else:
+            # R9.6-3: guarantee non-empty script_revision & audit_input_revision matching step01_commit.json.
+            _script_rev = str(summary.get("script_revision") or summary.get("revision") or "")
+            _audit_in_rev = str(summary.get("audit_input_revision") or summary.get("input_revision") or "")
+            if not _script_rev:
+                _commit_sidecar = target_dir / "step01_commit.json"
+                if _commit_sidecar.exists():
+                    try:
+                        _cd = json.loads(_commit_sidecar.read_text(encoding="utf-8"))
+                        _script_rev = str(_cd.get("script_revision") or _cd.get("revision") or "")
+                    except Exception:
+                        pass
+            if not _script_rev:
+                try:
+                    from shared.quality_gate import compute_script_revision as _csr
+                    _script_rev = str(_csr(saved) or "")
+                except Exception:
+                    pass
+            if not _audit_in_rev:
+                _audit_sidecar = target_dir / "step01_audit.blocked.json"
+                if _audit_sidecar.exists():
+                    try:
+                        _ad = json.loads(_audit_sidecar.read_text(encoding="utf-8"))
+                        _audit_in_rev = str(_ad.get("input_revision") or "")
+                    except Exception:
+                        pass
+            if not _audit_in_rev:
+                _audit_in_rev = _script_rev
         _persist_json_atomic(blocked_path, {
             "status": summary.get("status", "BLOCK"),
             "script_revision": _script_rev,
@@ -2212,6 +2227,8 @@ def _run_v2_chapter_pipeline_inner(
             "audit_telemetry": audit_telemetry,
             "plan": frozen_plan,
             "ir": blocked_ir,
+            "ir_source_fallback": ir_source_fallback,
+            "blocked_ir_fallback_reason": blocked_ir_fallback_reason,
         })
         result["ir_sha256"] = blocked_ir_sha
         result["blocked_ir_path"] = str(blocked_path)
