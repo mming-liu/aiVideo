@@ -763,125 +763,122 @@ def validate_flashback_spans(source: dict) -> list[dict]:
                 "message": f"Flashback '{fid}' is split across multiple non-contiguous blocks: {actual_blocks}",
             })
         span = fb.get("span") if isinstance(fb.get("span"), dict) else None
-        if not span:
-            # R9.6-2: deterministic heuristic-free check when span metadata is omitted —
-            # flag if the shot right after a flashback block switches back to present while
-            # framing a space visited exclusively inside the flashback block (distinct from
-            # the present space immediately before the flashback).
-            if actual_blocks:
-                b_start, b_end = actual_blocks[0]
-                if b_end + 1 < len(shots):
-                    before_space = (
-                        ((shots[b_start - 1].get("frames") or {}).get("last") or {}).get("framing", {}).get("space_id")
-                        if b_start > 0 and isinstance(shots[b_start - 1], dict)
-                        else None
-                    )
-                    fb_spaces = {
-                        ((sh.get("frames") or {}).get(fk) or {}).get("framing", {}).get("space_id")
-                        for sh in shots[b_start: b_end + 1]
+        # R9.6-2 / R9.7-2 / R10.10-A: deterministic heuristic-free premature-return
+        # checks always run, whether or not declared span metadata exists.
+        if actual_blocks:
+            b_start, b_end = actual_blocks[0]
+            if b_end + 1 < len(shots):
+                before_space = (
+                    ((shots[b_start - 1].get("frames") or {}).get("last") or {}).get("framing", {}).get("space_id")
+                    if b_start > 0 and isinstance(shots[b_start - 1], dict)
+                    else None
+                )
+                fb_spaces = {
+                    ((sh.get("frames") or {}).get(fk) or {}).get("framing", {}).get("space_id")
+                    for sh in shots[b_start: b_end + 1]
+                    if isinstance(sh, dict)
+                    for fk in ("first", "last")
+                }
+                fb_spaces.discard(None)
+                fb_only_spaces = fb_spaces - ({before_space} if before_space else set())
+                after_shot = shots[b_end + 1] if isinstance(shots[b_end + 1], dict) else {}
+                after_lane = str(after_shot.get("timeline") or PRESENT)
+                after_space = (
+                    ((after_shot.get("frames") or {}).get("first") or {}).get("framing", {}).get("space_id")
+                )
+                if after_lane == PRESENT and after_space and after_space in fb_only_spaces:
+                    issues.append({
+                        "code": "FLASHBACK_PREMATURE_RETURN",
+                        "timeline_id": fid,
+                        "actual_range": [b_start, b_end],
+                        "shot_index": b_end + 1,
+                        "space_id": after_space,
+                        "message": (
+                            f"Flashback '{fid}' returned to '{PRESENT}' at shots[{b_end + 1}] "
+                            f"while still framing flashback space '{after_space}'"
+                        ),
+                    })
+                elif after_lane == PRESENT and before_space and after_space and after_space != before_space:
+                    # R9.7-2: cross-space continuous flashback premature return (zero regex).
+                    later_returns = any(
+                        str((sh or {}).get("timeline") or PRESENT) == PRESENT
+                        and (((sh.get("frames") or {}).get("first") or {}).get("framing") or {}).get("space_id") == before_space
+                        for sh in shots[b_end + 2:]
                         if isinstance(sh, dict)
-                        for fk in ("first", "last")
-                    }
-                    fb_spaces.discard(None)
-                    fb_only_spaces = fb_spaces - ({before_space} if before_space else set())
-                    after_shot = shots[b_end + 1] if isinstance(shots[b_end + 1], dict) else {}
-                    after_lane = str(after_shot.get("timeline") or PRESENT)
-                    after_space = (
-                        ((after_shot.get("frames") or {}).get("first") or {}).get("framing", {}).get("space_id")
                     )
-                    if after_lane == PRESENT and after_space and after_space in fb_only_spaces:
+                    first_evs = (((after_shot.get("frames") or {}).get("first") or {}).get("events") or [])
+                    has_move_into_after = any(
+                        isinstance(ev, dict)
+                        and ev.get("op") in ("move", "enter")
+                        and isinstance(ev.get("to"), dict)
+                        and ev["to"].get("space_id") == after_space
+                        for ev in first_evs
+                    )
+                    if later_returns and not has_move_into_after:
                         issues.append({
                             "code": "FLASHBACK_PREMATURE_RETURN",
                             "timeline_id": fid,
                             "actual_range": [b_start, b_end],
                             "shot_index": b_end + 1,
+                            "before_space": before_space,
                             "space_id": after_space,
                             "message": (
                                 f"Flashback '{fid}' returned to '{PRESENT}' at shots[{b_end + 1}] "
-                                f"while still framing flashback space '{after_space}'"
+                                f"framing unlinked space '{after_space}' before later returning to '{before_space}'"
                             ),
                         })
-                    elif after_lane == PRESENT and before_space and after_space and after_space != before_space:
-                        # R9.7-2: cross-space continuous flashback premature return (zero regex).
-                        later_returns = any(
-                            str((sh or {}).get("timeline") or PRESENT) == PRESENT
-                            and (((sh.get("frames") or {}).get("first") or {}).get("framing") or {}).get("space_id") == before_space
-                            for sh in shots[b_end + 2:]
-                            if isinstance(sh, dict)
-                        )
-                        first_evs = (((after_shot.get("frames") or {}).get("first") or {}).get("events") or [])
-                        has_move_into_after = any(
-                            isinstance(ev, dict)
-                            and ev.get("op") in ("move", "enter")
-                            and isinstance(ev.get("to"), dict)
-                            and ev["to"].get("space_id") == after_space
-                            for ev in first_evs
-                        )
-                        if later_returns and not has_move_into_after:
-                            issues.append({
-                                "code": "FLASHBACK_PREMATURE_RETURN",
-                                "timeline_id": fid,
-                                "actual_range": [b_start, b_end],
-                                "shot_index": b_end + 1,
-                                "before_space": before_space,
-                                "space_id": after_space,
-                                "message": (
-                                    f"Flashback '{fid}' returned to '{PRESENT}' at shots[{b_end + 1}] "
-                                    f"framing unlinked space '{after_space}' before later returning to '{before_space}'"
-                                ),
-                            })
-            continue
-        d_start = span.get("start_shot_index")
-        d_end = span.get("end_shot_index")
-        if type(d_start) is int and type(d_end) is int:
-            if actual_blocks != [(d_start, d_end)]:
-                issues.append({
-                    "code": "FLASHBACK_SPAN_MISMATCH",
-                    "timeline_id": fid,
-                    "declared_range": [d_start, d_end],
-                    "actual_range": list(actual_blocks[0]) if actual_blocks else None,
-                    "message": (
-                        f"Flashback '{fid}' declared shots [{d_start}, {d_end}] "
-                        f"does not match actual blocks {actual_blocks}"
-                    ),
-                })
-        ret_lane = str(span.get("return_timeline") or PRESENT)
-        if actual_blocks:
-            _b_start, b_end = actual_blocks[0]
-            if b_end + 1 < len(shots):
-                after_lane = str((shots[b_end + 1] or {}).get("timeline") or PRESENT)
-                if after_lane != ret_lane:
+        if span:
+            d_start = span.get("start_shot_index")
+            d_end = span.get("end_shot_index")
+            if type(d_start) is int and type(d_end) is int:
+                if actual_blocks != [(d_start, d_end)]:
                     issues.append({
-                        "code": "FLASHBACK_RETURN_MISMATCH",
+                        "code": "FLASHBACK_SPAN_MISMATCH",
                         "timeline_id": fid,
-                        "expected_return": ret_lane,
-                        "actual_return": after_lane,
-                        "message": f"Flashback '{fid}' expected return to '{ret_lane}' at shots[{b_end + 1}], got '{after_lane}'",
+                        "declared_range": [d_start, d_end],
+                        "actual_range": list(actual_blocks[0]) if actual_blocks else None,
+                        "message": (
+                            f"Flashback '{fid}' declared shots [{d_start}, {d_end}] "
+                            f"does not match actual blocks {actual_blocks}"
+                        ),
                     })
-        init_actors = (fb.get("initial") or {}).get("actors") if isinstance(fb.get("initial"), dict) else {}
-        for aid in (span.get("required_actor_ids") or []):
-            if aid not in actors_reg:
-                issues.append({
-                    "code": "FLASHBACK_UNKNOWN_ACTOR",
-                    "timeline_id": fid,
-                    "entity_id": aid,
-                    "message": f"Flashback '{fid}' required_actor_ids references unregistered actor '{aid}'",
-                })
-            elif isinstance(init_actors, dict) and init_actors.get(aid) == {"state": "absent"}:
-                issues.append({
-                    "code": "FLASHBACK_REQUIRED_ACTOR_ABSENT",
-                    "timeline_id": fid,
-                    "entity_id": aid,
-                    "message": f"Flashback '{fid}' required actor '{aid}' is marked absent in flashback initial.actors",
-                })
-        for pid in (span.get("required_prop_ids") or []):
-            if pid not in props_reg:
-                issues.append({
-                    "code": "FLASHBACK_UNKNOWN_PROP",
-                    "timeline_id": fid,
-                    "entity_id": pid,
-                    "message": f"Flashback '{fid}' required_prop_ids references unregistered prop '{pid}'",
-                })
+            ret_lane = str(span.get("return_timeline") or PRESENT)
+            if actual_blocks:
+                _b_start, b_end = actual_blocks[0]
+                if b_end + 1 < len(shots):
+                    after_lane = str((shots[b_end + 1] or {}).get("timeline") or PRESENT)
+                    if after_lane != ret_lane:
+                        issues.append({
+                            "code": "FLASHBACK_RETURN_MISMATCH",
+                            "timeline_id": fid,
+                            "expected_return": ret_lane,
+                            "actual_return": after_lane,
+                            "message": f"Flashback '{fid}' expected return to '{ret_lane}' at shots[{b_end + 1}], got '{after_lane}'",
+                        })
+            init_actors = (fb.get("initial") or {}).get("actors") if isinstance(fb.get("initial"), dict) else {}
+            for aid in (span.get("required_actor_ids") or []):
+                if aid not in actors_reg:
+                    issues.append({
+                        "code": "FLASHBACK_UNKNOWN_ACTOR",
+                        "timeline_id": fid,
+                        "entity_id": aid,
+                        "message": f"Flashback '{fid}' required_actor_ids references unregistered actor '{aid}'",
+                    })
+                elif isinstance(init_actors, dict) and init_actors.get(aid) == {"state": "absent"}:
+                    issues.append({
+                        "code": "FLASHBACK_REQUIRED_ACTOR_ABSENT",
+                        "timeline_id": fid,
+                        "entity_id": aid,
+                        "message": f"Flashback '{fid}' required actor '{aid}' is marked absent in flashback initial.actors",
+                    })
+            for pid in (span.get("required_prop_ids") or []):
+                if pid not in props_reg:
+                    issues.append({
+                        "code": "FLASHBACK_UNKNOWN_PROP",
+                        "timeline_id": fid,
+                        "entity_id": pid,
+                        "message": f"Flashback '{fid}' required_prop_ids references unregistered prop '{pid}'",
+                    })
     return issues
 
 

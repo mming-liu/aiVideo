@@ -10,7 +10,7 @@ from step01_v2 import author_skeleton as skel_mod
 from step01_v2 import production as prod_mod
 from step01_v2.authoring import authoring_voice_index
 from step01_v2.chapter import compile_chapter
-from step01_v2.compiler import SpatialIrError
+from step01_v2.compiler import SpatialIrError, validate_flashback_spans
 from tests.step01_v2._factories import fresh_director2
 
 
@@ -733,3 +733,106 @@ def test_r10_9_single_field_duplicate_injection_targets_are_repairable(
     verdict = classify_issue_responsibility(issue.to_dict(), check_repairable_flag=False)
     assert verdict["responsibility_layer"] != "non_repairable"
     assert verdict["shot_repairable"] is True
+
+
+# ---------------------------------------------------------------------------
+# R10.10-A: span-present premature return, skeleton voice-index error surfacing
+# ---------------------------------------------------------------------------
+
+def _four_shot_director2() -> tuple[dict, dict]:
+    ir, plan = fresh_director2()
+    while len(ir["shots"]) < 4:
+        extra = deepcopy(ir["shots"][-1])
+        extra["speech"] = []
+        ir["shots"].append(extra)
+    return ir, plan
+
+
+def _full_flashback_span(ir: dict, start_shot_index: int, end_shot_index: int) -> dict:
+    return {
+        "start_shot_index": start_shot_index,
+        "end_shot_index": end_shot_index,
+        "return_timeline": "present",
+        "required_actor_ids": [ir["actors"][0]["id"]],
+        "required_prop_ids": [ir["props"][0]["id"]],
+    }
+
+
+def test_r10_10_a_premature_return_checked_with_full_span_metadata():
+    # (1) Present shot still framing a space seen only inside the flashback block.
+    ir, _plan = _four_shot_director2()
+    ir["flashbacks"] = [{
+        "id": "fb_past",
+        "initial": deepcopy(ir["initial"]),
+        "span": _full_flashback_span(ir, 1, 2),
+    }]
+    for idx in range(4):
+        ir["shots"][idx]["timeline"] = "present"
+    ir["shots"][1]["timeline"] = "fb_past"
+    ir["shots"][2]["timeline"] = "fb_past"
+    for idx in (1, 2):
+        for frame_key in ("first", "last"):
+            ir["shots"][idx]["frames"][frame_key]["framing"]["space_id"] = "station"
+    ir["shots"][3]["frames"]["first"]["framing"]["space_id"] = "station"
+
+    issues = validate_flashback_spans(ir)
+    assert [(it["code"], it.get("shot_index")) for it in issues] == [
+        ("FLASHBACK_PREMATURE_RETURN", 3),
+    ]
+
+    clean = deepcopy(ir)
+    clean["shots"][3]["frames"]["first"]["framing"]["space_id"] = "hall"
+    assert validate_flashback_spans(clean) == []
+
+    # (2) Cross-space return with no move/enter, followed by a return to before_space.
+    ir, _plan = _four_shot_director2()
+    ir["spaces"].append({
+        "id": "annex",
+        "kind": "area",
+        "regions": [{"id": "main"}],
+    })
+    ir["flashbacks"] = [{
+        "id": "fb_past",
+        "initial": deepcopy(ir["initial"]),
+        "span": _full_flashback_span(ir, 1, 1),
+    }]
+    for idx in range(4):
+        ir["shots"][idx]["timeline"] = "present"
+    ir["shots"][1]["timeline"] = "fb_past"
+    ir["shots"][2]["frames"]["first"]["framing"]["space_id"] = "annex"
+    ir["shots"][2]["frames"]["first"]["events"] = []
+
+    issues = validate_flashback_spans(ir)
+    assert [(it["code"], it.get("shot_index")) for it in issues] == [
+        ("FLASHBACK_PREMATURE_RETURN", 2),
+    ]
+    assert issues[0]["before_space"] == "hall"
+    assert issues[0]["space_id"] == "annex"
+
+    linked = deepcopy(ir)
+    linked["shots"][2]["frames"]["first"]["events"] = [{
+        "op": "enter",
+        "actor_id": linked["actors"][0]["id"],
+        "to": {"space_id": "annex", "region_id": "main"},
+        "basis": "enters the adjoining space",
+    }]
+    assert validate_flashback_spans(linked) == []
+
+
+def test_r10_10_a_voice_index_failure_surfaces_as_validation_issue(monkeypatch):
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    assert skel_mod.validate_author_skeleton(skel, plan) == []
+
+    def _raise_voice_index(_plan):
+        raise ValueError("broken voice index")
+
+    monkeypatch.setattr(skel_mod, "authoring_voice_index", _raise_voice_index)
+
+    issues = skel_mod.validate_author_skeleton(skel, plan)
+    assert [(e["code"], e["path"]) for e in issues] == [("VOICE_INDEX_ERROR", "frozen_plan")]
+    assert "ValueError" in issues[0]["message"]
+    assert "broken voice index" in issues[0]["message"]
+
+    # An empty frozen_plan is the only case that skips voice-index parsing.
+    assert skel_mod.validate_author_skeleton(skel, {}) == []

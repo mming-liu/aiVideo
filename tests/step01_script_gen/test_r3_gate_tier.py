@@ -37,6 +37,8 @@ def test_tier1_whitelist_exact_members():
     assert _TIER1_BLOCKING_CODES == frozenset({
         "DEAD_CHARACTER_PRESENT",
         "DEAD_CHARACTER_ON_SCREEN",
+        "PREMATURE_CHARACTER_APPEARANCE",
+        "EXITED_CHARACTER_PRESENT",
         "CHARACTER_IDENTITY_CONFLICT",
         "SUBJECT_DISAPPEAR",
         "SUBJECT_MISSING_FROM_LAYOUT",
@@ -88,6 +90,17 @@ def test_tier1_codes_stay_blocking_with_and_without_prefix():
     out, info = _downgrade_tier2_advisories(issues)
     assert info == {"count": 0, "codes": []}
     assert all(str(i["severity"]).lower() == "blocking" for i in out)
+
+
+def test_presence_lifecycle_codes_stay_blocking_while_state_chain_conflict_is_tier2():
+    issues = [
+        _issue("PREMATURE_CHARACTER_APPEARANCE"),
+        _issue("model_audit_EXITED_CHARACTER_PRESENT"),
+        _issue("STATE_CHAIN_CONFLICT"),
+    ]
+    out, info = _downgrade_tier2_advisories(issues)
+    assert [i["severity"] for i in out] == ["blocking", "blocking", "advisory"]
+    assert info == {"count": 1, "codes": ["STATE_CHAIN_CONFLICT"]}
 
 
 def test_subject_missing_alias_preserves_block_and_matches_pending():

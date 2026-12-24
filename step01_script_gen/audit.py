@@ -441,7 +441,7 @@ _AUDIT_RULES_TEMPLATE = """# 审查规则
 - **上一镜终态可以合法成为下一镜起态**。是否泄漏，要看本镜尚未发生的动作是否已在首帧完成，而不是比较两段描述是否相同；首帧与上一镜尾帧文字相同本身不构成结果泄漏，两段文字不同也不能证明修复正确。
 
 每个问题必须给 code、shot_id、frame_id、entity_id、field_path、evidence、impact、minimal_fix。
-- `code`：该缺陷的**族名**，大写蛇形（如 `STATE_CHAIN_CONFLICT`、`PROP_CONTINUITY`、`FF_RESULT_LEAK`、`KF_STAGE_MISMATCH`）。**同类缺陷在不同镜头必须用同一个 `code`**——下游按它归族统计与判优先级；不得留空，也不得写 `ISSUE`/`UNKNOWN`/`PROBLEM` 这类无信息名。
+- `code`：该缺陷的**族名**，大写蛇形（如 `STATE_CHAIN_CONFLICT`、`PROP_CONTINUITY`、`FF_RESULT_LEAK`、`KF_STAGE_MISMATCH`）。**同类缺陷在不同镜头必须用同一个 `code`**——下游按它归族统计与判优先级；不得留空，也不得写 `ISSUE`/`UNKNOWN`/`PROBLEM` 这类无信息名。角色在登场/入场前提前出现在画面或布局中使用 `PREMATURE_CHARACTER_APPEARANCE`，角色在离场/退场后仍出现在画面或布局中使用 `EXITED_CHARACTER_PRESENT`。
 - `field_path` 必须是**非空**的具体字段路径；留空的问题本轮拿不到修复授权。
   ⚠️ 这两条是硬要求：通道不支持 json_schema 时（schema 里的 required 不再被强制）只能靠本段约束，实测漏掉会让全部问题退化成同一个无名族。
 **有修复目标时，field_path 必须是你建议「修改」的字段，不是矛盾被观察到的字段**：要改 ff_desc 就写 `ff_desc`；要改动作时序/过程就写 `motion_desc`；要改某一关键帧就写 `keyframes[N].desc`；要改布局条目按下面**三种形状**写（写错形状该条目标会被剔除，该问题本轮拿不到修复授权）。定位到观察点而非修改点，会把修复引导到错误字段。若必须回规划层且不授权分镜修复，则用已有证据字段定位。
