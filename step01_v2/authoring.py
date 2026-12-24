@@ -272,8 +272,15 @@ def _allowed_framing_keys(original_shot, shot_idx, exc, orig_entries=None):
     return target_frame_key, allowed_framing_keys
 
 
-def _single_shot_authorization(original_shot, shot_idx, exc, orig_entries=None) -> dict:
-    """Single source of truth for single-shot repair authorization (shared by packet builder and guard)."""
+def _single_shot_authorization(
+    original_shot,
+    shot_idx,
+    exc,
+    orig_entries=None,
+    *,
+    state_before: dict | None = None,
+) -> dict:
+    """Single source of truth for single-shot repair authorization (shared by diagnostics, packet builder, and guard)."""
     target_frame_key, allowed_framing_keys = _allowed_framing_keys(
         original_shot, shot_idx, exc, orig_entries=orig_entries
     )
@@ -292,6 +299,26 @@ def _single_shot_authorization(original_shot, shot_idx, exc, orig_entries=None) 
         fields.append("events")
     if allowed_speech_index is not None:
         fields.append("speech.speaker_visibility")
+    entity_kind, entity_id = _extract_entity_identity(exc)
+    timeline = str(original_shot.get("timeline") or "main") if isinstance(original_shot, dict) else "main"
+    allowed_event_ops: list[str] = []
+    if is_state_code or allow_event_on_visible:
+        if exc.code == "INTENT_ACTOR_ABSENT" or allow_event_on_visible:
+            allowed_event_ops.append("enter")
+        elif exc.code in {"INTENT_PROP_UNLOCATED", "INVALID_PROP_STATE"}:
+            allowed_event_ops.append("set_prop")
+        elif exc.code == "INTENT_RESULT_STATE_MISMATCH":
+            allowed_event_ops.extend(["enter", "move", "exit", "set_prop"])
+    frame_keys = sorted(allowed_framing_keys) if allowed_framing_keys is not None else (
+        [target_frame_key] if target_frame_key is not None else []
+    )
+    protected_fields = list(_IMMUTABLE_SHOT_FIELDS)
+    if "framing" not in fields:
+        protected_fields.append("frames.*.framing")
+    if "events" not in fields:
+        protected_fields.append("frames.*.events")
+    if allowed_speech_index is None:
+        protected_fields.append("speech")
     return {
         "target_frame_key": target_frame_key,
         "allowed_framing_keys": allowed_framing_keys,
@@ -300,6 +327,17 @@ def _single_shot_authorization(original_shot, shot_idx, exc, orig_entries=None) 
         "is_framing_code": is_framing_code,
         "allow_event_on_visible": allow_event_on_visible,
         "authorized_fields": fields,
+        # R9.3-E unified structured authorization contract
+        "error_code": str(getattr(exc, "code", "")),
+        "timeline": timeline,
+        "shot_index": shot_idx,
+        "frame_keys": frame_keys,
+        "entity_kind": entity_kind,
+        "entity_id": entity_id,
+        "state_before": deepcopy(state_before) if state_before is not None else None,
+        "allowed_fields": list(fields),
+        "allowed_event_ops": allowed_event_ops,
+        "protected_fields": protected_fields,
     }
 
 
@@ -974,7 +1012,10 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                     if 0 <= shot_idx < len(current.get("shots", ())):
                         orig_shot = current["shots"][shot_idx]
                         shot_errors = collect_shot_intent_errors(current, shot_idx)
-                        auth = _single_shot_authorization(orig_shot, shot_idx, exc)
+                        state_before = _frame_state_before(current, shot_idx)
+                        auth = _single_shot_authorization(
+                            orig_shot, shot_idx, exc, state_before=state_before,
+                        )
                         allowed_keys = auth["allowed_framing_keys"]
                         allowed_fields = auth["authorized_fields"]
                         packet = {
@@ -983,7 +1024,18 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                             "shot_index": shot_idx,
                             "shot": deepcopy(orig_shot),
                             "prev_shot": deepcopy(current["shots"][shot_idx - 1]) if shot_idx > 0 else None,
-                            "frame_state_before": _frame_state_before(current, shot_idx),
+                            "frame_state_before": state_before,
+                            "authorization": {
+                                "error_code": auth["error_code"],
+                                "timeline": auth["timeline"],
+                                "shot_index": auth["shot_index"],
+                                "frame_keys": list(auth["frame_keys"]),
+                                "entity_kind": auth["entity_kind"],
+                                "entity_id": auth["entity_id"],
+                                "allowed_fields": list(auth["allowed_fields"]),
+                                "allowed_event_ops": list(auth["allowed_event_ops"]),
+                                "protected_fields": list(auth["protected_fields"]),
+                            },
                             "spaces": deepcopy(current.get("spaces", [])),
                             "actors": deepcopy(current.get("actors", [])),
                             "props": deepcopy(current.get("props", [])),

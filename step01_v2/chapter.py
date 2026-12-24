@@ -107,9 +107,9 @@ def _speaker_visible(shot, token, actor_id, path):
                     f"Window contradicts the known framing of the speaker "
                     f"(actor '{actor_id}' is at {loc_text} while camera frames space '{cam_space}', "
                     f"so framing view is 'unknown'; positive on_screen framing evidence is required "
-                    f"for on_screen speech: emit a 'move' event moving '{actor_id}' into '{cam_space}' "
-                    f"before/at this frame, add explicit additional_views + visible_actor_ids, "
-                    f"or change speaker_visibility to 'off_screen')"
+                    f"for on_screen speech: add explicit additional_views + visible_actor_ids on framing, "
+                    f"or change speaker_visibility to 'off_screen' with mouth_visibility='out_of_frame' "
+                    f"and sync_requirement='none'; events are not authorized for SPEAKER_VISIBILITY_CONFLICT)"
                 )
             else:
                 detail = (

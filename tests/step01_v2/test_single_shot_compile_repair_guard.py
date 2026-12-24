@@ -500,7 +500,8 @@ def test_production_unwraps_local_repair_rejected_cause_into_author_retry_feedba
     assert len(seen_feedback) == 2
     assert seen_feedback[0] == ""
     assert "VISIBLE_ACTOR_WITHOUT_COVERAGE" in seen_feedback[1]
-    assert "LOCAL_REPAIR_REJECTED" not in seen_feedback[1]
+    assert "LOCAL_REPAIR_REJECTED" in seen_feedback[1]
+    assert "frames.last.framing" in seen_feedback[1]
 
 
 def test_align_speech_window_durations_extends_minor_author_overshoot_without_delta_change():

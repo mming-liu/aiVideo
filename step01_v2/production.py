@@ -862,15 +862,23 @@ def _trim_excess_chapter_duration(
     plan: dict | None = None,
     *,
     max_duration_sec: float | None = None,
+    diag_out: dict | None = None,
 ) -> dict:
-    """Deterministically trim dead-air tails and redundant silent duration to stay within ceiling (R9.2.5).
+    """Deterministically trim dead-air tails and redundant silent duration to stay within ceiling (R9.2.5 / R9.3-D).
 
-    Never mutates `speech`, `mouth_blocks`, `framing`, `events`, or lowers any shot below
-    its incompressible physical floor. Zero LLM calls, zero regex.
+    Shares the authoritative non-final minimum shot duration rule (`MIN_SHOT_DURATION_SEC`) with
+    `step01_script_gen.quality_issues`. Never mutates `speech`, `mouth_blocks`, `framing`, `events`,
+    or lowers any shot below its legal/physical floor. If reaching the ceiling is infeasible without
+    violating floors, records structured `duration_infeasible` into `diag_out` and returns `ir`
+    untouched rather than force-trimming. Zero LLM calls, zero regex.
     """
+    from step01_script_gen.quality_issues import MIN_SHOT_DURATION_SEC
+
     _ = plan  # Reserved for signature symmetry with _align_speech_window_durations.
     shots = ir.get("shots") if isinstance(ir, dict) else None
     if not isinstance(shots, list) or not shots:
+        if isinstance(diag_out, dict):
+            diag_out.update({"status": "ok", "feasible": True, "trimmed_ms": 0, "total_ms": 0, "ceiling_ms": 0})
         return ir
     ceiling_sec = (
         float(max_duration_sec)
@@ -879,6 +887,8 @@ def _trim_excess_chapter_duration(
     )
     ceiling_ms = int(round(ceiling_sec * 1000))
     if ceiling_ms <= 0:
+        if isinstance(diag_out, dict):
+            diag_out.update({"status": "ok", "feasible": True, "trimmed_ms": 0, "total_ms": 0, "ceiling_ms": ceiling_ms})
         return ir
 
     durs: list[int] = [
@@ -887,15 +897,27 @@ def _trim_excess_chapter_duration(
     ]
     total_ms = sum(durs)
     if total_ms <= ceiling_ms:
+        if isinstance(diag_out, dict):
+            diag_out.update({
+                "status": "ok",
+                "feasible": True,
+                "trimmed_ms": 0,
+                "total_ms": total_ms,
+                "ceiling_ms": ceiling_ms,
+            })
         return ir
 
+    min_non_final_ms = int(round(float(MIN_SHOT_DURATION_SEC) * 1000))
+    n_shots = len(shots)
     floors: list[int] = []
     slacks: list[int] = []
-    for sh, dur_ms in zip(shots, durs):
+    for idx, (sh, dur_ms) in enumerate(zip(shots, durs)):
         if not isinstance(sh, dict) or dur_ms <= 0:
             floors.append(dur_ms)
             slacks.append(0)
             continue
+        is_last = idx == n_shots - 1
+        base_floor = 2500 if is_last else min_non_final_ms
         speech_rows = sh.get("speech") if isinstance(sh.get("speech"), list) else []
         mb_rows = sh.get("mouth_blocks") if isinstance(sh.get("mouth_blocks"), list) else []
         max_sp_end = max(
@@ -908,11 +930,11 @@ def _trim_excess_chapter_duration(
         )
         has_speech = bool(speech_rows) and max_sp_end > 0
         if has_speech:
-            raw_floor = max(2500, max_sp_end + 300, max_mb_end + 200)
+            raw_floor = max(base_floor, max_sp_end + 300, max_mb_end + 200)
         else:
-            raw_floor = 2500
+            raw_floor = base_floor
         floor_ms = min(dur_ms, raw_floor)
-        # Preserve enough room for explicit multi-segment strictly increasing end_ms (at least 10ms/seg).
+        # Preserve enough room for explicit multi-segment strictly increasing end_ms (at least 100ms/seg).
         segs = sh.get("segments") if isinstance(sh.get("segments"), list) else []
         if segs:
             floor_ms = min(dur_ms, max(floor_ms, len(segs) * 100))
@@ -920,11 +942,26 @@ def _trim_excess_chapter_duration(
         slacks.append(max(0, dur_ms - floor_ms))
 
     total_slack = sum(slacks)
-    if total_slack <= 0:
+    excess = total_ms - ceiling_ms
+    if total_slack < excess:
+        if isinstance(diag_out, dict):
+            diag_out.update({
+                "status": "duration_infeasible",
+                "code": "duration_infeasible",
+                "feasible": False,
+                "total_ms": total_ms,
+                "ceiling_ms": ceiling_ms,
+                "excess_ms": excess,
+                "recoverable_slack_ms": total_slack,
+                "deficit_ms": excess - total_slack,
+                "min_total_ms": total_ms - total_slack,
+                "min_non_final_shot_ms": min_non_final_ms,
+                "shot_floors_ms": list(floors),
+                "shot_slacks_ms": list(slacks),
+            })
         return ir
 
-    excess = total_ms - ceiling_ms
-    target_trim = min(excess, total_slack)
+    target_trim = excess
     trims: list[int] = []
     for sl in slacks:
         if sl <= 0:
@@ -933,7 +970,7 @@ def _trim_excess_chapter_duration(
             raw_cut = int(round((target_trim * sl / total_slack) / 100.0)) * 100
             trims.append(min(sl, max(0, raw_cut)))
 
-    # Close any rounding remainder without dipping below any shot's physical floor.
+    # Close any rounding remainder without dipping below any shot's legal/physical floor.
     diff = target_trim - sum(trims)
     if diff > 0:
         for i in sorted(range(len(slacks)), key=lambda idx: slacks[idx] - trims[idx], reverse=True):
@@ -995,6 +1032,18 @@ def _trim_excess_chapter_duration(
                         off = smp.get("offset_ms")
                         if isinstance(off, int) and off >= span:
                             smp["offset_ms"] = max(1, span - 1) if span > 1 else 1
+    if isinstance(diag_out, dict):
+        diag_out.update({
+            "status": "trimmed",
+            "feasible": True,
+            "trimmed_ms": sum(trims),
+            "total_ms": sum(int(s.get("duration_ms") or 0) for s in adjusted["shots"] if isinstance(s, dict)),
+            "ceiling_ms": ceiling_ms,
+            "min_non_final_shot_ms": min_non_final_ms,
+            "shot_floors_ms": list(floors),
+            "shot_slacks_ms": list(slacks),
+            "trims_ms": list(trims),
+        })
     return adjusted
 
 
@@ -1467,7 +1516,16 @@ def _run_v2_chapter_pipeline_inner(
         ir["plan_sha256"] = plan_bundle["plan_sha256"]
         ir = _normalize_authored_ir_defaults(ir)
         ir = _align_speech_window_durations(ir, frozen_plan)
-        ir = _trim_excess_chapter_duration(ir, frozen_plan)
+        trim_diag: dict = {}
+        ir = _trim_excess_chapter_duration(ir, frozen_plan, diag_out=trim_diag)
+        if trim_diag.get("status") == "duration_infeasible":
+            print(
+                f"[STEP01-V2] duration_trim: duration_infeasible "
+                f"total_ms={trim_diag.get('total_ms')} ceiling_ms={trim_diag.get('ceiling_ms')} "
+                f"recoverable_slack_ms={trim_diag.get('recoverable_slack_ms')} "
+                f"deficit_ms={trim_diag.get('deficit_ms')}",
+                flush=True,
+            )
 
         # Resume compile repair directly on the verified progressed candidate without re-calling author_cb.
         current_ir = ir
@@ -1568,11 +1626,19 @@ def _run_v2_chapter_pipeline_inner(
                     )
                     continue
                 feedback_exc = exc
+                rejection_detail = None
                 if (
                     str(getattr(exc, "code", "")) == "LOCAL_REPAIR_REJECTED"
                     and isinstance(getattr(exc, "__cause__", None), SpatialIrError)
                 ):
+                    rejection_detail = str(exc)
                     feedback_exc = exc.__cause__
+                    setattr(
+                        exc,
+                        "original_compile_error",
+                        f"{feedback_exc.code} @ {feedback_exc.path}: {feedback_exc}",
+                    )
+                    setattr(exc, "repair_rejection_reason", rejection_detail)
                 err_code = str(getattr(feedback_exc, "code", type(feedback_exc).__name__))
                 err_path = str(getattr(feedback_exc, "path", "$"))
                 cur_sig = (err_code, err_path)
@@ -1588,6 +1654,8 @@ def _run_v2_chapter_pipeline_inner(
                     prev_ir = None
                     prev_error_sig = None
                 feedback = f"{err_code} @ {err_path}: {feedback_exc}"
+                if rejection_detail:
+                    feedback += f" | LOCAL_REPAIR_REJECTED: {rejection_detail}"
                 print(
                     f"[STEP01-V2] author attempt {_attempt + 1}/{max_authors} failed: {feedback}",
                     flush=True,
