@@ -8,6 +8,7 @@ import pytest
 from step01_v2 import author_skeleton as skel_mod
 from step01_v2 import production as prod_mod
 from step01_v2.authoring import authoring_voice_index
+from step01_v2.chapter import compile_chapter
 from step01_v2.compiler import SpatialIrError
 from tests.step01_v2._factories import fresh_director2
 
@@ -488,3 +489,87 @@ def test_r10_5_declared_unused_flashback_lane_rejected():
     assert unused[0]["path"] == "flashbacks"
     assert "fb_unused" in unused[0]["message"]
     assert errs == unused
+
+
+# ---------------------------------------------------------------------------
+# R10.6: director/2 set_prop supports not_present while unknown stays initial-only
+# ---------------------------------------------------------------------------
+
+def test_r10_6_director2_set_prop_not_present_compiles_and_projects():
+    """held/placed -> not_present compiles; projections, delta, result_states and active_props agree."""
+    ir, plan = fresh_director2()
+    last = ir["shots"][1]["frames"]["last"]
+    last["events"] = [ev for ev in last["events"] if ev.get("op") != "set_prop"] + [
+        {
+            "op": "set_prop",
+            "prop_id": "folder",
+            "to": {"state": "not_present"},
+            "basis": "封口文件袋随剧情离场",
+        },
+        {
+            "op": "set_prop",
+            "prop_id": "tray",
+            "to": {"state": "not_present"},
+            "basis": "灰色托盘收起不可见",
+        },
+    ]
+    last["intent"] = {
+        "result_states": [
+            {"prop_id": "folder", "state": "not_present"},
+            {"prop_id": "tray", "state": "not_present"},
+        ]
+    }
+
+    compiled = compile_chapter(ir, plan)
+    shot2 = compiled["shots"][1]
+    assert {row["id"] for row in shot2["frame_prop_states"]["ff"]} == {"folder", "tray"}
+    assert shot2["frame_prop_states"]["lf"] == []
+
+    prop_changes = {
+        change["id"]: change
+        for change in shot2["director_state_delta"]["changes"]
+        if change["kind"] == "prop_state"
+    }
+    assert prop_changes["folder"]["before"] == {"state": "held", "actor_id": "staff"}
+    assert prop_changes["tray"]["before"] == {
+        "state": "placed",
+        "location": {"space_id": "hall", "region_id": "bench"},
+    }
+    assert prop_changes["folder"]["after"] == {"state": "not_present"}
+    assert prop_changes["tray"]["after"] == {"state": "not_present"}
+
+    shot3 = compiled["shots"][2]
+    assert shot3["frame_prop_states"]["ff"] == []
+    assert shot3["frame_prop_states"]["lf"] == []
+    assert all(rows == [] for rows in shot3["frame_prop_states"]["kfs"])
+    assert {
+        (row["id"], row["state"]) for row in shot3.get("director_prop_availability") or []
+    } == {("folder", "not_present"), ("tray", "not_present")}
+
+    # A later frame referencing the departed prop in active_props is still rejected.
+    bad = deepcopy(ir)
+    bad["shots"][2]["frames"]["first"]["intent"] = {"active_props": ["folder"]}
+    with pytest.raises(SpatialIrError) as exc_info:
+        compile_chapter(bad, plan)
+    assert exc_info.value.code == "INTENT_PROP_UNLOCATED"
+    assert exc_info.value.entity_id == "folder"
+
+
+def test_r10_6_director2_set_prop_unknown_rejected_with_entity_id():
+    """director/2 set_prop still rejects unknown with INVALID_PROP_STATE and structured entity_id."""
+    ir, plan = fresh_director2()
+    ir["shots"][0]["frames"]["last"]["events"] = [{
+        "op": "set_prop",
+        "prop_id": "tray",
+        "to": {"state": "unknown"},
+        "basis": "unknown is initial-only",
+    }]
+    with pytest.raises(SpatialIrError) as exc_info:
+        compile_chapter(ir, plan)
+    err = exc_info.value
+    assert err.code == "INVALID_PROP_STATE"
+    assert err.path == "shots[0].frames.last.events[0].to.state"
+    assert err.entity_id == "tray"
+    assert err.as_dict().get("entity_id") == "tray"
+    assert "unknown" in str(err)
+    assert "initial.props" in str(err)

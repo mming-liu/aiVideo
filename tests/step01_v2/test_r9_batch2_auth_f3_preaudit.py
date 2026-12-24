@@ -53,8 +53,8 @@ def test_r9_b2_1_invalid_prop_state_carries_structured_entity_id_and_scopes_repa
         {
             "op": "set_prop",
             "prop_id": "tray",
-            "to": {"state": "not_present"},
-            "basis": "invalid unlocated set_prop",
+            "to": {"state": "unknown"},
+            "basis": "unknown is initial-only in set_prop",
         }
     ]
     shot["frames"]["last"]["events"] = []

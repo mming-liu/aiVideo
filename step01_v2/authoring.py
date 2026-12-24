@@ -48,7 +48,7 @@ partial 要列同一空间可见区并设 regions_complete:true；不知道覆�
 - {op:"enter",actor_id,to:位置,basis} 从不在场进入；初态未到场的角色写 {state:"absent"}。若某角色在另一空间开场时本就在场、切镜后直接出镜说话（无入场动作），应直接在 initial.actors（或对应回忆的 initial.actors）登记其所在空间与区域，不要写成 absent，否则 on_screen 发言会触发 SPEAKER_VISIBILITY_CONFLICT。{op:"move",actor_id,to:位置,basis} 只用于在场角色的真实换位。
 - {op:"exit",actor_id,basis} 明确离场且位置不再由当前叙事跟踪；仅出画、遮挡或仍在车内不能写 exit。
 - {op:"move_vehicle",space_id:载具ID,from?:外部起点,to:外部终点,basis} 移动载具，载具内人和物留在原局部位置。外部位置引用已登记的非载具区域；首次未定位时必须写 from，或在 initial.vehicle_locations 登记起点（键必须是载具的 spaces[].id，不是 scene_object 资产 ID）。不能把乘员 move 到道路来表示随车离开。
-- {op:"set_prop",prop_id,to:状态,basis} 改道具状态（to 只能是 {"state":"held","actor_id":"角色ID"} 或 {"state":"placed","location":{"space_id":"空间ID","region_id":"区域ID"}}；not_present/unknown 仅限 initial.props 初态，不得用于 set_prop）。
+- {op:"set_prop",prop_id,to:状态,basis} 改道具状态（to 取 {"state":"held","actor_id":"角色ID"}、{"state":"placed","location":{"space_id":"空间ID","region_id":"区域ID"}} 或 {"state":"not_present"}；道具随剧情离场、脱离当前场景或收起不可见时设为 {"state":"not_present"}；unknown 仅限 initial.props 初态）。
 events 是每帧必填数组。只有状态确实未变时才填 []；先对齐本帧动作结果和事件，再写下一帧。每实体每帧最多一条。全章首帧或切换时间线首帧由初态决定，events 必须为 []。
 人跨区域接近、递/接物、离开或重新确认位置时，应先有可达过程，画面与事件账本须一致。
 物件封装后若内容无需单独出镜，可用一个资产追踪；若分别登记，搬移时状态应同步，不把内容遗在原处。
@@ -97,7 +97,7 @@ events 每项必须是含必填键 "op" 与 "basis" 的 JSON 对象，合法格�
 - {"op":"move","actor_id":"角色ID","to":{"space_id":"空间ID","region_id":"区域ID"},"basis":"理由"}（仅用于当前在场的角色）
 - {"op":"exit","actor_id":"角色ID","basis":"理由"}（仅用于当前在场且真正离场的角色）
 - {"op":"move_vehicle","space_id":"载具空间ID","to":{"space_id":"外部空间ID","region_id":"外部区域ID"},"basis":"理由"}
-- {"op":"set_prop","prop_id":"道具ID","to":{"state":"held","actor_id":"角色ID"}或{"state":"placed","location":{"space_id":"空间ID","region_id":"区域ID"}},"basis":"理由"}
+- {"op":"set_prop","prop_id":"道具ID","to":{"state":"held","actor_id":"角色ID"}或{"state":"placed","location":{"space_id":"空间ID","region_id":"区域ID"}}或{"state":"not_present"},"basis":"理由"}（道具随剧情离场、脱离当前场景或收起不可见时设为 {"state":"not_present"}；unknown 仅限 initial.props 初态）
 严禁改动 beat_refs、duration_ms、segments 时长、voice_ref 与 text_span，也不要输出其他镜头或多余键。"""
 
 _SHOT_COMPILE_REPAIR_CODES = frozenset({

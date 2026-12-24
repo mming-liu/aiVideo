@@ -63,7 +63,7 @@ AUTHOR_DETAIL_PROMPT = """你为通用中文短视频流水线基于「锁定骨
    - {"op":"move","actor_id":<角色ID>,"to":{"space_id":<空间ID>,"region_id":<区域ID>},"basis":<依据>}
    - {"op":"exit","actor_id":<角色ID>,"basis":<依据>}
    - {"op":"move_vehicle","space_id":<载具空间ID>,"from"?:{"space_id":<非载具空间ID>,"region_id":<区域ID>},"to":{"space_id":<非载具空间ID>,"region_id":<区域ID>},"basis":<依据>}
-   - {"op":"set_prop","prop_id":<道具ID>,"to":{"state":"held","actor_id":<角色ID>}|{"state":"placed","location":{"space_id":<空间ID>,"region_id":<区域ID>}},"basis":<依据>}
+   - {"op":"set_prop","prop_id":<道具ID>,"to":{"state":"held","actor_id":<角色ID>}|{"state":"placed","location":{"space_id":<空间ID>,"region_id":<区域ID>}}|{"state":"not_present"},"basis":<依据>}（道具随剧情离场、脱离当前场景或收起不可见时设为 {"state":"not_present"}；unknown 仅限 initial.props 初态）
 5. intent（可选）为 {"visible_actors"?:[<角色ID>],"active_props"?:[<道具ID>],"mentioned_only_actors"?:[<角色ID>],"result_states"?:[<结果态项>]}；按需填写，visual_note 与 prompt 仅写当前入画角色，离画发声与心理提及通过 speech 或 mentioned_only_actors 表达。其中 result_states 每项二选一：
    - 角色结果态：{"actor_id":<角色ID>,"absent"?:true|false,"space_id"?:<空间ID>,"region_id"?:<区域ID>}；
    - 道具结果态：{"prop_id":<道具ID>,"state"?: "held"|"placed"|"not_present"|"unknown","holder_id"?:<角色ID>}（仅使用 prop_id、state、holder_id）；

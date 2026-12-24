@@ -238,18 +238,30 @@ def _framing(raw, regions: dict, path, *, actor_names=None) -> Framing:
                    tuple(sorted(universe - listed - excluded)), extra, visible)
 
 
-def _prop(raw, actors, regions, path, *, allow_unlocated=False, entity_id: str | None = None) -> Prop:
+def _prop(
+    raw,
+    actors,
+    regions,
+    path,
+    *,
+    allow_unlocated=False,
+    allow_not_present: bool = False,
+    entity_id: str | None = None,
+) -> Prop:
     if isinstance(raw, dict) and raw.get("state") in UNLOCATED:
-        if not allow_unlocated:
-            raise SpatialIrError(
-                "INVALID_PROP_STATE",
-                path + ".state",
-                "An unlocated prop must be declared in a director/2 timeline initial state; "
-                "set_prop events only support state='held' (with actor_id) or "
-                "state='placed' (with location:{space_id,region_id})",
-                entity_id=entity_id,
-            )
-        return Prop(_object(raw, path, required=("state",))["state"])
+        state = raw["state"]
+        if state == "not_present" and (allow_unlocated or allow_not_present):
+            return Prop(_object(raw, path, required=("state",))["state"])
+        if state == "unknown" and allow_unlocated:
+            return Prop(_object(raw, path, required=("state",))["state"])
+        raise SpatialIrError(
+            "INVALID_PROP_STATE",
+            path + ".state",
+            "Unsupported prop state for set_prop: set_prop supports state='held' (with actor_id), "
+            "state='placed' (with location:{space_id,region_id}), and state='not_present' "
+            "(director/2); state='unknown' is only valid in director/2 initial.props",
+            entity_id=entity_id,
+        )
     if isinstance(raw, dict) and raw.get("state") == "held":
         item = _object(raw, path, required=("state", "actor_id"))
         return Prop("held", actor_id=_ref(item["actor_id"], actors, path + ".actor_id"))
@@ -330,7 +342,14 @@ def _apply_events(events, actors, props, vehicles, origins, names, spaces, regio
         elif kind == "prop":
             data = _object(raw, where, required=(*fields, "to", id_field))
             entity = _ref(data[id_field], props, f"{where}.{id_field}")
-            target = _prop(data["to"], actors, regions, where + ".to", entity_id=entity)
+            target = _prop(
+                data["to"],
+                actors,
+                regions,
+                where + ".to",
+                allow_not_present=frame_owned,
+                entity_id=entity,
+            )
         elif frame_owned and kind == "vehicle":
             data = _object(raw, where, required=(*fields, id_field, "to"), optional=("from",))
             entity = _phase2_vehicle(data[id_field], spaces, f"{where}.{id_field}")
