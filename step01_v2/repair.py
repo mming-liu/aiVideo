@@ -533,19 +533,128 @@ def _protected_marks(shot, allowed):
             (protected := [mark for mark in frame.get("handoff_marks", []) if mark["id"] not in allowed])}
 
 
+def verify_flashback_span_patch(
+    original: dict,
+    updated: dict,
+    shot_indices: set[int] | list[int],
+) -> None:
+    """R9.5-C: enforce strict immutability outside the authorized flashback span and protect frozen fields."""
+    allowed_idxs = {int(i) for i in shot_indices}
+    for root_key in ("identity", "plan_sha256", "spaces", "actors", "props", "scene_objects", "initial"):
+        if original.get(root_key) != updated.get(root_key):
+            raise ValueError(f"Flashback joint repair cannot modify immutable root field '{root_key}'")
+    orig_shots = original.get("shots") or []
+    upd_shots = updated.get("shots") or []
+    if len(orig_shots) != len(upd_shots):
+        raise ValueError("Flashback joint repair cannot add or remove shots")
+    for idx, (osh, ush) in enumerate(zip(orig_shots, upd_shots)):
+        if idx not in allowed_idxs:
+            if osh != ush:
+                raise ValueError(f"Flashback joint repair cannot modify shot outside span: shots[{idx}]")
+            continue
+        for locked in ("duration_ms", "beat_refs", "speech", "mouth_blocks", "segments"):
+            if osh.get(locked) != ush.get(locked):
+                raise ValueError(f"Flashback joint repair cannot modify locked field shots[{idx}].{locked}")
+        if _is_timeline_boundary_shot(upd_shots, idx):
+            first_evs = ((ush.get("frames") or {}).get("first") or {}).get("events") or []
+            if first_evs:
+                raise ValueError(
+                    f"Flashback joint repair must preserve empty first.events on timeline boundary shots[{idx}]"
+                )
+
+
+def estimate_group_write_ops(grp: dict) -> int:
+    """R9.5-D: estimate actual writable IR paths for a repair group instead of coarse len(issues)."""
+    paths: set[tuple[str, str]] = set()
+    for it in (grp.get("issues") or []):
+        if not isinstance(it, dict):
+            continue
+        targets = it.get("repair_targets") or []
+        if targets:
+            for t in targets:
+                if isinstance(t, dict):
+                    sid = str(t.get("shot_id") or "")
+                    fp = str(t.get("field_path") or "")
+                    if sid and fp:
+                        paths.add((sid, fp))
+        else:
+            sid = str(it.get("shot_id") or "")
+            fp = str(it.get("field_path") or "")
+            if sid and fp:
+                paths.add((sid, fp))
+    return max(1, len(paths)) if paths else max(1, len(grp.get("issues") or []))
+
+
+def expand_vehicle_occupant_dependencies(
+    source: dict,
+    shot_idx: int,
+    allowed: set,
+    event_scopes: EventScopes,
+) -> dict:
+    """R9.5-D: compute atomic vehicle/occupant/framing dependency bundle for a shot (Run 10 shot 24).
+
+    Grants non-boundary `move_vehicle` for vehicles involved in the shot and framing updates for
+    cross-space visibility, without granting arbitrary actor `move` to external roads.
+    """
+    from .compiler import replay_entry_state
+
+    shots = source.get("shots") if isinstance(source.get("shots"), list) else []
+    if not (0 <= shot_idx < len(shots)):
+        return {"vehicle_ids": [], "occupant_actor_ids": [], "granted_paths": []}
+    vehicles = {
+        str(sp["id"]) for sp in (source.get("spaces") or [])
+        if isinstance(sp, dict) and sp.get("kind") == "vehicle" and sp.get("id")
+    }
+    if not vehicles:
+        return {"vehicle_ids": [], "occupant_actor_ids": [], "granted_paths": []}
+    state = replay_entry_state(source, shot_idx, chapter=True) or {}
+    actors_state = state.get("actors") if isinstance(state.get("actors"), dict) else {}
+    occupants: list[str] = []
+    involved_vehicles: list[str] = []
+    for aid, loc in actors_state.items():
+        if isinstance(loc, dict) and loc.get("space_id") in vehicles:
+            occupants.append(str(aid))
+            if str(loc["space_id"]) not in involved_vehicles:
+                involved_vehicles.append(str(loc["space_id"]))
+    shot = shots[shot_idx] if isinstance(shots[shot_idx], dict) else {}
+    frames = shot.get("frames") if isinstance(shot.get("frames"), dict) else {}
+    granted: list[tuple] = []
+    is_boundary = _is_timeline_boundary_shot(shots, shot_idx)
+    if involved_vehicles:
+        for fkey in ("first", "last"):
+            if not isinstance(frames.get(fkey), dict):
+                continue
+            f_framing = ("shots", shot_idx, "frames", fkey, "framing")
+            allowed.add(f_framing)
+            granted.append(f_framing)
+            if fkey == "first" and is_boundary:
+                continue
+            f_events = ("shots", shot_idx, "frames", fkey, "events")
+            allowed.add(f_events)
+            granted.append(f_events)
+            for vid in involved_vehicles:
+                event_scopes.grant(f_events, ("vehicle", vid), ops={"move_vehicle"})
+    return {
+        "vehicle_ids": sorted(involved_vehicles),
+        "occupant_actor_ids": sorted(occupants),
+        "granted_paths": [_path(p) for p in granted],
+    }
+
+
 def plan_dependency_batches(
     groups: list[dict],
     *,
     max_ops: int = 32,
     max_batches: int = 2,
     max_shots_per_batch: int = 12,
+    group_op_counts: dict[int, int] | None = None,
 ) -> tuple[list[list[dict]], list[dict]]:
-    """R9.3-A: pack causal entity groups into 1–2 dependency-safe batches (<= max_ops, <= max_shots_per_batch).
+    """R9.3-A / R9.5-D: pack causal entity groups into 1–2 dependency-safe batches (<= max_ops, <= max_shots_per_batch).
 
     Distinct entities may share shot_ids inside the same batch because a single LLM response acts
-    as the sole writer and `_apply()` enforces per-entity `EventScopes`. Returns
-    (batches, overflow_groups); overflow groups are never silently dropped—callers record them
-    under `skipped_budget`.
+    as the sole writer and `_apply()` enforces per-entity `EventScopes`. Uses real writable-path
+    counts from `estimate_group_write_ops()` (or explicit `group_op_counts`) instead of coarse
+    `len(issues)`. Returns (batches, overflow_groups); overflow groups are never silently dropped.
     """
     cap_ops = max(1, min(32, int(max_ops)))
     cap_batches = max(1, int(max_batches))
@@ -555,11 +664,15 @@ def plan_dependency_batches(
     batch_ops: list[int] = []
     overflow: list[dict] = []
 
-    for grp in groups:
+    for g_idx, grp in enumerate(groups):
         g_shots = {int(s) for s in (grp.get("shot_ids") or []) if isinstance(s, int)}
         if not g_shots and isinstance(grp.get("first_failing_shot_id"), int):
             g_shots = {int(grp["first_failing_shot_id"])}
-        g_ops = max(1, len(grp.get("issues") or []))
+        g_ops = (
+            max(1, int(group_op_counts[g_idx]))
+            if (group_op_counts is not None and g_idx in group_op_counts)
+            else estimate_group_write_ops(grp)
+        )
         placed = False
         for idx in range(len(batches)):
             if (
@@ -1033,8 +1146,14 @@ class DirectorRepair:
                 continue
             routable_groups.append(dict(grp))
 
+        group_op_counts = {
+            i: estimate_group_write_ops(grp) for i, grp in enumerate(routable_groups)
+        }
         batches, overflow = plan_dependency_batches(
-            routable_groups, max_ops=max_ops, max_batches=max_batches,
+            routable_groups,
+            max_ops=max_ops,
+            max_batches=max_batches,
+            group_op_counts=group_op_counts,
         )
         for grp in overflow:
             outcomes.append({
