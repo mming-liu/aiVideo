@@ -1086,7 +1086,7 @@ def _hydrate_missing_audit_repair_targets(
         if issue.get("repair_targets"):
             continue
         sev = str(issue.get("severity") or "").strip().lower()
-        if sev and sev != "blocking":
+        if sev and sev not in ("hard", "visual_risk", "blocking"):
             continue
         ret_path = str(issue.get("return_path") or "").strip().lower()
         if ret_path in _NON_REPAIRABLE_PATHS:

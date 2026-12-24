@@ -471,12 +471,39 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                 if root == "director_frame_views":
                     touches.update((*prefix, "frames", *f, "framing") for f in affected)
                 else:
-                    fields = ("events", "framing", "visual_note") if root in {"frame_layouts", "frame_coverage"} else ("events",)
-                    touches.update((*prefix, "frames", *f, leaf) for f in affected for leaf in fields)
-                    if frame not in frames and entity is not None:
-                        sample_path = (*prefix, "frames", "samples")
-                        insert.add(sample_path)
-                        event_scopes.grant(sample_path, entity)
+                    # R9.5-B P0-2: offscreen_character_name_leak alone carries NO positive entry evidence.
+                    # When the actor is absent at shot entry or exits during this shot (even with sparse/no intent),
+                    # restrict repair to framing/visual_note and NEVER grant events or samples insert permission.
+                    _is_leak_only = str(issue.get("code") or "").strip().lower() == "offscreen_character_name_leak"
+                    _forbid_leak_events = False
+                    if _is_leak_only and entity is not None and entity[0] == "actor":
+                        _aid = entity[1]
+                        from .compiler import replay_entry_state
+                        _es = replay_entry_state(source, shot_id - 1, chapter=True)
+                        _a_state = ((_es or {}).get("actors") or {}).get(_aid) if isinstance(_es, dict) else None
+                        _is_absent_entry = isinstance(_a_state, dict) and _a_state.get("state") == "absent"
+                        _shot_frames = (raw.get("frames") or {}) if isinstance(raw.get("frames"), dict) else {}
+                        _frame_objs = [
+                            _shot_frames.get("first"),
+                            _shot_frames.get("last"),
+                            *(_shot_frames.get("samples") or []),
+                        ]
+                        _exited_in_shot = any(
+                            isinstance(_ev, dict) and _ev.get("op") == "exit" and _ev.get("actor_id") == _aid
+                            for _fr in _frame_objs if isinstance(_fr, dict)
+                            for _ev in (_fr.get("events") or [])
+                        )
+                        _forbid_leak_events = _is_absent_entry or _exited_in_shot
+                    if _forbid_leak_events:
+                        fields = ("framing", "visual_note")
+                        touches.update((*prefix, "frames", *f, leaf) for f in affected for leaf in fields)
+                    else:
+                        fields = ("events", "framing", "visual_note") if root in {"frame_layouts", "frame_coverage"} else ("events",)
+                        touches.update((*prefix, "frames", *f, leaf) for f in affected for leaf in fields)
+                        if frame not in frames and entity is not None:
+                            sample_path = (*prefix, "frames", "samples")
+                            insert.add(sample_path)
+                            event_scopes.grant(sample_path, entity)
             elif root == "keyframes" and len(key) >= 2 and isinstance(key[1], int) and f"kf{key[1]}" in frames:
                 touches.add((*prefix, "frames", *frames[f"kf{key[1]}"], "visual_note"))
             if touches:

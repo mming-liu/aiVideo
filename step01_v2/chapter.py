@@ -108,10 +108,10 @@ def _speaker_visible(shot, token, actor_id, path):
                     f"(actor '{actor_id}' is at {loc_text} while camera frames space '{cam_space}', "
                     f"so framing view is 'unknown'; positive on_screen framing evidence is required "
                     f"for on_screen speech; prefer non-ledger framing repair first "
-                    f"(add explicit additional_views + visible_actor_ids on framing); only emit an "
-                    f"authorized 'move' event when there is independent narrative evidence of movement "
-                    f"(never relocate an actor into water or unrelated space just for framing), "
-                    f"or change speaker_visibility to 'off_screen' only when genuinely off-screen)"
+                    f"(add explicit additional_views + visible_actor_ids on framing); emit an "
+                    f"authorized 'move' event only when independent narrative evidence requires "
+                    f"changing the actor's physical location, or change speaker_visibility to "
+                    f"'off_screen' only when genuinely off-screen)"
                 )
             else:
                 detail = (

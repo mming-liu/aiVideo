@@ -229,14 +229,14 @@ def test_r9_5_f_rejects_advisory_missing_frame_and_hard_block():
 
 
 def test_r9_5_f_hydrates_verified_blocking_prop_issue():
-    """Case 8: valid blocking prop issue with matching revision, frame, field & prop kind hydrates."""
+    """Case 8: valid visual_risk prop issue (matching real production severity) hydrates cleanly."""
     ir, _plan = fresh_director2()
     prop_id = ir["props"][0]["id"]
     audit = {
         "input_revision": "rev-1",
         "issues": [{
             "code": "model_audit_PROP_CONTINUITY",
-            "severity": "blocking",
+            "severity": "visual_risk",
             "shot_id": "2",
             "frame_id": "lf",
             "entity_id": prop_id,
@@ -249,3 +249,75 @@ def test_r9_5_f_hydrates_verified_blocking_prop_issue():
     assert commit_mod._hydrate_missing_audit_repair_targets(audit, shots_by_id, source_ir=ir) == 1
     assert audit["issues"][0]["repair_targets"] == [{"shot_id": "2", "field_path": "frame_prop_states.lf"}]
     assert audit["issues"][0]["repairable"] is True
+
+
+def test_r9_5_b_offscreen_leak_without_intent_never_grants_events_for_absent_or_exited_actor():
+    """P0-2 counterexample: even with NO intent declared, offscreen_character_name_leak on an
+    absent actor (Run 10 shot 19) or an exited actor (shot 12 tail) MUST NOT grant events permission.
+    """
+    from step01_v2 import repair as repair_mod
+
+    ir, plan = fresh_director2()
+    ir = deepcopy(ir)
+    # 1) Absent actor with NO intent on shot 2 (mirrors Run 10 shot 19).
+    ir["actors"].append({"id": "assassin", "name": "刺客"})
+    ir["initial"]["actors"]["assassin"] = {"state": "absent"}
+    ir["shots"][1]["frames"]["first"].pop("intent", None)
+    ir["shots"][1]["frames"]["last"].pop("intent", None)
+
+    repair = repair_mod.DirectorRepair(ir, plan, request_compile_patch=None, request_audit_patch=None, audit_limit=2)
+    compiled = repair.compile_initial()
+    source = repair.source_for(compiled)
+    rev, _ = repair_mod._projection_revision(compiled)
+
+    leak_absent = {
+        "code": "offscreen_character_name_leak",
+        "severity": "visual_risk",
+        "shot_id": 2,
+        "frame_id": "lf",
+        "entity_id": "assassin",
+        "field_path": "frame_layouts.lf",
+        "source_revision": rev,
+        "repair_targets": [{"shot_id": 2, "field_path": "frame_layouts.lf"}],
+    }
+    allowed_a, insert_a, _scopes_a, ev_a, _ho_a = repair_mod._allowed(
+        source, compiled, [leak_absent], lambda: (compiled, None), require_source_revision=True,
+    )
+    assert ("shots", 1, "frames", "last", "events") not in allowed_a
+    assert ("shots", 1, "frames", "samples") not in insert_a
+    assert ("shots", 1, "frames", "last", "visual_note") in allowed_a
+    assert ev_a.packet(repair_mod._path) == []
+
+    # 2) Actor that enters on shot 2 first frame and exits on shot 2 tail frame (mirrors Run 10 shot 12).
+    ir_exit = deepcopy(ir)
+    space_id = ir_exit["spaces"][0]["id"]
+    region_id = ir_exit["spaces"][0]["regions"][0]["id"]
+    ir_exit["shots"][1]["frames"]["first"]["events"].append({
+        "op": "enter", "actor_id": "assassin",
+        "to": {"space_id": space_id, "region_id": region_id}, "basis": "enters scene",
+    })
+    ir_exit["shots"][1]["frames"]["last"]["events"].append({
+        "op": "exit", "actor_id": "assassin", "basis": "actor exits scene",
+    })
+    repair_e = repair_mod.DirectorRepair(ir_exit, plan, request_compile_patch=None, request_audit_patch=None, audit_limit=2)
+    compiled_e = repair_e.compile_initial()
+    source_e = repair_e.source_for(compiled_e)
+    rev_e, _ = repair_mod._projection_revision(compiled_e)
+
+    leak_exited = {
+        "code": "offscreen_character_name_leak",
+        "severity": "visual_risk",
+        "shot_id": 2,
+        "frame_id": "lf",
+        "entity_id": "assassin",
+        "field_path": "frame_layouts.lf",
+        "source_revision": rev_e,
+        "repair_targets": [{"shot_id": 2, "field_path": "frame_layouts.lf"}],
+    }
+    allowed_e, insert_e, _scopes_e, ev_e, _ho_e = repair_mod._allowed(
+        source_e, compiled_e, [leak_exited], lambda: (compiled_e, None), require_source_revision=True,
+    )
+    assert ("shots", 1, "frames", "last", "events") not in allowed_e
+    assert ("shots", 1, "frames", "samples") not in insert_e
+    assert ("shots", 1, "frames", "last", "visual_note") in allowed_e
+    assert ev_e.packet(repair_mod._path) == []
