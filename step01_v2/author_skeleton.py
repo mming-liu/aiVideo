@@ -10,6 +10,7 @@ from typing import Any
 
 from shared import speech_execution as speech
 from step01_script_gen.quality_issues import MIN_SHOT_DURATION_SEC
+from step01_script_gen.timecode import MAX_SHOT_DURATION
 from .authoring import authoring_voice_index
 from .compiler import (
     DIRECTOR_SCHEMA,
@@ -27,12 +28,14 @@ from .compiler import (
 )
 from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE
 
+MAX_HELD_PROPS_PER_ACTOR = 2
+
 AUTHOR_SKELETON_PROMPT = """你为通用中文短视频流水线编写导演 IR 的轻量骨架（Pass 1，仅做结构、时间线、发声窗口与尺寸规划）。只输出一个 JSON 对象，不用围栏。
 根键必填 scene_objects, spaces, actors, props, initial, shots；flashbacks 可选。
 1. scene_objects 每项 {id, name, category, length_m, width_m, subtype?}，物理尺寸满足功能下限（≥3 分区载具 ≥ 4.0m × 1.8m；2 分区载具 ≥ 2.5m × 1.4m；多人载具长度 ≥ (2.0 + 0.6×(人数-1))m 且宽度 ≥ 1.4m；卧具 ≥ 1.7m × 0.7m；多人座椅 ≥ 1.1m × 0.35m；工作桌面 ≥ 0.6m × 0.4m）。
 2. spaces 每项 {id, kind, regions:[{id},...], scene_object?}，kind 取 area/vehicle/support；每个 vehicle 空间必填非空 scene_object 并指向已登记的 scene_objects[].id。
 3. actors 每项 {id, name}，须将冻结计划 voice_index 中全部 delivery="spoken" 条目的 speaker_name 逐字原样注册到 actors[].name。props 每项 {id, label}。
-4. initial 为 {actors:{角色ID:位置|{"state":"absent"}}, props:{道具ID:状态}, vehicle_locations?:{载具空间ID:外部位置}}，覆盖全部已登记角色与道具。其中位置为 {"space_id":"空间ID","region_id":"区域ID"}；initial.actors 每项值为位置或 {"state":"absent"}；initial.props 每项值为 {"state":"held","actor_id":"角色ID"}、{"state":"placed","location":位置}、{"state":"not_present"} 或 {"state":"unknown"}。
+4. initial 为 {actors:{角色ID:位置|{"state":"absent"}}, props:{道具ID:状态}, vehicle_locations?:{载具空间ID:外部位置}}，覆盖全部已登记角色与道具。其中位置为 {"space_id":"空间ID","region_id":"区域ID"}；initial.actors 每项值为位置或 {"state":"absent"}；initial.props 每项值为 {"state":"held","actor_id":"角色ID"}、{"state":"placed","location":位置}、{"state":"not_present"} 或 {"state":"unknown"}。每条时间线初态中仅开场即手持的道具标为 held（单角色同时至多 2 件），其余停放或后续才出现的道具标为 placed、not_present 或 unknown。
 5. 若含回忆或插叙，在 flashbacks 中声明 {id, initial, span:{start_shot_index, end_shot_index, return_timeline, required_actor_ids}}；同一回忆段在连续镜头内保持相同 timeline 与完整在场角色，返回时切回 return_timeline（默认 present）。
 6. shots 每项 {shot_index, duration_ms, timeline?, beat_refs, primary_space_id, speech[], mouth_blocks?}：
    - shot_index 从 0 连续递增；
@@ -44,7 +47,7 @@ AUTHOR_SKELETON_PROMPT = """你为通用中文短视频流水线编写导演 IR 
    - 三元组一致规则：mouth_visibility="visible" 时 speaker_visibility 必须为 "on_screen"；speaker_visibility="off_screen" 或 mouth_visibility="out_of_frame" 时 sync_requirement 必须为 "none"；
    - mouth_blocks（可选）每项 {"actor_id":<已注册角色ID>,"start_ms":<整数>,"end_ms":<整数>,"reason":<非空说明>}，满足 0 <= start_ms < end_ms <= duration_ms；
    - 每条 speech 窗口时长 (end_ms - start_ms) 须覆盖声音索引对应的 estimated_full_duration_ms；若单镜预算放不下，按原文句末边界拆分为连续 text_span 并顺延分配到相邻镜头，并保证每条冻结声音的 text_span 全章连续完整覆盖；
-   - 非末镜 duration_ms 至少为 3500ms（3.5s），全章总 duration_ms 控制在章节时长上限以内并留出安全余量。
+   - 非末镜 duration_ms 在 3500ms 至单镜上限（15000ms）之间，全章总 duration_ms 控制在章节时长上限以内并留出安全余量。
 只输出上述骨架 JSON 对象。"""
 
 AUTHOR_DETAIL_PROMPT = """你为通用中文短视频流水线基于「锁定骨架」填充导演 IR 的逐镜画面与事件（Pass 2）。只输出一个 JSON 对象，不用围栏。
@@ -77,6 +80,36 @@ def _err(code: str, path: str, message: str, hint: str = "") -> dict[str, str]:
     return row
 
 
+def _held_prop_overload_issues(initial: Any, path: str) -> list[dict[str, str]]:
+    """Report actors holding more than MAX_HELD_PROPS_PER_ACTOR props in one initial state."""
+    if not isinstance(initial, dict):
+        return []
+    props = initial.get("props")
+    if not isinstance(props, dict):
+        return []
+    held_by_actor: dict[str, list[str]] = {}
+    for prop_id, entry in props.items():
+        if not isinstance(entry, dict) or entry.get("state") != "held":
+            continue
+        actor_id = entry.get("actor_id")
+        if isinstance(actor_id, str) and actor_id:
+            held_by_actor.setdefault(actor_id, []).append(str(prop_id))
+    issues: list[dict[str, str]] = []
+    for actor_id in sorted(held_by_actor):
+        prop_ids = sorted(held_by_actor[actor_id])
+        if len(prop_ids) <= MAX_HELD_PROPS_PER_ACTOR:
+            continue
+        issues.append(_err(
+            "INITIAL_HELD_PROPS_OVER_LIMIT",
+            f"{path}.props",
+            f"角色 '{actor_id}' 初态同时手持 {len(prop_ids)} 件道具 {prop_ids}，超过单角色上限 {MAX_HELD_PROPS_PER_ACTOR} 件",
+            "每条时间线初态中仅开场即手持的道具标为 held"
+            f"（单角色同时至多 {MAX_HELD_PROPS_PER_ACTOR} 件），"
+            "其余停放或后续才出现的道具标为 placed、not_present 或 unknown",
+        ))
+    return issues
+
+
 def validate_author_skeleton(
     skeleton: dict,
     frozen_plan: dict,
@@ -88,7 +121,9 @@ def validate_author_skeleton(
     Reuses `compiler.py` helpers for spaces, scene_objects, static functional scale,
     registries, initial states, and flashback span continuity. Also checks planned
     spoken speaker registration and `estimated_full_duration_ms <= (end_ms - start_ms)`
-    per speech window so Run 14-style overflows fail fast at Pass 1.
+    per speech window so Run 14-style overflows fail fast at Pass 1. Initial per-actor
+    held-prop ceilings, `MAX_SHOT_DURATION`, and unused flashback lanes are enforced
+    with the same single-source limits as the compiler and quality checks.
     """
     issues: list[dict[str, str]] = []
     if not isinstance(skeleton, dict):
@@ -140,6 +175,13 @@ def validate_author_skeleton(
                 ))
 
     # 3. Initial state & flashbacks registries / span continuity.
+    issues.extend(_held_prop_overload_issues(skeleton.get("initial"), "initial"))
+    raw_flashbacks = skeleton.get("flashbacks")
+    if isinstance(raw_flashbacks, list):
+        for i, fb in enumerate(raw_flashbacks):
+            if isinstance(fb, dict):
+                issues.extend(_held_prop_overload_issues(fb.get("initial"), f"flashbacks[{i}].initial"))
+
     valid_lanes: set[str] = {PRESENT}
     if names and labels and spaces and regions:
         try:
@@ -183,6 +225,7 @@ def validate_author_skeleton(
 
     total_ms = 0
     min_non_final_ms = int(round(float(MIN_SHOT_DURATION_SEC) * 1000))
+    max_shot_ms = int(round(float(MAX_SHOT_DURATION) * 1000))
     prev_lane = PRESENT
     used_flashbacks: set[str] = set()
     beat_count = len(frozen_plan.get("shot_beats") or []) if isinstance(frozen_plan, dict) else 0
@@ -208,6 +251,13 @@ def validate_author_skeleton(
                 f"{where}.duration_ms",
                 f"非末镜时长 {dur_ms}ms 低于最低要求 {min_non_final_ms}ms（{MIN_SHOT_DURATION_SEC:.1f}s）",
                 f"Set non-final shot duration_ms to at least {min_non_final_ms}ms or merge with an adjacent shot",
+            ))
+        if dur_ms > max_shot_ms:
+            issues.append(_err(
+                "shot_duration_over_cap",
+                f"{where}.duration_ms",
+                f"镜头时长 {dur_ms}ms 超过单镜上限 {max_shot_ms}ms（{float(MAX_SHOT_DURATION):.1f}s）",
+                f"Split the shot so each shot duration_ms is at most {max_shot_ms}ms",
             ))
 
         lane = str(sh.get("timeline") or PRESENT)
@@ -424,6 +474,15 @@ def validate_author_skeleton(
                     f"speech.{ref}",
                     f"Frozen voice '{ref}' text_span ends at {cursor}, expected {len(full_text)}",
                 ))
+
+    unused_flashbacks = sorted((valid_lanes - {PRESENT}) - used_flashbacks)
+    if unused_flashbacks:
+        issues.append(_err(
+            "UNUSED_TIMELINE",
+            "flashbacks",
+            f"Unused flashback lanes: {unused_flashbacks}",
+            "Reference each declared flashback lane from a shot timeline or remove the unused declaration",
+        ))
 
     if max_duration_sec is not None and max_duration_sec > 0:
         ceiling_ms = int(round(float(max_duration_sec) * 1000))

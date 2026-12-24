@@ -394,3 +394,97 @@ def test_r10_4_skeleton_rejects_non_final_shot_below_min_duration():
     skel["shots"][-1]["duration_ms"] = 3000
     errs = skel_mod.validate_author_skeleton(skel, plan)
     assert not any(e["code"] == "shot_duration_below_min" for e in errs)
+
+
+# ---------------------------------------------------------------------------
+# R10.5: Initial held-prop ceiling, shot duration ceiling, and unused timeline
+# ---------------------------------------------------------------------------
+
+def test_r10_5_initial_held_props_over_limit_rejected_and_placed_fix_passes():
+    """Single actor holding 3 props in an initial state MUST fail Pass 1; moving 1 to placed passes."""
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    held_actor = next(
+        entry["actor_id"]
+        for entry in skel["initial"]["props"].values()
+        if isinstance(entry, dict) and entry.get("state") == "held"
+    )
+    placed_location = deepcopy(next(
+        entry["location"]
+        for entry in skel["initial"]["props"].values()
+        if isinstance(entry, dict) and entry.get("state") == "placed" and "location" in entry
+    ))
+    added_ids = ["spare_prop_a", "spare_prop_b"]
+    for prop_id in added_ids:
+        skel["props"].append({"id": prop_id, "label": f"备用道具 {prop_id}"})
+        skel["initial"]["props"][prop_id] = {"state": "held", "actor_id": held_actor}
+    held_ids = sorted(
+        prop_id
+        for prop_id, entry in skel["initial"]["props"].items()
+        if isinstance(entry, dict) and entry.get("state") == "held" and entry.get("actor_id") == held_actor
+    )
+    assert len(held_ids) == 3
+
+    errs = skel_mod.validate_author_skeleton(skel, plan)
+    held_errs = [e for e in errs if e["code"] == "INITIAL_HELD_PROPS_OVER_LIMIT"]
+    assert len(held_errs) == 1
+    assert held_errs[0]["path"] == "initial.props"
+    assert held_actor in held_errs[0]["message"]
+    assert all(prop_id in held_errs[0]["message"] for prop_id in held_ids)
+    assert "held" in held_errs[0].get("hint", "")
+    assert "placed" in held_errs[0].get("hint", "")
+
+    # Moving one prop to placed leaves at most 2 held props and clears all Pass 1 errors.
+    skel["initial"]["props"][added_ids[1]] = {
+        "state": "placed",
+        "location": deepcopy(placed_location),
+    }
+    assert skel_mod.validate_author_skeleton(skel, plan) == []
+
+    # Every flashback timeline initial state enforces the same per-actor held ceiling.
+    flashback_skel = deepcopy(skel)
+    flashback_skel["flashbacks"] = [{
+        "id": "fb_held",
+        "initial": deepcopy(flashback_skel["initial"]),
+    }]
+    flashback_skel["flashbacks"][0]["initial"]["props"][added_ids[1]] = {
+        "state": "held",
+        "actor_id": held_actor,
+    }
+    flashback_skel["shots"][1]["timeline"] = "fb_held"
+    fb_errs = skel_mod.validate_author_skeleton(flashback_skel, plan)
+    assert [
+        e["path"] for e in fb_errs if e["code"] == "INITIAL_HELD_PROPS_OVER_LIMIT"
+    ] == ["flashbacks[0].initial.props"]
+
+
+def test_r10_5_shot_duration_over_cap_rejected():
+    """A single shot at 16000ms MUST fail Pass 1 with shot_duration_over_cap; 15000ms passes."""
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    skel["shots"][0]["duration_ms"] = 15000
+    errs_at_cap = skel_mod.validate_author_skeleton(skel, plan)
+    assert not any(e["code"] == "shot_duration_over_cap" for e in errs_at_cap)
+
+    skel["shots"][0]["duration_ms"] = 16000
+    errs = skel_mod.validate_author_skeleton(skel, plan)
+    over_cap = [e for e in errs if e["code"] == "shot_duration_over_cap"]
+    assert len(over_cap) == 1
+    assert over_cap[0]["path"] == "shots[0].duration_ms"
+    assert "16000" in over_cap[0]["message"] and "15000" in over_cap[0]["message"]
+
+
+def test_r10_5_declared_unused_flashback_lane_rejected():
+    """A declared flashback lane not referenced by any shot MUST fail Pass 1 with UNUSED_TIMELINE."""
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    skel["flashbacks"] = [{
+        "id": "fb_unused",
+        "initial": deepcopy(skel["initial"]),
+    }]
+    errs = skel_mod.validate_author_skeleton(skel, plan)
+    unused = [e for e in errs if e["code"] == "UNUSED_TIMELINE"]
+    assert len(unused) == 1
+    assert unused[0]["path"] == "flashbacks"
+    assert "fb_unused" in unused[0]["message"]
+    assert errs == unused
