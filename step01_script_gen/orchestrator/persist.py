@@ -273,20 +273,34 @@ def _snapshot_run_artifacts(script: dict | None = None, *, audit: dict | None = 
         # 按同一 revision 显式关联——否则下一轮的同名审计会覆盖，旧清单指向错配。
         if _snap_path is not None and isinstance(audit, dict):
             try:
+                from shared.plan_cache import write_plan_cache as _write_plan_cache
+                from shared.quality_gate import compute_script_revision as _csr
                 from step01_script_gen import resume as _resume
                 _audit_copy = snap_dir / f"step01_audit_{ts}.json"
                 _adj(_audit_copy, audit, ensure_ascii=False, indent=2)
                 _novel_p, _novel_sha = _resume.freeze_text(_mrt.OUTPUT_FILE.parent, novel_text)
+                _plan_snap_path = None
+                _embedded_plan = script.get("chapter_outline") if isinstance(script, dict) else None
+                if isinstance(_embedded_plan, dict) and _embedded_plan:
+                    _plan_snap_path = _write_plan_cache(
+                        snap_dir / f"plan_{ts}.json",
+                        _embedded_plan,
+                        scope={
+                            "book_name": script.get("book_name") or os.getenv("BOOK_NAME"),
+                            "chapter": script.get("chapter_index") or int(os.getenv("NOVEL_CHAPTER") or _mrt.NOVEL_CHAPTER),
+                        },
+                        script_revision=_csr(script),
+                    )
                 _man = _resume.build_manifest(
                     _mrt.OUTPUT_FILE.parent, snapshot_path=_snap_path,
                     audit_path=_audit_copy, novel_text_path=_novel_p,
+                    plan_path=_plan_snap_path,
                     run_id=_mrt._step01_run_id(), stage="block")
                 _man_p = snap_dir / f"step01_resume_{ts}.json"
                 _adj(_man_p, _man, ensure_ascii=False, indent=2)
                 # 写入后**读回核验**：路径与 revision 必须一致，否则恢复清单不可用
                 _back = json.loads(_man_p.read_text(encoding="utf-8"))
                 _rev_now = _resume._read_json(_snap_path)
-                from shared.quality_gate import compute_script_revision as _csr
                 if str(_back.get("script_revision")) != _csr(_rev_now):
                     raise RuntimeError("恢复清单 revision 与快照不一致")
                 _mrt._logger.info("[SNAPSHOT] 修后稿+审计+恢复清单已按 revision 关联: %s"

@@ -412,23 +412,60 @@ _RESULT_ACTIONS: tuple = (
 
 _ACTION_NEGATION_RE = re.compile(r"(?:没有|并未|未曾|并非|绝非|[没未不])[^，。；！？]{0,4}$")
 _OTHER_ACTOR_MARKERS = ("另一个人", "另一人", "别人", "旁人", "他人")
+_NON_ACTUAL_ACTION_MARKERS = ("想到", "想起", "回忆", "回想", "梦中", "梦见", "幻想", "假装", "以为", "差点", "险些", "几乎")
+
+
+def _ordered_actors(text: str, cast_names: set[str]) -> list[str]:
+    """Return distinct registered actor names in first-occurrence order (zero regex)."""
+    if not text or not cast_names:
+        return []
+    hits: list[tuple[int, str]] = []
+    used_spans: list[tuple[int, int]] = []
+    for name in sorted(cast_names, key=len, reverse=True):
+        if not name:
+            continue
+        pos = text.find(name)
+        if pos < 0:
+            continue
+        end = pos + len(name)
+        if any(not (end <= s or pos >= e) for s, e in used_spans):
+            continue
+        used_spans.append((pos, end))
+        hits.append((pos, name))
+    hits.sort(key=lambda item: item[0])
+    return [name for _, name in hits]
 
 
 def _motion_clause_supports_action(
-    m_clause: str, group: tuple, lf_actors: set[str], cast_names: set[str],
+    m_clause: str,
+    group: tuple,
+    lf_actors: set[str],
+    cast_names: set[str],
+    *,
+    lf_ordered: list[str] | None = None,
+    m_window: str = "",
 ) -> bool:
     for w in group:
         idx = m_clause.find(w)
         if idx < 0:
             continue
-        if _ACTION_NEGATION_RE.search(m_clause[:idx]):
+        prefix = m_clause[:idx]
+        if _ACTION_NEGATION_RE.search(prefix):
             continue
-        if lf_actors:
+        if any(marker in prefix for marker in _NON_ACTUAL_ACTION_MARKERS):
+            continue
+        if lf_actors or lf_ordered:
             if any(m in m_clause for m in _OTHER_ACTOR_MARKERS):
                 continue
-            m_actors = {n for n in cast_names if n in m_clause}
-            if m_actors and not (m_actors & lf_actors):
+            m_actors = set(_ordered_actors(m_clause, cast_names))
+            if m_actors and lf_actors and not (m_actors & lf_actors):
                 continue
+            expected_order = lf_ordered if lf_ordered is not None else []
+            if len(expected_order) >= 2:
+                win_order = _ordered_actors(m_window or m_clause, cast_names)
+                if len(win_order) >= 2:
+                    if set(win_order[:2]) == set(expected_order[:2]) and win_order[:2] != expected_order[:2]:
+                        continue
         return True
     return False
 
@@ -456,9 +493,24 @@ def _result_action_issues(shot: dict, shot_id) -> list[Issue]:
         if not any(w in text for w in group):
             continue
         action = next(w for w in group if w in text)
-        clause = next((c for c in clauses if action in c), text[-80:])
-        lf_actors = {n for n in cast_names if n in clause}
-        if any(_motion_clause_supports_action(mc, group, lf_actors, cast_names) for mc in motion_clauses):
+        c_idx = next((i for i, c in enumerate(clauses) if action in c), -1)
+        clause = clauses[c_idx] if c_idx >= 0 else text[-80:]
+        # Include adjacent LF clause when agent/patient is split across a comma.
+        if c_idx >= 0:
+            lf_ctx = "，".join(clauses[max(0, c_idx - 1): min(len(clauses), c_idx + 2)])
+        else:
+            lf_ctx = clause
+        lf_ordered = _ordered_actors(lf_ctx, cast_names)
+        lf_actors = set(lf_ordered) if lf_ordered else {n for n in cast_names if n in clause}
+        supported = False
+        for m_i, mc in enumerate(motion_clauses):
+            m_win = "，".join(motion_clauses[m_i: min(len(motion_clauses), m_i + 2)])
+            if _motion_clause_supports_action(
+                mc, group, lf_actors, cast_names, lf_ordered=lf_ordered, m_window=m_win,
+            ):
+                supported = True
+                break
+        if supported:
             continue
         if clause in seen:
             continue

@@ -3605,7 +3605,37 @@ def _character_roster_and_subject_issues(script: dict) -> list[Issue]:
                             shot_names.add(name)
         ms = str(shot.get("main_subject") or "").strip()
         if ms:
+            resolved_entities: list[str] = []
+            seen_resolved: set[str] = set()
             for tok in _extract_subject_tokens(ms, roster | all_layout_names):
+                if tok in roster or tok in all_layout_names:
+                    candidates = [tok]
+                elif tok not in excluded and _is_anonymous_subject_alias(tok):
+                    # Only resolve exact/known registered names from action phrases; never promote
+                    # a whole action phrase (e.g. "actor jumps onto deck") as a new entity_id.
+                    roster_hits = [
+                        n for n in sorted(roster | all_layout_character_names, key=len, reverse=True)
+                        if n and n in tok
+                    ]
+                    if roster_hits:
+                        candidates = roster_hits
+                    else:
+                        from shared.alias_map import CHARACTER_ALIASES, EXTRA_CANONICAL, THREAT_CANONICAL
+                        from step01_script_gen.prompt_semantic.registry import THREAT_ALIASES
+                        exact_aliases = set(THREAT_ALIASES) | set(CHARACTER_ALIASES) | {
+                            THREAT_CANONICAL, EXTRA_CANONICAL,
+                        }
+                        candidates = [tok] if tok in exact_aliases else []
+                else:
+                    candidates = [
+                        n for n in sorted(roster | all_layout_character_names, key=len, reverse=True)
+                        if n and n in tok
+                    ]
+                for cand in candidates:
+                    if cand not in seen_resolved:
+                        seen_resolved.add(cand)
+                        resolved_entities.append(cand)
+            for tok in resolved_entities:
                 if tok in shot_names:
                     subject_named.add(tok)
                 explicit_entity = (
