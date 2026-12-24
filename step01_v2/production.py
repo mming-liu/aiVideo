@@ -613,6 +613,15 @@ def check_compiled_preaudit_readiness(
                         "frame_id": fkey,
                         "detail": f"Shot {idx} frames.{fkey} declares result_states without supporting events or motion",
                     })
+        # R9.5-C: Surface structured continuous flashback span mismatches before final audit.
+        from .compiler import validate_flashback_spans
+        for fb_err in validate_flashback_spans(compiled_ir):
+            findings.append({
+                "code": str(fb_err.get("code") or "FLASHBACK_SPAN_MISMATCH"),
+                "severity": "hard",
+                "timeline_id": fb_err.get("timeline_id"),
+                "detail": str(fb_err.get("message") or ""),
+            })
     return findings
 
 

@@ -516,9 +516,15 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
             if touches:
                 mapped_issue = True
                 allowed.update(touches)
+                has_events_grant = False
                 for path in touches:
                     if path[-1] == "events":
+                        has_events_grant = True
                         event_scopes.grant(path, entity)
+                # R9.5-D: expand vehicle/occupant/framing dependency bundle on real state-repair shots
+                # (skip leak-only shots where events were intentionally withheld).
+                if has_events_grant and str(issue.get("code") or "").strip().lower() != "offscreen_character_name_leak":
+                    expand_vehicle_occupant_dependencies(source, shot_id - 1, allowed, event_scopes)
         if mapped_issue:
             scopes.append(deepcopy(issue))
     return allowed, insert, scopes, event_scopes, handoffs
@@ -609,6 +615,7 @@ def expand_vehicle_occupant_dependencies(
         return {"vehicle_ids": [], "occupant_actor_ids": [], "granted_paths": []}
     state = replay_entry_state(source, shot_idx, chapter=True) or {}
     actors_state = state.get("actors") if isinstance(state.get("actors"), dict) else {}
+    vehicles_state = state.get("vehicles") if isinstance(state.get("vehicles"), dict) else {}
     occupants: list[str] = []
     involved_vehicles: list[str] = []
     for aid, loc in actors_state.items():
@@ -618,6 +625,32 @@ def expand_vehicle_occupant_dependencies(
                 involved_vehicles.append(str(loc["space_id"]))
     shot = shots[shot_idx] if isinstance(shots[shot_idx], dict) else {}
     frames = shot.get("frames") if isinstance(shot.get("frames"), dict) else {}
+    # Also include vehicles referenced by framing (main or additional_views) or parked at the framed space
+    # (covers Run 10 shot 24 where occupants have not yet moved into the vehicle).
+    cam_spaces: set[str] = set()
+    for fobj in (frames.get("first"), frames.get("last"), *(frames.get("samples") or [])):
+        if not isinstance(fobj, dict):
+            continue
+        framing = fobj.get("framing")
+        if not isinstance(framing, dict):
+            continue
+        sp_id = str(framing.get("space_id") or "")
+        if sp_id:
+            cam_spaces.add(sp_id)
+            if sp_id in vehicles and sp_id not in involved_vehicles:
+                involved_vehicles.append(sp_id)
+        for av in (framing.get("additional_views") or []):
+            if isinstance(av, dict):
+                av_sp = str(av.get("space_id") or "")
+                if av_sp:
+                    cam_spaces.add(av_sp)
+                    if av_sp in vehicles and av_sp not in involved_vehicles:
+                        involved_vehicles.append(av_sp)
+    if cam_spaces and vehicles_state:
+        for vid, vloc in vehicles_state.items():
+            if vid in vehicles and isinstance(vloc, dict) and str(vloc.get("space_id") or "") in cam_spaces:
+                if str(vid) not in involved_vehicles:
+                    involved_vehicles.append(str(vid))
     granted: list[tuple] = []
     is_boundary = _is_timeline_boundary_shot(shots, shot_idx)
     if involved_vehicles:

@@ -164,3 +164,73 @@ def test_r9_5_d_expand_vehicle_occupant_dependencies_grants_move_vehicle_only():
     assert entries[("shots[1].frames.last.events", "vehicle", "carriage")] == ["move_vehicle"]
     # Must NOT grant arbitrary actor move to external roads.
     assert not any(k[1] == "actor" for k in entries)
+
+
+def test_r9_5_c_preaudit_surfaces_flashback_span_mismatch():
+    """Real check_compiled_preaudit_readiness() entry point surfaces FLASHBACK_SPAN_MISMATCH."""
+    from step01_v2 import production as prod_mod
+
+    ir, _plan = fresh_director2()
+    ir = deepcopy(ir)
+    while len(ir["shots"]) < 4:
+        extra = deepcopy(ir["shots"][-1])
+        extra["speech"] = []
+        ir["shots"].append(extra)
+    ir["flashbacks"] = [{
+        "id": "fb_past",
+        "initial": deepcopy(ir["initial"]),
+        "span": {"start_shot_index": 1, "end_shot_index": 2, "return_timeline": "present"},
+    }]
+    ir["shots"][0]["timeline"] = "present"
+    ir["shots"][1]["timeline"] = "fb_past"
+    ir["shots"][2]["timeline"] = "present"  # premature return
+    ir["shots"][3]["timeline"] = "present"
+
+    script = {"shots": [{"index": i + 1, "duration_sec": 5.0} for i in range(4)]}
+    findings = prod_mod.check_compiled_preaudit_readiness(script, ir)
+    assert any(f["code"] == "FLASHBACK_SPAN_MISMATCH" and f["severity"] == "hard" for f in findings)
+
+
+def test_r9_5_d_allowed_auto_grants_move_vehicle_for_empty_parked_vehicle():
+    """Real _allowed() entry point grants move_vehicle for Run 10 shot 24 (0 occupants, parked at cam space)."""
+    ir, plan = fresh_director2()
+    ir = deepcopy(ir)
+    cam_space = ir["shots"][1]["frames"]["first"]["framing"]["space_id"]
+    ir["scene_objects"] = [{
+        "id": "cart_obj", "name": "马车", "category": "vehicle",
+        "length_m": 3.0, "width_m": 1.6, "subtype": "carriage",
+    }]
+    ir["spaces"].append({
+        "id": "carriage", "kind": "vehicle", "scene_object": "cart_obj",
+        "regions": [{"id": "cabin"}],
+    })
+    ext_region = next(sp["regions"][0]["id"] for sp in ir["spaces"] if sp["id"] == cam_space)
+    ir["initial"].setdefault("vehicle_locations", {})["carriage"] = {
+        "space_id": cam_space, "region_id": ext_region,
+    }
+    # Ensure both shots are on 'present' so shot 1 is NOT a timeline boundary.
+    ir["shots"][0]["timeline"] = "present"
+    ir["shots"][1]["timeline"] = "present"
+
+    repair = repair_mod.DirectorRepair(ir, plan, request_compile_patch=None, request_audit_patch=None, audit_limit=2)
+    compiled = repair.compile_initial()
+    source = repair.source_for(compiled)
+    rev, _ = repair_mod._projection_revision(compiled)
+    issue = {
+        "code": "model_audit_SUBJECT_MISSING_FROM_LAYOUT",
+        "severity": "visual_risk",
+        "shot_id": 2,
+        "frame_id": "lf",
+        "entity_id": ir["actors"][0]["id"],
+        "field_path": "frame_layouts.lf",
+        "source_revision": rev,
+        "repair_targets": [{"shot_id": 2, "field_path": "frame_layouts.lf"}],
+    }
+    _allowed_paths, _insert, _scopes, event_scopes, _handoffs = repair_mod._allowed(
+        source, compiled, [issue], lambda: (compiled, None), require_source_revision=True,
+    )
+    entries = {
+        (e["path"], e["kind"], e["entity_id"]): e["allowed_ops"]
+        for e in event_scopes.packet(repair_mod._path)
+    }
+    assert entries[("shots[1].frames.last.events", "vehicle", "carriage")] == ["move_vehicle"]
