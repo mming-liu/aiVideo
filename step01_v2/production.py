@@ -480,6 +480,149 @@ def load_prior_handoff_context(
     }
 
 
+def protected_spoken_speakers(voice_index: list[dict] | None) -> list[str]:
+    """Extract deduplicated verbatim speaker_name list for delivery='spoken' voices (R9.2-P1-1).
+
+    Never merges distinct address forms by suffix or heuristic.
+    """
+    out: list[str] = []
+    seen: set[str] = set()
+    for row in voice_index or []:
+        if not isinstance(row, dict):
+            continue
+        if row.get("delivery") != speech.DELIVERY_SPOKEN:
+            continue
+        name = str(row.get("speaker_name") or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            out.append(name)
+    return out
+
+
+def _effective_duration_limits() -> tuple[float, float]:
+    """Return (chapter_max_sec, single_shot_max_sec) from existing config."""
+    try:
+        from step01_script_gen.lightweight_voice_repair import voice_limits
+
+        lim = voice_limits()
+        return float(lim.get("max_sec") or 170.0), float(lim.get("single_shot_sec") or 15.0)
+    except Exception:  # noqa: BLE001
+        return 170.0, 15.0
+
+
+def check_compiled_preaudit_readiness(
+    compiled_script: dict,
+    compiled_ir: dict | None = None,
+    *,
+    max_duration_sec: float | None = None,
+) -> list[dict]:
+    """Deterministic post-compile, pre-audit readiness checks (R9.2-P1-2 & P1-3).
+
+    Surfaces duration overrun, offscreen character name leaks, missing frame intent,
+    and unsupported result states before entering final semantic audit / commit.
+    """
+    findings: list[dict] = []
+    if not isinstance(compiled_script, dict):
+        return findings
+    shots = compiled_script.get("shots") if isinstance(compiled_script.get("shots"), list) else []
+    ceiling = float(max_duration_sec) if max_duration_sec is not None else _effective_duration_limits()[0]
+
+    # 1. Duration budget early check (P1-2).
+    shot_durs: list[tuple[int, float]] = []
+    total_sec = 0.0
+    for idx, sh in enumerate(shots, 1):
+        if not isinstance(sh, dict):
+            continue
+        sid = int(sh.get("index") or idx)
+        dur = float(sh.get("duration_sec") or 0.0)
+        shot_durs.append((sid, dur))
+        total_sec += dur
+    if total_sec > ceiling + 0.01:
+        top_shots = sorted(shot_durs, key=lambda x: x[1], reverse=True)[:5]
+        findings.append({
+            "code": "duration_budget",
+            "severity": "hard",
+            "total_duration_sec": round(total_sec, 2),
+            "max_duration_sec": round(ceiling, 2),
+            "top_shots": [{"shot_id": sid, "duration_sec": round(d, 2)} for sid, d in top_shots],
+            "detail": (
+                f"Compiled chapter duration {total_sec:.2f}s exceeds limit {ceiling:.2f}s "
+                f"(longest shots: {[(sid, round(d, 2)) for sid, d in top_shots]})"
+            ),
+        })
+
+    # 2. Offscreen character name leak in ff_desc / lf_desc (P1-3).
+    for idx, sh in enumerate(shots, 1):
+        if not isinstance(sh, dict):
+            continue
+        sid = int(sh.get("index") or idx)
+        layouts = sh.get("frame_layouts") if isinstance(sh.get("frame_layouts"), dict) else {}
+        for fkey, desc_key in (("ff", "ff_desc"), ("lf", "lf_desc")):
+            desc = str(sh.get(desc_key) or "")
+            rows = layouts.get(fkey)
+            if not desc or not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict):
+                    continue
+                name = str(row.get("name") or "").strip()
+                if not name:
+                    continue
+                if (row.get("on_screen") is False or row.get("presence") == "absent") and name in desc:
+                    findings.append({
+                        "code": "offscreen_character_name_leak",
+                        "severity": "hard",
+                        "shot_id": sid,
+                        "frame_id": fkey,
+                        "field_path": desc_key,
+                        "entity_id": name,
+                        "detail": f"Offscreen/absent actor '{name}' leaked into shot {sid} {desc_key}",
+                    })
+
+    # 3. Missing frame intent & unsupported result_states (P1-3).
+    if isinstance(compiled_ir, dict):
+        ir_shots = compiled_ir.get("shots") if isinstance(compiled_ir.get("shots"), list) else []
+        for idx, ish in enumerate(ir_shots, 1):
+            if not isinstance(ish, dict):
+                continue
+            frames = ish.get("frames") if isinstance(ish.get("frames"), dict) else {}
+            entries: list[tuple[str, dict]] = []
+            if isinstance(frames.get("first"), dict):
+                entries.append(("first", frames["first"]))
+            if isinstance(frames.get("samples"), list):
+                for s_i, smp in enumerate(frames["samples"]):
+                    if isinstance(smp, dict):
+                        entries.append((f"samples[{s_i}]", smp))
+            if isinstance(frames.get("last"), dict):
+                entries.append(("last", frames["last"]))
+            has_motion = any(
+                str((seg or {}).get("motion") or "").strip()
+                for seg in (ish.get("segments") or [])
+                if isinstance(seg, dict)
+            )
+            for fkey, fr in entries:
+                intent = fr.get("intent")
+                if not isinstance(intent, dict):
+                    findings.append({
+                        "code": "missing_frame_intent",
+                        "severity": "advisory",
+                        "shot_id": idx,
+                        "frame_id": fkey,
+                        "detail": f"Shot {idx} frames.{fkey} omits explicit intent",
+                    })
+                    continue
+                r_states = intent.get("result_states")
+                if isinstance(r_states, list) and r_states and not (fr.get("events") or has_motion):
+                    findings.append({
+                        "code": "result_action_support",
+                        "severity": "hard",
+                        "shot_id": idx,
+                        "frame_id": fkey,
+                        "detail": f"Shot {idx} frames.{fkey} declares result_states without supporting events or motion",
+                    })
+    return findings
+
+
 def build_author_user_prompt(
     *,
     identity: dict,
@@ -488,6 +631,8 @@ def build_author_user_prompt(
     prior_handoff: dict | None = None,
 ) -> str:
     """Assemble the deterministic authoring input packet for the director IR author."""
+    spoken_speakers = protected_spoken_speakers(plan_bundle.get("voice_index"))
+    chapter_max_sec, single_shot_max_sec = _effective_duration_limits()
     payload: dict = {
         "schema": DIRECTOR_SCHEMA,
         "identity": identity,
@@ -495,11 +640,17 @@ def build_author_user_prompt(
         "beats": plan_bundle["beats"],
         "required_facts": plan_bundle["required_facts"],
         "voice_index": plan_bundle["voice_index"],
+        "required_spoken_speakers": spoken_speakers,
+        "chapter_duration_budget_sec": chapter_max_sec,
+        "single_shot_max_sec": single_shot_max_sec,
     }
     if prior_handoff is not None:
         payload["prior_handoff"] = prior_handoff
     return (
         "# 冻结输入契约（只读，必须严格绑定）\n"
+        f"- 受保护必注册有声说话人（须在 `actors[].name` 逐字原样登记，不按后缀合并）："
+        f"{json.dumps(spoken_speakers, ensure_ascii=False)}\n"
+        f"- 本章时长契约：总时长不超过 {chapter_max_sec:g}s，单镜时长不超过 {single_shot_max_sec:g}s。\n"
         + json.dumps(payload, ensure_ascii=False, indent=2)
         + "\n\n# 本章小说原文\n"
         + str(novel_text or "").strip()
@@ -1297,6 +1448,18 @@ def _run_v2_chapter_pipeline_inner(
             setattr(last_error, "call_budget_detail", budget.detail_snapshot())
         raise last_error if last_error is not None else RuntimeError("Director IR authoring failed")
 
+    # R9.2-P1-2 & P1-3: deterministic post-compile pre-audit readiness check.
+    preaudit_findings = check_compiled_preaudit_readiness(
+        candidate,
+        repair.source_for(candidate),
+    )
+    if preaudit_findings:
+        _hard_pa = [f for f in preaudit_findings if f.get("severity") == "hard"]
+        print(
+            f"[STEP01-V2] preaudit_readiness: total={len(preaudit_findings)} hard={len(_hard_pa)}",
+            flush=True,
+        )
+
     _txn_v2_state: dict = {"executed": False, "error": None, "final_ir": None, "ir_sha": "", "revision": ""}
 
     def _v2_post_publish_hook(*, chapter_dir, saved_script, revision, summary):
@@ -1438,6 +1601,7 @@ def _run_v2_chapter_pipeline_inner(
         "ir_sha256": "",
         "call_counters": budget.snapshot(),
         "outbound_guard": _outbound_guard_snapshot(active_guard),
+        "preaudit_findings": preaudit_findings,
         "ir_path": "",
         "next_handoff_ready": False,
         "next_handoff_path": "",

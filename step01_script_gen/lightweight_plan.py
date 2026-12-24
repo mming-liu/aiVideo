@@ -633,6 +633,42 @@ def answer_problems(
                                 "event_has_voice": _event_has_voice,
                             },
                         ))
+                    else:
+                        # R9.2-P1-4: Generic compound conditional/contrast/threat-promise completeness check.
+                        _compound_pairs = (
+                            (r"如果|若|倘若|只要|除非", r"就|便|否则|不然|必将|定会"),
+                            (r"虽然|尽管|虽", r"但|但是|却|然而|仍"),
+                        )
+                        _src_clause = _q0 if _q0 else _claim_txt
+                        for _lead_pat, _tail_pat in _compound_pairs:
+                            _m_lead = re.search(_lead_pat, _src_clause)
+                            if not _m_lead:
+                                continue
+                            _after_lead = _src_clause[_m_lead.end():]
+                            _m_tail = re.search(_tail_pat, _after_lead)
+                            if not _m_tail:
+                                continue
+                            _tail_clause = _after_lead[_m_tail.start():].strip("。！？!?；;，, ")
+                            _tail_clean = re.sub(r"[\W_]+", "", _tail_clause)
+                            if len(_tail_clean) >= CARRIER_RUN and not shares_run(_tail_clause, _combined_voice, CARRIER_RUN):
+                                _p.append(_rec(
+                                    "lightweight_fact_voice_uncovered",
+                                    _fp + ".carrier",
+                                    "事实 %d 的原文证据包含复合条件/转折命题，但绑定声音遗漏后半命题「%s」；"
+                                    "请补全完整命题并通过 `carriers` 列出全部承载节拍"
+                                    % (_fi, _tail_clause[:30]),
+                                    detail={
+                                        "fact_index": _fi,
+                                        "event_index": _e,
+                                        "carrier_valid": _carrier_valid,
+                                        "missing_quotes": [_tail_clause],
+                                        "candidate_beat_refs": [],
+                                        "unmatched_quotes": [_tail_clause],
+                                        "event_has_voice": _event_has_voice,
+                                        "compound_missing_clause": True,
+                                    },
+                                ))
+                            break
     if known_characters:
         _allowed = {str(n).strip() for n in known_characters if str(n).strip()}
         for _k, _forms in (character_address_forms or {}).items():
@@ -1595,7 +1631,7 @@ def _decide_retry_action(
                 or any(vr.row_unrepresentable(r) for r in (voice_ctx.get("rows") or []))
             )
         )
-        if carrier_diag.get("kind") == "content_missing" and _voice_infeasible:
+        if carrier_diag.get("kind") in ("content_missing", "mixed") and _voice_infeasible:
             return ACTION_REGENERATE
         if isinstance(voice_ctx, dict) and voice_ctx.get("blocked"):
             return ACTION_REGENERATE
