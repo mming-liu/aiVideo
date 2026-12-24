@@ -177,7 +177,11 @@ def test_r9_3_a_repair_audit_batches_packs_disjoint_entities_and_routes_non_repa
     assert by_ent["ent_a"] == "accepted"
     assert by_ent["ent_b"] == "accepted"
     assert by_ent["chapter"] == "needs_plan_repair"
-    assert repair_mod.classify_audit_repair_accounting(outcomes) == acct
+    base_acct = repair_mod.classify_audit_repair_accounting(outcomes)
+    assert all(acct[k] == v for k, v in base_acct.items())
+    assert acct["groups_touched"] == 2
+    assert acct["operations_effective"] == 2
+    assert acct["semantic_regressions"] == 0
 
 
 # ---------------------------------------------------------------------------

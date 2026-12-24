@@ -791,6 +791,80 @@ def _compact_context_shot(shot: dict) -> dict:
     }
 
 
+def detect_semantic_regressions(
+    original_ir: dict,
+    updated_ir: dict,
+    event_scopes: EventScopes | None = None,
+) -> list[dict]:
+    """R9.5-E: detect semantic regressions in a candidate repair patch before acceptance.
+
+    Flags:
+    - `exit_reverted`: an existing `exit` event for an actor was removed.
+    - `absent_actor_resurrected`: an actor absent at shot entry received an `enter` event
+      without explicit `("actor", aid)` `enter` authorization in `event_scopes`.
+    """
+    from .compiler import replay_entry_state
+
+    regressions: list[dict] = []
+    orig_shots = original_ir.get("shots") if isinstance(original_ir.get("shots"), list) else []
+    upd_shots = updated_ir.get("shots") if isinstance(updated_ir.get("shots"), list) else []
+    scoped_enter: set[tuple[str, str]] = set()
+    if event_scopes is not None:
+        for row in event_scopes.packet(_path):
+            if row.get("kind") == "actor" and "enter" in (row.get("allowed_ops") or []):
+                scoped_enter.add((str(row["path"]), str(row["entity_id"])))
+
+    for idx, (osh, ush) in enumerate(zip(orig_shots, upd_shots)):
+        if not isinstance(osh, dict) or not isinstance(ush, dict) or osh == ush:
+            continue
+        o_frames = osh.get("frames") if isinstance(osh.get("frames"), dict) else {}
+        u_frames = ush.get("frames") if isinstance(ush.get("frames"), dict) else {}
+        orig_exits: set[str] = set()
+        upd_exits: set[str] = set()
+        for fr_map, target in ((o_frames, orig_exits), (u_frames, upd_exits)):
+            for fr in (fr_map.get("first"), fr_map.get("last"), *(fr_map.get("samples") or [])):
+                if isinstance(fr, dict):
+                    for ev in (fr.get("events") or []):
+                        if isinstance(ev, dict) and ev.get("op") == "exit" and ev.get("actor_id"):
+                            target.add(str(ev["actor_id"]))
+        for aid in sorted(orig_exits - upd_exits):
+            regressions.append({
+                "kind": "exit_reverted",
+                "shot_index": idx,
+                "actor_id": aid,
+            })
+
+        entry = replay_entry_state(original_ir, idx, chapter=True) or {}
+        actors_entry = entry.get("actors") if isinstance(entry.get("actors"), dict) else {}
+        for fkey in ("first", "last"):
+            o_evs = ((o_frames.get(fkey) or {}).get("events") or []) if isinstance(o_frames.get(fkey), dict) else []
+            u_evs = ((u_frames.get(fkey) or {}).get("events") or []) if isinstance(u_frames.get(fkey), dict) else []
+            o_enters = {str(e.get("actor_id")) for e in o_evs if isinstance(e, dict) and e.get("op") == "enter"}
+            u_enters = {str(e.get("actor_id")) for e in u_evs if isinstance(e, dict) and e.get("op") == "enter"}
+            path_txt = f"shots[{idx}].frames.{fkey}.events"
+            for aid in sorted(u_enters - o_enters):
+                st = actors_entry.get(aid)
+                if isinstance(st, dict) and st.get("state") == "absent":
+                    if (path_txt, aid) not in scoped_enter:
+                        regressions.append({
+                            "kind": "absent_actor_resurrected",
+                            "shot_index": idx,
+                            "frame_key": fkey,
+                            "actor_id": aid,
+                        })
+    return regressions
+
+
+def _compute_changed_shots(original_ir: dict, updated_ir: dict) -> list[int]:
+    orig_shots = original_ir.get("shots") if isinstance(original_ir.get("shots"), list) else []
+    upd_shots = updated_ir.get("shots") if isinstance(updated_ir.get("shots"), list) else []
+    return [
+        idx + 1
+        for idx, (osh, ush) in enumerate(zip(orig_shots, upd_shots))
+        if osh != ush
+    ]
+
+
 def _apply(source, response, allowed, insert, event_scopes, *, handoffs=None, known_handoffs=None):
     if not isinstance(response, dict) or response.keys() != {"operations"}:
         raise ValueError("Expected only operations")
@@ -1084,6 +1158,22 @@ class DirectorRepair:
                               for i, shot in enumerate(candidate["shots"])}
             updated = _apply(original, response, allowed, insert, event_scopes,
                              handoffs=handoffs, known_handoffs=known_handoffs)
+            # R9.5-E: semantic anti-regression guard (reject reverted exits or unauthorized resurrections).
+            regressions = detect_semantic_regressions(original, updated, event_scopes)
+            if regressions:
+                self.last_batch_effect = {
+                    "operations_returned": len(response.get("operations") or []),
+                    "operations_effective": 0,
+                    "changed_shots": [],
+                    "semantic_regressions": regressions,
+                }
+                self.audit_telemetry.append({
+                    "kind": "semantic_regression_rejected",
+                    "round": round_no,
+                    "packet_sha256": packet_sha,
+                    "semantic_regressions": regressions,
+                })
+                raise ValueError(f"semantic_regression_rejected: {regressions}")
             compiled, ledger = _compile(updated, self._plan)
             if boundary is not None:
                 verify_handoff_repair(original, updated, old_ledger, ledger, compiled["shots"], handoffs, boundary)
@@ -1092,6 +1182,18 @@ class DirectorRepair:
 
             if replay_world_state(compiled)["findings"]:
                 raise ValueError("Proposal does not pass deterministic world replay")
+            changed_shots = _compute_changed_shots(original, updated)
+            ops_returned = len(response.get("operations") or [])
+            ops_effective = sum(
+                1 for op in (response.get("operations") or [])
+                if isinstance(op, dict) and any(f"shots[{s - 1}]" in str(op.get("path") or "") for s in changed_shots)
+            )
+            self.last_batch_effect = {
+                "operations_returned": ops_returned,
+                "operations_effective": ops_effective,
+                "changed_shots": changed_shots,
+                "semantic_regressions": [],
+            }
             registered = self._register(compiled, updated)
             self.audit_telemetry.append({
                 "kind": "accepted_patch",
@@ -1099,6 +1201,10 @@ class DirectorRepair:
                 "packet_sha256": packet_sha,
                 "before_ir_sha256": plan_digest(original),
                 "after_ir_sha256": plan_digest(updated),
+                "operations_returned": ops_returned,
+                "operations_effective": ops_effective,
+                "changed_shots": changed_shots,
+                "semantic_regressions": [],
             })
             return registered
         except (SpatialIrError, ValueError, TypeError, IndexError, KeyError) as exc:
@@ -1309,20 +1415,28 @@ class DirectorRepair:
                 require_source_revision=require_source_revision,
                 pre_audit=pre_audit,
             )
+            eff = dict(getattr(self, "last_batch_effect", None) or {})
+            changed_shots_set = set(eff.get("changed_shots") or [])
             if updated_cand is not None:
                 current = updated_cand
                 any_accepted = True
                 for grp in active_groups:
+                    g_shots = {int(s) for s in (grp.get("shot_ids") or []) if isinstance(s, int)}
+                    if not g_shots and isinstance(grp.get("first_failing_shot_id"), int):
+                        g_shots = {int(grp["first_failing_shot_id"])}
+                    touched = bool(g_shots & changed_shots_set) if changed_shots_set else False
                     outcomes.append({
                         "timeline": grp["timeline"],
                         "entity_id": grp["entity_id"],
                         "first_failing_shot_id": grp["first_failing_shot_id"],
-                        "status": "accepted",
+                        "status": "accepted" if touched else "needs_rediagnosis",
                         "authorized": True,
                         "batched": True,
                         "attempted": True,
+                        "touched": touched,
                         "verified_resolved": False,
                         "batch_index": b_idx,
+                        "reason": "" if touched else "no_effective_change_for_group",
                     })
             else:
                 for grp in active_groups:
@@ -1334,11 +1448,30 @@ class DirectorRepair:
                         "authorized": True,
                         "batched": True,
                         "attempted": True,
+                        "touched": False,
                         "batch_index": b_idx,
                         "reason": self.last_rejection,
                     })
 
         accounting = classify_audit_repair_accounting(outcomes)
+        # R9.5-E: attach real effect metrics from executed batches.
+        accounting["operations_returned"] = int(sum(
+            int(ev.get("operations_returned") or 0)
+            for ev in self.audit_telemetry
+            if ev.get("kind") == "accepted_patch" and ev.get("round") == round_no
+        ))
+        accounting["operations_effective"] = int(sum(
+            int(ev.get("operations_effective") or 0)
+            for ev in self.audit_telemetry
+            if ev.get("kind") == "accepted_patch" and ev.get("round") == round_no
+        ))
+        accounting["groups_touched"] = int(sum(1 for o in outcomes if o.get("touched") is True))
+        accounting["issues_verified_resolved"] = int(accounting.get("verified_resolved") or 0)
+        accounting["semantic_regressions"] = int(sum(
+            len(ev.get("semantic_regressions") or [])
+            for ev in self.audit_telemetry
+            if ev.get("kind") == "semantic_regression_rejected" and ev.get("round") == round_no
+        ))
         self.last_repair_accounting = accounting
         return (current if any_accepted else None), outcomes, accounting
 

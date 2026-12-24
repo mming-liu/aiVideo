@@ -510,6 +510,69 @@ def _effective_duration_limits() -> tuple[float, float]:
         return 170.0, 15.0
 
 
+def build_actor_lifecycle_report(compiled_ir: dict) -> list[dict]:
+    """R9.5-G: zero-regex advisory report of actor screen ranges and no-op moves."""
+    if not isinstance(compiled_ir, dict):
+        return []
+    shots = compiled_ir.get("shots") if isinstance(compiled_ir.get("shots"), list) else []
+    actors = compiled_ir.get("actors") if isinstance(compiled_ir.get("actors"), list) else []
+    if not shots or not actors:
+        return []
+
+    from .compiler import replay_entry_state
+
+    report: list[dict] = []
+    for actor in actors:
+        if not isinstance(actor, dict) or not actor.get("id"):
+            continue
+        aid = str(actor["id"])
+        first_seen: int | None = None
+        last_seen: int | None = None
+        noop_moves: list[int] = []
+        full_tail_shots: list[int] = []
+        for idx, sh in enumerate(shots):
+            if not isinstance(sh, dict):
+                continue
+            state = replay_entry_state(compiled_ir, idx, chapter=True) or {}
+            loc = ((state.get("actors") or {}).get(aid)) if isinstance(state, dict) else None
+            is_present = isinstance(loc, dict) and bool(loc.get("space_id"))
+            frames = sh.get("frames") if isinstance(sh.get("frames"), dict) else {}
+            first_ev = ((frames.get("first") or {}).get("events") or []) if isinstance(frames.get("first"), dict) else []
+            last_ev = ((frames.get("last") or {}).get("events") or []) if isinstance(frames.get("last"), dict) else []
+            all_evs = [*first_ev, *last_ev]
+            for ev in all_evs:
+                if (
+                    isinstance(ev, dict)
+                    and ev.get("op") == "move"
+                    and ev.get("actor_id") == aid
+                    and isinstance(loc, dict)
+                    and isinstance(ev.get("to"), dict)
+                    and ev["to"].get("space_id") == loc.get("space_id")
+                    and ev["to"].get("region_id") == loc.get("region_id")
+                ):
+                    noop_moves.append(idx + 1)
+            if is_present:
+                fr = ((frames.get("first") or {}).get("framing") or {}) if isinstance(frames.get("first"), dict) else {}
+                if fr.get("space_id") == loc.get("space_id") and fr.get("coverage") == "full":
+                    if first_seen is None:
+                        first_seen = idx + 1
+                    last_seen = idx + 1
+                    actor_acted = any(
+                        isinstance(ev, dict) and ev.get("actor_id") == aid for ev in all_evs
+                    )
+                    if not actor_acted:
+                        full_tail_shots.append(idx + 1)
+        if noop_moves or len(full_tail_shots) >= 5:
+            report.append({
+                "actor_id": aid,
+                "first_on_screen_shot": first_seen,
+                "last_on_screen_shot": last_seen,
+                "noop_moves": noop_moves,
+                "full_coverage_tail_shots": full_tail_shots,
+            })
+    return report
+
+
 def check_compiled_preaudit_readiness(
     compiled_script: dict,
     compiled_ir: dict | None = None,
@@ -621,6 +684,19 @@ def check_compiled_preaudit_readiness(
                 "severity": "hard",
                 "timeline_id": fb_err.get("timeline_id"),
                 "detail": str(fb_err.get("message") or ""),
+            })
+        # R9.5-G: Advisory long-tail actor lifecycle report (never auto-inserts exit).
+        for row in build_actor_lifecycle_report(compiled_ir):
+            findings.append({
+                "code": "actor_lifecycle_advisory",
+                "severity": "advisory",
+                "entity_id": row["actor_id"],
+                "detail": (
+                    f"actor '{row['actor_id']}' first={row['first_on_screen_shot']} "
+                    f"last={row['last_on_screen_shot']} noop_moves={row['noop_moves']} "
+                    f"full_tail_shots={row['full_coverage_tail_shots']}"
+                ),
+                **row,
             })
     return findings
 
@@ -1916,9 +1992,18 @@ def _run_v2_chapter_pipeline_inner(
         blocked_path = target_dir / DIRECTOR_IR_BLOCKED_FILENAME
         _persist_json_atomic(blocked_path, {
             "status": summary.get("status", "BLOCK"),
-            "script_revision": summary.get("revision", ""),
-            "plan_sha256": plan_bundle["plan_sha256"],
+            "script_revision": str(summary.get("script_revision") or summary.get("revision") or ""),
+            "run_id": str(summary.get("run_id") or ""),
+            "plan_sha256": str(plan_bundle.get("plan_sha256") or ""),
+            "novel_sha256": str(plan_bundle.get("novel_sha256") or ""),
             "ir_sha256": blocked_ir_sha,
+            "audit_input_revision": str(
+                summary.get("audit_input_revision")
+                or summary.get("input_revision")
+                or summary.get("script_revision")
+                or summary.get("revision")
+                or ""
+            ),
             "last_rejection": getattr(repair, "last_rejection", ""),
             "replan_requests": replan_reqs,
             "repair_records": repair_records,
