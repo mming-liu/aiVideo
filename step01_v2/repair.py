@@ -1153,46 +1153,45 @@ class DirectorRepair:
                 "blocking_count": len(blocking),
             })
             return None
-        try:
-            known_handoffs = {i: {row["id"] for row in shot.get("director_required_handoffs", [])}
-                              for i, shot in enumerate(candidate["shots"])}
-            updated = _apply(original, response, allowed, insert, event_scopes,
-                             handoffs=handoffs, known_handoffs=known_handoffs)
+        known_handoffs = {i: {row["id"] for row in shot.get("director_required_handoffs", [])}
+                          for i, shot in enumerate(candidate["shots"])}
+
+        def _validate_ops(ops_list: list) -> tuple[dict, dict, object, list[dict]]:
+            upd = _apply(original, {"operations": ops_list}, allowed, insert, event_scopes,
+                         handoffs=handoffs, known_handoffs=known_handoffs)
             # R9.5-E: semantic anti-regression guard (reject reverted exits or unauthorized resurrections).
-            regressions = detect_semantic_regressions(original, updated, event_scopes)
-            if regressions:
-                self.last_batch_effect = {
-                    "operations_returned": len(response.get("operations") or []),
-                    "operations_effective": 0,
-                    "changed_shots": [],
-                    "semantic_regressions": regressions,
-                }
-                self.audit_telemetry.append({
-                    "kind": "semantic_regression_rejected",
-                    "round": round_no,
-                    "packet_sha256": packet_sha,
-                    "semantic_regressions": regressions,
-                })
-                raise ValueError(f"semantic_regression_rejected: {regressions}")
-            compiled, ledger = _compile(updated, self._plan)
+            regs = detect_semantic_regressions(original, upd, event_scopes)
+            if regs:
+                err = ValueError(f"semantic_regression_rejected: {regs}")
+                setattr(err, "_semantic_regressions", regs)
+                raise err
+            comp, ledg = _compile(upd, self._plan)
             if boundary is not None:
-                verify_handoff_repair(original, updated, old_ledger, ledger, compiled["shots"], handoffs, boundary)
-            verify_handoff_staging(updated, compiled, ledger, conflicts)
+                verify_handoff_repair(original, upd, old_ledger, ledg, comp["shots"], handoffs, boundary)
+            verify_handoff_staging(upd, comp, ledg, conflicts)
             from step01_script_gen.constraints.world_state import replay_world_state
 
-            if replay_world_state(compiled)["findings"]:
+            if replay_world_state(comp)["findings"]:
                 raise ValueError("Proposal does not pass deterministic world replay")
+            return upd, comp, ledg, []
+
+        all_ops = response.get("operations") if isinstance(response, dict) else None
+        try:
+            updated, compiled, ledger, _ = _validate_ops(all_ops if isinstance(all_ops, list) else [])
             changed_shots = _compute_changed_shots(original, updated)
-            ops_returned = len(response.get("operations") or [])
+            ops_returned = len(all_ops or [])
             ops_effective = sum(
-                1 for op in (response.get("operations") or [])
+                1 for op in (all_ops or [])
                 if isinstance(op, dict) and any(f"shots[{s - 1}]" in str(op.get("path") or "") for s in changed_shots)
             )
             self.last_batch_effect = {
                 "operations_returned": ops_returned,
                 "operations_effective": ops_effective,
+                "dropped_operations": 0,
+                "dropped_shots": {},
                 "changed_shots": changed_shots,
                 "semantic_regressions": [],
+                "partial_salvage": False,
             }
             registered = self._register(compiled, updated)
             self.audit_telemetry.append({
@@ -1203,24 +1202,99 @@ class DirectorRepair:
                 "after_ir_sha256": plan_digest(updated),
                 "operations_returned": ops_returned,
                 "operations_effective": ops_effective,
+                "dropped_operations": 0,
+                "dropped_shots": {},
                 "changed_shots": changed_shots,
                 "semantic_regressions": [],
+                "partial_salvage": False,
             })
             return registered
         except (SpatialIrError, ValueError, TypeError, IndexError, KeyError) as exc:
+            first_regs = list(getattr(exc, "_semantic_regressions", None) or [])
+            ops_returned = len(all_ops) if isinstance(all_ops, list) else 0
+
+            # R9.7-1: Deterministic per-shot-bucket greedy salvage (zero extra LLM calls, full gate chain).
+            if isinstance(all_ops, list) and len(all_ops) >= 2 and "No IR changes" not in str(exc):
+                buckets: dict[int, list] = {}
+                for op in all_ops:
+                    if not isinstance(op, dict):
+                        buckets = {}
+                        break
+                    parts = _parts(op.get("path"))
+                    if len(parts) < 2 or parts[0] != "shots" or type(parts[1]) is not int:
+                        buckets = {}
+                        break
+                    buckets.setdefault(parts[1], []).append(op)
+                if len(buckets) >= 2:
+                    accepted_ops: list = []
+                    dropped_shots: dict[int, str] = {}
+                    salvage_regs: list[dict] = []
+                    best_state = None
+                    for s_idx, bucket_ops in buckets.items():
+                        trial_ops = [*accepted_ops, *bucket_ops]
+                        try:
+                            upd_t, comp_t, ledg_t, _ = _validate_ops(trial_ops)
+                            accepted_ops = trial_ops
+                            best_state = (upd_t, comp_t, ledg_t)
+                        except (SpatialIrError, ValueError, TypeError, IndexError, KeyError) as b_exc:
+                            dropped_shots[s_idx + 1] = str(b_exc)
+                            b_regs = list(getattr(b_exc, "_semantic_regressions", None) or [])
+                            if b_regs:
+                                salvage_regs.extend(b_regs)
+                    if best_state is not None and accepted_ops:
+                        upd_s, comp_s, _ledg_s = best_state
+                        changed_shots = _compute_changed_shots(original, upd_s)
+                        if changed_shots:
+                            ops_effective = sum(
+                                1 for op in accepted_ops
+                                if isinstance(op, dict)
+                                and any(f"shots[{s - 1}]" in str(op.get("path") or "") for s in changed_shots)
+                            )
+                            dropped_ops = ops_returned - len(accepted_ops)
+                            self.last_batch_effect = {
+                                "operations_returned": ops_returned,
+                                "operations_effective": ops_effective,
+                                "dropped_operations": dropped_ops,
+                                "dropped_shots": dropped_shots,
+                                "changed_shots": changed_shots,
+                                "semantic_regressions": salvage_regs,
+                                "partial_salvage": True,
+                            }
+                            registered = self._register(comp_s, upd_s)
+                            self.audit_telemetry.append({
+                                "kind": "accepted_patch",
+                                "round": round_no,
+                                "packet_sha256": packet_sha,
+                                "before_ir_sha256": plan_digest(original),
+                                "after_ir_sha256": plan_digest(upd_s),
+                                "operations_returned": ops_returned,
+                                "operations_effective": ops_effective,
+                                "dropped_operations": dropped_ops,
+                                "dropped_shots": dropped_shots,
+                                "changed_shots": changed_shots,
+                                "semantic_regressions": salvage_regs,
+                                "partial_salvage": True,
+                            })
+                            return registered
+
             self.last_rejection = str(exc)
-            ops_returned = (
-                len(response.get("operations") or [])
-                if isinstance(response, dict) and isinstance(response.get("operations"), list)
-                else 0
-            )
+            if first_regs:
+                self.audit_telemetry.append({
+                    "kind": "semantic_regression_rejected",
+                    "round": round_no,
+                    "packet_sha256": packet_sha,
+                    "operations_returned": ops_returned,
+                    "semantic_regressions": first_regs,
+                })
             noop_ops = ops_returned if ("No IR changes" in self.last_rejection and ops_returned > 0) else 0
             self.last_batch_effect = {
                 "operations_returned": ops_returned,
                 "operations_effective": 0,
+                "dropped_operations": 0,
+                "dropped_shots": {},
                 "noop_operations": noop_ops,
                 "changed_shots": [],
-                "semantic_regressions": [],
+                "semantic_regressions": first_regs,
             }
             rejection = {
                 "round": round_no,
@@ -1437,6 +1511,9 @@ class DirectorRepair:
             )
             eff = dict(getattr(self, "last_batch_effect", None) or {})
             changed_shots_set = set(eff.get("changed_shots") or [])
+            dropped_shots_map = {
+                int(k): str(v) for k, v in (eff.get("dropped_shots") or {}).items()
+            }
             if updated_cand is not None:
                 current = updated_cand
                 any_accepted = True
@@ -1445,18 +1522,28 @@ class DirectorRepair:
                     if not g_shots and isinstance(grp.get("first_failing_shot_id"), int):
                         g_shots = {int(grp["first_failing_shot_id"])}
                     touched = bool(g_shots & changed_shots_set) if changed_shots_set else False
+                    dropped_hits = sorted(g_shots & set(dropped_shots_map.keys()))
+                    if touched:
+                        status_val = "accepted"
+                        reason_val = ""
+                    elif dropped_hits:
+                        status_val = "rolled_back"
+                        reason_val = dropped_shots_map[dropped_hits[0]]
+                    else:
+                        status_val = "needs_rediagnosis"
+                        reason_val = "no_effective_change_for_group"
                     outcomes.append({
                         "timeline": grp["timeline"],
                         "entity_id": grp["entity_id"],
                         "first_failing_shot_id": grp["first_failing_shot_id"],
-                        "status": "accepted" if touched else "needs_rediagnosis",
+                        "status": status_val,
                         "authorized": True,
                         "batched": True,
                         "attempted": True,
                         "touched": touched,
                         "verified_resolved": False,
                         "batch_index": b_idx,
-                        "reason": "" if touched else "no_effective_change_for_group",
+                        "reason": reason_val,
                     })
             else:
                 for grp in active_groups:
@@ -1491,12 +1578,17 @@ class DirectorRepair:
             for ev in self.audit_telemetry
             if ev.get("kind") == "rejected_patch" and ev.get("round") == round_no
         ))
+        accounting["dropped_operations"] = int(sum(
+            int(ev.get("dropped_operations") or 0)
+            for ev in self.audit_telemetry
+            if ev.get("kind") == "accepted_patch" and ev.get("round") == round_no
+        ))
         accounting["groups_touched"] = int(sum(1 for o in outcomes if o.get("touched") is True))
         accounting["issues_verified_resolved"] = int(accounting.get("verified_resolved") or 0)
         accounting["semantic_regressions"] = int(sum(
             len(ev.get("semantic_regressions") or [])
             for ev in self.audit_telemetry
-            if ev.get("kind") == "semantic_regression_rejected" and ev.get("round") == round_no
+            if ev.get("kind") in ("semantic_regression_rejected", "accepted_patch") and ev.get("round") == round_no
         ))
         self.last_repair_accounting = accounting
         return (current if any_accepted else None), outcomes, accounting

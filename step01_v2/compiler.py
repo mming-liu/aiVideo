@@ -782,6 +782,35 @@ def validate_flashback_spans(source: dict) -> list[dict]:
                                 f"while still framing flashback space '{after_space}'"
                             ),
                         })
+                    elif after_lane == PRESENT and before_space and after_space and after_space != before_space:
+                        # R9.7-2: cross-space continuous flashback premature return (zero regex).
+                        later_returns = any(
+                            str((sh or {}).get("timeline") or PRESENT) == PRESENT
+                            and (((sh.get("frames") or {}).get("first") or {}).get("framing") or {}).get("space_id") == before_space
+                            for sh in shots[b_end + 2:]
+                            if isinstance(sh, dict)
+                        )
+                        first_evs = (((after_shot.get("frames") or {}).get("first") or {}).get("events") or [])
+                        has_move_into_after = any(
+                            isinstance(ev, dict)
+                            and ev.get("op") in ("move", "enter")
+                            and isinstance(ev.get("to"), dict)
+                            and ev["to"].get("space_id") == after_space
+                            for ev in first_evs
+                        )
+                        if later_returns and not has_move_into_after:
+                            issues.append({
+                                "code": "FLASHBACK_PREMATURE_RETURN",
+                                "timeline_id": fid,
+                                "actual_range": [b_start, b_end],
+                                "shot_index": b_end + 1,
+                                "before_space": before_space,
+                                "space_id": after_space,
+                                "message": (
+                                    f"Flashback '{fid}' returned to '{PRESENT}' at shots[{b_end + 1}] "
+                                    f"framing unlinked space '{after_space}' before later returning to '{before_space}'"
+                                ),
+                            })
             continue
         d_start = span.get("start_shot_index")
         d_end = span.get("end_shot_index")
