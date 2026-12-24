@@ -873,6 +873,82 @@ class OpenCodeTextAdapter:
             reasoning_effort=effort,
         )
 
+    def _author_reasoning_effort(self) -> str:
+        effort = getattr(self, "author_reasoning_effort", None)
+        if effort is None:
+            env_val = str(os.getenv("STEP01_V2_AUTHOR_REASONING_EFFORT", "low")).strip().lower()
+            effort = env_val or "low"
+        return str(effort)
+
+    def author_skeleton(
+        self,
+        *,
+        identity: dict,
+        novel_text: str,
+        plan_bundle: dict,
+        prior_handoff: dict | None = None,
+        retry_feedback: str = "",
+        previous_skeleton: dict | None = None,
+    ) -> dict:
+        from .author_skeleton import AUTHOR_SKELETON_PROMPT
+
+        user_prompt = build_author_user_prompt(
+            identity=identity,
+            novel_text=novel_text,
+            plan_bundle=plan_bundle,
+            prior_handoff=prior_handoff,
+        )
+        if retry_feedback:
+            user_prompt += "\n\n# 上轮骨架校验反馈（必须修正）\n" + retry_feedback
+            if isinstance(previous_skeleton, dict) and previous_skeleton:
+                user_prompt += (
+                    "\n\n# 上轮骨架 JSON（请在此基础上定向修正上述报错项，输出完整骨架 JSON）\n"
+                    + json.dumps(previous_skeleton, ensure_ascii=False)
+                )
+        return self._call_json(
+            system_prompt=AUTHOR_SKELETON_PROMPT,
+            user_prompt=user_prompt,
+            phase="step01_v2_author_skeleton",
+            reasoning_effort=self._author_reasoning_effort(),
+        )
+
+    def author_details(
+        self,
+        *,
+        identity: dict,
+        novel_text: str,
+        plan_bundle: dict,
+        skeleton: dict,
+        prior_handoff: dict | None = None,
+        retry_feedback: str = "",
+        previous_details: dict | None = None,
+    ) -> dict:
+        from .author_skeleton import AUTHOR_DETAIL_PROMPT
+
+        user_prompt = build_author_user_prompt(
+            identity=identity,
+            novel_text=novel_text,
+            plan_bundle=plan_bundle,
+            prior_handoff=prior_handoff,
+        )
+        user_prompt += (
+            "\n\n# 已通过校验并锁定的骨架 JSON（唯一权威事实源）\n"
+            + json.dumps(skeleton, ensure_ascii=False)
+        )
+        if retry_feedback:
+            user_prompt += "\n\n# 上轮编译/交接校验反馈（必须修正）\n" + retry_feedback
+            if isinstance(previous_details, dict) and previous_details:
+                user_prompt += (
+                    "\n\n# 上轮 shots_detail JSON（请定向修正上述报错节点）\n"
+                    + json.dumps(previous_details, ensure_ascii=False)
+                )
+        return self._call_json(
+            system_prompt=AUTHOR_DETAIL_PROMPT,
+            user_prompt=user_prompt,
+            phase="step01_v2_author_detail",
+            reasoning_effort=self._author_reasoning_effort(),
+        )
+
 
 def _persist_json_atomic(path: Path, payload: dict) -> None:
     from shared.json_io import atomic_dump_json
@@ -1360,6 +1436,9 @@ def run_v2_chapter_pipeline(
     prior_plan_path: str | Path | None = None,
     allow_time_jump: bool = False,
     author_fn: Callable[..., dict] | None = None,
+    author_skeleton_fn: Callable[..., dict] | None = None,
+    author_details_fn: Callable[..., dict] | None = None,
+    two_stage_author: bool | None = None,
     compile_patch_fn: Callable[[dict], dict] | None = None,
     audit_patch_fn: Callable[[dict], dict] | None = None,
     commit_fn: Callable[..., tuple] | None = None,
@@ -1412,6 +1491,9 @@ def run_v2_chapter_pipeline(
             prior_plan_path=prior_plan_path,
             allow_time_jump=allow_time_jump,
             author_fn=author_fn,
+            author_skeleton_fn=author_skeleton_fn,
+            author_details_fn=author_details_fn,
+            two_stage_author=two_stage_author,
             compile_patch_fn=compile_patch_fn,
             audit_patch_fn=audit_patch_fn,
             commit_fn=commit_fn,
@@ -1455,6 +1537,9 @@ def _run_v2_chapter_pipeline_inner(
     prior_plan_path: str | Path | None = None,
     allow_time_jump: bool = False,
     author_fn: Callable[..., dict] | None = None,
+    author_skeleton_fn: Callable[..., dict] | None = None,
+    author_details_fn: Callable[..., dict] | None = None,
+    two_stage_author: bool | None = None,
     compile_patch_fn: Callable[[dict], dict] | None = None,
     audit_patch_fn: Callable[[dict], dict] | None = None,
     commit_fn: Callable[..., tuple] | None = None,
@@ -1554,10 +1639,22 @@ def _run_v2_chapter_pipeline_inner(
             },
         }
 
+    use_two_stage = (
+        bool(two_stage_author)
+        if two_stage_author is not None
+        else str(os.getenv("STEP01_V2_TWO_STAGE_AUTHOR", "0")).strip().lower() in ("1", "true", "yes")
+    )
     adapter = None
-    if author_fn is None or compile_patch_fn is None or audit_patch_fn is None:
+    if (
+        (use_two_stage and (author_skeleton_fn is None or author_details_fn is None))
+        or (not use_two_stage and author_fn is None)
+        or compile_patch_fn is None
+        or audit_patch_fn is None
+    ):
         adapter = OpenCodeTextAdapter(model=model)
-    author_cb = author_fn or adapter.author_ir
+    author_cb = author_fn or (adapter.author_ir if adapter is not None else None)
+    skeleton_cb = author_skeleton_fn or (adapter.author_skeleton if adapter is not None else None)
+    details_cb = author_details_fn or (adapter.author_details if adapter is not None else None)
     compile_patch_cb = compile_patch_fn or adapter.request_compile_patch
     raw_audit_patch_cb = audit_patch_fn or adapter.request_audit_patch
 
@@ -1604,18 +1701,74 @@ def _run_v2_chapter_pipeline_inner(
     )
     max_authors = max(0, int(author_retries)) + 1
     compile_session = CompileRepairSession()
+    locked_skeleton: dict | None = None
+    if use_two_stage:
+        from .author_skeleton import merge_skeleton_and_details, validate_author_skeleton
+
+        skel_feedback = ""
+        prev_skel: dict | None = None
+        ceiling_sec = _effective_duration_limits()[0]
+        for _s_attempt in range(max_authors):
+            budget.consume("author")
+            skel = skeleton_cb(
+                identity=deepcopy(identity),
+                novel_text=novel_text,
+                plan_bundle=plan_bundle,
+                prior_handoff=prior_ctx["handoff"] if prior_ctx is not None else None,
+                retry_feedback=skel_feedback,
+                previous_skeleton=deepcopy(prev_skel) if prev_skel is not None else None,
+            )
+            skel_errors = validate_author_skeleton(skel, frozen_plan, max_duration_sec=ceiling_sec)
+            if not skel_errors:
+                locked_skeleton = skel
+                break
+            prev_skel = skel
+            skel_feedback = "\n".join(
+                f"{e.get('code')} @ {e.get('path')}: {e.get('message')}" for e in skel_errors
+            )
+            print(
+                f"[STEP01-V2] author skeleton attempt {_s_attempt + 1}/{max_authors} failed: "
+                f"{len(skel_errors)} issues ({skel_errors[0].get('code')})",
+                flush=True,
+            )
+        if locked_skeleton is None:
+            skel_exc = SpatialIrError(
+                "SKELETON_INVALID",
+                "skeleton",
+                f"Author skeleton failed deterministic gate after {max_authors} attempts: {skel_feedback}",
+            )
+            setattr(skel_exc, "call_counters", budget.snapshot())
+            setattr(skel_exc, "call_budget_detail", budget.detail_snapshot())
+            raise skel_exc
+
     for _attempt in range(max_authors):
         budget.consume("author")
-        author_kwargs: dict = {
-            "identity": deepcopy(identity),
-            "novel_text": novel_text,
-            "plan_bundle": plan_bundle,
-            "prior_handoff": prior_ctx["handoff"] if prior_ctx is not None else None,
-            "retry_feedback": feedback,
-        }
-        if _accepts_previous_ir and prev_ir is not None:
-            author_kwargs["previous_ir"] = deepcopy(prev_ir)
-        ir = author_cb(**author_kwargs)
+        if use_two_stage and locked_skeleton is not None:
+            det_out = details_cb(
+                identity=deepcopy(identity),
+                novel_text=novel_text,
+                plan_bundle=plan_bundle,
+                skeleton=deepcopy(locked_skeleton),
+                prior_handoff=prior_ctx["handoff"] if prior_ctx is not None else None,
+                retry_feedback=feedback,
+            )
+            ir = merge_skeleton_and_details(
+                locked_skeleton,
+                det_out,
+                identity=identity,
+                plan_sha256=plan_bundle["plan_sha256"],
+            )
+        else:
+            author_kwargs: dict = {
+                "identity": deepcopy(identity),
+                "novel_text": novel_text,
+                "plan_bundle": plan_bundle,
+                "prior_handoff": prior_ctx["handoff"] if prior_ctx is not None else None,
+                "retry_feedback": feedback,
+            }
+            if _accepts_previous_ir and prev_ir is not None:
+                author_kwargs["previous_ir"] = deepcopy(prev_ir)
+            ir = author_cb(**author_kwargs)
         ir["schema"] = DIRECTOR_SCHEMA
         ir["identity"] = deepcopy(identity)
         ir["plan_sha256"] = plan_bundle["plan_sha256"]
@@ -1892,6 +2045,9 @@ def _run_v2_chapter_pipeline_inner(
             prior_plan_path=prior_plan_path,
             allow_time_jump=allow_time_jump,
             author_fn=author_fn,
+            author_skeleton_fn=author_skeleton_fn,
+            author_details_fn=author_details_fn,
+            two_stage_author=two_stage_author,
             compile_patch_fn=compile_patch_fn,
             audit_patch_fn=audit_patch_fn,
             commit_fn=commit_fn,

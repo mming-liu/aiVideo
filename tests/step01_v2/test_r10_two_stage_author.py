@@ -1,0 +1,228 @@
+"""Offline unit tests for R10 two-stage Author (skeleton gate, authoritative merge, pipeline integration)."""
+from __future__ import annotations
+
+from copy import deepcopy
+
+import pytest
+
+from step01_v2 import author_skeleton as skel_mod
+from step01_v2 import production as prod_mod
+from step01_v2.authoring import authoring_voice_index
+from step01_v2.compiler import SpatialIrError
+from tests.step01_v2._factories import fresh_director2
+
+
+def _skeleton_from_ir(ir: dict) -> dict:
+    """Extract a valid R10 Pass 1 skeleton from a canonical fresh_director2() IR."""
+    shots = []
+    for idx, sh in enumerate(ir["shots"]):
+        entry: dict = {
+            "shot_index": idx,
+            "duration_ms": int(sh["duration_ms"]),
+            "beat_refs": list(sh["beat_refs"]),
+            "primary_space_id": sh["frames"]["first"]["framing"]["space_id"],
+            "speech": deepcopy(sh.get("speech", [])),
+        }
+        if "timeline" in sh:
+            entry["timeline"] = sh["timeline"]
+        if "mouth_blocks" in sh:
+            entry["mouth_blocks"] = deepcopy(sh["mouth_blocks"])
+        shots.append(entry)
+    skel: dict = {
+        "spaces": deepcopy(ir["spaces"]),
+        "actors": deepcopy(ir["actors"]),
+        "props": deepcopy(ir["props"]),
+        "initial": deepcopy(ir["initial"]),
+        "shots": shots,
+    }
+    if "scene_objects" in ir:
+        skel["scene_objects"] = deepcopy(ir["scene_objects"])
+    if "flashbacks" in ir:
+        skel["flashbacks"] = deepcopy(ir["flashbacks"])
+    return skel
+
+
+def _details_from_ir(ir: dict) -> dict:
+    return {
+        "shots_detail": [
+            {
+                "shot_index": idx,
+                "segments": deepcopy(sh["segments"]),
+                "frames": deepcopy(sh["frames"]),
+                "visual": deepcopy(sh["visual"]),
+            }
+            for idx, sh in enumerate(ir["shots"])
+        ]
+    }
+
+
+def test_r10_run14_n2_speech_window_overflow_caught_and_split_passes():
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    voices = authoring_voice_index(plan)
+    spoken = next(v for v in voices if v.get("text"))
+    est_ms = int(spoken["estimated_full_duration_ms"])
+    text_len = len(spoken["text"])
+    assert est_ms > 0 and text_len >= 2
+
+    # Force a window drastically shorter than est_ms (mirrors Run 14 N2: 12.40s vs 7.00s).
+    bad = deepcopy(skel)
+    bad["shots"][0]["speech"] = [{
+        "voice_ref": spoken["id"],
+        "text_span": [0, text_len],
+        "start_ms": 0,
+        "end_ms": max(500, est_ms // 2),
+        "speaker_visibility": "on_screen",
+        "mouth_visibility": "visible",
+        "sync_requirement": "precise",
+    }]
+    bad["shots"][0]["duration_ms"] = max(bad["shots"][0]["duration_ms"], est_ms)
+    errs = skel_mod.validate_author_skeleton(bad, plan)
+    assert any(e["code"] == "speech_window_overflow_planned" for e in errs)
+
+    # Splitting the window across full est_ms passes cleanly.
+    good = deepcopy(bad)
+    good["shots"][0]["duration_ms"] = max(good["shots"][0]["duration_ms"], est_ms + 500)
+    good["shots"][0]["speech"][0]["end_ms"] = est_ms + 200
+    errs_ok = skel_mod.validate_author_skeleton(good, plan)
+    assert not any(e["code"] == "speech_window_overflow_planned" for e in errs_ok)
+
+
+def test_r10_run14_empty_vehicle_scene_object_caught():
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    skel["scene_objects"] = [{
+        "id": "boat_obj", "name": "舟", "category": "vehicle",
+        "length_m": 4.5, "width_m": 2.0, "subtype": "boat",
+    }]
+    skel["spaces"].append({
+        "id": "boat", "kind": "vehicle", "scene_object": "",
+        "regions": [{"id": "bow"}],
+    })
+    errs = skel_mod.validate_author_skeleton(skel, plan)
+    assert errs
+    assert any("scene_object" in e["path"] for e in errs)
+
+
+def test_r10_flashback_span_mismatch_and_missing_required_actor_caught():
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    while len(skel["shots"]) < 4:
+        extra = deepcopy(skel["shots"][-1])
+        extra["shot_index"] = len(skel["shots"])
+        extra["speech"] = []
+        skel["shots"].append(extra)
+    aid = skel["actors"][0]["id"]
+    skel["flashbacks"] = [{
+        "id": "fb_past",
+        "initial": deepcopy(skel["initial"]),
+        "span": {
+            "start_shot_index": 1,
+            "end_shot_index": 2,
+            "return_timeline": "present",
+            "required_actor_ids": [aid],
+        },
+    }]
+    skel["shots"][0]["timeline"] = "present"
+    skel["shots"][1]["timeline"] = "fb_past"
+    skel["shots"][2]["timeline"] = "present"  # premature return
+    skel["shots"][3]["timeline"] = "present"
+    skel["flashbacks"][0]["initial"]["actors"][aid] = {"state": "absent"}
+
+    errs = skel_mod.validate_author_skeleton(skel, plan)
+    codes = {e["code"] for e in errs}
+    assert "FLASHBACK_SPAN_MISMATCH" in codes
+    assert "FLASHBACK_REQUIRED_ACTOR_ABSENT" in codes
+
+
+def test_r10_merge_locks_skeleton_authoritative_fields_and_rejects_missing_shot():
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    det = _details_from_ir(ir)
+    # Attempt to smuggle tampered duration_ms, timeline, and speech inside details.
+    det["shots_detail"][0]["duration_ms"] = 999_999
+    det["shots_detail"][0]["timeline"] = "hacked_lane"
+    det["shots_detail"][0]["speech"] = []
+
+    merged = skel_mod.merge_skeleton_and_details(
+        skel, det, identity=ir["identity"], plan_sha256=ir["plan_sha256"],
+    )
+    assert merged["shots"][0]["duration_ms"] == skel["shots"][0]["duration_ms"]
+    assert merged["shots"][0].get("timeline") == skel["shots"][0].get("timeline")
+    assert merged["shots"][0]["speech"] == skel["shots"][0]["speech"]
+
+    # Missing shot_index raises SpatialIrError.
+    bad_det = {"shots_detail": det["shots_detail"][:-1]}
+    with pytest.raises(SpatialIrError):
+        skel_mod.merge_skeleton_and_details(
+            skel, bad_det, identity=ir["identity"], plan_sha256=ir["plan_sha256"],
+        )
+
+
+def test_r10_two_stage_pipeline_retries_skeleton_before_calling_details(tmp_path):
+    ir, plan = fresh_director2()
+    good_skel = _skeleton_from_ir(ir)
+    bad_skel = deepcopy(good_skel)
+    bad_skel["spaces"].append({"id": "bad_veh", "kind": "vehicle", "scene_object": "", "regions": [{"id": "r"}]})
+    det = _details_from_ir(ir)
+
+    skel_calls = 0
+    det_calls = 0
+
+    def _skel_cb(**_kw):
+        nonlocal skel_calls
+        skel_calls += 1
+        return bad_skel if skel_calls == 1 else good_skel
+
+    def _det_cb(**kw):
+        nonlocal det_calls
+        det_calls += 1
+        assert kw["skeleton"] == good_skel
+        return det
+
+    def _stub_commit(compiled_script, _repair=None, **_kw):
+        return (compiled_script, {"status": "COMMITTED", "script_revision": "rev-r10", "next_handoff_ready": True, "blocking": []})
+
+    res = prod_mod.run_v2_chapter_pipeline(
+        identity=ir["identity"],
+        novel_text="两阶段测试原文",
+        chapter_dir=tmp_path,
+        plan=plan,
+        two_stage_author=True,
+        author_skeleton_fn=_skel_cb,
+        author_details_fn=_det_cb,
+        commit_fn=_stub_commit,
+        max_total_calls=13,
+        author_retries=1,
+        verify_next_handoff=False,
+    )
+    assert res["status"] == "COMMITTED"
+    assert skel_calls == 2
+    assert det_calls == 1
+
+
+def test_r10_default_two_stage_false_preserves_single_stage_author(tmp_path):
+    ir, plan = fresh_director2()
+    single_calls = 0
+
+    def _single_author(**_kw):
+        nonlocal single_calls
+        single_calls += 1
+        return deepcopy(ir)
+
+    def _stub_commit(compiled_script, _repair=None, **_kw):
+        return (compiled_script, {"status": "COMMITTED", "script_revision": "rev-1s", "next_handoff_ready": True, "blocking": []})
+
+    res = prod_mod.run_v2_chapter_pipeline(
+        identity=ir["identity"],
+        novel_text="默认单阶段测试原文",
+        chapter_dir=tmp_path,
+        plan=plan,
+        author_fn=_single_author,
+        commit_fn=_stub_commit,
+        max_total_calls=13,
+        author_retries=0,
+        verify_next_handoff=False,
+    )
+    assert res["status"] == "COMMITTED"
+    assert single_calls == 1
