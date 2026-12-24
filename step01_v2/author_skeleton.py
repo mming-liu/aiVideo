@@ -8,6 +8,7 @@ from __future__ import annotations
 from copy import deepcopy
 from typing import Any
 
+from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE
 from .authoring import authoring_voice_index
 from .compiler import (
     DIRECTOR_SCHEMA,
@@ -43,13 +44,21 @@ AUTHOR_DETAIL_PROMPT = """你为通用中文短视频流水线基于「锁定骨
 锁定骨架中的 scene_objects、spaces、actors、props、initial、flashbacks、timeline、duration_ms、beat_refs、speech、mouth_blocks 为唯一权威事实源。
 你只输出：
 {"shots_detail":[{"shot_index":<整数>,"segments":[{"end_ms":<整数>,"motion":<字符串>}],"frames":{"first":{"framing":{...},"visual_note":<字符串>,"events":[...],"intent"?:{...}},"samples"?:[...],"last":{"framing":{...},"visual_note":<字符串>,"events":[...],"intent"?:{...}}},"visual":{"prompt":<字符串>,"scene":<字符串>,"location":<字符串>,"main_subject":<字符串>,"time_of_day":"day"|"dusk"|"night","camera_movement"?:<字符串>,"clip_transition"?:<字符串>,"context_bridge"?:<字符串>}}]}
-要求：
+精确字段契约：
 1. shots_detail 逐镜覆盖骨架中的全部 shot_index，顺序一致、无缺漏、无重复；
-2. 每镜 segments 首段从 0 开始、严格递增、末段等于锁定骨架对应镜头的 duration_ms；
-3. 每镜 frames 含独立的 first 与 last 对象（时间线切换首帧或全章首帧 events 为 []），framing 与锁定骨架的 primary_space_id 及角色位置一致；跨空间同框使用 additional_views 与 visible_actor_ids；
-4. visual_note 与 prompt 仅写当前入画角色，离画发声与心理提及通过 speech 或 mentioned_only_actors 表达；
-5. 结果态变化与动作演进由同镜或前置帧 events 支撑（键名为 op）。
+2. segments 每项 {end_ms, motion}，首段从 0 开始，段尾严格递增，末段恰好等于锁定骨架对应镜头的 duration_ms；
+3. framing 为 {"space_id":<已登记空间ID>,"coverage":"full"|"partial"|"unknown","included_regions"?:[<区域ID>],"regions_complete"?:true,"additional_views"?:[{"space_id":<空间ID>,"coverage":"full"|"partial","included_regions"?:[<区域ID>],"regions_complete"?:true}],"visible_actor_ids"?:[<角色ID>]}；full 覆盖该空间全部区域，partial 列出可见区域并设 regions_complete:true，跨空间同框补充 additional_views 与 visible_actor_ids；
+4. events 为每帧必填数组（全章首帧或切换时间线首帧为 []；状态未变时填 []；每实体每帧最多一条），合法 op 精确结构如下：
+   - {"op":"enter","actor_id":<角色ID>,"to":{"space_id":<空间ID>,"region_id":<区域ID>},"basis":<依据>}
+   - {"op":"move","actor_id":<角色ID>,"to":{"space_id":<空间ID>,"region_id":<区域ID>},"basis":<依据>}
+   - {"op":"exit","actor_id":<角色ID>,"basis":<依据>}
+   - {"op":"move_vehicle","space_id":<载具空间ID>,"from"?:{"space_id":<非载具空间ID>,"region_id":<区域ID>},"to":{"space_id":<非载具空间ID>,"region_id":<区域ID>},"basis":<依据>}
+   - {"op":"set_prop","prop_id":<道具ID>,"to":{"state":"held","actor_id":<角色ID>}|{"state":"placed","location":{"space_id":<空间ID>,"region_id":<区域ID>}},"basis":<依据>}
+5. intent（可选）为 {"visible_actors"?:[<角色ID>],"active_props"?:[<道具ID>],"mentioned_only_actors"?:[<角色ID>],"result_states"?:[{"actor_id"|"prop_id",absent?,space_id?,region_id?,state?,holder_id?}]}；按需填写，visual_note 与 prompt 仅写当前入画角色，离画发声与心理提及通过 speech 或 mentioned_only_actors 表达；
+6. samples（可选）每项 {"segment_index":<从0编号整数>,"position":"early"|"mid"|"late","framing":{...},"visual_note":<字符串>,"events":[...]}，或用严格小于段长的正整数 "offset_ms" 代替 "position"；
+7. visual 为 {"prompt":<字符串>,"scene":<字符串>,"location":<字符串>,"main_subject":<字符串>,"time_of_day":"day"|"dusk"|"night","camera_movement"?:<字符串>,"clip_transition"?:<字符串>,"context_bridge"?:<字符串>}。
 只输出 {"shots_detail":[...]} JSON 对象。"""
+AUTHOR_DETAIL_PROMPT += "\n" + FRAME_GUIDANCE + "\n" + HANDOFF_GUIDANCE
 
 
 def _err(code: str, path: str, message: str, hint: str = "") -> dict[str, str]:

@@ -226,3 +226,72 @@ def test_r10_default_two_stage_false_preserves_single_stage_author(tmp_path):
     )
     assert res["status"] == "COMMITTED"
     assert single_calls == 1
+
+
+def test_r10_2_pass2_retry_forwards_previous_details_on_compile_error(tmp_path):
+    """When Pass 2 fails compilation on attempt 1, attempt 2 MUST receive previous_details."""
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    good_det = _details_from_ir(ir)
+    bad_det = deepcopy(good_det)
+    bad_det["shots_detail"][0]["frames"]["first"]["framing"] = {"space_id": "missing_space"}
+
+    seen_prev: list = []
+
+    def _det_cb(**kw):
+        seen_prev.append(kw.get("previous_details"))
+        return bad_det if len(seen_prev) == 1 else good_det
+
+    def _stub_commit(compiled_script, _repair=None, **_kw):
+        return (compiled_script, {"status": "COMMITTED", "script_revision": "rev-p2", "next_handoff_ready": True, "blocking": []})
+
+    res = prod_mod.run_v2_chapter_pipeline(
+        identity=ir["identity"],
+        novel_text="R10.2 Pass2 重试测试",
+        chapter_dir=tmp_path,
+        plan=plan,
+        two_stage_author=True,
+        author_skeleton_fn=lambda **_kw: skel,
+        author_details_fn=_det_cb,
+        commit_fn=_stub_commit,
+        max_total_calls=13,
+        author_retries=1,
+        verify_next_handoff=False,
+    )
+    assert res["status"] == "COMMITTED"
+    assert len(seen_prev) == 2
+    assert seen_prev[0] is None
+    assert seen_prev[1] == bad_det
+
+
+def test_r10_2_pass2_retries_on_merge_missing_shot_error(tmp_path):
+    """When Pass 2 drops a shot causing merge_skeleton_and_details() SpatialIrError, it retries and succeeds."""
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    good_det = _details_from_ir(ir)
+    missing_det = {"shots_detail": good_det["shots_detail"][:-1]}
+    det_calls = 0
+
+    def _det_cb(**_kw):
+        nonlocal det_calls
+        det_calls += 1
+        return missing_det if det_calls == 1 else good_det
+
+    def _stub_commit(compiled_script, _repair=None, **_kw):
+        return (compiled_script, {"status": "COMMITTED", "script_revision": "rev-m2", "next_handoff_ready": True, "blocking": []})
+
+    res = prod_mod.run_v2_chapter_pipeline(
+        identity=ir["identity"],
+        novel_text="R10.2 merge 重试测试",
+        chapter_dir=tmp_path,
+        plan=plan,
+        two_stage_author=True,
+        author_skeleton_fn=lambda **_kw: skel,
+        author_details_fn=_det_cb,
+        commit_fn=_stub_commit,
+        max_total_calls=13,
+        author_retries=1,
+        verify_next_handoff=False,
+    )
+    assert res["status"] == "COMMITTED"
+    assert det_calls == 2

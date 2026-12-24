@@ -1741,6 +1741,7 @@ def _run_v2_chapter_pipeline_inner(
             setattr(skel_exc, "call_budget_detail", budget.detail_snapshot())
             raise skel_exc
 
+    prev_details: dict | None = None
     for _attempt in range(max_authors):
         budget.consume("author")
         if use_two_stage and locked_skeleton is not None:
@@ -1751,13 +1752,24 @@ def _run_v2_chapter_pipeline_inner(
                 skeleton=deepcopy(locked_skeleton),
                 prior_handoff=prior_ctx["handoff"] if prior_ctx is not None else None,
                 retry_feedback=feedback,
+                previous_details=deepcopy(prev_details) if prev_details is not None else None,
             )
-            ir = merge_skeleton_and_details(
-                locked_skeleton,
-                det_out,
-                identity=identity,
-                plan_sha256=plan_bundle["plan_sha256"],
-            )
+            prev_details = det_out if isinstance(det_out, dict) else None
+            try:
+                ir = merge_skeleton_and_details(
+                    locked_skeleton,
+                    det_out,
+                    identity=identity,
+                    plan_sha256=plan_bundle["plan_sha256"],
+                )
+            except SpatialIrError as merge_exc:
+                last_error = merge_exc
+                feedback = f"{merge_exc.code} @ {merge_exc.path}: {merge_exc}"
+                print(
+                    f"[STEP01-V2] author detail attempt {_attempt + 1}/{max_authors} merge failed: {feedback}",
+                    flush=True,
+                )
+                continue
         else:
             author_kwargs: dict = {
                 "identity": deepcopy(identity),
