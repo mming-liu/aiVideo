@@ -485,6 +485,112 @@ def _protected_marks(shot, allowed):
             (protected := [mark for mark in frame.get("handoff_marks", []) if mark["id"] not in allowed])}
 
 
+def plan_dependency_batches(
+    groups: list[dict],
+    *,
+    max_ops: int = 32,
+    max_batches: int = 2,
+) -> tuple[list[list[dict]], list[dict]]:
+    """R9.3-A: pack causal entity groups into 1–2 dependency-safe batches (single writer per shot, <= max_ops).
+
+    Returns (batches, overflow_groups). Overflow groups are never silently dropped—callers
+    record them under `skipped_budget`.
+    """
+    cap_ops = max(1, min(32, int(max_ops)))
+    cap_batches = max(1, int(max_batches))
+    batches: list[list[dict]] = []
+    batch_shots: list[set[int]] = []
+    batch_ops: list[int] = []
+    overflow: list[dict] = []
+
+    for grp in groups:
+        g_shots = {int(s) for s in (grp.get("shot_ids") or []) if isinstance(s, int)}
+        if not g_shots and isinstance(grp.get("first_failing_shot_id"), int):
+            g_shots = {int(grp["first_failing_shot_id"])}
+        g_ops = max(1, len(grp.get("issues") or []))
+        placed = False
+        for idx in range(len(batches)):
+            # Single-writer rule: disjoint shot sets inside the same batch so events arrays never collide.
+            if (batch_shots[idx] & g_shots) or (batch_ops[idx] + g_ops > cap_ops):
+                continue
+            batches[idx].append(grp)
+            batch_shots[idx].update(g_shots)
+            batch_ops[idx] += g_ops
+            placed = True
+            break
+        if not placed:
+            if len(batches) < cap_batches and g_ops <= cap_ops:
+                batches.append([grp])
+                batch_shots.append(set(g_shots))
+                batch_ops.append(g_ops)
+            else:
+                overflow.append(grp)
+    return batches, overflow
+
+
+def classify_audit_repair_accounting(outcomes: list[dict]) -> dict[str, int]:
+    """R9.3-A: explicit 10-bucket repair accounting. Only `verified_resolved` counts as truly resolved."""
+    buckets = {
+        "routed": 0,
+        "authorized": 0,
+        "batched": 0,
+        "attempted": 0,
+        "accepted": 0,
+        "verified_resolved": 0,
+        "needs_rediagnosis": 0,
+        "needs_author_repair": 0,
+        "needs_plan_repair": 0,
+        "skipped_budget": 0,
+    }
+    for row in outcomes or []:
+        if not isinstance(row, dict):
+            continue
+        status = str(row.get("status") or "")
+        buckets["routed"] += 1
+        if row.get("authorized", status not in ("needs_plan_repair", "needs_author_repair", "skipped_budget")):
+            buckets["authorized"] += 1
+        if row.get("batched", False):
+            buckets["batched"] += 1
+        if status in ("accepted", "rolled_back", "verified_resolved", "needs_rediagnosis"):
+            if row.get("attempted", status in ("accepted", "rolled_back", "verified_resolved")):
+                buckets["attempted"] += 1
+        if status in ("accepted", "verified_resolved"):
+            buckets["accepted"] += 1
+        if status == "verified_resolved" or row.get("verified_resolved") is True:
+            buckets["verified_resolved"] += 1
+        elif status == "needs_rediagnosis":
+            buckets["needs_rediagnosis"] += 1
+        elif status == "needs_author_repair":
+            buckets["needs_author_repair"] += 1
+        elif status == "needs_plan_repair":
+            buckets["needs_plan_repair"] += 1
+        elif status == "skipped_budget":
+            buckets["skipped_budget"] += 1
+    return buckets
+
+
+def _compact_context_shot(shot: dict) -> dict:
+    """Compact adjacent context shot for large multi-entity batches (avoids 166k-char packets)."""
+    frames = shot.get("frames") if isinstance(shot.get("frames"), dict) else {}
+    return {
+        "duration_ms": shot.get("duration_ms"),
+        "timeline": shot.get("timeline"),
+        "visual": {
+            k: shot["visual"].get(k)
+            for k in ("scene", "location", "main_subject", "time_of_day")
+            if isinstance(shot.get("visual"), dict) and k in shot["visual"]
+        },
+        "frames": {
+            fk: {
+                "framing": frames[fk].get("framing"),
+                "events": frames[fk].get("events"),
+            }
+            for fk in ("first", "last")
+            if isinstance(frames.get(fk), dict)
+        },
+    }
+
+
 def _apply(source, response, allowed, insert, event_scopes, *, handoffs=None, known_handoffs=None):
     if not isinstance(response, dict) or response.keys() != {"operations"}:
         raise ValueError("Expected only operations")
@@ -736,9 +842,15 @@ class DirectorRepair:
                   "handoff_staging_conflicts": {f"shots[{i}]": list(items.values())
                                                 for i, items in conflicts.items()},
                   "target_shots": {f"shots[{i}]": original["shots"][i] for i in shots},
-                  "unchanged_context": {f"shots[{j}]": original["shots"][j]
-                                        for i in shots for j in (i - 1, i + 1)
-                                        if 0 <= j < len(original["shots"]) and j not in shots},
+                  "unchanged_context": {
+                      f"shots[{j}]": (
+                          _compact_context_shot(original["shots"][j])
+                          if len(shots) > 4
+                          else original["shots"][j]
+                      )
+                      for i in shots for j in (i - 1, i + 1)
+                      if 0 <= j < len(original["shots"]) and j not in shots
+                  },
                   "read_only_frame_evidence": {
                       str(i + 1): _compact_frame_evidence(candidate["shots"][i], scoped_tokens)
                       for i in shots},
@@ -798,11 +910,230 @@ class DirectorRepair:
             self._record("rejected_patch", rejection)
             return None
 
+    def repair_audit_batches(
+        self, candidate, blocking, *, round_no, require_source_revision: bool = False,
+        pre_audit: bool = False, max_batches: int = 2, max_ops: int = 32,
+    ):
+        """R9.3-A: dependency-aware 1–2 batch multi-entity repair with strict 10-bucket accounting.
+
+        - Routes non-repairable planning/roster issues to `needs_plan_repair` / `needs_author_repair`.
+        - Packs disjoint entity groups into <= max_batches batches with single-writer shot isolation
+          and <= 32 operations per batch.
+        - After batch 1 is accepted, batch 2 refreshes remaining issues & authorizations against the
+          new candidate before calling `repair_audit_candidate`.
+        - Never counts `accepted` or raw blocking-count drop alone as `verified_resolved`.
+        """
+        from step01_script_gen.rule_registry import classify_issue_responsibility
+
+        original = self.source_for(candidate)
+        raw_groups = group_blocking_by_entity_timeline(original, blocking or [])
+        if not raw_groups:
+            empty_acct = classify_audit_repair_accounting([])
+            self.last_repair_accounting = empty_acct
+            return None, [], empty_acct
+
+        routable_groups: list[dict] = []
+        outcomes: list[dict] = []
+        for grp in raw_groups:
+            issues = grp["issues"]
+            layers = {
+                str(classify_issue_responsibility(it, check_repairable_flag=True).get("responsibility_layer") or "")
+                for it in issues
+                if isinstance(it, dict)
+            }
+            if layers == {"plan_budget"}:
+                outcomes.append({
+                    "timeline": grp["timeline"],
+                    "entity_id": grp["entity_id"],
+                    "first_failing_shot_id": grp["first_failing_shot_id"],
+                    "status": "needs_plan_repair",
+                    "authorized": False,
+                    "batched": False,
+                    "attempted": False,
+                })
+                continue
+            if layers == {"entity_roster"}:
+                outcomes.append({
+                    "timeline": grp["timeline"],
+                    "entity_id": grp["entity_id"],
+                    "first_failing_shot_id": grp["first_failing_shot_id"],
+                    "status": "needs_author_repair",
+                    "authorized": False,
+                    "batched": False,
+                    "attempted": False,
+                })
+                continue
+            routable_groups.append(dict(grp))
+
+        batches, overflow = plan_dependency_batches(
+            routable_groups, max_ops=max_ops, max_batches=max_batches,
+        )
+        for grp in overflow:
+            outcomes.append({
+                "timeline": grp["timeline"],
+                "entity_id": grp["entity_id"],
+                "first_failing_shot_id": grp["first_failing_shot_id"],
+                "status": "skipped_budget",
+                "authorized": True,
+                "batched": False,
+                "attempted": False,
+                "reason": "batch_capacity_exceeded",
+            })
+
+        current = candidate
+        baseline_proj = candidate
+        baseline_rev, _ = _projection_revision(baseline_proj)
+        any_accepted = False
+
+        def _refresh_batch_issues(issues: list[dict], cur_cand: dict) -> tuple[list[dict], list[str]]:
+            cur_rev, _ = _projection_revision(cur_cand)
+            if not cur_rev or cur_rev == baseline_rev:
+                return issues, []
+            cur_shots = cur_cand.get("shots") if isinstance(cur_cand.get("shots"), list) else []
+            old_shots = baseline_proj.get("shots") if isinstance(baseline_proj.get("shots"), list) else []
+            refreshed: list[dict] = []
+            dropped: list[str] = []
+            for item in issues:
+                if not isinstance(item, dict):
+                    continue
+                targets = item.get("repair_targets") or []
+                if not targets:
+                    sid = _shot_id(item.get("shot_id"))
+                    fp = item.get("field_path")
+                    if fp and 0 < sid <= min(len(old_shots), len(cur_shots)):
+                        targets = [{"shot_id": sid, "field_path": fp}]
+                if not targets:
+                    dropped.append(f"{item.get('code')}@shot{item.get('shot_id')}:no_targets")
+                    continue
+                unchanged = True
+                for t in targets:
+                    if not isinstance(t, dict):
+                        unchanged = False
+                        break
+                    sid = _shot_id(t.get("shot_id"))
+                    key = _parts(t.get("field_path"))
+                    if not key or not (0 < sid <= min(len(old_shots), len(cur_shots))):
+                        unchanged = False
+                        break
+                    try:
+                        if _get(old_shots[sid - 1], key) != _get(cur_shots[sid - 1], key):
+                            unchanged = False
+                            break
+                    except (KeyError, TypeError, IndexError):
+                        unchanged = False
+                        break
+                if unchanged:
+                    updated_item = dict(item)
+                    if updated_item.get("source_revision") == baseline_rev:
+                        updated_item["source_revision"] = cur_rev
+                    refreshed.append(updated_item)
+                else:
+                    dropped.append(f"{item.get('code')}@shot{item.get('shot_id')}:state_changed")
+            return refreshed, dropped
+
+        for b_idx, batch in enumerate(batches):
+            if pre_audit and self.pre_audit_calls >= self.pre_audit_repair_limit:
+                for grp in batch:
+                    outcomes.append({
+                        "timeline": grp["timeline"],
+                        "entity_id": grp["entity_id"],
+                        "first_failing_shot_id": grp["first_failing_shot_id"],
+                        "status": "skipped_budget",
+                        "authorized": True,
+                        "batched": True,
+                        "attempted": False,
+                        "batch_index": b_idx,
+                    })
+                continue
+            if not pre_audit and self.audit_calls >= self.audit_limit:
+                for grp in batch:
+                    outcomes.append({
+                        "timeline": grp["timeline"],
+                        "entity_id": grp["entity_id"],
+                        "first_failing_shot_id": grp["first_failing_shot_id"],
+                        "status": "skipped_budget",
+                        "authorized": True,
+                        "batched": True,
+                        "attempted": False,
+                        "batch_index": b_idx,
+                    })
+                continue
+
+            batch_issues: list[dict] = []
+            active_groups: list[dict] = []
+            for grp in batch:
+                g_issues = grp["issues"]
+                if any_accepted:
+                    g_issues, dropped = _refresh_batch_issues(g_issues, current)
+                    if not g_issues:
+                        outcomes.append({
+                            "timeline": grp["timeline"],
+                            "entity_id": grp["entity_id"],
+                            "first_failing_shot_id": grp["first_failing_shot_id"],
+                            "status": "needs_rediagnosis",
+                            "authorized": True,
+                            "batched": True,
+                            "attempted": False,
+                            "batch_index": b_idx,
+                            "reason": "; ".join(dropped) or "state_changed_after_prior_batch",
+                        })
+                        continue
+                active_groups.append(grp)
+                batch_issues.extend(g_issues)
+
+            if not batch_issues:
+                continue
+
+            updated_cand = self.repair_audit_candidate(
+                current, batch_issues, round_no=round_no,
+                require_source_revision=require_source_revision,
+                pre_audit=pre_audit,
+            )
+            if updated_cand is not None:
+                current = updated_cand
+                any_accepted = True
+                for grp in active_groups:
+                    outcomes.append({
+                        "timeline": grp["timeline"],
+                        "entity_id": grp["entity_id"],
+                        "first_failing_shot_id": grp["first_failing_shot_id"],
+                        "status": "accepted",
+                        "authorized": True,
+                        "batched": True,
+                        "attempted": True,
+                        "verified_resolved": False,
+                        "batch_index": b_idx,
+                    })
+            else:
+                for grp in active_groups:
+                    outcomes.append({
+                        "timeline": grp["timeline"],
+                        "entity_id": grp["entity_id"],
+                        "first_failing_shot_id": grp["first_failing_shot_id"],
+                        "status": "rolled_back",
+                        "authorized": True,
+                        "batched": True,
+                        "attempted": True,
+                        "batch_index": b_idx,
+                        "reason": self.last_rejection,
+                    })
+
+        accounting = classify_audit_repair_accounting(outcomes)
+        self.last_repair_accounting = accounting
+        return (current if any_accepted else None), outcomes, accounting
+
     def repair_audit_groups(
         self, candidate, blocking, *, round_no, require_source_revision: bool = False,
-        pre_audit: bool = False,
+        pre_audit: bool = False, batch_mode: bool = False,
     ):
         """R8-08/R9-B3-2: repair blocking issues grouped by (timeline, entity_id) with independent accept/rollback per group."""
+        if batch_mode:
+            res_cand, outcomes, _acct = self.repair_audit_batches(
+                candidate, blocking, round_no=round_no,
+                require_source_revision=require_source_revision,
+                pre_audit=pre_audit,
+            )
+            return res_cand, outcomes
         original = self.source_for(candidate)
         raw_groups = group_blocking_by_entity_timeline(original, blocking or [])
         if not raw_groups:
