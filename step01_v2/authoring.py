@@ -28,7 +28,7 @@ actors 每项 {id,name}，须将冻结计划 voice_index 中所有 delivery="spo
 shots 每项 {duration_ms,frames,segments,beat_refs,visual,timeline?,speech?,mouth_blocks?}；镜头上不写 events。
 segments 每项 {end_ms,motion}，首段从 0 开始，段尾严格递增，末段恰好等于 duration_ms；motion 只写该段画面动作，不另写时标。
 frames 是对象，必须有 first 和 last 两个独立端点，不是数组。每个端点 {framing,visual_note,events,intent?}，自动取 0 和 duration_ms。
-intent 可选，为 {visible_actors?:[角色ID],active_props?:[道具ID],mentioned_only_actors?:[角色ID],result_states?:[{actor_id|prop_id,absent?,space_id?,region_id?,state?,holder_id?}]}：建议每个关键帧（first/last/samples）均显式填写 intent，编译器会核验 visible_actors 确实在场且画内可见、active_props 已定位、result_states 与本帧事件后账本状态一致；仅被口头提及的角色写进 mentioned_only_actors。画面/镜头视觉描述（visual_note/prompt）仅写当前入画角色，离画说话人/旁白/提及人物通过 speech 或 mentioned_only_actors 表达；结果态与因果变化须在同镜或前置帧有可见动作与 events 支撑。
+intent 可选，为 {visible_actors?:[角色ID],active_props?:[道具ID],mentioned_only_actors?:[角色ID],result_states?:[{actor_id|prop_id,absent?,space_id?,region_id?,state?,holder_id?}]}：建议每个关键帧（first/last/samples）均显式填写 intent，编译器会核验 visible_actors 确实在场且画内可见、active_props 已定位、result_states 与本帧事件后账本状态一致；仅被口头提及的角色写进 mentioned_only_actors。其中 visible_actors 仅填写本帧 framing 覆盖区域内已在场且可见的角色 ID；active_props 仅填写已通过初始状态或前置 events 完成定位（placed/held）的道具 ID（新出场道具先以 events 定位再写入 active_props）。画面/镜头视觉描述（visual_note/prompt）仅写当前入画角色，离画说话人/旁白/提及人物通过 speech 或 mentioned_only_actors 表达；结果态与因果变化须在同镜或前置帧有可见动作与 events 支撑。
 即使固定机位也须同时给出 first 与 last，描述各自观察到的时点，不得只写一帧。frames.samples 可选，为中间帧数组。
 samples 每项 {segment_index,position,framing,visual_note,events}。segment_index 从 0 编号；position 使用 early/mid/late，
 即该段内部约 25%/50%/75%，缺省为 mid。只采样该段实际可见内容。例：第二段居中写 {"segment_index":1,"position":"mid"}。
@@ -683,6 +683,82 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                     "before_sha256": before_sha,
                 }
                 continue
+            if (request_patch is not None
+                    and source.get("schema") == DIRECTOR_SCHEMA
+                    and exc.code == "INVALID_FUNCTIONAL_SCALE"):
+                m_so = re.fullmatch(r"scene_objects\[(\d+)\]", exc.path or "")
+                scene_objs = current.get("scene_objects")
+                if m_so is not None and isinstance(scene_objs, list):
+                    so_idx = int(m_so.group(1))
+                    if 0 <= so_idx < len(scene_objs) and isinstance(scene_objs[so_idx], dict):
+                        orig_so = scene_objs[so_idx]
+                        so_packet = {
+                            "repair_kind": "scene_object_scale_repair",
+                            "error": exc.as_dict(),
+                            "scene_object_index": so_idx,
+                            "scene_object": deepcopy(orig_so),
+                            "allowed_fields": ["length_m", "width_m"],
+                        }
+                        so_req_sha = plan_digest(so_packet)
+                        if so_req_sha in seen_requests:
+                            _emit_progress(
+                                compiled=False,
+                                resumable=False,
+                                stalled_reason="duplicate_request",
+                                residual_issue=issue_id,
+                            )
+                            raise
+                        seen_requests.add(so_req_sha)
+                        session.compile_patch_calls += 1
+                        before_sha = cur_sha
+                        edit = request_patch(deepcopy(so_packet))
+                        if edit == {"abstain": True}:
+                            raise exc
+                        if (
+                            not isinstance(edit, dict)
+                            or set(edit.keys()) != {"scene_object_index", "scene_object"}
+                            or type(edit.get("scene_object_index")) is not int
+                            or edit["scene_object_index"] != so_idx
+                            or not isinstance(edit.get("scene_object"), dict)
+                        ):
+                            raise SpatialIrError(
+                                "LOCAL_REPAIR_REJECTED",
+                                exc.path,
+                                "scene_object_scale_repair must return {'scene_object_index': <idx>, 'scene_object': <object>} or {'abstain': true}",
+                            ) from exc
+                        cand_so = edit["scene_object"]
+                        if set(cand_so.keys()) != set(orig_so.keys()):
+                            raise SpatialIrError(
+                                "LOCAL_REPAIR_REJECTED",
+                                exc.path,
+                                "scene_object_scale_repair cannot add or remove keys",
+                            ) from exc
+                        for k in orig_so:
+                            if k not in ("length_m", "width_m") and cand_so.get(k) != orig_so.get(k):
+                                raise SpatialIrError(
+                                    "LOCAL_REPAIR_REJECTED",
+                                    exc.path,
+                                    f"scene_object_scale_repair cannot modify non-dimension field '{k}'",
+                                ) from exc
+                        for dk in ("length_m", "width_m"):
+                            if dk in cand_so:
+                                val = cand_so[dk]
+                                if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
+                                    raise SpatialIrError(
+                                        "LOCAL_REPAIR_REJECTED",
+                                        exc.path,
+                                        f"scene_object_scale_repair requires positive number for '{dk}'",
+                                    ) from exc
+                        scene_objs[so_idx] = deepcopy(cand_so)
+                        seen_issues.add(issue_id)
+                        pending_issue = issue_id
+                        pending_patch_meta = {
+                            "repair_kind": "scene_object_scale_repair",
+                            "path": exc.path,
+                            "entity_id": str(orig_so.get("id") or ""),
+                            "before_sha256": before_sha,
+                        }
+                        continue
             if (request_patch is not None
                     and source.get("schema") == DIRECTOR_SCHEMA
                     and exc.code in _SHOT_COMPILE_REPAIR_CODES):

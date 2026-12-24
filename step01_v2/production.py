@@ -740,7 +740,15 @@ class OpenCodeTextAdapter:
         return ir
 
     def request_compile_patch(self, packet: dict) -> dict:
-        if packet.get("repair_kind") == "single_shot_compile_repair":
+        if packet.get("repair_kind") == "scene_object_scale_repair":
+            sys_prompt = (
+                "你只修复一个 scene_objects 条目的物理尺寸。只输出一个 JSON 对象，不用围栏。"
+                "根据 error 中的最小尺寸要求，仅调整 scene_object 的 length_m 和/或 width_m（正数），"
+                "原样保留其余所有字段与键。返回格式："
+                "{\"scene_object_index\": <整数>, \"scene_object\": <完整对象>}，"
+                "无法修复则返回 {\"abstain\": true}。"
+            )
+        elif packet.get("repair_kind") == "single_shot_compile_repair":
             sys_prompt = SHOT_COMPILE_REPAIR_PROMPT
         elif "diagnostics" in packet:
             sys_prompt = BATCH_REPAIR_PROMPT
