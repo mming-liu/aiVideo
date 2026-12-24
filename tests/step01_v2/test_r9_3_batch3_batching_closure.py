@@ -212,7 +212,8 @@ def test_r9_3_b2_stale_revision_audit_rejected_in_batch_mode():
     )
     assert updated is None
     assert calls == []
-    assert outcomes[0]["status"] == "rolled_back"
+    assert outcomes[0]["status"] == "needs_author_repair"
+    assert outcomes[0]["authorized"] is False
     assert acct["accepted"] == 0
     assert acct["verified_resolved"] == 0
 

@@ -333,6 +333,15 @@ def _compact_frame_evidence(projected_shot, scoped_tokens):
     return out
 
 
+def _is_timeline_boundary_shot(shots: list, idx: int) -> bool:
+    """Return True when shots[idx].frames.first is a frozen timeline boundary (compiler.py:741)."""
+    if not isinstance(shots, list) or idx <= 0 or idx >= len(shots):
+        return True
+    cur = shots[idx] if isinstance(shots[idx], dict) else {}
+    prev = shots[idx - 1] if isinstance(shots[idx - 1], dict) else {}
+    return str(cur.get("timeline") or "present") != str(prev.get("timeline") or "present")
+
+
 def _allowed(source, projected, blockers, frozen_projection, *, require_source_revision: bool = False):
     """Map named, existing derived leaves to a limited set of authoritative fields."""
     allowed = set()
@@ -435,6 +444,11 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                     sample_path = (*prefix, "frames", "samples")
                     insert.add(sample_path)
                     for path in [sample_path, *(p for p in touches if p[-1] == "events")]:
+                        if (
+                            path[-2:] == ("first", "events")
+                            and _is_timeline_boundary_shot(source.get("shots") or [], shot_id - 1)
+                        ):
+                            continue
                         event_scopes.grant(path, ("prop", goal["prop_id"]))
                         for role in ("giver_id", "receiver_id"):
                             event_scopes.grant(path, ("actor", goal[role]), ops={"move"})
@@ -465,6 +479,13 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                         event_scopes.grant(sample_path, entity)
             elif root == "keyframes" and len(key) >= 2 and isinstance(key[1], int) and f"kf{key[1]}" in frames:
                 touches.add((*prefix, "frames", *frames[f"kf{key[1]}"], "visual_note"))
+            if touches:
+                # R9.4-1: never authorize frames.first.events on a timeline boundary first frame.
+                if _is_timeline_boundary_shot(source.get("shots") or [], shot_id - 1):
+                    touches = {
+                        p for p in touches
+                        if not (len(p) >= 5 and p[:2] == ("shots", shot_id - 1) and p[-2:] == ("first", "events"))
+                    }
             if touches:
                 mapped_issue = True
                 allowed.update(touches)
@@ -967,6 +988,20 @@ class DirectorRepair:
                     "authorized": False,
                     "batched": False,
                     "attempted": False,
+                })
+                continue
+            if not self.has_authorized_targets(
+                candidate, issues, require_source_revision=require_source_revision,
+            ):
+                outcomes.append({
+                    "timeline": grp["timeline"],
+                    "entity_id": grp["entity_id"],
+                    "first_failing_shot_id": grp["first_failing_shot_id"],
+                    "status": "needs_author_repair",
+                    "authorized": False,
+                    "batched": False,
+                    "attempted": False,
+                    "reason": "no_authorized_targets",
                 })
                 continue
             routable_groups.append(dict(grp))

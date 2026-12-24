@@ -1052,6 +1052,45 @@ def _finalize_terminal_blocked_commit(
     return script, summary
 
 
+def _hydrate_missing_audit_repair_targets(audit: dict | None, shots_by_id: dict) -> int:
+    """R9.4-2: deterministically hydrate empty repair_targets for structured prop/layout audit issues.
+
+    Zero regex, zero guessing: only hydrates when `shot_id` exists in `shots_by_id` and
+    `entity_id` is non-empty. Never overwrites existing `repair_targets`.
+    """
+    if not isinstance(audit, dict) or not isinstance(audit.get("issues"), list):
+        return 0
+    _PROP_CODES = {"PROP_CONTINUITY", "model_audit_PROP_CONTINUITY"}
+    _LAYOUT_CODES = {"SUBJECT_MISSING_FROM_LAYOUT", "model_audit_SUBJECT_MISSING_FROM_LAYOUT"}
+    hydrated = 0
+    for issue in audit["issues"]:
+        if not isinstance(issue, dict):
+            continue
+        if issue.get("repair_targets"):
+            continue
+        code = str(issue.get("code") or "")
+        if code not in _PROP_CODES and code not in _LAYOUT_CODES:
+            continue
+        raw_sid = str(issue.get("shot_id") or "").strip()
+        if not raw_sid:
+            continue
+        sid_key = raw_sid if raw_sid in shots_by_id else (
+            f"shot_{raw_sid}" if f"shot_{raw_sid}" in shots_by_id else ""
+        )
+        if not sid_key:
+            continue
+        ent_id = str(issue.get("entity_id") or "").strip()
+        if not ent_id:
+            continue
+        raw_fid = str(issue.get("frame_id") or "ff").strip().lower()
+        fid = raw_fid if raw_fid in ("ff", "lf") else "ff"
+        field_prefix = "frame_prop_states" if code in _PROP_CODES else "frame_layouts"
+        issue["repair_targets"] = [{"shot_id": raw_sid, "field_path": f"{field_prefix}.{fid}"}]
+        issue["repairable"] = True
+        hydrated += 1
+    return hydrated
+
+
 def _commit_step01_outputs(script: dict, novel_text: str, *,
                            plan: "dict | None" = None,
                            hook_ctx: "dict | None" = None,
@@ -2050,6 +2089,11 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         if _sid_aliases:
             _mrt._logger.warn("[COMMIT] 审计镜头号记法已归一（%d 处，指向不变）：%s"
                          % (len(_sid_aliases), _sid_aliases[:8]))
+        _hydrated_cnt = _hydrate_missing_audit_repair_targets(audit, _shots_by_id_rt)
+        if _hydrated_cnt > 0:
+            _mrt._logger.info(
+                "[COMMIT] 已按结构化字段确定性补全 %d 条审计 repair_targets" % _hydrated_cnt
+            )
         _rt_problems = _mfa._audit_repair_target_problems(audit, _shots_by_id_rt)
         if _rt_problems:
             # v6.142（09-26 用户决定，P1-3）：**降级为告警，不再就地 BLOCK**。
