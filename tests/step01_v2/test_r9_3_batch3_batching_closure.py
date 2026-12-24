@@ -21,17 +21,16 @@ from tests.step01_v2._factories import fresh_director2
 # R9.3-A: Dependency-aware batching & 10-bucket accounting
 # ---------------------------------------------------------------------------
 
-def test_r9_3_a_plan_dependency_batches_disjoint_overlap_and_cap():
-    g1 = {"timeline": "present", "entity_id": "ent_a", "shot_ids": [1, 2], "issues": [{"code": "X"}]}
-    g2 = {"timeline": "present", "entity_id": "ent_b", "shot_ids": [3, 4], "issues": [{"code": "Y"}]}
-    g3 = {"timeline": "present", "entity_id": "ent_c", "shot_ids": [2, 5], "issues": [{"code": "Z"}]}
+def test_r9_3_a_plan_dependency_batches_shared_shot_entities_and_caps():
+    # Three distinct entities sharing shot 11 pack into ONE batch (single writer + EventScopes isolation).
+    g1 = {"timeline": "present", "entity_id": "hairpin", "shot_ids": [10, 11], "issues": [{"code": "X"}]}
+    g2 = {"timeline": "present", "entity_id": "assassin", "shot_ids": [11, 12], "issues": [{"code": "Y"}]}
+    g3 = {"timeline": "present", "entity_id": "fishing_rod", "shot_ids": [7, 11, 13], "issues": [{"code": "Z"}]}
 
     batches, overflow = plan_dependency_batches([g1, g2, g3], max_ops=32, max_batches=2)
     assert overflow == []
-    assert len(batches) == 2
-    # g1 and g2 are disjoint so they pack into batch 0; g3 shares shot 2 with g1 so it goes to batch 1.
-    assert [g["entity_id"] for g in batches[0]] == ["ent_a", "ent_b"]
-    assert [g["entity_id"] for g in batches[1]] == ["ent_c"]
+    assert len(batches) == 1
+    assert [g["entity_id"] for g in batches[0]] == ["hairpin", "assassin", "fishing_rod"]
 
     # Exceeding max_ops=32 pushes remainder into overflow (never silently dropped).
     big = [
@@ -41,6 +40,24 @@ def test_r9_3_a_plan_dependency_batches_disjoint_overlap_and_cap():
     b2, ov2 = plan_dependency_batches(big, max_ops=32, max_batches=2)
     assert len(b2) == 2
     assert [g["entity_id"] for g in ov2] == ["e2"]
+
+    # Exceeding max_shots_per_batch=12 splits into a second batch cleanly.
+    wide_a = {"timeline": "present", "entity_id": "wa", "shot_ids": list(range(1, 9)), "issues": [{"code": "A"}]}
+    wide_b = {"timeline": "present", "entity_id": "wb", "shot_ids": list(range(9, 17)), "issues": [{"code": "B"}]}
+    bw, ovw = plan_dependency_batches([wide_a, wide_b], max_ops=32, max_batches=2, max_shots_per_batch=12)
+    assert ovw == []
+    assert len(bw) == 2
+
+
+def test_r9_3_a_commit_entrypoints_enable_batch_mode_and_log_accounting():
+    """Both V2-R1 pre-audit and post-audit production call sites in commit.py must enable batch_mode=True."""
+    from pathlib import Path
+    from step01_script_gen.orchestrator import commit as commit_mod
+
+    src = Path(commit_mod.__file__).read_text(encoding="utf-8")
+    assert src.count('["batch_mode"] = True') >= 2
+    assert "pre_audit_repair_accounting" in src
+    assert '["accounting"] = dict(_dir_acct)' in src
 
 
 def test_r9_3_a_accounting_only_counts_verified_resolved():

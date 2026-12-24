@@ -1612,11 +1612,17 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     _pre_kwargs["require_source_revision"] = True
                 if hasattr(director_repair, "pre_audit_calls"):
                     _pre_kwargs["pre_audit"] = True
+                if hasattr(director_repair, "repair_audit_batches"):
+                    _pre_kwargs["batch_mode"] = True
                 if hasattr(director_repair, "repair_audit_groups"):
                     _pre_repaired, _pre_group_outcomes = director_repair.repair_audit_groups(
                         script, _stamped_q_blocking, **_pre_kwargs,
                     )
                     summary["pre_audit_group_outcomes"] = _pre_group_outcomes
+                    _pre_acct = getattr(director_repair, "last_repair_accounting", None)
+                    if isinstance(_pre_acct, dict):
+                        summary["pre_audit_repair_accounting"] = dict(_pre_acct)
+                        _mrt._logger.info(f"[V2-R1] 预修补批记账: {_pre_acct}")
                 else:
                     _pre_repaired = director_repair.repair_audit_candidate(
                         script, _stamped_q_blocking, **_pre_kwargs,
@@ -2145,13 +2151,20 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                 _dir_kwargs = {"round_no": _attempt + 1}
                 if hasattr(director_repair, "source_for"):
                     _dir_kwargs["require_source_revision"] = True
+                if hasattr(director_repair, "repair_audit_batches"):
+                    _dir_kwargs["batch_mode"] = True
                 if hasattr(director_repair, "repair_audit_groups"):
                     repaired, _dir_group_outcomes = director_repair.repair_audit_groups(
                         script, _director_blocking, **_dir_kwargs)
-                    summary.setdefault("director_group_outcomes", []).append({
+                    _dir_entry = {
                         "round": _attempt + 1,
                         "outcomes": _dir_group_outcomes,
-                    })
+                    }
+                    _dir_acct = getattr(director_repair, "last_repair_accounting", None)
+                    if isinstance(_dir_acct, dict):
+                        _dir_entry["accounting"] = dict(_dir_acct)
+                        _mrt._logger.info(f"[DIRECTOR-REPAIR] 第 {_attempt + 1} 轮批记账: {_dir_acct}")
+                    summary.setdefault("director_group_outcomes", []).append(_dir_entry)
                 else:
                     repaired = director_repair.repair_audit_candidate(
                         script, _director_blocking, **_dir_kwargs)

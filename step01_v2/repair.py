@@ -490,14 +490,18 @@ def plan_dependency_batches(
     *,
     max_ops: int = 32,
     max_batches: int = 2,
+    max_shots_per_batch: int = 12,
 ) -> tuple[list[list[dict]], list[dict]]:
-    """R9.3-A: pack causal entity groups into 1–2 dependency-safe batches (single writer per shot, <= max_ops).
+    """R9.3-A: pack causal entity groups into 1–2 dependency-safe batches (<= max_ops, <= max_shots_per_batch).
 
-    Returns (batches, overflow_groups). Overflow groups are never silently dropped—callers
-    record them under `skipped_budget`.
+    Distinct entities may share shot_ids inside the same batch because a single LLM response acts
+    as the sole writer and `_apply()` enforces per-entity `EventScopes`. Returns
+    (batches, overflow_groups); overflow groups are never silently dropped—callers record them
+    under `skipped_budget`.
     """
     cap_ops = max(1, min(32, int(max_ops)))
     cap_batches = max(1, int(max_batches))
+    cap_shots = max(1, int(max_shots_per_batch))
     batches: list[list[dict]] = []
     batch_shots: list[set[int]] = []
     batch_ops: list[int] = []
@@ -510,8 +514,10 @@ def plan_dependency_batches(
         g_ops = max(1, len(grp.get("issues") or []))
         placed = False
         for idx in range(len(batches)):
-            # Single-writer rule: disjoint shot sets inside the same batch so events arrays never collide.
-            if (batch_shots[idx] & g_shots) or (batch_ops[idx] + g_ops > cap_ops):
+            if (
+                batch_ops[idx] + g_ops > cap_ops
+                or len(batch_shots[idx] | g_shots) > cap_shots
+            ):
                 continue
             batches[idx].append(grp)
             batch_shots[idx].update(g_shots)
@@ -519,7 +525,7 @@ def plan_dependency_batches(
             placed = True
             break
         if not placed:
-            if len(batches) < cap_batches and g_ops <= cap_ops:
+            if len(batches) < cap_batches and g_ops <= cap_ops and len(g_shots) <= cap_shots:
                 batches.append([grp])
                 batch_shots.append(set(g_shots))
                 batch_ops.append(g_ops)
