@@ -1125,3 +1125,38 @@ def test_r10_10_o3_flashbacks_non_list_and_boundary_delivery_speaker_name():
         and e.get("path") == "shots[0].speech[0].speaker_visibility"
         for e in issues_narr
     ), issues_narr
+
+
+def test_r10_10_q_author_adapter_default_timeout_is_600_and_respects_override():
+    from types import SimpleNamespace
+
+    from step01_v2.production import OpenCodeTextAdapter
+
+    captured: list = []
+
+    class _FakeService:
+        def generate(self, req):
+            captured.append(req)
+            return SimpleNamespace(success=True, text='{"ok": true}')
+
+    svc = _FakeService()
+    default_adapter = OpenCodeTextAdapter(service=svc)
+    assert default_adapter.timeout_sec == 600
+    assert default_adapter._call_json(
+        system_prompt="sys", user_prompt="usr", phase="step01_v2_author_detail"
+    ) == {"ok": True}
+    assert captured[-1].timeout_sec == 600
+
+    none_adapter = OpenCodeTextAdapter(timeout_sec=None, service=svc)
+    assert none_adapter.timeout_sec == 600
+    assert none_adapter._call_json(
+        system_prompt="sys", user_prompt="usr", phase="step01_v2_author_detail"
+    ) == {"ok": True}
+    assert captured[-1].timeout_sec == 600
+
+    custom_adapter = OpenCodeTextAdapter(timeout_sec=120, service=svc)
+    assert custom_adapter.timeout_sec == 120
+    assert custom_adapter._call_json(
+        system_prompt="sys", user_prompt="usr", phase="step01_v2_author_detail"
+    ) == {"ok": True}
+    assert captured[-1].timeout_sec == 120

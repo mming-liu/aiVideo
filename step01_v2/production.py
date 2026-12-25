@@ -735,6 +735,9 @@ def build_author_user_prompt(
     )
 
 
+_DEFAULT_AUTHOR_TIMEOUT_SEC = 600
+
+
 class OpenCodeTextAdapter:
     """Text-only LLM adapter backed by the existing `_text_gen` OpenCode Go channel."""
 
@@ -743,12 +746,12 @@ class OpenCodeTextAdapter:
         *,
         model: str | None = None,
         temperature: float = 0.2,
-        timeout_sec: int | None = None,
+        timeout_sec: int | None = _DEFAULT_AUTHOR_TIMEOUT_SEC,
         service=None,
     ):
         self.model = model
         self.temperature = temperature
-        self.timeout_sec = timeout_sec
+        self.timeout_sec = _DEFAULT_AUTHOR_TIMEOUT_SEC if timeout_sec is None else timeout_sec
         self._service = service
 
     def _get_service(self):
