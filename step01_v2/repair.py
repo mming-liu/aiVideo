@@ -508,6 +508,8 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                 touches.add((*prefix, "frames", "first" if root == "ff_desc" else "last", "visual_note"))
             elif root == "prompt":
                 touches.add((*prefix, "visual", "prompt"))
+            elif root == "time_of_day":
+                touches.add((*prefix, "visual", "time_of_day"))
             elif root in {"motion_desc", "motion_segments"}:
                 indexes = [key[1]] if len(key) > 1 and type(key[1]) is int else range(len(raw["segments"]))
                 touches.update((*prefix, "segments", i, "motion") for i in indexes if i < len(raw["segments"]))
@@ -1105,6 +1107,7 @@ _PROJECTION_DIFF_FIELDS = (
     "keyframes",
     "director_prop_availability",
     "director_state_delta",
+    "time_of_day",
 )
 
 
@@ -1211,6 +1214,16 @@ def _validate_leaf(where, value, regions, names, goals):
         tuple(parse_handoff_marks(value, goals, path))
     elif leaf == "events":
         _list(value, path)
+    elif leaf == "time_of_day":
+        from step01_script_gen.quality_issues import _VALID_TIME_OF_DAY
+
+        _text(value, path)
+        if value not in _VALID_TIME_OF_DAY:
+            raise SpatialIrError(
+                "INVALID_TIME_OF_DAY",
+                path,
+                f"Invalid time_of_day {value!r}; expected one of {sorted(_VALID_TIME_OF_DAY)}",
+            )
     else:
         _text(value, path)
 

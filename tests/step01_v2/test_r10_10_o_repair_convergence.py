@@ -430,3 +430,61 @@ def test_r10_10_o2b_collect_structured_issues_passes_script_character_aliases():
         script_empty, set(), set(), checklist_runner=lambda _s: {"results": {}},
     )
     assert any(i.code == "frame_layout_desc_contradiction" for i in issues_empty)
+
+
+def test_r10_10_r_time_of_day_repair_and_enum_validation():
+    from step01_v2 import repair as repair_mod
+
+    ir, plan = fresh_director2()
+    # Ensure shot 1 has a valid initial time_of_day (night) that differs from shot 0 (dusk).
+    ir["shots"][0]["visual"]["time_of_day"] = "dusk"
+    ir["shots"][1]["visual"]["time_of_day"] = "night"
+
+    def _valid_patch(_packet):
+        return {
+            "operations": [
+                {"path": "shots[1].visual.time_of_day", "value": "dusk"}
+            ]
+        }
+
+    repair = repair_mod.DirectorRepair(
+        ir, plan, request_compile_patch=None, request_audit_patch=_valid_patch, audit_limit=2,
+    )
+    compiled = repair.compile_initial()
+    rev, _ = repair_mod._projection_revision(compiled)
+    blocking = [{
+        "code": "time_of_day_jump",
+        "severity": "hard",
+        "shot_id": 2,
+        "field_path": "time_of_day",
+        "source_revision": rev,
+        "related_shot_ids": ["1"],
+        "repair_targets": [{"shot_id": "2", "field_path": "time_of_day"}],
+    }]
+    updated, outcomes, acc = repair.repair_audit_batches(
+        compiled, blocking, round_no=1, require_source_revision=True,
+    )
+    assert updated is not None, f"expected accepted patch, got outcomes={outcomes} acc={acc}"
+    assert updated["shots"][1]["time_of_day"] == "dusk"
+    assert acc["projection_changed_shots"] == [2]
+    assert acc["noop_projection_operations"] == 0
+
+    # Adversarial: invalid enum value ("midnight") must be rejected and NOT adopted.
+    def _invalid_patch(_packet):
+        return {
+            "operations": [
+                {"path": "shots[1].visual.time_of_day", "value": "midnight"}
+            ]
+        }
+
+    repair_bad = repair_mod.DirectorRepair(
+        ir, plan, request_compile_patch=None, request_audit_patch=_invalid_patch, audit_limit=2,
+    )
+    compiled_bad = repair_bad.compile_initial()
+    rev_bad, _ = repair_mod._projection_revision(compiled_bad)
+    blocking_bad = [{**blocking[0], "source_revision": rev_bad}]
+    updated_bad, outcomes_bad, _acc_bad = repair_bad.repair_audit_batches(
+        compiled_bad, blocking_bad, round_no=1, require_source_revision=True,
+    )
+    assert updated_bad is None
+    assert outcomes_bad[0]["status"] != "accepted"
