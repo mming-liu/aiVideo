@@ -4,8 +4,10 @@
 """
 from __future__ import annotations
 
+import json
 from copy import deepcopy
 
+from _text_gen.models import TextGenerationResult
 from step01_script_gen import lightweight_plan as lp
 from step01_script_gen import plan_carrier_repair as pcr
 from step01_script_gen.orchestrator import outline_structure as os_mod
@@ -420,3 +422,147 @@ def test_t04_gate_rejects_rebind_when_compile_fails_or_trunc_not_reduced(monkeyp
     assert rebind_attempted["seen"] is True, "0-LLM rebind path must be reached"
     assert res["plan"] is not None, "rejected rebind must not wipe out compiled baseline plan"
     assert res["acceptance"]["verdict"] != "ok"
+
+
+class _RecordingService:
+    """Return one fixed answer for every request while recording the actual schema/calls."""
+
+    def __init__(self, answer: dict):
+        self.answer = answer
+        self.schemas: list[str] = []
+        self.prompts: list[str] = []
+
+    def generate(self, request) -> TextGenerationResult:
+        self.schemas.append(str((request.json_schema or {}).get("name") or ""))
+        self.prompts.append(str(request.user_prompt or ""))
+        return TextGenerationResult(
+            success=True,
+            text=json.dumps(self.answer, ensure_ascii=False),
+            call_id=f"call-{len(self.schemas)}",
+        )
+
+
+def _pure_binding_uncovered_fixture() -> tuple[str, dict]:
+    novel = "甲说：“先稳住局势。”乙紧接着说：“再查清暗线。”"
+    answer = {
+        "characters": ["甲", "乙"],
+        "emotional_arc": "平静",
+        "climax": "甲乙商议",
+        "end_hook": "暗线待查",
+        "omittable": [],
+        "fatal_victims": [],
+        "events": [{
+            "summary": "甲乙商议",
+            "beats": [
+                {
+                    "text": "甲抬手示意",
+                    "purpose": "稳住局势",
+                    "source": "甲说：“先稳住局势。”",
+                    "voice_kind": "dialogue",
+                    "speaker": "甲",
+                    "voice_text": "先稳住局势。",
+                    "voice_delivery": "spoken",
+                },
+                {
+                    "text": "乙低声补充",
+                    "purpose": "查清暗线",
+                    "source": "乙紧接着说：“再查清暗线。”",
+                    "voice_kind": "dialogue",
+                    "speaker": "乙",
+                    "voice_text": "再查清暗线。",
+                    "voice_delivery": "spoken",
+                },
+            ],
+        }],
+        "facts": [{
+            "claim": "甲要求先稳住局势，乙补充再查清暗线",
+            "evidence": novel,
+            "carrier": "voice",
+            "event": 1,
+            "beat": 1,
+        }],
+    }
+    return novel, answer
+
+
+def test_b4_zero_llm_rebind_resolves_pure_binding_uncovered():
+    novel, answer = _pure_binding_uncovered_fixture()
+    svc = _RecordingService(answer)
+
+    res = lp.generate_lightweight_outline_result(novel, service=svc, budget_max=170.0)
+
+    assert res["executable"] is True, res.get("failure")
+    assert svc.schemas == ["lightweight_outline"]
+    assert len(svc.schemas) == 1
+    assert [a["action"] for a in res["revision"]["actions"]] == ["initial"]
+    assert "承载：B1/台词1、B2/台词2" in res["plan"]["required_facts"][0]
+
+
+def _noncontiguous_uncovered_fixture() -> tuple[str, dict]:
+    novel = "甲说：“先稳住局势。”远处忽然传来钟声，众人停步。乙随后低声说：“再查清暗线。”"
+    answer = {
+        "characters": ["甲", "乙"],
+        "emotional_arc": "平静",
+        "climax": "甲乙商议",
+        "end_hook": "暗线待查",
+        "omittable": [],
+        "fatal_victims": [],
+        "events": [{
+            "summary": "甲乙商议",
+            "beats": [{
+                "text": "甲抬手示意",
+                "purpose": "稳住局势",
+                "source": "甲说：“先稳住局势。”",
+                "voice_kind": "dialogue",
+                "speaker": "甲",
+                "voice_text": "先稳住局势。",
+                "voice_delivery": "spoken",
+            }],
+        }],
+        "facts": [{
+            "claim": "甲要求先稳住局势，乙补充再查清暗线",
+            "evidence": "甲说：“先稳住局势。”……乙随后低声说：“再查清暗线。”",
+            "carrier": "voice",
+            "event": 1,
+            "beat": 1,
+        }],
+    }
+    return novel, answer
+
+
+def test_b4_diagnostic_unmask_skips_doomed_carrier_repair_on_noncontiguous_evidence(
+    monkeypatch, tmp_path
+):
+    novel, answer = _noncontiguous_uncovered_fixture()
+    svc = _RecordingService(answer)
+    seen_diagnostics = []
+    original_eval = lp.evaluate_lightweight_candidate
+
+    def _capture_eval(*args, **kwargs):
+        result = original_eval(*args, **kwargs)
+        seen_diagnostics.append(result)
+        return result
+
+    monkeypatch.setattr(lp, "evaluate_lightweight_candidate", _capture_eval)
+    cache_path = tmp_path / lp.CACHE_FILE_NAME
+    res = lp.generate_lightweight_outline_result(
+        novel, service=svc, cache_path=cache_path, budget_max=170.0
+    )
+
+    assert seen_diagnostics, "B4-2 must run the read-only V1 diagnostic pass"
+    diagnostic = seen_diagnostics[0]
+    assert diagnostic["official_plan"] is None
+    assert diagnostic["can_freeze"] is False
+    assert diagnostic["diagnostic_plan"]["_diagnostic_only"] is True
+    assert diagnostic["diagnostic_plan"]["_freeze_forbidden"] is True
+    assert any(p.get("code") == "fact_evidence_noncontiguous" for p in diagnostic["content_problems"])
+
+    assert res["plan"] is None
+    assert res["failure"]["attempts"][0]["next_action"] == "regenerate_outline"
+    assert "fact_evidence_noncontiguous" in res["failure"]["attempts"][0]["problems"]
+    assert [a["action"] for a in res["revision"]["actions"]][0:2] == [
+        "initial",
+        "regenerate_outline",
+    ]
+    assert "carrier_repair" not in [a["action"] for a in res["revision"]["actions"]]
+    assert not cache_path.exists()

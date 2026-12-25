@@ -2113,16 +2113,73 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                     if remaining:
                         _last_problems.append(_rec("lightweight_voice_budget", "events",
                                                    _over_limits(remaining, budget_max=budget_max)))
-                # R10.10-V-B2 (V4): 0-LLM deterministic rebinding (for truncated carriers)
-                # & legal sentence split (for non-replaceable over-cap lines) before LLM repair.
+                # R10.10-V-B4 (V1): when only carrier-repair-class blockers hide the plan,
+                # expose non-carrier acceptance diagnostics without ever freezing the view.
+                if (
+                    _plan is None
+                    and _structure_problems
+                    and _struct_codes <= pcr.CARRIER_REPAIR_CODES
+                ):
+                    _v1_probe = evaluate_lightweight_candidate(
+                        _data,
+                        novel_text,
+                        scope_ids=scope["ids"] if scope else None,
+                        budget_max=budget_max,
+                        known_characters=_canonical_chars,
+                        character_address_forms=_addr_forms,
+                    )
+                    _seen_problem_keys = {
+                        (
+                            str(p.get("code") or ""),
+                            str(p.get("path") or ""),
+                            str(p.get("reason") or p.get("detail") or ""),
+                        )
+                        for p in _last_problems
+                        if isinstance(p, dict)
+                    }
+                    for _v1_problem in _v1_probe.get("content_problems") or []:
+                        if not isinstance(_v1_problem, dict):
+                            continue
+                        _v1_code = str(_v1_problem.get("code") or "")
+                        if not _v1_code or _v1_code in pcr.CARRIER_REPAIR_CODES:
+                            continue
+                        _v1_key = (
+                            _v1_code,
+                            str(_v1_problem.get("path") or ""),
+                            str(_v1_problem.get("reason") or _v1_problem.get("detail") or ""),
+                        )
+                        if _v1_key in _seen_problem_keys:
+                            continue
+                        _seen_problem_keys.add(_v1_key)
+                        _last_problems.append(_v1_problem)
+                # R10.10-V-B4: 0-LLM deterministic rebinding (for truncated carriers and
+                # pure same-event binding-uncovered) & legal sentence split before LLM repair.
                 if isinstance(_data, dict) and _last_problems:
-                    _trunc_probs = [
-                        p for p in _last_problems
-                        if isinstance(p, dict) and str(p.get("code") or "") == "carrier_fact_voice_truncated"
-                    ]
-                    if _trunc_probs:
+                    _rebindable_codes = {
+                        "carrier_fact_voice_truncated",
+                        "lightweight_fact_voice_uncovered",
+                    }
+                    _rebindable_probs = []
+                    for p in _last_problems:
+                        if not isinstance(p, dict):
+                            continue
+                        _pcode = str(p.get("code") or "")
+                        if _pcode == "carrier_fact_voice_truncated":
+                            _rebindable_probs.append(p)
+                            continue
+                        if _pcode != "lightweight_fact_voice_uncovered":
+                            continue
+                        _detail = p.get("detail")
+                        if (
+                            isinstance(_detail, dict)
+                            and _detail.get("carrier_valid")
+                            and _detail.get("candidate_beat_refs")
+                            and not _detail.get("unmatched_quotes")
+                        ):
+                            _rebindable_probs.append(p)
+                    if _rebindable_probs:
                         _rebound, _rebind_actions = pcr.try_deterministic_rebind_carrier_facts(
-                            _data, _trunc_probs, novel_text=novel_text,
+                            _data, _rebindable_probs, novel_text=novel_text,
                         )
                         if _rebound is not None and _rebind_actions:
                             _rb_plan, _rb_probs, _rb_struct = _compile_plan_answer(
@@ -2137,23 +2194,23 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                                 if _rb_rem:
                                     _rb_probs.append(_rec("lightweight_voice_budget", "events",
                                                           _over_limits(_rb_rem, budget_max=budget_max)))
-                                _old_trunc = sum(
+                                _old_rebindable = sum(
                                     1 for p in _last_problems
-                                    if isinstance(p, dict) and str(p.get("code") or "") == "carrier_fact_voice_truncated"
+                                    if isinstance(p, dict) and str(p.get("code") or "") in _rebindable_codes
                                 )
-                                _new_trunc = sum(
+                                _new_rebindable = sum(
                                     1 for p in _rb_probs
-                                    if isinstance(p, dict) and str(p.get("code") or "") == "carrier_fact_voice_truncated"
+                                    if isinstance(p, dict) and str(p.get("code") or "") in _rebindable_codes
                                 )
-                                _old_non_trunc = {
+                                _old_other = {
                                     str(p.get("code") or "") for p in _last_problems
-                                    if isinstance(p, dict) and str(p.get("code") or "") != "carrier_fact_voice_truncated"
+                                    if isinstance(p, dict) and str(p.get("code") or "") not in _rebindable_codes
                                 }
-                                _new_non_trunc = {
+                                _new_other = {
                                     str(p.get("code") or "") for p in _rb_probs
-                                    if isinstance(p, dict) and str(p.get("code") or "") != "carrier_fact_voice_truncated"
+                                    if isinstance(p, dict) and str(p.get("code") or "") not in _rebindable_codes
                                 }
-                                if _new_trunc < _old_trunc and _new_non_trunc <= _old_non_trunc:
+                                if _new_rebindable < _old_rebindable and _new_other <= _old_other:
                                     _data, _plan, _last_problems, _structure_problems, remaining = (
                                         _rebound, _rb_plan, _rb_probs, _rb_struct, _rb_rem,
                                     )
