@@ -1854,6 +1854,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         if carrier_scope is not None:
             _user_prompt = pcr.build_carrier_repair_prompt(
                 original, novel_text, carrier_scope, _last_problems,
+                budget_max=budget_max,
             )
             _req_schema = pcr.CARRIER_REPAIR_SCHEMA
         elif _va_ctx is not None:

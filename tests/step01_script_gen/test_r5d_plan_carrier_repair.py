@@ -740,3 +740,24 @@ def test_r10_10_k_carrier_budget_fallback_forwards_ctx_and_diagnostic(monkeypatc
     assert "lightweight_voice_budget" in seen_attempts[0]["codes"], seen_attempts
     # 2. R2 regenerate_outline prompt must carry budget overrun feedback from _regen_voice_ctx.
     assert "lightweight_voice_budget" in seen_prompts[1] or "95.0" in seen_prompts[1] or "超" in seen_prompts[1], seen_prompts[1][-500:]
+
+
+def test_r10_10_n_carrier_repair_prompt_includes_voice_budget_and_15s_cap():
+    ans = _sample_answer()
+    probs = [{
+        "code": "lightweight_fact_voice_uncovered",
+        "ref": "facts[0].carrier",
+        "reason": "事实 1 绑定声音遗漏「我愿意。」",
+    }]
+    diag = pcr.classify_carrier_problems(ans, probs)
+    prompt = pcr.build_carrier_repair_prompt(
+        ans,
+        "主角甲问：「你愿不愿同行？」配角乙答：「我愿意。」",
+        diag,
+        probs,
+        budget_max=60.0,
+    )
+    assert "15" in prompt
+    assert "60.0" in prompt
+    assert "已用" in prompt
+    assert "fact_edits[].carriers" in prompt

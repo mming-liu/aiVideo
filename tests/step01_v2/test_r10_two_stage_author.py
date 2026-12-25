@@ -1012,3 +1012,68 @@ def test_r10_10_g_invalid_actor_lifecycle_local_repair_auth_and_validation():
         orig_shot, 3, exc_first, prev_shot={"timeline": "present"},
     )
     assert "events" not in auth_boundary_first["allowed_fields"]
+
+
+def test_r10_10_n_pass1_boundary_start_ms_zero_absent_speaker_conflict():
+    from step01_v2 import author_skeleton
+
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+    # Grab an actual voice_ref bound to shot 0 and mark its speaker absent in initial.actors.
+    sh0 = skel["shots"][0]
+    if not sh0.get("speech"):
+        pytest.skip("fixture shot 0 has no speech")
+    tok0 = sh0["speech"][0]
+    tok0["start_ms"] = 0
+    tok0["speaker_visibility"] = "on_screen"
+    tok0["mouth_visibility"] = "visible"
+    tok0["sync_requirement"] = "precise"
+    v_idx = author_skeleton.authoring_voice_index(plan)
+    voice_map = {v.get("id"): v for v in v_idx if isinstance(v, dict)}
+    voice_info = voice_map.get(tok0["voice_ref"]) or {}
+    actor_by_name = {a.get("name"): a.get("id") for a in skel["actors"] if isinstance(a, dict)}
+    spk_name = voice_info.get("speaker")
+    spk_id = actor_by_name.get(spk_name, spk_name) or skel["actors"][0]["id"]
+    orig_actor_state = deepcopy(skel["initial"]["actors"].get(spk_id))
+
+    # 1. Shot 0 with absent speaker at start_ms=0 on_screen -> MUST report SPEAKER_VISIBILITY_CONFLICT.
+    bad = deepcopy(skel)
+    bad["initial"]["actors"][spk_id] = {"state": "absent"}
+    issues = author_skeleton.validate_author_skeleton(bad, plan)
+    assert any(
+        e.get("code") == "SPEAKER_VISIBILITY_CONFLICT"
+        and e.get("path") == "shots[0].speech[0].speaker_visibility"
+        for e in issues
+    ), issues
+
+    # 2. Same shot with off_screen -> must NOT report that boundary conflict.
+    ok_off = deepcopy(bad)
+    ok_off["shots"][0]["speech"][0]["speaker_visibility"] = "off_screen"
+    ok_off["shots"][0]["speech"][0]["mouth_visibility"] = "out_of_frame"
+    ok_off["shots"][0]["speech"][0]["sync_requirement"] = "none"
+    issues_off = author_skeleton.validate_author_skeleton(ok_off, plan)
+    assert not any(
+        e.get("code") == "SPEAKER_VISIBILITY_CONFLICT"
+        and e.get("path") == "shots[0].speech[0].speaker_visibility"
+        for e in issues_off
+    ), issues_off
+
+    # 3. Same shot with start_ms=500 -> must NOT report that boundary conflict.
+    ok_late = deepcopy(bad)
+    ok_late["shots"][0]["speech"][0]["start_ms"] = 500
+    issues_late = author_skeleton.validate_author_skeleton(ok_late, plan)
+    assert not any(
+        e.get("code") == "SPEAKER_VISIBILITY_CONFLICT"
+        and e.get("path") == "shots[0].speech[0].speaker_visibility"
+        for e in issues_late
+    ), issues_late
+
+    # 4. Present speaker -> must NOT report that boundary conflict.
+    if orig_actor_state is not None:
+        ok_pres = deepcopy(skel)
+        issues_pres = author_skeleton.validate_author_skeleton(ok_pres, plan)
+        assert not any(
+            e.get("code") == "SPEAKER_VISIBILITY_CONFLICT"
+            and e.get("path") == "shots[0].speech[0].speaker_visibility"
+            for e in issues_pres
+        ), issues_pres

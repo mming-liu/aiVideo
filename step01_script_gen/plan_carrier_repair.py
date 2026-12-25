@@ -328,8 +328,12 @@ def build_carrier_repair_prompt(
     novel_text: str,
     diag: dict,
     problems: list[dict],
+    *,
+    budget_max: float | None = None,
 ) -> str:
     """构建受限的规划事实载体局部修订提示词."""
+    from step01_script_gen import lightweight_voice_repair as vr
+
     facts = answer.get("facts") or []
     events = answer.get("events") or []
     target_facts = []
@@ -342,6 +346,15 @@ def build_carrier_repair_prompt(
     for ev_no in diag.get("target_events") or []:
         if 1 <= ev_no <= len(events):
             target_events.append({"event": ev_no, "data": events[ev_no - 1]})
+
+    used_sec = round(float(vr.total(vr.voices(answer))), 1)
+    ceiling = float(budget_max) if budget_max is not None else float(vr.ceiling_sec())
+    remaining_sec = round(max(0.0, ceiling - used_sec), 1)
+    budget_line = (
+        f"  6. 声音时长预算：全章当前已用 {used_sec:.1f}s，硬上限 {ceiling:.1f}s，剩余可用 {remaining_sec:.1f}s；"
+        "每条节拍 `voice_text` 估时保持在单镜上限 15 秒以内。若原文引文较长，拆入同事件多个节拍"
+        "并通过 `fact_edits[].carriers` 列出全部承载节拍，同时保持全章总时长在硬上限以内。\n"
+    )
 
     mode_note = (
         "本轮为纯绑定修正（binding_error）：所需内容已在同事件既有节拍声音中，"
@@ -373,7 +386,8 @@ def build_carrier_repair_prompt(
         "  4. 若原文确实无法在不破坏结构的前提下承载，请把对应 `fact_index` 写入 `unfixable`。\n"
         "  5. 严格按以下 JSON 结构返回：`{\"fact_edits\":[{\"fact_index\":1,\"carrier\":\"voice\",\"event\":1,\"beat\":1,\"carriers\":[{\"event\":1,\"beat\":1}]}],"
         "\"beat_voice_edits\":[{\"event\":1,\"beat\":2,\"voice_kind\":\"dialogue\",\"speaker\":\"角色名\",\"voice_text\":\"原文台词\"}],\"unfixable\":[]}`，"
-        "其中 `carrier` 必须为 `\"voice\"` 或 `\"visual\"`，`voice_kind` 必须为 `\"dialogue\"` 或 `\"narration\"`。\n\n"
+        "其中 `carrier` 必须为 `\"voice\"` 或 `\"visual\"`，`voice_kind` 必须为 `\"dialogue\"` 或 `\"narration\"`。\n"
+        f"{budget_line}\n"
         f"# 原文\n{(novel_text or '')[:6000]}\n\n"
         f"# 待修事实\n{json.dumps(target_facts, ensure_ascii=False, separators=(',', ':'))}\n\n"
         f"# 目标事件与节拍\n{json.dumps(target_events, ensure_ascii=False, separators=(',', ':'))}\n\n"
