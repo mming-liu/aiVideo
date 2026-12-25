@@ -964,7 +964,7 @@ def reconcile_verified_resolved(
             for residual_timeline, residual_shots in global_residuals:
                 if timeline and residual_timeline and timeline != residual_timeline:
                     continue
-                if residual_shots and (residual_shots & shot_ids):
+                if (not residual_shots and entity_id == "_global") or (residual_shots and (residual_shots & shot_ids)):
                     unresolved = True
                     break
         if not unresolved:

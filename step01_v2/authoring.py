@@ -340,92 +340,72 @@ def _authorized_absent_visible_actor_ids(
 
 
 def _is_repairable_frame_invalid_ir(exc: SpatialIrError) -> bool:
-    """R10.10-J: narrow allowlist for frame-scoped INVALID_IR single-shot repair.
+    """R10.10-J / R10.10-M: narrow allowlist for frame-scoped INVALID_IR single-shot repair.
 
     Routes only:
     - `frames.<key>.framing.additional_views[i]` schema errors;
-    - errors directly on the frame object itself (e.g. `samples[i]` missing `segment_index`).
-    Leaves direct `.events` and direct `.framing` INVALID_IR on existing paths.
+    - errors directly on the frame object itself (exact regex match, e.g. `samples[i]`).
+    Leaves direct `.events`, direct `.framing`, `.visual_note`, `.intent.*`, etc. on existing paths.
     """
     if getattr(exc, "code", None) != "INVALID_IR":
         return False
     path = exc.path or ""
-    if _FRAME_PATH_RE.match(path) is None:
+    m = _FRAME_PATH_RE.match(path)
+    if m is None:
         return False
     if ".framing.additional_views[" in path:
         return True
-    return ".framing" not in path and ".events" not in path
+    return m.end() == len(path)
 
 
-def _try_deterministic_frame_invalid_ir_fix(
-    current: dict,
-    shot_idx: int,
-    exc: SpatialIrError,
-) -> bool:
-    """R10.10-L: zero-LLM deterministic fixes for mathematically unique frame INVALID_IRs.
+def _apply_deterministic_frame_invalid_ir_fixes(current: dict) -> int:
+    """R10.10-M: chapter-wide zero-LLM deterministic pre-pass for unique frame INVALID_IRs.
 
-    Strictly handles only:
-    1. Single-segment shot `samples[i]` missing `segment_index` -> set `0`.
-    2. `frames.<key>.framing.additional_views[i]` containing disallowed `visible_actor_ids`
+    Applies two mathematically unique, zero-guess repairs across every shot:
+    1. Single-segment shot (`len(segments) == 1`) with `frames.samples[i]` missing
+       `"segment_index"` -> set `0`.
+    2. Any frame's `framing.additional_views[i]` carrying disallowed `"visible_actor_ids"`
        -> pop from that view only (never touches `framing.visible_actor_ids`).
-    Returns True when an in-place change was applied, False otherwise.
+    Returns the total number of edits applied.
     """
-    if not _is_repairable_frame_invalid_ir(exc):
-        return False
-    shots = current.get("shots")
-    if not isinstance(shots, list) or not (0 <= shot_idx < len(shots)):
-        return False
-    shot = shots[shot_idx]
-    if not isinstance(shot, dict):
-        return False
-    frames = shot.get("frames")
-    if not isinstance(frames, dict):
-        return False
-    path = exc.path or ""
-    m_frame = _FRAME_PATH_RE.match(path)
-    if m_frame is None:
-        return False
-    frame_key = m_frame.group(1)
-
-    if frame_key.startswith("samples[") and frame_key.endswith("]"):
-        raw_idx = frame_key[len("samples["):-1]
-        if not raw_idx.isdigit():
-            return False
-        samples = frames.get("samples")
-        s_idx = int(raw_idx)
-        if not isinstance(samples, list) or not (0 <= s_idx < len(samples)):
-            return False
-        frame = samples[s_idx]
-    else:
-        frame = frames.get(frame_key)
-    if not isinstance(frame, dict):
-        return False
-
-    # Case 1: single-segment shot sample missing `segment_index`.
-    if frame_key.startswith("samples[") and ".framing" not in path and ".events" not in path:
+    shots = current.get("shots") if isinstance(current, dict) else None
+    if not isinstance(shots, list):
+        return 0
+    fixed = 0
+    for shot in shots:
+        if not isinstance(shot, dict):
+            continue
+        frames = shot.get("frames")
+        if not isinstance(frames, dict):
+            continue
         segments = shot.get("segments")
-        if isinstance(segments, list) and len(segments) == 1 and "segment_index" not in frame:
-            frame["segment_index"] = 0
-            return True
-        return False
+        is_single_segment = isinstance(segments, list) and len(segments) == 1
 
-    # Case 2: `additional_views[i]` carrying disallowed `visible_actor_ids`.
-    marker = ".framing.additional_views["
-    if marker in path:
-        after = path.split(marker, 1)[1]
-        raw_vidx = after.split("]", 1)[0]
-        if not raw_vidx.isdigit():
-            return False
-        framing = frame.get("framing")
-        views = framing.get("additional_views") if isinstance(framing, dict) else None
-        v_idx = int(raw_vidx)
-        if not isinstance(views, list) or not (0 <= v_idx < len(views)):
-            return False
-        view = views[v_idx]
-        if isinstance(view, dict) and "visible_actor_ids" in view:
-            view.pop("visible_actor_ids", None)
-            return True
-    return False
+        frame_dicts: list[dict] = []
+        for key in ("first", "last"):
+            fr = frames.get(key)
+            if isinstance(fr, dict):
+                frame_dicts.append(fr)
+        samples = frames.get("samples")
+        if isinstance(samples, list):
+            for smp in samples:
+                if not isinstance(smp, dict):
+                    continue
+                if is_single_segment and "segment_index" not in smp:
+                    smp["segment_index"] = 0
+                    fixed += 1
+                frame_dicts.append(smp)
+
+        for fr in frame_dicts:
+            framing = fr.get("framing")
+            views = framing.get("additional_views") if isinstance(framing, dict) else None
+            if not isinstance(views, list):
+                continue
+            for view in views:
+                if isinstance(view, dict) and "visible_actor_ids" in view:
+                    view.pop("visible_actor_ids", None)
+                    fixed += 1
+    return fixed
 
 
 def _single_shot_authorization(
@@ -519,7 +499,6 @@ def _single_shot_authorization(
                     allow_event_on_speaker = True
                     allowed_event_ops = ["move"]
 
-    allow_event_on_invalid_ir = False
     allow_frame_keys_on_invalid_ir = False
     if _is_repairable_frame_invalid_ir(exc) and target_frame_key is not None:
         _path = exc.path or ""
@@ -532,7 +511,7 @@ def _single_shot_authorization(
     fields: list[str] = []
     if is_framing_code:
         fields.append("framing")
-    if is_state_code or allow_event_on_visible or allow_event_on_speaker or allow_event_on_invalid_ir:
+    if is_state_code or allow_event_on_visible or allow_event_on_speaker:
         fields.append("events")
     if allow_frame_keys_on_invalid_ir:
         fields.append("frame_keys")
@@ -556,7 +535,6 @@ def _single_shot_authorization(
         "is_framing_code": is_framing_code,
         "allow_event_on_visible": allow_event_on_visible,
         "allow_event_on_speaker": allow_event_on_speaker,
-        "allow_event_on_invalid_ir": allow_event_on_invalid_ir,
         "allow_frame_keys_on_invalid_ir": allow_frame_keys_on_invalid_ir,
         "is_timeline_boundary": is_timeline_boundary,
         "authorized_fields": fields,
@@ -748,7 +726,6 @@ def _validate_single_shot_patch(
     is_framing_code = auth["is_framing_code"]
     allow_event_on_visible = auth["allow_event_on_visible"]
     allow_event_on_speaker = auth["allow_event_on_speaker"]
-    allow_event_on_invalid_ir = bool(auth.get("allow_event_on_invalid_ir"))
     allow_frame_keys_on_invalid_ir = bool(auth.get("allow_frame_keys_on_invalid_ir"))
     allowed_event_ops = auth["allowed_event_ops"]
 
@@ -783,12 +760,7 @@ def _validate_single_shot_patch(
                 ) from exc
         # Check events permissions
         if cfr.get("events") != ofr.get("events"):
-            if not (
-                is_state_code
-                or allow_event_on_visible
-                or allow_event_on_speaker
-                or (allow_event_on_invalid_ir and fkey == target_frame_key)
-            ):
+            if not (is_state_code or allow_event_on_visible or allow_event_on_speaker):
                 raise SpatialIrError(
                     "LOCAL_REPAIR_REJECTED",
                     exc.path,
@@ -1007,16 +979,19 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
         session = CompileRepairSession(baseline_sha=baseline_sha)
     else:
         session.seen_candidates.add(baseline_sha)
+    if _apply_deterministic_frame_invalid_ir_fixes(current) > 0:
+        baseline_sha = plan_digest(current)
+        session.seen_candidates.add(baseline_sha)
     seen_issues = session.seen_issues
     seen_candidates = session.seen_candidates
     seen_requests = session.seen_requests
     resolved_issues = session.resolved_issues
     patch_history = session.patch_history
-    last_progressed_ir = None
+    last_progressed_ir = deepcopy(current) if baseline_sha != plan_digest(source) else None
     last_progressed_sha = baseline_sha
     pending_issue: tuple[str, str, str, str, str] | None = None
     pending_patch_meta: dict | None = None
-    det_fixed_keys: set[tuple[str, tuple[str, str, str, str, str]]] = set()
+    path_patch_counts: dict[tuple[str, str], int] = {}
 
     def _emit_progress(*, compiled: bool, resumable: bool, stalled_reason: str = "", residual_issue=None):
         if progress_out is None:
@@ -1323,13 +1298,17 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                                     "framing_intent_batch_repair intent introduced disallowed keys",
                                 ) from exc
                             for ik in set(orig_it.keys()) | set(new_it.keys()):
-                                if ik not in allowed_intent_keys and new_it.get(ik) != orig_it.get(ik):
+                                if ik not in allowed_intent_keys and ik in new_it and new_it[ik] != orig_it.get(ik):
                                     raise SpatialIrError(
                                         "LOCAL_REPAIR_REJECTED",
                                         exc.path,
                                         f"framing_intent_batch_repair cannot modify locked intent field '{ik}'",
                                     ) from exc
-                            target_frame["intent"] = deepcopy(new_it)
+                            merged_it = deepcopy(new_it)
+                            for ik, iv in orig_it.items():
+                                if ik not in allowed_intent_keys and ik not in merged_it:
+                                    merged_it[ik] = deepcopy(iv)
+                            target_frame["intent"] = merged_it
                             applied_count += 1
                     if applied_count == 0:
                         raise exc
@@ -1350,13 +1329,15 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                 if m is not None:
                     shot_idx = int(m.group(1))
                     if 0 <= shot_idx < len(current.get("shots", ())):
-                        if (
-                            exc.code == "INVALID_IR"
-                            and (cur_sha, issue_id) not in det_fixed_keys
-                            and _try_deterministic_frame_invalid_ir_fix(current, shot_idx, exc)
-                        ):
-                            det_fixed_keys.add((cur_sha, issue_id))
-                            continue
+                        _osc_key = (exc.code, exc.path or "", str(getattr(exc, "entity_id", "") or ""))
+                        if path_patch_counts.get(_osc_key, 0) >= 2:
+                            _emit_progress(
+                                compiled=False,
+                                resumable=False,
+                                stalled_reason="path_oscillation",
+                                residual_issue=issue_id,
+                            )
+                            raise
                         orig_shot = current["shots"][shot_idx]
                         prev_shot = current["shots"][shot_idx - 1] if shot_idx > 0 else None
                         if exc.code == "INVALID_IR":
@@ -1424,6 +1405,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                             _emit_progress(compiled=False, resumable=False, stalled_reason="duplicate_request", residual_issue=issue_id)
                             raise
                         seen_requests.add(req_sha)
+                        path_patch_counts[_osc_key] = path_patch_counts.get(_osc_key, 0) + 1
                         session.compile_patch_calls += 1
                         before_sha = cur_sha
                         edit = request_patch(packet)

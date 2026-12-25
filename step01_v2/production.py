@@ -1861,6 +1861,34 @@ def _run_v2_chapter_pipeline_inner(
                             prior_dir=prior_ctx["prior_dir"],
                             allow_time_jump=allow_time_jump,
                         )
+                preaudit_findings = check_compiled_preaudit_readiness(
+                    trial_candidate,
+                    compiled_ir,
+                )
+                if preaudit_findings:
+                    _hard_pa = [f for f in preaudit_findings if f.get("severity") == "hard"]
+                    print(
+                        f"[STEP01-V2] preaudit_readiness: total={len(preaudit_findings)} hard={len(_hard_pa)}",
+                        flush=True,
+                    )
+                    _hard_flashback = [
+                        f for f in _hard_pa
+                        if str(f.get("code") or "").startswith("FLASHBACK_")
+                    ]
+                    if _hard_flashback:
+                        _first_fb = _hard_flashback[0]
+                        _fb_msg = str(
+                            _first_fb.get("detail")
+                            or _first_fb.get("message")
+                            or f"Hard flashback pre-audit finding: {_first_fb}"
+                        )
+                        _fb_exc = SpatialIrError(
+                            str(_first_fb.get("code") or "FLASHBACK_SPAN_INVALID"),
+                            str(_first_fb.get("path") or "flashbacks"),
+                            _fb_msg,
+                        )
+                        setattr(_fb_exc, "preaudit_findings", preaudit_findings)
+                        raise _fb_exc
                 repair = trial_repair
                 repair_records = trial_records
                 candidate = trial_candidate
@@ -1948,32 +1976,11 @@ def _run_v2_chapter_pipeline_inner(
             setattr(last_error, "call_budget_detail", budget.detail_snapshot())
         raise last_error if last_error is not None else RuntimeError("Director IR authoring failed")
 
-    # R9.2-P1-2 & P1-3: deterministic post-compile pre-audit readiness check.
-    preaudit_findings = check_compiled_preaudit_readiness(
-        candidate,
-        repair.source_for(candidate),
-    )
-    if preaudit_findings:
-        _hard_pa = [f for f in preaudit_findings if f.get("severity") == "hard"]
-        print(
-            f"[STEP01-V2] preaudit_readiness: total={len(preaudit_findings)} hard={len(_hard_pa)}",
-            flush=True,
+    if "preaudit_findings" not in locals():
+        preaudit_findings = check_compiled_preaudit_readiness(
+            candidate,
+            repair.source_for(candidate),
         )
-        _hard_flashback = [
-            f for f in _hard_pa
-            if str(f.get("code") or "").startswith("FLASHBACK_")
-        ]
-        if _hard_flashback:
-            _first_fb = _hard_flashback[0]
-            _fb_exc = SpatialIrError(
-                str(_first_fb.get("code") or "FLASHBACK_SPAN_INVALID"),
-                str(_first_fb.get("path") or "flashbacks"),
-                str(_first_fb.get("message") or f"Hard flashback pre-audit finding: {_first_fb}"),
-            )
-            setattr(_fb_exc, "preaudit_findings", preaudit_findings)
-            setattr(_fb_exc, "call_counters", budget.snapshot())
-            setattr(_fb_exc, "call_budget_detail", budget.detail_snapshot())
-            raise _fb_exc
 
     _txn_v2_state: dict = {"executed": False, "error": None, "final_ir": None, "ir_sha": "", "revision": ""}
 
