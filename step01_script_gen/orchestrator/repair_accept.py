@@ -572,9 +572,73 @@ _DIRECTOR_G1_PREDICATES = {
 }
 
 
-def _director_g1_closure(before, script, issue) -> dict | None:
+_DIRECTOR_VISUAL_FACT_TEXT_FIELDS = frozenset({"ff_desc", "lf_desc", "motion_desc", "prompt"})
+
+
+def _is_director_visual_fact_field(field_path: str) -> bool:
+    path = str(field_path or "").strip()
+    if path in _DIRECTOR_VISUAL_FACT_TEXT_FIELDS:
+        return True
+    return path.startswith("keyframes[") and path.endswith("].desc") and path[10:-6].isdigit()
+
+
+def _director_g1_visual_fact_closure(before, script, issue,
+                                     audit_verified_shots: set[str] | None) -> dict | None:
+    """R10.10-P: three-proof closure for Director visual FACT_MISSING with no closure_condition."""
+    if getattr(issue, "related_shot_ids", None):
+        return None
+    condition = normalize_director_closure(getattr(issue, "closure_condition", ""))
+    if condition:
+        return None
+    raw_code = _identity_code(issue)
+    if raw_code.removeprefix("model_audit_") != "FACT_MISSING":
+        return None
+    sid = str(getattr(issue, "shot_id", "") or "").strip()
+    if not sid or audit_verified_shots is None or sid not in audit_verified_shots:
+        return None
+    old = _issue_target_shot(before or {}, issue)
+    new = _issue_target_shot(script, issue)
+    if not isinstance(old, dict) or not isinstance(new, dict):
+        return None
+    changed_fields: list[str] = []
+    for target in getattr(issue, "repair_targets", None) or []:
+        if not isinstance(target, dict):
+            continue
+        t_sid = str(target.get("shot_id") or "").strip()
+        path = str(target.get("field_path") or "").strip()
+        if t_sid != sid or not _is_director_visual_fact_field(path):
+            continue
+        old_values = _get_path_values(old, path)
+        new_values = _get_path_values(new, path)
+        if len(old_values) != 1 or len(new_values) != 1:
+            continue
+        if not (old_values[0][0] and new_values[0][0]):
+            continue
+        old_txt = str(old_values[0][1] or "").strip()
+        new_txt = str(new_values[0][1] or "").strip()
+        if new_txt and new_txt != old_txt and path not in changed_fields:
+            changed_fields.append(path)
+    if not changed_fields:
+        return None
+    frame, entity = _identity_frame_entity(issue)
+    return {
+        "shot_id": sid,
+        "frame_id": frame,
+        "entity_id": entity,
+        "code": raw_code,
+        "criterion": "visual_fact_reaudited",
+        "condition_version": 1,
+        "changed_fields": changed_fields,
+        "audit_verified": True,
+    }
+
+
+def _director_g1_closure(before, script, issue, *,
+                         audit_verified_shots: set[str] | None = None) -> dict | None:
     condition = normalize_director_closure(getattr(issue, "closure_condition", ""))
     kind = condition.get("kind") if isinstance(condition, dict) else condition
+    if not condition:
+        return _director_g1_visual_fact_closure(before, script, issue, audit_verified_shots)
     if kind not in _DIRECTOR_G1_PREDICATES or getattr(issue, "related_shot_ids", None):
         return None
     codes, predicate = _DIRECTOR_G1_PREDICATES[kind]
@@ -669,7 +733,8 @@ def _g1_unclosed_issues(prev_issues, now_ids, script, *,
                         same_temperature: bool = False,
                         flaky_downgraded: list | None = None,
                         director: bool = False,
-                        director_closures: list | None = None) -> list:
+                        director_closures: list | None = None,
+                        audit_verified_shots: set[str] | None = None) -> list:
     """G1：上一轮 blocking 本轮沉默、且没有确定性关闭依据的条目（纯函数）.
 
     关闭依据只有四类，都必须独立于「模型动过手」：
@@ -701,7 +766,12 @@ def _g1_unclosed_issues(prev_issues, now_ids, script, *,
         if director:
             # No silence-based downgrade, changed-text shortcut, coincidental
             # deterministic family match, or field-touch closure for Director.
-            proof = _director_g1_closure(prev_script, script, issue)
+            proof = _director_g1_closure(
+                prev_script,
+                script,
+                issue,
+                audit_verified_shots=audit_verified_shots,
+            )
             if proof is None:
                 out.append(issue)
             elif director_closures is not None:
