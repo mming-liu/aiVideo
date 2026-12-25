@@ -410,13 +410,21 @@ def _prop_located_in_vehicle(source: dict, shot_idx: int, prop_id: str) -> bool:
                 if isinstance(aid, str) and aid:
                     actor_spaces[aid] = ""
             elif op == "set_prop" and ev.get("prop_id") == prop_id:
-                new_state = ev.get("state")
+                payload = ev.get("to") if isinstance(ev.get("to"), dict) else ev
+                new_state = payload.get("state")
                 if isinstance(new_state, str):
                     prop_state["state"] = new_state
-                if "location" in ev:
-                    prop_state["location"] = ev.get("location")
-                if "actor_id" in ev:
-                    prop_state["actor_id"] = ev.get("actor_id")
+                    if new_state == "not_present":
+                        prop_state.pop("location", None)
+                        prop_state.pop("actor_id", None)
+                    elif new_state == "placed":
+                        prop_state.pop("actor_id", None)
+                    elif new_state == "held":
+                        prop_state.pop("location", None)
+                if "location" in payload:
+                    prop_state["location"] = payload.get("location")
+                if "actor_id" in payload:
+                    prop_state["actor_id"] = payload.get("actor_id")
                 if _check_in_vehicle():
                     return True
     return False

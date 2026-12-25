@@ -515,14 +515,35 @@ def test_r10_10_f2_prop_located_in_vehicle_detects_in_shot_first_set_prop():
     _add_vehicle(ir)
     # At shot 1 entry, tray is NOT inside carriage.
     assert repair_mod._prop_located_in_vehicle(ir, 1, "tray") is False
-    # Shot 1 `first` frame moves `tray` into the vehicle via `set_prop`.
+    # Real director/2 schema: set_prop payload lives under `to`.
     ir["shots"][1]["frames"]["first"]["events"].append({
         "op": "set_prop",
         "prop_id": "tray",
-        "state": "placed",
-        "location": {"space_id": "carriage", "region_id": "cabin"},
+        "to": {
+            "state": "placed",
+            "location": {"space_id": "carriage", "region_id": "cabin"},
+        },
     })
     assert repair_mod._prop_located_in_vehicle(ir, 1, "tray") is True
+
+    # Switching state to `not_present` on a non-vehicle prop clears stale location/actor_id.
+    ir2, _plan2 = fresh_director2()
+    _add_vehicle(ir2)
+    ir2["initial"]["actors"]["guest"] = {"space_id": "carriage", "region_id": "cabin"}
+    ir2["shots"][1]["frames"]["first"]["events"].append({
+        "op": "set_prop",
+        "prop_id": "tray",
+        "to": {"state": "held", "actor_id": "guest"},
+    })
+    assert repair_mod._prop_located_in_vehicle(ir2, 1, "tray") is True
+
+    ir3, _plan3 = fresh_director2()
+    _add_vehicle(ir3)
+    ir3["shots"][1]["frames"]["first"]["events"].extend([
+        {"op": "set_prop", "prop_id": "tray", "to": {"state": "placed", "location": {"space_id": "hall", "region_id": "counter"}}},
+        {"op": "set_prop", "prop_id": "tray", "to": {"state": "not_present"}},
+    ])
+    assert repair_mod._prop_located_in_vehicle(ir3, 1, "tray") is False
 
 
 def test_r10_10_f2_block_fallback_preserves_saved_audit_rev_and_survives_csr_error(tmp_path):
