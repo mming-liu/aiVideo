@@ -367,7 +367,9 @@ def build_carrier_repair_prompt(
         "原有节拍中已覆盖该事实原文引文的台词保持完整保留，将缺失的另一句原话补入同事件其他节拍；"
         "每条节拍的 `voice_text` 必须是原文中的单个连续逐字片段；若缺失引文与既有台词在原文中不连续，"
         "保留既有节拍不变，将缺失句独立放入同事件其他节拍，并将承载各句的全部节拍依次列入 `fact_edits[].carriers`"
-        "（首项须与顶层 `event`/`beat` 一致）。"
+        "（首项须与顶层 `event`/`beat` 一致）；若同事件没有空余节拍，可对同一个已有 `(event, beat)` 提交多条 `beat_voice_edits`"
+        "（首条保留既有原文台词，后续条目放入缺失的独立连续原文片段），并在 `fact_edits` 中指向该同一 `(event, beat)`，"
+        "系统会自动将其拆分为连续子节拍并重映射 `carriers`，无需覆写相邻事实的已有台词。"
     )
     extra_lines = []
     if diag.get("missing_quotes"):

@@ -36,7 +36,7 @@ AUTHOR_SKELETON_PROMPT = """你为通用中文短视频流水线编写导演 IR 
 2. spaces 每项 {id, kind, regions:[{id},...], scene_object?}，kind 取 area/vehicle/support；每个 vehicle 空间必填非空 scene_object 并指向已登记的 scene_objects[].id。
 3. actors 每项 {id, name}，须完整注册本章所有出镜或参与动作的角色（包括冻结计划 voice_index 中全部 delivery="spoken" 条目的 speaker_name 逐字原样注册，以及冻结计划 shot_beats 和原著中所有无台词但出镜互动的人物）。props 每项 {id, label}。
 4. initial 为 {actors:{角色ID:位置|{"state":"absent"}}, props:{道具ID:状态}, vehicle_locations?:{载具空间ID:外部位置}}，覆盖全部已登记角色与道具。其中位置为 {"space_id":"空间ID","region_id":"区域ID"}；initial.actors 每项值为位置或 {"state":"absent"}；initial.props 每项值为 {"state":"held","actor_id":"角色ID"}、{"state":"placed","location":位置}、{"state":"not_present"} 或 {"state":"unknown"}。每条时间线初态中仅开场即手持的道具标为 held（单角色同时至多 2 件），其余停放或后续才出现的道具标为 placed、not_present 或 unknown。开场尚未到场的角色在 initial.actors 中设为 {"state":"absent"}，待剧情节点通过 enter 进入现场，离场时通过 exit 结束在场状态。
-5. 若含回忆或插叙，在 flashbacks 中声明 {id, initial, span:{start_shot_index, end_shot_index, return_timeline, required_actor_ids}}；同一回忆段在连续镜头内保持相同 timeline 与完整在场角色，返回时切回 return_timeline（默认 present）。每段回忆结束后先返回 present，相邻回忆段由 present 镜头分隔。
+5. 若含回忆或插叙，在 flashbacks 中声明 {id, initial, span:{start_shot_index, end_shot_index, return_timeline, required_actor_ids}}；同一回忆段在连续镜头内保持相同 timeline 与完整在场角色，返回时切回 return_timeline（默认 present）。每段回忆结束后先返回 present，相邻回忆段由 present 镜头分隔。`flashbacks[].initial` 结构与顶层 `initial` 一致，须完整枚举全章所有已登记 `actors` 与 `props`（该回忆段未出场角色标 `{"state":"absent"}`，未出现道具标 `{"state":"not_present"}`），载具位置通过 `vehicle_locations` 以 `{"space_id","region_id"}` 声明；返回 `present` 时保持离开前所在空间连续。
 6. shots 每项 {shot_index, duration_ms, timeline?, beat_refs, primary_space_id, speech[], mouth_blocks?}：
    - shot_index 从 0 连续递增；
    - primary_space_id 指向已登记的 spaces[].id；
@@ -69,7 +69,7 @@ AUTHOR_DETAIL_PROMPT = """你为通用中文短视频流水线基于「锁定骨
    - 角色结果态：{"actor_id":<角色ID>,"absent"?:true|false,"space_id"?:<空间ID>,"region_id"?:<区域ID>}；
    - 道具结果态：{"prop_id":<道具ID>,"state"?: "held"|"placed"|"not_present"|"unknown","holder_id"?:<角色ID>}（仅使用 prop_id、state、holder_id）；
 6. samples（可选）每项 {"segment_index":<从0编号整数>,"position":"early"|"mid"|"late","framing":{...},"visual_note":<字符串>,"events":[...]}，或用严格小于段长的正整数 "offset_ms" 代替 "position"；
-7. visual 为 {"prompt":<字符串>,"scene":<字符串>,"location":<字符串>,"main_subject":<字符串>,"time_of_day":"day"|"dusk"|"night","camera_movement"?:<字符串>,"clip_transition"?:<字符串>,"context_bridge"?:<字符串>}。
+7. visual 为 {"prompt":<字符串>,"scene":<字符串>,"location":<字符串>,"main_subject":<字符串>,"time_of_day":"day"|"dusk"|"night","camera_movement"?:<字符串>,"clip_transition"?:<字符串>,"context_bridge"?:<字符串>}。当某镜头无对应冻结 `speech` 窗口时，`visual.prompt`、`visual_note` 与 `segments[].motion` 仅描述可见物理动作与神态，不写入带引号的口语台词。
 只输出 {"shots_detail":[...]} JSON 对象。"""
 AUTHOR_DETAIL_PROMPT += "\n" + FRAME_GUIDANCE + "\n" + HANDOFF_GUIDANCE
 

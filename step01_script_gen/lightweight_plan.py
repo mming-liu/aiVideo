@@ -193,7 +193,7 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
    原因、转折、确认、指代所依赖的前文：前提已由前镜声音或明确画面交代的，可保留承接表达；
    前提未呈现时，另选可独立理解的原文片段，并重新核对时长预算。保留主体、否定、条件、因果
    及必保留事实；不得为独立而改写原文。
-3. `facts`：观众必须得到的关键事实（3–12 条）。每条给一个原子事实 `claim`（主体、对象、
+3. `facts`：观众必须得到的关键事实（3–12 条，全章核心事实控制在 12 条以内，次要过渡信息并入对应主事实或节拍 text 中）。每条给一个原子事实 `claim`（主体、对象、
    先后、因果清楚），和一段直接证明它的原文逐字 `evidence`；不要拿同场的别件事作依据。
    - 从原文的因果反查覆盖：下一动作取决于哪条答复、判断、指令或可见结果？若结尾涉及转移，
      交代清楚谁/什么被带走即可，不必拍全准备和途中。别把必要信息只留在事件摘要或节拍目的里。
@@ -1588,7 +1588,7 @@ def _decide_retry_action(
     voice_text = {c for c in codes if c in VOICE_TEXT_CODES}
     voice_owned = vr.VOICE_CODES | voice_text
     permitted = voice_owned | {"carrier_dangling"}
-    if (codes & voice_owned) and codes <= permitted and voice_ctx is not None \
+    if (codes & voice_owned) and (codes - permitted) <= {"lightweight_fact_voice_uncovered"} and voice_ctx is not None \
             and not voice_ctx.get("blocked"):
         return ACTION_VOICE_REPAIR
     if (not carrier_repair_used and isinstance(carrier_diag, dict)
@@ -1613,13 +1613,18 @@ def _decide_retry_action(
     return ACTION_REGENERATE
 
 
-def _build_regen_feedback(problems, voice_ctx=None, *, previous_outline=None) -> str:
+def _build_regen_feedback(problems, voice_ctx=None, *, previous_outline=None, schema_issues=None) -> str:
     """把上一版被拒原因及候选池诊断翻译成重生成时的可执行指令（只描述约束，不引用具体作品）."""
     lines = []
     for p in problems or []:
         reason = str((p or {}).get("reason") or (p or {}).get("code") or "").strip()
         if reason:
             lines.append("- " + reason)
+    _facts_over_max = any("facts_exceeds_maxItems" in str(x) for x in (schema_issues or []))
+    if not _facts_over_max and isinstance(previous_outline, dict) and isinstance(previous_outline.get("facts"), list):
+        _facts_over_max = len(previous_outline["facts"]) > 12
+    if _facts_over_max:
+        lines.append("- 关键事实数量超过上限 12 条：请合并次要过渡事实，将全章核心 `facts` 控制在 12 条以内。")
     if isinstance(voice_ctx, dict):
         rows_by_id = {r["id"]: r for r in (voice_ctx.get("rows") or [])}
         fixable = [
@@ -1729,6 +1734,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                                            _parse_outline_json, plan_acceptance_problems,
                                            round_archive_writer)
     from step01_script_gen import lightweight_voice_repair as vr
+    from step01_script_gen import plan_carrier_repair as pcr
     from step01_script_gen.plan_revision import problem_records
     _dls = [float(x) for x in (deadline_monotonic, run_deadline_at) if x is not None]
     _dl = min(_dls) if _dls else None
@@ -1791,7 +1797,6 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _archive = round_archive_writer()
     _attempts: list = []
     _last_plan = None
-    from step01_script_gen import plan_carrier_repair as pcr
     original = None        # 当前基线：首答，或最近一次被采纳的部分修订
     scope = None
     carrier_scope = None
@@ -1829,12 +1834,13 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         return [_rec("lightweight_voice_unfixable", str(b["id"]), b["reason"])
                 for b in ctx.get("blocked") or []]
 
-    def _reset_regenerate_state(voice_ctx=None, *, previous_outline=None):
+    def _reset_regenerate_state(voice_ctx=None, *, previous_outline=None, schema_issues=None):
         """下一次整稿请求前统一重置整稿链状态（不触碰基线计划、首答记账与单周期载体修订计数）."""
         nonlocal _regen_feedback, original, scope, carrier_scope
         nonlocal _base_codes, _first_ids, _voice_done, _declared
         _regen_feedback = _build_regen_feedback(
             _last_problems, voice_ctx=voice_ctx, previous_outline=previous_outline,
+            schema_issues=schema_issues,
         )
         original, scope, carrier_scope, _base_codes, _first_ids = None, None, None, set(), None
         _voice_done = _declared = False
@@ -1948,7 +1954,11 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                     _last_problems = list(
                         plan_acceptance_problems(_plan, novel_text, budget_max=budget_max) or []
                     )
-                if not _structure_problems:
+                _struct_codes = {
+                    str(p.get("code") or "") if isinstance(p, dict) else str(p or "")
+                    for p in (_structure_problems or [])
+                }
+                if not _structure_problems or _struct_codes <= {"lightweight_fact_voice_uncovered"}:
                     remaining = vr.prepare(
                         _data, novel_text, scope["ids"] if scope else None,
                         budget_max=budget_max,
@@ -1991,9 +2001,9 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             scope = None
             res["revision"]["scope"] = "carrier_" + str(_carrier_diag.get("kind") or "repair")
         elif _action == ACTION_VOICE_REPAIR and scope is None:
-            original, scope, _base_codes = _data, remaining, _codes
-            _first_ids = scope["ids"]
-            res["revision"]["scope"] = scope["scope"]
+            original, scope, _base_codes = _data, (remaining or _carrier_voice_ctx), _codes
+            _first_ids = scope["ids"] if isinstance(scope, dict) else []
+            res["revision"]["scope"] = scope["scope"] if isinstance(scope, dict) else ""
         elif _action_kind == ACTION_VOICE_REPAIR and _action != ACTION_REGENERATE and _plan is not None:
             # 声音修订轮的合法结果成为基线（无残余即完成，有残余则记录进展并报残余）；
             # 编号沿用首答，本整稿链内只允许这一次声音修订
@@ -2073,18 +2083,23 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             _budget_severe_over = (
                 "lightweight_voice_budget" in _cur_regen_codes
                 and isinstance(_regen_voice_ctx, dict)
-                and _ceiling_val > 0
-                and _seconds_val > _ceiling_val + 10.0
+                and (
+                    (_ceiling_val > 0 and _seconds_val > _ceiling_val + 10.0)
+                    or any(vr.row_unrepresentable(r) for r in (_regen_voice_ctx.get("rows") or []))
+                    or bool(_regen_voice_ctx.get("blocked"))
+                )
             )
-            if _exact_repeat or _persistent_repeat or _budget_severe_over:
+            if _exact_repeat or _persistent_repeat or _budget_severe_over or _action_kind == ACTION_CARRIER_REPAIR:
                 _prev_doc = None
-                _prev_regen_sig = None
-                _prev_regen_codes = set()
+                _prev_regen_sig = _cur_regen_sig
+                _prev_regen_codes = _cur_regen_codes
             else:
                 _prev_doc = _data if isinstance(_data, dict) else original
                 _prev_regen_sig = _cur_regen_sig
                 _prev_regen_codes = _cur_regen_codes
-            _reset_regenerate_state(_regen_voice_ctx, previous_outline=_prev_doc)
+            _reset_regenerate_state(
+                _regen_voice_ctx, previous_outline=_prev_doc, schema_issues=_schema_issues,
+            )
             continue
     else:
         if scope and scope.get("blocked") and _last_problems:
