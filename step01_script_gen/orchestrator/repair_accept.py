@@ -584,7 +584,9 @@ def _is_director_visual_fact_field(field_path: str) -> bool:
 
 def _director_g1_visual_fact_closure(before, script, issue,
                                      audit_verified_shots: set[str] | None) -> dict | None:
-    """R10.10-P: three-proof closure for Director visual FACT_MISSING with no closure_condition."""
+    """R10.10-P / R10.10-S2: three-proof closure for Director visual FACT_MISSING with no closure_condition."""
+    from step01_script_gen.repair_fields import _shot_index_of
+
     if getattr(issue, "related_shot_ids", None):
         return None
     condition = normalize_director_closure(getattr(issue, "closure_condition", ""))
@@ -593,8 +595,13 @@ def _director_g1_visual_fact_closure(before, script, issue,
     raw_code = _identity_code(issue)
     if raw_code.removeprefix("model_audit_") != "FACT_MISSING":
         return None
-    sid = str(getattr(issue, "shot_id", "") or "").strip()
-    if not sid or audit_verified_shots is None or sid not in audit_verified_shots:
+    sid = _shot_index_of(getattr(issue, "shot_id", ""))
+    if not sid or audit_verified_shots is None:
+        return None
+    verified_set = {
+        norm for s in audit_verified_shots if (norm := _shot_index_of(s))
+    }
+    if sid not in verified_set:
         return None
     old = _issue_target_shot(before or {}, issue)
     new = _issue_target_shot(script, issue)
@@ -604,7 +611,7 @@ def _director_g1_visual_fact_closure(before, script, issue,
     for target in getattr(issue, "repair_targets", None) or []:
         if not isinstance(target, dict):
             continue
-        t_sid = str(target.get("shot_id") or "").strip()
+        t_sid = _shot_index_of(target.get("shot_id"))
         path = str(target.get("field_path") or "").strip()
         if t_sid != sid or not _is_director_visual_fact_field(path):
             continue

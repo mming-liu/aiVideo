@@ -291,7 +291,7 @@ def _check_weapon_holder(shots: list[dict], hook: dict | None = None,
                     for p in fps_rows:
                         if not isinstance(p, dict):
                             continue
-                        p_text = f"{p.get('label') or ''} {p.get('id') or ''}"
+                        p_text = f"{p.get('appearance') or ''} {p.get('label') or ''} {p.get('id') or ''}"
                         if not any(w in p_text for w in _ALL_W):
                             continue
                         p_state = str(p.get("state") or "").strip().lower()

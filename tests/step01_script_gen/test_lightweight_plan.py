@@ -1389,3 +1389,66 @@ def test_r10_10_f2_short_evidence_exact_match_rejects_partial_hits():
         }
         probs = lw.answer_problems(ans)
         assert any(p.get("code") == "lightweight_fact_voice_uncovered" for p in probs), (evid, voice, probs)
+
+
+def test_r10_10_s4_invalid_voice_kind_inner_monologue_does_not_cascade():
+    ans = _answer()
+    ans["events"][0]["beats"][1].update(
+        text="老船夫暗自思忖",
+        voice_kind="inner_monologue",
+        voice_text="天黑之前必须赶到渡口。",
+        speaker="老船夫",
+        voice_delivery="inner_monologue",
+    )
+    ans["facts"][0] = {
+        "claim": "老船夫心里盘算天黑前赶到渡口",
+        "evidence": "天黑之前必须赶到渡口。",
+        "event": 1,
+        "beat": 2,
+        "carrier": "voice",
+    }
+
+    probs = lw.answer_problems(ans)
+    vk_probs = [p for p in probs if p.get("code") == "lightweight_voice_kind_invalid"]
+    assert len(vk_probs) == 1, probs
+    assert "voice_delivery" in vk_probs[0]["reason"]
+    assert "inner_monologue" in vk_probs[0]["reason"]
+    assert "narration" in vk_probs[0]["reason"]
+    assert not any("给了 voice_text 却标 voice_kind=none" in str(p.get("reason") or "") for p in probs), probs
+    assert not any(
+        p.get("code") == "lightweight_fact_carrier_invalid" and "没有声音" in str(p.get("reason") or "")
+        for p in probs
+    ), probs
+
+    # Adversarial 1: explicit voice_kind="none" with non-empty voice_text must still be flagged.
+    ans_none = _answer()
+    ans_none["events"][0]["beats"][1].update(voice_kind="none", voice_text="这么晚了，你要去哪里？")
+    probs_none = lw.answer_problems(ans_none)
+    assert any(
+        p.get("code") == "lightweight_voice_kind_invalid"
+        and "给了 voice_text 却标 voice_kind=none" in str(p.get("reason") or "")
+        for p in probs_none
+    ), probs_none
+
+    # Adversarial 2: invalid voice_kind with empty voice_text must still mark the beat silent for carrier checks.
+    ans_empty = _answer()
+    ans_empty["events"][0]["beats"][1].update(voice_kind="inner_monologue", voice_text="")
+    ans_empty["facts"][0] = {
+        "claim": "老船夫心里盘算",
+        "evidence": "老船夫抬头打量阿青",
+        "event": 1,
+        "beat": 2,
+        "carrier": "voice",
+    }
+    probs_empty = lw.answer_problems(ans_empty)
+    assert any(p.get("code") == "lightweight_voice_kind_invalid" for p in probs_empty), probs_empty
+    assert any(
+        p.get("code") == "lightweight_fact_carrier_invalid" and "没有声音" in str(p.get("reason") or "")
+        for p in probs_empty
+    ), probs_empty
+
+    # Prompt contains positive guidance distinguishing voice_kind and voice_delivery.
+    assert "voice_kind" in lw.LIGHTWEIGHT_PROMPT
+    assert "voice_delivery" in lw.LIGHTWEIGHT_PROMPT
+    assert "inner_monologue" in lw.LIGHTWEIGHT_PROMPT
+    assert "narration" in lw.LIGHTWEIGHT_PROMPT

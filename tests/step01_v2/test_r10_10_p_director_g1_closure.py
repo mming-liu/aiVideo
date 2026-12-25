@@ -143,3 +143,80 @@ def test_r10_10_p_visual_fact_missing_never_bypasses_structured_predicate():
     )
     assert len(still) == 1
     assert closures == []
+
+
+def test_r10_10_s2_verify_only_audit_verified_shots_excludes_unchanged_neighbors():
+    from step01_script_gen.orchestrator.commit import _audit_verified_shots_for_g1
+
+    script = _make_shots("马场内骏马成列，头戴秀才巾、身着青衫的主角色意气渐盛，府学报喜匾额可见")
+    script["shots"].append({"index": 5, "ff_desc": "街口", "lf_desc": "街口尾", "motion_desc": "停", "prompt": "街口"})
+    prev_script = _make_shots("马场内骏马成列，主角色意气渐盛，远处货栈繁忙")
+    issue_on_4 = _fact_missing_issue()
+
+    # verify_only=True: neighbor shot 4 is in audit_delta.scope but NOT in changed_shots_now.
+    audit_verify_only = {
+        "status": "ok",
+        "truncated": False,
+        "audit_delta": {"verify_only": True, "scope": [3, 4, 5]},
+    }
+    verified = _audit_verified_shots_for_g1(audit_verify_only, script, {"shot_5"})
+    assert verified == {"5"}
+
+    closures: list[dict] = []
+    still = ra._g1_unclosed_issues(
+        [issue_on_4],
+        set(),
+        script,
+        prev_det_families=set(),
+        now_det_families=set(),
+        det_checked=True,
+        prev_script=prev_script,
+        director=True,
+        director_closures=closures,
+        audit_verified_shots=verified,
+    )
+    assert len(still) == 1
+    assert closures == []
+
+    # Full delta re-audit (verify_only=False): entire scope is verified.
+    audit_full_delta = {
+        "status": "ok",
+        "truncated": False,
+        "audit_delta": {"verify_only": False, "scope": [3, "shot_4", 5]},
+    }
+    assert _audit_verified_shots_for_g1(audit_full_delta, script, {"5"}) == {"3", "4", "5"}
+
+    # Failed or truncated audit: nothing is verified.
+    assert _audit_verified_shots_for_g1({"status": "error", "truncated": False}, script, {"4"}) == set()
+    assert _audit_verified_shots_for_g1({"status": "ok", "truncated": True}, script, {"4"}) == set()
+
+
+def test_r10_10_s2_visual_fact_missing_normalizes_shot_prefix_ids():
+    prev_script = _make_shots("马场内骏马成列，主角色意气渐盛，远处货栈繁忙")
+    curr_script = _make_shots("马场内骏马成列，头戴秀才巾、身着青衫的主角色意气渐盛，府学报喜匾额可见")
+
+    for issue_sid, target_sid, verified_set in (
+        ("shot_4", "shot_4", {"shot_4"}),
+        ("shot_4", "4", {"4"}),
+        ("4", "shot_4", {"shot_4"}),
+    ):
+        issue = _fact_missing_issue()
+        issue.shot_id = issue_sid
+        issue.repair_targets = [{"shot_id": target_sid, "field_path": "lf_desc"}]
+        closures: list[dict] = []
+        still = ra._g1_unclosed_issues(
+            [issue],
+            set(),
+            curr_script,
+            prev_det_families=set(),
+            now_det_families=set(),
+            det_checked=True,
+            prev_script=prev_script,
+            director=True,
+            director_closures=closures,
+            audit_verified_shots=verified_set,
+        )
+        assert still == [], (issue_sid, target_sid, verified_set)
+        assert len(closures) == 1
+        assert closures[0]["shot_id"] == "4"
+        assert closures[0]["criterion"] == "visual_fact_reaudited"

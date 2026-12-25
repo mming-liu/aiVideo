@@ -488,3 +488,98 @@ def test_r10_10_r_time_of_day_repair_and_enum_validation():
     )
     assert updated_bad is None
     assert outcomes_bad[0]["status"] != "accepted"
+
+
+def test_r10_10_s1_weapon_holder_reads_real_compiled_appearance():
+    from step01_script_gen.validation_parts.props_weapons import _check_weapon_holder
+
+    ir, plan = fresh_director2()
+    ir["props"].append({"id": "short_blade", "label": "短刃"})
+    ir["initial"]["props"]["short_blade"] = {"state": "held", "actor_id": "staff"}
+    ir["shots"][0]["frames"]["first"]["visual_note"] = "寒光一闪，短刃直指前方。"
+
+    compiled = compile_chapter(ir, plan)
+    blade_rows = [
+        r for r in compiled["shots"][0]["frame_prop_states"]["ff"]
+        if r.get("id") == "short_blade"
+    ]
+    assert len(blade_rows) == 1
+    assert blade_rows[0]["appearance"] == "短刃"
+    assert "label" not in blade_rows[0]
+
+    assert _check_weapon_holder(compiled["shots"], None)["issues"] == []
+
+    # Adversarial: when the weapon prop is marked not_present or omitted, weapon_holder still fires.
+    tampered_not_present = deepcopy(compiled["shots"])
+    for row in tampered_not_present[0]["frame_prop_states"]["ff"]:
+        if row.get("id") == "short_blade":
+            row["state"] = "not_present"
+    assert any(
+        "weapon_holder" in str(x) or "短刃" in str(x)
+        for x in _check_weapon_holder(tampered_not_present, None)["issues"]
+    )
+
+    tampered_omitted = deepcopy(compiled["shots"])
+    tampered_omitted[0]["frame_prop_states"]["ff"] = [
+        row for row in tampered_omitted[0]["frame_prop_states"]["ff"]
+        if row.get("id") != "short_blade"
+    ]
+    assert any(
+        "weapon_holder" in str(x) or "短刃" in str(x)
+        for x in _check_weapon_holder(tampered_omitted, None)["issues"]
+    )
+
+
+def test_r10_10_s3_projection_diff_tracks_prompt_and_zero_auth_sets_last_rejection():
+    ir, plan = fresh_director2()
+
+    def _prompt_patch(_packet):
+        return {
+            "operations": [
+                {"path": "shots[0].visual.prompt", "value": "更新后的总构图提示词，光影层次清晰。"}
+            ]
+        }
+
+    repair = repair_mod.DirectorRepair(
+        ir, plan, request_compile_patch=None, request_audit_patch=_prompt_patch, audit_limit=2,
+    )
+    compiled = repair.compile_initial()
+    rev, _ = repair_mod._projection_revision(compiled)
+    blocking = [{
+        "code": "VISUAL_DETAIL",
+        "severity": "blocking",
+        "shot_id": 1,
+        "entity_id": "e1",
+        "field_path": "prompt",
+        "source_revision": rev,
+        "repair_targets": [{"shot_id": "1", "field_path": "prompt"}],
+    }]
+    updated, outcomes, acc = repair.repair_audit_batches(
+        compiled, blocking, round_no=1, require_source_revision=True,
+    )
+    assert updated is not None, f"expected accepted patch, got outcomes={outcomes} acc={acc}"
+    assert acc["projection_changed_shots"] == [1]
+    assert acc["noop_projection_operations"] == 0
+
+    # Zero-batch / authorized == 0 must overwrite stale last_rejection with 'no_authorized_targets'.
+    repair_none = repair_mod.DirectorRepair(
+        ir, plan, request_compile_patch=None, request_audit_patch=_prompt_patch, audit_limit=2,
+    )
+    compiled_none = repair_none.compile_initial()
+    rev_none, _ = repair_mod._projection_revision(compiled_none)
+    repair_none.last_rejection = "stale_error"
+    unauth_blocking = [{
+        "code": "UNMAPPED_ISSUE",
+        "severity": "blocking",
+        "shot_id": 1,
+        "entity_id": "e1",
+        "field_path": "duration_sec",
+        "source_revision": rev_none,
+        "repair_targets": [{"shot_id": "1", "field_path": "duration_sec"}],
+    }]
+    res_none, _o_none, acc_none = repair_none.repair_audit_batches(
+        compiled_none, unauth_blocking, round_no=1, require_source_revision=True,
+    )
+    assert res_none is None
+    assert acc_none["authorized"] == 0
+    assert repair_none.last_rejection == "no_authorized_targets"

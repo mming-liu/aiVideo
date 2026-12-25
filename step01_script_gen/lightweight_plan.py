@@ -174,7 +174,7 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
    - `purpose`：这条节拍让观众知道什么；
    - `source`：**逐字**取自原文的一段依据（一字不改）；
    - `voice_kind`：这条节拍有没有声音——`none`（纯画面）/ `dialogue`（人物说出口的台词）/
-     `narration`（原文叙述句作旁白）；
+     `narration`（原文叙述句作旁白）；`voice_kind` 仅取 `none`/`dialogue`/`narration`，内心独白在 `voice_delivery` 填 `inner_monologue` 并配 `voice_kind="narration"`；
    - `voice_text`：有声音时，**逐字**取自原文、一字不改的那句话（台词只取引号里说出口的
      内容，不带「某某道：」）；没有声音时给空串；
    - `speaker`：台词的说话人，或 `inner_monologue` 对应的内心发声角色；按原文依据填角色名，
@@ -326,15 +326,19 @@ def answer_problems(
             if not _s(_b.get("text")):
                 _p.append(_rec("lightweight_beat_invalid", _bp + ".text", "节拍缺画面正文"))
             _vk = _s(_b.get("voice_kind")) or "none"
-            if _vk not in ("none", "dialogue", "narration"):
-                _p.append(_rec("lightweight_voice_kind_invalid", _bp + ".voice_kind",
-                               "voice_kind 只能是 none/dialogue/narration（现在 %r）" % _vk))
-                _vk = "none"
+            _vk_invalid = _vk not in ("none", "dialogue", "narration")
+            if _vk_invalid:
+                _p.append(_rec(
+                    "lightweight_voice_kind_invalid",
+                    _bp + ".voice_kind",
+                    "voice_kind 只能是 none/dialogue/narration（现在 %r）；"
+                    "内心独白请把 voice_delivery 设为 inner_monologue，voice_kind 设为 narration" % _vk,
+                ))
             _vt = _s(_b.get("voice_text"))
-            if _vk != "none" and not _vt:
+            if not _vk_invalid and _vk != "none" and not _vt:
                 _p.append(_rec("lightweight_voice_text_missing", _bp + ".voice_text",
                                "有声音的节拍必须给逐字 `voice_text`"))
-            if _vk == "none" and _vt:
+            if not _vk_invalid and _vk == "none" and _vt:
                 _p.append(_rec("lightweight_voice_kind_invalid", _bp + ".voice_kind",
                                "给了 voice_text 却标 voice_kind=none"))
             if _vk == "dialogue" and not _s(_b.get("speaker")):
@@ -363,7 +367,7 @@ def answer_problems(
                     _p.append(_rec("lightweight_voice_truncated", _bp + ".voice_text",
                                    "台词/旁白以「%s」结尾，疑似半句截断，须补全至句末标点"
                                    "或重选完整句" % _tail))
-            _kinds.append(_vk)
+            _kinds.append("none" if (_vk_invalid and not _vt) else _vk)
         _beats_per_event.append(_kinds)
     _facts = answer.get("facts")
     if not isinstance(_facts, list) or not _facts:

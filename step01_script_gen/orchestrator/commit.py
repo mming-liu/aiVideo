@@ -73,6 +73,41 @@ def _pre_audit_det_stable_id(rec: dict | None) -> tuple[str, str, str, str, str]
     )
 
 
+def _audit_verified_shots_for_g1(
+    audit: "dict | None",
+    script: "dict | None",
+    changed_shots_now: "set | list | tuple | None" = None,
+) -> set[str]:
+    """R10.10-P / R10.10-S2: normalized shot IDs genuinely verified by this audit pass."""
+    audit_ok = (
+        isinstance(audit, dict)
+        and str(audit.get("audit_status") or audit.get("status") or "") == "ok"
+        and not bool(audit.get("truncated"))
+    )
+    if not audit_ok:
+        return set()
+    delta = audit.get("audit_delta")
+    if isinstance(delta, dict):
+        if delta.get("verify_only") is True:
+            return {
+                norm
+                for s in (changed_shots_now or ())
+                if (norm := _mfa._shot_index_of(s))
+            }
+        if isinstance(delta.get("scope"), list):
+            return {
+                norm
+                for s in delta["scope"]
+                if (norm := _mfa._shot_index_of(s))
+            }
+    return {
+        norm
+        for s in ((script or {}).get("shots") or [])
+        if isinstance(s, dict) and s.get("index") is not None
+        and (norm := _mfa._shot_index_of(s.get("index")))
+    }
+
+
 def _has_director_targets(director_repair, script: dict, records: list) -> bool:
     if hasattr(director_repair, "source_for"):
         return bool(director_repair.has_authorized_targets(script, records, require_source_revision=True))
@@ -2012,21 +2047,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         _g1_flaky: list = []
         _g1_unclosed: list = []
         _g1_director_records: list = []
-        _audit_ok_for_g1 = (
-            isinstance(audit, dict)
-            and str(audit.get("audit_status") or audit.get("status") or "") == "ok"
-            and not bool(audit.get("truncated"))
-        )
-        if not _audit_ok_for_g1:
-            _audit_verified_shots: set[str] = set()
-        elif isinstance(audit.get("audit_delta"), dict) and isinstance(audit["audit_delta"].get("scope"), list):
-            _audit_verified_shots = {str(s) for s in audit["audit_delta"]["scope"]}
-        else:
-            _audit_verified_shots = {
-                str(s.get("index"))
-                for s in (script.get("shots") or [])
-                if isinstance(s, dict) and s.get("index") is not None
-            }
+        _audit_verified_shots = _audit_verified_shots_for_g1(audit, script, _changed_shots_now)
         if director_repair is not None:
             # Later repairs can undo a previously witnessed ledger fact. Recheck
             # all watched bindings on each new revision, not just residual issues.

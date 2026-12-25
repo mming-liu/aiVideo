@@ -1099,14 +1099,24 @@ def detect_semantic_regressions(
     return regressions
 
 
+# `director_frame_views` is intentionally excluded so clearing `visible_actor_ids` on a
+# `coverage="full"` frame (leaving `frame_layouts`/`frame_coverage` unchanged) stays a noop per R10.10-O6.
 _PROJECTION_DIFF_FIELDS = (
     "frame_layouts",
     "frame_prop_states",
+    "frame_coverage",
+    "frame_assets",
     "ff_desc",
     "lf_desc",
+    "prompt",
+    "motion_desc",
+    "motion_segments",
     "keyframes",
     "director_prop_availability",
     "director_state_delta",
+    "director_vehicle_locations",
+    "spatial_transitions",
+    "director_required_handoffs",
     "time_of_day",
 )
 
@@ -1759,6 +1769,7 @@ class DirectorRepair:
           new candidate before calling `repair_audit_candidate`.
         - Never counts `accepted` or raw blocking-count drop alone as `verified_resolved`.
         """
+        self.last_rejection = ""
         self._last_batch_replay_steps = []
         from step01_script_gen.rule_registry import classify_issue_responsibility
 
@@ -2050,6 +2061,8 @@ class DirectorRepair:
             for ev in self.audit_telemetry
             if ev.get("kind") in ("semantic_regression_rejected", "accepted_patch") and ev.get("round") == round_no
         ))
+        if not any_accepted and int(accounting.get("authorized") or 0) == 0 and not self.last_rejection:
+            self.last_rejection = "no_authorized_targets"
         self.last_repair_accounting = accounting
         return (current if any_accepted else None), outcomes, accounting
 
