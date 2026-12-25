@@ -3907,6 +3907,13 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
     issues.extend(_adjacent_duplicate_issues(script))
     targets = [("hook", script.get("hook"))] if isinstance(script.get("hook"), dict) else []
     targets += [(s.get("index", i + 1), s) for i, s in enumerate(script.get("shots") or [])]
+    # R10.10-O2b: reuse _build_character_canonical_map() so collect_structured_issues
+    # passes registered aliases / global address_forms into _frame_layout_desc_contradiction_issues.
+    _canon_map = _build_character_canonical_map(script.get("characters"))
+    _actor_aliases: dict[str, list[str]] = {}
+    for _alias, _canon in _canon_map.items():
+        if _alias != _canon and len(_alias) >= 2:
+            _actor_aliases.setdefault(_canon, []).append(_alias)
     for shot_id, shot in targets:
         if not isinstance(shot, dict):
             continue
@@ -3927,7 +3934,7 @@ def collect_structured_issues(script: dict, blocking_categories: set[str],
         issues.extend(_audio_cue_narration_issues(script, shot, shot_id))
         issues.extend(_ff_lf_near_duplicate_issues(shot, shot_id))
         issues.extend(_ff_lf_static_layout_issues(shot, shot_id))
-        issues.extend(_frame_layout_desc_contradiction_issues(shot, shot_id))
+        issues.extend(_frame_layout_desc_contradiction_issues(shot, shot_id, actor_aliases=_actor_aliases))
         issues.extend(_speech_duration_issues(script, shot, shot_id))
         issues.extend(_offscreen_name_leak_issues(script, shot, shot_id))
     # Q07 S1-5：脚本级 advisory（旧格式 support.id 未登记 / 载具缺尺寸），

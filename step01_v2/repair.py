@@ -1542,15 +1542,26 @@ class DirectorRepair:
                         upd_s, comp_s, _ledg_s = best_state
                         changed_shots = _compute_changed_shots(original, upd_s)
                         if changed_shots:
+                            proj_changed_shots = _compute_projection_changed_shots(candidate, comp_s)
                             ops_effective = sum(
                                 1 for op in accepted_ops
                                 if isinstance(op, dict)
                                 and any(f"shots[{s - 1}]" in str(op.get("path") or "") for s in changed_shots)
                             )
+                            noop_proj_ops = sum(
+                                1 for op in accepted_ops
+                                if isinstance(op, dict)
+                                and any(f"shots[{s - 1}]" in str(op.get("path") or "") for s in changed_shots)
+                                and not any(f"shots[{s - 1}]" in str(op.get("path") or "") for s in proj_changed_shots)
+                            )
                             dropped_ops = ops_returned - len(accepted_ops)
                             self.last_batch_effect = {
                                 "operations_returned": ops_returned,
                                 "operations_effective": ops_effective,
+                                "operations_applied": ops_effective,
+                                "projection_changed_shots": proj_changed_shots,
+                                "noop_projection_operations": noop_proj_ops,
+                                "salvaged_operations": len(accepted_ops),
                                 "dropped_operations": dropped_ops,
                                 "dropped_shots": dropped_shots,
                                 "changed_shots": changed_shots,
@@ -1579,6 +1590,10 @@ class DirectorRepair:
                                 "after_ir_sha256": plan_digest(upd_s),
                                 "operations_returned": ops_returned,
                                 "operations_effective": ops_effective,
+                                "operations_applied": ops_effective,
+                                "projection_changed_shots": proj_changed_shots,
+                                "noop_projection_operations": noop_proj_ops,
+                                "salvaged_operations": len(accepted_ops),
                                 "dropped_operations": dropped_ops,
                                 "dropped_shots": dropped_shots,
                                 "changed_shots": changed_shots,

@@ -388,3 +388,45 @@ def test_r10_10_o7_weapon_holder_reads_v2_frame_prop_states():
     shot_floating = deepcopy(shot_held)
     shot_floating["frame_prop_states"]["ff"] = [{"id": "dagger", "label": "短刃", "state": "unknown", "holder": ""}]
     assert any("weapon_holder" in str(x) or "短刃" in str(x) for x in _check_weapon_holder([shot_floating], None)["issues"])
+
+
+def test_r10_10_o2b_collect_structured_issues_passes_script_character_aliases():
+    from step01_script_gen.quality_issues import collect_structured_issues
+
+    # Real V2 shape: frame_layouts.lf has NO `aliases` field; aliases live in script["characters"].
+    script_ok = {
+        "characters": [
+            {
+                "identifier": "杨府肖管事",
+                "name": "杨府肖管事",
+                "aliases": ["肖管事"],
+                "address_forms": [{"term": "老肖", "by": ""}],
+            }
+        ],
+        "shots": [
+            {
+                "index": 1,
+                "duration_sec": 4.0,
+                "ff_desc": "杨府肖管事站在岸边。",
+                "lf_desc": "只剩肖管事立于岸边，目送马车远去。",
+                "frame_layouts": {
+                    "ff": [{"name": "杨府肖管事", "on_screen": True}],
+                    "lf": [{"name": "杨府肖管事", "on_screen": True}],
+                },
+            }
+        ],
+    }
+    issues_ok, _failed, _ver = collect_structured_issues(
+        script_ok, set(), set(), checklist_runner=lambda _s: {"results": {}},
+    )
+    assert not any(
+        i.code == "frame_layout_desc_contradiction" for i in issues_ok
+    ), issues_ok
+
+    # Adversarial: truly empty shot with no named actor or alias -> MUST still report.
+    script_empty = deepcopy(script_ok)
+    script_empty["shots"][0]["lf_desc"] = "水面上只剩空船漂浮。"
+    issues_empty, _failed2, _ver2 = collect_structured_issues(
+        script_empty, set(), set(), checklist_runner=lambda _s: {"results": {}},
+    )
+    assert any(i.code == "frame_layout_desc_contradiction" for i in issues_empty)
