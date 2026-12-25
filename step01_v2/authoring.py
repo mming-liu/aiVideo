@@ -109,6 +109,7 @@ _SHOT_COMPILE_REPAIR_CODES = frozenset({
     "SPEAKER_VISIBILITY_CONFLICT",
     "INVALID_PROP_STATE",
     "INVALID_ACTOR_LIFECYCLE",
+    "INVALID_IR",
 })
 _IMMUTABLE_SHOT_FIELDS = ("id", "beat_refs", "duration_ms", "segments", "mouth_blocks", "visual", "timeline", "handoffs")
 _SHOT_INDEX_RE = re.compile(r"^shots\[(\d+)\]\.")
@@ -338,6 +339,24 @@ def _authorized_absent_visible_actor_ids(
     return authorized
 
 
+def _is_repairable_frame_invalid_ir(exc: SpatialIrError) -> bool:
+    """R10.10-J: narrow allowlist for frame-scoped INVALID_IR single-shot repair.
+
+    Routes only:
+    - `frames.<key>.framing.additional_views[i]` schema errors;
+    - errors directly on the frame object itself (e.g. `samples[i]` missing `segment_index`).
+    Leaves direct `.events` and direct `.framing` INVALID_IR on existing paths.
+    """
+    if getattr(exc, "code", None) != "INVALID_IR":
+        return False
+    path = exc.path or ""
+    if _FRAME_PATH_RE.match(path) is None:
+        return False
+    if ".framing.additional_views[" in path:
+        return True
+    return ".framing" not in path and ".events" not in path
+
+
 def _single_shot_authorization(
     original_shot,
     shot_idx,
@@ -429,11 +448,23 @@ def _single_shot_authorization(
                     allow_event_on_speaker = True
                     allowed_event_ops = ["move"]
 
+    allow_event_on_invalid_ir = False
+    allow_frame_keys_on_invalid_ir = False
+    if _is_repairable_frame_invalid_ir(exc) and target_frame_key is not None:
+        _path = exc.path or ""
+        if ".framing.additional_views[" in _path:
+            is_framing_code = True
+            allowed_framing_keys = {target_frame_key}
+        else:
+            allow_frame_keys_on_invalid_ir = True
+
     fields: list[str] = []
     if is_framing_code:
         fields.append("framing")
-    if is_state_code or allow_event_on_visible or allow_event_on_speaker:
+    if is_state_code or allow_event_on_visible or allow_event_on_speaker or allow_event_on_invalid_ir:
         fields.append("events")
+    if allow_frame_keys_on_invalid_ir:
+        fields.append("frame_keys")
     if allowed_speech_index is not None:
         fields.append("speech.speaker_visibility")
     frame_keys = sorted(allowed_framing_keys) if allowed_framing_keys is not None else (
@@ -454,6 +485,8 @@ def _single_shot_authorization(
         "is_framing_code": is_framing_code,
         "allow_event_on_visible": allow_event_on_visible,
         "allow_event_on_speaker": allow_event_on_speaker,
+        "allow_event_on_invalid_ir": allow_event_on_invalid_ir,
+        "allow_frame_keys_on_invalid_ir": allow_frame_keys_on_invalid_ir,
         "is_timeline_boundary": is_timeline_boundary,
         "authorized_fields": fields,
         # R9.3-E / R9.5-B unified structured authorization contract
@@ -644,15 +677,18 @@ def _validate_single_shot_patch(
     is_framing_code = auth["is_framing_code"]
     allow_event_on_visible = auth["allow_event_on_visible"]
     allow_event_on_speaker = auth["allow_event_on_speaker"]
+    allow_event_on_invalid_ir = bool(auth.get("allow_event_on_invalid_ir"))
+    allow_frame_keys_on_invalid_ir = bool(auth.get("allow_frame_keys_on_invalid_ir"))
     allowed_event_ops = auth["allowed_event_ops"]
 
     for (fkey, ofr), (_, cfr) in zip(orig_entries, cand_entries):
-        if set(cfr.keys()) != set(ofr.keys()):
-            raise SpatialIrError(
-                "LOCAL_REPAIR_REJECTED",
-                exc.path,
-                f"Single-shot repair cannot add or delete keys on frames.{fkey}",
-            ) from exc
+        if not (exc.code == "INVALID_IR" and allow_frame_keys_on_invalid_ir and fkey == target_frame_key):
+            if set(cfr.keys()) != set(ofr.keys()):
+                raise SpatialIrError(
+                    "LOCAL_REPAIR_REJECTED",
+                    exc.path,
+                    f"Single-shot repair cannot add or delete keys on frames.{fkey}",
+                ) from exc
         for locked_key in ("visual_note", "handoff_marks", "intent", "segment_index", "position", "offset_ms"):
             if locked_key in ofr and cfr.get(locked_key) != ofr.get(locked_key):
                 raise SpatialIrError(
@@ -676,7 +712,12 @@ def _validate_single_shot_patch(
                 ) from exc
         # Check events permissions
         if cfr.get("events") != ofr.get("events"):
-            if not (is_state_code or allow_event_on_visible or allow_event_on_speaker):
+            if not (
+                is_state_code
+                or allow_event_on_visible
+                or allow_event_on_speaker
+                or (allow_event_on_invalid_ir and fkey == target_frame_key)
+            ):
                 raise SpatialIrError(
                     "LOCAL_REPAIR_REJECTED",
                     exc.path,
@@ -1231,15 +1272,26 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                     continue
             if (request_patch is not None
                     and source.get("schema") == DIRECTOR_SCHEMA
-                    and exc.code in _SHOT_COMPILE_REPAIR_CODES):
+                    and exc.code in _SHOT_COMPILE_REPAIR_CODES
+                    and (exc.code != "INVALID_IR" or _is_repairable_frame_invalid_ir(exc))):
                 m = _SHOT_INDEX_RE.match(exc.path or "")
                 if m is not None:
                     shot_idx = int(m.group(1))
                     if 0 <= shot_idx < len(current.get("shots", ())):
                         orig_shot = current["shots"][shot_idx]
                         prev_shot = current["shots"][shot_idx - 1] if shot_idx > 0 else None
-                        shot_errors = collect_shot_intent_errors(current, shot_idx)
-                        state_before = _frame_state_before(current, shot_idx)
+                        if exc.code == "INVALID_IR":
+                            try:
+                                shot_errors = collect_shot_intent_errors(current, shot_idx)
+                            except SpatialIrError:
+                                shot_errors = []
+                            try:
+                                state_before = _frame_state_before(current, shot_idx)
+                            except SpatialIrError:
+                                state_before = {}
+                        else:
+                            shot_errors = collect_shot_intent_errors(current, shot_idx)
+                            state_before = _frame_state_before(current, shot_idx)
                         auth = _single_shot_authorization(
                             orig_shot,
                             shot_idx,

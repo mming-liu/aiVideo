@@ -582,3 +582,114 @@ def test_r10_10_f2_block_fallback_preserves_saved_audit_rev_and_survives_csr_err
     assert payload["saved_audit_input_revision"] == "orig-audit-in-rev"
     assert payload["script_revision"] == ""
     assert payload["audit_input_revision"] == ""
+
+
+# ---------------------------------------------------------------------------
+# R10.10-J regression tests (frame-scoped single-shot INVALID_IR repair)
+# ---------------------------------------------------------------------------
+
+
+def test_r10_10_j_invalid_ir_additional_views_extra_key_repaired_in_place():
+    from step01_v2.authoring import compile_with_local_repair
+
+    ir, plan = fresh_director2()
+    ir["spaces"].append({
+        "id": "annex", "kind": "area", "regions": [{"id": "corner"}],
+    })
+    ir["shots"][0]["frames"]["first"]["framing"] = deepcopy(
+        ir["shots"][0]["frames"]["first"]["framing"]
+    )
+    ir["shots"][0]["frames"]["first"]["framing"]["additional_views"] = [
+        {
+            "space_id": "annex",
+            "coverage": "partial",
+            "included_regions": ["corner"],
+            "regions_complete": True,
+            "visible_actor_ids": ["guest"],  # unsupported extra key inside additional_views[0]
+        }
+    ]
+    packets: list[dict] = []
+
+    def _patch(packet: dict) -> dict:
+        packets.append(packet)
+        fixed = deepcopy(packet["shot"])
+        fixed["frames"]["first"]["framing"]["additional_views"][0].pop("visible_actor_ids", None)
+        return {"shot_index": packet["shot_index"], "shot": fixed}
+
+    compiled, repaired = compile_with_local_repair(ir, plan, _patch, limit=2)
+    assert compiled is not None
+    assert len(packets) == 1
+    assert packets[0]["repair_kind"] == "single_shot_compile_repair"
+    assert "visible_actor_ids" not in repaired["shots"][0]["frames"]["first"]["framing"]["additional_views"][0]
+
+
+def test_r10_10_j_invalid_ir_sample_missing_segment_index_repaired_in_place():
+    from step01_v2.authoring import compile_with_local_repair
+
+    ir, plan = fresh_director2()
+    ir["shots"][0]["frames"]["samples"] = [
+        {
+            # missing required `segment_index`
+            "position": "mid",
+            "framing": deepcopy(ir["shots"][0]["frames"]["first"]["framing"]),
+            "visual_note": "样本帧描述",
+            "events": [],
+        }
+    ]
+    packets: list[dict] = []
+
+    def _patch(packet: dict) -> dict:
+        packets.append(packet)
+        fixed = deepcopy(packet["shot"])
+        fixed["frames"]["samples"][0]["segment_index"] = 0
+        return {"shot_index": packet["shot_index"], "shot": fixed}
+
+    compiled, repaired = compile_with_local_repair(ir, plan, _patch, limit=2)
+    assert compiled is not None
+    assert len(packets) == 1
+    assert packets[0]["repair_kind"] == "single_shot_compile_repair"
+    assert repaired["shots"][0]["frames"]["samples"][0]["segment_index"] == 0
+
+
+def test_r10_10_j_invalid_ir_blocks_cross_frame_tamper_and_non_frame_paths():
+    import pytest
+
+    from step01_v2.authoring import _validate_single_shot_patch, compile_with_local_repair
+    from step01_v2.compiler import SpatialIrError
+
+    ir, plan = fresh_director2()
+    orig_shot = deepcopy(ir["shots"][0])
+    orig_shot["frames"]["samples"] = [
+        {
+            "position": "mid",
+            "framing": deepcopy(orig_shot["frames"]["first"]["framing"]),
+            "visual_note": "样本帧描述",
+            "events": [],
+        }
+    ]
+    exc = SpatialIrError(
+        "INVALID_IR",
+        "shots[0].frames.samples[0]",
+        "Missing fields ['segment_index']; unsupported fields []",
+    )
+    # 1. Tampering with frames.first.visual_note while repairing samples[0] must be rejected.
+    bad_shot = deepcopy(orig_shot)
+    bad_shot["frames"]["samples"][0]["segment_index"] = 0
+    bad_shot["frames"]["first"]["visual_note"] = "tampered!"
+    with pytest.raises(SpatialIrError) as ei:
+        _validate_single_shot_patch(orig_shot, {"shot_index": 0, "shot": bad_shot}, 0, exc)
+    assert ei.value.code == "LOCAL_REPAIR_REJECTED"
+
+    # 2. Non-frame-path INVALID_IR (top-level shot missing duration_ms) must NOT enter single-shot repair.
+    ir_bad = deepcopy(ir)
+    del ir_bad["shots"][0]["duration_ms"]
+    packets: list[dict] = []
+
+    def _never_patch(packet: dict) -> dict:
+        packets.append(packet)
+        return {"abstain": True}
+
+    with pytest.raises(SpatialIrError) as ei2:
+        compile_with_local_repair(ir_bad, plan, _never_patch, limit=2)
+    assert ei2.value.code == "INVALID_IR"
+    assert packets == []
