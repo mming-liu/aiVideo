@@ -272,6 +272,48 @@ def _allowed_framing_keys(original_shot, shot_idx, exc, orig_entries=None):
     return target_frame_key, allowed_framing_keys
 
 
+def _authorized_absent_visible_actor_ids(
+    original_shot,
+    exc,
+    state_before: dict | None,
+    target_frame_key: str | None,
+) -> list[str]:
+    """Return every absent actor visible in the exception's target frame.
+
+    R10.10-D: one VISIBLE_ACTOR_WITHOUT_COVERAGE error only names the first
+    absent actor, but the same frame may list several actors that all need an
+    enter event. Use the compiler-replayed entry state and the original frame's
+    visible_actor_ids to authorize those co-absent actors specifically.
+    """
+    if (
+        getattr(exc, "code", None) != "VISIBLE_ACTOR_WITHOUT_COVERAGE"
+        or "currently absent" not in str(exc)
+        or not isinstance(state_before, dict)
+        or not isinstance(target_frame_key, str)
+        or not target_frame_key
+        or not isinstance(original_shot, dict)
+    ):
+        return []
+    state_actors = state_before.get("actors")
+    if not isinstance(state_actors, dict) or not isinstance(original_shot.get("frames"), dict):
+        return []
+    target_frame = dict(_ordered_frame_entries(original_shot)).get(target_frame_key)
+    framing = target_frame.get("framing") if isinstance(target_frame, dict) else None
+    if not isinstance(framing, dict):
+        return []
+    visible_actor_ids = framing.get("visible_actor_ids")
+    if not isinstance(visible_actor_ids, list):
+        return []
+    authorized: list[str] = []
+    for aid in visible_actor_ids:
+        if not isinstance(aid, str) or not aid or aid in authorized:
+            continue
+        actor_state = state_actors.get(aid)
+        if isinstance(actor_state, dict) and actor_state.get("state") == "absent":
+            authorized.append(aid)
+    return authorized
+
+
 def _single_shot_authorization(
     original_shot,
     shot_idx,
@@ -294,6 +336,9 @@ def _single_shot_authorization(
     )
     allow_event_on_visible = exc.code == "VISIBLE_ACTOR_WITHOUT_COVERAGE" and "currently absent" in str(exc)
     entity_kind, entity_id = _extract_entity_identity(exc)
+    authorized_absent_actor_ids = _authorized_absent_visible_actor_ids(
+        original_shot, exc, state_before, target_frame_key
+    )
     timeline = str(original_shot.get("timeline") or "present") if isinstance(original_shot, dict) else "present"
     prev_timeline = (
         str(prev_shot.get("timeline") or "present")
@@ -373,6 +418,7 @@ def _single_shot_authorization(
         "frame_keys": frame_keys,
         "entity_kind": entity_kind,
         "entity_id": entity_id,
+        "authorized_absent_actor_ids": authorized_absent_actor_ids,
         "state_before": deepcopy(state_before) if state_before is not None else None,
         "allowed_fields": list(fields),
         "allowed_event_ops": allowed_event_ops,
@@ -440,6 +486,8 @@ def _validate_single_shot_patch(
     _primary_kind, _primary_eid = _extract_entity_identity(exc)
     if _primary_eid:
         authorized_entities.add((_primary_kind, _primary_eid))
+    for _absent_aid in auth.get("authorized_absent_actor_ids") or []:
+        authorized_entities.add(("actor", _absent_aid))
     if shot_errors and len(shot_errors) >= 2:
         _extra_frame_keys: set[str] = set()
         _extra_state = False
@@ -1137,6 +1185,9 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                                 "entity_id": auth["entity_id"],
                                 "allowed_fields": list(auth["allowed_fields"]),
                                 "allowed_event_ops": list(auth["allowed_event_ops"]),
+                                "authorized_absent_actor_ids": list(
+                                    auth.get("authorized_absent_actor_ids") or []
+                                ),
                                 "protected_fields": list(auth["protected_fields"]),
                                 "prefer_non_ledger_framing": bool(auth.get("prefer_non_ledger_framing")),
                                 "repair_priority": list(auth.get("repair_priority") or []),

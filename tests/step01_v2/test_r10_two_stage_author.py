@@ -8,7 +8,7 @@ import pytest
 from step01_script_gen.constraints.world_state import replay_world_state
 from step01_v2 import author_skeleton as skel_mod
 from step01_v2 import production as prod_mod
-from step01_v2.authoring import authoring_voice_index
+from step01_v2.authoring import authoring_voice_index, compile_with_local_repair
 from step01_v2.chapter import compile_chapter
 from step01_v2.compiler import SpatialIrError, validate_flashback_spans
 from tests.step01_v2._factories import fresh_director2
@@ -836,3 +836,100 @@ def test_r10_10_a_voice_index_failure_surfaces_as_validation_issue(monkeypatch):
 
     # An empty frozen_plan is the only case that skips voice-index parsing.
     assert skel_mod.validate_author_skeleton(skel, {}) == []
+
+
+# ---------------------------------------------------------------------------
+# R10.10-D: all co-absent visible actors are authorized for single-shot enter
+# ---------------------------------------------------------------------------
+
+def _director2_with_two_absent_visible_actors():
+    ir, plan = fresh_director2()
+    for aid, name in (("absent_a", "待入场甲"), ("absent_b", "待入场乙")):
+        ir["actors"].append({"id": aid, "name": name})
+        ir["initial"]["actors"][aid] = {"state": "absent"}
+    shot = deepcopy(ir["shots"][0])
+    shot["speech"] = []
+    shot["frames"]["first"]["framing"] = {
+        "space_id": "hall",
+        "coverage": "partial",
+        "included_regions": ["counter"],
+        "regions_complete": True,
+        "visible_actor_ids": ["absent_a", "absent_b"],
+    }
+    ir["shots"].append(shot)
+    return ir, plan
+
+
+def _two_absent_enter_patch(packet: dict) -> dict:
+    fixed = deepcopy(packet["shot"])
+    fixed["frames"]["first"]["events"] = [
+        {
+            "op": "enter",
+            "actor_id": aid,
+            "to": {"space_id": "hall", "region_id": "counter"},
+            "basis": f"{aid} enters the visible hall region",
+        }
+        for aid in ("absent_a", "absent_b")
+    ]
+    return {"shot_index": packet["shot_index"], "shot": fixed}
+
+
+def test_r10_10_d_repair_allows_enter_for_all_co_absent_visible_actors():
+    ir, plan = _director2_with_two_absent_visible_actors()
+    captured = []
+
+    def stub_patch(packet: dict) -> dict:
+        captured.append(packet)
+        return _two_absent_enter_patch(packet)
+
+    _compiled, updated = compile_with_local_repair(ir, plan, stub_patch, limit=2)
+
+    assert len(captured) == 1
+    assert captured[0]["error"]["code"] == "VISIBLE_ACTOR_WITHOUT_COVERAGE"
+    assert captured[0]["error"]["entity_id"] == "absent_a"
+    assert captured[0]["frame_state_before"]["actors"]["absent_a"] == {"state": "absent"}
+    assert captured[0]["frame_state_before"]["actors"]["absent_b"] == {"state": "absent"}
+    assert captured[0]["authorization"]["authorized_absent_actor_ids"] == [
+        "absent_a",
+        "absent_b",
+    ]
+    assert [event["actor_id"] for event in updated["shots"][3]["frames"]["first"]["events"]] == [
+        "absent_a",
+        "absent_b",
+    ]
+
+
+def test_r10_10_d_repair_rejects_unrelated_present_actor_events():
+    ir, plan = _director2_with_two_absent_visible_actors()
+    captured = []
+
+    def stub_patch(packet: dict) -> dict:
+        captured.append(packet)
+        fixed = _two_absent_enter_patch(packet)["shot"]
+        fixed["frames"]["first"]["events"].append({
+            "op": "move",
+            "actor_id": "tech",
+            "to": {"space_id": "hall", "region_id": "counter"},
+            "basis": "unrelated present actor must remain unauthorized",
+        })
+        return {"shot_index": packet["shot_index"], "shot": fixed}
+
+    with pytest.raises(SpatialIrError) as exc_info:
+        compile_with_local_repair(ir, plan, stub_patch, limit=2)
+
+    assert exc_info.value.code == "LOCAL_REPAIR_REJECTED"
+    assert captured[0]["authorization"]["authorized_absent_actor_ids"] == [
+        "absent_a",
+        "absent_b",
+    ]
+    assert "unrelated entities" in str(exc_info.value)
+
+
+def test_r10_10_d_detail_prompt_requires_enter_before_visibility():
+    prompt = skel_mod.AUTHOR_DETAIL_PROMPT
+    assert "锁定骨架 initial.actors 中初态为" in prompt
+    assert '{"state":"absent"}' in prompt
+    assert '{"op":"enter", ...}' in prompt
+    assert "framing.visible_actor_ids" in prompt
+    assert "intent.visible_actors" in prompt
+    assert "角色离场时在对应帧通过" in prompt
