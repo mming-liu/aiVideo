@@ -264,3 +264,159 @@ def test_t12_evaluate_candidate_reports_joint_budget_and_truncation():
     assert ev["can_freeze"] is False
     assert ev["voice_budget_problems"]
     assert any(p.get("code") == "carrier_fact_voice_truncated" for p in ev["content_problems"])
+
+
+def test_t08_punct_shortened_evidence_ending_with_question_mark_still_blocked():
+    """R10.10-V-B2b (P0): shortened evidence ending in '？'/'。' MUST still be blocked."""
+    novel = "甲惊问道：“我们行事如此隐秘，怎么可能被人察觉？”乙答道：“必然是有人提前泄密，才令他生疑设局。”"
+    shrunk_punct = {
+        "events": [
+            {
+                "summary": "甲乙议事",
+                "beats": [
+                    {
+                        "text": "甲皱眉发问",
+                        "purpose": "质疑泄密",
+                        "source": novel,
+                        "voice_kind": "dialogue",
+                        "speaker": "甲",
+                        "voice_text": "我们行事如此隐秘，怎么可能被人察觉？",
+                        "voice_delivery": "spoken",
+                    }
+                ],
+            }
+        ],
+        "facts": [
+            {
+                "claim": "甲质疑行事隐秘为何被察觉，乙推断有人泄密才令他生疑设局",
+                "evidence": "我们行事如此隐秘，怎么可能被人察觉？",
+                "carrier": "voice",
+                "event": 1,
+                "beat": 1,
+            }
+        ],
+        "climax": "甲乙议事",
+        "end_hook": "暗线浮现",
+        "emotional_arc": "惊疑",
+        "characters": ["甲", "乙"],
+        "omittable": [],
+        "fatal_victims": [],
+    }
+    plan_stub, _cp, _sp = lp._compile_plan_answer(shrunk_punct, novel)
+    assert plan_stub is not None
+    trunc_probs = os_mod._voice_carrier_truncation_records(plan_stub, novel_text=novel)
+    assert trunc_probs, "expected question-mark-terminated shortened evidence to be rejected"
+
+
+def test_t09_no_double_remap_when_split_beat_has_following_beat():
+    """R10.10-V-B2b (P0): fact without prior carriers on beat 1 MUST remap to [(1,1),(1,2)], NOT [(1,1),(1,2),(1,3)]."""
+    part1 = "今日雨势骤急，城门早早落锁，沿街商铺纷纷收起招牌。"
+    part2 = "渡口船只也悉数停靠岸边，行人匆匆寻处避雨。"
+    splittable = part1 + part2
+    ans = {
+        "events": [
+            {
+                "summary": "雨夜封城",
+                "beats": [
+                    {
+                        "text": "雨幕笼罩街道",
+                        "purpose": "交代环境",
+                        "source": splittable,
+                        "voice_kind": "narration",
+                        "speaker": "",
+                        "voice_text": splittable,
+                        "voice_delivery": "narration",
+                    },
+                    {
+                        "text": "甲收起油伞",
+                        "purpose": "后续动作",
+                        "source": "甲收起油伞。",
+                        "voice_kind": "dialogue",
+                        "speaker": "甲",
+                        "voice_text": "先避雨吧。",
+                        "voice_delivery": "spoken",
+                    },
+                ],
+            }
+        ],
+        "facts": [
+            {"claim": "雨急封门，船只停靠", "evidence": splittable, "carrier": "voice", "event": 1, "beat": 1},
+            {"claim": "甲提议避雨", "evidence": "先避雨吧。", "carrier": "voice", "event": 1, "beat": 2},
+        ],
+    }
+    split_ans, rep = pcr.try_deterministic_legal_voice_split(
+        deepcopy(ans), splittable, cap=10.0, budget_max=170.0,
+    )
+    assert split_ans is not None
+    assert len(rep["split"]) == 1
+    assert len(split_ans["events"][0]["beats"]) == 3
+    # CRITICAL: F1 MUST map to [(1,1), (1,2)], NOT include (1,3)!
+    assert split_ans["facts"][0]["carriers"] == [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}]
+    assert split_ans["facts"][1]["beat"] == 3
+
+
+def test_t04_gate_rejects_rebind_when_compile_fails_or_trunc_not_reduced(monkeypatch):
+    """R10.10-V-B2b (P1): 0-LLM rebind must not be adopted if _rb_plan is None or truncation did not drop."""
+    novel = "甲说：“先稳住局势。再查清暗线。”"
+    ans = {
+        "events": [
+            {
+                "summary": "甲乙商议",
+                "beats": [
+                    {
+                        "text": "甲抬手示意",
+                        "purpose": "稳住局势",
+                        "source": "先稳住局势。",
+                        "voice_kind": "dialogue",
+                        "speaker": "甲",
+                        "voice_text": "先稳住局势。",
+                        "voice_delivery": "spoken",
+                    },
+                    {
+                        "text": "乙低声补充",
+                        "purpose": "查清暗线",
+                        "source": "再查清暗线。",
+                        "voice_kind": "dialogue",
+                        "speaker": "乙",
+                        "voice_text": "再查清暗线。",
+                        "voice_delivery": "spoken",
+                    },
+                ],
+            }
+        ],
+        "facts": [
+            {"claim": "甲要求稳住局势并查清暗线", "evidence": novel, "carrier": "voice", "event": 1, "beat": 1},
+        ],
+        "climax": "甲乙商议",
+        "end_hook": "暗线浮现",
+        "emotional_arc": "沉着",
+        "characters": ["甲", "乙"],
+        "omittable": [],
+        "fatal_victims": [],
+    }
+    import json
+
+    class _FakeSvc:
+        def __init__(self):
+            self.calls = 0
+
+        def generate(self, _req):
+            self.calls += 1
+            return type("Resp", (), {"success": True, "error": "", "raw_text": "", "text": json.dumps(ans, ensure_ascii=False)})()
+
+    orig_compile = lp._compile_plan_answer
+    rebind_attempted = {"seen": False}
+
+    def _compile_fail_on_rebind(cand, *a, **kw):
+        if cand["facts"][0].get("carriers"):
+            rebind_attempted["seen"] = True
+            return None, [{"code": "lightweight_fact_carriers_invalid", "reason": "bad rebind"}], ["bad"]
+        return orig_compile(cand, *a, **kw)
+
+    monkeypatch.setattr(lp, "_compile_plan_answer", _compile_fail_on_rebind)
+    monkeypatch.setattr(lp, "MAX_ATTEMPTS", 1)
+    svc = _FakeSvc()
+    res = lp.generate_lightweight_outline_result(novel, service=svc, budget_max=170.0)
+    assert rebind_attempted["seen"] is True, "0-LLM rebind path must be reached"
+    assert res["plan"] is not None, "rejected rebind must not wipe out compiled baseline plan"
+    assert res["acceptance"]["verdict"] != "ok"

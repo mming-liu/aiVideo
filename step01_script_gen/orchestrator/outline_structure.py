@@ -304,6 +304,16 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
 
     dialogue = plan_dialogue_lines(plan)
     narration = plan_narration_entries(plan)
+    _excl_names: set[str] = set()
+    for _ch in (plan.get("characters") or []):
+        _cn = norm_carrier_text(str(_ch.get("name") if isinstance(_ch, dict) else _ch or ""))
+        if _cn:
+            _excl_names.add(_cn)
+    for _vu in (plan.get("voice_units") or []):
+        if isinstance(_vu, dict):
+            _sn = norm_carrier_text(str(_vu.get("speaker") or ""))
+            if _sn:
+                _excl_names.add(_sn)
     records: list = []
 
     for fi, raw_fact in enumerate(plan.get("required_facts") or [], 1):
@@ -373,15 +383,18 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
                     ),
                 })
         if not had_fact_hit and novel_text:
-            # V2 (T08): only fire the shortened-evidence claim guard when evidence itself
-            # appears contracted (lacks sentence-ending punctuation or is a mid-sentence slice).
-            _ev_trimmed = (evidence or "").strip().rstrip("”’\"'）)】」』")
-            _ev_looks_shortened = bool(_ev_trimmed) and _ev_trimmed[-1] not in "。！？…；!?;."
+            _norm_carriers = norm_carrier_text("\n".join(t for _k, _i, t, _n in carriers))
+            _norm_evidence = norm_carrier_text(evidence)
+            # V2 (T08 / T08-punct): when evidence matches/is contracted to the bound voice text
+            # (even when ending in '？'/'。'), still require novel-grounded claim terms to be covered.
             missing_terms = (
                 evaluate_claim_voice_coverage(
-                    claim, [t for _k, _i, t, _n in carriers], novel_text=novel_text,
+                    claim,
+                    [t for _k, _i, t, _n in carriers],
+                    novel_text=novel_text,
+                    excluded_terms=_excl_names,
                 )
-                if _ev_looks_shortened
+                if (_norm_evidence and _norm_evidence in _norm_carriers)
                 else []
             )
             if missing_terms:

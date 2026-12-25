@@ -915,16 +915,18 @@ def try_deterministic_legal_voice_split(
             for f_obj in facts:
                 if not isinstance(f_obj, dict):
                     continue
+                orig_cars = f_obj.get("carriers")
+                has_orig_cars = isinstance(orig_cars, list) and bool(orig_cars)
                 if f_obj.get("event") == ev_no and isinstance(f_obj.get("beat"), int) and f_obj["beat"] in beat_remap:
                     mapped_b = beat_remap[f_obj["beat"]]
                     f_obj["beat"] = mapped_b[0]
-                    if len(mapped_b) > 1 and not (isinstance(f_obj.get("carriers"), list) and f_obj["carriers"]):
+                    if len(mapped_b) > 1 and not has_orig_cars:
                         f_obj["carriers"] = [{"event": ev_no, "beat": m} for m in mapped_b]
-                raw_cars = f_obj.get("carriers")
-                if isinstance(raw_cars, list) and raw_cars:
+                        continue
+                if has_orig_cars:
                     remapped_cars: list[dict] = []
                     seen_p: set[tuple[int, int]] = set()
-                    for c in raw_cars:
+                    for c in orig_cars:
                         if not isinstance(c, dict):
                             continue
                         ce, cb = c.get("event"), c.get("beat")

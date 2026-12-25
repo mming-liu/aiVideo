@@ -2095,12 +2095,30 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                             if _rb_plan is not None:
                                 _rb_plan["prop_state_candidates"] = _anchors
                                 _rb_probs = list(plan_acceptance_problems(_rb_plan, novel_text, budget_max=budget_max) or [])
-                            if len(_rb_probs) < len(_last_problems):
-                                _data, _plan, _last_problems, _structure_problems = _rebound, _rb_plan, _rb_probs, _rb_struct
-                                remaining = vr.prepare(_data, novel_text, scope["ids"] if scope else None, budget_max=budget_max)
-                                if remaining:
-                                    _last_problems.append(_rec("lightweight_voice_budget", "events",
-                                                               _over_limits(remaining, budget_max=budget_max)))
+                                _rb_rem = vr.prepare(_rebound, novel_text, scope["ids"] if scope else None, budget_max=budget_max)
+                                if _rb_rem:
+                                    _rb_probs.append(_rec("lightweight_voice_budget", "events",
+                                                          _over_limits(_rb_rem, budget_max=budget_max)))
+                                _old_trunc = sum(
+                                    1 for p in _last_problems
+                                    if isinstance(p, dict) and str(p.get("code") or "") == "carrier_fact_voice_truncated"
+                                )
+                                _new_trunc = sum(
+                                    1 for p in _rb_probs
+                                    if isinstance(p, dict) and str(p.get("code") or "") == "carrier_fact_voice_truncated"
+                                )
+                                _old_non_trunc = {
+                                    str(p.get("code") or "") for p in _last_problems
+                                    if isinstance(p, dict) and str(p.get("code") or "") != "carrier_fact_voice_truncated"
+                                }
+                                _new_non_trunc = {
+                                    str(p.get("code") or "") for p in _rb_probs
+                                    if isinstance(p, dict) and str(p.get("code") or "") != "carrier_fact_voice_truncated"
+                                }
+                                if _new_trunc < _old_trunc and _new_non_trunc <= _old_non_trunc:
+                                    _data, _plan, _last_problems, _structure_problems, remaining = (
+                                        _rebound, _rb_plan, _rb_probs, _rb_struct, _rb_rem,
+                                    )
                     _needs_det_split = (
                         isinstance(remaining, dict)
                         and any(

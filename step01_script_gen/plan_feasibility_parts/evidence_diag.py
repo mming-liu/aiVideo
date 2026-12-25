@@ -698,6 +698,8 @@ def evaluate_claim_voice_coverage(
     claim: str,
     carrier_texts: list[str],
     novel_text: str = "",
+    *,
+    excluded_terms: set[str] | None = None,
 ) -> list[str]:
     """R10.10-V-B2 (V2): detect novel-grounded substantive claim terms missing from bound voices.
 
@@ -707,8 +709,12 @@ def evaluate_claim_voice_coverage(
     claim_terms = carrier_terms(claim or "")
     if not claim_terms:
         return []
+    excl = set(excluded_terms or ())
     expected = (claim_terms & carrier_terms(novel_text)) if (novel_text or "").strip() else set()
-    if len(expected) < 2:
+    if excl:
+        # Exclude speaker/character names (which normally appear as "我"/"你" in dialogue).
+        expected = {t for t in expected if t not in excl and not any(t in ex for ex in excl)}
+    if len(expected) < 3:
         return []
     covered = carrier_terms("\n".join(str(t or "") for t in (carrier_texts or ())))
     missing = sorted(expected - covered)
