@@ -269,3 +269,122 @@ def test_r10_10_o1b_salvage_preserves_samples_insert_and_updates_batch_effect():
     assert eff["changed_shots"] == [1]
     assert eff["salvaged_dropped_shots"] == [2]
     assert eff["salvaged_operations"] == 1
+
+
+# ---------------------------------------------------------------------------
+# R10.10-O2 regression tests (O2 alias empty-shot, O6 projection ledger,
+# O7 frame_prop_states weapon_holder)
+# ---------------------------------------------------------------------------
+
+
+def test_r10_10_o2_empty_shot_respects_registered_actor_alias():
+    from step01_script_gen.quality_issues import _frame_layout_desc_contradiction_issues
+
+    # Positive: "只剩肖管事立于岸边" with name="杨府肖管事" and aliases=["肖管事"] -> 0 false positives.
+    shot_ok = {
+        "lf_desc": "只剩肖管事立于岸边，目送马车远去。",
+        "frame_layouts": {
+            "lf": [{"name": "杨府肖管事", "aliases": ["肖管事"], "on_screen": True}],
+        },
+    }
+    assert _frame_layout_desc_contradiction_issues(shot_ok, 1) == []
+
+    # Adversarial: truly empty shot ("水面上只剩空船漂浮") with on_screen=True -> MUST still report.
+    shot_empty = {
+        "lf_desc": "水面上只剩空船漂浮。",
+        "frame_layouts": {
+            "lf": [{"name": "杨府肖管事", "aliases": ["肖管事"], "on_screen": True}],
+        },
+    }
+    issues = _frame_layout_desc_contradiction_issues(shot_empty, 1)
+    assert any(i.code == "frame_layout_desc_contradiction" for i in issues)
+
+
+def test_r10_10_o6_ledger_distinguishes_ir_write_from_projection_change():
+    ir, plan = fresh_director2()
+    actor_id = ir["actors"][0]["id"]
+    ir["shots"][0]["frames"]["first"]["framing"]["coverage"] = "full"
+    ir["shots"][0]["frames"]["first"]["framing"].pop("included_regions", None)
+    ir["shots"][0]["frames"]["first"]["framing"].pop("regions_complete", None)
+    ir["shots"][0]["frames"]["first"]["framing"]["visible_actor_ids"] = [actor_id]
+
+    def _clear_vis_patch(packet: dict) -> dict:
+        target = "shots[0].frames.first.framing"
+        if target in packet["allowed_updates"]:
+            new_fr = deepcopy(packet["target_shots"]["shots[0]"]["frames"]["first"]["framing"])
+            new_fr["visible_actor_ids"] = []
+            return {"operations": [{"path": target, "value": new_fr}]}
+        return {"abstain": True}
+
+    repair = repair_mod.DirectorRepair(
+        ir, plan, request_compile_patch=None, request_audit_patch=_clear_vis_patch, audit_limit=2,
+    )
+    compiled = repair.compile_initial()
+    rev, _ = repair_mod._projection_revision(compiled)
+    blocking = [{
+        "code": "model_audit_SUBJECT_MISSING_FROM_LAYOUT", "severity": "blocking",
+        "shot_id": 1, "frame_id": "ff", "entity_id": actor_id,
+        "field_path": "frame_layouts.ff", "source_revision": rev,
+        "repair_targets": [{"shot_id": 1, "field_path": "frame_layouts.ff"}],
+    }]
+    updated, _outcomes, acc = repair.repair_audit_batches(
+        compiled, blocking, round_no=1, require_source_revision=True,
+    )
+    assert updated is not None
+    assert "operations_applied" in acc
+    assert "projection_changed_shots" in acc
+    assert "noop_projection_operations" in acc
+    assert "salvaged_operations" in acc
+    assert acc["operations_applied"] >= 1
+    assert acc["projection_changed_shots"] == []
+    assert acc["noop_projection_operations"] >= 1
+
+    # Positive contrast: real visual_note edit DOES register in projection_changed_shots.
+    def _visual_patch(packet: dict) -> dict:
+        ops = [
+            {"path": up, "value": "visible-projection-change"}
+            for up in packet["allowed_updates"]
+            if up.startswith("shots[0].") and up.endswith(".visual_note")
+        ]
+        return {"operations": ops} if ops else {"abstain": True}
+
+    repair2 = repair_mod.DirectorRepair(
+        ir, plan, request_compile_patch=None, request_audit_patch=_visual_patch, audit_limit=2,
+    )
+    compiled2 = repair2.compile_initial()
+    rev2, _ = repair_mod._projection_revision(compiled2)
+    blocking2 = [{
+        "code": "VISUAL_DETAIL", "severity": "blocking", "shot_id": 1,
+        "entity_id": "e1", "field_path": "ff_desc", "source_revision": rev2,
+        "repair_targets": [{"shot_id": 1, "field_path": "ff_desc"}],
+    }]
+    updated2, _o2, acc2 = repair2.repair_audit_batches(
+        compiled2, blocking2, round_no=1, require_source_revision=True,
+    )
+    assert updated2 is not None
+    assert 1 in acc2["projection_changed_shots"]
+
+
+def test_r10_10_o7_weapon_holder_reads_v2_frame_prop_states():
+    from step01_script_gen.validation_parts.props_weapons import _check_weapon_holder
+
+    # Positive: frame_layouts.props empty, but frame_prop_states.ff anchors the weapon via holder.
+    shot_held = {
+        "index": 1,
+        "ff_desc": "寒光一闪，短刃直指前方。",
+        "frame_layouts": {"ff": [{"name": "甲", "on_screen": True, "props": []}]},
+        "frame_prop_states": {
+            "ff": [{"id": "dagger", "label": "短刃", "state": "held", "holder": "甲"}],
+        },
+    }
+    assert _check_weapon_holder([shot_held], None)["issues"] == []
+
+    # Adversarial 1: state == "not_present" -> MUST still report weapon_holder.
+    shot_missing = deepcopy(shot_held)
+    shot_missing["frame_prop_states"]["ff"] = [{"id": "dagger", "label": "短刃", "state": "not_present"}]
+    assert any("weapon_holder" in str(x) or "短刃" in str(x) for x in _check_weapon_holder([shot_missing], None)["issues"])
+
+    # Adversarial 2: empty holder and non-anchored state -> MUST still report weapon_holder.
+    shot_floating = deepcopy(shot_held)
+    shot_floating["frame_prop_states"]["ff"] = [{"id": "dagger", "label": "短刃", "state": "unknown", "holder": ""}]
+    assert any("weapon_holder" in str(x) or "短刃" in str(x) for x in _check_weapon_holder([shot_floating], None)["issues"])

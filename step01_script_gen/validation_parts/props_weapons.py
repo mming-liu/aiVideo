@@ -283,6 +283,24 @@ def _check_weapon_holder(shots: list[dict], hook: dict | None = None,
                 )
                 for e in spec_entries
             )
+            # R10.10-O7: also consume V2 `frame_prop_states` for structured holder/placement anchors.
+            if not held:
+                fps_map = shot.get("frame_prop_states")
+                fps_rows = fps_map.get(flabel) if isinstance(fps_map, dict) else None
+                if isinstance(fps_rows, list):
+                    for p in fps_rows:
+                        if not isinstance(p, dict):
+                            continue
+                        p_text = f"{p.get('label') or ''} {p.get('id') or ''}"
+                        if not any(w in p_text for w in _ALL_W):
+                            continue
+                        p_state = str(p.get("state") or "").strip().lower()
+                        if p_state == "not_present":
+                            continue
+                        p_holder = str(p.get("holder") or p.get("holder_id") or p.get("actor_id") or "").strip()
+                        if p_holder or p_state in {"placed", "held", "carried", "resting"}:
+                            held = True
+                            break
             if held:
                 continue
             clauses = [s for s in re.split(r"[，。；！？\n]", t) if s]

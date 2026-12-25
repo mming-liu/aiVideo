@@ -3304,11 +3304,35 @@ def _is_in_frame_walk(tail: str, hit: str) -> bool:
     return False
 
 
-def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
-    """P0-1: frame_layouts ff/lf on_screen 与 ff_desc/lf_desc 空镜/离场语义矛盾硬门."""
+def _frame_layout_desc_contradiction_issues(
+    shot: dict,
+    shot_id,
+    *,
+    actor_aliases: dict[str, list[str]] | None = None,
+) -> list[Issue]:
+    """P0-1 / R10.10-O2: frame_layouts ff/lf on_screen 与 ff_desc/lf_desc 空镜/离场语义矛盾硬门."""
     layouts = shot.get("frame_layouts")
     if not isinstance(layouts, dict):
         return []
+
+    def _item_names(item: dict) -> list[str]:
+        names: list[str] = []
+        canon = str(item.get("name") or "").strip()
+        if canon:
+            names.append(canon)
+        raw_aliases = item.get("aliases")
+        if isinstance(raw_aliases, (list, tuple, set)):
+            for al in raw_aliases:
+                s = str(al or "").strip()
+                if len(s) >= 2 and s not in names:
+                    names.append(s)
+        if isinstance(actor_aliases, dict) and canon:
+            for al in (actor_aliases.get(canon) or ()):
+                s = str(al or "").strip()
+                if len(s) >= 2 and s not in names:
+                    names.append(s)
+        return names
+
     issues: list[Issue] = []
     for frame_id in ("ff", "lf"):
         desc = str(shot.get(f"{frame_id}_desc") or "").strip()
@@ -3365,13 +3389,19 @@ def _frame_layout_desc_contradiction_issues(shot: dict, shot_id) -> list[Issue]:
                 for c in clauses
             )
             active_clauses = [c for c in clauses if not _has_unnegated_marker(c, _EXIT_HIDDEN_MARKERS)]
+            onscreen_name_lists = [_item_names(item) for _idx, item in onscreen_items]
             any_named_active = any(
-                str(item.get("name") or "").strip() and any(
-                    str(item.get("name") or "").strip() in c for c in active_clauses
-                )
-                for _idx, item in onscreen_items
+                any(nm in c for nm in nms for c in active_clauses)
+                for nms in onscreen_name_lists
+                if nms
             )
-            if not any_named_active and not _ambient_only and not _visible_back_only:
+            _only_left_named_active = empty_hit == "只剩" and any(
+                "只剩" in c
+                and not _has_unnegated_marker(c, _EXIT_HIDDEN_MARKERS)
+                and any(nm in c for nms in onscreen_name_lists for nm in nms)
+                for c in clauses
+            )
+            if not any_named_active and not _ambient_only and not _visible_back_only and not _only_left_named_active:
                 for idx, item in onscreen_items:
                     if idx in flagged_indices:
                         continue

@@ -1097,6 +1097,33 @@ def detect_semantic_regressions(
     return regressions
 
 
+_PROJECTION_DIFF_FIELDS = (
+    "frame_layouts",
+    "frame_prop_states",
+    "ff_desc",
+    "lf_desc",
+    "keyframes",
+    "director_prop_availability",
+    "director_state_delta",
+)
+
+
+def _compute_projection_changed_shots(before_proj: dict, after_proj: dict) -> list[int]:
+    """R10.10-O6: 1-based shot IDs whose compiled projection layer actually changed."""
+    b_shots = before_proj.get("shots") if isinstance(before_proj, dict) else None
+    a_shots = after_proj.get("shots") if isinstance(after_proj, dict) else None
+    if not isinstance(b_shots, list) or not isinstance(a_shots, list):
+        return []
+    changed: list[int] = []
+    for idx in range(min(len(b_shots), len(a_shots))):
+        bs = b_shots[idx] if isinstance(b_shots[idx], dict) else {}
+        as_ = a_shots[idx] if isinstance(a_shots[idx], dict) else {}
+        if any(bs.get(f) != as_.get(f) for f in _PROJECTION_DIFF_FIELDS):
+            sid = as_.get("index")
+            changed.append(int(sid) if type(sid) is int and sid > 0 else idx + 1)
+    return changed
+
+
 def _compute_changed_shots(original_ir: dict, updated_ir: dict) -> list[int]:
     orig_shots = original_ir.get("shots") if isinstance(original_ir.get("shots"), list) else []
     upd_shots = updated_ir.get("shots") if isinstance(updated_ir.get("shots"), list) else []
@@ -1421,14 +1448,25 @@ class DirectorRepair:
         try:
             updated, compiled, ledger, _ = _validate_ops(all_ops if isinstance(all_ops, list) else [])
             changed_shots = _compute_changed_shots(original, updated)
+            proj_changed_shots = _compute_projection_changed_shots(candidate, compiled)
             ops_returned = len(all_ops or [])
             ops_effective = sum(
                 1 for op in (all_ops or [])
                 if isinstance(op, dict) and any(f"shots[{s - 1}]" in str(op.get("path") or "") for s in changed_shots)
             )
+            noop_proj_ops = sum(
+                1 for op in (all_ops or [])
+                if isinstance(op, dict)
+                and any(f"shots[{s - 1}]" in str(op.get("path") or "") for s in changed_shots)
+                and not any(f"shots[{s - 1}]" in str(op.get("path") or "") for s in proj_changed_shots)
+            )
             self.last_batch_effect = {
                 "operations_returned": ops_returned,
                 "operations_effective": ops_effective,
+                "operations_applied": ops_effective,
+                "projection_changed_shots": proj_changed_shots,
+                "noop_projection_operations": noop_proj_ops,
+                "salvaged_operations": 0,
                 "dropped_operations": 0,
                 "dropped_shots": {},
                 "changed_shots": changed_shots,
@@ -1457,6 +1495,10 @@ class DirectorRepair:
                 "after_ir_sha256": plan_digest(updated),
                 "operations_returned": ops_returned,
                 "operations_effective": ops_effective,
+                "operations_applied": ops_effective,
+                "projection_changed_shots": proj_changed_shots,
+                "noop_projection_operations": noop_proj_ops,
+                "salvaged_operations": 0,
                 "dropped_operations": 0,
                 "dropped_shots": {},
                 "changed_shots": changed_shots,
@@ -1938,6 +1980,28 @@ class DirectorRepair:
         ))
         accounting["operations_effective"] = int(sum(
             int(ev.get("operations_effective") or 0)
+            for ev in self.audit_telemetry
+            if ev.get("kind") == "accepted_patch" and ev.get("round") == round_no
+        ))
+        accounting["operations_applied"] = int(sum(
+            int(ev.get("operations_applied") or ev.get("operations_effective") or 0)
+            for ev in self.audit_telemetry
+            if ev.get("kind") == "accepted_patch" and ev.get("round") == round_no
+        ))
+        _proj_shots_union: set[int] = set()
+        for ev in self.audit_telemetry:
+            if ev.get("kind") == "accepted_patch" and ev.get("round") == round_no:
+                for sid in ev.get("projection_changed_shots") or ():
+                    if type(sid) is int and sid > 0:
+                        _proj_shots_union.add(sid)
+        accounting["projection_changed_shots"] = sorted(_proj_shots_union)
+        accounting["noop_projection_operations"] = int(sum(
+            int(ev.get("noop_projection_operations") or 0)
+            for ev in self.audit_telemetry
+            if ev.get("kind") == "accepted_patch" and ev.get("round") == round_no
+        ))
+        accounting["salvaged_operations"] = int(sum(
+            int(ev.get("salvaged_operations") or 0)
             for ev in self.audit_telemetry
             if ev.get("kind") == "accepted_patch" and ev.get("round") == round_no
         ))

@@ -1779,6 +1779,11 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                         }
                         if _evid_changed_q:
                             summary["pre_audit_evidence_changed"] = len(_evid_changed_q)
+                            if isinstance(_pre_acct, dict):
+                                _pre_acct["evidence_changed"] = len(_evid_changed_q)
+                        if isinstance(_pre_acct, dict):
+                            _pre_acct["new_regressions"] = len(_new_q_ids)
+                            summary["pre_audit_repair_accounting"] = dict(_pre_acct)
                         _salvaged_pre = False
                         if _new_q_ids and callable(getattr(director_repair, "salvage_excluding_shots", None)):
                             _reg_shots = {
@@ -2492,6 +2497,15 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         }
         if _evid_changed_det:
             summary["repair_evidence_changed"] = len(_evid_changed_det)
+        _rep_acct_o6 = dict(summary.get("repair_accounting") or {})
+        _rep_acct_o6["evidence_changed"] = len(_evid_changed_det)
+        _rep_acct_o6["new_regressions"] = len(_new_det_ids)
+        if director_repair is not None and isinstance(getattr(director_repair, "last_repair_accounting", None), dict):
+            _lra = director_repair.last_repair_accounting
+            for _k in ("operations_applied", "projection_changed_shots", "noop_projection_operations", "salvaged_operations"):
+                if _k in _lra:
+                    _rep_acct_o6[_k] = _lra[_k]
+        summary["repair_accounting"] = _rep_acct_o6
         _audit_blocking_now = _mfa._audit_blocking_records(audit)
         if _new_det_ids and director_repair is not None and callable(getattr(director_repair, "salvage_excluding_shots", None)):
             _reg_shots = {
