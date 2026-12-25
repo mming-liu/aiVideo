@@ -204,3 +204,248 @@ def test_r10_10_b_blocked_ir_source_fallback_recomputes_candidate_identity(tmp_p
     assert payload["audit_input_revision"] == payload["script_revision"]
     assert payload["ir"] == seen["candidate_source"]
     assert payload["ir_sha256"] == plan_digest(seen["candidate_source"])
+
+
+# ---------------------------------------------------------------------------
+# R10.10-F1 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_r10_10_f1_skeleton_flashback_premature_return_primary_space_id():
+    from step01_v2.author_skeleton import validate_author_skeleton
+
+    _ir, plan = fresh_director2()
+    # Skeleton shots have NO `frames` dict, only `primary_space_id`.
+    skel = {
+        "schema": "step01_v2.director-skeleton/1",
+        "actors": [{"id": "a", "name": "甲", "role": "protagonist"}],
+        "props": [],
+        "spaces": [
+            {"id": "hall", "name": "大厅", "kind": "room", "regions": [{"id": "center"}]},
+            {"id": "courtyard", "name": "庭院", "kind": "outdoor", "regions": [{"id": "gate"}]},
+        ],
+        "scene_objects": [],
+        "flashbacks": [{"id": "fb_1", "return_timeline": "present"}],
+        "shots": [
+            {
+                "beat_index": 0, "duration_ms": 4000, "timeline": "present",
+                "primary_space_id": "hall", "visible_actor_ids": ["a"], "speech": [],
+            },
+            {
+                "beat_index": 1, "duration_ms": 4000, "timeline": "fb_1",
+                "primary_space_id": "courtyard", "visible_actor_ids": ["a"], "speech": [],
+            },
+            {
+                # Prematurely returns to `present` while still in flashback space `courtyard`!
+                "beat_index": 2, "duration_ms": 4000, "timeline": "present",
+                "primary_space_id": "courtyard", "visible_actor_ids": ["a"], "speech": [],
+            },
+        ],
+    }
+    errors = validate_author_skeleton(skel, plan, max_duration_sec=15.0)
+    assert any(e.get("code") == "FLASHBACK_PREMATURE_RETURN" for e in errors), errors
+
+
+def test_r10_10_f1_authorized_absent_visible_replays_prior_frame_events():
+    from step01_v2.authoring import _authorized_absent_visible_actor_ids
+    from step01_v2.compiler import SpatialIrError
+
+    exc = SpatialIrError(
+        "VISIBLE_ACTOR_WITHOUT_COVERAGE",
+        "shots[0].frames.last.framing.visible_actor_ids",
+        "Actor 'a' is visible in frame 'last' but currently absent",
+    )
+    # Actor `a` starts present but exits in `first` -> SHOULD be authorized in `last`.
+    # Actor `b` starts absent but enters in `first` -> MUST NOT be over-authorized in `last`.
+    shot = {
+        "timeline": "present",
+        "frames": {
+            "first": {
+                "framing": {"space_id": "hall", "visible_actor_ids": ["a", "b"]},
+                "events": [
+                    {"op": "exit", "actor_id": "a"},
+                    {"op": "enter", "actor_id": "b", "to": {"space_id": "hall", "region_id": "center"}},
+                ],
+            },
+            "last": {
+                "framing": {"space_id": "hall", "visible_actor_ids": ["a", "b"]},
+                "events": [],
+            },
+        },
+    }
+    state_before = {
+        "actors": {
+            "a": {"state": "present", "space_id": "hall", "region_id": "center"},
+            "b": {"state": "absent"},
+        }
+    }
+    authorized = _authorized_absent_visible_actor_ids(shot, exc, state_before, "last")
+    assert authorized == ["a"]
+
+
+def test_r10_10_f1_single_shot_auth_blocks_boundary_first_enter_and_non_enter_op():
+    import pytest
+
+    from step01_v2.authoring import _single_shot_authorization, _validate_single_shot_patch
+    from step01_v2.compiler import SpatialIrError
+
+    shot_boundary = {
+        "duration_ms": 4000,
+        "timeline": "fb_1",
+        "frames": {
+            "first": {"framing": {"space_id": "hall", "visible_actor_ids": ["a"]}, "events": []},
+            "last": {"framing": {"space_id": "hall", "visible_actor_ids": ["a"]}, "events": []},
+        },
+    }
+    exc_first = SpatialIrError(
+        "VISIBLE_ACTOR_WITHOUT_COVERAGE",
+        "shots[1].frames.first.framing.visible_actor_ids",
+        "Actor 'a' is visible in frame 'first' but currently absent",
+    )
+    state_before = {"actors": {"a": {"state": "absent"}}}
+    # Boundary first frame (timeline changed from present -> fb_1): must NOT grant enter.
+    auth_boundary = _single_shot_authorization(
+        shot_boundary, 1, exc_first,
+        state_before=state_before,
+        prev_shot={"timeline": "present"},
+    )
+    assert auth_boundary["allow_event_on_visible"] is False
+
+    # Non-boundary frame: grants enter only; adding `move` must be rejected.
+    exc_last = SpatialIrError(
+        "VISIBLE_ACTOR_WITHOUT_COVERAGE",
+        "shots[1].frames.last.framing.visible_actor_ids",
+        "Actor 'a' is visible in frame 'last' but currently absent",
+    )
+    bad_cand = deepcopy(shot_boundary)
+    bad_cand["frames"]["last"]["events"].append(
+        {"op": "move", "actor_id": "a", "to": {"space_id": "hall", "region_id": "center"}}
+    )
+    with pytest.raises(SpatialIrError) as ei:
+        _validate_single_shot_patch(
+            shot_boundary, bad_cand, 1, exc_last,
+            state_before=state_before,
+            prev_shot={"timeline": "fb_1"},
+        )
+    assert ei.value.code == "LOCAL_REPAIR_REJECTED"
+
+
+def test_r10_10_f1_reconcile_entity_alias_global_and_repair_targets():
+    source = {
+        "actors": [{"id": "zhangshisan", "name": "张十三"}],
+        "props": [{"id": "sword_1", "label": "长剑"}],
+    }
+    # 1. Chinese name alias in remaining_blocking matches canonical id in outcome.
+    outcomes = [{
+        "status": "accepted", "touched": True, "verified_resolved": False,
+        "entity_id": "zhangshisan", "timeline": "present", "shot_ids": [5],
+    }]
+    acc: dict = {}
+    repair_mod.reconcile_verified_resolved(
+        outcomes, acc,
+        [{"entity_id": "张十三", "timeline": "present", "shot_id": 5}],
+        source=source,
+    )
+    assert outcomes[0]["verified_resolved"] is False
+    assert acc["issues_verified_resolved"] == 0
+
+    # 2. _global residual blocker intersecting shot_ids stays unresolved.
+    outcomes2 = [{
+        "status": "accepted", "touched": True, "verified_resolved": False,
+        "entity_id": "sword_1", "timeline": "present", "shot_ids": [7],
+    }]
+    acc2: dict = {}
+    repair_mod.reconcile_verified_resolved(
+        outcomes2, acc2,
+        [{"entity_id": "", "timeline": "present", "repair_targets": [{"shot_id": 7}]}],
+        source=source,
+    )
+    assert outcomes2[0]["verified_resolved"] is False
+    assert acc2["issues_verified_resolved"] == 0
+
+    # 3. Non-overlapping repair_targets[].shot_id allows verified_resolved=True.
+    outcomes3 = [{
+        "status": "accepted", "touched": True, "verified_resolved": False,
+        "entity_id": "长剑", "timeline": "present", "repair_targets": [{"shot_id": 9}],
+    }]
+    acc3: dict = {}
+    repair_mod.reconcile_verified_resolved(
+        outcomes3, acc3,
+        [{"entity_id": "sword_1", "timeline": "present", "repair_targets": [{"shot_id": 3}]}],
+        source=source,
+    )
+    assert outcomes3[0]["verified_resolved"] is True
+    assert acc3["issues_verified_resolved"] == 1
+
+
+def test_r10_10_f1_two_stage_no_author_fn_and_replan_passthrough(tmp_path):
+    from unittest.mock import patch
+
+    ir, plan = fresh_director2()
+    skel_calls: list[dict] = []
+    det_calls: list[dict] = []
+
+    def _skel(**kw):
+        skel_calls.append(kw)
+        return {
+            "schema": "step01_v2.director-skeleton/1",
+            "actors": deepcopy(ir["actors"]),
+            "props": deepcopy(ir["props"]),
+            "spaces": deepcopy(ir["spaces"]),
+            "scene_objects": deepcopy(ir.get("scene_objects") or []),
+            "flashbacks": deepcopy(ir.get("flashbacks") or []),
+            "shots": [
+                {
+                    "beat_index": idx,
+                    "duration_ms": s["duration_ms"],
+                    "timeline": s.get("timeline", "present"),
+                    "primary_space_id": s["frames"]["first"]["framing"]["space_id"],
+                    "visible_actor_ids": s["frames"]["first"]["framing"].get("visible_actor_ids", []),
+                    "speech": deepcopy(s.get("speech") or []),
+                }
+                for idx, s in enumerate(ir["shots"])
+            ],
+        }
+
+    def _det(**kw):
+        det_calls.append(kw)
+        if len(det_calls) <= 2:
+            # Return invalid details with identical error twice to verify prev_details reset.
+            return {"shots": []}
+        return {"shots": []}
+
+    # 1. Pure-callback two-stage without author_fn must not raise TypeError,
+    # and repeated identical error must reset previous_details to None on attempt 3.
+    from step01_v2.compiler import SpatialIrError
+    with patch("step01_v2.author_skeleton.validate_author_skeleton", return_value=[]):
+        try:
+            prod_mod.run_v2_chapter_pipeline(
+                identity=ir["identity"],
+                novel_text="R10.10-F1 pure callback two-stage",
+                chapter_dir=tmp_path / "case1",
+                plan=plan,
+                two_stage_author=True,
+                author_skeleton_fn=_skel,
+                author_details_fn=_det,
+                author_fn=None,
+                compile_patch_fn=lambda _p: {"abstain": True},
+                audit_patch_fn=lambda _p: {"abstain": True},
+                commit_fn=lambda s, **_k: (s, {"status": "COMMITTED", "blocking": []}),
+                author_retries=2,
+                max_total_calls=13,
+                verify_next_handoff=False,
+            )
+        except SpatialIrError:
+            pass
+    assert len(skel_calls) == 1
+    assert len(det_calls) == 3
+    assert det_calls[0]["previous_details"] is None
+    assert det_calls[1]["previous_details"] == {"shots": []}
+
+    # 2. Check first replan recursive call forwards two-stage kwargs.
+    import inspect
+    src = inspect.getsource(prod_mod._run_v2_chapter_pipeline_inner)
+    assert "author_skeleton_fn=author_skeleton_fn," in src
+    assert "author_details_fn=author_details_fn," in src
+    assert "two_stage_author=two_stage_author," in src
+    assert "prev_details = None" in src

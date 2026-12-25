@@ -807,30 +807,75 @@ def reconcile_verified_resolved(
     outcomes: list[dict],
     accounting: dict,
     remaining_blocking: list[dict],
+    *,
+    source: dict | None = None,
 ) -> dict:
-    """R10.10-B: backfill `verified_resolved` only after an independent recheck.
+    """R10.10-B / R10.10-F1: backfill `verified_resolved` only after an independent recheck.
 
     An `accepted` + `touched` group is verified only when `remaining_blocking`
-    contains no blocker for its `(timeline, entity_id, shot_ids)` group.
+    contains no blocker for its `(timeline, entity_id, shot_ids)` group (using
+    `source` actor/prop id↔name canonicalization when provided, and conservatively
+    treating overlapping `_global` residual blockers as unresolved).
     `repair_audit_batches()` keeps `verified_resolved=False` at accept time;
     callers invoke this after the pre-audit or post-audit recheck produces
     the remaining blockers. Mutates outcomes/accounting in place and returns
     the same accounting object.
     """
+    alias_to_canonical: dict[str, str] = {}
+    if isinstance(source, dict):
+        for bucket_key in ("actors", "props"):
+            entries = source.get(bucket_key)
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                cid = str(entry.get("id") or "").strip()
+                if not cid:
+                    continue
+                alias_to_canonical[cid] = cid
+                for label_key in ("name", "label"):
+                    label = str(entry.get(label_key) or "").strip()
+                    if label:
+                        alias_to_canonical[label] = cid
+
+    def _canon_entity(raw: object) -> str:
+        text = str(raw or "").strip()
+        if not text:
+            return "_global"
+        return alias_to_canonical.get(text, text)
+
+    def _collect_shot_ids(obj: dict) -> set[int]:
+        ids: set[int] = set()
+        for key in ("shot_ids", "related_shot_ids"):
+            raw_shots = obj.get(key)
+            if isinstance(raw_shots, (list, tuple, set)):
+                ids.update(_shot_id(raw) for raw in raw_shots if _shot_id(raw) > 0)
+        sid = _shot_id(obj.get("shot_id"))
+        if sid > 0:
+            ids.add(sid)
+        targets = obj.get("repair_targets")
+        if isinstance(targets, list):
+            for tgt in targets:
+                if not isinstance(tgt, dict):
+                    continue
+                tsid = _shot_id(tgt.get("shot_id"))
+                if tsid > 0:
+                    ids.add(tsid)
+        return ids
+
     residual_by_entity: dict[str, list[tuple[str, set[int]]]] = {}
+    global_residuals: list[tuple[str, set[int]]] = []
     for item in remaining_blocking or []:
         if not isinstance(item, dict):
             continue
-        entity_id = str(item.get("entity_id") or "_global")
+        entity_id = _canon_entity(item.get("entity_id"))
         timeline = str(item.get("timeline") or "")
-        shot_ids: set[int] = set()
-        raw_shots = item.get("shot_ids")
-        if isinstance(raw_shots, (list, tuple, set)):
-            shot_ids.update(_shot_id(raw) for raw in raw_shots if _shot_id(raw) > 0)
-        sid = _shot_id(item.get("shot_id"))
-        if sid > 0:
-            shot_ids.add(sid)
-        residual_by_entity.setdefault(entity_id, []).append((timeline, shot_ids))
+        shot_ids = _collect_shot_ids(item)
+        if entity_id == "_global":
+            global_residuals.append((timeline, shot_ids))
+        else:
+            residual_by_entity.setdefault(entity_id, []).append((timeline, shot_ids))
 
     for outcome in outcomes or []:
         if not isinstance(outcome, dict):
@@ -839,12 +884,9 @@ def reconcile_verified_resolved(
             continue
         if outcome.get("verified_resolved") is True:
             continue
-        entity_id = str(outcome.get("entity_id") or "_global")
+        entity_id = _canon_entity(outcome.get("entity_id"))
         timeline = str(outcome.get("timeline") or "")
-        shot_ids: set[int] = set()
-        raw_shots = outcome.get("shot_ids")
-        if isinstance(raw_shots, (list, tuple, set)):
-            shot_ids.update(_shot_id(raw) for raw in raw_shots if _shot_id(raw) > 0)
+        shot_ids = _collect_shot_ids(outcome)
         if not shot_ids:
             first = _shot_id(outcome.get("first_failing_shot_id"))
             if first > 0:
@@ -858,6 +900,13 @@ def reconcile_verified_resolved(
             if not residual_shots or (residual_shots & shot_ids):
                 unresolved = True
                 break
+        if not unresolved and global_residuals:
+            for residual_timeline, residual_shots in global_residuals:
+                if timeline and residual_timeline and timeline != residual_timeline:
+                    continue
+                if residual_shots and (residual_shots & shot_ids):
+                    unresolved = True
+                    break
         if not unresolved:
             outcome["verified_resolved"] = True
 
@@ -1409,9 +1458,16 @@ class DirectorRepair:
             self._record("rejected_patch", rejection)
             return None
 
-    def reconcile_verified_resolved(self, outcomes, accounting, remaining_blocking):
-        """R10.10-B: backfill verified results after the caller's independent recheck."""
-        accounting = reconcile_verified_resolved(outcomes, accounting, remaining_blocking)
+    def reconcile_verified_resolved(self, outcomes, accounting, remaining_blocking, *, source=None):
+        """R10.10-B / R10.10-F1: backfill verified results after the caller's independent recheck."""
+        resolved_source = (
+            source
+            if isinstance(source, dict)
+            else (next(reversed(self._sources.values())) if self._sources else self._initial)
+        )
+        accounting = reconcile_verified_resolved(
+            outcomes, accounting, remaining_blocking, source=resolved_source
+        )
         self.last_repair_accounting = accounting
         return accounting
 

@@ -1587,6 +1587,9 @@ def _run_v2_chapter_pipeline_inner(
                 prior_plan_path=prior_plan_path,
                 allow_time_jump=allow_time_jump,
                 author_fn=author_fn,
+                author_skeleton_fn=author_skeleton_fn,
+                author_details_fn=author_details_fn,
+                two_stage_author=two_stage_author,
                 compile_patch_fn=compile_patch_fn,
                 audit_patch_fn=audit_patch_fn,
                 commit_fn=commit_fn,
@@ -1682,7 +1685,7 @@ def _run_v2_chapter_pipeline_inner(
     prev_error_sig: tuple[str, str] | None = None
     import inspect
 
-    _author_params = inspect.signature(author_cb).parameters
+    _author_params = inspect.signature(author_cb).parameters if author_cb is not None else {}
     _commit_params = inspect.signature(commit_cb).parameters
     resumable_candidate: dict | None = None
 
@@ -1916,8 +1919,9 @@ def _run_v2_chapter_pipeline_inner(
                 cur_sig = (err_code, err_path)
                 best_ir = progress.get("last_progressed_ir") or current_ir
                 if prev_error_sig is not None and cur_sig == prev_error_sig:
-                    # Repeated identical error after in-place repair: clear prev_ir to break anchoring.
+                    # Repeated identical error after in-place repair: clear prev_ir/prev_details to break anchoring.
                     prev_ir = None
+                    prev_details = None
                     prev_error_sig = None
                 elif isinstance(best_ir, dict) and isinstance(best_ir.get("shots"), list) and best_ir["shots"]:
                     prev_ir = best_ir
@@ -1955,6 +1959,21 @@ def _run_v2_chapter_pipeline_inner(
             f"[STEP01-V2] preaudit_readiness: total={len(preaudit_findings)} hard={len(_hard_pa)}",
             flush=True,
         )
+        _hard_flashback = [
+            f for f in _hard_pa
+            if str(f.get("code") or "").startswith("FLASHBACK_")
+        ]
+        if _hard_flashback:
+            _first_fb = _hard_flashback[0]
+            _fb_exc = SpatialIrError(
+                str(_first_fb.get("code") or "FLASHBACK_SPAN_INVALID"),
+                str(_first_fb.get("path") or "flashbacks"),
+                str(_first_fb.get("message") or f"Hard flashback pre-audit finding: {_first_fb}"),
+            )
+            setattr(_fb_exc, "preaudit_findings", preaudit_findings)
+            setattr(_fb_exc, "call_counters", budget.snapshot())
+            setattr(_fb_exc, "call_budget_detail", budget.detail_snapshot())
+            raise _fb_exc
 
     _txn_v2_state: dict = {"executed": False, "error": None, "final_ir": None, "ir_sha": "", "revision": ""}
 

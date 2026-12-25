@@ -297,19 +297,42 @@ def _authorized_absent_visible_actor_ids(
     state_actors = state_before.get("actors")
     if not isinstance(state_actors, dict) or not isinstance(original_shot.get("frames"), dict):
         return []
-    target_frame = dict(_ordered_frame_entries(original_shot)).get(target_frame_key)
+    entries = _ordered_frame_entries(original_shot)
+    target_frame = dict(entries).get(target_frame_key)
     framing = target_frame.get("framing") if isinstance(target_frame, dict) else None
     if not isinstance(framing, dict):
         return []
     visible_actor_ids = framing.get("visible_actor_ids")
     if not isinstance(visible_actor_ids, list):
         return []
+    # R10.10-F1: replay events strictly before target_frame_key so an actor
+    # exited earlier in this shot is authorized while an actor already entered
+    # earlier in this shot is not over-authorized.
+    effective_states: dict[str, str] = {}
+    for aid, st in state_actors.items():
+        if isinstance(st, dict):
+            effective_states[aid] = str(st.get("state") or "")
+    for fk, fr in entries:
+        if fk == target_frame_key:
+            break
+        if not isinstance(fr, dict):
+            continue
+        for ev in fr.get("events") or []:
+            if not isinstance(ev, dict):
+                continue
+            ev_aid = ev.get("actor_id")
+            if not isinstance(ev_aid, str) or not ev_aid:
+                continue
+            op = ev.get("op")
+            if op == "enter":
+                effective_states[ev_aid] = "present"
+            elif op == "exit":
+                effective_states[ev_aid] = "absent"
     authorized: list[str] = []
     for aid in visible_actor_ids:
         if not isinstance(aid, str) or not aid or aid in authorized:
             continue
-        actor_state = state_actors.get(aid)
-        if isinstance(actor_state, dict) and actor_state.get("state") == "absent":
+        if effective_states.get(aid) == "absent":
             authorized.append(aid)
     return authorized
 
@@ -334,11 +357,6 @@ def _single_shot_authorization(
         exc.code in {"VISIBLE_ACTOR_WITHOUT_COVERAGE", "INTENT_ACTOR_NOT_ON_SCREEN"}
         or (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and bool(allowed_framing_keys))
     )
-    allow_event_on_visible = exc.code == "VISIBLE_ACTOR_WITHOUT_COVERAGE" and "currently absent" in str(exc)
-    entity_kind, entity_id = _extract_entity_identity(exc)
-    authorized_absent_actor_ids = _authorized_absent_visible_actor_ids(
-        original_shot, exc, state_before, target_frame_key
-    )
     timeline = str(original_shot.get("timeline") or "present") if isinstance(original_shot, dict) else "present"
     prev_timeline = (
         str(prev_shot.get("timeline") or "present")
@@ -346,6 +364,17 @@ def _single_shot_authorization(
         else None
     )
     is_timeline_boundary = (shot_idx == 0) or (prev_timeline is None) or (prev_timeline != timeline)
+    allow_event_on_visible = (
+        exc.code == "VISIBLE_ACTOR_WITHOUT_COVERAGE"
+        and "currently absent" in str(exc)
+        and not (target_frame_key == "first" and is_timeline_boundary)
+    )
+    entity_kind, entity_id = _extract_entity_identity(exc)
+    authorized_absent_actor_ids = (
+        _authorized_absent_visible_actor_ids(original_shot, exc, state_before, target_frame_key)
+        if allow_event_on_visible
+        else []
+    )
 
     # R9.3-E: Authorize targeted move/enter on SPEAKER_VISIBILITY_CONFLICT when NOT on a timeline boundary.
     allow_event_on_speaker = False
@@ -727,6 +756,41 @@ def _validate_single_shot_patch(
                         exc.path,
                         f"Single-shot repair cannot modify events for unrelated entities (authorized: '{_auth_label}')",
                     ) from exc
+            if allow_event_on_visible:
+                orig_evs = ofr.get("events") or []
+                cand_evs = cfr.get("events") or []
+                if len(cand_evs) < len(orig_evs) or cand_evs[: len(orig_evs)] != orig_evs:
+                    raise SpatialIrError(
+                        "LOCAL_REPAIR_REJECTED",
+                        exc.path,
+                        f"{exc.code} repair must preserve existing frames.{fkey}.events verbatim",
+                    ) from exc
+                added_evs = cand_evs[len(orig_evs):]
+                _allowed_ids = (
+                    {_aeid for _ak, _aeid in authorized_entities if _ak in (None, "actor")}
+                    if len(authorized_entities) > 1
+                    else ({entity_id} if entity_id else set())
+                )
+                for _ev in added_evs:
+                    if not isinstance(_ev, dict):
+                        raise SpatialIrError(
+                            "LOCAL_REPAIR_REJECTED",
+                            exc.path,
+                            "Added event must be an object",
+                        ) from exc
+                    if _ev.get("op") not in allowed_event_ops:
+                        raise SpatialIrError(
+                            "LOCAL_REPAIR_REJECTED",
+                            exc.path,
+                            f"Event op '{_ev.get('op')}' is not authorized for {exc.code} (allowed: {allowed_event_ops})",
+                        ) from exc
+                    _ev_aid = _ev.get("actor_id")
+                    if _allowed_ids and _ev_aid not in _allowed_ids:
+                        raise SpatialIrError(
+                            "LOCAL_REPAIR_REJECTED",
+                            exc.path,
+                            f"Added event actor_id '{_ev_aid}' does not match authorized actor(s) {sorted(_allowed_ids)}",
+                        ) from exc
 
     return deepcopy(candidate)
 

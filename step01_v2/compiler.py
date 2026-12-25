@@ -766,15 +766,27 @@ def validate_flashback_spans(source: dict) -> list[dict]:
         # R9.6-2 / R9.7-2 / R10.10-A: deterministic heuristic-free premature-return
         # checks always run, whether or not declared span metadata exists.
         if actual_blocks:
+            def _shot_space_id(shot: object, frame_key: str) -> str | None:
+                if not isinstance(shot, dict):
+                    return None
+                frames = shot.get("frames")
+                if isinstance(frames, dict) and frames:
+                    fr = frames.get(frame_key)
+                    framing = fr.get("framing") if isinstance(fr, dict) else None
+                    sid = framing.get("space_id") if isinstance(framing, dict) else None
+                    if sid:
+                        return sid
+                return shot.get("primary_space_id") or None
+
             b_start, b_end = actual_blocks[0]
             if b_end + 1 < len(shots):
                 before_space = (
-                    ((shots[b_start - 1].get("frames") or {}).get("last") or {}).get("framing", {}).get("space_id")
+                    _shot_space_id(shots[b_start - 1], "last")
                     if b_start > 0 and isinstance(shots[b_start - 1], dict)
                     else None
                 )
                 fb_spaces = {
-                    ((sh.get("frames") or {}).get(fk) or {}).get("framing", {}).get("space_id")
+                    _shot_space_id(sh, fk)
                     for sh in shots[b_start: b_end + 1]
                     if isinstance(sh, dict)
                     for fk in ("first", "last")
@@ -783,9 +795,7 @@ def validate_flashback_spans(source: dict) -> list[dict]:
                 fb_only_spaces = fb_spaces - ({before_space} if before_space else set())
                 after_shot = shots[b_end + 1] if isinstance(shots[b_end + 1], dict) else {}
                 after_lane = str(after_shot.get("timeline") or PRESENT)
-                after_space = (
-                    ((after_shot.get("frames") or {}).get("first") or {}).get("framing", {}).get("space_id")
-                )
+                after_space = _shot_space_id(after_shot, "first")
                 if after_lane == PRESENT and after_space and after_space in fb_only_spaces:
                     issues.append({
                         "code": "FLASHBACK_PREMATURE_RETURN",
@@ -802,7 +812,7 @@ def validate_flashback_spans(source: dict) -> list[dict]:
                     # R9.7-2: cross-space continuous flashback premature return (zero regex).
                     later_returns = any(
                         str((sh or {}).get("timeline") or PRESENT) == PRESENT
-                        and (((sh.get("frames") or {}).get("first") or {}).get("framing") or {}).get("space_id") == before_space
+                        and _shot_space_id(sh, "first") == before_space
                         for sh in shots[b_end + 2:]
                         if isinstance(sh, dict)
                     )
