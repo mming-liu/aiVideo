@@ -62,6 +62,17 @@ def _pre_audit_det_issue_id(rec: dict | None) -> tuple[str, str, str, str, str, 
     )
 
 
+def _pre_audit_det_stable_id(rec: dict | None) -> tuple[str, str, str, str, str]:
+    """R10.10-O4: stable deterministic issue identity excluding volatile evidence text."""
+    return (
+        str((rec or {}).get("code") or "").strip().upper(),
+        str((rec or {}).get("shot_id") or ""),
+        str((rec or {}).get("frame_id") or ""),
+        str((rec or {}).get("entity_id") or ""),
+        str((rec or {}).get("field_path") or ""),
+    )
+
+
 def _has_director_targets(director_repair, script: dict, records: list) -> bool:
     if hasattr(director_repair, "source_for"):
         return bool(director_repair.has_authorized_targets(script, records, require_source_revision=True))
@@ -1759,7 +1770,47 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                     else:
                         _before_q_ids = {_pre_audit_det_issue_id(b) for b in _q_blocking}
                         _after_q_ids = {_pre_audit_det_issue_id(b) for b in _pre_q_blocking}
-                        _new_q_ids = _after_q_ids - _before_q_ids
+                        _before_q_stable = {_pre_audit_det_stable_id(b) for b in _q_blocking}
+                        _after_q_stable = {_pre_audit_det_stable_id(b) for b in _pre_q_blocking}
+                        _new_q_ids = _after_q_stable - _before_q_stable
+                        _evid_changed_q = {
+                            fid[:5] for fid in (_after_q_ids - _before_q_ids)
+                            if fid[:5] in _before_q_stable
+                        }
+                        if _evid_changed_q:
+                            summary["pre_audit_evidence_changed"] = len(_evid_changed_q)
+                        _salvaged_pre = False
+                        if _new_q_ids and callable(getattr(director_repair, "salvage_excluding_shots", None)):
+                            _reg_shots = {
+                                int(sid) for (_, sid, _, _, _) in _new_q_ids
+                                if str(sid).isdigit() and int(sid) > 0
+                            }
+                            if _reg_shots:
+                                _sal_raw = director_repair.salvage_excluding_shots(script, _reg_shots)
+                                if _sal_raw is not None:
+                                    try:
+                                        director_repair.verify_candidate(_sal_raw)
+                                        _sal_cand = _finalize(_sal_raw)
+                                        if not _contract_reject_reason(_sal_cand):
+                                            _sal_quality, _sal_q_blocking, _sal_focus, _sal_identity = _prepare_audit_context(
+                                                _sal_cand, novel_text, plan, audit_model, run_id,
+                                                delta_scope=_delta_scope,
+                                                verify_only=_verify_only_now,
+                                                changed_shots=_changed_shots_now,
+                                                pending_issues=_pending_for_audit,
+                                            )
+                                            _sal_stable = {_pre_audit_det_stable_id(b) for b in _sal_q_blocking}
+                                            if len(_sal_q_blocking) < len(_q_blocking) and not (_sal_stable - _before_q_stable):
+                                                _pre_cand = _sal_cand
+                                                _pre_quality = _sal_quality
+                                                _pre_q_blocking = _sal_q_blocking
+                                                _pre_focus = _sal_focus
+                                                _pre_identity = _sal_identity
+                                                _new_q_ids = set()
+                                                _salvaged_pre = True
+                                                summary["pre_audit_deterministic_salvage"] = True
+                                    except Exception:  # noqa: BLE001
+                                        pass
                         if len(_pre_q_blocking) < len(_q_blocking) and not _new_q_ids:
                             _before_q_count = len(_q_blocking)
                             script = _pre_cand
@@ -1779,8 +1830,8 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                                 if isinstance(_pre_acct, dict):
                                     summary["pre_audit_repair_accounting"] = dict(_pre_acct)
                             _mrt._logger.info(
-                                "[COMMIT] V2-R1/R8-07 预修补已验证改善并采纳（阻塞 %d -> %d），继续进入完整语义终审"
-                                % (_before_q_count, len(_pre_q_blocking))
+                                "[COMMIT] V2-R1/R8-07 预修补已验证改善并采纳（阻塞 %d -> %d%s），继续进入完整语义终审"
+                                % (_before_q_count, len(_pre_q_blocking), ", 部分挽救" if _salvaged_pre else "")
                             )
                         else:
                             del _linked_spatial_changes[_prev_linked_len:]
@@ -2421,13 +2472,49 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
             _mrt._logger.error(f"[COMMIT] x {summary['detail']}")
             _mrt._console("  [COMMIT] 修复稿破坏事件履约契约 → 不采纳（保留基线）")
             break
-        # R9.1-WP6: unified deterministic acceptance before marking repair outcome.
+        # R9.1-WP6 / R10.10-O4/O5: unified deterministic acceptance with stable ID & zero-LLM salvage.
         _before_det_ids = {_pre_audit_det_issue_id(r) for r in (_q_blocking or [])}
+        _before_det_stable = {_pre_audit_det_stable_id(r) for r in (_q_blocking or [])}
         _cand_quality = _msc._build_step01_quality_gate(_cand, novel_text)
         _cand_q_blocking = _mfa._quality_blocking_records(_cand_quality)
         _after_det_ids = {_pre_audit_det_issue_id(r) for r in (_cand_q_blocking or [])}
-        _new_det_ids = _after_det_ids - _before_det_ids
+        _after_det_stable = {_pre_audit_det_stable_id(r) for r in (_cand_q_blocking or [])}
+        _new_det_ids = _after_det_stable - _before_det_stable
+        _evid_changed_det = {
+            fid[:5] for fid in (_after_det_ids - _before_det_ids)
+            if fid[:5] in _before_det_stable
+        }
+        if _evid_changed_det:
+            summary["repair_evidence_changed"] = len(_evid_changed_det)
         _audit_blocking_now = _mfa._audit_blocking_records(audit)
+        if _new_det_ids and director_repair is not None and callable(getattr(director_repair, "salvage_excluding_shots", None)):
+            _reg_shots = {
+                int(sid) for (_, sid, _, _, _) in _new_det_ids
+                if str(sid).isdigit() and int(sid) > 0
+            }
+            if _reg_shots:
+                _sal_raw = director_repair.salvage_excluding_shots(script, _reg_shots)
+                if _sal_raw is not None:
+                    try:
+                        _sal_cand = _finalize(_sal_raw)
+                        if not _contract_reject_reason(_sal_cand):
+                            _sal_quality = _msc._build_step01_quality_gate(_sal_cand, novel_text)
+                            _sal_q_blocking = _mfa._quality_blocking_records(_sal_quality)
+                            _sal_stable = {_pre_audit_det_stable_id(r) for r in (_sal_q_blocking or [])}
+                            _sal_new = _sal_stable - _before_det_stable
+                            if not _sal_new and (
+                                len(_sal_q_blocking) < len(_q_blocking or [])
+                                or (bool(_audit_blocking_now) and len(_sal_q_blocking) <= len(_q_blocking or []))
+                            ):
+                                _cand = _sal_cand
+                                _cand_quality = _sal_quality
+                                _cand_q_blocking = _sal_q_blocking
+                                _after_det_ids = {_pre_audit_det_issue_id(r) for r in (_sal_q_blocking or [])}
+                                _after_det_stable = _sal_stable
+                                _new_det_ids = set()
+                                summary["repair_deterministic_salvage"] = True
+                    except Exception:  # noqa: BLE001
+                        pass
         if _new_det_ids:
             summary["repair_outcome"] = "regression"
             summary["repair_candidate_status"] = "det_regressed"

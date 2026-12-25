@@ -498,6 +498,7 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
             prefix = ("shots", shot_id - 1)
             frames = _frames(raw)
             touches = set()
+            _paired_last_ev_path = None
             entity = target_entity(source, derived, key, target.get("entity_id") or issue.get("entity_id"))
             if is_cross_shot and not _evidence_matches_projection(
                 issue_evidence, source, derived, observed, entity, shot_id,
@@ -592,6 +593,35 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                             sample_path = (*prefix, "frames", "samples")
                             insert.add(sample_path)
                             event_scopes.grant(sample_path, entity)
+                # R10.10-O3: paired same-shot same-prop timing grant (first/sample -> last).
+                # When a prop continuity/state error lands on a non-`last` frame and the frozen
+                # shot's first/samples events actually fire `set_prop` for that prop, grant ONLY
+                # `set_prop` for that single prop on the same shot's `frames.last.events`.
+                _paired_last_ev_path = None
+                if (
+                    entity is not None
+                    and entity[0] == "prop"
+                    and (
+                        root in {"director_prop_availability", "director_state_delta", "frame_prop_states"}
+                        or "PROP_CONTINUITY" in str(issue.get("code") or "").upper()
+                    )
+                    and "lf" in frames
+                    and frames["lf"] not in affected
+                ):
+                    _shot_frames = (raw.get("frames") or {}) if isinstance(raw.get("frames"), dict) else {}
+                    _early_frames = [
+                        _shot_frames.get("first"),
+                        *(_shot_frames.get("samples") or []),
+                    ]
+                    _has_early_set_prop = any(
+                        isinstance(_ev, dict)
+                        and _ev.get("op") == "set_prop"
+                        and _ev.get("prop_id") == entity[1]
+                        for _fr in _early_frames if isinstance(_fr, dict)
+                        for _ev in (_fr.get("events") or [])
+                    )
+                    if _has_early_set_prop:
+                        _paired_last_ev_path = (*prefix, "frames", *frames["lf"], "events")
             elif root == "keyframes" and len(key) >= 2 and isinstance(key[1], int) and f"kf{key[1]}" in frames:
                 touches.add((*prefix, "frames", *frames[f"kf{key[1]}"], "visual_note"))
             if touches:
@@ -609,6 +639,9 @@ def _allowed(source, projected, blockers, frozen_projection, *, require_source_r
                     if path[-1] == "events":
                         has_events_grant = True
                         event_scopes.grant(path, entity)
+                if _paired_last_ev_path is not None:
+                    allowed.add(_paired_last_ev_path)
+                    event_scopes.grant(_paired_last_ev_path, entity, ops={"set_prop"})
                 # R9.5-D / R10.10-B: expand vehicle/occupant/framing dependency bundle on real
                 # state-repair shots (skip leak-only shots where events were intentionally withheld).
                 # A pure prop repair only expands the vehicle bundle when replay entry state puts
@@ -1402,6 +1435,15 @@ class DirectorRepair:
                 "semantic_regressions": [],
                 "partial_salvage": False,
             }
+            if not hasattr(self, "_last_batch_replay_steps") or not isinstance(self._last_batch_replay_steps, list):
+                self._last_batch_replay_steps = []
+            self._last_batch_replay_steps.append({
+                "allowed": set(allowed),
+                "insert": set(insert),
+                "event_scopes": event_scopes,
+                "handoffs": deepcopy(handoffs),
+                "operations": deepcopy(all_ops or []),
+            })
             registered = self._register(compiled, updated)
             self.audit_telemetry.append({
                 "kind": "accepted_patch",
@@ -1531,6 +1573,69 @@ class DirectorRepair:
         self.last_repair_accounting = accounting
         return accounting
 
+    def salvage_excluding_shots(self, base_candidate, regressed_shot_ids: set[int]):
+        """R10.10-O5: zero-LLM deterministic replay dropping operations on regressed shots.
+
+        Replays the accepted operations recorded during the most recent `repair_audit_batches`
+        call against `base_candidate`, skipping any operation targeting a shot ID in
+        `regressed_shot_ids`, then runs full authorization, compilation, and registration.
+        Returns the salvaged compiled candidate, or `None` when nothing survives or compile fails.
+        """
+        steps = getattr(self, "_last_batch_replay_steps", None)
+        if not isinstance(steps, list) or not steps:
+            return None
+        excluded = {int(s) for s in (regressed_shot_ids or ()) if type(s) is int and s > 0}
+        if not excluded:
+            return None
+        try:
+            replayed = self.source_for(base_candidate)
+        except Exception:  # noqa: BLE001
+            return None
+        kept_ops = 0
+        try:
+            for step in steps:
+                allowed = step.get("allowed") or set()
+                insert = step.get("insert") or set()
+                ev_scopes = step.get("event_scopes")
+                key_by_path = {_path(k): k for k in (allowed | insert)}
+                for op in step.get("operations") or []:
+                    if not isinstance(op, dict):
+                        continue
+                    raw_path = str(op.get("path") or "")
+                    if any(
+                        raw_path.startswith(f"shots[{sid - 1}].") or raw_path == f"shots[{sid - 1}]"
+                        for sid in excluded
+                    ):
+                        continue
+                    parsed_key = key_by_path.get(raw_path)
+                    if parsed_key is None:
+                        continue
+                    if parsed_key[-1] == "events" and ev_scopes is not None:
+                        try:
+                            old_evs = _get(replayed, parsed_key)
+                        except Exception:  # noqa: BLE001
+                            return None
+                        ev_scopes.verify(parsed_key, old_evs, op.get("value"), raw_path)
+                    if parsed_key in insert:
+                        parent = _get(replayed, parsed_key[:-1])
+                        if isinstance(parent, dict) and isinstance(op.get("value"), list):
+                            parent[parsed_key[-1]] = deepcopy(op["value"])
+                    else:
+                        parent = _get(replayed, parsed_key[:-1])
+                        if isinstance(parent, dict):
+                            parent[parsed_key[-1]] = deepcopy(op.get("value"))
+                        elif isinstance(parent, list) and isinstance(parsed_key[-1], int):
+                            parent[parsed_key[-1]] = deepcopy(op.get("value"))
+                    kept_ops += 1
+            if kept_ops == 0:
+                return None
+            compiled, _ = _compile(replayed, self._plan)
+            registered = self._register(compiled, replayed)
+            self.verify_candidate(registered)
+            return registered
+        except Exception:  # noqa: BLE001
+            return None
+
     def repair_audit_batches(
         self, candidate, blocking, *, round_no, require_source_revision: bool = False,
         pre_audit: bool = False, max_batches: int = 2, max_ops: int = 32,
@@ -1544,6 +1649,7 @@ class DirectorRepair:
           new candidate before calling `repair_audit_candidate`.
         - Never counts `accepted` or raw blocking-count drop alone as `verified_resolved`.
         """
+        self._last_batch_replay_steps = []
         from step01_script_gen.rule_registry import classify_issue_responsibility
 
         original = self.source_for(candidate)
