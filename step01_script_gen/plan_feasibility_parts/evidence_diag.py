@@ -692,3 +692,27 @@ def voice_carrier_truncation_reason(text: str, claim: str, evidence: str) -> str
         if hits:
             return hits[0]["side"]
     return ""
+
+
+def evaluate_claim_voice_coverage(
+    claim: str,
+    carrier_texts: list[str],
+    novel_text: str = "",
+) -> list[str]:
+    """R10.10-V-B2 (V2): detect novel-grounded substantive claim terms missing from bound voices.
+
+    Guards against the shortened-evidence false-pass loophole where `evidence` is
+    contracted to match a truncated quote while `claim` still requires dropped content.
+    """
+    claim_terms = carrier_terms(claim or "")
+    if not claim_terms:
+        return []
+    expected = (claim_terms & carrier_terms(novel_text)) if (novel_text or "").strip() else set()
+    if len(expected) < 2:
+        return []
+    covered = carrier_terms("\n".join(str(t or "") for t in (carrier_texts or ())))
+    missing = sorted(expected - covered)
+    # Require >= 2 missing novel-grounded terms and < 60% coverage to avoid false positives.
+    if len(missing) >= 2 and (len(expected) - len(missing)) / len(expected) < 0.6:
+        return missing
+    return []

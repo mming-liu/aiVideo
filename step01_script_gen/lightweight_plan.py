@@ -2075,6 +2075,60 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                     if remaining:
                         _last_problems.append(_rec("lightweight_voice_budget", "events",
                                                    _over_limits(remaining, budget_max=budget_max)))
+                # R10.10-V-B2 (V4): 0-LLM deterministic rebinding (for truncated carriers)
+                # & legal sentence split (for non-replaceable over-cap lines) before LLM repair.
+                if isinstance(_data, dict) and _last_problems:
+                    _trunc_probs = [
+                        p for p in _last_problems
+                        if isinstance(p, dict) and str(p.get("code") or "") == "carrier_fact_voice_truncated"
+                    ]
+                    if _trunc_probs:
+                        _rebound, _rebind_actions = pcr.try_deterministic_rebind_carrier_facts(
+                            _data, _trunc_probs, novel_text=novel_text,
+                        )
+                        if _rebound is not None and _rebind_actions:
+                            _rb_plan, _rb_probs, _rb_struct = _compile_plan_answer(
+                                _rebound, novel_text,
+                                known_characters=_canonical_chars,
+                                character_address_forms=_addr_forms,
+                            )
+                            if _rb_plan is not None:
+                                _rb_plan["prop_state_candidates"] = _anchors
+                                _rb_probs = list(plan_acceptance_problems(_rb_plan, novel_text, budget_max=budget_max) or [])
+                            if len(_rb_probs) < len(_last_problems):
+                                _data, _plan, _last_problems, _structure_problems = _rebound, _rb_plan, _rb_probs, _rb_struct
+                                remaining = vr.prepare(_data, novel_text, scope["ids"] if scope else None, budget_max=budget_max)
+                                if remaining:
+                                    _last_problems.append(_rec("lightweight_voice_budget", "events",
+                                                               _over_limits(remaining, budget_max=budget_max)))
+                    _needs_det_split = (
+                        isinstance(remaining, dict)
+                        and any(
+                            vr.row_unrepresentable(r) and not (r.get("replacements") or [])
+                            for r in (remaining.get("rows") or [])
+                        )
+                    )
+                    if _needs_det_split:
+                        _split_cand, _split_rep = pcr.try_deterministic_legal_voice_split(
+                            _data, novel_text, budget_max=budget_max,
+                        )
+                        if _split_cand is not None and _split_rep.get("split"):
+                            _sp_plan, _sp_probs, _sp_struct = _compile_plan_answer(
+                                _split_cand, novel_text,
+                                known_characters=_canonical_chars,
+                                character_address_forms=_addr_forms,
+                            )
+                            if _sp_plan is not None:
+                                _sp_plan["prop_state_candidates"] = _anchors
+                                _sp_probs = list(plan_acceptance_problems(_sp_plan, novel_text, budget_max=budget_max) or [])
+                            _sp_rem = vr.prepare(_split_cand, novel_text, scope["ids"] if scope else None, budget_max=budget_max)
+                            if _sp_rem:
+                                _sp_probs.append(_rec("lightweight_voice_budget", "events",
+                                                      _over_limits(_sp_rem, budget_max=budget_max)))
+                            if len(_sp_probs) <= len(_last_problems):
+                                _data, _plan, _last_problems, _structure_problems, remaining = (
+                                    _split_cand, _sp_plan, _sp_probs, _sp_struct, _sp_rem,
+                                )
         _codes = {str(x.get("code") or "") for x in _last_problems} - vr.VOICE_CODES
         if _action_kind == ACTION_VOICE_REPAIR and _plan is not None and not _codes <= _base_codes:
             # 合法事务但引入了声音修订解决不了的新问题：不推进基线

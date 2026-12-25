@@ -286,7 +286,7 @@ def outline_structure_problems(plan) -> list:
     return _with_protocol_fields(_out)
 
 
-def _voice_carrier_truncation_records(plan) -> list:
+def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
     """声载体（台词/旁白）不得从必达事实原文证据的半句处截头或去尾、丢失关键前提或结论."""
     from shared.fact_metadata import split_claim_evidence
     from step01_script_gen.plan_feasibility import (
@@ -298,6 +298,7 @@ def _voice_carrier_truncation_records(plan) -> list:
         plan_narration_entries,
     )
     from step01_script_gen.plan_feasibility_parts.evidence_diag import (
+        evaluate_claim_voice_coverage,
         evaluate_quote_truncation,
     )
 
@@ -331,8 +332,10 @@ def _voice_carrier_truncation_records(plan) -> list:
         quotes = [str(q).strip() for q in evidence_quotes(evidence) if str(q).strip()]
         if not quotes and evidence.strip():
             quotes = [evidence.strip()]
+        had_fact_hit = False
         for quote in quotes:
             for hit in evaluate_quote_truncation(carriers, claim, quote):
+                had_fact_hit = True
                 kind, idx, carrier_text = hit["kind"], hit["idx"], hit["text"]
                 side, discarded = hit["side"], hit["discarded"]
                 disc_show = " ".join(discarded.strip().split())
@@ -367,6 +370,37 @@ def _voice_carrier_truncation_records(plan) -> list:
                     "basis": (
                         "必达事实的声载体完整性：台词/旁白须保留原文证据的完整前提与关键结论，"
                         "不得截去承载事实所需的开头或结尾信息"
+                    ),
+                })
+        if not had_fact_hit and novel_text:
+            # V2 (T08): only fire the shortened-evidence claim guard when evidence itself
+            # appears contracted (lacks sentence-ending punctuation or is a mid-sentence slice).
+            _ev_trimmed = (evidence or "").strip().rstrip("”’\"'）)】」』")
+            _ev_looks_shortened = bool(_ev_trimmed) and _ev_trimmed[-1] not in "。！？…；!?;."
+            missing_terms = (
+                evaluate_claim_voice_coverage(
+                    claim, [t for _k, _i, t, _n in carriers], novel_text=novel_text,
+                )
+                if _ev_looks_shortened
+                else []
+            )
+            if missing_terms:
+                first_kind, first_idx, first_text, _n = carriers[0]
+                records.append({
+                    "code": "carrier_fact_voice_truncated",
+                    "kind": first_kind,
+                    "index": first_idx,
+                    "path": ("dialogue_lines[%d]" if first_kind == "dialogue"
+                             else "narration_lines[%d]") % (first_idx - 1),
+                    "required_fact_index": fi,
+                    "missing_claim_terms": missing_terms,
+                    "reason": (
+                        "F%d 的声载体未覆盖必达事实 claim 中来自原文的关键实词（缺失：%s），"
+                        "即使 evidence 被缩短也不能放行"
+                        % (fi, "、".join(missing_terms[:6]))
+                    ),
+                    "basis": (
+                        "必达事实的声载体完整性：禁止通过缩短 evidence 掩盖 claim 中未由声音承载的原文信息"
                     ),
                 })
     return records
@@ -430,7 +464,7 @@ def plan_acceptance_problems(plan, novel_text: str = "", *,
     _out.extend(carrier_relation_records(
         plan.get("shot_beats") or [], len(plan_dialogue_lines(plan)),
         len(plan_narration_entries(plan))))
-    _out.extend(_voice_carrier_truncation_records(plan))
+    _out.extend(_voice_carrier_truncation_records(plan, novel_text=novel_text))
     _out = _with_protocol_fields(_out)
     _rep = evaluate_plan(plan, novel_text=novel_text, budget_max=budget_max)
     # ---- R3：给每条记录补上**实体稳定身份**（编号域明确时才补，不猜）----

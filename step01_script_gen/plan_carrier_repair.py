@@ -20,6 +20,7 @@ CARRIER_REPAIR_CODES = frozenset({
     "lightweight_fact_carrier_invalid",
     "lightweight_fact_carriers_invalid",
     "lightweight_fact_target_invalid",
+    "carrier_fact_voice_truncated",
 })
 
 _FACT_REF_RE = re.compile(r"^facts\[(\d+)\]\.(?:carrier|beat)")
@@ -164,6 +165,8 @@ def classify_carrier_problems(answer: dict | None, problems: list | None) -> dic
         reason = _s(p.get("reason"))
         meta = p.get("detail") if isinstance(p.get("detail"), dict) else None
         idx0 = _extract_fact_index(p.get("path") or p.get("ref"))
+        if idx0 is None and isinstance(p.get("required_fact_index"), int):
+            idx0 = p["required_fact_index"] - 1
         if idx0 is None and meta is not None and isinstance(meta.get("fact_index"), int):
             idx0 = meta["fact_index"] - 1
         if idx0 is None or not (0 <= idx0 < len(facts)) or not isinstance(facts[idx0], dict):
@@ -732,10 +735,227 @@ def apply_carrier_repair(
     return new_ans, []
 
 
+def check_evidence_shrink_guard(baseline_answer: dict, candidate_answer: dict) -> list[dict]:
+    """R10.10-V-B2 (V2): reject any local repair that shrinks evidence or alters claim."""
+    old_facts = baseline_answer.get("facts") if isinstance(baseline_answer, dict) else None
+    new_facts = candidate_answer.get("facts") if isinstance(candidate_answer, dict) else None
+    if not isinstance(old_facts, list) or not isinstance(new_facts, list):
+        return []
+    errs: list[dict] = []
+    for idx0, (old_f, new_f) in enumerate(zip(old_facts, new_facts)):
+        if not isinstance(old_f, dict) or not isinstance(new_f, dict):
+            continue
+        old_ev = _s(old_f.get("evidence"))
+        new_ev = _s(new_f.get("evidence"))
+        old_cl = _s(old_f.get("claim"))
+        new_cl = _s(new_f.get("claim"))
+        if old_cl != new_cl:
+            errs.append(_problem(
+                "carrier_repair_claim_modified",
+                f"facts[{idx0}].claim",
+                f"禁止改写或弱化事实 {idx0 + 1} 的 claim",
+            ))
+        if old_ev and (len(new_ev) < len(old_ev) or new_ev != old_ev):
+            errs.append(_problem(
+                "evidence_shrunk_forbidden",
+                f"facts[{idx0}].evidence",
+                f"禁止缩短或改写事实 {idx0 + 1} 的 evidence（{len(old_ev)} -> {len(new_ev)}）",
+            ))
+    return errs
+
+
+def _norm_alnum_compact(txt: str) -> str:
+    return "".join(ch for ch in (txt or "") if ch.isalnum())
+
+
+def try_deterministic_rebind_carrier_facts(
+    answer: dict,
+    problems: list[dict],
+    novel_text: str = "",
+) -> tuple[dict | None, list[dict]]:
+    """R10.10-V-B2 (V4, T04): 0-LLM deterministic rebinding to existing same-event voiced beats."""
+    del novel_text
+    if not isinstance(answer, dict) or not problems:
+        return None, []
+    cand = copy.deepcopy(answer)
+    facts = cand.get("facts") if isinstance(cand.get("facts"), list) else []
+    events = cand.get("events") if isinstance(cand.get("events"), list) else []
+    if not facts or not events:
+        return None, []
+
+    actions: list[dict] = []
+    for p in problems:
+        if not isinstance(p, dict):
+            continue
+        code = str(p.get("code") or "")
+        if code not in ("carrier_fact_voice_truncated", "lightweight_fact_voice_uncovered"):
+            continue
+        idx0 = _extract_fact_index(p.get("path") or p.get("ref"))
+        if idx0 is None and isinstance(p.get("required_fact_index"), int):
+            idx0 = p["required_fact_index"] - 1
+        if idx0 is None or not (0 <= idx0 < len(facts)):
+            continue
+        fact = facts[idx0]
+        if not isinstance(fact, dict) or _s(fact.get("carrier")) != "voice":
+            continue
+        ev_no = fact.get("event")
+        bt_no = fact.get("beat")
+        if not (isinstance(ev_no, int) and isinstance(bt_no, int) and 1 <= ev_no <= len(events)):
+            continue
+        beats = (events[ev_no - 1] or {}).get("beats") or []
+        if not isinstance(beats, list) or not beats:
+            continue
+        norm_ev = _norm_alnum_compact(_s(fact.get("evidence")))
+        if not norm_ev:
+            continue
+        existing_cars: list[tuple[int, int]] = []
+        raw_cars = fact.get("carriers")
+        if isinstance(raw_cars, list) and raw_cars:
+            for c in raw_cars:
+                if isinstance(c, dict) and isinstance(c.get("event"), int) and isinstance(c.get("beat"), int):
+                    existing_cars.append((c["event"], c["beat"]))
+        else:
+            existing_cars.append((ev_no, bt_no))
+        existing_set = set(existing_cars)
+        added: list[dict] = []
+        for b_i, b_obj in enumerate(beats, 1):
+            if (ev_no, b_i) in existing_set or not isinstance(b_obj, dict):
+                continue
+            if _s(b_obj.get("voice_kind")) not in ("dialogue", "narration"):
+                continue
+            nvt = _norm_alnum_compact(_s(b_obj.get("voice_text")))
+            if nvt and nvt in norm_ev:
+                existing_cars.append((ev_no, b_i))
+                existing_set.add((ev_no, b_i))
+                added.append({"event": ev_no, "beat": b_i})
+        if added:
+            fact["carriers"] = [{"event": e, "beat": b} for e, b in existing_cars]
+            actions.append({
+                "fact_index": idx0 + 1,
+                "added_carriers": added,
+                "action": "deterministic_rebind",
+            })
+    if not actions:
+        return None, []
+    return cand, actions
+
+
+def try_deterministic_legal_voice_split(
+    answer: dict,
+    novel_text: str,
+    *,
+    cap: float | None = None,
+    budget_max: float | None = None,
+) -> tuple[dict | None, dict]:
+    """R10.10-V-B2 (V4, T09): 0-LLM deterministic sentence-boundary split via find_legal_split()."""
+    del novel_text
+    from step01_script_gen import lightweight_voice_repair as vr
+    from step01_script_gen.plan_feasibility_parts.voice_represent import find_legal_split
+    from step01_script_gen.timecode import _estimate_duration
+
+    eff_cap = float(cap) if cap is not None else float(vr.single_shot_sec())
+    eff_budget = float(budget_max) if budget_max is not None else float(vr.ceiling_sec())
+    report: dict = {"split": [], "unsplitable": [], "chapter_budget_exceeded": False, "total_sec": 0.0}
+    if not isinstance(answer, dict):
+        return None, report
+    cand = copy.deepcopy(answer)
+    events = cand.get("events") if isinstance(cand.get("events"), list) else []
+    facts = cand.get("facts") if isinstance(cand.get("facts"), list) else []
+    if not events:
+        return None, report
+
+    for ev_i, ev_obj in enumerate(events):
+        ev_no = ev_i + 1
+        old_beats = ev_obj.get("beats") if isinstance(ev_obj, dict) and isinstance(ev_obj.get("beats"), list) else []
+        if not old_beats:
+            continue
+        new_beats: list[dict] = []
+        beat_remap: dict[int, list[int]] = {}
+        changed_ev = False
+        for bt_i, b_obj in enumerate(old_beats):
+            bt_no = bt_i + 1
+            if not isinstance(b_obj, dict) or _s(b_obj.get("voice_kind")) not in ("dialogue", "narration"):
+                new_beats.append(b_obj)
+                beat_remap[bt_no] = [len(new_beats)]
+                continue
+            vt = _s(b_obj.get("voice_text"))
+            sec = float(_estimate_duration(vt))
+            if sec <= eff_cap + 0.01:
+                new_beats.append(b_obj)
+                beat_remap[bt_no] = [len(new_beats)]
+                continue
+            parts = find_legal_split(vt, cap=eff_cap)
+            if not parts or len(parts) < 2:
+                report["unsplitable"].append({
+                    "event": ev_no,
+                    "beat": bt_no,
+                    "sec": round(sec, 2),
+                    "cap": eff_cap,
+                    "reason": "no_legal_sentence_boundary",
+                })
+                new_beats.append(b_obj)
+                beat_remap[bt_no] = [len(new_beats)]
+                continue
+            mapped: list[int] = []
+            for part_txt in parts:
+                cloned = copy.deepcopy(b_obj)
+                cloned["voice_text"] = part_txt
+                new_beats.append(cloned)
+                mapped.append(len(new_beats))
+            beat_remap[bt_no] = mapped
+            changed_ev = True
+            report["split"].append({
+                "event": ev_no,
+                "beat": bt_no,
+                "sec": round(sec, 2),
+                "parts": len(parts),
+            })
+        if changed_ev:
+            ev_obj["beats"] = new_beats
+            for f_obj in facts:
+                if not isinstance(f_obj, dict):
+                    continue
+                if f_obj.get("event") == ev_no and isinstance(f_obj.get("beat"), int) and f_obj["beat"] in beat_remap:
+                    mapped_b = beat_remap[f_obj["beat"]]
+                    f_obj["beat"] = mapped_b[0]
+                    if len(mapped_b) > 1 and not (isinstance(f_obj.get("carriers"), list) and f_obj["carriers"]):
+                        f_obj["carriers"] = [{"event": ev_no, "beat": m} for m in mapped_b]
+                raw_cars = f_obj.get("carriers")
+                if isinstance(raw_cars, list) and raw_cars:
+                    remapped_cars: list[dict] = []
+                    seen_p: set[tuple[int, int]] = set()
+                    for c in raw_cars:
+                        if not isinstance(c, dict):
+                            continue
+                        ce, cb = c.get("event"), c.get("beat")
+                        if ce == ev_no and isinstance(cb, int) and cb in beat_remap:
+                            for m in beat_remap[cb]:
+                                if (ce, m) not in seen_p:
+                                    seen_p.add((ce, m))
+                                    remapped_cars.append({"event": ce, "beat": m})
+                        elif isinstance(ce, int) and isinstance(cb, int) and (ce, cb) not in seen_p:
+                            seen_p.add((ce, cb))
+                            remapped_cars.append({"event": ce, "beat": cb})
+                    if remapped_cars:
+                        f_obj["carriers"] = remapped_cars
+
+    total_sec = float(vr.total(vr.voices(cand)))
+    report["total_sec"] = round(total_sec, 2)
+    if total_sec > eff_budget + 0.01:
+        report["chapter_budget_exceeded"] = True
+        return None, report
+    if not report["split"]:
+        return None, report
+    return cand, report
+
+
 __all__ = [
     "CARRIER_REPAIR_CODES",
     "CARRIER_REPAIR_SCHEMA",
     "apply_carrier_repair",
     "build_carrier_repair_prompt",
+    "check_evidence_shrink_guard",
     "classify_carrier_problems",
+    "try_deterministic_legal_voice_split",
+    "try_deterministic_rebind_carrier_facts",
 ]
