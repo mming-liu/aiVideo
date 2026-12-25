@@ -1722,7 +1722,32 @@ def _decide_retry_action(
     return ACTION_REGENERATE
 
 
-def _build_regen_feedback(problems, voice_ctx=None, *, previous_outline=None, schema_issues=None) -> str:
+def _voice_set_fingerprint(answer: dict | None) -> tuple[str, ...]:
+    """R10.10-V-B3 (V5, T11): order-independent fingerprint of all voiced texts in an outline."""
+    if not isinstance(answer, dict):
+        return ()
+    texts: list[str] = []
+    for ev in answer.get("events") or []:
+        if not isinstance(ev, dict):
+            continue
+        for bt in ev.get("beats") or []:
+            if not isinstance(bt, dict):
+                continue
+            if _s(bt.get("voice_kind")) in ("dialogue", "narration"):
+                vt = "".join(ch for ch in _s(bt.get("voice_text")) if ch.isalnum())
+                if vt:
+                    texts.append(vt)
+    return tuple(sorted(texts))
+
+
+def _build_regen_feedback(
+    problems,
+    voice_ctx=None,
+    *,
+    previous_outline=None,
+    schema_issues=None,
+    generation_context: dict | None = None,
+) -> str:
     """把上一版被拒原因及候选池诊断翻译成重生成时的可执行指令（只描述约束，不引用具体作品）."""
     lines = []
     for p in problems or []:
@@ -1733,7 +1758,7 @@ def _build_regen_feedback(problems, voice_ctx=None, *, previous_outline=None, sc
     if not _facts_over_max and isinstance(previous_outline, dict) and isinstance(previous_outline.get("facts"), list):
         _facts_over_max = len(previous_outline["facts"]) > 12
     if _facts_over_max:
-        lines.append("- 关键事实数量超过上限 12 条：请合并次要过渡事实，将全章核心 `facts` 控制在 12 条以内。")
+        lines.append("- [软约束/schema 观测] 关键事实数量超过 12 条建议上限：可合并次要过渡事实，将全章核心 `facts` 控制在 12 条以内。")
     if isinstance(voice_ctx, dict):
         rows_by_id = {r["id"]: r for r in (voice_ctx.get("rows") or [])}
         fixable = [
@@ -1761,7 +1786,7 @@ def _build_regen_feedback(problems, voice_ctx=None, *, previous_outline=None, sc
                     f"- {bid}{fact_note} 空候选池阻塞：{breason}；"
                     "请拆短该声音、重选原文短句或改由多节拍/画面分担对应事实"
                 )
-    if not lines:
+    if not lines and not (isinstance(generation_context, dict) and generation_context.get("notes")):
         return ""
     if (
         isinstance(previous_outline, dict)
@@ -1775,6 +1800,12 @@ def _build_regen_feedback(problems, voice_ctx=None, *, previous_outline=None, sc
             + "\n\n## 上一版大纲 JSON\n"
             + json.dumps(previous_outline, ensure_ascii=False)
         )
+    _ctx_block = ""
+    if isinstance(generation_context, dict) and generation_context.get("notes"):
+        _ctx_block = (
+            "\n\n# 已验证进展与避坑摘要（请勿重复高成本或已失败的声音方案）\n"
+            + "\n".join(f"- {n}" for n in generation_context["notes"])
+        )
     _budget_codes = {"lightweight_voice_budget", "budget_infeasible", "budget_unrepresentable"}
     _has_budget_issue = any(str((p or {}).get("code") or "") in _budget_codes for p in (problems or []))
     if _has_budget_issue:
@@ -1783,10 +1814,12 @@ def _build_regen_feedback(problems, voice_ctx=None, *, previous_outline=None, sc
             "请精简合并次要节拍与声音，使总声音时长控制在上限以内并留出安全余量，"
             "单条旁白/对白均控制在单镜时长上限以内，且所有对白逐字取自原文。\n"
             + "\n".join(lines)
+            + _ctx_block
         )
     return (
         "\n\n# 上一版未通过确定性校验，请整稿重新输出（不是只改声音）\n"
         + "\n".join(lines)
+        + _ctx_block
     )
 
 
@@ -1919,6 +1952,10 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _regen_feedback = ""   # 上一版整稿被拒的原因，只在下一次整稿请求中出现
     _prev_regen_sig = None  # 停滞破锚：若连续两轮重生成报完全相同的错误码集合，则清空旧稿跳出局部最优
     _prev_regen_codes: set[str] = set()
+    _best_candidate: dict | None = None
+    _seen_voice_fps: dict[tuple[str, ...], int] = {}
+    _voice_oscillations: list[dict] = []
+    _generation_context: dict = {"notes": [], "best_summary": None, "oscillation_count": 0}
     _persistent_unanchor_codes = frozenset({
         "lightweight_voice_budget",
         "budget_infeasible",
@@ -1950,6 +1987,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         _regen_feedback = _build_regen_feedback(
             _last_problems, voice_ctx=voice_ctx, previous_outline=previous_outline,
             schema_issues=schema_issues,
+            generation_context=_generation_context if previous_outline is None else None,
         )
         original, scope, carrier_scope, _base_codes, _first_ids = None, None, None, set(), None
         _voice_done = _declared = False
@@ -2243,6 +2281,50 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         _write_round(_archive, _n, _kind, _cid, _round_problems, _plan,
                      action=_action_kind, next_action=_final_next,
                      schema_issues=_schema_issues)
+        # R10.10-V-B3 (V5, T10/T11): track non-freezable best_candidate metadata & voice-set oscillation.
+        _osc_this_round = False
+        if isinstance(_data, dict) and isinstance(_data.get("events"), list):
+            _vfp = _voice_set_fingerprint(_data)
+            _vsec = round(
+                float(_regen_voice_ctx.get("seconds"))
+                if isinstance(_regen_voice_ctx, dict) and _regen_voice_ctx.get("seconds") is not None
+                else float(vr.total(vr.voices(_data))),
+                2,
+            )
+            if _vfp and _vfp in _seen_voice_fps:
+                _osc_this_round = True
+                _osc_rec = {
+                    "round": _n,
+                    "matched_round": _seen_voice_fps[_vfp],
+                    "voice_sec": _vsec,
+                }
+                _voice_oscillations.append(_osc_rec)
+                _generation_context["oscillation_count"] = len(_voice_oscillations)
+                _note_osc = (
+                    f"第 {_n} 轮与第 {_seen_voice_fps[_vfp]} 轮的声音正文集合完全重复"
+                    f"（约 {_vsec:.2f}s），请改选更精炼或结构不同的原文句群避免回退振荡。"
+                )
+                if _note_osc not in _generation_context["notes"]:
+                    _generation_context["notes"].append(_note_osc)
+            elif _vfp:
+                _seen_voice_fps[_vfp] = _n
+            _cand_meta = {
+                "round": _n,
+                "action": _action_kind,
+                "problems_count": len(_last_problems),
+                "codes": sorted({str(x.get("code") or "") for x in _last_problems}),
+                "voice_sec": _vsec,
+                "fact_count": len(_data.get("facts") or []) if isinstance(_data.get("facts"), list) else 0,
+            }
+            if _best_candidate is None:
+                _best_candidate = _cand_meta
+            else:
+                _old_key = (_best_candidate["problems_count"], _best_candidate["voice_sec"])
+                _new_key = (_cand_meta["problems_count"], _cand_meta["voice_sec"])
+                # Never reward dropping facts to look "better".
+                if _new_key < _old_key and _cand_meta["fact_count"] >= _best_candidate["fact_count"]:
+                    _best_candidate = _cand_meta
+            _generation_context["best_summary"] = dict(_best_candidate)
         _attempts.append({"code": _kind, "call_id": _cid,
                           "problems": [str(x.get("code") or "") for x in _round_problems],
                           "action": _action_kind,
@@ -2270,7 +2352,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                     or bool(_regen_voice_ctx.get("blocked"))
                 )
             )
-            if _exact_repeat or _persistent_repeat or _budget_severe_over or _action_kind == ACTION_CARRIER_REPAIR:
+            if _exact_repeat or _persistent_repeat or _budget_severe_over or _osc_this_round or _action_kind == ACTION_CARRIER_REPAIR:
                 _prev_doc = None
                 _prev_regen_sig = _cur_regen_sig
                 _prev_regen_codes = _cur_regen_codes
@@ -2289,6 +2371,9 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _pending = (_claim_pending(_first_answer, original, _first_ids)
                 if original is not None and original is not _first_answer else [])
     res["revision"]["claim_pending"] = _pending
+    res["revision"]["best_candidate"] = _best_candidate
+    res["revision"]["voice_oscillations"] = _voice_oscillations
+    res["revision"]["generation_context"] = _generation_context
     res["acceptance"] = {"problems": problem_records(_last_problems),
                          "codes": sorted({str(x.get("code") or "") for x in _last_problems}),
                          "residual_class": "none" if not _last_problems else "content",
