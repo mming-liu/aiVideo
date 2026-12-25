@@ -368,7 +368,16 @@ def test_p1c_d8_four_char_fragment_start_and_single_char_negation_blocked():
         res_bad = _run_neg(novel_line, bad_txt, claim_txt, ev_txt, speaker=spk, src=src)
         assert res_bad["executable"] is False
         codes = {p.get("code") for p in (res_bad.get("failure") or {}).get("problems") or []}
-        assert "carrier_fact_voice_truncated" in codes, codes
+        # B6-2: each fresh draft gets carrier_repair again; this replay stub returns the
+        # original outline for that schema too, so the terminal code is carrier_repair_empty.
+        # The truncated carrier must still be rejected on the entry attempt.
+        attempts = (res_bad.get("failure") or {}).get("attempts") or []
+        attempt_codes = {
+            str(code)
+            for attempt in attempts
+            for code in (attempt.get("problems") or [])
+        }
+        assert "carrier_fact_voice_truncated" in attempt_codes, (codes, attempt_codes)
 
     res_ok = _run_neg(
         "林队长说道：“嗯，林队长检查了仓库。”",
