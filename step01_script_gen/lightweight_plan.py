@@ -991,6 +991,115 @@ def _speech_deliveries(plan, answer) -> tuple:
     return deliveries, uids, problems
 
 
+def evaluate_lightweight_candidate(
+    answer: dict | None,
+    novel_text: str,
+    *,
+    scope_ids=None,
+    budget_max: float | None = None,
+    known_characters=None,
+    character_address_forms=None,
+) -> dict:
+    """R10.10-V-B1 (V1): separate hard structural errors from read-only content/budget diagnostics.
+
+    Never mutates `answer`. `diagnostic_plan` is strictly read-only (`_diagnostic_only=True`,
+    `_freeze_forbidden=True`) and MUST NEVER be cached, frozen, or handed to V2 Author.
+    The sole authority for freezing remains `official_plan` with zero problems.
+    """
+    from shared import presentation_contract as pc
+    from step01_script_gen import lightweight_voice_repair as vr
+    from step01_script_gen.outline import plan_acceptance_problems
+
+    schema_issues: list[str] = []
+    skipped_checks: list[str] = []
+    content_problems: list[dict] = []
+    voice_budget_problems: list[dict] = []
+    voice_ctx = None
+
+    if not isinstance(answer, dict):
+        return {
+            "official_plan": None,
+            "diagnostic_plan": None,
+            "structure_problems": [_rec("response_not_json", "", "回答不是可解析的 JSON 对象")],
+            "content_problems": [],
+            "voice_budget_problems": [],
+            "voice_ctx": None,
+            "schema_issues": [],
+            "skipped_checks": ["plan_from_view", "plan_acceptance_problems", "voice_budget"],
+            "can_freeze": False,
+        }
+
+    _facts_max = LIGHTWEIGHT_SCHEMA["schema"]["properties"]["facts"].get("maxItems")
+    if (
+        isinstance(answer.get("facts"), list)
+        and isinstance(_facts_max, int)
+        and len(answer["facts"]) > _facts_max
+    ):
+        schema_issues.append(f"facts_exceeds_maxItems({len(answer['facts'])}>{_facts_max})")
+
+    official_plan, compile_probs, structure_problems = _compile_plan_answer(
+        answer,
+        novel_text,
+        known_characters=known_characters,
+        character_address_forms=character_address_forms,
+    )
+    if official_plan is not None:
+        content_problems = list(
+            plan_acceptance_problems(official_plan, novel_text, budget_max=budget_max) or []
+        )
+        diag_plan = None
+    else:
+        diag_plan = None
+        try:
+            _view = build_view(copy.deepcopy(answer))
+            _raw_diag = pc.plan_from_view(_view)
+            if isinstance(_raw_diag, dict):
+                diag_plan = {
+                    **_raw_diag,
+                    "_diagnostic_only": True,
+                    "_freeze_forbidden": True,
+                }
+        except Exception:  # noqa: BLE001 - best-effort read-only diagnostic projection
+            skipped_checks.append("plan_from_view")
+        if diag_plan is not None:
+            try:
+                content_problems = list(
+                    plan_acceptance_problems(diag_plan, novel_text, budget_max=budget_max) or []
+                )
+            except Exception:  # noqa: BLE001 - do not crash diagnostic pass
+                skipped_checks.append("plan_acceptance_problems")
+        else:
+            skipped_checks.append("plan_acceptance_problems")
+
+    try:
+        voice_ctx = vr.prepare(answer, novel_text, scope_ids, budget_max=budget_max)
+        if voice_ctx:
+            voice_budget_problems.append(
+                _rec("lightweight_voice_budget", "events", _over_limits(voice_ctx, budget_max=budget_max))
+            )
+    except Exception:  # noqa: BLE001 - voice check failure recorded as skipped
+        skipped_checks.append("voice_budget")
+
+    can_freeze = bool(
+        official_plan is not None
+        and not structure_problems
+        and not compile_probs
+        and not content_problems
+        and not voice_budget_problems
+    )
+    return {
+        "official_plan": official_plan,
+        "diagnostic_plan": diag_plan,
+        "structure_problems": list(structure_problems or []),
+        "content_problems": content_problems,
+        "voice_budget_problems": voice_budget_problems,
+        "voice_ctx": voice_ctx,
+        "schema_issues": schema_issues,
+        "skipped_checks": skipped_checks,
+        "can_freeze": can_freeze,
+    }
+
+
 def _compile_plan_answer(
     answer,
     novel_text: str,
