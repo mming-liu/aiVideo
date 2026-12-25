@@ -1368,3 +1368,24 @@ def test_r10_10_e_long_evidence_with_unrelated_short_voice_still_rejected():
 
     probs = lw.answer_problems(ans)
     assert any(p.get("code") == "lightweight_fact_voice_uncovered" for p in probs)
+
+
+def test_r10_10_f2_short_evidence_exact_match_rejects_partial_hits():
+    # Single-char and substring mismatches must NOT pass exact normalized equality.
+    for evid, voice in (("走", "不要走"), ("十两", "三十两")):
+        ans = _answer()
+        ans["events"][0]["beats"][1].update(
+            text="老船夫开口",
+            voice_kind="dialogue",
+            voice_text=voice,
+            speaker="老船夫",
+        )
+        ans["facts"][0] = {
+            "claim": "阿青答应对方要求",
+            "evidence": evid,
+            "event": 1,
+            "beat": 2,
+            "carrier": "voice",
+        }
+        probs = lw.answer_problems(ans)
+        assert any(p.get("code") == "lightweight_fact_voice_uncovered" for p in probs), (evid, voice, probs)

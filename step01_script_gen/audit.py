@@ -175,7 +175,7 @@ _VERIFY_ONLY_AUDIT_SYSTEM = """你是分镜验修审核员（VERIFICATION_ONLY �
 **只输出 JSON**（严格遵守给定 schema：不要 markdown 报告、不要标题、不要项目符号列表、不要在 JSON 之外写任何说明）。
 本轮**只做两件事**：
 1. 对照 `# 本轮待核销阻塞清单（pending_issues）` 逐条判定是否已真正解决：只有原问题**仍未解决**时才继续输出；已解决的条目不要再输出；
-2. 仅当本次对 `changed_shots` 的修改**直接引入了 Tier-1 致命穿帮**（DEAD_CHARACTER_PRESENT / DEAD_CHARACTER_ON_SCREEN / CHARACTER_IDENTITY_CONFLICT / SUBJECT_DISAPPEAR / SUBJECT_MISSING_FROM_LAYOUT / FACT_MISSING / DURATION_OVER_LIMIT / PROP_CONTINUITY / PROMPT_INCOMPLETE / FRAME_LAYOUT_MISSING）时，才报告新条目。
+2. 仅当本次对 `changed_shots` 的修改**直接引入了 Tier-1 致命穿帮**（DEAD_CHARACTER_PRESENT / DEAD_CHARACTER_ON_SCREEN / PREMATURE_CHARACTER_APPEARANCE / EXITED_CHARACTER_PRESENT / CHARACTER_IDENTITY_CONFLICT / SUBJECT_DISAPPEAR / SUBJECT_MISSING_FROM_LAYOUT / FACT_MISSING / DURATION_OVER_LIMIT / PROP_CONTINUITY / PROMPT_INCOMPLETE / FRAME_LAYOUT_MISSING）时，才报告新条目。
 **严禁**对未改动镜头（含相邻只读摘要镜）翻案，**严禁**把旧 warning/advisory 升级为 blocking，**严禁**新挑任何 Tier-2 措辞、节奏或时序微瑕。若 `pending_issues` 已全部解决且改动镜头未引入新 Tier-1 致命穿帮，直接返回 {"issues": []}。
 输出字段契约：每条 issue 必填 `code`（不带 `model_audit_` 前缀的裸大写码，如 `DEAD_CHARACTER_ON_SCREEN`）、`severity`、`shot_id`（裸数字字符串，钩子填 `"0"`）、`frame_id`、`entity_id`、`field_path`、`evidence`（只保留 `field_path` 内逐字连续片段）、`impact`、`minimal_fix`、`repair_targets`（成对 `{shot_id, field_path}` 列表）；不要用 `message` 代替 `impact` 与 `minimal_fix`。
 """
@@ -779,7 +779,7 @@ def _verify_only_context_block(novel_text: str, plan: dict | None, script: dict,
 - 本轮 `changed_shots`：镜 {chg_txt}
 - **只允许做两件事**：
   1. 逐条核销下方 `pending_issues`：已解决的不输出，**仍未解决**的保留输出；
-  2. 仅当本次对 `changed_shots` 的修改**直接引入 Tier-1 致命穿帮**（`DEAD_CHARACTER_PRESENT` / `DEAD_CHARACTER_ON_SCREEN` / `CHARACTER_IDENTITY_CONFLICT` / `SUBJECT_DISAPPEAR` / `SUBJECT_MISSING_FROM_LAYOUT` / `FACT_MISSING` / `DURATION_OVER_LIMIT` / `PROP_CONTINUITY` / `PROMPT_INCOMPLETE` / `FRAME_LAYOUT_MISSING`）时才输出新条目；
+  2. 仅当本次对 `changed_shots` 的修改**直接引入 Tier-1 致命穿帮**（`DEAD_CHARACTER_PRESENT` / `DEAD_CHARACTER_ON_SCREEN` / `PREMATURE_CHARACTER_APPEARANCE` / `EXITED_CHARACTER_PRESENT` / `CHARACTER_IDENTITY_CONFLICT` / `SUBJECT_DISAPPEAR` / `SUBJECT_MISSING_FROM_LAYOUT` / `FACT_MISSING` / `DURATION_OVER_LIMIT` / `PROP_CONTINUITY` / `PROMPT_INCOMPLETE` / `FRAME_LAYOUT_MISSING`）时才输出新条目；
 - **严禁**：对未改动邻镜或上下文镜翻案重审、把旧 `warning`/`advisory` 升级为 `blocking`、或新挑 Tier-2 措辞/时序/阶段微瑕。
 - 正片上限参考：{band['duration_min']}–{band['duration_max']} 秒（只按 `body_duration` 判；增量验修不重复因邻镜微差挑时长之外的翻案）。
 

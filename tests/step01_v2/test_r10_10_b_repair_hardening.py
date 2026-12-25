@@ -449,3 +449,115 @@ def test_r10_10_f1_two_stage_no_author_fn_and_replan_passthrough(tmp_path):
     assert "author_details_fn=author_details_fn," in src
     assert "two_stage_author=two_stage_author," in src
     assert "prev_details = None" in src
+
+
+# ---------------------------------------------------------------------------
+# R10.10-F2 regression tests
+# ---------------------------------------------------------------------------
+
+
+def test_r10_10_f2_new_tier1_codes_synced_across_audit_commit_and_repair():
+    from step01_script_gen import audit as audit_mod
+    from step01_script_gen.orchestrator import commit as commit_mod
+
+    for code in ("PREMATURE_CHARACTER_APPEARANCE", "EXITED_CHARACTER_PRESENT"):
+        assert code in audit_mod._VERIFY_ONLY_AUDIT_SYSTEM
+        assert code in repair_mod._SUBJECT_LAYOUT_V2_CODES
+        assert f"MODEL_AUDIT_{code}" in repair_mod._SUBJECT_LAYOUT_V2_CODES
+
+    prompt_txt = audit_mod._verify_only_context_block(
+        "原文",
+        {},
+        {"shots": [{"index": 1, "duration_sec": 3.0}]},
+        changed_shots={1},
+        pending_issues=[],
+    )
+    assert "PREMATURE_CHARACTER_APPEARANCE" in prompt_txt
+    assert "EXITED_CHARACTER_PRESENT" in prompt_txt
+
+    # Verify _hydrate_missing_audit_repair_targets hydrates both new Tier-1 codes.
+    shots_by_id = {
+        "1": {
+            "index": 1,
+            "frame_layouts": {"ff": {"actors": ["a"]}},
+        },
+    }
+    audit_obj = {
+        "input_revision": "rev-f2",
+        "issues": [
+            {
+                "code": "model_audit_PREMATURE_CHARACTER_APPEARANCE",
+                "severity": "blocking",
+                "shot_id": "1",
+                "frame_id": "ff",
+                "entity_id": "a",
+                "source_revision": "rev-f2",
+            },
+            {
+                "code": "model_audit_EXITED_CHARACTER_PRESENT",
+                "severity": "blocking",
+                "shot_id": "1",
+                "frame_id": "ff",
+                "entity_id": "a",
+                "source_revision": "rev-f2",
+            },
+        ],
+    }
+    hydrated = commit_mod._hydrate_missing_audit_repair_targets(audit_obj, shots_by_id)
+    assert hydrated == 2
+    for iss in audit_obj["issues"]:
+        assert iss["repair_targets"] == [{"shot_id": "1", "field_path": "frame_layouts.ff"}]
+        assert iss["repairable"] is True
+
+
+def test_r10_10_f2_prop_located_in_vehicle_detects_in_shot_first_set_prop():
+    ir, _plan = fresh_director2()
+    _add_vehicle(ir)
+    # At shot 1 entry, tray is NOT inside carriage.
+    assert repair_mod._prop_located_in_vehicle(ir, 1, "tray") is False
+    # Shot 1 `first` frame moves `tray` into the vehicle via `set_prop`.
+    ir["shots"][1]["frames"]["first"]["events"].append({
+        "op": "set_prop",
+        "prop_id": "tray",
+        "state": "placed",
+        "location": {"space_id": "carriage", "region_id": "cabin"},
+    })
+    assert repair_mod._prop_located_in_vehicle(ir, 1, "tray") is True
+
+
+def test_r10_10_f2_block_fallback_preserves_saved_audit_rev_and_survives_csr_error(tmp_path):
+    from unittest.mock import patch
+
+    ir, plan = fresh_director2()
+
+    def _stub_commit(compiled_script, _repair=None, **kwargs):
+        bad_saved = deepcopy(compiled_script)
+        bad_saved["step01_v2_source_sha256"] = "missing-source-digest"
+        return bad_saved, {
+            "status": "BLOCK",
+            "run_id": "run-r10-10-f2",
+            "script_revision": "stale-saved-rev",
+            "audit_input_revision": "orig-audit-in-rev",
+            "blocking": [],
+        }
+
+    with patch("shared.quality_gate.compute_script_revision", side_effect=RuntimeError("csr boom")):
+        res = prod_mod.run_v2_chapter_pipeline(
+            identity=ir["identity"],
+            novel_text="R10.10-F2 BLOCK fallback csr error",
+            chapter_dir=tmp_path,
+            plan=plan,
+            author_fn=lambda **_kw: deepcopy(ir),
+            commit_fn=_stub_commit,
+            max_total_calls=13,
+            author_retries=0,
+            compile_limit=4,
+            audit_limit=2,
+            verify_next_handoff=False,
+        )
+    assert res["status"] == "BLOCK"
+    payload = json.loads(Path(res["blocked_ir_path"]).read_text(encoding="utf-8"))
+    assert payload["ir_source_fallback"] is True
+    assert payload["saved_audit_input_revision"] == "orig-audit-in-rev"
+    assert payload["script_revision"] == ""
+    assert payload["audit_input_revision"] == ""

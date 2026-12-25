@@ -1075,7 +1075,14 @@ def _hydrate_missing_audit_repair_targets(
     if not isinstance(audit, dict) or not isinstance(audit.get("issues"), list):
         return 0
     _PROP_CODES = {"PROP_CONTINUITY", "model_audit_PROP_CONTINUITY"}
-    _LAYOUT_CODES = {"SUBJECT_MISSING_FROM_LAYOUT", "model_audit_SUBJECT_MISSING_FROM_LAYOUT"}
+    _LAYOUT_CODES = {
+        "SUBJECT_MISSING_FROM_LAYOUT",
+        "model_audit_SUBJECT_MISSING_FROM_LAYOUT",
+        "PREMATURE_CHARACTER_APPEARANCE",
+        "model_audit_PREMATURE_CHARACTER_APPEARANCE",
+        "EXITED_CHARACTER_PRESENT",
+        "model_audit_EXITED_CHARACTER_PRESENT",
+    }
     _NON_REPAIRABLE_PATHS = {"replan_or_voice_budget", "roster_entity_sync", "hard_block"}
     audit_rev = str(audit.get("input_revision") or "").strip()
     hydrated = 0

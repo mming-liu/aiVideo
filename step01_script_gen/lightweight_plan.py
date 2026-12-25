@@ -487,7 +487,7 @@ def answer_problems(
             _evid_txt = _evid_txt_pre
             _clean_evid = "".join(ch for ch in _evid_txt if ch.isalnum())
             _clean_voice = "".join(ch for ch in _combined_voice if ch.isalnum())
-            _evidence_in_voice = bool(_clean_evid) and _clean_evid in _clean_voice
+            _evidence_in_voice = len(_clean_evid) >= 2 and _clean_evid == _clean_voice
             if _combined_voice and not (
                     _evidence_in_voice
                     or shares_terms(_claim_txt, _combined_voice, 2)

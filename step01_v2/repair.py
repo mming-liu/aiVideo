@@ -95,6 +95,10 @@ _SUBJECT_LAYOUT_V2_CODES = frozenset({
     "SUBJECT_MISSING_FROM_LAYOUT",
     "MODEL_AUDIT_SUBJECT_MISSING_FROM_LAYOUT",
     "FRAME_LAYOUT_SUBJECT_MISSING",
+    "PREMATURE_CHARACTER_APPEARANCE",
+    "MODEL_AUDIT_PREMATURE_CHARACTER_APPEARANCE",
+    "EXITED_CHARACTER_PRESENT",
+    "MODEL_AUDIT_EXITED_CHARACTER_PRESENT",
 })
 _VERIFIED_EMPTY_TARGET_V2_CODES = _PROP_CONTINUITY_V2_CODES | _SUBJECT_LAYOUT_V2_CODES
 
@@ -343,7 +347,7 @@ def _is_timeline_boundary_shot(shots: list, idx: int) -> bool:
 
 
 def _prop_located_in_vehicle(source: dict, shot_idx: int, prop_id: str) -> bool:
-    """R10.10-B: whether replay entry state places the prop or its holder inside a vehicle."""
+    """R10.10-B / R10.10-F2: whether entry state or in-shot first/samples events place the prop or its holder inside a vehicle."""
     from .compiler import replay_entry_state
 
     vehicles = {
@@ -356,17 +360,65 @@ def _prop_located_in_vehicle(source: dict, shot_idx: int, prop_id: str) -> bool:
     if not isinstance(state, dict):
         return False
     props_state = state.get("props") if isinstance(state.get("props"), dict) else {}
-    prop_state = props_state.get(prop_id)
-    if not isinstance(prop_state, dict):
+    actors_state = state.get("actors") if isinstance(state.get("actors"), dict) else {}
+    prop_entry = props_state.get(prop_id)
+    prop_state = dict(prop_entry) if isinstance(prop_entry, dict) else {}
+    actor_spaces: dict[str, str] = {
+        str(aid): str(ast.get("space_id") or "")
+        for aid, ast in actors_state.items()
+        if isinstance(ast, dict)
+    }
+
+    def _check_in_vehicle() -> bool:
+        location = prop_state.get("location")
+        if prop_state.get("state") == "placed" and isinstance(location, dict):
+            return str(location.get("space_id") or "") in vehicles
+        if prop_state.get("state") == "held":
+            holder_id = prop_state.get("actor_id")
+            return isinstance(holder_id, str) and actor_spaces.get(holder_id, "") in vehicles
         return False
-    location = prop_state.get("location")
-    if prop_state.get("state") == "placed" and isinstance(location, dict):
-        return str(location.get("space_id") or "") in vehicles
-    if prop_state.get("state") == "held":
-        holder_id = prop_state.get("actor_id")
-        actors_state = state.get("actors") if isinstance(state.get("actors"), dict) else {}
-        holder = actors_state.get(holder_id) if isinstance(holder_id, str) else None
-        return isinstance(holder, dict) and str(holder.get("space_id") or "") in vehicles
+
+    if _check_in_vehicle():
+        return True
+
+    shots = source.get("shots")
+    shot = shots[shot_idx] if isinstance(shots, list) and 0 <= shot_idx < len(shots) else None
+    frames = shot.get("frames") if isinstance(shot, dict) and isinstance(shot.get("frames"), dict) else {}
+    ordered_frames: list[dict] = []
+    if isinstance(frames.get("first"), dict):
+        ordered_frames.append(frames["first"])
+    samples = frames.get("samples")
+    if isinstance(samples, list):
+        ordered_frames.extend(fr for fr in samples if isinstance(fr, dict))
+    for frame in ordered_frames:
+        events = frame.get("events")
+        if not isinstance(events, list):
+            continue
+        for ev in events:
+            if not isinstance(ev, dict):
+                continue
+            op = ev.get("op")
+            if op in ("move", "enter"):
+                aid = ev.get("actor_id")
+                to = ev.get("to")
+                if isinstance(aid, str) and aid and isinstance(to, dict) and to.get("space_id"):
+                    actor_spaces[aid] = str(to.get("space_id") or "")
+                    if _check_in_vehicle():
+                        return True
+            elif op == "exit":
+                aid = ev.get("actor_id")
+                if isinstance(aid, str) and aid:
+                    actor_spaces[aid] = ""
+            elif op == "set_prop" and ev.get("prop_id") == prop_id:
+                new_state = ev.get("state")
+                if isinstance(new_state, str):
+                    prop_state["state"] = new_state
+                if "location" in ev:
+                    prop_state["location"] = ev.get("location")
+                if "actor_id" in ev:
+                    prop_state["actor_id"] = ev.get("actor_id")
+                if _check_in_vehicle():
+                    return True
     return False
 
 
