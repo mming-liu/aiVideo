@@ -606,6 +606,7 @@ def test_r10_10_j_invalid_ir_additional_views_extra_key_repaired_in_place():
             "included_regions": ["corner"],
             "regions_complete": True,
             "visible_actor_ids": ["guest"],  # unsupported extra key inside additional_views[0]
+            "bogus_extra_key": True,
         }
     ]
     packets: list[dict] = []
@@ -614,6 +615,7 @@ def test_r10_10_j_invalid_ir_additional_views_extra_key_repaired_in_place():
         packets.append(packet)
         fixed = deepcopy(packet["shot"])
         fixed["frames"]["first"]["framing"]["additional_views"][0].pop("visible_actor_ids", None)
+        fixed["frames"]["first"]["framing"]["additional_views"][0].pop("bogus_extra_key", None)
         return {"shot_index": packet["shot_index"], "shot": fixed}
 
     compiled, repaired = compile_with_local_repair(ir, plan, _patch, limit=2)
@@ -621,6 +623,7 @@ def test_r10_10_j_invalid_ir_additional_views_extra_key_repaired_in_place():
     assert len(packets) == 1
     assert packets[0]["repair_kind"] == "single_shot_compile_repair"
     assert "visible_actor_ids" not in repaired["shots"][0]["frames"]["first"]["framing"]["additional_views"][0]
+    assert "bogus_extra_key" not in repaired["shots"][0]["frames"]["first"]["framing"]["additional_views"][0]
 
 
 def test_r10_10_j_invalid_ir_sample_missing_segment_index_repaired_in_place():
@@ -693,3 +696,97 @@ def test_r10_10_j_invalid_ir_blocks_cross_frame_tamper_and_non_frame_paths():
         compile_with_local_repair(ir_bad, plan, _never_patch, limit=2)
     assert ei2.value.code == "INVALID_IR"
     assert packets == []
+
+
+# ---------------------------------------------------------------------------
+# R10.10-L regression tests (0-LLM deterministic frame INVALID_IR fixes)
+# ---------------------------------------------------------------------------
+
+
+def test_r10_10_l_single_segment_sample_missing_segment_index_fixed_without_llm():
+    from step01_v2.authoring import compile_with_local_repair
+
+    ir, plan = fresh_director2()
+    # Force shot 0 to be strictly single-segment (unique legal segment_index == 0).
+    ir["shots"][0]["segments"] = [deepcopy(ir["shots"][0]["segments"][0])]
+    ir["shots"][0]["segments"][0]["end_ms"] = ir["shots"][0]["duration_ms"]
+    ir["shots"][0]["frames"]["samples"] = [
+        {
+            "position": "mid",
+            "framing": deepcopy(ir["shots"][0]["frames"]["first"]["framing"]),
+            "visual_note": "单段样本帧",
+            "events": [],
+        }
+    ]
+    calls = 0
+
+    def _never_patch(packet: dict) -> dict:
+        nonlocal calls
+        calls += 1
+        return {"abstain": True}
+
+    compiled, repaired = compile_with_local_repair(ir, plan, _never_patch, limit=2)
+    assert compiled is not None
+    assert calls == 0
+    assert repaired["shots"][0]["frames"]["samples"][0]["segment_index"] == 0
+
+
+def test_r10_10_l_additional_views_visible_actor_ids_popped_without_llm():
+    from step01_v2.authoring import compile_with_local_repair
+
+    ir, plan = fresh_director2()
+    actor_id = ir["actors"][0]["id"]
+    ir["spaces"].append({"id": "annex", "kind": "area", "regions": [{"id": "corner"}]})
+    fr = deepcopy(ir["shots"][0]["frames"]["first"]["framing"])
+    fr["visible_actor_ids"] = [actor_id]
+    fr["additional_views"] = [
+        {
+            "space_id": "annex",
+            "coverage": "partial",
+            "included_regions": ["corner"],
+            "regions_complete": True,
+            "visible_actor_ids": [actor_id],
+        }
+    ]
+    ir["shots"][0]["frames"]["first"]["framing"] = fr
+    calls = 0
+
+    def _never_patch(packet: dict) -> dict:
+        nonlocal calls
+        calls += 1
+        return {"abstain": True}
+
+    compiled, repaired = compile_with_local_repair(ir, plan, _never_patch, limit=2)
+    assert compiled is not None
+    assert calls == 0
+    fixed_framing = repaired["shots"][0]["frames"]["first"]["framing"]
+    assert "visible_actor_ids" not in fixed_framing["additional_views"][0]
+    assert fixed_framing["visible_actor_ids"] == [actor_id]
+
+
+def test_r10_10_l_multi_segment_sample_missing_segment_index_still_uses_llm():
+    from step01_v2.authoring import compile_with_local_repair
+
+    ir, plan = fresh_director2()
+    assert len(ir["shots"][0]["segments"]) >= 2
+    ir["shots"][0]["frames"]["samples"] = [
+        {
+            "position": "mid",
+            "framing": deepcopy(ir["shots"][0]["frames"]["first"]["framing"]),
+            "visual_note": "多段样本帧",
+            "events": [],
+        }
+    ]
+    calls = 0
+
+    def _patch(packet: dict) -> dict:
+        nonlocal calls
+        calls += 1
+        fixed = deepcopy(packet["shot"])
+        fixed["frames"]["samples"][0]["segment_index"] = 1
+        return {"shot_index": packet["shot_index"], "shot": fixed}
+
+    compiled, repaired = compile_with_local_repair(ir, plan, _patch, limit=2)
+    assert compiled is not None
+    assert calls == 1
+    assert repaired["shots"][0]["frames"]["samples"][0]["segment_index"] == 1

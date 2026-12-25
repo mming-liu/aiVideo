@@ -357,6 +357,77 @@ def _is_repairable_frame_invalid_ir(exc: SpatialIrError) -> bool:
     return ".framing" not in path and ".events" not in path
 
 
+def _try_deterministic_frame_invalid_ir_fix(
+    current: dict,
+    shot_idx: int,
+    exc: SpatialIrError,
+) -> bool:
+    """R10.10-L: zero-LLM deterministic fixes for mathematically unique frame INVALID_IRs.
+
+    Strictly handles only:
+    1. Single-segment shot `samples[i]` missing `segment_index` -> set `0`.
+    2. `frames.<key>.framing.additional_views[i]` containing disallowed `visible_actor_ids`
+       -> pop from that view only (never touches `framing.visible_actor_ids`).
+    Returns True when an in-place change was applied, False otherwise.
+    """
+    if not _is_repairable_frame_invalid_ir(exc):
+        return False
+    shots = current.get("shots")
+    if not isinstance(shots, list) or not (0 <= shot_idx < len(shots)):
+        return False
+    shot = shots[shot_idx]
+    if not isinstance(shot, dict):
+        return False
+    frames = shot.get("frames")
+    if not isinstance(frames, dict):
+        return False
+    path = exc.path or ""
+    m_frame = _FRAME_PATH_RE.match(path)
+    if m_frame is None:
+        return False
+    frame_key = m_frame.group(1)
+
+    if frame_key.startswith("samples[") and frame_key.endswith("]"):
+        raw_idx = frame_key[len("samples["):-1]
+        if not raw_idx.isdigit():
+            return False
+        samples = frames.get("samples")
+        s_idx = int(raw_idx)
+        if not isinstance(samples, list) or not (0 <= s_idx < len(samples)):
+            return False
+        frame = samples[s_idx]
+    else:
+        frame = frames.get(frame_key)
+    if not isinstance(frame, dict):
+        return False
+
+    # Case 1: single-segment shot sample missing `segment_index`.
+    if frame_key.startswith("samples[") and ".framing" not in path and ".events" not in path:
+        segments = shot.get("segments")
+        if isinstance(segments, list) and len(segments) == 1 and "segment_index" not in frame:
+            frame["segment_index"] = 0
+            return True
+        return False
+
+    # Case 2: `additional_views[i]` carrying disallowed `visible_actor_ids`.
+    marker = ".framing.additional_views["
+    if marker in path:
+        after = path.split(marker, 1)[1]
+        raw_vidx = after.split("]", 1)[0]
+        if not raw_vidx.isdigit():
+            return False
+        framing = frame.get("framing")
+        views = framing.get("additional_views") if isinstance(framing, dict) else None
+        v_idx = int(raw_vidx)
+        if not isinstance(views, list) or not (0 <= v_idx < len(views)):
+            return False
+        view = views[v_idx]
+        if isinstance(view, dict) and "visible_actor_ids" in view:
+            view.pop("visible_actor_ids", None)
+            return True
+    return False
+
+
 def _single_shot_authorization(
     original_shot,
     shot_idx,
@@ -945,6 +1016,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
     last_progressed_sha = baseline_sha
     pending_issue: tuple[str, str, str, str, str] | None = None
     pending_patch_meta: dict | None = None
+    det_fixed_keys: set[tuple[str, tuple[str, str, str, str, str]]] = set()
 
     def _emit_progress(*, compiled: bool, resumable: bool, stalled_reason: str = "", residual_issue=None):
         if progress_out is None:
@@ -1278,6 +1350,13 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                 if m is not None:
                     shot_idx = int(m.group(1))
                     if 0 <= shot_idx < len(current.get("shots", ())):
+                        if (
+                            exc.code == "INVALID_IR"
+                            and (cur_sha, issue_id) not in det_fixed_keys
+                            and _try_deterministic_frame_invalid_ir_fix(current, shot_idx, exc)
+                        ):
+                            det_fixed_keys.add((cur_sha, issue_id))
+                            continue
                         orig_shot = current["shots"][shot_idx]
                         prev_shot = current["shots"][shot_idx - 1] if shot_idx > 0 else None
                         if exc.code == "INVALID_IR":
