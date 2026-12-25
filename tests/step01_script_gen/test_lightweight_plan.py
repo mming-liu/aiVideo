@@ -1325,3 +1325,46 @@ def test_backfill_fact_targets_from_carriers_and_explicit_target_error():
     assert len(target_probs) == 1
     assert "收到字段=" in target_probs[0]["reason"]
     assert "event" in target_probs[0]["reason"] and "beat" in target_probs[0]["reason"]
+
+
+def test_r10_10_e_verbatim_short_evidence_voice_match_passes():
+    ans = _answer()
+    ans["events"][0]["beats"][1].update(
+        text="老船夫喝止阿青",
+        voice_kind="dialogue",
+        voice_text="住嘴！",
+        speaker="老船夫",
+    )
+    ans["facts"][0] = {
+        "claim": "老船夫喝止阿青",
+        "evidence": "住嘴！",
+        "event": 1,
+        "beat": 2,
+        "carrier": "voice",
+    }
+
+    assert lw.answer_problems(ans) == []
+
+    # Normalization ignores punctuation as well as whitespace when comparing.
+    ans["facts"][0]["evidence"] = "“住嘴！”"
+    assert lw.answer_problems(ans) == []
+
+
+def test_r10_10_e_long_evidence_with_unrelated_short_voice_still_rejected():
+    ans = _answer()
+    ans["events"][0]["beats"][1].update(
+        text="老船夫哼了一声",
+        voice_kind="dialogue",
+        voice_text="嗯。",
+        speaker="老船夫",
+    )
+    ans["facts"][0] = {
+        "claim": "老船夫警告阿青不得出声",
+        "evidence": "“住嘴！不许再说了！”",
+        "event": 1,
+        "beat": 2,
+        "carrier": "voice",
+    }
+
+    probs = lw.answer_problems(ans)
+    assert any(p.get("code") == "lightweight_fact_voice_uncovered" for p in probs)

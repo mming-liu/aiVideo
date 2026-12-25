@@ -348,8 +348,10 @@ def build_carrier_repair_prompt(
         "优先只通过 `fact_edits` 更新 `carriers` 列表，`beat_voice_edits` 保持空数组 `[]`。"
         if diag.get("kind") == "binding_error"
         else "本轮为局部声音载体补全（content_missing）：当缺失引文属于前置语句（提醒、提问、警告、威胁、条件或指令）"
-        "或回应/结果句时，将该句完整补入目标事件对应节拍的 `voice_text`，"
-        "并通过 `fact_edits` 的 `carriers` 列出全部承载节拍（首项须与顶层 `event`/`beat` 一致）。"
+        "或回应/结果句时，将该句完整补入目标事件对应节拍的 `voice_text`；"
+        "原有节拍中已覆盖该事实原文引文的台词保持完整保留，将缺失的另一句原话补入同事件其他节拍"
+        "（或在同一节拍中保留两句完整原文），并把承载前后句的全部节拍一并列入 `fact_edits[].carriers`"
+        "（首项须与顶层 `event`/`beat` 一致）。"
     )
     extra_lines = []
     if diag.get("missing_quotes"):

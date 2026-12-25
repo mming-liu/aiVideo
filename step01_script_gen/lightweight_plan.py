@@ -485,8 +485,12 @@ def answer_problems(
             _combined_voice = " ".join(vt for vt in _vtexts if vt)
             _claim_txt = _claim_txt_pre
             _evid_txt = _evid_txt_pre
+            _clean_evid = "".join(ch for ch in _evid_txt if ch.isalnum())
+            _clean_voice = "".join(ch for ch in _combined_voice if ch.isalnum())
+            _evidence_in_voice = bool(_clean_evid) and _clean_evid in _clean_voice
             if _combined_voice and not (
-                    shares_terms(_claim_txt, _combined_voice, 2)
+                    _evidence_in_voice
+                    or shares_terms(_claim_txt, _combined_voice, 2)
                     or shares_terms(_evid_txt, _combined_voice, 2)):
                 _all_q = _extract_evidence_quotes(_evid_txt)
                 _cand_refs: list[dict] = []

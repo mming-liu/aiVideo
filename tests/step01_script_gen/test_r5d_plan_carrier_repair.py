@@ -474,3 +474,25 @@ def test_r5d1_missing_necessary_reply_detected_for_question_only_outcome_fact():
         ],
     }
     assert not any(p.get("code") == "lightweight_fact_voice_uncovered" for p in lp.answer_problems(pure_q))
+
+
+def test_r10_10_e_carrier_repair_prompt_preserves_existing_quote_and_binds_all():
+    ans = _sample_answer()
+    probs = [{
+        "code": "lightweight_fact_voice_uncovered",
+        "ref": "facts[0].carrier",
+        "reason": "事实 1 的原文证据包含多句独立引文，但绑定声音遗漏「我愿意。」；请补写节拍 voice_text",
+    }]
+    diag = pcr.classify_carrier_problems(ans, probs)
+    assert diag["kind"] == "content_missing"
+
+    prompt = pcr.build_carrier_repair_prompt(
+        ans,
+        "主角甲问：「你愿不愿同行？」配角乙答：「我愿意。」",
+        diag,
+        probs,
+    )
+    assert "原有节拍中已覆盖该事实原文引文的台词保持完整保留" in prompt
+    assert "将缺失的另一句原话补入同事件其他节拍" in prompt
+    assert "或在同一节拍中保留两句完整原文" in prompt
+    assert "承载前后句的全部节拍一并列入 `fact_edits[].carriers`" in prompt
