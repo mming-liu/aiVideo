@@ -643,8 +643,15 @@ def generated_world_state_findings(script: dict) -> list[dict]:
                 if sid not in predecessors:
                     predecessors[sid] = set(_linked_predecessors(shots, sid))
                 if prev not in predecessors[sid]:
-                    add("world_generation_edge_missing", "spatial_continuity",
-                        f"镜 {sid} 再次使用空间 {space}，须承接镜 {prev} 或注明重置依据。", sid=sid)
+                    has_temporal_reset = any(
+                        prev < mid < sid
+                        and mid in shots
+                        and temporal_reset_transition(_obj(shots[mid].get("spatial_continuity")))
+                        for mid in predecessors[sid]
+                    )
+                    if not has_temporal_reset:
+                        add("world_generation_edge_missing", "spatial_continuity",
+                            f"镜 {sid} 再次使用空间 {space}，须承接镜 {prev} 或注明重置依据。", sid=sid)
             prev_by_space[space] = sid
 
         for space in sorted(spaces - registered):

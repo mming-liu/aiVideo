@@ -751,3 +751,55 @@ def test_full_generation_prompt_has_one_world_state_contract_and_no_stale_suppor
     assert (system + "\n" + rendered).count("【跨镜空间与持久状态】") == 1
     assert "输出 JSON 骨架" in system
     assert "boat_demo_1" not in rendered and "platform_demo_1" not in system
+
+
+def _r10_10_h_carriage_script(shots):
+    return {
+        "spatial_contract": {"version": 1, "spaces": [
+            {"id": "space_carriage", "name": "马车", "kind": "vehicle",
+             "regions": [{"id": "cabin", "name": "车厢"}]},
+        ]},
+        "shots": shots,
+    }
+
+
+def _r10_10_h_edge_codes(script):
+    from step01_script_gen.constraints.world_state import generated_world_state_findings
+    return [row["code"] for row in generated_world_state_findings(script)]
+
+
+def test_r10_10_h_temporal_reset_continuous_chain_exempts_edge_missing():
+    s1 = _shot(1, rid="space_carriage", kind="马车")
+    s2 = {"index": 2, "spatial_continuity": {"mode": "reset", "basis": "flashback"}}
+    s3 = {"index": 3, "spatial_continuity": {"mode": "reset", "basis": "return to present"}}
+    s4 = _shot(4, rid="space_carriage", kind="马车")
+    s4["spatial_continuity"] = {"mode": "continuous", "prev_shot": 3}
+    script = _r10_10_h_carriage_script([s1, s2, s3, s4])
+    assert "world_generation_edge_missing" not in _r10_10_h_edge_codes(script)
+
+
+def test_r10_10_h_same_timeline_ordinary_reset_still_blocked():
+    s1 = _shot(1, rid="space_carriage", kind="马车")
+    s2 = {"index": 2, "spatial_continuity": {"mode": "reset", "basis": "切到另一处"}}
+    s3 = _shot(3, rid="space_carriage", kind="马车")
+    s3["spatial_continuity"] = {"mode": "continuous", "prev_shot": 2}
+    script = _r10_10_h_carriage_script([s1, s2, s3])
+    assert "world_generation_edge_missing" in _r10_10_h_edge_codes(script)
+
+
+def test_r10_10_h_disconnected_shot_not_linked_to_temporal_reset_still_blocked():
+    s1 = _shot(1, rid="space_carriage", kind="马车")
+    s2 = {"index": 2, "spatial_continuity": {"mode": "reset", "basis": "return to present"}}
+    s3 = _shot(3, rid="space_carriage", kind="马车")
+    # Missing spatial_continuity: not linked back to shot 2's temporal reset.
+    script = _r10_10_h_carriage_script([s1, s2, s3])
+    assert "world_generation_edge_missing" in _r10_10_h_edge_codes(script)
+
+
+def test_r10_10_h_empty_basis_reset_still_blocked():
+    s1 = _shot(1, rid="space_carriage", kind="马车")
+    s2 = {"index": 2, "spatial_continuity": {"mode": "reset", "basis": ""}}
+    s3 = _shot(3, rid="space_carriage", kind="马车")
+    s3["spatial_continuity"] = {"mode": "continuous", "prev_shot": 2}
+    script = _r10_10_h_carriage_script([s1, s2, s3])
+    assert "world_generation_edge_missing" in _r10_10_h_edge_codes(script)
