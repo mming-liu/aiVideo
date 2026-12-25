@@ -1809,6 +1809,12 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                                                 _new_q_ids = set()
                                                 _salvaged_pre = True
                                                 summary["pre_audit_deterministic_salvage"] = True
+                                                _sal_eff = dict(getattr(director_repair, "last_batch_effect", None) or {})
+                                                if isinstance(_pre_acct, dict):
+                                                    _pre_acct["changed_shots"] = list(_sal_eff.get("changed_shots") or [])
+                                                    _pre_acct["salvaged_dropped_shots"] = list(_sal_eff.get("salvaged_dropped_shots") or sorted(_reg_shots))
+                                                    _pre_acct["salvaged_operations"] = int(_sal_eff.get("salvaged_operations") or 0)
+                                                    summary["pre_audit_repair_accounting"] = dict(_pre_acct)
                                     except Exception:  # noqa: BLE001
                                         pass
                         if len(_pre_q_blocking) < len(_q_blocking) and not _new_q_ids:
@@ -2513,6 +2519,16 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                                 _after_det_stable = _sal_stable
                                 _new_det_ids = set()
                                 summary["repair_deterministic_salvage"] = True
+                                _sal_eff = dict(getattr(director_repair, "last_batch_effect", None) or {})
+                                _sal_changed = list(_sal_eff.get("changed_shots") or [])
+                                _effect_state["repaired_shot_indices"] = [
+                                    s - 1 for s in _sal_changed if isinstance(s, int) and s > 0
+                                ]
+                                _rep_acct = dict(summary.get("repair_accounting") or {})
+                                _rep_acct["changed_shots"] = _sal_changed
+                                _rep_acct["salvaged_dropped_shots"] = list(_sal_eff.get("salvaged_dropped_shots") or sorted(_reg_shots))
+                                _rep_acct["salvaged_operations"] = int(_sal_eff.get("salvaged_operations") or 0)
+                                summary["repair_accounting"] = _rep_acct
                     except Exception:  # noqa: BLE001
                         pass
         if _new_det_ids:

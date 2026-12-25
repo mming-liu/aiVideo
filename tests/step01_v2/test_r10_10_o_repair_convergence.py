@@ -159,3 +159,113 @@ def test_r10_10_o5_deterministic_salvage_drops_regressed_shot_and_keeps_good_sho
     # Shot 1 (index 0) fix preserved; Shot 2 (index 1) reverted to baseline.
     assert salvaged_ir["shots"][0]["frames"]["first"]["visual_note"] == "good-shot-1-fix"
     assert salvaged_ir["shots"][1]["frames"]["first"]["visual_note"] == ir["shots"][1]["frames"]["first"]["visual_note"]
+
+
+def test_r10_10_o1b_salvage_rejects_when_replay_world_state_or_semantic_regression_fails(monkeypatch):
+    ir, plan = fresh_director2()
+
+    def _patch(packet: dict) -> dict:
+        ops = []
+        for up in packet["allowed_updates"]:
+            if up.startswith("shots[0].") and up.endswith(".visual_note"):
+                ops.append({"path": up, "value": "good-shot-1-fix"})
+            elif up.startswith("shots[1].") and up.endswith(".visual_note"):
+                ops.append({"path": up, "value": "shot-2-fix"})
+        return {"operations": ops} if ops else {"abstain": True}
+
+    repair = repair_mod.DirectorRepair(
+        ir, plan, request_compile_patch=None, request_audit_patch=_patch, audit_limit=2,
+    )
+    compiled = repair.compile_initial()
+    rev, _ = repair_mod._projection_revision(compiled)
+    blocking = [
+        {
+            "code": "VISUAL_DETAIL", "severity": "blocking", "shot_id": 1,
+            "entity_id": "e1", "field_path": "ff_desc", "source_revision": rev,
+            "repair_targets": [{"shot_id": 1, "field_path": "ff_desc"}],
+        },
+        {
+            "code": "VISUAL_DETAIL", "severity": "blocking", "shot_id": 2,
+            "entity_id": "e2", "field_path": "ff_desc", "source_revision": rev,
+            "repair_targets": [{"shot_id": 2, "field_path": "ff_desc"}],
+        },
+    ]
+    updated, _outcomes, _acc = repair.repair_audit_batches(
+        compiled, blocking, round_no=1, require_source_revision=True,
+    )
+    assert updated is not None
+
+    # 1. If detect_semantic_regressions reports a regression on the salvaged subset -> MUST return None.
+    monkeypatch.setattr(
+        repair_mod, "detect_semantic_regressions",
+        lambda *_a, **_k: [{"code": "REVERTED_EXIT", "shot_id": 1}],
+    )
+    assert repair.salvage_excluding_shots(compiled, {2}) is None
+
+    # 2. If replay_world_state reports a finding on the salvaged subset -> MUST return None.
+    monkeypatch.setattr(repair_mod, "detect_semantic_regressions", lambda *_a, **_k: [])
+    monkeypatch.setattr(
+        "step01_script_gen.constraints.world_state.replay_world_state",
+        lambda _comp: {"findings": [{"code": "world_visible_person_missing"}]},
+    )
+    assert repair.salvage_excluding_shots(compiled, {2}) is None
+
+
+def test_r10_10_o1b_salvage_preserves_samples_insert_and_updates_batch_effect():
+    ir, plan = fresh_director2()
+    sample_obj = {
+        "segment_index": 0,
+        "offset_ms": 500,
+        "framing": deepcopy(ir["shots"][0]["frames"]["first"]["framing"]),
+        "visual_note": "salvaged-inserted-sample",
+        "events": [],
+    }
+
+    def _patch(packet: dict) -> dict:
+        ops = []
+        # Shot 1 (index 0): insert a sample frame (real director/2 `insert` op format).
+        if "shots[0].frames.samples" in (packet.get("allow_samples_insert") or []):
+            ops.append({"path": "shots[0].frames.samples", "insert": 0, "value": deepcopy(sample_obj)})
+        for up in packet["allowed_updates"]:
+            if up.startswith("shots[1].") and up.endswith(".visual_note"):
+                ops.append({"path": up, "value": "drop-me-shot-2"})
+        return {"operations": ops} if ops else {"abstain": True}
+
+    repair = repair_mod.DirectorRepair(
+        ir, plan, request_compile_patch=None, request_audit_patch=_patch, audit_limit=2,
+    )
+    compiled = repair.compile_initial()
+    rev, _ = repair_mod._projection_revision(compiled)
+    blocking = [
+        {
+            "code": "model_audit_PROP_CONTINUITY", "severity": "blocking", "shot_id": 1,
+            "frame_id": "", "entity_id": ir["props"][0]["id"],
+            "field_path": "frame_prop_states", "source_revision": rev,
+            "repair_targets": [{"shot_id": 1, "field_path": "frame_prop_states"}],
+        },
+        {
+            "code": "VISUAL_DETAIL", "severity": "blocking", "shot_id": 2,
+            "entity_id": "e2", "field_path": "ff_desc", "source_revision": rev,
+            "repair_targets": [{"shot_id": 2, "field_path": "ff_desc"}],
+        },
+    ]
+    updated, _outcomes, _acc = repair.repair_audit_batches(
+        compiled, blocking, round_no=1, require_source_revision=True,
+    )
+    assert updated is not None
+    base_sample_count = len(ir["shots"][0]["frames"]["samples"])
+    assert len(repair.source_for(updated)["shots"][0]["frames"]["samples"]) == base_sample_count + 1
+
+    salvaged = repair.salvage_excluding_shots(compiled, {2})
+    assert salvaged is not None
+    sal_ir = repair.source_for(salvaged)
+    # Shot 1 inserted sample preserved via _apply(); shot 2 dropped back to baseline.
+    assert len(sal_ir["shots"][0]["frames"]["samples"]) == base_sample_count + 1
+    assert sal_ir["shots"][0]["frames"]["samples"][0]["visual_note"] == "salvaged-inserted-sample"
+    assert sal_ir["shots"][1]["frames"]["first"]["visual_note"] == ir["shots"][1]["frames"]["first"]["visual_note"]
+    # Batch effect metadata updated accurately.
+    eff = repair.last_batch_effect
+    assert eff["partial_salvage"] is True
+    assert eff["changed_shots"] == [1]
+    assert eff["salvaged_dropped_shots"] == [2]
+    assert eff["salvaged_operations"] == 1

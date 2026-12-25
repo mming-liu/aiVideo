@@ -1442,6 +1442,10 @@ class DirectorRepair:
                 "insert": set(insert),
                 "event_scopes": event_scopes,
                 "handoffs": deepcopy(handoffs),
+                "known_handoffs": deepcopy(known_handoffs),
+                "boundary": deepcopy(boundary),
+                "conflicts": deepcopy(conflicts),
+                "old_ledger": old_ledger if boundary is not None else None,
                 "operations": deepcopy(all_ops or []),
             })
             registered = self._register(compiled, updated)
@@ -1511,6 +1515,19 @@ class DirectorRepair:
                                 "semantic_regressions": salvage_regs,
                                 "partial_salvage": True,
                             }
+                            if not hasattr(self, "_last_batch_replay_steps") or not isinstance(self._last_batch_replay_steps, list):
+                                self._last_batch_replay_steps = []
+                            self._last_batch_replay_steps.append({
+                                "allowed": set(allowed),
+                                "insert": set(insert),
+                                "event_scopes": event_scopes,
+                                "handoffs": deepcopy(handoffs),
+                                "known_handoffs": deepcopy(known_handoffs),
+                                "boundary": deepcopy(boundary),
+                                "conflicts": deepcopy(conflicts),
+                                "old_ledger": old_ledger if boundary is not None else None,
+                                "operations": deepcopy(accepted_ops),
+                            })
                             registered = self._register(comp_s, upd_s)
                             self.audit_telemetry.append({
                                 "kind": "accepted_patch",
@@ -1574,13 +1591,17 @@ class DirectorRepair:
         return accounting
 
     def salvage_excluding_shots(self, base_candidate, regressed_shot_ids: set[int]):
-        """R10.10-O5: zero-LLM deterministic replay dropping operations on regressed shots.
+        """R10.10-O5 / O1b: zero-LLM deterministic replay dropping operations on regressed shots.
 
         Replays the accepted operations recorded during the most recent `repair_audit_batches`
         call against `base_candidate`, skipping any operation targeting a shot ID in
-        `regressed_shot_ids`, then runs full authorization, compilation, and registration.
-        Returns the salvaged compiled candidate, or `None` when nothing survives or compile fails.
+        `regressed_shot_ids`, through the FULL validation chain:
+        `_apply` -> `detect_semantic_regressions` -> `_compile` -> `verify_handoff_repair`
+        -> `verify_handoff_staging` -> `replay_world_state` -> `_register` -> `verify_candidate`.
+        Fail-closed: returns `None` if nothing survives or any gate fails.
         """
+        from step01_script_gen.constraints.world_state import replay_world_state
+
         steps = getattr(self, "_last_batch_replay_steps", None)
         if not isinstance(steps, list) or not steps:
             return None
@@ -1588,16 +1609,15 @@ class DirectorRepair:
         if not excluded:
             return None
         try:
-            replayed = self.source_for(base_candidate)
+            base_ir = self.source_for(base_candidate)
+            replayed = deepcopy(base_ir)
         except Exception:  # noqa: BLE001
             return None
         kept_ops = 0
+        last_compiled = None
         try:
             for step in steps:
-                allowed = step.get("allowed") or set()
-                insert = step.get("insert") or set()
-                ev_scopes = step.get("event_scopes")
-                key_by_path = {_path(k): k for k in (allowed | insert)}
+                kept: list = []
                 for op in step.get("operations") or []:
                     if not isinstance(op, dict):
                         continue
@@ -1607,30 +1627,50 @@ class DirectorRepair:
                         for sid in excluded
                     ):
                         continue
-                    parsed_key = key_by_path.get(raw_path)
-                    if parsed_key is None:
-                        continue
-                    if parsed_key[-1] == "events" and ev_scopes is not None:
-                        try:
-                            old_evs = _get(replayed, parsed_key)
-                        except Exception:  # noqa: BLE001
-                            return None
-                        ev_scopes.verify(parsed_key, old_evs, op.get("value"), raw_path)
-                    if parsed_key in insert:
-                        parent = _get(replayed, parsed_key[:-1])
-                        if isinstance(parent, dict) and isinstance(op.get("value"), list):
-                            parent[parsed_key[-1]] = deepcopy(op["value"])
-                    else:
-                        parent = _get(replayed, parsed_key[:-1])
-                        if isinstance(parent, dict):
-                            parent[parsed_key[-1]] = deepcopy(op.get("value"))
-                        elif isinstance(parent, list) and isinstance(parsed_key[-1], int):
-                            parent[parsed_key[-1]] = deepcopy(op.get("value"))
-                    kept_ops += 1
-            if kept_ops == 0:
+                    kept.append(deepcopy(op))
+                if not kept:
+                    continue
+                step_base = deepcopy(replayed)
+                upd = _apply(
+                    step_base,
+                    {"operations": kept},
+                    step.get("allowed") or set(),
+                    step.get("insert") or set(),
+                    step.get("event_scopes"),
+                    handoffs=step.get("handoffs"),
+                    known_handoffs=step.get("known_handoffs"),
+                )
+                regs = detect_semantic_regressions(step_base, upd, step.get("event_scopes"))
+                if regs:
+                    return None
+                comp, ledg = _compile(upd, self._plan)
+                boundary = step.get("boundary")
+                if boundary is not None:
+                    verify_handoff_repair(
+                        step_base, upd, step.get("old_ledger"), ledg,
+                        comp["shots"], step.get("handoffs"), boundary,
+                    )
+                verify_handoff_staging(upd, comp, ledg, step.get("conflicts"))
+                if replay_world_state(comp)["findings"]:
+                    return None
+                replayed = upd
+                last_compiled = comp
+                kept_ops += len(kept)
+            if kept_ops == 0 or last_compiled is None:
                 return None
-            compiled, _ = _compile(replayed, self._plan)
-            registered = self._register(compiled, replayed)
+            changed_shots = _compute_changed_shots(base_ir, replayed)
+            if not changed_shots:
+                return None
+            prev_eff = dict(getattr(self, "last_batch_effect", None) or {})
+            self.last_batch_effect = {
+                **prev_eff,
+                "changed_shots": changed_shots,
+                "salvaged_dropped_shots": sorted(excluded),
+                "salvaged_operations": kept_ops,
+                "operations_effective": kept_ops,
+                "partial_salvage": True,
+            }
+            registered = self._register(last_compiled, replayed)
             self.verify_candidate(registered)
             return registered
         except Exception:  # noqa: BLE001
