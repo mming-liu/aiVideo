@@ -314,3 +314,127 @@ def test_v3_split_preserves_target_fact_after_reply_missing_question():
     # Target fact 1 covers both beats; non-target fact 2 follows its reply quote to beat 2!
     assert cand["facts"][0]["carriers"] == [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}]
     assert cand["facts"][1]["beat"] == 2
+
+
+# ---------------------------------------------------------------------------
+# R10.10-V-B5: carrier-repair schema parity, narration grounding, source sync
+# ---------------------------------------------------------------------------
+
+def test_v_b5_carrier_repair_schema_allows_v3_optional_fields():
+    item = pcr.CARRIER_REPAIR_SCHEMA["schema"]["properties"]["beat_voice_edits"]["items"]
+    props = item["properties"]
+    optional_fields = {
+        "position", "order", "text", "purpose", "source", "voice_delivery",
+    }
+
+    assert optional_fields <= set(props)
+    assert item["required"] == ["event", "beat", "voice_kind", "speaker", "voice_text"]
+    assert item["additionalProperties"] is False
+    assert props["position"]["enum"] == ["before", "middle", "after", ""]
+    assert props["order"]["type"] == "integer"
+    for field in ("text", "purpose", "source", "voice_delivery"):
+        assert props[field]["type"] == "string"
+
+    payload = {
+        "event": 1,
+        "beat": 1,
+        "voice_kind": "dialogue",
+        "speaker": "甲",
+        "voice_text": "第一句。",
+        "position": "before",
+        "order": 1,
+        "text": "甲开口",
+        "purpose": "给出前置句",
+        "source": "甲说：“第一句。”",
+        "voice_delivery": "spoken",
+    }
+    assert set(payload) <= set(props)
+
+
+def _narration_repair_fixture():
+    novel = "甲把旧账簿悄悄藏进柜子，随后转身离开。"
+    answer = {
+        "events": [{
+            "summary": "甲藏起旧账簿",
+            "beats": [{
+                "text": "甲把旧账簿放进柜子",
+                "purpose": "交代旧账簿下落",
+                "source": "旧出处",
+                "voice_kind": "narration",
+                "speaker": "",
+                "voice_text": novel,
+                "voice_delivery": "narration",
+            }],
+        }],
+        "facts": [{
+            "claim": "甲把旧账簿悄悄藏进柜子",
+            "evidence": novel,
+            "carrier": "voice",
+            "event": 1,
+            "beat": 1,
+        }],
+    }
+    diag = {
+        "eligible": True,
+        "kind": "content_missing",
+        "targets": [{
+            "fact_idx0": 0,
+            "fact_index": 1,
+            "event": 1,
+            "beat": 1,
+            "kind": "content_missing",
+        }],
+        "target_events": [1],
+    }
+    return novel, answer, diag
+
+
+def test_v_b5_narration_grounding_rejects_rewrite_and_splice():
+    novel, answer, diag = _narration_repair_fixture()
+
+    assert pcr._voice_grounded_in_novel(novel, novel) is True
+    assert pcr._voice_grounded_in_novel("甲把旧账簿藏进柜子。", novel) is False
+    assert pcr._voice_grounded_in_novel(
+        "甲推开门，乙收起书信。",
+        "甲推开门。室内一片寂静。乙收起书信。",
+    ) is False
+
+    payload = {
+        "fact_edits": [],
+        "beat_voice_edits": [{
+            "event": 1,
+            "beat": 1,
+            "voice_kind": "narration",
+            "speaker": "",
+            "voice_text": "甲把旧账簿藏进柜子。",
+        }],
+        "unfixable": [],
+    }
+    cand, errs = pcr.apply_carrier_repair(
+        deepcopy(answer), payload, diag, novel_text=novel,
+    )
+    assert cand is None
+    assert any(p.get("code") == "carrier_repair_ungrounded_voice" for p in errs)
+
+
+def test_v_b5_narration_edit_without_source_syncs_source():
+    novel, answer, diag = _narration_repair_fixture()
+    payload = {
+        "fact_edits": [],
+        "beat_voice_edits": [{
+            "event": 1,
+            "beat": 1,
+            "voice_kind": "narration",
+            "speaker": "",
+            "voice_text": novel,
+        }],
+        "unfixable": [],
+    }
+
+    cand, errs = pcr.apply_carrier_repair(
+        deepcopy(answer), payload, diag, novel_text=novel,
+    )
+
+    assert errs == []
+    assert cand is not None
+    assert cand["events"][0]["beats"][0]["source"] == novel

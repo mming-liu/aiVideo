@@ -67,6 +67,15 @@ CARRIER_REPAIR_SCHEMA = {
                         "voice_kind": {"type": "string", "enum": ["dialogue", "narration"]},
                         "speaker": {"type": "string"},
                         "voice_text": {"type": "string"},
+                        "position": {
+                            "type": "string",
+                            "enum": ["before", "middle", "after", ""],
+                        },
+                        "order": {"type": "integer"},
+                        "text": {"type": "string"},
+                        "purpose": {"type": "string"},
+                        "source": {"type": "string"},
+                        "voice_delivery": {"type": "string"},
                     },
                     "required": ["event", "beat", "voice_kind", "speaker", "voice_text"],
                     "additionalProperties": False,
@@ -414,16 +423,7 @@ def _voice_grounded_in_novel(voice_text: str, novel_text: str) -> bool:
     clean_n = re.sub(r"[\W_]+", "", novel_text)
     if not clean_v:
         return False
-    if clean_v in clean_n:
-        return True
-    from step01_script_gen.plan_feasibility import CARRIER_RUN, shares_run, shares_terms
-
-    if len(clean_v) >= CARRIER_RUN and shares_run(vt, novel_text, CARRIER_RUN):
-        return True
-    if shares_terms(vt, novel_text, 2):
-        return True
-    # 短句（如“嗯。”“好。”“是。”）允许在原文中以字面子串存在
-    return len(clean_v) <= 3 and clean_v in clean_n
+    return clean_v in clean_n
 
 
 def apply_carrier_repair(
@@ -647,6 +647,8 @@ def apply_carrier_repair(
                     cloned["purpose"] = ed["purpose"]
                 if ed.get("source"):
                     cloned["source"] = ed["source"]
+                elif ed["voice_kind"] == "narration":
+                    cloned["source"] = ed["voice_text"]
                 if ed.get("voice_delivery"):
                     cloned["voice_delivery"] = ed["voice_delivery"]
                 if ed["voice_kind"] == "dialogue":
