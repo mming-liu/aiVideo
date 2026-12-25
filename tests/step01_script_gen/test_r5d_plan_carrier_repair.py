@@ -496,3 +496,168 @@ def test_r10_10_e_carrier_repair_prompt_preserves_existing_quote_and_binds_all()
     assert "将缺失的另一句原话补入同事件其他节拍" in prompt
     assert "或在同一节拍中保留两句完整原文" in prompt
     assert "承载前后句的全部节拍一并列入 `fact_edits[].carriers`" in prompt
+
+
+def test_r10_10_i_voice_repair_hands_off_to_carrier_repair_and_converges(monkeypatch):
+    """R10.10-I: R1 voice_repair -> R2 resolves budget leaving carrier issue -> R3 carrier_repair converges."""
+    novel = "甲问道：“你愿不愿同行？”乙答道：“我愿意。”二人随后推门离去。"
+    ans = _sample_answer()
+    voice_reply = {"edits": [{"id": "b1", "text": "你愿不愿同行？"}], "unfixable": []}
+    carrier_reply = {
+        "fact_edits": [
+            {
+                "fact_index": 1,
+                "carrier": "voice",
+                "event": 1,
+                "beat": 1,
+                "carriers": [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}],
+            }
+        ],
+        "beat_voice_edits": [
+            {
+                "event": 1,
+                "beat": 2,
+                "voice_kind": "dialogue",
+                "speaker": "配角乙",
+                "voice_text": "我愿意。",
+            }
+        ],
+        "unfixable": [],
+    }
+    responses = [
+        SimpleNamespace(success=True, text=json.dumps(ans, ensure_ascii=False), call_id="c1", error=""),
+        SimpleNamespace(success=True, text=json.dumps(voice_reply, ensure_ascii=False), call_id="c2", error=""),
+        SimpleNamespace(success=True, text=json.dumps(carrier_reply, ensure_ascii=False), call_id="c3", error=""),
+    ]
+    calls = []
+
+    class _FakeService:
+        def generate(self, req):
+            calls.append(req)
+            return responses.pop(0)
+
+    def _fake_compile(data, novel_text, **kwargs):
+        b2_text = (data["events"][0]["beats"][1].get("voice_text") or "").strip()
+        if len(calls) == 1:
+            return None, [
+                lp._rec("budget_infeasible", "budget", "超预算"),
+                lp._rec("lightweight_voice_budget", "budget", "台词超预算"),
+            ], []
+        if "我愿意" not in b2_text:
+            return None, [
+                lp._rec(
+                    "lightweight_fact_voice_uncovered",
+                    "facts[0].carrier",
+                    "事实 1 的原文证据包含多句独立引文，但绑定声音遗漏「我愿意。」",
+                ),
+            ], []
+        return {"required_facts": ["f1"], "shot_beats": ["b1", "b2"]}, [], []
+
+    prep_calls = {"n": 0}
+
+    def _fake_prepare(data, novel_text, ids=None, budget_max=None):
+        prep_calls["n"] += 1
+        if prep_calls["n"] == 1:
+            return {
+                "scope": "trim",
+                "ids": ["b1"],
+                "seconds": 25.0,
+                "goal": 15.0,
+                "target": 15.0,
+                "rows": [
+                    {
+                        "id": "b1",
+                        "editable": True,
+                        "text": "你愿不愿同行？",
+                        "replacements": ["你愿不愿同行？"],
+                        "event": 1,
+                        "beat": 1,
+                    }
+                ],
+                "blocked": [],
+            }
+        return None
+
+    monkeypatch.setattr(lp, "preflight_problems", lambda: "")
+    monkeypatch.setattr(lp, "_compile_plan_answer", _fake_compile)
+    monkeypatch.setattr("step01_script_gen.outline.plan_acceptance_problems", lambda *a, **kw: [])
+    monkeypatch.setattr("step01_script_gen.lightweight_voice_repair.prepare", _fake_prepare)
+    monkeypatch.setattr("step01_script_gen.lightweight_voice_repair.prompt", lambda ctx: "voice repair prompt")
+    monkeypatch.setattr("step01_script_gen.lightweight_voice_repair.apply", lambda original, scope, parsed: original)
+    monkeypatch.setattr("step01_script_gen.prop_state_anchor.outline_prop_anchors", lambda *a, **kw: [])
+
+    res = lp.generate_lightweight_outline_result(novel, service=_FakeService())
+    actions = res["revision"]["actions"]
+    assert [a["action"] for a in actions] == [lp.ACTION_INITIAL, lp.ACTION_VOICE_REPAIR, lp.ACTION_CARRIER_REPAIR]
+    assert len(calls) == 3
+    assert res["executable"] is True
+
+
+def test_r10_10_i_carrier_repair_stops_at_max_attempts(monkeypatch):
+    """R10.10-I adversarial: even if _action == ACTION_CARRIER_REPAIR, never exceed MAX_ATTEMPTS."""
+    novel = "甲问道：“你愿不愿同行？”乙答道：“我愿意。”二人随后推门离去。"
+    ans = _sample_answer()
+    voice_reply = {"edits": [{"id": "b1", "text": "你愿不愿同行？"}], "unfixable": []}
+    responses = [
+        SimpleNamespace(success=True, text=json.dumps(ans, ensure_ascii=False), call_id="c1", error=""),
+        SimpleNamespace(success=True, text=json.dumps(voice_reply, ensure_ascii=False), call_id="c2", error=""),
+    ]
+    calls = []
+
+    class _FakeService:
+        def generate(self, req):
+            calls.append(req)
+            return responses.pop(0)
+
+    def _fake_compile(data, novel_text, **kwargs):
+        if len(calls) == 1:
+            return None, [
+                lp._rec("budget_infeasible", "budget", "超预算"),
+                lp._rec("lightweight_voice_budget", "budget", "台词超预算"),
+            ], []
+        return None, [
+            lp._rec(
+                "lightweight_fact_voice_uncovered",
+                "facts[0].carrier",
+                "事实 1 的原文证据包含多句独立引文，但绑定声音遗漏「我愿意。」",
+            ),
+        ], []
+
+    prep_calls = {"n": 0}
+
+    def _fake_prepare(data, novel_text, ids=None, budget_max=None):
+        prep_calls["n"] += 1
+        if prep_calls["n"] == 1:
+            return {
+                "scope": "trim",
+                "ids": ["b1"],
+                "seconds": 25.0,
+                "goal": 15.0,
+                "target": 15.0,
+                "rows": [
+                    {
+                        "id": "b1",
+                        "editable": True,
+                        "text": "你愿不愿同行？",
+                        "replacements": ["你愿不愿同行？"],
+                        "event": 1,
+                        "beat": 1,
+                    }
+                ],
+                "blocked": [],
+            }
+        return None
+
+    monkeypatch.setattr(lp, "MAX_ATTEMPTS", 2)
+    monkeypatch.setattr(lp, "preflight_problems", lambda: "")
+    monkeypatch.setattr(lp, "_compile_plan_answer", _fake_compile)
+    monkeypatch.setattr("step01_script_gen.outline.plan_acceptance_problems", lambda *a, **kw: [])
+    monkeypatch.setattr("step01_script_gen.lightweight_voice_repair.prepare", _fake_prepare)
+    monkeypatch.setattr("step01_script_gen.lightweight_voice_repair.prompt", lambda ctx: "voice repair prompt")
+    monkeypatch.setattr("step01_script_gen.lightweight_voice_repair.apply", lambda original, scope, parsed: original)
+    monkeypatch.setattr("step01_script_gen.prop_state_anchor.outline_prop_anchors", lambda *a, **kw: [])
+
+    res = lp.generate_lightweight_outline_result(novel, service=_FakeService())
+    assert len(calls) == 2
+    assert "→stop" in str(res.get("failure") or "")
+    assert res["executable"] is False

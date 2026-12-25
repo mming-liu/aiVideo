@@ -1972,6 +1972,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             _first_answer = _data          # 整稿（首答或重生成）才会成为局部修订基线
         if _action == ACTION_CARRIER_REPAIR:
             original, carrier_scope, _base_codes = _data, _carrier_diag, _codes
+            scope = None
             res["revision"]["scope"] = "carrier_" + str(_carrier_diag.get("kind") or "repair")
         elif _action == ACTION_VOICE_REPAIR and scope is None:
             original, scope, _base_codes = _data, remaining, _codes
@@ -2015,6 +2016,10 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                 _stop_now = True
         elif _action == ACTION_REGENERATE:
             if _n >= MAX_ATTEMPTS:
+                _final_next = "stop"
+                _stop_now = True
+        elif _action == ACTION_CARRIER_REPAIR:
+            if _n >= MAX_ATTEMPTS or _declared:
                 _final_next = "stop"
                 _stop_now = True
         elif (_action_kind == ACTION_VOICE_REPAIR and _plan is not None
