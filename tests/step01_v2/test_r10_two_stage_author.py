@@ -933,3 +933,82 @@ def test_r10_10_d_detail_prompt_requires_enter_before_visibility():
     assert "framing.visible_actor_ids" in prompt
     assert "intent.visible_actors" in prompt
     assert "角色离场时在对应帧通过" in prompt
+
+
+def test_r10_10_g_author_detail_prompt_clarifies_timeline_boundary_events():
+    from step01_v2 import author_skeleton
+
+    prompt = author_skeleton.AUTHOR_DETAIL_PROMPT
+    assert "frames.first.events 保持为 []" in prompt
+    assert "frames.samples 或 frames.last.events" in prompt
+    assert "仅对当前 absent 角色使用 enter" in prompt
+    assert "仅对当前在场角色使用 move/exit" in prompt
+
+
+def test_r10_10_g_invalid_actor_lifecycle_local_repair_auth_and_validation():
+    from step01_v2.authoring import (
+        _SHOT_COMPILE_REPAIR_CODES,
+        _single_shot_authorization,
+        _validate_single_shot_patch,
+    )
+    from step01_v2.compiler import SpatialIrError
+
+    assert "INVALID_ACTOR_LIFECYCLE" in _SHOT_COMPILE_REPAIR_CODES
+
+    orig_shot = {
+        "duration_ms": 4000,
+        "timeline": "fb_1",
+        "frames": {
+            "first": {
+                "framing": {"space_id": "hall", "visible_actor_ids": ["a_other"]},
+                "events": [],
+            },
+            "last": {
+                "framing": {"space_id": "hall", "visible_actor_ids": ["a_other"]},
+                "events": [
+                    {"op": "exit", "actor_id": "a_meiren", "basis": "wrong exit"},
+                    {"op": "move", "actor_id": "a_other", "to": {"space_id": "hall", "region_id": "center"}, "basis": "keep"},
+                ],
+            },
+        },
+    }
+    exc_last = SpatialIrError(
+        "INVALID_ACTOR_LIFECYCLE",
+        "shots[3].frames.last.events[0]",
+        "Only enter may change an absent actor; move and exit require presence",
+        entity_id="a_meiren",
+        evidence={"allowed_ops": ["enter"]},
+    )
+    auth = _single_shot_authorization(
+        orig_shot, 3, exc_last, prev_shot={"timeline": "present"},
+    )
+    assert "events" in auth["allowed_fields"]
+    assert auth["allowed_event_ops"] == ["enter"]
+    assert auth["entity_id"] == "a_meiren"
+
+    # Valid repair: removes invalid exit for a_meiren while preserving a_other's event verbatim.
+    good_cand = deepcopy(orig_shot)
+    good_cand["frames"]["last"]["events"] = [
+        {"op": "move", "actor_id": "a_other", "to": {"space_id": "hall", "region_id": "center"}, "basis": "keep"},
+    ]
+    _validate_single_shot_patch(orig_shot, {"shot_index": 3, "shot": good_cand}, 3, exc_last, prev_shot={"timeline": "present"})
+
+    # Invalid repair: modifies unrelated actor a_other's event -> LOCAL_REPAIR_REJECTED.
+    bad_cand = deepcopy(good_cand)
+    bad_cand["frames"]["last"]["events"] = []
+    with pytest.raises(SpatialIrError) as ei:
+        _validate_single_shot_patch(orig_shot, {"shot_index": 3, "shot": bad_cand}, 3, exc_last, prev_shot={"timeline": "present"})
+    assert ei.value.code == "LOCAL_REPAIR_REJECTED"
+
+    # Timeline boundary first frame must NOT authorize events.
+    exc_first = SpatialIrError(
+        "INVALID_ACTOR_LIFECYCLE",
+        "shots[3].frames.first.events[0]",
+        "Only enter may change an absent actor; move and exit require presence",
+        entity_id="a_meiren",
+        evidence={"allowed_ops": ["enter"]},
+    )
+    auth_boundary_first = _single_shot_authorization(
+        orig_shot, 3, exc_first, prev_shot={"timeline": "present"},
+    )
+    assert "events" not in auth_boundary_first["allowed_fields"]

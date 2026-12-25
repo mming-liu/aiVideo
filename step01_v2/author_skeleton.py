@@ -58,7 +58,7 @@ AUTHOR_DETAIL_PROMPT = """你为通用中文短视频流水线基于「锁定骨
 1. shots_detail 逐镜覆盖骨架中的全部 shot_index，顺序一致、无缺漏、无重复；
 2. segments 每项 {end_ms, motion}，首段从 0 开始，段尾严格递增，末段恰好等于锁定骨架对应镜头的 duration_ms；
 3. framing 为 {"space_id":<已登记空间ID>,"coverage":"full"|"partial"|"unknown","included_regions"?:[<区域ID>],"regions_complete"?:true,"additional_views"?:[{"space_id":<空间ID>,"coverage":"full"|"partial","included_regions"?:[<区域ID>],"regions_complete"?:true}],"visible_actor_ids"?:[<角色ID>]}；full 覆盖该空间全部区域，partial 列出可见区域并设 regions_complete:true，跨空间同框补充 additional_views 与 visible_actor_ids；
-4. events 为每帧必填数组（全章首帧或切换时间线首帧为 []；状态未变时填 []；每实体每帧最多一条），合法 op 精确结构如下：
+4. events 为每帧必填数组（全章第 0 镜及每次切换 timeline——进入回忆或从回忆返回 present——的边界镜，其 frames.first.events 保持为 []，本镜内发生的入场、离场或状态变化写入 frames.samples 或 frames.last.events；状态未变时填 []；每实体每帧最多一条；仅对当前 absent 角色使用 enter，仅对当前在场角色使用 move/exit），合法 op 精确结构如下：
    - {"op":"enter","actor_id":<角色ID>,"to":{"space_id":<空间ID>,"region_id":<区域ID>},"basis":<依据>}
    - {"op":"move","actor_id":<角色ID>,"to":{"space_id":<空间ID>,"region_id":<区域ID>},"basis":<依据>}
    - {"op":"exit","actor_id":<角色ID>,"basis":<依据>}

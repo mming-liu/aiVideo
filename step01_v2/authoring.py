@@ -108,6 +108,7 @@ _SHOT_COMPILE_REPAIR_CODES = frozenset({
     "INTENT_RESULT_STATE_MISMATCH",
     "SPEAKER_VISIBILITY_CONFLICT",
     "INVALID_PROP_STATE",
+    "INVALID_ACTOR_LIFECYCLE",
 })
 _IMMUTABLE_SHOT_FIELDS = ("id", "beat_refs", "duration_ms", "segments", "mouth_blocks", "visual", "timeline", "handoffs")
 _SHOT_INDEX_RE = re.compile(r"^shots\[(\d+)\]\.")
@@ -352,11 +353,6 @@ def _single_shot_authorization(
     )
     m_sp = _SPEECH_PATH_RE.match(exc.path or "")
     allowed_speech_index = int(m_sp.group(1)) if (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and m_sp) else None
-    is_state_code = exc.code in {"INTENT_ACTOR_ABSENT", "INTENT_PROP_UNLOCATED", "INVALID_PROP_STATE", "INTENT_RESULT_STATE_MISMATCH"}
-    is_framing_code = (
-        exc.code in {"VISIBLE_ACTOR_WITHOUT_COVERAGE", "INTENT_ACTOR_NOT_ON_SCREEN"}
-        or (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and bool(allowed_framing_keys))
-    )
     timeline = str(original_shot.get("timeline") or "present") if isinstance(original_shot, dict) else "present"
     prev_timeline = (
         str(prev_shot.get("timeline") or "present")
@@ -364,6 +360,19 @@ def _single_shot_authorization(
         else None
     )
     is_timeline_boundary = (shot_idx == 0) or (prev_timeline is None) or (prev_timeline != timeline)
+    is_state_code = exc.code in {
+        "INTENT_ACTOR_ABSENT",
+        "INTENT_PROP_UNLOCATED",
+        "INVALID_PROP_STATE",
+        "INTENT_RESULT_STATE_MISMATCH",
+    } or (
+        exc.code == "INVALID_ACTOR_LIFECYCLE"
+        and not (target_frame_key == "first" and is_timeline_boundary)
+    )
+    is_framing_code = (
+        exc.code in {"VISIBLE_ACTOR_WITHOUT_COVERAGE", "INTENT_ACTOR_NOT_ON_SCREEN"}
+        or (exc.code == "SPEAKER_VISIBILITY_CONFLICT" and bool(allowed_framing_keys))
+    )
     allow_event_on_visible = (
         exc.code == "VISIBLE_ACTOR_WITHOUT_COVERAGE"
         and "currently absent" in str(exc)
@@ -386,6 +395,13 @@ def _single_shot_authorization(
             allowed_event_ops.append("set_prop")
         elif exc.code == "INTENT_RESULT_STATE_MISMATCH":
             allowed_event_ops.extend(["enter", "move", "exit", "set_prop"])
+        elif exc.code == "INVALID_ACTOR_LIFECYCLE":
+            raw_ev = getattr(exc, "evidence", None)
+            ev_ops = raw_ev.get("allowed_ops") if isinstance(raw_ev, dict) else None
+            if isinstance(ev_ops, list) and ev_ops:
+                allowed_event_ops.extend(str(op) for op in ev_ops if isinstance(op, str) and op)
+            else:
+                allowed_event_ops.extend(["enter", "move", "exit"])
     elif (
         exc.code == "SPEAKER_VISIBILITY_CONFLICT"
         and not is_timeline_boundary
