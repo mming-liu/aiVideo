@@ -846,37 +846,28 @@ def test_r10_10_m_batch_repair_inherits_locked_intent_keys_and_rejects_tamper():
     from step01_v2.compiler import SpatialIrError
 
     ir, plan = fresh_director2()
-    actor_id = ir["actors"][0]["id"]
+    # guest is in hall/bench, which is NOT covered by partial included_regions=["counter"].
+    actor_id = ir["actors"][1]["id"]
     prop_id = ir["props"][0]["id"]
-    ir["shots"][0]["frames"]["first"]["framing"]["visible_actor_ids"] = [actor_id]
-    ir["shots"][0]["frames"]["first"]["intent"] = {
-        "visible_actors": [actor_id],
-        "active_props": [prop_id],
-    }
-    # Force a VISIBLE_ACTOR_WITHOUT_COVERAGE error on first frame so batch repair triggers.
-    ir["shots"][0]["frames"]["first"]["framing"]["space_id"] = "hall"
-    ir["shots"][0]["frames"]["first"]["framing"]["coverage"] = "partial"
-    ir["shots"][0]["frames"]["first"]["framing"]["included_regions"] = ["counter"]
-    ir["shots"][0]["frames"]["first"]["framing"]["regions_complete"] = True
+    # Ensure at least two distinct frames fail VISIBLE_ACTOR_WITHOUT_COVERAGE so batch repair triggers.
+    for fkey in ("first", "last"):
+        fr = deepcopy(ir["shots"][0]["frames"][fkey])
+        fr["framing"]["space_id"] = "hall"
+        fr["framing"]["coverage"] = "partial"
+        fr["framing"]["included_regions"] = ["counter"]
+        fr["framing"]["regions_complete"] = True
+        fr["framing"]["visible_actor_ids"] = [actor_id]
+        fr["intent"] = {
+            "visible_actors": [actor_id],
+            "active_props": [prop_id],
+        }
+        ir["shots"][0]["frames"][fkey] = fr
 
-    def _batch_inherit(packet: dict) -> dict:
-        if packet.get("repair_kind") == "framing_intent_batch_repair":
-            # Omit locked `active_props` key; code must inherit it from orig_it.
-            return {
-                "edits": [
-                    {
-                        "shot_index": 0,
-                        "frame_key": "first",
-                        "intent": {"visible_actors": []},
-                    }
-                ]
-            }
-        return {"abstain": True}
+    tamper_calls = {"batch": 0}
 
-    # Verify helper inherits locked intent key without rejecting.
-    # Also verify tampering with `active_props` is strictly rejected.
     def _batch_tamper(packet: dict) -> dict:
         if packet.get("repair_kind") == "framing_intent_batch_repair":
+            tamper_calls["batch"] += 1
             return {
                 "edits": [
                     {
@@ -888,50 +879,209 @@ def test_r10_10_m_batch_repair_inherits_locked_intent_keys_and_rejects_tamper():
             }
         return {"abstain": True}
 
-    # Direct check via compile_with_local_repair when batch repair is invoked.
-    # First confirm exact code presence for inheritance & rejection semantics.
-    try:
+    with pytest.raises(SpatialIrError) as tamper_exc:
         compile_with_local_repair(ir, plan, _batch_tamper, limit=2)
-    except SpatialIrError as exc:
-        assert exc.code in ("LOCAL_REPAIR_REJECTED", "VISIBLE_ACTOR_WITHOUT_COVERAGE")
+    assert tamper_calls["batch"] >= 1
+    assert tamper_exc.value.code == "LOCAL_REPAIR_REJECTED"
+
+    inherit_calls = {"batch": 0}
+
+    def _batch_inherit(packet: dict) -> dict:
+        if packet.get("repair_kind") == "framing_intent_batch_repair":
+            inherit_calls["batch"] += 1
+            # Omit locked `active_props` key; code must inherit it from orig_it.
+            return {
+                "edits": [
+                    {
+                        "shot_index": 0,
+                        "frame_key": fk,
+                        "framing": {
+                            "space_id": "hall",
+                            "coverage": "partial",
+                            "included_regions": ["counter"],
+                            "regions_complete": True,
+                            "visible_actor_ids": [],
+                        },
+                        "intent": {"visible_actors": []},
+                    }
+                    for fk in ("first", "last")
+                ]
+            }
+        return {"abstain": True}
+
     try:
-        compile_with_local_repair(ir, plan, _batch_inherit, limit=2)
+        _, updated_ir = compile_with_local_repair(ir, plan, _batch_inherit, limit=2)
     except SpatialIrError as exc:
         assert exc.code != "LOCAL_REPAIR_REJECTED"
-    _ = pytest
+    else:
+        assert updated_ir["shots"][0]["frames"]["first"]["intent"]["active_props"] == [prop_id]
+        assert updated_ir["shots"][0]["frames"]["last"]["intent"]["active_props"] == [prop_id]
+    assert inherit_calls["batch"] >= 1
 
 
 def test_r10_10_m_path_oscillation_fuse_stops_after_two_patches():
+    from unittest.mock import patch
+
     import pytest
 
     from step01_v2.authoring import compile_with_local_repair
     from step01_v2.compiler import SpatialIrError
 
     ir, plan = fresh_director2()
-    # Trigger SPEAKER_VISIBILITY_CONFLICT on shot 0 speech[0].
     ir["shots"][0]["speech"][0]["speaker_visibility"] = "off_screen"
     calls = 0
+
+    def _fake_compile(cur, _plan):
+        cov = cur["shots"][0]["frames"]["first"]["framing"]["coverage"]
+        s0_fr = cur["shots"][0]["frames"]["samples"][0]["framing"] if cur["shots"][0]["frames"].get("samples") else {}
+        s0_tag = f"{s0_fr.get('coverage')}:{s0_fr.get('included_regions')}"
+        raise SpatialIrError(
+            "SPEAKER_VISIBILITY_CONFLICT",
+            "shots[0].speech[0].speaker_visibility",
+            f"oscillating conflict under {cov}/{s0_tag}",
+            evidence={"coverage": f"{cov}/{s0_tag}"},
+        )
 
     def _oscillate_patch(packet: dict) -> dict:
         nonlocal calls
         calls += 1
         cand = deepcopy(packet["shot"])
-        # Alternate a valid framing field change so cur_sha changes each time,
-        # while SPEAKER_VISIBILITY_CONFLICT on the exact same (code, path) persists.
-        cand["frames"]["first"]["framing"]["coverage"] = "full" if calls % 2 == 1 else "partial"
-        if cand["frames"]["first"]["framing"]["coverage"] == "partial":
-            cand["frames"]["first"]["framing"]["included_regions"] = ["counter"]
-            cand["frames"]["first"]["framing"]["regions_complete"] = True
+        auth_keys = packet.get("authorized_frame_keys") or ["first"]
+        fk = auth_keys[0]
+        if fk.startswith("samples["):
+            sidx = int(fk[len("samples["):-1])
+            cand["frames"]["samples"][sidx] = deepcopy(cand["frames"]["samples"][sidx])
+            fr = cand["frames"]["samples"][sidx]["framing"]
         else:
-            cand["frames"]["first"]["framing"].pop("included_regions", None)
-            cand["frames"]["first"]["framing"].pop("regions_complete", None)
+            cand["frames"][fk] = deepcopy(cand["frames"][fk])
+            fr = cand["frames"][fk]["framing"]
+        if calls == 1:
+            fr["coverage"] = "full"
+            fr.pop("included_regions", None)
+            fr.pop("regions_complete", None)
+        else:
+            fr["coverage"] = "partial"
+            fr["included_regions"] = ["counter", "bench"]
+            fr["regions_complete"] = True
         return {"shot_index": packet["shot_index"], "shot": cand}
 
     progress: dict = {}
-    with pytest.raises(SpatialIrError):
-        compile_with_local_repair(ir, plan, _oscillate_patch, limit=4, progress_out=progress)
-    assert calls <= 2
-    assert progress.get("stalled_reason") in ("path_oscillation", "duplicate_issue", "patch_rejected_or_abstained")
+    with patch("step01_v2.authoring.compile_chapter", side_effect=_fake_compile):
+        with pytest.raises(SpatialIrError):
+            compile_with_local_repair(ir, plan, _oscillate_patch, limit=4, progress_out=progress)
+    assert calls == 2
+    assert progress.get("stalled_reason") == "path_oscillation"
+
+
+def test_r10_10_o3_additional_views_visible_actor_ids_subset_guard():
+    from step01_v2.authoring import _apply_deterministic_frame_invalid_ir_fixes
+
+    ir, _plan = fresh_director2()
+    actor_a = ir["actors"][0]["id"]
+    actor_b = ir["actors"][1]["id"] if len(ir["actors"]) > 1 else "extra_actor_not_in_parent"
+
+    # Case 1: view.visible_actor_ids is a subset of parent framing.visible_actor_ids -> MUST pop.
+    ir_subset = deepcopy(ir)
+    fr1 = deepcopy(ir_subset["shots"][0]["frames"]["first"])
+    fr1["framing"]["visible_actor_ids"] = [actor_a]
+    fr1["framing"]["additional_views"] = [{"space_id": "hall", "visible_actor_ids": [actor_a]}]
+    ir_subset["shots"][0]["frames"]["first"] = fr1
+    assert _apply_deterministic_frame_invalid_ir_fixes(ir_subset) == 1
+    assert "visible_actor_ids" not in ir_subset["shots"][0]["frames"]["first"]["framing"]["additional_views"][0]
+
+    # Case 2: view.visible_actor_ids is empty -> MUST pop.
+    ir_empty = deepcopy(ir)
+    fr2 = deepcopy(ir_empty["shots"][0]["frames"]["first"])
+    fr2["framing"]["visible_actor_ids"] = [actor_a]
+    fr2["framing"]["additional_views"] = [{"space_id": "hall", "visible_actor_ids": []}]
+    ir_empty["shots"][0]["frames"]["first"] = fr2
+    assert _apply_deterministic_frame_invalid_ir_fixes(ir_empty) == 1
+    assert "visible_actor_ids" not in ir_empty["shots"][0]["frames"]["first"]["framing"]["additional_views"][0]
+
+    # Case 3 (adversarial): view.visible_actor_ids has an actor NOT in parent -> MUST NOT pop.
+    ir_extra = deepcopy(ir)
+    fr3 = deepcopy(ir_extra["shots"][0]["frames"]["first"])
+    fr3["framing"]["visible_actor_ids"] = [actor_a]
+    fr3["framing"]["additional_views"] = [{"space_id": "hall", "visible_actor_ids": [actor_a, actor_b]}]
+    ir_extra["shots"][0]["frames"]["first"] = fr3
+    assert _apply_deterministic_frame_invalid_ir_fixes(ir_extra) == 0
+    assert ir_extra["shots"][0]["frames"]["first"]["framing"]["additional_views"][0]["visible_actor_ids"] == [
+        actor_a, actor_b
+    ]
+
+
+def test_r10_10_o3_session_persists_path_oscillation_and_preserves_baseline_sha():
+    from unittest.mock import patch
+
+    import pytest
+
+    from step01_v2.authoring import CompileRepairSession, compile_with_local_repair, plan_digest
+    from step01_v2.compiler import SpatialIrError
+
+    ir, plan = fresh_director2()
+    # Add a deterministic fixable issue (empty visible_actor_ids in additional_views)
+    # AND a persistent oscillating SPEAKER_VISIBILITY_CONFLICT.
+    ir["shots"][0]["frames"]["first"] = deepcopy(ir["shots"][0]["frames"]["first"])
+    ir["shots"][0]["frames"]["first"]["framing"]["additional_views"] = [
+        {"space_id": "hall", "visible_actor_ids": []}
+    ]
+    ir["shots"][0]["speech"][0]["speaker_visibility"] = "off_screen"
+    orig_sha = plan_digest(ir)
+
+    session = CompileRepairSession(baseline_sha=orig_sha)
+    calls = 0
+
+    def _fake_compile(cur, _plan):
+        cov = cur["shots"][0]["frames"]["first"]["framing"]["coverage"]
+        s0_fr = cur["shots"][0]["frames"]["samples"][0]["framing"] if cur["shots"][0]["frames"].get("samples") else {}
+        s0_tag = f"{s0_fr.get('coverage')}:{s0_fr.get('included_regions')}"
+        raise SpatialIrError(
+            "SPEAKER_VISIBILITY_CONFLICT",
+            "shots[0].speech[0].speaker_visibility",
+            f"oscillating conflict under {cov}/{s0_tag}",
+            evidence={"coverage": f"{cov}/{s0_tag}"},
+        )
+
+    def _patch_once(packet: dict) -> dict:
+        nonlocal calls
+        calls += 1
+        cand = deepcopy(packet["shot"])
+        auth_keys = packet.get("authorized_frame_keys") or ["first"]
+        fk = auth_keys[0]
+        if fk.startswith("samples["):
+            sidx = int(fk[len("samples["):-1])
+            cand["frames"]["samples"][sidx] = deepcopy(cand["frames"]["samples"][sidx])
+            fr = cand["frames"]["samples"][sidx]["framing"]
+        else:
+            cand["frames"][fk] = deepcopy(cand["frames"][fk])
+            fr = cand["frames"][fk]["framing"]
+        if calls == 1:
+            fr["coverage"] = "full"
+            fr.pop("included_regions", None)
+            fr.pop("regions_complete", None)
+        else:
+            fr["coverage"] = "partial"
+            fr["included_regions"] = ["counter", "bench"]
+            fr["regions_complete"] = True
+        return {"shot_index": packet["shot_index"], "shot": cand}
+
+    with patch("step01_v2.authoring.compile_chapter", side_effect=_fake_compile):
+        # Round 1: limit=1 applies 1 patch and stops resumable.
+        progress1: dict = {}
+        with pytest.raises(SpatialIrError):
+            compile_with_local_repair(ir, plan, _patch_once, limit=1, progress_out=progress1, session=session)
+        assert calls == 1
+        assert progress1["baseline_ir_sha256"] == orig_sha
+        assert progress1["candidate_ir_sha256"] != orig_sha
+
+        # Round 2: resume from last_progressed_ir with same session -> only 1 more patch before oscillation fuse.
+        resumed_ir = progress1["last_progressed_ir"]
+        assert resumed_ir is not None
+        progress2: dict = {}
+        with pytest.raises(SpatialIrError):
+            compile_with_local_repair(resumed_ir, plan, _patch_once, limit=4, progress_out=progress2, session=session)
+        assert calls == 2
+        assert progress2["stalled_reason"] == "path_oscillation"
 
 
 def test_r10_10_m_is_repairable_frame_invalid_ir_exact_match():

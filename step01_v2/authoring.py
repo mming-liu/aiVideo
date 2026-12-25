@@ -401,10 +401,14 @@ def _apply_deterministic_frame_invalid_ir_fixes(current: dict) -> int:
             views = framing.get("additional_views") if isinstance(framing, dict) else None
             if not isinstance(views, list):
                 continue
+            parent_visible = framing.get("visible_actor_ids") if isinstance(framing, dict) else None
+            parent_set = set(parent_visible) if isinstance(parent_visible, list) else set()
             for view in views:
                 if isinstance(view, dict) and "visible_actor_ids" in view:
-                    view.pop("visible_actor_ids", None)
-                    fixed += 1
+                    view_vis = view.get("visible_actor_ids")
+                    if isinstance(view_vis, list) and all(aid in parent_set for aid in view_vis):
+                        view.pop("visible_actor_ids", None)
+                        fixed += 1
     return fixed
 
 
@@ -961,6 +965,7 @@ class CompileRepairSession:
         self.resolved_issues: list[tuple[str, str, str, str, str]] = []
         self.patch_history: list[dict] = []
         self.compile_patch_calls: int = 0
+        self.path_patch_counts: dict[tuple[str, str, str], int] = {}
 
 
 def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_out=None, session=None):
@@ -979,19 +984,20 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
         session = CompileRepairSession(baseline_sha=baseline_sha)
     else:
         session.seen_candidates.add(baseline_sha)
+    last_progressed_sha = baseline_sha
+    last_progressed_ir = None
     if _apply_deterministic_frame_invalid_ir_fixes(current) > 0:
-        baseline_sha = plan_digest(current)
-        session.seen_candidates.add(baseline_sha)
+        last_progressed_sha = plan_digest(current)
+        last_progressed_ir = deepcopy(current)
+        session.seen_candidates.add(last_progressed_sha)
     seen_issues = session.seen_issues
     seen_candidates = session.seen_candidates
     seen_requests = session.seen_requests
     resolved_issues = session.resolved_issues
     patch_history = session.patch_history
-    last_progressed_ir = deepcopy(current) if baseline_sha != plan_digest(source) else None
-    last_progressed_sha = baseline_sha
     pending_issue: tuple[str, str, str, str, str] | None = None
     pending_patch_meta: dict | None = None
-    path_patch_counts: dict[tuple[str, str], int] = {}
+    path_patch_counts = session.path_patch_counts
 
     def _emit_progress(*, compiled: bool, resumable: bool, stalled_reason: str = "", residual_issue=None):
         if progress_out is None:

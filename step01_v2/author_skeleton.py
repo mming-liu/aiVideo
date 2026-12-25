@@ -237,9 +237,10 @@ def validate_author_skeleton(
     used_flashbacks: set[str] = set()
     beat_count = len(frozen_plan.get("shot_beats") or []) if isinstance(frozen_plan, dict) else 0
     voice_spans_covered: dict[str, list[tuple[int, int]]] = {}
+    raw_flashbacks = skeleton.get("flashbacks")
     fb_initial_by_lane: dict[str, dict] = {
         str(fb.get("id")): fb.get("initial")
-        for fb in (skeleton.get("flashbacks") or [])
+        for fb in (raw_flashbacks if isinstance(raw_flashbacks, list) else [])
         if isinstance(fb, dict) and fb.get("id") and isinstance(fb.get("initial"), dict)
     }
     actor_id_by_name: dict[str, str] = {}
@@ -392,19 +393,24 @@ def validate_author_skeleton(
                 and isinstance(boundary_initial, dict)
             ):
                 init_actors = boundary_initial.get("actors")
-                raw_spk = token.get("speaker_actor_id") or (
-                    (voices_by_id.get(ref) or {}).get("speaker") if ref in voices_by_id else None
-                )
-                spk_id = actor_id_by_name.get(str(raw_spk), str(raw_spk)) if raw_spk else ""
-                if spk_id and isinstance(init_actors, dict):
-                    act_st = init_actors.get(spk_id)
-                    if not isinstance(act_st, dict) or act_st.get("state") == "absent":
-                        issues.append(_err(
-                            "SPEAKER_VISIBILITY_CONFLICT",
-                            f"{sw}.speaker_visibility",
-                            f"Timeline boundary shot starts at 0ms with on_screen speaker '{spk_id}' absent in initial.actors",
-                            "Place the speaker in this timeline's initial.actors, set start_ms > 0, or mark speaker_visibility='off_screen'",
-                        ))
+                voice_entry = (voices_by_id.get(ref) or {}) if ref in voices_by_id else {}
+                delivery = voice_entry.get("delivery")
+                if delivery in (None, "", "spoken"):
+                    raw_spk = (
+                        token.get("speaker_actor_id")
+                        or voice_entry.get("speaker_name")
+                        or voice_entry.get("speaker")
+                    )
+                    spk_id = actor_id_by_name.get(str(raw_spk), str(raw_spk)) if raw_spk else ""
+                    if spk_id and isinstance(init_actors, dict):
+                        act_st = init_actors.get(spk_id)
+                        if not isinstance(act_st, dict) or act_st.get("state") == "absent":
+                            issues.append(_err(
+                                "SPEAKER_VISIBILITY_CONFLICT",
+                                f"{sw}.speaker_visibility",
+                                f"Timeline boundary shot starts at 0ms with on_screen speaker '{spk_id}' absent in initial.actors",
+                                "Place the speaker in this timeline's initial.actors, set start_ms > 0, or mark speaker_visibility='off_screen'",
+                            ))
             if (
                 sp_vis_ok
                 and mo_vis_ok

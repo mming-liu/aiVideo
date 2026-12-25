@@ -347,12 +347,14 @@ def build_carrier_repair_prompt(
         if 1 <= ev_no <= len(events):
             target_events.append({"event": ev_no, "data": events[ev_no - 1]})
 
-    used_sec = round(float(vr.total(vr.voices(answer))), 1)
-    ceiling = float(budget_max) if budget_max is not None else float(vr.ceiling_sec())
-    remaining_sec = round(max(0.0, ceiling - used_sec), 1)
+    used_sec = round(float(vr.total(vr.voices(answer))), 2)
+    ceiling = round(float(budget_max) if budget_max is not None else float(vr.ceiling_sec()), 2)
+    remaining_sec = round(max(0.0, ceiling - used_sec), 2)
+    shot_cap = float(vr.single_shot_sec())
+    cap_label = f"{shot_cap:g}"
     budget_line = (
-        f"  6. 声音时长预算：全章当前已用 {used_sec:.1f}s，硬上限 {ceiling:.1f}s，剩余可用 {remaining_sec:.1f}s；"
-        "每条节拍 `voice_text` 估时保持在单镜上限 15 秒以内。若原文引文较长，拆入同事件多个节拍"
+        f"  6. 声音时长预算：全章当前已用 {used_sec:.2f}s，硬上限 {ceiling:.2f}s，剩余可用 {remaining_sec:.2f}s；"
+        f"每条节拍 `voice_text` 估时保持在单镜上限 {cap_label} 秒以内。若原文引文较长，拆入同事件多个节拍"
         "并通过 `fact_edits[].carriers` 列出全部承载节拍，同时保持全章总时长在硬上限以内。\n"
     )
 

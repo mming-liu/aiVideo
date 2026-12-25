@@ -761,3 +761,26 @@ def test_r10_10_n_carrier_repair_prompt_includes_voice_budget_and_15s_cap():
     assert "60.0" in prompt
     assert "已用" in prompt
     assert "fact_edits[].carriers" in prompt
+
+
+def test_r10_10_o3_carrier_repair_uses_single_shot_cap_and_two_decimal_budget(monkeypatch):
+    from step01_script_gen import lightweight_voice_repair as vr
+
+    ans = _sample_answer()
+    probs = [{
+        "code": "lightweight_fact_voice_uncovered",
+        "ref": "facts[0].carrier",
+        "reason": "事实 1 绑定声音遗漏「我愿意。」",
+    }]
+    diag = pcr.classify_carrier_problems(ans, probs)
+    monkeypatch.setattr(vr, "single_shot_sec", lambda: 12.0)
+    prompt = pcr.build_carrier_repair_prompt(
+        ans,
+        "主角甲问：「你愿不愿同行？」配角乙答：「我愿意。」",
+        diag,
+        probs,
+        budget_max=60.25,
+    )
+    assert "12 秒" in prompt
+    assert "60.25s" in prompt
+    assert "fact_edits[].carriers" in prompt

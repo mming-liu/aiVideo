@@ -1077,3 +1077,51 @@ def test_r10_10_n_pass1_boundary_start_ms_zero_absent_speaker_conflict():
             and e.get("path") == "shots[0].speech[0].speaker_visibility"
             for e in issues_pres
         ), issues_pres
+
+
+def test_r10_10_o3_flashbacks_non_list_and_boundary_delivery_speaker_name():
+    from unittest.mock import patch
+
+    from step01_v2 import author_skeleton
+
+    ir, plan = fresh_director2()
+    skel = _skeleton_from_ir(ir)
+
+    # 1. Non-list flashbacks must NOT raise TypeError.
+    bad_fb = deepcopy(skel)
+    bad_fb["flashbacks"] = {"id": "fb_bad"}
+    issues_fb = author_skeleton.validate_author_skeleton(bad_fb, plan)
+    assert isinstance(issues_fb, list)
+
+    # 2. Boundary start_ms=0 check supports speaker_name fallback & skips non-spoken delivery.
+    sh0 = skel["shots"][0]
+    if not sh0.get("speech"):
+        pytest.skip("fixture shot 0 has no speech")
+    tok0 = sh0["speech"][0]
+    tok0["start_ms"] = 0
+    tok0["speaker_visibility"] = "on_screen"
+    tok0["mouth_visibility"] = "visible"
+    tok0["sync_requirement"] = "precise"
+    actor0 = skel["actors"][0]
+    actor0_id = actor0["id"]
+    actor0_name = actor0.get("name") or actor0_id
+
+    bad_spk_name = deepcopy(skel)
+    bad_spk_name["initial"]["actors"][actor0_id] = {"state": "absent"}
+    fake_vidx_spoken = [{"id": tok0["voice_ref"], "speaker_name": actor0_name, "delivery": "spoken"}]
+    with patch.object(author_skeleton, "authoring_voice_index", return_value=fake_vidx_spoken):
+        issues_spoken = author_skeleton.validate_author_skeleton(bad_spk_name, plan)
+    assert any(
+        e.get("code") == "SPEAKER_VISIBILITY_CONFLICT"
+        and e.get("path") == "shots[0].speech[0].speaker_visibility"
+        for e in issues_spoken
+    ), issues_spoken
+
+    fake_vidx_narr = [{"id": tok0["voice_ref"], "speaker_name": actor0_name, "delivery": "narration"}]
+    with patch.object(author_skeleton, "authoring_voice_index", return_value=fake_vidx_narr):
+        issues_narr = author_skeleton.validate_author_skeleton(bad_spk_name, plan)
+    assert not any(
+        e.get("code") == "SPEAKER_VISIBILITY_CONFLICT"
+        and e.get("path") == "shots[0].speech[0].speaker_visibility"
+        for e in issues_narr
+    ), issues_narr
