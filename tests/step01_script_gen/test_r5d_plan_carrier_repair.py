@@ -494,8 +494,9 @@ def test_r10_10_e_carrier_repair_prompt_preserves_existing_quote_and_binds_all()
     )
     assert "原有节拍中已覆盖该事实原文引文的台词保持完整保留" in prompt
     assert "将缺失的另一句原话补入同事件其他节拍" in prompt
-    assert "或在同一节拍中保留两句完整原文" in prompt
-    assert "承载前后句的全部节拍一并列入 `fact_edits[].carriers`" in prompt
+    assert "或在同一节拍中保留两句完整原文" not in prompt
+    assert "单个连续逐字片段" in prompt
+    assert "fact_edits[].carriers" in prompt
 
 
 def test_r10_10_i_voice_repair_hands_off_to_carrier_repair_and_converges(monkeypatch):
@@ -783,4 +784,24 @@ def test_r10_10_o3_carrier_repair_uses_single_shot_cap_and_two_decimal_budget(mo
     )
     assert "12 秒" in prompt
     assert "60.25s" in prompt
+    assert "fact_edits[].carriers" in prompt
+
+
+def test_r10_10_t_carrier_repair_prompt_forbids_splicing_noncontiguous_quotes():
+    ans = _sample_answer()
+    probs = [{
+        "code": "lightweight_fact_voice_uncovered",
+        "ref": "facts[0].carrier",
+        "reason": "事实 1 的原文证据包含多句独立引文，绑定声音遗漏第二句。",
+    }]
+    diag = pcr.classify_carrier_problems(ans, probs)
+    prompt = pcr.build_carrier_repair_prompt(
+        ans,
+        "主角甲喊：「你跟上去！」稍后配角乙问：「还需要带刀？」",
+        diag,
+        probs,
+        budget_max=60.0,
+    )
+    assert "单个连续逐字片段" in prompt
+    assert "或在同一节拍中保留两句完整原文" not in prompt
     assert "fact_edits[].carriers" in prompt
