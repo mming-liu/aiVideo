@@ -661,3 +661,82 @@ def test_r10_10_i_carrier_repair_stops_at_max_attempts(monkeypatch):
     assert len(calls) == 2
     assert "→stop" in str(res.get("failure") or "")
     assert res["executable"] is False
+
+
+def test_r10_10_k_carrier_budget_fallback_forwards_ctx_and_diagnostic(monkeypatch):
+    """R10.10-K: when carrier_repair is blocked by infeasible _carrier_voice_ctx and falls back
+    to regenerate_outline, round problems record lightweight_voice_budget and R2 prompt receives
+    the budget overrun feedback (instead of remaining=None)."""
+    novel = "甲问道：“你愿不愿同行？”乙答道：“我愿意。”二人随后推门离去。"
+    ans = _sample_answer()
+    responses = [
+        SimpleNamespace(success=True, text=json.dumps(ans, ensure_ascii=False), call_id="c1", error=""),
+        SimpleNamespace(success=True, text=json.dumps(ans, ensure_ascii=False), call_id="c2", error=""),
+    ]
+    seen_prompts: list[str] = []
+
+    class _FakeService:
+        def generate(self, req):
+            seen_prompts.append(str(getattr(req, "user_prompt", "") or ""))
+            return responses.pop(0)
+
+    def _fake_compile(data, novel_text, **kwargs):
+        if len(seen_prompts) == 1:
+            # Non-empty _structure_problems forces L1946 to skip vr.prepare(), so remaining is None.
+            return None, [
+                lp._rec(
+                    "lightweight_fact_voice_uncovered",
+                    "facts[0].carrier",
+                    "事实 1 的原文证据包含多句独立引文，但绑定声音遗漏「我愿意。」",
+                ),
+            ], ["structure_incomplete"]
+        return {"required_facts": ["f1"], "shot_beats": ["b1", "b2"]}, [], []
+
+    infeasible_ctx = {
+        "scope": "trim",
+        "ids": ["b1"],
+        "seconds": 95.0,
+        "ceiling": 60.0,
+        "goal": 55.0,
+        "target": 55.0,
+        "rows": [
+            {
+                "id": "b1",
+                "editable": False,
+                "text": "你愿不愿同行？",
+                "replacements": [],
+                "event": 1,
+                "beat": 1,
+            }
+        ],
+        "blocked": [{"id": "b1", "reason": "估算时长超单镜上限 15s"}],
+    }
+
+    prep_n = {"n": 0}
+
+    def _fake_prepare(*a, **kw):
+        prep_n["n"] += 1
+        return infeasible_ctx if prep_n["n"] == 1 else None
+
+    monkeypatch.setattr(lp, "preflight_problems", lambda: "")
+    monkeypatch.setattr(lp, "_compile_plan_answer", _fake_compile)
+    monkeypatch.setattr("step01_script_gen.outline.plan_acceptance_problems", lambda *a, **kw: [])
+    monkeypatch.setattr("step01_script_gen.lightweight_voice_repair.prepare", _fake_prepare)
+    monkeypatch.setattr("step01_script_gen.prop_state_anchor.outline_prop_anchors", lambda *a, **kw: [])
+
+    seen_attempts: list[dict] = []
+    orig_write_round = lp._write_round
+
+    def _spy_write_round(archive, n, kind, cid, problems, plan, **kw):
+        seen_attempts.append({"n": n, "codes": [str(p.get("code") or "") for p in problems]})
+        return orig_write_round(archive, n, kind, cid, problems, plan, **kw)
+
+    monkeypatch.setattr(lp, "_write_round", _spy_write_round)
+
+    res = lp.generate_lightweight_outline_result(novel, service=_FakeService())
+    assert res["executable"] is True
+    assert len(seen_prompts) == 2
+    # 1. R1 round diagnostics must include lightweight_voice_budget.
+    assert "lightweight_voice_budget" in seen_attempts[0]["codes"], seen_attempts
+    # 2. R2 regenerate_outline prompt must carry budget overrun feedback from _regen_voice_ctx.
+    assert "lightweight_voice_budget" in seen_prompts[1] or "95.0" in seen_prompts[1] or "超" in seen_prompts[1], seen_prompts[1][-500:]

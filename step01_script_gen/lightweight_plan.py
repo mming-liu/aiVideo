@@ -1968,6 +1968,17 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             _last_problems, _carrier_voice_ctx,
             carrier_diag=_carrier_diag, carrier_repair_used=_carrier_repair_used,
         )
+        _regen_voice_ctx = remaining or _carrier_voice_ctx
+        if (
+            _action == ACTION_REGENERATE
+            and remaining is None
+            and isinstance(_carrier_voice_ctx, dict)
+            and not any(str((p or {}).get("code") or "") == "lightweight_voice_budget" for p in _last_problems)
+        ):
+            _last_problems.append(
+                _rec("lightweight_voice_budget", "events",
+                     _over_limits(_carrier_voice_ctx, budget_max=budget_max))
+            )
         if _action_kind not in (ACTION_VOICE_REPAIR, ACTION_CARRIER_REPAIR) and isinstance(_data, dict):
             _first_answer = _data          # 整稿（首答或重生成）才会成为局部修订基线
         if _action == ACTION_CARRIER_REPAIR:
@@ -1998,8 +2009,8 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             _schema_issues.append(f"facts_exceeds_maxItems({len(_data['facts'])}>{_facts_max})")
         _kind = "ok" if (_plan is not None and not _last_problems) else "illegal"
         _round_problems = list(_last_problems)
-        if _action == ACTION_REGENERATE and remaining and remaining.get("blocked"):
-            _round_problems = _round_problems + _blocked_stop(remaining)
+        if _action == ACTION_REGENERATE and _regen_voice_ctx and _regen_voice_ctx.get("blocked"):
+            _round_problems = _round_problems + _blocked_stop(_regen_voice_ctx)
 
         _deadline_hit = _dl is not None and time.monotonic() >= _dl
         _final_next = _action
@@ -2042,21 +2053,21 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                           "next_action": _final_next,
                           **({"schema_issues": _schema_issues} if _schema_issues else {})})
         if _stop_now:
-            if _action == ACTION_REGENERATE and remaining and remaining.get("blocked"):
-                _last_problems = _last_problems + _blocked_stop(remaining)
+            if _action == ACTION_REGENERATE and _regen_voice_ctx and _regen_voice_ctx.get("blocked"):
+                _last_problems = _last_problems + _blocked_stop(_regen_voice_ctx)
             break
         if _final_next == ACTION_REGENERATE:
-            if _action == ACTION_REGENERATE and remaining and remaining.get("blocked"):
-                _last_problems = _last_problems + _blocked_stop(remaining)
+            if _action == ACTION_REGENERATE and _regen_voice_ctx and _regen_voice_ctx.get("blocked"):
+                _last_problems = _last_problems + _blocked_stop(_regen_voice_ctx)
             _cur_regen_codes = {str(x.get("code") or "") for x in _last_problems if (x or {}).get("code")}
             _cur_regen_sig = tuple(sorted(str(x.get("code") or "") for x in _last_problems))
             _exact_repeat = _prev_regen_sig is not None and _cur_regen_sig == _prev_regen_sig
             _persistent_repeat = bool((_prev_regen_codes & _cur_regen_codes) & _persistent_unanchor_codes)
-            _ceiling_val = float(remaining.get("ceiling") or 0) if isinstance(remaining, dict) else 0.0
-            _seconds_val = float(remaining.get("seconds") or 0) if isinstance(remaining, dict) else 0.0
+            _ceiling_val = float(_regen_voice_ctx.get("ceiling") or 0) if isinstance(_regen_voice_ctx, dict) else 0.0
+            _seconds_val = float(_regen_voice_ctx.get("seconds") or 0) if isinstance(_regen_voice_ctx, dict) else 0.0
             _budget_severe_over = (
                 "lightweight_voice_budget" in _cur_regen_codes
-                and isinstance(remaining, dict)
+                and isinstance(_regen_voice_ctx, dict)
                 and _ceiling_val > 0
                 and _seconds_val > _ceiling_val + 10.0
             )
@@ -2068,7 +2079,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                 _prev_doc = _data if isinstance(_data, dict) else original
                 _prev_regen_sig = _cur_regen_sig
                 _prev_regen_codes = _cur_regen_codes
-            _reset_regenerate_state(remaining, previous_outline=_prev_doc)
+            _reset_regenerate_state(_regen_voice_ctx, previous_outline=_prev_doc)
             continue
     else:
         if scope and scope.get("blocked") and _last_problems:
