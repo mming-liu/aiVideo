@@ -1687,6 +1687,21 @@ VOICE_TEXT_CODES = frozenset({
 })
 
 
+def _merge_diagnostics(problems: list, probe: dict) -> list:
+    """合并同一稿的结构、事实与时长诊断；不同事实可共用一条声音。"""
+    merged = []
+    seen = set()
+    for problem in (*problems, *probe["content_problems"], *probe["voice_budget_problems"]):
+        if not isinstance(problem, dict) or not problem.get("code"):
+            continue
+        key = (problem["code"], problem.get("required_fact_index"), problem.get("path"),
+               str(problem.get("reason") or problem.get("detail") or ""))
+        if key not in seen:
+            merged.append(problem)
+            seen.add(key)
+    return merged
+
+
 def _decide_retry_action(
     problems,
     voice_ctx,
@@ -1704,8 +1719,9 @@ def _decide_retry_action(
     voice_text = {c for c in codes if c in VOICE_TEXT_CODES}
     voice_owned = vr.VOICE_CODES | voice_text
     permitted = voice_owned | {"carrier_dangling"}
-    if (codes & voice_owned) and (codes - permitted) <= {"lightweight_fact_voice_uncovered"} and voice_ctx is not None \
-            and not voice_ctx.get("blocked"):
+    carrier_residuals = {"lightweight_fact_voice_uncovered", "carrier_fact_voice_truncated"}
+    if (codes & voice_owned and (codes - permitted) <= carrier_residuals
+            and voice_ctx is not None and not voice_ctx.get("blocked")):
         return ACTION_VOICE_REPAIR
     if (not carrier_repair_used and isinstance(carrier_diag, dict)
             and carrier_diag.get("eligible")
@@ -1951,6 +1967,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     carrier_scope = None
     _carrier_repair_used = False
     _base_codes: set = set()
+    _base_uncovered = set()
     res["revision"]["scope"] = "none"   # replace / trim：基于当前基线的 edits 定点修正
     res["revision"]["voice_progress"] = []
     _last_problems: list = []
@@ -2004,7 +2021,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         if scope and scope.get("blocked") and not _use_va_v2:
             _last_problems = _last_problems + _blocked_stop(scope)
             break
-        if _deadline_hit:
+        if _dl is not None and time.monotonic() >= _dl:
             return _fail(res, "deadline_exhausted",
                          "规划截止时刻已到 ⇒ 不发轻量大纲请求（已尝试 %d 次）" % (_n - 1),
                          attempts=_attempts)
@@ -2014,7 +2031,6 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         _action_kind = (ACTION_CARRIER_REPAIR if carrier_scope
                         else (ACTION_VOICE_REPAIR if scope
                               else (ACTION_REGENERATE if _regen_feedback else ACTION_INITIAL)))
-        res["revision"].setdefault("actions", []).append({"round": _n, "action": _action_kind})
         if carrier_scope is not None:
             _user_prompt = pcr.build_carrier_repair_prompt(
                 original, novel_text, carrier_scope, _last_problems,
@@ -2038,6 +2054,9 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             max_tokens=_outline_max_tokens(), temperature=0.3,
             json_schema=_req_schema,
             model=model, deadline_monotonic=_dl)
+        if _dl is not None and time.monotonic() >= _dl:
+            return _fail(res, "deadline_exhausted", "构造请求期间已到规划截止时刻", attempts=_attempts)
+        res["revision"].setdefault("actions", []).append({"round": _n, "action": _action_kind})
         _r = _svc.generate(_req)
         res["revision"]["calls"] = _n
         _cid = str(getattr(_r, "call_id", "") or "")
@@ -2121,7 +2140,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                         _last_problems.append(_rec("lightweight_voice_budget", "events",
                                                    _over_limits(remaining, budget_max=budget_max)))
                 # R10.10-V-B4 (V1): when only carrier-repair-class blockers hide the plan,
-                # expose non-carrier acceptance diagnostics without ever freezing the view.
+                # Diagnostics can reveal additional facts even within the same repair family.
                 if (
                     _plan is None
                     and _structure_problems
@@ -2135,30 +2154,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                         known_characters=_canonical_chars,
                         character_address_forms=_addr_forms,
                     )
-                    _seen_problem_keys = {
-                        (
-                            str(p.get("code") or ""),
-                            str(p.get("path") or ""),
-                            str(p.get("reason") or p.get("detail") or ""),
-                        )
-                        for p in _last_problems
-                        if isinstance(p, dict)
-                    }
-                    for _v1_problem in _v1_probe.get("content_problems") or []:
-                        if not isinstance(_v1_problem, dict):
-                            continue
-                        _v1_code = str(_v1_problem.get("code") or "")
-                        if not _v1_code or _v1_code in pcr.CARRIER_REPAIR_CODES:
-                            continue
-                        _v1_key = (
-                            _v1_code,
-                            str(_v1_problem.get("path") or ""),
-                            str(_v1_problem.get("reason") or _v1_problem.get("detail") or ""),
-                        )
-                        if _v1_key in _seen_problem_keys:
-                            continue
-                        _seen_problem_keys.add(_v1_key)
-                        _last_problems.append(_v1_problem)
+                    _last_problems = _merge_diagnostics(_last_problems, _v1_probe)
                 # R10.10-V-B4: 0-LLM deterministic rebinding (for truncated carriers and
                 # pure same-event binding-uncovered) & legal sentence split before LLM repair.
                 if isinstance(_data, dict) and _last_problems:
@@ -2235,54 +2231,8 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                                         known_characters=_canonical_chars,
                                         character_address_forms=_addr_forms,
                                     )
-                                    _rb_rem = vr.prepare(
-                                        _rebound,
-                                        novel_text,
-                                        scope["ids"] if scope else None,
-                                        budget_max=budget_max,
-                                    )
-                                    _rb_seen: set[tuple] = set()
-                                    _rb_probs_merged: list = []
-                                    for _p in list(_rb_probs or []):
-                                        if not isinstance(_p, dict):
-                                            continue
-                                        _key = (
-                                            str(_p.get("code") or ""),
-                                            str(_p.get("path") or ""),
-                                            str(_p.get("reason") or _p.get("detail") or ""),
-                                        )
-                                        if _key not in _rb_seen:
-                                            _rb_seen.add(_key)
-                                            _rb_probs_merged.append(_p)
-                                    for _p in _rb_probe.get("content_problems") or []:
-                                        if not isinstance(_p, dict):
-                                            continue
-                                        _pcode = str(_p.get("code") or "")
-                                        if not _pcode or _pcode in pcr.CARRIER_REPAIR_CODES:
-                                            continue
-                                        _key = (
-                                            _pcode,
-                                            str(_p.get("path") or ""),
-                                            str(_p.get("reason") or _p.get("detail") or ""),
-                                        )
-                                        if _key not in _rb_seen:
-                                            _rb_seen.add(_key)
-                                            _rb_probs_merged.append(_p)
-                                    if _rb_rem:
-                                        _budget_problem = _rec(
-                                            "lightweight_voice_budget",
-                                            "events",
-                                            _over_limits(_rb_rem, budget_max=budget_max),
-                                        )
-                                        _key = (
-                                            "lightweight_voice_budget",
-                                            "events",
-                                            str(_budget_problem.get("reason") or ""),
-                                        )
-                                        if _key not in _rb_seen:
-                                            _rb_seen.add(_key)
-                                            _rb_probs_merged.append(_budget_problem)
-                                    _rb_probs = _rb_probs_merged
+                                    _rb_rem = _rb_probe["voice_ctx"]
+                                    _rb_probs = _merge_diagnostics(_rb_probs, _rb_probe)
                                     _old_rebindable = sum(
                                         1 for p in _last_problems
                                         if isinstance(p, dict)
@@ -2365,11 +2315,25 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                                     _split_cand, _sp_plan, _sp_probs, _sp_struct, _sp_rem,
                                 )
         _codes = {str(x.get("code") or "") for x in _last_problems} - vr.VOICE_CODES
-        if _action_kind == ACTION_VOICE_REPAIR and _plan is not None and not _codes <= _base_codes:
+        _uncovered = {
+            p.get("path") for p in _last_problems if p.get("code") == "lightweight_fact_voice_uncovered"
+        }
+        _new_uncovered = _uncovered - _base_uncovered
+        if _action_kind == ACTION_VOICE_REPAIR and _new_uncovered and _data != original:
+            # 一次压缩不能把原来已编译的事实改成未承载，再以坏稿作为补拍基线。
+            _last_problems = [
+                _rec("lightweight_voice_edit_regressed", "edits",
+                     "声音修订后 voice_text 未覆盖其 claim 或 evidence，请保留原有事实及声音依据。"),
+                *(p for p in _last_problems if p.get("path") in _new_uncovered),
+            ]
+            _data = original
+            _plan = None
+        elif _action_kind == ACTION_VOICE_REPAIR and _plan is not None and not _codes <= _base_codes:
             # 合法事务但引入了声音修订解决不了的新问题：不推进基线
             _last_problems = [_rec("lightweight_voice_edit_regressed", "edits",
                                    "修订后出现新问题：%s" % "、".join(sorted(_codes - _base_codes)))]
             _plan = None
+            _data = original
         if _action_kind not in (ACTION_VOICE_REPAIR, ACTION_CARRIER_REPAIR) and isinstance(_data, dict):
             # 每份全新整稿各自拥有一次 carrier_repair 机会。
             _carrier_repair_used = False
@@ -2402,6 +2366,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             res["revision"]["scope"] = "carrier_" + str(_carrier_diag.get("kind") or "repair")
         elif _action == ACTION_VOICE_REPAIR and scope is None:
             original, scope, _base_codes = _data, (remaining or _carrier_voice_ctx), _codes
+            _base_uncovered = _uncovered
             _first_ids = scope["ids"] if isinstance(scope, dict) else []
             res["revision"]["scope"] = scope["scope"] if isinstance(scope, dict) else ""
         elif _action_kind == ACTION_VOICE_REPAIR and _action != ACTION_REGENERATE and _plan is not None:

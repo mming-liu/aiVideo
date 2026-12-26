@@ -385,8 +385,13 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
         if not had_fact_hit and novel_text:
             _norm_carriers = norm_carrier_text("\n".join(t for _k, _i, t, _n in carriers))
             _norm_evidence = norm_carrier_text(evidence)
-            # V2 (T08 / T08-punct): when evidence matches/is contracted to the bound voice text
-            # (even when ending in '？'/'。'), still require novel-grounded claim terms to be covered.
+            # 相同主张在声音修短后仍须验收。引语外的画面描写不强制念出，
+            # 多拍先合并核验，避免要求每一拍独立覆盖完整事实。
+            shortened = any(
+                normalized in q and q not in _norm_carriers
+                for q in map(norm_carrier_text, quotes)
+                for _, _, _, normalized in carriers
+            )
             missing_terms = (
                 evaluate_claim_voice_coverage(
                     claim,
@@ -394,7 +399,7 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
                     novel_text=novel_text,
                     excluded_terms=_excl_names,
                 )
-                if (_norm_evidence and _norm_evidence in _norm_carriers)
+                if shortened or (_norm_evidence and _norm_evidence in _norm_carriers)
                 else []
             )
             if missing_terms:

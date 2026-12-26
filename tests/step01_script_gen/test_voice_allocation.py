@@ -94,6 +94,20 @@ def test_split_voice_and_multi_carrier_fact_reaches_a_valid_plan():
     assert plan_acceptance_problems(plan, NOVEL) == []
 
 
+def test_split_only_fragments_cannot_drop_or_reverse_the_conclusion():
+    ctx = _ctx()
+    units = _split_units(ctx)
+    for bad in (units[:1], units[::-1]):
+        cand, problems = va.apply_voice_allocation(
+            _answer(), {"voices": [{"id": "D1", "units": bad}], "facts": []},
+            ctx, novel_text=NOVEL)
+        assert cand is None and problems[0]["code"] == "allocation_voice_invalid"
+    cand, problems = va.apply_voice_allocation(
+        _answer(), {"voices": [{"id": "D1", "units": units}],
+                    "facts": [{"id": "f01", "units": ["D1:2"]}]}, ctx, novel_text=NOVEL)
+    assert cand is None and problems[0]["code"] == "allocation_fact_units_invalid"
+
+
 def test_a_unit_that_is_not_source_text_is_rejected():
     ctx = _ctx(evidence="这河水深得很，")
     bad = ctx["voices"]["D1"]["units"][0]["unit"]

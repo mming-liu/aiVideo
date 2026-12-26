@@ -132,7 +132,7 @@ _is_speaker_prefix_head = _dialogue_is_speaker_head
 _split_speaker_prefix = _dialogue_split_speaker
 def find_legal_split(text: str, cap: float | None = None, *,
                      prefix_allowance_chars: int = 0,
-                     max_parts: int = 4) -> list | None:
+                     max_parts: int = 4, require_split: bool = False) -> list | None:
     """**统一判据求解**（A+B 单源，2026-09-26 用户决策）：按**句末边界**把 text 切成
     ≤`max_parts` 段、每段估时 ≤ `cap`.
 
@@ -153,6 +153,7 @@ def find_legal_split(text: str, cap: float | None = None, *,
             前缀」保守估时（生成层规则0前缀 "张十三道：" ≈5 字）。拆分器传 0
             （text 自带真实前缀）。
         max_parts: 段数上限（拆分器与 SPLIT_SHOT_SCHEMA 同为 4）。
+        require_split: 显式拆拍时，即使整条装得下也求至少两段的合法解。
 
     Returns:
         切段列表（各段含前缀），或 None——**text 整体已 ≤ cap（无需切）或不存在
@@ -171,7 +172,7 @@ def find_legal_split(text: str, cap: float | None = None, *,
     def _est(part: str) -> float:
         return _estimate_duration(prefix + _pad + part)
 
-    if _est(body) <= cap + 0.01:
+    if not require_split and _est(body) <= cap + 0.01:
         return None  # 整条装得下：无切分需求
     import math
     need = _est(body)

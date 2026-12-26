@@ -747,7 +747,8 @@ def build_episode_subplan(
         ark = str(anchor_ref.get("kind") or "")
         aru = str(anchor_ref.get("uid") or "")
         v_ev = str((voice_map.get((ark, aru)) or {}).get("text") or "").strip()
-        fallback_claim = str(anchor_beat.get("text") or ep_events[0]).strip()
+        # 没有跨集继承的事实时，以实际载体为锚。镜头说明里的动作不属于人物原话。
+        fallback_claim = v_ev or str(anchor_beat.get("text") or ep_events[0]).strip()
         fallback_ev = v_ev or str(anchor_beat.get("evidence") or fallback_claim).strip()
         ep_facts.append({"uid": "f99", "claim": fallback_claim, "evidence": fallback_ev})
         ep_binds.append({"fact_uid": "f99", "carriers": [copy.deepcopy(anchor_ref)]})

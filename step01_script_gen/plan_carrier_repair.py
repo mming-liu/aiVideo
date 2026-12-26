@@ -161,7 +161,7 @@ def classify_carrier_problems(answer: dict | None, problems: list | None) -> dic
         }
 
     targets: list[dict] = []
-    seen_idx: set[int] = set()
+    by_fact: dict[int, dict] = {}
     target_events: set[int] = set()
     has_content_missing = False
     has_bind_only = False
@@ -250,7 +250,11 @@ def classify_carrier_problems(answer: dict | None, problems: list | None) -> dic
         item_missing: list[str] = []
         item_cands: list[dict] = []
         item_unmatched: list[str] = []
-        if meta is not None:
+        if code == "carrier_fact_voice_truncated":
+            # 已有声音能解决的绑定问题先经确定性重绑。残余缺字不能假定有候选拍。
+            item_kind = "content_missing"
+            has_content_missing = True
+        elif meta is not None:
             item_missing = [str(q) for q in (meta.get("missing_quotes") or []) if q]
             item_cands = [dict(r) for r in (meta.get("candidate_beat_refs") or []) if isinstance(r, dict)]
             item_unmatched = [str(q) for q in (meta.get("unmatched_quotes") or []) if q]
@@ -298,9 +302,15 @@ def classify_carrier_problems(answer: dict | None, problems: list | None) -> dic
                 item_kind = "binding_error"
                 has_bind_only = True
 
-        if idx0 not in seen_idx:
-            seen_idx.add(idx0)
-            targets.append({
+        if idx0 in by_fact:
+            target = by_fact[idx0]
+            if item_kind == "content_missing":
+                target["kind"] = item_kind
+            for key, values in (("missing_quotes", item_missing), ("candidate_beat_refs", item_cands),
+                                ("unmatched_quotes", item_unmatched)):
+                target[key].extend(v for v in values if v not in target[key])
+        else:
+            by_fact[idx0] = {
                 "fact_idx0": idx0,
                 "fact_index": idx0 + 1,
                 "event": ev,
@@ -311,7 +321,8 @@ def classify_carrier_problems(answer: dict | None, problems: list | None) -> dic
                 "missing_quotes": item_missing,
                 "candidate_beat_refs": item_cands,
                 "unmatched_quotes": item_unmatched,
-            })
+            }
+            targets.append(by_fact[idx0])
 
     if has_content_missing and has_bind_only:
         overall_route = "mixed"
@@ -400,11 +411,14 @@ def build_carrier_repair_prompt(
         "- **修订范围**：\n"
         "  1. 修改对象为下方列出的问题 `fact_index` 及其所在事件的节拍声音，其他事实与事件保持原样。\n"
         "  2. 事实的 `claim` 与 `evidence` 原文保持原样。\n"
-        "  3. `beat_voice_edits` 中的 `voice_text` 逐字或忠实源自下方原文，保持原说话人与肯定/否定立场。\n"
+        "  3. 每个新增节拍填写独立的 text、purpose、source，voice_text 取连续原文，保留说话人和肯定/否定立场。"
+        "对白用 spoken，旁白用 narration，心声用 narration 类型、inner_monologue 发声方式并填写 speaker。"
+        "逐项补足主张中缺失的信息，已有正确引文不得删减、换人或改变发声方式。\n"
         "  4. 若原文确实无法在不破坏结构的前提下承载，请把对应 `fact_index` 写入 `unfixable`。\n"
-        "  5. 严格按以下 JSON 结构返回：`{\"fact_edits\":[{\"fact_index\":1,\"carrier\":\"voice\",\"event\":1,\"beat\":1,\"carriers\":[{\"event\":1,\"beat\":1}]}],"
-        "\"beat_voice_edits\":[{\"event\":1,\"beat\":2,\"voice_kind\":\"dialogue\",\"speaker\":\"角色名\",\"voice_text\":\"原文台词\"}],\"unfixable\":[]}`，"
-        "其中 `carrier` 必须为 `\"voice\"` 或 `\"visual\"`，`voice_kind` 必须为 `\"dialogue\"` 或 `\"narration\"`。\n"
+        "  5. 返回 JSON 对象，含三个数组。fact_edits 每项填 fact_index、carrier（voice/visual）、event、beat、"
+        "carriers（由 event、beat 组成的对象数组）；beat_voice_edits 每项填 event、beat、voice_kind"
+        "（dialogue/narration）、speaker、voice_text、voice_delivery 及上述节拍信息；"
+        "unfixable 每项填 fact_index、reason。编号从 1 开始，均引用拆拍前的位置。\n"
         f"{budget_line}\n"
         f"# 原文\n{(novel_text or '')[:6000]}\n\n"
         f"# 待修事实\n{json.dumps(target_facts, ensure_ascii=False, separators=(',', ':'))}\n\n"
@@ -426,6 +440,84 @@ def _voice_grounded_in_novel(voice_text: str, novel_text: str) -> bool:
     return clean_v in clean_n
 
 
+def _repair_children(old: dict, edits: list[dict], novel: str, protect: bool) -> tuple[list[dict], list[int]]:
+    """拆分一个旧拍并返回原声音的零基位置。只允许同身份的完整原句或补全句替代它。"""
+    from step01_script_gen.lightweight_plan import VOICE_DELIVERY_DEFAULTS
+
+    old_text = _norm_alnum_compact(_s(old.get("voice_text")))
+    old_kind = old.get("voice_kind")
+    old_delivery = old.get("voice_delivery") or VOICE_DELIVERY_DEFAULTS.get(old_kind)
+    positions = {"before": 0, "middle": 1, "after": 2}
+    if any(e["order"] is not None for e in edits):
+        edits = sorted(edits, key=lambda e: (e["order"] is None, e["order"]))
+    else:
+        edits = sorted(edits, key=lambda e: positions.get(e["position"], 1))
+
+    original = []
+    children = []
+    for edit in edits:
+        text = edit["voice_text"]
+        normalized = _norm_alnum_compact(text)
+        same_role = (edit["voice_kind"], edit["speaker"], edit["voice_delivery"]) == (
+            old_kind, _s(old.get("speaker")), old_delivery,
+        )
+        if protect and (old_text in normalized or normalized in old_text):
+            if not same_role:
+                raise ValueError("已有声音不可换人或改变发声方式")
+            original.append(len(children))
+
+        child = copy.deepcopy(old)
+        for field in ("voice_kind", "voice_text", "speaker", "voice_delivery"):
+            child[field] = edit[field]
+        changed = not same_role or old_text != normalized
+        if changed:
+            # 避免把回应者的动作、目的、引文复制给发问者。未提供画面时只用有依据的信息。
+            if edit["voice_kind"] == "dialogue":
+                child["text"] = f'{edit["speaker"]}开口说话'
+            elif edit["speaker"]:
+                child["text"] = f'镜头对准{edit["speaker"]}'
+            else:
+                child["text"] = text
+            child["purpose"] = text
+        for field in ("text", "purpose"):
+            if edit[field]:
+                child[field] = edit[field]
+        source = edit["source"] or ("" if changed else _s(old.get("source")))
+        if edit["source"] and (not _voice_grounded_in_novel(source, novel)
+                               or normalized not in _norm_alnum_compact(source)):
+            raise ValueError("修订的原文依据须连续逐字包含对应的声音")
+        child["source"] = source if normalized in _norm_alnum_compact(source) else text
+        children.append(child)
+
+    if original:
+        from step01_script_gen.plan_feasibility import is_sentence_end_terminated
+
+        spoken = [children[i]["voice_text"] for i in original]
+        if len(spoken) == 1:
+            if old_text not in _norm_alnum_compact(spoken[0]):
+                raise ValueError("已有声音不可被截短")
+        elif ("".join(spoken) != old["voice_text"]
+              or any(not is_sentence_end_terminated(t) for t in spoken[:-1])):
+            raise ValueError("拆分已有声音须在句末切分并按顺序完整还原原句")
+    elif protect:
+        # 模型经常只返回新增句。position 仅描述这些新增句的相对顺序；
+        # 旧句在原文中的唯一位置可确定其插入点，倒叙不按原文重排。
+        source = _norm_alnum_compact(novel)
+        texts = [_norm_alnum_compact(e["voice_text"]) for e in edits]
+        if not old.get("flashback") and all(source.count(t) == 1 for t in [old_text, *texts]):
+            offsets = [source.index(t) for t in texts]
+            if offsets != sorted(offsets):
+                raise ValueError("新增声音顺序与原文冲突，需明确叙事顺序")
+            insert_at = sum(offset < source.index(old_text) for offset in offsets)
+        elif all(e["position"] in ("before", "after") for e in edits):
+            insert_at = sum(e["position"] == "before" for e in edits)
+        else:
+            raise ValueError("无法唯一确定原句位置，请显式给出原句及拆拍顺序")
+        children.insert(insert_at, old)
+        original = [insert_at]
+    return children, original
+
+
 def apply_carrier_repair(
     answer: dict,
     payload: dict | None,
@@ -434,6 +526,10 @@ def apply_carrier_repair(
     novel_text: str = "",
 ) -> tuple[dict | None, list[dict]]:
     """把局部载体修订安全合入基线规划答案，返回 `(new_answer, problems)`."""
+    from shared import speech_execution as speech
+    from step01_script_gen import lightweight_voice_repair as vr
+    from step01_script_gen.lightweight_plan import VOICE_DELIVERY_DEFAULTS
+
     if not isinstance(answer, dict) or not isinstance(payload, dict):
         return None, [_problem("carrier_repair_invalid", "", "载体局部修订返回不是有效 JSON 对象")]
 
@@ -500,28 +596,42 @@ def apply_carrier_repair(
         if not vtext:
             problems.append(_problem("carrier_repair_voice_empty", f"E{ev}B{bt}", "voice_text 不能为空"))
             continue
-        if vkind == "dialogue" and not speaker:
-            problems.append(_problem("carrier_repair_speaker_missing", f"E{ev}B{bt}", "dialogue 必须指定 speaker"))
+        delivery = be.get("voice_delivery", VOICE_DELIVERY_DEFAULTS[vkind])
+        if ("voice_delivery" not in be and vkind == beat_obj.get("voice_kind")
+                and beat_obj.get("voice_delivery") == speech.DELIVERY_INNER
+                and vtext == beat_obj.get("voice_text")):
+            delivery = speech.DELIVERY_INNER
+        if delivery != VOICE_DELIVERY_DEFAULTS[vkind] and not (
+            vkind == "narration" and delivery == speech.DELIVERY_INNER
+        ):
+            problems.append(_problem("carrier_repair_voice_invalid", f"E{ev}B{bt}", "声音类型与发声方式不符"))
+            continue
+        if delivery in (speech.DELIVERY_SPOKEN, speech.DELIVERY_INNER) and not speaker:
+            problems.append(_problem("carrier_repair_speaker_missing", f"E{ev}B{bt}", "对白或心声必须指定 speaker"))
             continue
         if not _voice_grounded_in_novel(vtext, novel_text):
             problems.append(
                 _problem("carrier_repair_ungrounded_voice", f"E{ev}B{bt}", f"修订台词未在原文中找到依据：{vtext[:30]}")
             )
             continue
+        if vkind == "dialogue":
+            conflict = vr.speaker_attribution_problem(vkind, vtext, speaker, novel_text, answer.get("characters"))
+            if conflict:
+                problems.append(_problem("carrier_repair_voice_invalid", f"E{ev}B{bt}", conflict))
+                continue
         _pos = _s(be.get("position")).lower()
         if _pos not in ("", "before", "middle", "after"):
             _pos = ""
         grouped_beat_edits.setdefault((ev, bt), []).append({
             "voice_kind": vkind,
             "voice_text": vtext,
-            "speaker": speaker if vkind == "dialogue" else "",
+            "speaker": speaker if delivery != speech.DELIVERY_NARRATION else "",
             "text": _s(be.get("text")),
             "purpose": _s(be.get("purpose")),
             "source": _s(be.get("source")),
-            "voice_delivery": _s(be.get("voice_delivery")),
+            "voice_delivery": delivery,
             "position": _pos,
             "order": be.get("order") if isinstance(be.get("order"), int) and not isinstance(be.get("order"), bool) else None,
-            "_seq": len(grouped_beat_edits.get((ev, bt), ())),
         })
 
     for fe in fact_edits:
@@ -560,6 +670,8 @@ def apply_carrier_repair(
         fact_obj["carrier"] = car
         fact_obj["event"] = ev
         fact_obj["beat"] = bt
+        if (ev, bt) != (answer["facts"][fi - 1].get("event"), answer["facts"][fi - 1].get("beat")):
+            fact_obj.pop("carriers", None)
         if isinstance(cars, list) and cars:
             norm_cars = []
             for c in cars:
@@ -595,196 +707,74 @@ def apply_carrier_repair(
     if problems:
         return None, problems
 
-    # Capture original voice_text per (event, beat) BEFORE splitting so non-target facts
-    # can deterministically follow their original quote to the right sub-beat.
-    orig_beat_voice: dict[tuple[int, int], str] = {}
-    for _ev_i, _ev_o in enumerate(answer.get("events") or []):
-        if not isinstance(_ev_o, dict):
+    # 按修订前的绑定确定保护范围，不能让编辑本身取消保护。
+    protected: dict[tuple[int, int], set[int]] = {}
+    for fi, fact in enumerate(answer.get("facts") or [], 1):
+        if not isinstance(fact, dict) or fact.get("carrier") != "voice":
             continue
-        for _bt_i, _bt_o in enumerate(_ev_o.get("beats") or []):
-            if isinstance(_bt_o, dict):
-                orig_beat_voice[(_ev_i + 1, _bt_i + 1)] = _s(_bt_o.get("voice_text"))
-
-    _POS_RANK = {"before": 0, "middle": 1, "after": 2}
-
-    def _norm_alnum(txt: str) -> str:
-        return "".join(ch for ch in (txt or "") if ch.isalnum())
-
-    protected_nontarget_beats: set[tuple[int, int]] = set()
-    for _fi, _fact_obj in enumerate(facts, 1):
-        if _fi in allowed_facts or not isinstance(_fact_obj, dict):
-            continue
-        if _s(_fact_obj.get("carrier")) != "voice":
-            continue
-        _ev = _fact_obj.get("event")
-        _bt = _fact_obj.get("beat")
-        if (
-            isinstance(_ev, int) and not isinstance(_ev, bool)
-            and isinstance(_bt, int) and not isinstance(_bt, bool)
-        ):
-            protected_nontarget_beats.add((_ev, _bt))
-        _cars = _fact_obj.get("carriers")
-        if isinstance(_cars, list):
-            for _car in _cars:
-                if not isinstance(_car, dict):
-                    continue
-                _ce = _car.get("event")
-                _cb = _car.get("beat")
-                if (
-                    isinstance(_ce, int) and not isinstance(_ce, bool)
-                    and isinstance(_cb, int) and not isinstance(_cb, bool)
-                ):
-                    protected_nontarget_beats.add((_ce, _cb))
-
-    # 应用节拍声音修订；同一 (event, beat) 有多条修订时，在原事件内按显式顺序拆分为连续子节拍，
-    # 保留子节拍独立 text/purpose/source 与既有倒叙声明，并同步重映射全部事实引用。
-    beat_remap: dict[tuple[int, int], list[int]] = {}
-    split_subbeat_voices: dict[tuple[int, int], list[tuple[int, str]]] = {}
-    preserved_original_indices: dict[tuple[int, int], int] = {}
-    for ev_idx0, ev_obj in enumerate(events):
-        ev_no = ev_idx0 + 1
-        old_beats = ev_obj.get("beats") if isinstance(ev_obj, dict) and isinstance(ev_obj.get("beats"), list) else []
-        if not old_beats:
-            continue
-        new_beats: list[dict] = []
-        for bt_idx0, b_obj in enumerate(old_beats):
-            bt_no = bt_idx0 + 1
-            edits = grouped_beat_edits.get((ev_no, bt_no))
-            if not edits:
-                new_beats.append(b_obj)
-                beat_remap[(ev_no, bt_no)] = [len(new_beats)]
+        for ev, bt in vr._fact_voice_targets(fact):
+            if ev > len(events) or bt > len(events[ev - 1]["beats"]):
                 continue
-            has_order = any(ed.get("order") is not None for ed in edits)
-            has_pos = any(ed.get("position") for ed in edits)
-            if has_order:
-                ordered_edits = sorted(edits, key=lambda e: (e["order"] if e["order"] is not None else 999999, e["_seq"]))
-            elif has_pos:
-                ordered_edits = sorted(edits, key=lambda e: (_POS_RANK.get(e["position"], 1), e["_seq"]))
-            else:
-                ordered_edits = list(edits)
-            _preserve_original = False
-            if (ev_no, bt_no) in protected_nontarget_beats:
-                _orig_norm = _norm_alnum(orig_beat_voice.get((ev_no, bt_no), ""))
-                _new_norms = [_norm_alnum(ed["voice_text"]) for ed in ordered_edits]
-                _preserve_original = not _orig_norm or not any(
-                    _new_norm
-                    and (_orig_norm in _new_norm or _new_norm in _orig_norm)
-                    for _new_norm in _new_norms
-                )
-            _orig_insert_at = 0
-            if _preserve_original:
-                for _ed_i, _ed in enumerate(ordered_edits):
-                    if _ed.get("position") == "before":
-                        _orig_insert_at = _ed_i + 1
-            mapped_indices: list[int] = []
-            sub_voices: list[tuple[int, str]] = []
-            _kept_original_idx: int | None = None
-            for _ed_i, ed in enumerate(ordered_edits):
-                if _preserve_original and _ed_i == _orig_insert_at:
-                    new_beats.append(copy.deepcopy(b_obj))
-                    _kept_original_idx = len(new_beats)
-                    mapped_indices.append(_kept_original_idx)
-                    sub_voices.append((_kept_original_idx, orig_beat_voice.get((ev_no, bt_no), "")))
-                cloned = copy.deepcopy(b_obj)
-                cloned["voice_kind"] = ed["voice_kind"]
-                cloned["voice_text"] = ed["voice_text"]
-                if ed.get("text"):
-                    cloned["text"] = ed["text"]
-                if ed.get("purpose"):
-                    cloned["purpose"] = ed["purpose"]
-                if ed.get("source"):
-                    cloned["source"] = ed["source"]
-                elif ed["voice_kind"] == "narration":
-                    cloned["source"] = ed["voice_text"]
-                if ed.get("voice_delivery"):
-                    cloned["voice_delivery"] = ed["voice_delivery"]
-                if ed["voice_kind"] == "dialogue":
-                    cloned["speaker"] = ed["speaker"]
-                elif "speaker" in cloned:
-                    cloned["speaker"] = ""
-                new_beats.append(cloned)
-                nb_idx = len(new_beats)
-                mapped_indices.append(nb_idx)
-                sub_voices.append((nb_idx, ed["voice_text"]))
-            if _preserve_original and _kept_original_idx is None:
-                new_beats.append(copy.deepcopy(b_obj))
-                _kept_original_idx = len(new_beats)
-                mapped_indices.append(_kept_original_idx)
-                sub_voices.append((_kept_original_idx, orig_beat_voice.get((ev_no, bt_no), "")))
-            if _kept_original_idx is not None:
-                preserved_original_indices[(ev_no, bt_no)] = _kept_original_idx
-            beat_remap[(ev_no, bt_no)] = mapped_indices
-            if len(sub_voices) > 1:
-                split_subbeat_voices[(ev_no, bt_no)] = sub_voices
+            old = events[ev - 1]["beats"][bt - 1]
+            text = _norm_alnum_compact(_s(old.get("voice_text")))
+            evidence = _norm_alnum_compact(_s(fact.get("evidence")))
+            if text and (fi not in allowed_facts or text in evidence or (evidence and evidence in text)):
+                protected.setdefault((ev, bt), set()).add(fi)
+
+    beat_remap: dict[tuple[int, int], list[int]] = {}
+    original_indices: dict[tuple[int, int], list[int]] = {}
+    for ev_no, ev_obj in enumerate(events, 1):
+        if not isinstance(ev_obj, dict) or not ev_obj.get("beats"):
+            continue
+        new_beats = []
+        for bt_no, old in enumerate(ev_obj["beats"], 1):
+            key = ev_no, bt_no
+            edits = grouped_beat_edits.get(key)
+            children, original = [old], [0]
+            if edits:
+                try:
+                    children, original = _repair_children(old, edits, novel_text, key in protected)
+                except ValueError as exc:
+                    return None, [_problem("carrier_repair_voice_invalid", f"E{ev_no}B{bt_no}", str(exc))]
+            start = len(new_beats) + 1
+            beat_remap[key] = list(range(start, start + len(children)))
+            original_indices[key] = [start + index for index in original]
+            new_beats.extend(children)
         ev_obj["beats"] = new_beats
 
-    def _target_remap_indices(fev: int, fbt: int) -> list[int]:
-        mapped = beat_remap[(fev, fbt)]
-        preserved = preserved_original_indices.get((fev, fbt))
-        if preserved is None:
-            return mapped
-        return [m for m in mapped if m != preserved] or mapped
+    def _mapped(ev: int, bt: int, fi: int) -> list[int]:
+        key = ev, bt
+        mapped = beat_remap[key]
+        original = original_indices[key]
+        if fi not in allowed_facts:
+            return original or mapped[:1]
+        if key in protected and fi not in protected[key]:
+            return [m for m in mapped if m not in original] or mapped
+        return mapped
 
-    def _pick_nontarget_subbeat(fev: int, fbt: int, fact_obj: dict) -> int:
-        mapped = beat_remap[(fev, fbt)]
-        if len(mapped) <= 1:
-            return mapped[0]
-        candidates = split_subbeat_voices.get((fev, fbt)) or []
-        norm_ev = _norm_alnum(_s(fact_obj.get("evidence")))
-        if norm_ev:
-            for nb_idx, vt in candidates:
-                nvt = _norm_alnum(vt)
-                if nvt and (nvt in norm_ev or norm_ev in nvt):
-                    return nb_idx
-        old_vt = _norm_alnum(orig_beat_voice.get((fev, fbt), ""))
-        if old_vt:
-            for nb_idx, vt in candidates:
-                nvt = _norm_alnum(vt)
-                if nvt and (old_vt in nvt or nvt in old_vt):
-                    return nb_idx
-        return mapped[0]
+    def _remap_fact_refs(fact_obj: dict, fi: int) -> None:
+        # 只展开一次原坐标，主引用与 carriers[0] 始终指向同一子拍。
+        refs = vr._fact_voice_targets(fact_obj)
+        if not refs:
+            return
+        remapped = list(dict.fromkeys(
+            (ev, child) for ev, bt in refs
+            for child in (_mapped(ev, bt, fi) if (ev, bt) in beat_remap else [bt])
+        ))
+        fact_obj["event"], fact_obj["beat"] = remapped[0]
+        if len(remapped) > 1 or fact_obj.get("carriers"):
+            fact_obj["carriers"] = [{"event": ev, "beat": bt} for ev, bt in remapped]
 
-    def _remap_fact_refs(fact_obj: dict, *, expand_multi: bool) -> None:
-        fev = fact_obj.get("event")
-        fbt = fact_obj.get("beat")
-        # 先捕获拆拍前的原始 carriers，避免把已映射的新节拍号二次送入 beat_remap。
-        orig_cars = fact_obj.get("carriers")
-        has_orig_cars = isinstance(orig_cars, list) and bool(orig_cars)
-        if isinstance(fev, int) and isinstance(fbt, int) and (fev, fbt) in beat_remap:
-            mapped = beat_remap[(fev, fbt)]
-            target_mapped = _target_remap_indices(fev, fbt) if expand_multi else mapped
-            fact_obj["beat"] = (
-                target_mapped[0] if expand_multi else _pick_nontarget_subbeat(fev, fbt, fact_obj)
-            )
-            if expand_multi and len(target_mapped) > 1 and not has_orig_cars:
-                fact_obj["carriers"] = [{"event": fev, "beat": m} for m in target_mapped]
-                return
-        if has_orig_cars:
-            remapped_cars: list[dict] = []
-            seen_pair: set[tuple[int, int]] = set()
-            for c in orig_cars:
-                if not isinstance(c, dict):
-                    continue
-                ce, cb = c.get("event"), c.get("beat")
-                if isinstance(ce, int) and isinstance(cb, int) and (ce, cb) in beat_remap:
-                    targets_b = (
-                        _target_remap_indices(ce, cb)
-                        if expand_multi
-                        else [_pick_nontarget_subbeat(ce, cb, fact_obj)]
-                    )
-                    for nb in targets_b:
-                        if (ce, nb) not in seen_pair:
-                            seen_pair.add((ce, nb))
-                            remapped_cars.append({"event": ce, "beat": nb})
-                elif isinstance(ce, int) and isinstance(cb, int) and (ce, cb) not in seen_pair:
-                    seen_pair.add((ce, cb))
-                    remapped_cars.append({"event": ce, "beat": cb})
-            if remapped_cars:
-                fact_obj["carriers"] = remapped_cars
+    for fi, fact in enumerate(facts, 1):
+        if isinstance(fact, dict):
+            _remap_fact_refs(fact, fi)
 
-    for idx0, f_obj in enumerate(facts):
-        if isinstance(f_obj, dict):
-            _remap_fact_refs(f_obj, expand_multi=((idx0 + 1) in allowed_facts))
+    for key, owners in protected.items():
+        for fi in owners:
+            fact = facts[fi - 1]
+            required = {(key[0], index) for index in original_indices[key]}
+            if fact.get("carrier") != "voice" or not required.issubset(vr._fact_voice_targets(fact)):
+                return None, [_problem("carrier_repair_fact_invalid", f"facts[{fi - 1}]", "已承载原句失去绑定")]
 
     # 二次守卫：非目标事实除因同事件拆拍产生的确定性编号映射外原样不变，且所有事实 claim/evidence 零改动
     old_facts = answer.get("facts") or []
@@ -794,7 +784,7 @@ def apply_carrier_repair(
         if (idx0 + 1) not in allowed_facts:
             expected_f = copy.deepcopy(old_f)
             if isinstance(expected_f, dict):
-                _remap_fact_refs(expected_f, expand_multi=False)
+                _remap_fact_refs(expected_f, idx0 + 1)
             if expected_f != new_f:
                 return None, [_problem("carrier_repair_nontarget_modified", f"facts[{idx0}]", "非目标事实被改动")]
 

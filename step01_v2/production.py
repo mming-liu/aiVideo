@@ -264,14 +264,17 @@ def validate_plan_executability(plan_bundle: dict) -> list[dict]:
         if delivery not in speech.DELIVERIES:
             continue
         vid = str(voice.get("id") or "")
-        if delivery == speech.DELIVERY_SPOKEN and not str(voice.get("speaker_name") or "").strip():
+        if delivery in (speech.DELIVERY_SPOKEN, speech.DELIVERY_INNER) and not str(
+            voice.get("speaker_name") or ""
+        ).strip():
             problems.append({
-                "code": "plan_spoken_speaker_missing",
+                "code": ("plan_spoken_speaker_missing" if delivery == speech.DELIVERY_SPOKEN
+                         else "plan_inner_speaker_missing"),
                 "responsibility": "planning_layer",
                 "entity_id": vid,
                 "path": f"plan.voice_index[{vid}].speaker_name",
                 "delivery": str(delivery),
-                "detail": f"Spoken voice {vid} has empty speaker_name in frozen plan",
+                "detail": f"{delivery} voice {vid} has empty speaker_name in frozen plan",
             })
         raw_beats = voice.get("beats")
         if not isinstance(raw_beats, list) or not raw_beats:
