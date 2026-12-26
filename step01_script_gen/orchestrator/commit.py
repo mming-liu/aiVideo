@@ -73,6 +73,53 @@ def _pre_audit_det_stable_id(rec: dict | None) -> tuple[str, str, str, str, str]
     )
 
 
+def _salvage_exclusion_candidates(
+    new_stable_ids: set[tuple[str, str, str, str, str]],
+    blocking_records: list[dict],
+    changed_shots: "set[int] | list[int] | tuple[int, ...] | None" = None,
+) -> list[set[int]]:
+    """R10.10-W1-2: ordered shot-exclusion sets for zero-LLM deterministic salvage.
+
+    For cross-shot regressions carrying ``related_shot_ids``, prefer excluding
+    ``related_shot_ids ∩ changed_shots`` first so unrelated clean fixes on
+    ``shot_id`` survive; fall back to ``shot_id ∪ related_shot_ids``.
+    """
+    changed = {
+        int(s) for s in (changed_shots or ())
+        if isinstance(s, int) and s > 0
+    }
+    preferred: set[int] = set()
+    combined: set[int] = set()
+    has_cross_shot = False
+    for rec in (blocking_records or []):
+        if _pre_audit_det_stable_id(rec) not in new_stable_ids:
+            continue
+        sid_raw = str((rec or {}).get("shot_id") or "")
+        sid = int(sid_raw) if sid_raw.isdigit() and int(sid_raw) > 0 else 0
+        rel_ids = {
+            int(str(rsid)) for rsid in ((rec or {}).get("related_shot_ids") or ())
+            if str(rsid or "").isdigit() and int(str(rsid)) > 0
+        }
+        if sid:
+            combined.add(sid)
+        combined.update(rel_ids)
+        if rel_ids:
+            has_cross_shot = True
+            rel_changed = (rel_ids & changed) if changed else rel_ids
+            if rel_changed:
+                preferred.update(rel_changed)
+            elif sid:
+                preferred.add(sid)
+        elif sid:
+            preferred.add(sid)
+    candidates: list[set[int]] = []
+    if preferred:
+        candidates.append(preferred)
+    if has_cross_shot and combined and combined not in candidates:
+        candidates.append(combined)
+    return candidates
+
+
 def _audit_verified_shots_for_g1(
     audit: "dict | None",
     script: "dict | None",
@@ -1821,42 +1868,47 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                             summary["pre_audit_repair_accounting"] = dict(_pre_acct)
                         _salvaged_pre = False
                         if _new_q_ids and callable(getattr(director_repair, "salvage_excluding_shots", None)):
-                            _reg_shots = {
-                                int(sid) for (_, sid, _, _, _) in _new_q_ids
-                                if str(sid).isdigit() and int(sid) > 0
-                            }
-                            if _reg_shots:
+                            _pre_changed_shots = list(
+                                (getattr(director_repair, "last_batch_effect", None) or {}).get("changed_shots")
+                                or (_pre_acct.get("projection_changed_shots") if isinstance(_pre_acct, dict) else None)
+                                or ()
+                            )
+                            for _reg_shots in _salvage_exclusion_candidates(
+                                _new_q_ids, _pre_q_blocking, _pre_changed_shots,
+                            ):
                                 _sal_raw = director_repair.salvage_excluding_shots(script, _reg_shots)
-                                if _sal_raw is not None:
-                                    try:
-                                        director_repair.verify_candidate(_sal_raw)
-                                        _sal_cand = _finalize(_sal_raw)
-                                        if not _contract_reject_reason(_sal_cand):
-                                            _sal_quality, _sal_q_blocking, _sal_focus, _sal_identity = _prepare_audit_context(
-                                                _sal_cand, novel_text, plan, audit_model, run_id,
-                                                delta_scope=_delta_scope,
-                                                verify_only=_verify_only_now,
-                                                changed_shots=_changed_shots_now,
-                                                pending_issues=_pending_for_audit,
-                                            )
-                                            _sal_stable = {_pre_audit_det_stable_id(b) for b in _sal_q_blocking}
-                                            if len(_sal_q_blocking) < len(_q_blocking) and not (_sal_stable - _before_q_stable):
-                                                _pre_cand = _sal_cand
-                                                _pre_quality = _sal_quality
-                                                _pre_q_blocking = _sal_q_blocking
-                                                _pre_focus = _sal_focus
-                                                _pre_identity = _sal_identity
-                                                _new_q_ids = set()
-                                                _salvaged_pre = True
-                                                summary["pre_audit_deterministic_salvage"] = True
-                                                _sal_eff = dict(getattr(director_repair, "last_batch_effect", None) or {})
-                                                if isinstance(_pre_acct, dict):
-                                                    _pre_acct["changed_shots"] = list(_sal_eff.get("changed_shots") or [])
-                                                    _pre_acct["salvaged_dropped_shots"] = list(_sal_eff.get("salvaged_dropped_shots") or sorted(_reg_shots))
-                                                    _pre_acct["salvaged_operations"] = int(_sal_eff.get("salvaged_operations") or 0)
-                                                    summary["pre_audit_repair_accounting"] = dict(_pre_acct)
-                                    except Exception:  # noqa: BLE001
-                                        pass
+                                if _sal_raw is None:
+                                    continue
+                                try:
+                                    director_repair.verify_candidate(_sal_raw)
+                                    _sal_cand = _finalize(_sal_raw)
+                                    if not _contract_reject_reason(_sal_cand):
+                                        _sal_quality, _sal_q_blocking, _sal_focus, _sal_identity = _prepare_audit_context(
+                                            _sal_cand, novel_text, plan, audit_model, run_id,
+                                            delta_scope=_delta_scope,
+                                            verify_only=_verify_only_now,
+                                            changed_shots=_changed_shots_now,
+                                            pending_issues=_pending_for_audit,
+                                        )
+                                        _sal_stable = {_pre_audit_det_stable_id(b) for b in _sal_q_blocking}
+                                        if len(_sal_q_blocking) < len(_q_blocking) and not (_sal_stable - _before_q_stable):
+                                            _pre_cand = _sal_cand
+                                            _pre_quality = _sal_quality
+                                            _pre_q_blocking = _sal_q_blocking
+                                            _pre_focus = _sal_focus
+                                            _pre_identity = _sal_identity
+                                            _new_q_ids = set()
+                                            _salvaged_pre = True
+                                            summary["pre_audit_deterministic_salvage"] = True
+                                            _sal_eff = dict(getattr(director_repair, "last_batch_effect", None) or {})
+                                            if isinstance(_pre_acct, dict):
+                                                _pre_acct["changed_shots"] = list(_sal_eff.get("changed_shots") or [])
+                                                _pre_acct["salvaged_dropped_shots"] = list(_sal_eff.get("salvaged_dropped_shots") or sorted(_reg_shots))
+                                                _pre_acct["salvaged_operations"] = int(_sal_eff.get("salvaged_operations") or 0)
+                                                summary["pre_audit_repair_accounting"] = dict(_pre_acct)
+                                            break
+                                except Exception:  # noqa: BLE001
+                                    pass
                         if len(_pre_q_blocking) < len(_q_blocking) and not _new_q_ids:
                             _before_q_count = len(_q_blocking)
                             script = _pre_cand
@@ -2545,43 +2597,48 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
         summary["repair_accounting"] = _rep_acct_o6
         _audit_blocking_now = _mfa._audit_blocking_records(audit)
         if _new_det_ids and director_repair is not None and callable(getattr(director_repair, "salvage_excluding_shots", None)):
-            _reg_shots = {
-                int(sid) for (_, sid, _, _, _) in _new_det_ids
-                if str(sid).isdigit() and int(sid) > 0
-            }
-            if _reg_shots:
+            _post_changed_shots = list(
+                (getattr(director_repair, "last_batch_effect", None) or {}).get("changed_shots")
+                or _rep_acct_o6.get("projection_changed_shots")
+                or ()
+            )
+            for _reg_shots in _salvage_exclusion_candidates(
+                _new_det_ids, _cand_q_blocking or [], _post_changed_shots,
+            ):
                 _sal_raw = director_repair.salvage_excluding_shots(script, _reg_shots)
-                if _sal_raw is not None:
-                    try:
-                        _sal_cand = _finalize(_sal_raw)
-                        if not _contract_reject_reason(_sal_cand):
-                            _sal_quality = _msc._build_step01_quality_gate(_sal_cand, novel_text)
-                            _sal_q_blocking = _mfa._quality_blocking_records(_sal_quality)
-                            _sal_stable = {_pre_audit_det_stable_id(r) for r in (_sal_q_blocking or [])}
-                            _sal_new = _sal_stable - _before_det_stable
-                            if not _sal_new and (
-                                len(_sal_q_blocking) < len(_q_blocking or [])
-                                or (bool(_audit_blocking_now) and len(_sal_q_blocking) <= len(_q_blocking or []))
-                            ):
-                                _cand = _sal_cand
-                                _cand_quality = _sal_quality
-                                _cand_q_blocking = _sal_q_blocking
-                                _after_det_ids = {_pre_audit_det_issue_id(r) for r in (_sal_q_blocking or [])}
-                                _after_det_stable = _sal_stable
-                                _new_det_ids = set()
-                                summary["repair_deterministic_salvage"] = True
-                                _sal_eff = dict(getattr(director_repair, "last_batch_effect", None) or {})
-                                _sal_changed = list(_sal_eff.get("changed_shots") or [])
-                                _effect_state["repaired_shot_indices"] = [
-                                    s - 1 for s in _sal_changed if isinstance(s, int) and s > 0
-                                ]
-                                _rep_acct = dict(summary.get("repair_accounting") or {})
-                                _rep_acct["changed_shots"] = _sal_changed
-                                _rep_acct["salvaged_dropped_shots"] = list(_sal_eff.get("salvaged_dropped_shots") or sorted(_reg_shots))
-                                _rep_acct["salvaged_operations"] = int(_sal_eff.get("salvaged_operations") or 0)
-                                summary["repair_accounting"] = _rep_acct
-                    except Exception:  # noqa: BLE001
-                        pass
+                if _sal_raw is None:
+                    continue
+                try:
+                    _sal_cand = _finalize(_sal_raw)
+                    if not _contract_reject_reason(_sal_cand):
+                        _sal_quality = _msc._build_step01_quality_gate(_sal_cand, novel_text)
+                        _sal_q_blocking = _mfa._quality_blocking_records(_sal_quality)
+                        _sal_stable = {_pre_audit_det_stable_id(r) for r in (_sal_q_blocking or [])}
+                        _sal_new = _sal_stable - _before_det_stable
+                        if not _sal_new and (
+                            len(_sal_q_blocking) < len(_q_blocking or [])
+                            or (bool(_audit_blocking_now) and len(_sal_q_blocking) <= len(_q_blocking or []))
+                        ):
+                            _cand = _sal_cand
+                            _cand_quality = _sal_quality
+                            _cand_q_blocking = _sal_q_blocking
+                            _after_det_ids = {_pre_audit_det_issue_id(r) for r in (_sal_q_blocking or [])}
+                            _after_det_stable = _sal_stable
+                            _new_det_ids = set()
+                            summary["repair_deterministic_salvage"] = True
+                            _sal_eff = dict(getattr(director_repair, "last_batch_effect", None) or {})
+                            _sal_changed = list(_sal_eff.get("changed_shots") or [])
+                            _effect_state["repaired_shot_indices"] = [
+                                s - 1 for s in _sal_changed if isinstance(s, int) and s > 0
+                            ]
+                            _rep_acct = dict(summary.get("repair_accounting") or {})
+                            _rep_acct["changed_shots"] = _sal_changed
+                            _rep_acct["salvaged_dropped_shots"] = list(_sal_eff.get("salvaged_dropped_shots") or sorted(_reg_shots))
+                            _rep_acct["salvaged_operations"] = int(_sal_eff.get("salvaged_operations") or 0)
+                            summary["repair_accounting"] = _rep_acct
+                            break
+                except Exception:  # noqa: BLE001
+                    pass
         if _new_det_ids:
             summary["repair_outcome"] = "regression"
             summary["repair_candidate_status"] = "det_regressed"

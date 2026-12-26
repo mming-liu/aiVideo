@@ -3781,7 +3781,11 @@ def _time_of_day_issues(script: dict) -> list[Issue]:
             field_path="time_of_day",
             evidence=f"镜{prev_sid}:{prev_tod} -> 镜{cur_sid}:{cur_tod}",
             related_shot_ids=[str(prev_sid)],
-            repair_targets=[{"shot_id": str(cur_sid), "field_path": "time_of_day"}],
+            repair_targets=[
+                {"shot_id": str(cur_sid), "field_path": "time_of_day"},
+                {"shot_id": str(cur_sid), "field_path": "prompt"},
+                {"shot_id": str(prev_sid), "field_path": "time_of_day"},
+            ],
             repairable=True,
         ))
     return issues

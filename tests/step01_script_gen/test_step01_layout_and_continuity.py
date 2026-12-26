@@ -202,8 +202,15 @@ def test_time_of_day_validation_and_jump_detection():
     assert "time_of_day_jump" in codes
     assert "time_of_day_invalid" in codes
     jump_issue = next(i for i in issues if i.code == "time_of_day_jump")
-    valid, rejected = validate_repair_targets(jump_issue.repair_targets, {"shot_2": script["shots"][1]})
+    valid, rejected = validate_repair_targets(
+        jump_issue.repair_targets,
+        {
+            "shot_1": script["shots"][0],
+            "shot_2": {**script["shots"][1], "prompt": "夜色水湾"},
+        },
+    )
     assert valid and not rejected
+    assert len(valid) == 3
 
     # 补上时间转场词后放行时段切换
     script["shots"][0]["lf_desc"] = "夕阳沉落，暮色降临"
