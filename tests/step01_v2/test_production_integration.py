@@ -727,3 +727,99 @@ def test_preflight_premature_return_includes_actionable_guidance():
     assert "0-based" in msg
     assert "present" in msg
     assert "enter/move" in msg
+
+
+def test_flashback_return_to_anchored_vehicle_space_not_premature_return():
+    from step01_v2.compiler import validate_flashback_spans
+
+    def _base_ir(before_sp: str, after_sp: str, later_sp: str, vehicle_loc_sp: str = "bay", pre_move_to: str | None = None):
+        first_shot = _make_flashback_shot(1, before_sp, "present")
+        if pre_move_to:
+            first_shot["frames"]["last"]["events"] = [
+                {
+                    "op": "move_vehicle",
+                    "space_id": "boat",
+                    "to": {"space_id": pre_move_to, "region_id": "main"},
+                    "basis": "靠岸",
+                }
+            ]
+        return {
+            "spaces": [
+                {"id": "bay", "kind": "area", "regions": [{"id": "main"}]},
+                {"id": "dock", "kind": "area", "regions": [{"id": "main"}]},
+                {"id": "boat", "kind": "vehicle", "scene_object": "boat_obj", "regions": [{"id": "main"}]},
+                {"id": "fb_room", "kind": "area", "regions": [{"id": "main"}]},
+            ],
+            "actors": [{"id": "a1", "name": "甲"}],
+            "props": [],
+            "initial": {
+                "actors": {"a1": {"space_id": "bay", "region_id": "main"}},
+                "props": {},
+                "vehicle_locations": {"boat": {"space_id": vehicle_loc_sp, "region_id": "main"}},
+            },
+            "flashbacks": [
+                {
+                    "id": "fb_past",
+                    "initial": {"actors": {"a1": {"space_id": "fb_room", "region_id": "main"}}, "props": {}},
+                }
+            ],
+            "shots": [
+                first_shot,
+                _make_flashback_shot(2, "fb_room", "fb_past"),
+                _make_flashback_shot(3, after_sp, "present"),
+                _make_flashback_shot(4, later_sp, "present"),
+            ],
+        }
+
+    # bay -> flashback -> boat -> bay (boat anchored in bay)
+    assert not any(
+        it.get("code") == "FLASHBACK_PREMATURE_RETURN"
+        for it in validate_flashback_spans(_base_ir("bay", "boat", "bay"))
+    )
+    # Reverse: boat -> flashback -> bay -> boat (boat anchored in bay)
+    assert not any(
+        it.get("code") == "FLASHBACK_PREMATURE_RETURN"
+        for it in validate_flashback_spans(_base_ir("boat", "bay", "boat"))
+    )
+    # Dynamic move_vehicle before flashback: boat moved bay -> dock
+    assert not any(
+        it.get("code") == "FLASHBACK_PREMATURE_RETURN"
+        for it in validate_flashback_spans(_base_ir("dock", "boat", "dock", vehicle_loc_sp="bay", pre_move_to="dock"))
+    )
+    # Once boat moved away to dock, bay <-> boat is no longer linked
+    assert any(
+        it.get("code") == "FLASHBACK_PREMATURE_RETURN"
+        for it in validate_flashback_spans(_base_ir("bay", "boat", "bay", vehicle_loc_sp="bay", pre_move_to="dock"))
+    )
+
+
+def test_flashback_return_to_unlinked_external_space_still_premature_return():
+    from step01_v2.compiler import validate_flashback_spans
+
+    ir = {
+        "spaces": [
+            {"id": "bay", "kind": "area", "regions": [{"id": "main"}]},
+            {"id": "yang_gate", "kind": "area", "regions": [{"id": "main"}]},
+            {"id": "fb_room", "kind": "area", "regions": [{"id": "main"}]},
+        ],
+        "actors": [{"id": "a1", "name": "甲"}],
+        "props": [],
+        "initial": {
+            "actors": {"a1": {"space_id": "bay", "region_id": "main"}},
+            "props": {},
+        },
+        "flashbacks": [
+            {
+                "id": "fb_past",
+                "initial": {"actors": {"a1": {"space_id": "fb_room", "region_id": "main"}}, "props": {}},
+            }
+        ],
+        "shots": [
+            _make_flashback_shot(1, "bay", "present"),
+            _make_flashback_shot(2, "fb_room", "fb_past"),
+            _make_flashback_shot(3, "yang_gate", "present"),
+            _make_flashback_shot(4, "bay", "present"),
+        ],
+    }
+    issues = validate_flashback_spans(ir)
+    assert any(it.get("code") == "FLASHBACK_PREMATURE_RETURN" and it.get("shot_index") == 2 for it in issues)

@@ -713,6 +713,46 @@ def _validate_frame_intent(
                 )
 
 
+def _vehicle_anchor_map_before(source: dict, shot_limit: int) -> dict[str, str]:
+    """Return {vehicle_space_id: surrounding_space_id} at the start of shots[shot_limit]."""
+    anchors: dict[str, str] = {}
+    init_obj = source.get("initial")
+    if isinstance(init_obj, dict) and isinstance(init_obj.get("vehicle_locations"), dict):
+        for vid, loc in init_obj["vehicle_locations"].items():
+            if isinstance(vid, str) and vid and isinstance(loc, dict):
+                sid = loc.get("space_id")
+                if isinstance(sid, str) and sid:
+                    anchors[vid] = sid
+    shots = source.get("shots")
+    if not isinstance(shots, list):
+        return anchors
+    for sh in shots[: max(0, int(shot_limit))]:
+        if not isinstance(sh, dict):
+            continue
+        lane = str(sh.get("timeline") or PRESENT)
+        if lane != PRESENT:
+            continue
+        frames = sh.get("frames")
+        if not isinstance(frames, dict):
+            continue
+        samples = frames.get("samples")
+        ordered = [frames.get("first"), *(samples if isinstance(samples, list) else []), frames.get("last")]
+        for fr in ordered:
+            events = fr.get("events") if isinstance(fr, dict) else None
+            if not isinstance(events, list):
+                continue
+            for ev in events:
+                if not isinstance(ev, dict) or ev.get("op") != "move_vehicle":
+                    continue
+                vid = ev.get("space_id")
+                to = ev.get("to")
+                if isinstance(vid, str) and vid and isinstance(to, dict):
+                    sid = to.get("space_id")
+                    if isinstance(sid, str) and sid:
+                        anchors[vid] = sid
+    return anchors
+
+
 def validate_flashback_spans(source: dict) -> list[dict]:
     """R9.5-C: deterministically validate declared continuous flashback spans against shots (zero regex).
 
@@ -810,6 +850,13 @@ def validate_flashback_spans(source: dict) -> list[dict]:
                     })
                 elif after_lane == PRESENT and before_space and after_space and after_space != before_space:
                     # R9.7-2: cross-space continuous flashback premature return (zero regex).
+                    # R11 Phase 3B-Fix3.1: a vehicle space anchored inside its surrounding space
+                    # (via initial.vehicle_locations or prior present move_vehicle events) is linked.
+                    anchors = _vehicle_anchor_map_before(source, b_start)
+                    vehicle_linked = (
+                        anchors.get(after_space) == before_space
+                        or anchors.get(before_space) == after_space
+                    )
                     later_returns = any(
                         str((sh or {}).get("timeline") or PRESENT) == PRESENT
                         and _shot_space_id(sh, "first") == before_space
@@ -824,7 +871,7 @@ def validate_flashback_spans(source: dict) -> list[dict]:
                         and ev["to"].get("space_id") == after_space
                         for ev in first_evs
                     )
-                    if later_returns and not has_move_into_after:
+                    if later_returns and not has_move_into_after and not vehicle_linked:
                         issues.append({
                             "code": "FLASHBACK_PREMATURE_RETURN",
                             "timeline_id": fid,
