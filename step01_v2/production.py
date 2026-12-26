@@ -33,7 +33,7 @@ from .authoring import (
     scale_repair_packet,
     validated_scale_edit,
 )
-from .compiler import DIRECTOR_SCHEMA, SpatialIrError
+from .compiler import DIRECTOR_SCHEMA, SpatialIrError, validate_flashback_spans
 from .handoff import (
     build_bound_handoff,
     build_v1_bound_handoff,
@@ -1967,6 +1967,53 @@ def _align_speech_window_durations(
     return adjusted
 
 
+def _shot_framing_space_id(shot: object, frame_key: str) -> str | None:
+    if not isinstance(shot, dict):
+        return None
+    frames = shot.get("frames")
+    if isinstance(frames, dict) and frames:
+        fr = frames.get(frame_key)
+        framing = fr.get("framing") if isinstance(fr, dict) else None
+        sid = framing.get("space_id") if isinstance(framing, dict) else None
+        if sid:
+            return sid
+    return shot.get("primary_space_id") or None
+
+
+def _preflight_flashback_structure(ir: dict) -> None:
+    """0-LLM structural flashback pre-check before entering compile_with_local_repair()."""
+    if not isinstance(ir, dict):
+        return
+    flashbacks = ir.get("flashbacks")
+    shots = ir.get("shots")
+    declared_fb_ids = {
+        str(fb.get("id")).strip()
+        for fb in (flashbacks if isinstance(flashbacks, list) else ())
+        if isinstance(fb, dict) and isinstance(fb.get("id"), str) and fb["id"].strip()
+    }
+    if declared_fb_ids:
+        used_fb_ids = {
+            str(sh.get("timeline")).strip()
+            for sh in (shots if isinstance(shots, list) else ())
+            if isinstance(sh, dict)
+            and isinstance(sh.get("timeline"), str)
+            and sh["timeline"].strip() in declared_fb_ids
+        }
+        unused = sorted(declared_fb_ids - used_fb_ids)
+        if unused:
+            raise SpatialIrError("UNUSED_TIMELINE", "flashbacks", f"Unused flashback lanes: {unused}")
+    _preflight_codes = {
+        "FLASHBACK_PREMATURE_RETURN",
+        "FLASHBACK_SPAN_MISMATCH",
+        "FLASHBACK_SPAN_SPLIT",
+        "FLASHBACK_RETURN_MISMATCH",
+    }
+    for issue in validate_flashback_spans(ir):
+        code = str(issue.get("code") or "")
+        if code in _preflight_codes:
+            raise SpatialIrError(code, "flashbacks", str(issue.get("message") or code))
+
+
 def _normalize_authored_ir_defaults(ir: dict) -> dict:
     """Deterministically fill unambiguous schema defaults before strict compile_chapter().
 
@@ -1978,6 +2025,11 @@ def _normalize_authored_ir_defaults(ir: dict) -> dict:
        if a key matches a unique vehicle space's ``scene_object`` ID (and is neither an
        existing space ID nor colliding with an already-present target key), remap it to
        that vehicle's ``space.id``.
+    3. If a shot omits ``timeline`` (or leaves it empty/``None``) immediately after a shot
+       in a registered flashback lane and its first frame frames a space exclusive to that
+       flashback lane (never equal to ``before_space`` and never explicitly framed in
+       ``present``), fill ``timeline`` with that flashback lane ID. Explicit ``"present"``
+       is never overwritten.
     """
     if not isinstance(ir, dict):
         return ir
@@ -2063,6 +2115,78 @@ def _normalize_authored_ir_defaults(ir: dict) -> dict:
                     if pid not in fb_init["props"]:
                         fb_init["props"][pid] = {"state": "unknown"}
             _remap_vehicle_locations(fb_init)
+
+    # 3. Unambiguous continuation of omitted timeline into an active flashback lane.
+    registered_fb_ids = {
+        str(fb.get("id")).strip()
+        for fb in (flashbacks if isinstance(flashbacks, list) else ())
+        if isinstance(fb, dict) and isinstance(fb.get("id"), str) and fb["id"].strip()
+    }
+    shots = adjusted.get("shots")
+    if registered_fb_ids and isinstance(shots, list) and shots:
+        explicit_present_spaces: set[str] = set()
+        fb_spaces: dict[str, set[str]] = {fid: set() for fid in registered_fb_ids}
+        fb_first_idx: dict[str, int] = {}
+        for idx, sh in enumerate(shots):
+            if not isinstance(sh, dict):
+                continue
+            raw_tl = sh.get("timeline")
+            tl = raw_tl.strip() if isinstance(raw_tl, str) else ""
+            if tl == "present":
+                for fk in ("first", "last"):
+                    sp = _shot_framing_space_id(sh, fk)
+                    if sp:
+                        explicit_present_spaces.add(sp)
+            elif tl in registered_fb_ids:
+                fb_first_idx.setdefault(tl, idx)
+                for fk in ("first", "last"):
+                    sp = _shot_framing_space_id(sh, fk)
+                    if sp:
+                        fb_spaces[tl].add(sp)
+        before_space = {
+            fid: (
+                _shot_framing_space_id(shots[first_idx - 1], "last")
+                if first_idx > 0 and isinstance(shots[first_idx - 1], dict)
+                else None
+            )
+            for fid, first_idx in fb_first_idx.items()
+        }
+
+        def _is_omitted_timeline(shot_obj: dict) -> bool:
+            if "timeline" not in shot_obj:
+                return True
+            val = shot_obj.get("timeline")
+            return val is None or (isinstance(val, str) and not val.strip())
+
+        first_shot = shots[0]
+        if isinstance(first_shot, dict) and not _is_omitted_timeline(first_shot):
+            prev_effective_lane = str(first_shot["timeline"]).strip()
+        else:
+            prev_effective_lane = "present"
+        for sh in shots[1:]:
+            if not isinstance(sh, dict):
+                prev_effective_lane = "present"
+                continue
+            if not _is_omitted_timeline(sh):
+                prev_effective_lane = str(sh["timeline"]).strip()
+                continue
+            if prev_effective_lane in registered_fb_ids:
+                fid = prev_effective_lane
+                first_sp = _shot_framing_space_id(sh, "first")
+                if (
+                    first_sp
+                    and first_sp in fb_spaces[fid]
+                    and first_sp != before_space.get(fid)
+                    and first_sp not in explicit_present_spaces
+                ):
+                    sh["timeline"] = fid
+                    fb_spaces[fid].add(first_sp)
+                    last_sp = _shot_framing_space_id(sh, "last")
+                    if last_sp:
+                        fb_spaces[fid].add(last_sp)
+                    prev_effective_lane = fid
+                    continue
+            prev_effective_lane = "present"
 
     return adjusted
 
@@ -2194,7 +2318,11 @@ def run_v2_chapter_pipeline(
         return result
     except BaseException as exc:
         if evidence["attempts"] or evidence["repairs"] or evidence["calls"]:
-            exc.evidence_path = persist_failure(exception=type(exc).__name__, error=str(exc)[:1200])
+            extra_failure: dict = {"exception": type(exc).__name__, "error": str(exc)[:1200]}
+            exc_preaudit = getattr(exc, "preaudit_findings", None)
+            if exc_preaudit:
+                extra_failure["preaudit_findings"] = deepcopy(exc_preaudit)
+            exc.evidence_path = persist_failure(**extra_failure)
         if getattr(exc, "call_counters", None) is None:
             setattr(exc, "call_counters", budget.snapshot())
         if getattr(exc, "call_budget_detail", None) is None:
@@ -2607,7 +2735,9 @@ def _run_v2_chapter_pipeline_inner(
         acc_resolved: list = []
         acc_patch_history: list = []
         for resume_round in range(max(0, int(max_compile_resume_rounds)) + 1):
+            trial_repair = None
             try:
+                _preflight_flashback_structure(current_ir)
                 _compile_cb = compile_patch_cb
                 if _compile_cb is not None:
                     def _logged_compile_patch(packet, _cb=_compile_cb, _recs=trial_records):
@@ -2692,7 +2822,7 @@ def _run_v2_chapter_pipeline_inner(
             except (SpatialIrError, ValueError) as exc:
                 last_error = exc
                 evidence["attempts"][-1]["failure"] = exc.as_dict() if isinstance(exc, SpatialIrError) else str(exc)
-                progress = getattr(trial_repair, "last_compile_progress", {}) if "trial_repair" in locals() else {}
+                progress = getattr(trial_repair, "last_compile_progress", {}) if trial_repair is not None else {}
                 if progress.get("last_progressed_ir") is not None:
                     acc_resolved = list(progress.get("resolved_issues") or [])
                     acc_patch_history = list(progress.get("patch_history") or [])

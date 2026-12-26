@@ -436,3 +436,218 @@ def test_unparseable_author_response_retains_exact_request_and_raw_body(monkeypa
     assert evidence["calls"][0]["raw_response"] == malformed
     assert evidence["run_id"] and evidence["plan_sha256"] == plan_digest(plan)
     assert not (tmp_path / DIRECTOR_IR_FILENAME).exists()
+
+
+def _make_flashback_shot(shot_id: int, space_id: str, timeline: str | None = None, *, include_key: bool = True) -> dict:
+    shot = {
+        "shot_id": shot_id,
+        "duration_ms": 4000,
+        "frames": {
+            "first": {"framing": {"space_id": space_id, "region_id": "main"}, "events": []},
+            "last": {"framing": {"space_id": space_id, "region_id": "main"}, "events": []},
+        },
+    }
+    if include_key:
+        shot["timeline"] = timeline
+    return shot
+
+
+def test_normalize_continues_omitted_flashback_timeline_only_when_unambiguous():
+    from step01_v2.production import _normalize_authored_ir_defaults
+
+    base_ir = {
+        "spaces": [
+            {"id": "hall", "kind": "area", "regions": [{"id": "main"}]},
+            {"id": "gate_fb", "kind": "area", "regions": [{"id": "main"}]},
+            {"id": "shared_room", "kind": "area", "regions": [{"id": "main"}]},
+        ],
+        "actors": [{"id": "a1", "name": "甲"}],
+        "props": [],
+        "initial": {"actors": {"a1": {"space_id": "hall", "region_id": "main"}}, "props": {}},
+        "flashbacks": [
+            {
+                "id": "fb_past",
+                "initial": {"actors": {"a1": {"space_id": "gate_fb", "region_id": "main"}}, "props": {}},
+            }
+        ],
+        "shots": [
+            _make_flashback_shot(1, "hall", "present"),
+            _make_flashback_shot(2, "gate_fb", "fb_past"),
+            _make_flashback_shot(3, "gate_fb", include_key=False),  # omitted -> continue
+            _make_flashback_shot(4, "gate_fb", ""),                 # empty -> continue
+            _make_flashback_shot(5, "hall", include_key=False),     # before_space -> do NOT continue
+        ],
+    }
+    norm = _normalize_authored_ir_defaults(base_ir)
+    assert norm["shots"][0]["timeline"] == "present"
+    assert norm["shots"][1]["timeline"] == "fb_past"
+    assert norm["shots"][2]["timeline"] == "fb_past"
+    assert norm["shots"][3]["timeline"] == "fb_past"
+    assert "timeline" not in norm["shots"][4]
+
+    # Space also framed in an explicit "present" shot must NOT trigger continuation
+    shared_ir = deepcopy(base_ir)
+    shared_ir["shots"] = [
+        _make_flashback_shot(1, "hall", "present"),
+        _make_flashback_shot(2, "shared_room", "fb_past"),
+        _make_flashback_shot(3, "shared_room", include_key=False),
+        _make_flashback_shot(4, "shared_room", "present"),
+    ]
+    norm_shared = _normalize_authored_ir_defaults(shared_ir)
+    assert "timeline" not in norm_shared["shots"][2]
+
+    # Explicit "present" after flashback must NEVER be overwritten
+    explicit_ir = deepcopy(base_ir)
+    explicit_ir["shots"] = [
+        _make_flashback_shot(1, "hall", "present"),
+        _make_flashback_shot(2, "gate_fb", "fb_past"),
+        _make_flashback_shot(3, "gate_fb", "present"),
+    ]
+    norm_explicit = _normalize_authored_ir_defaults(explicit_ir)
+    assert norm_explicit["shots"][2]["timeline"] == "present"
+
+
+def test_unused_flashback_lane_blocked_preflight_zero_compile_repair(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "step01_script_gen.orchestrator.outline_structure.plan_acceptance_problems",
+        lambda *a, **kw: [],
+    )
+    ir_base, plan = _director2()
+    identity = {"book_name": "测试卷", "book_index": 1, "chapter_index": 5}
+    ir_base["identity"] = deepcopy(identity)
+    ir_base["flashbacks"] = [
+        {
+            "id": "fb_unused",
+            "initial": {"actors": {}, "props": {}},
+        }
+    ]
+    # Also introduce a separate compile-time scale error that WOULD trigger compile_patch_fn
+    # if UNUSED_TIMELINE were NOT caught before compile_with_local_repair().
+    ir_base["scene_objects"] = [
+        {"id": "bed0", "name": "木床", "category": "furniture", "subtype": "卧榻", "length_m": 0.9, "width_m": 0.4}
+    ]
+
+    compile_calls = []
+
+    def counting_compile_patch(pkt):
+        compile_calls.append(pkt)
+        return {"abstain": True}
+
+    with pytest.raises(SpatialIrError) as err:
+        run_v2_chapter_pipeline(
+            identity=identity,
+            novel_text="值班员甲问：“封条还在吗？”",
+            chapter_dir=tmp_path / "unused_fb",
+            plan=plan,
+            author_fn=lambda **kw: deepcopy(ir_base),
+            compile_patch_fn=counting_compile_patch,
+            audit_patch_fn=lambda pkt: {"abstain": True},
+            author_retries=0,
+            verify_next_handoff=False,
+        )
+    assert err.value.code == "UNUSED_TIMELINE"
+    assert compile_calls == []
+
+
+def test_explicit_present_after_flashback_blocked_preflight_zero_compile_repair(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "step01_script_gen.orchestrator.outline_structure.plan_acceptance_problems",
+        lambda *a, **kw: [],
+    )
+    ir_base, plan = _director2()
+    identity = {"book_name": "测试卷", "book_index": 1, "chapter_index": 5}
+    ir_base["identity"] = deepcopy(identity)
+    first_space = ir_base["spaces"][0]["id"]
+    first_region = ir_base["spaces"][0]["regions"][0]["id"]
+    actor_id = ir_base["actors"][0]["id"]
+
+    ir_base["spaces"].append({"id": "fb_only_space", "kind": "area", "regions": [{"id": "main"}]})
+    ir_base["scene_objects"] = [
+        {"id": "bed0", "name": "木床", "category": "furniture", "subtype": "卧榻", "length_m": 0.9, "width_m": 0.4}
+    ]
+    ir_base["flashbacks"] = [
+        {
+            "id": "fb_lane",
+            "initial": {
+                "actors": {actor_id: {"space_id": "fb_only_space", "region_id": "main"}},
+                "props": {},
+            },
+        }
+    ]
+    base_shot = deepcopy(ir_base["shots"][0])
+    fb_shot = deepcopy(base_shot)
+    fb_shot["shot_id"] = 2
+    fb_shot["timeline"] = "fb_lane"
+    fb_shot["speech"] = []
+    fb_shot["frames"]["first"]["framing"]["space_id"] = "fb_only_space"
+    fb_shot["frames"]["first"]["framing"]["region_id"] = "main"
+    fb_shot["frames"]["first"]["events"] = []
+    fb_shot["frames"]["last"]["framing"]["space_id"] = "fb_only_space"
+    fb_shot["frames"]["last"]["framing"]["region_id"] = "main"
+    fb_shot["frames"]["last"]["events"] = []
+
+    after_shot = deepcopy(fb_shot)
+    after_shot["shot_id"] = 3
+    after_shot["timeline"] = "present"  # Explicit present while still in fb_only_space!
+
+    ir_base["shots"][0]["frames"]["last"]["framing"]["space_id"] = first_space
+    ir_base["shots"][0]["frames"]["last"]["framing"]["region_id"] = first_region
+    ir_base["shots"].extend([fb_shot, after_shot])
+
+    compile_calls = []
+
+    def counting_compile_patch(pkt):
+        compile_calls.append(pkt)
+        return {"abstain": True}
+
+    with pytest.raises(SpatialIrError) as err:
+        run_v2_chapter_pipeline(
+            identity=identity,
+            novel_text="值班员甲问：“封条还在吗？”",
+            chapter_dir=tmp_path / "explicit_present_fb",
+            plan=plan,
+            author_fn=lambda **kw: deepcopy(ir_base),
+            compile_patch_fn=counting_compile_patch,
+            audit_patch_fn=lambda pkt: {"abstain": True},
+            author_retries=0,
+            verify_next_handoff=False,
+        )
+    assert err.value.code == "FLASHBACK_PREMATURE_RETURN"
+    assert compile_calls == []
+
+
+def test_persist_failure_records_preaudit_findings(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    monkeypatch.setattr(
+        "step01_script_gen.orchestrator.outline_structure.plan_acceptance_problems",
+        lambda *a, **kw: [],
+    )
+    ir_base, plan = _director2()
+    identity = {"book_name": "测试卷", "book_index": 1, "chapter_index": 5}
+    ir_base["identity"] = deepcopy(identity)
+
+    fake_findings = [
+        {"code": "FLASHBACK_REQUIRED_ACTOR_ABSENT", "severity": "hard", "path": "flashbacks", "detail": "missing actor"},
+        {"code": "other_advisory", "severity": "advisory", "path": "shots[0]", "detail": "note"},
+    ]
+    monkeypatch.setattr(
+        "step01_v2.production.check_compiled_preaudit_readiness",
+        lambda *a, **kw: fake_findings,
+    )
+
+    with pytest.raises(SpatialIrError) as err:
+        run_v2_chapter_pipeline(
+            identity=identity,
+            novel_text="值班员甲问：“封条还在吗？”",
+            chapter_dir=tmp_path / "preaudit_fb_fail",
+            plan=plan,
+            author_fn=lambda **kw: deepcopy(ir_base),
+            compile_patch_fn=lambda pkt: {"abstain": True},
+            audit_patch_fn=lambda pkt: {"abstain": True},
+            author_retries=0,
+            verify_next_handoff=False,
+        )
+    assert err.value.code == "FLASHBACK_REQUIRED_ACTOR_ABSENT"
+    evidence = json.loads(Path(err.value.evidence_path).read_text(encoding="utf-8"))
+    assert evidence["preaudit_findings"] == fake_findings
