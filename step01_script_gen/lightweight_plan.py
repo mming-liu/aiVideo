@@ -491,7 +491,21 @@ def answer_problems(
             _evid_txt = _evid_txt_pre
             _clean_evid = "".join(ch for ch in _evid_txt if ch.isalnum())
             _clean_voice = "".join(ch for ch in _combined_voice if ch.isalnum())
-            _evidence_in_voice = len(_clean_evid) >= 2 and _clean_evid == _clean_voice
+            _bound_kinds = {
+                _beats_per_event[_pe - 1][_pb - 1]
+                for _pe, _pb in _pair_list
+                if _beats_per_event[_pe - 1][_pb - 1] != "none"
+            }
+            from step01_script_gen.plan_feasibility_parts.evidence_diag import (
+                is_complete_short_dialogue_quote,
+            )
+            _evidence_in_voice = (
+                (len(_clean_evid) >= 2 and _clean_evid == _clean_voice)
+                or (
+                    "dialogue" in _bound_kinds
+                    and is_complete_short_dialogue_quote(_combined_voice, _evid_txt)
+                )
+            )
             if _combined_voice and not (
                     _evidence_in_voice
                     or shares_terms(_claim_txt, _combined_voice, 2)
@@ -812,7 +826,9 @@ def _has_outer_wrapper_quotes(s: str) -> bool:
 
 
 def _extract_evidence_quotes(evid: str) -> list[str]:
-    """从 evidence 中提取成对引号内的独立引文（含剥除外层引号后的句首引文）."""
+    """从 evidence 中提取成对引号内的独立引文（统一复用 evidence_diag.parse_evidence_quotes）."""
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import parse_evidence_quotes
+
     s = str(evid or "").strip()
     stripped_outer = False
     if _has_outer_wrapper_quotes(s):
@@ -825,10 +841,9 @@ def _extract_evidence_quotes(evid: str) -> list[str]:
             lead = lead_m.group(1).strip()
             if len(lead) >= 4 and not re.search(r"(?:道|说|问|答|叫|喊|喝|笑|叹|嘱|咐)[:：]$", lead):
                 quotes.append(lead)
-    for m in re.finditer(r"“([^”]+)”|\"([^\"]+)\"", s):
-        q = (m.group(1) if m.group(1) is not None else m.group(2) or "").strip()
-        if len(q) >= 2 and q not in quotes:
-            quotes.append(q)
+    for sp in parse_evidence_quotes(s, min_norm_len=2):
+        if sp["closed"] and sp["text"] not in quotes:
+            quotes.append(sp["text"])
     return quotes
 
 

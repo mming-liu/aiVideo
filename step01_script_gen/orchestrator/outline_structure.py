@@ -300,6 +300,7 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
     from step01_script_gen.plan_feasibility_parts.evidence_diag import (
         evaluate_claim_voice_coverage,
         evaluate_quote_truncation,
+        parse_evidence_quotes,
     )
 
     dialogue = plan_dialogue_lines(plan)
@@ -339,7 +340,16 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
         if not carriers:
             continue
         claim, evidence = split_claim_evidence(fact)
-        quotes = [str(q).strip() for q in evidence_quotes(evidence) if str(q).strip()]
+        has_dialogue_carrier = any(k == "dialogue" for k, _i, _t, _n in carriers)
+        closed_spans = [sp for sp in parse_evidence_quotes(evidence, min_norm_len=2) if sp["closed"]]
+        if has_dialogue_carrier and closed_spans:
+            quotes = [sp["text"] for sp in closed_spans if sp["text"]]
+        else:
+            quotes = [str(q).strip() for q in evidence_quotes(evidence) if str(q).strip()]
+            if not has_dialogue_carrier and closed_spans and evidence.strip():
+                # 旁白载体不享受对白引号边界豁免：若证据引号外仍有叙述动作，须按整段证据核验。
+                if norm_carrier_text(evidence) != "".join(sp["norm"] for sp in closed_spans):
+                    quotes = [evidence.strip()]
         if not quotes and evidence.strip():
             quotes = [evidence.strip()]
         had_fact_hit = False

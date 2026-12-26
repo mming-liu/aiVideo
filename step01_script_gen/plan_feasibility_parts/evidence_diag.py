@@ -416,17 +416,129 @@ _EVIDENCE_QUOTE = re.compile(
 #: 判「原文依据逐字核不过」⇒ 整轮重选被丢弃，额度耗尽。这里**只放宽"有没有引号"**；
 #: 取出的文本仍要过调用方 `_hit` 的 ≥8 字连续逐字闸，"证据是否逐字"不放宽。
 _UNTAGGED_EVIDENCE = re.compile(r"(?:原文依据|原文证据)[：:]\s*([^｜|\n]{4,})")
+_QUOTE_PAIRS = {
+    "“": "”",
+    "‘": "’",
+    "「": "」",
+    "『": "』",
+    '"': '"',
+}
+_QUOTE_CLOSERS = frozenset(_QUOTE_PAIRS.values())
+
+
+def _peel_outer_wrapper_quote(text: str) -> tuple[str, bool]:
+    """Peel a single outer wrapper quote pair only if it encloses the whole string."""
+    s = str(text or "").strip()
+    if len(s) < 2:
+        return s, False
+    opener = s[0]
+    closer = _QUOTE_PAIRS.get(opener)
+    if not closer or s[-1] != closer:
+        return s, False
+    if opener == closer:
+        inner = s[1:-1]
+        if opener not in inner and any(ch in _QUOTE_PAIRS for ch in inner):
+            return inner.strip(), True
+        return s, False
+    depth = 0
+    for idx, ch in enumerate(s):
+        if ch == opener:
+            depth += 1
+        elif ch == closer:
+            depth -= 1
+            if depth == 0:
+                if idx == len(s) - 1:
+                    inner = s[1:-1].strip()
+                    if any(qch in _QUOTE_PAIRS for qch in inner):
+                        return inner, True
+                return s, False
+    return s, False
+
+
+def parse_evidence_quotes(text, *, min_norm_len: int = 2) -> list[dict]:
+    """R10.10-W3 P1: single authoritative quote-span parser (pure char scan, zero regex).
+
+    Returns list of dicts: ``{"text", "norm", "closed", "start", "end"}``.
+    - Properly pairs ``“”`` / ``‘’`` / ``「」`` / ``『』`` / ``""``.
+    - Supports short complete utterances (``min_norm_len=2``, e.g. ``“住嘴！”``).
+    - Marks unclosed opening quotes with ``closed=False`` so callers never grant
+      dialogue boundary exemptions to malformed/unclosed quotes.
+    """
+    src, _peeled = _peel_outer_wrapper_quote(str(text or ""))
+    spans: list[dict] = []
+    i = 0
+    n = len(src)
+    while i < n:
+        ch = src[i]
+        closer = _QUOTE_PAIRS.get(ch)
+        if not closer:
+            i += 1
+            continue
+        start = i
+        j = i + 1
+        depth = 1
+        found_end = -1
+        while j < n:
+            cur = src[j]
+            if cur == closer:
+                depth -= 1
+                if depth == 0:
+                    found_end = j
+                    break
+            elif opener_match := (closer != ch and cur == ch):
+                if opener_match:
+                    depth += 1
+            j += 1
+        if found_end >= 0:
+            inner = src[start + 1:found_end].strip()
+            norm = norm_carrier_text(inner)
+            if len(norm) >= min_norm_len:
+                spans.append({
+                    "text": inner,
+                    "norm": norm,
+                    "closed": True,
+                    "start": start,
+                    "end": found_end + 1,
+                })
+            i = found_end + 1
+        else:
+            tail_end = n
+            for sep in ("｜", "|", "\n"):
+                pos = src.find(sep, start + 1)
+                if pos >= 0 and pos < tail_end:
+                    tail_end = pos
+            inner = src[start + 1:tail_end].strip()
+            norm = norm_carrier_text(inner)
+            if len(norm) >= min_norm_len:
+                spans.append({
+                    "text": inner,
+                    "norm": norm,
+                    "closed": False,
+                    "start": start,
+                    "end": tail_end,
+                })
+            i = tail_end + 1
+    return spans
+
+
+def is_complete_short_dialogue_quote(voice_text: str, evidence: str) -> bool:
+    """True iff `voice_text` exactly matches a properly closed quote span in `evidence`."""
+    v_norm = norm_carrier_text(voice_text)
+    if len(v_norm) < 2 or not str(evidence or "").strip():
+        return False
+    return any(
+        sp["closed"] and sp["norm"] == v_norm
+        for sp in parse_evidence_quotes(evidence, min_norm_len=2)
+    )
+
+
 def evidence_quotes(text) -> list:
     """取出「原文依据/原文证据/end_hook」里的引文正文（成对引号或未闭合开引号）.
 
     没有任何引号时回退到**标签后的整段**（截到 `｜` / 行尾）。
     """
     _src = str(text or "")
-    out: list = []
-    for _m in _EVIDENCE_QUOTE.finditer(_src):
-        _q = _m.group(1) or _m.group(2) or ""      # 第1组=成对引号；第2组=未闭合
-        if _q:
-            out.append(_q)
+    out = [sp["text"] for sp in parse_evidence_quotes(_src, min_norm_len=2) if sp["text"]]
     if out:
         return out
     _fb = _UNTAGGED_EVIDENCE.search(_src)
