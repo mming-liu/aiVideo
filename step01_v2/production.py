@@ -301,6 +301,76 @@ def validate_plan_executability(plan_bundle: dict) -> list[dict]:
     return problems
 
 
+def admit_production_plan(
+    frozen_plan: dict,
+    novel_text: str,
+    *,
+    expected_plan_sha256: str | None = None,
+    expected_novel_sha256: str | None = None,
+    expected_scope: dict | None = None,
+) -> dict:
+    """Unified production plan admission gate (R11 WP0).
+
+    Validates digest binding, optional scope consistency, deterministic plan
+    acceptance (`plan_acceptance_problems`), and pre-Author executability.
+    """
+    if not isinstance(frozen_plan, dict) or not frozen_plan:
+        raise ValueError("Supplied frozen plan must be a non-empty dict")
+    actual_novel_sha = _novel_sha256(novel_text)
+    digest = plan_digest(frozen_plan)
+    exp_plan = str(expected_plan_sha256 or "").strip()
+    exp_novel = str(expected_novel_sha256 or "").strip()
+    if exp_plan and digest != exp_plan:
+        raise ValueError(
+            f"Frozen plan digest mismatch: expected_plan_sha256={exp_plan} actual_plan_sha256={digest}"
+        )
+    if exp_novel and actual_novel_sha != exp_novel:
+        raise ValueError(
+            f"Frozen novel digest mismatch: expected_novel_sha256={exp_novel} actual_novel_sha256={actual_novel_sha}"
+        )
+    if isinstance(expected_scope, dict):
+        scope_pairs = (
+            ("book_name", ("book_name",)),
+            ("book_index", ("book_index",)),
+            ("chapter", ("chapter_index", "chapter")),
+        )
+        for scope_key, plan_keys in scope_pairs:
+            if scope_key not in expected_scope or expected_scope[scope_key] is None:
+                continue
+            exp_val = expected_scope[scope_key]
+            for pk in plan_keys:
+                if pk in frozen_plan and frozen_plan[pk] is not None:
+                    actual_val = frozen_plan[pk]
+                    if str(actual_val) != str(exp_val):
+                        raise ValueError(
+                            f"Frozen plan scope mismatch for {scope_key}: "
+                            f"expected={exp_val!r} actual({pk})={actual_val!r}"
+                        )
+
+    from step01_script_gen.orchestrator.outline_structure import plan_acceptance_problems
+
+    acc_problems = plan_acceptance_problems(frozen_plan, novel_text)
+    if acc_problems:
+        raise ValueError(f"Frozen plan failed acceptance gate: {acc_problems}")
+
+    plan_copy = deepcopy(frozen_plan)
+    voice_index = authoring_voice_index(plan_copy)
+    bundle = {
+        "plan": plan_copy,
+        "plan_sha256": digest,
+        "novel_sha256": actual_novel_sha,
+        "voice_index": voice_index,
+        "beats": list(plan_copy.get("shot_beats") or []),
+        "required_facts": list(plan_copy.get("required_facts") or []),
+        "admitted": True,
+    }
+    exec_problems = validate_plan_executability(bundle)
+    if exec_problems:
+        raise ValueError(f"Frozen plan failed executability gate: {exec_problems}")
+    bundle["executability_problems"] = []
+    return bundle
+
+
 def prepare_frozen_plan(
     novel_text: str,
     *,
@@ -308,6 +378,8 @@ def prepare_frozen_plan(
     preset_plan_path: str | Path | None = None,
     expected_plan_sha256: str | None = None,
     expected_novel_sha256: str | None = None,
+    expected_scope: dict | None = None,
+    strict_admission: bool | None = None,
     prior_handoff: dict | None = None,
     model: str | None = None,
     cache_path: str | Path | None = None,
@@ -323,7 +395,9 @@ def prepare_frozen_plan(
         preset_plan_path is not None
         or expected_plan_sha256 is not None
         or expected_novel_sha256 is not None
+        or expected_scope is not None
     )
+    use_strict_admission = bool(strict_admission) if strict_admission is not None else explicit_binding
     if preset_plan_path is not None:
         if not str(expected_plan_sha256 or "").strip() or not str(expected_novel_sha256 or "").strip():
             raise ValueError(
@@ -398,24 +472,16 @@ def prepare_frozen_plan(
             raise ValueError("Supplied frozen plan must be a non-empty dict")
         frozen_plan = deepcopy(plan)
 
-    digest = plan_digest(frozen_plan)
-    if explicit_binding:
-        exp_plan = str(expected_plan_sha256 or "").strip()
-        exp_novel = str(expected_novel_sha256 or "").strip()
-        if exp_plan and digest != exp_plan:
-            raise ValueError(
-                f"Frozen plan digest mismatch: expected_plan_sha256={exp_plan} actual_plan_sha256={digest}"
-            )
-        if exp_novel and actual_novel_sha != exp_novel:
-            raise ValueError(
-                f"Frozen novel digest mismatch: expected_novel_sha256={exp_novel} actual_novel_sha256={actual_novel_sha}"
-            )
-    if preset_plan_path is not None:
-        from step01_script_gen.orchestrator.outline_structure import plan_acceptance_problems
+    if use_strict_admission:
+        return admit_production_plan(
+            frozen_plan,
+            novel_text,
+            expected_plan_sha256=expected_plan_sha256,
+            expected_novel_sha256=expected_novel_sha256,
+            expected_scope=expected_scope,
+        )
 
-        acc_problems = plan_acceptance_problems(frozen_plan, novel_text)
-        if acc_problems:
-            raise ValueError(f"Frozen plan failed acceptance gate: {acc_problems}")
+    digest = plan_digest(frozen_plan)
     voice_index = authoring_voice_index(frozen_plan)
     bundle = {
         "plan": frozen_plan,
@@ -710,6 +776,7 @@ def build_author_user_prompt(
     novel_text: str,
     plan_bundle: dict,
     prior_handoff: dict | None = None,
+    chapter_context: dict | None = None,
 ) -> str:
     """Assemble the deterministic authoring input packet for the director IR author."""
     spoken_speakers = protected_spoken_speakers(plan_bundle.get("voice_index"))
@@ -727,6 +794,8 @@ def build_author_user_prompt(
     }
     if prior_handoff is not None:
         payload["prior_handoff"] = prior_handoff
+    if chapter_context is not None:
+        payload["chapter_context"] = chapter_context
     return (
         "# 冻结输入契约（只读，必须严格绑定）\n"
         f"- 受保护必注册有声说话人（须在 `actors[].name` 逐字原样登记，不按后缀合并）："
@@ -798,6 +867,7 @@ class OpenCodeTextAdapter:
         novel_text: str,
         plan_bundle: dict,
         prior_handoff: dict | None = None,
+        chapter_context: dict | None = None,
         retry_feedback: str = "",
         previous_ir: dict | None = None,
     ) -> dict:
@@ -806,6 +876,7 @@ class OpenCodeTextAdapter:
             novel_text=novel_text,
             plan_bundle=plan_bundle,
             prior_handoff=prior_handoff,
+            chapter_context=chapter_context,
         )
         if retry_feedback:
             user_prompt += "\n\n# 上轮编译/交接校验反馈（必须修正）\n" + retry_feedback
@@ -893,6 +964,7 @@ class OpenCodeTextAdapter:
         novel_text: str,
         plan_bundle: dict,
         prior_handoff: dict | None = None,
+        chapter_context: dict | None = None,
         retry_feedback: str = "",
         previous_skeleton: dict | None = None,
     ) -> dict:
@@ -903,6 +975,7 @@ class OpenCodeTextAdapter:
             novel_text=novel_text,
             plan_bundle=plan_bundle,
             prior_handoff=prior_handoff,
+            chapter_context=chapter_context,
         )
         if retry_feedback:
             user_prompt += "\n\n# 上轮骨架校验反馈（必须修正）\n" + retry_feedback
@@ -926,6 +999,7 @@ class OpenCodeTextAdapter:
         plan_bundle: dict,
         skeleton: dict,
         prior_handoff: dict | None = None,
+        chapter_context: dict | None = None,
         retry_feedback: str = "",
         previous_details: dict | None = None,
     ) -> dict:
@@ -936,6 +1010,7 @@ class OpenCodeTextAdapter:
             novel_text=novel_text,
             plan_bundle=plan_bundle,
             prior_handoff=prior_handoff,
+            chapter_context=chapter_context,
         )
         user_prompt += (
             "\n\n# 已通过校验并锁定的骨架 JSON（唯一权威事实源）\n"
@@ -1440,6 +1515,11 @@ def run_v2_chapter_pipeline(
     prior_dir: str | Path | None = None,
     prior_ir_path: str | Path | None = None,
     prior_plan_path: str | Path | None = None,
+    prior_history: list[dict] | None = None,
+    chapter_context: dict | None = None,
+    character_bank=None,
+    scene_bank=None,
+    prop_bank=None,
     allow_time_jump: bool = False,
     author_fn: Callable[..., dict] | None = None,
     author_skeleton_fn: Callable[..., dict] | None = None,
@@ -1495,6 +1575,11 @@ def run_v2_chapter_pipeline(
             prior_dir=prior_dir,
             prior_ir_path=prior_ir_path,
             prior_plan_path=prior_plan_path,
+            prior_history=prior_history,
+            chapter_context=chapter_context,
+            character_bank=character_bank,
+            scene_bank=scene_bank,
+            prop_bank=prop_bank,
             allow_time_jump=allow_time_jump,
             author_fn=author_fn,
             author_skeleton_fn=author_skeleton_fn,
@@ -1541,6 +1626,11 @@ def _run_v2_chapter_pipeline_inner(
     prior_dir: str | Path | None = None,
     prior_ir_path: str | Path | None = None,
     prior_plan_path: str | Path | None = None,
+    prior_history: list[dict] | None = None,
+    chapter_context: dict | None = None,
+    character_bank=None,
+    scene_bank=None,
+    prop_bank=None,
     allow_time_jump: bool = False,
     author_fn: Callable[..., dict] | None = None,
     author_skeleton_fn: Callable[..., dict] | None = None,
@@ -1568,6 +1658,36 @@ def _run_v2_chapter_pipeline_inner(
         )
         prior_handoff_revision = prior_ctx["prior_handoff_revision"]
 
+    resolved_context = chapter_context
+    if resolved_context is None and (
+        prior_ctx is not None
+        or prior_history is not None
+        or character_bank is not None
+        or scene_bank is not None
+        or prop_bank is not None
+    ):
+        from .handoff import build_chapter_context_snapshot
+
+        resolved_context = build_chapter_context_snapshot(
+            identity=identity,
+            novel_text=novel_text,
+            prior_handoff=prior_ctx["handoff"] if prior_ctx is not None else None,
+            prior_history=prior_history,
+            character_bank=character_bank,
+            scene_bank=scene_bank,
+            prop_bank=prop_bank,
+        )
+    ctx_known_chars = (
+        sorted((resolved_context.get("known_characters") or {}).keys())
+        if isinstance(resolved_context, dict) and resolved_context.get("known_characters")
+        else None
+    )
+    ctx_addr_forms = (
+        deepcopy(resolved_context.get("character_address_forms"))
+        if isinstance(resolved_context, dict) and resolved_context.get("character_address_forms")
+        else None
+    )
+
     plan_bundle = prepare_frozen_plan(
         novel_text,
         plan=plan,
@@ -1575,6 +1695,8 @@ def _run_v2_chapter_pipeline_inner(
         expected_plan_sha256=expected_plan_sha256,
         expected_novel_sha256=expected_novel_sha256,
         prior_handoff=prior_ctx["handoff"] if prior_ctx is not None else None,
+        known_characters=ctx_known_chars,
+        character_address_forms=ctx_addr_forms,
         model=model,
         replan_feedback=replan_feedback,
         budget=budget,
@@ -1699,6 +1821,20 @@ def _run_v2_chapter_pipeline_inner(
         "previous_ir" in _author_params
         or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _author_params.values())
     )
+    _accepts_chapter_context = (
+        "chapter_context" in _author_params
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _author_params.values())
+    )
+    _skel_params = inspect.signature(skeleton_cb).parameters if skeleton_cb is not None else {}
+    _skel_accepts_context = (
+        "chapter_context" in _skel_params
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _skel_params.values())
+    )
+    _det_params = inspect.signature(details_cb).parameters if details_cb is not None else {}
+    _det_accepts_context = (
+        "chapter_context" in _det_params
+        or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _det_params.values())
+    )
     _commit_accepts_budget = (
         "call_budget" in _commit_params
         or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in _commit_params.values())
@@ -1719,14 +1855,17 @@ def _run_v2_chapter_pipeline_inner(
         ceiling_sec = _effective_duration_limits()[0]
         for _s_attempt in range(max_authors):
             budget.consume("author")
-            skel = skeleton_cb(
-                identity=deepcopy(identity),
-                novel_text=novel_text,
-                plan_bundle=plan_bundle,
-                prior_handoff=prior_ctx["handoff"] if prior_ctx is not None else None,
-                retry_feedback=skel_feedback,
-                previous_skeleton=deepcopy(prev_skel) if prev_skel is not None else None,
-            )
+            skel_kwargs: dict = {
+                "identity": deepcopy(identity),
+                "novel_text": novel_text,
+                "plan_bundle": plan_bundle,
+                "prior_handoff": prior_ctx["handoff"] if prior_ctx is not None else None,
+                "retry_feedback": skel_feedback,
+                "previous_skeleton": deepcopy(prev_skel) if prev_skel is not None else None,
+            }
+            if _skel_accepts_context and resolved_context is not None:
+                skel_kwargs["chapter_context"] = deepcopy(resolved_context)
+            skel = skeleton_cb(**skel_kwargs)
             skel_errors = validate_author_skeleton(skel, frozen_plan, max_duration_sec=ceiling_sec)
             if not skel_errors:
                 locked_skeleton = skel
@@ -1754,15 +1893,18 @@ def _run_v2_chapter_pipeline_inner(
     for _attempt in range(max_authors):
         budget.consume("author")
         if use_two_stage and locked_skeleton is not None:
-            det_out = details_cb(
-                identity=deepcopy(identity),
-                novel_text=novel_text,
-                plan_bundle=plan_bundle,
-                skeleton=deepcopy(locked_skeleton),
-                prior_handoff=prior_ctx["handoff"] if prior_ctx is not None else None,
-                retry_feedback=feedback,
-                previous_details=deepcopy(prev_details) if prev_details is not None else None,
-            )
+            det_kwargs: dict = {
+                "identity": deepcopy(identity),
+                "novel_text": novel_text,
+                "plan_bundle": plan_bundle,
+                "skeleton": deepcopy(locked_skeleton),
+                "prior_handoff": prior_ctx["handoff"] if prior_ctx is not None else None,
+                "retry_feedback": feedback,
+                "previous_details": deepcopy(prev_details) if prev_details is not None else None,
+            }
+            if _det_accepts_context and resolved_context is not None:
+                det_kwargs["chapter_context"] = deepcopy(resolved_context)
+            det_out = details_cb(**det_kwargs)
             prev_details = det_out if isinstance(det_out, dict) else None
             try:
                 ir = merge_skeleton_and_details(
@@ -1787,6 +1929,8 @@ def _run_v2_chapter_pipeline_inner(
                 "prior_handoff": prior_ctx["handoff"] if prior_ctx is not None else None,
                 "retry_feedback": feedback,
             }
+            if _accepts_chapter_context and resolved_context is not None:
+                author_kwargs["chapter_context"] = deepcopy(resolved_context)
             if _accepts_previous_ir and prev_ir is not None:
                 author_kwargs["previous_ir"] = deepcopy(prev_ir)
             ir = author_cb(**author_kwargs)
@@ -2087,6 +2231,11 @@ def _run_v2_chapter_pipeline_inner(
             prior_dir=prior_dir,
             prior_ir_path=prior_ir_path,
             prior_plan_path=prior_plan_path,
+            prior_history=prior_history,
+            chapter_context=chapter_context,
+            character_bank=character_bank,
+            scene_bank=scene_bank,
+            prop_bank=prop_bank,
             allow_time_jump=allow_time_jump,
             author_fn=author_fn,
             author_skeleton_fn=author_skeleton_fn,

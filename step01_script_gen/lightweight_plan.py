@@ -1917,7 +1917,8 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                                         budget_max: float | None = None,
                                         known_characters: "list[str] | tuple[str, ...] | None" = None,
                                         character_address_forms: "dict[str, list[dict]] | None" = None,
-                                        replan_feedback: "list[dict] | None" = None) -> dict:
+                                        replan_feedback: "list[dict] | None" = None,
+                                        stop_on_stagnation: bool = False) -> dict:
     """轻量大纲：至多 `MAX_ATTEMPTS` 次请求；返回与 `generate_outline_result` 同形的结果.
 
     失败（调用失败 / 局部修订未通过 / 过截止）不发分镜请求：`executable=False`，
@@ -2002,7 +2003,12 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _base_uncovered = set()
     res["revision"]["scope"] = "none"   # replace / trim：基于当前基线的 edits 定点修正
     res["revision"]["voice_progress"] = []
+    res["revision"]["convergence"] = []
     _last_problems: list = []
+    _prev_round_codes: set[str] = set()
+    _prev_round_count: int | None = None
+    _prev_stagnation_key: tuple | None = None
+    _stagnation_stop = False
     _first_answer = None
     _first_ids = None
     _regen_feedback = ""   # 上一版整稿被拒的原因，只在下一次整稿请求中出现
@@ -2090,6 +2096,14 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         if _dl is not None and time.monotonic() >= _dl:
             return _fail(res, "deadline_exhausted", "构造请求期间已到规划截止时刻", attempts=_attempts)
         res["revision"].setdefault("actions", []).append({"round": _n, "action": _action_kind})
+        _baseline_problem_codes = sorted({str(x.get("code") or "") for x in _last_problems if isinstance(x, dict)})
+        _round_baseline_obj = original if original is not None else None
+        _round_scope_label = (
+            ("carrier_repair:" + str((carrier_scope or {}).get("kind") or "repair"))
+            if carrier_scope is not None
+            else (("voice_repair:" + str((scope or {}).get("scope") or "replace"))
+                  if scope else _action_kind)
+        )
         _r = _svc.generate(_req)
         res["revision"]["calls"] = _n
         _cid = str(getattr(_r, "call_id", "") or "")
@@ -2607,10 +2621,69 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                 if _new_key < _old_key and _cand_meta["fact_count"] >= _best_candidate["fact_count"]:
                     _best_candidate = _cand_meta
             _generation_context["best_summary"] = dict(_best_candidate)
+        _cand_codes = {str(x.get("code") or "") for x in _round_problems if isinstance(x, dict) and (x or {}).get("code")}
+        _prev_codes_set = set(_prev_round_codes)
+        _resolved_codes = sorted(_prev_codes_set - _cand_codes) if _n > 1 else []
+        _introduced_codes = sorted(_cand_codes - _prev_codes_set) if _n > 1 else []
+        _affected_facts = sorted({
+            str(x.get("path") or "") for x in _round_problems
+            if isinstance(x, dict) and str(x.get("path") or "")
+        })
+        _rollback_reason = ""
+        for _xp in _round_problems:
+            if not isinstance(_xp, dict):
+                continue
+            _xc = str(_xp.get("code") or "")
+            if _xc in ("lightweight_voice_edit_regressed", "carrier_repair_budget_regressed", "carrier_repair_regressed"):
+                _rollback_reason = str(_xp.get("reason") or _xc)[:240]
+                break
+        _net_progress = (
+            _kind == "ok"
+            or (_prev_round_count is not None and len(_round_problems) < _prev_round_count)
+        )
+        _is_fixed_baseline_repair = (
+            _action_kind in (ACTION_VOICE_REPAIR, ACTION_CARRIER_REPAIR)
+            and _round_baseline_obj is not None
+        )
+        _cur_digest_src = _round_baseline_obj if _is_fixed_baseline_repair else _data
+        try:
+            _cur_digest = hashlib.sha256(
+                json.dumps(_cur_digest_src, ensure_ascii=False, sort_keys=True).encode("utf-8")
+            ).hexdigest()[:16] if isinstance(_cur_digest_src, dict) else ""
+        except (TypeError, ValueError):
+            _cur_digest = ""
+        _cur_sig = tuple(sorted(str(x.get("code") or "") for x in _round_problems if isinstance(x, dict)))
+        _stagnation_key = (_cur_digest, _cur_sig, _action_kind)
+        if (
+            not _stop_now
+            and _kind != "ok"
+            and not _net_progress
+            and (_is_fixed_baseline_repair or stop_on_stagnation)
+            and _prev_stagnation_key is not None
+            and _stagnation_key == _prev_stagnation_key
+        ):
+            _stagnation_stop = True
+            _final_next = "stop"
+            _stop_now = True
+        _prev_stagnation_key = _stagnation_key
+        _prev_round_codes = _cand_codes
+        _prev_round_count = len(_round_problems)
+        _conv_entry = {
+            "round": _n,
+            "baseline_problem_codes": _baseline_problem_codes,
+            "repair_scope": _round_scope_label,
+            "resolved_codes": _resolved_codes,
+            "introduced_codes": _introduced_codes,
+            "affected_facts": _affected_facts,
+            "rollback_reason": _rollback_reason,
+            "remaining_attempts": max(0, MAX_ATTEMPTS - _n),
+        }
+        res["revision"]["convergence"].append(_conv_entry)
         _attempts.append({"code": _kind, "call_id": _cid,
                           "problems": [str(x.get("code") or "") for x in _round_problems],
                           "action": _action_kind,
                           "next_action": _final_next,
+                          **_conv_entry,
                           **({"schema_issues": _schema_issues} if _schema_issues else {})})
         if _stop_now:
             if _action == ACTION_REGENERATE and _regen_voice_ctx and _regen_voice_ctx.get("blocked"):
@@ -2665,6 +2738,18 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         return _fail(res, "deadline_exhausted",
                      "规划截止时刻已到（已尝试 %d 次）" % len(_attempts),
                      problems=_last_problems, attempts=_attempts)
+    if _stagnation_stop:
+        _round_summary = "、".join(
+            f"R{i}[{','.join(a.get('problems') or []) or 'ok'}→{a.get('next_action', '')}]"
+            for i, a in enumerate(_attempts, 1)
+        )
+        _head_msg = "；".join(str(x.get("reason") or x.get("code")) for x in _last_problems[:3])
+        return _fail(
+            res, "stagnation_no_progress",
+            f"轻量大纲连续 2 轮同基线同问题同策略无净进展，提前止损（已尝试 {len(_attempts)} 次）："
+            f"{_head_msg}（逐轮：{_round_summary}）",
+            problems=_last_problems, attempts=_attempts,
+        )
     if _last_problems or _last_plan is None:
         _round_summary = "、".join(
             f"R{i}[{','.join(a.get('problems') or []) or 'ok'}→{a.get('next_action', '')}]"

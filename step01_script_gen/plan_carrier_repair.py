@@ -1212,13 +1212,21 @@ def voice_coverage_losses(
         snapshot, _voice_texts_by_fact(after_answer))
 
 
+MAX_VOICE_REPAIR_COMBOS = 4096
+
+
 def filter_voice_repair_candidates(
-        answer: dict, voice_ctx: dict, novel_text: str = "") -> bool:
+        answer: dict, voice_ctx: dict, novel_text: str = "", *,
+        max_combos: int = MAX_VOICE_REPAIR_COMBOS) -> bool:
     """过滤覆盖退化候选；存在预算可行且不丢已覆盖词组的联合组合时返回 True."""
     from step01_script_gen import lightweight_voice_repair as vr
 
     if not isinstance(voice_ctx, dict):
         return False
+    limit = max(1, int(max_combos))
+    voice_ctx["combo_search_limit"] = limit
+    voice_ctx["combo_search_evaluated"] = 0
+    voice_ctx["combo_search_capped"] = False
     snapshot = claim_voice_coverage_snapshot(answer, novel_text)
     rows = [row for row in (voice_ctx.get("rows") or []) if isinstance(row, dict)]
     editable = [row for row in rows if row.get("editable")]
@@ -1268,7 +1276,13 @@ def filter_voice_repair_candidates(
         choices.append(opts)
 
     ceiling = voice_ctx.get("ceiling")
+    evaluated = 0
     for combo in product(*choices):
+        if evaluated >= limit:
+            voice_ctx["combo_search_capped"] = True
+            voice_ctx["combo_search_evaluated"] = evaluated
+            return False
+        evaluated += 1
         replacements = {
             str(row.get("id") or ""): text
             for row, text in zip(editable, combo)
@@ -1287,7 +1301,9 @@ def filter_voice_repair_candidates(
         except (ValueError, vr.DeclaredUnfixable):
             continue
         if ceiling is None or vr.total(vr.voices(candidate)) <= float(ceiling) + 0.01:
+            voice_ctx["combo_search_evaluated"] = evaluated
             return True
+    voice_ctx["combo_search_evaluated"] = evaluated
     return False
 
 

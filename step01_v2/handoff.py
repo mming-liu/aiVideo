@@ -421,3 +421,360 @@ def verify_next_initial_from_v1(source, handoff, *, prior_dir, allow_time_jump=F
                 )
 
     return binding["script_revision"]
+
+
+CHAPTER_CONTEXT_SCHEMA = "step01.chapter-context/1"
+
+
+def _extract_handoff_characters(handoff: dict | None) -> dict[str, dict]:
+    """Normalize character entries from either V1-to-V2 or native V2 handoff payloads."""
+    if not isinstance(handoff, dict):
+        return {}
+    out: dict[str, dict] = {}
+    if isinstance(handoff.get("characters"), dict):
+        for raw_name, entry in handoff["characters"].items():
+            name = str(raw_name or "").strip()
+            if not name or not isinstance(entry, dict):
+                continue
+            out[name] = {
+                "alive": bool(entry.get("alive", True)),
+                "present_at_tail": bool(entry.get("present_at_tail", False)),
+                "carried_props": [str(p).strip() for p in (entry.get("carried_props") or []) if str(p).strip()],
+                "persistent_states": [str(s).strip() for s in (entry.get("persistent_states") or []) if str(s).strip()],
+                "identity_status": str(entry.get("identity_status") or "known").strip() or "known",
+                "pose": str(entry.get("pose") or "").strip(),
+            }
+    if isinstance(handoff.get("actors"), dict):
+        for actor_id, entry in handoff["actors"].items():
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or actor_id or "").strip()
+            if not name:
+                continue
+            loc = entry.get("location")
+            alive = bool(entry.get("alive", True))
+            if isinstance(loc, dict) and str(loc.get("state") or "") == "deceased":
+                alive = False
+            row = out.setdefault(name, {
+                "alive": alive,
+                "present_at_tail": isinstance(loc, dict) and str(loc.get("state") or "") != "absent",
+                "carried_props": [],
+                "persistent_states": [],
+                "identity_status": str(entry.get("identity_status") or "known").strip() or "known",
+                "pose": "",
+            })
+            if not alive:
+                row["alive"] = False
+            if str(entry.get("identity_status") or "").strip() == "unknown":
+                row["identity_status"] = "unknown"
+            for st in (entry.get("persistent_states") or []):
+                sv = str(st or "").strip()
+                if sv and sv not in row["persistent_states"]:
+                    row["persistent_states"].append(sv)
+    return out
+
+
+def _extract_handoff_props(handoff: dict | None) -> tuple[dict[str, str], list[str]]:
+    """Return (held_props {prop_id: holder_name}, lost_props) from a handoff payload."""
+    if not isinstance(handoff, dict):
+        return {}, []
+    held: dict[str, str] = {}
+    lost: list[str] = []
+    props = handoff.get("props")
+    if isinstance(props, dict):
+        for raw_pid, pstate in sorted(props.items()):
+            pid = str(raw_pid or "").strip()
+            if not pid or not isinstance(pstate, dict):
+                continue
+            st = str(pstate.get("state") or "").strip()
+            if st == "held":
+                holder = str(pstate.get("holder_name") or pstate.get("actor_id") or "").strip()
+                if holder:
+                    held[pid] = holder
+            elif st in ("not_present", "lost"):
+                if pid not in lost:
+                    lost.append(pid)
+    for raw_lp in (handoff.get("lost_props") or []):
+        lp = str(raw_lp or "").strip()
+        if lp and lp not in lost:
+            lost.append(lp)
+    return held, lost
+
+
+def build_chapter_context_snapshot(
+    *,
+    identity: dict,
+    novel_text: str,
+    prior_handoff: dict | None = None,
+    prior_history: list[dict] | None = None,
+    character_bank=None,
+    scene_bank=None,
+    prop_bank=None,
+) -> dict:
+    """Build a read-only, immutable chapter context snapshot for planning & authoring (R11 WP2).
+
+    Never writes to disk, never mutates provided banks, and never guesses unknown identities.
+    Preserves deceased status across absent intermediate chapters via ``prior_history``.
+    """
+    from copy import deepcopy
+
+    novel_sha = hashlib.sha256(str(novel_text or "").encode("utf-8")).hexdigest()
+    prior_rev = ""
+    if isinstance(prior_handoff, dict):
+        binding = prior_handoff.get("source_binding")
+        if isinstance(binding, dict):
+            prior_rev = str(binding.get("script_revision") or "")
+
+    # 1. Read-only character bank extraction + unique alias map.
+    known_characters: dict[str, dict] = {}
+    alias_to_canonical: dict[str, str] = {}
+    character_address_forms: dict[str, list[dict]] = {}
+    if character_bank is not None:
+        raw_alias_map = (
+            character_bank.get_unique_alias_map()
+            if hasattr(character_bank, "get_unique_alias_map")
+            else {}
+        )
+        for term, canon in (raw_alias_map or {}).items():
+            t = str(term or "").strip()
+            c = str(canon or "").strip()
+            if t and c and t != c:
+                alias_to_canonical[t] = c
+        idents = (
+            character_bank.get_all_identifiers()
+            if hasattr(character_bank, "get_all_identifiers")
+            else []
+        )
+        for raw_id in idents:
+            canon = str(raw_id or "").strip()
+            if not canon:
+                continue
+            entry = character_bank.get_character(canon) if hasattr(character_bank, "get_character") else {}
+            if not isinstance(entry, dict):
+                entry = {}
+            forms = [deepcopy(f) for f in (entry.get("address_forms") or []) if isinstance(f, dict)]
+            unique_aliases = sorted(
+                t for t, c in alias_to_canonical.items() if c == canon
+            )
+            if forms:
+                character_address_forms[canon] = forms
+            known_characters[canon] = {
+                "canonical_name": canon,
+                "asset_id": str(entry.get("asset_id") or ""),
+                "static_features": str(entry.get("static_features") or ""),
+                "dynamic_features": str(entry.get("dynamic_features") or ""),
+                "aliases": unique_aliases,
+                "identity_status": "known",
+            }
+
+    def _canon_name(raw: str) -> str:
+        name = str(raw or "").strip()
+        if not name:
+            return ""
+        return alias_to_canonical.get(name, name)
+
+    # 2. Read-only scene & prop bank summaries.
+    known_scenes: list[dict] = []
+    if scene_bank is not None and hasattr(scene_bank, "get_all_identifiers"):
+        for sid in sorted(scene_bank.get_all_identifiers()):
+            raw_s = scene_bank.get_scene(sid) if hasattr(scene_bank, "get_scene") else None
+            if not isinstance(raw_s, dict):
+                continue
+            known_scenes.append({
+                "identifier": str(sid),
+                "asset_id": str(raw_s.get("asset_id") or ""),
+                "description": str(raw_s.get("description") or raw_s.get("static_features") or ""),
+            })
+
+    known_props: list[dict] = []
+    if prop_bank is not None and hasattr(prop_bank, "get_all_identifiers"):
+        for pid in sorted(prop_bank.get_all_identifiers()):
+            raw_p = prop_bank.get_prop(pid) if hasattr(prop_bank, "get_prop") else None
+            if not isinstance(raw_p, dict):
+                continue
+            known_props.append({
+                "identifier": str(pid),
+                "asset_id": str(raw_p.get("asset_id") or ""),
+                "description": str(raw_p.get("description") or raw_p.get("static_features") or ""),
+            })
+
+    # 3. Cross-chapter lifecycle aggregation (prior_history oldest -> newest, then prior_handoff).
+    history_chain: list[dict] = []
+    for item in (prior_history or []):
+        if isinstance(item, dict):
+            history_chain.append(item)
+    if isinstance(prior_handoff, dict):
+        history_chain.append(prior_handoff)
+
+    deceased_set: set[str] = set()
+    living_set: set[str] = set()
+    unknown_identities: list[str] = []
+    persistent_states: dict[str, list[str]] = {}
+    held_props: dict[str, str] = {}
+    lost_props_set: set[str] = set()
+    vehicle_locations: dict[str, dict] = {}
+
+    for h in history_chain:
+        chars = _extract_handoff_characters(h)
+        for raw_name, info in chars.items():
+            canon = _canon_name(raw_name)
+            if not canon:
+                continue
+            # Ensure character exists in known_characters without duplicating by alias.
+            if canon not in known_characters:
+                known_characters[canon] = {
+                    "canonical_name": canon,
+                    "asset_id": "",
+                    "static_features": "",
+                    "dynamic_features": "",
+                    "aliases": sorted(t for t, c in alias_to_canonical.items() if c == canon),
+                    "identity_status": info.get("identity_status", "known"),
+                }
+            if info.get("identity_status") == "unknown":
+                known_characters[canon]["identity_status"] = "unknown"
+                if canon not in unknown_identities:
+                    unknown_identities.append(canon)
+            if not info.get("alive", True):
+                deceased_set.add(canon)
+                living_set.discard(canon)
+            elif canon not in deceased_set:
+                living_set.add(canon)
+            for st in (info.get("persistent_states") or []):
+                sv = str(st or "").strip()
+                if sv:
+                    bucket = persistent_states.setdefault(canon, [])
+                    if sv not in bucket:
+                        bucket.append(sv)
+            for cp in (info.get("carried_props") or []):
+                held_props[cp] = canon
+                lost_props_set.discard(cp)
+
+        h_held, h_lost = _extract_handoff_props(h)
+        for pid, holder in h_held.items():
+            held_props[pid] = _canon_name(holder)
+            lost_props_set.discard(pid)
+        for pid in h_lost:
+            held_props.pop(pid, None)
+            lost_props_set.add(pid)
+
+        vlocs = h.get("vehicle_locations")
+        if isinstance(vlocs, dict):
+            for vid, place in vlocs.items():
+                if isinstance(place, dict):
+                    vehicle_locations[str(vid)] = deepcopy(place)
+
+        for raw_u in (h.get("unknown_identities") or []):
+            u_name = str(raw_u or "").strip()
+            if u_name and u_name not in unknown_identities:
+                unknown_identities.append(u_name)
+
+    snapshot = {
+        "schema": CHAPTER_CONTEXT_SCHEMA,
+        "identity": deepcopy(identity),
+        "novel_sha256": novel_sha,
+        "prior_handoff_revision": prior_rev,
+        "known_characters": known_characters,
+        "alias_to_canonical": alias_to_canonical,
+        "character_address_forms": character_address_forms,
+        "known_scenes": known_scenes,
+        "known_props": known_props,
+        "lifecycle": {
+            "living_characters": sorted(living_set),
+            "deceased_characters": sorted(deceased_set),
+            "persistent_states": {k: list(v) for k, v in sorted(persistent_states.items())},
+            "held_props": dict(sorted(held_props.items())),
+            "lost_props": sorted(lost_props_set),
+            "vehicle_locations": vehicle_locations,
+            "unknown_identities": sorted(unknown_identities),
+            "timeline_policy": {
+                "present_living": "active_physical_presence",
+                "flashback": "historical_appearance_allowed",
+                "corpse": "non_living_physical_object_only",
+                "mentioned": "verbal_reference_only",
+                "unknown": "keep_unconfirmed_do_not_guess",
+            },
+        },
+    }
+    return deepcopy(snapshot)
+
+
+def validate_context_lifecycle_consistency(compiled_ir_or_actors, chapter_context: dict | None) -> list[dict]:
+    """Validate that present-timeline entries do not resurrect deceased characters (R11 WP2).
+
+    Explicitly permits ``timeline == 'flashback'``, corpses (``state == 'corpse'``),
+    and verbal mentions (``mentioned_only`` / ``presence == 'mentioned'``).
+    """
+    if not isinstance(chapter_context, dict):
+        return []
+    lifecycle = chapter_context.get("lifecycle")
+    if not isinstance(lifecycle, dict):
+        return []
+    deceased = {str(x).strip() for x in (lifecycle.get("deceased_characters") or []) if str(x).strip()}
+    if not deceased:
+        return []
+    alias_map = chapter_context.get("alias_to_canonical") if isinstance(chapter_context.get("alias_to_canonical"), dict) else {}
+
+    def _canon(name: str) -> str:
+        raw = str(name or "").strip()
+        return str(alias_map.get(raw, raw)).strip()
+
+    issues: list[dict] = []
+    if isinstance(compiled_ir_or_actors, dict) and isinstance(compiled_ir_or_actors.get("shots"), list):
+        actor_names: dict[str, str] = {}
+        for act in (compiled_ir_or_actors.get("actors") or []):
+            if isinstance(act, dict) and act.get("id"):
+                actor_names[str(act["id"])] = str(act.get("name") or act["id"])
+        for s_idx, shot in enumerate(compiled_ir_or_actors.get("shots") or [], 1):
+            if not isinstance(shot, dict):
+                continue
+            timeline = str(shot.get("timeline") or "present").strip().lower()
+            if timeline in ("flashback", "memory", "historical"):
+                continue
+            for entry in (shot.get("actors") or shot.get("frame_actors") or []):
+                if not isinstance(entry, dict):
+                    continue
+                raw_name = str(entry.get("name") or actor_names.get(str(entry.get("id") or ""), "")).strip()
+                canon = _canon(raw_name)
+                if canon not in deceased:
+                    continue
+                state = str(entry.get("state") or entry.get("presence") or "alive").strip().lower()
+                if state in ("corpse", "dead", "body", "mentioned", "mentioned_only", "absent", "off_screen"):
+                    continue
+                if entry.get("mentioned_only") is True:
+                    continue
+                issues.append({
+                    "code": "LIFECYCLE_DECEASED_RESURRECTED",
+                    "shot_index": int(shot.get("index") or s_idx),
+                    "character": canon,
+                    "raw_name": raw_name,
+                    "timeline": timeline,
+                    "detail": (
+                        f"Deceased character '{canon}' appears active in present timeline "
+                        f"at shot {shot.get('index') or s_idx}"
+                    ),
+                })
+    elif isinstance(compiled_ir_or_actors, list):
+        for entry in compiled_ir_or_actors:
+            if not isinstance(entry, dict):
+                continue
+            timeline = str(entry.get("timeline") or "present").strip().lower()
+            if timeline in ("flashback", "memory", "historical"):
+                continue
+            raw_name = str(entry.get("name") or entry.get("character") or "").strip()
+            canon = _canon(raw_name)
+            if canon not in deceased:
+                continue
+            state = str(entry.get("state") or entry.get("presence") or "alive").strip().lower()
+            if state in ("corpse", "dead", "body", "mentioned", "mentioned_only", "absent", "off_screen"):
+                continue
+            if entry.get("mentioned_only") is True:
+                continue
+            issues.append({
+                "code": "LIFECYCLE_DECEASED_RESURRECTED",
+                "shot_index": entry.get("shot_index"),
+                "character": canon,
+                "raw_name": raw_name,
+                "timeline": timeline,
+                "detail": f"Deceased character '{canon}' appears active in present timeline",
+            })
+    return issues

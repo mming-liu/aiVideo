@@ -66,6 +66,10 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--input-manifest", required=True)
     ap.add_argument("--output-base", required=True)
+    ap.add_argument("--engine", choices=("v1", "v2"), default="v1")
+    ap.add_argument("--mode", choices=("frozen_plan", "frozen_replay", "e2e"), default="frozen_plan")
+    ap.add_argument("--two-stage", action="store_true")
+    ap.add_argument("--director-ir", default="")
     ap.add_argument("--max-sends", type=int, default=12)
     ap.add_argument("--audit-rounds", type=int, default=2)
     ap.add_argument("--dry-run", action="store_true")
@@ -86,6 +90,12 @@ def main() -> int:
     if _sha(novel_path) != manifest["novel"]["sha256"]:
         raise SystemExit("原文原始摘要不符")
     plan = json.loads(cand_path.read_text(encoding="utf-8"))
+    if isinstance(plan.get("plan"), dict) and "shot_beats" not in plan:
+        plan_obj = plan["plan"]
+    elif isinstance(plan.get("outline"), dict) and "shot_beats" not in plan:
+        plan_obj = plan["outline"]
+    else:
+        plan_obj = plan
     novel = novel_path.read_bytes().decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     ndig = hashlib.sha256(novel.encode("utf-8")).hexdigest()
     if ndig != manifest["novel"]["digest"]:
@@ -93,6 +103,16 @@ def main() -> int:
 
     scope = manifest["scope"]
     budget = manifest["budget"]
+    strategy = manifest.get("strategy") if isinstance(manifest.get("strategy"), dict) else {}
+
+    def _strat_flag(key: str, default: str) -> str:
+        if key not in strategy:
+            return default
+        val = strategy[key]
+        if isinstance(val, bool):
+            return "1" if val else "0"
+        return str(val)
+
     os.environ.update({
         "OUTPUT_BASE": str(out),
         "STEP01_LOG_PATH": str(out / "logs" / "step01.log"),
@@ -109,16 +129,16 @@ def main() -> int:
         # 钩子分类预算（P05 实测 3 次钩子会挤占审计/修复；固定计划运行默认 1）
         "HOOK_MAX_SENDS": str(manifest.get("hook_max_sends", 1)),
         "HOOK_MAX_ATTEMPTS": str(manifest.get("hook_max_attempts", 4)),
-        "SCRIPT_CANDIDATE_TOPK": "1",
-        "SCRIPT_PARSE_RETRIES": "1",
-        "GAP_ANALYSIS_ENABLED": "0",
-        "CHARACTER_EXTRACTION_ENABLED": "0",
-        "SCENE_OBJECT_EXTRACTION_ENABLED": "0",
-        "SCENE_ASSET_EXTRACTION_ENABLED": "0",
-        "PROP_ASSET_EXTRACTION_ENABLED": "0",
-        "ASSET_GEN_ENABLED": "0",
-        "HOOK_ENABLED": "1",
-        "OUTLINE_ENABLED": "1",
+        "SCRIPT_CANDIDATE_TOPK": _strat_flag("SCRIPT_CANDIDATE_TOPK", "1"),
+        "SCRIPT_PARSE_RETRIES": _strat_flag("SCRIPT_PARSE_RETRIES", "1"),
+        "GAP_ANALYSIS_ENABLED": _strat_flag("GAP_ANALYSIS_ENABLED", "0"),
+        "CHARACTER_EXTRACTION_ENABLED": _strat_flag("CHARACTER_EXTRACTION_ENABLED", "0"),
+        "SCENE_OBJECT_EXTRACTION_ENABLED": _strat_flag("SCENE_OBJECT_EXTRACTION_ENABLED", "0"),
+        "SCENE_ASSET_EXTRACTION_ENABLED": _strat_flag("SCENE_ASSET_EXTRACTION_ENABLED", "0"),
+        "PROP_ASSET_EXTRACTION_ENABLED": _strat_flag("PROP_ASSET_EXTRACTION_ENABLED", "0"),
+        "ASSET_GEN_ENABLED": _strat_flag("ASSET_GEN_ENABLED", "0"),
+        "HOOK_ENABLED": _strat_flag("HOOK_ENABLED", "1"),
+        "OUTLINE_ENABLED": _strat_flag("OUTLINE_ENABLED", "1"),
         "CONTENT_VERIFY_MAX_TOKENS": "16000",
         "SCRIPT_CANDIDATE_MODELS": str((manifest.get("channel") or {}).get("model") or ""),
         "TEXT_PROVIDER": str((manifest.get("channel") or {}).get("provider") or "agent_plan"),
@@ -128,29 +148,139 @@ def main() -> int:
         "DEEPSEEK_MAX_TOKENS": str(manifest.get("max_tokens") or 32768),
         "DEEPSEEK_REASONING_EFFORT": "none",
     })
+    if args.engine == "v2" and args.two_stage:
+        os.environ["STEP01_V2_TWO_STAGE_AUTHOR"] = "1"
+
+    if args.mode == "frozen_replay":
+        if not args.director_ir:
+            raise SystemExit("frozen_replay 模式需要 --director-ir")
+        ir_path = Path(args.director_ir)
+        if not ir_path.is_file():
+            raise SystemExit("director_ir 文件不存在：%s" % ir_path)
+        ir_obj = json.loads(ir_path.read_text(encoding="utf-8-sig"))
+        from step01_v2.chapter import compile_chapter
+        from step01_v2.production import check_compiled_preaudit_readiness
+
+        compiled = compile_chapter(ir_obj, plan_obj)
+        shots = compiled.get("shots") or []
+        total_sec = round(sum(float(s.get("duration_sec") or 0.0) for s in shots), 2)
+        findings = check_compiled_preaudit_readiness(
+            compiled, ir_obj, max_duration_sec=float(budget["max"]),
+        )
+        replay_report = {
+            "stage": "run",
+            "engine": args.engine,
+            "mode": args.mode,
+            "director_ir": {"path": str(ir_path), "sha256": _sha(ir_path)},
+            "inputs": {
+                "candidate": {"path": str(cand_path), "sha256": _sha(cand_path)},
+                "novel": {"path": str(novel_path), "sha256": _sha(novel_path), "digest": ndig},
+            },
+            "scope": scope,
+            "budget": budget,
+            "shots": len(shots),
+            "shots_total_sec": total_sec,
+            "preaudit_findings": findings,
+            "preaudit_finding_codes": sorted({str(f.get("code") or "") for f in findings}),
+            "planning_calls": 0,
+            "http_attempts": 0,
+            "dry_run": args.dry_run,
+            "replay_ok": True,
+        }
+        (out / "run_log.json").write_text(
+            json.dumps(replay_report, ensure_ascii=False, indent=2), encoding="utf-8",
+        )
+        print(json.dumps({
+            "mode": "frozen_replay",
+            "engine": args.engine,
+            "shots": len(shots),
+            "sec": total_sec,
+            "findings": len(findings),
+            "http_attempts": 0,
+        }, ensure_ascii=False))
+        return 0
 
     import requests
     real_post = requests.post
     from shared.content_verification import plan_digest_of
+    from shared.plan_cache import plan_digest as v2_plan_digest
     from step01_script_gen import outline as o, plan_feasibility as pf
-    digest = plan_digest_of(plan)
-    if digest != manifest["plan_digest"]:
+
+    digest = plan_digest_of(plan_obj)
+    expected_v2_digest = str(manifest.get("v2_plan_sha256") or v2_plan_digest(plan_obj))
+    if args.engine == "v1":
+        if digest != manifest["plan_digest"]:
+            raise SystemExit("plan_digest 不符：%s" % digest)
+    elif manifest.get("v2_plan_sha256") and v2_plan_digest(plan_obj) != manifest["v2_plan_sha256"]:
+        raise SystemExit("v2_plan_sha256 不符：%s" % v2_plan_digest(plan_obj))
+    elif manifest.get("plan_digest") and digest != manifest["plan_digest"]:
         raise SystemExit("plan_digest 不符：%s" % digest)
-    probs = o.plan_acceptance_problems(dict(plan), novel) or []
+
+    if args.engine == "v2":
+        from step01_v2.production import prepare_frozen_plan
+
+        v2_bundle = prepare_frozen_plan(
+            novel,
+            preset_plan_path=cand_path,
+            expected_plan_sha256=expected_v2_digest,
+            expected_novel_sha256=ndig,
+            expected_scope=scope,
+            strict_admission=True,
+        )
+        report = {
+            "stage": "run",
+            "engine": "v2",
+            "mode": args.mode,
+            "two_stage": bool(args.two_stage),
+            "inputs": {
+                "candidate": {"path": str(cand_path), "sha256": _sha(cand_path)},
+                "novel": {"path": str(novel_path), "sha256": _sha(novel_path), "digest": ndig},
+            },
+            "plan_digest": v2_bundle["plan_sha256"],
+            "preview_plan_digest": digest,
+            "executability_problems": list(v2_bundle.get("executability_problems") or []),
+            "planning_calls": 0,
+            "http_attempts": 0,
+            "output_base": str(out),
+            "max_sends": args.max_sends,
+            "scope": scope,
+            "budget": budget,
+            "strategy": strategy,
+            "dry_run": args.dry_run,
+        }
+        if args.dry_run:
+            report["dry_run_ok"] = True
+            (out / "run_log.json").write_text(
+                json.dumps(report, ensure_ascii=False, indent=2), encoding="utf-8",
+            )
+            print(json.dumps({
+                "dry_run": True,
+                "engine": "v2",
+                "mode": args.mode,
+                "plan_digest": v2_bundle["plan_sha256"],
+                "executability_problems": report["executability_problems"],
+                "planning_calls": 0,
+                "http_attempts": 0,
+            }, ensure_ascii=False))
+            return 0
+        raise SystemExit("V2 非 dry-run 运行请通过 step01_v2.production.run_v2_chapter_pipeline 显式执行")
+
+    probs = o.plan_acceptance_problems(dict(plan_obj), novel) or []
     codes = [p.get("code") for p in probs]
-    report = {"stage": "run", "inputs": {
+    report = {"stage": "run", "engine": "v1", "mode": args.mode, "inputs": {
                   "candidate": {"path": str(cand_path), "sha256": _sha(cand_path)},
                   "novel": {"path": str(novel_path), "sha256": _sha(novel_path), "digest": ndig}},
               "plan_digest": digest, "acceptance_codes": codes,
               "output_base": str(out), "max_sends": args.max_sends,
-              "scope": scope, "budget": budget,
+              "scope": scope, "budget": budget, "strategy": strategy,
+              "planning_calls": 0,
               "voice_adaptation_enabled": bool(manifest.get("voice_adaptation_enabled")),
               "dry_run": args.dry_run}
     if codes:
         (out / "run_log.json").write_text(json.dumps(report, ensure_ascii=False, indent=1),
                                           encoding="utf-8")
         raise SystemExit("计划验收未通过：%s" % codes)
-    pf.check_plan_before_generation(dict(plan), chapter_dir=out, novel_text=novel)
+    pf.check_plan_before_generation(dict(plan_obj), chapter_dir=out, novel_text=novel)
     # M2.3 / CP1：计划已核验（验收码为空 + 生成前统一门通过）——阶段边界即落盘
     try:
         from shared import step01_checkpoint as _ckpt
