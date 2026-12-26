@@ -1267,3 +1267,209 @@ def test_duration_infeasible_fails_fast_without_compile_patch_and_clears_previou
     for phrase in ("合并相邻无声", "并入相邻有声镜头", "严禁删改冻结声音原文"):
         assert phrase in retry_feedback
         assert phrase in str(err)
+
+
+def _phase3e_shot(
+    space_id: str,
+    timeline: str | None = None,
+    *,
+    include_key: bool = True,
+    additional_views: list[dict] | None = None,
+    visual_note: str = "",
+) -> dict:
+    framing: dict = {"space_id": space_id, "coverage": "full"}
+    if additional_views:
+        framing["additional_views"] = additional_views
+    shot: dict = {
+        "duration_ms": 4000,
+        "frames": {
+            "first": {"framing": deepcopy(framing), "visual_note": visual_note, "events": []},
+            "last": {"framing": deepcopy(framing), "visual_note": visual_note, "events": []},
+        },
+    }
+    if include_key:
+        shot["timeline"] = timeline
+    return shot
+
+
+def test_phase3e_multi_present_spaces_return_to_anchored_boat():
+    """WP8 Attempt 2 isomorphic: bay(+boat) -> field_road -> yangxu_rise -> yang_house(omitted) -> boat."""
+    from step01_v2.compiler import validate_flashback_spans
+    from step01_v2.production import (
+        _preflight_flashback_structure,
+        apply_flashback_boundary_repair,
+        build_flashback_boundary_repair_packet,
+    )
+
+    ir = {
+        "spaces": [
+            {"id": "bay", "kind": "area", "regions": [{"id": "water"}]},
+            {"id": "boat", "kind": "vehicle", "scene_object": "boat_obj", "regions": [{"id": "bow"}]},
+            {"id": "field_road", "kind": "area", "regions": [{"id": "path"}]},
+            {"id": "study", "kind": "area", "regions": [{"id": "desk"}]},
+            {"id": "academy", "kind": "area", "regions": [{"id": "gate"}]},
+            {"id": "yang_house", "kind": "area", "regions": [{"id": "front"}]},
+        ],
+        "actors": [{"id": "a1", "name": "人物甲"}],
+        "props": [],
+        "initial": {
+            "actors": {"a1": {"space_id": "boat", "region_id": "bow"}},
+            "props": {},
+            "vehicle_locations": {"boat": {"space_id": "bay", "region_id": "water"}},
+        },
+        "flashbacks": [
+            {
+                "id": "yangxu_rise",
+                "initial": {"actors": {"a1": {"space_id": "study", "region_id": "desk"}}, "props": {}},
+                "span": {"start_shot_index": 2, "end_shot_index": 3, "return_timeline": "present", "required_actor_ids": ["a1"]},
+            }
+        ],
+        "shots": [
+            _phase3e_shot("bay", include_key=False, additional_views=[{"space_id": "boat", "coverage": "full"}], visual_note="水湾小舟"),
+            _phase3e_shot("field_road", include_key=False, visual_note="田埂张望"),
+            _phase3e_shot("study", "yangxu_rise", visual_note="接手账册"),
+            _phase3e_shot("academy", "yangxu_rise", visual_note="府学题名"),
+            _phase3e_shot("yang_house", include_key=False, visual_note="府门挡媒人"),
+            _phase3e_shot("boat", include_key=False, visual_note="小舟停在老柳下"),
+        ],
+    }
+
+    issues = validate_flashback_spans(ir)
+    fb_issues = [it for it in issues if it.get("code") == "FLASHBACK_PREMATURE_RETURN"]
+    assert len(fb_issues) == 1
+    assert fb_issues[0]["shot_index"] == 4
+    assert "before_spaces" in fb_issues[0]
+    assert set(fb_issues[0]["before_spaces"]) >= {"field_road", "bay", "boat"}
+
+    packet = build_flashback_boundary_repair_packet(ir, fb_issues[0])
+    assert packet is not None
+    assert packet["allowed_end_shot_indices"] == [4]
+    assert packet["return_shot_preview"]["index"] == 5
+    assert packet["return_shot_preview"]["first_space"] == "boat"
+    assert set(packet["before_spaces"]) >= {"field_road", "bay", "boat"}
+
+    repaired = apply_flashback_boundary_repair(
+        ir,
+        timeline_id="yangxu_rise",
+        b_end=3,
+        response={"action": "extend_flashback", "end_shot_index": 4},
+    )
+    assert repaired is not None
+    assert repaired["shots"][4]["timeline"] == "yangxu_rise"
+    assert repaired["flashbacks"][0]["span"]["end_shot_index"] == 4
+    _preflight_flashback_structure(repaired)
+
+
+def test_phase3e_return_shot_preview_included_and_abstain_rejected():
+    """WP8 Attempt 1 isomorphic: bay -> bay -> yangxu_rise -> estate_gate(omitted) -> bay."""
+    from step01_v2.authoring import FLASHBACK_BOUNDARY_REPAIR_PROMPT
+    from step01_v2.compiler import validate_flashback_spans
+    from step01_v2.production import (
+        apply_flashback_boundary_repair,
+        build_flashback_boundary_repair_packet,
+    )
+
+    assert "return_shot_preview" in FLASHBACK_BOUNDARY_REPAIR_PROMPT
+    assert "before_spaces" in FLASHBACK_BOUNDARY_REPAIR_PROMPT
+
+    ir = {
+        "spaces": [
+            {"id": "bay", "kind": "area", "regions": [{"id": "water"}]},
+            {"id": "study", "kind": "area", "regions": [{"id": "desk"}]},
+            {"id": "academy", "kind": "area", "regions": [{"id": "gate"}]},
+            {"id": "estate_gate", "kind": "area", "regions": [{"id": "front"}]},
+        ],
+        "actors": [{"id": "a1", "name": "人物甲"}],
+        "props": [],
+        "initial": {"actors": {"a1": {"space_id": "bay", "region_id": "water"}}, "props": {}},
+        "flashbacks": [
+            {
+                "id": "yangxu_rise",
+                "initial": {"actors": {"a1": {"space_id": "study", "region_id": "desk"}}, "props": {}},
+                "span": {"start_shot_index": 2, "end_shot_index": 3, "return_timeline": "present", "required_actor_ids": ["a1"]},
+            }
+        ],
+        "shots": [
+            _phase3e_shot("bay", include_key=False, visual_note="水湾开场"),
+            _phase3e_shot("bay", include_key=False, visual_note="老农避开"),
+            _phase3e_shot("study", "yangxu_rise", visual_note="接手账册"),
+            _phase3e_shot("academy", "yangxu_rise", visual_note="府学题名"),
+            _phase3e_shot("estate_gate", include_key=False, visual_note="府门回绝"),
+            _phase3e_shot("bay", include_key=False, visual_note="重回水湾小舟"),
+        ],
+    }
+
+    fb_issues = [it for it in validate_flashback_spans(ir) if it.get("code") == "FLASHBACK_PREMATURE_RETURN"]
+    assert len(fb_issues) == 1
+    packet = build_flashback_boundary_repair_packet(ir, fb_issues[0])
+    assert packet is not None
+    assert packet["allowed_end_shot_indices"] == [4]
+    assert packet["return_shot_preview"]["index"] == 5
+    assert packet["return_shot_preview"]["first_space"] == "bay"
+    assert apply_flashback_boundary_repair(ir, timeline_id="yangxu_rise", b_end=3, response={"abstain": True}) is None
+    repaired = apply_flashback_boundary_repair(
+        ir,
+        timeline_id="yangxu_rise",
+        b_end=3,
+        response={"action": "extend_flashback", "end_shot_index": 4},
+    )
+    assert repaired is not None
+    assert repaired["shots"][4]["timeline"] == "yangxu_rise"
+
+
+def test_phase3e_negative_guards_unlinked_explicit_and_out_of_bounds():
+    from step01_v2.compiler import validate_flashback_spans
+    from step01_v2.production import (
+        apply_flashback_boundary_repair,
+        build_flashback_boundary_repair_packet,
+    )
+
+    def _mk_ir(shot4_tl, shot4_include_key: bool, shot5_space: str, shot5_tl=None, shot5_include_key: bool = False):
+        return {
+            "spaces": [
+                {"id": "bay", "kind": "area", "regions": [{"id": "water"}]},
+                {"id": "study", "kind": "area", "regions": [{"id": "desk"}]},
+                {"id": "estate_gate", "kind": "area", "regions": [{"id": "front"}]},
+                {"id": "shop", "kind": "area", "regions": [{"id": "hall"}]},
+            ],
+            "actors": [{"id": "a1", "name": "人物甲"}],
+            "props": [],
+            "initial": {"actors": {"a1": {"space_id": "bay", "region_id": "water"}}, "props": {}},
+            "flashbacks": [
+                {
+                    "id": "yangxu_rise",
+                    "initial": {"actors": {"a1": {"space_id": "study", "region_id": "desk"}}, "props": {}},
+                    "span": {"start_shot_index": 2, "end_shot_index": 3, "return_timeline": "present", "required_actor_ids": ["a1"]},
+                }
+            ],
+            "shots": [
+                _phase3e_shot("bay", include_key=False),
+                _phase3e_shot("bay", include_key=False),
+                _phase3e_shot("study", "yangxu_rise"),
+                _phase3e_shot("study", "yangxu_rise"),
+                _phase3e_shot("estate_gate", shot4_tl, include_key=shot4_include_key),
+                _phase3e_shot(shot5_space, shot5_tl, include_key=shot5_include_key),
+            ],
+        }
+
+    # (a) shots[5] is an unseen space (shop) explicitly in present -> must NOT offer packet
+    ir_unseen = _mk_ir(None, False, "shop", "present", True)
+    iss_unseen = [it for it in validate_flashback_spans(ir_unseen) if it.get("code") == "FLASHBACK_PREMATURE_RETURN"]
+    assert len(iss_unseen) == 1
+    assert build_flashback_boundary_repair_packet(ir_unseen, iss_unseen[0]) is None
+
+    # (b) shots[4] explicitly declares "present" -> must NOT offer packet or overwrite
+    ir_explicit = _mk_ir("present", True, "bay")
+    iss_explicit = [it for it in validate_flashback_spans(ir_explicit) if it.get("code") == "FLASHBACK_PREMATURE_RETURN"]
+    assert len(iss_explicit) == 1
+    assert build_flashback_boundary_repair_packet(ir_explicit, iss_explicit[0]) is None
+    assert ir_explicit["shots"][4]["timeline"] == "present"
+
+    # (c) model attempts end_shot_index = 5 (touching return_shot_preview) -> must reject
+    ir_valid = _mk_ir(None, False, "bay")
+    assert apply_flashback_boundary_repair(
+        ir_valid,
+        timeline_id="yangxu_rise",
+        b_end=3,
+        response={"action": "extend_flashback", "end_shot_index": 5},
+    ) is None

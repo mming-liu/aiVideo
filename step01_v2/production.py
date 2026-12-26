@@ -35,8 +35,8 @@ from .authoring import (
     validated_scale_edit,
 )
 from .compiler import (
-    DIRECTOR_SCHEMA, SpatialIrError, flashback_return_linked, normalize_flashback_timelines,
-    shot_framing_space_id, timeline_omitted, validate_flashback_spans,
+    DIRECTOR_SCHEMA, SpatialIrError, flashback_return_linked_any, normalize_flashback_timelines,
+    present_spaces_before_flashback, shot_framing_space_id, timeline_omitted, validate_flashback_spans,
 )
 from .handoff import (
     build_bound_handoff,
@@ -2191,14 +2191,11 @@ def build_flashback_boundary_repair_packet(ir: dict, issue: dict) -> dict | None
     b_start, b_end = actual_range
     if not (0 <= b_start <= b_end < len(shots) - 1):
         return None
-    before_space = issue.get("before_space") or (
-        shot_framing_space_id(shots[b_start - 1], "last")
-        if b_start > 0 and isinstance(shots[b_start - 1], dict)
-        else None
-    )
+    before_spaces = present_spaces_before_flashback(ir, b_start)
+    before_space = issue.get("before_space") or (before_spaces[0] if before_spaces else None)
     matches = [fb for fb in (flashbacks if isinstance(flashbacks, list) else ())
                if isinstance(fb, dict) and fb.get("id") == fid]
-    if len(matches) != 1 or not before_space:
+    if len(matches) != 1 or not before_spaces:
         return None
     # Only a consistent declaration can move with the chosen last shot.
     # Never silently repair an unrelated range or return-lane conflict.
@@ -2213,40 +2210,51 @@ def build_flashback_boundary_repair_packet(ir: dict, issue: dict) -> dict | None
         return None
     if issue not in validate_flashback_spans(ir) or issue.get("code") != "FLASHBACK_PREMATURE_RETURN":
         return None
-    candidate_shots: list[dict] = []
-    allowed_ends = []
-    for idx in range(b_end, min(len(shots), b_end + 4)):
-        sh = shots[idx]
-        if not isinstance(sh, dict):
-            break
-        if idx > b_end:
-            if not timeline_omitted(sh) or flashback_return_linked(
-                    ir, b_start, before_space, shot_framing_space_id(sh, "first")) is not False:
-                break
-            # Only offer an end that restores the present lane (or ends the
-            # chapter) and resolves all structural failures before spending a call.
-            if idx + 1 == len(shots) or (
-                isinstance(shots[idx + 1], dict)
-                and (shots[idx + 1].get("timeline") or "present") == "present"
-                and flashback_return_linked(ir, b_start, before_space,
-                                            shot_framing_space_id(shots[idx + 1], "first"))
-            ):
-                if _checked_flashback_extension(ir, fid, b_end, idx) is not None:
-                    allowed_ends.append(idx)
+
+    def _shot_preview(idx: int, sh: dict) -> dict:
         frames = sh.get("frames") if isinstance(sh.get("frames"), dict) else {}
         first_fr = frames.get("first") if isinstance(frames.get("first"), dict) else {}
         note = str(first_fr.get("visual_note") or sh.get("visual_note") or sh.get("visual") or "")[:200]
-        candidate_shots.append({
+        return {
             "index": idx,
             "timeline": sh.get("timeline"),
             "first_space": shot_framing_space_id(sh, "first"),
             "last_space": shot_framing_space_id(sh, "last"),
             "visual_note": note,
             "beat_refs": deepcopy(sh.get("beat_refs")) if isinstance(sh.get("beat_refs"), list) else [],
-        })
+        }
+
+    candidate_shots: list[dict] = []
+    allowed_ends = []
+    return_shot_preview: dict | None = None
+    for idx in range(b_end, min(len(shots), b_end + 4)):
+        sh = shots[idx]
+        if not isinstance(sh, dict):
+            break
+        if idx > b_end:
+            if not timeline_omitted(sh) or flashback_return_linked_any(
+                    ir, b_start, before_spaces, shot_framing_space_id(sh, "first")) is not False:
+                return_shot_preview = _shot_preview(idx, sh)
+                break
+            # Only offer an end that restores the present lane (or ends the
+            # chapter) and resolves all structural failures before spending a call.
+            if idx + 1 == len(shots) or (
+                isinstance(shots[idx + 1], dict)
+                and (shots[idx + 1].get("timeline") or "present") == "present"
+                and flashback_return_linked_any(
+                    ir, b_start, before_spaces, shot_framing_space_id(shots[idx + 1], "first"),
+                ) is True
+            ):
+                if _checked_flashback_extension(ir, fid, b_end, idx) is not None:
+                    allowed_ends.append(idx)
+        candidate_shots.append(_shot_preview(idx, sh))
     if not allowed_ends:
         return None
-    return {
+    if return_shot_preview is None and allowed_ends[-1] + 1 < len(shots):
+        nxt = shots[allowed_ends[-1] + 1]
+        if isinstance(nxt, dict):
+            return_shot_preview = _shot_preview(allowed_ends[-1] + 1, nxt)
+    packet = {
         "repair_kind": "flashback_boundary_repair",
         "allowed_end_shot_indices": allowed_ends,
         "error": {
@@ -2261,9 +2269,13 @@ def build_flashback_boundary_repair_packet(ir: dict, issue: dict) -> dict | None
             "declared_span": deepcopy(declared),
         },
         "before_space": before_space,
+        "before_spaces": before_spaces,
         "shot_count": len(shots),
         "candidate_shots": candidate_shots,
     }
+    if return_shot_preview is not None:
+        packet["return_shot_preview"] = return_shot_preview
+    return packet
 
 
 def apply_flashback_boundary_repair(

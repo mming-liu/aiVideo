@@ -104,11 +104,12 @@ events 每项必须是含必填键 "op" 与 "basis" 的 JSON 对象，合法格�
 严禁改动 beat_refs、duration_ms、segments 时长、voice_ref 与 text_span，也不要输出其他镜头或多余键。"""
 
 FLASHBACK_BOUNDARY_REPAIR_PROMPT = """你只判定回忆时间线的结束边界镜头，不重写整章。只输出一个 JSON 对象，不用围栏。
-根据 error、timeline_id、current_span、before_space 与 candidate_shots，判断紧跟 current_span.end_shot_index 之后的候选镜头是否仍属于同一段回忆 timeline_id（例如仍处于过去地点或尚未切回当前时空）。
+根据 error、timeline_id、current_span、before_spaces、candidate_shots 与只读的 return_shot_preview（紧随候选之后已切回主线时空的镜头），判断紧跟 current_span.end_shot_index 之后的候选镜头是否仍属于同一段回忆 timeline_id（例如仍处于非主线/过去地点，且要到 return_shot_preview 才真正切回 before_spaces 中的主线时空）。
+当候选镜头仍处于非主线时空、且紧接其后的 return_shot_preview 才切回主线时空时，应返回该候选镜头在 allowed_end_shot_indices 中的索引作为 end_shot_index。
 只允许返回以下两种格式之一：
 - 延长回忆边界：{"action":"extend_flashback","end_shot_index":<0-based整数，仅限 allowed_end_shot_indices 内的值>}
-- 无法确定或不应延长：{"abstain":true}
-禁止跨过显式时间线或未提供的镜头。仅延长漏标镜头，已有 span 的结束索引由程序同步，禁止修改其他字段。"""
+- 仅在明确不应延长或证据冲突时：{"abstain":true}
+禁止跨过显式时间线或未提供的镜头（禁止将 return_shot_preview 纳入延长范围）。仅延长漏标镜头，已有 span 的结束索引由程序同步，禁止修改其他字段。"""
 
 _SHOT_COMPILE_REPAIR_CODES = frozenset({
     "VISIBLE_ACTOR_WITHOUT_COVERAGE",

@@ -783,6 +783,59 @@ def flashback_return_linked(source, start, before, after, *, skeleton_only=False
             or (before in vehicles and anchors.get(before) == after))
 
 
+def present_spaces_before_flashback(source: dict, start: int) -> list[str]:
+    """Return ordered unique space IDs framed in present shots strictly before `start`."""
+    shots = source.get("shots") if isinstance(source, dict) else None
+    if not isinstance(shots, list) or not shots:
+        return []
+    limit = max(0, min(int(start), len(shots)))
+    if limit == 0:
+        return []
+    ordered: list[str] = []
+    seen: set[str] = set()
+
+    def _add(space_id: object) -> None:
+        if isinstance(space_id, str):
+            sid = space_id.strip()
+            if sid and sid not in seen:
+                seen.add(sid)
+                ordered.append(sid)
+
+    prev_shot = shots[limit - 1]
+    if isinstance(prev_shot, dict) and (timeline_omitted(prev_shot) or prev_shot.get("timeline") == PRESENT):
+        _add(shot_framing_space_id(prev_shot, "last"))
+    for sh in shots[:limit]:
+        if not isinstance(sh, dict):
+            continue
+        if not (timeline_omitted(sh) or sh.get("timeline") == PRESENT):
+            continue
+        for fk in ("first", "last"):
+            _add(shot_framing_space_id(sh, fk))
+            frames = sh.get("frames")
+            frame = frames.get(fk) if isinstance(frames, dict) else None
+            framing = frame.get("framing") if isinstance(frame, dict) else None
+            add_views = framing.get("additional_views") if isinstance(framing, dict) else None
+            if isinstance(add_views, list):
+                for view in add_views:
+                    if isinstance(view, dict):
+                        _add(view.get("space_id"))
+    return ordered
+
+
+def flashback_return_linked_any(source, start, before_spaces, after, *, skeleton_only=False):
+    """Return True if `after` links to any space in `before_spaces` at `start`."""
+    if not before_spaces or not after:
+        return None
+    saw_none = False
+    for before in before_spaces:
+        linked = flashback_return_linked(source, start, before, after, skeleton_only=skeleton_only)
+        if linked is True:
+            return True
+        if linked is None:
+            saw_none = True
+    return None if saw_none else False
+
+
 def timeline_omitted(shot):
     if not isinstance(shot, dict):
         return False
@@ -847,12 +900,12 @@ def normalize_flashback_timelines(source: dict, *, skeleton_only=False) -> dict:
             shot["timeline"] = lane
             continue
         space = shot_framing_space_id(shot, "first")
-        before = shot_framing_space_id(shots[start - 1], "last")
+        before_spaces = present_spaces_before_flashback(result, start)
         last = shot_framing_space_id(shot, "last")
         if last and owners.get(last) != {lane}:
             continue
-        if owners.get(space) == {lane} and flashback_return_linked(
-                result, start, before, space, skeleton_only=skeleton_only) is False:
+        if owners.get(space) == {lane} and flashback_return_linked_any(
+                result, start, before_spaces, space, skeleton_only=skeleton_only) is False:
             shot["timeline"] = lane
     return result
 
@@ -913,19 +966,21 @@ def validate_flashback_spans(source: dict, *, skeleton_only=False) -> list[dict]
             b_start, b_end = actual_blocks[0]
             if b_end + 1 < len(shots):
                 before = shot_framing_space_id(shots[b_start - 1], "last") if b_start else None
+                before_spaces = present_spaces_before_flashback(source, b_start)
                 after_shot = shots[b_end + 1] if isinstance(shots[b_end + 1], dict) else {}
                 after_lane = str(after_shot.get("timeline") or PRESENT)
                 after = shot_framing_space_id(after_shot, "first")
                 # A switch restores a frozen present state. Boundary first-frame
                 # events are never a legal way to establish a spatial link.
-                if (after_lane == PRESENT and flashback_return_linked(
-                        source, b_start, before, after, skeleton_only=skeleton_only) is False):
+                if (after_lane == PRESENT and flashback_return_linked_any(
+                        source, b_start, before_spaces, after, skeleton_only=skeleton_only) is False):
                     issues.append({
                         "code": "FLASHBACK_PREMATURE_RETURN",
                         "timeline_id": fid,
                         "actual_range": [b_start, b_end],
                         "shot_index": b_end + 1,
                         "before_space": before,
+                        "before_spaces": before_spaces,
                         "space_id": after,
                         "message": (
                             f"Flashback '{fid}' returned to '{PRESENT}' at shots[{b_end + 1}] "
