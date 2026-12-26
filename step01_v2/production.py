@@ -2011,7 +2011,14 @@ def _preflight_flashback_structure(ir: dict) -> None:
     for issue in validate_flashback_spans(ir):
         code = str(issue.get("code") or "")
         if code in _preflight_codes:
-            raise SpatialIrError(code, "flashbacks", str(issue.get("message") or code))
+            msg = str(issue.get("message") or code)
+            if code == "FLASHBACK_PREMATURE_RETURN":
+                msg += (
+                    "（修法：若后续镜头仍属同一段回忆/过去，请继续在这些镜头显式标注相同 timeline "
+                    '并同步更新 0-based span 与 return_timeline="present"；若确已切回 "present"，'
+                    "请返回切入回忆前所在空间或在首帧写明显式 enter/move 事件）"
+                )
+            raise SpatialIrError(code, "flashbacks", msg)
 
 
 def _normalize_authored_ir_defaults(ir: dict) -> dict:
@@ -2030,6 +2037,8 @@ def _normalize_authored_ir_defaults(ir: dict) -> dict:
        flashback lane (never equal to ``before_space`` and never explicitly framed in
        ``present``), fill ``timeline`` with that flashback lane ID. Explicit ``"present"``
        is never overwritten.
+    4. In ``flashbacks[].span.return_timeline``, remap the alias ``"main"`` to ``"present"``
+       only when ``"main"`` is not itself a registered flashback lane ID.
     """
     if not isinstance(ir, dict):
         return ir
@@ -2122,6 +2131,13 @@ def _normalize_authored_ir_defaults(ir: dict) -> dict:
         for fb in (flashbacks if isinstance(flashbacks, list) else ())
         if isinstance(fb, dict) and isinstance(fb.get("id"), str) and fb["id"].strip()
     }
+    if "main" not in registered_fb_ids and isinstance(flashbacks, list):
+        for fb in flashbacks:
+            if not isinstance(fb, dict):
+                continue
+            span = fb.get("span")
+            if isinstance(span, dict) and span.get("return_timeline") == "main":
+                span["return_timeline"] = "present"
     shots = adjusted.get("shots")
     if registered_fb_ids and isinstance(shots, list) and shots:
         explicit_present_spaces: set[str] = set()

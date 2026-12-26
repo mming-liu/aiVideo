@@ -651,3 +651,79 @@ def test_persist_failure_records_preaudit_findings(monkeypatch, tmp_path):
     assert err.value.code == "FLASHBACK_REQUIRED_ACTOR_ABSENT"
     evidence = json.loads(Path(err.value.evidence_path).read_text(encoding="utf-8"))
     assert evidence["preaudit_findings"] == fake_findings
+
+
+def test_normalize_maps_return_timeline_main_to_present_unless_registered():
+    from step01_v2.production import _normalize_authored_ir_defaults
+
+    ir = {
+        "spaces": [{"id": "hall", "kind": "area", "regions": [{"id": "main"}]}],
+        "actors": [{"id": "a1", "name": "甲"}],
+        "props": [],
+        "initial": {"actors": {"a1": {"space_id": "hall", "region_id": "main"}}, "props": {}},
+        "flashbacks": [
+            {
+                "id": "fb_past",
+                "initial": {"actors": {"a1": {"state": "absent"}}, "props": {}},
+                "span": {"start_shot_index": 1, "end_shot_index": 2, "return_timeline": "main", "required_actor_ids": []},
+            }
+        ],
+        "shots": [
+            _make_flashback_shot(1, "hall", "present"),
+            _make_flashback_shot(2, "hall", "fb_past"),
+        ],
+    }
+    norm = _normalize_authored_ir_defaults(ir)
+    assert norm["flashbacks"][0]["span"]["return_timeline"] == "present"
+
+    # Counterexample: when a flashback is actually registered with id "main", do NOT overwrite.
+    ir_registered_main = deepcopy(ir)
+    ir_registered_main["flashbacks"].append(
+        {"id": "main", "initial": {"actors": {"a1": {"state": "absent"}}, "props": {}}}
+    )
+    norm_main = _normalize_authored_ir_defaults(ir_registered_main)
+    assert norm_main["flashbacks"][0]["span"]["return_timeline"] == "main"
+
+
+def test_flashback_prompts_specify_zero_based_span_and_present_return():
+    from step01_v2.author_skeleton import AUTHOR_SKELETON_PROMPT
+    from step01_v2.authoring import AUTHOR_PROMPT
+
+    for prompt in (AUTHOR_PROMPT, AUTHOR_SKELETON_PROMPT):
+        assert "0-based" in prompt
+        assert '"present"' in prompt
+        assert "timeline" in prompt
+        assert "不要写" in prompt or "而非" in prompt
+
+
+def test_preflight_premature_return_includes_actionable_guidance():
+    from step01_v2.production import _preflight_flashback_structure
+
+    ir = {
+        "spaces": [
+            {"id": "hall", "kind": "area", "regions": [{"id": "main"}]},
+            {"id": "fb_room", "kind": "area", "regions": [{"id": "main"}]},
+        ],
+        "actors": [{"id": "a1", "name": "甲"}],
+        "props": [],
+        "initial": {"actors": {"a1": {"space_id": "hall", "region_id": "main"}}, "props": {}},
+        "flashbacks": [
+            {
+                "id": "fb_past",
+                "initial": {"actors": {"a1": {"space_id": "fb_room", "region_id": "main"}}, "props": {}},
+            }
+        ],
+        "shots": [
+            _make_flashback_shot(1, "hall", "present"),
+            _make_flashback_shot(2, "fb_room", "fb_past"),
+            _make_flashback_shot(3, "fb_room", "present"),
+        ],
+    }
+    with pytest.raises(SpatialIrError) as err:
+        _preflight_flashback_structure(ir)
+    assert err.value.code == "FLASHBACK_PREMATURE_RETURN"
+    msg = str(err.value)
+    assert "timeline" in msg
+    assert "0-based" in msg
+    assert "present" in msg
+    assert "enter/move" in msg
