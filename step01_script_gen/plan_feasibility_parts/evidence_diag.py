@@ -694,23 +694,88 @@ def voice_carrier_truncation_reason(text: str, claim: str, evidence: str) -> str
     return ""
 
 
+def _locate_evidence_paragraphs(
+    novel_text: str,
+    evidence_anchors: list[str] | None,
+    *,
+    paragraph_radius: int = 2,
+) -> str:
+    """Locate local paragraph window around each evidence anchor (pure string ops).
+
+    Includes ``±paragraph_radius`` non-empty paragraphs around each hit so a
+    multi-paragraph backstory/dialogue block stays in scope (preventing shortened
+    evidence from dropping an adjacent paragraph) while filtering distant
+    cross-chapter 2-gram noise. Falls back to ``novel_text`` if no anchor hits.
+    """
+    anchors = [norm_carrier_text(a) for a in (evidence_anchors or ()) if str(a or "").strip()]
+    anchors = [a for a in anchors if a]
+    if not anchors:
+        return novel_text
+    non_empty = [ln for ln in novel_text.splitlines() if ln.strip()]
+    if not non_empty:
+        return novel_text
+    norm_lines = [norm_carrier_text(ln) for ln in non_empty]
+    matched_idx: set[int] = set()
+    joined_parts: list[str] = []
+    spans: list[tuple[int, int, int]] = []
+    cursor = 0
+    for idx, nln in enumerate(norm_lines):
+        if nln:
+            spans.append((cursor, cursor + len(nln), idx))
+            joined_parts.append(nln)
+            cursor += len(nln)
+    joined_text = "".join(joined_parts)
+    for anchor in anchors:
+        line_hits = [idx for idx, nln in enumerate(norm_lines) if nln and anchor in nln]
+        if line_hits:
+            matched_idx.update(line_hits)
+            continue
+        start = 0
+        while joined_text:
+            pos = joined_text.find(anchor, start)
+            if pos < 0:
+                break
+            end = pos + len(anchor)
+            for sp_start, sp_end, idx in spans:
+                if sp_end > pos and sp_start < end:
+                    matched_idx.add(idx)
+            start = pos + 1
+    if not matched_idx:
+        return novel_text
+    radius = max(0, int(paragraph_radius))
+    window_idx: set[int] = set()
+    for idx in matched_idx:
+        for j in range(max(0, idx - radius), min(len(non_empty), idx + radius + 1)):
+            window_idx.add(j)
+    return "\n".join(non_empty[idx] for idx in sorted(window_idx))
+
+
 def evaluate_claim_voice_coverage(
     claim: str,
     carrier_texts: list[str],
     novel_text: str = "",
     *,
     excluded_terms: set[str] | None = None,
+    evidence_anchors: list[str] | None = None,
 ) -> list[str]:
-    """R10.10-V-B2 (V2): detect novel-grounded substantive claim terms missing from bound voices.
+    """R10.10-V-B2 (V2) / R10.10-W2: detect novel-grounded substantive claim terms missing from bound voices.
 
     Guards against the shortened-evidence false-pass loophole where `evidence` is
     contracted to match a truncated quote while `claim` still requires dropped content.
+    When `evidence_anchors` are supplied, narrows the reference text to the paragraph(s)
+    containing those anchors so unrelated cross-paragraph 2-gram collisions do not create
+    unsolvable false positives.
     """
     claim_terms = carrier_terms(claim or "")
     if not claim_terms:
         return []
     excl = set(excluded_terms or ())
-    expected = (claim_terms & carrier_terms(novel_text)) if (novel_text or "").strip() else set()
+    ref_text = (
+        _locate_evidence_paragraphs(novel_text, evidence_anchors)
+        if (novel_text or "").strip() and evidence_anchors
+        else novel_text
+    )
+    expected = (claim_terms & carrier_terms(ref_text)) if (ref_text or "").strip() else set()
     if excl:
         # Exclude speaker/character names (which normally appear as "我"/"你" in dialogue).
         expected = {t for t in expected if t not in excl and not any(t in ex for ex in excl)}

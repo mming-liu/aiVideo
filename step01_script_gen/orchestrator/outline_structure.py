@@ -398,6 +398,7 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
                     [t for _k, _i, t, _n in carriers],
                     novel_text=novel_text,
                     excluded_terms=_excl_names,
+                    evidence_anchors=quotes or ([evidence] if evidence else None),
                 )
                 if shortened or (_norm_evidence and _norm_evidence in _norm_carriers)
                 else []
