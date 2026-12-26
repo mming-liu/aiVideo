@@ -71,7 +71,9 @@ def _load_fixture() -> dict:
 @pytest.mark.parametrize(
     ("trace_name", "expect_author"),
     [
-        ("b6", True),
+        # W3.1: b6 的旧轨迹依赖“载体修订先引入 15.5s 单条声音、下一轮再缩短”
+        # 才能进 Author；新回滚守卫把该预算回归立即退回基线，旧四轮响应因此不再收敛。
+        ("b6", False),
         ("b7", False),
         ("b8", True),
         ("w1", False),
@@ -87,6 +89,8 @@ def test_p0_frozen_traces_replay_offline(monkeypatch, tmp_path: Path, trace_name
     data = _load_fixture()
     trace = data["traces"][trace_name]
     service = _ReplayService(trace["rounds"])
+    # 冻结轨迹只回放原始记录轮次；W3.1 的六轮上限由独立回归用例覆盖。
+    monkeypatch.setattr(lp, "MAX_ATTEMPTS", len(trace["rounds"]))
     monkeypatch.setattr(_text_gen, "create_service", lambda: service)
     novel_text = data["novel_text"]
 

@@ -153,7 +153,7 @@ def _replay(monkeypatch, responses):
     return SimpleNamespace(generate=generate), requests, rounds
 
 
-def test_b6_reaches_author_with_narration_delivery(monkeypatch, tmp_path):
+def test_b6_carrier_patch_over_15s_rolls_back_before_author(monkeypatch, tmp_path):
     import _text_gen
     from step01_v2 import production
 
@@ -161,47 +161,44 @@ def test_b6_reaches_author_with_narration_delivery(monkeypatch, tmp_path):
     data = json.loads(_ROUNDS.read_text(encoding="utf-8"))
     service, requests, rounds = _replay(monkeypatch, [answer, patch, data["b6_r4"]])
     monkeypatch.setattr(_text_gen, "create_service", lambda: service)
+    monkeypatch.setattr(lp, "MAX_ATTEMPTS", 3)
 
-    class AuthorReached(Exception):
-        pass
-
-    def stop(*args, **kwargs):
-        raise AuthorReached
-
-    with pytest.raises(AuthorReached):
+    with pytest.raises(ValueError, match="Frozen plan unavailable"):
         production.run_v2_chapter_pipeline(
             identity={"book_name": "样本", "book_index": 1, "chapter_index": 1},
             chapter_dir=tmp_path, novel_text=novel, two_stage_author=True,
-            author_skeleton_fn=stop, author_details_fn=stop, max_total_calls=16,
+            author_skeleton_fn=lambda *a, **k: pytest.fail("author must not run"),
+            author_details_fn=lambda *a, **k: pytest.fail("author must not run"),
+            max_total_calls=16,
         )
     assert len(requests) == 3
-    assert rounds[-1]["next_action"] == "accept"
-    voices = production.authoring_voice_index(rounds[-1]["plan_out"])
-    assert {v["id"]: v["delivery"] for v in voices if v["id"] in ("N2", "N3")} == {
-        "N2": "narration", "N3": "narration",
+    assert [row["next_action"] for row in rounds] == [
+        "carrier_repair", "regenerate_outline", "stop",
+    ]
+    assert "carrier_repair_budget_regressed" in {
+        str(p.get("code") or "") for p in rounds[1].get("problems_out") or []
     }
 
 
-def test_b7_routes_all_missing_facts_and_preserves_original_threat(monkeypatch):
+def test_b7_blocked_voice_candidates_route_to_regenerate(monkeypatch):
     novel = _load_real_b6_pair()[0]
     responses = json.loads(_ROUNDS.read_text(encoding="utf-8"))["b7_r2_r4"]
     service, requests, rounds = _replay(monkeypatch, responses)
     monkeypatch.setattr(lp, "MAX_ATTEMPTS", 3)
     result = lp.generate_lightweight_outline_result(novel, service=service)
-    assert [row["action"] for row in rounds] == ["initial", "voice_repair", "carrier_repair"]
-    targets = json.loads(requests[-1].user_prompt.split("# 待修事实\n")[1].splitlines()[0])
-    assert {t["fact_index"]: t["kind"] for t in targets} == {
-        1: "content_missing", 2: "content_missing", 9: "content_missing",
+    assert [row["action"] for row in rounds] == [
+        "initial", "regenerate_outline", "regenerate_outline",
+    ]
+    assert [str((req.json_schema or {}).get("name") or "") for req in requests] == [
+        "lightweight_outline", "lightweight_outline", "lightweight_outline",
+    ]
+    assert "lightweight_voice_unfixable" in {
+        str(p.get("code") or "") for p in rounds[0].get("problems_out") or []
     }
     assert not result["executable"]
-    assert {p["required_fact_index"] for p in rounds[-1]["problems_out"]} == {1, 2}
-    original = responses[0]["events"][5]["beats"]
-    expected = [original[1], *responses[-1]["beat_voice_edits"], original[2]]
-    lines = rounds[-1]["plan_out"]["dialogue_lines"]
-    assert lines[lines.index(original[1]["voice_text"]):][:4] == [b["voice_text"] for b in expected]
 
 
-def test_b7_supplemented_control_reaches_v2_with_all_bound_lines(monkeypatch):
+def test_b7_supplemented_control_does_not_bypass_blocked_voice_candidates(monkeypatch):
     from step01_v2 import production
 
     novel = _load_real_b6_pair()[0]
@@ -211,16 +208,16 @@ def test_b7_supplemented_control_reaches_v2_with_all_bound_lines(monkeypatch):
     assert all(edit["voice_text"] in novel for edit in additions)
     responses[-1]["beat_voice_edits"].extend(additions)
     service, requests, rounds = _replay(monkeypatch, responses)
-    bundle = production.prepare_frozen_plan(novel, service=service)
-    assert not bundle["executability_problems"]
-    assert len(requests) == 3 and rounds[-1]["next_action"] == "accept"
-    for edit in additions:
-        voice, = [v for v in bundle["voice_index"] if v["text"] == edit["voice_text"]]
-        assert voice["delivery"] == "narration"
-        assert voice["fact_refs"] == [
-            i for i, fact in enumerate(responses[0]["facts"], 1)
-            if (fact["event"], fact["beat"]) == (edit["event"], edit["beat"])
-        ]
+    monkeypatch.setattr(lp, "MAX_ATTEMPTS", 3)
+    with pytest.raises(ValueError, match="Frozen plan unavailable"):
+        production.prepare_frozen_plan(novel, service=service)
+    assert len(requests) == 3
+    assert [row["action"] for row in rounds] == [
+        "initial", "regenerate_outline", "regenerate_outline",
+    ]
+    assert "lightweight_voice_unfixable" in {
+        str(p.get("code") or "") for p in rounds[0].get("problems_out") or []
+    }
 
 
 def test_rebinding_cannot_drop_a_previously_carried_quote():

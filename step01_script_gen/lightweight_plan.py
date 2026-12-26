@@ -33,11 +33,10 @@ PLAN_MODE_UNIFIED = "unified"
 PLAN_MODES = (PLAN_MODE_UNIFIED,)
 _DEPRECATED_PLAN_MODES = frozenset({PLAN_MODE_LEGACY, PLAN_MODE_LIGHTWEIGHT})
 CONTRACT_VERSION = "lightweight_outline.v1"
-#: 逻辑请求上限：首答 + 最多一次定点声音修订（2026-11-23 主线计划 S04）。非法回答也消耗这次
-#: 修订机会，不暗中重答；底层传输重试由 provider 另计，不占这里的次数。
-MAX_ATTEMPTS = 4   # 含首答；容许「首答 → 声音微调 → 整稿重生成」或「首答 → 两次整稿重生成」
-# Phase 2（2026-12-07）：3 → 4。单次轻量大纲约 45s，旧「生成 + 内容核验 + 修复」链
-# 约 280s；多给一次整稿重生成，避免偶发一处标注错误就把整章卡在计划层。
+#: 逻辑请求上限：首答与后续定点/整稿修订共享同一额度。非法回答也消耗一次机会，
+#: 不暗中重答；底层传输重试由 provider 另计，不占这里的次数。
+MAX_ATTEMPTS = 6   # 含首答；为整稿重生成、voice_repair、carrier_repair 串行收敛留足轮次
+# R10.10-W3.1：4 → 6，仍受整章 max_total_calls=16 硬控；不放宽声音预算或内容门禁。
 
 #: 残余问题分账（不是"小说不可满足"的判定）：同一问题码只属于一类。
 RESIDUAL_CLASSES = ("budget", "structure", "source", "attribution", "claim_pending", "protocol")
@@ -2382,7 +2381,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             and _data != original
         ):
             _cr_budget = pcr.evaluate_voice_budget_joint(_data, novel_text, budget_max=budget_max)
-            if _base_budget_ok and _cr_budget["over_chapter"] and _voice_done:
+            if _base_budget_ok and not _cr_budget["feasible"]:
                 _last_problems = [_rec(
                     "carrier_repair_budget_regressed", "events",
                     "载体修订引入预算超限（%s），已回滚保留原基线" % _cr_budget["reason"],

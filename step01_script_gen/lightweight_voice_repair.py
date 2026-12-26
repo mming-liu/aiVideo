@@ -139,7 +139,183 @@ def _fact_evidence_texts(row) -> list[str]:
     return [str(e).strip() for e in (row.get("evidence") or []) if str(e).strip()]
 
 
-def _passes_fact_carrier_check(text: str, row) -> bool:
+def _claim_coverage_excluded_terms(answer) -> set[str]:
+    """说话人/角色名不属于需要念出的 claim 实词（与验收侧同一口径）."""
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import norm_carrier_text
+
+    if not isinstance(answer, dict):
+        return set()
+    out: set[str] = set()
+    for item in answer.get("characters") or []:
+        name = item.get("name") if isinstance(item, dict) else item
+        token = norm_carrier_text(str(name or ""))
+        if token:
+            out.add(token)
+    for event in answer.get("events") or []:
+        if not isinstance(event, dict):
+            continue
+        for beat in event.get("beats") or []:
+            if not isinstance(beat, dict):
+                continue
+            kind = str(beat.get("voice_kind") or "").strip()
+            if kind == "dialogue" or (
+                    kind == "narration"
+                    and beat.get("voice_delivery") == "inner_monologue"):
+                token = norm_carrier_text(str(beat.get("speaker") or ""))
+                if token:
+                    out.add(token)
+    return out
+
+
+def _claim_evidence_anchors(evidence: str, *, has_dialogue_carrier: bool):
+    """与 `outline_structure._voice_carrier_truncation_records` 同源的局部锚点."""
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import (
+        evidence_quotes,
+        norm_carrier_text,
+        parse_evidence_quotes,
+    )
+
+    raw = str(evidence or "")
+    closed_spans = [
+        sp for sp in parse_evidence_quotes(raw, min_norm_len=2) if sp.get("closed")
+    ]
+    if has_dialogue_carrier and closed_spans:
+        quotes = [str(sp.get("text") or "").strip() for sp in closed_spans]
+    else:
+        quotes = [str(q).strip() for q in evidence_quotes(raw) if str(q).strip()]
+        if not has_dialogue_carrier and closed_spans and raw.strip():
+            if norm_carrier_text(raw) != "".join(
+                    str(sp.get("norm") or "") for sp in closed_spans):
+                quotes = [raw.strip()]
+    quotes = [q for q in quotes if q]
+    if not quotes and raw.strip():
+        quotes = [raw.strip()]
+    return quotes or ([raw] if raw else None)
+
+
+def _attach_claim_coverage_context(answer, rows: list[dict]) -> None:
+    """把同源局部锚点与共同承载文本挂到待修订行上，供候选过滤时复用."""
+    facts = answer.get("facts") if isinstance(answer, dict) else None
+    facts = facts if isinstance(facts, list) else []
+    excluded = _claim_coverage_excluded_terms(answer)
+    carriers_by_fact: dict[int, list[dict]] = {}
+    for row in rows:
+        for binding in row.get("fact_bindings") or []:
+            if not isinstance(binding, dict):
+                continue
+            fact_index = binding.get("fact_index")
+            if isinstance(fact_index, int) and not isinstance(fact_index, bool):
+                carriers_by_fact.setdefault(fact_index, []).append(row)
+
+    fact_contexts: dict[int, dict] = {}
+    for fact_index, carriers in carriers_by_fact.items():
+        if not (1 <= fact_index <= len(facts)):
+            continue
+        fact = facts[fact_index - 1]
+        if not isinstance(fact, dict):
+            continue
+        evidence = str(fact.get("evidence") or "")
+        has_dialogue = any(
+            str(carrier.get("kind") or "") == "dialogue" for carrier in carriers
+        )
+        fact_contexts[fact_index] = {
+            "evidence": evidence,
+            "anchors": _claim_evidence_anchors(
+                evidence, has_dialogue_carrier=has_dialogue),
+        }
+
+    for row in rows:
+        row["_claim_excluded_terms"] = excluded
+        contexts = []
+        for binding in row.get("fact_bindings") or []:
+            fact_index = binding.get("fact_index") if isinstance(binding, dict) else None
+            fact_context = fact_contexts.get(fact_index)
+            if fact_context is None:
+                contexts.append(None)
+                continue
+            contexts.append({
+                "claim": str(binding.get("claim") or ""),
+                "evidence": fact_context["evidence"],
+                "anchors": fact_context["anchors"],
+                "other_texts": [
+                    str(carrier.get("text") or "")
+                    for carrier in carriers_by_fact.get(fact_index, [])
+                    if carrier is not row
+                ],
+            })
+        row["_claim_coverage_contexts"] = contexts
+
+
+def _fallback_claim_coverage_contexts(row, evidence_anchors=None) -> list[dict | None]:
+    """未经过 `_attach_claim_coverage_context` 的调用方：只按本行的绑定构造上下文."""
+    bindings = row.get("fact_bindings")
+    evidence_all = row.get("evidence") or []
+    if not isinstance(bindings, list) or not bindings:
+        return []
+    out: list[dict | None] = []
+    for index, binding in enumerate(bindings):
+        if not isinstance(binding, dict):
+            out.append(None)
+            continue
+        evidence = str(evidence_all[index] if index < len(evidence_all) else "")
+        anchors = (
+            list(evidence_anchors) if evidence_anchors is not None
+            else _claim_evidence_anchors(
+                evidence, has_dialogue_carrier=(row.get("kind") == "dialogue"))
+        )
+        out.append({
+            "claim": str(binding.get("claim") or ""),
+            "evidence": evidence,
+            "anchors": anchors,
+            "other_texts": [],
+        })
+    return out
+
+
+def _claim_voice_coverage_rejects(
+        text: str, context: dict | None, novel_text: str,
+        excluded_terms: set[str] | None) -> bool:
+    """候选替换后是否会触发验收同源的 claim 实词覆盖缺口."""
+    if not isinstance(context, dict) or not novel_text:
+        return False
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import (
+        evaluate_claim_voice_coverage,
+        norm_carrier_text,
+    )
+
+    carriers = [
+        *[str(item or "") for item in (context.get("other_texts") or ())],
+        str(text or ""),
+    ]
+    anchors = [
+        str(anchor or "").strip()
+        for anchor in (context.get("anchors") or ())
+        if str(anchor or "").strip()
+    ]
+    joined_norm = norm_carrier_text("\n".join(carriers))
+    quote_norms = [norm_carrier_text(anchor) for anchor in anchors]
+    carrier_norms = [norm_carrier_text(carrier) for carrier in carriers]
+    shortened = any(
+        carrier_norm and quote_norm
+        and carrier_norm in quote_norm and quote_norm not in joined_norm
+        for carrier_norm in carrier_norms
+        for quote_norm in quote_norms
+    )
+    evidence_norm = norm_carrier_text(str(context.get("evidence") or ""))
+    if not (shortened or (evidence_norm and evidence_norm in joined_norm)):
+        return False
+    return bool(evaluate_claim_voice_coverage(
+        str(context.get("claim") or ""),
+        carriers,
+        novel_text=novel_text,
+        excluded_terms=excluded_terms,
+        evidence_anchors=anchors or None,
+    ))
+
+
+def _passes_fact_carrier_check(
+        text: str, row, *, novel_text: str = "", excluded_terms: set[str] | None = None,
+        evidence_anchors=None) -> bool:
     """候选是否通过与验收同源的事实声载体完整性校验（防截头/去尾丢核心事实）."""
     if not row.get("claims"):
         return True
@@ -156,12 +332,29 @@ def _passes_fact_carrier_check(text: str, row) -> bool:
                 ev_str = str(ev or "").strip()
                 if ev_str and voice_carrier_truncation_reason(text, claim, ev_str):
                     return False
-        return True
-    claim_joined = "；".join(str(c) for c in (row.get("claims") or []) if c)
-    for ev in (row.get("evidence") or []):
-        ev_str = str(ev or "").strip()
-        if ev_str and voice_carrier_truncation_reason(text, claim_joined, ev_str):
-            return False
+    else:
+        claim_joined = "；".join(str(c) for c in (row.get("claims") or []) if c)
+        for ev in (row.get("evidence") or []):
+            ev_str = str(ev or "").strip()
+            if ev_str and voice_carrier_truncation_reason(text, claim_joined, ev_str):
+                return False
+    if novel_text:
+        contexts = row.get("_claim_coverage_contexts")
+        if not isinstance(contexts, list) or not contexts:
+            contexts = _fallback_claim_coverage_contexts(
+                row, evidence_anchors=evidence_anchors)
+        elif evidence_anchors is not None:
+            contexts = [
+                dict(context, anchors=evidence_anchors) if isinstance(context, dict) else context
+                for context in contexts
+            ]
+        terms = (
+            excluded_terms if excluded_terms is not None
+            else row.get("_claim_excluded_terms")
+        )
+        for context in contexts:
+            if _claim_voice_coverage_rejects(text, context, novel_text, terms):
+                return False
     return True
 
 
@@ -285,6 +478,7 @@ def voices(answer, ids=None):
                          "sec": round(_estimate_duration(text), 2),
                          "single_sec": check["est_sec"], "playable": check["representable"],
                          "representable": check["representable"]})
+    _attach_claim_coverage_context(answer, rows)
     return rows
 
 
@@ -564,7 +758,8 @@ def _sources(row, novel, characters):
 
 
 def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, cap, evidence_texts,
-                    require_full_evidence_over=None, closed_grace_over=None):
+                    require_full_evidence_over=None, closed_grace_over=None, *,
+                    novel_text="", excluded_terms=None):
     raw = paragraph[start:end]
     lead = len(raw) - len(raw.lstrip())
     trail = len(raw) - len(raw.rstrip())
@@ -594,7 +789,8 @@ def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, 
             and check["est_sec"] > float(closed_grace_over) + 1e-9
             and not closed):
         return None
-    fact_ok = _passes_fact_carrier_check(text, row)
+    fact_ok = _passes_fact_carrier_check(
+        text, row, novel_text=novel_text, excluded_terms=excluded_terms)
     if row.get("claims") and (row.get("fact_bindings") or row.get("evidence")) and not fact_ok:
         return None
     full_ev = _covers_fact_evidence(text, row)
@@ -640,6 +836,14 @@ def _candidate_records(row, novel, characters=None, cap=None, *,
     cap = single_shot_sec() if cap is None else cap
     characters = ([row.get("speaker")] if characters is None and row.get("speaker")
                   else list(characters or []))
+    excluded_terms = row.get("_claim_excluded_terms")
+    if excluded_terms is None:
+        from step01_script_gen.plan_feasibility_parts.evidence_diag import norm_carrier_text
+
+        excluded_terms = {
+            token for token in (norm_carrier_text(str(name or "")) for name in characters)
+            if token
+        }
     lines = novel.splitlines()
     sources, notes = _sources(row, novel, characters)
     evidence_texts = [str(e) for e in (row.get("evidence") or []) if e]
@@ -653,7 +857,8 @@ def _candidate_records(row, novel, characters=None, cap=None, *,
             cand = _make_candidate(lines[line_no], line_no, s, e, row, quote, origin,
                                    anchor, cap, evidence_texts,
                                    require_full_evidence_over=require_full_evidence_over,
-                                   closed_grace_over=closed_grace_over)
+                                   closed_grace_over=closed_grace_over,
+                                   novel_text=novel, excluded_terms=excluded_terms)
             if cand is not None:
                 seen.add(key)
                 out.append(cand)

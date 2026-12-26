@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from step01_script_gen import lightweight_plan as lp
+from step01_script_gen import lightweight_voice_repair as vr
 from step01_script_gen import plan_carrier_repair as pcr
 
 _FIXTURE = Path(__file__).resolve().parent / "fixtures" / "r10_10_w3_planning_traces.json"
@@ -152,10 +153,10 @@ def test_p4_problem_identity_distinguishes_same_code_different_fact_or_line():
 @pytest.mark.parametrize(
     ("trace_name", "expected_codes"),
     [
-        # b7 keeps real missing carrier truncation; w1/w2 now detect replan_required
-        # and route R4 to regenerate_outline instead of doomed carrier_repair, so
-        # the archived historical R4 carrier-patch JSON is rejected as missing events.
-        ("b7", {"carrier_fact_voice_truncated"}),
+        # W3.1 blocks all doomed voice candidates first, so b7/w1/w2 re-enter
+        # regenerate_outline earlier; the archived later carrier-patch JSON is
+        # then consumed as an outline answer and rejected as missing events.
+        ("b7", {"lightweight_events_missing"}),
         ("w1", {"lightweight_events_missing"}),
         ("w2", {"lightweight_events_missing"}),
     ],
@@ -169,6 +170,7 @@ def test_p0_hardening_exact_last_round_codes(monkeypatch, trace_name: str, expec
     data = json.loads(_FIXTURE.read_text(encoding="utf-8"))
     trace = data["traces"][trace_name]
     responses = [json.dumps(r["response"], ensure_ascii=False) for r in trace["rounds"]]
+    monkeypatch.setattr(lp, "MAX_ATTEMPTS", len(responses))
     rounds: list[dict] = []
     calls: list[int] = []
     monkeypatch.setattr(outline, "round_archive_writer", lambda: rounds.append)
@@ -347,3 +349,393 @@ def test_p2_p3_counterfactual_legal_control_passes_production_entry(monkeypatch)
         novel, service=SimpleNamespace(generate=lambda _r: SimpleNamespace(success=True, text=json.dumps(ans, ensure_ascii=False))),
     )
     assert res["executable"] is True, f"counterfactual should pass: {res.get('problems')}"
+
+
+def test_w3_1_max_attempts_allows_voice_then_carrier_rounds():
+    assert lp.MAX_ATTEMPTS == 6
+
+
+def _w3_1_blocked_candidate_case() -> tuple[str, dict]:
+    """R1 D9-isomorphic: only a late clause carries one of three quote-bound terms."""
+    quote = (
+        "你赶紧收好银票，沿着河岸一路往前走过那座石桥，再穿过城南的两条长巷，"
+        "绕过旧庙后的菜园和打谷场，又沿着土坡走到河边看清水势，等到渡船靠岸问明船夫，"
+        "再到南城那家老车行里雇货车，天黑以前赶回城来复命。"
+    )
+    novel = f"甲沉声道：“{quote}”\n当天夜里，甲带人到渡口会合。\n"
+    answer = {
+        "characters": ["甲"],
+        "emotional_arc": "急切",
+        "climax": "甲吩咐取货",
+        "end_hook": "甲带人离开",
+        "omittable": [],
+        "fatal_victims": [],
+        "events": [{
+            "summary": "甲吩咐取货",
+            "beats": [{
+                "text": "甲吩咐取货",
+                "purpose": "交代任务",
+                "source": f"甲沉声道：“{quote}”",
+                "voice_kind": "dialogue",
+                "voice_text": quote,
+                "speaker": "甲",
+                "voice_delivery": "spoken",
+            }],
+        }],
+        "facts": [{
+            "claim": "甲取银票，雇货车，再去渡口。",
+            "evidence": f"甲沉声道：“{quote}”",
+            "event": 1,
+            "beat": 1,
+            "carrier": "voice",
+        }],
+    }
+    return novel, answer
+
+
+def test_w3_1_r1_d9_isomorphic_candidates_blocked_before_voice_round(monkeypatch):
+    novel, answer = _w3_1_blocked_candidate_case()
+    ctx = vr.prepare(answer, novel, budget_max=170.0)
+    assert ctx is not None and ctx["scope"] == "replace"
+    row = ctx["rows"][0]
+    assert vr.row_unrepresentable(row) is True
+    assert row["replacements"] == []
+    assert row["_pool"] == []
+    assert [item["id"] for item in ctx["blocked"]] == ["D1"]
+
+    from step01_script_gen import outline
+
+    rounds: list[dict] = []
+    monkeypatch.setattr(outline, "round_archive_writer", lambda: rounds.append)
+    monkeypatch.setattr(lp, "MAX_ATTEMPTS", 2)
+    schemas: list[str] = []
+
+    class _Replay:
+        def generate(self, req):
+            schemas.append(str((req.json_schema or {}).get("name") or ""))
+            return SimpleNamespace(
+                success=True,
+                text=json.dumps(answer, ensure_ascii=False),
+                call_id=f"offline-{len(schemas)}",
+                error="",
+            )
+
+    res = lp.generate_lightweight_outline_result(
+        novel, service=_Replay(), budget_max=170.0)
+    assert not res["executable"]
+    assert schemas == ["lightweight_outline", "lightweight_outline"]
+    assert [item["action"] for item in res["revision"]["actions"]] == [
+        lp.ACTION_INITIAL, lp.ACTION_REGENERATE]
+    assert rounds[0]["next_action"] == lp.ACTION_REGENERATE
+
+
+def _w3_1_voice_then_carrier_case() -> tuple[str, dict, str, str]:
+    """R4 D1-isomorphic: a legal short replacement exists, and a carrier issue remains."""
+    quote = (
+        "你赶紧收好银票，沿着河岸一路往前走过那座石桥，再穿过城南的两条长巷，"
+        "绕过旧庙后的菜园和打谷场，又沿着土坡走到河边看清水势，等到渡船靠岸问明船夫，"
+        "再到南城那家老车行里雇货车，天黑以前赶回城来复命。"
+    )
+    reply = "我愿意。我们一同前往渡口吧。"
+    noise_a = "岸边有人挑着竹筐慢慢走过，远处炊烟升起，街巷逐渐安静下来。"
+    noise_b = "傍晚的钟声传过河面，几只水鸟掠过船头，岸边的灯火次第亮起。"
+    noise_c = "他们把货物送到镇上的镖局，再取回盖了印的收执，装在木匣里带走。"
+    novel = (
+        f"甲沉声道：“{quote}”\n乙答道：“{reply}”\n"
+        f"{noise_a}\n{noise_b}\n{noise_c}\n"
+    )
+    answer = {
+        "characters": ["甲", "乙"],
+        "emotional_arc": "急切",
+        "climax": "甲吩咐取货",
+        "end_hook": "乙答应同行",
+        "omittable": [],
+        "fatal_victims": [],
+        "events": [
+            {
+                "summary": "甲吩咐取货",
+                "beats": [{
+                    "text": "甲吩咐取货",
+                    "purpose": "交代任务",
+                    "source": f"甲沉声道：“{quote}”",
+                    "voice_kind": "dialogue",
+                    "voice_text": quote,
+                    "speaker": "甲",
+                    "voice_delivery": "spoken",
+                }],
+            },
+            {
+                "summary": "乙答应同行",
+                "beats": [{
+                    "text": "乙答应同行",
+                    "purpose": "回应",
+                    "source": f"乙答道：“{reply}”",
+                    "voice_kind": "dialogue",
+                    "voice_text": "我愿意。",
+                    "speaker": "乙",
+                    "voice_delivery": "spoken",
+                }],
+            },
+        ],
+        "facts": [
+            {
+                "claim": "甲取银票、雇货车，送到镇上的镖局。",
+                "evidence": f"甲沉声道：“{quote}”",
+                "event": 1,
+                "beat": 1,
+                "carrier": "voice",
+            },
+            {
+                "claim": "乙愿意与甲一同前往渡口。",
+                "evidence": f"乙答道：“{reply}”",
+                "event": 2,
+                "beat": 1,
+                "carrier": "voice",
+            },
+        ],
+    }
+    return novel, answer, quote, reply
+
+
+def test_w3_1_r4_d1_isomorphic_voice_repair_then_carrier_repair_converges(monkeypatch):
+    novel, answer, _quote, reply = _w3_1_voice_then_carrier_case()
+    ctx = vr.prepare(answer, novel, budget_max=170.0)
+    assert ctx is not None and ctx["blocked"] == []
+    row = ctx["rows"][0]
+    assert row["replacements"], "local evidence anchors must keep the legal D1 candidate"
+    chosen = row["replacements"][0]
+    responses = [
+        answer,
+        {"edits": [{"id": "D1", "text": chosen}], "unfixable": []},
+        {
+            "beat_voice_edits": [{
+                "event": 2,
+                "beat": 1,
+                "voice_kind": "dialogue",
+                "speaker": "乙",
+                "voice_text": reply,
+            }],
+            "fact_edits": [],
+            "unfixable": [],
+        },
+    ]
+    schemas: list[str] = []
+    rounds: list[dict] = []
+
+    class _Replay:
+        def generate(self, req):
+            schemas.append(str((req.json_schema or {}).get("name") or ""))
+            payload = responses[len(schemas) - 1]
+            return SimpleNamespace(
+                success=True,
+                text=json.dumps(payload, ensure_ascii=False),
+                call_id=f"offline-{len(schemas)}",
+                error="",
+            )
+
+    from step01_script_gen import outline
+
+    monkeypatch.setattr(outline, "round_archive_writer", lambda: rounds.append)
+    res = lp.generate_lightweight_outline_result(
+        novel, service=_Replay(), budget_max=170.0)
+    assert res["executable"] is True, res.get("failure")
+    assert schemas == [
+        "lightweight_outline", "lightweight_voice_edits", "plan_carrier_repair"]
+    assert [item["action"] for item in res["revision"]["actions"]] == [
+        lp.ACTION_INITIAL, lp.ACTION_VOICE_REPAIR, lp.ACTION_CARRIER_REPAIR]
+    assert [item["next_action"] for item in rounds] == [
+        lp.ACTION_VOICE_REPAIR, lp.ACTION_CARRIER_REPAIR, "accept"]
+    assert res["plan"]["dialogue_lines"] == [chosen, reply]
+
+
+def _w3_1_single_over_cap_case() -> tuple[str, dict, dict]:
+    question = "你愿不愿同行？"
+    reply = (
+        "我愿意与你同行，我们先去东街把银票收好，再到南门雇一辆货车装货，"
+        "随后沿着河岸走过石桥，绕过旧庙去到渡口，天黑以前把这些东西全都送回城中复命。"
+    )
+    novel = f"甲问道：“{question}”乙答道：“{reply}”"
+    answer = {
+        "characters": ["甲", "乙"],
+        "emotional_arc": "平和",
+        "climax": "甲问同行",
+        "end_hook": "乙答应",
+        "omittable": [],
+        "fatal_victims": [],
+        "events": [{
+            "summary": "甲问乙答",
+            "beats": [
+                {
+                    "text": "甲发问",
+                    "purpose": "询问",
+                    "source": f"甲问道：“{question}”",
+                    "voice_kind": "dialogue",
+                    "voice_text": question,
+                    "speaker": "甲",
+                    "voice_delivery": "spoken",
+                },
+                {
+                    "text": "乙点头",
+                    "purpose": "回应",
+                    "source": f"乙答道：“{reply}”",
+                    "voice_kind": "none",
+                    "voice_text": "",
+                    "speaker": "",
+                    "voice_delivery": "spoken",
+                },
+            ],
+        }],
+        "facts": [{
+            "claim": "甲询问乙是否愿意同行，乙愿意并安排收银票、雇货车、过桥去渡口，天黑前回城。",
+            "evidence": novel,
+            "event": 1,
+            "beat": 1,
+            "carrier": "voice",
+        }],
+    }
+    patch = {
+        "fact_edits": [{
+            "fact_index": 1,
+            "carrier": "voice",
+            "event": 1,
+            "beat": 1,
+            "carriers": [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}],
+        }],
+        "beat_voice_edits": [{
+            "event": 1,
+            "beat": 2,
+            "voice_kind": "dialogue",
+            "speaker": "乙",
+            "voice_text": reply,
+        }],
+        "unfixable": [],
+    }
+    return novel, answer, patch
+
+
+def _w3_1_chapter_over_budget_case() -> tuple[str, dict, dict]:
+    question = "你愿不愿同行？"
+    reply = "我愿意与你同行。"
+    numerals = ["一", "二", "三", "四", "五", "六", "七", "八", "九", "十", "十一", "十二"]
+    long_line = (
+        "晨雾笼罩长街，旅人推门走出驿站，沿着河岸向前走去，在石桥边停下脚步，"
+        "绕过旧庙与菜园，穿过长巷到城门。"
+    )
+    short_line = (
+        "晨雾笼罩长街，旅人推门走出驿站，沿着河岸向前走去，在石桥边停下脚步，"
+        "绕过旧庙与菜园，穿过长巷。"
+    )
+    lines = [
+        "第" + numerals[index] + "段，" + (long_line if index < 4 else short_line)
+        for index in range(12)
+    ]
+    novel = (
+        f"甲问道：“{question}”乙答道：“{reply}”\n"
+        + "\n".join(lines) + "\n"
+    )
+    beats = [
+        {
+            "text": "甲发问",
+            "purpose": "询问",
+            "source": f"甲问道：“{question}”",
+            "voice_kind": "dialogue",
+            "voice_text": question,
+            "speaker": "甲",
+            "voice_delivery": "spoken",
+        },
+        {
+            "text": "乙点头",
+            "purpose": "回应",
+            "source": f"乙答道：“{reply}”",
+            "voice_kind": "none",
+            "voice_text": "",
+            "speaker": "",
+            "voice_delivery": "spoken",
+        },
+    ]
+    beats.extend(
+        {
+            "text": f"旁白{index + 1}",
+            "purpose": "铺垫",
+            "source": line,
+            "voice_kind": "narration",
+            "voice_text": line,
+            "speaker": "",
+            "voice_delivery": "narration",
+        }
+        for index, line in enumerate(lines)
+    )
+    answer = {
+        "characters": ["甲", "乙"],
+        "emotional_arc": "平和",
+        "climax": "甲问同行",
+        "end_hook": "乙答应",
+        "omittable": [],
+        "fatal_victims": [],
+        "events": [{"summary": "甲问乙答", "beats": beats}],
+        "facts": [{
+            "claim": "甲询问乙是否愿意同行，乙愿意与甲同行。",
+            "evidence": f"甲问道：“{question}”乙答道：“{reply}”",
+            "event": 1,
+            "beat": 1,
+            "carrier": "voice",
+        }],
+    }
+    patch = {
+        "fact_edits": [{
+            "fact_index": 1,
+            "carrier": "voice",
+            "event": 1,
+            "beat": 1,
+            "carriers": [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}],
+        }],
+        "beat_voice_edits": [{
+            "event": 1,
+            "beat": 2,
+            "voice_kind": "dialogue",
+            "speaker": "乙",
+            "voice_text": reply,
+        }],
+        "unfixable": [],
+    }
+    return novel, answer, patch
+
+
+def _w3_1_run_budget_regression(monkeypatch, case):
+    novel, answer, patch = case
+    rounds: list[dict] = []
+    schemas: list[str] = []
+    responses = [answer, patch]
+
+    class _Replay:
+        def generate(self, req):
+            schemas.append(str((req.json_schema or {}).get("name") or ""))
+            payload = responses[len(schemas) - 1]
+            return SimpleNamespace(
+                success=True,
+                text=json.dumps(payload, ensure_ascii=False),
+                call_id=f"offline-{len(schemas)}",
+                error="",
+            )
+
+    from step01_script_gen import outline
+
+    monkeypatch.setattr(outline, "round_archive_writer", lambda: rounds.append)
+    monkeypatch.setattr(lp, "MAX_ATTEMPTS", 2)
+    res = lp.generate_lightweight_outline_result(
+        novel, service=_Replay(), budget_max=170.0)
+    assert not res["executable"]
+    assert schemas == ["lightweight_outline", "plan_carrier_repair"]
+    assert [item["action"] for item in res["revision"]["actions"]] == [
+        lp.ACTION_INITIAL, lp.ACTION_CARRIER_REPAIR]
+    assert "carrier_repair_budget_regressed" in {
+        str(item.get("code") or "") for item in (rounds[-1].get("problems_out") or [])
+    }
+
+
+def test_w3_1_single_shot_over_15s_carrier_patch_rolls_back(monkeypatch):
+    _w3_1_run_budget_regression(monkeypatch, _w3_1_single_over_cap_case())
+
+
+def test_w3_1_chapter_over_170s_carrier_patch_rolls_back(monkeypatch):
+    _w3_1_run_budget_regression(monkeypatch, _w3_1_chapter_over_budget_case())
