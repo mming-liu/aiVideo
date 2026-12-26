@@ -361,3 +361,122 @@ def test_runner_v1_frozen_plan_overrides_env_engine_v2(tmp_path: Path):
     assert run_log["engine"] == "v1"
     assert run_log["planning_calls"] == 0
     assert run_log["dry_run_ok"] is True
+
+
+def _dur_voice_rows(count: int, *, estimated_ms: int, beat_count: int) -> dict:
+    """Synthetic plan bundle rows in the shape produced by authoring_voice_index()."""
+    rows = [
+        {
+            "id": f"N{idx}",
+            "kind": "narration",
+            "delivery": "narration",
+            "speaker_name": "",
+            "text": "旁白" * 4,
+            "symbol_count": 8,
+            "estimated_full_duration_ms": estimated_ms,
+            "beats": [idx + 1],
+        }
+        for idx in range(count)
+    ]
+    return {"beats": [f"节拍{i}" for i in range(beat_count)], "voice_index": rows}
+
+
+def test_plan_duration_floor_blocks_when_pure_voice_exceeds_ceiling(monkeypatch):
+    from step01_v2 import production as prod_mod
+
+    monkeypatch.setattr(prod_mod, "_effective_duration_limits", lambda: (170.0, 15.0))
+    # 20 voices * (8500 + 500 start allowance + 300 window margin) = 186000ms > 170000ms.
+    bundle = _dur_voice_rows(20, estimated_ms=8500, beat_count=20)
+    problems = prod_mod.validate_plan_executability(bundle)
+    floor_problems = [p for p in problems if p["code"] == "plan_voice_floor_exceeds_ceiling"]
+    assert len(floor_problems) == 1
+    issue = floor_problems[0]
+    assert issue["responsibility"] == "planning_layer"
+    assert issue["voice_floor_ms"] == 186000
+    assert issue["chapter_ceiling_ms"] == 170000
+    assert issue["deficit_ms"] == 16000
+    assert issue["voice_count"] == 20
+    assert issue["voice_window_count"] == 20
+    assert not any(p["code"] == "plan_silent_beat_budget_infeasible" for p in problems)
+
+
+def test_plan_duration_floor_blocks_dense_silent_beats(monkeypatch):
+    from step01_v2 import production as prod_mod
+
+    monkeypatch.setattr(prod_mod, "_effective_duration_limits", lambda: (100.0, 15.0))
+    # 10 * (8700 + 800) = 95000ms / 100000ms = 95% > 90%, with 2 silent beats.
+    ratio_bundle = _dur_voice_rows(10, estimated_ms=8700, beat_count=12)
+    ratio_problems = [
+        p for p in prod_mod.validate_plan_executability(ratio_bundle)
+        if p["code"] == "plan_silent_beat_budget_infeasible"
+    ]
+    assert len(ratio_problems) == 1
+    ratio_issue = ratio_problems[0]
+    assert ratio_issue["voice_floor_ms"] == 95000
+    assert ratio_issue["chapter_ceiling_ms"] == 100000
+    assert ratio_issue["remaining_budget_ms"] == 5000
+    assert ratio_issue["silent_beat_count"] == 2
+    assert ratio_issue["voice_floor_ratio_bp"] == 9500
+    assert ratio_issue["ratio_over_90"] is True
+    assert ratio_issue["merge_half_infeasible"] is False
+
+    # 8 * (10450 + 800) = 90000ms (exactly 90%, not over), 8 silent beats,
+    # remaining 10000ms < ceil(8/2)*3500 = 14000ms -> still blocked.
+    merge_bundle = _dur_voice_rows(8, estimated_ms=10450, beat_count=16)
+    merge_problems = [
+        p for p in prod_mod.validate_plan_executability(merge_bundle)
+        if p["code"] == "plan_silent_beat_budget_infeasible"
+    ]
+    assert len(merge_problems) == 1
+    merge_issue = merge_problems[0]
+    assert merge_issue["voice_floor_ms"] == 90000
+    assert merge_issue["remaining_budget_ms"] == 10000
+    assert merge_issue["silent_beat_count"] == 8
+    assert merge_issue["voice_floor_ratio_bp"] == 9000
+    assert merge_issue["ratio_over_90"] is False
+    assert merge_issue["merge_half_infeasible"] is True
+    assert merge_issue["merge_half_silent_floor_ms"] == 14000
+    assert merge_issue["max_silent_shots"] == 2
+
+
+def test_plan_voice_floor_budget_splits_on_legal_spans_and_counts_margins():
+    from math import ceil
+
+    from step01_script_gen.timecode import _estimate_duration
+    from step01_v2.production import plan_voice_floor_budget
+
+    text = "甲" * 20 + "。"
+    spans = [[0, 12], [12, len(text)]]
+    bundle = {
+        "beats": ["节拍1"],
+        "voice_index": [{
+            "id": "N1",
+            "delivery": "narration",
+            "speaker_name": "",
+            "text": text,
+            "beats": [1],
+            "legal_split_spans": spans,
+            "must_split_across_shots": True,
+            "min_shots": 2,
+        }],
+    }
+    metrics = plan_voice_floor_budget(bundle)
+    expected = (
+        sum(ceil(float(_estimate_duration(text[s:e]) or 0.0) * 1000) for s, e in spans)
+        + 500
+        + 2 * 300
+    )
+    assert metrics["voice_count"] == 1
+    assert metrics["voice_window_count"] == 2
+    assert metrics["voice_floor_ms"] == expected
+    assert metrics["silent_beat_count"] == 0
+    assert prod_validate_floor(bundle) == []
+
+
+def prod_validate_floor(bundle: dict) -> list:
+    from step01_v2.production import validate_plan_executability
+
+    return [
+        p for p in validate_plan_executability(bundle)
+        if p["code"].startswith("plan_voice_floor") or p["code"] == "plan_silent_beat_budget_infeasible"
+    ]

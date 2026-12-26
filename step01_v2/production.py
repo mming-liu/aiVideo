@@ -50,6 +50,10 @@ DIRECTOR_IR_FILENAME = "director_ir.json"
 DIRECTOR_IR_BLOCKED_FILENAME = "director_ir.blocked.json"
 DIRECTOR_HANDOFF_FILENAME = "director_handoff.json"
 
+# Deterministic duration-floor accounting shared by plan admission and chapter trim.
+SPEECH_WINDOW_TAIL_MARGIN_MS = 300
+PLAN_VOICE_START_ALLOWANCE_MS = 500
+
 
 def _strip_json_fences(raw: str) -> str:
     text = str(raw or "").strip()
@@ -304,7 +308,163 @@ def validate_plan_executability(plan_bundle: dict) -> list[dict]:
                 "invalid_beats": invalid,
                 "detail": f"Required voice {vid} references invalid beat index(es) {invalid} (beat_count={beat_count})",
             })
+    budget = plan_voice_floor_budget(plan_bundle)
+    ceiling_ms = int(budget["chapter_ceiling_ms"])
+    if ceiling_ms > 0:
+        if budget["voice_floor_ms"] > ceiling_ms:
+            problems.append({
+                "code": "plan_voice_floor_exceeds_ceiling",
+                "responsibility": "planning_layer",
+                "entity_id": "",
+                "path": "plan.voice_index",
+                "voice_floor_ms": int(budget["voice_floor_ms"]),
+                "chapter_ceiling_ms": ceiling_ms,
+                "deficit_ms": int(budget["voice_floor_ms"]) - ceiling_ms,
+                "voice_count": int(budget["voice_count"]),
+                "voice_window_count": int(budget["voice_window_count"]),
+                "detail": (
+                    f"Plan voice floor {budget['voice_floor_ms']}ms exceeds chapter ceiling "
+                    f"{ceiling_ms}ms (deficit_ms={budget['voice_floor_ms'] - ceiling_ms}; "
+                    f"voices={budget['voice_count']}, windows={budget['voice_window_count']})"
+                ),
+            })
+        elif budget["silent_beat_count"] > 0 and (
+            budget["merge_half_infeasible"]
+            or (budget["ratio_over_90"] and budget["silent_beat_count"] >= 2)
+        ):
+            problems.append({
+                "code": "plan_silent_beat_budget_infeasible",
+                "responsibility": "planning_layer",
+                "entity_id": "",
+                "path": "plan.shot_beats",
+                **{
+                    key: budget[key]
+                    for key in (
+                        "voice_floor_ms", "chapter_ceiling_ms", "remaining_budget_ms",
+                        "voice_count", "voice_window_count", "beat_count", "voiced_beat_count",
+                        "silent_beat_count", "min_non_final_ms", "max_silent_shots",
+                        "merge_half_silent_floor_ms", "voice_floor_ratio_bp",
+                        "ratio_over_90", "merge_half_infeasible",
+                    )
+                },
+                "detail": (
+                    f"Plan voice floor {budget['voice_floor_ms']}ms leaves "
+                    f"{budget['remaining_budget_ms']}ms for {budget['silent_beat_count']} silent "
+                    f"beat(s); min_shot_floor={budget['min_non_final_ms']}ms, "
+                    f"merge_half_floor={budget['merge_half_silent_floor_ms']}ms, "
+                    f"max_silent_shots={budget['max_silent_shots']}, "
+                    f"voice_floor_ratio_bp={budget['voice_floor_ratio_bp']}"
+                ),
+            })
     return problems
+
+
+def plan_voice_floor_budget(plan_bundle: dict) -> dict:
+    """Arithmetic-only duration floor for a frozen plan (zero model calls, no content rules).
+
+    Each estimable voice contributes its estimated speech duration(s). A legal
+    split voice contributes one window per ``legal_split_spans`` piece. Per-voice
+    lead allowance and per-window tail margin mirror the deterministic chapter
+    trim accounting. Silent beats are the plan beats not referenced by any voice.
+    """
+    from math import ceil
+
+    from step01_script_gen.quality_issues import MIN_SHOT_DURATION_SEC
+    from step01_script_gen.timecode import _estimate_duration
+
+    rows = plan_bundle.get("voice_index") if isinstance(plan_bundle, dict) else None
+    rows = rows if isinstance(rows, list) else []
+    beats = plan_bundle.get("beats") if isinstance(plan_bundle, dict) else None
+    beat_count = len(beats) if isinstance(beats, list) else 0
+
+    voice_count = 0
+    window_count = 0
+    speech_need_ms = 0
+    voiced_beats: set[int] = set()
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for beat in row.get("beats") or []:
+            if type(beat) is int and 1 <= beat <= beat_count:
+                voiced_beats.add(beat)
+        text = row.get("text")
+        raw_spans = row.get("legal_split_spans")
+        pieces: list[str] = []
+        if isinstance(text, str) and text.strip():
+            spans: list[tuple[int, int]] | None = None
+            if isinstance(raw_spans, list) and raw_spans:
+                candidate_spans: list[tuple[int, int]] = []
+                cursor = 0
+                for pair in raw_spans:
+                    if (not isinstance(pair, (list, tuple)) or len(pair) != 2
+                            or type(pair[0]) is not int or type(pair[1]) is not int
+                            or pair[0] != cursor or not (pair[0] < pair[1] <= len(text))):
+                        candidate_spans = []
+                        break
+                    candidate_spans.append((pair[0], pair[1]))
+                    cursor = pair[1]
+                if candidate_spans and cursor == len(text):
+                    spans = candidate_spans
+            pieces = [text[a:b] for a, b in spans] if spans else [text]
+        if not pieces:
+            estimated = row.get("estimated_full_duration_ms")
+            if type(estimated) is int and estimated > 0:
+                need_parts = [estimated]
+            else:
+                continue
+        elif len(pieces) == 1:
+            estimated = row.get("estimated_full_duration_ms")
+            need_parts = (
+                [estimated] if type(estimated) is int and estimated > 0
+                else [max(1, int(ceil(float(_estimate_duration(pieces[0]) or 0.0) * 1000)))]
+            )
+        else:
+            need_parts = [
+                max(1, int(ceil(float(_estimate_duration(piece) or 0.0) * 1000)))
+                for piece in pieces
+            ]
+        if not need_parts:
+            continue
+        voice_count += 1
+        window_count += len(need_parts)
+        speech_need_ms += sum(need_parts)
+
+    voice_floor_ms = (
+        speech_need_ms
+        + voice_count * PLAN_VOICE_START_ALLOWANCE_MS
+        + window_count * SPEECH_WINDOW_TAIL_MARGIN_MS
+    )
+    ceiling_ms = int(round(float(_effective_duration_limits()[0]) * 1000))
+    min_non_final_ms = int(round(float(MIN_SHOT_DURATION_SEC) * 1000))
+    silent_beat_count = max(0, beat_count - len(voiced_beats))
+    remaining_budget_ms = ceiling_ms - voice_floor_ms
+    merge_half_floor_ms = (
+        ((silent_beat_count + 1) // 2) * min_non_final_ms if silent_beat_count > 0 else 0
+    )
+    return {
+        "voice_floor_ms": voice_floor_ms,
+        "chapter_ceiling_ms": ceiling_ms,
+        "remaining_budget_ms": remaining_budget_ms,
+        "voice_count": voice_count,
+        "voice_window_count": window_count,
+        "beat_count": beat_count,
+        "voiced_beat_count": len(voiced_beats),
+        "silent_beat_count": silent_beat_count,
+        "min_non_final_ms": min_non_final_ms,
+        "max_silent_shots": (
+            remaining_budget_ms // min_non_final_ms if remaining_budget_ms >= 0 else 0
+        ),
+        "merge_half_silent_floor_ms": merge_half_floor_ms,
+        "voice_floor_ratio_bp": (
+            int(round(voice_floor_ms * 10000 / ceiling_ms)) if ceiling_ms > 0 else 0
+        ),
+        "ratio_over_90": (
+            ceiling_ms > 0 and voice_floor_ms * 100 > ceiling_ms * 90
+        ),
+        "merge_half_infeasible": (
+            silent_beat_count > 0 and remaining_budget_ms < merge_half_floor_ms
+        ),
+    }
 
 
 def admit_production_plan(
@@ -1474,7 +1634,10 @@ class OpenCodeTextAdapter:
                 "对齐可见性；跨空间同框时补充 framing.additional_views 与 framing.visible_actor_ids，"
                 "离画或口头提及角色移入 intent.mentioned_only_actors；若某帧确需通过事件移动角色解决，"
                 "可对该帧返回 {\"shot_index\":...,\"frame_key\":...,\"abstain\":true}。"
-                "严禁修改 events、segments、speech、visual_note、scene_objects 或非目标帧。"
+                "严格账本不变，严禁修改 events、segments、speech、visual_note、scene_objects 或非目标帧。"
+                "framing 约束：coverage=\"full\" 覆盖该空间全部已登记区域时不要传 included_regions；"
+                "仅展示部分区域时改用 coverage=\"partial\" 并传 included_regions（非空）"
+                "（需要声明完整覆盖时设 regions_complete=true）。"
                 "返回格式：{\"edits\":[{\"shot_index\":<整数>,\"frame_key\":<字符串>,"
                 "\"framing\"?:<对象>,\"intent\"?:<对象>,\"abstain\"?:true}]}。"
             )
@@ -1668,6 +1831,39 @@ def classify_v2_replan_backflow(summary: dict) -> list[dict]:
     return [dict(r) for r in (summary.get("replan_requests") or []) if isinstance(r, dict)]
 
 
+def _duration_floor_shot_counts(ir: dict) -> tuple[int, int]:
+    """Return (shot_count, silent_shot_count) using the trim layer's speech definition."""
+    shots = ir.get("shots") if isinstance(ir, dict) else None
+    if not isinstance(shots, list):
+        return 0, 0
+    silent = 0
+    for shot in shots:
+        speech_rows = shot.get("speech") if isinstance(shot, dict) and isinstance(shot.get("speech"), list) else []
+        max_sp_end = max(
+            (int(row.get("end_ms") or 0) for row in speech_rows if isinstance(row, dict)),
+            default=0,
+        )
+        if not (speech_rows and max_sp_end > 0):
+            silent += 1
+    return len(shots), silent
+
+
+def _duration_infeasible_error(trim_diag: dict) -> SpatialIrError:
+    message = (
+        "DURATION_INFEASIBLE: 按冻结声音窗口与各镜合法下限，全章最短可落地时长 "
+        f"min_total_ms={trim_diag.get('min_total_ms')}ms 已超过章节上限 "
+        f"ceiling_ms={trim_diag.get('ceiling_ms')}ms（"
+        f"deficit_ms={trim_diag.get('deficit_ms')}ms；"
+        f"current_total_ms={trim_diag.get('total_ms')}ms；"
+        f"recoverable_slack_ms={trim_diag.get('recoverable_slack_ms')}ms；"
+        f"shot_count={trim_diag.get('shot_count')}；"
+        f"silent_shot_count={trim_diag.get('silent_shot_count')}）。"
+        "请合并相邻无声视觉拍，或将过渡动作并入相邻有声镜头，以减少总镜数与总时长；"
+        "严禁删改冻结声音原文。"
+    )
+    return SpatialIrError("DURATION_INFEASIBLE", "shots", message)
+
+
 def _trim_excess_chapter_duration(
     ir: dict,
     plan: dict | None = None,
@@ -1741,7 +1937,7 @@ def _trim_excess_chapter_duration(
         )
         has_speech = bool(speech_rows) and max_sp_end > 0
         if has_speech:
-            raw_floor = max(base_floor, max_sp_end + 300, max_mb_end + 200)
+            raw_floor = max(base_floor, max_sp_end + SPEECH_WINDOW_TAIL_MARGIN_MS, max_mb_end + 200)
         else:
             raw_floor = base_floor
         floor_ms = min(dur_ms, raw_floor)
@@ -2793,14 +2989,20 @@ def _run_v2_chapter_pipeline_inner(
         ir = _align_speech_window_durations(ir, frozen_plan)
         trim_diag: dict = {}
         ir = _trim_excess_chapter_duration(ir, frozen_plan, diag_out=trim_diag)
+        trim_error: SpatialIrError | None = None
         if trim_diag.get("status") == "duration_infeasible":
+            shot_count, silent_shot_count = _duration_floor_shot_counts(ir)
+            trim_diag["shot_count"] = shot_count
+            trim_diag["silent_shot_count"] = silent_shot_count
             print(
                 f"[STEP01-V2] duration_trim: duration_infeasible "
                 f"total_ms={trim_diag.get('total_ms')} ceiling_ms={trim_diag.get('ceiling_ms')} "
                 f"recoverable_slack_ms={trim_diag.get('recoverable_slack_ms')} "
-                f"deficit_ms={trim_diag.get('deficit_ms')}",
+                f"deficit_ms={trim_diag.get('deficit_ms')} "
+                f"shot_count={shot_count} silent_shot_count={silent_shot_count}",
                 flush=True,
             )
+            trim_error = _duration_infeasible_error(trim_diag)
 
         # Resume compile repair directly on the verified progressed candidate without re-calling author_cb.
         current_ir = ir
@@ -2818,6 +3020,9 @@ def _run_v2_chapter_pipeline_inner(
             round_start = compile_session.compile_patch_calls if resume_round or _attempt else 0
             trial_repair = None
             try:
+                if trim_error is not None:
+                    # Fail fast before any compile repair can spend calls on an overlong draft.
+                    raise trim_error
                 try:
                     _preflight_flashback_structure(current_ir)
                 except SpatialIrError as pre_exc:
@@ -3005,6 +3210,7 @@ def _run_v2_chapter_pipeline_inner(
                 cur_sig = (err_code, err_path)
                 best_ir = progress.get("last_progressed_ir") or current_ir
                 if (fb_boundary_repair_used or err_code.startswith("FLASHBACK_")
+                        or err_code == "DURATION_INFEASIBLE"
                         or err_code == "UNUSED_TIMELINE" or cur_sig == prev_error_sig):
                     # Break anchoring on FLASHBACK_* failures or repeated identical errors after in-place repair.
                     prev_ir = None

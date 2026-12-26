@@ -1197,3 +1197,97 @@ def test_r10_10_m_pass2_flashback_hard_finding_retries_with_detail(tmp_path):
     assert res["status"] == "COMMITTED"
     assert len(det_feedbacks) == 2
     assert "custom flashback detail from preaudit" in det_feedbacks[1]
+
+
+def test_r11_phase3d_wp3_framing_batch_rejects_full_with_included_regions_transactionally():
+    """WP7 Call 4 real payload: full + included_regions must be rejected before it can pollute current."""
+    import pytest
+    from unittest.mock import patch
+
+    from step01_v2 import authoring as auth_mod
+    from step01_v2.compiler import SpatialIrError, collect_framing_intent_targets
+
+    ir, plan = fresh_director2()
+    actor_id = ir["actors"][0]["id"]
+    ir["spaces"].append({
+        "id": "academy",
+        "kind": "area",
+        "regions": [{"id": "gate_front"}, {"id": "yard"}],
+    })
+    for fkey in ("first", "last"):
+        fr = ir["shots"][0]["frames"][fkey]
+        fr["framing"] = {"space_id": "academy", "coverage": "full"}
+        fr["intent"] = {"visible_actors": [actor_id]}
+    targets = collect_framing_intent_targets(ir)
+    assert len(targets) >= 2
+    assert {t["code"] for t in targets} == {"INTENT_ACTOR_NOT_ON_SCREEN"}
+    baseline = deepcopy(ir)
+    compile_sources: list[dict] = []
+    patch_calls = 0
+
+    def spy_compile(source, frozen_plan):
+        compile_sources.append(deepcopy(source))
+        return compile_chapter(source, frozen_plan)
+
+    def invalid_full_with_regions(packet):
+        nonlocal patch_calls
+        if packet.get("repair_kind") != "framing_intent_batch_repair":
+            return {"abstain": True}
+        patch_calls += 1
+        return {
+            "edits": [
+                {
+                    "shot_index": t["shot_index"],
+                    "frame_key": t["frame_key"],
+                    # Real WP7 Call 4 shape: an additional view with coverage=full and a
+                    # subset of included_regions nested inside the primary framing.
+                    "framing": {
+                        "space_id": "hall",
+                        "coverage": "partial",
+                        "included_regions": ["counter"],
+                        "regions_complete": True,
+                        "additional_views": [{
+                            "space_id": "academy",
+                            "coverage": "full",
+                            "included_regions": ["gate_front"],
+                        }],
+                    },
+                }
+                for t in packet["targets"]
+            ]
+        }
+
+    with patch.object(auth_mod, "compile_chapter", side_effect=spy_compile):
+        with pytest.raises(SpatialIrError) as caught:
+            auth_mod.compile_with_local_repair(ir, plan, invalid_full_with_regions, limit=2)
+
+    err = caught.value
+    assert err.code == "LOCAL_REPAIR_REJECTED"
+    assert "COVERAGE_CONFLICT" in str(err)
+    assert "additional_views[0].included_regions" in str(err)
+    assert getattr(err.__cause__, "code", "") == "INTENT_ACTOR_NOT_ON_SCREEN"
+    assert patch_calls == 1
+    # The only compiler input is the untouched baseline; the rejected edit never pollutes current.
+    assert len(compile_sources) == 1
+    assert compile_sources[0] == baseline
+    assert ir == baseline
+
+
+def test_r11_phase3d_wp3_framing_batch_prompt_guides_full_and_partial():
+    from step01_v2.production import OpenCodeTextAdapter
+
+    adapter = OpenCodeTextAdapter(model="offline-test")
+    captured: dict = {}
+
+    def fake_call_json(**kwargs):
+        captured.update(kwargs)
+        return {}
+
+    adapter._call_json = fake_call_json
+    adapter.request_compile_patch({"repair_kind": "framing_intent_batch_repair"})
+    prompt = str(captured.get("system_prompt") or "")
+    assert 'coverage="full"' in prompt
+    assert 'coverage="partial"' in prompt
+    assert "included_regions" in prompt
+    assert "不要传 included_regions" in prompt
+    assert "并传 included_regions" in prompt

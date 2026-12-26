@@ -1181,3 +1181,89 @@ def test_vehicle_return_with_shared_past_space_and_two_moving_vehicles():
     for unlinked in ("one", "other_area"):
         ir["shots"][2] = _make_flashback_shot(2, unlinked, "present")
         assert prod.validate_flashback_spans(ir)[0]["code"] == "FLASHBACK_PREMATURE_RETURN"
+
+
+def test_duration_infeasible_fails_fast_without_compile_patch_and_clears_previous_ir(tmp_path, monkeypatch):
+    """WP1: an overlong draft must not spend compile repairs or echo its IR back to the author."""
+    from step01_v2 import production as prod_mod
+
+    monkeypatch.setattr(prod_mod, "_effective_duration_limits", lambda: (170.0, 15.0))
+    ir, plan = _director2()
+    # 50 silent shots: 49*3500 + 3500 = 175000ms. Only the final shot has 1000ms
+    # of tail slack, so the deterministic floor is 174000ms (deficit 4000ms).
+    overlong_ir = {
+        "spaces": [],
+        "actors": [],
+        "props": [],
+        "initial": {"actors": {}, "props": {}},
+        "shots": [
+            {
+                "duration_ms": 3500,
+                "frames": {},
+                "segments": [],
+                "beat_refs": [1],
+                "visual": {},
+            }
+            for _ in range(50)
+        ],
+    }
+    seen_author_calls: list[dict] = []
+    compile_packets: list[dict] = []
+
+    def stub_author(**kwargs):
+        seen_author_calls.append({
+            "retry_feedback": kwargs.get("retry_feedback", ""),
+            "has_previous_ir": "previous_ir" in kwargs,
+            "previous_ir": kwargs.get("previous_ir"),
+        })
+        return deepcopy(overlong_ir)
+
+    def stub_compile_patch(packet):
+        compile_packets.append(packet)
+        return {"abstain": True}
+
+    def stub_commit(*_args, **_kwargs):
+        pytest.fail("duration-infeasible drafts must never reach commit")
+
+    with pytest.raises(SpatialIrError) as caught:
+        run_v2_chapter_pipeline(
+            identity=deepcopy(ir["identity"]),
+            novel_text="测试原文",
+            chapter_dir=tmp_path,
+            plan=plan,
+            author_fn=stub_author,
+            compile_patch_fn=stub_compile_patch,
+            audit_patch_fn=lambda _pkt: {"abstain": True},
+            commit_fn=stub_commit,
+            compile_limit=4,
+            author_retries=1,
+            max_total_calls=5,
+            verify_next_handoff=False,
+        )
+
+    err = caught.value
+    assert err.code == "DURATION_INFEASIBLE"
+    assert err.path == "shots"
+    assert compile_packets == []
+    assert err.call_counters["compile_patch_calls"] == 0
+    assert err.call_counters["author_attempts"] == 2
+    assert len(seen_author_calls) == 2
+    assert seen_author_calls[0]["retry_feedback"] == ""
+    assert seen_author_calls[0]["has_previous_ir"] is False
+    # The overloaded skeleton must not be echoed back as previous_ir.
+    assert seen_author_calls[1]["has_previous_ir"] is False
+    assert seen_author_calls[1]["previous_ir"] is None
+    retry_feedback = seen_author_calls[1]["retry_feedback"]
+    assert "DURATION_INFEASIBLE" in retry_feedback
+    for token in (
+        "min_total_ms=174000",
+        "ceiling_ms=170000",
+        "deficit_ms=4000",
+        "shot_count=50",
+        "silent_shot_count=50",
+    ):
+        assert token in retry_feedback
+        assert token in str(err)
+    for phrase in ("合并相邻无声", "并入相邻有声镜头", "严禁删改冻结声音原文"):
+        assert phrase in retry_feedback
+        assert phrase in str(err)

@@ -15,7 +15,9 @@ from .compiler import (
     DIRECTOR_SCHEMA,
     SpatialIrError,
     _segment_sample,
+    _framing,
     _segments,
+    _space_data,
     collect_framing_intent_targets,
     collect_shot_intent_errors,
 )
@@ -1279,6 +1281,22 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                         "regions_complete", "additional_views", "visible_actor_ids",
                     }
                     allowed_intent_keys = {"visible_actors", "mentioned_only_actors"}
+                    # Apply the whole batch to a clone; only a fully validated batch may replace current.
+                    candidate_ir = deepcopy(current)
+                    try:
+                        _assets, _spaces, regions = _space_data(candidate_ir)
+                    except SpatialIrError as space_exc:
+                        raise SpatialIrError(
+                            "LOCAL_REPAIR_REJECTED",
+                            exc.path,
+                            "framing_intent_batch_repair cannot validate spaces: "
+                            f"{space_exc.code} @ {space_exc.path}: {space_exc}",
+                        ) from exc
+                    actor_ids = {
+                        str(item["id"]): item
+                        for item in (candidate_ir.get("actors") or [])
+                        if isinstance(item, dict) and isinstance(item.get("id"), str)
+                    }
                     applied_count = 0
                     for ed in resp["edits"]:
                         if not isinstance(ed, dict) or not set(ed.keys()) <= allowed_edit_keys:
@@ -1298,7 +1316,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                                 exc.path,
                                 f"framing_intent_batch_repair attempted to edit non-target frame ({s_idx!r}, {f_key!r})",
                             ) from exc
-                        shots_list = current["shots"]
+                        shots_list = candidate_ir["shots"]
                         frames_obj = shots_list[s_idx]["frames"]
                         if f_key in ("first", "last"):
                             target_frame = frames_obj[f_key]
@@ -1320,6 +1338,21 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                                     "framing_intent_batch_repair framing contains disallowed keys",
                                 ) from exc
                             target_frame["framing"] = deepcopy(new_fr)
+                            try:
+                                _framing(
+                                    new_fr,
+                                    regions,
+                                    f"shots[{s_idx}].frames.{f_key}.framing",
+                                    actor_names=actor_ids,
+                                )
+                            except SpatialIrError as framing_exc:
+                                raise SpatialIrError(
+                                    "LOCAL_REPAIR_REJECTED",
+                                    exc.path,
+                                    "framing_intent_batch_repair produced invalid framing for "
+                                    f"shots[{s_idx}].frames.{f_key}: "
+                                    f"{framing_exc.code} @ {framing_exc.path}: {framing_exc}",
+                                ) from exc
                             applied_count += 1
                         if "intent" in ed:
                             new_it = ed["intent"]
@@ -1351,6 +1384,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                             applied_count += 1
                     if applied_count == 0:
                         raise exc
+                    current = candidate_ir
                     seen_issues.add(issue_key)
                     pending_issue = issue_id
                     pending_patch_meta = {
