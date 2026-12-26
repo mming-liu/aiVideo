@@ -1007,6 +1007,148 @@ def try_deterministic_legal_voice_split(
     return cand, report
 
 
+def classify_compound_fact_status(
+    answer: dict,
+    fact_index: int,
+    *,
+    budget_feasible: bool = True,
+) -> dict:
+    """R10.10-W3 P2: classify a compound fact into the 4-tier repair priority.
+
+    Priority (never shortens ``claim`` or ``evidence``):
+    1. ``covered``: all closed evidence quotes are already carried by bound beats.
+    2. ``reuse_existing_carrier``: sibling beats already carry every missing quote.
+    3. ``add_carrier_in_scope``: missing quote(s) absent from siblings, budget feasible.
+    4. ``replan_required``: budget infeasible or unrepresentable in local repair.
+    """
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import (
+        norm_carrier_text,
+        parse_evidence_quotes,
+    )
+
+    facts = answer.get("facts") if isinstance(answer, dict) else None
+    events = answer.get("events") if isinstance(answer, dict) else None
+    if not isinstance(facts, list) or not isinstance(events, list) or not (1 <= fact_index <= len(facts)):
+        return {"fact_index": fact_index, "priority": "replan_required", "missing_quotes": [], "candidate_beats": []}
+    fact = facts[fact_index - 1]
+    if not isinstance(fact, dict):
+        return {"fact_index": fact_index, "priority": "replan_required", "missing_quotes": [], "candidate_beats": []}
+    evidence = str(fact.get("evidence") or "").strip()
+    quotes = [sp for sp in parse_evidence_quotes(evidence, min_norm_len=2) if sp["closed"]]
+    if not quotes:
+        return {"fact_index": fact_index, "priority": "replan_required", "missing_quotes": [], "candidate_beats": []}
+
+    bound_refs: list[tuple[int, int]] = []
+    fe, fb = fact.get("event"), fact.get("beat")
+    if isinstance(fe, int) and isinstance(fb, int) and not isinstance(fe, bool) and not isinstance(fb, bool):
+        bound_refs.append((fe, fb))
+    for c in (fact.get("carriers") or []):
+        if isinstance(c, dict):
+            ce, cb = c.get("event"), c.get("beat")
+            if (isinstance(ce, int) and isinstance(cb, int)
+                    and not isinstance(ce, bool) and not isinstance(cb, bool)
+                    and (ce, cb) not in bound_refs):
+                bound_refs.append((ce, cb))
+
+    bound_norms: list[str] = []
+    for ev_i, bt_i in bound_refs:
+        if 1 <= ev_i <= len(events):
+            beats = (events[ev_i - 1] or {}).get("beats") or []
+            if 1 <= bt_i <= len(beats):
+                bt = beats[bt_i - 1] or {}
+                if _s(bt.get("voice_kind")) in ("dialogue", "narration"):
+                    bound_norms.append(norm_carrier_text(_s(bt.get("voice_text"))))
+
+    missing: list[dict] = []
+    for sp in quotes:
+        qn = sp["norm"]
+        if not any(qn == bn or qn in bn for bn in bound_norms if bn):
+            missing.append(sp)
+    if not missing:
+        return {"fact_index": fact_index, "priority": "covered", "missing_quotes": [], "candidate_beats": []}
+
+    cand_beats: list[dict] = []
+    unmatched: list[str] = []
+    primary_ev = fe if isinstance(fe, int) and 1 <= fe <= len(events) else 0
+    search_evs = [primary_ev] if primary_ev else list(range(1, len(events) + 1))
+    for sp in missing:
+        qn = sp["norm"]
+        found = False
+        for ev_i in search_evs:
+            beats = (events[ev_i - 1] or {}).get("beats") or []
+            for bt_i, bt in enumerate(beats, 1):
+                if (ev_i, bt_i) in bound_refs or not isinstance(bt, dict):
+                    continue
+                if _s(bt.get("voice_kind")) not in ("dialogue", "narration"):
+                    continue
+                bn = norm_carrier_text(_s(bt.get("voice_text")))
+                if bn and (qn == bn or qn in bn):
+                    ref = {"event": ev_i, "beat": bt_i}
+                    if ref not in cand_beats:
+                        cand_beats.append(ref)
+                    found = True
+        if not found:
+            unmatched.append(sp["text"])
+
+    if cand_beats and not unmatched:
+        priority = "reuse_existing_carrier"
+    elif not budget_feasible:
+        priority = "replan_required"
+    else:
+        priority = "add_carrier_in_scope"
+    return {
+        "fact_index": fact_index,
+        "priority": priority,
+        "missing_quotes": [sp["text"] for sp in missing],
+        "candidate_beats": cand_beats,
+        "unmatched_quotes": unmatched,
+    }
+
+
+def evaluate_voice_budget_joint(
+    answer: dict,
+    novel_text: str = "",
+    *,
+    cap: float | None = None,
+    budget_max: float | None = None,
+) -> dict:
+    """R10.10-W3 P3: jointly evaluate single-shot <= cap and chapter total <= budget_max."""
+    del novel_text
+    from step01_script_gen import lightweight_voice_repair as vr
+    from step01_script_gen.timecode import _estimate_duration
+
+    eff_cap = float(cap) if cap is not None else float(vr.single_shot_sec())
+    eff_budget = float(budget_max) if budget_max is not None else float(vr.ceiling_sec())
+    over_single: list[dict] = []
+    events = answer.get("events") if isinstance(answer, dict) and isinstance(answer.get("events"), list) else []
+    for ev_i, ev_obj in enumerate(events, 1):
+        beats = (ev_obj or {}).get("beats") if isinstance(ev_obj, dict) else []
+        for bt_i, bt in enumerate(beats or [], 1):
+            if not isinstance(bt, dict) or _s(bt.get("voice_kind")) not in ("dialogue", "narration"):
+                continue
+            vt = _s(bt.get("voice_text"))
+            sec = float(_estimate_duration(vt))
+            if sec > eff_cap + 0.01:
+                over_single.append({"event": ev_i, "beat": bt_i, "sec": round(sec, 2), "cap": eff_cap})
+    total_sec = float(vr.total(vr.voices(answer))) if isinstance(answer, dict) else 0.0
+    over_chapter = total_sec > eff_budget + 0.01
+    feasible = (not over_single) and (not over_chapter)
+    reasons: list[str] = []
+    if over_single:
+        reasons.append(f"single_over_cap={len(over_single)}")
+    if over_chapter:
+        reasons.append(f"chapter_total={total_sec:.2f}s>{eff_budget:.2f}s")
+    return {
+        "feasible": feasible,
+        "total_sec": round(total_sec, 2),
+        "budget_max": eff_budget,
+        "single_cap": eff_cap,
+        "over_single": over_single,
+        "over_chapter": over_chapter,
+        "reason": "; ".join(reasons),
+    }
+
+
 __all__ = [
     "CARRIER_REPAIR_CODES",
     "CARRIER_REPAIR_SCHEMA",
@@ -1014,6 +1156,8 @@ __all__ = [
     "build_carrier_repair_prompt",
     "check_evidence_shrink_guard",
     "classify_carrier_problems",
+    "classify_compound_fact_status",
+    "evaluate_voice_budget_joint",
     "try_deterministic_legal_voice_split",
     "try_deterministic_rebind_carrier_facts",
 ]

@@ -254,6 +254,22 @@ _TRAILING_CLAUSE_PUNCT = ("，", ",", "、", "；", ";", "：", ":")
 _VOICE_TAIL_CLOSERS = "”’」』》〉）)]\"'　 "
 
 
+def _problem_identity(problem: dict | None) -> tuple[str, str, str, str]:
+    """R10.10-W3 P4: canonical problem identity (code, path, fact_index, kind)."""
+    if not isinstance(problem, dict):
+        return ("", "", "", "")
+    detail = problem.get("detail") if isinstance(problem.get("detail"), dict) else {}
+    fi = problem.get("required_fact_index")
+    if fi is None:
+        fi = detail.get("fact_index")
+    return (
+        str(problem.get("code") or ""),
+        str(problem.get("path") or ""),
+        "" if fi is None else str(fi),
+        str(problem.get("kind") or ""),
+    )
+
+
 def _voice_tail_char(text) -> str:
     """`voice_text` 剥离收尾符后的**最后一个字符**（空串时返回 `""`）."""
     tail = str(text or "").rstrip(_VOICE_TAIL_CLOSERS)
@@ -2221,11 +2237,11 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                                     if isinstance(p, dict) and str(p.get("code") or "") in _rebindable_codes
                                 )
                                 _old_other = {
-                                    str(p.get("code") or "") for p in _last_problems
+                                    _problem_identity(p) for p in _last_problems
                                     if isinstance(p, dict) and str(p.get("code") or "") not in _rebindable_codes
                                 }
                                 _new_other = {
-                                    str(p.get("code") or "") for p in _rb_probs
+                                    _problem_identity(p) for p in _rb_probs
                                     if isinstance(p, dict) and str(p.get("code") or "") not in _rebindable_codes
                                 }
                                 if _new_rebindable < _old_rebindable and _new_other <= _old_other:
@@ -2259,12 +2275,12 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                                         and str(p.get("code") or "") in _rebindable_codes
                                     )
                                     _old_other = {
-                                        str(p.get("code") or "") for p in _last_problems
+                                        _problem_identity(p) for p in _last_problems
                                         if isinstance(p, dict)
                                         and str(p.get("code") or "") not in _rebindable_codes
                                     }
                                     _new_other = {
-                                        str(p.get("code") or "") for p in _rb_probs
+                                        _problem_identity(p) for p in _rb_probs
                                         if isinstance(p, dict)
                                         and str(p.get("code") or "") not in _rebindable_codes
                                     }
@@ -2278,7 +2294,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                     _needs_det_split = (
                         isinstance(remaining, dict)
                         and any(
-                            vr.row_unrepresentable(r) and not (r.get("replacements") or [])
+                            vr.row_unrepresentable(r)
                             for r in (remaining.get("rows") or [])
                         )
                     )
@@ -2300,12 +2316,12 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                                 _sp_probs.append(_rec("lightweight_voice_budget", "events",
                                                       _over_limits(_sp_rem, budget_max=budget_max)))
                             _split_old_other = {
-                                str(p.get("code") or "") for p in _last_problems
+                                _problem_identity(p) for p in _last_problems
                                 if isinstance(p, dict)
                                 and str(p.get("code") or "") != "lightweight_voice_budget"
                             }
                             _split_new_other = {
-                                str(p.get("code") or "") for p in _sp_probs
+                                _problem_identity(p) for p in _sp_probs
                                 if isinstance(p, dict)
                                 and str(p.get("code") or "") != "lightweight_voice_budget"
                             }
