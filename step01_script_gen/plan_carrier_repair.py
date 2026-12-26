@@ -610,10 +610,37 @@ def apply_carrier_repair(
     def _norm_alnum(txt: str) -> str:
         return "".join(ch for ch in (txt or "") if ch.isalnum())
 
+    protected_nontarget_beats: set[tuple[int, int]] = set()
+    for _fi, _fact_obj in enumerate(facts, 1):
+        if _fi in allowed_facts or not isinstance(_fact_obj, dict):
+            continue
+        if _s(_fact_obj.get("carrier")) != "voice":
+            continue
+        _ev = _fact_obj.get("event")
+        _bt = _fact_obj.get("beat")
+        if (
+            isinstance(_ev, int) and not isinstance(_ev, bool)
+            and isinstance(_bt, int) and not isinstance(_bt, bool)
+        ):
+            protected_nontarget_beats.add((_ev, _bt))
+        _cars = _fact_obj.get("carriers")
+        if isinstance(_cars, list):
+            for _car in _cars:
+                if not isinstance(_car, dict):
+                    continue
+                _ce = _car.get("event")
+                _cb = _car.get("beat")
+                if (
+                    isinstance(_ce, int) and not isinstance(_ce, bool)
+                    and isinstance(_cb, int) and not isinstance(_cb, bool)
+                ):
+                    protected_nontarget_beats.add((_ce, _cb))
+
     # 应用节拍声音修订；同一 (event, beat) 有多条修订时，在原事件内按显式顺序拆分为连续子节拍，
     # 保留子节拍独立 text/purpose/source 与既有倒叙声明，并同步重映射全部事实引用。
     beat_remap: dict[tuple[int, int], list[int]] = {}
     split_subbeat_voices: dict[tuple[int, int], list[tuple[int, str]]] = {}
+    preserved_original_indices: dict[tuple[int, int], int] = {}
     for ev_idx0, ev_obj in enumerate(events):
         ev_no = ev_idx0 + 1
         old_beats = ev_obj.get("beats") if isinstance(ev_obj, dict) and isinstance(ev_obj.get("beats"), list) else []
@@ -635,9 +662,29 @@ def apply_carrier_repair(
                 ordered_edits = sorted(edits, key=lambda e: (_POS_RANK.get(e["position"], 1), e["_seq"]))
             else:
                 ordered_edits = list(edits)
+            _preserve_original = False
+            if (ev_no, bt_no) in protected_nontarget_beats:
+                _orig_norm = _norm_alnum(orig_beat_voice.get((ev_no, bt_no), ""))
+                _new_norms = [_norm_alnum(ed["voice_text"]) for ed in ordered_edits]
+                _preserve_original = not _orig_norm or not any(
+                    _new_norm
+                    and (_orig_norm in _new_norm or _new_norm in _orig_norm)
+                    for _new_norm in _new_norms
+                )
+            _orig_insert_at = 0
+            if _preserve_original:
+                for _ed_i, _ed in enumerate(ordered_edits):
+                    if _ed.get("position") == "before":
+                        _orig_insert_at = _ed_i + 1
             mapped_indices: list[int] = []
             sub_voices: list[tuple[int, str]] = []
-            for ed in ordered_edits:
+            _kept_original_idx: int | None = None
+            for _ed_i, ed in enumerate(ordered_edits):
+                if _preserve_original and _ed_i == _orig_insert_at:
+                    new_beats.append(copy.deepcopy(b_obj))
+                    _kept_original_idx = len(new_beats)
+                    mapped_indices.append(_kept_original_idx)
+                    sub_voices.append((_kept_original_idx, orig_beat_voice.get((ev_no, bt_no), "")))
                 cloned = copy.deepcopy(b_obj)
                 cloned["voice_kind"] = ed["voice_kind"]
                 cloned["voice_text"] = ed["voice_text"]
@@ -659,10 +706,24 @@ def apply_carrier_repair(
                 nb_idx = len(new_beats)
                 mapped_indices.append(nb_idx)
                 sub_voices.append((nb_idx, ed["voice_text"]))
+            if _preserve_original and _kept_original_idx is None:
+                new_beats.append(copy.deepcopy(b_obj))
+                _kept_original_idx = len(new_beats)
+                mapped_indices.append(_kept_original_idx)
+                sub_voices.append((_kept_original_idx, orig_beat_voice.get((ev_no, bt_no), "")))
+            if _kept_original_idx is not None:
+                preserved_original_indices[(ev_no, bt_no)] = _kept_original_idx
             beat_remap[(ev_no, bt_no)] = mapped_indices
             if len(sub_voices) > 1:
                 split_subbeat_voices[(ev_no, bt_no)] = sub_voices
         ev_obj["beats"] = new_beats
+
+    def _target_remap_indices(fev: int, fbt: int) -> list[int]:
+        mapped = beat_remap[(fev, fbt)]
+        preserved = preserved_original_indices.get((fev, fbt))
+        if preserved is None:
+            return mapped
+        return [m for m in mapped if m != preserved] or mapped
 
     def _pick_nontarget_subbeat(fev: int, fbt: int, fact_obj: dict) -> int:
         mapped = beat_remap[(fev, fbt)]
@@ -691,9 +752,12 @@ def apply_carrier_repair(
         has_orig_cars = isinstance(orig_cars, list) and bool(orig_cars)
         if isinstance(fev, int) and isinstance(fbt, int) and (fev, fbt) in beat_remap:
             mapped = beat_remap[(fev, fbt)]
-            fact_obj["beat"] = mapped[0] if expand_multi else _pick_nontarget_subbeat(fev, fbt, fact_obj)
-            if expand_multi and len(mapped) > 1 and not has_orig_cars:
-                fact_obj["carriers"] = [{"event": fev, "beat": m} for m in mapped]
+            target_mapped = _target_remap_indices(fev, fbt) if expand_multi else mapped
+            fact_obj["beat"] = (
+                target_mapped[0] if expand_multi else _pick_nontarget_subbeat(fev, fbt, fact_obj)
+            )
+            if expand_multi and len(target_mapped) > 1 and not has_orig_cars:
+                fact_obj["carriers"] = [{"event": fev, "beat": m} for m in target_mapped]
                 return
         if has_orig_cars:
             remapped_cars: list[dict] = []
@@ -704,7 +768,7 @@ def apply_carrier_repair(
                 ce, cb = c.get("event"), c.get("beat")
                 if isinstance(ce, int) and isinstance(cb, int) and (ce, cb) in beat_remap:
                     targets_b = (
-                        beat_remap[(ce, cb)]
+                        _target_remap_indices(ce, cb)
                         if expand_multi
                         else [_pick_nontarget_subbeat(ce, cb, fact_obj)]
                     )
