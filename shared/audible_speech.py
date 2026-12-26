@@ -43,6 +43,13 @@ def _speech_declarations(shot: dict) -> list[dict]:
     return out
 
 
+def unvoiced_declaration(shot: dict, dialogue_text: str | None) -> dict | None:
+    """A cue for audience review. Only structured playback checks can reject the carrier."""
+    if dialogue_text:
+        return None
+    return next((d for d in _speech_declarations(shot) if d["requires_dialogue"]), None)
+
+
 def _story_role(shot: dict, plan: dict, characters) -> str:
     """从**剧本对白绑定**取故事角色；provider speaker 不能替代人物身份."""
     try:

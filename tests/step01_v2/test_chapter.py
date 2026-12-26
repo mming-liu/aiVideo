@@ -278,6 +278,21 @@ with patch.object(socket.socket, "connect", offline), patch.object(audit, "run_s
             assert blocked["blocking"][0]["code"] == "PLAN_BINDING_MISMATCH", blocked
             assert blocked["audit_status"] == "not_run" and "checkpoint_cp2" not in blocked, blocked
             assert not calls and session.audit_calls == 0 and not rt.OUTPUT_FILE.is_file()
+        def check_final(final):
+            assert final["script_revision"] == compute_script_revision(final)
+            return [{"code": "DIRECTOR_PROJECTION_DRIFT", "detail": "injected after successful audit"}]
+
+        _, rejected = main._commit_step01_outputs(
+            copy.deepcopy(candidate), source_text, plan=plan, bind_identity=True,
+            prior_handoff_revision="", director_repair=session, final_candidate_check=check_final,
+        )
+        assert rejected["status"] == "BLOCK", rejected
+        assert rejected["blocking"][0]["code"] == "DIRECTOR_PROJECTION_DRIFT", rejected
+        assert len(calls) == 1 and not rt.OUTPUT_FILE.is_file()
+        blocked = json.loads((directory / "step01_commit.json").read_text(encoding="utf-8"))
+        assert blocked["status"] == "BLOCK"
+        assert not (directory / "step01_adoption.json").exists()
+        calls.clear()
     supplied = {k: copy.deepcopy(plan[k]) for k in reversed(plan)}
     saved, result = main._commit_step01_outputs(candidate, source_text, plan=supplied, bind_identity=True,
                                                 prior_handoff_revision="", director_repair=session)

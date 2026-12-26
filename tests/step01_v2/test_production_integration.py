@@ -407,3 +407,32 @@ def test_run_v2_pipeline_clears_previous_ir_when_same_error_repeats(tmp_path):
     assert res["status"] == "COMMITTED"
     assert seen_prev_flags == [False, True, False]
 
+
+
+def test_unparseable_author_response_retains_exact_request_and_raw_body(monkeypatch, tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+    from step01_v2.production import OpenCodeTextAdapter
+    from tests.step01_v2.test_r11_wp0_frozen_admission import _controlled_fixture
+
+    novel, plan = _controlled_fixture()
+    malformed = '{"shots": ['
+    requests = []
+
+    def generate(req):
+        requests.append(req)
+        return SimpleNamespace(success=True, text=malformed)
+
+    monkeypatch.setattr(OpenCodeTextAdapter, "_get_service", lambda self: SimpleNamespace(generate=generate))
+    with pytest.raises(ValueError, match="not valid JSON") as err:
+        run_v2_chapter_pipeline(
+            identity={"book_name": "测试卷", "book_index": 1, "chapter_index": 1},
+            novel_text=novel, chapter_dir=tmp_path, plan=plan, two_stage_author=False,
+            max_total_calls=1, author_retries=0,
+        )
+    evidence = json.loads(Path(err.value.evidence_path).read_text(encoding="utf-8"))
+    assert len(requests) == len(evidence["calls"]) == 1
+    assert evidence["calls"][0]["user_prompt"] == requests[0].user_prompt
+    assert evidence["calls"][0]["raw_response"] == malformed
+    assert evidence["run_id"] and evidence["plan_sha256"] == plan_digest(plan)
+    assert not (tmp_path / DIRECTOR_IR_FILENAME).exists()

@@ -199,3 +199,36 @@ def test_author_prompt_embeds_chapter_context_when_provided():
     assert '"chapter_context"' in prompt_with
     assert '"deceased_characters"' in prompt_with
     assert '"chapter_context"' not in prompt_without
+
+
+def test_bound_history_reads_all_predecessors_and_checks_scope(tmp_path, monkeypatch):
+    import pytest
+    from step01_script_gen import chapter_handoff
+    from step01_v2 import handoff
+    from step01_v2.compiler import SpatialIrError
+
+    identity = {"book_name": "卷一", "book_index": 1, "chapter_index": 3}
+    for n in (1, 2):
+        path = tmp_path / f"chapter_{n:03d}"
+        path.mkdir()
+        data = {"chapter_index": n, "characters": {"甲": {"alive": False}} if n == 1 else {}}
+        (path / handoff.HANDOFF_FILENAME).write_text(json.dumps(data), encoding="utf-8")
+        receipt = {"status": "adopted_and_verified", "scope": {**identity, "chapter": n}}
+        (path / "step01_adoption.json").write_text(json.dumps(receipt), encoding="utf-8")
+
+    monkeypatch.setattr(chapter_handoff, "ensure_prior_handoff_ready",
+                        lambda *a, **kw: {"prior_dir": tmp_path / "chapter_002"})
+    monkeypatch.setattr(handoff, "prior_handoff_binding_problems", lambda *a: [])
+    current = tmp_path / "chapter_003"
+    direct, history = handoff.read_chapter_history(current, identity)
+    assert direct.name == "chapter_002"
+    assert [h["chapter_index"] for h in history] == [1, 2]
+    context = build_chapter_context_snapshot(identity=identity, novel_text="新章", prior_history=history)
+    shot = {"frames": {"samples": [{"events": [{"op": "move", "actor_id": "a"}]}]}}
+    ir = {"actors": [{"id": "a", "name": "甲"}], "shots": [shot]}
+    assert validate_context_lifecycle_consistency(ir, context)[0]["character"] == "甲"
+    shot["timeline"] = "earlier_scene"
+    assert not validate_context_lifecycle_consistency(ir, context)
+    with pytest.raises(SpatialIrError) as err:
+        handoff.read_chapter_history(current, {**identity, "book_index": 2})
+    assert err.value.code == "HANDOFF_IDENTITY_MISMATCH"

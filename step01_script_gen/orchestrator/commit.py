@@ -1249,6 +1249,7 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                            restored_shot_indices=(),
                            expected_resume_revision=None,
                            call_budget=None,
+                           final_candidate_check=None,
                            post_publish_hook=None) -> tuple:
     """**唯一最终提交点**：三条入口（正常 / 缓存 / BEST-GUARD）都只走这里.
 
@@ -2729,6 +2730,13 @@ def _commit_step01_outputs(script: dict, novel_text: str, *,
                          "message": p.get("reason", "")} for p in _speech_rejects
                         if not any(b.get("code") == p.get("code")
                                    and str(b.get("shot_id")) == str(p.get("shot_index")) for b in blocking))
+
+    if final_candidate_check is not None and audit_ok:
+        final_issues = final_candidate_check(script)
+        summary["director_final_findings"] = final_issues
+        for issue in final_issues:
+            blocking.append({**issue, "severity": "blocking",
+                             "message": issue.get("detail") or issue.get("message") or issue["code"]})
 
     # S05（2026-11-11）：审计的**实际结论状态**贯通到提交摘要、提交清单与额度收据。
     # 此前它只在 BLOCK 分支里作为局部变量存在，COMMITTED 的 `step01_commit.json`

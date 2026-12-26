@@ -121,7 +121,10 @@ def resolve_step01_engine(argv=None) -> str:
 
 def _run_step01_v2_main(*, novel_text: str, preset_outline=None) -> int:
     """Step01 V2 正式生产入口（默认引擎）：复用 single-flight 锁、台账与统一提交门。"""
-    from shared.paths import book_index as _book_index, book_name as _book_name, chapter_dir as _chapter_dir
+    from shared.paths import book_index as _book_index, book_name as _book_name
+    from shared.assets_bank import PropAssetsBank, SceneAssetsBank
+    from shared.character_bank import CharacterBank
+    from step01_v2.handoff import read_chapter_history
     from step01_v2.production import run_v2_chapter_pipeline
 
     chap_idx = int(_mrt.NOVEL_CHAPTER)
@@ -130,11 +133,10 @@ def _run_step01_v2_main(*, novel_text: str, preset_outline=None) -> int:
         "book_index": int(_book_index()),
         "chapter_index": chap_idx,
     }
-    prior_dir = None
-    if chap_idx > 1:
-        cand = _chapter_dir(chapter=chap_idx - 1)
-        if cand.exists():
-            prior_dir = cand
+    prior_dir, history = read_chapter_history(_mrt.CHAPTER_DIR, identity)
+    characters, scenes, props = CharacterBank(), SceneAssetsBank(), PropAssetsBank()
+    for bank in (characters, scenes, props):
+        bank.load(read_only=True)
     allow_time_jump = str(os.getenv("STEP01_V2_ALLOW_TIME_JUMP", "1")).strip().lower() not in ("0", "false", "no")
     _mrt._logger.info(
         f"[STEP01-V2] 启动导演 IR V2 生产流水线: {identity['book_name']} 第{chap_idx}章 "
@@ -164,6 +166,10 @@ def _run_step01_v2_main(*, novel_text: str, preset_outline=None) -> int:
             chapter_dir=_mrt.CHAPTER_DIR,
             plan=preset_outline,
             prior_dir=prior_dir,
+            prior_history=history,
+            character_bank=characters,
+            scene_bank=scenes,
+            prop_bank=props,
             allow_time_jump=allow_time_jump,
             commit_fn=_mcm._commit_step01_outputs,
             compile_limit=4,

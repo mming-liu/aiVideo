@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 from copy import deepcopy
 from math import ceil
@@ -968,6 +969,57 @@ class CompileRepairSession:
         self.path_patch_counts: dict[tuple[str, str, str], int] = {}
 
 
+def scale_repair_packet(exc, so_idx, orig_so):
+    return {
+        "repair_kind": "scene_object_scale_repair",
+        "error": exc.as_dict(),
+        "scene_object_index": so_idx,
+        "scene_object": deepcopy(orig_so),
+        "allowed_fields": ["length_m", "width_m"],
+    }
+
+
+def validated_scale_edit(exc, so_idx, orig_so, edit):
+    if edit == {"abstain": True}:
+        raise exc
+    if (
+        not isinstance(edit, dict)
+        or set(edit.keys()) != {"scene_object_index", "scene_object"}
+        or type(edit.get("scene_object_index")) is not int
+        or edit["scene_object_index"] != so_idx
+        or not isinstance(edit.get("scene_object"), dict)
+    ):
+        raise SpatialIrError(
+            "LOCAL_REPAIR_REJECTED",
+            exc.path,
+            "scene_object_scale_repair must return {'scene_object_index': <idx>, 'scene_object': <object>} or {'abstain': true}",
+        ) from exc
+    cand_so = edit["scene_object"]
+    if set(cand_so.keys()) != set(orig_so.keys()):
+        raise SpatialIrError(
+            "LOCAL_REPAIR_REJECTED",
+            exc.path,
+            "scene_object_scale_repair cannot add or remove keys",
+        ) from exc
+    for k in orig_so:
+        if k not in ("length_m", "width_m") and cand_so.get(k) != orig_so.get(k):
+            raise SpatialIrError(
+                "LOCAL_REPAIR_REJECTED",
+                exc.path,
+                f"scene_object_scale_repair cannot modify non-dimension field '{k}'",
+            ) from exc
+    for dk in ("length_m", "width_m"):
+        if dk in cand_so:
+            val = cand_so[dk]
+            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val) or val <= 0:
+                raise SpatialIrError(
+                    "LOCAL_REPAIR_REJECTED",
+                    exc.path,
+                    f"scene_object_scale_repair requires positive number for '{dk}'",
+                ) from exc
+    return deepcopy(cand_so)
+
+
 def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_out=None, session=None):
     """Repair a rejected voice ID, split a tail collision, or apply a strictly guarded single-shot patch.
 
@@ -1131,13 +1183,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                     so_idx = int(m_so.group(1))
                     if 0 <= so_idx < len(scene_objs) and isinstance(scene_objs[so_idx], dict):
                         orig_so = scene_objs[so_idx]
-                        so_packet = {
-                            "repair_kind": "scene_object_scale_repair",
-                            "error": exc.as_dict(),
-                            "scene_object_index": so_idx,
-                            "scene_object": deepcopy(orig_so),
-                            "allowed_fields": ["length_m", "width_m"],
-                        }
+                        so_packet = scale_repair_packet(exc, so_idx, orig_so)
                         so_req_sha = plan_digest(so_packet)
                         if so_req_sha in seen_requests:
                             _emit_progress(
@@ -1151,44 +1197,7 @@ def compile_with_local_repair(source, plan, request_patch, *, limit=2, progress_
                         session.compile_patch_calls += 1
                         before_sha = cur_sha
                         edit = request_patch(deepcopy(so_packet))
-                        if edit == {"abstain": True}:
-                            raise exc
-                        if (
-                            not isinstance(edit, dict)
-                            or set(edit.keys()) != {"scene_object_index", "scene_object"}
-                            or type(edit.get("scene_object_index")) is not int
-                            or edit["scene_object_index"] != so_idx
-                            or not isinstance(edit.get("scene_object"), dict)
-                        ):
-                            raise SpatialIrError(
-                                "LOCAL_REPAIR_REJECTED",
-                                exc.path,
-                                "scene_object_scale_repair must return {'scene_object_index': <idx>, 'scene_object': <object>} or {'abstain': true}",
-                            ) from exc
-                        cand_so = edit["scene_object"]
-                        if set(cand_so.keys()) != set(orig_so.keys()):
-                            raise SpatialIrError(
-                                "LOCAL_REPAIR_REJECTED",
-                                exc.path,
-                                "scene_object_scale_repair cannot add or remove keys",
-                            ) from exc
-                        for k in orig_so:
-                            if k not in ("length_m", "width_m") and cand_so.get(k) != orig_so.get(k):
-                                raise SpatialIrError(
-                                    "LOCAL_REPAIR_REJECTED",
-                                    exc.path,
-                                    f"scene_object_scale_repair cannot modify non-dimension field '{k}'",
-                                ) from exc
-                        for dk in ("length_m", "width_m"):
-                            if dk in cand_so:
-                                val = cand_so[dk]
-                                if isinstance(val, bool) or not isinstance(val, (int, float)) or val <= 0:
-                                    raise SpatialIrError(
-                                        "LOCAL_REPAIR_REJECTED",
-                                        exc.path,
-                                        f"scene_object_scale_repair requires positive number for '{dk}'",
-                                    ) from exc
-                        scene_objs[so_idx] = deepcopy(cand_so)
+                        scene_objs[so_idx] = validated_scale_edit(exc, so_idx, orig_so, edit)
                         seen_issues.add(issue_key)
                         pending_issue = issue_id
                         pending_patch_meta = {

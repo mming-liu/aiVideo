@@ -501,6 +501,39 @@ def _extract_handoff_props(handoff: dict | None) -> tuple[dict[str, str], list[s
     return held, lost
 
 
+def read_chapter_history(chapter_dir, identity):
+    """Read bound legacy lifecycle evidence, including absent actors, oldest first."""
+    from step01_script_gen.chapter_handoff import (
+        chapter_index_of, ensure_prior_handoff_ready, prior_chapter_dir,
+    )
+
+    info = ensure_prior_handoff_ready(chapter_dir, novel_chapter=identity["chapter_index"])
+    if not info.get("prior_dir"):
+        return None, []
+    direct = Path(info["prior_dir"])
+    current = direct
+    history = []
+    seen = set()
+    while current is not None:
+        if current.resolve() in seen:
+            raise ValueError("Cyclic chapter handoff")
+        seen.add(current.resolve())
+        handoff, _ = _read(current / HANDOFF_FILENAME)
+        receipt, _ = _read(current / "step01_adoption.json")
+        scope = receipt.get("scope") or {}
+        chapter = chapter_index_of(current) or chapter_index_of(current.parent)
+        if (receipt.get("status") != "adopted_and_verified"
+                or scope.get("book_index") != identity["book_index"]
+                or scope.get("book_name") != identity["book_name"]
+                or scope.get("chapter") != chapter
+                or handoff.get("chapter_index") != chapter
+                or prior_handoff_binding_problems(handoff, current)):
+            raise SpatialIrError("HANDOFF_IDENTITY_MISMATCH", "handoff", f"Unverified history: {current}")
+        history.append(handoff)
+        current = prior_chapter_dir(current)
+    return direct, list(reversed(history))
+
+
 def build_chapter_context_snapshot(
     *,
     identity: dict,
@@ -728,9 +761,17 @@ def validate_context_lifecycle_consistency(compiled_ir_or_actors, chapter_contex
             if not isinstance(shot, dict):
                 continue
             timeline = str(shot.get("timeline") or "present").strip().lower()
-            if timeline in ("flashback", "memory", "historical"):
+            if timeline != PRESENT:
                 continue
-            for entry in (shot.get("actors") or shot.get("frame_actors") or []):
+            entries = list(shot.get("actors") or shot.get("frame_actors") or [])
+            # Director IR carries actor actions on first/sample/last frames. A
+            # location or an appearance alone is not evidence of a living actor.
+            frames = shot.get("frames") or {}
+            for frame in [frames.get("first"), *(frames.get("samples") or []), frames.get("last")]:
+                for event in (frame or {}).get("events") or []:
+                    if event.get("op") in ("enter", "move", "exit") and event.get("actor_id"):
+                        entries.append({"id": event["actor_id"]})
+            for entry in entries:
                 if not isinstance(entry, dict):
                     continue
                 raw_name = str(entry.get("name") or actor_names.get(str(entry.get("id") or ""), "")).strip()

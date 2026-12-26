@@ -379,6 +379,7 @@ def test_r8_01_total_call_budget_blocks_excess_calls(tmp_path: Path):
             plan=plan,
             author_fn=stub_author,
             compile_patch_fn=stub_patch,
+            commit_fn=lambda *a, **kw: pytest.fail("budget must stop before commit"),
             compile_limit=4,
             author_retries=2,
             max_total_calls=1,

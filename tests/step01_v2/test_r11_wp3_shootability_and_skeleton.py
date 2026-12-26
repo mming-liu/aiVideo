@@ -69,7 +69,7 @@ def test_merge_skeleton_rejects_locked_field_override():
     assert exc2.value.code == "SKELETON_LOCK_VIOLATION"
 
 
-def test_shootability_blocks_overloaded_short_shot_and_allows_normal_shot():
+def test_shootability_advises_on_overloaded_short_shot_and_allows_normal_shot():
     overloaded_ir = {
         "shots": [
             {
@@ -88,7 +88,7 @@ def test_shootability_blocks_overloaded_short_shot_and_allows_normal_shot():
     }
     script = {"shots": [{"index": 1, "duration_sec": 5.0, "motion_desc": "动作一；动作二"}]}
     findings = evaluate_shootability(script, overloaded_ir)
-    assert any(f["code"] == "SHOOTABILITY_ACTION_OVERLOAD" and f["severity"] == "blocking" for f in findings)
+    assert any(f["code"] == "SHOOTABILITY_ACTION_OVERLOAD" and f["severity"] == "advisory" for f in findings)
 
     normal_ir = {"shots": [{"duration_ms": 6000, "frames": {"first": {"events": []}, "last": {"events": []}}}]}
     normal_script = {"shots": [{"index": 1, "duration_sec": 6.0, "motion_desc": "甲走到窗边推开窗"}]}
@@ -124,3 +124,20 @@ def test_mouth_occupancy_conflict_blocks_spoken_only():
         ]
     }
     assert evaluate_shootability(script, ir_ok) == []
+
+
+def test_mouth_conflict_resolves_real_voice_ref_and_actor_without_inline_hints():
+    from tests.step01_v2._factories import fresh_director2
+    from step01_v2.production import authoring_voice_index
+
+    ir, plan = fresh_director2()
+    shot = ir["shots"][0]
+    window = shot["speech"][0]
+    voice = next(v for v in authoring_voice_index(plan) if v["id"] == window["voice_ref"])
+    actor = next(a["id"] for a in ir["actors"] if a["name"] == voice["speaker_name"])
+    block = {"actor_id": actor, "start_ms": window["start_ms"], "end_ms": window["end_ms"]}
+    shot["mouth_blocks"] = [block]
+    script = {"chapter_outline": plan, "shots": [{"index": 1, "duration_sec": 8}]}
+    assert evaluate_shootability(script, ir)[0]["code"] == "SHOOTABILITY_MOUTH_OCCUPANCY_CONFLICT"
+    block["actor_id"] = next(a["id"] for a in ir["actors"] if a["id"] != actor)
+    assert evaluate_shootability(script, ir) == []

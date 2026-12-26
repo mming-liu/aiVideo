@@ -82,3 +82,35 @@ def test_preaudit_readiness_wires_audience_omission_as_hard():
     hits = [f for f in findings if f.get("code") == "AUDIENCE_VOICE_FACT_OMISSION"]
     assert len(hits) == 1
     assert hits[0]["severity"] == "hard"
+
+
+def test_silent_instruction_requires_semantic_review_even_without_declared_voice():
+    shot = {"index": 18, "motion_desc": "领队吩咐众人绕道而行。", "narration_segment": ""}
+    issues = verify_audience_information({"shots": [shot]}, {}, "领队吩咐众人绕道而行。")
+    assert [(i["shot_id"], i["code"], i["severity"]) for i in issues] == [
+        (18, "missing_audible_speech_unit", "advisory"),
+    ]
+
+
+def test_evidence_and_planned_line_cannot_substitute_for_audible_consequence():
+    novel = "如若开门，城守问罪。"
+    plan = {"dialogue_lines": ["甲：“如若开门，城守问罪。”"], "shot_beats": ["B1：警告｜载体：台词1"],
+            "required_facts": ["甲警告：如若开门，城守问罪。｜原文证据：“如若开门，城守问罪。”｜承载：B1/台词1"]}
+    shot = {"index": 1, "duration_sec": 4, "narration_segment": "甲：“如若开门。”",
+            "plan_refs": {"beats": ["B1"], "lines": ["D1"]}}
+    assert any(i["code"] == "AUDIENCE_VOICE_UNBOUND"
+               for i in verify_audience_information({"shots": [shot]}, plan, novel))
+
+
+def test_director_audit_receives_silent_shot_ids_only_in_scope():
+    from step01_script_gen.audit import build_audit_prompt
+    from step01_v2.chapter import compile_chapter
+    from tests.step01_v2._factories import fresh_director2
+
+    ir, plan = fresh_director2()
+    script = compile_chapter(ir, plan)
+    shot = script["shots"][-1]
+    shot.update(narration_segment="", motion_desc="访客开口吩咐众人退后。")
+    cue = f"涉及镜号 {shot['index']}。"
+    assert cue in build_audit_prompt("原文", plan, script)
+    assert cue not in build_audit_prompt("原文", plan, script, audit_shot_indices={1})

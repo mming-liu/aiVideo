@@ -116,24 +116,16 @@ def test_run_v2_chapter_pipeline_rejects_mixed_candidate_and_keeps_better_baseli
     assert commit_calls == []
 
     # Better baseline_package is retained via select_best_candidate without committing worse candidate.
+    from step01_v2.chapter import compile_chapter
+
     class _CleanRepair(_FakeRepair):
         def compile_initial(self):
-            return {
-                "script_revision": "rev-cand",
-                "plan_sha256": p_sha,
-                "step01_v2_source_sha256": plan_digest(self._ir),
-                "shots": [{"index": 1, "duration_sec": 5.0, "motion_desc": "甲站定"}],
-            }
+            return compile_chapter(self._ir, plan)
 
     clean_base = build_candidate_package(
         novel_text="值班员甲问：“封条还在吗？”技术员丙答：“在。”访客乙随后离开前厅。",
         plan=plan,
-        script={
-            "script_revision": "rev-base",
-            "plan_sha256": p_sha,
-            "step01_v2_source_sha256": plan_digest(ir),
-            "shots": [{"index": 1, "duration_sec": 5.0, "motion_desc": "甲站定"}],
-        },
+        script=compile_chapter(ir, plan),
         director_ir=ir,
         blocking_count=0,
         shootability_blocking_count=0,
@@ -157,3 +149,90 @@ def test_run_v2_chapter_pipeline_rejects_mixed_candidate_and_keeps_better_baseli
         )
     assert res2["summary"]["best_guard_winner"] == "baseline"
     assert commit_calls == []
+
+
+def test_nested_payload_and_comparison_scope_are_rechecked():
+    import pytest
+
+    for key, mutation in [("plan", {"required_facts": []}),
+                          ("script", {"step01_v2_source_sha256": "0" * 64}),
+                          ("script", {"shots": []}),
+                          ("director_ir", {"shots": []})]:
+        pkg = _pkg()
+        pkg[key].update(mutation)
+        assert verify_candidate_package_coherence(pkg)
+        with pytest.raises(ValueError, match="Incoherent"):
+            select_best_candidate(_pkg(), pkg)
+    other = _pkg()
+    other["novel_sha256"] = "0" * 64
+    with pytest.raises(ValueError, match="Incomparable"):
+        select_best_candidate(_pkg(), other)
+
+
+def test_pipeline_rechecks_deferred_findings_and_blocks_unrepairable_input(tmp_path, monkeypatch):
+    from step01_v2 import production as prod
+    from tests.step01_v2._factories import fresh_director2
+
+    ir, plan = fresh_director2()
+    issue = {"code": "AUDIENCE_VOICE_FACT_OMISSION", "severity": "hard"}
+    monkeypatch.setattr(prod, "check_compiled_preaudit_readiness", lambda *args: [issue.copy()])
+    commits = []
+
+    def commit(script, novel, *, final_candidate_check, **kw):
+        commits.append(script)
+        assert final_candidate_check(script) == [issue]
+        issue["severity"] = "advisory"
+        assert not final_candidate_check(script)
+        return script, {"status": "BLOCK"}
+
+    def run():
+        return prod.run_v2_chapter_pipeline(
+            identity=ir["identity"], novel_text="原文", chapter_dir=tmp_path,
+            plan=plan, author_fn=lambda **kw: ir, commit_fn=commit, verify_next_handoff=False,
+        )
+
+    result = run()
+    assert result["summary"]["blocking"] == [issue]
+    assert not commits
+    issue["code"] = "duration_budget"
+    run()
+    assert len(commits) == 1
+
+
+def test_pipeline_automatically_protects_matching_baseline(tmp_path, monkeypatch):
+    import json
+    from step01_v2 import production as prod
+    from tests.step01_v2._factories import fresh_director2
+
+    ir, plan = fresh_director2()
+    novel = "原文"
+    plan["lightweight_plan"]["novel_digest"] = prod._novel_sha256(novel)
+    ir["plan_sha256"] = plan_digest(plan)
+    monkeypatch.setattr("step01_script_gen.orchestrator.outline_structure.plan_acceptance_problems",
+                        lambda *args: [])
+    source = prod._normalize_authored_ir_defaults(ir)
+    from step01_v2.chapter import compile_chapter
+    script = compile_chapter(source, plan)
+    (tmp_path / prod.DIRECTOR_IR_FILENAME).write_text(json.dumps(source), encoding="utf-8")
+    (tmp_path / "script_result.json").write_text(json.dumps(script), encoding="utf-8")
+    (tmp_path / "step01_commit.json").write_text('{"status":"COMMITTED"}', encoding="utf-8")
+    checks = []
+    monkeypatch.setattr(prod, "build_bound_handoff", lambda *args: checks.append(args))
+    result = prod.run_v2_chapter_pipeline(
+        identity=ir["identity"], novel_text=novel, chapter_dir=tmp_path,
+        plan=plan, author_fn=lambda **kw: ir, verify_next_handoff=False,
+        commit_fn=lambda *a, **kw: (_ for _ in ()).throw(AssertionError("must keep verified tie")),
+    )
+    assert len(checks) == 1
+    assert result["summary"]["best_guard_winner"] == "baseline"
+
+
+def test_rehashed_foreign_projection_cannot_pass_the_native_package_gate():
+    from step01_v2.chapter import compile_chapter
+    from tests.step01_v2._factories import fresh_director2
+
+    ir, plan = fresh_director2()
+    script = compile_chapter(ir, plan)
+    script["shots"][0]["subtitle"] = "伪造文字"
+    pkg = build_candidate_package(novel_text="试验", plan=plan, script=script, director_ir=ir)
+    assert any(i["code"] == "DIRECTOR_PROJECTION_DRIFT" for i in verify_candidate_package_coherence(pkg))

@@ -209,6 +209,13 @@ _DIRECTOR_VERIFY_PROJECTION_RULE = (
     "无定位道具表可能已不再有该实体，应核对同帧道具状态表。不要把已不存在的旧值当现有证据。"
     "真正的缺失、未见所需动作或仍未解决的问题应照常报告，明确引用当前存在的反证，明明是缺项时不得伪造值。"
 )
+_DIRECTOR_UNVOICED_FOCUS = "有发言描述但本镜没有对白轨，结合相邻镜头核实具体内容是否传达。涉及镜号 {}。"
+_DIRECTOR_AUDIENCE_RULE = (
+    "逐项核对节拍的信息目的和必达事实，包括纯画面和画面与声音共同承载的情况。"
+    "原文证据、动作描述中提及的命令、谎言、意图等不等于观众听见的台词。"
+    "把具体言语内容与实际发声文本、说话人及相邻镜头的可观察结果对照，"
+    "仅在组合证据确实不足时指出缺失的主张与承载镜，保留可由画面证明的表达。"
+)
 _DIRECTOR_STATE_RULE = (
     "有 director_state_delta 时，逐镜把 ff_desc、motion_desc、keyframes、lf_desc 和该状态变化清单并列核对。"
     "status=unchanged 明确表示账本无状态变化，不代表文案没有动作。"
@@ -375,6 +382,8 @@ def audit_prompt_version(*, director: bool = False) -> str:
          "rules": _AUDIT_RULES_TEMPLATE, "compact_fields": list(_COMPACT_SHOT_FIELDS),
          **({"optional_director_fields": list(_OPTIONAL_DIRECTOR_FIELDS),
          "director_state_rule": _DIRECTOR_STATE_RULE,
+         "director_audience_rule": _DIRECTOR_AUDIENCE_RULE,
+         "director_unvoiced_focus": _DIRECTOR_UNVOICED_FOCUS,
          "director_verify_projection_rule": _DIRECTOR_VERIFY_PROJECTION_RULE,
          "director_exit_condition_rule": _DIRECTOR_EXIT_CONDITION_RULE,
          "director_placement_condition_rule": _DIRECTOR_PLACEMENT_CONDITION_RULE,
@@ -820,6 +829,21 @@ def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
     director = _uses_director_audit(script)
     if director:
         focus_lines += "\n- " + _DIRECTOR_STATE_RULE
+        focus_lines += "\n- " + _DIRECTOR_AUDIENCE_RULE
+        if not verify_only:
+            from shared.audible_speech import unvoiced_declaration
+            from shared.audio_identity import dialogue_speech_text
+
+            silent = []
+            for shot in script.get("shots") or []:
+                sid = shot.get("index")
+                if audit_shot_indices and sid not in audit_shot_indices:
+                    continue
+                _, text = dialogue_speech_text(shot, plan, script.get("characters"))
+                if unvoiced_declaration(shot, text):
+                    silent.append(str(sid))
+            if silent:
+                focus_lines += "\n- " + _DIRECTOR_UNVOICED_FOCUS.format("、".join(silent))
         focus_lines += "\n- " + _DIRECTOR_EXIT_CONDITION_RULE
         focus_lines += "\n- " + _DIRECTOR_PLACEMENT_CONDITION_RULE
     if verify_only:

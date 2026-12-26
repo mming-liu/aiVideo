@@ -1169,3 +1169,69 @@ def test_r10_10_q_author_adapter_default_timeout_is_600_and_respects_override():
         system_prompt="sys", user_prompt="usr", phase="step01_v2_author_detail"
     ) == {"ok": True}
     assert captured[-1].timeout_sec == 120
+
+
+@pytest.mark.parametrize("mutate_name", [False, True])
+def test_skeleton_repairs_only_dimensions_and_archives_rejected_edit(tmp_path, mutate_name):
+    import json
+    from pathlib import Path
+    from tests.step01_v2.test_r9_2_1_scale_order_and_repair import _make_undersized_vehicle_ir
+
+    ir, plan = _make_undersized_vehicle_ir()
+    original = _skeleton_from_ir(ir)
+    calls = []
+
+    def patch(packet):
+        calls.append("scale")
+        obj = {**packet["scene_object"], "width_m": 1.9}
+        if mutate_name:
+            obj["name"] = "非法改名"
+        return {"scene_object_index": packet["scene_object_index"], "scene_object": obj}
+
+    def details(**kw):
+        calls.append("details")
+        assert kw["skeleton"]["scene_objects"][0]["width_m"] == 1.9
+        return _details_from_ir(ir)
+
+    def run():
+        return prod_mod.run_v2_chapter_pipeline(
+            identity=ir["identity"], novel_text="试航", chapter_dir=tmp_path, plan=plan,
+            two_stage_author=True, author_skeleton_fn=lambda **kw: original,
+            author_details_fn=details, compile_patch_fn=patch, author_retries=0, compile_limit=1,
+            commit_fn=lambda s, n, **kw: (s, {"status": "BLOCK"}), verify_next_handoff=False,
+        )
+
+    if mutate_name:
+        with pytest.raises(SpatialIrError) as err:
+            run()
+        assert err.value.code == "SKELETON_INVALID"
+        assert calls == ["scale"]
+        evidence = json.loads(Path(err.value.evidence_path).read_text(encoding="utf-8"))
+        assert evidence["attempts"][0]["skeleton"] == original
+        assert evidence["repairs"][0]["response"]["scene_object"]["name"] == "非法改名"
+        assert evidence["repairs"][0]["packet"]["scene_object"]["width_m"] == 1.6
+    else:
+        result = run()
+        assert calls == ["scale", "details"]
+        assert Path(result["evidence_path"]).is_file()
+    assert original["scene_objects"][0]["width_m"] == 1.6
+
+
+@pytest.mark.parametrize("extra, expected", [
+    ([], "van"),
+    ([{"kind": "vehicle", "id": "other", "scene_object": "asset"}], "asset"),
+    ([{"kind": "room", "id": "asset"}], "asset"),
+])
+def test_move_vehicle_only_maps_unambiguous_targets(extra, expected):
+    event = {"op": "move_vehicle", "space_id": "asset", "from": "asset", "to": "outer"}
+    frame = {"events": [event, {"op": "move", "space_id": "asset"},
+                        {"op": "move_vehicle", "space_id": "unknown"}]}
+    ir = {"spaces": [{"kind": "vehicle", "id": "van", "scene_object": "asset"}, *extra],
+          "shots": [{"frames": {"first": frame, "samples": [deepcopy(frame)], "last": deepcopy(frame)}}]}
+    fixed = prod_mod._normalize_authored_ir_defaults(ir)
+    frames = fixed["shots"][0]["frames"]
+    for item in [frames["first"], *frames["samples"], frames["last"]]:
+        assert item["events"][0] == {**event, "space_id": expected}
+        assert item["events"][1:] == frame["events"][1:]
+    assert event["space_id"] == "asset"
+    assert prod_mod._normalize_authored_ir_defaults(fixed) == fixed
