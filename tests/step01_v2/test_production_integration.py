@@ -613,7 +613,8 @@ def test_explicit_present_after_flashback_blocked_preflight_zero_compile_repair(
             verify_next_handoff=False,
         )
     assert err.value.code == "FLASHBACK_PREMATURE_RETURN"
-    assert compile_calls == []
+    assert len(compile_calls) <= 1
+    assert all(pkt.get("repair_kind") == "flashback_boundary_repair" for pkt in compile_calls)
 
 
 def test_persist_failure_records_preaudit_findings(monkeypatch, tmp_path):
@@ -823,3 +824,189 @@ def test_flashback_return_to_unlinked_external_space_still_premature_return():
     }
     issues = validate_flashback_spans(ir)
     assert any(it.get("code") == "FLASHBACK_PREMATURE_RETURN" and it.get("shot_index") == 2 for it in issues)
+
+
+def test_flashback_boundary_repair_extends_timeline_and_span_only(monkeypatch, tmp_path):
+    from step01_v2.production import _preflight_flashback_structure, apply_flashback_boundary_repair
+
+    monkeypatch.setattr(
+        "step01_script_gen.orchestrator.outline_structure.plan_acceptance_problems",
+        lambda *a, **kw: [],
+    )
+    ir_base, plan = _director2()
+    identity = {"book_name": "测试卷", "book_index": 1, "chapter_index": 5}
+    ir_base["identity"] = deepcopy(identity)
+    first_space = ir_base["spaces"][0]["id"]
+    actor_id = ir_base["actors"][0]["id"]
+    ir_base["spaces"].append({"id": "fb_only_space", "kind": "area", "regions": [{"id": "main"}]})
+    ir_base["flashbacks"] = [
+        {
+            "id": "fb_lane",
+            "initial": {
+                "actors": {actor_id: {"space_id": "fb_only_space", "region_id": "main"}},
+                "props": {},
+            },
+            "span": {"start_shot_index": 1, "end_shot_index": 1, "return_timeline": "present", "required_actor_ids": [actor_id]},
+        }
+    ]
+    base_shot = deepcopy(ir_base["shots"][0])
+    fb_shot = deepcopy(base_shot)
+    fb_shot.pop("shot_id", None)
+    fb_shot["timeline"] = "fb_lane"
+    fb_shot["speech"] = []
+    fb_shot["frames"]["first"]["framing"] = {"space_id": "fb_only_space", "coverage": "full"}
+    fb_shot["frames"]["first"]["events"] = []
+    fb_shot["frames"]["last"]["framing"] = {"space_id": "fb_only_space", "coverage": "full"}
+    fb_shot["frames"]["last"]["events"] = []
+
+    after_shot = deepcopy(fb_shot)
+    after_shot["timeline"] = "present"
+
+    ir_base["shots"][0]["frames"]["last"]["framing"] = {"space_id": first_space, "coverage": "full"}
+    fb_idx = len(ir_base["shots"])
+    after_idx = fb_idx + 1
+    ir_base["flashbacks"][0]["span"]["start_shot_index"] = fb_idx
+    ir_base["flashbacks"][0]["span"]["end_shot_index"] = fb_idx
+    ir_base["shots"].extend([fb_shot, after_shot])
+
+    original_snapshot = deepcopy(ir_base)
+    repaired = apply_flashback_boundary_repair(
+        ir_base,
+        timeline_id="fb_lane",
+        b_end=fb_idx,
+        response={"action": "extend_flashback", "end_shot_index": after_idx},
+    )
+    assert repaired is not None
+    # Original IR must stay untouched (copy-on-write)
+    assert ir_base == original_snapshot
+    # Only shots[after_idx].timeline and span.end_shot_index change
+    assert repaired["shots"][after_idx]["timeline"] == "fb_lane"
+    assert repaired["flashbacks"][0]["span"]["end_shot_index"] == after_idx
+    assert repaired["shots"][after_idx]["frames"] == original_snapshot["shots"][after_idx]["frames"]
+    assert repaired["shots"][fb_idx] == original_snapshot["shots"][fb_idx]
+    assert repaired["shots"][0] == original_snapshot["shots"][0]
+    _preflight_flashback_structure(repaired)  # must pass cleanly
+
+    # Through pipeline entry: boundary repair packet issued once and pipeline gets past preflight
+    seen_packets = []
+
+    def stub_compile_patch(pkt):
+        seen_packets.append(pkt)
+        if pkt.get("repair_kind") == "flashback_boundary_repair":
+            return {"action": "extend_flashback", "end_shot_index": after_idx}
+        return {"abstain": True}
+
+    res = run_v2_chapter_pipeline(
+        identity=identity,
+        novel_text="值班员甲问：“封条还在吗？”",
+        chapter_dir=tmp_path / "fb_boundary_ok",
+        plan=plan,
+        author_fn=lambda **kw: deepcopy(ir_base),
+        compile_patch_fn=stub_compile_patch,
+        audit_patch_fn=lambda pkt: {"abstain": True},
+        commit_fn=lambda cand, *a, **kw: (cand, {"status": "COMMITTED", "revision": "rev_fb_ext"}),
+        author_retries=0,
+        verify_next_handoff=False,
+    )
+    assert res["status"] == "COMMITTED"
+    assert sum(1 for p in seen_packets if p.get("repair_kind") == "flashback_boundary_repair") == 1
+
+
+def test_flashback_boundary_repair_rejects_abstain_oob_and_extra_keys():
+    from step01_v2.production import apply_flashback_boundary_repair
+
+    ir = {
+        "spaces": [
+            {"id": "hall", "kind": "area", "regions": [{"id": "main"}]},
+            {"id": "fb_room", "kind": "area", "regions": [{"id": "main"}]},
+        ],
+        "actors": [{"id": "a1", "name": "甲"}],
+        "props": [],
+        "initial": {"actors": {"a1": {"space_id": "hall", "region_id": "main"}}, "props": {}},
+        "flashbacks": [
+            {
+                "id": "fb_past",
+                "initial": {"actors": {"a1": {"space_id": "fb_room", "region_id": "main"}}, "props": {}},
+                "span": {"start_shot_index": 1, "end_shot_index": 1, "return_timeline": "present", "required_actor_ids": []},
+            }
+        ],
+        "shots": [
+            _make_flashback_shot(1, "hall", "present"),
+            _make_flashback_shot(2, "fb_room", "fb_past"),
+            _make_flashback_shot(3, "fb_room", "present"),
+        ],
+    }
+    snap = deepcopy(ir)
+    bad_responses = [
+        {"abstain": True},
+        {"action": "extend_flashback", "end_shot_index": 1},        # not > b_end
+        {"action": "extend_flashback", "end_shot_index": 3},        # >= len(shots)
+        {"action": "extend_flashback", "end_shot_index": True},     # bool not int
+        {"action": "extend_flashback", "end_shot_index": 2, "extra": 1},
+        {"action": "other", "end_shot_index": 2},
+        "invalid",
+    ]
+    for resp in bad_responses:
+        assert apply_flashback_boundary_repair(ir, timeline_id="fb_past", b_end=1, response=resp) is None
+        assert ir == snap
+
+
+def test_flashback_error_clears_previous_ir_on_author_retry(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "step01_script_gen.orchestrator.outline_structure.plan_acceptance_problems",
+        lambda *a, **kw: [],
+    )
+    ir_base, plan = _director2()
+    identity = {"book_name": "测试卷", "book_index": 1, "chapter_index": 5}
+    ir_base["identity"] = deepcopy(identity)
+    first_space = ir_base["spaces"][0]["id"]
+    first_region = ir_base["spaces"][0]["regions"][0]["id"]
+    actor_id = ir_base["actors"][0]["id"]
+    ir_bad = deepcopy(ir_base)
+    ir_bad["spaces"].append({"id": "fb_only_space", "kind": "area", "regions": [{"id": "main"}]})
+    ir_bad["flashbacks"] = [
+        {
+            "id": "fb_lane",
+            "initial": {
+                "actors": {actor_id: {"space_id": "fb_only_space", "region_id": "main"}},
+                "props": {},
+            },
+        }
+    ]
+    fb_shot = deepcopy(ir_bad["shots"][0])
+    fb_shot["shot_id"] = 2
+    fb_shot["timeline"] = "fb_lane"
+    fb_shot["speech"] = []
+    fb_shot["frames"]["first"]["framing"]["space_id"] = "fb_only_space"
+    fb_shot["frames"]["first"]["framing"]["region_id"] = "main"
+    fb_shot["frames"]["first"]["events"] = []
+    fb_shot["frames"]["last"]["framing"]["space_id"] = "fb_only_space"
+    fb_shot["frames"]["last"]["framing"]["region_id"] = "main"
+    fb_shot["frames"]["last"]["events"] = []
+    after_shot = deepcopy(fb_shot)
+    after_shot["shot_id"] = 3
+    after_shot["timeline"] = "present"
+    ir_bad["shots"][0]["frames"]["last"]["framing"]["space_id"] = first_space
+    ir_bad["shots"][0]["frames"]["last"]["framing"]["region_id"] = first_region
+    ir_bad["shots"].extend([fb_shot, after_shot])
+
+    seen_prev = []
+
+    def stub_author(*, identity, novel_text, plan_bundle, prior_handoff=None, retry_feedback="", previous_ir=None):
+        seen_prev.append(previous_ir is not None)
+        return deepcopy(ir_bad if len(seen_prev) == 1 else ir_base)
+
+    res = run_v2_chapter_pipeline(
+        identity=identity,
+        novel_text="值班员甲问：“封条还在吗？”",
+        chapter_dir=tmp_path / "fb_deanchor",
+        plan=plan,
+        author_fn=stub_author,
+        compile_patch_fn=lambda pkt: {"abstain": True},
+        audit_patch_fn=lambda pkt: {"abstain": True},
+        commit_fn=lambda cand, *a, **kw: (cand, {"status": "COMMITTED", "revision": "rev_fb_deanchor"}),
+        author_retries=1,
+        verify_next_handoff=False,
+    )
+    assert res["status"] == "COMMITTED"
+    assert seen_prev == [False, False]

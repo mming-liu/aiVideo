@@ -101,6 +101,13 @@ events 每项必须是含必填键 "op" 与 "basis" 的 JSON 对象，合法格�
 - {"op":"set_prop","prop_id":"道具ID","to":{"state":"held","actor_id":"角色ID"}或{"state":"placed","location":{"space_id":"空间ID","region_id":"区域ID"}}或{"state":"not_present"},"basis":"理由"}（道具随剧情离场、脱离当前场景或收起不可见时设为 {"state":"not_present"}；unknown 仅限 initial.props 初态）
 严禁改动 beat_refs、duration_ms、segments 时长、voice_ref 与 text_span，也不要输出其他镜头或多余键。"""
 
+FLASHBACK_BOUNDARY_REPAIR_PROMPT = """你只判定回忆时间线的结束边界镜头，不重写整章。只输出一个 JSON 对象，不用围栏。
+根据 error、timeline_id、current_span、before_space 与 candidate_shots，判断紧跟 current_span.end_shot_index 之后的候选镜头是否仍属于同一段回忆 timeline_id（例如仍处于过去地点或尚未切回当前时空）。
+只允许返回以下两种格式之一：
+- 延长回忆边界：{"action":"extend_flashback","end_shot_index":<0-based整数，严格大于 current_span.end_shot_index 且小于 shot_count>}
+- 无法确定或不应延长：{"abstain":true}
+禁止输出任何其他字段或修改其他镜头内容。"""
+
 _SHOT_COMPILE_REPAIR_CODES = frozenset({
     "VISIBLE_ACTOR_WITHOUT_COVERAGE",
     "INTENT_ACTOR_NOT_ON_SCREEN",
