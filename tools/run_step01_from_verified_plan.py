@@ -114,6 +114,7 @@ def main() -> int:
         return str(val)
 
     os.environ.update({
+        "STEP01_ENGINE": str(args.engine),
         "OUTPUT_BASE": str(out),
         "STEP01_LOG_PATH": str(out / "logs" / "step01.log"),
         "TEXT_CALL_LEDGER": str(out / "calls" / "step01_calls.jsonl"),
@@ -298,12 +299,19 @@ def main() -> int:
 
     import step01_script_gen.main as m
     import step01_script_gen.concurrent_extract as ce
+    import step01_script_gen.lightweight_plan as _lp
     from shared import call_ledger
 
+    if hasattr(m, "STEP01_ENGINE"):
+        m.STEP01_ENGINE = "v1"
+    if args.mode == "frozen_plan":
+        def _forbid_planning(*a, **k):
+            raise RuntimeError("planning_forbidden_in_frozen_plan_mode")
+        _lp.generate_lightweight_outline_result = _forbid_planning
     m.read_chapter = lambda *a, **k: novel
     ce.extract_all_concurrent = lambda *a, **k: {
         "characters": None, "scene_objects": None,
-        "outline": {"executable": True, "plan": plan}}
+        "outline": {"executable": True, "plan": plan_obj}}
     m._extract_assets_and_update_script = lambda script: None
     m.STEP01_AUDIT_REPAIR_MAX_ROUNDS = int(args.audit_rounds)
     m.SCRIPT_PARSE_RETRIES = int(manifest.get("parse_retries") or 1)
@@ -330,7 +338,7 @@ def main() -> int:
     _chapter_dir = Path(m.CHAPTER_DIR)
     _chapter_dir.mkdir(parents=True, exist_ok=True)
     (_chapter_dir / "chapter_outline.cache.json").write_text(
-        json.dumps({"outline": plan}, ensure_ascii=False), encoding="utf-8")
+        json.dumps({"outline": plan_obj}, ensure_ascii=False), encoding="utf-8")
 
     guard = CallCounter(None, cap=args.max_sends, log_dir=out / "calls",
                         hook_cap=int(manifest.get("hook_max_attempts",

@@ -304,3 +304,60 @@ def test_runner_v2_frozen_plan_rejects_mismatched_cache_plan(tmp_path: Path):
     )
     assert proc.returncode != 0
     assert "v2_plan_sha256 不符" in (proc.stdout + proc.stderr)
+
+
+def test_runner_v1_frozen_plan_overrides_env_engine_v2(tmp_path: Path):
+    import os
+
+    novel, plan = _controlled_fixture()
+    novel_path = tmp_path / "ch1.txt"
+    novel_path.write_text(novel, encoding="utf-8")
+    plan_path = tmp_path / "plan.json"
+    plan_path.write_text(json.dumps(plan, ensure_ascii=False), encoding="utf-8")
+    out_dir = tmp_path / "run_out_v1"
+    manifest = {
+        "candidate": {
+            "path": str(plan_path),
+            "sha256": hashlib.sha256(plan_path.read_bytes()).hexdigest(),
+        },
+        "novel": {
+            "path": str(novel_path),
+            "sha256": hashlib.sha256(novel_path.read_bytes()).hexdigest(),
+            "digest": hashlib.sha256(novel.encode("utf-8")).hexdigest(),
+        },
+        "plan_digest": plan_digest_of(plan),
+        "v2_plan_sha256": v2_plan_digest(plan),
+        "scope": {
+            "novel_name": "测试小说",
+            "book_index": 1,
+            "book_name": "测试卷",
+            "chapter": 1,
+        },
+        "budget": {"min": 60, "max": 170, "target_min": 60, "target_max": 150},
+        "strategy": {"HOOK_ENABLED": False, "GAP_ANALYSIS_ENABLED": False},
+        "channel": {"provider": "agent_plan", "model": "deepseek-v4.1-flash"},
+    }
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(json.dumps(manifest, ensure_ascii=False), encoding="utf-8")
+
+    env = dict(os.environ, STEP01_ENGINE="v2")
+    proc = subprocess.run(
+        [
+            sys.executable, "-B", str(RUNNER),
+            "--input-manifest", str(manifest_path),
+            "--output-base", str(out_dir),
+            "--engine", "v1",
+            "--mode", "frozen_plan",
+            "--dry-run",
+        ],
+        cwd=str(ROOT),
+        env=env,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+    )
+    assert proc.returncode == 0, (proc.stdout, proc.stderr)
+    run_log = json.loads((out_dir / "run_log.json").read_text(encoding="utf-8"))
+    assert run_log["engine"] == "v1"
+    assert run_log["planning_calls"] == 0
+    assert run_log["dry_run_ok"] is True
