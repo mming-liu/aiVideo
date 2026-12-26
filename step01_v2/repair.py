@@ -1389,7 +1389,24 @@ class DirectorRepair:
                 scoped_tokens.update({prop.get("id"), prop.get("label")})
         scoped_tokens.discard(None)
         causal_groups = group_blocking_by_entity_timeline(original, ordered_scopes)
+        allowed_path_strs = sorted(map(_path, allowed))
+        insert_path_strs = sorted(map(_path, insert))
+        expressible_paths = set(allowed_path_strs) | set(insert_path_strs)
+        # R11 WP6: Deterministic responsibility routing + pre-send expressibility guard.
+        routing_records = [route_issue_responsibility(item) for item in ordered_scopes]
+        self.last_responsibility_routing = routing_records
+        explicit_ir_checks = []
+        for item in ordered_scopes:
+            raw_fp = str((item or {}).get("field_path") or (item or {}).get("path") or "").strip()
+            # Only pre-gate explicit IR paths ("shots[...]") here; bare compiled field names
+            # (e.g. "frame_prop_states") are already translated to writable IR event/sample targets by _allowed().
+            if raw_fp.startswith("shots["):
+                explicit_ir_checks.append(verify_repair_expressibility(item, original, expressible_paths))
+        if explicit_ir_checks and not any(chk["expressible"] for chk in explicit_ir_checks):
+            self.last_rejection = "repair_target_not_expressible"
+            return None
         packet = {"round": round_no, "blocking": ordered_scopes,
+                  "responsibility_routing": routing_records,
                   "causal_groups": [
                       {
                           "timeline": g["timeline"],
@@ -1400,7 +1417,7 @@ class DirectorRepair:
                       }
                       for g in causal_groups
                   ],
-                  "allowed_updates": sorted(map(_path, allowed)),
+                  "allowed_updates": allowed_path_strs,
                   "allow_samples_insert": sorted(map(_path, insert)),
                   "handoff_mark_scopes": {f"shots[{i}]": goals for i, goals in handoffs.items()},
                   "event_scopes": event_scopes.packet(_path),

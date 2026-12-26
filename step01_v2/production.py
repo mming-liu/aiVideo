@@ -1074,6 +1074,8 @@ def check_compiled_preaudit_readiness(
     *,
     max_duration_sec: float | None = None,
     chapter_context: dict | None = None,
+    plan: dict | None = None,
+    novel_text: str = "",
 ) -> list[dict]:
     """Deterministic post-compile, pre-audit readiness checks (R9.2-P1-2 & P1-3).
 
@@ -1190,6 +1192,12 @@ def check_compiled_preaudit_readiness(
                     **lc_err,
                     "severity": "hard",
                 })
+        # R11 WP4: Wire director projection integrity check into pre-audit gate.
+        for drift in verify_director_projection_integrity(compiled_script, compiled_ir, plan=plan):
+            findings.append({
+                **drift,
+                "severity": "hard",
+            })
         # R9.5-G: Advisory long-tail actor lifecycle report (never auto-inserts exit).
         for row in build_actor_lifecycle_report(compiled_ir):
             findings.append({
@@ -1202,6 +1210,13 @@ def check_compiled_preaudit_readiness(
                     f"full_tail_shots={row['full_coverage_tail_shots']}"
                 ),
                 **row,
+            })
+    # R11 WP5: Wire audience information check into pre-audit gate when plan is supplied.
+    if isinstance(plan, dict) and plan:
+        for aud_err in verify_audience_information(compiled_script, plan, novel_text):
+            findings.append({
+                **aud_err,
+                "severity": "hard" if aud_err.get("severity") == "blocking" else aud_err.get("severity", "advisory"),
             })
     # R11 WP3: Deterministic shootability & mouth-occupancy check.
     for sh_finding in evaluate_shootability(compiled_script, compiled_ir):
@@ -1962,6 +1977,7 @@ def run_v2_chapter_pipeline(
     character_bank=None,
     scene_bank=None,
     prop_bank=None,
+    baseline_package: dict | None = None,
     allow_time_jump: bool = False,
     author_fn: Callable[..., dict] | None = None,
     author_skeleton_fn: Callable[..., dict] | None = None,
@@ -2022,6 +2038,7 @@ def run_v2_chapter_pipeline(
             character_bank=character_bank,
             scene_bank=scene_bank,
             prop_bank=prop_bank,
+            baseline_package=baseline_package,
             allow_time_jump=allow_time_jump,
             author_fn=author_fn,
             author_skeleton_fn=author_skeleton_fn,
@@ -2073,6 +2090,7 @@ def _run_v2_chapter_pipeline_inner(
     character_bank=None,
     scene_bank=None,
     prop_bank=None,
+    baseline_package: dict | None = None,
     allow_time_jump: bool = False,
     author_fn: Callable[..., dict] | None = None,
     author_skeleton_fn: Callable[..., dict] | None = None,
@@ -2453,17 +2471,19 @@ def _run_v2_chapter_pipeline_inner(
                             prior_dir=prior_ctx["prior_dir"],
                             allow_time_jump=allow_time_jump,
                         )
-                if resolved_context is not None:
-                    preaudit_findings = check_compiled_preaudit_readiness(
-                        trial_candidate,
-                        compiled_ir,
-                        chapter_context=resolved_context,
-                    )
-                else:
-                    preaudit_findings = check_compiled_preaudit_readiness(
-                        trial_candidate,
-                        compiled_ir,
-                    )
+                _pa_params = inspect.signature(check_compiled_preaudit_readiness).parameters
+                _pa_kwargs: dict = {}
+                if resolved_context is not None and "chapter_context" in _pa_params:
+                    _pa_kwargs["chapter_context"] = resolved_context
+                if "plan" in _pa_params:
+                    _pa_kwargs["plan"] = frozen_plan
+                if "novel_text" in _pa_params:
+                    _pa_kwargs["novel_text"] = novel_text
+                preaudit_findings = check_compiled_preaudit_readiness(
+                    trial_candidate,
+                    compiled_ir,
+                    **_pa_kwargs,
+                )
                 if preaudit_findings:
                     _hard_pa = [f for f in preaudit_findings if f.get("severity") == "hard"]
                     print(
@@ -2576,17 +2596,87 @@ def _run_v2_chapter_pipeline_inner(
         raise last_error if last_error is not None else RuntimeError("Director IR authoring failed")
 
     if "preaudit_findings" not in locals():
-        if resolved_context is not None:
-            preaudit_findings = check_compiled_preaudit_readiness(
-                candidate,
-                repair.source_for(candidate),
-                chapter_context=resolved_context,
-            )
-        else:
-            preaudit_findings = check_compiled_preaudit_readiness(
-                candidate,
-                repair.source_for(candidate),
-            )
+        _pa_params = inspect.signature(check_compiled_preaudit_readiness).parameters
+        _pa_kwargs = {}
+        if resolved_context is not None and "chapter_context" in _pa_params:
+            _pa_kwargs["chapter_context"] = resolved_context
+        if "plan" in _pa_params:
+            _pa_kwargs["plan"] = frozen_plan
+        if "novel_text" in _pa_params:
+            _pa_kwargs["novel_text"] = novel_text
+        preaudit_findings = check_compiled_preaudit_readiness(
+            candidate,
+            repair.source_for(candidate),
+            **_pa_kwargs,
+        )
+
+    # R11 WP7: Build coherent candidate package & run pre-commit coherence / BEST-GUARD selection.
+    _cand_ir = repair.source_for(candidate)
+    _hard_findings = [f for f in (preaudit_findings or []) if f.get("severity") == "hard"]
+    candidate_pkg = build_candidate_package(
+        novel_text=novel_text,
+        plan=frozen_plan,
+        script=candidate,
+        director_ir=_cand_ir,
+        chapter_context=resolved_context,
+        blocking_count=len(_hard_findings),
+        shootability_blocking_count=sum(
+            1 for f in _hard_findings if str(f.get("code") or "").startswith("SHOOTABILITY_")
+        ),
+        audience_omission_count=sum(
+            1 for f in _hard_findings if str(f.get("code") or "").startswith("AUDIENCE_VOICE_")
+        ),
+        lifecycle_issue_count=sum(
+            1 for f in _hard_findings if str(f.get("code") or "") == "LIFECYCLE_DECEASED_RESURRECTED"
+        ),
+        projection_drift_count=sum(
+            1 for f in _hard_findings if str(f.get("code") or "") == "DIRECTOR_PROJECTION_DRIFT"
+        ),
+        source_tag="candidate",
+    )
+    coherence_issues = verify_candidate_package_coherence(candidate_pkg)
+    if coherence_issues:
+        return {
+            "status": "BLOCK",
+            "revision": str(candidate.get("script_revision") or ""),
+            "prior_handoff_mode": prior_ctx["mode"] if prior_ctx is not None else "none",
+            "prior_handoff_revision": prior_handoff_revision,
+            "plan_sha256": plan_bundle["plan_sha256"],
+            "ir_sha256": candidate_pkg["ir_sha256"],
+            "call_counters": budget.snapshot(),
+            "ir_path": "",
+            "blocked_ir_path": "",
+            "next_handoff_ready": False,
+            "next_handoff_path": "",
+            "summary": {
+                "status": "BLOCK",
+                "reason": "candidate_package_incoherent",
+                "coherence_issues": coherence_issues,
+            },
+        }
+    if isinstance(baseline_package, dict) and baseline_package:
+        best_decision = select_best_candidate(baseline_package, candidate_pkg)
+        if best_decision["winner"] == "baseline":
+            return {
+                "status": "BLOCK",
+                "revision": str(baseline_package.get("script_revision") or ""),
+                "prior_handoff_mode": prior_ctx["mode"] if prior_ctx is not None else "none",
+                "prior_handoff_revision": prior_handoff_revision,
+                "plan_sha256": plan_bundle["plan_sha256"],
+                "ir_sha256": str(baseline_package.get("ir_sha256") or ""),
+                "call_counters": budget.snapshot(),
+                "ir_path": "",
+                "blocked_ir_path": "",
+                "next_handoff_ready": False,
+                "next_handoff_path": "",
+                "summary": {
+                    "status": "BLOCK",
+                    "reason": "baseline_retained_by_best_guard",
+                    "best_guard_winner": "baseline",
+                    "baseline_rank": best_decision["baseline_rank"],
+                    "candidate_rank": best_decision["candidate_rank"],
+                },
+            }
 
     _txn_v2_state: dict = {"executed": False, "error": None, "final_ir": None, "ir_sha": "", "revision": ""}
 
@@ -2692,6 +2782,7 @@ def _run_v2_chapter_pipeline_inner(
             character_bank=character_bank,
             scene_bank=scene_bank,
             prop_bank=prop_bank,
+            baseline_package=baseline_package,
             allow_time_jump=allow_time_jump,
             author_fn=author_fn,
             author_skeleton_fn=author_skeleton_fn,

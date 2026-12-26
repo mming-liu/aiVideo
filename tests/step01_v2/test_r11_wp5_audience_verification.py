@@ -54,3 +54,31 @@ def test_audience_verification_passes_complete_voice_and_joint_carrier():
         ]
     }
     assert verify_audience_information(script, plan, novel) == []
+
+
+def test_preaudit_readiness_wires_audience_omission_as_hard():
+    from step01_v2.production import check_compiled_preaudit_readiness
+
+    novel = "甲冷声说：“今夜不准开门，否则城守问罪谁也保不住你。”乙颤声答应。"
+    plan = {
+        "dialogue_lines": ["甲：“今夜不准开门。”"],
+        "narration_lines": [],
+        "shot_beats": ["B1：甲警告乙｜载体：台词1"],
+        "required_facts": [
+            "甲警告乙并说明后果：若开门则城守问罪保不住你。｜原文证据：“今夜不准开门。”｜承载：B1/台词1",
+        ],
+    }
+    script = {
+        "shots": [
+            {
+                "index": 1,
+                "duration_sec": 5.0,
+                "narration_segment": "甲：“今夜不准开门。”",
+                "plan_refs": {"beats": ["B1"], "lines": ["D1"]},
+            }
+        ]
+    }
+    findings = check_compiled_preaudit_readiness(script, None, plan=plan, novel_text=novel)
+    hits = [f for f in findings if f.get("code") == "AUDIENCE_VOICE_FACT_OMISSION"]
+    assert len(hits) == 1
+    assert hits[0]["severity"] == "hard"

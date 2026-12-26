@@ -68,3 +68,20 @@ def test_verify_director_projection_integrity_detects_tampering():
     issues = verify_director_projection_integrity(bad_script, ir, plan)
     assert len(issues) == 2
     assert all(i["code"] == "DIRECTOR_PROJECTION_DRIFT" for i in issues)
+
+
+def test_preaudit_readiness_wires_projection_drift_as_hard():
+    from step01_v2.production import check_compiled_preaudit_readiness
+
+    plan = {"shot_beats": ["B1"]}
+    ir = {
+        "plan_sha256": plan_digest(plan),
+        "shots": [{"duration_ms": 5000, "speech": [{"voice_ref": "D1"}], "frames": {}}],
+    }
+    bad_script = {
+        "shots": [{"index": 1, "duration_sec": 8.0, "motion_desc": "动作", "speech": {"windows": [{"voice_ref": "D2"}]}}],
+    }
+    findings = check_compiled_preaudit_readiness(bad_script, ir, plan=plan)
+    drift = [f for f in findings if f.get("code") == "DIRECTOR_PROJECTION_DRIFT"]
+    assert len(drift) >= 1
+    assert all(f.get("severity") == "hard" for f in drift)

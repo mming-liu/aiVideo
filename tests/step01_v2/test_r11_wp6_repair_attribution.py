@@ -47,3 +47,45 @@ def test_verify_repair_expressibility_blocks_readonly_unauthorized_and_missing()
         {"shots[1].frames.last.visual_note"},
     )
     assert missing["expressible"] is False and missing["reason"] == "source_field_missing"
+
+
+def test_repair_audit_candidate_blocks_unexpressible_path_zero_llm_calls(monkeypatch):
+    import sys
+    from pathlib import Path
+
+    v2_tests = str(Path(__file__).resolve().parent)
+    if v2_tests not in sys.path:
+        sys.path.insert(0, v2_tests)
+    from test_chapter import _director2
+    from step01_v2 import repair as repair_mod
+
+    llm_calls = []
+
+    def _forbidden_patch(packet):
+        llm_calls.append(packet)
+        return {"operations": []}
+
+    ir, plan = _director2()
+    dr = repair_mod.DirectorRepair(ir, plan, request_compile_patch=_forbidden_patch, request_audit_patch=_forbidden_patch)
+    cand = dr.compile_initial()
+    monkeypatch.setattr(
+        repair_mod,
+        "_allowed",
+        lambda *a, **k: (
+            {("shots", 0, "frames", "last", "visual_note")},
+            set(),
+            [{"code": "PROP_CONTINUITY", "field_path": "shots[0].frame_layouts", "shot_id": "1"}],
+            repair_mod.EventScopes(),
+            {},
+        ),
+    )
+    out = dr.repair_audit_candidate(
+        cand,
+        [{"code": "PROP_CONTINUITY", "field_path": "shots[0].frame_layouts", "shot_id": "1"}],
+        round_no=1,
+    )
+    assert out is None
+    assert dr.last_rejection == "repair_target_not_expressible"
+    assert llm_calls == []
+    assert dr.last_responsibility_routing
+    assert dr.last_responsibility_routing[0]["layer"] == "state_event"
