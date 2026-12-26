@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from copy import deepcopy
 
+import pytest
+
 from step01_v2 import compiler as compiler_mod
 from step01_v2.repair import DirectorRepair, _projection_revision
 from tests.step01_v2._factories import fresh_director2
@@ -185,15 +187,15 @@ def test_r9_7_2_cross_space_premature_return_positive_and_negative():
     ok_return["shots"][2]["frames"]["first"]["framing"]["space_id"] = "boat"
     assert compiler_mod.validate_flashback_spans(ok_return) == []
 
-    # Negative control 2: shot 2 has explicit move event into brothel_street -> no false positive.
-    ok_move = deepcopy(ir)
-    ok_move["shots"][2]["frames"]["first"]["events"] = [{
+    # A first-frame move cannot establish a link on a timeline switch.
+    invalid_move = deepcopy(ir)
+    invalid_move["shots"][2]["frames"]["first"]["events"] = [{
         "op": "move",
-        "actor_id": ok_move["actors"][0]["id"],
+        "actor_id": invalid_move["actors"][0]["id"],
         "to": {"space_id": "brothel_street", "region_id": "main"},
         "basis": "valid present move",
     }]
-    assert compiler_mod.validate_flashback_spans(ok_move) == []
+    assert compiler_mod.validate_flashback_spans(invalid_move) == issues
 
 
 def test_r9_7_1_compile_chapter_accepts_flashbacks_span_metadata():
@@ -228,3 +230,14 @@ def test_r9_7_1_compile_chapter_accepts_flashbacks_span_metadata():
     assert compiled is not None
     assert compiler_mod.replay_entry_state(ir, 1, chapter=True) is not None
     assert compiler_mod.validate_flashback_spans(ir) == []
+
+    # Even when the framing is already linked, the actual compiler forbids
+    # moving on the frozen return frame. Movement has to happen later.
+    ir["shots"][2]["frames"]["first"]["events"] = [{
+        "op": "move", "actor_id": actor_id,
+        "to": {"space_id": "hall", "region_id": "counter"}, "basis": "return",
+    }]
+    with pytest.raises(compiler_mod.SpatialIrError, match="frozen state") as exc:
+        chapter_mod.compile_chapter(ir, plan)
+    assert exc.value.code == "INVALID_IR"
+    assert exc.value.path == "shots[2].frames.first.events"

@@ -104,9 +104,9 @@ events 每项必须是含必填键 "op" 与 "basis" 的 JSON 对象，合法格�
 FLASHBACK_BOUNDARY_REPAIR_PROMPT = """你只判定回忆时间线的结束边界镜头，不重写整章。只输出一个 JSON 对象，不用围栏。
 根据 error、timeline_id、current_span、before_space 与 candidate_shots，判断紧跟 current_span.end_shot_index 之后的候选镜头是否仍属于同一段回忆 timeline_id（例如仍处于过去地点或尚未切回当前时空）。
 只允许返回以下两种格式之一：
-- 延长回忆边界：{"action":"extend_flashback","end_shot_index":<0-based整数，严格大于 current_span.end_shot_index 且小于 shot_count>}
+- 延长回忆边界：{"action":"extend_flashback","end_shot_index":<0-based整数，仅限 allowed_end_shot_indices 内的值>}
 - 无法确定或不应延长：{"abstain":true}
-禁止输出任何其他字段或修改其他镜头内容。"""
+禁止跨过显式时间线或未提供的镜头。仅延长漏标镜头，已有 span 的结束索引由程序同步，禁止修改其他字段。"""
 
 _SHOT_COMPILE_REPAIR_CODES = frozenset({
     "VISIBLE_ACTOR_WITHOUT_COVERAGE",
@@ -907,48 +907,13 @@ def _validate_single_shot_patch(
     return deepcopy(candidate)
 
 
-def _legal_split_spans_for_voice(kind: str, text: str) -> list[list[int]] | None:
-    """Map single-source voice_entry_representability split segments to contiguous 0-based spans."""
-    from step01_script_gen.plan_feasibility_parts.voice_represent import voice_entry_representability
-
-    rep = voice_entry_representability(kind, text, cap=14.4)
-    split = rep.get("split") if isinstance(rep, dict) else None
-    if not (isinstance(split, list) and len(split) >= 2):
-        rep = voice_entry_representability(kind, text)
-        split = rep.get("split") if isinstance(rep, dict) else None
-    if not (isinstance(split, list) and len(split) >= 2):
-        return None
-    spans: list[list[int]] = []
-    cursor = 0
-    for seg in split:
-        if not isinstance(seg, str) or not seg:
-            return None
-        pos = text.find(seg, cursor)
-        if pos < 0:
-            return None
-        start = cursor if pos > cursor else pos
-        end = pos + len(seg)
-        if end <= start:
-            return None
-        spans.append([start, end])
-        cursor = end
-    if cursor < len(text) and spans:
-        spans[-1][1] = len(text)
-    if (
-        len(spans) < 2
-        or spans[0][0] != 0
-        or spans[-1][1] != len(text)
-        or any(s >= e for s, e in spans)
-        or any(spans[i][1] != spans[i + 1][0] for i in range(len(spans) - 1))
-        or "".join(text[s:e] for s, e in spans) != text
-    ):
-        return None
-    return spans
-
-
 def authoring_voice_index(plan):
     """Expose the same full-span time estimate used by the compiler's speech gate."""
+    from step01_script_gen.plan_feasibility_parts.voice_represent import find_legal_split
+    from step01_script_gen.timecode import active_shot_cap
+
     voices = _locked_voices({"plan_sha256": plan_digest(plan)}, plan)
+    cap = active_shot_cap()
     rows = []
     for voice in voices.values():
         text = voice["text"]
@@ -959,12 +924,10 @@ def authoring_voice_index(plan):
             "symbol_count": len(text),
             "estimated_full_duration_ms": est_ms,
         }
-        if est_ms > 14400:
-            spans = _legal_split_spans_for_voice(str(voice.get("kind") or ""), text)
-            if spans:
-                row["must_split_across_shots"] = True
-                row["min_shots"] = len(spans)
-                row["legal_split_spans"] = spans
+        if spans := find_legal_split(text, cap=cap, source_spans=True):
+            row["must_split_across_shots"] = True
+            row["min_shots"] = len(spans)
+            row["legal_split_spans"] = spans
         rows.append(row)
     return rows
 

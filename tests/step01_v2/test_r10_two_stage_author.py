@@ -793,7 +793,7 @@ def test_r10_10_a_premature_return_checked_with_full_span_metadata():
     clean["shots"][3]["frames"]["first"]["framing"]["space_id"] = "hall"
     assert validate_flashback_spans(clean) == []
 
-    # (2) Cross-space return with no move/enter, followed by a return to before_space.
+    # (2) A boundary first frame must restore the frozen state even when a move is claimed.
     ir, _plan = _four_shot_director2()
     ir["spaces"].append({
         "id": "annex",
@@ -825,7 +825,7 @@ def test_r10_10_a_premature_return_checked_with_full_span_metadata():
         "to": {"space_id": "annex", "region_id": "main"},
         "basis": "enters the adjoining space",
     }]
-    assert validate_flashback_spans(linked) == []
+    assert validate_flashback_spans(linked)[0]["code"] == "FLASHBACK_PREMATURE_RETURN"
 
 
 def test_r10_10_a_voice_index_failure_surfaces_as_validation_issue(monkeypatch):
@@ -1235,3 +1235,61 @@ def test_move_vehicle_only_maps_unambiguous_targets(extra, expected):
         assert item["events"][1:] == frame["events"][1:]
     assert event["space_id"] == "asset"
     assert prod_mod._normalize_authored_ir_defaults(fixed) == fixed
+
+
+def test_two_stage_normalizes_before_lock_and_preserves_explicit_conflicts(tmp_path):
+    ir, plan = _four_shot_director2()
+    skel = _skeleton_from_ir(ir)
+    span = _full_flashback_span(ir, 1, 2)
+    span["return_timeline"] = "main"
+    skel["flashbacks"] = [{"id": "past", "initial": deepcopy(ir["initial"]), "span": span}]
+    skel["shots"][1]["timeline"] = "past"
+    skel["shots"][2].pop("timeline", None)
+    skel["shots"][3]["timeline"] = "present"
+    bad = deepcopy(skel)
+    bad["shots"][2]["timeline"] = "present"
+    assert "FLASHBACK_SPAN_MISMATCH" in {i["code"] for i in skel_mod.validate_author_skeleton(bad, plan)}
+    assert skel_mod.validate_author_skeleton(skel, plan) == []
+    attempts = []
+
+    def skeleton(**kw):
+        attempts.append(kw)
+        return bad if len(attempts) == 1 else skel
+
+    class ReachedDetails(Exception):
+        pass
+
+    def details(**kw):
+        assert kw["skeleton"]["flashbacks"][0]["span"]["return_timeline"] == "present"
+        assert kw["skeleton"]["shots"][2]["timeline"] == "past"
+        raise ReachedDetails()
+
+    with pytest.raises(ReachedDetails):
+        prod_mod.run_v2_chapter_pipeline(
+            identity=ir["identity"], novel_text="两阶段", chapter_dir=tmp_path, plan=plan,
+            two_stage_author=True, author_skeleton_fn=skeleton, author_details_fn=details,
+            author_retries=1, commit_fn=lambda *a, **kw: pytest.fail("unexpected commit"),
+        )
+    assert len(attempts) == 2 and attempts[1]["previous_skeleton"] is None
+    assert "FLASHBACK_SPAN_MISMATCH" in attempts[1]["retry_feedback"]
+    assert span["return_timeline"] == "main" and "timeline" not in skel["shots"][2]
+
+
+def test_skeleton_does_not_guess_dynamic_vehicle_anchor_before_details():
+    ir, plan = _four_shot_director2()
+    ir["scene_objects"] = [{"id": "obj", "name": "渡船", "category": "vehicle",
+                            "length_m": 5.0, "width_m": 2.0}]
+    ir["spaces"].append({"id": "ship", "kind": "vehicle", "scene_object": "obj",
+                         "regions": [{"id": "main"}]})
+    ir["flashbacks"] = [{"id": "past", "initial": deepcopy(ir["initial"])}]
+    ir["shots"][1]["timeline"] = "past"
+    ir["shots"][2]["timeline"] = "present"
+    ir["shots"][2]["frames"]["first"]["framing"]["space_id"] = "ship"
+    assert not any(i["code"] == "FLASHBACK_PREMATURE_RETURN"
+                   for i in skel_mod.validate_author_skeleton(_skeleton_from_ir(ir), plan))
+    assert validate_flashback_spans(ir)[0]["code"] == "FLASHBACK_PREMATURE_RETURN"
+    ir["shots"][0]["frames"]["last"]["events"].append({
+        "op": "move_vehicle", "space_id": "ship", "basis": "靠岸",
+        "to": {"space_id": "hall", "region_id": "counter"},
+    })
+    assert validate_flashback_spans(ir) == []

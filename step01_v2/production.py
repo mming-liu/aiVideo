@@ -34,7 +34,10 @@ from .authoring import (
     scale_repair_packet,
     validated_scale_edit,
 )
-from .compiler import DIRECTOR_SCHEMA, SpatialIrError, validate_flashback_spans
+from .compiler import (
+    DIRECTOR_SCHEMA, SpatialIrError, flashback_return_linked, normalize_flashback_timelines,
+    shot_framing_space_id, timeline_omitted, validate_flashback_spans,
+)
 from .handoff import (
     build_bound_handoff,
     build_v1_bound_handoff,
@@ -1970,21 +1973,8 @@ def _align_speech_window_durations(
     return adjusted
 
 
-def _shot_framing_space_id(shot: object, frame_key: str) -> str | None:
-    if not isinstance(shot, dict):
-        return None
-    frames = shot.get("frames")
-    if isinstance(frames, dict) and frames:
-        fr = frames.get(frame_key)
-        framing = fr.get("framing") if isinstance(fr, dict) else None
-        sid = framing.get("space_id") if isinstance(framing, dict) else None
-        if sid:
-            return sid
-    return shot.get("primary_space_id") or None
-
-
 def build_flashback_boundary_repair_packet(ir: dict, issue: dict) -> dict | None:
-    """Build minimal read-only context for a single-shot flashback boundary repair."""
+    """Build a bounded list of eligible flashback ends for a single decision."""
     if not isinstance(ir, dict) or not isinstance(issue, dict):
         return None
     shots = ir.get("shots")
@@ -2006,32 +1996,63 @@ def build_flashback_boundary_repair_packet(ir: dict, issue: dict) -> dict | None
     if not (0 <= b_start <= b_end < len(shots) - 1):
         return None
     before_space = issue.get("before_space") or (
-        _shot_framing_space_id(shots[b_start - 1], "last")
+        shot_framing_space_id(shots[b_start - 1], "last")
         if b_start > 0 and isinstance(shots[b_start - 1], dict)
         else None
     )
-    declared_span = None
-    for fb in (flashbacks if isinstance(flashbacks, list) else ()):
-        if isinstance(fb, dict) and str(fb.get("id") or "").strip() == fid:
-            if isinstance(fb.get("span"), dict):
-                declared_span = deepcopy(fb["span"])
-            break
+    matches = [fb for fb in (flashbacks if isinstance(flashbacks, list) else ())
+               if isinstance(fb, dict) and fb.get("id") == fid]
+    if len(matches) != 1 or not before_space:
+        return None
+    # Only a consistent declaration can move with the chosen last shot.
+    # Never silently repair an unrelated range or return-lane conflict.
+    declared = matches[0].get("span")
+    if "span" in matches[0] and (
+        not isinstance(declared, dict)
+        or type(declared.get("start_shot_index")) is not int
+        or type(declared.get("end_shot_index")) is not int
+        or declared["start_shot_index"] != b_start or declared["end_shot_index"] != b_end
+        or declared.get("return_timeline", "present") != "present"
+    ):
+        return None
+    if issue not in validate_flashback_spans(ir) or issue.get("code") != "FLASHBACK_PREMATURE_RETURN":
+        return None
     candidate_shots: list[dict] = []
+    allowed_ends = []
     for idx in range(b_end, min(len(shots), b_end + 4)):
-        sh = shots[idx] if isinstance(shots[idx], dict) else {}
+        sh = shots[idx]
+        if not isinstance(sh, dict):
+            break
+        if idx > b_end:
+            if not timeline_omitted(sh) or flashback_return_linked(
+                    ir, b_start, before_space, shot_framing_space_id(sh, "first")) is not False:
+                break
+            # Only offer an end that restores the present lane (or ends the
+            # chapter) and resolves all structural failures before spending a call.
+            if idx + 1 == len(shots) or (
+                isinstance(shots[idx + 1], dict)
+                and (shots[idx + 1].get("timeline") or "present") == "present"
+                and flashback_return_linked(ir, b_start, before_space,
+                                            shot_framing_space_id(shots[idx + 1], "first"))
+            ):
+                if _checked_flashback_extension(ir, fid, b_end, idx) is not None:
+                    allowed_ends.append(idx)
         frames = sh.get("frames") if isinstance(sh.get("frames"), dict) else {}
         first_fr = frames.get("first") if isinstance(frames.get("first"), dict) else {}
         note = str(first_fr.get("visual_note") or sh.get("visual_note") or sh.get("visual") or "")[:200]
         candidate_shots.append({
             "index": idx,
             "timeline": sh.get("timeline"),
-            "first_space": _shot_framing_space_id(sh, "first"),
-            "last_space": _shot_framing_space_id(sh, "last"),
+            "first_space": shot_framing_space_id(sh, "first"),
+            "last_space": shot_framing_space_id(sh, "last"),
             "visual_note": note,
             "beat_refs": deepcopy(sh.get("beat_refs")) if isinstance(sh.get("beat_refs"), list) else [],
         })
+    if not allowed_ends:
+        return None
     return {
         "repair_kind": "flashback_boundary_repair",
+        "allowed_end_shot_indices": allowed_ends,
         "error": {
             "code": str(issue.get("code") or "FLASHBACK_PREMATURE_RETURN"),
             "path": "flashbacks",
@@ -2041,7 +2062,7 @@ def build_flashback_boundary_repair_packet(ir: dict, issue: dict) -> dict | None
         "current_span": {
             "start_shot_index": b_start,
             "end_shot_index": b_end,
-            "declared_span": declared_span,
+            "declared_span": deepcopy(declared),
         },
         "before_space": before_space,
         "shot_count": len(shots),
@@ -2077,21 +2098,25 @@ def apply_flashback_boundary_repair(
     if not fid:
         return None
 
-    candidate = deepcopy(ir)
-    cand_shots = candidate.get("shots")
-    if not isinstance(cand_shots, list):
+    # Rebuild permissions from the immutable IR. Never trust indices or
+    # mutable request objects returned by a callback.
+    issue = next((item for item in validate_flashback_spans(ir)
+                  if item["code"] == "FLASHBACK_PREMATURE_RETURN" and item["timeline_id"] == fid
+                  and item["actual_range"][1] == b_end), None)
+    packet = build_flashback_boundary_repair_packet(ir, issue)
+    if packet is None or end_idx not in packet["allowed_end_shot_indices"]:
         return None
+    return _checked_flashback_extension(ir, fid, b_end, end_idx)
+
+
+def _checked_flashback_extension(ir: dict, fid: str, b_end: int, end_idx: int) -> dict | None:
+    """Simulate only the permitted changes, both before sending and after reply."""
+    candidate = deepcopy(ir)
     for idx in range(b_end + 1, end_idx + 1):
-        if not isinstance(cand_shots[idx], dict):
-            return None
-        cand_shots[idx]["timeline"] = fid
-    flashbacks = candidate.get("flashbacks")
-    if isinstance(flashbacks, list):
-        for fb in flashbacks:
-            if isinstance(fb, dict) and str(fb.get("id") or "").strip() == fid:
-                if isinstance(fb.get("span"), dict):
-                    fb["span"]["end_shot_index"] = end_idx
-                break
+        candidate["shots"][idx]["timeline"] = fid
+    for fb in candidate["flashbacks"]:
+        if isinstance(fb, dict) and fb.get("id") == fid and "span" in fb:
+            fb["span"]["end_shot_index"] = end_idx
     try:
         _preflight_flashback_structure(candidate)
     except SpatialIrError:
@@ -2135,7 +2160,7 @@ def _preflight_flashback_structure(ir: dict) -> None:
                 msg += (
                     "（修法：若后续镜头仍属同一段回忆/过去，请继续在这些镜头显式标注相同 timeline "
                     '并同步更新 0-based span 与 return_timeline="present"；若确已切回 "present"，'
-                    "请返回切入回忆前所在空间或在首帧写明显式 enter/move 事件）"
+                    "请从切入前空间或其已锚定的载具恢复，边界镜 frames.first.events 必须为 []，移动写入 samples 或 last.events）"
                 )
             raise SpatialIrError(code, "flashbacks", msg)
 
@@ -2151,13 +2176,7 @@ def _normalize_authored_ir_defaults(ir: dict) -> dict:
        if a key matches a unique vehicle space's ``scene_object`` ID (and is neither an
        existing space ID nor colliding with an already-present target key), remap it to
        that vehicle's ``space.id``.
-    3. If a shot omits ``timeline`` (or leaves it empty/``None``) immediately after a shot
-       in a registered flashback lane and its first frame frames a space exclusive to that
-       flashback lane (never equal to ``before_space`` and never explicitly framed in
-       ``present``), fill ``timeline`` with that flashback lane ID. Explicit ``"present"``
-       is never overwritten.
-    4. In ``flashbacks[].span.return_timeline``, remap the alias ``"main"`` to ``"present"``
-       only when ``"main"`` is not itself a registered flashback lane ID.
+    3. Resolve return aliases and omitted flashback timelines without changing explicit lanes.
     """
     if not isinstance(ir, dict):
         return ir
@@ -2244,86 +2263,7 @@ def _normalize_authored_ir_defaults(ir: dict) -> dict:
                         fb_init["props"][pid] = {"state": "unknown"}
             _remap_vehicle_locations(fb_init)
 
-    # 3. Unambiguous continuation of omitted timeline into an active flashback lane.
-    registered_fb_ids = {
-        str(fb.get("id")).strip()
-        for fb in (flashbacks if isinstance(flashbacks, list) else ())
-        if isinstance(fb, dict) and isinstance(fb.get("id"), str) and fb["id"].strip()
-    }
-    if "main" not in registered_fb_ids and isinstance(flashbacks, list):
-        for fb in flashbacks:
-            if not isinstance(fb, dict):
-                continue
-            span = fb.get("span")
-            if isinstance(span, dict) and span.get("return_timeline") == "main":
-                span["return_timeline"] = "present"
-    shots = adjusted.get("shots")
-    if registered_fb_ids and isinstance(shots, list) and shots:
-        explicit_present_spaces: set[str] = set()
-        fb_spaces: dict[str, set[str]] = {fid: set() for fid in registered_fb_ids}
-        fb_first_idx: dict[str, int] = {}
-        for idx, sh in enumerate(shots):
-            if not isinstance(sh, dict):
-                continue
-            raw_tl = sh.get("timeline")
-            tl = raw_tl.strip() if isinstance(raw_tl, str) else ""
-            if tl == "present":
-                for fk in ("first", "last"):
-                    sp = _shot_framing_space_id(sh, fk)
-                    if sp:
-                        explicit_present_spaces.add(sp)
-            elif tl in registered_fb_ids:
-                fb_first_idx.setdefault(tl, idx)
-                for fk in ("first", "last"):
-                    sp = _shot_framing_space_id(sh, fk)
-                    if sp:
-                        fb_spaces[tl].add(sp)
-        before_space = {
-            fid: (
-                _shot_framing_space_id(shots[first_idx - 1], "last")
-                if first_idx > 0 and isinstance(shots[first_idx - 1], dict)
-                else None
-            )
-            for fid, first_idx in fb_first_idx.items()
-        }
-
-        def _is_omitted_timeline(shot_obj: dict) -> bool:
-            if "timeline" not in shot_obj:
-                return True
-            val = shot_obj.get("timeline")
-            return val is None or (isinstance(val, str) and not val.strip())
-
-        first_shot = shots[0]
-        if isinstance(first_shot, dict) and not _is_omitted_timeline(first_shot):
-            prev_effective_lane = str(first_shot["timeline"]).strip()
-        else:
-            prev_effective_lane = "present"
-        for sh in shots[1:]:
-            if not isinstance(sh, dict):
-                prev_effective_lane = "present"
-                continue
-            if not _is_omitted_timeline(sh):
-                prev_effective_lane = str(sh["timeline"]).strip()
-                continue
-            if prev_effective_lane in registered_fb_ids:
-                fid = prev_effective_lane
-                first_sp = _shot_framing_space_id(sh, "first")
-                if (
-                    first_sp
-                    and first_sp in fb_spaces[fid]
-                    and first_sp != before_space.get(fid)
-                    and first_sp not in explicit_present_spaces
-                ):
-                    sh["timeline"] = fid
-                    fb_spaces[fid].add(first_sp)
-                    last_sp = _shot_framing_space_id(sh, "last")
-                    if last_sp:
-                        fb_spaces[fid].add(last_sp)
-                    prev_effective_lane = fid
-                    continue
-            prev_effective_lane = "present"
-
-    return adjusted
+    return normalize_flashback_timelines(adjusted)
 
 
 def run_v2_chapter_pipeline(
@@ -2775,9 +2715,11 @@ def _run_v2_chapter_pipeline_inner(
                     if not errors:
                         skel, skel_errors = fixed, errors
             if not skel_errors:
-                locked_skeleton = skel
+                locked_skeleton = normalize_flashback_timelines(skel, skeleton_only=True)
                 break
-            prev_skel = skel
+            reset_skeleton = any(err["code"].startswith("FLASHBACK_") or err["code"] == "UNUSED_TIMELINE"
+                                 for err in skel_errors)
+            prev_skel = None if reset_skeleton else skel
             skel_feedback = "\n".join(
                 f"{e.get('code')} @ {e.get('path')}: {e.get('message')}" for e in skel_errors
             )
@@ -2871,6 +2813,9 @@ def _run_v2_chapter_pipeline_inner(
         acc_patch_history: list = []
         fb_boundary_repair_used = False
         for resume_round in range(max(0, int(max_compile_resume_rounds)) + 1):
+            # compile_limit belongs to one compile round. A separately bounded
+            # resume gets a new allowance while retaining cycle detection.
+            round_start = compile_session.compile_patch_calls if resume_round or _attempt else 0
             trial_repair = None
             try:
                 try:
@@ -2878,11 +2823,12 @@ def _run_v2_chapter_pipeline_inner(
                 except SpatialIrError as pre_exc:
                     if (
                         pre_exc.code == "FLASHBACK_PREMATURE_RETURN"
+                        and locked_skeleton is None
                         and not fb_boundary_repair_used
+                        and compile_session.compile_patch_calls - round_start < compile_limit
                         and compile_patch_cb is not None
                         and budget.has_remaining(2)
                     ):
-                        fb_boundary_repair_used = True
                         fb_issues = [
                             it for it in validate_flashback_spans(current_ir)
                             if it.get("code") == "FLASHBACK_PREMATURE_RETURN"
@@ -2893,7 +2839,9 @@ def _run_v2_chapter_pipeline_inner(
                             else None
                         )
                         if pkt is not None:
-                            resp = request_patch(compile_patch_cb, pkt, "compile_patch")
+                            fb_boundary_repair_used = True
+                            compile_session.compile_patch_calls += 1
+                            resp = request_patch(compile_patch_cb, deepcopy(pkt), "compile_patch")
                             abstained = isinstance(resp, dict) and resp.get("abstain") is True
                             trial_records.append({
                                 "kind": "compile_repair_call",
@@ -2916,7 +2864,7 @@ def _run_v2_chapter_pipeline_inner(
                             )
                             if extended is not None:
                                 current_ir = extended
-                                evidence["attempts"][-1]["normalized_ir"] = deepcopy(extended)
+                                evidence["attempts"][-1]["boundary_candidate"] = deepcopy(extended)
                             else:
                                 raise
                         else:
@@ -2950,7 +2898,7 @@ def _run_v2_chapter_pipeline_inner(
                     frozen_plan,
                     request_compile_patch=_compile_cb,
                     request_audit_patch=audit_patch_cb,
-                    compile_limit=compile_limit,
+                    compile_limit=max(0, compile_limit - (compile_session.compile_patch_calls - round_start)),
                     audit_limit=audit_limit,
                     record=lambda kind, payload: trial_records.append({"kind": kind, **deepcopy(payload)}),
                     compile_session=compile_session,
@@ -3056,7 +3004,8 @@ def _run_v2_chapter_pipeline_inner(
                 err_path = str(getattr(feedback_exc, "path", "$"))
                 cur_sig = (err_code, err_path)
                 best_ir = progress.get("last_progressed_ir") or current_ir
-                if err_code.startswith("FLASHBACK_") or (prev_error_sig is not None and cur_sig == prev_error_sig):
+                if (fb_boundary_repair_used or err_code.startswith("FLASHBACK_")
+                        or err_code == "UNUSED_TIMELINE" or cur_sig == prev_error_sig):
                     # Break anchoring on FLASHBACK_* failures or repeated identical errors after in-place repair.
                     prev_ir = None
                     prev_details = None

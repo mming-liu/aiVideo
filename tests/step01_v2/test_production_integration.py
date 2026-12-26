@@ -485,6 +485,14 @@ def test_normalize_continues_omitted_flashback_timeline_only_when_unambiguous():
     assert norm["shots"][3]["timeline"] == "fb_past"
     assert "timeline" not in norm["shots"][4]
 
+    # An inferred shot must not establish ownership of a new space on a second pass.
+    ambiguous = deepcopy(base_ir)
+    ambiguous["shots"][2]["frames"]["last"]["framing"]["space_id"] = "shared_room"
+    ambiguous["shots"][3] = _make_flashback_shot(4, "shared_room", include_key=False)
+    once = _normalize_authored_ir_defaults(ambiguous)
+    assert _normalize_authored_ir_defaults(once) == once
+    assert "timeline" not in once["shots"][3]
+
     # Space also framed in an explicit "present" shot must NOT trigger continuation
     shared_ir = deepcopy(base_ir)
     shared_ir["shots"] = [
@@ -613,8 +621,7 @@ def test_explicit_present_after_flashback_blocked_preflight_zero_compile_repair(
             verify_next_handoff=False,
         )
     assert err.value.code == "FLASHBACK_PREMATURE_RETURN"
-    assert len(compile_calls) <= 1
-    assert all(pkt.get("repair_kind") == "flashback_boundary_repair" for pkt in compile_calls)
+    assert compile_calls == []
 
 
 def test_persist_failure_records_preaudit_findings(monkeypatch, tmp_path):
@@ -727,7 +734,8 @@ def test_preflight_premature_return_includes_actionable_guidance():
     assert "timeline" in msg
     assert "0-based" in msg
     assert "present" in msg
-    assert "enter/move" in msg
+    assert "frames.first.events 必须为 []" in msg
+    assert "enter/move" not in msg
 
 
 def test_flashback_return_to_anchored_vehicle_space_not_premature_return():
@@ -826,7 +834,7 @@ def test_flashback_return_to_unlinked_external_space_still_premature_return():
     assert any(it.get("code") == "FLASHBACK_PREMATURE_RETURN" and it.get("shot_index") == 2 for it in issues)
 
 
-def test_flashback_boundary_repair_extends_timeline_and_span_only(monkeypatch, tmp_path):
+def test_flashback_boundary_repair_only_extends_omissions_and_matching_span(monkeypatch, tmp_path):
     from step01_v2.production import _preflight_flashback_structure, apply_flashback_boundary_repair
 
     monkeypatch.setattr(
@@ -869,23 +877,39 @@ def test_flashback_boundary_repair_extends_timeline_and_span_only(monkeypatch, t
     ir_base["flashbacks"][0]["span"]["end_shot_index"] = fb_idx
     ir_base["shots"].extend([fb_shot, after_shot])
 
+    response = {"action": "extend_flashback", "end_shot_index": after_idx}
+
+    def extend():
+        return apply_flashback_boundary_repair(
+            ir_base, timeline_id="fb_lane", b_end=fb_idx, response=response,
+        )
+
+    # Explicit present is never editable, with or without a declaration.
+    assert extend() is None
+    declared = ir_base["flashbacks"][0].pop("span")
+    assert extend() is None
+
+    # A different past location is ambiguous. Only the scoped edit may assign it.
+    after_shot.pop("timeline")
+    ir_base["spaces"].append({"id": "second_room", "kind": "area", "regions": [{"id": "main"}]})
+    for key in ("first", "last"):
+        after_shot["frames"][key]["framing"]["space_id"] = "second_room"
     original_snapshot = deepcopy(ir_base)
-    repaired = apply_flashback_boundary_repair(
-        ir_base,
-        timeline_id="fb_lane",
-        b_end=fb_idx,
-        response={"action": "extend_flashback", "end_shot_index": after_idx},
-    )
-    assert repaired is not None
-    # Original IR must stay untouched (copy-on-write)
+    expected = deepcopy(ir_base)
+    expected["shots"][after_idx]["timeline"] = "fb_lane"
+    assert extend() == expected
     assert ir_base == original_snapshot
-    # Only shots[after_idx].timeline and span.end_shot_index change
-    assert repaired["shots"][after_idx]["timeline"] == "fb_lane"
-    assert repaired["flashbacks"][0]["span"]["end_shot_index"] == after_idx
-    assert repaired["shots"][after_idx]["frames"] == original_snapshot["shots"][after_idx]["frames"]
-    assert repaired["shots"][fb_idx] == original_snapshot["shots"][fb_idx]
-    assert repaired["shots"][0] == original_snapshot["shots"][0]
-    _preflight_flashback_structure(repaired)  # must pass cleanly
+    for invalid in (None, {}, {**declared, "end_shot_index": True},
+                    {**declared, "start_shot_index": 0}, {**declared, "return_timeline": "other"}):
+        ir_base["flashbacks"][0]["span"] = invalid
+        assert extend() is None
+    ir_base["flashbacks"][0]["span"] = declared
+    original_snapshot = deepcopy(ir_base)
+    expected["flashbacks"][0]["span"] = {**declared, "end_shot_index": after_idx}
+    repaired = extend()
+    assert repaired == expected
+    assert ir_base == original_snapshot
+    _preflight_flashback_structure(repaired)
 
     # Through pipeline entry: boundary repair packet issued once and pipeline gets past preflight
     seen_packets = []
@@ -909,7 +933,21 @@ def test_flashback_boundary_repair_extends_timeline_and_span_only(monkeypatch, t
         verify_next_handoff=False,
     )
     assert res["status"] == "COMMITTED"
-    assert sum(1 for p in seen_packets if p.get("repair_kind") == "flashback_boundary_repair") == 1
+    assert [p["repair_kind"] for p in seen_packets] == ["flashback_boundary_repair"]
+    assert seen_packets[0]["allowed_end_shot_indices"] == [after_idx]
+    assert res["call_counters"]["compile_patch_calls"] == 1
+
+    for limit, total in [(0, 5), (1, 2)]:
+        with pytest.raises(SpatialIrError) as err:
+            run_v2_chapter_pipeline(
+                identity=identity, novel_text="原文", chapter_dir=tmp_path / f"budget_{limit}",
+                plan=plan, author_fn=lambda **kw: deepcopy(ir_base), compile_patch_fn=stub_compile_patch,
+                commit_fn=lambda *a, **kw: pytest.fail("must not submit"), compile_limit=limit,
+                max_total_calls=total, author_retries=0, verify_next_handoff=False,
+            )
+        assert err.value.code == "FLASHBACK_PREMATURE_RETURN"
+        assert err.value.call_counters["compile_patch_calls"] == 0
+        assert len(seen_packets) == 1
 
 
 def test_flashback_boundary_repair_rejects_abstain_oob_and_extra_keys():
@@ -936,6 +974,8 @@ def test_flashback_boundary_repair_rejects_abstain_oob_and_extra_keys():
             _make_flashback_shot(3, "fb_room", "present"),
         ],
     }
+    ir["shots"][2].pop("timeline")
+    ir["flashbacks"][0].pop("span")
     snap = deepcopy(ir)
     bad_responses = [
         {"abstain": True},
@@ -1056,3 +1096,88 @@ def test_author_prompt_mentions_must_split_across_shots_and_legal_split_spans():
 
     assert "must_split_across_shots" in AUTHOR_PROMPT
     assert "legal_split_spans" in AUTHOR_PROMPT
+
+
+@pytest.mark.parametrize("prefix", ["", "甲道：", "甲道:"])
+@pytest.mark.parametrize("cap, length", [(10, 23), (15, 43)])
+def test_director_voice_spans_use_original_coordinates_and_active_cap(monkeypatch, prefix, cap, length):
+    from step01_script_gen import timecode
+    from step01_script_gen.plan_feasibility_parts.voice_represent import find_legal_split
+    from step01_v2.authoring import authoring_voice_index
+
+    monkeypatch.setattr(timecode, "active_video_duration_cap", lambda: cap)
+    _, plan = _director2()
+    # The same clause repeats, and a prefix may have a non-normalized colon.
+    clause = "甲" * length + "。"
+    line = prefix + clause * 2
+    plan["dialogue_lines"][0] = line
+    plan["voice_units"][0]["echo_text"] = line
+    voice = authoring_voice_index(plan)[0]
+    assert timecode._estimate_duration(line) > cap
+    assert voice["must_split_across_shots"] and voice["min_shots"] == 2
+    mid = len(prefix + clause)
+    assert voice["legal_split_spans"] == [[0, mid], [mid, len(line)]]
+    assert "".join(line[i:j] for i, j in voice["legal_split_spans"]) == line
+    assert find_legal_split(line) == [prefix.replace(":", "：") + clause] * 2
+    if cap == 10:
+        monkeypatch.setattr(timecode, "active_video_duration_cap", lambda: 15)
+        assert "legal_split_spans" not in authoring_voice_index(plan)[0]
+
+
+def test_flashback_extension_is_confined_to_shown_omissions_and_revalidated():
+    from step01_v2 import production as prod
+
+    def shot(index, space, lane=None):
+        return _make_flashback_shot(index, space, lane, include_key=lane is not None)
+
+    ir = {"flashbacks": [{"id": "past"}], "shots": [
+        shot(0, "hall", "present"), shot(1, "room", "past"),
+        shot(2, "alley"), shot(3, "yard"), shot(4, "road"), shot(5, "field"), shot(6, "hall"),
+    ]}
+
+    def extend(end):
+        return prod.apply_flashback_boundary_repair(
+            ir, timeline_id="past", b_end=1, response={"action": "extend_flashback", "end_shot_index": end},
+        )
+
+    snapshot = deepcopy(ir)
+    issue = prod.validate_flashback_spans(ir)[0]
+    packet = prod.build_flashback_boundary_repair_packet(ir, issue)
+    assert packet is None  # No feasible end within the three-shot request limit.
+    assert extend(5) is None  # inside chapter but not in request
+    assert extend(4) is None  # return still unlinked
+    assert ir == snapshot
+    for lane in ("present", "another_lane"):
+        ir["shots"][3]["timeline"] = lane
+        assert extend(3) is None and extend(4) is None
+    ir["shots"][3] = shot(3, "hall")
+    assert prod.build_flashback_boundary_repair_packet(ir, issue)["allowed_end_shot_indices"] == [2]
+    assert extend(2)["shots"][2]["timeline"] == "past"
+    assert extend(4) is None  # do not cross a legal return, even without a tag
+
+
+def test_vehicle_return_with_shared_past_space_and_two_moving_vehicles():
+    from step01_v2 import production as prod
+
+    def move(vid, area):
+        return {"op": "move_vehicle", "space_id": vid, "to": {"space_id": area, "region_id": "main"}}
+
+    def boat(vid):
+        return {"id": vid, "kind": "vehicle", "scene_object": "obj_" + vid}
+
+    ir = {"spaces": [boat("one"), boat("two")],
+          "initial": {"vehicle_locations": {"one": {"space_id": "bay"}, "two": {"space_id": "dock"}}},
+          "flashbacks": [{"id": "past"}],
+          "shots": [_make_flashback_shot(0, "bay", "present"),
+                    _make_flashback_shot(1, "two", "past"),
+                    _make_flashback_shot(2, "two", include_key=False)]}
+    ir["shots"][0]["frames"]["last"]["events"] = [move("one", "dock"), move("two", "bay")]
+    ir["shots"][1]["frames"]["last"]["events"] = [move("two", "dock")]
+    normalized = prod._normalize_authored_ir_defaults(ir)
+    assert "timeline" not in normalized["shots"][2]
+    assert prod.validate_flashback_spans(normalized) == []
+    ir["shots"][2]["timeline"] = "present"
+    assert prod.validate_flashback_spans(ir) == []
+    for unlinked in ("one", "other_area"):
+        ir["shots"][2] = _make_flashback_shot(2, unlinked, "present")
+        assert prod.validate_flashback_spans(ir)[0]["code"] == "FLASHBACK_PREMATURE_RETURN"

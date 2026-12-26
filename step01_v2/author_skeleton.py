@@ -10,7 +10,7 @@ from typing import Any
 
 from shared import speech_execution as speech
 from step01_script_gen.quality_issues import MIN_SHOT_DURATION_SEC
-from step01_script_gen.timecode import MAX_SHOT_DURATION
+from step01_script_gen.timecode import active_shot_cap, estimate_speech_duration
 from .authoring import authoring_voice_index
 from .compiler import (
     DIRECTOR_SCHEMA,
@@ -24,6 +24,7 @@ from .compiler import (
     _space_data,
     _text,
     _validate_static_functional_scale,
+    normalize_flashback_timelines,
     validate_flashback_spans,
 )
 from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE
@@ -46,8 +47,8 @@ AUTHOR_SKELETON_PROMPT = """你为通用中文短视频流水线编写导演 IR 
    - speaker_visibility 精确枚举为 "on_screen" / "off_screen" / "unknown"；mouth_visibility 精确枚举为 "visible" / "obscured" / "out_of_frame" / "unknown"；sync_requirement 精确枚举为 "performance" / "precise" / "none"；
    - 三元组一致规则：mouth_visibility="visible" 时 speaker_visibility 必须为 "on_screen"；speaker_visibility="off_screen" 或 mouth_visibility="out_of_frame" 时 sync_requirement 必须为 "none"；
    - mouth_blocks（可选）每项 {"actor_id":<已注册角色ID>,"start_ms":<整数>,"end_ms":<整数>,"reason":<非空说明>}，满足 0 <= start_ms < end_ms <= duration_ms；
-   - 每条 speech 窗口时长 (end_ms - start_ms) 须覆盖声音索引对应的 estimated_full_duration_ms；若单镜预算放不下，按原文句末边界拆分为连续 text_span 并顺延分配到相邻镜头，并保证每条冻结声音的 text_span 全章连续完整覆盖；
-   - 非末镜 duration_ms 在 3500ms 至单镜上限（15000ms）之间，全章总 duration_ms 控制在章节时长上限以内并留出安全余量；
+   - 整条发声窗口须覆盖 estimated_full_duration_ms；有 must_split_across_shots 时按 legal_split_spans 顺序分配到相邻镜头，各窗口覆盖对应片段估时。保证每条声音的 text_span 连续完整覆盖；
+   - 非末镜 duration_ms 在 3500ms 至单镜上限（single_shot_max_sec 换算为毫秒）之间，全章总 duration_ms 控制在章节时长上限以内并留出安全余量；
    - 复杂多阶段动作（跨空间/多角色进退场/连续道具转移）主动拆分为多个连续镜头，保证每镜动作在生效时长内自然完成；
    - 有台词的近景或中近景若含占嘴动作（饮酒、进食、吹奏等），优先拆镜或错开时间窗口，并通过 mouth_blocks 显式标注占嘴区间，保留指定对白归属而不私自改为旁白。
 只输出上述骨架 JSON 对象。"""
@@ -124,15 +125,16 @@ def validate_author_skeleton(
 
     Reuses `compiler.py` helpers for spaces, scene_objects, static functional scale,
     registries, initial states, and flashback span continuity. Also checks planned
-    spoken speaker registration and `estimated_full_duration_ms <= (end_ms - start_ms)`
+    spoken speaker registration and the actual duration of each text slice
     per speech window so Run 14-style overflows fail fast at Pass 1. Initial per-actor
-    held-prop ceilings, `MAX_SHOT_DURATION`, and unused flashback lanes are enforced
+    held-prop ceilings, `active_shot_cap()`, and unused flashback lanes are enforced
     with the same single-source limits as the compiler and quality checks.
     """
     issues: list[dict[str, str]] = []
     if not isinstance(skeleton, dict):
         return [_err("INVALID_IR", "$", "Skeleton must be a JSON object")]
 
+    skeleton = normalize_flashback_timelines(skeleton, skeleton_only=True)
     # 1. Spaces, scene_objects (including non-empty vehicle scene_object), and static scale floors.
     spaces: dict[str, Any] = {}
     regions: dict[str, Any] = {}
@@ -220,7 +222,7 @@ def validate_author_skeleton(
         except SpatialIrError as exc:
             issues.append(_err(exc.code, exc.path, str(exc)))
 
-    for fb_err in validate_flashback_spans(skeleton):
+    for fb_err in validate_flashback_spans(skeleton, skeleton_only=True):
         issues.append(_err(
             str(fb_err.get("code") or "FLASHBACK_SPAN_MISMATCH"),
             "flashbacks",
@@ -235,7 +237,7 @@ def validate_author_skeleton(
 
     total_ms = 0
     min_non_final_ms = int(round(float(MIN_SHOT_DURATION_SEC) * 1000))
-    max_shot_ms = int(round(float(MAX_SHOT_DURATION) * 1000))
+    max_shot_ms = int(round(active_shot_cap() * 1000))
     prev_lane = PRESENT
     used_flashbacks: set[str] = set()
     beat_count = len(frozen_plan.get("shot_beats") or []) if isinstance(frozen_plan, dict) else 0
@@ -279,7 +281,7 @@ def validate_author_skeleton(
             issues.append(_err(
                 "shot_duration_over_cap",
                 f"{where}.duration_ms",
-                f"镜头时长 {dur_ms}ms 超过单镜上限 {max_shot_ms}ms（{float(MAX_SHOT_DURATION):.1f}s）",
+                f"镜头时长 {dur_ms}ms 超过单镜上限 {max_shot_ms}ms（{max_shot_ms / 1000:.1f}s）",
                 f"Split the shot so each shot duration_ms is at most {max_shot_ms}ms",
             ))
 
@@ -453,8 +455,9 @@ def validate_author_skeleton(
                     ))
                     continue
                 voice_spans_covered.setdefault(ref, []).append((span[0], span[1]))
-                ratio = (span[1] - span[0]) / max(1, len(full_text))
-                needed_ms = int(round(est_full_ms * ratio))
+                piece = full_text[span[0]:span[1]]
+                needed_ms = (est_full_ms if piece == full_text
+                             else round(estimate_speech_duration(piece) * 1000))
                 window_ms = en - st
                 if window_ms + 100 < needed_ms:
                     issues.append(_err(
@@ -567,6 +570,7 @@ def merge_skeleton_and_details(
     `speech`, `mouth_blocks`) are ALWAYS preserved verbatim regardless of anything
     Pass 2 returns.
     """
+    skeleton = normalize_flashback_timelines(skeleton, skeleton_only=True)
     skel_shots = _list(skeleton.get("shots"), "shots")
     if not skel_shots:
         raise SpatialIrError("INVALID_IR", "shots", "Skeleton shots cannot be empty")

@@ -132,7 +132,8 @@ _is_speaker_prefix_head = _dialogue_is_speaker_head
 _split_speaker_prefix = _dialogue_split_speaker
 def find_legal_split(text: str, cap: float | None = None, *,
                      prefix_allowance_chars: int = 0,
-                     max_parts: int = 4, require_split: bool = False) -> list | None:
+                     max_parts: int = 4, require_split: bool = False,
+                     source_spans: bool = False) -> list | None:
     """**统一判据求解**（A+B 单源，2026-09-26 用户决策）：按**句末边界**把 text 切成
     ≤`max_parts` 段、每段估时 ≤ `cap`.
 
@@ -152,6 +153,7 @@ def find_legal_split(text: str, cap: float | None = None, *,
         prefix_allowance_chars: 规划层台词还没有说话人前缀，按「每段将补这么长
             前缀」保守估时（生成层规则0前缀 "张十三道：" ≈5 字）。拆分器传 0
             （text 自带真实前缀）。
+        source_spans: 返回原文左闭右开区间，仅首段含原始前缀，不重复插入说话人。
         max_parts: 段数上限（拆分器与 SPLIT_SHOT_SCHEMA 同为 4）。
         require_split: 显式拆拍时，即使整条装得下也求至少两段的合法解。
 
@@ -254,6 +256,11 @@ def find_legal_split(text: str, cap: float | None = None, *,
             cur = choice[(r, cur)]
         cuts.append(pts[cur])               # 第一段的段尾
         cuts.reverse()
+        if source_spans:
+            # DP uses body coordinates. Preserve the original colon and whitespace.
+            offset = len(text) - len(body)
+            edges = [0, *(offset + c for c in cuts), len(text)]
+            return [[start, end] for start, end in zip(edges, edges[1:])]
         parts = []
         prev = 0
         for c in cuts:

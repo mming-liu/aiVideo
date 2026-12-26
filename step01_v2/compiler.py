@@ -753,7 +753,111 @@ def _vehicle_anchor_map_before(source: dict, shot_limit: int) -> dict[str, str]:
     return anchors
 
 
-def validate_flashback_spans(source: dict) -> list[dict]:
+def shot_framing_space_id(shot: object, frame_key: str) -> str | None:
+    """Read the frame in a complete IR, or the primary space in a skeleton."""
+    if not isinstance(shot, dict):
+        return None
+    frames = shot.get("frames")
+    frame = frames.get(frame_key) if isinstance(frames, dict) else None
+    framing = frame.get("framing") if isinstance(frame, dict) else None
+    sid = framing.get("space_id") if isinstance(framing, dict) else None
+    sid = sid or shot.get("primary_space_id")
+    return sid if isinstance(sid, str) and sid else None
+
+
+def flashback_return_linked(source, start, before, after, *, skeleton_only=False):
+    """None means that the skeleton lacks the frame events needed for a decision."""
+    if not before or not after:
+        return None
+    if before == after:
+        return True
+    spaces = source.get("spaces")
+    vehicles = {sp["id"] for sp in (spaces if isinstance(spaces, list) else ())
+                if isinstance(sp, dict) and sp.get("kind") == "vehicle" and isinstance(sp.get("id"), str)}
+    if not vehicles.intersection((before, after)):
+        return False
+    if skeleton_only:
+        return None
+    anchors = _vehicle_anchor_map_before(source, start)
+    return ((after in vehicles and anchors.get(after) == before)
+            or (before in vehicles and anchors.get(before) == after))
+
+
+def timeline_omitted(shot):
+    if not isinstance(shot, dict):
+        return False
+    value = shot.get("timeline")
+    return value is None or (isinstance(value, str) and not value.strip())
+
+
+def normalize_flashback_timelines(source: dict, *, skeleton_only=False) -> dict:
+    """Resolve aliases and omitted continuations on a copy before either author gate."""
+    if not isinstance(source, dict) or not isinstance(source.get("flashbacks"), list):
+        return source
+    result = deepcopy(source)
+    lanes = {fb["id"]: fb for fb in result["flashbacks"]
+             if isinstance(fb, dict) and isinstance(fb.get("id"), str) and fb["id"].strip()}
+    for fb in lanes.values():
+        span = fb.get("span")
+        if isinstance(span, dict) and span.get("return_timeline") == "main" and "main" not in lanes:
+            span["return_timeline"] = PRESENT
+    shots = result.get("shots")
+    if not isinstance(shots, list) or not lanes:
+        return result
+
+    # Only explicit ownership is evidence. A newly inferred shot cannot make
+    # its last space exclusive to that lane for a subsequent inference.
+    owners: dict[str, set[str]] = {}
+    starts = {}
+    for i, shot in enumerate(shots):
+        if not isinstance(shot, dict):
+            continue
+        lane = shot.get("timeline")
+        if timeline_omitted(shot):
+            shot.pop("timeline", None)
+            if i and starts:
+                continue
+            lane = PRESENT
+        if not isinstance(lane, str):
+            continue
+        if lane in lanes:
+            starts.setdefault(lane, i)
+        for key in ("first", "last"):
+            space = shot_framing_space_id(shot, key)
+            if space:
+                owners.setdefault(space, set()).add(lane)
+
+    for i in range(1, len(shots)):
+        shot, prev = shots[i], shots[i - 1]
+        if not timeline_omitted(shot) or not isinstance(prev, dict):
+            continue
+        lane = prev.get("timeline")
+        if not isinstance(lane, str) or lane not in starts:
+            continue
+        start = starts[lane]
+        if not start:
+            continue
+        span = lanes[lane].get("span")
+        if span is not None:
+            if (not isinstance(span, dict) or type(span.get("start_shot_index")) is not int
+                    or span["start_shot_index"] != start or type(span.get("end_shot_index")) is not int
+                    or not i <= span["end_shot_index"] < len(shots)):
+                continue
+            # A consistent explicit range can cover more than one past space.
+            shot["timeline"] = lane
+            continue
+        space = shot_framing_space_id(shot, "first")
+        before = shot_framing_space_id(shots[start - 1], "last")
+        last = shot_framing_space_id(shot, "last")
+        if last and owners.get(last) != {lane}:
+            continue
+        if owners.get(space) == {lane} and flashback_return_linked(
+                result, start, before, space, skeleton_only=skeleton_only) is False:
+            shot["timeline"] = lane
+    return result
+
+
+def validate_flashback_spans(source: dict, *, skeleton_only=False) -> list[dict]:
     """R9.5-C: deterministically validate declared continuous flashback spans against shots (zero regex).
 
     Checks:
@@ -806,84 +910,28 @@ def validate_flashback_spans(source: dict) -> list[dict]:
         # R9.6-2 / R9.7-2 / R10.10-A: deterministic heuristic-free premature-return
         # checks always run, whether or not declared span metadata exists.
         if actual_blocks:
-            def _shot_space_id(shot: object, frame_key: str) -> str | None:
-                if not isinstance(shot, dict):
-                    return None
-                frames = shot.get("frames")
-                if isinstance(frames, dict) and frames:
-                    fr = frames.get(frame_key)
-                    framing = fr.get("framing") if isinstance(fr, dict) else None
-                    sid = framing.get("space_id") if isinstance(framing, dict) else None
-                    if sid:
-                        return sid
-                return shot.get("primary_space_id") or None
-
             b_start, b_end = actual_blocks[0]
             if b_end + 1 < len(shots):
-                before_space = (
-                    _shot_space_id(shots[b_start - 1], "last")
-                    if b_start > 0 and isinstance(shots[b_start - 1], dict)
-                    else None
-                )
-                fb_spaces = {
-                    _shot_space_id(sh, fk)
-                    for sh in shots[b_start: b_end + 1]
-                    if isinstance(sh, dict)
-                    for fk in ("first", "last")
-                }
-                fb_spaces.discard(None)
-                fb_only_spaces = fb_spaces - ({before_space} if before_space else set())
+                before = shot_framing_space_id(shots[b_start - 1], "last") if b_start else None
                 after_shot = shots[b_end + 1] if isinstance(shots[b_end + 1], dict) else {}
                 after_lane = str(after_shot.get("timeline") or PRESENT)
-                after_space = _shot_space_id(after_shot, "first")
-                if after_lane == PRESENT and after_space and after_space in fb_only_spaces:
+                after = shot_framing_space_id(after_shot, "first")
+                # A switch restores a frozen present state. Boundary first-frame
+                # events are never a legal way to establish a spatial link.
+                if (after_lane == PRESENT and flashback_return_linked(
+                        source, b_start, before, after, skeleton_only=skeleton_only) is False):
                     issues.append({
                         "code": "FLASHBACK_PREMATURE_RETURN",
                         "timeline_id": fid,
                         "actual_range": [b_start, b_end],
                         "shot_index": b_end + 1,
-                        "space_id": after_space,
+                        "before_space": before,
+                        "space_id": after,
                         "message": (
                             f"Flashback '{fid}' returned to '{PRESENT}' at shots[{b_end + 1}] "
-                            f"while still framing flashback space '{after_space}'"
+                            f"framing unlinked space '{after}' instead of '{before}'"
                         ),
                     })
-                elif after_lane == PRESENT and before_space and after_space and after_space != before_space:
-                    # R9.7-2: cross-space continuous flashback premature return (zero regex).
-                    # R11 Phase 3B-Fix3.1: a vehicle space anchored inside its surrounding space
-                    # (via initial.vehicle_locations or prior present move_vehicle events) is linked.
-                    anchors = _vehicle_anchor_map_before(source, b_start)
-                    vehicle_linked = (
-                        anchors.get(after_space) == before_space
-                        or anchors.get(before_space) == after_space
-                    )
-                    later_returns = any(
-                        str((sh or {}).get("timeline") or PRESENT) == PRESENT
-                        and _shot_space_id(sh, "first") == before_space
-                        for sh in shots[b_end + 2:]
-                        if isinstance(sh, dict)
-                    )
-                    first_evs = (((after_shot.get("frames") or {}).get("first") or {}).get("events") or [])
-                    has_move_into_after = any(
-                        isinstance(ev, dict)
-                        and ev.get("op") in ("move", "enter")
-                        and isinstance(ev.get("to"), dict)
-                        and ev["to"].get("space_id") == after_space
-                        for ev in first_evs
-                    )
-                    if later_returns and not has_move_into_after and not vehicle_linked:
-                        issues.append({
-                            "code": "FLASHBACK_PREMATURE_RETURN",
-                            "timeline_id": fid,
-                            "actual_range": [b_start, b_end],
-                            "shot_index": b_end + 1,
-                            "before_space": before_space,
-                            "space_id": after_space,
-                            "message": (
-                                f"Flashback '{fid}' returned to '{PRESENT}' at shots[{b_end + 1}] "
-                                f"framing unlinked space '{after_space}' before later returning to '{before_space}'"
-                            ),
-                        })
         if span:
             d_start = span.get("start_shot_index")
             d_end = span.get("end_shot_index")
