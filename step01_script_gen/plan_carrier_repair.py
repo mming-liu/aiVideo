@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import json
 import re
+from itertools import product
 
 CARRIER_REPAIR_CODES = frozenset({
     "lightweight_fact_voice_uncovered",
@@ -1110,6 +1111,186 @@ def classify_compound_fact_status(
     }
 
 
+def claim_voice_coverage_snapshot(answer: dict, novel_text: str = "") -> dict[int, dict]:
+    """按事实身份记录修订前已在同源局部证据内命中的 claim 词组."""
+    from step01_script_gen import lightweight_voice_repair as vr
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import (
+        _locate_evidence_paragraphs,
+        carrier_terms,
+    )
+
+    if not isinstance(answer, dict):
+        return {}
+    facts = answer.get("facts") if isinstance(answer.get("facts"), list) else []
+    if not facts:
+        return {}
+    rows = vr.voices(answer)
+    bound: dict[int, list[dict]] = {}
+    for row in rows:
+        for binding in row.get("fact_bindings") or []:
+            if not isinstance(binding, dict):
+                continue
+            fi = binding.get("fact_index")
+            if isinstance(fi, int) and not isinstance(fi, bool):
+                bound.setdefault(fi, []).append(row)
+    excluded = vr._claim_coverage_excluded_terms(answer)
+    novel = str(novel_text or "")
+    out: dict[int, dict] = {}
+    for fi, carriers in bound.items():
+        if not (1 <= fi <= len(facts)) or not isinstance(facts[fi - 1], dict):
+            continue
+        fact = facts[fi - 1]
+        evidence = str(fact.get("evidence") or "")
+        has_dialogue = any(row.get("kind") == "dialogue" for row in carriers)
+        anchors = vr._claim_evidence_anchors(
+            evidence, has_dialogue_carrier=has_dialogue)
+        ref_text = (
+            _locate_evidence_paragraphs(novel, anchors)
+            if novel.strip() and anchors else novel
+        )
+        expected = carrier_terms(str(fact.get("claim") or "")) & carrier_terms(ref_text)
+        if excluded:
+            expected = {
+                term for term in expected
+                if term not in excluded and not any(term in name for name in excluded)
+            }
+        carrier_text = "\n".join(str(row.get("text") or "") for row in carriers)
+        out[fi] = {
+            "expected": expected,
+            "covered": expected & carrier_terms(carrier_text),
+        }
+    return out
+
+
+def _voice_texts_by_fact(
+        answer: dict, replacements: dict[str, str] | None = None) -> dict[int, list[str]]:
+    from step01_script_gen import lightweight_voice_repair as vr
+
+    by_fact: dict[int, list[str]] = {}
+    if not isinstance(answer, dict) or not isinstance(answer.get("events"), list):
+        return by_fact
+    for row in vr.voices(answer):
+        text = row.get("text") or ""
+        rid = str(row.get("id") or "")
+        if replacements is not None and rid in replacements:
+            text = replacements[rid]
+        for binding in row.get("fact_bindings") or []:
+            fi = binding.get("fact_index") if isinstance(binding, dict) else None
+            if isinstance(fi, int) and not isinstance(fi, bool):
+                by_fact.setdefault(fi, []).append(str(text or ""))
+    return by_fact
+
+
+def _coverage_losses_from_snapshot(
+        snapshot: dict[int, dict], texts_by_fact: dict[int, list[str]]) -> dict[int, set[str]]:
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import carrier_terms
+
+    lost: dict[int, set[str]] = {}
+    for fi, snap in snapshot.items():
+        after_terms = (
+            set(snap["expected"])
+            & carrier_terms("\n".join(texts_by_fact.get(fi, [])))
+        )
+        missing = set(snap["covered"]) - after_terms
+        if missing:
+            lost[fi] = missing
+    return lost
+
+
+def voice_coverage_losses(
+        before_answer: dict, after_answer: dict, novel_text: str = "") -> dict[int, set[str]]:
+    """事实身份聚合的覆盖非退化比较：before 已命中、after 丢失的词组."""
+    if not (
+        isinstance(before_answer, dict)
+        and isinstance(before_answer.get("events"), list)
+        and isinstance(after_answer, dict)
+        and isinstance(after_answer.get("events"), list)
+    ):
+        return {}
+    snapshot = claim_voice_coverage_snapshot(before_answer, novel_text)
+    return _coverage_losses_from_snapshot(
+        snapshot, _voice_texts_by_fact(after_answer))
+
+
+def filter_voice_repair_candidates(
+        answer: dict, voice_ctx: dict, novel_text: str = "") -> bool:
+    """过滤覆盖退化候选；存在预算可行且不丢已覆盖词组的联合组合时返回 True."""
+    from step01_script_gen import lightweight_voice_repair as vr
+
+    if not isinstance(voice_ctx, dict):
+        return False
+    snapshot = claim_voice_coverage_snapshot(answer, novel_text)
+    rows = [row for row in (voice_ctx.get("rows") or []) if isinstance(row, dict)]
+    editable = [row for row in rows if row.get("editable")]
+    if not editable:
+        return False
+    trim = str(voice_ctx.get("scope") or "") == "trim"
+
+    def _row_preserves(row: dict, text: str) -> bool:
+        rid = str(row.get("id") or "")
+        return not _coverage_losses_from_snapshot(
+            snapshot, _voice_texts_by_fact(answer, {rid: text}))
+
+    for row in editable:
+        if snapshot:
+            pool = list(row.get("_pool") or [])
+            valid_pool = [
+                record for record in pool
+                if _row_preserves(row, str(record.get("text") or ""))
+            ]
+            if len(valid_pool) != len(pool):
+                row["_pool"] = valid_pool
+                valid_texts = {str(record.get("text") or "") for record in valid_pool}
+                row["_ranked"] = [
+                    record for record in (row.get("_ranked") or [])
+                    if str(record.get("text") or "") in valid_texts
+                ]
+                row["_all_options"] = [
+                    str(record.get("text") or "") for record in valid_pool
+                ]
+                row["replacements"] = vr._menu_records(
+                    row, row["_ranked"], row["_pool"], trim=trim)
+            row["replacements"] = [
+                text for text in (row.get("replacements") or [])
+                if isinstance(text, str) and text and _row_preserves(row, text)
+            ]
+
+    choices: list[list[str]] = []
+    for row in editable:
+        opts = list(dict.fromkeys(
+            text for text in (row.get("replacements") or [])
+            if isinstance(text, str) and text
+        ))
+        if row.get("deletable") and trim:
+            opts.append("")
+        if not opts:
+            return False
+        choices.append(opts)
+
+    ceiling = voice_ctx.get("ceiling")
+    for combo in product(*choices):
+        replacements = {
+            str(row.get("id") or ""): text
+            for row, text in zip(editable, combo)
+        }
+        if snapshot and _coverage_losses_from_snapshot(
+                snapshot, _voice_texts_by_fact(answer, replacements)):
+            continue
+        edits = [
+            {"id": str(row.get("id") or ""), "text": text}
+            for row, text in zip(editable, combo)
+        ]
+        if not edits:
+            continue
+        try:
+            candidate = vr.apply(answer, voice_ctx, {"edits": edits, "unfixable": []})
+        except (ValueError, vr.DeclaredUnfixable):
+            continue
+        if ceiling is None or vr.total(vr.voices(candidate)) <= float(ceiling) + 0.01:
+            return True
+    return False
+
+
 def evaluate_voice_budget_joint(
     answer: dict,
     novel_text: str = "",
@@ -1120,7 +1301,9 @@ def evaluate_voice_budget_joint(
     """R10.10-W3 P3: jointly evaluate single-shot <= cap and chapter total <= budget_max."""
     del novel_text
     from step01_script_gen import lightweight_voice_repair as vr
-    from step01_script_gen.timecode import _estimate_duration
+    from step01_script_gen.plan_feasibility_parts.voice_represent import (
+        voice_entry_representability,
+    )
 
     eff_cap = float(cap) if cap is not None else float(vr.single_shot_sec())
     eff_budget = float(budget_max) if budget_max is not None else float(vr.ceiling_sec())
@@ -1142,9 +1325,12 @@ def evaluate_voice_budget_joint(
             if not isinstance(bt, dict) or _s(bt.get("voice_kind")) not in ("dialogue", "narration"):
                 continue
             vt = _s(bt.get("voice_text"))
-            sec = float(_estimate_duration(vt))
-            if sec > eff_cap + 0.01:
-                over_single.append({"event": ev_i, "beat": bt_i, "sec": round(sec, 2), "cap": eff_cap})
+            rep = voice_entry_representability(
+                _s(bt.get("voice_kind")), vt, eff_cap)
+            if not bool(rep.get("representable")):
+                sec = float(rep.get("est_sec") or 0.0)
+                over_single.append({
+                    "event": ev_i, "beat": bt_i, "sec": round(sec, 2), "cap": eff_cap})
     total_sec = float(vr.total(vr.voices(answer))) if isinstance(answer, dict) else 0.0
     over_chapter = total_sec > eff_budget + 0.01
     feasible = (not over_single) and (not over_chapter)
@@ -1172,7 +1358,10 @@ __all__ = [
     "check_evidence_shrink_guard",
     "classify_carrier_problems",
     "classify_compound_fact_status",
+    "claim_voice_coverage_snapshot",
     "evaluate_voice_budget_joint",
+    "filter_voice_repair_candidates",
+    "voice_coverage_losses",
     "try_deterministic_legal_voice_split",
     "try_deterministic_rebind_carrier_facts",
 ]

@@ -2356,6 +2356,18 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             p.get("path") for p in _last_problems if p.get("code") == "lightweight_fact_voice_uncovered"
         }
         _new_uncovered = _uncovered - _base_uncovered
+        _voice_cov_losses = (
+            pcr.voice_coverage_losses(original, _data, novel_text)
+            if (
+                _action_kind == ACTION_VOICE_REPAIR
+                and isinstance(original, dict)
+                and isinstance(_data, dict)
+                and isinstance(original.get("events"), list)
+                and isinstance(_data.get("events"), list)
+                and _data != original
+            )
+            else {}
+        )
         if _action_kind == ACTION_VOICE_REPAIR and _new_uncovered and _data != original:
             # 一次压缩不能把原来已编译的事实改成未承载，再以坏稿作为补拍基线。
             _last_problems = [
@@ -2365,6 +2377,19 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             ]
             _data = original
             _plan = None
+            remaining = None
+        elif _action_kind == ACTION_VOICE_REPAIR and _voice_cov_losses:
+            _loss_detail = "、".join(
+                "F%d(%s)" % (fi, "、".join(sorted(terms)[:4]))
+                for fi, terms in sorted(_voice_cov_losses.items())
+            )
+            _last_problems = [_rec(
+                "lightweight_voice_edit_regressed", "edits",
+                "声音修订丢失已覆盖事实词组：%s" % _loss_detail,
+            )]
+            _plan = None
+            _data = original
+            remaining = None
         elif _action_kind == ACTION_VOICE_REPAIR and _plan is not None and not _ids <= _base_ids:
             # R10.10-W3 P4: compare concrete problem identities, not code sets alone.
             _added_ids = sorted(_ids - _base_ids)
@@ -2374,6 +2399,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             )]
             _plan = None
             _data = original
+            remaining = None
         elif (
             _action_kind == ACTION_CARRIER_REPAIR
             and isinstance(_data, dict)
@@ -2382,12 +2408,37 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         ):
             _cr_budget = pcr.evaluate_voice_budget_joint(_data, novel_text, budget_max=budget_max)
             if _base_budget_ok and not _cr_budget["feasible"]:
-                _last_problems = [_rec(
-                    "carrier_repair_budget_regressed", "events",
-                    "载体修订引入预算超限（%s），已回滚保留原基线" % _cr_budget["reason"],
-                )]
-                _plan = None
-                _data = original
+                _cr_voice_ctx = None
+                _only_voice_budget = bool(_last_problems) and all(
+                    isinstance(problem, dict)
+                    and str(problem.get("code") or "") in vr.VOICE_CODES
+                    for problem in _last_problems
+                )
+                if (
+                    not _cr_budget.get("over_chapter")
+                    and _n < MAX_ATTEMPTS
+                    and not _use_va_v2
+                    and _only_voice_budget
+                ):
+                    _cr_voice_ctx = vr.prepare(
+                        _data, novel_text, None, budget_max=budget_max)
+                    if (
+                        _cr_voice_ctx is not None
+                        and not _cr_voice_ctx.get("blocked")
+                        and pcr.filter_voice_repair_candidates(
+                            _data, _cr_voice_ctx, novel_text)
+                    ):
+                        remaining = _cr_voice_ctx
+                    else:
+                        _cr_voice_ctx = None
+                if _cr_voice_ctx is None:
+                    _last_problems = [_rec(
+                        "carrier_repair_budget_regressed", "events",
+                        "载体修订引入预算超限（%s），已回滚保留原基线" % _cr_budget["reason"],
+                    )]
+                    _plan = None
+                    _data = original
+                    remaining = None
             elif _plan is not None and not _ids <= _base_ids:
                 _added_cr_ids = sorted(_ids - _base_ids)
                 _last_problems = [_rec(
@@ -2397,6 +2448,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                 )]
                 _plan = None
                 _data = original
+                remaining = None
         if _action_kind not in (ACTION_VOICE_REPAIR, ACTION_CARRIER_REPAIR) and isinstance(_data, dict):
             # 每份全新整稿各自拥有一次 carrier_repair 机会。
             _carrier_repair_used = False

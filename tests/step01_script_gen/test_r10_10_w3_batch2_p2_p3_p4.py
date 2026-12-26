@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from types import SimpleNamespace
@@ -479,7 +480,7 @@ def _w3_1_voice_then_carrier_case() -> tuple[str, dict, str, str]:
         ],
         "facts": [
             {
-                "claim": "甲取银票、雇货车，送到镇上的镖局。",
+                "claim": "甲雇货车，送到镇上的镖局。",
                 "evidence": f"甲沉声道：“{quote}”",
                 "event": 1,
                 "beat": 1,
@@ -739,3 +740,254 @@ def test_w3_1_single_shot_over_15s_carrier_patch_rolls_back(monkeypatch):
 
 def test_w3_1_chapter_over_170s_carrier_patch_rolls_back(monkeypatch):
     _w3_1_run_budget_regression(monkeypatch, _w3_1_chapter_over_budget_case())
+
+
+_W3_2_PLAYABLE_NARRATION = (
+    "山道两旁松林密密层层，晨雾从谷底升起，挑担的脚夫一个跟着一个慢慢走过石桥，"
+    "边走边低声议论昨夜的怪事。渡口边忽然传来急促的铜锣声，船夫收起缆绳，乘客纷纷上岸。"
+)
+
+
+def _w3_2_scripted_run(monkeypatch, novel, responses, *, max_attempts=None):
+    from step01_script_gen import outline
+
+    rounds: list[dict] = []
+    schemas: list[str] = []
+    monkeypatch.setattr(outline, "round_archive_writer", lambda: rounds.append)
+    if max_attempts is not None:
+        monkeypatch.setattr(lp, "MAX_ATTEMPTS", max_attempts)
+
+    class _Replay:
+        def generate(self, req):
+            schemas.append(str((req.json_schema or {}).get("name") or ""))
+            idx = len(schemas) - 1
+            if idx >= len(responses):
+                raise AssertionError(f"unexpected extra call: {schemas}")
+            return SimpleNamespace(
+                success=True,
+                text=json.dumps(responses[idx], ensure_ascii=False),
+                call_id=f"offline-{len(schemas)}",
+                error="",
+            )
+
+    res = lp.generate_lightweight_outline_result(
+        novel, service=_Replay(), budget_max=170.0)
+    return res, schemas, rounds
+
+
+def _w3_2_patched_carrier_reply(
+        claim: str = "乙愿意同行，并雇货车去渡口。") -> tuple[str, dict, dict, str]:
+    """R2-isomorphic: carrier repair clears fact gaps, leaving one over-limit reply."""
+    novel, answer, patch = _w3_1_single_over_cap_case()
+    answer = copy.deepcopy(answer)
+    answer["facts"][0]["claim"] = claim
+    patched = copy.deepcopy(answer)
+    reply = patch["beat_voice_edits"][0]["voice_text"]
+    patched["events"][0]["beats"][1].update(
+        voice_kind="dialogue", voice_text=reply, speaker="乙")
+    patched["facts"][0]["carriers"] = patch["fact_edits"][0]["carriers"]
+    ctx = vr.prepare(patched, novel, budget_max=170.0)
+    assert ctx is not None and not ctx["blocked"], ctx and ctx.get("blocked")
+    chosen = ctx["rows"][1]["replacements"][0]
+    return novel, answer, patch, chosen
+
+
+def test_w3_2_playable_multi_sentence_narration_is_feasible():
+    """T1: a legally splittable >15s multi-sentence narration is not over_single."""
+    answer = _base_answer()
+    beat = answer["events"][0]["beats"][0]
+    beat.update(
+        text="山道晨行", purpose="渲染", source=_W3_2_PLAYABLE_NARRATION,
+        voice_kind="narration", voice_text=_W3_2_PLAYABLE_NARRATION,
+        speaker="", voice_delivery="narration",
+    )
+    answer["events"][0]["beats"] = [beat]
+    result = pcr.evaluate_voice_budget_joint(
+        answer, "", cap=15.0, budget_max=170.0)
+    assert result["total_sec"] > 15.0
+    assert result["over_single"] == []
+    assert result["over_chapter"] is False
+    assert result["feasible"] is True
+
+
+def test_w3_2_unrepresentable_voice_still_counts_over_single():
+    """T2: a single unbreakable line over 15s remains infeasible."""
+    novel, answer, patch = _w3_1_single_over_cap_case()
+    patched = copy.deepcopy(answer)
+    patched["events"][0]["beats"][1].update(
+        voice_kind="dialogue",
+        voice_text=patch["beat_voice_edits"][0]["voice_text"],
+        speaker="乙",
+    )
+    result = pcr.evaluate_voice_budget_joint(
+        patched, novel, budget_max=170.0)
+    assert result["feasible"] is False
+    assert len(result["over_single"]) == 1
+    assert result["over_single"][0]["beat"] == 2
+
+
+def test_w3_2_carrier_budget_rewind_enters_voice_repair_and_freezes(monkeypatch):
+    """T6/T4: lossless candidate after carrier_repair proceeds to voice_repair and freezes."""
+    novel, answer, patch, chosen = _w3_2_patched_carrier_reply()
+    responses = [
+        answer,
+        patch,
+        {"edits": [{"id": "D2", "text": chosen}], "unfixable": []},
+    ]
+    res, schemas, rounds = _w3_2_scripted_run(monkeypatch, novel, responses)
+    assert res["executable"] is True, res.get("failure")
+    assert schemas == [
+        "lightweight_outline", "plan_carrier_repair", "lightweight_voice_edits"]
+    assert [item["action"] for item in res["revision"]["actions"]] == [
+        lp.ACTION_INITIAL, lp.ACTION_CARRIER_REPAIR, lp.ACTION_VOICE_REPAIR]
+    assert [round_info["next_action"] for round_info in rounds] == [
+        lp.ACTION_CARRIER_REPAIR, lp.ACTION_VOICE_REPAIR, "accept"]
+    round_two_codes = {
+        str(p.get("code") or "") for p in rounds[1].get("problems_out") or []
+    }
+    assert round_two_codes == {"budget_unrepresentable", "lightweight_voice_budget"}
+    assert res["plan"]["dialogue_lines"][-1] == chosen
+
+
+def test_w3_2_degrading_short_candidate_is_rejected_before_author(monkeypatch):
+    """T5/T7: candidate losing an already-covered claim term is rejected."""
+    novel, answer, _quote, reply = _w3_1_voice_then_carrier_case()
+    answer = copy.deepcopy(answer)
+    answer["facts"][0]["claim"] = "甲取银票、雇货车，送到镇上的镖局。"
+    ctx = vr.prepare(answer, novel, budget_max=170.0)
+    assert ctx is not None and not ctx["blocked"]
+    chosen = ctx["rows"][0]["replacements"][0]
+    assert pcr.voice_coverage_losses(
+        answer,
+        vr.apply(answer, ctx, {"edits": [{"id": "D1", "text": chosen}], "unfixable": []}),
+        novel,
+    )[1] == {"银票"}
+    assert pcr.filter_voice_repair_candidates(
+        answer, copy.deepcopy(ctx), novel) is False
+
+    res, schemas, rounds = _w3_2_scripted_run(
+        monkeypatch, novel,
+        [answer, {"edits": [{"id": "D1", "text": chosen}], "unfixable": []}],
+        max_attempts=2,
+    )
+    assert not res["executable"]
+    assert schemas == ["lightweight_outline", "lightweight_voice_edits"]
+    assert [item["action"] for item in res["revision"]["actions"]] == [
+        lp.ACTION_INITIAL, lp.ACTION_VOICE_REPAIR]
+    assert {str(p.get("code") or "") for p in rounds[-1].get("problems_out") or []} == {
+        "lightweight_voice_edit_regressed"}
+
+
+def test_w3_2_carrier_budget_rolls_back_when_non_budget_residual_remains(monkeypatch):
+    """T8: a short voice candidate does not excuse a remaining F1 carrier truncation."""
+    novel, answer, patch = _w3_1_single_over_cap_case()
+    answer = copy.deepcopy(answer)
+    answer["facts"][0]["claim"] = "乙愿意同行，并雇货车去渡口。"
+    novel = novel + "甲在门外等候。"
+    answer["facts"].append({
+        "claim": "甲在门外等候。", "evidence": "甲在门外等候。",
+        "event": 1, "beat": 1, "carrier": "voice",
+    })
+    res, schemas, rounds = _w3_2_scripted_run(
+        monkeypatch, novel, [answer, patch, {}], max_attempts=3)
+    assert not res["executable"]
+    assert schemas == [
+        "lightweight_outline", "plan_carrier_repair", "lightweight_outline"]
+    assert rounds[1]["next_action"] == lp.ACTION_REGENERATE
+    assert {str(p.get("code") or "") for p in rounds[1].get("problems_out") or []} == {
+        "carrier_repair_budget_regressed"}
+    assert lp.ACTION_VOICE_REPAIR not in [
+        item["action"] for item in res["revision"]["actions"]]
+
+
+def test_w3_2_blocked_voice_precheck_rolls_back_carrier_budget(monkeypatch):
+    """T3: when vr.prepare reports blocked items, carrier progress is rolled back."""
+    novel, answer, patch = _w3_1_single_over_cap_case()
+    res, schemas, rounds = _w3_2_scripted_run(
+        monkeypatch, novel, [answer, patch, {}], max_attempts=3)
+    assert not res["executable"]
+    assert schemas == [
+        "lightweight_outline", "plan_carrier_repair", "lightweight_outline"]
+    assert rounds[1]["next_action"] == lp.ACTION_REGENERATE
+    assert {str(p.get("code") or "") for p in rounds[1].get("problems_out") or []} == {
+        "carrier_repair_budget_regressed"}
+
+
+def test_w3_2_playable_baseline_keeps_guard_armed_and_rollback_is_same_source(monkeypatch):
+    """T10/T11: splittable baseline keeps _base_budget_ok; final-round rollback uses baseline metadata."""
+    novel, answer, patch = _w3_1_single_over_cap_case()
+    answer = copy.deepcopy(answer)
+    answer["events"][0]["beats"].append({
+        "text": "山道晨行", "purpose": "渲染",
+        "source": _W3_2_PLAYABLE_NARRATION,
+        "voice_kind": "narration", "voice_text": _W3_2_PLAYABLE_NARRATION,
+        "speaker": "", "voice_delivery": "narration",
+    })
+    novel = novel + "\n" + _W3_2_PLAYABLE_NARRATION
+    joint = pcr.evaluate_voice_budget_joint(answer, novel, budget_max=170.0)
+    assert joint["feasible"] is True and joint["over_single"] == []
+
+    res, _schemas, rounds = _w3_2_scripted_run(
+        monkeypatch, novel, [answer, patch], max_attempts=2)
+    assert not res["executable"]
+    assert rounds[1]["next_action"] == "stop"
+    assert {str(p.get("code") or "") for p in rounds[1].get("problems_out") or []} == {
+        "carrier_repair_budget_regressed"}
+    base_sec = round(vr.total(vr.voices(answer)), 2)
+    revision = res["revision"]
+    assert revision["voice_oscillations"]
+    assert all(item["voice_sec"] == base_sec for item in revision["voice_oscillations"])
+    assert revision["best_candidate"]["voice_sec"] == base_sec
+    assert f"{base_sec:.2f}s" in "".join(revision["generation_context"]["notes"])
+
+
+def test_w3_2_shared_fact_joint_coverage_loss_is_rejected():
+    """T12: individually harmless short candidates jointly lose an already-covered term."""
+    q = (
+        "渡口边风急浪高船夫收帆靠岸，岸上众人齐声呼喊并把缆绳往木桩上缠紧，"
+        "随后抬着木箱沿着石阶慢慢走向停泊的大船准备连夜渡河，船头红灯摇晃不止。"
+    )
+    candidate = (
+        "渡口边风急浪高船夫收帆靠岸，岸上众人齐声呼喊并把缆绳往木桩上缠紧，"
+        "随后抬着木箱沿着石阶慢慢走向停泊的大船准备连夜渡河"
+    )
+    novel = f"甲高声说：“{q}”"
+    answer = {
+        "characters": ["甲"],
+        "emotional_arc": "紧张",
+        "climax": "渡口",
+        "end_hook": "上船",
+        "omittable": [],
+        "fatal_victims": [],
+        "events": [{
+            "summary": "渡口", "beats": [
+                {
+                    "text": "甲喊", "purpose": "交代", "source": novel,
+                    "voice_kind": "dialogue", "voice_text": q,
+                    "speaker": "甲", "voice_delivery": "spoken",
+                },
+                {
+                    "text": "甲再喊", "purpose": "强调", "source": novel,
+                    "voice_kind": "dialogue", "voice_text": q,
+                    "speaker": "甲", "voice_delivery": "spoken",
+                },
+            ],
+        }],
+        "facts": [{
+            "claim": q, "evidence": novel, "event": 1, "beat": 1,
+            "carrier": "voice",
+            "carriers": [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}],
+        }],
+    }
+    ctx = vr.prepare(answer, novel, budget_max=170.0)
+    assert ctx is not None
+    for row in ctx["rows"]:
+        row["replacements"] = [candidate]
+        row["deletable"] = False
+        assert pcr.voice_coverage_losses(
+            answer,
+            vr.apply(answer, ctx, {"edits": [{"id": row["id"], "text": candidate}], "unfixable": []}),
+            novel,
+        ) == {}
+    assert pcr.filter_voice_repair_candidates(
+        answer, copy.deepcopy(ctx), novel) is False
