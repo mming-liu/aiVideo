@@ -47,7 +47,9 @@ AUTHOR_SKELETON_PROMPT = """你为通用中文短视频流水线编写导演 IR 
    - 三元组一致规则：mouth_visibility="visible" 时 speaker_visibility 必须为 "on_screen"；speaker_visibility="off_screen" 或 mouth_visibility="out_of_frame" 时 sync_requirement 必须为 "none"；
    - mouth_blocks（可选）每项 {"actor_id":<已注册角色ID>,"start_ms":<整数>,"end_ms":<整数>,"reason":<非空说明>}，满足 0 <= start_ms < end_ms <= duration_ms；
    - 每条 speech 窗口时长 (end_ms - start_ms) 须覆盖声音索引对应的 estimated_full_duration_ms；若单镜预算放不下，按原文句末边界拆分为连续 text_span 并顺延分配到相邻镜头，并保证每条冻结声音的 text_span 全章连续完整覆盖；
-   - 非末镜 duration_ms 在 3500ms 至单镜上限（15000ms）之间，全章总 duration_ms 控制在章节时长上限以内并留出安全余量。
+   - 非末镜 duration_ms 在 3500ms 至单镜上限（15000ms）之间，全章总 duration_ms 控制在章节时长上限以内并留出安全余量；
+   - 复杂多阶段动作（跨空间/多角色进退场/连续道具转移）主动拆分为多个连续镜头，保证每镜动作在生效时长内自然完成；
+   - 有台词的近景或中近景若含占嘴动作（饮酒、进食、吹奏等），优先拆镜或错开时间窗口，并通过 mouth_blocks 显式标注占嘴区间，保留指定对白归属而不私自改为旁白。
 只输出上述骨架 JSON 对象。"""
 
 AUTHOR_DETAIL_PROMPT = """你为通用中文短视频流水线基于「锁定骨架」填充导演 IR 的逐镜画面与事件（Pass 2）。只输出一个 JSON 对象，不用围栏。
@@ -70,6 +72,7 @@ AUTHOR_DETAIL_PROMPT = """你为通用中文短视频流水线基于「锁定骨
    - 道具结果态：{"prop_id":<道具ID>,"state"?: "held"|"placed"|"not_present"|"unknown","holder_id"?:<角色ID>}（仅使用 prop_id、state、holder_id）；
 6. samples（可选）每项 {"segment_index":<从0编号整数>,"position":"early"|"mid"|"late","framing":{...},"visual_note":<字符串>,"events":[...]}，或用严格小于段长的正整数 "offset_ms" 代替 "position"；
 7. visual 为 {"prompt":<字符串>,"scene":<字符串>,"location":<字符串>,"main_subject":<字符串>,"time_of_day":"day"|"dusk"|"night","camera_movement"?:<字符串>,"clip_transition"?:<字符串>,"context_bridge"?:<字符串>}。当某镜头无对应冻结 `speech` 窗口时，`visual.prompt`、`visual_note` 与 `segments[].motion` 仅描述可见物理动作与神态，不写入带引号的口语台词。
+8. 保持锁定骨架中的故事事实、因果顺序、空间与人物身份、镜头顺序、发声正文/归属与发声窗口不变；如发现动作密度过高或占嘴冲突，仅在当前镜头合法窗口内分离动作与开口时段，不私自改写对白或将其改为旁白。
 只输出 {"shots_detail":[...]} JSON 对象。"""
 AUTHOR_DETAIL_PROMPT += "\n" + FRAME_GUIDANCE + "\n" + HANDOFF_GUIDANCE
 
@@ -567,10 +570,20 @@ def merge_skeleton_and_details(
     skel_shots = _list(skeleton.get("shots"), "shots")
     if not skel_shots:
         raise SpatialIrError("INVALID_IR", "shots", "Skeleton shots cannot be empty")
-    raw_details = _object(details, "details", required=("shots_detail",))["shots_detail"]
+    if isinstance(details, dict):
+        for locked_top in ("scene_objects", "spaces", "actors", "props", "initial", "flashbacks"):
+            if locked_top in details:
+                raise SpatialIrError(
+                    "SKELETON_LOCK_VIOLATION",
+                    f"details.{locked_top}",
+                    f"Pass 2 cannot override locked skeleton field '{locked_top}'",
+                )
+    raw_details_obj = _object(details, "details", required=("shots_detail",))
+    raw_details = raw_details_obj["shots_detail"]
     if not isinstance(raw_details, list):
         raise SpatialIrError("INVALID_IR", "details.shots_detail", "shots_detail must be a list")
 
+    _LOCKED_SHOT_KEYS = ("duration_ms", "timeline", "beat_refs", "speech", "mouth_blocks", "primary_space_id")
     by_idx: dict[int, dict] = {}
     for i, row in enumerate(raw_details):
         if not isinstance(row, dict):
@@ -584,6 +597,13 @@ def merge_skeleton_and_details(
             )
         if si in by_idx:
             raise SpatialIrError("DUPLICATE_ID", f"details.shots_detail[{i}].shot_index", f"Duplicate shot_index {si}")
+        for locked_key in _LOCKED_SHOT_KEYS:
+            if locked_key in row and row[locked_key] != skel_shots[si].get(locked_key):
+                raise SpatialIrError(
+                    "SKELETON_LOCK_VIOLATION",
+                    f"details.shots_detail[{i}].{locked_key}",
+                    f"Pass 2 cannot modify locked skeleton shot field '{locked_key}'",
+                )
         by_idx[si] = row
 
     missing = [i for i in range(len(skel_shots)) if i not in by_idx]

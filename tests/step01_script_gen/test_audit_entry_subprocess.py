@@ -598,7 +598,7 @@ def test_prior_handoff_conflict_is_blocked_by_gate(tmp_path, package):
     proc, payload, sends, out, _ = _run(tmp_path, package, "ok", mutate=conflicting)
     assert proc.returncode == 2 and payload["code"] == "handoff_conflict", payload
     assert "甲" in payload["detail"], payload
-    assert payload["conflicts"] == ["handoff_entry_conflict"], payload
+    assert payload["conflicts"] and set(payload["conflicts"]) == {"handoff_entry_conflict"}, payload
     assert sends == 0, "确定性交接冲突必须在发送前拒收"
 
 

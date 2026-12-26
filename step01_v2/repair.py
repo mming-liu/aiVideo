@@ -2208,3 +2208,95 @@ class DirectorRepair:
                     "reason": self.last_rejection,
                 })
         return (current if any_accepted else None), outcomes
+
+
+REPAIR_RESPONSIBILITY_TABLE: dict[str, dict[str, object]] = {
+    "FACT_MISSING": {
+        "layer": "planning",
+        "allowed_actions": ("supplement_fact_allocation", "adjust_carrier"),
+    },
+    "AUDIENCE_VOICE_FACT_OMISSION": {
+        "layer": "voice_plan",
+        "allowed_actions": ("revise_voice_selection", "rebind_voice_carrier"),
+    },
+    "AUDIENCE_VOICE_UNBOUND": {
+        "layer": "voice_plan",
+        "allowed_actions": ("rebind_voice_carrier", "restore_voice_unit"),
+    },
+    "SHOOTABILITY_ACTION_OVERLOAD": {
+        "layer": "director_skeleton",
+        "allowed_actions": ("split_shot", "redistribute_duration"),
+    },
+    "SHOOTABILITY_MOUTH_OCCUPANCY_CONFLICT": {
+        "layer": "director_skeleton",
+        "allowed_actions": ("split_shot", "separate_mouth_and_speech_windows"),
+    },
+    "SUBJECT_MISSING_FROM_LAYOUT": {
+        "layer": "director_detail",
+        "allowed_actions": ("adjust_framing", "update_visual_note"),
+    },
+    "OFFSCREEN_CHARACTER_NAME_LEAK": {
+        "layer": "director_detail",
+        "allowed_actions": ("rewrite_visual_note_or_prompt",),
+    },
+    "PROP_CONTINUITY": {
+        "layer": "state_event",
+        "allowed_actions": ("edit_prop_event", "edit_initial_prop_state"),
+    },
+    "LIFECYCLE_DECEASED_RESURRECTED": {
+        "layer": "state_event",
+        "allowed_actions": ("set_absent_or_corpse", "mark_flashback_timeline"),
+    },
+    "DIRECTOR_PROJECTION_DRIFT": {
+        "layer": "compiler",
+        "allowed_actions": ("deterministic_recompile",),
+    },
+    "HANDOFF_IDENTITY_MISMATCH": {
+        "layer": "transaction_boundary",
+        "allowed_actions": ("reject_and_recover",),
+    },
+}
+
+
+def route_issue_responsibility(issue: dict) -> dict:
+    """Route an issue code deterministically to exactly one authoritative repair layer (R11 WP6)."""
+    raw_code = str((issue or {}).get("code") or "").strip().upper()
+    norm_code = raw_code[len("MODEL_AUDIT_"):] if raw_code.startswith("MODEL_AUDIT_") else raw_code
+    entry = REPAIR_RESPONSIBILITY_TABLE.get(norm_code)
+    if entry is not None:
+        return {
+            "code": norm_code,
+            "layer": entry["layer"],
+            "allowed_actions": list(entry["allowed_actions"]),
+            "known": True,
+        }
+    return {
+        "code": norm_code,
+        "layer": "director_detail",
+        "allowed_actions": ["scoped_field_repair"],
+        "known": False,
+    }
+
+
+def verify_repair_expressibility(
+    issue: dict,
+    ir: dict,
+    allowed_updates: set[str] | list[str] | tuple[str, ...],
+) -> dict:
+    """Pre-send guard checking whether an issue's target path is writable & exists (R11 WP6)."""
+    target_path = str((issue or {}).get("field_path") or (issue or {}).get("path") or "").strip()
+    if not target_path:
+        return {"expressible": False, "reason": "missing_target_path", "path": ""}
+    if target_path in _STATE_FIELDS or any(target_path.endswith("." + f) for f in _STATE_FIELDS):
+        return {"expressible": False, "reason": "derived_readonly_field", "path": target_path}
+    allowed = {str(p).strip() for p in (allowed_updates or ()) if str(p).strip()}
+    if target_path not in allowed:
+        return {"expressible": False, "reason": "path_not_in_allowed_updates", "path": target_path}
+    parts = _parts(target_path)
+    if not parts:
+        return {"expressible": False, "reason": "invalid_path_syntax", "path": target_path}
+    try:
+        _get(ir, parts)
+    except (KeyError, IndexError, TypeError):
+        return {"expressible": False, "reason": "source_field_missing", "path": target_path}
+    return {"expressible": True, "reason": "ok", "path": target_path}

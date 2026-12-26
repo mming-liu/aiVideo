@@ -305,6 +305,6 @@ def test_r4_equiv_publish_readback_failure_rolls_back(tmp_path, monkeypatch):
     _, summary = mcm._commit_step01_outputs(_base_script("new"), "原文", plan={})
     assert summary["status"] == "BLOCK"
     assert json.loads((ch_dir / "script_result.json").read_text(encoding="utf-8")) == orig_script
-    manifest = json.loads((ch_dir / "step01_commit.json").read_text(encoding="utf-8"))
-    assert manifest["status"] == "BLOCK"
+    manifest = json.loads((ch_dir / "step01_commit_publish_failed.json").read_text(encoding="utf-8"))
+    assert manifest["status"] == "PUBLISH_FAILED"
     assert manifest["blocking"] == []

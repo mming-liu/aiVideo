@@ -78,7 +78,14 @@ def test_extracted_props_are_written_to_script_and_asset_bank(monkeypatch, tmp_p
     ]
     script = {"props": ["原有道具声明"], "shots": [{"prompt": "、".join(names)}]}
     prop_dir = tmp_path / "props"
-    monkeypatch.setattr(persist._mrt, "PropAssetsBank", lambda: PropAssetsBank(str(prop_dir)))
+    captured_banks = []
+
+    def _make_prop_bank():
+        b = PropAssetsBank(str(prop_dir))
+        captured_banks.append(b)
+        return b
+
+    monkeypatch.setattr(persist._mrt, "PropAssetsBank", _make_prop_bank)
     monkeypatch.setattr(
         persist._mrt, "SceneAssetsBank", lambda: SceneAssetsBank(str(tmp_path / "scenes")),
     )
@@ -86,19 +93,22 @@ def test_extracted_props_are_written_to_script_and_asset_bank(monkeypatch, tmp_p
     monkeypatch.setattr(persist._mrt, "SCENE_ASSET_EXTRACTION_ENABLED", False)
     monkeypatch.setattr(persist._mrt, "NOVEL_CHAPTER", 1)
     # Stub only the model-facing extraction; retain concurrent dispatch,
-    # registration, script writeback and real disk persistence.
+    # registration, script writeback and deferred commit-time bank isolation.
     monkeypatch.setattr(asset_extractor, "extract_props", lambda *_: extracted)
 
     persist._extract_assets_and_update_script(script)
 
     assert script["props"] == ["原有道具声明"]
     assert set(script["prop_assets"]) == set(names)
+    # Candidate bank holds all extracted props in memory; disk bank is NOT mutated before commit.
+    assert len(captured_banks) == 1
+    assert set(captured_banks[0].get_all_identifiers()) == set(names)
     reloaded = PropAssetsBank(str(prop_dir))
     reloaded.load(read_only=True)
-    assert set(reloaded.get_all_identifiers()) == set(names)
+    assert set(reloaded.get_all_identifiers()) == set()
     for row in extracted:
         name = row["identifier"]
         fields = {key: row[key] for key in ("category", "appearance", "consistent_terms")}
         assert script["prop_assets"][name] == fields
-        saved = reloaded.get_prop(name)
+        saved = captured_banks[0].get_prop(name)
         assert {key: saved[key] for key in fields} == fields

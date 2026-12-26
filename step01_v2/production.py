@@ -642,11 +642,438 @@ def build_actor_lifecycle_report(compiled_ir: dict) -> list[dict]:
     return report
 
 
+DIRECTOR_AUTHORITY_MAP: dict[str, str] = {
+    "novel_and_facts": "verified_plan",
+    "character_identity_and_aliases": "chapter_context",
+    "voice_text_and_speaker": "frozen_voice_plan",
+    "shot_order_and_pacing": "director_skeleton",
+    "initial_actor_and_prop_state": "director_ir_and_handoff",
+    "location_and_ownership_deltas": "structured_events",
+    "frame_composition_and_motion": "director_details",
+    "frame_layouts_and_derived_states": "compiler",
+    "timecode_and_speech_projection": "unified_timecode",
+    "final_script": "compiled_output",
+}
+
+CANDIDATE_PACKAGE_SCHEMA = "step01.candidate-package/1"
+
+
+def evaluate_shootability(
+    compiled_script: dict,
+    compiled_ir: dict | None = None,
+) -> list[dict]:
+    """Deterministic zero-regex shootability & mouth-occupancy review (R11 WP3).
+
+    Severity policy:
+    - ``blocking``: clear physical/duration overload or spoken mouth-occupancy overlap.
+    - ``advisory``: pacing suggestions that must not cause spurious rejections.
+    """
+    findings: list[dict] = []
+    if not isinstance(compiled_script, dict):
+        return findings
+    shots = compiled_script.get("shots") if isinstance(compiled_script.get("shots"), list) else []
+    ir_shots = (
+        compiled_ir.get("shots")
+        if isinstance(compiled_ir, dict) and isinstance(compiled_ir.get("shots"), list)
+        else []
+    )
+    for idx, sh in enumerate(shots, 1):
+        if not isinstance(sh, dict):
+            continue
+        sid = int(sh.get("index") or idx)
+        dur = float(sh.get("duration_sec") or sh.get("duration") or 0.0)
+        ish = ir_shots[idx - 1] if idx - 1 < len(ir_shots) and isinstance(ir_shots[idx - 1], dict) else None
+
+        # 1. Event / action overload check (zero regex, pure structured event & punctuation count).
+        ev_count = 0
+        actor_roundtrip = False
+        if ish is not None:
+            frames = ish.get("frames") if isinstance(ish.get("frames"), dict) else {}
+            all_events: list[dict] = []
+            if isinstance(frames.get("first"), dict):
+                all_events.extend(e for e in (frames["first"].get("events") or []) if isinstance(e, dict))
+            for smp in (frames.get("samples") or []):
+                if isinstance(smp, dict):
+                    all_events.extend(e for e in (smp.get("events") or []) if isinstance(e, dict))
+            if isinstance(frames.get("last"), dict):
+                all_events.extend(e for e in (frames["last"].get("events") or []) if isinstance(e, dict))
+            ev_count = len(all_events)
+            entered: set[str] = set()
+            exited: set[str] = set()
+            for ev in all_events:
+                op = str(ev.get("op") or "").strip()
+                aid = str(ev.get("actor_id") or "").strip()
+                if aid and op == "enter":
+                    entered.add(aid)
+                elif aid and op == "exit":
+                    exited.add(aid)
+            actor_roundtrip = bool(entered & exited)
+
+        motion_desc = str(sh.get("motion_desc") or "")
+        normalized_md = motion_desc.replace("；", "，").replace("。", "，")
+        clause_count = sum(1 for c in normalized_md.split("，") if c.strip())
+        clause_density = clause_count / max(dur, 0.1)
+
+        if (
+            (ish is not None and dur <= 5.5 and ev_count >= 6)
+            or (ish is not None and dur <= 6.0 and actor_roundtrip and ev_count >= 4)
+            or (ish is None and dur <= 6.0 and clause_count >= 8 and clause_density >= 1.8)
+        ):
+            findings.append({
+                "code": "SHOOTABILITY_ACTION_OVERLOAD",
+                "severity": "blocking",
+                "shot_id": sid,
+                "duration_sec": round(dur, 2),
+                "event_count": ev_count,
+                "clause_count": clause_count,
+                "actor_roundtrip": actor_roundtrip,
+                "detail": (
+                    f"Shot {sid} packs excessive action into {dur:.2f}s "
+                    f"(events={ev_count}, clauses={clause_count}, roundtrip={actor_roundtrip}); "
+                    "split into sequential shots."
+                ),
+            })
+        elif ish is not None and dur <= 5.0 and 4 <= ev_count <= 5:
+            findings.append({
+                "code": "SHOOTABILITY_PACING_ADVISORY",
+                "severity": "advisory",
+                "shot_id": sid,
+                "duration_sec": round(dur, 2),
+                "event_count": ev_count,
+                "detail": (
+                    f"Shot {sid} has tight pacing ({ev_count} events in {dur:.2f}s); "
+                    "consider giving extra breathing room."
+                ),
+            })
+
+        # 2. Structured mouth_blocks vs spoken speech window overlap check.
+        if ish is not None:
+            mouth_blocks = ish.get("mouth_blocks") if isinstance(ish.get("mouth_blocks"), list) else []
+            ir_speech = ish.get("speech") if isinstance(ish.get("speech"), list) else []
+            if mouth_blocks and ir_speech:
+                for mb in mouth_blocks:
+                    if not isinstance(mb, dict):
+                        continue
+                    mb_start = mb.get("start_ms")
+                    mb_end = mb.get("end_ms")
+                    if not isinstance(mb_start, (int, float)) or not isinstance(mb_end, (int, float)):
+                        continue
+                    for sw in ir_speech:
+                        if not isinstance(sw, dict):
+                            continue
+                        delivery = str(sw.get("delivery") or speech.DELIVERY_SPOKEN).strip()
+                        if delivery in (speech.DELIVERY_INNER, speech.DELIVERY_NARRATION):
+                            continue
+                        sw_start = sw.get("start_ms")
+                        sw_end = sw.get("end_ms")
+                        if not isinstance(sw_start, (int, float)) or not isinstance(sw_end, (int, float)):
+                            continue
+                        # Respect speaker match when both declare speaker/actor_id.
+                        mb_actor = str(mb.get("actor_id") or "").strip()
+                        sw_actor = str(sw.get("actor_id") or sw.get("speaker_id") or "").strip()
+                        if mb_actor and sw_actor and mb_actor != sw_actor:
+                            continue
+                        if mb_start < sw_end and sw_start < mb_end:
+                            findings.append({
+                                "code": "SHOOTABILITY_MOUTH_OCCUPANCY_CONFLICT",
+                                "severity": "blocking",
+                                "shot_id": sid,
+                                "voice_ref": str(sw.get("voice_ref") or ""),
+                                "actor_id": mb_actor,
+                                "mouth_block_ms": [mb_start, mb_end],
+                                "speech_window_ms": [sw_start, sw_end],
+                                "reason": str(mb.get("reason") or ""),
+                                "detail": (
+                                    f"Shot {sid} spoken window {sw.get('voice_ref')} "
+                                    f"[{sw_start},{sw_end}] overlaps mouth_block [{mb_start},{mb_end}]"
+                                ),
+                            })
+    return findings
+
+
+def verify_director_projection_integrity(
+    compiled_script: dict,
+    compiled_ir: dict,
+    plan: dict | None = None,
+) -> list[dict]:
+    """Verify compiled script has not drifted from its authoritative director IR (R11 WP4)."""
+    issues: list[dict] = []
+    if not isinstance(compiled_script, dict) or not isinstance(compiled_ir, dict):
+        return issues
+    if plan is not None and isinstance(plan, dict):
+        expected_plan_sha = plan_digest(plan)
+        ir_plan_sha = str(compiled_ir.get("plan_sha256") or "")
+        if ir_plan_sha and ir_plan_sha != expected_plan_sha:
+            issues.append({
+                "code": "DIRECTOR_PROJECTION_DRIFT",
+                "path": "ir.plan_sha256",
+                "detail": f"IR plan_sha256 ({ir_plan_sha[:12]}) disagrees with plan ({expected_plan_sha[:12]})",
+            })
+    ir_shots = compiled_ir.get("shots") if isinstance(compiled_ir.get("shots"), list) else []
+    sc_shots = compiled_script.get("shots") if isinstance(compiled_script.get("shots"), list) else []
+    if len(ir_shots) != len(sc_shots):
+        issues.append({
+            "code": "DIRECTOR_PROJECTION_DRIFT",
+            "path": "shots",
+            "detail": f"Compiled shot count ({len(sc_shots)}) disagrees with IR shot count ({len(ir_shots)})",
+        })
+        return issues
+    for idx, (ish, ssh) in enumerate(zip(ir_shots, sc_shots), 1):
+        if not isinstance(ish, dict) or not isinstance(ssh, dict):
+            continue
+        ir_dur_ms = ish.get("duration_ms")
+        sc_dur = ssh.get("duration_sec")
+        if isinstance(ir_dur_ms, (int, float)) and isinstance(sc_dur, (int, float)):
+            if abs((float(ir_dur_ms) / 1000.0) - float(sc_dur)) > 0.01:
+                issues.append({
+                    "code": "DIRECTOR_PROJECTION_DRIFT",
+                    "shot_id": idx,
+                    "path": f"shots[{idx - 1}].duration_sec",
+                    "detail": (
+                        f"Shot {idx} compiled duration_sec ({sc_dur}) drifted from "
+                        f"IR duration_ms ({ir_dur_ms})"
+                    ),
+                })
+        # Check speech voice_ref coverage against compiled script speech windows if present.
+        ir_refs = [
+            str(w.get("voice_ref") or "")
+            for w in (ish.get("speech") or [])
+            if isinstance(w, dict) and w.get("voice_ref")
+        ]
+        sc_speech = ssh.get("speech")
+        if ir_refs and isinstance(sc_speech, dict) and isinstance(sc_speech.get("windows"), list):
+            sc_refs = [
+                str(w.get("voice_ref") or "")
+                for w in sc_speech["windows"]
+                if isinstance(w, dict) and w.get("voice_ref")
+            ]
+            if ir_refs != sc_refs:
+                issues.append({
+                    "code": "DIRECTOR_PROJECTION_DRIFT",
+                    "shot_id": idx,
+                    "path": f"shots[{idx - 1}].speech.windows",
+                    "detail": f"Shot {idx} compiled speech refs {sc_refs} drifted from IR {ir_refs}",
+                })
+    return issues
+
+
+def verify_audience_information(
+    compiled_script: dict,
+    plan: dict,
+    novel_text: str = "",
+) -> list[dict]:
+    """Deterministic zero-regex audience information check via real voice_units (R11 WP5).
+
+    Detects:
+    - ``AUDIENCE_VOICE_UNBOUND``: declared voice carrier ID missing from broadcast ``voice_units``.
+    - ``AUDIENCE_VOICE_FACT_OMISSION``: a voice-carried fact's spoken/secondary claim clause
+      contains novel-grounded terms missing from both declared ``evidence`` and actual broadcast text.
+    """
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import carrier_terms
+    from step01_script_gen.plan_feasibility_parts.voice_carrier import voice_units
+
+    findings: list[dict] = []
+    if not isinstance(compiled_script, dict) or not isinstance(plan, dict):
+        return findings
+    shots = compiled_script.get("shots") if isinstance(compiled_script.get("shots"), list) else []
+    units = voice_units(plan, shots)
+    by_id = {str(u.get("id") or ""): str(u.get("text") or "") for u in units if isinstance(u, dict)}
+    shots_by_id = {
+        str(u.get("id") or ""): [s for s in (u.get("shot_indexes") or []) if str(s).strip()]
+        for u in units if isinstance(u, dict)
+    }
+    novel_terms = carrier_terms(novel_text) if novel_text else set()
+
+    for fi, rf in enumerate(plan.get("required_facts") or [], 1):
+        raw = str(rf or "")
+        if "承载：" not in raw:
+            continue
+        parts = raw.split("｜")
+        claim = parts[0].strip()
+        carrier_raw = next((p.split("：", 1)[1] for p in parts if p.startswith("承载：")), "")
+        ev = next((p.split("：", 1)[1].strip("“”\"") for p in parts if p.startswith("原文证据：")), "")
+        voice_refs: list[str] = []
+        has_visual = "画面" in carrier_raw
+        for token in carrier_raw.replace("、", "/").replace(" ", "").split("/"):
+            if token.startswith("台词") and token[2:].isdigit():
+                voice_refs.append(f"D{token[2:]}")
+            elif token.startswith("旁白") and token[2:].isdigit():
+                voice_refs.append(f"N{token[2:]}")
+        if not voice_refs:
+            continue
+        missing_refs = [r for r in voice_refs if not by_id.get(r, "").strip() or not shots_by_id.get(r)]
+        if missing_refs:
+            findings.append({
+                "code": "AUDIENCE_VOICE_UNBOUND",
+                "severity": "blocking",
+                "fact_id": f"F{fi}",
+                "missing_voice_refs": missing_refs,
+                "detail": f"F{fi} declared voice carrier(s) {missing_refs} are missing from broadcast voice_units",
+            })
+            continue
+        if has_visual:
+            # Visual + voice joint carrier: do not reject solely from voice text.
+            continue
+        actual_voice = "\n".join(by_id.get(r, "") for r in voice_refs)
+        claim_clause = ""
+        if "：" in claim:
+            claim_clause = claim.split("：", 1)[1].strip()
+        elif "，并" in claim:
+            claim_clause = claim.split("，并", 1)[1].strip()
+        if not claim_clause:
+            continue
+        clause_terms = carrier_terms(claim_clause)
+        if novel_terms:
+            clause_terms = clause_terms & novel_terms
+        if not clause_terms:
+            continue
+        ev_terms = carrier_terms(ev)
+        actual_terms = carrier_terms(actual_voice)
+        missing_terms = sorted((clause_terms - ev_terms) - actual_terms)
+        if len(missing_terms) >= 3:
+            findings.append({
+                "code": "AUDIENCE_VOICE_FACT_OMISSION",
+                "severity": "blocking",
+                "fact_id": f"F{fi}",
+                "voice_refs": voice_refs,
+                "missing_terms": missing_terms[:8],
+                "detail": (
+                    f"F{fi} voice carrier(s) {voice_refs} omit novel-grounded claim clause terms: "
+                    f"{missing_terms[:8]}"
+                ),
+            })
+    return findings
+
+
+def build_candidate_package(
+    *,
+    novel_text: str,
+    plan: dict,
+    script: dict,
+    director_ir: dict | None = None,
+    chapter_context: dict | None = None,
+    quality_status: str = "unknown",
+    audit_status: str = "unknown",
+    blocking_count: int = 0,
+    shootability_blocking_count: int = 0,
+    audience_omission_count: int = 0,
+    lifecycle_issue_count: int = 0,
+    projection_drift_count: int = 0,
+    source_tag: str = "candidate",
+) -> dict:
+    """Bind all artifacts of one Step01 candidate into a coherent selection unit (R11 WP7)."""
+    novel_sha = _novel_sha256(novel_text)
+    plan_sha = plan_digest(plan) if isinstance(plan, dict) and plan else ""
+    ctx_sha = plan_digest(chapter_context) if isinstance(chapter_context, dict) and chapter_context else ""
+    ir_sha = plan_digest(director_ir) if isinstance(director_ir, dict) and director_ir else ""
+    script_rev = str((script or {}).get("script_revision") or "") if isinstance(script, dict) else ""
+    script_ir_sha = str((script or {}).get("step01_v2_source_sha256") or "") if isinstance(script, dict) else ""
+    script_plan_sha = str((script or {}).get("plan_sha256") or "") if isinstance(script, dict) else ""
+    return {
+        "schema": CANDIDATE_PACKAGE_SCHEMA,
+        "source_tag": str(source_tag or "candidate"),
+        "novel_sha256": novel_sha,
+        "plan_sha256": plan_sha,
+        "chapter_context_sha256": ctx_sha,
+        "ir_sha256": ir_sha,
+        "script_revision": script_rev,
+        "script_ir_sha256": script_ir_sha,
+        "script_plan_sha256": script_plan_sha,
+        "quality_status": str(quality_status or "unknown"),
+        "audit_status": str(audit_status or "unknown"),
+        "metrics": {
+            "blocking_count": int(blocking_count),
+            "shootability_blocking_count": int(shootability_blocking_count),
+            "audience_omission_count": int(audience_omission_count),
+            "lifecycle_issue_count": int(lifecycle_issue_count),
+            "projection_drift_count": int(projection_drift_count),
+        },
+        "script": deepcopy(script) if isinstance(script, dict) else {},
+        "director_ir": deepcopy(director_ir) if isinstance(director_ir, dict) else None,
+        "plan": deepcopy(plan) if isinstance(plan, dict) else {},
+    }
+
+
+def verify_candidate_package_coherence(pkg: dict) -> list[dict]:
+    """Reject mixed-candidate artifacts (e.g. old script paired with new IR or mismatched plan)."""
+    issues: list[dict] = []
+    if not isinstance(pkg, dict) or pkg.get("schema") != CANDIDATE_PACKAGE_SCHEMA:
+        return [{"code": "CANDIDATE_PACKAGE_INVALID", "detail": "Invalid candidate package schema"}]
+    script = pkg.get("script") if isinstance(pkg.get("script"), dict) else {}
+    ir = pkg.get("director_ir") if isinstance(pkg.get("director_ir"), dict) else None
+    plan_sha = str(pkg.get("plan_sha256") or "")
+    ir_sha = str(pkg.get("ir_sha256") or "")
+    if ir is not None and ir_sha:
+        actual_ir_sha = plan_digest(ir)
+        if actual_ir_sha != ir_sha:
+            issues.append({
+                "code": "CANDIDATE_IR_DIGEST_MISMATCH",
+                "detail": f"IR digest changed ({actual_ir_sha[:12]} != {ir_sha[:12]})",
+            })
+        bound_script_ir = str(pkg.get("script_ir_sha256") or script.get("step01_v2_source_sha256") or "")
+        if bound_script_ir and bound_script_ir != ir_sha:
+            issues.append({
+                "code": "CANDIDATE_CROSS_MIXED_IR",
+                "detail": (
+                    f"Script binds IR {bound_script_ir[:12]} != package IR {ir_sha[:12]} "
+                    "(cross-candidate mix forbidden)"
+                ),
+            })
+    bound_script_plan = str(pkg.get("script_plan_sha256") or script.get("plan_sha256") or "")
+    if plan_sha and bound_script_plan and bound_script_plan != plan_sha:
+        issues.append({
+            "code": "CANDIDATE_CROSS_MIXED_PLAN",
+            "detail": f"Script binds plan {bound_script_plan[:12]} != package plan {plan_sha[:12]}",
+        })
+    return issues
+
+
+def select_best_candidate(baseline_pkg: dict, candidate_pkg: dict) -> dict:
+    """Lexicographic BEST-GUARD candidate selector (R11 WP7).
+
+    Priority order:
+    1. Package coherence & projection integrity
+    2. Fact/voice & lifecycle completeness (audience omissions + lifecycle issues)
+    3. Zero shootability blocking issues
+    4. Total audit/quality blocking count
+    5. Tie-breaker: keep verified ``baseline_pkg``
+    """
+    def _rank(pkg: dict) -> tuple:
+        coherence_bad = len(verify_candidate_package_coherence(pkg))
+        m = pkg.get("metrics") if isinstance(pkg.get("metrics"), dict) else {}
+        return (
+            coherence_bad,
+            int(m.get("projection_drift_count") or 0),
+            int(m.get("audience_omission_count") or 0) + int(m.get("lifecycle_issue_count") or 0),
+            int(m.get("shootability_blocking_count") or 0),
+            int(m.get("blocking_count") or 0),
+        )
+
+    base_rank = _rank(baseline_pkg)
+    cand_rank = _rank(candidate_pkg)
+    if cand_rank < base_rank:
+        return {
+            "winner": "candidate",
+            "selected": candidate_pkg,
+            "baseline_rank": base_rank,
+            "candidate_rank": cand_rank,
+            "reason": "candidate_strictly_better",
+        }
+    return {
+        "winner": "baseline",
+        "selected": baseline_pkg,
+        "baseline_rank": base_rank,
+        "candidate_rank": cand_rank,
+        "reason": "baseline_retained_on_tie_or_regression",
+    }
+
+
 def check_compiled_preaudit_readiness(
     compiled_script: dict,
     compiled_ir: dict | None = None,
     *,
     max_duration_sec: float | None = None,
+    chapter_context: dict | None = None,
 ) -> list[dict]:
     """Deterministic post-compile, pre-audit readiness checks (R9.2-P1-2 & P1-3).
 
@@ -754,6 +1181,15 @@ def check_compiled_preaudit_readiness(
                 "timeline_id": fb_err.get("timeline_id"),
                 "detail": str(fb_err.get("message") or ""),
             })
+        # R11 WP4: Wire WP2 cross-chapter lifecycle consistency check into real pre-audit gate.
+        if isinstance(chapter_context, dict):
+            from .handoff import validate_context_lifecycle_consistency
+
+            for lc_err in validate_context_lifecycle_consistency(compiled_ir, chapter_context):
+                findings.append({
+                    **lc_err,
+                    "severity": "hard",
+                })
         # R9.5-G: Advisory long-tail actor lifecycle report (never auto-inserts exit).
         for row in build_actor_lifecycle_report(compiled_ir):
             findings.append({
@@ -767,6 +1203,12 @@ def check_compiled_preaudit_readiness(
                 ),
                 **row,
             })
+    # R11 WP3: Deterministic shootability & mouth-occupancy check.
+    for sh_finding in evaluate_shootability(compiled_script, compiled_ir):
+        findings.append({
+            **sh_finding,
+            "severity": "hard" if sh_finding.get("severity") == "blocking" else "advisory",
+        })
     return findings
 
 
@@ -2011,10 +2453,17 @@ def _run_v2_chapter_pipeline_inner(
                             prior_dir=prior_ctx["prior_dir"],
                             allow_time_jump=allow_time_jump,
                         )
-                preaudit_findings = check_compiled_preaudit_readiness(
-                    trial_candidate,
-                    compiled_ir,
-                )
+                if resolved_context is not None:
+                    preaudit_findings = check_compiled_preaudit_readiness(
+                        trial_candidate,
+                        compiled_ir,
+                        chapter_context=resolved_context,
+                    )
+                else:
+                    preaudit_findings = check_compiled_preaudit_readiness(
+                        trial_candidate,
+                        compiled_ir,
+                    )
                 if preaudit_findings:
                     _hard_pa = [f for f in preaudit_findings if f.get("severity") == "hard"]
                     print(
@@ -2127,10 +2576,17 @@ def _run_v2_chapter_pipeline_inner(
         raise last_error if last_error is not None else RuntimeError("Director IR authoring failed")
 
     if "preaudit_findings" not in locals():
-        preaudit_findings = check_compiled_preaudit_readiness(
-            candidate,
-            repair.source_for(candidate),
-        )
+        if resolved_context is not None:
+            preaudit_findings = check_compiled_preaudit_readiness(
+                candidate,
+                repair.source_for(candidate),
+                chapter_context=resolved_context,
+            )
+        else:
+            preaudit_findings = check_compiled_preaudit_readiness(
+                candidate,
+                repair.source_for(candidate),
+            )
 
     _txn_v2_state: dict = {"executed": False, "error": None, "final_ir": None, "ir_sha": "", "revision": ""}
 

@@ -1071,7 +1071,8 @@ def _sync_split_subshot_speech(parent: dict, subs: list, segments: list, *,
         return
 
     speaker = str(parent.get("speaker") or "").strip()
-    _fps = float(fps or 24.0)
+    from shared.media_contract import MERGE_FPS as _MERGE_FPS
+    _fps = float(fps or _MERGE_FPS)
     win_meta: list[tuple[dict, dict, float]] = []  # (sub, win, max_end)
 
     for sub, (a, b) in zip(subs, spans):

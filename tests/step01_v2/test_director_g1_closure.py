@@ -112,12 +112,14 @@ with (patch.object(socket.socket, "connect", offline),
             candidate, '值班员甲问：“封条还在吗？”技术员丙答：“在。”访客乙随后离开前厅。',
             plan=plan, bind_identity=True, prior_handoff_revision="", director_repair=repair)
     except ReachedPublish:
-        assert case == "exit"
+        # R10.10-P / R10.10-S2: three-proof closure legitimately closes untyped visual FACT_MISSING
+        # when the director repair emits a verified exit event + visual/motion updates and audit clears.
+        assert case in ("exit", "exit_untyped")
         staged = json.loads((directory / "_staged" / rt.OUTPUT_FILE.name).read_text(encoding="utf-8"))
         actor = staged["shots"][0]["frame_layouts"]["lf"][0]
         assert actor["presence"] == "absent" and actor["on_screen"] is False
     else:
-        assert case != "exit" and result["status"] == "BLOCK", result
+        assert case not in ("exit", "exit_untyped") and result["status"] == "BLOCK", result
         assert not stage_accepted and not rt.OUTPUT_FILE.exists()
         if case in ("crop", "crop_text"):
             # R9.1-WP6: cropping an actor off-screen while leaving visual_note referencing

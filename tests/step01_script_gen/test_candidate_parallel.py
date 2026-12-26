@@ -26,7 +26,7 @@ _PLAN = {"main_events": ["老陈说船不出港", "舱里还有两箱货", "天�
                         "｜载体：画面",
                         "节拍：天黑前必须走｜本镜信息目的：推进｜原文依据：“天黑前必须走”"
                         "｜载体：画面"],
-         "dialogue_lines": ["这船今日不出港"],
+         "dialogue_lines": ["老陈说：这船今日不出港"],
          "narration_lines": [], "hook_spoken": [], "hook_carrier": ""}
 
 #: 计划身份（`plan_id`）与逐镜 `plan_refs`：**承载契约下的新生成稿必须声明**

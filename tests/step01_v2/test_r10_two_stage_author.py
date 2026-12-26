@@ -146,8 +146,17 @@ def test_r10_merge_locks_skeleton_authoritative_fields_and_rejects_missing_shot(
     det["shots_detail"][0]["timeline"] = "hacked_lane"
     det["shots_detail"][0]["speech"] = []
 
+    # R11 WP3: smuggling tampered duration_ms/timeline/speech raises SKELETON_LOCK_VIOLATION.
+    with pytest.raises(SpatialIrError) as exc_lock:
+        skel_mod.merge_skeleton_and_details(
+            skel, det, identity=ir["identity"], plan_sha256=ir["plan_sha256"],
+        )
+    assert exc_lock.value.code == "SKELETON_LOCK_VIOLATION"
+
+    # Clean detail preserves locked skeleton fields verbatim.
+    clean_det = _details_from_ir(ir)
     merged = skel_mod.merge_skeleton_and_details(
-        skel, det, identity=ir["identity"], plan_sha256=ir["plan_sha256"],
+        skel, clean_det, identity=ir["identity"], plan_sha256=ir["plan_sha256"],
     )
     assert merged["shots"][0]["duration_ms"] == skel["shots"][0]["duration_ms"]
     assert merged["shots"][0].get("timeline") == skel["shots"][0].get("timeline")

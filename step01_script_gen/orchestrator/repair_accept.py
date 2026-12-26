@@ -1252,6 +1252,7 @@ def evaluate_per_shot_commit(
             and tid not in units
             and tid not in timing
             and tid not in invalid
+            and not any(owner == tid for owner in (prop_addition_owners or {}).values())
             and not fit_evidence
         ):
             b_sh, a_sh = b_shots[tid], a_shots[tid]

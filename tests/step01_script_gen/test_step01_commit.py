@@ -354,9 +354,11 @@ def test_deterministic_quality_blocking_enters_the_repair_loop(chapter, monkeypa
     rounds = {"n": 0}
 
     def fake_repair(script, novel_text, **kw):
+        import copy
         rounds["n"] += 1
-        script["shots"][0]["prompt"] = f"[中景] 修复轮{rounds['n']}"
-        return script
+        cand = copy.deepcopy(script)
+        cand["shots"][0]["prompt"] = f"[中景] 修复轮{rounds['n']}"
+        return cand
 
     monkeypatch.setattr(m, "_repair_shot_warnings", fake_repair)
     # 审计本身干净 → 阻塞完全来自确定性质量门
@@ -366,10 +368,10 @@ def test_deterministic_quality_blocking_enters_the_repair_loop(chapter, monkeypa
     _, summary = m._commit_step01_outputs(_script(), "")
 
     assert summary["status"] == "BLOCK"
-    # 真的尝试过修复（不是一路走到 staged 才发现）
-    assert rounds["n"] == m.STEP01_AUDIT_REPAIR_MAX_ROUNDS
+    # 防退化门禁：repair 桩未减少确定性 blocking（1 → 1）时第 1 轮即止损保留基线
+    assert rounds["n"] == 1
     assert "staged" not in summary["detail"]
-    assert "确定性质量门" in summary["detail"]
+    assert "确定性 blocking" in summary["detail"]
     manifest = json.loads((chapter / "step01_commit.json").read_text(encoding="utf-8"))
     assert manifest["blocking_count"] >= 1, "确定性阻塞必须计入 manifest"
     assert any(x.get("code") == "kf_time_window_alignment"
@@ -1637,6 +1639,8 @@ def test_phase4_audit_repair_max_rounds_tightened_to_2():
         ],
         cwd=str(Path(__file__).resolve().parents[2]),
         text=True,
+        encoding="utf-8",
+        errors="replace",
     ).strip()
     assert out.splitlines()[-1] == "3 3", out
 
