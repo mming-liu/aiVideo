@@ -56,7 +56,7 @@ events 是每帧必填数组。只有状态确实未变时才填 []；先对齐�
 beat_refs 用计划中的一基整数；visual 为 {prompt,scene,location,main_subject,time_of_day,camera_movement?,clip_transition?,context_bridge?}；time_of_day 只能 day/dusk/night，具体光感写入 prompt。
 speech 每项 {voice_ref,text_span:[起,止],start_ms,end_ms,speaker_visibility,mouth_visibility,sync_requirement}。
 voice_ref 原样复制冻结声音索引的 id，不是人物 ID。text_span 按 Unicode 字符计数左闭右开，完整覆盖原台词，不重复或漏读。
-发声不重叠，保留原文句末可合法拆分的边界。完整播放某条时，窗口至少覆盖声音索引中 estimated_full_duration_ms；不要把 12 秒的发声硬塞进 8 秒。本地从冻结声音文本派生字幕，不另输出台词。
+发声不重叠，保留原文句末可合法拆分的边界。完整播放某条时，窗口至少覆盖声音索引中 estimated_full_duration_ms；不要把 12 秒的发声硬塞进 8 秒。若声音索引中某条声音带有 must_split_across_shots: true 与 legal_split_spans，必须按该切分偏移把 text_span 顺序分配到相邻连续多镜中，严禁整条塞入单镜导致发声窗口溢出。本地从冻结声音文本派生字幕，不另输出台词。
 speaker_visibility 取 on_screen/off_screen/unknown；mouth_visibility 取 visible/obscured/out_of_frame/unknown；
 sync_requirement 取 performance/precise/none，旁白/心声用 none。占嘴动作窗口可用 mouth_blocks:[{actor_id,start_ms,end_ms,reason}]。
 保留原文明确的否定、条件、权限、可达接触与因果，不用无声口型或内部备注替代观众必须知道的事实。
@@ -907,12 +907,66 @@ def _validate_single_shot_patch(
     return deepcopy(candidate)
 
 
+def _legal_split_spans_for_voice(kind: str, text: str) -> list[list[int]] | None:
+    """Map single-source voice_entry_representability split segments to contiguous 0-based spans."""
+    from step01_script_gen.plan_feasibility_parts.voice_represent import voice_entry_representability
+
+    rep = voice_entry_representability(kind, text, cap=14.4)
+    split = rep.get("split") if isinstance(rep, dict) else None
+    if not (isinstance(split, list) and len(split) >= 2):
+        rep = voice_entry_representability(kind, text)
+        split = rep.get("split") if isinstance(rep, dict) else None
+    if not (isinstance(split, list) and len(split) >= 2):
+        return None
+    spans: list[list[int]] = []
+    cursor = 0
+    for seg in split:
+        if not isinstance(seg, str) or not seg:
+            return None
+        pos = text.find(seg, cursor)
+        if pos < 0:
+            return None
+        start = cursor if pos > cursor else pos
+        end = pos + len(seg)
+        if end <= start:
+            return None
+        spans.append([start, end])
+        cursor = end
+    if cursor < len(text) and spans:
+        spans[-1][1] = len(text)
+    if (
+        len(spans) < 2
+        or spans[0][0] != 0
+        or spans[-1][1] != len(text)
+        or any(s >= e for s, e in spans)
+        or any(spans[i][1] != spans[i + 1][0] for i in range(len(spans) - 1))
+        or "".join(text[s:e] for s, e in spans) != text
+    ):
+        return None
+    return spans
+
+
 def authoring_voice_index(plan):
     """Expose the same full-span time estimate used by the compiler's speech gate."""
     voices = _locked_voices({"plan_sha256": plan_digest(plan)}, plan)
-    return [{**voice, "speaker": voice["speaker_name"], "symbol_count": len(voice["text"]),
-             "estimated_full_duration_ms": ceil(float(_estimate_duration(voice["text"]) or 0) * 1000)}
-            for voice in voices.values()]
+    rows = []
+    for voice in voices.values():
+        text = voice["text"]
+        est_ms = ceil(float(_estimate_duration(text) or 0) * 1000)
+        row = {
+            **voice,
+            "speaker": voice["speaker_name"],
+            "symbol_count": len(text),
+            "estimated_full_duration_ms": est_ms,
+        }
+        if est_ms > 14400:
+            spans = _legal_split_spans_for_voice(str(voice.get("kind") or ""), text)
+            if spans:
+                row["must_split_across_shots"] = True
+                row["min_shots"] = len(spans)
+                row["legal_split_spans"] = spans
+        rows.append(row)
+    return rows
 
 
 def _voice_target(source, exc):

@@ -1010,3 +1010,49 @@ def test_flashback_error_clears_previous_ir_on_author_retry(monkeypatch, tmp_pat
     )
     assert res["status"] == "COMMITTED"
     assert seen_prev == [False, False]
+
+
+def test_authoring_voice_index_exposes_legal_split_spans_for_long_narration():
+    from step01_script_gen.plan_feasibility import _estimate_duration
+    from step01_v2.authoring import authoring_voice_index
+
+    long_narration = (
+        "可是谁知从第二年起，这人便有如神助一般，不管是经商种地养马开矿，"
+        "简直是无往而不利，家中迅速置办起了店铺、作坊、田地、马场……，"
+        "财富像滚雪团一般暴增，如今已跻身城中十大豪门之列了。"
+    )
+    _, plan = _director2()
+    short_dialogue = plan["dialogue_lines"][0]
+    plan["narration_lines"] = [{"text": long_narration, "source": long_narration, "fact_refs": [1]}]
+    plan["voice_units"].append(
+        {"unit_uid": "n_long", "source_kind": "narration", "speaker": "旁白", "echo_text": long_narration}
+    )
+    plan["speech"]["voices"]["N1"] = {"voice_delivery": "narration", "unit_uid": "n_long"}
+
+    rows = authoring_voice_index(plan)
+    by_text = {row["text"]: row for row in rows}
+    assert long_narration in by_text and short_dialogue in by_text
+
+    n_row = by_text[long_narration]
+    assert n_row["must_split_across_shots"] is True
+    assert n_row["min_shots"] >= 2
+    spans = n_row["legal_split_spans"]
+    assert len(spans) == n_row["min_shots"]
+    assert spans[0][0] == 0 and spans[-1][1] == len(long_narration)
+    for i in range(len(spans) - 1):
+        assert spans[i][1] == spans[i + 1][0]
+    assert "".join(long_narration[s:e] for s, e in spans) == long_narration
+    for s, e in spans:
+        assert float(_estimate_duration(long_narration[s:e]) or 0.0) <= 14.4 + 0.01
+
+    d_row = by_text[short_dialogue]
+    assert "must_split_across_shots" not in d_row
+    assert "min_shots" not in d_row
+    assert "legal_split_spans" not in d_row
+
+
+def test_author_prompt_mentions_must_split_across_shots_and_legal_split_spans():
+    from step01_v2.authoring import AUTHOR_PROMPT
+
+    assert "must_split_across_shots" in AUTHOR_PROMPT
+    assert "legal_split_spans" in AUTHOR_PROMPT
