@@ -152,9 +152,12 @@ def test_p4_problem_identity_distinguishes_same_code_different_fact_or_line():
 @pytest.mark.parametrize(
     ("trace_name", "expected_codes"),
     [
+        # b7 keeps real missing carrier truncation; w1/w2 now detect replan_required
+        # and route R4 to regenerate_outline instead of doomed carrier_repair, so
+        # the archived historical R4 carrier-patch JSON is rejected as missing events.
         ("b7", {"carrier_fact_voice_truncated"}),
-        ("w1", {"carrier_repair_scope_violation"}),
-        ("w2", {"carrier_repair_scope_violation"}),
+        ("w1", {"lightweight_events_missing"}),
+        ("w2", {"lightweight_events_missing"}),
     ],
 )
 def test_p0_hardening_exact_last_round_codes(monkeypatch, trace_name: str, expected_codes: set[str]):
@@ -181,3 +184,166 @@ def test_p0_hardening_exact_last_round_codes(monkeypatch, trace_name: str, expec
     assert not res["executable"]
     last_codes = {str(p.get("code") or "") for p in (rounds[-1].get("problems_out") or [])}
     assert expected_codes <= last_codes, f"{trace_name}: expected {expected_codes} <= {last_codes}"
+
+
+def test_p2_p3_production_route_skips_carrier_repair_when_replan_required(monkeypatch):
+    """Production entry: budget-infeasible compound fact triggers replan_required -> regenerate_outline."""
+    from step01_script_gen import outline
+    from step01_script_gen.validation_parts import duration_standard
+
+    monkeypatch.setattr(duration_standard, "_REDGUO_DURATION_MAX", 170)
+    monkeypatch.setattr(lp, "MAX_ATTEMPTS", 1)
+    # Build a synthetic novel with 15 short narration lines pushing total > 170s
+    # plus a compound dialogue fact whose second quote is absent from all beats.
+    lines = [f"第{i}句：" + "甲" * 60 + "。" for i in range(15)]
+    q1 = "你昨夜去了何处？"
+    q2 = "我一直留在账房核对银册！"
+    novel = "\n".join(lines + [f"“{q1}”“{q2}”"])
+    ans = {
+        "characters": ["甲", "乙"],
+        "emotional_arc": "紧张",
+        "climax": "甲乙交锋",
+        "end_hook": "乙沉默",
+        "omittable": [],
+        "events": [
+            {
+                "summary": "甲乙对质",
+                "beats": [
+                    {
+                        "text": "甲问乙。",
+                        "purpose": "提问",
+                        "source": f"“{q1}”",
+                        "voice_kind": "dialogue",
+                        "voice_text": q1,
+                        "speaker": "甲",
+                        "voice_delivery": "spoken",
+                    },
+                    *[
+                        {
+                            "text": f"陈述{i}",
+                            "purpose": "背景",
+                            "source": ln,
+                            "voice_kind": "narration",
+                            "voice_text": ln,
+                            "speaker": "",
+                            "voice_delivery": "narration",
+                        }
+                        for i, ln in enumerate(lines)
+                    ],
+                ],
+            }
+        ],
+        "facts": [
+            {
+                "claim": "甲问乙去向，乙答一直在账房核对银册。",
+                "evidence": f"“{q1}”“{q2}”",
+                "event": 1,
+                "beat": 1,
+                "carrier": "voice",
+            },
+            {
+                "claim": "背景陈述0。",
+                "evidence": lines[0],
+                "event": 1,
+                "beat": 2,
+                "carrier": "voice",
+            },
+            {
+                "claim": "背景陈述1。",
+                "evidence": lines[1],
+                "event": 1,
+                "beat": 3,
+                "carrier": "voice",
+            },
+        ],
+        "fatal_victims": [],
+    }
+    rounds: list[dict] = []
+    monkeypatch.setattr(outline, "round_archive_writer", lambda: rounds.append)
+    res = lp.generate_lightweight_outline_result(
+        novel, service=SimpleNamespace(generate=lambda _r: SimpleNamespace(success=True, text=json.dumps(ans, ensure_ascii=False))),
+    )
+    assert not res["executable"]
+    assert rounds[0]["next_action"] != "carrier_repair"
+
+
+def test_p4_carrier_repair_preserves_nontarget_fact_in_production_entry(monkeypatch):
+    """Production entry: carrier_repair targeting F1 cannot clobber non-target F3 (q3)."""
+    from step01_script_gen import outline
+    from step01_script_gen.validation_parts import duration_standard
+
+    monkeypatch.setattr(duration_standard, "_REDGUO_DURATION_MAX", 170)
+    monkeypatch.setattr(lp, "MAX_ATTEMPTS", 2)
+    q1 = "你昨夜去了何处？"
+    q2 = "我一直留在账房核对银册。"
+    q3 = "账房门窗当时都紧闭着。"
+    novel = f"“{q1}”“{q2}”\n“{q3}”\n乙低头不语。"
+    ans = _base_answer()
+    ans["events"][0]["beats"][1]["voice_text"] = q3
+    ans["events"][0]["beats"][1]["source"] = f"“{q3}”"
+    ans["facts"] = [
+        {
+            "claim": "甲问乙去向，乙答一直在账房核对银册。",
+            "evidence": f"“{q1}”“{q2}”",
+            "event": 1,
+            "beat": 1,
+            "carrier": "voice",
+        },
+        {"claim": "乙在场。", "evidence": "乙低头不语。", "event": 1, "beat": 1, "carrier": "visual"},
+        {"claim": "账房门窗紧闭。", "evidence": f"“{q3}”", "event": 1, "beat": 2, "carrier": "voice"},
+    ]
+    # carrier_repair tries to write q2 onto beat 2 (which carries non-target F3=q3)
+    carrier_patch = {
+        "fact_edits": [
+            {
+                "fact_index": 1,
+                "carrier": "voice",
+                "event": 1,
+                "beat": 1,
+                "carriers": [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}],
+            }
+        ],
+        "beat_voice_edits": [
+            {
+                "event": 1,
+                "beat": 2,
+                "voice_kind": "dialogue",
+                "speaker": "乙",
+                "voice_text": q2,
+            },
+        ],
+    }
+    responses = [json.dumps(ans, ensure_ascii=False), json.dumps(carrier_patch, ensure_ascii=False)]
+    calls: list[int] = []
+    rounds: list[dict] = []
+    monkeypatch.setattr(outline, "round_archive_writer", lambda: rounds.append)
+
+    def _gen(_r):
+        idx = len(calls)
+        calls.append(idx)
+        return SimpleNamespace(success=True, text=responses[idx])
+
+    res = lp.generate_lightweight_outline_result(novel, service=SimpleNamespace(generate=_gen))
+    assert rounds[0]["next_action"] == "carrier_repair"
+    assert res["executable"] is True
+    assert {q1, q2, q3} <= set(res["plan"].get("dialogue_lines") or [])
+
+
+def test_p2_p3_counterfactual_legal_control_passes_production_entry(monkeypatch):
+    """Counterfactual positive control: legal compound dialogue passes with executable=True."""
+    from step01_script_gen.validation_parts import duration_standard
+
+    monkeypatch.setattr(duration_standard, "_REDGUO_DURATION_MAX", 170)
+    q1 = "你昨夜去了何处？"
+    q2 = "我一直留在账房核对银册。"
+    novel = f"“{q1}”“{q2}”\n账房灯火通明。"
+    ans = _base_answer()
+    ans["facts"][0]["carriers"] = [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}]
+    ans["facts"].extend([
+        {"claim": "账房灯火通明。", "evidence": "账房灯火通明。", "event": 1, "beat": 2, "carrier": "visual"},
+        {"claim": "甲询问乙。", "evidence": f"“{q1}”", "event": 1, "beat": 1, "carrier": "voice"},
+    ])
+    res = lp.generate_lightweight_outline_result(
+        novel, service=SimpleNamespace(generate=lambda _r: SimpleNamespace(success=True, text=json.dumps(ans, ensure_ascii=False))),
+    )
+    assert res["executable"] is True, f"counterfactual should pass: {res.get('problems')}"

@@ -1998,6 +1998,8 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     carrier_scope = None
     _carrier_repair_used = False
     _base_codes: set = set()
+    _base_ids: set = set()
+    _base_budget_ok: bool = False
     _base_uncovered = set()
     res["revision"]["scope"] = "none"   # replace / trim：基于当前基线的 edits 定点修正
     res["revision"]["voice_progress"] = []
@@ -2038,13 +2040,14 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     def _reset_regenerate_state(voice_ctx=None, *, previous_outline=None, schema_issues=None):
         """下一次整稿请求前统一重置整稿链状态（不触碰基线计划、首答记账与单周期载体修订计数）."""
         nonlocal _regen_feedback, original, scope, carrier_scope
-        nonlocal _base_codes, _first_ids, _voice_done, _declared
+        nonlocal _base_codes, _base_ids, _base_budget_ok, _first_ids, _voice_done, _declared
         _regen_feedback = _build_regen_feedback(
             _last_problems, voice_ctx=voice_ctx, previous_outline=previous_outline,
             schema_issues=schema_issues,
             generation_context=_generation_context if previous_outline is None else None,
         )
         original, scope, carrier_scope, _base_codes, _first_ids = None, None, None, set(), None
+        _base_ids, _base_budget_ok = set(), False
         _voice_done = _declared = False
 
     _deadline_hit = False
@@ -2346,6 +2349,10 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                                     _split_cand, _sp_plan, _sp_probs, _sp_struct, _sp_rem,
                                 )
         _codes = {str(x.get("code") or "") for x in _last_problems} - vr.VOICE_CODES
+        _ids = {
+            _problem_identity(x) for x in _last_problems
+            if str(x.get("code") or "") not in vr.VOICE_CODES
+        }
         _uncovered = {
             p.get("path") for p in _last_problems if p.get("code") == "lightweight_fact_voice_uncovered"
         }
@@ -2359,12 +2366,38 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             ]
             _data = original
             _plan = None
-        elif _action_kind == ACTION_VOICE_REPAIR and _plan is not None and not _codes <= _base_codes:
-            # 合法事务但引入了声音修订解决不了的新问题：不推进基线
-            _last_problems = [_rec("lightweight_voice_edit_regressed", "edits",
-                                   "修订后出现新问题：%s" % "、".join(sorted(_codes - _base_codes)))]
+        elif _action_kind == ACTION_VOICE_REPAIR and _plan is not None and not _ids <= _base_ids:
+            # R10.10-W3 P4: compare concrete problem identities, not code sets alone.
+            _added_ids = sorted(_ids - _base_ids)
+            _last_problems = [_rec(
+                "lightweight_voice_edit_regressed", "edits",
+                "修订后出现新问题：%s" % "、".join(f"{c}@{p}" for c, p, _fi, _k in _added_ids[:4]),
+            )]
             _plan = None
             _data = original
+        elif (
+            _action_kind == ACTION_CARRIER_REPAIR
+            and isinstance(_data, dict)
+            and isinstance(_data.get("events"), list)
+            and _data != original
+        ):
+            _cr_budget = pcr.evaluate_voice_budget_joint(_data, novel_text, budget_max=budget_max)
+            if _base_budget_ok and _cr_budget["over_chapter"] and _voice_done:
+                _last_problems = [_rec(
+                    "carrier_repair_budget_regressed", "events",
+                    "载体修订引入预算超限（%s），已回滚保留原基线" % _cr_budget["reason"],
+                )]
+                _plan = None
+                _data = original
+            elif _plan is not None and not _ids <= _base_ids:
+                _added_cr_ids = sorted(_ids - _base_ids)
+                _last_problems = [_rec(
+                    "carrier_repair_regressed", "facts",
+                    "载体修订引入新问题：%s，已回滚保留原基线"
+                    % "、".join(f"{c}@{p}" for c, p, _fi, _k in _added_cr_ids[:4]),
+                )]
+                _plan = None
+                _data = original
         if _action_kind not in (ACTION_VOICE_REPAIR, ACTION_CARRIER_REPAIR) and isinstance(_data, dict):
             # 每份全新整稿各自拥有一次 carrier_repair 机会。
             _carrier_repair_used = False
@@ -2373,6 +2406,26 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         _carrier_diag = (pcr.classify_carrier_problems(_data, _last_problems)
                          if isinstance(_data, dict) and _last_problems else None)
         _carrier_voice_ctx = remaining
+        _joint_budget = (
+            pcr.evaluate_voice_budget_joint(_data, novel_text, budget_max=budget_max)
+            if isinstance(_data, dict) and isinstance(_carrier_diag, dict) and _carrier_diag.get("eligible")
+            else None
+        )
+        if isinstance(_carrier_diag, dict) and _carrier_diag.get("eligible") and _joint_budget is not None:
+            _has_replan_required = False
+            for _tgt in (_carrier_diag.get("targets") or []):
+                if not isinstance(_tgt, dict):
+                    continue
+                _cf = pcr.classify_compound_fact_status(
+                    _data, int(_tgt.get("fact_index") or 0),
+                    budget_feasible=not bool(_joint_budget.get("over_chapter")),
+                )
+                _tgt["compound_priority"] = _cf.get("priority")
+                if _cf.get("priority") == "replan_required":
+                    _has_replan_required = True
+            if _has_replan_required:
+                _carrier_diag["eligible"] = False
+                _carrier_diag["replan_required"] = True
         if (_carrier_voice_ctx is None and isinstance(_data, dict)
                 and isinstance(_carrier_diag, dict) and _carrier_diag.get("eligible")):
             _carrier_voice_ctx = vr.prepare(_data, novel_text, None, budget_max=budget_max)
@@ -2392,11 +2445,12 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                      _over_limits(_carrier_voice_ctx, budget_max=budget_max))
             )
         if _action == ACTION_CARRIER_REPAIR:
-            original, carrier_scope, _base_codes = _data, _carrier_diag, _codes
+            original, carrier_scope, _base_codes, _base_ids = _data, _carrier_diag, _codes, _ids
+            _base_budget_ok = bool(_joint_budget.get("feasible")) if isinstance(_joint_budget, dict) else False
             scope = None
             res["revision"]["scope"] = "carrier_" + str(_carrier_diag.get("kind") or "repair")
         elif _action == ACTION_VOICE_REPAIR and scope is None:
-            original, scope, _base_codes = _data, (remaining or _carrier_voice_ctx), _codes
+            original, scope, _base_codes, _base_ids = _data, (remaining or _carrier_voice_ctx), _codes, _ids
             _base_uncovered = _uncovered
             _first_ids = scope["ids"] if isinstance(scope, dict) else []
             res["revision"]["scope"] = scope["scope"] if isinstance(scope, dict) else ""
@@ -2406,7 +2460,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             res["revision"]["voice_progress"].append(
                 {"round": _n, "from_sec": scope["seconds"],
                  "to_sec": remaining["seconds"] if remaining else vr.total(vr.voices(_data))})
-            original, _base_codes, scope = _data, _codes, remaining
+            original, _base_codes, _base_ids, scope = _data, _codes, _ids, remaining
             if remaining:
                 res["revision"]["scope"] = remaining["scope"]
             else:

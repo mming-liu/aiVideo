@@ -1036,7 +1036,12 @@ def classify_compound_fact_status(
     evidence = str(fact.get("evidence") or "").strip()
     quotes = [sp for sp in parse_evidence_quotes(evidence, min_norm_len=2) if sp["closed"]]
     if not quotes:
-        return {"fact_index": fact_index, "priority": "replan_required", "missing_quotes": [], "candidate_beats": []}
+        return {
+            "fact_index": fact_index,
+            "priority": "add_carrier_in_scope" if budget_feasible else "replan_required",
+            "missing_quotes": [],
+            "candidate_beats": [],
+        }
 
     bound_refs: list[tuple[int, int]] = []
     fe, fb = fact.get("event"), fact.get("beat")
@@ -1120,7 +1125,17 @@ def evaluate_voice_budget_joint(
     eff_cap = float(cap) if cap is not None else float(vr.single_shot_sec())
     eff_budget = float(budget_max) if budget_max is not None else float(vr.ceiling_sec())
     over_single: list[dict] = []
-    events = answer.get("events") if isinstance(answer, dict) and isinstance(answer.get("events"), list) else []
+    events = answer.get("events") if isinstance(answer, dict) and isinstance(answer.get("events"), list) else None
+    if events is None:
+        return {
+            "feasible": False,
+            "total_sec": 0.0,
+            "budget_max": eff_budget,
+            "single_cap": eff_cap,
+            "over_single": [],
+            "over_chapter": False,
+            "reason": "missing_events",
+        }
     for ev_i, ev_obj in enumerate(events, 1):
         beats = (ev_obj or {}).get("beats") if isinstance(ev_obj, dict) else []
         for bt_i, bt in enumerate(beats or [], 1):
