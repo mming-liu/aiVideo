@@ -265,14 +265,34 @@ def _fatal_clauses(texts: list[str]) -> list[str]:
     return clauses
 
 
-def _clauses_kill_victim(clauses: list[str], victim: str, names: set[str]) -> bool:
+def _clauses_kill_victim(clauses: list[str], victim: str, names: set[str], *, depicted=()) -> bool:
     from step01_script_gen import chapter_handoff as ch
 
     for clause in clauses:
         for start, end, _marker, cls in ch._death_hits(clause):
+            # Legacy plans have no authored death beat. Embedded result phrases
+            # in speech or summaries cannot date a death. Require a standalone
+            # subject/result or a locally depicted, source-backed outcome.
+            if clause not in depicted:
+                if cls in ("result", "passive") and (not clause.startswith(victim) or end != len(clause)):
+                    continue
+                if cls == "action" and not (
+                        any(clause.startswith(name) for name in names)
+                        and (clause.endswith(victim) or victim in clause[start:end])):
+                    continue
             if ch._attribute(clause, start, end, cls, names) == victim:
                 return True
     return False
+
+
+def _depicted_clauses(episode):
+    return set(_fatal_clauses([
+        beat["text"] for beat in episode.get("beats") or []
+        if isinstance(beat, dict) and beat.get("text")
+        and beat["text"] == (beat.get("evidence") or beat.get("source"))
+        and not beat.get("flashback") and beat.get("timeline") != "flashback"
+        and not episode.get("split_voice_units")
+    ]))
 
 
 def _project_episode_fatal_victims(
@@ -312,15 +332,14 @@ def _project_episode_fatal_victims(
             if victim not in death_episode and victim in explicit:
                 death_episode[victim] = idx
 
-    clauses_by_episode: dict[int, list[str]] = {}
     for idx, episode in indexed:
         pending = [v for v in victims if v not in death_episode]
         if not pending:
             continue
-        clauses = clauses_by_episode.setdefault(
-            idx, _fatal_clauses(_episode_fatal_texts(base_view, episode)))
+        clauses = _fatal_clauses(_episode_fatal_texts(base_view, episode))
+        depicted = _depicted_clauses(episode)
         for victim in pending:
-            if _clauses_kill_victim(clauses, victim, names):
+            if _clauses_kill_victim(clauses, victim, names, depicted=depicted):
                 death_episode[victim] = idx
 
     last_idx = indexed[-1][0]
@@ -335,10 +354,11 @@ def _episode_mentioned_fatal_victims(
         return []
     names = _fatal_attribution_names(base_plan, base_view, victims)
     clauses = _fatal_clauses(_episode_fatal_texts(base_view, episode))
+    depicted = _depicted_clauses(episode)
     explicit = set(_explicit_episode_fatal_victims(episode))
     return [
         victim for victim in victims
-        if victim in explicit or _clauses_kill_victim(clauses, victim, names)
+        if victim in explicit or _clauses_kill_victim(clauses, victim, names, depicted=depicted)
     ]
 
 
@@ -476,6 +496,8 @@ def _split_long_beat(
     out: list[dict] = []
     for idx, part_txt in enumerate(parts, 1):
         new_beat = copy.deepcopy(beat)
+        if idx != len(parts):
+            new_beat.pop("fatal_victims", None)
         new_uid = f"{beat.get('uid', 'b')}_s{idx}"
         new_vuid = f"{uid}_s{idx}"
         new_beat["uid"] = new_uid
@@ -744,6 +766,16 @@ def plan_episodes(
 
     events = [str(e) for e in (view.get("frozen_events") or []) if str(e).strip()]
     beats = list(view.get("beats") or [])
+    if "fatal_beat_refs" in outline_plan:
+        refs = outline_plan["fatal_beat_refs"]
+        by_uid = {b["uid"]: b for b in beats}
+        if not isinstance(refs, dict) or set(refs) != set(_plan_fatal_victims(outline_plan, view)):
+            raise ValueError("死亡节拍绑定与章级名单不一致")
+        for victim, uid in refs.items():
+            beat = by_uid.get(uid) if isinstance(uid, str) else None
+            if not beat or beat.get("flashback") or beat.get("timeline") == "flashback":
+                raise ValueError(f"死亡节拍缺失或不在当前时间线：{uid}")
+            beat.setdefault("fatal_victims", []).append(victim)
     if not events or not beats:
         raise ValueError("outline_plan 缺少 events 或 beats，无法按事件边界分集")
 
@@ -1026,7 +1058,9 @@ def build_episode_subplan(
         ep_binds.append({"fact_uid": "f99", "carriers": [copy.deepcopy(anchor_ref)]})
 
     base_basis = copy.deepcopy(base_view.get("plan_basis") or {})
+    base_basis.pop("fatal_beat_refs", None)
     if episode_count is not None and int(episode_count) > 1:
+        base_basis.pop("fatal_victim", None)
         if "fatal_victims" in episode_spec:
             projected = _declared_fatal_victims(episode_spec)
         elif episode_fatal_victims is not None:
@@ -1164,6 +1198,10 @@ def build_episode_subplan(
         "event_indices": list(episode_spec.get("event_indices") or []),
         "est_sec": float(episode_spec.get("est_sec") or 0.0),
     }
+    if episode_count is not None and int(episode_count) > 1:
+        deferred = [name for name in _plan_fatal_victims(base_plan, base_view) if name not in projected]
+        if deferred:
+            sub_plan["episode_context"]["deferred_fatal_victims"] = deferred
     sub_plan = mark_plan(sub_plan)
     try:
         rep = evaluate_plan(sub_plan, novel_text=novel_text,

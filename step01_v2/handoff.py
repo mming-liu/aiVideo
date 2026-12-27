@@ -151,11 +151,34 @@ def native_opening_contract(handoff, prior_source):
     })
 
 
+def _inherited_space_issues(source, contract):
+    """An inherited location ID must still refer to the same space and asset."""
+    for kind in ("spaces", "scene_objects"):
+        rows = source.get(kind)
+        by_id = {row["id"]: row for row in rows
+                 if isinstance(row, dict) and isinstance(row.get("id"), str)} if isinstance(rows, list) else {}
+        for expected in contract[kind]:
+            key = expected["id"]
+            actual = by_id.get(key)
+            if kind == "spaces" and actual:
+                # Region order is immaterial. The next chapter may reveal new regions.
+                regions = actual.get("regions")
+                if (actual.get("kind") == expected.get("kind")
+                        and actual.get("scene_object") == expected.get("scene_object")
+                        and all(isinstance(regions, list) and region in regions
+                                for region in expected.get("regions", []))):
+                    continue
+            elif actual == expected:
+                continue
+            yield {"code": "HANDOFF_STATE_MISMATCH", "path": f"{kind}.{key}",
+                   "message": f"保留前章空间及载具资产登记 {expected}，新增实体请另行登记。"}
+
+
 def native_opening_issues(source, contract):
     """Report all inherited mismatches before repairs. Bound replay still verifies the first frame."""
     if not contract or not isinstance(source, dict):
         return []
-    issues = []
+    issues = list(_inherited_space_issues(source, contract))
     initial = source.get("initial")
     for kind, rows in contract["initial"].items():
         actual = initial.get(kind) if isinstance(initial, dict) else None
@@ -209,6 +232,10 @@ def verify_next_initial(source, handoff, *, prior_source, prior_plan, prior_dir,
             or type(identity["chapter_index"]) is not int
             or identity["chapter_index"] != binding["chapter_index"] + (0 if same_chapter else 1)):
         raise SpatialIrError("HANDOFF_IDENTITY_MISMATCH", "identity", "Expected next chapter of the same part")
+    contract = native_opening_contract(expected, prior_source)
+    mismatch = next(_inherited_space_issues(source, contract), None)
+    if mismatch:
+        raise SpatialIrError(mismatch["code"], mismatch["path"], mismatch["message"])
     ledger = _replay(source, chapter=True)
     opening = ledger.shots[0].frames[0]
     for key, actor in expected["actors"].items():

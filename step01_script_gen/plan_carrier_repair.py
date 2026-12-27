@@ -421,7 +421,8 @@ def build_carrier_repair_prompt(
         f"- {mode_note}{extra_block}\n"
         "- **修订范围**：\n"
         "  1. 修改对象为下方列出的问题 `fact_index` 及其所在事件的节拍声音，其他事实与事件保持原样。\n"
-        "  2. 事实的 `claim` 与 `evidence` 原文保持原样。\n"
+        "  2. 事实的 `claim` 与 `evidence` 原文保持原样。按完整原文核对每个承载节拍的主体、受事、时间、"
+        "条件和肯定或否定立场，缺词清单仅供定位。\n"
         "  3. 每个新增节拍填写独立的 text、purpose、source，voice_text 取连续原文，保留说话人和肯定/否定立场。"
         "对白用 spoken，旁白用 narration，心声用 narration 类型、inner_monologue 发声方式并填写 speaker。"
         "逐项补足主张中缺失的信息，已有正确引文不得删减、换人或改变发声方式。\n"
@@ -526,6 +527,12 @@ def _repair_children(old: dict, edits: list[dict], novel: str, protect: bool) ->
             raise ValueError("无法唯一确定原句位置，请显式给出原句及拆拍顺序")
         children.insert(insert_at, old)
         original = [insert_at]
+    if old.get("fatal_victims") and len(children) > 1:
+        if not original:
+            raise ValueError("拆分死亡节拍须保留原拍的声音和依据")
+        for index, child in enumerate(children):
+            if index != original[-1]:
+                child.pop("fatal_victims", None)
     return children, original
 
 
@@ -920,43 +927,6 @@ def try_deterministic_rebind_carrier_facts(
                 existing_cars.append((ev_no, b_i))
                 existing_set.add((ev_no, b_i))
                 added.append({"event": ev_no, "beat": b_i})
-        missing_set = (
-            {str(t) for t in (p.get("missing_claim_terms") or []) if str(t)}
-            if code == "carrier_fact_voice_truncated"
-            else set()
-        )
-        if missing_set:
-            from step01_script_gen.plan_feasibility_parts.evidence_diag import carrier_terms
-
-            covered_so_far: set[str] = set()
-            for ce, cb in existing_cars:
-                if ce == ev_no and 1 <= cb <= len(beats) and isinstance(beats[cb - 1], dict):
-                    covered_so_far |= carrier_terms(_s(beats[cb - 1].get("voice_text")))
-            remaining_missing = missing_set - covered_so_far
-            while remaining_missing:
-                min_hit = min(2, len(remaining_missing))
-                best_choice: tuple[int, int, set[str]] | None = None
-                for b_i, b_obj in enumerate(beats, 1):
-                    if (ev_no, b_i) in existing_set or not isinstance(b_obj, dict):
-                        continue
-                    if _s(b_obj.get("voice_kind")) not in ("dialogue", "narration"):
-                        continue
-                    vt = _s(b_obj.get("voice_text"))
-                    if not vt:
-                        continue
-                    hits = carrier_terms(vt) & remaining_missing
-                    if len(hits) < min_hit:
-                        continue
-                    cand_key = (-len(hits), b_i)
-                    if best_choice is None or cand_key < (-best_choice[0], best_choice[1]):
-                        best_choice = (len(hits), b_i, hits)
-                if best_choice is None:
-                    break
-                _, chosen_bi, chosen_hits = best_choice
-                existing_cars.append((ev_no, chosen_bi))
-                existing_set.add((ev_no, chosen_bi))
-                added.append({"event": ev_no, "beat": chosen_bi})
-                remaining_missing -= chosen_hits
         if added:
             fact["carriers"] = [{"event": e, "beat": b} for e, b in existing_cars]
             actions.append({
@@ -1026,8 +996,10 @@ def try_deterministic_legal_voice_split(
                 beat_remap[bt_no] = [len(new_beats)]
                 continue
             mapped: list[int] = []
-            for part_txt in parts:
+            for part_index, part_txt in enumerate(parts, 1):
                 cloned = copy.deepcopy(b_obj)
+                if part_index != len(parts):
+                    cloned.pop("fatal_victims", None)
                 cloned["voice_text"] = part_txt
                 new_beats.append(cloned)
                 mapped.append(len(new_beats))

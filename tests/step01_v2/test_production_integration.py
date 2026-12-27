@@ -1561,6 +1561,55 @@ def test_pipeline_rejects_unbound_vehicle_before_spending(tmp_path, monkeypatch)
     assert err.value.call_counters["compile_patch_calls"] == 0
 
 
+@pytest.mark.parametrize("mutation", ["replace", "rename", "resize", "region", "extend"])
+def test_inherited_vehicle_binding(monkeypatch, mutation):
+    from step01_v2 import handoff
+    from tests.step01_v2.test_chapter import _moving_vehicle_trial
+
+    source, plan = _moving_vehicle_trial()
+    _, ledger = handoff._compile(source, plan)
+    actors, props, vehicles = handoff._terminal_state(ledger)
+    bound = {
+        "source_binding": dict(source["identity"], script_revision="prior"),
+        "actors": {k: dict(name=ledger.actors[k]["name"], location=v) for k, v in actors.items()},
+        "props": {k: dict(label=ledger.props[k]["label"], **v) for k, v in props.items()},
+        "vehicle_locations": vehicles,
+    }
+    monkeypatch.setattr(handoff, "build_bound_handoff", lambda *args: bound)
+    contract = handoff.native_opening_contract(bound, source)
+    following = deepcopy(source)
+    following["identity"]["chapter_index"] += 1
+    following["initial"] = deepcopy(contract["initial"])
+    following["shots"][0]["frames"]["last"]["events"][-1]["to"]["region_id"] = "bench"
+    vehicle = following["scene_objects"][0]
+    cabin = following["spaces"][-1]
+    if mutation == "replace":
+        following["scene_objects"].append(dict(vehicle, id="other", name="押运货车"))
+        cabin["scene_object"] = "other"
+    elif mutation == "rename":
+        vehicle["name"] = "押运货车"
+    elif mutation == "resize":
+        vehicle["width_m"] = 2.1
+    elif mutation == "region":
+        cabin["regions"].clear()
+    else:
+        following["spaces"].reverse()
+        cabin["regions"].append({"id": "front"})
+        following["scene_objects"].append(dict(vehicle, id="other", name="押运货车"))
+    args = dict(prior_source=source, prior_plan=plan, prior_dir="chapter_001")
+    issues = handoff.native_opening_issues(following, contract)
+    if mutation == "extend":
+        assert not issues
+        assert handoff.verify_next_initial(following, bound, **args) == "prior"
+        compiled, _ = handoff._compile(following, plan)
+        assert "小客车" in compiled["scene_objects"]
+    else:
+        assert issues and all(i["code"] == "HANDOFF_STATE_MISMATCH" for i in issues)
+        with pytest.raises(SpatialIrError) as exc:
+            handoff.verify_next_initial(following, bound, **args)
+        assert exc.value.code == "HANDOFF_STATE_MISMATCH"
+
+
 def test_native_opening_preserves_absent_and_placed_entities_and_vehicle():
     from step01_v2.handoff import native_opening_contract, native_opening_issues
 

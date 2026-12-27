@@ -378,7 +378,7 @@ _IDENTITY = {"book_name": "匿名卷", "book_index": 1, "chapter_index": 1}
 _VICTIM = "乙"
 
 
-def _make_death_plan(count: int, death_ep: int | None) -> tuple[str, dict]:
+def _death_answer(count: int, death_ep: int | None, *, opening="", bind=False) -> tuple[str, dict]:
     novel_parts, answer_events, facts = [], [], []
     for i in range(1, count + 1):
         if i == death_ep:
@@ -388,6 +388,8 @@ def _make_death_plan(count: int, death_ep: int | None) -> tuple[str, dict]:
                 f"第{i}日，甲沿着河边石阶慢慢向前走，灯影在水面来回晃动，"
                 "脚步声在安静巷子里格外清楚。"
             )
+        if i == 1 and opening:
+            dialogue = dialogue.replace("甲沿着河边石阶慢慢向前走，", opening)
         source = f"甲说道：“{dialogue}”"
         novel_parts.append(source)
         answer_events.append({
@@ -402,6 +404,8 @@ def _make_death_plan(count: int, death_ep: int | None) -> tuple[str, dict]:
                 "voice_delivery": "spoken",
             }],
         })
+        if bind:
+            answer_events[-1]["beats"][0]["fatal_victims"] = [_VICTIM] if i == death_ep else []
         facts.append({
             "claim": f"事件{i}的关键事实",
             "evidence": dialogue,
@@ -419,17 +423,21 @@ def _make_death_plan(count: int, death_ep: int | None) -> tuple[str, dict]:
         "events": answer_events,
         "facts": facts,
     }
-    novel = "\n".join(novel_parts)
+    return "\n".join(novel_parts), answer
+
+
+def _make_death_plan(count: int, death_ep: int | None, **options) -> tuple[str, dict]:
+    novel, answer = _death_answer(count, death_ep, **options)
     plan, problems = lp.build_plan(answer, novel)
     assert plan is not None and not problems, problems
-    plan["fatal_victims"] = [_VICTIM]
+    assert plan["fatal_victims"] == [_VICTIM]
     write_plan_deliveries(plan, {
         f"D{i}": "spoken" for i in range(1, count + 1)
     })
     return novel, plan
 
 
-def _prepare_split(monkeypatch, count: int, death_ep: int | None):
+def _prepare_split(monkeypatch, count: int, death_ep: int | None, **options):
     monkeypatch.setattr(es, "episode_split_settings", lambda: {
         "enabled": True,
         "target_comfort_sec": 15.0,
@@ -437,7 +445,7 @@ def _prepare_split(monkeypatch, count: int, death_ep: int | None):
         "min_sec": 2.0,
         "max_count": 4,
     })
-    novel, plan = _make_death_plan(count, death_ep)
+    novel, plan = _make_death_plan(count, death_ep, **options)
     schedule, subplans = episodes.prepare_episodes(plan, novel, _IDENTITY, "")
     return novel, schedule, subplans
 
@@ -464,11 +472,11 @@ def _shot_for_victim() -> dict:
     }
 
 
-def _export_episode_handoff(subplan: dict, episode_index: int) -> dict:
+def _export_episode_handoff(subplan: dict, episode_index: int, *, subtitle="") -> dict:
     script = {
         "characters": [{"identifier": _VICTIM}, {"identifier": "甲"}],
         "chapter_outline": subplan,
-        "shots": [_shot_for_victim()],
+        "shots": [dict(_shot_for_victim(), subtitle=subtitle)],
     }
     return export_handoff_state(
         script, chapter_index=1, revision=f"ep{episode_index}",
@@ -506,6 +514,95 @@ def _context_from(handoff: dict, novel: str, *, history=()) -> dict:
         prior_handoff=handoff,
         prior_history=list(history),
     )
+
+
+@pytest.mark.parametrize("opening", [
+    "若乙身亡，谁来替他守门？", "甲听信了乙身亡的假消息。", "乙并未身亡。",
+    "若甲刺杀了乙，谁来替他守门？", "甲刺杀了乙的传闻已经传开。",
+])
+@pytest.mark.parametrize("bind", [False, True])
+def test_unconfirmed_report_before_death(monkeypatch, opening, bind):
+    novel, schedule, plans = _prepare_split(monkeypatch, 3, 2, opening=opening, bind=bind)
+    assert [ep["fatal_victims"] for ep in schedule["episodes"]] == [[], [_VICTIM], [_VICTIM]]
+    earlier = _export_episode_handoff(plans[0], 1, subtitle=plans[0]["dialogue_lines"][0])
+    assert earlier["characters"][_VICTIM]["alive"]
+    assert not validate_context_lifecycle_consistency(_active_ir(), _context_from(earlier, novel))
+    later = _export_episode_handoff(plans[1], 2)
+    assert not later["characters"][_VICTIM]["alive"]
+
+
+def test_explicit_death_beat_wins_over_quoted_action(monkeypatch):
+    _, schedule, plans = _prepare_split(monkeypatch, 3, 2, opening="甲刺杀了乙。", bind=True)
+    assert [ep["fatal_victims"] for ep in schedule["episodes"]] == [[], [_VICTIM], [_VICTIM]]
+    assert _export_episode_handoff(plans[0], 1, subtitle=plans[0]["dialogue_lines"][0])["characters"][_VICTIM]["alive"]
+
+
+def test_death_beat_rejects_dangling_and_inconsistent_references():
+    novel, plan = _make_death_plan(3, 2, bind=True)
+    assert plan["fatal_beat_refs"] == {_VICTIM: "b02"}
+    for bad in ({_VICTIM: "b99"}, {_VICTIM: []}, {}, None):
+        with pytest.raises(ValueError, match="死亡节拍"):
+            es.plan_episodes(novel, dict(plan, fatal_beat_refs=bad))
+    _, answer = _death_answer(3, 2, bind=True)
+    answer["events"][1]["beats"][0]["source"] = "并非本章的证据。"
+    rejected, problems = lp.build_plan(answer, novel)
+    assert rejected is None and problems[0]["path"].endswith(".source")
+
+
+def test_fresh_response_cannot_omit_all_death_bindings(monkeypatch):
+    import json
+    from types import SimpleNamespace
+    from step01_script_gen import outline
+
+    novel, legacy = _death_answer(3, 2)
+    _, bound = _death_answer(3, 2, bind=True)
+    rounds = []
+    answers = iter([legacy, bound])
+
+    def generate(request):
+        schema = request.json_schema["schema"]["properties"]["events"]["items"]["properties"]["beats"]["items"]
+        assert "fatal_victims" in schema["required"]
+        return SimpleNamespace(success=True, text=json.dumps(next(answers)), call_id="offline", error="")
+
+    monkeypatch.setattr(outline, "round_archive_writer", lambda: rounds.append)
+    monkeypatch.setattr(lp, "MAX_ATTEMPTS", 2)
+    result = lp.generate_lightweight_outline_result(
+        novel, service=SimpleNamespace(generate=generate), budget_max=680)
+    assert len(rounds) == 2 and rounds[0]["problems_out"][0]["path"] == "fatal_victims"
+    assert result["executable"] and result["plan"]["fatal_beat_refs"] == {_VICTIM: "b02"}
+
+
+def test_death_binding_survives_voice_split_once():
+    from copy import deepcopy
+    from step01_script_gen import plan_carrier_repair as repair
+    from step01_script_gen import voice_allocation as allocation
+
+    start = "风雪忽然停了，甲独自走到院门外，向河岸张望。"
+    end = "船上的人赶到院子，眼看着乙最后一口气断了。"
+    line = start + end
+    beat = dict(text="乙闭眼", purpose="交代乙的死", source=line, voice_kind="narration",
+                voice_text=line, speaker="", voice_delivery="narration", fatal_victims=["乙"])
+    answer = dict(characters=["甲", "乙"], fatal_victims=["乙"],
+                  events=[dict(summary="乙断气", beats=[beat])],
+                  facts=[dict(claim="乙断气", evidence=line, event=1, beat=1, carrier="voice")])
+    original = deepcopy(answer)
+    split, report = repair.try_deterministic_legal_voice_split(answer, line, cap=8, budget_max=100)
+    assert report["split"]
+    ctx = allocation.build_voice_choices(answer, line, limits={
+        "single_shot_sec": 8, "max_sec": 100, "max_han": 280, "max_lines": 10})
+    by_text = {u["text"]: u["unit"] for u in ctx["voices"]["N1"]["units"]}
+    updated, problems = allocation.apply_voice_allocation(
+        answer, {"voices": [{"id": "N1", "units": [by_text[start], by_text[end]]}], "facts": []},
+        ctx, novel_text=line)
+    assert not problems
+    for result in (split, updated):
+        assert [b.get("fatal_victims", []) for b in result["events"][0]["beats"]] == [[], ["乙"]]
+        assert not lp.answer_problems(result)
+    assert answer == original
+    for invalid in (None, "乙", ["甲"], ["乙", "乙"], []):
+        changed = deepcopy(answer)
+        changed["events"][0]["beats"][0]["fatal_victims"] = invalid
+        assert any("fatal_victims" in p["path"] for p in lp.answer_problems(changed))
 
 
 def test_wp2_alive_before_death_episode_is_not_marked_dead(monkeypatch):

@@ -171,7 +171,7 @@ def _drop_one_fact_free(answer):
         if r["claims"] or (r["event"], r["beat"]) in used:
             continue
         beat = answer["events"][r["event"]]["beats"][r["beat"]]
-        if str(beat.get("voice_kind") or "none") == "none":
+        if beat.get("fatal_victims") or str(beat.get("voice_kind") or "none") == "none":
             continue
         text = str(beat.get("voice_text") or "")
         beat["voice_kind"] = "none"
@@ -271,6 +271,7 @@ def apply_voice_allocation(answer, response, ctx, *, novel_text, limits=None,
             out_beats.append(first)
             made = [(e, len(out_beats) - 1)]
             for text in texts[1:]:
+                out_beats[-1].pop("fatal_victims", None)
                 nxt = copy.deepcopy(base)
                 nxt["voice_text"] = text
                 nxt["source"] = text

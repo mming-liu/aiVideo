@@ -6,6 +6,8 @@ import copy
 import json
 from types import SimpleNamespace
 
+import pytest
+
 from step01_script_gen import lightweight_plan as lp
 
 
@@ -85,7 +87,7 @@ def _run7_r6_isomorphic_outline(*, include_s2_beat: bool = True) -> dict:
     }
 
 
-def _run_scripted(monkeypatch, responses: list[dict], *, max_attempts: int = 3):
+def _run_scripted(monkeypatch, responses: list[dict], *, max_attempts: int = 3, novel=_NOVEL):
     from step01_script_gen import outline
 
     rounds: list[dict] = []
@@ -105,26 +107,95 @@ def _run_scripted(monkeypatch, responses: list[dict], *, max_attempts: int = 3):
     monkeypatch.setattr(outline, "round_archive_writer", lambda: rounds.append)
     monkeypatch.setattr(lp, "MAX_ATTEMPTS", max_attempts)
     res = lp.generate_lightweight_outline_result(
-        _NOVEL, service=_Replay(), budget_max=170.0,
+        novel, service=_Replay(), budget_max=170.0,
     )
     return res, prompts, rounds
 
 
-def test_wp1_run7_r6_isomorphic_missing_claim_terms_rebinds_in_0_llm_and_passes_v2(monkeypatch):
-    """Run 7 R6 isomorphic: same-event B2 covers missing_claim_terms -> 0-LLM rebind accepts in 1 call."""
+def test_wp1_evidence_covers_both_beats_rebinds_in_0_llm_and_passes_v2(monkeypatch):
     from step01_v2.episodes import prepare_episodes
+    from step01_v2.production import admit_production_plan
 
-    res, prompts, rounds = _run_scripted(
-        monkeypatch, [_run7_r6_isomorphic_outline(include_s2_beat=True)], max_attempts=3,
-    )
+    answer = _run7_r6_isomorphic_outline()
+    answer["facts"][0]["evidence"] = _S1 + _S2
+    res, prompts, rounds = _run_scripted(monkeypatch, [answer])
     assert res["executable"] is True
     assert len(prompts) == 1
     assert rounds[-1]["next_action"] == "accept"
+    assert res["plan"]["required_facts"][0].endswith("B1/旁白1、B2/旁白2")
+    assert admit_production_plan(res["plan"], _NOVEL)["admitted"]
     schedule, _plans = prepare_episodes(
         res["plan"], _NOVEL, {"book": "测试", "part": "P1", "chapter_index": 1}, None,
     )
     assert schedule["episode_count"] >= 1
     assert not schedule["over_max_count_cap"]
+
+
+def test_wp1_adjacent_narration_outside_evidence_needs_carrier_repair(monkeypatch):
+    repair = {
+        "fact_edits": [{
+            "fact_index": 1, "carrier": "voice", "event": 1, "beat": 1,
+            "carriers": [{"event": 1, "beat": 1}, {"event": 1, "beat": 2}],
+        }],
+        "beat_voice_edits": [], "unfixable": [],
+    }
+    res, prompts, rounds = _run_scripted(
+        monkeypatch, [_run7_r6_isomorphic_outline(), repair], max_attempts=2)
+    assert rounds[0]["next_action"] == "carrier_repair"
+    assert len(prompts) == 2
+    assert res["executable"] is True
+    assert res["plan"]["required_facts"][0].endswith("B1/旁白1、B2/旁白2")
+
+
+@pytest.mark.parametrize("line", [
+    "邻居周家暴富，如今已跻身青州十大豪门之列了。",
+    "若传言属实，如今已跻身青州十大豪门之列了。",
+])
+def test_comma_prefix_cannot_be_discarded_when_only_the_final_phrase_is_missing(line):
+    from step01_script_gen.plan_carrier_repair import try_deterministic_rebind_carrier_facts
+    from step01_script_gen.plan_feasibility_parts.evidence_diag import carrier_terms
+
+    answer = _run7_r6_isomorphic_outline()
+    answer["events"][0]["beats"][1].update(source=line, voice_text=line)
+    problem = {
+        "code": "carrier_fact_voice_truncated", "required_fact_index": 1,
+        "missing_claim_terms": sorted(carrier_terms("跻身青州十大豪门")),
+    }
+    assert try_deterministic_rebind_carrier_facts(
+        answer, [problem], _S1 + line + _DIALOGUE_SRC) == (None, [])
+
+
+@pytest.mark.parametrize("line", [
+    "邻居周家的财富像滚雪团一般暴增，如今已跻身青州十大豪门之列了。",
+    "当时杨旭根本没有跻身青州十大豪门之列。",
+    "若杨旭跻身青州十大豪门，邻里必来祝贺。",
+])
+def test_unproven_continuation_does_not_close_claim(monkeypatch, line):
+    answer = _run7_r6_isomorphic_outline()
+    answer["events"][0]["beats"][1].update(
+        source=line, voice_text=line, text="两座宅院大门相对", purpose="交代家业情况")
+    novel = _S1 + line + "数年后，杨旭的" + _S2 + _DIALOGUE_SRC
+    result, prompts, rounds = _run_scripted(monkeypatch, [answer], max_attempts=1, novel=novel)
+    assert len(prompts) == 1
+    assert not result["executable"]
+    assert any(p.get("missing_claim_terms") for p in rounds[0]["problems_out"])
+
+
+@pytest.mark.parametrize("line", [
+    "邻居周家的" + _S2,
+    "若杨旭跻身青州十大豪门，大家便来投奔。",
+    "杨旭尚未跻身青州十大豪门。",
+    "周家跻身青州十大豪门。",
+    "邻居周家暴富，如今已跻身青州十大豪门之列了。",
+    "若传言属实，如今已跻身青州十大豪门之列了。",
+])
+def test_unchanged_beat_labels_cannot_prove_changed_voice(monkeypatch, line):
+    answer = _run7_r6_isomorphic_outline()
+    answer["events"][0]["beats"][1].update(source=line, voice_text=line)
+    result, _, rounds = _run_scripted(
+        monkeypatch, [answer], max_attempts=1, novel=_S1 + line + _DIALOGUE_SRC)
+    assert not result["executable"]
+    assert any(p.get("missing_claim_terms") for p in rounds[0]["problems_out"])
 
 
 def test_wp1_unrelated_same_event_beat_not_bound_and_still_rejected(monkeypatch):

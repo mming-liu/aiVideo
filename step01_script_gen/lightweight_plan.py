@@ -111,6 +111,7 @@ LIGHTWEIGHT_SCHEMA = {
                             "text": {"type": "string"},
                             "purpose": {"type": "string"},
                             "source": {"type": "string"},
+                            "fatal_victims": {"type": "array", "items": {"type": "string"}},
                             "voice_kind": {"type": "string",
                                            "enum": ["none", "dialogue", "narration"]},
                             "voice_text": {"type": "string"},
@@ -122,7 +123,7 @@ LIGHTWEIGHT_SCHEMA = {
                                 "enum": ["spoken", "inner_monologue", "narration"],
                             },
                         },
-                        "required": ["text", "purpose", "source", "voice_kind",
+                        "required": ["text", "purpose", "source", "fatal_victims", "voice_kind",
                                      "voice_text", "speaker", "voice_delivery"],
                         "additionalProperties": False}},
                 },
@@ -212,6 +213,8 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
      第一项必须与顶层 `event`/`beat` 相同；只填顶层 `event`/`beat` 会判漏句。
 4. `climax`、`end_hook`、`emotional_arc`、`characters`（出场角色，未具名角色同样带限定词、不用裸泛指代称）、`omittable`（可省略的内容）。
 5. `fatal_victims`：仅填本章原文中**确定死亡**的角色规范名列表（如溺毙/被杀/身亡）；装死、昏迷、获救、梦境或未遂者严禁填入；无确定死亡角色时返回空数组 `[]`。
+   章级名单中的每个角色，在当前时间线首次确定死亡的那一拍也填入该拍的 `fatal_victims`，其余拍填空数组。
+   以实际发生的结果为准，区分条件、传闻、人物误信与回忆。死亡结果与其原文依据放在同一拍。
 
 ## 总时长（硬约束，代码会逐句估时核算）
 正片 {band_min:g}–{band_max:g} 秒。**硬门**：单条声音必须能在 {cap:g} 秒内说完、
@@ -312,6 +315,8 @@ def answer_problems(
     *,
     known_characters=None,
     character_address_forms=None,
+    require_death_bindings=False,
+    novel_text=None,
 ) -> list:
     """回答形状与引用的确定性检查（agent_plan 可能把 json_schema 降成 json_object）."""
     _p: list = []
@@ -322,6 +327,12 @@ def answer_problems(
         return [_rec("lightweight_events_missing", "events", "`events` 必须是非空数组")]
     _seen_summary: set = set()
     _seen_voice: dict = {}
+    _declared_deaths = answer.get("fatal_victims", [])
+    if not isinstance(_declared_deaths, list) or any(not _s(n) for n in _declared_deaths):
+        return [_rec("lightweight_answer_invalid", "fatal_victims", "章级死亡名单须为规范名数组")]
+    _chapter_deaths = {_s(n) for n in _declared_deaths}
+    _bound_deaths: set[str] = set()
+    _has_death_bindings = False
     _beats_per_event: list = []
     for _ei, _ev in enumerate(_events, 1):
         _path = "events[%d]" % (_ei - 1)
@@ -352,6 +363,23 @@ def answer_problems(
                 continue
             if not _s(_b.get("text")):
                 _p.append(_rec("lightweight_beat_invalid", _bp + ".text", "节拍缺画面正文"))
+            if "fatal_victims" in _b:
+                _has_death_bindings = True
+                deaths = _b["fatal_victims"]
+                if not isinstance(deaths, list):
+                    _p.append(_rec("lightweight_beat_invalid", _bp + ".fatal_victims", "须为规范名数组"))
+                else:
+                    if deaths and novel_text is not None:
+                        from step01_script_gen.plan_feasibility import source_contains
+
+                        if not source_contains(novel_text, _s(_b.get("source"))):
+                            _p.append(_rec("lightweight_beat_invalid", _bp + ".source", "死亡节拍依据须连续取自原文"))
+                    for name in map(_s, deaths):
+                        if (name not in _chapter_deaths or name in _bound_deaths or _b.get("flashback")
+                                or _b.get("timeline") == "flashback" or not _s(_b.get("source"))):
+                            _p.append(_rec("lightweight_beat_invalid", _bp + ".fatal_victims",
+                                           "死亡须有本拍原文依据，仅在当前时间线为章级名单中的角色绑定一次"))
+                        _bound_deaths.add(name)
             _vk = _s(_b.get("voice_kind")) or "none"
             _vk_invalid = _vk not in ("none", "dialogue", "narration")
             if _vk_invalid:
@@ -396,6 +424,9 @@ def answer_problems(
                                    "或重选完整句" % _tail))
             _kinds.append("none" if (_vk_invalid and not _vt) else _vk)
         _beats_per_event.append(_kinds)
+    if (_has_death_bindings or require_death_bindings) and _chapter_deaths - _bound_deaths:
+        _p.append(_rec("lightweight_beat_invalid", "fatal_victims",
+                       "章级死亡名单缺少对应节拍：" + "、".join(sorted(_chapter_deaths - _bound_deaths))))
     _facts = answer.get("facts")
     if not isinstance(_facts, list) or not _facts:
         _p.append(_rec("lightweight_facts_missing", "facts", "`facts` 必须是非空数组"))
@@ -945,10 +976,13 @@ def build_view(answer) -> dict:
     _events = [_s(e.get("summary")) for e in answer["events"]]
     _beats, _dlg, _nar, _beat_voice = [], [], [], {}
     _pos = {}
+    _fatal_refs = {}
     for _ei, _ev in enumerate(answer["events"], 1):
         for _bi, _b in enumerate(_ev["beats"], 1):
             _uid = "b%02d" % (len(_beats) + 1)
             _pos[(_ei, _bi)] = _uid
+            for name in _b.get("fatal_victims") or []:
+                _fatal_refs[_s(name)] = _uid
             _vk = _s(_b.get("voice_kind")) or "none"
             _vt = _s(_b.get("voice_text"))
             if _vk == "dialogue":
@@ -1000,6 +1034,8 @@ def build_view(answer) -> dict:
         "key_scenes": list(_events),
         "omittable": _omittable_items(answer.get("omittable")),
     }
+    if _fatal_refs:
+        _basis["fatal_beat_refs"] = _fatal_refs
     if answer.get("source_splits"):
         _basis["source_splits"] = copy.deepcopy(answer["source_splits"])
         _by_claim = {}
@@ -1220,6 +1256,7 @@ def _compile_plan_answer(
     *,
     known_characters=None,
     character_address_forms=None,
+    require_death_bindings=False,
 ) -> tuple:
     """编译回答，只做一次结构校验；返回 `(plan, problems, structural_problems)`.
 
@@ -1233,6 +1270,8 @@ def _compile_plan_answer(
         answer,
         known_characters=known_characters,
         character_address_forms=character_address_forms,
+        require_death_bindings=require_death_bindings,
+        novel_text=novel_text,
     )
     if _p:
         return None, _p, _p
@@ -2153,8 +2192,8 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _pf = preflight_problems()
     if _pf:
         return _fail(res, "outline_invalid", _pf)
-    prompt = _prompt(novel_text, allow_multi_episode=(budget_max is not None),
-                     budget_max=budget_max)
+    multi_episode = budget_max is not None
+    prompt = _prompt(novel_text, allow_multi_episode=multi_episode, budget_max=budget_max)
     if prior_handoff:  # 前章交接事实只读注入；无前章时提示词保持不变
         from step01_script_gen.chapter_handoff import handoff_prompt_block
         prompt = prompt + "\n" + handoff_prompt_block(prior_handoff)
@@ -2162,6 +2201,16 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         str(n).strip() for n in (known_characters or ()) if str(n).strip()
     ))
     _addr_forms = character_address_forms if isinstance(character_address_forms, dict) else {}
+
+    def _compile_current(answer):
+        # A multi-episode request needs an explicit death beat, including
+        # after local repair and when a provider uses plain JSON. Whole
+        # chapters and legacy frozen inputs still support chapter-only names.
+        return _compile_plan_answer(
+            answer, novel_text, known_characters=_canonical_chars,
+            character_address_forms=_addr_forms, require_death_bindings=multi_episode,
+        )
+
     if _canonical_chars:
         from shared.character_bank import CharacterBank
 
@@ -2225,8 +2274,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _first_answer = None
     _first_ids = None
     _regen_feedback = ""   # 上一版整稿被拒的原因，只在下一次整稿请求中出现
-    _prev_regen_sig = None  # 停滞破锚：若连续两轮重生成报完全相同的错误码集合，则清空旧稿跳出局部最优
-    _prev_regen_codes: set[str] = set()
+    _prev_regen_sig = None
     _prev_regen_persistent_ids: set[tuple[str, str]] = set()
     _best_candidate: dict | None = None
     _seen_voice_fps: dict[tuple[str, ...], int] = {}
@@ -2386,11 +2434,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                 _last_problems = [_rec("response_not_json", "", "回答不是可解析的 JSON 对象")]
             else:
                 _backfill_fact_targets_from_carriers(_data)
-                _plan, _last_problems, _structure_problems = _compile_plan_answer(
-                    _data, novel_text,
-                    known_characters=_canonical_chars,
-                    character_address_forms=_addr_forms,
-                )
+                _plan, _last_problems, _structure_problems = _compile_current(_data)
                 if _plan is not None:
                     _plan["prop_state_candidates"] = _anchors
                     _last_problems = list(
@@ -2454,11 +2498,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                             _data, _rebindable_probs, novel_text=novel_text,
                         )
                         if _rebound is not None and _rebind_actions:
-                            _rb_plan, _rb_probs, _rb_struct = _compile_plan_answer(
-                                _rebound, novel_text,
-                                known_characters=_canonical_chars,
-                                character_address_forms=_addr_forms,
-                            )
+                            _rb_plan, _rb_probs, _rb_struct = _compile_current(_rebound)
                             if _rb_plan is not None:
                                 _rb_plan["prop_state_candidates"] = _anchors
                                 _rb_probs = list(plan_acceptance_problems(_rb_plan, novel_text, budget_max=budget_max) or [])
@@ -2541,11 +2581,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                             _data, novel_text, budget_max=budget_max,
                         )
                         if _split_cand is not None and _split_rep.get("split"):
-                            _sp_plan, _sp_probs, _sp_struct = _compile_plan_answer(
-                                _split_cand, novel_text,
-                                known_characters=_canonical_chars,
-                                character_address_forms=_addr_forms,
-                            )
+                            _sp_plan, _sp_probs, _sp_struct = _compile_current(_split_cand)
                             if _sp_plan is not None:
                                 _sp_plan["prop_state_candidates"] = _anchors
                                 _sp_probs = list(plan_acceptance_problems(_sp_plan, novel_text, budget_max=budget_max) or [])
@@ -2945,8 +2981,6 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             if _action == ACTION_REGENERATE and _regen_voice_ctx and _regen_voice_ctx.get("blocked"):
                 _last_problems = _last_problems + _blocked_stop(_regen_voice_ctx)
             _cur_regen_codes = {str(x.get("code") or "") for x in _last_problems if (x or {}).get("code")}
-            _cur_regen_sig = tuple(sorted(str(x.get("code") or "") for x in _last_problems))
-            _exact_repeat = _prev_regen_sig is not None and _cur_regen_sig == _prev_regen_sig
             _ceiling_val = float(_regen_voice_ctx.get("ceiling") or 0) if isinstance(_regen_voice_ctx, dict) else 0.0
             _seconds_val = float(_regen_voice_ctx.get("seconds") or 0) if isinstance(_regen_voice_ctx, dict) else 0.0
             _unrep_count = sum(
@@ -2962,11 +2996,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                 for b in ((_regen_voice_ctx or {}).get("blocked") or [])
                 if isinstance(b, dict)
             )
-            _has_itemized_unrep = any(
-                str((x or {}).get("code") or "") == "budget_unrepresentable"
-                for x in _last_problems
-                if isinstance(x, dict)
-            )
+            _has_itemized_unrep = "budget_unrepresentable" in _cur_regen_codes
             _cur_regen_persistent_ids: set[tuple[str, str]] = set()
             for _xp in _last_problems:
                 if not isinstance(_xp, dict):
@@ -2980,6 +3010,13 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                 else:
                     _xkey = str((_xp.get("limits") or {}).get("source_text") or _xp.get("path") or "")
                     _cur_regen_persistent_ids.add((_xc, _xkey))
+            # A new overlong line can produce exactly the same diagnostic codes.
+            # Use the same line identity for both repeat guards.
+            _cur_regen_sig = (
+                tuple(sorted(str(x.get("code") or "") for x in _last_problems)),
+                frozenset(_cur_regen_persistent_ids),
+            )
+            _exact_repeat = _cur_regen_sig == _prev_regen_sig
             _persistent_repeat = bool(_prev_regen_persistent_ids & _cur_regen_persistent_ids)
             _budget_severe_over = (
                 "lightweight_voice_budget" in _cur_regen_codes
@@ -3028,7 +3065,6 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             else:
                 _prev_doc = _data if isinstance(_data, dict) else original
             _prev_regen_sig = _cur_regen_sig
-            _prev_regen_codes = _cur_regen_codes
             _prev_regen_persistent_ids = _cur_regen_persistent_ids
             _reset_regenerate_state(
                 _regen_voice_ctx, previous_outline=_prev_doc, schema_issues=_schema_issues,

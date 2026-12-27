@@ -371,6 +371,24 @@ def _scripted_run(monkeypatch, novel: str, responses: list[dict], *,
     return res, seen_prompts, rounds
 
 
+@pytest.mark.parametrize("same_line", [False, True])
+def test_equal_codes_use_actual_voice_identity(monkeypatch, same_line):
+    novel, first, valid = _wp2_materials()
+    first["events"][0]["beats"][0]["voice_text"] = _WP2_QUESTION
+    other = _WP2_REPLY.replace("东街", "西街").replace("南门", "北门")
+    second = json.loads(json.dumps(first, ensure_ascii=False).replace(_WP2_REPLY, other))
+    result, prompts, rounds = _scripted_run(
+        monkeypatch, novel + f"次日乙答道：“{other}”", [first, first if same_line else second, valid],
+        max_attempts=3)
+    assert result["executable"] and len(prompts) == 3
+    codes = [[p["code"] for p in r["problems_out"]] for r in rounds[:2]]
+    assert codes[0] == codes[1] and "budget_unrepresentable" in codes[0]
+    assert "## 上一版大纲 JSON" in prompts[1]
+    assert ("## 上一版大纲 JSON" in prompts[2]) is not same_line
+    if not same_line:
+        assert other in prompts[2].split("## 上一版大纲 JSON")[1]
+
+
 def test_wp2_local_single_overrun_keeps_previous_outline_and_converges(monkeypatch):
     novel, r1, r2 = _wp2_materials()
     res, prompts, rounds = _scripted_run(

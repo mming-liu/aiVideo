@@ -1017,6 +1017,9 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
     ever_dead: dict = {}          # 角色 -> 首见死亡证据的镜序（0 基）
     death_evidence: dict = {}     # 角色 -> {"shot","marker","clause"}，仅记录正文归因成功的
     pending_death_review: list = []  # 有死亡字样但受害者绑定失败 → 交语义核验，不判死
+    outline = script.get("chapter_outline")
+    context = outline.get("episode_context") if isinstance(outline, dict) else None
+    deferred = set(context.get("deferred_fatal_victims") or []) if isinstance(context, dict) else set()
     for idx, shot in zip(positions, present_shots):
         for frame in _all_frame_entries(shot):
             for e in frame:
@@ -1032,9 +1035,13 @@ def export_handoff_state(script: dict, *, chapter_index: int, revision: str,
                     })
                 if e.get("on_screen") is not False:
                     last_seen[name] = e
+        visual_clauses = set(_shot_text_clauses({**shot, "subtitle": ""})) if deferred else set()
         for clause in _shot_text_clauses(shot):
             for start, end, marker, cls in _death_hits(clause):
                 who = _attribute(clause, start, end, cls, known_names)
+                if who in deferred and clause not in visual_clauses:
+                    # A character's line cannot advance a later episode's death.
+                    continue
                 if not who:
                     # 证据在但主体不明（如无名的「一刀毙命」）：宁可不下判，
                     # 记录给语义核验，不写入 ever_dead（2026-12-05 复核 P1）
