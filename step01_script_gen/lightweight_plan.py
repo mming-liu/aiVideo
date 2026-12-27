@@ -2217,6 +2217,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     res["revision"]["voice_progress"] = []
     res["revision"]["convergence"] = []
     _last_problems: list = []
+    _carrier_base_problems: list = []
     _prev_round_codes: set[str] = set()
     _prev_round_count: int | None = None
     _prev_stagnation_key: tuple | None = None
@@ -2254,17 +2255,22 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         return [_rec("lightweight_voice_unfixable", str(b["id"]), b["reason"])
                 for b in ctx.get("blocked") or []]
 
-    def _reset_regenerate_state(voice_ctx=None, *, previous_outline=None, schema_issues=None):
+    def _reset_regenerate_state(
+        voice_ctx=None, *, previous_outline=None, schema_issues=None, problems=None,
+    ):
         """下一次整稿请求前统一重置整稿链状态（不触碰基线计划、首答记账与单周期载体修订计数）."""
         nonlocal _regen_feedback, original, scope, carrier_scope
         nonlocal _base_codes, _base_ids, _base_budget_ok, _first_ids, _voice_done, _declared
+        nonlocal _carrier_base_problems
         _regen_feedback = _build_regen_feedback(
-            _last_problems, voice_ctx=voice_ctx, previous_outline=previous_outline,
+            _last_problems if problems is None else problems,
+            voice_ctx=voice_ctx, previous_outline=previous_outline,
             schema_issues=schema_issues,
             generation_context=_generation_context if previous_outline is None else None,
         )
         original, scope, carrier_scope, _base_codes, _first_ids = None, None, None, set(), None
         _base_ids, _base_budget_ok = set(), False
+        _carrier_base_problems = []
         _voice_done = _declared = False
 
     _deadline_hit = False
@@ -2755,6 +2761,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             )
         if _action == ACTION_CARRIER_REPAIR:
             original, carrier_scope, _base_codes, _base_ids = _data, _carrier_diag, _codes, _ids
+            _carrier_base_problems = list(_last_problems)
             _base_budget_ok = bool(_joint_budget.get("feasible")) if isinstance(_joint_budget, dict) else False
             scope = None
             res["revision"]["scope"] = "carrier_" + str(_carrier_diag.get("kind") or "repair")
@@ -2961,11 +2968,39 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                 )
             )
             # An accepted partial repair is the next baseline. Never anchor to
-            # a rejected patch (even when one rollback record replaced many errors).
+            # a rejected patch (even when one rollback record replaced many errors);
+            # fall back to the clean pre-carrier `original` outline (with baseline +
+            # rejection feedback) unless unanchor safety guards fire.
             _discard_carrier = _action_kind == ACTION_CARRIER_REPAIR and (
                 _plan is None or not _net_progress or not _original_indices
             )
-            if _exact_repeat or _persistent_repeat or _budget_severe_over or _osc_this_round or _discard_carrier:
+            _regen_problems = _last_problems
+            if _discard_carrier:
+                _valid_original = (
+                    isinstance(original, dict)
+                    and isinstance(original.get("events"), list)
+                    and bool(original.get("events"))
+                )
+                if _valid_original and not (_exact_repeat or _persistent_repeat or _budget_severe_over):
+                    _prev_doc = original
+                    _merged: list = []
+                    _seen_keys: set[tuple[str, str, str]] = set()
+                    for _item in (*_carrier_base_problems, *_last_problems):
+                        if not isinstance(_item, dict):
+                            continue
+                        _key = (
+                            str(_item.get("code") or ""),
+                            str(_item.get("path") or ""),
+                            str(_item.get("reason") or ""),
+                        )
+                        if _key not in _seen_keys:
+                            _seen_keys.add(_key)
+                            _merged.append(_item)
+                    if _merged:
+                        _regen_problems = _merged
+                else:
+                    _prev_doc = None
+            elif _exact_repeat or _persistent_repeat or _budget_severe_over or _osc_this_round:
                 _prev_doc = None
             else:
                 _prev_doc = _data if isinstance(_data, dict) else original
@@ -2973,6 +3008,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             _prev_regen_codes = _cur_regen_codes
             _reset_regenerate_state(
                 _regen_voice_ctx, previous_outline=_prev_doc, schema_issues=_schema_issues,
+                problems=_regen_problems,
             )
             continue
     else:
