@@ -441,6 +441,48 @@ def _carrier_evidence_units(full_evidence: str, targets: list, own_text: str) ->
     return []
 
 
+def _is_supplemental_multi_carrier_row(row) -> bool:
+    """A shared supplementary voice whose own text sits outside the fact evidence.
+
+    Only explicit supplemental carriers may enter the controlled 11s..15s grace
+    window. Single-carrier rows and rows with present evidence keep the strict
+    11s candidate cap.
+    """
+    if not isinstance(row, dict) or not row.get("claims"):
+        return False
+    bindings = row.get("fact_bindings")
+    if (not isinstance(bindings, list) or not bindings
+            or not all(isinstance(binding, dict) for binding in bindings)):
+        return False
+    has_bindings, groups = _binding_evidence_groups(row)
+    if not (has_bindings and not groups):
+        return False
+    for binding in bindings:
+        evidence = binding.get("evidence") or []
+        if isinstance(evidence, str):
+            evidence = [evidence]
+        if any(str(ev or "").strip() for ev in evidence):
+            continue
+        if not bool(binding.get("shared_carrier")):
+            return False
+    return True
+
+
+def _covers_present_binding_evidence(text: str, row) -> bool:
+    """Every non-empty binding evidence unit must be verbatim in the candidate."""
+    haystack = str(text or "")
+    for binding in row.get("fact_bindings") or []:
+        if not isinstance(binding, dict):
+            continue
+        evidence = binding.get("evidence") or []
+        if isinstance(evidence, str):
+            evidence = [evidence]
+        present = [str(ev) for ev in evidence if str(ev or "").strip()]
+        if present and not all(ev in haystack for ev in present):
+            return False
+    return True
+
+
 def _han(text):
     return len(_HAN.findall(text))
 
@@ -766,7 +808,8 @@ def _sources(row, novel, characters):
 
 
 def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, cap, evidence_texts,
-                    require_full_evidence_over=None, closed_grace_over=None, *,
+                    require_full_evidence_over=None, closed_grace_over=None,
+                    supplemental_grace_over=None, *,
                     novel_text="", excluded_terms=None):
     raw = paragraph[start:end]
     lead = len(raw) - len(raw.lstrip())
@@ -813,6 +856,15 @@ def _make_candidate(paragraph, line_no, start, end, row, quote, origin, anchor, 
             and check["est_sec"] > float(require_full_evidence_over) + 1e-9):
         if not fact_complete:
             return None
+    if (supplemental_grace_over is not None
+            and check["est_sec"] > float(supplemental_grace_over) + 1e-9):
+        own_text = str(row.get("text") or "")
+        if not (
+            text in own_text
+            and fact_ok
+            and _covers_present_binding_evidence(text, row)
+        ):
+            return None
     return {"text": text, "line": line_no, "start": start, "end": end, "quote": quote,
             "origin": origin, "anchor": anchor,
             "claim_aligned": any(text in ev for ev in evidence_texts),
@@ -839,7 +891,8 @@ def _trimmed_end(paragraph, start, end):
 
 
 def _candidate_records(row, novel, characters=None, cap=None, *,
-                       require_full_evidence_over=None, closed_grace_over=None):
+                       require_full_evidence_over=None, closed_grace_over=None,
+                       supplemental_grace_over=None):
     """All legal replacement records for one voice (source identity preserved)."""
     cap = single_shot_sec() if cap is None else cap
     characters = ([row.get("speaker")] if characters is None and row.get("speaker")
@@ -866,6 +919,7 @@ def _candidate_records(row, novel, characters=None, cap=None, *,
                                    anchor, cap, evidence_texts,
                                    require_full_evidence_over=require_full_evidence_over,
                                    closed_grace_over=closed_grace_over,
+                                   supplemental_grace_over=supplemental_grace_over,
                                    novel_text=novel, excluded_terms=excluded_terms)
             if cand is not None:
                 seen.add(key)
@@ -927,12 +981,14 @@ def _is_incomplete_conditional_cut(c: dict) -> bool:
 
 def _option_records(row, novel, cap, characters=None, *,
                     require_full_evidence_over=None, closed_grace_over=None,
+                    supplemental_grace_over=None,
                     drop_incomplete_conditionals=False,
                     prefer_complete_conditional=False):
     records, notes = _candidate_records(
         row, novel, characters, cap,
         require_full_evidence_over=require_full_evidence_over,
         closed_grace_over=closed_grace_over,
+        supplemental_grace_over=supplemental_grace_over,
     )
     own_text = str(row.get("text") or "")
     dedupe_contained = True
@@ -1014,6 +1070,20 @@ def _menu_records(row, ranked, pool, *, trim=False):
         if len(picks) >= MAX_OPTIONS:
             break
         _add(rec)
+    if len(picks) < MAX_OPTIONS and pool:
+        pool_sorted = sorted(
+            pool,
+            key=lambda c: (
+                (0 if c.get("sentence_start") else 1) if c.get("closed") else 2,
+                c["sec"] if trim else -c["han"],
+                c["line"],
+                c["start"],
+            ),
+        )
+        for rec in pool_sorted:
+            if len(picks) >= MAX_OPTIONS:
+                break
+            _add(rec)
     return [c["text"] for c in picks[:MAX_OPTIONS]]
 
 
@@ -1078,11 +1148,14 @@ def prepare(answer, novel, ids=None, *, budget_max: float | None = None):
 
     def _populate_row(r):
         row_cap, evidence_grace, closed_grace = cap, None, None
+        supplemental_grace = None
         drop_cond = False
         prefer_cond = False
         if not trim and single_shot_sec() > REPLACEMENT_SEC:
             if _fact_evidence_texts(r):
                 row_cap, evidence_grace = single_shot_sec(), REPLACEMENT_SEC
+            elif _is_supplemental_multi_carrier_row(r):
+                row_cap, supplemental_grace = single_shot_sec(), REPLACEMENT_SEC
             elif not r.get("claims"):
                 drop_cond = True
                 if any(m in str(r.get("text") or "") for m in _UNCLOSED_CONDITIONAL_MARKERS):
@@ -1094,6 +1167,7 @@ def prepare(answer, novel, ids=None, *, budget_max: float | None = None):
             r, novel, row_cap, characters,
             require_full_evidence_over=evidence_grace,
             closed_grace_over=closed_grace,
+            supplemental_grace_over=supplemental_grace,
             drop_incomplete_conditionals=drop_cond,
             prefer_complete_conditional=prefer_cond,
         )

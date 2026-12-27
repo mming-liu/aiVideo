@@ -1252,11 +1252,7 @@ def filter_voice_repair_candidates(
             ]
             if len(valid_pool) != len(pool):
                 row["_pool"] = valid_pool
-                valid_texts = {str(record.get("text") or "") for record in valid_pool}
-                row["_ranked"] = [
-                    record for record in (row.get("_ranked") or [])
-                    if str(record.get("text") or "") in valid_texts
-                ]
+                row["_ranked"] = vr._rank_records(valid_pool)
                 row["_all_options"] = [
                     str(record.get("text") or "") for record in valid_pool
                 ]

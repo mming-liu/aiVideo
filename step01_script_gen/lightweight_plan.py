@@ -2428,32 +2428,37 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             _cr_budget = pcr.evaluate_voice_budget_joint(_data, novel_text, budget_max=budget_max)
             if _base_budget_ok and not _cr_budget["feasible"]:
                 _cr_voice_ctx = None
+                _cr_handoff_reason = ""
                 _only_voice_budget = bool(_last_problems) and all(
                     isinstance(problem, dict)
                     and str(problem.get("code") or "") in vr.VOICE_CODES
                     for problem in _last_problems
                 )
-                if (
-                    not _cr_budget.get("over_chapter")
-                    and _n < MAX_ATTEMPTS
-                    and not _use_va_v2
-                    and _only_voice_budget
-                ):
+                if _cr_budget.get("over_chapter"):
+                    _cr_handoff_reason = "over_chapter"
+                elif _n >= MAX_ATTEMPTS:
+                    _cr_handoff_reason = "max_attempts"
+                elif _use_va_v2:
+                    _cr_handoff_reason = "va_v2"
+                elif not _only_voice_budget:
+                    _cr_handoff_reason = "non_budget_residual"
+                else:
                     _cr_voice_ctx = vr.prepare(
                         _data, novel_text, None, budget_max=budget_max)
-                    if (
-                        _cr_voice_ctx is not None
-                        and not _cr_voice_ctx.get("blocked")
-                        and pcr.filter_voice_repair_candidates(
-                            _data, _cr_voice_ctx, novel_text)
-                    ):
-                        remaining = _cr_voice_ctx
+                    if _cr_voice_ctx is None:
+                        _cr_handoff_reason = "vr_none"
+                    elif _cr_voice_ctx.get("blocked"):
+                        _cr_handoff_reason = "vr_blocked"
+                    elif not pcr.filter_voice_repair_candidates(
+                            _data, _cr_voice_ctx, novel_text):
+                        _cr_handoff_reason = "coverage_filter_empty"
                     else:
-                        _cr_voice_ctx = None
-                if _cr_voice_ctx is None:
+                        remaining = _cr_voice_ctx
+                if _cr_handoff_reason:
                     _last_problems = [_rec(
                         "carrier_repair_budget_regressed", "events",
-                        "载体修订引入预算超限（%s），已回滚保留原基线" % _cr_budget["reason"],
+                        "载体修订引入预算超限（%s；handoff=%s），已回滚保留原基线"
+                        % (_cr_budget["reason"], _cr_handoff_reason),
                     )]
                     _plan = None
                     _data = original
