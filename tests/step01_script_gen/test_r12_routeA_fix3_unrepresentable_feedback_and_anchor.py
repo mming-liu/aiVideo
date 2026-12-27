@@ -461,7 +461,7 @@ def _stub_anchor_loop(monkeypatch, ctx_by_round: list[dict],
     ("three_unrep", [_unrep_row(1), _unrep_row(2), _unrep_row(3)], 20.0, []),
     ("chapter_over_by_10", [_unrep_row(1, sec=140.0)], 131.0, []),
     ("chapter_star_blocker", [_unrep_row(1)], 20.0, [{
-        "id": "*", "code": "menu_infeasible", "reason": "菜单组合无解"}]),
+        "id": "*", "code": "budget_infeasible", "reason": "整章预算不可行"}]),
 ])
 def test_wp2_severe_or_chapter_blocking_still_breaks_anchor(
         monkeypatch, scenario, rows, seconds, blocked):

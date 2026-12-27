@@ -2227,6 +2227,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     _regen_feedback = ""   # 上一版整稿被拒的原因，只在下一次整稿请求中出现
     _prev_regen_sig = None  # 停滞破锚：若连续两轮重生成报完全相同的错误码集合，则清空旧稿跳出局部最优
     _prev_regen_codes: set[str] = set()
+    _prev_regen_persistent_ids: set[tuple[str, str]] = set()
     _best_candidate: dict | None = None
     _seen_voice_fps: dict[tuple[str, ...], int] = {}
     _voice_oscillations: list[dict] = []
@@ -2946,7 +2947,6 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             _cur_regen_codes = {str(x.get("code") or "") for x in _last_problems if (x or {}).get("code")}
             _cur_regen_sig = tuple(sorted(str(x.get("code") or "") for x in _last_problems))
             _exact_repeat = _prev_regen_sig is not None and _cur_regen_sig == _prev_regen_sig
-            _persistent_repeat = bool((_prev_regen_codes & _cur_regen_codes) & _persistent_unanchor_codes)
             _ceiling_val = float(_regen_voice_ctx.get("ceiling") or 0) if isinstance(_regen_voice_ctx, dict) else 0.0
             _seconds_val = float(_regen_voice_ctx.get("seconds") or 0) if isinstance(_regen_voice_ctx, dict) else 0.0
             _unrep_count = sum(
@@ -2955,9 +2955,32 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             ) if isinstance(_regen_voice_ctx, dict) else 0
             _has_chapter_blocker = any(
                 str((b or {}).get("id") or "") == "*"
+                and (
+                    str((b or {}).get("code") or "") not in ("menu_infeasible", "combo_search_capped")
+                    or (_ceiling_val > 0 and _seconds_val > _ceiling_val + 10.0)
+                )
                 for b in ((_regen_voice_ctx or {}).get("blocked") or [])
                 if isinstance(b, dict)
             )
+            _has_itemized_unrep = any(
+                str((x or {}).get("code") or "") == "budget_unrepresentable"
+                for x in _last_problems
+                if isinstance(x, dict)
+            )
+            _cur_regen_persistent_ids: set[tuple[str, str]] = set()
+            for _xp in _last_problems:
+                if not isinstance(_xp, dict):
+                    continue
+                _xc = str(_xp.get("code") or "")
+                if _xc not in _persistent_unanchor_codes:
+                    continue
+                if _xc == "lightweight_voice_budget":
+                    if (_ceiling_val > 0 and _seconds_val > _ceiling_val) or not _has_itemized_unrep:
+                        _cur_regen_persistent_ids.add((_xc, "chapter_or_only"))
+                else:
+                    _xkey = str((_xp.get("limits") or {}).get("source_text") or _xp.get("path") or "")
+                    _cur_regen_persistent_ids.add((_xc, _xkey))
+            _persistent_repeat = bool(_prev_regen_persistent_ids & _cur_regen_persistent_ids)
             _budget_severe_over = (
                 "lightweight_voice_budget" in _cur_regen_codes
                 and isinstance(_regen_voice_ctx, dict)
@@ -3006,6 +3029,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                 _prev_doc = _data if isinstance(_data, dict) else original
             _prev_regen_sig = _cur_regen_sig
             _prev_regen_codes = _cur_regen_codes
+            _prev_regen_persistent_ids = _cur_regen_persistent_ids
             _reset_regenerate_state(
                 _regen_voice_ctx, previous_outline=_prev_doc, schema_issues=_schema_issues,
                 problems=_regen_problems,

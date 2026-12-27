@@ -920,6 +920,43 @@ def try_deterministic_rebind_carrier_facts(
                 existing_cars.append((ev_no, b_i))
                 existing_set.add((ev_no, b_i))
                 added.append({"event": ev_no, "beat": b_i})
+        missing_set = (
+            {str(t) for t in (p.get("missing_claim_terms") or []) if str(t)}
+            if code == "carrier_fact_voice_truncated"
+            else set()
+        )
+        if missing_set:
+            from step01_script_gen.plan_feasibility_parts.evidence_diag import carrier_terms
+
+            covered_so_far: set[str] = set()
+            for ce, cb in existing_cars:
+                if ce == ev_no and 1 <= cb <= len(beats) and isinstance(beats[cb - 1], dict):
+                    covered_so_far |= carrier_terms(_s(beats[cb - 1].get("voice_text")))
+            remaining_missing = missing_set - covered_so_far
+            while remaining_missing:
+                min_hit = min(2, len(remaining_missing))
+                best_choice: tuple[int, int, set[str]] | None = None
+                for b_i, b_obj in enumerate(beats, 1):
+                    if (ev_no, b_i) in existing_set or not isinstance(b_obj, dict):
+                        continue
+                    if _s(b_obj.get("voice_kind")) not in ("dialogue", "narration"):
+                        continue
+                    vt = _s(b_obj.get("voice_text"))
+                    if not vt:
+                        continue
+                    hits = carrier_terms(vt) & remaining_missing
+                    if len(hits) < min_hit:
+                        continue
+                    cand_key = (-len(hits), b_i)
+                    if best_choice is None or cand_key < (-best_choice[0], best_choice[1]):
+                        best_choice = (len(hits), b_i, hits)
+                if best_choice is None:
+                    break
+                _, chosen_bi, chosen_hits = best_choice
+                existing_cars.append((ev_no, chosen_bi))
+                existing_set.add((ev_no, chosen_bi))
+                added.append({"event": ev_no, "beat": chosen_bi})
+                remaining_missing -= chosen_hits
         if added:
             fact["carriers"] = [{"event": e, "beat": b} for e, b in existing_cars]
             actions.append({
