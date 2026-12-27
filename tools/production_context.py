@@ -1186,10 +1186,8 @@ def _build_chapter_handoff_obj(
         revision=revision,
         rule_fingerprint=rule_fingerprint,
         prior_handoff=prior_hf,
+        episode_index=episode_index_of(chapter_dir),
     )
-    ep_idx = episode_index_of(chapter_dir)
-    if ep_idx is not None:
-        handoff_obj["episode_index"] = int(ep_idx)
     return handoff_obj
 
 

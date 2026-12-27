@@ -173,7 +173,8 @@ def native_opening_issues(source, contract):
     return issues
 
 
-def verify_next_initial(source, handoff, *, prior_source, prior_plan, prior_dir):
+def verify_next_initial(source, handoff, *, prior_source, prior_plan, prior_dir,
+                        current_dir=None, current_plan=None):
     """Validate next chapter's explicit opening; return consumed prior revision.
 
     Rebuild and compare against the prior commit rather than trusting the JSON
@@ -184,11 +185,29 @@ def verify_next_initial(source, handoff, *, prior_source, prior_plan, prior_dir)
         raise SpatialIrError("STALE_OR_TAMPERED_HANDOFF", "handoff", "Handoff no longer matches the prior commit")
     binding = expected["source_binding"]
     identity = _object(source.get("identity"), "identity", required=("book_name", "book_index", "chapter_index"))
+    from step01_script_gen.chapter_handoff import episode_index_of, prior_chapter_dir
+
+    previous = episode_index_of(prior_dir)
+    current = episode_index_of(current_dir) if current_dir is not None else None
+    if previous is not None or current is not None:
+        prev_ctx = prior_plan.get("episode_context") or {}
+        curr_ctx = (current_plan or {}).get("episode_context") or {}
+        same_chapter = current is not None and current > 1
+        if (current_dir is None or prior_chapter_dir(current_dir) != Path(prior_dir).resolve()
+                or (current is not None and (curr_ctx.get("episode_index") != current
+                    or plan_digest(current_plan) != source.get("plan_sha256")))
+                or (previous is not None and prev_ctx.get("episode_index") != previous)
+                or (same_chapter and (previous != current - 1
+                    or prev_ctx.get("episode_count") != curr_ctx.get("episode_count")))
+                or (not same_chapter and previous is not None and prev_ctx.get("episode_count") != previous)):
+            raise SpatialIrError("HANDOFF_IDENTITY_MISMATCH", "identity", "Expected adjacent episodes or terminal episode")
+    else:
+        same_chapter = False
     if (identity["book_name"] != binding["book_name"]
             or type(identity["book_index"]) is not int
             or identity["book_index"] != binding["book_index"]
             or type(identity["chapter_index"]) is not int
-            or identity["chapter_index"] != binding["chapter_index"] + 1):
+            or identity["chapter_index"] != binding["chapter_index"] + (0 if same_chapter else 1)):
         raise SpatialIrError("HANDOFF_IDENTITY_MISMATCH", "identity", "Expected next chapter of the same part")
     ledger = _replay(source, chapter=True)
     opening = ledger.shots[0].frames[0]

@@ -1,0 +1,307 @@
+"""V2 chapter planning and verified, serial execution through the Step01 CLI."""
+from __future__ import annotations
+
+from copy import deepcopy
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+from uuid import uuid4
+
+from shared import paths, presentation_contract
+from shared.config import resolve_novel_file
+from shared.plan_cache import plan_digest
+from step01_script_gen import episode_split as split
+from step01_script_gen.chapter_handoff import episode_index_of, prior_chapter_dir
+from .authoring import authoring_voice_index
+
+
+def _read(path):
+    obj = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(obj, dict):
+        raise ValueError(f"Invalid episode record: {path}")
+    return obj
+
+
+def _view(plan):
+    view, errors = presentation_contract.view_from_plan(plan)
+    if errors:
+        raise ValueError(f"Invalid episode projection: {errors}")
+    return view
+
+
+def verify_partition(base, schedule, subplans):
+    """Compare projected content after mapping local beat numbers back to the parent."""
+    parent = _view(base)
+    beats = parent["beats"]
+    positions = {beat["uid"]: i for i, beat in enumerate(beats, 1)}
+    facts = {f["uid"]: f for f in parent["frozen_facts"]}
+    seen_facts = set()
+    order = []
+    projected_uids = set()
+    voices = []
+    events = []
+
+    def signature(row):
+        return row["kind"], row["speaker_name"], row["delivery"]
+
+    for spec, plan in zip(schedule["episodes"], subplans, strict=True):
+        view = _view(plan)
+        if (view["frozen_events"] != spec["events"]
+                or spec["events"] != [parent["frozen_events"][i] for i in spec["event_indices"]]):
+            raise ValueError("Episode event projection changed")
+        events.extend(spec["event_indices"])
+        local = {}
+        for index, (uid, beat) in enumerate(zip(spec["beat_uids"], view["beats"], strict=True), 1):
+            if uid in projected_uids:
+                raise ValueError(f"Duplicate episode beat: {uid}")
+            projected_uids.add(uid)
+            key = uid if uid in positions else re.sub(r"_s[0-9]+$", "", uid)
+            pos = positions[key]
+            if any(beat.get(k) != beats[pos - 1].get(k) for k in ("text", "purpose", "evidence")):
+                raise ValueError(f"Episode beat changed: {uid}")
+            local[index] = pos
+            order.append(pos)
+        for f in view["frozen_facts"]:
+            if f["uid"] in facts:
+                if facts[f["uid"]] != f:
+                    raise ValueError(f"Episode fact changed: {f['uid']}")
+                seen_facts.add(f["uid"])
+        for row in authoring_voice_index(plan):
+            voices.append((tuple(local[b] for b in row["beats"]), signature(row), row["text"]))
+    if (seen_facts != facts.keys() or sorted(set(order)) != list(positions.values())
+            or order != sorted(order) or events != sorted(events)
+            or sorted(set(events)) != list(range(len(parent["frozen_events"])))):
+        raise ValueError("Incomplete episode coverage or out-of-order events")
+    # A long single beat may have legally split parts. Concatenate only within
+    # its original beat, retaining delivery, speaker and every spoken character.
+    for row in authoring_voice_index(base):
+        key = (tuple(row["beats"]), signature(row))
+        parts = [text for loc, sig, text in voices if (loc, sig) == key]
+        if not parts or "".join(parts) != row["text"]:
+            raise ValueError(f"Episode speech changed: {row['id']}")
+        voices = [v for v in voices if v[:2] != key]
+    if voices:
+        raise ValueError("Unexpected speech in episode projection")
+
+
+def _place_handoffs(base, schedule, plans):
+    if "required_handoffs" not in base:
+        return
+    beats = _view(base)["beats"]
+    locations = {uid: (i, j) for i, spec in enumerate(schedule["episodes"])
+                 for j, uid in enumerate(spec["beat_uids"], 1)}
+
+    def locate(ref):
+        if type(ref) is not int or not 1 <= ref <= len(beats) or beats[ref - 1]["uid"] not in locations:
+            raise ValueError(f"Missing or split handoff beat: {ref}")
+        return locations[beats[ref - 1]["uid"]]
+
+    if not isinstance(base["required_handoffs"], list):
+        raise ValueError("Invalid required_handoffs")
+    # plan_from_view retains plan_basis extras with their chapter-wide indices.
+    for plan in plans:
+        plan.pop("required_handoffs", None)
+    for goal in deepcopy(base["required_handoffs"]):
+        index, goal["beat_ref"] = locate(goal["beat_ref"])
+        if "allow_followup_placement" in goal:
+            follow = goal["allow_followup_placement"]
+            other, follow["beat_ref"] = locate(follow["beat_ref"])
+            if other != index:
+                raise ValueError("Handoff and follow-up placement cross an episode boundary")
+        plans[index].setdefault("required_handoffs", []).append(goal)
+
+
+def prepare_episodes(base, novel, identity, prior_revision):
+    from .production import admit_production_plan
+
+    schedule = split.plan_episodes(novel, base)
+    count = schedule["episode_count"]
+    if schedule["over_max_count_cap"] or count > schedule["bounds"]["max_count"]:
+        raise ValueError(f"Episode count exceeds configured maximum: {count}")
+    if count == 1:
+        return schedule, []
+    plans = []
+    for spec in schedule["episodes"]:
+        if spec["est_sec"] > schedule["bounds"]["hard_max_sec"]:
+            raise ValueError(f"Episode exceeds hard limit: {spec['episode_index']}")
+        plans.append(split.build_episode_subplan(base, spec, novel, episode_count=count))
+    _place_handoffs(base, schedule, plans)
+    for spec, plan in zip(schedule["episodes"], plans, strict=True):
+        admit_production_plan(plan, novel, expected_scope={**identity, "chapter": identity["chapter_index"]})
+        spec["plan_sha256"] = plan_digest(plan)
+    verify_partition(base, schedule, plans)
+    schedule["v2"] = {"identity": identity, "plan": base, "plan_sha256": plan_digest(base),
+                      "prior_handoff_revision": prior_revision}
+    return schedule, plans
+
+
+def read_schedule(directory):
+    path = directory / paths.EPISODE_PLAN_FILENAME
+    if not path.exists():
+        return None
+    schedule = _read(path)
+    if "v2" not in schedule:
+        if schedule.get("episode_count") == 1:
+            return None
+        raise ValueError(f"Refusing to overwrite an unrelated episode plan: {path}")
+    parent = schedule["v2"]
+    if not isinstance(parent.get("plan"), dict) or plan_digest(parent["plan"]) != parent.get("plan_sha256"):
+        raise ValueError("Invalid frozen episode parent plan")
+    return schedule
+
+
+def verify_child(directory, plan, identity, novel_digest, prior_revision):
+    index = episode_index_of(directory)
+    context = (plan or {}).get("episode_context") or {}
+    if index is None:
+        if context:
+            raise ValueError("Episode subplan cannot be published at chapter scope")
+        return
+    if (type(context.get("episode_index")) is not int or context["episode_index"] != index
+            or type(context.get("episode_count")) is not int or not 1 <= index <= context["episode_count"]):
+        raise ValueError(f"Missing or mismatched episode subplan: {directory}")
+    path = directory.parent / paths.EPISODE_PLAN_FILENAME
+    schedule = _read(path)
+    spec = schedule["episodes"][index - 1]
+    if (schedule["episode_count"] != context["episode_count"] or schedule["novel_sha256"] != novel_digest
+            or any(context.get(k) != spec[k] for k in ("episode_index", "event_indices", "events"))):
+        raise ValueError("Episode source or position mismatch")
+    if "v2" in schedule:
+        parent = schedule["v2"]
+        if (parent["identity"] != identity or plan_digest(parent["plan"]) != parent["plan_sha256"]
+                or schedule["episodes"][index - 1]["plan_sha256"] != plan_digest(plan)
+                or (index == 1 and parent["prior_handoff_revision"] != prior_revision)):
+            raise ValueError("Episode plan binding mismatch")
+        if index > 1:
+            previous = prior_chapter_dir(directory)
+            if _verified_revision(previous, schedule["episodes"][index - 2]["plan_sha256"]) != prior_revision:
+                raise ValueError("Episode predecessor changed")
+
+
+def verify_published_episode(directory, plan, handoff):
+    from .production import DIRECTOR_HANDOFF_FILENAME
+
+    schedule = _read(directory.parent / paths.EPISODE_PLAN_FILENAME)
+    index = episode_index_of(directory)
+    context = plan.get("episode_context") or {}
+    if (context.get("episode_index") != index or context.get("episode_count") != schedule["episode_count"]
+            or handoff != _read(directory / DIRECTOR_HANDOFF_FILENAME)):
+        raise ValueError(f"Invalid published episode: {directory}")
+    if "v2" in schedule:
+        spec = schedule["episodes"][index - 1]
+        if (spec["episode_index"] != index or spec["plan_sha256"] != plan_digest(plan)
+                or _read(directory / paths.EPISODE_SUBPLAN_FILENAME) != plan):
+            raise ValueError(f"Stale published episode: {directory}")
+
+
+def _verified_revision(directory, digest):
+    from .production import load_prior_handoff_context
+
+    ctx = load_prior_handoff_context(directory)
+    if ctx["mode"] != "v2" or plan_digest(ctx["prior_plan"]) != digest:
+        raise ValueError(f"Episode commit does not match its bound plan and handoff: {directory}")
+    return ctx["prior_handoff_revision"]
+
+
+def usage_path(directory):
+    return paths.chapter_runtime_dir_at(directory) / "episode_usage.json"
+
+
+def _charge_child(budget, guard, usage, run_id):
+    if usage.get("run_id") != run_id:
+        raise ValueError("Missing current episode usage")
+    counts = usage["counts"]
+    if counts.keys() != budget.counts.keys() or any(type(v) is not int or v < 0 for v in counts.values()):
+        raise ValueError("Invalid episode call counters")
+    for kind, amount in counts.items():
+        for _ in range(amount):
+            budget.consume(kind, detail=run_id)
+    if guard is not None:
+        for key in ("logical_calls", "http_attempts", "responses_received"):
+            totals = getattr(guard, key)
+            for phase, amount in usage["outbound_guard"][key].items():
+                if type(amount) is not int or amount < 0:
+                    raise ValueError("Invalid episode outbound counters")
+                totals[phase] = totals.get(phase, 0) + amount
+
+
+def dispatch(directory, schedule, plans, novel, budget, guard, child_options):
+    from .production import DIRECTOR_HANDOFF_FILENAME, _outbound_guard_snapshot
+
+    parent = schedule["v2"]
+    identity = parent["identity"]
+    chapter, book = identity["chapter_index"], identity["book_index"]
+    path = paths.episode_plan_file(chapter, book)
+    if guard is not None and (guard.phase_logical or guard.phase_attempts or guard._transport is not None):
+        raise ValueError("Cannot bypass an in-process transport or per-phase guard in episode subprocesses")
+    if path.parent.resolve() != directory.resolve() or paths.book_name() != identity["book_name"]:
+        raise ValueError("Episode output differs from active run scope")
+    existing = read_schedule(directory)
+    if existing is not None and existing != schedule:
+        raise ValueError("Episode plan, scope, configuration or prior revision changed")
+    for index, plan in enumerate(plans, 1):
+        ep = paths.episode_dir(index, chapter=chapter, book=book)
+        if ep.resolve().parent != directory.resolve() or ep.resolve().name != ep.name:
+            raise ValueError(f"Invalid episode output: {ep}")
+        sub = ep / paths.EPISODE_SUBPLAN_FILENAME
+        if sub.exists() and _read(sub) != plan:
+            raise ValueError(f"Conflicting episode subplan: {sub}")
+        if (ep / paths.STEP01_COMMIT_FILENAME).exists() and (not sub.is_file() or not existing):
+            raise ValueError(f"Episode commit without bound subplan: {ep}")
+    if not existing:
+        split.write_episode_plan(path, schedule)
+    results = []
+
+    def run(index, sub, plan, argv, env):
+        ep = sub.parent
+        manifest = ep / paths.STEP01_COMMIT_FILENAME
+        prior_status = _read(manifest)["status"] if manifest.exists() else None
+        if prior_status not in (None, "BLOCK", "COMMITTED"):
+            raise ValueError(f"Unrecognized episode commit: {manifest}")
+        reused = prior_status == "COMMITTED"
+        if not reused and (ep / "step01_adoption.json").exists():
+            raise ValueError(f"Episode adoption receipt without valid commit: {ep}")
+        if not reused:
+            limits = [budget.remaining]
+            if guard is not None:
+                limits.extend([guard.remaining_attempts(), guard.remaining_logical()])
+            remaining = min((v for v in limits if v is not None), default=None)
+            if remaining is not None:
+                if remaining <= 0:
+                    raise RuntimeError(f"Chapter call budget exhausted before episode {index}")
+                env["STEP01_V2_MAX_TOTAL_CALLS"] = str(remaining)
+            if not sub.exists():
+                split.write_episode_plan(sub, plan)
+            run_id = uuid4().hex
+            env.update(child_options, STEP01_RUN_ID=run_id, STEP01_ENGINE="v2", STEP01_V2_ANALYZE_SCENES="0")
+            proc = subprocess.run(argv, env=env, check=False)
+            if not usage_path(ep).is_file():
+                raise RuntimeError(f"Episode {index} exited {proc.returncode} without usage report")
+            usage = _read(usage_path(ep))
+            _charge_child(budget, guard, usage, run_id)
+            if proc.returncode:
+                return proc.returncode
+        committed = _read(manifest)
+        if not reused and committed.get("run_id") != run_id:
+            raise ValueError(f"Unexpected episode commit run: {ep}")
+        previous = results[-1]["revision"] if results else parent["prior_handoff_revision"]
+        if committed.get("prior_handoff_revision", "") != previous:
+            raise ValueError(f"Stale episode predecessor: {ep}")
+        revision = _verified_revision(ep, plan_digest(plan))
+        results.append({"episode_index": index, "revision": revision, "reused": reused,
+                        "chapter_dir": str(ep), "plan_sha256": plan_digest(plan)})
+        return 0
+
+    split.dispatch_split_episodes(
+        schedule, parent["plan"], novel, ep_plan_path=path, chapter=chapter, book=book,
+        novel_file=resolve_novel_file(), python_exe=sys.executable, presentation_mode=schedule["mode"],
+        prepared_subplans=plans, episode_runner=run,
+    )
+    last = results[-1]
+    return {"status": "COMMITTED", "episode_count": len(results), "episodes": results,
+            "revision": last["revision"], "plan_sha256": parent["plan_sha256"],
+            "episode_plan_path": str(path), "call_counters": budget.snapshot(),
+            "outbound_guard": _outbound_guard_snapshot(guard), "next_handoff_ready": True,
+            "next_handoff_path": str(Path(last["chapter_dir"]) / DIRECTOR_HANDOFF_FILENAME)}

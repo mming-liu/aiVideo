@@ -182,8 +182,8 @@ def test_conflicting_mouth_action_is_blocked_by_existing_speech_gate():
 
 
 
-@pytest.mark.parametrize("version", [1, 2])
-def test_real_isolated_commit_binds_versioned_handoff(tmp_path, version):
+@pytest.mark.parametrize("version,episode", [(1, False), (2, False), (2, True)])
+def test_real_isolated_commit_binds_versioned_handoff(tmp_path, version, episode):
     """The semantic service alone is stubbed; no stub files can reach formal output."""
     import os
     import subprocess
@@ -201,6 +201,9 @@ def test_real_isolated_commit_binds_versioned_handoff(tmp_path, version):
         source_frames = [source_frames["first"], *source_frames["samples"], source_frames["last"]]
     for frame in source_frames:
         frame["framing"] = {"space_id": "hall", "coverage": "full"}
+    if episode:
+        plan["episode_context"] = {"episode_index": 1, "episode_count": 2}
+        ir["plan_sha256"] = plan_digest(plan)
     (tmp_path / "trial.json").write_text(json.dumps([ir, plan], ensure_ascii=False), encoding="utf-8")
     env = dict(os.environ, PYTHONPATH=str(root), PYTHONUTF8="1", PYTHONDONTWRITEBYTECODE="1",
                OUTPUT_BASE=str(tmp_path / "output"), BOOK_NAME=ir["identity"]["book_name"],
@@ -209,9 +212,17 @@ def test_real_isolated_commit_binds_versioned_handoff(tmp_path, version):
                DURATION_MIN_SEC="12", DURATION_TARGET_MIN_SEC="15",
                DURATION_TARGET_MAX_SEC="22", DURATION_MAX_SEC="30",
                STEP01_LOG_PATH=str(tmp_path / "step01.log"), FORCE_REGEN="1")
+    if episode:
+        env.update(STEP01_EPISODE="1", EPISODE_DIR=str(tmp_path / "output" / env["NOVEL_NAME"]
+                   / ("part_01_" + env["BOOK_NAME"]) / "chapter_001" / "ep_01"))
     proc = subprocess.run([sys.executable, "-B", "-c", _COMMIT_CHILD], cwd=tmp_path,
                           env=env, capture_output=True, text=True, encoding="utf-8", timeout=90)
     assert proc.returncode == 0, proc.stdout[-2500:] + proc.stderr[-4000:]
+    if episode:
+        env.update(STEP01_EPISODE="2", EPISODE_DIR=str(Path(env["EPISODE_DIR"]).with_name("ep_02")))
+        proc = subprocess.run([sys.executable, "-B", "-c", _COMMIT_CHILD], cwd=tmp_path,
+                              env=env, capture_output=True, text=True, encoding="utf-8", timeout=90)
+        assert proc.returncode == 0, proc.stdout[-2500:] + proc.stderr[-4000:]
 
 
 _COMMIT_CHILD = """
@@ -294,11 +305,21 @@ with patch.object(socket.socket, "connect", offline), patch.object(audit, "run_s
         assert not (directory / "step01_adoption.json").exists()
         calls.clear()
     supplied = {k: copy.deepcopy(plan[k]) for k in reversed(plan)}
+    prior = ""
+    if directory.name == "ep_02":
+        prior = json.loads((directory.parent / "ep_01" / "step01_commit.json").read_text(encoding="utf-8"))["script_revision"]
     saved, result = main._commit_step01_outputs(candidate, source_text, plan=supplied, bind_identity=True,
-                                                prior_handoff_revision="", director_repair=session)
+                                                prior_handoff_revision=prior, director_repair=session)
 assert result["status"] == "COMMITTED", (result["detail"], result.get("blocking"))
 assert len(calls) == 1, calls
 verified = build_bound_handoff(ir, plan, directory)
+if plan.get("episode_context"):
+    from step01_v2.episodes import _verified_revision
+    (directory / "director_ir.json").write_text(json.dumps(ir), encoding="utf-8")
+    (directory / "director_handoff.json").write_text(json.dumps(verified), encoding="utf-8")
+    if directory.name == "ep_01":
+        (directory.parent / "episode_plan.json").write_text(json.dumps({"episode_count": 2}), encoding="utf-8")
+    assert _verified_revision(directory, plan_digest(plan)) == result["revision"]
 assert verified["source_binding"]["script_revision"] == result["revision"]
 assert verified["source_binding"]["chapter_index"] == 1
 assert verified["props"]["tray"]["location"]["space_id"] == "hall"
@@ -313,12 +334,38 @@ following["initial"]["props"] = {
     key: {k: v for k, v in prop.items() if k != "label"} for key, prop in verified["props"].items()
 }
 args = dict(prior_source=ir, prior_plan=plan, prior_dir=directory)
+if directory.name == "ep_02":
+    from step01_v2.handoff import read_chapter_history
+    next_dir = directory.parent.parent / "chapter_002"
+    predecessor, history = read_chapter_history(next_dir, following["identity"])
+    assert predecessor == directory and [h["episode_index"] for h in history] == [1, 2]
+    args.update(current_dir=next_dir)
+elif directory.name == "ep_01":
+    from step01_v2.handoff import read_chapter_history
+    following["identity"]["chapter_index"] = 1
+    next_dir = directory.parent / "ep_02"
+    next_plan = dict(plan, episode_context={"episode_index": 2, "episode_count": 2})
+    following["plan_sha256"] = plan_digest(next_plan)
+    args.update(current_dir=next_dir, current_plan=next_plan)
+    predecessor, history = read_chapter_history(next_dir, following["identity"])
+    assert predecessor == directory and history[-1]["source_binding"]["episode"] == "ep_01"
+    try:
+        verify_next_initial(following, verified, **dict(args, current_dir=directory.parent / "ep_03"))
+    except SpatialIrError as exc:
+        assert exc.code == "HANDOFF_IDENTITY_MISMATCH"
+    else:
+        raise AssertionError("accepted skipped episode")
+    assert verify_next_initial(following, verified, **args) == result["revision"]
+    Path("first-initial.json").write_text(json.dumps(ir["initial"]), encoding="utf-8")
+    Path("trial.json").write_text(json.dumps([following, next_plan]), encoding="utf-8")
+    raise SystemExit(0)
 assert verify_next_initial(following, verified, **args) == result["revision"]
 for field, bad, expected in (
     ("identity", {**following["identity"], "chapter_index": 3}, "HANDOFF_IDENTITY_MISMATCH"),
     ("identity", {**following["identity"], "book_name": "other"}, "HANDOFF_IDENTITY_MISMATCH"),
     ("identity", {**following["identity"], "book_index": 2}, "HANDOFF_IDENTITY_MISMATCH"),
-    ("initial", ir["initial"], "HANDOFF_STATE_MISMATCH"),
+    ("initial", json.loads(Path("first-initial.json").read_text(encoding="utf-8"))
+     if directory.name == "ep_02" else ir["initial"], "HANDOFF_STATE_MISMATCH"),
 ):
     changed = copy.deepcopy(following)
     changed[field] = bad

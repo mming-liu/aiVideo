@@ -1071,6 +1071,8 @@ def dispatch_split_episodes(
     presentation_mode: str = "",
     console_func=None,
     timing_mark_func=None,
+    prepared_subplans: list[dict] | None = None,
+    episode_runner=None,
 ) -> list[tuple[int, str, float]]:
     """顺序生成并提交拆分后的 ``ep_01..ep_0N``，全集均要求达标 ``COMMITTED``."""
     import os
@@ -1103,11 +1105,12 @@ def dispatch_split_episodes(
         ep_idx = int(ep_spec["episode_index"])
         ep_dir = _paths.episode_dir(ep_idx, chapter=chapter, book=book)
         ep_dir.mkdir(parents=True, exist_ok=True)
-        sub_plan = build_episode_subplan(
+        sub_plan = prepared_subplans[ep_idx - 1] if prepared_subplans is not None else build_episode_subplan(
             base_outline, ep_spec, novel_text, episode_count=ep_count,
         )
         subplan_file = ep_dir / _paths.EPISODE_SUBPLAN_FILENAME
-        write_episode_plan(subplan_file, sub_plan)
+        if episode_runner is None:
+            write_episode_plan(subplan_file, sub_plan)
 
         bounds = compute_episode_duration_bounds(ep_spec.get("est_sec"))
         child_env = prepare_episode_subprocess_env(
@@ -1135,11 +1138,14 @@ def dispatch_split_episodes(
             f"  [EPISODE {ep_idx}/{ep_count}] 启动 (预估 {float(ep_spec.get('est_sec') or 0):.1f}s, "
             f"{len(ep_spec.get('events') or [])} 事件) → {ep_dir.name}"
         )
-        proc = subprocess.run(argv, env=child_env, check=False)
+        if episode_runner is None:
+            returncode = subprocess.run(argv, env=child_env, check=False).returncode
+        else:
+            returncode = episode_runner(ep_idx, subplan_file, sub_plan, argv, child_env)
         status, detail = episode_commit_status(ep_dir)
-        if proc.returncode != 0 or status != "COMMITTED":
+        if returncode != 0 or status != "COMMITTED":
             raise RuntimeError(
-                f"第 {ep_idx}/{ep_count} 集执行失败 (exit={proc.returncode}, status={status}): {detail}"
+                f"第 {ep_idx}/{ep_count} 集执行失败 (exit={returncode}, status={status}): {detail}"
             )
         results_summary.append((ep_idx, status, float(ep_spec.get("est_sec") or 0)))
         prior_ep_dir = ep_dir

@@ -455,6 +455,7 @@ def admit_production_plan(
     expected_plan_sha256: str | None = None,
     expected_novel_sha256: str | None = None,
     expected_scope: dict | None = None,
+    chapter_budget_sec: float | None = None,
 ) -> dict:
     """Unified production plan admission gate (R11 WP0).
 
@@ -496,7 +497,8 @@ def admit_production_plan(
 
     from step01_script_gen.orchestrator.outline_structure import plan_acceptance_problems
 
-    acc_problems = plan_acceptance_problems(frozen_plan, novel_text)
+    planning = {} if chapter_budget_sec is None else {"budget_max": chapter_budget_sec}
+    acc_problems = plan_acceptance_problems(frozen_plan, novel_text, **planning)
     if acc_problems:
         raise ValueError(f"Frozen plan failed acceptance gate: {acc_problems}")
 
@@ -511,6 +513,11 @@ def admit_production_plan(
         "required_facts": list(plan_copy.get("required_facts") or []),
         "admitted": True,
     }
+    # Parent outlines are never authored. Re-admit each actual production unit
+    # (including an unsplit chapter) under the ordinary single-episode contract.
+    if chapter_budget_sec is not None:
+        bundle["admitted"] = False
+        return bundle
     exec_problems = validate_plan_executability(bundle)
     if exec_problems:
         raise ValueError(f"Frozen plan failed executability gate: {exec_problems}")
@@ -535,6 +542,7 @@ def prepare_frozen_plan(
     character_address_forms=None,
     replan_feedback: list[dict] | None = None,
     budget: CallBudget | None = None,
+    chapter_budget_sec: float | None = None,
 ) -> dict:
     """Bind a frozen plan (existing, digest-bound file, or freshly planned) and its deterministic voice index."""
     actual_novel_sha = _novel_sha256(novel_text)
@@ -583,6 +591,8 @@ def prepare_frozen_plan(
             "known_characters": known_characters,
             "character_address_forms": character_address_forms,
         }
+        if chapter_budget_sec is not None:
+            outline_kwargs["budget_max"] = chapter_budget_sec
         if replan_feedback:
             outline_kwargs["replan_feedback"] = deepcopy(replan_feedback)
         result = generate_lightweight_outline_result(novel_text, **outline_kwargs)
@@ -626,6 +636,7 @@ def prepare_frozen_plan(
             expected_plan_sha256=expected_plan_sha256,
             expected_novel_sha256=expected_novel_sha256,
             expected_scope=expected_scope,
+            chapter_budget_sec=chapter_budget_sec,
         )
 
     digest = plan_digest(frozen_plan)
@@ -676,6 +687,10 @@ def load_prior_handoff_context(
                 script_revision=str(manifest.get("script_revision") or ""),
             )
         handoff = build_bound_handoff(prior_source, prior_plan, directory)
+        from step01_script_gen.chapter_handoff import episode_index_of
+        if episode_index_of(directory) is not None:
+            from .episodes import verify_published_episode
+            verify_published_episode(directory, prior_plan, handoff)
         return {
             "mode": "v2",
             "handoff": handoff,
@@ -1528,6 +1543,15 @@ def build_author_user_prompt(
         "voice_budget_estimate": plan_voice_floor_budget(plan_bundle),
         "single_shot_max_sec": single_shot_max_sec,
     }
+    outline = plan_bundle.get("plan") or {}
+    if outline.get("episode_context"):
+        payload["episode_context"] = outline["episode_context"]
+        payload["episode_rule"] = (
+            "只拍本集所列事件、节拍与声音。整章原文仅供核对，不提前演出后集内容，不重复前集剧情。"
+            "所有引用使用本集编号，首帧承接已验证的前集或前章交接。"
+        )
+        if outline.get("required_handoffs"):
+            payload["required_handoffs"] = outline["required_handoffs"]
     if prior_handoff is not None:
         payload["prior_handoff"] = prior_handoff
     if chapter_context is not None:
@@ -2695,6 +2719,16 @@ def run_v2_chapter_pipeline(
     finally:
         if _we_installed_guard:
             _outbound_guard.install(_prev_guard)
+        if os.environ.get("STEP01_EPISODE") and os.environ.get("STEP01_RUN_ID"):
+            from .episodes import usage_path
+            from step01_script_gen.chapter_handoff import episode_index_of
+            if episode_index_of(target_dir) is not None:
+                usage = usage_path(target_dir)
+                usage.parent.mkdir(parents=True, exist_ok=True)
+                _persist_json_atomic(usage, {
+                    "run_id": evidence["run_id"], "counts": budget.counts,
+                    "outbound_guard": _outbound_guard_snapshot(_active_guard),
+                })
 
 
 def _run_v2_chapter_pipeline_inner(
@@ -2776,10 +2810,27 @@ def _run_v2_chapter_pipeline_inner(
     )
 
     from step01_script_gen.orchestrator.commit import _commit_step01_outputs
+    from shared.config import episode_split_enabled, episode_split_settings
+    from step01_script_gen.chapter_handoff import episode_index_of
+    from . import episodes
+
+    child_index = episode_index_of(target_dir)
+    split_parent = child_index is None and episode_split_enabled()
+    chapter_budget_sec = None
+    saved_schedule = None
+    if split_parent:
+        settings = episode_split_settings()
+        chapter_budget_sec = settings["hard_max_sec"] * settings["max_count"]
+        saved_schedule = episodes.read_schedule(target_dir)
+        if saved_schedule and plan is None and preset_plan_path is None:
+            plan = saved_schedule["v2"]["plan"]
+    if child_index is not None and plan is None and preset_plan_path is None:
+        raise ValueError(f"Missing frozen episode subplan: {target_dir}")
 
     # Only injected author + sink pairs may exercise a partial, unbound IR fixture.
     # A real source-bound plan must be admitted even during frozen replay.
-    production_plan = (commit_fn is None or commit_fn is _commit_step01_outputs
+    production_plan = (split_parent or child_index is not None
+                       or commit_fn is None or commit_fn is _commit_step01_outputs
                        or (author_fn is None and author_skeleton_fn is None)
                        or bool(((plan or {}).get("lightweight_plan") or {}).get("novel_digest")))
     plan_bundle = prepare_frozen_plan(
@@ -2796,9 +2847,32 @@ def _run_v2_chapter_pipeline_inner(
         model=model,
         replan_feedback=replan_feedback,
         budget=budget,
+        chapter_budget_sec=chapter_budget_sec,
     )
     frozen_plan = plan_bundle["plan"]
     evidence.update(plan=deepcopy(frozen_plan), plan_sha256=plan_bundle["plan_sha256"])
+    if child_index is not None or "episode_context" in frozen_plan:
+        episodes.verify_child(target_dir, frozen_plan, identity, _novel_sha256(novel_text), prior_handoff_revision)
+    if split_parent:
+        schedule, plans = episodes.prepare_episodes(frozen_plan, novel_text, identity, prior_handoff_revision)
+        if saved_schedule and schedule != saved_schedule:
+            raise ValueError("Frozen chapter episode schedule changed")
+        if plans:
+            if (any(cb is not None for cb in (author_fn, author_skeleton_fn, author_details_fn,
+                                             compile_patch_fn, audit_patch_fn, baseline_package))
+                    or commit_fn not in (None, _commit_step01_outputs) or not verify_next_handoff):
+                raise ValueError("Cannot transfer injected pipeline callbacks to production episode processes")
+            from shared.config import AGENT_PLAN_TEXT_MODEL
+            if ((model and model != AGENT_PLAN_TEXT_MODEL)
+                    or (audit_model and audit_model != os.getenv("AUDIT_TEXT_MODEL", AGENT_PLAN_TEXT_MODEL))
+                    or (compile_limit, audit_limit, max_compile_resume_rounds) != (4, 2, 2)):
+                raise ValueError("Episode child CLI cannot preserve these model or repair overrides")
+            options = {"STEP01_V2_AUTHOR_RETRIES": str(author_retries),
+                       "STEP01_V2_ALLOW_TIME_JUMP": str(int(allow_time_jump))}
+            if two_stage_author is not None:
+                options["STEP01_V2_TWO_STAGE_AUTHOR"] = str(int(two_stage_author))
+            return episodes.dispatch(target_dir, schedule, plans, novel_text, budget, active_guard, options)
+        plan_bundle = admit_production_plan(frozen_plan, novel_text)
     exec_problems = list(plan_bundle.get("executability_problems") or [])
     if exec_problems:
         if plan is None and preset_plan_path is None and int(replan_limit) > 0:
@@ -3251,6 +3325,8 @@ def _run_v2_chapter_pipeline_inner(
                             prior_source=prior_ctx["prior_source"],
                             prior_plan=prior_ctx["prior_plan"],
                             prior_dir=prior_ctx["prior_dir"],
+                            current_dir=target_dir,
+                            current_plan=frozen_plan,
                         )
                     else:
                         verify_next_initial_from_v1(
@@ -3518,6 +3594,15 @@ def _run_v2_chapter_pipeline_inner(
         ir_path_in_txn = pub_dir / DIRECTOR_IR_FILENAME
         handoff_path_in_txn = pub_dir / DIRECTOR_HANDOFF_FILENAME
         try:
+            if child_index is not None:
+                episodes.verify_child(pub_dir, frozen_plan, identity, _novel_sha256(novel_text),
+                                      prior_handoff_revision)
+                if prior_ctx and prior_ctx["mode"] == "v2":
+                    verify_next_initial(
+                        final_ir_in_txn, prior_ctx["handoff"], prior_source=prior_ctx["prior_source"],
+                        prior_plan=prior_ctx["prior_plan"], prior_dir=prior_ctx["prior_dir"],
+                        current_dir=pub_dir, current_plan=frozen_plan,
+                    )
             if not can_recheck and plan_digest(saved_script) != candidate_pkg["script_sha256"]:
                 if problems := final_candidate_check(saved_script):
                     raise ValueError(f"Final director candidate rejected: {problems}")

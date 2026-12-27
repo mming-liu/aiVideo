@@ -65,6 +65,7 @@ os.environ["OUTPUT_BASE"] = str(_TMP_OUT)
 for _k, _v in (
         ("DURATION_MIN_SEC", "60"),
         ("DURATION_MAX_SEC", "120"),
+        ("EPISODE_SPLIT_ENABLED", "0"),
         ("DURATION_TARGET_MIN_SEC", "85"),
         ("DURATION_TARGET_MAX_SEC", "110"),
         ("STEP01_TOTAL_BUDGET_SEC", "1200"),

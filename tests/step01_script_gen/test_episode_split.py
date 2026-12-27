@@ -505,3 +505,132 @@ def test_dispatch_split_episodes_sequential_and_abort_on_block(isolated_env, mon
     assert calls[1]["env"]["STEP01_PRIOR_EPISODE_DIR"] == str(shared_paths.episode_dir(1, chapter=1, book=1))
     assert (shared_paths.episode_dir(1, chapter=1, book=1) / "episode_subplan.json").is_file()
     assert (shared_paths.episode_dir(2, chapter=1, book=1) / "episode_subplan.json").is_file()
+
+
+def _v2_split_input(monkeypatch, directory, count=3):
+    monkeypatch.setenv("EPISODE_SPLIT_ENABLED", "1")
+    monkeypatch.setenv("EPISODE_TARGET_COMFORT_SEC", "65")
+    novel, plan = _make_outline_from_events([
+        (f"核对第{i}批物资", [
+            (f"甲把第{i}批的第{j}个箱子推到门口。", f"甲移动第{i}批第{j}箱", "none", "", "")
+            for j in range(20)
+        ] + [(f"甲说：“第{i}批核对完毕。”", "甲报告核对结果", "dialogue", f"第{i}批核对完毕。", "甲")])
+        for i in range(1, count + 1)
+    ])
+    write_plan_deliveries(plan, {f"D{i}": "spoken" for i in range(1, count + 1)})
+    source = directory / "input.txt"
+    source.write_text(novel, encoding="utf-8")
+    monkeypatch.setenv("NOVEL_FILE", str(source))
+    return dict(identity={"book_index": 1, "book_name": "第一卷", "chapter_index": 1},
+                novel_text=novel, chapter_dir=shared_paths.chapter_dir(), plan=plan)
+
+
+def test_v2_dispatch_budget_stop_resume_and_subplan_identity(isolated_env, monkeypatch):
+    from step01_v2 import production, episodes
+
+    args = _v2_split_input(monkeypatch, isolated_env)
+    calls = []
+    outlines = []
+
+    def planner(novel_text, **kw):
+        outlines.append(kw["budget_max"])
+        return {"executable": True, "plan": args["plan"]}
+
+    def child(argv, *, env, check):
+        i = int(env["STEP01_EPISODE"])
+        calls.append((i, int(env["STEP01_V2_MAX_TOTAL_CALLS"])))
+        assert env["STEP01_ENGINE"] == "v2" and env["EPISODE_SPLIT_ENABLED"] == "0"
+        assert "--episode" in argv
+        directory = Path(env["EPISODE_DIR"])
+        sub, _ = es.load_episode_subplan(directory, args["novel_text"])
+        assert sub["episode_context"]["episode_index"] == i
+        ok = len(calls) != 2
+        es.write_episode_plan(directory / "step01_commit.json", {
+            "status": "COMMITTED" if ok else "BLOCK",
+            "run_id": env["STEP01_RUN_ID"],
+            "prior_handoff_revision": str(i - 1) if i > 1 else "",
+        })
+        es.write_episode_plan(episodes.usage_path(directory), {
+            "run_id": env["STEP01_RUN_ID"], "counts": dict(production.CallBudget().counts, author=1),
+            "outbound_guard": {"logical_calls": {"other": 1}, "http_attempts": {"other": 2},
+                               "responses_received": {"other": 1}},
+        })
+        return subprocess.CompletedProcess(argv, 0 if ok else 1)
+
+    monkeypatch.setattr(lw, "generate_lightweight_outline_result", planner)
+    monkeypatch.setattr(subprocess, "run", child)
+    monkeypatch.setattr(episodes, "_verified_revision", lambda d, digest: str(ch_handoff.episode_index_of(d)))
+    fresh = dict(args, plan=None)
+    with pytest.raises(RuntimeError, match="2/3"):
+        production.run_v2_chapter_pipeline(**fresh, max_total_calls=5)
+    assert calls == [(1, 4), (2, 3)]
+    assert not shared_paths.episode_dir(3).exists()
+    result = production.run_v2_chapter_pipeline(**fresh, max_total_calls=5)
+    assert result["status"] == "COMMITTED"
+    assert [r["reused"] for r in result["episodes"]] == [True, False, False]
+    assert calls[2:] == [(2, 5), (3, 3)]
+    assert result["call_counters"]["total_model_calls"] == 2
+    assert result["outbound_guard"]["http_attempts"] == {"other": 4}
+    assert production.run_v2_chapter_pipeline(**fresh, max_total_calls=0)["call_counters"]["total_model_calls"] == 0
+    assert outlines == [shared_config.DURATION_MAX_SEC * 4]
+    assert not (args["chapter_dir"] / "step01_commit.json").exists()
+    sub = shared_paths.episode_dir(2) / shared_paths.EPISODE_SUBPLAN_FILENAME
+    es.write_episode_plan(sub, es.load_episode_plan(shared_paths.episode_dir(1) / sub.name))
+    with pytest.raises(ValueError, match="Conflicting episode"):
+        production.run_v2_chapter_pipeline(**fresh)
+    assert len(calls) == 4
+
+
+def test_v2_split_limit_and_missing_episode_fail_before_author(isolated_env, monkeypatch):
+    from step01_v2 import production
+
+    args = _v2_split_input(monkeypatch, isolated_env)
+    monkeypatch.setenv("EPISODE_MAX_COUNT", "1")
+    with pytest.raises(ValueError, match="maximum"):
+        production.run_v2_chapter_pipeline(**args, max_total_calls=0)
+    assert not shared_paths.episode_plan_file().exists()
+    with pytest.raises(ValueError, match="Missing frozen episode"):
+        production.run_v2_chapter_pipeline(**dict(args, plan=None, chapter_dir=shared_paths.episode_dir(1)),
+                                           max_total_calls=0)
+
+
+def test_v2_single_and_disabled_keep_chapter_scope(isolated_env, monkeypatch):
+    from step01_v2 import production
+
+    args = _v2_split_input(monkeypatch, isolated_env, count=1)
+    for flag in ("1", "0"):
+        monkeypatch.setenv("EPISODE_SPLIT_ENABLED", flag)
+        with pytest.raises(production.CallBudgetExhausted, match="before author"):
+            production.run_v2_chapter_pipeline(**args, max_total_calls=0)
+        assert not shared_paths.episode_plan_file().exists()
+        assert not shared_paths.episode_dir(1).exists()
+
+
+def test_v2_handoffs_project_only_to_owner_episode(isolated_env, monkeypatch):
+    from step01_v2 import episodes, production
+    from copy import deepcopy
+
+    args = _v2_split_input(monkeypatch, isolated_env, count=2)
+    plan, novel = args["plan"], args["novel_text"]
+    start = len(plan["shot_beats"]) // 2 + 1
+    goal = {"id": "transfer", "prop_id": "package", "giver_id": "a", "receiver_id": "b",
+            "reach": {"giver": {"space_id": "gate", "region_id": "left"},
+                      "receiver": {"space_id": "gate", "region_id": "right"}},
+            "beat_ref": start, "allow_followup_placement": {
+                "beat_ref": start + 1, "location": {"space_id": "gate", "region_id": "left"}}}
+    plan["required_handoffs"] = [goal]
+    schedule, plans = episodes.prepare_episodes(plan, novel, args["identity"], "")
+    assert "required_handoffs" not in plans[0]
+    mapped, = plans[1]["required_handoffs"]
+    assert mapped["beat_ref"] == 1 and mapped["allow_followup_placement"]["beat_ref"] == 2
+    assert goal["beat_ref"] == start
+    bundle = production.admit_production_plan(plans[1], novel)
+    prompt = production.build_author_user_prompt(identity=args["identity"], novel_text=novel, plan_bundle=bundle)
+    assert '"episode_index": 2' in prompt and '"required_handoffs"' in prompt
+    altered = deepcopy(plans)
+    altered[1]["voice_units"][0]["speaker"] = "乙"
+    with pytest.raises(ValueError, match="speech changed"):
+        episodes.verify_partition(plan, schedule, altered)
+    goal["beat_ref"] = start - 1
+    with pytest.raises(ValueError, match="cross an episode boundary"):
+        episodes.prepare_episodes(plan, novel, args["identity"], "")

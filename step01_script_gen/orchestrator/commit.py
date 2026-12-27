@@ -2929,10 +2929,8 @@ def _publish_committed_bundle(
             committed_script, chapter_index=int(_mrt.NOVEL_CHAPTER),
             revision=revision, rule_fingerprint=_msc._quality_rule_sources(script),
             prior_handoff=prior_hf,
+            episode_index=_episode_index_of(_mrt.CHAPTER_DIR),
         )
-        ep_idx = _episode_index_of(_mrt.CHAPTER_DIR)
-        if ep_idx is not None:
-            handoff_obj["episode_index"] = int(ep_idx)
         atomic_dump_json(_mrt.CHAPTER_DIR / _HANDOFF_FILE, handoff_obj, ensure_ascii=False, indent=2)
 
         plan_for_cache = plan if isinstance(plan, dict) and plan else script.get("chapter_outline")
