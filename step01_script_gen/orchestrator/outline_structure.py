@@ -339,7 +339,12 @@ def _inner_monologue_narration_indices(plan: dict) -> set[int]:
     return indices
 
 
-def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
+def _voice_carrier_truncation_records(
+    plan,
+    *,
+    novel_text: str = "",
+    evidence_locked: bool = False,
+) -> list:
     """声载体（台词/旁白）不得从必达事实原文证据的半句处截头或去尾、丢失关键前提或结论."""
     from shared.fact_metadata import split_claim_evidence
     from step01_script_gen.plan_feasibility_parts.voice_represent import (
@@ -479,7 +484,7 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
                         "不得截去承载事实所需的开头或结尾信息"
                     ),
                 })
-        if not had_fact_hit and novel_text:
+        if not evidence_locked and not had_fact_hit and novel_text:
             _norm_carriers = norm_carrier_text("\n".join(t for _k, _i, t, _n in carriers))
             _norm_evidence = norm_carrier_text(evidence)
             # 相同主张在声音修短后仍须验收。引语外的画面描写不强制念出，
@@ -523,7 +528,8 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
 
 
 def plan_acceptance_problems(plan, novel_text: str = "", *,
-                             budget_max: float | None = None) -> list:
+                             budget_max: float | None = None,
+                             evidence_locked: bool = False) -> list:
     """**唯一的计划验收入口**（复核第 31 轮第 2 条）：结构 / 原文 / 承载 / 预算.
 
     首版、缓存、规范化、契约修订、预算重选的产物**都从这一处过**；只有返回空表才算
@@ -580,7 +586,8 @@ def plan_acceptance_problems(plan, novel_text: str = "", *,
     _out.extend(carrier_relation_records(
         plan.get("shot_beats") or [], len(plan_dialogue_lines(plan)),
         len(plan_narration_entries(plan))))
-    _out.extend(_voice_carrier_truncation_records(plan, novel_text=novel_text))
+    _out.extend(_voice_carrier_truncation_records(
+        plan, novel_text=novel_text, evidence_locked=evidence_locked))
     _out = _with_protocol_fields(_out)
     _rep = evaluate_plan(plan, novel_text=novel_text, budget_max=budget_max)
     # ---- R3：给每条记录补上**实体稳定身份**（编号域明确时才补，不猜）----
