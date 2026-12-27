@@ -286,6 +286,59 @@ def outline_structure_problems(plan) -> list:
     return _with_protocol_fields(_out)
 
 
+def _inner_monologue_narration_indices(plan: dict) -> set[int]:
+    """Return 1-based narration indices explicitly declared as inner monologue.
+
+    The production projection stores delivery in ``speech.voices`` while a
+    directly-built plan/test fixture may carry it on ``voice_units`` or
+    ``narration_lines``. All three are declaration carriers for the same
+    contract; ordinary narration is never inferred from a speaker.
+    """
+    indices: set[int] = set()
+    voice_units = plan.get("voice_units") or []
+    narration_uid_index: dict[str, int] = {}
+    narration_position = 0
+    for position, unit in enumerate(voice_units, 1):
+        if not isinstance(unit, dict):
+            continue
+        kind = str(unit.get("kind") or unit.get("voice_kind") or "").strip()
+        if not kind and str(unit.get("source_kind") or "") == "novel_narration":
+            kind = "narration"
+        if kind != "narration":
+            continue
+        narration_position += 1
+        uid = str(unit.get("unit_uid") or unit.get("id") or "").strip()
+        if uid:
+            narration_uid_index[uid] = narration_position
+        delivery = str(unit.get("voice_delivery") or "").strip()
+        if delivery != "inner_monologue":
+            continue
+        explicit = unit.get("index")
+        if type(explicit) is int and explicit >= 1:
+            indices.add(explicit)
+        else:
+            indices.add(narration_position)
+    speech = plan.get("speech")
+    speech_voices = speech.get("voices") if isinstance(speech, dict) else None
+    if isinstance(speech_voices, dict):
+        for ref, declaration in speech_voices.items():
+            if (not isinstance(declaration, dict)
+                    or str(declaration.get("voice_delivery") or "").strip() != "inner_monologue"):
+                continue
+            match = re.fullmatch(r"[Nn](\d+)", str(ref).strip())
+            if match and int(match.group(1)) >= 1:
+                indices.add(int(match.group(1)))
+                continue
+            uid = str(declaration.get("unit_uid") or "").strip()
+            if uid in narration_uid_index:
+                indices.add(narration_uid_index[uid])
+    for position, line in enumerate(plan.get("narration_lines") or [], 1):
+        if (isinstance(line, dict)
+                and str(line.get("voice_delivery") or "").strip() == "inner_monologue"):
+            indices.add(position)
+    return indices
+
+
 def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
     """声载体（台词/旁白）不得从必达事实原文证据的半句处截头或去尾、丢失关键前提或结论."""
     from shared.fact_metadata import split_claim_evidence
@@ -305,6 +358,7 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
 
     dialogue = plan_dialogue_lines(plan)
     narration = plan_narration_entries(plan)
+    _inner_narration_indices = _inner_monologue_narration_indices(plan)
     _excl_names: set[str] = set()
     for _ch in (plan.get("characters") or []):
         _cn = norm_carrier_text(str(_ch.get("name") if isinstance(_ch, dict) else _ch or ""))
@@ -340,7 +394,10 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
         if not carriers:
             continue
         claim, evidence = split_claim_evidence(fact)
-        has_dialogue_carrier = any(k == "dialogue" for k, _i, _t, _n in carriers)
+        has_dialogue_carrier = any(
+            k == "dialogue" or (k == "narration" and i in _inner_narration_indices)
+            for k, i, _t, _n in carriers
+        )
         closed_spans = [sp for sp in parse_evidence_quotes(evidence, min_norm_len=2) if sp["closed"]]
         if has_dialogue_carrier and closed_spans:
             quotes = [sp["text"] for sp in closed_spans if sp["text"]]

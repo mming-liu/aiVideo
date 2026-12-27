@@ -216,7 +216,9 @@ def _attach_claim_coverage_context(answer, rows: list[dict]) -> None:
             continue
         evidence = str(fact.get("evidence") or "")
         has_dialogue = any(
-            str(carrier.get("kind") or "") == "dialogue" for carrier in carriers
+            str(carrier.get("kind") or "") == "dialogue"
+            or str(carrier.get("voice_delivery") or "") == "inner_monologue"
+            for carrier in carriers
         )
         fact_contexts[fact_index] = {
             "evidence": evidence,
@@ -261,7 +263,12 @@ def _fallback_claim_coverage_contexts(row, evidence_anchors=None) -> list[dict |
         anchors = (
             list(evidence_anchors) if evidence_anchors is not None
             else _claim_evidence_anchors(
-                evidence, has_dialogue_carrier=(row.get("kind") == "dialogue"))
+                evidence,
+                has_dialogue_carrier=(
+                    row.get("kind") == "dialogue"
+                    or row.get("voice_delivery") == "inner_monologue"
+                ),
+            )
         )
         out.append({
             "claim": str(binding.get("claim") or ""),
@@ -470,6 +477,7 @@ def voices(answer, ids=None):
             uid = (ids or {}).get((ei, bi)) or ("D" if kind == "dialogue" else "N") + str(counts[kind])
             rows.append({"id": uid, "event": ei, "beat": bi, "kind": kind,
                          "speaker": str(beat.get("speaker") or "").strip(),
+                         "voice_delivery": str(beat.get("voice_delivery") or "").strip(),
                          "text": text, "han": _han(text),
                          "beat_source": str(beat.get("source") or "").strip(),
                          "claims": [f["claim"] for f in bound],

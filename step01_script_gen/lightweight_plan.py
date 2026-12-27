@@ -1555,11 +1555,14 @@ def _prompt(novel_text: str, *, allow_multi_episode: bool = False,
                                      novel_text=str(novel_text or "")[:PROMPT_MAX_CHARS])
     if allow_multi_episode:
         _cap_val = float(budget_max) if budget_max is not None else float(_bmax)
+        _shot_cap = float(active_shot_cap())
         base = (
             base
             + "\n\n# 多集拆分规划补充说明（已启用动态分集）\n"
             + "- 若本章情节信息量大、按单集约 %.0f 秒无法完整承载重要事件，请优先保证事件完整、逐字原文证据与合理断句，按事件自然顺序多事件分段输出（总声音时长允许放宽至 %.0f 秒以内），后续系统将按事件边界自动拆分为多集。"
             % (float(_bmax), _cap_val)
+            + "\n- 单条节拍硬上限不变：每条节拍的 `voice_text` 仍必须能在单镜上限 %.0f 秒以内说完；若原文连续多句或长段信息都需要保留，请按完整句末拆分为多条相邻节拍，不要把多句或超长整段塞进同一条节拍；若单句无句末标点且超过单镜上限，优先改选原文中可独立表达该事实的短句，或将纯动作/状态类事实改为 `carrier=\"visual\"`。" % _shot_cap
+            + "\n- 心声摘录口径：`voice_delivery=\"inner_monologue\"` 时，`voice_text` 只摘取引号内的角色内心原话，不带引号外的叙述引语。"
         )
     return base
 

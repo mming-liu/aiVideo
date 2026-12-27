@@ -1141,7 +1141,11 @@ def claim_voice_coverage_snapshot(answer: dict, novel_text: str = "") -> dict[in
             continue
         fact = facts[fi - 1]
         evidence = str(fact.get("evidence") or "")
-        has_dialogue = any(row.get("kind") == "dialogue" for row in carriers)
+        has_dialogue = any(
+            row.get("kind") == "dialogue"
+            or row.get("voice_delivery") == "inner_monologue"
+            for row in carriers
+        )
         anchors = vr._claim_evidence_anchors(
             evidence, has_dialogue_carrier=has_dialogue)
         ref_text = (
@@ -1345,14 +1349,22 @@ def evaluate_voice_budget_joint(
                 _s(bt.get("voice_kind")), vt, eff_cap)
             if not bool(rep.get("representable")):
                 sec = float(rep.get("est_sec") or 0.0)
+                preview = (vt[:36] + "…") if len(vt) > 36 else vt
                 over_single.append({
-                    "event": ev_i, "beat": bt_i, "sec": round(sec, 2), "cap": eff_cap})
+                    "event": ev_i, "beat": bt_i, "sec": round(sec, 2), "cap": eff_cap,
+                    "preview": preview})
     total_sec = float(vr.total(vr.voices(answer))) if isinstance(answer, dict) else 0.0
     over_chapter = total_sec > eff_budget + 0.01
     feasible = (not over_single) and (not over_chapter)
     reasons: list[str] = []
     if over_single:
-        reasons.append(f"single_over_cap={len(over_single)}")
+        details = "; ".join(
+            f"E{item['event']}B{item['beat']}:{item['sec']:.2f}s>{eff_cap:g}s「{item['preview']}」"
+            for item in over_single[:3]
+        )
+        if len(over_single) > 3:
+            details += f"；等共{len(over_single)}条"
+        reasons.append(f"single_over_cap={len(over_single)} ({details})")
     if over_chapter:
         reasons.append(f"chapter_total={total_sec:.2f}s>{eff_budget:.2f}s")
     return {
