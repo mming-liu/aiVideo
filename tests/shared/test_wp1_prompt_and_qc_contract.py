@@ -306,3 +306,14 @@ def test_ledger_state_unavailable_never_fakes_clean_pass(tmp_path, monkeypatch):
     assert verdict == "qc_call_failed"
     assert "ledger_qc_state_failed" in detail
     assert verdict != "qc_passed"
+
+def test_offscreen_threat_does_not_inject_a_character_or_water_setting():
+    shot = _base_shot(scene="前厅", location="柜台", main_subject="乙",
+                      ff_desc="乙站在柜台边。", lf_desc="刺客举起短刃。",
+                      motion_desc="门开后刺客冲进前厅。", context_bridge="",
+                      frame_layouts={"ff": [{"name": "乙", "on_screen": True},
+                                            {"name": "刺客", "on_screen": False}],
+                                     "lf": [], "kfs": []})
+    prompt = add_image_strict_constraints("乙站在柜台边。", "首帧", shot=shot, characters=_chars())
+    assert "首帧禁血" in prompt
+    assert "刺客" not in prompt and "出水" not in prompt

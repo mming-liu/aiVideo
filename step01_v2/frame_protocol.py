@@ -27,6 +27,8 @@ FRAME_GUIDANCE = (
     "last 写动作完成后可见的姿态、表情、手部和物件位置。不要在首帧提前做完动作，"
     "不要用台词摘要或心理意图代替尾帧。换时间线从新首帧开始表演，不在镜内重演切换。"
     "motion 只写动作，时间标记由 end_ms 自动生成。若人物开口，须对齐该人物的 speech 窗口。"
+    "逐人核对问答与喊话，不能让甲在画面发问却只给乙的回答配音。若冻结表只安排了回答，提问者只能呈现无声反应，"
+    "不把缺失的发言写成已播出的事实，不擅自改写或借用他人台词。"
     "仅对历史已确认死亡者，在现时非边界镜头首帧表达镜外被动移置遗体时，move 另标 state='corpse'，"
     "basis 写明被动安置依据，首帧须明确该人物已死且入画，不得有自主动作或开口。"
 )
@@ -38,6 +40,30 @@ HANDOFF_GUIDANCE = (
     "the giver retains the prop through joint support, and set_prop changes ownership at release. "
     "If receiver_both_hands is true, the receiver must not hold a separate prop during joint support."
 )
+
+
+def normalize_motion_label(segments, index):
+    """Remove only a redundant, explicitly delimited copy of the authored clock."""
+    from shared.motion_segments import TIME_SEG_RE, raw_atom_span
+
+    segment = segments[index]
+    prev = segments[index - 1] if index else {"end_ms": 0}
+    if not isinstance(segment, dict) or not isinstance(prev, dict):
+        return
+    left, right = prev.get("end_ms"), segment.get("end_ms")
+    text = segment.get("motion")
+    if type(left) is not int or type(right) is not int or not 0 <= left < right or not isinstance(text, str):
+        return
+    while match := TIME_SEG_RE.match(text):
+        if not match.group().endswith(("秒", "s")) or raw_atom_span(text) != ("range", left / 1000, right / 1000):
+            break
+        rest = text[match.end():].lstrip()
+        if not rest.startswith(("：", ":", "，", ",")):
+            break
+        body = rest[1:].lstrip()
+        if not body.strip("，,。；、:： "):
+            break
+        segment["motion"] = text = body
 
 
 def parse_handoff_marks(raw, goals, path):

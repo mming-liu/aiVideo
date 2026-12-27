@@ -2217,7 +2217,7 @@ def add_image_strict_constraints(prompt: str, frame_type: str = "首帧",
                 strict_constraints += (
                     "【首帧状态】这是本镜动作开始前的画面；刺杀事件已在上一镜完成，"
                     "凶器留在伤者身上的伤处。"
-                    + (f"{_threat_label}本帧双手空着、未持任何兵器。" if not _threat_armed
+                    + (f"{_threat_label}本帧双手空着、未持任何兵器。" if _threat_onscreen and not _threat_armed
                        else "")
                     + "画面中不得出现新的武器，也不得补画行凶过程。"
                     + _done_blood
@@ -2225,10 +2225,13 @@ def add_image_strict_constraints(prompt: str, frame_type: str = "首帧",
             else:
                 _victim_note = "。".join(
                     f"{c['identifier']}胸口、身上必须干净无伤" for c in present_chars)
-                # S25：威胁源已在本帧可见（半身探出/举刀）时不得再写“尚未出水”，
-                # 否则前段“破水探出”与后段“尚未出水”直接矛盾。
-                _threat_note = ("刺客尚未出水、未刺中任何人。" if not _threat_onscreen
-                                else f"{_threat_label}已入画，但尚未刺中任何人。")
+                # 画外角色不能被约束文案带回画内，也不能从离画推断其所在环境。
+                if _threat_onscreen:
+                    _threat_note = f"{_threat_label}已入画，但尚未刺中任何人。"
+                elif _fl_governed:
+                    _threat_note = "仅呈现当前取景内的人物，不提前画出后续动作。"
+                else:
+                    _threat_note = "尚未刺中任何人。"
                 strict_constraints += (
                     f"【首帧禁血】这是动作开始前的画面，{_threat_note}"
                     "所有人物身上禁止血迹、血污、血点、洇痕；眼睛禁止充血/泛红/血丝。"

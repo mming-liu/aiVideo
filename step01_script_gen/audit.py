@@ -216,6 +216,8 @@ _DIRECTOR_AUDIENCE_RULE = (
     "把具体言语内容与实际发声文本、说话人及相邻镜头的可观察结果对照，"
     "逐条按事实播出对照核查主体、受事、否定、条件、时间和因果。问句不能替代他人回答；"
     "手势不能单独证明回答的内容；行动结果不能单独证明借口或指令。画面写了开口也不能证明具体话语。"
+    "同镜有对白仍要逐人核对首帧、动作、尾帧中的开口。回答者的声音不能代替提问者的问话。"
+    "同框、聆听或明确不发声的反应不需要台词，跨镜发声按窗口合看。"
     "逐一对比实际发声人和已播出的分句，联合相邻镜头确能表达的保留。若缺失必要信息，"
     "用 blocking FACT_MISSING 标明事实编号、缺失分句、对应镜和证据，不能靠给视觉描述补台词消除。"
 )
@@ -830,6 +832,23 @@ def _verify_only_context_block(novel_text: str, plan: dict | None, script: dict,
 {chr(10).join(other_lines) or "（无）"}"""
 
 
+def _director_speaker_windows(script, plan, scope):
+    """Give the reviewer actual speaker identities even on shots outside fact bindings."""
+    from shared.speech_execution import plan_declares_contract, resolve_speech_execution
+
+    if not plan_declares_contract(plan):
+        return []
+    execution = resolve_speech_execution(script, plan=plan)
+    selected = {str(sid) for sid in scope} if scope else None
+    return [
+        [sid, w["voice_ref"], w.get("speaker"), w.get("start_sec"), w.get("end_sec")]
+        for sid, shot in execution["shots"].items()
+        if selected is None or str(sid) in selected
+        for w in shot.get("windows") or []
+        if w.get("voice_delivery") == "spoken"
+    ]
+
+
 def director_fact_delivery(plan, script, scope=None):
     """Bind each claim to the actual windows of its shots, including silent visual carriers."""
     from shared.speech_execution import resolve_speech_execution
@@ -888,6 +907,9 @@ def build_audit_prompt(novel_text: str, plan: dict | None, script: dict,
         if prop_pairs:
             focus_lines += "\n道具身份待核对（不是自动合并或拒收结论）\n" + _dump_compact_json(prop_pairs)
         focus_lines += "\n- " + _DIRECTOR_AUDIENCE_RULE
+        speakers = _director_speaker_windows(script, plan, scope)
+        if speakers:
+            focus_lines += "\n实际对白窗口（镜号、声音、说话人、起秒、止秒）\n" + _dump_compact_json(speakers)
         if not verify_only:
             from shared.audible_speech import unvoiced_declaration
             from shared.audio_identity import dialogue_speech_text

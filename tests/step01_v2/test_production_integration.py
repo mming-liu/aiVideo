@@ -1619,3 +1619,75 @@ def test_native_opening_rejected_before_local_repairs(tmp_path, monkeypatch, two
     assert caught.value.code == ("SKELETON_INVALID" if two_stage else "HANDOFF_STATE_MISMATCH")
     assert "initial.actors.absent" in (str(caught.value) if two_stage else caught.value.path)
     assert caught.value.call_counters["compile_patch_calls"] == 0
+
+def test_motion_clock_normalization_is_exact_and_preserves_authored_timing():
+    from step01_v2.production import _normalize_authored_ir_defaults
+
+    segments = [
+        {"motion": "0至1.5秒，甲停步。", "end_ms": 1500},
+        {"motion": "1.5-3秒：1.5至3秒，抬眼。", "end_ms": 3000},
+        {"motion": "3-4秒内保持姿势", "end_ms": 4000},
+        {"motion": "4至6秒，时间不符", "end_ms": 5000},
+        {"motion": "5至6秒，", "end_ms": 6000},
+        {"motion": "镜头记录6至7秒，保留正文", "end_ms": 7000},
+        {"motion": "7-8，数字不是时间", "end_ms": 8000},
+    ]
+    original = {"shots": [{"segments": segments}]}
+    before = deepcopy(original)
+    result = _normalize_authored_ir_defaults(original)
+    assert original == before and result == _normalize_authored_ir_defaults(result)
+    rows = result["shots"][0]["segments"]
+    assert [r["motion"] for r in rows[:2]] == ["甲停步。", "抬眼。"]
+    assert [r["end_ms"] for r in rows] == [r["end_ms"] for r in segments]
+    assert rows[2:] == segments[2:]
+
+
+def test_audit_patch_cannot_reintroduce_matching_clock_or_claim_a_noop():
+    from step01_v2.repair import _apply
+
+    ir, _ = _director2()
+    original = deepcopy(ir)
+    allowed = {("shots", 0, "segments", 0, "motion")}
+
+    def patch_motion(motion):
+        response = {"operations": [{"path": "shots[0].segments[0].motion", "value": "0至3秒，" + motion}]}
+        return _apply(ir, response, allowed, set(), {})
+
+    assert patch_motion("微微抬头。")["shots"][0]["segments"][0]["motion"] == "微微抬头。"
+    with pytest.raises(ValueError, match="No IR changes"):
+        patch_motion(ir["shots"][0]["segments"][0]["motion"])
+    assert ir == original
+
+
+def test_best_guard_counts_only_hard_lifecycle_findings(tmp_path):
+    from step01_v2.chapter import compile_chapter
+    from step01_v2.production import build_candidate_package
+
+    ir, plan = _director2()
+    novel = "值班员甲问：“封条还在吗？”技术员丙答：“在。”"
+    baseline = build_candidate_package(
+        novel_text=novel, plan=plan, script=compile_chapter(ir, plan), director_ir=ir,
+    )
+    findings = [
+        {"code": "LIFECYCLE_DECEASED_RESURRECTED", "severity": "hard"},
+        {"code": "LIFECYCLE_INVALID_CORPSE_MOVE", "severity": "hard"},
+        {"code": "LIFECYCLE_INVALID_CORPSE_MOVE", "severity": "advisory"},
+    ]
+    with patch("step01_v2.production.check_compiled_preaudit_readiness", return_value=findings):
+        result = run_v2_chapter_pipeline(
+            identity=ir["identity"], novel_text=novel, plan=plan, chapter_dir=tmp_path,
+            baseline_package=baseline, author_fn=lambda **kw: ir,
+            compile_patch_fn=pytest.fail, audit_patch_fn=pytest.fail, commit_fn=pytest.fail,
+            verify_next_handoff=False,
+        )
+    assert result["summary"]["best_guard_winner"] == "baseline"
+    assert result["summary"]["candidate_rank"] == (0, 2, 0, 2)
+
+
+def test_invalid_corpse_move_routes_to_state_event():
+    from step01_v2.repair import route_issue_responsibility
+
+    for prefix in ("", "model_audit_"):
+        route = route_issue_responsibility({"code": prefix + "LIFECYCLE_INVALID_CORPSE_MOVE"})
+        assert route["known"] and route["layer"] == "state_event"
+        assert "remove_invalid_corpse_move" in route["allowed_actions"]

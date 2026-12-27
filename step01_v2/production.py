@@ -40,6 +40,7 @@ from .compiler import (
     DIRECTOR_SCHEMA, SpatialIrError, flashback_return_linked_any, normalize_flashback_timelines,
     present_spaces_before_flashback, shot_framing_space_id, timeline_omitted, validate_flashback_spans,
 )
+from .frame_protocol import normalize_motion_label
 from .handoff import (
     native_opening_contract, native_opening_issues,
     build_bound_handoff,
@@ -2456,10 +2457,17 @@ def _normalize_authored_ir_defaults(ir: dict) -> dict:
        existing space ID nor colliding with an already-present target key), remap it to
        that vehicle's ``space.id``.
     3. Resolve return aliases and omitted flashback timelines without changing explicit lanes.
+    4. Strip only matching motion clocks before speech alignment or duration trimming.
     """
     if not isinstance(ir, dict):
         return ir
     adjusted = deepcopy(ir)
+    if isinstance(adjusted.get("shots"), list):
+        for shot in adjusted["shots"]:
+            segments = shot.get("segments") if isinstance(shot, dict) else None
+            if isinstance(segments, list):
+                for index in range(len(segments)):
+                    normalize_motion_label(segments, index)
 
     actor_ids: list[str] = []
     if isinstance(adjusted.get("actors"), list):
@@ -3396,7 +3404,7 @@ def _run_v2_chapter_pipeline_inner(
                 1 for f in _hard_findings if str(f.get("code") or "").startswith("AUDIENCE_VOICE_")
             ),
             lifecycle_issue_count=sum(
-                1 for f in _hard_findings if str(f.get("code") or "") == "LIFECYCLE_DECEASED_RESURRECTED"
+                1 for f in _hard_findings if str(f.get("code") or "").startswith("LIFECYCLE_")
             ),
             projection_drift_count=sum(
                 1 for f in _hard_findings if str(f.get("code") or "") == "DIRECTOR_PROJECTION_DRIFT"

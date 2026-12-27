@@ -10,7 +10,7 @@ from shared.plan_cache import plan_digest
 from .authoring import compile_with_local_repair
 from .chapter import _compile, compile_chapter
 from .compiler import DIRECTOR_SCHEMA, SpatialIrError, _framing, _list, _object, _registry, _space_data, _text
-from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE, parse_handoff_marks
+from .frame_protocol import FRAME_GUIDANCE, HANDOFF_GUIDANCE, normalize_motion_label, parse_handoff_marks
 from .handoff_evidence import (
     freeze_handoff_repair_boundary, handoff_staging_conflicts, verify_handoff_repair, verify_handoff_staging,
 )
@@ -1177,7 +1177,9 @@ def _apply(source, response, allowed, insert, event_scopes, *, handoffs=None, kn
         seen.add(key)
         if op.keys() == {"path", "value"} and where in allowed:
             _get(current, where[:-1])[where[-1]] = deepcopy(op["value"])
-            edited.append((where, op["value"]))
+            if where[-1] == "motion" and where[-3] == "segments":
+                normalize_motion_label(_get(current, where[:-2]), where[-2])
+            edited.append((where, _get(current, where)))
         elif inserting:
             additions.append((where, op["insert"], op["value"]))
         else:
@@ -2268,6 +2270,10 @@ REPAIR_RESPONSIBILITY_TABLE: dict[str, dict[str, object]] = {
     "LIFECYCLE_DECEASED_RESURRECTED": {
         "layer": "state_event",
         "allowed_actions": ("set_absent_or_corpse", "mark_flashback_timeline"),
+    },
+    "LIFECYCLE_INVALID_CORPSE_MOVE": {
+        "layer": "state_event",
+        "allowed_actions": ("remove_invalid_corpse_move", "correct_actor_move"),
     },
     "DIRECTOR_PROJECTION_DRIFT": {
         "layer": "compiler",

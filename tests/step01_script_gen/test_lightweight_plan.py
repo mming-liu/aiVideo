@@ -1234,6 +1234,8 @@ def test_multi_quote_uncovered_error_names_carrier_beats_and_prompt_requires_car
     assert '{"event": 1, "beat": 2}' in reason
     assert "第一项与顶层 event/beat 一致" in reason
 
+    prompt = lw._prompt("甲问去向，乙答复。")
+    assert "分别绑定原文问句和答句" in prompt and "不得遗漏必达的提问内容" in prompt
     # 提示词与 schema 必须同时声明多句引文的 carriers 硬规则与结构。
     assert "多句引文跨节拍硬规则" in lw.LIGHTWEIGHT_PROMPT
     assert "`carriers` 数组" in lw.LIGHTWEIGHT_PROMPT

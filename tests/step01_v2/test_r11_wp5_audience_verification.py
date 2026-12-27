@@ -163,3 +163,17 @@ def test_actual_split_dialogue_keeps_speaker_and_exact_fragments_across_shots():
         bad = deepcopy(script)
         bad["shots"][1][field] = value
         assert any(i["code"] == "AUDIENCE_VOICE_UNBOUND" for i in verify_audience_information(bad, plan, text))
+
+def test_director_speaker_review_uses_actual_windows_without_fact_or_inferred_voices():
+    from step01_script_gen.audit import _director_speaker_windows, build_audit_prompt
+    from step01_v2.chapter import compile_chapter
+    from tests.step01_v2._factories import fresh_director2
+
+    ir, plan = fresh_director2()
+    script = compile_chapter(ir, plan)
+    script["shots"][0]["ff_desc"] = "访客乙探头询问，值班员甲站在一旁。"
+    assert _director_speaker_windows(script, plan, {"1"}) == [[1, "D1", "值班员甲", 3.0, 6.0]]
+    assert _director_speaker_windows(script, plan, {2}) == []
+    prompt = build_audit_prompt("原文", plan, script, audit_shot_indices={1})
+    assert "实际对白窗口" in prompt and "回答者的声音不能代替提问者的问话" in prompt
+    assert "实际对白窗口" not in build_audit_prompt("原文", plan, script, audit_shot_indices={2})
