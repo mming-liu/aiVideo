@@ -615,11 +615,22 @@ def answer_problems(
                         _quoted_list = "、".join(f"「{mq[:30]}」" for mq in _missing_quotes)
                         from step01_script_gen.plan_feasibility_parts.voice_represent import (
                             is_unrepresentable_voice_text,
+                            pure_visual_fallback_allowed,
                         )
                         from step01_script_gen.timecode import active_shot_cap
                         _unrep_quotes = [
                             mq for mq in _missing_quotes
                             if is_unrepresentable_voice_text(mq)[0]
+                        ]
+                        _unrep_set = set(_unrep_quotes)
+                        _rep_missing = [
+                            mq for mq in _missing_quotes if mq not in _unrep_set
+                        ]
+                        _rep_unmatched = [
+                            mq for mq in _unmatched if mq not in _unrep_set
+                        ]
+                        _unrep_unmatched = [
+                            mq for mq in _unmatched if mq in _unrep_set
                         ]
                         if _cand_beat_nums and not _unmatched:
                             _carriers_hint = (
@@ -630,36 +641,63 @@ def answer_problems(
                                    _e, _b,
                                    "".join(', {"event": %d, "beat": %d}' % (_e, _b2)
                                            for _b2 in _cand_beat_nums)))
-                        elif _cand_beat_nums and _unmatched:
+                        elif _cand_beat_nums and _rep_unmatched:
                             _carriers_hint = (
-                                "；同事件 %d 第 %s 条节拍含部分引文，但仍缺 %s，"
-                                "请补写缺失引文并通过 `carriers` 列出全部承载节拍"
+                                "；同事件 %d 第 %s 条节拍含部分引文，但仍缺可表示引文 %s，"
+                                "请仅在 voice_text 中补写可表示的缺失引文并通过 "
+                                "`carriers` 列出全部承载节拍"
                                 % (_e, "、".join(str(x) for x in _cand_beat_nums),
-                                   "、".join(f"「{uq[:30]}」" for uq in _unmatched)))
-                        else:
+                                   "、".join(f"「{uq[:30]}」" for uq in _rep_unmatched)))
+                        elif _cand_beat_nums and _rep_missing:
                             _carriers_hint = (
-                                "；请将缺失引文中的前置语句（提醒、提问、警告、威胁、条件或指令）"
-                                "与回应/结果句完整写入对应节拍 voice_text，并通过 `carriers` 列出"
-                                "全部承载节拍（第一项与顶层 event/beat 一致）")
+                                "；同事件 %d 第 %s 条节拍已有可表示的引文，请用 `carriers` "
+                                "列出全部承载节拍（第一项与顶层 event/beat 一致）："
+                                '[{"event": %d, "beat": %d}%s]'
+                                % (_e, "、".join(str(x) for x in _cand_beat_nums),
+                                   _e, _b,
+                                   "".join(', {"event": %d, "beat": %d}' % (_e, _b2)
+                                           for _b2 in _cand_beat_nums)))
+                        elif _rep_missing and _unrep_quotes:
+                            _rep_write_list = "、".join(
+                                f"「{uq[:30]}」" for uq in (_rep_unmatched or _rep_missing))
+                            _carriers_hint = (
+                                "；请仅在 voice_text 中补写可表示的缺失引文 %s 及其前置语句"
+                                "（提醒、提问、警告、威胁、条件或指令）与回应/结果句，"
+                                "并通过 `carriers` 列出全部承载节拍"
+                                "（第一项与顶层 event/beat 一致）" % _rep_write_list
+                            )
+                        else:
+                            if _unrep_quotes:
+                                _carriers_hint = ""
+                            else:
+                                _carriers_hint = (
+                                    "；请将缺失引文中的前置语句（提醒、提问、警告、威胁、条件或指令）"
+                                    "与回应/结果句完整写入对应节拍 voice_text，并通过 `carriers` 列出"
+                                    "全部承载节拍（第一项与顶层 event/beat 一致）")
                         if _unrep_quotes:
                             _unrep_cap = float(active_shot_cap())
                             _unrep_list = "、".join(
                                 f"「{mq[:30]}」" for mq in _unrep_quotes)
+                            if pure_visual_fallback_allowed([_claim_txt]):
+                                _unrep_tail = (
+                                    '请将该事实改为 carrier="visual"，或拆分事实并在声载体事实的 '
+                                    "evidence 中仅保留 ≤%.0fs 的可完整念出引文" % _unrep_cap
+                                )
+                            else:
+                                _unrep_tail = (
+                                    "请保留声载体（勿改为纯画面），拆分事实并在声载体事实的 "
+                                    "evidence 中仅保留 ≤%.0fs 的可完整念出引文" % _unrep_cap
+                                )
                             _unrep_note = (
                                 "注意：缺失引文 %s 单句估时超 %.0fs 且句内无句末标点，"
                                 "不可完整写入单条 voice_text（会触发不可单镜表示）——请勿强塞进声音，"
-                                '请将该事实改为 carrier="visual"，或拆分事实并在声载体事实的 '
-                                "evidence 中仅保留 ≤%.0fs 的可完整念出引文"
-                                % (_unrep_list, _unrep_cap, _unrep_cap)
+                                "%s"
+                                % (_unrep_list, _unrep_cap, _unrep_tail)
                             )
-                            _all_missing_unrep = len(_unrep_quotes) == len(_missing_quotes)
-                            if _all_missing_unrep and (
-                                "完整写入" in _carriers_hint
-                                or "补写缺失引文" in _carriers_hint
-                            ):
-                                _carriers_hint = "；" + _unrep_note
-                            else:
+                            if _carriers_hint:
                                 _carriers_hint = _carriers_hint + "；" + _unrep_note
+                            else:
+                                _carriers_hint = "；" + _unrep_note
                         _p.append(_rec(
                             "lightweight_fact_voice_uncovered",
                             _fp + ".carrier",
@@ -1938,25 +1976,114 @@ def _over_limits(ctx, *, budget_max: float | None = None) -> str:
         parts.append("总时长 %.2fs > %.0fs" % (ctx["seconds"], ceiling))
     # Phase 2（2026-12-07）：条数/汉字只是 Prompt 软建议，不再进入问题明细。
     cap = float(_lim["single_shot_sec"])
-    over = [
-        f"{r['id']}({float(r.get('single_sec') or 0):.1f}s>{cap:g}s:「{str(r.get('text') or '')[:40]}」)"
-        for r in rows if vr.row_unrepresentable(r)
-    ]
-    if over:
-        parts.append("单条超限 %s，请缩短或拆分为多条≤%gs的声音" % ("、".join(over), cap))
+    from step01_script_gen.plan_feasibility_parts.voice_represent import (
+        is_unrepresentable_voice_text,
+        pure_visual_fallback_allowed,
+    )
+    splittable, unbreakable = [], []
+    for r in rows:
+        if not vr.row_unrepresentable(r):
+            continue
+        item = (
+            f"{r['id']}({float(r.get('single_sec') or 0):.1f}s>{cap:g}s:"
+            f"「{str(r.get('text') or '')[:40]}」)"
+        )
+        if is_unrepresentable_voice_text(str(r.get("text") or ""))[0]:
+            unbreakable.append((item, r))
+        else:
+            splittable.append(item)
+    if splittable:
+        parts.append("单条超限 %s，请缩短或拆分为多条≤%gs的声音"
+                     % ("、".join(splittable), cap))
+    if unbreakable:
+        visual_ok, visual_no = [], []
+        for item, r in unbreakable:
+            (visual_ok if pure_visual_fallback_allowed(r.get("claims") or [])
+             else visual_no).append(item)
+        if visual_ok:
+            parts.append(
+                '单条超限且无合法句末切分点 %s：不可按逗号硬拆；请重选原文中≤%gs的完整短句，'
+                '或在可行时改由 carrier="visual" 画面承载'
+                % ("、".join(visual_ok), cap)
+            )
+        if visual_no:
+            parts.append(
+                "单条超限且无合法句末切分点 %s：不可按逗号硬拆；请保留声载体（勿改为纯画面），"
+                "重选原文中≤%gs的完整短句作为证据与声载体"
+                % ("、".join(visual_no), cap)
+            )
     return "；".join(parts) or "声音超限"
 
 
 def _claim_pending(first, final, ids) -> list:
     """被事实引用、且正文换成了**非完整绑定证据**的声音编号：出处相关，主张是否完整待核."""
+    from collections import defaultdict
+
     from step01_script_gen import lightweight_voice_repair as vr
+
     if not isinstance(first, dict) or not isinstance(final, dict):
         return []
-    before = {(r["event"], r["beat"]): r for r in vr.voices(first, ids)}
+    before = vr.voices(first, ids)
+    after = vr.voices(final, ids)
+
+    def _identity_key(row: dict) -> tuple:
+        return (row["event"], row["kind"], row["speaker"], row["text"])
+
+    # Phase 1: unchanged voices are consumed by content identity, not by
+    # position. An inserted carrier beat shifts/re-numbers later rows; that
+    # alone is not a claim rewrite.
+    before_by_key: dict[tuple, list[int]] = defaultdict(list)
+    for index, row in enumerate(before):
+        before_by_key[_identity_key(row)].append(index)
+    consumed_before: set[int] = set()
+    unmatched_after: list[dict] = []
+    for row in after:
+        candidates = before_by_key.get(_identity_key(row))
+        if candidates:
+            consumed_before.add(candidates.pop(0))
+        else:
+            unmatched_after.append(row)
+
+    # Phase 2: associate the remaining rows with unconsumed claimed originals.
+    # Prefer stable IDs (via `ids`), then the same original (event, beat), then
+    # order-preserving pairing inside the same (event, kind).
+    remaining_before = [
+        row for index, row in enumerate(before)
+        if index not in consumed_before and row["claims"]
+    ]
+    remaining_after = unmatched_after
+    used_before: set[int] = set()
+
+    def _pick(candidates: list[int]) -> int | None:
+        for index in candidates:
+            if index not in used_before:
+                used_before.add(index)
+                return index
+        return None
+
     out = []
-    for r in vr.voices(final, ids):
-        b = before.get((r["event"], r["beat"]))
-        if b and b["claims"] and r["text"] != b["text"] and r["text"] not in b["evidence"]:
+    for r in remaining_after:
+        matched: int | None = None
+        # Stable identity after the ids mapping, when it resolves uniquely.
+        by_id = [i for i, b in enumerate(remaining_before) if b["id"] == r["id"]]
+        if len(by_id) == 1:
+            matched = _pick(by_id)
+        if matched is None:
+            same_pos = [
+                i for i, b in enumerate(remaining_before)
+                if b["event"] == r["event"] and b["beat"] == r["beat"]
+            ]
+            matched = _pick(same_pos)
+        if matched is None:
+            same_bucket = [
+                i for i, b in enumerate(remaining_before)
+                if b["event"] == r["event"] and b["kind"] == r["kind"]
+            ]
+            matched = _pick(same_bucket)
+        if matched is None:
+            continue
+        b = remaining_before[matched]
+        if r["text"] != b["text"] and r["text"] not in b["evidence"]:
             out.append(r["id"])
     return out
 

@@ -288,6 +288,27 @@ def is_unrepresentable_voice_text(
     return find_legal_split(s, cap=eff_cap) is None, sec
 
 
+def pure_visual_fallback_allowed(claims) -> bool:
+    """Whether every bound claim can legally fall back to a pure visual carrier.
+
+    Single source: delegates the semantic predicate to
+    `beat_carrier.is_pure_visual_fact_infeasible`; callers must not copy a
+    marker word list. Empty/missing claims have no infeasible claim, so the
+    carrier-only fallback is allowed.
+    """
+    from .beat_carrier import is_pure_visual_fact_infeasible
+
+    items = [claims] if isinstance(claims, (str, bytes, dict)) else list(claims or [])
+    for item in items:
+        if isinstance(item, dict):
+            item = item.get("claim") or item.get("text") or ""
+        if isinstance(item, bytes):
+            item = item.decode("utf-8", errors="replace")
+        if is_pure_visual_fact_infeasible(str(item or "")):
+            return False
+    return True
+
+
 def check_dialogue_representable(line: str, cap: float | None = None, *,
                                  prefix_allowance_chars: int = 0) -> dict:
     """单句台词**可表示性**（A 判据；与拆分器 B 同源，见 `find_legal_split`）.

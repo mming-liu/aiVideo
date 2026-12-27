@@ -84,6 +84,7 @@ from .plan_feasibility_parts.voice_represent import (  # noqa: F401
     cross_quote_replacements,
     find_legal_split,
     is_unrepresentable_voice_text,
+    pure_visual_fallback_allowed,
     is_sentence_end_terminated,
     representable_replacements,
     source_contains,

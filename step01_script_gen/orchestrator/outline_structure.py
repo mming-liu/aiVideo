@@ -344,6 +344,7 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
     from shared.fact_metadata import split_claim_evidence
     from step01_script_gen.plan_feasibility_parts.voice_represent import (
         is_unrepresentable_voice_text,
+        pure_visual_fallback_allowed,
     )
     from step01_script_gen.timecode import active_shot_cap
     from step01_script_gen.plan_feasibility import (
@@ -419,12 +420,21 @@ def _voice_carrier_truncation_records(plan, *, novel_text: str = "") -> list:
             _unrep_hint = ""
             if _unrep_quote:
                 _shot_cap = float(active_shot_cap())
-                _unrep_hint = (
-                    '注意：该条原文证据整句估时 %.1fs 超单镜上限 %.0fs 且句内无句末标点，'
-                    '无法单镜念完也不可按逗号切分——请勿整句塞回声音，请将该事实改为 '
-                    'carrier="visual" 由画面承载，或重选原文中 ≤%.0fs 的完整短句作为证据与声载体'
-                    % (_unrep_sec, _shot_cap, _shot_cap)
-                )
+                if pure_visual_fallback_allowed([claim]):
+                    _unrep_hint = (
+                        '注意：该条原文证据整句估时 %.1fs 超单镜上限 %.0fs 且句内无句末标点，'
+                        '无法单镜念完也不可按逗号切分——请勿整句塞回声音，请将该事实改为 '
+                        'carrier="visual" 由画面承载，或重选原文中 ≤%.0fs 的完整短句作为证据与声载体'
+                        % (_unrep_sec, _shot_cap, _shot_cap)
+                    )
+                else:
+                    _unrep_hint = (
+                        '注意：该条原文证据整句估时 %.1fs 超单镜上限 %.0fs 且句内无句末标点，'
+                        '无法单镜念完也不可按逗号切分——请勿整句塞回声音，请保留声载体'
+                        '（勿改为纯画面），重选原文中 ≤%.0fs 的完整短句作为证据与声载体，'
+                        '并保留必要言语意图与说话人'
+                        % (_unrep_sec, _shot_cap, _shot_cap)
+                    )
             for hit in evaluate_quote_truncation(carriers, claim, quote):
                 had_fact_hit = True
                 kind, idx, carrier_text = hit["kind"], hit["idx"], hit["text"]

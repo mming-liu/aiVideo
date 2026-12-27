@@ -23,6 +23,7 @@ from __future__ import annotations
 import copy
 import hashlib
 import math
+import re
 from pathlib import Path
 from typing import Any
 
@@ -79,6 +80,262 @@ def _voice_unit_map(view: dict) -> dict[tuple[str, str], dict]:
     return out
 
 
+def _extend_fatal_victim_names(out: list[str], raw) -> None:
+    if raw is None:
+        return
+    if isinstance(raw, str):
+        values = [raw]
+    elif isinstance(raw, dict):
+        values = [raw]
+    elif isinstance(raw, (list, tuple, set)):
+        values = list(raw)
+    else:
+        values = [raw]
+    for item in values:
+        if isinstance(item, dict):
+            name = (item.get("name") or item.get("victim") or item.get("character")
+                    or item.get("identifier") or "")
+        else:
+            name = item
+        name = str(name or "").strip()
+        if name and name not in out:
+            out.append(name)
+
+
+def _declared_fatal_victims(source) -> list[str]:
+    """读取显式 `fatal_victims`/`fatal_victim` 声明，保持首次出现顺序并去重."""
+    if not isinstance(source, dict):
+        return []
+    out: list[str] = []
+    for key in ("fatal_victims", "fatal_victim"):
+        if key in source:
+            _extend_fatal_victim_names(out, source.get(key))
+    return out
+
+
+def _explicit_episode_fatal_victims(episode: dict) -> list[str]:
+    """单集/单事件/单拍上显式声明的致死角色（优先于文本归因）."""
+    if not isinstance(episode, dict):
+        return []
+    out: list[str] = []
+    for obj in (episode, *(episode.get("events") or []), *(episode.get("beats") or [])):
+        if isinstance(obj, dict):
+            for key in ("fatal_victims", "fatal_victim"):
+                if key in obj:
+                    _extend_fatal_victim_names(out, obj.get(key))
+    return out
+
+
+def _plan_fatal_victims(base_plan: dict, base_view: dict | None = None) -> list[str]:
+    out = _declared_fatal_victims(base_plan)
+    basis = (base_view or {}).get("plan_basis") or {}
+    for name in _declared_fatal_victims(basis):
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def _fatal_attribution_names(
+        base_plan: dict, base_view: dict, victims: list[str]) -> set[str]:
+    names = set(victims)
+    sources = [
+        ((base_view.get("plan_basis") or {}).get("characters") or []),
+        (base_plan.get("characters") or []),
+    ]
+    for source in sources:
+        values = list(source.values()) if isinstance(source, dict) else list(source or [])
+        for item in values:
+            if isinstance(item, dict):
+                name = (item.get("name") or item.get("identifier")
+                        or item.get("character") or "")
+            else:
+                name = item
+            name = str(name or "").strip()
+            if name:
+                names.add(name)
+    return names
+
+
+def _episode_fatal_texts(base_view: dict, episode: dict) -> list[str]:
+    """Collect the episode text surfaces that can attribute a death.
+
+    Uses only event summaries, beat text, associated voice text and associated
+    fact text. It deliberately does not scan unrelated chapter-wide facts.
+    """
+    if not isinstance(episode, dict):
+        return []
+    parts: list[str] = []
+    for event in episode.get("events") or []:
+        if isinstance(event, dict):
+            for key in ("summary", "text", "event"):
+                value = event.get(key)
+                if value is not None and str(value).strip():
+                    parts.append(str(value))
+        elif event is not None and str(event).strip():
+            parts.append(str(event))
+
+    voice_map = _voice_unit_map(base_view)
+    linked_uids: set[str] = set()
+    for item in episode.get("split_voice_units") or []:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "")
+        unit = item.get("unit") if isinstance(item.get("unit"), dict) else {}
+        uid = str(unit.get("uid") or "")
+        if uid:
+            voice_map[(kind, uid)] = unit
+            linked_uids.update((uid, uid.rsplit("_s", 1)[0]))
+            if unit.get("text") is not None and str(unit.get("text")).strip():
+                parts.append(str(unit.get("text")))
+
+    for beat in episode.get("beats") or []:
+        if not isinstance(beat, dict):
+            continue
+        if beat.get("text") is not None and str(beat.get("text")).strip():
+            parts.append(str(beat.get("text")))
+        uid = str(beat.get("uid") or "")
+        if uid:
+            linked_uids.update((uid, uid.rsplit("_s", 1)[0]))
+        ref = beat.get("voice_ref") if isinstance(beat.get("voice_ref"), dict) else {}
+        vuid = str(ref.get("uid") or "")
+        if not vuid:
+            continue
+        linked_uids.update((vuid, vuid.rsplit("_s", 1)[0]))
+        kind = str(ref.get("kind") or "")
+        if kind in (pc.KIND_DIALOGUE, pc.KIND_NARRATION):
+            unit = voice_map.get((kind, vuid))
+            if not isinstance(unit, dict):
+                unit = voice_map.get((kind, vuid.rsplit("_s", 1)[0]))
+            if isinstance(unit, dict):
+                text = str(unit.get("text") or "").strip()
+                if text:
+                    parts.append(text)
+        # Explicit voice text carried on a manual/split beat (not in raw plans).
+        if beat.get("voice_text") is not None and str(beat.get("voice_text")).strip():
+            parts.append(str(beat.get("voice_text")))
+
+    facts_by_uid = {
+        str(f.get("uid") or ""): f
+        for f in base_view.get("frozen_facts") or []
+        if isinstance(f, dict)
+    }
+    for binding in base_view.get("fact_bindings") or []:
+        if not isinstance(binding, dict):
+            continue
+        carriers = binding.get("carriers") or []
+        if not any(
+            isinstance(carrier, dict)
+            and str(carrier.get("uid") or "") in linked_uids
+            for carrier in carriers
+        ):
+            continue
+        fact = facts_by_uid.get(str(binding.get("fact_uid") or ""))
+        if isinstance(fact, dict):
+            for key in ("claim", "evidence"):
+                value = fact.get(key)
+                if value is not None and str(value).strip():
+                    parts.append(str(value))
+    for fact in episode.get("facts") or []:
+        if isinstance(fact, dict):
+            for key in ("claim", "evidence"):
+                value = fact.get(key)
+                if value is not None and str(value).strip():
+                    parts.append(str(value))
+        elif fact is not None and str(fact).strip():
+            parts.append(str(fact))
+    return parts
+
+
+def _fatal_clauses(texts: list[str]) -> list[str]:
+    from step01_script_gen import chapter_handoff as ch
+
+    clauses: list[str] = []
+    seen: set[str] = set()
+    for text in texts:
+        for clause in ch._shot_text_clauses({"prompt": str(text or "")}):
+            if clause and clause not in seen:
+                seen.add(clause)
+                clauses.append(clause)
+    return clauses
+
+
+def _clauses_kill_victim(clauses: list[str], victim: str, names: set[str]) -> bool:
+    from step01_script_gen import chapter_handoff as ch
+
+    for clause in clauses:
+        for start, end, _marker, cls in ch._death_hits(clause):
+            if ch._attribute(clause, start, end, cls, names) == victim:
+                return True
+    return False
+
+
+def _project_episode_fatal_victims(
+        base_plan: dict, episodes: list[dict]) -> dict[str, int]:
+    """Project each explicit fatal victim to its first death episode index.
+
+    Deterministic, offline attribution reuses chapter-handoff's death markers,
+    clause splitter and victim attribution. Explicit per-episode/event/beat
+    `fatal_victim(s)` fields win over text. Victims whose death is never
+    attributable in any episode fall back to the last episode, never earlier.
+    Returns `{victim_name: first_death_episode_index}`.
+    """
+    base_view: dict = {}
+    if isinstance(base_plan, dict):
+        try:
+            projected, errors = pc.view_from_plan(copy.deepcopy(base_plan))
+        except Exception:  # noqa: BLE001 - projection is best-effort for diagnostics
+            projected, errors = {}, ["projection failed"]
+        if not errors and isinstance(projected, dict):
+            base_view = projected
+    victims = _plan_fatal_victims(base_plan, base_view)
+    indexed: list[tuple[int, dict]] = []
+    for position, episode in enumerate(episodes or [], 1):
+        if not isinstance(episode, dict):
+            continue
+        idx = episode.get("episode_index")
+        indexed.append((int(idx) if isinstance(idx, (int, float)) else position, episode))
+    if not victims or not indexed:
+        return {}
+    indexed.sort(key=lambda pair: pair[0])
+    names = _fatal_attribution_names(base_plan, base_view, victims)
+    death_episode: dict[str, int] = {}
+
+    for idx, episode in indexed:
+        explicit = set(_explicit_episode_fatal_victims(episode))
+        for victim in victims:
+            if victim not in death_episode and victim in explicit:
+                death_episode[victim] = idx
+
+    clauses_by_episode: dict[int, list[str]] = {}
+    for idx, episode in indexed:
+        pending = [v for v in victims if v not in death_episode]
+        if not pending:
+            continue
+        clauses = clauses_by_episode.setdefault(
+            idx, _fatal_clauses(_episode_fatal_texts(base_view, episode)))
+        for victim in pending:
+            if _clauses_kill_victim(clauses, victim, names):
+                death_episode[victim] = idx
+
+    last_idx = indexed[-1][0]
+    return {victim: death_episode.get(victim, last_idx) for victim in victims}
+
+
+def _episode_mentioned_fatal_victims(
+        base_plan: dict, base_view: dict, episode: dict) -> list[str]:
+    """Legacy-spec fallback: retain only victims actually attributed in this episode."""
+    victims = _plan_fatal_victims(base_plan, base_view)
+    if not victims:
+        return []
+    names = _fatal_attribution_names(base_plan, base_view, victims)
+    clauses = _fatal_clauses(_episode_fatal_texts(base_view, episode))
+    explicit = set(_explicit_episode_fatal_victims(episode))
+    return [
+        victim for victim in victims
+        if victim in explicit or _clauses_kill_victim(clauses, victim, names)
+    ]
+
+
 def _estimate_beat_cost(
     beat: dict,
     voice_map: dict[tuple[str, str], dict],
@@ -116,8 +373,6 @@ def _parse_causal_chain_assignments(
     beat_count: int,
 ) -> dict[int, int]:
     """Extract `{beat_0idx: event_0idx}` mapping from plan ``causal_chain`` strings."""
-    import re
-
     out: dict[int, int] = {}
     if not events or beat_count <= 0 or not causal_chain:
         return out
@@ -567,6 +822,16 @@ def plan_episodes(
             "beat_count": len(ep_beats),
         })
 
+    if len(episodes) > 1:
+        death_episodes = _project_episode_fatal_victims(outline_plan, episodes)
+        if death_episodes:
+            for episode in episodes:
+                ep_idx = int(episode.get("episode_index") or 0)
+                episode["fatal_victims"] = [
+                    victim for victim, death_idx in death_episodes.items()
+                    if ep_idx >= death_idx
+                ]
+
     return {
         "schema": SCHEMA_EPISODE_PLAN,
         "novel_sha256": _novel_sha256(novel_text),
@@ -637,6 +902,7 @@ def build_episode_subplan(
     novel_text: str,
     *,
     episode_count: int | None = None,
+    episode_fatal_victims: list[str] | None = None,
 ) -> dict[str, Any]:
     """将单集事件切片通过 `plan_from_view` 同源投影为可执行 `chapter_outline`."""
     from shared.fact_metadata import LEGACY_ACCEPTANCE_FIELD, LIGHTWEIGHT_ACCEPTANCE_VERSION
@@ -754,6 +1020,19 @@ def build_episode_subplan(
         ep_binds.append({"fact_uid": "f99", "carriers": [copy.deepcopy(anchor_ref)]})
 
     base_basis = copy.deepcopy(base_view.get("plan_basis") or {})
+    if episode_count is not None and int(episode_count) > 1:
+        if "fatal_victims" in episode_spec:
+            projected = _declared_fatal_victims(episode_spec)
+        elif episode_fatal_victims is not None:
+            projected = _declared_fatal_victims(
+                {"fatal_victims": episode_fatal_victims})
+        else:
+            projected = _episode_mentioned_fatal_victims(
+                base_plan, base_view, episode_spec)
+        if projected:
+            base_basis["fatal_victims"] = projected
+        else:
+            base_basis.pop("fatal_victims", None)
     base_chars = [str(c) for c in (base_basis.get("characters") or []) if str(c).strip()]
     ep_chars = _filter_episode_characters(base_chars, ep_events, ep_beats, ep_dlg, ep_nar, speakers)
     base_climax = str(base_basis.get("climax") or "").strip()

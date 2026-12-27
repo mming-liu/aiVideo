@@ -139,7 +139,11 @@ def test_wp1_truncated_unrepresentable_quote_avoids_pingpong_command():
     assert hit.get("required_fact_index") == 2
     assert "被截去的后文" in reason
     assert "须保留覆盖该事实的完整原文" not in reason
-    assert 'carrier="visual"' in reason
+    # Fix4: this claim contains pure-visual-infeasible background/markers.
+    # Keep the voice carrier and select a shorter quote; no visual fallback.
+    assert 'carrier="visual"' not in reason
+    assert "保留声载体" in reason
+    assert "拆成多条 ≤15s 的连续台词节拍" not in reason
     assert "≤%gs" % active_shot_cap() in reason
     assert "不可按逗号切分" in reason
 
@@ -236,7 +240,7 @@ def test_wp1_uncovered_unrepresentable_quote_guides_visual_without_write_command
     assert "请勿强塞进声音" in reason
 
 
-def test_wp1_uncovered_mixed_quotes_keep_existing_hint_plus_unrep_warning():
+def test_wp1_uncovered_mixed_quotes_only_write_representable_quote():
     evidence = (
         f"甲在堂前说道：“{_COVERED_QUOTE}”"
         f"甲又道：“{_LONG_QUOTE}”"
@@ -252,8 +256,10 @@ def test_wp1_uncovered_mixed_quotes_keep_existing_hint_plus_unrep_warning():
     detail = hit.get("detail") or {}
     assert detail.get("missing_quotes") == [_LONG_QUOTE, _SHORT_QUOTE]
     assert detail.get("unmatched_quotes") == [_LONG_QUOTE, _SHORT_QUOTE]
-    assert "请将缺失引文中的前置语句" in reason
-    assert "请补写缺失引文" not in reason or "carrier=\"visual\"" in reason
+    assert "请仅在 voice_text 中补写可表示的缺失引文" in reason
+    assert _SHORT_QUOTE in reason
+    assert "请将缺失引文中的前置语句" not in reason
+    assert "请补写缺失引文" not in reason
     assert 'carrier="visual"' in reason
     assert "请勿强塞进声音" in reason
     assert "拆分事实" in reason
@@ -514,7 +520,7 @@ def test_wp3_blocked_reason_adds_unrepresentable_escape_only_for_unbreakable_tex
         "_candidate_notes": [],
     }
     reason = vr._blocked_reason(row)
-    assert "拆成多条 ≤15s 的连续台词节拍并用 carriers 联合承载" in reason
+    assert "拆成多条 ≤15s 的连续台词节拍并用 carriers 联合承载" not in reason
     assert "该句内部无句末标点" in reason
     assert "不可按逗号硬拆" in reason
     assert "请勿强塞原句" in reason

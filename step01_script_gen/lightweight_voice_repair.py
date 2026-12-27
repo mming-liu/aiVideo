@@ -1115,20 +1115,24 @@ def _fits_budget(best, goal, ceiling):
 
 
 def _blocked_reason(row):
-    def _with_unrepresentable_escape(base: str) -> str:
-        from step01_script_gen.plan_feasibility_parts.voice_represent import (
-            is_unrepresentable_voice_text,
-        )
-        _unrep, _sec = is_unrepresentable_voice_text(
-            str(row.get("text") or ""), cap=single_shot_sec())
-        if not _unrep:
-            return base
-        _cap = float(single_shot_sec())
-        return base + (
-            '（注意：该句内部无句末标点，不可按逗号硬拆；请勿强塞原句，请改选原文中 ≤%.0fs '
-            '的完整短句，或将对应事实改为 carrier="visual" 由画面承载）' % _cap
-        )
+    from step01_script_gen.plan_feasibility_parts.voice_represent import (
+        is_unrepresentable_voice_text,
+        pure_visual_fallback_allowed,
+    )
 
+    _unrep, _sec = is_unrepresentable_voice_text(
+        str(row.get("text") or ""), cap=single_shot_sec())
+    _allow_visual = pure_visual_fallback_allowed(row.get("claims") or [])
+    _cap = float(single_shot_sec())
+    _escape = (
+        '（注意：该句内部无句末标点，不可按逗号硬拆；请勿强塞原句，'
+        + (
+            '请改选原文中 ≤%.0fs 的完整短句，或将对应事实改为 carrier="visual" 由画面承载）'
+            if _allow_visual else
+            '请保留声载体（勿改为纯画面），并改选原文中 ≤%.0fs 的完整短句作为证据与声载体，'
+            '保留必要言语意图与说话人）'
+        )
+    ) % _cap
     for note in row.get("_candidate_notes") or []:
         if note.get("code") == "attribution_ambiguous":
             return "候选来源的发言归属无法唯一确定：%s；只有能核对到同一说话人的逐字短句才进菜单" % note["detail"]
@@ -1137,13 +1141,20 @@ def _blocked_reason(row):
                 row.get("speaker"), note["detail"])
     if row.get("claims") and (row.get("fact_bindings") or row.get("evidence")):
         _kind_cn = "旁白" if row.get("kind") == "narration" else "台词"
-        return _with_unrepresentable_escape(
+        if _unrep:
+            return (
+                "超单镜上限 %.0fs 且绑定事实要求覆盖该长句不同位置，"
+                "单条 ≤%.0fs 短句无法同时满足；" % (_cap, _cap)
+            ) + _escape
+        return (
             "超单镜上限 %.0fs 且绑定事实要求覆盖该长句不同位置，单条 ≤%.0fs 短句无法同时满足；"
             "请将该长句拆成多条 ≤%.0fs 的连续%s节拍并用 carriers 联合承载该事实，或改选更精炼的事实/原文"
             % (float(single_shot_sec()), float(single_shot_sec()), float(single_shot_sec()), _kind_cn))
-    return _with_unrepresentable_escape(
+    _base = (
         "超单镜上限 %.0fs，被事实引用不能删，原文同段与绑定证据里都没有"
-        "可表示的逐字短句" % float(single_shot_sec()))
+        "可表示的逐字短句" % _cap
+    )
+    return _base + (_escape if _unrep else "")
 
 
 def prepare(answer, novel, ids=None, *, budget_max: float | None = None):

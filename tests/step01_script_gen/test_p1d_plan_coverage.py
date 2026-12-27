@@ -684,9 +684,12 @@ def test_ch04_gap1_fact_bound_long_comma_sentence_blocked_reason_guides_carriers
     blocked_ids = {b["id"]: b["reason"] for b in prep.get("blocked", [])}
     assert blocked_ids
     reason = next(iter(blocked_ids.values()))
-    assert "拆成多条 ≤15s 的连续台词节拍并用 carriers 联合承载" in reason
+    assert "拆成多条 ≤15s 的连续台词节拍并用 carriers 联合承载" not in reason
+    assert "不可按逗号硬拆" in reason
+    assert 'carrier="visual"' in reason
     fb = lw._build_regen_feedback([], prep)
-    assert "拆成多条 ≤15s 的连续台词节拍并用 carriers 联合承载" in fb
+    assert "拆成多条 ≤15s 的连续台词节拍并用 carriers 联合承载" not in fb
+    assert "不可按逗号硬拆" in fb
     # 旁白超长受阻时措辞应为「连续旁白节拍」
     narr_reason = vr._blocked_reason({
         "kind": "narration",
@@ -695,4 +698,3 @@ def test_ch04_gap1_fact_bound_long_comma_sentence_blocked_reason_guides_carriers
         "_candidate_notes": [],
     })
     assert "连续旁白节拍" in narr_reason
-
