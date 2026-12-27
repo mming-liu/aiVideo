@@ -165,7 +165,10 @@ def _episode_fatal_texts(base_view: dict, episode: dict) -> list[str]:
     if not isinstance(episode, dict):
         return []
     parts: list[str] = []
-    for event in episode.get("events") or []:
+    # A divided event repeats its summary in every slice, including the
+    # outcome of later beats. Only local evidence can date that outcome.
+    summaries = () if episode.get("split_inside_event") else episode.get("events") or ()
+    for event in summaries:
         if isinstance(event, dict):
             for key in ("summary", "text", "event"):
                 value = event.get(key)
@@ -175,6 +178,7 @@ def _episode_fatal_texts(base_view: dict, episode: dict) -> list[str]:
             parts.append(str(event))
 
     voice_map = _voice_unit_map(base_view)
+    split_refs = set()
     linked_uids: set[str] = set()
     for item in episode.get("split_voice_units") or []:
         if not isinstance(item, dict):
@@ -184,34 +188,36 @@ def _episode_fatal_texts(base_view: dict, episode: dict) -> list[str]:
         uid = str(unit.get("uid") or "")
         if uid:
             voice_map[(kind, uid)] = unit
-            linked_uids.update((uid, uid.rsplit("_s", 1)[0]))
-            if unit.get("text") is not None and str(unit.get("text")).strip():
-                parts.append(str(unit.get("text")))
+            split_refs.add((kind, uid))
 
     for beat in episode.get("beats") or []:
         if not isinstance(beat, dict):
             continue
-        if beat.get("text") is not None and str(beat.get("text")).strip():
-            parts.append(str(beat.get("text")))
-        uid = str(beat.get("uid") or "")
-        if uid:
-            linked_uids.update((uid, uid.rsplit("_s", 1)[0]))
+        if beat.get("flashback") or beat.get("timeline") == "flashback":
+            continue
         ref = beat.get("voice_ref") if isinstance(beat.get("voice_ref"), dict) else {}
         vuid = str(ref.get("uid") or "")
+        kind = str(ref.get("kind") or "")
+        # _split_long_beat copies the parent's complete description into
+        # every child. Only the child's actual line belongs to this slice.
+        split_line = (kind, vuid) in split_refs
+        description = str(beat.get("text") or "").strip()
+        if description and not split_line:
+            parts.append(description)
+        uid = str(beat.get("uid") or "")
+        if uid:
+            linked_uids.add(uid)
         if not vuid:
             continue
-        linked_uids.update((vuid, vuid.rsplit("_s", 1)[0]))
-        kind = str(ref.get("kind") or "")
+        linked_uids.add(vuid)
         if kind in (pc.KIND_DIALOGUE, pc.KIND_NARRATION):
             unit = voice_map.get((kind, vuid))
-            if not isinstance(unit, dict):
-                unit = voice_map.get((kind, vuid.rsplit("_s", 1)[0]))
             if isinstance(unit, dict):
                 text = str(unit.get("text") or "").strip()
                 if text:
                     parts.append(text)
         # Explicit voice text carried on a manual/split beat (not in raw plans).
-        if beat.get("voice_text") is not None and str(beat.get("voice_text")).strip():
+        if not split_line and str(beat.get("voice_text") or "").strip():
             parts.append(str(beat.get("voice_text")))
 
     facts_by_uid = {
@@ -223,7 +229,7 @@ def _episode_fatal_texts(base_view: dict, episode: dict) -> list[str]:
         if not isinstance(binding, dict):
             continue
         carriers = binding.get("carriers") or []
-        if not any(
+        if not carriers or not all(
             isinstance(carrier, dict)
             and str(carrier.get("uid") or "") in linked_uids
             for carrier in carriers

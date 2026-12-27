@@ -189,7 +189,8 @@ LIGHTWEIGHT_PROMPT = """# 任务：为下面这一章小说做**轻量分镜计�
    一条声音只放在**一条**节拍上；同一句原话不要放两次。单条声音要能在一个镜头里说完
    （约 {cap:g} 秒以内；太长就选原文里更短的完整一句）；单条**建议**不超过 {line_han} 个汉字
    （策略建议，不是硬门——代码只按 {cap:g} 秒的真实估时判可表示性）；超过 {line_han} 字且
-   句内没有句末标点的长句仍建议改由画面 `carrier="visual"` 承载。
+   无合法句末切分点时重选完整短句。仅当动作和可见结果足以表达事实时可用 `carrier="visual"`。
+   {clause_guidance}
    **选句须能脱离前文独立成立**：原文可查，不等于摘出后仍看得懂。依据**实际播放顺序**核对
    原因、转折、确认、指代所依赖的前文：前提已由前镜声音或明确画面交代的，可保留承接表达；
    前提未呈现时，另选可独立理解的原文片段，并重新核对时长预算。保留主体、否定、条件、因果
@@ -269,6 +270,15 @@ def _problem_identity(problem: dict | None) -> tuple[str, str, str, str]:
         "" if fi is None else str(fi),
         str(problem.get("kind") or ""),
     )
+
+
+def _remap_voice_issues(issues, paths):
+    """Compare in candidate numbering. An inserted line cannot inherit its slot."""
+    return {
+        (code, paths.get(path, path), fact, kind)
+        for code, path, fact, kind in issues
+        if not path.startswith(("dialogue_lines[", "narration_lines[")) or path in paths
+    }
 
 
 def _voice_tail_char(text) -> str:
@@ -1603,12 +1613,13 @@ def rebind_plan_carriers(plan, bindings, *, novel_text: str = "") -> tuple:
 def _prompt(novel_text: str, *, allow_multi_episode: bool = False,
             budget_max: float | None = None) -> str:
     from shared.config import PROMPT_MAX_CHARS
-    from step01_script_gen.plan_feasibility import budget_band
+    from step01_script_gen.plan_feasibility import budget_band, independent_clause_guidance
     from step01_script_gen.timecode import active_shot_cap
     from step01_script_gen import lightweight_voice_repair as vr
     _bmin, _bmax = budget_band()   # 与验收链同源，不另读配置常量
     _lim = vr.voice_limits()
     base = LIGHTWEIGHT_PROMPT.format(cap=float(active_shot_cap()),
+                                     clause_guidance=independent_clause_guidance(),
                                      band_min=float(_bmin),
                                      band_max=float(_bmax),
                                      lines=_lim["max_lines"], han=_lim["max_han"],
@@ -1770,7 +1781,7 @@ def _budget_block(ctx, *, budget_max: float | None = None) -> str:
     over = [r["id"] for r in rows if vr.row_unrepresentable(r)]
     if over:
         out.append("- 单条超 %.0fs（单镜上限）：%s。" % (cap, "、".join(over)))
-    out.append("- 只有这一次修订机会；修订后仍不合格即停在计划层，不会再次请求。")
+    out.append("- 本轮声音菜单只有这一次修订机会，只改允许的声音，保留所有已覆盖的事实。")
     return "\n".join(out)
 
 
@@ -1822,6 +1833,9 @@ def _decide_retry_action(
     carrier_residuals = {"lightweight_fact_voice_uncovered", "carrier_fact_voice_truncated"}
     if (codes & voice_owned and (codes - permitted) <= carrier_residuals
             and voice_ctx is not None and not voice_ctx.get("blocked")):
+        # 这份稿件已经用过唯一的载体修订机会，剩余轮数再多也无法补救锁定事实。
+        if carrier_repair_used and codes & carrier_residuals and _needs_separate_carrier_turn(problems, voice_ctx):
+            return ACTION_REGENERATE
         return ACTION_VOICE_REPAIR
     if (not carrier_repair_used and isinstance(carrier_diag, dict)
             and carrier_diag.get("eligible")
@@ -1843,6 +1857,23 @@ def _decide_retry_action(
             return ACTION_REGENERATE
         return ACTION_CARRIER_REPAIR
     return ACTION_REGENERATE
+
+
+def _needs_separate_carrier_turn(problems, voice_ctx):
+    """A locked fact cannot be fixed by editing unrelated voice rows."""
+    editable_facts = {
+        str(binding["fact_index"])
+        for row in ((voice_ctx or {}).get("rows") or ())
+        if isinstance(row, dict) and row.get("editable")
+        for binding in (row.get("fact_bindings") or ())
+        if isinstance(binding, dict) and binding.get("fact_index") is not None
+    }
+    for problem in (problems or ()):
+        code, _, fact, _ = _problem_identity(problem)
+        if code in ("lightweight_fact_voice_uncovered", "carrier_fact_voice_truncated"):
+            if fact not in editable_facts:
+                return True
+    return False
 
 
 def _voice_set_fingerprint(answer: dict | None) -> tuple[str, ...]:
@@ -1896,21 +1927,24 @@ def _build_regen_feedback(
             breason = str(b.get("reason") or "")
             if bid == "*":
                 bcode = str(b.get("code") or "")
-                kind_label = (
-                    "菜单组合无解" if (bcode == "menu_infeasible" or (not bcode and "菜单" in breason))
-                    else "总预算无解"
-                )
+                if bcode == "combo_search_capped":
+                    kind_label = "菜单组合搜索未完成"
+                elif bcode == "menu_infeasible" or (not bcode and "菜单" in breason):
+                    kind_label = "菜单组合无解"
+                else:
+                    kind_label = "总预算无解"
                 lines.append(f"- {kind_label}：{breason}")
             else:
                 r = rows_by_id.get(bid) or {}
                 claims = [str(c) for c in (r.get("claims") or []) if c]
                 fact_note = f"（关联事实：{'；'.join(claims[:2])}）" if claims else ""
-                lines.append(
-                    f"- {bid}{fact_note} 空候选池阻塞：{breason}；"
-                    "请拆短该声音、重选原文短句或改由多节拍/画面分担对应事实"
-                )
+                lines.append(f"- {bid}{fact_note} 空候选池阻塞：{breason}")
     if not lines and not (isinstance(generation_context, dict) and generation_context.get("notes")):
         return ""
+    if any((p or {}).get("code") in {"budget_unrepresentable", "lightweight_voice_budget"}
+           for p in problems or []):
+        from step01_script_gen.plan_feasibility import independent_clause_guidance
+        lines.append("- " + independent_clause_guidance())
     if (
         isinstance(previous_outline, dict)
         and isinstance(previous_outline.get("events"), list)
@@ -1946,7 +1980,7 @@ def _build_regen_feedback(
                 "总声音时长未超硬上限，无需盲目删减总篇幅；请聚焦单镜时长上限修正："
                 "不要把超过单镜上限 %.0fs 且无句末标点、不能按句末合法拆分的长句写入 "
                 "`voice_text` 或声载体事实的 `evidence`；请改用 ≤%.0fs 的完整短句，"
-                '或将对应事实改为 `carrier="visual"` 由画面承载，且所有对白逐字取自原文。\n'
+                "保留不可纯画面表达的事实所需声音与说话人，所有对白逐字取自原文。\n"
                 % (_shot_cap, _shot_cap)
                 + "\n".join(lines)
                 + _ctx_block
@@ -2206,13 +2240,13 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
     from step01_script_gen import voice_allocation as va
     _use_va_v2 = os.getenv(va.ENV, "v1").strip().lower() == "v2"
 
-    def _va_limits():
+    def _va_limits(answer):
         _lim = dict(vr.voice_limits())
         if budget_max is not None:
             _lim["max_sec"] = float(budget_max)
             if float(budget_max) > float(vr.voice_limits()["max_sec"]):
                 _lim["target_sec"] = float(budget_max)
-        _lim["current_lines"] = len(vr.voices(original)) if original else 0
+        _lim["current_lines"] = len(vr.voices(answer))
         return _lim
 
     def _blocked_stop(ctx):
@@ -2242,9 +2276,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             return _fail(res, "deadline_exhausted",
                          "规划截止时刻已到 ⇒ 不发轻量大纲请求（已尝试 %d 次）" % (_n - 1),
                          attempts=_attempts)
-        _va_ctx = (va.build_voice_choices(original, novel_text, limits=_va_limits(),
-                                          allow_drop_facts=False)
-                   if (scope and _use_va_v2) else None)
+        _va_ctx = scope["allocation"] if scope and _use_va_v2 else None
         _action_kind = (ACTION_CARRIER_REPAIR if carrier_scope
                         else (ACTION_VOICE_REPAIR if scope
                               else (ACTION_REGENERATE if _regen_feedback else ACTION_INITIAL)))
@@ -2255,15 +2287,17 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             )
             _req_schema = pcr.CARRIER_REPAIR_SCHEMA
         elif _va_ctx is not None:
-            _user_prompt = (_va_ctx["prompt"] + _budget_block(scope, budget_max=budget_max) + "\n"
-                            + json.dumps(_last_problems, ensure_ascii=False))
+            _user_prompt = _va_ctx["prompt"] + _budget_block(scope, budget_max=budget_max)
             _req_schema = va.SCHEMA_NO_DROP
         elif scope:
-            _user_prompt = (vr.prompt(scope) + _budget_block(scope, budget_max=budget_max) + "\n"
-                            + json.dumps(_last_problems, ensure_ascii=False))
+            # The menu defines the legal edits. Whole-plan diagnostics may
+            # prescribe deletion or changes to locked facts and stay in the archive.
+            _user_prompt = vr.prompt(scope) + _budget_block(scope, budget_max=budget_max)
             _req_schema = vr.SCHEMA
         else:
             _user_prompt = prompt + _regen_feedback
+            if _regen_feedback and _n == MAX_ATTEMPTS:
+                _user_prompt += "\n这是最后一次规划机会，请同时修复全部事实承载与声音时长问题。"
             _req_schema = LIGHTWEIGHT_SCHEMA
         _req = TextGenerationRequest(
             system_prompt=_OUTLINE_SYSTEM_PROMPT,
@@ -2296,10 +2330,13 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
         _plan = None
         _last_problems = []
         _declared = _voice_done = False
+        _original_indices = {}
+        _checked_menu = None
         if carrier_scope is not None:
             _carrier_repair_used = True
             _cand, _cr_probs = pcr.apply_carrier_repair(
                 original, _data, carrier_scope, novel_text=novel_text,
+                original_indices_out=_original_indices,
             )
             if _cr_probs or _cand is None:
                 _last_problems = list(_cr_probs or [])
@@ -2316,7 +2353,7 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             else:
                 _cand, _va_probs = va.apply_voice_allocation(
                     original, _data, _va_ctx, novel_text=novel_text,
-                    limits=_va_limits(), allow_drop_facts=False)
+                    limits=_va_ctx["limits"], allow_drop_facts=False)
                 if _va_probs or _cand is None:
                     _last_problems = list(_va_probs or [])
                 elif ([(f.get("claim"), f.get("evidence"))
@@ -2598,6 +2635,9 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             and isinstance(_data.get("events"), list)
             and _data != original
         ):
+            if _original_indices and _plan is not None:
+                paths = pcr.original_voice_paths(original, _data, _original_indices)
+                _base_ids = _remap_voice_issues(_base_ids, paths)
             _cr_budget = pcr.evaluate_voice_budget_joint(_data, novel_text, budget_max=budget_max)
             if _base_budget_ok and not _cr_budget["feasible"]:
                 _cr_voice_ctx = None
@@ -2624,9 +2664,10 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                         _cr_handoff_reason = "vr_blocked"
                     elif not pcr.filter_voice_repair_candidates(
                             _data, _cr_voice_ctx, novel_text):
-                        _cr_handoff_reason = "coverage_filter_empty"
+                        _cr_handoff_reason = ("combo_search_capped" if _cr_voice_ctx.get("combo_search_capped")
+                                              else "coverage_filter_empty")
                     else:
-                        remaining = _cr_voice_ctx
+                        remaining = _checked_menu = _cr_voice_ctx
                 if _cr_handoff_reason:
                     _last_problems = [_rec(
                         "carrier_repair_budget_regressed", "events",
@@ -2681,6 +2722,26 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
             _last_problems, _carrier_voice_ctx,
             carrier_diag=_carrier_diag, carrier_repair_used=_carrier_repair_used,
         )
+        if _action == ACTION_VOICE_REPAIR and scope is None and _n < MAX_ATTEMPTS:
+            if _use_va_v2:
+                allocation = va.build_voice_choices(
+                    _data, novel_text, limits=_va_limits(_data), allow_drop_facts=False)
+                if any(vr.row_unrepresentable(row) and not allocation["voices"][row["id"]]["units"]
+                       for row in _carrier_voice_ctx["rows"]):
+                    _action = ACTION_REGENERATE
+                else:
+                    _carrier_voice_ctx["allocation"] = allocation
+            elif (_carrier_voice_ctx is not _checked_menu
+                  and not pcr.filter_voice_repair_candidates(_data, _carrier_voice_ctx, novel_text)):
+                _action = ACTION_REGENERATE
+                capped = _carrier_voice_ctx.get("combo_search_capped")
+                reason = ("候选组合搜索已达上限，未验证出保留事实的可行组合" if capped else
+                          "现有声音菜单无法同时满足时长和已覆盖的事实，请重新选择完整原文与承载节拍")
+                _carrier_voice_ctx["blocked"].append(
+                    {"id": "*", "code": "combo_search_capped" if capped else "menu_infeasible", "reason": reason})
+            if (_action == ACTION_VOICE_REPAIR and MAX_ATTEMPTS - _n <= 1
+                    and _needs_separate_carrier_turn(_last_problems, _carrier_voice_ctx)):
+                _action = ACTION_REGENERATE
         _regen_voice_ctx = remaining or _carrier_voice_ctx
         if (
             _action == ACTION_REGENERATE
@@ -2899,14 +2960,17 @@ def generate_lightweight_outline_result(novel_text: str, model=None, cache_path=
                     or _has_chapter_blocker
                 )
             )
-            if _exact_repeat or _persistent_repeat or _budget_severe_over or _osc_this_round or _action_kind == ACTION_CARRIER_REPAIR:
+            # An accepted partial repair is the next baseline. Never anchor to
+            # a rejected patch (even when one rollback record replaced many errors).
+            _discard_carrier = _action_kind == ACTION_CARRIER_REPAIR and (
+                _plan is None or not _net_progress or not _original_indices
+            )
+            if _exact_repeat or _persistent_repeat or _budget_severe_over or _osc_this_round or _discard_carrier:
                 _prev_doc = None
-                _prev_regen_sig = _cur_regen_sig
-                _prev_regen_codes = _cur_regen_codes
             else:
                 _prev_doc = _data if isinstance(_data, dict) else original
-                _prev_regen_sig = _cur_regen_sig
-                _prev_regen_codes = _cur_regen_codes
+            _prev_regen_sig = _cur_regen_sig
+            _prev_regen_codes = _cur_regen_codes
             _reset_regenerate_state(
                 _regen_voice_ctx, previous_outline=_prev_doc, schema_issues=_schema_issues,
             )

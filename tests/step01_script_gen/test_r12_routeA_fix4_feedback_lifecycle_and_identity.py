@@ -5,6 +5,8 @@ All fixtures are inline, anonymous, network-free and independent of `.tmp/`.
 """
 from __future__ import annotations
 
+import pytest
+
 from shared.speech_execution import write_plan_deliveries
 from step01_script_gen import episode_split as es
 from step01_script_gen import lightweight_plan as lp
@@ -186,6 +188,64 @@ def _uncovered_reason(evidence: str, claim: str) -> str:
     hits = [p for p in problems if p.get("code") == "lightweight_fact_voice_uncovered"]
     assert len(hits) == 1, problems
     return str(hits[0].get("reason") or "")
+
+
+_LONG_REFUSAL = (
+    "各位，我自幼便在家乡订下婚约，家里已经约定明年春天成婚，今日诸位亲自登门说亲，"
+    "这份好意我心领了，只是两家早已交换信物，婚期也已经定下，恕我不能答应这门亲事，"
+    "还请诸位回去替我向长辈致谢，再请见谅。"
+)
+
+
+@pytest.mark.parametrize("kind,can_show", [
+    ("dialogue", False), ("narration", False), ("narration", True),
+])
+def test_budget_limits_respect_all_bound_claims(kind, can_show):
+    text = _LONG_REFUSAL if not can_show else (
+        "甲走到大门前，伸手取下挂在墙上的灯笼，点燃灯芯后沿着墙根走到庭院中间，"
+        "蹲下身仔细检查地上的车辙，又将灯笼举到头顶照亮上方的门牌，随后转身走回台阶旁边。")
+    claim = "甲取下灯笼照亮门牌。" if can_show else "甲自幼便在家乡订下婚约。"
+    if kind == "dialogue":
+        answer = _uncovered_answer(text, claim)
+        novel = f"甲说道：“{text}”"
+        answer["events"][0]["beats"][0].update(voice_text=text, source=novel)
+    else:
+        answer = _carrier_answer(evidence=text, claim=claim, carrier_text=text)
+        novel = _DIALOGUE_LINE + "\n" + text + "\n柳旭在灯下继续读书。"
+    plan, problems, _ = lp._compile_plan_answer(answer, novel)
+    assert plan and not problems, problems
+    records = plan_acceptance_problems(plan, novel, budget_max=680)
+    limits, = [r["limits"] for r in records if r["code"] == "budget_unrepresentable"
+               and r["kind"] == kind and r["index"] == 1]
+    if kind == "dialogue":
+        assert limits["est_sec"] == 22.63
+    assert limits["must_delete"] is can_show
+    if can_show:
+        assert "改成画面载体" in limits["hint"]
+    else:
+        assert limits["visual_fallback_forbidden"] is True
+        assert "改成画面载体" not in limits["hint"]
+        assert "连续原文独立分句" in limits["hint"]
+
+
+def test_mixed_claims_match_kind_and_every_carrier():
+    from step01_script_gen.orchestrator.outline_structure import _budget_limits
+    plan = {
+        "required_facts": ["甲点灯。｜承载：B1/台词1", "甲自幼已有婚约。｜承载：B2/台词2、B1/台词1"],
+        "dialogue_lines": [_LONG_REFUSAL, _ANSWER], "narration_lines": [_LONG_REFUSAL],
+    }
+    for kind in ("dialogue", "narration"):
+        limits = _budget_limits(plan, {}, {"kind": kind, "index": 1, "code": "budget_unrepresentable"})
+        assert limits["must_delete"] == (kind == "narration")
+
+
+def test_independent_clause_guidance_reaches_initial_and_regen():
+    issue = {"code": "budget_unrepresentable", "reason": "D1 超时"}
+    for prompt in [lp._prompt(_LONG_REFUSAL),
+                   lp._build_regen_feedback([issue], {"seconds": 23, "ceiling": 680}),
+                   lp._build_regen_feedback([issue], previous_outline={"events": [{}]})]:
+        assert "连续原文独立分句" in prompt
+        assert all(term in prompt for term in ("`voice_text`", "`evidence`", "`claim`", "逗号、顿号、分号、冒号"))
 
 
 def test_wp1_unrepresentable_feedback_respects_pure_visual_feasibility():
@@ -464,6 +524,33 @@ def test_wp2_alive_before_death_episode_is_not_marked_dead(monkeypatch):
     ctx1 = _context_from(hf1, novel)
     assert _VICTIM in ctx1["lifecycle"]["living_characters"]
     assert validate_context_lifecycle_consistency(_active_ir(), ctx1) == []
+
+
+def test_split_summary_does_not_establish_early_death():
+    _, plan = _make_death_plan(3, 3)
+    episodes_in_order = [
+        {"episode_index": 1, "events": ["甲刺杀了乙。"], "split_inside_event": True,
+         "beats": [{"text": "乙走到岸边。"}, {"text": "乙身亡。", "timeline": "flashback"}]},
+        {"episode_index": 2, "events": ["甲刺杀了乙。"], "split_inside_event": True,
+         "beats": [{"text": "甲以为乙已躲过，不料乙当场身亡。", "source": "甲以为乙已躲过，不料乙当场身亡。"}]},
+        {"episode_index": 3, "events": ["守卫关闭院门。"]},
+    ]
+    assert es._project_episode_fatal_victims(plan, episodes_in_order) == {_VICTIM: 2}
+
+
+def test_split_voice_inherits_parent_description_but_not_later_outcome():
+    _, plan = _make_death_plan(3, 3)
+    scenes = []
+    for index, sentence in enumerate(["乙站在河岸上。", "甲刺杀了乙。"], 1):
+        uid = f"d1_s{index}"
+        scenes.append({
+            "episode_index": index, "split_inside_event": True,
+            "beats": [{"text": "乙站在河岸上，甲刺杀了乙。",
+                       "voice_ref": {"kind": "dialogue", "uid": uid}}],
+            "split_voice_units": [{"kind": "dialogue", "unit": {"uid": uid, "text": sentence}}],
+        })
+    scenes.append({"episode_index": 3, "events": ["守卫关闭院门。"]})
+    assert es._project_episode_fatal_victims(plan, scenes) == {_VICTIM: 2}
 
 
 def test_wp2_death_in_first_episode_persists_through_corpse_recall(monkeypatch):

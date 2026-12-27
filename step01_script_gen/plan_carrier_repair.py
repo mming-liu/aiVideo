@@ -378,8 +378,9 @@ def build_carrier_repair_prompt(
     cap_label = f"{shot_cap:g}"
     budget_line = (
         f"  6. 声音时长预算：全章当前已用 {used_sec:.2f}s，硬上限 {ceiling:.2f}s，剩余可用 {remaining_sec:.2f}s；"
-        f"每条节拍 `voice_text` 估时保持在单镜上限 {cap_label} 秒以内。若原文引文较长，拆入同事件多个节拍"
-        "并通过 `fact_edits[].carriers` 列出全部承载节拍，同时保持全章总时长在硬上限以内。\n"
+        f"每条节拍 `voice_text` 估时保持在单镜上限 {cap_label} 秒以内。长引文只允许按合法句末拆入同事件多个节拍，"
+        "通过 `fact_edits[].carriers` 列出全部承载节拍。无合法切点时不可按逗号硬拆，"
+        "只能选保留完整主张、说话人和言语意图的连续原文短句，无法保留时填 unfixable。\n"
     )
 
     mode_note = (
@@ -387,11 +388,11 @@ def build_carrier_repair_prompt(
         "优先只通过 `fact_edits` 更新 `carriers` 列表，`beat_voice_edits` 保持空数组 `[]`。"
         if diag.get("kind") == "binding_error"
         else "本轮为局部声音载体补全（content_missing）：当缺失引文属于前置语句（提醒、提问、警告、威胁、条件或指令）"
-        "或回应/结果句时，将该句完整补入目标事件对应节拍的 `voice_text`；"
-        "原有节拍中已覆盖该事实原文引文的台词保持完整保留，将缺失的另一句原话补入同事件其他节拍；"
+        "或回应/结果句时，按下方声音时长预算补全内容。可表示的短句逐字补入目标事件对应节拍的 `voice_text`；"
+        "原有节拍中已覆盖该事实原文引文的台词保持完整保留，能完整念出时将缺失的另一句原话补入同事件其他节拍；"
         "每条节拍的 `voice_text` 必须是原文中的单个连续逐字片段；若缺失引文与既有台词在原文中不连续，"
         "保留既有节拍不变，将缺失句独立放入同事件其他节拍，并将承载各句的全部节拍依次列入 `fact_edits[].carriers`"
-        "（首项须与顶层 `event`/`beat` 一致）；若同事件没有空余节拍，可对同一个已有 `(event, beat)` 提交多条 `beat_voice_edits`"
+        "（`carriers` 首项须与顶层 `event`/`beat` 一致）；若同事件没有空余节拍，可对同一个已有 `(event, beat)` 提交多条 `beat_voice_edits`"
         "（按原文/叙事先后顺序排列：前置命令、提问或警告放在旧句之前，中间从句放在两者之间，回应或结果放在旧句之后；"
         "可选填 `position` 取 `before`/`middle`/`after` 显式标明顺序，并为每条子节拍提供独立的 `text`、`purpose` 与逐字 `source`），"
         "在 `fact_edits` 中指向该同一 `(event, beat)`，系统会自动将其拆分为连续子节拍、保留原有倒叙声明并重映射全部事实引用。"
@@ -406,6 +407,12 @@ def build_carrier_repair_prompt(
             "- 同事件候选承载节拍：" + json.dumps(diag["candidate_beat_refs"], ensure_ascii=False)
         )
     extra_block = ("\n" + "\n".join(extra_lines)) if extra_lines else ""
+    # Whole-outline diagnostics can propose rewriting evidence or changing
+    # modality. Here the model can only edit bindings and target beat voices.
+    local_problems = [
+        {k: p[k] for k in ("code", "path", "ref", "required_fact_index", "missing_claim_terms") if k in p}
+        for p in problems
+    ]
     return (
         "# 规划事实载体局部修订\n"
         f"- {mode_note}{extra_block}\n"
@@ -424,7 +431,7 @@ def build_carrier_repair_prompt(
         f"# 原文\n{(novel_text or '')[:6000]}\n\n"
         f"# 待修事实\n{json.dumps(target_facts, ensure_ascii=False, separators=(',', ':'))}\n\n"
         f"# 目标事件与节拍\n{json.dumps(target_events, ensure_ascii=False, separators=(',', ':'))}\n\n"
-        f"# 校验问题\n{json.dumps(problems, ensure_ascii=False, separators=(',', ':'))}\n"
+        f"# 校验问题\n{json.dumps(local_problems, ensure_ascii=False, separators=(',', ':'))}\n"
     )
 
 
@@ -519,12 +526,35 @@ def _repair_children(old: dict, edits: list[dict], novel: str, protect: bool) ->
     return children, original
 
 
+def original_voice_paths(before: dict, after: dict, original_indices: dict) -> dict[str, str]:
+    """Only exact, one-to-one survivors can carry a prior problem to a new path."""
+    from step01_script_gen import lightweight_voice_repair as vr
+
+    def locations(answer):
+        for row in vr.voices(answer):
+            key = row["event"] + 1, row["beat"] + 1
+            path = f'{row["kind"]}_lines[{int(row["id"][1:]) - 1}]'
+            identity = (row["kind"], row["speaker"], row["voice_delivery"], row["text"])
+            yield key, (path, identity)
+
+    current = dict(locations(after))
+    paths = {}
+    for key, (path, identity) in locations(before):
+        indices = original_indices.get(key, ())
+        if len(indices) == 1:
+            new_path, new_identity = current.get((key[0], indices[0]), (None, None))
+            if identity == new_identity:
+                paths[path] = new_path
+    return paths
+
+
 def apply_carrier_repair(
     answer: dict,
     payload: dict | None,
     diag: dict,
     *,
     novel_text: str = "",
+    original_indices_out: dict | None = None,
 ) -> tuple[dict | None, list[dict]]:
     """把局部载体修订安全合入基线规划答案，返回 `(new_answer, problems)`."""
     from shared import speech_execution as speech
@@ -789,6 +819,8 @@ def apply_carrier_repair(
             if expected_f != new_f:
                 return None, [_problem("carrier_repair_nontarget_modified", f"facts[{idx0}]", "非目标事实被改动")]
 
+    if original_indices_out is not None:
+        original_indices_out.update(original_indices)
     return new_ans, []
 
 
@@ -1166,17 +1198,21 @@ def claim_voice_coverage_snapshot(answer: dict, novel_text: str = "") -> dict[in
     return out
 
 
-def _voice_texts_by_fact(
-        answer: dict, replacements: dict[str, str] | None = None) -> dict[int, list[str]]:
+def _voice_texts_by_fact(answer: dict) -> dict[int, list[str]]:
     from step01_script_gen import lightweight_voice_repair as vr
 
     by_fact: dict[int, list[str]] = {}
     if not isinstance(answer, dict) or not isinstance(answer.get("events"), list):
         return by_fact
-    for row in vr.voices(answer):
+    return _bound_texts(vr.voices(answer), {})
+
+
+def _bound_texts(rows, replacements):
+    by_fact: dict[int, list[str]] = {}
+    for row in rows:
         text = row.get("text") or ""
         rid = str(row.get("id") or "")
-        if replacements is not None and rid in replacements:
+        if rid in replacements:
             text = replacements[rid]
         for binding in row.get("fact_bindings") or []:
             fi = binding.get("fact_index") if isinstance(binding, dict) else None
@@ -1219,6 +1255,17 @@ def voice_coverage_losses(
 MAX_VOICE_REPAIR_COMBOS = 4096
 
 
+def coverage_preserving_edits(answer, novel_text, rows):
+    """Reuse the acceptance snapshot for all proposed replacements in one menu."""
+    snapshot = claim_voice_coverage_snapshot(answer, novel_text)
+
+    def preserves(replacements):
+        return not snapshot or not _coverage_losses_from_snapshot(
+            snapshot, _bound_texts(rows, replacements))
+
+    return preserves
+
+
 def filter_voice_repair_candidates(
         answer: dict, voice_ctx: dict, novel_text: str = "", *,
         max_combos: int = MAX_VOICE_REPAIR_COMBOS) -> bool:
@@ -1231,8 +1278,8 @@ def filter_voice_repair_candidates(
     voice_ctx["combo_search_limit"] = limit
     voice_ctx["combo_search_evaluated"] = 0
     voice_ctx["combo_search_capped"] = False
-    snapshot = claim_voice_coverage_snapshot(answer, novel_text)
     rows = [row for row in (voice_ctx.get("rows") or []) if isinstance(row, dict)]
+    preserves = coverage_preserving_edits(answer, novel_text, vr.voices(answer))
     editable = [row for row in rows if row.get("editable")]
     if not editable:
         return False
@@ -1240,11 +1287,10 @@ def filter_voice_repair_candidates(
 
     def _row_preserves(row: dict, text: str) -> bool:
         rid = str(row.get("id") or "")
-        return not _coverage_losses_from_snapshot(
-            snapshot, _voice_texts_by_fact(answer, {rid: text}))
+        return preserves({rid: text})
 
     for row in editable:
-        if snapshot:
+        if row.get("fact_bindings"):
             pool = list(row.get("_pool") or [])
             valid_pool = [
                 record for record in pool
@@ -1273,6 +1319,10 @@ def filter_voice_repair_candidates(
             opts.append("")
         if not opts:
             return False
+        if trim:
+            # Try the same budget witness as vr._best_case before enumerating
+            # alternatives. This local sort never changes the author's menu.
+            opts.sort(key=lambda text: vr._estimate_duration(text) if text else 0.0)
         choices.append(opts)
 
     ceiling = voice_ctx.get("ceiling")
@@ -1287,8 +1337,7 @@ def filter_voice_repair_candidates(
             str(row.get("id") or ""): text
             for row, text in zip(editable, combo)
         }
-        if snapshot and _coverage_losses_from_snapshot(
-                snapshot, _voice_texts_by_fact(answer, replacements)):
+        if not preserves(replacements):
             continue
         edits = [
             {"id": str(row.get("id") or ""), "text": text}

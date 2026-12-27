@@ -142,7 +142,7 @@ def _t1_fixture() -> tuple[str, dict, dict]:
 
 
 def _scripted_run(monkeypatch, novel: str, responses: list[dict], *,
-                  budget_max: float = 680.0, max_attempts: int = 6):
+                  budget_max: float = 680.0, max_attempts: int = 6, prompts=None):
     rounds: list[dict] = []
     schemas: list[str] = []
     monkeypatch.setattr(outline, "round_archive_writer", lambda: rounds.append)
@@ -150,6 +150,8 @@ def _scripted_run(monkeypatch, novel: str, responses: list[dict], *,
 
     class _Replay:
         def generate(self, req):
+            if prompts is not None:
+                prompts.append(req.user_prompt)
             schemas.append(str((req.json_schema or {}).get("name") or ""))
             idx = min(len(schemas) - 1, len(responses) - 1)
             return SimpleNamespace(
@@ -162,6 +164,95 @@ def _scripted_run(monkeypatch, novel: str, responses: list[dict], *,
     res = lp.generate_lightweight_outline_result(
         novel, service=_Replay(), budget_max=budget_max)
     return res, schemas, rounds
+
+
+def test_shift_only_maps_original_voice_after_insert():
+    _, answer, _ = _t1_fixture()
+    # A new voice occupies the old N1 slot. Only the displaced original may
+    # inherit a known issue, even if both are bound to the same fact.
+    old = answer["events"][1]["beats"][0]
+    new = dict(old, voice_text="账页翻过一页。", source="账页翻过一页。")
+    updated = deepcopy(answer)
+    updated["events"][1]["beats"].insert(0, new)
+    paths = pcr.original_voice_paths(answer, updated, {(2, 1): [2]})
+    assert paths["narration_lines[0]"] == "narration_lines[1]"
+    before = {("carrier_fact_voice_truncated", "narration_lines[0]", "2", "narration")}
+    mapped = lp._remap_voice_issues(before, paths)
+    assert mapped == {("carrier_fact_voice_truncated", "narration_lines[1]", "2", "narration")}
+    assert not before & mapped
+    updated["events"][1]["beats"][1]["voice_text"] = "换了另一句话。"
+    assert not pcr.original_voice_paths(answer, updated, {(2, 1): [2]})
+
+
+def test_partial_carrier_progress_is_kept_across_voice_renumbering(monkeypatch):
+    novel, answer, patch = _t1_fixture()
+    line = "商人取出祖传的玉佩，交给年少的儿子。"
+    end = "他又将家里的地契和钥匙一并交给女儿。"
+    novel += "\n" + line + end
+    answer["events"][1]["beats"][1].update(
+        voice_kind="narration", voice_delivery="narration", source=line + end,
+        voice_text=line, text=line, purpose="交代玉佩与地契的去向")
+    answer["facts"].append({
+        "claim": "商人把玉佩交给儿子，把地契和钥匙交给女儿。",
+        "evidence": line + end, "event": 2, "beat": 2, "carrier": "voice",
+    })
+    extra = patch["beat_voice_edits"][1]
+    extra.update(beat=1, voice_text=_T1_SHORT, position="after")
+    patch["beat_voice_edits"] = [extra]
+    patch["fact_edits"][0]["carriers"].pop()
+    prompts = []
+    res, _, rounds = _scripted_run(
+        monkeypatch, novel, [answer, patch, {}], max_attempts=3, prompts=prompts)
+    assert not res["executable"]
+    assert len(rounds[0]["problems_out"]) == 2
+    assert [(p["required_fact_index"], p["path"]) for p in rounds[1]["problems_out"]] == [
+        (3, "narration_lines[2]")]
+    anchor, _ = json.JSONDecoder().raw_decode(prompts[2].split("## 上一版大纲 JSON\n")[1])
+    assert anchor["events"][1]["beats"][1]["voice_text"] == _T1_SHORT
+    assert anchor["facts"][2]["beat"] == 3
+
+
+@pytest.mark.parametrize("protocol", ["v1", "v2"])
+def test_ordinary_voice_menu_must_preserve_covered_terms(monkeypatch, protocol):
+    monkeypatch.setenv("STEP01_VOICE_ALLOCATION", protocol)
+    novel, answer = _t1_patched()
+    answer["facts"][1]["claim"] = "柳旭三年孝期刚过，考中秀才，有了功名与偌大家业，成为青阳府最炙手可热的未婚公子。"
+    ctx = vr.prepare(answer, novel, budget_max=680)
+    assert ctx and not ctx["blocked"]
+    assert not pcr.filter_voice_repair_candidates(answer, ctx, novel)
+    _, schemas, rounds = _scripted_run(monkeypatch, novel, [answer], max_attempts=2)
+    assert schemas == ["lightweight_outline", "lightweight_outline"]
+    assert rounds[0]["next_action"] == lp.ACTION_REGENERATE
+
+
+def test_used_carrier_turn_cannot_be_reserved_for_locked_fact():
+    problems = [{"code": "lightweight_voice_budget"},
+                {"code": "carrier_fact_voice_truncated", "required_fact_index": 2}]
+    ctx = {"rows": [{"editable": True, "fact_bindings": [{"fact_index": 1}]}]}
+    assert lp._decide_retry_action(problems, ctx, carrier_repair_used=False) == lp.ACTION_VOICE_REPAIR
+    assert lp._decide_retry_action(problems, ctx, carrier_repair_used=True) == lp.ACTION_REGENERATE
+    ctx["rows"][0]["fact_bindings"][0]["fact_index"] = 2
+    assert lp._decide_retry_action(problems, ctx, carrier_repair_used=True) == lp.ACTION_VOICE_REPAIR
+
+
+@pytest.mark.parametrize(("protocol", "voice_schema"), [
+    ("v1", "lightweight_voice_edits"), ("v2", "lightweight_voice_allocation"),
+])
+def test_last_turn_must_address_unrelated_carrier(monkeypatch, protocol, voice_schema):
+    monkeypatch.setenv("STEP01_VOICE_ALLOCATION", protocol)
+    novel, answer = _t1_patched()
+    answer["events"][0]["beats"][0].update(voice_kind="none", voice_text="", speaker="")
+    answer["facts"][0].update(beat=2, carriers=[{"event": 1, "beat": 2}])
+    prompts = []
+    _, schemas, rounds = _scripted_run(monkeypatch, novel, [answer], max_attempts=2, prompts=prompts)
+    assert {p["code"] for p in rounds[0]["problems_out"]} >= {
+        "lightweight_voice_budget", "lightweight_fact_voice_uncovered"}
+    assert schemas == ["lightweight_outline", "lightweight_outline"]
+    assert "最后一次" in prompts[1] and _T1_QUESTION in prompts[1]
+    prompts.clear()
+    _, schemas, _ = _scripted_run(monkeypatch, novel, [answer], max_attempts=3, prompts=prompts)
+    assert schemas[1] == voice_schema
+    assert "must_delete" not in prompts[1] and "补写" not in prompts[1]
 
 
 @pytest.mark.parametrize("candidate", [_T1_LONG, _T1_SHORT], ids=["13.87s", "12.40s"])
@@ -467,8 +558,10 @@ def _handoff_reason(rounds: list[dict]) -> str:
 def test_t5_budget_rollback_reports_prepare_blocked_and_residual(monkeypatch, scenario, expected):
     novel, answer, patch = _single_over_cap_case(
         non_budget_residual=scenario == "non_budget_residual")
+    prompts = []
     res, schemas, rounds = _scripted_run(
-        monkeypatch, novel, [answer, patch, {}], budget_max=170.0, max_attempts=3)
+        monkeypatch, novel, [answer, patch, {}], budget_max=170.0, max_attempts=3, prompts=prompts)
+    assert "无合法切点" in prompts[1] and "拆分事实" not in prompts[1]
     assert not res["executable"]
     assert schemas == [
         "lightweight_outline", "plan_carrier_repair", "lightweight_outline"]

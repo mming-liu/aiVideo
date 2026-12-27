@@ -72,17 +72,21 @@ def build_voice_choices(answer, novel_text, *, limits=None,
                         allow_drop_facts: bool = True) -> dict:
     """冻结回答 → 候选目录（声音、事实、受限动作）；不调用模型、不写文件."""
     from step01_script_gen.plan_feasibility import find_legal_split
+    from step01_script_gen.plan_carrier_repair import coverage_preserving_edits
 
     limits = effective_limits(limits)
     rows = vr.voices(answer)
+    preserves = None if allow_drop_facts else coverage_preserving_edits(answer, novel_text, rows)
     characters = [str(x).strip() for x in (answer.get("characters") or []) if str(x).strip()]
     cap = float(limits["single_shot_sec"])
     catalog = {}
     for r in rows:
         recs, notes = vr._candidate_records(r, novel_text, characters, cap)
         units = []
-        for i, c in enumerate(recs, 1):
-            units.append({"unit": "%s:c%d" % (r["id"], i), "text": c["text"],
+        for c in recs:
+            if preserves and r["claims"] and not preserves({r["id"]: c["text"]}):
+                continue
+            units.append({"unit": "%s:c%d" % (r["id"], len(units) + 1), "text": c["text"],
                           "line": c["line"], "start": c["start"], "end": c["end"],
                           "source": "own" if c["origin"] == "own" else "evidence",
                           "in_evidence": bool(c["claim_aligned"]),

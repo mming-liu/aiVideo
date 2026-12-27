@@ -377,6 +377,12 @@ def test_p1d3_p1d4_regen_feedback_links_voice_fact_and_archives_final_next_actio
     ])
     ctx_fix = vr.prepare(ans_fix, novel_fix)
     assert ctx_fix is not None and not ctx_fix["blocked"]
+    from step01_script_gen import plan_carrier_repair as pcr
+    checked = copy.deepcopy(ctx_fix)
+    assert pcr.filter_voice_repair_candidates(ans_fix, checked, novel_fix, max_combos=1)
+    assert checked["combo_search_evaluated"] == 1
+    assert [r["replacements"] for r in checked["rows"] if r.get("deletable")] == [
+        r["replacements"] for r in ctx_fix["rows"] if r.get("deletable")]
 
     svc_last = _Svc([ans_bad_r2, ans_fix])
     res_last = lw.generate_lightweight_outline_result(novel_fix, service=svc_last)

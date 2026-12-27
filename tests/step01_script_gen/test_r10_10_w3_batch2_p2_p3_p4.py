@@ -871,11 +871,10 @@ def test_w3_2_degrading_short_candidate_is_rejected_before_author(monkeypatch):
         max_attempts=2,
     )
     assert not res["executable"]
-    assert schemas == ["lightweight_outline", "lightweight_voice_edits"]
+    assert schemas == ["lightweight_outline", "lightweight_outline"]
     assert [item["action"] for item in res["revision"]["actions"]] == [
-        lp.ACTION_INITIAL, lp.ACTION_VOICE_REPAIR]
-    assert {str(p.get("code") or "") for p in rounds[-1].get("problems_out") or []} == {
-        "lightweight_voice_edit_regressed"}
+        lp.ACTION_INITIAL, lp.ACTION_REGENERATE]
+    assert any("已覆盖的事实" in p["reason"] for p in rounds[0]["problems_out"])
 
 
 def test_w3_2_carrier_budget_rolls_back_when_non_budget_residual_remains(monkeypatch):

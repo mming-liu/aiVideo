@@ -493,7 +493,9 @@ def test_wp2_regen_feedback_only_focuses_single_shot_for_non_over_total():
         problems, voice_ctx, previous_outline=None)
     assert "精简合并次要节拍与声音" not in fb
     assert "单镜" in fb
-    assert 'carrier="visual"' in fb
+    assert 'carrier="visual"' not in fb
+    assert "保留不可纯画面表达的事实所需声音" in fb
+    assert "连续原文独立分句" in fb
     assert "≤%gs" % active_shot_cap() in fb
     assert "逐字取自原文" in fb
     over = lp._build_regen_feedback(

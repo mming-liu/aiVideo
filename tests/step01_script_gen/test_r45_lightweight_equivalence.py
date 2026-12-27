@@ -86,7 +86,7 @@ def test_equivalence_voice_edit_new_fact_issue_falls_back():
     kept, _line, source, answer = _long_n1_case()
     ctx = vr.prepare(answer, source)
     row = next(r for r in ctx["rows"] if r["editable"])
-    # 该候选在合法修订菜单里，但不覆盖 N1 原绑定事实的载体证据。
+    # 初始池允许该短句，但事实覆盖过滤必须在实际发出菜单前去掉它。
     alt = next(t for t in row["replacements"]
                if kept not in t and "小船行到河心" not in t)
     svc = _Svc([answer, {"edits": [{"id": row["id"], "text": alt}], "unfixable": []},
@@ -97,7 +97,9 @@ def test_equivalence_voice_edit_new_fact_issue_falls_back():
         "lightweight_outline", "lightweight_voice_edits", "lightweight_outline"]
     assert [a["action"] for a in res["revision"]["actions"]] == [
         "initial", "voice_repair", "regenerate_outline"]
-    assert "voice_text 未覆盖其 claim 或 evidence" in svc.prompts[2]
+    menu, _ = json.JSONDecoder().raw_decode(svc.prompts[1].split('"replacements": ', 1)[1])
+    assert kept in menu and alt not in menu
+    assert "替换文本不在 replacements 候选列表内" in svc.prompts[2]
 
 
 def test_equivalence_declared_unfixable_stops_after_declaration():

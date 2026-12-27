@@ -83,6 +83,7 @@ from .plan_feasibility_parts.voice_represent import (  # noqa: F401
     check_script_dialogue_integrity,
     cross_quote_replacements,
     find_legal_split,
+    independent_clause_guidance,
     is_unrepresentable_voice_text,
     pure_visual_fallback_allowed,
     is_sentence_end_terminated,

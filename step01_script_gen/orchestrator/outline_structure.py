@@ -672,7 +672,7 @@ def _sentence_alternatives(text, novel_text, *, cap_sec=12.0, limit=3) -> list:
 
     条件：逐字来自原文、估时 ≤ 单镜上限（留 0.1s 余量）、与原句有 ≥6 字的最长公共子串
     （没有重叠的句子不是"替代"，是换内容）。按重叠长度排序取前 `limit` 条。
-    找不到就是找不到——由调用方标 `must_delete`，不编造候选。
+    找不到时由调用方根据承载事实判断能否撤下声音，不编造候选。
     """
     import re as _re
     from step01_script_gen.plan_feasibility import _estimate_duration
@@ -709,6 +709,18 @@ def _sentence_alternatives(text, novel_text, *, cap_sec=12.0, limit=3) -> list:
         out.append({"text": cand, "sec": round(sec, 2), "overlap": ov})
     out.sort(key=lambda x: (-x["overlap"], -x["sec"]))
     return out[:limit]
+
+
+def _bound_voice_claims(plan, kind, index):
+    from shared.fact_metadata import split_claim_evidence
+    from step01_script_gen.plan_feasibility import fact_carrier, iter_decl_refs
+
+    mode = "旁白" if kind == "narration" else "台词"
+    for fact in ((plan or {}).get("required_facts") or []):
+        refs = iter_decl_refs(fact_carrier(fact))
+        if any((ref_mode, ref_index) == (mode, index) for *_, ref_mode, ref_index in refs):
+            yield split_claim_evidence(fact)[0]
+
 
 def _budget_limits(plan, rep, rec=None, *, novel_text="") -> dict:
     """预算类记录的**实际值 + 逐条成本**（R3：必须给数字，不能只说"超预算"）.
@@ -756,8 +768,13 @@ def _budget_limits(plan, rep, rec=None, *, novel_text="") -> dict:
         out["voice_units"] = _units
     if str((rec or {}).get("code") or "") == "budget_unrepresentable":
         # 只给"重选一句"不够：3 次真实修订都保留了同一句 12.65s 旁白。这里给**验算过的**
-        # 原文替代（逐字、≤12s、与原句有重叠）；没有替代就明确要求删除，不编候选。
-        from step01_script_gen.plan_feasibility import _estimate_duration
+        # 原文替代。找不到替代时，所有绑定事实均可由画面表达才允许撤下声音。
+        from step01_script_gen.plan_feasibility import (
+            _estimate_duration,
+            independent_clause_guidance,
+            pure_visual_fallback_allowed,
+        )
+        from step01_script_gen.timecode import active_shot_cap
         _kind = str((rec or {}).get("kind") or "")
         _field = "narration_lines" if _kind == "narration" else "dialogue_lines"
         _idx = (rec or {}).get("index")
@@ -769,13 +786,17 @@ def _budget_limits(plan, rep, rec=None, *, novel_text="") -> dict:
         if _text:
             out["source_text"] = _text
             out["est_sec"] = round(float(_estimate_duration(_text)), 2)
-            _alts = _sentence_alternatives(_text, novel_text)
+            _alts = _sentence_alternatives(_text, novel_text, cap_sec=active_shot_cap())
             if _alts:
                 out["alternatives"] = _alts
-            else:
+            elif pure_visual_fallback_allowed(_bound_voice_claims(plan, _kind, _idx)):
                 out["must_delete"] = True
                 out["hint"] = ("原文没有更短且相关的合法句 ⇒ 删掉这条声音，"
                                "并把它所在节拍改成画面载体（不要让节拍失去载体）")
+            else:
+                out["must_delete"] = False
+                out["visual_fallback_forbidden"] = True
+                out["hint"] = "绑定事实必须保留声音，禁止改为纯画面。" + independent_clause_guidance()
     return out
 
 def _uid_tables_of(plan) -> dict:

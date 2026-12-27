@@ -309,6 +309,15 @@ def pure_visual_fallback_allowed(claims) -> bool:
     return True
 
 
+def independent_clause_guidance() -> str:
+    """首稿与整稿重选共用。局部修订不能改写事实或证据。"""
+    return (
+        f"长句超限且无合法句末切点时，可重选 ≤{active_shot_cap():g} 秒、语义自足的连续原文独立分句，"
+        "不得以逗号、顿号、分号、冒号结尾。将该分句逐字同步写入 `voice_text` 与 `evidence`，"
+        "`claim` 只写该分句能证明的原子事实。保留原说话人、言语意图和条件，其他必达信息另选原文承载。"
+    )
+
+
 def check_dialogue_representable(line: str, cap: float | None = None, *,
                                  prefix_allowance_chars: int = 0) -> dict:
     """单句台词**可表示性**（A 判据；与拆分器 B 同源，见 `find_legal_split`）.
